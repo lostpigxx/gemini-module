@@ -118,12 +118,12 @@ ci/run_full_soak.sh smoke --profile rdb-fuzz-upgrade
 
 # 2. ASan+UBSan / TSan soak runs (auto-injects DYLD_INSERT_LIBRARIES / LD_PRELOAD)
 cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON \
-  && cmake --build build_asan --target redis_bloom redis_json redis_search -j$(nproc)
+  && cmake --build build_asan --target redis_bloom redis_json redis_search --parallel
 BUILD_DIR=build_asan ci/run_full_soak.sh mini --profile asan-concurrency --duration 180 --steady-sec 15 --phase-sec 18
 BUILD_DIR=build_asan ci/run_full_soak.sh smoke --profile rdb-fuzz-upgrade
 
 cmake -B build_tsan -DENABLE_TSAN=ON \
-  && cmake --build build_tsan --target redis_bloom redis_json redis_search -j$(nproc)
+  && cmake --build build_tsan --target redis_bloom redis_json redis_search --parallel
 BUILD_DIR=build_tsan ci/run_full_soak.sh smoke --profile asan-concurrency
 
 # 3. High-density 4 GB HNSW & big-key stress run
@@ -139,5 +139,5 @@ python3 -m ci.soak_full.orchestrator --mode smoke --profile extreme-hnsw --build
 
 #### Common Flags & Reports
 
-- **Flags**: `--seed <int>` (reproducible RNG), `--duration <sec>`, `--steady-sec <sec>`, `--phase-sec <sec>`, `--maxmemory-mb <mb>`, `--workers <n>`, `--replica-readers <n>`, `--phases <list>`, `--sanitizer <auto|none|asan|tsan>`, `--keep-on-fail` (preserve Redis workdir & logs on failure).
+- **Flags**: `--seed <int>` (reproducible RNG), `--duration <sec>`, `--steady-sec <sec>`, `--phase-sec <sec>`, `--maxmemory-mb <mb>`, `--workers <n>`, `--replica-readers <n>`, `--phases <list>`, `--sanitizer <auto|none|asan|tsan>`, `--prev-build-dir <dir>` (for PS9 cross-version RDB upgrade checks), `--keep-on-fail` (preserve Redis workdir & logs on failure).
 - **Artifacts**: Written to `soak_reports/<mode>_<profile>_<timestamp>/` containing `report.md`, `metrics.csv`, and `metrics.sqlite` (plus `op_journal_tail.log`, `failure_info_snapshot.json`, and node log tails on failure).

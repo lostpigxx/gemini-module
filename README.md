@@ -47,7 +47,7 @@ Requires **CMake 3.14+** and a **C++20** compiler:
 
 ```bash
 cmake -B build
-cmake --build build -j$(nproc)
+cmake --build build --parallel
 ```
 
 Outputs: `build/redis_bloom.so`, `build/redis_json.so`, `build/redis_search.so`.
@@ -58,11 +58,11 @@ Outputs: `build/redis_bloom.so`, `build/redis_json.so`, `build/redis_search.so`.
 ```bash
 # AddressSanitizer + UndefinedBehaviorSanitizer
 cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON
-cmake --build build_asan -j$(nproc)
+cmake --build build_asan --parallel
 
 # ThreadSanitizer (mutually exclusive with ENABLE_ASAN)
 cmake -B build_tsan -DENABLE_TSAN=ON
-cmake --build build_tsan -j$(nproc)
+cmake --build build_tsan --parallel
 ```
 
 </details>
@@ -70,6 +70,7 @@ cmake --build build_tsan -j$(nproc)
 ### Load into Redis 7
 
 ```bash
+# Note: load redis_json.so before redis_search.so when indexing JSON documents (ON JSON)
 redis-server \
   --loadmodule ./build/redis_bloom.so \
   --loadmodule ./build/redis_json.so \
