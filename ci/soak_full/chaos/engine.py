@@ -22,6 +22,9 @@ from ..workload.runner import WorkerPool
 from ..workload.search_wl import exercise_temp_index_lifecycle
 from .asan_concurrency import AsanConcurrencyChaosMixin
 from .extreme import ExtremeHnswChaosMixin
+from .quantized_search import QuantizedSearchChaosMixin
+from .rdb_fuzz import RdbFuzzChaosMixin
+from .tx_script import TxScriptChaosMixin
 
 
 EVICTION_POLICIES = [
@@ -36,7 +39,13 @@ EVICTION_POLICIES = [
 ]
 
 
-class ChaosEngine(ExtremeHnswChaosMixin, AsanConcurrencyChaosMixin):
+class ChaosEngine(
+    ExtremeHnswChaosMixin,
+    AsanConcurrencyChaosMixin,
+    TxScriptChaosMixin,
+    QuantizedSearchChaosMixin,
+    RdbFuzzChaosMixin,
+):
     def __init__(
         self,
         cfg: SoakConfig,
@@ -79,6 +88,17 @@ class ChaosEngine(ExtremeHnswChaosMixin, AsanConcurrencyChaosMixin):
             "P_asan_lazyfree_race": self._p_asan_lazyfree_race,
             "P_asan_ddl_query_race": self._p_asan_ddl_query_race,
             "P_asan_defrag_race": self._p_asan_defrag_race,
+            "P_tx_cross_db": self._p_tx_cross_db,
+            "P_tx_multi_watch": self._p_tx_multi_watch,
+            "P_tx_lua_function": self._p_tx_lua_function,
+            "P_tx_module_ops": self._p_tx_module_ops,
+            "P_qsearch_quant_hnsw": self._p_qsearch_quant_hnsw,
+            "P_qsearch_filtered_range": self._p_qsearch_filtered_range,
+            "P_qsearch_geo_cjk_filter": self._p_qsearch_geo_cjk_filter,
+            "P_qsearch_hybrid_churn": self._p_qsearch_hybrid_churn,
+            "P_rdb_restore_fuzz": self._p_rdb_restore_fuzz,
+            "P_rdb_file_fuzz": self._p_rdb_file_fuzz,
+            "P_rdb_upgrade_ps9": self._p_rdb_upgrade_ps9,
         }
         fn = handlers.get(phase)
         if fn is None:

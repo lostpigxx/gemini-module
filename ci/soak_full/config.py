@@ -61,6 +61,7 @@ class SoakConfig:
     hnsw_max_mem_bloat_ratio: float = 2.5
     large_key_unlink_max_ms: float = 250.0
     build_dir: str = "build"
+    prev_build_dir: str = ""  # Optional previous-release build dir for PS9 cross-version RDB upgrade
     sanitizer: str = "auto"  # "auto" | "none" | "asan" | "tsan"
     redis_server: str = "redis-server"
     report_dir: str = ""

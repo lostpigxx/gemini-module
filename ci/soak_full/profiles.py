@@ -156,6 +156,76 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "lazyfree-lazy-user-flush yes",
         ],
     ),
+    "tx-script-edge": ProfileSpec(
+        name="tx-script-edge",
+        description=(
+            "Cross-DB, transaction, Lua/FUNCTION replication & module-ops soak: "
+            "DB 1 FLUSHDB ASYNC isolation, MOVE/RENAME/RESTORE ABSTTL across prefixes, "
+            "MULTI/EXEC 3-module atomic ops + E8 PEXPIRE 1 + WATCH conflict abort, "
+            "Lua EVAL & Redis 7 FUNCTION (FCALL) effects replication, MODULE UNLOAD "
+            "rejection safety, and COMMAND INFO flags audit (§11 Q6)."
+        ),
+        topology_kind="master_replica",
+        default_phases=[
+            "P_tx_cross_db",
+            "P_tx_multi_watch",
+            "P_tx_lua_function",
+            "P_tx_module_ops",
+        ],
+        workload_weights={
+            "json": 0.30,
+            "search": 0.35,
+            "bloom": 0.25,
+            "noise": 0.10,
+        },
+        extra_redis_conf=["aof-load-truncated yes"],
+    ),
+    "quantized-search": ProfileSpec(
+        name="quantized-search",
+        description=(
+            "Quantized vector & advanced search feature soak: SQ8 and 1-bit BQ + "
+            "two-stage RERANK SQ8 + OVERSAMPLE + BGSAVE/replica consistency, Adaptive "
+            "Filtered HNSW (low/med/high selectivity) + VECTOR_RANGE, GEOSHAPE "
+            "(FLAT/SPHERICAL WITHIN) + CJK custom DICT + ismissing() + FILTER expr index, "
+            "and FT.HYBRID (RRF & LINEAR) + multi-reducer FT.AGGREGATE under live churn."
+        ),
+        topology_kind="master_replica",
+        default_phases=[
+            "P_qsearch_quant_hnsw",
+            "P_qsearch_filtered_range",
+            "P_qsearch_geo_cjk_filter",
+            "P_qsearch_hybrid_churn",
+        ],
+        workload_weights={
+            "json": 0.20,
+            "search": 0.55,
+            "bloom": 0.15,
+            "noise": 0.10,
+        },
+        extra_redis_conf=["aof-load-truncated yes"],
+    ),
+    "rdb-fuzz-upgrade": ProfileSpec(
+        name="rdb-fuzz-upgrade",
+        description=(
+            "RDB malformed/truncated fuzz soak & cross-version upgrade (PS9): "
+            "mutated/truncated RESTORE fuzzing across all 6 module data types, "
+            "truncated live dump.rdb cold-start fuzzing (verifying zero SIGSEGV/ASan), "
+            "and cross-version (--prev-build-dir) RDB reload integrity across all 3 modules."
+        ),
+        topology_kind="master_replica",
+        default_phases=[
+            "P_rdb_restore_fuzz",
+            "P_rdb_file_fuzz",
+            "P_rdb_upgrade_ps9",
+        ],
+        workload_weights={
+            "json": 0.30,
+            "search": 0.35,
+            "bloom": 0.25,
+            "noise": 0.10,
+        },
+        extra_redis_conf=["aof-load-truncated yes"],
+    ),
 }
 
 

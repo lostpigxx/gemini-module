@@ -212,6 +212,9 @@ python3 ci/search_cluster_bench.py ./build/redis_search.so
 | `cluster-failover` | 3 主 3 从 Cluster | 并发读写 + 过期/淘汰叠加 live slot `MIGRATE`、单分片 `kill -9` Failover、单分片短暂不可达（`CLUSTERDOWN` 自愈）、跨分片 `FT.SEARCH` / `FT.AGGREGATE` / `FT.HYBRID` / 跨节点 `FT.CURSOR` |
 | `asan-concurrency` | 1 主 1 备（ASan/UBSan/TSan） | 自动探测 `.so` 并预加载 Sanitizer 运行时；覆盖 `CLIENT KILL` 强杀在途 `BlockClient`/`SearchExecutor`（AD12）、`lazyfree` bio 并发释放（`UNLINK`/`EXPIRE`/`FLUSHDB ASYNC` + `BGSAVE`）、`FT.ALTER`/`FT.DROPINDEX DD` 与在途异步查询/游标竞态、`activedefrag`/`MEMORY PURGE` 并发 |
 | `extreme-hnsw` | 1 主 1 备 | HNSW 高频删插与 `recall@10` / 内存退化校验（非 smoke 自动 `dim=128`）、256MB Bloom + 4MB JSON 大 Key 延迟毛刺（`UNLINK`/过期/`BGSAVE`/`BGREWRITEAOF`）、128 层深嵌套与数值边界、Zipf 热点流量（TopK / `volatile-lfu` 保留率）、高频 DDL（`FT.CREATE` initial scan 并发写删 + `FT.ALTER` + `FT.DROPINDEX DD`） |
+| `tx-script-edge` | 1 主 1 备 | 跨 DB 隔离（DB 1 `FLUSHDB ASYNC`、`MOVE`/`RENAME`/`RESTORE ABSTTL`）、`MULTI/EXEC` 三模块原子批处理 + E8 `PEXPIRE 1` + `WATCH` 冲突回滚、Lua `EVAL` & Redis 7 `FUNCTION`（`FCALL`）effects 复制、`MODULE UNLOAD` 拒绝保护与 `COMMAND INFO` flags 审计（§11 Q6） |
+| `quantized-search` | 1 主 1 备 | `SQ8` & 1-bit `BQ` + 两阶段 `RERANK SQ8` + `OVERSAMPLE` + `BGSAVE`/备库一致性、Adaptive Filtered HNSW（低/中/高选择率）+ `VECTOR_RANGE`、`GEOSHAPE`（`FLAT`/`SPHERICAL WITHIN`）+ CJK 自定义词典 + `ismissing()` + `FILTER` 表达式索引、`FT.HYBRID`（`RRF`/`LINEAR`）+ 5-Reducer `FT.AGGREGATE` |
+| `rdb-fuzz-upgrade` | 1 主 1 备（推荐 ASan） | 全 6 种模块数据类型 `DUMP`/`RESTORE` 畸形/截断 Fuzz、真实 `dump.rdb` 多切点截断冷启容错、跨版本（`--prev-build-dir`）RDB 升级加载校验（PS9） |
 
 #### 启动示例
 
@@ -223,12 +226,19 @@ ci/run_full_soak.sh [smoke|mini|4g1h|full|marathon] [--profile <name>] [extra ar
 ci/run_full_soak.sh smoke                              # 默认全栈综合 soak（P2..P8）
 ci/run_full_soak.sh smoke --profile crash-recovery     # kill -9 崩溃恢复
 ci/run_full_soak.sh smoke --profile cluster-failover   # 3主3从 Cluster 故障迁移
-ci/run_full_soak.sh smoke --profile asan-concurrency   # 并发与 UAF 竞态（标准构建）
+ci/run_full_soak.sh smoke --profile asan-concurrency   # 并发与 UAF 竞态
 ci/run_full_soak.sh smoke --profile extreme-hnsw       # 极端数据形态与 HNSW 删插
+ci/run_full_soak.sh smoke --profile tx-script-edge     # 跨 DB / 事务 / Lua & FUNCTION 复制 / Flags 审计
+ci/run_full_soak.sh smoke --profile quantized-search   # SQ8/BQ 量化向量 / GEOSHAPE / CJK / HYBRID
+ci/run_full_soak.sh smoke --profile rdb-fuzz-upgrade   # RDB 截断 Fuzz + 跨版本升级（可加 --prev-build-dir）
 
-# 2. 真实 ASan + UBSan 并发压测（自动探测并注入 DYLD_INSERT_LIBRARIES / LD_PRELOAD）
+# 2. 真实 ASan+UBSan / TSan 并发与 RDB Fuzz 压测（自动探测并注入 DYLD_INSERT_LIBRARIES / LD_PRELOAD）
 cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON && cmake --build build_asan --target redis_bloom redis_json redis_search -j$(nproc)
 BUILD_DIR=build_asan ci/run_full_soak.sh mini --profile asan-concurrency --duration 180 --steady-sec 15 --phase-sec 18
+BUILD_DIR=build_asan ci/run_full_soak.sh smoke --profile rdb-fuzz-upgrade
+
+cmake -B build_tsan -DENABLE_TSAN=ON && cmake --build build_tsan --target redis_bloom redis_json redis_search -j$(nproc)
+BUILD_DIR=build_tsan ci/run_full_soak.sh smoke --profile asan-concurrency
 
 # 3. 高密度 4GB 极端 HNSW / 大 Key 压测（10.1 万 key / 1 万 dim-128 向量 / 256MB Bloom + 4MB JSON）
 ci/run_full_soak.sh 4g1h --profile extreme-hnsw --duration 300 --steady-sec 20 --phase-sec 30

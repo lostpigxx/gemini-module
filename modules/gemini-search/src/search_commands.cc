@@ -124,7 +124,7 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
       {"FT.SEARCH", FtSearchCommand, "readonly"},
       {"FT.HYBRID", FtHybridCommand, "readonly"},
       {"FT.AGGREGATE", FtAggregateCommand, "readonly"},
-      {"FT.ALTER", FtAlterCommand, "write"},
+      {"FT.ALTER", FtAlterCommand, "write deny-oom"},
       {"FT.ALIASADD", FtAliasAddCommand, "write"},
       {"FT.ALIASDEL", FtAliasDelCommand, "write"},
       {"FT.ALIASUPDATE", FtAliasUpdateCommand, "write"},

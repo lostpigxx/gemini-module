@@ -565,6 +565,8 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
                     RedisModuleString* key) {
   (void)type;
   if (g_is_loading) return REDISMODULE_OK;
+  // Search indices only track DB 0; ignore keyspace events originating from other DBs.
+  if (RedisModule_GetSelectedDb(ctx) != 0) return REDISMODULE_OK;
 
   size_t len = 0;
   const char* data = RedisModule_StringPtrLen(key, &len);
@@ -572,10 +574,12 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
 
   bool is_del = (strcmp(event, "del") == 0 || strcmp(event, "unlink") == 0 ||
                  strcmp(event, "expired") == 0 || strcmp(event, "evicted") == 0 ||
-                 strcmp(event, "rename_from") == 0);
+                 strcmp(event, "rename_from") == 0 ||
+                 strcmp(event, "move_from") == 0);
   bool is_expire_set = (strcmp(event, "expire") == 0);
   bool is_persist = (strcmp(event, "persist") == 0);
   bool is_generic_reindex = (strcmp(event, "rename_to") == 0 ||
+                             strcmp(event, "move_to") == 0 ||
                              strcmp(event, "restore") == 0 ||
                              strcmp(event, "copy_to") == 0);
   bool is_hash_write = (strcmp(event, "hset") == 0 || strcmp(event, "hdel") == 0 ||

@@ -62,6 +62,12 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
     )
     p.add_argument("--build-dir", type=str, default="build", help="Directory containing redis_*.so")
     p.add_argument(
+        "--prev-build-dir",
+        type=str,
+        default="",
+        help="Optional previous-release build directory for PS9 cross-version RDB upgrade check",
+    )
+    p.add_argument(
         "--sanitizer",
         choices=["auto", "none", "asan", "tsan"],
         default="auto",
@@ -92,6 +98,7 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
     if args.phases is not None:
         cfg.phases = [s.strip() for s in args.phases.split(",") if s.strip()]
     cfg.build_dir = args.build_dir
+    cfg.prev_build_dir = args.prev_build_dir
     cfg.sanitizer = args.sanitizer
     cfg.redis_server = args.redis_server
     cfg.keep_on_fail = args.keep_on_fail
