@@ -1,0 +1,108 @@
+# gemini-search
+
+Clean-room full-text, vector, and hybrid search engine (`redis_search.so`) for **Redis 7**, indexing Redis Hash (`ON HASH`) and JSON (`ON JSON`) documents in standalone and Redis Cluster deployments.
+
+## Capabilities
+
+- **Field Types**:
+  - `TEXT`: BM25 + WAND Top-K pruning, TFIDF / DISMAX / DOCSCORE scoring, English/French/German/Spanish stemming, UTF-8 CJK bigram + custom dictionary FMM segmentation, Double Metaphone phonetic matching.
+  - `TAG`: configurable `SEPARATOR` and `CASESENSITIVE`.
+  - `NUMERIC`: range queries and pre-parsed `SORTABLE` columns.
+  - `VECTOR`: `FLAT` and thread-safe `HNSW` (direct RDB graph persistence), ARM NEON / AVX2 SIMD kernels, `FLOAT32`/`FLOAT64`/`FLOAT16`/`BFLOAT16`, `QUANTIZATION SQ8` & 1-bit `BQ` with two-stage `RERANK` (`FP16`/`SQ8`) + `OVERSAMPLE`, and selectivity-aware Adaptive Filtered HNSW.
+  - `GEO` (0.5° spatial grid) and `GEOSHAPE` (`FLAT`/`SPHERICAL`).
+- **Query Engine**: `DIALECT 1/2`, boolean expressions, prefix/suffix/infix/fuzzy/optional terms, synonyms, exact phrase with `SLOP`/`INORDER`, `ismissing(@f)` / `isempty(@f)`, numeric ranges, `GEOFILTER`, KNN (`EF_RUNTIME`, `OVERSAMPLE`, `AS`), `VECTOR_RANGE`, **`FT.HYBRID`** (BM25 + Vector `RRF`/`LINEAR` fusion), `HIGHLIGHT` / `SUMMARIZE`, `SORTBY`, `RETURN AS`, `WITHPAYLOADS`, `WITHSORTKEYS`, `EXPLAINSCORE`.
+- **Concurrency & Replication**: per-index `shared_mutex` with non-blocking async query offload (`RedisModule_BlockClient`), timer-driven background incremental indexing on `FT.CREATE`, and full Master-Replica `PSYNC` replication.
+- **Redis Cluster**: automatic Cluster Bus topology discovery, binary TCP RPC with optional `CLUSTER_AUTH_TOKEN` HMAC-SHA256 mutual auth and inflight quotas, two-step DDL broadcast/rollback + `aux_save2` persistence & SchemaSync self-healing, distributed `FT.SEARCH` (Query-Then-Fetch + M-way merge), `FT.HYBRID` (global fusion + optional 2-phase BM25 DFS), two-phase Map-Reduce `FT.AGGREGATE` (all 12 reducers + cross-node `FT.CURSOR`), live `MIGRATE` deduplication, and failover handling.
+
+## Commands
+
+### Index Management
+
+| Command | Flags | Description |
+|---|---|---|
+| `FT.CREATE index [ON HASH \| JSON] [PREFIX ...] [FILTER expr] SCHEMA ...` | `write deny-oom` | Create a search index and start initial/background indexing. |
+| `FT.ALTER index SCHEMA ADD field ...` | `write deny-oom` | Add new fields to an existing index schema. |
+| `FT.DROPINDEX index [DD]` | `write` | Drop an index (optionally delete indexed documents with `DD`). |
+| `FT.INFO index` | `readonly` | Return index schema, doc counts, memory usage, and indexing progress (`indexing`, `percent_indexed`). |
+| `FT._LIST` | `readonly` | List all active index names. |
+| `FT.ALIASADD alias index` | `write` | Create an alias pointing to an index. |
+| `FT.ALIASUPDATE alias index` | `write` | Create or reassign an alias to an index. |
+| `FT.ALIASDEL alias` | `write` | Delete an index alias. |
+| `FT.TAGVALS index field` | `readonly` | Return all distinct tag values indexed in `field`. |
+
+### Query, Hybrid & Aggregation
+
+| Command | Flags | Description |
+|---|---|---|
+| `FT.SEARCH index query [NOCONTENT] [VERBATIM] [NOSTOPWORDS] [WITHSCORES] [WITHPAYLOADS] [WITHSORTKEYS] [FILTER ...] [GEOFILTER ...] [INKEYS ...] [INFIELDS ...] [RETURN ...] [SUMMARIZE ...] [HIGHLIGHT ...] [SLOP n] [INORDER] [LANGUAGE lang] [SCORER s] [EXPLAINSCORE] [SORTBY ...] [LIMIT ...] [PARAMS ...] [DIALECT n]` | `readonly` | Execute full-text, numeric, tag, geo, or vector KNN/range queries. |
+| `FT.HYBRID index ...` | `readonly` | Combine full-text BM25 and vector search via `RRF` or `LINEAR` fusion (supports 2-phase DFS in Cluster). |
+| `FT.AGGREGATE index query [LOAD ...] [GROUPBY ... REDUCE ...] [SORTBY ... MAX n] [APPLY expr AS alias] [LIMIT ...] [FILTER expr] [WITHCURSOR ...] [PARAMS ...] [DIALECT n]` | `readonly` | Run multi-stage aggregation pipelines (12 reducers, `APPLY` expressions, KNN, cursors). |
+| `FT.CURSOR READ index cursor [COUNT n]` / `FT.CURSOR DEL index cursor` | `readonly` | Iterate or delete an aggregation cursor (standalone & cross-node Cluster). |
+| `FT.EXPLAIN index query [DIALECT n]` | `readonly` | Return the parsed query execution plan as a string. |
+| `FT.EXPLAINCLI index query [DIALECT n]` | `readonly` | Return the query execution plan as an array of lines. |
+| `FT.PROFILE index SEARCH \| AGGREGATE [LIMITED] QUERY ...` | `readonly` | Profile query execution time and iterator statistics. |
+
+### Legacy Document Commands
+
+| Command | Flags | Description |
+|---|---|---|
+| `FT.ADD index doc_id score [PAYLOAD payload] FIELDS field value [...]` | `write deny-oom` | Directly index a document (legacy API). |
+| `FT.DEL index doc_id [DD]` | `write` | Remove a document from an index (legacy API). |
+
+### Autocomplete, Spellcheck, Dictionaries & Synonyms
+
+| Command | Flags | Description |
+|---|---|---|
+| `FT.SUGADD key string score [INCR] [PAYLOAD payload]` | `write deny-oom` | Add a suggestion string to an autocomplete dictionary. |
+| `FT.SUGGET key prefix [FUZZY] [WITHSCORES] [WITHPAYLOADS] [MAX num]` | `readonly` | Retrieve completion suggestions matching `prefix`. |
+| `FT.SUGDEL key string` | `write` | Remove a suggestion string. |
+| `FT.SUGLEN key` | `readonly` | Return the number of entries in an autocomplete dictionary. |
+| `FT.SPELLCHECK index query [DISTANCE d] [TERMS INCLUDE \| EXCLUDE dict]` | `readonly` | Return spelling suggestions for query terms. |
+| `FT.DICTADD dict term [term ...]` | `write deny-oom` | Add terms to a custom dictionary (also used for CJK FMM segmentation). |
+| `FT.DICTDEL dict term [term ...]` | `write` | Remove terms from a dictionary. |
+| `FT.DICTDUMP dict` | `readonly` | Dump all terms in a dictionary. |
+| `FT.SYNUPDATE index group_id [SKIPINITIALSCAN] term [term ...]` | `write` | Create or update a synonym group. |
+| `FT.SYNDUMP index` | `readonly` | Dump all synonym groups for an index. |
+
+### Configuration & Diagnostics
+
+| Command | Flags | Description |
+|---|---|---|
+| `FT.CONFIG GET option` / `FT.CONFIG SET option value` | `readonly` | Inspect or update runtime options (`ON_TIMEOUT`, `MAXSEARCHRESULTS`, `ASYNC_MIN_DOCS`, `BG_INDEX_MIN_KEYS`, `CLUSTER_*`, etc.). |
+| `FT._DEBUG CLUSTER [PING]` | `readonly` | Inspect Cluster topology, peer RPC connectivity, and diagnostic state. |
+
+## Examples
+
+```bash
+# Create an index over JSON documents with TEXT, NUMERIC, and HNSW VECTOR fields
+redis-cli FT.CREATE items ON JSON PREFIX 1 item: SCHEMA \
+  '$.title' AS title TEXT \
+  '$.price' AS price NUMERIC SORTABLE \
+  '$.vec' AS vec VECTOR HNSW 6 TYPE FLOAT32 DIM 4 DISTANCE_METRIC COSINE
+
+# Index a document via gemini-json
+redis-cli JSON.SET item:1 '$' '{"title":"Mechanical Keyboard","price":129,"vec":[0.1,0.2,0.3,0.4]}'
+
+# Full-text + numeric filter
+redis-cli FT.SEARCH items '@title:keyboard @price:[50 200]'
+
+# Aggregation
+redis-cli FT.AGGREGATE items '*' GROUPBY 0 REDUCE AVG 1 @price AS avg_price
+```
+
+## Testing & Further Reading
+
+```bash
+# Unit tests
+cmake --build build --target search_test
+
+# Integration tests (TCL)
+tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/redis_search.so
+
+# Cluster integration test
+python3 ci/cluster_test.py ./build/redis_bloom.so ./build/redis_json.so ./build/redis_search.so
+```
+
+- Architecture & internals: [DESIGN.md](DESIGN.md)
+- Cluster Scatter-Gather RFC: [doc/gemini-search/cluster-scatter-gather-design.md](../../doc/gemini-search/cluster-scatter-gather-design.md)
+- Project roadmap & plans: [doc/roadmap.md](../../doc/roadmap.md) · [doc/v1.1-development-plan.md](../../doc/v1.1-development-plan.md)

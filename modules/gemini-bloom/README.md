@@ -1,0 +1,126 @@
+# gemini-bloom
+
+Probabilistic data structures for **Redis 7**, bundled into a single `redis_bloom.so` module.
+
+## Supported Data Types
+
+| Data Type | RDB Type Name | RedisBloom RDB Compatibility | AOF Rewrite Replay |
+|---|---|---|---|
+| **Scalable Bloom Filter** | `MBbloom--` | Compatible (bidirectional RDB migration) | `BF.LOADCHUNK` |
+| **Scaling Cuckoo Filter** | `MBcuckoo-` | Command-compatible (private RDB format) | `CF.LOADCHUNK` |
+| **Count-Min Sketch** | `MBcms----` | Command-compatible (private RDB format) | `CMS.LOADCHUNK` (internal) |
+| **Top-K (HeavyKeeper)** | `MBtopk---` | Command-compatible (private RDB format) | `TOPK.LOADCHUNK` (internal) |
+| **T-Digest** | `MBtdigest` | Command-compatible (private RDB format) | `TDIGEST.LOADCHUNK` (internal) |
+
+> **Note**: `gemini-bloom` shares the `BF.*` command names and `MBbloom--` RDB type name with RedisBloom, so it cannot be loaded into the same Redis instance alongside RedisBloom. Only `BF.*` supports RDB-level migration to/from RedisBloom.
+
+## Commands
+
+### Bloom Filter (`BF.*`)
+
+| Command | Flags | Description |
+|---|---|---|
+| `BF.RESERVE key error_rate capacity [EXPANSION exp] [NONSCALING]` | `write deny-oom` | Create an empty Bloom filter with custom error rate and initial capacity. |
+| `BF.ADD key item` | `write deny-oom` | Add an item (auto-creates filter if missing). |
+| `BF.MADD key item [item ...]` | `write deny-oom` | Add one or more items. |
+| `BF.INSERT key [CAPACITY cap] [ERROR err] [EXPANSION exp] [NOCREATE] [NONSCALING] ITEMS item [...]` | `write deny-oom` | Create (optional) and add one or more items. |
+| `BF.EXISTS key item` | `readonly` | Check whether an item may exist in the filter. |
+| `BF.MEXISTS key item [item ...]` | `readonly` | Check membership of multiple items. |
+| `BF.INFO key [CAPACITY \| SIZE \| FILTERS \| ITEMS \| EXPANSION]` | `readonly` | Return filter metadata and statistics. |
+| `BF.CARD key` | `readonly` | Return the number of items inserted. |
+| `BF.SCANDUMP key iterator` | `readonly fast` | Incrementally serialize filter chunks. |
+| `BF.LOADCHUNK key iterator data` | `write deny-oom` | Restore filter chunks produced by `BF.SCANDUMP`. |
+
+### Cuckoo Filter (`CF.*`)
+
+| Command | Flags | Description |
+|---|---|---|
+| `CF.RESERVE key capacity [BUCKETSIZE b] [MAXITERATIONS m] [EXPANSION e]` | `write deny-oom` | Create an empty Cuckoo filter. |
+| `CF.ADD key item` | `write deny-oom` | Add an item (allows duplicates). |
+| `CF.ADDNX key item` | `write deny-oom` | Add an item only if it does not already exist. |
+| `CF.INSERT key [CAPACITY cap] [NOCREATE] ITEMS item [...]` | `write deny-oom` | Insert multiple items. |
+| `CF.INSERTNX key [CAPACITY cap] [NOCREATE] ITEMS item [...]` | `write deny-oom` | Insert multiple items if they do not already exist. |
+| `CF.EXISTS key item` | `readonly` | Check whether an item exists. |
+| `CF.MEXISTS key item [item ...]` | `readonly` | Check existence of multiple items. |
+| `CF.DEL key item` | `write` | Remove one occurrence of an item. |
+| `CF.COUNT key item` | `readonly` | Return the estimated count of an item. |
+| `CF.INFO key` | `readonly` | Return filter metadata. |
+| `CF.SCANDUMP key iterator` | `readonly fast` | Incrementally serialize filter chunks. |
+| `CF.LOADCHUNK key iterator data` | `write deny-oom` | Restore filter chunks produced by `CF.SCANDUMP`. |
+
+### Count-Min Sketch (`CMS.*`)
+
+| Command | Flags | Description |
+|---|---|---|
+| `CMS.INITBYDIM key width depth` | `write deny-oom` | Initialize a sketch by width and depth. |
+| `CMS.INITBYPROB key error probability` | `write deny-oom` | Initialize a sketch by error rate and probability. |
+| `CMS.INCRBY key item increment [item increment ...]` | `write deny-oom` | Increment counts of one or more items. |
+| `CMS.QUERY key item [item ...]` | `readonly` | Query estimated counts of one or more items. |
+| `CMS.MERGE dest numkeys src [src ...] [WEIGHTS w ...]` | `write deny-oom getkeys-api` | Merge multiple sketches into `dest` (supports Redis 7 KeySpecs). |
+| `CMS.INFO key` | `readonly` | Return width, depth, and total count. |
+
+### Top-K (`TOPK.*`)
+
+| Command | Flags | Description |
+|---|---|---|
+| `TOPK.RESERVE key topk [width depth decay]` | `write deny-oom` | Initialize a HeavyKeeper Top-K sketch. |
+| `TOPK.ADD key item [item ...]` | `write deny-oom` | Add items; returns any evicted items. |
+| `TOPK.INCRBY key item increment [item increment ...]` | `write deny-oom` | Increment item counts; returns any evicted items. |
+| `TOPK.QUERY key item [item ...]` | `readonly` | Check whether items are currently in the Top-K list. |
+| `TOPK.COUNT key item [item ...]` | `readonly` | Return estimated counts for items. |
+| `TOPK.LIST key [WITHCOUNT]` | `readonly` | List current Top-K items (optionally with counts). |
+| `TOPK.INFO key` | `readonly` | Return `k`, `width`, `depth`, and `decay`. |
+
+### T-Digest (`TDIGEST.*`)
+
+| Command | Flags | Description |
+|---|---|---|
+| `TDIGEST.CREATE key [COMPRESSION compression]` | `write deny-oom` | Create an empty T-Digest sketch. |
+| `TDIGEST.ADD key value [value ...]` | `write deny-oom` | Add observations to the sketch. |
+| `TDIGEST.RESET key` | `write deny-oom` | Clear all observations while preserving compression. |
+| `TDIGEST.MERGE dest numkeys src [src ...] [COMPRESSION c] [OVERRIDE]` | `write deny-oom getkeys-api` | Merge multiple sketches into `dest` (supports Redis 7 KeySpecs). |
+| `TDIGEST.QUANTILE key quantile [quantile ...]` | `readonly` | Estimate values at given quantiles (`0..1`). |
+| `TDIGEST.CDF key value [value ...]` | `readonly` | Estimate cumulative distribution fractions for values. |
+| `TDIGEST.RANK key value [value ...]` | `readonly` | Return estimated ascending ranks of values. |
+| `TDIGEST.REVRANK key value [value ...]` | `readonly` | Return estimated descending ranks of values. |
+| `TDIGEST.BYRANK key rank [rank ...]` | `readonly` | Return estimated values at ascending ranks. |
+| `TDIGEST.BYREVRANK key rank [rank ...]` | `readonly` | Return estimated values at descending ranks. |
+| `TDIGEST.TRIMMED_MEAN key low_cut_quantile high_cut_quantile` | `readonly` | Estimate the mean excluding tails outside `[low, high]`. |
+| `TDIGEST.MIN key` / `TDIGEST.MAX key` | `readonly` | Return the minimum / maximum observation. |
+| `TDIGEST.INFO key` | `readonly` | Return compression, capacity, observations, and centroid stats. |
+
+## Examples
+
+```bash
+# Bloom Filter
+redis-cli BF.RESERVE users 0.01 10000
+redis-cli BF.MADD users alice bob charlie
+redis-cli BF.MEXISTS users alice dave
+
+# Count-Min Sketch
+redis-cli CMS.INITBYPROB clicks 0.001 0.01
+redis-cli CMS.INCRBY clicks /home 5 /docs 2
+redis-cli CMS.QUERY clicks /home /docs
+
+# T-Digest
+redis-cli TDIGEST.CREATE latency COMPRESSION 100
+redis-cli TDIGEST.ADD latency 12.5 18.0 45.2 103.8
+redis-cli TDIGEST.QUANTILE latency 0.5 0.95 0.99
+```
+
+## Testing & Further Reading
+
+```bash
+# Unit tests
+cmake --build build --target bloom_test
+
+# Integration tests (TCL)
+tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/redis_bloom.so
+tclsh modules/gemini-bloom/tests/tcl/cf_test.tcl ./build/redis_bloom.so
+tclsh modules/gemini-bloom/tests/tcl/cms_test.tcl ./build/redis_bloom.so
+tclsh modules/gemini-bloom/tests/tcl/topk_test.tcl ./build/redis_bloom.so
+tclsh modules/gemini-bloom/tests/tcl/tdigest_test.tcl ./build/redis_bloom.so
+```
+
+- Architecture & RDB compatibility design: [DESIGN.md](DESIGN.md)
+- Audit & optimization notes: [doc/gemini-bloom/audit-and-optimization-plan.md](../../doc/gemini-bloom/audit-and-optimization-plan.md)

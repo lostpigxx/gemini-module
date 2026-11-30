@@ -1,0 +1,62 @@
+# gemini-json
+
+RedisJSON-compatible JSON data type (`redis_json.so`) for **Redis 7** with RFC 9535 JSONPath support.
+
+## Highlights
+
+- **Compact DOM**: 24-byte `JsonValue` with inline SSO strings (≤21 bytes), 32-byte SKO object entries, and contiguous typed numeric arrays (`int64_t[]` / `double[]`, 8 B/element) with transparent lazy boxing.
+- **SIMD Parser & Serializer**: ARM NEON, x86-64 SSE2, and SWAR fast paths.
+- **RFC 9535 JSONPath**: Supports both modern `$`-rooted paths and legacy `.`-rooted paths, filter expressions, and functions (`length`, `count`, `match`, `search`) with LRU path cache and precompiled regexes.
+- **Dual-Mode RDB & Integration**: Native binary RDB and RedisJSON `COMPAT` text mode, Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
+
+## Commands
+
+| Command | Flags | Description |
+|---|---|---|
+| `JSON.SET key path value [NX \| XX]` | `write deny-oom` | Set the JSON value at `path` (creates key if `path` is root `$` or `.`). |
+| `JSON.GET key [INDENT s] [NEWLINE s] [SPACE s] [path ...]` | `readonly` | Return the JSON value(s) at one or more paths. |
+| `JSON.DEL key [path]` | `write` | Delete the value at `path` (defaults to root; deletes key if root). |
+| `JSON.FORGET key [path]` | `write` | Alias for `JSON.DEL`. |
+| `JSON.MGET key [key ...] path` | `readonly` | Return the value at `path` across multiple keys. |
+| `JSON.MSET key path value [key path value ...]` | `write deny-oom` | Atomically set values across multiple keys and paths. |
+| `JSON.MERGE key path value` | `write deny-oom` | RFC 7396 JSON Merge Patch at `path`. |
+| `JSON.TYPE key [path]` | `readonly` | Return the JSON type (`null`, `boolean`, `integer`, `number`, `string`, `object`, `array`). |
+| `JSON.CLEAR key [path]` | `write` | Clear container values (arrays/objects) and set numbers to `0`. |
+| `JSON.TOGGLE key path` | `write` | Toggle boolean value(s) at `path`. |
+| `JSON.NUMINCRBY key path value` | `write deny-oom` | Increment numeric value(s) at `path` by `value`. |
+| `JSON.NUMMULTBY key path value` | `write deny-oom` | Multiply numeric value(s) at `path` by `value`. |
+| `JSON.STRAPPEND key [path] value` | `write deny-oom` | Append a JSON string to string value(s) at `path`. |
+| `JSON.STRLEN key [path]` | `readonly` | Return the length of string value(s) at `path`. |
+| `JSON.ARRAPPEND key path value [value ...]` | `write deny-oom` | Append one or more JSON values to array(s) at `path`. |
+| `JSON.ARRINDEX key path value [start [stop]]` | `readonly` | Find the first index of `value` in array(s) at `path`. |
+| `JSON.ARRINSERT key path index value [value ...]` | `write deny-oom` | Insert JSON value(s) into array(s) before `index`. |
+| `JSON.ARRLEN key [path]` | `readonly` | Return the length of array(s) at `path`. |
+| `JSON.ARRPOP key [path [index]]` | `write` | Remove and return an element from array(s) (defaults to last element). |
+| `JSON.ARRTRIM key path start stop` | `write` | Trim array(s) to the inclusive slice `[start, stop]`. |
+| `JSON.OBJKEYS key [path]` | `readonly` | Return keys of object(s) at `path`. |
+| `JSON.OBJLEN key [path]` | `readonly` | Return the number of keys in object(s) at `path`. |
+| `JSON.RESP key [path]` | `readonly` | Return the JSON value at `path` encoded as RESP. |
+| `JSON.DEBUG MEMORY key [path]` | `readonly` | Report memory usage in bytes for a key or sub-value. |
+
+## Examples
+
+```bash
+redis-cli JSON.SET user:1 '$' '{"name":"Alice","age":30,"tags":["redis","cpp"],"scores":[10,20,30]}'
+redis-cli JSON.NUMINCRBY user:1 '$.age' 1
+redis-cli JSON.ARRAPPEND user:1 '$.tags' '"search"'
+redis-cli JSON.GET user:1 '$.scores[?(@ > 15)]'
+redis-cli JSON.MERGE user:1 '$' '{"active":true}'
+```
+
+## Testing & Further Reading
+
+```bash
+# Unit tests
+cmake --build build --target json_test
+
+# Integration tests (TCL)
+tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/redis_json.so
+```
+
+- Architecture & DOM/SIMD design: [DESIGN.md](DESIGN.md)
+- Optimization notes: [doc/gemini-json/audit-and-optimization-plan.md](../../doc/gemini-json/audit-and-optimization-plan.md)
