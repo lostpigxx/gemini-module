@@ -18,11 +18,13 @@ import traceback
 from typing import List, Optional, Tuple
 
 from .chaos.engine import ChaosEngine
+from .cluster_topology import ClusterTopology
 from .config import ALL_CHAOS_PHASES, SoakConfig, preset_config, validate_config
 from .monitor.sampler import TelemetrySampler
+from .profiles import apply_profile, available_profiles
 from .report.render import render_report
 from .shadow.model import OpJournal, ShadowModel
-from .topology import MasterReplicaTopology
+from .topology import BaseTopology, MasterReplicaTopology
 from .verify.checkpoint import CheckpointResult, CheckpointVerifier
 from .workload.bloom_wl import bootstrap_bloom
 from .workload.json_wl import bootstrap_json
@@ -39,8 +41,16 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
         default="full",
         help="Preset scale & duration (default: full = 4GB / 24h)",
     )
+    p.add_argument(
+        "--profile",
+        choices=available_profiles(),
+        default="default",
+        help=f"Targeted soak profile orthogonal to --mode (default: default; available: {', '.join(available_profiles())})",
+    )
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--duration", type=int, default=None, help="Override total duration (seconds)")
+    p.add_argument("--steady-sec", type=int, default=None, help="Override steady-state duration per round (seconds)")
+    p.add_argument("--phase-sec", type=int, default=None, help="Override chaos phase duration (seconds)")
     p.add_argument("--maxmemory-mb", type=int, default=None, help="Override per-node maxmemory (MB)")
     p.add_argument("--workers", type=int, default=None, help="Master worker threads")
     p.add_argument("--replica-readers", type=int, default=None, help="Replica read worker threads")
@@ -57,10 +67,15 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
     args = p.parse_args(argv)
 
     cfg = preset_config(args.mode)
+    apply_profile(cfg, args.profile, phases_overridden=args.phases is not None)
     if args.seed is not None:
         cfg.seed = args.seed
     if args.duration is not None:
         cfg.duration_sec = args.duration
+    if args.steady_sec is not None:
+        cfg.steady_sec = args.steady_sec
+    if args.phase_sec is not None:
+        cfg.phase_sec = args.phase_sec
     if args.maxmemory_mb is not None:
         cfg.maxmemory_mb = args.maxmemory_mb
         cfg.evict_drop_mb = max(32, int(args.maxmemory_mb * 0.75))
@@ -78,13 +93,13 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
         cfg.report_dir = os.path.abspath(args.report_dir)
     else:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        cfg.report_dir = os.path.abspath(os.path.join("soak_reports", f"{cfg.mode}_{stamp}"))
+        cfg.report_dir = os.path.abspath(os.path.join("soak_reports", f"{cfg.mode}_{cfg.profile}_{stamp}"))
     return cfg
 
 
 def _freeze_and_collect(
     report_dir: str,
-    topo: MasterReplicaTopology,
+    topo: BaseTopology,
     journal: OpJournal,
     reason: str,
 ) -> None:
@@ -98,7 +113,7 @@ def _freeze_and_collect(
             json.dump({"reason": reason, "nodes": snap}, f, indent=2, default=str)
     except Exception:
         pass
-    for node in (topo.master, topo.replica):
+    for node in topo.all_nodes():
         try:
             tail = node.read_log_tail(120)
             with open(os.path.join(report_dir, f"{node.name}_log_tail.txt"), "w", encoding="utf-8") as f:
@@ -115,7 +130,9 @@ def run_soak(cfg: SoakConfig) -> int:
 
     os.makedirs(cfg.report_dir, exist_ok=True)
     rng = random.Random(cfg.seed)
-    topo = MasterReplicaTopology(cfg)
+    topo: BaseTopology = (
+        ClusterTopology(cfg) if cfg.topology_kind == "cluster_3x2" else MasterReplicaTopology(cfg)
+    )
     shadow = ShadowModel()
     journal = OpJournal()
     latencies = LatencyTracker()
@@ -129,8 +146,9 @@ def run_soak(cfg: SoakConfig) -> int:
     deadline = start_ts + cfg.duration_sec
 
     print(
-        f"[soak] starting mode={cfg.mode} seed={cfg.seed} maxmemory={cfg.maxmemory_mb}MB "
-        f"duration={cfg.duration_sec}s workers={cfg.workers}+{cfg.replica_readers} "
+        f"[soak] starting mode={cfg.mode} profile={cfg.profile} seed={cfg.seed} "
+        f"maxmemory={cfg.maxmemory_mb}MB duration={cfg.duration_sec}s "
+        f"workers={cfg.workers}+{cfg.replica_readers} phases={cfg.phases} "
         f"report_dir={cfg.report_dir}",
         flush=True,
     )
@@ -141,15 +159,28 @@ def run_soak(cfg: SoakConfig) -> int:
         t0 = time.monotonic()
         topo.start()
         sampler.start()
-        mc = topo.master.connect(decode_responses=False, timeout=30.0)
-        try:
-            bootstrap_bloom(mc, cfg, shadow, rng)
-            bootstrap_json(mc, cfg, shadow, rng)
-            bootstrap_search(mc, cfg, shadow, rng)
-            bootstrap_noise(mc, cfg, shadow, rng)
-        finally:
-            mc.close()
-        topo.wait_repl_synced(timeout_sec=60.0)
+        if isinstance(topo, ClusterTopology):
+            mc = topo.connect_cluster(decode_responses=False, timeout=30.0)
+            ddl_c = topo.shards[0].primary.connect(decode_responses=False, timeout=30.0)
+            try:
+                bootstrap_bloom(mc, cfg, shadow, rng)
+                bootstrap_json(mc, cfg, shadow, rng)
+                bootstrap_search(mc, cfg, shadow, rng, ddl_conn=ddl_c)
+                bootstrap_noise(mc, cfg, shadow, rng)
+            finally:
+                ddl_c.close()
+                mc.close()
+            topo.wait_converged(timeout_sec=60.0)
+        else:
+            mc = topo.master.connect(decode_responses=False, timeout=30.0)
+            try:
+                bootstrap_bloom(mc, cfg, shadow, rng)
+                bootstrap_json(mc, cfg, shadow, rng)
+                bootstrap_search(mc, cfg, shadow, rng)
+                bootstrap_noise(mc, cfg, shadow, rng)
+            finally:
+                mc.close()
+            topo.wait_repl_synced(timeout_sec=60.0)
         phase_log.append(("P0_bootstrap", time.monotonic() - t0, f"shadow_keys={shadow.count()}"))
         print(f"[soak] P0_bootstrap done ({time.monotonic() - t0:.1f}s, keys={shadow.count()})", flush=True)
 
@@ -237,18 +268,37 @@ def run_soak(cfg: SoakConfig) -> int:
         pool.stop()
         pool = None
 
-        # Verify FLUSHALL reclaims memory cleanly and leaves 0 indices
-        mc = topo.master.connect(decode_responses=True, timeout=20.0)
-        try:
-            mc.flushall()
-            topo.wait_lazyfree_drained(timeout_sec=30.0)
-            topo.wait_repl_synced(timeout_sec=30.0)
-            rem_indices = mc.execute_command("FT._LIST")
-            if rem_indices:
-                raise AssertionError(f"P9: Indices remained after FLUSHALL: {rem_indices}")
-            end_mb = int(mc.info("memory").get("used_memory", 0)) / (1024.0 * 1024.0)
-        finally:
-            mc.close()
+        # Verify FLUSHALL reclaims memory cleanly and leaves 0 docs / 0 indices
+        end_mb = 0.0
+        for pnode in topo.primary_nodes():
+            mc = pnode.connect(decode_responses=True, timeout=20.0)
+            try:
+                mc.flushall()
+            finally:
+                mc.close()
+        topo.wait_lazyfree_drained(timeout_sec=30.0)
+        topo.wait_converged(timeout_sec=30.0)
+        if isinstance(topo, ClusterTopology):
+            # Cluster mode preserves schema definitions across FLUSHALL; verify 0 docs then DROPINDEX
+            p0 = topo.primary_nodes()[0].connect(decode_responses=True, timeout=20.0)
+            try:
+                for idx_name in list(p0.execute_command("FT._LIST")):
+                    cnt = int(p0.execute_command("FT.SEARCH", idx_name, "*", "LIMIT", "0", "0")[0])
+                    if cnt != 0:
+                        raise AssertionError(f"P9: Cluster index {idx_name} still has {cnt} docs after FLUSHALL")
+                    p0.execute_command("FT.DROPINDEX", idx_name)
+            finally:
+                p0.close()
+            topo.wait_converged(timeout_sec=30.0)
+        for pnode in topo.primary_nodes():
+            mc = pnode.connect(decode_responses=True, timeout=20.0)
+            try:
+                rem_indices = mc.execute_command("FT._LIST")
+                if rem_indices:
+                    raise AssertionError(f"P9: Indices remained on {pnode.name} after cleanup: {rem_indices}")
+                end_mb += int(mc.info("memory").get("used_memory", 0)) / (1024.0 * 1024.0)
+            finally:
+                mc.close()
         phase_log.append(("P9_final", time.monotonic() - t_p9, f"post_flush_mb={end_mb:.2f}"))
         print(f"[soak] P9_final PASS (post-FLUSHALL master={end_mb:.2f}MB)", flush=True)
 

@@ -165,6 +165,53 @@ tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/redis_search.so
 bash ci/run_benchmarks.sh
 ```
 
+## Full-Stack Soak Test
+
+全栈长稳测试（[ci/soak_full/](ci/soak_full/)，设计文档见 [doc/soak/full-stack-soak-design.md](doc/soak/full-stack-soak-design.md)）同时加载 `redis_json.so`、`redis_bloom.so`、`redis_search.so` 三个模块，通过**正交双轴参数** `--mode`（规模/时长）与 `--profile`（定向压测场景）驱动，独立于 `ci/run_tests.sh` 运行（需要本机安装 `redis-server` 与 Python `redis` 包）。
+
+### 启动方式
+
+```bash
+# 基本用法（脚本会在缺失 .so 时自动编译 build/）
+ci/run_full_soak.sh [smoke|mini|4g1h|full|marathon] [--profile <name>] [extra args...]
+
+# 1. 本地快速冒烟（~15-60s，128MB）
+ci/run_full_soak.sh smoke                              # 默认全栈综合 soak（1主1备，P2..P8）
+ci/run_full_soak.sh smoke --profile crash-recovery     # kill -9 崩溃恢复（AOF 回放 / 升备重连 / 截断 AOF）
+ci/run_full_soak.sh smoke --profile cluster-failover   # 3主3从 Cluster 故障迁移（MIGRATE / Failover / CLUSTERDOWN / FT.HYBRID / 跨节点游标）
+
+# 2. 中长时压测（1GB/1h、4GB/1h、4GB/24h、4GB/72h）
+ci/run_full_soak.sh mini --profile cluster-failover --seed 12345 --keep-on-fail
+ci/run_full_soak.sh 4g1h
+ci/run_full_soak.sh full --maxmemory-mb 4096 --duration 86400
+
+# 3. 也可以直接通过 Python 模块入口运行
+python3 -m ci.soak_full.orchestrator --mode smoke --profile cluster-failover --build-dir build
+```
+
+### 规模预设（`--mode`）
+
+| Mode | maxmemory | 时长 | Workers | 用途 |
+|---|---|---|---|---|
+| `smoke` | 128 MB | ~90s（1 轮） | 4 + 2 | 本地快速端到端验证 |
+| `mini` | 1 GB | 1h | 8 + 2 | PR 门禁 / 中等时长专项验证 |
+| `4g1h` | 4 GB | 1h | 16 + 4 | 快速 4GB 满载验收 |
+| `full` | 4 GB | 24h | 16 + 4 | Nightly 全栈长稳（默认） |
+| `marathon` | 4 GB | 72h | 16 + 4 | 发版前极限长稳 |
+
+### 定向场景（`--profile`）
+
+| Profile | 拓扑 | 覆盖重点 |
+|---|---|---|
+| `default` | 1 主 1 备 | 全栈均衡读写 + 过期（P2）/ 8 种淘汰策略（P3）/ 持久化（P4）/ 复制（P5）/ 切主（P6）/ 管理命令（P7）/ 碎片整理（P8） |
+| `crash-recovery` | 1 主 1 备 | `WAIT 1` 持久化屏障 + 随机 `kill -9` 主库 AOF 恢复（PS6）、旧主 `kill -9` 升备并重连同步（FO3）、截断 AOF 启动容错（PS7） |
+| `cluster-failover` | 3 主 3 从 Cluster | 并发读写 + 过期/淘汰叠加 live slot `MIGRATE`、单分片 `kill -9` Failover、单分片短暂不可达（`CLUSTERDOWN` 自愈）、跨分片 `FT.SEARCH` / `FT.AGGREGATE` / `FT.HYBRID` / 跨节点 `FT.CURSOR` |
+
+### 常用参数与产物
+
+- `--seed <int>`：固定随机种子以便复现；`--duration <sec>` / `--maxmemory-mb <mb>` / `--workers <n>` / `--phases <list>`：覆盖预设参数；`--keep-on-fail`：失败时保留 Redis 工作目录与日志供排查。
+- 每次运行结束后会在 `soak_reports/<mode>_<profile>_<timestamp>/` 生成 `report.md`、`metrics.csv`、`metrics.sqlite`（失败时额外输出 `op_journal_tail.log`、`failure_info_snapshot.json` 与各节点日志尾部）。
+
 ## Docker CI
 
 Docker CI 统一面向 **Redis 7**（离线构建，支持无外网环境；`ci/run_tests.sh` 在 Stage 1 完成 Normal + ASan 并行编译后，Stage 2 并行运行全部 **22 个**测试任务，60s soak 配置下约 60 秒完成）：

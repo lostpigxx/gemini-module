@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 
 ALL_CHAOS_PHASES = [
@@ -39,6 +39,8 @@ class ScaleBudget:
 @dataclasses.dataclass
 class SoakConfig:
     mode: str = "full"
+    profile: str = "default"
+    topology_kind: str = "master_replica"
     seed: int = 20261128
     duration_sec: int = 86400
     maxmemory_mb: int = 4096
@@ -49,6 +51,11 @@ class SoakConfig:
     steady_sec: int = 1800
     phase_sec: int = 600
     phases: List[str] = dataclasses.field(default_factory=lambda: list(ALL_CHAOS_PHASES))
+    workload_weights: Dict[str, float] = dataclasses.field(
+        default_factory=lambda: {"json": 0.28, "search": 0.34, "bloom": 0.26, "noise": 0.12}
+    )
+    extra_redis_conf: List[str] = dataclasses.field(default_factory=list)
+    min_recall_threshold: float = 0.65
     build_dir: str = "build"
     redis_server: str = "redis-server"
     report_dir: str = ""

@@ -18,6 +18,7 @@ class KeyRecord:
     module: str  # "json", "hash_idx", "json_idx", "vec", "bf", "cf", "cms", "topk", "tdigest", "noise"
     key_class: str  # "gold", "vol", "evc", "noise"
     version: int = 0
+    acked_version: int = 0  # Highest version confirmed durable via WAIT / fsync barrier
     digest: str = ""
     ttl_deadline: float = 0.0  # time.time() epoch seconds; 0 = no TTL
     meta: Dict[str, object] = dataclasses.field(default_factory=dict)
@@ -60,17 +61,53 @@ class ShadowModel:
         digest: str = "",
         ttl_deadline: float = 0.0,
         meta: Optional[Dict[str, object]] = None,
+        acked_version: Optional[int] = None,
     ) -> None:
         with self._lock:
+            prev = self._keys.get(key)
+            prev_acked = prev.acked_version if prev is not None else 0
+            eff_acked = prev_acked if acked_version is None else max(prev_acked, acked_version)
             self._keys[key] = KeyRecord(
                 key=key,
                 module=module,
                 key_class=key_class,
                 version=version,
+                acked_version=eff_acked,
                 digest=digest,
                 ttl_deadline=ttl_deadline,
                 meta=dict(meta) if meta else {},
             )
+
+    def mark_acked(self, keys: Optional[List[str]] = None) -> int:
+        """Advance acked_version = version for specified keys (or all gold keys)."""
+        count = 0
+        with self._lock:
+            targets = keys if keys is not None else list(self._keys.keys())
+            for k in targets:
+                rec = self._keys.get(k)
+                if rec is not None and (keys is not None or rec.key_class == "gold"):
+                    if rec.version > rec.acked_version:
+                        rec.acked_version = rec.version
+                        count += 1
+        return count
+
+    def snapshot_acked(self, key_class: str = "gold") -> List[KeyRecord]:
+        """Return copies of records that have been confirmed durable (acked_version > 0)."""
+        with self._lock:
+            return [
+                KeyRecord(
+                    key=r.key,
+                    module=r.module,
+                    key_class=r.key_class,
+                    version=r.version,
+                    acked_version=r.acked_version,
+                    digest=r.digest,
+                    ttl_deadline=r.ttl_deadline,
+                    meta=dict(r.meta),
+                )
+                for r in self._keys.values()
+                if r.acked_version > 0 and r.key_class == key_class
+            ]
 
     def update_ttl(self, key: str, ttl_deadline: float) -> None:
         with self._lock:
@@ -105,6 +142,7 @@ class ShadowModel:
                 module=rec.module,
                 key_class=rec.key_class,
                 version=rec.version,
+                acked_version=rec.acked_version,
                 digest=rec.digest,
                 ttl_deadline=rec.ttl_deadline,
                 meta=dict(rec.meta),
@@ -118,6 +156,7 @@ class ShadowModel:
                     module=r.module,
                     key_class=r.key_class,
                     version=r.version,
+                    acked_version=r.acked_version,
                     digest=r.digest,
                     ttl_deadline=r.ttl_deadline,
                     meta=dict(r.meta),
@@ -134,6 +173,7 @@ class ShadowModel:
                     module=r.module,
                     key_class=r.key_class,
                     version=r.version,
+                    acked_version=r.acked_version,
                     digest=r.digest,
                     ttl_deadline=r.ttl_deadline,
                     meta=dict(r.meta),

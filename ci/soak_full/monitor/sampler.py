@@ -10,7 +10,7 @@ import time
 from typing import Optional
 
 from ..config import SoakConfig
-from ..topology import MasterReplicaTopology
+from ..topology import BaseTopology
 
 
 FIELDS = [
@@ -33,7 +33,7 @@ FIELDS = [
 
 
 class TelemetrySampler:
-    def __init__(self, cfg: SoakConfig, topo: MasterReplicaTopology, report_dir: str):
+    def __init__(self, cfg: SoakConfig, topo: BaseTopology, report_dir: str):
         self.cfg = cfg
         self.topo = topo
         self.csv_path = os.path.join(report_dir, "metrics.csv")
@@ -71,7 +71,7 @@ class TelemetrySampler:
             while not self._stop_evt.is_set():
                 ts = time.time()
                 rows = []
-                for role, node in [("master", self.topo.master), ("replica", self.topo.replica)]:
+                for role, node in self.topo.labeled_nodes():
                     if not node.is_alive():
                         continue
                     try:
@@ -84,12 +84,13 @@ class TelemetrySampler:
                         used_mb = int(mem.get("used_memory", 0)) / (1024.0 * 1024.0)
                         rss_mb = int(mem.get("used_memory_rss", 0)) / (1024.0 * 1024.0)
                         frag = float(mem.get("mem_fragmentation_ratio", 0.0))
-                        if role == "master":
+                        is_primary = role == "master" or role.endswith("_primary")
+                        if is_primary:
                             self.max_used_mb = max(self.max_used_mb, used_mb)
                             self.max_frag_ratio = max(self.max_frag_ratio, frag)
                         off = int(
                             repl.get("master_repl_offset", 0)
-                            if role == "master"
+                            if is_primary
                             else repl.get("slave_repl_offset", 0)
                         )
                         rows.append(

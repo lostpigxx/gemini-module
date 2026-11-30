@@ -16,7 +16,7 @@ CATS = ["alpha", "beta", "gamma", "delta", "epsilon"]
 WORDS = ["fast", "redis", "search", "vector", "bloom", "json", "engine", "soak"]
 
 
-def create_core_indices(r: redis.Redis, cfg: SoakConfig) -> None:
+def create_core_indices(r: redis.Redis, cfg: SoakConfig, cluster_mode: bool = False) -> None:
     """Create the permanent soak indices (idempotent if already present)."""
     existing = set(
         x.decode() if isinstance(x, bytes) else str(x)
@@ -47,6 +47,7 @@ def create_core_indices(r: redis.Redis, cfg: SoakConfig) -> None:
             "FT.CREATE", "idx_v", "ON", "HASH", "PREFIX", "1", "vec:",
             "SCHEMA",
             "cat", "TAG",
+            "title", "TEXT",
             "emb", "VECTOR", "HNSW", "DIM", str(dim), "DISTANCE_METRIC", "L2",
             "M", "16", "EF_CONSTRUCTION", "128",
         )
@@ -55,16 +56,21 @@ def create_core_indices(r: redis.Redis, cfg: SoakConfig) -> None:
             "FT.CREATE", "idx_vflat", "ON", "HASH", "PREFIX", "1", "vec:",
             "SCHEMA",
             "cat", "TAG",
+            "title", "TEXT",
             "emb", "VECTOR", "FLAT", "DIM", str(dim), "DISTANCE_METRIC", "L2",
         )
-    # Alias + suggest + synonym + dict
+    # Alias + suggest + synonym + dict (best-effort in cluster mode where keys hash to specific slots)
     try:
         r.execute_command("FT.ALIASUPDATE", "alias_live", "idx_h")
     except Exception:
         pass
-    r.execute_command("FT.SYNUPDATE", "idx_h", "g_fast", "fast", "quick", "rapid")
-    r.execute_command("FT.SUGADD", "sug_soak", "redis search", 10.0, "PAYLOAD", "p1")
-    r.execute_command("FT.DICTADD", "dict_soak", "gemini", "soaktest")
+    try:
+        r.execute_command("FT.SYNUPDATE", "idx_h", "g_fast", "fast", "quick", "rapid")
+    except Exception:
+        pass
+    if not cluster_mode:
+        r.execute_command("FT.SUGADD", "sug_soak", "redis search", 10.0, "PAYLOAD", "p1")
+        r.execute_command("FT.DICTADD", "dict_soak", "gemini", "soaktest")
 
 
 def bootstrap_search(
@@ -72,15 +78,17 @@ def bootstrap_search(
     cfg: SoakConfig,
     shadow: ShadowModel,
     rng: random.Random,
+    ddl_conn: redis.Redis | None = None,
 ) -> None:
     """Create indices & populate HASH and VECTOR documents (testing both incremental and initial scan)."""
     b = cfg.budget
+    is_cluster = ddl_conn is not None
     # Populate half of HASH docs BEFORE creating idx_h (exercises initial scan)
     pre_count = b.hash_idx_keys // 2
     for i in range(pre_count):
         _write_hash_doc(r, shadow, rng, i, b.hash_idx_keys, version=1)
 
-    create_core_indices(r, cfg)
+    create_core_indices(ddl_conn or r, cfg, cluster_mode=is_cluster)
 
     # Populate remaining HASH docs AFTER creating idx_h (exercises keyspace notifications)
     for i in range(pre_count, b.hash_idx_keys):
@@ -146,8 +154,9 @@ def _write_vec_doc(
     kclass = "gold" if idx < total // 4 else ("vol" if idx < (total * 3) // 4 else "evc")
     key = f"vec:{kclass}:{idx}"
     cat = CATS[(idx + version) % len(CATS)]
+    title = f"{WORDS[(idx + version) % len(WORDS)]} {WORDS[(idx * 3 + version) % len(WORDS)]}"
     vbytes, _ = make_vec_bytes(key, version, cfg.budget.vec_dim)
-    r.hset(key, mapping={"_k": key, "_v": str(version), "cat": cat, "emb": vbytes})
+    r.hset(key, mapping={"_k": key, "_v": str(version), "cat": cat, "title": title, "emb": vbytes})
     ttl_dl = 0.0
     if kclass == "vol":
         ttl = rng.randint(60, 600)
@@ -165,6 +174,7 @@ def step_search_write(
     rng: random.Random,
     worker_id: int,
     num_workers: int,
+    read_conn: redis.Redis | None = None,
 ) -> str:
     b = cfg.budget
     choice = rng.randrange(10)
@@ -206,8 +216,8 @@ def step_search_write(
         journal.record(f"w{worker_id}", "HSET_VEC", key, f"v={ver}")
         return "search.vec_upsert"
 
-    # choice >= 7: read queries on master
-    return step_search_read(r, cfg, rng)
+    # choice >= 7: read queries on master (or routed coordinator in cluster mode)
+    return step_search_read(read_conn or r, cfg, rng)
 
 
 def step_search_read(
@@ -286,6 +296,100 @@ def step_search_read(
     if not info:
         raise AssertionError("FT.INFO idx_h returned empty")
     return "search.info"
+
+
+def step_cluster_search_read(
+    primary_conns: List[redis.Redis],
+    cfg: SoakConfig,
+    rng: random.Random,
+) -> str:
+    """Distributed search reads across cluster primaries: SEARCH, AGGREGATE, HYBRID, cross-node CURSOR."""
+    n = len(primary_conns)
+    coord = rng.randrange(n)
+    c = primary_conns[coord]
+    cat = rng.choice(CATS)
+    word = rng.choice(WORDS)
+    action = rng.randrange(6)
+
+    if action == 0:
+        res = c.execute_command(
+            "FT.SEARCH", "idx_h", f"@cat:{{{cat}}} @price:[100 8000]",
+            "SORTBY", "price", "DESC", "NOCONTENT", "LIMIT", "0", "25",
+        )
+        ids = res[1:]
+        if len(ids) != len(set(ids)):
+            raise AssertionError(f"Cluster FT.SEARCH idx_h returned duplicate doc_ids: {ids}")
+        return "cluster.ft_search_hash"
+
+    if action == 1:
+        res = c.execute_command(
+            "FT.SEARCH", "idx_j", f"@tags:{{{cat}}}",
+            "SORTBY", "price", "ASC", "NOCONTENT", "LIMIT", "0", "25",
+        )
+        ids = res[1:]
+        if len(ids) != len(set(ids)):
+            raise AssertionError(f"Cluster FT.SEARCH idx_j returned duplicate doc_ids: {ids}")
+        return "cluster.ft_search_json"
+
+    if action == 2:
+        qbytes, _ = make_vec_bytes(f"cq:{rng.randrange(1000)}", 1, cfg.budget.vec_dim)
+        q = "*=>[KNN 8 @emb $q]" if rng.random() < 0.5 else f"(@cat:{{{cat}}})=>[KNN 8 @emb $q]"
+        res = c.execute_command(
+            "FT.SEARCH", "idx_v", q,
+            "PARAMS", "2", "q", qbytes, "NOCONTENT", "DIALECT", "2",
+        )
+        ids = res[1:]
+        if len(ids) != len(set(ids)):
+            raise AssertionError(f"Cluster KNN returned duplicate doc_ids: {ids}")
+        return "cluster.knn"
+
+    if action == 3:
+        # Distributed FT.HYBRID (text + vector RRF)
+        qbytes, _ = make_vec_bytes(f"hq:{rng.randrange(1000)}", 1, cfg.budget.vec_dim)
+        res = c.execute_command(
+            "FT.HYBRID", "idx_v", "SEARCH", word,
+            "VSIM", "@emb", "$q", "KNN", "10",
+            "COMBINE", "RRF", "PARAMS", "2", "q", qbytes,
+            "NOCONTENT", "LIMIT", "0", "10", "DIALECT", "2",
+        )
+        ids = res[1:]
+        if len(ids) != len(set(ids)):
+            raise AssertionError(f"Cluster FT.HYBRID returned duplicate doc_ids: {ids}")
+        return "cluster.ft_hybrid"
+
+    if action == 4:
+        # Distributed FT.AGGREGATE Map-Reduce
+        res = c.execute_command(
+            "FT.AGGREGATE", "idx_h", "*",
+            "GROUPBY", "1", "@cat",
+            "REDUCE", "COUNT", "0", "AS", "cnt",
+            "REDUCE", "AVG", "1", "@price", "AS", "avg_p",
+            "SORTBY", "2", "@cat", "ASC",
+        )
+        if not isinstance(res, (list, tuple)):
+            raise AssertionError(f"Cluster FT.AGGREGATE unexpected reply: {res!r}")
+        return "cluster.ft_aggregate"
+
+    # action == 5: Cross-node FT.CURSOR (open on coord, READ on next shard, DEL on third shard)
+    res = c.execute_command(
+        "FT.AGGREGATE", "idx_h", "*",
+        "GROUPBY", "1", "@cat", "REDUCE", "COUNT", "0", "AS", "cnt",
+        "SORTBY", "2", "@cat", "ASC",
+        "WITHCURSOR", "COUNT", "2", "MAXIDLE", "5000",
+    )
+    if isinstance(res, (list, tuple)) and len(res) >= 2:
+        cid = int(res[1])
+        if cid > 0:
+            other = primary_conns[(coord + 1) % n]
+            third = primary_conns[(coord + 2) % n]
+            res2 = other.execute_command("FT.CURSOR", "READ", "idx_h", str(cid), "COUNT", "2")
+            cid2 = int(res2[1]) if isinstance(res2, (list, tuple)) and len(res2) >= 2 else 0
+            if cid2 > 0:
+                try:
+                    third.execute_command("FT.CURSOR", "DEL", "idx_h", str(cid2))
+                except redis.ResponseError:
+                    pass
+    return "cluster.cross_node_cursor"
 
 
 def exercise_temp_index_lifecycle(r: redis.Redis, tag: str) -> None:

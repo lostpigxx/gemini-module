@@ -10,9 +10,10 @@ from typing import Dict, List, Optional, Tuple
 
 import redis
 
+from ..cluster_topology import ClusterTopology, parse_kv_list
 from ..config import SoakConfig
 from ..shadow.model import ShadowModel, digest_obj, make_vec_bytes
-from ..topology import MasterReplicaTopology
+from ..topology import BaseTopology, MasterReplicaTopology
 from ..workload.runner import WorkerPool
 
 
@@ -52,7 +53,7 @@ class CheckpointVerifier:
     def __init__(
         self,
         cfg: SoakConfig,
-        topo: MasterReplicaTopology,
+        topo: BaseTopology,
         shadow: ShadowModel,
         pool: WorkerPool,
         rng: random.Random,
@@ -65,6 +66,8 @@ class CheckpointVerifier:
         self.baseline_points: List[Tuple[float, float]] = []  # (elapsed_hours, used_mb)
 
     def run_checkpoint(self, label: str, full_scan: bool = False) -> CheckpointResult:
+        if isinstance(self.topo, ClusterTopology):
+            return self._run_cluster_checkpoint(label, full_scan=full_scan)
         checks: Dict[str, str] = {}
         self.pool.pause(timeout_sec=20.0)
         mc: Optional[redis.Redis] = None
@@ -234,8 +237,10 @@ class CheckpointVerifier:
                     if f_ids:
                         recall_sum += len(h_ids & f_ids) / float(len(f_ids))
                 avg_recall = recall_sum / float(q_n)
-                if avg_recall < 0.65:
-                    raise AssertionError(f"I7: HNSW recall@{k} degraded to {avg_recall:.3f}")
+                if avg_recall < self.cfg.min_recall_threshold:
+                    raise AssertionError(
+                        f"I7: HNSW recall@{k} degraded to {avg_recall:.3f} < {self.cfg.min_recall_threshold:.2f}"
+                    )
                 checks["I7_knn_recall"] = f"PASS (recall@{k}={avg_recall:.3f})"
             else:
                 checks["I7_knn_recall"] = "SKIP (<10 vecs)"
@@ -273,23 +278,256 @@ class CheckpointVerifier:
             self.pool.resume()
 
     def record_baseline(self, start_ts: float, is_warmup: bool = False) -> float:
-        """Record steady-state dataset memory (excluding repl backlog) after draining lazyfree."""
-        self.topo.wait_lazyfree_drained(self.topo.master)
-        mc = self.topo.master.connect(decode_responses=True, timeout=10.0)
-        try:
-            if self.topo.master.is_jemalloc:
-                try:
-                    mc.execute_command("MEMORY", "PURGE")
-                except Exception:
-                    pass
-            mem = mc.info("memory")
-            used_mb = int(mem.get("used_memory_dataset", mem.get("used_memory", 0))) / (1024.0 * 1024.0)
-        finally:
-            mc.close()
+        """Record steady-state dataset memory (summed across primaries) after draining lazyfree."""
+        self.topo.wait_lazyfree_drained()
+        used_mb = 0.0
+        for pnode in self.topo.primary_nodes():
+            mc = pnode.connect(decode_responses=True, timeout=10.0)
+            try:
+                if pnode.is_jemalloc:
+                    try:
+                        mc.execute_command("MEMORY", "PURGE")
+                    except Exception:
+                        pass
+                mem = mc.info("memory")
+                used_mb += int(mem.get("used_memory_dataset", mem.get("used_memory", 0))) / (1024.0 * 1024.0)
+            finally:
+                mc.close()
         if not is_warmup:
             elapsed_h = max(1e-6, (time.time() - start_ts) / 3600.0)
             self.baseline_points.append((elapsed_h, used_mb))
         return used_mb
+
+    def _check_pair_digest(self, mc: redis.Redis, rc: redis.Redis, pair_label: str) -> str:
+        m_dig = mc.execute_command("DEBUG", "DIGEST")
+        r_dig = rc.execute_command("DEBUG", "DIGEST")
+        if m_dig == r_dig:
+            return "PASS"
+        diffs: List[str] = []
+        td_checked = 0
+        m_keys = set(mc.keys("*"))
+        r_keys = set(rc.keys("*"))
+        for k in sorted(m_keys - r_keys):
+            if mc.exists(k):
+                diffs.append(f"only_on_primary:{k!r}")
+                if len(diffs) >= 10:
+                    break
+        for k in sorted(r_keys - m_keys):
+            if rc.exists(k):
+                diffs.append(f"only_on_replica:{k!r}")
+                if len(diffs) >= 10:
+                    break
+        for k in sorted(m_keys & r_keys):
+            md = mc.execute_command("DEBUG", "DIGEST-VALUE", k)
+            rd = rc.execute_command("DEBUG", "DIGEST-VALUE", k)
+            if md == rd:
+                continue
+            ktype = mc.type(k)
+            if ktype == b"MBtdigest":
+                m_min = float(mc.execute_command("TDIGEST.MIN", k))
+                r_min = float(rc.execute_command("TDIGEST.MIN", k))
+                m_max = float(mc.execute_command("TDIGEST.MAX", k))
+                r_max = float(rc.execute_command("TDIGEST.MAX", k))
+                m_q50 = float(mc.execute_command("TDIGEST.QUANTILE", k, 0.5)[0])
+                r_q50 = float(rc.execute_command("TDIGEST.QUANTILE", k, 0.5)[0])
+                span = max(1.0, abs(m_max - m_min))
+                if (
+                    abs(m_min - r_min) > 1e-6
+                    or abs(m_max - r_max) > 1e-6
+                    or abs(m_q50 - r_q50) > 0.05 * span
+                ):
+                    diffs.append(f"td_semantic_diff:{k!r}")
+                td_checked += 1
+            elif ktype == b"MBtopk---":
+                m_top = mc.execute_command("TOPK.LIST", k)
+                r_top = rc.execute_command("TOPK.LIST", k)
+                if (not m_top) != (not r_top) or (m_top and m_top[0] != r_top[0]):
+                    diffs.append(f"topk_semantic_diff:{k!r}")
+                td_checked += 1
+            else:
+                diffs.append(f"val_diff:{k!r}(type={ktype!r})")
+            if len(diffs) >= 10:
+                break
+        if diffs:
+            raise AssertionError(f"I5 ({pair_label}): DEBUG DIGEST mismatch: {m_dig!r} != {r_dig!r}; diffs={diffs}")
+        return f"PASS(td={td_checked})"
+
+    def _run_cluster_checkpoint(self, label: str, full_scan: bool = False) -> CheckpointResult:
+        assert isinstance(self.topo, ClusterTopology)
+        checks: Dict[str, str] = {}
+        self.pool.pause(timeout_sec=20.0)
+        p_conns: List[redis.Redis] = []
+        r_conns: List[redis.Redis] = []
+        rc_client = None
+        paused_primaries: List[redis.Redis] = []
+        try:
+            # I1: All 6 cluster nodes alive & zero bug markers
+            for node in self.topo.all_nodes():
+                if not node.is_alive():
+                    raise AssertionError(f"I1: cluster node {node.name} is not alive")
+                bugs = node.check_log_for_bugs()
+                if bugs:
+                    raise AssertionError(f"I1: Bug markers in {node.name} log: {bugs[:3]}")
+            checks["I1_alive"] = "PASS(6/6)"
+
+            self.topo.wait_cluster_ok(timeout_sec=30.0)
+            if not self.topo.wait_converged(timeout_sec=30.0):
+                raise AssertionError("I14: Cluster replicas failed to converge during checkpoint")
+            self.topo.wait_lazyfree_drained(timeout_sec=20.0)
+
+            p_conns = [s.primary.connect(decode_responses=False, timeout=20.0) for s in self.topo.shards]
+            r_conns = [s.replica.connect(decode_responses=False, timeout=20.0) for s in self.topo.shards]
+            for rc in r_conns:
+                rc.execute_command("READONLY")
+
+            # Quiesce writes across all 3 primaries
+            for pc in p_conns:
+                pc.execute_command("CLIENT", "PAUSE", "30000", "WRITE")
+                paused_primaries.append(pc)
+            if not self.topo.wait_converged(timeout_sec=30.0):
+                raise AssertionError("I14: Cluster replicas failed to sync after CLIENT PAUSE")
+
+            # I5: Per-shard primary/replica DEBUG DIGEST consistency
+            for idx, (pc, rc) in enumerate(zip(p_conns, r_conns)):
+                self._check_pair_digest(pc, rc, f"shard{idx}")
+            checks["I5_cluster_repl"] = "PASS(3/3)"
+
+            # I6: Distributed index consistency across ALL 3 primaries + zero rejected RPC frames
+            for idx_name, pfx in [("idx_h", "hidx:"), ("idx_j", "jidx:"), ("idx_v", "vec:")]:
+                ks_before = sum(_count_prefix_keys(pc, pfx) for pc in p_conns)
+                counts = [_ft_total_docs(pc, idx_name) for pc in p_conns]
+                if any(c != ks_before for c in counts):
+                    ks_after = sum(_count_prefix_keys(pc, pfx) for pc in p_conns)
+                    for si, c in enumerate(counts):
+                        if not (ks_after <= c <= ks_before):
+                            raise AssertionError(
+                                f"I6: Shard {si} {idx_name} total {c} outside live cluster keyspace "
+                                f"{pfx}* bounds [{ks_after}, {ks_before}] (all_counts={counts})"
+                            )
+            for si, pc in enumerate(p_conns):
+                dbg = parse_kv_list(pc.execute_command("FT._DEBUG", "CLUSTER"))
+                rej = int(dbg.get("rpc_server_rejected_frames", 0))
+                if rej != 0:
+                    raise AssertionError(f"I6: Shard {si} rpc_server_rejected_frames={rej}")
+            checks["I6_cluster_index"] = "PASS"
+
+            # Unpause before RedisCluster client reads (CLIENT PAUSE WRITE allows reads anyway,
+            # but unpausing here keeps cluster client latency crisp)
+            for pc in paused_primaries:
+                try:
+                    pc.execute_command("CLIENT", "UNPAUSE")
+                except Exception:
+                    pass
+            paused_primaries.clear()
+
+            rc_client = self.topo.connect_cluster(decode_responses=False, timeout=15.0)
+
+            # I3 / I4: Sampled JSON verification via RedisCluster
+            json_recs = self.shadow.snapshot_by_module("json") + self.shadow.snapshot_by_module("json_idx")
+            sample = json_recs if full_scan else self.rng.sample(json_recs, min(len(json_recs), self.cfg.verify_sample_size))
+            for rec in sample:
+                raw = rc_client.execute_command("JSON.GET", rec.key, "$")
+                if raw is None:
+                    if rec.key_class == "gold" and not self.shadow.allkeys_eviction_active:
+                        raise AssertionError(f"I3: Gold JSON key missing in cluster: {rec.key}")
+                    continue
+                got = json.loads(raw)[0]
+                if got.get("_k") != rec.key or got.get("_v") != rec.version:
+                    raise AssertionError(
+                        f"I4: Cluster JSON mismatch on {rec.key}: got _v={got.get('_v')} expected={rec.version}"
+                    )
+                if rec.digest and digest_obj(got) != rec.digest:
+                    raise AssertionError(f"I4: Cluster JSON digest mismatch on {rec.key}")
+            checks["I3_I4_json"] = f"PASS ({len(sample)} checked)"
+
+            # I8: Sampled BF zero false negatives via RedisCluster
+            bf_recs = self.shadow.snapshot_by_module("bf")
+            bf_sample = bf_recs if full_scan else self.rng.sample(bf_recs, min(len(bf_recs), max(20, self.cfg.verify_sample_size // 4)))
+            for rec in bf_sample:
+                if not rc_client.exists(rec.key):
+                    if rec.key_class == "gold" and not self.shadow.allkeys_eviction_active:
+                        raise AssertionError(f"I3: Gold BF key missing in cluster: {rec.key}")
+                    continue
+                for item in rec.meta.get("items", []):
+                    if rc_client.execute_command("BF.EXISTS", rec.key, item) != 1:
+                        if rec.key_class == "gold" and not self.shadow.allkeys_eviction_active:
+                            raise AssertionError(f"I8: Cluster BF false negative on gold {rec.key} item={item}")
+                        if rc_client.exists(rec.key):
+                            raise AssertionError(f"I8: Cluster BF false negative on live {rec.key} item={item}")
+                        break
+            checks["I8_bloom"] = f"PASS ({len(bf_sample)} checked)"
+
+            # I7: Distributed HNSW vs FLAT recall check
+            vec_cnt = _ft_total_docs(p_conns[0], "idx_v")
+            if vec_cnt >= 10:
+                k = min(5, vec_cnt)
+                q_n = 10 if self.cfg.mode == "smoke" else 25
+                recall_sum = 0.0
+                for qi in range(q_n):
+                    qb, _ = make_vec_bytes(f"crecall:{label}:{qi}", 1, self.cfg.budget.vec_dim)
+                    h_res = p_conns[qi % len(p_conns)].execute_command(
+                        "FT.SEARCH", "idx_v", f"*=>[KNN {k} @emb $q EF_RUNTIME 256]",
+                        "PARAMS", "2", "q", qb, "NOCONTENT", "DIALECT", "2",
+                    )
+                    f_res = p_conns[(qi + 1) % len(p_conns)].execute_command(
+                        "FT.SEARCH", "idx_vflat", f"*=>[KNN {k} @emb $q]",
+                        "PARAMS", "2", "q", qb, "NOCONTENT", "DIALECT", "2",
+                    )
+                    h_ids = set(h_res[1:])
+                    f_ids = set(f_res[1:])
+                    if len(h_res[1:]) != len(h_ids):
+                        raise AssertionError(f"I7: Duplicate doc_ids in distributed KNN: {h_res[1:]}")
+                    for doc_id in h_ids:
+                        if not rc_client.exists(doc_id):
+                            raise AssertionError(f"I7: Distributed HNSW KNN returned deleted key {doc_id}")
+                    if f_ids:
+                        recall_sum += len(h_ids & f_ids) / float(len(f_ids))
+                avg_recall = recall_sum / float(q_n)
+                if avg_recall < self.cfg.min_recall_threshold:
+                    raise AssertionError(
+                        f"I7: Distributed HNSW recall@{k} degraded to {avg_recall:.3f} < {self.cfg.min_recall_threshold:.2f}"
+                    )
+                checks["I7_knn_recall"] = f"PASS (recall@{k}={avg_recall:.3f})"
+            else:
+                checks["I7_knn_recall"] = "SKIP (<10 vecs)"
+
+            p_mem = sum(int(pc.info("memory").get("used_memory", 0)) for pc in p_conns) / (1024.0 * 1024.0)
+            r_mem = sum(int(rc.info("memory").get("used_memory", 0)) for rc in r_conns) / (1024.0 * 1024.0)
+            return CheckpointResult(
+                label=label,
+                ts=time.time(),
+                passed=True,
+                checks=checks,
+                master_used_mb=p_mem,
+                replica_used_mb=r_mem,
+            )
+        except Exception as exc:
+            return CheckpointResult(
+                label=label,
+                ts=time.time(),
+                passed=False,
+                checks=checks,
+                master_used_mb=0.0,
+                replica_used_mb=0.0,
+                error=str(exc),
+            )
+        finally:
+            for pc in paused_primaries:
+                try:
+                    pc.execute_command("CLIENT", "UNPAUSE")
+                except Exception:
+                    pass
+            if rc_client is not None:
+                try:
+                    rc_client.close()
+                except Exception:
+                    pass
+            for c in p_conns + r_conns:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            self.pool.resume()
 
     def check_leak_regression(self) -> Tuple[bool, float]:
         """Compute OLS slope (MB/hour) across round baselines (I10)."""

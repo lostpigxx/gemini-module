@@ -103,7 +103,7 @@ def step_json(
         doc = json.loads(raw)[0]
         delta = rng.randint(1, 15)
         new_ver = doc["_v"] + 1
-        pipe = r.pipeline(transaction=True)
+        pipe = r.pipeline(transaction=not hasattr(r, "nodes_manager"))
         pipe.execute_command("JSON.NUMINCRBY", key, "$.price", str(delta))
         pipe.execute_command("JSON.SET", key, "$._v", str(new_ver))
         pipe.execute_command("JSON.TOGGLE", key, "$.flag")

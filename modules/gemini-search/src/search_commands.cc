@@ -166,6 +166,8 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
   if (RedisModule_SubscribeToServerEvent) {
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, OnLoadingEvent);
+    RedisModule_SubscribeToServerEvent(
+        ctx, RedisModuleEvent_ReplicationRoleChanged, OnReplicationRoleChanged);
   }
 
   static std::once_flag atfork_once;

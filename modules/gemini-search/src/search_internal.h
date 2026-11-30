@@ -180,6 +180,7 @@ void IndexJsonKey(RedisModuleCtx* ctx, IndexEntry& entry, const std::string& key
 int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event, RedisModuleString* key);
 void OnFlushDbEvent(RedisModuleCtx* ctx, RedisModuleEvent eid, uint64_t subevent, void* data);
 void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent eid, uint64_t subevent, void* data);
+void OnReplicationRoleChanged(RedisModuleCtx* ctx, RedisModuleEvent eid, uint64_t subevent, void* data);
 
 // Aggregation cursor & profile helpers (defined in search_agg_cmds.cc)
 void ReplyCursorBatch(RedisModuleCtx* ctx, uint64_t cursor_id, AggCursor& cursor);

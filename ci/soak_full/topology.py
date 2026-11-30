@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import abc
+import glob
 import os
 import shutil
 import socket
@@ -9,7 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import redis
 
@@ -91,18 +93,25 @@ class RedisNode:
         ]
         if replicaof is not None:
             lines.append(f"replicaof {replicaof[0]} {replicaof[1]}")
+        if self.cfg.extra_redis_conf:
+            lines.extend(self.cfg.extra_redis_conf)
         if extra_lines:
             lines.extend(extra_lines)
         with open(self.conf_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
-    def start(self, timeout_sec: float = 30.0) -> None:
+    def start(self, timeout_sec: float = 30.0, env: Optional[Dict[str, str]] = None) -> None:
         if self.proc is not None and self.proc.poll() is None:
             return
+        proc_env = None
+        if env:
+            proc_env = os.environ.copy()
+            proc_env.update(env)
         self.proc = subprocess.Popen(
             [self.cfg.redis_server, self.conf_path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            env=proc_env,
         )
         deadline = time.monotonic() + timeout_sec
         last_err: Optional[Exception] = None
@@ -215,10 +224,56 @@ class RedisNode:
                             break
         except OSError:
             pass
+        # Also scan sanitizer log files if present (for future Linux ASan profile)
+        for asan_log in sorted(glob.glob(os.path.join(self.workdir, "asan.log*"))):
+            try:
+                with open(asan_log, "r", encoding="utf-8", errors="replace") as f:
+                    for idx, line in enumerate(f, 1):
+                        if any(m in line for m in markers):
+                            hits.append(f"{os.path.basename(asan_log)}:{idx}: {line.strip()}")
+                            break
+            except OSError:
+                pass
         return hits
 
 
-class MasterReplicaTopology:
+class BaseTopology(abc.ABC):
+    """Minimal topology contract shared by standalone MasterReplica and future Cluster topologies."""
+
+    base_dir: str
+
+    @abc.abstractmethod
+    def start(self) -> None:
+        ...
+
+    @abc.abstractmethod
+    def stop(self) -> None:
+        ...
+
+    @abc.abstractmethod
+    def all_nodes(self) -> List[RedisNode]:
+        ...
+
+    @abc.abstractmethod
+    def primary_nodes(self) -> List[RedisNode]:
+        ...
+
+    @abc.abstractmethod
+    def wait_converged(self, timeout_sec: float = 30.0) -> bool:
+        ...
+
+    @abc.abstractmethod
+    def wait_lazyfree_drained(
+        self, node: Optional[RedisNode] = None, timeout_sec: float = 30.0
+    ) -> None:
+        ...
+
+    @abc.abstractmethod
+    def snapshot_info(self) -> Dict[str, Dict[str, object]]:
+        ...
+
+
+class MasterReplicaTopology(BaseTopology):
     """Coordinates a Master + Replica pair with fork mutex and role-swap support."""
 
     def __init__(self, cfg: SoakConfig, base_dir: Optional[str] = None):
@@ -333,6 +388,18 @@ class MasterReplicaTopology:
             if all_done:
                 return
             time.sleep(0.1)
+
+    def all_nodes(self) -> List[RedisNode]:
+        return [self.master, self.replica]
+
+    def primary_nodes(self) -> List[RedisNode]:
+        return [self.master]
+
+    def labeled_nodes(self) -> List[Tuple[str, RedisNode]]:
+        return [("master", self.master), ("replica", self.replica)]
+
+    def wait_converged(self, timeout_sec: float = 30.0) -> bool:
+        return self.wait_repl_synced(timeout_sec=timeout_sec)
 
     def swap_roles(self) -> None:
         with self.role_lock:

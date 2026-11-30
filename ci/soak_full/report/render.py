@@ -34,6 +34,7 @@ def render_report(
         "| Field | Value |",
         "|---|---|",
         f"| Mode | `{cfg.mode}` |",
+        f"| Profile | `{cfg.profile}` |",
         f"| Seed | `{cfg.seed}` |",
         f"| Maxmemory | `{cfg.maxmemory_mb} MB` |",
         f"| Workers | `{cfg.workers}` master + `{cfg.replica_readers}` replica |",
@@ -52,7 +53,7 @@ def render_report(
             "",
             f"```text\n{failure_reason}\n```",
             "",
-            f"Reproduce: `python3 -m ci.soak_full.orchestrator --mode {cfg.mode} --seed {cfg.seed} --build-dir {cfg.build_dir}`",
+            f"Reproduce: `python3 -m ci.soak_full.orchestrator --mode {cfg.mode} --profile {cfg.profile} --seed {cfg.seed} --build-dir {cfg.build_dir}`",
             "",
         ]
 

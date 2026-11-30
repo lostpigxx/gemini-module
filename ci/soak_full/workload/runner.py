@@ -10,16 +10,17 @@ from typing import Dict, List, Optional, Tuple
 
 import redis
 
+from ..cluster_topology import ClusterTopology
 from ..config import SoakConfig
 from ..shadow.model import OpJournal, ShadowModel
-from ..topology import MasterReplicaTopology
+from ..topology import BaseTopology, MasterReplicaTopology
 from .bloom_wl import step_bloom
 from .json_wl import step_json
 from .noise_wl import step_noise
-from .search_wl import step_search_read, step_search_write
+from .search_wl import step_cluster_search_read, step_search_read, step_search_write
 
 
-# Errors that are expected during specific chaos phases (OOM, LOADING, failover/restart)
+# Errors that are expected during specific chaos phases (OOM, LOADING, failover/restart, slot migrate)
 BENIGN_ERROR_SUBSTRINGS = (
     "OOM command not allowed",
     "command not allowed when used memory > 'maxmemory'",
@@ -32,6 +33,26 @@ BENIGN_ERROR_SUBSTRINGS = (
     "not found",
     "does not exist",
     "BUSY",
+    "MOVED",
+    "ASK",
+    "TRYAGAIN",
+    "CROSSSLOT",
+)
+
+TRANSIENT_CHAOS_SUBSTRINGS = (
+    "CLUSTERDOWN",
+    "Cluster down",
+    "ClusterDown",
+    "cluster is down",
+    "Connection closed",
+    "Broken pipe",
+    "peer",
+    "RPC",
+    "shard",
+    "Shard",
+    "unavailable",
+    "timed out",
+    "Timeout",
 )
 
 
@@ -90,7 +111,7 @@ class WorkerPool:
     def __init__(
         self,
         cfg: SoakConfig,
-        topo: MasterReplicaTopology,
+        topo: BaseTopology,
         shadow: ShadowModel,
         journal: OpJournal,
         latencies: LatencyTracker,
@@ -165,9 +186,16 @@ class WorkerPool:
         if isinstance(exc, (redis.ConnectionError, redis.TimeoutError)):
             return self.allow_transient_disconnect
         msg = str(exc)
-        return any(sub in msg for sub in BENIGN_ERROR_SUBSTRINGS)
+        if any(sub in msg for sub in BENIGN_ERROR_SUBSTRINGS):
+            return True
+        if self.allow_transient_disconnect and any(sub in msg for sub in TRANSIENT_CHAOS_SUBSTRINGS):
+            return True
+        return False
 
     def _master_worker(self, wid: int, proto: int) -> None:
+        if isinstance(self.topo, ClusterTopology):
+            self._cluster_write_worker(wid)
+            return
         rng = random.Random(self.cfg.seed + wid * 7919)
         conn: Optional[redis.Redis] = None
         cur_port = -1
@@ -194,12 +222,18 @@ class WorkerPool:
                     cur_port = target_port
 
                 t0 = time.monotonic()
-                r = rng.random()
-                if r < 0.28:
+                w = self.cfg.workload_weights
+                w_json = float(w.get("json", 0.28))
+                w_search = float(w.get("search", 0.34))
+                w_bloom = float(w.get("bloom", 0.26))
+                w_noise = float(w.get("noise", 0.12))
+                total_w = max(1e-9, w_json + w_search + w_bloom + w_noise)
+                r = rng.random() * total_w
+                if r < w_json:
                     fam = step_json(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                elif r < 0.62:
+                elif r < w_json + w_search:
                     fam = step_search_write(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                elif r < 0.88:
+                elif r < w_json + w_search + w_bloom:
                     fam = step_bloom(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
                 else:
                     fam = step_noise(conn, self.cfg, self.shadow, rng, wid, self.cfg.workers)
@@ -230,6 +264,9 @@ class WorkerPool:
                 pass
 
     def _replica_worker(self, rid: int, proto: int) -> None:
+        if isinstance(self.topo, ClusterTopology):
+            self._cluster_search_worker(rid)
+            return
         rng = random.Random(self.cfg.seed + 10000 + rid * 104729)
         conn: Optional[redis.Redis] = None
         cur_port = -1
@@ -281,3 +318,141 @@ class WorkerPool:
                 conn.close()
             except Exception:
                 pass
+
+    def _cluster_write_worker(self, wid: int) -> None:
+        assert isinstance(self.topo, ClusterTopology)
+        rng = random.Random(self.cfg.seed + wid * 7919)
+        rc = None
+        p_conns: List[redis.Redis] = []
+        cur_ports: Tuple[int, ...] = ()
+
+        def _close_all() -> None:
+            nonlocal rc, p_conns
+            if rc is not None:
+                try:
+                    rc.close()
+                except Exception:
+                    pass
+                rc = None
+            for c in p_conns:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            p_conns = []
+
+        while not self._stop_evt.is_set():
+            if not self._run_evt.is_set():
+                time.sleep(0.05)
+                continue
+
+            with self._pause_ack_lock:
+                if not self._run_evt.is_set():
+                    continue
+                self._in_flight += 1
+
+            try:
+                primaries = self.topo.primary_nodes()
+                ports = tuple(n.port for n in primaries)
+                if rc is None or cur_ports != ports or len(p_conns) != len(primaries):
+                    _close_all()
+                    rc = self.topo.connect_cluster(decode_responses=False, timeout=5.0)
+                    p_conns = [n.connect(decode_responses=False, timeout=5.0) for n in primaries]
+                    cur_ports = ports
+
+                t0 = time.monotonic()
+                w = self.cfg.workload_weights
+                w_json = float(w.get("json", 0.25))
+                w_search = float(w.get("search", 0.45))
+                w_bloom = float(w.get("bloom", 0.20))
+                w_noise = float(w.get("noise", 0.10))
+                total_w = max(1e-9, w_json + w_search + w_bloom + w_noise)
+                r = rng.random() * total_w
+                if r < w_json:
+                    fam = step_json(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
+                elif r < w_json + w_search:
+                    read_c = p_conns[rng.randrange(len(p_conns))]
+                    fam = step_search_write(
+                        rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers, read_conn=read_c
+                    )
+                elif r < w_json + w_search + w_bloom:
+                    fam = step_bloom(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
+                else:
+                    fam = step_noise(rc, self.cfg, self.shadow, rng, wid, self.cfg.workers)
+                self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
+            except AssertionError as ae:
+                if self.allow_transient_disconnect:
+                    self.latencies.record_error("cluster.transient_assert")
+                    _close_all()
+                    time.sleep(0.1)
+                else:
+                    self._record_fatal(f"cluster-worker-{wid}", ae)
+                    break
+            except Exception as exc:
+                if self._is_benign_error(exc):
+                    self.latencies.record_error(type(exc).__name__)
+                    _close_all()
+                    time.sleep(0.1)
+                else:
+                    self._record_fatal(f"cluster-worker-{wid}", exc)
+                    break
+            finally:
+                with self._pause_ack_lock:
+                    self._in_flight -= 1
+                    if self._in_flight == 0:
+                        self._all_idle.notify_all()
+        _close_all()
+
+    def _cluster_search_worker(self, rid: int) -> None:
+        assert isinstance(self.topo, ClusterTopology)
+        rng = random.Random(self.cfg.seed + 10000 + rid * 104729)
+        p_conns: List[redis.Redis] = []
+        cur_ports: Tuple[int, ...] = ()
+
+        def _close_conns() -> None:
+            nonlocal p_conns
+            for c in p_conns:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            p_conns = []
+
+        while not self._stop_evt.is_set():
+            if not self._run_evt.is_set():
+                time.sleep(0.05)
+                continue
+
+            with self._pause_ack_lock:
+                if not self._run_evt.is_set():
+                    continue
+                self._in_flight += 1
+
+            try:
+                primaries = self.topo.primary_nodes()
+                ports = tuple(n.port for n in primaries)
+                if not p_conns or cur_ports != ports:
+                    _close_conns()
+                    p_conns = [n.connect(decode_responses=False, timeout=5.0) for n in primaries]
+                    cur_ports = ports
+
+                t0 = time.monotonic()
+                fam = step_cluster_search_read(p_conns, self.cfg, rng)
+                self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
+            except AssertionError as ae:
+                self._record_fatal(f"cluster-search-{rid}", ae)
+                break
+            except Exception as exc:
+                if self._is_benign_error(exc) or isinstance(exc, (redis.ConnectionError, redis.TimeoutError)):
+                    self.latencies.record_error(f"cluster_read.{type(exc).__name__}")
+                    _close_conns()
+                    time.sleep(0.15)
+                else:
+                    self._record_fatal(f"cluster-search-{rid}", exc)
+                    break
+            finally:
+                with self._pause_ack_lock:
+                    self._in_flight -= 1
+                    if self._in_flight == 0:
+                        self._all_idle.notify_all()
+        _close_conns()
