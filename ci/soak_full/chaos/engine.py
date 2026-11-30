@@ -20,6 +20,8 @@ from ..shadow.model import OpJournal, ShadowModel, digest_obj, make_json_doc, ma
 from ..topology import BaseTopology, MasterReplicaTopology, RedisNode, find_free_port
 from ..workload.runner import WorkerPool
 from ..workload.search_wl import exercise_temp_index_lifecycle
+from .asan_concurrency import AsanConcurrencyChaosMixin
+from .extreme import ExtremeHnswChaosMixin
 
 
 EVICTION_POLICIES = [
@@ -34,7 +36,7 @@ EVICTION_POLICIES = [
 ]
 
 
-class ChaosEngine:
+class ChaosEngine(ExtremeHnswChaosMixin, AsanConcurrencyChaosMixin):
     def __init__(
         self,
         cfg: SoakConfig,
@@ -68,6 +70,15 @@ class ChaosEngine:
             "P_cluster_failover": self._p_cluster_failover,
             "P_cluster_outage": self._p_cluster_outage,
             "P_cluster_expire_evict": self._p_cluster_expire_evict,
+            "P_extreme_hnsw_churn": self._p_extreme_hnsw_churn,
+            "P_extreme_large_keys": self._p_extreme_large_keys,
+            "P_extreme_json_edge": self._p_extreme_json_edge,
+            "P_extreme_ddl_storm": self._p_extreme_ddl_storm,
+            "P_extreme_zipf_lfu": self._p_extreme_zipf_lfu,
+            "P_asan_client_kill": self._p_asan_client_kill,
+            "P_asan_lazyfree_race": self._p_asan_lazyfree_race,
+            "P_asan_ddl_query_race": self._p_asan_ddl_query_race,
+            "P_asan_defrag_race": self._p_asan_defrag_race,
         }
         fn = handlers.get(phase)
         if fn is None:

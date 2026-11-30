@@ -3,12 +3,16 @@
 # Intentionally NOT called by ci/run_tests.sh — trigger manually or from a nightly/release job.
 #
 # Usage:
-#   ci/run_full_soak.sh [smoke|mini|4g1h|full|marathon] [--profile default|crash-recovery|cluster-failover] [extra args...]
+#   ci/run_full_soak.sh [smoke|mini|4g1h|full|marathon] [--profile default|crash-recovery|cluster-failover|asan-concurrency|extreme-hnsw] [extra args...]
 #
 # Examples:
 #   ci/run_full_soak.sh smoke
 #   ci/run_full_soak.sh smoke --profile crash-recovery
 #   ci/run_full_soak.sh smoke --profile cluster-failover
+#   ci/run_full_soak.sh smoke --profile asan-concurrency
+#   BUILD_DIR=build_asan ci/run_full_soak.sh mini --profile asan-concurrency --duration 180
+#   ci/run_full_soak.sh smoke --profile extreme-hnsw
+#   ci/run_full_soak.sh mini --profile extreme-hnsw --maxmemory-mb 2048 --duration 240
 #   ci/run_full_soak.sh mini --profile crash-recovery --seed 12345 --keep-on-fail
 #   ci/run_full_soak.sh 4g1h
 #   ci/run_full_soak.sh full --maxmemory-mb 4096 --duration 86400

@@ -5,6 +5,7 @@ from __future__ import annotations
 import abc
 import glob
 import os
+import platform
 import shutil
 import socket
 import subprocess
@@ -16,6 +17,101 @@ from typing import Dict, List, Optional, Tuple
 import redis
 
 from .config import SoakConfig
+
+
+def _detect_so_sanitizer(so_path: str) -> str:
+    """Detect whether a module .so is linked against ASan or TSan."""
+    if not os.path.isfile(so_path):
+        return "none"
+    cmd = ["otool", "-L", so_path] if platform.system() == "Darwin" else ["ldd", so_path]
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=5)
+    except Exception:
+        return "none"
+    low = out.lower()
+    if "tsan" in low:
+        return "tsan"
+    if "asan" in low:
+        return "asan"
+    return "none"
+
+
+def _find_sanitizer_runtime(kind: str) -> Optional[str]:
+    """Locate the shared ASan/TSan runtime library for preloading into redis-server."""
+    if kind not in ("asan", "tsan"):
+        return None
+    is_mac = platform.system() == "Darwin"
+    if is_mac:
+        lib_name = (
+            "libclang_rt.asan_osx_dynamic.dylib"
+            if kind == "asan"
+            else "libclang_rt.tsan_osx_dynamic.dylib"
+        )
+        for cc in ("clang++", "clang"):
+            try:
+                p = subprocess.check_output(
+                    [cc, f"-print-file-name={lib_name}"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=5,
+                ).strip()
+                if p and os.path.isfile(p):
+                    return p
+            except Exception:
+                pass
+        return None
+    # Linux
+    lib_names = ("libasan.so", "libasan.so.8", "libasan.so.6") if kind == "asan" else ("libtsan.so", "libtsan.so.2")
+    for cc in ("clang++", "g++", "gcc"):
+        for ln in lib_names:
+            try:
+                p = subprocess.check_output(
+                    [cc, f"-print-file-name={ln}"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=5,
+                ).strip()
+                if p and os.path.isfile(p):
+                    return p
+            except Exception:
+                pass
+    return None
+
+
+def _build_sanitizer_env(cfg: SoakConfig, workdir: str) -> Dict[str, str]:
+    """Build sanitizer preload & option env vars for RedisNode.start()."""
+    kind = cfg.sanitizer
+    if kind == "auto":
+        for so in (cfg.search_so, cfg.json_so, cfg.bloom_so):
+            det = _detect_so_sanitizer(so)
+            if det != "none":
+                kind = det
+                break
+        else:
+            kind = "none"
+    if kind == "none":
+        return {}
+    env: Dict[str, str] = {}
+    rt = _find_sanitizer_runtime(kind)
+    if rt:
+        preload_var = "DYLD_INSERT_LIBRARIES" if platform.system() == "Darwin" else "LD_PRELOAD"
+        existing = os.environ.get(preload_var, "")
+        env[preload_var] = f"{rt}:{existing}" if existing else rt
+    if kind == "asan":
+        env["ASAN_OPTIONS"] = (
+            f"detect_leaks=0:halt_on_error=1:abort_on_error=1:"
+            f"log_path={os.path.join(workdir, 'asan.log')}"
+        )
+        env["UBSAN_OPTIONS"] = (
+            f"print_stacktrace=1:halt_on_error=1:"
+            f"log_path={os.path.join(workdir, 'ubsan.log')}"
+        )
+    elif kind == "tsan":
+        env["TSAN_OPTIONS"] = (
+            f"halt_on_error=1:second_deadlock_stack=1:"
+            f"log_path={os.path.join(workdir, 'tsan.log')}"
+        )
+    return env
 
 
 def find_free_port() -> int:
@@ -103,10 +199,13 @@ class RedisNode:
     def start(self, timeout_sec: float = 30.0, env: Optional[Dict[str, str]] = None) -> None:
         if self.proc is not None and self.proc.poll() is None:
             return
-        proc_env = None
-        if env:
+        proc_env: Optional[Dict[str, str]] = None
+        san_env = _build_sanitizer_env(self.cfg, self.workdir)
+        if san_env or env:
             proc_env = os.environ.copy()
-            proc_env.update(env)
+            proc_env.update(san_env)
+            if env:
+                proc_env.update(env)
         self.proc = subprocess.Popen(
             [self.cfg.redis_server, self.conf_path],
             stdout=subprocess.DEVNULL,
@@ -224,16 +323,17 @@ class RedisNode:
                             break
         except OSError:
             pass
-        # Also scan sanitizer log files if present (for future Linux ASan profile)
-        for asan_log in sorted(glob.glob(os.path.join(self.workdir, "asan.log*"))):
-            try:
-                with open(asan_log, "r", encoding="utf-8", errors="replace") as f:
-                    for idx, line in enumerate(f, 1):
-                        if any(m in line for m in markers):
-                            hits.append(f"{os.path.basename(asan_log)}:{idx}: {line.strip()}")
-                            break
-            except OSError:
-                pass
+        # Also scan sanitizer log files if present (ASan / UBSan / TSan)
+        for pat in ("asan.log*", "ubsan.log*", "tsan.log*"):
+            for san_log in sorted(glob.glob(os.path.join(self.workdir, pat))):
+                try:
+                    with open(san_log, "r", encoding="utf-8", errors="replace") as f:
+                        for idx, line in enumerate(f, 1):
+                            if any(m in line for m in markers) or "ERROR:" in line or "WARNING: ThreadSanitizer" in line:
+                                hits.append(f"{os.path.basename(san_log)}:{idx}: {line.strip()}")
+                                break
+                except OSError:
+                    pass
         return hits
 
 

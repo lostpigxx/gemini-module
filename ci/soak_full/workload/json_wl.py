@@ -10,6 +10,7 @@ import redis
 
 from ..config import SoakConfig
 from ..shadow.model import OpJournal, ShadowModel, digest_obj, make_json_doc
+from .zipf import pick_worker_index
 
 
 def bootstrap_json(
@@ -67,7 +68,7 @@ def step_json(
     b = cfg.budget
     indexed = rng.random() < 0.5
     total = b.json_idx_keys if indexed else b.json_plain_keys
-    idx = (worker_id + rng.randrange(max(1, total // max(1, num_workers))) * num_workers) % max(1, total)
+    idx = pick_worker_index(rng, total, worker_id, num_workers, cfg.zipf_alpha)
     kclass = "gold" if idx < total // 4 else ("vol" if idx < (total * 3) // 4 else "evc")
     prefix = "jidx" if indexed else "json"
     module = "json_idx" if indexed else "json"

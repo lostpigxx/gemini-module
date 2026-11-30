@@ -56,7 +56,12 @@ class SoakConfig:
     )
     extra_redis_conf: List[str] = dataclasses.field(default_factory=list)
     min_recall_threshold: float = 0.65
+    zipf_alpha: float = 0.0
+    hnsw_recall_k: int = 5
+    hnsw_max_mem_bloat_ratio: float = 2.5
+    large_key_unlink_max_ms: float = 250.0
     build_dir: str = "build"
+    sanitizer: str = "auto"  # "auto" | "none" | "asan" | "tsan"
     redis_server: str = "redis-server"
     report_dir: str = ""
     keep_on_fail: bool = False

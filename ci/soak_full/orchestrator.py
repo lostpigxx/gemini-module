@@ -61,6 +61,12 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
         help=f"Comma-separated chaos phases (default: {','.join(ALL_CHAOS_PHASES)})",
     )
     p.add_argument("--build-dir", type=str, default="build", help="Directory containing redis_*.so")
+    p.add_argument(
+        "--sanitizer",
+        choices=["auto", "none", "asan", "tsan"],
+        default="auto",
+        help="Sanitizer runtime preload & env options (default: auto-detect from .so linkage)",
+    )
     p.add_argument("--redis-server", type=str, default="redis-server")
     p.add_argument("--report-dir", type=str, default="")
     p.add_argument("--keep-on-fail", action="store_true", help="Keep workdir on failure for triage")
@@ -86,6 +92,7 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
     if args.phases is not None:
         cfg.phases = [s.strip() for s in args.phases.split(",") if s.strip()]
     cfg.build_dir = args.build_dir
+    cfg.sanitizer = args.sanitizer
     cfg.redis_server = args.redis_server
     cfg.keep_on_fail = args.keep_on_fail
 

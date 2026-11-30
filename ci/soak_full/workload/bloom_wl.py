@@ -10,6 +10,7 @@ import redis
 
 from ..config import SoakConfig
 from ..shadow.model import OpJournal, ShadowModel
+from .zipf import pick_worker_index
 
 
 def bootstrap_bloom(
@@ -82,8 +83,7 @@ def step_bloom(
     """Execute one randomized gemini-bloom operation and verify inline invariants."""
     b = cfg.budget
     choice = rng.randrange(10)
-    idx = worker_id + rng.randrange(max(1, b.bloom_keys // max(1, num_workers))) * num_workers
-    idx %= max(1, b.bloom_keys)
+    idx = pick_worker_index(rng, b.bloom_keys, worker_id, num_workers, cfg.zipf_alpha)
     kclass = "gold" if idx < b.bloom_keys // 4 else ("vol" if idx < (b.bloom_keys * 3) // 4 else "evc")
 
     if choice < 4:

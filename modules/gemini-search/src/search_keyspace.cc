@@ -634,7 +634,12 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
 }
 
 void OnFlushDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
-                    uint64_t subevent, void* /*data*/) {
+                    uint64_t subevent, void* data) {
+  auto* fi = static_cast<RedisModuleFlushInfo*>(data);
+  // Search indices only track DB 0; ignore FLUSHDB on other databases (e.g. SELECT 1; FLUSHDB).
+  if (fi != nullptr && fi->dbnum != -1 && fi->dbnum != 0) {
+    return;
+  }
   if (subevent == REDISMODULE_SUBEVENT_FLUSHDB_START) {
     g_pending_json_key_retries.clear();
     StopAllBackgroundIndexing(ctx);

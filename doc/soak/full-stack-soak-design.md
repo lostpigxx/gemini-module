@@ -530,13 +530,16 @@ ci/soak_full/
 
 | 优先级 | Profile | 拓扑 | 核心覆盖场景 | 状态 |
 |---|---|---|---|---|
-| 已落地 | `crash-recovery` | 1主1备 | 随机时刻 `kill -9` + AOF 恢复（PS6）、旧主 `kill -9` 升备与重连（FO3）、截断 AOF 容错（PS7）；后续补齐纯 RDB `kill -9` 恢复与跨版本兼容（PS9，`--prev-build-dir`） | PS6/FO3/PS7 已落地 |
-| P0（当前） | `cluster-failover` | 3主3从 Cluster | 持续读写 + 淘汰 + 过期叠加：slot `MIGRATE`、单分片主从 Failover、单分片短暂不可达（`CLUSTERDOWN` / 断链自愈）、跨分片 `FT.SEARCH` / `FT.AGGREGATE` / `FT.HYBRID` / `FT.CURSOR`；断言零重复 doc_id、跨分片总数一致、主从 digest 一致 | 实施中 |
-| P1 | `asan-concurrency` | 1主1备（Linux CI） | 1GB / 30min–1h，支持 ASan + UBSan / TSan 构建变体（`ENABLE_ASAN`/`ENABLE_UBSAN`/`ENABLE_TSAN`），重点压测 `lazyfree` bio、`SearchExecutor` 异步线程池、`CLIENT KILL` 取消 `BlockClient`、`activedefrag` 并发 | 规划中 |
-| P2 | `extreme-hnsw` | 1主1备 | 256MB Bloom + 4MB JSON（`UNLINK`/淘汰/RDB/AOF 延迟毛刺）、Zipf 热点流量、高频 DDL（`FT.CREATE` initial scan 并发写删 + `FT.ALTER` + `FT.DROPINDEX DD`）、HNSW 高频删插下的内存占比与 recall 退化检验 | 规划中 |
+| 已落地 | `crash-recovery` | 1主1备 | 随机时刻 `kill -9` + AOF 恢复（PS6）、旧主 `kill -9` 升备与重连（FO3）、截断 AOF 容错（PS7） | 已落地（PS6/FO3/PS7） |
+| 已落地 | `cluster-failover` | 3主3从 Cluster | 持续读写 + 淘汰 + 过期叠加：slot `MIGRATE`、单分片主从 Failover、单分片短暂不可达（`CLUSTERDOWN` / 断链自愈）、跨分片 `FT.SEARCH` / `FT.AGGREGATE` / `FT.HYBRID` / `FT.CURSOR`；断言零重复 doc_id、跨分片总数一致、主从 digest 一致 | 已落地 |
+| 已落地 | `asan-concurrency` | 1主1备（ASan/UBSan/TSan） | 支持 `ENABLE_ASAN`/`ENABLE_UBSAN`/`ENABLE_TSAN` 自动探测与 runtime 预加载（`DYLD_INSERT_LIBRARIES`/`LD_PRELOAD` + `ASAN_OPTIONS`/`UBSAN_OPTIONS`/`TSAN_OPTIONS`）；重点压测 `CLIENT KILL` 强杀在途 `BlockClient` / `SearchExecutor` 查询（AD12）、`lazyfree` bio 线程并发释放（`UNLINK`/`EXPIRE`/`FLUSHDB ASYNC` + `BGSAVE`）、`FT.ALTER`/`FT.DROPINDEX DD` 与在途异步查询/游标竞态、`activedefrag` / `MEMORY PURGE` 并发 | 已落地 |
+| 已落地 | `extreme-hnsw` | 1主1备 | 256MB Bloom + 4MB JSON（`UNLINK`/过期/RDB/AOF 延迟毛刺）、128 层深嵌套与数值边界、Zipf 热点流量（TopK/LFU 保留率）、高频 DDL（`FT.CREATE` initial scan 并发写删 + `FT.ALTER` + `FT.DROPINDEX DD`）、HNSW 高频删插下的内存占比与 recall@10 退化检验 | 已落地 |
 
-其它远期扩展：
-- 1 主 2 从 + Sentinel 自动故障转移
-- 网络故障注入（tc netem 延迟/丢包，toxiproxy 断链）
-- 磁盘故障注入（AOF 写满磁盘 → `-MISCONF` 路径）
-- 模块热操作：`MODULE UNLOAD`（预期被拒绝）、使用不同模块参数重启（如 json `COMPAT` 模式切换后加载旧 RDB）
+后续待办（已记录在案）：
+- **HNSW 长期删插退化深挖**：30–60min `extreme-hnsw` 长跑验证高频删插下 `recall@10` 收敛性与 tombstone 压缩/重建需求
+- **现有 Profile 缺口补齐**：`crash-recovery` 补齐纯 RDB `kill -9` 恢复与跨版本 RDB 兼容（PS9，`--prev-build-dir`）；三模块 `COMMAND INFO` 命令 flags 自动审计（§11 Q6：`write deny-oom` / `readonly`）
+- **远期生产故障扩展**：
+  - 1 主 2 从 + Redis Sentinel 自动故障转移
+  - 网络故障注入（tc netem 延迟/丢包，toxiproxy 断链，repl-backlog 溢出 RP4）
+  - 磁盘故障注入（AOF 写满磁盘 → `-MISCONF` 路径）
+  - 模块热操作：`MODULE UNLOAD`（预期被拒绝）、`SWAPDB`/`MOVE` 跨 DB 隔离（AD2）、不同模块参数重启（如 json `COMPAT` 模式切换后加载旧 RDB）

@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 import redis
 
+from ..chaos.extreme import parse_ft_info
 from ..cluster_topology import ClusterTopology, parse_kv_list
 from ..config import SoakConfig
 from ..shadow.model import ShadowModel, digest_obj, make_vec_bytes
@@ -215,10 +216,10 @@ class CheckpointVerifier:
                         break
             checks["I8_bloom"] = f"PASS ({len(bf_sample)} checked)"
 
-            # I7: HNSW vs FLAT recall@5 check
+            # I7: HNSW vs FLAT recall@K check + vector index memory observation
             vec_cnt = _ft_total_docs(mc, "idx_v")
             if vec_cnt >= 10:
-                k = min(5, vec_cnt)
+                k = min(self.cfg.hnsw_recall_k, vec_cnt)
                 q_n = 10 if self.cfg.mode == "smoke" else 30
                 recall_sum = 0.0
                 for qi in range(q_n):
@@ -241,7 +242,11 @@ class CheckpointVerifier:
                     raise AssertionError(
                         f"I7: HNSW recall@{k} degraded to {avg_recall:.3f} < {self.cfg.min_recall_threshold:.2f}"
                     )
-                checks["I7_knn_recall"] = f"PASS (recall@{k}={avg_recall:.3f})"
+                vinfo = parse_ft_info(mc.execute_command("FT.INFO", "idx_v"))
+                vec_sz = vinfo.get("vector_index_sz_mb", b"0")
+                if isinstance(vec_sz, bytes):
+                    vec_sz = vec_sz.decode(errors="replace")
+                checks["I7_knn_recall"] = f"PASS (recall@{k}={avg_recall:.3f}, vec_sz={vec_sz}MB)"
             else:
                 checks["I7_knn_recall"] = "SKIP (<10 vecs)"
 

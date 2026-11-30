@@ -7,7 +7,7 @@ overrides, and verification thresholds without duplicating orchestrator logic.
 from __future__ import annotations
 
 import dataclasses
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from .config import ALL_CHAOS_PHASES, SoakConfig
 
@@ -30,6 +30,9 @@ class ProfileSpec:
     )
     extra_redis_conf: List[str] = dataclasses.field(default_factory=list)
     min_recall_threshold: float = 0.65
+    zipf_alpha: float = 0.0
+    hnsw_recall_k: int = 5
+    vec_dim_override: Optional[int] = None
 
 
 PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
@@ -90,6 +93,69 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "aof-load-truncated yes",
         ],
     ),
+    "extreme-hnsw": ProfileSpec(
+        name="extreme-hnsw",
+        description=(
+            "Extreme data-shape & HNSW soak: high-frequency HNSW delete/insert churn with "
+            "recall@10 and memory-bloat checks, 256MB Bloom + 4MB JSON big-key latency spikes "
+            "(UNLINK/eviction/RDB/AOF), 128-level deep JSON nesting & numeric boundaries, "
+            "Zipf hotspot traffic + LFU retention, and high-frequency DDL (FT.CREATE initial "
+            "scan under concurrent writes/deletes + FT.ALTER + FT.DROPINDEX DD)."
+        ),
+        topology_kind="master_replica",
+        default_phases=[
+            "P_extreme_hnsw_churn",
+            "P_extreme_large_keys",
+            "P_extreme_json_edge",
+            "P_extreme_ddl_storm",
+            "P_extreme_zipf_lfu",
+        ],
+        workload_weights={
+            "json": 0.25,
+            "search": 0.45,
+            "bloom": 0.22,
+            "noise": 0.08,
+        },
+        extra_redis_conf=[
+            "aof-load-truncated yes",
+            "latency-monitor-threshold 20",
+        ],
+        min_recall_threshold=0.85,
+        zipf_alpha=1.2,
+        hnsw_recall_k=10,
+        vec_dim_override=128,
+    ),
+    "asan-concurrency": ProfileSpec(
+        name="asan-concurrency",
+        description=(
+            "ASan/UBSan/TSan concurrency & UAF soak: CLIENT KILL cancelling in-flight "
+            "BlockClient / SearchExecutor queries (AD12), lazyfree bio-thread free races "
+            "(UNLINK/EXPIRE/FLUSHDB ASYNC + BGSAVE), FT.DROPINDEX DD / FT.ALTER racing "
+            "against live async queries & cursors, and activedefrag / MEMORY PURGE "
+            "concurrency across all 3 modules."
+        ),
+        topology_kind="master_replica",
+        default_phases=[
+            "P_asan_client_kill",
+            "P_asan_lazyfree_race",
+            "P_asan_ddl_query_race",
+            "P_asan_defrag_race",
+        ],
+        workload_weights={
+            "json": 0.25,
+            "search": 0.45,
+            "bloom": 0.22,
+            "noise": 0.08,
+        },
+        extra_redis_conf=[
+            "aof-load-truncated yes",
+            "lazyfree-lazy-eviction yes",
+            "lazyfree-lazy-expire yes",
+            "lazyfree-lazy-server-del yes",
+            "lazyfree-lazy-user-del yes",
+            "lazyfree-lazy-user-flush yes",
+        ],
+    ),
 }
 
 
@@ -109,6 +175,10 @@ def apply_profile(cfg: SoakConfig, profile_name: str, phases_overridden: bool = 
     cfg.workload_weights = dict(spec.workload_weights)
     cfg.extra_redis_conf = list(spec.extra_redis_conf)
     cfg.min_recall_threshold = spec.min_recall_threshold
+    cfg.zipf_alpha = spec.zipf_alpha
+    cfg.hnsw_recall_k = spec.hnsw_recall_k
+    if spec.vec_dim_override is not None:
+        cfg.budget.vec_dim = 32 if cfg.mode == "smoke" else spec.vec_dim_override
     if not phases_overridden:
         cfg.phases = list(spec.default_phases)
     return cfg

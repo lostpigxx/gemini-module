@@ -100,11 +100,16 @@ Output files:
 | gemini-json | `build/redis_json.so` |
 | gemini-search | `build/redis_search.so` |
 
-### AddressSanitizer
+### Sanitizers (ASan / UBSan / TSan)
 
 ```bash
-cmake -B build -DENABLE_ASAN=ON
-cmake --build build -j$(nproc)
+# AddressSanitizer + UndefinedBehaviorSanitizer
+cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON
+cmake --build build_asan -j$(nproc)
+
+# ThreadSanitizer (mutually exclusive with ENABLE_ASAN)
+cmake -B build_tsan -DENABLE_TSAN=ON
+cmake --build build_tsan -j$(nproc)
 ```
 
 ## Load Modules
@@ -163,91 +168,125 @@ tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/redis_search.so
 ```bash
 # Run Release benchmarks for all 3 modules (bloom_bench / json_bench / search_bench)
 bash ci/run_benchmarks.sh
+bash ci/run_benchmarks.sh --out bench_report.md bloom json search
+
+# Cluster vs Standalone benchmark for gemini-search (15k docs, 128d HNSW, QTF bandwidth)
+python3 ci/search_cluster_bench.py ./build/redis_search.so
 ```
 
-## Full-Stack Soak Test
+## Soak Tests（长稳压测体系）
 
-全栈长稳测试（[ci/soak_full/](ci/soak_full/)，设计文档见 [doc/soak/full-stack-soak-design.md](doc/soak/full-stack-soak-design.md)）同时加载 `redis_json.so`、`redis_bloom.so`、`redis_search.so` 三个模块，通过**正交双轴参数** `--mode`（规模/时长）与 `--profile`（定向压测场景）驱动，独立于 `ci/run_tests.sh` 运行（需要本机安装 `redis-server` 与 Python `redis` 包）。
+项目提供**两层**长稳测试：
+1. **轻量级单模块 / Cluster Soak（`ci/*_soak_test.py`）**：已集成在 `ci/run_tests.sh` Stage 2 中，随 Docker CI 自动并行运行（30s–300s）。
+2. **全栈长稳框架（[ci/soak_full/](ci/soak_full/)）**：同时加载 `redis_json.so`、`redis_bloom.so`、`redis_search.so` 三个模块，独立于 `ci/run_tests.sh` 手动或定时触发（设计文档见 [doc/soak/full-stack-soak-design.md](doc/soak/full-stack-soak-design.md)）。
 
-### 启动方式
+### 1. 轻量级 Soak（单模块 / Cluster，含在 CI 中）
 
-```bash
-# 基本用法（脚本会在缺失 .so 时自动编译 build/）
-ci/run_full_soak.sh [smoke|mini|4g1h|full|marathon] [--profile <name>] [extra args...]
+| 脚本 | 覆盖范围 | 环境变量 / 默认时长 | 独立运行方式 |
+|---|---|---|---|
+| `ci/bloom_soak_test.py` | `BF`/`CF`/`CMS`/`TOPK`/`TDIGEST` 随机操作、不变量与内存稳定性 | `SOAK_DURATION_SEC`（默认 `300`）、`RESP_PROTOCOL=2\|3` | `SOAK_DURATION_SEC=60 python3 ci/bloom_soak_test.py ./build/redis_bloom.so` |
+| `ci/json_soak_test.py` | `JSON.*` 全命令、路径、RDB/内存一致性 | `SOAK_DURATION_SEC`（默认 `30`）、`RESP_PROTOCOL=2\|3` | `SOAK_DURATION_SEC=30 python3 ci/json_soak_test.py ./build/redis_json.so` |
+| `ci/search_soak_test.py` | `FT.*` 索引/查询/聚合/游标/向量不变量 | `SOAK_DURATION_SEC`（默认 `60`）、`RESP_PROTOCOL=2\|3` | `SOAK_DURATION_SEC=60 python3 ci/search_soak_test.py ./build/redis_search.so` |
+| `ci/search_cluster_soak_test.py` | 3 节点 Cluster 混合读写、分布式查询、跨节点游标与 `MIGRATE` | `SOAK_DURATION_SEC`（默认 `30`） | `SOAK_DURATION_SEC=30 python3 ci/search_cluster_soak_test.py ./build/redis_json.so ./build/redis_search.so` |
 
-# 1. 本地快速冒烟（~15-60s，128MB）
-ci/run_full_soak.sh smoke                              # 默认全栈综合 soak（1主1备，P2..P8）
-ci/run_full_soak.sh smoke --profile crash-recovery     # kill -9 崩溃恢复（AOF 回放 / 升备重连 / 截断 AOF）
-ci/run_full_soak.sh smoke --profile cluster-failover   # 3主3从 Cluster 故障迁移（MIGRATE / Failover / CLUSTERDOWN / FT.HYBRID / 跨节点游标）
+### 2. 全栈长稳框架（`ci/soak_full/`）
 
-# 2. 中长时压测（1GB/1h、4GB/1h、4GB/24h、4GB/72h）
-ci/run_full_soak.sh mini --profile cluster-failover --seed 12345 --keep-on-fail
-ci/run_full_soak.sh 4g1h
-ci/run_full_soak.sh full --maxmemory-mb 4096 --duration 86400
+通过**正交双轴参数** `--mode`（规模/时长）与 `--profile`（定向压测场景）驱动，需本机安装 `redis-server` 与 Python `redis` 包。
 
-# 3. 也可以直接通过 Python 模块入口运行
-python3 -m ci.soak_full.orchestrator --mode smoke --profile cluster-failover --build-dir build
-```
+#### 规模预设（`--mode`）
 
-### 规模预设（`--mode`）
+| Mode | maxmemory | 时长 | Workers（主 + 备） | 初始数据规模 | 用途 |
+|---|---|---|---|---|---|
+| `smoke` | 128 MB | ~90s（1 轮） | 4 + 2 | ~640 keys | 本地快速端到端验证 |
+| `mini` | 1 GB | 1h | 8 + 2 | ~25.5k keys | PR 门禁 / ASan 专项验证 |
+| `4g1h` | 4 GB | 1h | 16 + 4 | ~101k keys | 快速 4GB 满载验收 |
+| `full` | 4 GB | 24h | 16 + 4 | ~101k keys | Nightly 全栈长稳（默认） |
+| `marathon` | 4 GB | 72h | 16 + 4 | ~101k keys | 发版前极限长稳 |
 
-| Mode | maxmemory | 时长 | Workers | 用途 |
-|---|---|---|---|---|
-| `smoke` | 128 MB | ~90s（1 轮） | 4 + 2 | 本地快速端到端验证 |
-| `mini` | 1 GB | 1h | 8 + 2 | PR 门禁 / 中等时长专项验证 |
-| `4g1h` | 4 GB | 1h | 16 + 4 | 快速 4GB 满载验收 |
-| `full` | 4 GB | 24h | 16 + 4 | Nightly 全栈长稳（默认） |
-| `marathon` | 4 GB | 72h | 16 + 4 | 发版前极限长稳 |
-
-### 定向场景（`--profile`）
+#### 定向场景（`--profile`）
 
 | Profile | 拓扑 | 覆盖重点 |
 |---|---|---|
 | `default` | 1 主 1 备 | 全栈均衡读写 + 过期（P2）/ 8 种淘汰策略（P3）/ 持久化（P4）/ 复制（P5）/ 切主（P6）/ 管理命令（P7）/ 碎片整理（P8） |
 | `crash-recovery` | 1 主 1 备 | `WAIT 1` 持久化屏障 + 随机 `kill -9` 主库 AOF 恢复（PS6）、旧主 `kill -9` 升备并重连同步（FO3）、截断 AOF 启动容错（PS7） |
 | `cluster-failover` | 3 主 3 从 Cluster | 并发读写 + 过期/淘汰叠加 live slot `MIGRATE`、单分片 `kill -9` Failover、单分片短暂不可达（`CLUSTERDOWN` 自愈）、跨分片 `FT.SEARCH` / `FT.AGGREGATE` / `FT.HYBRID` / 跨节点 `FT.CURSOR` |
+| `asan-concurrency` | 1 主 1 备（ASan/UBSan/TSan） | 自动探测 `.so` 并预加载 Sanitizer 运行时；覆盖 `CLIENT KILL` 强杀在途 `BlockClient`/`SearchExecutor`（AD12）、`lazyfree` bio 并发释放（`UNLINK`/`EXPIRE`/`FLUSHDB ASYNC` + `BGSAVE`）、`FT.ALTER`/`FT.DROPINDEX DD` 与在途异步查询/游标竞态、`activedefrag`/`MEMORY PURGE` 并发 |
+| `extreme-hnsw` | 1 主 1 备 | HNSW 高频删插与 `recall@10` / 内存退化校验（非 smoke 自动 `dim=128`）、256MB Bloom + 4MB JSON 大 Key 延迟毛刺（`UNLINK`/过期/`BGSAVE`/`BGREWRITEAOF`）、128 层深嵌套与数值边界、Zipf 热点流量（TopK / `volatile-lfu` 保留率）、高频 DDL（`FT.CREATE` initial scan 并发写删 + `FT.ALTER` + `FT.DROPINDEX DD`） |
 
-### 常用参数与产物
+#### 启动示例
 
-- `--seed <int>`：固定随机种子以便复现；`--duration <sec>` / `--maxmemory-mb <mb>` / `--workers <n>` / `--phases <list>`：覆盖预设参数；`--keep-on-fail`：失败时保留 Redis 工作目录与日志供排查。
+```bash
+# 基本用法（脚本会在缺失 .so 时自动编译 build/）
+ci/run_full_soak.sh [smoke|mini|4g1h|full|marathon] [--profile <name>] [extra args...]
+
+# 1. 各 Profile 本地快速冒烟（~15-60s，128MB）
+ci/run_full_soak.sh smoke                              # 默认全栈综合 soak（P2..P8）
+ci/run_full_soak.sh smoke --profile crash-recovery     # kill -9 崩溃恢复
+ci/run_full_soak.sh smoke --profile cluster-failover   # 3主3从 Cluster 故障迁移
+ci/run_full_soak.sh smoke --profile asan-concurrency   # 并发与 UAF 竞态（标准构建）
+ci/run_full_soak.sh smoke --profile extreme-hnsw       # 极端数据形态与 HNSW 删插
+
+# 2. 真实 ASan + UBSan 并发压测（自动探测并注入 DYLD_INSERT_LIBRARIES / LD_PRELOAD）
+cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON && cmake --build build_asan --target redis_bloom redis_json redis_search -j$(nproc)
+BUILD_DIR=build_asan ci/run_full_soak.sh mini --profile asan-concurrency --duration 180 --steady-sec 15 --phase-sec 18
+
+# 3. 高密度 4GB 极端 HNSW / 大 Key 压测（10.1 万 key / 1 万 dim-128 向量 / 256MB Bloom + 4MB JSON）
+ci/run_full_soak.sh 4g1h --profile extreme-hnsw --duration 300 --steady-sec 20 --phase-sec 30
+
+# 4. 完整中长时 / 24h / 72h 压测
+ci/run_full_soak.sh mini --profile cluster-failover --seed 12345 --keep-on-fail
+ci/run_full_soak.sh 4g1h
+ci/run_full_soak.sh full --maxmemory-mb 4096 --duration 86400
+
+# 5. 直接通过 Python 模块入口运行
+python3 -m ci.soak_full.orchestrator --mode smoke --profile extreme-hnsw --build-dir build
+```
+
+#### 常用参数与产物
+
+- `--seed <int>`：固定随机种子以便复现；`--duration <sec>` / `--steady-sec <sec>` / `--phase-sec <sec>` / `--maxmemory-mb <mb>` / `--workers <n>` / `--replica-readers <n>` / `--phases <list>`：覆盖预设参数；`--sanitizer <auto|none|asan|tsan>`：控制 Sanitizer 运行时注入；`--keep-on-fail`：失败时保留 Redis 工作目录与日志供排查。
 - 每次运行结束后会在 `soak_reports/<mode>_<profile>_<timestamp>/` 生成 `report.md`、`metrics.csv`、`metrics.sqlite`（失败时额外输出 `op_journal_tail.log`、`failure_info_snapshot.json` 与各节点日志尾部）。
 
-## Docker CI
+## CI 与验证脚本总览（`ci/`）
 
-Docker CI 统一面向 **Redis 7**（离线构建，支持无外网环境；`ci/run_tests.sh` 在 Stage 1 完成 Normal + ASan 并行编译后，Stage 2 并行运行全部 **22 个**测试任务，60s soak 配置下约 60 秒完成）：
+Docker CI 统一面向 **Redis 7**（离线构建，支持无外网环境；`ci/run_tests.sh` 在 Stage 1 完成 Normal + ASan 并行编译与 GTest，Stage 2 并行运行全部 **22 个**集成/兼容/Cluster/Soak 任务，60s soak 配置下约 60 秒完成）：
 
 | 环境 | Redis | RedisBloom | Dockerfile |
 |---|---|---|---|
 | redis7 | 7.2.11 | 2.6.25 | `Dockerfile.redis7` |
 
-CI 运行以下全量测试：
+### `ci/` 目录脚本清单
 
-| 测试项 | 说明 |
-|---|---|
-| GTest + Fuzz（普通 & ASan） | `bloom_test`（13 套，含 `bloom_fuzz_test`）、`json_test`（6 套，含 `json_stress_test`）、`search_test`（21 套，含 `cluster_codec`/`cluster_rpc`/`cluster_merger`/`cluster_agg_reduce`） |
-| Tcl 集成测试 | 启动 Redis 7.2 加载模块，验证 `BF.*`、`CF.*`、`CMS.*`、`TOPK.*`、`TDIGEST.*`、`JSON.*`、`FT.*` |
-| Compat 对比测试 | 同时启动 gemini-bloom 和 RedisBloom 2.6.25，对比所有 `BF.*` 命令返回值（RESP3 + RESP2） |
-| RDB 迁移测试 | 4 方向 RDB 迁入迁出（RB→GB、GB→RB、GB→GB、RB→RB）及多跳链式迁移，验证 `BF.EXISTS` 100% 一致（RESP3 + RESP2） |
-| SDK 兼容测试 | `ci/sdk_compat_test.py`，使用 `redis-py` 高层 API 端到端验证三模块（RESP3 + RESP2） |
-| Cluster 集成测试 | `ci/cluster_test.py`（9 阶段）：3 节点路由/`MOVED`/`CROSSSLOT`/6 类型 `MIGRATE`，以及 `gemini-search` Phases 66–71（拓扑发现、RPC、DDL 回滚/自愈、3,000 文档单机黄金对拍、`FT.HYBRID`/BM25 DFS、`FT.AGGREGATE` 全 12 Reducer + 跨节点游标、500-slot 并发 `MIGRATE`、6 节点主从 `SIGKILL` Failover 与 `CLUSTER_AUTH_TOKEN`） |
-| Soak 长稳测试 | 持续运行 `gemini-bloom`、`gemini-json`、`gemini-search`（单机 RESP3/RESP2）及 `ci/search_cluster_soak_test.py`（3 节点 Cluster 混合读写/查询/游标/`MIGRATE`）验证不变量与内存无泄漏 |
+| 脚本 / 目录 | 类别 | 说明 | 独立运行方式 |
+|---|---|---|---|
+| `ci/run_all_envs.sh` | 一键 Docker CI | 构建 `Dockerfile.redis7` 镜像并执行容器内全量 `ci/run_tests.sh` | `bash ci/run_all_envs.sh`（可传 `SOAK_DURATION_SEC=30`） |
+| `ci/run_tests.sh` | 主 CI 编排 | Stage 1（Normal + ASan 编译与 GTest）+ Stage 2（22 个并行任务） | 容器内自动执行；本机也可 `BUILD_DIR=build bash ci/run_tests.sh`（需 `/opt/redisbloom.so`） |
+| `ci/bloom_compat_test.py` | 行为兼容对拍 | 同启 `gemini-bloom` 与 RedisBloom 2.6.25，逐命令对比 `BF.*` 返回值（RESP3/RESP2） | `python3 ci/bloom_compat_test.py ./build/redis_bloom.so /opt/redisbloom.so` |
+| `ci/bloom_migrate_test.py` | RDB 双向迁移 | 4 方向 RDB 迁入迁出（RB↔GB、同构、多跳链式）校验 `BF.EXISTS` 一致性 | `python3 ci/bloom_migrate_test.py ./build/redis_bloom.so /opt/redisbloom.so` |
+| `ci/sdk_compat_test.py` | SDK 端到端 | 使用 `redis-py` 高层 API 端到端验证三模块（RESP2 & RESP3） | `python3 ci/sdk_compat_test.py ./build/redis_bloom.so ./build/redis_json.so ./build/redis_search.so` |
+| `ci/cluster_test.py` | Cluster 集成 | 9 阶段 Redis 7 Cluster：路由/`MOVED`/`CROSSSLOT`/6 类型 `MIGRATE`、Search Phases 66–71（RPC、DDL 回滚/自愈、3k 文档黄金对拍、`FT.HYBRID`/DFS、`FT.AGGREGATE` 全 12 Reducer + 跨节点游标、500-slot `MIGRATE`、6 节点 `SIGKILL` Failover、`CLUSTER_AUTH_TOKEN`） | `python3 ci/cluster_test.py ./build/redis_bloom.so ./build/redis_json.so ./build/redis_search.so` |
+| `ci/*_soak_test.py` | 轻量 Soak | `bloom_soak_test.py`、`json_soak_test.py`、`search_soak_test.py`、`search_cluster_soak_test.py`（见上文 Soak 章节） | 见上文 Soak 表格 |
+| `ci/run_full_soak.sh` + `ci/soak_full/` | 全栈 Soak | 独立三模块全栈长稳与 5 个定向 Profile（不在 `run_tests.sh` 中自动运行） | `ci/run_full_soak.sh <mode> [--profile <name>]` |
+| `ci/run_benchmarks.sh` | 模块微基准 | 编译并运行 `bloom_bench` / `json_bench` / `search_bench`，支持输出 Markdown 报告 | `bash ci/run_benchmarks.sh [--out report.md]` |
+| `ci/search_cluster_bench.py` | Cluster 基准 | 15k 文档 / 128d HNSW 单机 vs 3 节点 Cluster 吞吐、协调延迟与 QTF 带宽基准 | `python3 ci/search_cluster_bench.py ./build/redis_search.so` |
 
-### 运行 Redis 7 CI
+### 运行 Redis 7 Docker CI
 
 ```bash
-# 构建并运行
+# 构建并运行全量 CI（默认 bloom 300s / json 30s / search 60s / cluster-soak 30s）
 docker build -f Dockerfile.redis7 -t gemini-module:redis7 .
 docker run --rm gemini-module:redis7
 
-# 缩短 soak 测试时间（默认 bloom 300s / json 30s / search 60s）
+# 缩短 CI 内轻量 soak 测试时间
 docker run --rm \
   -e SOAK_DURATION_SEC=30 \
   -e JSON_SOAK_DURATION_SEC=30 \
   -e SEARCH_SOAK_DURATION_SEC=30 \
+  -e CLUSTER_SOAK_DURATION_SEC=30 \
   gemini-module:redis7
 
 # 或通过脚本一键构建并运行
-bash ci/run_all_envs.sh
+SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 ```
 
 ### 离线构建

@@ -11,6 +11,7 @@ import redis
 
 from ..config import SoakConfig
 from ..shadow.model import OpJournal, ShadowModel, make_vec_bytes
+from .zipf import pick_worker_index
 
 CATS = ["alpha", "beta", "gamma", "delta", "epsilon"]
 WORDS = ["fast", "redis", "search", "vector", "bloom", "json", "engine", "soak"]
@@ -179,9 +180,14 @@ def step_search_write(
     b = cfg.budget
     choice = rng.randrange(10)
 
-    if choice < 4:
+    # Under extreme-hnsw, bias continuous search writes toward HNSW vector churn + KNN
+    hash_write_cutoff = 2 if cfg.profile == "extreme-hnsw" else 4
+    hash_del_choice = 2 if cfg.profile == "extreme-hnsw" else 4
+    vec_cutoff = 7
+
+    if choice < hash_write_cutoff:
         # Upsert HASH indexed doc
-        idx = (worker_id + rng.randrange(max(1, b.hash_idx_keys // max(1, num_workers))) * num_workers) % max(1, b.hash_idx_keys)
+        idx = pick_worker_index(rng, b.hash_idx_keys, worker_id, num_workers, cfg.zipf_alpha)
         kclass = "gold" if idx < b.hash_idx_keys // 4 else ("vol" if idx < (b.hash_idx_keys * 3) // 4 else "evc")
         key = f"hidx:{kclass}:{idx}"
         rec = shadow.get(key)
@@ -190,9 +196,9 @@ def step_search_write(
         journal.record(f"w{worker_id}", "HSET", key, f"v={ver}")
         return "search.hset"
 
-    if choice == 4:
+    if choice == hash_del_choice:
         # Delete non-gold HASH doc
-        idx = (worker_id + rng.randrange(max(1, b.hash_idx_keys // max(1, num_workers))) * num_workers) % max(1, b.hash_idx_keys)
+        idx = pick_worker_index(rng, b.hash_idx_keys, worker_id, num_workers, cfg.zipf_alpha)
         if idx >= b.hash_idx_keys // 4:
             kclass = "vol" if idx < (b.hash_idx_keys * 3) // 4 else "evc"
             key = f"hidx:{kclass}:{idx}"
@@ -201,12 +207,13 @@ def step_search_write(
             journal.record(f"w{worker_id}", "UNLINK", key)
         return "search.unlink_hash"
 
-    if choice < 7:
+    if choice < vec_cutoff:
         # Upsert/delete VECTOR doc
-        vidx = (worker_id + rng.randrange(max(1, b.vec_keys // max(1, num_workers))) * num_workers) % max(1, b.vec_keys)
+        vidx = pick_worker_index(rng, b.vec_keys, worker_id, num_workers, cfg.zipf_alpha)
         kclass = "gold" if vidx < b.vec_keys // 4 else ("vol" if vidx < (b.vec_keys * 3) // 4 else "evc")
         key = f"vec:{kclass}:{vidx}"
-        if kclass != "gold" and rng.random() < 0.25:
+        del_prob = 0.35 if cfg.profile == "extreme-hnsw" else 0.25
+        if kclass != "gold" and rng.random() < del_prob:
             r.unlink(key)
             shadow.delete(key)
             return "search.unlink_vec"
