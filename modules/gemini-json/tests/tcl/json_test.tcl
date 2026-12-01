@@ -433,6 +433,23 @@ test_error "JSON.ARRTRIM legacy non-array errors" {
   r JSON.ARRTRIM strdoc .msg 0 1
 } {*not an array*}
 
+test_error "JSON.GET empty path errors" {
+  r JSON.GET strdoc ""
+} {*empty path*}
+
+test_assert "Unsigned 64-bit integer preserves integer type and exact value" {
+  r JSON.SET u64doc $ {{"v":9223372036854775808,"max":18446744073709551615}}
+  set t1 [r JSON.TYPE u64doc $.v]
+  set t2 [r JSON.TYPE u64doc $.max]
+  set g1 [r JSON.GET u64doc $.v]
+  set g2 [r JSON.GET u64doc $.max]
+  r DEL u64doc
+  if {$t1 ne "integer"} { error "Expected integer for 2^63, got $t1" }
+  if {$t2 ne "integer"} { error "Expected integer for UINT64_MAX, got $t2" }
+  if {$g1 ne {[9223372036854775808]}} { error "Unexpected value for 2^63: $g1" }
+  if {$g2 ne {[18446744073709551615]}} { error "Unexpected value for UINT64_MAX: $g2" }
+}
+
 puts "\n=== JSON.NUMINCRBY ==="
 
 test "JSON.NUMINCRBY integer" {

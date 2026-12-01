@@ -57,6 +57,7 @@ public:
   static JsonValue* CreateNull();
   static JsonValue* CreateBool(bool v);
   static JsonValue* CreateInteger(int64_t v);
+  static JsonValue* CreateUnsigned(uint64_t v);
   static JsonValue* CreateNumber(double v);
   static JsonValue* CreateString(const char* data, uint32_t len);
   static JsonValue* CreateArray();
@@ -72,6 +73,9 @@ public:
   bool IsNull() const { return Type() == JsonType::kNull; }
   bool IsBool() const { return Type() == JsonType::kBool; }
   bool IsInteger() const { return Type() == JsonType::kInteger; }
+  bool IsUnsigned() const {
+    return Type() == JsonType::kInteger && (gen_.tag & kFlagUnsigned) != 0;
+  }
   bool IsNumber() const {
     JsonType t = Type();
     return t == JsonType::kNumber || t == JsonType::kInteger;
@@ -83,6 +87,7 @@ public:
 
   bool GetBool() const { return gen_.payload.bool_val; }
   int64_t GetInteger() const { return gen_.payload.int_val; }
+  uint64_t GetUnsigned() const { return gen_.payload.uint_val; }
   double GetNumber() const;
   std::string_view GetString() const {
     if (IsInlineString()) {
@@ -179,6 +184,7 @@ private:
   static constexpr uint8_t kFlagInlineStr = 0x10;
   static constexpr uint8_t kFlagIntArray = 0x20;
   static constexpr uint8_t kFlagDoubleArray = 0x40;
+  static constexpr uint8_t kFlagUnsigned = 0x80;
   static constexpr uint32_t kObjHashThreshold = 16;
 
   struct HeapStrData {
@@ -202,6 +208,7 @@ private:
   union Payload {
     bool bool_val;
     int64_t int_val;
+    uint64_t uint_val;
     double num_val;
     HeapStrData* str;
     ArrayHeader* arr;

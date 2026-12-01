@@ -42,8 +42,7 @@ TEST(PathParseTest, RootDot) {
 
 TEST(PathParseTest, EmptyPath) {
   auto r = ParsePath("");
-  EXPECT_EQ(r.error, nullptr);
-  EXPECT_TRUE(r.path.is_legacy);
+  EXPECT_NE(r.error, nullptr);
 }
 
 TEST(PathParseTest, DotKey) {

@@ -30,13 +30,15 @@ struct Writer {
   size_t indent_len = 0;
   size_t newline_len = 0;
   size_t space_len = 0;
+  bool compact = true;
 
   Writer(std::string& o, const SerializeOptions& op)
       : out(o),
         opts(op),
         indent_len(op.indent ? std::strlen(op.indent) : 0),
         newline_len(op.newline ? std::strlen(op.newline) : 0),
-        space_len(op.space ? std::strlen(op.space) : 0) {}
+        space_len(op.space ? std::strlen(op.space) : 0),
+        compact(indent_len == 0 && newline_len == 0 && space_len == 0) {}
 
   inline void WriteIndent() {
     if (newline_len > 0) out.append(opts.newline, newline_len);
@@ -90,8 +92,13 @@ struct Writer {
 
       case JsonType::kInteger: {
         char buf[32];
-        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v->GetInteger());
-        out.append(buf, static_cast<size_t>(ptr - buf));
+        if (v->IsUnsigned()) {
+          auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v->GetUnsigned());
+          out.append(buf, static_cast<size_t>(ptr - buf));
+        } else {
+          auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v->GetInteger());
+          out.append(buf, static_cast<size_t>(ptr - buf));
+        }
         break;
       }
 
@@ -118,7 +125,7 @@ struct Writer {
           char buf[32];
           for (uint32_t i = 0; i < len; i++) {
             if (i > 0) out.push_back(',');
-            WriteIndent();
+            if (!compact) WriteIndent();
             auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), data[i]);
             out.append(buf, static_cast<size_t>(ptr - buf));
           }
@@ -127,19 +134,20 @@ struct Writer {
           char buf[64];
           for (uint32_t i = 0; i < len; i++) {
             if (i > 0) out.push_back(',');
-            WriteIndent();
+            if (!compact) WriteIndent();
             size_t n = FormatJsonDouble(data[i], buf, sizeof(buf));
             out.append(buf, n);
           }
         } else {
+          JsonValue** items = v->ArrayData();
           for (uint32_t i = 0; i < len; i++) {
             if (i > 0) out.push_back(',');
-            WriteIndent();
-            WriteValue(v->ArrayGet(i));
+            if (!compact) WriteIndent();
+            WriteValue(items[i]);
           }
         }
         depth--;
-        WriteIndent();
+        if (!compact) WriteIndent();
         out.push_back(']');
         break;
       }
@@ -150,15 +158,24 @@ struct Writer {
         out.push_back('{');
         depth++;
         auto* entries = v->ObjectEntries();
-        for (uint32_t i = 0; i < len; i++) {
-          if (i > 0) out.push_back(',');
-          WriteIndent();
-          WriteString(entries[i].KeyData(), entries[i].KeyLen());
-          WriteColon();
-          WriteValue(entries[i].value);
+        if (compact) {
+          for (uint32_t i = 0; i < len; i++) {
+            if (i > 0) out.push_back(',');
+            WriteString(entries[i].KeyData(), entries[i].KeyLen());
+            out.push_back(':');
+            WriteValue(entries[i].value);
+          }
+        } else {
+          for (uint32_t i = 0; i < len; i++) {
+            if (i > 0) out.push_back(',');
+            WriteIndent();
+            WriteString(entries[i].KeyData(), entries[i].KeyLen());
+            WriteColon();
+            WriteValue(entries[i].value);
+          }
         }
         depth--;
-        WriteIndent();
+        if (!compact) WriteIndent();
         out.push_back('}');
         break;
       }
@@ -171,27 +188,62 @@ struct Writer {
     depth++;
     for (size_t i = 0; i < count; i++) {
       if (i > 0) out.push_back(',');
-      WriteIndent();
+      if (!compact) WriteIndent();
       WriteValue(items[i]);
     }
     depth--;
-    WriteIndent();
+    if (!compact) WriteIndent();
     out.push_back(']');
   }
 };
 
-static size_t EstimateReserve(const JsonValue* v) {
-  if (!v) return 8;
+static size_t EstimateReserve(const JsonValue* v, int depth = 0) {
+  if (!v) return 4;
   switch (v->Type()) {
+    case JsonType::kNull:
+      return 4;
+    case JsonType::kBool:
+      return 5;
+    case JsonType::kInteger:
+      return 12;
+    case JsonType::kNumber:
+      return 16;
     case JsonType::kString:
-      return v->GetString().size() + 4;
-    case JsonType::kArray:
-      return static_cast<size_t>(v->ArrayLen()) * 16 + 16;
-    case JsonType::kObject:
-      return static_cast<size_t>(v->ObjectLen()) * 32 + 16;
-    default:
-      return 32;
+      return v->GetString().size() + 2;
+    case JsonType::kArray: {
+      uint32_t len = v->ArrayLen();
+      if (len == 0) return 2;
+      if (v->IsIntArray()) return static_cast<size_t>(len) * 8 + 2;
+      if (v->IsDoubleArray()) return static_cast<size_t>(len) * 14 + 2;
+      if (depth >= 4) return static_cast<size_t>(len) * 16 + 2;
+      JsonValue** items = v->ArrayData();
+      uint32_t sample = len < 4 ? len : 4;
+      size_t sum = 0;
+      for (uint32_t i = 0; i < sample; i++) {
+        sum += EstimateReserve(items[i], depth + 1) + 1;
+      }
+      size_t avg = (sum + sample - 1) / sample;
+      size_t est = static_cast<size_t>(len) * avg + 2;
+      constexpr size_t kMaxPrealloc = 64ULL * 1024 * 1024;
+      return est > kMaxPrealloc ? kMaxPrealloc : est;
+    }
+    case JsonType::kObject: {
+      uint32_t len = v->ObjectLen();
+      if (len == 0) return 2;
+      if (depth >= 4) return static_cast<size_t>(len) * 24 + 2;
+      auto* entries = v->ObjectEntries();
+      uint32_t sample = len < 8 ? len : 8;
+      size_t sum = 0;
+      for (uint32_t i = 0; i < sample; i++) {
+        sum += entries[i].KeyLen() + 4 + EstimateReserve(entries[i].value, depth + 1);
+      }
+      size_t avg = (sum + sample - 1) / sample;
+      size_t est = static_cast<size_t>(len) * avg + 2;
+      constexpr size_t kMaxPrealloc = 64ULL * 1024 * 1024;
+      return est > kMaxPrealloc ? kMaxPrealloc : est;
+    }
   }
+  return 16;
 }
 
 } // namespace

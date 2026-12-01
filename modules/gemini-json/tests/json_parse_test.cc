@@ -442,9 +442,25 @@ TEST(JsonParseTest, Int64BoundariesAndPromotion) {
 
   auto rover = JsonParse("9223372036854775808");
   ASSERT_NE(rover.value, nullptr);
-  EXPECT_EQ(rover.value->Type(), JsonType::kNumber);
-  EXPECT_DOUBLE_EQ(rover.value->GetNumber(), 9223372036854775808.0);
+  EXPECT_TRUE(rover.value->IsInteger());
+  EXPECT_TRUE(rover.value->IsUnsigned());
+  EXPECT_EQ(rover.value->GetUnsigned(), 9223372036854775808ULL);
+  EXPECT_EQ(JsonSerialize(rover.value), "9223372036854775808");
   JsonValue::Destroy(rover.value);
+
+  auto rumax = JsonParse("18446744073709551615");
+  ASSERT_NE(rumax.value, nullptr);
+  EXPECT_TRUE(rumax.value->IsInteger());
+  EXPECT_TRUE(rumax.value->IsUnsigned());
+  EXPECT_EQ(rumax.value->GetUnsigned(), UINT64_MAX);
+  EXPECT_EQ(JsonSerialize(rumax.value), "18446744073709551615");
+  JsonValue::Destroy(rumax.value);
+
+  auto ruover = JsonParse("18446744073709551616");
+  ASSERT_NE(ruover.value, nullptr);
+  EXPECT_EQ(ruover.value->Type(), JsonType::kNumber);
+  EXPECT_DOUBLE_EQ(ruover.value->GetNumber(), 18446744073709551616.0);
+  JsonValue::Destroy(ruover.value);
 }
 
 TEST(JsonSerializeTest, IndependentFormattingAndControlHex) {

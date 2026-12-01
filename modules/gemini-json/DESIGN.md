@@ -36,18 +36,19 @@
 | `redis_json_module.cc` | `RedisModule_OnLoad` 与 `COMPAT` 模式开关 |
 | `rm_alloc.h` | `RedisModule_Alloc` / 标准分配器测试桩统一封装 |
 
-### 2.2 紧凑 DOM 内存布局（Phases 1–9）
-- **`JsonValue`（24 字节）**：
-  - 区分 `kNull`、`kBool`、`kInteger`（`int64_t`）、`kNumber`（`double`）、`kString`、`kArray`、`kObject`。
-  - **短字符串内联（SSO）**：`<= 21` 字节的字符串直接内联在 24B 节点中，零额外堆分配。
-  - **紧凑数值数组（Typed Numeric Array）**：纯整数数组（`kFlagIntArray`）与纯浮点/数值数组（`kFlagDoubleArray`）直接以连续 `int64_t[]` / `double[]`（8 字节/元素）存储，零子节点堆分配；支持无损 `int -> double` 自动提升（`|v| <= 2^53`）、遇到超精度整数或非数值元素时透明按需退化（`EnsureBoxedArray`），并在 Parser、Serializer、Clone、Destroy、Defrag、Digest、RDB 二进制持久化（`kTagIntArray`/`kTagDoubleArray`）、`JSON.ARR*`/`JSON.RESP` 全路径走零装箱快路径。
-- **`ObjEntry`（32 字节）与有序哈希对象**：
-  - **短键内联（SKO）**：`<= 15` 字节的对象键直接内联在 `ObjEntry` 内部，消除数组套对象（如数千条同结构记录）中海量字段名的独立堆分配碎片。
-  - 对象同时维护插入顺序数组 `entries` 与 2 的幂开放寻址哈希索引 `hash_idx`，保证按插入顺序遍历的同时实现均摊 $O(1)$ 查找/更新/删除（墓碑标记 + 阈值压缩）。
+### 2.2 紧凑 DOM 内存布局（Phases 1–10）
+- **`JsonValue`（16 字节，直接命中 jemalloc 16B size class）**：
+  - 区分 `kNull`、`kBool`、`kInteger`（`int64_t` 与 `kFlagUnsigned` 标记的 `uint64_t` 精确大整数，零额外内存）、`kNumber`（`double`，序列化保真补 `.0`）、`kString`、`kArray`、`kObject`。
+  - **短字符串内联（SSO）**：`<= 13` 字节的字符串直接内联在 16B 节点中，零额外堆分配；堆字符串（`HeapStrData`）与数组（`ArrayHeader`）采用 8B 头 + 数据单次连续分配，空容器零额外分配。
+  - **紧凑数值数组（Typed Numeric Array）**：纯整数数组（`kFlagIntArray`）与纯浮点/数值数组（`kFlagDoubleArray`）直接以连续 `int64_t[]` / `double[]`（8 字节/元素）存储，零子节点堆分配；支持无损 `int -> double` 自动提升（`|v| <= 2^53`）、遇到超精度整数或非数值元素时透明按需退化（`EnsureBoxedArray`），并在 Parser、Serializer、Clone、Destroy、Defrag、Digest、RDB 二进制持久化（`kTagIntArray`/`kTagDoubleArray`/`kTagUnsigned`）、`JSON.ARR*`/`JSON.RESP` 全路径走零装箱快路径。
+- **`ObjectData`（24B 头 + 内联 `ObjEntry[]`）与有序哈希对象**：
+  - `ObjectData` 与 `ObjEntry[]`（32B/槽，含 `<= 15B` 短键内联 SKO）合并为**单次连续分配**，彻底省去每对象独立分配 `ObjectData` 的开销；解析结束时自动调用 `ObjectShrinkToFit()` / `ArrayShrinkToFit()` 消除 2× 几何扩容残留空槽。
+  - 对象在字段数 `> 16`（`kObjHashThreshold = 16`）时按 `0.75` 最大负载因子建立 2 的幂开放寻址哈希索引 `hash_idx`，小对象零哈希表开销，大对象保持按插入顺序遍历与均摊 $O(1)$ 查找/更新/删除（墓碑标记 + 阈值压缩）。
 
 ### 2.3 SWAR / SIMD Parser & Serializer
 - `json_simd.h` 提供 `FindNextSpecialInString`（检测 `"`、`\`、`< 0x20`、`>= 0x80`）与 `FindNextEscapeInSerialize`（检测 `"`、`\`、`< 0x20`）。
 - 编译期自动分派 ARM64 NEON（16B/step）、x86-64 SSE2（16B/step）或通用 64-bit SWAR（8B/step），尾部不足向量宽度安全落回标量循环，ASan/UBSan 零越界。
+- 序列化器通过抽样递归估算容量（`EstimateReserve`）一次预分配目标缓冲区，并在无缩进紧凑模式下走无分支快路径；浮点数通过 `FormatJsonDouble` 保证最短表示无 `.`/`e` 时自动补 `.0`，确保 `COMPAT` RDB 与 AOF 重写后不丢失 `number`/`integer` 类型区分。
 
 ### 2.4 JSONPath 与 RFC 9535 过滤引擎
 - **路径缓存**：所有 `JSON.*` 命令统一通过 `ParsePathCached` 复用解析后的 `JsonPath` AST，热路径解析开销接近零。
@@ -82,17 +83,18 @@
 
 | 指标 | 实测结果 |
 |---|---:|
-| `sizeof(JsonValue)` / `sizeof(ObjEntry)` | `24 B` / `32 B`（`<=21B` SSO / `<=15B` SKO） |
-| 100k 整数数组 DOM 内存（Typed Array） | **`1,024 KB`**（`10.5 B/elem`，精确容量 `8.0 B/elem`，较装箱 `3,367 KB` 省 **69.6%**） |
+| `sizeof(JsonValue)` / `sizeof(ObjEntry)` | `16 B` / `32 B`（`<=13B` SSO / `<=15B` SKO，单次分配 `ObjectData+ObjEntry[]`） |
+| 100k 整数数组 DOM 内存（Typed Array） | **`800 KB`**（`8.0 B/elem`，含 `ShrinkToFit`，较装箱省 **75%+**） |
 | Parse small (`~110 B`) / large (`~1 MB`) | `347.5 MB/s` / `316.3 MB/s` |
-| Parse / Serialize 256 KB clean string (SIMD) | `20.3 GB/s` / `24.4 GB/s` |
-| Serialize escaped (`~200 KB`) | `1,417 MB/s` |
+| Parse / Serialize 256 KB clean string (SIMD) | `20.3 GB/s` / `25.5 GB/s` |
+| Serialize large (`~1 MB`) / escaped (`~200 KB`) | `591 MB/s` / `1,480 MB/s` |
+| Object build (`5k keys`) | `118.3 us/op` |
 | Path cached + eval (`$.records[150].name`) | `0.03 us/op` |
-| RDB Binary / Text Load (`~50 KB`) | `115.1 us/op` / `97.1 us/op` |
+| RDB Binary / Text Load (`~50 KB`) | `99.9 us/op` / `97.1 us/op` |
 
 详细演进记录见 [audit-and-optimization-plan.md](../../doc/gemini-json/audit-and-optimization-plan.md) 与 [optimization-plan-v2.md](../../doc/gemini-json/optimization-plan-v2.md)。
 
 ### 4.2 测试矩阵
-- **GTest（普通 + ASan/UBSan）**：6 套单测（`json_value_test`、`json_parse_test`、`json_path_test`、`json_rdb_test`、`json_asan_test`、`json_stress_test`），含 RDB 截断/篡改模糊测试。
-- **Tcl 集成测试**：`modules/gemini-json/tests/tcl/json_test.tcl`（120+ 用例，含 `COPY`、`activedefrag`、KeySpecs、Compat RDB、Typed Numeric Arrays）。
-- **SDK 兼容、Cluster & Soak**：`ci/sdk_compat_test.py`（`redis-py` RESP2/RESP3）、`ci/cluster_test.py`（3 节点 Redis 7 Cluster 路由、`MOVED`、`CROSSSLOT` 与 `MIGRATE`）与 `ci/json_soak_test.py`（RESP2/RESP3 长稳压测）。
+- **GTest（普通 + ASan/UBSan）**：6 套单测（`json_value_test`、`json_parse_test`、`json_path_test`、`json_rdb_test`、`json_asan_test`、`json_stress_test`），含 RDB 截断/篡改模糊测试、浮点 `.0` 保真与 `uint64_t` 大整数边界单测。
+- **Tcl 集成测试**：`modules/gemini-json/tests/tcl/json_test.tcl`（137 用例，含 `COPY`、`activedefrag`、KeySpecs、Compat RDB、Typed Numeric Arrays、空路径/legacy 严格报错与 `uint64_t` 保真）。
+- **SDK 兼容、Cluster & Soak**：`ci/sdk_compat_test.py`（`redis-py` RESP2/RESP3）、`ci/json_cluster_test.py`（3 节点 Redis 7 Cluster `COMPAT` 路由、`MOVED`、`CROSSSLOT` 与 `MIGRATE`）、`ci/cluster_test.py` 与 `ci/json_soak_test.py`（RESP2/RESP3 长稳压测）。

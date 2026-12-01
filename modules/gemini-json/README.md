@@ -4,8 +4,8 @@ RedisJSON-compatible JSON data type (`redis_json.so`) for **Redis 7** with RFC 9
 
 ## Highlights
 
-- **Compact DOM**: 24-byte `JsonValue` with inline SSO strings (≤21 bytes), 32-byte SKO object entries, and contiguous typed numeric arrays (`int64_t[]` / `double[]`, 8 B/element) with transparent lazy boxing.
-- **SIMD Parser & Serializer**: ARM NEON, x86-64 SSE2, and SWAR fast paths.
+- **Compact DOM**: 16-byte `JsonValue` (matching jemalloc's 16B size class) with inline SSO strings (≤13 bytes), exact `int64_t`/`uint64_t` integers, single-allocation `ObjectData + ObjEntry[]` (32B SKO entries) with post-parse shrink-to-fit, and contiguous typed numeric arrays (`int64_t[]` / `double[]`, 8 B/element) with transparent lazy boxing.
+- **SIMD Parser & Serializer**: ARM NEON, x86-64 SSE2, and SWAR fast paths with sampling pre-allocation and float `.0` type fidelity across `JSON.GET`, `COMPAT` RDB, and AOF rewrite.
 - **RFC 9535 JSONPath**: Supports both modern `$`-rooted paths and legacy `.`-rooted paths, filter expressions, and functions (`length`, `count`, `match`, `search`) with LRU path cache and precompiled regexes.
 - **Dual-Mode RDB & Integration**: Native binary RDB and RedisJSON `COMPAT` text mode, Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
 
@@ -56,6 +56,9 @@ cmake --build build --target json_test
 
 # Integration tests (TCL)
 tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/redis_json.so
+
+# 3-node Redis Cluster tests (COMPAT mode, MOVED, CROSSSLOT, MIGRATE)
+python3 ci/json_cluster_test.py ./build/redis_json.so
 ```
 
 - Architecture & DOM/SIMD design: [DESIGN.md](DESIGN.md)

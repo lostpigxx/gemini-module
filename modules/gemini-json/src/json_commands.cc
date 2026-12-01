@@ -696,6 +696,7 @@ static int CmdArrIndex(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) 
       }
       const int64_t* data = arr_val->IntArrayData();
       if (search_val->Type() == JsonType::kInteger) {
+        if (search_val->IsUnsigned()) return -1;
         int64_t target = search_val->GetInteger();
         for (int64_t i = s; i < e; i++) {
           if (data[i] == target) return static_cast<long long>(i);
@@ -1169,7 +1170,7 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     return RedisModule_ReplyWithError(ctx, "ERR value must be a number");
   }
   double incr = incr_val->GetNumber();
-  bool incr_is_int = incr_val->IsInteger();
+  bool incr_is_int = incr_val->IsInteger() && !incr_val->IsUnsigned();
   int64_t incr_int = incr_is_int ? incr_val->GetInteger() : 0;
   JsonValue::Destroy(incr_val);
 
@@ -1177,7 +1178,7 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
 
   auto IncrementValue = [&](JsonValue* v, bool& overflow) -> JsonValue* {
     overflow = false;
-    if (v->IsInteger() && incr_is_int) {
+    if (v->IsInteger() && !v->IsUnsigned() && incr_is_int) {
       int64_t old_val = v->GetInteger();
       if ((incr_int > 0 && old_val > INT64_MAX - incr_int) ||
           (incr_int < 0 && old_val < INT64_MIN - incr_int)) {
@@ -1265,7 +1266,7 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     return RedisModule_ReplyWithError(ctx, "ERR value must be a number");
   }
   double mult = mult_val->GetNumber();
-  bool mult_is_int = mult_val->IsInteger();
+  bool mult_is_int = mult_val->IsInteger() && !mult_val->IsUnsigned();
   int64_t mult_int = mult_is_int ? mult_val->GetInteger() : 0;
   JsonValue::Destroy(mult_val);
 
@@ -1273,7 +1274,7 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
 
   auto MultiplyValue = [&](JsonValue* v, bool& overflow) -> JsonValue* {
     overflow = false;
-    if (v->IsInteger() && mult_is_int) {
+    if (v->IsInteger() && !v->IsUnsigned() && mult_is_int) {
       int64_t prod = 0;
       if (!__builtin_mul_overflow(v->GetInteger(), mult_int, &prod)) {
         return JsonValue::CreateInteger(prod);
@@ -1852,7 +1853,12 @@ static void ReplyResp(RedisModuleCtx* ctx, const JsonValue* v, int depth = 0) {
       RedisModule_ReplyWithSimpleString(ctx, v->GetBool() ? "true" : "false");
       break;
     case JsonType::kInteger:
-      RedisModule_ReplyWithLongLong(ctx, v->GetInteger());
+      if (v->IsUnsigned()) {
+        auto s = JsonSerialize(v);
+        RedisModule_ReplyWithStringBuffer(ctx, s.data(), s.size());
+      } else {
+        RedisModule_ReplyWithLongLong(ctx, v->GetInteger());
+      }
       break;
     case JsonType::kNumber: {
       auto s = JsonSerialize(v);

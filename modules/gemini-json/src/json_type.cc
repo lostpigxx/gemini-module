@@ -49,7 +49,12 @@ void DigestNode(RedisModuleDigest* digest, const JsonValue* v, int depth = 0) {
       RedisModule_DigestAddLongLong(digest, v->GetBool() ? 1 : 0);
       break;
     case JsonType::kInteger:
-      RedisModule_DigestAddLongLong(digest, v->GetInteger());
+      if (v->IsUnsigned()) {
+        RedisModule_DigestAddLongLong(digest, 1);
+        RedisModule_DigestAddLongLong(digest, static_cast<long long>(v->GetUnsigned()));
+      } else {
+        RedisModule_DigestAddLongLong(digest, v->GetInteger());
+      }
       break;
     case JsonType::kNumber: {
       double d = v->GetNumber();
@@ -125,6 +130,7 @@ enum : uint64_t {
   kTagObject      = 7,
   kTagIntArray    = 8,
   kTagDoubleArray = 9,
+  kTagUnsigned    = 10,
 };
 
 static void BinarySave(RedisModuleIO* rdb, const JsonValue* v, int depth = 0) {
@@ -140,8 +146,13 @@ static void BinarySave(RedisModuleIO* rdb, const JsonValue* v, int depth = 0) {
       RedisModule_SaveUnsigned(rdb, v->GetBool() ? kTagTrue : kTagFalse);
       break;
     case JsonType::kInteger:
-      RedisModule_SaveUnsigned(rdb, kTagInteger);
-      RedisModule_SaveSigned(rdb, v->GetInteger());
+      if (v->IsUnsigned()) {
+        RedisModule_SaveUnsigned(rdb, kTagUnsigned);
+        RedisModule_SaveUnsigned(rdb, v->GetUnsigned());
+      } else {
+        RedisModule_SaveUnsigned(rdb, kTagInteger);
+        RedisModule_SaveSigned(rdb, v->GetInteger());
+      }
       break;
     case JsonType::kNumber:
       RedisModule_SaveUnsigned(rdb, kTagDouble);
@@ -209,6 +220,11 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
       int64_t val = RedisModule_LoadSigned(rdb);
       if (HasIoError(rdb)) return nullptr;
       return JsonValue::CreateInteger(val);
+    }
+    case kTagUnsigned: {
+      uint64_t val = RedisModule_LoadUnsigned(rdb);
+      if (HasIoError(rdb)) return nullptr;
+      return JsonValue::CreateUnsigned(val);
     }
     case kTagDouble: {
       double val = RedisModule_LoadDouble(rdb);

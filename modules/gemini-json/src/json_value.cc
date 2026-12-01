@@ -95,6 +95,17 @@ JsonValue* JsonValue::CreateInteger(int64_t n) {
   return v;
 }
 
+JsonValue* JsonValue::CreateUnsigned(uint64_t n) {
+  if (n <= static_cast<uint64_t>(INT64_MAX)) {
+    return CreateInteger(static_cast<int64_t>(n));
+  }
+  auto* v = AllocValue();
+  if (!v) return nullptr;
+  v->gen_.tag = MakeTag(JsonType::kInteger, kFlagUnsigned);
+  v->gen_.payload.uint_val = n;
+  return v;
+}
+
 JsonValue* JsonValue::CreateNumber(double n) {
   auto* v = AllocValue();
   if (!v) return nullptr;
@@ -274,7 +285,8 @@ static JsonValue* CloneDepth(const JsonValue* v, int depth) {
     case JsonType::kBool:
       return JsonValue::CreateBool(v->GetBool());
     case JsonType::kInteger:
-      return JsonValue::CreateInteger(v->GetInteger());
+      return v->IsUnsigned() ? JsonValue::CreateUnsigned(v->GetUnsigned())
+                             : JsonValue::CreateInteger(v->GetInteger());
     case JsonType::kNumber:
       return JsonValue::CreateNumber(v->GetNumber());
     case JsonType::kString: {
@@ -334,7 +346,10 @@ JsonValue* JsonValue::Clone() const {
 }
 
 double JsonValue::GetNumber() const {
-  if (Type() == JsonType::kInteger) return static_cast<double>(gen_.payload.int_val);
+  if (Type() == JsonType::kInteger) {
+    return IsUnsigned() ? static_cast<double>(gen_.payload.uint_val)
+                        : static_cast<double>(gen_.payload.int_val);
+  }
   return gen_.payload.num_val;
 }
 
@@ -574,7 +589,7 @@ bool JsonValue::ArrayAppendDouble(double val) {
 
 bool JsonValue::ArrayAppend(JsonValue* child) {
   if (child && (ArrayLen() == 0 || IsTypedArray())) {
-    if (child->Type() == JsonType::kInteger) {
+    if (child->Type() == JsonType::kInteger && !child->IsUnsigned()) {
       int64_t v = child->GetInteger();
       if (ArrayAppendInt(v)) {
         Destroy(child);
@@ -602,7 +617,7 @@ bool JsonValue::ArrayInsert(uint32_t index, JsonValue* child) {
   uint32_t cur_len = ArrayLen();
   if (index > cur_len) return false;
   if (IsTypedArray()) {
-    if (child && IsIntArray() && child->Type() == JsonType::kInteger) {
+    if (child && IsIntArray() && child->Type() == JsonType::kInteger && !child->IsUnsigned()) {
       if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
       ArrayHeader* arr = gen_.payload.arr;
       int64_t* data = arr->Ints();
@@ -1100,6 +1115,7 @@ void JsonValue::Clear() {
       break;
     }
     case JsonType::kInteger:
+      gen_.tag = MakeTag(JsonType::kInteger);
       gen_.payload.int_val = 0;
       break;
     case JsonType::kNumber:
@@ -1179,18 +1195,30 @@ static bool IntEqualsDouble(int64_t i, double d) {
   return static_cast<int64_t>(d) == i;
 }
 
+static bool UintEqualsDouble(uint64_t u, double d) {
+  if (!std::isfinite(d)) return false;
+  if (std::trunc(d) != d) return false;
+  constexpr double kMaxUint64ExclusiveD = 18446744073709551616.0;
+  if (d < 0.0 || d >= kMaxUint64ExclusiveD) return false;
+  return static_cast<uint64_t>(d) == u;
+}
+
 static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
   if (!a || !b || depth > kMaxJsonDepth) return false;
   if (a == b) return true;
 
   if (a->Type() == JsonType::kInteger && b->Type() == JsonType::kInteger) {
-    return a->GetInteger() == b->GetInteger();
+    if (a->IsUnsigned() != b->IsUnsigned()) return false;
+    return a->IsUnsigned() ? (a->GetUnsigned() == b->GetUnsigned())
+                           : (a->GetInteger() == b->GetInteger());
   }
   if (a->Type() == JsonType::kInteger && b->Type() == JsonType::kNumber) {
-    return IntEqualsDouble(a->GetInteger(), b->GetNumber());
+    return a->IsUnsigned() ? UintEqualsDouble(a->GetUnsigned(), b->GetNumber())
+                           : IntEqualsDouble(a->GetInteger(), b->GetNumber());
   }
   if (a->Type() == JsonType::kNumber && b->Type() == JsonType::kInteger) {
-    return IntEqualsDouble(b->GetInteger(), a->GetNumber());
+    return b->IsUnsigned() ? UintEqualsDouble(b->GetUnsigned(), a->GetNumber())
+                           : IntEqualsDouble(b->GetInteger(), a->GetNumber());
   }
 
   if (a->Type() != b->Type()) return false;
@@ -1235,7 +1263,7 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
             const JsonValue* bv = b->ArrayGet(i);
             if (!bv) return false;
             if (bv->Type() == JsonType::kInteger) {
-              if (a->IntArrayData()[i] != bv->GetInteger()) return false;
+              if (bv->IsUnsigned() || a->IntArrayData()[i] != bv->GetInteger()) return false;
             } else if (bv->Type() == JsonType::kNumber) {
               if (!IntEqualsDouble(a->IntArrayData()[i], bv->GetNumber())) return false;
             } else {
@@ -1247,7 +1275,10 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
             if (bv->Type() == JsonType::kNumber) {
               if (!NumbersEqual(a->DoubleArrayData()[i], bv->GetNumber())) return false;
             } else if (bv->Type() == JsonType::kInteger) {
-              if (!IntEqualsDouble(bv->GetInteger(), a->DoubleArrayData()[i])) return false;
+              bool eq = bv->IsUnsigned()
+                            ? UintEqualsDouble(bv->GetUnsigned(), a->DoubleArrayData()[i])
+                            : IntEqualsDouble(bv->GetInteger(), a->DoubleArrayData()[i]);
+              if (!eq) return false;
             } else {
               return false;
             }
@@ -1255,7 +1286,7 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
             const JsonValue* av = a->ArrayGet(i);
             if (!av) return false;
             if (av->Type() == JsonType::kInteger) {
-              if (av->GetInteger() != b->IntArrayData()[i]) return false;
+              if (av->IsUnsigned() || av->GetInteger() != b->IntArrayData()[i]) return false;
             } else if (av->Type() == JsonType::kNumber) {
               if (!IntEqualsDouble(b->IntArrayData()[i], av->GetNumber())) return false;
             } else {
@@ -1267,7 +1298,10 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
             if (av->Type() == JsonType::kNumber) {
               if (!NumbersEqual(av->GetNumber(), b->DoubleArrayData()[i])) return false;
             } else if (av->Type() == JsonType::kInteger) {
-              if (!IntEqualsDouble(av->GetInteger(), b->DoubleArrayData()[i])) return false;
+              bool eq = av->IsUnsigned()
+                            ? UintEqualsDouble(av->GetUnsigned(), b->DoubleArrayData()[i])
+                            : IntEqualsDouble(av->GetInteger(), b->DoubleArrayData()[i]);
+              if (!eq) return false;
             } else {
               return false;
             }

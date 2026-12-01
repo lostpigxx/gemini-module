@@ -1090,7 +1090,15 @@ static EvalValue ResolveOperand(const FilterOperand& op, JsonValue* elem, JsonVa
   switch (cur->Type()) {
     case JsonType::kNull:    out.kind = EvalValue::Kind::kNull; break;
     case JsonType::kBool:    out.kind = EvalValue::Kind::kBool; out.bool_val = cur->GetBool(); break;
-    case JsonType::kInteger: out.kind = EvalValue::Kind::kInteger; out.int_val = cur->GetInteger(); break;
+    case JsonType::kInteger:
+      if (cur->IsUnsigned()) {
+        out.kind = EvalValue::Kind::kNumber;
+        out.num_val = cur->GetNumber();
+      } else {
+        out.kind = EvalValue::Kind::kInteger;
+        out.int_val = cur->GetInteger();
+      }
+      break;
     case JsonType::kNumber:  out.kind = EvalValue::Kind::kNumber; out.num_val = cur->GetNumber(); break;
     case JsonType::kString:  out.kind = EvalValue::Kind::kString; out.str_val = cur->GetString(); break;
     default:                 out.kind = EvalValue::Kind::kContainer; break;
@@ -1475,7 +1483,12 @@ PathParseResult ParsePath(std::string_view input) {
     return result;
   }
 
-  if (input.empty() || input == "." || input == "$") {
+  if (input.empty()) {
+    result.error = "empty path";
+    return result;
+  }
+
+  if (input == "." || input == "$") {
     result.path.segments.push_back(MakeSeg(PathSegType::kRoot));
     result.path.is_legacy = (input != "$");
     FinalizePathFlags(result.path);

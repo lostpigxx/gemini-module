@@ -357,7 +357,10 @@ static bool ParseDoubleFast(const char* first, const char* last, double& out) {
   }
 }
 
-static bool ParseNumberRaw(Parser& p, bool& is_int, int64_t& int_out, double& dbl_out) {
+enum class ParsedNumKind : uint8_t { kSigned, kUnsigned, kDouble };
+
+static bool ParseNumberRaw(Parser& p, ParsedNumKind& kind, int64_t& int_out,
+                           uint64_t& uint_out, double& dbl_out) {
   const char* num_start = p.pos;
   bool neg = false;
   bool is_float = false;
@@ -414,7 +417,7 @@ static bool ParseNumberRaw(Parser& p, bool& is_int, int64_t& int_out, double& db
         acc = acc * 10 + static_cast<uint64_t>(*d - '0');
       }
       int_out = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
-      is_int = true;
+      kind = ParsedNumKind::kSigned;
       return true;
     }
     if (digit_count == 19) {
@@ -422,16 +425,35 @@ static bool ParseNumberRaw(Parser& p, bool& is_int, int64_t& int_out, double& db
       for (const char* d = digits_start; d < digits_end; d++) {
         acc = acc * 10 + static_cast<uint64_t>(*d - '0');
       }
-      if (!neg && acc <= static_cast<uint64_t>(INT64_MAX)) {
-        int_out = static_cast<int64_t>(acc);
-        is_int = true;
+      if (!neg) {
+        if (acc <= static_cast<uint64_t>(INT64_MAX)) {
+          int_out = static_cast<int64_t>(acc);
+          kind = ParsedNumKind::kSigned;
+        } else {
+          uint_out = acc;
+          kind = ParsedNumKind::kUnsigned;
+        }
         return true;
       }
-      if (neg && acc <= static_cast<uint64_t>(INT64_MAX) + 1ULL) {
+      if (acc <= static_cast<uint64_t>(INT64_MAX) + 1ULL) {
         int_out = (acc == static_cast<uint64_t>(INT64_MAX) + 1ULL)
                       ? INT64_MIN
                       : -static_cast<int64_t>(acc);
-        is_int = true;
+        kind = ParsedNumKind::kSigned;
+        return true;
+      }
+    }
+    if (digit_count == 20 && !neg) {
+      uint64_t acc = 0;
+      for (size_t i = 0; i < 19; i++) {
+        acc = acc * 10 + static_cast<uint64_t>(digits_start[i] - '0');
+      }
+      uint64_t last = static_cast<uint64_t>(digits_start[19] - '0');
+      constexpr uint64_t kMaxDiv10 = UINT64_MAX / 10;
+      constexpr uint64_t kMaxMod10 = UINT64_MAX % 10;
+      if (acc < kMaxDiv10 || (acc == kMaxDiv10 && last <= kMaxMod10)) {
+        uint_out = acc * 10 + last;
+        kind = ParsedNumKind::kUnsigned;
         return true;
       }
     }
@@ -441,16 +463,19 @@ static bool ParseNumberRaw(Parser& p, bool& is_int, int64_t& int_out, double& db
     p.SetError("invalid number");
     return false;
   }
-  is_int = false;
+  kind = ParsedNumKind::kDouble;
   return true;
 }
 
 static JsonValue* ParseNumber(Parser& p) {
-  bool is_int = false;
+  ParsedNumKind kind = ParsedNumKind::kDouble;
   int64_t iv = 0;
+  uint64_t uv = 0;
   double dv = 0.0;
-  if (!ParseNumberRaw(p, is_int, iv, dv)) return nullptr;
-  return is_int ? JsonValue::CreateInteger(iv) : JsonValue::CreateNumber(dv);
+  if (!ParseNumberRaw(p, kind, iv, uv, dv)) return nullptr;
+  if (kind == ParsedNumKind::kSigned) return JsonValue::CreateInteger(iv);
+  if (kind == ParsedNumKind::kUnsigned) return JsonValue::CreateUnsigned(uv);
+  return JsonValue::CreateNumber(dv);
 }
 
 static JsonValue* ParseArray(Parser& p) {
@@ -475,15 +500,25 @@ static JsonValue* ParseArray(Parser& p) {
     char c = p.HasMore() ? p.Peek() : '\0';
     if ((c == '-' || (c >= '0' && c <= '9')) &&
         (arr->ArrayLen() == 0 || arr->IsTypedArray())) {
-      bool is_int = false;
+      ParsedNumKind kind = ParsedNumKind::kDouble;
       int64_t iv = 0;
+      uint64_t uv = 0;
       double dv = 0.0;
-      if (!ParseNumberRaw(p, is_int, iv, dv)) {
+      if (!ParseNumberRaw(p, kind, iv, uv, dv)) {
         JsonValue::Destroy(arr);
         p.depth--;
         return nullptr;
       }
-      bool ok = is_int ? arr->ArrayAppendInt(iv) : arr->ArrayAppendDouble(dv);
+      bool ok = false;
+      if (kind == ParsedNumKind::kSigned) {
+        ok = arr->ArrayAppendInt(iv);
+      } else if (kind == ParsedNumKind::kUnsigned) {
+        auto* elem = JsonValue::CreateUnsigned(uv);
+        ok = elem && arr->ArrayAppend(elem);
+        if (!ok) JsonValue::Destroy(elem);
+      } else {
+        ok = arr->ArrayAppendDouble(dv);
+      }
       if (!ok) {
         JsonValue::Destroy(arr);
         p.depth--;
