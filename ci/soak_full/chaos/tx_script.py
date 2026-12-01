@@ -10,6 +10,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import List
 
@@ -154,7 +155,60 @@ class TxScriptChaosMixin:
             if mc1.execute_command("BF.EXISTS", bk_ok, "should_not_exist") != 0:
                 raise AssertionError("P_tx_multi_watch: Aborted tx leaked BF.ADD")
 
-            return "MULTI_3mod + E8_PEXPIRE1 + WATCH_abort OK"
+            # D. Sustained concurrent MULTI/EXEC + WATCH contention burst across 3 modules
+            is_smoke = self.cfg.mode == "smoke"
+            burst_sec = 1.0 if is_smoke else min(8.0, max(3.0, float(self.cfg.phase_sec) / 2.0))
+            stop_evt = threading.Event()
+            tx_ok_cnt = [0]
+            tx_abort_cnt = [0]
+            tx_errs: List[BaseException] = []
+            shared_k = f"json:evc:txrace:{round_idx}"
+            mc1.execute_command("JSON.SET", shared_k, "$", '{"c":0}')
+
+            def _tx_worker(tid: int) -> None:
+                wc = self.topo.master.connect(decode_responses=False, timeout=10.0)
+                try:
+                    seq = 0
+                    while not stop_evt.is_set():
+                        seq += 1
+                        try:
+                            with wc.pipeline() as wp:
+                                wp.watch(shared_k)
+                                raw = wp.execute_command("JSON.GET", shared_k, "$.c")
+                                cur = int(json.loads(raw)[0]) if raw else 0
+                                wp.multi()
+                                wp.execute_command("JSON.SET", shared_k, "$.c", str(cur + 1))
+                                wp.hset(f"hidx:evc:txb:{round_idx}:{tid}:{seq % 16}", mapping={"cat": "alpha", "price": str(seq % 500 + 1), "title": "txb"})
+                                wp.pexpire(f"hidx:evc:txb:{round_idx}:{tid}:{seq % 16}", 3000)
+                                wp.execute_command("BF.ADD", f"bf:evc:txb:{round_idx}:{tid}", f"t{seq}")
+                                wp.pexpire(f"bf:evc:txb:{round_idx}:{tid}", 3000)
+                                wp.execute()
+                            tx_ok_cnt[0] += 1
+                        except redis.WatchError:
+                            tx_abort_cnt[0] += 1
+                        except redis.ResponseError as re_err:
+                            if not any(s in str(re_err) for s in ("OOM", "BUSY")):
+                                tx_errs.append(re_err)
+                                break
+                except Exception as exc:
+                    tx_errs.append(exc)
+                finally:
+                    wc.close()
+
+            threads = [threading.Thread(target=_tx_worker, args=(i,), daemon=True) for i in range(4)]
+            for t in threads:
+                t.start()
+            time.sleep(burst_sec)
+            stop_evt.set()
+            for t in threads:
+                t.join(timeout=5.0)
+            if tx_errs:
+                raise AssertionError(f"P_tx_multi_watch concurrent worker error: {tx_errs[0]}")
+            mc1.unlink(shared_k)
+            _unlink_prefix(mc1, f"hidx:evc:txb:{round_idx}:")
+            _unlink_prefix(mc1, f"bf:evc:txb:{round_idx}:")
+
+            return f"MULTI_3mod + E8_PEXPIRE1 + WATCH_abort + burst(ok={tx_ok_cnt[0]},abort={tx_abort_cnt[0]}) OK"
         finally:
             try:
                 mc1.unlink(hk_ok, jk_ok, bk_ok, jk_e8, wk)
@@ -235,7 +289,25 @@ class TxScriptChaosMixin:
             if rc.execute_command("BF.EXISTS", keys_to_clean[6], "fn_item") != 1:
                 raise AssertionError("P_tx_lua_function: Replica missing FCALL BF item")
 
-            return "Lua_EVAL + Redis7_FCALL_3mod + replica_effects OK"
+            # C. Sustained concurrent Lua EVAL + FCALL burst across 3 modules
+            is_smoke = self.cfg.mode == "smoke"
+            burst_iters = 40 if is_smoke else 300
+            for bi in range(burst_iters):
+                slot = bi % 16
+                j_k = f"jidx:evc:fnb:{round_idx}:{slot}"
+                h_k = f"hidx:evc:fnb:{round_idx}:{slot}"
+                b_k = f"bf:evc:fnb:{round_idx}:{slot}"
+                mc.execute_command(
+                    "FCALL", f"soak_multi_write_{round_idx}", 3,
+                    j_k, h_k, b_k,
+                    json.dumps({"tags": ["alpha"], "price": 100 + bi, "title": "fnburst"}),
+                    "alpha", f"fb_{bi}",
+                )
+            _unlink_prefix(mc, f"jidx:evc:fnb:{round_idx}:")
+            _unlink_prefix(mc, f"hidx:evc:fnb:{round_idx}:")
+            _unlink_prefix(mc, f"bf:evc:fnb:{round_idx}:")
+
+            return f"Lua_EVAL + Redis7_FCALL_3mod(burst={burst_iters}) + replica_effects OK"
         finally:
             try:
                 mc.execute_command("FUNCTION", "DELETE", lib_name)
@@ -322,10 +394,11 @@ class TxScriptChaosMixin:
 
             if missing_write:
                 raise AssertionError(f"Q6 flags audit: write commands missing 'write' flag: {missing_write}")
+            if missing_oom:
+                raise AssertionError(f"Q6 flags audit: write commands missing 'deny-oom' flag: {missing_oom}")
             if missing_ro:
                 raise AssertionError(f"Q6 flags audit: read commands missing 'readonly' flag: {missing_ro}")
 
-            oom_note = f"missing_deny_oom={missing_oom}" if missing_oom else "all_deny_oom=OK"
-            return f"unload_rejected={unload_rejected}/{len(mod_names)}, Q6_flags_OK({oom_note})"
+            return f"unload_rejected={unload_rejected}/{len(mod_names)}, Q6_flags_OK(all_deny_oom=OK)"
         finally:
             mc.close()

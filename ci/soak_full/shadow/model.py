@@ -51,6 +51,7 @@ class ShadowModel:
         self._lock = threading.RLock()
         self._keys: Dict[str, KeyRecord] = {}
         self.allkeys_eviction_active: bool = False
+        self.unreconciled_failover: bool = False
 
     def put(
         self,

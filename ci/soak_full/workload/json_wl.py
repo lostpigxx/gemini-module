@@ -164,8 +164,15 @@ def step_json(
     got = json.loads(raw)[0]
     if got.get("_k") != key:
         raise AssertionError(f"Corrupted JSON _k on {key}: got={got.get('_k')}")
-    if got.get("_v") != rec.version:
-        raise AssertionError(f"Stale/mismatched JSON _v on {key}: got={got.get('_v')} expected={rec.version}")
+    got_v = got.get("_v")
+    if got_v != rec.version:
+        if (
+            shadow.unreconciled_failover
+            and isinstance(got_v, int)
+            and rec.acked_version <= got_v < rec.version
+        ):
+            return "json.read"
+        raise AssertionError(f"Stale/mismatched JSON _v on {key}: got={got_v} expected={rec.version}")
     if digest_obj(got) != rec.digest:
         raise AssertionError(f"JSON digest mismatch on {key}")
     return "json.read"

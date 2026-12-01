@@ -15,6 +15,8 @@ ALL_CHAOS_PHASES = [
     "P6_failover",
     "P7_admin",
     "P8_defrag",
+    "P_compound_fork_evict_ddl",
+    "P_compound_cursor_chaos",
 ]
 
 
@@ -127,6 +129,35 @@ def preset_config(mode: str) -> SoakConfig:
                 noise_keys=60,
                 large_json_bytes=16384,
                 evict_fill_value_bytes=32768,
+            ),
+        )
+    if mode == "stress":
+        # 512MB / 5min medium-pressure multi-round soak (3-5 rounds, activates I10 leak regression)
+        return SoakConfig(
+            mode="stress",
+            duration_sec=300,
+            maxmemory_mb=512,
+            evict_drop_mb=384,
+            workers=10,
+            replica_readers=4,
+            sample_interval_sec=3.0,
+            steady_sec=18,
+            phase_sec=12,
+            verify_sample_size=180,
+            leak_slope_mb_per_hour=20.0,
+            budget=ScaleBudget(
+                json_plain_keys=1500,
+                json_idx_keys=1500,
+                hash_idx_keys=3500,
+                vec_keys=1000,
+                vec_dim=64,
+                bloom_keys=400,
+                large_bloom_count=2,
+                large_bloom_cap=250_000,
+                sketch_keys=160,
+                noise_keys=800,
+                large_json_bytes=65536,
+                evict_fill_value_bytes=65536,
             ),
         )
     if mode == "mini":

@@ -9,6 +9,7 @@ import random
 import shutil
 import struct
 import tempfile
+import threading
 import time
 from typing import List
 
@@ -72,11 +73,14 @@ class ChaosEngine(
             "P6_failover": self._p6_failover,
             "P7_admin": self._p7_admin,
             "P8_defrag": self._p8_defrag,
+            "P_compound_fork_evict_ddl": self._p_compound_fork_evict_ddl,
+            "P_compound_cursor_chaos": self._p_compound_cursor_chaos,
             "P_crash_ps6": self._p_crash_ps6,
             "P_crash_fo3": self._p_crash_fo3,
             "P_crash_ps7": self._p_crash_ps7,
             "P_cluster_migrate": self._p_cluster_migrate,
             "P_cluster_failover": self._p_cluster_failover,
+            "P_cluster_migrate_kill": self._p_cluster_migrate_kill,
             "P_cluster_outage": self._p_cluster_outage,
             "P_cluster_expire_evict": self._p_cluster_expire_evict,
             "P_extreme_hnsw_churn": self._p_extreme_hnsw_churn,
@@ -182,12 +186,15 @@ class ChaosEngine(
     # ── P3: Eviction (8 policies + maxmemory pressure) ─────────────────────
     def _p3_evict(self, round_idx: int) -> str:
         mc = self.topo.master.connect(decode_responses=False, timeout=15.0)
-        # Rotate through 2-3 policies per round (or all 8 across rounds)
+        # Rotate through 2-3 policies per round (or all 8 across rounds).
+        # In smoke mode (single round), explicitly cover all 3 policy families: noeviction, volatile-*, allkeys-*.
         policies_this_round: List[str] = []
-        step_n = 3 if self.cfg.mode == "smoke" else 4
-        for _ in range(step_n):
-            policies_this_round.append(EVICTION_POLICIES[self._evict_round % len(EVICTION_POLICIES)])
-            self._evict_round += 1
+        if self.cfg.mode == "smoke":
+            policies_this_round = ["noeviction", "volatile-lru", "allkeys-lru"]
+        else:
+            for _ in range(4):
+                policies_this_round.append(EVICTION_POLICIES[self._evict_round % len(EVICTION_POLICIES)])
+                self._evict_round += 1
 
         try:
             orig_mm = f"{self.cfg.maxmemory_mb}mb"
@@ -222,20 +229,37 @@ class ChaosEngine(
                     pipe.execute()
                     self.journal.record("chaos", "EVICT_NOEVICT", pol, f"oom_seen={oom_seen}")
                 else:
-                    used_mb = max(16, int(mc.info("memory").get("used_memory", 0)) // (1024 * 1024))
-                    headroom = 8 if self.cfg.mode == "smoke" else 128
+                    mem_info = mc.info("memory")
+                    evict_used = max(0, int(mem_info.get("used_memory", 0)) - int(mem_info.get("mem_not_counted_for_evict", 0)))
+                    used_mb = max(16, evict_used // (1024 * 1024))
+                    headroom = 8 if self.cfg.mode == "smoke" else (16 if self.cfg.mode == "stress" else 64)
                     target_mb = min(self.cfg.evict_drop_mb, used_mb + headroom)
                     mc.config_set("maxmemory", f"{target_mb}mb")
                     mc.config_set("maxmemory-eviction-tenacity", "100")
-                    # Fill evictable data to push used_memory past target_mb and trigger real evictions
+                    # Fill mixed evictable data across all 3 modules + native strings to trigger real module evictions
                     fill_iters = 600 if self.cfg.mode == "smoke" else 4000
+                    json_fill = '{"blob":"' + ("J" * max(1024, self.cfg.budget.evict_fill_value_bytes // 4)) + '","price":10,"tags":["alpha"],"title":"evc"}'
                     deadline = time.monotonic() + max(2.0, self.cfg.phase_sec / max(1, len(policies_this_round)))
                     for i in range(fill_iters):
                         if time.monotonic() >= deadline:
                             break
-                        k = f"evc:fill:{round_idx}:{pol}:{i}"
                         try:
-                            mc.set(k, fill_val, ex=120)
+                            m = i % 4
+                            if m == 0:
+                                mc.set(f"evc:fill:{round_idx}:{pol}:{i}", fill_val, ex=120)
+                            elif m == 1:
+                                jk = f"jidx:evc:efill:{round_idx}:{pol}:{i}"
+                                mc.execute_command("JSON.SET", jk, "$", json_fill)
+                                mc.expire(jk, 120)
+                            elif m == 2:
+                                hk = f"hidx:evc:efill:{round_idx}:{pol}:{i}"
+                                mc.hset(hk, mapping={"cat": "alpha", "price": "99", "title": "evcfill", "pad": fill_val[:4096]})
+                                mc.expire(hk, 120)
+                            else:
+                                bk = f"bf:evc:efill:{round_idx}:{pol}:{i}"
+                                mc.execute_command("BF.RESERVE", bk, 0.01, 4000, "NONSCALING")
+                                mc.execute_command("BF.ADD", bk, f"ev{i}")
+                                mc.expire(bk, 120)
                         except redis.ResponseError:
                             break
                     # Verify search index definition survived allkeys-* eviction!
@@ -248,13 +272,19 @@ class ChaosEngine(
             # Reset to default volatile-lru and remove temporary eviction filler keys
             mc.config_set("maxmemory-policy", "volatile-lru")
             mc.config_set("maxmemory", orig_mm)
-            cursor = 0
-            while True:
-                cursor, keys = mc.scan(cursor=cursor, match=f"evc:fill:{round_idx}:*", count=500)
-                if keys:
-                    mc.unlink(*keys)
-                if cursor == 0:
-                    break
+            for pat in (
+                f"evc:fill:{round_idx}:*",
+                f"jidx:evc:efill:{round_idx}:*",
+                f"hidx:evc:efill:{round_idx}:*",
+                f"bf:evc:efill:{round_idx}:*",
+            ):
+                cursor = 0
+                while True:
+                    cursor, keys = mc.scan(cursor=cursor, match=pat, count=500)
+                    if keys:
+                        mc.unlink(*keys)
+                    if cursor == 0:
+                        break
             self.topo.wait_lazyfree_drained(self.topo.master)
             # If allkeys-* ran this round, reconcile shadow for gold keys legitimately evicted
             if any(p.startswith("allkeys-") for p in policies_this_round):
@@ -362,7 +392,8 @@ class ChaosEngine(
                 p_after = int(mc.info("stats").get("sync_partial_ok", 0))
 
                 # RP1 / RP2: Full sync alternating diskless=yes (swapdb) vs diskless=no
-                diskless = "yes" if (round_idx % 2 == 0) else "no"
+                # In smoke mode (single round), exercise the stricter diskless=yes + swapdb path.
+                diskless = "yes" if (self.cfg.mode == "smoke" or round_idx % 2 == 0) else "no"
                 mc.config_set("repl-diskless-sync", diskless)
                 rc.config_set("repl-diskless-load", "swapdb" if diskless == "yes" else "disabled")
                 rc.replicaof("NO", "ONE")
@@ -481,8 +512,233 @@ class ChaosEngine(
             pipe.execute()
             self.topo.wait_lazyfree_drained(self.topo.master)
             frag = float(mc.info("memory").get("mem_fragmentation_ratio", 0.0))
-            return f"frag_ratio={frag:.2f}, jemalloc={self.topo.master.is_jemalloc}"
+            if not self.topo.master.is_jemalloc:
+                return f"SKIP_ACTIVEDEFRAG (non-jemalloc, hole_churn_ok, frag_ratio={frag:.2f})"
+            return f"frag_ratio={frag:.2f}, jemalloc=True"
         finally:
+            mc.close()
+
+    # ── Compound 1: BGSAVE/AOF fork + allkeys-lru eviction + concurrent DDL ─
+    def _p_compound_fork_evict_ddl(self, round_idx: int) -> str:
+        """Compound chaos: simultaneous BGSAVE/BGREWRITEAOF + allkeys-lru eviction + DDL churn."""
+        with self.topo.fork_lock:
+            self.topo.wait_no_fork_in_progress(timeout_sec=60.0)
+            mc = self.topo.master.connect(decode_responses=False, timeout=30.0)
+            orig_mm = f"{self.cfg.maxmemory_mb}mb"
+            fill_val = b"C" * self.cfg.budget.evict_fill_value_bytes
+            is_smoke = self.cfg.mode == "smoke"
+            stop_ddl = threading.Event()
+            ddl_cycles = [0]
+            ddl_errs: List[BaseException] = []
+
+            def _ddl_churn_worker() -> None:
+                dc = self.topo.master.connect(decode_responses=False, timeout=15.0)
+                try:
+                    c = 0
+                    while not stop_ddl.is_set() and c < (4 if is_smoke else 12):
+                        c += 1
+                        tag = f"cmp_{round_idx}_{c}"
+                        try:
+                            exercise_temp_index_lifecycle(dc, tag)
+                            ddl_cycles[0] += 1
+                        except redis.ResponseError as re_err:
+                            if not any(s in str(re_err) for s in ("OOM", "BUSY", "maxmemory")):
+                                ddl_errs.append(re_err)
+                                break
+                        except Exception as exc:
+                            ddl_errs.append(exc)
+                            break
+                finally:
+                    dc.close()
+
+            ddl_t = threading.Thread(target=_ddl_churn_worker, name="soak-cmp-ddl", daemon=True)
+            try:
+                ev_before = int(mc.info("stats").get("evicted_keys", 0))
+                mem_info = mc.info("memory")
+                evict_used = max(0, int(mem_info.get("used_memory", 0)) - int(mem_info.get("mem_not_counted_for_evict", 0)))
+                used_mb = max(16, evict_used // (1024 * 1024))
+                headroom = 6 if is_smoke else (16 if self.cfg.mode == "stress" else 48)
+                target_mb = min(self.cfg.evict_drop_mb, used_mb + headroom)
+
+                mc.config_set("maxmemory-policy", "allkeys-lru")
+                mc.config_set("maxmemory", f"{target_mb}mb")
+                mc.config_set("maxmemory-eviction-tenacity", "100")
+                self.shadow.allkeys_eviction_active = True
+
+                ddl_t.start()
+                # Trigger BGSAVE while pumping evictable keys + concurrent DDL
+                try:
+                    mc.bgsave()
+                except redis.ResponseError:
+                    pass
+
+                fill_n = 350 if is_smoke else 2000
+                deadline = time.monotonic() + (3.0 if is_smoke else min(12.0, float(self.cfg.phase_sec)))
+                for i in range(fill_n):
+                    if time.monotonic() >= deadline:
+                        break
+                    try:
+                        if i % 3 == 0:
+                            mc.set(f"evc:cmp:{round_idx}:{i}", fill_val, ex=60)
+                        elif i % 3 == 1:
+                            jk = f"jidx:evc:cmp:{round_idx}:{i}"
+                            mc.execute_command("JSON.SET", jk, "$", '{"tags":["alpha"],"price":12,"title":"cmp","b":"' + ("M" * 4096) + '"}')
+                            mc.expire(jk, 60)
+                        else:
+                            hk = f"hidx:evc:cmp:{round_idx}:{i}"
+                            mc.hset(hk, mapping={"cat": "alpha", "price": "12", "title": "cmp", "pad": fill_val[:4096]})
+                            mc.expire(hk, 60)
+                    except redis.ResponseError:
+                        break
+
+                self.topo.wait_no_fork_in_progress(timeout_sec=60.0)
+                try:
+                    mc.bgrewriteaof()
+                except redis.ResponseError:
+                    pass
+                self.topo.wait_no_fork_in_progress(timeout_sec=60.0)
+
+                stop_ddl.set()
+                ddl_t.join(timeout=10.0)
+                if ddl_errs:
+                    raise AssertionError(f"P_compound_fork_evict_ddl DDL error: {ddl_errs[0]}")
+
+                mc.config_set("maxmemory-eviction-tenacity", "10")
+                mc.config_set("maxmemory-policy", "volatile-lru")
+                mc.config_set("maxmemory", orig_mm)
+
+                for pat in (f"evc:cmp:{round_idx}:*", f"jidx:evc:cmp:{round_idx}:*", f"hidx:evc:cmp:{round_idx}:*"):
+                    cursor = 0
+                    while True:
+                        cursor, keys = mc.scan(cursor=cursor, match=pat, count=500)
+                        if keys:
+                            mc.unlink(*keys)
+                        if cursor == 0:
+                            break
+                self.topo.wait_lazyfree_drained(self.topo.master, timeout_sec=30.0)
+
+                # Reconcile any gold keys legitimately evicted under allkeys-lru
+                self.pool.pause(timeout_sec=20.0)
+                try:
+                    gold_recs = self.shadow.snapshot_by_class("gold")
+                    for i in range(0, len(gold_recs), 500):
+                        batch = gold_recs[i : i + 500]
+                        pipe = mc.pipeline(transaction=False)
+                        for rec in batch:
+                            pipe.exists(rec.key)
+                        for rec, ex in zip(batch, pipe.execute()):
+                            if not ex:
+                                self.shadow.delete(rec.key)
+                finally:
+                    self.shadow.allkeys_eviction_active = False
+                    self.pool.resume()
+
+                for core_idx in ("idx_h", "idx_j", "idx_v", "idx_vflat"):
+                    if not mc.execute_command("FT.INFO", core_idx):
+                        raise AssertionError(f"P_compound_fork_evict_ddl: core index {core_idx} lost")
+
+                ev_after = int(mc.info("stats").get("evicted_keys", 0))
+                return f"BGSAVE+BGREWRITEAOF+allkeys_lru(evicted={ev_after - ev_before})+ddl_cycles={ddl_cycles[0]} OK"
+            finally:
+                stop_ddl.set()
+                if ddl_t.is_alive():
+                    ddl_t.join(timeout=5.0)
+                try:
+                    mc.config_set("maxmemory-eviction-tenacity", "10")
+                    mc.config_set("maxmemory-policy", "volatile-lru")
+                    mc.config_set("maxmemory", orig_mm)
+                except Exception:
+                    pass
+                self.shadow.allkeys_eviction_active = False
+                mc.close()
+
+    # ── Compound 2: FT.CURSOR across mass EXPIRE + UNLINK + DEBUG RELOAD (E6/Q9) ─
+    def _p_compound_cursor_chaos(self, round_idx: int) -> str:
+        """Exercise open FT.AGGREGATE cursors surviving mass expiry/delete and cleanly failing after DEBUG RELOAD."""
+        mc = self.topo.master.connect(decode_responses=False, timeout=20.0)
+        is_smoke = self.cfg.mode == "smoke"
+        n_docs = 60 if is_smoke else 240
+        n_cursors = 12 if is_smoke else 28
+        pfx = f"hidx:evc:curch:{round_idx}:"
+        try:
+            pipe = mc.pipeline(transaction=False)
+            for i in range(n_docs):
+                k = f"{pfx}{i}"
+                pipe.hset(k, mapping={"cat": "alpha", "price": str(i + 1), "title": "curchaos"})
+                pipe.pexpire(k, 350)
+            pipe.execute()
+
+            # Open a batch of cursors while short-TTL docs are live
+            cids: List[int] = []
+            for _ in range(n_cursors):
+                res = mc.execute_command(
+                    "FT.AGGREGATE", "idx_h", "*",
+                    "GROUPBY", "1", "@cat", "REDUCE", "COUNT", "0", "AS", "cnt",
+                    "WITHCURSOR", "COUNT", "1", "MAXIDLE", "15000",
+                )
+                if isinstance(res, (list, tuple)) and len(res) >= 2 and int(res[1]) > 0:
+                    cids.append(int(res[1]))
+
+            # E6: Wait for mass expiration + UNLINK half while cursors are open, then read first half
+            half_keys = [f"{pfx}{i}" for i in range(0, n_docs, 2)]
+            if half_keys:
+                mc.unlink(*half_keys)
+            time.sleep(0.45)
+
+            mid = len(cids) // 2
+            drained = 0
+            for cid in cids[:mid]:
+                cur = cid
+                steps = 0
+                while cur != 0 and steps < 20:
+                    r2 = mc.execute_command("FT.CURSOR", "READ", "idx_h", str(cur), "COUNT", "2")
+                    cur = int(r2[1]) if isinstance(r2, (list, tuple)) and len(r2) >= 2 else 0
+                    steps += 1
+                drained += 1
+
+            # Q9: DEBUG RELOAD while second half of cursors are still open -> must cleanly reject cursor reads
+            invalidated = 0
+            with self.topo.fork_lock:
+                self.pool.pause(timeout_sec=20.0)
+                self.pool.allow_transient_disconnect = True
+                try:
+                    self.topo.wait_no_fork_in_progress(timeout_sec=60.0)
+                    mc.execute_command("DEBUG", "RELOAD")
+                    for cid in cids[mid:]:
+                        rejected = False
+                        try:
+                            mc.execute_command("FT.CURSOR", "READ", "idx_h", str(cid), "COUNT", "2")
+                        except redis.ResponseError:
+                            rejected = True
+                        if not rejected:
+                            raise AssertionError(f"Q9: Cursor {cid} unexpectedly survived DEBUG RELOAD")
+                        invalidated += 1
+                    # Force replica resync after DEBUG RELOAD (matches P4_persist semantics)
+                    rc = self.topo.replica.connect(decode_responses=True, timeout=15.0)
+                    try:
+                        rc.replicaof("NO", "ONE")
+                        time.sleep(0.2)
+                        rc.replicaof("127.0.0.1", self.topo.master.port)
+                    finally:
+                        rc.close()
+                    self.topo.wait_replica_online(timeout_sec=60.0)
+                    self.topo.wait_no_fork_in_progress(timeout_sec=60.0)
+                finally:
+                    self.pool.allow_transient_disconnect = False
+                    self.pool.resume()
+
+            return f"cursors={len(cids)}, E6_drained_after_expire={drained}, Q9_invalidated_after_reload={invalidated} OK"
+        finally:
+            try:
+                cursor = 0
+                while True:
+                    cursor, keys = mc.scan(cursor=cursor, match=f"{pfx}*", count=500)
+                    if keys:
+                        mc.unlink(*keys)
+                    if cursor == 0:
+                        break
+            except Exception:
+                pass
             mc.close()
 
     # ── Crash-Recovery Helpers (PS6 / FO3 / PS7) ───────────────────────────
@@ -649,6 +905,37 @@ class ChaosEngine(
                 )
                 reconciled += 1
 
+        # 3b. Reconcile indexed HASH keys (verify acked gold keys, reconcile un-fsynced tail)
+        for rec in self.shadow.snapshot_by_module("hash_idx"):
+            hvals = mc.hmget(rec.key, "_k", "_v", "cat", "price")
+            if all(v is None for v in hvals):
+                if rec.key_class == "gold" and rec.acked_version > 0:
+                    raise AssertionError(f"{phase_label}: Acked gold HASH key lost: {rec.key}")
+                self.shadow.delete(rec.key)
+                reconciled += 1
+                continue
+            got_k = hvals[0].decode() if isinstance(hvals[0], bytes) else str(hvals[0])
+            got_v = int(hvals[1]) if hvals[1] is not None else -1
+            if got_k != rec.key:
+                raise AssertionError(f"{phase_label}: Corrupted HASH _k on {rec.key}: {got_k!r}")
+            if rec.key_class == "gold" and rec.acked_version > 0 and got_v < rec.acked_version:
+                raise AssertionError(
+                    f"{phase_label}: Acked gold HASH rolled back on {rec.key}: got _v={got_v} < acked={rec.acked_version}"
+                )
+            if got_v != rec.version:
+                got_cat = hvals[2].decode() if isinstance(hvals[2], bytes) else str(hvals[2] or "")
+                got_price = int(hvals[3]) if hvals[3] is not None else 0
+                self.shadow.put(
+                    rec.key,
+                    "hash_idx",
+                    rec.key_class,
+                    got_v,
+                    ttl_deadline=rec.ttl_deadline,
+                    meta={"cat": got_cat, "price": got_price},
+                    acked_version=min(rec.acked_version, got_v),
+                )
+                reconciled += 1
+
         # 4. Verify core search indices survived crash recovery
         for idx in ("idx_h", "idx_j", "idx_v", "idx_vflat"):
             if not mc.execute_command("FT.INFO", idx):
@@ -666,8 +953,8 @@ class ChaosEngine(
                 mc = self.topo.master.connect(decode_responses=False, timeout=15.0)
                 try:
                     barrier_keys = self._write_durability_barrier(mc, f"ps6_r{round_idx}", fsync_on_master=True)
-                    # Alternate between killing during idle/write vs during active BGREWRITEAOF
-                    kill_ctx = "bgrewriteaof" if (round_idx % 2 == 0) else "live_write"
+                    # Exercise BGREWRITEAOF + kill-9 in smoke and even rounds; live_write in odd non-smoke rounds
+                    kill_ctx = "bgrewriteaof" if (self.cfg.mode == "smoke" or round_idx % 2 == 0) else "live_write"
                     if kill_ctx == "bgrewriteaof":
                         try:
                             mc.bgrewriteaof()
@@ -676,14 +963,12 @@ class ChaosEngine(
                 finally:
                     mc.close()
 
-                # Brief un-acked write burst before SIGKILL so AOF tail has in-flight traffic
+                # Brief un-acked write burst and SIGKILL master while writes are actively in flight
                 self.pool.resume()
-                time.sleep(0.25)
-                self.pool.pause()
-
-                # SIGKILL master!
+                time.sleep(0.20)
                 self.journal.record("chaos", "KILL9_MASTER", self.topo.master.name, f"ctx={kill_ctx}")
                 self.topo.master.stop(force_kill=True)
+                self.pool.pause()
 
                 # Restart master from its existing conf + AOF
                 self.topo.master.write_conf(replicaof=None)
@@ -717,9 +1002,12 @@ class ChaosEngine(
                 old_master = self.topo.master
                 old_replica = self.topo.replica
 
-                # SIGKILL old master!
+                # Resume live writes and SIGKILL old master mid-flight to create an un-replicated tail
+                self.pool.resume()
+                time.sleep(0.15)
                 self.journal.record("chaos", "KILL9_FO3", old_master.name)
                 old_master.stop(force_kill=True)
+                self.pool.pause()
 
                 # Promote replica to new master and persist its new standalone conf
                 rc = old_replica.connect(decode_responses=True, timeout=15.0)
@@ -859,6 +1147,7 @@ class ChaosEngine(
     def _p_cluster_failover(self, round_idx: int) -> str:
         assert isinstance(self.topo, ClusterTopology)
         self.pool.allow_transient_disconnect = True
+        self.shadow.unreconciled_failover = True
         try:
             # In non-smoke runs, perform multiple failovers across the phase window including
             # a round-trip flip (A -> B -> A) on the same shard to stress epoch & RPC churn.
@@ -937,12 +1226,170 @@ class ChaosEngine(
                             meta={**rec.meta, "items": live_items},
                         )
                         reconciled += 1
+                for rec in self.shadow.snapshot_by_module("hash_idx"):
+                    hvals = rc.hmget(rec.key, "_k", "_v", "cat", "price")
+                    if all(v is None for v in hvals):
+                        self.shadow.delete(rec.key)
+                        reconciled += 1
+                        continue
+                    got_k = hvals[0].decode() if isinstance(hvals[0], bytes) else str(hvals[0])
+                    got_v = int(hvals[1]) if hvals[1] is not None else -1
+                    if got_k != rec.key:
+                        raise AssertionError(f"P_cluster_failover: corrupted HASH _k on {rec.key}: {got_k!r}")
+                    if got_v != rec.version:
+                        got_cat = hvals[2].decode() if isinstance(hvals[2], bytes) else str(hvals[2] or "")
+                        got_price = int(hvals[3]) if hvals[3] is not None else 0
+                        self.shadow.put(
+                            rec.key,
+                            "hash_idx",
+                            rec.key_class,
+                            got_v,
+                            ttl_deadline=rec.ttl_deadline,
+                            meta={"cat": got_cat, "price": got_price},
+                        )
+                        reconciled += 1
             finally:
                 rc.close()
                 self.pool.resume()
 
             return f"flips={len(flips_done)} ({','.join(flips_done)}), reconciled={reconciled}"
         finally:
+            self.shadow.unreconciled_failover = False
+            self.pool.allow_transient_disconnect = False
+
+    # ── Compound 3: Cluster live slot MIGRATE interrupted by SIGKILL failover ─
+    def _p_cluster_migrate_kill(self, round_idx: int) -> str:
+        """Start live slot MIGRATE from a shard while workers write, then SIGKILL source primary mid-flight."""
+        assert isinstance(self.topo, ClusterTopology)
+        self.pool.allow_transient_disconnect = True
+        self.shadow.unreconciled_failover = True
+        try:
+            target_shard = round_idx % 3
+            dst_shard = (target_shard + 1) % 3
+            cand_keys = (
+                [r.key for r in self.shadow.snapshot_by_module("hash_idx")[:40]]
+                + [r.key for r in self.shadow.snapshot_by_module("json_idx")[:40]]
+                + [r.key for r in self.shadow.snapshot_by_module("vec")[:20]]
+            )
+            p0 = self.topo.shards[0].primary.connect(decode_responses=True, timeout=5.0)
+            target_slots: List[int] = []
+            try:
+                seen: set[int] = set()
+                for k in cand_keys:
+                    s = int(p0.execute_command("CLUSTER", "KEYSLOT", k))
+                    if s not in seen and self.topo.slot_owner_shard(s) == target_shard:
+                        seen.add(s)
+                        target_slots.append(s)
+                    if len(target_slots) >= 6:
+                        break
+            finally:
+                p0.close()
+
+            mig_started = threading.Event()
+            mig_moved = [0]
+
+            def _bg_migrate() -> None:
+                mig_started.set()
+                for s in target_slots:
+                    try:
+                        mig_moved[0] += self.topo.migrate_slot(s, target_shard, dst_shard)
+                    except Exception:
+                        # Expected when source primary is SIGKILLed mid-migration
+                        break
+
+            mt = threading.Thread(target=_bg_migrate, name="soak-mig-kill", daemon=True)
+            mt.start()
+            mig_started.wait(timeout=2.0)
+            time.sleep(0.05)
+
+            # SIGKILL source primary mid-migration!
+            self.journal.record("chaos", "CLUSTER_MIGRATE_KILL9", f"shard:{target_shard}")
+            self.topo.failover_shard(target_shard, use_kill9=True)
+            mt.join(timeout=10.0)
+
+            # Clear any half-migrated MIGRATING/IMPORTING slot state cleanly
+            for s in target_slots:
+                for sh in self.topo.shards:
+                    pc = sh.primary.connect(decode_responses=True, timeout=5.0)
+                    try:
+                        pc.execute_command("CLUSTER", "SETSLOT", s, "STABLE")
+                    except Exception:
+                        pass
+                    finally:
+                        pc.close()
+
+            self.topo.wait_cluster_ok(timeout_sec=30.0)
+            self.topo.wait_converged(timeout_sec=30.0)
+
+            # Verify zero duplicate doc_ids after mid-migrate kill-9 failover & reconcile shadow
+            p_chk = self.topo.shards[dst_shard].primary.connect(decode_responses=False, timeout=10.0)
+            try:
+                res = p_chk.execute_command("FT.SEARCH", "idx_h", "*", "LIMIT", "0", "30", "NOCONTENT")
+                ids = res[1:]
+                if len(ids) != len(set(ids)):
+                    raise AssertionError(f"P_cluster_migrate_kill: duplicate doc_ids after recovery: {ids}")
+            finally:
+                p_chk.close()
+
+            self.pool.pause(timeout_sec=20.0)
+            rc = self.topo.connect_cluster(decode_responses=False, timeout=15.0)
+            reconciled = 0
+            try:
+                for mod in ("json", "json_idx"):
+                    for rec in self.shadow.snapshot_by_module(mod):
+                        raw = rc.execute_command("JSON.GET", rec.key, "$")
+                        if raw is None:
+                            self.shadow.delete(rec.key)
+                            reconciled += 1
+                            continue
+                        got = json.loads(raw)[0]
+                        got_v = int(got.get("_v", -1))
+                        if got.get("_k") != rec.key:
+                            raise AssertionError(f"P_cluster_migrate_kill: corrupted JSON _k on {rec.key}")
+                        if got_v != rec.version or digest_obj(got) != rec.digest:
+                            meta = {"tags": got.get("tags", []), "price": got.get("price", 0)} if mod == "json_idx" else {}
+                            self.shadow.put(
+                                rec.key, mod, rec.key_class, got_v,
+                                digest=digest_obj(got), ttl_deadline=rec.ttl_deadline, meta=meta,
+                            )
+                            reconciled += 1
+                for rec in self.shadow.snapshot_by_module("bf"):
+                    if not rc.exists(rec.key):
+                        self.shadow.delete(rec.key)
+                        reconciled += 1
+                        continue
+                    live_items = [it for it in rec.meta.get("items", []) if rc.execute_command("BF.EXISTS", rec.key, it) == 1]
+                    if len(live_items) != len(rec.meta.get("items", [])):
+                        self.shadow.put(
+                            rec.key, "bf", rec.key_class, rec.version,
+                            ttl_deadline=rec.ttl_deadline, meta={**rec.meta, "items": live_items},
+                        )
+                        reconciled += 1
+                for rec in self.shadow.snapshot_by_module("hash_idx"):
+                    hvals = rc.hmget(rec.key, "_k", "_v", "cat", "price")
+                    if all(v is None for v in hvals):
+                        self.shadow.delete(rec.key)
+                        reconciled += 1
+                        continue
+                    got_k = hvals[0].decode() if isinstance(hvals[0], bytes) else str(hvals[0])
+                    got_v = int(hvals[1]) if hvals[1] is not None else -1
+                    if got_k != rec.key:
+                        raise AssertionError(f"P_cluster_migrate_kill: corrupted HASH _k on {rec.key}: {got_k!r}")
+                    if got_v != rec.version:
+                        got_cat = hvals[2].decode() if isinstance(hvals[2], bytes) else str(hvals[2] or "")
+                        got_price = int(hvals[3]) if hvals[3] is not None else 0
+                        self.shadow.put(
+                            rec.key, "hash_idx", rec.key_class, got_v,
+                            ttl_deadline=rec.ttl_deadline, meta={"cat": got_cat, "price": got_price},
+                        )
+                        reconciled += 1
+            finally:
+                rc.close()
+                self.pool.resume()
+
+            return f"shard={target_shard}->{dst_shard}, slots={len(target_slots)}, moved_before_kill={mig_moved[0]}, reconciled={reconciled}"
+        finally:
+            self.shadow.unreconciled_failover = False
             self.pool.allow_transient_disconnect = False
 
     def _p_cluster_outage(self, round_idx: int) -> str:
@@ -958,7 +1405,7 @@ class ChaosEngine(
                     break
                 shard_idx = (round_idx + step_i) % 3
                 self.journal.record("chaos", "CLUSTER_OUTAGE", f"shard:{shard_idx}")
-                cd_seen, _ = self.topo.outage_shard(shard_idx, hold_sec=2.8)
+                cd_seen, _ = self.topo.outage_shard(shard_idx, hold_sec=6.0)
                 outages += 1
                 if cd_seen:
                     cd_hits += 1
@@ -980,6 +1427,10 @@ class ChaosEngine(
                     p_c.close()
                 if step_i + 1 < max_outages and time.monotonic() < deadline:
                     time.sleep(min(2.5, max(0.5, deadline - time.monotonic())))
+            if cd_hits < 1:
+                raise AssertionError(
+                    f"P_cluster_outage: failed to observe cluster_state:fail during {outages} shard outage(s)"
+                )
             return f"outages={outages}, clusterdown_hits={cd_hits}"
         finally:
             self.pool.allow_transient_disconnect = False

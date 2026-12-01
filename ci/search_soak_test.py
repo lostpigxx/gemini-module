@@ -28,12 +28,28 @@ def find_free_port():
         return s.getsockname()[1]
 
 
+def _redis_connect(port, protocol=3, decode_responses=False):
+    kwargs = {
+        "host": "127.0.0.1",
+        "port": port,
+        "protocol": protocol,
+        "decode_responses": decode_responses,
+    }
+    try:
+        from redis.maint_notifications import MaintNotificationsConfig
+
+        kwargs["maint_notifications_config"] = MaintNotificationsConfig(enabled=False)
+    except Exception:
+        pass
+    return redis.Redis(**kwargs)
+
+
 def detect_protocol(port):
     forced = os.environ.get("RESP_PROTOCOL")
     if forced:
         return int(forced)
     try:
-        r = redis.Redis(host="127.0.0.1", port=port, protocol=3)
+        r = _redis_connect(port, protocol=3)
         r.ping()
         r.close()
         return 3
@@ -80,7 +96,7 @@ def main():
     try:
         proc = start_redis(module_path, port, workdir)
         proto = detect_protocol(port)
-        r = redis.Redis(host="127.0.0.1", port=port, protocol=proto, decode_responses=True)
+        r = _redis_connect(port, protocol=proto, decode_responses=True)
         print(f"gemini-search soak test: duration={duration}s, protocol=RESP{proto}")
 
         # 1. Create ON HASH index (TAG + NUMERIC + TEXT + GEO)
@@ -223,9 +239,9 @@ def main():
             f"PASS: soak completed — ops={ops}, checks={checks}, "
             f"live_docs={len(expected_cats)}, mem_delta={mem_growth_mb:+.2f} MB"
         )
-        # Bounded keyspace (<=500 docs) should never grow unboundedly (>64 MB)
-        if mem_growth_mb > 64.0:
-            raise AssertionError(f"Excessive memory growth during soak: {mem_growth_mb:.2f} MB")
+        # Bounded keyspace (<=500 docs) should never grow unboundedly (>16 MB)
+        if mem_growth_mb > 16.0:
+            raise AssertionError(f"Excessive memory growth during soak: {mem_growth_mb:.2f} MB > 16.0 MB")
 
         r.close()
     finally:

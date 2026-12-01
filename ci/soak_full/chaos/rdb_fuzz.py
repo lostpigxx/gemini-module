@@ -16,6 +16,7 @@ import json
 import os
 import random
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -27,40 +28,74 @@ from ..shadow.model import make_vec_bytes
 from ..topology import RedisNode, find_free_port
 
 
+def _make_crc64_table() -> List[int]:
+    poly = 0x95AC9329AC4BC9B5  # Reflected Redis Jones CRC64 polynomial (0xad93d23594c935a9)
+    tbl: List[int] = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            crc = ((crc >> 1) ^ poly) if (crc & 1) else (crc >> 1)
+        tbl.append(crc)
+    return tbl
+
+
+_CRC64_TABLE = _make_crc64_table()
+
+
+def _redis_crc64(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc = _CRC64_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc
+
+
+def _resign_dump(payload: bytes, rdb_ver: bytes) -> bytes:
+    """Attach RDB version and valid Redis CRC64 so RESTORE reaches module rdb_load()."""
+    body = payload + rdb_ver
+    return body + struct.pack("<Q", _redis_crc64(body))
+
+
 def _mutate_blob(blob: bytes, rng: random.Random, mode: int) -> bytes:
-    if len(blob) < 4:
+    """Mutate a DUMP payload interior and re-sign CRC64 so mutations hit module rdb_load()."""
+    if len(blob) <= 14:
         return b"\x00"
-    ba = bytearray(blob)
+    # DUMP layout: [1B type][module_id varint (~9B)][module payload...][2B rdb_ver][8B crc64]
+    payload = bytearray(blob[:-10])
+    rdb_ver = blob[-10:-8]
+    # Keep type + module_id header intact so Redis dispatches to the module's rdb_load()
+    hdr_end = min(10, max(1, len(payload) - 2))
     if mode == 0:
-        # Truncate at a random interior offset
-        cut = rng.randint(1, len(ba) - 1)
-        return bytes(ba[:cut])
+        # Truncate module payload interior and re-sign with valid CRC64
+        cut = rng.randint(hdr_end, len(payload) - 1)
+        return _resign_dump(bytes(payload[:cut]), rdb_ver)
     if mode == 1:
-        # Flip random bits in payload body
+        # Flip random bits in module payload body
         for _ in range(rng.randint(1, 4)):
-            pos = rng.randrange(len(ba))
-            ba[pos] ^= 1 << rng.randrange(8)
-        return bytes(ba)
+            pos = rng.randrange(hdr_end, len(payload))
+            payload[pos] ^= 1 << rng.randrange(8)
+        return _resign_dump(bytes(payload), rdb_ver)
     if mode == 2:
-        # Inject extreme bytes (0xFF / 0x80 varint-like) in interior
-        start = rng.randrange(max(1, len(ba) - 4))
-        for j in range(min(4, len(ba) - start)):
-            ba[start + j] = 0xFF if j % 2 == 0 else 0x80
-        return bytes(ba)
-    # mode == 3: random overwrite + append garbage
-    pos = rng.randrange(len(ba))
-    ba[pos] = rng.randrange(256)
-    return bytes(ba) + bytes(rng.randrange(256) for _ in range(rng.randint(1, 16)))
+        # Inject extreme bytes (0xFF / 0x80 varint-like) in module payload interior
+        start = rng.randrange(hdr_end, max(hdr_end + 1, len(payload) - 3))
+        for j in range(min(4, len(payload) - start)):
+            payload[start + j] = 0xFF if j % 2 == 0 else 0x80
+        return _resign_dump(bytes(payload), rdb_ver)
+    # mode == 3: random interior overwrite + append trailing garbage before RDB version/CRC
+    pos = rng.randrange(hdr_end, len(payload))
+    payload[pos] = rng.randrange(256)
+    garbage = bytes(rng.randrange(256) for _ in range(rng.randint(1, 16)))
+    return _resign_dump(bytes(payload) + garbage, rdb_ver)
 
 
 class RdbFuzzChaosMixin:
     """Mixin providing rdb-fuzz-upgrade chaos phases on ChaosEngine."""
 
-    # ── 1. RESTORE payload fuzzing across all module types ────────────────
+    # ── 1. RESTORE + LOADCHUNK payload fuzzing across all module types ────
     def _p_rdb_restore_fuzz(self, round_idx: int) -> str:
         mc = self.topo.master.connect(decode_responses=False, timeout=20.0)
         is_smoke = self.cfg.mode == "smoke"
-        fuzz_iters = 20 if is_smoke else 60
+        fuzz_iters = 200 if is_smoke else 1000
+        chunk_iters = 40 if is_smoke else 200
         src_keys = {
             "bf": f"bf:evc:rfz_src:{round_idx}",
             "cf": f"cf:evc:rfz_src:{round_idx}",
@@ -70,26 +105,51 @@ class RdbFuzzChaosMixin:
             "json": f"json:evc:rfz_src:{round_idx}",
         }
         dst_key = f"evc:rfz_dst:{round_idx}"
+        chunk_dst_bf = f"bf:evc:rfz_chk:{round_idx}"
+        chunk_dst_cf = f"cf:evc:rfz_chk:{round_idx}"
         try:
-            # Create valid instances of every module data type
-            mc.execute_command("BF.RESERVE", src_keys["bf"], 0.01, 200, "EXPANSION", 2)
-            mc.execute_command("BF.MADD", src_keys["bf"], "a", "b", "c")
-            mc.execute_command("CF.RESERVE", src_keys["cf"], 128, "BUCKETSIZE", 4)
-            mc.execute_command("CF.ADD", src_keys["cf"], "ca")
-            mc.execute_command("CMS.INITBYDIM", src_keys["cms"], 64, 4)
-            mc.execute_command("CMS.INCRBY", src_keys["cms"], "k1", 5)
-            mc.execute_command("TOPK.RESERVE", src_keys["topk"], 3, 32, 3, 0.9)
-            mc.execute_command("TOPK.INCRBY", src_keys["topk"], "hot", 20)
-            mc.execute_command("TDIGEST.CREATE", src_keys["td"], "COMPRESSION", 50)
-            mc.execute_command("TDIGEST.ADD", src_keys["td"], "1.5", "2.5", "9.5")
+            # Create rich multi-layer / populated instances of every module data type
+            mc.execute_command("BF.RESERVE", src_keys["bf"], 0.01, 64, "EXPANSION", 2)
+            mc.execute_command("BF.MADD", src_keys["bf"], *[f"bfi_{i}" for i in range(220)])
+            mc.execute_command("CF.RESERVE", src_keys["cf"], 64, "BUCKETSIZE", 4, "EXPANSION", 2)
+            mc.execute_command("CF.INSERT", src_keys["cf"], "ITEMS", *[f"cfi_{i}" for i in range(110)])
+            mc.execute_command("CMS.INITBYDIM", src_keys["cms"], 128, 4)
+            mc.execute_command("CMS.INCRBY", src_keys["cms"], "k1", 5, "k2", 99, "k3", 7)
+            mc.execute_command("TOPK.RESERVE", src_keys["topk"], 5, 64, 4, 0.9)
+            mc.execute_command("TOPK.INCRBY", src_keys["topk"], "hot", 200, "warm", 50, "cold", 3)
+            mc.execute_command("TDIGEST.CREATE", src_keys["td"], "COMPRESSION", 100)
+            mc.execute_command("TDIGEST.ADD", src_keys["td"], *[f"{i * 1.37:.2f}" for i in range(1, 80)])
             mc.execute_command(
                 "JSON.SET", src_keys["json"], "$",
-                json.dumps({"nums": [1, 2, 3, 4], "nested": {"k": "v"}, "f": 3.14}),
+                json.dumps({
+                    "nums": list(range(64)),
+                    "nested": {"a": {"b": {"c": [True, False, None, 3.14159]}}},
+                    "blob": "z" * 1024,
+                }),
             )
 
             dumps = {kind: mc.dump(k) for kind, k in src_keys.items()}
+            # Also collect real BF.SCANDUMP / CF.SCANDUMP chunks for wire-format LOADCHUNK fuzzing
+            bf_chunks: List[tuple[int, bytes]] = []
+            cur = 0
+            while True:
+                nxt, data = mc.execute_command("BF.SCANDUMP", src_keys["bf"], cur)
+                if nxt == 0 and (data is None or len(data) == 0):
+                    break
+                bf_chunks.append((int(nxt), bytes(data)))
+                cur = int(nxt)
+            cf_chunks: List[tuple[int, bytes]] = []
+            cur = 0
+            while True:
+                nxt, data = mc.execute_command("CF.SCANDUMP", src_keys["cf"], cur)
+                if nxt == 0 and (data is None or len(data) == 0):
+                    break
+                cf_chunks.append((int(nxt), bytes(data)))
+                cur = int(nxt)
+
             rejected = 0
             accepted = 0
+            crc_rejected = 0
             f_rng = random.Random(self.cfg.seed + round_idx * 1337)
             kinds = list(dumps.keys())
             for i in range(fuzz_iters):
@@ -99,21 +159,61 @@ class RdbFuzzChaosMixin:
                     mc.restore(dst_key, 60000, mut, replace=True)
                     accepted += 1
                     mc.unlink(dst_key)
-                except redis.ResponseError:
+                except redis.ResponseError as e:
                     rejected += 1
+                    if "checksum" in str(e).lower():
+                        crc_rejected += 1
+
+            if crc_rejected > 0:
+                raise AssertionError(
+                    f"P_rdb_restore_fuzz: {crc_rejected}/{fuzz_iters} mutated payloads failed CRC64 before reaching module rdb_load"
+                )
+
+            # Fuzz BF.LOADCHUNK & CF.LOADCHUNK with truncated / bit-flipped / extreme-varint chunks
+            chunk_rej = 0
+            for i in range(chunk_iters):
+                is_bf = (i % 2 == 0) and bool(bf_chunks)
+                chunks = bf_chunks if is_bf else cf_chunks
+                if not chunks:
+                    continue
+                cmd = "BF.LOADCHUNK" if is_bf else "CF.LOADCHUNK"
+                ckey = chunk_dst_bf if is_bf else chunk_dst_cf
+                mc.unlink(ckey)
+                c_iter, raw_chunk = chunks[i % len(chunks)]
+                ba = bytearray(raw_chunk)
+                if len(ba) > 2:
+                    m = i % 4
+                    if m == 0:
+                        ba = ba[: f_rng.randint(0, len(ba) - 1)]
+                    elif m == 1:
+                        ba[f_rng.randrange(len(ba))] ^= 1 << f_rng.randrange(8)
+                    elif m == 2:
+                        pos = f_rng.randrange(len(ba))
+                        ba[pos] = 0xFF
+                    else:
+                        ba.extend(bytes(f_rng.randrange(256) for _ in range(f_rng.randint(1, 32))))
+                try:
+                    mc.execute_command(cmd, ckey, c_iter, bytes(ba))
+                except redis.ResponseError:
+                    chunk_rej += 1
+                finally:
+                    mc.unlink(ckey)
 
             # Verify server survived with zero crash / zero sanitizer markers
             if not mc.ping():
-                raise AssertionError("P_rdb_restore_fuzz: Master unresponsive after RESTORE fuzz")
+                raise AssertionError("P_rdb_restore_fuzz: Master unresponsive after RESTORE/LOADCHUNK fuzz")
             for node in self.topo.all_nodes():
                 bugs = node.check_log_for_bugs()
                 if bugs:
                     raise AssertionError(f"P_rdb_restore_fuzz: Bug/Sanitizer hit on {node.name}: {bugs[:3]}")
 
-            return f"iters={fuzz_iters} (6 module types), rejected={rejected}, accepted={accepted}, 0 crashes"
+            return (
+                f"restore={fuzz_iters} (6 types, crc_ok, rej={rejected}/acc={accepted}), "
+                f"loadchunk={chunk_iters} (rej={chunk_rej}), 0 crashes"
+            )
         finally:
             try:
-                mc.unlink(*src_keys.values(), dst_key)
+                mc.unlink(*src_keys.values(), dst_key, chunk_dst_bf, chunk_dst_cf)
             except Exception:
                 pass
             mc.close()

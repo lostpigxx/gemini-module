@@ -179,9 +179,17 @@ class CheckpointVerifier:
                         raise AssertionError(
                             f"I6: Replica {idx} doc count {r_cnt} outside live keyspace {pfx}* bounds [{ks_after}, {ks_before}]"
                         )
+            # I6b: TAG + NUMERIC filtered query consistency (Master vs Replica)
+            m_tag_cnt = int(mc.execute_command("FT.SEARCH", "idx_h", "@cat:{alpha} @price:[1 10000]", "LIMIT", "0", "0")[0])
+            r_tag_cnt = int(rc.execute_command("FT.SEARCH", "idx_h", "@cat:{alpha} @price:[1 10000]", "LIMIT", "0", "0")[0])
+            m_tag_only = int(mc.execute_command("FT.SEARCH", "idx_h", "@cat:{alpha}", "LIMIT", "0", "0")[0])
+            if not (m_tag_cnt <= m_tag_only and abs(m_tag_cnt - r_tag_cnt) <= 2):
+                raise AssertionError(
+                    f"I6: TAG+NUMERIC query drift on idx_h: m_tag_num={m_tag_cnt}, r_tag_num={r_tag_cnt}, m_tag={m_tag_only}"
+                )
             checks["I6_index_consistency"] = "PASS"
 
-            # I3 / I4: Gold & sampled JSON verification
+            # I3 / I4: Gold & sampled JSON + HASH verification
             json_recs = self.shadow.snapshot_by_module("json") + self.shadow.snapshot_by_module("json_idx")
             sample = json_recs if full_scan else self.rng.sample(json_recs, min(len(json_recs), self.cfg.verify_sample_size))
             for rec in sample:
@@ -197,9 +205,28 @@ class CheckpointVerifier:
                     )
                 if rec.digest and digest_obj(got) != rec.digest:
                     raise AssertionError(f"I4: JSON digest mismatch on {rec.key}")
-            checks["I3_I4_json"] = f"PASS ({len(sample)} checked)"
 
-            # I8: Probabilistic structures (BF/CF zero false negatives)
+            hash_recs = self.shadow.snapshot_by_module("hash_idx")
+            h_sample = hash_recs if full_scan else self.rng.sample(hash_recs, min(len(hash_recs), self.cfg.verify_sample_size))
+            for rec in h_sample:
+                hvals = mc.hmget(rec.key, "_k", "_v", "cat", "price")
+                if all(v is None for v in hvals):
+                    if rec.key_class == "gold" and not self.shadow.allkeys_eviction_active:
+                        raise AssertionError(f"I3: Gold HASH key missing at checkpoint: {rec.key}")
+                    continue
+                got_k = hvals[0].decode() if isinstance(hvals[0], bytes) else str(hvals[0])
+                got_v = int(hvals[1]) if hvals[1] is not None else -1
+                if got_k != rec.key or got_v != rec.version:
+                    raise AssertionError(
+                        f"I4: HASH version/key mismatch on {rec.key}: got _k={got_k!r} _v={got_v} expected={rec.version}"
+                    )
+                exp_cat = rec.meta.get("cat")
+                got_cat = hvals[2].decode() if isinstance(hvals[2], bytes) else str(hvals[2] or "")
+                if exp_cat and got_cat != exp_cat:
+                    raise AssertionError(f"I4: HASH cat mismatch on {rec.key}: got={got_cat!r} expected={exp_cat!r}")
+            checks["I3_I4_json_hash"] = f"PASS (json={len(sample)}, hash={len(h_sample)})"
+
+            # I8: Probabilistic structures (BF/CF zero false negatives, CMS, TopK, TDigest)
             bf_recs = self.shadow.snapshot_by_module("bf")
             bf_sample = bf_recs if full_scan else self.rng.sample(bf_recs, min(len(bf_recs), max(20, self.cfg.verify_sample_size // 4)))
             for rec in bf_sample:
@@ -214,7 +241,35 @@ class CheckpointVerifier:
                         if mc.exists(rec.key):
                             raise AssertionError(f"I8: BF false negative on live {rec.key} item={item}")
                         break
-            checks["I8_bloom"] = f"PASS ({len(bf_sample)} checked)"
+
+            sketch_checked = 0
+            strict_sketch = self.cfg.profile not in ("crash-recovery", "cluster-failover")
+            for rec in self.shadow.snapshot_by_module("cf")[:20]:
+                if mc.exists(rec.key):
+                    items_to_check = rec.meta.get("items", []) if strict_sketch else rec.meta.get("items", [])[:1]
+                    for it in items_to_check:
+                        if mc.execute_command("CF.EXISTS", rec.key, it) != 1 and mc.exists(rec.key):
+                            raise AssertionError(f"I8: CF false negative on {rec.key} item={it}")
+                    sketch_checked += 1
+            for rec in self.shadow.snapshot_by_module("cms")[:20]:
+                if mc.exists(rec.key):
+                    q = int(mc.execute_command("CMS.QUERY", rec.key, "hot")[0])
+                    min_exp = int(rec.meta.get("hot", 10)) if strict_sketch else 10
+                    if q < min_exp:
+                        raise AssertionError(f"I8: CMS undercount on {rec.key}: got {q} < {min_exp}")
+                    sketch_checked += 1
+            for rec in self.shadow.snapshot_by_module("topk")[:20]:
+                if mc.exists(rec.key):
+                    if int(mc.execute_command("TOPK.QUERY", rec.key, "elephant")[0]) != 1:
+                        raise AssertionError(f"I8: TopK missing heavy hitter 'elephant' on {rec.key}")
+                    sketch_checked += 1
+            for rec in self.shadow.snapshot_by_module("tdigest")[:20]:
+                if mc.exists(rec.key):
+                    qs = [float(x) for x in mc.execute_command("TDIGEST.QUANTILE", rec.key, 0.1, 0.5, 0.9)]
+                    if not (qs[0] <= qs[1] + 1e-6 and qs[1] <= qs[2] + 1e-6):
+                        raise AssertionError(f"I8: TDigest non-monotonic quantiles on {rec.key}: {qs}")
+                    sketch_checked += 1
+            checks["I8_bloom"] = f"PASS (bf={len(bf_sample)}, sketches={sketch_checked})"
 
             # I7: HNSW vs FLAT recall@K check + vector index memory observation
             vec_cnt = _ft_total_docs(mc, "idx_v")
@@ -282,9 +337,45 @@ class CheckpointVerifier:
                 rc.close()
             self.pool.resume()
 
-    def record_baseline(self, start_ts: float, is_warmup: bool = False) -> float:
-        """Record steady-state dataset memory (summed across primaries) after draining lazyfree."""
-        self.topo.wait_lazyfree_drained()
+    def record_baseline(
+        self,
+        start_ts: float,
+        is_warmup: bool = False,
+        cleanup_ephemeral: bool = False,
+    ) -> float:
+        """Record steady-state dataset memory (summed across primaries) after draining lazyfree.
+
+        When cleanup_ephemeral=True (multi-round leak regression per design §6.3), pauses workers
+        and unlinks all tracked vol/evc/noise keys first so the baseline is not skewed by TTL churn.
+        """
+        if cleanup_ephemeral:
+            self.pool.pause(timeout_sec=20.0)
+            try:
+                ephemeral_keys = self.shadow.delete_classes(("vol", "evc", "noise"))
+                if ephemeral_keys:
+                    if isinstance(self.topo, ClusterTopology):
+                        rc = self.topo.connect_cluster(decode_responses=False, timeout=20.0)
+                        try:
+                            for k in ephemeral_keys:
+                                try:
+                                    rc.unlink(k)
+                                except Exception:
+                                    pass
+                        finally:
+                            rc.close()
+                    else:
+                        mc = self.topo.master.connect(decode_responses=False, timeout=20.0)
+                        try:
+                            for i in range(0, len(ephemeral_keys), 500):
+                                mc.unlink(*ephemeral_keys[i : i + 500])
+                        finally:
+                            mc.close()
+                self.topo.wait_lazyfree_drained()
+                self.topo.wait_converged(timeout_sec=30.0)
+            finally:
+                self.pool.resume()
+        else:
+            self.topo.wait_lazyfree_drained()
         used_mb = 0.0
         for pnode in self.topo.primary_nodes():
             mc = pnode.connect(decode_responses=True, timeout=10.0)
@@ -427,7 +518,7 @@ class CheckpointVerifier:
 
             rc_client = self.topo.connect_cluster(decode_responses=False, timeout=15.0)
 
-            # I3 / I4: Sampled JSON verification via RedisCluster
+            # I3 / I4: Sampled JSON + HASH verification via RedisCluster
             json_recs = self.shadow.snapshot_by_module("json") + self.shadow.snapshot_by_module("json_idx")
             sample = json_recs if full_scan else self.rng.sample(json_recs, min(len(json_recs), self.cfg.verify_sample_size))
             for rec in sample:
@@ -443,7 +534,21 @@ class CheckpointVerifier:
                     )
                 if rec.digest and digest_obj(got) != rec.digest:
                     raise AssertionError(f"I4: Cluster JSON digest mismatch on {rec.key}")
-            checks["I3_I4_json"] = f"PASS ({len(sample)} checked)"
+            hash_recs = self.shadow.snapshot_by_module("hash_idx")
+            h_sample = hash_recs if full_scan else self.rng.sample(hash_recs, min(len(hash_recs), self.cfg.verify_sample_size))
+            for rec in h_sample:
+                hvals = rc_client.hmget(rec.key, "_k", "_v", "cat", "price")
+                if all(v is None for v in hvals):
+                    if rec.key_class == "gold" and not self.shadow.allkeys_eviction_active:
+                        raise AssertionError(f"I3: Gold HASH key missing in cluster: {rec.key}")
+                    continue
+                got_k = hvals[0].decode() if isinstance(hvals[0], bytes) else str(hvals[0])
+                got_v = int(hvals[1]) if hvals[1] is not None else -1
+                if got_k != rec.key or got_v != rec.version:
+                    raise AssertionError(
+                        f"I4: Cluster HASH mismatch on {rec.key}: got _k={got_k!r} _v={got_v} expected={rec.version}"
+                    )
+            checks["I3_I4_json_hash"] = f"PASS (json={len(sample)}, hash={len(h_sample)})"
 
             # I8: Sampled BF zero false negatives via RedisCluster
             bf_recs = self.shadow.snapshot_by_module("bf")

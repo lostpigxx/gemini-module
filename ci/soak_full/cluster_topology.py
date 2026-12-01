@@ -479,7 +479,7 @@ class ClusterTopology(BaseTopology):
         self.wait_converged(timeout_sec=30.0)
         return f"shard={shard_idx} new_primary={shard.primary.name}:{shard.primary.port}"
 
-    def outage_shard(self, shard_idx: int, hold_sec: float = 2.8) -> Tuple[bool, str]:
+    def outage_shard(self, shard_idx: int, hold_sec: float = 6.0) -> Tuple[bool, str]:
         """Briefly SIGSTOP both primary & replica of a shard to trigger CLUSTERDOWN, then SIGCONT."""
         shard = self.shards[shard_idx]
         p_pid = shard.primary.pid()
@@ -492,7 +492,7 @@ class ClusterTopology(BaseTopology):
         try:
             os.kill(p_pid, signal.SIGSTOP)
             os.kill(r_pid, signal.SIGSTOP)
-            deadline = time.monotonic() + max(hold_sec, 3.0)
+            deadline = time.monotonic() + max(hold_sec, 6.0)
             while time.monotonic() < deadline:
                 try:
                     oc = observer.connect(decode_responses=True, timeout=2.0)
@@ -503,7 +503,7 @@ class ClusterTopology(BaseTopology):
                         break
                 except Exception:
                     pass
-                time.sleep(0.2)
+                time.sleep(0.15)
             # Keep down briefly so in-flight workers observe CLUSTERDOWN / timeouts
             time.sleep(0.4)
         finally:

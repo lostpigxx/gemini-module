@@ -50,11 +50,21 @@ def inc(key, n=1):
     stats["total_ops"] += n
 
 
+def _redis_connect(port, protocol=3):
+    kwargs = {"host": "127.0.0.1", "port": port, "decode_responses": False, "protocol": protocol}
+    try:
+        from redis.maint_notifications import MaintNotificationsConfig
+
+        kwargs["maint_notifications_config"] = MaintNotificationsConfig(enabled=False)
+    except Exception:
+        pass
+    return redis.Redis(**kwargs)
+
+
 def detect_protocol(port):
     """Try RESP3 first; fall back to RESP2 if the server has no HELLO command."""
     try:
-        r = redis.Redis(host="127.0.0.1", port=port, decode_responses=False,
-                        protocol=3)
+        r = _redis_connect(port, protocol=3)
         r.ping()
         r.close()
         return 3
@@ -428,11 +438,12 @@ def main():
     signal.signal(signal.SIGTERM, lambda s, f: (cleanup(s, f), sys.exit(1)))
 
     try:
+        seed = int(os.environ.get("SOAK_SEED", "2026"))
+        random.seed(seed)
         forced = os.environ.get("RESP_PROTOCOL")
         proto = int(forced) if forced else detect_protocol(port)
-        print(f"Protocol: RESP{proto}")
-        r_conn = redis.Redis(host="127.0.0.1", port=port, decode_responses=False,
-                             protocol=proto)
+        print(f"Protocol: RESP{proto}, seed={seed}")
+        r_conn = _redis_connect(port, protocol=proto)
         r_conn.ping()
 
         initial_memory = get_used_memory(r_conn)
@@ -470,7 +481,7 @@ def main():
         if initial_memory > 0:
             ratio = final_memory / initial_memory
             if ratio > 5.0:
-                print(f"WARNING: Memory grew {ratio:.1f}x during soak test (possible leak)")
+                soak_fail(f"Memory grew {ratio:.1f}x during soak test (possible leak)")
 
         check_server_alive(r_conn)
         print_stats()

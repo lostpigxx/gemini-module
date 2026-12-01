@@ -36,34 +36,76 @@ class AsanConcurrencyChaosMixin:
     # ── 1. AD12: CLIENT KILL cancelling in-flight BlockClient queries ─────
     def _p_asan_client_kill(self, round_idx: int) -> str:
         is_smoke = self.cfg.mode == "smoke"
-        n_victims = 4 if is_smoke else 8
+        n_victims = 6 if is_smoke else 12
         dur_sec = 4.0 if is_smoke else min(25.0, max(10.0, float(self.cfg.phase_sec)))
         dim = self.cfg.budget.vec_dim
+        pad_prefix = f"vec:evc:ckpad:{round_idx}:"
+        pad_n = 320 if is_smoke else 800
+
+        # Temporarily pad idx_v so KNN(EF_RUNTIME 512) & HYBRID queries stay in BlockClient long enough to be killed mid-flight
+        pad_c = self.topo.master.connect(decode_responses=False, timeout=20.0)
+        try:
+            pipe = pad_c.pipeline(transaction=False)
+            for i in range(pad_n):
+                vb, _ = make_vec_bytes(f"ckpad:{round_idx}:{i}", 1, dim)
+                pipe.hset(
+                    f"{pad_prefix}{i}",
+                    mapping={
+                        "_k": f"{pad_prefix}{i}",
+                        "_v": "1",
+                        "cat": CATS[i % len(CATS)],
+                        "title": f"{WORDS[i % len(WORDS)]} ckpad",
+                        "emb": vb,
+                    },
+                )
+            pipe.execute()
+        finally:
+            pad_c.close()
 
         stop_evt = threading.Event()
         queries_sent = [0]
         kills_sent = [0]
+        blocked_kills = [0]
         reconnects = [0]
         name_prefix = f"soak_kill_r{round_idx}_"
+
+        def _new_victim_conn() -> redis.Redis:
+            kwargs = {
+                "host": "127.0.0.1",
+                "port": self.topo.master.port,
+                "decode_responses": False,
+                "socket_timeout": 3.0,
+                "socket_connect_timeout": 3.0,
+                "single_connection_client": True,
+            }
+            try:
+                from redis.backoff import NoBackoff
+                from redis.retry import Retry
+
+                kwargs["retry"] = Retry(NoBackoff(), 0)
+            except Exception:
+                pass
+            try:
+                from redis.maint_notifications import MaintNotificationsConfig
+
+                kwargs["maint_notifications_config"] = MaintNotificationsConfig(enabled=False)
+            except Exception:
+                pass
+            return redis.Redis(**kwargs)
 
         def _victim(vid: int) -> None:
             v_rng = random.Random(self.cfg.seed + round_idx * 4099 + vid * 97)
             conn: Optional[redis.Redis] = None
-            local_q = 0
             while not stop_evt.is_set():
                 try:
                     if conn is None:
-                        conn = self.topo.master.connect(decode_responses=False, timeout=3.0)
+                        conn = _new_victim_conn()
                         conn.client_setname(f"{name_prefix}v{vid}")
-                    elif local_q % 15 == 0:
-                        # Re-apply name in case redis-py transparently reconnected after CLIENT KILL
-                        conn.client_setname(f"{name_prefix}v{vid}")
-                    local_q += 1
                     act = v_rng.randrange(4)
                     if act == 0:
                         conn.execute_command(
                             "FT.SEARCH", "idx_h", "*",
-                            "SORTBY", "price", "DESC", "LIMIT", "0", "50",
+                            "SORTBY", "price", "DESC", "LIMIT", "0", "200",
                         )
                     elif act == 1:
                         res = conn.execute_command(
@@ -83,16 +125,16 @@ class AsanConcurrencyChaosMixin:
                     elif act == 2:
                         qb, _ = make_vec_bytes(f"ck:{round_idx}:{vid}:{queries_sent[0]}", 1, dim)
                         conn.execute_command(
-                            "FT.SEARCH", "idx_v", "*=>[KNN 10 @emb $q EF_RUNTIME 256]",
+                            "FT.SEARCH", "idx_v", "*=>[KNN 20 @emb $q EF_RUNTIME 512]",
                             "PARAMS", "2", "q", qb, "NOCONTENT", "DIALECT", "2",
                         )
                     else:
                         qb, _ = make_vec_bytes(f"ckh:{round_idx}:{vid}:{queries_sent[0]}", 1, dim)
                         conn.execute_command(
                             "FT.HYBRID", "idx_v", "SEARCH", WORDS[vid % len(WORDS)],
-                            "VSIM", "@emb", "$q", "KNN", "10",
+                            "VSIM", "@emb", "$q", "KNN", "20",
                             "COMBINE", "RRF", "PARAMS", "2", "q", qb,
-                            "NOCONTENT", "LIMIT", "0", "10", "DIALECT", "2",
+                            "NOCONTENT", "LIMIT", "0", "20", "DIALECT", "2",
                         )
                     queries_sent[0] += 1
                 except (redis.ConnectionError, redis.TimeoutError, OSError):
@@ -125,31 +167,49 @@ class AsanConcurrencyChaosMixin:
             while time.monotonic() < deadline:
                 try:
                     clients = killer.client_list()
-                    cands = [
-                        c["id"]
-                        for c in clients
+                    victims = [
+                        c for c in clients
                         if str(c.get("name", "")).startswith(name_prefix)
                     ]
-                    if cands:
-                        target_cid = self.rng.choice(cands)
-                        killed = int(killer.execute_command("CLIENT", "KILL", "ID", str(target_cid)))
+                    # Prefer clients currently blocked in BlockClient / SearchExecutor (flags contains 'b')
+                    blocked = [c for c in victims if "b" in str(c.get("flags", ""))]
+                    if blocked:
+                        target = self.rng.choice(blocked)
+                        killed = int(killer.execute_command("CLIENT", "KILL", "ID", str(target["id"])))
+                        kills_sent[0] += killed
+                        blocked_kills[0] += killed
+                    elif victims:
+                        target = self.rng.choice(victims)
+                        killed = int(killer.execute_command("CLIENT", "KILL", "ID", str(target["id"])))
                         kills_sent[0] += killed
                 except Exception:
                     pass
-                time.sleep(0.02)
+                time.sleep(0.005)
         finally:
             stop_evt.set()
             for t in threads:
                 t.join(timeout=5.0)
 
         try:
+            if kills_sent[0] < 1 or reconnects[0] < 1:
+                raise AssertionError(
+                    f"P_asan_client_kill: ineffective kill storm (kills={kills_sent[0]}, reconnects={reconnects[0]})"
+                )
             # Verify server still cleanly executes SearchExecutor queries after kill storm
             killer.execute_command("FT.SEARCH", "idx_h", "*", "LIMIT", "0", "1", "NOCONTENT")
             self._assert_no_sanitizer_hits("P_asan_client_kill")
         finally:
+            try:
+                _unlink_prefix(killer, pad_prefix)
+                self.topo.wait_lazyfree_drained(self.topo.master, timeout_sec=15.0)
+            except Exception:
+                pass
             killer.close()
 
-        return f"victims={n_victims}, queries={queries_sent[0]}, kills={kills_sent[0]}, reconnects={reconnects[0]} OK"
+        return (
+            f"victims={n_victims}, queries={queries_sent[0]}, kills={kills_sent[0]}"
+            f"(blocked={blocked_kills[0]}), reconnects={reconnects[0]} OK"
+        )
 
     # ── 2. Lazyfree bio-thread free races (UNLINK / EXPIRE / FLUSHDB ASYNC) ─
     def _p_asan_lazyfree_race(self, round_idx: int) -> str:
@@ -483,4 +543,6 @@ class AsanConcurrencyChaosMixin:
             finally:
                 mc.close()
 
-        return f"keys={n_keys}, concurrent_search_ops={q_ops[0]}, jemalloc={self.topo.master.is_jemalloc} OK"
+        if not self.topo.master.is_jemalloc:
+            return f"keys={n_keys}, concurrent_search_ops={q_ops[0]}, SKIP_ACTIVEDEFRAG (non-jemalloc)"
+        return f"keys={n_keys}, concurrent_search_ops={q_ops[0]}, jemalloc=True OK"

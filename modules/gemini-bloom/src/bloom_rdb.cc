@@ -395,7 +395,8 @@ void DigestBloom(RedisModuleDigest* digest, void* value) {
 
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(filter->TotalItems()));
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(filter->NumLayers()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(ToUnderlying(filter->Flags())));
+  RedisModule_DigestAddLongLong(digest,
+    static_cast<long long>(ToUnderlying(filter->Flags()) & kPersistentFlagsMask));
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(filter->ExpansionFactor()));
 
   for (const auto& layer : filter->Layers()) {

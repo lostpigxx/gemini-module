@@ -37,7 +37,7 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
     p = argparse.ArgumentParser(description="Gemini Full-Stack Soak Test")
     p.add_argument(
         "--mode",
-        choices=["smoke", "mini", "4g1h", "full", "marathon"],
+        choices=["smoke", "stress", "mini", "4g1h", "full", "marathon"],
         default="full",
         help="Preset scale & duration (default: full = 4GB / 24h)",
     )
@@ -217,14 +217,32 @@ def run_soak(cfg: SoakConfig) -> int:
         while time.time() < deadline:
             round_idx += 1
 
-            # P1: Steady mixed workload
+            # P1: Steady mixed workload (I14: sync_full must not increase during non-chaos steady phase)
             t_p1 = time.monotonic()
+            sync_full_before = {}
+            for pnode in topo.primary_nodes():
+                try:
+                    c_sf = pnode.connect(decode_responses=True, timeout=5.0)
+                    sync_full_before[pnode.name] = int(c_sf.info("stats").get("sync_full", 0))
+                    c_sf.close()
+                except Exception:
+                    pass
             steady_end = min(deadline, time.time() + cfg.steady_sec)
             while time.time() < steady_end:
                 if pool.fatal_error is not None:
                     who, exc = pool.fatal_error
                     raise AssertionError(f"Fatal error in {who}: {exc}") from exc
                 time.sleep(0.5)
+            for pnode in topo.primary_nodes():
+                if pnode.name in sync_full_before:
+                    c_sf = pnode.connect(decode_responses=True, timeout=5.0)
+                    sf_after = int(c_sf.info("stats").get("sync_full", 0))
+                    c_sf.close()
+                    if sf_after > sync_full_before[pnode.name]:
+                        raise AssertionError(
+                            f"I14: Unexpected sync_full during steady phase on {pnode.name}: "
+                            f"{sync_full_before[pnode.name]} -> {sf_after}"
+                        )
             phase_log.append((f"R{round_idx}:P1_steady", time.monotonic() - t_p1, f"ops={latencies.total_ops()}"))
             print(f"[soak] R{round_idx}:P1_steady done (ops={latencies.total_ops()})", flush=True)
 
@@ -257,7 +275,7 @@ def run_soak(cfg: SoakConfig) -> int:
 
             # Only record round baseline after a complete round (skip partial final round)
             if time.time() < deadline:
-                base_mb = verifier.record_baseline(start_ts)
+                base_mb = verifier.record_baseline(start_ts, cleanup_ephemeral=(cfg.mode != "smoke"))
                 ok_leak, slope = verifier.check_leak_regression()
                 print(f"[soak] R{round_idx} baseline={base_mb:.2f}MB slope={slope:+.2f}MB/h", flush=True)
                 if not ok_leak:
@@ -284,6 +302,7 @@ def run_soak(cfg: SoakConfig) -> int:
 
         # Verify FLUSHALL reclaims memory cleanly and leaves 0 docs / 0 indices
         end_mb = 0.0
+        end_dataset_mb = 0.0
         for pnode in topo.primary_nodes():
             mc = pnode.connect(decode_responses=True, timeout=20.0)
             try:
@@ -310,11 +329,38 @@ def run_soak(cfg: SoakConfig) -> int:
                 rem_indices = mc.execute_command("FT._LIST")
                 if rem_indices:
                     raise AssertionError(f"P9: Indices remained on {pnode.name} after cleanup: {rem_indices}")
-                end_mb += int(mc.info("memory").get("used_memory", 0)) / (1024.0 * 1024.0)
+                mem = mc.info("memory")
+                end_mb += int(mem.get("used_memory", 0)) / (1024.0 * 1024.0)
+                end_dataset_mb += int(mem.get("used_memory_dataset", 0)) / (1024.0 * 1024.0)
             finally:
                 mc.close()
-        phase_log.append(("P9_final", time.monotonic() - t_p9, f"post_flush_mb={end_mb:.2f}"))
-        print(f"[soak] P9_final PASS (post-FLUSHALL master={end_mb:.2f}MB)", flush=True)
+
+        # P9 memory reclamation assertion (dataset memory must return near 0 after FLUSHALL + DROPINDEX)
+        max_post_flush_dataset_mb = max(4.0, len(topo.primary_nodes()) * 2.0)
+        if end_dataset_mb > max_post_flush_dataset_mb:
+            raise AssertionError(
+                f"P9: Post-FLUSHALL used_memory_dataset too high: {end_dataset_mb:.2f}MB > {max_post_flush_dataset_mb:.2f}MB"
+            )
+        # I9: Eviction-counted peak memory must not exceed maxmemory by an unbounded margin
+        max_allowed_evict_mb = cfg.maxmemory_mb * 1.15
+        if sampler.max_evict_counted_mb > max_allowed_evict_mb:
+            raise AssertionError(
+                f"I9: Peak eviction-counted memory {sampler.max_evict_counted_mb:.2f}MB > "
+                f"{max_allowed_evict_mb:.2f}MB (1.15x maxmemory={cfg.maxmemory_mb}MB)"
+            )
+        # I16: Final log check across all nodes
+        for node in topo.all_nodes():
+            bugs = node.check_log_for_bugs()
+            if bugs:
+                raise AssertionError(f"I16: Bug/Sanitizer markers in {node.name} log at P9: {bugs[:3]}")
+
+        phase_log.append(
+            ("P9_final", time.monotonic() - t_p9, f"post_flush_dataset_mb={end_dataset_mb:.2f}, total_mb={end_mb:.2f}")
+        )
+        print(
+            f"[soak] P9_final PASS (post-FLUSHALL dataset={end_dataset_mb:.2f}MB, total={end_mb:.2f}MB)",
+            flush=True,
+        )
 
     except BaseException as exc:
         passed = False

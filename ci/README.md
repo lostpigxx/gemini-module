@@ -82,6 +82,7 @@ Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (str
 | Mode | `maxmemory` | Duration | Workers (Primary + Replica) | Initial Keys | Purpose |
 |---|---|---|---|---|---|
 | `smoke` | 128 MB | ~90s (1 round) | 4 + 2 | ~640 | Fast local end-to-end verification |
+| `stress` | 512 MB | 5min (3–5 rounds) | 10 + 4 | ~8.9k | Medium-pressure multi-round soak (activates I10 leak regression & compound chaos) |
 | `mini` | 1 GB | 1h | 8 + 2 | ~25.5k | PR gate / ASan validation |
 | `4g1h` | 4 GB | 1h | 16 + 4 | ~101k | Fast 4 GB full-capacity check |
 | `full` | 4 GB | 24h | 16 + 4 | ~101k | Nightly soak (default) |
@@ -104,7 +105,10 @@ Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (str
 
 ```bash
 # General syntax (auto-builds ./build if .so files are missing)
-ci/run_full_soak.sh [smoke|mini|4g1h|full|marathon] [--profile <name>] [extra args...]
+ci/run_full_soak.sh [smoke|stress|mini|4g1h|full|marathon] [--profile <name>] [extra args...]
+
+# 0. Medium-pressure 5-minute multi-round soak (512 MB, 10+4 workers, I10 leak regression + compound chaos)
+ci/run_full_soak.sh stress --profile default
 
 # 1. Quick local smoke runs (~15-60s, 128 MB)
 ci/run_full_soak.sh smoke

@@ -230,8 +230,8 @@ def main():
             f"PASS: soak completed — ops={ops}, checks={checks}, "
             f"live_keys={len(expected)}, mem_delta={mem_delta_mb:+.2f} MB"
         )
-        if mem_delta_mb > 64.0:
-            raise AssertionError(f"Excessive memory growth: {mem_delta_mb:.2f} MB")
+        if mem_delta_mb > 16.0:
+            raise AssertionError(f"Excessive memory growth: {mem_delta_mb:.2f} MB > 16.0 MB")
         return 0
     finally:
         if cli:

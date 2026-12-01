@@ -10,6 +10,7 @@ Covers:
 from __future__ import annotations
 
 import struct
+import threading
 import time
 from typing import List
 
@@ -145,7 +146,8 @@ class QuantizedSearchChaosMixin:
         mc = self.topo.master.connect(decode_responses=False, timeout=20.0)
         is_smoke = self.cfg.mode == "smoke"
         dim = 16 if is_smoke else 64
-        n_docs = 100 if is_smoke else 400
+        n_docs = 150 if is_smoke else 800
+        q_iters = 8 if is_smoke else 40
         pfx = f"qflt:{round_idx}:"
         idx = f"idx_qflt_{round_idx}"
         try:
@@ -165,29 +167,58 @@ class QuantizedSearchChaosMixin:
                 pipe.hset(f"{pfx}{i}", mapping={"bucket": bkt, "score": str(i), "emb": vb})
             pipe.execute()
 
-            qb, _ = make_vec_bytes(f"qflt:{round_idx}:0", 1, dim)
-            # Low selectivity (rare -> pre-filter), medium, high selectivity (common -> post-filter)
-            for bkt in ("rare", "med", "common"):
-                res = mc.execute_command(
-                    "FT.SEARCH", idx, f"(@bucket:{{{bkt}}})=>[KNN 5 @emb $q EF_RUNTIME 64]",
-                    "PARAMS", "2", "q", qb, "NOCONTENT", "DIALECT", "2",
-                )
-                if int(res[0]) < 1:
-                    raise AssertionError(f"Filtered HNSW returned 0 docs for bucket={bkt}")
-                for doc_id in res[1:]:
-                    got_bkt = mc.hget(doc_id, "bucket")
-                    if got_bkt != bkt.encode():
-                        raise AssertionError(f"Filtered HNSW filter violation: expected {bkt}, got {got_bkt!r}")
+            # Concurrent churn thread mutating/deleting high-index docs while filtered HNSW & VECTOR_RANGE run
+            stop_evt = threading.Event()
+            churn_ops = [0]
 
-            # VECTOR_RANGE with $YIELD_DISTANCE_AS
-            vr = mc.execute_command(
-                "FT.SEARCH", idx, "@emb:[VECTOR_RANGE 1.8 $q]=>{$YIELD_DISTANCE_AS: dist}",
-                "PARAMS", "2", "q", qb, "LIMIT", "0", "20", "DIALECT", "2",
-            )
-            if int(vr[0]) < 1:
-                raise AssertionError(f"VECTOR_RANGE returned 0 matches for exact query vector: {vr!r}")
+            def _flt_churner() -> None:
+                wc = self.topo.master.connect(decode_responses=False, timeout=10.0)
+                try:
+                    seq = 0
+                    while not stop_evt.is_set():
+                        seq += 1
+                        k = f"{pfx}dyn:{seq % 60}"
+                        if seq % 3 == 0:
+                            wc.unlink(k)
+                        else:
+                            vb, _ = make_vec_bytes(f"qfltd:{round_idx}:{seq}", 1, dim)
+                            wc.hset(k, mapping={"bucket": "common", "score": str(seq), "emb": vb})
+                        churn_ops[0] += 1
+                except Exception:
+                    pass
+                finally:
+                    wc.close()
 
-            return f"docs={n_docs}, selectivity(rare/med/common) OK, VECTOR_RANGE={int(vr[0])} hits"
+            ct = threading.Thread(target=_flt_churner, daemon=True)
+            ct.start()
+            try:
+                vr_hits = 0
+                for qi in range(q_iters):
+                    qb, _ = make_vec_bytes(f"qflt:{round_idx}:{qi % min(n_docs, 33)}", 1, dim)
+                    for bkt in ("rare", "med", "common"):
+                        res = mc.execute_command(
+                            "FT.SEARCH", idx, f"(@bucket:{{{bkt}}})=>[KNN 5 @emb $q EF_RUNTIME 64]",
+                            "PARAMS", "2", "q", qb, "NOCONTENT", "DIALECT", "2",
+                        )
+                        if int(res[0]) < 1:
+                            raise AssertionError(f"Filtered HNSW returned 0 docs for bucket={bkt}")
+                        for doc_id in res[1:]:
+                            got_bkt = mc.hget(doc_id, "bucket")
+                            if got_bkt is not None and got_bkt != bkt.encode():
+                                raise AssertionError(f"Filtered HNSW filter violation: expected {bkt}, got {got_bkt!r}")
+                    if qi == 0:
+                        vr = mc.execute_command(
+                            "FT.SEARCH", idx, "@emb:[VECTOR_RANGE 1.8 $q]=>{$YIELD_DISTANCE_AS: dist}",
+                            "PARAMS", "2", "q", qb, "LIMIT", "0", "20", "DIALECT", "2",
+                        )
+                        vr_hits = int(vr[0])
+                        if vr_hits < 1:
+                            raise AssertionError(f"VECTOR_RANGE returned 0 matches for exact query vector: {vr!r}")
+            finally:
+                stop_evt.set()
+                ct.join(timeout=5.0)
+
+            return f"docs={n_docs}, queries={q_iters*3}, churn={churn_ops[0]}, VECTOR_RANGE={vr_hits} hits"
         finally:
             try:
                 mc.execute_command("FT.DROPINDEX", idx)
@@ -298,14 +329,15 @@ class QuantizedSearchChaosMixin:
         rc = self.topo.replica.connect(decode_responses=False, timeout=20.0)
         dim = self.cfg.budget.vec_dim
         is_smoke = self.cfg.mode == "smoke"
-        iters = 10 if is_smoke else 30
+        dur_sec = 1.5 if is_smoke else min(10.0, max(4.0, float(self.cfg.phase_sec) / 2.0))
+        deadline = time.monotonic() + dur_sec
+        iters = 0
         try:
-            for i in range(iters):
-                qb, _ = make_vec_bytes(f"hyb:{round_idx}:{i}", 1, dim)
-                word = WORDS[i % len(WORDS)]
-                comb = "RRF" if i % 2 == 0 else "LINEAR"
-                # Alternate master and replica FT.HYBRID
-                conn = mc if i % 2 == 0 else rc
+            while time.monotonic() < deadline or iters < (10 if is_smoke else 40):
+                qb, _ = make_vec_bytes(f"hyb:{round_idx}:{iters}", 1, dim)
+                word = WORDS[iters % len(WORDS)]
+                comb = "RRF" if iters % 2 == 0 else "LINEAR"
+                conn = mc if iters % 2 == 0 else rc
                 if comb == "RRF":
                     conn.execute_command(
                         "FT.HYBRID", "idx_v", "SEARCH", word,
@@ -320,6 +352,7 @@ class QuantizedSearchChaosMixin:
                         "COMBINE", "LINEAR", "ALPHA", "0.6",
                         "PARAMS", "2", "q", qb, "NOCONTENT", "LIMIT", "0", "10", "DIALECT", "2",
                     )
+                iters += 1
             # Multi-reducer FT.AGGREGATE on both master & replica
             for conn in (mc, rc):
                 res = conn.execute_command(

@@ -41,6 +41,7 @@ class TelemetrySampler:
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.max_used_mb: float = 0.0
+        self.max_evict_counted_mb: float = 0.0
         self.max_frag_ratio: float = 0.0
         self.sample_count: int = 0
 
@@ -81,12 +82,16 @@ class TelemetrySampler:
                         repl = c.info("replication")
                         pers = c.info("persistence")
                         c.close()
-                        used_mb = int(mem.get("used_memory", 0)) / (1024.0 * 1024.0)
+                        used_bytes = int(mem.get("used_memory", 0))
+                        not_counted = int(mem.get("mem_not_counted_for_evict", 0))
+                        used_mb = used_bytes / (1024.0 * 1024.0)
+                        evict_counted_mb = max(0, used_bytes - not_counted) / (1024.0 * 1024.0)
                         rss_mb = int(mem.get("used_memory_rss", 0)) / (1024.0 * 1024.0)
                         frag = float(mem.get("mem_fragmentation_ratio", 0.0))
                         is_primary = role == "master" or role.endswith("_primary")
                         if is_primary:
                             self.max_used_mb = max(self.max_used_mb, used_mb)
+                            self.max_evict_counted_mb = max(self.max_evict_counted_mb, evict_counted_mb)
                             self.max_frag_ratio = max(self.max_frag_ratio, frag)
                         off = int(
                             repl.get("master_repl_offset", 0)

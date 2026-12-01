@@ -243,15 +243,23 @@ def main() -> int:
         warmup_mark = start + max(2.0, duration * 0.2)
         mem_baseline: int | None = None
 
-        # Track a small set of slots to bounce between node 0 and node 1 periodically
-        mig_slots = list(range(10, 30))
-        slot_owner = {s: 0 for s in mig_slots}
+        # Collect populated slots from live hash/json keys and rotate them across all 3 shards
+        mig_slots: list[int] = []
+        slot_owner: dict[int, int] = {}
+        for k in sorted(live_hash)[:40] + sorted(live_json)[:20]:
+            s = int(nodes[0].execute_command("CLUSTER", "KEYSLOT", k))
+            if s not in slot_owner:
+                owner = 0 if s <= 5460 else (1 if s <= 10922 else 2)
+                slot_owner[s] = owner
+                mig_slots.append(s)
+            if len(mig_slots) >= 20:
+                break
         next_mig_at = start + 2.0
         mig_cursor = 0
 
         ops = {
             "hset": 0, "hdel": 0, "jset": 0, "jdel": 0,
-            "search": 0, "hybrid": 0, "agg": 0, "cursor": 0, "migrate": 0,
+            "search": 0, "hybrid": 0, "agg": 0, "cursor": 0, "migrate": 0, "migrated_keys": 0,
         }
 
         while time.time() < end:
@@ -259,15 +267,16 @@ def main() -> int:
             if mem_baseline is None and now >= warmup_mark:
                 mem_baseline = total_cluster_memory_bytes(nodes)
 
-            # Periodic live slot migration (every ~2s)
-            if now >= next_mig_at:
+            # Periodic live slot migration across all 3 shards (every ~2s)
+            if now >= next_mig_at and mig_slots:
                 s = mig_slots[mig_cursor % len(mig_slots)]
                 mig_cursor += 1
                 src_i = slot_owner[s]
-                dst_i = 1 - src_i
-                migrate_slot(nodes, ports, node_ids, s, src_i, dst_i)
+                dst_i = (src_i + 1) % 3
+                moved = migrate_slot(nodes, ports, node_ids, s, src_i, dst_i)
                 slot_owner[s] = dst_i
                 ops["migrate"] += 1
+                ops["migrated_keys"] += moved
                 next_mig_at = now + 2.0
 
             pick = rng.random()
@@ -390,6 +399,7 @@ def main() -> int:
         assert int(info_h["num_docs"]) == len(live_hash)
         assert int(info_j["num_docs"]) == len(live_json)
 
+        assert ops["migrated_keys"] > 0, f"Expected populated slots to be migrated, got ops={ops}"
         mem_final = total_cluster_memory_bytes(nodes)
         mem_delta_mb = (mem_final - (mem_baseline or mem_final)) / (1024.0 * 1024.0)
         assert mem_delta_mb < 25.0, f"Excessive cluster memory growth during soak: +{mem_delta_mb:.2f} MB"

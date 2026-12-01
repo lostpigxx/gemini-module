@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import json
 import random
 import threading
 import time
@@ -12,12 +13,12 @@ import redis
 
 from ..cluster_topology import ClusterTopology
 from ..config import SoakConfig
-from ..shadow.model import OpJournal, ShadowModel
+from ..shadow.model import OpJournal, ShadowModel, make_vec_bytes
 from ..topology import BaseTopology, MasterReplicaTopology
 from .bloom_wl import step_bloom
 from .json_wl import step_json
 from .noise_wl import step_noise
-from .search_wl import step_cluster_search_read, step_search_read, step_search_write
+from .search_wl import CATS, WORDS, step_cluster_search_read, step_search_read, step_search_write
 
 
 # Errors that are expected during specific chaos phases (OOM, LOADING, failover/restart, slot migrate)
@@ -30,8 +31,11 @@ BENIGN_ERROR_SUBSTRINGS = (
     "filter expansion failed",
     "cursor not found",
     "Cursor not found",
-    "not found",
-    "does not exist",
+    "ERR not found",
+    "item not found",
+    "key does not exist",
+    "Key does not exist",
+    "no such key",
     "BUSY",
     "MOVED",
     "ASK",
@@ -45,11 +49,14 @@ TRANSIENT_CHAOS_SUBSTRINGS = (
     "ClusterDown",
     "cluster is down",
     "Connection closed",
+    "Connection refused",
+    "Connection reset",
     "Broken pipe",
-    "peer",
-    "RPC",
-    "shard",
-    "Shard",
+    "RPC failed",
+    "RPC timeout",
+    "peer unavailable",
+    "shard unavailable",
+    "Shard unavailable",
     "unavailable",
     "timed out",
     "Timeout",
@@ -182,6 +189,41 @@ class WorkerPool:
                 self.fatal_error = (who, exc)
         self._stop_evt.set()
 
+    def _step_pipeline_burst(self, conn: redis.Redis, rng: random.Random, wid: int) -> str:
+        """Issue a 16..48 command pipeline burst across all 3 modules to saturate server & executor queues."""
+        depth = rng.randint(16, 48)
+        pipe = conn.pipeline(transaction=False)
+        for j in range(depth):
+            slot = rng.randrange(64)
+            kind = j % 4
+            if kind == 0:
+                hk = f"hidx:evc:pipe:{wid}:{slot}"
+                pipe.hset(
+                    hk,
+                    mapping={
+                        "cat": CATS[slot % len(CATS)],
+                        "price": str((slot * 31 + j) % 9000 + 1),
+                        "title": f"{WORDS[slot % len(WORDS)]} pipe",
+                        "loc": "1.00,1.00",
+                    },
+                )
+                pipe.expire(hk, 20)
+            elif kind == 1:
+                jk = f"jidx:evc:pipe:{wid}:{slot}"
+                pipe.execute_command(
+                    "JSON.SET", jk, "$",
+                    json.dumps({"tags": [CATS[slot % len(CATS)]], "price": (slot * 17) % 9000 + 1, "title": "pipe"}),
+                )
+                pipe.expire(jk, 20)
+            elif kind == 2:
+                bk = f"bf:evc:pipe:{wid}:{slot}"
+                pipe.execute_command("BF.ADD", bk, f"p{wid}:{j}")
+                pipe.expire(bk, 20)
+            else:
+                pipe.execute_command("FT.SEARCH", "idx_h", f"@cat:{{{CATS[slot % len(CATS)]}}}", "LIMIT", "0", "5", "NOCONTENT")
+        pipe.execute()
+        return "pipeline.burst"
+
     def _is_benign_error(self, exc: Exception) -> bool:
         if isinstance(exc, (redis.ConnectionError, redis.TimeoutError)):
             return self.allow_transient_disconnect
@@ -222,21 +264,24 @@ class WorkerPool:
                     cur_port = target_port
 
                 t0 = time.monotonic()
-                w = self.cfg.workload_weights
-                w_json = float(w.get("json", 0.28))
-                w_search = float(w.get("search", 0.34))
-                w_bloom = float(w.get("bloom", 0.26))
-                w_noise = float(w.get("noise", 0.12))
-                total_w = max(1e-9, w_json + w_search + w_bloom + w_noise)
-                r = rng.random() * total_w
-                if r < w_json:
-                    fam = step_json(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                elif r < w_json + w_search:
-                    fam = step_search_write(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                elif r < w_json + w_search + w_bloom:
-                    fam = step_bloom(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
+                if rng.random() < 0.15:
+                    fam = self._step_pipeline_burst(conn, rng, wid)
                 else:
-                    fam = step_noise(conn, self.cfg, self.shadow, rng, wid, self.cfg.workers)
+                    w = self.cfg.workload_weights
+                    w_json = float(w.get("json", 0.28))
+                    w_search = float(w.get("search", 0.34))
+                    w_bloom = float(w.get("bloom", 0.26))
+                    w_noise = float(w.get("noise", 0.12))
+                    total_w = max(1e-9, w_json + w_search + w_bloom + w_noise)
+                    r = rng.random() * total_w
+                    if r < w_json:
+                        fam = step_json(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
+                    elif r < w_json + w_search:
+                        fam = step_search_write(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
+                    elif r < w_json + w_search + w_bloom:
+                        fam = step_bloom(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
+                    else:
+                        fam = step_noise(conn, self.cfg, self.shadow, rng, wid, self.cfg.workers)
                 self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
 
             except AssertionError as ae:
@@ -381,13 +426,8 @@ class WorkerPool:
                     fam = step_noise(rc, self.cfg, self.shadow, rng, wid, self.cfg.workers)
                 self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
             except AssertionError as ae:
-                if self.allow_transient_disconnect:
-                    self.latencies.record_error("cluster.transient_assert")
-                    _close_all()
-                    time.sleep(0.1)
-                else:
-                    self._record_fatal(f"cluster-worker-{wid}", ae)
-                    break
+                self._record_fatal(f"cluster-worker-{wid}", ae)
+                break
             except Exception as exc:
                 if self._is_benign_error(exc):
                     self.latencies.record_error(type(exc).__name__)

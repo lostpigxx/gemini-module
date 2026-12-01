@@ -80,6 +80,7 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
         default_phases=[
             "P_cluster_migrate",
             "P_cluster_failover",
+            "P_cluster_migrate_kill",
             "P_cluster_outage",
             "P_cluster_expire_evict",
         ],

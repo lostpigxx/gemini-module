@@ -3,7 +3,7 @@
 # Intentionally NOT called by ci/run_tests.sh — trigger manually or from a nightly/release job.
 #
 # Usage:
-#   ci/run_full_soak.sh [smoke|mini|4g1h|full|marathon] [--profile default|crash-recovery|cluster-failover|asan-concurrency|extreme-hnsw|tx-script-edge|quantized-search|rdb-fuzz-upgrade] [extra args...]
+#   ci/run_full_soak.sh [smoke|stress|mini|4g1h|full|marathon] [--profile default|crash-recovery|cluster-failover|asan-concurrency|extreme-hnsw|tx-script-edge|quantized-search|rdb-fuzz-upgrade] [extra args...]
 #
 # Examples:
 #   ci/run_full_soak.sh smoke
