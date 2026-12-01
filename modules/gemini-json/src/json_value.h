@@ -42,15 +42,17 @@ public:
   };
 
   struct ObjectData {
-    ObjEntry* entries;
-    int32_t* hash_idx;
+    int32_t* hash_idx;     // nullptr when len <= kObjHashThreshold
     uint32_t len;          // live entry count
     uint32_t entries_len;  // total slots used in entries (including tombstones)
-    uint32_t cap;
+    uint32_t cap;          // inline ObjEntry slots allocated after this header
     uint32_t hash_cap;     // always power of 2 when non-zero
+
+    ObjEntry* Entries() { return reinterpret_cast<ObjEntry*>(this + 1); }
+    const ObjEntry* Entries() const { return reinterpret_cast<const ObjEntry*>(this + 1); }
   };
 
-  static constexpr uint32_t kInlineStrMaxLen = 21;  // 21 bytes + '\0' inside 24B node
+  static constexpr uint32_t kInlineStrMaxLen = 13;  // 13 bytes + '\0' inside 16B node
 
   static JsonValue* CreateNull();
   static JsonValue* CreateBool(bool v);
@@ -86,7 +88,7 @@ public:
     if (IsInlineString()) {
       return {sso_.data, sso_.len};
     }
-    return {gen_.payload.str.data, gen_.payload.str.len};
+    return {gen_.payload.str->Data(), gen_.payload.str->len};
   }
   bool StringAppend(std::string_view suffix);
 
@@ -102,30 +104,31 @@ public:
            (gen_.tag & (kFlagIntArray | kFlagDoubleArray)) != 0;
   }
   const int64_t* IntArrayData() const {
-    return reinterpret_cast<const int64_t*>(gen_.payload.arr.items);
+    return gen_.payload.arr ? gen_.payload.arr->Ints() : nullptr;
   }
   const double* DoubleArrayData() const {
-    return reinterpret_cast<const double*>(gen_.payload.arr.items);
+    return gen_.payload.arr ? gen_.payload.arr->Doubles() : nullptr;
   }
   int64_t* IntArrayDataMut() {
-    return reinterpret_cast<int64_t*>(gen_.payload.arr.items);
+    return gen_.payload.arr ? gen_.payload.arr->Ints() : nullptr;
   }
   double* DoubleArrayDataMut() {
-    return reinterpret_cast<double*>(gen_.payload.arr.items);
+    return gen_.payload.arr ? gen_.payload.arr->Doubles() : nullptr;
   }
   bool EnsureBoxedArray() const;
 
-  uint32_t ArrayLen() const { return gen_.payload.arr.len; }
-  uint32_t ArrayCap() const { return gen_.payload.arr.cap; }
+  uint32_t ArrayLen() const { return gen_.payload.arr ? gen_.payload.arr->len : 0; }
+  uint32_t ArrayCap() const { return gen_.payload.arr ? gen_.payload.arr->cap : 0; }
   JsonValue* ArrayGet(uint32_t index) const {
     if (IsTypedArray()) EnsureBoxedArray();
-    return gen_.payload.arr.items[index];
+    return gen_.payload.arr->Items()[index];
   }
   JsonValue** ArrayData() const {
     if (IsTypedArray()) EnsureBoxedArray();
-    return gen_.payload.arr.items;
+    return gen_.payload.arr ? gen_.payload.arr->Items() : nullptr;
   }
   bool ArrayReserve(uint32_t new_cap);
+  void ArrayShrinkToFit();
   bool ArrayAppend(JsonValue* child);
   bool ArrayAppendInt(int64_t val);
   bool ArrayAppendDouble(double val);
@@ -137,6 +140,7 @@ public:
   uint32_t ObjectLen() const { return gen_.payload.obj ? gen_.payload.obj->len : 0; }
   uint32_t ObjectCap() const { return gen_.payload.obj ? gen_.payload.obj->cap : 0; }
   bool ObjectReserve(uint32_t new_cap);
+  void ObjectShrinkToFit();
   JsonValue* ObjectGet(std::string_view key) const;
   bool ObjectSet(const char* key, uint32_t key_len, JsonValue* child);
   bool ObjectDelete(std::string_view key);
@@ -157,10 +161,12 @@ public:
 private:
   JsonValue() = default;
 
+  static void FreeLeaf(JsonValue* v);
+
   bool ArrayGrow();
   void ArrayShrinkIfNeeded();
 
-  ObjectData* EnsureObjectData();
+  bool ObjectRealloc(uint32_t new_cap);
   bool ObjectGrow(uint32_t min_cap);
   void ObjectCompact() const;
   void ObjHashRebuild(uint32_t target_cap) const;
@@ -173,26 +179,32 @@ private:
   static constexpr uint8_t kFlagInlineStr = 0x10;
   static constexpr uint8_t kFlagIntArray = 0x20;
   static constexpr uint8_t kFlagDoubleArray = 0x40;
-  static constexpr uint32_t kObjHashThreshold = 8;
+  static constexpr uint32_t kObjHashThreshold = 16;
 
-  struct HeapStr {
-    char* data;
+  struct HeapStrData {
     uint32_t len;
     uint32_t cap;
+    char* Data() { return reinterpret_cast<char*>(this + 1); }
+    const char* Data() const { return reinterpret_cast<const char*>(this + 1); }
   };
 
-  struct ArrayStorage {
-    JsonValue** items;
+  struct ArrayHeader {
     uint32_t len;
     uint32_t cap;
+    JsonValue** Items() { return reinterpret_cast<JsonValue**>(this + 1); }
+    const JsonValue* const* Items() const { return reinterpret_cast<const JsonValue* const*>(this + 1); }
+    int64_t* Ints() { return reinterpret_cast<int64_t*>(this + 1); }
+    const int64_t* Ints() const { return reinterpret_cast<const int64_t*>(this + 1); }
+    double* Doubles() { return reinterpret_cast<double*>(this + 1); }
+    const double* Doubles() const { return reinterpret_cast<const double*>(this + 1); }
   };
 
   union Payload {
     bool bool_val;
     int64_t int_val;
     double num_val;
-    HeapStr str;
-    ArrayStorage arr;
+    HeapStrData* str;
+    ArrayHeader* arr;
     ObjectData* obj;
   };
 
@@ -205,7 +217,7 @@ private:
   struct InlineStrNode {
     uint8_t tag;
     uint8_t len;
-    char data[kInlineStrMaxLen + 1];  // 22 bytes (21 chars + '\0')
+    char data[kInlineStrMaxLen + 1];  // 14 bytes (13 chars + '\0')
   };
 
   union {
@@ -214,5 +226,6 @@ private:
   };
 };
 
-static_assert(sizeof(JsonValue) == 24, "JsonValue must remain compact (24 bytes)");
+static_assert(sizeof(JsonValue) == 16, "JsonValue must fit in 16-byte jemalloc size class");
 static_assert(sizeof(JsonValue::ObjEntry) == 32, "ObjEntry must remain compact (32 bytes)");
+static_assert(sizeof(JsonValue::ObjectData) == 24, "ObjectData header must remain 8-byte aligned (24 bytes)");

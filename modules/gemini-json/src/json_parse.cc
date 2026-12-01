@@ -517,6 +517,7 @@ static JsonValue* ParseArray(Parser& p) {
     p.SetError("expected ']' or ','");
     return nullptr;
   }
+  arr->ArrayShrinkToFit();
   return arr;
 }
 
@@ -585,6 +586,7 @@ static JsonValue* ParseObject(Parser& p) {
     p.SetError("expected '}' or ','");
     return nullptr;
   }
+  obj->ObjectShrinkToFit();
   return obj;
 }
 

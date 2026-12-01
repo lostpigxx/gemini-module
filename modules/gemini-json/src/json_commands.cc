@@ -926,7 +926,7 @@ static int CmdArrPop(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsArray())
-      return RedisModule_ReplyWithNull(ctx);
+      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
     auto* arr = matches[0].value;
     if (arr->ArrayLen() == 0) return RedisModule_ReplyWithNull(ctx);
     auto* popped = PopResolved(arr);
@@ -1008,7 +1008,7 @@ static int CmdArrTrim(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsArray())
-      return RedisModule_ReplyWithNull(ctx);
+      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
     auto* arr = matches[0].value;
     TrimResolved(arr);
     NotifyJsonEvent(ctx, "json.arrtrim", argv[1]);
@@ -1082,7 +1082,7 @@ static int CmdStrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsString()) {
       JsonValue::Destroy(append_val);
-      return RedisModule_ReplyWithNull(ctx);
+      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not a string");
     }
     auto* str_val = matches[0].value;
     if (!str_val->StringAppend(append_sv)) {

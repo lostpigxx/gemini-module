@@ -417,6 +417,22 @@ test "JSON.STRLEN" {
   r JSON.STRLEN strdoc .msg
 } {11}
 
+test_error "JSON.STRAPPEND omitted path on non-string root errors" {
+  r JSON.STRAPPEND strdoc {"x"}
+} {*not a string*}
+
+test_error "JSON.STRAPPEND legacy missing path errors" {
+  r JSON.STRAPPEND strdoc .missing {"x"}
+} {*not a string*}
+
+test_error "JSON.ARRPOP legacy non-array errors" {
+  r JSON.ARRPOP strdoc .msg
+} {*not an array*}
+
+test_error "JSON.ARRTRIM legacy non-array errors" {
+  r JSON.ARRTRIM strdoc .msg 0 1
+} {*not an array*}
+
 puts "\n=== JSON.NUMINCRBY ==="
 
 test "JSON.NUMINCRBY integer" {

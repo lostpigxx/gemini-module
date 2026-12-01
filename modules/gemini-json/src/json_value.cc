@@ -114,12 +114,14 @@ JsonValue* JsonValue::CreateString(const char* data, uint32_t len) {
     return v;
   }
   v->gen_.tag = MakeTag(JsonType::kString);
-  v->gen_.payload.str.data = static_cast<char*>(RMAlloc(len + 1));
-  if (!v->gen_.payload.str.data) { RMFree(v); return nullptr; }
-  std::memcpy(v->gen_.payload.str.data, data, len);
-  v->gen_.payload.str.data[len] = '\0';
-  v->gen_.payload.str.len = len;
-  v->gen_.payload.str.cap = len;
+  auto* hs = static_cast<HeapStrData*>(
+      RMAlloc(sizeof(HeapStrData) + static_cast<size_t>(len) + 1));
+  if (!hs) { RMFree(v); return nullptr; }
+  hs->len = len;
+  hs->cap = len;
+  std::memcpy(hs->Data(), data, len);
+  hs->Data()[len] = '\0';
+  v->gen_.payload.str = hs;
   return v;
 }
 
@@ -140,7 +142,7 @@ JsonValue* JsonValue::CreateIntArrayFrom(const int64_t* data, uint32_t len) {
   }
   a->gen_.tag = MakeTag(JsonType::kArray, kFlagIntArray);
   std::memcpy(a->IntArrayDataMut(), data, static_cast<size_t>(len) * sizeof(int64_t));
-  a->gen_.payload.arr.len = len;
+  a->gen_.payload.arr->len = len;
   return a;
 }
 
@@ -154,7 +156,7 @@ JsonValue* JsonValue::CreateDoubleArrayFrom(const double* data, uint32_t len) {
   }
   a->gen_.tag = MakeTag(JsonType::kArray, kFlagDoubleArray);
   std::memcpy(a->DoubleArrayDataMut(), data, static_cast<size_t>(len) * sizeof(double));
-  a->gen_.payload.arr.len = len;
+  a->gen_.payload.arr->len = len;
   return a;
 }
 
@@ -188,9 +190,9 @@ static inline bool InitEntryKey(JsonValue::ObjEntry& e, const char* key, uint32_
   return true;
 }
 
-static inline void FreeLeaf(JsonValue* v) {
+void JsonValue::FreeLeaf(JsonValue* v) {
   if (v->IsString() && !v->IsInlineString()) {
-    RMFree(const_cast<char*>(v->GetString().data()));
+    RMFree(v->gen_.payload.str);
   }
   RMFree(v);
 }
@@ -214,32 +216,36 @@ void JsonValue::Destroy(JsonValue* v) {
 
     switch (cur->Type()) {
       case JsonType::kString:
-        if (!cur->IsInlineString()) RMFree(cur->gen_.payload.str.data);
+        if (!cur->IsInlineString()) RMFree(cur->gen_.payload.str);
         break;
       case JsonType::kArray: {
-        auto& arr = cur->gen_.payload.arr;
-        if (!cur->IsTypedArray()) {
-          for (uint32_t i = 0; i < arr.len; i++) {
-            JsonValue* child = arr.items[i];
-            if (child) {
-              if (child->IsArray() || child->IsObject()) {
-                stack.push_back(child);
-              } else {
-                FreeLeaf(child);
+        ArrayHeader* arr = cur->gen_.payload.arr;
+        if (arr) {
+          if (!cur->IsTypedArray()) {
+            JsonValue** items = arr->Items();
+            for (uint32_t i = 0; i < arr->len; i++) {
+              JsonValue* child = items[i];
+              if (child) {
+                if (child->IsArray() || child->IsObject()) {
+                  stack.push_back(child);
+                } else {
+                  FreeLeaf(child);
+                }
               }
             }
           }
+          RMFree(arr);
         }
-        RMFree(arr.items);
         break;
       }
       case JsonType::kObject: {
         ObjectData* od = cur->gen_.payload.obj;
         if (od) {
+          ObjEntry* entries = od->Entries();
           for (uint32_t i = 0; i < od->entries_len; i++) {
-            if (!od->entries[i].IsLive()) continue;
-            FreeEntryKey(od->entries[i]);
-            JsonValue* child = od->entries[i].value;
+            if (!entries[i].IsLive()) continue;
+            FreeEntryKey(entries[i]);
+            JsonValue* child = entries[i].value;
             if (child) {
               if (child->IsArray() || child->IsObject()) {
                 stack.push_back(child);
@@ -248,7 +254,6 @@ void JsonValue::Destroy(JsonValue* v) {
               }
             }
           }
-          RMFree(od->entries);
           RMFree(od->hash_idx);
           RMFree(od);
         }
@@ -349,73 +354,79 @@ bool JsonValue::StringAppend(std::string_view suffix) {
     }
     uint32_t new_cap = new_len;
     if (new_cap < 64) new_cap = 64;
-    auto* buf = static_cast<char*>(RMAlloc(static_cast<size_t>(new_cap) + 1));
-    if (!buf) return false;
+    auto* hs = static_cast<HeapStrData*>(
+        RMAlloc(sizeof(HeapStrData) + static_cast<size_t>(new_cap) + 1));
+    if (!hs) return false;
+    hs->len = new_len;
+    hs->cap = new_cap;
+    char* buf = hs->Data();
     if (cur_len > 0) std::memcpy(buf, sso_.data, cur_len);
     std::memcpy(buf + cur_len, suffix.data(), suffix.size());
     buf[new_len] = '\0';
     gen_.tag = MakeTag(JsonType::kString);
-    gen_.payload.str.data = buf;
-    gen_.payload.str.len = new_len;
-    gen_.payload.str.cap = new_cap;
+    gen_.payload.str = hs;
     return true;
   }
 
-  auto& s = gen_.payload.str;
-  if (suffix.size() > static_cast<size_t>(UINT32_MAX - s.len)) return false;
-  uint32_t new_len = s.len + static_cast<uint32_t>(suffix.size());
-  if (new_len > s.cap) {
-    uint64_t grown = static_cast<uint64_t>(s.cap) * 2;
+  HeapStrData* hs = gen_.payload.str;
+  if (suffix.size() > static_cast<size_t>(UINT32_MAX - hs->len)) return false;
+  uint32_t new_len = hs->len + static_cast<uint32_t>(suffix.size());
+  if (new_len > hs->cap) {
+    uint64_t grown = static_cast<uint64_t>(hs->cap) * 2;
     if (grown < new_len) grown = new_len;
     if (grown > UINT32_MAX) grown = new_len;
-    auto* nd = static_cast<char*>(RMRealloc(s.data, static_cast<size_t>(grown) + 1));
-    if (!nd) return false;
-    s.data = nd;
-    s.cap = static_cast<uint32_t>(grown);
+    auto* nhs = static_cast<HeapStrData*>(
+        RMRealloc(hs, sizeof(HeapStrData) + static_cast<size_t>(grown) + 1));
+    if (!nhs) return false;
+    hs = nhs;
+    gen_.payload.str = hs;
+    hs->cap = static_cast<uint32_t>(grown);
   }
-  std::memcpy(s.data + s.len, suffix.data(), suffix.size());
-  s.len = new_len;
-  s.data[new_len] = '\0';
+  char* buf = hs->Data();
+  std::memcpy(buf + hs->len, suffix.data(), suffix.size());
+  hs->len = new_len;
+  buf[new_len] = '\0';
   return true;
 }
 
 // --- Array operations ---
 
 bool JsonValue::ArrayReserve(uint32_t new_cap) {
-  auto& arr = gen_.payload.arr;
-  if (new_cap <= arr.cap) return true;
-  auto* new_items = static_cast<JsonValue**>(
-      RMRealloc(arr.items, static_cast<size_t>(new_cap) * sizeof(JsonValue*)));
-  if (!new_items) return false;
-  arr.items = new_items;
-  arr.cap = new_cap;
+  ArrayHeader* arr = gen_.payload.arr;
+  uint32_t cur_cap = arr ? arr->cap : 0;
+  if (new_cap <= cur_cap) return true;
+  auto* new_arr = static_cast<ArrayHeader*>(
+      RMRealloc(arr, sizeof(ArrayHeader) + static_cast<size_t>(new_cap) * sizeof(JsonValue*)));
+  if (!new_arr) return false;
+  if (!arr) new_arr->len = 0;
+  new_arr->cap = new_cap;
+  gen_.payload.arr = new_arr;
   return true;
 }
 
 bool JsonValue::ArrayGrow() {
-  auto& arr = gen_.payload.arr;
-  uint32_t new_cap = arr.cap == 0 ? 4 : arr.cap * 2;
-  if (new_cap <= arr.cap) return false;
+  uint32_t cur_cap = ArrayCap();
+  uint32_t new_cap = cur_cap == 0 ? 4 : cur_cap * 2;
+  if (new_cap <= cur_cap) return false;
   return ArrayReserve(new_cap);
 }
 
 void JsonValue::ArrayShrinkIfNeeded() {
-  auto& arr = gen_.payload.arr;
-  if (arr.cap <= 64) return;
-  if (arr.len == 0) {
-    RMFree(arr.items);
-    arr.items = nullptr;
-    arr.cap = 0;
+  ArrayHeader* arr = gen_.payload.arr;
+  if (!arr || arr->cap <= 64) return;
+  if (arr->len == 0) {
+    RMFree(arr);
+    gen_.payload.arr = nullptr;
     return;
   }
-  if (arr.len * 4 < arr.cap) {
-    uint32_t new_cap = arr.len * 2;
+  if (arr->len * 4 < arr->cap) {
+    uint32_t new_cap = arr->len * 2;
     if (new_cap < 16) new_cap = 16;
-    auto* shrunk = static_cast<JsonValue**>(
-        RMRealloc(arr.items, static_cast<size_t>(new_cap) * sizeof(JsonValue*)));
+    auto* shrunk = static_cast<ArrayHeader*>(
+        RMRealloc(arr, sizeof(ArrayHeader) + static_cast<size_t>(new_cap) * sizeof(JsonValue*)));
     if (shrunk) {
-      arr.items = shrunk;
-      arr.cap = new_cap;
+      shrunk->cap = new_cap;
+      gen_.payload.arr = shrunk;
     }
   }
 }
@@ -428,60 +439,81 @@ static inline bool IntFitsExactDouble(int64_t v) {
 bool JsonValue::EnsureBoxedArray() const {
   if (!IsTypedArray()) return true;
   auto* self = const_cast<JsonValue*>(this);
-  auto& arr = self->gen_.payload.arr;
-  uint32_t n = arr.len;
+  ArrayHeader* arr = self->gen_.payload.arr;
+  uint32_t n = arr ? arr->len : 0;
   if (n == 0) {
     self->gen_.tag = MakeTag(JsonType::kArray);
     return true;
   }
 
-  uint32_t cap = arr.cap < n ? n : arr.cap;
-  auto** boxed = static_cast<JsonValue**>(RMAlloc(static_cast<size_t>(cap) * sizeof(JsonValue*)));
-  if (!boxed) return false;
+  uint32_t cap = arr->cap < n ? n : arr->cap;
+  auto* boxed_arr = static_cast<ArrayHeader*>(
+      RMAlloc(sizeof(ArrayHeader) + static_cast<size_t>(cap) * sizeof(JsonValue*)));
+  if (!boxed_arr) return false;
+  boxed_arr->len = n;
+  boxed_arr->cap = cap;
+  JsonValue** boxed = boxed_arr->Items();
 
   if (IsIntArray()) {
-    const int64_t* src = IntArrayData();
+    const int64_t* src = arr->Ints();
     for (uint32_t i = 0; i < n; i++) {
       boxed[i] = CreateInteger(src[i]);
       if (!boxed[i]) {
         for (uint32_t j = 0; j < i; j++) Destroy(boxed[j]);
-        RMFree(boxed);
+        RMFree(boxed_arr);
         return false;
       }
     }
   } else {
-    const double* src = DoubleArrayData();
+    const double* src = arr->Doubles();
     for (uint32_t i = 0; i < n; i++) {
       boxed[i] = CreateNumber(src[i]);
       if (!boxed[i]) {
         for (uint32_t j = 0; j < i; j++) Destroy(boxed[j]);
-        RMFree(boxed);
+        RMFree(boxed_arr);
         return false;
       }
     }
   }
 
-  RMFree(arr.items);
-  arr.items = boxed;
-  arr.cap = cap;
+  RMFree(arr);
+  self->gen_.payload.arr = boxed_arr;
   self->gen_.tag = MakeTag(JsonType::kArray);
   return true;
 }
 
+void JsonValue::ArrayShrinkToFit() {
+  ArrayHeader* arr = gen_.payload.arr;
+  if (!arr) return;
+  if (arr->len == 0) {
+    RMFree(arr);
+    gen_.payload.arr = nullptr;
+    return;
+  }
+  if (arr->cap <= arr->len) return;
+  auto* shrunk = static_cast<ArrayHeader*>(
+      RMRealloc(arr, sizeof(ArrayHeader) + static_cast<size_t>(arr->len) * sizeof(JsonValue*)));
+  if (shrunk) {
+    shrunk->cap = shrunk->len;
+    gen_.payload.arr = shrunk;
+  }
+}
+
 bool JsonValue::ArrayAppendInt(int64_t val) {
-  auto& arr = gen_.payload.arr;
-  if (arr.len == 0 && !IsTypedArray()) {
+  if (ArrayLen() == 0 && !IsTypedArray()) {
     gen_.tag = MakeTag(JsonType::kArray, kFlagIntArray);
   }
   if (IsIntArray()) {
-    if (arr.len == arr.cap && !ArrayGrow()) return false;
-    IntArrayDataMut()[arr.len++] = val;
+    if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
+    ArrayHeader* arr = gen_.payload.arr;
+    arr->Ints()[arr->len++] = val;
     return true;
   }
   if (IsDoubleArray()) {
     if (IntFitsExactDouble(val)) {
-      if (arr.len == arr.cap && !ArrayGrow()) return false;
-      DoubleArrayDataMut()[arr.len++] = static_cast<double>(val);
+      if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
+      ArrayHeader* arr = gen_.payload.arr;
+      arr->Doubles()[arr->len++] = static_cast<double>(val);
       return true;
     }
     if (!EnsureBoxedArray()) return false;
@@ -496,34 +528,37 @@ bool JsonValue::ArrayAppendInt(int64_t val) {
 }
 
 bool JsonValue::ArrayAppendDouble(double val) {
-  auto& arr = gen_.payload.arr;
-  if (arr.len == 0 && !IsTypedArray()) {
+  if (ArrayLen() == 0 && !IsTypedArray()) {
     gen_.tag = MakeTag(JsonType::kArray, kFlagDoubleArray);
   }
   if (IsDoubleArray()) {
-    if (arr.len == arr.cap && !ArrayGrow()) return false;
-    DoubleArrayDataMut()[arr.len++] = val;
+    if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
+    ArrayHeader* arr = gen_.payload.arr;
+    arr->Doubles()[arr->len++] = val;
     return true;
   }
   if (IsIntArray()) {
     // Promote int64[] -> double[] in place if all existing ints are exact in IEEE-754 double
-    const int64_t* src = IntArrayData();
+    ArrayHeader* arr = gen_.payload.arr;
+    uint32_t cur_len = arr ? arr->len : 0;
+    const int64_t* src = arr ? arr->Ints() : nullptr;
     bool all_exact = true;
-    for (uint32_t i = 0; i < arr.len; i++) {
+    for (uint32_t i = 0; i < cur_len; i++) {
       if (!IntFitsExactDouble(src[i])) {
         all_exact = false;
         break;
       }
     }
     if (all_exact) {
-      if (arr.len == arr.cap && !ArrayGrow()) return false;
-      int64_t* isrc = IntArrayDataMut();
-      double* ddst = DoubleArrayDataMut();
-      for (uint32_t i = 0; i < arr.len; i++) {
+      if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
+      arr = gen_.payload.arr;
+      int64_t* isrc = arr->Ints();
+      double* ddst = arr->Doubles();
+      for (uint32_t i = 0; i < arr->len; i++) {
         ddst[i] = static_cast<double>(isrc[i]);
       }
       gen_.tag = MakeTag(JsonType::kArray, kFlagDoubleArray);
-      ddst[arr.len++] = val;
+      ddst[arr->len++] = val;
       return true;
     }
     if (!EnsureBoxedArray()) return false;
@@ -538,8 +573,7 @@ bool JsonValue::ArrayAppendDouble(double val) {
 }
 
 bool JsonValue::ArrayAppend(JsonValue* child) {
-  auto& arr = gen_.payload.arr;
-  if (child && (arr.len == 0 || IsTypedArray())) {
+  if (child && (ArrayLen() == 0 || IsTypedArray())) {
     if (child->Type() == JsonType::kInteger) {
       int64_t v = child->GetInteger();
       if (ArrayAppendInt(v)) {
@@ -558,143 +592,166 @@ bool JsonValue::ArrayAppend(JsonValue* child) {
     }
     if (IsTypedArray() && !EnsureBoxedArray()) return false;
   }
-  if (arr.len == arr.cap && !ArrayGrow()) return false;
-  arr.items[arr.len++] = child;
+  if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
+  ArrayHeader* arr = gen_.payload.arr;
+  arr->Items()[arr->len++] = child;
   return true;
 }
 
 bool JsonValue::ArrayInsert(uint32_t index, JsonValue* child) {
-  auto& arr = gen_.payload.arr;
-  if (index > arr.len) return false;
+  uint32_t cur_len = ArrayLen();
+  if (index > cur_len) return false;
   if (IsTypedArray()) {
     if (child && IsIntArray() && child->Type() == JsonType::kInteger) {
-      if (arr.len == arr.cap && !ArrayGrow()) return false;
-      int64_t* data = IntArrayDataMut();
-      if (index < arr.len) {
+      if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
+      ArrayHeader* arr = gen_.payload.arr;
+      int64_t* data = arr->Ints();
+      if (index < arr->len) {
         std::memmove(&data[index + 1], &data[index],
-                     static_cast<size_t>(arr.len - index) * sizeof(int64_t));
+                     static_cast<size_t>(arr->len - index) * sizeof(int64_t));
       }
       data[index] = child->GetInteger();
-      arr.len++;
+      arr->len++;
       Destroy(child);
       return true;
     }
     if (child && IsDoubleArray() && child->Type() == JsonType::kNumber) {
-      if (arr.len == arr.cap && !ArrayGrow()) return false;
-      double* data = DoubleArrayDataMut();
-      if (index < arr.len) {
+      if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
+      ArrayHeader* arr = gen_.payload.arr;
+      double* data = arr->Doubles();
+      if (index < arr->len) {
         std::memmove(&data[index + 1], &data[index],
-                     static_cast<size_t>(arr.len - index) * sizeof(double));
+                     static_cast<size_t>(arr->len - index) * sizeof(double));
       }
       data[index] = child->GetNumber();
-      arr.len++;
+      arr->len++;
       Destroy(child);
       return true;
     }
     if (!EnsureBoxedArray()) return false;
   }
-  if (arr.len == arr.cap && !ArrayGrow()) return false;
-  if (index < arr.len) {
-    std::memmove(&arr.items[index + 1], &arr.items[index],
-                 static_cast<size_t>(arr.len - index) * sizeof(JsonValue*));
+  if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
+  ArrayHeader* arr = gen_.payload.arr;
+  JsonValue** items = arr->Items();
+  if (index < arr->len) {
+    std::memmove(&items[index + 1], &items[index],
+                 static_cast<size_t>(arr->len - index) * sizeof(JsonValue*));
   }
-  arr.items[index] = child;
-  arr.len++;
+  items[index] = child;
+  arr->len++;
   return true;
 }
 
 JsonValue* JsonValue::ArrayPop(int32_t index) {
-  auto& arr = gen_.payload.arr;
-  if (arr.len == 0) return nullptr;
+  ArrayHeader* arr = gen_.payload.arr;
+  if (!arr || arr->len == 0) return nullptr;
   int32_t resolved = index;
-  if (resolved < 0) resolved += static_cast<int32_t>(arr.len);
-  if (resolved < 0 || static_cast<uint32_t>(resolved) >= arr.len) return nullptr;
+  if (resolved < 0) resolved += static_cast<int32_t>(arr->len);
+  if (resolved < 0 || static_cast<uint32_t>(resolved) >= arr->len) return nullptr;
   auto idx = static_cast<uint32_t>(resolved);
 
   if (IsIntArray()) {
-    int64_t* data = IntArrayDataMut();
+    int64_t* data = arr->Ints();
     int64_t val = data[idx];
     JsonValue* popped = CreateInteger(val);
     if (!popped) return nullptr;
-    if (idx < arr.len - 1) {
+    if (idx < arr->len - 1) {
       std::memmove(&data[idx], &data[idx + 1],
-                   static_cast<size_t>(arr.len - idx - 1) * sizeof(int64_t));
+                   static_cast<size_t>(arr->len - idx - 1) * sizeof(int64_t));
     }
-    arr.len--;
+    arr->len--;
     ArrayShrinkIfNeeded();
     return popped;
   }
   if (IsDoubleArray()) {
-    double* data = DoubleArrayDataMut();
+    double* data = arr->Doubles();
     double val = data[idx];
     JsonValue* popped = CreateNumber(val);
     if (!popped) return nullptr;
-    if (idx < arr.len - 1) {
+    if (idx < arr->len - 1) {
       std::memmove(&data[idx], &data[idx + 1],
-                   static_cast<size_t>(arr.len - idx - 1) * sizeof(double));
+                   static_cast<size_t>(arr->len - idx - 1) * sizeof(double));
     }
-    arr.len--;
+    arr->len--;
     ArrayShrinkIfNeeded();
     return popped;
   }
 
-  JsonValue* popped = arr.items[idx];
-  if (idx < arr.len - 1) {
-    std::memmove(&arr.items[idx], &arr.items[idx + 1],
-                 static_cast<size_t>(arr.len - idx - 1) * sizeof(JsonValue*));
+  JsonValue** items = arr->Items();
+  JsonValue* popped = items[idx];
+  if (idx < arr->len - 1) {
+    std::memmove(&items[idx], &items[idx + 1],
+                 static_cast<size_t>(arr->len - idx - 1) * sizeof(JsonValue*));
   }
-  arr.len--;
+  arr->len--;
   ArrayShrinkIfNeeded();
   return popped;
 }
 
 void JsonValue::ArrayTrim(uint32_t start, uint32_t stop) {
-  auto& arr = gen_.payload.arr;
+  ArrayHeader* arr = gen_.payload.arr;
+  if (!arr) return;
   if (IsTypedArray()) {
-    if (start >= arr.len || start > stop) {
-      arr.len = 0;
+    if (start >= arr->len || start > stop) {
+      arr->len = 0;
       gen_.tag = MakeTag(JsonType::kArray);
       ArrayShrinkIfNeeded();
       return;
     }
-    if (stop >= arr.len) stop = arr.len - 1;
+    if (stop >= arr->len) stop = arr->len - 1;
     uint32_t new_len = stop - start + 1;
     if (start > 0) {
-      std::memmove(arr.items, reinterpret_cast<char*>(arr.items) + static_cast<size_t>(start) * 8,
+      std::memmove(arr->Items(),
+                   reinterpret_cast<char*>(arr->Items()) + static_cast<size_t>(start) * 8,
                    static_cast<size_t>(new_len) * 8);
     }
-    arr.len = new_len;
+    arr->len = new_len;
     ArrayShrinkIfNeeded();
     return;
   }
 
-  if (start >= arr.len || start > stop) {
-    for (uint32_t i = 0; i < arr.len; i++) Destroy(arr.items[i]);
-    arr.len = 0;
+  JsonValue** items = arr->Items();
+  if (start >= arr->len || start > stop) {
+    for (uint32_t i = 0; i < arr->len; i++) Destroy(items[i]);
+    arr->len = 0;
     ArrayShrinkIfNeeded();
     return;
   }
-  if (stop >= arr.len) stop = arr.len - 1;
+  if (stop >= arr->len) stop = arr->len - 1;
 
-  for (uint32_t i = 0; i < start; i++) Destroy(arr.items[i]);
-  for (uint32_t i = stop + 1; i < arr.len; i++) Destroy(arr.items[i]);
+  for (uint32_t i = 0; i < start; i++) Destroy(items[i]);
+  for (uint32_t i = stop + 1; i < arr->len; i++) Destroy(items[i]);
 
   uint32_t new_len = stop - start + 1;
   if (start > 0) {
-    std::memmove(&arr.items[0], &arr.items[start],
+    std::memmove(&items[0], &items[start],
                  static_cast<size_t>(new_len) * sizeof(JsonValue*));
   }
-  arr.len = new_len;
+  arr->len = new_len;
   ArrayShrinkIfNeeded();
 }
 
 // --- Hash-accelerated object operations (power-of-2 mask + cached hash + tombstones) ---
 
-JsonValue::ObjectData* JsonValue::EnsureObjectData() {
-  if (!gen_.payload.obj) {
-    gen_.payload.obj = static_cast<ObjectData*>(RMCalloc(1, sizeof(ObjectData)));
+bool JsonValue::ObjectRealloc(uint32_t new_cap) {
+  ObjectData* od = gen_.payload.obj;
+  size_t bytes = sizeof(ObjectData) + static_cast<size_t>(new_cap) * sizeof(ObjEntry);
+  if (!od) {
+    auto* fresh = static_cast<ObjectData*>(RMAlloc(bytes));
+    if (!fresh) return false;
+    fresh->hash_idx = nullptr;
+    fresh->len = 0;
+    fresh->entries_len = 0;
+    fresh->cap = new_cap;
+    fresh->hash_cap = 0;
+    gen_.payload.obj = fresh;
+    return true;
   }
-  return gen_.payload.obj;
+  auto* resized = static_cast<ObjectData*>(RMRealloc(od, bytes));
+  if (!resized) return false;
+  resized->cap = new_cap;
+  gen_.payload.obj = resized;
+  return true;
 }
 
 void JsonValue::ObjHashClear() const {
@@ -719,6 +776,7 @@ void JsonValue::ObjHashInsertSlot(uint32_t slot, uint32_t hash) const {
 void JsonValue::ObjHashRemoveSlot(uint32_t slot, uint32_t hash) const {
   ObjectData* od = gen_.payload.obj;
   if (!od || !od->hash_idx) return;
+  const ObjEntry* entries = od->Entries();
   uint32_t mask = od->hash_cap - 1;
   uint32_t h = hash & mask;
   while (od->hash_idx[h] != -1) {
@@ -728,7 +786,7 @@ void JsonValue::ObjHashRemoveSlot(uint32_t slot, uint32_t hash) const {
       uint32_t cur = (hole + 1) & mask;
       while (od->hash_idx[cur] != -1) {
         uint32_t cur_slot = static_cast<uint32_t>(od->hash_idx[cur]);
-        uint32_t ideal = od->entries[cur_slot].key_hash & mask;
+        uint32_t ideal = entries[cur_slot].key_hash & mask;
         // Check if `hole` lies cyclically in [ideal, cur)
         uint32_t dist_cur = (cur - ideal) & mask;
         uint32_t dist_hole = (hole - ideal) & mask;
@@ -765,10 +823,11 @@ void JsonValue::ObjHashRebuild(uint32_t target_cap) const {
     std::memset(od->hash_idx, 0xFF, static_cast<size_t>(new_cap) * sizeof(int32_t));
   }
 
+  const ObjEntry* entries = od->Entries();
   uint32_t mask = od->hash_cap - 1;
   for (uint32_t i = 0; i < od->entries_len; i++) {
-    if (!od->entries[i].IsLive()) continue;
-    uint32_t h = od->entries[i].key_hash & mask;
+    if (!entries[i].IsLive()) continue;
+    uint32_t h = entries[i].key_hash & mask;
     while (od->hash_idx[h] != -1) {
       h = (h + 1) & mask;
     }
@@ -780,11 +839,12 @@ void JsonValue::ObjectCompact() const {
   ObjectData* od = gen_.payload.obj;
   if (!od || od->len == od->entries_len) return;
 
+  ObjEntry* entries = od->Entries();
   uint32_t write = 0;
   for (uint32_t read = 0; read < od->entries_len; read++) {
-    if (od->entries[read].IsLive()) {
+    if (entries[read].IsLive()) {
       if (write != read) {
-        od->entries[write] = od->entries[read];
+        entries[write] = entries[read];
       }
       write++;
     }
@@ -792,7 +852,7 @@ void JsonValue::ObjectCompact() const {
   od->entries_len = write;
 
   if (od->len > kObjHashThreshold) {
-    ObjHashRebuild(od->len * 2);
+    ObjHashRebuild(od->len * 4 / 3 + 1);
   } else {
     ObjHashClear();
   }
@@ -802,11 +862,12 @@ int32_t JsonValue::ObjHashProbe(const char* key, uint32_t key_len, uint32_t hash
   ObjectData* od = gen_.payload.obj;
   if (!od || !od->hash_idx) return -1;
 
+  const ObjEntry* entries = od->Entries();
   uint32_t mask = od->hash_cap - 1;
   uint32_t h = hash & mask;
   while (od->hash_idx[h] != -1) {
     auto slot = static_cast<uint32_t>(od->hash_idx[h]);
-    const ObjEntry& e = od->entries[slot];
+    const ObjEntry& e = entries[slot];
     if (e.IsLive() && e.key_hash == hash && e.KeyLen() == key_len &&
         (key_len == 0 || std::memcmp(e.KeyData(), key, key_len) == 0)) {
       return od->hash_idx[h];
@@ -822,51 +883,59 @@ JsonValue::ObjEntry* JsonValue::ObjectEntries() const {
   if (od->len != od->entries_len) {
     ObjectCompact();
   }
-  return od->entries;
+  return od->Entries();
 }
 
 bool JsonValue::ObjectReserve(uint32_t new_cap) {
-  ObjectData* od = EnsureObjectData();
-  if (!od) return false;
-  if (new_cap <= od->cap) return true;
-  auto* new_entries = static_cast<ObjEntry*>(
-      RMRealloc(od->entries, static_cast<size_t>(new_cap) * sizeof(ObjEntry)));
-  if (!new_entries) return false;
-  od->entries = new_entries;
-  od->cap = new_cap;
-  if (new_cap > kObjHashThreshold && (!od->hash_idx || od->hash_cap < new_cap * 2)) {
-    ObjHashRebuild(new_cap * 2);
+  if (new_cap == 0) return true;
+  if (gen_.payload.obj && new_cap <= gen_.payload.obj->cap) return true;
+  if (!ObjectRealloc(new_cap)) return false;
+  ObjectData* od = gen_.payload.obj;
+  if (new_cap > kObjHashThreshold && (!od->hash_idx || od->hash_cap * 3 < new_cap * 4)) {
+    ObjHashRebuild(new_cap * 4 / 3 + 1);
   }
   return true;
 }
 
+void JsonValue::ObjectShrinkToFit() {
+  ObjectData* od = gen_.payload.obj;
+  if (!od) return;
+  if (od->len != od->entries_len) {
+    ObjectCompact();
+  }
+  if (od->entries_len == 0) {
+    ObjHashClear();
+    RMFree(od);
+    gen_.payload.obj = nullptr;
+    return;
+  }
+  if (od->cap > od->entries_len) {
+    ObjectRealloc(od->entries_len);
+  }
+}
+
 bool JsonValue::ObjectGrow(uint32_t min_cap) {
-  ObjectData* od = EnsureObjectData();
-  if (!od) return false;
-  uint32_t new_cap = od->cap == 0 ? 4 : od->cap * 2;
+  uint32_t cur_cap = gen_.payload.obj ? gen_.payload.obj->cap : 0;
+  uint32_t new_cap = cur_cap == 0 ? 4 : cur_cap * 2;
   if (new_cap < min_cap) new_cap = min_cap;
-  if (new_cap <= od->cap) return false;
-  auto* new_entries = static_cast<ObjEntry*>(
-      RMRealloc(od->entries, static_cast<size_t>(new_cap) * sizeof(ObjEntry)));
-  if (!new_entries) return false;
-  od->entries = new_entries;
-  od->cap = new_cap;
-  return true;
+  if (new_cap <= cur_cap) return false;
+  return ObjectRealloc(new_cap);
 }
 
 JsonValue* JsonValue::ObjectGet(std::string_view key) const {
   ObjectData* od = gen_.payload.obj;
   if (!od || od->len == 0) return nullptr;
 
+  const ObjEntry* entries = od->Entries();
   if (od->hash_idx) {
     uint32_t h = HashBytes(key.data(), static_cast<uint32_t>(key.size()));
     int32_t slot = ObjHashProbe(key.data(), static_cast<uint32_t>(key.size()), h);
-    if (slot >= 0) return od->entries[slot].value;
+    if (slot >= 0) return entries[slot].value;
     return nullptr;
   }
 
   for (uint32_t i = 0; i < od->entries_len; i++) {
-    const ObjEntry& e = od->entries[i];
+    const ObjEntry& e = entries[i];
     if (e.IsLive() && key.size() == e.KeyLen() &&
         (key.size() == 0 || std::memcmp(key.data(), e.KeyData(), key.size()) == 0)) {
       return e.value;
@@ -876,44 +945,47 @@ JsonValue* JsonValue::ObjectGet(std::string_view key) const {
 }
 
 bool JsonValue::ObjectSet(const char* key, uint32_t key_len, JsonValue* child) {
-  ObjectData* od = EnsureObjectData();
-  if (!od) return false;
+  ObjectData* od = gen_.payload.obj;
 
   uint32_t hash = 0;
   bool hashed = false;
 
   // Check for existing key
-  if (od->hash_idx) {
-    hash = HashBytes(key, key_len);
-    hashed = true;
-    int32_t slot = ObjHashProbe(key, key_len, hash);
-    if (slot >= 0) {
-      Destroy(od->entries[slot].value);
-      od->entries[slot].value = child;
-      return true;
-    }
-  } else {
-    for (uint32_t i = 0; i < od->entries_len; i++) {
-      ObjEntry& e = od->entries[i];
-      if (e.IsLive() && key_len == e.KeyLen() &&
-          (key_len == 0 || std::memcmp(key, e.KeyData(), key_len) == 0)) {
-        Destroy(e.value);
-        e.value = child;
+  if (od) {
+    ObjEntry* entries = od->Entries();
+    if (od->hash_idx) {
+      hash = HashBytes(key, key_len);
+      hashed = true;
+      int32_t slot = ObjHashProbe(key, key_len, hash);
+      if (slot >= 0) {
+        Destroy(entries[slot].value);
+        entries[slot].value = child;
         return true;
+      }
+    } else {
+      for (uint32_t i = 0; i < od->entries_len; i++) {
+        ObjEntry& e = entries[i];
+        if (e.IsLive() && key_len == e.KeyLen() &&
+            (key_len == 0 || std::memcmp(key, e.KeyData(), key_len) == 0)) {
+          Destroy(e.value);
+          e.value = child;
+          return true;
+        }
       }
     }
   }
 
-  if (od->entries_len == od->cap) {
-    if (od->entries_len > od->len && (od->entries_len - od->len) * 2 >= od->cap) {
+  if (!od || od->entries_len == od->cap) {
+    if (od && od->entries_len > od->len && (od->entries_len - od->len) * 2 >= od->cap) {
       ObjectCompact();
-    } else if (!ObjectGrow(od->cap + 1)) {
+    } else if (!ObjectGrow(od ? od->cap + 1 : 4)) {
       return false;
     }
+    od = gen_.payload.obj;
   }
 
   uint32_t slot = od->entries_len;
-  ObjEntry& entry = od->entries[slot];
+  ObjEntry& entry = od->Entries()[slot];
   if (!InitEntryKey(entry, key, key_len)) return false;
 
   if (!hashed) hash = HashBytes(entry.KeyData(), key_len);
@@ -923,13 +995,13 @@ bool JsonValue::ObjectSet(const char* key, uint32_t key_len, JsonValue* child) {
   od->len++;
 
   if (od->hash_idx) {
-    if (od->len * 2 > od->hash_cap) {
-      ObjHashRebuild(od->len * 2);
+    if (od->len * 4 > od->hash_cap * 3) {
+      ObjHashRebuild(od->len * 4 / 3 + 1);
     } else {
       ObjHashInsertSlot(slot, hash);
     }
   } else if (od->len > kObjHashThreshold) {
-    ObjHashRebuild(od->len * 2);
+    ObjHashRebuild(od->len * 4 / 3 + 1);
   }
 
   return true;
@@ -939,6 +1011,7 @@ bool JsonValue::ObjectDelete(std::string_view key) {
   ObjectData* od = gen_.payload.obj;
   if (!od || od->len == 0) return false;
 
+  ObjEntry* entries = od->Entries();
   int32_t found = -1;
   uint32_t hash = 0;
 
@@ -947,7 +1020,7 @@ bool JsonValue::ObjectDelete(std::string_view key) {
     found = ObjHashProbe(key.data(), static_cast<uint32_t>(key.size()), hash);
   } else {
     for (uint32_t i = 0; i < od->entries_len; i++) {
-      const ObjEntry& e = od->entries[i];
+      const ObjEntry& e = entries[i];
       if (e.IsLive() && key.size() == e.KeyLen() &&
           (key.size() == 0 || std::memcmp(key.data(), e.KeyData(), key.size()) == 0)) {
         found = static_cast<int32_t>(i);
@@ -959,10 +1032,10 @@ bool JsonValue::ObjectDelete(std::string_view key) {
   if (found < 0) return false;
 
   auto slot = static_cast<uint32_t>(found);
-  FreeEntryKey(od->entries[slot]);
-  Destroy(od->entries[slot].value);
-  od->entries[slot].value = nullptr;
-  od->entries[slot].key_len_flags = 0;
+  FreeEntryKey(entries[slot]);
+  Destroy(entries[slot].value);
+  entries[slot].value = nullptr;
+  entries[slot].key_len_flags = 0;
   od->len--;
 
   if (od->hash_idx) {
@@ -974,9 +1047,8 @@ bool JsonValue::ObjectDelete(std::string_view key) {
     od->entries_len = 0;
     ObjHashClear();
     if (od->cap > 64) {
-      RMFree(od->entries);
-      od->entries = nullptr;
-      od->cap = 0;
+      RMFree(od);
+      gen_.payload.obj = nullptr;
     }
   } else if (od->len <= kObjHashThreshold && od->hash_idx) {
     ObjectCompact();
@@ -985,12 +1057,7 @@ bool JsonValue::ObjectDelete(std::string_view key) {
     if (od->cap > 64 && od->len * 4 < od->cap) {
       uint32_t new_cap = od->len * 2;
       if (new_cap < 16) new_cap = 16;
-      auto* shrunk = static_cast<ObjEntry*>(
-          RMRealloc(od->entries, static_cast<size_t>(new_cap) * sizeof(ObjEntry)));
-      if (shrunk) {
-        od->entries = shrunk;
-        od->cap = new_cap;
-      }
+      ObjectRealloc(new_cap);
     }
   }
 
@@ -1000,31 +1067,34 @@ bool JsonValue::ObjectDelete(std::string_view key) {
 void JsonValue::Clear() {
   switch (Type()) {
     case JsonType::kArray: {
-      auto& arr = gen_.payload.arr;
-      if (!IsTypedArray()) {
-        for (uint32_t i = 0; i < arr.len; i++) Destroy(arr.items[i]);
-      } else {
-        gen_.tag = MakeTag(JsonType::kArray);
+      ArrayHeader* arr = gen_.payload.arr;
+      if (arr) {
+        if (!IsTypedArray()) {
+          JsonValue** items = arr->Items();
+          for (uint32_t i = 0; i < arr->len; i++) Destroy(items[i]);
+        } else {
+          gen_.tag = MakeTag(JsonType::kArray);
+        }
+        arr->len = 0;
+        ArrayShrinkIfNeeded();
       }
-      arr.len = 0;
-      ArrayShrinkIfNeeded();
       break;
     }
     case JsonType::kObject: {
       ObjectData* od = gen_.payload.obj;
       if (od) {
+        ObjEntry* entries = od->Entries();
         for (uint32_t i = 0; i < od->entries_len; i++) {
-          if (!od->entries[i].IsLive()) continue;
-          FreeEntryKey(od->entries[i]);
-          Destroy(od->entries[i].value);
+          if (!entries[i].IsLive()) continue;
+          FreeEntryKey(entries[i]);
+          Destroy(entries[i].value);
         }
         od->len = 0;
         od->entries_len = 0;
         ObjHashClear();
         if (od->cap > 64) {
-          RMFree(od->entries);
-          od->entries = nullptr;
-          od->cap = 0;
+          RMFree(od);
+          gen_.payload.obj = nullptr;
         }
       }
       break;
@@ -1052,17 +1122,21 @@ size_t JsonValue::MemoryUsage() const {
     switch (cur->Type()) {
       case JsonType::kString:
         if (!cur->IsInlineString()) {
-          total += static_cast<size_t>(cur->gen_.payload.str.cap) + 1;
+          total += sizeof(HeapStrData) + static_cast<size_t>(cur->gen_.payload.str->cap) + 1;
         }
         break;
       case JsonType::kArray: {
-        const auto& arr = cur->gen_.payload.arr;
-        if (cur->IsTypedArray()) {
-          total += static_cast<size_t>(arr.cap) * sizeof(int64_t);
-        } else {
-          total += static_cast<size_t>(arr.cap) * sizeof(JsonValue*);
-          for (uint32_t i = 0; i < arr.len; i++) {
-            stack.push_back(arr.items[i]);
+        const ArrayHeader* arr = cur->gen_.payload.arr;
+        if (arr) {
+          total += sizeof(ArrayHeader);
+          if (cur->IsTypedArray()) {
+            total += static_cast<size_t>(arr->cap) * sizeof(int64_t);
+          } else {
+            total += static_cast<size_t>(arr->cap) * sizeof(JsonValue*);
+            const JsonValue* const* items = arr->Items();
+            for (uint32_t i = 0; i < arr->len; i++) {
+              stack.push_back(items[i]);
+            }
           }
         }
         break;
@@ -1073,12 +1147,13 @@ size_t JsonValue::MemoryUsage() const {
           total += sizeof(ObjectData);
           total += static_cast<size_t>(od->cap) * sizeof(ObjEntry);
           total += static_cast<size_t>(od->hash_cap) * sizeof(int32_t);
+          const ObjEntry* entries = od->Entries();
           for (uint32_t i = 0; i < od->entries_len; i++) {
-            if (!od->entries[i].IsLive()) continue;
-            if (!od->entries[i].IsInlineKey()) {
-              total += static_cast<size_t>(od->entries[i].KeyLen()) + 1;
+            if (!entries[i].IsLive()) continue;
+            if (!entries[i].IsInlineKey()) {
+              total += static_cast<size_t>(entries[i].KeyLen()) + 1;
             }
-            stack.push_back(od->entries[i].value);
+            stack.push_back(entries[i].value);
           }
         }
         break;
@@ -1244,16 +1319,17 @@ JsonValue* JsonValue::DefragTree(JsonValue* root, DefragAllocFn defrag_fn, void*
     switch (cur->Type()) {
       case JsonType::kString:
         if (!cur->IsInlineString()) {
-          Reloc(cur->gen_.payload.str.data);
+          Reloc(cur->gen_.payload.str);
         }
         break;
       case JsonType::kArray: {
-        auto& arr = cur->gen_.payload.arr;
-        Reloc(arr.items);
-        if (!cur->IsTypedArray()) {
-          for (uint32_t i = 0; i < arr.len; i++) {
-            Reloc(arr.items[i]);
-            if (arr.items[i]) stack.push_back(arr.items[i]);
+        Reloc(cur->gen_.payload.arr);
+        ArrayHeader* arr = cur->gen_.payload.arr;
+        if (arr && !cur->IsTypedArray()) {
+          JsonValue** items = arr->Items();
+          for (uint32_t i = 0; i < arr->len; i++) {
+            Reloc(items[i]);
+            if (items[i]) stack.push_back(items[i]);
           }
         }
         break;
@@ -1262,15 +1338,15 @@ JsonValue* JsonValue::DefragTree(JsonValue* root, DefragAllocFn defrag_fn, void*
         Reloc(cur->gen_.payload.obj);
         ObjectData* od = cur->gen_.payload.obj;
         if (od) {
-          Reloc(od->entries);
           Reloc(od->hash_idx);
+          ObjEntry* entries = od->Entries();
           for (uint32_t i = 0; i < od->entries_len; i++) {
-            if (!od->entries[i].IsLive()) continue;
-            if (!od->entries[i].IsInlineKey()) {
-              Reloc(od->entries[i].heap_key);
+            if (!entries[i].IsLive()) continue;
+            if (!entries[i].IsInlineKey()) {
+              Reloc(entries[i].heap_key);
             }
-            Reloc(od->entries[i].value);
-            if (od->entries[i].value) stack.push_back(od->entries[i].value);
+            Reloc(entries[i].value);
+            if (entries[i].value) stack.push_back(entries[i].value);
           }
         }
         break;

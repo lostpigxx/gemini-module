@@ -349,9 +349,9 @@ TEST(JsonValueTest, EmptyStringObjectKey) {
 }
 
 TEST(JsonValueTest, CompactNodeSizeAndSsoBoundaries) {
-  EXPECT_EQ(sizeof(JsonValue), 24u);
+  EXPECT_EQ(sizeof(JsonValue), 16u);
 
-  for (uint32_t len : {0u, 1u, 10u, 20u, 21u, 22u, 23u, 100u, 4096u}) {
+  for (uint32_t len : {0u, 1u, 10u, 12u, 13u, 14u, 21u, 22u, 100u, 4096u}) {
     std::string s(len, static_cast<char>('a' + (len % 26)));
     auto* v = JsonValue::CreateString(s.data(), len);
     ASSERT_NE(v, nullptr);
