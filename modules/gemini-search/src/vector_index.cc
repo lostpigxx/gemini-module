@@ -11,6 +11,11 @@
 #elif defined(__AVX2__)
 #include <immintrin.h>
 #define GEMINI_SIMD_AVX2 1
+#if defined(__FMA__)
+#define GEMINI_FMADD_PS(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#else
+#define GEMINI_FMADD_PS(a, b, c) _mm256_add_ps(_mm256_mul_ps((a), (b)), (c))
+#endif
 #endif
 
 float L2Distance(const float* a, const float* b, size_t dim) {
@@ -35,7 +40,7 @@ float L2Distance(const float* a, const float* b, size_t dim) {
   __m256 acc = _mm256_setzero_ps();
   for (; i + 7 < dim; i += 8) {
     __m256 d = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
-    acc = _mm256_fmadd_ps(d, d, acc);
+    acc = GEMINI_FMADD_PS(d, d, acc);
   }
   __m128 lo = _mm256_castps256_ps128(acc);
   __m128 hi = _mm256_extractf128_ps(acc, 1);
@@ -95,9 +100,9 @@ float CosineDistance(const float* a, const float* b, size_t dim) {
   for (; i + 7 < dim; i += 8) {
     __m256 va = _mm256_loadu_ps(a + i);
     __m256 vb = _mm256_loadu_ps(b + i);
-    vdot = _mm256_fmadd_ps(va, vb, vdot);
-    vna = _mm256_fmadd_ps(va, va, vna);
-    vnb = _mm256_fmadd_ps(vb, vb, vnb);
+    vdot = GEMINI_FMADD_PS(va, vb, vdot);
+    vna = GEMINI_FMADD_PS(va, va, vna);
+    vnb = GEMINI_FMADD_PS(vb, vb, vnb);
   }
   dot = HSum256(vdot);
   norm_a = HSum256(vna);
@@ -145,7 +150,7 @@ float InnerProductDistance(const float* a, const float* b, size_t dim) {
 #elif defined(GEMINI_SIMD_AVX2)
   __m256 acc = _mm256_setzero_ps();
   for (; i + 7 < dim; i += 8) {
-    acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    acc = GEMINI_FMADD_PS(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
   }
   __m128 lo = _mm256_castps256_ps128(acc);
   __m128 hi = _mm256_extractf128_ps(acc, 1);
@@ -299,9 +304,9 @@ float Sq8Distance(const float* query, const uint8_t* qvec, const Sq8Meta& meta,
     __m256 acc = _mm256_setzero_ps();
     for (; i + 7 < dim; i += 8) {
       __m128i u8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qvec + i));
-      __m256 f = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(u8)), vsc, vmn);
+      __m256 f = GEMINI_FMADD_PS(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(u8)), vsc, vmn);
       __m256 d = _mm256_sub_ps(_mm256_loadu_ps(query + i), f);
-      acc = _mm256_fmadd_ps(d, d, acc);
+      acc = GEMINI_FMADD_PS(d, d, acc);
     }
     __m128 lo = _mm256_castps256_ps128(acc);
     __m128 hi = _mm256_extractf128_ps(acc, 1);
@@ -340,8 +345,8 @@ float Sq8Distance(const float* query, const uint8_t* qvec, const Sq8Meta& meta,
     __m256 acc = _mm256_setzero_ps();
     for (; i + 7 < dim; i += 8) {
       __m128i u8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qvec + i));
-      __m256 f = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(u8)), vsc, vmn);
-      acc = _mm256_fmadd_ps(_mm256_loadu_ps(query + i), f, acc);
+      __m256 f = GEMINI_FMADD_PS(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(u8)), vsc, vmn);
+      acc = GEMINI_FMADD_PS(_mm256_loadu_ps(query + i), f, acc);
     }
     __m128 lo = _mm256_castps256_ps128(acc);
     __m128 hi = _mm256_extractf128_ps(acc, 1);
@@ -396,11 +401,11 @@ float Sq8Distance(const float* query, const uint8_t* qvec, const Sq8Meta& meta,
   __m256 vnb = _mm256_setzero_ps();
   for (; i + 7 < dim; i += 8) {
     __m128i u8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qvec + i));
-    __m256 vb = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(u8)), vsc, vmn);
+    __m256 vb = GEMINI_FMADD_PS(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(u8)), vsc, vmn);
     __m256 va = _mm256_loadu_ps(query + i);
-    vdot = _mm256_fmadd_ps(va, vb, vdot);
-    vna = _mm256_fmadd_ps(va, va, vna);
-    vnb = _mm256_fmadd_ps(vb, vb, vnb);
+    vdot = GEMINI_FMADD_PS(va, vb, vdot);
+    vna = GEMINI_FMADD_PS(va, va, vna);
+    vnb = GEMINI_FMADD_PS(vb, vb, vnb);
   }
   dot = HSum(vdot);
   na = HSum(vna);

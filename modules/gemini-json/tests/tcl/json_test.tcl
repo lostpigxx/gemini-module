@@ -426,7 +426,7 @@ test "JSON.NUMINCRBY integer" {
 
 test "JSON.NUMINCRBY float" {
   r JSON.NUMINCRBY numdoc .price 0.01
-} {10}
+} {10.0}
 
 test "JSON.NUMINCRBY negative" {
   r JSON.NUMINCRBY numdoc .count -3

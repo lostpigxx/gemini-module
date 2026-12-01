@@ -211,6 +211,83 @@ static std::string ExtractJsonScalar(const std::string& raw) {
   return vals.empty() ? std::string() : vals.front();
 }
 
+static std::string ExtractJsonVectorBlob(const std::string& raw, size_t dim,
+                                         VectorDataType dtype) {
+  if (dim == 0) return {};
+  std::string trimmed = TrimJsonWs(raw);
+  if (trimmed.empty() || trimmed.front() != '[') return {};
+
+  size_t i = 1;  // skip outer '['
+  while (i < trimmed.size() && IsJsonWs(trimmed[i])) i++;
+  if (i >= trimmed.size()) return {};
+
+  // JSONPath ($.vec) wraps matched values in an outer JSON array: [[v0, v1, ...]].
+  // Unwrap one level to read the first matched vector array.
+  if (trimmed[i] == '[') {
+    i++;  // skip inner '['
+    while (i < trimmed.size() && IsJsonWs(trimmed[i])) i++;
+  }
+
+  std::vector<double> vals;
+  vals.reserve(dim);
+  bool closed = false;
+  while (i < trimmed.size()) {
+    while (i < trimmed.size() && IsJsonWs(trimmed[i])) i++;
+    if (i >= trimmed.size()) return {};
+    if (trimmed[i] == ']') {
+      closed = true;
+      break;
+    }
+    if (trimmed[i] == '"' || trimmed[i] == '[' || trimmed[i] == '{') {
+      return {};
+    }
+    size_t start = i;
+    while (i < trimmed.size() && trimmed[i] != ',' && trimmed[i] != ']') i++;
+    std::string tok = TrimJsonWs(trimmed.substr(start, i - start));
+    double num = 0.0;
+    if (!TryParseDouble(tok, num)) return {};
+    vals.push_back(num);
+    if (vals.size() > dim) return {};
+
+    if (i < trimmed.size() && trimmed[i] == ',') {
+      i++;
+    } else if (i < trimmed.size() && trimmed[i] == ']') {
+      closed = true;
+      break;
+    } else {
+      return {};
+    }
+  }
+  if (!closed || vals.size() != dim) return {};
+
+  std::string blob;
+  if (dtype == VectorDataType::kFloat64) {
+    blob.resize(dim * sizeof(double));
+    for (size_t k = 0; k < dim; k++) {
+      std::memcpy(blob.data() + k * sizeof(double), &vals[k], sizeof(double));
+    }
+  } else if (dtype == VectorDataType::kFloat16) {
+    blob.resize(dim * sizeof(uint16_t));
+    for (size_t k = 0; k < dim; k++) {
+      uint16_t h = Float32ToFloat16(static_cast<float>(vals[k]));
+      std::memcpy(blob.data() + k * sizeof(uint16_t), &h, sizeof(uint16_t));
+    }
+  } else if (dtype == VectorDataType::kBFloat16) {
+    blob.resize(dim * sizeof(uint16_t));
+    for (size_t k = 0; k < dim; k++) {
+      uint16_t bf = Float32ToBFloat16(static_cast<float>(vals[k]));
+      std::memcpy(blob.data() + k * sizeof(uint16_t), &bf, sizeof(uint16_t));
+    }
+  } else {
+    blob.resize(dim * sizeof(float));
+    for (size_t k = 0; k < dim; k++) {
+      float f = static_cast<float>(vals[k]);
+      std::memcpy(blob.data() + k * sizeof(float), &f, sizeof(float));
+    }
+  }
+  return blob;
+}
+
 static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
                                  const std::string& key_name,
                                  bool preserve_existing_hnsw,
@@ -218,7 +295,6 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
   std::unordered_map<std::string, std::string> doc_fields;
 
   for (auto& fspec : entry.spec.fields) {
-    if (fspec.type == FieldType::kVector) continue;
     const std::string& path =
         fspec.json_path.empty() ? fspec.name : fspec.json_path;
 
@@ -302,6 +378,10 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
             doc_fields[fspec.name] += "," + v;
         }
       }
+    } else if (fspec.type == FieldType::kVector) {
+      std::string blob = ExtractJsonVectorBlob(
+          raw, fspec.vector_params.dim, fspec.vector_params.data_type);
+      if (!blob.empty()) doc_fields[fspec.name] = std::move(blob);
     } else {
       std::string scalar = ExtractJsonScalar(raw);
       if (!scalar.empty()) doc_fields[fspec.name] = std::move(scalar);

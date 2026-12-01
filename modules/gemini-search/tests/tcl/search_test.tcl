@@ -4736,6 +4736,88 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
   if {$err_caught} { error $err_msg }
 }
 
+set json_so_vec [file join [file dirname $module_path] "redis_json.so"]
+if {[file exists $json_so_vec]} {
+  test_assert "ON JSON VECTOR indexing (FLAT + HNSW, FLOAT32/FLOAT64/FLOAT16, update/delete/invalid)" {
+    set jport [find_free_port]
+    catch {
+      exec redis-server \
+        --port $jport \
+        --daemonize yes \
+        --loglevel warning \
+        --logfile /tmp/search_json_vec.log \
+        --dbfilename "" \
+        --save "" \
+        --loadmodule $json_so_vec \
+        --loadmodule $module_path
+    }
+    for {set i 0} {$i < 50} {incr i} {
+      if {![catch {socket localhost $jport} fd]} {
+        close $fd
+        break
+      }
+      after 100
+    }
+    set jfd [redis_connect localhost $jport]
+    set err_caught [catch {
+      redis_command $jfd FT.CREATE jvec ON JSON PREFIX 1 jv: SCHEMA \
+        {$.tag} AS tag TAG \
+        {$.vf} AS vf VECTOR FLAT 6 TYPE FLOAT32 DIM 4 DISTANCE_METRIC L2 \
+        {$.vh} AS vh VECTOR HNSW 6 TYPE FLOAT32 DIM 4 DISTANCE_METRIC COSINE \
+        {$.vd} AS vd VECTOR FLAT 6 TYPE FLOAT64 DIM 2 DISTANCE_METRIC L2 \
+        {$.vh16} AS vh16 VECTOR FLAT 6 TYPE FLOAT16 DIM 2 DISTANCE_METRIC L2
+
+      redis_command $jfd JSON.SET jv:1 \$ {{"tag":"a","vf":[1.0,0.0,0.0,0.0],"vh":[1.0,0.0,0.0,0.0],"vd":[1.0,0.0],"vh16":[1.0,0.0]}}
+      redis_command $jfd JSON.SET jv:2 \$ {{"tag":"b","vf":[0.0,1.0,0.0,0.0],"vh":[0.0,1.0,0.0,0.0],"vd":[0.0,1.0],"vh16":[0.0,1.0]}}
+      # Invalid dimension / non-numeric vector should not crash or pollute vector index
+      redis_command $jfd JSON.SET jv:bad \$ {{"tag":"bad","vf":[1.0,2.0],"vh":["x","y","z","w"],"vd":[1.0,2.0,3.0],"vh16":null}}
+
+      set qf [binary format f4 {1.0 0.0 0.0 0.0}]
+      set qd [binary format d2 {1.0 0.0}]
+      set rf [redis_command $jfd FT.SEARCH jvec {*=>[KNN 2 @vf $v]} PARAMS 2 v $qf SORTBY __vf_score NOCONTENT]
+      if {[lindex $rf 0] != 2 || [lindex $rf 1] ne "jv:1"} {
+        error "ON JSON FLAT FLOAT32 KNN failed: $rf"
+      }
+
+      set rh [redis_command $jfd FT.SEARCH jvec {*=>[KNN 2 @vh $v]} PARAMS 2 v $qf SORTBY __vh_score NOCONTENT]
+      if {[lindex $rh 0] != 2 || [lindex $rh 1] ne "jv:1"} {
+        error "ON JSON HNSW FLOAT32 KNN failed: $rh"
+      }
+
+      set rd [redis_command $jfd FT.SEARCH jvec {*=>[KNN 2 @vd $v]} PARAMS 2 v $qd SORTBY __vd_score NOCONTENT]
+      if {[lindex $rd 0] != 2 || [lindex $rd 1] ne "jv:1"} {
+        error "ON JSON FLAT FLOAT64 KNN failed: $rd"
+      }
+
+      # Pre-filter TAG + KNN on JSON
+      set rpre [redis_command $jfd FT.SEARCH jvec {(@tag:{b})=>[KNN 2 @vh $v]} PARAMS 2 v $qf NOCONTENT]
+      if {[lindex $rpre 0] != 1 || [lindex $rpre 1] ne "jv:2"} {
+        error "ON JSON pre-filtered KNN failed: $rpre"
+      }
+
+      # Update vector via JSON.SET and verify nearest neighbor changes
+      redis_command $jfd JSON.SET jv:1 {$.vf} {[0.0,0.0,1.0,0.0]}
+      redis_command $jfd JSON.SET jv:2 {$.vf} {[1.0,0.0,0.0,0.0]}
+      set rf2 [redis_command $jfd FT.SEARCH jvec {*=>[KNN 2 @vf $v]} PARAMS 2 v $qf SORTBY __vf_score NOCONTENT]
+      if {[lindex $rf2 0] != 2 || [lindex $rf2 1] ne "jv:2"} {
+        error "ON JSON vector update KNN failed: $rf2"
+      }
+
+      # Delete vector field via JSON.DEL and verify doc is removed from vector index
+      redis_command $jfd JSON.DEL jv:2 {$.vf}
+      set rf3 [redis_command $jfd FT.SEARCH jvec {*=>[KNN 2 @vf $v]} PARAMS 2 v $qf SORTBY __vf_score NOCONTENT]
+      if {[lindex $rf3 0] != 1 || [lindex $rf3 1] ne "jv:1"} {
+        error "ON JSON vector JSON.DEL failed: $rf3"
+      }
+    } err_msg]
+
+    catch {redis_command $jfd SHUTDOWN NOSAVE}
+    catch {close $jfd}
+    file delete -force /tmp/search_json_vec.log
+    if {$err_caught} { error $err_msg }
+  }
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

@@ -557,3 +557,21 @@ TEST(JsonParseTest, UnicodeAndSurrogateEdgeCases) {
     EXPECT_EQ(r.value, nullptr) << "Should reject: " << s;
   }
 }
+
+TEST(JsonSerializeTest, FloatFidelityPreservesDecimalPoint) {
+  auto check = [](const char* input, const char* expected) {
+    auto r = JsonParse(input);
+    ASSERT_NE(r.value, nullptr) << "input=" << input;
+    EXPECT_EQ(JsonSerialize(r.value), expected) << "input=" << input;
+    JsonValue::Destroy(r.value);
+  };
+  check("1", "1");
+  check("0", "0");
+  check("1.0", "1.0");
+  check("0.0", "0.0");
+  check("-0.0", "-0.0");
+  check("10.0", "10.0");
+  check("1.5", "1.5");
+  check("[1.0, 2.0, 3.5]", "[1.0,2.0,3.5]");
+  check("[1, 2, 3]", "[1,2,3]");
+}

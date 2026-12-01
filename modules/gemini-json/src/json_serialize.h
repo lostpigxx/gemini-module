@@ -20,6 +20,11 @@ struct NamedMatchList {
 
 std::string JsonSerialize(const JsonValue* value, const SerializeOptions& opts = {});
 
+// Format a JSON floating-point number into buf (requires cap >= 64), appending
+// ".0" when the shortest representation has no decimal point or exponent so
+// floating-point type fidelity is preserved on round-trip. Returns bytes written.
+size_t FormatJsonDouble(double d, char* buf, size_t cap);
+
 // Zero-copy streaming serialization of a JSON array of existing JsonValue*
 // pointers (avoids cloning matched subtrees in JSON.GET / JSON.MGET).
 std::string JsonSerializeArray(const JsonValue* const* items, size_t count,

@@ -1876,8 +1876,8 @@ static void ReplyResp(RedisModuleCtx* ctx, const JsonValue* v, int depth = 0) {
         const double* data = v->DoubleArrayData();
         for (uint32_t i = 0; i < v->ArrayLen(); i++) {
           char buf[64];
-          auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), data[i]);
-          RedisModule_ReplyWithStringBuffer(ctx, buf, static_cast<size_t>(ptr - buf));
+          size_t n = FormatJsonDouble(data[i], buf, sizeof(buf));
+          RedisModule_ReplyWithStringBuffer(ctx, buf, n);
         }
       } else {
         for (uint32_t i = 0; i < v->ArrayLen(); i++) {

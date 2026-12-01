@@ -32,6 +32,26 @@ set(SEARCH_SOURCES
   src/cluster_coordinator.cc
 )
 
+option(GEMINI_SEARCH_ENABLE_AVX2 "Enable AVX2/FMA/POPCNT SIMD on x86_64" ON)
+if(GEMINI_SEARCH_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
+  if(COMPILER_SUPPORTS_AVX2)
+    set(GEMINI_SEARCH_AVX2_FLAGS "-mavx2")
+    check_cxx_compiler_flag("-mfma" COMPILER_SUPPORTS_FMA)
+    if(COMPILER_SUPPORTS_FMA)
+      list(APPEND GEMINI_SEARCH_AVX2_FLAGS "-mfma")
+    endif()
+    check_cxx_compiler_flag("-mpopcnt" COMPILER_SUPPORTS_POPCNT)
+    if(COMPILER_SUPPORTS_POPCNT)
+      list(APPEND GEMINI_SEARCH_AVX2_FLAGS "-mpopcnt")
+    endif()
+    set_source_files_properties(src/vector_index.cc PROPERTIES
+      COMPILE_OPTIONS "${GEMINI_SEARCH_AVX2_FLAGS}"
+    )
+  endif()
+endif()
+
 add_library(redis_search SHARED ${SEARCH_SOURCES})
 
 target_include_directories(redis_search PRIVATE

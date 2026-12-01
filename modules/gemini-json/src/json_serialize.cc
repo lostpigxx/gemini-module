@@ -96,14 +96,9 @@ struct Writer {
       }
 
       case JsonType::kNumber: {
-        double d = v->GetNumber();
-        if (std::isinf(d) || std::isnan(d)) {
-          out.append("null", 4);
-          break;
-        }
         char buf[64];
-        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), d);
-        out.append(buf, static_cast<size_t>(ptr - buf));
+        size_t len = FormatJsonDouble(v->GetNumber(), buf, sizeof(buf));
+        out.append(buf, len);
         break;
       }
 
@@ -133,13 +128,8 @@ struct Writer {
           for (uint32_t i = 0; i < len; i++) {
             if (i > 0) out.push_back(',');
             WriteIndent();
-            double d = data[i];
-            if (std::isinf(d) || std::isnan(d)) {
-              out.append("null", 4);
-            } else {
-              auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), d);
-              out.append(buf, static_cast<size_t>(ptr - buf));
-            }
+            size_t n = FormatJsonDouble(data[i], buf, sizeof(buf));
+            out.append(buf, n);
           }
         } else {
           for (uint32_t i = 0; i < len; i++) {
@@ -205,6 +195,27 @@ static size_t EstimateReserve(const JsonValue* v) {
 }
 
 } // namespace
+
+size_t FormatJsonDouble(double d, char* buf, size_t cap) {
+  if (std::isinf(d) || std::isnan(d)) {
+    std::memcpy(buf, "null", 4);
+    return 4;
+  }
+  auto [ptr, ec] = std::to_chars(buf, buf + cap - 2, d);
+  size_t len = static_cast<size_t>(ptr - buf);
+  bool has_dot_or_exp = false;
+  for (size_t i = 0; i < len; i++) {
+    if (buf[i] == '.' || buf[i] == 'e' || buf[i] == 'E') {
+      has_dot_or_exp = true;
+      break;
+    }
+  }
+  if (!has_dot_or_exp) {
+    buf[len++] = '.';
+    buf[len++] = '0';
+  }
+  return len;
+}
 
 std::string JsonSerialize(const JsonValue* value, const SerializeOptions& opts) {
   std::string result;
