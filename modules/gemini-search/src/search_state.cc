@@ -546,8 +546,11 @@ void RemoveDocFromIndices(IndexEntry& entry,
       entry.sort_indices.GetOrCreate(fname).Remove(doc_id);
     }
     if (fspec->type == FieldType::kTag) {
+      char sep = (entry.spec.source_type == IndexSourceType::kJson && fspec->tag_separator == ',')
+                     ? '\x1F'
+                     : fspec->tag_separator;
       entry.tag_indices.GetOrCreate(fname).RemoveMulti(
-          fval, doc_id, fspec->tag_separator, fspec->case_sensitive);
+          fval, doc_id, sep, fspec->case_sensitive);
     } else if (fspec->type == FieldType::kNumeric) {
       auto& nidx = entry.numeric_indices.GetOrCreate(fname);
       ForEachNumericValue(fval, [&](double num) { nidx.Remove(num, doc_id); });
@@ -584,8 +587,11 @@ void AddDocToIndicesInternal(
       entry.sort_indices.GetOrCreate(fname).SetString(doc_id, fval);
     }
     if (fspec->type == FieldType::kTag) {
+      char sep = (entry.spec.source_type == IndexSourceType::kJson && fspec->tag_separator == ',')
+                     ? '\x1F'
+                     : fspec->tag_separator;
       entry.tag_indices.GetOrCreate(fname).AddMulti(
-          fval, doc_id, fspec->tag_separator, fspec->case_sensitive);
+          fval, doc_id, sep, fspec->case_sensitive);
     } else if (fspec->type == FieldType::kNumeric) {
       // already indexed above
     } else if (fspec->type == FieldType::kVector) {

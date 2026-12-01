@@ -46,6 +46,56 @@ std::vector<std::string> SetDifference(const std::vector<std::string>& a,
   return out;
 }
 
+static bool CollectSimpleAndTerms(const QueryNode& node, std::string& field_name,
+                                  bool& has_field, std::vector<std::string>& terms) {
+  if (node.type == QueryNode::Type::kAnd) {
+    if (node.children.size() != 2) return false;
+    return CollectSimpleAndTerms(node.children[0], field_name, has_field, terms) &&
+           CollectSimpleAndTerms(node.children[1], field_name, has_field, terms);
+  }
+  if (node.type != QueryNode::Type::kTextMatch || node.is_phrase ||
+      node.text_terms.size() != 1) {
+    return false;
+  }
+  if (!node.text_term_mods.empty()) {
+    const auto& m = node.text_term_mods[0];
+    if (m.is_prefix || m.is_suffix || m.is_infix || m.fuzzy_dist > 0 || m.is_optional) {
+      return false;
+    }
+  }
+  if (!has_field) {
+    field_name = node.field_name;
+    has_field = true;
+  } else if (field_name != node.field_name) {
+    return false;
+  }
+  terms.push_back(node.text_terms[0]);
+  return true;
+}
+
+static std::vector<std::string> LookupProximityMatches(
+    const std::string& field_name, const std::vector<std::string>& terms,
+    const IndexSpec& spec, const TextFieldIndices& text_indices,
+    const QueryOptions& qopts) {
+  int eff_slop = qopts.has_slop ? qopts.slop : (std::numeric_limits<int>::max() / 2);
+  if (!field_name.empty()) {
+    const auto* idx = text_indices.Get(field_name);
+    if (!idx) return {};
+    return idx->PhraseLookup(terms, eff_slop, qopts.inorder);
+  }
+  std::set<std::string> merged;
+  std::unordered_set<std::string> infield_set(qopts.infields.begin(), qopts.infields.end());
+  for (const auto& f : spec.fields) {
+    if (f.type != FieldType::kText) continue;
+    if (!infield_set.empty() && infield_set.find(f.name) == infield_set.end()) continue;
+    const auto* idx = text_indices.Get(f.name);
+    if (!idx) continue;
+    auto ids = idx->PhraseLookup(terms, eff_slop, qopts.inorder);
+    merged.insert(ids.begin(), ids.end());
+  }
+  return {merged.begin(), merged.end()};
+}
+
 // =============================================================
 // Query evaluation
 // =============================================================
@@ -143,16 +193,21 @@ static std::vector<std::string> EvaluateQueryImpl(
         if (node.is_phrase) {
           return idx->PhraseLookup(node.text_terms, qopts.slop, qopts.inorder);
         }
-        std::set<std::string> merged;
+        if (node.text_terms.size() == 1) {
+          const auto& mod = node.text_term_mods.empty() ? default_mod : node.text_term_mods[0];
+          return LookupWithMod(idx, node.text_terms[0], mod, fspec->nostem,
+                               !fspec->phonetic.empty());
+        }
+        std::vector<std::string> acc;
         for (size_t i = 0; i < node.text_terms.size(); i++) {
           const auto& mod = (i < node.text_term_mods.size()) ? node.text_term_mods[i] : default_mod;
           auto ids = LookupWithMod(idx, node.text_terms[i], mod, fspec->nostem,
                                    !fspec->phonetic.empty());
-          merged.insert(ids.begin(), ids.end());
+          acc = acc.empty() ? std::move(ids) : SetUnion(acc, ids);
         }
-        return {merged.begin(), merged.end()};
+        return acc;
       }
-      std::set<std::string> merged;
+      std::vector<std::string> acc;
       std::unordered_set<std::string> infield_set(qopts.infields.begin(), qopts.infields.end());
       for (auto& f : spec.fields) {
         if (f.type != FieldType::kText) continue;
@@ -161,17 +216,17 @@ static std::vector<std::string> EvaluateQueryImpl(
         if (!idx) continue;
         if (node.is_phrase) {
           auto ids = idx->PhraseLookup(node.text_terms, qopts.slop, qopts.inorder);
-          merged.insert(ids.begin(), ids.end());
+          acc = acc.empty() ? std::move(ids) : SetUnion(acc, ids);
         } else {
           for (size_t i = 0; i < node.text_terms.size(); i++) {
             const auto& mod = (i < node.text_term_mods.size()) ? node.text_term_mods[i] : default_mod;
             auto ids = LookupWithMod(idx, node.text_terms[i], mod, f.nostem,
                                      !f.phonetic.empty());
-            merged.insert(ids.begin(), ids.end());
+            acc = acc.empty() ? std::move(ids) : SetUnion(acc, ids);
           }
         }
       }
-      return {merged.begin(), merged.end()};
+      return acc;
     }
 
     case QueryNode::Type::kGeoFilter: {
@@ -279,6 +334,54 @@ static std::vector<std::string> EvaluateQueryImpl(
         error_msg = "ERR internal: AND requires 2 children";
         return {};
       }
+      // Fast path: single-field multi-term text AND in uint32_t posting space
+      {
+        std::string field_name;
+        bool has_field = false;
+        std::vector<std::string> terms;
+        if (CollectSimpleAndTerms(node, field_name, has_field, terms) && terms.size() >= 2) {
+          const FieldSpec* fspec = nullptr;
+          bool single_target = false;
+          if (!field_name.empty()) {
+            fspec = spec.FindField(field_name);
+            single_target = (fspec != nullptr && fspec->type == FieldType::kText);
+          } else {
+            std::unordered_set<std::string> infield_set(qopts.infields.begin(), qopts.infields.end());
+            int count = 0;
+            for (const auto& f : spec.fields) {
+              if (f.type != FieldType::kText) continue;
+              if (!infield_set.empty() && infield_set.find(f.name) == infield_set.end()) continue;
+              fspec = &f;
+              count++;
+            }
+            single_target = (count == 1);
+          }
+          if (single_target && fspec && fspec->phonetic.empty()) {
+            const auto* idx = text_indices.Get(fspec->name);
+            if (!idx) return {};
+            bool can_fast = true;
+            bool check_stem = qopts.stem && !fspec->nostem && IsSupportedStemLanguage(qopts.language);
+            for (const auto& t : terms) {
+              if (qopts.stem && synonyms && !synonyms->Expand(t).empty()) {
+                can_fast = false;
+                break;
+              }
+              if (check_stem && t.size() >= qopts.min_stem_len &&
+                  idx->HasStemExpansion(t, qopts.language)) {
+                can_fast = false;
+                break;
+              }
+            }
+            if (can_fast) {
+              if (qopts.has_slop || qopts.inorder) {
+                int eff_slop = qopts.has_slop ? qopts.slop : (std::numeric_limits<int>::max() / 2);
+                return idx->PhraseLookup(terms, eff_slop, qopts.inorder);
+              }
+              return idx->LookupAnd(terms);
+            }
+          }
+        }
+      }
       auto left = EvaluateQuery(node.children[0], spec, doc_store,
                                  tag_indices, numeric_indices, text_indices,
                                  geo_indices, error_msg, qopts, geoshape_indices, params,
@@ -289,7 +392,17 @@ static std::vector<std::string> EvaluateQueryImpl(
                                   geo_indices, error_msg, qopts, geoshape_indices, params,
                                  vector_indices, synonyms);
       if (!error_msg.empty()) return {};
-      return SetIntersect(left, right);
+      auto merged = SetIntersect(left, right);
+      if ((qopts.has_slop || qopts.inorder) && !merged.empty()) {
+        std::string field_name;
+        bool has_field = false;
+        std::vector<std::string> terms;
+        if (CollectSimpleAndTerms(node, field_name, has_field, terms) && terms.size() >= 2) {
+          auto prox = LookupProximityMatches(field_name, terms, spec, text_indices, qopts);
+          merged = SetIntersect(merged, prox);
+        }
+      }
+      return merged;
     }
 
     case QueryNode::Type::kOr: {
@@ -659,7 +772,22 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
                                         error_msg, qopts, geoshape_indices, params, vector_indices,
                                synonyms);
       if (!error_msg.empty()) return {};
-      return ScoredIntersect(left, right);
+      auto merged = ScoredIntersect(left, right);
+      if ((qopts.has_slop || qopts.inorder) && !merged.empty()) {
+        std::string field_name;
+        bool has_field = false;
+        std::vector<std::string> terms;
+        if (CollectSimpleAndTerms(node, field_name, has_field, terms) && terms.size() >= 2) {
+          auto prox = LookupProximityMatches(field_name, terms, spec, text_indices, qopts);
+          std::unordered_set<std::string> prox_set(prox.begin(), prox.end());
+          merged.erase(std::remove_if(merged.begin(), merged.end(),
+                                      [&](const ScoredResult& r) {
+                                        return prox_set.find(r.doc_id) == prox_set.end();
+                                      }),
+                       merged.end());
+        }
+      }
+      return merged;
     }
 
     case QueryNode::Type::kOr: {
@@ -856,15 +984,36 @@ struct Parser {
   int dialect = 2;
   int depth = 0;
   const std::unordered_set<std::string>* custom_dict = nullptr;
+  const std::unordered_map<std::string, std::string>* params = nullptr;
 
   Parser(const std::string& s, std::string& err, bool nostop = false,
          int dia = 2,
-         const std::unordered_set<std::string>* cdict = nullptr)
+         const std::unordered_set<std::string>* cdict = nullptr,
+         const std::unordered_map<std::string, std::string>* pmap = nullptr)
       : input(s),
         error_msg(err),
         nostopwords(nostop),
         dialect(dia),
-        custom_dict(cdict) {}
+        custom_dict(cdict),
+        params(pmap) {}
+
+  bool ResolveParam(const std::string& tok, std::string& resolved) {
+    if (tok.size() >= 2 && tok[0] == '$') {
+      if (!params) {
+        error_msg = "ERR query param not found";
+        return false;
+      }
+      auto it = params->find(tok.substr(1));
+      if (it == params->end()) {
+        error_msg = "ERR query param not found";
+        return false;
+      }
+      resolved = it->second;
+      return true;
+    }
+    resolved = tok;
+    return true;
+  }
 
   char Peek() const {
     if (pos >= input.size()) return '\0';
@@ -1024,6 +1173,14 @@ struct Parser {
           error_msg = "ERR syntax error: empty tag value in OR list";
           return false;
         }
+        size_t ts = val.find_first_not_of(" \t");
+        size_t te = val.find_last_not_of(" \t");
+        if (ts != std::string::npos && val[ts] == '$') {
+          std::string param_tok = val.substr(ts, te - ts + 1);
+          std::string resolved;
+          if (!ResolveParam(param_tok, resolved)) return false;
+          val = std::move(resolved);
+        }
         values.push_back(std::move(val));
         vp = pipe + 1;
       }
@@ -1064,16 +1221,21 @@ struct Parser {
 
       if (tokens.size() == 4) {
         // GEO filter: @field:[lon lat radius unit]
+        std::string t0, t1, t2, t3;
+        if (!ResolveParam(tokens[0], t0) || !ResolveParam(tokens[1], t1) ||
+            !ResolveParam(tokens[2], t2) || !ResolveParam(tokens[3], t3)) {
+          return false;
+        }
         char* ep1 = nullptr;
         char* ep2 = nullptr;
         char* ep3 = nullptr;
-        double lon = std::strtod(tokens[0].c_str(), &ep1);
-        double lat = std::strtod(tokens[1].c_str(), &ep2);
-        double radius = std::strtod(tokens[2].c_str(), &ep3);
+        double lon = std::strtod(t0.c_str(), &ep1);
+        double lat = std::strtod(t1.c_str(), &ep2);
+        double radius = std::strtod(t2.c_str(), &ep3);
         GeoUnit unit;
         if (*ep1 != '\0' || *ep2 != '\0' || *ep3 != '\0' ||
             std::isnan(lon) || std::isnan(lat) || std::isnan(radius) ||
-            radius < 0 || !ParseGeoUnit(tokens[3], unit)) {
+            radius < 0 || !ParseGeoUnit(t3, unit)) {
           error_msg = "ERR syntax error: expected [lon lat radius m|km|mi|ft]";
           return false;
         }
@@ -1090,8 +1252,10 @@ struct Parser {
         std::string op_upper = tokens[0];
         for (auto& c : op_upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         if (op_upper == "VECTOR_RANGE" && !tokens[2].empty() && tokens[2][0] == '$') {
+          std::string rad_str;
+          if (!ResolveParam(tokens[1], rad_str)) return false;
           char* ep = nullptr;
-          double radius = std::strtod(tokens[1].c_str(), &ep);
+          double radius = std::strtod(rad_str.c_str(), &ep);
           if (*ep != '\0' || std::isnan(radius) || radius < 0) {
             error_msg = "ERR syntax error: VECTOR_RANGE radius must be a non-negative number";
             return false;
@@ -1167,14 +1331,27 @@ struct Parser {
         return false;
       }
 
-      // Numeric range (2 tokens)
+      // Numeric range (2 tokens), supporting $param and ($param
+      auto ResolveNumericTok = [&](const std::string& tok, std::string& resolved) -> bool {
+        if (tok.size() >= 3 && tok[0] == '(' && tok[1] == '$') {
+          std::string inner;
+          if (!ResolveParam(tok.substr(1), inner)) return false;
+          resolved = "(" + inner;
+          return true;
+        }
+        return ResolveParam(tok, resolved);
+      };
+      std::string min_tok, max_tok;
+      if (!ResolveNumericTok(tokens[0], min_tok) || !ResolveNumericTok(tokens[1], max_tok)) {
+        return false;
+      }
       double min_val, max_val;
       bool min_excl, max_excl;
-      if (!ParseNumericBound(tokens[0], min_val, min_excl)) {
+      if (!ParseNumericBound(min_tok, min_val, min_excl)) {
         error_msg = "ERR syntax error: invalid numeric min value";
         return false;
       }
-      if (!ParseNumericBound(tokens[1], max_val, max_excl)) {
+      if (!ParseNumericBound(max_tok, max_val, max_excl)) {
         error_msg = "ERR syntax error: invalid numeric max value";
         return false;
       }
@@ -1213,26 +1390,33 @@ struct Parser {
       return true;
     }
 
-    // TEXT match: @field:term or @field:(term1 term2)
+    // TEXT match: @field:(expr) — parse full boolean expression and scope unscoped text leaves to field_name
     if (input[pos] == '(') {
-      size_t close = FindClosing('(', ')', pos + 1);
-      if (close == std::string::npos) {
-        error_msg = "ERR syntax error: expected closing )";
-        return false;
-      }
-      std::string body = input.substr(pos + 1, close - pos - 1);
-      pos = close + 1;
-      std::vector<std::string> terms;
-      std::vector<TextTermModifier> mods;
-      ParseTextTermsWithModifiers(body, terms, mods);
-      if (terms.empty()) {
+      pos++;  // skip '('
+      SkipSpaces();
+      if (Peek() == ')') {
         error_msg = "ERR syntax error: empty text query";
         return false;
       }
-      out.type = QueryNode::Type::kTextMatch;
-      out.field_name = std::move(field_name);
-      out.text_terms = std::move(terms);
-      out.text_term_mods = std::move(mods);
+      depth++;
+      bool ok = ParseOr(out);
+      depth--;
+      if (!ok) return false;
+      SkipSpaces();
+      if (Peek() != ')') {
+        error_msg = "ERR syntax error: expected closing )";
+        return false;
+      }
+      pos++;  // skip ')'
+      auto ApplyFieldScope = [&](auto& self, QueryNode& node) -> void {
+        if (node.type == QueryNode::Type::kTextMatch && node.field_name.empty()) {
+          node.field_name = field_name;
+        }
+        for (auto& ch : node.children) {
+          self(self, ch);
+        }
+      };
+      ApplyFieldScope(ApplyFieldScope, out);
       return true;
     }
 
@@ -1248,13 +1432,35 @@ struct Parser {
         return false;
       }
       std::string raw = input.substr(term_start, pos - term_start);
+      if (!ResolveParam(raw, raw)) return false;
       std::vector<std::string> terms;
       std::vector<TextTermModifier> mods;
       ParseTextTermsWithModifiers(raw, terms, mods);
-      out.type = QueryNode::Type::kTextMatch;
-      out.field_name = std::move(field_name);
-      out.text_terms = std::move(terms);
-      out.text_term_mods = std::move(mods);
+      if (terms.size() <= 1) {
+        out.type = QueryNode::Type::kTextMatch;
+        out.field_name = std::move(field_name);
+        out.text_terms = std::move(terms);
+        out.text_term_mods = std::move(mods);
+        return true;
+      }
+      QueryNode acc;
+      acc.type = QueryNode::Type::kTextMatch;
+      acc.field_name = field_name;
+      acc.text_terms = {std::move(terms[0])};
+      acc.text_term_mods = {mods[0]};
+      for (size_t ti = 1; ti < terms.size(); ti++) {
+        QueryNode rhs;
+        rhs.type = QueryNode::Type::kTextMatch;
+        rhs.field_name = field_name;
+        rhs.text_terms = {std::move(terms[ti])};
+        rhs.text_term_mods = {mods[ti]};
+        QueryNode combined;
+        combined.type = QueryNode::Type::kAnd;
+        combined.children.push_back(std::move(acc));
+        combined.children.push_back(std::move(rhs));
+        acc = std::move(combined);
+      }
+      out = std::move(acc);
       return true;
     }
   }
@@ -1344,9 +1550,9 @@ struct Parser {
         }
       }
     }
-    // Bare term (including prefix hel*, suffix *ing, infix *earc*, fuzzy %hello%, UTF-8 CJK)
+    // Bare term (including $param, prefix hel*, suffix *ing, infix *earc*, fuzzy %hello%, UTF-8 CJK)
     if (std::isalnum(static_cast<unsigned char>(Peek())) || Peek() == '%' ||
-        Peek() == '*' || static_cast<unsigned char>(Peek()) >= 0x80) {
+        Peek() == '*' || Peek() == '$' || static_cast<unsigned char>(Peek()) >= 0x80) {
       size_t term_start = pos;
       while (pos < input.size() && input[pos] != ' ' && input[pos] != '\t' &&
              input[pos] != ')' && input[pos] != '|' && input[pos] != '=' &&
@@ -1354,6 +1560,7 @@ struct Parser {
         pos++;
       }
       std::string raw = input.substr(term_start, pos - term_start);
+      if (!ResolveParam(raw, raw)) return false;
       std::vector<std::string> terms;
       std::vector<TextTermModifier> mods;
       ParseTextTermsWithModifiers(raw, terms, mods);
@@ -1606,7 +1813,7 @@ bool ParseQuery(const std::string& input, ParsedQuery& out,
     filter_part = filter_part.substr(fs, fe - fs + 1);
 
     Parser parser(filter_part, error_msg, qopts.nostopwords, qopts.dialect,
-                  qopts.custom_dict);
+                  qopts.custom_dict, qopts.params);
     if (!parser.ParseOr(out.root)) return false;
     parser.SkipSpaces();
     if (parser.pos != filter_part.size()) {
@@ -1618,7 +1825,7 @@ bool ParseQuery(const std::string& input, ParsedQuery& out,
 
   // No KNN — parse as regular query tree
   Parser parser(trimmed, error_msg, qopts.nostopwords, qopts.dialect,
-                qopts.custom_dict);
+                qopts.custom_dict, qopts.params);
   if (!parser.ParseOr(out.root)) return false;
   parser.SkipSpaces();
   if (parser.pos != trimmed.size()) {

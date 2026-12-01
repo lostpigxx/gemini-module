@@ -182,9 +182,9 @@ std::vector<std::pair<float, uint32_t>> HnswIndex::SearchLayer(
   return out;
 }
 
-std::vector<uint32_t> HnswIndex::SelectNeighbors(
+gemini_search::RmVector<uint32_t> HnswIndex::SelectNeighbors(
     const float* query, const uint64_t* query_bq,
-    const std::vector<uint32_t>& candidates, size_t max_neighbors) const {
+    const gemini_search::RmVector<uint32_t>& candidates, size_t max_neighbors) const {
   std::vector<std::pair<float, uint32_t>> scored;
   scored.reserve(candidates.size());
   for (uint32_t id : candidates) {
@@ -202,7 +202,7 @@ std::vector<uint32_t> HnswIndex::SelectNeighbors(
               [](const auto& a, const auto& b) { return a.first < b.first; });
   }
 
-  std::vector<uint32_t> result;
+  gemini_search::RmVector<uint32_t> result;
   result.reserve(n);
   for (size_t i = 0; i < n; i++) {
     result.push_back(scored[i].second);
@@ -291,7 +291,7 @@ void HnswIndex::Add(const std::string& doc_id, const float* data) {
     size_t max_conn = (lc == 0) ? m_max0_ : m_;
 
     // candidates are already sorted ascending by distance from SearchLayer
-    std::vector<uint32_t> chosen;
+    gemini_search::RmVector<uint32_t> chosen;
     chosen.reserve(std::min(max_conn, candidates.size()));
     for (const auto& [dist, cid] : candidates) {
       (void)dist;
@@ -908,11 +908,11 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
   size_t min_node_bytes = 12 + vec_bytes_per_node;
   if (num_nodes > (len - pos) / min_node_bytes) return false;
 
-  std::vector<float> new_vectors;
-  std::vector<uint8_t> new_sq8_vectors;
-  std::vector<Sq8Meta> new_sq8_meta;
-  std::vector<uint16_t> new_fp16_vectors;
-  std::vector<uint64_t> new_bq_vectors;
+  gemini_search::RmVector<float> new_vectors;
+  gemini_search::RmVector<uint8_t> new_sq8_vectors;
+  gemini_search::RmVector<Sq8Meta> new_sq8_meta;
+  gemini_search::RmVector<uint16_t> new_fp16_vectors;
+  gemini_search::RmVector<uint64_t> new_bq_vectors;
   if (quantization_ == VectorQuantization::kSq8) {
     new_sq8_vectors.resize(static_cast<size_t>(num_nodes) * dim_);
     new_sq8_meta.resize(num_nodes);
@@ -928,11 +928,12 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
     new_vectors.resize(static_cast<size_t>(num_nodes) * dim_);
   }
 
-  std::vector<std::string> new_doc_ids(num_nodes);
-  std::vector<uint8_t> new_alive(num_nodes, 1);
-  std::vector<int> new_max_layers(num_nodes, 0);
-  std::vector<std::vector<std::vector<uint32_t>>> new_neighbors(num_nodes);
-  std::unordered_map<std::string, uint32_t> new_id_to_node;
+  gemini_search::RmVector<std::string> new_doc_ids(num_nodes);
+  gemini_search::RmVector<uint8_t> new_alive(num_nodes, 1);
+  gemini_search::RmVector<int> new_max_layers(num_nodes, 0);
+  gemini_search::RmVector<gemini_search::RmVector<gemini_search::RmVector<uint32_t>>> new_neighbors(
+      num_nodes);
+  gemini_search::RmUnorderedMap<std::string, uint32_t> new_id_to_node;
   new_id_to_node.reserve(num_nodes);
 
   for (uint32_t nid = 0; nid < num_nodes; nid++) {

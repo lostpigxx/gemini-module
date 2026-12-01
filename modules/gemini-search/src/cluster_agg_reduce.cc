@@ -907,23 +907,43 @@ void MergeReducerState(PartialReducerState& dst, const PartialReducerState& src,
   }
 }
 
+static std::string FormatAggDouble(double v) {
+  if (std::isnan(v) || std::isinf(v) || v == 0.0) return "0";
+  double intpart = 0.0;
+  if (std::modf(v, &intpart) == 0.0 && std::fabs(v) < 1e15) {
+    return std::to_string(static_cast<long long>(v));
+  }
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.12g", v);
+  return std::string(buf);
+}
+
+static std::string EncodeAggListValue(const std::vector<std::string>& elems) {
+  std::string out(1, '\x1E');
+  for (size_t i = 0; i < elems.size(); i++) {
+    if (i > 0) out.push_back('\x1F');
+    out += elems[i];
+  }
+  return out;
+}
+
 std::string FinalizeReducerState(PartialReducerState& st, const ReduceOp& op) {
   switch (op.func) {
     case ReduceFunc::kCount:
       return std::to_string(st.count);
     case ReduceFunc::kSum:
-      return st.has_val ? std::to_string(st.sum) : "0";
+      return st.has_val ? FormatAggDouble(st.sum) : "0";
     case ReduceFunc::kAvg:
-      return (st.count > 0) ? std::to_string(st.sum / static_cast<double>(st.count)) : "0";
+      return (st.count > 0) ? FormatAggDouble(st.sum / static_cast<double>(st.count)) : "0";
     case ReduceFunc::kMin:
-      return st.has_val ? std::to_string(st.min_val) : "0";
+      return st.has_val ? FormatAggDouble(st.min_val) : "0";
     case ReduceFunc::kMax:
-      return st.has_val ? std::to_string(st.max_val) : "0";
+      return st.has_val ? FormatAggDouble(st.max_val) : "0";
     case ReduceFunc::kStddev: {
       if (st.count > 1) {
         double variance = st.m2 / static_cast<double>(st.count);
         if (variance < 0.0) variance = 0.0;
-        return std::to_string(std::sqrt(variance));
+        return FormatAggDouble(std::sqrt(variance));
       }
       return "0";
     }
@@ -935,26 +955,14 @@ std::string FinalizeReducerState(PartialReducerState& st, const ReduceOp& op) {
       long long est = static_cast<long long>(std::llround(st.hll.Estimate()));
       return std::to_string(est);
     }
-    case ReduceFunc::kTolist: {
-      std::string joined;
-      for (size_t i = 0; i < st.str_vals.size(); i++) {
-        if (i > 0) joined.push_back(',');
-        joined += st.str_vals[i];
-      }
-      return joined;
-    }
+    case ReduceFunc::kTolist:
+      return EncodeAggListValue(st.str_vals);
     case ReduceFunc::kFirstValue:
       return st.has_val ? st.first_val : "";
     case ReduceFunc::kQuantile:
-      return st.quantile.Empty() ? "0" : std::to_string(st.quantile.Quantile(op.quantile_pct));
-    case ReduceFunc::kRandomSample: {
-      std::string joined;
-      for (size_t i = 0; i < st.str_vals.size(); i++) {
-        if (i > 0) joined.push_back(',');
-        joined += st.str_vals[i];
-      }
-      return joined;
-    }
+      return st.quantile.Empty() ? "0" : FormatAggDouble(st.quantile.Quantile(op.quantile_pct));
+    case ReduceFunc::kRandomSample:
+      return EncodeAggListValue(st.str_vals);
   }
   return "0";
 }

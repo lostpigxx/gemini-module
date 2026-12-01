@@ -656,7 +656,7 @@ void ReplyWithIndexInfo(
     uint64_t inverted_bytes, uint64_t vector_bytes, bool bg_indexing, double percent_indexed,
     uint64_t cursor_idle, uint64_t cursor_created, uint64_t cursor_expired,
     const std::vector<std::tuple<std::string, uint64_t, bool, double>>* cluster_shards) {
-  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 12 +
+  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 18 +
                   (!entry.spec.custom_dict.empty() ? 2 : 0) +
                   (cluster_shards != nullptr ? 2 : 0);
   RedisModule_ReplyWithArray(ctx, info_len);
@@ -758,6 +758,54 @@ void ReplyWithIndexInfo(
 
   RedisModule_ReplyWithSimpleString(ctx, "vector_index_sz_mb");
   RedisModule_ReplyWithCString(ctx, FormatMb(vector_bytes).c_str());
+
+  RedisModule_ReplyWithSimpleString(ctx, "total_index_memory_sz_mb");
+  RedisModule_ReplyWithCString(ctx, FormatMb(inverted_bytes + vector_bytes).c_str());
+
+  RedisModule_ReplyWithSimpleString(ctx, "index_options");
+  {
+    std::vector<const char*> iopts;
+    if (entry.spec.nooffsets) iopts.push_back("NOOFFSETS");
+    if (entry.spec.nofreqs) iopts.push_back("NOFREQS");
+    if (entry.spec.nohl) iopts.push_back("NOHL");
+    RedisModule_ReplyWithArray(ctx, static_cast<long>(iopts.size()));
+    for (const char* opt : iopts) {
+      RedisModule_ReplyWithSimpleString(ctx, opt);
+    }
+  }
+
+  RedisModule_ReplyWithSimpleString(ctx, "attributes");
+  RedisModule_ReplyWithArray(ctx, static_cast<long>(entry.spec.fields.size()));
+  for (const auto& f : entry.spec.fields) {
+    const std::string& ident = f.json_path.empty() ? f.name : f.json_path;
+    std::vector<std::string> kvs;
+    kvs.push_back("identifier");
+    kvs.push_back(ident);
+    kvs.push_back("attribute");
+    kvs.push_back(f.name);
+    kvs.push_back("type");
+    kvs.push_back(FieldTypeName(f.type));
+    if (f.type == FieldType::kText) {
+      kvs.push_back("WEIGHT");
+      kvs.push_back(std::to_string(f.weight));
+    } else if (f.type == FieldType::kTag) {
+      kvs.push_back("SEPARATOR");
+      kvs.emplace_back(1, f.tag_separator);
+    }
+    long flags = (f.sortable ? 1 : 0) + (f.noindex ? 1 : 0) + (f.nostem ? 1 : 0) +
+                 (f.case_sensitive ? 1 : 0) + (f.index_missing ? 1 : 0) +
+                 (f.index_empty ? 1 : 0);
+    RedisModule_ReplyWithArray(ctx, static_cast<long>(kvs.size()) + flags);
+    for (const auto& s : kvs) {
+      RedisModule_ReplyWithStringBuffer(ctx, s.data(), s.size());
+    }
+    if (f.sortable) RedisModule_ReplyWithSimpleString(ctx, "SORTABLE");
+    if (f.noindex) RedisModule_ReplyWithSimpleString(ctx, "NOINDEX");
+    if (f.nostem) RedisModule_ReplyWithSimpleString(ctx, "NOSTEM");
+    if (f.case_sensitive) RedisModule_ReplyWithSimpleString(ctx, "CASESENSITIVE");
+    if (f.index_missing) RedisModule_ReplyWithSimpleString(ctx, "INDEXMISSING");
+    if (f.index_empty) RedisModule_ReplyWithSimpleString(ctx, "INDEXEMPTY");
+  }
 
   RedisModule_ReplyWithSimpleString(ctx, "cursor_stats");
   RedisModule_ReplyWithArray(ctx, 8);
@@ -934,12 +982,35 @@ int FtAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   auto doc_id = ArgView(argv[2]);
 
   int arg_i = 3;
+  // Accept optional legacy RediSearch <score> before options/FIELDS
+  if (arg_i < argc) {
+    auto tok = ArgView(argv[arg_i]);
+    if (!MatchArg(tok, "FIELDS") && !MatchArg(tok, "PAYLOAD") &&
+        !MatchArg(tok, "REPLACE") && !MatchArg(tok, "NOSAVE") &&
+        !MatchArg(tok, "PARTIAL") && !MatchArg(tok, "LANGUAGE")) {
+      std::string s(tok);
+      char* ep = nullptr;
+      double sc = std::strtod(s.c_str(), &ep);
+      if (ep != s.c_str() && *ep == '\0' && !std::isnan(sc)) {
+        arg_i++;
+      }
+    }
+  }
   std::string payload;
   bool has_payload = false;
-  if (arg_i + 1 < argc && MatchArg(ArgView(argv[arg_i]), "PAYLOAD")) {
-    payload = ArgStr(argv[arg_i + 1]);
-    has_payload = true;
-    arg_i += 2;
+  while (arg_i < argc && !MatchArg(ArgView(argv[arg_i]), "FIELDS")) {
+    auto kw = ArgView(argv[arg_i]);
+    if (MatchArg(kw, "PAYLOAD") && arg_i + 1 < argc) {
+      payload = ArgStr(argv[arg_i + 1]);
+      has_payload = true;
+      arg_i += 2;
+    } else if (MatchArg(kw, "REPLACE") || MatchArg(kw, "NOSAVE") || MatchArg(kw, "PARTIAL")) {
+      arg_i++;
+    } else if (MatchArg(kw, "LANGUAGE") && arg_i + 1 < argc) {
+      arg_i += 2;
+    } else {
+      break;
+    }
   }
 
   if (arg_i >= argc || !MatchArg(ArgView(argv[arg_i]), "FIELDS")) {

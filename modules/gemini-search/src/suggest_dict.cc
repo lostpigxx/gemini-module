@@ -35,12 +35,12 @@ static int LevenshteinDist(const std::string& a, const std::string& b) {
 void SuggestDict::CollectFuzzy(const TrieNode* node, const std::string& prefix,
                                const std::string& target, int max_dist,
                                std::vector<SuggestEntry>& out) const {
-  if (node->is_terminal) {
-    if (LevenshteinDist(prefix, target) <= max_dist) {
-      out.push_back({prefix, node->score, node->payload});
-    }
+  if ((!prefix.empty() || target.empty()) &&
+      LevenshteinDist(prefix, target) <= max_dist) {
+    Collect(node, prefix, out);
+    return;
   }
-  if (prefix.size() > target.size() + static_cast<size_t>(max_dist)) return;
+  if (prefix.size() >= target.size() + static_cast<size_t>(max_dist)) return;
   for (auto& [c, child] : node->children) {
     CollectFuzzy(child, prefix + c, target, max_dist, out);
   }

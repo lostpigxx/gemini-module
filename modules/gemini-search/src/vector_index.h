@@ -1,6 +1,7 @@
 #pragma once
 
 #include "index_spec.h"
+#include "search_alloc.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -81,14 +82,14 @@ class FlatVectorIndex : public VectorIndexBase {
   VectorQuantization quantization_;
   VectorRerankType rerank_;
   size_t bq_oversample_;
-  std::vector<float> data_;
-  std::vector<uint8_t> sq8_data_;
-  std::vector<Sq8Meta> sq8_meta_;
-  std::vector<uint16_t> fp16_data_;
+  gemini_search::RmVector<float> data_;
+  gemini_search::RmVector<uint8_t> sq8_data_;
+  gemini_search::RmVector<Sq8Meta> sq8_meta_;
+  gemini_search::RmVector<uint16_t> fp16_data_;
   size_t bq_words_ = 0;
-  std::vector<uint64_t> bq_data_;
-  std::vector<std::string> ids_;
-  std::unordered_map<std::string, size_t> id_to_idx_;
+  gemini_search::RmVector<uint64_t> bq_data_;
+  gemini_search::RmVector<std::string> ids_;
+  gemini_search::RmUnorderedMap<std::string, size_t> id_to_idx_;
 
   float DistanceAt(const float* query, size_t idx, DistFn dist_fn) const;
   float RerankDistanceAt(const float* query, size_t idx) const;

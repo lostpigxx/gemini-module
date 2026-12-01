@@ -84,6 +84,7 @@ struct QueryOptions {
   bool nostopwords = false;
   std::vector<std::string> infields;
   int slop = 0;
+  bool has_slop = false;
   bool inorder = false;
   bool stem = true;
   std::string language = "english";
@@ -95,6 +96,8 @@ struct QueryOptions {
   const std::unordered_set<std::string>* custom_dict = nullptr;
   // Phase 69: Optional per-field global BM25 statistics for 2-Phase DFS scoring
   const std::unordered_map<std::string, GlobalBm25Stats>* global_bm25_stats = nullptr;
+  // Optional PARAMS map for $param substitution in TEXT/NUMERIC/TAG/GEO/KNN queries
+  const std::unordered_map<std::string, std::string>* params = nullptr;
 };
 
 struct LocalFieldBm25Stats {

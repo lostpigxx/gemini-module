@@ -3,6 +3,7 @@ extern "C" {
 }
 
 #include "cluster_topology.h"
+#include "search_alloc.h"
 #include "search_commands.h"
 #include "search_rdb.h"
 
@@ -11,6 +12,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   if (RedisModule_Init(ctx, "GeminiSearch", 1, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
+
+  gemini_search::SetSearchAllocator(RedisModule_Alloc, RedisModule_Free);
 
   RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
 

@@ -927,7 +927,7 @@ test_assert "SORTBY name ASC (lexicographic)" {
 test_assert "LIMIT 0 2: first 2 results" {
   set result [r FT.SEARCH boolidx * SORTBY price ASC LIMIT 0 2]
   set total [lindex $result 0]
-  if {$total != 2} { error "Expected 2, got $total" }
+  if {$total != 5} { error "Expected total 5, got $total" }
   set ids {}
   for {set i 1} {$i < [llength $result]} {incr i 2} {
     lappend ids [lindex $result $i]
@@ -938,7 +938,7 @@ test_assert "LIMIT 0 2: first 2 results" {
 test_assert "LIMIT 2 2: skip 2, take 2" {
   set result [r FT.SEARCH boolidx * SORTBY price ASC LIMIT 2 2]
   set total [lindex $result 0]
-  if {$total != 2} { error "Expected 2, got $total" }
+  if {$total != 5} { error "Expected total 5, got $total" }
   set ids {}
   for {set i 1} {$i < [llength $result]} {incr i 2} {
     lappend ids [lindex $result $i]
@@ -949,19 +949,19 @@ test_assert "LIMIT 2 2: skip 2, take 2" {
 test_assert "LIMIT beyond results" {
   set result [r FT.SEARCH boolidx * SORTBY price ASC LIMIT 4 10]
   set total [lindex $result 0]
-  if {$total != 1} { error "Expected 1, got $total" }
+  if {$total != 5 || [llength $result] != 3} { error "Expected total 5 with 1 returned doc, got $result" }
 }
 
 test_assert "LIMIT offset equals total" {
   set result [r FT.SEARCH boolidx * LIMIT 5 10]
   set total [lindex $result 0]
-  if {$total != 0} { error "Expected 0, got $total" }
+  if {$total != 5 || [llength $result] != 1} { error "Expected total 5 with 0 returned docs, got $result" }
 }
 
 test_assert "Combined: RETURN + SORTBY + LIMIT" {
   set result [r FT.SEARCH boolidx * RETURN 1 name SORTBY price DESC LIMIT 0 3]
   set total [lindex $result 0]
-  if {$total != 3} { error "Expected 3, got $total" }
+  if {$total != 5 || [llength $result] != 7} { error "Expected total 5 with 3 returned docs, got $result" }
   # Top 3 by price DESC: b4(300), b3(200), b1(100)
   set first_id [lindex $result 1]
   if {$first_id ne "b4"} { error "Expected b4 first, got $first_id" }
@@ -1286,7 +1286,7 @@ test_assert "SORTBY on auto-indexed docs" {
 test_assert "LIMIT on auto-indexed docs" {
   set result [r FT.SEARCH autoidx * SORTBY price ASC LIMIT 0 2]
   set total [lindex $result 0]
-  if {$total != 2} { error "Expected 2, got $total" }
+  if {$total != 5 || [llength $result] != 5} { error "Expected total 5 with 2 returned docs, got $result" }
 }
 
 puts "\n--- ON HASH persistence ---"
@@ -1402,11 +1402,13 @@ test_assert "FT.SEARCH @title:nonexistent returns 0" {
 
 puts "\n--- @field:(multi term) search ---"
 
-test_assert "FT.SEARCH @title:(quick brown) matches union of terms" {
+test_assert "FT.SEARCH @title:(quick brown) matches intersection of terms" {
   set result [r FT.SEARCH textidx {@title:(quick brown)}]
   set total [lindex $result 0]
-  # doc1 has "Quick Brown Fox" (both terms), doc3 has "Brown Bear", doc4 has "Quick Guide..."
-  if {$total != 3} { error "Expected 3, got $total" }
+  # Only doc1 has both "Quick" and "Brown" in title
+  if {$total != 1} { error "Expected 1 (doc1), got $total" }
+  set or_res [r FT.SEARCH textidx {@title:(quick | brown)}]
+  if {[lindex $or_res 0] != 3} { error "Expected 3 for @title:(quick | brown), got [lindex $or_res 0]" }
 }
 
 test_assert "FT.SEARCH @body:(bear forest) matches docs with either term" {
@@ -1493,7 +1495,7 @@ test_assert "SORTBY on TEXT search" {
 test_assert "LIMIT on TEXT search" {
   set result [r FT.SEARCH textidx * LIMIT 0 2]
   set total [lindex $result 0]
-  if {$total != 2} { error "Expected 2, got $total" }
+  if {$total != 5 || [llength $result] != 5} { error "Expected total 5 with 2 returned docs, got $result" }
 }
 
 puts "\n--- FT.DEL removes from TEXT index ---"
@@ -1915,12 +1917,12 @@ puts "\n--- GROUPBY + COUNT ---"
 
 test_assert "FT.AGGREGATE GROUPBY category REDUCE COUNT" {
   set result [r FT.AGGREGATE aggidx * GROUPBY 1 @category REDUCE COUNT 0 AS count]
-  if {[llength $result] != 3} {
-    error "Expected 3 groups, got [llength $result]"
+  if {[lindex $result 0] != 3 || [llength $result] != 4} {
+    error "Expected 3 groups (len 4), got $result"
   }
   # Find shoes group
   set found 0
-  foreach row $result {
+  foreach row [lrange $result 1 end] {
     set cat_idx [lsearch $row "category"]
     if {$cat_idx >= 0} {
       set cat_val [lindex $row [expr {$cat_idx + 1}]]
@@ -2014,8 +2016,8 @@ puts "\n--- Multiple reducers ---"
 
 test_assert "FT.AGGREGATE with COUNT + AVG + SUM" {
   set result [r FT.AGGREGATE aggidx * GROUPBY 1 @category REDUCE COUNT 0 AS count REDUCE AVG 1 @price AS avg_price REDUCE SUM 1 @rating AS total_rating]
-  if {[llength $result] != 3} { error "Expected 3 groups" }
-  foreach row $result {
+  if {[lindex $result 0] != 3 || [llength $result] != 4} { error "Expected 3 groups, got $result" }
+  foreach row [lrange $result 1 end] {
     set cnt_idx [lsearch $row "count"]
     set avg_idx [lsearch $row "avg_price"]
     set tr_idx [lsearch $row "total_rating"]
@@ -2029,8 +2031,8 @@ puts "\n--- SORTBY ---"
 
 test_assert "FT.AGGREGATE GROUPBY + SORTBY count DESC" {
   set result [r FT.AGGREGATE aggidx * GROUPBY 1 @category REDUCE COUNT 0 AS count SORTBY 2 @count DESC]
-  if {[llength $result] != 3} { error "Expected 3, got [llength $result]" }
-  set first [lindex $result 0]
+  if {[lindex $result 0] != 3 || [llength $result] != 4} { error "Expected 3, got $result" }
+  set first [lindex $result 1]
   set cnt_idx [lsearch $first "count"]
   set cnt_val [lindex $first [expr {$cnt_idx + 1}]]
   # shoes=3 and boots=3 are tied at top
@@ -2039,7 +2041,7 @@ test_assert "FT.AGGREGATE GROUPBY + SORTBY count DESC" {
 
 test_assert "FT.AGGREGATE SORTBY ASC" {
   set result [r FT.AGGREGATE aggidx * GROUPBY 1 @category REDUCE COUNT 0 AS count SORTBY 2 @count ASC]
-  set first [lindex $result 0]
+  set first [lindex $result 1]
   set cnt_idx [lsearch $first "count"]
   set cnt_val [lindex $first [expr {$cnt_idx + 1}]]
   if {$cnt_val != 2} { error "Expected lowest count 2 (hat), got $cnt_val" }
@@ -2049,17 +2051,17 @@ puts "\n--- LIMIT ---"
 
 test_assert "FT.AGGREGATE LIMIT 0 2" {
   set result [r FT.AGGREGATE aggidx * GROUPBY 1 @category REDUCE COUNT 0 AS count SORTBY 2 @count DESC LIMIT 0 2]
-  if {[llength $result] != 2} { error "Expected 2, got [llength $result]" }
+  if {[lindex $result 0] != 2 || [llength $result] != 3} { error "Expected 2, got $result" }
 }
 
 test_assert "FT.AGGREGATE LIMIT 1 1" {
   set result [r FT.AGGREGATE aggidx * GROUPBY 1 @category REDUCE COUNT 0 AS count SORTBY 2 @count DESC LIMIT 1 1]
-  if {[llength $result] != 1} { error "Expected 1, got [llength $result]" }
+  if {[lindex $result 0] != 1 || [llength $result] != 2} { error "Expected 1, got $result" }
 }
 
 test_assert "FT.AGGREGATE LIMIT beyond" {
   set result [r FT.AGGREGATE aggidx * GROUPBY 1 @category REDUCE COUNT 0 AS count LIMIT 10 5]
-  if {[llength $result] != 0} { error "Expected 0, got [llength $result]" }
+  if {[lindex $result 0] != 0 || [llength $result] != 1} { error "Expected 0, got $result" }
 }
 
 puts "\n--- GROUPBY multiple fields ---"
@@ -2067,15 +2069,15 @@ puts "\n--- GROUPBY multiple fields ---"
 test_assert "FT.AGGREGATE GROUPBY 2 fields" {
   set result [r FT.AGGREGATE aggidx * GROUPBY 2 @category @brand REDUCE COUNT 0 AS count]
   # shoes/nike=2, shoes/adidas=1, hat/nike=1, hat/adidas=1, boots/puma=1, boots/nike=1, boots/adidas=1
-  if {[llength $result] != 7} { error "Expected 7 groups, got [llength $result]" }
+  if {[lindex $result 0] != 7 || [llength $result] != 8} { error "Expected 7 groups, got $result" }
 }
 
 puts "\n--- Filtered query ---"
 
 test_assert "FT.AGGREGATE with filter query" {
   set result [r FT.AGGREGATE aggidx {@category:{shoes}} GROUPBY 1 @brand REDUCE COUNT 0 AS count]
-  if {[llength $result] != 2} { error "Expected 2 brands in shoes, got [llength $result]" }
-  foreach row $result {
+  if {[lindex $result 0] != 2 || [llength $result] != 3} { error "Expected 2 brands in shoes, got $result" }
+  foreach row [lrange $result 1 end] {
     set b_idx [lsearch $row "brand"]
     set bv [lindex $row [expr {$b_idx + 1}]]
     set c_idx [lsearch $row "count"]
@@ -2089,7 +2091,7 @@ puts "\n--- No GROUPBY (raw rows) ---"
 
 test_assert "FT.AGGREGATE without GROUPBY returns raw rows" {
   set result [r FT.AGGREGATE aggidx * LIMIT 0 3]
-  if {[llength $result] != 3} { error "Expected 3 rows, got [llength $result]" }
+  if {[lindex $result 0] != 3 || [llength $result] != 4} { error "Expected 3 rows, got $result" }
 }
 
 puts "\n--- Error cases ---"
@@ -2146,31 +2148,24 @@ test "WITHSCORES returns scores for TEXT query" {
 
 test_assert "WITHSCORES score is positive" {
   set res [r FT.SEARCH p13idx "quick" WITHSCORES]
-  # First result fields array should contain __search_score
-  set fields [lindex $res 2]
-  set score_idx [lsearch $fields "__search_score"]
-  if {$score_idx < 0} {error "no __search_score in fields"}
-  set score_val [lindex $fields [expr {$score_idx + 1}]]
+  # Standard RediSearch wire format: [total, doc_id, score, [fields...], ...]
+  set score_val [lindex $res 2]
   if {$score_val <= 0} {error "score should be positive, got $score_val"}
 }
 
 test_assert "WITHSCORES results sorted by score descending" {
   set res [r FT.SEARCH p13idx "quick" WITHSCORES]
-  set f1 [lindex $res 2]
-  set f2 [lindex $res 4]
-  set si1 [lsearch $f1 "__search_score"]
-  set si2 [lsearch $f2 "__search_score"]
-  set s1 [lindex $f1 [expr {$si1 + 1}]]
-  set s2 [lindex $f2 [expr {$si2 + 1}]]
+  set s1 [lindex $res 2]
+  set s2 [lindex $res 5]
   if {$s1 < $s2} {error "first score ($s1) should be >= second score ($s2)"}
 }
 
-test "WITHSCORES + NOCONTENT returns IDs only" {
+test "WITHSCORES + NOCONTENT returns IDs and scores" {
   set res [r FT.SEARCH p13idx "quick" WITHSCORES NOCONTENT]
   set count [lindex $res 0]
   set total_items [llength $res]
-  # Should be count + count ids = 1 + count
-  expr {$total_items == $count + 1}
+  # Should be 1 + count * 2 (id + score per doc)
+  expr {$total_items == $count * 2 + 1}
 } {1}
 
 # --- NOSTOPWORDS ---
@@ -2333,8 +2328,8 @@ test "Prefix with boolean AND: hel* @status:{active}" {
   lindex $res 0
 } {2}
 
-test "Prefix in parenthesized field: @title:(hel* cup)" {
-  set res [r FT.SEARCH p14idx "@title:(hel* cup)"]
+test "Prefix in parenthesized field: @title:(hel* | cup)" {
+  set res [r FT.SEARCH p14idx "@title:(hel* | cup)"]
   lindex $res 0
 } {4}
 
@@ -2408,17 +2403,14 @@ test_assert "Prefix with WITHSCORES returns scores" {
   set res [r FT.SEARCH p14idx "hel*" WITHSCORES]
   set count [lindex $res 0]
   if {$count < 1} {error "expected results"}
-  set fields [lindex $res 2]
-  set score_idx [lsearch $fields "__search_score"]
-  if {$score_idx < 0} {error "no __search_score in fields"}
-  set score_val [lindex $fields [expr {$score_idx + 1}]]
+  set score_val [lindex $res 2]
   if {$score_val <= 0} {error "score should be positive, got $score_val"}
 }
 
 # --- Fuzzy in parenthesized field expr ---
 
-test "Fuzzy in parenthesized field: @title:(%hello% cup)" {
-  set res [r FT.SEARCH p14idx "@title:(%hello% cup)"]
+test "Fuzzy in parenthesized field: @title:(%hello% | cup)" {
+  set res [r FT.SEARCH p14idx "@title:(%hello% | cup)"]
   set count [lindex $res 0]
   expr {$count >= 2}
 } {1}
@@ -2570,9 +2562,8 @@ test_assert "Phrase with WITHSCORES returns scores" {
   set res [r FT.SEARCH p15idx "\"hello world\"" WITHSCORES]
   set count [lindex $res 0]
   if {$count < 1} {error "expected results"}
-  set fields [lindex $res 2]
-  set score_idx [lsearch $fields "__search_score"]
-  if {$score_idx < 0} {error "no __search_score in fields"}
+  set score_val [lindex $res 2]
+  if {$score_val <= 0} {error "expected positive score, got $score_val"}
 }
 
 # --- Error cases ---
@@ -2869,7 +2860,7 @@ if {$redis_major >= 7} {
     set info_via_alias [r FT.INFO p27alias]
     if {[llength $info_via_alias] < 2} { error "Alias not persisted: $info_via_alias" }
     set cfg [r FT.CONFIG GET TIMEOUT]
-    if {[lindex $cfg 1] ne "1234"} { error "Config not persisted: $cfg" }
+    if {[lindex [lindex $cfg 0] 1] ne "1234"} { error "Config not persisted: $cfg" }
 
     r FT.ALIASDEL p27alias
     r FT.DROPINDEX p27aux
@@ -3272,12 +3263,12 @@ test_assert "SCORER, field WEIGHT, and EXPLAINSCORE work together" {
   r FT.CREATE p34sc SCHEMA title TEXT WEIGHT 5.0 body TEXT WEIGHT 1.0
   r FT.ADD p34sc d1 FIELDS title "redis" body "other"
   r FT.ADD p34sc d2 FIELDS title "other" body "redis"
-  # Higher title WEIGHT ranks d1 before d2
+  # Higher title WEIGHT ranks d1 before d2; EXPLAINSCORE returns [score, [explanation]] at index 2
   set res [r FT.SEARCH p34sc "redis" WITHSCORES EXPLAINSCORE SCORER DISMAX]
   if {[lindex $res 1] ne "d1"} { error "Expected weighted title match d1 first, got $res" }
-  set flds [lindex $res 2]
-  if {[lsearch $flds "__score_explanation"] < 0} {
-    error "Expected __score_explanation in fields, got $flds"
+  set score_block [lindex $res 2]
+  if {[llength $score_block] != 2 || [string first "DISMAX" [lindex $score_block 1]] < 0} {
+    error "Expected [score, [DISMAX...]] in score block, got $score_block"
   }
   r FT.DROPINDEX p34sc
 }
@@ -3617,9 +3608,9 @@ test_assert "FT.HYBRID RRF boosts doc matching both text and vector" {
   set cnt [r FT.HYBRID p42hyb SEARCH "redis" VSIM @vec {$qv} KNN 3 PARAMS 2 qv $v_close LIMIT 0 0]
   if {[llength $cnt] != 1 || [lindex $cnt 0] != 3} { error "Expected {3} for LIMIT 0 0, got $cnt" }
 
-  # LIMIT 1 1 pagination
+  # LIMIT 1 1 pagination (total=3, returned=1 doc)
   set page [r FT.HYBRID p42hyb SEARCH "redis" VSIM @vec {$qv} KNN 3 PARAMS 2 qv $v_close LIMIT 1 1 NOCONTENT]
-  if {[lindex $page 0] != 1} { error "Expected 1 doc on page, got $page" }
+  if {[lindex $page 0] != 3 || [llength $page] != 2} { error "Expected total 3 with 1 doc on page, got $page" }
 }
 
 test_assert "FT.HYBRID LINEAR alpha switches ranking between text and vector" {
@@ -3638,9 +3629,9 @@ test_assert "FT.HYBRID supports RRF weights, VSIM FILTER, RETURN AS, WITHPAYLOAD
   set v_close [binary format f* {1.0 0.0}]
   r FT.ALIASADD p42alias p42hyb
 
-  # VSIM FILTER restricts vector branch to tag:db (only d1), while SEARCH matches d1 & d2
+  # VSIM FILTER restricts vector branch to tag:db (only d1), while SEARCH matches d1 & d2 (total=2, LIMIT 0 1 returns 1 doc)
   set rf [r FT.HYBRID p42alias SEARCH "redis" VSIM @vec {$qv} KNN 3 FILTER "@tag:{db}" COMBINE RRF CONSTANT 10 TEXT_WEIGHT 1.0 VECTOR_WEIGHT 2.0 PARAMS 2 qv $v_close RETURN 3 title AS t WITHSCORES EXPLAINSCORE WITHPAYLOADS LIMIT 0 1]
-  if {[lindex $rf 0] != 1} { error "Expected 1 doc, got $rf" }
+  if {[lindex $rf 0] != 2 || [llength $rf] != 4} { error "Expected total 2 with 1 returned doc, got $rf" }
   if {[lindex $rf 1] ne "d1"} { error "Expected d1 #1 with filtered VSIM, got $rf" }
   if {[lindex $rf 2] ne "p1"} { error "Expected payload p1, got $rf" }
   set fields [lindex $rf 3]
@@ -3773,9 +3764,9 @@ test_assert "FT.AGGREGATE multi-key SORTBY and MAX" {
 
   # Sort by cat ASC, then price DESC, MAX 3 -> a30, a10, b20
   set res [r FT.AGGREGATE p44agg "*" LOAD * SORTBY 4 @cat ASC @price DESC MAX 3]
-  if {[llength $res] != 3} { error "Expected 3 rows with MAX 3, got [llength $res]: $res" }
+  if {[lindex $res 0] != 3 || [llength $res] != 4} { error "Expected 3 rows with MAX 3, got $res" }
   set names {}
-  foreach row $res {
+  foreach row [lrange $res 1 end] {
     array unset kv
     array set kv $row
     lappend names $kv(name)
@@ -3796,10 +3787,10 @@ test_assert "FT.AGGREGATE Phase 44 APPLY/FILTER string, time, geo, exists functi
     APPLY "geodistance(@loc, -122.4194, 37.7749)" AS dist \
     APPLY "exists(@opt)" AS has_opt \
     FILTER "startswith(@clean, '/api') && @has_opt == 1"]
-  if {[llength $res] != 1} { error "Expected 1 matching row, got $res" }
-  array set kv [lindex $res 0]
+  if {[lindex $res 0] != 1 || [llength $res] != 2} { error "Expected 1 matching row, got $res" }
+  array set kv [lindex $res 1]
   if {$kv(clean) ne "/api/v1/users" || $kv(yr) ne "2026" || $kv(dt) ne "2026-06-15"} {
-    error "Unexpected APPLY values: [lindex $res 0]"
+    error "Unexpected APPLY values: [lindex $res 1]"
   }
   r FT.DROPINDEX p44fn
 }
@@ -3814,10 +3805,10 @@ test_assert "FT.AGGREGATE supports KNN with PARAMS and GROUPBY" {
   r FT.ADD p44knn k3 FIELDS cat "db" v $v3
 
   set res [r FT.AGGREGATE p44knn {*=>[KNN 2 @v $q AS vdist]} PARAMS 2 q $v1 GROUPBY 1 @cat REDUCE COUNT 0 AS cnt]
-  if {[llength $res] != 1} { error "Expected 1 group for top-2 KNN, got $res" }
-  array set kv [lindex $res 0]
+  if {[lindex $res 0] != 1 || [llength $res] != 2} { error "Expected 1 group for top-2 KNN, got $res" }
+  array set kv [lindex $res 1]
   if {$kv(cat) ne "ai" || $kv(cnt) ne "2"} {
-    error "Expected cat=ai cnt=2, got [lindex $res 0]"
+    error "Expected cat=ai cnt=2, got [lindex $res 1]"
   }
   r FT.DROPINDEX p44knn
 }
@@ -3912,13 +3903,13 @@ test_assert "FT.CONFIG MAXSEARCHRESULTS and ON_TIMEOUT governance" {
     r FT.ADD p46gov "d$i" FIELDS title "common"
   }
 
-  # Cap results to 2
+  # Cap returned results to 2 (total hits still reports 5)
   r FT.CONFIG SET MAXSEARCHRESULTS 2
   set res [r FT.SEARCH p46gov "common" NOCONTENT]
-  if {[lindex $res 0] != 2} {
+  if {[lindex $res 0] != 5 || [llength $res] != 3} {
     r FT.CONFIG SET MAXSEARCHRESULTS 1000000
     r FT.DROPINDEX p46gov
-    error "Expected MAXSEARCHRESULTS=2 to cap results, got $res"
+    error "Expected MAXSEARCHRESULTS=2 to cap returned docs to 2 (total=5), got $res"
   }
   # LIMIT 0 0 still returns full match count
   set cnt [r FT.SEARCH p46gov "common" LIMIT 0 0]
@@ -3932,7 +3923,7 @@ test_assert "FT.CONFIG MAXSEARCHRESULTS and ON_TIMEOUT governance" {
   # ON_TIMEOUT validation
   r FT.CONFIG SET ON_TIMEOUT RETURN
   set ot [r FT.CONFIG GET ON_TIMEOUT]
-  if {[lindex $ot 1] ne "RETURN"} { error "Expected ON_TIMEOUT=RETURN, got $ot" }
+  if {[lindex [lindex $ot 0] 1] ne "RETURN"} { error "Expected ON_TIMEOUT=RETURN, got $ot" }
   set bad_ot 0
   if {[catch {r FT.CONFIG SET ON_TIMEOUT INVALID}]} { set bad_ot 1 }
   if {!$bad_ot} { error "Expected invalid ON_TIMEOUT to fail" }
@@ -3962,7 +3953,7 @@ test_assert "FT.SEARCH async KNN offload via RedisModule_BlockClient" {
   # Enable async offload for indices >= 1 doc
   r FT.CONFIG SET ASYNC_MIN_DOCS 1
   set cfg [r FT.CONFIG GET ASYNC_MIN_DOCS]
-  if {[lindex $cfg 1] ne "1"} { error "Expected ASYNC_MIN_DOCS=1, got $cfg" }
+  if {[lindex [lindex $cfg 0] 1] ne "1"} { error "Expected ASYNC_MIN_DOCS=1, got $cfg" }
 
   # Unfiltered async KNN with WITHPAYLOADS & RETURN AS
   set r1 [r FT.SEARCH p50async {*=>[KNN 2 @v $q AS dist]} PARAMS 2 q $v1 WITHPAYLOADS RETURN 3 title AS t]
@@ -4059,12 +4050,12 @@ test_assert "FT.AGGREGATE async offload (GROUPBY, APPLY, SORTBY MAX, KNN)" {
 
   # Async GROUPBY + REDUCE + APPLY + SORTBY MAX
   set a1 [r FT.AGGREGATE p53agg "*" GROUPBY 1 @dept REDUCE SUM 1 @salary AS total APPLY "@total * 2" AS doubled SORTBY 2 @doubled DESC MAX 1]
-  if {[llength $a1] != 1} {
+  if {[lindex $a1 0] != 1 || [llength $a1] != 2} {
     r FT.CONFIG SET ASYNC_MIN_DOCS 0
     r FT.DROPINDEX p53agg
     error "Async FT.AGGREGATE GROUPBY+SORTBY MAX expected 1 row, got $a1"
   }
-  set row0 [lindex $a1 0]
+  set row0 [lindex $a1 1]
   if {[string first "eng" $row0] < 0 || [string first "600" $row0] < 0} {
     r FT.CONFIG SET ASYNC_MIN_DOCS 0
     r FT.DROPINDEX p53agg
@@ -4073,7 +4064,7 @@ test_assert "FT.AGGREGATE async offload (GROUPBY, APPLY, SORTBY MAX, KNN)" {
 
   # Async KNN + AGGREGATE
   set a2 [r FT.AGGREGATE p53agg {*=>[KNN 2 @v $q AS dist]} PARAMS 2 q $v1 SORTBY 2 @dist ASC]
-  if {[llength $a2] != 2} {
+  if {[lindex $a2 0] != 2 || [llength $a2] != 3} {
     r FT.CONFIG SET ASYNC_MIN_DOCS 0
     r FT.DROPINDEX p53agg
     error "Async FT.AGGREGATE KNN expected 2 rows, got $a2"
@@ -4161,14 +4152,14 @@ test_assert "FT.SEARCH async non-KNN (BM25 WITHSCORES, SORTBY, HIGHLIGHT, SUMMAR
 
   r FT.CONFIG SET ASYNC_MIN_DOCS 1
 
-  # Async BM25 WITHSCORES + HIGHLIGHT + WITHPAYLOADS
+  # Async BM25 WITHSCORES + HIGHLIGHT + WITHPAYLOADS: [total, doc_id, score, payload, fields, ...]
   set r1 [r FT.SEARCH p57idx "redis search" WITHSCORES WITHPAYLOADS HIGHLIGHT FIELDS 1 title TAGS <b> </b>]
   if {[lindex $r1 0] != 2} {
     r FT.CONFIG SET ASYNC_MIN_DOCS 0
     r FT.DROPINDEX p57idx
     error "Async non-KNN WITHSCORES expected 2 docs, got $r1"
   }
-  if {[string first "<b>redis</b>" $r1] < 0 || [string first "__search_score" $r1] < 0} {
+  if {[string first "<b>redis</b>" $r1] < 0 || [lindex $r1 2] <= 0} {
     r FT.CONFIG SET ASYNC_MIN_DOCS 0
     r FT.DROPINDEX p57idx
     error "Async non-KNN missing highlight or score: $r1"
@@ -4241,8 +4232,9 @@ test_assert "Phase 60: WAND Top-K fast-path matches full BM25 ordering" {
   r FT.ADD p60wand w4 FIELDS body "gamma"
 
   set top2 [r FT.SEARCH p60wand "alpha | beta | gamma" WITHSCORES VERBATIM LIMIT 0 2 NOCONTENT]
-  if {[lindex $top2 0] != 2 || [lindex $top2 1] ne "w3"} {
-    error "Expected w3 ranked first by WAND Top-2, got $top2"
+  # [4, w3, score1, w2, score2]
+  if {[lindex $top2 0] != 4 || [llength $top2] != 5 || [lindex $top2 1] ne "w3"} {
+    error "Expected total 4 with w3 ranked first by WAND Top-2, got $top2"
   }
   r FT.DROPINDEX p60wand
 }
@@ -4575,19 +4567,19 @@ test_assert "Phase 66: Standalone FT._DEBUG CLUSTER reports standalone with no R
   }
   # Verify CLUSTER_* FT.CONFIG parameters
   set c_en [r FT.CONFIG GET CLUSTER_ENABLED]
-  if {[lindex $c_en 1] ne "1"} { error "Expected CLUSTER_ENABLED=1, got $c_en" }
+  if {[lindex [lindex $c_en 0] 1] ne "1"} { error "Expected CLUSTER_ENABLED=1, got $c_en" }
   set c_off [r FT.CONFIG GET CLUSTER_RPC_PORT_OFFSET]
-  if {[lindex $c_off 1] ne "20000"} { error "Expected CLUSTER_RPC_PORT_OFFSET=20000, got $c_off" }
+  if {[lindex [lindex $c_off 0] 1] ne "20000"} { error "Expected CLUSTER_RPC_PORT_OFFSET=20000, got $c_off" }
   set c_to [r FT.CONFIG GET CLUSTER_QUERY_TIMEOUT_MS]
-  if {[lindex $c_to 1] ne "5000"} { error "Expected CLUSTER_QUERY_TIMEOUT_MS=5000, got $c_to" }
+  if {[lindex [lindex $c_to 0] 1] ne "5000"} { error "Expected CLUSTER_QUERY_TIMEOUT_MS=5000, got $c_to" }
   set c_lim [r FT.CONFIG GET CLUSTER_MAX_SCATTER_LIMIT]
-  if {[lindex $c_lim 1] ne "10000"} { error "Expected CLUSTER_MAX_SCATTER_LIMIT=10000, got $c_lim" }
+  if {[lindex [lindex $c_lim 0] 1] ne "10000"} { error "Expected CLUSTER_MAX_SCATTER_LIMIT=10000, got $c_lim" }
   set c_dfs [r FT.CONFIG GET CLUSTER_BM25_DFS]
-  if {[lindex $c_dfs 1] ne "0"} { error "Expected CLUSTER_BM25_DFS=0, got $c_dfs" }
+  if {[lindex [lindex $c_dfs 0] 1] ne "0"} { error "Expected CLUSTER_BM25_DFS=0, got $c_dfs" }
   set c_grp [r FT.CONFIG GET CLUSTER_AGG_MAX_GROUPS]
-  if {[lindex $c_grp 1] ne "100000"} { error "Expected CLUSTER_AGG_MAX_GROUPS=100000, got $c_grp" }
+  if {[lindex [lindex $c_grp 0] 1] ne "100000"} { error "Expected CLUSTER_AGG_MAX_GROUPS=100000, got $c_grp" }
   r FT.CONFIG SET CLUSTER_BM25_DFS 1
-  if {[lindex [r FT.CONFIG GET CLUSTER_BM25_DFS] 1] ne "1"} { error "Failed to set CLUSTER_BM25_DFS" }
+  if {[lindex [lindex [r FT.CONFIG GET CLUSTER_BM25_DFS] 0] 1] ne "1"} { error "Failed to set CLUSTER_BM25_DFS" }
   r FT.CONFIG SET CLUSTER_BM25_DFS 0
 }
 
@@ -4645,7 +4637,7 @@ test_assert "Logically expired keys (active expire disabled) filtered in FT.SEAR
 
     # FT.AGGREGATE must only aggregate live docs
     set res_agg [r FT.AGGREGATE exp_idx "*" GROUPBY 1 @tag REDUCE COUNT 0 AS cnt]
-    set row0 [lindex $res_agg 0]
+    set row0 [lindex $res_agg 1]
     set cnt_idx [lsearch -exact $row0 "cnt"]
     set cnt_val [lindex $row0 [expr {$cnt_idx + 1}]]
     if {$cnt_val != 2} {
@@ -4720,7 +4712,7 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
     }
 
     set rep_agg [redis_command $rep_fd FT.AGGREGATE rexp_idx "*" GROUPBY 1 @tag REDUCE COUNT 0 AS cnt]
-    set rrow0 [lindex $rep_agg 0]
+    set rrow0 [lindex $rep_agg 1]
     set cidx [lsearch -exact $rrow0 "cnt"]
     if {[lindex $rrow0 [expr {$cidx + 1}]] != 1} {
       error "Replica returned logically expired doc in FT.AGGREGATE: $rep_agg"
@@ -4815,6 +4807,304 @@ if {[file exists $json_so_vec]} {
     catch {close $jfd}
     file delete -force /tmp/search_json_vec.log
     if {$err_caught} { error $err_msg }
+  }
+}
+
+# ============================================================
+# P0 RediSearch Compatibility Fixes
+# ============================================================
+
+puts "\n=== P0 RediSearch Compatibility Fixes ==="
+
+test_assert "P0: LIMIT reports total hits across sync/async/KNN/WITHSCORES" {
+  r FT.CREATE p0lim SCHEMA title TEXT price NUMERIC v VECTOR FLAT DIM 2 DISTANCE_METRIC L2
+  set v1 [binary format f* {1.0 0.0}]
+  set v2 [binary format f* {0.9 0.1}]
+  set v3 [binary format f* {0.8 0.2}]
+  set v4 [binary format f* {0.0 1.0}]
+  r FT.ADD p0lim d1 FIELDS title "quick fox" price 10 v $v1
+  r FT.ADD p0lim d2 FIELDS title "quick dog" price 20 v $v2
+  r FT.ADD p0lim d3 FIELDS title "quick cat" price 30 v $v3
+  r FT.ADD p0lim d4 FIELDS title "slow bear" price 40 v $v4
+
+  # Sync + Async non-KNN LIMIT
+  foreach amd {1000000 0} {
+    r FT.CONFIG SET ASYNC_MIN_DOCS $amd
+    set r1 [r FT.SEARCH p0lim "quick" NOCONTENT LIMIT 0 2]
+    if {[lindex $r1 0] != 3 || [llength $r1] != 3} {
+      r FT.CONFIG SET ASYNC_MIN_DOCS 0
+      r FT.DROPINDEX p0lim
+      error "Expected total=3 len=3 (amd=$amd), got $r1"
+    }
+    set r2 [r FT.SEARCH p0lim "quick" NOCONTENT LIMIT 1 1]
+    if {[lindex $r2 0] != 3 || [llength $r2] != 2} {
+      r FT.CONFIG SET ASYNC_MIN_DOCS 0
+      r FT.DROPINDEX p0lim
+      error "Expected total=3 len=2 for LIMIT 1 1 (amd=$amd), got $r2"
+    }
+    set r3 [r FT.SEARCH p0lim "quick" WITHSCORES NOCONTENT LIMIT 0 1]
+    if {[lindex $r3 0] != 3 || [llength $r3] != 3} {
+      r FT.CONFIG SET ASYNC_MIN_DOCS 0
+      r FT.DROPINDEX p0lim
+      error "Expected total=3 len=3 for WITHSCORES LIMIT 0 1 (amd=$amd), got $r3"
+    }
+    set rk [r FT.SEARCH p0lim {*=>[KNN 3 @v $q]} PARAMS 2 q $v1 NOCONTENT LIMIT 0 1]
+    if {[lindex $rk 0] != 3 || [llength $rk] != 2} {
+      r FT.CONFIG SET ASYNC_MIN_DOCS 0
+      r FT.DROPINDEX p0lim
+      error "Expected total=3 len=2 for KNN LIMIT 0 1 (amd=$amd), got $rk"
+    }
+  }
+  r FT.CONFIG SET ASYNC_MIN_DOCS 0
+  r FT.DROPINDEX p0lim
+}
+
+test_assert "P0: Field-scoped boolean groups @field:(a b), @field:(a -b), @field:(a | b)" {
+  r FT.CREATE p0grp SCHEMA title TEXT body TEXT
+  r FT.ADD p0grp g1 FIELDS title "quick brown fox" body "alpha"
+  r FT.ADD p0grp g2 FIELDS title "quick red fox" body "brown"
+  r FT.ADD p0grp g3 FIELDS title "slow brown bear" body "quick"
+  r FT.ADD p0grp g4 FIELDS title "quick blue bird" body "red"
+
+  # AND inside field scope: only g1 has both quick and brown in title
+  set r1 [r FT.SEARCH p0grp {@title:(quick brown)} NOCONTENT]
+  if {[lindex $r1 0] != 1 || [lindex $r1 1] ne "g1"} {
+    r FT.DROPINDEX p0grp
+    error "Expected only g1 for @title:(quick brown), got $r1"
+  }
+  # NOT inside field scope: quick in title AND NOT red in title -> g1 and g4 (g4 has red only in body!)
+  set r2 [r FT.SEARCH p0grp {@title:(quick -red)} NOCONTENT]
+  if {[lindex $r2 0] != 2} {
+    r FT.DROPINDEX p0grp
+    error "Expected 2 (g1, g4) for @title:(quick -red), got $r2"
+  }
+  # OR inside field scope: brown or blue in title -> g1, g3, g4
+  set r3 [r FT.SEARCH p0grp {@title:(brown | blue)} NOCONTENT]
+  if {[lindex $r3 0] != 3} {
+    r FT.DROPINDEX p0grp
+    error "Expected 3 for @title:(brown | blue), got $r3"
+  }
+  r FT.DROPINDEX p0grp
+}
+
+test_assert "P0: PARAMS general substitution for TEXT, NUMERIC, TAG, and bare terms" {
+  r FT.CREATE p0par SCHEMA t TEXT n NUMERIC g TAG
+  r FT.ADD p0par p1 FIELDS t "hello world" n 10 g "news"
+  r FT.ADD p0par p2 FIELDS t "quick fox" n 50 g "tech"
+  r FT.ADD p0par p3 FIELDS t "quick world" n 100 g "tech"
+
+  set r1 [r FT.SEARCH p0par {@t:$w} PARAMS 2 w "quick" NOCONTENT]
+  if {[lindex $r1 0] != 2} { r FT.DROPINDEX p0par; error "PARAMS TEXT failed: $r1" }
+
+  set r2 [r FT.SEARCH p0par {@n:[$lo $hi]} PARAMS 4 lo 20 hi 80 NOCONTENT]
+  if {[lindex $r2 0] != 1 || [lindex $r2 1] ne "p2"} { r FT.DROPINDEX p0par; error "PARAMS NUMERIC failed: $r2" }
+
+  set r3 [r FT.SEARCH p0par {@n:[($lo ($hi]} PARAMS 4 lo 10 hi 100 NOCONTENT]
+  if {[lindex $r3 0] != 1 || [lindex $r3 1] ne "p2"} { r FT.DROPINDEX p0par; error "PARAMS excl NUMERIC failed: $r3" }
+
+  set r4 [r FT.SEARCH p0par {@g:{$tag}} PARAMS 2 tag "news" NOCONTENT]
+  if {[lindex $r4 0] != 1 || [lindex $r4 1] ne "p1"} { r FT.DROPINDEX p0par; error "PARAMS TAG failed: $r4" }
+
+  set r5 [r FT.SEARCH p0par {$w} PARAMS 2 w "world" NOCONTENT]
+  if {[lindex $r5 0] != 2} { r FT.DROPINDEX p0par; error "PARAMS bare term failed: $r5" }
+
+  r FT.DROPINDEX p0par
+}
+
+test_assert "P0: Unquoted SLOP and INORDER on multi-term AND queries" {
+  r FT.CREATE p0slop SCHEMA body TEXT
+  r FT.ADD p0slop s1 FIELDS body "alpha beta"
+  r FT.ADD p0slop s2 FIELDS body "alpha x beta"
+  r FT.ADD p0slop s3 FIELDS body "alpha x y z beta"
+  r FT.ADD p0slop s4 FIELDS body "beta alpha"
+
+  # SLOP 0 (adjacent in order) -> s1
+  set r0 [r FT.SEARCH p0slop "alpha beta" SLOP 0 NOCONTENT]
+  if {[lindex $r0 0] != 1 || [lindex $r0 1] ne "s1"} { r FT.DROPINDEX p0slop; error "SLOP 0 failed: $r0" }
+
+  # SLOP 1 INORDER -> s1, s2 (excludes s3 gap=3 and s4 reversed)
+  set r1 [r FT.SEARCH p0slop "alpha beta" SLOP 1 INORDER NOCONTENT]
+  if {[lindex $r1 0] != 2} { r FT.DROPINDEX p0slop; error "SLOP 1 INORDER failed: $r1" }
+
+  # INORDER alone -> s1, s2, s3 (excludes s4 reversed)
+  set r2 [r FT.SEARCH p0slop "alpha beta" INORDER NOCONTENT]
+  if {[lindex $r2 0] != 3} { r FT.DROPINDEX p0slop; error "INORDER alone failed: $r2" }
+
+  r FT.DROPINDEX p0slop
+}
+
+test_assert "P0: FT.SPELLCHECK returns candidate terms with scores and FT.SUGGET FUZZY matches prefixes" {
+  r FT.CREATE p0sp SCHEMA body TEXT
+  r FT.ADD p0sp d1 FIELDS body "quick brown fox"
+  r FT.ADD p0sp d2 FIELDS body "quick silver"
+
+  set sp [r FT.SPELLCHECK p0sp "quik"]
+  # Expected: {TERM quik {{score quick}}}
+  if {[llength $sp] != 1} { r FT.DROPINDEX p0sp; error "SPELLCHECK expected 1 term entry, got $sp" }
+  set entry [lindex $sp 0]
+  if {[lindex $entry 0] ne "TERM" || [lindex $entry 1] ne "quik"} {
+    r FT.DROPINDEX p0sp
+    error "SPELLCHECK malformed header: $entry"
+  }
+  set sugs [lindex $entry 2]
+  if {[llength $sugs] < 1 || [lindex [lindex $sugs 0] 1] ne "quick"} {
+    r FT.DROPINDEX p0sp
+    error "SPELLCHECK expected candidate term 'quick' (not doc_id), got $sugs"
+  }
+  r FT.DROPINDEX p0sp
+
+  # FT.SUGGET FUZZY prefix match on longer string
+  r FT.SUGADD p0sug "hello world" 1.0
+  r FT.SUGADD p0sug "goodbye world" 1.0
+  set sg [r FT.SUGGET p0sug "helo" FUZZY]
+  if {[llength $sg] != 1 || [lindex $sg 0] ne "hello world"} {
+    r FT.SUGDEL p0sug "hello world"
+    r FT.SUGDEL p0sug "goodbye world"
+    error "FT.SUGGET FUZZY failed: expected {hello world}, got $sg"
+  }
+  r FT.SUGDEL p0sug "hello world"
+  r FT.SUGDEL p0sug "goodbye world"
+}
+
+if {[file exists $json_so_p61]} {
+  test_assert "P0: ON JSON TAG treats string 'a,b' as atomic value without splitting on comma" {
+    set jport [find_free_port]
+    catch {
+      exec redis-server \
+        --port $jport \
+        --daemonize yes \
+        --loglevel warning \
+        --logfile /tmp/search_json_p0tag.log \
+        --dbfilename "" \
+        --save "" \
+        --loadmodule $json_so_p61 \
+        --loadmodule $module_path
+    }
+    for {set i 0} {$i < 50} {incr i} {
+      if {![catch {socket localhost $jport} fd]} {
+        close $fd
+        break
+      }
+      after 100
+    }
+    set jfd [redis_connect localhost $jport]
+    set err_caught [catch {
+      redis_command $jfd FT.CREATE jtag ON JSON PREFIX 1 jt: SCHEMA {$.tag} AS tag TAG
+      redis_command $jfd JSON.SET jt:1 \$ {{"tag":"a"}}
+      redis_command $jfd JSON.SET jt:2 \$ {{"tag":"a,b"}}
+
+      set r_a [redis_command $jfd FT.SEARCH jtag {@tag:{a}} NOCONTENT]
+      if {[lindex $r_a 0] != 1 || [lindex $r_a 1] ne "jt:1"} {
+        error "Expected only jt:1 for @tag:{a} on JSON, got $r_a"
+      }
+      set r_ab [redis_command $jfd FT.SEARCH jtag {@tag:{a,b}} NOCONTENT]
+      if {[lindex $r_ab 0] != 1 || [lindex $r_ab 1] ne "jt:2"} {
+        error "Expected only jt:2 for @tag:{a,b} on JSON, got $r_ab"
+      }
+    } err_msg]
+    catch {redis_command $jfd SHUTDOWN NOSAVE}
+    catch {close $jfd}
+    file delete -force /tmp/search_json_p0tag.log
+    if {$err_caught} { error $err_msg }
+  }
+}
+
+# ============================================================
+# P1 RediSearch Wire-Protocol Alignment
+# ============================================================
+
+puts "\n=== P1 RediSearch Wire-Protocol Alignment ==="
+
+test_assert "P1: FT.AGGREGATE TOLIST returns RESP array and clean integer formatting" {
+  r FT.CREATE p1agg SCHEMA grp TAG val NUMERIC
+  r FT.ADD p1agg a1 1.0 FIELDS grp "g1" val 10
+  r FT.ADD p1agg a2 1.0 FIELDS grp "g1" val 27
+
+  set res [r FT.AGGREGATE p1agg "*" GROUPBY 1 @grp REDUCE SUM 1 @val AS s REDUCE TOLIST 1 @val AS lst]
+  if {[lindex $res 0] != 1 || [llength $res] != 2} {
+    r FT.DROPINDEX p1agg
+    error "Expected [1, row], got $res"
+  }
+  array set kv [lindex $res 1]
+  if {$kv(s) ne "37"} {
+    r FT.DROPINDEX p1agg
+    error "Expected integer formatted '37' (not 37.000000), got '$kv(s)'"
+  }
+  if {[llength $kv(lst)] != 2} {
+    r FT.DROPINDEX p1agg
+    error "Expected TOLIST to return 2-element RESP array, got '$kv(lst)'"
+  }
+  r FT.DROPINDEX p1agg
+}
+
+test_assert {P1: FT.CONFIG GET * returns nested [[k, v], ...] pairs} {
+  set all [r FT.CONFIG GET *]
+  if {[llength $all] < 10} { error "Expected >= 10 config pairs, got [llength $all]" }
+  set first [lindex $all 0]
+  if {[llength $first] != 2} { error "Expected nested k-v pair, got $first" }
+}
+
+test_assert {P1: FT.SYNDUMP returns [term, [group_ids], ...] format} {
+  r FT.CREATE p1syn SCHEMA title TEXT
+  r FT.SYNUPDATE p1syn grp1 "car" "auto"
+  r FT.SYNUPDATE p1syn grp2 "auto" "vehicle"
+  set dump [r FT.SYNDUMP p1syn]
+  array set dm $dump
+  if {![info exists dm(auto)] || $dm(auto) ne {grp1 grp2}} {
+    r FT.DROPINDEX p1syn
+    error "Expected auto -> {grp1 grp2}, got $dump"
+  }
+  if {![info exists dm(car)] || $dm(car) ne {grp1}} {
+    r FT.DROPINDEX p1syn
+    error "Expected car -> {grp1}, got $dump"
+  }
+  r FT.DROPINDEX p1syn
+}
+
+test_assert "P1: FT.INFO exposes index_options, attributes, total_index_memory_sz_mb" {
+  r FT.CREATE p1info NOOFFSETS SCHEMA title TEXT WEIGHT 2.5 tag TAG SEPARATOR "|"
+  set info [r FT.INFO p1info]
+  array set kv $info
+  if {![info exists kv(total_index_memory_sz_mb)]} {
+    r FT.DROPINDEX p1info
+    error "Missing total_index_memory_sz_mb in FT.INFO"
+  }
+  if {![info exists kv(index_options)] || [lsearch -exact $kv(index_options) "NOOFFSETS"] < 0} {
+    r FT.DROPINDEX p1info
+    error "Expected NOOFFSETS in index_options, got $kv(index_options)"
+  }
+  if {![info exists kv(attributes)] || [llength $kv(attributes)] != 2} {
+    r FT.DROPINDEX p1info
+    error "Expected 2 attributes in FT.INFO, got $kv(attributes)"
+  }
+  r FT.DROPINDEX p1info
+}
+
+test_assert "P2: Index allocations are tracked in Redis used_memory and freed on FT.DROPINDEX" {
+  proc get_used_mem {} {
+    set info [r INFO memory]
+    foreach line [split $info "\r\n"] {
+      if {[string match "used_memory:*" $line]} {
+        return [lindex [split $line ":"] 1]
+      }
+    }
+    return 0
+  }
+  set mem0 [get_used_mem]
+  r FT.CREATE p2mem SCHEMA title TEXT price NUMERIC tag TAG
+  for {set i 0} {$i < 500} {incr i} {
+    r FT.ADD p2mem "m$i" FIELDS title "alpha beta gamma delta epsilon word$i" price $i tag "cat[expr {$i % 10}]"
+  }
+  set mem1 [get_used_mem]
+  set delta [expr {$mem1 - $mem0}]
+  if {$delta < 50000} {
+    r FT.DROPINDEX p2mem
+    error "Expected index memory to register in Redis used_memory (>50KB), got delta=$delta bytes"
+  }
+  r FT.DROPINDEX p2mem
+  set mem2 [get_used_mem]
+  if {$mem2 >= $mem1} {
+    error "Expected used_memory to drop after FT.DROPINDEX (before=$mem1, after=$mem2)"
   }
 }
 

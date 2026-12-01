@@ -1,5 +1,7 @@
 #pragma once
 
+#include "search_alloc.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -15,7 +17,7 @@ struct Document {
 };
 
 class DocumentStore {
-  std::unordered_map<std::string, Document> docs_;
+  gemini_search::RmUnorderedMap<std::string, Document> docs_;
   size_t expiring_count_ = 0;
 
  public:

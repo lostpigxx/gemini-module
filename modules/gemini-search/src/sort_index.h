@@ -1,14 +1,22 @@
 #pragma once
 
+#include "search_alloc.h"
+
 #include <cstddef>
 #include <string>
 #include <unordered_map>
 
 class SortableColumn {
-  std::unordered_map<std::string, double> num_values_;
-  std::unordered_map<std::string, std::string> str_values_;
+  gemini_search::RmUnorderedMap<std::string, double> num_values_;
+  gemini_search::RmUnorderedMap<std::string, std::string> str_values_;
 
  public:
+  const gemini_search::RmUnorderedMap<std::string, double>& NumericMap() const {
+    return num_values_;
+  }
+  const gemini_search::RmUnorderedMap<std::string, std::string>& StringMap() const {
+    return str_values_;
+  }
   void SetNumeric(const std::string& doc_id, double value) {
     num_values_[doc_id] = value;
   }

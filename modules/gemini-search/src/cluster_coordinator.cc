@@ -736,12 +736,14 @@ int ClusterSearchReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
   }
 
   const auto& plan = sctx.plan;
-  long total = static_cast<long>(sctx.final_rows.size());
+  long returned = static_cast<long>(sctx.final_rows.size());
+  long long total_hits = static_cast<long long>(
+      std::max<uint64_t>(sctx.global_total, sctx.final_rows.size()));
 
   if (plan.is_knn) {
     long mult = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-    RedisModule_ReplyWithArray(ctx, 1 + total * mult);
-    RedisModule_ReplyWithLongLong(ctx, total);
+    RedisModule_ReplyWithArray(ctx, 1 + returned * mult);
+    RedisModule_ReplyWithLongLong(ctx, total_hits);
     const std::string& score_field =
         sctx.score_alias.empty() ? plan.knn_score_alias : sctx.score_alias;
     for (const auto& row : sctx.final_rows) {
@@ -774,12 +776,25 @@ int ClusterSearchReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
   }
 
   bool emit_sortkey = !plan.withscores && plan.withsortkeys && plan.has_sortby;
-  long mult = 1 + (emit_sortkey ? 1 : 0) + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-  RedisModule_ReplyWithArray(ctx, 1 + total * mult);
-  RedisModule_ReplyWithLongLong(ctx, total);
+  long mult = 1 + (plan.withscores ? 1 : 0) + (emit_sortkey ? 1 : 0) +
+              (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
+  RedisModule_ReplyWithArray(ctx, 1 + returned * mult);
+  RedisModule_ReplyWithLongLong(ctx, total_hits);
 
   for (const auto& row : sctx.final_rows) {
     RedisModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
+    if (plan.withscores) {
+      std::string score_str = std::to_string(row.score);
+      if (plan.explainscore) {
+        RedisModule_ReplyWithArray(ctx, 2);
+        RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+        std::string expl = plan.scorer_name + "(score=" + score_str + ")";
+        RedisModule_ReplyWithArray(ctx, 1);
+        RedisModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
+      } else {
+        RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+      }
+    }
     if (emit_sortkey) {
       RedisModule_ReplyWithStringBuffer(ctx, row.sort_str.data(), row.sort_str.size());
     }
@@ -792,16 +807,7 @@ int ClusterSearchReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
     }
     if (!plan.nocontent) {
       if (plan.withscores) {
-        std::string score_str = std::to_string(row.score);
-        long extra = plan.explainscore ? 4 : 2;
-        RedisModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2 + extra);
-        RedisModule_ReplyWithCString(ctx, "__search_score");
-        RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
-        if (plan.explainscore) {
-          std::string expl = plan.scorer_name + "(score=" + score_str + ")";
-          RedisModule_ReplyWithCString(ctx, "__score_explanation");
-          RedisModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
-        }
+        RedisModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2);
       } else {
         bool emit_yield = (!sctx.score_alias.empty() && row.has_yield_dist);
         long extra = emit_yield ? (plan.explainscore ? 4 : 2) : 0;
@@ -1459,10 +1465,12 @@ int ClusterHybridReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
   }
 
   const auto& plan = hctx.plan;
-  long total = static_cast<long>(hctx.final_rows.size());
+  long returned = static_cast<long>(hctx.final_rows.size());
+  long long total_hits = static_cast<long long>(
+      std::max<uint64_t>(hctx.total_fused, hctx.final_rows.size()));
   long mult = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-  RedisModule_ReplyWithArray(ctx, 1 + total * mult);
-  RedisModule_ReplyWithLongLong(ctx, total);
+  RedisModule_ReplyWithArray(ctx, 1 + returned * mult);
+  RedisModule_ReplyWithLongLong(ctx, total_hits);
 
   for (const auto& row : hctx.final_rows) {
     const auto& h = row.hit;
@@ -2001,11 +2009,14 @@ int ClusterSpellCheckReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*ar
 
   RedisModule_ReplyWithArray(ctx, static_cast<long>(sctx.final_results.size()));
   for (const auto& ss : sctx.final_results) {
-    RedisModule_ReplyWithArray(ctx, 2 + static_cast<long>(ss.suggestions.size()));
+    RedisModule_ReplyWithArray(ctx, 3);
     RedisModule_ReplyWithSimpleString(ctx, "TERM");
     RedisModule_ReplyWithStringBuffer(ctx, ss.term.data(), ss.term.size());
+    RedisModule_ReplyWithArray(ctx, static_cast<long>(ss.suggestions.size()));
     for (const auto& [sc, sug] : ss.suggestions) {
-      (void)sc;
+      RedisModule_ReplyWithArray(ctx, 2);
+      auto score_str = std::to_string(sc);
+      RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
       RedisModule_ReplyWithStringBuffer(ctx, sug.data(), sug.size());
     }
   }
@@ -2266,20 +2277,72 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
     rreq.index_name = actx.plan.map_req.index_name;
     rreq.cursor_id = cid;
     auto bresp = ExecuteLocalCursorOp(rreq);
+    auto ReplyAggVal = [&](const std::string& val) {
+      if (!val.empty() && val[0] == '\x1E') {
+        if (val.size() == 1) {
+          RedisModule_ReplyWithArray(ctx, 0);
+          return;
+        }
+        std::vector<std::string_view> elems;
+        size_t start = 1;
+        while (start <= val.size()) {
+          size_t sep = val.find('\x1F', start);
+          if (sep == std::string::npos) {
+            elems.emplace_back(val.data() + start, val.size() - start);
+            break;
+          }
+          elems.emplace_back(val.data() + start, sep - start);
+          start = sep + 1;
+        }
+        RedisModule_ReplyWithArray(ctx, static_cast<long>(elems.size()));
+        for (auto sv : elems) {
+          RedisModule_ReplyWithStringBuffer(ctx, sv.data(), sv.size());
+        }
+        return;
+      }
+      RedisModule_ReplyWithStringBuffer(ctx, val.data(), val.size());
+    };
     RedisModule_ReplyWithArray(ctx, 2);
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(bresp.rows.size()));
+    RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
+    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
     for (const auto& row : bresp.rows) {
       RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
       for (const auto& [k, v] : row) {
         RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-        RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+        ReplyAggVal(v);
       }
     }
     RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.next_cursor_id));
     return REDISMODULE_OK;
   }
 
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(actx.final_rows.size()));
+  auto ReplyAggVal = [&](const std::string& val) {
+    if (!val.empty() && val[0] == '\x1E') {
+      if (val.size() == 1) {
+        RedisModule_ReplyWithArray(ctx, 0);
+        return;
+      }
+      std::vector<std::string_view> elems;
+      size_t start = 1;
+      while (start <= val.size()) {
+        size_t sep = val.find('\x1F', start);
+        if (sep == std::string::npos) {
+          elems.emplace_back(val.data() + start, val.size() - start);
+          break;
+        }
+        elems.emplace_back(val.data() + start, sep - start);
+        start = sep + 1;
+      }
+      RedisModule_ReplyWithArray(ctx, static_cast<long>(elems.size()));
+      for (auto sv : elems) {
+        RedisModule_ReplyWithStringBuffer(ctx, sv.data(), sv.size());
+      }
+      return;
+    }
+    RedisModule_ReplyWithStringBuffer(ctx, val.data(), val.size());
+  };
+  RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(actx.final_rows.size()));
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(actx.final_rows.size()));
   for (const auto& row : actx.final_rows) {
     std::vector<std::string> keys;
     keys.reserve(row.size());
@@ -2288,8 +2351,7 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
     RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
     for (const auto& k : keys) {
       RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-      const std::string& val = row.at(k);
-      RedisModule_ReplyWithStringBuffer(ctx, val.data(), val.size());
+      ReplyAggVal(row.at(k));
     }
   }
   return REDISMODULE_OK;
@@ -2327,12 +2389,35 @@ int ClusterCursorReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
     return RedisModule_ReplyWithSimpleString(ctx, "OK");
   }
   RedisModule_ReplyWithArray(ctx, 2);
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(cctx.resp.rows.size()));
+  RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(cctx.resp.rows.size()));
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(cctx.resp.rows.size()));
   for (const auto& row : cctx.resp.rows) {
     RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
     for (const auto& [k, v] : row) {
       RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-      RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+      if (!v.empty() && v[0] == '\x1E') {
+        if (v.size() == 1) {
+          RedisModule_ReplyWithArray(ctx, 0);
+        } else {
+          std::vector<std::string_view> elems;
+          size_t start = 1;
+          while (start <= v.size()) {
+            size_t sep = v.find('\x1F', start);
+            if (sep == std::string::npos) {
+              elems.emplace_back(v.data() + start, v.size() - start);
+              break;
+            }
+            elems.emplace_back(v.data() + start, sep - start);
+            start = sep + 1;
+          }
+          RedisModule_ReplyWithArray(ctx, static_cast<long>(elems.size()));
+          for (auto sv : elems) {
+            RedisModule_ReplyWithStringBuffer(ctx, sv.data(), sv.size());
+          }
+        }
+      } else {
+        RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+      }
     }
   }
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(cctx.resp.next_cursor_id));

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "search_alloc.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -7,11 +9,11 @@
 #include <vector>
 
 class TagIndex {
-  std::vector<std::string> id_to_str_;
-  std::vector<uint32_t> ref_count_;
-  std::vector<uint32_t> free_ids_;
-  std::unordered_map<std::string, uint32_t> str_to_id_;
-  std::unordered_map<std::string, std::vector<uint32_t>> postings_;
+  gemini_search::RmVector<std::string> id_to_str_;
+  gemini_search::RmVector<uint32_t> ref_count_;
+  gemini_search::RmVector<uint32_t> free_ids_;
+  gemini_search::RmUnorderedMap<std::string, uint32_t> str_to_id_;
+  gemini_search::RmUnorderedMap<std::string, gemini_search::RmVector<uint32_t>> postings_;
 
   uint32_t InternDoc(const std::string& doc_id);
   void ReleaseDocRef(uint32_t did);

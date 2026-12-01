@@ -442,12 +442,22 @@ int FtSynDumpCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     std::shared_lock<std::shared_mutex> idx_lk(entry_ptr->Mutex());
     groups = entry_ptr->synonyms.Dump();
   }
-  long total = 0;
-  for (auto& [gid, terms] : groups) total += 1 + static_cast<long>(terms.size());
-  RedisModule_ReplyWithArray(ctx, total);
-  for (auto& [gid, terms] : groups) {
-    RedisModule_ReplyWithCString(ctx, gid.c_str());
-    for (auto& t : terms) RedisModule_ReplyWithCString(ctx, t.c_str());
+  // Standard RediSearch FT.SYNDUMP format: [term, [group_id, ...], ...]
+  std::map<std::string, std::vector<std::string>> term_groups;
+  for (const auto& [gid, terms] : groups) {
+    for (const auto& t : terms) {
+      term_groups[t].push_back(gid);
+    }
+  }
+  RedisModule_ReplyWithArray(ctx, static_cast<long>(term_groups.size()) * 2);
+  for (auto& [term, gids] : term_groups) {
+    std::sort(gids.begin(), gids.end());
+    gids.erase(std::unique(gids.begin(), gids.end()), gids.end());
+    RedisModule_ReplyWithStringBuffer(ctx, term.data(), term.size());
+    RedisModule_ReplyWithArray(ctx, static_cast<long>(gids.size()));
+    for (const auto& gid : gids) {
+      RedisModule_ReplyWithStringBuffer(ctx, gid.data(), gid.size());
+    }
   }
   return REDISMODULE_OK;
 }
@@ -499,14 +509,15 @@ gemini_search::RpcSpellCheckResponse ExecuteLocalSpellCheck(
     if (!processed_terms.insert(term).second) continue;
 
     std::unordered_map<std::string, double> suggestion_scores;
+    double denom = static_cast<double>(std::max<size_t>(1, entry.doc_store.Size()));
     for (const auto& f : entry.spec.fields) {
       if (f.type != FieldType::kText) continue;
       const auto* tidx = entry.text_indices.Get(f.name);
       if (!tidx) continue;
-      auto stem_results = tidx->StemSearch(term);
-      for (const auto& r : stem_results) suggestion_scores[r.doc_id] += r.score;
-      auto fuzzy_results = tidx->FuzzySearch(term, req.max_dist);
-      for (const auto& r : fuzzy_results) suggestion_scores[r.doc_id] += r.score;
+      auto fuzzy_terms = tidx->FuzzyTermsWithDf(term, req.max_dist);
+      for (const auto& [cand, df] : fuzzy_terms) {
+        suggestion_scores[cand] += static_cast<double>(df) / denom;
+      }
     }
 
     gemini_search::RpcSpellCheckTermSugs ts;
@@ -618,14 +629,15 @@ int FtSpellCheckCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     ss.term = term;
 
     std::unordered_map<std::string, double> suggestion_scores;
+    double denom = static_cast<double>(std::max<size_t>(1, entry.doc_store.Size()));
     for (auto& f : entry.spec.fields) {
       if (f.type != FieldType::kText) continue;
       const auto* tidx = entry.text_indices.Get(f.name);
       if (!tidx) continue;
-      auto stem_results = tidx->StemSearch(term);
-      for (auto& r : stem_results) suggestion_scores[r.doc_id] += r.score;
-      auto fuzzy_results = tidx->FuzzySearch(term, max_dist);
-      for (auto& r : fuzzy_results) suggestion_scores[r.doc_id] += r.score;
+      auto fuzzy_terms = tidx->FuzzyTermsWithDf(term, max_dist);
+      for (const auto& [cand, df] : fuzzy_terms) {
+        suggestion_scores[cand] += static_cast<double>(df) / denom;
+      }
     }
 
     for (const auto& dt : include_terms) {
@@ -649,15 +661,18 @@ int FtSpellCheckCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     results.push_back(std::move(ss));
   }
 
-  // Reply: array of [TERM, term, suggestions_array]
+  // Reply: array of [TERM, term, [[score, suggestion], ...]]
   RedisModule_ReplyWithArray(ctx, static_cast<long>(results.size()));
   for (auto& ss : results) {
-    long entry_len = 2 + static_cast<long>(ss.suggestions.size());
-    RedisModule_ReplyWithArray(ctx, entry_len);
+    RedisModule_ReplyWithArray(ctx, 3);
     RedisModule_ReplyWithSimpleString(ctx, "TERM");
     RedisModule_ReplyWithCString(ctx, ss.term.c_str());
+    RedisModule_ReplyWithArray(ctx, static_cast<long>(ss.suggestions.size()));
     for (auto& [score, sug] : ss.suggestions) {
-      RedisModule_ReplyWithCString(ctx, sug.c_str());
+      RedisModule_ReplyWithArray(ctx, 2);
+      auto score_str = std::to_string(score);
+      RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+      RedisModule_ReplyWithStringBuffer(ctx, sug.data(), sug.size());
     }
   }
   return REDISMODULE_OK;
@@ -676,8 +691,9 @@ int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (MatchArg(sub, "GET")) {
     std::shared_lock<std::shared_mutex> lk(GetConfigMutex());
     if (param == "*") {
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(GetConfig().size()) * 2);
+      RedisModule_ReplyWithArray(ctx, static_cast<long>(GetConfig().size()));
       for (auto& [k, v] : GetConfig()) {
+        RedisModule_ReplyWithArray(ctx, 2);
         RedisModule_ReplyWithCString(ctx, k.c_str());
         RedisModule_ReplyWithCString(ctx, v.c_str());
       }
@@ -687,6 +703,7 @@ int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (it == GetConfig().end()) {
       return RedisModule_ReplyWithError(ctx, "ERR unknown config parameter");
     }
+    RedisModule_ReplyWithArray(ctx, 1);
     RedisModule_ReplyWithArray(ctx, 2);
     RedisModule_ReplyWithCString(ctx, it->first.c_str());
     RedisModule_ReplyWithCString(ctx, it->second.c_str());

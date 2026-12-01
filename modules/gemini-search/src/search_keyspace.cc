@@ -348,7 +348,11 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
 
     if (fspec.type == FieldType::kTag) {
       auto vals = ExtractJsonArray(raw);
-      std::string sep(1, fspec.tag_separator);
+      // On JSON, default TAG semantics treat each string as an atomic value (not split on ','),
+      // so join multiple JSON array elements with ASCII Unit Separator '\x1F' unless a custom
+      // non-comma SEPARATOR was explicitly configured.
+      char join_sep = (fspec.tag_separator == ',') ? '\x1F' : fspec.tag_separator;
+      std::string sep(1, join_sep);
       for (auto& v : vals) {
         if (!v.empty()) {
           if (doc_fields.find(fspec.name) == doc_fields.end())

@@ -67,19 +67,19 @@ class HnswIndex : public VectorIndexBase {
   int max_level_ = -1;
   size_t live_count_ = 0;
 
-  // Dense node storage indexed by uint32_t node_id
-  std::vector<float> vectors_;
-  std::vector<uint8_t> sq8_vectors_;
-  std::vector<Sq8Meta> sq8_meta_;
-  std::vector<uint16_t> fp16_vectors_;
+  // Dense node storage indexed by uint32_t node_id (allocated via RedisModule_Alloc)
+  gemini_search::RmVector<float> vectors_;
+  gemini_search::RmVector<uint8_t> sq8_vectors_;
+  gemini_search::RmVector<Sq8Meta> sq8_meta_;
+  gemini_search::RmVector<uint16_t> fp16_vectors_;
   size_t bq_words_ = 0;
-  std::vector<uint64_t> bq_vectors_;
-  std::vector<std::string> doc_ids_;
-  std::vector<uint8_t> alive_;
-  std::vector<int> max_layers_;
-  std::vector<std::vector<std::vector<uint32_t>>> neighbors_;
-  std::vector<uint32_t> free_slots_;
-  std::unordered_map<std::string, uint32_t> id_to_node_;
+  gemini_search::RmVector<uint64_t> bq_vectors_;
+  gemini_search::RmVector<std::string> doc_ids_;
+  gemini_search::RmVector<uint8_t> alive_;
+  gemini_search::RmVector<int> max_layers_;
+  gemini_search::RmVector<gemini_search::RmVector<gemini_search::RmVector<uint32_t>>> neighbors_;
+  gemini_search::RmVector<uint32_t> free_slots_;
+  gemini_search::RmUnorderedMap<std::string, uint32_t> id_to_node_;
 
   int RandomLevel(const std::string& doc_id) const;
   float DistanceTo(const float* query, const uint64_t* query_bq, uint32_t node_id) const;
@@ -90,7 +90,8 @@ class HnswIndex : public VectorIndexBase {
   std::vector<std::pair<float, uint32_t>> SearchLayer(
       const float* query, const uint64_t* query_bq, uint32_t entry,
       size_t ef, int layer) const;
-  std::vector<uint32_t> SelectNeighbors(const float* query, const uint64_t* query_bq,
-                                        const std::vector<uint32_t>& candidates,
-                                        size_t max_neighbors) const;
+  gemini_search::RmVector<uint32_t> SelectNeighbors(
+      const float* query, const uint64_t* query_bq,
+      const gemini_search::RmVector<uint32_t>& candidates,
+      size_t max_neighbors) const;
 };

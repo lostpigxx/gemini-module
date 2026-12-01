@@ -1,5 +1,7 @@
 #pragma once
 
+#include "search_alloc.h"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -22,19 +24,88 @@ struct GlobalBm25Stats {
 };
 
 class TextIndex {
+  struct SmallPositions {
+    uint32_t first_pos = 0;
+    uint32_t count = 0;
+    gemini_search::RmVector<int>* extra = nullptr;
+
+    SmallPositions() = default;
+    ~SmallPositions() { Reset(); }
+    SmallPositions(const SmallPositions& o) : first_pos(o.first_pos), count(o.count) {
+      if (o.extra) {
+        void* mem = gemini_search::SearchAlloc(sizeof(gemini_search::RmVector<int>));
+        extra = new (mem) gemini_search::RmVector<int>(*o.extra);
+      }
+    }
+    SmallPositions& operator=(const SmallPositions& o) {
+      if (this == &o) return *this;
+      Reset();
+      first_pos = o.first_pos;
+      count = o.count;
+      if (o.extra) {
+        void* mem = gemini_search::SearchAlloc(sizeof(gemini_search::RmVector<int>));
+        extra = new (mem) gemini_search::RmVector<int>(*o.extra);
+      }
+      return *this;
+    }
+    SmallPositions(SmallPositions&& o) noexcept
+        : first_pos(o.first_pos), count(o.count), extra(o.extra) {
+      o.first_pos = 0;
+      o.count = 0;
+      o.extra = nullptr;
+    }
+    SmallPositions& operator=(SmallPositions&& o) noexcept {
+      if (this == &o) return *this;
+      Reset();
+      first_pos = o.first_pos;
+      count = o.count;
+      extra = o.extra;
+      o.first_pos = 0;
+      o.count = 0;
+      o.extra = nullptr;
+      return *this;
+    }
+    void Reset() {
+      if (extra) {
+        using ExtraVec = gemini_search::RmVector<int>;
+        extra->~ExtraVec();
+        gemini_search::SearchFree(extra);
+        extra = nullptr;
+      }
+      first_pos = 0;
+      count = 0;
+    }
+    void PushBack(int p) {
+      if (count == 0) {
+        first_pos = static_cast<uint32_t>(p);
+        count = 1;
+      } else {
+        if (!extra) {
+          void* mem = gemini_search::SearchAlloc(sizeof(gemini_search::RmVector<int>));
+          extra = new (mem) gemini_search::RmVector<int>();
+        }
+        extra->push_back(p);
+        count++;
+      }
+    }
+    bool Empty() const { return count == 0; }
+    size_t Size() const { return count; }
+    int At(size_t i) const { return (i == 0) ? static_cast<int>(first_pos) : (*extra)[i - 1]; }
+  };
+
   struct Posting {
     uint32_t doc_id;
     int tf;
-    std::vector<int> positions;
+    SmallPositions positions;
   };
 
-  // Dense uint32_t doc ID table with slot reuse
-  std::vector<std::string> id_to_str_;
-  std::vector<int> doc_lengths_;
-  std::vector<uint8_t> alive_;
-  std::vector<std::vector<std::string>> doc_terms_;
-  std::vector<uint32_t> free_ids_;
-  std::unordered_map<std::string, uint32_t> str_to_id_;
+  // Dense uint32_t doc ID table with slot reuse (allocated via RedisModule_Alloc)
+  gemini_search::RmVector<std::string> id_to_str_;
+  gemini_search::RmVector<int> doc_lengths_;
+  gemini_search::RmVector<uint8_t> alive_;
+  gemini_search::RmVector<gemini_search::RmVector<std::string>> doc_terms_;
+  gemini_search::RmVector<uint32_t> free_ids_;
+  gemini_search::RmUnorderedMap<std::string, uint32_t> str_to_id_;
   size_t live_docs_ = 0;
   uint64_t total_doc_len_ = 0;
   double avg_doc_len_ = 0.0;
@@ -73,12 +144,12 @@ class TextIndex {
       packed.store(Pack(max_tf, min_dl, dirty), std::memory_order_relaxed);
     }
   };
-  std::unordered_map<std::string, std::vector<Posting>> postings_;
-  std::unordered_map<std::string, TermStats> term_stats_;
-  std::set<std::string> sorted_terms_;
-  std::set<std::string> reversed_terms_;
-  std::unordered_map<std::string, std::set<std::string>> stem_map_;
-  std::unordered_map<std::string, std::set<std::string>> phonetic_map_;
+  gemini_search::RmUnorderedMap<std::string, gemini_search::RmVector<Posting>> postings_;
+  gemini_search::RmUnorderedMap<std::string, TermStats> term_stats_;
+  gemini_search::RmSet<std::string> sorted_terms_;
+  gemini_search::RmSet<std::string> reversed_terms_;
+  gemini_search::RmUnorderedMap<std::string, gemini_search::RmSet<std::string>> stem_map_;
+  gemini_search::RmUnorderedMap<std::string, gemini_search::RmSet<std::string>> phonetic_map_;
 
   void UpdateAvgDocLen();
 
@@ -92,8 +163,12 @@ class TextIndex {
       const std::vector<std::string>& terms,
       const GlobalBm25Stats* global_stats = nullptr) const;
   std::vector<TextSearchResult> SearchTopK(const std::vector<std::string>& terms,
-                                           size_t k) const;
+                                           size_t k,
+                                           size_t* total_hits = nullptr) const;
   std::vector<std::string> Lookup(const std::string& term) const;
+  std::vector<std::string> LookupAnd(const std::vector<std::string>& terms) const;
+  bool HasStemExpansion(const std::string& term,
+                        const std::string& language = "english") const;
   std::vector<std::string> PrefixLookup(const std::string& prefix,
                                          size_t max_expansions = 200) const;
   std::vector<std::string> SuffixLookup(const std::string& suffix,
@@ -142,6 +217,8 @@ class TextIndex {
                                             size_t max_expansions = 200) const;
   std::vector<std::string> ExpandFuzzyTerms(const std::string& term, int max_dist,
                                             size_t max_expansions = 200) const;
+  std::vector<std::pair<std::string, size_t>> FuzzyTermsWithDf(
+      const std::string& term, int max_dist, size_t max_expansions = 200) const;
   std::vector<std::string> ExpandStemTerms(const std::string& term,
                                            const std::string& language = "english",
                                            size_t min_stem_len = 3) const;
