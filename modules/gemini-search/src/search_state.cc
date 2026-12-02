@@ -2,6 +2,7 @@
 #include "expr_engine.h"
 #include "hnsw_index.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -570,6 +571,7 @@ void AddDocToIndicesInternal(
     IndexEntry& entry, const std::string& doc_id,
     const std::unordered_map<std::string, std::string>& fields,
     const std::unordered_set<std::string>* skip_vector_fields) {
+  auto t0 = std::chrono::steady_clock::now();
   for (auto& [fname, fval] : fields) {
     const auto* fspec = entry.spec.FindField(fname);
     if (!fspec || fspec->noindex) continue;
@@ -637,6 +639,10 @@ void AddDocToIndicesInternal(
       }
     }
   }
+  auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+  if (dt_us > 0) entry.AddIndexingTimeUs(static_cast<uint64_t>(dt_us));
 }
 
 void AddDocToIndices(

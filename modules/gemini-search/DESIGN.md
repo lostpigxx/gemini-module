@@ -59,7 +59,9 @@ modules/gemini-search/
 
 ### 2.2 内存与生命周期管理
 
-- **索引存储**：`FT.CREATE idx ...` 在 Redis DB 中创建一个类型为 `GmSearch-` 的 key，其 value 为指向索引名的 `std::string*`，完整 `IndexEntry` 存放在全局 `g_indices[idx]`。
+- **索引存储（Phase 67/73–75）**：单机与 Cluster 模式均通过 `aux_save2`/`aux_load` 持久化索引元数据与 HNSW 图，避免在 Redis DB 中产生可能被 `allkeys-lru` 误驱逐或破坏集群 slot 隔离的裸 key；所有核心索引结构（`TextIndex` / `DocumentStore` / `TagIndex` / `NumericIndex` / `SortIndex` / `FlatVectorIndex` / `HnswIndex`）均通过 `search_alloc.h` 路由至 `RedisModule_Alloc`/`RedisModule_Free`，纳入 Redis `used_memory` 与 `maxmemory` 统一管控。
+- **高基数词项槽位复用（Phase 74–75）**：`TextIndex::doc_terms_` 将文档正排词表压缩为 `uint32_t` interned term ID，配合 `free_term_ids_` 空闲槽位复用，倒排链清空时自动释放并复用词表槽位，防止 UUID/订单号等高基数词项反复写入删除导致词表膨胀。
+- **AOF 重写运维说明**：生产开启 `appendonly yes` 并执行 `BGREWRITEAOF` 时，需保持 Redis 7 默认配置 `aof-use-rdb-preamble yes`（以确保重写文件包含 `aux_save2` 索引元数据）；非重写场景下所有写命令均通过 `RedisModule_ReplicateVerbatim` 完整记录在增量 AOF 中。
 - **周期维护定时器**：`RegisterSearchCommands` 启动 1000 ms 周期定时器 `MaintenanceTimerCallback`：
   1. 清理超出 `MAXIDLE` 的 `FT.AGGREGATE` 游标；
   2. 自动删除超出 `TEMPORARY <seconds>` 空闲 TTL 的临时索引（含关联别名与 Redis key）。
@@ -74,7 +76,8 @@ modules/gemini-search/
   - `DIALECT 1`：`-a b` 解析为 `-(a AND b)`（否定作用域延续至后续 AND 子句）。
   - `DIALECT 2`：`-a b` 解析为 `(-a) AND b`（否定仅绑定紧邻的单个原子）。
 - **PHONETIC 查询**：`TEXT` 字段配置 `PHONETIC dm:en` 后，写入时建立音似倒排，查询时在非 `VERBATIM` 模式下自动并集 `PhoneticLookup` / `PhoneticSearch`。
-- **协作式 `TIMEOUT`**：在 `EvaluateQuery`、`EvaluateQueryScored` 及 `FT.AGGREGATE` 管道阶段边界检查 monotonic deadline，超时立即返回 `ERR query timeout`。
+- **协作式 `TIMEOUT`**：在 `EvaluateQuery`、`EvaluateQueryScored` 及 `FT.AGGREGATE` 管道阶段边界与 `APPLY`/`FILTER` 逐行循环（每 1024 行）检查 monotonic deadline，超时立即返回 `ERR query timeout`。
+- **可观测性（Phase 74–75）**：`IndexEntry::stats` 通过原子计数器实时统计 `number_of_uses`、`dialect_stats`（`dialect_1..4`）与 `total_indexing_time`，连同 `doc_table_size_mb`、`inverted_sz_mb`、`vector_index_sz_mb`、`total_index_memory_sz_mb` 在 `FT.INFO` 中暴露。
 - **高级向量检索（Phase 32）**：支持 `VECTOR` `FLOAT32` / `FLOAT64`、`@vec:[VECTOR_RANGE radius $param]=>{$YIELD_DISTANCE_AS: alias}`、KNN `EF_RUNTIME` 与 `AS <alias>` 自定义距离字段名。
 - **高级 Schema 与索引选项（Phase 33）**：支持 `TAG SEPARATOR` / `CASESENSITIVE`、`SKIPINITIALSCAN`、索引期 `FILTER <expr>`、`FT.DROPINDEX DD`、`FT.SEARCH FILTER <field> <min> <max>`。
 - **评分与返回增强（Phase 34）**：支持 `SCORER`（`BM25`/`TFIDF`/`TFIDF.DOCNORM`/`DISMAX`/`DOCSCORE`）+ 字段 `WEIGHT` 权重、`EXPLAINSCORE`、`RETURN n field AS alias`、`WITHSORTKEYS`。

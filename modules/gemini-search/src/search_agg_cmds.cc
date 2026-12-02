@@ -876,6 +876,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (timeout_ms > 0) {
     qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(timeout_ms));
   }
+  entry.RecordQueryUse(qopts.dialect);
   auto& params = parsed_opts.params;
   auto& stages = parsed_opts.stages;
   bool with_cursor = parsed_opts.with_cursor;

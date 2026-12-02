@@ -416,19 +416,31 @@ bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, const std::vector<Pipel
       case PipelineStageType::kApply: {
         ExprNode expr;
         if (!ParseExpr(stage.apply_expr, expr, error_out)) return false;
-        for (auto& row : rows) {
-          auto val = EvalExpr(expr, row);
-          row[stage.apply_alias] = val.AsString();
+        for (size_t i = 0; i < rows.size(); i++) {
+          if (deadline_ms > 0 && (i & 1023) == 1023 && AggMonotonicMs() > deadline_ms) {
+            error_out = "ERR query timeout";
+            return false;
+          }
+          auto val = EvalExpr(expr, rows[i]);
+          rows[i][stage.apply_alias] = val.AsString();
         }
         break;
       }
       case PipelineStageType::kFilter: {
         ExprNode expr;
         if (!ParseExpr(stage.filter_expr, expr, error_out)) return false;
-        rows.erase(
-            std::remove_if(rows.begin(), rows.end(),
-                           [&](const AggRow& row) { return !EvalExpr(expr, row).Truthy(); }),
-            rows.end());
+        std::vector<AggRow> kept;
+        kept.reserve(rows.size());
+        for (size_t i = 0; i < rows.size(); i++) {
+          if (deadline_ms > 0 && (i & 1023) == 1023 && AggMonotonicMs() > deadline_ms) {
+            error_out = "ERR query timeout";
+            return false;
+          }
+          if (EvalExpr(expr, rows[i]).Truthy()) {
+            kept.push_back(std::move(rows[i]));
+          }
+        }
+        rows = std::move(kept);
         break;
       }
       case PipelineStageType::kGroupby:

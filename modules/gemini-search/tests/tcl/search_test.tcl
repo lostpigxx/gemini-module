@@ -5148,14 +5148,24 @@ test_assert "Phase 74: Stemmer -ly (quickly->quick), FT.DEL deletes key, default
     error "Expected default LIMIT 0 10 (total=25, len=11), got total=[lindex $r_def 0] len=[llength $r_def]"
   }
 
-  # FT.INFO exposes doc_table_size_mb, gc_stats, dialect_stats, number_of_uses
+  # FT.INFO exposes real number_of_uses, dialect_stats, total_indexing_time, doc_table_size_mb, gc_stats
+  r FT.SEARCH p74idx "commonterm" NOCONTENT DIALECT 1
   set info [r FT.INFO p74idx]
   array set kv $info
-  foreach req_k {doc_table_size_mb gc_stats dialect_stats number_of_uses total_index_memory_sz_mb} {
+  foreach req_k {doc_table_size_mb gc_stats dialect_stats number_of_uses total_indexing_time total_index_memory_sz_mb} {
     if {![info exists kv($req_k)]} {
       r FT.DROPINDEX p74idx DD
       error "Missing $req_k in FT.INFO"
     }
+  }
+  if {$kv(number_of_uses) < 3} {
+    r FT.DROPINDEX p74idx DD
+    error "Expected real number_of_uses >= 3, got $kv(number_of_uses)"
+  }
+  array set dkv $kv(dialect_stats)
+  if {$dkv(dialect_1) < 1 || $dkv(dialect_2) < 1} {
+    r FT.DROPINDEX p74idx DD
+    error "Expected dialect_1 >= 1 and dialect_2 >= 1 in dialect_stats, got $kv(dialect_stats)"
   }
   r FT.DROPINDEX p74idx DD
 }

@@ -858,7 +858,9 @@ std::vector<std::string> TextIndex::ExpandFuzzyTerms(const std::string& term, in
                                                      size_t max_expansions) const {
   if (max_dist < 1 || max_dist > 3 || live_docs_ == 0) return {};
   std::vector<std::string> matching_terms;
+  const int tlen = static_cast<int>(term.size());
   for (auto& [posting_term, posts] : postings_) {
+    if (std::abs(static_cast<int>(posting_term.size()) - tlen) > max_dist) continue;
     if (LevenshteinDistance(term, posting_term) <= max_dist) {
       matching_terms.push_back(posting_term);
       if (matching_terms.size() >= max_expansions) break;
@@ -871,8 +873,10 @@ std::vector<std::pair<std::string, size_t>> TextIndex::FuzzyTermsWithDf(
     const std::string& term, int max_dist, size_t max_expansions) const {
   if (max_dist < 1 || max_dist > 4 || live_docs_ == 0) return {};
   std::vector<std::pair<std::string, size_t>> matching_terms;
+  const int tlen = static_cast<int>(term.size());
   for (const auto& [posting_term, posts] : postings_) {
     if (posts.empty()) continue;
+    if (std::abs(static_cast<int>(posting_term.size()) - tlen) > max_dist) continue;
     int dist = LevenshteinDistance(term, posting_term);
     if (dist > 0 && dist <= max_dist) {
       matching_terms.emplace_back(posting_term, posts.size());

@@ -656,7 +656,7 @@ void ReplyWithIndexInfo(
     uint64_t inverted_bytes, uint64_t vector_bytes, bool bg_indexing, double percent_indexed,
     uint64_t cursor_idle, uint64_t cursor_created, uint64_t cursor_expired,
     const std::vector<std::tuple<std::string, uint64_t, bool, double>>* cluster_shards) {
-  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 26 +
+  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 28 +
                   (!entry.spec.custom_dict.empty() ? 2 : 0) +
                   (cluster_shards != nullptr ? 2 : 0);
   RedisModule_ReplyWithArray(ctx, info_len);
@@ -765,8 +765,23 @@ void ReplyWithIndexInfo(
   RedisModule_ReplyWithSimpleString(ctx, "doc_table_size_mb");
   RedisModule_ReplyWithCString(ctx, FormatMb(entry.doc_store.MemoryUsage()).c_str());
 
+  uint64_t uses = entry.stats ? entry.stats->number_of_uses.load(std::memory_order_relaxed) : 0;
+  uint64_t d1 = entry.stats ? entry.stats->dialect_1.load(std::memory_order_relaxed) : 0;
+  uint64_t d2 = entry.stats ? entry.stats->dialect_2.load(std::memory_order_relaxed) : 0;
+  uint64_t d3 = entry.stats ? entry.stats->dialect_3.load(std::memory_order_relaxed) : 0;
+  uint64_t d4 = entry.stats ? entry.stats->dialect_4.load(std::memory_order_relaxed) : 0;
+  uint64_t idx_us =
+      entry.stats ? entry.stats->total_indexing_time_us.load(std::memory_order_relaxed) : 0;
+
   RedisModule_ReplyWithSimpleString(ctx, "number_of_uses");
-  RedisModule_ReplyWithLongLong(ctx, 1);
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(uses));
+
+  RedisModule_ReplyWithSimpleString(ctx, "total_indexing_time");
+  {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(idx_us) / 1000.0);
+    RedisModule_ReplyWithCString(ctx, buf);
+  }
 
   RedisModule_ReplyWithSimpleString(ctx, "gc_stats");
   RedisModule_ReplyWithArray(ctx, 4);
@@ -776,11 +791,15 @@ void ReplyWithIndexInfo(
   RedisModule_ReplyWithCString(ctx, "0");
 
   RedisModule_ReplyWithSimpleString(ctx, "dialect_stats");
-  RedisModule_ReplyWithArray(ctx, 4);
+  RedisModule_ReplyWithArray(ctx, 8);
   RedisModule_ReplyWithSimpleString(ctx, "dialect_1");
-  RedisModule_ReplyWithLongLong(ctx, 0);
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(d1));
   RedisModule_ReplyWithSimpleString(ctx, "dialect_2");
-  RedisModule_ReplyWithLongLong(ctx, 0);
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(d2));
+  RedisModule_ReplyWithSimpleString(ctx, "dialect_3");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(d3));
+  RedisModule_ReplyWithSimpleString(ctx, "dialect_4");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(d4));
 
   RedisModule_ReplyWithSimpleString(ctx, "index_options");
   {

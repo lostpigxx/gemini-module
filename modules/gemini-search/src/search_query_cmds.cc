@@ -1082,6 +1082,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (opts.has_timeout && opts.timeout_ms > 0) {
     qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(opts.timeout_ms));
   }
+  entry.RecordQueryUse(qopts.dialect);
 
   qopts.params = &params;
   ParsedQuery parsed;
@@ -3982,6 +3983,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (opts.has_timeout && opts.timeout_ms > 0) {
     qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(opts.timeout_ms));
   }
+  entry.RecordQueryUse(qopts.dialect);
 
   qopts.params = &params;
   ParsedQuery fpq;

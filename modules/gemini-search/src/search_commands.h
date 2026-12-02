@@ -34,6 +34,15 @@ extern "C" {
 #include <utility>
 #include <vector>
 
+struct IndexStats {
+  std::atomic<uint64_t> number_of_uses{0};
+  std::atomic<uint64_t> dialect_1{0};
+  std::atomic<uint64_t> dialect_2{0};
+  std::atomic<uint64_t> dialect_3{0};
+  std::atomic<uint64_t> dialect_4{0};
+  std::atomic<uint64_t> total_indexing_time_us{0};
+};
+
 struct IndexEntry {
   IndexSpec spec;
   DocumentStore doc_store;
@@ -47,6 +56,7 @@ struct IndexEntry {
   SynonymMap synonyms;
   std::unique_ptr<std::atomic<int64_t>> last_access_ms =
       std::make_unique<std::atomic<int64_t>>(0);
+  std::unique_ptr<IndexStats> stats = std::make_unique<IndexStats>();
   uint64_t generation = 0;
   bool bg_indexing = false;
   uint64_t bg_scanned_keys = 0;
@@ -60,6 +70,20 @@ struct IndexEntry {
   }
   void SetLastAccessMs(int64_t ms) const {
     if (last_access_ms) last_access_ms->store(ms, std::memory_order_relaxed);
+  }
+  void RecordQueryUse(int dialect) const {
+    if (!stats) return;
+    stats->number_of_uses.fetch_add(1, std::memory_order_relaxed);
+    switch (dialect) {
+      case 1: stats->dialect_1.fetch_add(1, std::memory_order_relaxed); break;
+      case 2: stats->dialect_2.fetch_add(1, std::memory_order_relaxed); break;
+      case 3: stats->dialect_3.fetch_add(1, std::memory_order_relaxed); break;
+      case 4: stats->dialect_4.fetch_add(1, std::memory_order_relaxed); break;
+      default: break;
+    }
+  }
+  void AddIndexingTimeUs(uint64_t us) const {
+    if (stats) stats->total_indexing_time_us.fetch_add(us, std::memory_order_relaxed);
   }
 };
 

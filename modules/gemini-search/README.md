@@ -23,7 +23,7 @@ Clean-room full-text, vector, and hybrid search engine (`redis_search.so`) for *
 | `FT.CREATE index [ON HASH \| JSON] [PREFIX ...] [FILTER expr] SCHEMA ...` | `write deny-oom` | Create a search index and start initial/background indexing. |
 | `FT.ALTER index SCHEMA ADD field ...` | `write deny-oom` | Add new fields to an existing index schema. |
 | `FT.DROPINDEX index [DD]` | `write` | Drop an index (optionally delete indexed documents with `DD`). |
-| `FT.INFO index` | `readonly` | Return index schema, doc counts, memory usage, and indexing progress (`indexing`, `percent_indexed`). |
+| `FT.INFO index` | `readonly` | Return index schema, attributes, doc/term counts, memory usage (`inverted_sz_mb`, `vector_index_sz_mb`, `doc_table_size_mb`, `total_index_memory_sz_mb`), live stats (`number_of_uses`, `dialect_stats`, `total_indexing_time`), and indexing progress (`indexing`, `percent_indexed`). |
 | `FT._LIST` | `readonly` | List all active index names. |
 | `FT.ALIASADD alias index` | `write` | Create an alias pointing to an index. |
 | `FT.ALIASUPDATE alias index` | `write` | Create or reassign an alias to an index. |
@@ -47,7 +47,7 @@ Clean-room full-text, vector, and hybrid search engine (`redis_search.so`) for *
 | Command | Flags | Description |
 |---|---|---|
 | `FT.ADD index doc_id score [PAYLOAD payload] FIELDS field value [...]` | `write deny-oom` | Directly index a document (legacy API). |
-| `FT.DEL index doc_id [DD]` | `write` | Remove a document from an index (legacy API). |
+| `FT.DEL index doc_id [DD]` | `write` | Remove a document from an index and delete the underlying Redis key (returns `1` if deleted, `0` otherwise). |
 
 ### Autocomplete, Spellcheck, Dictionaries & Synonyms
 
@@ -89,6 +89,12 @@ redis-cli FT.SEARCH items '@title:keyboard @price:[50 200]'
 # Aggregation
 redis-cli FT.AGGREGATE items '*' GROUPBY 0 REDUCE AVG 1 @price AS avg_price
 ```
+
+## Operational Notes
+
+- **Memory Accounting & Eviction**: All core index structures are allocated via `RedisModule_Alloc` and tracked in Redis `used_memory` / `maxmemory`. Index metadata is persisted via `aux_save2` (no bare Redis DB keys), so `allkeys-lru` / `volatile-lru` evictions cleanly remove evicted documents via keyspace callbacks without evicting index metadata, and `noeviction` safely rejects writes via `deny-oom`.
+- **AOF Rewrite (`BGREWRITEAOF`)**: Keep Redis 7's default `aof-use-rdb-preamble yes` when using `BGREWRITEAOF` so the rewritten AOF preserves `aux_save2` index metadata and HNSW graphs.
+- **Default Pagination**: `FT.SEARCH` defaults to `LIMIT 0 10` when `LIMIT` is omitted (matching RediSearch).
 
 ## Testing & Further Reading
 

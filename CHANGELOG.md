@@ -12,6 +12,11 @@ All notable changes to `gemini-module` are documented in this file.
 - **Phase 74 — Stemmer `-ly` Fix, Phrase/NOOFFSETS/`FT.DEL` Parity, Default `LIMIT 0 10` & Inverted Index Compaction**:
   - Fixed Porter2 English stemmer `-li` rule (`quickly -> quick`, `slowly -> slow`), enforced in-order semantics on quoted phrases with `SLOP`, degraded `NOOFFSETS` phrase queries gracefully to term intersection, and aligned `FT.DEL` to return `1`/`0` and delete the underlying Redis key.
   - Added RediSearch-standard default `LIMIT 0 10` on `FT.SEARCH`, added zero-sort `uint32_t` postings slice fast paths (`LookupSlice` / `PrefixLookupSlice`), interned `TextIndex::doc_terms_` to `uint32_t` term IDs (cutting forward-table memory ~6×), and added accurate `TextIndex::MemoryUsage()` + `doc_table_size_mb`/`gc_stats`/`dialect_stats`/`number_of_uses` in `FT.INFO`.
+- **Phase 75 — Production Hardening, High-Cardinality Term Reuse, Eviction/OOM & HA/Multi-Module Verification**:
+  - Added `TextIndex::free_term_ids_` slot reuse so high-cardinality unique-term insert/delete churn keeps `term_id_to_str_` and `term_str_to_id_` strictly bounded (verified under Normal & ASan GTest).
+  - Added real atomic runtime counters in `IndexEntry::stats` for `FT.INFO` (`number_of_uses`, `dialect_stats` `dialect_1..4`, `total_indexing_time`), mid-loop `TIMEOUT` deadline checks in `FT.AGGREGATE` `APPLY`/`FILTER` stages, and triangle-inequality length pre-filtering in `TextIndex::ExpandFuzzyTerms` / `FuzzyTermsWithDf`.
+  - Added production verification suites: `ci/search_eviction_oom_test.py` (`allkeys-lru` / `volatile-lru` eviction zero-ghost-doc parity & `noeviction` OOM boundary) and `ci/search_ha_multimodule_test.py` (Master→Replica PSYNC + live HASH/JSON/`FT.DEL`/`PEXPIRE` replication, `BGREWRITEAOF` + pure RESP AOF replay, and `redis_json.so` + `redis_search.so` bidirectional load-order independence & concurrent `ON JSON` + `BGSAVE` recovery).
+  - Verified 100k-doc 30-minute soak (`ci/search_soak_test.py`), Normal/ASan/TSan GTest, `redis-py` RESP2/RESP3 SDK compat, 3-node & 6-node Cluster tests, and 30s Cluster soak (291k ops).
 
 ## [v1.1.0] - 2026-11-28
 
