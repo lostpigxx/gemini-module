@@ -656,7 +656,7 @@ void ReplyWithIndexInfo(
     uint64_t inverted_bytes, uint64_t vector_bytes, bool bg_indexing, double percent_indexed,
     uint64_t cursor_idle, uint64_t cursor_created, uint64_t cursor_expired,
     const std::vector<std::tuple<std::string, uint64_t, bool, double>>* cluster_shards) {
-  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 18 +
+  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 26 +
                   (!entry.spec.custom_dict.empty() ? 2 : 0) +
                   (cluster_shards != nullptr ? 2 : 0);
   RedisModule_ReplyWithArray(ctx, info_len);
@@ -762,6 +762,26 @@ void ReplyWithIndexInfo(
   RedisModule_ReplyWithSimpleString(ctx, "total_index_memory_sz_mb");
   RedisModule_ReplyWithCString(ctx, FormatMb(inverted_bytes + vector_bytes).c_str());
 
+  RedisModule_ReplyWithSimpleString(ctx, "doc_table_size_mb");
+  RedisModule_ReplyWithCString(ctx, FormatMb(entry.doc_store.MemoryUsage()).c_str());
+
+  RedisModule_ReplyWithSimpleString(ctx, "number_of_uses");
+  RedisModule_ReplyWithLongLong(ctx, 1);
+
+  RedisModule_ReplyWithSimpleString(ctx, "gc_stats");
+  RedisModule_ReplyWithArray(ctx, 4);
+  RedisModule_ReplyWithSimpleString(ctx, "bytes_collected");
+  RedisModule_ReplyWithCString(ctx, "0");
+  RedisModule_ReplyWithSimpleString(ctx, "total_ms_run");
+  RedisModule_ReplyWithCString(ctx, "0");
+
+  RedisModule_ReplyWithSimpleString(ctx, "dialect_stats");
+  RedisModule_ReplyWithArray(ctx, 4);
+  RedisModule_ReplyWithSimpleString(ctx, "dialect_1");
+  RedisModule_ReplyWithLongLong(ctx, 0);
+  RedisModule_ReplyWithSimpleString(ctx, "dialect_2");
+  RedisModule_ReplyWithLongLong(ctx, 0);
+
   RedisModule_ReplyWithSimpleString(ctx, "index_options");
   {
     std::vector<const char*> iopts;
@@ -865,7 +885,7 @@ gemini_search::RpcInfoStatsResponse ExecuteLocalInfoStats(
     if (f.type == FieldType::kText) {
       if (const auto* tidx = entry.text_indices.Get(f.name)) {
         num_terms += static_cast<uint64_t>(tidx->NumTerms());
-        inverted_bytes += static_cast<uint64_t>(tidx->NumTerms() * 64 + tidx->NumDocs() * 32);
+        inverted_bytes += static_cast<uint64_t>(tidx->MemoryUsage());
       }
     } else if (f.type == FieldType::kVector) {
       if (const auto* vidx = entry.vector_indices.Get(f.name)) {
@@ -1069,10 +1089,13 @@ int FtAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
-// FT.DEL <index> <doc_id>
+// FT.DEL <index> <doc_id> [DD]
 int FtDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                         int argc) {
-  if (argc != 3) return RedisModule_WrongArity(ctx);
+  if (argc != 3 && argc != 4) return RedisModule_WrongArity(ctx);
+  if (argc == 4 && !MatchArg(ArgView(argv[3]), "DD")) {
+    return RedisModule_ReplyWithError(ctx, "ERR syntax error, expected DD");
+  }
   RedisModule_AutoMemory(ctx);
 
   int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
@@ -1090,18 +1113,31 @@ int FtDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     return RedisModule_ReplyWithError(ctx, "ERR index not found");
   }
   auto& entry = *it->second;
-  std::unique_lock<std::shared_mutex> idx_lk(entry.Mutex());
-
-  std::string doc_id_str(ArgView(argv[2]));
-  if (!entry.doc_store.Contains(doc_id_str)) {
-    return RedisModule_ReplyWithError(ctx, "ERR document not found");
+  bool deleted = false;
+  {
+    std::unique_lock<std::shared_mutex> idx_lk(entry.Mutex());
+    std::string doc_id_str(ArgView(argv[2]));
+    if (entry.doc_store.Contains(doc_id_str)) {
+      RemoveDocFromIndices(entry, doc_id_str);
+      entry.doc_store.Remove(doc_id_str);
+      deleted = true;
+    }
+  }
+  // Delete underlying Redis key if present (matches RediSearch FT.DEL semantics)
+  RedisModuleKey* key = static_cast<RedisModuleKey*>(
+      RedisModule_OpenKey(ctx, argv[2], REDISMODULE_WRITE));
+  if (key) {
+    if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
+      RedisModule_DeleteKey(key);
+      deleted = true;
+    }
+    RedisModule_CloseKey(key);
   }
 
-  RemoveDocFromIndices(entry, doc_id_str);
-  entry.doc_store.Remove(doc_id_str);
-
-  RedisModule_ReplicateVerbatim(ctx);
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  if (deleted) {
+    RedisModule_ReplicateVerbatim(ctx);
+  }
+  return RedisModule_ReplyWithLongLong(ctx, deleted ? 1 : 0);
 }
 
 

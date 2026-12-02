@@ -2,6 +2,17 @@
 
 All notable changes to `gemini-module` are documented in this file.
 
+## [Unreleased]
+
+### gemini-search (`redis_search.so`)
+- **Phase 73 — RediSearch Correctness, Wire-Protocol Alignment & `RedisModule_Alloc` Accounting**:
+  - Fixed `LIMIT` pagination to return true pre-`LIMIT` total hit count across sync/async/KNN/WAND/`FT.HYBRID`/Cluster paths, fixed `@field:(a b)` / `@field:(a -b)` field-scoped boolean group parsing, added general `PARAMS` `$var` substitution (TEXT/NUMERIC/TAG/GEO/VECTOR_RANGE), fixed `ON JSON` atomic `TAG` semantics, fixed `FT.SPELLCHECK` returning candidate terms + scores, and fixed `FT.SUGGET FUZZY` prefix matching.
+  - Aligned wire protocol for `WITHSCORES` / `EXPLAINSCORE`, `FT.AGGREGATE` / `FT.CURSOR` (leading `row_count`, `TOLIST` RESP array, clean numeric formatting), `FT.CONFIG GET` nested pairs, `FT.SYNDUMP` inverted `[term, [groups]]`, `FT.INFO` (`attributes`, `index_options`, `total_index_memory_sz_mb`), and legacy `FT.ADD <score>`.
+  - Routed all core index storage (`TextIndex`, `DocumentStore`, `TagIndex`, `NumericIndex`, `SortIndex`, `FlatVectorIndex`, `HnswIndex`) through `RedisModule_Alloc` (`search_alloc.h`) so index memory is tracked in Redis `used_memory` and enforced by `maxmemory`, compacted `TextIndex::Posting` with inline `SmallPositions`, and added `uint32_t` galloping `LookupAnd` + `SORTBY` `std::partial_sort` / `MatchAll` fast paths.
+- **Phase 74 — Stemmer `-ly` Fix, Phrase/NOOFFSETS/`FT.DEL` Parity, Default `LIMIT 0 10` & Inverted Index Compaction**:
+  - Fixed Porter2 English stemmer `-li` rule (`quickly -> quick`, `slowly -> slow`), enforced in-order semantics on quoted phrases with `SLOP`, degraded `NOOFFSETS` phrase queries gracefully to term intersection, and aligned `FT.DEL` to return `1`/`0` and delete the underlying Redis key.
+  - Added RediSearch-standard default `LIMIT 0 10` on `FT.SEARCH`, added zero-sort `uint32_t` postings slice fast paths (`LookupSlice` / `PrefixLookupSlice`), interned `TextIndex::doc_terms_` to `uint32_t` term IDs (cutting forward-table memory ~6×), and added accurate `TextIndex::MemoryUsage()` + `doc_table_size_mb`/`gc_stats`/`dialect_stats`/`number_of_uses` in `FT.INFO`.
+
 ## [v1.1.0] - 2026-11-28
 
 ### gemini-json (`redis_json.so`)

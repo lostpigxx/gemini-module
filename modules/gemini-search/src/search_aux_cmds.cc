@@ -661,6 +661,12 @@ int FtSpellCheckCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     results.push_back(std::move(ss));
   }
 
+  auto FormatSpellScore = [](double v) -> std::string {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.6g", v);
+    return std::string(buf);
+  };
+
   // Reply: array of [TERM, term, [[score, suggestion], ...]]
   RedisModule_ReplyWithArray(ctx, static_cast<long>(results.size()));
   for (auto& ss : results) {
@@ -670,7 +676,7 @@ int FtSpellCheckCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     RedisModule_ReplyWithArray(ctx, static_cast<long>(ss.suggestions.size()));
     for (auto& [score, sug] : ss.suggestions) {
       RedisModule_ReplyWithArray(ctx, 2);
-      auto score_str = std::to_string(score);
+      auto score_str = FormatSpellScore(score);
       RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
       RedisModule_ReplyWithStringBuffer(ctx, sug.data(), sug.size());
     }

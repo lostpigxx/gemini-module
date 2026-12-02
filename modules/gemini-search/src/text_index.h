@@ -103,9 +103,11 @@ class TextIndex {
   gemini_search::RmVector<std::string> id_to_str_;
   gemini_search::RmVector<int> doc_lengths_;
   gemini_search::RmVector<uint8_t> alive_;
-  gemini_search::RmVector<gemini_search::RmVector<std::string>> doc_terms_;
+  gemini_search::RmVector<gemini_search::RmVector<uint32_t>> doc_terms_;
   gemini_search::RmVector<uint32_t> free_ids_;
   gemini_search::RmUnorderedMap<std::string, uint32_t> str_to_id_;
+  gemini_search::RmVector<std::string> term_id_to_str_;
+  gemini_search::RmUnorderedMap<std::string, uint32_t> term_str_to_id_;
   size_t live_docs_ = 0;
   uint64_t total_doc_len_ = 0;
   double avg_doc_len_ = 0.0;
@@ -166,6 +168,12 @@ class TextIndex {
                                            size_t k,
                                            size_t* total_hits = nullptr) const;
   std::vector<std::string> Lookup(const std::string& term) const;
+  std::vector<std::string> LookupSlice(const std::string& term, size_t offset,
+                                       size_t count, size_t& total_hits) const;
+  std::vector<std::string> PrefixLookupSlice(const std::string& prefix,
+                                             size_t offset, size_t count,
+                                             size_t max_expansions,
+                                             size_t& total_hits) const;
   std::vector<std::string> LookupAnd(const std::vector<std::string>& terms) const;
   bool HasStemExpansion(const std::string& term,
                         const std::string& language = "english") const;
@@ -226,6 +234,7 @@ class TextIndex {
 
   size_t NumTerms() const;
   size_t NumDocs() const;
+  size_t MemoryUsage() const;
   void Clear();
 
   static std::vector<std::string> Tokenize(const std::string& text);

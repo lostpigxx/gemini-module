@@ -191,7 +191,7 @@ static std::vector<std::string> EvaluateQueryImpl(
         const auto* idx = text_indices.Get(node.field_name);
         if (!idx) return {};
         if (node.is_phrase) {
-          return idx->PhraseLookup(node.text_terms, qopts.slop, qopts.inorder);
+          return idx->PhraseLookup(node.text_terms, qopts.slop, true);
         }
         if (node.text_terms.size() == 1) {
           const auto& mod = node.text_term_mods.empty() ? default_mod : node.text_term_mods[0];
@@ -215,7 +215,7 @@ static std::vector<std::string> EvaluateQueryImpl(
         const auto* idx = text_indices.Get(f.name);
         if (!idx) continue;
         if (node.is_phrase) {
-          auto ids = idx->PhraseLookup(node.text_terms, qopts.slop, qopts.inorder);
+          auto ids = idx->PhraseLookup(node.text_terms, qopts.slop, true);
           acc = acc.empty() ? std::move(ids) : SetUnion(acc, ids);
         } else {
           for (size_t i = 0; i < node.text_terms.size(); i++) {
@@ -623,7 +623,7 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
         if (!idx) return {};
         const GlobalBm25Stats* gstats = LookupGlobalStats(node.field_name);
         if (node.is_phrase) {
-          auto results = idx->PhraseSearch(node.text_terms, qopts.slop, qopts.inorder, gstats);
+          auto results = idx->PhraseSearch(node.text_terms, qopts.slop, true, gstats);
           std::vector<ScoredResult> out;
           out.reserve(results.size());
           for (auto& r : results) out.push_back({r.doc_id, r.score});
@@ -666,7 +666,7 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
         if (!idx) continue;
         const GlobalBm25Stats* gstats = LookupGlobalStats(f.name);
         if (node.is_phrase) {
-          auto results = idx->PhraseSearch(node.text_terms, qopts.slop, qopts.inorder, gstats);
+          auto results = idx->PhraseSearch(node.text_terms, qopts.slop, true, gstats);
           for (auto& r : results) {
             double contrib = (qopts.scorer == ScorerType::kDocScore) ? 1.0 : (r.score * f.weight);
             if (qopts.scorer == ScorerType::kDismax) {

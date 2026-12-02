@@ -525,11 +525,11 @@ puts "\n=== FT.DEL ==="
 
 test "FT.DEL existing doc" {
   r FT.DEL myidx doc1
-} {OK}
+} {1}
 
-test_error "FT.DEL already deleted" {
+test "FT.DEL already deleted returns 0" {
   r FT.DEL myidx doc1
-} {ERR document not found}
+} {0}
 
 test_error "FT.DEL nonexistent index" {
   r FT.DEL no_such_idx doc1
@@ -629,7 +629,7 @@ puts "\n=== NUMERIC FT.DEL removes from index ==="
 
 test "FT.DEL doc with numeric field" {
   r FT.DEL numtest p1
-} {OK}
+} {1}
 
 test_assert {FT.SEARCH @price:[200 400] after delete} {
   set result [r FT.SEARCH numtest {@price:[200 400]}]
@@ -740,7 +740,7 @@ test_error "FT.SEARCH KNN missing PARAMS" {
 
 test "FT.DEL removes from vector index" {
   r FT.DEL vecidx v1
-} {OK}
+} {1}
 
 test_assert "FT.SEARCH KNN after delete" {
   set query [float_blob {1.0 0.0 0.0}]
@@ -1502,7 +1502,7 @@ puts "\n--- FT.DEL removes from TEXT index ---"
 
 test "FT.DEL doc with text fields" {
   r FT.DEL textidx doc1
-} {OK}
+} {1}
 
 test_assert "FT.SEARCH @title:quick after delete" {
   set result [r FT.SEARCH textidx "@title:quick"]
@@ -1837,7 +1837,7 @@ puts "\n--- FT.DEL from HNSW index ---"
 
 test "FT.DEL from HNSW" {
   r FT.DEL hnswi h1
-} {OK}
+} {1}
 
 test_assert "HNSW search after delete" {
   set query [float_blob {1.0 0.0 0.0}]
@@ -2503,8 +2503,8 @@ test "Phrase + TAG: \"quick brown\" @status:{active}" {
 test "SLOP 1: \"hello world\" matches docs with gap <= 1" {
   set res [r FT.SEARCH p15idx "\"hello world\"" SLOP 1]
   set count [lindex $res 0]
-  # doc3 (hello big world), doc4 (hello world), doc5 (world hello, reversed)
-  expr {$count == 3}
+  # Quoted phrase enforces order: doc3 (hello big world) and doc4 (hello world), NOT doc5 (world hello)
+  expr {$count == 2}
 } {1}
 
 test "SLOP 0: same as exact phrase" {
@@ -3361,7 +3361,7 @@ test_assert "NOHL disables highlight and NOOFFSETS disables phrase matching" {
   r FT.CREATE p36no NOOFFSETS SCHEMA body TEXT
   r FT.ADD p36no d1 FIELDS body "hello world"
   set res2 [r FT.SEARCH p36no {"hello world"}]
-  if {[lindex $res2 0] != 0} { error "Expected NOOFFSETS to disable phrase match, got $res2" }
+  if {[lindex $res2 0] != 1} { error "Expected NOOFFSETS phrase to degrade gracefully to term intersection, got $res2" }
   r FT.DROPINDEX p36no
 }
 
@@ -5106,6 +5106,58 @@ test_assert "P2: Index allocations are tracked in Redis used_memory and freed on
   if {$mem2 >= $mem1} {
     error "Expected used_memory to drop after FT.DROPINDEX (before=$mem1, after=$mem2)"
   }
+}
+
+test_assert "Phase 74: Stemmer -ly (quickly->quick), FT.DEL deletes key, default LIMIT 0 10, FT.INFO stats" {
+  r FT.CREATE p74idx ON HASH PREFIX 1 p74: SCHEMA body TEXT
+  r HSET p74:1 body "the car drives quickly down the road"
+  r HSET p74:2 body "beta alpha"
+  r HSET p74:3 body "alpha beta"
+  r HSET p74:4 body "alpha x beta"
+
+  # Porter2 -ly stemmer: 'quick' must match 'quickly'
+  set r_stem [r FT.SEARCH p74idx "quick" NOCONTENT]
+  if {[lindex $r_stem 0] != 1 || [lindex $r_stem 1] ne "p74:1"} {
+    r FT.DROPINDEX p74idx DD
+    error "Expected 'quick' to match 'quickly', got $r_stem"
+  }
+
+  # Quoted phrase with SLOP 1 must NOT match reversed 'beta alpha'
+  set r_slop [r FT.SEARCH p74idx {"alpha beta"} SLOP 1 NOCONTENT]
+  if {[lindex $r_slop 0] != 2 || [lsearch -exact $r_slop "p74:2"] >= 0} {
+    r FT.DROPINDEX p74idx DD
+    error "Quoted phrase SLOP 1 should exclude reversed 'beta alpha', got $r_slop"
+  }
+
+  # FT.DEL returns 1 and deletes underlying Redis key
+  set d1 [r FT.DEL p74idx p74:1]
+  set ex [r EXISTS p74:1]
+  set d2 [r FT.DEL p74idx p74:1]
+  if {$d1 != 1 || $ex != 0 || $d2 != 0} {
+    r FT.DROPINDEX p74idx DD
+    error "FT.DEL semantics mismatch: d1=$d1 exists=$ex d2=$d2"
+  }
+
+  # Default LIMIT 0 10 when omitted
+  for {set i 10} {$i < 35} {incr i} {
+    r HSET "p74:$i" body "commonterm doc$i"
+  }
+  set r_def [r FT.SEARCH p74idx "commonterm" NOCONTENT]
+  if {[lindex $r_def 0] != 25 || [llength $r_def] != 11} {
+    r FT.DROPINDEX p74idx DD
+    error "Expected default LIMIT 0 10 (total=25, len=11), got total=[lindex $r_def 0] len=[llength $r_def]"
+  }
+
+  # FT.INFO exposes doc_table_size_mb, gc_stats, dialect_stats, number_of_uses
+  set info [r FT.INFO p74idx]
+  array set kv $info
+  foreach req_k {doc_table_size_mb gc_stats dialect_stats number_of_uses total_index_memory_sz_mb} {
+    if {![info exists kv($req_k)]} {
+      r FT.DROPINDEX p74idx DD
+      error "Missing $req_k in FT.INFO"
+    }
+  }
+  r FT.DROPINDEX p74idx DD
 }
 
 # ============================================================

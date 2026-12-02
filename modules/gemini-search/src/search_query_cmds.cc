@@ -141,6 +141,67 @@ struct SearchOptions {
 
 // Pre-extracts sort keys once (O(N)) using sort_indices or doc_store and uses
 // std::partial_sort when LIMIT bounds the needed prefix to top_k < N.
+// Fast path for single-term / prefix queries with LIMIT and no SORTBY/WITHSCORES:
+// slices directly from uint32_t postings without converting or sorting all hits.
+static bool TrySingleTermLimitFastPath(const QueryNode& root, const IndexEntry& entry,
+                                       const SearchOptions& opts,
+                                       const QueryOptions& qopts,
+                                       std::vector<std::string>& out_ids,
+                                       size_t& total_hits_out) {
+  if (root.type != QueryNode::Type::kTextMatch || root.is_phrase ||
+      root.text_terms.size() != 1 || opts.withscores || opts.has_sortby ||
+      opts.has_inkeys || !opts.numeric_filters.empty() || opts.has_geofilter ||
+      entry.doc_store.HasExpiringDocs() || !opts.has_limit ||
+      opts.limit_offset < 0 || opts.limit_count < 0) {
+    return false;
+  }
+  const FieldSpec* fspec = nullptr;
+  if (!root.field_name.empty()) {
+    fspec = entry.spec.FindField(root.field_name);
+    if (!fspec || fspec->type != FieldType::kText) return false;
+  } else {
+    std::unordered_set<std::string> infield_set(qopts.infields.begin(), qopts.infields.end());
+    for (const auto& f : entry.spec.fields) {
+      if (f.type != FieldType::kText) continue;
+      if (!infield_set.empty() && infield_set.find(f.name) == infield_set.end()) continue;
+      if (fspec) return false;  // Multiple target TEXT fields
+      fspec = &f;
+    }
+    if (!fspec) return false;
+  }
+  if (!fspec->phonetic.empty()) return false;
+
+  TextTermModifier mod;
+  if (!root.text_term_mods.empty()) mod = root.text_term_mods[0];
+  if (mod.is_suffix || mod.is_infix || mod.fuzzy_dist > 0 || mod.is_optional) {
+    return false;
+  }
+
+  const auto* tidx = entry.text_indices.Get(fspec->name);
+  if (!tidx) {
+    out_ids.clear();
+    total_hits_out = 0;
+    return true;
+  }
+
+  const std::string& term = root.text_terms[0];
+  size_t off = static_cast<size_t>(opts.limit_offset);
+  size_t cnt = static_cast<size_t>(opts.limit_count);
+  if (mod.is_prefix) {
+    out_ids = tidx->PrefixLookupSlice(term, off, cnt, qopts.max_expansions, total_hits_out);
+    return true;
+  }
+
+  // Exact single term: verify no synonym/stem expansion would alter the result set
+  if (qopts.stem && !entry.synonyms.Expand(term).empty()) return false;
+  if (qopts.stem && !fspec->nostem && IsSupportedStemLanguage(qopts.language) &&
+      term.size() >= qopts.min_stem_len && tidx->HasStemExpansion(term, qopts.language)) {
+    return false;
+  }
+  out_ids = tidx->LookupSlice(term, off, cnt, total_hits_out);
+  return true;
+}
+
 // Fast path for MatchAll (*) + SORTBY + LIMIT without post-filters:
 // scans SortableColumn directly without materializing/sorting all doc_id strings.
 static bool TryMatchAllSortByFastPath(const QueryNode& root, const IndexEntry& entry,
@@ -1030,6 +1091,13 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   }
   qopts.params = nullptr;
 
+  // Match RediSearch default pagination: FT.SEARCH defaults to LIMIT 0 10 when omitted
+  if (!opts.has_limit && !parsed.has_knn) {
+    opts.has_limit = true;
+    opts.limit_offset = 0;
+    opts.limit_count = 10;
+  }
+
   // Collect query terms for HIGHLIGHT/SUMMARIZE
   std::unordered_set<std::string> query_terms;
   if (opts.has_highlight || opts.has_summarize) {
@@ -1643,6 +1711,8 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                 bool used_wand = false;
                 size_t sort_fast_total = 0;
                 bool used_sort_fast = false;
+                size_t slice_fast_total = 0;
+                bool used_slice_fast = false;
                 if (opts.withscores) {
                   used_wand = TryEvaluateWandTopK(parsed.root, e, opts, qopts, scored_results,
                                                   &wand_total);
@@ -1654,9 +1724,13 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                         &e.vector_indices, &e.synonyms);
                   }
                 } else {
-                  used_sort_fast = TryMatchAllSortByFastPath(
-                      parsed.root, e, opts, result_ids, sort_fast_total);
-                  if (!used_sort_fast) {
+                  used_slice_fast = TrySingleTermLimitFastPath(
+                      parsed.root, e, opts, qopts, result_ids, slice_fast_total);
+                  if (!used_slice_fast) {
+                    used_sort_fast = TryMatchAllSortByFastPath(
+                        parsed.root, e, opts, result_ids, sort_fast_total);
+                  }
+                  if (!used_slice_fast && !used_sort_fast) {
                     result_ids = EvaluateQuery(
                         parsed.root, e.spec, e.doc_store, e.tag_indices,
                         e.numeric_indices, e.text_indices, e.geo_indices,
@@ -1855,9 +1929,11 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                     }
                   }
                 } else if (sctx->error.empty()) {
-                  sctx->total_count = used_sort_fast
-                                          ? static_cast<long long>(sort_fast_total)
-                                          : static_cast<long long>(result_ids.size());
+                  sctx->total_count = used_slice_fast
+                                          ? static_cast<long long>(slice_fast_total)
+                                          : (used_sort_fast
+                                                 ? static_cast<long long>(sort_fast_total)
+                                                 : static_cast<long long>(result_ids.size()));
                   if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
                     sctx->count_only = true;
                   } else {
@@ -1865,7 +1941,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                       SortResultIdsByField(result_ids, e, opts, sctx->error);
                     }
                     if (sctx->error.empty()) {
-                      if (opts.has_limit) {
+                      if (opts.has_limit && !used_slice_fast) {
                         SliceByLimit(result_ids, opts.limit_offset, opts.limit_count);
                       }
                       size_t max_sr = GetMaxSearchResults();
@@ -1904,6 +1980,8 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   bool used_wand = false;
   size_t sort_fast_total = 0;
   bool used_sort_fast = false;
+  size_t slice_fast_total = 0;
+  bool used_slice_fast = false;
 
   if (opts.withscores) {
     used_wand = TryEvaluateWandTopK(parsed.root, entry, opts, qopts, scored_results, &wand_total);
@@ -1923,9 +2001,13 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       return RedisModule_ReplyWithError(ctx, eval_error.c_str());
     }
   } else {
-    used_sort_fast = TryMatchAllSortByFastPath(
-        parsed.root, entry, opts, result_ids, sort_fast_total);
-    if (!used_sort_fast) {
+    used_slice_fast = TrySingleTermLimitFastPath(
+        parsed.root, entry, opts, qopts, result_ids, slice_fast_total);
+    if (!used_slice_fast) {
+      used_sort_fast = TryMatchAllSortByFastPath(
+          parsed.root, entry, opts, result_ids, sort_fast_total);
+    }
+    if (!used_slice_fast && !used_sort_fast) {
       result_ids = EvaluateQuery(
           parsed.root, entry.spec, entry.doc_store,
           entry.tag_indices, entry.numeric_indices,
@@ -2127,13 +2209,17 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   } else {
     // Fast-path LIMIT 0 0: total count only without sorting or field loading
     if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
+      long long cnt0 = used_slice_fast ? static_cast<long long>(slice_fast_total)
+                                       : static_cast<long long>(result_ids.size());
       RedisModule_ReplyWithArray(ctx, 1);
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(result_ids.size()));
+      RedisModule_ReplyWithLongLong(ctx, cnt0);
       return REDISMODULE_OK;
     }
-    long long total_hits = used_sort_fast
-                               ? static_cast<long long>(sort_fast_total)
-                               : static_cast<long long>(result_ids.size());
+    long long total_hits = used_slice_fast
+                               ? static_cast<long long>(slice_fast_total)
+                               : (used_sort_fast
+                                      ? static_cast<long long>(sort_fast_total)
+                                      : static_cast<long long>(result_ids.size()));
     // SORTBY
     if (opts.has_sortby && !used_sort_fast) {
       std::string sort_err;
@@ -2143,7 +2229,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
 
     // LIMIT
-    if (opts.has_limit) {
+    if (opts.has_limit && !used_slice_fast) {
       SliceByLimit(result_ids, opts.limit_offset, opts.limit_count);
     }
 

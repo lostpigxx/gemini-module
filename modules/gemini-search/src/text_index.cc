@@ -237,7 +237,16 @@ void TextIndex::Add(const std::string& doc_id, const std::string& text,
   auto& fwd = doc_terms_[did];
   fwd.reserve(tf_map.size());
   for (auto& [term, info] : tf_map) {
-    fwd.push_back(term);
+    uint32_t tid = 0;
+    auto tit = term_str_to_id_.find(term);
+    if (tit != term_str_to_id_.end()) {
+      tid = tit->second;
+    } else {
+      tid = static_cast<uint32_t>(term_id_to_str_.size());
+      term_id_to_str_.push_back(term);
+      term_str_to_id_.emplace(term, tid);
+    }
+    fwd.push_back(tid);
     auto& vec = postings_[term];
     if (vec.empty()) {
       sorted_terms_.insert(term);
@@ -286,7 +295,9 @@ void TextIndex::Remove(const std::string& doc_id) {
   live_docs_--;
   UpdateAvgDocLen();
 
-  for (const auto& term : doc_terms_[did]) {
+  for (uint32_t tid : doc_terms_[did]) {
+    if (tid >= term_id_to_str_.size()) continue;
+    const std::string& term = term_id_to_str_[tid];
     auto pit = postings_.find(term);
     if (pit == postings_.end()) continue;
     auto& vec = pit->second;
@@ -583,6 +594,72 @@ std::vector<std::string> TextIndex::Lookup(const std::string& term) const {
   return ids;
 }
 
+std::vector<std::string> TextIndex::LookupSlice(const std::string& term,
+                                                size_t offset, size_t count,
+                                                size_t& total_hits) const {
+  total_hits = 0;
+  auto it = postings_.find(term);
+  if (it == postings_.end() || it->second.empty()) return {};
+  const auto& posts = it->second;
+  total_hits = posts.size();
+  if (offset >= total_hits || count == 0) return {};
+  size_t take = std::min(count, total_hits - offset);
+  std::vector<std::string> ids;
+  ids.reserve(take);
+  for (size_t i = offset; i < offset + take; i++) {
+    ids.push_back(id_to_str_[posts[i].doc_id]);
+  }
+  return ids;
+}
+
+std::vector<std::string> TextIndex::PrefixLookupSlice(
+    const std::string& prefix, size_t offset, size_t count,
+    size_t max_expansions, size_t& total_hits) const {
+  total_hits = 0;
+  if (prefix.size() < 2) return {};
+  std::vector<const gemini_search::RmVector<Posting>*> lists;
+  size_t matched = 0;
+  for (auto it = sorted_terms_.lower_bound(prefix); it != sorted_terms_.end(); ++it) {
+    if (it->size() < prefix.size() || it->compare(0, prefix.size(), prefix) != 0) break;
+    auto pit = postings_.find(*it);
+    if (pit != postings_.end() && !pit->second.empty()) {
+      lists.push_back(&pit->second);
+    }
+    if (++matched >= max_expansions) break;
+  }
+  if (lists.empty()) return {};
+  if (lists.size() == 1) {
+    const auto& posts = *lists[0];
+    total_hits = posts.size();
+    if (offset >= total_hits || count == 0) return {};
+    size_t take = std::min(count, total_hits - offset);
+    std::vector<std::string> ids;
+    ids.reserve(take);
+    for (size_t i = offset; i < offset + take; i++) {
+      ids.push_back(id_to_str_[posts[i].doc_id]);
+    }
+    return ids;
+  }
+  std::vector<uint32_t> merged;
+  size_t est = 0;
+  for (const auto* l : lists) est += l->size();
+  merged.reserve(est);
+  for (const auto* l : lists) {
+    for (const auto& p : *l) merged.push_back(p.doc_id);
+  }
+  std::sort(merged.begin(), merged.end());
+  merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+  total_hits = merged.size();
+  if (offset >= total_hits || count == 0) return {};
+  size_t take = std::min(count, total_hits - offset);
+  std::vector<std::string> ids;
+  ids.reserve(take);
+  for (size_t i = offset; i < offset + take; i++) {
+    ids.push_back(id_to_str_[merged[i]]);
+  }
+  return ids;
+}
+
 bool TextIndex::HasStemExpansion(const std::string& term,
                                  const std::string& language) const {
   std::string stemmed = StemWord(term, language);
@@ -875,10 +952,10 @@ std::vector<std::string> TextIndex::PhraseLookup(
   std::vector<std::string> result;
   for (const auto& first_p : *all_posts[0]) {
     uint32_t did = first_p.doc_id;
-    if (first_p.positions.Empty()) continue;
+    bool missing_positions = first_p.positions.Empty();
     std::vector<std::vector<int>> pos_lists;
-    pos_lists.reserve(all_posts.size());
-    {
+    if (!missing_positions) {
+      pos_lists.reserve(all_posts.size());
       std::vector<int> p0;
       p0.reserve(first_p.positions.Size());
       for (size_t pi = 0; pi < first_p.positions.Size(); pi++) {
@@ -892,19 +969,24 @@ std::vector<std::string> TextIndex::PhraseLookup(
       auto pos = std::lower_bound(
           vec.begin(), vec.end(), did,
           [](const Posting& a, uint32_t id) { return a.doc_id < id; });
-      if (pos == vec.end() || pos->doc_id != did || pos->positions.Empty()) {
+      if (pos == vec.end() || pos->doc_id != did) {
         has_all = false;
         break;
       }
-      std::vector<int> pt;
-      pt.reserve(pos->positions.Size());
-      for (size_t pi = 0; pi < pos->positions.Size(); pi++) {
-        pt.push_back(pos->positions.At(pi));
+      if (pos->positions.Empty()) {
+        missing_positions = true;
+      } else if (!missing_positions) {
+        std::vector<int> pt;
+        pt.reserve(pos->positions.Size());
+        for (size_t pi = 0; pi < pos->positions.Size(); pi++) {
+          pt.push_back(pos->positions.At(pi));
+        }
+        pos_lists.push_back(std::move(pt));
       }
-      pos_lists.push_back(std::move(pt));
     }
     if (!has_all) continue;
-    if (CheckPhrasePositions(pos_lists, slop, inorder)) {
+    // When indexed with NOOFFSETS, positions are absent; gracefully degrade to term intersection.
+    if (missing_positions || CheckPhrasePositions(pos_lists, slop, inorder)) {
       result.push_back(id_to_str_[did]);
     }
   }
@@ -1035,6 +1117,34 @@ size_t TextIndex::NumTerms() const { return postings_.size(); }
 
 size_t TextIndex::NumDocs() const { return live_docs_; }
 
+size_t TextIndex::MemoryUsage() const {
+  size_t bytes = sizeof(*this);
+  bytes += id_to_str_.capacity() * sizeof(std::string);
+  for (const auto& s : id_to_str_) bytes += s.capacity();
+  bytes += doc_lengths_.capacity() * sizeof(int);
+  bytes += alive_.capacity() * sizeof(uint8_t);
+  bytes += free_ids_.capacity() * sizeof(uint32_t);
+  bytes += doc_terms_.capacity() * sizeof(gemini_search::RmVector<uint32_t>);
+  for (const auto& v : doc_terms_) bytes += v.capacity() * sizeof(uint32_t);
+  bytes += str_to_id_.bucket_count() * sizeof(void*) +
+           str_to_id_.size() * (sizeof(std::pair<const std::string, uint32_t>) + sizeof(void*));
+  bytes += term_id_to_str_.capacity() * sizeof(std::string);
+  for (const auto& s : term_id_to_str_) bytes += s.capacity();
+  bytes += postings_.bucket_count() * sizeof(void*);
+  for (const auto& [term, posts] : postings_) {
+    bytes += sizeof(std::pair<const std::string, gemini_search::RmVector<Posting>>) +
+             sizeof(void*) + term.capacity();
+    bytes += posts.capacity() * sizeof(Posting);
+    for (const auto& p : posts) {
+      if (p.positions.extra) {
+        bytes += sizeof(gemini_search::RmVector<int>) +
+                 p.positions.extra->capacity() * sizeof(int);
+      }
+    }
+  }
+  return bytes;
+}
+
 void TextIndex::Clear() {
   id_to_str_.clear();
   doc_lengths_.clear();
@@ -1042,6 +1152,8 @@ void TextIndex::Clear() {
   doc_terms_.clear();
   free_ids_.clear();
   str_to_id_.clear();
+  term_id_to_str_.clear();
+  term_str_to_id_.clear();
   live_docs_ = 0;
   total_doc_len_ = 0;
   avg_doc_len_ = 0.0;

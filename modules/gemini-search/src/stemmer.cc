@@ -211,9 +211,18 @@ std::string StemEnglish(const std::string& word) {
         }
         break;
       case 'l':
-        ReplaceSuffix(w, "bli", "ble", r1) || ReplaceSuffix(w, "alli", "al", r1) ||
-            ReplaceSuffix(w, "entli", "ent", r1) || ReplaceSuffix(w, "eli", "e", r1) ||
-            ReplaceSuffix(w, "ousli", "ous", r1);
+        if (!(ReplaceSuffix(w, "bli", "ble", r1) || ReplaceSuffix(w, "alli", "al", r1) ||
+              ReplaceSuffix(w, "entli", "ent", r1) || ReplaceSuffix(w, "eli", "e", r1) ||
+              ReplaceSuffix(w, "ousli", "ous", r1))) {
+          if (EndsWith(w, "li") && w.size() >= 3 && w.size() - 2 >= r1) {
+            char prev = w[w.size() - 3];
+            if (prev == 'c' || prev == 'd' || prev == 'e' || prev == 'g' ||
+                prev == 'h' || prev == 'k' || prev == 'm' || prev == 'n' ||
+                prev == 'r' || prev == 't') {
+              w.resize(w.size() - 2);
+            }
+          }
+        }
         break;
       case 'o':
         ReplaceSuffix(w, "ization", "ize", r1) || ReplaceSuffix(w, "ation", "ate", r1) ||
@@ -229,13 +238,6 @@ std::string StemEnglish(const std::string& word) {
         break;
       case 'u':
         ReplaceSuffix(w, "fulli", "ful", r1);
-        break;
-      case 'i':
-        ReplaceSuffix(w, "li", "", r1) &&
-            (w.size() >= 1 &&
-             (w.back() == 'c' || w.back() == 'd' || w.back() == 'e' || w.back() == 'g' ||
-              w.back() == 'h' || w.back() == 'k' || w.back() == 'm' || w.back() == 'n' ||
-              w.back() == 'r' || w.back() == 't'));
         break;
     }
   }
