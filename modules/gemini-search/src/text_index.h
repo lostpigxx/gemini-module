@@ -107,6 +107,7 @@ class TextIndex {
   gemini_search::RmVector<uint32_t> free_ids_;
   gemini_search::RmUnorderedMap<std::string, uint32_t> str_to_id_;
   gemini_search::RmVector<std::string> term_id_to_str_;
+  gemini_search::RmVector<uint32_t> free_term_ids_;
   gemini_search::RmUnorderedMap<std::string, uint32_t> term_str_to_id_;
   size_t live_docs_ = 0;
   uint64_t total_doc_len_ = 0;
@@ -234,6 +235,7 @@ class TextIndex {
 
   size_t NumTerms() const;
   size_t NumDocs() const;
+  size_t TermTableSize() const { return term_id_to_str_.size(); }
   size_t MemoryUsage() const;
   void Clear();
 

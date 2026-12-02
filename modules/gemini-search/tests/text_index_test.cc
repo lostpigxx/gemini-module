@@ -411,3 +411,35 @@ TEST(TextIndexWandTest, ConcurrentSearchTopKAfterRemoveThreadSafe) {
   for (auto& th : threads) th.join();
   EXPECT_EQ(failures.load(), 0);
 }
+
+TEST(TextIndexPhase75Test, HighCardinalityTermIdSlotReuse) {
+  TextIndex idx;
+  // Sliding window of 50 docs, each with 5 unique high-cardinality tokens (e.g. UUIDs/order IDs),
+  // churned across 5,000 total documents (25,000 distinct tokens over lifetime).
+  constexpr int kWindow = 50;
+  constexpr int kTotal = 5000;
+  for (int i = 0; i < kTotal; i++) {
+    if (i >= kWindow) {
+      idx.Remove("doc:" + std::to_string(i - kWindow));
+    }
+    std::string text = "sharedtoken uniq" + std::to_string(i) + "a uniq" + std::to_string(i) +
+                       "b uniq" + std::to_string(i) + "c uniq" + std::to_string(i) + "d";
+    idx.Add("doc:" + std::to_string(i), text);
+  }
+  EXPECT_EQ(idx.NumDocs(), static_cast<size_t>(kWindow));
+  // Active unique terms = 1 shared + 50 * 4 = 201; term table must reuse freed slots and stay bounded
+  EXPECT_EQ(idx.NumTerms(), static_cast<size_t>(1 + kWindow * 4));
+  EXPECT_LE(idx.TermTableSize(), static_cast<size_t>(1 + (kWindow + 2) * 4));
+
+  // Verify lookups for live docs still work and evicted docs are gone
+  EXPECT_EQ(idx.Lookup("sharedtoken").size(), static_cast<size_t>(kWindow));
+  EXPECT_EQ(idx.Lookup("uniq4999a").size(), 1u);
+  EXPECT_TRUE(idx.Lookup("uniq0a").empty());
+
+  // Remove remaining docs and verify postings + terms drop to 0
+  for (int i = kTotal - kWindow; i < kTotal; i++) {
+    idx.Remove("doc:" + std::to_string(i));
+  }
+  EXPECT_EQ(idx.NumDocs(), 0u);
+  EXPECT_EQ(idx.NumTerms(), 0u);
+}

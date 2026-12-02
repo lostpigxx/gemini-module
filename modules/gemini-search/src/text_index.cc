@@ -241,6 +241,11 @@ void TextIndex::Add(const std::string& doc_id, const std::string& text,
     auto tit = term_str_to_id_.find(term);
     if (tit != term_str_to_id_.end()) {
       tid = tit->second;
+    } else if (!free_term_ids_.empty()) {
+      tid = free_term_ids_.back();
+      free_term_ids_.pop_back();
+      term_id_to_str_[tid] = term;
+      term_str_to_id_.emplace(term, tid);
     } else {
       tid = static_cast<uint32_t>(term_id_to_str_.size());
       term_id_to_str_.push_back(term);
@@ -324,6 +329,9 @@ void TextIndex::Remove(const std::string& doc_id) {
       term_stats_.erase(term);
       sorted_terms_.erase(term);
       reversed_terms_.erase(std::string(term.rbegin(), term.rend()));
+      term_str_to_id_.erase(term);
+      std::string().swap(term_id_to_str_[tid]);
+      free_term_ids_.push_back(tid);
     }
   }
 
@@ -1130,6 +1138,9 @@ size_t TextIndex::MemoryUsage() const {
            str_to_id_.size() * (sizeof(std::pair<const std::string, uint32_t>) + sizeof(void*));
   bytes += term_id_to_str_.capacity() * sizeof(std::string);
   for (const auto& s : term_id_to_str_) bytes += s.capacity();
+  bytes += free_term_ids_.capacity() * sizeof(uint32_t);
+  bytes += term_str_to_id_.bucket_count() * sizeof(void*) +
+           term_str_to_id_.size() * (sizeof(std::pair<const std::string, uint32_t>) + sizeof(void*));
   bytes += postings_.bucket_count() * sizeof(void*);
   for (const auto& [term, posts] : postings_) {
     bytes += sizeof(std::pair<const std::string, gemini_search::RmVector<Posting>>) +
@@ -1153,6 +1164,7 @@ void TextIndex::Clear() {
   free_ids_.clear();
   str_to_id_.clear();
   term_id_to_str_.clear();
+  free_term_ids_.clear();
   term_str_to_id_.clear();
   live_docs_ = 0;
   total_doc_len_ = 0;
