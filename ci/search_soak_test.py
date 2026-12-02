@@ -35,7 +35,7 @@ class RespError(Exception):
 
 
 class RespClient:
-    def __init__(self, host, port, timeout=30.0):
+    def __init__(self, host, port, timeout=60.0):
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.f = self.sock.makefile("rb")
 
@@ -135,7 +135,7 @@ def start_redis(module_path, port, workdir):
         "--loadmodule", os.path.abspath(module_path),
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    for _ in range(100):
+    for _ in range(600):
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                 return proc
@@ -159,6 +159,19 @@ def connect_with_proto(port):
         except Exception:
             proto = 2
     return cli, proto
+
+
+def wait_ready(cli, timeout=60.0):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        try:
+            if cli.cmd("PING") == "PONG":
+                return
+        except RespError as e:
+            if "LOADING" not in str(e):
+                raise
+        time.sleep(0.1)
+    raise RuntimeError("Redis did not finish LOADING within timeout")
 
 
 def wait_bgsave(cli, timeout=60.0):
@@ -282,18 +295,38 @@ def main():
         checks = 0
         bgsaves = 0
         query_lat_ms = []
-        deadline = time.monotonic() + duration
-        next_bgsave = time.monotonic() + max(8.0, duration / 3.0)
+        soak_start = time.monotonic()
+        deadline = soak_start + duration
+        next_bgsave = soak_start + max(8.0, min(180.0, duration / 3.0))
+        next_report = soak_start + 60.0
 
         while time.monotonic() < deadline:
             now = time.monotonic()
+            if now >= next_report:
+                mi_now = cli.info_dict("memory")
+                u_mb = int(mi_now["used_memory"]) / 1048576.0
+                r_mb = int(mi_now["used_memory_rss"]) / 1048576.0
+                d_mb = (int(mi_now["used_memory"]) - mem_start) / 1048576.0
+                cur_p50 = cur_p95 = 0.0
+                if query_lat_ms:
+                    s_lat = sorted(query_lat_ms[-2000:])
+                    cur_p50 = s_lat[len(s_lat) // 2]
+                    cur_p95 = s_lat[int(len(s_lat) * 0.95)]
+                print(
+                    f"[t={int(now - soak_start):4d}s] ops={ops} checks={checks} bgsaves={bgsaves} "
+                    f"live={len(expected_cats)} vec={len(vec_keys)} "
+                    f"used={u_mb:.2f}MB ({d_mb:+.2f}MB) rss={r_mb:.2f}MB "
+                    f"p50={cur_p50:.2f}ms p95={cur_p95:.2f}ms",
+                    flush=True,
+                )
+                next_report = now + 60.0
             if do_bgsave and now >= next_bgsave:
                 try:
                     cli.cmd("BGSAVE")
                     bgsaves += 1
                 except RespError:
                     pass  # already in progress
-                next_bgsave = now + max(10.0, duration / 3.0)
+                next_bgsave = now + max(10.0, min(300.0, duration / 3.0))
 
             action = rng.random()
             if action < 0.30:
@@ -467,6 +500,7 @@ def main():
             t_rst = time.monotonic()
             proc = start_redis(module_path, port, workdir)
             cli, _ = connect_with_proto(port)
+            wait_ready(cli, timeout=120.0)
             restart_s = time.monotonic() - t_rst
             post_total = cli.cmd("FT.SEARCH", "soak_hash", "*", "LIMIT", "0", "0")
             if int(post_total[0]) != len(expected_cats):
