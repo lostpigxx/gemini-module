@@ -480,7 +480,10 @@ def test_search_cluster_phase67(
 
     for idx, n in enumerate(nodes):
         syn = n.execute_command("FT.SYNDUMP", "p67_alias")
-        assert "g1" in syn and "fast" in syn and "quick" in syn, f"Node{idx} syndump mismatch: {syn}"
+        syn_map = kv_list_to_dict(syn)
+        assert syn_map.get("fast") == ["g1"] and syn_map.get("quick") == ["g1"], (
+            f"Node{idx} syndump mismatch: {syn}"
+        )
         dd = sorted(n.execute_command("FT.DICTDUMP", "p67_dict"))
         assert dd == ["gemini", "redis"], f"Node{idx} dictdump mismatch: {dd}"
 
@@ -1111,15 +1114,16 @@ def test_search_cluster_phase69(
         skew_cmd = ["FT.SEARCH", "p69_skew", "hotterm | rareterm", "WITHSCORES", "LIMIT", "0", "30", "DIALECT", "2"]
         exp_skew = sa.execute_command(*skew_cmd)
         got_skew = nodes[2].execute_command(*skew_cmd)
-        assert got_skew[0] == exp_skew[0] == 30, f"Skew count mismatch: {got_skew[0]} vs {exp_skew[0]}"
+        assert got_skew[0] == exp_skew[0] == 100, f"Skew count mismatch: {got_skew[0]} vs {exp_skew[0]}"
+        assert len(got_skew) == len(exp_skew) == 1 + 30 * 3
         for ri in range(30):
-            exp_id = exp_skew[1 + ri * 2]
-            got_id = got_skew[1 + ri * 2]
-            exp_fields = parse_kv_list(exp_skew[2 + ri * 2])
-            got_fields = parse_kv_list(got_skew[2 + ri * 2])
+            exp_id = exp_skew[1 + ri * 3]
+            got_id = got_skew[1 + ri * 3]
+            exp_score = float(exp_skew[2 + ri * 3])
+            got_score = float(got_skew[2 + ri * 3])
             assert got_id == exp_id, f"[BM25 DFS skew] rank {ri} doc_id mismatch: got={got_id} exp={exp_id}"
-            assert abs(float(got_fields["__search_score"]) - float(exp_fields["__search_score"])) <= 1e-6, (
-                f"[BM25 DFS skew] rank {ri} score mismatch: {got_fields['__search_score']} vs {exp_fields['__search_score']}"
+            assert abs(got_score - exp_score) <= 1e-6, (
+                f"[BM25 DFS skew] rank {ri} score mismatch: {got_score} vs {exp_score}"
             )
 
         # Reset CLUSTER_BM25_DFS back to default 0
@@ -1261,15 +1265,20 @@ def test_search_cluster_phase70(
     nodes_raw = [redis.Redis(host="127.0.0.1", port=p, decode_responses=False) for p in ports]
 
     def rows_to_dicts(raw_rows):
+        if raw_rows and isinstance(raw_rows[0], int):
+            raw_rows = raw_rows[1:]
         out = []
         for row in raw_rows:
             d = {}
             for i in range(0, len(row), 2):
                 k = row[i].decode() if isinstance(row[i], bytes) else str(row[i])
+                val = row[i + 1]
                 if k == "emb":
-                    d[k] = row[i + 1]
+                    d[k] = val
+                elif isinstance(val, list):
+                    d[k] = [x.decode() if isinstance(x, bytes) else str(x) for x in val]
                 else:
-                    v = row[i + 1].decode() if isinstance(row[i + 1], bytes) else str(row[i + 1])
+                    v = val.decode() if isinstance(val, bytes) else str(val)
                     d[k] = v
             out.append(d)
         return out
@@ -1347,12 +1356,12 @@ def test_search_cluster_phase70(
             assert abs(float(g["std_p"]) - float(e["std_p"])) <= 1e-3
             assert g["cd_u"] == e["cd_u"]
             assert abs(float(g["cdi_u"]) - float(e["cd_u"])) <= max(4.0, float(e["cd_u"]) * 0.05)
-            assert sorted(g["skus"].split(",")) == sorted(e["skus"].split(","))
+            assert sorted(g["skus"]) == sorted(e["skus"])
             assert g["top_sku"] == e["top_sku"]
             assert abs(float(g["p90"]) - float(e["p90"])) <= 1e-5
             assert abs(float(g["rev_per_doc"]) - float(e["rev_per_doc"])) <= 1e-3
-            samp_items = g["samp"].split(",")
-            sku_pool = set(e["skus"].split(","))
+            samp_items = g["samp"]
+            sku_pool = set(e["skus"])
             assert len(samp_items) == 5 and all(s in sku_pool for s in samp_items)
 
         # ── 2. Pure projection / APPLY / FILTER / SORTBY / LIMIT without GROUPBY ──
@@ -1413,15 +1422,15 @@ def test_search_cluster_phase70(
         ]
         # Open cursor on node 0
         first_batch, cid = nodes[0].execute_command(*cur_cmd)
-        assert cid > 0 and len(first_batch) == 2
+        assert cid > 0 and first_batch[0] == 2 and len(first_batch) == 3
         collected = rows_to_dicts(first_batch)
         # Read batch 2 from node 1 (transparent cross-node RPC forward to node 0)
         b2, cid2 = nodes[1].execute_command("FT.CURSOR", "READ", "p70_agg", str(cid), "COUNT", "2")
-        assert cid2 == cid and len(b2) == 2
+        assert cid2 == cid and b2[0] == 2 and len(b2) == 3
         collected.extend(rows_to_dicts(b2))
         # Read batch 3 from node 2 -> exhausts cursor -> returns next_cid == 0
         b3, cid3 = nodes[2].execute_command("FT.CURSOR", "READ", "p70_agg", str(cid), "COUNT", "5")
-        assert cid3 == 0 and len(b3) == 2
+        assert cid3 == 0 and b3[0] == 2 and len(b3) == 3
         collected.extend(rows_to_dicts(b3))
         assert [r["cat"] for r in collected] == sorted(cats)
         assert all(int(r["cnt"]) == 200 for r in collected)
@@ -1740,7 +1749,7 @@ def test_search_cluster_phase71(
         info_rec = parse_kv_list(ha_nodes[0].execute_command("FT.INFO", "p71_ha"))
         assert int(info_rec["num_docs"]) == 300, f"Post-failover FT.INFO mismatch: {info_rec}"
         top10 = ha_nodes[0].execute_command("FT.SEARCH", "p71_ha", "*", "SORTBY", "price", "ASC", "LIMIT", "0", "10")
-        assert top10[0] == 10 and len(top10) == 1 + 10 * 2 and top10[1] == "p71ha:000", (
+        assert top10[0] == 300 and len(top10) == 1 + 10 * 2 and top10[1] == "p71ha:000", (
             f"Unexpected post-failover SORTBY top10: {top10[:5]}"
         )
 

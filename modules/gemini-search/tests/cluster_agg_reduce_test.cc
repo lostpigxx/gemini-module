@@ -20,9 +20,16 @@ namespace {
 std::vector<std::string> SplitCsvSorted(const std::string& s) {
   std::vector<std::string> out;
   if (s.empty()) return out;
-  std::stringstream ss(s);
+  char delim = ',';
+  std::string body = s;
+  if (s[0] == '\x1E') {
+    delim = '\x1F';
+    body = s.substr(1);
+    if (body.empty()) return out;
+  }
+  std::stringstream ss(body);
   std::string item;
-  while (std::getline(ss, item, ',')) {
+  while (std::getline(ss, item, delim)) {
     out.push_back(item);
   }
   std::sort(out.begin(), out.end());
