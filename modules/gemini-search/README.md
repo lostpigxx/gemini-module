@@ -94,7 +94,9 @@ redis-cli FT.AGGREGATE items '*' GROUPBY 0 REDUCE AVG 1 @price AS avg_price
 
 - **Memory Accounting & Eviction**: All core index structures are allocated via `RedisModule_Alloc` and tracked in Redis `used_memory` / `maxmemory`. Index metadata is persisted via `aux_save2` (no bare Redis DB keys), so `allkeys-lru` / `volatile-lru` evictions cleanly remove evicted documents via keyspace callbacks without evicting index metadata, and `noeviction` safely rejects writes via `deny-oom`.
 - **AOF Rewrite (`BGREWRITEAOF`)**: Keep Redis 7's default `aof-use-rdb-preamble yes` when using `BGREWRITEAOF` so the rewritten AOF preserves `aux_save2` index metadata and HNSW graphs.
-- **Default Pagination**: `FT.SEARCH` defaults to `LIMIT 0 10` when `LIMIT` is omitted (matching RediSearch).
+- **Replication (`repl-diskless-sync`)**: Redis 7 defaults to `repl-diskless-sync-delay 5` (5 seconds before sending the initial RDB snapshot to a newly connected replica). Wait for `master_link_status:up` (or `WAIT 1 <timeout>`) before querying `FT._LIST` / `FT.SEARCH` on a newly attached replica.
+- **Default Pagination & Scorer**: `FT.SEARCH` defaults to `LIMIT 0 10` when `LIMIT` is omitted; default scorer (`BM25`) and dialect (`2`) can be configured via `FT.CONFIG SET DEFAULT_SCORER <BM25|TFIDF|TFIDF.DOCNORM|DISMAX|DOCSCORE>` and `FT.CONFIG SET DEFAULT_DIALECT <1|2>`.
+- **Quoted Phrase vs `SLOP`**: Quoted phrases (`"alpha beta"`) match exact adjacent terms (`slop=0, inorder=true`, ignoring outer `SLOP`, matching RediSearch); use `@field:(alpha beta) SLOP n` or unquoted `alpha beta SLOP n` for proximity matching.
 
 ## Testing & Further Reading
 

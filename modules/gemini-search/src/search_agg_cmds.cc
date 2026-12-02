@@ -760,12 +760,51 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
   return true;
 }
 
+static std::vector<std::string> BuildAggFieldOrder(
+    const std::vector<PipelineStage>& stages) {
+  std::vector<std::string> order;
+  std::unordered_set<std::string> seen;
+  auto Add = [&](const std::string& name) {
+    if (!name.empty() && seen.insert(name).second) order.push_back(name);
+  };
+  for (const auto& st : stages) {
+    if (st.type == PipelineStageType::kGroupby) {
+      for (const auto& gf : st.groupby_fields) Add(gf);
+      for (const auto& rd : st.reducers) Add(rd.alias);
+    } else if (st.type == PipelineStageType::kApply) {
+      Add(st.apply_alias);
+    }
+  }
+  return order;
+}
+
+static std::vector<std::string> OrderAggRowKeys(
+    const AggRow& row, const std::vector<std::string>& preferred_order) {
+  std::vector<std::string> keys;
+  keys.reserve(row.size());
+  std::unordered_set<std::string> emitted;
+  for (const auto& k : preferred_order) {
+    if (row.find(k) != row.end() && emitted.insert(k).second) {
+      keys.push_back(k);
+    }
+  }
+  std::vector<std::string> rest;
+  for (const auto& [k, v] : row) {
+    (void)v;
+    if (emitted.find(k) == emitted.end()) rest.push_back(k);
+  }
+  std::sort(rest.begin(), rest.end());
+  keys.insert(keys.end(), rest.begin(), rest.end());
+  return keys;
+}
+
 struct AsyncAggContext {
   RedisModuleBlockedClient* bc = nullptr;
   std::mutex mu;
   bool cancelled = false;
   std::string error;
   std::vector<AggRow> rows;
+  std::vector<std::string> preferred_order;
 };
 
 BlockedClientRegistry<AsyncAggContext> g_active_async_aggs;
@@ -791,10 +830,7 @@ int AsyncAggReplyCb(RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) {
   RedisModule_ReplyWithArray(c, 1 + static_cast<long>(r.rows.size()));
   RedisModule_ReplyWithLongLong(c, static_cast<long long>(r.rows.size()));
   for (const auto& row : r.rows) {
-    std::vector<std::string> keys;
-    keys.reserve(row.size());
-    for (const auto& [k, v] : row) keys.push_back(k);
-    std::sort(keys.begin(), keys.end());
+    auto keys = OrderAggRowKeys(row, r.preferred_order);
     RedisModule_ReplyWithArray(c, static_cast<long>(keys.size()) * 2);
     for (const auto& k : keys) {
       RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
@@ -957,6 +993,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (!with_cursor && RedisModule_BlockClient && RedisModule_UnblockClient &&
       async_min > 0 && doc_count >= async_min) {
     auto actx = std::make_shared<AsyncAggContext>();
+    actx->preferred_order = BuildAggFieldOrder(stages);
     // Pass timeout=0 because worker enforces qopts.deadline_ms and unblocks via BlockedClientRegistry
     RedisModuleBlockedClient* bc =
         RedisModule_BlockClient(ctx, AsyncAggReplyCb, AsyncAggTimeoutCb, AsyncAggFreeCb, 0);
@@ -1151,12 +1188,11 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
     RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.next_cursor_id));
   } else {
+    auto preferred_order = BuildAggFieldOrder(stages);
     RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(rows.size()));
     RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
     for (auto& row : rows) {
-      std::vector<std::string> keys;
-      for (auto& [k, v] : row) keys.push_back(k);
-      std::sort(keys.begin(), keys.end());
+      auto keys = OrderAggRowKeys(row, preferred_order);
       RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
       for (auto& k : keys) {
         RedisModule_ReplyWithCString(ctx, k.c_str());

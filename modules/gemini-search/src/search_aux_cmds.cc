@@ -725,7 +725,17 @@ int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         return RedisModule_ReplyWithError(ctx, "ERR unknown config parameter");
       }
     }
-    if (param == "ON_TIMEOUT") {
+    if (param == "DEFAULT_SCORER") {
+      std::string up = val;
+      for (auto& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      if (up == "BM25STD") up = "BM25";
+      if (up != "BM25" && up != "TFIDF" && up != "TFIDF.DOCNORM" &&
+          up != "DISMAX" && up != "DOCSCORE") {
+        return RedisModule_ReplyWithError(
+            ctx, "ERR DEFAULT_SCORER must be BM25, TFIDF, TFIDF.DOCNORM, DISMAX, or DOCSCORE");
+      }
+      val = up;
+    } else if (param == "ON_TIMEOUT") {
       if (MatchArg(val, "FAIL")) val = "FAIL";
       else if (MatchArg(val, "RETURN")) val = "RETURN";
       else return RedisModule_ReplyWithError(ctx, "ERR ON_TIMEOUT must be FAIL or RETURN");

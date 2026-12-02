@@ -261,6 +261,10 @@ def test_psync_and_live_replication(json_so: str, search_so: str, workdir: str) 
 
         assert mc.cmd("WAIT", "1", "5000") >= 1
 
+        # Verify FT._LIST on Replica immediately after PSYNC completes
+        r_list = rc.cmd("FT._LIST")
+        assert r_list == ["h_idx", "j_idx"], f"Replica FT._LIST mismatch right after PSYNC: {r_list}"
+
         # Verify full PSYNC parity for both ON HASH and ON JSON + HNSW KNN
         assert int(kv_to_dict(rc.cmd("FT.INFO", "h_idx"))["num_docs"]) == 100
         assert int(kv_to_dict(rc.cmd("FT.INFO", "j_idx"))["num_docs"]) == 100

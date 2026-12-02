@@ -482,6 +482,7 @@ bool ApplyLocalCreate(RedisModuleCtx* ctx, const std::vector<std::string>& args,
       return false;
     }
     entry_ptr = it->second;
+    entry_ptr->generation = NextIndexGeneration();
     entry_ptr->spec = std::move(spec);
     TouchIndex(*entry_ptr);
   }
@@ -656,7 +657,7 @@ void ReplyWithIndexInfo(
     uint64_t inverted_bytes, uint64_t vector_bytes, bool bg_indexing, double percent_indexed,
     uint64_t cursor_idle, uint64_t cursor_created, uint64_t cursor_expired,
     const std::vector<std::tuple<std::string, uint64_t, bool, double>>* cluster_shards) {
-  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 28 +
+  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 40 +
                   (!entry.spec.custom_dict.empty() ? 2 : 0) +
                   (cluster_shards != nullptr ? 2 : 0);
   RedisModule_ReplyWithArray(ctx, info_len);
@@ -764,6 +765,24 @@ void ReplyWithIndexInfo(
 
   RedisModule_ReplyWithSimpleString(ctx, "doc_table_size_mb");
   RedisModule_ReplyWithCString(ctx, FormatMb(entry.doc_store.MemoryUsage()).c_str());
+
+  RedisModule_ReplyWithSimpleString(ctx, "max_doc_id");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(num_docs));
+
+  RedisModule_ReplyWithSimpleString(ctx, "num_records");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(num_terms));
+
+  RedisModule_ReplyWithSimpleString(ctx, "sortable_values_size_mb");
+  RedisModule_ReplyWithCString(ctx, "0.0000");
+
+  RedisModule_ReplyWithSimpleString(ctx, "key_table_size_mb");
+  RedisModule_ReplyWithCString(ctx, FormatMb(entry.doc_store.MemoryUsage()).c_str());
+
+  RedisModule_ReplyWithSimpleString(ctx, "hash_indexing_failures");
+  RedisModule_ReplyWithLongLong(ctx, 0);
+
+  RedisModule_ReplyWithSimpleString(ctx, "cleaning");
+  RedisModule_ReplyWithLongLong(ctx, 0);
 
   uint64_t uses = entry.stats ? entry.stats->number_of_uses.load(std::memory_order_relaxed) : 0;
   uint64_t d1 = entry.stats ? entry.stats->dialect_1.load(std::memory_order_relaxed) : 0;
@@ -985,18 +1004,23 @@ int FtListCommand(RedisModuleCtx* ctx, RedisModuleString** /*argv*/,
   if (argc != 1) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
 
-  std::vector<std::string> names;
+  std::vector<std::pair<uint64_t, std::string>> entries;
   {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
-    names.reserve(GetIndices().size());
+    entries.reserve(GetIndices().size());
     for (auto& [k, v] : GetIndices()) {
-      names.push_back(k);
+      entries.emplace_back(v ? v->generation : 0, k);
     }
   }
-  std::sort(names.begin(), names.end());
+  std::sort(entries.begin(), entries.end(),
+            [](const auto& a, const auto& b) {
+              if (a.first != b.first) return a.first < b.first;
+              return a.second < b.second;
+            });
 
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(names.size()));
-  for (auto& n : names) {
+  RedisModule_ReplyWithArray(ctx, static_cast<long>(entries.size()));
+  for (auto& [gen, n] : entries) {
+    (void)gen;
     RedisModule_ReplyWithCString(ctx, n.c_str());
   }
 

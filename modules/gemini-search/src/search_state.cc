@@ -36,6 +36,7 @@ static uint64_t g_persisted_schema_epoch = 0;
 static std::vector<std::string> g_pending_cluster_recoveries;
 static std::unordered_map<std::string, std::string> g_config = {
     {"DEFAULT_DIALECT", "2"},
+    {"DEFAULT_SCORER", "BM25"},
     {"TIMEOUT", "500"},
     {"MAXEXPANSIONS", "200"},
     {"MINSTEMLEN", "3"},
@@ -94,6 +95,15 @@ int GetDefaultDialect() {
     if (*ep == '\0' && v >= 1) return static_cast<int>(v);
   }
   return 2;
+}
+
+std::string GetDefaultScorerName() {
+  std::string val;
+  if (ReadConfigValue("DEFAULT_SCORER", val) && !val.empty()) {
+    for (char& c : val) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return val;
+  }
+  return "BM25";
 }
 
 size_t GetMaxExpansions() {
@@ -277,6 +287,7 @@ std::shared_ptr<IndexEntry> GetIndexEntryShared(const std::string& name) {
 
 bool CreateIndexEntry(const std::string& name, IndexEntry entry) {
   std::unique_lock<std::shared_mutex> lk(g_indices_mutex);
+  if (entry.generation == 0) entry.generation = g_next_index_generation++;
   auto ptr = std::make_shared<IndexEntry>(std::move(entry));
   auto [it, inserted] = g_indices.try_emplace(name, std::move(ptr));
   return inserted;
@@ -330,6 +341,7 @@ void ClearAllGlobalState() {
     std::unique_lock<std::shared_mutex> lk(g_config_mutex);
     g_config = {
         {"DEFAULT_DIALECT", "2"},
+    {"DEFAULT_SCORER", "BM25"},
         {"TIMEOUT", "500"},
         {"MAXEXPANSIONS", "200"},
         {"MINSTEMLEN", "3"},

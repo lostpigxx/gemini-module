@@ -760,18 +760,13 @@ std::vector<std::string> TextIndex::PrefixLookup(const std::string& prefix,
 
 std::vector<std::string> TextIndex::SuffixLookup(const std::string& suffix,
                                                   size_t max_expansions) const {
-  if (suffix.size() < 2) return {};
-  std::string rev_suf(suffix.rbegin(), suffix.rend());
+  auto terms = ExpandSuffixTerms(suffix, max_expansions);
   std::unordered_set<uint32_t> seen;
-  size_t matched = 0;
-  for (auto it = reversed_terms_.lower_bound(rev_suf); it != reversed_terms_.end(); ++it) {
-    if (it->size() < rev_suf.size() || it->compare(0, rev_suf.size(), rev_suf) != 0) break;
-    std::string orig(it->rbegin(), it->rend());
-    auto pit = postings_.find(orig);
+  for (const auto& t : terms) {
+    auto pit = postings_.find(t);
     if (pit != postings_.end()) {
       for (const auto& p : pit->second) seen.insert(p.doc_id);
     }
-    if (++matched >= max_expansions) break;
   }
   std::vector<std::string> result;
   result.reserve(seen.size());
@@ -833,10 +828,26 @@ std::vector<std::string> TextIndex::ExpandSuffixTerms(const std::string& suffix,
   if (suffix.size() < 2 || live_docs_ == 0) return {};
   std::string rev_suf(suffix.rbegin(), suffix.rend());
   std::vector<std::string> matching_terms;
+  std::unordered_set<std::string> seen;
   for (auto it = reversed_terms_.lower_bound(rev_suf); it != reversed_terms_.end(); ++it) {
     if (it->size() < rev_suf.size() || it->compare(0, rev_suf.size(), rev_suf) != 0) break;
-    matching_terms.emplace_back(it->rbegin(), it->rend());
-    if (matching_terms.size() >= max_expansions) break;
+    std::string orig(it->rbegin(), it->rend());
+    if (seen.insert(orig).second) {
+      matching_terms.push_back(std::move(orig));
+      if (matching_terms.size() >= max_expansions) return matching_terms;
+    }
+  }
+  // Also include stem-derived forms whose stem ends with suffix (e.g. *ick -> quick -> quickly)
+  for (const auto& [stem, forms] : stem_map_) {
+    if (stem.size() >= suffix.size() &&
+        stem.compare(stem.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      for (const auto& form : forms) {
+        if (postings_.find(form) != postings_.end() && seen.insert(form).second) {
+          matching_terms.push_back(form);
+          if (matching_terms.size() >= max_expansions) return matching_terms;
+        }
+      }
+    }
   }
   return matching_terms;
 }

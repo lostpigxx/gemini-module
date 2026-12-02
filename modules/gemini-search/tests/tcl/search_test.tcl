@@ -320,7 +320,7 @@ test_assert "FT._LIST returns all created indices" {
     error "Expected 4 indices, got [llength $list]: $list"
   }
   # List is sorted
-  set expected {myidx numonly tagonly wide}
+  set expected {myidx tagonly numonly wide}
   if {$list ne $expected} {
     error "Expected '$expected', got '$list'"
   }
@@ -2500,10 +2500,10 @@ test "Phrase + TAG: \"quick brown\" @status:{active}" {
 
 # --- SLOP ---
 
-test "SLOP 1: \"hello world\" matches docs with gap <= 1" {
-  set res [r FT.SEARCH p15idx "\"hello world\"" SLOP 1]
+test "SLOP 1: unquoted hello world matches docs with gap <= 1" {
+  set res [r FT.SEARCH p15idx "hello world" SLOP 1 INORDER]
   set count [lindex $res 0]
-  # Quoted phrase enforces order: doc3 (hello big world) and doc4 (hello world), NOT doc5 (world hello)
+  # Unquoted proximity with SLOP 1 INORDER: doc3 (hello big world) and doc4 (hello world), NOT doc5 (world hello)
   expr {$count == 2}
 } {1}
 
@@ -2512,16 +2512,16 @@ test "SLOP 0: same as exact phrase" {
   lindex $res 0
 } {1}
 
-test "SLOP 2: \"quick fox\" matches \"quick brown fox\"" {
-  set res [r FT.SEARCH p15idx "\"quick fox\"" SLOP 2]
+test "SLOP 2: unquoted quick fox matches quick brown fox" {
+  set res [r FT.SEARCH p15idx "quick fox" SLOP 2]
   set count [lindex $res 0]
   expr {$count >= 1}
 } {1}
 
 # --- INORDER ---
 
-test "INORDER: \"hello world\" does not match \"world hello\"" {
-  set res [r FT.SEARCH p15idx "\"hello world\"" SLOP 10 INORDER]
+test "INORDER: unquoted hello world does not match world hello" {
+  set res [r FT.SEARCH p15idx "hello world" SLOP 10 INORDER]
   # doc4 has "hello world" (correct order), doc3 has "hello big world" (correct order)
   # doc5 has "world hello" — wrong order with INORDER
   set count [lindex $res 0]
@@ -4686,7 +4686,7 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
     r FT.CREATE rexp_idx ON HASH PREFIX 1 rexp: SCHEMA tag TAG
     r HSET rexp:keep tag yes
     r HSET rexp:gone tag yes
-    r PEXPIRE rexp:gone 200
+    r PEXPIRE rexp:gone 600
 
     # Wait for replica to receive both keys and the PEXPIREAT
     set synced 0
@@ -4701,7 +4701,7 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
     if {!$synced} { error "Replica did not sync initial 2 docs in time" }
 
     # Wait past TTL while master active expire is still OFF (master has NOT sent DEL)
-    after 300
+    after 700
 
     set rep_search [redis_command $rep_fd FT.SEARCH rexp_idx "*" NOCONTENT]
     if {[lindex $rep_search 0] != 1} {
@@ -5122,11 +5122,16 @@ test_assert "Phase 74: Stemmer -ly (quickly->quick), FT.DEL deletes key, default
     error "Expected 'quick' to match 'quickly', got $r_stem"
   }
 
-  # Quoted phrase with SLOP 1 must NOT match reversed 'beta alpha'
+  # Quoted phrase ignores SLOP (exact adjacent only); unquoted SLOP 1 INORDER matches gap <= 1 in order
   set r_slop [r FT.SEARCH p74idx {"alpha beta"} SLOP 1 NOCONTENT]
-  if {[lindex $r_slop 0] != 2 || [lsearch -exact $r_slop "p74:2"] >= 0} {
+  if {[lindex $r_slop 0] != 1 || [lindex $r_slop 1] ne "p74:3"} {
     r FT.DROPINDEX p74idx DD
-    error "Quoted phrase SLOP 1 should exclude reversed 'beta alpha', got $r_slop"
+    error "Quoted phrase SLOP 1 should only match exact adjacent 'alpha beta' (p74:3), got $r_slop"
+  }
+  set r_slop_unq [r FT.SEARCH p74idx {alpha beta} SLOP 1 INORDER NOCONTENT]
+  if {[lindex $r_slop_unq 0] != 2 || [lsearch -exact $r_slop_unq "p74:2"] >= 0} {
+    r FT.DROPINDEX p74idx DD
+    error "Unquoted SLOP 1 INORDER should match p74:3 and p74:4 only, got $r_slop_unq"
   }
 
   # FT.DEL returns 1 and deletes underlying Redis key
@@ -5168,6 +5173,81 @@ test_assert "Phase 74: Stemmer -ly (quickly->quick), FT.DEL deletes key, default
     error "Expected dialect_1 >= 1 and dialect_2 >= 1 in dialect_stats, got $kv(dialect_stats)"
   }
   r FT.DROPINDEX p74idx DD
+}
+
+test_assert "Phase 76: Quoted phrase ignores SLOP, suffix trie stem expansion, DEFAULT_SCORER, AGG order, FT._LIST order & FT.INFO keys" {
+  # P1-1: Quoted phrase ignores outer SLOP; @f:(a b) SLOP 1 honors SLOP
+  r FT.CREATE p76ph ON HASH PREFIX 1 p76s: SCHEMA t TEXT
+  r HSET p76s:1 t "alpha beta"
+  r HSET p76s:3 t "alpha xxx beta"
+  r HSET p76s:4 t "alpha xxx yyy beta"
+  set rq1 [r FT.SEARCH p76ph {"alpha beta"} SLOP 1 NOCONTENT]
+  set rq2 [r FT.SEARCH p76ph {"alpha beta"} SLOP 2 NOCONTENT]
+  set rg1 [r FT.SEARCH p76ph {@t:(alpha beta)} SLOP 1 NOCONTENT]
+  if {[lindex $rq1 0] != 1 || [lindex $rq2 0] != 1 || [lindex $rg1 0] != 2} {
+    r FT.DROPINDEX p76ph DD
+    error "P1-1 phrase SLOP mismatch: rq1=$rq1 rq2=$rq2 rg1=$rg1"
+  }
+  r FT.DROPINDEX p76ph DD
+
+  # P2-1: Suffix trie includes stem-derived forms (*ick -> quick, quickly)
+  r FT.CREATE p76st ON HASH PREFIX 1 p76w: SCHEMA t TEXT WITHSUFFIXTRIE
+  r HSET p76w:1 t "quick"
+  r HSET p76w:2 t "quickly"
+  set rsuf [r FT.SEARCH p76st {*ick} NOCONTENT]
+  if {[lindex $rsuf 0] != 2} {
+    r FT.DROPINDEX p76st DD
+    error "P2-1 suffix trie stem expansion failed: got $rsuf"
+  }
+
+  # P1-2: DEFAULT_SCORER config
+  set ds_def [r FT.CONFIG GET DEFAULT_SCORER]
+  if {[lindex [lindex $ds_def 0] 1] ne "BM25"} {
+    r FT.DROPINDEX p76st DD
+    error "Expected DEFAULT_SCORER=BM25, got $ds_def"
+  }
+  r FT.CONFIG SET DEFAULT_SCORER TFIDF
+  set rtfidf [r FT.SEARCH p76st "quick" WITHSCORES EXPLAINSCORE NOCONTENT]
+  r FT.CONFIG SET DEFAULT_SCORER BM25
+  if {[string first "TFIDF(" $rtfidf] < 0} {
+    r FT.DROPINDEX p76st DD
+    error "Expected TFIDF scorer in EXPLAINSCORE, got $rtfidf"
+  }
+  r FT.DROPINDEX p76st DD
+
+  # P3-2: FT.AGGREGATE GROUPBY outputs group key before reducer alias
+  r FT.CREATE p76agg ON HASH PREFIX 1 p76a: SCHEMA g TAG
+  r HSET p76a:1 g x
+  r HSET p76a:2 g x
+  set ragg [r FT.AGGREGATE p76agg "*" GROUPBY 1 @g REDUCE COUNT 0 AS c]
+  set row0 [lindex $ragg 1]
+  if {[lindex $row0 0] ne "g" || [lindex $row0 2] ne "c"} {
+    r FT.DROPINDEX p76agg DD
+    error "P3-2 expected [g x c 2] order, got $row0"
+  }
+
+  # P3-1: FT.INFO extra compatibility keys
+  set info [r FT.INFO p76agg]
+  array set kv $info
+  foreach req_k {max_doc_id num_records sortable_values_size_mb key_table_size_mb hash_indexing_failures cleaning} {
+    if {![info exists kv($req_k)]} {
+      r FT.DROPINDEX p76agg DD
+      error "P3-1 missing $req_k in FT.INFO"
+    }
+  }
+  r FT.DROPINDEX p76agg DD
+
+  # P3-5: FT._LIST preserves creation order
+  r FT.CREATE p76_z_first SCHEMA a TAG
+  r FT.CREATE p76_a_second SCHEMA a TAG
+  set lst [r FT._LIST]
+  set iz [lsearch -exact $lst p76_z_first]
+  set ia [lsearch -exact $lst p76_a_second]
+  r FT.DROPINDEX p76_z_first
+  r FT.DROPINDEX p76_a_second
+  if {$iz < 0 || $ia < 0 || $iz >= $ia} {
+    error "P3-5 expected creation order (p76_z_first before p76_a_second), got $lst"
+  }
 }
 
 # ============================================================

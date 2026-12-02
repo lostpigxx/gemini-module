@@ -676,6 +676,12 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   // Parse optional blocks: PARAMS, RETURN, SORTBY, LIMIT, etc.
   std::unordered_map<std::string, std::string> params;
   SearchOptions opts;
+  opts.scorer_name = GetDefaultScorerName();
+  if (opts.scorer_name == "TFIDF") opts.scorer = ScorerType::kTfIdf;
+  else if (opts.scorer_name == "TFIDF.DOCNORM") opts.scorer = ScorerType::kTfIdfDocNorm;
+  else if (opts.scorer_name == "DISMAX") opts.scorer = ScorerType::kDismax;
+  else if (opts.scorer_name == "DOCSCORE") opts.scorer = ScorerType::kDocScore;
+  else opts.scorer = ScorerType::kBm25;
   int arg_i = 3;
 
   while (arg_i < argc) {

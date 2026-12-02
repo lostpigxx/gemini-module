@@ -109,6 +109,7 @@ std::string ResolveAlias(const std::string& name);
 int64_t NowMs();
 void TouchIndex(const IndexEntry& entry);
 int GetDefaultDialect();
+std::string GetDefaultScorerName();
 size_t GetMaxExpansions();
 size_t GetMinStemLen();
 size_t GetMaxSearchResults();
