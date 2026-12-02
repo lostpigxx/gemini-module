@@ -60,7 +60,10 @@ modules/gemini-search/
 ### 2.2 内存与生命周期管理
 
 - **索引存储（Phase 67/73–75）**：单机与 Cluster 模式均通过 `aux_save2`/`aux_load` 持久化索引元数据与 HNSW 图，避免在 Redis DB 中产生可能被 `allkeys-lru` 误驱逐或破坏集群 slot 隔离的裸 key；所有核心索引结构（`TextIndex` / `DocumentStore` / `TagIndex` / `NumericIndex` / `SortIndex` / `FlatVectorIndex` / `HnswIndex`）均通过 `search_alloc.h` 路由至 `RedisModule_Alloc`/`RedisModule_Free`，纳入 Redis `used_memory` 与 `maxmemory` 统一管控。
-- **高基数词项槽位复用（Phase 74–75）**：`TextIndex::doc_terms_` 将文档正排词表压缩为 `uint32_t` interned term ID，配合 `free_term_ids_` 空闲槽位复用，倒排链清空时自动释放并复用词表槽位，防止 UUID/订单号等高基数词项反复写入删除导致词表膨胀。
+- **高基数词项槽位复用与紧凑倒排布局（Phase 74–77）**：
+  - `TextIndex::doc_terms_` 将文档正排词表压缩为 `uint32_t` interned term ID，配合 `free_term_ids_` 空闲槽位复用，倒排链清空时自动释放并复用词表槽位，防止 UUID/订单号等高基数词项反复写入删除导致词表膨胀。
+  - `TextIndex::Posting` 压缩为 **12 字节** trivially-copyable 结构（`doc_id` 4B + `tf_flags` 4B + `pos_or_idx` 4B）：单次出现直接内联位置，`NOOFFSETS` 零位置开销，同文档多次出现复用 `extra_positions_` 槽位池；`postings_` 与 `term_stats_` 直接按 `uint32_t tid` 下标数组索引，消除重复词字符串与两张大哈希表。
+  - **运维内存预留口径**：20k 文档 × 40 词实测索引 `used_memory` 增量约 `+26.4 MB`（含 `DocumentStore` 字段缓存约 `12.7 MB` 与 `TextIndex` 倒排/正排约 `13.7 MB`，较优化前 `-37%`）；因 `DocumentStore` 在 `ON HASH` 场景缓存字段副本以加速读路径，生产容量规划建议按 RediSearch 索引内存的 **2.5×–3×** 预留。
 - **AOF 重写运维说明**：生产开启 `appendonly yes` 并执行 `BGREWRITEAOF` 时，需保持 Redis 7 默认配置 `aof-use-rdb-preamble yes`（以确保重写文件包含 `aux_save2` 索引元数据）；非重写场景下所有写命令均通过 `RedisModule_ReplicateVerbatim` 完整记录在增量 AOF 中。
 - **周期维护定时器**：`RegisterSearchCommands` 启动 1000 ms 周期定时器 `MaintenanceTimerCallback`：
   1. 清理超出 `MAXIDLE` 的 `FT.AGGREGATE` 游标；

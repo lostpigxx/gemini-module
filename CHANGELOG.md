@@ -2,6 +2,14 @@
 
 All notable changes to `gemini-module` are documented in this file.
 
+## [Unreleased]
+
+### gemini-search (`redis_search.so`)
+- **Phase 76 — Exact Quoted Phrase, Suffix Stem Expansion, `DEFAULT_SCORER`, `FT.AGGREGATE`/`FT._LIST` Order & `FT.INFO` Keys**:
+  - Aligned quoted phrases (`"alpha beta"`) to exact adjacent matching (`slop=0, inorder=true`, ignoring outer `SLOP`, matching RediSearch); added `FT.CONFIG GET/SET DEFAULT_SCORER`, stem-derived expansion in `TextIndex::ExpandSuffixTerms`/`SuffixLookup` (`*ick` -> `quick`, `quickly`), `FT.AGGREGATE` group-key-first output ordering, creation-ordered `FT._LIST`, and extended `FT.INFO` compatibility keys (`max_doc_id`, `num_records`, `sortable_values_size_mb`, `key_table_size_mb`, `hash_indexing_failures`, `cleaning`).
+- **Phase 77 — `TextIndex` Compact 12-Byte `Posting` & `term_id`-Indexed Postings/Stats**:
+  - Compacted `TextIndex::Posting` from 24 bytes to 12 bytes (trivially copyable, inline single position, pooled `extra_positions_` with `free_pos_slots_` reuse for multi-occurrence postings, zero position overhead under `NOOFFSETS`) and replaced string-keyed `postings_`/`term_stats_` hash maps with `uint32_t tid`-indexed `RmVector`s. Cuts 20k-doc × 40-word index `used_memory` delta by **37.1%** (`+42.03 MB` → `+26.43 MB`), RSS by **30.0%** (`102.63 MB` → `71.88 MB`), and indexing time by ~10%.
+
 ## [v1.2.0] - 2026-12-02
 
 ### gemini-search (`redis_search.so`)
