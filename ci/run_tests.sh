@@ -95,10 +95,14 @@ launch_job "Compat: bloom vs RedisBloom (RESP2)" env RESP_PROTOCOL=2 python3 ci/
 launch_job "Migrate: RDB round-trip (RESP3)"     python3 ci/bloom_migrate_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
 launch_job "Migrate: RDB round-trip (RESP2)"     env RESP_PROTOCOL=2 python3 ci/bloom_migrate_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
 
-# SDK Compat & 3-node Redis 7 Cluster
+# SDK Compat, Eviction/OOM, HA/Multi-Module & 3-node Redis 7 Cluster
 if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "SDK Compat: redis-py (RESP2 & RESP3)" \
     python3 ci/sdk_compat_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
+  launch_job "Search: maxmemory eviction & OOM" \
+    python3 ci/search_eviction_oom_test.py "./$BUILD_DIR/redis_search.so"
+  launch_job "Search: HA (PSYNC/AOF) & Multi-Module" \
+    python3 ci/search_ha_multimodule_test.py "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
   launch_job "Cluster: 3-node Redis 7 Cluster" \
     python3 ci/cluster_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
 fi

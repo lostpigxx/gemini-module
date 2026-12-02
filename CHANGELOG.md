@@ -2,7 +2,7 @@
 
 All notable changes to `gemini-module` are documented in this file.
 
-## [Unreleased]
+## [v1.2.0] - 2026-12-02
 
 ### gemini-search (`redis_search.so`)
 - **Phase 73 — RediSearch Correctness, Wire-Protocol Alignment & `RedisModule_Alloc` Accounting**:

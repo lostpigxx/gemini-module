@@ -1,6 +1,6 @@
 # gemini-module
 
-> **Release `v1.1.0`** · Target: **Redis 7** (baseline 7.2.11) · C++20 · [Changelog](CHANGELOG.md)
+> **Release `v1.2.0`** · Target: **Redis 7** (baseline 7.2.11) · C++20 · [Changelog](CHANGELOG.md)
 
 A collection of Redis 7 modules built from scratch in C++20: probabilistic data structures, a SIMD-accelerated JSON engine, and a clean-room full-text, vector, and hybrid search engine with native Redis Cluster support.
 
