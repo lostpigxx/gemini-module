@@ -14,11 +14,10 @@
 // only from the paper's publicly described centroid concept and the public
 // command docs; no RedisBloom/t-digest-c source was consulted.
 //
-// Simplification versus the paper's scale-function-based clustering: new
-// observations are buffered uncompressed, then folded into a sorted centroid
-// list using a flat target bucket weight of (totalWeight / compression)
-// rather than the paper's arcsin scale function. This trades some accuracy
-// at the tails for a much simpler, independently designed algorithm.
+// New observations are buffered uncompressed, then folded into a sorted
+// centroid list using the Dunning-Ertl k1 (arcsin) scale function with
+// delta = 2 * compression and singleton-preserved min/max endpoints for high
+// tail accuracy (p999/p9999) on heavy-tailed distributions.
 //
 // Rank/CDF/RevRank are computed directly from the centroid list as
 // (sum of weights of centroids with mean < value) + half (sum of weights of

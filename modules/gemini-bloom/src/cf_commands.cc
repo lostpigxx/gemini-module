@@ -1,4 +1,5 @@
 #include "cf_commands.h"
+#include "bloom_mem_guard.h"
 #include "cf_rdb.h"
 #include "cf_config.h"
 #include "cf_chain.h"
@@ -153,6 +154,10 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (keyType == REDISMODULE_KEYTYPE_MODULE && GetFilter(key))
       return RedisModule_ReplyWithError(ctx, "ERR item exists");
     return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  }
+
+  if (RejectIfExceedsMaxMemory(ctx, static_cast<uint64_t>(capacity))) {
+    return REDISMODULE_OK;
   }
 
   auto* filter = AllocFilter(static_cast<uint64_t>(capacity), bucketSize, maxIterations, expansion,
@@ -454,7 +459,12 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!filter) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
   if (RejectIfLoading(ctx, filter)) return REDISMODULE_OK;
 
-  RedisModule_ReplyWithArray(ctx, 16);
+  if (RedisModule_GetContextFlags && RedisModule_ReplyWithMap &&
+      (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3)) {
+    RedisModule_ReplyWithMap(ctx, 8);
+  } else {
+    RedisModule_ReplyWithArray(ctx, 16);
+  }
   RedisModule_ReplyWithSimpleString(ctx, "Size");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->BytesUsed()));
   RedisModule_ReplyWithSimpleString(ctx, "Number of buckets");

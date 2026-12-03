@@ -22,7 +22,11 @@ extern RedisModuleType* TopkType;
 // RDB encoding version. This is a private wire format (command-level
 // compatibility only, per project decision — no byte-format compatibility
 // with any external Top-K implementation is required).
-constexpr int kTopkEncVerCurrent = 1;
+// v1: k, width, depth, decay, numActive, cells, entries
+// v2: adds trailing rngState uint64 so PSYNC/MIGRATE/RESTORE replicas stay
+//     deterministic with the master under probabilistic HeavyKeeper decay.
+constexpr int kTopkEncVerV1 = 1;
+constexpr int kTopkEncVerCurrent = 2;
 
 // Redis Module type callbacks
 void* RdbLoadTopk(RedisModuleIO* rdb, int encver);

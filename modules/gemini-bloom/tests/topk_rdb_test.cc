@@ -222,6 +222,7 @@ static TopkSketch* LoadCustomRdb(const CustomTopkFields& f,
     std::string name = "entry_" + std::to_string(i);
     Mock_SaveStringBuffer(io, name.data(), name.size());
   }
+  Mock_SaveUnsigned(io, 0x9e3779b97f4a7c15ULL);  // v2 trailing rngState
 
   stream.Rewind();
   return static_cast<TopkSketch*>(RdbLoadTopk(stream.IO(), kTopkEncVerCurrent));
@@ -481,4 +482,42 @@ TEST(TopkWire, MultiChunkMetaAndCellSliceRoundTrip) {
 
   DestroySketch(src);
   DestroySketch(dst);
+}
+
+TEST(TopkRdb, PreservesRngStateAcrossRdbAndChunkRoundTrip) {
+  auto* src = CreateSketch(5, 4, 3, 0.7);
+  for (int i = 0; i < 100; i++) {
+    src->Add(ToSpan("pre_" + std::to_string(i)));
+  }
+
+  // RDB round-trip must preserve rngState_ so subsequent HeavyKeeper decay is identical.
+  auto* rdbCopy = TopkRdbRoundTrip(src, kTopkEncVerCurrent);
+  ASSERT_NE(rdbCopy, nullptr);
+  EXPECT_EQ(rdbCopy->RngState(), src->RngState());
+
+  // Chunk round-trip must also preserve rngState_.
+  size_t sz = TopkComputeChunkSize(*src);
+  std::vector<char> buf(sz);
+  ASSERT_EQ(TopkSerializeChunk(*src, buf.data()), sz);
+  auto* chunkCopy = TopkDeserializeChunk(buf.data(), buf.size());
+  ASSERT_NE(chunkCopy, nullptr);
+  EXPECT_EQ(chunkCopy->RngState(), src->RngState());
+
+  // Feed identical stream of colliding heavy & noise items to all three.
+  for (int round = 0; round < 100; round++) {
+    std::string h = "heavy_" + std::to_string(round % 8);
+    std::string n = "noise_" + std::to_string(round);
+    src->Add(ToSpan(h));
+    rdbCopy->Add(ToSpan(h));
+    chunkCopy->Add(ToSpan(h));
+    src->Add(ToSpan(n));
+    rdbCopy->Add(ToSpan(n));
+    chunkCopy->Add(ToSpan(n));
+  }
+  EXPECT_EQ(rdbCopy->List(), src->List());
+  EXPECT_EQ(chunkCopy->List(), src->List());
+
+  DestroySketch(src);
+  DestroySketch(rdbCopy);
+  DestroySketch(chunkCopy);
 }

@@ -518,7 +518,12 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto* sketch = GetSketch(key);
   if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
 
-  RedisModule_ReplyWithArray(ctx, 18);
+  if (RedisModule_GetContextFlags && RedisModule_ReplyWithMap &&
+      (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3)) {
+    RedisModule_ReplyWithMap(ctx, 9);
+  } else {
+    RedisModule_ReplyWithArray(ctx, 18);
+  }
   RedisModule_ReplyWithSimpleString(ctx, "Compression");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->Compression()));
   RedisModule_ReplyWithSimpleString(ctx, "Capacity");

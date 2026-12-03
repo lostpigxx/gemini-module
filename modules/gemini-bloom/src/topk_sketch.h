@@ -89,6 +89,8 @@ public:
   uint32_t Depth() const { return depth_; }
   double Decay() const { return decay_; }
   uint32_t NumActive() const { return numActive_; }
+  uint64_t RngState() const { return rngState_; }
+  void SetRngState(uint64_t state) { rngState_ = state; }
 
   const Cell* GetCellArray() const { return cells_; }
   Cell* GetCellArray() { return cells_; }

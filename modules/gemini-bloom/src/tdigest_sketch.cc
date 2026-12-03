@@ -215,19 +215,34 @@ bool TdigestSketch::RebuildFromSorted(const Centroid* points, size_t count, doub
 
   bool reverseSweep = (numCompressions_ & 1ULL) != 0;
   size_t outCount = 0;
+  double delta = compression_ * 2.0;
   double cumWeight = 0.0;
-  double qLimit = InvScaleK1(ScaleK1(0.0, compression_) + 1.0, compression_);
+  double qLimit = InvScaleK1(ScaleK1(0.0, delta) + 1.0, delta);
   double weightLimit = qLimit * totalWeight;
 
   size_t firstIdx = reverseSweep ? (count - 1) : 0;
+  size_t lastIdx = reverseSweep ? 0 : (count - 1);
   double curMean = points[firstIdx].mean;
   double curWeight = points[firstIdx].weight;
 
   for (size_t step = 1; step < count; step++) {
     size_t idx = reverseSweep ? (count - 1 - step) : step;
     const Centroid& pt = points[idx];
+    // Preserve extreme min/max endpoints as singletons (per Dunning-Ertl) so
+    // heavy-tailed outliers do not contaminate neighboring tail centroids.
+    bool preserveEndpoint =
+        (step == 1 && curWeight == 1.0 && pt.mean != curMean) ||
+        (idx == lastIdx && pt.weight == 1.0 && pt.mean != curMean);
     double proposedWeight = curWeight + pt.weight;
-    if (cumWeight + proposedWeight <= weightLimit || pt.mean == curMean) {
+    // Enforce Dunning-Ertl k2/k3 tail bound: max centroid weight at quantile q
+    // is bounded by 4 * N * q * (1 - q) / delta (with minimum 1.0), keeping
+    // extreme tail points (p999/p9999) as near-singletons without blowing up
+    // centroid count in the middle of the distribution.
+    double qMid = (cumWeight + proposedWeight * 0.5) / totalWeight;
+    double tailMaxWeight = std::max(1.0, 4.0 * totalWeight * qMid * (1.0 - qMid) / delta);
+    if (!preserveEndpoint &&
+        ((cumWeight + proposedWeight <= weightLimit && proposedWeight <= tailMaxWeight) ||
+         pt.mean == curMean)) {
       // Numerically stable incremental weighted mean update.
       curMean += pt.weight * (pt.mean - curMean) / proposedWeight;
       curWeight = proposedWeight;
@@ -235,7 +250,7 @@ bool TdigestSketch::RebuildFromSorted(const Centroid* points, size_t count, doub
       out[outCount++] = {curMean, curWeight};
       cumWeight += curWeight;
       double q = cumWeight / totalWeight;
-      qLimit = InvScaleK1(ScaleK1(q, compression_) + 1.0, compression_);
+      qLimit = InvScaleK1(ScaleK1(q, delta) + 1.0, delta);
       weightLimit = qLimit * totalWeight;
       curMean = pt.mean;
       curWeight = pt.weight;

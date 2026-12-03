@@ -1,4 +1,5 @@
 #include "cms_commands.h"
+#include "bloom_mem_guard.h"
 #include "cms_rdb.h"
 #include "cms_sketch.h"
 #include "bloom_filter.h"
@@ -99,6 +100,10 @@ static int CmdInitbydim(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     return RedisModule_ReplyWithError(ctx, "ERR key already exists");
   }
 
+  if (RejectIfExceedsMaxMemory(
+          ctx, static_cast<uint64_t>(width) * static_cast<uint64_t>(depth) * sizeof(uint64_t))) {
+    return REDISMODULE_OK;
+  }
   auto maybeSketch = CmsSketch::Create(static_cast<uint32_t>(width), static_cast<uint32_t>(depth));
   if (!SetKeyValue(ctx, key, std::move(maybeSketch))) return REDISMODULE_OK;
 
@@ -296,7 +301,12 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto* sketch = GetSketch(key);
   if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
 
-  RedisModule_ReplyWithArray(ctx, 6);
+  if (RedisModule_GetContextFlags && RedisModule_ReplyWithMap &&
+      (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3)) {
+    RedisModule_ReplyWithMap(ctx, 3);
+  } else {
+    RedisModule_ReplyWithArray(ctx, 6);
+  }
   RedisModule_ReplyWithSimpleString(ctx, "width");
   RedisModule_ReplyWithLongLong(ctx, sketch->Width());
   RedisModule_ReplyWithSimpleString(ctx, "depth");

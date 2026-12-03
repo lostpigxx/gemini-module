@@ -1,4 +1,5 @@
 #include "bloom_commands.h"
+#include "bloom_mem_guard.h"
 #include "bloom_rdb.h"
 #include "bloom_config.h"
 #include "sb_chain.h"
@@ -162,6 +163,14 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (keyType == REDISMODULE_KEYTYPE_MODULE && GetFilter(key))
       return RedisModule_ReplyWithError(ctx, "ERR item exists");
     return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  }
+
+  {
+    constexpr double kLn2Sq = 0.4804530139182014;
+    double estBits = -static_cast<double>(cap) * std::log(rate) / kLn2Sq;
+    if (estBits > 0.0 && RejectIfExceedsMaxMemory(ctx, static_cast<uint64_t>(estBits / 8.0))) {
+      return REDISMODULE_OK;
+    }
   }
 
   auto* filter = AllocFilter(static_cast<uint64_t>(cap), rate, expansion, fixed);
@@ -514,7 +523,12 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR unknown subcommand for BF.INFO");
   }
 
-  RedisModule_ReplyWithArray(ctx, 10);
+  if (RedisModule_GetContextFlags && RedisModule_ReplyWithMap &&
+      (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3)) {
+    RedisModule_ReplyWithMap(ctx, 5);
+  } else {
+    RedisModule_ReplyWithArray(ctx, 10);
+  }
   RedisModule_ReplyWithSimpleString(ctx, "Capacity");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->TotalCapacity()));
   RedisModule_ReplyWithSimpleString(ctx, "Size");

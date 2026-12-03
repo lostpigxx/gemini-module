@@ -163,6 +163,18 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     return REDISMODULE_ERR;
   }
 
+  if (RedisModule_RegisterInfoFunc) {
+    RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
+      RedisModule_InfoAddSection(ictx, "config");
+      RedisModule_InfoAddFieldDouble(ictx, "bf_default_error_rate", g_bloomConfig.defaultErrorRate);
+      RedisModule_InfoAddFieldULongLong(ictx, "bf_default_capacity", g_bloomConfig.defaultCapacity);
+      RedisModule_InfoAddFieldULongLong(ictx, "bf_default_expansion", g_bloomConfig.defaultExpansion);
+      RedisModule_InfoAddFieldULongLong(ictx, "cf_default_bucket_size", g_cfConfig.defaultBucketSize);
+      RedisModule_InfoAddFieldULongLong(ictx, "cf_default_max_iterations", g_cfConfig.defaultMaxIterations);
+      RedisModule_InfoAddFieldULongLong(ictx, "cf_default_expansion", g_cfConfig.defaultExpansion);
+    });
+  }
+
   RedisModule_Log(ctx, "notice", "GeminiBloom module loaded");
   return REDISMODULE_OK;
 }

@@ -44,9 +44,10 @@ static void WriteTopkSketch(const TopkSketch& sketch, RdbWriter& w) {
     w.PutUint(entries[i].count);
     w.PutBlob(reinterpret_cast<const uint8_t*>(entries[i].name), entries[i].nameLen);
   }
+  w.PutUint(sketch.RngState());
 }
 
-static TopkSketch* ReadTopkSketch(RdbReader& r) {
+static TopkSketch* ReadTopkSketch(RdbReader& r, int encver) {
   uint64_t rawK = r.GetUint();
   uint64_t rawWidth = r.GetUint();
   uint64_t rawDepth = r.GetUint();
@@ -98,6 +99,12 @@ static TopkSketch* ReadTopkSketch(RdbReader& r) {
     if (!ok) return nullptr;
   }
 
+  if (encver >= kTopkEncVerCurrent) {
+    uint64_t rngState = r.GetUint();
+    if (!r.Ok()) return nullptr;
+    maybeSketch->SetRngState(rngState);
+  }
+
   auto* sketch = static_cast<TopkSketch*>(RMAlloc(sizeof(TopkSketch)));
   if (!sketch) return nullptr;
   new (sketch) TopkSketch(std::move(*maybeSketch));
@@ -113,6 +120,7 @@ struct TopkWireHeader {
   uint32_t depth;
   double decay;
   uint32_t numActive;
+  uint64_t rngState;
 };
 struct TopkWireEntryHeader {
   uint64_t count;
@@ -138,6 +146,7 @@ size_t TopkSerializeChunk(const TopkSketch& sketch, void* output) {
   hdr.depth = sketch.Depth();
   hdr.decay = sketch.Decay();
   hdr.numActive = sketch.NumActive();
+  hdr.rngState = sketch.RngState();
   std::memcpy(cursor, &hdr, sizeof(hdr));
   cursor += sizeof(TopkWireHeader);
 
@@ -181,6 +190,7 @@ TopkSketch* TopkDeserializeChunk(const void* data, size_t length) {
 
   auto maybeSketch = TopkSketch::Create(hdr.k, hdr.width, hdr.depth, hdr.decay);
   if (!maybeSketch) return nullptr;
+  maybeSketch->SetRngState(hdr.rngState);
 
   if (cellDataSize > 0) {
     std::memcpy(maybeSketch->GetCellArray(), cursor, cellDataSize);
@@ -235,6 +245,7 @@ size_t TopkSerializeMeta(const TopkSketch& sketch, void* output) {
   hdr.depth = sketch.Depth();
   hdr.decay = sketch.Decay();
   hdr.numActive = sketch.NumActive();
+  hdr.rngState = sketch.RngState();
   std::memcpy(cursor, &hdr, sizeof(hdr));
   cursor += sizeof(TopkWireHeader);
 
@@ -268,6 +279,7 @@ TopkSketch* TopkDeserializeMeta(const void* data, size_t length) {
 
   auto maybeSketch = TopkSketch::Create(hdr.k, hdr.width, hdr.depth, hdr.decay);
   if (!maybeSketch) return nullptr;
+  maybeSketch->SetRngState(hdr.rngState);
 
   uint64_t prevCount = UINT64_MAX;
   for (uint32_t i = 0; i < hdr.numActive; i++) {
@@ -309,9 +321,9 @@ bool TopkApplyCellSlice(TopkSketch& sketch, size_t byteOffset, const void* data,
 RedisModuleType* TopkType = nullptr;
 
 void* RdbLoadTopk(RedisModuleIO* rdb, int encver) {
-  if (encver != kTopkEncVerCurrent) return nullptr;
+  if (encver != kTopkEncVerV1 && encver != kTopkEncVerCurrent) return nullptr;
   RdbReader reader(rdb);
-  return ReadTopkSketch(reader);
+  return ReadTopkSketch(reader, encver);
 }
 
 void RdbSaveTopk(RedisModuleIO* rdb, void* value) {

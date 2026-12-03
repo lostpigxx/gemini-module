@@ -1,4 +1,5 @@
 #include "topk_commands.h"
+#include "bloom_mem_guard.h"
 #include "topk_rdb.h"
 #include "topk_sketch.h"
 #include "bloom_filter.h"
@@ -95,6 +96,10 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR key already exists");
   }
 
+  if (RejectIfExceedsMaxMemory(
+          ctx, static_cast<uint64_t>(width) * static_cast<uint64_t>(depth) * sizeof(TopkSketch::Cell))) {
+    return REDISMODULE_OK;
+  }
   auto maybeSketch = TopkSketch::Create(static_cast<uint32_t>(k), static_cast<uint32_t>(width),
                                          static_cast<uint32_t>(depth), decay);
   if (!maybeSketch) {
@@ -286,7 +291,12 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto* sketch = GetSketch(key);
   if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
 
-  RedisModule_ReplyWithArray(ctx, 8);
+  if (RedisModule_GetContextFlags && RedisModule_ReplyWithMap &&
+      (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3)) {
+    RedisModule_ReplyWithMap(ctx, 4);
+  } else {
+    RedisModule_ReplyWithArray(ctx, 8);
+  }
   RedisModule_ReplyWithSimpleString(ctx, "k");
   RedisModule_ReplyWithLongLong(ctx, sketch->K());
   RedisModule_ReplyWithSimpleString(ctx, "width");
