@@ -96,7 +96,8 @@ def test_p0_1_fork_deadlock(search_so: str, workdir: str) -> None:
             try:
                 while not stop_ev.is_set():
                     res = c.execute_command("FT.SEARCH", "idx", "hello", "LIMIT", "0", "10")
-                    if not isinstance(res, list) or res[0] != 60:
+                    total = res["total_results"] if isinstance(res, dict) else (res[0] if isinstance(res, list) else -1)
+                    if total != 60:
                         errors.append(f"Unexpected search result: {res}")
                         break
                     query_count[0] += 1
@@ -188,7 +189,10 @@ def test_p0_2_aof_rewrite_preamble(search_so: str, workdir: str) -> None:
         r2 = redis.Redis(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5.0)
         assert "p0idx" in r2.execute_command("FT._LIST")
         res = r2.execute_command("FT.SEARCH", "p0idx", "fast", "NOCONTENT")
-        assert res == [1, "d1"], f"Expected [1, 'd1'] via synonym, got {res}"
+        if isinstance(res, dict):
+            assert res["total_results"] == 1 and [d["id"] for d in res["results"]] == ["d1"], f"Got {res}"
+        else:
+            assert res == [1, "d1"], f"Expected [1, 'd1'] via synonym, got {res}"
         assert r2.execute_command("FT.SUGLEN", "p0sug") == 1
         assert sorted(r2.execute_command("FT.DICTDUMP", "p0dict")) == ["alpha", "beta"]
         assert r2.execute_command("FT.INFO", "p0alias") is not None
@@ -389,12 +393,18 @@ def test_p1_5_db_and_swapdb(search_so: str, workdir: str) -> None:
         assert r0.execute_command("FT.CREATE", "swap_idx", "ON", "HASH", "PREFIX", "1", "s:", "SCHEMA", "t", "TEXT") == "OK"
         r0.hset("s:zero", mapping={"t": "fromzero"})
         r1.hset("s:one", mapping={"t": "fromone"})
-        assert r0.execute_command("FT.SEARCH", "swap_idx", "fromzero", "NOCONTENT") == [1, "s:zero"]
+        def search_ids(client, idx, q):
+            res = client.execute_command("FT.SEARCH", idx, q, "NOCONTENT")
+            if isinstance(res, dict):
+                return res["total_results"], [d["id"] for d in res["results"]]
+            return res[0], res[1:]
+
+        assert search_ids(r0, "swap_idx", "fromzero") == (1, ["s:zero"])
 
         r0.execute_command("SWAPDB", "0", "1")
         # Ghost key s:zero must be gone, and swapped-in s:one must now be indexed!
-        assert r0.execute_command("FT.SEARCH", "swap_idx", "fromzero", "NOCONTENT") == [0]
-        assert r0.execute_command("FT.SEARCH", "swap_idx", "fromone", "NOCONTENT") == [1, "s:one"]
+        assert search_ids(r0, "swap_idx", "fromzero") == (0, [])
+        assert search_ids(r0, "swap_idx", "fromone") == (1, ["s:one"])
 
         print("  PASS: Non-DB0 FT.CREATE rejected & SWAPDB 0 1 cleanly rebuilt DB 0 index (0 ghosts)")
         r0.close()
