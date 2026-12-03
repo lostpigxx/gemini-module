@@ -1969,7 +1969,7 @@ int RegisterJsonCommands(RedisModuleCtx* ctx) {
     {"JSON.MGET",      CmdMGet,      "readonly",       1, -2, 1},
     {"JSON.MSET",      CmdMSet,      "write deny-oom", 1, -1, 3},
     {"JSON.MERGE",     CmdMerge,     "write deny-oom", 1,  1, 1},
-    {"JSON.DEBUG",     CmdDebug,     "readonly",       0,  0, 0},
+    {"JSON.DEBUG",     CmdDebug,     "readonly",       2,  2, 1},
     {"JSON.RESP",      CmdResp,      "readonly",       1,  1, 1},
   };
 

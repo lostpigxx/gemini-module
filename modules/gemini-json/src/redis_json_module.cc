@@ -59,6 +59,14 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     return REDISMODULE_ERR;
   }
 
+  if (RedisModule_RegisterInfoFunc) {
+    RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
+      RedisModule_InfoAddSection(ictx, "config");
+      RedisModule_InfoAddFieldLongLong(ictx, "compat_mode", JsonCompatMode ? 1 : 0);
+      RedisModule_InfoAddFieldCString(ictx, "rdb_format", JsonCompatMode ? "text" : "binary");
+    });
+  }
+
   if (JsonCompatMode) {
     RedisModule_Log(ctx, "notice",
       "GeminiJSON loaded in COMPAT mode (type=%s, RDB=text) — "
