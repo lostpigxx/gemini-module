@@ -124,5 +124,9 @@ class VectorFieldIndices {
   VectorIndexBase& GetOrCreate(const std::string& field_name,
                                 const VectorFieldParams& params);
   const VectorIndexBase* Get(const std::string& field_name) const;
+  VectorIndexBase* GetMutable(const std::string& field_name) {
+    auto it = field_indices_.find(field_name);
+    return it == field_indices_.end() ? nullptr : it->second.get();
+  }
   void Clear();
 };

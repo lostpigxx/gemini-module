@@ -57,6 +57,22 @@ static void RemoveIndexedKey(IndexEntry& entry, const std::string& key_name) {
   entry.doc_store.Remove(key_name);
 }
 
+static std::unordered_map<std::string, std::string> FilterStoredFieldsForKeyspace(
+    const IndexSpec& spec,
+    const std::unordered_map<std::string, std::string>& doc_fields) {
+  std::unordered_map<std::string, std::string> stored;
+  stored.reserve(doc_fields.size());
+  for (const auto& [fname, fval] : doc_fields) {
+    const auto* fspec = spec.FindField(fname);
+    // Prefix-backed ON HASH / ON JSON indices already store raw VECTOR blobs in
+    // Redis keyspace and in VectorIndex/HnswIndex; omitting them from
+    // DocumentStore avoids 3x memory amplification on vector workloads.
+    if (fspec && fspec->type == FieldType::kVector) continue;
+    stored.emplace(fname, fval);
+  }
+  return stored;
+}
+
 static void IndexHashKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
                                  const std::string& key_name, bool preserve_existing_hnsw) {
   RedisModuleString* rms_key =
@@ -92,10 +108,11 @@ static void IndexHashKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
     return;
   }
 
+  auto stored_fields = FilterStoredFieldsForKeyspace(entry.spec, doc_fields);
   {
     std::unique_lock<std::shared_mutex> idx_lk(entry.Mutex());
     RemoveDocFromIndices(entry, key_name);
-    entry.doc_store.Add(key_name, doc_fields, {}, false, expire_at_ms);
+    entry.doc_store.Add(key_name, stored_fields, {}, false, expire_at_ms);
     if (preserve_existing_hnsw) {
       AddDocToIndicesSkippingExistingHnsw(entry, key_name, doc_fields);
     } else {
@@ -399,10 +416,11 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
 
   int64_t expire_at_ms = GetKeyAbsExpireMs(ctx, key_name);
 
+  auto stored_fields = FilterStoredFieldsForKeyspace(entry.spec, doc_fields);
   {
     std::unique_lock<std::shared_mutex> idx_lk(entry.Mutex());
     RemoveDocFromIndices(entry, key_name);
-    entry.doc_store.Add(key_name, doc_fields, {}, false, expire_at_ms);
+    entry.doc_store.Add(key_name, stored_fields, {}, false, expire_at_ms);
     if (preserve_existing_hnsw) {
       AddDocToIndicesSkippingExistingHnsw(entry, key_name, doc_fields);
     } else {
@@ -939,6 +957,19 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
         }
       }
       for (const auto& entry_ptr : snapshot) {
+        bool has_flat_vector = false;
+        for (const auto& fspec : entry_ptr->spec.fields) {
+          if (fspec.type == FieldType::kVector && !fspec.noindex &&
+              fspec.vector_params.algorithm == VectorAlgorithm::kFlat) {
+            has_flat_vector = true;
+            break;
+          }
+        }
+        if (has_flat_vector) {
+          // Prefix-backed indices omit raw VECTOR blobs from DocumentStore; rebuild
+          // FLAT vector indices from keyspace while preserving deserialized HNSW graphs.
+          ScanExistingKeysPreservingHnsw(ctx, *entry_ptr);
+        }
         if (!dirty_json.empty() &&
             entry_ptr->spec.source_type == IndexSourceType::kJson) {
           for (const auto& k : dirty_json) {

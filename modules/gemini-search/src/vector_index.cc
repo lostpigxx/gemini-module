@@ -8,14 +8,87 @@
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #define GEMINI_SIMD_NEON 1
-#elif defined(__AVX2__)
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
-#define GEMINI_SIMD_AVX2 1
-#if defined(__FMA__)
-#define GEMINI_FMADD_PS(a, b, c) _mm256_fmadd_ps((a), (b), (c))
-#else
-#define GEMINI_FMADD_PS(a, b, c) _mm256_add_ps(_mm256_mul_ps((a), (b)), (c))
-#endif
+#define GEMINI_X86_RUNTIME_AVX2 1
+
+namespace {
+
+inline bool CpuSupportsAvx2Fma() {
+  static const bool supported = []() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  }();
+  return supported;
+}
+
+__attribute__((target("avx2,fma"))) inline float HSum256(__m256 v) {
+  __m128 lo = _mm256_castps256_ps128(v);
+  __m128 hi = _mm256_extractf128_ps(v, 1);
+  __m128 s4 = _mm_add_ps(lo, hi);
+  __m128 shuf = _mm_movehdup_ps(s4);
+  __m128 s2 = _mm_add_ps(s4, shuf);
+  shuf = _mm_movehl_ps(shuf, s2);
+  return _mm_cvtss_f32(_mm_add_ss(s2, shuf));
+}
+
+__attribute__((target("avx2,fma"))) float L2DistanceAvx2(const float* a, const float* b,
+                                                         size_t dim) {
+  size_t i = 0;
+  __m256 acc = _mm256_setzero_ps();
+  for (; i + 7 < dim; i += 8) {
+    __m256 d = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+    acc = _mm256_fmadd_ps(d, d, acc);
+  }
+  float sum = HSum256(acc);
+  for (; i < dim; i++) {
+    float d = a[i] - b[i];
+    sum += d * d;
+  }
+  return sum;
+}
+
+__attribute__((target("avx2,fma"))) float CosineDistanceAvx2(const float* a, const float* b,
+                                                             size_t dim) {
+  size_t i = 0;
+  __m256 vdot = _mm256_setzero_ps();
+  __m256 vna = _mm256_setzero_ps();
+  __m256 vnb = _mm256_setzero_ps();
+  for (; i + 7 < dim; i += 8) {
+    __m256 va = _mm256_loadu_ps(a + i);
+    __m256 vb = _mm256_loadu_ps(b + i);
+    vdot = _mm256_fmadd_ps(va, vb, vdot);
+    vna = _mm256_fmadd_ps(va, va, vna);
+    vnb = _mm256_fmadd_ps(vb, vb, vnb);
+  }
+  float dot = HSum256(vdot);
+  float norm_a = HSum256(vna);
+  float norm_b = HSum256(vnb);
+  for (; i < dim; i++) {
+    dot += a[i] * b[i];
+    norm_a += a[i] * a[i];
+    norm_b += b[i] * b[i];
+  }
+  float denom = std::sqrt(norm_a * norm_b);
+  if (denom == 0) return 1.0f;
+  return 1.0f - dot / denom;
+}
+
+__attribute__((target("avx2,fma"))) float InnerProductDistanceAvx2(const float* a, const float* b,
+                                                                   size_t dim) {
+  size_t i = 0;
+  __m256 acc = _mm256_setzero_ps();
+  for (; i + 7 < dim; i += 8) {
+    acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+  }
+  float dot = HSum256(acc);
+  for (; i < dim; i++) {
+    dot += a[i] * b[i];
+  }
+  return -dot;
+}
+
+}  // namespace
 #endif
 
 float L2Distance(const float* a, const float* b, size_t dim) {
@@ -36,19 +109,17 @@ float L2Distance(const float* a, const float* b, size_t dim) {
     acc0 = vfmaq_f32(acc0, d0, d0);
   }
   sum = vaddvq_f32(acc0);
-#elif defined(GEMINI_SIMD_AVX2)
-  __m256 acc = _mm256_setzero_ps();
-  for (; i + 7 < dim; i += 8) {
-    __m256 d = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
-    acc = GEMINI_FMADD_PS(d, d, acc);
+#elif defined(GEMINI_X86_RUNTIME_AVX2)
+  if (CpuSupportsAvx2Fma()) return L2DistanceAvx2(a, b, dim);
+  float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  for (; i + 3 < dim; i += 4) {
+    float d0 = a[i] - b[i];
+    float d1 = a[i + 1] - b[i + 1];
+    float d2 = a[i + 2] - b[i + 2];
+    float d3 = a[i + 3] - b[i + 3];
+    s0 += d0 * d0; s1 += d1 * d1; s2 += d2 * d2; s3 += d3 * d3;
   }
-  __m128 lo = _mm256_castps256_ps128(acc);
-  __m128 hi = _mm256_extractf128_ps(acc, 1);
-  __m128 s4 = _mm_add_ps(lo, hi);
-  __m128 shuf = _mm_movehdup_ps(s4);
-  __m128 s2 = _mm_add_ps(s4, shuf);
-  shuf = _mm_movehl_ps(shuf, s2);
-  sum = _mm_cvtss_f32(_mm_add_ss(s2, shuf));
+  sum = (s0 + s1) + (s2 + s3);
 #else
   float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
   for (; i + 3 < dim; i += 4) {
@@ -84,29 +155,21 @@ float CosineDistance(const float* a, const float* b, size_t dim) {
   dot = vaddvq_f32(vdot);
   norm_a = vaddvq_f32(vna);
   norm_b = vaddvq_f32(vnb);
-#elif defined(GEMINI_SIMD_AVX2)
-  auto HSum256 = [](__m256 v) -> float {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s4 = _mm_add_ps(lo, hi);
-    __m128 shuf = _mm_movehdup_ps(s4);
-    __m128 s2 = _mm_add_ps(s4, shuf);
-    shuf = _mm_movehl_ps(shuf, s2);
-    return _mm_cvtss_f32(_mm_add_ss(s2, shuf));
-  };
-  __m256 vdot = _mm256_setzero_ps();
-  __m256 vna = _mm256_setzero_ps();
-  __m256 vnb = _mm256_setzero_ps();
-  for (; i + 7 < dim; i += 8) {
-    __m256 va = _mm256_loadu_ps(a + i);
-    __m256 vb = _mm256_loadu_ps(b + i);
-    vdot = GEMINI_FMADD_PS(va, vb, vdot);
-    vna = GEMINI_FMADD_PS(va, va, vna);
-    vnb = GEMINI_FMADD_PS(vb, vb, vnb);
+#elif defined(GEMINI_X86_RUNTIME_AVX2)
+  if (CpuSupportsAvx2Fma()) return CosineDistanceAvx2(a, b, dim);
+  float dot0 = 0, dot1 = 0, dot2 = 0, dot3 = 0;
+  float na0 = 0, na1 = 0, na2 = 0, na3 = 0;
+  float nb0 = 0, nb1 = 0, nb2 = 0, nb3 = 0;
+  for (; i + 3 < dim; i += 4) {
+    float a0 = a[i], a1 = a[i + 1], a2 = a[i + 2], a3 = a[i + 3];
+    float b0 = b[i], b1 = b[i + 1], b2 = b[i + 2], b3 = b[i + 3];
+    dot0 += a0 * b0; dot1 += a1 * b1; dot2 += a2 * b2; dot3 += a3 * b3;
+    na0 += a0 * a0;  na1 += a1 * a1;  na2 += a2 * a2;  na3 += a3 * a3;
+    nb0 += b0 * b0;  nb1 += b1 * b1;  nb2 += b2 * b2;  nb3 += b3 * b3;
   }
-  dot = HSum256(vdot);
-  norm_a = HSum256(vna);
-  norm_b = HSum256(vnb);
+  dot = (dot0 + dot1) + (dot2 + dot3);
+  norm_a = (na0 + na1) + (na2 + na3);
+  norm_b = (nb0 + nb1) + (nb2 + nb3);
 #else
   float dot0 = 0, dot1 = 0, dot2 = 0, dot3 = 0;
   float na0 = 0, na1 = 0, na2 = 0, na3 = 0;
@@ -147,18 +210,16 @@ float InnerProductDistance(const float* a, const float* b, size_t dim) {
     acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
   }
   dot = vaddvq_f32(acc0);
-#elif defined(GEMINI_SIMD_AVX2)
-  __m256 acc = _mm256_setzero_ps();
-  for (; i + 7 < dim; i += 8) {
-    acc = GEMINI_FMADD_PS(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+#elif defined(GEMINI_X86_RUNTIME_AVX2)
+  if (CpuSupportsAvx2Fma()) return InnerProductDistanceAvx2(a, b, dim);
+  float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  for (; i + 3 < dim; i += 4) {
+    s0 += a[i] * b[i];
+    s1 += a[i + 1] * b[i + 1];
+    s2 += a[i + 2] * b[i + 2];
+    s3 += a[i + 3] * b[i + 3];
   }
-  __m128 lo = _mm256_castps256_ps128(acc);
-  __m128 hi = _mm256_extractf128_ps(acc, 1);
-  __m128 s4 = _mm_add_ps(lo, hi);
-  __m128 shuf = _mm_movehdup_ps(s4);
-  __m128 s2 = _mm_add_ps(s4, shuf);
-  shuf = _mm_movehl_ps(shuf, s2);
-  dot = _mm_cvtss_f32(_mm_add_ss(s2, shuf));
+  dot = (s0 + s1) + (s2 + s3);
 #else
   float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
   for (; i + 3 < dim; i += 4) {

@@ -584,13 +584,20 @@ void RemoveDocFromIndices(IndexEntry& entry,
       auto& nidx = entry.numeric_indices.GetOrCreate(fname);
       ForEachNumericValue(fval, [&](double num) { nidx.Remove(num, doc_id); });
     } else if (fspec->type == FieldType::kVector) {
-      entry.vector_indices.GetOrCreate(fname, fspec->vector_params).Remove(doc_id);
+      // Handled below via entry.spec.fields so keyspace-backed indices that omit
+      // redundant VECTOR blobs from DocumentStore still remove vectors cleanly.
     } else if (fspec->type == FieldType::kText) {
       entry.text_indices.GetOrCreate(fname).Remove(doc_id);
     } else if (fspec->type == FieldType::kGeo) {
       entry.geo_indices.GetOrCreate(fname).Remove(doc_id);
     } else if (fspec->type == FieldType::kGeoShape) {
       entry.geoshape_indices.GetOrCreate(fname).Remove(doc_id);
+    }
+  }
+  for (const auto& fspec : entry.spec.fields) {
+    if (fspec.noindex || fspec.type != FieldType::kVector) continue;
+    if (auto* vidx = entry.vector_indices.GetMutable(fspec.name)) {
+      vidx->Remove(doc_id);
     }
   }
 }
