@@ -352,19 +352,80 @@ bool ConstantTimeEqBytes(const uint8_t* a, const uint8_t* b, size_t n) {
   return diff == 0;
 }
 
+constexpr size_t kRpcAuthReplayHdrBytes = 16;  // uint64_t epoch_ms + uint64_t nonce
+constexpr int64_t kRpcAuthReplayWindowMs = 30000;
+
+int64_t NowEpochMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+uint64_t NextRpcAuthNonce() {
+  static std::atomic<uint64_t> counter{
+      static_cast<uint64_t>(NowEpochMs()) ^
+      (static_cast<uint64_t>(::getpid()) << 32) ^ 0x9e3779b97f4a7c15ULL};
+  uint64_t x = counter.fetch_add(1, std::memory_order_relaxed);
+  // SplitMix64 mixing so nonces are non-sequential across restarts
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+bool CheckAndRecordReplayNonce(int64_t ts_ms, uint64_t nonce, bool check_dedup) {
+  int64_t now_ms = NowEpochMs();
+  if (std::llabs(now_ms - ts_ms) > kRpcAuthReplayWindowMs) {
+    return false;
+  }
+  if (!check_dedup) return true;
+
+  static std::mutex replay_mu;
+  static std::unordered_map<uint64_t, int64_t> seen_nonces;
+  std::lock_guard<std::mutex> lk(replay_mu);
+  if (seen_nonces.size() > 4096) {
+    for (auto it = seen_nonces.begin(); it != seen_nonces.end();) {
+      if (now_ms - it->second > kRpcAuthReplayWindowMs) {
+        it = seen_nonces.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  auto [it, inserted] = seen_nonces.emplace(nonce, ts_ms);
+  if (!inserted) {
+    if (now_ms - it->second <= kRpcAuthReplayWindowMs) {
+      return false;  // Replay detected within window
+    }
+    it->second = ts_ms;
+  }
+  return true;
+}
+
 bool EncodeAuthenticatedFrame(RpcOpCode opcode, uint16_t flags, uint64_t request_id,
                               std::string_view payload, std::string_view auth_token,
                               std::string& out) {
   if (!auth_token.empty()) {
-    if (payload.size() > kMaxRpcPayloadBytes - kRpcAuthMacBytes) {
+    constexpr size_t kAuthOverhead = kRpcAuthMacBytes + kRpcAuthReplayHdrBytes;
+    if (payload.size() > kMaxRpcPayloadBytes - kAuthOverhead) {
       return false;
     }
     uint16_t eff_flags = static_cast<uint16_t>(flags | kRpcFlagHasAuth);
-    auto mac = ComputeRpcAuthMac(auth_token, opcode, eff_flags, request_id, payload);
+    uint64_t ts_ms = static_cast<uint64_t>(NowEpochMs());
+    uint64_t nonce = NextRpcAuthNonce();
+
+    std::string signed_body;
+    signed_body.reserve(kRpcAuthReplayHdrBytes + payload.size());
+    char hdr[kRpcAuthReplayHdrBytes];
+    std::memcpy(hdr, &ts_ms, sizeof(ts_ms));
+    std::memcpy(hdr + 8, &nonce, sizeof(nonce));
+    signed_body.append(hdr, sizeof(hdr));
+    signed_body.append(payload.data(), payload.size());
+
+    auto mac = ComputeRpcAuthMac(auth_token, opcode, eff_flags, request_id, signed_body);
     std::string auth_payload;
-    auth_payload.reserve(kRpcAuthMacBytes + payload.size());
+    auth_payload.reserve(kRpcAuthMacBytes + signed_body.size());
     auth_payload.append(reinterpret_cast<const char*>(mac.data()), mac.size());
-    auth_payload.append(payload.data(), payload.size());
+    auth_payload.append(signed_body.data(), signed_body.size());
     return EncodeRpcFrame(opcode, eff_flags, request_id, auth_payload, out);
   }
   uint16_t eff_flags = static_cast<uint16_t>(flags & ~kRpcFlagHasAuth);
@@ -812,13 +873,20 @@ bool ClusterRpcServer::HandleRead(Connection& conn) {
         if (!auth_token.empty()) {
           bool auth_ok = false;
           if ((frame.header.flags & kRpcFlagHasAuth) != 0 &&
-              frame.payload.size() >= kRpcAuthMacBytes) {
+              frame.payload.size() >= kRpcAuthMacBytes + kRpcAuthReplayHdrBytes) {
             const uint8_t* recv_mac = reinterpret_cast<const uint8_t*>(frame.payload.data());
             std::string_view body(frame.payload.data() + kRpcAuthMacBytes,
                                   frame.payload.size() - kRpcAuthMacBytes);
             auto expected_mac = ComputeRpcAuthMac(auth_token, frame.header.opcode,
                                                   frame.header.flags, frame.header.request_id, body);
-            auth_ok = ConstantTimeEqBytes(recv_mac, expected_mac.data(), kRpcAuthMacBytes);
+            if (ConstantTimeEqBytes(recv_mac, expected_mac.data(), kRpcAuthMacBytes)) {
+              uint64_t ts_ms = 0;
+              uint64_t nonce = 0;
+              std::memcpy(&ts_ms, body.data(), sizeof(ts_ms));
+              std::memcpy(&nonce, body.data() + 8, sizeof(nonce));
+              auth_ok = CheckAndRecordReplayNonce(static_cast<int64_t>(ts_ms), nonce,
+                                                  /*check_dedup=*/true);
+            }
           }
           if (!auth_ok) {
             auth_rejected_.fetch_add(1, std::memory_order_relaxed);
@@ -837,7 +905,7 @@ bool ClusterRpcServer::HandleRead(Connection& conn) {
             return false;
           }
           conn.authenticated = true;
-          frame.payload.erase(0, kRpcAuthMacBytes);
+          frame.payload.erase(0, kRpcAuthMacBytes + kRpcAuthReplayHdrBytes);
         } else if ((frame.header.flags & kRpcFlagHasAuth) != 0) {
           auth_rejected_.fetch_add(1, std::memory_order_relaxed);
           rejected_frames_.fetch_add(1, std::memory_order_relaxed);
@@ -1471,7 +1539,7 @@ void ClusterRpcClient::HandlePeerRead(PeerConn& peer,
         }
         if (!auth_token.empty()) {
           if ((frame.header.flags & kRpcFlagHasAuth) == 0 ||
-              frame.payload.size() < kRpcAuthMacBytes) {
+              frame.payload.size() < kRpcAuthMacBytes + kRpcAuthReplayHdrBytes) {
             FailPeer(peer, RpcStatus::kProtocolError, "unauthenticated RPC response", completions);
             return;
           }
@@ -1484,7 +1552,16 @@ void ClusterRpcClient::HandlePeerRead(PeerConn& peer,
             FailPeer(peer, RpcStatus::kProtocolError, "invalid RPC response MAC", completions);
             return;
           }
-          frame.payload.erase(0, kRpcAuthMacBytes);
+          uint64_t ts_ms = 0;
+          uint64_t nonce = 0;
+          std::memcpy(&ts_ms, body.data(), sizeof(ts_ms));
+          std::memcpy(&nonce, body.data() + 8, sizeof(nonce));
+          if (!CheckAndRecordReplayNonce(static_cast<int64_t>(ts_ms), nonce,
+                                         /*check_dedup=*/false)) {
+            FailPeer(peer, RpcStatus::kProtocolError, "stale RPC response timestamp", completions);
+            return;
+          }
+          frame.payload.erase(0, kRpcAuthMacBytes + kRpcAuthReplayHdrBytes);
         } else if ((frame.header.flags & kRpcFlagHasAuth) != 0) {
           FailPeer(peer, RpcStatus::kProtocolError, "unexpected auth tag in RPC response",
                    completions);

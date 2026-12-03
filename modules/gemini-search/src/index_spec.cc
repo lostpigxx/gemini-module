@@ -5,8 +5,10 @@
 
 bool IndexRegistry::Create(std::string name, std::vector<FieldSpec> fields) {
   std::string key = name;
-  auto [it, inserted] =
-      indices_.try_emplace(std::move(key), IndexSpec{std::move(name), std::move(fields), {}, "english", IndexSourceType::kHash, {}, false, false, false, false, 0});
+  IndexSpec spec;
+  spec.name = std::move(name);
+  spec.fields = std::move(fields);
+  auto [it, inserted] = indices_.try_emplace(std::move(key), std::move(spec));
   return inserted;
 }
 

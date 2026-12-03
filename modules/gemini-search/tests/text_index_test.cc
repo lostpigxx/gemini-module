@@ -442,4 +442,24 @@ TEST(TextIndexPhase75Test, HighCardinalityTermIdSlotReuse) {
   }
   EXPECT_EQ(idx.NumDocs(), 0u);
   EXPECT_EQ(idx.NumTerms(), 0u);
+  EXPECT_EQ(idx.StemMapSize(), 0u);
+  EXPECT_EQ(idx.PhoneticMapSize(), 0u);
+}
+
+TEST(TextIndexLeakTest, RemoveCleansStemAndPhoneticMaps) {
+  TextIndex idx;
+  for (int i = 0; i < 200; i++) {
+    std::string doc = "running quickly jumping stepping walking_" + std::to_string(i) + "ing";
+    idx.Add("d:" + std::to_string(i), doc, /*phonetic=*/true, "english");
+  }
+  EXPECT_GT(idx.StemMapSize(), 0u);
+  EXPECT_GT(idx.PhoneticMapSize(), 0u);
+
+  for (int i = 0; i < 200; i++) {
+    idx.Remove("d:" + std::to_string(i));
+  }
+  EXPECT_EQ(idx.NumDocs(), 0u);
+  EXPECT_EQ(idx.NumTerms(), 0u);
+  EXPECT_EQ(idx.StemMapSize(), 0u);
+  EXPECT_EQ(idx.PhoneticMapSize(), 0u);
 }

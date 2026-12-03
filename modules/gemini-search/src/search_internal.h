@@ -15,7 +15,7 @@
 
 struct AggCursor {
   std::string index_name;
-  std::vector<std::unordered_map<std::string, std::string>> rows;
+  gemini_search::RmVector<gemini_search::RmStringMap<gemini_search::RmString>> rows;
   size_t pos = 0;
   size_t batch_size = 1000;
   int64_t last_access_ms = 0;
@@ -107,6 +107,19 @@ std::unordered_map<uint64_t, AggCursor>& GetCursors();
 uint64_t NextCursorId();
 std::string ResolveAlias(const std::string& name);
 int64_t NowMs();
+
+inline bool IsResp3Client(RedisModuleCtx* ctx) {
+  return ctx && RedisModule_GetContextFlags && RedisModule_ReplyWithMap &&
+         (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) != 0;
+}
+
+inline void ReplyWithMapOrArray(RedisModuleCtx* ctx, long num_pairs) {
+  if (IsResp3Client(ctx)) {
+    RedisModule_ReplyWithMap(ctx, num_pairs);
+  } else {
+    RedisModule_ReplyWithArray(ctx, num_pairs * 2);
+  }
+}
 void TouchIndex(const IndexEntry& entry);
 int GetDefaultDialect();
 std::string GetDefaultScorerName();
@@ -180,6 +193,7 @@ void IndexHashKey(RedisModuleCtx* ctx, IndexEntry& entry, const std::string& key
 void IndexJsonKey(RedisModuleCtx* ctx, IndexEntry& entry, const std::string& key_name);
 int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event, RedisModuleString* key);
 void OnFlushDbEvent(RedisModuleCtx* ctx, RedisModuleEvent eid, uint64_t subevent, void* data);
+void OnSwapDbEvent(RedisModuleCtx* ctx, RedisModuleEvent eid, uint64_t subevent, void* data);
 void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent eid, uint64_t subevent, void* data);
 void OnReplicationRoleChanged(RedisModuleCtx* ctx, RedisModuleEvent eid, uint64_t subevent, void* data);
 

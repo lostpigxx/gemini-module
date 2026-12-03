@@ -291,19 +291,18 @@ int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
   if (!auth_token_.empty()) {
     rpc_server_.SetAuthToken(auth_token_);
     rpc_client_.SetAuthToken(auth_token_);
-    RedisModule_Log(ctx, "notice", "GeminiSearch cluster: RPC auth token enabled");
+    RedisModule_Log(ctx, "notice", "GeminiSearch cluster: RPC auth token enabled (with replay protection)");
+  } else {
+    RedisModule_Log(ctx, "warning",
+                    "GeminiSearch cluster: CLUSTER_AUTH_TOKEN is not set; configure it for production security");
   }
 
   bool started = rpc_server_.Start(bind_ip, target_rpc_port, /*allow_ephemeral_fallback=*/true);
   if (!started && explicit_bind_ip_.empty()) {
     std::string cfg_bind = DetectConfigBindIp(ctx);
-    if (cfg_bind != bind_ip) {
+    if (cfg_bind != bind_ip && cfg_bind != "0.0.0.0") {
       started = rpc_server_.Start(cfg_bind, target_rpc_port, /*allow_ephemeral_fallback=*/true);
       if (started) bind_ip = cfg_bind;
-    }
-    if (!started && bind_ip != "0.0.0.0") {
-      started = rpc_server_.Start("0.0.0.0", target_rpc_port, /*allow_ephemeral_fallback=*/true);
-      if (started) bind_ip = "0.0.0.0";
     }
   }
   if (!started) {

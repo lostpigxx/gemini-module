@@ -111,6 +111,7 @@ static std::vector<std::string> EvaluateQueryImpl(
     const std::unordered_map<std::string, std::string>* params,
     const VectorFieldIndices* vector_indices,
     const SynonymMap* synonyms) {
+  gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
   if (qopts.deadline_ms > 0 && QueryMonotonicMs() > qopts.deadline_ms) {
     error_msg = "ERR query timeout";
     return {};
@@ -526,6 +527,7 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
     const std::unordered_map<std::string, std::string>* params,
     const VectorFieldIndices* vector_indices,
     const SynonymMap* synonyms) {
+  gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
   if (qopts.deadline_ms > 0 && QueryMonotonicMs() > qopts.deadline_ms) {
     error_msg = "ERR query timeout";
     return {};

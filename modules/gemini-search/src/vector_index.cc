@@ -636,6 +636,7 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryEf(const float* query, size_t k,
     std::vector<std::pair<float, size_t>> coarse;
     coarse.reserve(total);
     for (size_t idx = 0; idx < total; idx++) {
+      if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
       coarse.emplace_back(
           BqHammingDistance(qbq.data(), bq_data_.data() + idx * bq_words_, dim_),
           idx);
@@ -672,12 +673,14 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryEf(const float* query, size_t k,
     std::vector<uint64_t> qbq(bq_words_);
     QuantizeBq(query, dim_, qbq.data());
     for (size_t idx = 0; idx < total; idx++) {
+      if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
       results.push_back(
           {ids_[idx],
            BqHammingDistance(qbq.data(), bq_data_.data() + idx * bq_words_, dim_)});
     }
   } else {
     for (size_t idx = 0; idx < total; idx++) {
+      if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
       results.push_back({ids_[idx], DistanceAt(query, idx, dist_fn)});
     }
   }

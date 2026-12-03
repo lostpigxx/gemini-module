@@ -99,6 +99,7 @@ class TextIndex {
   gemini_search::RmSet<std::string> sorted_terms_;
   gemini_search::RmSet<std::string> reversed_terms_;
   gemini_search::RmUnorderedMap<std::string, gemini_search::RmSet<std::string>> stem_map_;
+  gemini_search::RmUnorderedMap<uint32_t, gemini_search::RmVector<std::string>> term_stems_;
   gemini_search::RmUnorderedMap<std::string, gemini_search::RmSet<std::string>> phonetic_map_;
 
   const gemini_search::RmVector<Posting>* FindPostings(const std::string& term) const {
@@ -199,6 +200,8 @@ class TextIndex {
   size_t NumDocs() const;
   size_t TermTableSize() const { return term_id_to_str_.size(); }
   size_t MemoryUsage() const;
+  size_t StemMapSize() const { return stem_map_.size(); }
+  size_t PhoneticMapSize() const { return phonetic_map_.size(); }
   void Clear();
 
   static std::vector<std::string> Tokenize(const std::string& text);

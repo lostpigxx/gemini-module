@@ -1,6 +1,7 @@
 #pragma once
 
 #include "index_spec.h"
+#include "search_alloc.h"
 
 #include <string>
 #include <unordered_map>
@@ -20,7 +21,7 @@ struct BBox {
 struct GeoShape {
   enum class Kind { kPoint, kPolygon };
   Kind kind = Kind::kPoint;
-  std::vector<GeoPoint> points;
+  gemini_search::RmVector<GeoPoint> points;
 
   BBox Bounds() const;
   bool ContainsPoint(double x, double y) const;
@@ -37,7 +38,7 @@ class GeoShapeIndex {
     GeoShape shape;
     BBox bbox;
   };
-  std::unordered_map<std::string, Entry> entries_;
+  gemini_search::RmStringMap<Entry> entries_;
 
  public:
   void Add(const std::string& doc_id, const GeoShape& shape);
@@ -48,7 +49,7 @@ class GeoShapeIndex {
 };
 
 class GeoShapeFieldIndices {
-  std::unordered_map<std::string, GeoShapeIndex> field_indices_;
+  gemini_search::RmStringMap<GeoShapeIndex> field_indices_;
 
  public:
   GeoShapeIndex& GetOrCreate(const std::string& field_name);

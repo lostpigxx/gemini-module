@@ -313,14 +313,22 @@ static bool SortResultIdsByField(std::vector<std::string>& result_ids,
     keyed.reserve(result_ids.size());
     if (sort_col) {
       for (size_t i = 0; i < result_ids.size(); i++) {
+        if ((i & 1023) == 1023 && gemini_search::IsQueryTimedOut()) {
+          err_out = "ERR query timeout";
+          return false;
+        }
         keyed.emplace_back(sort_col->GetNumeric(result_ids[i]), i);
       }
     } else {
       for (size_t i = 0; i < result_ids.size(); i++) {
+        if ((i & 1023) == 1023 && gemini_search::IsQueryTimedOut()) {
+          err_out = "ERR query timeout";
+          return false;
+        }
         double nv = 0.0;
         if (const auto* d = entry.doc_store.Get(result_ids[i])) {
           auto fit = d->fields.find(opts.sortby_field);
-          if (fit != d->fields.end()) nv = ParseSortableDouble(fit->second);
+          if (fit != d->fields.end()) nv = ParseSortableDouble(gemini_search::ToStdString(fit->second));
         }
         keyed.emplace_back(nv, i);
       }
@@ -610,7 +618,7 @@ static void ReplyWithDocFields(RedisModuleCtx* ctx, const Document* doc,
   } else {
     keys.reserve(doc->fields.size());
     for (auto& [k, v] : doc->fields) {
-      keys.push_back(k);
+      keys.push_back(gemini_search::ToStdString(k));
     }
     std::sort(keys.begin(), keys.end());
   }
@@ -619,7 +627,7 @@ static void ReplyWithDocFields(RedisModuleCtx* ctx, const Document* doc,
   if (score_val) count += 2;
   if (score_val && opts.explainscore) count += 2;
 
-  RedisModule_ReplyWithArray(ctx, count);
+  ReplyWithMapOrArray(ctx, count / 2);
   if (score_val) {
     RedisModule_ReplyWithCString(ctx, score_name);
     RedisModule_ReplyWithCString(ctx, score_val->c_str());
@@ -641,7 +649,7 @@ static void ReplyWithDocFields(RedisModuleCtx* ctx, const Document* doc,
     RedisModule_ReplyWithCString(ctx, out_key.c_str());
     auto fit = doc->fields.find(k);
     if (fit != doc->fields.end()) {
-      std::string val = fit->second;
+      std::string val = gemini_search::ToStdString(fit->second);
       bool do_hl = opts.has_highlight && (hl_set.empty() || hl_set.count(k));
       bool do_sm = opts.has_summarize && (sm_set.empty() || sm_set.count(k));
       if (do_sm && !query_terms.empty()) {
@@ -1411,6 +1419,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                 kctx->error = "ERR index not found";
               } else {
                 const auto& e = *eptr;
+                gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
                 std::shared_lock<std::shared_mutex> idx_lk(e.Mutex());
                 const auto* vi = e.vector_indices.Get(parsed.knn_field);
                 std::vector<KnnResult> knn_res;
@@ -1470,7 +1479,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                             keys = opts.return_fields;
                           } else {
                             keys.reserve(doc->fields.size());
-                            for (const auto& [k, v] : doc->fields) keys.push_back(k);
+                            for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
                             std::sort(keys.begin(), keys.end());
                           }
                           for (const auto& k : keys) {
@@ -1479,7 +1488,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                 (ait != opts.return_aliases.end()) ? ait->second : k;
                             auto fit = doc->fields.find(k);
                             row.fields.emplace_back(
-                                out_k, (fit != doc->fields.end()) ? fit->second : "");
+                                out_k, (fit != doc->fields.end()) ? gemini_search::ToStdString(fit->second) : "");
                           }
                         }
                       }
@@ -1494,6 +1503,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       return REDISMODULE_OK;
     }
 
+    gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
     const auto* vidx = entry.vector_indices.Get(parsed.knn_field);
     std::vector<KnnResult> knn_results;
@@ -1517,15 +1527,14 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       }
     }
 
-    // TIMEOUT check
-    if (opts.has_timeout) {
-      struct timespec now;
-      clock_gettime(CLOCK_MONOTONIC, &now);
-      long long elapsed_ms = (now.tv_sec - start_time.tv_sec) * 1000LL +
-                             (now.tv_nsec - start_time.tv_nsec) / 1000000LL;
-      if (elapsed_ms > opts.timeout_ms) {
-        return RedisModule_ReplyWithError(ctx, "ERR query timed out");
+    // TIMEOUT check (covers both explicit TIMEOUT and global FT.CONFIG TIMEOUT)
+    if (qopts.deadline_ms > 0 && NowMs() > qopts.deadline_ms) {
+      if (IsOnTimeoutReturn()) {
+        RedisModule_ReplyWithArray(ctx, 1);
+        RedisModule_ReplyWithLongLong(ctx, 0);
+        return REDISMODULE_OK;
       }
+      return RedisModule_ReplyWithError(ctx, "ERR query timeout");
     }
 
     // INKEYS filter
@@ -1542,8 +1551,18 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     // Apply LIMIT to KNN results
     long long knn_total_before_limit = static_cast<long long>(knn_results.size());
     if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
-      RedisModule_ReplyWithArray(ctx, 1);
-      RedisModule_ReplyWithLongLong(ctx, knn_total_before_limit);
+      if (IsResp3Client(ctx)) {
+        RedisModule_ReplyWithMap(ctx, 3);
+        RedisModule_ReplyWithSimpleString(ctx, "total_results");
+        RedisModule_ReplyWithLongLong(ctx, knn_total_before_limit);
+        RedisModule_ReplyWithSimpleString(ctx, "results");
+        RedisModule_ReplyWithArray(ctx, 0);
+        RedisModule_ReplyWithSimpleString(ctx, "warning");
+        RedisModule_ReplyWithArray(ctx, 0);
+      } else {
+        RedisModule_ReplyWithArray(ctx, 1);
+        RedisModule_ReplyWithLongLong(ctx, knn_total_before_limit);
+      }
       return REDISMODULE_OK;
     }
     if (opts.has_limit) {
@@ -1551,13 +1570,42 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
 
     long returned = static_cast<long>(knn_results.size());
-    long multiplier = 1 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
-    RedisModule_ReplyWithArray(ctx, 1 + returned * multiplier);
-    RedisModule_ReplyWithLongLong(ctx, knn_total_before_limit);
-
     const char* score_field = parsed.knn_score_alias.empty()
                                   ? "__vec_score"
                                   : parsed.knn_score_alias.c_str();
+    if (IsResp3Client(ctx)) {
+      RedisModule_ReplyWithMap(ctx, 3);
+      RedisModule_ReplyWithSimpleString(ctx, "total_results");
+      RedisModule_ReplyWithLongLong(ctx, knn_total_before_limit);
+      RedisModule_ReplyWithSimpleString(ctx, "results");
+      RedisModule_ReplyWithArray(ctx, returned);
+      for (auto& kr : knn_results) {
+        const auto* doc = entry.doc_store.Get(kr.doc_id);
+        long doc_pairs = 1 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
+        RedisModule_ReplyWithMap(ctx, doc_pairs);
+        RedisModule_ReplyWithSimpleString(ctx, "id");
+        RedisModule_ReplyWithCString(ctx, kr.doc_id.c_str());
+        if (opts.withpayloads) {
+          RedisModule_ReplyWithSimpleString(ctx, "payload");
+          if (doc && doc->has_payload) {
+            RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+          } else {
+            RedisModule_ReplyWithNull(ctx);
+          }
+        }
+        if (!opts.nocontent) {
+          RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+          auto score_str = std::to_string(kr.score);
+          ReplyWithDocFields(ctx, doc, opts, &score_str, {}, score_field);
+        }
+      }
+      RedisModule_ReplyWithSimpleString(ctx, "warning");
+      RedisModule_ReplyWithArray(ctx, 0);
+      return REDISMODULE_OK;
+    }
+    long multiplier = 1 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
+    RedisModule_ReplyWithArray(ctx, 1 + returned * multiplier);
+    RedisModule_ReplyWithLongLong(ctx, knn_total_before_limit);
     for (auto& kr : knn_results) {
       RedisModule_ReplyWithCString(ctx, kr.doc_id.c_str());
       const auto* doc = entry.doc_store.Get(kr.doc_id);
@@ -1711,6 +1759,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                 sctx->error = "ERR index not found";
               } else {
                 const auto& e = *eptr;
+                gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
                 std::shared_lock<std::shared_mutex> idx_lk(e.Mutex());
                 std::vector<ScoredResult> scored_results;
                 std::vector<std::string> result_ids;
@@ -1842,7 +1891,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                     keys = opts.return_fields;
                   } else {
                     keys.reserve(doc->fields.size());
-                    for (const auto& [k, v] : doc->fields) keys.push_back(k);
+                    for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
                     std::sort(keys.begin(), keys.end());
                   }
                   for (const auto& k : keys) {
@@ -1850,7 +1899,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                     const std::string& out_k =
                         (ait != opts.return_aliases.end()) ? ait->second : k;
                     auto fit = doc->fields.find(k);
-                    std::string val = (fit != doc->fields.end()) ? fit->second : "";
+                    std::string val = (fit != doc->fields.end()) ? gemini_search::ToStdString(fit->second) : "";
                     if (opts.has_summarize && !query_terms.empty()) {
                       bool do_sum = opts.summarize_fields.empty() ||
                                     std::find(opts.summarize_fields.begin(),
@@ -1977,6 +2026,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   }
 
   // Non-KNN: evaluate query tree
+  gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
   std::string eval_error;
 
@@ -2185,6 +2235,37 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (scored_results.size() > max_sr) scored_results.resize(max_sr);
 
     long returned = static_cast<long>(scored_results.size());
+    if (IsResp3Client(ctx)) {
+      RedisModule_ReplyWithMap(ctx, 3);
+      RedisModule_ReplyWithSimpleString(ctx, "total_results");
+      RedisModule_ReplyWithLongLong(ctx, total_hits);
+      RedisModule_ReplyWithSimpleString(ctx, "results");
+      RedisModule_ReplyWithArray(ctx, returned);
+      for (auto& sr : scored_results) {
+        const auto* doc = entry.doc_store.Get(sr.doc_id);
+        long doc_pairs = 2 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
+        RedisModule_ReplyWithMap(ctx, doc_pairs);
+        RedisModule_ReplyWithSimpleString(ctx, "id");
+        RedisModule_ReplyWithCString(ctx, sr.doc_id.c_str());
+        RedisModule_ReplyWithSimpleString(ctx, "score");
+        RedisModule_ReplyWithDouble(ctx, sr.score);
+        if (opts.withpayloads) {
+          RedisModule_ReplyWithSimpleString(ctx, "payload");
+          if (doc && doc->has_payload) {
+            RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+          } else {
+            RedisModule_ReplyWithNull(ctx);
+          }
+        }
+        if (!opts.nocontent) {
+          RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+          ReplyWithDocFields(ctx, doc, opts, nullptr, query_terms);
+        }
+      }
+      RedisModule_ReplyWithSimpleString(ctx, "warning");
+      RedisModule_ReplyWithArray(ctx, 0);
+      return REDISMODULE_OK;
+    }
     long multiplier = 2 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
     RedisModule_ReplyWithArray(ctx, 1 + returned * multiplier);
     RedisModule_ReplyWithLongLong(ctx, total_hits);
@@ -2218,8 +2299,18 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
       long long cnt0 = used_slice_fast ? static_cast<long long>(slice_fast_total)
                                        : static_cast<long long>(result_ids.size());
-      RedisModule_ReplyWithArray(ctx, 1);
-      RedisModule_ReplyWithLongLong(ctx, cnt0);
+      if (IsResp3Client(ctx)) {
+        RedisModule_ReplyWithMap(ctx, 3);
+        RedisModule_ReplyWithSimpleString(ctx, "total_results");
+        RedisModule_ReplyWithLongLong(ctx, cnt0);
+        RedisModule_ReplyWithSimpleString(ctx, "results");
+        RedisModule_ReplyWithArray(ctx, 0);
+        RedisModule_ReplyWithSimpleString(ctx, "warning");
+        RedisModule_ReplyWithArray(ctx, 0);
+      } else {
+        RedisModule_ReplyWithArray(ctx, 1);
+        RedisModule_ReplyWithLongLong(ctx, cnt0);
+      }
       return REDISMODULE_OK;
     }
     long long total_hits = used_slice_fast
@@ -2270,6 +2361,48 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
     long returned = static_cast<long>(result_ids.size());
     bool emit_sortkey = opts.withsortkeys && opts.has_sortby;
+    if (IsResp3Client(ctx)) {
+      RedisModule_ReplyWithMap(ctx, 3);
+      RedisModule_ReplyWithSimpleString(ctx, "total_results");
+      RedisModule_ReplyWithLongLong(ctx, total_hits);
+      RedisModule_ReplyWithSimpleString(ctx, "results");
+      RedisModule_ReplyWithArray(ctx, returned);
+      for (auto& rid : result_ids) {
+        const auto* doc = entry.doc_store.Get(rid);
+        long doc_pairs = 1 + (emit_sortkey ? 1 : 0) + (opts.withpayloads ? 1 : 0) +
+                         (opts.nocontent ? 0 : 1);
+        RedisModule_ReplyWithMap(ctx, doc_pairs);
+        RedisModule_ReplyWithSimpleString(ctx, "id");
+        RedisModule_ReplyWithCString(ctx, rid.c_str());
+        if (emit_sortkey) {
+          RedisModule_ReplyWithSimpleString(ctx, "sortkey");
+          std::string sk;
+          if (doc) {
+            auto sit = doc->fields.find(opts.sortby_field);
+            if (sit != doc->fields.end()) sk = gemini_search::ToStdString(sit->second);
+          }
+          RedisModule_ReplyWithCString(ctx, sk.c_str());
+        }
+        if (opts.withpayloads) {
+          RedisModule_ReplyWithSimpleString(ctx, "payload");
+          if (doc && doc->has_payload) {
+            RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+          } else {
+            RedisModule_ReplyWithNull(ctx);
+          }
+        }
+        if (!opts.nocontent) {
+          RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+          auto yit = yield_dists.find(rid);
+          const std::string* score_ptr = (yit != yield_dists.end()) ? &yit->second : nullptr;
+          ReplyWithDocFields(ctx, doc, opts, score_ptr, query_terms,
+                             yield_alias.empty() ? "__vec_score" : yield_alias.c_str());
+        }
+      }
+      RedisModule_ReplyWithSimpleString(ctx, "warning");
+      RedisModule_ReplyWithArray(ctx, 0);
+      return REDISMODULE_OK;
+    }
     long multiplier = 1 + (emit_sortkey ? 1 : 0) + (opts.withpayloads ? 1 : 0) +
                       (opts.nocontent ? 0 : 1);
     RedisModule_ReplyWithArray(ctx, 1 + returned * multiplier);
@@ -2757,7 +2890,7 @@ gemini_search::RpcFetchDocsResponse ExecuteLocalFetchDocs(
     out_doc.found = true;
     out_doc.has_payload = doc->has_payload;
     if (req.withpayloads && doc->has_payload) {
-      out_doc.payload = doc->payload;
+      out_doc.payload = gemini_search::ToStdString(doc->payload);
     }
     if (!req.nocontent) {
       std::vector<std::string> keys;
@@ -2765,7 +2898,7 @@ gemini_search::RpcFetchDocsResponse ExecuteLocalFetchDocs(
         keys = req.return_fields;
       } else {
         keys.reserve(doc->fields.size());
-        for (const auto& [k, v] : doc->fields) keys.push_back(k);
+        for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
         std::sort(keys.begin(), keys.end());
       }
       out_doc.fields.reserve(keys.size());
@@ -2773,7 +2906,7 @@ gemini_search::RpcFetchDocsResponse ExecuteLocalFetchDocs(
         auto ait = aliases.find(k);
         const std::string& out_k = (ait != aliases.end()) ? ait->second : k;
         auto fit = doc->fields.find(k);
-        std::string val = (fit != doc->fields.end()) ? fit->second : "";
+        std::string val = (fit != doc->fields.end()) ? gemini_search::ToStdString(fit->second) : "";
         if (req.has_summarize && !qterms.empty() && (sm_set.empty() || sm_set.count(k) > 0)) {
           val = ApplySummarize(val, qterms, req.summarize_frags, req.summarize_len,
                                req.summarize_separator);
@@ -3490,6 +3623,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     return gemini_search::ExecuteClusterProfileAggregate(ctx, std::move(pplan));
   }
 
+  gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
   std::string eval_error;
   auto result_ids = EvaluateQuery(
@@ -3600,11 +3734,13 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
               [&](const std::string& a, const std::string& b) {
                 const auto* da = entry.doc_store.Get(a);
                 const auto* db = entry.doc_store.Get(b);
-                std::string va = (da && da->fields.count(sopts.sortby_field))
-                                     ? da->fields.at(sopts.sortby_field)
+                auto fa = da ? da->fields.find(sopts.sortby_field) : gemini_search::RmStringMap<gemini_search::RmString>::const_iterator{};
+                auto fb = db ? db->fields.find(sopts.sortby_field) : gemini_search::RmStringMap<gemini_search::RmString>::const_iterator{};
+                std::string va = (da && fa != da->fields.end())
+                                     ? gemini_search::ToStdString(fa->second)
                                      : "";
-                std::string vb = (db && db->fields.count(sopts.sortby_field))
-                                     ? db->fields.at(sopts.sortby_field)
+                std::string vb = (db && fb != db->fields.end())
+                                     ? gemini_search::ToStdString(fb->second)
                                      : "";
                 int cmp = CompareSortFieldValues(va, vb);
                 if (cmp != 0) return sopts.sortby_desc ? (cmp > 0) : (cmp < 0);
@@ -4271,7 +4407,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                           keys = opts.return_fields;
                         } else {
                           keys.reserve(doc->fields.size());
-                          for (const auto& [k, v] : doc->fields) keys.push_back(k);
+                          for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
                           std::sort(keys.begin(), keys.end());
                         }
                         for (const auto& k : keys) {
@@ -4280,7 +4416,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                               (ait != opts.return_aliases.end()) ? ait->second : k;
                           auto fit = doc->fields.find(k);
                           row.fields.emplace_back(
-                              out_k, (fit != doc->fields.end()) ? fit->second : "");
+                              out_k, (fit != doc->fields.end()) ? gemini_search::ToStdString(fit->second) : "");
                         }
                       }
                     }
@@ -4375,7 +4511,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
             keys = opts.return_fields;
           } else if (doc) {
             keys.reserve(doc->fields.size());
-            for (const auto& [k, v] : doc->fields) keys.push_back(k);
+            for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
             std::sort(keys.begin(), keys.end());
           }
           std::string expl =

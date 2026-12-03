@@ -9,15 +9,24 @@
 #include <vector>
 
 struct Document {
-  std::string id;
-  std::unordered_map<std::string, std::string> fields;
-  std::string payload;
+  gemini_search::RmString id;
+  gemini_search::RmStringMap<gemini_search::RmString> fields;
+  gemini_search::RmString payload;
   bool has_payload = false;
   int64_t expire_at_ms = 0;  // 0 = no expiration; > 0 = Unix epoch ms
+
+  std::unordered_map<std::string, std::string> FieldsCopy() const {
+    std::unordered_map<std::string, std::string> out;
+    out.reserve(fields.size());
+    for (const auto& [k, v] : fields) {
+      out.emplace(gemini_search::ToStdString(k), gemini_search::ToStdString(v));
+    }
+    return out;
+  }
 };
 
 class DocumentStore {
-  gemini_search::RmUnorderedMap<std::string, Document> docs_;
+  gemini_search::RmStringMap<Document> docs_;
   size_t expiring_count_ = 0;
 
  public:
@@ -37,7 +46,7 @@ class DocumentStore {
   const Document* Get(const std::string& doc_id) const;
   bool Contains(const std::string& doc_id) const;
   size_t Size() const;
-  size_t MemoryUsage() const;
+  size_t MemoryUsage(size_t sample_size = 0) const;
   std::vector<std::string> AllIds() const;
   void Clear();
 };

@@ -203,11 +203,19 @@ bool ParseWkt(const std::string& wkt, GeoShape& out) {
 // =============================================================
 
 void GeoShapeIndex::Add(const std::string& doc_id, const GeoShape& shape) {
-  entries_[doc_id] = {shape, shape.Bounds()};
+  auto it = entries_.find(doc_id);
+  if (it != entries_.end()) {
+    it->second = {shape, shape.Bounds()};
+  } else {
+    entries_.emplace(gemini_search::ToRmString(doc_id), Entry{shape, shape.Bounds()});
+  }
 }
 
 bool GeoShapeIndex::Remove(const std::string& doc_id) {
-  return entries_.erase(doc_id) > 0;
+  auto it = entries_.find(doc_id);
+  if (it == entries_.end()) return false;
+  entries_.erase(it);
+  return true;
 }
 
 std::vector<std::string> GeoShapeIndex::Query(GeoShapeOp op,
@@ -237,7 +245,7 @@ std::vector<std::string> GeoShapeIndex::Query(GeoShapeOp op,
           match = !entry.shape.IntersectsShape(query_shape);
         break;
     }
-    if (match) results.push_back(doc_id);
+    if (match) results.push_back(gemini_search::ToStdString(doc_id));
   }
 
   std::sort(results.begin(), results.end());
@@ -248,7 +256,11 @@ size_t GeoShapeIndex::Size() const { return entries_.size(); }
 void GeoShapeIndex::Clear() { entries_.clear(); }
 
 GeoShapeIndex& GeoShapeFieldIndices::GetOrCreate(const std::string& field_name) {
-  return field_indices_[field_name];
+  auto it = field_indices_.find(field_name);
+  if (it == field_indices_.end()) {
+    it = field_indices_.emplace(gemini_search::ToRmString(field_name), GeoShapeIndex{}).first;
+  }
+  return it->second;
 }
 
 const GeoShapeIndex* GeoShapeFieldIndices::Get(const std::string& field_name) const {

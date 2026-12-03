@@ -4,40 +4,63 @@
 
 #include <pthread.h>
 
+#include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
 namespace {
 
 // BGSAVE fork safety: lock all global & per-index shared_mutexes exclusively across fork()
-// so no SearchExecutor reader thread can leave an internal shared_mutex lock permanently
-// wedged in the forked child process when AuxSaveSearch / RdbSaveSearch runs.
+// so no SearchExecutor or ClusterRpc reader thread can leave an internal shared_mutex lock
+// permanently wedged in the forked child process when AuxSaveSearch / RdbSaveSearch runs.
+//
+// Canonical global lock order (MUST be respected everywhere to prevent AB-BA deadlocks):
+//   1. GetIndicesMutex()
+//   2. IndexEntry::Mutex() (sorted by index name when locking multiple)
+//   3. GetAliasesMutex()
+//   4. GetTermDictsMutex()
+//   5. GetSuggestDictsMutex()
+//   6. GetConfigMutex()
+//   7. GetCursorsMutex()
+// Worker threads (SearchExecutor / ClusterRpc) hold IndexEntry::Mutex() while reading
+// GetTermDictsMutex() and GetConfigMutex(), so SearchAtForkPrepare MUST acquire
+// IndexEntry::Mutex() BEFORE GetAliasesMutex() / GetTermDictsMutex() / GetSuggestDictsMutex() /
+// GetConfigMutex().
 std::vector<std::shared_ptr<IndexEntry>> g_fork_locked_entries;
 
 void SearchAtForkPrepare() {
   GetIndicesMutex().lock();
-  GetAliasesMutex().lock();
-  GetTermDictsMutex().lock();
-  GetSuggestDictsMutex().lock();
-  GetConfigMutex().lock();
   g_fork_locked_entries.clear();
+  std::vector<std::string> names;
+  names.reserve(GetIndices().size());
   for (const auto& [name, entry_ptr] : GetIndices()) {
+    if (entry_ptr) names.push_back(name);
+  }
+  std::sort(names.begin(), names.end());
+  g_fork_locked_entries.reserve(names.size());
+  for (const auto& name : names) {
+    auto& entry_ptr = GetIndices().at(name);
     if (entry_ptr) {
       entry_ptr->Mutex().lock();
       g_fork_locked_entries.push_back(entry_ptr);
     }
   }
+  GetAliasesMutex().lock();
+  GetTermDictsMutex().lock();
+  GetSuggestDictsMutex().lock();
+  GetConfigMutex().lock();
 }
 
 void SearchAtForkParent() {
-  for (auto it = g_fork_locked_entries.rbegin(); it != g_fork_locked_entries.rend(); ++it) {
-    (*it)->Mutex().unlock();
-  }
-  g_fork_locked_entries.clear();
   GetConfigMutex().unlock();
   GetSuggestDictsMutex().unlock();
   GetTermDictsMutex().unlock();
   GetAliasesMutex().unlock();
+  for (auto it = g_fork_locked_entries.rbegin(); it != g_fork_locked_entries.rend(); ++it) {
+    (*it)->Mutex().unlock();
+  }
+  g_fork_locked_entries.clear();
   GetIndicesMutex().unlock();
 }
 
@@ -48,6 +71,78 @@ void SearchAtForkChild() {
   // guaranteed by SearchAtForkPrepare(); RDB/AOF save paths bypass shared_mutex locks when
   // IsInForkedChild() is true.
   MarkForkedChild();
+}
+
+// Search metadata (indices, aliases, suggest dicts, term dicts, synonyms, config) is persisted
+// via RDB aux_save2 rather than keyspace anchor keys. In Redis 7, BGREWRITEAOF only invokes
+// aux_save2 when aof-use-rdb-preamble is enabled; with aof-use-rdb-preamble=no, BGREWRITEAOF
+// would silently drop all search metadata. Enforce aof-use-rdb-preamble=yes at load time and
+// whenever CONFIG SET attempts to disable it.
+void EnsureAofRdbPreamble(RedisModuleCtx* ctx, const char* trigger) {
+  static bool in_fixup = false;
+  if (in_fixup || !ctx || !RedisModule_Call) return;
+  in_fixup = true;
+
+  bool is_disabled = false;
+  RedisModuleCallReply* get_rep =
+      RedisModule_Call(ctx, "CONFIG", "cc", "GET", "aof-use-rdb-preamble");
+  if (get_rep) {
+    if (RedisModule_CallReplyType(get_rep) == REDISMODULE_REPLY_ARRAY &&
+        RedisModule_CallReplyLength(get_rep) >= 2) {
+      RedisModuleCallReply* val_rep = RedisModule_CallReplyArrayElement(get_rep, 1);
+      if (val_rep && RedisModule_CallReplyType(val_rep) == REDISMODULE_REPLY_STRING) {
+        size_t vlen = 0;
+        const char* vptr = RedisModule_CallReplyStringPtr(val_rep, &vlen);
+        if (vptr && vlen == 2 &&
+            (vptr[0] == 'n' || vptr[0] == 'N') &&
+            (vptr[1] == 'o' || vptr[1] == 'O')) {
+          is_disabled = true;
+        }
+      }
+    }
+    RedisModule_FreeCallReply(get_rep);
+  }
+
+  if (is_disabled) {
+    RedisModule_Log(
+        ctx, "warning",
+        "GeminiSearch (%s): 'aof-use-rdb-preamble' is 'no'; automatically enforcing "
+        "'aof-use-rdb-preamble yes' so BGREWRITEAOF preserves search indices and metadata via aux_save2",
+        trigger);
+    RedisModuleCallReply* set_rep =
+        RedisModule_Call(ctx, "CONFIG", "ccc", "SET", "aof-use-rdb-preamble", "yes");
+    if (set_rep) {
+      if (RedisModule_CallReplyType(set_rep) == REDISMODULE_REPLY_ERROR) {
+        size_t elen = 0;
+        const char* eptr = RedisModule_CallReplyStringPtr(set_rep, &elen);
+        RedisModule_Log(ctx, "warning",
+                        "GeminiSearch (%s): failed to enforce aof-use-rdb-preamble=yes: %.*s",
+                        trigger, static_cast<int>(elen), eptr ? eptr : "");
+      }
+      RedisModule_FreeCallReply(set_rep);
+    }
+  }
+
+  in_fixup = false;
+}
+
+void OnConfigChangeEvent(RedisModuleCtx* ctx, RedisModuleEvent eid,
+                         uint64_t subevent, void* data) {
+  (void)eid;
+  if (subevent != REDISMODULE_SUBEVENT_CONFIG_CHANGE || !data) return;
+  auto* change = static_cast<RedisModuleConfigChangeV1*>(data);
+  for (uint32_t i = 0; i < change->num_changes; ++i) {
+    if (change->config_names && change->config_names[i] &&
+        std::strcmp(change->config_names[i], "aof-use-rdb-preamble") == 0) {
+      EnsureAofRdbPreamble(ctx, "CONFIG SET");
+      break;
+    }
+  }
+}
+
+void OnSearchShutdownEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/,
+                           uint64_t /*subevent*/, void* /*data*/) {
+  GetSearchExecutor().Shutdown();
 }
 
 }  // namespace
@@ -125,9 +220,9 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
       {"FT.HYBRID", FtHybridCommand, "readonly"},
       {"FT.AGGREGATE", FtAggregateCommand, "readonly"},
       {"FT.ALTER", FtAlterCommand, "write deny-oom"},
-      {"FT.ALIASADD", FtAliasAddCommand, "write"},
+      {"FT.ALIASADD", FtAliasAddCommand, "write deny-oom"},
       {"FT.ALIASDEL", FtAliasDelCommand, "write"},
-      {"FT.ALIASUPDATE", FtAliasUpdateCommand, "write"},
+      {"FT.ALIASUPDATE", FtAliasUpdateCommand, "write deny-oom"},
       {"FT.TAGVALS", FtTagvalsCommand, "readonly"},
       {"FT.EXPLAIN", FtExplainCommand, "readonly"},
       {"FT.EXPLAINCLI", FtExplainCliCommand, "readonly"},
@@ -139,12 +234,12 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
       {"FT.DICTADD", FtDictAddCommand, "write deny-oom"},
       {"FT.DICTDEL", FtDictDelCommand, "write"},
       {"FT.DICTDUMP", FtDictDumpCommand, "readonly"},
-      {"FT.SYNUPDATE", FtSynUpdateCommand, "write"},
+      {"FT.SYNUPDATE", FtSynUpdateCommand, "write deny-oom"},
       {"FT.SYNDUMP", FtSynDumpCommand, "readonly"},
       {"FT.SPELLCHECK", FtSpellCheckCommand, "readonly"},
-      {"FT.CONFIG", FtConfigCommand, "readonly"},
+      {"FT.CONFIG", FtConfigCommand, "admin"},
       {"FT.PROFILE", FtProfileCommand, "readonly"},
-      {"FT._DEBUG", FtDebugCommand, "readonly"},
+      {"FT._DEBUG", FtDebugCommand, "readonly admin"},
   };
 
   for (auto& cmd : commands) {
@@ -165,10 +260,15 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
 
   if (RedisModule_SubscribeToServerEvent) {
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, OnLoadingEvent);
     RedisModule_SubscribeToServerEvent(
         ctx, RedisModuleEvent_ReplicationRoleChanged, OnReplicationRoleChanged);
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Config, OnConfigChangeEvent);
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Shutdown, OnSearchShutdownEvent);
   }
+
+  EnsureAofRdbPreamble(ctx, "OnLoad");
 
   static std::once_flag atfork_once;
   std::call_once(atfork_once, []() {

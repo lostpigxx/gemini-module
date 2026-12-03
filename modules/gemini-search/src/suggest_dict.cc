@@ -10,7 +10,7 @@
 void SuggestDict::Collect(const TrieNode* node, const std::string& prefix,
                           std::vector<SuggestEntry>& out) const {
   if (node->is_terminal) {
-    out.push_back({prefix, node->score, node->payload});
+    out.push_back({prefix, node->score, gemini_search::ToStdString(node->payload)});
   }
   for (auto& [c, child] : node->children) {
     Collect(child, prefix + c, out);
@@ -66,7 +66,7 @@ bool SuggestDict::Add(const std::string& str, double score,
   } else {
     node->score = score;
   }
-  if (!payload.empty()) node->payload = payload;
+  if (!payload.empty()) node->payload.assign(payload.data(), payload.size());
   if (is_new) size_++;
   return is_new;
 }
@@ -86,7 +86,7 @@ bool SuggestDict::Del(const std::string& str) {
   if (!node->is_terminal) return false;
   node->is_terminal = false;
   node->score = 0;
-  node->payload.clear();
+  gemini_search::RmString().swap(node->payload);
   size_--;
   return true;
 }
@@ -143,7 +143,7 @@ size_t SuggestDict::Len() const { return size_; }
 size_t TermDict::Add(const std::vector<std::string>& terms) {
   size_t added = 0;
   for (auto& t : terms) {
-    if (terms_.insert(t).second) added++;
+    if (terms_.emplace(t.data(), t.size()).second) added++;
   }
   return added;
 }
@@ -151,22 +151,35 @@ size_t TermDict::Add(const std::vector<std::string>& terms) {
 size_t TermDict::Del(const std::vector<std::string>& terms) {
   size_t removed = 0;
   for (auto& t : terms) {
-    if (terms_.erase(t) > 0) removed++;
+    auto it = terms_.find(t);
+    if (it != terms_.end()) {
+      terms_.erase(it);
+      removed++;
+    }
   }
   return removed;
 }
 
 std::vector<std::string> TermDict::Dump() const {
-  std::vector<std::string> result(terms_.begin(), terms_.end());
+  std::vector<std::string> result;
+  result.reserve(terms_.size());
+  for (const auto& t : terms_) result.push_back(gemini_search::ToStdString(t));
   std::sort(result.begin(), result.end());
   return result;
 }
 
 bool TermDict::Contains(const std::string& term) const {
-  return terms_.count(term) > 0;
+  return terms_.find(term) != terms_.end();
 }
 
 size_t TermDict::Size() const { return terms_.size(); }
+
+std::unordered_set<std::string> TermDict::Terms() const {
+  std::unordered_set<std::string> out;
+  out.reserve(terms_.size());
+  for (const auto& t : terms_) out.emplace(t.data(), t.size());
+  return out;
+}
 
 // =============================================================
 // SynonymMap
@@ -174,16 +187,23 @@ size_t TermDict::Size() const { return terms_.size(); }
 
 void SynonymMap::Update(const std::string& group_id,
                         const std::vector<std::string>& terms) {
-  auto& group = groups_[group_id];
-  for (auto& t : terms) group.insert(t);
+  auto it = groups_.find(group_id);
+  if (it == groups_.end()) {
+    it = groups_.emplace(gemini_search::ToRmString(group_id),
+                         gemini_search::RmStringSet{}).first;
+  }
+  auto& group = it->second;
+  for (auto& t : terms) group.emplace(t.data(), t.size());
 }
 
 std::vector<std::string> SynonymMap::Expand(const std::string& term) const {
   std::vector<std::string> result;
   for (auto& [gid, terms] : groups_) {
-    if (terms.count(term)) {
+    if (terms.find(term) != terms.end()) {
       for (auto& t : terms) {
-        if (t != term) result.push_back(t);
+        if (std::string_view(t.data(), t.size()) != term) {
+          result.push_back(gemini_search::ToStdString(t));
+        }
       }
     }
   }
@@ -196,9 +216,11 @@ std::vector<std::pair<std::string, std::vector<std::string>>>
 SynonymMap::Dump() const {
   std::vector<std::pair<std::string, std::vector<std::string>>> result;
   for (auto& [gid, terms] : groups_) {
-    std::vector<std::string> sorted_terms(terms.begin(), terms.end());
+    std::vector<std::string> sorted_terms;
+    sorted_terms.reserve(terms.size());
+    for (const auto& t : terms) sorted_terms.push_back(gemini_search::ToStdString(t));
     std::sort(sorted_terms.begin(), sorted_terms.end());
-    result.emplace_back(gid, std::move(sorted_terms));
+    result.emplace_back(gemini_search::ToStdString(gid), std::move(sorted_terms));
   }
   std::sort(result.begin(), result.end());
   return result;

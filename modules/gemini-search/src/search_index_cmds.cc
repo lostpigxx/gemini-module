@@ -469,6 +469,10 @@ bool ParseCreateSpec(const std::vector<std::string>& args, IndexSpec& out_spec,
 bool ApplyLocalCreate(RedisModuleCtx* ctx, const std::vector<std::string>& args,
                       bool is_cluster_mode, std::string& err_out) {
   (void)is_cluster_mode;
+  if (ctx && RedisModule_GetSelectedDb && RedisModule_GetSelectedDb(ctx) != 0) {
+    err_out = "ERR Cannot create index on db != 0";
+    return false;
+  }
   IndexSpec spec;
   if (!ParseCreateSpec(args, spec, err_out)) return false;
 
@@ -660,7 +664,7 @@ void ReplyWithIndexInfo(
   long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 40 +
                   (!entry.spec.custom_dict.empty() ? 2 : 0) +
                   (cluster_shards != nullptr ? 2 : 0);
-  RedisModule_ReplyWithArray(ctx, info_len);
+  ReplyWithMapOrArray(ctx, info_len / 2);
 
   RedisModule_ReplyWithSimpleString(ctx, "index_name");
   RedisModule_ReplyWithCString(ctx, entry.spec.name.c_str());
@@ -763,8 +767,9 @@ void ReplyWithIndexInfo(
   RedisModule_ReplyWithSimpleString(ctx, "total_index_memory_sz_mb");
   RedisModule_ReplyWithCString(ctx, FormatMb(inverted_bytes + vector_bytes).c_str());
 
+  size_t doc_mem = entry.doc_store.MemoryUsage(64);
   RedisModule_ReplyWithSimpleString(ctx, "doc_table_size_mb");
-  RedisModule_ReplyWithCString(ctx, FormatMb(entry.doc_store.MemoryUsage()).c_str());
+  RedisModule_ReplyWithCString(ctx, FormatMb(doc_mem).c_str());
 
   RedisModule_ReplyWithSimpleString(ctx, "max_doc_id");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(num_docs));
@@ -776,7 +781,7 @@ void ReplyWithIndexInfo(
   RedisModule_ReplyWithCString(ctx, "0.0000");
 
   RedisModule_ReplyWithSimpleString(ctx, "key_table_size_mb");
-  RedisModule_ReplyWithCString(ctx, FormatMb(entry.doc_store.MemoryUsage()).c_str());
+  RedisModule_ReplyWithCString(ctx, FormatMb(doc_mem).c_str());
 
   RedisModule_ReplyWithSimpleString(ctx, "hash_indexing_failures");
   RedisModule_ReplyWithLongLong(ctx, 0);
@@ -803,14 +808,14 @@ void ReplyWithIndexInfo(
   }
 
   RedisModule_ReplyWithSimpleString(ctx, "gc_stats");
-  RedisModule_ReplyWithArray(ctx, 4);
+  ReplyWithMapOrArray(ctx, 2);
   RedisModule_ReplyWithSimpleString(ctx, "bytes_collected");
   RedisModule_ReplyWithCString(ctx, "0");
   RedisModule_ReplyWithSimpleString(ctx, "total_ms_run");
   RedisModule_ReplyWithCString(ctx, "0");
 
   RedisModule_ReplyWithSimpleString(ctx, "dialect_stats");
-  RedisModule_ReplyWithArray(ctx, 8);
+  ReplyWithMapOrArray(ctx, 4);
   RedisModule_ReplyWithSimpleString(ctx, "dialect_1");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(d1));
   RedisModule_ReplyWithSimpleString(ctx, "dialect_2");
@@ -866,7 +871,7 @@ void ReplyWithIndexInfo(
   }
 
   RedisModule_ReplyWithSimpleString(ctx, "cursor_stats");
-  RedisModule_ReplyWithArray(ctx, 8);
+  ReplyWithMapOrArray(ctx, 4);
   RedisModule_ReplyWithSimpleString(ctx, "global_idle");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(cursor_idle));
   RedisModule_ReplyWithSimpleString(ctx, "index_capacity");

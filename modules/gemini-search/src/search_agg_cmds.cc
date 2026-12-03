@@ -95,12 +95,15 @@ gemini_search::RpcCursorResponse ExecuteLocalCursorOp(
     const auto& row = cursor.rows[ri];
     std::vector<std::string> keys;
     keys.reserve(row.size());
-    for (const auto& [k, v] : row) keys.push_back(k);
+    for (const auto& [k, v] : row) keys.push_back(gemini_search::ToStdString(k));
     std::sort(keys.begin(), keys.end());
     std::vector<std::pair<std::string, std::string>> out_row;
     out_row.reserve(keys.size());
     for (const auto& k : keys) {
-      out_row.emplace_back(k, row.at(k));
+      auto fit = row.find(k);
+      if (fit != row.end()) {
+        out_row.emplace_back(k, gemini_search::ToStdString(fit->second));
+      }
     }
     resp.rows.push_back(std::move(out_row));
   }
@@ -155,12 +158,14 @@ void ReplyCursorBatch(RedisModuleCtx* ctx, uint64_t cursor_id,
   for (size_t ri = cursor.pos; ri < end; ri++) {
     auto& row = cursor.rows[ri];
     std::vector<std::string> keys;
-    for (auto& [k, v] : row) keys.push_back(k);
+    keys.reserve(row.size());
+    for (auto& [k, v] : row) keys.push_back(gemini_search::ToStdString(k));
     std::sort(keys.begin(), keys.end());
     RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
     for (auto& k : keys) {
       RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-      ReplyAggFieldValue(ctx, row.at(k));
+      auto fit = row.find(k);
+      ReplyAggFieldValue(ctx, fit != row.end() ? gemini_search::ToStdString(fit->second) : "");
     }
   }
 
@@ -363,7 +368,7 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
   for (const auto& doc_id : result_ids) {
     const auto* doc = entry.doc_store.Get(doc_id);
     if (!doc) continue;
-    AggRow r = doc->fields;
+    AggRow r = doc->FieldsCopy();
     if (parsed.has_knn) {
       auto sit = knn_dists.find(doc_id);
       if (sit != knn_dists.end()) {
@@ -1063,7 +1068,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                 for (const auto& doc_id : result_ids) {
                   const auto* doc = e.doc_store.Get(doc_id);
                   if (!doc) continue;
-                  AggRow r = doc->fields;
+                  AggRow r = doc->FieldsCopy();
                   if (parsed.has_knn) {
                     auto sit = knn_scores.find(doc_id);
                     if (sit != knn_scores.end()) r[knn_score_field] = sit->second;
@@ -1133,7 +1138,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   for (auto& doc_id : result_ids) {
     const auto* doc = entry.doc_store.Get(doc_id);
     if (!doc) continue;
-    AggRow r = doc->fields;
+    AggRow r = doc->FieldsCopy();
     if (parsed.has_knn) {
       auto sit = knn_scores.find(doc_id);
       if (sit != knn_scores.end()) r[knn_score_field] = sit->second;
@@ -1149,6 +1154,11 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   // Reply
   if (with_cursor) {
+    if (RedisModule_GetContextFlags &&
+        (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_OOM)) {
+      return RedisModule_ReplyWithError(
+          ctx, "OOM command not allowed when used memory > 'maxmemory'.");
+    }
     int64_t now_ms = NowMs();
     uint64_t cid = 0;
     {
@@ -1164,7 +1174,15 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       cid = NextCursorId();
       AggCursor cursor;
       cursor.index_name = idx_str;
-      cursor.rows = std::move(rows);
+      cursor.rows.reserve(rows.size());
+      for (const auto& r : rows) {
+        gemini_search::RmStringMap<gemini_search::RmString> rm_row;
+        rm_row.reserve(r.size());
+        for (const auto& [rk, rv] : r) {
+          rm_row.emplace(gemini_search::ToRmString(rk), gemini_search::ToRmString(rv));
+        }
+        cursor.rows.push_back(std::move(rm_row));
+      }
       cursor.pos = 0;
       cursor.batch_size = cursor_count;
       cursor.last_access_ms = now_ms;
@@ -1177,26 +1195,65 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     rreq.cursor_id = cid;
     auto bresp = ExecuteLocalCursorOp(rreq);
     RedisModule_ReplyWithArray(ctx, 2);
-    RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
-    for (const auto& row : bresp.rows) {
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
-      for (const auto& [k, v] : row) {
-        RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-        ReplyAggFieldValue(ctx, v);
+    if (IsResp3Client(ctx)) {
+      RedisModule_ReplyWithMap(ctx, 3);
+      RedisModule_ReplyWithSimpleString(ctx, "total_results");
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
+      RedisModule_ReplyWithSimpleString(ctx, "results");
+      RedisModule_ReplyWithArray(ctx, static_cast<long>(bresp.rows.size()));
+      for (const auto& row : bresp.rows) {
+        RedisModule_ReplyWithMap(ctx, 1);
+        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        RedisModule_ReplyWithMap(ctx, static_cast<long>(row.size()));
+        for (const auto& [k, v] : row) {
+          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ReplyAggFieldValue(ctx, v);
+        }
+      }
+      RedisModule_ReplyWithSimpleString(ctx, "warning");
+      RedisModule_ReplyWithArray(ctx, 0);
+    } else {
+      RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
+      for (const auto& row : bresp.rows) {
+        RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
+        for (const auto& [k, v] : row) {
+          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ReplyAggFieldValue(ctx, v);
+        }
       }
     }
     RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.next_cursor_id));
   } else {
     auto preferred_order = BuildAggFieldOrder(stages);
-    RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(rows.size()));
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
-    for (auto& row : rows) {
-      auto keys = OrderAggRowKeys(row, preferred_order);
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
-      for (auto& k : keys) {
-        RedisModule_ReplyWithCString(ctx, k.c_str());
-        ReplyAggFieldValue(ctx, row.at(k));
+    if (IsResp3Client(ctx)) {
+      RedisModule_ReplyWithMap(ctx, 3);
+      RedisModule_ReplyWithSimpleString(ctx, "total_results");
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
+      RedisModule_ReplyWithSimpleString(ctx, "results");
+      RedisModule_ReplyWithArray(ctx, static_cast<long>(rows.size()));
+      for (auto& row : rows) {
+        auto keys = OrderAggRowKeys(row, preferred_order);
+        RedisModule_ReplyWithMap(ctx, 1);
+        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        RedisModule_ReplyWithMap(ctx, static_cast<long>(keys.size()));
+        for (auto& k : keys) {
+          RedisModule_ReplyWithCString(ctx, k.c_str());
+          ReplyAggFieldValue(ctx, row.at(k));
+        }
+      }
+      RedisModule_ReplyWithSimpleString(ctx, "warning");
+      RedisModule_ReplyWithArray(ctx, 0);
+    } else {
+      RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(rows.size()));
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
+      for (auto& row : rows) {
+        auto keys = OrderAggRowKeys(row, preferred_order);
+        RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
+        for (auto& k : keys) {
+          RedisModule_ReplyWithCString(ctx, k.c_str());
+          ReplyAggFieldValue(ctx, row.at(k));
+        }
       }
     }
   }
@@ -1218,7 +1275,7 @@ bool RunAggregateForProfile(
   out_rows.reserve(result_ids.size());
   for (const auto& doc_id : result_ids) {
     if (const auto* doc = entry.doc_store.Get(doc_id)) {
-      out_rows.push_back(doc->fields);
+      out_rows.push_back(doc->FieldsCopy());
     }
   }
 

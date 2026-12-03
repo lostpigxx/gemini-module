@@ -1,5 +1,7 @@
 #pragma once
 
+#include "search_alloc.h"
+
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -17,10 +19,20 @@ struct SuggestEntry {
 
 class SuggestDict {
   struct TrieNode {
-    std::unordered_map<char, TrieNode*> children;
+    gemini_search::RmUnorderedMap<char, TrieNode*> children;
     bool is_terminal = false;
     double score = 0.0;
-    std::string payload;
+    gemini_search::RmString payload;
+
+    static void* operator new(size_t n) {
+      void* p = gemini_search::SearchAlloc(n);
+      if (!p) std::abort();
+      return p;
+    }
+    static void operator delete(void* p) noexcept {
+      gemini_search::SearchFree(p);
+    }
+
     ~TrieNode() { for (auto& [c, n] : children) delete n; }
   };
 
@@ -49,7 +61,7 @@ class SuggestDict {
 // =============================================================
 
 class TermDict {
-  std::unordered_set<std::string> terms_;
+  gemini_search::RmStringSet terms_;
 
  public:
   size_t Add(const std::vector<std::string>& terms);
@@ -57,7 +69,7 @@ class TermDict {
   std::vector<std::string> Dump() const;
   bool Contains(const std::string& term) const;
   size_t Size() const;
-  const std::unordered_set<std::string>& Terms() const { return terms_; }
+  std::unordered_set<std::string> Terms() const;
 };
 
 // =============================================================
@@ -65,7 +77,7 @@ class TermDict {
 // =============================================================
 
 class SynonymMap {
-  std::unordered_map<std::string, std::unordered_set<std::string>> groups_;
+  gemini_search::RmStringMap<gemini_search::RmStringSet> groups_;
 
  public:
   void Update(const std::string& group_id, const std::vector<std::string>& terms);

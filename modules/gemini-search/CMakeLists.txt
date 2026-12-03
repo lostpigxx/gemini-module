@@ -32,7 +32,7 @@ set(SEARCH_SOURCES
   src/cluster_coordinator.cc
 )
 
-option(GEMINI_SEARCH_ENABLE_AVX2 "Enable AVX2/FMA/POPCNT SIMD on x86_64" ON)
+option(GEMINI_SEARCH_ENABLE_AVX2 "Enable AVX2/FMA/POPCNT SIMD on x86_64 (opt-in for portability)" OFF)
 if(GEMINI_SEARCH_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   include(CheckCXXCompilerFlag)
   check_cxx_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)

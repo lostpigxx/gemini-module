@@ -72,7 +72,11 @@ void GeoIndex::GridRemove(const std::string& doc_id, double lon, double lat) {
   auto git = grid_.find(key);
   if (git == grid_.end()) return;
   auto& vec = git->second;
-  vec.erase(std::remove(vec.begin(), vec.end(), doc_id), vec.end());
+  vec.erase(std::remove_if(vec.begin(), vec.end(),
+                           [&](const gemini_search::RmString& s) {
+                             return std::string_view(s.data(), s.size()) == doc_id;
+                           }),
+            vec.end());
   if (vec.empty()) grid_.erase(git);
 }
 
@@ -82,9 +86,9 @@ void GeoIndex::Add(const std::string& doc_id, double lon, double lat) {
     GridRemove(doc_id, it->second.lon, it->second.lat);
     it->second = {lon, lat};
   } else {
-    entries_.emplace(doc_id, GeoCoord{lon, lat});
+    entries_.emplace(gemini_search::ToRmString(doc_id), GeoCoord{lon, lat});
   }
-  grid_[CellKey(LonToCell(lon), LatToCell(lat))].push_back(doc_id);
+  grid_[CellKey(LonToCell(lon), LatToCell(lat))].push_back(gemini_search::ToRmString(doc_id));
 }
 
 bool GeoIndex::Remove(const std::string& doc_id) {
@@ -126,7 +130,7 @@ std::vector<GeoResult> GeoIndex::RadiusQuery(double lon, double lat,
           const auto& coord = entries_.at(doc_id);
           double dist = HaversineDistance(lon, lat, coord.lon, coord.lat);
           if (dist <= radius_meters) {
-            results.push_back({doc_id, dist});
+            results.push_back({gemini_search::ToStdString(doc_id), dist});
           }
         }
       }
@@ -135,7 +139,7 @@ std::vector<GeoResult> GeoIndex::RadiusQuery(double lon, double lat,
     for (const auto& [doc_id, coord] : entries_) {
       double dist = HaversineDistance(lon, lat, coord.lon, coord.lat);
       if (dist <= radius_meters) {
-        results.push_back({doc_id, dist});
+        results.push_back({gemini_search::ToStdString(doc_id), dist});
       }
     }
   }
@@ -156,7 +160,11 @@ void GeoIndex::Clear() {
 }
 
 GeoIndex& GeoFieldIndices::GetOrCreate(const std::string& field_name) {
-  return field_indices_[field_name];
+  auto it = field_indices_.find(field_name);
+  if (it == field_indices_.end()) {
+    it = field_indices_.emplace(gemini_search::ToRmString(field_name), GeoIndex{}).first;
+  }
+  return it->second;
 }
 
 const GeoIndex* GeoFieldIndices::Get(const std::string& field_name) const {

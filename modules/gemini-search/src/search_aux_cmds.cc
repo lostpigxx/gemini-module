@@ -718,6 +718,14 @@ int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   if (MatchArg(sub, "SET")) {
     if (argc < 4) return RedisModule_WrongArity(ctx);
+    if (RedisModule_GetContextFlags) {
+      int cflags = RedisModule_GetContextFlags(ctx);
+      if ((cflags & REDISMODULE_CTX_FLAGS_SLAVE) &&
+          (cflags & REDISMODULE_CTX_FLAGS_READONLY)) {
+        return RedisModule_ReplyWithError(
+            ctx, "READONLY You can't write against a read only replica.");
+      }
+    }
     std::string val(ArgView(argv[3]));
     {
       std::shared_lock<std::shared_mutex> lk(GetConfigMutex());
@@ -735,28 +743,36 @@ int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
             ctx, "ERR DEFAULT_SCORER must be BM25, TFIDF, TFIDF.DOCNORM, DISMAX, or DOCSCORE");
       }
       val = up;
+    } else if (param == "DEFAULT_DIALECT") {
+      char* ep = nullptr;
+      long long v = std::strtoll(val.c_str(), &ep, 10);
+      if (val.empty() || *ep != '\0' || v < 1 || v > 4) {
+        return RedisModule_ReplyWithError(ctx, "ERR DEFAULT_DIALECT must be an integer in [1, 4]");
+      }
     } else if (param == "ON_TIMEOUT") {
       if (MatchArg(val, "FAIL")) val = "FAIL";
       else if (MatchArg(val, "RETURN")) val = "RETURN";
       else return RedisModule_ReplyWithError(ctx, "ERR ON_TIMEOUT must be FAIL or RETURN");
-    } else if (param == "MAXSEARCHRESULTS" || param == "ASYNC_MIN_DOCS" ||
-               param == "BG_INDEX_MIN_KEYS" || param == "BG_INDEX_TICK_MS") {
+    } else if (param == "TIMEOUT" || param == "MAXSEARCHRESULTS" ||
+               param == "ASYNC_MIN_DOCS" || param == "BG_INDEX_MIN_KEYS" ||
+               param == "BG_INDEX_TICK_MS") {
       char* ep = nullptr;
       long long v = std::strtoll(val.c_str(), &ep, 10);
-      if (*ep != '\0' || v < 0) {
+      if (val.empty() || *ep != '\0' || v < 0) {
         return RedisModule_ReplyWithError(ctx, "ERR parameter must be a non-negative integer");
       }
-    } else if (param == "BG_INDEX_BATCH_KEYS" || param == "CLUSTER_QUERY_TIMEOUT_MS" ||
+    } else if (param == "MAXEXPANSIONS" || param == "MINSTEMLEN" ||
+               param == "BG_INDEX_BATCH_KEYS" || param == "CLUSTER_QUERY_TIMEOUT_MS" ||
                param == "CLUSTER_MAX_SCATTER_LIMIT" || param == "CLUSTER_AGG_MAX_GROUPS") {
       char* ep = nullptr;
       long long v = std::strtoll(val.c_str(), &ep, 10);
-      if (*ep != '\0' || v <= 0) {
+      if (val.empty() || *ep != '\0' || v <= 0) {
         return RedisModule_ReplyWithError(ctx, "ERR parameter must be a positive integer");
       }
     } else if (param == "CLUSTER_RPC_PORT_OFFSET") {
       char* ep = nullptr;
       long long v = std::strtoll(val.c_str(), &ep, 10);
-      if (*ep != '\0' || v < 0 || v > 50000) {
+      if (val.empty() || *ep != '\0' || v < 0 || v > 50000) {
         return RedisModule_ReplyWithError(ctx, "ERR CLUSTER_RPC_PORT_OFFSET must be in [0, 50000]");
       }
     } else if (param == "CLUSTER_ENABLED" || param == "CLUSTER_BM25_DFS") {

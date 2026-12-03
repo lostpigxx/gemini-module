@@ -21,7 +21,21 @@ static std::shared_mutex g_config_mutex;
 static std::shared_mutex g_term_dicts_mutex;
 static std::shared_mutex g_suggest_dicts_mutex;
 static std::mutex g_cursors_mutex;
-static SearchExecutor g_executor(2);
+static size_t ResolveSearchExecutorThreads() {
+  if (const char* env = std::getenv("GEMINI_SEARCH_THREADS")) {
+    char* ep = nullptr;
+    long v = std::strtol(env, &ep, 10);
+    if (ep != env && *ep == '\0' && v >= 1 && v <= 64) {
+      return static_cast<size_t>(v);
+    }
+  }
+  unsigned int hc = std::thread::hardware_concurrency();
+  size_t threads = hc / 2;
+  if (threads < 2) threads = 2;
+  if (threads > 8) threads = 8;
+  return threads;
+}
+static SearchExecutor g_executor(ResolveSearchExecutorThreads());
 static std::unordered_map<std::string, std::string> g_aliases;
 static std::unordered_map<uint64_t, AggCursor> g_cursors;
 static uint64_t g_next_cursor_id = 1;
@@ -552,7 +566,9 @@ void RemoveDocFromIndices(IndexEntry& entry,
                                  const std::string& doc_id) {
   const auto* doc = entry.doc_store.Get(doc_id);
   if (!doc) return;
-  for (auto& [fname, fval] : doc->fields) {
+  for (auto& [rm_fname, rm_fval] : doc->fields) {
+    std::string fname = gemini_search::ToStdString(rm_fname);
+    std::string fval = gemini_search::ToStdString(rm_fval);
     const auto* fspec = entry.spec.FindField(fname);
     if (!fspec || fspec->noindex) continue;
     if (fspec->sortable) {

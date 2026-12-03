@@ -5,6 +5,7 @@ extern "C" {
 #include "cluster_topology.h"
 #include "search_alloc.h"
 #include "search_commands.h"
+#include "search_internal.h"
 #include "search_rdb.h"
 
 extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
@@ -47,6 +48,46 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   if (gemini_search::ClusterManager::Instance().Init(ctx, argv, argc) != REDISMODULE_OK) {
     RedisModule_Log(ctx, "warning", "Failed to initialize cluster subsystem");
     return REDISMODULE_ERR;
+  }
+
+  if (RedisModule_RegisterInfoFunc) {
+    RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int for_crash_report) {
+      RedisModule_InfoAddSection(ictx, "stats");
+      if (!for_crash_report) {
+        size_t n_idx = 0, n_alias = 0, n_sug = 0, n_dict = 0, n_cur = 0;
+        {
+          std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+          n_idx = GetIndices().size();
+        }
+        {
+          std::shared_lock<std::shared_mutex> lk(GetAliasesMutex());
+          n_alias = GetAliases().size();
+        }
+        {
+          std::shared_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
+          n_sug = GetSuggestDicts().size();
+        }
+        {
+          std::shared_lock<std::shared_mutex> lk(GetTermDictsMutex());
+          n_dict = GetTermDicts().size();
+        }
+        {
+          std::lock_guard<std::mutex> lk(GetCursorsMutex());
+          n_cur = GetCursors().size();
+        }
+        RedisModule_InfoAddFieldULongLong(ictx, "num_indices", n_idx);
+        RedisModule_InfoAddFieldULongLong(ictx, "num_aliases", n_alias);
+        RedisModule_InfoAddFieldULongLong(ictx, "num_suggest_dicts", n_sug);
+        RedisModule_InfoAddFieldULongLong(ictx, "num_term_dicts", n_dict);
+        RedisModule_InfoAddFieldULongLong(ictx, "active_cursors", n_cur);
+      }
+      RedisModule_InfoAddFieldULongLong(ictx, "cursors_created", GetTotalCursorsCreated());
+      RedisModule_InfoAddFieldULongLong(ictx, "cursors_expired", GetTotalCursorsExpired());
+      RedisModule_InfoAddFieldULongLong(ictx, "executor_threads", GetSearchExecutor().NumThreads());
+      auto& cm = gemini_search::ClusterManager::Instance();
+      RedisModule_InfoAddFieldLongLong(ictx, "cluster_mode", cm.IsClusterMode() ? 1 : 0);
+      RedisModule_InfoAddFieldLongLong(ictx, "cluster_rpc_port", cm.MyRpcPort());
+    });
   }
 
   RedisModule_Log(ctx, "notice", "GeminiSearch module loaded");

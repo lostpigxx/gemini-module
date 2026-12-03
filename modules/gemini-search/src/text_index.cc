@@ -323,6 +323,10 @@ void TextIndex::Add(const std::string& doc_id, const std::string& text,
     auto stemmed = StemWord(term, language);
     if (stemmed != term) {
       stem_map_[stemmed].insert(term);
+      auto& stems = term_stems_[tid];
+      if (std::find(stems.begin(), stems.end(), stemmed) == stems.end()) {
+        stems.push_back(stemmed);
+      }
     }
     if (phonetic) {
       auto [p1, p2] = DoubleMetaphone(term);
@@ -374,6 +378,34 @@ void TextIndex::Remove(const std::string& doc_id) {
       const std::string& term = term_id_to_str_[tid];
       sorted_terms_.erase(term);
       reversed_terms_.erase(std::string(term.rbegin(), term.rend()));
+      auto ts_it = term_stems_.find(tid);
+      if (ts_it != term_stems_.end()) {
+        for (const auto& stemmed : ts_it->second) {
+          auto sm_it = stem_map_.find(stemmed);
+          if (sm_it != stem_map_.end()) {
+            sm_it->second.erase(term);
+            if (sm_it->second.empty()) stem_map_.erase(sm_it);
+          }
+        }
+        term_stems_.erase(ts_it);
+      }
+      if (!phonetic_map_.empty()) {
+        auto [p1, p2] = DoubleMetaphone(term);
+        if (!p1.empty()) {
+          auto pm_it = phonetic_map_.find(p1);
+          if (pm_it != phonetic_map_.end()) {
+            pm_it->second.erase(term);
+            if (pm_it->second.empty()) phonetic_map_.erase(pm_it);
+          }
+        }
+        if (!p2.empty() && p2 != p1) {
+          auto pm_it = phonetic_map_.find(p2);
+          if (pm_it != phonetic_map_.end()) {
+            pm_it->second.erase(term);
+            if (pm_it->second.empty()) phonetic_map_.erase(pm_it);
+          }
+        }
+      }
       term_str_to_id_.erase(term);
       std::string().swap(term_id_to_str_[tid]);
       free_term_ids_.push_back(tid);
@@ -897,8 +929,10 @@ std::vector<std::string> TextIndex::ExpandInfixTerms(const std::string& infix,
                                                      size_t max_expansions) const {
   if (infix.size() < 2 || live_docs_ == 0) return {};
   std::vector<std::string> matching_terms;
+  size_t scanned = 0;
   for (const auto& [term, tid] : term_str_to_id_) {
     (void)tid;
+    if ((++scanned & 255) == 0 && gemini_search::IsQueryTimedOut()) break;
     if (term.find(infix) != std::string::npos) {
       matching_terms.push_back(term);
       if (matching_terms.size() >= max_expansions) break;
@@ -912,8 +946,10 @@ std::vector<std::string> TextIndex::ExpandFuzzyTerms(const std::string& term, in
   if (max_dist < 1 || max_dist > 3 || live_docs_ == 0) return {};
   std::vector<std::string> matching_terms;
   const int tlen = static_cast<int>(term.size());
+  size_t scanned = 0;
   for (const auto& [posting_term, tid] : term_str_to_id_) {
     (void)tid;
+    if ((++scanned & 255) == 0 && gemini_search::IsQueryTimedOut()) break;
     if (std::abs(static_cast<int>(posting_term.size()) - tlen) > max_dist) continue;
     if (LevenshteinDistance(term, posting_term) <= max_dist) {
       matching_terms.push_back(posting_term);
@@ -928,7 +964,9 @@ std::vector<std::pair<std::string, size_t>> TextIndex::FuzzyTermsWithDf(
   if (max_dist < 1 || max_dist > 4 || live_docs_ == 0) return {};
   std::vector<std::pair<std::string, size_t>> matching_terms;
   const int tlen = static_cast<int>(term.size());
+  size_t scanned = 0;
   for (const auto& [posting_term, tid] : term_str_to_id_) {
+    if ((++scanned & 255) == 0 && gemini_search::IsQueryTimedOut()) break;
     const auto& posts = postings_[tid];
     if (posts.empty()) continue;
     if (std::abs(static_cast<int>(posting_term.size()) - tlen) > max_dist) continue;
@@ -1227,6 +1265,7 @@ void TextIndex::Clear() {
   sorted_terms_.clear();
   reversed_terms_.clear();
   stem_map_.clear();
+  term_stems_.clear();
   phonetic_map_.clear();
 }
 

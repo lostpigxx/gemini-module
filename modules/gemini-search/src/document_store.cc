@@ -15,30 +15,38 @@ bool DocumentStore::Add(std::string doc_id,
                         std::string payload, bool has_payload,
                         int64_t expire_at_ms) {
   if (expire_at_ms < 0) expire_at_ms = 0;
+  gemini_search::RmStringMap<gemini_search::RmString> rm_fields;
+  rm_fields.reserve(fields.size());
+  for (const auto& [fk, fv] : fields) {
+    rm_fields.emplace(gemini_search::ToRmString(fk), gemini_search::ToRmString(fv));
+  }
+  gemini_search::RmString rm_payload = gemini_search::ToRmString(payload);
+
   auto it = docs_.find(doc_id);
   if (it != docs_.end()) {
     bool was_expiring = it->second.expire_at_ms > 0;
     bool now_expiring = expire_at_ms > 0;
     if (was_expiring && !now_expiring) expiring_count_--;
     else if (!was_expiring && now_expiring) expiring_count_++;
-    it->second.fields = std::move(fields);
-    it->second.payload = std::move(payload);
+    it->second.fields = std::move(rm_fields);
+    it->second.payload = std::move(rm_payload);
     it->second.has_payload = has_payload;
     it->second.expire_at_ms = expire_at_ms;
     return false;
   }
   if (expire_at_ms > 0) expiring_count_++;
-  std::string key = doc_id;
+  gemini_search::RmString rm_id = gemini_search::ToRmString(doc_id);
+  gemini_search::RmString key = rm_id;
   docs_.emplace(std::move(key),
-                Document{std::move(doc_id), std::move(fields),
-                         std::move(payload), has_payload, expire_at_ms});
+                Document{std::move(rm_id), std::move(rm_fields),
+                         std::move(rm_payload), has_payload, expire_at_ms});
   return true;
 }
 
 void DocumentStore::SetPayload(const std::string& doc_id, std::string payload) {
   auto it = docs_.find(doc_id);
   if (it != docs_.end()) {
-    it->second.payload = std::move(payload);
+    it->second.payload.assign(payload.data(), payload.size());
     it->second.has_payload = true;
   }
 }
@@ -76,7 +84,7 @@ std::vector<std::string> DocumentStore::NonExpiredIds(int64_t now_ms) const {
   ids.reserve(docs_.size());
   for (const auto& [k, doc] : docs_) {
     if (doc.expire_at_ms == 0 || now_ms < doc.expire_at_ms) {
-      ids.push_back(k);
+      ids.push_back(gemini_search::ToStdString(k));
     }
   }
   std::sort(ids.begin(), ids.end());
@@ -98,30 +106,38 @@ const Document* DocumentStore::Get(const std::string& doc_id) const {
 }
 
 bool DocumentStore::Contains(const std::string& doc_id) const {
-  return docs_.count(doc_id) > 0;
+  return docs_.find(doc_id) != docs_.end();
 }
 
 size_t DocumentStore::Size() const { return docs_.size(); }
 
-size_t DocumentStore::MemoryUsage() const {
-  size_t bytes = sizeof(*this) + docs_.bucket_count() * sizeof(void*);
+size_t DocumentStore::MemoryUsage(size_t sample_size) const {
+  size_t base = sizeof(*this) + docs_.bucket_count() * sizeof(void*);
+  if (docs_.empty()) return base;
+  size_t limit = (sample_size > 0 && sample_size < docs_.size()) ? sample_size : docs_.size();
+  size_t sampled = 0;
+  size_t count = 0;
   for (const auto& [k, doc] : docs_) {
-    bytes += sizeof(std::pair<const std::string, Document>) + sizeof(void*);
-    bytes += k.capacity() + doc.id.capacity() + doc.payload.capacity();
-    bytes += doc.fields.bucket_count() * sizeof(void*);
+    sampled += sizeof(std::pair<const gemini_search::RmString, Document>) + sizeof(void*);
+    sampled += k.capacity() + doc.id.capacity() + doc.payload.capacity();
+    sampled += doc.fields.bucket_count() * sizeof(void*);
     for (const auto& [fk, fv] : doc.fields) {
-      bytes += sizeof(std::pair<const std::string, std::string>) + sizeof(void*);
-      bytes += fk.capacity() + fv.capacity();
+      sampled += sizeof(std::pair<const gemini_search::RmString, gemini_search::RmString>) + sizeof(void*);
+      sampled += fk.capacity() + fv.capacity();
     }
+    if (++count >= limit) break;
   }
-  return bytes;
+  if (count < docs_.size() && count > 0) {
+    return base + static_cast<size_t>((static_cast<double>(sampled) / count) * docs_.size());
+  }
+  return base + sampled;
 }
 
 std::vector<std::string> DocumentStore::AllIds() const {
   std::vector<std::string> ids;
   ids.reserve(docs_.size());
   for (auto& [k, v] : docs_) {
-    ids.push_back(k);
+    ids.push_back(gemini_search::ToStdString(k));
   }
   std::sort(ids.begin(), ids.end());
   return ids;

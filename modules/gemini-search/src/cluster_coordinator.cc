@@ -2249,6 +2249,11 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
   }
 
   if (actx.plan.with_cursor) {
+    if (RedisModule_GetContextFlags &&
+        (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_OOM)) {
+      return RedisModule_ReplyWithError(
+          ctx, "OOM command not allowed when used memory > 'maxmemory'.");
+    }
     int64_t now_ms = NowMs();
     uint64_t cid = 0;
     {
@@ -2264,7 +2269,15 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
       cid = MakeClusterCursorId(ClusterManager::Instance().MyNodeId(), NextCursorId());
       AggCursor cursor;
       cursor.index_name = actx.plan.map_req.index_name;
-      cursor.rows = std::move(actx.final_rows);
+      cursor.rows.reserve(actx.final_rows.size());
+      for (const auto& r : actx.final_rows) {
+        gemini_search::RmStringMap<gemini_search::RmString> rm_row;
+        rm_row.reserve(r.size());
+        for (const auto& [rk, rv] : r) {
+          rm_row.emplace(gemini_search::ToRmString(rk), gemini_search::ToRmString(rv));
+        }
+        cursor.rows.push_back(std::move(rm_row));
+      }
       cursor.pos = 0;
       cursor.batch_size = actx.plan.cursor_count;
       cursor.last_access_ms = now_ms;

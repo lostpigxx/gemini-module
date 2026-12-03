@@ -147,7 +147,9 @@ std::vector<std::pair<float, uint32_t>> HnswIndex::SearchLayer(
   result.push({entry_dist, entry});
   tv.epoch[entry] = epoch;
 
+  size_t hops = 0;
   while (!candidates.empty()) {
+    if ((++hops & 255) == 0 && gemini_search::IsQueryTimedOut()) break;
     auto [c_dist, c_id] = candidates.top();
     candidates.pop();
 

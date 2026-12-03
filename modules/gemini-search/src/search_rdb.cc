@@ -556,12 +556,12 @@ void AofRewriteSearch(RedisModuleIO* aof, RedisModuleString* key, void* value) {
     add_args.push_back(doc_id);
     if (doc->has_payload) {
       add_args.push_back("PAYLOAD");
-      add_args.push_back(doc->payload);
+      add_args.push_back(gemini_search::ToStdString(doc->payload));
     }
     add_args.push_back("FIELDS");
     for (const auto& [k, v] : doc->fields) {
-      add_args.push_back(k);
-      add_args.push_back(v);
+      add_args.push_back(gemini_search::ToStdString(k));
+      add_args.push_back(gemini_search::ToStdString(v));
     }
     EmitAofCommand(aof, "FT.ADD", key, add_args);
   }
@@ -573,13 +573,13 @@ void FreeSearch(void* value) {
   delete name_ptr;
 }
 
-size_t SearchMemUsage(const void* value) {
+static size_t SearchMemUsageSampled(const void* value, size_t sample_size) {
   auto* name_ptr = static_cast<const std::string*>(value);
   auto entry = GetIndexEntryShared(*name_ptr);
   if (!entry) return 0;
   std::shared_lock<std::shared_mutex> idx_lk(entry->Mutex());
 
-  size_t bytes = sizeof(*entry) + entry->doc_store.MemoryUsage();
+  size_t bytes = sizeof(*entry) + entry->doc_store.MemoryUsage(sample_size);
 
   // Schema metadata
   bytes += entry->spec.name.capacity() + entry->spec.language.capacity() +
@@ -648,10 +648,13 @@ size_t SearchMemUsage(const void* value) {
   return bytes;
 }
 
+size_t SearchMemUsage(const void* value) {
+  return SearchMemUsageSampled(value, 0);
+}
+
 size_t SearchMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
   (void)ctx;
-  (void)sample_size;
-  return SearchMemUsage(value);
+  return SearchMemUsageSampled(value, sample_size);
 }
 
 void DigestSearch(RedisModuleDigest* digest, void* value) {
@@ -711,12 +714,13 @@ void DigestSearch(RedisModuleDigest* digest, void* value) {
     if (!doc) continue;
     std::vector<std::string> keys;
     keys.reserve(doc->fields.size());
-    for (const auto& [k, v] : doc->fields) keys.push_back(k);
+    for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
     std::sort(keys.begin(), keys.end());
     RedisModule_DigestAddLongLong(digest, static_cast<long long>(keys.size()));
     for (const auto& k : keys) {
       DigestString(digest, k);
-      DigestString(digest, doc->fields.at(k));
+      auto fit = doc->fields.find(k);
+      DigestString(digest, fit != doc->fields.end() ? gemini_search::ToStdString(fit->second) : "");
     }
   }
 
@@ -752,7 +756,7 @@ void* CopySearch2(RedisModuleKeyOptCtx* ctx, const void* value) {
     docs.reserve(all_ids.size());
     for (const auto& doc_id : all_ids) {
       if (const auto* doc = src_entry->doc_store.Get(doc_id)) {
-        docs.emplace_back(doc_id, doc->fields);
+        docs.emplace_back(doc_id, doc->FieldsCopy());
       }
     }
     syn_dump = src_entry->synonyms.Dump();

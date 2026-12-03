@@ -774,6 +774,55 @@ void OnFlushDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
   }
 }
 
+void OnSwapDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
+                   uint64_t /*subevent*/, void* data) {
+  auto* si = static_cast<RedisModuleSwapDbInfo*>(data);
+  if (!si || (si->dbnum_first != 0 && si->dbnum_second != 0)) {
+    return;
+  }
+  g_pending_json_key_retries.clear();
+  StopAllBackgroundIndexing(ctx);
+  {
+    std::lock_guard<std::mutex> lk(GetCursorsMutex());
+    GetCursors().clear();
+  }
+
+  std::vector<std::shared_ptr<IndexEntry>> to_rescan;
+  {
+    std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
+    for (auto& [name, entry_ptr] : GetIndices()) {
+      if (!entry_ptr) continue;
+      {
+        std::unique_lock<std::shared_mutex> idx_lk(entry_ptr->Mutex());
+        entry_ptr->doc_store.Clear();
+        entry_ptr->tag_indices.Clear();
+        entry_ptr->numeric_indices.Clear();
+        entry_ptr->vector_indices.Clear();
+        entry_ptr->text_indices.Clear();
+        entry_ptr->geo_indices.Clear();
+        entry_ptr->geoshape_indices.Clear();
+        entry_ptr->sort_indices.Clear();
+      }
+      if (entry_ptr->spec.HasPrefixes()) {
+        to_rescan.push_back(entry_ptr);
+      }
+    }
+  }
+
+  if (!to_rescan.empty() && ctx) {
+    int prev_db = RedisModule_GetSelectedDb ? RedisModule_GetSelectedDb(ctx) : 0;
+    if (prev_db != 0 && RedisModule_SelectDb) {
+      RedisModule_SelectDb(ctx, 0);
+    }
+    for (auto& entry_ptr : to_rescan) {
+      StartOrRunInitialScan(ctx, *entry_ptr);
+    }
+    if (prev_db != 0 && RedisModule_SelectDb) {
+      RedisModule_SelectDb(ctx, prev_db);
+    }
+  }
+}
+
 static std::vector<std::string> g_pending_json_cluster_recoveries;
 static bool g_json_recovery_timer_armed = false;
 

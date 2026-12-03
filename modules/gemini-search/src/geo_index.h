@@ -1,5 +1,7 @@
 #pragma once
 
+#include "search_alloc.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -35,8 +37,8 @@ struct GeoResult {
 };
 
 class GeoIndex {
-  std::unordered_map<std::string, GeoCoord> entries_;
-  std::unordered_map<uint64_t, std::vector<std::string>> grid_;
+  gemini_search::RmStringMap<GeoCoord> entries_;
+  gemini_search::RmUnorderedMap<uint64_t, gemini_search::RmVector<gemini_search::RmString>> grid_;
 
   static uint64_t CellKey(int32_t cx, int32_t cy);
   static int32_t LonToCell(double lon);
@@ -53,7 +55,7 @@ class GeoIndex {
 };
 
 class GeoFieldIndices {
-  std::unordered_map<std::string, GeoIndex> field_indices_;
+  gemini_search::RmStringMap<GeoIndex> field_indices_;
 
  public:
   GeoIndex& GetOrCreate(const std::string& field_name);
