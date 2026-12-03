@@ -70,6 +70,44 @@ TEST(SuggestDictTest, Del) {
   EXPECT_EQ(results[0].str, "help");
 }
 
+TEST(SuggestDictTest, DelPrunesEmptyTrieNodes) {
+  SuggestDict sd;
+  EXPECT_EQ(sd.NodeCount(), 1u);  // root only
+
+  // Shared prefix "app" -> "apple" (5 chars) + "apply" (1 extra char) = 7 nodes incl root.
+  sd.Add("app", 1.0);
+  sd.Add("apple", 2.0);
+  sd.Add("apply", 3.0);
+  EXPECT_EQ(sd.NodeCount(), 7u);
+
+  // Deleting "apply" prunes only 'y'; "apple" and "app" remain (6 nodes).
+  EXPECT_TRUE(sd.Del("apply"));
+  EXPECT_EQ(sd.NodeCount(), 6u);
+
+  // Deleting "apple" prunes 'e' and 'l'; stops at terminal "app" (4 nodes: root,a,p,p).
+  EXPECT_TRUE(sd.Del("apple"));
+  EXPECT_EQ(sd.NodeCount(), 4u);
+  auto rem = sd.Get("a", false, 10);
+  ASSERT_EQ(rem.size(), 1u);
+  EXPECT_EQ(rem[0].str, "app");
+
+  // Deleting "app" prunes all remaining nodes back to root only.
+  EXPECT_TRUE(sd.Del("app"));
+  EXPECT_EQ(sd.Len(), 0u);
+  EXPECT_EQ(sd.NodeCount(), 1u);
+
+  // Bulk churn: add 1000 distinct strings, delete all -> back to 1 node.
+  for (int i = 0; i < 1000; i++) {
+    sd.Add("item_prefix_" + std::to_string(i), static_cast<double>(i));
+  }
+  EXPECT_GT(sd.NodeCount(), 1000u);
+  for (int i = 0; i < 1000; i++) {
+    EXPECT_TRUE(sd.Del("item_prefix_" + std::to_string(i)));
+  }
+  EXPECT_EQ(sd.Len(), 0u);
+  EXPECT_EQ(sd.NodeCount(), 1u);
+}
+
 TEST(SuggestDictTest, Len) {
   SuggestDict sd;
   EXPECT_EQ(sd.Len(), 0u);

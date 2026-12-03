@@ -78,9 +78,12 @@ bool SuggestDict::Del(const std::string& str) {
     lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
   TrieNode* node = &root_;
+  std::vector<std::pair<TrieNode*, char>> path;
+  path.reserve(lower.size());
   for (char c : lower) {
     auto it = node->children.find(c);
     if (it == node->children.end()) return false;
+    path.emplace_back(node, c);
     node = it->second;
   }
   if (!node->is_terminal) return false;
@@ -88,6 +91,18 @@ bool SuggestDict::Del(const std::string& str) {
   node->score = 0;
   gemini_search::RmString().swap(node->payload);
   size_--;
+
+  // Bottom-up prune of empty non-terminal TrieNodes so high-churn FT.SUGDEL
+  // reclaims all TrieNode memory back to RedisModule_Free / jemalloc.
+  TrieNode* cur = node;
+  for (auto it = path.rbegin(); it != path.rend(); ++it) {
+    if (cur->is_terminal || !cur->children.empty()) break;
+    TrieNode* parent = it->first;
+    char edge = it->second;
+    parent->children.erase(edge);
+    delete cur;
+    cur = parent;
+  }
   return true;
 }
 

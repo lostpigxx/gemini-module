@@ -54,6 +54,17 @@ class SuggestDict {
                                 size_t max_results = 5) const;
   std::vector<SuggestEntry> DumpAll() const;
   size_t Len() const;
+  size_t NodeCount() const { return CountNodes(&root_); }
+
+ private:
+  static size_t CountNodes(const TrieNode* node) {
+    if (!node) return 0;
+    size_t count = 1;
+    for (const auto& [c, child] : node->children) {
+      count += CountNodes(child);
+    }
+    return count;
+  }
 };
 
 // =============================================================
