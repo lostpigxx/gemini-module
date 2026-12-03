@@ -671,14 +671,14 @@ test_assert "RESP3 CF.EXISTS returns integer reply type" {
   }
 }
 
-test_assert "RESP3 CF.INFO returns array reply" {
+test_assert "RESP3 CF.INFO returns map reply" {
   global port
   set fd [redis_connect localhost $port]
   raw_command_reply $fd HELLO 3
   set reply [raw_command_reply $fd CF.INFO info_basic]
   close $fd
   set type [lindex $reply 0]
-  if {$type ne "*"} { error "expected RESP3 array, got type=$type" }
+  if {$type ne "%"} { error "expected RESP3 map, got type=$type" }
 }
 
 puts "\n=== CF.SCANDUMP / CF.LOADCHUNK round-trip ==="

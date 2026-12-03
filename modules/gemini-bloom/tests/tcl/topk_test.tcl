@@ -412,6 +412,98 @@ test_assert "TOPK.ADD rejects item exceeding 1 MiB limit" {
   if {!$failed} { error "expected oversized item to fail" }
 }
 
+puts "\n=== TOPK.LOADCHUNK & AOF Rewrite ==="
+
+test_error "TOPK.LOADCHUNK wrong arity" {
+  r TOPK.LOADCHUNK topk_lc_err
+} {ERR*wrong*}
+
+test_error "TOPK.LOADCHUNK corrupted single chunk payload" {
+  r DEL topk_lc_bad
+  r TOPK.LOADCHUNK topk_lc_bad "not_valid_payload"
+} {ERR*corrupted*}
+
+test_error "TOPK.LOADCHUNK on existing key returns WRONGTYPE" {
+  r SET topk_lc_existing "hello"
+  r TOPK.LOADCHUNK topk_lc_existing "dummy"
+} {WRONGTYPE*}
+
+test_error "TOPK.LOADCHUNK invalid negative offset" {
+  r TOPK.LOADCHUNK topk_lc_bad -1 "dummy"
+} {ERR*invalid offset*}
+
+test_error "TOPK.LOADCHUNK cursor 0 on existing key returns WRONGTYPE" {
+  r TOPK.LOADCHUNK topk_lc_existing 0 "dummy"
+} {WRONGTYPE*}
+
+test_error "TOPK.LOADCHUNK cursor 0 corrupted meta payload" {
+  r DEL topk_lc_meta_bad
+  r TOPK.LOADCHUNK topk_lc_meta_bad 0 "bad_meta"
+} {ERR*corrupted*}
+
+test_error "TOPK.LOADCHUNK cursor > 0 on missing key" {
+  r DEL topk_lc_missing
+  r TOPK.LOADCHUNK topk_lc_missing 1 "slice"
+} {ERR*does not exist*}
+
+test_error "TOPK.LOADCHUNK cursor > 0 on wrongtype key" {
+  r TOPK.LOADCHUNK topk_lc_existing 1 "slice"
+} {WRONGTYPE*}
+
+test_error "TOPK.LOADCHUNK cursor > 0 out of bounds slice" {
+  r DEL topk_lc_oob
+  r TOPK.RESERVE topk_lc_oob 3 8 4 0.9
+  r TOPK.LOADCHUNK topk_lc_oob 999999 "slice"
+} {ERR*out of bounds*}
+
+test_assert "TOPK AOF rewrite and reload via TOPK.LOADCHUNK (single & multi chunk)" {
+  set aof_port [find_free_port]
+  set aof_dir "/tmp/topk_aof_${aof_port}"
+  file delete -force $aof_dir
+  file mkdir $aof_dir
+  exec redis-server --port $aof_port --loadmodule $module_path \
+    --save "" --appendonly yes --aof-use-rdb-preamble no --dir $aof_dir \
+    --enable-debug-command yes \
+    --logfile "$aof_dir/redis.log" --daemonize yes
+
+  set afd ""
+  for {set i 0} {$i < 50} {incr i} {
+    after 100
+    if {![catch {set afd [redis_connect 127.0.0.1 $aof_port]}]} {
+      if {![catch {set pong [redis_command $afd PING]}] && $pong eq "PONG"} { break }
+      close $afd
+      set afd ""
+    }
+  }
+  if {$afd eq ""} { error "failed to start AOF test server" }
+
+  # Small sketch -> single-chunk TOPK.LOADCHUNK (argc==3)
+  redis_command $afd TOPK.RESERVE topk_small 3 32 4 0.9
+  redis_command $afd TOPK.INCRBY topk_small itemA 20 itemB 10
+  # Large sketch (width*depth*8 > 1MB) -> multi-chunk TOPK.LOADCHUNK (argc==4)
+  redis_command $afd TOPK.RESERVE topk_large 3 32768 5 0.9
+  redis_command $afd TOPK.INCRBY topk_large heavy 50
+
+  redis_command $afd BGREWRITEAOF
+  for {set i 0} {$i < 100} {incr i} {
+    after 50
+    set pinfo [redis_command $afd INFO persistence]
+    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
+  }
+
+  redis_command $afd DEBUG LOADAOF
+  set q1 [redis_command $afd TOPK.QUERY topk_small itemA]
+  set q2 [redis_command $afd TOPK.QUERY topk_large heavy]
+
+  catch {redis_command $afd SHUTDOWN NOSAVE}
+  catch {close $afd}
+  file delete -force $aof_dir
+
+  if {$q1 != 1 || $q2 != 1} {
+    error "AOF reload mismatch: q1=$q1 q2=$q2"
+  }
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

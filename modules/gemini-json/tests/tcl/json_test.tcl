@@ -1192,6 +1192,100 @@ test_assert "1.5MB document SET/GET/Filter/BGSAVE + restart recovery" {
   r DEL megadoc
 }
 
+puts "\n=== Coverage Hardening: JSON.RESP & Command Edge Branches ==="
+
+test_assert "JSON.RESP covers all JSON types (null/bool/int/uint64/double/string/typed arrays/object)" {
+  r DEL resp_all
+  r JSON.SET resp_all $ {{"n":null,"bt":true,"bf":false,"i":-42,"u":18446744073709551615,"f":3.5,"s":"hi","ia":[1,2,3],"da":[1.5,2.5],"ma":[1,"a",true,null],"o":{"k":"v"}}}
+  set r_root [r JSON.RESP resp_all]
+  if {[lindex $r_root 0] ne "\x7b"} { error "expected object marker, got: $r_root" }
+  set r_path [r JSON.RESP resp_all {$.ia}]
+  if {[llength $r_path] != 1} { error "expected 1 element for JSONPath $.ia, got: $r_path" }
+  set r_da [r JSON.RESP resp_all .da]
+  if {[lindex $r_da 0] ne "\x5b"} { error "expected array marker, got: $r_da" }
+  set r_ma [r JSON.RESP resp_all .ma]
+  if {[lindex $r_ma 0] ne "\x5b"} { error "expected array marker, got: $r_ma" }
+  set r_u [r JSON.RESP resp_all .u]
+  if {$r_u ne "18446744073709551615"} { error "expected uint64 string, got: $r_u" }
+  set r_bt [r JSON.RESP resp_all .bt]
+  set r_bf [r JSON.RESP resp_all .bf]
+  if {$r_bt ne "true" || $r_bf ne "false"} { error "expected true/false, got $r_bt / $r_bf" }
+  set r_miss [r JSON.RESP resp_nonexistent]
+  if {$r_miss ne "(nil)"} { error "expected nil for missing key, got: $r_miss" }
+  r DEL resp_all
+}
+
+test_error "JSON.RESP wrong arity" {
+  r JSON.RESP
+} {ERR*wrong*}
+
+test_error "JSON.RESP on non-JSON key returns WRONGTYPE" {
+  r SET resp_str "plain"
+  r JSON.RESP resp_str
+} {WRONGTYPE*}
+
+test_assert "JSON.ARRAPPEND / ARRINDEX / NUMINCRBY / NUMMULTBY / STRAPPEND edge branches" {
+  r DEL edge_doc
+  r JSON.SET edge_doc $ {{"a":[1,2,3],"d":[1.5,2.5],"m":["x",true,null,10],"n":10,"f":2.5,"s":"abc","notarr":123,"notnum":"str"}}
+
+  # ARRAPPEND onto int-packed array with mixed type (triggers promotion), double-packed array, and non-array path
+  set l1 [r JSON.ARRAPPEND edge_doc {$.a} 4 {"str"}]
+  if {$l1 ne "5"} { error "expected len 5, got $l1" }
+  set l2 [r JSON.ARRAPPEND edge_doc {$.d} 3.5]
+  if {$l2 ne "3"} { error "expected len 3, got $l2" }
+  set l3 [r JSON.ARRAPPEND edge_doc {$.notarr} 1]
+  if {$l3 ne "(nil)"} { error "expected nil for non-array JSONPath append, got $l3" }
+
+  # ARRINDEX with negative start/stop, out-of-range, non-array, and typed arrays
+  set i1 [r JSON.ARRINDEX edge_doc {$.d} 2.5 -2 -1]
+  if {$i1 ne "1"} { error "expected index 1, got $i1" }
+  set i2 [r JSON.ARRINDEX edge_doc {$.d} 99.0 0 100]
+  if {$i2 ne "-1"} { error "expected -1, got $i2" }
+  set i3 [r JSON.ARRINDEX edge_doc {$.m} null 0 4]
+  if {$i3 ne "2"} { error "expected index 2, got $i3" }
+  set i4 [r JSON.ARRINDEX edge_doc {$.notarr} 1]
+  if {$i4 ne "(nil)"} { error "expected nil for non-array JSONPath arrindex, got $i4" }
+
+  # NUMINCRBY / NUMMULTBY on int, float, non-number (JSONPath returns null), and legacy path error
+  set ni1 [r JSON.NUMINCRBY edge_doc {$.n} 2.5]
+  if {$ni1 ne {[12.5]}} { error "expected \[12.5\], got $ni1" }
+  set ni2 [r JSON.NUMINCRBY edge_doc {$.notnum} 1]
+  if {$ni2 ne {[null]}} { error "expected \[null\], got $ni2" }
+  set nm1 [r JSON.NUMMULTBY edge_doc {$.f} 4]
+  if {$nm1 ne {[10]} && $nm1 ne {[10.0]}} { error "expected \[10\] or \[10.0\], got $nm1" }
+  set nm2 [r JSON.NUMMULTBY edge_doc {$.notnum} 2]
+  if {$nm2 ne {[null]}} { error "expected \[null\], got $nm2" }
+
+  # STRAPPEND on JSONPath non-string returns null, on string returns new length
+  set sa1 [r JSON.STRAPPEND edge_doc {$.s} {"def"}]
+  if {$sa1 ne "6"} { error "expected 6, got $sa1" }
+  set sa2 [r JSON.STRAPPEND edge_doc {$.n} {"x"}]
+  if {$sa2 ne "(nil)"} { error "expected nil, got $sa2" }
+
+  r DEL edge_doc resp_str
+}
+
+test_error "JSON.NUMINCRBY rejects NaN/Inf and overflow" {
+  r JSON.SET num_err $ {{"v":1e308}}
+  r JSON.NUMINCRBY num_err .v 1e308
+} {ERR*}
+
+test_error "JSON.NUMMULTBY rejects overflow" {
+  r JSON.SET num_err2 $ {{"v":1e308}}
+  r JSON.NUMMULTBY num_err2 .v 10
+} {ERR*}
+
+test_error "JSON.ARRINDEX rejects invalid start index" {
+  r JSON.SET arr_err $ {[1,2,3]}
+  r JSON.ARRINDEX arr_err $ 1 notanint
+} {ERR*}
+
+test_error "JSON.ARRAPPEND rejects invalid JSON value" {
+  r JSON.ARRAPPEND arr_err $ {not_valid_json}
+} {ERR*}
+
+r DEL num_err num_err2 arr_err
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

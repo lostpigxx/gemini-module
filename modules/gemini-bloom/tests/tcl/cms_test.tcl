@@ -438,6 +438,103 @@ test_assert "CMS.MERGE Redis 7 COMMAND GETKEYS returns dest and sources" {
   }
 }
 
+puts "\n=== CMS.LOADCHUNK & AOF Rewrite ==="
+
+test_error "CMS.LOADCHUNK wrong arity" {
+  r CMS.LOADCHUNK cms_lc_err
+} {ERR*wrong*}
+
+test_error "CMS.LOADCHUNK corrupted single chunk payload" {
+  r DEL cms_lc_bad
+  r CMS.LOADCHUNK cms_lc_bad "not_valid_payload"
+} {ERR*corrupted*}
+
+test_error "CMS.LOADCHUNK on existing key returns WRONGTYPE" {
+  r SET cms_lc_existing "hello"
+  r CMS.LOADCHUNK cms_lc_existing "dummy"
+} {WRONGTYPE*}
+
+test_error "CMS.LOADCHUNK invalid negative offset" {
+  r CMS.LOADCHUNK cms_lc_bad -1 "dummy"
+} {ERR*invalid offset*}
+
+test_error "CMS.LOADCHUNK cursor 0 on existing key returns WRONGTYPE" {
+  r CMS.LOADCHUNK cms_lc_existing 0 "dummy"
+} {WRONGTYPE*}
+
+test_error "CMS.LOADCHUNK cursor 0 corrupted header payload" {
+  r DEL cms_lc_hdr_bad
+  r CMS.LOADCHUNK cms_lc_hdr_bad 0 "bad_hdr"
+} {ERR*corrupted*}
+
+test_error "CMS.LOADCHUNK cursor > 0 on missing key" {
+  r DEL cms_lc_missing
+  r CMS.LOADCHUNK cms_lc_missing 1 "slice"
+} {ERR*does not exist*}
+
+test_error "CMS.LOADCHUNK cursor > 0 on wrongtype key" {
+  r CMS.LOADCHUNK cms_lc_existing 1 "slice"
+} {WRONGTYPE*}
+
+test_error "CMS.LOADCHUNK cursor > 0 out of bounds slice" {
+  r DEL cms_lc_oob
+  r CMS.INITBYDIM cms_lc_oob 10 2
+  r CMS.LOADCHUNK cms_lc_oob 999999 "slice"
+} {ERR*out of bounds*}
+
+test_assert "CMS AOF rewrite and reload via CMS.LOADCHUNK (single & multi chunk)" {
+  set aof_port [find_free_port]
+  set aof_dir "/tmp/cms_aof_${aof_port}"
+  file delete -force $aof_dir
+  file mkdir $aof_dir
+  exec redis-server --port $aof_port --loadmodule $module_path \
+    --save "" --appendonly yes --aof-use-rdb-preamble no --dir $aof_dir \
+    --enable-debug-command yes \
+    --logfile "$aof_dir/redis.log" --daemonize yes
+
+  set afd ""
+  for {set i 0} {$i < 50} {incr i} {
+    after 100
+    if {![catch {set afd [redis_connect 127.0.0.1 $aof_port]}]} {
+      if {![catch {set pong [redis_command $afd PING]}] && $pong eq "PONG"} { break }
+      close $afd
+      set afd ""
+    }
+  }
+  if {$afd eq ""} { error "failed to start AOF test server" }
+
+  # Small sketch -> single-chunk CMS.LOADCHUNK (argc==3)
+  redis_command $afd CMS.INITBYDIM cms_small 100 3
+  redis_command $afd CMS.INCRBY cms_small alpha 7 beta 13
+  # Large sketch (width*depth*4 > 1MB) -> multi-chunk CMS.LOADCHUNK (argc==4)
+  redis_command $afd CMS.INITBYDIM cms_large 65536 5
+  redis_command $afd CMS.INCRBY cms_large bigkey 99
+
+  redis_command $afd BGREWRITEAOF
+  for {set i 0} {$i < 100} {incr i} {
+    after 50
+    set pinfo [redis_command $afd INFO persistence]
+    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
+  }
+
+  redis_command $afd DEBUG LOADAOF
+  set q1 [redis_command $afd CMS.QUERY cms_small alpha]
+  set q2 [redis_command $afd CMS.QUERY cms_small beta]
+  set q3 [redis_command $afd CMS.QUERY cms_large bigkey]
+  set minfo [redis_command $afd INFO modules]
+
+  catch {redis_command $afd SHUTDOWN NOSAVE}
+  catch {close $afd}
+  file delete -force $aof_dir
+
+  if {$q1 != 7 || $q2 != 13 || $q3 != 99} {
+    error "AOF reload mismatch: q1=$q1 q2=$q2 q3=$q3"
+  }
+  if {![string match "*GeminiBloom*" $minfo] && ![string match "*bloom*" $minfo]} {
+    error "expected module info section, got: $minfo"
+  }
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

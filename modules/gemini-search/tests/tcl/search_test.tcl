@@ -5250,6 +5250,188 @@ test_assert "Phase 76: Quoted phrase ignores SLOP, suffix trie stem expansion, D
   }
 }
 
+puts "\n=== Coverage Hardening: EXPLAIN / ALTER / ALIASUPDATE / CURSOR / PROFILE / SWAPDB ==="
+
+test_assert "FT.EXPLAIN and FT.EXPLAINCLI cover query AST node types" {
+  r FT.CREATE cov_exp ON HASH PREFIX 1 covexp: SCHEMA \
+    title TEXT body TEXT tag TAG price NUMERIC loc GEO
+  r HSET covexp:1 title "hello world" body "redis search" tag "a,b" price 10 loc "0,0"
+
+  set queries [list \
+    {*} \
+    {hello} \
+    {"hello world"} \
+    {hel*} \
+    {%helo%} \
+    {hello world} \
+    {(hello | redis)} \
+    {hello -missing} \
+    {~redis hello} \
+    {@tag:{a|b}} \
+    {@price:[5 20]} \
+    {@loc:[0 0 10 km]} \
+    {(@tag:{a} @price:[1 100]) | (@title:hello -@body:none)} \
+  ]
+  foreach q $queries {
+    set e1 [r FT.EXPLAIN cov_exp $q]
+    set e2 [r FT.EXPLAINCLI cov_exp $q]
+    if {$e1 eq "" || [llength $e2] == 0} {
+      r FT.DROPINDEX cov_exp DD
+      error "empty explain output for query '$q'"
+    }
+  }
+  r FT.DROPINDEX cov_exp DD
+}
+
+test_error "FT.EXPLAIN on missing index returns error" {
+  r FT.EXPLAIN cov_no_such_idx "*"
+} {ERR*}
+
+test_error "FT.EXPLAINCLI on missing index returns error" {
+  r FT.EXPLAINCLI cov_no_such_idx "*"
+} {ERR*}
+
+test_assert "FT.ALTER adds new fields and indexes documents" {
+  r FT.CREATE cov_alt ON HASH PREFIX 1 covalt: SCHEMA title TEXT
+  r HSET covalt:1 title "doc one" category "books" rating 5
+  r HSET covalt:2 title "doc two" category "games" rating 9
+
+  set ok1 [r FT.ALTER cov_alt SCHEMA ADD category TAG]
+  set ok2 [r FT.ALTER cov_alt SCHEMA ADD rating NUMERIC SORTABLE]
+  if {$ok1 ne "OK" || $ok2 ne "OK"} {
+    r FT.DROPINDEX cov_alt DD
+    error "expected OK from FT.ALTER, got $ok1 / $ok2"
+  }
+  r HSET covalt:3 title "doc three" category "books" rating 8
+  set res [r FT.SEARCH cov_alt {@category:{books} @rating:[4 10]} NOCONTENT]
+  set cnt [lindex $res 0]
+  r FT.DROPINDEX cov_alt DD
+  if {$cnt < 1} { error "expected at least 1 match after FT.ALTER, got $cnt" }
+}
+
+test_error "FT.ALTER on missing index returns error" {
+  r FT.ALTER cov_missing_alt SCHEMA ADD f TAG
+} {ERR*}
+
+test_error "FT.ALTER with invalid syntax returns error" {
+  r FT.CREATE cov_alt_err ON HASH PREFIX 1 covalerr: SCHEMA a TAG
+  set caught [catch {r FT.ALTER cov_alt_err BADKW ADD b TAG} err]
+  r FT.DROPINDEX cov_alt_err DD
+  if {!$caught} { error "expected syntax error" }
+  error $err
+} {ERR*}
+
+test_assert "FT.ALIASUPDATE creates and switches alias target" {
+  r FT.CREATE cov_al1 ON HASH PREFIX 1 coval1: SCHEMA name TEXT
+  r FT.CREATE cov_al2 ON HASH PREFIX 1 coval2: SCHEMA name TEXT
+  r HSET coval1:1 name "alpha"
+  r HSET coval2:1 name "beta"
+
+  # Create new alias via FT.ALIASUPDATE
+  set r1 [r FT.ALIASUPDATE cov_myalias cov_al1]
+  if {$r1 ne "OK"} { error "expected OK creating alias, got $r1" }
+  set s1 [r FT.SEARCH cov_myalias "alpha" NOCONTENT]
+  if {[lindex $s1 0] != 1} { error "expected 1 hit on cov_al1, got $s1" }
+
+  # Switch existing alias to cov_al2
+  set r2 [r FT.ALIASUPDATE cov_myalias cov_al2]
+  if {$r2 ne "OK"} { error "expected OK updating alias, got $r2" }
+  set s2 [r FT.SEARCH cov_myalias "beta" NOCONTENT]
+  if {[lindex $s2 0] != 1} { error "expected 1 hit on cov_al2, got $s2" }
+
+  r FT.ALIASDEL cov_myalias
+  r FT.DROPINDEX cov_al1 DD
+  r FT.DROPINDEX cov_al2 DD
+}
+
+test_error "FT.ALIASUPDATE to missing index returns error" {
+  r FT.ALIASUPDATE cov_bad_alias cov_missing_target
+} {ERR*}
+
+test_assert "FT.AGGREGATE WITHCURSOR + FT.CURSOR READ / DEL pagination" {
+  r FT.CREATE cov_cur ON HASH PREFIX 1 covcur: SCHEMA grp TAG val NUMERIC
+  for {set i 1} {$i <= 7} {incr i} {
+    r HSET "covcur:$i" grp "g$i" val $i
+  }
+  set first [r FT.AGGREGATE cov_cur "*" GROUPBY 1 @grp REDUCE SUM 1 @val AS s SORTBY 2 @s ASC WITHCURSOR COUNT 2 MAXIDLE 30000]
+  set cid [lindex $first 1]
+  if {$cid == 0} {
+    r FT.DROPINDEX cov_cur DD
+    error "expected non-zero cursor id on first batch, got $first"
+  }
+  set batches 1
+  while {$cid != 0 && $batches < 10} {
+    set nxt [r FT.CURSOR READ cov_cur $cid COUNT 2]
+    set cid [lindex $nxt 1]
+    incr batches
+  }
+  if {$cid != 0 || $batches < 3} {
+    r FT.DROPINDEX cov_cur DD
+    error "expected cursor to drain over >=3 batches, got batches=$batches cid=$cid"
+  }
+
+  # Also test FT.CURSOR DEL
+  set first2 [r FT.AGGREGATE cov_cur "*" GROUPBY 1 @grp REDUCE COUNT 0 AS c WITHCURSOR COUNT 2]
+  set cid2 [lindex $first2 1]
+  if {$cid2 != 0} {
+    set del_ok [r FT.CURSOR DEL cov_cur $cid2]
+    if {$del_ok ne "OK"} {
+      r FT.DROPINDEX cov_cur DD
+      error "expected OK from FT.CURSOR DEL, got $del_ok"
+    }
+  }
+  r FT.DROPINDEX cov_cur DD
+}
+
+test_error "FT.CURSOR READ on invalid cursor id returns error" {
+  r FT.CREATE cov_cur_err ON HASH PREFIX 1 covcurerr: SCHEMA g TAG
+  set caught [catch {r FT.CURSOR READ cov_cur_err 999999999} err]
+  r FT.DROPINDEX cov_cur_err DD
+  if {!$caught} { error "expected cursor not found error" }
+  error $err
+} {ERR*}
+
+test_assert "FT.PROFILE SEARCH and AGGREGATE (full and LIMITED)" {
+  r FT.CREATE cov_prof ON HASH PREFIX 1 covprof: SCHEMA title TEXT cat TAG price NUMERIC SORTABLE
+  for {set i 1} {$i <= 5} {incr i} {
+    r HSET "covprof:$i" title "item $i search" cat "c[expr {$i % 2}]" price [expr {$i * 10}]
+  }
+  set p1 [r FT.PROFILE cov_prof SEARCH QUERY "search" SORTBY price DESC LIMIT 0 3 WITHSCORES]
+  if {[llength $p1] < 2} {
+    r FT.DROPINDEX cov_prof DD
+    error "unexpected FT.PROFILE SEARCH reply: $p1"
+  }
+  set p2 [r FT.PROFILE cov_prof SEARCH LIMITED QUERY "@cat:{c1}" NOCONTENT]
+  if {[llength $p2] < 2} {
+    r FT.DROPINDEX cov_prof DD
+    error "unexpected FT.PROFILE SEARCH LIMITED reply: $p2"
+  }
+  set p3 [r FT.PROFILE cov_prof AGGREGATE QUERY "*" GROUPBY 1 @cat REDUCE AVG 1 @price AS avg_p APPLY "@avg_p * 2" AS dbl FILTER "@dbl > 10" SORTBY 2 @dbl DESC LIMIT 0 5]
+  if {[llength $p3] < 2} {
+    r FT.DROPINDEX cov_prof DD
+    error "unexpected FT.PROFILE AGGREGATE reply: $p3"
+  }
+  r FT.DROPINDEX cov_prof DD
+}
+
+test_error "FT.PROFILE rejects invalid mode" {
+  r FT.CREATE cov_prof_err ON HASH PREFIX 1 covproferr: SCHEMA a TAG
+  set caught [catch {r FT.PROFILE cov_prof_err INVALID QUERY "*"} err]
+  r FT.DROPINDEX cov_prof_err DD
+  if {!$caught} { error "expected invalid mode error" }
+  error $err
+} {ERR*}
+
+test_assert "SWAPDB event handler keeps index state consistent" {
+  r FT.CREATE cov_swap ON HASH PREFIX 1 covswap: SCHEMA name TEXT
+  r HSET covswap:1 name "swaptest"
+  r SWAPDB 0 1
+  r SWAPDB 1 0
+  set res [r FT.SEARCH cov_swap "swaptest" NOCONTENT]
+  r FT.DROPINDEX cov_swap DD
+  if {[lindex $res 0] != 1} { error "expected 1 match after round-trip SWAPDB, got $res" }
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

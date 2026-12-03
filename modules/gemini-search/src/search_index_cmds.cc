@@ -1242,6 +1242,11 @@ bool ParseAlterFields(const IndexSpec& spec, const std::vector<std::string>& arg
       return false;
     }
 
+    if (i < args.size() && MatchArg(args[i], "SORTABLE")) {
+      fspec.sortable = true;
+      i++;
+    }
+
     out_fields.push_back(std::move(fspec));
   }
 

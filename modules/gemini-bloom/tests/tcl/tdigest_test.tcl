@@ -533,7 +533,7 @@ test_assert "TDIGEST query commands succeed on a read-only replica" {
   r TDIGEST.CREATE td_repl COMPRESSION 100
   r TDIGEST.ADD td_repl 10 20 30 40 50 60 70 80 90 100
 
-  set repl_port [expr {$port + 1}]
+  set repl_port [find_free_port]
   set repl_log "/tmp/tdigest_repl_${repl_port}.log"
   set repl_rdb "/tmp/tdigest_repl_${repl_port}.rdb"
   file delete -force $repl_log $repl_rdb
@@ -543,7 +543,7 @@ test_assert "TDIGEST query commands succeed on a read-only replica" {
     --logfile $repl_log --daemonize yes
 
   set rfd ""
-  for {set i 0} {$i < 50} {incr i} {
+  for {set i 0} {$i < 100} {incr i} {
     after 100
     if {![catch {set rfd [redis_connect 127.0.0.1 $repl_port]}]} {
       if {![catch {set pong [redis_command $rfd PING]}] && $pong eq "PONG"} {
@@ -571,6 +571,65 @@ test_assert "TDIGEST query commands succeed on a read-only replica" {
   if {[llength $q50] != 1 || [llength $cdf] != 1 || [llength $rnk] != 1 ||
       [llength $rrnk] != 1 || [llength $br] != 1 || [llength $brr] != 1 || $tm eq ""} {
     error "unexpected empty reply from read-only replica"
+  }
+}
+
+puts "\n=== TDIGEST.LOADCHUNK & AOF Rewrite ==="
+
+test_error "TDIGEST.LOADCHUNK wrong arity" {
+  r TDIGEST.LOADCHUNK td_lc_err
+} {ERR*wrong*}
+
+test_error "TDIGEST.LOADCHUNK corrupted payload" {
+  r DEL td_lc_bad
+  r TDIGEST.LOADCHUNK td_lc_bad "not_valid_payload"
+} {ERR*corrupted*}
+
+test_error "TDIGEST.LOADCHUNK on existing key returns WRONGTYPE" {
+  r SET td_lc_existing "hello"
+  r TDIGEST.LOADCHUNK td_lc_existing "dummy"
+} {WRONGTYPE*}
+
+test_assert "TDIGEST AOF rewrite and reload via TDIGEST.LOADCHUNK" {
+  set aof_port [find_free_port]
+  set aof_dir "/tmp/tdigest_aof_${aof_port}"
+  file delete -force $aof_dir
+  file mkdir $aof_dir
+  exec redis-server --port $aof_port --loadmodule $module_path \
+    --save "" --appendonly yes --aof-use-rdb-preamble no --dir $aof_dir \
+    --enable-debug-command yes \
+    --logfile "$aof_dir/redis.log" --daemonize yes
+
+  set afd ""
+  for {set i 0} {$i < 50} {incr i} {
+    after 100
+    if {![catch {set afd [redis_connect 127.0.0.1 $aof_port]}]} {
+      if {![catch {set pong [redis_command $afd PING]}] && $pong eq "PONG"} { break }
+      close $afd
+      set afd ""
+    }
+  }
+  if {$afd eq ""} { error "failed to start AOF test server" }
+
+  redis_command $afd TDIGEST.CREATE td_aof COMPRESSION 150
+  redis_command $afd TDIGEST.ADD td_aof 10 20 30 40 50 60 70 80 90 100
+  redis_command $afd BGREWRITEAOF
+  for {set i 0} {$i < 100} {incr i} {
+    after 50
+    set pinfo [redis_command $afd INFO persistence]
+    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
+  }
+
+  redis_command $afd DEBUG LOADAOF
+  set lo [redis_command $afd TDIGEST.MIN td_aof]
+  set hi [redis_command $afd TDIGEST.MAX td_aof]
+
+  catch {redis_command $afd SHUTDOWN NOSAVE}
+  catch {close $afd}
+  file delete -force $aof_dir
+
+  if {abs($lo - 10.0) > 0.0001 || abs($hi - 100.0) > 0.0001} {
+    error "AOF reload mismatch: min=$lo max=$hi"
   }
 }
 
