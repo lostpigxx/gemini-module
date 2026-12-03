@@ -105,6 +105,8 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
     python3 ci/search_ha_multimodule_test.py "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
   launch_job "Cluster: 3-node Redis 7 Cluster" \
     python3 ci/cluster_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
+  launch_job "Regression: Phase 0/1 P0+P1 suite" \
+    python3 ci/search_p0_regression_test.py "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bloom.so"
 fi
 
 # Soak tests (all 6 in parallel!)

@@ -76,11 +76,7 @@ def info_get(info, attr_name: str, *key_names: str):
         for k in key_names:
             if k in info:
                 return info[k]
-    if isinstance(info, list):
-        for i in range(0, len(info) - 1, 2):
-            if info[i] in key_names:
-                return info[i + 1]
-    raise AssertionError(f"Cannot find {attr_name}/{key_names} in {info!r}")
+    raise AssertionError(f"Expected object/dict (not raw list) with {attr_name}/{key_names}, got {type(info).__name__}: {info!r}")
 
 
 def test_bloom_sdk(r: redis.Redis) -> None:
@@ -210,15 +206,7 @@ def search_total_and_ids(res) -> tuple[int, list[str]]:
         return int(res.total), [d.id for d in res.docs]
     if isinstance(res, dict):
         return int(res["total_results"]), [d["id"] for d in res["results"]]
-    if isinstance(res, list) and len(res) >= 1:
-        total = int(res[0])
-        ids = []
-        i = 1
-        while i < len(res):
-            ids.append(res[i])
-            i += 2  # skip fields list
-        return total, ids
-    raise AssertionError(f"Unexpected FT.SEARCH response: {res!r}")
+    raise AssertionError(f"Expected Result or RESP3 dict (not raw list), got {type(res).__name__}: {res!r}")
 
 
 def agg_row_count(res) -> int:
@@ -226,9 +214,7 @@ def agg_row_count(res) -> int:
         return len(res.rows)
     if isinstance(res, dict) and "results" in res:
         return len(res["results"])
-    if isinstance(res, list) and len(res) >= 1:
-        return len(res) - 1
-    raise AssertionError(f"Unexpected FT.AGGREGATE response: {res!r}")
+    raise AssertionError(f"Expected AggregateResult or RESP3 dict (not raw list), got {type(res).__name__}: {res!r}")
 
 
 def test_search_sdk(r: redis.Redis) -> None:
