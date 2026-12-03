@@ -754,3 +754,72 @@ TEST(HnswIndexTest, AdaptiveFilteredHnswSelectivityAndRecall) {
     EXPECT_TRUE(set_large.count(r.doc_id) > 0);
   }
 }
+
+TEST(HnswIndexTest, OnlineTombstoneCompactionReclaimsSlotsAndPreservesRecall) {
+  constexpr size_t N = 400;
+  constexpr size_t DIM = 32;
+  std::mt19937 rng(7777);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  std::vector<std::vector<float>> vecs(N, std::vector<float>(DIM));
+  for (size_t i = 0; i < N; i++) {
+    for (size_t d = 0; d < DIM; d++) vecs[i][d] = dist(rng);
+  }
+
+  auto test_variant = [&](HnswIndex& idx, const char* label) {
+    for (size_t i = 0; i < N; i++) {
+      idx.Add("d:" + std::to_string(i), vecs[i].data());
+    }
+    EXPECT_EQ(idx.Size(), N);
+    EXPECT_EQ(idx.CapacitySlots(), N);
+    EXPECT_EQ(idx.TombstoneCount(), 0u);
+
+    // Delete 220 docs (>= 50% of 400 >= 256) -> triggers automatic online compaction.
+    for (size_t i = 0; i < 220; i++) {
+      ASSERT_TRUE(idx.Remove("d:" + std::to_string(i))) << label;
+    }
+    EXPECT_EQ(idx.Size(), N - 220) << label;
+    EXPECT_LE(idx.CapacitySlots(), 200u) << label;
+    EXPECT_LT(idx.TombstoneCount(), 50u) << label;
+
+    // Verify self-lookup accuracy on surviving vectors after compaction.
+    size_t self_hits = 0;
+    for (size_t i = 220; i < N; i += 5) {
+      auto res = idx.KnnQueryEf(vecs[i].data(), 5, 64);
+      for (const auto& r : res) {
+        if (r.doc_id == "d:" + std::to_string(i)) {
+          self_hits++;
+          break;
+        }
+      }
+    }
+    EXPECT_GE(self_hits, 32u) << label;
+
+    // Adding new vectors post-compaction must work cleanly.
+    for (size_t i = 0; i < 50; i++) {
+      idx.Add("new:" + std::to_string(i), vecs[i].data());
+    }
+    EXPECT_EQ(idx.Size(), N - 220 + 50) << label;
+
+    // Deleting all remaining nodes must release all slots back to 0.
+    for (size_t i = 220; i < N; i++) {
+      ASSERT_TRUE(idx.Remove("d:" + std::to_string(i))) << label;
+    }
+    for (size_t i = 0; i < 50; i++) {
+      ASSERT_TRUE(idx.Remove("new:" + std::to_string(i))) << label;
+    }
+    EXPECT_EQ(idx.Size(), 0u) << label;
+    EXPECT_EQ(idx.CapacitySlots(), 0u) << label;
+    EXPECT_EQ(idx.TombstoneCount(), 0u) << label;
+  };
+
+  HnswIndex fp32(DIM, DistanceMetric::kL2, 16, 100, VectorQuantization::kNone);
+  test_variant(fp32, "FP32");
+
+  HnswIndex sq8(DIM, DistanceMetric::kL2, 16, 100, VectorQuantization::kSq8);
+  test_variant(sq8, "SQ8");
+
+  HnswIndex bq_fp16(DIM, DistanceMetric::kCosine, 16, 100, VectorQuantization::kBq,
+                    VectorRerankType::kFp16, 6);
+  test_variant(bq_fp16, "BQ+FP16");
+}

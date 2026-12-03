@@ -354,14 +354,13 @@ bool HnswIndex::Remove(const std::string& doc_id) {
   }
 
   alive_[nid] = 0;
-  neighbors_[nid].clear();
-  doc_ids_[nid].clear();
+  gemini_search::RmVector<gemini_search::RmVector<uint32_t>>().swap(neighbors_[nid]);
+  std::string().swap(doc_ids_[nid]);
   free_slots_.push_back(nid);
   live_count_--;
 
   if (live_count_ == 0) {
-    entry_point_ = kInvalidNode;
-    max_level_ = -1;
+    Clear();
     return true;
   }
 
@@ -378,7 +377,132 @@ bool HnswIndex::Remove(const std::string& doc_id) {
     max_level_ = best_layer;
   }
 
+  // Amortized O(1) online tombstone compaction: when >= 50% of slots are tombstones
+  // (and total slots >= 256), compact dense vector/graph arrays in O(N) so deleted
+  // vector memory is reclaimed back to RedisModule_Free / jemalloc.
+  if (alive_.size() >= 256 && free_slots_.size() * 2 >= alive_.size()) {
+    Compact();
+  }
+
   return true;
+}
+
+void HnswIndex::Compact() {
+  if (live_count_ == 0) {
+    Clear();
+    return;
+  }
+  if (free_slots_.empty()) return;
+
+  const size_t old_n = alive_.size();
+  std::vector<uint32_t> old_to_new(old_n, kInvalidNode);
+  uint32_t next_id = 0;
+  for (size_t i = 0; i < old_n; ++i) {
+    if (alive_[i]) old_to_new[i] = next_id++;
+  }
+  const size_t new_n = static_cast<size_t>(next_id);
+  if (new_n == 0) {
+    Clear();
+    return;
+  }
+
+  gemini_search::RmVector<float> new_vectors;
+  gemini_search::RmVector<uint8_t> new_sq8_vectors;
+  gemini_search::RmVector<Sq8Meta> new_sq8_meta;
+  gemini_search::RmVector<uint16_t> new_fp16_vectors;
+  gemini_search::RmVector<uint64_t> new_bq_vectors;
+
+  if (quantization_ == VectorQuantization::kNone) {
+    new_vectors.resize(new_n * dim_);
+  } else if (quantization_ == VectorQuantization::kSq8) {
+    new_sq8_vectors.resize(new_n * dim_);
+    new_sq8_meta.resize(new_n);
+  } else if (quantization_ == VectorQuantization::kBq) {
+    new_bq_vectors.resize(new_n * bq_words_);
+    if (rerank_ == VectorRerankType::kFp16) {
+      new_fp16_vectors.resize(new_n * dim_);
+    } else if (rerank_ == VectorRerankType::kSq8) {
+      new_sq8_vectors.resize(new_n * dim_);
+      new_sq8_meta.resize(new_n);
+    }
+  }
+
+  gemini_search::RmVector<std::string> new_doc_ids(new_n);
+  gemini_search::RmVector<uint8_t> new_alive(new_n, 1);
+  gemini_search::RmVector<int> new_max_layers(new_n, 0);
+  gemini_search::RmVector<gemini_search::RmVector<gemini_search::RmVector<uint32_t>>> new_neighbors(new_n);
+  gemini_search::RmUnorderedMap<std::string, uint32_t> new_id_to_node;
+  new_id_to_node.reserve(new_n);
+
+  for (size_t old_i = 0; old_i < old_n; ++old_i) {
+    uint32_t ni = old_to_new[old_i];
+    if (ni == kInvalidNode) continue;
+
+    if (quantization_ == VectorQuantization::kNone) {
+      std::memcpy(new_vectors.data() + static_cast<size_t>(ni) * dim_,
+                  vectors_.data() + old_i * dim_, dim_ * sizeof(float));
+    } else if (quantization_ == VectorQuantization::kSq8) {
+      std::memcpy(new_sq8_vectors.data() + static_cast<size_t>(ni) * dim_,
+                  sq8_vectors_.data() + old_i * dim_, dim_ * sizeof(uint8_t));
+      new_sq8_meta[ni] = sq8_meta_[old_i];
+    } else if (quantization_ == VectorQuantization::kBq) {
+      std::memcpy(new_bq_vectors.data() + static_cast<size_t>(ni) * bq_words_,
+                  bq_vectors_.data() + old_i * bq_words_, bq_words_ * sizeof(uint64_t));
+      if (rerank_ == VectorRerankType::kFp16) {
+        std::memcpy(new_fp16_vectors.data() + static_cast<size_t>(ni) * dim_,
+                    fp16_vectors_.data() + old_i * dim_, dim_ * sizeof(uint16_t));
+      } else if (rerank_ == VectorRerankType::kSq8) {
+        std::memcpy(new_sq8_vectors.data() + static_cast<size_t>(ni) * dim_,
+                    sq8_vectors_.data() + old_i * dim_, dim_ * sizeof(uint8_t));
+        new_sq8_meta[ni] = sq8_meta_[old_i];
+      }
+    }
+
+    new_doc_ids[ni] = std::move(doc_ids_[old_i]);
+    new_id_to_node.emplace(new_doc_ids[ni], ni);
+    new_max_layers[ni] = max_layers_[old_i];
+
+    auto& dst_layers = new_neighbors[ni];
+    dst_layers.resize(neighbors_[old_i].size());
+    for (size_t lc = 0; lc < neighbors_[old_i].size(); ++lc) {
+      const auto& src_nb = neighbors_[old_i][lc];
+      auto& dst_nb = dst_layers[lc];
+      dst_nb.reserve(src_nb.size());
+      for (uint32_t old_nb : src_nb) {
+        if (old_nb < old_n && old_to_new[old_nb] != kInvalidNode) {
+          dst_nb.push_back(old_to_new[old_nb]);
+        }
+      }
+    }
+  }
+
+  vectors_.swap(new_vectors);
+  sq8_vectors_.swap(new_sq8_vectors);
+  sq8_meta_.swap(new_sq8_meta);
+  fp16_vectors_.swap(new_fp16_vectors);
+  bq_vectors_.swap(new_bq_vectors);
+  doc_ids_.swap(new_doc_ids);
+  alive_.swap(new_alive);
+  max_layers_.swap(new_max_layers);
+  neighbors_.swap(new_neighbors);
+  id_to_node_.swap(new_id_to_node);
+  gemini_search::RmVector<uint32_t>().swap(free_slots_);
+  live_count_ = new_n;
+
+  if (entry_point_ < old_n && old_to_new[entry_point_] != kInvalidNode) {
+    entry_point_ = old_to_new[entry_point_];
+  } else {
+    uint32_t best_id = kInvalidNode;
+    int best_layer = -1;
+    for (uint32_t i = 0; i < new_n; ++i) {
+      if (max_layers_[i] > best_layer) {
+        best_layer = max_layers_[i];
+        best_id = i;
+      }
+    }
+    entry_point_ = best_id;
+    max_level_ = best_layer;
+  }
 }
 
 std::vector<KnnResult> HnswIndex::KnnQuery(const float* query, size_t k) const {
@@ -673,17 +797,17 @@ size_t HnswIndex::EfRuntime() const { return ef_runtime_; }
 void HnswIndex::SetEfRuntime(size_t ef) { ef_runtime_ = ef; }
 
 void HnswIndex::Clear() {
-  vectors_.clear();
-  sq8_vectors_.clear();
-  sq8_meta_.clear();
-  fp16_vectors_.clear();
-  bq_vectors_.clear();
-  doc_ids_.clear();
-  alive_.clear();
-  max_layers_.clear();
-  neighbors_.clear();
-  free_slots_.clear();
-  id_to_node_.clear();
+  gemini_search::RmVector<float>().swap(vectors_);
+  gemini_search::RmVector<uint8_t>().swap(sq8_vectors_);
+  gemini_search::RmVector<Sq8Meta>().swap(sq8_meta_);
+  gemini_search::RmVector<uint16_t>().swap(fp16_vectors_);
+  gemini_search::RmVector<uint64_t>().swap(bq_vectors_);
+  gemini_search::RmVector<std::string>().swap(doc_ids_);
+  gemini_search::RmVector<uint8_t>().swap(alive_);
+  gemini_search::RmVector<int>().swap(max_layers_);
+  gemini_search::RmVector<gemini_search::RmVector<gemini_search::RmVector<uint32_t>>>().swap(neighbors_);
+  gemini_search::RmVector<uint32_t>().swap(free_slots_);
+  gemini_search::RmUnorderedMap<std::string, uint32_t>().swap(id_to_node_);
   entry_point_ = kInvalidNode;
   max_level_ = -1;
   live_count_ = 0;
