@@ -832,6 +832,26 @@ int AsyncAggReplyCb(RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) {
     }
     return RedisModule_ReplyWithError(c, r.error.c_str());
   }
+  if (IsResp3Client(c)) {
+    RedisModule_ReplyWithMap(c, 3);
+    RedisModule_ReplyWithSimpleString(c, "total_results");
+    RedisModule_ReplyWithLongLong(c, static_cast<long long>(r.rows.size()));
+    RedisModule_ReplyWithSimpleString(c, "results");
+    RedisModule_ReplyWithArray(c, static_cast<long>(r.rows.size()));
+    for (const auto& row : r.rows) {
+      auto keys = OrderAggRowKeys(row, r.preferred_order);
+      RedisModule_ReplyWithMap(c, 1);
+      RedisModule_ReplyWithSimpleString(c, "extra_attributes");
+      RedisModule_ReplyWithMap(c, static_cast<long>(keys.size()));
+      for (const auto& k : keys) {
+        RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
+        ReplyAggFieldValue(c, row.at(k));
+      }
+    }
+    RedisModule_ReplyWithSimpleString(c, "warning");
+    RedisModule_ReplyWithArray(c, 0);
+    return REDISMODULE_OK;
+  }
   RedisModule_ReplyWithArray(c, 1 + static_cast<long>(r.rows.size()));
   RedisModule_ReplyWithLongLong(c, static_cast<long long>(r.rows.size()));
   for (const auto& row : r.rows) {

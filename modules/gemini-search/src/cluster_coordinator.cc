@@ -730,8 +730,18 @@ int ClusterSearchReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
   }
 
   if (sctx.count_only) {
-    RedisModule_ReplyWithArray(ctx, 1);
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.global_total));
+    if (IsResp3Client(ctx)) {
+      RedisModule_ReplyWithMap(ctx, 3);
+      RedisModule_ReplyWithSimpleString(ctx, "total_results");
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.global_total));
+      RedisModule_ReplyWithSimpleString(ctx, "results");
+      RedisModule_ReplyWithArray(ctx, 0);
+      RedisModule_ReplyWithSimpleString(ctx, "warning");
+      RedisModule_ReplyWithArray(ctx, 0);
+    } else {
+      RedisModule_ReplyWithArray(ctx, 1);
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.global_total));
+    }
     return REDISMODULE_OK;
   }
 
@@ -741,11 +751,52 @@ int ClusterSearchReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
       std::max<uint64_t>(sctx.global_total, sctx.final_rows.size()));
 
   if (plan.is_knn) {
+    const std::string& score_field =
+        sctx.score_alias.empty() ? plan.knn_score_alias : sctx.score_alias;
+    if (IsResp3Client(ctx)) {
+      RedisModule_ReplyWithMap(ctx, 3);
+      RedisModule_ReplyWithSimpleString(ctx, "total_results");
+      RedisModule_ReplyWithLongLong(ctx, total_hits);
+      RedisModule_ReplyWithSimpleString(ctx, "results");
+      RedisModule_ReplyWithArray(ctx, returned);
+      for (const auto& row : sctx.final_rows) {
+        long doc_pairs = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
+        RedisModule_ReplyWithMap(ctx, doc_pairs);
+        RedisModule_ReplyWithSimpleString(ctx, "id");
+        RedisModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
+        if (plan.withpayloads) {
+          RedisModule_ReplyWithSimpleString(ctx, "payload");
+          if (row.has_payload) {
+            RedisModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+          } else {
+            RedisModule_ReplyWithNull(ctx);
+          }
+        }
+        if (!plan.nocontent) {
+          RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+          std::string score_str = std::to_string(static_cast<float>(row.score));
+          long fpairs = static_cast<long>(row.fields.size()) + 1 + (plan.explainscore ? 1 : 0);
+          RedisModule_ReplyWithMap(ctx, fpairs);
+          RedisModule_ReplyWithStringBuffer(ctx, score_field.data(), score_field.size());
+          RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+          if (plan.explainscore) {
+            std::string expl = plan.scorer_name + "(score=" + score_str + ")";
+            RedisModule_ReplyWithCString(ctx, "__score_explanation");
+            RedisModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
+          }
+          for (const auto& [k, v] : row.fields) {
+            RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+            RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+          }
+        }
+      }
+      RedisModule_ReplyWithSimpleString(ctx, "warning");
+      RedisModule_ReplyWithArray(ctx, 0);
+      return REDISMODULE_OK;
+    }
     long mult = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
     RedisModule_ReplyWithArray(ctx, 1 + returned * mult);
     RedisModule_ReplyWithLongLong(ctx, total_hits);
-    const std::string& score_field =
-        sctx.score_alias.empty() ? plan.knn_score_alias : sctx.score_alias;
     for (const auto& row : sctx.final_rows) {
       RedisModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
       if (plan.withpayloads) {
@@ -776,6 +827,59 @@ int ClusterSearchReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
   }
 
   bool emit_sortkey = !plan.withscores && plan.withsortkeys && plan.has_sortby;
+  if (IsResp3Client(ctx)) {
+    RedisModule_ReplyWithMap(ctx, 3);
+    RedisModule_ReplyWithSimpleString(ctx, "total_results");
+    RedisModule_ReplyWithLongLong(ctx, total_hits);
+    RedisModule_ReplyWithSimpleString(ctx, "results");
+    RedisModule_ReplyWithArray(ctx, returned);
+    for (const auto& row : sctx.final_rows) {
+      long doc_pairs = 1 + (plan.withscores ? 1 : 0) + (emit_sortkey ? 1 : 0) +
+                       (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
+      RedisModule_ReplyWithMap(ctx, doc_pairs);
+      RedisModule_ReplyWithSimpleString(ctx, "id");
+      RedisModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
+      if (plan.withscores) {
+        RedisModule_ReplyWithSimpleString(ctx, "score");
+        RedisModule_ReplyWithDouble(ctx, row.score);
+      }
+      if (emit_sortkey) {
+        RedisModule_ReplyWithSimpleString(ctx, "sortkey");
+        RedisModule_ReplyWithStringBuffer(ctx, row.sort_str.data(), row.sort_str.size());
+      }
+      if (plan.withpayloads) {
+        RedisModule_ReplyWithSimpleString(ctx, "payload");
+        if (row.has_payload) {
+          RedisModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+        } else {
+          RedisModule_ReplyWithNull(ctx);
+        }
+      }
+      if (!plan.nocontent) {
+        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        bool emit_yield = (!plan.withscores && !sctx.score_alias.empty() && row.has_yield_dist);
+        long extra_pairs = emit_yield ? (plan.explainscore ? 2 : 1) : 0;
+        RedisModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()) + extra_pairs);
+        if (emit_yield) {
+          std::string dstr = std::to_string(static_cast<float>(row.score));
+          RedisModule_ReplyWithStringBuffer(ctx, sctx.score_alias.data(), sctx.score_alias.size());
+          RedisModule_ReplyWithStringBuffer(ctx, dstr.data(), dstr.size());
+          if (plan.explainscore) {
+            std::string expl = plan.scorer_name + "(score=" + dstr + ")";
+            RedisModule_ReplyWithCString(ctx, "__score_explanation");
+            RedisModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
+          }
+        }
+        for (const auto& [k, v] : row.fields) {
+          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+        }
+      }
+    }
+    RedisModule_ReplyWithSimpleString(ctx, "warning");
+    RedisModule_ReplyWithArray(ctx, 0);
+    return REDISMODULE_OK;
+  }
   long mult = 1 + (plan.withscores ? 1 : 0) + (emit_sortkey ? 1 : 0) +
               (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
   RedisModule_ReplyWithArray(ctx, 1 + returned * mult);
@@ -1468,6 +1572,57 @@ int ClusterHybridReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
   long returned = static_cast<long>(hctx.final_rows.size());
   long long total_hits = static_cast<long long>(
       std::max<uint64_t>(hctx.total_fused, hctx.final_rows.size()));
+  if (IsResp3Client(ctx)) {
+    RedisModule_ReplyWithMap(ctx, 3);
+    RedisModule_ReplyWithSimpleString(ctx, "total_results");
+    RedisModule_ReplyWithLongLong(ctx, total_hits);
+    RedisModule_ReplyWithSimpleString(ctx, "results");
+    RedisModule_ReplyWithArray(ctx, returned);
+    for (const auto& row : hctx.final_rows) {
+      const auto& h = row.hit;
+      long doc_pairs = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
+      RedisModule_ReplyWithMap(ctx, doc_pairs);
+      RedisModule_ReplyWithSimpleString(ctx, "id");
+      RedisModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
+      if (plan.withpayloads) {
+        RedisModule_ReplyWithSimpleString(ctx, "payload");
+        if (row.has_payload) {
+          RedisModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+        } else {
+          RedisModule_ReplyWithNull(ctx);
+        }
+      }
+      if (!plan.nocontent) {
+        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        long extra_pairs = plan.withscores ? (plan.explainscore ? 2 : 1) : 0;
+        RedisModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()) + extra_pairs);
+        if (plan.withscores) {
+          std::string score_str = std::to_string(h.score);
+          RedisModule_ReplyWithCString(ctx, "__hybrid_score");
+          RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+          if (plan.explainscore) {
+            std::string expl =
+                (plan.hcfg.method == FusionMethod::kRrf)
+                    ? ("RRF(k=" + std::to_string(plan.hcfg.rrf_k) +
+                       ",text_rank=" + std::to_string(h.text_rank) +
+                       ",vec_rank=" + std::to_string(h.vector_rank) + ")")
+                    : ("LINEAR(alpha=" + std::to_string(plan.hcfg.alpha) +
+                       ",text_score=" + std::to_string(h.text_score) +
+                       ",vec_dist=" + std::to_string(h.vector_distance) + ")");
+            RedisModule_ReplyWithCString(ctx, "__score_explanation");
+            RedisModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
+          }
+        }
+        for (const auto& [k, v] : row.fields) {
+          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+        }
+      }
+    }
+    RedisModule_ReplyWithSimpleString(ctx, "warning");
+    RedisModule_ReplyWithArray(ctx, 0);
+    return REDISMODULE_OK;
+  }
   long mult = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
   RedisModule_ReplyWithArray(ctx, 1 + returned * mult);
   RedisModule_ReplyWithLongLong(ctx, total_hits);
@@ -2316,13 +2471,32 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
       RedisModule_ReplyWithStringBuffer(ctx, val.data(), val.size());
     };
     RedisModule_ReplyWithArray(ctx, 2);
-    RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
-    for (const auto& row : bresp.rows) {
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
-      for (const auto& [k, v] : row) {
-        RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-        ReplyAggVal(v);
+    if (IsResp3Client(ctx)) {
+      RedisModule_ReplyWithMap(ctx, 3);
+      RedisModule_ReplyWithSimpleString(ctx, "total_results");
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
+      RedisModule_ReplyWithSimpleString(ctx, "results");
+      RedisModule_ReplyWithArray(ctx, static_cast<long>(bresp.rows.size()));
+      for (const auto& row : bresp.rows) {
+        RedisModule_ReplyWithMap(ctx, 1);
+        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        RedisModule_ReplyWithMap(ctx, static_cast<long>(row.size()));
+        for (const auto& [k, v] : row) {
+          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ReplyAggVal(v);
+        }
+      }
+      RedisModule_ReplyWithSimpleString(ctx, "warning");
+      RedisModule_ReplyWithArray(ctx, 0);
+    } else {
+      RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
+      for (const auto& row : bresp.rows) {
+        RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
+        for (const auto& [k, v] : row) {
+          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ReplyAggVal(v);
+        }
       }
     }
     RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.next_cursor_id));
@@ -2354,6 +2528,29 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
     }
     RedisModule_ReplyWithStringBuffer(ctx, val.data(), val.size());
   };
+  if (IsResp3Client(ctx)) {
+    RedisModule_ReplyWithMap(ctx, 3);
+    RedisModule_ReplyWithSimpleString(ctx, "total_results");
+    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(actx.final_rows.size()));
+    RedisModule_ReplyWithSimpleString(ctx, "results");
+    RedisModule_ReplyWithArray(ctx, static_cast<long>(actx.final_rows.size()));
+    for (const auto& row : actx.final_rows) {
+      std::vector<std::string> keys;
+      keys.reserve(row.size());
+      for (const auto& [k, v] : row) keys.push_back(k);
+      std::sort(keys.begin(), keys.end());
+      RedisModule_ReplyWithMap(ctx, 1);
+      RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+      RedisModule_ReplyWithMap(ctx, static_cast<long>(keys.size()));
+      for (const auto& k : keys) {
+        RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+        ReplyAggVal(row.at(k));
+      }
+    }
+    RedisModule_ReplyWithSimpleString(ctx, "warning");
+    RedisModule_ReplyWithArray(ctx, 0);
+    return REDISMODULE_OK;
+  }
   RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(actx.final_rows.size()));
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(actx.final_rows.size()));
   for (const auto& row : actx.final_rows) {
