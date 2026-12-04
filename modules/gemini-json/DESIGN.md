@@ -42,7 +42,7 @@
   - **短字符串内联（SSO）**：`<= 13` 字节的字符串直接内联在 16B 节点中，零额外堆分配；堆字符串（`HeapStrData`）与数组（`ArrayHeader`）采用 8B 头 + 数据单次连续分配，空容器零额外分配。
   - **紧凑数值数组（Typed Numeric Array）**：纯整数数组（`kFlagIntArray`）与纯浮点/数值数组（`kFlagDoubleArray`）直接以连续 `int64_t[]` / `double[]`（8 字节/元素）存储，零子节点堆分配；支持无损 `int -> double` 自动提升（`|v| <= 2^53`）、遇到超精度整数或非数值元素时透明按需退化（`EnsureBoxedArray`），并在 Parser、Serializer、Clone、Destroy、Defrag、Digest、RDB 二进制持久化（`kTagIntArray`/`kTagDoubleArray`/`kTagUnsigned`）、`JSON.ARR*`/`JSON.RESP` 全路径走零装箱快路径。
 - **`ObjectData`（24B 头 + 内联 `ObjEntry[]`）与有序哈希对象**：
-  - `ObjectData` 与 `ObjEntry[]`（32B/槽，含 `<= 15B` 短键内联 SKO）合并为**单次连续分配**，彻底省去每对象独立分配 `ObjectData` 的开销；解析结束时自动调用 `ObjectShrinkToFit()` / `ArrayShrinkToFit()` 消除 2× 几何扩容残留空槽。
+  - `ObjectData` 与 `ObjEntry[]`（24B/槽，含 `<= 11B` 短键内联 SKO）合并为**单次连续分配**，彻底省去每对象独立分配 `ObjectData` 的开销；解析结束时自动调用 `ObjectShrinkToFit()` / `ArrayShrinkToFit()` 消除 2× 几何扩容残留空槽。
   - 对象在字段数 `> 16`（`kObjHashThreshold = 16`）时按 `0.75` 最大负载因子建立 2 的幂开放寻址哈希索引 `hash_idx`，小对象零哈希表开销，大对象保持按插入顺序遍历与均摊 $O(1)$ 查找/更新/删除（墓碑标记 + 阈值压缩）。
 
 ### 2.3 SWAR / SIMD Parser & Serializer
@@ -83,7 +83,7 @@
 
 | 指标 | 实测结果 |
 |---|---:|
-| `sizeof(JsonValue)` / `sizeof(ObjEntry)` | `16 B` / `32 B`（`<=13B` SSO / `<=15B` SKO，单次分配 `ObjectData+ObjEntry[]`） |
+| `sizeof(JsonValue)` / `sizeof(ObjEntry)` | `16 B` / `24 B`（`<=13B` SSO / `<=11B` SKO，单次分配 `ObjectData+ObjEntry[]`） |
 | 100k 整数数组 DOM 内存（Typed Array） | **`800 KB`**（`8.0 B/elem`，含 `ShrinkToFit`，较装箱省 **75%+**） |
 | Parse small (`~110 B`) / large (`~1 MB`) | `347.5 MB/s` / `316.3 MB/s` |
 | Parse / Serialize 256 KB clean string (SIMD) | `20.3 GB/s` / `25.5 GB/s` |

@@ -4,7 +4,7 @@ RedisJSON-compatible JSON data type (`redis_json.so`) for **Redis 7** with RFC 9
 
 ## Highlights
 
-- **Compact DOM**: 16-byte `JsonValue` (matching jemalloc's 16B size class) with inline SSO strings (≤13 bytes), exact `int64_t`/`uint64_t` integers, single-allocation `ObjectData + ObjEntry[]` (32B SKO entries) with post-parse shrink-to-fit, and contiguous typed numeric arrays (`int64_t[]` / `double[]`, 8 B/element) with transparent lazy boxing.
+- **Compact DOM**: 16-byte `JsonValue` (matching jemalloc's 16B size class) with inline SSO strings (≤13 bytes), exact `int64_t`/`uint64_t` integers, single-allocation `ObjectData + ObjEntry[]` (24B SKO entries, ≤11B inline keys) with post-parse shrink-to-fit, and contiguous typed numeric arrays (`int64_t[]` / `double[]`, 8 B/element) with transparent lazy boxing.
 - **SIMD Parser & Serializer**: ARM NEON, x86-64 SSE2, and SWAR fast paths with sampling pre-allocation and float `.0` type fidelity across `JSON.GET`, `COMPAT` RDB, and AOF rewrite.
 - **RFC 9535 JSONPath**: Supports both modern `$`-rooted paths and legacy `.`-rooted paths, filter expressions, and functions (`length`, `count`, `match`, `search`) with LRU path cache and precompiled regexes.
 - **Dual-Mode RDB & Integration**: Native binary RDB and RedisJSON `COMPAT` text mode, Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).

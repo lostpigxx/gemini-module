@@ -2,6 +2,20 @@
 
 All notable changes to `gemini-module` are documented in this file.
 
+## [Unreleased]
+
+### gemini-search (`redis_search.so`)
+- **Phase 78 — Candidate-Driven `AND` Filtering, Zero-Copy Streaming `GROUPBY` & Adaptive Async Offload**:
+  - Added `TextIndex::MarkCandidatesMatchingTerm` and flattened `kAnd` evaluation in `QueryEvaluator` to filter candidates in-place after selective `TAG`/`NUMERIC`/`GEO`/`VECTOR` conjuncts (`BM25 + TAG` QPS **605 → 2,793 (+4.61×)**, P99 **2.30ms → 0.44ms**).
+  - Added zero-copy streaming `TryStreamingGroupBy` fast path (sync & async `FT.AGGREGATE`) reading `SortableColumn`/`Document::fields` directly without $N \times$ `FieldsCopy()`, plus projected field reads in Cluster Map-Reduce (`FT.AGGREGATE` 1-node 6-worker QPS **583 → 4,941 (+8.48×)**).
+  - Enabled adaptive default `ASYNC_MIN_DOCS=5000` while keeping single-term slice queries synchronous on the main thread (1-node 6-worker HNSW KNN **12.2k → 17.3k QPS**, Filtered KNN **3.5k → 11.5k QPS**).
+
+### gemini-json (`redis_json.so`)
+- **Compact 24-Byte `ObjEntry`**: Shrunk `JsonValue::ObjEntry` from 32B to 24B (`<=11B` inline SKO keys, 24-bit heap key lengths), cutting 10k nested-doc memory footprint by **14.6%** (`11.44 MB → 9.77 MB`).
+
+### Benchmarks & Documentation
+- Added reproducible Docker head-to-head benchmark suite (`ci/head_to_head_bench.py`) and zero-dependency SVG chart generator (`ci/gen_bench_charts.py`) comparing `gemini-module` vs `Valkey Bundle 9.0.5` and `RedisBloom 2.6.25`, with charts embedded in `README.md` and full report in `doc/benchmarks/head_to_head_report.md`.
+
 ## [v1.3.0] - 2026-12-04
 
 Production-readiness hardening release resolving all P0/P1/P2/P3 findings from the industrial production readiness audit (`doc/PRODUCTION_READINESS_AUDIT.md`), adding full native RESP3 Map support, online HNSW tombstone compaction, runtime x86_64 AVX2/FMA CPUID dispatch, and expanded chaos/regression CI coverage.
