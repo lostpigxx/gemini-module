@@ -29,21 +29,28 @@ from redis.cluster import RedisCluster
 
 
 def free_ports(n: int):
-    ports = []
-    socks = []
-    for _ in range(n):
-        while True:
-            s = socket.socket()
-            s.bind(("127.0.0.1", 0))
-            p = s.getsockname()[1]
-            if 15000 <= p <= 35000 and p not in ports:
-                ports.append(p)
-                socks.append(s)
-                break
-            s.close()
-    for s in socks:
-        s.close()
-    return ports
+    import random
+    chosen = []
+    base = random.randint(18000, 32000)
+    for offset in range(1000):
+        p = base + offset
+        if p in chosen:
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, \
+                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2, \
+                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s3:
+                for s in (s1, s2, s3):
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s1.bind(("127.0.0.1", p))
+                s2.bind(("127.0.0.1", p + 10000))
+                s3.bind(("127.0.0.1", p + 20000))
+                chosen.append(p)
+                if len(chosen) == n:
+                    return chosen
+        except OSError:
+            continue
+    raise RuntimeError("Could not allocate free cluster port triples")
 
 
 def main() -> int:

@@ -2,13 +2,37 @@
 
 All notable changes to `gemini-module` are documented in this file.
 
-## [Unreleased]
+## [v1.3.0] - 2026-12-04
+
+Production-readiness hardening release resolving all P0/P1/P2/P3 findings from the industrial production readiness audit (`doc/PRODUCTION_READINESS_AUDIT.md`), adding full native RESP3 Map support, online HNSW tombstone compaction, runtime x86_64 AVX2/FMA CPUID dispatch, and expanded chaos/regression CI coverage.
 
 ### gemini-search (`redis_search.so`)
+- **Production Readiness Hardening (P0/P1/P2/P3 Closure)**:
+  - **Fork Deadlock Elimination**: Fixed `SearchAtForkPrepare`/`Parent` lock ordering to eliminate deterministic AB-BA deadlock between `fork()` (`BGSAVE`/`BGREWRITEAOF`/`PSYNC`) and async query / Cluster RPC worker threads.
+  - **AOF Preamble Protection**: Enforced `aof-use-rdb-preamble=yes` on `OnLoad` and `CONFIG SET` so `BGREWRITEAOF` always preserves `aux_save2` index/alias/dict/synonym/suggest metadata.
+  - **Full `RedisModule_Alloc` Memory Accounting**: Routed `DocumentStore` (plus vector deduplication), `SuggestDict` (plus empty `TrieNode` pruning in `SuggestDict::Del`), `TermDict`, `SynonymMap`, `GeoIndex`, `GeoShapeIndex`, and `AggCursor` through `RedisModule_Alloc`; added `deny-oom` on `FT.SYNUPDATE`/`FT.ALIAS*` and OOM guard on `WITHCURSOR`.
+  - **Security, Isolation & Lifecycle**: Marked `FT.CONFIG`/`FT._DEBUG` as `admin`, blocked `FT.CONFIG SET` on read-only replicas, validated all config parameters, rejected `FT.CREATE` on `db != 0`, subscribed to `RedisModuleEvent_SwapDB` and standalone `RedisModuleEvent_Shutdown`, and added `±30s` timestamp + SplitMix64 nonce replay protection to Cluster RPC HMAC auth while removing silent `0.0.0.0` bind fallback.
+  - **Query Timeout, Memory Sampling & Configurability**: Propagated thread-local query deadline into `TextIndex` fuzzy/infix expansion, `FLAT`/`HNSW` vector search, and `SORTBY` loops; sampled `DocumentStore::MemoryUsage()` in `SearchMemUsage2`/`FT.INFO`; made `SearchExecutor` thread count adaptive/configurable via `GEMINI_SEARCH_THREADS`; registered `INFO modules` stats callback (`RedisModule_RegisterInfoFunc`).
+  - **High-Cardinality Leak Fix**: Cleaned up `stem_map_` and `phonetic_map_` in `TextIndex::Remove()` via `term_stems_` reverse mapping.
+- **Native RESP3 Map Support**: Added native RESP3 Map responses (`RedisModule_ReplyWithMap`) across `FT.INFO`, `FT.SEARCH` (sync, async, and Cluster), `FT.HYBRID`, and `FT.AGGREGATE`, verified against strict `redis-py` 7/8 `protocol=3` assertions.
+- **Online HNSW Tombstone Compaction**: Added online tombstone compaction in `HnswIndex` to reclaim deleted slots without rebuilding from scratch.
+- **Runtime CPUID AVX2/FMA Dispatch**: Replaced compile-time `-mavx2 -mfma` flags on `x86_64` with runtime CPUID dispatch for portable SIMD acceleration without `SIGILL` on older CPUs.
 - **Phase 76 — Exact Quoted Phrase, Suffix Stem Expansion, `DEFAULT_SCORER`, `FT.AGGREGATE`/`FT._LIST` Order & `FT.INFO` Keys**:
-  - Aligned quoted phrases (`"alpha beta"`) to exact adjacent matching (`slop=0, inorder=true`, ignoring outer `SLOP`, matching RediSearch); added `FT.CONFIG GET/SET DEFAULT_SCORER`, stem-derived expansion in `TextIndex::ExpandSuffixTerms`/`SuffixLookup` (`*ick` -> `quick`, `quickly`), `FT.AGGREGATE` group-key-first output ordering, creation-ordered `FT._LIST`, and extended `FT.INFO` compatibility keys (`max_doc_id`, `num_records`, `sortable_values_size_mb`, `key_table_size_mb`, `hash_indexing_failures`, `cleaning`).
+  - Aligned quoted phrases (`"alpha beta"`) to exact adjacent matching (`slop=0, inorder=true`, ignoring outer `SLOP`, matching RediSearch); added `FT.CONFIG GET/SET DEFAULT_SCORER`, `SORTABLE` support in `FT.ALTER`, stem-derived expansion in `TextIndex::ExpandSuffixTerms`/`SuffixLookup` (`*ick` -> `quick`, `quickly`), `FT.AGGREGATE` group-key-first output ordering, creation-ordered `FT._LIST`, and extended `FT.INFO` compatibility keys (`max_doc_id`, `num_records`, `sortable_values_size_mb`, `key_table_size_mb`, `hash_indexing_failures`, `cleaning`).
 - **Phase 77 — `TextIndex` Compact 12-Byte `Posting` & `term_id`-Indexed Postings/Stats**:
   - Compacted `TextIndex::Posting` from 24 bytes to 12 bytes (trivially copyable, inline single position, pooled `extra_positions_` with `free_pos_slots_` reuse for multi-occurrence postings, zero position overhead under `NOOFFSETS`) and replaced string-keyed `postings_`/`term_stats_` hash maps with `uint32_t tid`-indexed `RmVector`s. Cuts 20k-doc × 40-word index `used_memory` delta by **37.1%** (`+42.03 MB` → `+26.43 MB`), RSS by **30.0%** (`102.63 MB` → `71.88 MB`), and indexing time by ~10%.
+
+### gemini-bloom (`redis_bloom.so`)
+- **Top-K `PSYNC`/Migration Determinism**: Persisted `TopkSketch::rngState_` in RDB (`encver 2`, backward-compatible with `v1`) and `TOPK.LOADCHUNK`, eliminating master-replica divergence after `PSYNC`/`MIGRATE`/`RESTORE`.
+- **T-Digest Tail Accuracy**: Upgraded T-Digest with `delta = 2 * compression`, singleton min/max endpoints, and Dunning-Ertl `k2`/`k3` tail weight bound (cutting Pareto `p9999` relative error from `96.7%` to `0.08%`).
+- **RESP3 Map, OOM Guard & Observability**: Returned native RESP3 Maps from `BF.INFO`/`CF.INFO`/`CMS.INFO`/`TOPK.INFO`/`TDIGEST.INFO`, added pre-allocation `maxmemory` guard (`bloom_mem_guard.h`) on oversized `RESERVE`/`INIT` commands, and exposed `INFO modules` metrics.
+
+### gemini-json (`redis_json.so`)
+- **Observability & Cluster KeySpecs**: Exposed `INFO modules` metrics (`compat_mode`, `rdb_format`) and fixed `JSON.DEBUG` KeySpecs `(2, 2, 1)` so `JSON.DEBUG MEMORY` enforces Redis Cluster slot routing while `JSON.DEBUG HELP` remains keyless.
+
+### Build, CI & Tooling
+- **Default Release Build**: Defaulted `CMAKE_BUILD_TYPE=Release` in root `CMakeLists.txt` and `Dockerfile.redis7`.
+- **Expanded Verification & Chaos Testing**: Added `ci/search_p0_regression_test.py` (fork deadlock, AOF preamble, OOM, `FT.CONFIG`, `SWAPDB`, Top-K `PSYNC`), `ci/linux_combined_chaos_test.py` (6-node 3M+3R Cluster concurrent `BGSAVE` + live `MIGRATE` + `SIGKILL` failover + RESP3), strict RESP3 assertions in `ci/sdk_compat_test.py`, and expanded Tcl coverage across all three modules; wired `json_cluster_test.py`, `linux_combined_chaos_test.py`, and TSan unit tests into CI and added GitHub Actions workflow.
 
 ## [v1.2.0] - 2026-12-02
 

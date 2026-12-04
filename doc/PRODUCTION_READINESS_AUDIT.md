@@ -184,3 +184,39 @@
 10. **升级 T-Digest 为标准 arcsin ($k_1$) 尺度函数（P2-2）**，恢复 `p999`/`p9999` 精度。
 11. **Cluster RPC 安全与扩展性加固（P2-3, P2-6）**：增加时间戳 + 防重放窗口（或 mTLS）、禁用 `0.0.0.0` 静默回退、开放 `SearchExecutor` 线程数配置、`x86_64` AVX2 改为运行时 CPUID 分发。
 12. **生产可观测性与长稳（P2-5, P3）**：注册 `RedisModule_RegisterInfoFunc` 与标准配置 API；`SearchMemUsage2` 改为 $O(1)$ 增量统计；HNSW 增加按墓碑比例触发的增量压缩；为 `JSON.DEBUG` 补齐 KeySpecs；在 Docker Linux (`jemalloc`) 环境下补跑长稳 Soak 与叠加故障演练。
+
+---
+
+## 8. 整改闭环与 `v1.3.0` 复测结论（2026-12-04）
+
+> 复测基线：`v1.3.0`（合入 commits `05dc68e`..`7e51592` 及后续 CI 收口）。
+
+### 8.1 缺陷整改状态矩阵
+
+| 编号 | 问题摘要 | 状态 | 关键提交与验证 |
+|---|---|---|---|
+| **P0-1** | `gemini-search` `fork()` AB-BA 主线程死锁 | **已闭环** | `c4c701d` 修复 `SearchAtForkPrepare/Parent` 锁序；`ci/search_p0_regression_test.py` 与 `ci/linux_combined_chaos_test.py` 并发 `ASYNC_MIN_DOCS=1` + `BGSAVE` 回归验证通过 |
+| **P0-2** | `aof-use-rdb-preamble no` `BGREWRITEAOF` 丢元数据 | **已闭环** | `c4c701d` 在 `OnLoad` 与 `CONFIG SET` 强制保证 `aof-use-rdb-preamble=yes`，并纳入 `ci/search_p0_regression_test.py` |
+| **P0-3** | `gemini-search` 内存绕过 `RedisModule_Alloc` 与 `maxmemory` 失盲 | **已闭环** | `c4c701d`、`0464179`、`b817311` 将 `DocumentStore`（含向量去重）、`SuggestDict`（含 `Del` 空节点裁剪）、`TermDict`、`SynonymMap`、`GeoIndex`、`GeoShapeIndex`、`AggCursor` 全面纳入 `RedisModule_Alloc`，补齐 `deny-oom` 与 `WITHCURSOR` OOM 校验 |
+| **P1-1** | `gemini-bloom` Top-K `PSYNC`/`MIGRATE` 主从分叉 | **已闭环** | `05dc68e` 在 RDB `encver 2` 与 `TOPK.LOADCHUNK` 持久化 `rngState_`（兼容 `v1`），新增 `topk_rdb_test` 与 `PSYNC` 回归 |
+| **P1-2** | `FT.CONFIG` 权限越权与缺少参数校验 | **已闭环** | `c4c701d` 将 `FT.CONFIG`/`FT._DEBUG` 标记为 `admin`、拦截只读从库 `SET` 并校验全部数值参数 |
+| **P1-3** | 三大模块缺失原生 RESP3 Map | **已闭环** | `05dc68e`、`c4c701d`、`273a76c`、`95604cf`、`7e51592` 全线返回原生 `RedisModule_ReplyWithMap`，移除 `ci/sdk_compat_test.py` 的 `list` 兜底并兼容 `redis-py 7/8` |
+| **P1-4** | `TextIndex::Remove` `stem_map_`/`phonetic_map_` 泄漏 | **已闭环** | `c4c701d` 引入 `term_stems_` 反向映射及时回收，新增 GTest 回归 |
+| **P1-5** | 非 DB 0 `FT.CREATE` 与 `SWAPDB` 幽灵结果 | **已闭环** | `c4c701d`、`7e51592` 拒绝非 DB 0 建索引并订阅 `RedisModuleEvent_SwapDB`，补充 Tcl/回归用例 |
+| **P1-6** | `TIMEOUT` 无法打断底层检索/排序/展开循环 | **已闭环** | `c4c701d` 将线程局部截止时间透传至模糊/中缀展开、`FLAT`/`HNSW` 检索与 `SORTBY` 循环 |
+| **P1-7** | 单机模式未订阅 `Shutdown` 事件 | **已闭环** | `c4c701d` 在单机模式下订阅 `RedisModuleEvent_Shutdown` 优雅停止线程池 |
+| **P2-1** | 默认构建为 `-O0` | **已闭环** | `95604cf` 将根 `CMakeLists.txt` 与 `Dockerfile.redis7` 默认构建切换为 `Release` |
+| **P2-2** | T-Digest 重尾 `p9999` 误差 96.7% | **已闭环** | `05dc68e` 升级为 `delta=2*compression` + 端点单点 + Dunning-Ertl `k2/k3` 尾权界，Pareto `p9999` 误差降至 **0.08%** |
+| **P2-3** | Cluster RPC 重放风险与 `0.0.0.0` 回退 | **大部分闭环** | `c4c701d` 补齐 `±30s` 时间戳 + SplitMix64 nonce 防重放窗口并移除 `0.0.0.0` 静默回退；**RPC TLS** 留作后续跨机房安全增强项 |
+| **P2-4** | `gemini-bloom` 单命令内存击穿 `maxmemory` | **已闭环** | `05dc68e` 新增 `bloom_mem_guard.h` 预分配 `maxmemory` 防护 |
+| **P2-5** | `SearchMemUsage2` 阻塞与 HNSW 墓碑不在线压缩 | **已闭环** | `c4c701d` 改为采样估算，`7254f4b` 实现 HNSW 在线墓碑压缩并补充单测 |
+| **P2-6** | 硬编码 2 线程与 `x86_64` 无条件 AVX2 | **已闭环** | `c4c701d` 开放 `GEMINI_SEARCH_THREADS` 自适应配置，`b817311` 改为运行时 CPUID AVX2/FMA 分发 |
+| **P3** | `INFO modules`、`JSON.DEBUG` KeySpecs、CI 盲区 | **大部分闭环** | `05dc68e`、`387b886`、`c4c701d`、`cb71e4c` 补齐三模块 `INFO modules`、`JSON.DEBUG` KeySpecs、P0 回归与 Linux 6 节点叠加混沌测试；标准 `CONFIG GET/SET` + `CONFIG REWRITE`（`RedisModule_Register*Config`）留作后续运维增强项 |
+
+### 8.2 `v1.3.0` 更新后分模块就绪度评级
+
+| 模块 | 更新后评级 | 说明 |
+|---|---|---|
+| **`gemini-json`** (`redis_json.so`) | **可上核心生产** | Release 构建、`INFO modules`、`JSON.DEBUG` Cluster KeySpecs 与 `json_cluster_test` 已全线闭环 |
+| **`gemini-bloom`** (`redis_bloom.so`) | **可上核心生产（全 5 子模块）** | Top-K `PSYNC` 一致性、T-Digest 重尾精度（0.08%）、RESP3 Map、`maxmemory` 预分配防护与 `INFO modules` 已全部闭环 |
+| **`gemini-search`** (`redis_search.so`) | **可上核心生产（内网信任网络）** | 全部 P0/P1 已清零并通过 Linux 6 节点叠加混沌测试（`BGSAVE` + `MIGRATE` + `SIGKILL` + RESP3 + `ASYNC_MIN_DOCS=1`）；若跨不可信网络部署 Cluster RPC，建议配合网络层加密或待后续补齐 RPC TLS |

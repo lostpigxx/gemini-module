@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-redis7:
+    name: Linux (Ubuntu 22.04, Redis 7.2.11)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake g++ libgtest-dev python3 python3-pip tcl
+          python3 -m pip install --no-cache-dir redis
+          cd /usr/src/gtest && sudo cmake . && sudo make -j$(nproc)
+          sudo cp lib/*.a /usr/lib/ 2>/dev/null || sudo cp *.a /usr/lib/ 2>/dev/null || true
+
+      - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: /opt/gemini-ci-deps
+          key: redis7-deps-${{ runner.os }}-${{ hashFiles('deps/redis-7.2.11.tar.gz', 'deps/redisbloom-2.6.25.tar.gz') }}
+
+      - name: Build vendored Redis 7.2.11 & RedisBloom 2.6.25
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p /opt/gemini-ci-deps/bin /opt/gemini-ci-deps/lib
+          tmpdir=$(mktemp -d)
+          tar xzf deps/redis-7.2.11.tar.gz -C "$tmpdir"
+          make -C "$tmpdir/redis-7.2.11" -j$(nproc)
+          sudo make -C "$tmpdir/redis-7.2.11" PREFIX=/opt/gemini-ci-deps install
+          tar xzf deps/redisbloom-2.6.25.tar.gz -C "$tmpdir"
+          make -C "$tmpdir/redisbloom-2.6.25" -j$(nproc)
+          sudo cp "$tmpdir/redisbloom-2.6.25"/bin/*/redisbloom.so /opt/gemini-ci-deps/lib/redisbloom.so
+          rm -rf "$tmpdir"
+
+      - name: Link cached binaries
+        run: |
+          echo "/opt/gemini-ci-deps/bin" >> "$GITHUB_PATH"
+          sudo ln -sf /opt/gemini-ci-deps/lib/redisbloom.so /opt/redisbloom.so
+
+      - name: Run full CI suite
+        env:
+          SOAK_DURATION_SEC: "30"
+          JSON_SOAK_DURATION_SEC: "30"
+          SEARCH_SOAK_DURATION_SEC: "30"
+          CLUSTER_SOAK_DURATION_SEC: "30"
+        run: bash ci/run_tests.sh
+
+  macos-arm64:
+    name: macOS (arm64, GTest Normal + ASan)
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTest
+        run: brew install googletest
+
+      - name: Build Release modules & run Normal GTest
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target redis_bloom redis_json redis_search bloom_test json_test search_test -j$(sysctl -n hw.ncpu)
+
+      - name: Build & run ASan/UBSan GTest
+        run: |
+          cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON
+          cmake --build build_asan --target bloom_test json_test search_test -j$(sysctl -n hw.ncpu)
