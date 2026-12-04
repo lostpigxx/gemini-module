@@ -1678,8 +1678,13 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
       doc_count = entry.doc_store.Size();
     }
+    bool is_trivial_single_term =
+        (async_min > 1 && parsed.root.type == QueryNode::Type::kTextMatch &&
+         !parsed.root.is_phrase && parsed.root.text_terms.size() == 1 &&
+         !opts.withscores && !opts.has_sortby && !opts.has_inkeys &&
+         opts.numeric_filters.empty() && !opts.has_geofilter && opts.has_limit);
     if (RedisModule_BlockClient && RedisModule_UnblockClient &&
-        async_min > 0 && doc_count >= async_min) {
+        async_min > 0 && doc_count >= async_min && !is_trivial_single_term) {
       struct AsyncSearchRow {
         std::string doc_id;
         std::string score_str;

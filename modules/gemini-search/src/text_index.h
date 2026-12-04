@@ -139,6 +139,14 @@ class TextIndex {
                                              size_t max_expansions,
                                              size_t& total_hits) const;
   std::vector<std::string> LookupAnd(const std::vector<std::string>& terms) const;
+  // Marks matched[i] = 1 for each candidate doc_id in `cands` that contains `term`
+  // (or its stem expansions when `use_stem` is true), without materializing or sorting postings.
+  void MarkCandidatesMatchingTerm(const std::vector<std::string>& cands,
+                                  const std::string& term,
+                                  bool use_stem,
+                                  const std::string& language,
+                                  size_t min_stem_len,
+                                  std::vector<uint8_t>& matched) const;
   bool HasStemExpansion(const std::string& term,
                         const std::string& language = "english") const;
   std::vector<std::string> PrefixLookup(const std::string& prefix,

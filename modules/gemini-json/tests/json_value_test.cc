@@ -464,7 +464,7 @@ TEST(JsonValueTest, StringAppendSsoAndHeapGrowth) {
 }
 
 TEST(JsonValueTest, SmallKeyOptimizationBoundaries) {
-  EXPECT_EQ(sizeof(JsonValue::ObjEntry), 32u);
+  EXPECT_EQ(sizeof(JsonValue::ObjEntry), 24u);
   auto* obj = JsonValue::CreateObject();
   for (uint32_t len : {0u, 1u, 7u, 14u, 15u, 16u, 17u, 64u}) {
     std::string k(len, static_cast<char>('a' + (len % 26)));

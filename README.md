@@ -45,15 +45,16 @@ Reproducible Linux container benchmarks (`jemalloc-5.3.0`, pure `127.0.0.1` loop
 
 | Benchmark | **gemini-module v1.3.0** | Valkey Bundle 9.0.5 | RedisBloom 2.6.25 | Highlight |
 |---|---:|---:|---:|---|
-| `BF.ADD` / `BF.EXISTS` (cap=100k) | **76.7k / 77.3k QPS** (0.018ms P99) | 74.8k / 74.9k QPS | 75.6k / 77.0k QPS | Parity + 5 structures (BF/CF/CMS/Top-K/T-Digest) |
-| `JSON.GET $.path` / JSONPath Filter | **73.7k / 73.8k QPS** (0.021ms P99) | 69.7k / 67.5k QPS | — | **+9.3% faster** JSONPath filter |
+| `BF.ADD` / `BF.EXISTS` (cap=100k) | **77.0k / 77.3k QPS** (0.021ms P99) | 74.8k / 74.9k QPS | 75.6k / 77.0k QPS | Parity + 5 structures (BF/CF/CMS/Top-K/T-Digest) |
+| `JSON.GET $.path` / JSONPath Filter | **74.9k / 73.9k QPS** (0.021ms P99) | 69.7k / 67.5k QPS | — | **+9.5% faster** JSONPath filter |
 | JSON 100k-int Array (`MEMORY USAGE`) | **0.76 MB** | 1.75 MB | — | **-56.4% memory** (Typed Numeric Arrays) |
-| HNSW 128D Index Throughput | **7,262 docs/s** | 3,379 docs/s | — | **2.15× faster** indexing |
-| HNSW KNN (`ef=64`, QPS / Recall@10 / P99) | **11,561 / 0.758 / 0.12ms** | 5,416 / 0.684 / 0.22ms | — | **2.13× QPS**, +7.4% Recall, **1.8× lower P99** |
-| HNSW KNN (`ef=128`, QPS / Recall@10 / P99) | **7,720 / 0.913 / 0.16ms** | 3,754 / 0.859 / 0.35ms | — | **2.06× QPS**, +5.4% Recall, **2.2× lower P99** |
-| Filtered HNSW KNN (`ef=64`, QPS / P99) | **3,226 QPS (0.36ms)** | 1,096 QPS (1.13ms) | — | **2.94× QPS**, **3.1× lower P99** |
-| 3-Node Cluster Filtered KNN (6 workers) | **10,236 QPS (2.92×)** | 2,273 QPS (0.51×) | — | **4.50× higher** 3-node throughput |
-| 3-Node Cluster BM25 / `FT.AGGREGATE` | **6,730 (4.60×) / 2,882 (4.95×) QPS** | N/A (`TEXT` unsupported) | — | Near-linear 3-node scatter-gather scaling |
+| HNSW 128D Index Throughput | **7,231 docs/s** | 3,379 docs/s | — | **2.14× faster** indexing |
+| HNSW KNN (`ef=64`, QPS / Recall@10 / P99) | **7,969 / 0.758 / 0.15ms** | 5,416 / 0.684 / 0.22ms | — | **1.47× QPS**, +7.4% Recall, **1.5× lower P99** |
+| HNSW KNN (`ef=128`, QPS / Recall@10 / P99) | **5,924 / 0.913 / 0.20ms** | 3,754 / 0.859 / 0.35ms | — | **1.58× QPS**, +5.4% Recall, **1.8× lower P99** |
+| Filtered HNSW KNN (`ef=64`, QPS / P99) | **3,036 QPS (0.39ms)** | 1,096 QPS (1.13ms) | — | **2.77× QPS**, **2.9× lower P99** |
+| 1-Node Concurrent HNSW / Filtered KNN (6w) | **17,326 / 11,506 QPS** | 15,705 / 4,457 QPS | — | **1.10× / 2.58×** faster on 1-node concurrency |
+| 3-Node Cluster HNSW / Filtered KNN (6w) | **11,205 / 10,223 QPS** | 4,735 / 2,273 QPS | — | **2.37× / 4.50×** higher 3-node throughput |
+| 3-Node Cluster BM25 / `FT.AGGREGATE` (6w) | **7,484 / 3,828 QPS** | N/A (`TEXT` unsupported) | — | Full distributed scatter-gather & Map-Reduce |
 
 <p align="center">
   <img src="doc/benchmarks/qps_comparison.svg" alt="Throughput Comparison" width="100%"/>

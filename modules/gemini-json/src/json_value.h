@@ -22,22 +22,41 @@ const char* JsonTypeName(JsonType t);
 class JsonValue {
 public:
   struct ObjEntry {
-    static constexpr uint32_t kInlineKeyMaxLen = 15;  // 15 chars + '\0' inside 32B entry
-    static constexpr uint32_t kInlineKeyFlag = 0x80000000u;
-    static constexpr uint32_t kKeyLenMask = 0x7FFFFFFFu;
+    static constexpr uint32_t kInlineKeyMaxLen = 11;  // 11 chars inline inside 24B entry
+    static constexpr uint8_t kHeapKeyTag = 0xFFu;
+    static constexpr uint32_t kMaxHeapKeyLen = (1u << 24) - 1u;
+
+    struct InlineKey {
+      uint32_t key_hash;
+      uint8_t key_tag;  // 0..11 = inline key length
+      char key[kInlineKeyMaxLen];
+    };
+    struct HeapKey {
+      uint32_t key_hash;
+      uint8_t key_tag;  // 0xFF = heap-allocated key
+      uint8_t len_lo;
+      uint8_t len_mid;
+      uint8_t len_hi;
+      char* ptr;
+    };
 
     JsonValue* value;
-    uint32_t key_hash;
-    uint32_t key_len_flags;
     union {
-      char* heap_key;
-      char inline_key[kInlineKeyMaxLen + 1];
+      InlineKey inl;
+      HeapKey heap;
     };
 
     bool IsLive() const { return value != nullptr; }
-    bool IsInlineKey() const { return (key_len_flags & kInlineKeyFlag) != 0; }
-    uint32_t KeyLen() const { return key_len_flags & kKeyLenMask; }
-    const char* KeyData() const { return IsInlineKey() ? inline_key : heap_key; }
+    bool IsInlineKey() const { return inl.key_tag != kHeapKeyTag; }
+    uint32_t KeyHash() const { return inl.key_hash; }
+    void SetKeyHash(uint32_t h) { inl.key_hash = h; }
+    uint32_t KeyLen() const {
+      if (IsInlineKey()) return inl.key_tag;
+      return static_cast<uint32_t>(heap.len_lo) |
+             (static_cast<uint32_t>(heap.len_mid) << 8) |
+             (static_cast<uint32_t>(heap.len_hi) << 16);
+    }
+    const char* KeyData() const { return IsInlineKey() ? inl.key : heap.ptr; }
     std::string_view KeyView() const { return {KeyData(), KeyLen()}; }
   };
 
@@ -234,5 +253,5 @@ private:
 };
 
 static_assert(sizeof(JsonValue) == 16, "JsonValue must fit in 16-byte jemalloc size class");
-static_assert(sizeof(JsonValue::ObjEntry) == 32, "ObjEntry must remain compact (32 bytes)");
+static_assert(sizeof(JsonValue::ObjEntry) == 24, "ObjEntry must remain compact (24 bytes)");
 static_assert(sizeof(JsonValue::ObjectData) == 24, "ObjectData header must remain 8-byte aligned (24 bytes)");

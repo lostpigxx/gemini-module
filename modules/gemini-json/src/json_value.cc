@@ -180,24 +180,28 @@ JsonValue* JsonValue::CreateObject() {
 
 static inline void FreeEntryKey(JsonValue::ObjEntry& e) {
   if (!e.IsInlineKey()) {
-    RMFree(e.heap_key);
-    e.heap_key = nullptr;
+    RMFree(e.heap.ptr);
+    e.heap.ptr = nullptr;
+    e.inl.key_tag = 0;
   }
 }
 
 static inline bool InitEntryKey(JsonValue::ObjEntry& e, const char* key, uint32_t key_len) {
   if (key_len <= JsonValue::ObjEntry::kInlineKeyMaxLen) {
-    e.key_len_flags = key_len | JsonValue::ObjEntry::kInlineKeyFlag;
-    if (key_len > 0) std::memcpy(e.inline_key, key, key_len);
-    e.inline_key[key_len] = '\0';
+    e.inl.key_tag = static_cast<uint8_t>(key_len);
+    if (key_len > 0) std::memcpy(e.inl.key, key, key_len);
     return true;
   }
+  if (key_len > JsonValue::ObjEntry::kMaxHeapKeyLen) return false;
   auto* k = static_cast<char*>(RMAlloc(static_cast<size_t>(key_len) + 1));
   if (!k) return false;
   std::memcpy(k, key, key_len);
   k[key_len] = '\0';
-  e.heap_key = k;
-  e.key_len_flags = key_len;
+  e.heap.key_tag = JsonValue::ObjEntry::kHeapKeyTag;
+  e.heap.len_lo = static_cast<uint8_t>(key_len & 0xFFu);
+  e.heap.len_mid = static_cast<uint8_t>((key_len >> 8) & 0xFFu);
+  e.heap.len_hi = static_cast<uint8_t>((key_len >> 16) & 0xFFu);
+  e.heap.ptr = k;
   return true;
 }
 
@@ -801,7 +805,7 @@ void JsonValue::ObjHashRemoveSlot(uint32_t slot, uint32_t hash) const {
       uint32_t cur = (hole + 1) & mask;
       while (od->hash_idx[cur] != -1) {
         uint32_t cur_slot = static_cast<uint32_t>(od->hash_idx[cur]);
-        uint32_t ideal = entries[cur_slot].key_hash & mask;
+        uint32_t ideal = entries[cur_slot].KeyHash() & mask;
         // Check if `hole` lies cyclically in [ideal, cur)
         uint32_t dist_cur = (cur - ideal) & mask;
         uint32_t dist_hole = (hole - ideal) & mask;
@@ -842,7 +846,7 @@ void JsonValue::ObjHashRebuild(uint32_t target_cap) const {
   uint32_t mask = od->hash_cap - 1;
   for (uint32_t i = 0; i < od->entries_len; i++) {
     if (!entries[i].IsLive()) continue;
-    uint32_t h = entries[i].key_hash & mask;
+    uint32_t h = entries[i].KeyHash() & mask;
     while (od->hash_idx[h] != -1) {
       h = (h + 1) & mask;
     }
@@ -883,7 +887,7 @@ int32_t JsonValue::ObjHashProbe(const char* key, uint32_t key_len, uint32_t hash
   while (od->hash_idx[h] != -1) {
     auto slot = static_cast<uint32_t>(od->hash_idx[h]);
     const ObjEntry& e = entries[slot];
-    if (e.IsLive() && e.key_hash == hash && e.KeyLen() == key_len &&
+    if (e.IsLive() && e.KeyHash() == hash && e.KeyLen() == key_len &&
         (key_len == 0 || std::memcmp(e.KeyData(), key, key_len) == 0)) {
       return od->hash_idx[h];
     }
@@ -1004,7 +1008,7 @@ bool JsonValue::ObjectSet(const char* key, uint32_t key_len, JsonValue* child) {
   if (!InitEntryKey(entry, key, key_len)) return false;
 
   if (!hashed) hash = HashBytes(entry.KeyData(), key_len);
-  entry.key_hash = hash;
+  entry.SetKeyHash(hash);
   entry.value = child;
   od->entries_len++;
   od->len++;
@@ -1050,7 +1054,7 @@ bool JsonValue::ObjectDelete(std::string_view key) {
   FreeEntryKey(entries[slot]);
   Destroy(entries[slot].value);
   entries[slot].value = nullptr;
-  entries[slot].key_len_flags = 0;
+  entries[slot].inl.key_tag = 0;
   od->len--;
 
   if (od->hash_idx) {
@@ -1377,7 +1381,7 @@ JsonValue* JsonValue::DefragTree(JsonValue* root, DefragAllocFn defrag_fn, void*
           for (uint32_t i = 0; i < od->entries_len; i++) {
             if (!entries[i].IsLive()) continue;
             if (!entries[i].IsInlineKey()) {
-              Reloc(entries[i].heap_key);
+              Reloc(entries[i].heap.ptr);
             }
             Reloc(entries[i].value);
             if (entries[i].value) stack.push_back(entries[i].value);

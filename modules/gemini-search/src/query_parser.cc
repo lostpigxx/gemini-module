@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <ctime>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <set>
@@ -383,6 +384,158 @@ static std::vector<std::string> EvaluateQueryImpl(
           }
         }
       }
+      if (!(qopts.has_slop || qopts.inorder)) {
+        // Phase 78: Flatten AND chains and run candidate-driven filtering for simple TEXT conjuncts.
+        // Evaluates selective filter conjuncts (TAG/NUMERIC/GEO/VECTOR) first, then filters
+        // candidates in-place via TextIndex::MarkCandidatesMatchingTerm without materializing
+        // or sorting large multi-field string posting lists.
+        std::vector<const QueryNode*> flat;
+        std::function<void(const QueryNode*)> flatten_and = [&](const QueryNode* n) {
+          if (n->type == QueryNode::Type::kAnd && n->children.size() == 2) {
+            flatten_and(&n->children[0]);
+            flatten_and(&n->children[1]);
+          } else {
+            flat.push_back(n);
+          }
+        };
+        flatten_and(&node);
+
+        auto is_simple_text = [&](const QueryNode* n) -> bool {
+          if (n->type != QueryNode::Type::kTextMatch || n->is_phrase ||
+              n->text_terms.size() != 1) {
+            return false;
+          }
+          if (!n->text_term_mods.empty()) {
+            const auto& m = n->text_term_mods[0];
+            if (m.is_prefix || m.is_suffix || m.is_infix || m.fuzzy_dist > 0 || m.is_optional) {
+              return false;
+            }
+          }
+          const std::string& term = n->text_terms[0];
+          if (synonyms && qopts.stem && !synonyms->Expand(term).empty()) return false;
+          if (!n->field_name.empty()) {
+            const auto* fspec = spec.FindField(n->field_name);
+            if (!fspec || fspec->type != FieldType::kText || !fspec->phonetic.empty()) return false;
+          } else {
+            for (const auto& f : spec.fields) {
+              if (f.type == FieldType::kText && !f.phonetic.empty()) return false;
+            }
+          }
+          return true;
+        };
+
+        std::vector<const QueryNode*> filter_nodes;
+        std::vector<const QueryNode*> simple_texts;
+        std::vector<const QueryNode*> other_nodes;
+        for (const QueryNode* cn : flat) {
+          if (cn->type == QueryNode::Type::kTagMatch ||
+              cn->type == QueryNode::Type::kNumericRange ||
+              cn->type == QueryNode::Type::kGeoFilter ||
+              cn->type == QueryNode::Type::kGeoShapeQuery ||
+              cn->type == QueryNode::Type::kVectorRange) {
+            filter_nodes.push_back(cn);
+          } else if (is_simple_text(cn)) {
+            simple_texts.push_back(cn);
+          } else {
+            other_nodes.push_back(cn);
+          }
+        }
+
+        if (!simple_texts.empty() && (!filter_nodes.empty() || simple_texts.size() >= 2)) {
+          std::vector<std::string> cands;
+          bool have_cands = false;
+          auto intersect_eval = [&](const QueryNode* cn) -> bool {
+            auto ids = EvaluateQuery(*cn, spec, doc_store, tag_indices, numeric_indices,
+                                     text_indices, geo_indices, error_msg, qopts,
+                                     geoshape_indices, params, vector_indices, synonyms);
+            if (!error_msg.empty()) return false;
+            cands = have_cands ? SetIntersect(cands, ids) : std::move(ids);
+            have_cands = true;
+            return true;
+          };
+
+          for (const QueryNode* cn : filter_nodes) {
+            if (!intersect_eval(cn)) return {};
+            if (cands.empty()) return {};
+          }
+          for (const QueryNode* cn : other_nodes) {
+            if (!intersect_eval(cn)) return {};
+            if (cands.empty()) return {};
+          }
+
+          std::unordered_set<std::string> infield_set(qopts.infields.begin(), qopts.infields.end());
+          size_t start_text_idx = 0;
+          if (!have_cands) {
+            // Seed with the text conjunct that has the smallest estimated DF across target fields
+            size_t best_i = 0;
+            uint64_t best_df = std::numeric_limits<uint64_t>::max();
+            for (size_t i = 0; i < simple_texts.size(); i++) {
+              const QueryNode* tn = simple_texts[i];
+              uint64_t df = 0;
+              if (!tn->field_name.empty()) {
+                if (const auto* ti = text_indices.Get(tn->field_name)) {
+                  df = ti->TermDocFreq(tn->text_terms[0]);
+                }
+              } else {
+                for (const auto& f : spec.fields) {
+                  if (f.type != FieldType::kText) continue;
+                  if (!infield_set.empty() && infield_set.find(f.name) == infield_set.end()) continue;
+                  if (const auto* ti = text_indices.Get(f.name)) {
+                    df += ti->TermDocFreq(tn->text_terms[0]);
+                  }
+                }
+              }
+              if (df < best_df) {
+                best_df = df;
+                best_i = i;
+              }
+            }
+            if (best_i != 0) std::swap(simple_texts[0], simple_texts[best_i]);
+            if (!intersect_eval(simple_texts[0])) return {};
+            if (cands.empty()) return {};
+            start_text_idx = 1;
+          }
+
+          std::vector<uint8_t> matched;
+          for (size_t ti_idx = start_text_idx; ti_idx < simple_texts.size(); ti_idx++) {
+            const QueryNode* tn = simple_texts[ti_idx];
+            const std::string& term = tn->text_terms[0];
+            matched.assign(cands.size(), 0);
+            if (!tn->field_name.empty()) {
+              const auto* fspec = spec.FindField(tn->field_name);
+              const auto* idx = text_indices.Get(tn->field_name);
+              if (fspec && idx) {
+                bool use_stem = qopts.stem && !fspec->nostem &&
+                                IsSupportedStemLanguage(qopts.language);
+                idx->MarkCandidatesMatchingTerm(cands, term, use_stem, qopts.language,
+                                                qopts.min_stem_len, matched);
+              }
+            } else {
+              for (const auto& f : spec.fields) {
+                if (f.type != FieldType::kText) continue;
+                if (!infield_set.empty() && infield_set.find(f.name) == infield_set.end()) continue;
+                const auto* idx = text_indices.Get(f.name);
+                if (!idx) continue;
+                bool use_stem = qopts.stem && !f.nostem &&
+                                IsSupportedStemLanguage(qopts.language);
+                idx->MarkCandidatesMatchingTerm(cands, term, use_stem, qopts.language,
+                                                qopts.min_stem_len, matched);
+              }
+            }
+            size_t w = 0;
+            for (size_t i = 0; i < cands.size(); i++) {
+              if (matched[i]) {
+                if (w != i) cands[w] = std::move(cands[i]);
+                w++;
+              }
+            }
+            cands.resize(w);
+            if (cands.empty()) return {};
+          }
+          return cands;
+        }
+      }
+
       auto left = EvaluateQuery(node.children[0], spec, doc_store,
                                  tag_indices, numeric_indices, text_indices,
                                  geo_indices, error_msg, qopts, geoshape_indices, params,

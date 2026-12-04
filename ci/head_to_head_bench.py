@@ -774,6 +774,14 @@ def orchestrate(args: argparse.Namespace) -> None:
         ["docker", "run", "--rm", "--entrypoint", "uname", gemini_img, "-srm"], text=True
     ).strip()
 
+    out_dir = repo_root / "doc" / "benchmarks"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_json = out_dir / "head_to_head_results.json"
+
+    existing: dict[str, Any] = {}
+    if args.only_gemini and out_json.exists():
+        existing = json.loads(out_json.read_text())
+
     report: dict[str, Any] = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "environment": {
@@ -782,8 +790,8 @@ def orchestrate(args: argparse.Namespace) -> None:
             "container_kernel": linux_uname,
             "quick_mode": args.quick,
         },
-        "standalone": {},
-        "cluster": {},
+        "standalone": dict(existing.get("standalone", {})) if args.only_gemini else {},
+        "cluster": dict(existing.get("cluster", {})) if args.only_gemini else {},
     }
 
     quick_flag = ["--quick"] if args.quick else []
@@ -802,43 +810,44 @@ def orchestrate(args: argparse.Namespace) -> None:
         mount_repo=True,
     )
 
-    print("=== [2/5] Standalone: RedisBloom 2.6.25 (Redis 7.2.11 + jemalloc) ===")
-    report["standalone"]["redisbloom"] = run_in_container_pair(
-        repo_root, gemini_img, gemini_img,
-        [
-            "redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
-            "--loadmodule /opt/redisbloom.so"
-        ],
-        ["--suite", "standalone", "--target", "redisbloom"] + quick_flag,
-    )
-
-    if docker_image_exists(valkey_img):
-        print(f"=== [3/5] Standalone: Valkey Bundle ({valkey_img}, jemalloc) ===")
-        report["standalone"]["valkey"] = run_in_container_pair(
-            repo_root, gemini_img, valkey_img,
-            [
-                "valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
-                "--loadmodule /usr/lib/valkey/libvalkey_bloom.so "
-                "--loadmodule /usr/lib/valkey/libjson.so "
-                "--loadmodule /usr/lib/valkey/libsearch.so"
-            ],
-            ["--suite", "standalone", "--target", "valkey"] + quick_flag,
-        )
-    else:
-        print(f"[skip] Valkey image '{valkey_img}' not found locally")
-
-    if redis_stack_img and docker_image_exists(redis_stack_img):
-        print(f"=== [3b/5] Standalone: Redis Stack ({redis_stack_img}) ===")
-        report["standalone"]["redis_stack"] = run_in_container_pair(
-            repo_root, gemini_img, redis_stack_img,
+    if not args.only_gemini:
+        print("=== [2/5] Standalone: RedisBloom 2.6.25 (Redis 7.2.11 + jemalloc) ===")
+        report["standalone"]["redisbloom"] = run_in_container_pair(
+            repo_root, gemini_img, gemini_img,
             [
                 "redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
-                "--loadmodule /opt/redis-stack/lib/redisearch.so "
-                "--loadmodule /opt/redis-stack/lib/rejson.so "
-                "--loadmodule /opt/redis-stack/lib/redisbloom.so"
+                "--loadmodule /opt/redisbloom.so"
             ],
-            ["--suite", "standalone", "--target", "redis_stack"] + quick_flag,
+            ["--suite", "standalone", "--target", "redisbloom"] + quick_flag,
         )
+
+        if docker_image_exists(valkey_img):
+            print(f"=== [3/5] Standalone: Valkey Bundle ({valkey_img}, jemalloc) ===")
+            report["standalone"]["valkey"] = run_in_container_pair(
+                repo_root, gemini_img, valkey_img,
+                [
+                    "valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                    "--loadmodule /usr/lib/valkey/libvalkey_bloom.so "
+                    "--loadmodule /usr/lib/valkey/libjson.so "
+                    "--loadmodule /usr/lib/valkey/libsearch.so"
+                ],
+                ["--suite", "standalone", "--target", "valkey"] + quick_flag,
+            )
+        else:
+            print(f"[skip] Valkey image '{valkey_img}' not found locally")
+
+        if redis_stack_img and docker_image_exists(redis_stack_img):
+            print(f"=== [3b/5] Standalone: Redis Stack ({redis_stack_img}) ===")
+            report["standalone"]["redis_stack"] = run_in_container_pair(
+                repo_root, gemini_img, redis_stack_img,
+                [
+                    "redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                    "--loadmodule /opt/redis-stack/lib/redisearch.so "
+                    "--loadmodule /opt/redis-stack/lib/rejson.so "
+                    "--loadmodule /opt/redis-stack/lib/redisbloom.so"
+                ],
+                ["--suite", "standalone", "--target", "redis_stack"] + quick_flag,
+            )
 
     # --- Cluster scaling benchmarks (1-node vs 3-node) ---
     print("=== [4/5] Cluster Scaling: gemini-search (1-node vs 3-node) ===")
@@ -869,7 +878,7 @@ def orchestrate(args: argparse.Namespace) -> None:
         mount_repo=True,
     )
 
-    if docker_image_exists(valkey_img):
+    if not args.only_gemini and docker_image_exists(valkey_img):
         print(f"=== [5/5] Cluster Scaling: Valkey Search ({valkey_img}, 1-node vs 3-node) ===")
         report["cluster"]["valkey_1n"] = run_in_container_pair(
             repo_root, gemini_img, valkey_img,
@@ -896,9 +905,6 @@ def orchestrate(args: argparse.Namespace) -> None:
             ["--suite", "cluster", "--target", "valkey", "--ports", "7001,7002,7003"] + quick_flag,
         )
 
-    out_dir = repo_root / "doc" / "benchmarks"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_json = out_dir / "head_to_head_results.json"
     out_json.write_text(json.dumps(report, indent=2) + "\n")
     print(f"\nSaved raw results to {out_json}")
 
@@ -918,6 +924,7 @@ def main() -> None:
     parser.add_argument("--gemini-image", default="gemini-module:redis7")
     parser.add_argument("--valkey-image", default="valkey/valkey-bundle:9.0")
     parser.add_argument("--redis-stack-image", default="")
+    parser.add_argument("--only-gemini", action="store_true", help="Re-run only gemini-module and merge with existing baseline JSON")
     args = parser.parse_args()
 
     if args.worker:

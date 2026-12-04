@@ -52,6 +52,194 @@ bool ParseAggDouble(RedisModuleString* arg, double& out) {
 constexpr const char* kInternalDocIdKey = "\x01__doc_id";
 constexpr const char* kInternalKnnDistKey = "\x01__knn_dist";
 
+// Phase 78: Zero-copy streaming GROUPBY fast path for COUNT/SUM/AVG/MIN/MAX/COUNT_DISTINCT.
+// Avoids N x Document::FieldsCopy() by reading SortableColumn / Document::fields directly.
+bool TryStreamingGroupBy(const IndexEntry& entry,
+                         const std::vector<std::string>& result_ids,
+                         const PipelineStage& gstage,
+                         int64_t deadline_ms,
+                         std::vector<AggRow>& out_rows) {
+  for (const auto& red : gstage.reducers) {
+    if (red.func != ReduceFunc::kCount && red.func != ReduceFunc::kSum &&
+        red.func != ReduceFunc::kAvg && red.func != ReduceFunc::kMin &&
+        red.func != ReduceFunc::kMax && red.func != ReduceFunc::kCountDistinct) {
+      return false;
+    }
+  }
+  const size_t n_gb = gstage.groupby_fields.size();
+  const size_t n_red = gstage.reducers.size();
+  std::vector<const SortableColumn*> gb_sort(n_gb, nullptr);
+  std::vector<bool> gb_is_num(n_gb, false);
+  for (size_t i = 0; i < n_gb; i++) {
+    gb_sort[i] = entry.sort_indices.Get(gstage.groupby_fields[i]);
+    if (const auto* fspec = entry.spec.FindField(gstage.groupby_fields[i])) {
+      gb_is_num[i] = (fspec->type == FieldType::kNumeric);
+    }
+  }
+  std::vector<const SortableColumn*> red_sort(n_red, nullptr);
+  for (size_t i = 0; i < n_red; i++) {
+    if (!gstage.reducers[i].field.empty()) {
+      red_sort[i] = entry.sort_indices.Get(gstage.reducers[i].field);
+    }
+  }
+
+  struct RedAcc {
+    uint64_t count = 0;
+    double sum = 0.0;
+    double min_v = std::numeric_limits<double>::infinity();
+    double max_v = -std::numeric_limits<double>::infinity();
+    bool has_val = false;
+    std::unordered_set<std::string> distinct;
+  };
+  struct GroupEntry {
+    std::vector<std::string> key_vals;
+    std::vector<RedAcc> accs;
+  };
+
+  std::unordered_map<std::string, size_t> group_map;
+  std::vector<GroupEntry> groups;
+  std::string key_buf;
+  std::vector<std::string> cur_keys(n_gb);
+
+  auto fmt_double = [](double v) -> std::string {
+    if (std::isnan(v) || std::isinf(v) || v == 0.0) return "0";
+    double ip = 0.0;
+    if (std::modf(v, &ip) == 0.0 && std::fabs(v) < 1e15) {
+      return std::to_string(static_cast<long long>(v));
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.12g", v);
+    return std::string(buf);
+  };
+
+  for (size_t di = 0; di < result_ids.size(); di++) {
+    if ((di & 1023) == 0 && deadline_ms > 0 && NowMs() >= deadline_ms) {
+      return false;
+    }
+    const std::string& doc_id = result_ids[di];
+    const Document* doc = nullptr;
+    auto get_doc = [&]() -> const Document* {
+      if (!doc) doc = entry.doc_store.Get(doc_id);
+      return doc;
+    };
+
+    key_buf.clear();
+    for (size_t i = 0; i < n_gb; i++) {
+      if (i > 0) key_buf.push_back('\x1F');
+      std::string val;
+      if (gb_sort[i] && !gb_is_num[i]) {
+        const auto& smap = gb_sort[i]->StringMap();
+        auto it = smap.find(doc_id);
+        if (it != smap.end()) val = it->second;
+      } else {
+        if (const Document* d = get_doc()) {
+          auto fit = d->fields.find(gstage.groupby_fields[i]);
+          if (fit != d->fields.end()) val = gemini_search::ToStdString(fit->second);
+        }
+      }
+      cur_keys[i] = val;
+      key_buf.append(val);
+    }
+
+    auto git = group_map.find(key_buf);
+    size_t gidx = 0;
+    if (git == group_map.end()) {
+      gidx = groups.size();
+      group_map.emplace(key_buf, gidx);
+      GroupEntry ge;
+      ge.key_vals = cur_keys;
+      ge.accs.resize(n_red);
+      groups.push_back(std::move(ge));
+    } else {
+      gidx = git->second;
+    }
+
+    auto& accs = groups[gidx].accs;
+    for (size_t i = 0; i < n_red; i++) {
+      const auto& red = gstage.reducers[i];
+      auto& acc = accs[i];
+      if (red.func == ReduceFunc::kCount) {
+        acc.count++;
+        continue;
+      }
+      if (red.func == ReduceFunc::kCountDistinct) {
+        std::string sv;
+        if (red_sort[i] && !red_sort[i]->StringMap().empty()) {
+          auto it = red_sort[i]->StringMap().find(doc_id);
+          if (it != red_sort[i]->StringMap().end()) sv = it->second;
+        } else if (const Document* d = get_doc()) {
+          auto fit = d->fields.find(red.field);
+          if (fit != d->fields.end()) sv = gemini_search::ToStdString(fit->second);
+        }
+        if (!sv.empty()) acc.distinct.insert(std::move(sv));
+        continue;
+      }
+      double dv = 0.0;
+      bool has_num = false;
+      if (red_sort[i] && !red_sort[i]->NumericMap().empty()) {
+        auto it = red_sort[i]->NumericMap().find(doc_id);
+        if (it != red_sort[i]->NumericMap().end()) {
+          dv = it->second;
+          has_num = true;
+        }
+      } else if (const Document* d = get_doc()) {
+        auto fit = d->fields.find(red.field);
+        if (fit != d->fields.end()) {
+          char* ep = nullptr;
+          dv = std::strtod(fit->second.c_str(), &ep);
+          has_num = (ep != fit->second.c_str() && *ep == '\0' && std::isfinite(dv));
+        }
+      }
+      if (has_num) {
+        acc.count++;
+        acc.sum += dv;
+        if (!acc.has_val || dv < acc.min_v) acc.min_v = dv;
+        if (!acc.has_val || dv > acc.max_v) acc.max_v = dv;
+        acc.has_val = true;
+      }
+    }
+  }
+
+  out_rows.clear();
+  out_rows.reserve(groups.size());
+  for (const auto& ge : groups) {
+    AggRow row;
+    row.reserve(n_gb + n_red);
+    for (size_t i = 0; i < n_gb; i++) {
+      row[gstage.groupby_fields[i]] = ge.key_vals[i];
+    }
+    for (size_t i = 0; i < n_red; i++) {
+      const auto& red = gstage.reducers[i];
+      const auto& acc = ge.accs[i];
+      std::string alias = red.alias.empty() ? red.field : red.alias;
+      switch (red.func) {
+        case ReduceFunc::kCount:
+          row[alias] = std::to_string(acc.count);
+          break;
+        case ReduceFunc::kSum:
+          row[alias] = acc.has_val ? fmt_double(acc.sum) : "0";
+          break;
+        case ReduceFunc::kAvg:
+          row[alias] = (acc.count > 0) ? fmt_double(acc.sum / static_cast<double>(acc.count)) : "0";
+          break;
+        case ReduceFunc::kMin:
+          row[alias] = acc.has_val ? fmt_double(acc.min_v) : "0";
+          break;
+        case ReduceFunc::kMax:
+          row[alias] = acc.has_val ? fmt_double(acc.max_v) : "0";
+          break;
+        case ReduceFunc::kCountDistinct:
+          row[alias] = std::to_string(acc.distinct.size());
+          break;
+        default:
+          break;
+      }
+    }
+    out_rows.push_back(std::move(row));
+  }
+  return true;
+}
+
 }  // namespace
 
 gemini_search::RpcCursorResponse ExecuteLocalCursorOp(
@@ -363,12 +551,40 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
     }
   }
 
+  // Phase 78: Project only fields needed by map_stages + groupby_stage when mode == 1
+  // and map_stages is empty, avoiding full Document::FieldsCopy() of large TEXT fields.
+  std::vector<std::string> proj_fields;
+  bool use_projection = (req.mode == 1 && req.map_stages.empty() && !parsed.has_knn);
+  if (use_projection) {
+    std::unordered_set<std::string> seen;
+    for (const auto& gf : req.groupby_stage.groupby_fields) {
+      if (seen.insert(gf).second) proj_fields.push_back(gf);
+    }
+    for (const auto& red : req.groupby_stage.reducers) {
+      if (!red.field.empty() && seen.insert(red.field).second) proj_fields.push_back(red.field);
+      if (!red.first_value_by.empty() && seen.insert(red.first_value_by).second) {
+        proj_fields.push_back(red.first_value_by);
+      }
+    }
+  }
+
   std::vector<AggRow> rows;
   rows.reserve(result_ids.size());
   for (const auto& doc_id : result_ids) {
     const auto* doc = entry.doc_store.Get(doc_id);
     if (!doc) continue;
-    AggRow r = doc->FieldsCopy();
+    AggRow r;
+    if (use_projection) {
+      r.reserve(proj_fields.size());
+      for (const auto& pf : proj_fields) {
+        auto fit = doc->fields.find(pf);
+        if (fit != doc->fields.end()) {
+          r.emplace(pf, gemini_search::ToStdString(fit->second));
+        }
+      }
+    } else {
+      r = doc->FieldsCopy();
+    }
     if (parsed.has_knn) {
       auto sit = knn_dists.find(doc_id);
       if (sit != knn_dists.end()) {
@@ -1084,18 +1300,29 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                 if (!eval_error.empty()) err = eval_error;
               }
               if (err.empty()) {
-                out_rows.reserve(result_ids.size());
-                for (const auto& doc_id : result_ids) {
-                  const auto* doc = e.doc_store.Get(doc_id);
-                  if (!doc) continue;
-                  AggRow r = doc->FieldsCopy();
-                  if (parsed.has_knn) {
-                    auto sit = knn_scores.find(doc_id);
-                    if (sit != knn_scores.end()) r[knn_score_field] = sit->second;
+                size_t stage_start = 0;
+                if (!parsed.has_knn && !stages.empty() &&
+                    stages[0].type == PipelineStageType::kGroupby &&
+                    TryStreamingGroupBy(e, result_ids, stages[0], qopts.deadline_ms, out_rows)) {
+                  stage_start = 1;
+                } else {
+                  out_rows.reserve(result_ids.size());
+                  for (const auto& doc_id : result_ids) {
+                    const auto* doc = e.doc_store.Get(doc_id);
+                    if (!doc) continue;
+                    AggRow r = doc->FieldsCopy();
+                    if (parsed.has_knn) {
+                      auto sit = knn_scores.find(doc_id);
+                      if (sit != knn_scores.end()) r[knn_score_field] = sit->second;
+                    }
+                    out_rows.push_back(std::move(r));
                   }
-                  out_rows.push_back(std::move(r));
                 }
-                ExecuteAggPipeline(out_rows, stages, qopts.deadline_ms, err);
+                if (stage_start < stages.size()) {
+                  std::vector<PipelineStage> rem(stages.begin() + static_cast<ptrdiff_t>(stage_start),
+                                                 stages.end());
+                  ExecuteAggPipeline(out_rows, rem, qopts.deadline_ms, err);
+                }
               }
             }
           }
@@ -1152,23 +1379,31 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  // Build initial rows from query results
   std::vector<AggRow> rows;
-  rows.reserve(result_ids.size());
-  for (auto& doc_id : result_ids) {
-    const auto* doc = entry.doc_store.Get(doc_id);
-    if (!doc) continue;
-    AggRow r = doc->FieldsCopy();
-    if (parsed.has_knn) {
-      auto sit = knn_scores.find(doc_id);
-      if (sit != knn_scores.end()) r[knn_score_field] = sit->second;
+  size_t stage_start = 0;
+  if (!parsed.has_knn && !stages.empty() && stages[0].type == PipelineStageType::kGroupby &&
+      TryStreamingGroupBy(entry, result_ids, stages[0], qopts.deadline_ms, rows)) {
+    stage_start = 1;
+  } else {
+    rows.reserve(result_ids.size());
+    for (auto& doc_id : result_ids) {
+      const auto* doc = entry.doc_store.Get(doc_id);
+      if (!doc) continue;
+      AggRow r = doc->FieldsCopy();
+      if (parsed.has_knn) {
+        auto sit = knn_scores.find(doc_id);
+        if (sit != knn_scores.end()) r[knn_score_field] = sit->second;
+      }
+      rows.push_back(std::move(r));
     }
-    rows.push_back(std::move(r));
   }
 
-  // Execute pipeline stages
+  // Execute remaining pipeline stages
   std::string pipe_err;
-  if (!ExecuteAggPipeline(rows, stages, qopts.deadline_ms, pipe_err)) {
+  std::vector<PipelineStage> rem_stages(stages.begin() + static_cast<ptrdiff_t>(stage_start),
+                                        stages.end());
+  if (!rem_stages.empty() &&
+      !ExecuteAggPipeline(rows, rem_stages, qopts.deadline_ms, pipe_err)) {
     return RedisModule_ReplyWithError(ctx, pipe_err.c_str());
   }
 
