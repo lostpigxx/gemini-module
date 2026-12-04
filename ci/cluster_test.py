@@ -627,7 +627,7 @@ def start_standalone_node(port: int, modules: list[str], node_dir: str) -> subpr
         "--port", str(port),
         "--bind", "127.0.0.1",
         "--dir", node_dir,
-        "--dbfilename", "",
+        "--dbfilename", f"dump-{port}.rdb",
         "--save", "",
         "--loglevel", "warning",
     ]

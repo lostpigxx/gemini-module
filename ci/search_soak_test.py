@@ -24,6 +24,19 @@ import tempfile
 import time
 
 
+def search_total(res):
+    if isinstance(res, dict):
+        return int(res.get(b"total_results", res.get("total_results", 0)))
+    return int(res[0])
+
+
+def search_doc_count(res, per_doc=1):
+    if isinstance(res, dict):
+        results = res.get(b"results", res.get("results", []))
+        return len(results)
+    return (len(res) - 1) // per_doc
+
+
 def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -387,12 +400,12 @@ def main():
                 )
                 query_lat_ms.append((time.perf_counter() - ts) * 1000.0)
                 expected_count = cat_counts[cat]
-                if int(res[0]) != expected_count:
+                if search_total(res) != expected_count:
                     raise AssertionError(
-                        f"TAG count mismatch for {cat}: got {res[0]}, expected {expected_count}"
+                        f"TAG count mismatch for {cat}: got {search_total(res)}, expected {expected_count}"
                     )
-                if len(res) > 11:
-                    raise AssertionError(f"LIMIT 0 10 returned >10 docs: len={len(res)}")
+                if search_doc_count(res) > 10:
+                    raise AssertionError(f"LIMIT 0 10 returned >10 docs: count={search_doc_count(res)}")
                 checks += 1
             elif action < 0.78:
                 # Phase 73/74 text fast-paths: single-term, prefix, AND, field-group, SORTBY, WITHSCORES
@@ -400,8 +413,8 @@ def main():
                 ts = time.perf_counter()
                 if sub == 0:
                     res = cli.cmd("FT.SEARCH", "soak_hash", "quick", "NOCONTENT")
-                    if len(res) > 11:
-                        raise AssertionError(f"Default LIMIT 0 10 violated: len={len(res)}")
+                    if search_doc_count(res) > 10:
+                        raise AssertionError(f"Default LIMIT 0 10 violated: count={search_doc_count(res)}")
                 elif sub == 1:
                     res = cli.cmd("FT.SEARCH", "soak_hash", "qui*", "NOCONTENT", "LIMIT", "0", "10")
                 elif sub == 2:
@@ -412,16 +425,16 @@ def main():
                     res = cli.cmd(
                         "FT.SEARCH", "soak_hash", "*", "SORTBY", "price", "ASC", "NOCONTENT", "LIMIT", "0", "10"
                     )
-                    if int(res[0]) != len(expected_cats):
+                    if search_total(res) != len(expected_cats):
                         raise AssertionError(
-                            f"SORTBY * total mismatch: got {res[0]}, expected {len(expected_cats)}"
+                            f"SORTBY * total mismatch: got {search_total(res)}, expected {len(expected_cats)}"
                         )
                 else:
                     res = cli.cmd(
                         "FT.SEARCH", "soak_hash", "redis search", "WITHSCORES", "NOCONTENT", "LIMIT", "0", "5"
                     )
-                    if len(res) > 11:
-                        raise AssertionError(f"WITHSCORES LIMIT 0 5 returned too many items: len={len(res)}")
+                    if search_doc_count(res, per_doc=2) > 5:
+                        raise AssertionError(f"WITHSCORES LIMIT 0 5 returned too many items: count={search_doc_count(res, per_doc=2)}")
                 query_lat_ms.append((time.perf_counter() - ts) * 1000.0)
                 checks += 1
             elif action < 0.86:
@@ -432,7 +445,7 @@ def main():
                     "WITHCURSOR", "COUNT", "2", "MAXIDLE", "5000",
                 )
                 batch_rows = res[0]
-                if not isinstance(batch_rows, list) or len(batch_rows) < 1:
+                if not isinstance(batch_rows, (list, dict)) or len(batch_rows) < 1:
                     raise AssertionError(f"Malformed cursor aggregate batch: {res}")
                 cid = int(res[1])
                 while cid != 0:
@@ -448,7 +461,7 @@ def main():
                     "PARAMS", "2", "q", q, "NOCONTENT",
                 )
                 query_lat_ms.append((time.perf_counter() - ts) * 1000.0)
-                if int(res[0]) == 0:
+                if search_total(res) == 0:
                     raise AssertionError("Expected non-empty HNSW KNN result")
                 checks += 1
             else:
@@ -466,15 +479,15 @@ def main():
 
         # Final ground-truth check before restart
         total_res = cli.cmd("FT.SEARCH", "soak_hash", "*", "LIMIT", "0", "0")
-        if int(total_res[0]) != len(expected_cats):
+        if search_total(total_res) != len(expected_cats):
             raise AssertionError(
-                f"Final doc count mismatch: got {total_res[0]}, expected {len(expected_cats)}"
+                f"Final doc count mismatch: got {search_total(total_res)}, expected {len(expected_cats)}"
             )
         for cat in cats:
             cres = cli.cmd("FT.SEARCH", "soak_hash", f"@cat:{{{cat}}}", "LIMIT", "0", "0")
-            if int(cres[0]) != cat_counts[cat]:
+            if search_total(cres) != cat_counts[cat]:
                 raise AssertionError(
-                    f"Final TAG count mismatch for {cat}: got {cres[0]}, expected {cat_counts[cat]}"
+                    f"Final TAG count mismatch for {cat}: got {search_total(cres)}, expected {cat_counts[cat]}"
                 )
 
         mi_end = cli.info_dict("memory")
@@ -503,9 +516,9 @@ def main():
             wait_ready(cli, timeout=120.0)
             restart_s = time.monotonic() - t_rst
             post_total = cli.cmd("FT.SEARCH", "soak_hash", "*", "LIMIT", "0", "0")
-            if int(post_total[0]) != len(expected_cats):
+            if search_total(post_total) != len(expected_cats):
                 raise AssertionError(
-                    f"Post-restart doc count mismatch: got {post_total[0]}, expected {len(expected_cats)}"
+                    f"Post-restart doc count mismatch: got {search_total(post_total)}, expected {len(expected_cats)}"
                 )
             if vec_keys:
                 q = vec_bytes([0.5, 0.5, 0.5, 0.5])
@@ -513,7 +526,7 @@ def main():
                     "FT.SEARCH", "soak_vec", "*=>[KNN 5 @emb $q]",
                     "PARAMS", "2", "q", q, "NOCONTENT",
                 )
-                if int(vk[0]) == 0:
+                if search_total(vk) == 0:
                     raise AssertionError("Post-restart HNSW KNN returned 0")
 
         print(

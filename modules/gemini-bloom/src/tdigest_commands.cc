@@ -406,6 +406,23 @@ static int CmdReset(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
 // --- TDIGEST.MERGE ---
 static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+  // Handle getkeys-api requests first: ctx->client is NULL during key-position
+  // queries (including Valkey 9 command prefetching), so Reply/WrongArity APIs
+  // must never be called before checking IsKeysPositionRequest.
+  if (RedisModule_IsKeysPositionRequest(ctx)) {
+    if (argc < 4) return REDISMODULE_OK;
+    long long numKeys = 0;
+    if (RedisModule_StringToLongLong(argv[2], &numKeys) != REDISMODULE_OK ||
+        numKeys <= 0 || numKeys > argc - 3) {
+      return REDISMODULE_OK;
+    }
+    RedisModule_KeyAtPos(ctx, 1);
+    for (long long i = 0; i < numKeys; i++) {
+      RedisModule_KeyAtPos(ctx, 3 + static_cast<int>(i));
+    }
+    return REDISMODULE_OK;
+  }
+
   if (argc < 4) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
 
@@ -416,13 +433,6 @@ static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   int sourcesStart = 3;
   if (numKeys > argc - sourcesStart) return RedisModule_WrongArity(ctx);
-  if (RedisModule_IsKeysPositionRequest(ctx)) {
-    RedisModule_KeyAtPos(ctx, 1);
-    for (long long i = 0; i < numKeys; i++) {
-      RedisModule_KeyAtPos(ctx, sourcesStart + static_cast<int>(i));
-    }
-    return REDISMODULE_OK;
-  }
   int cursor = sourcesStart + static_cast<int>(numKeys);
 
   bool override = false;

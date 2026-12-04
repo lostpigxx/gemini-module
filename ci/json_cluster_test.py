@@ -161,7 +161,7 @@ def main():
                     "redis-server",
                     "--port", str(port),
                     "--dir", ndir,
-                    "--dbfilename", "",
+                    "--dbfilename", f"dump-{port}.rdb",
                     "--save", "",
                     "--cluster-enabled", "yes",
                     "--cluster-config-file", f"nodes-{port}.conf",

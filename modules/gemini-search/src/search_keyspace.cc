@@ -1,6 +1,7 @@
 #include "cluster_topology.h"
 #include "search_internal.h"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <unordered_map>

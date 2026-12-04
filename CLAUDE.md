@@ -49,6 +49,6 @@ Dockerfile 必须支持纯离线构建（面向无外网的内网环境）。所
 - gemini-search 相关的 commit message 必须包含 phase 编号（例如 "Phase 1"、"Phase 2"）
 - 每次 commit 后立即 `git push` 到远端
 
-### 5. 目标 Redis 版本范围
+### 5. 目标服务端版本范围
 
-- **gemini-bloom / gemini-json / gemini-search**：均仅面向 **Redis 7**（无需兼容 Redis 5/6，可直接使用 Redis 7 Module API，如 `SetCommandInfo`、`mem_usage2`、`aux_save2`/`aux_load`、`EmitAOF` `"v"` 向量参数、`SubscribeToServerEvent`、`CreateTimer`、`ReplyWithMap` 等；Docker CI 仅在 `redis7` 环境运行）
+- **gemini-bloom / gemini-json / gemini-search**：同时原生兼容 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）**（单 `.so` 双入口 `RedisModule_OnLoad` + `ValkeyModule_OnLoad`，无需兼容 Redis 5/6，可直接使用 Redis 7 / Valkey 9 Module API，如 `SetCommandInfo`、`mem_usage2`、`aux_save2`/`aux_load`、`EmitAOF` `"v"` 向量参数、`SubscribeToServerEvent`、`CreateTimer`、`ReplyWithMap` 等；Docker CI 覆盖 `Dockerfile.redis7` 与 `Dockerfile.valkey9`）

@@ -48,7 +48,7 @@ def start_redis(port: int, modules: list[str], workdir: str) -> subprocess.Popen
         "redis-server",
         "--port", str(port),
         "--dir", workdir,
-        "--dbfilename", "",
+        "--dbfilename", "dump.rdb",
         "--save", "",
         "--loglevel", "warning",
     ]

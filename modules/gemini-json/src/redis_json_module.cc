@@ -77,3 +77,10 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   }
   return REDISMODULE_OK;
 }
+
+// Native Valkey 8/9 entrypoint (eliminates "Legacy Redis Module" notice).
+// ValkeyModuleCtx/ValkeyModuleString are ABI-identical to RedisModule types.
+extern "C" int ValkeyModule_OnLoad(RedisModuleCtx* ctx,
+                                    RedisModuleString** argv, int argc) {
+  return RedisModule_OnLoad(ctx, argv, argc);
+}

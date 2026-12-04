@@ -3011,7 +3011,7 @@ if {[file exists $json_so]} {
         --daemonize yes \
         --loglevel warning \
         --logfile /tmp/search_json_tcl.log \
-        --dbfilename "" \
+        --dbfilename search_json_tcl.rdb \
         --save "" \
         --loadmodule $json_so \
         --loadmodule $module_path
@@ -4249,7 +4249,7 @@ if {[file exists $json_so_p61]} {
         --daemonize yes \
         --loglevel warning \
         --logfile /tmp/search_json_p61.log \
-        --dbfilename "" \
+        --dbfilename search_json_p61.rdb \
         --save "" \
         --loadmodule $json_so_p61 \
         --loadmodule $module_path
@@ -4686,11 +4686,12 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
     r FT.CREATE rexp_idx ON HASH PREFIX 1 rexp: SCHEMA tag TAG
     r HSET rexp:keep tag yes
     r HSET rexp:gone tag yes
-    r PEXPIRE rexp:gone 600
+    set exp_start [clock milliseconds]
+    r PEXPIRE rexp:gone 1200
 
     # Wait for replica to receive both keys and the PEXPIREAT
     set synced 0
-    for {set i 0} {$i < 30} {incr i} {
+    for {set i 0} {$i < 50} {incr i} {
       set rres [catch {redis_command $rep_fd FT.SEARCH rexp_idx "*" NOCONTENT} rval]
       if {!$rres && [lindex $rval 0] == 2} {
         set synced 1
@@ -4701,7 +4702,9 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
     if {!$synced} { error "Replica did not sync initial 2 docs in time" }
 
     # Wait past TTL while master active expire is still OFF (master has NOT sent DEL)
-    after 700
+    set elapsed [expr {[clock milliseconds] - $exp_start}]
+    set remain [expr {1350 - $elapsed}]
+    if {$remain > 0} { after $remain }
 
     set rep_search [redis_command $rep_fd FT.SEARCH rexp_idx "*" NOCONTENT]
     if {[lindex $rep_search 0] != 1} {
@@ -4738,7 +4741,7 @@ if {[file exists $json_so_vec]} {
         --daemonize yes \
         --loglevel warning \
         --logfile /tmp/search_json_vec.log \
-        --dbfilename "" \
+        --dbfilename search_json_vec.rdb \
         --save "" \
         --loadmodule $json_so_vec \
         --loadmodule $module_path
@@ -4975,7 +4978,7 @@ if {[file exists $json_so_p61]} {
         --daemonize yes \
         --loglevel warning \
         --logfile /tmp/search_json_p0tag.log \
-        --dbfilename "" \
+        --dbfilename search_json_p0tag.rdb \
         --save "" \
         --loadmodule $json_so_p61 \
         --loadmodule $module_path

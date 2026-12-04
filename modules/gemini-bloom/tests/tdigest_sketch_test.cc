@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "tdigest_sketch.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 

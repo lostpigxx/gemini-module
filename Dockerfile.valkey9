@@ -1,0 +1,26 @@
+ARG BASE_IMAGE=valkey/valkey:9.0.5
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    g++ \
+    libgtest-dev \
+    python3 \
+    python3-redis \
+    tcl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN if [ -d /usr/src/gtest ] && [ ! -f /usr/lib/libgtest.a ] && [ ! -f /usr/lib/aarch64-linux-gnu/libgtest.a ] && [ ! -f /usr/lib/x86_64-linux-gnu/libgtest.a ]; then \
+      cd /usr/src/gtest && cmake . && make -j$(nproc) && \
+      (cp lib/*.a /usr/lib/ 2>/dev/null || cp *.a /usr/lib/ 2>/dev/null || true); \
+    fi
+
+WORKDIR /src
+COPY . .
+
+RUN cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(nproc)
+
+CMD ["bash", "ci/run_tests.sh"]

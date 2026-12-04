@@ -12,8 +12,10 @@ green()  { printf '\033[32m%s\033[0m\n' "$*"; }
 red()    { printf '\033[31m%s\033[0m\n' "$*"; }
 header() { printf '\n\033[1;36m========== %s ==========\033[0m\n' "$*"; }
 
-REDIS_MAJOR=$(redis-server --version | sed -n 's/.*v=\([0-9]*\).*/\1/p')
+SERVER_VER=$(redis-server --version)
+REDIS_MAJOR=$(printf '%s' "$SERVER_VER" | sed -n 's/.*v=\([0-9]*\).*/\1/p')
 REDIS_MAJOR=${REDIS_MAJOR:-0}
+header "Server: $SERVER_VER (major=$REDIS_MAJOR)"
 
 # Parallel job runner helpers
 PIDS=()
@@ -61,20 +63,24 @@ wait_all_jobs() {
 }
 
 # ── Stage 1: Build .so modules & run Normal + ASan GTest ─────
-header "Stage 1: Build modules & GTest (Normal + ASan, -j$NPROC)"
-cmake -B "$BUILD_DIR" >/dev/null && \
-  cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search -j"$NPROC" || \
-  { red "FAIL: module build"; exit 1; }
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  header "Stage 1: Build modules & GTest (Normal + ASan, -j$NPROC)"
+  cmake -B "$BUILD_DIR" >/dev/null && \
+    cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search -j"$NPROC" || \
+    { red "FAIL: module build"; exit 1; }
 
-# Run normal GTest and unified ASan GTest in parallel
-launch_job "GTest: bloom + json + search (normal)" \
-  bash -c "cmake --build '$BUILD_DIR' --target bloom_test json_test search_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
+  # Run normal GTest and unified ASan GTest in parallel
+  launch_job "GTest: bloom + json + search (normal)" \
+    bash -c "cmake --build '$BUILD_DIR' --target bloom_test json_test search_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
 
-if [ "$REDIS_MAJOR" -ge 7 ]; then
-  launch_job "GTest: bloom + json + search (ASan)" \
-    bash -c "cmake -B '${BUILD_DIR}_asan' -DENABLE_ASAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target bloom_test json_test search_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
-  launch_job "GTest: search concurrency (TSan)" \
-    bash -c "cmake -B '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$(( NPROC > 2 ? NPROC / 2 : 1 )) && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
+  if [ "$REDIS_MAJOR" -ge 7 ]; then
+    launch_job "GTest: bloom + json + search (ASan)" \
+      bash -c "cmake -B '${BUILD_DIR}_asan' -DENABLE_ASAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target bloom_test json_test search_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
+    launch_job "GTest: search concurrency (TSan)" \
+      bash -c "cmake -B '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$(( NPROC > 2 ? NPROC / 2 : 1 )) && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
+  fi
+else
+  header "Stage 1: SKIP_BUILD=1 (using prebuilt modules in $BUILD_DIR)"
 fi
 
 # ── Stage 2: Launch all Tcl, Compat, Migrate, SDK, Cluster & Soak in parallel ─
@@ -91,11 +97,13 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "Tcl: gemini-search"        tclsh modules/gemini-search/tests/tcl/search_test.tcl "./$BUILD_DIR/redis_search.so"
 fi
 
-# RedisBloom Compat & RDB Migration (RESP3 + RESP2)
-launch_job "Compat: bloom vs RedisBloom (RESP3)" python3 ci/bloom_compat_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
-launch_job "Compat: bloom vs RedisBloom (RESP2)" env RESP_PROTOCOL=2 python3 ci/bloom_compat_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
-launch_job "Migrate: RDB round-trip (RESP3)"     python3 ci/bloom_migrate_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
-launch_job "Migrate: RDB round-trip (RESP2)"     env RESP_PROTOCOL=2 python3 ci/bloom_migrate_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
+# RedisBloom Compat & RDB Migration (RESP3 + RESP2) — only when RedisBloom reference .so is installed
+if [ -f /opt/redisbloom.so ]; then
+  launch_job "Compat: bloom vs RedisBloom (RESP3)" python3 ci/bloom_compat_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
+  launch_job "Compat: bloom vs RedisBloom (RESP2)" env RESP_PROTOCOL=2 python3 ci/bloom_compat_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
+  launch_job "Migrate: RDB round-trip (RESP3)"     python3 ci/bloom_migrate_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
+  launch_job "Migrate: RDB round-trip (RESP2)"     env RESP_PROTOCOL=2 python3 ci/bloom_migrate_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
+fi
 
 # SDK Compat, Eviction/OOM, HA/Multi-Module & 3-node Redis 7 Cluster
 if [ "$REDIS_MAJOR" -ge 7 ]; then
