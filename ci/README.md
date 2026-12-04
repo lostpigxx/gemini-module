@@ -23,6 +23,7 @@ All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisB
 | `ci/run_full_soak.sh` + `ci/soak_full/` | Full-Stack Soak | Standalone 3-module soak framework with 5 scale modes and 8 targeted stress profiles (not run automatically by `run_tests.sh`). | `ci/run_full_soak.sh <mode> [--profile <name>]` |
 | `ci/run_benchmarks.sh` | Microbenchmarks | Builds and runs `bloom_bench`, `json_bench`, and `search_bench`, with optional Markdown report output. | `bash ci/run_benchmarks.sh [--out bench_report.md]` |
 | `ci/search_cluster_bench.py` | Cluster Benchmark | Standalone vs 3-node Cluster benchmark (15k docs, 128d HNSW): throughput, coordination latency, and QTF bandwidth. | `python3 ci/search_cluster_bench.py ./build/redis_search.so` |
+| `ci/head_to_head_bench.py` + `ci/gen_bench_charts.py` | Head-to-Head Benchmark | Reproducible Docker container comparison (`gemini-module` vs `Valkey Bundle 9.0.5` vs `RedisBloom 2.6.25`, optional `Redis Stack`) with SVG chart & report generation. | `python3 ci/head_to_head_bench.py [--redis-stack-image ...]` |
 
 ---
 

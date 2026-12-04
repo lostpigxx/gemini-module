@@ -39,6 +39,44 @@ Clean-room search engine indexing Redis Hash (`ON HASH`) and JSON (`ON JSON`) do
 
 ---
 
+## Head-to-Head Benchmarks
+
+Reproducible Linux container benchmarks (`jemalloc-5.3.0`, pure `127.0.0.1` loopback via `--network container`, Apple M5 Pro arm64) comparing **`gemini-module v1.3.0`** against **`Valkey Bundle 9.0.5`** (`valkey-bloom 1.0.1`, `valkey-json 1.0.2`, `valkey-search 1.0.3`) and **`RedisBloom 2.6.25`**:
+
+| Benchmark | **gemini-module v1.3.0** | Valkey Bundle 9.0.5 | RedisBloom 2.6.25 | Highlight |
+|---|---:|---:|---:|---|
+| `BF.ADD` / `BF.EXISTS` (cap=100k) | **76.7k / 77.3k QPS** (0.018ms P99) | 74.8k / 74.9k QPS | 75.6k / 77.0k QPS | Parity + 5 structures (BF/CF/CMS/Top-K/T-Digest) |
+| `JSON.GET $.path` / JSONPath Filter | **73.7k / 73.8k QPS** (0.021ms P99) | 69.7k / 67.5k QPS | — | **+9.3% faster** JSONPath filter |
+| JSON 100k-int Array (`MEMORY USAGE`) | **0.76 MB** | 1.75 MB | — | **-56.4% memory** (Typed Numeric Arrays) |
+| HNSW 128D Index Throughput | **7,262 docs/s** | 3,379 docs/s | — | **2.15× faster** indexing |
+| HNSW KNN (`ef=64`, QPS / Recall@10 / P99) | **11,561 / 0.758 / 0.12ms** | 5,416 / 0.684 / 0.22ms | — | **2.13× QPS**, +7.4% Recall, **1.8× lower P99** |
+| HNSW KNN (`ef=128`, QPS / Recall@10 / P99) | **7,720 / 0.913 / 0.16ms** | 3,754 / 0.859 / 0.35ms | — | **2.06× QPS**, +5.4% Recall, **2.2× lower P99** |
+| Filtered HNSW KNN (`ef=64`, QPS / P99) | **3,226 QPS (0.36ms)** | 1,096 QPS (1.13ms) | — | **2.94× QPS**, **3.1× lower P99** |
+| 3-Node Cluster Filtered KNN (6 workers) | **10,236 QPS (2.92×)** | 2,273 QPS (0.51×) | — | **4.50× higher** 3-node throughput |
+| 3-Node Cluster BM25 / `FT.AGGREGATE` | **6,730 (4.60×) / 2,882 (4.95×) QPS** | N/A (`TEXT` unsupported) | — | Near-linear 3-node scatter-gather scaling |
+
+<p align="center">
+  <img src="doc/benchmarks/qps_comparison.svg" alt="Throughput Comparison" width="100%"/>
+</p>
+<p align="center">
+  <img src="doc/benchmarks/vector_qps_recall.svg" alt="Vector QPS vs Recall@10" width="100%"/>
+</p>
+<p align="center">
+  <img src="doc/benchmarks/memory_comparison.svg" alt="Memory Footprint Comparison" width="100%"/>
+</p>
+<p align="center">
+  <img src="doc/benchmarks/cluster_scaling.svg" alt="3-Node Cluster Scaling" width="100%"/>
+</p>
+
+> Full tables, raw JSON data, and optional Redis Stack comparison: **[Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md)**. Reproduce in one command:
+> ```bash
+> python3 ci/head_to_head_bench.py
+> # Optional: include official Redis Stack
+> python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.2.0-v18
+> ```
+
+---
+
 ## Quick Start
 
 ### Build
@@ -139,6 +177,6 @@ gemini-module/
 
 - **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md)
 - **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md)
-- **Testing, Benchmarks & Soak Guide**: [ci/README.md](ci/README.md) · [Full-Stack Soak Design](doc/soak/full-stack-soak-design.md)
+- **Testing, Benchmarks & Soak Guide**: [ci/README.md](ci/README.md) · [Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md) · [Full-Stack Soak Design](doc/soak/full-stack-soak-design.md)
 - **Architecture & Roadmaps**: [Project Roadmap](doc/roadmap.md) · [v1.1 Plan](doc/v1.1-development-plan.md) · [Cluster Scatter-Gather RFC](doc/gemini-search/cluster-scatter-gather-design.md)
 - **Release Notes**: [CHANGELOG.md](CHANGELOG.md)
