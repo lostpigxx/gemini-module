@@ -1,0 +1,137 @@
+#include "bitmap_container.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <set>
+#include <vector>
+
+using namespace gemini_bitmap;
+
+namespace {
+
+std::vector<uint16_t> ExtractAll(const Container& c) {
+  std::vector<uint16_t> out(c.Cardinality());
+  ContainerToSortedArray(c, out.data());
+  return out;
+}
+
+}  // namespace
+
+TEST(BitmapContainerTest, ArrayBasicAndPromotionToBitset) {
+  Container c;
+  for (uint32_t i = 0; i < kArrayMaxSize; i++) {
+    ASSERT_TRUE(c.Add(static_cast<uint16_t>(i * 2)));
+  }
+  EXPECT_EQ(c.type, ContainerType::kArray);
+  EXPECT_EQ(c.Cardinality(), kArrayMaxSize);
+  EXPECT_FALSE(c.Add(0));
+  EXPECT_TRUE(c.Contains(0));
+  EXPECT_FALSE(c.Contains(1));
+  EXPECT_EQ(c.Min(), 0);
+  EXPECT_EQ(c.Max(), static_cast<uint16_t>((kArrayMaxSize - 1) * 2));
+
+  // Adding one more promotes to Bitset
+  ASSERT_TRUE(c.Add(1));
+  EXPECT_EQ(c.type, ContainerType::kBitset);
+  EXPECT_EQ(c.Cardinality(), kArrayMaxSize + 1);
+  EXPECT_TRUE(c.Contains(1));
+
+  // Removing one demotes back to Array
+  ASSERT_TRUE(c.Remove(1));
+  EXPECT_EQ(c.type, ContainerType::kArray);
+  EXPECT_EQ(c.Cardinality(), kArrayMaxSize);
+  EXPECT_FALSE(c.Contains(1));
+}
+
+TEST(BitmapContainerTest, RunContainerRangesAndOptimize) {
+  Container c;
+  EXPECT_EQ(c.AddRange(100, 10000), 9901U);
+  EXPECT_EQ(c.type, ContainerType::kRun);
+  EXPECT_EQ(c.Cardinality(), 9901U);
+  EXPECT_EQ(c.Min(), 100);
+  EXPECT_EQ(c.Max(), 10000);
+  EXPECT_EQ(c.Rank(100), 1U);
+  EXPECT_EQ(c.Rank(10000), 9901U);
+  EXPECT_EQ(c.Select(0), 100);
+  EXPECT_EQ(c.Select(500), 600);
+
+  // Split run by removing middle range
+  EXPECT_EQ(c.RemoveRange(500, 599), 100U);
+  EXPECT_EQ(c.Cardinality(), 9801U);
+  EXPECT_FALSE(c.Contains(550));
+  uint16_t next_v = 0;
+  ASSERT_TRUE(c.Next(500, &next_v));
+  EXPECT_EQ(next_v, 600);
+  uint16_t prev_v = 0;
+  ASSERT_TRUE(c.Prev(599, &prev_v));
+  EXPECT_EQ(prev_v, 499);
+
+  // Full container collapses to single 4-byte Run {0, 65535}
+  EXPECT_EQ(c.AddRange(0, 65535), 65536U - 9801U);
+  EXPECT_EQ(c.type, ContainerType::kRun);
+  EXPECT_EQ(c.Cardinality(), 65536U);
+  EXPECT_EQ(c.AsRun()->n_runs, 1U);
+}
+
+TEST(BitmapContainerTest, BitsetConvertToRunAndBack) {
+  Container c;
+  // Create a bitset with multiple runs including boundary 0 and 65535
+  c.AddRange(0, 2000);
+  c.AddRange(5000, 10000);
+  c.AddRange(60000, 65535);
+  c.ConvertToBitset();
+  ASSERT_EQ(c.type, ContainerType::kBitset);
+  auto before = ExtractAll(c);
+
+  c.Optimize();
+  EXPECT_EQ(c.type, ContainerType::kRun);
+  EXPECT_EQ(c.AsRun()->n_runs, 3U);
+  EXPECT_EQ(ExtractAll(c), before);
+}
+
+TEST(BitmapContainerTest, All3x3BinaryOperations) {
+  // Build A and B in each of the 3 container types
+  auto make_set = [](const std::vector<std::pair<uint16_t, uint16_t>>& ranges, ContainerType target) {
+    Container c;
+    for (auto [s, e] : ranges) c.AddRange(s, e);
+    if (target == ContainerType::kArray && c.Cardinality() <= kArrayMaxSize) c.ConvertToArray();
+    else if (target == ContainerType::kBitset) c.ConvertToBitset();
+    else if (target == ContainerType::kRun) c.ConvertToRun();
+    return c;
+  };
+
+  std::vector<std::pair<uint16_t, uint16_t>> ra = {{10, 50}, {100, 200}, {1000, 1500}};
+  std::vector<std::pair<uint16_t, uint16_t>> rb = {{30, 120}, {1400, 2000}, {5000, 5010}};
+
+  std::set<uint16_t> sa, sb;
+  for (auto [s, e] : ra) for (uint32_t v = s; v <= e; v++) sa.insert(static_cast<uint16_t>(v));
+  for (auto [s, e] : rb) for (uint32_t v = s; v <= e; v++) sb.insert(static_cast<uint16_t>(v));
+
+  std::vector<uint16_t> exp_and, exp_or, exp_xor, exp_diff;
+  std::set_intersection(sa.begin(), sa.end(), sb.begin(), sb.end(), std::back_inserter(exp_and));
+  std::set_union(sa.begin(), sa.end(), sb.begin(), sb.end(), std::back_inserter(exp_or));
+  std::set_symmetric_difference(sa.begin(), sa.end(), sb.begin(), sb.end(), std::back_inserter(exp_xor));
+  std::set_difference(sa.begin(), sa.end(), sb.begin(), sb.end(), std::back_inserter(exp_diff));
+
+  ContainerType types[3] = {ContainerType::kArray, ContainerType::kBitset, ContainerType::kRun};
+  for (auto ta : types) {
+    for (auto tb : types) {
+      Container a = make_set(ra, ta);
+      Container b = make_set(rb, tb);
+      EXPECT_EQ(ExtractAll(ContainerAnd(a, b)), exp_and);
+      EXPECT_EQ(ExtractAll(ContainerOr(a, b)), exp_or);
+      EXPECT_EQ(ExtractAll(ContainerXor(a, b)), exp_xor);
+      EXPECT_EQ(ExtractAll(ContainerAndNot(a, b)), exp_diff);
+
+      EXPECT_EQ(ContainerAndCard(a, b), exp_and.size());
+      EXPECT_EQ(ContainerOrCard(a, b), exp_or.size());
+      EXPECT_EQ(ContainerXorCard(a, b), exp_xor.size());
+      EXPECT_EQ(ContainerAndNotCard(a, b), exp_diff.size());
+      EXPECT_TRUE(ContainerIntersects(a, b));
+      EXPECT_FALSE(ContainerIsSubset(a, b));
+      EXPECT_TRUE(ContainerIsSubset(ContainerAnd(a, b), a));
+      EXPECT_TRUE(ContainerIsSubset(ContainerAnd(a, b), b));
+    }
+  }
+}

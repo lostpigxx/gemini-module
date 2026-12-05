@@ -1,0 +1,97 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "bitmap_container.h"
+
+namespace gemini_bitmap {
+
+using DefragAllocFn = void* (*)(void* ctx, void* ptr);
+
+struct Roaring32Stats {
+  uint32_t n_array = 0;
+  uint32_t n_bitset = 0;
+  uint32_t n_run = 0;
+};
+
+// 32-bit Roaring Bitmap: sorted (uint16_t high16 -> Container) table.
+class Roaring32 {
+ public:
+  Roaring32() = default;
+  ~Roaring32() { Clear(); }
+
+  Roaring32(const Roaring32&) = delete;
+  Roaring32& operator=(const Roaring32&) = delete;
+
+  Roaring32(Roaring32&& other) noexcept;
+  Roaring32& operator=(Roaring32&& other) noexcept;
+
+  void Clear();
+  Roaring32 Clone() const;
+
+  bool Empty() const { return size_ == 0; }
+  uint32_t NumContainers() const { return size_; }
+  uint64_t Cardinality() const { return card_; }
+
+  uint16_t KeyAt(uint32_t idx) const { return keys_[idx]; }
+  const Container& ContainerAt(uint32_t idx) const { return containers_[idx]; }
+  Container& ContainerAt(uint32_t idx) { return containers_[idx]; }
+
+  // Direct append for bulk construction (caller guarantees strictly increasing keys & non-empty c).
+  void AppendContainer(uint16_t key, Container&& c);
+
+  // Mutations
+  bool Add(uint32_t x);
+  bool Remove(uint32_t x);
+  bool Flip(uint32_t x);
+  uint64_t AddRange(uint32_t start, uint32_t end);
+  uint64_t RemoveRange(uint32_t start, uint32_t end);
+  int64_t FlipRange(uint32_t start, uint32_t end);
+
+  // Queries
+  bool Contains(uint32_t x) const;
+  uint64_t RangeCardinality(uint32_t start, uint32_t end) const;
+  uint32_t Min() const;
+  uint32_t Max() const;
+  uint64_t Rank(uint32_t x) const;
+  uint32_t Select(uint64_t rank) const;
+  bool Next(uint32_t x, uint32_t* out) const;
+  bool Prev(uint32_t x, uint32_t* out) const;
+
+  void CollectRange(uint32_t start, uint32_t end, uint64_t high_base, bool rev,
+                    uint64_t* skip, uint64_t limit, std::vector<uint64_t>* out) const;
+
+  void Optimize();
+  size_t MemoryUsage() const;
+  void AccumulateStats(Roaring32Stats* stats) const;
+  void Defrag(DefragAllocFn fn, void* ctx);
+
+ private:
+  uint32_t FindKey(uint16_t key) const;
+  void EnsureCap(uint32_t needed);
+  void InsertAt(uint32_t idx, uint16_t key, Container&& c);
+  void EraseAt(uint32_t idx);
+
+  uint16_t* keys_ = nullptr;
+  Container* containers_ = nullptr;
+  uint32_t size_ = 0;
+  uint32_t capacity_ = 0;
+  uint64_t card_ = 0;
+};
+
+// Binary 32-bit Roaring operations
+Roaring32 Roaring32And(const Roaring32& a, const Roaring32& b);
+Roaring32 Roaring32Or(const Roaring32& a, const Roaring32& b);
+Roaring32 Roaring32Xor(const Roaring32& a, const Roaring32& b);
+Roaring32 Roaring32AndNot(const Roaring32& a, const Roaring32& b);
+
+uint64_t Roaring32AndCard(const Roaring32& a, const Roaring32& b);
+uint64_t Roaring32OrCard(const Roaring32& a, const Roaring32& b);
+uint64_t Roaring32XorCard(const Roaring32& a, const Roaring32& b);
+uint64_t Roaring32AndNotCard(const Roaring32& a, const Roaring32& b);
+bool Roaring32Intersects(const Roaring32& a, const Roaring32& b);
+bool Roaring32IsSubset(const Roaring32& a, const Roaring32& b);
+
+}  // namespace gemini_bitmap
