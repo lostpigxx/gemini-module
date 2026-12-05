@@ -135,6 +135,10 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
     env SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" python3 ci/json_soak_test.py "./$BUILD_DIR/redis_json.so"
   launch_job "Soak: gemini-json (${JSON_SOAK_DURATION_SEC:-30}s, RESP2)" \
     env SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/json_soak_test.py "./$BUILD_DIR/redis_json.so"
+  launch_job "Soak: gemini-bitmap (${BITMAP_SOAK_DURATION_SEC:-30}s, RESP3)" \
+    env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" python3 ci/bitmap_soak_test.py "./$BUILD_DIR/redis_bitmap.so"
+  launch_job "Soak: gemini-bitmap (${BITMAP_SOAK_DURATION_SEC:-30}s, RESP2)" \
+    env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/bitmap_soak_test.py "./$BUILD_DIR/redis_bitmap.so"
   launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP3)" \
     env SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" python3 ci/search_soak_test.py "./$BUILD_DIR/redis_search.so"
   launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP2)" \

@@ -55,6 +55,7 @@ jobs:
         env:
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
+          BITMAP_SOAK_DURATION_SEC: "20"
           SEARCH_SOAK_DURATION_SEC: "30"
           CLUSTER_SOAK_DURATION_SEC: "30"
         run: bash ci/run_tests.sh
@@ -81,6 +82,7 @@ jobs:
         env:
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
+          BITMAP_SOAK_DURATION_SEC: "20"
           SEARCH_SOAK_DURATION_SEC: "30"
           CLUSTER_SOAK_DURATION_SEC: "30"
         run: bash ci/run_tests.sh
