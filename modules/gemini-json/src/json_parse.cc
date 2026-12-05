@@ -351,10 +351,11 @@ static bool ParseDoubleFast(const char* first, const char* last, T& out) {
     std::memcpy(parse_buf, first, len);
     parse_buf[len] = '\0';
     char* endptr = nullptr;
-    errno = 0;
     out = std::strtod(parse_buf, &endptr);
     RMFree(heap_buf);
-    return errno != ERANGE && endptr == parse_buf + len && std::isfinite(out);
+    // Overflow returns +/-HUGE_VAL (!isfinite); subnormal underflow (e.g. 1e-308)
+    // sets ERANGE on macOS strtod while still producing a valid finite double.
+    return endptr == parse_buf + len && std::isfinite(out);
   }
 }
 
