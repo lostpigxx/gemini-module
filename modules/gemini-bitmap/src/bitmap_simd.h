@@ -10,9 +10,6 @@
 #elif defined(__AVX2__)
 #include <immintrin.h>
 #define BITMAP_SIMD_AVX2 1
-#elif defined(__SSE2__)
-#include <emmintrin.h>
-#define BITMAP_SIMD_SSE2 1
 #endif
 
 namespace gemini_bitmap {
@@ -30,6 +27,27 @@ inline uint32_t Ctz64(uint64_t x) {
 inline uint32_t Clz64(uint64_t x) {
   return static_cast<uint32_t>(std::countl_zero(x));
 }
+
+#if defined(BITMAP_SIMD_AVX2)
+// Returns four 64-bit lane popcounts for a 256-bit vector using vpshufb + vpsadbw.
+inline __m256i Avx2Popcnt256(__m256i v) {
+  const __m256i lookup = _mm256_setr_epi8(
+      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+  const __m256i low_mask = _mm256_set1_epi8(0x0F);
+  __m256i lo = _mm256_and_si256(v, low_mask);
+  __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), low_mask);
+  __m256i total = _mm256_add_epi8(_mm256_shuffle_epi8(lookup, lo),
+                                  _mm256_shuffle_epi8(lookup, hi));
+  return _mm256_sad_epu8(total, _mm256_setzero_si256());
+}
+
+inline uint32_t Avx2HorizontalSum64(__m256i acc) {
+  alignas(32) uint64_t tmp[4];
+  _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), acc);
+  return static_cast<uint32_t>(tmp[0] + tmp[1] + tmp[2] + tmp[3]);
+}
+#endif
 
 // Compute total popcount of a 1024-word (8 KB) bitset.
 inline uint32_t BitsetPopcnt(const uint64_t* words) {
@@ -49,6 +67,13 @@ inline uint32_t BitsetPopcnt(const uint64_t* words) {
     total += static_cast<uint32_t>(vaddlvq_u16(sum16));
   }
   return total;
+#elif defined(BITMAP_SIMD_AVX2)
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(words + i));
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(v));
+  }
+  return Avx2HorizontalSum64(acc);
 #else
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i += 4) {
@@ -75,6 +100,14 @@ inline uint32_t BitsetAndPopcnt(const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u16(sum16));
   }
   return total;
+#elif defined(BITMAP_SIMD_AVX2)
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
 #else
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i += 4) {
@@ -102,6 +135,14 @@ inline uint32_t BitsetOrPopcnt(const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u16(sum16));
   }
   return total;
+#elif defined(BITMAP_SIMD_AVX2)
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
 #else
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i += 4) {
@@ -129,6 +170,14 @@ inline uint32_t BitsetXorPopcnt(const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u16(sum16));
   }
   return total;
+#elif defined(BITMAP_SIMD_AVX2)
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
 #else
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i += 4) {
@@ -156,6 +205,14 @@ inline uint32_t BitsetAndNotPopcnt(const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u16(sum16));
   }
   return total;
+#elif defined(BITMAP_SIMD_AVX2)
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_andnot_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)),
+                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)));
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
 #else
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i += 4) {
@@ -201,6 +258,14 @@ inline bool BitsetIsSubset(const uint64_t* a, const uint64_t* b) {
     uint64x2_t r1 = vbicq_u64(vld1q_u64(a + i + 2), vld1q_u64(b + i + 2));
     uint64x2_t r = vorrq_u64(r0, r1);
     if ((vgetq_lane_u64(r, 0) | vgetq_lane_u64(r, 1)) != 0) return false;
+  }
+  return true;
+#elif defined(BITMAP_SIMD_AVX2)
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+    __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+    __m256i diff = _mm256_andnot_si256(vb, va);
+    if (!_mm256_testz_si256(diff, diff)) return false;
   }
   return true;
 #else

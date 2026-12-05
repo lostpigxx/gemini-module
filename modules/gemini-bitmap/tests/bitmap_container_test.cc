@@ -188,3 +188,43 @@ TEST(BitmapContainerTest, ConvertToArrayRefusesOverflowingCardinality) {
   EXPECT_EQ(bs.type, ContainerType::kBitset);
   EXPECT_EQ(bs.Cardinality(), 5001U);
 }
+
+TEST(BitmapContainerTest, SimdFusedBitsetOpsMatchScalar) {
+  uint64_t a[kBitsetWords];
+  uint64_t b[kBitsetWords];
+  uint64_t dst[kBitsetWords];
+  uint64_t state = 0x9E3779B97F4A7C15ULL;
+  uint32_t exp_a = 0, exp_and = 0, exp_or = 0, exp_xor = 0, exp_andnot = 0;
+  for (size_t i = 0; i < kBitsetWords; i++) {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    a[i] = state;
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    b[i] = state;
+    exp_a += Popcnt64(a[i]);
+    exp_and += Popcnt64(a[i] & b[i]);
+    exp_or += Popcnt64(a[i] | b[i]);
+    exp_xor += Popcnt64(a[i] ^ b[i]);
+    exp_andnot += Popcnt64(a[i] & ~b[i]);
+  }
+
+  EXPECT_EQ(BitsetPopcnt(a), exp_a);
+  EXPECT_EQ(BitsetAndPopcnt(a, b), exp_and);
+  EXPECT_EQ(BitsetOrPopcnt(a, b), exp_or);
+  EXPECT_EQ(BitsetXorPopcnt(a, b), exp_xor);
+  EXPECT_EQ(BitsetAndNotPopcnt(a, b), exp_andnot);
+  EXPECT_TRUE(BitsetIntersects(a, b));
+  EXPECT_FALSE(BitsetIsSubset(a, b));
+
+  EXPECT_EQ(BitsetAnd(dst, a, b), exp_and);
+  EXPECT_TRUE(BitsetIsSubset(dst, a));
+  EXPECT_TRUE(BitsetIsSubset(dst, b));
+  EXPECT_EQ(BitsetOr(dst, a, b), exp_or);
+  EXPECT_TRUE(BitsetIsSubset(a, dst));
+  EXPECT_EQ(BitsetXor(dst, a, b), exp_xor);
+  EXPECT_EQ(BitsetAndNot(dst, a, b), exp_andnot);
+  EXPECT_FALSE(BitsetIntersects(dst, b));
+}
