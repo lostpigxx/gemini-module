@@ -158,18 +158,20 @@ def start_server(port, workdir, module_path, extra_args=None):
     log_path = os.path.join(workdir, f"server_{port}.log")
     log_f = open(log_path, "wb")
     proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-    for _ in range(200):
+    for _ in range(1200):
         time.sleep(0.1)
         if proc.poll() is not None:
             log_f.close()
             raise RuntimeError(f"redis-server exited early ({proc.returncode}), see {log_path}")
         try:
             c = RespClient("127.0.0.1", port, proto=2, timeout=5)
-            if c.cmd("PING") == "PONG":
+            try:
+                if c.cmd("PING") == "PONG":
+                    return proc, log_f
+            finally:
                 c.close()
-                return proc, log_f
-            c.close()
-        except OSError:
+        except (OSError, RuntimeError):
+            # Retry while Redis is still starting up or replies LOADING for 2GB RDB/AOF.
             pass
     proc.kill()
     log_f.close()
@@ -720,6 +722,11 @@ def main():
         # Run local RB.OPTIMIZE on master to verify canonical digest stays identical on replica
         for k in churn_keys[:10]:
             admin.cmd("RB.OPTIMIZE", k)
+
+        # Persist remaining TTL keys before freezing digest & saving 2GB RDB/AOF so keys
+        # don't expire mid-reload while loading 2GB from disk.
+        for k in admin.cmd("KEYS", "*"):
+            admin.cmd("PERSIST", k)
 
         # Wait for replica to catch up fully
         admin.cmd("WAIT", "1", "30000")
