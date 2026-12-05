@@ -98,7 +98,7 @@ def start_cluster_node(port: int, modules: list[str], node_dir: str) -> subproce
 
 
 def setup_3node_cluster(ports: list[int]) -> list[redis.Redis]:
-    clients = [redis.Redis(host="127.0.0.1", port=p, decode_responses=True) for p in ports]
+    clients = [redis.Redis(host="127.0.0.1", port=p, decode_responses=True, protocol=2) for p in ports]
     ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
     for c, (lo, hi) in zip(clients, ranges):
         c.execute_command("CLUSTER", "ADDSLOTS", *range(lo, hi + 1))
@@ -184,9 +184,9 @@ def main() -> int:
         for i, p in enumerate(ports):
             procs.append(start_cluster_node(p, modules, os.path.join(workdir, f"n{i}")))
         nodes = setup_3node_cluster(ports)
-        nodes_raw = [redis.Redis(host="127.0.0.1", port=p, decode_responses=False) for p in ports]
-        rc = RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=True)
-        rc_raw = RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=False)
+        nodes_raw = [redis.Redis(host="127.0.0.1", port=p, decode_responses=False, protocol=2) for p in ports]
+        rc = RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
+        rc_raw = RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=False, protocol=2)
         node_ids = [n.execute_command("CLUSTER", "MYID") for n in nodes]
 
         print(f"gemini-search cluster soak test: 3 nodes, ports={ports}, duration={duration}s")
