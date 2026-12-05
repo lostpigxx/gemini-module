@@ -99,7 +99,12 @@ def wait_for_bgsave(r, timeout=30):
     while time.monotonic() < deadline:
         if r.execute_command("LASTSAVE") != before:
             return
-        time.sleep(0.1)
+        info = r.execute_command("INFO", "persistence")
+        if isinstance(info, bytes):
+            info = info.decode("utf-8", errors="replace")
+        if "rdb_bgsave_in_progress:0" in info:
+            return
+        time.sleep(0.05)
     raise RuntimeError("BGSAVE did not complete within timeout")
 
 

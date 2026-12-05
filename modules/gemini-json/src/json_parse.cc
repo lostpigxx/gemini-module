@@ -331,8 +331,9 @@ static JsonValue* ParseString(Parser& p) {
   return JsonValue::CreateString(sv.data(), static_cast<uint32_t>(sv.size()));
 }
 
-static bool ParseDoubleFast(const char* first, const char* last, double& out) {
-  if constexpr (requires(const char* a, const char* b, double& d) {
+template <typename T = double>
+static bool ParseDoubleFast(const char* first, const char* last, T& out) {
+  if constexpr (requires(const char* a, const char* b, T& d) {
                   std::from_chars(a, b, d);
                 }) {
     auto [ptr, ec] = std::from_chars(first, last, out);

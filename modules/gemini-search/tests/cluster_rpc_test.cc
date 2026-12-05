@@ -182,17 +182,17 @@ TEST(ClusterRpcTest, PeerKillFastFailAndReconnect) {
   hold_requests.store(true);
   std::atomic<bool> failed_fast{false};
   RpcStatus fail_status = RpcStatus::kOk;
-  std::mutex cb_mu;
-  std::condition_variable cb_cv;
+  auto cb_mu = std::make_shared<std::mutex>();
+  auto cb_cv = std::make_shared<std::condition_variable>();
 
   cli.SendAsync("node_x", "127.0.0.1", port, RpcOpCode::kRpcPing, "inflight", 10000,
-                [&](RpcResponse r) {
+                [&, cb_mu, cb_cv](RpcResponse r) {
                   {
-                    std::lock_guard<std::mutex> lk(cb_mu);
+                    std::lock_guard<std::mutex> lk(*cb_mu);
                     fail_status = r.status;
                     failed_fast.store(true);
                   }
-                  cb_cv.notify_one();
+                  cb_cv->notify_one();
                 });
 
   // Give I/O thread a moment to flush the request, then kill server
@@ -200,8 +200,9 @@ TEST(ClusterRpcTest, PeerKillFastFailAndReconnect) {
   srv->Stop();
 
   {
-    std::unique_lock<std::mutex> lk(cb_mu);
-    ASSERT_TRUE(cb_cv.wait_for(lk, std::chrono::seconds(2), [&]() { return failed_fast.load(); }));
+    std::unique_lock<std::mutex> lk(*cb_mu);
+    ASSERT_TRUE(cb_cv->wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(2),
+                                  [&]() { return failed_fast.load(); }));
   }
   EXPECT_EQ(fail_status, RpcStatus::kDisconnected);
 
@@ -381,18 +382,18 @@ TEST(ClusterRpcTest, MaxInflightQuotaEnforcementAndRecovery) {
   ClusterRpcServer srv;
   srv.SetMaxInflightRequests(2);
 
-  std::mutex held_mu;
-  std::condition_variable held_cv;
+  auto held_mu = std::make_shared<std::mutex>();
+  auto held_cv = std::make_shared<std::condition_variable>();
   std::vector<ClusterRpcServer::ResponseSender> held_senders;
 
-  srv.SetRequestHandler([&](const RpcFrame& req, const std::string& /*ip*/,
-                            ClusterRpcServer::ResponseSender send_resp) {
+  srv.SetRequestHandler([&, held_mu, held_cv](const RpcFrame& req, const std::string& /*ip*/,
+                                              ClusterRpcServer::ResponseSender send_resp) {
     if (req.payload == "hold") {
       {
-        std::lock_guard<std::mutex> lk(held_mu);
+        std::lock_guard<std::mutex> lk(*held_mu);
         held_senders.push_back(std::move(send_resp));
       }
-      held_cv.notify_all();
+      held_cv->notify_all();
     } else {
       send_resp(RpcOpCode::kRpcPong, kRpcFlagNone, "ok:" + req.payload);
     }
@@ -419,9 +420,9 @@ TEST(ClusterRpcTest, MaxInflightQuotaEnforcementAndRecovery) {
 
   // Wait until both requests are held in-flight on server
   {
-    std::unique_lock<std::mutex> lk(held_mu);
-    ASSERT_TRUE(held_cv.wait_for(lk, std::chrono::seconds(2),
-                                 [&]() { return held_senders.size() == 2; }));
+    std::unique_lock<std::mutex> lk(*held_mu);
+    ASSERT_TRUE(held_cv->wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(2),
+                                    [&]() { return held_senders.size() == 2; }));
   }
 
   // 3rd request exceeds server max_inflight=2 -> immediately rejected with 503 error frame
@@ -441,7 +442,7 @@ TEST(ClusterRpcTest, MaxInflightQuotaEnforcementAndRecovery) {
 
   // Release the 2 held senders -> server inflight drops to 0 and recovers cleanly
   {
-    std::lock_guard<std::mutex> lk(held_mu);
+    std::lock_guard<std::mutex> lk(*held_mu);
     for (auto& s : held_senders) {
       s(RpcOpCode::kRpcPong, kRpcFlagNone, "released");
     }
@@ -545,17 +546,17 @@ TEST(ClusterRpcTest, CrossPeerHijackingAndOpcodeMismatchRejected) {
   // that responds with Peer A's request_id (cross-peer hijacking attempt).
   ClusterRpcServer good_srv;
   std::atomic<uint64_t> peer_a_req_id{0};
-  std::mutex hold_mu;
-  std::condition_variable hold_cv;
+  auto hold_mu = std::make_shared<std::mutex>();
+  auto hold_cv = std::make_shared<std::condition_variable>();
   ClusterRpcServer::ResponseSender held_sender;
-  good_srv.SetRequestHandler([&](const RpcFrame& req, const std::string& /*ip*/,
-                                 ClusterRpcServer::ResponseSender send_resp) {
+  good_srv.SetRequestHandler([&, hold_mu, hold_cv](const RpcFrame& req, const std::string& /*ip*/,
+                                                   ClusterRpcServer::ResponseSender send_resp) {
     peer_a_req_id.store(req.header.request_id, std::memory_order_release);
     {
-      std::lock_guard<std::mutex> lk(hold_mu);
+      std::lock_guard<std::mutex> lk(*hold_mu);
       held_sender = std::move(send_resp);
     }
-    hold_cv.notify_all();
+    hold_cv->notify_all();
   });
   ASSERT_TRUE(good_srv.Start("127.0.0.1", 0));
 
@@ -611,25 +612,25 @@ TEST(ClusterRpcTest, CrossPeerHijackingAndOpcodeMismatchRejected) {
   ClusterRpcClient cli;
   ASSERT_TRUE(cli.Start());
 
-  std::mutex a_mu;
-  std::condition_variable a_cv;
+  auto a_mu = std::make_shared<std::mutex>();
+  auto a_cv = std::make_shared<std::condition_variable>();
   bool a_done = false;
   RpcResponse a_resp;
   cli.SendAsync("peer_a", "127.0.0.1", good_srv.BoundPort(), RpcOpCode::kRpcPing, "a", 3000,
-                [&](RpcResponse r) {
+                [&, a_mu, a_cv](RpcResponse r) {
                   {
-                    std::lock_guard<std::mutex> lk(a_mu);
+                    std::lock_guard<std::mutex> lk(*a_mu);
                     a_resp = std::move(r);
                     a_done = true;
                   }
-                  a_cv.notify_all();
+                  a_cv->notify_all();
                 });
 
   // Wait until Peer A's request is received by good_srv
   {
-    std::unique_lock<std::mutex> lk(hold_mu);
-    ASSERT_TRUE(hold_cv.wait_for(lk, std::chrono::seconds(2),
-                                 [&]() { return static_cast<bool>(held_sender); }));
+    std::unique_lock<std::mutex> lk(*hold_mu);
+    ASSERT_TRUE(hold_cv->wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(2),
+                                    [&]() { return static_cast<bool>(held_sender); }));
   }
 
   // Send request to rogue Peer B -> Peer B sends Peer A's request_id -> must fail with kProtocolError
@@ -639,13 +640,14 @@ TEST(ClusterRpcTest, CrossPeerHijackingAndOpcodeMismatchRejected) {
 
   // Peer A must NOT have been completed by Peer B; now release good_srv -> Peer A gets real reply!
   {
-    std::lock_guard<std::mutex> lk(a_mu);
+    std::lock_guard<std::mutex> lk(*a_mu);
     EXPECT_FALSE(a_done);
   }
   held_sender(RpcOpCode::kRpcPong, kRpcFlagNone, "real_a");
   {
-    std::unique_lock<std::mutex> lk(a_mu);
-    ASSERT_TRUE(a_cv.wait_for(lk, std::chrono::seconds(2), [&]() { return a_done; }));
+    std::unique_lock<std::mutex> lk(*a_mu);
+    ASSERT_TRUE(a_cv->wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(2),
+                                 [&]() { return a_done; }));
     EXPECT_EQ(a_resp.status, RpcStatus::kOk);
     EXPECT_EQ(a_resp.payload, "real_a");
   }
@@ -664,24 +666,24 @@ TEST(ClusterRpcTest, CrossPeerHijackingAndOpcodeMismatchRejected) {
 TEST(ClusterRpcTest, OversizedResponseErrorFrameAndLateResponseSenderSafe) {
   // 1. Oversized (>32 MiB) response returns explicit 413 error frame instead of hanging until timeout
   ClusterRpcServer::ResponseSender late_sender;
-  std::mutex late_mu;
-  std::condition_variable late_cv;
+  auto late_mu = std::make_shared<std::mutex>();
+  auto late_cv = std::make_shared<std::condition_variable>();
   bool captured_late = false;
 
   {
     ClusterRpcServer srv;
-    srv.SetRequestHandler([&](const RpcFrame& req, const std::string& /*ip*/,
-                              ClusterRpcServer::ResponseSender send_resp) {
+    srv.SetRequestHandler([&, late_mu, late_cv](const RpcFrame& req, const std::string& /*ip*/,
+                                                ClusterRpcServer::ResponseSender send_resp) {
       if (req.payload == "huge") {
         std::string huge_payload(kMaxRpcPayloadBytes + 64, 'Z');
         send_resp(RpcOpCode::kRpcPong, kRpcFlagNone, std::move(huge_payload));
       } else if (req.payload == "capture") {
         {
-          std::lock_guard<std::mutex> lk(late_mu);
+          std::lock_guard<std::mutex> lk(*late_mu);
           late_sender = std::move(send_resp);
           captured_late = true;
         }
-        late_cv.notify_all();
+        late_cv->notify_all();
       }
     });
     ASSERT_TRUE(srv.Start("127.0.0.1", 0));
@@ -699,8 +701,9 @@ TEST(ClusterRpcTest, OversizedResponseErrorFrameAndLateResponseSenderSafe) {
     cli.SendAsync("n1", "127.0.0.1", srv.BoundPort(), RpcOpCode::kRpcPing, "capture", 5000,
                   [](RpcResponse) {});
     {
-      std::unique_lock<std::mutex> lk(late_mu);
-      ASSERT_TRUE(late_cv.wait_for(lk, std::chrono::seconds(2), [&]() { return captured_late; }));
+      std::unique_lock<std::mutex> lk(*late_mu);
+      ASSERT_TRUE(late_cv->wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(2),
+                                      [&]() { return captured_late; }));
     }
 
     cli.Stop();
