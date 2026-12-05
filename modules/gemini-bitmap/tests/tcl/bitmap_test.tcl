@@ -257,10 +257,68 @@ assert_eq "Existing key intact after failed LOADCHUNK" [redis_command $fd RB.CAR
 assert_err "LOADCHUNK corrupted on new key" {redis_command $fd RB.LOADCHUNK bad_new_key $bad_reset_chunk} "*invalid bitmap chunk*"
 assert_eq "New key not created after failed LOADCHUNK" [redis_command $fd EXISTS bad_new_key] "0"
 
+# 5b. Parameter validation & boundary edge cases
+assert_err "Negative offset rejected" {redis_command $fd RB.ADD bad_in -1} "*unsigned 64-bit*"
+assert_err "Plus-prefixed offset rejected" {redis_command $fd RB.ADD bad_in +1} "*unsigned 64-bit*"
+assert_err "Empty offset rejected" {redis_command $fd RB.ADD bad_in ""} "*unsigned 64-bit*"
+assert_err "UINT64_MAX+1 overflow rejected" {redis_command $fd RB.ADD bad_in 18446744073709551616} "*unsigned 64-bit*"
+assert_err "Non-numeric offset rejected" {redis_command $fd RB.ADD bad_in abc} "*unsigned 64-bit*"
+assert_err "Invalid bit value rejected" {redis_command $fd RB.SET bad_in 10 2} "*0 or 1*"
+assert_err "SETRANGE start > end rejected" {redis_command $fd RB.SETRANGE bad_in 100 50} "*start must be <= end*"
+assert_err "SCAN COUNT 0 rejected" {redis_command $fd RB.SCAN bm64 0 COUNT 0} "*positive integer*"
+assert_eq "SCAN MIN > MAX returns empty" [redis_command $fd RB.SCAN bm64 0 MIN 100 MAX 50] {0 {}}
+
+# UINT64_MAX range, flip, next/prev, and SCAN termination
+set u64_m5 "18446744073709551610"
+assert_eq "SETRANGE at UINT64_MAX" [redis_command $fd RB.SETRANGE bm_u64 $u64_m5 $u64_max] "6"
+assert_eq "NEXT at UINT64_MAX" [redis_command $fd RB.NEXT bm_u64 $u64_max] $u64_max
+assert_eq "PREV at 0 missing" [redis_command $fd RB.PREV bm_u64 0] "(nil)"
+set scan_u64 [redis_command $fd RB.SCAN bm_u64 $u64_m5 COUNT 6]
+assert_eq "SCAN ending at UINT64_MAX resets cursor to 0" [lindex $scan_u64 0] "0"
+assert_eq "SCAN ending at UINT64_MAX count" [llength [lindex $scan_u64 1]] "6"
+assert_eq "FLIPRANGE at UINT64_MAX clears all" [redis_command $fd RB.FLIPRANGE bm_u64 $u64_m5 $u64_max] "0"
+assert_eq "Auto-deleted after FLIPRANGE clears all" [redis_command $fd EXISTS bm_u64] "0"
+
+# RB.OP self-XOR / self-DIFF deletes existing dest; single-source OP; empty IMPORT deletes key
+redis_command $fd RB.ADD dst_del 1 2 3
+assert_eq "OP XOR self clears dst" [redis_command $fd RB.OP XOR dst_del s1 s1] "0"
+assert_eq "OP XOR self deletes dst" [redis_command $fd EXISTS dst_del] "0"
+redis_command $fd RB.ADD dst_del 1 2 3
+assert_eq "OP DIFF self clears dst" [redis_command $fd RB.OP DIFF dst_del s1 s1] "0"
+assert_eq "OP DIFF self deletes dst" [redis_command $fd EXISTS dst_del] "0"
+assert_eq "OP single source AND" [redis_command $fd RB.OP AND dst_single s1] "100"
+assert_eq "OPCARD single source" [redis_command $fd RB.OPCARD OR s1] "100"
+set empty_payload "GMBM\x01\x00\x00\x00\x00"
+assert_eq "IMPORT empty deletes existing key" [redis_command $fd RB.IMPORT dst_single $empty_payload] "OK"
+assert_eq "Key deleted after empty IMPORT" [redis_command $fd EXISTS dst_single] "0"
+
+# RB.RANGE default limit (100,000) truncation
+redis_command $fd RB.SETRANGE bm_lim 0 119999
+set lim_res [redis_command $fd RB.RANGE bm_lim 0 119999]
+assert_eq "RANGE default limit caps at 100000" [llength $lim_res] "100000"
+redis_command $fd DEL bm_lim
+
+# 5c. Build large multi-bitset key (> 96 KB serialized) to exercise real multi-chunk (> 64 KB) AOF rewrite
+for {set c 0} {$c < 12} {incr c} {
+  set base [expr {$c * 65536}]
+  for {set batch 0} {$batch < 4100} {incr batch 1025} {
+    set args [list RB.ADD bm_large]
+    set end_b [expr {min($batch + 1025, 4100)}]
+    for {set j $batch} {$j < $end_b} {incr j} {
+      lappend args [expr {$base + $j * 2}]
+    }
+    redis_command $fd {*}$args
+  }
+}
+assert_eq "Large multi-bitset card" [redis_command $fd RB.CARD bm_large] "49200"
+set large_export [redis_command $fd RB.EXPORT bm_large]
+assert_eq "Large multi-bitset export > 96KB" [expr {[string length $large_export] > 98304}] "1"
+
 # 6. RDB persistence test
 assert_eq "SAVE" [redis_command $fd SAVE] "OK"
 set digest_bm64 [redis_command $fd DEBUG DIGEST-VALUE bm64]
 set digest_bmr  [redis_command $fd DEBUG DIGEST-VALUE bmr]
+set digest_large [redis_command $fd DEBUG DIGEST-VALUE bm_large]
 stop_server $fd
 
 set fd [start_server {}]
@@ -268,8 +326,10 @@ assert_eq "RDB restore bm64 card" [redis_command $fd RB.CARD bm64] "4"
 assert_eq "RDB restore bm64 digest" [redis_command $fd DEBUG DIGEST-VALUE bm64] $digest_bm64
 assert_eq "RDB restore bmr card" [redis_command $fd RB.CARD bmr] "99910"
 assert_eq "RDB restore bmr digest" [redis_command $fd DEBUG DIGEST-VALUE bmr] $digest_bmr
+assert_eq "RDB restore bm_large card" [redis_command $fd RB.CARD bm_large] "49200"
+assert_eq "RDB restore bm_large digest" [redis_command $fd DEBUG DIGEST-VALUE bm_large] $digest_large
 
-# 7. AOF rewrite persistence test (via RB.LOADCHUNK, without RDB preamble)
+# 7. AOF rewrite persistence test (via multi-chunk RB.LOADCHUNK, without RDB preamble)
 redis_command $fd CONFIG SET aof-use-rdb-preamble no
 redis_command $fd CONFIG SET appendonly yes
 for {set i 0} {$i < 50} {incr i} {
@@ -285,6 +345,8 @@ assert_eq "AOF restore bm64 card" [redis_command $fd RB.CARD bm64] "4"
 assert_eq "AOF restore bm64 max" [redis_command $fd RB.MAX bm64] $u64_max
 assert_eq "AOF restore bmr card" [redis_command $fd RB.CARD bmr] "99910"
 assert_eq "AOF restore bmr digest" [redis_command $fd DEBUG DIGEST-VALUE bmr] $digest_bmr
+assert_eq "AOF multi-chunk restore bm_large card" [redis_command $fd RB.CARD bm_large] "49200"
+assert_eq "AOF multi-chunk restore bm_large digest" [redis_command $fd DEBUG DIGEST-VALUE bm_large] $digest_large
 
 stop_server $fd
 file delete -force $tmpdir
