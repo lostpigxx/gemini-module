@@ -240,12 +240,22 @@ RoaringBitmap* BitmapMultiOp(BitmapOpType op, const std::vector<const RoaringBit
 
   if (op == BitmapOpType::kAndOr) {
     if (!inputs[0] || inputs[0]->Empty() || inputs.size() < 2) return AllocBitmap();
-    std::vector<const RoaringBitmap*> rhs(inputs.begin() + 1, inputs.end());
-    RoaringBitmap* uni = BitmapMultiOp(BitmapOpType::kOr, rhs);
-    if (uni->Empty()) return uni;
-    RoaringBitmap* res = BitmapAnd(*inputs[0], *uni);
-    DestroyBitmap(uni);
-    return res;
+    // Avoid materializing a huge RHS union when k1 is selective:
+    // compute (k1 & k2) | (k1 & k3) | ... directly, with early exit if acc == k1.
+    const RoaringBitmap& lhs = *inputs[0];
+    uint64_t lhs_card = lhs.Cardinality();
+    RoaringBitmap* acc = AllocBitmap();
+    for (size_t i = 1; i < inputs.size() && acc->Cardinality() < lhs_card; i++) {
+      if (!inputs[i] || inputs[i]->Empty()) continue;
+      RoaringBitmap* part = BitmapAnd(lhs, *inputs[i]);
+      if (!part->Empty()) {
+        RoaringBitmap* next = BitmapOr(*acc, *part);
+        DestroyBitmap(acc);
+        acc = next;
+      }
+      DestroyBitmap(part);
+    }
+    return acc;
   }
 
   return AllocBitmap();
@@ -278,11 +288,13 @@ uint64_t BitmapAndCard(const RoaringBitmap& a, const RoaringBitmap& b) {
 }
 
 uint64_t BitmapOrCard(const RoaringBitmap& a, const RoaringBitmap& b) {
-  return a.Cardinality() + b.Cardinality() - BitmapAndCard(a, b);
+  uint64_t inter = BitmapAndCard(a, b);
+  return (a.Cardinality() - inter) + b.Cardinality();
 }
 
 uint64_t BitmapXorCard(const RoaringBitmap& a, const RoaringBitmap& b) {
-  return a.Cardinality() + b.Cardinality() - 2 * BitmapAndCard(a, b);
+  uint64_t inter = BitmapAndCard(a, b);
+  return (a.Cardinality() - inter) + (b.Cardinality() - inter);
 }
 
 uint64_t BitmapAndNotCard(const RoaringBitmap& a, const RoaringBitmap& b) {

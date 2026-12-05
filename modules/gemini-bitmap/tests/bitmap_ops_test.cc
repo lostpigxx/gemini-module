@@ -55,3 +55,19 @@ TEST(BitmapOpsTest, MultiWayAndOrXorDiffAndOrNot) {
   double expected_jaccard = 52.0 / 151.0;  // |a & b| = 52, |a | b| = 151
   EXPECT_NEAR(BitmapJaccard(a, b), expected_jaccard, 1e-9);
 }
+
+TEST(BitmapOpsTest, SelectiveAndOrWithNullsAndEarlyExit) {
+  RoaringBitmap small, big1, big2;
+  small.Add(10);
+  small.Add(50000);
+  small.Add((2ULL << 32) + 7);
+  big1.AddRange(0, 100000);
+  big2.AddRange((2ULL << 32), (2ULL << 32) + 1000);
+
+  std::vector<const RoaringBitmap*> inputs = {&small, nullptr, &big1, &big2};
+  RoaringBitmap* res = BitmapMultiOp(BitmapOpType::kAndOr, inputs);
+  EXPECT_EQ(res->Cardinality(), small.Cardinality());
+  EXPECT_EQ(BitmapXorCard(*res, small), 0U);
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAndOr, inputs), small.Cardinality());
+  DestroyBitmap(res);
+}

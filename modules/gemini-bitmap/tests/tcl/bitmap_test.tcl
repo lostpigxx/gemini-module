@@ -221,10 +221,13 @@ assert_eq "COMMAND GETKEYS RB.OP NOT" [redis_command $fd COMMAND GETKEYS RB.OP N
 assert_eq "COMMAND GETKEYS RB.OP AND" [redis_command $fd COMMAND GETKEYS RB.OP AND dst_and s1 s2 s3] {dst_and s1 s2 s3}
 assert_eq "COMMAND GETKEYS RB.OPCARD" [redis_command $fd COMMAND GETKEYS RB.OPCARD AND s1 s2 s3] {s1 s2 s3}
 
+# Self-aliasing RB.OP (dest == k1)
+redis_command $fd RB.SETRANGE s_alias 1 100
+assert_eq "OP AND self-alias" [redis_command $fd RB.OP AND s_alias s_alias s2] "51"
+assert_eq "OP AND self-alias card" [redis_command $fd RB.CARD s_alias] "51"
+assert_eq "OP AND self-alias min" [redis_command $fd RB.MIN s_alias] "50"
+
 # 5. OPTIMIZE, STAT, EXPORT/IMPORT, COPY, WRONGTYPE, Canonical DIGEST
-for {set i 0} {$i < 5000} {incr i} {
-  # Build a bitset via batch RB.ADD chunks
-}
 redis_command $fd RB.ADD bm_a 1 2 3 4 5 6 7 8 9 10
 redis_command $fd RB.SETRANGE bm_b 1 10
 assert_eq "Canonical DIGEST across Array vs Run" \

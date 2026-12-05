@@ -22,7 +22,7 @@ target_include_directories(redis_bitmap PRIVATE
 target_link_libraries(redis_bitmap PRIVATE redis_module_api)
 
 target_compile_options(redis_bitmap PRIVATE
-  -Wall -Wextra -Wpedantic -fno-exceptions -Wno-c++20-designator
+  -Wall -Wextra -Wpedantic -fno-exceptions
 )
 
 set_target_properties(redis_bitmap PROPERTIES
@@ -87,7 +87,7 @@ if(GTest_FOUND)
   )
   target_link_libraries(bitmap_rdb_test PRIVATE redis_module_api GTest::gtest_main)
   target_compile_definitions(bitmap_rdb_test PRIVATE REDIS_BITMAP_TESTING)
-  target_compile_options(bitmap_rdb_test PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
+  target_compile_options(bitmap_rdb_test PRIVATE -Wall -Wextra -Wpedantic)
 
   add_executable(bitmap_fuzz_test EXCLUDE_FROM_ALL
     tests/bitmap_fuzz_test.cc
