@@ -2,25 +2,22 @@
 
 All notable changes to `gemini-module` are documented in this file.
 
-## [Unreleased]
+## [v1.3.0] - 2026-12-05
+
+Production-readiness & performance release resolving all P0/P1/P2/P3 findings from the industrial production readiness audit (`doc/PRODUCTION_READINESS_AUDIT.md`), adding native **Redis 7 + Valkey 9** dual compatibility (single `.so`), native RESP3 Map support, online HNSW tombstone compaction, runtime x86_64 AVX2/FMA CPUID dispatch, Phase 78 search/JSON performance optimizations, reproducible head-to-head benchmarks, and expanded Redis 7 + Valkey 9 CI coverage.
+
+### Cross-Module (Redis 7 & Valkey 9 Dual Compatibility)
+- **Phase 79 — Native Redis 7 (7.2.11) + Valkey 9 (9.0.5 / 9.1.1) Dual Compatibility**:
+  - Exported native `ValkeyModule_OnLoad` alongside `RedisModule_OnLoad` across all three modules (`redis_bloom.so`, `redis_json.so`, `redis_search.so`) so a single `.so` loads natively on both Redis 7 and Valkey 9 (eliminating Valkey's `Legacy Redis Module` notice).
+  - Fixed `getkeys-api` `SIGSEGV` on Valkey 9 (`VM_WrongArity` with `ctx->client == NULL` during `processInputBuffer` key prefetching) in `CMS.MERGE` and `TDIGEST.MERGE` by handling `RedisModule_IsKeysPositionRequest(ctx)` before any argument-error or reply calls.
+  - Added missing `<algorithm>` includes for GCC 14 (Debian 13 / `valkey:9.0.5` & `9.1.1`) and replaced disallowed empty `--dbfilename ""` flags across test harnesses.
+  - Verified full 24/24 CI pass on both **Valkey 9.0.5** and **Valkey 9.1.1**, plus cross-engine **Redis 7.2.11 → Valkey 9.0.5 / 9.1.1** in-place RDB upgrade (all 6 module types + Search `aux_save2`/HNSW/JSON/Alias/Suggest/Synonym/Dict) and live **Redis 7.2.11 Master → Valkey 9.0.5 Replica** full + incremental `PSYNC`.
 
 ### gemini-search (`redis_search.so`)
 - **Phase 78 — Candidate-Driven `AND` Filtering, Zero-Copy Streaming `GROUPBY` & Adaptive Async Offload**:
   - Added `TextIndex::MarkCandidatesMatchingTerm` and flattened `kAnd` evaluation in `QueryEvaluator` to filter candidates in-place after selective `TAG`/`NUMERIC`/`GEO`/`VECTOR` conjuncts (`BM25 + TAG` QPS **605 → 2,793 (+4.61×)**, P99 **2.30ms → 0.44ms**).
   - Added zero-copy streaming `TryStreamingGroupBy` fast path (sync & async `FT.AGGREGATE`) reading `SortableColumn`/`Document::fields` directly without $N \times$ `FieldsCopy()`, plus projected field reads in Cluster Map-Reduce (`FT.AGGREGATE` 1-node 6-worker QPS **583 → 4,941 (+8.48×)**).
   - Enabled adaptive default `ASYNC_MIN_DOCS=5000` while keeping single-term slice queries synchronous on the main thread (1-node 6-worker HNSW KNN **12.2k → 17.3k QPS**, Filtered KNN **3.5k → 11.5k QPS**).
-
-### gemini-json (`redis_json.so`)
-- **Compact 24-Byte `ObjEntry`**: Shrunk `JsonValue::ObjEntry` from 32B to 24B (`<=11B` inline SKO keys, 24-bit heap key lengths), cutting 10k nested-doc memory footprint by **14.6%** (`11.44 MB → 9.77 MB`).
-
-### Benchmarks & Documentation
-- Added reproducible Docker head-to-head benchmark suite (`ci/head_to_head_bench.py`) and zero-dependency SVG chart generator (`ci/gen_bench_charts.py`) comparing `gemini-module` vs `Valkey Bundle 9.0.5` and `RedisBloom 2.6.25`, with charts embedded in `README.md` and full report in `doc/benchmarks/head_to_head_report.md`.
-
-## [v1.3.0] - 2026-12-04
-
-Production-readiness hardening release resolving all P0/P1/P2/P3 findings from the industrial production readiness audit (`doc/PRODUCTION_READINESS_AUDIT.md`), adding full native RESP3 Map support, online HNSW tombstone compaction, runtime x86_64 AVX2/FMA CPUID dispatch, and expanded chaos/regression CI coverage.
-
-### gemini-search (`redis_search.so`)
 - **Production Readiness Hardening (P0/P1/P2/P3 Closure)**:
   - **Fork Deadlock Elimination**: Fixed `SearchAtForkPrepare`/`Parent` lock ordering to eliminate deterministic AB-BA deadlock between `fork()` (`BGSAVE`/`BGREWRITEAOF`/`PSYNC`) and async query / Cluster RPC worker threads.
   - **AOF Preamble Protection**: Enforced `aof-use-rdb-preamble=yes` on `OnLoad` and `CONFIG SET` so `BGREWRITEAOF` always preserves `aux_save2` index/alias/dict/synonym/suggest metadata.
@@ -42,9 +39,12 @@ Production-readiness hardening release resolving all P0/P1/P2/P3 findings from t
 - **RESP3 Map, OOM Guard & Observability**: Returned native RESP3 Maps from `BF.INFO`/`CF.INFO`/`CMS.INFO`/`TOPK.INFO`/`TDIGEST.INFO`, added pre-allocation `maxmemory` guard (`bloom_mem_guard.h`) on oversized `RESERVE`/`INIT` commands, and exposed `INFO modules` metrics.
 
 ### gemini-json (`redis_json.so`)
+- **Compact 24-Byte `ObjEntry`**: Shrunk `JsonValue::ObjEntry` from 32B to 24B (`<=11B` inline SKO keys, 24-bit heap key lengths), cutting 10k nested-doc memory footprint by **14.6%** (`11.44 MB → 9.77 MB`).
 - **Observability & Cluster KeySpecs**: Exposed `INFO modules` metrics (`compat_mode`, `rdb_format`) and fixed `JSON.DEBUG` KeySpecs `(2, 2, 1)` so `JSON.DEBUG MEMORY` enforces Redis Cluster slot routing while `JSON.DEBUG HELP` remains keyless.
 
-### Build, CI & Tooling
+### Build, CI & Benchmarks
+- **Valkey 9 Docker & GitHub Actions CI**: Added `Dockerfile.valkey9` (`valkey/valkey:9.0.5`, configurable `BASE_IMAGE` for `9.1`), updated `ci/run_tests.sh` and `ci/run_all_envs.sh` for dual Redis 7 + Valkey 9 execution, and added the `linux-valkey9` GitHub Actions job.
+- **Head-to-Head Benchmarks & Charts**: Added reproducible Docker head-to-head benchmark suite (`ci/head_to_head_bench.py`) and zero-dependency SVG chart generator (`ci/gen_bench_charts.py`) comparing `gemini-module` vs `Valkey Bundle 9.0.5` and `RedisBloom 2.6.25`, with charts embedded in `README.md` and full report in `doc/benchmarks/head_to_head_report.md`.
 - **Default Release Build**: Defaulted `CMAKE_BUILD_TYPE=Release` in root `CMakeLists.txt` and `Dockerfile.redis7`.
 - **Expanded Verification & Chaos Testing**: Added `ci/search_p0_regression_test.py` (fork deadlock, AOF preamble, OOM, `FT.CONFIG`, `SWAPDB`, Top-K `PSYNC`), `ci/linux_combined_chaos_test.py` (6-node 3M+3R Cluster concurrent `BGSAVE` + live `MIGRATE` + `SIGKILL` failover + RESP3), strict RESP3 assertions in `ci/sdk_compat_test.py`, and expanded Tcl coverage across all three modules; wired `json_cluster_test.py`, `linux_combined_chaos_test.py`, and TSan unit tests into CI and added GitHub Actions workflow.
 

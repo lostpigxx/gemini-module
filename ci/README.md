@@ -2,14 +2,14 @@
 
 This directory contains the CI orchestration scripts, compatibility/migration tests, Cluster integration tests, benchmarks, and soak testing frameworks for `gemini-module`.
 
-All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisBloom 2.6.25** for compatibility and RDB migration checks).
+All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisBloom 2.6.25** for compatibility and RDB migration checks) and **Valkey 9** (**Valkey 9.0.5** and **Valkey 9.1.1**).
 
 ## Script Reference
 
 | Script / Directory | Category | Description | Standalone Usage |
 |---|---|---|---|
-| `ci/run_all_envs.sh` | Docker CI | Builds `Dockerfile.redis7` and runs the full `ci/run_tests.sh` suite inside the container. | `bash ci/run_all_envs.sh` (supports `SOAK_DURATION_SEC=30`) |
-| `ci/run_tests.sh` | Main CI Runner | Stage 1: Normal + ASan (+ TSan concurrency) parallel builds and Google Test. Stage 2: parallel integration, compat, P0/P1 regression, Cluster, combined chaos, and lightweight soak jobs. | Executed in Docker; locally: `BUILD_DIR=build bash ci/run_tests.sh` (requires `/opt/redisbloom.so`) |
+| `ci/run_all_envs.sh` | Docker CI | Builds `Dockerfile.redis7` and `Dockerfile.valkey9` and runs the full `ci/run_tests.sh` suite inside each container. | `bash ci/run_all_envs.sh` (supports `ENVS=valkey9`, `SOAK_DURATION_SEC=30`) |
+| `ci/run_tests.sh` | Main CI Runner | Stage 1: Normal + ASan (+ TSan concurrency) parallel builds and Google Test. Stage 2: parallel integration, compat (when `/opt/redisbloom.so` is present), P0/P1 regression, Cluster, combined chaos, and lightweight soak jobs. | Executed in Docker; locally: `BUILD_DIR=build bash ci/run_tests.sh` (supports `SKIP_BUILD=1`) |
 | `ci/bloom_compat_test.py` | Compat Test | Runs `gemini-bloom` alongside RedisBloom 2.6.25 and diffs `BF.*` responses (RESP2 & RESP3). | `python3 ci/bloom_compat_test.py ./build/redis_bloom.so /opt/redisbloom.so` |
 | `ci/bloom_migrate_test.py` | RDB Migration | 4-way RDB migration (`RedisBloom <-> gemini-bloom`, homogeneous, multi-hop chains) verifying `BF.EXISTS` parity. | `python3 ci/bloom_migrate_test.py ./build/redis_bloom.so /opt/redisbloom.so` |
 | `ci/sdk_compat_test.py` | SDK E2E | End-to-end verification of all 3 modules via `redis-py` high-level APIs with strict RESP2 & RESP3 Map assertions. | `python3 ci/sdk_compat_test.py ./build/redis_bloom.so ./build/redis_json.so ./build/redis_search.so` |
@@ -29,22 +29,25 @@ All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisB
 
 ## Docker CI & Offline Builds
 
-The CI image is defined in [Dockerfile.redis7](../Dockerfile.redis7) (`Redis 7.2.11`, `RedisBloom 2.6.25`). All external dependencies are vendored as tarballs under `deps/`, so the image builds completely offline without network access.
+Two CI images are provided:
+- [Dockerfile.redis7](../Dockerfile.redis7) (`Redis 7.2.11`, `RedisBloom 2.6.25`): all external dependencies are vendored as tarballs under `deps/`, so it builds completely offline without network access.
+- [Dockerfile.valkey9](../Dockerfile.valkey9) (`Valkey 9.0.5` by default; pass `--build-arg BASE_IMAGE=valkey/valkey:9.1` for `9.1.1`): verifies full 24-suite native Valkey 9 compatibility.
 
 ```bash
-# Build and run the full CI suite (default soak: bloom 300s / json 30s / search 60s / cluster 30s)
+# Build and run the full CI suite on Redis 7.2.11
 docker build -f Dockerfile.redis7 -t gemini-module:redis7 .
 docker run --rm gemini-module:redis7
 
-# Run with shorter lightweight soak durations
+# Build and run the full CI suite on Valkey 9.0.5 (or 9.1 via BASE_IMAGE)
+docker build -f Dockerfile.valkey9 -t gemini-module:valkey9 .
 docker run --rm \
   -e SOAK_DURATION_SEC=30 \
   -e JSON_SOAK_DURATION_SEC=30 \
   -e SEARCH_SOAK_DURATION_SEC=30 \
   -e CLUSTER_SOAK_DURATION_SEC=30 \
-  gemini-module:redis7
+  gemini-module:valkey9
 
-# One-step wrapper
+# One-step wrapper (runs both redis7 and valkey9 by default)
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 ```
 

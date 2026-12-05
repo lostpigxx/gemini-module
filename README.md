@@ -1,8 +1,8 @@
 # gemini-module
 
-> **Release `v1.3.0`** · Target: **Redis 7** (baseline 7.2.11) · C++20 · [Changelog](CHANGELOG.md)
+> **Release `v1.3.0`** · Target: **Redis 7** (7.2.11) & **Valkey 9** (9.0.5 / 9.1.1) · C++20 · [Changelog](CHANGELOG.md)
 
-A collection of Redis 7 modules built from scratch in C++20: probabilistic data structures, a SIMD-accelerated JSON engine, and a clean-room full-text, vector, and hybrid search engine with native Redis Cluster support.
+A collection of native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures, a SIMD-accelerated JSON engine, and a clean-room full-text, vector, and hybrid search engine with native Cluster support. Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
 
 ## Modules
 
@@ -106,11 +106,17 @@ cmake --build build_tsan --parallel
 
 </details>
 
-### Load into Redis 7
+### Load into Redis 7 or Valkey 9
 
 ```bash
-# Note: load redis_json.so before redis_search.so when indexing JSON documents (ON JSON)
+# Redis 7 (load redis_json.so before redis_search.so when indexing JSON documents)
 redis-server \
+  --loadmodule ./build/redis_bloom.so \
+  --loadmodule ./build/redis_json.so \
+  --loadmodule ./build/redis_search.so
+
+# Valkey 9 (same .so binaries load natively via ValkeyModule_OnLoad)
+valkey-server \
   --loadmodule ./build/redis_bloom.so \
   --loadmodule ./build/redis_json.so \
   --loadmodule ./build/redis_search.so
@@ -145,8 +151,12 @@ tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/redis_bloom.so
 tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/redis_json.so
 tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/redis_search.so
 
-# Full offline Docker CI (Redis 7.2.11: Normal + ASan builds, GTest, TCL, compat, Cluster, lightweight soak)
+# Full Docker CI (Redis 7.2.11 & Valkey 9.0.5: Normal + ASan + TSan, GTest, TCL, compat, Cluster, chaos, soak)
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
+
+# Test against Valkey 9.1 specifically
+docker build --build-arg BASE_IMAGE=valkey/valkey:9.1 -f Dockerfile.valkey9 -t gemini-module:valkey91 .
+docker run --rm -e SOAK_DURATION_SEC=30 gemini-module:valkey91
 
 # Full-stack 3-module soak smoke test (~60s)
 ci/run_full_soak.sh smoke
@@ -162,6 +172,7 @@ For the full CI script inventory, RedisBloom compatibility & migration tests, Cl
 gemini-module/
 ├── CMakeLists.txt         # Umbrella CMake build
 ├── Dockerfile.redis7      # Offline Redis 7.2.11 CI image
+├── Dockerfile.valkey9     # Valkey 9 (9.0.5 / 9.1) CI image
 ├── ci/                    # CI runner, compat/Cluster tests, benchmarks & soak frameworks
 ├── deps/                  # Vendored tarballs for offline Docker builds
 ├── doc/                   # Roadmaps, RFCs, optimization & soak design docs
