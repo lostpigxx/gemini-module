@@ -750,7 +750,6 @@ int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   uint64_t not_start = 0;
   uint64_t not_end = 0;
-  bool has_not_min = false;
   bool has_not_max = false;
   std::vector<const RoaringBitmap*> inputs;
 
@@ -765,7 +764,6 @@ int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         if (!ParseU64(argv[++i], &not_start)) {
           return RedisModule_ReplyWithError(ctx, "ERR MIN must be an unsigned 64-bit integer");
         }
-        has_not_min = true;
       } else if (MatchCI(opt, "MAX")) {
         if (!ParseU64(argv[++i], &not_end)) {
           return RedisModule_ReplyWithError(ctx, "ERR MAX must be an unsigned 64-bit integer");
@@ -777,9 +775,9 @@ int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
     if (!has_not_max) {
       if (src && src->Max(&not_end)) {
-        // default [0, max_bit]
-      } else if (!has_not_min) {
-        // Empty source and no bounds -> empty result
+        // default [0, max_bit] (or [not_start, max_bit] if MIN was given)
+      } else {
+        // Empty source with no explicit MAX -> empty result
         not_start = 1;
         not_end = 0;
       }
