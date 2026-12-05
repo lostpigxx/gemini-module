@@ -101,6 +101,10 @@ jobs:
           cmake --build build --target redis_bloom redis_json redis_search bloom_test json_test search_test -j$(sysctl -n hw.ncpu)
 
       - name: Build & run ASan/UBSan GTest
+        env:
+          # Homebrew libgtest.a is built without ASan instrumentation, causing
+          # libc++ container-overflow false positives inside GTestIsInitialized().
+          ASAN_OPTIONS: detect_container_overflow=0
         run: |
           cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON
           cmake --build build_asan --target bloom_test json_test search_test -j$(sysctl -n hw.ncpu)
