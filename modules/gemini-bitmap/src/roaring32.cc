@@ -126,16 +126,6 @@ void Roaring32::InsertAt(uint32_t idx, uint16_t key, Container&& c) {
   card_ += cc;
 }
 
-void Roaring32::EraseAt(uint32_t idx) {
-  card_ -= containers_[idx].Cardinality();
-  for (uint32_t i = idx; i + 1 < size_; i++) {
-    keys_[i] = keys_[i + 1];
-    containers_[i] = std::move(containers_[i + 1]);
-  }
-  containers_[size_ - 1].~Container();
-  size_--;
-}
-
 bool Roaring32::Add(uint32_t x) {
   uint16_t hi = static_cast<uint16_t>(x >> 16);
   uint16_t lo = static_cast<uint16_t>(x & 0xFFFFU);

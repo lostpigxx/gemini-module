@@ -296,7 +296,55 @@ assert_eq "Key deleted after empty IMPORT" [redis_command $fd EXISTS dst_single]
 redis_command $fd RB.SETRANGE bm_lim 0 119999
 set lim_res [redis_command $fd RB.RANGE bm_lim 0 119999]
 assert_eq "RANGE default limit caps at 100000" [llength $lim_res] "100000"
-redis_command $fd DEL bm_lim
+# UNLINK exercises FreeEffortBitmap2 + RoaringBitmap::FreeEffort()
+assert_eq "UNLINK bitmap key" [redis_command $fd UNLINK bm_lim] "1"
+
+# Module INFO section callback (redis_bitmap_module.cc)
+set mod_info [redis_command $fd INFO GeminiBitmap]
+assert_eq "INFO GeminiBitmap contains GmBitmap-" [expr {[string first "GmBitmap-" $mod_info] >= 0}] "1"
+
+# Non-existent key fast paths across all commands
+assert_eq "REM missing key" [redis_command $fd RB.REM no_such_key 1 2] "0"
+assert_eq "SET 0 missing key" [redis_command $fd RB.SET no_such_key 10 0] "0"
+assert_eq "CLEARRANGE missing key" [redis_command $fd RB.CLEARRANGE no_such_key 0 100] "0"
+assert_eq "CARD missing key" [redis_command $fd RB.CARD no_such_key] "0"
+assert_eq "MIN missing key" [redis_command $fd RB.MIN no_such_key] "(nil)"
+assert_eq "MAX missing key" [redis_command $fd RB.MAX no_such_key] "(nil)"
+assert_eq "RANK missing key" [redis_command $fd RB.RANK no_such_key 10] "0"
+assert_eq "SELECT missing key" [redis_command $fd RB.SELECT no_such_key 0] "(nil)"
+assert_eq "NEXT missing key" [redis_command $fd RB.NEXT no_such_key 0] "(nil)"
+assert_eq "PREV missing key" [redis_command $fd RB.PREV no_such_key 10] "(nil)"
+assert_eq "RANGE missing key" [redis_command $fd RB.RANGE no_such_key 0 100] {}
+assert_eq "SCAN missing key" [redis_command $fd RB.SCAN no_such_key 0] {0 {}}
+assert_eq "OPTIMIZE missing key" [redis_command $fd RB.OPTIMIZE no_such_key] {0 0}
+assert_eq "STAT missing key" [redis_command $fd RB.STAT no_such_key] "(nil)"
+assert_eq "EXPORT missing key" [redis_command $fd RB.EXPORT no_such_key] "(nil)"
+assert_eq "INTERSECTS missing key" [redis_command $fd RB.INTERSECTS no_such_key s1] "0"
+assert_eq "SUBSET missing lhs" [redis_command $fd RB.SUBSET no_such_key s1] "1"
+assert_eq "SUBSET missing rhs" [redis_command $fd RB.SUBSET s1 no_such_key] "0"
+assert_eq "JACCARD missing keys" [redis_command $fd RB.JACCARD no_such_key no_such_key2] "1"
+
+# Command syntax, bad op, corrupted IMPORT, and arity error paths
+assert_err "IMPORT corrupted payload" {redis_command $fd RB.IMPORT bad_imp "not-a-bitmap"} "*invalid or corrupted*"
+assert_err "OP invalid op name" {redis_command $fd RB.OP BADOP dst s1 s2} "*unsupported operation*"
+assert_err "OPCARD invalid op name" {redis_command $fd RB.OPCARD BADOP s1 s2} "*unsupported operation*"
+assert_err "OPCARD NOT disallowed" {redis_command $fd RB.OPCARD NOT s1} "*unsupported operation*"
+assert_err "OP NOT bad option" {redis_command $fd RB.OP NOT dst s1 FOO 10} "*syntax error*"
+assert_err "OP NOT bad MIN" {redis_command $fd RB.OP NOT dst s1 MIN -5} "*unsigned 64-bit*"
+assert_err "OP NOT bad MAX" {redis_command $fd RB.OP NOT dst s1 MAX -5} "*unsigned 64-bit*"
+assert_err "OP NOT span overflow" {redis_command $fd RB.OP NOT dst s1 MIN 0 MAX 18446744073709551615} "*safety limit*"
+assert_err "RANGE bad syntax" {redis_command $fd RB.RANGE s1 0 10 BOGUS} "*syntax error*"
+assert_err "RANGE bad LIMIT arity" {redis_command $fd RB.RANGE s1 0 10 LIMIT 0} "*syntax error*"
+assert_err "RANGE bad LIMIT val" {redis_command $fd RB.RANGE s1 0 10 LIMIT -1 5} "*unsigned*"
+assert_err "SCAN bad cursor" {redis_command $fd RB.SCAN s1 -1} "*invalid cursor*"
+assert_err "SCAN bad option" {redis_command $fd RB.SCAN s1 0 BOGUS 1} "*syntax error*"
+assert_err "SCAN bad MIN" {redis_command $fd RB.SCAN s1 0 MIN -1} "*unsigned 64-bit*"
+assert_err "SCAN bad MAX" {redis_command $fd RB.SCAN s1 0 MAX -1} "*unsigned 64-bit*"
+assert_err "CLEARRANGE start > end" {redis_command $fd RB.CLEARRANGE s1 50 10} "*start must be <= end*"
+assert_err "FLIPRANGE start > end" {redis_command $fd RB.FLIPRANGE s1 50 10} "*start must be <= end*"
+assert_err "FLIPRANGE span overflow" {redis_command $fd RB.FLIPRANGE s1 0 18446744073709551615} "*safety limit*"
+assert_err "Wrong arity ADD" {redis_command $fd RB.ADD s1} "*wrong number of arguments*"
+assert_err "Wrong arity SET odd" {redis_command $fd RB.SET s1 1} "*wrong number of arguments*"
 
 # 5c. Build large multi-bitset key (> 96 KB serialized) to exercise real multi-chunk (> 64 KB) AOF rewrite
 for {set c 0} {$c < 12} {incr c} {

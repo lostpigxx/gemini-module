@@ -72,7 +72,6 @@ class Roaring32 {
   uint32_t FindKey(uint16_t key) const;
   void EnsureCap(uint32_t needed);
   void InsertAt(uint32_t idx, uint16_t key, Container&& c);
-  void EraseAt(uint32_t idx);
 
   uint16_t* keys_ = nullptr;
   Container* containers_ = nullptr;

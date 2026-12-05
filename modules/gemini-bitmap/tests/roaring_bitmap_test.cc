@@ -278,3 +278,27 @@ TEST(RoaringBitmapTest, LargeScaleMillionBitsAndMultiChunkReplay) {
   replayed.Optimize();
   EXPECT_EQ(replayed.Cardinality(), bm.Cardinality());
 }
+
+TEST(RoaringBitmapTest, MoveConstructFreeEffortAndRoaring32Helpers) {
+  Roaring32 r1, r2;
+  EXPECT_TRUE(r1.Flip(10));
+  EXPECT_TRUE(r1.Flip(70000));
+  EXPECT_FALSE(r1.Flip(10));
+  EXPECT_EQ(r1.Cardinality(), 1U);
+  r2.Add(70000);
+  r2.Add(80000);
+
+  EXPECT_EQ(Roaring32OrCard(r1, r2), 2U);
+  EXPECT_EQ(Roaring32XorCard(r1, r2), 1U);
+  EXPECT_EQ(Roaring32AndNotCard(r2, r1), 1U);
+
+  RoaringBitmap bm;
+  bm.Add(1);
+  bm.Add((5ULL << 32) + 9);
+  EXPECT_GE(bm.FreeEffort(), 2U);
+
+  RoaringBitmap moved(std::move(bm));
+  EXPECT_TRUE(bm.Empty());
+  EXPECT_EQ(moved.Cardinality(), 2U);
+  EXPECT_TRUE(moved.Contains((5ULL << 32) + 9));
+}

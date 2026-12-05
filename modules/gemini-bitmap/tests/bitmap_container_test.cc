@@ -272,3 +272,27 @@ TEST(BitmapContainerTest, BitsetConvertToRunWordBoundaries) {
   EXPECT_EQ(full.Min(), 0);
   EXPECT_EQ(full.Max(), 65535);
 }
+
+TEST(BitmapContainerTest, ContainerPointFlipAcrossTypes) {
+  Container c;
+  EXPECT_TRUE(c.Flip(42));
+  EXPECT_TRUE(c.Contains(42));
+  EXPECT_FALSE(c.Flip(42));
+  EXPECT_TRUE(c.Empty());
+
+  // Run container flip
+  c.AddRange(10, 50);
+  ASSERT_EQ(c.type, ContainerType::kRun);
+  EXPECT_FALSE(c.Flip(30));
+  EXPECT_FALSE(c.Contains(30));
+  EXPECT_TRUE(c.Flip(30));
+  EXPECT_TRUE(c.Contains(30));
+
+  // Bitset container flip
+  c.ConvertToBitset();
+  ASSERT_EQ(c.type, ContainerType::kBitset);
+  EXPECT_TRUE(c.Flip(100));
+  EXPECT_TRUE(c.Contains(100));
+  EXPECT_FALSE(c.Flip(100));
+  EXPECT_FALSE(c.Contains(100));
+}

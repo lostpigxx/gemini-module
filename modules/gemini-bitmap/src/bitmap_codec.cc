@@ -79,13 +79,6 @@ class Reader {
     return true;
   }
 
-  bool GetBytes(void* dst, size_t n) {
-    if (Remaining() < n) return false;
-    std::memcpy(dst, data_ + pos_, n);
-    pos_ += n;
-    return true;
-  }
-
  private:
   const char* data_;
   size_t len_;

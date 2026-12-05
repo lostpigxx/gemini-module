@@ -139,3 +139,109 @@ TEST_F(BitmapRdbTest, LargeScaleMultiShardRdbDigestAndDefrag) {
   FreeBitmap(bm);
   FreeBitmap(loaded);
 }
+
+TEST_F(BitmapRdbTest, MalformedRdbContentValidationAndTypeCallbacks) {
+  // 1. Non-increasing high32 shards rejected
+  {
+    MockRdbStream s;
+    RedisModule_SaveUnsigned(s.IO(), 2);   // num_shards = 2
+    RedisModule_SaveUnsigned(s.IO(), 5);   // shard 0 high32 = 5
+    RedisModule_SaveUnsigned(s.IO(), 1);   // n_containers = 1
+    RedisModule_SaveUnsigned(s.IO(), 0);   // key16 = 0
+    RedisModule_SaveUnsigned(s.IO(), 0);   // kArray
+    RedisModule_SaveUnsigned(s.IO(), 1);   // count = 1
+    uint16_t v = 1;
+    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(&v), sizeof(v));
+    RedisModule_SaveUnsigned(s.IO(), 5);   // shard 1 high32 = 5 (duplicate/non-increasing!)
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    s.Rewind();
+    EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
+  }
+
+  // 2. Non-increasing key16 containers rejected
+  {
+    MockRdbStream s;
+    RedisModule_SaveUnsigned(s.IO(), 1);   // num_shards = 1
+    RedisModule_SaveUnsigned(s.IO(), 0);   // high32 = 0
+    RedisModule_SaveUnsigned(s.IO(), 2);   // n_containers = 2
+    RedisModule_SaveUnsigned(s.IO(), 10);  // key16 = 10
+    RedisModule_SaveUnsigned(s.IO(), 0);   // kArray
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    uint16_t v = 1;
+    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(&v), sizeof(v));
+    RedisModule_SaveUnsigned(s.IO(), 5);   // key16 = 5 (< 10)
+    s.Rewind();
+    EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
+  }
+
+  // 3. Unsorted Array elements rejected
+  {
+    MockRdbStream s;
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 0);   // kArray
+    RedisModule_SaveUnsigned(s.IO(), 2);
+    uint16_t bad_vals[2] = {50, 10};
+    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(bad_vals), sizeof(bad_vals));
+    s.Rewind();
+    EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
+  }
+
+  // 4. Bitset popcount mismatch rejected
+  {
+    MockRdbStream s;
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 1);   // kBitset
+    RedisModule_SaveUnsigned(s.IO(), 5000);
+    uint64_t words[kBitsetWords] = {};     // actual popcnt = 0 != 5000
+    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(words), sizeof(words));
+    s.Rewind();
+    EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
+  }
+
+  // 5. Overlapping / adjacent RunContainer runs rejected
+  {
+    MockRdbStream s;
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 2);   // kRun
+    RedisModule_SaveUnsigned(s.IO(), 2);
+    Run16 bad_runs[2] = {{10, 5}, {16, 3}};  // adjacent (end+1 == 16)
+    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(bad_runs), sizeof(bad_runs));
+    s.Rewind();
+    EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
+  }
+
+  // 6. Unknown container tag rejected
+  {
+    MockRdbStream s;
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 99);  // invalid tag
+    s.Rewind();
+    EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
+  }
+
+  // 7. Type callbacks: FreeEffortBitmap2, BitmapMemUsage2, CopyBitmap2
+  RoaringBitmap bm;
+  bm.Add(1);
+  bm.Add((3ULL << 32) + 2);
+  EXPECT_EQ(FreeEffortBitmap2(nullptr, nullptr), 1U);
+  EXPECT_GE(FreeEffortBitmap2(nullptr, &bm), 2U);
+  EXPECT_EQ(BitmapMemUsage2(nullptr, nullptr, 0), 0U);
+  EXPECT_GT(BitmapMemUsage2(nullptr, &bm, 0), 0U);
+  EXPECT_EQ(CopyBitmap2(nullptr, nullptr), nullptr);
+  void* cp = CopyBitmap2(nullptr, &bm);
+  ASSERT_NE(cp, nullptr);
+  EXPECT_EQ(static_cast<RoaringBitmap*>(cp)->Cardinality(), 2U);
+  FreeBitmap(cp);
+}
