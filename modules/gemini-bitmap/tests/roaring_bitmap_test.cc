@@ -126,4 +126,22 @@ TEST(RoaringBitmapTest, CodecRoundTripAndChunkedReplay) {
   // Malformed payloads safely rejected
   EXPECT_EQ(DecodeBitmap("", 0), nullptr);
   EXPECT_EQ(DecodeBitmap(enc.data(), enc.size() - 1), nullptr);
+
+  // Corrupted reset chunk must leave existing bitmap intact (atomic ApplyBitmapChunk)
+  RoaringBitmap existing;
+  existing.Add(42);
+  existing.Add((2ULL << 32) + 7);
+  std::string bad_chunk = chunks[0];
+  ASSERT_GT(bad_chunk.size(), 8U);
+  bad_chunk.pop_back();  // Truncate last byte of a reset chunk
+  EXPECT_FALSE(ApplyBitmapChunk(&existing, bad_chunk.data(), bad_chunk.size()));
+  EXPECT_EQ(existing.Cardinality(), 2U);
+  EXPECT_TRUE(existing.Contains(42));
+  EXPECT_TRUE(existing.Contains((2ULL << 32) + 7));
+
+  // Unknown flag bits must be rejected without mutating bitmap
+  std::string bad_flags = chunks[0];
+  bad_flags[5] = static_cast<char>(0x80 | 0x01);
+  EXPECT_FALSE(ApplyBitmapChunk(&existing, bad_flags.data(), bad_flags.size()));
+  EXPECT_EQ(existing.Cardinality(), 2U);
 }

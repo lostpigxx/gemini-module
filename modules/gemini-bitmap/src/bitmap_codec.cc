@@ -318,10 +318,16 @@ bool ApplyBitmapChunk(RoaringBitmap* bm, const char* data, size_t len) {
   if (!r.GetU32(&magic) || magic != kBitmapWireMagic) return false;
   if (!r.GetU8(&ver) || ver != kBitmapWireVersion) return false;
   if (!r.GetU8(&flags)) return false;
+  if ((flags & ~kChunkFlagReset) != 0) return false;
 
-  if (flags & kChunkFlagReset) {
-    bm->Clear();
-  }
+  // Stage and validate all records before mutating `bm` so malformed chunks
+  // never partially overwrite or wipe an existing key.
+  struct ChunkRecord {
+    uint32_t high32;
+    uint16_t key16;
+    Container container;
+  };
+  std::vector<ChunkRecord> records;
 
   while (!r.AtEnd()) {
     uint32_t high32 = 0;
@@ -329,6 +335,17 @@ bool ApplyBitmapChunk(RoaringBitmap* bm, const char* data, size_t len) {
     if (!r.GetU32(&high32) || !r.GetU16(&key16)) return false;
     Container c;
     if (!DecodeContainer(&r, &c)) return false;
+    records.push_back(ChunkRecord{high32, key16, std::move(c)});
+  }
+
+  if (flags & kChunkFlagReset) {
+    bm->Clear();
+  }
+
+  for (auto& rec : records) {
+    uint32_t high32 = rec.high32;
+    uint16_t key16 = rec.key16;
+    Container& c = rec.container;
     // Merge container into bm (strictly increasing in AOF rewrite, but safe for arbitrary order too).
     if (high32 == 0) {
       Roaring32& low = bm->LowShard();
@@ -356,7 +373,8 @@ bool ApplyBitmapChunk(RoaringBitmap* bm, const char* data, size_t len) {
         shard.AppendContainer(key16, std::move(c));
         bm->AppendHighShard(high32, std::move(shard));
       } else {
-        // Out-of-order shard: merge via BitmapOr
+        // Out-of-order shard: ensure total_card_ is up-to-date before BitmapOr
+        bm->RecomputeCardinality();
         RoaringBitmap single;
         Roaring32 shard;
         shard.AppendContainer(key16, std::move(c));

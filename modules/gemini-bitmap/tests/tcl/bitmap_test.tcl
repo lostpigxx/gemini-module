@@ -244,6 +244,13 @@ assert_err "WRONGTYPE on GET" {redis_command $fd RB.GET strkey 1} "*WRONGTYPE*"
 assert_err "WRONGTYPE on ADD" {redis_command $fd RB.ADD strkey 1} "*WRONGTYPE*"
 assert_err "DoS range guard" {redis_command $fd RB.SETRANGE bad 0 18446744073709551615} "*safety limit*"
 
+# Corrupted RB.LOADCHUNK with reset flag must not wipe existing key or leave partial new key
+set bad_reset_chunk "GMBM\x01\x01\x00\x00\x00\x00\x00\x00\x00"
+assert_err "LOADCHUNK corrupted on existing key" {redis_command $fd RB.LOADCHUNK bm64 $bad_reset_chunk} "*invalid bitmap chunk*"
+assert_eq "Existing key intact after failed LOADCHUNK" [redis_command $fd RB.CARD bm64] "4"
+assert_err "LOADCHUNK corrupted on new key" {redis_command $fd RB.LOADCHUNK bad_new_key $bad_reset_chunk} "*invalid bitmap chunk*"
+assert_eq "New key not created after failed LOADCHUNK" [redis_command $fd EXISTS bad_new_key] "0"
+
 # 6. RDB persistence test
 assert_eq "SAVE" [redis_command $fd SAVE] "OK"
 set digest_bm64 [redis_command $fd DEBUG DIGEST-VALUE bm64]
