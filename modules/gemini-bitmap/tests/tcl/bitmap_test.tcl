@@ -214,6 +214,9 @@ assert_eq "OP AND card" [redis_command $fd RB.CARD dst_and] "21"
 assert_eq "SUBSET true" [redis_command $fd RB.SUBSET dst_and s1] "1"
 assert_eq "OP NOT with bounds" [redis_command $fd RB.OP NOT dst_not s1 MIN 1 MAX 120] "20"
 assert_eq "OP NOT min" [redis_command $fd RB.MIN dst_not] "101"
+assert_eq "COMMAND GETKEYS RB.OP NOT" [redis_command $fd COMMAND GETKEYS RB.OP NOT dst_not s1 MIN 1 MAX 120] {dst_not s1}
+assert_eq "COMMAND GETKEYS RB.OP AND" [redis_command $fd COMMAND GETKEYS RB.OP AND dst_and s1 s2 s3] {dst_and s1 s2 s3}
+assert_eq "COMMAND GETKEYS RB.OPCARD" [redis_command $fd COMMAND GETKEYS RB.OPCARD AND s1 s2 s3] {s1 s2 s3}
 
 # 5. OPTIMIZE, STAT, EXPORT/IMPORT, COPY, WRONGTYPE, Canonical DIGEST
 for {set i 0} {$i < 5000} {incr i} {

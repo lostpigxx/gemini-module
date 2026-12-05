@@ -982,28 +982,14 @@ int RegisterMultiKeySpecs(RedisModuleCtx* ctx) {
   }
 
   // RB.OP <op> dest k1 [k2 ...]
+  // NOTE: Do NOT attach a static FK_RANGE(pos=3..-1) key_spec here, because
+  // `RB.OP NOT dest src [MIN s] [MAX e]` has non-key option arguments after
+  // `src`. Leaving key_specs unset lets Redis 7 / Valkey 9 delegate key
+  // extraction to `getkeys-api` in CmdOp for Cluster, ACLs, and COMMAND GETKEYS.
   if (RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, "RB.OP")) {
-    static RedisModuleCommandKeySpec kSpecs[3] = {};
-    kSpecs[0].flags = REDISMODULE_CMD_KEY_OW | REDISMODULE_CMD_KEY_UPDATE;
-    kSpecs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-    kSpecs[0].bs.index.pos = 2;
-    kSpecs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
-    kSpecs[0].fk.range.lastkey = 0;
-    kSpecs[0].fk.range.keystep = 1;
-    kSpecs[0].fk.range.limit = 0;
-
-    kSpecs[1].flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
-    kSpecs[1].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-    kSpecs[1].bs.index.pos = 3;
-    kSpecs[1].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
-    kSpecs[1].fk.range.lastkey = -1;
-    kSpecs[1].fk.range.keystep = 1;
-    kSpecs[1].fk.range.limit = 0;
-
     RedisModuleCommandInfo info = {};
     info.version = REDISMODULE_COMMAND_INFO_VERSION;
     info.arity = -4;
-    info.key_specs = kSpecs;
     if (RedisModule_SetCommandInfo(cmd, &info) == REDISMODULE_ERR) return REDISMODULE_ERR;
   }
 
