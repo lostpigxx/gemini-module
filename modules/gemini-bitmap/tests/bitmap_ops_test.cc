@@ -71,3 +71,48 @@ TEST(BitmapOpsTest, SelectiveAndOrWithNullsAndEarlyExit) {
   EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAndOr, inputs), small.Cardinality());
   DestroyBitmap(res);
 }
+
+TEST(BitmapOpsTest, EdgeCasesEmptySingleSelfOpsAndLargeAlgebra) {
+  RoaringBitmap empty1, empty2;
+  EXPECT_DOUBLE_EQ(BitmapJaccard(empty1, empty2), 1.0);
+  EXPECT_TRUE(BitmapIsSubset(empty1, empty2));
+  EXPECT_FALSE(BitmapIntersects(empty1, empty2));
+
+  // Large multi-container 64-bit bitmaps (Bitset + Run + Array)
+  RoaringBitmap a, b, c;
+  for (uint64_t i = 0; i < 200000; i += 2) a.Add(i);       // 100k evens (Bitsets)
+  for (uint64_t i = 0; i < 200000; i += 3) b.Add(i);       // 66,667 mults of 3 (Bitsets)
+  c.AddRange(50000, 150000);                               // 100,001 contiguous (Runs)
+  a.Add((10ULL << 32) + 1);
+  b.Add((10ULL << 32) + 1);
+  c.Add((10ULL << 32) + 1);
+
+  EXPECT_DOUBLE_EQ(BitmapJaccard(a, empty1), 0.0);
+  EXPECT_TRUE(BitmapIsSubset(empty1, a));
+  EXPECT_FALSE(BitmapIsSubset(a, empty1));
+
+  // Self XOR / DIFF yield empty
+  RoaringBitmap* self_xor = BitmapMultiOp(BitmapOpType::kXor, {&a, &a});
+  EXPECT_TRUE(self_xor->Empty());
+  DestroyBitmap(self_xor);
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kXor, {&a, &a}), 0U);
+
+  RoaringBitmap* self_diff = BitmapMultiOp(BitmapOpType::kDiff, {&a, &a});
+  EXPECT_TRUE(self_diff->Empty());
+  DestroyBitmap(self_diff);
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kDiff, {&a, &a}), 0U);
+
+  // Single input ops
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAnd, {&a}), a.Cardinality());
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kOr, {&a}), a.Cardinality());
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAndOr, {&a}), 0U);
+
+  // Verify materialized vs zero-materialization cards across all ops on large bitmaps
+  std::vector<const RoaringBitmap*> all = {&a, &b, &c};
+  for (BitmapOpType op : {BitmapOpType::kAnd, BitmapOpType::kOr, BitmapOpType::kXor,
+                          BitmapOpType::kDiff, BitmapOpType::kAndOr}) {
+    RoaringBitmap* mat = BitmapMultiOp(op, all);
+    EXPECT_EQ(mat->Cardinality(), BitmapMultiOpCard(op, all));
+    DestroyBitmap(mat);
+  }
+}

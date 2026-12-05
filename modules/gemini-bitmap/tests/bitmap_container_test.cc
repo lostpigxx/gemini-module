@@ -228,3 +228,47 @@ TEST(BitmapContainerTest, SimdFusedBitsetOpsMatchScalar) {
   EXPECT_EQ(BitsetAndNot(dst, a, b), exp_andnot);
   EXPECT_FALSE(BitsetIntersects(dst, b));
 }
+
+TEST(BitmapContainerTest, BitsetConvertToRunWordBoundaries) {
+  // Test tricky 64-bit word boundary patterns in ConvertToRun():
+  // - bit 0=0, bit 63=1 extending into next word
+  // - single-bit runs at 0, 63, 64, 127, 128, 65535
+  // - runs spanning multiple full words [62..193]
+  const std::vector<std::pair<uint16_t, uint16_t>> ranges = {
+      {0, 0},
+      {63, 64},
+      {66, 66},
+      {127, 127},
+      {129, 256},
+      {511, 576},
+      {65471, 65535},
+  };
+
+  Container c;
+  std::vector<uint16_t> expected;
+  for (auto [s, e] : ranges) {
+    c.AddRange(s, e);
+    for (uint32_t v = s; v <= e; v++) expected.push_back(static_cast<uint16_t>(v));
+  }
+  c.ConvertToBitset();
+  ASSERT_EQ(c.type, ContainerType::kBitset);
+  ASSERT_EQ(ExtractAll(c), expected);
+
+  c.ConvertToRun();
+  ASSERT_EQ(c.type, ContainerType::kRun);
+  EXPECT_EQ(c.AsRun()->n_runs, ranges.size());
+  EXPECT_EQ(c.Cardinality(), expected.size());
+  EXPECT_EQ(ExtractAll(c), expected);
+
+  // Full container [0..65535] as Bitset -> single Run {0, 65535}
+  Container full;
+  full.AddRange(0, 65535);
+  full.ConvertToBitset();
+  ASSERT_EQ(full.type, ContainerType::kBitset);
+  full.ConvertToRun();
+  ASSERT_EQ(full.type, ContainerType::kRun);
+  EXPECT_EQ(full.AsRun()->n_runs, 1U);
+  EXPECT_EQ(full.Cardinality(), 65536U);
+  EXPECT_EQ(full.Min(), 0);
+  EXPECT_EQ(full.Max(), 65535);
+}

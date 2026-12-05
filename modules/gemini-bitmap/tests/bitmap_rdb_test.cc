@@ -102,3 +102,40 @@ TEST_F(BitmapRdbTest, DefragRelocatesAllAllocationsSafely) {
   FreeBitmap(bm);
   FreeBitmap(expected);
 }
+
+TEST_F(BitmapRdbTest, LargeScaleMultiShardRdbDigestAndDefrag) {
+  void* mem = RMAlloc(sizeof(RoaringBitmap));
+  auto* bm = new (mem) RoaringBitmap();
+
+  // 16 dense Bitset containers in low shard + Run containers + 500 high shards
+  for (uint64_t i = 0; i < 524288ULL; i++) bm->Add(i * 2);
+  bm->AddRange(2000000ULL, 2500000ULL);
+  for (uint64_t s = 1; s <= 500; s++) {
+    bm->Add((s << 32) + s);
+    bm->AddRange((s << 32) + 10000, (s << 32) + 10100);
+  }
+
+  MockRdbStream stream;
+  RdbSaveBitmap(stream.IO(), bm);
+  stream.Rewind();
+
+  void* loaded_ptr = RdbLoadBitmap(stream.IO(), kBitmapRdbEncVer);
+  ASSERT_NE(loaded_ptr, nullptr);
+  auto* loaded = static_cast<RoaringBitmap*>(loaded_ptr);
+  EXPECT_EQ(loaded->Cardinality(), bm->Cardinality());
+  EXPECT_EQ(loaded->HighShardCount(), 500U);
+  EXPECT_EQ(BitmapXorCard(*bm, *loaded), 0U);
+
+  // Canonical digest must match before & after Optimize() and DefragBitmap()
+  MockDigest d1, d2;
+  DigestBitmap(d1.Handle(), bm);
+  loaded->Optimize();
+  void* ptr = loaded;
+  EXPECT_EQ(DefragBitmap(nullptr, nullptr, &ptr), 0);
+  loaded = static_cast<RoaringBitmap*>(ptr);
+  DigestBitmap(d2.Handle(), loaded);
+  EXPECT_EQ(d1.bytes, d2.bytes);
+
+  FreeBitmap(bm);
+  FreeBitmap(loaded);
+}
