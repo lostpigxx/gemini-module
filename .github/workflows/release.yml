@@ -27,7 +27,7 @@ jobs:
       - name: Build Release modules
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target redis_bloom redis_json redis_search -j
+          cmake --build build --target redis_bloom redis_json redis_search redis_bitmap -j
 
       - name: Package tarball
         env:
@@ -36,7 +36,7 @@ jobs:
         run: |
           pkg="gemini-module-${TAG}-${ARTIFACT}"
           mkdir -p "dist/${pkg}"
-          cp build/redis_bloom.so build/redis_json.so build/redis_search.so "dist/${pkg}/"
+          cp build/redis_bloom.so build/redis_json.so build/redis_search.so build/redis_bitmap.so "dist/${pkg}/"
           cp LICENSE README.md CHANGELOG.md "dist/${pkg}/"
           COPYFILE_DISABLE=1 tar -czf "dist/${pkg}.tar.gz" -C dist "${pkg}"
           rm -rf "dist/${pkg}"
