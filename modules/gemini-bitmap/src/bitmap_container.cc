@@ -410,6 +410,7 @@ void Container::ConvertToArray() {
     Destroy();
     return;
   }
+  if (card > kArrayMaxSize) return;
   auto* ac = AllocArray(static_cast<uint16_t>(card));
   ContainerToSortedArray(*this, ac->data);
   ac->size = static_cast<uint16_t>(card);

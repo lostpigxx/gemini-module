@@ -170,3 +170,21 @@ TEST(BitmapContainerTest, RunContainerDegenerationNormalizesConsistently) {
   EXPECT_EQ(u.Cardinality(), 3000U);
   EXPECT_EQ(u.type, ContainerType::kArray);
 }
+
+TEST(BitmapContainerTest, ConvertToArrayRefusesOverflowingCardinality) {
+  Container run;
+  run.AddRange(0, 5000);
+  ASSERT_EQ(run.type, ContainerType::kRun);
+  ASSERT_EQ(run.Cardinality(), 5001U);
+  run.ConvertToArray();  // Must be a safe no-op, not heap overflow
+  EXPECT_EQ(run.type, ContainerType::kRun);
+  EXPECT_EQ(run.Cardinality(), 5001U);
+
+  Container bs;
+  bs.AddRange(0, 5000);
+  bs.ConvertToBitset();
+  ASSERT_EQ(bs.type, ContainerType::kBitset);
+  bs.ConvertToArray();  // Must be a safe no-op
+  EXPECT_EQ(bs.type, ContainerType::kBitset);
+  EXPECT_EQ(bs.Cardinality(), 5001U);
+}
