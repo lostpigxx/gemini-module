@@ -189,6 +189,6 @@ gemini-module/
 
 - **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md)
 - **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md)
-- **Testing, Benchmarks & Soak Guide**: [ci/README.md](ci/README.md) · [Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md) · [Full-Stack Soak Design](doc/soak/full-stack-soak-design.md)
+- **Testing, Benchmarks & Soak Guide**: [ci/README.md](ci/README.md) · [GitHub Actions CI/CD](doc/github_actions.md) · [Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md) · [Full-Stack Soak Design](doc/soak/full-stack-soak-design.md)
 - **Architecture & Roadmaps**: [Project Roadmap](doc/roadmap.md) · [v1.1 Plan](doc/v1.1-development-plan.md) · [Cluster Scatter-Gather RFC](doc/gemini-search/cluster-scatter-gather-design.md)
 - **Release Notes**: [CHANGELOG.md](CHANGELOG.md)

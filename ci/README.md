@@ -2,7 +2,7 @@
 
 This directory contains the CI orchestration scripts, compatibility/migration tests, Cluster integration tests, benchmarks, and soak testing frameworks for `gemini-module`.
 
-All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisBloom 2.6.25** for compatibility and RDB migration checks) and **Valkey 9** (**Valkey 9.0.5** and **Valkey 9.1.1**).
+All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisBloom 2.6.25** for compatibility and RDB migration checks) and **Valkey 9** (**Valkey 9.0.5** and **Valkey 9.1.1**). For GitHub Actions workflow rules, runners, triggers, and local script mappings, see **[doc/github_actions.md](../doc/github_actions.md)**.
 
 ## Script Reference
 
