@@ -135,3 +135,38 @@ TEST(BitmapContainerTest, All3x3BinaryOperations) {
     }
   }
 }
+
+TEST(BitmapContainerTest, RunContainerDegenerationNormalizesConsistently) {
+  // 1. Add crossing 2048 runs with card <= 4096 must convert to Array (not Bitset)
+  Container c;
+  c.AddRange(0, 2);  // Start as RunContainer
+  ASSERT_EQ(c.type, ContainerType::kRun);
+  for (uint32_t i = 1; i <= 2048; i++) {
+    ASSERT_TRUE(c.Add(static_cast<uint16_t>(4 + i * 2)));
+  }
+  EXPECT_EQ(c.type, ContainerType::kArray);
+  EXPECT_EQ(c.Cardinality(), 3U + 2048U);
+
+  // 2. AddRange on a sparse 4096-element Array with width >= 64 must not leave > 2048 runs
+  Container arr;
+  for (uint32_t i = 0; i < kArrayMaxSize; i++) {
+    ASSERT_TRUE(arr.Add(static_cast<uint16_t>(i * 2)));
+  }
+  ASSERT_EQ(arr.type, ContainerType::kArray);
+  uint32_t added = arr.AddRange(20000, 20100);
+  EXPECT_EQ(added, 101U);
+  EXPECT_EQ(arr.type, ContainerType::kBitset);
+  EXPECT_EQ(arr.Cardinality(), kArrayMaxSize + 101U);
+
+  // 3. ContainerOr of two RunContainers whose union exceeds 2048 runs must normalize
+  std::vector<Run16> r1, r2;
+  for (uint16_t i = 0; i < 1500; i++) {
+    r1.push_back(Run16{static_cast<uint16_t>(i * 4), 0});
+    r2.push_back(Run16{static_cast<uint16_t>(i * 4 + 2), 0});
+  }
+  Container c1 = Container::MakeRunFromRuns(r1.data(), static_cast<uint16_t>(r1.size()), 1500);
+  Container c2 = Container::MakeRunFromRuns(r2.data(), static_cast<uint16_t>(r2.size()), 1500);
+  Container u = ContainerOr(c1, c2);
+  EXPECT_EQ(u.Cardinality(), 3000U);
+  EXPECT_EQ(u.type, ContainerType::kArray);
+}

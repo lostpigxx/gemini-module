@@ -11,6 +11,18 @@ namespace {
 
 constexpr uint16_t kDefaultArrayCap = 4;
 constexpr uint16_t kDefaultRunCap = 4;
+constexpr uint16_t kRunMaxBeforeNormalize = 2048;
+
+void NormalizeRunContainer(Container* c) {
+  if (!c || c->Empty() || c->type != ContainerType::kRun) return;
+  const auto* rc = c->AsRun();
+  if (rc->n_runs <= kRunMaxBeforeNormalize) return;
+  if (rc->card <= kArrayMaxSize) {
+    c->ConvertToArray();
+  } else {
+    c->ConvertToBitset();
+  }
+}
 
 ArrayContainer* AllocArray(uint16_t cap) {
   auto* ac = static_cast<ArrayContainer*>(RMAlloc(sizeof(ArrayContainer)));
@@ -623,9 +635,7 @@ bool Container::Add(uint16_t x) {
         rc->n_runs++;
       }
       rc->card++;
-      if (rc->n_runs > 2048) {
-        ConvertToBitset();
-      }
+      NormalizeRunContainer(this);
       return true;
     }
   }
@@ -692,9 +702,8 @@ bool Container::Remove(uint16_t x) {
       rc->card--;
       if (rc->card == 0) {
         Destroy();
-      } else if (rc->n_runs > 2048) {
-        if (rc->card <= kArrayMaxSize) ConvertToArray();
-        else ConvertToBitset();
+      } else {
+        NormalizeRunContainer(this);
       }
       return true;
     }
@@ -764,6 +773,7 @@ uint32_t Container::AddRange(uint16_t start, uint16_t end) {
     uint32_t new_card = 0;
     for (const auto& r : merged) new_card += r.Card();
     *this = MakeRunFromRuns(merged.data(), static_cast<uint16_t>(merged.size()), new_card);
+    NormalizeRunContainer(this);
     return new_card - old_card;
   }
   // ArrayContainer: if range is large, convert to Run or Bitset.
@@ -847,10 +857,7 @@ uint32_t Container::RemoveRange(uint16_t start, uint16_t end) {
         Destroy();
       } else {
         *this = MakeRunFromRuns(out.data(), static_cast<uint16_t>(out.size()), new_card);
-        if (AsRun()->n_runs > 2048) {
-          if (new_card <= kArrayMaxSize) ConvertToArray();
-          else ConvertToBitset();
-        }
+        NormalizeRunContainer(this);
       }
       return old_card - new_card;
     }
@@ -1401,7 +1408,9 @@ Container RunAndRun(const RunContainer* a, const RunContainer* b) {
     if (a->runs[i].End() < b->runs[j].End()) i++;
     else j++;
   }
-  return Container::MakeRunFromRuns(out.data(), static_cast<uint16_t>(out.size()), card);
+  Container res = Container::MakeRunFromRuns(out.data(), static_cast<uint16_t>(out.size()), card);
+  NormalizeRunContainer(&res);
+  return res;
 }
 
 uint32_t RunAndRunCard(const RunContainer* a, const RunContainer* b) {
@@ -1561,7 +1570,9 @@ Container ContainerOr(const Container& a, const Container& b) {
     while (j < rb->n_runs) { AppendOrMergeRun(&out, rb->runs[j].start, rb->runs[j].End()); j++; }
     uint32_t card = 0;
     for (const auto& r : out) card += r.Card();
-    return Container::MakeRunFromRuns(out.data(), static_cast<uint16_t>(out.size()), card);
+    Container res = Container::MakeRunFromRuns(out.data(), static_cast<uint16_t>(out.size()), card);
+    NormalizeRunContainer(&res);
+    return res;
   }
   // General fast bitset accumulation (8 KB L1-resident).
   uint64_t words[kBitsetWords] = {};
