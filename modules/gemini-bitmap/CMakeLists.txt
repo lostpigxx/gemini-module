@@ -43,62 +43,22 @@ target_compile_options(bitmap_bench PRIVATE -O2 -Wall -Wextra -Wpedantic)
 
 find_package(GTest QUIET)
 if(GTest_FOUND)
-  add_executable(bitmap_container_test EXCLUDE_FROM_ALL
-    tests/bitmap_container_test.cc
-    src/bitmap_container.cc
-  )
-  target_include_directories(bitmap_container_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(bitmap_container_test PRIVATE GTest::gtest_main)
-  target_compile_definitions(bitmap_container_test PRIVATE REDIS_BITMAP_TESTING)
-  target_compile_options(bitmap_container_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(roaring_bitmap_test EXCLUDE_FROM_ALL
-    tests/roaring_bitmap_test.cc
+  add_library(bitmap_test_lib STATIC EXCLUDE_FROM_ALL
     ${BITMAP_CORE_SOURCES}
-  )
-  target_include_directories(roaring_bitmap_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(roaring_bitmap_test PRIVATE GTest::gtest_main)
-  target_compile_definitions(roaring_bitmap_test PRIVATE REDIS_BITMAP_TESTING)
-  target_compile_options(roaring_bitmap_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(bitmap_ops_test EXCLUDE_FROM_ALL
-    tests/bitmap_ops_test.cc
-    ${BITMAP_CORE_SOURCES}
-  )
-  target_include_directories(bitmap_ops_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(bitmap_ops_test PRIVATE GTest::gtest_main)
-  target_compile_definitions(bitmap_ops_test PRIVATE REDIS_BITMAP_TESTING)
-  target_compile_options(bitmap_ops_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(bitmap_rdb_test EXCLUDE_FROM_ALL
-    tests/bitmap_rdb_test.cc
     src/bitmap_type.cc
-    ${BITMAP_CORE_SOURCES}
   )
-  target_include_directories(bitmap_rdb_test PRIVATE
+  target_include_directories(bitmap_test_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/include
   )
-  target_link_libraries(bitmap_rdb_test PRIVATE redis_module_api GTest::gtest_main)
-  target_compile_definitions(bitmap_rdb_test PRIVATE REDIS_BITMAP_TESTING)
-  target_compile_options(bitmap_rdb_test PRIVATE -Wall -Wextra -Wpedantic)
+  target_link_libraries(bitmap_test_lib PUBLIC redis_module_api)
+  target_compile_definitions(bitmap_test_lib PUBLIC REDIS_BITMAP_TESTING)
+  target_compile_options(bitmap_test_lib PRIVATE -Wall -Wextra -Wpedantic)
 
-  add_executable(bitmap_fuzz_test EXCLUDE_FROM_ALL
-    tests/bitmap_fuzz_test.cc
-    ${BITMAP_CORE_SOURCES}
-  )
-  target_include_directories(bitmap_fuzz_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(bitmap_fuzz_test PRIVATE GTest::gtest_main)
-  target_compile_definitions(bitmap_fuzz_test PRIVATE REDIS_BITMAP_TESTING)
-  target_compile_options(bitmap_fuzz_test PRIVATE -Wall -Wextra -Wpedantic)
+  foreach(t bitmap_container_test roaring_bitmap_test bitmap_ops_test bitmap_rdb_test bitmap_fuzz_test)
+    add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
+    target_link_libraries(${t} PRIVATE bitmap_test_lib GTest::gtest_main)
+    target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
+  endforeach()
 
   add_custom_target(bitmap_test
     COMMAND bitmap_container_test --gtest_color=yes
