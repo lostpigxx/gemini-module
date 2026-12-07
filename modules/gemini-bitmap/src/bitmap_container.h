@@ -10,6 +10,7 @@ namespace gemini_bitmap {
 
 constexpr uint32_t kArrayMaxSize = 4096;
 constexpr uint32_t kContainerMaxCard = 65536;
+constexpr uint16_t kRunMaxBeforeNormalize = 2048;
 
 enum class ContainerType : uint8_t {
   kArray = 0,
@@ -112,6 +113,8 @@ struct Container {
 
   // Optimize representation (Array <-> Bitset <-> Run) & shrink capacity.
   void Optimize();
+  // Enforce canonical container invariants after decoding (e.g. Run <= 2048 runs, Bitset > 4096 card).
+  void Normalize();
   size_t MemoryUsage() const;
 
   // Conversions

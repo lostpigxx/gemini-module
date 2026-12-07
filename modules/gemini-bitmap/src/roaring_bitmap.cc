@@ -273,7 +273,11 @@ int64_t RoaringBitmap::FlipRange(uint64_t start, uint64_t end) {
         }
       }
     }
-    total_card_ = static_cast<uint64_t>(static_cast<int64_t>(total_card_) + delta);
+    if (delta >= 0) {
+      total_card_ += static_cast<uint64_t>(delta);
+    } else {
+      total_card_ -= static_cast<uint64_t>(-delta);
+    }
     total_delta += delta;
   }
   return total_delta;

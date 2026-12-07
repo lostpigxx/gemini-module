@@ -156,6 +156,7 @@ bool Roaring32::Remove(uint32_t x) {
     }
     containers_[size_ - 1].~Container();
     size_--;
+    if (size_ == 0) Clear();
   }
   return true;
 }
@@ -219,6 +220,7 @@ uint64_t Roaring32::RemoveRange(uint32_t start, uint32_t end) {
       idx++;
     }
   }
+  if (size_ == 0) Clear();
   return total_removed;
 }
 
@@ -235,7 +237,11 @@ int64_t Roaring32::FlipRange(uint32_t start, uint32_t end) {
     uint32_t idx = FindKey(key);
     if (idx < size_ && keys_[idx] == key) {
       int64_t delta = containers_[idx].FlipRange(lo_s, lo_e);
-      card_ = static_cast<uint64_t>(static_cast<int64_t>(card_) + delta);
+      if (delta >= 0) {
+        card_ += static_cast<uint64_t>(delta);
+      } else {
+        card_ -= static_cast<uint64_t>(-delta);
+      }
       total_delta += delta;
       if (containers_[idx].Empty()) {
         for (uint32_t i = idx; i + 1 < size_; i++) {
@@ -252,6 +258,7 @@ int64_t Roaring32::FlipRange(uint32_t start, uint32_t end) {
       total_delta += static_cast<int64_t>(added);
     }
   }
+  if (size_ == 0) Clear();
   return total_delta;
 }
 

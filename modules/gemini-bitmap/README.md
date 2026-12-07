@@ -6,10 +6,17 @@ Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Redis 7** (7.2.
 
 - **Adaptive 64-bit Roaring Architecture**: zero-overhead inline 32-bit fast path (`high32 == 0`) with seamless on-demand 64-bit sharding (`0 .. 2^64 - 1`).
 - **3-Container Adaptive Compression**: `Array` (sparse, $\le 4096$), `Bitset` (dense, 8 KB SIMD-accelerated), and `Run` (RLE, 4 bytes per contiguous range).
-- **Zero-Materialization Analytics**: `RB.OPCARD`, `RB.INTERSECTS`, `RB.SUBSET`, `RB.JACCARD` compute set analytics directly in memory with NEON/AVX2 fused bitset popcount — no destination key allocation or write amplification.
+- **Zero-Materialization Analytics**: `RB.OPCARD`, `RB.INTERSECTS`, `RB.SUBSET`, `RB.JACCARD` compute set analytics directly in memory with compile-time NEON (ARM64) / AVX2 (x86-64 with `-mavx2`) fused bitset popcount — no destination key allocation or write amplification.
 - **Native Redis 7 & Valkey 9**: single `.so` exporting `RedisModule_OnLoad` + `ValkeyModule_OnLoad`, private binary RDB (`GmBitmap-`), chunked AOF rewrite (`RB.LOADCHUNK`), `KeySpecs`, `mem_usage2`, `copy2`, `defrag`, and canonical `DEBUG DIGEST`.
 
 > **RESP 64-bit Integer Note**: Because RESP2/RESP3 integers are signed 64-bit (`int64_t`), offsets and return values `<= 2^63 - 1` are returned as RESP Integers while values in `[2^63, 2^64 - 1]` are automatically returned as decimal Bulk Strings.
+>
+> **Command Semantics**:
+> - `RB.NEXT key val` / `RB.PREV key val` are **inclusive** (`>= val` / `<= val`); `RB.RANK key val` counts elements `<= val` (closed interval).
+> - `RB.RANGE ... LIMIT offset count [REV]` applies `offset` in the selected traversal order (descending when `REV` is specified).
+> - `RB.SCAN key cursor ...` uses the next element value (inclusive lower bound) as cursor rather than a Redis hash-table cursor; `0` ends iteration.
+> - `RB.OP` and `RB.IMPORT` unconditionally overwrite `dest` regardless of its previous type (matching native `BITOP` / `SUNIONSTORE`).
+> - `RB.OPTIMIZE` compacts local container representations in place without changing logical content or `DEBUG DIGEST`, and is intentionally not replicated.
 
 ## Commands
 

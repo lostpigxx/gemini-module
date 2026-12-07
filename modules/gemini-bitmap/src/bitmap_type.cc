@@ -85,6 +85,7 @@ bool LoadContainerRdb(RedisModuleIO* rdb, Container* out) {
     uint32_t actual = BitsetPopcnt(words);
     if (actual != card) return false;
     *out = Container::MakeBitsetFromWords(words, actual);
+    out->Normalize();
     return true;
   }
 
@@ -107,6 +108,7 @@ bool LoadContainerRdb(RedisModuleIO* rdb, Container* out) {
       card += runs[i].Card();
     }
     *out = Container::MakeRunFromRuns(runs.data(), static_cast<uint16_t>(n_runs), card);
+    out->Normalize();
     return true;
   }
 
@@ -166,7 +168,7 @@ void* RdbLoadBitmap(RedisModuleIO* rdb, int encver) {
   }
 
   uint64_t num_shards = RedisModule_LoadUnsigned(rdb);
-  if (HasIoError(rdb) || num_shards > 10000000ULL) return nullptr;
+  if (HasIoError(rdb) || num_shards == 0 || num_shards > 10000000ULL) return nullptr;
 
   void* mem = RMAlloc(sizeof(RoaringBitmap));
   auto* bm = new (mem) RoaringBitmap();

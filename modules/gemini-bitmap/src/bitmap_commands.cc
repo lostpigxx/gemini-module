@@ -22,7 +22,7 @@ namespace gemini_bitmap {
 namespace {
 
 // DoS protection limits
-constexpr uint64_t kMaxRangeSpan = (16ULL << 32);  // 16 high-32 shards (~68B bits) per SETRANGE/FLIPRANGE/NOT
+constexpr uint64_t kMaxRangeSpan = (16ULL << 32);  // max end-start span (~68B bits, up to 17 high-32 shards when unaligned)
 constexpr uint64_t kDefaultRangeLimit = 100000;
 constexpr uint64_t kMaxRangeLimit = 1000000;
 constexpr uint64_t kDefaultScanCount = 100;

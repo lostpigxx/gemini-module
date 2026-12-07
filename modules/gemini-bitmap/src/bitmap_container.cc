@@ -11,7 +11,6 @@ namespace {
 
 constexpr uint16_t kDefaultArrayCap = 4;
 constexpr uint16_t kDefaultRunCap = 4;
-constexpr uint16_t kRunMaxBeforeNormalize = 2048;
 
 void NormalizeRunContainer(Container* c) {
   if (!c || c->Empty() || c->type != ContainerType::kRun) return;
@@ -517,6 +516,17 @@ void Container::ConvertToRun() {
     FreeBitset(AsBitset());
     type = ContainerType::kRun;
     ptr = rc;
+  }
+}
+
+void Container::Normalize() {
+  if (Empty()) return;
+  if (type == ContainerType::kBitset) {
+    if (AsBitset()->card <= kArrayMaxSize) {
+      ConvertToArray();
+    }
+  } else if (type == ContainerType::kRun) {
+    NormalizeRunContainer(this);
   }
 }
 

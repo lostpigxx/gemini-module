@@ -1,5 +1,6 @@
 #include "bitmap_codec.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 #include <utility>
@@ -139,6 +140,7 @@ bool DecodeContainer(Reader* r, Container* out) {
     uint32_t actual_card = BitsetPopcnt(words);
     if (actual_card == 0 || actual_card != static_cast<uint32_t>(card_m1) + 1) return false;
     *out = Container::MakeBitsetFromWords(words, actual_card);
+    out->Normalize();
     return true;
   }
   if (tag == static_cast<uint8_t>(ContainerType::kRun)) {
@@ -155,6 +157,7 @@ bool DecodeContainer(Reader* r, Container* out) {
       card += runs[i].Card();
     }
     *out = Container::MakeRunFromRuns(runs.data(), static_cast<uint16_t>(n_runs), card);
+    out->Normalize();
     return true;
   }
   return false;
@@ -206,7 +209,11 @@ RoaringBitmap* DecodeBitmap(const char* data, size_t len) {
   if (!r.GetU32(&magic) || magic != kBitmapWireMagic) return nullptr;
   if (!r.GetU8(&ver) || ver != kBitmapWireVersion) return nullptr;
   if (!r.GetU32(&num_shards)) return nullptr;
-  if (num_shards > 10000000U) return nullptr;
+  // Minimum valid encoded shard: high32(4) + n_containers(4) + key16(2) +
+  // tag(1) + cnt_m1(2) + 1*uint16(2) = 15 bytes.
+  constexpr size_t kMinEncodedShardBytes = 15;
+  constexpr size_t kMinEncodedContainerBytes = 7;  // key16(2) + tag(1) + cnt_m1(2) + 1*uint16(2)
+  if (num_shards > 10000000U || r.Remaining() / kMinEncodedShardBytes < num_shards) return nullptr;
 
   void* mem = RMAlloc(sizeof(RoaringBitmap));
   auto* bm = new (mem) RoaringBitmap();
@@ -224,7 +231,8 @@ RoaringBitmap* DecodeBitmap(const char* data, size_t len) {
       return nullptr;
     }
     prev_high = high32;
-    if (n_containers == 0 || n_containers > 65536) {
+    if (n_containers == 0 || n_containers > 65536 ||
+        r.Remaining() / kMinEncodedContainerBytes < n_containers) {
       DestroyBitmap(bm);
       return nullptr;
     }
@@ -334,52 +342,89 @@ bool ApplyBitmapChunk(RoaringBitmap* bm, const char* data, size_t len) {
   if (flags & kChunkFlagReset) {
     bm->Clear();
   }
+  if (records.empty()) {
+    bm->RecomputeCardinality();
+    return true;
+  }
 
-  for (auto& rec : records) {
-    uint32_t high32 = rec.high32;
-    uint16_t key16 = rec.key16;
-    Container& c = rec.container;
-    // Merge container into bm (strictly increasing in AOF rewrite, but safe for arbitrary order too).
-    if (high32 == 0) {
-      Roaring32& low = bm->LowShard();
-      if (low.Empty() || key16 > low.KeyAt(low.NumContainers() - 1)) {
-        low.AppendContainer(key16, std::move(c));
-      } else {
-        // Fallback merge via Roaring32Or for out-of-order chunks
-        Roaring32 single;
-        single.AppendContainer(key16, std::move(c));
-        low = Roaring32Or(low, single);
+  const bool bm_has_data = !bm->LowShard().Empty() || bm->HighShardCount() > 0;
+  auto is_strictly_after_bm = [&](uint32_t high32, uint16_t key16) -> bool {
+    if (!bm_has_data) return true;
+    if (bm->HighShardCount() > 0) {
+      const auto& last_hs = bm->HighShardAt(bm->HighShardCount() - 1);
+      if (high32 > last_hs.high32) return true;
+      if (high32 == last_hs.high32) {
+        return last_hs.shard->Empty() ||
+               key16 > last_hs.shard->KeyAt(last_hs.shard->NumContainers() - 1);
       }
-    } else {
-      // Check if matches last high shard
-      if (bm->HighShardCount() > 0 && bm->HighShardAt(bm->HighShardCount() - 1).high32 == high32) {
-        Roaring32* shard = bm->HighShardAt(bm->HighShardCount() - 1).shard;
-        if (shard->Empty() || key16 > shard->KeyAt(shard->NumContainers() - 1)) {
-          shard->AppendContainer(key16, std::move(c));
-        } else {
-          Roaring32 single;
-          single.AppendContainer(key16, std::move(c));
-          *shard = Roaring32Or(*shard, single);
-        }
-      } else if (bm->HighShardCount() == 0 || high32 > bm->HighShardAt(bm->HighShardCount() - 1).high32) {
-        Roaring32 shard;
-        shard.AppendContainer(key16, std::move(c));
-        bm->AppendHighShard(high32, std::move(shard));
-      } else {
-        // Out-of-order shard: ensure total_card_ is up-to-date before BitmapOr
-        bm->RecomputeCardinality();
-        RoaringBitmap single;
-        Roaring32 shard;
-        shard.AppendContainer(key16, std::move(c));
-        single.AppendHighShard(high32, std::move(shard));
-        single.RecomputeCardinality();
-        RoaringBitmap* merged = BitmapOr(*bm, single);
-        *bm = std::move(*merged);
-        DestroyBitmap(merged);
-      }
+      return false;
+    }
+    if (high32 > 0) return true;
+    return key16 > bm->LowShard().KeyAt(bm->LowShard().NumContainers() - 1);
+  };
+
+  bool fast_append = is_strictly_after_bm(records[0].high32, records[0].key16);
+  for (size_t i = 1; fast_append && i < records.size(); i++) {
+    if (records[i].high32 < records[i - 1].high32 ||
+        (records[i].high32 == records[i - 1].high32 && records[i].key16 <= records[i - 1].key16)) {
+      fast_append = false;
     }
   }
-  bm->RecomputeCardinality();
+
+  auto append_sorted_unique = [](RoaringBitmap* target, std::vector<ChunkRecord>* recs) {
+    for (auto& rec : *recs) {
+      if (rec.high32 == 0) {
+        target->LowShard().AppendContainer(rec.key16, std::move(rec.container));
+      } else if (target->HighShardCount() > 0 &&
+                 target->HighShardAt(target->HighShardCount() - 1).high32 == rec.high32) {
+        target->HighShardAt(target->HighShardCount() - 1).shard->AppendContainer(
+            rec.key16, std::move(rec.container));
+      } else {
+        Roaring32 shard;
+        shard.AppendContainer(rec.key16, std::move(rec.container));
+        target->AppendHighShard(rec.high32, std::move(shard));
+      }
+    }
+  };
+
+  if (fast_append) {
+    append_sorted_unique(bm, &records);
+    bm->RecomputeCardinality();
+    return true;
+  }
+
+  // Out-of-order or overlapping chunk: sort by (high32, key16), coalesce
+  // duplicate keys, build a sorted bitmap in O(n), and merge once in O(n log n).
+  std::sort(records.begin(), records.end(), [](const ChunkRecord& a, const ChunkRecord& b) {
+    if (a.high32 != b.high32) return a.high32 < b.high32;
+    return a.key16 < b.key16;
+  });
+
+  std::vector<ChunkRecord> merged_recs;
+  merged_recs.reserve(records.size());
+  for (auto& rec : records) {
+    if (!merged_recs.empty() && merged_recs.back().high32 == rec.high32 &&
+        merged_recs.back().key16 == rec.key16) {
+      Container combined = ContainerOr(merged_recs.back().container, rec.container);
+      combined.Normalize();
+      merged_recs.back().container = std::move(combined);
+    } else {
+      merged_recs.push_back(std::move(rec));
+    }
+  }
+
+  RoaringBitmap chunk_bm;
+  append_sorted_unique(&chunk_bm, &merged_recs);
+  chunk_bm.RecomputeCardinality();
+
+  if (!bm_has_data) {
+    *bm = std::move(chunk_bm);
+  } else {
+    bm->RecomputeCardinality();
+    RoaringBitmap* merged = BitmapOr(*bm, chunk_bm);
+    *bm = std::move(*merged);
+    DestroyBitmap(merged);
+  }
   return true;
 }
 

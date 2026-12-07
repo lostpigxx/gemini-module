@@ -290,3 +290,210 @@ TEST_F(BitmapRdbTest, AofRewriteEmitsValidLoadChunksAndReplays) {
     EXPECT_EQ(BitmapXorCard(large, replayed), 0U);
   }
 }
+
+namespace {
+
+void AppendU8(std::string* out, uint8_t v) { out->push_back(static_cast<char>(v)); }
+void AppendU16(std::string* out, uint16_t v) {
+  out->push_back(static_cast<char>(v & 0xFFU));
+  out->push_back(static_cast<char>((v >> 8) & 0xFFU));
+}
+void AppendU32(std::string* out, uint32_t v) {
+  for (int i = 0; i < 4; i++) out->push_back(static_cast<char>((v >> (i * 8)) & 0xFFU));
+}
+void AppendU64(std::string* out, uint64_t v) {
+  AppendU32(out, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+  AppendU32(out, static_cast<uint32_t>(v >> 32));
+}
+
+}  // namespace
+
+TEST_F(BitmapRdbTest, DecodeNormalizesFragmentedRunAndSparseBitset) {
+  // 1. Wire chunk with 32768 singleton runs (even numbers 0,2,...,65534) -> must normalize to Bitset
+  //    and AOF chunking must stay within kMaxAofChunkBytes.
+  {
+    std::string chunk;
+    AppendU32(&chunk, kBitmapWireMagic);
+    AppendU8(&chunk, kBitmapWireVersion);
+    AppendU8(&chunk, 0x01);  // reset
+    AppendU32(&chunk, 0);    // high32 = 0
+    AppendU16(&chunk, 0);    // key16 = 0
+    AppendU8(&chunk, static_cast<uint8_t>(ContainerType::kRun));
+    AppendU16(&chunk, 32768 - 1);
+    for (uint32_t i = 0; i < 32768; i++) {
+      AppendU16(&chunk, static_cast<uint16_t>(i * 2));
+      AppendU16(&chunk, 0);
+    }
+
+    RoaringBitmap bm;
+    ASSERT_TRUE(ApplyBitmapChunk(&bm, chunk.data(), chunk.size()));
+    EXPECT_EQ(bm.Cardinality(), 32768U);
+    ASSERT_EQ(bm.LowShard().NumContainers(), 1U);
+    EXPECT_EQ(bm.LowShard().ContainerAt(0).type, ContainerType::kBitset);
+
+    auto aof_chunks = EncodeBitmapChunks(bm, kMaxAofChunkBytes);
+    ASSERT_FALSE(aof_chunks.empty());
+    for (const auto& c : aof_chunks) {
+      EXPECT_LE(c.size(), kMaxAofChunkBytes);
+    }
+  }
+
+  // 2. Wire chunk with 2500 singleton runs (card <= 4096, n_runs > 2048) -> must normalize to Array.
+  {
+    std::string chunk;
+    AppendU32(&chunk, kBitmapWireMagic);
+    AppendU8(&chunk, kBitmapWireVersion);
+    AppendU8(&chunk, 0x01);
+    AppendU32(&chunk, 0);
+    AppendU16(&chunk, 0);
+    AppendU8(&chunk, static_cast<uint8_t>(ContainerType::kRun));
+    AppendU16(&chunk, 2500 - 1);
+    for (uint32_t i = 0; i < 2500; i++) {
+      AppendU16(&chunk, static_cast<uint16_t>(i * 2));
+      AppendU16(&chunk, 0);
+    }
+
+    RoaringBitmap bm;
+    ASSERT_TRUE(ApplyBitmapChunk(&bm, chunk.data(), chunk.size()));
+    EXPECT_EQ(bm.Cardinality(), 2500U);
+    ASSERT_EQ(bm.LowShard().NumContainers(), 1U);
+    EXPECT_EQ(bm.LowShard().ContainerAt(0).type, ContainerType::kArray);
+  }
+
+  // 3. Wire DecodeBitmap with sparse Bitset (card = 100 <= 4096) -> must normalize to Array.
+  {
+    std::string wire;
+    AppendU32(&wire, kBitmapWireMagic);
+    AppendU8(&wire, kBitmapWireVersion);
+    AppendU32(&wire, 1);  // num_shards
+    AppendU32(&wire, 0);  // high32
+    AppendU32(&wire, 1);  // n_containers
+    AppendU16(&wire, 0);  // key16
+    AppendU8(&wire, static_cast<uint8_t>(ContainerType::kBitset));
+    AppendU16(&wire, 100 - 1);
+    uint64_t words[kBitsetWords] = {};
+    for (uint32_t i = 0; i < 100; i++) {
+      uint32_t bit = i * 7;
+      words[bit >> 6] |= (1ULL << (bit & 63));
+    }
+    for (size_t i = 0; i < kBitsetWords; i++) AppendU64(&wire, words[i]);
+
+    RoaringBitmap* bm = DecodeBitmap(wire.data(), wire.size());
+    ASSERT_NE(bm, nullptr);
+    EXPECT_EQ(bm->Cardinality(), 100U);
+    ASSERT_EQ(bm->LowShard().NumContainers(), 1U);
+    EXPECT_EQ(bm->LowShard().ContainerAt(0).type, ContainerType::kArray);
+    DestroyBitmap(bm);
+  }
+
+  // 4. RDB LoadContainerRdb with 32768 singleton runs & sparse Bitset -> both normalized.
+  {
+    MockRdbStream s;
+    RedisModule_SaveUnsigned(s.IO(), 1);  // num_shards = 1
+    RedisModule_SaveUnsigned(s.IO(), 0);  // high32 = 0
+    RedisModule_SaveUnsigned(s.IO(), 2);  // n_containers = 2
+    // Container 0: 32768 singleton runs -> Bitset
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(ContainerType::kRun));
+    RedisModule_SaveUnsigned(s.IO(), 32768);
+    std::vector<Run16> runs(32768);
+    for (uint32_t i = 0; i < 32768; i++) runs[i] = {static_cast<uint16_t>(i * 2), 0};
+    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(runs.data()),
+                                 runs.size() * sizeof(Run16));
+    // Container 1: sparse Bitset (card = 50) -> Array
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(ContainerType::kBitset));
+    RedisModule_SaveUnsigned(s.IO(), 50);
+    uint64_t words[kBitsetWords] = {};
+    for (uint32_t i = 0; i < 50; i++) words[0] |= (1ULL << i);
+    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(words), sizeof(words));
+
+    s.Rewind();
+    void* loaded_ptr = RdbLoadBitmap(s.IO(), kBitmapRdbEncVer);
+    ASSERT_NE(loaded_ptr, nullptr);
+    auto* loaded = static_cast<RoaringBitmap*>(loaded_ptr);
+    EXPECT_EQ(loaded->Cardinality(), 32818U);
+    ASSERT_EQ(loaded->LowShard().NumContainers(), 2U);
+    EXPECT_EQ(loaded->LowShard().ContainerAt(0).type, ContainerType::kBitset);
+    EXPECT_EQ(loaded->LowShard().ContainerAt(1).type, ContainerType::kArray);
+    FreeBitmap(loaded);
+  }
+}
+
+TEST_F(BitmapRdbTest, RejectsEmptyRdbAndOversizedWireHeaderCounts) {
+  // 1. Empty RDB (num_shards == 0) rejected to keep RDB/AOF semantics consistent.
+  {
+    MockRdbStream s;
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    s.Rewind();
+    EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
+  }
+
+  // 2. Wire header claiming 1,000,000 shards with tiny payload rejected immediately.
+  {
+    std::string wire;
+    AppendU32(&wire, kBitmapWireMagic);
+    AppendU8(&wire, kBitmapWireVersion);
+    AppendU32(&wire, 1000000);
+    EXPECT_EQ(DecodeBitmap(wire.data(), wire.size()), nullptr);
+  }
+
+  // 3. Wire shard header claiming 65536 containers with tiny payload rejected immediately.
+  {
+    std::string wire;
+    AppendU32(&wire, kBitmapWireMagic);
+    AppendU8(&wire, kBitmapWireVersion);
+    AppendU32(&wire, 1);      // num_shards = 1
+    AppendU32(&wire, 0);      // high32 = 0
+    AppendU32(&wire, 65536);  // n_containers = 65536
+    EXPECT_EQ(DecodeBitmap(wire.data(), wire.size()), nullptr);
+  }
+}
+
+TEST_F(BitmapRdbTest, OutOfOrderAndDuplicateChunkMergeIsFastAndExact) {
+  // Build a reverse-ordered chunk with 5000 single-element containers across shards,
+  // plus duplicate (high32, key16) records whose bits must be unioned.
+  std::string chunk;
+  AppendU32(&chunk, kBitmapWireMagic);
+  AppendU8(&chunk, kBitmapWireVersion);
+  AppendU8(&chunk, 0x00);  // merge into existing bitmap
+
+  RoaringBitmap expected;
+  // Pre-existing data in target bitmap
+  RoaringBitmap bm;
+  bm.Add(10);
+  bm.Add((3ULL << 32) + 7);
+  expected.Add(10);
+  expected.Add((3ULL << 32) + 7);
+
+  // 5000 reverse-ordered containers in low shard (high32 = 0)
+  for (int k = 4999; k >= 0; k--) {
+    AppendU32(&chunk, 0);
+    AppendU16(&chunk, static_cast<uint16_t>(k));
+    AppendU8(&chunk, static_cast<uint8_t>(ContainerType::kArray));
+    AppendU16(&chunk, 0);  // count - 1 = 0
+    AppendU16(&chunk, 42);
+    expected.Add((static_cast<uint64_t>(k) << 16) | 42ULL);
+  }
+  // Duplicate key (high32 = 0, key16 = 0) with a different element
+  AppendU32(&chunk, 0);
+  AppendU16(&chunk, 0);
+  AppendU8(&chunk, static_cast<uint8_t>(ContainerType::kArray));
+  AppendU16(&chunk, 0);
+  AppendU16(&chunk, 99);
+  expected.Add(99);
+
+  // Reverse-ordered high shards
+  for (uint32_t s = 5; s >= 1; s--) {
+    AppendU32(&chunk, s);
+    AppendU16(&chunk, 1);
+    AppendU8(&chunk, static_cast<uint8_t>(ContainerType::kArray));
+    AppendU16(&chunk, 0);
+    AppendU16(&chunk, static_cast<uint16_t>(s));
+    expected.Add((static_cast<uint64_t>(s) << 32) | (1ULL << 16) | s);
+  }
+
+  ASSERT_TRUE(ApplyBitmapChunk(&bm, chunk.data(), chunk.size()));
+  EXPECT_EQ(bm.Cardinality(), expected.Cardinality());
+  EXPECT_EQ(BitmapXorCard(bm, expected), 0U);
+}
