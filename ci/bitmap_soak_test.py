@@ -153,8 +153,9 @@ def start_server(port, workdir, module_path, extra_args=None):
     log_path = os.path.join(workdir, f"server_{port}.log")
     log_f = open(log_path, "wb")
     proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-    for _ in range(80):
+    for _ in range(200):
         time.sleep(0.05)
+        c = None
         try:
             c = RespClient("127.0.0.1", port, proto=2)
             if c.cmd("PING") == "PONG":
@@ -162,7 +163,13 @@ def start_server(port, workdir, module_path, extra_args=None):
                 return proc, log_f
             c.close()
         except OSError:
-            pass
+            if c is not None:
+                c.close()
+        except RuntimeError as exc:
+            if c is not None:
+                c.close()
+            if "LOADING" not in str(exc):
+                raise
     proc.kill()
     log_f.close()
     raise RuntimeError(f"redis-server failed to start on port {port} (see {log_path})")
