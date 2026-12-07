@@ -179,7 +179,7 @@ struct MockAofStream {
   RedisModuleIO* IO() { return reinterpret_cast<RedisModuleIO*>(this); }
 };
 
-static void Mock_EmitAOF(RedisModuleIO* io, const char* cmdname, const char* fmt, ...) {
+static void Mock_EmitAOFStream(RedisModuleIO* io, const char* cmdname, const char* fmt, ...) {
   auto* stream = reinterpret_cast<MockAofStream*>(io);
   MockAofCommand cmd;
   cmd.cmdname = cmdname ? cmdname : "";
@@ -226,5 +226,5 @@ static inline void InstallMockRedisModuleIO() {
   RedisModule_DigestAddLongLong     = Mock_DigestAddLongLong;
   RedisModule_DigestEndSequence     = Mock_DigestEndSequence;
   RedisModule_DefragAlloc          = Mock_DefragAlloc;
-  RedisModule_EmitAOF              = Mock_EmitAOF;
+  RedisModule_EmitAOF              = Mock_EmitAOFStream;
 }
