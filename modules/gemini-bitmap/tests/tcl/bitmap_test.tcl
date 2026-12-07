@@ -317,6 +317,10 @@ assert_eq "UNLINK bitmap key" [redis_command $fd UNLINK bm_lim] "1"
 # Module INFO section callback (redis_bitmap_module.cc)
 set mod_info [redis_command $fd INFO GeminiBitmap]
 assert_eq "INFO GeminiBitmap contains GmBitmap-" [expr {[string first "GmBitmap-" $mod_info] >= 0}] "1"
+assert_eq "INFO GeminiBitmap contains simd_backend" [expr {[string first "simd_backend:" $mod_info] >= 0}] "1"
+assert_eq "INFO GeminiBitmap contains ops_executed" [expr {[string first "ops_executed:" $mod_info] >= 0}] "1"
+assert_eq "INFO GeminiBitmap contains opcards_executed" [expr {[string first "opcards_executed:" $mod_info] >= 0}] "1"
+assert_eq "INFO GeminiBitmap contains rdb_saves" [expr {[string first "rdb_saves:" $mod_info] >= 0}] "1"
 
 # Non-existent key fast paths across all commands
 assert_eq "REM missing key" [redis_command $fd RB.REM no_such_key 1 2] "0"

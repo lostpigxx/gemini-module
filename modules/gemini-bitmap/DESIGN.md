@@ -9,7 +9,7 @@
 | 文件 | 职责 | 是否包含 `redismodule.h` |
 |---|---|---|
 | `rm_alloc.h` | `RedisModule_Alloc` / 标准分配器测试桩统一封装 | 仅非测试构建 |
-| `bitmap_simd.h` | ARM64 NEON / x86-64 AVX2（编译期启用）/ 标量融合位运算与 `POPCNT` | 否 |
+| `bitmap_simd.h` | ARM64 NEON / x86-64 运行时 CPUID AVX2 / 标量融合位运算与 `POPCNT` | 否 |
 | `bitmap_container.h/.cc` | `ArrayContainer` / `BitsetContainer` / `RunContainer` 与 3×3 容器运算 | 否 |
 | `roaring32.h/.cc` | 32-bit 有序容器表（`uint16_t -> Container`）与原地维护 | 否 |
 | `roaring_bitmap.h/.cc` | 64-bit 自适应封装（内联 `low_shard_` + 按需 `high_shards_`） | 否 |
@@ -23,7 +23,7 @@
 
 1. **三容器自适应**：
    - `Array`（基数 $\le 4096$，有序 `uint16_t[]`，倾斜交集采用 Galloping Search）。
-   - `Bitset`（基数 $> 4096$，`uint64_t[1024]` = 8 KB，ARM64 NEON / x86-64 AVX2 编译期向量化与单遍融合 `POPCNT`）。
+   - `Bitset`（基数 $> 4096$，`uint64_t[1024]` = 8 KB，ARM64 NEON / x86-64 运行时 CPUID AVX2 向量化与单遍融合 `POPCNT`）。
    - `Run`（RLE 有序 `(start, length)` 对，满容器 `[0..65535]` 仅占 4 字节，`RB.SETRANGE` 直接生成）。
 2. **64-bit 自适应与独立所有权**：
    - 32-bit 偏移直接命中内联 `low_shard_`，零额外指针跳转；写入 $\ge 2^{32}$ 偏移时自动分配有序 `high_shards_`，全部删除后自动释放回归 32-bit。

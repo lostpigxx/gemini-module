@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <new>
+#include <queue>
 #include <utility>
 
 #include "rm_alloc.h"
@@ -198,32 +199,38 @@ RoaringBitmap* BitmapMultiOp(BitmapOpType op, const std::vector<const RoaringBit
     return acc;
   }
 
-  if (op == BitmapOpType::kOr) {
-    std::vector<const RoaringBitmap*> non_empty;
-    non_empty.reserve(inputs.size());
+  if (op == BitmapOpType::kOr || op == BitmapOpType::kXor || op == BitmapOpType::kSymDiff) {
+    struct MergeItem {
+      const RoaringBitmap* bm;
+      bool owned;
+      uint64_t card;
+      bool operator>(const MergeItem& o) const { return card > o.card; }
+    };
+    std::priority_queue<MergeItem, std::vector<MergeItem>, std::greater<MergeItem>> pq;
     for (const auto* bm : inputs) {
-      if (bm && !bm->Empty()) non_empty.push_back(bm);
+      if (bm && !bm->Empty()) {
+        pq.push(MergeItem{bm, false, bm->Cardinality()});
+      }
     }
-    if (non_empty.empty()) return AllocBitmap();
-    if (non_empty.size() == 1) return non_empty[0]->Clone();
-    RoaringBitmap* acc = BitmapOr(*non_empty[0], *non_empty[1]);
-    for (size_t i = 2; i < non_empty.size(); i++) {
-      RoaringBitmap* next = BitmapOr(*acc, *non_empty[i]);
-      DestroyBitmap(acc);
-      acc = next;
+    if (pq.empty()) return AllocBitmap();
+    const bool is_or = (op == BitmapOpType::kOr);
+    while (pq.size() > 1) {
+      MergeItem a = pq.top();
+      pq.pop();
+      MergeItem b = pq.top();
+      pq.pop();
+      RoaringBitmap* merged = is_or ? BitmapOr(*a.bm, *b.bm) : BitmapXor(*a.bm, *b.bm);
+      if (a.owned) DestroyBitmap(const_cast<RoaringBitmap*>(a.bm));
+      if (b.owned) DestroyBitmap(const_cast<RoaringBitmap*>(b.bm));
+      if (!merged->Empty()) {
+        pq.push(MergeItem{merged, true, merged->Cardinality()});
+      } else {
+        DestroyBitmap(merged);
+      }
     }
-    return acc;
-  }
-
-  if (op == BitmapOpType::kXor || op == BitmapOpType::kSymDiff) {
-    RoaringBitmap* acc = inputs[0] ? inputs[0]->Clone() : AllocBitmap();
-    for (size_t i = 1; i < inputs.size(); i++) {
-      if (!inputs[i] || inputs[i]->Empty()) continue;
-      RoaringBitmap* next = BitmapXor(*acc, *inputs[i]);
-      DestroyBitmap(acc);
-      acc = next;
-    }
-    return acc;
+    if (pq.empty()) return AllocBitmap();
+    MergeItem top = pq.top();
+    return top.owned ? const_cast<RoaringBitmap*>(top.bm) : top.bm->Clone();
   }
 
   if (op == BitmapOpType::kDiff) {

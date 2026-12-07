@@ -3,6 +3,7 @@ extern "C" {
 }
 
 #include "bitmap_commands.h"
+#include "bitmap_simd.h"
 #include "bitmap_type.h"
 
 using namespace gemini_bitmap;
@@ -41,15 +42,26 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
 
   if (RedisModule_RegisterInfoFunc) {
     RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
+      const auto& m = GetBitmapMetrics();
       RedisModule_InfoAddSection(ictx, "info");
       RedisModule_InfoAddFieldCString(ictx, "type", kBitmapTypeName);
       RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kBitmapRdbEncVer);
       RedisModule_InfoAddFieldCString(ictx, "bit_width", "64-bit adaptive");
+      RedisModule_InfoAddFieldCString(ictx, "simd_backend", BitmapSimdBackendName());
+      RedisModule_InfoAddFieldULongLong(ictx, "ops_executed", m.ops_executed.load(std::memory_order_relaxed));
+      RedisModule_InfoAddFieldULongLong(ictx, "opcards_executed", m.opcards_executed.load(std::memory_order_relaxed));
+      RedisModule_InfoAddFieldULongLong(ictx, "optimizes_executed", m.optimizes_executed.load(std::memory_order_relaxed));
+      RedisModule_InfoAddFieldULongLong(ictx, "imports_executed", m.imports_executed.load(std::memory_order_relaxed));
+      RedisModule_InfoAddFieldULongLong(ictx, "exports_executed", m.exports_executed.load(std::memory_order_relaxed));
+      RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed", m.loadchunks_executed.load(std::memory_order_relaxed));
+      RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
+      RedisModule_InfoAddFieldULongLong(ictx, "rdb_saves", m.rdb_saves.load(std::memory_order_relaxed));
+      RedisModule_InfoAddFieldULongLong(ictx, "aof_rewrites", m.aof_rewrites.load(std::memory_order_relaxed));
     });
   }
 
-  RedisModule_Log(ctx, "notice", "GeminiBitmap loaded (type=%s, RDB=v%d, 64-bit adaptive Roaring)",
-                  kBitmapTypeName, kBitmapRdbEncVer);
+  RedisModule_Log(ctx, "notice", "GeminiBitmap loaded (type=%s, RDB=v%d, 64-bit adaptive Roaring, simd=%s)",
+                  kBitmapTypeName, kBitmapRdbEncVer, BitmapSimdBackendName());
   return REDISMODULE_OK;
 }
 

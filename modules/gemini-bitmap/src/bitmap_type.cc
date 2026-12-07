@@ -15,6 +15,11 @@ namespace gemini_bitmap {
 
 RedisModuleType* BitmapModuleType = nullptr;
 
+BitmapModuleMetrics& GetBitmapMetrics() {
+  static BitmapModuleMetrics metrics;
+  return metrics;
+}
+
 namespace {
 
 bool HasIoError(RedisModuleIO* rdb) {
@@ -148,6 +153,7 @@ void* DefragAllocCallback(void* ctx, void* ptr) {
 }  // namespace
 
 void RdbSaveBitmap(RedisModuleIO* rdb, void* value) {
+  GetBitmapMetrics().rdb_saves.fetch_add(1, std::memory_order_relaxed);
   const auto* bm = static_cast<const RoaringBitmap*>(value);
   uint64_t num_shards = (bm->LowShard().Empty() ? 0 : 1) + bm->HighShardCount();
   RedisModule_SaveUnsigned(rdb, num_shards);
@@ -217,10 +223,12 @@ void* RdbLoadBitmap(RedisModuleIO* rdb, int encver) {
     }
   }
   bm->RecomputeCardinality();
+  GetBitmapMetrics().rdb_loads.fetch_add(1, std::memory_order_relaxed);
   return bm;
 }
 
 void AofRewriteBitmap(RedisModuleIO* aof, RedisModuleString* key, void* value) {
+  GetBitmapMetrics().aof_rewrites.fetch_add(1, std::memory_order_relaxed);
   const auto* bm = static_cast<const RoaringBitmap*>(value);
   auto chunks = EncodeBitmapChunks(*bm, kMaxAofChunkBytes);
   for (const auto& chunk : chunks) {

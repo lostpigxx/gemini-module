@@ -7,6 +7,9 @@
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #define BITMAP_SIMD_NEON 1
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define BITMAP_SIMD_X86_RUNTIME_AVX2 1
 #elif defined(__AVX2__)
 #include <immintrin.h>
 #define BITMAP_SIMD_AVX2 1
@@ -28,9 +31,38 @@ inline uint32_t Clz64(uint64_t x) {
   return static_cast<uint32_t>(std::countl_zero(x));
 }
 
-#if defined(BITMAP_SIMD_AVX2)
+#if defined(BITMAP_SIMD_X86_RUNTIME_AVX2)
+inline bool CpuSupportsAvx2() {
+#if defined(__AVX2__)
+  return true;
+#else
+  static const bool supported = []() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return supported;
+#endif
+}
+
+#define BITMAP_AVX2_TARGET __attribute__((target("avx2")))
+#elif defined(BITMAP_SIMD_AVX2)
+inline bool CpuSupportsAvx2() { return true; }
+#define BITMAP_AVX2_TARGET
+#endif
+
+inline const char* BitmapSimdBackendName() {
+#if defined(BITMAP_SIMD_NEON)
+  return "neon";
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  return CpuSupportsAvx2() ? "avx2" : "scalar";
+#else
+  return "scalar";
+#endif
+}
+
+#if defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
 // Returns four 64-bit lane popcounts for a 256-bit vector using vpshufb + vpsadbw.
-inline __m256i Avx2Popcnt256(__m256i v) {
+BITMAP_AVX2_TARGET inline __m256i Avx2Popcnt256(__m256i v) {
   const __m256i lookup = _mm256_setr_epi8(
       0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
       0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
@@ -42,10 +74,122 @@ inline __m256i Avx2Popcnt256(__m256i v) {
   return _mm256_sad_epu8(total, _mm256_setzero_si256());
 }
 
-inline uint32_t Avx2HorizontalSum64(__m256i acc) {
+BITMAP_AVX2_TARGET inline uint32_t Avx2HorizontalSum64(__m256i acc) {
   alignas(32) uint64_t tmp[4];
   _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), acc);
   return static_cast<uint32_t>(tmp[0] + tmp[1] + tmp[2] + tmp[3]);
+}
+
+BITMAP_AVX2_TARGET inline uint32_t BitsetPopcntAvx2(const uint64_t* words) {
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(words + i));
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(v));
+  }
+  return Avx2HorizontalSum64(acc);
+}
+
+BITMAP_AVX2_TARGET inline uint32_t BitsetAndPopcntAvx2(const uint64_t* a, const uint64_t* b) {
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
+}
+
+BITMAP_AVX2_TARGET inline uint32_t BitsetOrPopcntAvx2(const uint64_t* a, const uint64_t* b) {
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
+}
+
+BITMAP_AVX2_TARGET inline uint32_t BitsetXorPopcntAvx2(const uint64_t* a, const uint64_t* b) {
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
+}
+
+BITMAP_AVX2_TARGET inline uint32_t BitsetAndNotPopcntAvx2(const uint64_t* a, const uint64_t* b) {
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_andnot_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)),
+                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)));
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
+}
+
+BITMAP_AVX2_TARGET inline bool BitsetIntersectsAvx2(const uint64_t* a, const uint64_t* b) {
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+    __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+    if (!_mm256_testz_si256(va, vb)) return true;
+  }
+  return false;
+}
+
+BITMAP_AVX2_TARGET inline bool BitsetIsSubsetAvx2(const uint64_t* a, const uint64_t* b) {
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+    __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+    __m256i diff = _mm256_andnot_si256(vb, va);
+    if (!_mm256_testz_si256(diff, diff)) return false;
+  }
+  return true;
+}
+
+BITMAP_AVX2_TARGET inline uint32_t BitsetAndAvx2(uint64_t* dst, const uint64_t* a, const uint64_t* b) {
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
+}
+
+BITMAP_AVX2_TARGET inline uint32_t BitsetOrAvx2(uint64_t* dst, const uint64_t* a, const uint64_t* b) {
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
+}
+
+BITMAP_AVX2_TARGET inline uint32_t BitsetXorAvx2(uint64_t* dst, const uint64_t* a, const uint64_t* b) {
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
+}
+
+BITMAP_AVX2_TARGET inline uint32_t BitsetAndNotAvx2(uint64_t* dst, const uint64_t* a, const uint64_t* b) {
+  __m256i acc = _mm256_setzero_si256();
+  for (size_t i = 0; i < kBitsetWords; i += 4) {
+    __m256i r = _mm256_andnot_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)),
+                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
+    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
+  }
+  return Avx2HorizontalSum64(acc);
 }
 #endif
 
@@ -67,14 +211,10 @@ inline uint32_t BitsetPopcnt(const uint64_t* words) {
     total += static_cast<uint32_t>(vaddlvq_u16(sum16));
   }
   return total;
-#elif defined(BITMAP_SIMD_AVX2)
-  __m256i acc = _mm256_setzero_si256();
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(words + i));
-    acc = _mm256_add_epi64(acc, Avx2Popcnt256(v));
-  }
-  return Avx2HorizontalSum64(acc);
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetPopcntAvx2(words);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i += 4) {
     total += Popcnt64(words[i]) + Popcnt64(words[i + 1]) + Popcnt64(words[i + 2]) + Popcnt64(words[i + 3]);
@@ -100,15 +240,10 @@ inline uint32_t BitsetAndPopcnt(const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u16(sum16));
   }
   return total;
-#elif defined(BITMAP_SIMD_AVX2)
-  __m256i acc = _mm256_setzero_si256();
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i r = _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
-  }
-  return Avx2HorizontalSum64(acc);
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetAndPopcntAvx2(a, b);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i += 4) {
     total += Popcnt64(a[i] & b[i]) + Popcnt64(a[i + 1] & b[i + 1]) +
@@ -135,15 +270,10 @@ inline uint32_t BitsetOrPopcnt(const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u16(sum16));
   }
   return total;
-#elif defined(BITMAP_SIMD_AVX2)
-  __m256i acc = _mm256_setzero_si256();
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i r = _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
-  }
-  return Avx2HorizontalSum64(acc);
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetOrPopcntAvx2(a, b);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i += 4) {
     total += Popcnt64(a[i] | b[i]) + Popcnt64(a[i + 1] | b[i + 1]) +
@@ -170,15 +300,10 @@ inline uint32_t BitsetXorPopcnt(const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u16(sum16));
   }
   return total;
-#elif defined(BITMAP_SIMD_AVX2)
-  __m256i acc = _mm256_setzero_si256();
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i r = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
-  }
-  return Avx2HorizontalSum64(acc);
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetXorPopcntAvx2(a, b);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i += 4) {
     total += Popcnt64(a[i] ^ b[i]) + Popcnt64(a[i + 1] ^ b[i + 1]) +
@@ -205,15 +330,10 @@ inline uint32_t BitsetAndNotPopcnt(const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u16(sum16));
   }
   return total;
-#elif defined(BITMAP_SIMD_AVX2)
-  __m256i acc = _mm256_setzero_si256();
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i r = _mm256_andnot_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)),
-                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)));
-    acc = _mm256_add_epi64(acc, Avx2Popcnt256(r));
-  }
-  return Avx2HorizontalSum64(acc);
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetAndNotPopcntAvx2(a, b);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i += 4) {
     total += Popcnt64(a[i] & ~b[i]) + Popcnt64(a[i + 1] & ~b[i + 1]) +
@@ -233,14 +353,10 @@ inline bool BitsetIntersects(const uint64_t* a, const uint64_t* b) {
     if ((vgetq_lane_u64(r, 0) | vgetq_lane_u64(r, 1)) != 0) return true;
   }
   return false;
-#elif defined(BITMAP_SIMD_AVX2)
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
-    __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
-    if (!_mm256_testz_si256(va, vb)) return true;
-  }
-  return false;
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetIntersectsAvx2(a, b);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   for (size_t i = 0; i < kBitsetWords; i += 4) {
     if (((a[i] & b[i]) | (a[i + 1] & b[i + 1]) | (a[i + 2] & b[i + 2]) | (a[i + 3] & b[i + 3])) != 0) {
       return true;
@@ -260,15 +376,10 @@ inline bool BitsetIsSubset(const uint64_t* a, const uint64_t* b) {
     if ((vgetq_lane_u64(r, 0) | vgetq_lane_u64(r, 1)) != 0) return false;
   }
   return true;
-#elif defined(BITMAP_SIMD_AVX2)
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
-    __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
-    __m256i diff = _mm256_andnot_si256(vb, va);
-    if (!_mm256_testz_si256(diff, diff)) return false;
-  }
-  return true;
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetIsSubsetAvx2(a, b);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   for (size_t i = 0; i < kBitsetWords; i += 4) {
     if (((a[i] & ~b[i]) | (a[i + 1] & ~b[i + 1]) | (a[i + 2] & ~b[i + 2]) | (a[i + 3] & ~b[i + 3])) != 0) {
       return false;
@@ -291,16 +402,10 @@ inline uint32_t BitsetAnd(uint64_t* dst, const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u8(c));
   }
   return total;
-#elif defined(BITMAP_SIMD_AVX2)
-  uint32_t total = 0;
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i r = _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
-    total += Popcnt64(dst[i]) + Popcnt64(dst[i + 1]) + Popcnt64(dst[i + 2]) + Popcnt64(dst[i + 3]);
-  }
-  return total;
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetAndAvx2(dst, a, b);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i++) {
     uint64_t w = a[i] & b[i];
@@ -324,16 +429,10 @@ inline uint32_t BitsetOr(uint64_t* dst, const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u8(c));
   }
   return total;
-#elif defined(BITMAP_SIMD_AVX2)
-  uint32_t total = 0;
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i r = _mm256_or_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
-    total += Popcnt64(dst[i]) + Popcnt64(dst[i + 1]) + Popcnt64(dst[i + 2]) + Popcnt64(dst[i + 3]);
-  }
-  return total;
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetOrAvx2(dst, a, b);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i++) {
     uint64_t w = a[i] | b[i];
@@ -357,16 +456,10 @@ inline uint32_t BitsetXor(uint64_t* dst, const uint64_t* a, const uint64_t* b) {
     total += static_cast<uint32_t>(vaddlvq_u8(c));
   }
   return total;
-#elif defined(BITMAP_SIMD_AVX2)
-  uint32_t total = 0;
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i r = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
-    total += Popcnt64(dst[i]) + Popcnt64(dst[i + 1]) + Popcnt64(dst[i + 2]) + Popcnt64(dst[i + 3]);
-  }
-  return total;
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetXorAvx2(dst, a, b);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i++) {
     uint64_t w = a[i] ^ b[i];
@@ -390,16 +483,10 @@ inline uint32_t BitsetAndNot(uint64_t* dst, const uint64_t* a, const uint64_t* b
     total += static_cast<uint32_t>(vaddlvq_u8(c));
   }
   return total;
-#elif defined(BITMAP_SIMD_AVX2)
-  uint32_t total = 0;
-  for (size_t i = 0; i < kBitsetWords; i += 4) {
-    __m256i r = _mm256_andnot_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)),
-                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
-    total += Popcnt64(dst[i]) + Popcnt64(dst[i + 1]) + Popcnt64(dst[i + 2]) + Popcnt64(dst[i + 3]);
-  }
-  return total;
-#else
+#elif defined(BITMAP_SIMD_X86_RUNTIME_AVX2) || defined(BITMAP_SIMD_AVX2)
+  if (CpuSupportsAvx2()) return BitsetAndNotAvx2(dst, a, b);
+#endif
+#if !defined(BITMAP_SIMD_NEON)
   uint32_t total = 0;
   for (size_t i = 0; i < kBitsetWords; i++) {
     uint64_t w = a[i] & ~b[i];

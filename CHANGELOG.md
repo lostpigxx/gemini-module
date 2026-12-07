@@ -2,6 +2,13 @@
 
 All notable changes to `gemini-module` are documented in this file.
 
+## [Unreleased]
+
+### gemini-bitmap (`redis_bitmap.so`)
+- **64-bit Adaptive Roaring Bitmap Module**: Added clean-room C++20 `redis_bitmap.so` with 29 `RB.*` commands, inline 32-bit fast path + on-demand 64-bit sharding (`0 .. 2^64 - 1`), and 3-container adaptive compression (`Array` / `Bitset` / `Run`).
+- **SIMD & Multi-Way Set Algebra**: Added ARM64 NEON and x86-64 runtime CPUID AVX2 fused bitset popcount for zero-materialization `RB.OPCARD`/`RB.INTERSECTS`/`RB.SUBSET`/`RB.JACCARD`, and min-heap pairwise merge for multi-way `RB.OP OR`/`XOR` ($O(\log K)$ intermediate copies).
+- **Persistence, Security & Observability**: Added private RDB (`GmBitmap-` v1) with strict decode-time container normalization (`Container::Normalize()`), bounded wire pre-checks, $O(n \log n)$ out-of-order `RB.LOADCHUNK` replay, canonical `DEBUG DIGEST`, `defrag`/`copy2`/`mem_usage2`, ACL `@bitmap`, `KeySpecs`/`getkeys-api`, and `INFO GeminiBitmap` runtime metrics (`simd_backend`, op/persistence counters).
+
 ## [v1.3.0] - 2026-12-05
 
 Production-readiness & performance release resolving all P0/P1/P2/P3 findings from the industrial production readiness audit (`doc/PRODUCTION_READINESS_AUDIT.md`), adding native **Redis 7 + Valkey 9** dual compatibility (single `.so`), native RESP3 Map support, online HNSW tombstone compaction, runtime x86_64 AVX2/FMA CPUID dispatch, Phase 78 search/JSON performance optimizations, reproducible head-to-head benchmarks, and expanded Redis 7 + Valkey 9 CI coverage.

@@ -672,6 +672,7 @@ int CmdOpCard(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   uint64_t card = BitmapMultiOpCard(op, inputs);
+  GetBitmapMetrics().opcards_executed.fetch_add(1, std::memory_order_relaxed);
   ReplyU64(ctx, card);
   return REDISMODULE_OK;
 }
@@ -816,6 +817,7 @@ int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModule_ReplicateVerbatim(ctx);
+  GetBitmapMetrics().ops_executed.fetch_add(1, std::memory_order_relaxed);
   ReplyU64(ctx, card);
   return REDISMODULE_OK;
 }
@@ -844,6 +846,7 @@ int CmdOptimize(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   bm->Optimize();
   size_t after = bm->MemoryUsage();
   RedisModule_CloseKey(key);
+  GetBitmapMetrics().optimizes_executed.fetch_add(1, std::memory_order_relaxed);
 
   RedisModule_ReplyWithArray(ctx, 2);
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(before));
@@ -900,6 +903,7 @@ int CmdExport(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!bm) return RedisModule_ReplyWithNull(ctx);
 
   std::string enc = EncodeBitmap(*bm);
+  GetBitmapMetrics().exports_executed.fetch_add(1, std::memory_order_relaxed);
   return RedisModule_ReplyWithStringBuffer(ctx, enc.data(), enc.size());
 }
 
@@ -933,6 +937,7 @@ int CmdImport(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModule_ReplicateVerbatim(ctx);
+  GetBitmapMetrics().imports_executed.fetch_add(1, std::memory_order_relaxed);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -954,6 +959,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (bm->Empty()) RedisModule_DeleteKey(key);
   RedisModule_CloseKey(key);
   RedisModule_ReplicateVerbatim(ctx);
+  GetBitmapMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 

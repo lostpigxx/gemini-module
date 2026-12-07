@@ -116,3 +116,37 @@ TEST(BitmapOpsTest, EdgeCasesEmptySingleSelfOpsAndLargeAlgebra) {
     DestroyBitmap(mat);
   }
 }
+
+TEST(BitmapOpsTest, HeapMergeManyWayOrAndXorWithCancellation) {
+  std::vector<RoaringBitmap> owned(64);
+  std::vector<const RoaringBitmap*> ptrs;
+  ptrs.reserve(64);
+  for (size_t i = 0; i < 64; i++) {
+    owned[i].AddRange(i * 1000, i * 1000 + 499);
+    owned[i].Add((static_cast<uint64_t>(i + 1) << 32) + i);
+    ptrs.push_back(&owned[i]);
+  }
+
+  // 64-way OR across low + 64-bit high shards
+  RoaringBitmap* u = BitmapMultiOp(BitmapOpType::kOr, ptrs);
+  EXPECT_EQ(u->Cardinality(), 64ULL * 501ULL);
+  DestroyBitmap(u);
+
+  // 64-way XOR with duplicated pairs -> full cancellation yields empty
+  std::vector<const RoaringBitmap*> dup_ptrs;
+  dup_ptrs.reserve(128);
+  for (const auto* p : ptrs) {
+    dup_ptrs.push_back(p);
+    dup_ptrs.push_back(p);
+  }
+  RoaringBitmap* x_empty = BitmapMultiOp(BitmapOpType::kXor, dup_ptrs);
+  EXPECT_TRUE(x_empty->Empty());
+  DestroyBitmap(x_empty);
+
+  // 65-way XOR (64 duplicated pairs + 1 extra) -> equals that single bitmap
+  dup_ptrs.push_back(&owned[7]);
+  RoaringBitmap* x_one = BitmapMultiOp(BitmapOpType::kXor, dup_ptrs);
+  EXPECT_EQ(x_one->Cardinality(), owned[7].Cardinality());
+  EXPECT_EQ(BitmapXorCard(*x_one, owned[7]), 0U);
+  DestroyBitmap(x_one);
+}
