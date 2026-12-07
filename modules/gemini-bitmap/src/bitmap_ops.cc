@@ -407,7 +407,7 @@ double BitmapJaccard(const RoaringBitmap& a, const RoaringBitmap& b) {
   if (a.Empty() && b.Empty()) return 1.0;
   if (a.Empty() || b.Empty()) return 0.0;
   uint64_t inter = BitmapAndCard(a, b);
-  uint64_t uni = a.Cardinality() + b.Cardinality() - inter;
+  uint64_t uni = (a.Cardinality() - inter) + b.Cardinality();
   if (uni == 0) return 1.0;
   return static_cast<double>(inter) / static_cast<double>(uni);
 }

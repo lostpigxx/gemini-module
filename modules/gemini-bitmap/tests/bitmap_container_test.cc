@@ -296,3 +296,138 @@ TEST(BitmapContainerTest, ContainerPointFlipAcrossTypes) {
   EXPECT_FALSE(c.Flip(100));
   EXPECT_FALSE(c.Contains(100));
 }
+
+TEST(BitmapContainerTest, SimdFusedBitsetOpsBoundaryPatterns) {
+  uint64_t zero[kBitsetWords] = {};
+  uint64_t full[kBitsetWords];
+  uint64_t almost_full[kBitsetWords];
+  uint64_t last_bit[kBitsetWords] = {};
+  uint64_t dst[kBitsetWords] = {};
+
+  for (size_t i = 0; i < kBitsetWords; i++) {
+    full[i] = ~0ULL;
+    almost_full[i] = ~0ULL;
+  }
+  almost_full[kBitsetWords - 1] &= ~(1ULL << 63);  // Missing only bit 65535
+  last_bit[kBitsetWords - 1] = (1ULL << 63);       // Only bit 65535 set
+
+  EXPECT_EQ(BitsetPopcnt(zero), 0U);
+  EXPECT_EQ(BitsetPopcnt(full), 65536U);
+  EXPECT_EQ(BitsetPopcnt(almost_full), 65535U);
+  EXPECT_EQ(BitsetPopcnt(last_bit), 1U);
+
+  EXPECT_EQ(BitsetAndPopcnt(zero, full), 0U);
+  EXPECT_EQ(BitsetOrPopcnt(zero, full), 65536U);
+  EXPECT_EQ(BitsetXorPopcnt(full, full), 0U);
+  EXPECT_EQ(BitsetAndNotPopcnt(full, almost_full), 1U);
+  EXPECT_EQ(BitsetAndNotPopcnt(almost_full, full), 0U);
+
+  // Intersects & IsSubset failing or succeeding only on the very last bit (word 1023, bit 63)
+  EXPECT_FALSE(BitsetIntersects(almost_full, last_bit));
+  EXPECT_TRUE(BitsetIntersects(full, last_bit));
+  EXPECT_TRUE(BitsetIsSubset(almost_full, full));
+  EXPECT_FALSE(BitsetIsSubset(full, almost_full));
+  EXPECT_TRUE(BitsetIsSubset(last_bit, full));
+  EXPECT_FALSE(BitsetIsSubset(last_bit, almost_full));
+  EXPECT_TRUE(BitsetIsSubset(zero, zero));
+  EXPECT_FALSE(BitsetIntersects(zero, full));
+
+  // Verify materialized SIMD writes match expected popcnt
+  EXPECT_EQ(BitsetAnd(dst, full, last_bit), 1U);
+  EXPECT_EQ(dst[kBitsetWords - 1], 1ULL << 63);
+  EXPECT_EQ(BitsetAndNot(dst, full, almost_full), 1U);
+  EXPECT_EQ(dst[kBitsetWords - 1], 1ULL << 63);
+  EXPECT_EQ(BitsetXor(dst, full, almost_full), 1U);
+  EXPECT_EQ(dst[kBitsetWords - 1], 1ULL << 63);
+  EXPECT_EQ(BitsetOr(dst, almost_full, last_bit), 65536U);
+  EXPECT_EQ(dst[kBitsetWords - 1], ~0ULL);
+}
+
+TEST(BitmapContainerTest, SkewedArrayGallopingSearch) {
+  // Large array of 4096 even values [0, 2, 4, ..., 8190]
+  Container large;
+  for (uint32_t i = 0; i < kArrayMaxSize; i++) {
+    ASSERT_TRUE(large.Add(static_cast<uint16_t>(i * 2)));
+  }
+  ASSERT_EQ(large.type, ContainerType::kArray);
+
+  // 1. Small subset hitting first, middle, and last elements (triggers a->size * 16 < b->size)
+  Container sub;
+  for (uint16_t v : {uint16_t{0}, uint16_t{100}, uint16_t{4096}, uint16_t{8190}}) sub.Add(v);
+  ASSERT_EQ(sub.type, ContainerType::kArray);
+  EXPECT_EQ(ExtractAll(ContainerAnd(sub, large)), (std::vector<uint16_t>{0, 100, 4096, 8190}));
+  EXPECT_EQ(ExtractAll(ContainerAnd(large, sub)), (std::vector<uint16_t>{0, 100, 4096, 8190}));
+  EXPECT_EQ(ContainerAndCard(sub, large), 4U);
+  EXPECT_EQ(ContainerAndCard(large, sub), 4U);
+  EXPECT_TRUE(ContainerIntersects(sub, large));
+  EXPECT_TRUE(ContainerIsSubset(sub, large));
+  EXPECT_FALSE(ContainerIsSubset(large, sub));
+
+  // 2. Small disjoint array with odd values + values beyond max(large)
+  Container disj;
+  for (uint16_t v : {uint16_t{1}, uint16_t{101}, uint16_t{8191}, uint16_t{65535}}) disj.Add(v);
+  EXPECT_TRUE(ContainerAnd(disj, large).Empty());
+  EXPECT_EQ(ContainerAndCard(disj, large), 0U);
+  EXPECT_FALSE(ContainerIntersects(disj, large));
+  EXPECT_FALSE(ContainerIsSubset(disj, large));
+
+  // 3. Partial overlap + tail exceeding large's max
+  Container mixed;
+  for (uint16_t v : {uint16_t{1}, uint16_t{2000}, uint16_t{8190}, uint16_t{9000}, uint16_t{65535}}) {
+    mixed.Add(v);
+  }
+  EXPECT_EQ(ExtractAll(ContainerAnd(mixed, large)), (std::vector<uint16_t>{2000, 8190}));
+  EXPECT_EQ(ContainerAndCard(mixed, large), 2U);
+  EXPECT_TRUE(ContainerIntersects(mixed, large));
+  EXPECT_FALSE(ContainerIsSubset(mixed, large));
+}
+
+TEST(BitmapContainerTest, All3x3DisjointSubsetAndEqualVariants) {
+  auto make_set = [](const std::vector<std::pair<uint16_t, uint16_t>>& ranges, ContainerType target) {
+    Container c;
+    for (auto [s, e] : ranges) c.AddRange(s, e);
+    if (target == ContainerType::kArray && c.Cardinality() <= kArrayMaxSize) c.ConvertToArray();
+    else if (target == ContainerType::kBitset) c.ConvertToBitset();
+    else if (target == ContainerType::kRun) c.ConvertToRun();
+    return c;
+  };
+
+  std::vector<std::pair<uint16_t, uint16_t>> r_small = {{100, 150}, {500, 520}};
+  std::vector<std::pair<uint16_t, uint16_t>> r_super = {{50, 200}, {400, 600}};
+  std::vector<std::pair<uint16_t, uint16_t>> r_disj  = {{0, 49}, {201, 399}, {601, 700}};
+
+  ContainerType types[3] = {ContainerType::kArray, ContainerType::kBitset, ContainerType::kRun};
+  for (auto ta : types) {
+    for (auto tb : types) {
+      // Disjoint
+      Container a_d = make_set(r_super, ta);
+      Container b_d = make_set(r_disj, tb);
+      EXPECT_FALSE(ContainerIntersects(a_d, b_d));
+      EXPECT_FALSE(ContainerIsSubset(a_d, b_d));
+      EXPECT_EQ(ContainerAndCard(a_d, b_d), 0U);
+      EXPECT_TRUE(ContainerAnd(a_d, b_d).Empty());
+      EXPECT_EQ(ContainerOrCard(a_d, b_d), a_d.Cardinality() + b_d.Cardinality());
+      EXPECT_EQ(ContainerXorCard(a_d, b_d), a_d.Cardinality() + b_d.Cardinality());
+      EXPECT_EQ(ContainerAndNotCard(a_d, b_d), a_d.Cardinality());
+
+      // Strict subset: r_small ⊂ r_super
+      Container a_sub = make_set(r_small, ta);
+      Container b_sup = make_set(r_super, tb);
+      EXPECT_TRUE(ContainerIntersects(a_sub, b_sup));
+      EXPECT_TRUE(ContainerIsSubset(a_sub, b_sup));
+      EXPECT_FALSE(ContainerIsSubset(b_sup, a_sub));
+      EXPECT_EQ(ContainerAndCard(a_sub, b_sup), a_sub.Cardinality());
+      EXPECT_EQ(ContainerAndNotCard(a_sub, b_sup), 0U);
+      EXPECT_TRUE(ContainerAndNot(a_sub, b_sup).Empty());
+
+      // Equal
+      Container a_eq = make_set(r_small, ta);
+      Container b_eq = make_set(r_small, tb);
+      EXPECT_TRUE(ContainerIsSubset(a_eq, b_eq));
+      EXPECT_TRUE(ContainerIsSubset(b_eq, a_eq));
+      EXPECT_TRUE(ContainerIntersects(a_eq, b_eq));
+      EXPECT_EQ(ContainerXorCard(a_eq, b_eq), 0U);
+      EXPECT_TRUE(ContainerXor(a_eq, b_eq).Empty());
+    }
+  }
+}

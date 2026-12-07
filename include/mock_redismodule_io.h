@@ -11,9 +11,11 @@
 //   stream.Rewind();
 //   void* loaded = RdbLoadXxx(rdb, encver);  // reads back
 
+#include <cstdarg>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #ifdef __APPLE__
@@ -166,6 +168,47 @@ static void Mock_Free(void* ptr) {
   std::free(ptr);
 }
 
+// Mock AOF stream for unit-testing aof_rewrite callbacks (e.g. RedisModule_EmitAOF).
+struct MockAofCommand {
+  std::string cmdname;
+  std::vector<std::string> args;
+};
+
+struct MockAofStream {
+  std::vector<MockAofCommand> commands;
+  RedisModuleIO* IO() { return reinterpret_cast<RedisModuleIO*>(this); }
+};
+
+static void Mock_EmitAOF(RedisModuleIO* io, const char* cmdname, const char* fmt, ...) {
+  auto* stream = reinterpret_cast<MockAofStream*>(io);
+  MockAofCommand cmd;
+  cmd.cmdname = cmdname ? cmdname : "";
+  va_list ap;
+  va_start(ap, fmt);
+  for (const char* p = fmt; p && *p; ++p) {
+    if (*p == 's') {
+      // RedisModuleString* (opaque in unit tests; record placeholder or C-string if castable)
+      (void)va_arg(ap, RedisModuleString*);
+      cmd.args.emplace_back("<key>");
+    } else if (*p == 'c') {
+      const char* s = va_arg(ap, const char*);
+      cmd.args.emplace_back(s ? s : "");
+    } else if (*p == 'b') {
+      const char* buf = va_arg(ap, const char*);
+      size_t len = va_arg(ap, size_t);
+      cmd.args.emplace_back(buf ? buf : "", len);
+    } else if (*p == 'l') {
+      long long v = va_arg(ap, long long);
+      cmd.args.emplace_back(std::to_string(v));
+    } else if (*p == 'd') {
+      double v = va_arg(ap, double);
+      cmd.args.emplace_back(std::to_string(v));
+    }
+  }
+  va_end(ap);
+  stream->commands.push_back(std::move(cmd));
+}
+
 // Call this once at the start of each test binary (or in a global fixture)
 // to wire up the function pointers that redismodule.h declares as extern.
 static inline void InstallMockRedisModuleIO() {
@@ -183,4 +226,5 @@ static inline void InstallMockRedisModuleIO() {
   RedisModule_DigestAddLongLong     = Mock_DigestAddLongLong;
   RedisModule_DigestEndSequence     = Mock_DigestEndSequence;
   RedisModule_DefragAlloc          = Mock_DefragAlloc;
+  RedisModule_EmitAOF              = Mock_EmitAOF;
 }

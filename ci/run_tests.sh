@@ -74,8 +74,8 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     bash -c "cmake --build '$BUILD_DIR' --target bloom_test json_test search_test bitmap_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
 
   if [ "$REDIS_MAJOR" -ge 7 ]; then
-    launch_job "GTest: bloom + json + search + bitmap (ASan)" \
-      bash -c "cmake -B '${BUILD_DIR}_asan' -DENABLE_ASAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target bloom_test json_test search_test bitmap_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
+    launch_job "GTest: bloom + json + search + bitmap (ASan+UBSan)" \
+      bash -c "cmake -B '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target bloom_test json_test search_test bitmap_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
     launch_job "GTest: search concurrency (TSan)" \
       bash -c "cmake -B '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$(( NPROC > 2 ? NPROC / 2 : 1 )) && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
   fi
@@ -116,6 +116,8 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
     python3 ci/search_ha_multimodule_test.py "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
   launch_job "Cluster: gemini-json 3-node Cluster" \
     python3 ci/json_cluster_test.py "./$BUILD_DIR/redis_json.so"
+  launch_job "Cluster: gemini-bitmap 3-node Cluster" \
+    python3 ci/bitmap_cluster_test.py "./$BUILD_DIR/redis_bitmap.so"
   launch_job "Cluster: 3-node Redis 7 Cluster" \
     python3 ci/cluster_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
   launch_job "Chaos: 6-node 3-module combined chaos" \

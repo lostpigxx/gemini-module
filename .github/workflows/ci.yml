@@ -60,6 +60,11 @@ jobs:
           CLUSTER_SOAK_DURATION_SEC: "30"
         run: bash ci/run_tests.sh
 
+      - name: Build & run bitmap AVX2 SIMD GTests
+        run: |
+          cmake -B build_avx2 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-mavx2"
+          cmake --build build_avx2 --target bitmap_test -j$(nproc)
+
   linux-valkey9:
     name: Linux (Valkey 9.0.5)
     runs-on: ubuntu-22.04

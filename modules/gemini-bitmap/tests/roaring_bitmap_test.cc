@@ -302,3 +302,190 @@ TEST(RoaringBitmapTest, MoveConstructFreeEffortAndRoaring32Helpers) {
   EXPECT_EQ(moved.Cardinality(), 2U);
   EXPECT_TRUE(moved.Contains((5ULL << 32) + 9));
 }
+
+TEST(RoaringBitmapTest, DecodeBitmapAndChunkMalformedPayloadsRejected) {
+  auto put_u8 = [](std::string& s, uint8_t v) { s.push_back(static_cast<char>(v)); };
+  auto put_u16 = [](std::string& s, uint16_t v) {
+    s.push_back(static_cast<char>(v & 0xFF));
+    s.push_back(static_cast<char>((v >> 8) & 0xFF));
+  };
+  auto put_u32 = [](std::string& s, uint32_t v) {
+    for (int i = 0; i < 4; i++) s.push_back(static_cast<char>((v >> (i * 8)) & 0xFF));
+  };
+  auto make_header = [&](uint32_t magic, uint8_t ver, uint32_t num_shards) {
+    std::string s;
+    put_u32(s, magic);
+    put_u8(s, ver);
+    put_u32(s, num_shards);
+    return s;
+  };
+
+  // 1. Bad magic & bad version & num_shards overflow
+  EXPECT_EQ(DecodeBitmap(make_header(0x12345678U, kBitmapWireVersion, 0).data(), 9), nullptr);
+  EXPECT_EQ(DecodeBitmap(make_header(kBitmapWireMagic, 99, 0).data(), 9), nullptr);
+  EXPECT_EQ(DecodeBitmap(make_header(kBitmapWireMagic, kBitmapWireVersion, 10000001U).data(), 9), nullptr);
+
+  // 2. Trailing garbage bytes after valid bitmap
+  {
+    RoaringBitmap bm;
+    bm.Add(1);
+    std::string enc = EncodeBitmap(bm);
+    enc.push_back('\x00');
+    EXPECT_EQ(DecodeBitmap(enc.data(), enc.size()), nullptr);
+  }
+
+  // 3. n_containers == 0 and n_containers > 65536
+  for (uint32_t bad_nc : {0U, 65537U}) {
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 1);
+    put_u32(s, 0);       // high32 = 0
+    put_u32(s, bad_nc);  // invalid n_containers
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+
+  // 4. Non-increasing high32 shards
+  {
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 2);
+    for (uint32_t h : {5U, 5U}) {
+      put_u32(s, h);
+      put_u32(s, 1);
+      put_u16(s, 0);
+      put_u8(s, 0);   // kArray
+      put_u16(s, 0);  // count - 1 = 0 -> count = 1
+      put_u16(s, 7);
+    }
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+
+  // 5. Non-increasing key16 containers
+  {
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 1);
+    put_u32(s, 0);
+    put_u32(s, 2);
+    for (uint16_t k : {uint16_t{10}, uint16_t{5}}) {
+      put_u16(s, k);
+      put_u8(s, 0);
+      put_u16(s, 0);
+      put_u16(s, 1);
+    }
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+
+  // 6. Array container: count > kArrayMaxSize, duplicate elements, unsorted elements
+  {
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 1);
+    put_u32(s, 0);
+    put_u32(s, 1);
+    put_u16(s, 0);
+    put_u8(s, 0);               // kArray
+    put_u16(s, kArrayMaxSize);  // count = 4097 > 4096
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+  for (std::pair<uint16_t, uint16_t> bad_pair : {std::pair<uint16_t, uint16_t>{5, 5}, {50, 10}}) {
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 1);
+    put_u32(s, 0);
+    put_u32(s, 1);
+    put_u16(s, 0);
+    put_u8(s, 0);   // kArray
+    put_u16(s, 1);  // count = 2
+    put_u16(s, bad_pair.first);
+    put_u16(s, bad_pair.second);
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+
+  // 7. Bitset container: all-zero and popcount mismatch
+  {
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 1);
+    put_u32(s, 0);
+    put_u32(s, 1);
+    put_u16(s, 0);
+    put_u8(s, 1);     // kBitset
+    put_u16(s, 4999); // declared card = 5000
+    s.append(kBitsetWords * 8, '\0');  // actual card = 0
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+  {
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 1);
+    put_u32(s, 0);
+    put_u32(s, 1);
+    put_u16(s, 0);
+    put_u8(s, 1);     // kBitset
+    put_u16(s, 10);   // declared card = 11
+    std::string words(kBitsetWords * 8, '\0');
+    words[0] = 0x03;  // actual card = 2 != 11
+    s.append(words);
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+
+  // 8. Run container: n_runs > 32768, end > 65535 overflow, adjacent runs, overlapping runs
+  {
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 1);
+    put_u32(s, 0);
+    put_u32(s, 1);
+    put_u16(s, 0);
+    put_u8(s, 2);      // kRun
+    put_u16(s, 32768); // n_runs = 32769 > 32768
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+  {
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 1);
+    put_u32(s, 0);
+    put_u32(s, 1);
+    put_u16(s, 0);
+    put_u8(s, 2);      // kRun
+    put_u16(s, 0);     // n_runs = 1
+    put_u16(s, 65530); // start = 65530
+    put_u16(s, 10);    // end = 65540 > 65535!
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+  for (Run16 second : {Run16{16, 3}, Run16{14, 3}}) {  // adjacent (10..15 + 16..19) & overlapping
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 1);
+    put_u32(s, 0);
+    put_u32(s, 1);
+    put_u16(s, 0);
+    put_u8(s, 2);   // kRun
+    put_u16(s, 1);  // n_runs = 2
+    put_u16(s, 10);
+    put_u16(s, 5);
+    put_u16(s, second.start);
+    put_u16(s, second.length);
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+
+  // 9. Unknown container tag
+  {
+    std::string s = make_header(kBitmapWireMagic, kBitmapWireVersion, 1);
+    put_u32(s, 0);
+    put_u32(s, 1);
+    put_u16(s, 0);
+    put_u8(s, 42);  // invalid tag
+    EXPECT_EQ(DecodeBitmap(s.data(), s.size()), nullptr);
+  }
+
+  // 10. ApplyBitmapChunk rejects bad magic, bad version, truncated record header without mutating target
+  RoaringBitmap target;
+  target.Add(123);
+  {
+    std::string bad_magic;
+    put_u32(bad_magic, 0xDEADBEEFU);
+    put_u8(bad_magic, kBitmapWireVersion);
+    put_u8(bad_magic, 0x01);
+    EXPECT_FALSE(ApplyBitmapChunk(&target, bad_magic.data(), bad_magic.size()));
+  }
+  {
+    std::string bad_ver;
+    put_u32(bad_ver, kBitmapWireMagic);
+    put_u8(bad_ver, 77);
+    put_u8(bad_ver, 0x01);
+    EXPECT_FALSE(ApplyBitmapChunk(&target, bad_ver.data(), bad_ver.size()));
+  }
+  {
+    std::string trunc_rec;
+    put_u32(trunc_rec, kBitmapWireMagic);
+    put_u8(trunc_rec, kBitmapWireVersion);
+    put_u8(trunc_rec, 0x01);
+    put_u32(trunc_rec, 0);  // Missing key16 + container
+    EXPECT_FALSE(ApplyBitmapChunk(&target, trunc_rec.data(), trunc_rec.size()));
+  }
+  EXPECT_EQ(target.Cardinality(), 1U);
+  EXPECT_TRUE(target.Contains(123));
+}

@@ -23,42 +23,57 @@ proc redis_command {fd args} {
   return [redis_read_reply $fd]
 }
 
-proc redis_read_reply {fd} {
+proc redis_read_reply_typed {fd} {
   gets $fd line
   set type [string index $line 0]
   set data [string trimright [string range $line 1 end] "\r"]
 
   switch $type {
-    "+" { return $data }
+    "+" { return [list "+" $data] }
     "-" { error $data }
-    ":" { return $data }
+    ":" { return [list ":" $data] }
+    "_" { return [list "_" "(nil)"] }
     "$" {
       set len $data
-      if {$len == -1} { return "(nil)" }
+      if {$len == -1} { return [list "$" "(nil)"] }
       set payload [read $fd [expr {$len + 2}]]
-      return [string range $payload 0 end-2]
+      return [list "$" [string range $payload 0 end-2]]
     }
     "*" {
       set count $data
-      if {$count == -1} { return "(nil)" }
+      if {$count == -1} { return [list "*" "(nil)"] }
       set result {}
       for {set i 0} {$i < $count} {incr i} {
-        lappend result [redis_read_reply $fd]
+        lappend result [lindex [redis_read_reply_typed $fd] 1]
       }
-      return $result
+      return [list "*" $result]
     }
     "%" {
       set count [expr {$data * 2}]
       set result {}
       for {set i 0} {$i < $count} {incr i} {
-        lappend result [redis_read_reply $fd]
+        lappend result [lindex [redis_read_reply_typed $fd] 1]
       }
-      return $result
+      return [list "%" $result]
     }
     default {
       error "Unknown reply type: $type ($line)"
     }
   }
+}
+
+proc redis_read_reply {fd} {
+  return [lindex [redis_read_reply_typed $fd] 1]
+}
+
+proc redis_command_typed {fd args} {
+  set cmd "*[llength $args]\r\n"
+  foreach arg $args {
+    append cmd "\$[string length $arg]\r\n$arg\r\n"
+  }
+  puts -nonewline $fd $cmd
+  flush $fd
+  return [redis_read_reply_typed $fd]
 }
 
 set passed 0
@@ -346,7 +361,156 @@ assert_err "FLIPRANGE span overflow" {redis_command $fd RB.FLIPRANGE s1 0 184467
 assert_err "Wrong arity ADD" {redis_command $fd RB.ADD s1} "*wrong number of arguments*"
 assert_err "Wrong arity SET odd" {redis_command $fd RB.SET s1 1} "*wrong number of arguments*"
 
-# 5c. Build large multi-bitset key (> 96 KB serialized) to exercise real multi-chunk (> 64 KB) AOF rewrite
+# 5c. RESP int64/bulk-string boundary, op aliases, full WRONGTYPE matrix, RESP3, Interop, ACL & OOM
+set i64_max "9223372036854775807"
+set u64_over_i64 "9223372036854775808"
+redis_command $fd RB.ADD bm_resp_boundary $i64_max $u64_over_i64 $u64_max
+assert_eq "ReplyU64 <= INT64_MAX returns RESP Integer (:)" \
+    [redis_command_typed $fd RB.MIN bm_resp_boundary] [list ":" $i64_max]
+assert_eq "ReplyU64 == 2^63 returns RESP Bulk String ($)" \
+    [redis_command_typed $fd RB.SELECT bm_resp_boundary 1] [list "$" $u64_over_i64]
+assert_eq "ReplyU64 == UINT64_MAX returns RESP Bulk String ($)" \
+    [redis_command_typed $fd RB.MAX bm_resp_boundary] [list "$" $u64_max]
+
+# Operator aliases, case-insensitive keywords, and materialized OR/ANDOR/SYMDIFF/NOT defaults
+assert_eq "OPCARD SYMDIFF" [redis_command $fd RB.OPCARD SYMDIFF s1 s2] "99"
+assert_eq "OPCARD DIFF1 alias" [redis_command $fd RB.OPCARD DIFF1 s1 s2] "49"
+assert_eq "OPCARD ANDNOT alias" [redis_command $fd RB.OPCARD ANDNOT s1 s2] "49"
+assert_eq "OPCARD lowercase and" [redis_command $fd RB.OPCARD and s1 s2 s3] "21"
+assert_eq "OP OR materialized" [redis_command $fd RB.OP or dst_or s1 s2] "150"
+assert_eq "OP ANDOR materialized" [redis_command $fd RB.OP andor dst_andor s1 s2 s3] "51"
+assert_eq "OP SYMDIFF materialized" [redis_command $fd RB.OP symdiff dst_sym s1 s2] "99"
+assert_eq "OP NOT default (0..max)" [redis_command $fd RB.OP not dst_not_def s1] "1"
+assert_eq "OP NOT default contains 0" [redis_command $fd RB.MIN dst_not_def] "0"
+assert_eq "OP NOT MIN > MAX clears dst" [redis_command $fd RB.OP NOT dst_not_def s1 min 50 max 10] "0"
+assert_eq "OP NOT MIN > MAX deletes dst" [redis_command $fd EXISTS dst_not_def] "0"
+assert_eq "OP NOT MIN > src.Max() clears dst" [redis_command $fd RB.OP NOT dst_not_hi s1 MIN 200] "0"
+assert_eq "OP NOT MIN > src.Max() key absent" [redis_command $fd EXISTS dst_not_hi] "0"
+
+# Overwriting existing non-bitmap key with RB.OP and RB.IMPORT
+redis_command $fd SET str_overwrite "old"
+assert_eq "OP overwrites existing string dest" [redis_command $fd RB.OP AND str_overwrite s1 s2] "51"
+assert_eq "TYPE after OP overwrite" [redis_command $fd TYPE str_overwrite] "GmBitmap-"
+redis_command $fd SET str_overwrite2 "old"
+assert_eq "IMPORT overwrites existing string key" [redis_command $fd RB.IMPORT str_overwrite2 $payload] "OK"
+assert_eq "TYPE after IMPORT overwrite" [redis_command $fd TYPE str_overwrite2] "GmBitmap-"
+
+# Additional command edge cases: CARD/RANGE start>end, LIMIT 0 0, SET self-cancel, OPTIMIZE shrinkage
+assert_eq "CARD start > end returns 0" [redis_command $fd RB.CARD s1 80 20] "0"
+assert_eq "RANGE start > end returns empty" [redis_command $fd RB.RANGE s1 80 20] {}
+assert_eq "RANGE LIMIT 0 0 returns empty" [redis_command $fd RB.RANGE s1 1 100 limit 0 0] {}
+assert_eq "SET multi duplicate cancel deletes empty key" [redis_command $fd RB.SET bm_cancel 10 1 10 0] "2"
+assert_eq "SET self-cancel key absent" [redis_command $fd EXISTS bm_cancel] "0"
+
+# Build a contiguous Bitset (5000 bits added via RB.ADD so it promotes to Bitset), then verify RB.OPTIMIZE shrinks it to Run
+for {set batch 0} {$batch < 5000} {incr batch 1000} {
+  set add_args [list RB.ADD bm_opt_shrink]
+  for {set j $batch} {$j < $batch + 1000} {incr j} {
+    lappend add_args $j
+  }
+  redis_command $fd {*}$add_args
+}
+set opt_pair [redis_command $fd RB.OPTIMIZE bm_opt_shrink]
+assert_eq "OPTIMIZE shrinks contiguous Bitset to Run (after < before)" \
+    [expr {[lindex $opt_pair 1] < [lindex $opt_pair 0]}] "1"
+assert_eq "OPTIMIZE preserves cardinality" [redis_command $fd RB.CARD bm_opt_shrink] "5000"
+
+# Comprehensive WRONGTYPE matrix across command surface
+foreach wt_case {
+  {RB.REM strkey 1}
+  {RB.SET strkey 1 1}
+  {RB.FLIP strkey 1}
+  {RB.SETRANGE strkey 0 10}
+  {RB.CLEARRANGE strkey 0 10}
+  {RB.FLIPRANGE strkey 0 10}
+  {RB.MGET strkey 1 2}
+  {RB.EXISTS strkey 1}
+  {RB.CARD strkey}
+  {RB.MIN strkey}
+  {RB.MAX strkey}
+  {RB.RANK strkey 1}
+  {RB.SELECT strkey 0}
+  {RB.NEXT strkey 0}
+  {RB.PREV strkey 10}
+  {RB.RANGE strkey 0 10}
+  {RB.SCAN strkey 0}
+  {RB.OPCARD AND s1 strkey}
+  {RB.OP AND dst_wt s1 strkey}
+  {RB.OP NOT dst_wt strkey MIN 0 MAX 10}
+  {RB.INTERSECTS s1 strkey}
+  {RB.SUBSET s1 strkey}
+  {RB.JACCARD s1 strkey}
+  {RB.OPTIMIZE strkey}
+  {RB.STAT strkey}
+  {RB.EXPORT strkey}
+  {RB.LOADCHUNK strkey "GMBM\x01\x01"}
+} {
+  assert_err "WRONGTYPE on [lindex $wt_case 0]" [list redis_command $fd {*}$wt_case] "*WRONGTYPE*"
+}
+
+# RESP3 protocol verification (HELLO 3): Map for RB.STAT and Null (_) for missing MIN/MAX
+set fd3 [redis_connect 127.0.0.1 $port]
+redis_command $fd3 HELLO 3
+set stat_r3 [redis_command_typed $fd3 RB.STAT bm64]
+assert_eq "RESP3 RB.STAT returns Map (%)" [lindex $stat_r3 0] "%"
+assert_eq "RESP3 RB.MIN missing returns Null (_)" [redis_command_typed $fd3 RB.MIN no_such_r3] [list "_" "(nil)"]
+assert_eq "RESP3 RB.STAT missing returns Null (_)" [redis_command_typed $fd3 RB.STAT no_such_r3] [list "_" "(nil)"]
+close $fd3
+
+# Native Redis interop: DUMP / RESTORE, RENAME, MULTI / EXEC, Lua EVAL
+set dumped [redis_command $fd DUMP bm64]
+assert_eq "RESTORE bitmap" [redis_command $fd RESTORE bm64_restored 0 $dumped REPLACE] "OK"
+assert_eq "RESTORE digest matches" \
+    [redis_command $fd DEBUG DIGEST-VALUE bm64] [redis_command $fd DEBUG DIGEST-VALUE bm64_restored]
+assert_eq "RENAME bitmap" [redis_command $fd RENAME bm64_restored bm64_renamed] "OK"
+assert_eq "RENAME card matches" [redis_command $fd RB.CARD bm64_renamed] "4"
+
+assert_eq "MULTI" [redis_command $fd MULTI] "OK"
+assert_eq "MULTI queue ADD" [redis_command $fd RB.ADD bm_tx 10 20 30] "QUEUED"
+assert_eq "MULTI queue CARD" [redis_command $fd RB.CARD bm_tx] "QUEUED"
+assert_eq "EXEC" [redis_command $fd EXEC] {3 3}
+
+set lua_res [redis_command $fd EVAL {
+  redis.call('RB.ADD', KEYS[1], 1, 2, 3)
+  redis.call('RB.OP', 'NOT', KEYS[2], KEYS[1], 'MIN', 0, 'MAX', 5)
+  return redis.call('RB.OPCARD', 'OR', KEYS[1], KEYS[2])
+} 2 bm_lua_src bm_lua_not]
+assert_eq "Lua EVAL with RB.ADD + RB.OP NOT + RB.OPCARD" $lua_res "6"
+
+# ACL enforcement: readonly user & key-restricted user (including RB.OP NOT getkeys-api)
+assert_eq "ACL create ro_user" [redis_command $fd ACL SETUSER ro_user on >ropass +@read -@write ~*] "OK"
+assert_eq "ACL create k_user" [redis_command $fd ACL SETUSER k_user on >kpass +@all ~acl:*] "OK"
+set fd_ro [redis_connect 127.0.0.1 $port]
+redis_command $fd_ro AUTH ro_user ropass
+assert_eq "ACL ro_user allowed RB.CARD" [redis_command $fd_ro RB.CARD bm64] "4"
+assert_eq "ACL ro_user allowed RB.OPCARD" [redis_command $fd_ro RB.OPCARD AND s1 s2] "51"
+assert_err "ACL ro_user denied RB.ADD" {redis_command $fd_ro RB.ADD bm64 999} "*NOPERM*"
+assert_err "ACL ro_user denied RB.OP" {redis_command $fd_ro RB.OP AND acl:dst s1 s2} "*NOPERM*"
+close $fd_ro
+
+set fd_k [redis_connect 127.0.0.1 $port]
+redis_command $fd_k AUTH k_user kpass
+assert_eq "ACL k_user allowed RB.ADD on acl:*" [redis_command $fd_k RB.ADD acl:src 1 2 3] "3"
+assert_eq "ACL k_user allowed RB.OP NOT on acl:* (MIN/MAX not treated as keys)" \
+    [redis_command $fd_k RB.OP NOT acl:dst acl:src MIN 0 MAX 5] "3"
+assert_err "ACL k_user denied RB.OP NOT on forbidden key" \
+    {redis_command $fd_k RB.OP NOT other:dst acl:src MIN 0 MAX 5} "*NOPERM*"
+close $fd_k
+redis_command $fd ACL DELUSER ro_user k_user
+
+# OOM / deny-oom enforcement: under maxmemory + noeviction, deny-oom writes fail while REM/CLEARRANGE/OPTIMIZE succeed
+redis_command $fd RB.SETRANGE bm_oom_target 0 500
+redis_command $fd CONFIG SET maxmemory-policy noeviction
+redis_command $fd CONFIG SET maxmemory 100000
+assert_err "OOM rejects deny-oom RB.ADD" {redis_command $fd RB.ADD bm_oom_new 1 2 3} "*OOM*"
+assert_err "OOM rejects deny-oom RB.SETRANGE" {redis_command $fd RB.SETRANGE bm_oom_new 0 100} "*OOM*"
+assert_err "OOM rejects deny-oom RB.OP" {redis_command $fd RB.OP OR bm_oom_new s1 s2} "*OOM*"
+assert_eq "OOM allows RB.REM" [redis_command $fd RB.REM bm_oom_target 0 1] "2"
+assert_eq "OOM allows RB.CLEARRANGE" [redis_command $fd RB.CLEARRANGE bm_oom_target 2 10] "9"
+assert_eq "OOM allows RB.OPTIMIZE" [llength [redis_command $fd RB.OPTIMIZE bm_oom_target]] "2"
+redis_command $fd CONFIG SET maxmemory 0
+
+# 5d. Build large multi-bitset key (> 96 KB serialized) to exercise real multi-chunk (> 64 KB) AOF rewrite
 for {set c 0} {$c < 12} {incr c} {
   set base [expr {$c * 65536}]
   for {set batch 0} {$batch < 4100} {incr batch 1025} {

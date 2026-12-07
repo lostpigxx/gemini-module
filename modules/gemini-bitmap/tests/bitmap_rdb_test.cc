@@ -8,6 +8,7 @@ extern "C" {
 
 #include <cstdint>
 
+#include "bitmap_codec.h"
 #include "bitmap_ops.h"
 #include "bitmap_type.h"
 #include "rm_alloc.h"
@@ -244,4 +245,48 @@ TEST_F(BitmapRdbTest, MalformedRdbContentValidationAndTypeCallbacks) {
   ASSERT_NE(cp, nullptr);
   EXPECT_EQ(static_cast<RoaringBitmap*>(cp)->Cardinality(), 2U);
   FreeBitmap(cp);
+}
+
+TEST_F(BitmapRdbTest, AofRewriteEmitsValidLoadChunksAndReplays) {
+  // 1. Empty bitmap emits 1 reset chunk that clears target
+  {
+    RoaringBitmap empty;
+    MockAofStream aof;
+    AofRewriteBitmap(aof.IO(), nullptr, &empty);
+    ASSERT_EQ(aof.commands.size(), 1U);
+    EXPECT_EQ(aof.commands[0].cmdname, "RB.LOADCHUNK");
+    ASSERT_EQ(aof.commands[0].args.size(), 2U);
+
+    RoaringBitmap target;
+    target.Add(42);
+    ASSERT_TRUE(ApplyBitmapChunk(&target, aof.commands[0].args[1].data(), aof.commands[0].args[1].size()));
+    EXPECT_TRUE(target.Empty());
+  }
+
+  // 2. Large multi-bitset + 64-bit bitmap emits multiple (> 1) chunks and replays identically
+  {
+    RoaringBitmap large;
+    for (uint64_t c = 0; c < 12; c++) {
+      for (uint64_t j = 0; j < 4200; j++) {
+        large.Add(c * 65536ULL + j * 2);
+      }
+    }
+    large.AddRange(2000000ULL, 2100000ULL);
+    large.Add((7ULL << 32) + 99);
+    large.Add(UINT64_MAX);
+
+    MockAofStream aof;
+    AofRewriteBitmap(aof.IO(), nullptr, &large);
+    EXPECT_GE(aof.commands.size(), 2U);
+
+    RoaringBitmap replayed;
+    replayed.Add(99999999ULL);  // Must be cleared by chunk 0 reset flag
+    for (const auto& cmd : aof.commands) {
+      ASSERT_EQ(cmd.cmdname, "RB.LOADCHUNK");
+      ASSERT_EQ(cmd.args.size(), 2U);
+      ASSERT_TRUE(ApplyBitmapChunk(&replayed, cmd.args[1].data(), cmd.args[1].size()));
+    }
+    EXPECT_EQ(replayed.Cardinality(), large.Cardinality());
+    EXPECT_EQ(BitmapXorCard(large, replayed), 0U);
+  }
 }

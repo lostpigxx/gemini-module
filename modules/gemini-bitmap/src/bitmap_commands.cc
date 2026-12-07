@@ -1042,6 +1042,15 @@ int RegisterBitmapCommands(RedisModuleCtx* ctx) {
     if (RedisModule_CreateCommand(ctx, d.name, d.fn, d.flags, d.firstkey, d.lastkey, d.keystep) == REDISMODULE_ERR) {
       return REDISMODULE_ERR;
     }
+    if (RedisModule_GetCommand && RedisModule_SetCommandACLCategories) {
+      if (RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, d.name)) {
+        bool is_write = (std::strstr(d.flags, "write") != nullptr);
+        bool is_fast = (std::strstr(d.flags, "fast") != nullptr);
+        const char* cats = is_write ? (is_fast ? "write bitmap fast" : "write bitmap slow")
+                                    : (is_fast ? "read bitmap fast" : "read bitmap slow");
+        RedisModule_SetCommandACLCategories(cmd, cats);
+      }
+    }
   }
   return RegisterMultiKeySpecs(ctx);
 }
