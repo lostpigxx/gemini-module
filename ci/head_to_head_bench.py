@@ -545,6 +545,147 @@ def run_worker(args: argparse.Namespace) -> None:
         print("BENCH_JSON:" + json.dumps(result))
         return
 
+    # ---- 4b. Bitmap: gemini-bitmap (RB.*) vs Redis Native Bitmap (SETBIT/GETBIT/BITCOUNT/BITOP) ----
+    if suite == "bitmap":
+        r = redis.Redis(host="127.0.0.1", port=6379, decode_responses=False)
+        for _ in range(100):
+            try:
+                if r.ping():
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        n_point = 5000 if quick else 20000
+        n_card = 3000 if quick else 10000
+        n_op = 2000 if quick else 5000
+        domain = 1_000_000
+
+        # Deterministic 500k-bit sets A & B in [0, 1M) with ~50% overlap (Dense Bitset)
+        r.flushall()
+        # Populate Dense A (even offsets) & Dense B (offset % 3 != 0 -> ~666k bits)
+        # Fast bulk setup: native via raw byte strings (125 KB each), roaring via RB.ADD batches
+        bytes_a = bytearray(domain // 8)
+        bytes_b = bytearray(domain // 8)
+        for i in range(0, domain, 2):
+            bytes_a[i >> 3] |= 1 << (7 - (i & 7))
+        for i in range(domain):
+            if (i % 3) != 0:
+                bytes_b[i >> 3] |= 1 << (7 - (i & 7))
+        r.set("nat:dense:a", bytes(bytes_a))
+        r.set("nat:dense:b", bytes(bytes_b))
+
+        # Populate Roaring Dense A & B via chunked RB.ADD (using 4096-element batches)
+        pipe = r.pipeline(transaction=False)
+        batch_a = [str(i) for i in range(0, domain, 2)]
+        for off in range(0, len(batch_a), 4096):
+            pipe.execute_command("RB.ADD", "rb:dense:a", *batch_a[off:off + 4096])
+        pipe.execute()
+        batch_b = [str(i) for i in range(domain) if (i % 3) != 0]
+        for off in range(0, len(batch_b), 4096):
+            pipe.execute_command("RB.ADD", "rb:dense:b", *batch_b[off:off + 4096])
+        pipe.execute()
+
+        # Verify exact cardinality parity before timing
+        assert int(r.execute_command("BITCOUNT", "nat:dense:a")) == int(r.execute_command("RB.CARD", "rb:dense:a"))
+        assert int(r.execute_command("BITCOUNT", "nat:dense:b")) == int(r.execute_command("RB.CARD", "rb:dense:b"))
+        r.execute_command("BITOP", "AND", "nat:dense:check", "nat:dense:a", "nat:dense:b")
+        assert int(r.execute_command("BITCOUNT", "nat:dense:check")) == int(
+            r.execute_command("RB.OPCARD", "AND", "rb:dense:a", "rb:dense:b")
+        )
+        r.delete("nat:dense:check")
+
+        mem_dense_native_kb = round(int(r.execute_command("MEMORY", "USAGE", "nat:dense:a")) / 1024.0, 2)
+        mem_dense_roaring_kb = round(int(r.execute_command("MEMORY", "USAGE", "rb:dense:a")) / 1024.0, 2)
+
+        # 1. Point Write (SETBIT vs RB.ADD)
+        rng_pts = [((i * 2654435761) % domain) for i in range(n_point + 100)]
+        nat_setbit = measure_ops(lambda i: r.execute_command("SETBIT", "nat:dense:a", rng_pts[i], 1), n_point, warmup=100)
+        rb_add = measure_ops(lambda i: r.execute_command("RB.ADD", "rb:dense:a", rng_pts[i]), n_point, warmup=100)
+
+        # 2. Point Read (GETBIT vs RB.GET)
+        nat_getbit = measure_ops(lambda i: r.execute_command("GETBIT", "nat:dense:a", rng_pts[i]), n_point, warmup=100)
+        rb_get = measure_ops(lambda i: r.execute_command("RB.GET", "rb:dense:a", rng_pts[i]), n_point, warmup=100)
+
+        # 3. Cardinality (BITCOUNT vs RB.CARD)
+        nat_bitcount = measure_ops(lambda i: r.execute_command("BITCOUNT", "nat:dense:a"), n_card, warmup=100)
+        rb_card = measure_ops(lambda i: r.execute_command("RB.CARD", "rb:dense:a"), n_card, warmup=100)
+
+        # 4. Intersection Count (BITOP AND + BITCOUNT vs zero-materialization SIMD RB.OPCARD AND)
+        def nat_and_count(_i: int) -> None:
+            p = r.pipeline(transaction=False)
+            p.execute_command("BITOP", "AND", "nat:dense:tmp", "nat:dense:a", "nat:dense:b")
+            p.execute_command("BITCOUNT", "nat:dense:tmp")
+            p.execute()
+
+        nat_opcard = measure_ops(nat_and_count, n_op, warmup=50)
+        rb_opcard = measure_ops(
+            lambda i: r.execute_command("RB.OPCARD", "AND", "rb:dense:a", "rb:dense:b"),
+            n_op,
+            warmup=50,
+        )
+
+        # 5. Materialized AND (BITOP AND vs RB.OP AND)
+        nat_bitop = measure_ops(
+            lambda i: r.execute_command("BITOP", "AND", "nat:dense:out", "nat:dense:a", "nat:dense:b"),
+            n_op,
+            warmup=50,
+        )
+        rb_op = measure_ops(
+            lambda i: r.execute_command("RB.OP", "AND", "rb:dense:out", "rb:dense:a", "rb:dense:b"),
+            n_op,
+            warmup=50,
+        )
+
+        # 6. Memory Footprint across 3 distributions:
+        #    (a) Dense 1M bits (measured above)
+        #    (b) Sparse 10k bits in 100M ID space (stride 10,000)
+        sparse_ids = [i * 10_000 for i in range(10_000)]
+        pipe = r.pipeline(transaction=False)
+        for off in range(0, len(sparse_ids), 1000):
+            for x in sparse_ids[off:off + 1000]:
+                pipe.execute_command("SETBIT", "nat:sparse", x, 1)
+            pipe.execute()
+        pipe = r.pipeline(transaction=False)
+        for off in range(0, len(sparse_ids), 2000):
+            pipe.execute_command("RB.ADD", "rb:sparse", *sparse_ids[off:off + 2000])
+        pipe.execute()
+        mem_sparse_native_kb = round(int(r.execute_command("MEMORY", "USAGE", "nat:sparse")) / 1024.0, 2)
+        mem_sparse_roaring_kb = round(int(r.execute_command("MEMORY", "USAGE", "rb:sparse")) / 1024.0, 2)
+
+        #    (c) Contiguous Range 10M bits [0 .. 9,999,999]
+        r.set("nat:range10m", b"\xff" * (10_000_000 // 8))
+        r.execute_command("RB.SETRANGE", "rb:range10m", 0, 9_999_999)
+        r.execute_command("RB.OPTIMIZE", "rb:range10m")
+        mem_range_native_kb = round(int(r.execute_command("MEMORY", "USAGE", "nat:range10m")) / 1024.0, 2)
+        mem_range_roaring_kb = round(int(r.execute_command("MEMORY", "USAGE", "rb:range10m")) / 1024.0, 2)
+
+        #    (d) 64-bit Snowflake IDs (10k IDs up to 2^63 + 10^12) — Native SETBIT unsupported (>2^32)
+        sf_ids = [str((1 << 62) + i * 100_000_000) for i in range(10_000)]
+        pipe = r.pipeline(transaction=False)
+        for off in range(0, len(sf_ids), 2000):
+            pipe.execute_command("RB.ADD", "rb:snowflake64", *sf_ids[off:off + 2000])
+        pipe.execute()
+        mem_sf64_roaring_kb = round(int(r.execute_command("MEMORY", "USAGE", "rb:snowflake64")) / 1024.0, 2)
+
+        bm_result = {
+            "domain_bits": domain,
+            "throughput": {
+                "point_write": {"roaring": rb_add, "native": nat_setbit},
+                "point_read": {"roaring": rb_get, "native": nat_getbit},
+                "cardinality": {"roaring": rb_card, "native": nat_bitcount},
+                "and_card": {"roaring": rb_opcard, "native": nat_opcard},
+                "and_store": {"roaring": rb_op, "native": nat_bitop},
+            },
+            "memory_kb": {
+                "dense_1m": {"roaring": mem_dense_roaring_kb, "native": mem_dense_native_kb},
+                "sparse_10k_in_100m": {"roaring": mem_sparse_roaring_kb, "native": mem_sparse_native_kb},
+                "range_10m": {"roaring": mem_range_roaring_kb, "native": mem_range_native_kb},
+                "snowflake_64bit_10k": {"roaring": mem_sf64_roaring_kb, "native": None},
+            },
+        }
+        print("BENCH_JSON:" + json.dumps(bm_result))
+        return
+
     # ---- 5. 3-Node Cluster Scaling (1-node vs 3-node, 6 concurrent workers) ----
     if suite == "cluster":
         ports = [int(p) for p in args.ports.split(",")]
@@ -779,7 +920,7 @@ def orchestrate(args: argparse.Namespace) -> None:
     out_json = out_dir / "head_to_head_results.json"
 
     existing: dict[str, Any] = {}
-    if args.only_gemini and out_json.exists():
+    if (args.only_gemini or args.only_bitmap) and out_json.exists():
         existing = json.loads(out_json.read_text())
 
     report: dict[str, Any] = {
@@ -790,23 +931,54 @@ def orchestrate(args: argparse.Namespace) -> None:
             "container_kernel": linux_uname,
             "quick_mode": args.quick,
         },
-        "standalone": dict(existing.get("standalone", {})) if args.only_gemini else {},
-        "cluster": dict(existing.get("cluster", {})) if args.only_gemini else {},
+        "standalone": dict(existing.get("standalone", {})) if (args.only_gemini or args.only_bitmap) else {},
+        "cluster": dict(existing.get("cluster", {})) if (args.only_gemini or args.only_bitmap) else {},
+        "bitmap": dict(existing.get("bitmap", {})) if (args.only_gemini or args.only_bitmap) else {},
     }
 
     quick_flag = ["--quick"] if args.quick else []
 
+    if args.only_bitmap:
+        print("=== [Bitmap] gemini-bitmap (RB.*) vs Redis Native Bitmap (Redis 7.2.11 + jemalloc) ===")
+        report["bitmap"] = run_in_container_pair(
+            repo_root, gemini_img, gemini_img,
+            [
+                f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                f"--loadmodule {so_dir}/redis_bitmap.so"
+            ],
+            ["--suite", "bitmap", "--target", "gemini"] + quick_flag,
+            mount_repo=True,
+        )
+        out_json.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"\nSaved raw results to {out_json}")
+        gen_script = repo_root / "ci" / "gen_bench_charts.py"
+        if gen_script.exists():
+            subprocess.check_call([sys.executable, str(gen_script), str(out_json)])
+        return
+
     # --- Standalone benchmarks ---
-    print("=== [1/5] Standalone: gemini-module v1.3.0 (Redis 7.2.11 + jemalloc) ===")
+    print("=== [1/6] Standalone: gemini-module v1.4.0 (Redis 7.2.11 + jemalloc) ===")
     report["standalone"]["gemini"] = run_in_container_pair(
         repo_root, gemini_img, gemini_img,
         [
             f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
             f"--loadmodule {so_dir}/redis_bloom.so "
             f"--loadmodule {so_dir}/redis_json.so "
-            f"--loadmodule {so_dir}/redis_search.so"
+            f"--loadmodule {so_dir}/redis_search.so "
+            f"--loadmodule {so_dir}/redis_bitmap.so"
         ],
         ["--suite", "standalone", "--target", "gemini"] + quick_flag,
+        mount_repo=True,
+    )
+
+    print("=== [1b/6] Bitmap: gemini-bitmap (RB.*) vs Redis Native Bitmap (Redis 7.2.11 + jemalloc) ===")
+    report["bitmap"] = run_in_container_pair(
+        repo_root, gemini_img, gemini_img,
+        [
+            f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+            f"--loadmodule {so_dir}/redis_bitmap.so"
+        ],
+        ["--suite", "bitmap", "--target", "gemini"] + quick_flag,
         mount_repo=True,
     )
 
@@ -917,7 +1089,7 @@ def orchestrate(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Reproducible Head-to-Head Benchmark for gemini-module")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--suite", choices=["standalone", "cluster"], default="standalone")
+    parser.add_argument("--suite", choices=["standalone", "cluster", "bitmap"], default="standalone")
     parser.add_argument("--target", default="gemini")
     parser.add_argument("--ports", default="7001")
     parser.add_argument("--quick", action="store_true", help="Shorter dataset/duration for quick smoke run")
@@ -925,6 +1097,7 @@ def main() -> None:
     parser.add_argument("--valkey-image", default="valkey/valkey-bundle:9.0")
     parser.add_argument("--redis-stack-image", default="")
     parser.add_argument("--only-gemini", action="store_true", help="Re-run only gemini-module and merge with existing baseline JSON")
+    parser.add_argument("--only-bitmap", action="store_true", help="Re-run only gemini-bitmap vs native Redis bitmap and merge with existing JSON")
     args = parser.parse_args()
 
     if args.worker:

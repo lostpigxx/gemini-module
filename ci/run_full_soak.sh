@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Standalone launcher for the Gemini Full-Stack Soak Test (Master + Replica, 3 modules).
+# Standalone launcher for the Gemini Full-Stack Soak Test (Master + Replica, 4 modules).
 # Intentionally NOT called by ci/run_tests.sh — trigger manually or from a nightly/release job.
 #
 # Usage:
@@ -46,11 +46,11 @@ if [ -z "$PYTHON_BIN" ]; then
   exit 2
 fi
 
-# Ensure all 3 modules are built
-if [ ! -f "$BUILD_DIR/redis_json.so" ] || [ ! -f "$BUILD_DIR/redis_bloom.so" ] || [ ! -f "$BUILD_DIR/redis_search.so" ]; then
+# Ensure all 4 modules are built
+if [ ! -f "$BUILD_DIR/redis_json.so" ] || [ ! -f "$BUILD_DIR/redis_bloom.so" ] || [ ! -f "$BUILD_DIR/redis_search.so" ] || [ ! -f "$BUILD_DIR/redis_bitmap.so" ]; then
   NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
   cmake -B "$BUILD_DIR" >/dev/null
-  cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search -j"$NPROC"
+  cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search redis_bitmap -j"$NPROC"
 fi
 
 exec "$PYTHON_BIN" -m ci.soak_full.orchestrator \

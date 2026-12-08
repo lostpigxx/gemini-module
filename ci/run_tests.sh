@@ -161,7 +161,7 @@ fi
 # SDK Compat, Eviction/OOM, HA/Multi-Module & 3-node Redis 7 Cluster
 if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "SDK Compat: redis-py (RESP2 & RESP3)" \
-    python3 ci/sdk_compat_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
+    python3 ci/sdk_compat_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bitmap.so"
   launch_job "Search: maxmemory eviction & OOM" \
     python3 ci/search_eviction_oom_test.py "./$BUILD_DIR/redis_search.so"
   launch_job "Search: HA (PSYNC/AOF) & Multi-Module" \

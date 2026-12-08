@@ -64,6 +64,8 @@ Reproducible Linux container benchmarks (`jemalloc-5.3.0`, pure `127.0.0.1` loop
 | 1-Node Concurrent HNSW / Filtered KNN (6w) | **17,326 / 11,506 QPS** | 15,705 / 4,457 QPS | — | **1.10× / 2.58×** faster on 1-node concurrency |
 | 3-Node Cluster HNSW / Filtered KNN (6w) | **11,205 / 10,223 QPS** | 4,735 / 2,273 QPS | — | **2.37× / 4.50×** higher 3-node throughput |
 | 3-Node Cluster BM25 / `FT.AGGREGATE` (6w) | **7,484 / 3,828 QPS** | N/A (`TEXT` unsupported) | — | Full distributed scatter-gather & Map-Reduce |
+| `RB.CARD` / `RB.OPCARD AND` (1M-bit dense) | **78.5k / 61.0k QPS** (0.019 / 0.026ms) | 37.6k / 27.5k QPS *(Redis Native)* | — | **2.09× / 2.21× faster** than native `BITCOUNT`/`BITOP` |
+| Bitmap Memory (Sparse 10k@100M / Range 10M) | **83.8 KB / 5.8 KB** | 12.00 MB / 1.25 MB *(Redis Native)* | — | **147× / 222× smaller** + native 64-bit (`2^64-1`) |
 
 <p align="center">
   <img src="doc/benchmarks/qps_comparison.svg" alt="Throughput Comparison" width="100%"/>
@@ -76,6 +78,9 @@ Reproducible Linux container benchmarks (`jemalloc-5.3.0`, pure `127.0.0.1` loop
 </p>
 <p align="center">
   <img src="doc/benchmarks/cluster_scaling.svg" alt="3-Node Cluster Scaling" width="100%"/>
+</p>
+<p align="center">
+  <img src="doc/benchmarks/bitmap_comparison.svg" alt="gemini-bitmap vs Redis Native Bitmap" width="100%"/>
 </p>
 
 > Full tables, raw JSON data, and optional Redis Stack comparison: **[Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md)**. Reproduce in one command:

@@ -1,6 +1,6 @@
 # Head-to-Head Benchmark Report (`gemini-module v1.3.0`)
 
-> Generated: `2026-12-04 16:52:27 CST`  
+> Generated: `2026-12-08 09:09:59 CST`  
 > Environment: `Apple M5 Pro` · Container kernel `Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64` · `jemalloc-5.3.0` · Linux `127.0.0.1` loopback (`--network container`)  
 > Raw data: [head_to_head_results.json](head_to_head_results.json) · Reproducible script: [ci/head_to_head_bench.py](../../ci/head_to_head_bench.py)
 
@@ -79,3 +79,28 @@ python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.
 | **gemini-search v1.3.0** | `FT.AGGREGATE` Map-Reduce | 4,941.4 (2.52 ms) | 3,828.2 (3.17 ms) | **0.77×** |
 | Valkey Search 1.0.3 | HNSW KNN (`ef=64`) | 15,704.9 (1.04 ms) | 4,734.7 (1.38 ms) | 0.30× |
 | Valkey Search 1.0.3 | Filtered KNN (`ef=64`) | 4,457.0 (2.84 ms) | 2,272.9 (1.87 ms) | 0.51× |
+
+---
+
+## 6. 64-bit Roaring Bitmap (`gemini-bitmap`) vs Redis Native Bitmap
+
+![Bitmap Comparison](bitmap_comparison.svg)
+
+### Throughput on 1M-bit Dense Sets (Same Redis 7.2.11 + `jemalloc` Container)
+
+| Operation | **`gemini-bitmap` (`RB.*`)** QPS (P99) | **Redis Native** QPS (P99) | Speedup |
+|---|---:|---:|---:|
+| Point Write (`RB.ADD` vs `SETBIT`) | **76,672.7** (0.020 ms) | 75,608.7 (0.021 ms) | **1.01×** |
+| Point Read (`RB.GET` vs `GETBIT`) | **76,237.0** (0.021 ms) | 78,524.0 (0.019 ms) | **0.97×** |
+| Cardinality (`RB.CARD` vs `BITCOUNT`) | **78,532.2** (0.019 ms) | 37,576.5 (0.051 ms) | **2.09×** |
+| Intersection Count (`RB.OPCARD AND` vs `BITOP AND` + `BITCOUNT`) | **60,987.5** (0.026 ms) | 27,539.6 (0.048 ms) | **2.21×** |
+| Materialized AND (`RB.OP AND` vs `BITOP AND`) | **46,361.2** (0.032 ms) | 48,741.8 (0.030 ms) | **0.95×** |
+
+### Memory Footprint (`MEMORY USAGE`)
+
+| Dataset | **`gemini-bitmap`** | **Redis Native Bitmap** | Savings |
+|---|---:|---:|---:|
+| Dense 1M bits (500k set in `[0, 1M)`) | **128 KB** | 128 KB | 1.00× (parity) |
+| Sparse 10k bits in 100M ID space | **83.8 KB** | 12.00 MB | **147× smaller** |
+| Contiguous Range 10M bits (`[0, 10M)`) | **5.8 KB** | 1.25 MB | **222× smaller** |
+| 64-bit Snowflake IDs (10k bits up to `2^62 + 10^12`) | **508 KB** | Unsupported (`> 2^32` error) | **Native 64-bit** |

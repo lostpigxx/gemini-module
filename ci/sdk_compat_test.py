@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 End-to-end client SDK compatibility test using official redis-py high-level APIs
-(bf, cf, cms, topk, tdigest, json, ft) across both RESP2 and RESP3.
+(bf, cf, cms, topk, tdigest, json, ft) and gemini-bitmap (RB.*) across both RESP2 and RESP3.
 
 Usage:
-  python3 ci/sdk_compat_test.py [bloom.so] [json.so] [search.so]
+  python3 ci/sdk_compat_test.py [bloom.so] [json.so] [search.so] [bitmap.so]
 """
 
 import json
@@ -315,6 +315,66 @@ def test_search_sdk(r: redis.Redis) -> None:
     ft_json.dropindex()
 
 
+def test_bitmap_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
+    u64_max = (1 << 64) - 1
+    i64_max = (1 << 63) - 1
+    i64_over = 1 << 63
+
+    # 32-bit + 64-bit writes & unsigned 64-bit RESP boundary
+    assert r.execute_command("RB.ADD", "sdk:rb:a", 1, 42, 1 << 32, i64_max, i64_over, u64_max) == 6
+    assert r.execute_command("RB.CARD", "sdk:rb:a") == 6
+    assert r.execute_command("RB.GET", "sdk:rb:a", 42) == 1
+    assert r.execute_command("RB.GET", "sdk:rb:a", 99) == 0
+    assert r.execute_command("RB.MGET", "sdk:rb:a", 1, 99, u64_max) == [1, 0, 1]
+    assert r.execute_command("RB.MIN", "sdk:rb:a") == 1
+    assert str(r.execute_command("RB.MAX", "sdk:rb:a")) == str(u64_max)
+    assert r.execute_command("RB.SELECT", "sdk:rb:a", 3) == i64_max
+    assert str(r.execute_command("RB.SELECT", "sdk:rb:a", 4)) == str(i64_over)
+    assert r.execute_command("RB.RANK", "sdk:rb:a", i64_max) == 4
+
+    # Range container + pagination + scan
+    assert r.execute_command("RB.SETRANGE", "sdk:rb:b", 40, 5000) == 4961
+    assert r.execute_command("RB.CARD", "sdk:rb:b") == 4961
+    rng = r.execute_command("RB.RANGE", "sdk:rb:b", 40, 50, "LIMIT", 0, 5)
+    assert rng == [40, 41, 42, 43, 44]
+    cur, vals = r.execute_command("RB.SCAN", "sdk:rb:b", 40, "COUNT", 3)
+    assert vals == [40, 41, 42] and int(cur) == 43
+
+    # Zero-materialization SIMD analytics
+    assert r.execute_command("RB.INTERSECTS", "sdk:rb:a", "sdk:rb:b") == 1
+    assert r.execute_command("RB.OPCARD", "AND", "sdk:rb:a", "sdk:rb:b") == 1
+    assert r.execute_command("RB.SUBSET", "sdk:rb:a", "sdk:rb:b") == 0
+    jac = float(r.execute_command("RB.JACCARD", "sdk:rb:a", "sdk:rb:b"))
+    assert abs(jac - (1.0 / (6 + 4961 - 1))) < 1e-6
+
+    # Materialized set algebra
+    assert r.execute_command("RB.OP", "AND", "sdk:rb:out", "sdk:rb:a", "sdk:rb:b") == 1
+    assert r.execute_command("RB.MIN", "sdk:rb:out") == 42
+
+    # RB.STAT: strict RESP3 Map vs RESP2 flat array
+    stat = r.execute_command("RB.STAT", "sdk:rb:a")
+    if protocol == 3:
+        assert isinstance(stat, dict), f"Expected RESP3 dict from RB.STAT, got {type(stat).__name__}: {stat!r}"
+        assert int(stat["cardinality"]) == 6
+        assert int(stat["memory_bytes"]) > 0
+    else:
+        assert isinstance(stat, list)
+        stat_map = dict(zip(stat[0::2], stat[1::2]))
+        assert int(stat_map["cardinality"]) == 6
+
+    # Binary RB.EXPORT / RB.IMPORT round-trip
+    blob = r_raw.execute_command("RB.EXPORT", "sdk:rb:a")
+    assert isinstance(blob, (bytes, bytearray)) and len(blob) > 0
+    assert r_raw.execute_command("RB.IMPORT", "sdk:rb:imported", blob) in (True, "OK", b"OK")
+    assert r.execute_command("RB.CARD", "sdk:rb:imported") == 6
+    assert r.execute_command("RB.OPCARD", "SYMDIFF", "sdk:rb:a", "sdk:rb:imported") == 0
+
+    # INFO GeminiBitmap section
+    info_raw = r_raw.execute_command("INFO", "GeminiBitmap")
+    info_text = info_raw.decode("utf-8", errors="replace") if isinstance(info_raw, (bytes, bytearray)) else str(info_raw)
+    assert "geminibitmap_simd_backend:" in info_text.lower() or "simd_backend" in info_text.lower()
+
+
 def run_protocol(port: int, protocol: int) -> None:
     print(f"\n--- Running redis-py {redis.__version__} SDK compat (RESP{protocol}) ---")
     r = redis.Redis(
@@ -324,6 +384,12 @@ def run_protocol(port: int, protocol: int) -> None:
         decode_responses=True,
         encoding_errors="replace",
     )
+    r_raw = redis.Redis(
+        host="127.0.0.1",
+        port=port,
+        protocol=protocol,
+        decode_responses=False,
+    )
     try:
         r.flushdb()
         test_bloom_sdk(r)
@@ -332,7 +398,10 @@ def run_protocol(port: int, protocol: int) -> None:
         print(f"  PASS: gemini-json SDK (JSON.*) [RESP{protocol}]")
         test_search_sdk(r)
         print(f"  PASS: gemini-search SDK (FT.* ON HASH & ON JSON) [RESP{protocol}]")
+        test_bitmap_sdk(r, r_raw, protocol)
+        print(f"  PASS: gemini-bitmap SDK (RB.* 64-bit / SIMD / RESP3 Map) [RESP{protocol}]")
     finally:
+        r_raw.close()
         r.close()
 
 
@@ -340,8 +409,13 @@ def main() -> int:
     bloom_so = sys.argv[1] if len(sys.argv) > 1 else "./build/redis_bloom.so"
     json_so = sys.argv[2] if len(sys.argv) > 2 else "./build/redis_json.so"
     search_so = sys.argv[3] if len(sys.argv) > 3 else "./build/redis_search.so"
+    bitmap_so = (
+        sys.argv[4]
+        if len(sys.argv) > 4
+        else os.path.join(os.path.dirname(search_so) or "./build", "redis_bitmap.so")
+    )
 
-    for p in (bloom_so, json_so, search_so):
+    for p in (bloom_so, json_so, search_so, bitmap_so):
         if not os.path.exists(p):
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
@@ -350,7 +424,7 @@ def main() -> int:
     workdir = tempfile.mkdtemp(prefix="gemini_sdk_compat_")
     proc = None
     try:
-        proc = start_redis(port, [bloom_so, json_so, search_so], workdir)
+        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so], workdir)
         run_protocol(port, 2)
         run_protocol(port, 3)
         print("\nAll redis-py SDK compatibility tests PASSED (RESP2 & RESP3)!")

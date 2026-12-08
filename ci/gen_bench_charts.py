@@ -184,6 +184,128 @@ def svg_qps_recall_curve(
     out_path.write_text("\n".join(lines))
 
 
+def fmt_kb(kb: float) -> str:
+    if kb >= 1024.0:
+        return f"{kb / 1024.0:.2f} MB"
+    if kb >= 100.0:
+        return f"{kb:.0f} KB"
+    return f"{kb:.1f} KB"
+
+
+def svg_bitmap_comparison(out_path: Path, bm: dict[str, Any]) -> None:
+    """Two-panel chart: Left = QPS (higher is better), Right = Memory KB log10 scale (lower is better)."""
+    w, h = 840, 410
+    lines = svg_header(
+        w, h,
+        "gemini-bitmap (RB.*) vs Redis Native Bitmap (SETBIT / BITCOUNT / BITOP)",
+        "Same Redis 7.2.11 + jemalloc-5.3.0 container · Left: Throughput QPS (higher is better) · Right: Memory Usage log scale (lower is better)",
+    )
+
+    c_rb = COLORS["gemini"]       # Royal Blue
+    c_nat = "#94A3B8"             # Slate Gray
+
+    # Shared Legend
+    lx, ly = 28, 74
+    for label, color in [("gemini-bitmap (RB.*)", c_rb), ("Redis Native Bitmap (SETBIT / BITOP)", c_nat)]:
+        lines.append(f'  <rect x="{lx}" y="{ly - 10}" width="12" height="12" rx="3" fill="{color}"/>')
+        lines.append(f'  <text x="{lx + 18}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{label}</text>')
+        lx += 34 + len(label) * 7.0
+
+    # ── Left Panel: Throughput QPS ──
+    tp = bm.get("throughput", {})
+    q_cats = [
+        ("Point Write", "point_write"),
+        ("Point Read", "point_read"),
+        ("Cardinality", "cardinality"),
+        ("AND Count", "and_card"),
+        ("AND Store", "and_store"),
+    ]
+    q_rb = [tp.get(k, {}).get("roaring", {}).get("qps", 0.0) for _, k in q_cats]
+    q_nat = [tp.get(k, {}).get("native", {}).get("qps", 0.0) for _, k in q_cats]
+
+    l_x0, l_w = 62, 410
+    mt, ch = 104, 240
+    max_q = max(q_rb + q_nat + [1.0])
+    exp = 10 ** math.floor(math.log10(max_q))
+    y_max_q = math.ceil(max_q / (exp / 2)) * (exp / 2)
+
+    lines.append(f'  <text x="{l_x0 + l_w / 2:.1f}" y="{mt - 10}" text-anchor="middle" font-size="12" font-weight="700" fill="#1E293B">Throughput on 1M-bit Dense Sets (QPS)</text>')
+    for step in range(5):
+        frac = step / 4.0
+        yv = y_max_q * frac
+        py = mt + ch - ch * frac
+        lines.append(f'  <line x1="{l_x0}" y1="{py:.1f}" x2="{l_x0 + l_w}" y2="{py:.1f}" stroke="#E2E8F0" stroke-dasharray="3,3"/>')
+        lines.append(f'  <text x="{l_x0 - 8}" y="{py + 4:.1f}" text-anchor="end" font-size="10.5" fill="#64748B">{fmt_num(yv)}</text>')
+
+    gw = l_w / len(q_cats)
+    bw, bpad = 24, 4
+    tot_bw = 2 * bw + bpad
+    for i, (lbl, _) in enumerate(q_cats):
+        gx = l_x0 + i * gw + (gw - tot_bw) / 2
+        cx = l_x0 + i * gw + gw / 2
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="11" font-weight="600" fill="#1E293B">{lbl}</text>')
+        for si, (val, col) in enumerate([(q_rb[i], c_rb), (q_nat[i], c_nat)]):
+            bx = gx + si * (bw + bpad)
+            bh = (val / y_max_q) * ch if val > 0 else 0
+            by = mt + ch - bh
+            lines.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bw}" height="{bh:.1f}" rx="3.5" fill="{col}"/>')
+            lines.append(f'  <text x="{bx + bw / 2:.1f}" y="{by - 5:.1f}" text-anchor="middle" font-size="9.5" font-weight="600" fill="#0F172A">{fmt_num(val)}</text>')
+    lines.append(f'  <line x1="{l_x0}" y1="{mt + ch}" x2="{l_x0 + l_w}" y2="{mt + ch}" stroke="#94A3B8" stroke-width="1.2"/>')
+
+    # Divider
+    lines.append(f'  <line x1="494" y1="{mt - 14}" x2="494" y2="{mt + ch + 30}" stroke="#E2E8F0" stroke-width="1"/>')
+
+    # ── Right Panel: Memory Footprint (KB, log10 scale) ──
+    mk = bm.get("memory_kb", {})
+    m_cats = [
+        ("Dense 1M", "dense_1m"),
+        ("Sparse 10k@100M", "sparse_10k_in_100m"),
+        ("Range 10M", "range_10m"),
+    ]
+    m_rb = [mk.get(k, {}).get("roaring", 0.0) for _, k in m_cats]
+    m_nat = [mk.get(k, {}).get("native", 0.0) for _, k in m_cats]
+
+    r_x0, r_w = 550, 264
+    log_min, log_max = 0.0, 4.5  # 1 KB .. ~31.6 MB
+
+    def log_y(kb: float) -> float:
+        lv = max(log_min, math.log10(max(kb, 1.0)))
+        frac = min(1.0, (lv - log_min) / (log_max - log_min))
+        return mt + ch - ch * frac
+
+    lines.append(f'  <text x="{r_x0 + r_w / 2:.1f}" y="{mt - 10}" text-anchor="middle" font-size="12" font-weight="700" fill="#1E293B">Memory Footprint (Log Scale, Lower Better)</text>')
+    for kb_tick, tick_lbl in [(1, "1 KB"), (10, "10 KB"), (100, "100 KB"), (1024, "1 MB"), (10240, "10 MB")]:
+        py = log_y(kb_tick)
+        lines.append(f'  <line x1="{r_x0}" y1="{py:.1f}" x2="{r_x0 + r_w}" y2="{py:.1f}" stroke="#E2E8F0" stroke-dasharray="3,3"/>')
+        lines.append(f'  <text x="{r_x0 - 8}" y="{py + 4:.1f}" text-anchor="end" font-size="10.5" fill="#64748B">{tick_lbl}</text>')
+
+    mgw = r_w / len(m_cats)
+    mbw, mpad = 28, 5
+    mtot = 2 * mbw + mpad
+    for i, (lbl, _) in enumerate(m_cats):
+        gx = r_x0 + i * mgw + (mgw - mtot) / 2
+        cx = r_x0 + i * mgw + mgw / 2
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        for si, (val, col) in enumerate([(m_rb[i], c_rb), (m_nat[i], c_nat)]):
+            bx = gx + si * (mbw + mpad)
+            by = log_y(val)
+            bh = max(4.0, mt + ch - by)
+            lines.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{mbw}" height="{bh:.1f}" rx="3.5" fill="{col}"/>')
+            lines.append(f'  <text x="{bx + mbw / 2:.1f}" y="{by - 5:.1f}" text-anchor="middle" font-size="9.5" font-weight="600" fill="#0F172A">{fmt_kb(val)}</text>')
+        if m_rb[i] > 0 and m_nat[i] > m_rb[i] * 2:
+            ratio = m_nat[i] / m_rb[i]
+            lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 36}" text-anchor="middle" font-size="10" font-weight="700" fill="#2563EB">{ratio:.0f}× smaller</text>')
+    lines.append(f'  <line x1="{r_x0}" y1="{mt + ch}" x2="{r_x0 + r_w}" y2="{mt + ch}" stroke="#94A3B8" stroke-width="1.2"/>')
+
+    # Footer note about 64-bit support
+    sf64 = mk.get("snowflake_64bit_10k", {}).get("roaring")
+    if sf64:
+        lines.append(f'  <text x="28" y="{h - 14}" font-size="11" fill="#475569">Note: 64-bit Snowflake IDs (10k bits up to 2^62+10^12): gemini-bitmap uses {fmt_kb(sf64)} · Redis Native SETBIT fails (&gt;2^32 offset limit).</text>')
+
+    lines.append("</svg>\n")
+    out_path.write_text("\n".join(lines))
+
+
 def generate_all(json_path: Path) -> None:
     data = json.loads(json_path.read_text())
     out_dir = json_path.parent
@@ -342,6 +464,11 @@ def generate_all(json_path: Path) -> None:
             cl_series,
             "Concurrent QPS",
         )
+
+    # 4b. Bitmap vs Redis Native Bitmap Chart
+    bm = data.get("bitmap", {})
+    if bm and bm.get("throughput"):
+        svg_bitmap_comparison(out_dir / "bitmap_comparison.svg", bm)
 
     # 5. Full Markdown Report
     md: list[str] = [
@@ -513,6 +640,60 @@ def generate_all(json_path: Path) -> None:
                     f"| {q1:,.1f} ({v1[wkey]['p99_ms']:.2f} ms) "
                     f"| {q3:,.1f} ({v3[wkey]['p99_ms']:.2f} ms) | {scale} |"
                 )
+
+    if bm and bm.get("throughput"):
+        tp = bm["throughput"]
+        mk = bm.get("memory_kb", {})
+        md += [
+            "",
+            "---",
+            "",
+            "## 6. 64-bit Roaring Bitmap (`gemini-bitmap`) vs Redis Native Bitmap",
+            "",
+            "![Bitmap Comparison](bitmap_comparison.svg)",
+            "",
+            "### Throughput on 1M-bit Dense Sets (Same Redis 7.2.11 + `jemalloc` Container)",
+            "",
+            "| Operation | **`gemini-bitmap` (`RB.*`)** QPS (P99) | **Redis Native** QPS (P99) | Speedup |",
+            "|---|---:|---:|---:|",
+        ]
+        for label, key in [
+            ("Point Write (`RB.ADD` vs `SETBIT`)", "point_write"),
+            ("Point Read (`RB.GET` vs `GETBIT`)", "point_read"),
+            ("Cardinality (`RB.CARD` vs `BITCOUNT`)", "cardinality"),
+            ("Intersection Count (`RB.OPCARD AND` vs `BITOP AND` + `BITCOUNT`)", "and_card"),
+            ("Materialized AND (`RB.OP AND` vs `BITOP AND`)", "and_store"),
+        ]:
+            if key in tp:
+                rq = tp[key]["roaring"]
+                nq = tp[key]["native"]
+                sp = rq["qps"] / nq["qps"] if nq["qps"] > 0 else 0.0
+                md.append(
+                    f"| {label} | **{rq['qps']:,.1f}** ({rq['p99_ms']:.3f} ms) "
+                    f"| {nq['qps']:,.1f} ({nq['p99_ms']:.3f} ms) | **{sp:.2f}×** |"
+                )
+        md += [
+            "",
+            "### Memory Footprint (`MEMORY USAGE`)",
+            "",
+            "| Dataset | **`gemini-bitmap`** | **Redis Native Bitmap** | Savings |",
+            "|---|---:|---:|---:|",
+        ]
+        for label, key in [
+            ("Dense 1M bits (500k set in `[0, 1M)`)", "dense_1m"),
+            ("Sparse 10k bits in 100M ID space", "sparse_10k_in_100m"),
+            ("Contiguous Range 10M bits (`[0, 10M)`)", "range_10m"),
+            ("64-bit Snowflake IDs (10k bits up to `2^62 + 10^12`)", "snowflake_64bit_10k"),
+        ]:
+            if key in mk:
+                rk = mk[key]["roaring"]
+                nk = mk[key]["native"]
+                if nk is None:
+                    md.append(f"| {label} | **{fmt_kb(rk)}** | Unsupported (`> 2^32` error) | **Native 64-bit** |")
+                else:
+                    ratio = nk / rk if rk > 0 else 0.0
+                    sav = f"**{ratio:.0f}× smaller**" if ratio >= 2.0 else f"{ratio:.2f}× (parity)"
+                    md.append(f"| {label} | **{fmt_kb(rk)}** | {fmt_kb(nk)} | {sav} |")
 
     (out_dir / "head_to_head_report.md").write_text("\n".join(md) + "\n")
     print(f"Generated SVG charts and report in {out_dir}")

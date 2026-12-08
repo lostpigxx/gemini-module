@@ -36,6 +36,7 @@ class ScaleBudget:
     noise_keys: int
     large_json_bytes: int
     evict_fill_value_bytes: int
+    bitmap_keys: int = 2000
 
 
 @dataclasses.dataclass
@@ -54,7 +55,7 @@ class SoakConfig:
     phase_sec: int = 600
     phases: List[str] = dataclasses.field(default_factory=lambda: list(ALL_CHAOS_PHASES))
     workload_weights: Dict[str, float] = dataclasses.field(
-        default_factory=lambda: {"json": 0.28, "search": 0.34, "bloom": 0.26, "noise": 0.12}
+        default_factory=lambda: {"json": 0.24, "search": 0.30, "bloom": 0.22, "bitmap": 0.14, "noise": 0.10}
     )
     extra_redis_conf: List[str] = dataclasses.field(default_factory=list)
     min_recall_threshold: float = 0.65
@@ -99,6 +100,10 @@ class SoakConfig:
     def search_so(self) -> str:
         return os.path.abspath(os.path.join(self.build_dir, "redis_search.so"))
 
+    @property
+    def bitmap_so(self) -> str:
+        return os.path.abspath(os.path.join(self.build_dir, "redis_bitmap.so"))
+
 
 def preset_config(mode: str) -> SoakConfig:
     """Return a SoakConfig tuned for smoke / mini / full / marathon."""
@@ -129,6 +134,7 @@ def preset_config(mode: str) -> SoakConfig:
                 noise_keys=60,
                 large_json_bytes=16384,
                 evict_fill_value_bytes=32768,
+                bitmap_keys=40,
             ),
         )
     if mode == "stress":
@@ -158,6 +164,7 @@ def preset_config(mode: str) -> SoakConfig:
                 noise_keys=800,
                 large_json_bytes=65536,
                 evict_fill_value_bytes=65536,
+                bitmap_keys=400,
             ),
         )
     if mode == "mini":
@@ -187,6 +194,7 @@ def preset_config(mode: str) -> SoakConfig:
                 noise_keys=2000,
                 large_json_bytes=65536,
                 evict_fill_value_bytes=65536,
+                bitmap_keys=1000,
             ),
         )
     if mode == "4g1h":
@@ -212,6 +220,7 @@ def validate_config(cfg: SoakConfig) -> Optional[str]:
         ("redis_json.so", cfg.json_so),
         ("redis_bloom.so", cfg.bloom_so),
         ("redis_search.so", cfg.search_so),
+        ("redis_bitmap.so", cfg.bitmap_so),
     ]:
         if not os.path.isfile(path):
             return f"Missing module binary {label} at {path}"

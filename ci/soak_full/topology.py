@@ -82,7 +82,7 @@ def _build_sanitizer_env(cfg: SoakConfig, workdir: str) -> Dict[str, str]:
     """Build sanitizer preload & option env vars for RedisNode.start()."""
     kind = cfg.sanitizer
     if kind == "auto":
-        for so in (cfg.search_so, cfg.json_so, cfg.bloom_so):
+        for so in (cfg.search_so, cfg.json_so, cfg.bloom_so, cfg.bitmap_so):
             det = _detect_so_sanitizer(so)
             if det != "none":
                 kind = det
@@ -182,10 +182,11 @@ class RedisNode:
             "latency-monitor-threshold 50",
             "slowlog-log-slower-than 10000",
             "enable-debug-command local",
-            # Load order: json -> bloom -> search (search depends on json notifications)
+            # Load order: json -> bloom -> search -> bitmap (search depends on json notifications)
             f"loadmodule {self.cfg.json_so}",
             f"loadmodule {self.cfg.bloom_so}",
             f"loadmodule {self.cfg.search_so}",
+            f"loadmodule {self.cfg.bitmap_so}",
         ]
         if replicaof is not None:
             lines.append(f"replicaof {replicaof[0]} {replicaof[1]}")

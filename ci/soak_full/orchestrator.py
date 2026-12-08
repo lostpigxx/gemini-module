@@ -28,6 +28,7 @@ from .topology import BaseTopology, MasterReplicaTopology
 from .verify.checkpoint import CheckpointResult, CheckpointVerifier
 from .workload.bloom_wl import bootstrap_bloom
 from .workload.json_wl import bootstrap_json
+from .workload.bitmap_wl import bootstrap_bitmap
 from .workload.noise_wl import bootstrap_noise
 from .workload.runner import LatencyTracker, WorkerPool
 from .workload.search_wl import bootstrap_search
@@ -180,6 +181,7 @@ def run_soak(cfg: SoakConfig) -> int:
                 bootstrap_bloom(mc, cfg, shadow, rng)
                 bootstrap_json(mc, cfg, shadow, rng)
                 bootstrap_search(mc, cfg, shadow, rng, ddl_conn=ddl_c)
+                bootstrap_bitmap(mc, cfg, shadow, rng)
                 bootstrap_noise(mc, cfg, shadow, rng)
             finally:
                 ddl_c.close()
@@ -191,6 +193,7 @@ def run_soak(cfg: SoakConfig) -> int:
                 bootstrap_bloom(mc, cfg, shadow, rng)
                 bootstrap_json(mc, cfg, shadow, rng)
                 bootstrap_search(mc, cfg, shadow, rng)
+                bootstrap_bitmap(mc, cfg, shadow, rng)
                 bootstrap_noise(mc, cfg, shadow, rng)
             finally:
                 mc.close()

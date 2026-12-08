@@ -15,6 +15,7 @@ from ..cluster_topology import ClusterTopology
 from ..config import SoakConfig
 from ..shadow.model import OpJournal, ShadowModel, make_vec_bytes
 from ..topology import BaseTopology, MasterReplicaTopology
+from .bitmap_wl import step_bitmap, step_bitmap_read
 from .bloom_wl import step_bloom
 from .json_wl import step_json
 from .noise_wl import step_noise
@@ -268,11 +269,12 @@ class WorkerPool:
                     fam = self._step_pipeline_burst(conn, rng, wid)
                 else:
                     w = self.cfg.workload_weights
-                    w_json = float(w.get("json", 0.28))
-                    w_search = float(w.get("search", 0.34))
-                    w_bloom = float(w.get("bloom", 0.26))
-                    w_noise = float(w.get("noise", 0.12))
-                    total_w = max(1e-9, w_json + w_search + w_bloom + w_noise)
+                    w_json = float(w.get("json", 0.24))
+                    w_search = float(w.get("search", 0.30))
+                    w_bloom = float(w.get("bloom", 0.22))
+                    w_bitmap = float(w.get("bitmap", 0.14))
+                    w_noise = float(w.get("noise", 0.10))
+                    total_w = max(1e-9, w_json + w_search + w_bloom + w_bitmap + w_noise)
                     r = rng.random() * total_w
                     if r < w_json:
                         fam = step_json(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
@@ -280,6 +282,8 @@ class WorkerPool:
                         fam = step_search_write(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
                     elif r < w_json + w_search + w_bloom:
                         fam = step_bloom(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
+                    elif r < w_json + w_search + w_bloom + w_bitmap:
+                        fam = step_bitmap(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
                     else:
                         fam = step_noise(conn, self.cfg, self.shadow, rng, wid, self.cfg.workers)
                 self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
@@ -338,7 +342,10 @@ class WorkerPool:
                     cur_port = target_port
 
                 t0 = time.monotonic()
-                fam = "replica." + step_search_read(conn, self.cfg, rng)
+                if rng.random() < 0.25:
+                    fam = "replica." + step_bitmap_read(conn, self.cfg, rng)
+                else:
+                    fam = "replica." + step_search_read(conn, self.cfg, rng)
                 self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
             except AssertionError as ae:
                 self._record_fatal(f"replica-reader-{rid}", ae)
@@ -407,11 +414,12 @@ class WorkerPool:
 
                 t0 = time.monotonic()
                 w = self.cfg.workload_weights
-                w_json = float(w.get("json", 0.25))
-                w_search = float(w.get("search", 0.45))
-                w_bloom = float(w.get("bloom", 0.20))
-                w_noise = float(w.get("noise", 0.10))
-                total_w = max(1e-9, w_json + w_search + w_bloom + w_noise)
+                w_json = float(w.get("json", 0.22))
+                w_search = float(w.get("search", 0.40))
+                w_bloom = float(w.get("bloom", 0.18))
+                w_bitmap = float(w.get("bitmap", 0.12))
+                w_noise = float(w.get("noise", 0.08))
+                total_w = max(1e-9, w_json + w_search + w_bloom + w_bitmap + w_noise)
                 r = rng.random() * total_w
                 if r < w_json:
                     fam = step_json(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
@@ -422,6 +430,8 @@ class WorkerPool:
                     )
                 elif r < w_json + w_search + w_bloom:
                     fam = step_bloom(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
+                elif r < w_json + w_search + w_bloom + w_bitmap:
+                    fam = step_bitmap(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
                 else:
                     fam = step_noise(rc, self.cfg, self.shadow, rng, wid, self.cfg.workers)
                 self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
