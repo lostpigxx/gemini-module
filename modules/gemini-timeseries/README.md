@@ -1,0 +1,72 @@
+# gemini-timeseries (`redis_timeseries.so`)
+
+Clean-room C++20 Time Series module for **Redis 7** and **Valkey 9**, providing Gorilla Delta-of-Delta/XOR compressed chunks, 13 aggregations, automatic compaction rules (`LATEST`), per-DB multi-label inverted indexing, and full persistence/replication/Cluster support.
+
+## Quick Start
+
+```bash
+# Build
+cmake -B build && cmake --build build --target redis_timeseries --parallel
+
+# Load into Redis 7 or Valkey 9
+redis-server --loadmodule ./build/redis_timeseries.so
+```
+
+```bash
+redis-cli TS.CREATE sensor:1 RETENTION 86400000 DUPLICATE_POLICY last LABELS metric temp region us
+redis-cli TS.CREATE sensor:1:avg LABELS metric temp_avg region us
+redis-cli TS.CREATERULE sensor:1 sensor:1:avg AGGREGATION avg 60000
+
+redis-cli TS.ADD sensor:1 1000 22.5
+redis-cli TS.ADD sensor:1 2000 23.5
+redis-cli TS.RANGE sensor:1 - + AGGREGATION avg 1000
+redis-cli TS.MRANGE - + WITHLABELS FILTER metric=temp GROUPBY region REDUCE avg
+```
+
+## Supported Commands (18)
+
+| Category | Commands |
+|---|---|
+| Creation & Schema | `TS.CREATE`, `TS.ALTER`, `TS.INFO [DEBUG]` |
+| Ingestion & Mutation | `TS.ADD`, `TS.MADD`, `TS.INCRBY`, `TS.DECRBY`, `TS.DEL` |
+| Single-Series Queries | `TS.GET [LATEST]`, `TS.RANGE`, `TS.REVRANGE` |
+| Multi-Series Queries | `TS.QUERYINDEX`, `TS.MGET [LATEST]`, `TS.MRANGE`, `TS.MREVRANGE` (`GROUPBY ... REDUCE ...`) |
+| Compaction Rules | `TS.CREATERULE`, `TS.DELETERULE` |
+| Internal AOF Replay | `TS.LOADCHUNK` |
+
+### Aggregators (13)
+
+`avg`, `sum`, `min`, `max`, `range`, `count`, `first`, `last`, `std.p`, `std.s`, `var.p`, `var.s`, `twa`.
+
+### Filter Operators (6)
+
+`l=v`, `l!=v`, `l=` (label missing), `l!=` (label exists), `l=(v1,v2,...)`, `l!=(v1,v2,...)`.
+
+## Runtime Configuration (`CONFIG GET/SET`)
+
+| Parameter | Default | Description |
+|---|---|---|
+| `geminitimeseries.retention-policy` | `0` | Default retention window in ms (`0` = unlimited) |
+| `geminitimeseries.chunk-size-bytes` | `4096` | Default chunk size in bytes (`[48 .. 1048576]`, multiple of 8) |
+| `geminitimeseries.chunk-type` | `compressed` | Default encoding (`compressed` / `uncompressed`) |
+| `geminitimeseries.duplicate-policy` | `block` | Default duplicate policy (`block`/`first`/`last`/`min`/`max`/`sum`) |
+| `geminitimeseries.ignore-max-time-diff` | `0` | Default `IGNORE` max timestamp difference (ms) |
+| `geminitimeseries.ignore-max-val-diff` | `0` | Default `IGNORE` max value difference |
+| `geminitimeseries.aof-chunk-bytes` | `65536` | Target payload size per `TS.LOADCHUNK` during AOF rewrite |
+
+## Testing
+
+```bash
+# Unit & Fuzz tests (GTest)
+cmake --build build --target timeseries_test
+
+# Integration tests (TCL)
+tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl ./build/redis_timeseries.so
+
+# 3-Node Cluster & Soak tests
+python3 ci/timeseries_cluster_test.py ./build/redis_timeseries.so
+SOAK_DURATION_SEC=10 python3 ci/timeseries_soak_test.py ./build/redis_timeseries.so
+
+# Microbenchmark
+cmake --build build --target ts_bench && ./build/modules/gemini-timeseries/ts_bench
+```
