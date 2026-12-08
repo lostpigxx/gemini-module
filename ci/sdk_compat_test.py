@@ -431,8 +431,12 @@ def test_timeseries_sdk(r: redis.Redis, protocol: int) -> None:
     assert cnt[0] == 2000 and abs(float(cnt[1]) - 3.0) < 1e-6, cnt
 
     info = ts.info("sdk:ts:1")
-    assert info.total_samples == 3, info
-    assert info.duplicate_policy == "last", info
+    if isinstance(info, dict):
+        assert info["totalSamples"] == 3, info
+        assert info["duplicatePolicy"] == "last", info
+    else:
+        assert info.total_samples == 3, info
+        assert info.duplicate_policy == "last", info
 
     ts.deleterule("sdk:ts:1", "sdk:ts:agg")
     assert ts.delete("sdk:ts:2", 1000, 1500) == 1
