@@ -1,8 +1,8 @@
 # gemini-module
 
-> **Release `v1.3.0`** · Target: **Redis 7** (7.2.11) & **Valkey 9** (9.0.5 / 9.1.1) · C++20 · [Changelog](CHANGELOG.md)
+> **Release `v1.4.0`** · Target: **Redis 7** (7.2.11) & **Valkey 9** (9.0.5 / 9.1.1) · C++20 · [Changelog](CHANGELOG.md)
 
-A collection of native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures, a SIMD-accelerated JSON engine, and a clean-room full-text, vector, and hybrid search engine with native Cluster support. Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
+A collection of native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures, a SIMD-accelerated JSON engine, a clean-room full-text, vector, and hybrid search engine with native Cluster support, and a 64-bit Adaptive Roaring Bitmap engine. Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
 
 ## Modules
 
@@ -98,7 +98,7 @@ cmake -B build
 cmake --build build --parallel
 ```
 
-Outputs: `build/redis_bloom.so`, `build/redis_json.so`, `build/redis_search.so`.
+Outputs: `build/redis_bloom.so`, `build/redis_json.so`, `build/redis_search.so`, `build/redis_bitmap.so`.
 
 <details>
 <summary>Sanitizer builds (ASan / UBSan / TSan)</summary>
@@ -122,13 +122,15 @@ cmake --build build_tsan --parallel
 redis-server \
   --loadmodule ./build/redis_bloom.so \
   --loadmodule ./build/redis_json.so \
-  --loadmodule ./build/redis_search.so
+  --loadmodule ./build/redis_search.so \
+  --loadmodule ./build/redis_bitmap.so
 
 # Valkey 9 (same .so binaries load natively via ValkeyModule_OnLoad)
 valkey-server \
   --loadmodule ./build/redis_bloom.so \
   --loadmodule ./build/redis_json.so \
-  --loadmodule ./build/redis_search.so
+  --loadmodule ./build/redis_search.so \
+  --loadmodule ./build/redis_bitmap.so
 ```
 
 ### Example
@@ -145,6 +147,10 @@ redis-cli JSON.GET doc:1 '$.title'
 # Search (ON JSON)
 redis-cli FT.CREATE idx ON JSON PREFIX 1 doc: SCHEMA '$.title' AS title TEXT '$.score' AS score NUMERIC
 redis-cli FT.SEARCH idx '@title:redis @score:[90 100]'
+
+# 64-bit Roaring Bitmap
+redis-cli RB.ADD dau:2026-12-08 1001 4294967296 18446744073709551615
+redis-cli RB.OPCARD AND dau:2026-12-08 active:vip
 ```
 
 ---
@@ -153,12 +159,13 @@ redis-cli FT.SEARCH idx '@title:redis @score:[90 100]'
 
 ```bash
 # Unit tests (Google Test; pass -DGTest_DIR=... to cmake if GTest is in a non-standard path)
-cmake --build build --target bloom_test json_test search_test
+cmake --build build --target bloom_test json_test search_test bitmap_test
 
 # Integration tests (TCL; requires redis-server in $PATH)
 tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/redis_bloom.so
 tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/redis_json.so
 tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/redis_search.so
+tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl ./build/redis_bitmap.so
 
 # Full Docker CI (Redis 7.2.11 & Valkey 9.0.5: Normal + ASan + TSan, GTest, TCL, compat, Cluster, chaos, soak)
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
@@ -187,6 +194,7 @@ gemini-module/
 ├── doc/                   # Roadmaps, RFCs, optimization & soak design docs
 ├── include/               # Shared headers (redismodule.h, test mocks)
 └── modules/
+    ├── gemini-bitmap/     # 64-bit Adaptive Roaring Bitmap (RB.*)
     ├── gemini-bloom/      # Bloom / CF / CMS / Top-K / T-Digest
     ├── gemini-json/       # JSON data type & JSONPath
     └── gemini-search/     # Full-text, Vector & Hybrid search
@@ -196,8 +204,8 @@ gemini-module/
 
 ## Documentation
 
-- **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md)
-- **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md)
+- **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md) · [gemini-bitmap](modules/gemini-bitmap/README.md)
+- **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md) · [gemini-bitmap](modules/gemini-bitmap/DESIGN.md)
 - **Testing, Benchmarks & Soak Guide**: [ci/README.md](ci/README.md) · [GitHub Actions CI/CD](doc/github_actions.md) · [Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md) · [Full-Stack Soak Design](doc/soak/full-stack-soak-design.md)
 - **Architecture & Roadmaps**: [Project Roadmap](doc/roadmap.md) · [v1.1 Plan](doc/v1.1-development-plan.md) · [Cluster Scatter-Gather RFC](doc/gemini-search/cluster-scatter-gather-design.md)
 - **Release Notes**: [CHANGELOG.md](CHANGELOG.md)

@@ -17,11 +17,13 @@ All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisB
 | `ci/search_ha_multimodule_test.py` | HA & Multi-Module | Master→Replica `PSYNC`, `BGREWRITEAOF` replay, bidirectional `redis_json.so` + `redis_search.so` load-order & `BGSAVE` recovery. | `python3 ci/search_ha_multimodule_test.py ./build/redis_json.so ./build/redis_search.so` |
 | `ci/search_p0_regression_test.py` | Audit Regression | Regression suite for `fork()` AB-BA deadlock, `aof-use-rdb-preamble`, OOM accounting, `FT.CONFIG` security, `SWAPDB`, and Top-K `PSYNC`. | `python3 ci/search_p0_regression_test.py ./build/redis_search.so ./build/redis_bloom.so` |
 | `ci/json_cluster_test.py` | JSON Cluster | 3-node Redis 7 Cluster routing, `MOVED`/`CROSSSLOT`, and live slot `MIGRATE` fidelity for `gemini-json`. | `python3 ci/json_cluster_test.py ./build/redis_json.so` |
+| `ci/bitmap_cluster_test.py` | Bitmap Cluster | 3-node Redis 7 / Valkey 9 Cluster routing, `MOVED`/`CROSSSLOT`, `RB.OP`/`RB.OPCARD` slot validation, and live `MIGRATE` for `gemini-bitmap`. | `python3 ci/bitmap_cluster_test.py ./build/redis_bitmap.so` |
 | `ci/cluster_test.py` | Cluster Integration | 9-stage Redis 7 Cluster suite: routing/`MOVED`/`CROSSSLOT`, 6-type `MIGRATE`, distributed `FT.SEARCH`/`FT.HYBRID`/DFS/`FT.AGGREGATE` (12 reducers + cross-node cursors), DDL broadcast/rollback/self-healing, 500-slot live `MIGRATE`, 6-node `SIGKILL` failover, and `CLUSTER_AUTH_TOKEN`. | `python3 ci/cluster_test.py ./build/redis_bloom.so ./build/redis_json.so ./build/redis_search.so` |
 | `ci/linux_combined_chaos_test.py` | Combined Chaos | 6-node (3M+3R) 3-module Cluster with `CLUSTER_AUTH_TOKEN` + `ASYNC_MIN_DOCS=1`, simultaneously injecting `BGSAVE`, live `MIGRATE`, and master `SIGKILL` failover under concurrent RESP3 traffic. | `python3 ci/linux_combined_chaos_test.py ./build/redis_bloom.so ./build/redis_json.so ./build/redis_search.so` |
 | `ci/*_soak_test.py` | Lightweight Soak | Per-module and Cluster soak scripts included in CI Stage 2 (see [Lightweight Soak](#1-lightweight-soak-included-in-ci)). | See table below |
 | `ci/run_full_soak.sh` + `ci/soak_full/` | Full-Stack Soak | Standalone 3-module soak framework with 5 scale modes and 8 targeted stress profiles (not run automatically by `run_tests.sh`). | `ci/run_full_soak.sh <mode> [--profile <name>]` |
-| `ci/run_benchmarks.sh` | Microbenchmarks | Builds and runs `bloom_bench`, `json_bench`, and `search_bench`, with optional Markdown report output. | `bash ci/run_benchmarks.sh [--out bench_report.md]` |
+| `ci/bitmap_heavy_soak_test.py` | Heavy Bitmap Soak | Standalone 2 GB / 30-minute multi-workload soak for `gemini-bitmap` (RDB/AOF reload, `PSYNC`, `MIGRATE`, TTL/eviction). | `SOAK_DURATION_SEC=1800 TARGET_MEM_MB=2048 python3 ci/bitmap_heavy_soak_test.py ./build/redis_bitmap.so` |
+| `ci/run_benchmarks.sh` | Microbenchmarks | Builds and runs `bloom_bench`, `json_bench`, `search_bench`, and `bitmap_bench`, with optional Markdown report output. | `bash ci/run_benchmarks.sh [--out bench_report.md]` |
 | `ci/search_cluster_bench.py` | Cluster Benchmark | Standalone vs 3-node Cluster benchmark (15k docs, 128d HNSW): throughput, coordination latency, and QTF bandwidth. | `python3 ci/search_cluster_bench.py ./build/redis_search.so` |
 | `ci/head_to_head_bench.py` + `ci/gen_bench_charts.py` | Head-to-Head Benchmark | Reproducible Docker container comparison (`gemini-module` vs `Valkey Bundle 9.0.5` vs `RedisBloom 2.6.25`, optional `Redis Stack`) with SVG chart & report generation. | `python3 ci/head_to_head_bench.py [--redis-stack-image ...]` |
 
@@ -56,9 +58,9 @@ SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 ## Benchmarks
 
 ```bash
-# Release microbenchmarks for all 3 modules
+# Release microbenchmarks for all 4 modules
 bash ci/run_benchmarks.sh
-bash ci/run_benchmarks.sh --out bench_report.md bloom json search
+bash ci/run_benchmarks.sh --out bench_report.md bloom json search bitmap
 
 # gemini-search Cluster vs Standalone benchmark (15k docs, 128d HNSW)
 python3 ci/search_cluster_bench.py ./build/redis_search.so
@@ -81,6 +83,7 @@ The repository provides two tiers of soak testing:
 | `ci/json_soak_test.py` | Full `JSON.*` command set, JSONPath, RDB & memory consistency | `SOAK_DURATION_SEC` (`30`), `RESP_PROTOCOL=2\|3` | `SOAK_DURATION_SEC=30 python3 ci/json_soak_test.py ./build/redis_json.so` |
 | `ci/search_soak_test.py` | `FT.*` indexing, search, aggregation, cursors, vector invariants | `SOAK_DURATION_SEC` (`60`), `RESP_PROTOCOL=2\|3` | `SOAK_DURATION_SEC=60 python3 ci/search_soak_test.py ./build/redis_search.so` |
 | `ci/search_cluster_soak_test.py` | 3-node Cluster mixed R/W, distributed queries, cross-node cursors, `MIGRATE` | `SOAK_DURATION_SEC` (`30`) | `SOAK_DURATION_SEC=30 python3 ci/search_cluster_soak_test.py ./build/redis_json.so ./build/redis_search.so` |
+| `ci/bitmap_soak_test.py` | Full `RB.*` command set, 32/64-bit containers, SIMD analytics, RDB/AOF & replica `PSYNC` parity | `BITMAP_SOAK_DURATION_SEC` / `SOAK_DURATION_SEC` (`30`), `RESP_PROTOCOL=2\|3` | `SOAK_DURATION_SEC=30 python3 ci/bitmap_soak_test.py ./build/redis_bitmap.so` |
 
 ### 2. Full-Stack Soak (`ci/soak_full/`)
 

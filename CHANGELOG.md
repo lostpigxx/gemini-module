@@ -2,12 +2,16 @@
 
 All notable changes to `gemini-module` are documented in this file.
 
-## [Unreleased]
+## [v1.4.0] - 2026-12-08
 
 ### gemini-bitmap (`redis_bitmap.so`)
 - **64-bit Adaptive Roaring Bitmap Module**: Added clean-room C++20 `redis_bitmap.so` with 29 `RB.*` commands, inline 32-bit fast path + on-demand 64-bit sharding (`0 .. 2^64 - 1`), and 3-container adaptive compression (`Array` / `Bitset` / `Run`).
 - **SIMD & Multi-Way Set Algebra**: Added ARM64 NEON and x86-64 runtime CPUID AVX2 fused bitset popcount for zero-materialization `RB.OPCARD`/`RB.INTERSECTS`/`RB.SUBSET`/`RB.JACCARD`, and min-heap pairwise merge for multi-way `RB.OP OR`/`XOR` ($O(\log K)$ intermediate copies).
 - **Persistence, Security & Observability**: Added private RDB (`GmBitmap-` v1) with strict decode-time container normalization (`Container::Normalize()`), bounded wire pre-checks, $O(n \log n)$ out-of-order `RB.LOADCHUNK` replay, canonical `DEBUG DIGEST`, `defrag`/`copy2`/`mem_usage2`, ACL `@bitmap`, `KeySpecs`/`getkeys-api`, and `INFO GeminiBitmap` runtime metrics (`simd_backend`, op/persistence counters).
+
+### Build, CI & Documentation
+- **Parallel GitHub Actions & Faster Builds**: Split Linux Redis 7 / Valkey 9 CI into parallel GTest, AVX2 SIMD, Integration/Cluster/Chaos, and Soak jobs with Ninja + `ccache`, and deduplicated GTest compilation via shared static test libraries (`bloom_test_lib`, `json_test_lib`, `search_test_lib`, `bitmap_test_lib`).
+- **Unified Benchmarks & 4-Module Docs**: Wired `bitmap_bench` into `ci/run_benchmarks.sh` and updated `README.md`, `CLAUDE.md`, `ci/README.md`, and `doc/roadmap.md` to cover all four modules.
 
 ## [v1.3.0] - 2026-12-05
 
