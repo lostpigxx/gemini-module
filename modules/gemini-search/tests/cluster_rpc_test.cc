@@ -825,28 +825,35 @@ TEST(ClusterRpcTest, TlsMtlsRoundTripAndRejectPlaintextOrUntrusted) {
   ASSERT_TRUE(cli.Start());
 
   constexpr int kN = 50;
-  std::atomic<int> ok_cnt{0};
-  std::mutex mu;
-  std::condition_variable cv;
-  int done = 0;
+  auto ok_cnt = std::make_shared<std::atomic<int>>(0);
+  auto mu = std::make_shared<std::mutex>();
+  auto cv = std::make_shared<std::condition_variable>();
+  auto done = std::make_shared<int>(0);
   for (int i = 0; i < kN; i++) {
     std::string body = "msg-" + std::to_string(i);
     uint64_t rid = cli.SendAsync("p1", "127.0.0.1", port, RpcOpCode::kRpcPing, body, 5000,
-                                 [&, body](RpcResponse r) {
+                                 [ok_cnt, mu, cv, done, body](RpcResponse r) {
                                    if (r.status == RpcStatus::kOk && r.payload == "tls:" + body) {
-                                     ok_cnt.fetch_add(1, std::memory_order_relaxed);
+                                     ok_cnt->fetch_add(1, std::memory_order_relaxed);
                                    }
-                                   std::lock_guard<std::mutex> lk(mu);
-                                   done++;
-                                   if (done == kN) cv.notify_one();
+                                   bool notify = false;
+                                   {
+                                     std::lock_guard<std::mutex> lk(*mu);
+                                     (*done)++;
+                                     notify = (*done == kN);
+                                   }
+                                   if (notify) cv->notify_one();
                                  });
     ASSERT_GT(rid, 0u);
   }
   {
-    std::unique_lock<std::mutex> lk(mu);
-    ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(5), [&]() { return done == kN; }));
+    // Use system_clock wait_until (pthread_cond_timedwait) rather than steady_clock wait_for
+    // (pthread_cond_clockwait), which GCC 11's libtsan on Ubuntu 22.04 does not intercept.
+    std::unique_lock<std::mutex> lk(*mu);
+    ASSERT_TRUE(cv->wait_until(lk, std::chrono::system_clock::now() + std::chrono::seconds(5),
+                               [&]() { return *done == kN; }));
   }
-  EXPECT_EQ(ok_cnt.load(), kN);
+  EXPECT_EQ(ok_cnt->load(), kN);
 
   // 2. Plaintext client rejected by TLS server
   ClusterRpcClient plain_cli;

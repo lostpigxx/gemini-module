@@ -63,7 +63,7 @@ def wait_ping(port: int, timeout: float = 10.0) -> redis.Redis:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            c = redis.Redis(host="127.0.0.1", port=port, decode_responses=True)
+            c = redis.Redis(host="127.0.0.1", port=port, decode_responses=True, protocol=2)
             if c.ping():
                 return c
         except Exception:
@@ -264,17 +264,19 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
             "FT.CREATE", "tlsidx", "ON", "HASH", "PREFIX", "1", "tdoc:",
             "SCHEMA", "title", "TEXT", "score", "NUMERIC", "SORTABLE",
         )
-        rc = redis.RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=True)
+        rc = redis.RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
         for i in range(30):
             rc.hset(f"tdoc:{i}", mapping={"title": f"mtls cluster item {i}", "score": str(i * 10)})
 
         res = clients[0].execute_command("FT.SEARCH", "tlsidx", "mtls", "NOCONTENT", "LIMIT", "0", "50")
-        assert int(res[0]) == 30, f"Expected 30 hits over mTLS cluster search, got: {res}"
+        total = int(res["total_results"]) if isinstance(res, dict) else int(res[0])
+        assert total == 30, f"Expected 30 hits over mTLS cluster search, got: {res}"
 
         agg = clients[0].execute_command(
             "FT.AGGREGATE", "tlsidx", "*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt"
         )
-        assert int(agg[0]) == 1 and "30" in str(agg), f"Expected count=30 over mTLS FT.AGGREGATE, got: {agg}"
+        agg_cnt = len(agg["results"]) if isinstance(agg, dict) else int(agg[0])
+        assert agg_cnt == 1 and "30" in str(agg), f"Expected count=30 over mTLS FT.AGGREGATE, got: {agg}"
 
         rc.close()
         for c in clients:
