@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace gemini_ts {
@@ -89,6 +91,37 @@ struct ChunkSummary {
   double m2 = 0.0;
   uint32_t count = 0;
   bool has_nan = false;
+
+  void AddSample(int64_t ts, double val) {
+    if (count == 0) {
+      first_ts = ts;
+      first_val = val;
+      min_val = val;
+      max_val = val;
+      sum = val;
+      mean = val;
+      has_nan = std::isnan(val);
+      m2 = has_nan ? std::numeric_limits<double>::quiet_NaN() : 0.0;
+    } else if (std::isnan(val) || has_nan) {
+      has_nan = true;
+      min_val = std::numeric_limits<double>::quiet_NaN();
+      max_val = std::numeric_limits<double>::quiet_NaN();
+      sum = std::numeric_limits<double>::quiet_NaN();
+      mean = std::numeric_limits<double>::quiet_NaN();
+      m2 = std::numeric_limits<double>::quiet_NaN();
+    } else {
+      if (val < min_val) min_val = val;
+      if (val > max_val) max_val = val;
+      sum += val;
+      double d1 = val - mean;
+      mean += d1 / static_cast<double>(count + 1);
+      double d2 = val - mean;
+      m2 += d1 * d2;
+    }
+    last_ts = ts;
+    last_val = val;
+    count++;
+  }
 };
 
 // Overflow-safe bucket start calculation: align_ts + floor((ts - align_ts) / dur) * dur (dur > 0).
@@ -108,12 +141,12 @@ inline int64_t ComputeBucketStart(int64_t ts, int64_t align_ts, int64_t dur) {
   return static_cast<int64_t>(static_cast<uint64_t>(align_ts) - back);
 }
 
-// Mathematical floor division for signed 64-bit integers (b > 0).
-inline int64_t FloorDiv(int64_t a, int64_t b) {
-  int64_t q = a / b;
-  int64_t r = a % b;
-  if (r < 0) q -= 1;
-  return q;
+// Overflow-safe bucket end calculation: clamps to INT64_MAX when b_start + dur would overflow (dur > 0).
+inline int64_t ComputeBucketEnd(int64_t b_start, int64_t dur) {
+  if (b_start > std::numeric_limits<int64_t>::max() - dur) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return b_start + dur;
 }
 
 inline const char* DuplicatePolicyName(DuplicatePolicy p) {

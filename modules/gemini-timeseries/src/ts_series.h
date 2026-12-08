@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,15 @@ struct TimeSeriesOptions {
   std::vector<Label> labels;
 };
 
+struct TimeSeriesAlterOptions {
+  std::optional<uint64_t> retention_ms;
+  std::optional<uint32_t> chunk_size_bytes;
+  std::optional<DuplicatePolicy> duplicate_policy;
+  std::optional<uint64_t> ignore_max_time_diff;
+  std::optional<double> ignore_max_val_diff;
+  std::optional<std::vector<Label>> labels;
+};
+
 class TimeSeries {
  public:
   static TimeSeries* Create(const TimeSeriesOptions& opts);
@@ -38,9 +48,7 @@ class TimeSeries {
   void EvictExpiredChunks();
 
   // Metadata & Alteration
-  void Alter(bool set_retention, uint64_t retention_ms, bool set_chunk_size, uint32_t chunk_size_bytes,
-             bool set_dup_policy, DuplicatePolicy dup_policy, bool set_ignore, uint64_t ignore_time,
-             double ignore_val, bool set_labels, const std::vector<Label>& labels);
+  void Alter(const TimeSeriesAlterOptions& opts);
 
   // Compaction Rules
   bool HasRuleTo(const std::string& dest_key) const;

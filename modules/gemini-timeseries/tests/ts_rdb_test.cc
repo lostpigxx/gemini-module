@@ -171,3 +171,48 @@ TEST_F(TsRdbTest, DefragPreservesDataAndPointers) {
   EXPECT_EQ(before.bytes, after.bytes);
   TimeSeries::Destroy(ts);
 }
+
+TEST_F(TsRdbTest, TwaPrevBucketLastPersistsAcrossRdbAndAof) {
+  TimeSeriesOptions opts;
+  TimeSeries* ts = TimeSeries::Create(opts);
+  ASSERT_TRUE(ts->AddRule("twa:dst", AggType::kTwa, 100, 0));
+
+  // First bucket [0, 100) flushes on sample at t=150, recording prev_bucket_last = {50, 10.0}
+  std::vector<CompactionFlush> fl_orig;
+  ASSERT_EQ(ts->AddSample(50, 10.0, DuplicatePolicy::kDefault, &fl_orig), AddStatus::kOk);
+  ASSERT_EQ(ts->AddSample(150, 30.0, DuplicatePolicy::kDefault, &fl_orig), AddStatus::kOk);
+  ASSERT_EQ(fl_orig.size(), 1U);
+  ASSERT_TRUE(ts->Rules()[0].has_prev_bucket_last);
+
+  // RDB round-trip
+  MockRdbStream stream;
+  RdbSaveTimeSeries(stream.IO(), ts);
+  stream.Rewind();
+  auto* rdb_loaded = static_cast<TimeSeries*>(RdbLoadTimeSeries(stream.IO(), kTsRdbEncVer));
+  ASSERT_NE(rdb_loaded, nullptr);
+  ASSERT_TRUE(rdb_loaded->Rules()[0].has_prev_bucket_last);
+
+  // AOF chunk round-trip
+  auto aof_chunks = EncodeTimeSeriesAofChunks(*ts, 4096);
+  TimeSeries* aof_loaded = nullptr;
+  for (const auto& c : aof_chunks) {
+    ASSERT_TRUE(ApplyTimeSeriesAofChunk(reinterpret_cast<const uint8_t*>(c.data()), c.size(), &aof_loaded));
+  }
+  ASSERT_NE(aof_loaded, nullptr);
+  ASSERT_TRUE(aof_loaded->Rules()[0].has_prev_bucket_last);
+
+  // Next bucket flush on all three must produce identical TWA values (using prev_bucket_last)
+  std::vector<CompactionFlush> f1, f2, f3;
+  ASSERT_EQ(ts->AddSample(250, 50.0, DuplicatePolicy::kDefault, &f1), AddStatus::kOk);
+  ASSERT_EQ(rdb_loaded->AddSample(250, 50.0, DuplicatePolicy::kDefault, &f2), AddStatus::kOk);
+  ASSERT_EQ(aof_loaded->AddSample(250, 50.0, DuplicatePolicy::kDefault, &f3), AddStatus::kOk);
+  ASSERT_EQ(f1.size(), 1U);
+  ASSERT_EQ(f2.size(), 1U);
+  ASSERT_EQ(f3.size(), 1U);
+  EXPECT_DOUBLE_EQ(f1[0].value, f2[0].value);
+  EXPECT_DOUBLE_EQ(f1[0].value, f3[0].value);
+
+  TimeSeries::Destroy(aof_loaded);
+  TimeSeries::Destroy(rdb_loaded);
+  TimeSeries::Destroy(ts);
+}

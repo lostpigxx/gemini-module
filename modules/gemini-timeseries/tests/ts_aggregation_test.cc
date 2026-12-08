@@ -181,3 +181,63 @@ TEST(TsAggregationTest, CountZeroNegativeTimestampsAndInfNanEdgeCases) {
 
   TimeSeries::Destroy(ts);
 }
+
+TEST(TsAggregationTest, ReverseScanCountAndInt64MaxOverflowSafety) {
+  for (ChunkEncoding enc : {ChunkEncoding::kCompressed, ChunkEncoding::kUncompressed}) {
+    TimeSeriesOptions opts;
+    opts.chunk_size_bytes = 64;
+    opts.encoding = enc;
+    TimeSeries* ts = TimeSeries::Create(opts);
+    for (int i = 0; i < 200; i++) {
+      ASSERT_EQ(ts->AddSample(1000 + i * 10, static_cast<double>(i), DuplicatePolicy::kDefault), AddStatus::kOk);
+    }
+
+    // Reverse scan with COUNT 5 + latest_sample
+    RangeQueryOptions ropts;
+    ropts.from_ts = 1000;
+    ropts.to_ts = 5000;
+    ropts.reverse = true;
+    ropts.latest = true;
+    ropts.has_count_limit = true;
+    ropts.count_limit = 5;
+    Sample latest{3500, 999.0};
+    std::vector<Sample> out;
+    ExecuteRangeQuery(*ts, ropts, &latest, &out);
+    ASSERT_EQ(out.size(), 5U);
+    EXPECT_EQ(out[0].ts, 3500);
+    EXPECT_DOUBLE_EQ(out[0].val, 999.0);
+    EXPECT_EQ(out[1].ts, 1000 + 199 * 10);
+    EXPECT_EQ(out[4].ts, 1000 + 196 * 10);
+
+    // Partial-chunk SIMD aggregation path on uncompressed chunks
+    RangeQueryOptions aopts;
+    aopts.from_ts = 1050;
+    aopts.to_ts = 2500;
+    aopts.agg_type = AggType::kAvg;
+    aopts.bucket_duration = 5000;
+    ExecuteRangeQuery(*ts, aopts, nullptr, &out);
+    ASSERT_EQ(out.size(), 1U);
+    // Samples i=5..150 inclusive => avg = (5 + 150) / 2 = 77.5
+    EXPECT_NEAR(out[0].val, 77.5, 1e-6);
+
+    TimeSeries::Destroy(ts);
+  }
+
+  // Overflow safety near INT64_MAX
+  TimeSeriesOptions o2;
+  TimeSeries* ts_max = TimeSeries::Create(o2);
+  int64_t near_max = std::numeric_limits<int64_t>::max() - 50;
+  ASSERT_EQ(ts_max->AddSample(near_max, 42.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  RangeQueryOptions mopts;
+  mopts.from_ts = near_max - 100;
+  mopts.to_ts = std::numeric_limits<int64_t>::max();
+  mopts.agg_type = AggType::kAvg;
+  mopts.bucket_duration = 1000;
+  mopts.bucket_ts_align = BucketTsAlign::kEnd;
+  std::vector<Sample> out;
+  ExecuteRangeQuery(*ts_max, mopts, nullptr, &out);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_EQ(out[0].ts, std::numeric_limits<int64_t>::max());
+  EXPECT_DOUBLE_EQ(out[0].val, 42.0);
+  TimeSeries::Destroy(ts_max);
+}

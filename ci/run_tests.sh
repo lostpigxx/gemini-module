@@ -164,7 +164,7 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "SDK Compat: redis-py (RESP2 & RESP3)" \
     python3 ci/sdk_compat_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bitmap.so" "./$BUILD_DIR/redis_timeseries.so"
   launch_job "Config & TLS: native CONFIG REWRITE & Cluster mTLS" \
-    python3 ci/config_tls_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bitmap.so"
+    python3 ci/config_tls_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bitmap.so" "./$BUILD_DIR/redis_timeseries.so"
   launch_job "Search: maxmemory eviction & OOM" \
     python3 ci/search_eviction_oom_test.py "./$BUILD_DIR/redis_search.so"
   launch_job "Search: HA (PSYNC/AOF) & Multi-Module" \

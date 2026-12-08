@@ -55,8 +55,6 @@ class TsChunk {
   TsChunk(ChunkEncoding enc, uint32_t max_bytes, bool alloc_initial = true);
   ~TsChunk();
 
-  static void UpdateSummarySample(ChunkSummary* s, int64_t ts, double val);
-
   ChunkEncoding encoding_;
   uint32_t max_bytes_;
   ChunkSummary summary_;

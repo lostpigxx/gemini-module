@@ -362,6 +362,14 @@ AddStatus TimeSeries::AddSample(int64_t ts, double val, DuplicatePolicy override
     if (ts == last_ts_) {
       last_val_ = effective_val;
     }
+    if (inserted_new) {
+      for (auto& rule : rules_) {
+        CompactionFlush fl;
+        if (rule.OnSample(ts, val, &fl) && out_flushes) {
+          out_flushes->push_back(std::move(fl));
+        }
+      }
+    }
   }
 
   return AddStatus::kOk;
@@ -371,18 +379,22 @@ uint64_t TimeSeries::DeleteRange(int64_t from_ts, int64_t to_ts) {
   if (Empty() || from_ts > to_ts) return 0;
   uint64_t deleted = 0;
 
-  size_t i = FindFirstChunkCovering(from_ts);
+  size_t start = FindFirstChunkCovering(from_ts);
+  size_t write = start;
   std::vector<Sample> buf;
   std::vector<Sample> kept;
 
-  while (i < chunk_count_) {
+  size_t i = start;
+  for (; i < chunk_count_; i++) {
     TsChunk* c = chunks_[i];
     if (c->FirstTs() > to_ts) break;
 
     if (c->FirstTs() >= from_ts && c->LastTs() <= to_ts) {
       // Whole chunk falls inside [from_ts, to_ts]
-      deleted += c->Count();
-      RemoveChunkRange(i, 1);
+      uint32_t cnt = c->Count();
+      deleted += cnt;
+      total_samples_ -= cnt;
+      TsChunk::Destroy(c);
       continue;
     }
 
@@ -397,18 +409,30 @@ uint64_t TimeSeries::DeleteRange(int64_t from_ts, int64_t to_ts) {
       }
       if (kept.size() != buf.size()) {
         if (kept.empty()) {
-          deleted += c->Count();
-          RemoveChunkRange(i, 1);
+          uint32_t cnt = c->Count();
+          deleted += cnt;
+          total_samples_ -= cnt;
+          TsChunk::Destroy(c);
           continue;
         }
         uint32_t old_cnt = c->Count();
         if (c->RebuildFromSamples(kept.data(), kept.size())) {
-          total_samples_ -= (old_cnt - c->Count());
-          deleted += (old_cnt - c->Count());
+          uint32_t diff = old_cnt - c->Count();
+          total_samples_ -= diff;
+          deleted += diff;
         }
       }
     }
-    i++;
+    chunks_[write++] = c;
+  }
+
+  // Shift untouched tail chunks once in O(C) instead of per-chunk memmove.
+  if (write != i) {
+    size_t tail = chunk_count_ - i;
+    if (tail > 0) {
+      std::memmove(chunks_ + write, chunks_ + i, tail * sizeof(TsChunk*));
+    }
+    chunk_count_ = write + tail;
   }
 
   if (deleted > 0) {
@@ -426,25 +450,23 @@ bool TimeSeries::GetLastSample(Sample* out) const {
   return true;
 }
 
-void TimeSeries::Alter(bool set_retention, uint64_t retention_ms, bool set_chunk_size, uint32_t chunk_size_bytes,
-                       bool set_dup_policy, DuplicatePolicy dup_policy, bool set_ignore, uint64_t ignore_time,
-                       double ignore_val, bool set_labels, const std::vector<Label>& labels) {
-  if (set_retention) {
-    retention_ms_ = retention_ms;
+void TimeSeries::Alter(const TimeSeriesAlterOptions& opts) {
+  if (opts.retention_ms.has_value()) {
+    retention_ms_ = *opts.retention_ms;
     EvictExpiredChunks();
   }
-  if (set_chunk_size) {
-    chunk_size_bytes_ = std::clamp(chunk_size_bytes, kMinChunkSizeBytes, kMaxChunkSizeBytes);
+  if (opts.chunk_size_bytes.has_value()) {
+    chunk_size_bytes_ = std::clamp(*opts.chunk_size_bytes, kMinChunkSizeBytes, kMaxChunkSizeBytes);
   }
-  if (set_dup_policy && dup_policy != DuplicatePolicy::kDefault) {
-    duplicate_policy_ = dup_policy;
+  if (opts.duplicate_policy.has_value() && *opts.duplicate_policy != DuplicatePolicy::kDefault) {
+    duplicate_policy_ = *opts.duplicate_policy;
   }
-  if (set_ignore) {
-    ignore_max_time_diff_ = ignore_time;
-    ignore_max_val_diff_ = ignore_val;
+  if (opts.ignore_max_time_diff.has_value() && opts.ignore_max_val_diff.has_value()) {
+    ignore_max_time_diff_ = *opts.ignore_max_time_diff;
+    ignore_max_val_diff_ = *opts.ignore_max_val_diff;
   }
-  if (set_labels) {
-    SetLabels(labels);
+  if (opts.labels.has_value()) {
+    SetLabels(*opts.labels);
   }
 }
 

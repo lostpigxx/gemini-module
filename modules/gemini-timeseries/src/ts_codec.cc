@@ -48,6 +48,25 @@ void WriteHeaderPrefix(std::string* out, uint8_t kind) {
   WriteU8(out, kind);
 }
 
+void SerializeBucketAccumulator(std::string* out, const BucketAccumulator& b) {
+  WriteI64(out, b.bucket_start);
+  WriteI64(out, b.bucket_end);
+  WriteI64(out, b.first_ts);
+  WriteI64(out, b.last_ts);
+  WriteDouble(out, b.first_val);
+  WriteDouble(out, b.last_val);
+  WriteDouble(out, b.min_val);
+  WriteDouble(out, b.max_val);
+  WriteDouble(out, b.sum);
+  WriteDouble(out, b.mean);
+  WriteDouble(out, b.m2);
+  WriteDouble(out, b.twa_area);
+  WriteI64(out, b.twa_start_ts);
+  WriteI64(out, b.twa_end_ts);
+  WriteU64(out, b.count);
+  WriteU8(out, b.has_nan ? 1 : 0);
+}
+
 void SerializeSingleChunk(std::string* out, const TsChunk* c) {
   WriteU8(out, static_cast<uint8_t>(c->Encoding()));
   WriteU32(out, c->MaxBytes());
@@ -131,6 +150,20 @@ class BufReader {
   size_t pos_ = 0;
 };
 
+bool DeserializeBucketAccumulator(BufReader* br, BucketAccumulator* b) {
+  uint8_t has_nan = 0;
+  if (!br->ReadI64(&b->bucket_start) || !br->ReadI64(&b->bucket_end) || !br->ReadI64(&b->first_ts) ||
+      !br->ReadI64(&b->last_ts) || !br->ReadDouble(&b->first_val) || !br->ReadDouble(&b->last_val) ||
+      !br->ReadDouble(&b->min_val) || !br->ReadDouble(&b->max_val) || !br->ReadDouble(&b->sum) ||
+      !br->ReadDouble(&b->mean) || !br->ReadDouble(&b->m2) || !br->ReadDouble(&b->twa_area) ||
+      !br->ReadI64(&b->twa_start_ts) || !br->ReadI64(&b->twa_end_ts) || !br->ReadU64(&b->count) ||
+      !br->ReadU8(&has_nan)) {
+    return false;
+  }
+  b->has_nan = (has_nan != 0);
+  return true;
+}
+
 }  // namespace
 
 std::vector<std::string> EncodeTimeSeriesAofChunks(const TimeSeries& ts, size_t max_chunk_bytes) {
@@ -164,22 +197,12 @@ std::vector<std::string> EncodeTimeSeriesAofChunks(const TimeSeries& ts, size_t 
     WriteI64(&hdr, r.align_ts);
     WriteU8(&hdr, r.has_open_bucket ? 1 : 0);
     if (r.has_open_bucket) {
-      WriteI64(&hdr, r.open_bucket.bucket_start);
-      WriteI64(&hdr, r.open_bucket.bucket_end);
-      WriteI64(&hdr, r.open_bucket.first_ts);
-      WriteI64(&hdr, r.open_bucket.last_ts);
-      WriteDouble(&hdr, r.open_bucket.first_val);
-      WriteDouble(&hdr, r.open_bucket.last_val);
-      WriteDouble(&hdr, r.open_bucket.min_val);
-      WriteDouble(&hdr, r.open_bucket.max_val);
-      WriteDouble(&hdr, r.open_bucket.sum);
-      WriteDouble(&hdr, r.open_bucket.mean);
-      WriteDouble(&hdr, r.open_bucket.m2);
-      WriteDouble(&hdr, r.open_bucket.twa_area);
-      WriteI64(&hdr, r.open_bucket.twa_start_ts);
-      WriteI64(&hdr, r.open_bucket.twa_end_ts);
-      WriteU64(&hdr, r.open_bucket.count);
-      WriteU8(&hdr, r.open_bucket.has_nan ? 1 : 0);
+      SerializeBucketAccumulator(&hdr, r.open_bucket);
+    }
+    WriteU8(&hdr, r.has_prev_bucket_last ? 1 : 0);
+    if (r.has_prev_bucket_last) {
+      WriteI64(&hdr, r.prev_bucket_last.ts);
+      WriteDouble(&hdr, r.prev_bucket_last.val);
     }
   }
   result.push_back(std::move(hdr));
@@ -258,19 +281,16 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
       }
       r.agg_type = static_cast<AggType>(agg_u8);
       r.has_open_bucket = (has_open != 0);
-      if (r.has_open_bucket) {
-        uint8_t has_nan = 0;
-        if (!br.ReadI64(&r.open_bucket.bucket_start) || !br.ReadI64(&r.open_bucket.bucket_end) ||
-            !br.ReadI64(&r.open_bucket.first_ts) || !br.ReadI64(&r.open_bucket.last_ts) ||
-            !br.ReadDouble(&r.open_bucket.first_val) || !br.ReadDouble(&r.open_bucket.last_val) ||
-            !br.ReadDouble(&r.open_bucket.min_val) || !br.ReadDouble(&r.open_bucket.max_val) ||
-            !br.ReadDouble(&r.open_bucket.sum) || !br.ReadDouble(&r.open_bucket.mean) ||
-            !br.ReadDouble(&r.open_bucket.m2) || !br.ReadDouble(&r.open_bucket.twa_area) ||
-            !br.ReadI64(&r.open_bucket.twa_start_ts) || !br.ReadI64(&r.open_bucket.twa_end_ts) ||
-            !br.ReadU64(&r.open_bucket.count) || !br.ReadU8(&has_nan)) {
+      if (r.has_open_bucket && !DeserializeBucketAccumulator(&br, &r.open_bucket)) {
+        return false;
+      }
+      uint8_t has_prev = 0;
+      if (!br.ReadU8(&has_prev)) return false;
+      r.has_prev_bucket_last = (has_prev != 0);
+      if (r.has_prev_bucket_last) {
+        if (!br.ReadI64(&r.prev_bucket_last.ts) || !br.ReadDouble(&r.prev_bucket_last.val)) {
           return false;
         }
-        r.open_bucket.has_nan = (has_nan != 0);
       }
       rules.push_back(std::move(r));
     }
@@ -324,7 +344,8 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
       } else if (enc_u8 == static_cast<uint8_t>(ChunkEncoding::kUncompressed)) {
         uint32_t byte_len = 0;
         const uint8_t* ptr = nullptr;
-        if (!br.ReadU32(&byte_len) || static_cast<uint64_t>(byte_len) != static_cast<uint64_t>(count) * sizeof(Sample) ||
+        if (!br.ReadU32(&byte_len) ||
+            static_cast<uint64_t>(byte_len) != static_cast<uint64_t>(count) * sizeof(Sample) ||
             byte_len > kMaxChunkSizeBytes * 2 || !br.ReadBytes(byte_len, &ptr)) {
           cleanup();
           return false;

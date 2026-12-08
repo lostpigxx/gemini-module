@@ -504,6 +504,22 @@ test "Master-Replica PSYNC with '*' timestamp determinism and DEBUG DIGEST" {
   catch {exec kill $replica_pid}
 }
 
+test "TS.CREATERULE rejects reverse-order chaining (B->C then A->B) and config enum/float precision" {
+  redis_command $fd TS.CREATE chain:a
+  redis_command $fd TS.CREATE chain:b
+  redis_command $fd TS.CREATE chain:c
+  assert_eq [redis_command $fd TS.CREATERULE chain:b chain:c AGGREGATION avg 1000] OK
+  assert_err [list redis_command $fd TS.CREATERULE chain:a chain:b AGGREGATION avg 1000] "compaction source"
+
+  # Enum configs + lossless small-float ignore-max-val-diff
+  assert_eq [redis_command $fd CONFIG SET GeminiTimeSeries.chunk-type uncompressed] OK
+  assert_eq [lindex [redis_command $fd CONFIG GET GeminiTimeSeries.chunk-type] 1] uncompressed
+  assert_eq [redis_command $fd CONFIG SET GeminiTimeSeries.duplicate-policy last] OK
+  assert_eq [lindex [redis_command $fd CONFIG GET GeminiTimeSeries.duplicate-policy] 1] last
+  assert_eq [redis_command $fd CONFIG SET GeminiTimeSeries.ignore-max-val-diff 1e-7] OK
+  assert_near [lindex [redis_command $fd CONFIG GET GeminiTimeSeries.ignore-max-val-diff] 1] 1e-7 1e-12
+}
+
 close $fd
 catch {exec kill $server_pid}
 after 200

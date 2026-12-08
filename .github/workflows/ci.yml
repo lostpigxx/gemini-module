@@ -70,12 +70,12 @@ jobs:
           restore-keys: |
             ccache-ubuntu22-avx2-
 
-      - name: Build & run bitmap AVX2 SIMD GTests
+      - name: Build & run bitmap & timeseries AVX2 SIMD GTests
         run: |
           ccache --zero-stats
           cmake -B build_avx2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_FLAGS="-mavx2"
-          cmake --build build_avx2 --target bitmap_test -j$(nproc)
+          cmake --build build_avx2 --target bitmap_test timeseries_test -j$(nproc)
           ccache --show-stats
 
   # ── Linux Ubuntu 22.04 (Redis 7.2.11): Integration, Compat, Cluster & Chaos ──
@@ -185,6 +185,7 @@ jobs:
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
           BITMAP_SOAK_DURATION_SEC: "20"
+          TS_SOAK_DURATION_SEC: "20"
           SEARCH_SOAK_DURATION_SEC: "30"
           CLUSTER_SOAK_DURATION_SEC: "30"
         run: |
@@ -256,6 +257,7 @@ jobs:
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
           BITMAP_SOAK_DURATION_SEC: "20"
+          TS_SOAK_DURATION_SEC: "20"
           SEARCH_SOAK_DURATION_SEC: "30"
           CLUSTER_SOAK_DURATION_SEC: "30"
         run: |
@@ -286,7 +288,7 @@ jobs:
         run: |
           ccache --zero-stats
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build --target redis_bloom redis_json redis_search redis_bitmap bloom_test json_test search_test bitmap_test -j$(sysctl -n hw.ncpu)
+          cmake --build build --target redis_bloom redis_json redis_search redis_bitmap redis_timeseries bloom_test json_test search_test bitmap_test timeseries_test -j$(sysctl -n hw.ncpu)
           ccache --show-stats
 
   # ── macOS arm64: ASan/UBSan GTest ───────────────────────────────────
@@ -316,5 +318,5 @@ jobs:
         run: |
           ccache --zero-stats
           cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build_asan --target bloom_test json_test search_test bitmap_test -j$(sysctl -n hw.ncpu)
+          cmake --build build_asan --target bloom_test json_test search_test bitmap_test timeseries_test -j$(sysctl -n hw.ncpu)
           ccache --show-stats

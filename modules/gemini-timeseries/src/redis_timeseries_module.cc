@@ -3,6 +3,7 @@ extern "C" {
 }
 
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -55,16 +56,21 @@ void OnSwapDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t /
   }
 }
 
-bool StrEqCase(const char* a, const char* b) {
-  while (*a && *b) {
-    if (std::tolower(static_cast<unsigned char>(*a)) != std::tolower(static_cast<unsigned char>(*b))) {
-      return false;
+struct CachedTsRmString {
+  std::string text;
+  RedisModuleString* handle = nullptr;
+
+  RedisModuleString* Get(const std::string& current) {
+    if (!handle || text != current) {
+      if (handle) RedisModule_FreeString(nullptr, handle);
+      text = current;
+      handle = RedisModule_CreateString(nullptr, text.data(), text.size());
     }
-    a++;
-    b++;
+    return handle;
   }
-  return *a == '\0' && *b == '\0';
-}
+};
+
+CachedTsRmString g_cached_ignore_max_val_diff;
 
 }  // namespace
 
@@ -77,7 +83,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
   }
 
-  if (RedisModule_RegisterNumericConfig && RedisModule_RegisterStringConfig && RedisModule_LoadConfigs) {
+  if (RedisModule_RegisterNumericConfig && RedisModule_RegisterStringConfig &&
+      RedisModule_RegisterEnumConfig && RedisModule_LoadConfigs) {
     if (RedisModule_RegisterNumericConfig(
             ctx, "retention-policy", 0, REDISMODULE_CONFIG_DEFAULT, 0, 3153600000000LL,
             [](const char*, void*) -> long long {
@@ -106,48 +113,37 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
       return REDISMODULE_ERR;
     }
 
-    if (RedisModule_RegisterStringConfig(
-            ctx, "chunk-type", "compressed", REDISMODULE_CONFIG_DEFAULT,
-            [](const char*, void*) -> RedisModuleString* {
-              auto enc = static_cast<ChunkEncoding>(GetTsConfig().chunk_type.load(std::memory_order_relaxed));
-              return RedisModule_CreateString(nullptr, ChunkEncodingName(enc), std::strlen(ChunkEncodingName(enc)));
+    static const char* kChunkTypeNames[] = {"compressed", "uncompressed"};
+    static const int kChunkTypeVals[] = {static_cast<int>(ChunkEncoding::kCompressed),
+                                         static_cast<int>(ChunkEncoding::kUncompressed)};
+    if (RedisModule_RegisterEnumConfig(
+            ctx, "chunk-type", static_cast<int>(ChunkEncoding::kCompressed), REDISMODULE_CONFIG_DEFAULT,
+            kChunkTypeNames, kChunkTypeVals, 2,
+            [](const char*, void*) -> int {
+              return static_cast<int>(GetTsConfig().chunk_type.load(std::memory_order_relaxed));
             },
-            [](const char*, RedisModuleString* val, void*, RedisModuleString**) -> int {
-              const char* s = RedisModule_StringPtrLen(val, nullptr);
-              if (StrEqCase(s, "compressed")) {
-                GetTsConfig().chunk_type.store(static_cast<uint8_t>(ChunkEncoding::kCompressed),
-                                               std::memory_order_relaxed);
-                return REDISMODULE_OK;
-              }
-              if (StrEqCase(s, "uncompressed")) {
-                GetTsConfig().chunk_type.store(static_cast<uint8_t>(ChunkEncoding::kUncompressed),
-                                               std::memory_order_relaxed);
-                return REDISMODULE_OK;
-              }
-              return REDISMODULE_ERR;
+            [](const char*, int val, void*, RedisModuleString**) -> int {
+              GetTsConfig().chunk_type.store(static_cast<uint8_t>(val), std::memory_order_relaxed);
+              return REDISMODULE_OK;
             },
             nullptr, nullptr) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
 
-    if (RedisModule_RegisterStringConfig(
-            ctx, "duplicate-policy", "block", REDISMODULE_CONFIG_DEFAULT,
-            [](const char*, void*) -> RedisModuleString* {
-              auto dp = static_cast<DuplicatePolicy>(GetTsConfig().duplicate_policy.load(std::memory_order_relaxed));
-              const char* name = DuplicatePolicyName(dp);
-              return RedisModule_CreateString(nullptr, name, std::strlen(name));
+    static const char* kDupPolicyNames[] = {"block", "first", "last", "min", "max", "sum"};
+    static const int kDupPolicyVals[] = {
+        static_cast<int>(DuplicatePolicy::kBlock), static_cast<int>(DuplicatePolicy::kFirst),
+        static_cast<int>(DuplicatePolicy::kLast),  static_cast<int>(DuplicatePolicy::kMin),
+        static_cast<int>(DuplicatePolicy::kMax),   static_cast<int>(DuplicatePolicy::kSum),
+    };
+    if (RedisModule_RegisterEnumConfig(
+            ctx, "duplicate-policy", static_cast<int>(DuplicatePolicy::kBlock), REDISMODULE_CONFIG_DEFAULT,
+            kDupPolicyNames, kDupPolicyVals, 6,
+            [](const char*, void*) -> int {
+              return static_cast<int>(GetTsConfig().duplicate_policy.load(std::memory_order_relaxed));
             },
-            [](const char*, RedisModuleString* val, void*, RedisModuleString**) -> int {
-              const char* s = RedisModule_StringPtrLen(val, nullptr);
-              DuplicatePolicy dp = DuplicatePolicy::kBlock;
-              if (StrEqCase(s, "block")) dp = DuplicatePolicy::kBlock;
-              else if (StrEqCase(s, "first")) dp = DuplicatePolicy::kFirst;
-              else if (StrEqCase(s, "last")) dp = DuplicatePolicy::kLast;
-              else if (StrEqCase(s, "min")) dp = DuplicatePolicy::kMin;
-              else if (StrEqCase(s, "max")) dp = DuplicatePolicy::kMax;
-              else if (StrEqCase(s, "sum")) dp = DuplicatePolicy::kSum;
-              else return REDISMODULE_ERR;
-              GetTsConfig().duplicate_policy.store(static_cast<uint8_t>(dp), std::memory_order_relaxed);
+            [](const char*, int val, void*, RedisModuleString**) -> int {
+              GetTsConfig().duplicate_policy.store(static_cast<uint8_t>(val), std::memory_order_relaxed);
               return REDISMODULE_OK;
             },
             nullptr, nullptr) != REDISMODULE_OK) {
@@ -171,8 +167,10 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
             ctx, "ignore-max-val-diff", "0", REDISMODULE_CONFIG_DEFAULT,
             [](const char*, void*) -> RedisModuleString* {
               double v = GetTsConfig().ignore_max_val_diff.load(std::memory_order_relaxed);
-              std::string s = (v == 0.0) ? "0" : std::to_string(v);
-              return RedisModule_CreateString(nullptr, s.data(), s.size());
+              char buf[64];
+              int n = std::snprintf(buf, sizeof(buf), "%.17g", v);
+              std::string s = (n > 0) ? std::string(buf, static_cast<size_t>(n)) : "0";
+              return g_cached_ignore_max_val_diff.Get(s);
             },
             [](const char*, RedisModuleString* val, void*, RedisModuleString**) -> int {
               double v = 0.0;

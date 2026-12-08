@@ -101,3 +101,31 @@ TEST(TsSeriesTest, OutOfOrderSplitAndDeleteRange) {
 
   TimeSeries::Destroy(ts);
 }
+
+TEST(TsSeriesTest, AlterOptionsAndMultiChunkDeleteCompaction) {
+  TimeSeriesOptions opts;
+  opts.chunk_size_bytes = 64;
+  TimeSeries* ts = TimeSeries::Create(opts);
+  for (int i = 0; i < 500; i++) {
+    ASSERT_EQ(ts->AddSample(1000 + i * 10, static_cast<double>(i), DuplicatePolicy::kDefault), AddStatus::kOk);
+  }
+  ASSERT_GT(ts->ChunkCount(), 5U);
+
+  TimeSeriesAlterOptions aopts;
+  aopts.retention_ms = 0;
+  aopts.duplicate_policy = DuplicatePolicy::kLast;
+  aopts.labels = std::vector<Label>{{"env", "staging"}};
+  ts->Alter(aopts);
+  EXPECT_EQ(ts->GetDuplicatePolicy(), DuplicatePolicy::kLast);
+  ASSERT_NE(ts->GetLabel("env"), nullptr);
+  EXPECT_EQ(*ts->GetLabel("env"), "staging");
+
+  // Delete a large prefix spanning multiple chunks
+  uint64_t del = ts->DeleteRange(1000, 4990);
+  EXPECT_EQ(del, 400U);
+  EXPECT_EQ(ts->TotalSamples(), 100U);
+  EXPECT_EQ(ts->FirstTimestamp(), 5000);
+  EXPECT_EQ(ts->LastTimestamp(), 5990);
+
+  TimeSeries::Destroy(ts);
+}

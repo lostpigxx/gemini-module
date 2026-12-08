@@ -82,8 +82,10 @@ def stop_proc(proc: subprocess.Popen | None) -> None:
         proc.wait(timeout=5)
 
 
-def test_native_config_rewrite(bloom_so: str, json_so: str, search_so: str, bitmap_so: str) -> None:
-    print("=== [1/2] Native CONFIG GET / SET / CONFIG REWRITE across all 4 modules ===")
+def test_native_config_rewrite(
+    bloom_so: str, json_so: str, search_so: str, bitmap_so: str, ts_so: str
+) -> None:
+    print("=== [1/2] Native CONFIG GET / SET / CONFIG REWRITE across all 5 modules ===")
     workdir = tempfile.mkdtemp(prefix="gemini_cfg_rewrite_")
     conf_path = os.path.join(workdir, "redis.conf")
     port = find_free_port()
@@ -99,6 +101,7 @@ def test_native_config_rewrite(bloom_so: str, json_so: str, search_so: str, bitm
             f"loadmodule {os.path.abspath(json_so)}\n"
             f"loadmodule {os.path.abspath(search_so)}\n"
             f"loadmodule {os.path.abspath(bitmap_so)}\n"
+            f"loadmodule {os.path.abspath(ts_so)}\n"
         )
 
     srv = server_bin()
@@ -107,16 +110,19 @@ def test_native_config_rewrite(bloom_so: str, json_so: str, search_so: str, bitm
         proc = subprocess.Popen([srv, conf_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         r = wait_ping(port)
 
-        # Verify all 4 module namespaces are exposed via native CONFIG GET
+        # Verify all 5 module namespaces are exposed via native CONFIG GET
         bf_cfg = r.config_get("GeminiBloom.*")
         js_cfg = r.config_get("GeminiJSON.*")
         bm_cfg = r.config_get("GeminiBitmap.*")
         ft_cfg = r.config_get("GeminiSearch.*")
+        ts_cfg = r.config_get("GeminiTimeSeries.*")
         assert "GeminiBloom.bf-initial-size" in bf_cfg, bf_cfg
         assert "GeminiJSON.compat-mode" in js_cfg, js_cfg
         assert "GeminiBitmap.aof-chunk-bytes" in bm_cfg, bm_cfg
         assert "GeminiSearch.timeout" in ft_cfg, ft_cfg
         assert "GeminiSearch.cluster-tls-enabled" in ft_cfg, ft_cfg
+        assert "GeminiTimeSeries.chunk-type" in ts_cfg, ts_cfg
+        assert "GeminiTimeSeries.duplicate-policy" in ts_cfg, ts_cfg
 
         # Mutate configs via native CONFIG SET
         r.config_set("GeminiBloom.bf-initial-size", "512")
@@ -127,6 +133,9 @@ def test_native_config_rewrite(bloom_so: str, json_so: str, search_so: str, bitm
         r.config_set("GeminiSearch.default-scorer", "TFIDF")
         r.config_set("GeminiSearch.on-timeout", "RETURN")
         r.config_set("GeminiSearch.cluster-bm25-dfs", "yes")
+        r.config_set("GeminiTimeSeries.chunk-type", "uncompressed")
+        r.config_set("GeminiTimeSeries.duplicate-policy", "last")
+        r.config_set("GeminiTimeSeries.ignore-max-val-diff", "1e-7")
 
         # Verify FT.CONFIG reflects CONFIG SET immediately
         ft_to = r.execute_command("FT.CONFIG", "GET", "TIMEOUT")
@@ -158,8 +167,11 @@ def test_native_config_rewrite(bloom_so: str, json_so: str, search_so: str, bitm
         assert r.config_get("GeminiSearch.default-scorer")["GeminiSearch.default-scorer"] == "TFIDF"
         assert r.config_get("GeminiSearch.on-timeout")["GeminiSearch.on-timeout"] == "RETURN"
         assert r.config_get("GeminiSearch.cluster-bm25-dfs")["GeminiSearch.cluster-bm25-dfs"] == "yes"
+        assert r.config_get("GeminiTimeSeries.chunk-type")["GeminiTimeSeries.chunk-type"] == "uncompressed"
+        assert r.config_get("GeminiTimeSeries.duplicate-policy")["GeminiTimeSeries.duplicate-policy"] == "last"
+        assert abs(float(r.config_get("GeminiTimeSeries.ignore-max-val-diff")["GeminiTimeSeries.ignore-max-val-diff"]) - 1e-7) < 1e-12
         r.close()
-        print("  PASS: Native CONFIG GET/SET/REWRITE verified across all 4 modules")
+        print("  PASS: Native CONFIG GET/SET/REWRITE verified across all 5 modules")
     finally:
         stop_proc(proc)
         shutil.rmtree(workdir, ignore_errors=True)
@@ -291,13 +303,14 @@ def main() -> int:
     json_so = sys.argv[2] if len(sys.argv) > 2 else "./build/redis_json.so"
     search_so = sys.argv[3] if len(sys.argv) > 3 else "./build/redis_search.so"
     bitmap_so = sys.argv[4] if len(sys.argv) > 4 else "./build/redis_bitmap.so"
+    ts_so = sys.argv[5] if len(sys.argv) > 5 else "./build/redis_timeseries.so"
 
-    for p in (bloom_so, json_so, search_so, bitmap_so):
+    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so):
         if not os.path.exists(p):
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
 
-    test_native_config_rewrite(bloom_so, json_so, search_so, bitmap_so)
+    test_native_config_rewrite(bloom_so, json_so, search_so, bitmap_so, ts_so)
     test_cluster_rpc_mtls(search_so)
     print("\nAll native CONFIG & Cluster RPC mTLS tests PASSED!")
     return 0

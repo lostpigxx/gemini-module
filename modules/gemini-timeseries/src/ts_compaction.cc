@@ -7,7 +7,7 @@ bool CompactionRule::OnSample(int64_t ts, double val, CompactionFlush* out_flush
   int64_t b_start = ComputeBucketStart(ts, align_ts, bucket_duration);
 
   if (!has_open_bucket) {
-    open_bucket.Reset(b_start, b_start + bucket_duration);
+    open_bucket.Reset(b_start, ComputeBucketEnd(b_start, bucket_duration));
     open_bucket.AddSample(ts, val);
     has_open_bucket = true;
     return false;
@@ -36,7 +36,7 @@ bool CompactionRule::OnSample(int64_t ts, double val, CompactionFlush* out_flush
   has_prev_bucket_last = true;
   prev_bucket_last = Sample{open_bucket.last_ts, open_bucket.last_val};
 
-  open_bucket.Reset(b_start, b_start + bucket_duration);
+  open_bucket.Reset(b_start, ComputeBucketEnd(b_start, bucket_duration));
   open_bucket.AddSample(ts, val);
   return true;
 }

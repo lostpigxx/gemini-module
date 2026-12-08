@@ -189,41 +189,47 @@ void DbLabelIndex::Clear() {
 bool DbLabelIndex::Query(const std::vector<LabelFilter>& filters, std::vector<std::string>* out_keys) const {
   out_keys->clear();
 
-  // Gather all positive posting sets first.
-  std::vector<std::vector<uint64_t>> positive_sets;
+  // Gather positive posting views without copying kEq posting lists.
+  static const std::vector<uint64_t> kEmptyPosting;
+  std::vector<std::vector<uint64_t>> owned_unions;
+  owned_unions.reserve(filters.size());
+  std::vector<const std::vector<uint64_t>*> positive_views;
+  positive_views.reserve(filters.size());
   for (const auto& f : filters) {
     if (!f.IsPositive()) continue;
-    std::vector<uint64_t> set;
     auto pit = postings_.find(f.key);
-    if (pit != postings_.end()) {
-      if (f.op == LabelFilter::Op::kEq) {
-        auto vit = pit->second.find(f.value);
+    if (pit == postings_.end()) {
+      positive_views.push_back(&kEmptyPosting);
+      continue;
+    }
+    if (f.op == LabelFilter::Op::kEq) {
+      auto vit = pit->second.find(f.value);
+      positive_views.push_back(vit != pit->second.end() ? &vit->second : &kEmptyPosting);
+    } else if (f.op == LabelFilter::Op::kIn) {
+      std::vector<uint64_t> merged;
+      for (const auto& v : f.values) {
+        auto vit = pit->second.find(v);
         if (vit != pit->second.end()) {
-          set = vit->second;
-        }
-      } else if (f.op == LabelFilter::Op::kIn) {
-        for (const auto& v : f.values) {
-          auto vit = pit->second.find(v);
-          if (vit != pit->second.end()) {
-            set = set.empty() ? vit->second : UnionSorted(set, vit->second);
-          }
+          merged = merged.empty() ? vit->second : UnionSorted(merged, vit->second);
         }
       }
+      owned_unions.push_back(std::move(merged));
+      positive_views.push_back(&owned_unions.back());
     }
-    positive_sets.push_back(std::move(set));
   }
 
-  if (positive_sets.empty()) {
+  if (positive_views.empty()) {
     return false;  // At least one positive matcher is required.
   }
 
-  // Sort positive sets by size ascending for fast early termination.
-  std::sort(positive_sets.begin(), positive_sets.end(),
-            [](const auto& a, const auto& b) { return a.size() < b.size(); });
+  // Sort positive views by size ascending for fast early termination.
+  std::sort(positive_views.begin(), positive_views.end(),
+            [](const auto* a, const auto* b) { return a->size() < b->size(); });
 
-  std::vector<uint64_t> result = std::move(positive_sets[0]);
-  for (size_t i = 1; i < positive_sets.size() && !result.empty(); i++) {
-    result = IntersectSorted(result, positive_sets[i]);
+  if (positive_views[0]->empty()) return true;
+  std::vector<uint64_t> result = *positive_views[0];
+  for (size_t i = 1; i < positive_views.size() && !result.empty(); i++) {
+    result = IntersectSorted(result, *positive_views[i]);
   }
   if (result.empty()) return true;
 

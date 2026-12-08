@@ -44,6 +44,45 @@ void SaveStdString(RedisModuleIO* rdb, const std::string& s) {
   RedisModule_SaveStringBuffer(rdb, s.data(), s.size());
 }
 
+void SaveBucketAccumulator(RedisModuleIO* rdb, const BucketAccumulator& b) {
+  RedisModule_SaveSigned(rdb, b.bucket_start);
+  RedisModule_SaveSigned(rdb, b.bucket_end);
+  RedisModule_SaveSigned(rdb, b.first_ts);
+  RedisModule_SaveSigned(rdb, b.last_ts);
+  RedisModule_SaveDouble(rdb, b.first_val);
+  RedisModule_SaveDouble(rdb, b.last_val);
+  RedisModule_SaveDouble(rdb, b.min_val);
+  RedisModule_SaveDouble(rdb, b.max_val);
+  RedisModule_SaveDouble(rdb, b.sum);
+  RedisModule_SaveDouble(rdb, b.mean);
+  RedisModule_SaveDouble(rdb, b.m2);
+  RedisModule_SaveDouble(rdb, b.twa_area);
+  RedisModule_SaveSigned(rdb, b.twa_start_ts);
+  RedisModule_SaveSigned(rdb, b.twa_end_ts);
+  RedisModule_SaveUnsigned(rdb, b.count);
+  RedisModule_SaveUnsigned(rdb, b.has_nan ? 1 : 0);
+}
+
+bool LoadBucketAccumulator(RedisModuleIO* rdb, BucketAccumulator* b) {
+  b->bucket_start = RedisModule_LoadSigned(rdb);
+  b->bucket_end = RedisModule_LoadSigned(rdb);
+  b->first_ts = RedisModule_LoadSigned(rdb);
+  b->last_ts = RedisModule_LoadSigned(rdb);
+  b->first_val = RedisModule_LoadDouble(rdb);
+  b->last_val = RedisModule_LoadDouble(rdb);
+  b->min_val = RedisModule_LoadDouble(rdb);
+  b->max_val = RedisModule_LoadDouble(rdb);
+  b->sum = RedisModule_LoadDouble(rdb);
+  b->mean = RedisModule_LoadDouble(rdb);
+  b->m2 = RedisModule_LoadDouble(rdb);
+  b->twa_area = RedisModule_LoadDouble(rdb);
+  b->twa_start_ts = RedisModule_LoadSigned(rdb);
+  b->twa_end_ts = RedisModule_LoadSigned(rdb);
+  b->count = RedisModule_LoadUnsigned(rdb);
+  b->has_nan = (RedisModule_LoadUnsigned(rdb) != 0);
+  return !HasIoError(rdb);
+}
+
 #ifndef REDIS_TIMESERIES_TESTING
 void* DefragAllocCallback(void* ctx, void* ptr) {
   if (!RedisModule_DefragAlloc || !ptr) return nullptr;
@@ -84,22 +123,12 @@ void RdbSaveTimeSeries(RedisModuleIO* rdb, void* value) {
     RedisModule_SaveSigned(rdb, r.align_ts);
     RedisModule_SaveUnsigned(rdb, r.has_open_bucket ? 1 : 0);
     if (r.has_open_bucket) {
-      RedisModule_SaveSigned(rdb, r.open_bucket.bucket_start);
-      RedisModule_SaveSigned(rdb, r.open_bucket.bucket_end);
-      RedisModule_SaveSigned(rdb, r.open_bucket.first_ts);
-      RedisModule_SaveSigned(rdb, r.open_bucket.last_ts);
-      RedisModule_SaveDouble(rdb, r.open_bucket.first_val);
-      RedisModule_SaveDouble(rdb, r.open_bucket.last_val);
-      RedisModule_SaveDouble(rdb, r.open_bucket.min_val);
-      RedisModule_SaveDouble(rdb, r.open_bucket.max_val);
-      RedisModule_SaveDouble(rdb, r.open_bucket.sum);
-      RedisModule_SaveDouble(rdb, r.open_bucket.mean);
-      RedisModule_SaveDouble(rdb, r.open_bucket.m2);
-      RedisModule_SaveDouble(rdb, r.open_bucket.twa_area);
-      RedisModule_SaveSigned(rdb, r.open_bucket.twa_start_ts);
-      RedisModule_SaveSigned(rdb, r.open_bucket.twa_end_ts);
-      RedisModule_SaveUnsigned(rdb, r.open_bucket.count);
-      RedisModule_SaveUnsigned(rdb, r.open_bucket.has_nan ? 1 : 0);
+      SaveBucketAccumulator(rdb, r.open_bucket);
+    }
+    RedisModule_SaveUnsigned(rdb, r.has_prev_bucket_last ? 1 : 0);
+    if (r.has_prev_bucket_last) {
+      RedisModule_SaveSigned(rdb, r.prev_bucket_last.ts);
+      RedisModule_SaveDouble(rdb, r.prev_bucket_last.val);
     }
   }
 
@@ -179,23 +208,15 @@ void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver) {
     }
     r.agg_type = static_cast<AggType>(agg_u);
     r.has_open_bucket = (has_open != 0);
-    if (r.has_open_bucket) {
-      r.open_bucket.bucket_start = RedisModule_LoadSigned(rdb);
-      r.open_bucket.bucket_end = RedisModule_LoadSigned(rdb);
-      r.open_bucket.first_ts = RedisModule_LoadSigned(rdb);
-      r.open_bucket.last_ts = RedisModule_LoadSigned(rdb);
-      r.open_bucket.first_val = RedisModule_LoadDouble(rdb);
-      r.open_bucket.last_val = RedisModule_LoadDouble(rdb);
-      r.open_bucket.min_val = RedisModule_LoadDouble(rdb);
-      r.open_bucket.max_val = RedisModule_LoadDouble(rdb);
-      r.open_bucket.sum = RedisModule_LoadDouble(rdb);
-      r.open_bucket.mean = RedisModule_LoadDouble(rdb);
-      r.open_bucket.m2 = RedisModule_LoadDouble(rdb);
-      r.open_bucket.twa_area = RedisModule_LoadDouble(rdb);
-      r.open_bucket.twa_start_ts = RedisModule_LoadSigned(rdb);
-      r.open_bucket.twa_end_ts = RedisModule_LoadSigned(rdb);
-      r.open_bucket.count = RedisModule_LoadUnsigned(rdb);
-      r.open_bucket.has_nan = (RedisModule_LoadUnsigned(rdb) != 0);
+    if (r.has_open_bucket && !LoadBucketAccumulator(rdb, &r.open_bucket)) {
+      return nullptr;
+    }
+    uint64_t has_prev = RedisModule_LoadUnsigned(rdb);
+    if (HasIoError(rdb)) return nullptr;
+    r.has_prev_bucket_last = (has_prev != 0);
+    if (r.has_prev_bucket_last) {
+      r.prev_bucket_last.ts = RedisModule_LoadSigned(rdb);
+      r.prev_bucket_last.val = RedisModule_LoadDouble(rdb);
       if (HasIoError(rdb)) return nullptr;
     }
     rules.push_back(std::move(r));
@@ -332,6 +353,13 @@ void DigestTimeSeries(RedisModuleDigest* digest, void* value) {
       uint64_t ob_bits = 0;
       std::memcpy(&ob_bits, &r.open_bucket.sum, sizeof(ob_bits));
       RedisModule_DigestAddLongLong(digest, static_cast<long long>(ob_bits));
+    }
+    RedisModule_DigestAddLongLong(digest, r.has_prev_bucket_last ? 1 : 0);
+    if (r.has_prev_bucket_last) {
+      RedisModule_DigestAddLongLong(digest, static_cast<long long>(r.prev_bucket_last.ts));
+      uint64_t pv_bits = 0;
+      std::memcpy(&pv_bits, &r.prev_bucket_last.val, sizeof(pv_bits));
+      RedisModule_DigestAddLongLong(digest, static_cast<long long>(pv_bits));
     }
   }
 

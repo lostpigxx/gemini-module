@@ -113,8 +113,7 @@ inline SimdReduceResult ReduceSamplesNeon(const Sample* samples, size_t n) {
 
   size_t i = 0;
   for (; i + 2 <= n; i += 2) {
-    double vals[2] = {samples[i].val, samples[i + 1].val};
-    float64x2_t v = vld1q_f64(vals);
+    float64x2_t v = vsetq_lane_f64(samples[i + 1].val, vdupq_n_f64(samples[i].val), 1);
     uint64x2_t eq = vceqq_f64(v, v);
     if ((vgetq_lane_u64(eq, 0) & vgetq_lane_u64(eq, 1)) == 0) {
       has_nan = true;

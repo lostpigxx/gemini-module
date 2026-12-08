@@ -7,6 +7,7 @@
 
 #include "ts_chunk.h"
 #include "ts_series.h"
+#include "ts_simd.h"
 
 namespace gemini_ts {
 
@@ -21,10 +22,15 @@ inline double LinearInterp(int64_t t0, double v0, int64_t t1, double v1, int64_t
 inline int64_t ComputeBucketTimestamp(int64_t b_start, int64_t duration, BucketTsAlign align) {
   switch (align) {
     case BucketTsAlign::kStart: return b_start;
-    case BucketTsAlign::kEnd: return b_start + duration;
-    case BucketTsAlign::kMid: return b_start + duration / 2;
+    case BucketTsAlign::kEnd: return ComputeBucketEnd(b_start, duration);
+    case BucketTsAlign::kMid: return ComputeBucketEnd(b_start, duration / 2);
   }
   return b_start;
+}
+
+inline bool CanUseSimdSliceReduce(AggType agg) {
+  return agg == AggType::kMin || agg == AggType::kMax || agg == AggType::kSum || agg == AggType::kAvg ||
+         agg == AggType::kRange;
 }
 
 inline double EmptyBucketValue(AggType agg) {
@@ -225,11 +231,60 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
   if (ts.RetentionMs() > 0 && eff_from < min_valid_ts) {
     eff_from = min_valid_ts;
   }
-  if (eff_from > opts.to_ts && !latest_sample) return;
+  if (eff_from > opts.to_ts) return;
 
   // Fast path: non-aggregated raw range scan
   if (opts.agg_type == AggType::kNone || opts.bucket_duration <= 0) {
     std::vector<Sample> buf;
+    if (opts.reverse) {
+      // Reverse scan from the last chunk <= to_ts downwards for O(1) chunk TS.REVRANGE ... COUNT K.
+      bool pushed_latest = false;
+      if (opts.latest && latest_sample && latest_sample->ts >= eff_from && latest_sample->ts <= opts.to_ts) {
+        if (ts.Empty() || latest_sample->ts > ts.LastTimestamp()) {
+          if (PassesTsFilter(latest_sample->ts, opts) && PassesValueFilter(latest_sample->val, opts)) {
+            out->push_back(*latest_sample);
+            pushed_latest = true;
+            if (opts.has_count_limit && out->size() >= opts.count_limit) return;
+          }
+        }
+      }
+      if (ts.ChunkCount() == 0) return;
+
+      size_t end_idx = ts.FindFirstChunkCovering(opts.to_ts);
+      if (end_idx >= ts.ChunkCount()) {
+        end_idx = ts.ChunkCount() - 1;
+      } else if (ts.ChunkAt(end_idx)->FirstTs() > opts.to_ts) {
+        if (end_idx == 0) return;
+        end_idx--;
+      }
+
+      for (size_t idx = end_idx + 1; idx > 0; idx--) {
+        const TsChunk* c = ts.ChunkAt(idx - 1);
+        if (c->LastTs() < eff_from) break;
+        if (c->FirstTs() > opts.to_ts) continue;
+
+        const Sample* raw = c->UncompressedData();
+        size_t n = c->Count();
+        if (!raw) {
+          if (!c->Decode(&buf)) continue;
+          raw = buf.data();
+          n = buf.size();
+        }
+        auto hi = std::upper_bound(raw, raw + n, opts.to_ts,
+                                   [](int64_t t, const Sample& s) { return t < s.ts; });
+        while (hi != raw) {
+          --hi;
+          if (hi->ts < eff_from) break;
+          if (pushed_latest && hi->ts == latest_sample->ts) continue;
+          if (PassesTsFilter(hi->ts, opts) && PassesValueFilter(hi->val, opts)) {
+            out->push_back(*hi);
+            if (opts.has_count_limit && out->size() >= opts.count_limit) return;
+          }
+        }
+      }
+      return;
+    }
+
     size_t start_idx = ts.FindFirstChunkCovering(eff_from);
     for (size_t i = start_idx; i < ts.ChunkCount(); i++) {
       const TsChunk* c = ts.ChunkAt(i);
@@ -250,7 +305,7 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
       for (; it != raw + n && it->ts <= opts.to_ts; ++it) {
         if (PassesTsFilter(it->ts, opts) && PassesValueFilter(it->val, opts)) {
           out->push_back(*it);
-          if (!opts.reverse && opts.has_count_limit && out->size() >= opts.count_limit) {
+          if (opts.has_count_limit && out->size() >= opts.count_limit) {
             return;
           }
         }
@@ -260,17 +315,10 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
     if (opts.latest && latest_sample && latest_sample->ts >= eff_from && latest_sample->ts <= opts.to_ts) {
       if (out->empty() || latest_sample->ts > out->back().ts) {
         if (PassesTsFilter(latest_sample->ts, opts) && PassesValueFilter(latest_sample->val, opts)) {
-          if (opts.reverse || !opts.has_count_limit || out->size() < opts.count_limit) {
+          if (!opts.has_count_limit || out->size() < opts.count_limit) {
             out->push_back(*latest_sample);
           }
         }
-      }
-    }
-
-    if (opts.reverse) {
-      std::reverse(out->begin(), out->end());
-      if (opts.has_count_limit && out->size() > opts.count_limit) {
-        out->resize(opts.count_limit);
       }
     }
     return;
@@ -288,10 +336,19 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
   const bool can_use_summary =
       !opts.has_filter_by_ts && !opts.has_filter_by_value && opts.agg_type != AggType::kTwa;
 
-  // Map bucket_start -> BucketAccumulator (ordered by bucket_start)
-  std::map<int64_t, BucketAccumulator> buckets;
+  // Flat sorted bucket vector: samples arrive strictly increasing, so lookups are O(1) tail checks.
+  std::vector<BucketAccumulator> buckets;
   std::vector<Sample> all_samples_for_twa;
   std::vector<Sample> buf;
+
+  auto get_or_append_bucket = [&](int64_t b_start) -> BucketAccumulator& {
+    if (!buckets.empty() && buckets.back().bucket_start == b_start) {
+      return buckets.back();
+    }
+    buckets.emplace_back();
+    buckets.back().Reset(b_start, ComputeBucketEnd(b_start, dur));
+    return buckets.back();
+  };
 
   size_t start_idx = ts.FindFirstChunkCovering(eff_from);
   for (size_t i = start_idx; i < ts.ChunkCount(); i++) {
@@ -305,15 +362,7 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
       int64_t b_first = ComputeBucketStart(c->FirstTs(), align_ts, dur);
       int64_t b_last = ComputeBucketStart(c->LastTs(), align_ts, dur);
       if (b_first == b_last) {
-        auto it = buckets.find(b_first);
-        if (it == buckets.end()) {
-          BucketAccumulator acc;
-          acc.Reset(b_first, b_first + dur);
-          acc.MergeSummary(c->Summary());
-          buckets.emplace(b_first, acc);
-        } else {
-          it->second.MergeSummary(c->Summary());
-        }
+        get_or_append_bucket(b_first).MergeSummary(c->Summary());
         continue;
       }
     }
@@ -326,20 +375,40 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
       n = buf.size();
     }
 
-    auto it = std::lower_bound(raw, raw + n, eff_from,
+    auto lo = std::lower_bound(raw, raw + n, eff_from,
                                [](const Sample& s, int64_t t) { return s.ts < t; });
-    for (; it != raw + n && it->ts <= opts.to_ts; ++it) {
+    auto hi = std::upper_bound(lo, raw + n, opts.to_ts,
+                               [](int64_t t, const Sample& s) { return t < s.ts; });
+    size_t slice_len = static_cast<size_t>(hi - lo);
+
+    // SIMD fast-path for contiguous single-bucket slices on simple aggregations.
+    if (can_use_summary && CanUseSimdSliceReduce(opts.agg_type) && slice_len >= 16) {
+      int64_t b_first = ComputeBucketStart(lo->ts, align_ts, dur);
+      int64_t b_last = ComputeBucketStart((hi - 1)->ts, align_ts, dur);
+      if (b_first == b_last) {
+        SimdReduceResult sr = ReduceSamplesSimd(lo, slice_len);
+        ChunkSummary cs;
+        cs.first_ts = lo->ts;
+        cs.last_ts = (hi - 1)->ts;
+        cs.first_val = lo->val;
+        cs.last_val = (hi - 1)->val;
+        cs.min_val = sr.min_val;
+        cs.max_val = sr.max_val;
+        cs.sum = sr.sum;
+        cs.mean = sr.has_nan ? std::numeric_limits<double>::quiet_NaN()
+                             : (sr.sum / static_cast<double>(sr.count));
+        cs.m2 = 0.0;
+        cs.count = sr.count;
+        cs.has_nan = sr.has_nan;
+        get_or_append_bucket(b_first).MergeSummary(cs);
+        continue;
+      }
+    }
+
+    for (auto it = lo; it != hi; ++it) {
       if (!PassesTsFilter(it->ts, opts) || !PassesValueFilter(it->val, opts)) continue;
       int64_t b_start = ComputeBucketStart(it->ts, align_ts, dur);
-      auto bit = buckets.find(b_start);
-      if (bit == buckets.end()) {
-        BucketAccumulator acc;
-        acc.Reset(b_start, b_start + dur);
-        acc.AddSample(it->ts, it->val);
-        buckets.emplace(b_start, acc);
-      } else {
-        bit->second.AddSample(it->ts, it->val);
-      }
+      get_or_append_bucket(b_start).AddSample(it->ts, it->val);
       if (opts.agg_type == AggType::kTwa) {
         all_samples_for_twa.push_back(*it);
       }
@@ -349,16 +418,17 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
   if (opts.latest && latest_sample && latest_sample->ts >= eff_from && latest_sample->ts <= opts.to_ts) {
     if (PassesTsFilter(latest_sample->ts, opts) && PassesValueFilter(latest_sample->val, opts)) {
       int64_t b_start = ComputeBucketStart(latest_sample->ts, align_ts, dur);
-      auto bit = buckets.find(b_start);
+      auto bit = std::lower_bound(buckets.begin(), buckets.end(), b_start,
+                                  [](const BucketAccumulator& a, int64_t b) { return a.bucket_start < b; });
       bool added_latest = false;
-      if (bit == buckets.end()) {
+      if (bit == buckets.end() || bit->bucket_start != b_start) {
         BucketAccumulator acc;
-        acc.Reset(b_start, b_start + dur);
+        acc.Reset(b_start, ComputeBucketEnd(b_start, dur));
         acc.AddSample(latest_sample->ts, latest_sample->val);
-        buckets.emplace(b_start, acc);
+        buckets.insert(bit, acc);
         added_latest = true;
-      } else if (latest_sample->ts > bit->second.last_ts) {
-        bit->second.AddSample(latest_sample->ts, latest_sample->val);
+      } else if (latest_sample->ts > bit->last_ts) {
+        bit->AddSample(latest_sample->ts, latest_sample->val);
         added_latest = true;
       }
       if (added_latest && opts.agg_type == AggType::kTwa) {
@@ -382,7 +452,8 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
         if (pit != all_samples_for_twa.begin()) {
           prev_s = &(*(pit - 1));
         }
-        auto nit = std::lower_bound(all_samples_for_twa.begin(), all_samples_for_twa.end(), b_start + dur,
+        int64_t b_end = ComputeBucketEnd(b_start, dur);
+        auto nit = std::lower_bound(all_samples_for_twa.begin(), all_samples_for_twa.end(), b_end,
                                     [](const Sample& s, int64_t t) { return s.ts < t; });
         if (nit != all_samples_for_twa.end()) {
           next_s = &(*nit);
@@ -394,26 +465,34 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
   };
 
   if (opts.report_empty) {
-    int64_t first_b = buckets.begin()->first;
-    int64_t last_b = buckets.rbegin()->first;
+    int64_t first_b = buckets.front().bucket_start;
+    int64_t last_b = buckets.back().bucket_start;
     // Overflow-safe span & empty-bucket DoS cap (max 1,000,000 buckets).
     static constexpr uint64_t kMaxEmptyBuckets = 1000000ULL;
     uint64_t span = static_cast<uint64_t>(last_b) - static_cast<uint64_t>(first_b);
     uint64_t steps = span / static_cast<uint64_t>(dur);
     if (steps >= kMaxEmptyBuckets) {
-      for (const auto& kv : buckets) {
-        emit_bucket(kv.first, &kv.second);
+      out->reserve(buckets.size());
+      for (const auto& acc : buckets) {
+        emit_bucket(acc.bucket_start, &acc);
       }
     } else {
+      out->reserve(static_cast<size_t>(steps + 1));
+      size_t bi = 0;
       for (uint64_t k = 0; k <= steps; k++) {
         int64_t b = static_cast<int64_t>(static_cast<uint64_t>(first_b) + k * static_cast<uint64_t>(dur));
-        auto it = buckets.find(b);
-        emit_bucket(b, it != buckets.end() ? &it->second : nullptr);
+        if (bi < buckets.size() && buckets[bi].bucket_start == b) {
+          emit_bucket(b, &buckets[bi]);
+          bi++;
+        } else {
+          emit_bucket(b, nullptr);
+        }
       }
     }
   } else {
-    for (const auto& kv : buckets) {
-      emit_bucket(kv.first, &kv.second);
+    out->reserve(buckets.size());
+    for (const auto& acc : buckets) {
+      emit_bucket(acc.bucket_start, &acc);
     }
   }
 

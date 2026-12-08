@@ -91,37 +91,6 @@ size_t TsChunk::MemoryUsage() const {
   return total;
 }
 
-void TsChunk::UpdateSummarySample(ChunkSummary* s, int64_t ts, double val) {
-  if (s->count == 0) {
-    s->first_ts = ts;
-    s->first_val = val;
-    s->min_val = val;
-    s->max_val = val;
-    s->sum = val;
-    s->mean = val;
-    s->m2 = 0.0;
-    s->has_nan = std::isnan(val);
-  } else {
-    if (std::isnan(val) || s->has_nan) {
-      s->has_nan = true;
-      s->sum = std::numeric_limits<double>::quiet_NaN();
-      s->mean = std::numeric_limits<double>::quiet_NaN();
-      s->m2 = std::numeric_limits<double>::quiet_NaN();
-    } else {
-      if (val < s->min_val) s->min_val = val;
-      if (val > s->max_val) s->max_val = val;
-      s->sum += val;
-      double d1 = val - s->mean;
-      s->mean += d1 / static_cast<double>(s->count + 1);
-      double d2 = val - s->mean;
-      s->m2 += d1 * d2;
-    }
-  }
-  s->last_ts = ts;
-  s->last_val = val;
-  s->count++;
-}
-
 bool TsChunk::Append(int64_t ts, double val) {
   if (encoding_ == ChunkEncoding::kCompressed) {
     if (!GorillaAppend(&gorilla_, ts, val)) return false;
@@ -137,7 +106,7 @@ bool TsChunk::Append(int64_t ts, double val) {
     }
     uncomp_data_[uncomp_count_++] = Sample{ts, val};
   }
-  UpdateSummarySample(&summary_, ts, val);
+  summary_.AddSample(ts, val);
   return true;
 }
 
@@ -161,7 +130,7 @@ bool TsChunk::RebuildFromSamples(const Sample* samples, size_t n) {
         GorillaDestroy(&tmp);
         return false;
       }
-      UpdateSummarySample(&new_summary, samples[i].ts, samples[i].val);
+      new_summary.AddSample(samples[i].ts, samples[i].val);
     }
     GorillaDestroy(&gorilla_);
     gorilla_ = tmp;
@@ -173,7 +142,7 @@ bool TsChunk::RebuildFromSamples(const Sample* samples, size_t n) {
       if (!new_buf) return false;
       std::memcpy(new_buf, samples, n * sizeof(Sample));
       for (size_t i = 0; i < n; i++) {
-        UpdateSummarySample(&new_summary, samples[i].ts, samples[i].val);
+        new_summary.AddSample(samples[i].ts, samples[i].val);
       }
     }
     if (uncomp_data_) RMFree(uncomp_data_);

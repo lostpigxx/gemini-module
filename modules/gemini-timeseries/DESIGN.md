@@ -9,7 +9,7 @@
 | 文件 | 职责 | 是否包含 `redismodule.h` |
 |---|---|---|
 | `rm_alloc.h` | `RedisModule_Alloc` / 标准分配器测试桩统一封装 | 仅非测试构建 |
-| `ts_types.h` | 基础枚举与 POD（`Sample`、`ChunkSummary`、`AggType`、`DuplicatePolicy`、`FloorDiv`） | 否 |
+| `ts_types.h` | 基础枚举与 POD（`Sample`、`ChunkSummary`、`AggType`、`DuplicatePolicy`、`ComputeBucketStart`/`End`） | 否 |
 | `ts_gorilla.h/.cc` | 位流读写器、Delta-of-Delta 时间戳与 XOR IEEE-754 浮点编解码器 | 否 |
 | `ts_simd.h` | ARM64 NEON / x86-64 运行时 CPUID AVX2 / 标量无压缩块归约 | 否 |
 | `ts_chunk.h/.cc` | `TsChunk`（压缩/非压缩双模式）、`ChunkSummary` 预计算、乱序重编码与恢复 | 否 |
