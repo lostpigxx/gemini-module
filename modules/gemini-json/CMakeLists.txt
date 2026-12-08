@@ -28,106 +28,25 @@ set_target_properties(redis_json PROPERTIES
 
 find_package(GTest QUIET)
 if(GTest_FOUND)
-  set(JSON_TEST_COMMON
-    src/json_value.cc
-    src/json_parse.cc
-    src/json_serialize.cc
-    src/json_path.cc
-  )
-
-  add_executable(json_value_test EXCLUDE_FROM_ALL
-    tests/json_value_test.cc
-    ${JSON_TEST_COMMON}
-  )
-  target_include_directories(json_value_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(json_value_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(json_value_test PRIVATE REDIS_JSON_TESTING)
-  target_compile_options(json_value_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(json_parse_test EXCLUDE_FROM_ALL
-    tests/json_parse_test.cc
-    ${JSON_TEST_COMMON}
-  )
-  target_include_directories(json_parse_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(json_parse_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(json_parse_test PRIVATE REDIS_JSON_TESTING)
-  target_compile_options(json_parse_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(json_path_test EXCLUDE_FROM_ALL
-    tests/json_path_test.cc
-    ${JSON_TEST_COMMON}
-  )
-  target_include_directories(json_path_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(json_path_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(json_path_test PRIVATE REDIS_JSON_TESTING)
-  target_compile_options(json_path_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(json_asan_test EXCLUDE_FROM_ALL
-    tests/json_asan_test.cc
-    ${JSON_TEST_COMMON}
-  )
-  target_include_directories(json_asan_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(json_asan_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(json_asan_test PRIVATE REDIS_JSON_TESTING)
-  target_compile_options(json_asan_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(json_rdb_test EXCLUDE_FROM_ALL
-    tests/json_rdb_test.cc
+  add_library(json_test_lib STATIC EXCLUDE_FROM_ALL
     src/json_value.cc
     src/json_parse.cc
     src/json_serialize.cc
     src/json_path.cc
     src/json_type.cc
   )
-  target_include_directories(json_rdb_test PRIVATE
+  target_include_directories(json_test_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/include
   )
-  target_link_libraries(json_rdb_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(json_rdb_test PRIVATE REDIS_JSON_TESTING)
-  target_compile_options(json_rdb_test PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
+  target_link_libraries(json_test_lib PUBLIC redis_module_api)
+  target_compile_definitions(json_test_lib PUBLIC REDIS_JSON_TESTING)
+  target_compile_options(json_test_lib PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
 
-  add_executable(json_stress_test EXCLUDE_FROM_ALL
-    tests/json_stress_test.cc
-    src/json_value.cc
-    src/json_parse.cc
-    src/json_serialize.cc
-    src/json_path.cc
-    src/json_type.cc
-  )
-  target_include_directories(json_stress_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/include
-  )
-  target_link_libraries(json_stress_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(json_stress_test PRIVATE REDIS_JSON_TESTING)
-  target_compile_options(json_stress_test PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
+  foreach(t json_value_test json_parse_test json_path_test json_asan_test json_rdb_test json_stress_test)
+    add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
+    target_link_libraries(${t} PRIVATE json_test_lib GTest::gtest_main)
+    target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
+  endforeach()
 
   add_custom_target(json_test
     COMMAND json_value_test --gtest_color=yes

@@ -11,6 +11,7 @@ A collection of native **Redis 7 & Valkey 9** modules built from scratch in C++2
 | **gemini-bloom** | `redis_bloom.so` | Bloom Filter, Cuckoo Filter, Count-Min Sketch, Top-K, T-Digest | [Commands](modules/gemini-bloom/README.md) · [Design](modules/gemini-bloom/DESIGN.md) |
 | **gemini-json** | `redis_json.so` | RedisJSON-compatible JSON data type with RFC 9535 JSONPath | [Commands](modules/gemini-json/README.md) · [Design](modules/gemini-json/DESIGN.md) |
 | **gemini-search** | `redis_search.so` | Clean-room Full-Text, Vector (HNSW/FLAT), Hybrid & Cluster Search | [Commands](modules/gemini-search/README.md) · [Design](modules/gemini-search/DESIGN.md) |
+| **gemini-bitmap** | `redis_bitmap.so` | 64-bit Adaptive Roaring Bitmap with SIMD Analytics (`RB.*`) | [Commands](modules/gemini-bitmap/README.md) · [Design](modules/gemini-bitmap/DESIGN.md) |
 
 ### gemini-bloom — Probabilistic Data Structures
 
@@ -36,6 +37,14 @@ Clean-room search engine indexing Redis Hash (`ON HASH`) and JSON (`ON JSON`) do
 - **Query & aggregation**: boolean expressions, phrase (`SLOP`/`INORDER`), fuzzy/prefix/suffix/infix, synonyms, `GEOFILTER`, KNN & `VECTOR_RANGE`, **`FT.HYBRID`** (BM25 + Vector RRF/LINEAR fusion), `FT.AGGREGATE` + `FT.CURSOR`, `HIGHLIGHT`/`SUMMARIZE`, autocomplete (`FT.SUG*`), and spellcheck (`FT.SPELLCHECK`).
 - **Concurrency & persistence**: non-blocking async query execution, background incremental indexing on `FT.CREATE`, direct HNSW RDB persistence, and full Master-Replica `PSYNC` replication.
 - **Redis Cluster**: distributed scatter-gather `FT.SEARCH`, `FT.HYBRID` (with optional 2-phase BM25 DFS), and two-phase Map-Reduce `FT.AGGREGATE` + cross-node `FT.CURSOR`, DDL broadcast/self-healing, live `MIGRATE` deduplication, failover handling, and optional HMAC-SHA256 RPC auth.
+
+### gemini-bitmap — 64-bit Adaptive Roaring Bitmap
+
+Clean-room C++20 64-bit Adaptive Roaring Bitmap (`RB.*` command suite) in `redis_bitmap.so`:
+
+- **Adaptive 32/64-bit & 3-Container Compression**: zero-overhead inline 32-bit fast path (`high32 == 0`) with on-demand 64-bit sharding (`0 .. 2^64 - 1`), adapting across `Array` ($\le 4096$), `Bitset` (8 KB), and `Run` (RLE) containers.
+- **Zero-Materialization SIMD Analytics**: `RB.OPCARD`, `RB.INTERSECTS`, `RB.SUBSET`, and `RB.JACCARD` with ARM64 NEON / x86-64 runtime CPUID AVX2 fused bitset popcount, plus min-heap multi-way `RB.OP` set algebra (`AND`/`OR`/`XOR`/`DIFF`/`SYMDIFF`/`ANDOR`/`NOT`).
+- **Full Persistence & Operations**: private binary RDB (`GmBitmap-`), 64 KB chunked AOF rewrite (`RB.LOADCHUNK`), canonical representation-independent `DEBUG DIGEST`, `mem_usage2`/`copy2`/`defrag`, RESP3 Maps (`RB.STAT`), ACL `@bitmap`, `KeySpecs`/`getkeys-api`, and `INFO GeminiBitmap` runtime metrics.
 
 ---
 

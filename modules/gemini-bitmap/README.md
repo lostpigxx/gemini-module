@@ -1,0 +1,56 @@
+# gemini-bitmap (`redis_bitmap.so`)
+
+Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x).
+
+## Highlights
+
+- **Adaptive 64-bit Roaring Architecture**: zero-overhead inline 32-bit fast path (`high32 == 0`) with seamless on-demand 64-bit sharding (`0 .. 2^64 - 1`).
+- **3-Container Adaptive Compression**: `Array` (sparse, $\le 4096$), `Bitset` (dense, 8 KB SIMD-accelerated), and `Run` (RLE, 4 bytes per contiguous range).
+- **Zero-Materialization Analytics**: `RB.OPCARD`, `RB.INTERSECTS`, `RB.SUBSET`, `RB.JACCARD` compute set analytics directly in memory with ARM64 NEON / x86-64 runtime CPUID AVX2 fused bitset popcount — no destination key allocation or write amplification.
+- **Native Redis 7 & Valkey 9**: single `.so` exporting `RedisModule_OnLoad` + `ValkeyModule_OnLoad`, private binary RDB (`GmBitmap-`), chunked AOF rewrite (`RB.LOADCHUNK`), `KeySpecs`, `mem_usage2`, `copy2`, `defrag`, and canonical `DEBUG DIGEST`.
+
+> **RESP 64-bit Integer Note**: Because RESP2/RESP3 integers are signed 64-bit (`int64_t`), offsets and return values `<= 2^63 - 1` are returned as RESP Integers while values in `[2^63, 2^64 - 1]` are automatically returned as decimal Bulk Strings.
+>
+> **Command Semantics**:
+> - `RB.NEXT key val` / `RB.PREV key val` are **inclusive** (`>= val` / `<= val`); `RB.RANK key val` counts elements `<= val` (closed interval).
+> - `RB.RANGE ... LIMIT offset count [REV]` applies `offset` in the selected traversal order (descending when `REV` is specified).
+> - `RB.SCAN key cursor ...` uses the next element value (inclusive lower bound) as cursor rather than a Redis hash-table cursor; `0` ends iteration.
+> - `RB.OP` and `RB.IMPORT` unconditionally overwrite `dest` regardless of its previous type (matching native `BITOP` / `SUNIONSTORE`).
+> - `RB.OPTIMIZE` compacts local container representations in place without changing logical content or `DEBUG DIGEST`, and is intentionally not replicated.
+
+## Commands
+
+| Category | Commands |
+|---|---|
+| **Point & Batch Write** | `RB.ADD key v1 [v2 ...]` · `RB.REM key v1 [v2 ...]` · `RB.SET key off bit [off bit ...]` · `RB.FLIP key v1 [v2 ...]` |
+| **Range Write** | `RB.SETRANGE key start end` · `RB.CLEARRANGE key start end` · `RB.FLIPRANGE key start end` |
+| **Point & Batch Read** | `RB.GET key offset` · `RB.MGET key off1 [off2 ...]` · `RB.EXISTS key v1 [v2 ...]` |
+| **Cardinality & Order Stats** | `RB.CARD key [start end]` · `RB.MIN key` · `RB.MAX key` · `RB.RANK key val` · `RB.SELECT key rank` · `RB.NEXT key val` · `RB.PREV key val` |
+| **Pagination & Scan** | `RB.RANGE key start end [LIMIT offset count] [REV]` · `RB.SCAN key cursor [COUNT n] [MIN min] [MAX max]` |
+| **Zero-Materialization Analytics** | `RB.OPCARD <AND\|OR\|XOR\|DIFF\|SYMDIFF\|ANDOR> k1 [k2 ...]` · `RB.INTERSECTS k1 k2` · `RB.SUBSET k1 k2` · `RB.JACCARD k1 k2` |
+| **Materialized Set Algebra** | `RB.OP <AND\|OR\|XOR\|DIFF\|SYMDIFF\|ANDOR\|NOT> dest k1 [k2 ...]` (`NOT` supports `[MIN s] [MAX e]`) |
+| **Admin & Wire Interop** | `RB.OPTIMIZE key` · `RB.STAT key` · `RB.EXPORT key` · `RB.IMPORT key bytes` · `RB.LOADCHUNK key chunk` |
+
+## Quick Example
+
+```bash
+# 64-bit offsets (e.g., Snowflake IDs) in < 1 KB memory
+redis-cli RB.ADD dau:2026-12-05 1001 4294967296 18446744073709551615
+redis-cli RB.SETRANGE active:vip 1000 1000000
+
+# Zero-materialization retention / cohort intersection count
+redis-cli RB.OPCARD AND dau:2026-12-05 active:vip
+redis-cli RB.JACCARD dau:2026-12-05 active:vip
+
+# Order statistics & pagination
+redis-cli RB.SELECT active:vip 500
+redis-cli RB.RANGE active:vip 1000 2000 LIMIT 0 10 REV
+```
+
+## Build & Test
+
+```bash
+cmake -B build && cmake --build build --target redis_bitmap bitmap_test bitmap_bench -j
+tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl ./build/redis_bitmap.so
+./build/modules/gemini-bitmap/bitmap_bench
+```

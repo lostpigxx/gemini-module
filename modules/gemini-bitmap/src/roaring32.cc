@@ -1,0 +1,652 @@
+#include "roaring32.h"
+
+#include <algorithm>
+#include <cstring>
+#include <new>
+#include <utility>
+
+#include "rm_alloc.h"
+
+namespace gemini_bitmap {
+
+Roaring32::Roaring32(Roaring32&& other) noexcept
+    : keys_(other.keys_),
+      containers_(other.containers_),
+      size_(other.size_),
+      capacity_(other.capacity_),
+      card_(other.card_) {
+  other.keys_ = nullptr;
+  other.containers_ = nullptr;
+  other.size_ = 0;
+  other.capacity_ = 0;
+  other.card_ = 0;
+}
+
+Roaring32& Roaring32::operator=(Roaring32&& other) noexcept {
+  if (this != &other) {
+    Clear();
+    keys_ = other.keys_;
+    containers_ = other.containers_;
+    size_ = other.size_;
+    capacity_ = other.capacity_;
+    card_ = other.card_;
+    other.keys_ = nullptr;
+    other.containers_ = nullptr;
+    other.size_ = 0;
+    other.capacity_ = 0;
+    other.card_ = 0;
+  }
+  return *this;
+}
+
+void Roaring32::Clear() {
+  for (uint32_t i = 0; i < size_; i++) {
+    containers_[i].~Container();
+  }
+  RMFree(keys_);
+  RMFree(containers_);
+  keys_ = nullptr;
+  containers_ = nullptr;
+  size_ = 0;
+  capacity_ = 0;
+  card_ = 0;
+}
+
+Roaring32 Roaring32::Clone() const {
+  Roaring32 out;
+  if (size_ == 0) return out;
+  out.EnsureCap(size_);
+  std::memcpy(out.keys_, keys_, sizeof(uint16_t) * size_);
+  for (uint32_t i = 0; i < size_; i++) {
+    new (&out.containers_[i]) Container(containers_[i].Clone());
+  }
+  out.size_ = size_;
+  out.card_ = card_;
+  return out;
+}
+
+uint32_t Roaring32::FindKey(uint16_t key) const {
+  uint32_t lo = 0;
+  uint32_t hi = size_;
+  while (lo < hi) {
+    uint32_t mid = lo + ((hi - lo) >> 1);
+    if (keys_[mid] < key) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+void Roaring32::EnsureCap(uint32_t needed) {
+  if (needed <= capacity_) return;
+  uint32_t new_cap = capacity_ ? capacity_ * 2 : 4;
+  while (new_cap < needed) new_cap *= 2;
+  if (new_cap > 65536) new_cap = 65536;
+  auto* new_keys = static_cast<uint16_t*>(RMAlloc(sizeof(uint16_t) * new_cap));
+  auto* new_containers = static_cast<Container*>(RMAlloc(sizeof(Container) * new_cap));
+  if (size_ > 0) {
+    std::memcpy(new_keys, keys_, sizeof(uint16_t) * size_);
+    for (uint32_t i = 0; i < size_; i++) {
+      new (&new_containers[i]) Container(std::move(containers_[i]));
+      containers_[i].~Container();
+    }
+  }
+  RMFree(keys_);
+  RMFree(containers_);
+  keys_ = new_keys;
+  containers_ = new_containers;
+  capacity_ = new_cap;
+}
+
+void Roaring32::AppendContainer(uint16_t key, Container&& c) {
+  if (c.Empty()) return;
+  uint32_t cc = c.Cardinality();
+  if (cc == 0) return;
+  EnsureCap(size_ + 1);
+  keys_[size_] = key;
+  new (&containers_[size_]) Container(std::move(c));
+  size_++;
+  card_ += cc;
+}
+
+void Roaring32::InsertAt(uint32_t idx, uint16_t key, Container&& c) {
+  uint32_t cc = c.Cardinality();
+  EnsureCap(size_ + 1);
+  if (idx < size_) {
+    std::memmove(keys_ + idx + 1, keys_ + idx, sizeof(uint16_t) * (size_ - idx));
+    new (&containers_[size_]) Container(std::move(containers_[size_ - 1]));
+    for (uint32_t i = size_ - 1; i > idx; i--) {
+      containers_[i] = std::move(containers_[i - 1]);
+    }
+    containers_[idx] = std::move(c);
+  } else {
+    new (&containers_[idx]) Container(std::move(c));
+  }
+  keys_[idx] = key;
+  size_++;
+  card_ += cc;
+}
+
+bool Roaring32::Add(uint32_t x) {
+  uint16_t hi = static_cast<uint16_t>(x >> 16);
+  uint16_t lo = static_cast<uint16_t>(x & 0xFFFFU);
+  uint32_t idx = FindKey(hi);
+  if (idx < size_ && keys_[idx] == hi) {
+    if (containers_[idx].Add(lo)) {
+      card_++;
+      return true;
+    }
+    return false;
+  }
+  InsertAt(idx, hi, Container::MakeSingle(lo));
+  return true;
+}
+
+bool Roaring32::Remove(uint32_t x) {
+  uint16_t hi = static_cast<uint16_t>(x >> 16);
+  uint16_t lo = static_cast<uint16_t>(x & 0xFFFFU);
+  uint32_t idx = FindKey(hi);
+  if (idx >= size_ || keys_[idx] != hi) return false;
+  if (!containers_[idx].Remove(lo)) return false;
+  card_--;
+  if (containers_[idx].Empty()) {
+    // card_ already decremented; remove empty slot directly
+    for (uint32_t i = idx; i + 1 < size_; i++) {
+      keys_[i] = keys_[i + 1];
+      containers_[i] = std::move(containers_[i + 1]);
+    }
+    containers_[size_ - 1].~Container();
+    size_--;
+    if (size_ == 0) Clear();
+  }
+  return true;
+}
+
+bool Roaring32::Flip(uint32_t x) {
+  if (Contains(x)) {
+    Remove(x);
+    return false;
+  }
+  Add(x);
+  return true;
+}
+
+uint64_t Roaring32::AddRange(uint32_t start, uint32_t end) {
+  if (start > end) return 0;
+  uint32_t hi_start = start >> 16;
+  uint32_t hi_end = end >> 16;
+  uint64_t total_added = 0;
+
+  for (uint32_t hi = hi_start; hi <= hi_end; hi++) {
+    uint16_t lo_s = (hi == hi_start) ? static_cast<uint16_t>(start & 0xFFFFU) : 0;
+    uint16_t lo_e = (hi == hi_end) ? static_cast<uint16_t>(end & 0xFFFFU) : 65535;
+    uint16_t key = static_cast<uint16_t>(hi);
+    uint32_t idx = FindKey(key);
+    if (idx < size_ && keys_[idx] == key) {
+      uint32_t added = containers_[idx].AddRange(lo_s, lo_e);
+      card_ += added;
+      total_added += added;
+    } else {
+      Container c = Container::MakeRange(lo_s, lo_e);
+      uint32_t added = c.Cardinality();
+      InsertAt(idx, key, std::move(c));
+      total_added += added;
+    }
+  }
+  return total_added;
+}
+
+uint64_t Roaring32::RemoveRange(uint32_t start, uint32_t end) {
+  if (start > end || size_ == 0) return 0;
+  uint16_t hi_start = static_cast<uint16_t>(start >> 16);
+  uint16_t hi_end = static_cast<uint16_t>(end >> 16);
+  uint64_t total_removed = 0;
+
+  uint32_t idx = FindKey(hi_start);
+  while (idx < size_ && keys_[idx] <= hi_end) {
+    uint16_t key = keys_[idx];
+    uint16_t lo_s = (key == hi_start) ? static_cast<uint16_t>(start & 0xFFFFU) : 0;
+    uint16_t lo_e = (key == hi_end) ? static_cast<uint16_t>(end & 0xFFFFU) : 65535;
+    uint32_t removed = containers_[idx].RemoveRange(lo_s, lo_e);
+    card_ -= removed;
+    total_removed += removed;
+    if (containers_[idx].Empty()) {
+      for (uint32_t i = idx; i + 1 < size_; i++) {
+        keys_[i] = keys_[i + 1];
+        containers_[i] = std::move(containers_[i + 1]);
+      }
+      containers_[size_ - 1].~Container();
+      size_--;
+    } else {
+      idx++;
+    }
+  }
+  if (size_ == 0) Clear();
+  return total_removed;
+}
+
+int64_t Roaring32::FlipRange(uint32_t start, uint32_t end) {
+  if (start > end) return 0;
+  uint32_t hi_start = start >> 16;
+  uint32_t hi_end = end >> 16;
+  int64_t total_delta = 0;
+
+  for (uint32_t hi = hi_start; hi <= hi_end; hi++) {
+    uint16_t lo_s = (hi == hi_start) ? static_cast<uint16_t>(start & 0xFFFFU) : 0;
+    uint16_t lo_e = (hi == hi_end) ? static_cast<uint16_t>(end & 0xFFFFU) : 65535;
+    uint16_t key = static_cast<uint16_t>(hi);
+    uint32_t idx = FindKey(key);
+    if (idx < size_ && keys_[idx] == key) {
+      int64_t delta = containers_[idx].FlipRange(lo_s, lo_e);
+      if (delta >= 0) {
+        card_ += static_cast<uint64_t>(delta);
+      } else {
+        card_ -= static_cast<uint64_t>(-delta);
+      }
+      total_delta += delta;
+      if (containers_[idx].Empty()) {
+        for (uint32_t i = idx; i + 1 < size_; i++) {
+          keys_[i] = keys_[i + 1];
+          containers_[i] = std::move(containers_[i + 1]);
+        }
+        containers_[size_ - 1].~Container();
+        size_--;
+      }
+    } else {
+      Container c = Container::MakeRange(lo_s, lo_e);
+      uint32_t added = c.Cardinality();
+      InsertAt(idx, key, std::move(c));
+      total_delta += static_cast<int64_t>(added);
+    }
+  }
+  if (size_ == 0) Clear();
+  return total_delta;
+}
+
+bool Roaring32::Contains(uint32_t x) const {
+  uint16_t hi = static_cast<uint16_t>(x >> 16);
+  uint16_t lo = static_cast<uint16_t>(x & 0xFFFFU);
+  uint32_t idx = FindKey(hi);
+  return idx < size_ && keys_[idx] == hi && containers_[idx].Contains(lo);
+}
+
+uint64_t Roaring32::RangeCardinality(uint32_t start, uint32_t end) const {
+  if (start > end || size_ == 0) return 0;
+  if (start == 0 && end == 0xFFFFFFFFU) return card_;
+  uint16_t hi_start = static_cast<uint16_t>(start >> 16);
+  uint16_t hi_end = static_cast<uint16_t>(end >> 16);
+  uint64_t total = 0;
+  uint32_t idx = FindKey(hi_start);
+  for (; idx < size_ && keys_[idx] <= hi_end; idx++) {
+    uint16_t key = keys_[idx];
+    uint16_t lo_s = (key == hi_start) ? static_cast<uint16_t>(start & 0xFFFFU) : 0;
+    uint16_t lo_e = (key == hi_end) ? static_cast<uint16_t>(end & 0xFFFFU) : 65535;
+    total += containers_[idx].RangeCardinality(lo_s, lo_e);
+  }
+  return total;
+}
+
+uint32_t Roaring32::Min() const {
+  return (static_cast<uint32_t>(keys_[0]) << 16) | containers_[0].Min();
+}
+
+uint32_t Roaring32::Max() const {
+  return (static_cast<uint32_t>(keys_[size_ - 1]) << 16) | containers_[size_ - 1].Max();
+}
+
+uint64_t Roaring32::Rank(uint32_t x) const {
+  if (size_ == 0) return 0;
+  uint16_t hi = static_cast<uint16_t>(x >> 16);
+  uint16_t lo = static_cast<uint16_t>(x & 0xFFFFU);
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < size_; i++) {
+    if (keys_[i] < hi) {
+      total += containers_[i].Cardinality();
+    } else if (keys_[i] == hi) {
+      total += containers_[i].Rank(lo);
+      break;
+    } else {
+      break;
+    }
+  }
+  return total;
+}
+
+uint32_t Roaring32::Select(uint64_t rank) const {
+  uint64_t rem = rank;
+  for (uint32_t i = 0; i < size_; i++) {
+    uint32_t cc = containers_[i].Cardinality();
+    if (rem < cc) {
+      return (static_cast<uint32_t>(keys_[i]) << 16) | containers_[i].Select(static_cast<uint32_t>(rem));
+    }
+    rem -= cc;
+  }
+  return 0xFFFFFFFFU;
+}
+
+bool Roaring32::Next(uint32_t x, uint32_t* out) const {
+  if (size_ == 0) return false;
+  uint16_t hi = static_cast<uint16_t>(x >> 16);
+  uint16_t lo = static_cast<uint16_t>(x & 0xFFFFU);
+  uint32_t idx = FindKey(hi);
+  if (idx >= size_) return false;
+  if (keys_[idx] == hi) {
+    uint16_t found = 0;
+    if (containers_[idx].Next(lo, &found)) {
+      *out = (static_cast<uint32_t>(hi) << 16) | found;
+      return true;
+    }
+    idx++;
+  }
+  if (idx >= size_) return false;
+  *out = (static_cast<uint32_t>(keys_[idx]) << 16) | containers_[idx].Min();
+  return true;
+}
+
+bool Roaring32::Prev(uint32_t x, uint32_t* out) const {
+  if (size_ == 0) return false;
+  uint16_t hi = static_cast<uint16_t>(x >> 16);
+  uint16_t lo = static_cast<uint16_t>(x & 0xFFFFU);
+  uint32_t idx = FindKey(hi);
+  if (idx < size_ && keys_[idx] == hi) {
+    uint16_t found = 0;
+    if (containers_[idx].Prev(lo, &found)) {
+      *out = (static_cast<uint32_t>(hi) << 16) | found;
+      return true;
+    }
+  }
+  if (idx == 0) return false;
+  idx--;
+  *out = (static_cast<uint32_t>(keys_[idx]) << 16) | containers_[idx].Max();
+  return true;
+}
+
+void Roaring32::CollectRange(uint32_t start, uint32_t end, uint64_t high_base, bool rev,
+                             uint64_t* skip, uint64_t limit, std::vector<uint64_t>* out) const {
+  if (start > end || size_ == 0 || out->size() >= limit) return;
+  uint16_t hi_start = static_cast<uint16_t>(start >> 16);
+  uint16_t hi_end = static_cast<uint16_t>(end >> 16);
+
+  if (!rev) {
+    uint32_t idx = FindKey(hi_start);
+    for (; idx < size_ && keys_[idx] <= hi_end && out->size() < limit; idx++) {
+      uint16_t key = keys_[idx];
+      uint16_t lo_s = (key == hi_start) ? static_cast<uint16_t>(start & 0xFFFFU) : 0;
+      uint16_t lo_e = (key == hi_end) ? static_cast<uint16_t>(end & 0xFFFFU) : 65535;
+      uint64_t base = high_base | (static_cast<uint64_t>(key) << 16);
+      containers_[idx].CollectRange(lo_s, lo_e, base, false, skip, limit, out);
+    }
+  } else {
+    uint32_t idx = FindKey(hi_end);
+    int i = (idx < size_ && keys_[idx] == hi_end) ? static_cast<int>(idx) : (static_cast<int>(idx) - 1);
+    for (; i >= 0 && keys_[i] >= hi_start && out->size() < limit; i--) {
+      uint16_t key = keys_[i];
+      uint16_t lo_s = (key == hi_start) ? static_cast<uint16_t>(start & 0xFFFFU) : 0;
+      uint16_t lo_e = (key == hi_end) ? static_cast<uint16_t>(end & 0xFFFFU) : 65535;
+      uint64_t base = high_base | (static_cast<uint64_t>(key) << 16);
+      containers_[i].CollectRange(lo_s, lo_e, base, true, skip, limit, out);
+    }
+  }
+}
+
+void Roaring32::Optimize() {
+  for (uint32_t i = 0; i < size_; i++) {
+    containers_[i].Optimize();
+  }
+  if (size_ == 0) {
+    Clear();
+    return;
+  }
+  if (capacity_ > size_) {
+    auto* new_keys = static_cast<uint16_t*>(RMAlloc(sizeof(uint16_t) * size_));
+    auto* new_containers = static_cast<Container*>(RMAlloc(sizeof(Container) * size_));
+    std::memcpy(new_keys, keys_, sizeof(uint16_t) * size_);
+    for (uint32_t i = 0; i < size_; i++) {
+      new (&new_containers[i]) Container(std::move(containers_[i]));
+      containers_[i].~Container();
+    }
+    RMFree(keys_);
+    RMFree(containers_);
+    keys_ = new_keys;
+    containers_ = new_containers;
+    capacity_ = size_;
+  }
+}
+
+size_t Roaring32::MemoryUsage() const {
+  size_t mem = sizeof(Roaring32);
+  if (capacity_ > 0) {
+    mem += sizeof(uint16_t) * capacity_;
+    mem += sizeof(Container) * capacity_;
+  }
+  for (uint32_t i = 0; i < size_; i++) {
+    mem += containers_[i].MemoryUsage();
+  }
+  return mem;
+}
+
+void Roaring32::AccumulateStats(Roaring32Stats* stats) const {
+  for (uint32_t i = 0; i < size_; i++) {
+    switch (containers_[i].type) {
+      case ContainerType::kArray: stats->n_array++; break;
+      case ContainerType::kBitset: stats->n_bitset++; break;
+      case ContainerType::kRun: stats->n_run++; break;
+    }
+  }
+}
+
+void Roaring32::Defrag(DefragAllocFn fn, void* ctx) {
+  if (!fn) return;
+  if (keys_) {
+    if (void* np = fn(ctx, keys_)) keys_ = static_cast<uint16_t*>(np);
+  }
+  if (containers_) {
+    if (void* np = fn(ctx, containers_)) containers_ = static_cast<Container*>(np);
+  }
+  for (uint32_t i = 0; i < size_; i++) {
+    Container& c = containers_[i];
+    if (c.Empty()) continue;
+    switch (c.type) {
+      case ContainerType::kArray: {
+        auto* ac = c.AsArray();
+        if (ac->data) {
+          if (void* np = fn(ctx, ac->data)) ac->data = static_cast<uint16_t*>(np);
+        }
+        if (void* np = fn(ctx, ac)) c.ptr = np;
+        break;
+      }
+      case ContainerType::kBitset: {
+        if (void* np = fn(ctx, c.ptr)) c.ptr = np;
+        break;
+      }
+      case ContainerType::kRun: {
+        auto* rc = c.AsRun();
+        if (rc->runs) {
+          if (void* np = fn(ctx, rc->runs)) rc->runs = static_cast<Run16*>(np);
+        }
+        if (void* np = fn(ctx, rc)) c.ptr = np;
+        break;
+      }
+    }
+  }
+}
+
+// ======================================================================
+// Binary 32-bit operations
+// ======================================================================
+
+Roaring32 Roaring32And(const Roaring32& a, const Roaring32& b) {
+  Roaring32 out;
+  uint32_t i = 0;
+  uint32_t j = 0;
+  while (i < a.NumContainers() && j < b.NumContainers()) {
+    uint16_t ka = a.KeyAt(i);
+    uint16_t kb = b.KeyAt(j);
+    if (ka < kb) {
+      i++;
+    } else if (ka > kb) {
+      j++;
+    } else {
+      Container c = ContainerAnd(a.ContainerAt(i), b.ContainerAt(j));
+      if (!c.Empty()) out.AppendContainer(ka, std::move(c));
+      i++;
+      j++;
+    }
+  }
+  return out;
+}
+
+Roaring32 Roaring32Or(const Roaring32& a, const Roaring32& b) {
+  Roaring32 out;
+  uint32_t i = 0;
+  uint32_t j = 0;
+  while (i < a.NumContainers() && j < b.NumContainers()) {
+    uint16_t ka = a.KeyAt(i);
+    uint16_t kb = b.KeyAt(j);
+    if (ka < kb) {
+      out.AppendContainer(ka, a.ContainerAt(i).Clone());
+      i++;
+    } else if (ka > kb) {
+      out.AppendContainer(kb, b.ContainerAt(j).Clone());
+      j++;
+    } else {
+      out.AppendContainer(ka, ContainerOr(a.ContainerAt(i), b.ContainerAt(j)));
+      i++;
+      j++;
+    }
+  }
+  while (i < a.NumContainers()) {
+    out.AppendContainer(a.KeyAt(i), a.ContainerAt(i).Clone());
+    i++;
+  }
+  while (j < b.NumContainers()) {
+    out.AppendContainer(b.KeyAt(j), b.ContainerAt(j).Clone());
+    j++;
+  }
+  return out;
+}
+
+Roaring32 Roaring32Xor(const Roaring32& a, const Roaring32& b) {
+  Roaring32 out;
+  uint32_t i = 0;
+  uint32_t j = 0;
+  while (i < a.NumContainers() && j < b.NumContainers()) {
+    uint16_t ka = a.KeyAt(i);
+    uint16_t kb = b.KeyAt(j);
+    if (ka < kb) {
+      out.AppendContainer(ka, a.ContainerAt(i).Clone());
+      i++;
+    } else if (ka > kb) {
+      out.AppendContainer(kb, b.ContainerAt(j).Clone());
+      j++;
+    } else {
+      Container c = ContainerXor(a.ContainerAt(i), b.ContainerAt(j));
+      if (!c.Empty()) out.AppendContainer(ka, std::move(c));
+      i++;
+      j++;
+    }
+  }
+  while (i < a.NumContainers()) {
+    out.AppendContainer(a.KeyAt(i), a.ContainerAt(i).Clone());
+    i++;
+  }
+  while (j < b.NumContainers()) {
+    out.AppendContainer(b.KeyAt(j), b.ContainerAt(j).Clone());
+    j++;
+  }
+  return out;
+}
+
+Roaring32 Roaring32AndNot(const Roaring32& a, const Roaring32& b) {
+  Roaring32 out;
+  uint32_t i = 0;
+  uint32_t j = 0;
+  while (i < a.NumContainers() && j < b.NumContainers()) {
+    uint16_t ka = a.KeyAt(i);
+    uint16_t kb = b.KeyAt(j);
+    if (ka < kb) {
+      out.AppendContainer(ka, a.ContainerAt(i).Clone());
+      i++;
+    } else if (ka > kb) {
+      j++;
+    } else {
+      Container c = ContainerAndNot(a.ContainerAt(i), b.ContainerAt(j));
+      if (!c.Empty()) out.AppendContainer(ka, std::move(c));
+      i++;
+      j++;
+    }
+  }
+  while (i < a.NumContainers()) {
+    out.AppendContainer(a.KeyAt(i), a.ContainerAt(i).Clone());
+    i++;
+  }
+  return out;
+}
+
+uint64_t Roaring32AndCard(const Roaring32& a, const Roaring32& b) {
+  uint64_t total = 0;
+  uint32_t i = 0;
+  uint32_t j = 0;
+  while (i < a.NumContainers() && j < b.NumContainers()) {
+    uint16_t ka = a.KeyAt(i);
+    uint16_t kb = b.KeyAt(j);
+    if (ka < kb) i++;
+    else if (ka > kb) j++;
+    else {
+      total += ContainerAndCard(a.ContainerAt(i), b.ContainerAt(j));
+      i++;
+      j++;
+    }
+  }
+  return total;
+}
+
+uint64_t Roaring32OrCard(const Roaring32& a, const Roaring32& b) {
+  return a.Cardinality() + b.Cardinality() - Roaring32AndCard(a, b);
+}
+
+uint64_t Roaring32XorCard(const Roaring32& a, const Roaring32& b) {
+  return a.Cardinality() + b.Cardinality() - 2 * Roaring32AndCard(a, b);
+}
+
+uint64_t Roaring32AndNotCard(const Roaring32& a, const Roaring32& b) {
+  return a.Cardinality() - Roaring32AndCard(a, b);
+}
+
+bool Roaring32Intersects(const Roaring32& a, const Roaring32& b) {
+  uint32_t i = 0;
+  uint32_t j = 0;
+  while (i < a.NumContainers() && j < b.NumContainers()) {
+    uint16_t ka = a.KeyAt(i);
+    uint16_t kb = b.KeyAt(j);
+    if (ka < kb) i++;
+    else if (ka > kb) j++;
+    else {
+      if (ContainerIntersects(a.ContainerAt(i), b.ContainerAt(j))) return true;
+      i++;
+      j++;
+    }
+  }
+  return false;
+}
+
+bool Roaring32IsSubset(const Roaring32& a, const Roaring32& b) {
+  if (a.Cardinality() > b.Cardinality()) return false;
+  uint32_t i = 0;
+  uint32_t j = 0;
+  while (i < a.NumContainers()) {
+    if (j >= b.NumContainers()) return false;
+    uint16_t ka = a.KeyAt(i);
+    uint16_t kb = b.KeyAt(j);
+    if (ka < kb) return false;
+    if (ka > kb) {
+      j++;
+    } else {
+      if (!ContainerIsSubset(a.ContainerAt(i), b.ContainerAt(j))) return false;
+      i++;
+      j++;
+    }
+  }
+  return true;
+}
+
+}  // namespace gemini_bitmap

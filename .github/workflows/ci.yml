@@ -55,9 +55,15 @@ jobs:
         env:
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
+          BITMAP_SOAK_DURATION_SEC: "20"
           SEARCH_SOAK_DURATION_SEC: "30"
           CLUSTER_SOAK_DURATION_SEC: "30"
         run: bash ci/run_tests.sh
+
+      - name: Build & run bitmap AVX2 SIMD GTests
+        run: |
+          cmake -B build_avx2 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-mavx2"
+          cmake --build build_avx2 --target bitmap_test -j$(nproc)
 
   linux-valkey9:
     name: Linux (Valkey 9.0.5)
@@ -81,6 +87,7 @@ jobs:
         env:
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
+          BITMAP_SOAK_DURATION_SEC: "20"
           SEARCH_SOAK_DURATION_SEC: "30"
           CLUSTER_SOAK_DURATION_SEC: "30"
         run: bash ci/run_tests.sh
@@ -98,7 +105,7 @@ jobs:
       - name: Build Release modules & run Normal GTest
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target redis_bloom redis_json redis_search bloom_test json_test search_test -j$(sysctl -n hw.ncpu)
+          cmake --build build --target redis_bloom redis_json redis_search redis_bitmap bloom_test json_test search_test bitmap_test -j$(sysctl -n hw.ncpu)
 
       - name: Build & run ASan/UBSan GTest
         env:
@@ -107,4 +114,4 @@ jobs:
           ASAN_OPTIONS: detect_container_overflow=0
         run: |
           cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON
-          cmake --build build_asan --target bloom_test json_test search_test -j$(sysctl -n hw.ncpu)
+          cmake --build build_asan --target bloom_test json_test search_test bitmap_test -j$(sysctl -n hw.ncpu)

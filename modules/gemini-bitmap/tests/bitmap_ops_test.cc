@@ -1,0 +1,152 @@
+#include "bitmap_ops.h"
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <vector>
+
+using namespace gemini_bitmap;
+
+TEST(BitmapOpsTest, MultiWayAndOrXorDiffAndOrNot) {
+  RoaringBitmap a, b, c;
+  a.AddRange(1, 100);
+  b.AddRange(50, 150);
+  c.AddRange(80, 200);
+  a.Add((1ULL << 40) + 1);
+  b.Add((1ULL << 40) + 1);
+  c.Add((1ULL << 40) + 1);
+
+  std::vector<const RoaringBitmap*> all = {&a, &b, &c};
+
+  // AND: [80..100] (21) + 1 high bit = 22
+  RoaringBitmap* r_and = BitmapMultiOp(BitmapOpType::kAnd, all);
+  EXPECT_EQ(r_and->Cardinality(), 22U);
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAnd, all), 22U);
+  DestroyBitmap(r_and);
+
+  // OR: [1..200] (200) + 1 high bit = 201
+  RoaringBitmap* r_or = BitmapMultiOp(BitmapOpType::kOr, all);
+  EXPECT_EQ(r_or->Cardinality(), 201U);
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kOr, all), 201U);
+  DestroyBitmap(r_or);
+
+  // DIFF: a \ (b | c) = [1..49] = 49
+  RoaringBitmap* r_diff = BitmapMultiOp(BitmapOpType::kDiff, all);
+  EXPECT_EQ(r_diff->Cardinality(), 49U);
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kDiff, all), 49U);
+  DestroyBitmap(r_diff);
+
+  // ANDOR: a & (b | c) = [50..100] (51) + 1 high bit = 52
+  RoaringBitmap* r_andor = BitmapMultiOp(BitmapOpType::kAndOr, all);
+  EXPECT_EQ(r_andor->Cardinality(), 52U);
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAndOr, all), 52U);
+  DestroyBitmap(r_andor);
+
+  // NOT a within [1, 120] => [101..120] = 20
+  RoaringBitmap* r_not = BitmapMultiOp(BitmapOpType::kNot, {&a}, 1, 120);
+  EXPECT_EQ(r_not->Cardinality(), 20U);
+  EXPECT_TRUE(r_not->Contains(101));
+  EXPECT_FALSE(r_not->Contains(100));
+  DestroyBitmap(r_not);
+
+  // Jaccard / Subset / Intersects
+  EXPECT_TRUE(BitmapIntersects(a, b));
+  EXPECT_FALSE(BitmapIsSubset(a, b));
+  double expected_jaccard = 52.0 / 151.0;  // |a & b| = 52, |a | b| = 151
+  EXPECT_NEAR(BitmapJaccard(a, b), expected_jaccard, 1e-9);
+}
+
+TEST(BitmapOpsTest, SelectiveAndOrWithNullsAndEarlyExit) {
+  RoaringBitmap small, big1, big2;
+  small.Add(10);
+  small.Add(50000);
+  small.Add((2ULL << 32) + 7);
+  big1.AddRange(0, 100000);
+  big2.AddRange((2ULL << 32), (2ULL << 32) + 1000);
+
+  std::vector<const RoaringBitmap*> inputs = {&small, nullptr, &big1, &big2};
+  RoaringBitmap* res = BitmapMultiOp(BitmapOpType::kAndOr, inputs);
+  EXPECT_EQ(res->Cardinality(), small.Cardinality());
+  EXPECT_EQ(BitmapXorCard(*res, small), 0U);
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAndOr, inputs), small.Cardinality());
+  DestroyBitmap(res);
+}
+
+TEST(BitmapOpsTest, EdgeCasesEmptySingleSelfOpsAndLargeAlgebra) {
+  RoaringBitmap empty1, empty2;
+  EXPECT_DOUBLE_EQ(BitmapJaccard(empty1, empty2), 1.0);
+  EXPECT_TRUE(BitmapIsSubset(empty1, empty2));
+  EXPECT_FALSE(BitmapIntersects(empty1, empty2));
+
+  // Large multi-container 64-bit bitmaps (Bitset + Run + Array)
+  RoaringBitmap a, b, c;
+  for (uint64_t i = 0; i < 200000; i += 2) a.Add(i);       // 100k evens (Bitsets)
+  for (uint64_t i = 0; i < 200000; i += 3) b.Add(i);       // 66,667 mults of 3 (Bitsets)
+  c.AddRange(50000, 150000);                               // 100,001 contiguous (Runs)
+  a.Add((10ULL << 32) + 1);
+  b.Add((10ULL << 32) + 1);
+  c.Add((10ULL << 32) + 1);
+
+  EXPECT_DOUBLE_EQ(BitmapJaccard(a, empty1), 0.0);
+  EXPECT_TRUE(BitmapIsSubset(empty1, a));
+  EXPECT_FALSE(BitmapIsSubset(a, empty1));
+
+  // Self XOR / DIFF yield empty
+  RoaringBitmap* self_xor = BitmapMultiOp(BitmapOpType::kXor, {&a, &a});
+  EXPECT_TRUE(self_xor->Empty());
+  DestroyBitmap(self_xor);
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kXor, {&a, &a}), 0U);
+
+  RoaringBitmap* self_diff = BitmapMultiOp(BitmapOpType::kDiff, {&a, &a});
+  EXPECT_TRUE(self_diff->Empty());
+  DestroyBitmap(self_diff);
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kDiff, {&a, &a}), 0U);
+
+  // Single input ops
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAnd, {&a}), a.Cardinality());
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kOr, {&a}), a.Cardinality());
+  EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAndOr, {&a}), 0U);
+
+  // Verify materialized vs zero-materialization cards across all ops on large bitmaps
+  std::vector<const RoaringBitmap*> all = {&a, &b, &c};
+  for (BitmapOpType op : {BitmapOpType::kAnd, BitmapOpType::kOr, BitmapOpType::kXor,
+                          BitmapOpType::kDiff, BitmapOpType::kAndOr}) {
+    RoaringBitmap* mat = BitmapMultiOp(op, all);
+    EXPECT_EQ(mat->Cardinality(), BitmapMultiOpCard(op, all));
+    DestroyBitmap(mat);
+  }
+}
+
+TEST(BitmapOpsTest, HeapMergeManyWayOrAndXorWithCancellation) {
+  std::vector<RoaringBitmap> owned(64);
+  std::vector<const RoaringBitmap*> ptrs;
+  ptrs.reserve(64);
+  for (size_t i = 0; i < 64; i++) {
+    owned[i].AddRange(i * 1000, i * 1000 + 499);
+    owned[i].Add((static_cast<uint64_t>(i + 1) << 32) + i);
+    ptrs.push_back(&owned[i]);
+  }
+
+  // 64-way OR across low + 64-bit high shards
+  RoaringBitmap* u = BitmapMultiOp(BitmapOpType::kOr, ptrs);
+  EXPECT_EQ(u->Cardinality(), 64ULL * 501ULL);
+  DestroyBitmap(u);
+
+  // 64-way XOR with duplicated pairs -> full cancellation yields empty
+  std::vector<const RoaringBitmap*> dup_ptrs;
+  dup_ptrs.reserve(128);
+  for (const auto* p : ptrs) {
+    dup_ptrs.push_back(p);
+    dup_ptrs.push_back(p);
+  }
+  RoaringBitmap* x_empty = BitmapMultiOp(BitmapOpType::kXor, dup_ptrs);
+  EXPECT_TRUE(x_empty->Empty());
+  DestroyBitmap(x_empty);
+
+  // 65-way XOR (64 duplicated pairs + 1 extra) -> equals that single bitmap
+  dup_ptrs.push_back(&owned[7]);
+  RoaringBitmap* x_one = BitmapMultiOp(BitmapOpType::kXor, dup_ptrs);
+  EXPECT_EQ(x_one->Cardinality(), owned[7].Cardinality());
+  EXPECT_EQ(BitmapXorCard(*x_one, owned[7]), 0U);
+  DestroyBitmap(x_one);
+}

@@ -89,203 +89,7 @@ target_compile_options(search_bench PRIVATE -O3 -Wall -Wextra -Wpedantic)
 
 find_package(GTest QUIET)
 if(GTest_FOUND)
-  add_executable(index_spec_test EXCLUDE_FROM_ALL
-    tests/index_spec_test.cc
-    src/index_spec.cc
-  )
-  target_include_directories(index_spec_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(index_spec_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(index_spec_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(index_spec_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(document_store_test EXCLUDE_FROM_ALL
-    tests/document_store_test.cc
-    src/document_store.cc
-  )
-  target_include_directories(document_store_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(document_store_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(document_store_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(document_store_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(tag_index_test EXCLUDE_FROM_ALL
-    tests/tag_index_test.cc
-    src/tag_index.cc
-  )
-  target_include_directories(tag_index_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(tag_index_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(tag_index_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(tag_index_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(numeric_index_test EXCLUDE_FROM_ALL
-    tests/numeric_index_test.cc
-    src/numeric_index.cc
-  )
-  target_include_directories(numeric_index_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(numeric_index_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(numeric_index_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(numeric_index_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(hnsw_index_test EXCLUDE_FROM_ALL
-    tests/hnsw_index_test.cc
-    src/hnsw_index.cc
-    src/vector_index.cc
-    src/index_spec.cc
-  )
-  target_include_directories(hnsw_index_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(hnsw_index_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(hnsw_index_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(hnsw_index_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(vector_index_test EXCLUDE_FROM_ALL
-    tests/vector_index_test.cc
-    src/vector_index.cc
-    src/hnsw_index.cc
-    src/index_spec.cc
-  )
-  target_include_directories(vector_index_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(vector_index_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(vector_index_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(vector_index_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(text_index_test EXCLUDE_FROM_ALL
-    tests/text_index_test.cc
-    src/text_index.cc
-    src/stemmer.cc
-    src/phonetic.cc
-  )
-  target_include_directories(text_index_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(text_index_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(text_index_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(text_index_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(phonetic_test EXCLUDE_FROM_ALL
-    tests/phonetic_test.cc
-    src/phonetic.cc
-  )
-  target_include_directories(phonetic_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(phonetic_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(phonetic_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(phonetic_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(geoshape_index_test EXCLUDE_FROM_ALL
-    tests/geoshape_index_test.cc
-    src/geoshape_index.cc
-  )
-  target_include_directories(geoshape_index_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(geoshape_index_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(geoshape_index_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(geoshape_index_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(suggest_dict_test EXCLUDE_FROM_ALL
-    tests/suggest_dict_test.cc
-    src/suggest_dict.cc
-  )
-  target_include_directories(suggest_dict_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(suggest_dict_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(suggest_dict_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(suggest_dict_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(expr_engine_test EXCLUDE_FROM_ALL
-    tests/expr_engine_test.cc
-    src/expr_engine.cc
-  )
-  target_include_directories(expr_engine_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(expr_engine_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(expr_engine_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(expr_engine_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(geo_index_test EXCLUDE_FROM_ALL
-    tests/geo_index_test.cc
-    src/geo_index.cc
-  )
-  target_include_directories(geo_index_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(geo_index_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(geo_index_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(geo_index_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(query_parser_test EXCLUDE_FROM_ALL
-    tests/query_parser_test.cc
-    src/query_parser.cc
-    src/index_spec.cc
-    src/document_store.cc
-    src/tag_index.cc
-    src/text_index.cc
-    src/stemmer.cc
-    src/phonetic.cc
-    src/numeric_index.cc
-    src/vector_index.cc
-    src/hnsw_index.cc
-    src/geo_index.cc
-    src/geoshape_index.cc
-    src/suggest_dict.cc
-  )
-  target_include_directories(query_parser_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(query_parser_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(query_parser_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(query_parser_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(search_rdb_test EXCLUDE_FROM_ALL
-    tests/search_rdb_test.cc
-    src/search_rdb.cc
-    src/search_state.cc
-    src/search_executor.cc
-    src/cluster_codec.cc
+  add_library(search_test_lib STATIC EXCLUDE_FROM_ALL
     src/index_spec.cc
     src/document_store.cc
     src/tag_index.cc
@@ -300,150 +104,34 @@ if(GTest_FOUND)
     src/suggest_dict.cc
     src/stemmer.cc
     src/phonetic.cc
-  )
-  target_include_directories(search_rdb_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/include
-  )
-  target_link_libraries(search_rdb_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-    pthread
-  )
-  target_compile_definitions(search_rdb_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(search_rdb_test PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
-
-  add_executable(search_asan_test EXCLUDE_FROM_ALL
-    tests/search_asan_test.cc
-    src/index_spec.cc
-    src/document_store.cc
-    src/tag_index.cc
-    src/text_index.cc
-    src/query_parser.cc
-    src/numeric_index.cc
-    src/vector_index.cc
-    src/hnsw_index.cc
-    src/geo_index.cc
-    src/geoshape_index.cc
-    src/stemmer.cc
-    src/phonetic.cc
-    src/suggest_dict.cc
-  )
-  target_include_directories(search_asan_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(search_asan_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(search_asan_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(search_asan_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(hybrid_search_test EXCLUDE_FROM_ALL
-    tests/hybrid_search_test.cc
     src/hybrid_fusion.cc
-  )
-  target_include_directories(hybrid_search_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(hybrid_search_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(hybrid_search_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(hybrid_search_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(search_executor_test EXCLUDE_FROM_ALL
-    tests/search_executor_test.cc
     src/search_executor.cc
-    src/text_index.cc
-    src/stemmer.cc
-    src/phonetic.cc
-    src/vector_index.cc
-    src/hnsw_index.cc
-    src/index_spec.cc
-  )
-  target_include_directories(search_executor_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(search_executor_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-    pthread
-  )
-  target_compile_definitions(search_executor_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(search_executor_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(cluster_codec_test EXCLUDE_FROM_ALL
-    tests/cluster_codec_test.cc
     src/cluster_codec.cc
-  )
-  target_include_directories(cluster_codec_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(cluster_codec_test PRIVATE
-    GTest::gtest_main
-  )
-  target_compile_definitions(cluster_codec_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(cluster_codec_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(cluster_merger_test EXCLUDE_FROM_ALL
-    tests/cluster_merger_test.cc
     src/cluster_merger.cc
-    src/cluster_codec.cc
-    src/hybrid_fusion.cc
-    src/text_index.cc
-    src/stemmer.cc
-    src/phonetic.cc
-    src/query_parser.cc
-    src/index_spec.cc
-    src/document_store.cc
-    src/tag_index.cc
-    src/numeric_index.cc
-    src/vector_index.cc
-    src/hnsw_index.cc
-    src/geo_index.cc
-    src/geoshape_index.cc
-    src/suggest_dict.cc
-  )
-  target_include_directories(cluster_merger_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(cluster_merger_test PRIVATE
-    redis_module_api
-    GTest::gtest_main
-  )
-  target_compile_definitions(cluster_merger_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(cluster_merger_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(cluster_rpc_test EXCLUDE_FROM_ALL
-    tests/cluster_rpc_test.cc
-    src/cluster_rpc.cc
-    src/cluster_codec.cc
-  )
-  target_include_directories(cluster_rpc_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-  )
-  target_link_libraries(cluster_rpc_test PRIVATE
-    GTest::gtest_main
-    pthread
-  )
-  target_compile_definitions(cluster_rpc_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(cluster_rpc_test PRIVATE -Wall -Wextra -Wpedantic)
-
-  add_executable(cluster_agg_reduce_test EXCLUDE_FROM_ALL
-    tests/cluster_agg_reduce_test.cc
     src/cluster_agg_reduce.cc
-    src/cluster_codec.cc
-    src/expr_engine.cc
+    src/cluster_rpc.cc
+    src/search_state.cc
+    src/search_rdb.cc
   )
-  target_include_directories(cluster_agg_reduce_test PRIVATE
+  target_include_directories(search_test_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
-  target_link_libraries(cluster_agg_reduce_test PRIVATE
-    GTest::gtest_main
+  target_link_libraries(search_test_lib PUBLIC redis_module_api pthread)
+  target_compile_definitions(search_test_lib PUBLIC GEMINI_SEARCH_TESTING)
+  target_compile_options(search_test_lib PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
+
+  foreach(t
+    index_spec_test document_store_test tag_index_test text_index_test
+    numeric_index_test vector_index_test hnsw_index_test geo_index_test
+    phonetic_test geoshape_index_test suggest_dict_test expr_engine_test
+    query_parser_test hybrid_search_test search_executor_test
+    cluster_codec_test cluster_merger_test cluster_agg_reduce_test
+    cluster_rpc_test search_rdb_test search_asan_test
   )
-  target_compile_definitions(cluster_agg_reduce_test PRIVATE GEMINI_SEARCH_TESTING)
-  target_compile_options(cluster_agg_reduce_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
+    target_link_libraries(${t} PRIVATE search_test_lib GTest::gtest_main)
+    target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
+  endforeach()
 
   add_custom_target(search_test
     COMMAND index_spec_test --gtest_color=yes

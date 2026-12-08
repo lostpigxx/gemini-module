@@ -66,16 +66,16 @@ wait_all_jobs() {
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
   header "Stage 1: Build modules & GTest (Normal + ASan, -j$NPROC)"
   cmake -B "$BUILD_DIR" >/dev/null && \
-    cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search -j"$NPROC" || \
+    cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search redis_bitmap -j"$NPROC" || \
     { red "FAIL: module build"; exit 1; }
 
   # Run normal GTest and unified ASan GTest in parallel
-  launch_job "GTest: bloom + json + search (normal)" \
-    bash -c "cmake --build '$BUILD_DIR' --target bloom_test json_test search_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
+  launch_job "GTest: bloom + json + search + bitmap (normal)" \
+    bash -c "cmake --build '$BUILD_DIR' --target bloom_test json_test search_test bitmap_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
 
   if [ "$REDIS_MAJOR" -ge 7 ]; then
-    launch_job "GTest: bloom + json + search (ASan)" \
-      bash -c "cmake -B '${BUILD_DIR}_asan' -DENABLE_ASAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target bloom_test json_test search_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
+    launch_job "GTest: bloom + json + search + bitmap (ASan+UBSan)" \
+      bash -c "cmake -B '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target bloom_test json_test search_test bitmap_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
     launch_job "GTest: search concurrency (TSan)" \
       bash -c "cmake -B '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$(( NPROC > 2 ? NPROC / 2 : 1 )) && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
   fi
@@ -93,6 +93,7 @@ launch_job "Tcl: gemini-bloom (CMS)"     tclsh modules/gemini-bloom/tests/tcl/cm
 launch_job "Tcl: gemini-bloom (Top-K)"   tclsh modules/gemini-bloom/tests/tcl/topk_test.tcl "./$BUILD_DIR/redis_bloom.so"
 launch_job "Tcl: gemini-bloom (T-Digest)" tclsh modules/gemini-bloom/tests/tcl/tdigest_test.tcl "./$BUILD_DIR/redis_bloom.so"
 launch_job "Tcl: gemini-json"            tclsh modules/gemini-json/tests/tcl/json_test.tcl "./$BUILD_DIR/redis_json.so"
+launch_job "Tcl: gemini-bitmap"          tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl "./$BUILD_DIR/redis_bitmap.so"
 if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "Tcl: gemini-search"        tclsh modules/gemini-search/tests/tcl/search_test.tcl "./$BUILD_DIR/redis_search.so"
 fi
@@ -115,6 +116,8 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
     python3 ci/search_ha_multimodule_test.py "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
   launch_job "Cluster: gemini-json 3-node Cluster" \
     python3 ci/json_cluster_test.py "./$BUILD_DIR/redis_json.so"
+  launch_job "Cluster: gemini-bitmap 3-node Cluster" \
+    python3 ci/bitmap_cluster_test.py "./$BUILD_DIR/redis_bitmap.so"
   launch_job "Cluster: 3-node Redis 7 Cluster" \
     python3 ci/cluster_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
   launch_job "Chaos: 6-node 3-module combined chaos" \
@@ -134,6 +137,10 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
     env SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" python3 ci/json_soak_test.py "./$BUILD_DIR/redis_json.so"
   launch_job "Soak: gemini-json (${JSON_SOAK_DURATION_SEC:-30}s, RESP2)" \
     env SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/json_soak_test.py "./$BUILD_DIR/redis_json.so"
+  launch_job "Soak: gemini-bitmap (${BITMAP_SOAK_DURATION_SEC:-30}s, RESP3)" \
+    env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" python3 ci/bitmap_soak_test.py "./$BUILD_DIR/redis_bitmap.so"
+  launch_job "Soak: gemini-bitmap (${BITMAP_SOAK_DURATION_SEC:-30}s, RESP2)" \
+    env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/bitmap_soak_test.py "./$BUILD_DIR/redis_bitmap.so"
   launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP3)" \
     env SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" python3 ci/search_soak_test.py "./$BUILD_DIR/redis_search.so"
   launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP2)" \
