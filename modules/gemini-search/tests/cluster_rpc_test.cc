@@ -774,3 +774,98 @@ TEST(ClusterRpcTest, RevalidatePeersMaxConnectionsCancelBeforeSendAndDeadlineOve
   cli.Stop();
   srv.Stop();
 }
+
+#ifdef GEMINI_SEARCH_HAS_TLS
+TEST(ClusterRpcTest, TlsMtlsRoundTripAndRejectPlaintextOrUntrusted) {
+  std::string dir = "/tmp/gemini_rpc_tls_test_" + std::to_string(getpid());
+  std::string gen_cmd =
+      "mkdir -p " + dir + " && "
+      "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + dir + "/ca.key -out " + dir +
+      "/ca.crt -days 1 -subj '/CN=TestCA' >/dev/null 2>&1 && "
+      "openssl req -newkey rsa:2048 -nodes -keyout " + dir + "/node.key -out " + dir +
+      "/node.csr -subj '/CN=127.0.0.1' >/dev/null 2>&1 && "
+      "openssl x509 -req -in " + dir + "/node.csr -CA " + dir + "/ca.crt -CAkey " + dir +
+      "/ca.key -CAcreateserial -out " + dir + "/node.crt -days 1 >/dev/null 2>&1 && "
+      "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + dir + "/rogue.key -out " + dir +
+      "/rogue.crt -days 1 -subj '/CN=Rogue' >/dev/null 2>&1";
+  if (std::system(gen_cmd.c_str()) != 0) {
+    GTEST_SKIP() << "openssl CLI unavailable for TLS cert generation";
+  }
+
+  RpcTlsConfig srv_tls;
+  srv_tls.enabled = true;
+  srv_tls.cert_file = dir + "/node.crt";
+  srv_tls.key_file = dir + "/node.key";
+  srv_tls.ca_file = dir + "/ca.crt";
+  srv_tls.auth_clients = true;
+
+  ClusterRpcServer srv;
+  std::string err;
+  ASSERT_TRUE(srv.SetTlsConfig(srv_tls, &err)) << err;
+  ASSERT_TRUE(srv.IsTlsEnabled());
+  srv.SetAuthToken("mtls-hmac-token");
+  srv.SetRequestHandler([](const RpcFrame& req, const std::string&,
+                           ClusterRpcServer::ResponseSender send_resp) {
+    send_resp(RpcOpCode::kRpcPong, kRpcFlagNone, "tls:" + req.payload);
+  });
+  ASSERT_TRUE(srv.Start("127.0.0.1", 0));
+  int port = srv.BoundPort();
+
+  // 1. Valid mTLS client succeeds with 50 concurrent multiplexed requests
+  ClusterRpcClient cli;
+  ASSERT_TRUE(cli.SetTlsConfig(srv_tls, &err)) << err;
+  ASSERT_TRUE(cli.IsTlsEnabled());
+  cli.SetAuthToken("mtls-hmac-token");
+  ASSERT_TRUE(cli.Start());
+
+  constexpr int kN = 50;
+  std::atomic<int> ok_cnt{0};
+  std::mutex mu;
+  std::condition_variable cv;
+  int done = 0;
+  for (int i = 0; i < kN; i++) {
+    std::string body = "msg-" + std::to_string(i);
+    uint64_t rid = cli.SendAsync("p1", "127.0.0.1", port, RpcOpCode::kRpcPing, body, 5000,
+                                 [&, body](RpcResponse r) {
+                                   if (r.status == RpcStatus::kOk && r.payload == "tls:" + body) {
+                                     ok_cnt.fetch_add(1, std::memory_order_relaxed);
+                                   }
+                                   std::lock_guard<std::mutex> lk(mu);
+                                   done++;
+                                   if (done == kN) cv.notify_one();
+                                 });
+    ASSERT_GT(rid, 0u);
+  }
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(5), [&]() { return done == kN; }));
+  }
+  EXPECT_EQ(ok_cnt.load(), kN);
+
+  // 2. Plaintext client rejected by TLS server
+  ClusterRpcClient plain_cli;
+  plain_cli.SetAuthToken("mtls-hmac-token");
+  ASSERT_TRUE(plain_cli.Start());
+  RpcResponse r_plain = plain_cli.SendSync("p1", "127.0.0.1", port, RpcOpCode::kRpcPing, "hi", 1500);
+  EXPECT_NE(r_plain.status, RpcStatus::kOk);
+
+  // 3. Untrusted rogue client cert rejected by mTLS server
+  RpcTlsConfig rogue_tls;
+  rogue_tls.enabled = true;
+  rogue_tls.cert_file = dir + "/rogue.crt";
+  rogue_tls.key_file = dir + "/rogue.key";
+  rogue_tls.ca_file = dir + "/ca.crt";
+  ClusterRpcClient rogue_cli;
+  ASSERT_TRUE(rogue_cli.SetTlsConfig(rogue_tls, &err)) << err;
+  rogue_cli.SetAuthToken("mtls-hmac-token");
+  ASSERT_TRUE(rogue_cli.Start());
+  RpcResponse r_rogue = rogue_cli.SendSync("p1", "127.0.0.1", port, RpcOpCode::kRpcPing, "hi", 1500);
+  EXPECT_NE(r_rogue.status, RpcStatus::kOk);
+
+  rogue_cli.Stop();
+  plain_cli.Stop();
+  cli.Stop();
+  srv.Stop();
+  (void)std::system(("rm -rf " + dir).c_str());
+}
+#endif

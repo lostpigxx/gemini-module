@@ -52,13 +52,35 @@ if(GEMINI_SEARCH_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|
   endif()
 endif()
 
+option(GEMINI_SEARCH_ENABLE_TLS "Enable optional OpenSSL TLS/mTLS for Cluster RPC" ON)
+set(GEMINI_SEARCH_TLS_LIBS "")
+if(GEMINI_SEARCH_ENABLE_TLS)
+  if(APPLE AND NOT DEFINED OPENSSL_ROOT_DIR)
+    if(EXISTS "/opt/homebrew/opt/openssl@3")
+      set(OPENSSL_ROOT_DIR "/opt/homebrew/opt/openssl@3")
+    elseif(EXISTS "/usr/local/opt/openssl@3")
+      set(OPENSSL_ROOT_DIR "/usr/local/opt/openssl@3")
+    endif()
+  endif()
+  find_package(OpenSSL QUIET)
+  if(OpenSSL_FOUND)
+    message(STATUS "gemini-search: OpenSSL ${OPENSSL_VERSION} found — Cluster RPC TLS/mTLS enabled")
+    set(GEMINI_SEARCH_TLS_LIBS OpenSSL::SSL OpenSSL::Crypto)
+  else()
+    message(STATUS "gemini-search: OpenSSL not found — Cluster RPC TLS/mTLS disabled")
+  endif()
+endif()
+
 add_library(redis_search SHARED ${SEARCH_SOURCES})
 
 target_include_directories(redis_search PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(redis_search PRIVATE redis_module_api pthread)
+target_link_libraries(redis_search PRIVATE redis_module_api pthread ${GEMINI_SEARCH_TLS_LIBS})
+if(GEMINI_SEARCH_TLS_LIBS)
+  target_compile_definitions(redis_search PRIVATE GEMINI_SEARCH_HAS_TLS=1)
+endif()
 
 target_compile_options(redis_search PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions -Wno-c++20-designator
@@ -116,8 +138,11 @@ if(GTest_FOUND)
   target_include_directories(search_test_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
-  target_link_libraries(search_test_lib PUBLIC redis_module_api pthread)
+  target_link_libraries(search_test_lib PUBLIC redis_module_api pthread ${GEMINI_SEARCH_TLS_LIBS})
   target_compile_definitions(search_test_lib PUBLIC GEMINI_SEARCH_TESTING)
+  if(GEMINI_SEARCH_TLS_LIBS)
+    target_compile_definitions(search_test_lib PUBLIC GEMINI_SEARCH_HAS_TLS=1)
+  endif()
   target_compile_options(search_test_lib PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
 
   foreach(t

@@ -15,6 +15,11 @@ namespace gemini_bitmap {
 
 RedisModuleType* BitmapModuleType = nullptr;
 
+BitmapModuleConfig& GetBitmapConfig() {
+  static BitmapModuleConfig cfg;
+  return cfg;
+}
+
 BitmapModuleMetrics& GetBitmapMetrics() {
   static BitmapModuleMetrics metrics;
   return metrics;
@@ -230,7 +235,9 @@ void* RdbLoadBitmap(RedisModuleIO* rdb, int encver) {
 void AofRewriteBitmap(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   GetBitmapMetrics().aof_rewrites.fetch_add(1, std::memory_order_relaxed);
   const auto* bm = static_cast<const RoaringBitmap*>(value);
-  auto chunks = EncodeBitmapChunks(*bm, kMaxAofChunkBytes);
+  size_t chunk_bytes = GetBitmapConfig().aof_chunk_bytes.load(std::memory_order_relaxed);
+  if (chunk_bytes < 4096) chunk_bytes = kMaxAofChunkBytes;
+  auto chunks = EncodeBitmapChunks(*bm, chunk_bytes);
   for (const auto& chunk : chunks) {
     RedisModule_EmitAOF(aof, "RB.LOADCHUNK", "sb", key, chunk.data(), chunk.size());
   }

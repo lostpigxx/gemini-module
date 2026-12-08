@@ -78,6 +78,15 @@ std::array<uint8_t, kRpcAuthMacBytes> ComputeRpcAuthMac(std::string_view token, 
 uint64_t ComputeRpcAuthTag(std::string_view token, RpcOpCode opcode, uint64_t request_id,
                            std::string_view payload, uint16_t flags = kRpcFlagNone);
 
+// Optional TLS / mTLS configuration for Cluster RPC (pure C++, no redismodule.h).
+struct RpcTlsConfig {
+  bool enabled = false;
+  std::string cert_file;
+  std::string key_file;
+  std::string ca_file;
+  bool auth_clients = true;  // Require & verify client cert (mTLS) when ca_file is configured
+};
+
 // Async non-blocking TCP binary RPC server running on its own I/O thread.
 class ClusterRpcServer {
  public:
@@ -97,6 +106,8 @@ class ClusterRpcServer {
   void RevalidatePeers();
   void SetAuthToken(std::string token);
   bool HasAuthToken() const;
+  bool SetTlsConfig(const RpcTlsConfig& tls_cfg, std::string* err_out = nullptr);
+  bool IsTlsEnabled() const { return ssl_ctx_ != nullptr; }
   void SetMaxInflightRequests(size_t max_inflight);
   void SetMaxConnections(size_t max_connections);
 
@@ -133,6 +144,10 @@ class ClusterRpcServer {
     uint64_t id = 0;
     int fd = -1;
     std::string peer_ip;
+    void* ssl = nullptr;
+    bool tls_handshake_done = false;
+    bool tls_want_read = false;
+    bool tls_want_write = false;
     std::string read_buf;
     size_t read_pos = 0;
     std::deque<std::string> write_queue;
@@ -144,8 +159,10 @@ class ClusterRpcServer {
 
   void IoLoop();
   void AcceptPending();
+  bool AdvanceTlsHandshake(Connection& conn);
   bool HandleRead(Connection& conn);
   bool HandleWrite(Connection& conn);
+  void FreeConnSsl(Connection& conn);
   void FlushPendingResponses();
   void RevalidateConnections();
   void EnqueueResponse(uint64_t conn_id, std::string encoded_frame);
@@ -172,6 +189,7 @@ class ClusterRpcServer {
 
   std::unordered_map<uint64_t, Connection> conns_;
   uint64_t next_conn_id_ = 1;
+  void* ssl_ctx_ = nullptr;
 
   // Stats
   std::shared_ptr<std::atomic<uint64_t>> inflight_requests_ =
@@ -202,6 +220,8 @@ class ClusterRpcClient {
   void Stop();
   bool IsRunning() const { return running_.load(std::memory_order_acquire); }
   void SetAuthToken(std::string token);
+  bool SetTlsConfig(const RpcTlsConfig& tls_cfg, std::string* err_out = nullptr);
+  bool IsTlsEnabled() const { return ssl_ctx_ != nullptr; }
   void SetMaxInflightPerPeer(size_t max_inflight);
 
   // Asynchronous RPC call. Returns request_id (> 0) on acceptance, or 0 if rejected synchronously.
@@ -224,6 +244,7 @@ class ClusterRpcClient {
   enum class ConnState {
     kDisconnected = 0,
     kConnecting,
+    kTlsHandshake,
     kConnected,
   };
 
@@ -242,6 +263,9 @@ class ClusterRpcClient {
     int port = 0;
     int fd = -1;
     ConnState state = ConnState::kDisconnected;
+    void* ssl = nullptr;
+    bool tls_want_read = false;
+    bool tls_want_write = false;
     std::string read_buf;
     size_t read_pos = 0;
     std::deque<std::string> write_queue;
@@ -270,8 +294,10 @@ class ClusterRpcClient {
   void ProcessCommands(std::vector<CompletedCallback>& completions);
   bool StartConnect(PeerConn& peer, std::vector<CompletedCallback>& completions);
   void HandleConnectComplete(PeerConn& peer, std::vector<CompletedCallback>& completions);
+  void HandleTlsHandshake(PeerConn& peer, std::vector<CompletedCallback>& completions);
   void HandlePeerRead(PeerConn& peer, std::vector<CompletedCallback>& completions);
   void HandlePeerWrite(PeerConn& peer, std::vector<CompletedCallback>& completions);
+  void FreePeerSsl(PeerConn& peer);
   void FailPeer(PeerConn& peer, RpcStatus status, const std::string& msg,
                 std::vector<CompletedCallback>& completions);
   void SweepTimeouts(int64_t now_ms, std::vector<CompletedCallback>& completions);
@@ -303,6 +329,7 @@ class ClusterRpcClient {
   mutable std::mutex auth_mu_;
   std::string auth_token_;
   std::atomic<size_t> max_inflight_per_peer_{1024};
+  void* ssl_ctx_ = nullptr;
 
   // Stats
   std::atomic<uint64_t> active_connections_{0};

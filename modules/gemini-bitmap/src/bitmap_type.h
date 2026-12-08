@@ -35,6 +35,12 @@ struct BitmapModuleMetrics {
   std::atomic<uint64_t> aof_rewrites{0};
 };
 
+struct BitmapModuleConfig {
+  std::atomic<size_t> aof_chunk_bytes{65536};
+  std::atomic<bool> auto_optimize_on_op{false};
+};
+
+BitmapModuleConfig& GetBitmapConfig();
 BitmapModuleMetrics& GetBitmapMetrics();
 
 extern RedisModuleType* BitmapModuleType;

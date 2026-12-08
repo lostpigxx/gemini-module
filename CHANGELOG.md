@@ -2,6 +2,13 @@
 
 All notable changes to `gemini-module` are documented in this file.
 
+## [Unreleased]
+
+### Cross-Module (Operations & Production Hardening — Phase 80)
+- **Native `CONFIG GET/SET` & `CONFIG REWRITE` Persistence**: Registered standard Redis 7 / Valkey 9 module configs (`RedisModule_Register*Config` + `RedisModule_LoadConfigs`) across all 4 modules (`GeminiBloom.*`, `GeminiJSON.*`, `GeminiBitmap.*`, `GeminiSearch.*`), keeping `FT.CONFIG` and `CONFIG SET GeminiSearch.*` synchronized while preserving legacy module load-argument compatibility.
+- **Optional Cluster RPC TLS / mTLS (`gemini-search`, Phase 80)**: Added non-blocking OpenSSL TLS 1.2+/mTLS support to `ClusterRpcServer` and `ClusterRpcClient` (`GeminiSearch.cluster-tls-enabled`, `cluster-tls-cert-file`, `cluster-tls-key-file`, `cluster-tls-ca-file`, `cluster-tls-auth-clients`, plus legacy `CLUSTER_TLS_*` load args), exposed `cluster_rpc_tls` in `INFO GeminiSearch`, added GTest `ClusterRpcTest.TlsMtlsRoundTripAndRejectPlaintextOrUntrusted`, and added `ci/config_tls_test.py` (wired into `ci/run_tests.sh`) covering 4-module `CONFIG REWRITE` and 3-node Cluster mTLS.
+- **4-Module Benchmarks & Integration**: Added `gemini-bitmap` vs Redis Native Bitmap head-to-head benchmark (`ci/head_to_head_bench.py --only-bitmap` + `doc/benchmarks/bitmap_comparison.svg`), 4-module `ci/sdk_compat_test.py`, 4-module `ci/soak_full/` workload (`ci/soak_full/workload/bitmap_wl.py`), and cross-engine `Redis 7.2.11 → Valkey 9` RDB upgrade + live `PSYNC` test (`ci/cross_engine_migrate_test.py`).
+
 ## [v1.4.0] - 2026-12-08
 
 ### gemini-bitmap (`redis_bitmap.so`)

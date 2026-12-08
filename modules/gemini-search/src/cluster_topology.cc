@@ -173,9 +173,42 @@ void ClusterManager::ParseModuleArgs(RedisModuleString** argv, int argc) {
       }
     } else if (MatchArg(arg, "CLUSTER_AUTH_TOKEN") && i + 1 < argc) {
       i++;
-      auth_token_ = std::string(ArgView(argv[i]));
+      SetAuthToken(std::string(ArgView(argv[i])));
+    } else if (MatchArg(arg, "CLUSTER_TLS_ENABLED") && i + 1 < argc) {
+      i++;
+      auto val = ArgView(argv[i]);
+      tls_config_.enabled = (val == "1" || MatchArg(val, "TRUE") || MatchArg(val, "YES"));
+    } else if (MatchArg(arg, "CLUSTER_TLS_CERT_FILE") && i + 1 < argc) {
+      i++;
+      tls_config_.cert_file = std::string(ArgView(argv[i]));
+    } else if (MatchArg(arg, "CLUSTER_TLS_KEY_FILE") && i + 1 < argc) {
+      i++;
+      tls_config_.key_file = std::string(ArgView(argv[i]));
+    } else if (MatchArg(arg, "CLUSTER_TLS_CA_FILE") && i + 1 < argc) {
+      i++;
+      tls_config_.ca_file = std::string(ArgView(argv[i]));
+    } else if (MatchArg(arg, "CLUSTER_TLS_AUTH_CLIENTS") && i + 1 < argc) {
+      i++;
+      auto val = ArgView(argv[i]);
+      tls_config_.auth_clients = (val == "1" || MatchArg(val, "TRUE") || MatchArg(val, "YES"));
     }
   }
+}
+
+void ClusterManager::SetAuthToken(std::string token) {
+  {
+    std::lock_guard<std::mutex> lk(auth_cfg_mu_);
+    auth_token_ = token;
+  }
+  if (initialized_.load(std::memory_order_acquire) && cluster_mode_.load(std::memory_order_acquire)) {
+    rpc_server_.SetAuthToken(token);
+    rpc_client_.SetAuthToken(token);
+  }
+}
+
+std::string ClusterManager::GetAuthToken() const {
+  std::lock_guard<std::mutex> lk(auth_cfg_mu_);
+  return auth_token_;
 }
 
 std::string ClusterManager::DetectConfigBindIp(RedisModuleCtx* ctx) {
@@ -288,13 +321,30 @@ int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
     return allowed_peer_ips_.count(norm) > 0 || allowed_peer_ips_.count(peer_ip) > 0;
   });
 
-  if (!auth_token_.empty()) {
-    rpc_server_.SetAuthToken(auth_token_);
-    rpc_client_.SetAuthToken(auth_token_);
+  std::string tok = GetAuthToken();
+  if (!tok.empty()) {
+    rpc_server_.SetAuthToken(tok);
+    rpc_client_.SetAuthToken(tok);
     RedisModule_Log(ctx, "notice", "GeminiSearch cluster: RPC auth token enabled (with replay protection)");
-  } else {
+  } else if (!tls_config_.enabled) {
     RedisModule_Log(ctx, "warning",
-                    "GeminiSearch cluster: CLUSTER_AUTH_TOKEN is not set; configure it for production security");
+                    "GeminiSearch cluster: CLUSTER_AUTH_TOKEN is not set; configure it or enable TLS/mTLS for production security");
+  }
+
+  if (tls_config_.enabled) {
+    std::string tls_err;
+    if (!rpc_server_.SetTlsConfig(tls_config_, &tls_err)) {
+      RedisModule_Log(ctx, "warning", "GeminiSearch cluster: failed to configure RPC server TLS: %s",
+                      tls_err.c_str());
+      return REDISMODULE_ERR;
+    }
+    if (!rpc_client_.SetTlsConfig(tls_config_, &tls_err)) {
+      RedisModule_Log(ctx, "warning", "GeminiSearch cluster: failed to configure RPC client TLS: %s",
+                      tls_err.c_str());
+      return REDISMODULE_ERR;
+    }
+    RedisModule_Log(ctx, "notice", "GeminiSearch cluster: RPC TLS enabled (mTLS=%s)",
+                    tls_config_.auth_clients ? "yes" : "no");
   }
 
   bool started = rpc_server_.Start(bind_ip, target_rpc_port, /*allow_ephemeral_fallback=*/true);

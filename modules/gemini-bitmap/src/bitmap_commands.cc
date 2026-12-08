@@ -805,6 +805,9 @@ int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RedisModule_DeleteKey(dst_key);
     RedisModule_CloseKey(dst_key);
   } else {
+    if (GetBitmapConfig().auto_optimize_on_op.load(std::memory_order_relaxed)) {
+      res->Optimize();
+    }
     if (RedisModule_KeyType(dst_key) != REDISMODULE_KEYTYPE_EMPTY) {
       RedisModule_DeleteKey(dst_key);
     }

@@ -137,6 +137,11 @@ class ClusterManager {
     return partial_results_total_.load(std::memory_order_relaxed);
   }
   bool IsAuthEnabled() const { return !auth_token_.empty(); }
+  void SetAuthToken(std::string token);
+  std::string GetAuthToken() const;
+  bool IsTlsEnabled() const { return tls_config_.enabled && rpc_server_.IsTlsEnabled(); }
+  RpcTlsConfig& MutableTlsConfig() { return tls_config_; }
+  const RpcTlsConfig& GetTlsConfig() const { return tls_config_; }
 
  private:
   ClusterManager() = default;
@@ -174,7 +179,9 @@ class ClusterManager {
   // Module-arg overrides
   int explicit_rpc_port_ = 0;
   std::string explicit_bind_ip_;
+  mutable std::mutex auth_cfg_mu_;
   std::string auth_token_;
+  RpcTlsConfig tls_config_;
 
   mutable std::mutex allowed_ips_mu_;
   std::unordered_set<std::string> allowed_peer_ips_;

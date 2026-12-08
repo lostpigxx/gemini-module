@@ -13,9 +13,92 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifdef GEMINI_SEARCH_HAS_TLS
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#endif
+
 namespace gemini_search {
 
 namespace {
+
+#ifdef GEMINI_SEARCH_HAS_TLS
+std::string LastOpenSslError() {
+  unsigned long code = ERR_get_error();
+  if (code == 0) return "unknown OpenSSL error";
+  char buf[256] = {};
+  ERR_error_string_n(code, buf, sizeof(buf));
+  return std::string(buf);
+}
+
+void* CreateTlsContext(const RpcTlsConfig& cfg, bool is_server, std::string* err_out) {
+  if (!cfg.enabled) return nullptr;
+  SSL_CTX* ctx = SSL_CTX_new(is_server ? TLS_server_method() : TLS_client_method());
+  if (!ctx) {
+    if (err_out) *err_out = "SSL_CTX_new failed: " + LastOpenSslError();
+    return nullptr;
+  }
+  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
+  if (!cfg.cert_file.empty()) {
+    if (SSL_CTX_use_certificate_chain_file(ctx, cfg.cert_file.c_str()) != 1) {
+      if (err_out) *err_out = "failed to load TLS cert file '" + cfg.cert_file + "': " + LastOpenSslError();
+      SSL_CTX_free(ctx);
+      return nullptr;
+    }
+  } else if (is_server) {
+    if (err_out) *err_out = "TLS server requires cert_file";
+    SSL_CTX_free(ctx);
+    return nullptr;
+  }
+
+  if (!cfg.key_file.empty()) {
+    if (SSL_CTX_use_PrivateKey_file(ctx, cfg.key_file.c_str(), SSL_FILETYPE_PEM) != 1) {
+      if (err_out) *err_out = "failed to load TLS key file '" + cfg.key_file + "': " + LastOpenSslError();
+      SSL_CTX_free(ctx);
+      return nullptr;
+    }
+    if (SSL_CTX_check_private_key(ctx) != 1) {
+      if (err_out) *err_out = "TLS private key does not match certificate: " + LastOpenSslError();
+      SSL_CTX_free(ctx);
+      return nullptr;
+    }
+  } else if (is_server) {
+    if (err_out) *err_out = "TLS server requires key_file";
+    SSL_CTX_free(ctx);
+    return nullptr;
+  }
+
+  if (!cfg.ca_file.empty()) {
+    if (SSL_CTX_load_verify_locations(ctx, cfg.ca_file.c_str(), nullptr) != 1) {
+      if (err_out) *err_out = "failed to load TLS CA file '" + cfg.ca_file + "': " + LastOpenSslError();
+      SSL_CTX_free(ctx);
+      return nullptr;
+    }
+    if (is_server) {
+      if (cfg.auth_clients) {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+      }
+    } else {
+      SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+    }
+  } else if (is_server && cfg.auth_clients) {
+    if (err_out) *err_out = "TLS mTLS (auth_clients=true) requires ca_file";
+    SSL_CTX_free(ctx);
+    return nullptr;
+  }
+
+  return static_cast<void*>(ctx);
+}
+
+void FreeTlsContext(void*& ctx) {
+  if (ctx) {
+    SSL_CTX_free(static_cast<SSL_CTX*>(ctx));
+    ctx = nullptr;
+  }
+}
+#endif  // GEMINI_SEARCH_HAS_TLS
 
 constexpr size_t kReadChunkBytes = 65536;
 constexpr size_t kMaxPendingOutboundBytes = 64u * 1024u * 1024u;
@@ -556,7 +639,42 @@ void ClusterRpcServer::OutboundSink::Enqueue(uint64_t conn_id, std::string encod
 
 ClusterRpcServer::ClusterRpcServer() = default;
 
-ClusterRpcServer::~ClusterRpcServer() { Stop(); }
+ClusterRpcServer::~ClusterRpcServer() {
+  Stop();
+#ifdef GEMINI_SEARCH_HAS_TLS
+  FreeTlsContext(ssl_ctx_);
+#endif
+}
+
+bool ClusterRpcServer::SetTlsConfig(const RpcTlsConfig& tls_cfg, std::string* err_out) {
+  if (!tls_cfg.enabled) {
+#ifdef GEMINI_SEARCH_HAS_TLS
+    FreeTlsContext(ssl_ctx_);
+#endif
+    return true;
+  }
+#ifdef GEMINI_SEARCH_HAS_TLS
+  void* new_ctx = CreateTlsContext(tls_cfg, /*is_server=*/true, err_out);
+  if (!new_ctx) return false;
+  FreeTlsContext(ssl_ctx_);
+  ssl_ctx_ = new_ctx;
+  return true;
+#else
+  if (err_out) *err_out = "gemini-search was built without OpenSSL TLS support";
+  return false;
+#endif
+}
+
+void ClusterRpcServer::FreeConnSsl(Connection& conn) {
+#ifdef GEMINI_SEARCH_HAS_TLS
+  if (conn.ssl) {
+    SSL_free(static_cast<SSL*>(conn.ssl));
+    conn.ssl = nullptr;
+  }
+#else
+  (void)conn;
+#endif
+}
 
 void ClusterRpcServer::SetRequestHandler(RequestHandler handler) {
   std::lock_guard<std::mutex> lk(handler_mu_);
@@ -691,6 +809,7 @@ RpcServerStats ClusterRpcServer::GetStats() const {
 
 void ClusterRpcServer::CloseAllSockets() {
   for (auto& [id, conn] : conns_) {
+    FreeConnSsl(conn);
     if (conn.fd >= 0) close(conn.fd);
   }
   conns_.clear();
@@ -750,6 +869,7 @@ void ClusterRpcServer::RevalidateConnections() {
   for (auto it = conns_.begin(); it != conns_.end();) {
     if (!validator(it->second.peer_ip)) {
       peer_rejected_.fetch_add(1, std::memory_order_relaxed);
+      FreeConnSsl(it->second);
       if (it->second.fd >= 0) close(it->second.fd);
       it = conns_.erase(it);
       removed = true;
@@ -801,16 +921,90 @@ void ClusterRpcServer::AcceptPending() {
     conn.id = cid;
     conn.fd = cfd;
     conn.peer_ip = std::move(peer_ip);
-    conns_.emplace(cid, std::move(conn));
+#ifdef GEMINI_SEARCH_HAS_TLS
+    if (ssl_ctx_) {
+      SSL* ssl = SSL_new(static_cast<SSL_CTX*>(ssl_ctx_));
+      if (!ssl || SSL_set_fd(ssl, cfd) != 1) {
+        if (ssl) SSL_free(ssl);
+        close(cfd);
+        continue;
+      }
+      SSL_set_accept_state(ssl);
+      conn.ssl = ssl;
+      conn.tls_handshake_done = false;
+      conn.tls_want_read = true;
+      conn.tls_want_write = false;
+    }
+#endif
+    auto [ins_it, inserted] = conns_.emplace(cid, std::move(conn));
     total_connections_.fetch_add(1, std::memory_order_relaxed);
+    if (inserted && ins_it->second.ssl && !ins_it->second.tls_handshake_done) {
+      if (!AdvanceTlsHandshake(ins_it->second)) {
+        FreeConnSsl(ins_it->second);
+        close(ins_it->second.fd);
+        conns_.erase(ins_it);
+        continue;
+      }
+    }
     active_connections_.store(conns_.size(), std::memory_order_relaxed);
   }
+}
+
+bool ClusterRpcServer::AdvanceTlsHandshake(Connection& conn) {
+#ifdef GEMINI_SEARCH_HAS_TLS
+  if (!conn.ssl || conn.tls_handshake_done) return true;
+  SSL* ssl = static_cast<SSL*>(conn.ssl);
+  conn.tls_want_read = false;
+  conn.tls_want_write = false;
+  int rc = SSL_do_handshake(ssl);
+  if (rc == 1) {
+    conn.tls_handshake_done = true;
+    return true;
+  }
+  int err = SSL_get_error(ssl, rc);
+  if (err == SSL_ERROR_WANT_READ) {
+    conn.tls_want_read = true;
+    return true;
+  }
+  if (err == SSL_ERROR_WANT_WRITE) {
+    conn.tls_want_write = true;
+    return true;
+  }
+  auth_rejected_.fetch_add(1, std::memory_order_relaxed);
+  return false;
+#else
+  (void)conn;
+  return true;
+#endif
 }
 
 bool ClusterRpcServer::HandleRead(Connection& conn) {
   char tmp[kReadChunkBytes];
   while (true) {
-    ssize_t n = recv(conn.fd, tmp, sizeof(tmp), 0);
+    ssize_t n = 0;
+#ifdef GEMINI_SEARCH_HAS_TLS
+    if (conn.ssl) {
+      conn.tls_want_read = false;
+      conn.tls_want_write = false;
+      int rc = SSL_read(static_cast<SSL*>(conn.ssl), tmp, static_cast<int>(sizeof(tmp)));
+      if (rc <= 0) {
+        int serr = SSL_get_error(static_cast<SSL*>(conn.ssl), rc);
+        if (serr == SSL_ERROR_WANT_READ) {
+          conn.tls_want_read = true;
+          return true;
+        }
+        if (serr == SSL_ERROR_WANT_WRITE) {
+          conn.tls_want_write = true;
+          return true;
+        }
+        return false;
+      }
+      n = rc;
+    } else
+#endif
+    {
+      n = recv(conn.fd, tmp, sizeof(tmp), 0);
+    }
     if (n > 0) {
       bytes_received_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
       conn.read_buf.append(tmp, static_cast<size_t>(n));
@@ -1001,7 +1195,32 @@ bool ClusterRpcServer::HandleWrite(Connection& conn) {
     const std::string& front = conn.write_queue.front();
     const char* ptr = front.data() + conn.write_offset;
     size_t rem = front.size() - conn.write_offset;
-    ssize_t n = SendNoSigpipe(conn.fd, ptr, rem);
+    ssize_t n = 0;
+#ifdef GEMINI_SEARCH_HAS_TLS
+    if (conn.ssl) {
+      if (!conn.tls_handshake_done) return true;
+      conn.tls_want_read = false;
+      conn.tls_want_write = false;
+      int to_write = rem > static_cast<size_t>(INT32_MAX) ? INT32_MAX : static_cast<int>(rem);
+      int rc = SSL_write(static_cast<SSL*>(conn.ssl), ptr, to_write);
+      if (rc <= 0) {
+        int serr = SSL_get_error(static_cast<SSL*>(conn.ssl), rc);
+        if (serr == SSL_ERROR_WANT_READ) {
+          conn.tls_want_read = true;
+          return true;
+        }
+        if (serr == SSL_ERROR_WANT_WRITE) {
+          conn.tls_want_write = true;
+          return true;
+        }
+        return false;
+      }
+      n = rc;
+    } else
+#endif
+    {
+      n = SendNoSigpipe(conn.fd, ptr, rem);
+    }
     if (n > 0) {
       bytes_sent_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
       conn.write_offset += static_cast<size_t>(n);
@@ -1036,6 +1255,7 @@ void ClusterRpcServer::IoLoop() {
     bool reaped = false;
     for (auto it = conns_.begin(); it != conns_.end();) {
       if (it->second.closing) {
+        FreeConnSsl(it->second);
         if (it->second.fd >= 0) close(it->second.fd);
         it = conns_.erase(it);
         reaped = true;
@@ -1055,8 +1275,14 @@ void ClusterRpcServer::IoLoop() {
     pfds.push_back({wakeup_pipe_[0], POLLIN, 0});
     pfds.push_back({listen_fd_, POLLIN, 0});
     for (const auto& [id, conn] : conns_) {
-      short ev = POLLIN;
-      if (!conn.write_queue.empty()) ev |= POLLOUT;
+      short ev = 0;
+      if (conn.ssl && !conn.tls_handshake_done) {
+        if (conn.tls_want_read || !conn.tls_want_write) ev |= POLLIN;
+        if (conn.tls_want_write) ev |= POLLOUT;
+      } else {
+        ev = POLLIN;
+        if (!conn.write_queue.empty() || conn.tls_want_write) ev |= POLLOUT;
+      }
       pfds.push_back({conn.fd, ev, 0});
       conn_ids.push_back(id);
     }
@@ -1084,7 +1310,22 @@ void ClusterRpcServer::IoLoop() {
       if (it == conns_.end()) continue;
 
       bool ok = true;
-      if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+      if (it->second.ssl && !it->second.tls_handshake_done) {
+        if (rev & (POLLERR | POLLNVAL)) {
+          ok = false;
+        } else {
+          ok = AdvanceTlsHandshake(it->second);
+          if (ok && it->second.tls_handshake_done && (rev & POLLIN)) {
+            ok = HandleRead(it->second);
+          }
+          if (ok && it->second.tls_handshake_done) {
+            FlushPendingResponses();
+            if (!it->second.write_queue.empty()) {
+              ok = HandleWrite(it->second);
+            }
+          }
+        }
+      } else if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
         // Still try reading any buffered data on POLLHUP
         if (rev & POLLIN) {
           ok = HandleRead(it->second);
@@ -1113,6 +1354,7 @@ void ClusterRpcServer::IoLoop() {
       for (uint64_t cid : to_close) {
         auto it = conns_.find(cid);
         if (it != conns_.end()) {
+          FreeConnSsl(it->second);
           if (it->second.fd >= 0) close(it->second.fd);
           conns_.erase(it);
         }
@@ -1122,6 +1364,7 @@ void ClusterRpcServer::IoLoop() {
   }
 
   for (auto& [id, conn] : conns_) {
+    FreeConnSsl(conn);
     if (conn.fd >= 0) close(conn.fd);
   }
   conns_.clear();
@@ -1134,7 +1377,44 @@ void ClusterRpcServer::IoLoop() {
 
 ClusterRpcClient::ClusterRpcClient() = default;
 
-ClusterRpcClient::~ClusterRpcClient() { Stop(); }
+ClusterRpcClient::~ClusterRpcClient() {
+  Stop();
+#ifdef GEMINI_SEARCH_HAS_TLS
+  FreeTlsContext(ssl_ctx_);
+#endif
+}
+
+bool ClusterRpcClient::SetTlsConfig(const RpcTlsConfig& tls_cfg, std::string* err_out) {
+  if (!tls_cfg.enabled) {
+#ifdef GEMINI_SEARCH_HAS_TLS
+    FreeTlsContext(ssl_ctx_);
+#endif
+    return true;
+  }
+#ifdef GEMINI_SEARCH_HAS_TLS
+  void* new_ctx = CreateTlsContext(tls_cfg, /*is_server=*/false, err_out);
+  if (!new_ctx) return false;
+  FreeTlsContext(ssl_ctx_);
+  ssl_ctx_ = new_ctx;
+  return true;
+#else
+  if (err_out) *err_out = "gemini-search was built without OpenSSL TLS support";
+  return false;
+#endif
+}
+
+void ClusterRpcClient::FreePeerSsl(PeerConn& peer) {
+#ifdef GEMINI_SEARCH_HAS_TLS
+  if (peer.ssl) {
+    SSL_free(static_cast<SSL*>(peer.ssl));
+    peer.ssl = nullptr;
+  }
+#else
+  (void)peer;
+#endif
+  peer.tls_want_read = false;
+  peer.tls_want_write = false;
+}
 
 bool ClusterRpcClient::Start() {
   if (running_.load(std::memory_order_acquire)) return true;
@@ -1374,6 +1654,7 @@ void ClusterRpcClient::DispatchCompletions(std::vector<CompletedCallback>& compl
 
 void ClusterRpcClient::FailPeer(PeerConn& peer, RpcStatus status, const std::string& msg,
                                 std::vector<CompletedCallback>& completions) {
+  FreePeerSsl(peer);
   if (peer.fd >= 0) {
     close(peer.fd);
     peer.fd = -1;
@@ -1441,6 +1722,21 @@ bool ClusterRpcClient::StartConnect(PeerConn& peer, std::vector<CompletedCallbac
 
   if (rc == 0) {
     peer.fd = fd;
+#ifdef GEMINI_SEARCH_HAS_TLS
+    if (ssl_ctx_) {
+      SSL* ssl = SSL_new(static_cast<SSL_CTX*>(ssl_ctx_));
+      if (!ssl || SSL_set_fd(ssl, peer.fd) != 1) {
+        if (ssl) SSL_free(ssl);
+        FailPeer(peer, RpcStatus::kConnectFailed, "SSL_new/SSL_set_fd failed", completions);
+        return false;
+      }
+      SSL_set_connect_state(ssl);
+      peer.ssl = ssl;
+      peer.state = ConnState::kTlsHandshake;
+      HandleTlsHandshake(peer, completions);
+      return peer.fd >= 0;
+    }
+#endif
     peer.state = ConnState::kConnected;
     UpdateActiveConnStat();
     return true;
@@ -1465,8 +1761,59 @@ void ClusterRpcClient::HandleConnectComplete(PeerConn& peer,
     FailPeer(peer, RpcStatus::kConnectFailed, msg, completions);
     return;
   }
+#ifdef GEMINI_SEARCH_HAS_TLS
+  if (ssl_ctx_) {
+    SSL* ssl = SSL_new(static_cast<SSL_CTX*>(ssl_ctx_));
+    if (!ssl || SSL_set_fd(ssl, peer.fd) != 1) {
+      if (ssl) SSL_free(ssl);
+      FailPeer(peer, RpcStatus::kConnectFailed, "SSL_new/SSL_set_fd failed", completions);
+      return;
+    }
+    SSL_set_connect_state(ssl);
+    peer.ssl = ssl;
+    peer.state = ConnState::kTlsHandshake;
+    HandleTlsHandshake(peer, completions);
+    return;
+  }
+#endif
   peer.state = ConnState::kConnected;
   UpdateActiveConnStat();
+}
+
+void ClusterRpcClient::HandleTlsHandshake(PeerConn& peer,
+                                          std::vector<CompletedCallback>& completions) {
+#ifdef GEMINI_SEARCH_HAS_TLS
+  if (!peer.ssl) {
+    peer.state = ConnState::kConnected;
+    UpdateActiveConnStat();
+    return;
+  }
+  SSL* ssl = static_cast<SSL*>(peer.ssl);
+  peer.tls_want_read = false;
+  peer.tls_want_write = false;
+  int rc = SSL_do_handshake(ssl);
+  if (rc == 1) {
+    peer.state = ConnState::kConnected;
+    UpdateActiveConnStat();
+    if (!peer.write_queue.empty()) {
+      HandlePeerWrite(peer, completions);
+    }
+    return;
+  }
+  int serr = SSL_get_error(ssl, rc);
+  if (serr == SSL_ERROR_WANT_READ) {
+    peer.tls_want_read = true;
+    return;
+  }
+  if (serr == SSL_ERROR_WANT_WRITE) {
+    peer.tls_want_write = true;
+    return;
+  }
+  FailPeer(peer, RpcStatus::kConnectFailed, "TLS handshake failed: " + LastOpenSslError(), completions);
+#else
+  (void)peer;
+  (void)completions;
+#endif
 }
 
 void ClusterRpcClient::HandlePeerWrite(PeerConn& peer,
@@ -1475,7 +1822,33 @@ void ClusterRpcClient::HandlePeerWrite(PeerConn& peer,
     const std::string& front = peer.write_queue.front();
     const char* ptr = front.data() + peer.write_offset;
     size_t rem = front.size() - peer.write_offset;
-    ssize_t n = SendNoSigpipe(peer.fd, ptr, rem);
+    ssize_t n = 0;
+#ifdef GEMINI_SEARCH_HAS_TLS
+    if (peer.ssl) {
+      if (peer.state != ConnState::kConnected) return;
+      peer.tls_want_read = false;
+      peer.tls_want_write = false;
+      int to_write = rem > static_cast<size_t>(INT32_MAX) ? INT32_MAX : static_cast<int>(rem);
+      int rc = SSL_write(static_cast<SSL*>(peer.ssl), ptr, to_write);
+      if (rc <= 0) {
+        int serr = SSL_get_error(static_cast<SSL*>(peer.ssl), rc);
+        if (serr == SSL_ERROR_WANT_READ) {
+          peer.tls_want_read = true;
+          return;
+        }
+        if (serr == SSL_ERROR_WANT_WRITE) {
+          peer.tls_want_write = true;
+          return;
+        }
+        FailPeer(peer, RpcStatus::kDisconnected, "SSL_write() failed: " + LastOpenSslError(), completions);
+        return;
+      }
+      n = rc;
+    } else
+#endif
+    {
+      n = SendNoSigpipe(peer.fd, ptr, rem);
+    }
     if (n > 0) {
       peer.write_offset += static_cast<size_t>(n);
       if (peer.write_offset >= front.size()) {
@@ -1499,7 +1872,33 @@ void ClusterRpcClient::HandlePeerRead(PeerConn& peer,
                                       std::vector<CompletedCallback>& completions) {
   char tmp[kReadChunkBytes];
   while (true) {
-    ssize_t n = recv(peer.fd, tmp, sizeof(tmp), 0);
+    ssize_t n = 0;
+#ifdef GEMINI_SEARCH_HAS_TLS
+    if (peer.ssl) {
+      peer.tls_want_read = false;
+      peer.tls_want_write = false;
+      int rc = SSL_read(static_cast<SSL*>(peer.ssl), tmp, static_cast<int>(sizeof(tmp)));
+      if (rc <= 0) {
+        int serr = SSL_get_error(static_cast<SSL*>(peer.ssl), rc);
+        if (serr == SSL_ERROR_WANT_READ) {
+          peer.tls_want_read = true;
+          return;
+        }
+        if (serr == SSL_ERROR_WANT_WRITE) {
+          peer.tls_want_write = true;
+          return;
+        }
+        FailPeer(peer, RpcStatus::kDisconnected,
+                 rc == 0 ? "TLS peer closed connection" : ("SSL_read() failed: " + LastOpenSslError()),
+                 completions);
+        return;
+      }
+      n = rc;
+    } else
+#endif
+    {
+      n = recv(peer.fd, tmp, sizeof(tmp), 0);
+    }
     if (n > 0) {
       peer.read_buf.append(tmp, static_cast<size_t>(n));
       while (true) {
@@ -1794,9 +2193,12 @@ void ClusterRpcClient::IoLoop() {
       short ev = 0;
       if (peer.state == ConnState::kConnecting) {
         ev = POLLOUT;
+      } else if (peer.state == ConnState::kTlsHandshake) {
+        if (peer.tls_want_read || !peer.tls_want_write) ev |= POLLIN;
+        if (peer.tls_want_write) ev |= POLLOUT;
       } else {
         ev = POLLIN;
-        if (!peer.write_queue.empty()) ev |= POLLOUT;
+        if (!peer.write_queue.empty() || peer.tls_want_write) ev |= POLLOUT;
       }
       pfds.push_back({peer.fd, ev, 0});
       peer_keys.push_back(nid);
@@ -1826,6 +2228,14 @@ void ClusterRpcClient::IoLoop() {
             if (peer.state == ConnState::kConnected && !peer.write_queue.empty()) {
               HandlePeerWrite(peer, completions);
             }
+          }
+          continue;
+        }
+        if (peer.state == ConnState::kTlsHandshake) {
+          if (rev & (POLLERR | POLLNVAL)) {
+            FailPeer(peer, RpcStatus::kConnectFailed, "TLS socket poll error", completions);
+          } else {
+            HandleTlsHandshake(peer, completions);
           }
           continue;
         }

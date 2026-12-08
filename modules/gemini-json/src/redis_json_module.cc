@@ -19,8 +19,23 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     return REDISMODULE_ERR;
   }
 
-  // Parse module arguments: MODULE LOAD redis_json.so [COMPAT]
+  // Register native Redis 7 / Valkey 9 module config (supports CONFIG GET & CONFIG REWRITE).
   JsonCompatMode = false;
+  if (RedisModule_RegisterBoolConfig && RedisModule_LoadConfigs) {
+    RedisModule_RegisterBoolConfig(
+        ctx, "compat-mode", 0, REDISMODULE_CONFIG_IMMUTABLE,
+        [](const char*, void*) -> int { return JsonCompatMode ? 1 : 0; },
+        [](const char*, int val, void*, RedisModuleString**) -> int {
+          JsonCompatMode = (val != 0);
+          return REDISMODULE_OK;
+        },
+        nullptr, nullptr);
+    if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
+      return REDISMODULE_ERR;
+    }
+  }
+
+  // Parse legacy module arguments: MODULE LOAD redis_json.so [COMPAT]
   for (int i = 0; i < argc; i++) {
     size_t len;
     const char* arg = RedisModule_StringPtrLen(argv[i], &len);
