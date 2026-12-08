@@ -730,8 +730,15 @@ TEST(ClusterRpcTest, RevalidatePeersMaxConnectionsCancelBeforeSendAndDeadlineOve
   srv.SetPeerValidator([&](const std::string& ip) {
     return allow_loopback.load(std::memory_order_acquire) && ip == "127.0.0.1";
   });
-  srv.SetRequestHandler([](const RpcFrame& req, const std::string& /*ip*/,
-                           ClusterRpcServer::ResponseSender send_resp) {
+  auto hold_mu = std::make_shared<std::mutex>();
+  ClusterRpcServer::ResponseSender held_cancel_sender;
+  srv.SetRequestHandler([hold_mu, &held_cancel_sender](const RpcFrame& req, const std::string& /*ip*/,
+                                                       ClusterRpcServer::ResponseSender send_resp) {
+    if (req.payload == "cancel_me") {
+      std::lock_guard<std::mutex> lk(*hold_mu);
+      held_cancel_sender = std::move(send_resp);
+      return;
+    }
     send_resp(RpcOpCode::kRpcPong, kRpcFlagNone, "ok:" + req.payload);
   });
   ASSERT_TRUE(srv.Start("127.0.0.1", 0));
@@ -752,12 +759,20 @@ TEST(ClusterRpcTest, RevalidatePeersMaxConnectionsCancelBeforeSendAndDeadlineOve
   EXPECT_EQ(srv.GetStats().active_connections, 0u);
   allow_loopback.store(true, std::memory_order_release);
 
-  // 3. Immediate SendAsync + CancelRequest before I/O loop sends it
+  // 3. Immediate SendAsync + CancelRequest (cancelled pre-send or in-flight: callback must not fire)
   std::atomic<bool> cancel_cb_fired{false};
   uint64_t cid = cli.SendAsync("p1", "127.0.0.1", port, RpcOpCode::kRpcPing, "cancel_me", 5000,
                                [&](RpcResponse) { cancel_cb_fired.store(true); });
   cli.CancelRequest(cid);
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  {
+    std::lock_guard<std::mutex> lk(*hold_mu);
+    if (held_cancel_sender) {
+      held_cancel_sender(RpcOpCode::kRpcPong, kRpcFlagNone, "ok:cancel_me");
+      held_cancel_sender = nullptr;
+    }
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
   EXPECT_FALSE(cancel_cb_fired.load());
 
   // 4. Max connections enforcement
