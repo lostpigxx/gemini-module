@@ -206,6 +206,11 @@ void ClusterManager::SetAuthToken(std::string token) {
   }
 }
 
+bool ClusterManager::IsAuthEnabled() const {
+  std::lock_guard<std::mutex> lk(auth_cfg_mu_);
+  return !auth_token_.empty();
+}
+
 std::string ClusterManager::GetAuthToken() const {
   std::lock_guard<std::mutex> lk(auth_cfg_mu_);
   return auth_token_;

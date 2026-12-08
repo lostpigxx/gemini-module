@@ -136,7 +136,7 @@ class ClusterManager {
   uint64_t PartialResultsTotal() const {
     return partial_results_total_.load(std::memory_order_relaxed);
   }
-  bool IsAuthEnabled() const { return !auth_token_.empty(); }
+  bool IsAuthEnabled() const;
   void SetAuthToken(std::string token);
   std::string GetAuthToken() const;
   bool IsTlsEnabled() const { return tls_config_.enabled && rpc_server_.IsTlsEnabled(); }

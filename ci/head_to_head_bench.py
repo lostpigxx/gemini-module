@@ -611,11 +611,12 @@ def run_worker(args: argparse.Namespace) -> None:
         rb_card = measure_ops(lambda i: r.execute_command("RB.CARD", "rb:dense:a"), n_card, warmup=100)
 
         # 4. Intersection Count (BITOP AND + BITCOUNT vs zero-materialization SIMD RB.OPCARD AND)
+        nat_pipe = r.pipeline(transaction=False)
+
         def nat_and_count(_i: int) -> None:
-            p = r.pipeline(transaction=False)
-            p.execute_command("BITOP", "AND", "nat:dense:tmp", "nat:dense:a", "nat:dense:b")
-            p.execute_command("BITCOUNT", "nat:dense:tmp")
-            p.execute()
+            nat_pipe.execute_command("BITOP", "AND", "nat:dense:tmp", "nat:dense:a", "nat:dense:b")
+            nat_pipe.execute_command("BITCOUNT", "nat:dense:tmp")
+            nat_pipe.execute()
 
         nat_opcard = measure_ops(nat_and_count, n_op, warmup=50)
         rb_opcard = measure_ops(
@@ -659,7 +660,7 @@ def run_worker(args: argparse.Namespace) -> None:
         mem_range_native_kb = round(int(r.execute_command("MEMORY", "USAGE", "nat:range10m")) / 1024.0, 2)
         mem_range_roaring_kb = round(int(r.execute_command("MEMORY", "USAGE", "rb:range10m")) / 1024.0, 2)
 
-        #    (d) 64-bit Snowflake IDs (10k IDs up to 2^63 + 10^12) — Native SETBIT unsupported (>2^32)
+        #    (d) 64-bit Snowflake IDs (10k IDs up to 2^62 + 10^12) — Native SETBIT unsupported (>2^32)
         sf_ids = [str((1 << 62) + i * 100_000_000) for i in range(10_000)]
         pipe = r.pipeline(transaction=False)
         for off in range(0, len(sf_ids), 2000):

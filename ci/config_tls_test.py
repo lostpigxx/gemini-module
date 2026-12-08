@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -28,10 +29,13 @@ def find_free_port() -> int:
 
 
 def find_cluster_ports(n: int) -> list[int]:
-    """Find n ports where both p and p+10000 (cluster bus) and p+20000 (RPC) are free."""
+    """Find n ports where p, p+10000 (cluster bus), and p+20000 (RPC) are free."""
     ports: list[int] = []
-    p = 20000 + (os.getpid() % 10000)
-    while len(ports) < n and p < 44000:
+    # Randomize starting base so parallel CI cluster jobs do not collide on adjacent PIDs.
+    p = random.Random(os.getpid() ^ int(time.time() * 1000)).randint(20000, 38000)
+    for _ in range(15000):
+        if len(ports) >= n:
+            break
         ok = True
         for cand in (p, p + 10000, p + 20000):
             try:
@@ -42,7 +46,7 @@ def find_cluster_ports(n: int) -> list[int]:
                 break
         if ok:
             ports.append(p)
-        p += 1
+        p = 20000 + ((p - 20000 + 7) % 24000)
     if len(ports) < n:
         raise RuntimeError("Unable to allocate free cluster ports")
     return ports

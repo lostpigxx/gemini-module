@@ -1,6 +1,7 @@
 #include "cluster_rpc.h"
 
 #include <arpa/inet.h>
+#include <csignal>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -777,7 +778,12 @@ TEST(ClusterRpcTest, RevalidatePeersMaxConnectionsCancelBeforeSendAndDeadlineOve
 
 #ifdef GEMINI_SEARCH_HAS_TLS
 TEST(ClusterRpcTest, TlsMtlsRoundTripAndRejectPlaintextOrUntrusted) {
+  std::signal(SIGPIPE, SIG_IGN);
   std::string dir = "/tmp/gemini_rpc_tls_test_" + std::to_string(getpid());
+  struct DirCleanup {
+    std::string path;
+    ~DirCleanup() { (void)std::system(("rm -rf " + path).c_str()); }
+  } cleanup{dir};
   std::string gen_cmd =
       "mkdir -p " + dir + " && "
       "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + dir + "/ca.key -out " + dir +
@@ -866,6 +872,5 @@ TEST(ClusterRpcTest, TlsMtlsRoundTripAndRejectPlaintextOrUntrusted) {
   plain_cli.Stop();
   cli.Stop();
   srv.Stop();
-  (void)std::system(("rm -rf " + dir).c_str());
 }
 #endif

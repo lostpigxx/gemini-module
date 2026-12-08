@@ -12,10 +12,11 @@ from typing import Dict, List, Optional
 from .config import ALL_CHAOS_PHASES, SoakConfig
 
 DEFAULT_WORKLOAD_WEIGHTS: Dict[str, float] = {
-    "json": 0.28,
-    "search": 0.34,
-    "bloom": 0.26,
-    "noise": 0.12,
+    "json": 0.24,
+    "search": 0.30,
+    "bloom": 0.22,
+    "bitmap": 0.14,
+    "noise": 0.10,
 }
 
 
@@ -38,7 +39,7 @@ class ProfileSpec:
 PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
     "default": ProfileSpec(
         name="default",
-        description="Full-stack mixed soak (master+replica, all 3 modules, P2..P8 chaos).",
+        description="Full-stack mixed soak (master+replica, all 4 modules, P2..P8 chaos).",
         topology_kind="master_replica",
         default_phases=list(ALL_CHAOS_PHASES),
         workload_weights=dict(DEFAULT_WORKLOAD_WEIGHTS),
@@ -58,10 +59,11 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "P4_persist",
         ],
         workload_weights={
-            "json": 0.30,
-            "search": 0.35,
-            "bloom": 0.25,
-            "noise": 0.10,
+            "json": 0.26,
+            "search": 0.32,
+            "bloom": 0.20,
+            "bitmap": 0.14,
+            "noise": 0.08,
         },
         extra_redis_conf=[
             "aof-load-truncated yes",
@@ -85,10 +87,11 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "P_cluster_expire_evict",
         ],
         workload_weights={
-            "json": 0.25,
-            "search": 0.45,
-            "bloom": 0.20,
-            "noise": 0.10,
+            "json": 0.22,
+            "search": 0.40,
+            "bloom": 0.18,
+            "bitmap": 0.12,
+            "noise": 0.08,
         },
         extra_redis_conf=[
             "aof-load-truncated yes",
@@ -112,9 +115,10 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "P_extreme_zipf_lfu",
         ],
         workload_weights={
-            "json": 0.25,
-            "search": 0.45,
-            "bloom": 0.22,
+            "json": 0.22,
+            "search": 0.42,
+            "bloom": 0.18,
+            "bitmap": 0.10,
             "noise": 0.08,
         },
         extra_redis_conf=[
@@ -133,7 +137,7 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "BlockClient / SearchExecutor queries (AD12), lazyfree bio-thread free races "
             "(UNLINK/EXPIRE/FLUSHDB ASYNC + BGSAVE), FT.DROPINDEX DD / FT.ALTER racing "
             "against live async queries & cursors, and activedefrag / MEMORY PURGE "
-            "concurrency across all 3 modules."
+            "concurrency across all 4 modules."
         ),
         topology_kind="master_replica",
         default_phases=[
@@ -143,9 +147,10 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "P_asan_defrag_race",
         ],
         workload_weights={
-            "json": 0.25,
-            "search": 0.45,
-            "bloom": 0.22,
+            "json": 0.22,
+            "search": 0.40,
+            "bloom": 0.18,
+            "bitmap": 0.12,
             "noise": 0.08,
         },
         extra_redis_conf=[
@@ -174,10 +179,11 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "P_tx_module_ops",
         ],
         workload_weights={
-            "json": 0.30,
-            "search": 0.35,
-            "bloom": 0.25,
-            "noise": 0.10,
+            "json": 0.26,
+            "search": 0.32,
+            "bloom": 0.20,
+            "bitmap": 0.14,
+            "noise": 0.08,
         },
         extra_redis_conf=["aof-load-truncated yes"],
     ),
@@ -198,10 +204,11 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "P_qsearch_hybrid_churn",
         ],
         workload_weights={
-            "json": 0.20,
-            "search": 0.55,
-            "bloom": 0.15,
-            "noise": 0.10,
+            "json": 0.18,
+            "search": 0.50,
+            "bloom": 0.14,
+            "bitmap": 0.10,
+            "noise": 0.08,
         },
         extra_redis_conf=["aof-load-truncated yes"],
     ),
@@ -209,9 +216,9 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
         name="rdb-fuzz-upgrade",
         description=(
             "RDB malformed/truncated fuzz soak & cross-version upgrade (PS9): "
-            "mutated/truncated RESTORE fuzzing across all 6 module data types, "
+            "mutated/truncated RESTORE fuzzing across all module data types, "
             "truncated live dump.rdb cold-start fuzzing (verifying zero SIGSEGV/ASan), "
-            "and cross-version (--prev-build-dir) RDB reload integrity across all 3 modules."
+            "and cross-version (--prev-build-dir) RDB reload integrity across all 4 modules."
         ),
         topology_kind="master_replica",
         default_phases=[
@@ -220,10 +227,11 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "P_rdb_upgrade_ps9",
         ],
         workload_weights={
-            "json": 0.30,
-            "search": 0.35,
-            "bloom": 0.25,
-            "noise": 0.10,
+            "json": 0.26,
+            "search": 0.32,
+            "bloom": 0.20,
+            "bitmap": 0.14,
+            "noise": 0.08,
         },
         extra_redis_conf=["aof-load-truncated yes"],
     ),

@@ -5,6 +5,7 @@ extern "C" {
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "bloom_commands.h"
 #include "bloom_filter.h"
@@ -22,6 +23,22 @@ extern "C" {
 
 namespace {
 
+struct CachedRmString {
+  std::string text;
+  RedisModuleString* handle = nullptr;
+
+  RedisModuleString* Get(const std::string& current) {
+    if (!handle || text != current) {
+      if (handle) RedisModule_FreeString(nullptr, handle);
+      text = current;
+      handle = RedisModule_CreateString(nullptr, text.data(), text.size());
+    }
+    return handle;
+  }
+};
+
+CachedRmString g_cached_bf_err_rate;
+
 int RegisterBloomModuleConfigs(RedisModuleCtx* ctx) {
   if (!RedisModule_RegisterNumericConfig || !RedisModule_RegisterStringConfig ||
       !RedisModule_LoadConfigs) {
@@ -31,7 +48,7 @@ int RegisterBloomModuleConfigs(RedisModuleCtx* ctx) {
   auto get_err_rate = [](const char*, void*) -> RedisModuleString* {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.10g", g_bloomConfig.defaultErrorRate);
-    return RedisModule_CreateString(nullptr, buf, std::strlen(buf));
+    return g_cached_bf_err_rate.Get(std::string(buf));
   };
   auto set_err_rate = [](const char*, RedisModuleString* val, void*,
                          RedisModuleString** err) -> int {
@@ -42,75 +59,94 @@ int RegisterBloomModuleConfigs(RedisModuleCtx* ctx) {
       return REDISMODULE_ERR;
     }
     g_bloomConfig.defaultErrorRate = v;
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.10g", v);
+    (void)g_cached_bf_err_rate.Get(std::string(buf));
     return REDISMODULE_OK;
   };
-  RedisModule_RegisterStringConfig(ctx, "bf-error-rate", "0.01", REDISMODULE_CONFIG_DEFAULT,
-                                   get_err_rate, set_err_rate, nullptr, nullptr);
+  if (RedisModule_RegisterStringConfig(ctx, "bf-error-rate", "0.01", REDISMODULE_CONFIG_DEFAULT,
+                                       get_err_rate, set_err_rate, nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-  RedisModule_RegisterNumericConfig(
-      ctx, "bf-initial-size", 100, REDISMODULE_CONFIG_DEFAULT, 1,
-      static_cast<long long>(kMaxCapacity),
-      [](const char*, void*) -> long long { return static_cast<long long>(g_bloomConfig.defaultCapacity); },
-      [](const char*, long long val, void*, RedisModuleString**) -> int {
-        g_bloomConfig.defaultCapacity = static_cast<uint64_t>(val);
-        return REDISMODULE_OK;
-      },
-      nullptr, nullptr);
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "bf-initial-size", 100, REDISMODULE_CONFIG_DEFAULT, 1,
+          static_cast<long long>(kMaxCapacity),
+          [](const char*, void*) -> long long { return static_cast<long long>(g_bloomConfig.defaultCapacity); },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            g_bloomConfig.defaultCapacity = static_cast<uint64_t>(val);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-  RedisModule_RegisterNumericConfig(
-      ctx, "bf-expansion", 2, REDISMODULE_CONFIG_DEFAULT, 1,
-      static_cast<long long>(kMaxExpansion),
-      [](const char*, void*) -> long long { return static_cast<long long>(g_bloomConfig.defaultExpansion); },
-      [](const char*, long long val, void*, RedisModuleString**) -> int {
-        g_bloomConfig.defaultExpansion = static_cast<unsigned>(val);
-        return REDISMODULE_OK;
-      },
-      nullptr, nullptr);
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "bf-expansion", 2, REDISMODULE_CONFIG_DEFAULT, 1,
+          static_cast<long long>(kMaxExpansion),
+          [](const char*, void*) -> long long { return static_cast<long long>(g_bloomConfig.defaultExpansion); },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            g_bloomConfig.defaultExpansion = static_cast<unsigned>(val);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-  RedisModule_RegisterNumericConfig(
-      ctx, "cf-bucket-size", 2, REDISMODULE_CONFIG_DEFAULT, 1, 255,
-      [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultBucketSize); },
-      [](const char*, long long val, void*, RedisModuleString**) -> int {
-        g_cfConfig.defaultBucketSize = static_cast<uint32_t>(val);
-        return REDISMODULE_OK;
-      },
-      nullptr, nullptr);
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "cf-bucket-size", 2, REDISMODULE_CONFIG_DEFAULT, 1, 255,
+          [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultBucketSize); },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            g_cfConfig.defaultBucketSize = static_cast<uint32_t>(val);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-  RedisModule_RegisterNumericConfig(
-      ctx, "cf-initial-size", 1024, REDISMODULE_CONFIG_DEFAULT, 1, 1LL << 30,
-      [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultCapacity); },
-      [](const char*, long long val, void*, RedisModuleString**) -> int {
-        g_cfConfig.defaultCapacity = static_cast<uint64_t>(val);
-        return REDISMODULE_OK;
-      },
-      nullptr, nullptr);
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "cf-initial-size", 1024, REDISMODULE_CONFIG_DEFAULT, 1, 1LL << 30,
+          [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultCapacity); },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            g_cfConfig.defaultCapacity = static_cast<uint64_t>(val);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-  RedisModule_RegisterNumericConfig(
-      ctx, "cf-max-iterations", 20, REDISMODULE_CONFIG_DEFAULT, 1, 65535,
-      [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultMaxIterations); },
-      [](const char*, long long val, void*, RedisModuleString**) -> int {
-        g_cfConfig.defaultMaxIterations = static_cast<uint32_t>(val);
-        return REDISMODULE_OK;
-      },
-      nullptr, nullptr);
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "cf-max-iterations", 20, REDISMODULE_CONFIG_DEFAULT, 1, 65535,
+          [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultMaxIterations); },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            g_cfConfig.defaultMaxIterations = static_cast<uint32_t>(val);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-  RedisModule_RegisterNumericConfig(
-      ctx, "cf-expansion", 1, REDISMODULE_CONFIG_DEFAULT, 0, 32768,
-      [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultExpansion); },
-      [](const char*, long long val, void*, RedisModuleString**) -> int {
-        g_cfConfig.defaultExpansion = static_cast<uint32_t>(val);
-        return REDISMODULE_OK;
-      },
-      nullptr, nullptr);
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "cf-expansion", 1, REDISMODULE_CONFIG_DEFAULT, 0, 32768,
+          [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultExpansion); },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            g_cfConfig.defaultExpansion = static_cast<uint32_t>(val);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-  RedisModule_RegisterNumericConfig(
-      ctx, "cf-max-expansions", 32, REDISMODULE_CONFIG_DEFAULT, 1, 65535,
-      [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultMaxExpansions); },
-      [](const char*, long long val, void*, RedisModuleString**) -> int {
-        g_cfConfig.defaultMaxExpansions = static_cast<uint32_t>(val);
-        return REDISMODULE_OK;
-      },
-      nullptr, nullptr);
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "cf-max-expansions", 32, REDISMODULE_CONFIG_DEFAULT, 1, 65535,
+          [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultMaxExpansions); },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            g_cfConfig.defaultMaxExpansions = static_cast<uint32_t>(val);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
   return RedisModule_LoadConfigs(ctx);
 }

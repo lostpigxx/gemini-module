@@ -107,7 +107,7 @@ class ClusterRpcServer {
   void SetAuthToken(std::string token);
   bool HasAuthToken() const;
   bool SetTlsConfig(const RpcTlsConfig& tls_cfg, std::string* err_out = nullptr);
-  bool IsTlsEnabled() const { return ssl_ctx_ != nullptr; }
+  bool IsTlsEnabled() const { return tls_enabled_.load(std::memory_order_acquire); }
   void SetMaxInflightRequests(size_t max_inflight);
   void SetMaxConnections(size_t max_connections);
 
@@ -146,8 +146,11 @@ class ClusterRpcServer {
     std::string peer_ip;
     void* ssl = nullptr;
     bool tls_handshake_done = false;
-    bool tls_want_read = false;
-    bool tls_want_write = false;
+    bool tls_hs_want_read = false;
+    bool tls_hs_want_write = false;
+    bool tls_read_want_write = false;
+    bool tls_write_want_read = false;
+    bool tls_write_want_write = false;
     std::string read_buf;
     size_t read_pos = 0;
     std::deque<std::string> write_queue;
@@ -190,6 +193,7 @@ class ClusterRpcServer {
   std::unordered_map<uint64_t, Connection> conns_;
   uint64_t next_conn_id_ = 1;
   void* ssl_ctx_ = nullptr;
+  std::atomic<bool> tls_enabled_{false};
 
   // Stats
   std::shared_ptr<std::atomic<uint64_t>> inflight_requests_ =
@@ -221,7 +225,7 @@ class ClusterRpcClient {
   bool IsRunning() const { return running_.load(std::memory_order_acquire); }
   void SetAuthToken(std::string token);
   bool SetTlsConfig(const RpcTlsConfig& tls_cfg, std::string* err_out = nullptr);
-  bool IsTlsEnabled() const { return ssl_ctx_ != nullptr; }
+  bool IsTlsEnabled() const { return tls_enabled_.load(std::memory_order_acquire); }
   void SetMaxInflightPerPeer(size_t max_inflight);
 
   // Asynchronous RPC call. Returns request_id (> 0) on acceptance, or 0 if rejected synchronously.
@@ -264,8 +268,11 @@ class ClusterRpcClient {
     int fd = -1;
     ConnState state = ConnState::kDisconnected;
     void* ssl = nullptr;
-    bool tls_want_read = false;
-    bool tls_want_write = false;
+    bool tls_hs_want_read = false;
+    bool tls_hs_want_write = false;
+    bool tls_read_want_write = false;
+    bool tls_write_want_read = false;
+    bool tls_write_want_write = false;
     std::string read_buf;
     size_t read_pos = 0;
     std::deque<std::string> write_queue;
@@ -330,6 +337,7 @@ class ClusterRpcClient {
   std::string auth_token_;
   std::atomic<size_t> max_inflight_per_peer_{1024};
   void* ssl_ctx_ = nullptr;
+  std::atomic<bool> tls_enabled_{false};
 
   // Stats
   std::atomic<uint64_t> active_connections_{0};

@@ -84,7 +84,8 @@ def step_bitmap(
         if rng.random() < 0.35:
             vals.append(HIGH64_BASE + rng.randint(0, 50_000))
         r.execute_command("RB.ADD", key, *vals)
-        shadow.put(key, "bitmap", "gold" if (idx % 5 == 0) else "evc", 1)
+        if (idx % 5) != 1:
+            shadow.put(key, "bitmap", "gold" if (idx % 5 == 0) else "evc", 1)
         journal.record(f"w{worker_id}", "RB.ADD", key, str(len(vals)))
         return "bitmap.add"
 
@@ -94,7 +95,8 @@ def step_bitmap(
         end = start + rng.randint(10, 2000)
         cmd = rng.choice(("RB.SETRANGE", "RB.CLEARRANGE", "RB.FLIPRANGE"))
         r.execute_command(cmd, key, start, end)
-        shadow.put(key, "bitmap", "gold" if (idx % 5 == 0) else "evc", 1)
+        if (idx % 5) != 1:
+            shadow.put(key, "bitmap", "gold" if (idx % 5 == 0) else "evc", 1)
         journal.record(f"w{worker_id}", cmd, key, f"{start}:{end}")
         return "bitmap.range_write"
 

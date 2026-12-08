@@ -24,9 +24,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install OpenSSL dev headers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev
+
       - name: Build Release modules
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          extra_flags=""
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            extra_flags="-DOPENSSL_USE_STATIC_LIBS=ON"
+          fi
+          cmake -B build -DCMAKE_BUILD_TYPE=Release ${extra_flags}
           cmake --build build --target redis_bloom redis_json redis_search redis_bitmap -j
 
       - name: Package tarball
