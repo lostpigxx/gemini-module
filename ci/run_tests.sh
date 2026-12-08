@@ -2,6 +2,7 @@
 set -uo pipefail
 
 BUILD_DIR="${BUILD_DIR:-build}"
+CI_MODE="${CI_MODE:-all}"  # all | gtest | integration | soak | integration-and-soak
 NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
 FAIL=0
 START_TS=$(date +%s)
@@ -12,10 +13,36 @@ green()  { printf '\033[32m%s\033[0m\n' "$*"; }
 red()    { printf '\033[31m%s\033[0m\n' "$*"; }
 header() { printf '\n\033[1;36m========== %s ==========\033[0m\n' "$*"; }
 
-SERVER_VER=$(redis-server --version)
-REDIS_MAJOR=$(printf '%s' "$SERVER_VER" | sed -n 's/.*v=\([0-9]*\).*/\1/p')
-REDIS_MAJOR=${REDIS_MAJOR:-0}
-header "Server: $SERVER_VER (major=$REDIS_MAJOR)"
+HAS_NINJA=0
+if command -v ninja >/dev/null 2>&1; then HAS_NINJA=1; fi
+HAS_CCACHE=0
+if command -v ccache >/dev/null 2>&1; then HAS_CCACHE=1; fi
+
+cmake_configure() {
+  local dir="$1"
+  shift
+  local args=(-B "$dir")
+  if [ "$HAS_NINJA" -eq 1 ]; then
+    # Only pass -G Ninja if the build directory is fresh or already uses Ninja.
+    if [ ! -f "$dir/CMakeCache.txt" ] || grep -q '^CMAKE_GENERATOR:INTERNAL=Ninja$' "$dir/CMakeCache.txt" 2>/dev/null; then
+      args+=(-G Ninja)
+    fi
+  fi
+  if [ "$HAS_CCACHE" -eq 1 ]; then
+    args+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+  fi
+  cmake "${args[@]}" "$@"
+}
+
+if command -v redis-server >/dev/null 2>&1; then
+  SERVER_VER=$(redis-server --version)
+  REDIS_MAJOR=$(printf '%s' "$SERVER_VER" | sed -n 's/.*v=\([0-9]*\).*/\1/p')
+  REDIS_MAJOR=${REDIS_MAJOR:-0}
+else
+  SERVER_VER="(no redis-server; gtest-only)"
+  REDIS_MAJOR=7
+fi
+header "Server: $SERVER_VER (major=$REDIS_MAJOR, mode=$CI_MODE, ninja=$HAS_NINJA, ccache=$HAS_CCACHE)"
 
 # Parallel job runner helpers
 PIDS=()
@@ -62,31 +89,56 @@ wait_all_jobs() {
   JOB_LOGS=()
 }
 
-# ── Stage 1: Build .so modules & run Normal + ASan GTest ─────
+RUN_GTEST=0
+RUN_INTEGRATION=0
+RUN_SOAK=0
+case "$CI_MODE" in
+  all)                  RUN_GTEST=1; RUN_INTEGRATION=1; RUN_SOAK=1 ;;
+  gtest)                RUN_GTEST=1 ;;
+  integration)          RUN_INTEGRATION=1 ;;
+  soak)                 RUN_SOAK=1 ;;
+  integration-and-soak) RUN_INTEGRATION=1; RUN_SOAK=1 ;;
+  *) red "FAIL: unknown CI_MODE='$CI_MODE' (expected all|gtest|integration|soak|integration-and-soak)"; exit 1 ;;
+esac
+
+# ── Stage 1: Build .so modules & run Normal + ASan + TSan GTest ─────
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-  header "Stage 1: Build modules & GTest (Normal + ASan, -j$NPROC)"
-  cmake -B "$BUILD_DIR" >/dev/null && \
-    cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search redis_bitmap -j"$NPROC" || \
-    { red "FAIL: module build"; exit 1; }
+  if [ "$RUN_INTEGRATION" -eq 1 ] || [ "$RUN_SOAK" -eq 1 ]; then
+    header "Stage 1: Build modules (-j$NPROC)"
+    cmake_configure "$BUILD_DIR" >/dev/null && \
+      cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search redis_bitmap -j"$NPROC" || \
+      { red "FAIL: module build"; exit 1; }
+  elif [ "$RUN_GTEST" -eq 1 ]; then
+    header "Stage 1: Configure & run GTest (Normal + ASan + TSan)"
+    cmake_configure "$BUILD_DIR" >/dev/null || { red "FAIL: cmake configure"; exit 1; }
+  fi
 
-  # Run normal GTest and unified ASan GTest in parallel
-  launch_job "GTest: bloom + json + search + bitmap (normal)" \
-    bash -c "cmake --build '$BUILD_DIR' --target bloom_test json_test search_test bitmap_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
+  if [ "$RUN_GTEST" -eq 1 ]; then
+    # Run normal GTest, ASan+UBSan GTest, and TSan GTest in parallel
+    GTEST_JOBS=$(( NPROC > 2 ? NPROC / 2 : 1 ))
+    launch_job "GTest: bloom + json + search + bitmap (normal)" \
+      bash -c "cmake --build '$BUILD_DIR' --target bloom_test json_test search_test bitmap_test -j$GTEST_JOBS"
 
-  if [ "$REDIS_MAJOR" -ge 7 ]; then
-    launch_job "GTest: bloom + json + search + bitmap (ASan+UBSan)" \
-      bash -c "cmake -B '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target bloom_test json_test search_test bitmap_test -j$(( NPROC > 2 ? NPROC / 2 : 1 ))"
-    launch_job "GTest: search concurrency (TSan)" \
-      bash -c "cmake -B '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$(( NPROC > 2 ? NPROC / 2 : 1 )) && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
+    if [ "$REDIS_MAJOR" -ge 7 ]; then
+      export HAS_NINJA HAS_CCACHE
+      export -f cmake_configure
+      launch_job "GTest: bloom + json + search + bitmap (ASan+UBSan)" \
+        bash -c "cmake_configure '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target bloom_test json_test search_test bitmap_test -j$GTEST_JOBS"
+      launch_job "GTest: search concurrency (TSan)" \
+        bash -c "cmake_configure '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$GTEST_JOBS && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
+    fi
   fi
 else
   header "Stage 1: SKIP_BUILD=1 (using prebuilt modules in $BUILD_DIR)"
 fi
 
-# ── Stage 2: Launch all Tcl, Compat, Migrate, SDK, Cluster & Soak in parallel ─
-header "Stage 2: Parallel Integration, Compat, Migrate, SDK, Cluster & Soak"
+# ── Stage 2: Launch Integration, Compat, Migrate, SDK, Cluster & Soak in parallel ─
+if [ "$RUN_INTEGRATION" -eq 1 ] || [ "$RUN_SOAK" -eq 1 ]; then
+  header "Stage 2: Parallel Integration, Compat, Migrate, SDK, Cluster & Soak"
+fi
 
-# Tcl suites (all 7 have isolated /tmp files and dynamic ports)
+if [ "$RUN_INTEGRATION" -eq 1 ]; then
+# Tcl suites (all 8 have isolated /tmp files and dynamic ports)
 launch_job "Tcl: gemini-bloom (BF)"      tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl "./$BUILD_DIR/redis_bloom.so"
 launch_job "Tcl: gemini-bloom (CF)"      tclsh modules/gemini-bloom/tests/tcl/cf_test.tcl "./$BUILD_DIR/redis_bloom.so"
 launch_job "Tcl: gemini-bloom (CMS)"     tclsh modules/gemini-bloom/tests/tcl/cms_test.tcl "./$BUILD_DIR/redis_bloom.so"
@@ -125,8 +177,10 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "Regression: Phase 0/1 P0+P1 suite" \
     python3 ci/search_p0_regression_test.py "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bloom.so"
 fi
+fi
 
-# Soak tests (all 6 in parallel!)
+if [ "$RUN_SOAK" -eq 1 ]; then
+# Soak tests (all 9 in parallel!)
 launch_job "Soak: gemini-bloom (${SOAK_DURATION_SEC:-300}s, RESP3)" \
   env SOAK_DURATION_SEC="${SOAK_DURATION_SEC:-300}" python3 ci/bloom_soak_test.py "./$BUILD_DIR/redis_bloom.so"
 launch_job "Soak: gemini-bloom (${SOAK_DURATION_SEC:-300}s, RESP2)" \
@@ -147,6 +201,7 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
     env SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" RESP_PROTOCOL=2 python3 ci/search_soak_test.py "./$BUILD_DIR/redis_search.so"
   launch_job "Soak: gemini-search Cluster (${CLUSTER_SOAK_DURATION_SEC:-30}s)" \
     env SOAK_DURATION_SEC="${CLUSTER_SOAK_DURATION_SEC:-30}" python3 ci/search_cluster_soak_test.py "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
+fi
 fi
 
 wait_all_jobs

@@ -10,21 +10,87 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 500M
+  CCACHE_COMPRESS: "1"
+
 jobs:
-  linux-redis7:
-    name: Linux (Ubuntu 22.04, Redis 7.2.11)
+  # ── Linux Ubuntu 22.04: C++ GTest (Normal + ASan/UBSan + TSan) ──────
+  linux-redis7-gtest:
+    name: Linux (Ubuntu 22.04, GTest Normal + ASan + TSan)
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build & test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake g++ libgtest-dev python3 python3-pip tcl
-          python3 -m pip install --no-cache-dir redis
+          sudo apt-get install -y build-essential cmake ninja-build ccache g++ libgtest-dev
           cd /usr/src/gtest && sudo cmake . && sudo make -j$(nproc)
           sudo cp lib/*.a /usr/lib/ 2>/dev/null || sudo cp *.a /usr/lib/ 2>/dev/null || true
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-ubuntu22-gtest-${{ github.sha }}
+          restore-keys: |
+            ccache-ubuntu22-gtest-
+
+      - name: Run Normal + ASan/UBSan + TSan GTest
+        env:
+          CI_MODE: gtest
+        run: |
+          ccache --zero-stats
+          bash ci/run_tests.sh
+          ccache --show-stats
+
+  # ── Linux Ubuntu 22.04: Bitmap AVX2 SIMD GTest ──────────────────────
+  linux-bitmap-avx2:
+    name: Linux (Ubuntu 22.04, Bitmap AVX2 SIMD GTest)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build ccache g++ libgtest-dev
+          cd /usr/src/gtest && sudo cmake . && sudo make -j$(nproc)
+          sudo cp lib/*.a /usr/lib/ 2>/dev/null || sudo cp *.a /usr/lib/ 2>/dev/null || true
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-ubuntu22-avx2-${{ github.sha }}
+          restore-keys: |
+            ccache-ubuntu22-avx2-
+
+      - name: Build & run bitmap AVX2 SIMD GTests
+        run: |
+          ccache --zero-stats
+          cmake -B build_avx2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_FLAGS="-mavx2"
+          cmake --build build_avx2 --target bitmap_test -j$(nproc)
+          ccache --show-stats
+
+  # ── Linux Ubuntu 22.04 (Redis 7.2.11): Integration, Compat, Cluster & Chaos ──
+  linux-redis7-integration:
+    name: Linux (Redis 7.2.11, Integration / Cluster / Chaos)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build ccache g++ python3 python3-pip tcl
+          python3 -m pip install --no-cache-dir redis
 
       - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
         id: cache-deps
@@ -51,61 +117,196 @@ jobs:
           echo "/opt/gemini-ci-deps/bin" >> "$GITHUB_PATH"
           sudo ln -sf /opt/gemini-ci-deps/lib/redisbloom.so /opt/redisbloom.so
 
-      - name: Run full CI suite
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-ubuntu22-modules-${{ github.sha }}
+          restore-keys: |
+            ccache-ubuntu22-modules-
+
+      - name: Run Integration, Compat, Migrate, Cluster & Chaos suite
         env:
+          CI_MODE: integration
+        run: |
+          ccache --zero-stats
+          bash ci/run_tests.sh
+          ccache --show-stats
+
+  # ── Linux Ubuntu 22.04 (Redis 7.2.11): Parallel Soak Suite ──────────
+  linux-redis7-soak:
+    name: Linux (Redis 7.2.11, Soak Suite)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build ccache g++ python3 python3-pip
+          python3 -m pip install --no-cache-dir redis
+
+      - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: /opt/gemini-ci-deps
+          key: redis7-deps-${{ runner.os }}-${{ hashFiles('deps/redis-7.2.11.tar.gz', 'deps/redisbloom-2.6.25.tar.gz') }}
+
+      - name: Build vendored Redis 7.2.11 & RedisBloom 2.6.25
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p /opt/gemini-ci-deps/bin /opt/gemini-ci-deps/lib
+          tmpdir=$(mktemp -d)
+          tar xzf deps/redis-7.2.11.tar.gz -C "$tmpdir"
+          make -C "$tmpdir/redis-7.2.11" -j$(nproc)
+          sudo make -C "$tmpdir/redis-7.2.11" PREFIX=/opt/gemini-ci-deps install
+          tar xzf deps/redisbloom-2.6.25.tar.gz -C "$tmpdir"
+          make -C "$tmpdir/redisbloom-2.6.25" -j$(nproc)
+          sudo cp "$tmpdir/redisbloom-2.6.25"/bin/*/redisbloom.so /opt/gemini-ci-deps/lib/redisbloom.so
+          rm -rf "$tmpdir"
+
+      - name: Link cached binaries
+        run: |
+          echo "/opt/gemini-ci-deps/bin" >> "$GITHUB_PATH"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-ubuntu22-modules-${{ github.sha }}
+          restore-keys: |
+            ccache-ubuntu22-modules-
+
+      - name: Run Parallel Soak suite
+        env:
+          CI_MODE: soak
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
           BITMAP_SOAK_DURATION_SEC: "20"
           SEARCH_SOAK_DURATION_SEC: "30"
           CLUSTER_SOAK_DURATION_SEC: "30"
-        run: bash ci/run_tests.sh
-
-      - name: Build & run bitmap AVX2 SIMD GTests
         run: |
-          cmake -B build_avx2 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-mavx2"
-          cmake --build build_avx2 --target bitmap_test -j$(nproc)
+          ccache --zero-stats
+          bash ci/run_tests.sh
+          ccache --show-stats
 
-  linux-valkey9:
-    name: Linux (Valkey 9.0.5)
+  # ── Linux Valkey 9.0.5 (GCC 14): C++ GTest (Normal + ASan + TSan) ───
+  linux-valkey9-gtest:
+    name: Linux (Valkey 9.0.5 / GCC 14, GTest Normal + ASan + TSan)
     runs-on: ubuntu-22.04
     container:
       image: valkey/valkey:9.0.5
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build & test dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake g++ libgtest-dev python3 python3-redis tcl
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build ccache g++ libgtest-dev
           if [ -d /usr/src/gtest ] && [ ! -f /usr/lib/libgtest.a ] && [ ! -f /usr/lib/aarch64-linux-gnu/libgtest.a ] && [ ! -f /usr/lib/x86_64-linux-gnu/libgtest.a ]; then
             cd /usr/src/gtest && cmake . && make -j$(nproc)
             cp lib/*.a /usr/lib/ 2>/dev/null || cp *.a /usr/lib/ 2>/dev/null || true
           fi
 
-      - name: Run full CI suite on Valkey 9
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-valkey9-gtest-${{ github.sha }}
+          restore-keys: |
+            ccache-valkey9-gtest-
+
+      - name: Run Normal + ASan/UBSan + TSan GTest on GCC 14
         env:
+          CI_MODE: gtest
+        run: |
+          ccache --zero-stats
+          bash ci/run_tests.sh
+          ccache --show-stats
+
+  # ── Linux Valkey 9.0.5: Integration, Cluster, Chaos & Soak ──────────
+  linux-valkey9-runtime:
+    name: Linux (Valkey 9.0.5, Integration / Cluster / Chaos / Soak)
+    runs-on: ubuntu-22.04
+    container:
+      image: valkey/valkey:9.0.5
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build ccache g++ python3 python3-redis tcl
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-valkey9-modules-${{ github.sha }}
+          restore-keys: |
+            ccache-valkey9-modules-
+
+      - name: Run Integration, Cluster, Chaos & Soak on Valkey 9
+        env:
+          CI_MODE: integration-and-soak
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
           BITMAP_SOAK_DURATION_SEC: "20"
           SEARCH_SOAK_DURATION_SEC: "30"
           CLUSTER_SOAK_DURATION_SEC: "30"
-        run: bash ci/run_tests.sh
+        run: |
+          ccache --zero-stats
+          bash ci/run_tests.sh
+          ccache --show-stats
 
-  macos-arm64:
-    name: macOS (arm64, GTest Normal + ASan)
+  # ── macOS arm64: Release Modules + Normal GTest ─────────────────────
+  macos-arm64-normal:
+    name: macOS (arm64, Release + Normal GTest)
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install GTest
-        run: brew install googletest
+      - name: Install GTest, Ninja & ccache
+        run: brew install googletest ninja ccache
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-macos15-normal-${{ github.sha }}
+          restore-keys: |
+            ccache-macos15-normal-
 
       - name: Build Release modules & run Normal GTest
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          ccache --zero-stats
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target redis_bloom redis_json redis_search redis_bitmap bloom_test json_test search_test bitmap_test -j$(sysctl -n hw.ncpu)
+          ccache --show-stats
+
+  # ── macOS arm64: ASan/UBSan GTest ───────────────────────────────────
+  macos-arm64-asan:
+    name: macOS (arm64, ASan + UBSan GTest)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTest, Ninja & ccache
+        run: brew install googletest ninja ccache
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-macos15-asan-${{ github.sha }}
+          restore-keys: |
+            ccache-macos15-asan-
 
       - name: Build & run ASan/UBSan GTest
         env:
@@ -113,5 +314,7 @@ jobs:
           # libc++ container-overflow false positives inside GTestIsInitialized().
           ASAN_OPTIONS: detect_container_overflow=0
         run: |
-          cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON
+          ccache --zero-stats
+          cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build_asan --target bloom_test json_test search_test bitmap_test -j$(sysctl -n hw.ncpu)
+          ccache --show-stats
