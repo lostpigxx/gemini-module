@@ -17,6 +17,7 @@ from ..shadow.model import OpJournal, ShadowModel, make_vec_bytes
 from ..topology import BaseTopology, MasterReplicaTopology
 from .bitmap_wl import step_bitmap, step_bitmap_read
 from .bloom_wl import step_bloom
+from .graph_wl import step_graph, step_graph_read
 from .json_wl import step_json
 from .noise_wl import step_noise
 from .search_wl import CATS, WORDS, step_cluster_search_read, step_search_read, step_search_write
@@ -46,6 +47,10 @@ BENIGN_ERROR_SUBSTRINGS = (
     "Timestamp is older than retention",
     "Timestamp must be equal to or higher than",
     "compaction rule already exists",
+    "edge not found",
+    "node not found",
+    "already expired",
+    "invalid temporal window",
 )
 
 TRANSIENT_CHAOS_SUBSTRINGS = (
@@ -273,13 +278,14 @@ class WorkerPool:
                     fam = self._step_pipeline_burst(conn, rng, wid)
                 else:
                     w = self.cfg.workload_weights
-                    w_json = float(w.get("json", 0.20))
-                    w_search = float(w.get("search", 0.26))
-                    w_bloom = float(w.get("bloom", 0.18))
-                    w_bitmap = float(w.get("bitmap", 0.12))
-                    w_ts = float(w.get("timeseries", 0.16))
-                    w_noise = float(w.get("noise", 0.08))
-                    total_w = max(1e-9, w_json + w_search + w_bloom + w_bitmap + w_ts + w_noise)
+                    w_json = float(w.get("json", 0.18))
+                    w_search = float(w.get("search", 0.24))
+                    w_bloom = float(w.get("bloom", 0.16))
+                    w_bitmap = float(w.get("bitmap", 0.10))
+                    w_ts = float(w.get("timeseries", 0.14))
+                    w_graph = float(w.get("graph", 0.12))
+                    w_noise = float(w.get("noise", 0.06))
+                    total_w = max(1e-9, w_json + w_search + w_bloom + w_bitmap + w_ts + w_graph + w_noise)
                     r = rng.random() * total_w
                     if r < w_json:
                         fam = step_json(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
@@ -291,6 +297,8 @@ class WorkerPool:
                         fam = step_bitmap(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
                     elif r < w_json + w_search + w_bloom + w_bitmap + w_ts:
                         fam = step_timeseries(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
+                    elif r < w_json + w_search + w_bloom + w_bitmap + w_ts + w_graph:
+                        fam = step_graph(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
                     else:
                         fam = step_noise(conn, self.cfg, self.shadow, rng, wid, self.cfg.workers)
                 self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
@@ -350,10 +358,12 @@ class WorkerPool:
 
                 t0 = time.monotonic()
                 rc_pick = rng.random()
-                if rc_pick < 0.20:
+                if rc_pick < 0.18:
                     fam = "replica." + step_bitmap_read(conn, self.cfg, rng)
-                elif rc_pick < 0.40:
+                elif rc_pick < 0.36:
                     fam = "replica." + step_timeseries_read(conn, self.cfg, rng)
+                elif rc_pick < 0.54:
+                    fam = "replica." + step_graph_read(conn, self.cfg, rng)
                 else:
                     fam = "replica." + step_search_read(conn, self.cfg, rng)
                 self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
@@ -424,13 +434,14 @@ class WorkerPool:
 
                 t0 = time.monotonic()
                 w = self.cfg.workload_weights
-                w_json = float(w.get("json", 0.20))
-                w_search = float(w.get("search", 0.34))
-                w_bloom = float(w.get("bloom", 0.16))
+                w_json = float(w.get("json", 0.18))
+                w_search = float(w.get("search", 0.30))
+                w_bloom = float(w.get("bloom", 0.14))
                 w_bitmap = float(w.get("bitmap", 0.10))
-                w_ts = float(w.get("timeseries", 0.14))
+                w_ts = float(w.get("timeseries", 0.12))
+                w_graph = float(w.get("graph", 0.10))
                 w_noise = float(w.get("noise", 0.06))
-                total_w = max(1e-9, w_json + w_search + w_bloom + w_bitmap + w_ts + w_noise)
+                total_w = max(1e-9, w_json + w_search + w_bloom + w_bitmap + w_ts + w_graph + w_noise)
                 r = rng.random() * total_w
                 if r < w_json:
                     fam = step_json(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
@@ -448,6 +459,8 @@ class WorkerPool:
                     fam = step_timeseries(
                         rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers, read_conn=read_c
                     )
+                elif r < w_json + w_search + w_bloom + w_bitmap + w_ts + w_graph:
+                    fam = step_graph(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
                 else:
                     fam = step_noise(rc, self.cfg, self.shadow, rng, wid, self.cfg.workers)
                 self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)

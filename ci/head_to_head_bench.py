@@ -687,6 +687,131 @@ def run_worker(args: argparse.Namespace) -> None:
         print("BENCH_JSON:" + json.dumps(bm_result))
         return
 
+    # ---- 4c. TimeSeries: gemini-timeseries vs RedisTimeSeries (TS.*) ----
+    if suite == "timeseries":
+        r = redis.Redis(host="127.0.0.1", port=6379, decode_responses=False)
+        for _ in range(100):
+            try:
+                if r.ping():
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        r.flushall()
+        n_add = 5000 if quick else 20000
+        n_get = 5000 if quick else 20000
+        n_100k = 20000 if quick else 100000
+        n_range = 200 if quick else 1000
+        n_agg = 200 if quick else 1000
+        n_series = 50
+        n_madd_calls = 200 if quick else 1000
+        n_mrange = 100 if quick else 300
+
+        base_ts = 1_700_000_000_000
+
+        # 1. Single-sample TS.ADD (compressed)
+        r.execute_command("TS.CREATE", "ts:write", "ENCODING", "COMPRESSED", "DUPLICATE_POLICY", "LAST")
+        ts_add_vals = [round(20.0 + 5.0 * math.sin(i * 0.01) + (i % 7) * 0.05, 3) for i in range(n_add + 200)]
+        ts_add = measure_ops(
+            lambda i: r.execute_command("TS.ADD", "ts:write", base_ts + i * 1000, ts_add_vals[i]),
+            n_add,
+            warmup=100,
+        )
+
+        # 2. TS.GET latest point read
+        ts_get = measure_ops(lambda i: r.execute_command("TS.GET", "ts:write"), n_get, warmup=100)
+
+        # 3. 100k-sample compressed series: MEMORY USAGE + bytes/sample + TS.RANGE + TS.RANGE AGGREGATION
+        r.execute_command("TS.CREATE", "ts:100k", "ENCODING", "COMPRESSED", "DUPLICATE_POLICY", "LAST")
+        pipe = r.pipeline(transaction=False)
+        batch_sz = 200
+        for off in range(0, n_100k, batch_sz):
+            madd_args: list[Any] = []
+            end = min(off + batch_sz, n_100k)
+            for j in range(off, end):
+                val = round(22.5 + 3.0 * math.sin(j * 0.005) + (j % 5) * 0.02, 3)
+                madd_args.extend(["ts:100k", base_ts + j * 1000, val])
+            pipe.execute_command("TS.MADD", *madd_args)
+            if (off // batch_sz) % 25 == 24:
+                pipe.execute()
+        pipe.execute()
+
+        mem_100k_bytes = int(r.execute_command("MEMORY", "USAGE", "ts:100k"))
+        mem_100k_kb = round(mem_100k_bytes / 1024.0, 2)
+        bytes_per_sample = round(mem_100k_bytes / float(n_100k), 2)
+
+        # TS.RANGE 1,000-sample window
+        win_ms = 999 * 1000
+        max_win_start = max(1, n_100k - 1000)
+        ts_range_1k = measure_ops(
+            lambda i: r.execute_command(
+                "TS.RANGE", "ts:100k",
+                base_ts + ((i * 97) % max_win_start) * 1000,
+                base_ts + ((i * 97) % max_win_start) * 1000 + win_ms,
+            ),
+            n_range,
+            warmup=30,
+        )
+
+        # TS.RANGE AGGREGATION avg over full 100k samples -> 100 buckets (1000 samples/bucket = 1,000,000ms)
+        bucket_ms = (n_100k // 100) * 1000
+        ts_agg_100k = measure_ops(
+            lambda i: r.execute_command("TS.RANGE", "ts:100k", "-", "+", "AGGREGATION", "avg", bucket_ms),
+            n_agg,
+            warmup=30,
+        )
+
+        # 4. 50 labeled series: TS.MADD (50 samples/call) + TS.MRANGE AGGREGATION + total memory
+        base_m_mem = get_mem_mb(r)
+        for s in range(n_series):
+            r.execute_command(
+                "TS.CREATE", f"ts:m:{s}", "ENCODING", "COMPRESSED", "DUPLICATE_POLICY", "LAST",
+                "LABELS", "env", "prod", "host", f"h{s}", "region", f"r{s % 5}",
+            )
+        madd_payloads = []
+        for i in range(n_madd_calls + 50):
+            ts_val = base_ts + i * 1000
+            args_i: list[Any] = []
+            for s in range(n_series):
+                args_i.extend([f"ts:m:{s}", ts_val, round(50.0 + (s % 10) + 2.0 * math.sin(i * 0.05), 3)])
+            madd_payloads.append(args_i)
+
+        ts_madd = measure_ops(
+            lambda i: r.execute_command("TS.MADD", *madd_payloads[i]),
+            n_madd_calls,
+            warmup=20,
+        )
+        ts_madd["samples_per_sec"] = round(ts_madd["qps"] * n_series, 1)
+
+        after_m_mem = get_mem_mb(r)
+        m50_mem_delta_mb = round(after_m_mem["used_mb"] - base_m_mem["used_mb"], 3)
+
+        m_bucket_ms = max(10000, (n_madd_calls // 10) * 1000)
+        ts_mrange = measure_ops(
+            lambda i: r.execute_command(
+                "TS.MRANGE", "-", "+", "AGGREGATION", "avg", m_bucket_ms, "FILTER", "env=prod",
+            ),
+            n_mrange,
+            warmup=20,
+        )
+
+        ts_result = {
+            "target": args.target,
+            "n_100k": n_100k,
+            "n_series": n_series,
+            "ts_add": ts_add,
+            "ts_get": ts_get,
+            "ts_madd_50": ts_madd,
+            "ts_range_1k": ts_range_1k,
+            "ts_agg_100k": ts_agg_100k,
+            "ts_mrange_50": ts_mrange,
+            "memory_100k_kb": mem_100k_kb,
+            "bytes_per_sample": bytes_per_sample,
+            "memory_50series_mb": m50_mem_delta_mb,
+        }
+        print("BENCH_JSON:" + json.dumps(ts_result))
+        return
+
     # ---- 5. 3-Node Cluster Scaling (1-node vs 3-node, 6 concurrent workers) ----
     if suite == "cluster":
         ports = [int(p) for p in args.ports.split(",")]
@@ -920,8 +1045,9 @@ def orchestrate(args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_json = out_dir / "head_to_head_results.json"
 
+    partial = args.only_gemini or args.only_bitmap or args.only_timeseries
     existing: dict[str, Any] = {}
-    if (args.only_gemini or args.only_bitmap) and out_json.exists():
+    if partial and out_json.exists():
         existing = json.loads(out_json.read_text())
 
     report: dict[str, Any] = {
@@ -932,12 +1058,44 @@ def orchestrate(args: argparse.Namespace) -> None:
             "container_kernel": linux_uname,
             "quick_mode": args.quick,
         },
-        "standalone": dict(existing.get("standalone", {})) if (args.only_gemini or args.only_bitmap) else {},
-        "cluster": dict(existing.get("cluster", {})) if (args.only_gemini or args.only_bitmap) else {},
-        "bitmap": dict(existing.get("bitmap", {})) if (args.only_gemini or args.only_bitmap) else {},
+        "standalone": dict(existing.get("standalone", {})) if partial else {},
+        "cluster": dict(existing.get("cluster", {})) if partial else {},
+        "bitmap": dict(existing.get("bitmap", {})) if partial else {},
+        "timeseries": dict(existing.get("timeseries", {})) if partial else {},
     }
 
     quick_flag = ["--quick"] if args.quick else []
+
+    if args.only_timeseries:
+        ts_rs_img = redis_stack_img or "redis/redis-stack-server:7.2.0-v18"
+        print("=== [TimeSeries 1/2] gemini-timeseries (Redis 7.2.11 + jemalloc) ===")
+        report["timeseries"]["gemini"] = run_in_container_pair(
+            repo_root, gemini_img, gemini_img,
+            [
+                f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                f"--loadmodule {so_dir}/gemini_timeseries.so"
+            ],
+            ["--suite", "timeseries", "--target", "gemini"] + quick_flag,
+            mount_repo=True,
+        )
+        if docker_image_exists(ts_rs_img):
+            print(f"=== [TimeSeries 2/2] RedisTimeSeries ({ts_rs_img}) ===")
+            report["timeseries"]["redis_stack"] = run_in_container_pair(
+                repo_root, gemini_img, ts_rs_img,
+                [
+                    "redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                    "--loadmodule /opt/redis-stack/lib/redistimeseries.so"
+                ],
+                ["--suite", "timeseries", "--target", "redis_stack"] + quick_flag,
+            )
+        else:
+            print(f"[skip] Redis Stack image '{ts_rs_img}' not found locally")
+        out_json.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"\nSaved raw results to {out_json}")
+        gen_script = repo_root / "ci" / "gen_bench_charts.py"
+        if gen_script.exists():
+            subprocess.check_call([sys.executable, str(gen_script), str(out_json)])
+        return
 
     if args.only_bitmap:
         print("=== [Bitmap] gemini-bitmap (RB.*) vs Redis Native Bitmap (Redis 7.2.11 + jemalloc) ===")
@@ -1090,7 +1248,7 @@ def orchestrate(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Reproducible Head-to-Head Benchmark for gemini-module")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--suite", choices=["standalone", "cluster", "bitmap"], default="standalone")
+    parser.add_argument("--suite", choices=["standalone", "cluster", "bitmap", "timeseries"], default="standalone")
     parser.add_argument("--target", default="gemini")
     parser.add_argument("--ports", default="7001")
     parser.add_argument("--quick", action="store_true", help="Shorter dataset/duration for quick smoke run")
@@ -1099,6 +1257,7 @@ def main() -> None:
     parser.add_argument("--redis-stack-image", default="")
     parser.add_argument("--only-gemini", action="store_true", help="Re-run only gemini-module and merge with existing baseline JSON")
     parser.add_argument("--only-bitmap", action="store_true", help="Re-run only gemini-bitmap vs native Redis bitmap and merge with existing JSON")
+    parser.add_argument("--only-timeseries", action="store_true", help="Re-run only gemini-timeseries vs RedisTimeSeries and merge with existing JSON")
     args = parser.parse_args()
 
     if args.worker:

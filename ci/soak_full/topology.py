@@ -1,4 +1,4 @@
-"""Master + Replica Redis 7 topology lifecycle with all 3 Gemini modules loaded."""
+"""Master + Replica Redis 7 topology lifecycle with all 6 Gemini modules loaded."""
 
 from __future__ import annotations
 
@@ -82,7 +82,7 @@ def _build_sanitizer_env(cfg: SoakConfig, workdir: str) -> Dict[str, str]:
     """Build sanitizer preload & option env vars for RedisNode.start()."""
     kind = cfg.sanitizer
     if kind == "auto":
-        for so in (cfg.search_so, cfg.json_so, cfg.bloom_so, cfg.bitmap_so, cfg.timeseries_so):
+        for so in (cfg.search_so, cfg.json_so, cfg.bloom_so, cfg.bitmap_so, cfg.timeseries_so, cfg.graph_so):
             det = _detect_so_sanitizer(so)
             if det != "none":
                 kind = det
@@ -182,12 +182,13 @@ class RedisNode:
             "latency-monitor-threshold 50",
             "slowlog-log-slower-than 10000",
             "enable-debug-command local",
-            # Load order: json -> bloom -> search -> bitmap -> timeseries (search depends on json notifications)
+            # Load order: json -> bloom -> search -> bitmap -> timeseries -> graph (search depends on json notifications)
             f"loadmodule {self.cfg.json_so}",
             f"loadmodule {self.cfg.bloom_so}",
             f"loadmodule {self.cfg.search_so}",
             f"loadmodule {self.cfg.bitmap_so}",
             f"loadmodule {self.cfg.timeseries_so}",
+            f"loadmodule {self.cfg.graph_so}",
         ]
         if replicaof is not None:
             lines.append(f"replicaof {replicaof[0]} {replicaof[1]}")

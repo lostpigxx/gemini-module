@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Standalone launcher for the Gemini Full-Stack Soak Test (Master + Replica, 4 modules).
+# Standalone launcher for the Gemini Full-Stack Soak Test (Master + Replica, 6 modules).
 # Intentionally NOT called by ci/run_tests.sh — trigger manually or from a nightly/release job.
 #
 # Usage:
@@ -46,11 +46,11 @@ if [ -z "$PYTHON_BIN" ]; then
   exit 2
 fi
 
-# Ensure all 5 modules are built
-if [ ! -f "$BUILD_DIR/gemini_json.so" ] || [ ! -f "$BUILD_DIR/gemini_bloom.so" ] || [ ! -f "$BUILD_DIR/gemini_search.so" ] || [ ! -f "$BUILD_DIR/gemini_bitmap.so" ] || [ ! -f "$BUILD_DIR/gemini_timeseries.so" ]; then
+# Ensure all 6 modules are built
+if [ ! -f "$BUILD_DIR/gemini_json.so" ] || [ ! -f "$BUILD_DIR/gemini_bloom.so" ] || [ ! -f "$BUILD_DIR/gemini_search.so" ] || [ ! -f "$BUILD_DIR/gemini_bitmap.so" ] || [ ! -f "$BUILD_DIR/gemini_timeseries.so" ] || [ ! -f "$BUILD_DIR/gemini_graph.so" ]; then
   NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
   cmake -B "$BUILD_DIR" >/dev/null
-  cmake --build "$BUILD_DIR" --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries -j"$NPROC"
+  cmake --build "$BUILD_DIR" --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph -j"$NPROC"
 fi
 
 exec "$PYTHON_BIN" -m ci.soak_full.orchestrator \

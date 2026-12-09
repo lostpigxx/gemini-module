@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Orchestrator for the Gemini Full-Stack Soak Test (Master + Replica, 3 modules).
+"""Orchestrator for the Gemini Full-Stack Soak Test (Master + Replica, 6 modules).
 
 Standalone entry point — intentionally NOT invoked by ci/run_tests.sh.
 Use ci/run_full_soak.sh or `python3 -m ci.soak_full.orchestrator --mode <smoke|mini|full|marathon>`.
@@ -30,6 +30,7 @@ from .workload.bloom_wl import bootstrap_bloom
 from .workload.json_wl import bootstrap_json
 from .workload.bitmap_wl import bootstrap_bitmap
 from .workload.timeseries_wl import bootstrap_timeseries
+from .workload.graph_wl import bootstrap_graph
 from .workload.noise_wl import bootstrap_noise
 from .workload.runner import LatencyTracker, WorkerPool
 from .workload.search_wl import bootstrap_search
@@ -184,6 +185,7 @@ def run_soak(cfg: SoakConfig) -> int:
                 bootstrap_search(mc, cfg, shadow, rng, ddl_conn=ddl_c)
                 bootstrap_bitmap(mc, cfg, shadow, rng)
                 bootstrap_timeseries(mc, cfg, shadow, rng)
+                bootstrap_graph(mc, cfg, shadow, rng)
                 bootstrap_noise(mc, cfg, shadow, rng)
             finally:
                 ddl_c.close()
@@ -197,6 +199,7 @@ def run_soak(cfg: SoakConfig) -> int:
                 bootstrap_search(mc, cfg, shadow, rng)
                 bootstrap_bitmap(mc, cfg, shadow, rng)
                 bootstrap_timeseries(mc, cfg, shadow, rng)
+                bootstrap_graph(mc, cfg, shadow, rng)
                 bootstrap_noise(mc, cfg, shadow, rng)
             finally:
                 mc.close()

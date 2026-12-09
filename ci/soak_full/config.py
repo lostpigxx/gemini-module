@@ -38,6 +38,7 @@ class ScaleBudget:
     evict_fill_value_bytes: int
     bitmap_keys: int = 2000
     timeseries_keys: int = 2000
+    graph_keys: int = 1000
 
 
 @dataclasses.dataclass
@@ -57,12 +58,13 @@ class SoakConfig:
     phases: List[str] = dataclasses.field(default_factory=lambda: list(ALL_CHAOS_PHASES))
     workload_weights: Dict[str, float] = dataclasses.field(
         default_factory=lambda: {
-            "json": 0.20,
-            "search": 0.26,
-            "bloom": 0.18,
-            "bitmap": 0.12,
-            "timeseries": 0.16,
-            "noise": 0.08,
+            "json": 0.18,
+            "search": 0.24,
+            "bloom": 0.16,
+            "bitmap": 0.10,
+            "timeseries": 0.14,
+            "graph": 0.12,
+            "noise": 0.06,
         }
     )
     extra_redis_conf: List[str] = dataclasses.field(default_factory=list)
@@ -116,6 +118,10 @@ class SoakConfig:
     def timeseries_so(self) -> str:
         return os.path.abspath(os.path.join(self.build_dir, "gemini_timeseries.so"))
 
+    @property
+    def graph_so(self) -> str:
+        return os.path.abspath(os.path.join(self.build_dir, "gemini_graph.so"))
+
 
 def preset_config(mode: str) -> SoakConfig:
     """Return a SoakConfig tuned for smoke / mini / full / marathon."""
@@ -148,6 +154,7 @@ def preset_config(mode: str) -> SoakConfig:
                 evict_fill_value_bytes=32768,
                 bitmap_keys=40,
                 timeseries_keys=40,
+                graph_keys=30,
             ),
         )
     if mode == "stress":
@@ -179,6 +186,7 @@ def preset_config(mode: str) -> SoakConfig:
                 evict_fill_value_bytes=65536,
                 bitmap_keys=400,
                 timeseries_keys=300,
+                graph_keys=200,
             ),
         )
     if mode == "mini":
@@ -210,6 +218,7 @@ def preset_config(mode: str) -> SoakConfig:
                 evict_fill_value_bytes=65536,
                 bitmap_keys=1000,
                 timeseries_keys=800,
+                graph_keys=400,
             ),
         )
     if mode == "4g1h":
@@ -237,6 +246,7 @@ def validate_config(cfg: SoakConfig) -> Optional[str]:
         ("gemini_search.so", cfg.search_so),
         ("gemini_bitmap.so", cfg.bitmap_so),
         ("gemini_timeseries.so", cfg.timeseries_so),
+        ("gemini_graph.so", cfg.graph_so),
     ]:
         if not os.path.isfile(path):
             return f"Missing module binary {label} at {path}"

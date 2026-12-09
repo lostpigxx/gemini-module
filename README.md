@@ -66,48 +66,23 @@ Clean-room C++20 Bi-Temporal Property Graph engine (`G.*` command suite) in `gem
 
 ---
 
-## Head-to-Head Benchmarks
+## Benchmarks
 
-Reproducible Linux container benchmarks (`jemalloc-5.3.0`, pure `127.0.0.1` loopback via `--network container`, Apple M5 Pro arm64) comparing **`gemini-module v1.5.0`** against **`Valkey Bundle 9.0.5`** (`valkey-bloom 1.0.1`, `valkey-json 1.0.2`, `valkey-search 1.0.3`), **`Redis Stack 7.2.0-v18`** (`RedisBloom`, `RedisJSON`, `RediSearch`), **`RedisBloom 2.6.25`**, and **Redis Native Bitmaps**:
+All per-module charts, full comparison tables, and raw JSON data live in the dedicated **[Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md)** (reproducible Linux container benchmarks, `jemalloc-5.3.0`, `127.0.0.1` loopback, Apple M5 Pro arm64):
 
-| Benchmark | **gemini-module v1.5.0** | Valkey Bundle 9.0.5 | Redis Stack 7.2.0 | Highlight |
-|---|---:|---:|---:|---|
-| `BF.ADD` / `BF.EXISTS` (cap=100k) | **74.8k / 75.1k QPS** (0.021ms P99) | 73.1k / 74.0k QPS | 70.0k / 69.4k QPS *(RB 2.6.25: 74.9k / 75.4k)* | **+7–8% vs Redis Stack**, parity with standalone RedisBloom |
-| `JSON.GET $.path` / JSONPath Filter | **70.8k / 71.8k QPS** (0.020ms P99) | 68.3k / 65.9k QPS | 61.9k / 58.8k QPS | **+22.2% vs Redis Stack**, **+9.0% vs Valkey** on JSONPath filter |
-| JSON 100k-int Array (`MEMORY USAGE`) | **0.76 MB** | 1.75 MB | 1.38 MB | **-44.9% vs Redis Stack**, **-56.6% vs Valkey** (Typed Numeric Arrays) |
-| HNSW 128D Index Throughput (FP32) | **7,156 docs/s** | 3,352 docs/s | 8,817 docs/s | **2.13× vs Valkey** (BQ+FP16: **10,906 docs/s**) |
-| HNSW KNN (`ef=64`, QPS / Recall@10) | **7,182 / 0.758** *(SQ8: 9,097 / 0.756)* | 5,206 / 0.684 | 9,974 / 0.684 | **+7.4% higher Recall@10** at same `ef=64` |
-| HNSW KNN (`ef=128`, QPS / Recall@10) | **5,202 / 0.913** *(SQ8: 5,900 / 0.906)* | 3,325 / 0.859 | 7,318 / 0.859 | **+5.4% higher Recall@10** at same `ef=128` |
-| Filtered HNSW KNN (`ef=64`, QPS / P99) | **3,130 QPS (0.38ms)** | 1,036 QPS (1.36ms) | 6,094 QPS (0.21ms) | **3.02× vs Valkey** (`3.6×` lower P99) |
-| Full-Text BM25 Single-Term QPS | **9,050 QPS** (0.22ms P99) | N/A (`TEXT` unsupported) | 8,037 QPS (0.18ms) | **+12.6% faster** single-term BM25 vs Redis Stack |
-| 1-Node Concurrent HNSW / Filtered KNN (6w) | **14,990 / 10,083 QPS** | 15,445 / 4,385 QPS | — *(OSS single-node)* | **2.30× faster** concurrent Filtered KNN vs Valkey |
-| 3-Node Cluster HNSW / Filtered KNN (6w) | **10,019 / 9,795 QPS** | 4,621 / 2,258 QPS | N/A *(Enterprise only)* | **2.17× / 4.34×** higher 3-node throughput vs Valkey |
-| 3-Node Cluster BM25 / `FT.AGGREGATE` (6w) | **7,215 / 3,679 QPS** | N/A (`TEXT` unsupported) | N/A *(Enterprise only)* | Full OSS distributed scatter-gather & Map-Reduce |
-| `RB.CARD` / `RB.OPCARD AND` (1M-bit dense) | **75.5k / 59.2k QPS** (0.020 / 0.025ms) | 38.5k / 26.2k QPS *(Redis Native)* | — | **1.96× / 2.26× faster** than native `BITCOUNT`/`BITOP` |
-| Bitmap Memory (Sparse 10k@100M / Range 10M) | **83.8 KB / 5.8 KB** | 12.00 MB / 1.25 MB *(Redis Native)* | — | **147× / 222× smaller** + native 64-bit (`2^64-1`) |
+| Module | Compared Against | Key Highlights | Section |
+|---|---|---|---|
+| **gemini-bloom** | Valkey Bloom 1.0.1 · RedisBloom 2.6.25 · Redis Stack 7.2.0 | `BF.ADD` / `BF.EXISTS` **74.8k / 75.1k QPS** (+7–8% vs Redis Stack, parity with standalone RedisBloom) + 5 structures | [Bloom](doc/benchmarks/head_to_head_report.md#1-gemini-bloom) |
+| **gemini-json** | Valkey JSON 1.0.2 · Redis Stack 7.2.0 | JSONPath filter **71.8k QPS** (**+22.2% vs Redis Stack**, **+9.0% vs Valkey**); 100k-int array **0.76 MB** (**-44.9% / -56.6%**) | [JSON](doc/benchmarks/head_to_head_report.md#2-gemini-json) |
+| **gemini-search** | Valkey Search 1.0.3 · Redis Stack 7.2.0 | HNSW `ef=64` **+7.4% Recall@10** (SQ8 **9,097 QPS**); BM25 **+12.6% vs Redis Stack**; 3-Node Cluster **2.17× / 4.34×** vs Valkey | [Search](doc/benchmarks/head_to_head_report.md#3-gemini-search) |
+| **gemini-bitmap** | Redis Native Bitmap (`BITCOUNT` / `BITOP`) | `RB.CARD` / `RB.OPCARD AND` **1.96× / 2.26× faster**; **147×–222× smaller** memory on sparse/range sets + native 64-bit | [Bitmap](doc/benchmarks/head_to_head_report.md#4-gemini-bitmap) |
+| **gemini-timeseries** | RedisTimeSeries (Redis Stack 7.2.0) | `TS.ADD` **71.5k QPS (+3.9%)**, `TS.MADD` **550k samples/s**, parity on `TS.GET` / `TS.RANGE` & 50-series memory (**0.49 MB**) | [TimeSeries](doc/benchmarks/head_to_head_report.md#5-gemini-timeseries) |
+| **gemini-graph** | Built-in `graph_bench` & Search+Graph Agent E2E | Bi-temporal adjacency traversal, shortest path, and 3.3× unit-weight PPR fast path | [Graph](doc/benchmarks/head_to_head_report.md#6-gemini-graph) |
 
-<p align="center">
-  <img src="doc/benchmarks/qps_comparison.svg" alt="Throughput Comparison" width="100%"/>
-</p>
-<p align="center">
-  <img src="doc/benchmarks/vector_qps_recall.svg" alt="Vector QPS vs Recall@10" width="100%"/>
-</p>
-<p align="center">
-  <img src="doc/benchmarks/memory_comparison.svg" alt="Memory Footprint Comparison" width="100%"/>
-</p>
-<p align="center">
-  <img src="doc/benchmarks/cluster_scaling.svg" alt="3-Node Cluster Scaling" width="100%"/>
-</p>
-<p align="center">
-  <img src="doc/benchmarks/bitmap_comparison.svg" alt="gemini-bitmap vs Redis Native Bitmap" width="100%"/>
-</p>
-
-> Full tables, raw JSON data, and optional Redis Stack comparison: **[Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md)**. Reproduce in one command:
-> ```bash
-> python3 ci/head_to_head_bench.py
-> # Optional: include official Redis Stack
-> python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.2.0-v18
-> ```
+Reproduce all head-to-head benchmarks locally:
+```bash
+python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.2.0-v18
+```
 
 ---
 

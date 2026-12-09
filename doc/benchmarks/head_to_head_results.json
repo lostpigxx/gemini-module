@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-09 15:39:24 CST",
+  "timestamp": "2026-12-09 15:51:31 CST",
   "environment": {
     "host_cpu": "Apple M5 Pro",
     "host_os": "Darwin 25.5.0 (arm64)",
@@ -883,6 +883,122 @@
         "roaring": 507.88,
         "native": null
       }
+    }
+  },
+  "timeseries": {
+    "gemini": {
+      "target": "gemini",
+      "n_100k": 100000,
+      "n_series": 50,
+      "ts_add": {
+        "ops": 20000,
+        "elapsed_s": 0.2796,
+        "qps": 71527.6,
+        "p50_ms": 0.013,
+        "p95_ms": 0.017,
+        "p99_ms": 0.023
+      },
+      "ts_get": {
+        "ops": 20000,
+        "elapsed_s": 0.2748,
+        "qps": 72772.5,
+        "p50_ms": 0.013,
+        "p95_ms": 0.015,
+        "p99_ms": 0.021
+      },
+      "ts_madd_50": {
+        "ops": 1000,
+        "elapsed_s": 0.091,
+        "qps": 10993.7,
+        "p50_ms": 0.089,
+        "p95_ms": 0.104,
+        "p99_ms": 0.127,
+        "samples_per_sec": 549685.0
+      },
+      "ts_range_1k": {
+        "ops": 1000,
+        "elapsed_s": 1.1568,
+        "qps": 864.4,
+        "p50_ms": 1.144,
+        "p95_ms": 1.204,
+        "p99_ms": 1.355
+      },
+      "ts_agg_100k": {
+        "ops": 1000,
+        "elapsed_s": 1.1606,
+        "qps": 861.6,
+        "p50_ms": 1.15,
+        "p95_ms": 1.208,
+        "p99_ms": 1.305
+      },
+      "ts_mrange_50": {
+        "ops": 300,
+        "elapsed_s": 0.4671,
+        "qps": 642.3,
+        "p50_ms": 1.548,
+        "p95_ms": 1.609,
+        "p99_ms": 1.649
+      },
+      "memory_100k_kb": 1335.83,
+      "bytes_per_sample": 13.68,
+      "memory_50series_mb": 0.491
+    },
+    "redis_stack": {
+      "target": "redis_stack",
+      "n_100k": 100000,
+      "n_series": 50,
+      "ts_add": {
+        "ops": 20000,
+        "elapsed_s": 0.2904,
+        "qps": 68870.8,
+        "p50_ms": 0.014,
+        "p95_ms": 0.018,
+        "p99_ms": 0.024
+      },
+      "ts_get": {
+        "ops": 20000,
+        "elapsed_s": 0.2795,
+        "qps": 71555.8,
+        "p50_ms": 0.014,
+        "p95_ms": 0.015,
+        "p99_ms": 0.021
+      },
+      "ts_madd_50": {
+        "ops": 1000,
+        "elapsed_s": 0.0907,
+        "qps": 11024.5,
+        "p50_ms": 0.09,
+        "p95_ms": 0.104,
+        "p99_ms": 0.12,
+        "samples_per_sec": 551225.0
+      },
+      "ts_range_1k": {
+        "ops": 1000,
+        "elapsed_s": 1.1594,
+        "qps": 862.5,
+        "p50_ms": 1.149,
+        "p95_ms": 1.202,
+        "p99_ms": 1.245
+      },
+      "ts_agg_100k": {
+        "ops": 1000,
+        "elapsed_s": 0.8097,
+        "qps": 1235.1,
+        "p50_ms": 0.804,
+        "p95_ms": 0.852,
+        "p99_ms": 0.873
+      },
+      "ts_mrange_50": {
+        "ops": 300,
+        "elapsed_s": 0.3601,
+        "qps": 833.1,
+        "p50_ms": 1.198,
+        "p95_ms": 1.266,
+        "p99_ms": 1.32
+      },
+      "memory_100k_kb": 729.53,
+      "bytes_per_sample": 7.47,
+      "memory_50series_mb": 0.476
     }
   }
 }

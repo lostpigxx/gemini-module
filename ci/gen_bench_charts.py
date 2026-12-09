@@ -306,6 +306,219 @@ def svg_bitmap_comparison(out_path: Path, bm: dict[str, Any]) -> None:
     out_path.write_text("\n".join(lines))
 
 
+def svg_timeseries_comparison(out_path: Path, ts_data: dict[str, Any]) -> None:
+    """Two-panel chart: TimeSeries Throughput QPS (left) + Gorilla Compression & Memory (right)."""
+    gem = ts_data.get("gemini", {})
+    rs = ts_data.get("redis_stack", {})
+    if not gem:
+        return
+
+    w, h = 840, 420
+    c_gem = COLORS["gemini"]
+    c_rs = COLORS["redis_stack"]
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, Helvetica, Arial, sans-serif">',
+        f'  <rect width="{w}" height="{h}" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>',
+        '  <text x="28" y="34" font-size="17" font-weight="700" fill="#0F172A">Time Series: gemini-timeseries vs RedisTimeSeries</text>',
+        '  <text x="28" y="54" font-size="12" fill="#64748B">Gorilla DoD/XOR compressed series · 100k-sample telemetry + 50 labeled series (Linux container, jemalloc)</text>',
+    ]
+
+    # Legend
+    lines.append(f'  <rect x="28" y="68" width="12" height="12" rx="3" fill="{c_gem}"/>')
+    lines.append('  <text x="46" y="78" font-size="12" font-weight="600" fill="#0F172A">gemini-timeseries v1.5.0</text>')
+    if rs:
+        lines.append(f'  <rect x="218" y="68" width="12" height="12" rx="3" fill="{c_rs}"/>')
+        lines.append('  <text x="236" y="78" font-size="12" font-weight="600" fill="#0F172A">RedisTimeSeries (Redis Stack 7.2.0)</text>')
+
+    mt, mb = 112, 72
+    ch = h - mt - mb
+
+    # ── Left Panel: Throughput (QPS, log10 scale) ──
+    ops = [
+        ("TS.ADD", "ts_add"),
+        ("TS.GET", "ts_get"),
+        ("TS.RANGE 1k", "ts_range_1k"),
+        ("TS.AGG 100k", "ts_agg_100k"),
+        ("TS.MRANGE", "ts_mrange_50"),
+    ]
+    l_x0, l_w = 56, 470
+    g_vals = [gem.get(k, {}).get("qps", 0.0) for _, k in ops]
+    r_vals = [rs.get(k, {}).get("qps", 0.0) for _, k in ops] if rs else [0.0] * len(ops)
+
+    q_min, q_max = 2.0, 5.2
+
+    def q_log_y(qps: float) -> float:
+        lv = max(q_min, math.log10(max(qps, 100.0)))
+        frac = min(1.0, (lv - q_min) / (q_max - q_min))
+        return mt + ch - ch * frac
+
+    lines.append(f'  <text x="{l_x0 + l_w / 2:.1f}" y="{mt - 10}" text-anchor="middle" font-size="12" font-weight="700" fill="#1E293B">Throughput QPS (Log Scale, Higher Better)</text>')
+    for qtick, tlbl in [(100, "100"), (1000, "1k"), (10000, "10k"), (100000, "100k")]:
+        py = q_log_y(qtick)
+        lines.append(f'  <line x1="{l_x0}" y1="{py:.1f}" x2="{l_x0 + l_w}" y2="{py:.1f}" stroke="#E2E8F0" stroke-dasharray="3,3"/>')
+        lines.append(f'  <text x="{l_x0 - 8}" y="{py + 4:.1f}" text-anchor="end" font-size="10.5" fill="#64748B">{tlbl}</text>')
+
+    gw = l_w / len(ops)
+    bw, pad = (26, 4) if rs else (36, 0)
+    tot = (2 * bw + pad) if rs else bw
+    for i, (lbl, _) in enumerate(ops):
+        gx = l_x0 + i * gw + (gw - tot) / 2
+        cx = l_x0 + i * gw + gw / 2
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        series_bars = [(g_vals[i], c_gem), (r_vals[i], c_rs)] if rs else [(g_vals[i], c_gem)]
+        for si, (val, col) in enumerate(series_bars):
+            bx = gx + si * (bw + pad)
+            by = q_log_y(val)
+            bh = max(4.0, mt + ch - by)
+            lines.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bw}" height="{bh:.1f}" rx="3.5" fill="{col}"/>')
+            lines.append(f'  <text x="{bx + bw / 2:.1f}" y="{by - 5:.1f}" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">{fmt_num(val)}</text>')
+    lines.append(f'  <line x1="{l_x0}" y1="{mt + ch}" x2="{l_x0 + l_w}" y2="{mt + ch}" stroke="#94A3B8" stroke-width="1.2"/>')
+
+    # Divider
+    lines.append(f'  <line x1="546" y1="{mt - 14}" x2="546" y2="{mt + ch + 30}" stroke="#E2E8F0" stroke-width="1"/>')
+
+    # ── Right Panel: Compression (Bytes / Sample on 100k series, Lower Better) ──
+    r_x0, r_w = 592, 220
+    bps_g = gem.get("bytes_per_sample", 0.0)
+    bps_r = rs.get("bytes_per_sample", 0.0) if rs else 0.0
+    m50_g = gem.get("memory_50series_mb", 0.0)
+    m50_r = rs.get("memory_50series_mb", 0.0) if rs else 0.0
+
+    max_bps = max(bps_g, bps_r, 1.0) * 1.3
+    lines.append(f'  <text x="{r_x0 + r_w / 2:.1f}" y="{mt - 10}" text-anchor="middle" font-size="12" font-weight="700" fill="#1E293B">Compression (Bytes/Sample, Lower)</text>')
+    for tick in range(5):
+        v = max_bps * tick / 4
+        py = mt + ch - ch * (tick / 4)
+        lines.append(f'  <line x1="{r_x0}" y1="{py:.1f}" x2="{r_x0 + r_w}" y2="{py:.1f}" stroke="#E2E8F0" stroke-dasharray="3,3"/>')
+        lines.append(f'  <text x="{r_x0 - 8}" y="{py + 4:.1f}" text-anchor="end" font-size="10.5" fill="#64748B">{v:.1f}B</text>')
+
+    bars = [("gemini-ts", bps_g, c_gem)]
+    if rs:
+        bars.append(("RedisTS", bps_r, c_rs))
+    bgw = r_w / len(bars)
+    bbw = 48
+    for i, (lbl, val, col) in enumerate(bars):
+        bx = r_x0 + i * bgw + (bgw - bbw) / 2
+        cx = r_x0 + i * bgw + bgw / 2
+        bh = ch * (val / max_bps) if max_bps > 0 else 0
+        by = mt + ch - bh
+        lines.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bbw}" height="{bh:.1f}" rx="4" fill="{col}"/>')
+        lines.append(f'  <text x="{cx:.1f}" y="{by - 6:.1f}" text-anchor="middle" font-size="11" font-weight="700" fill="#0F172A">{val:.2f} B</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+    lines.append(f'  <line x1="{r_x0}" y1="{mt + ch}" x2="{r_x0 + r_w}" y2="{mt + ch}" stroke="#94A3B8" stroke-width="1.2"/>')
+
+    g_madd = gem.get("ts_madd_50", {}).get("samples_per_sec", 0.0)
+    r_madd = rs.get("ts_madd_50", {}).get("samples_per_sec", 0.0) if rs else 0.0
+    if rs:
+        lines.append(
+            f'  <text x="28" y="{h - 14}" font-size="11" fill="#475569">'
+            f'TS.MADD (50/call): gemini {fmt_num(g_madd)} samples/s vs RedisTS {fmt_num(r_madd)} samples/s · '
+            f'50-series (50k samples) mem Δ: {m50_g:.2f} MB vs {m50_r:.2f} MB.</text>'
+        )
+
+    lines.append("</svg>\n")
+    out_path.write_text("\n".join(lines))
+
+
+def svg_json_comparison(out_path: Path, gem: dict, val: dict, rs: dict) -> None:
+    """Two-panel chart: JSON Throughput QPS (left) + JSON Memory Footprint MB (right)."""
+    engines = [("gemini-json v1.5.0", COLORS["gemini"], gem.get("json", {}))]
+    if val.get("json"):
+        engines.append(("Valkey JSON 1.0.2", COLORS["valkey"], val["json"]))
+    if rs.get("json"):
+        engines.append(("Redis Stack", COLORS["redis_stack"], rs["json"]))
+    if not gem.get("json"):
+        return
+
+    w, h = 840, 410
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, Helvetica, Arial, sans-serif">',
+        f'  <rect width="{w}" height="{h}" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>',
+        '  <text x="28" y="34" font-size="17" font-weight="700" fill="#0F172A">JSON: gemini-json vs Valkey JSON vs Redis Stack</text>',
+        '  <text x="28" y="54" font-size="12" fill="#64748B">10,000 nested docs + 100k-int Typed Numeric Array (Linux container, jemalloc-5.3.0)</text>',
+    ]
+
+    # Legend
+    lx = 28
+    for name, col, _ in engines:
+        lines.append(f'  <rect x="{lx}" y="68" width="12" height="12" rx="3" fill="{col}"/>')
+        lines.append(f'  <text x="{lx + 18}" y="78" font-size="12" font-weight="600" fill="#0F172A">{name}</text>')
+        lx += max(120, len(name) * 7.8 + 36)
+
+    mt, mb = 112, 54
+    ch = h - mt - mb
+
+    # Left panel: Throughput QPS
+    q_ops = [("JSON.SET", "json_set"), ("JSON.GET $.path", "json_get_path"), ("JSONPath Filter", "json_get_filter")]
+    l_x0, l_w = 56, 420
+    q_max = max(
+        (eng.get(k, {}).get("qps", 0.0) for _, _, eng in engines for _, k in q_ops),
+        default=1.0,
+    ) * 1.18
+    lines.append(f'  <text x="{l_x0 + l_w / 2:.1f}" y="{mt - 10}" text-anchor="middle" font-size="12" font-weight="700" fill="#1E293B">Throughput QPS (Higher Better)</text>')
+    for tick in range(5):
+        v = q_max * tick / 4
+        py = mt + ch - ch * (tick / 4)
+        lines.append(f'  <line x1="{l_x0}" y1="{py:.1f}" x2="{l_x0 + l_w}" y2="{py:.1f}" stroke="#E2E8F0" stroke-dasharray="3,3"/>')
+        lines.append(f'  <text x="{l_x0 - 8}" y="{py + 4:.1f}" text-anchor="end" font-size="10.5" fill="#64748B">{fmt_num(v)}</text>')
+
+    gw = l_w / len(q_ops)
+    n_eng = len(engines)
+    bw, pad = 28, 4
+    tot = n_eng * bw + (n_eng - 1) * pad
+    for i, (lbl, k) in enumerate(q_ops):
+        gx = l_x0 + i * gw + (gw - tot) / 2
+        cx = l_x0 + i * gw + gw / 2
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        for si, (_, col, eng) in enumerate(engines):
+            val_q = eng.get(k, {}).get("qps", 0.0)
+            bx = gx + si * (bw + pad)
+            bh = ch * (val_q / q_max) if q_max > 0 else 0
+            by = mt + ch - bh
+            lines.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bw}" height="{bh:.1f}" rx="3.5" fill="{col}"/>')
+            lines.append(f'  <text x="{bx + bw / 2:.1f}" y="{by - 5:.1f}" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">{fmt_num(val_q)}</text>')
+    lines.append(f'  <line x1="{l_x0}" y1="{mt + ch}" x2="{l_x0 + l_w}" y2="{mt + ch}" stroke="#94A3B8" stroke-width="1.2"/>')
+
+    # Divider
+    lines.append(f'  <line x1="498" y1="{mt - 14}" x2="498" y2="{mt + ch + 24}" stroke="#E2E8F0" stroke-width="1"/>')
+
+    # Right panel: Memory Footprint (MB, Lower Better)
+    m_ops = [("10k Nested Docs", "docs_memory_delta_mb"), ("100k Int Array", "int100k_memory_delta_mb")]
+    r_x0, r_w = 548, 266
+    m_max = max(
+        (eng.get(k, 0.0) for _, _, eng in engines for _, k in m_ops),
+        default=1.0,
+    ) * 1.2
+    lines.append(f'  <text x="{r_x0 + r_w / 2:.1f}" y="{mt - 10}" text-anchor="middle" font-size="12" font-weight="700" fill="#1E293B">Memory Footprint MB (Lower Better)</text>')
+    for tick in range(5):
+        v = m_max * tick / 4
+        py = mt + ch - ch * (tick / 4)
+        lines.append(f'  <line x1="{r_x0}" y1="{py:.1f}" x2="{r_x0 + r_w}" y2="{py:.1f}" stroke="#E2E8F0" stroke-dasharray="3,3"/>')
+        lines.append(f'  <text x="{r_x0 - 8}" y="{py + 4:.1f}" text-anchor="end" font-size="10.5" fill="#64748B">{v:.1f}M</text>')
+
+    mgw = r_w / len(m_ops)
+    mbw, mpad = 28, 4
+    mtot = n_eng * mbw + (n_eng - 1) * mpad
+    for i, (lbl, k) in enumerate(m_ops):
+        gx = r_x0 + i * mgw + (mgw - mtot) / 2
+        cx = r_x0 + i * mgw + mgw / 2
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        for si, (_, col, eng) in enumerate(engines):
+            val_m = eng.get(k, 0.0)
+            bx = gx + si * (mbw + mpad)
+            bh = ch * (val_m / m_max) if m_max > 0 else 0
+            by = mt + ch - bh
+            lines.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{mbw}" height="{bh:.1f}" rx="3.5" fill="{col}"/>')
+            lines.append(f'  <text x="{bx + mbw / 2:.1f}" y="{by - 5:.1f}" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">{val_m:.2f}</text>')
+    lines.append(f'  <line x1="{r_x0}" y1="{mt + ch}" x2="{r_x0 + r_w}" y2="{mt + ch}" stroke="#94A3B8" stroke-width="1.2"/>')
+
+    lines.append("</svg>\n")
+    out_path.write_text("\n".join(lines))
+
+
 def generate_all(json_path: Path) -> None:
     data = json.loads(json_path.read_text())
     out_dir = json_path.parent
@@ -318,43 +531,37 @@ def generate_all(json_path: Path) -> None:
     rb = st.get("redisbloom", {})
     rs = st.get("redis_stack", {})
 
-    # 1. Throughput QPS Comparison Chart
-    cats = ["BF.ADD", "BF.EXISTS", "JSON.SET", "JSON.GET", "JSONPath Filter", "HNSW KNN (ef=64)", "Filtered KNN"]
-    def get_ef64_qps(d: dict) -> float:
-        for p in d.get("vector", {}).get("hnsw_fp32", {}).get("ef_curve", []):
-            if p["ef_runtime"] == 64:
-                return p["qps"]
-        return 0.0
+    # 1. gemini-bloom Chart
+    if gem.get("bloom"):
+        bloom_cats = ["BF.ADD", "BF.EXISTS (Hit)", "BF.EXISTS (Miss)"]
+        def extract_bloom_qps(d: dict) -> list[float]:
+            b = d.get("bloom", {})
+            return [
+                b.get("bf_add", {}).get("qps", 0.0),
+                b.get("bf_exists_hit", {}).get("qps", 0.0),
+                b.get("bf_exists_miss", {}).get("qps", 0.0),
+            ]
+        bloom_series = [("gemini-bloom v1.5.0", COLORS["gemini"], extract_bloom_qps(gem))]
+        if val.get("bloom"):
+            bloom_series.append(("Valkey Bloom 1.0.1", COLORS["valkey"], extract_bloom_qps(val)))
+        if rb.get("bloom"):
+            bloom_series.append(("RedisBloom 2.6.25", COLORS["redisbloom"], extract_bloom_qps(rb)))
+        if rs.get("bloom"):
+            bloom_series.append(("Redis Stack", COLORS["redis_stack"], extract_bloom_qps(rs)))
+        svg_grouped_bars(
+            out_dir / "bloom_comparison.svg",
+            "Bloom Filter: gemini-bloom vs Valkey Bloom vs RedisBloom / Redis Stack",
+            f"Single-client QPS (higher is better) · cap=100k, err=0.01 · {env.get('host_cpu', '')}",
+            bloom_cats,
+            bloom_series,
+            "Operations / sec (QPS)",
+        )
 
-    def extract_qps_row(d: dict) -> list[float]:
-        return [
-            d.get("bloom", {}).get("bf_add", {}).get("qps", 0.0),
-            d.get("bloom", {}).get("bf_exists_hit", {}).get("qps", 0.0),
-            d.get("json", {}).get("json_set", {}).get("qps", 0.0),
-            d.get("json", {}).get("json_get_path", {}).get("qps", 0.0),
-            d.get("json", {}).get("json_get_filter", {}).get("qps", 0.0),
-            get_ef64_qps(d),
-            d.get("vector", {}).get("hnsw_fp32", {}).get("filtered_knn_ef64", {}).get("qps", 0.0),
-        ]
+    # 2. gemini-json Chart
+    if gem.get("json"):
+        svg_json_comparison(out_dir / "json_comparison.svg", gem, val, rs)
 
-    qps_series = [("gemini-module v1.5.0", COLORS["gemini"], extract_qps_row(gem))]
-    if val:
-        qps_series.append(("Valkey Bundle 9.0.5", COLORS["valkey"], extract_qps_row(val)))
-    if rb:
-        qps_series.append(("RedisBloom 2.6.25", COLORS["redisbloom"], extract_qps_row(rb)))
-    if rs:
-        qps_series.append(("Redis Stack", COLORS["redis_stack"], extract_qps_row(rs)))
-
-    svg_grouped_bars(
-        out_dir / "qps_comparison.svg",
-        "Throughput Comparison (Single-Client QPS, Higher is Better)",
-        f"Linux jemalloc-5.3.0 · 127.0.0.1 loopback · {env.get('host_cpu', '')}",
-        cats,
-        qps_series,
-        "Operations / sec (QPS)",
-    )
-
-    # 2. Vector QPS @ Recall@10 Curve
+    # 3. gemini-search Vector QPS @ Recall@10 Curve
     curves = []
     if "hnsw_fp32" in gem.get("vector", {}):
         curves.append((
@@ -390,37 +597,6 @@ def generate_all(json_path: Path) -> None:
             "Upper-right is better · EF_RUNTIME sweep (16 / 32 / 64 / 128) against exact brute-force ground truth",
             curves,
         )
-
-    # 3. Memory Footprint Comparison
-    mem_cats = ["Bloom (cap=100k)", "JSON (10k docs)", "JSON (100k int array)", "HNSW 128D (FP32)"]
-    mem_series = [
-        ("gemini-module v1.5.0", COLORS["gemini"], [
-            gem.get("bloom", {}).get("memory_delta_mb", 0.0),
-            gem.get("json", {}).get("docs_memory_delta_mb", 0.0),
-            gem.get("json", {}).get("int100k_memory_delta_mb", 0.0),
-            gem.get("vector", {}).get("hnsw_fp32", {}).get("memory_delta_mb", 0.0),
-        ]),
-    ]
-    if val:
-        mem_series.append(("Valkey Bundle 9.0.5", COLORS["valkey"], [
-            val.get("bloom", {}).get("memory_delta_mb", 0.0),
-            val.get("json", {}).get("docs_memory_delta_mb", 0.0),
-            val.get("json", {}).get("int100k_memory_delta_mb", 0.0),
-            val.get("vector", {}).get("hnsw_fp32", {}).get("memory_delta_mb", 0.0),
-        ]))
-    if rb:
-        mem_series.append(("RedisBloom 2.6.25", COLORS["redisbloom"], [
-            rb.get("bloom", {}).get("memory_delta_mb", 0.0), 0.0, 0.0, 0.0,
-        ]))
-    svg_grouped_bars(
-        out_dir / "memory_comparison.svg",
-        "Memory Footprint Comparison (used_memory Delta in MB, Lower is Better)",
-        "Measured via INFO memory after full dataset load (jemalloc-5.3.0)",
-        mem_cats,
-        mem_series,
-        "used_memory Delta (MB)",
-        unit=" MB",
-    )
 
     # 4. 3-Node Cluster Scaling Chart
     g1 = cl.get("gemini_1n", {})
@@ -470,7 +646,12 @@ def generate_all(json_path: Path) -> None:
     if bm and bm.get("throughput"):
         svg_bitmap_comparison(out_dir / "bitmap_comparison.svg", bm)
 
-    # 5. Full Markdown Report
+    # 4c. TimeSeries vs RedisTimeSeries Chart
+    ts = data.get("timeseries", {})
+    if ts and ts.get("gemini"):
+        svg_timeseries_comparison(out_dir / "timeseries_comparison.svg", ts)
+
+    # 5. Full Per-Module Markdown Report
     md: list[str] = [
         "# Head-to-Head Benchmark Report (`gemini-module v1.5.0`)",
         "",
@@ -478,23 +659,26 @@ def generate_all(json_path: Path) -> None:
         f"> Environment: `{env.get('host_cpu', '')}` · Container kernel `{env.get('container_kernel', '')}` · `jemalloc-5.3.0` · Linux `127.0.0.1` loopback (`--network container`)  ",
         f"> Raw data: [head_to_head_results.json](head_to_head_results.json) · Reproducible script: [ci/head_to_head_bench.py](../../ci/head_to_head_bench.py)",
         "",
+        "**Modules**: [1. `gemini-bloom`](#1-gemini-bloom) · [2. `gemini-json`](#2-gemini-json) · [3. `gemini-search`](#3-gemini-search) · [4. `gemini-bitmap`](#4-gemini-bitmap) · [5. `gemini-timeseries`](#5-gemini-timeseries) · [6. `gemini-graph`](#6-gemini-graph)",
+        "",
         "## Reproduce",
         "",
         "```bash",
-        "# Runs gemini-module v1.5.0 vs Valkey Bundle 9.0.5 vs RedisBloom 2.6.25",
-        "python3 ci/head_to_head_bench.py",
-        "",
-        "# Optional: include official Redis Stack in the same run",
+        "# Full suite (gemini-module vs Valkey Bundle 9.0.5 vs RedisBloom 2.6.25 vs Redis Stack 7.2.0)",
         "python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.2.0-v18",
+        "",
+        "# Single-module incremental runs",
+        "python3 ci/head_to_head_bench.py --only-bitmap",
+        "python3 ci/head_to_head_bench.py --only-timeseries",
         "```",
         "",
         "---",
         "",
-        "## 1. Throughput & P99 Latency Overview",
+        "## 1. `gemini-bloom`",
         "",
-        "![Throughput Comparison](qps_comparison.svg)",
+        "![Bloom Filter Comparison](bloom_comparison.svg)",
         "",
-        f"### Bloom Filter (`cap=100,000`, `err=0.01`, {gem.get('bloom', {}).get('items_loaded', 50000):,} items loaded)",
+        f"Dataset: Scalable Bloom Filter (`cap=100,000`, `err=0.01`, {gem.get('bloom', {}).get('items_loaded', 50000):,} items loaded).",
         "",
         "| Engine | `BF.ADD` QPS (P99) | `BF.EXISTS` Hit QPS (P99) | `BF.EXISTS` Miss QPS (P99) | `used_memory` Δ |",
         "|---|---:|---:|---:|---:|",
@@ -517,7 +701,13 @@ def generate_all(json_path: Path) -> None:
 
     md += [
         "",
-        f"### JSON Engine ({gem.get('json', {}).get('n_docs', 10000):,} nested docs + 100k-int Typed Array)",
+        "---",
+        "",
+        "## 2. `gemini-json`",
+        "",
+        "![JSON Comparison](json_comparison.svg)",
+        "",
+        f"Dataset: {gem.get('json', {}).get('n_docs', 10000):,} nested documents + 100k-int Typed Numeric Array.",
         "",
         "| Engine | `JSON.SET` QPS (P99) | `JSON.GET $.path` QPS (P99) | JSONPath Filter QPS (P99) | 10k Docs Mem Δ | 100k Int Array Mem Δ |",
         "|---|---:|---:|---:|---:|---:|",
@@ -540,7 +730,9 @@ def generate_all(json_path: Path) -> None:
         "",
         "---",
         "",
-        "## 2. Vector Search: `QPS @ Recall@10` & Filtered HNSW",
+        "## 3. `gemini-search`",
+        "",
+        "### 3.1 Vector Search: `QPS @ Recall@10` & Filtered HNSW",
         "",
         "![Vector QPS vs Recall](vector_qps_recall.svg)",
         "",
@@ -572,15 +764,7 @@ def generate_all(json_path: Path) -> None:
 
     md += [
         "",
-        "---",
-        "",
-        "## 3. Memory Footprint Comparison",
-        "",
-        "![Memory Comparison](memory_comparison.svg)",
-        "",
-        "---",
-        "",
-        "## 4. Full-Text BM25, `FT.HYBRID` & `FT.AGGREGATE`",
+        "### 3.2 Full-Text BM25, `FT.HYBRID` & `FT.AGGREGATE`",
         "",
         "> Note: `valkey-search 1.0.3` (in `valkey/valkey-bundle:9.0`) currently supports `VECTOR`, `TAG`, and `NUMERIC` fields only (`TEXT`, `FT.HYBRID`, and `FT.AGGREGATE` are not yet supported).",
         "",
@@ -602,9 +786,7 @@ def generate_all(json_path: Path) -> None:
 
     md += [
         "",
-        "---",
-        "",
-        "## 5. 3-Node Cluster Scaling (6 Concurrent Workers)",
+        "### 3.3 3-Node Cluster Scaling (6 Concurrent Workers)",
         "",
         "![Cluster Scaling](cluster_scaling.svg)",
         "",
@@ -648,7 +830,7 @@ def generate_all(json_path: Path) -> None:
             "",
             "---",
             "",
-            "## 6. 64-bit Roaring Bitmap (`gemini-bitmap`) vs Redis Native Bitmap",
+            "## 4. `gemini-bitmap` (vs Redis Native Bitmap)",
             "",
             "![Bitmap Comparison](bitmap_comparison.svg)",
             "",
@@ -694,6 +876,73 @@ def generate_all(json_path: Path) -> None:
                     ratio = nk / rk if rk > 0 else 0.0
                     sav = f"**{ratio:.0f}× smaller**" if ratio >= 2.0 else f"{ratio:.2f}× (parity)"
                     md.append(f"| {label} | **{fmt_kb(rk)}** | {fmt_kb(nk)} | {sav} |")
+
+    if ts and ts.get("gemini"):
+        tg = ts["gemini"]
+        tr = ts.get("redis_stack", {})
+        md += [
+            "",
+            "---",
+            "",
+            "## 5. `gemini-timeseries` (vs `RedisTimeSeries`)",
+            "",
+            "![TimeSeries Comparison](timeseries_comparison.svg)",
+            "",
+            "### Throughput & Latency (Gorilla Compressed, 100k-sample series + 50 labeled series)",
+            "",
+            "| Operation | **`gemini-timeseries v1.5.0`** QPS (P99) | **RedisTimeSeries (Redis Stack 7.2.0)** QPS (P99) | Speedup |",
+            "|---|---:|---:|---:|",
+        ]
+        for label, key in [
+            ("Single Write (`TS.ADD`)", "ts_add"),
+            ("Latest Read (`TS.GET`)", "ts_get"),
+            ("Batch Write (`TS.MADD` × 50 samples/call)", "ts_madd_50"),
+            ("Range Scan (`TS.RANGE`, 1,000-sample window)", "ts_range_1k"),
+            ("Full Aggregation (`TS.RANGE AGGREGATION avg`, 100k → 100 buckets)", "ts_agg_100k"),
+            ("Multi-Series Label Query (`TS.MRANGE AGGREGATION avg`, 50 series)", "ts_mrange_50"),
+        ]:
+            gq = tg.get(key)
+            rq = tr.get(key) if tr else None
+            if gq:
+                g_str = f"**{gq['qps']:,.1f}** ({gq['p99_ms']:.3f} ms)"
+                if key == "ts_madd_50" and "samples_per_sec" in gq:
+                    g_str += f" · {gq['samples_per_sec']/1000:.0f}k samples/s"
+                if rq:
+                    r_str = f"{rq['qps']:,.1f} ({rq['p99_ms']:.3f} ms)"
+                    if key == "ts_madd_50" and "samples_per_sec" in rq:
+                        r_str += f" · {rq['samples_per_sec']/1000:.0f}k samples/s"
+                    sp = f"**{gq['qps'] / rq['qps']:.2f}×**" if rq["qps"] > 0 else "—"
+                else:
+                    r_str, sp = "—", "—"
+                md.append(f"| {label} | {g_str} | {r_str} | {sp} |")
+        md += [
+            "",
+            "### Compression & Memory Footprint",
+            "",
+            "| Metric | **`gemini-timeseries v1.5.0`** | **RedisTimeSeries** | Diff |",
+            "|---|---:|---:|---:|",
+            f"| 100k-sample series (`MEMORY USAGE`) | **{tg.get('memory_100k_kb', 0.0):.1f} KB** | "
+            + (f"{tr.get('memory_100k_kb', 0.0):.1f} KB | " if tr else "— | ")
+            + (f"{(tg['memory_100k_kb'] - tr['memory_100k_kb']) / tr['memory_100k_kb'] * 100:+.1f}% |" if tr and tr.get("memory_100k_kb") else "— |"),
+            f"| Compression density (`bytes / sample`) | **{tg.get('bytes_per_sample', 0.0):.2f} B/sample** | "
+            + (f"{tr.get('bytes_per_sample', 0.0):.2f} B/sample | " if tr else "— | ")
+            + (f"{tr['bytes_per_sample'] / tg['bytes_per_sample']:.2f}× |" if tr and tg.get("bytes_per_sample") else "— |"),
+            f"| 50 labeled series × 1k samples (`used_memory` Δ) | **{tg.get('memory_50series_mb', 0.0):.2f} MB** | "
+            + (f"{tr.get('memory_50series_mb', 0.0):.2f} MB | " if tr else "— | ")
+            + (f"{(tg['memory_50series_mb'] - tr['memory_50series_mb']) / tr['memory_50series_mb'] * 100:+.1f}% |" if tr and tr.get("memory_50series_mb") else "— |"),
+        ]
+
+    md += [
+        "",
+        "---",
+        "",
+        "## 6. `gemini-graph`",
+        "",
+        "`gemini-graph` is a clean-room Bi-Temporal Property Graph module tailored for AI Agent memory and GraphRAG (`G.NODE.*`, `G.EDGE.EXPIRE`/`SUPERSEDE`, `G.SUBGRAPH`, `G.SHORTESTPATH`, `G.PPR`).",
+        "",
+        "- **Built-in C++ microbenchmark**: run `cmake --build build --target graph_bench && ./build/modules/gemini-graph/graph_bench` (covers node/edge ingestion, temporal adjacency traversal, shortest path, and 3.3× unit-weight PPR fast path).",
+        "- **Combined Search + Graph E2E**: `modules/gemini-graph/tests/tcl/graph_agent_e2e_test.tcl` (`gemini-search` `FT.HYBRID` → `gemini-graph` `G.PPR WEIGHTED_SEEDS`).",
+    ]
 
     (out_dir / "head_to_head_report.md").write_text("\n".join(md) + "\n")
     print(f"Generated SVG charts and report in {out_dir}")
