@@ -56,17 +56,92 @@ TEST(GraphCodecTest, RoundTripAndCanonicalDigest) {
   Graph bad;
   EXPECT_EQ(DecodeGraph(encoded.substr(0, 10), &bad), GraphErr::kCorruptData);
 
-  // Malicious 20-byte header with num_nodes = 0xFFFFFFFF must be rejected without aborting.
-  std::string evil(20, '\0');
+  // Malicious 24-byte headers with huge num_nodes or huge edge_slot_count must be rejected without aborting.
+  std::string evil(24, '\0');
   uint32_t magic = kGraphCodecMagic;
   uint32_t ver = kGraphCodecVersion;
   uint32_t syms = 0;
   uint32_t huge_nodes = 0xFFFFFFFFu;
   uint32_t edges = 0;
+  uint32_t edge_slots = 0;
   std::memcpy(&evil[0], &magic, 4);
   std::memcpy(&evil[4], &ver, 4);
   std::memcpy(&evil[8], &syms, 4);
   std::memcpy(&evil[12], &huge_nodes, 4);
   std::memcpy(&evil[16], &edges, 4);
+  std::memcpy(&evil[20], &edge_slots, 4);
   EXPECT_EQ(DecodeGraph(evil, &bad), GraphErr::kCorruptData);
+
+  // Non-zero edge_slot_count when num_edges == 0 must be rejected.
+  uint32_t zero_nodes = 0;
+  uint32_t huge_slots = 0xFFFFFFFFu;
+  std::memcpy(&evil[12], &zero_nodes, 4);
+  std::memcpy(&evil[20], &huge_slots, 4);
+  EXPECT_EQ(DecodeGraph(evil, &bad), GraphErr::kCorruptData);
+}
+
+TEST(GraphCodecTest, PreservesEdgeIdsAndFreeSlotsAcrossCodecAndClone) {
+  Graph g;
+  EdgeAddOptions eopts;
+  eopts.autocreate = true;
+  eopts.temporal.valid_from_ms = 1000;
+  EdgeId e0 = kInvalidEdgeId, e1 = kInvalidEdgeId, e2 = kInvalidEdgeId, e3 = kInvalidEdgeId;
+  ASSERT_EQ(g.AddEdge("a", "b", "R", eopts, &e0), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("a", "c", "R", eopts, &e1), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("a", "d", "R", eopts, &e2), GraphErr::kOk);
+  ASSERT_EQ(g.SupersedeEdge(e2, "a", "e", "R", 2000, eopts, &e3), GraphErr::kOk);
+
+  // Delete e1 then e0 to create holes before e2/e3.
+  ASSERT_TRUE(g.DelEdge(e1));
+  ASSERT_TRUE(g.DelEdge(e0));
+
+  std::string encoded;
+  EncodeGraph(g, &encoded);
+  Graph restored;
+  ASSERT_EQ(DecodeGraph(encoded, &restored), GraphErr::kOk);
+
+  Graph* cloned = g.Clone();
+
+  // Original EdgeIds e2 and e3 (and superseded_by link) must be preserved identically.
+  ASSERT_NE(restored.GetEdge(e2), nullptr);
+  ASSERT_NE(restored.GetEdge(e3), nullptr);
+  EXPECT_EQ(restored.GetEdge(e0), nullptr);
+  EXPECT_EQ(restored.GetEdge(e1), nullptr);
+  EXPECT_EQ(restored.GetEdge(e2)->superseded_by, e3);
+  EXPECT_EQ(cloned->GetEdge(e2)->superseded_by, e3);
+
+  // Subsequent AddEdge must allocate identical deterministic EdgeIds across live, restored, and cloned graphs.
+  EdgeId next_live = kInvalidEdgeId, next_restored = kInvalidEdgeId, next_cloned = kInvalidEdgeId;
+  ASSERT_EQ(g.AddEdge("a", "f", "R", eopts, &next_live), GraphErr::kOk);
+  ASSERT_EQ(restored.AddEdge("a", "f", "R", eopts, &next_restored), GraphErr::kOk);
+  ASSERT_EQ(cloned->AddEdge("a", "f", "R", eopts, &next_cloned), GraphErr::kOk);
+  EXPECT_EQ(next_live, 0u);
+  EXPECT_EQ(next_restored, next_live);
+  EXPECT_EQ(next_cloned, next_live);
+
+  cloned->~Graph();
+  RMFree(cloned);
+}
+
+TEST(GraphCodecTest, RejectsDuplicateSymbolsInPayload) {
+  std::string payload;
+  auto push_u32 = [&](uint32_t v) {
+    char b[4];
+    std::memcpy(b, &v, 4);
+    payload.append(b, 4);
+  };
+  push_u32(kGraphCodecMagic);
+  push_u32(kGraphCodecVersion);
+  push_u32(2);  // num_syms = 2
+  push_u32(0);  // num_nodes = 0
+  push_u32(0);  // num_edges = 0
+  push_u32(0);  // edge_slot_count = 0
+  // Two identical symbols "dup"
+  push_u32(3);
+  payload.append("dup");
+  push_u32(3);
+  payload.append("dup");
+
+  Graph out;
+  EXPECT_EQ(DecodeGraph(payload, &out), GraphErr::kCorruptData);
 }

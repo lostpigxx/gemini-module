@@ -164,9 +164,9 @@ fi
 # SDK Compat, Eviction/OOM, HA/Multi-Module & 3-node Redis 7 Cluster
 if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "SDK Compat: redis-py (RESP2 & RESP3)" \
-    python3 ci/sdk_compat_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bitmap.so" "./$BUILD_DIR/redis_timeseries.so"
+    python3 ci/sdk_compat_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bitmap.so" "./$BUILD_DIR/redis_timeseries.so" "./$BUILD_DIR/redis_graph.so"
   launch_job "Config & TLS: native CONFIG REWRITE & Cluster mTLS" \
-    python3 ci/config_tls_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bitmap.so" "./$BUILD_DIR/redis_timeseries.so"
+    python3 ci/config_tls_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bitmap.so" "./$BUILD_DIR/redis_timeseries.so" "./$BUILD_DIR/redis_graph.so"
   launch_job "Search: maxmemory eviction & OOM" \
     python3 ci/search_eviction_oom_test.py "./$BUILD_DIR/redis_search.so"
   launch_job "Search: HA (PSYNC/AOF) & Multi-Module" \
@@ -206,6 +206,8 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
     env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/bitmap_soak_test.py "./$BUILD_DIR/redis_bitmap.so"
   launch_job "Soak: gemini-timeseries (${TS_SOAK_DURATION_SEC:-30}s)" \
     env SOAK_DURATION_SEC="${TS_SOAK_DURATION_SEC:-30}" python3 ci/timeseries_soak_test.py "./$BUILD_DIR/redis_timeseries.so"
+  launch_job "Soak: gemini-graph (${GRAPH_SOAK_DURATION_SEC:-30}s)" \
+    env SOAK_DURATION_SEC="${GRAPH_SOAK_DURATION_SEC:-30}" python3 ci/graph_soak_test.py "./$BUILD_DIR/redis_graph.so"
   launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP3)" \
     env SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" python3 ci/search_soak_test.py "./$BUILD_DIR/redis_search.so"
   launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP2)" \

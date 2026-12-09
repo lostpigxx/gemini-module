@@ -1077,6 +1077,7 @@ int CmdSubgraph(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   std::vector<std::string_view> seed_names;
   uint32_t depth = 2;
+  bool depth_explicit = false;
   Direction dir = Direction::kOut;
   std::vector<std::string_view> type_names;
   std::vector<std::string_view> label_names;
@@ -1100,6 +1101,7 @@ int CmdSubgraph(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &depth)) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid DEPTH");
       }
+      depth_explicit = true;
       i += 2;
     } else if (EqIgnoreCase(tok, "DIR")) {
       if (i + 1 >= argc || !ParseDirection(StrView(argv[i + 1]), &dir)) {
@@ -1143,8 +1145,13 @@ int CmdSubgraph(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
-  uint32_t depth_cap = GetGraphConfig().default_max_depth.load(std::memory_order_relaxed);
-  if (depth > depth_cap) depth = depth_cap;
+  uint32_t depth_cap = GetGraphConfig().max_depth.load(std::memory_order_relaxed);
+  if (depth > depth_cap) {
+    if (depth_explicit) {
+      return RedisModule_ReplyWithError(ctx, "ERR DEPTH exceeds configured GeminiGraph.max-depth");
+    }
+    depth = depth_cap;
+  }
 
   if (seed_names.empty()) {
     return RedisModule_ReplyWithError(ctx, "ERR SEEDS is required");
@@ -1224,7 +1231,9 @@ int CmdShortestPath(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   std::string_view dst_ext = StrView(argv[3]);
 
   ShortestPathQuery q;
-  q.max_depth = 10;
+  uint32_t sp_depth_cap = GetGraphConfig().max_depth.load(std::memory_order_relaxed);
+  q.max_depth = sp_depth_cap;
+  bool max_depth_explicit = false;
   std::vector<std::string_view> type_names;
 
   int i = 4;
@@ -1246,6 +1255,7 @@ int CmdShortestPath(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &q.max_depth)) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid MAX_DEPTH");
       }
+      max_depth_explicit = true;
       i += 2;
     } else if (EqIgnoreCase(tok, "WEIGHTED")) {
       q.weighted = true;
@@ -1260,8 +1270,12 @@ int CmdShortestPath(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
-  uint32_t sp_depth_cap = GetGraphConfig().default_max_depth.load(std::memory_order_relaxed);
-  if (q.max_depth > sp_depth_cap) q.max_depth = sp_depth_cap;
+  if (q.max_depth > sp_depth_cap) {
+    if (max_depth_explicit) {
+      return RedisModule_ReplyWithError(ctx, "ERR MAX_DEPTH exceeds configured GeminiGraph.max-depth");
+    }
+    q.max_depth = sp_depth_cap;
+  }
 
   RedisModuleKey* key = nullptr;
   bool replied_err = false;
@@ -1307,18 +1321,41 @@ int CmdShortestPath(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // 15. G.PPR key SEEDS n s1 [w1] ... [WEIGHTED_SEEDS] [DIR ...] [TYPES n ...]
 //     [AT ...] [ALPHA a] [ITER k] [TOPK k] [EXCLUDE_SEEDS]
 // ---------------------------------------------------------------------------
+// Validate whether trailing options starting at `pos` form valid G.PPR options containing WEIGHTED_SEEDS.
+bool HasWeightedSeedsOptionAfter(RedisModuleString** argv, int argc, int pos) {
+  bool found = false;
+  int p = pos;
+  while (p < argc) {
+    std::string_view tok = StrView(argv[p]);
+    if (EqIgnoreCase(tok, "WEIGHTED_SEEDS")) {
+      found = true;
+      ++p;
+    } else if (EqIgnoreCase(tok, "EXCLUDE_SEEDS")) {
+      ++p;
+    } else if (EqIgnoreCase(tok, "DIR") || EqIgnoreCase(tok, "AT") || EqIgnoreCase(tok, "ALPHA") ||
+               EqIgnoreCase(tok, "ITER") || EqIgnoreCase(tok, "TOPK")) {
+      if (p + 1 >= argc) return false;
+      p += 2;
+    } else if (EqIgnoreCase(tok, "TYPES")) {
+      uint32_t cnt = 0;
+      if (p + 1 >= argc || !ParseUint32(StrView(argv[p + 1]), &cnt) || !HasRemainingArgs(p + 2, argc, cnt, 1)) {
+        return false;
+      }
+      p += 2 + static_cast<int>(cnt);
+    } else if (EqIgnoreCase(tok, "SEEDS")) {
+      // Nested/repeated SEEDS after SEEDS is ambiguous; bail out conservatively.
+      return false;
+    } else {
+      return false;
+    }
+  }
+  return found;
+}
+
 int CmdPpr(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 4) return RedisModule_WrongArity(ctx);
 
-  // Pre-scan for WEIGHTED_SEEDS so SEEDS parsing knows stride (1 vs 2).
   bool weighted_seeds = false;
-  for (int k = 2; k < argc; ++k) {
-    if (EqIgnoreCase(StrView(argv[k]), "WEIGHTED_SEEDS")) {
-      weighted_seeds = true;
-      break;
-    }
-  }
-
   std::vector<std::pair<std::string_view, double>> seed_specs;
   PprQuery q;
   std::vector<std::string_view> type_names;
@@ -1328,16 +1365,27 @@ int CmdPpr(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     std::string_view tok = StrView(argv[i]);
     if (EqIgnoreCase(tok, "SEEDS")) {
       uint32_t cnt = 0;
-      uint32_t stride = weighted_seeds ? 2u : 1u;
-      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || cnt == 0 ||
-          !HasRemainingArgs(i + 2, argc, cnt, stride)) {
+      if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || cnt == 0) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid SEEDS");
+      }
+      // If WEIGHTED_SEEDS did not appear before SEEDS, check structurally if it follows the weighted payload.
+      bool use_weighted = weighted_seeds;
+      if (!use_weighted && HasRemainingArgs(i + 2, argc, cnt, 2)) {
+        int after_weighted = i + 2 + static_cast<int>(cnt * 2u);
+        if (HasWeightedSeedsOptionAfter(argv, argc, after_weighted)) {
+          use_weighted = true;
+          weighted_seeds = true;
+        }
+      }
+      uint32_t stride = use_weighted ? 2u : 1u;
+      if (!HasRemainingArgs(i + 2, argc, cnt, stride)) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid SEEDS");
       }
       i += 2;
       for (uint32_t j = 0; j < cnt; ++j) {
         std::string_view s = StrView(argv[i++]);
         double w = 1.0;
-        if (weighted_seeds) {
+        if (use_weighted) {
           if (!ParseDouble(StrView(argv[i++]), &w) || w <= 0.0) {
             return RedisModule_ReplyWithError(ctx, "ERR invalid seed weight");
           }
@@ -1345,6 +1393,7 @@ int CmdPpr(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         seed_specs.emplace_back(s, w);
       }
     } else if (EqIgnoreCase(tok, "WEIGHTED_SEEDS")) {
+      weighted_seeds = true;
       ++i;
     } else if (EqIgnoreCase(tok, "DIR")) {
       if (i + 1 >= argc || !ParseDirection(StrView(argv[i + 1]), &q.dir)) {
@@ -1530,11 +1579,13 @@ int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // 18. G.LOADCHUNK key chunk_idx total_chunks payload
 // ---------------------------------------------------------------------------
 constexpr size_t kMaxChunkStagingTotalBytes = 256ULL * 1024 * 1024;  // 256 MB cap
+constexpr int64_t kChunkStagingTimeoutMs = 60LL * 1000LL;             // 60s stale staging eviction
 
 struct ChunkStaging {
   int dbid = 0;
   uint32_t expected_idx = 0;
   uint32_t total = 0;
+  int64_t last_update_ms = 0;
   RmString buffer;
 };
 
@@ -1546,6 +1597,17 @@ struct ChunkStagingState {
 ChunkStagingState& GetChunkStagingState() {
   static ChunkStagingState state;
   return state;
+}
+
+void EvictExpiredChunkStaging(ChunkStagingState* st_state, int64_t now_ms) {
+  for (auto it = st_state->entries.begin(); it != st_state->entries.end();) {
+    if (now_ms - it->second.last_update_ms > kChunkStagingTimeoutMs) {
+      st_state->total_bytes -= it->second.buffer.size();
+      it = st_state->entries.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
@@ -1562,9 +1624,11 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   GetGraphMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
 
   int dbid = RedisModule_GetSelectedDb(ctx);
+  int64_t now_ms = RedisModule_Milliseconds();
   auto ksv = StrView(argv[1]);
   std::string skey = std::to_string(dbid) + ":" + std::string(ksv.data(), ksv.size());
   auto& st_state = GetChunkStagingState();
+  EvictExpiredChunkStaging(&st_state, now_ms);
 
   auto erase_staging = [&](const std::string& k) {
     auto it = st_state.entries.find(k);
@@ -1615,6 +1679,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     st.dbid = dbid;
     st.expected_idx = 1;
     st.total = total_chunks;
+    st.last_update_ms = now_ms;
     st.buffer.assign(payload.data(), payload.size());
     st_state.total_bytes += payload.size();
     st_state.entries.emplace(std::move(skey), std::move(st));
@@ -1635,6 +1700,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   it->second.buffer.append(payload.data(), payload.size());
   st_state.total_bytes += payload.size();
   it->second.expected_idx = chunk_idx + 1;
+  it->second.last_update_ms = now_ms;
 
   if (chunk_idx + 1 < total_chunks) {
     return RedisModule_ReplyWithSimpleString(ctx, "OK");

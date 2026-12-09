@@ -278,22 +278,42 @@ set old_after_del [redis_command $fd G.EDGE.GET g1 $e0]
 assert_eq [kv_get $old_after_del superseded_by] "(nil)" "superseded_by cleared after deleting replacement edge"
 
 # Malicious G.LOADCHUNK payload with huge num_nodes (0xFFFFFFFF) must fail cleanly
-set bad_payload [binary format iiiii 0x52474D47 1 0 0xFFFFFFFF 0]
+set bad_payload [binary format iiiiii 0x52474D47 1 0 0xFFFFFFFF 0 0]
 assert_err {redis_command $fd G.LOADCHUNK evil_key 0 1 $bad_payload} "corrupt" "malicious G.LOADCHUNK rejected"
 assert_eq [redis_command $fd EXISTS evil_key] 0 "no key created on corrupt G.LOADCHUNK"
+
+# Empty label rejected; max-depth cap error; PPR node named weighted_seeds not misparsed
+assert_err {redis_command $fd G.NODE.SET g1 bad_lbl_node LABELS 1 ""} "invalid argument" "empty label rejected"
+assert_err {redis_command $fd G.SUBGRAPH g1 SEEDS 1 alice DEPTH 99} "max-depth" "DEPTH exceeding max-depth rejected"
+assert_err {redis_command $fd G.SHORTESTPATH g1 alice db_pg MAX_DEPTH 99} "max-depth" "MAX_DEPTH exceeding max-depth rejected"
+
+assert_eq [redis_command $fd G.NODE.SET ppr_kw weighted_seeds LABELS 1 Entity] 1 "create node named weighted_seeds"
+redis_command $fd G.EDGE.ADD ppr_kw weighted_seeds target_n WEIGHTED_SEEDS AUTOCREATE
+set ppr_kw_res [redis_command $fd G.PPR ppr_kw SEEDS 1 weighted_seeds TYPES 1 WEIGHTED_SEEDS ITER 5 TOPK 5]
+assert_eq [llength $ppr_kw_res] 2 "PPR handles node/type literally named weighted_seeds"
+set ppr_kw_w [redis_command $fd G.PPR ppr_kw WEIGHTED_SEEDS SEEDS 1 weighted_seeds 2.0 ITER 5 TOPK 5]
+assert_eq [llength $ppr_kw_w] 2 "PPR supports WEIGHTED_SEEDS before SEEDS"
 
 # WRONGTYPE check
 assert_eq [redis_command $fd SET str_key hello] "OK" "SET string key"
 assert_err {redis_command $fd G.INFO str_key} "WRONGTYPE" "WRONGTYPE on string key"
 
-# 8. Multi-chunk AOF rewrite (> 64 KB graph) & Master-Replica PSYNC determinism
+# 8. Multi-chunk AOF rewrite (> 64 KB graph), EdgeId stability with holes, & Master-Replica PSYNC determinism
 for {set k 0} {$k < 600} {incr k} {
   redis_command $fd G.NODE.SET big_g "node_$k" LABELS 1 Entity PROPS 1 payload "long_property_value_for_chunk_testing_$k"
 }
 for {set k 0} {$k < 599} {incr k} {
   redis_command $fd G.EDGE.ADD big_g "node_$k" "node_[expr {$k + 1}]" NEXT WEIGHT 1.5
 }
+# Delete low edge IDs to create holes before PSYNC and BGREWRITEAOF
+assert_eq [redis_command $fd G.EDGE.DEL big_g 0 1 2] 3 "delete edges 0,1,2 to create holes"
 set big_pre_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]
+
+# Verify COPY preserves EdgeId 598 even with holes at 0..2
+assert_eq [redis_command $fd COPY big_g big_g_copy] 1 "COPY big_g with holes"
+set copy_e598 [redis_command $fd G.EDGE.GET big_g_copy 598]
+assert_eq [kv_get $copy_e598 id] 598 "COPY preserves EdgeId 598 despite holes"
+redis_command $fd DEL big_g_copy
 
 # Start a replica attached to current server (pid3)
 set rport [find_free_port]
@@ -303,7 +323,9 @@ set rpid [exec $server_bin --port $rport --dir $rtmpdir --save "" --appendonly n
   --replicaof 127.0.0.1 $port --loadmodule $module_path --loglevel warning >& $rtmpdir/redis.log &]
 assert_true [wait_for_server $rport] "start replica"
 
-# Issue live replicated commands with wall-clock timestamps (*) & defaults
+# Issue live replicated commands: mutate high EdgeId 598 after holes, plus wall-clock timestamps (*)
+assert_eq [redis_command $fd G.EDGE.SET big_g 598 WEIGHT 4.25] "OK" "mutate EdgeId 598 on master with holes"
+set big_pre_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]
 set re0 [redis_command $fd G.EDGE.ADD repl_g u1 p1 WORKS_ON VALID_FROM * AUTOCREATE]
 after 5
 set re1 [redis_command $fd G.EDGE.SUPERSEDE repl_g $re0 u1 p2 WORKS_ON AUTOCREATE]
@@ -325,6 +347,8 @@ set rfd [redis_connect 127.0.0.1 $rport]
 set m_big_d [redis_command $fd DEBUG DIGEST-VALUE big_g]
 set r_big_d [redis_command $rfd DEBUG DIGEST-VALUE big_g]
 assert_eq $r_big_d $m_big_d "replica big_g digest matches master"
+set r_e598 [redis_command $rfd G.EDGE.GET big_g 598]
+assert_eq [kv_get $r_e598 weight] "4.25" "replica preserved EdgeId 598 and applied incremental G.EDGE.SET"
 
 set m_repl_d [redis_command $fd DEBUG DIGEST-VALUE repl_g]
 set r_repl_d [redis_command $rfd DEBUG DIGEST-VALUE repl_g]
@@ -335,9 +359,11 @@ catch {exec kill $rpid}
 after 150
 file delete -force $rtmpdir
 
-# Trigger multi-chunk BGREWRITEAOF on big_g and restart from AOF
+# Trigger multi-chunk BGREWRITEAOF on big_g, then issue incremental G.EDGE.SET on EdgeId 598, and restart from AOF
 assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "multi-chunk BGREWRITEAOF"
 after 600
+assert_eq [redis_command $fd G.EDGE.SET big_g 598 WEIGHT 7.75] "OK" "post-rewrite G.EDGE.SET on EdgeId 598"
+set big_pre_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]
 close $fd
 catch {exec kill $pid3}
 after 200
@@ -349,6 +375,8 @@ assert_true [wait_for_server $port] "restart from multi-chunk AOF"
 set fd [redis_connect 127.0.0.1 $port]
 set big_post_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]
 assert_eq $big_post_digest $big_pre_digest "multi-chunk AOF reload digest matches"
+set aof_e598 [redis_command $fd G.EDGE.GET big_g 598]
+assert_eq [kv_get $aof_e598 weight] "7.75" "AOF reload preserved EdgeId 598 and replayed incremental G.EDGE.SET"
 
 close $fd
 catch {exec kill $pid4}

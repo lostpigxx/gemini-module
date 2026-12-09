@@ -35,12 +35,12 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
 
   if (RedisModule_RegisterNumericConfig && RedisModule_LoadConfigs) {
     if (RedisModule_RegisterNumericConfig(
-            ctx, "default-max-depth", 6, REDISMODULE_CONFIG_DEFAULT, 1, 64,
+            ctx, "max-depth", 10, REDISMODULE_CONFIG_DEFAULT, 1, 64,
             [](const char*, void*) -> long long {
-              return static_cast<long long>(GetGraphConfig().default_max_depth.load(std::memory_order_relaxed));
+              return static_cast<long long>(GetGraphConfig().max_depth.load(std::memory_order_relaxed));
             },
             [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetGraphConfig().default_max_depth.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
+              GetGraphConfig().max_depth.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
               return REDISMODULE_OK;
             },
             nullptr, nullptr) != REDISMODULE_OK) {

@@ -2,9 +2,46 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace gemini_graph {
+
+namespace {
+
+struct WeightedNeighbor {
+  NodeId dst;
+  double weight;
+};
+
+struct PprScratch {
+  std::vector<double> seed_weights;
+  std::vector<double> scores;
+  std::vector<double> next_scores;
+  std::vector<uint32_t> touched_epoch;
+  uint32_t epoch = 0;
+
+  std::vector<NodeId> seed_ids;
+  std::vector<NodeId> active;
+  std::vector<NodeId> next_active;
+  std::vector<WeightedNeighbor> scratch_nbrs;
+  std::vector<NodeId> scratch_unit_nbrs;
+
+  void EnsureCapacity(size_t n, uint32_t iterations) {
+    if (scores.size() < n) {
+      seed_weights.resize(n, 0.0);
+      scores.resize(n, 0.0);
+      next_scores.resize(n, 0.0);
+      touched_epoch.resize(n, 0);
+    }
+    if (epoch > std::numeric_limits<uint32_t>::max() - iterations - 2u) {
+      std::fill(touched_epoch.begin(), touched_epoch.end(), 0u);
+      epoch = 0;
+    }
+  }
+};
+
+}  // namespace
 
 std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
   std::vector<PprResultItem> out;
@@ -12,10 +49,24 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
   if (n == 0 || q.seeds.empty() || q.top_k == 0 || q.iterations == 0) return out;
   if (q.alpha <= 0.0 || q.alpha >= 1.0) return out;
 
+  // Reuse thread-local flat buffers to keep small-frontier queries O(active) even on large sparse graphs.
+  thread_local PprScratch sc;
+  sc.EnsureCapacity(n, q.iterations);
+  auto& seed_weights = sc.seed_weights;
+  auto& scores = sc.scores;
+  auto& next_scores = sc.next_scores;
+  auto& touched_epoch = sc.touched_epoch;
+  auto& seed_ids = sc.seed_ids;
+  auto& active = sc.active;
+  auto& next_active = sc.next_active;
+  auto& scratch_nbrs = sc.scratch_nbrs;
+  auto& scratch_unit_nbrs = sc.scratch_unit_nbrs;
+
+  seed_ids.clear();
+  active.clear();
+  next_active.clear();
+
   // Compact normalized personalization vector over valid seeds.
-  std::vector<double> seed_weights(n, 0.0);
-  std::vector<NodeId> seed_ids;
-  seed_ids.reserve(q.seeds.size());
   double seed_w_sum = 0.0;
   for (const auto& [nid, w] : q.seeds) {
     if (nid >= n || !g.GetNodeById(nid) || !std::isfinite(w) || w <= 0.0) continue;
@@ -23,40 +74,21 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
     seed_weights[nid] += w;
     seed_w_sum += w;
   }
-  if (seed_ids.empty() || seed_w_sum <= 0.0) return out;
+  if (seed_ids.empty() || seed_w_sum <= 0.0) {
+    for (NodeId sid : seed_ids) seed_weights[sid] = 0.0;
+    return out;
+  }
   for (NodeId sid : seed_ids) {
     seed_weights[sid] /= seed_w_sum;
-  }
-
-  // Flat O(1) arrays with sparse active-frontier tracking:
-  // Avoids hash map probing overhead while still only touching active nodes.
-  std::vector<double> scores(n, 0.0);
-  std::vector<double> next_scores(n, 0.0);
-  std::vector<uint32_t> touched_epoch(n, 0);
-  std::vector<NodeId> active;
-  std::vector<NodeId> next_active;
-  active.reserve(seed_ids.size() * 4);
-  next_active.reserve(seed_ids.size() * 4);
-
-  for (NodeId sid : seed_ids) {
     scores[sid] = seed_weights[sid];
     active.push_back(sid);
   }
 
-  struct WeightedNeighbor {
-    NodeId dst;
-    double weight;
-  };
-  std::vector<WeightedNeighbor> scratch_nbrs;
-  std::vector<NodeId> scratch_unit_nbrs;
-  scratch_nbrs.reserve(32);
-  scratch_unit_nbrs.reserve(32);
   const bool unit_weight_fast = g.AllUnitWeight();
 
-  uint32_t epoch = 0;
   auto AddNextScore = [&](NodeId dst, double delta) {
-    if (touched_epoch[dst] != epoch) {
-      touched_epoch[dst] = epoch;
+    if (touched_epoch[dst] != sc.epoch) {
+      touched_epoch[dst] = sc.epoch;
       next_scores[dst] = delta;
       next_active.push_back(dst);
     } else {
@@ -65,7 +97,7 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
   };
 
   for (uint32_t iter = 0; iter < q.iterations; ++iter) {
-    ++epoch;
+    ++sc.epoch;
     next_active.clear();
     double dangling_mass = 0.0;
 
@@ -155,10 +187,15 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
 
   out.reserve(active.size());
   for (NodeId nid : active) {
+    double s = scores[nid];
+    scores[nid] = 0.0;
     if (q.exclude_seeds && seed_weights[nid] > 0.0) continue;
-    if (scores[nid] > 0.0) {
-      out.push_back(PprResultItem{nid, scores[nid]});
+    if (s > 0.0) {
+      out.push_back(PprResultItem{nid, s});
     }
+  }
+  for (NodeId sid : seed_ids) {
+    seed_weights[sid] = 0.0;
   }
 
   auto cmp = [&](const PprResultItem& a, const PprResultItem& b) {

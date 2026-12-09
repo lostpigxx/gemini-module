@@ -18,7 +18,7 @@ inline constexpr int kGraphRdbEncVer = 1;
 extern RedisModuleType* GraphModuleType;
 
 struct GraphModuleConfig {
-  std::atomic<uint32_t> default_max_depth{6};
+  std::atomic<uint32_t> max_depth{10};
   std::atomic<uint32_t> default_max_nodes{1000};
   std::atomic<uint32_t> default_max_edges{5000};
   std::atomic<uint32_t> default_ppr_max_iters{50};

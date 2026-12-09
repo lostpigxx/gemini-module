@@ -229,17 +229,20 @@ void EncodeGraph(const Graph& g, std::string* out) {
   const auto& edges = g.Edges();
   const auto& syms = g.Symbols();
 
-  // Build dense remaps for alive nodes and alive edges.
+  // Build dense remap for alive nodes; preserve original EdgeIds so incremental AOF / PSYNC / COPY stay aligned.
   std::vector<NodeId> node_remap(nodes.size(), kInvalidNodeId);
   uint32_t alive_nodes = 0;
   for (NodeId i = 0; i < nodes.size(); ++i) {
     if (nodes[i].alive) node_remap[i] = alive_nodes++;
   }
 
-  std::vector<EdgeId> edge_remap(edges.size(), kInvalidEdgeId);
   uint32_t alive_edges = 0;
+  uint32_t edge_slot_count = 0;
   for (EdgeId i = 0; i < edges.size(); ++i) {
-    if (edges[i].alive) edge_remap[i] = alive_edges++;
+    if (edges[i].alive) {
+      ++alive_edges;
+      edge_slot_count = i + 1;
+    }
   }
 
   AppendU32(out, kGraphCodecMagic);
@@ -247,6 +250,7 @@ void EncodeGraph(const Graph& g, std::string* out) {
   AppendU32(out, syms.Size());
   AppendU32(out, alive_nodes);
   AppendU32(out, alive_edges);
+  AppendU32(out, edge_slot_count);
 
   // Symbol table
   for (uint32_t i = 0; i < syms.Size(); ++i) {
@@ -265,10 +269,11 @@ void EncodeGraph(const Graph& g, std::string* out) {
     AppendProps(out, nr.props);
   }
 
-  // Active edges
-  for (EdgeId i = 0; i < edges.size(); ++i) {
+  // Active edges (original EdgeId preserved)
+  for (EdgeId i = 0; i < edge_slot_count; ++i) {
     if (!edges[i].alive) continue;
     const EdgeRecord& er = edges[i];
+    AppendU32(out, i);
     AppendU32(out, node_remap[er.src]);
     AppendU32(out, node_remap[er.dst]);
     AppendU32(out, er.type_id);
@@ -276,11 +281,11 @@ void EncodeGraph(const Graph& g, std::string* out) {
     AppendI64(out, er.temporal.valid_from_ms);
     AppendI64(out, er.temporal.valid_to_ms);
     AppendI64(out, er.temporal.created_ms);
-    EdgeId remapped_sup = kInvalidEdgeId;
-    if (er.superseded_by != kInvalidEdgeId && er.superseded_by < edge_remap.size()) {
-      remapped_sup = edge_remap[er.superseded_by];
+    EdgeId sup = er.superseded_by;
+    if (sup != kInvalidEdgeId && (sup >= edge_slot_count || !edges[sup].alive)) {
+      sup = kInvalidEdgeId;
     }
-    AppendU32(out, remapped_sup);
+    AppendU32(out, sup);
     AppendProps(out, er.props);
   }
 }
@@ -292,8 +297,9 @@ GraphErr DecodeGraph(std::string_view data, Graph* out) {
   uint32_t num_syms = 0;
   uint32_t num_nodes = 0;
   uint32_t num_edges = 0;
+  uint32_t edge_slot_count = 0;
   if (!r.ReadU32(&magic) || !r.ReadU32(&version) || !r.ReadU32(&num_syms) || !r.ReadU32(&num_nodes) ||
-      !r.ReadU32(&num_edges)) {
+      !r.ReadU32(&num_edges) || !r.ReadU32(&edge_slot_count)) {
     return GraphErr::kCorruptData;
   }
   if (magic != kGraphCodecMagic || version != kGraphCodecVersion) {
@@ -301,17 +307,28 @@ GraphErr DecodeGraph(std::string_view data, Graph* out) {
   }
 
   // Bound counts against remaining payload size before reserve() to prevent OOM abort.
-  // Min bytes: symbol >= 4B, node >= 12B (ext_len+lbl_cnt+prop_cnt), edge >= 52B.
-  if (num_syms > r.Remaining() / 4 || num_nodes > r.Remaining() / 12 || num_edges > r.Remaining() / 52) {
+  // Min bytes: symbol >= 4B, node >= 12B (ext_len+lbl_cnt+prop_cnt), edge >= 56B (eid+src+dst+type+w+3*ts+sup+prop_cnt).
+  if (num_syms > r.Remaining() / 4 || num_nodes > r.Remaining() / 12 || num_edges > r.Remaining() / 56) {
     return GraphErr::kCorruptData;
   }
+  constexpr uint32_t kMaxEdgeSlotCount = 16u * 1024u * 1024u;
+  if (num_edges == 0) {
+    if (edge_slot_count != 0) return GraphErr::kCorruptData;
+  } else {
+    uint64_t max_sparse_slots = std::max<uint64_t>(static_cast<uint64_t>(num_edges) * 1024ULL, 65536ULL);
+    if (edge_slot_count < num_edges || edge_slot_count > kMaxEdgeSlotCount || edge_slot_count > max_sparse_slots) {
+      return GraphErr::kCorruptData;
+    }
+  }
 
-  out->RestoreBegin(num_syms, num_nodes, num_edges);
+  out->RestoreBegin(num_syms, num_nodes, num_edges, edge_slot_count);
   for (uint32_t i = 0; i < num_syms; ++i) {
     std::string_view s;
     if (!r.ReadBytes(&s)) return GraphErr::kCorruptData;
     out->Symbols().Intern(s);
   }
+  // Reject duplicate symbols that would shrink SymbolTable below num_syms.
+  if (out->Symbols().Size() != num_syms) return GraphErr::kCorruptData;
 
   for (uint32_t i = 0; i < num_nodes; ++i) {
     std::string_view ext_id;
@@ -334,28 +351,34 @@ GraphErr DecodeGraph(std::string_view data, Graph* out) {
     if (err != GraphErr::kOk) return err;
   }
 
+  EdgeId prev_eid = 0;
   for (uint32_t i = 0; i < num_edges; ++i) {
+    EdgeId eid = kInvalidEdgeId;
     NodeId src = kInvalidNodeId;
     NodeId dst = kInvalidNodeId;
     SymId type_id = kInvalidSymId;
     double weight = 1.0;
     TemporalSpan ts;
     EdgeId sup = kInvalidEdgeId;
-    if (!r.ReadU32(&src) || !r.ReadU32(&dst) || !r.ReadU32(&type_id) || !r.ReadDouble(&weight) ||
+    if (!r.ReadU32(&eid) || !r.ReadU32(&src) || !r.ReadU32(&dst) || !r.ReadU32(&type_id) || !r.ReadDouble(&weight) ||
         !r.ReadI64(&ts.valid_from_ms) || !r.ReadI64(&ts.valid_to_ms) || !r.ReadI64(&ts.created_ms) ||
         !r.ReadU32(&sup)) {
       return GraphErr::kCorruptData;
     }
+    if (eid >= edge_slot_count) return GraphErr::kCorruptData;
+    if (i > 0 && eid <= prev_eid) return GraphErr::kCorruptData;  // Enforce strictly ascending unique EdgeIds.
+    prev_eid = eid;
     if (type_id >= num_syms) return GraphErr::kCorruptData;
-    if (sup != kInvalidEdgeId && sup >= num_edges) return GraphErr::kCorruptData;
+    if (sup != kInvalidEdgeId && (sup >= edge_slot_count || sup == eid)) return GraphErr::kCorruptData;
     RmVector<PropEntry> props;
     if (!ReadProps(&r, num_syms, &props)) return GraphErr::kCorruptData;
-    GraphErr err = out->RestoreEdge(src, dst, type_id, weight, ts, sup, std::move(props));
+    GraphErr err = out->RestoreEdge(eid, src, dst, type_id, weight, ts, sup, std::move(props));
     if (err != GraphErr::kOk) return err;
   }
 
+  if (num_edges > 0 && prev_eid + 1 != edge_slot_count) return GraphErr::kCorruptData;
   if (!r.AtEnd()) return GraphErr::kCorruptData;
-  out->LinkSupersededBackPointers();
+  out->FinalizeRestore();
   return GraphErr::kOk;
 }
 

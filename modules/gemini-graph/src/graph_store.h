@@ -110,12 +110,13 @@ class Graph {
 
   // Bulk restore helpers for RDB / G.LOADCHUNK codec
   void Clear() noexcept;
-  GraphErr RestoreBegin(uint32_t num_symbols, uint32_t num_nodes, uint32_t num_edges);
+  GraphErr RestoreBegin(uint32_t num_symbols, uint32_t num_nodes, uint32_t num_edges,
+                        uint32_t edge_slot_count = 0);
   GraphErr RestoreNode(std::string_view ext_id, const RmVector<SymId>& labels, RmVector<PropEntry> props,
                        NodeId* out_id = nullptr);
-  GraphErr RestoreEdge(NodeId src, NodeId dst, SymId type_id, double weight, const TemporalSpan& temporal,
-                       EdgeId superseded_by, RmVector<PropEntry> props, EdgeId* out_id = nullptr);
-  void LinkSupersededBackPointers() noexcept;
+  GraphErr RestoreEdge(EdgeId edge_id, NodeId src, NodeId dst, SymId type_id, double weight,
+                       const TemporalSpan& temporal, EdgeId superseded_by, RmVector<PropEntry> props);
+  void FinalizeRestore() noexcept;
 
   // Introspection & lifecycle
   uint64_t NodeCount() const noexcept { return node_count_; }
@@ -142,6 +143,8 @@ class Graph {
   void MaybeCompactAdj(RmVector<AdjEntry>* adj, uint32_t* dead_count);
   void DecrementEdgeTypeCount(SymId type_id);
   void UnlinkSupersededLinks(EdgeId eid) noexcept;
+  void PushFreeEdge(EdgeId eid);
+  EdgeId PopFreeEdge();
 
   SymbolTable symbols_;
   ExtIdMap ext_to_id_;

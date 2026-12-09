@@ -444,6 +444,50 @@ def test_timeseries_sdk(r: redis.Redis, protocol: int) -> None:
     assert ts.queryindex(["env=stage"]) == ["sdk:ts:1"]
 
 
+def _as_map(val, protocol: int) -> dict:
+    if protocol == 3:
+        assert isinstance(val, dict), f"Expected RESP3 dict, got {type(val).__name__}: {val!r}"
+        return val
+    assert isinstance(val, list), f"Expected RESP2 list, got {type(val).__name__}: {val!r}"
+    return dict(zip(val[0::2], val[1::2]))
+
+
+def test_graph_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
+    k = "sdk:graph:1"
+    assert r.execute_command("G.NODE.SET", k, "alice", "LABELS", 1, "Person", "PROPS", 2, "name", "Alice", "age", 30) == 1
+    assert r.execute_command("G.NODE.EXISTS", k, "alice") == 1
+    node = _as_map(r.execute_command("G.NODE.GET", k, "alice"), protocol)
+    assert node["id"] == "alice" and "Person" in node["labels"]
+
+    e0 = r.execute_command("G.EDGE.ADD", k, "alice", "proj_a", "WORKS_ON", "VALID_FROM", 1000, "WEIGHT", "1.0", "AUTOCREATE")
+    e1 = r.execute_command("G.EDGE.SUPERSEDE", k, e0, "alice", "proj_b", "WORKS_ON", "AT", 2000, "WEIGHT", "1.0", "AUTOCREATE")
+    r.execute_command("G.EDGE.ADD", k, "proj_b", "svc_auth", "DEPENDS_ON", "WEIGHT", "1.0", "AUTOCREATE")
+    r.execute_command("G.EDGE.ADD", k, "svc_auth", "db_pg", "DEPENDS_ON", "WEIGHT", "2.0", "AUTOCREATE")
+    r.execute_command("G.EDGE.ADD", k, "proj_b", "db_pg", "DEPENDS_ON", "WEIGHT", "10.0", "AUTOCREATE")
+
+    cur_nbrs = r.execute_command("G.NEIGHBORS", k, "alice", "DIR", "OUT")
+    assert len(cur_nbrs) == 1 and _as_map(cur_nbrs[0], protocol)["node"] == "proj_b"
+    hist_nbrs = r.execute_command("G.NEIGHBORS", k, "alice", "DIR", "OUT", "AT", 1500)
+    assert len(hist_nbrs) == 1 and _as_map(hist_nbrs[0], protocol)["node"] == "proj_a"
+
+    sub = _as_map(r.execute_command("G.SUBGRAPH", k, "SEEDS", 1, "alice", "DEPTH", 2, "DIR", "OUT"), protocol)
+    assert len(sub["nodes"]) == 4 and int(sub["truncated"]) == 0
+
+    sp = _as_map(r.execute_command("G.SHORTESTPATH", k, "proj_b", "db_pg", "WEIGHTED"), protocol)
+    assert int(sp["found"]) == 1 and int(sp["length"]) == 2 and float(sp["total_weight"]) == 3.0
+
+    ppr = r.execute_command("G.PPR", k, "SEEDS", 1, "alice", "1.0", "WEIGHTED_SEEDS", "ITER", 20, "TOPK", 5, "EXCLUDE_SEEDS")
+    assert len(ppr) == 3 and ppr[0][0] == "proj_b"
+
+    ginfo = _as_map(r.execute_command("G.INFO", k), protocol)
+    assert int(ginfo["active_edge_count"]) == 4 and int(ginfo["expired_edge_count"]) == 1
+    assert int(ginfo["edge_count"]) == 5 and int(ginfo["memory_bytes"]) > 0
+
+    info_raw = r_raw.execute_command("INFO", "GeminiGraph")
+    info_text = info_raw.decode("utf-8", errors="replace") if isinstance(info_raw, (bytes, bytearray)) else str(info_raw)
+    assert "GmGraph--" in info_text or "gmgraph--" in info_text.lower()
+
+
 def run_protocol(port: int, protocol: int) -> None:
     print(f"\n--- Running redis-py {redis.__version__} SDK compat (RESP{protocol}) ---")
     r = redis.Redis(
@@ -471,6 +515,8 @@ def run_protocol(port: int, protocol: int) -> None:
         print(f"  PASS: gemini-bitmap SDK (RB.* 64-bit / SIMD / RESP3 Map) [RESP{protocol}]")
         test_timeseries_sdk(r, protocol)
         print(f"  PASS: gemini-timeseries SDK (TS.* Gorilla / Rules / Index) [RESP{protocol}]")
+        test_graph_sdk(r, r_raw, protocol)
+        print(f"  PASS: gemini-graph SDK (G.* Bi-Temporal / Subgraph / PPR / RESP3 Map) [RESP{protocol}]")
     finally:
         r_raw.close()
         r.close()
@@ -490,8 +536,13 @@ def main() -> int:
         if len(sys.argv) > 5
         else os.path.join(os.path.dirname(search_so) or "./build", "redis_timeseries.so")
     )
+    graph_so = (
+        sys.argv[6]
+        if len(sys.argv) > 6
+        else os.path.join(os.path.dirname(search_so) or "./build", "redis_graph.so")
+    )
 
-    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so):
+    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so):
         if not os.path.exists(p):
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
@@ -500,7 +551,7 @@ def main() -> int:
     workdir = tempfile.mkdtemp(prefix="gemini_sdk_compat_")
     proc = None
     try:
-        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so, ts_so], workdir)
+        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so], workdir)
         run_protocol(port, 2)
         run_protocol(port, 3)
         print("\nAll redis-py SDK compatibility tests PASSED (RESP2 & RESP3)!")

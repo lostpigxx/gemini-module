@@ -30,6 +30,6 @@
    - `G.EDGE.SUPERSEDE` 原子失效旧边并写入新边，同时保留完整历史时间切片（`AT <ts>` / `AT ALL`）。
    - 所有带 `*` 或默认当前时间的写命令在主节点解析为具体毫秒整数后经 `RedisModule_Replicate` 广播，确保主从 `PSYNC` 一致性。
 3. **持久化与表示无关摘要**：
-   - RDB 保存压缩重排后的紧凑 `GMGR` v1 流，加载时直接重建零空洞槽位与索引。
+   - RDB 保存紧凑 `GMGR` v1 流，节点槽位密集重排，同时保留存活边的原始 `EdgeId`（配合最小堆 `free_edges_` 确定性复用），确保 RDB 重载、AOF 重写增量重放、`COPY` 与 `PSYNC` 主从复制下 `EdgeId` 严格一致。
    - AOF 重写将二进制流按 64 KB 切分为 `G.LOADCHUNK` 命令。
    - `DEBUG DIGEST` 按 `ext_id` 与边规范序计算 128-bit 摘要，确保 `COPY`、RDB 重载、AOF 重放与主从复制后摘要严格一致。
