@@ -4,6 +4,8 @@ All notable changes to `gemini-module` are documented in this file.
 
 ## [Unreleased]
 
+## [v1.5.0] - 2026-12-09
+
 ### gemini-graph (`gemini_graph.so`)
 - **Clean-Room Bi-Temporal Property Graph Module**: Added `gemini_graph.so` (`GeminiGraph`, RDB type `GmGraph--`) with 18 `G.*` commands designed for AI Agent memory and GraphRAG — compact `uint32_t` IDs, `SymbolTable` string interning, 24-byte SSO `PropValue`, and 16-byte dual adjacency lists (`OUT` + `IN`) with automatic dead-entry compaction.
 - **Bi-Temporal Modeling & Graph Retrieval**: First-class edge intervals (`VALID_FROM`/`VALID_TO`), time-slicing (`AT <ts>` / `AT ALL` / `CURRENT`), `G.EDGE.EXPIRE`, atomic `G.EDGE.SUPERSEDE`, bounded multi-seed `G.SUBGRAPH`, BFS/Dijkstra `G.SHORTESTPATH`, and active-frontier `G.PPR` (`WEIGHTED_SEEDS` + 3.3× unit-weight fast path, composable with `gemini-search` `FT.HYBRID`).
@@ -18,7 +20,7 @@ All notable changes to `gemini-module` are documented in this file.
 - **Unified Library Naming (`gemini_*.so`) & Build Versioning**: Renamed all 6 module CMake targets and shared libraries from `redis_*.so` to `gemini_*.so` (`gemini_bloom.so`, `gemini_json.so`, `gemini_search.so`, `gemini_bitmap.so`, `gemini_timeseries.so`, `gemini_graph.so`) and added generated `gemini_version.h` to expose consistent `version` and `git_sha` across `MODULE LIST` and `INFO Gemini*`.
 - **Native `CONFIG GET/SET` & `CONFIG REWRITE` Persistence**: Registered standard Redis 7 / Valkey 9 module configs (`RedisModule_Register*Config` + `RedisModule_LoadConfigs`) across all 6 modules (`GeminiBloom.*`, `GeminiJSON.*`, `GeminiBitmap.*`, `GeminiSearch.*`, `GeminiTimeSeries.*`, `GeminiGraph.*`), keeping `FT.CONFIG` and `CONFIG SET GeminiSearch.*` synchronized while preserving legacy module load-argument compatibility.
 - **Optional Cluster RPC TLS / mTLS (`gemini-search`, Phase 80)**: Added non-blocking OpenSSL TLS 1.2+/mTLS support to `ClusterRpcServer` and `ClusterRpcClient` (`GeminiSearch.cluster-tls-enabled`, `cluster-tls-cert-file`, `cluster-tls-key-file`, `cluster-tls-ca-file`, `cluster-tls-auth-clients`, plus legacy `CLUSTER_TLS_*` load args), exposed `cluster_rpc_tls` in `INFO GeminiSearch`, added GTest `ClusterRpcTest.TlsMtlsRoundTripAndRejectPlaintextOrUntrusted`, and added `ci/config_tls_test.py` (wired into `ci/run_tests.sh`) covering 6-module `CONFIG REWRITE` and 3-node Cluster mTLS.
-- **Multi-Module Benchmarks & Integration**: Added `gemini-bitmap` vs Redis Native Bitmap head-to-head benchmark (`ci/head_to_head_bench.py --only-bitmap` + `doc/benchmarks/bitmap_comparison.svg`), expanded `ci/sdk_compat_test.py` and `ci/config_tls_test.py` to all 6 modules, expanded `ci/soak_full/` to 5 modules (`json`/`bloom`/`search`/`bitmap`/`timeseries`), and added cross-engine `Redis 7.2.11 → Valkey 9` RDB upgrade + live `PSYNC` test (`ci/cross_engine_migrate_test.py`).
+- **Multi-Module Benchmarks & Integration**: Added per-module Head-to-Head benchmarks with full `Redis Stack 7.2.0` (`RedisBloom`/`RedisJSON`/`RediSearch`/`RedisTimeSeries`) and `gemini-bitmap` vs Redis Native Bitmap comparisons (`doc/benchmarks/head_to_head_report.md`), expanded `ci/sdk_compat_test.py` and `ci/config_tls_test.py` to all 6 modules, expanded `ci/soak_full/` to all 6 modules (`json`/`bloom`/`search`/`bitmap`/`timeseries`/`graph`), and added cross-engine `Redis 7.2.11 → Valkey 9` RDB upgrade + live `PSYNC` test (`ci/cross_engine_migrate_test.py`).
 
 ## [v1.4.0] - 2026-12-08
 
