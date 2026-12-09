@@ -86,6 +86,10 @@ def step_bitmap(
         r.execute_command("RB.ADD", key, *vals)
         if (idx % 5) != 1:
             shadow.put(key, "bitmap", "gold" if (idx % 5 == 0) else "evc", 1)
+        elif shadow.get(key) is None:
+            ttl = rng.randint(60, 300)
+            r.expire(key, ttl)
+            shadow.put(key, "bitmap", "vol", 1, ttl_deadline=time.time() + ttl)
         journal.record(f"w{worker_id}", "RB.ADD", key, str(len(vals)))
         return "bitmap.add"
 
@@ -97,6 +101,10 @@ def step_bitmap(
         r.execute_command(cmd, key, start, end)
         if (idx % 5) != 1:
             shadow.put(key, "bitmap", "gold" if (idx % 5 == 0) else "evc", 1)
+        elif shadow.get(key) is None:
+            ttl = rng.randint(60, 300)
+            r.expire(key, ttl)
+            shadow.put(key, "bitmap", "vol", 1, ttl_deadline=time.time() + ttl)
         journal.record(f"w{worker_id}", cmd, key, f"{start}:{end}")
         return "bitmap.range_write"
 

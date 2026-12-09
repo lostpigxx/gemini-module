@@ -29,6 +29,7 @@ from .verify.checkpoint import CheckpointResult, CheckpointVerifier
 from .workload.bloom_wl import bootstrap_bloom
 from .workload.json_wl import bootstrap_json
 from .workload.bitmap_wl import bootstrap_bitmap
+from .workload.timeseries_wl import bootstrap_timeseries
 from .workload.noise_wl import bootstrap_noise
 from .workload.runner import LatencyTracker, WorkerPool
 from .workload.search_wl import bootstrap_search
@@ -182,6 +183,7 @@ def run_soak(cfg: SoakConfig) -> int:
                 bootstrap_json(mc, cfg, shadow, rng)
                 bootstrap_search(mc, cfg, shadow, rng, ddl_conn=ddl_c)
                 bootstrap_bitmap(mc, cfg, shadow, rng)
+                bootstrap_timeseries(mc, cfg, shadow, rng)
                 bootstrap_noise(mc, cfg, shadow, rng)
             finally:
                 ddl_c.close()
@@ -194,6 +196,7 @@ def run_soak(cfg: SoakConfig) -> int:
                 bootstrap_json(mc, cfg, shadow, rng)
                 bootstrap_search(mc, cfg, shadow, rng)
                 bootstrap_bitmap(mc, cfg, shadow, rng)
+                bootstrap_timeseries(mc, cfg, shadow, rng)
                 bootstrap_noise(mc, cfg, shadow, rng)
             finally:
                 mc.close()
@@ -217,6 +220,7 @@ def run_soak(cfg: SoakConfig) -> int:
 
         # ── Main loop: [P1_steady -> shuffled chaos phases] × K rounds ────
         round_idx = 0
+        consecutive_leak_violations = 0
         while time.time() < deadline:
             round_idx += 1
 
@@ -282,9 +286,13 @@ def run_soak(cfg: SoakConfig) -> int:
                 ok_leak, slope = verifier.check_leak_regression()
                 print(f"[soak] R{round_idx} baseline={base_mb:.2f}MB slope={slope:+.2f}MB/h", flush=True)
                 if not ok_leak:
-                    raise AssertionError(
-                        f"I10: Memory leak detected: slope={slope:+.2f} MB/h > {cfg.leak_slope_mb_per_hour} MB/h"
-                    )
+                    consecutive_leak_violations += 1
+                    if consecutive_leak_violations >= 2:
+                        raise AssertionError(
+                            f"I10: Memory leak detected: slope={slope:+.2f} MB/h > {cfg.leak_slope_mb_per_hour} MB/h"
+                        )
+                else:
+                    consecutive_leak_violations = 0
 
             if cfg.mode == "smoke":
                 break

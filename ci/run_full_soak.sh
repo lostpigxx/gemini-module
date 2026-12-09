@@ -46,11 +46,11 @@ if [ -z "$PYTHON_BIN" ]; then
   exit 2
 fi
 
-# Ensure all 4 modules are built
-if [ ! -f "$BUILD_DIR/redis_json.so" ] || [ ! -f "$BUILD_DIR/redis_bloom.so" ] || [ ! -f "$BUILD_DIR/redis_search.so" ] || [ ! -f "$BUILD_DIR/redis_bitmap.so" ]; then
+# Ensure all 5 modules are built
+if [ ! -f "$BUILD_DIR/redis_json.so" ] || [ ! -f "$BUILD_DIR/redis_bloom.so" ] || [ ! -f "$BUILD_DIR/redis_search.so" ] || [ ! -f "$BUILD_DIR/redis_bitmap.so" ] || [ ! -f "$BUILD_DIR/redis_timeseries.so" ]; then
   NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
   cmake -B "$BUILD_DIR" >/dev/null
-  cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search redis_bitmap -j"$NPROC"
+  cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search redis_bitmap redis_timeseries -j"$NPROC"
 fi
 
 exec "$PYTHON_BIN" -m ci.soak_full.orchestrator \
