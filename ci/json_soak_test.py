@@ -13,8 +13,8 @@ Exercises sustained churn across the full JSON.* command surface:
   - Periodic BGSAVE + activedefrag + final RDB restart recovery verification
 
 Usage:
-  SOAK_DURATION_SEC=30 python3 ci/json_soak_test.py ./build/redis_json.so
-  JSON_COMPAT=1 SOAK_DURATION_SEC=30 python3 ci/json_soak_test.py ./build/redis_json.so
+  SOAK_DURATION_SEC=30 python3 ci/json_soak_test.py ./build/gemini_json.so
+  JSON_COMPAT=1 SOAK_DURATION_SEC=30 python3 ci/json_soak_test.py ./build/gemini_json.so
 """
 
 import json
@@ -176,7 +176,7 @@ def make_doc(k, rng):
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: json_soak_test.py <path/to/redis_json.so>", file=sys.stderr)
+        print("Usage: json_soak_test.py <path/to/gemini_json.so>", file=sys.stderr)
         return 2
 
     module_path = os.path.abspath(sys.argv[1])

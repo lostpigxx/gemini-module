@@ -415,7 +415,7 @@ def test_p1_5_db_and_swapdb(search_so: str, workdir: str) -> None:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <path/to/redis_search.so> [path/to/redis_bloom.so]")
+        print(f"Usage: {sys.argv[0]} <path/to/gemini_search.so> [path/to/gemini_bloom.so]")
         return 2
     search_so = os.path.abspath(sys.argv[1])
     bloom_so = os.path.abspath(sys.argv[2]) if len(sys.argv) >= 3 else None

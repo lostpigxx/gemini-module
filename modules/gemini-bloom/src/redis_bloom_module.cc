@@ -2,6 +2,8 @@ extern "C" {
 #include "redismodule.h"
 }
 
+#include "gemini_version.h"
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -155,7 +157,7 @@ int RegisterBloomModuleConfigs(RedisModuleCtx* ctx) {
 
 extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
                                    RedisModuleString** argv, int argc) {
-  if (RedisModule_Init(ctx, "GeminiBloom", 1, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
+  if (RedisModule_Init(ctx, "GeminiBloom", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
 
@@ -308,6 +310,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   if (RedisModule_RegisterInfoFunc) {
     RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
       RedisModule_InfoAddSection(ictx, "config");
+      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
       RedisModule_InfoAddFieldDouble(ictx, "bf_default_error_rate", g_bloomConfig.defaultErrorRate);
       RedisModule_InfoAddFieldULongLong(ictx, "bf_default_capacity", g_bloomConfig.defaultCapacity);
       RedisModule_InfoAddFieldULongLong(ictx, "bf_default_expansion", g_bloomConfig.defaultExpansion);
@@ -317,7 +321,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     });
   }
 
-  RedisModule_Log(ctx, "notice", "GeminiBloom module loaded");
+  RedisModule_Log(ctx, "notice", "GeminiBloom v%s module loaded", GEMINI_MODULE_VERSION_STRING);
   return REDISMODULE_OK;
 }
 

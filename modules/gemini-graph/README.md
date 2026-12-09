@@ -1,19 +1,54 @@
-# gemini-graph
+# gemini-graph (`gemini_graph.so`)
 
-Clean-room C++20 **Bi-Temporal Property Graph** module (`redis_graph.so`, `GeminiGraph`) for **Redis 7** and **Valkey 9**, designed for AI Agent memory, GraphRAG, and low-latency multi-hop traversal.
+Clean-room C++20 **Bi-Temporal Property Graph** module (`gemini_graph.so`, `GeminiGraph`) for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x), designed for AI Agent memory, GraphRAG, and low-latency multi-hop traversal.
 
-## Features
+## Highlights
 
-- **Labeled Property Graph (LPG)** with compact `uint32_t` IDs, String Interning, 24-byte SSO `PropValue`, and 16-byte cache-friendly `AdjEntry` dual adjacency lists (`OUT` + `IN`).
-- **First-class Bi-Temporal Edges**: `VALID_FROM` / `VALID_TO`, historical time-slicing (`AT <ts>` / `AT ALL` / default `CURRENT`), `G.EDGE.EXPIRE`, and atomic `G.EDGE.SUPERSEDE`.
-- **AI Agent Retrieval Primitives**: `G.NEIGHBORS`, bounded multi-seed `G.SUBGRAPH`, unweighted/weighted `G.SHORTESTPATH`, and `G.PPR` (Personalized PageRank with `WEIGHTED_SEEDS` to compose directly with `gemini-search` `FT.HYBRID`).
-- **Production Persistence & Ops**: `GmGraph--` binary RDB, 64 KB chunked AOF rewrite (`G.LOADCHUNK`), canonical `DEBUG DIGEST`, `MEMORY USAGE` (`mem_usage2`), `COPY` (`copy2`), `KeySpecs`, ACL categories, `CONFIG GET/SET`, and `INFO GeminiGraph`.
+- **Labeled Property Graph (LPG)**: compact `uint32_t` IDs, graph-local `SymbolTable` string interning, 24-byte SSO `PropValue`, and 16-byte cache-friendly `AdjEntry` dual adjacency lists (`OUT` + `IN`) with automatic dead-entry compaction.
+- **First-Class Bi-Temporal Edges**: `VALID_FROM` / `VALID_TO` intervals, historical time-slicing (`AT <ts>` / `AT ALL` / default `CURRENT`), `G.EDGE.EXPIRE`, and atomic `G.EDGE.SUPERSEDE`.
+- **AI Agent Retrieval Primitives**: `G.NEIGHBORS`, bounded multi-seed `G.SUBGRAPH`, unweighted BFS / weighted Dijkstra `G.SHORTESTPATH`, and active-frontier `G.PPR` (Personalized PageRank with `WEIGHTED_SEEDS` to compose directly with `gemini-search` `FT.HYBRID`).
+- **Production Persistence & Ops**: `GmGraph--` binary RDB preserving `EdgeId` across reload/`COPY`/`PSYNC`, 64 KB chunked AOF rewrite (`G.LOADCHUNK`), canonical 128-bit `DEBUG DIGEST`, `mem_usage2`, `copy2`, `free_effort2`, `defrag`, `KeySpecs`, ACL categories, `CONFIG GET/SET/REWRITE`, and `INFO GeminiGraph`.
 
-## Quick Start
+## Commands (18)
+
+| Command | Flags | Description |
+|---|---|---|
+| `G.NODE.SET key id [LABELS n l...] [PROPS n k v...] [NX \| XX] [REPLACE_PROPS]` | `write deny-oom fast` | Idempotent node upsert. |
+| `G.NODE.GET key id` | `readonly fast` | Point lookup of a node's labels and properties. |
+| `G.NODE.DEL key id [id ...]` | `write` | Cascade-delete one or more nodes and their incident edges. |
+| `G.NODE.EXISTS key id` | `readonly fast` | Return `1` if node exists, `0` otherwise. |
+| `G.NODES key [CURSOR c] [COUNT n] [LABEL l]` | `readonly` | Cursor-based node scan with optional label filter. |
+| `G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Add a directed weighted bi-temporal edge; returns assigned `EdgeId`. |
+| `G.EDGE.GET key edge_id` | `readonly fast` | Retrieve an edge's endpoints, type, weight, temporal span, and properties. |
+| `G.EDGE.SET key edge_id [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [REPLACE_PROPS]` | `write deny-oom fast` | Update an existing edge's weight, temporal bounds, or properties. |
+| `G.EDGE.DEL key edge_id [edge_id ...]` | `write` | Physically delete one or more edges. |
+| `G.EDGE.EXPIRE key edge_id [AT ts \| *]` | `write fast` | Logically expire an edge at `ts` while preserving history. |
+| `G.EDGE.SUPERSEDE key old_edge_id src dst type [AT ts \| *] [WEIGHT w] [PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Atomically expire `old_edge_id` and create a replacement edge with `superseded_by` link. |
+| `G.NEIGHBORS key node [DIR OUT \| IN \| BOTH] [TYPES n t...] [AT ts \| CURRENT \| ALL] [LIMIT n] [WITH_PROPS]` | `readonly fast` | Filtered 1-hop neighborhood query. |
+| `G.SUBGRAPH key SEEDS n s... [DEPTH d] [DIR ...] [TYPES ...] [LABELS ...] [AT ...] [MAX_NODES n] [MAX_EDGES n]` | `readonly` | Bounded multi-seed $k$-hop BFS subgraph extraction. |
+| `G.SHORTESTPATH key src dst [DIR ...] [TYPES ...] [AT ...] [MAX_DEPTH d] [WEIGHTED]` | `readonly` | Unweighted BFS or weighted Dijkstra shortest path. |
+| `G.PPR key SEEDS n s [w]... [WEIGHTED_SEEDS] [ALPHA a] [ITER i] [TOPK k] [DIR ...] [TYPES ...] [AT ...] [EXCLUDE_SEEDS]` | `readonly` | Active-frontier Personalized PageRank (3.3× unit-weight fast path). |
+| `G.DEGREE key node [DIR ...] [TYPES ...] [AT ...]` | `readonly fast` | Filtered node degree. |
+| `G.INFO key` | `readonly fast` | Graph statistics (nodes, active/expired edges, memory, dead adjacency ratio). |
+| `G.LOADCHUNK key seq total payload` | `write deny-oom` | Internal chunked binary restore command emitted by AOF rewrite. |
+
+## Runtime Configuration (`CONFIG GET/SET`)
+
+All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiGraph.*`):
+
+| Parameter | Default | Range | Description |
+|---|---|---|---|
+| `GeminiGraph.max-depth` | `10` | `1 .. 64` | Maximum allowed traversal depth for `G.SUBGRAPH` and `G.SHORTESTPATH` |
+| `GeminiGraph.default-max-nodes` | `1000` | `1 .. 1000000` | Default `MAX_NODES` budget for `G.SUBGRAPH` |
+| `GeminiGraph.default-max-edges` | `5000` | `1 .. 5000000` | Default `MAX_EDGES` budget for `G.SUBGRAPH` |
+| `GeminiGraph.ppr-max-iters` | `50` | `1 .. 500` | Upper bound on `ITER` for `G.PPR` |
+
+## Examples
 
 ```bash
-cmake -B build && cmake --build build --target redis_graph -j
-redis-server --loadmodule ./build/redis_graph.so
+# Build & load
+cmake -B build && cmake --build build --target gemini_graph -j
+redis-server --loadmodule ./build/gemini_graph.so
 ```
 
 ```redis
@@ -33,20 +68,22 @@ G.SUBGRAPH mem:u1 SEEDS 1 alice DEPTH 2 DIR OUT
 G.PPR mem:u1 SEEDS 1 alice 1.0 WEIGHTED_SEEDS ITER 20 TOPK 5 EXCLUDE_SEEDS
 ```
 
-## Command Reference
+## Testing & Further Reading
 
-| Command | Description |
-|---|---|
-| `G.NODE.SET` | Idempotent node upsert (`LABELS`, `PROPS`, `NX`/`XX`, `REPLACE_PROPS`) |
-| `G.NODE.GET` / `DEL` / `EXISTS` | Node point lookup, cascade delete, existence check |
-| `G.NODES` | Cursor-based node scan with optional `LABEL` filter |
-| `G.EDGE.ADD` / `GET` / `SET` / `DEL` | Directed weighted temporal edge CRUD (`AUTOCREATE`, `VALID_FROM`, `VALID_TO`) |
-| `G.EDGE.EXPIRE` | Logically expire an edge at `AT <ts|*>` while preserving history |
-| `G.EDGE.SUPERSEDE` | Atomically expire old edge and create replacement edge with `superseded_by` link |
-| `G.NEIGHBORS` | Filtered 1-hop neighborhood (`DIR`, `TYPES`, `AT`, `LIMIT`, `WITH_PROPS`) |
-| `G.SUBGRAPH` | Bounded multi-seed $k$-hop BFS subgraph extraction (`MAX_NODES`, `MAX_EDGES`, `LABELS`) |
-| `G.SHORTESTPATH` | Unweighted BFS or weighted Dijkstra shortest path |
-| `G.PPR` | Active-frontier Personalized PageRank (`WEIGHTED_SEEDS`, `ALPHA`, `ITER`, `TOPK`, `EXCLUDE_SEEDS`) |
-| `G.DEGREE` | Filtered node degree (`DIR`, `TYPES`, `AT`) |
-| `G.INFO` | Graph statistics (nodes, active/expired edges, memory, dead adjacency ratio) |
-| `G.LOADCHUNK` | Chunked binary restore command used by AOF rewrite |
+```bash
+# Unit, Fuzz & RDB tests (GTest)
+cmake --build build --target graph_test
+
+# Integration tests (TCL) & Search+Graph Agent E2E
+tclsh modules/gemini-graph/tests/tcl/graph_test.tcl ./build/gemini_graph.so
+tclsh modules/gemini-graph/tests/tcl/graph_agent_e2e_test.tcl ./build/gemini_search.so ./build/gemini_graph.so
+
+# 3-Node Cluster & Soak tests
+python3 ci/graph_cluster_test.py ./build/gemini_graph.so
+SOAK_DURATION_SEC=20 python3 ci/graph_soak_test.py ./build/gemini_graph.so
+
+# Microbenchmark
+cmake --build build --target graph_bench && ./build/modules/gemini-graph/graph_bench
+```
+
+- Architecture, memory layout & bi-temporal design: [DESIGN.md](DESIGN.md)

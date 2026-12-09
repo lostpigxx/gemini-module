@@ -9,7 +9,7 @@ Covers:
      and UINT64_MAX fidelity (verified via canonical DEBUG DIGEST-VALUE)
 
 Usage:
-  python3 ci/bitmap_cluster_test.py ./build/redis_bitmap.so
+  python3 ci/bitmap_cluster_test.py ./build/gemini_bitmap.so
 """
 
 import os
@@ -143,7 +143,7 @@ def key_slot(key: str) -> int:
 
 def main():
     if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <path/to/redis_bitmap.so>", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} <path/to/gemini_bitmap.so>", file=sys.stderr)
         sys.exit(2)
 
     module_path = os.path.abspath(sys.argv[1])

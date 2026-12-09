@@ -1,13 +1,13 @@
-# Head-to-Head Benchmark Report (`gemini-module v1.3.0`)
+# Head-to-Head Benchmark Report (`gemini-module v1.5.0`)
 
-> Generated: `2026-12-08 09:09:59 CST`  
+> Generated: `2026-12-09 15:39:24 CST`  
 > Environment: `Apple M5 Pro` · Container kernel `Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64` · `jemalloc-5.3.0` · Linux `127.0.0.1` loopback (`--network container`)  
 > Raw data: [head_to_head_results.json](head_to_head_results.json) · Reproducible script: [ci/head_to_head_bench.py](../../ci/head_to_head_bench.py)
 
 ## Reproduce
 
 ```bash
-# Runs gemini-module v1.3.0 vs Valkey Bundle 9.0.5 vs RedisBloom 2.6.25
+# Runs gemini-module v1.5.0 vs Valkey Bundle 9.0.5 vs RedisBloom 2.6.25
 python3 ci/head_to_head_bench.py
 
 # Optional: include official Redis Stack in the same run
@@ -24,16 +24,18 @@ python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.
 
 | Engine | `BF.ADD` QPS (P99) | `BF.EXISTS` Hit QPS (P99) | `BF.EXISTS` Miss QPS (P99) | `used_memory` Δ |
 |---|---:|---:|---:|---:|
-| **gemini-bloom v1.3.0** | 77,019.2 (0.022 ms) | 77,283.7 (0.021 ms) | 77,155.4 (0.022 ms) | 0.189 MB |
-| Valkey Bloom 1.0.1 | 74,833.7 (0.021 ms) | 74,882.3 (0.020 ms) | 71,527.0 (0.036 ms) | 0.178 MB |
-| RedisBloom 2.6.25 | 75,596.0 (0.022 ms) | 76,962.7 (0.020 ms) | 76,471.5 (0.021 ms) | 0.187 MB |
+| **gemini-bloom v1.5.0** | 74,780.4 (0.022 ms) | 75,088.6 (0.021 ms) | 74,146.5 (0.021 ms) | 0.190 MB |
+| Valkey Bloom 1.0.1 | 73,078.0 (0.022 ms) | 73,986.2 (0.020 ms) | 72,827.6 (0.021 ms) | 0.178 MB |
+| RedisBloom 2.6.25 | 74,931.9 (0.021 ms) | 75,449.3 (0.021 ms) | 75,005.5 (0.021 ms) | 0.188 MB |
+| Redis Stack | 69,992.4 (0.028 ms) | 69,442.2 (0.025 ms) | 69,018.8 (0.027 ms) | 0.182 MB |
 
 ### JSON Engine (10,000 nested docs + 100k-int Typed Array)
 
 | Engine | `JSON.SET` QPS (P99) | `JSON.GET $.path` QPS (P99) | JSONPath Filter QPS (P99) | 10k Docs Mem Δ | 100k Int Array Mem Δ |
 |---|---:|---:|---:|---:|---:|
-| **gemini-json v1.3.0** | 65,503.7 (0.025 ms) | 74,869.7 (0.021 ms) | 73,904.0 (0.021 ms) | 9.77 MB | **0.76 MB** |
-| Valkey JSON 1.0.2 | 66,004.1 (0.022 ms) | 69,666.8 (0.022 ms) | 67,513.2 (0.022 ms) | 5.61 MB | **1.75 MB** |
+| **gemini-json v1.5.0** | 58,250.8 (0.037 ms) | 70,846.2 (0.023 ms) | 71,840.8 (0.020 ms) | 9.77 MB | **0.76 MB** |
+| Valkey JSON 1.0.2 | 64,300.8 (0.023 ms) | 68,283.5 (0.021 ms) | 65,924.0 (0.022 ms) | 5.60 MB | **1.75 MB** |
+| Redis Stack | 57,364.2 (0.031 ms) | 61,933.9 (0.031 ms) | 58,789.3 (0.029 ms) | 10.90 MB | **1.38 MB** |
 
 ---
 
@@ -43,10 +45,11 @@ python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.
 
 | Engine / Variant | Index Speed | `used_memory` Δ | `ef=32` QPS / Recall@10 / P99 | `ef=64` QPS / Recall@10 / P99 | `ef=128` QPS / Recall@10 / P99 | Filtered KNN (`ef=64`) QPS (P99) |
 |---|---:|---:|---:|---:|---:|---:|
-| **gemini-search (FP32)** | 7,231 docs/s | 17.77 MB | 10,156 / 0.5652 / 0.13ms | 7,969 / 0.7580 / 0.15ms | 5,924 / 0.9128 / 0.20ms | 3,036 (0.39ms) |
-| **gemini-search (SQ8)** | 7,079 docs/s | 14.77 MB | 13,897 / 0.5712 / 0.11ms | 8,449 / 0.7564 / 0.18ms | 6,214 / 0.9060 / 0.20ms | 3,010 (0.39ms) |
-| **gemini-search (BQ+FP16)** | 12,051 docs/s | 15.83 MB | 7,799 / 0.4972 / 0.17ms | 7,366 / 0.4972 / 0.20ms | 7,723 / 0.4972 / 0.17ms | 2,736 (0.43ms) |
-| Valkey Search 1.0.3 (FP32) | 3,379 docs/s | 20.80 MB | 7,371 / 0.4744 / 0.17ms | 5,416 / 0.6844 / 0.22ms | 3,754 / 0.8592 / 0.35ms | 1,096 (1.13ms) |
+| **gemini-search (FP32)** | 7,156 docs/s | 17.77 MB | 8,807 / 0.5652 / 0.15ms | 7,182 / 0.7580 / 0.18ms | 5,202 / 0.9128 / 0.56ms | 3,130 (0.38ms) |
+| **gemini-search (SQ8)** | 6,971 docs/s | 14.77 MB | 11,858 / 0.5712 / 0.12ms | 9,097 / 0.7564 / 0.15ms | 5,900 / 0.9060 / 0.23ms | 2,916 (0.48ms) |
+| **gemini-search (BQ+FP16)** | 10,906 docs/s | 15.83 MB | 7,530 / 0.4972 / 0.17ms | 7,638 / 0.4972 / 0.17ms | 6,896 / 0.4972 / 0.23ms | 2,129 (1.04ms) |
+| Valkey Search 1.0.3 (FP32) | 3,352 docs/s | 20.80 MB | 7,135 / 0.4744 / 0.18ms | 5,206 / 0.6844 / 0.27ms | 3,325 / 0.8592 / 0.41ms | 1,036 (1.36ms) |
+| Redis Stack (FP32) | 8,817 docs/s | 15.25 MB | 12,435 / 0.4744 / 0.11ms | 9,974 / 0.6844 / 0.15ms | 7,318 / 0.8592 / 0.18ms | 6,094 (0.21ms) |
 
 ---
 
@@ -62,7 +65,8 @@ python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.
 
 | Engine | Index Throughput | `used_memory` Δ | BM25 Single QPS (P99) | BM25 + TAG QPS (P99) | `FT.AGGREGATE` QPS (P99) | `FT.HYBRID` RRF QPS (P99) |
 |---|---:|---:|---:|---:|---:|---:|
-| **gemini-search v1.3.0** | 6,225 docs/s | 44.02 MB | 9,925.1 (0.20 ms) | 2,793.4 (0.44 ms) | 798.2 (2.63 ms) | 405.1 (2.72 ms) |
+| **gemini-search v1.5.0** | 5,719 docs/s | 44.02 MB | 9,049.9 (0.22 ms) | 2,686.2 (0.49 ms) | 830.1 (1.88 ms) | 392.6 (2.80 ms) |
+| Redis Stack | 7,526 docs/s | 28.74 MB | 8,037.0 (0.18 ms) | 5,111.2 (0.28 ms) | 1,265.0 (1.42 ms) | — |
 
 ---
 
@@ -72,13 +76,13 @@ python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.
 
 | Engine | Workload | 1-Node QPS (P99) | 3-Node Cluster QPS (P99) | Scaling |
 |---|---|---:|---:|---:|
-| **gemini-search v1.3.0** | HNSW KNN (`ef=64`) | 17,326.1 (0.99 ms) | 11,205.3 (1.30 ms) | **0.65×** |
-| **gemini-search v1.3.0** | Filtered KNN (`ef=64`) | 11,506.0 (1.19 ms) | 10,223.4 (1.28 ms) | **0.89×** |
-| **gemini-search v1.3.0** | BM25 Full-Text | 6,828.7 (1.91 ms) | 7,483.7 (1.61 ms) | **1.10×** |
-| **gemini-search v1.3.0** | `FT.HYBRID` RRF | 4,355.0 (2.76 ms) | 2,801.9 (3.68 ms) | **0.64×** |
-| **gemini-search v1.3.0** | `FT.AGGREGATE` Map-Reduce | 4,941.4 (2.52 ms) | 3,828.2 (3.17 ms) | **0.77×** |
-| Valkey Search 1.0.3 | HNSW KNN (`ef=64`) | 15,704.9 (1.04 ms) | 4,734.7 (1.38 ms) | 0.30× |
-| Valkey Search 1.0.3 | Filtered KNN (`ef=64`) | 4,457.0 (2.84 ms) | 2,272.9 (1.87 ms) | 0.51× |
+| **gemini-search v1.5.0** | HNSW KNN (`ef=64`) | 14,989.7 (1.17 ms) | 10,018.7 (1.48 ms) | **0.67×** |
+| **gemini-search v1.5.0** | Filtered KNN (`ef=64`) | 10,083.1 (1.34 ms) | 9,795.4 (1.34 ms) | **0.97×** |
+| **gemini-search v1.5.0** | BM25 Full-Text | 6,463.9 (2.05 ms) | 7,215.2 (1.69 ms) | **1.12×** |
+| **gemini-search v1.5.0** | `FT.HYBRID` RRF | 3,845.6 (3.18 ms) | 2,672.4 (3.85 ms) | **0.69×** |
+| **gemini-search v1.5.0** | `FT.AGGREGATE` Map-Reduce | 4,396.6 (2.88 ms) | 3,679.4 (3.23 ms) | **0.84×** |
+| Valkey Search 1.0.3 | HNSW KNN (`ef=64`) | 15,444.5 (1.06 ms) | 4,620.5 (1.37 ms) | 0.30× |
+| Valkey Search 1.0.3 | Filtered KNN (`ef=64`) | 4,385.2 (2.90 ms) | 2,258.3 (1.93 ms) | 0.51× |
 
 ---
 
@@ -90,11 +94,11 @@ python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.
 
 | Operation | **`gemini-bitmap` (`RB.*`)** QPS (P99) | **Redis Native** QPS (P99) | Speedup |
 |---|---:|---:|---:|
-| Point Write (`RB.ADD` vs `SETBIT`) | **76,672.7** (0.020 ms) | 75,608.7 (0.021 ms) | **1.01×** |
-| Point Read (`RB.GET` vs `GETBIT`) | **76,237.0** (0.021 ms) | 78,524.0 (0.019 ms) | **0.97×** |
-| Cardinality (`RB.CARD` vs `BITCOUNT`) | **78,532.2** (0.019 ms) | 37,576.5 (0.051 ms) | **2.09×** |
-| Intersection Count (`RB.OPCARD AND` vs `BITOP AND` + `BITCOUNT`) | **60,987.5** (0.026 ms) | 27,539.6 (0.048 ms) | **2.21×** |
-| Materialized AND (`RB.OP AND` vs `BITOP AND`) | **46,361.2** (0.032 ms) | 48,741.8 (0.030 ms) | **0.95×** |
+| Point Write (`RB.ADD` vs `SETBIT`) | **72,686.7** (0.021 ms) | 72,247.7 (0.022 ms) | **1.01×** |
+| Point Read (`RB.GET` vs `GETBIT`) | **68,384.7** (0.040 ms) | 74,030.4 (0.022 ms) | **0.92×** |
+| Cardinality (`RB.CARD` vs `BITCOUNT`) | **75,505.5** (0.020 ms) | 38,489.5 (0.036 ms) | **1.96×** |
+| Intersection Count (`RB.OPCARD AND` vs `BITOP AND` + `BITCOUNT`) | **59,242.3** (0.025 ms) | 26,230.3 (0.051 ms) | **2.26×** |
+| Materialized AND (`RB.OP AND` vs `BITOP AND`) | **44,646.3** (0.031 ms) | 45,726.4 (0.031 ms) | **0.98×** |
 
 ### Memory Footprint (`MEMORY USAGE`)
 

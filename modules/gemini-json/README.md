@@ -1,6 +1,6 @@
-# gemini-json
+# gemini-json (`gemini_json.so`)
 
-RedisJSON-compatible JSON data type (`redis_json.so`) for **Redis 7** with RFC 9535 JSONPath support.
+RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x) with RFC 9535 JSONPath support.
 
 ## Highlights
 
@@ -38,6 +38,12 @@ RedisJSON-compatible JSON data type (`redis_json.so`) for **Redis 7** with RFC 9
 | `JSON.RESP key [path]` | `readonly` | Return the JSON value at `path` encoded as RESP. |
 | `JSON.DEBUG MEMORY key [path]` | `readonly` | Report memory usage in bytes for a key or sub-value. |
 
+## Runtime Configuration (`CONFIG GET/SET`)
+
+| Parameter | Default | Mutability | Description |
+|---|---|---|---|
+| `GeminiJSON.compat-mode` | `no` | Immutable (load-time / `redis.conf`) | Enable RedisJSON `COMPAT` RDB mode (`ReJSON-RL` text format) instead of native binary RDB; also accepted via legacy `COMPAT` module load arg. |
+
 ## Examples
 
 ```bash
@@ -55,10 +61,10 @@ redis-cli JSON.MERGE user:1 '$' '{"active":true}'
 cmake --build build --target json_test
 
 # Integration tests (TCL)
-tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/redis_json.so
+tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/gemini_json.so
 
 # 3-node Redis Cluster tests (COMPAT mode, MOVED, CROSSSLOT, MIGRATE)
-python3 ci/json_cluster_test.py ./build/redis_json.so
+python3 ci/json_cluster_test.py ./build/gemini_json.so
 ```
 
 - Architecture & DOM/SIMD design: [DESIGN.md](DESIGN.md)

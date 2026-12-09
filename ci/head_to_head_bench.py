@@ -3,7 +3,7 @@
 
 Compares in identical Linux Docker containers (jemalloc-5.3.0, pure 127.0.0.1 loopback
 via `--network container:<target>`):
-  - gemini-module v1.3.0 (Redis 7.2.11 + build_linux/redis_{bloom,json,search}.so)
+  - gemini-module v1.5.0 (Redis 7.2.11 + build_linux/gemini_{bloom,json,search,bitmap}.so)
   - Valkey Bundle 9.0.5  (valkey/valkey-bundle:9.0: valkey-bloom, valkey-json, valkey-search)
   - RedisBloom 2.6.25    (bundled in gemini-module:redis7 at /opt/redisbloom.so)
   - Redis Stack          (optional: pass --redis-stack-image redis/redis-stack-server:7.2.0-v18)
@@ -901,7 +901,7 @@ def orchestrate(args: argparse.Namespace) -> None:
         raise SystemExit(f"Docker image '{gemini_img}' not found. Build it with: docker build -f Dockerfile.redis7 -t {gemini_img} .")
 
     so_dir = "/work/build_linux"
-    if not (repo_root / "build_linux" / "redis_search.so").exists():
+    if not (repo_root / "build_linux" / "gemini_search.so").exists():
         print("[info] build_linux/*.so not found; using /src/build/*.so inside image")
         so_dir = "/src/build"
 
@@ -945,7 +945,7 @@ def orchestrate(args: argparse.Namespace) -> None:
             repo_root, gemini_img, gemini_img,
             [
                 f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
-                f"--loadmodule {so_dir}/redis_bitmap.so"
+                f"--loadmodule {so_dir}/gemini_bitmap.so"
             ],
             ["--suite", "bitmap", "--target", "gemini"] + quick_flag,
             mount_repo=True,
@@ -958,15 +958,15 @@ def orchestrate(args: argparse.Namespace) -> None:
         return
 
     # --- Standalone benchmarks ---
-    print("=== [1/6] Standalone: gemini-module v1.4.0 (Redis 7.2.11 + jemalloc) ===")
+    print("=== [1/6] Standalone: gemini-module v1.5.0 (Redis 7.2.11 + jemalloc) ===")
     report["standalone"]["gemini"] = run_in_container_pair(
         repo_root, gemini_img, gemini_img,
         [
             f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
-            f"--loadmodule {so_dir}/redis_bloom.so "
-            f"--loadmodule {so_dir}/redis_json.so "
-            f"--loadmodule {so_dir}/redis_search.so "
-            f"--loadmodule {so_dir}/redis_bitmap.so"
+            f"--loadmodule {so_dir}/gemini_bloom.so "
+            f"--loadmodule {so_dir}/gemini_json.so "
+            f"--loadmodule {so_dir}/gemini_search.so "
+            f"--loadmodule {so_dir}/gemini_bitmap.so"
         ],
         ["--suite", "standalone", "--target", "gemini"] + quick_flag,
         mount_repo=True,
@@ -977,7 +977,7 @@ def orchestrate(args: argparse.Namespace) -> None:
         repo_root, gemini_img, gemini_img,
         [
             f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
-            f"--loadmodule {so_dir}/redis_bitmap.so"
+            f"--loadmodule {so_dir}/gemini_bitmap.so"
         ],
         ["--suite", "bitmap", "--target", "gemini"] + quick_flag,
         mount_repo=True,
@@ -1028,7 +1028,7 @@ def orchestrate(args: argparse.Namespace) -> None:
         repo_root, gemini_img, gemini_img,
         [
             f"redis-server --bind 127.0.0.1 --port 7001 --save '' --appendonly no --loglevel warning "
-            f"--loadmodule {so_dir}/redis_search.so"
+            f"--loadmodule {so_dir}/gemini_search.so"
         ],
         ["--suite", "cluster", "--target", "gemini", "--ports", "7001"] + quick_flag,
         mount_repo=True,
@@ -1039,13 +1039,13 @@ def orchestrate(args: argparse.Namespace) -> None:
             f"mkdir -p /tmp/n1 /tmp/n2 /tmp/n3 && "
             f"redis-server --dir /tmp/n1 --bind 127.0.0.1 --port 7001 --save '' --appendonly no --loglevel warning "
             f"--cluster-enabled yes --cluster-config-file n1.conf --cluster-node-timeout 5000 "
-            f"--loadmodule {so_dir}/redis_search.so --daemonize yes && "
+            f"--loadmodule {so_dir}/gemini_search.so --daemonize yes && "
             f"redis-server --dir /tmp/n2 --bind 127.0.0.1 --port 7002 --save '' --appendonly no --loglevel warning "
             f"--cluster-enabled yes --cluster-config-file n2.conf --cluster-node-timeout 5000 "
-            f"--loadmodule {so_dir}/redis_search.so --daemonize yes && "
+            f"--loadmodule {so_dir}/gemini_search.so --daemonize yes && "
             f"redis-server --dir /tmp/n3 --bind 127.0.0.1 --port 7003 --save '' --appendonly no --loglevel warning "
             f"--cluster-enabled yes --cluster-config-file n3.conf --cluster-node-timeout 5000 "
-            f"--loadmodule {so_dir}/redis_search.so"
+            f"--loadmodule {so_dir}/gemini_search.so"
         ],
         ["--suite", "cluster", "--target", "gemini", "--ports", "7001,7002,7003"] + quick_flag,
         mount_repo=True,

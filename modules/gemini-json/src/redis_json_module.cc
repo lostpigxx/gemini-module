@@ -2,6 +2,7 @@ extern "C" {
 #include "redismodule.h"
 }
 
+#include "gemini_version.h"
 #include "json_commands.h"
 #include "json_type.h"
 
@@ -15,7 +16,7 @@ static constexpr const char* kTypeNameCompat = "ReJSON-RL";
 
 extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
                                    RedisModuleString** argv, int argc) {
-  if (RedisModule_Init(ctx, "GeminiJSON", 1, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
+  if (RedisModule_Init(ctx, "GeminiJSON", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
 
@@ -37,7 +38,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     }
   }
 
-  // Parse legacy module arguments: MODULE LOAD redis_json.so [COMPAT]
+  // Parse legacy module arguments: MODULE LOAD gemini_json.so [COMPAT]
   for (int i = 0; i < argc; i++) {
     size_t len;
     const char* arg = RedisModule_StringPtrLen(argv[i], &len);
@@ -79,6 +80,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   if (RedisModule_RegisterInfoFunc) {
     RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
       RedisModule_InfoAddSection(ictx, "config");
+      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
       RedisModule_InfoAddFieldLongLong(ictx, "compat_mode", JsonCompatMode ? 1 : 0);
       RedisModule_InfoAddFieldCString(ictx, "rdb_format", JsonCompatMode ? "text" : "binary");
     });
@@ -86,11 +89,11 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
 
   if (JsonCompatMode) {
     RedisModule_Log(ctx, "notice",
-      "GeminiJSON loaded in COMPAT mode (type=%s, RDB=text) — "
-      "RDB files are cross-compatible with RedisJSON", type_name);
+      "GeminiJSON v%s loaded in COMPAT mode (type=%s, RDB=text) — "
+      "RDB files are cross-compatible with RedisJSON", GEMINI_MODULE_VERSION_STRING, type_name);
   } else {
     RedisModule_Log(ctx, "notice",
-      "GeminiJSON loaded in native mode (type=%s, RDB=binary)", type_name);
+      "GeminiJSON v%s loaded in native mode (type=%s, RDB=binary)", GEMINI_MODULE_VERSION_STRING, type_name);
   }
   return REDISMODULE_OK;
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env tclsh
 #
-# TCL integration tests for the redis_timeseries module (Redis 7 & Valkey 9).
-# Self-contained: starts redis-server(s), loads redis_timeseries.so, runs tests, shuts down.
+# TCL integration tests for the gemini_timeseries module (Redis 7 & Valkey 9).
+# Self-contained: starts redis-server(s), loads gemini_timeseries.so, runs tests, shuts down.
 #
-# Usage: tclsh timeseries_test.tcl [path/to/redis_timeseries.so]
+# Usage: tclsh timeseries_test.tcl [path/to/gemini_timeseries.so]
 
 package require Tcl 8.5
 
@@ -131,7 +131,7 @@ proc assert_err {script pattern} {
   }
 }
 
-set module_path [expr {$argc > 0 ? [lindex $argv 0] : "./build/redis_timeseries.so"}]
+set module_path [expr {$argc > 0 ? [lindex $argv 0] : "./build/gemini_timeseries.so"}]
 set module_path [file normalize $module_path]
 if {![file exists $module_path]} {
   puts stderr "Module not found: $module_path"

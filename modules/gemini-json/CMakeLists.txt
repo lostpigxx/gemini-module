@@ -8,19 +8,19 @@ set(JSON_SOURCES
   src/json_commands.cc
 )
 
-add_library(redis_json SHARED ${JSON_SOURCES})
+add_library(gemini_json SHARED ${JSON_SOURCES})
 
-target_include_directories(redis_json PRIVATE
+target_include_directories(gemini_json PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(redis_json PRIVATE redis_module_api)
+target_link_libraries(gemini_json PRIVATE redis_module_api)
 
-target_compile_options(redis_json PRIVATE
+target_compile_options(gemini_json PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions -Wno-c++20-designator -Wno-nested-anon-types -Wno-missing-field-initializers
 )
 
-set_target_properties(redis_json PROPERTIES
+set_target_properties(gemini_json PROPERTIES
   PREFIX ""
   SUFFIX ".so"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}

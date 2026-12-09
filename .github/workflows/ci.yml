@@ -290,7 +290,7 @@ jobs:
         run: |
           ccache --zero-stats
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build --target redis_bloom redis_json redis_search redis_bitmap redis_timeseries redis_graph bloom_test json_test search_test bitmap_test timeseries_test graph_test -j$(sysctl -n hw.ncpu)
+          cmake --build build --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph bloom_test json_test search_test bitmap_test timeseries_test graph_test -j$(sysctl -n hw.ncpu)
           ccache --show-stats
 
   # ── macOS arm64: ASan/UBSan GTest ───────────────────────────────────

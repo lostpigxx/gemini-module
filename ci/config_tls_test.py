@@ -309,12 +309,12 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
 
 
 def main() -> int:
-    bloom_so = sys.argv[1] if len(sys.argv) > 1 else "./build/redis_bloom.so"
-    json_so = sys.argv[2] if len(sys.argv) > 2 else "./build/redis_json.so"
-    search_so = sys.argv[3] if len(sys.argv) > 3 else "./build/redis_search.so"
-    bitmap_so = sys.argv[4] if len(sys.argv) > 4 else "./build/redis_bitmap.so"
-    ts_so = sys.argv[5] if len(sys.argv) > 5 else "./build/redis_timeseries.so"
-    graph_so = sys.argv[6] if len(sys.argv) > 6 else "./build/redis_graph.so"
+    bloom_so = sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_bloom.so"
+    json_so = sys.argv[2] if len(sys.argv) > 2 else "./build/gemini_json.so"
+    search_so = sys.argv[3] if len(sys.argv) > 3 else "./build/gemini_search.so"
+    bitmap_so = sys.argv[4] if len(sys.argv) > 4 else "./build/gemini_bitmap.so"
+    ts_so = sys.argv[5] if len(sys.argv) > 5 else "./build/gemini_timeseries.so"
+    graph_so = sys.argv[6] if len(sys.argv) > 6 else "./build/gemini_graph.so"
 
     for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so):
         if not os.path.exists(p):

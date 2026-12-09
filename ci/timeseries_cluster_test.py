@@ -8,7 +8,7 @@ Covers:
      labels, compaction rules, and LabelIndex synchronization (verified via DEBUG DIGEST-VALUE)
 
 Usage:
-  python3 ci/timeseries_cluster_test.py [./build/redis_timeseries.so]
+  python3 ci/timeseries_cluster_test.py [./build/gemini_timeseries.so]
 """
 
 import os
@@ -145,7 +145,7 @@ def route_cmd(clients_by_port, start_port, *args):
 
 
 def main():
-    so_path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./build/redis_timeseries.so")
+    so_path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_timeseries.so")
     if not os.path.exists(so_path):
         print(f"ERROR: module not found: {so_path}", file=sys.stderr)
         return 1

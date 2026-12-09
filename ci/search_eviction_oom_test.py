@@ -354,7 +354,7 @@ def test_noeviction_oom_boundary(c: RespClient) -> None:
 
 
 def main() -> int:
-    search_so = sys.argv[1] if len(sys.argv) > 1 else "./build/redis_search.so"
+    search_so = sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_search.so"
     if not os.path.exists(search_so):
         print(f"ERROR: module not found: {search_so}", file=sys.stderr)
         return 1

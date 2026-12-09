@@ -71,22 +71,22 @@ if(GEMINI_SEARCH_ENABLE_TLS)
   endif()
 endif()
 
-add_library(redis_search SHARED ${SEARCH_SOURCES})
+add_library(gemini_search SHARED ${SEARCH_SOURCES})
 
-target_include_directories(redis_search PRIVATE
+target_include_directories(gemini_search PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(redis_search PRIVATE redis_module_api pthread ${GEMINI_SEARCH_TLS_LIBS})
+target_link_libraries(gemini_search PRIVATE redis_module_api pthread ${GEMINI_SEARCH_TLS_LIBS})
 if(GEMINI_SEARCH_TLS_LIBS)
-  target_compile_definitions(redis_search PRIVATE GEMINI_SEARCH_HAS_TLS=1)
+  target_compile_definitions(gemini_search PRIVATE GEMINI_SEARCH_HAS_TLS=1)
 endif()
 
-target_compile_options(redis_search PRIVATE
+target_compile_options(gemini_search PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions -Wno-c++20-designator
 )
 
-set_target_properties(redis_search PROPERTIES
+set_target_properties(gemini_search PROPERTIES
   PREFIX ""
   SUFFIX ".so"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}

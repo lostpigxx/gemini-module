@@ -1,15 +1,15 @@
-# gemini-timeseries (`redis_timeseries.so`)
+# gemini-timeseries (`gemini_timeseries.so`)
 
-Clean-room C++20 Time Series module for **Redis 7** and **Valkey 9**, providing Gorilla Delta-of-Delta/XOR compressed chunks, 13 aggregations, automatic compaction rules (`LATEST`), per-DB multi-label inverted indexing, and full persistence/replication/Cluster support.
+Clean-room C++20 Time Series module (`GeminiTimeSeries`) for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x), providing Gorilla Delta-of-Delta/XOR compressed chunks, 13 aggregations, automatic compaction rules (`LATEST`), per-DB multi-label inverted indexing, and full persistence/replication/Cluster support.
 
 ## Quick Start
 
 ```bash
 # Build
-cmake -B build && cmake --build build --target redis_timeseries --parallel
+cmake -B build && cmake --build build --target gemini_timeseries --parallel
 
 # Load into Redis 7 or Valkey 9
-redis-server --loadmodule ./build/redis_timeseries.so
+redis-server --loadmodule ./build/gemini_timeseries.so
 ```
 
 ```bash
@@ -54,19 +54,21 @@ redis-cli TS.MRANGE - + WITHLABELS FILTER metric=temp GROUPBY region REDUCE avg
 | `geminitimeseries.ignore-max-val-diff` | `0` | Default `IGNORE` max value difference |
 | `geminitimeseries.aof-chunk-bytes` | `65536` | Target payload size per `TS.LOADCHUNK` during AOF rewrite |
 
-## Testing
+## Testing & Further Reading
 
 ```bash
 # Unit & Fuzz tests (GTest)
 cmake --build build --target timeseries_test
 
 # Integration tests (TCL)
-tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl ./build/redis_timeseries.so
+tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl ./build/gemini_timeseries.so
 
 # 3-Node Cluster & Soak tests
-python3 ci/timeseries_cluster_test.py ./build/redis_timeseries.so
-SOAK_DURATION_SEC=10 python3 ci/timeseries_soak_test.py ./build/redis_timeseries.so
+python3 ci/timeseries_cluster_test.py ./build/gemini_timeseries.so
+SOAK_DURATION_SEC=10 python3 ci/timeseries_soak_test.py ./build/gemini_timeseries.so
 
 # Microbenchmark
 cmake --build build --target ts_bench && ./build/modules/gemini-timeseries/ts_bench
 ```
+
+- Architecture, Gorilla encoding & LazyFree-safe label index design: [DESIGN.md](DESIGN.md)

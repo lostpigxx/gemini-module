@@ -5,7 +5,7 @@
 gemini-bloom 是一个 C++20 实现的 Redis Module，提供 Scalable Bloom Filter 数据结构。它实现了 RedisBloom 的 `BF.*` 命令接口，并通过复用 RedisBloom 的 RDB data type name `MBbloom--` 实现 RDB 级别的数据互通。
 
 > [!NOTE]
-> 本文档只描述 **Bloom Filter（`BF.*`）**。同一个 `redis_bloom.so` 中还注册了 Cuckoo Filter（`CF.*`，`MBcuckoo-`）、Count-Min Sketch（`CMS.*`，`MBcms----`）、Top-K（`TOPK.*`，`MBtopk---`）和 T-Digest（`TDIGEST.*`，`MBtdigest`）四种类型。它们与 RedisBloom **命令级兼容**，但使用 gemini 私有的 RDB 格式与 type name，**不支持**与 RedisBloom 之间的 RDB 迁移。它们的设计说明目前只有源码头文件注释，暂无独立设计文档。
+> 本文档只描述 **Bloom Filter（`BF.*`）**。同一个 `gemini_bloom.so` 中还注册了 Cuckoo Filter（`CF.*`，`MBcuckoo-`）、Count-Min Sketch（`CMS.*`，`MBcms----`）、Top-K（`TOPK.*`，`MBtopk---`）和 T-Digest（`TDIGEST.*`，`MBtdigest`）四种类型。它们与 RedisBloom **命令级兼容**，但使用 gemini 私有的 RDB 格式与 type name，**不支持**与 RedisBloom 之间的 RDB 迁移。它们的设计说明目前只有源码头文件注释，暂无独立设计文档。
 
 ### 1.1 产品定位
 
@@ -628,7 +628,7 @@ RDB 文件、LOADCHUNK payload 均视为非信任输入：
 
 **RDB Mock**：`bloom_rdb_test` 使用 `MockRdbStream`（`include/mock_redismodule_io.h`）模拟 Redis Module IO API。mock 将 `RedisModule_SaveUnsigned` / `RedisModule_LoadUnsigned` 等函数指针指向内存 buffer 实现，支持写入后 rewind 读回，完整覆盖序列化 round-trip 而无需启动 Redis。
 
-**TCL 进程隔离**：每次运行 `bloom_test.tcl` 会在随机端口启动独立 redis-server 实例，加载编译好的 `redis_bloom.so`，测试完成后自动 SHUTDOWN。测试之间不共享 Redis 实例状态（AOF 测试会重启 server）。TCL 客户端实现了完整的 RESP2 协议解析（含 `redis_read_reply_nothrow` 变体用于读取包含 per-element error 的数组）。
+**TCL 进程隔离**：每次运行 `bloom_test.tcl` 会在随机端口启动独立 redis-server 实例，加载编译好的 `gemini_bloom.so`，测试完成后自动 SHUTDOWN。测试之间不共享 Redis 实例状态（AOF 测试会重启 server）。TCL 客户端实现了完整的 RESP2 协议解析（含 `redis_read_reply_nothrow` 变体用于读取包含 per-element error 的数组）。
 
 ### 7.3 GTest 测试场景
 
@@ -685,7 +685,7 @@ cmake --build build -j$(nproc)
 cmake --build build -j$(nproc) --target bloom_test
 
 # TCL 集成测试
-tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/redis_bloom.so
+tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
 ```
 
 ---
@@ -694,7 +694,7 @@ tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/redis_bloom.so
 
 ### 8.1 Module Load Args
 
-通过 `--loadmodule redis_bloom.so [args]` 传递：
+通过 `--loadmodule gemini_bloom.so [args]` 传递：
 
 | 参数 | 默认值 | 有效范围 | 说明 |
 |---|---|---|---|
@@ -737,7 +737,7 @@ tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/redis_bloom.so
 
 ## 10. 其余 4 个子模块架构与 Redis 7 优化总览
 
-除 `BF.*`（`MBbloom--`）外，`redis_bloom.so` 在同一模块中提供了以下 4 种概率数据结构（均面向 **Redis 7**，命令级兼容 RedisBloom，使用私有 RDB 格式，均支持 `mem_usage2` / `copy2` / `free_effort2` / `defrag` / 零拷贝 RDB 加载）：
+除 `BF.*`（`MBbloom--`）外，`gemini_bloom.so` 在同一模块中提供了以下 4 种概率数据结构（均面向 **Redis 7**，命令级兼容 RedisBloom，使用私有 RDB 格式，均支持 `mem_usage2` / `copy2` / `free_effort2` / `defrag` / 零拷贝 RDB 加载）：
 
 ### 10.1 Cuckoo Filter（`CF.*` / `MBcuckoo-`）
 - **结构**：可扩展链 `CuckooChain` 管理多层 2 的幂桶数组 `CuckooFilter`，每槽 1 字节非零指纹（0 表示空槽），支持 `CF.DEL` 与 `CF.COUNT`。

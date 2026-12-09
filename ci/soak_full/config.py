@@ -98,23 +98,23 @@ class SoakConfig:
 
     @property
     def json_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "redis_json.so"))
+        return os.path.abspath(os.path.join(self.build_dir, "gemini_json.so"))
 
     @property
     def bloom_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "redis_bloom.so"))
+        return os.path.abspath(os.path.join(self.build_dir, "gemini_bloom.so"))
 
     @property
     def search_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "redis_search.so"))
+        return os.path.abspath(os.path.join(self.build_dir, "gemini_search.so"))
 
     @property
     def bitmap_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "redis_bitmap.so"))
+        return os.path.abspath(os.path.join(self.build_dir, "gemini_bitmap.so"))
 
     @property
     def timeseries_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "redis_timeseries.so"))
+        return os.path.abspath(os.path.join(self.build_dir, "gemini_timeseries.so"))
 
 
 def preset_config(mode: str) -> SoakConfig:
@@ -232,11 +232,11 @@ def preset_config(mode: str) -> SoakConfig:
 
 def validate_config(cfg: SoakConfig) -> Optional[str]:
     for label, path in [
-        ("redis_json.so", cfg.json_so),
-        ("redis_bloom.so", cfg.bloom_so),
-        ("redis_search.so", cfg.search_so),
-        ("redis_bitmap.so", cfg.bitmap_so),
-        ("redis_timeseries.so", cfg.timeseries_so),
+        ("gemini_json.so", cfg.json_so),
+        ("gemini_bloom.so", cfg.bloom_so),
+        ("gemini_search.so", cfg.search_so),
+        ("gemini_bitmap.so", cfg.bitmap_so),
+        ("gemini_timeseries.so", cfg.timeseries_so),
     ]:
         if not os.path.isfile(path):
             return f"Missing module binary {label} at {path}"

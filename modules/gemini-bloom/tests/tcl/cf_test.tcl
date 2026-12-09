@@ -1,6 +1,6 @@
 #!/usr/bin/env tclsh
 #
-# TCL integration tests for the redis_bloom module's Cuckoo Filter (CF.*)
+# TCL integration tests for the gemini_bloom module's Cuckoo Filter (CF.*)
 # commands. Self-contained: starts a redis-server, loads the module, runs
 # tests, shuts down.
 #
@@ -9,7 +9,7 @@
 # commands, its own config namespace and its own error scenarios, and mixing
 # both into one already-large file would hurt maintainability of both.
 #
-# Usage: tclsh cf_test.tcl [path/to/redis_bloom.so]
+# Usage: tclsh cf_test.tcl [path/to/gemini_bloom.so]
 
 package require Tcl 8.5
 
@@ -334,12 +334,12 @@ if {$argc > 0} {
   set module_path [file normalize [lindex $argv 0]]
 } else {
   set script_dir [file dirname [file normalize [info script]]]
-  set module_path [file normalize "$script_dir/../../../../build/redis_bloom.so"]
+  set module_path [file normalize "$script_dir/../../../../build/gemini_bloom.so"]
 }
 
 if {![file exists $module_path]} {
   puts "ERROR: Module not found at $module_path"
-  puts "Usage: tclsh cf_test.tcl \[path/to/redis_bloom.so\]"
+  puts "Usage: tclsh cf_test.tcl \[path/to/gemini_bloom.so\]"
   exit 1
 }
 

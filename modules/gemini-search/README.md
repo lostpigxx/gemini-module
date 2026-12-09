@@ -1,6 +1,6 @@
-# gemini-search
+# gemini-search (`gemini_search.so`)
 
-Clean-room full-text, vector, and hybrid search engine (`redis_search.so`) for **Redis 7**, indexing Redis Hash (`ON HASH`) and JSON (`ON JSON`) documents in standalone and Redis Cluster deployments.
+Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `GeminiSearch`) for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x), indexing Redis Hash (`ON HASH`) and JSON (`ON JSON`) documents in standalone and Redis Cluster deployments.
 
 ## Capabilities
 
@@ -71,6 +71,27 @@ Clean-room full-text, vector, and hybrid search engine (`redis_search.so`) for *
 | `FT.CONFIG GET option` / `FT.CONFIG SET option value` | `readonly` | Inspect or update runtime options (`ON_TIMEOUT`, `MAXSEARCHRESULTS`, `ASYNC_MIN_DOCS`, `BG_INDEX_MIN_KEYS`, `CLUSTER_*`, etc.). |
 | `FT._DEBUG CLUSTER [PING]` | `readonly` | Inspect Cluster topology, peer RPC connectivity, and diagnostic state. |
 
+## Runtime Configuration (`CONFIG GET/SET` & `FT.CONFIG`)
+
+All runtime parameters are registered as native Redis 7 / Valkey 9 module configs (`GeminiSearch.*`, supporting `CONFIG REWRITE`) and stay synchronized with `FT.CONFIG GET/SET`:
+
+| Parameter (`GeminiSearch.*`) | `FT.CONFIG` Alias | Default | Description |
+|---|---|---|---|
+| `default-dialect` | `DEFAULT_DIALECT` | `2` | Default query dialect (`1..4`) |
+| `default-scorer` | `DEFAULT_SCORER` | `BM25` | Default scorer (`BM25`/`TFIDF`/`TFIDF.DOCNORM`/`DISMAX`/`DOCSCORE`) |
+| `timeout` | `TIMEOUT` | `500` | Default query timeout in ms (`0..3600000`) |
+| `on-timeout` | `ON_TIMEOUT` | `FAIL` | Behavior on timeout/partial shard failure (`FAIL` / `RETURN`) |
+| `max-expansions` | `MAXEXPANSIONS` | `200` | Max prefix/fuzzy/suffix term expansions (`1..1000000`) |
+| `min-stem-len` | `MINSTEMLEN` | `3` | Minimum token length for stemming (`1..64`) |
+| `max-search-results` | `MAXSEARCHRESULTS` | `1000000` | Upper bound on `LIMIT` results (`0..100000000`) |
+| `async-min-docs` | `ASYNC_MIN_DOCS` | `5000` | Minimum indexed docs before offloading queries to `SearchExecutor` |
+| `bg-index-min-keys` / `bg-index-batch-keys` / `bg-index-tick-ms` | `BG_INDEX_*` | `1000` / `128` / `1` | Background incremental indexing threshold, batch size, and timer interval (ms) |
+| `cluster-enabled` / `cluster-bm25-dfs` | `CLUSTER_ENABLED` / `CLUSTER_BM25_DFS` | `yes` / `no` | Enable Cluster scatter-gather and optional 2-phase BM25 DFS |
+| `cluster-rpc-port-offset` | `CLUSTER_RPC_PORT_OFFSET` | `20000` | Immutable TCP RPC port offset above Redis port (`0..50000`) |
+| `cluster-query-timeout-ms` / `cluster-max-scatter-limit` / `cluster-agg-max-groups` | `CLUSTER_*` | `5000` / `10000` / `100000` | Cluster RPC timeout, per-shard scatter limit, and aggregate group quota |
+| `cluster-auth-token` | `CLUSTER_AUTH_TOKEN` | `""` | Sensitive HMAC-SHA256 shared secret for Cluster RPC mutual auth |
+| `cluster-tls-enabled` / `cluster-tls-cert-file` / `cluster-tls-key-file` / `cluster-tls-ca-file` / `cluster-tls-auth-clients` | `CLUSTER_TLS_*` | `no` / `""` / `""` / `""` / `yes` | Immutable OpenSSL TLS 1.2+ / mTLS settings for Cluster RPC |
+
 ## Examples
 
 ```bash
@@ -105,10 +126,10 @@ redis-cli FT.AGGREGATE items '*' GROUPBY 0 REDUCE AVG 1 @price AS avg_price
 cmake --build build --target search_test
 
 # Integration tests (TCL)
-tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/redis_search.so
+tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/gemini_search.so
 
 # Cluster integration test
-python3 ci/cluster_test.py ./build/redis_bloom.so ./build/redis_json.so ./build/redis_search.so
+python3 ci/cluster_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so
 ```
 
 - Architecture & internals: [DESIGN.md](DESIGN.md)

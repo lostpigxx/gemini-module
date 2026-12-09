@@ -2,6 +2,7 @@ extern "C" {
 #include "redismodule.h"
 }
 
+#include "gemini_version.h"
 #include "cluster_topology.h"
 #include "search_alloc.h"
 #include "search_commands.h"
@@ -248,7 +249,7 @@ int RegisterSearchModuleConfigs(RedisModuleCtx* ctx) {
 
 extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
                                    RedisModuleString** argv, int argc) {
-  if (RedisModule_Init(ctx, "GeminiSearch", 1, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
+  if (RedisModule_Init(ctx, "GeminiSearch", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
 
@@ -296,6 +297,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   if (RedisModule_RegisterInfoFunc) {
     RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int for_crash_report) {
       RedisModule_InfoAddSection(ictx, "stats");
+      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
       if (!for_crash_report) {
         size_t n_idx = 0, n_alias = 0, n_sug = 0, n_dict = 0, n_cur = 0;
         {
@@ -334,7 +337,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     });
   }
 
-  RedisModule_Log(ctx, "notice", "GeminiSearch module loaded");
+  RedisModule_Log(ctx, "notice", "GeminiSearch v%s module loaded", GEMINI_MODULE_VERSION_STRING);
   return REDISMODULE_OK;
 }
 

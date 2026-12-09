@@ -1,6 +1,6 @@
-# gemini-bloom
+# gemini-bloom (`gemini_bloom.so`)
 
-Probabilistic data structures for **Redis 7**, bundled into a single `redis_bloom.so` module.
+Probabilistic data structures for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x), bundled into a single `gemini_bloom.so` module (`GeminiBloom`).
 
 ## Supported Data Types
 
@@ -89,6 +89,21 @@ Probabilistic data structures for **Redis 7**, bundled into a single `redis_bloo
 | `TDIGEST.MIN key` / `TDIGEST.MAX key` | `readonly` | Return the minimum / maximum observation. |
 | `TDIGEST.INFO key` | `readonly` | Return compression, capacity, observations, and centroid stats. |
 
+## Runtime Configuration (`CONFIG GET/SET`)
+
+All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiBloom.*`):
+
+| Parameter | Default | Range | Description |
+|---|---|---|---|
+| `GeminiBloom.bf-error-rate` | `0.01` | `(0, 1)` | Default false-positive error rate for auto-created Bloom filters |
+| `GeminiBloom.bf-initial-size` | `100` | `1 .. 2^30` | Default initial capacity for auto-created Bloom filters |
+| `GeminiBloom.bf-expansion` | `2` | `1 .. 1024` | Default scaling expansion factor for Bloom filters |
+| `GeminiBloom.cf-bucket-size` | `2` | `1 .. 255` | Default bucket size for auto-created Cuckoo filters |
+| `GeminiBloom.cf-initial-size` | `1024` | `1 .. 2^30` | Default initial capacity for auto-created Cuckoo filters |
+| `GeminiBloom.cf-max-iterations` | `20` | `1 .. 65535` | Default max kick iterations before scaling a Cuckoo filter |
+| `GeminiBloom.cf-expansion` | `1` | `0 .. 32768` | Default expansion factor for Cuckoo filters (`0` = non-scaling) |
+| `GeminiBloom.cf-max-expansions` | `32` | `1 .. 65535` | Default maximum number of filter expansions for Cuckoo filters |
+
 ## Examples
 
 ```bash
@@ -115,11 +130,11 @@ redis-cli TDIGEST.QUANTILE latency 0.5 0.95 0.99
 cmake --build build --target bloom_test
 
 # Integration tests (TCL)
-tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/redis_bloom.so
-tclsh modules/gemini-bloom/tests/tcl/cf_test.tcl ./build/redis_bloom.so
-tclsh modules/gemini-bloom/tests/tcl/cms_test.tcl ./build/redis_bloom.so
-tclsh modules/gemini-bloom/tests/tcl/topk_test.tcl ./build/redis_bloom.so
-tclsh modules/gemini-bloom/tests/tcl/tdigest_test.tcl ./build/redis_bloom.so
+tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
+tclsh modules/gemini-bloom/tests/tcl/cf_test.tcl ./build/gemini_bloom.so
+tclsh modules/gemini-bloom/tests/tcl/cms_test.tcl ./build/gemini_bloom.so
+tclsh modules/gemini-bloom/tests/tcl/topk_test.tcl ./build/gemini_bloom.so
+tclsh modules/gemini-bloom/tests/tcl/tdigest_test.tcl ./build/gemini_bloom.so
 ```
 
 - Architecture & RDB compatibility design: [DESIGN.md](DESIGN.md)

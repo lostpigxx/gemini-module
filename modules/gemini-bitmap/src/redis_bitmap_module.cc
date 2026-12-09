@@ -2,6 +2,7 @@ extern "C" {
 #include "redismodule.h"
 }
 
+#include "gemini_version.h"
 #include "bitmap_commands.h"
 #include "bitmap_simd.h"
 #include "bitmap_type.h"
@@ -9,7 +10,7 @@ extern "C" {
 using namespace gemini_bitmap;
 
 extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
-  if (RedisModule_Init(ctx, "GeminiBitmap", 1, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
+  if (RedisModule_Init(ctx, "GeminiBitmap", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
 
@@ -76,6 +77,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
       const auto& m = GetBitmapMetrics();
       RedisModule_InfoAddSection(ictx, "info");
+      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
       RedisModule_InfoAddFieldCString(ictx, "type", kBitmapTypeName);
       RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kBitmapRdbEncVer);
       RedisModule_InfoAddFieldCString(ictx, "bit_width", "64-bit adaptive");
@@ -92,8 +95,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     });
   }
 
-  RedisModule_Log(ctx, "notice", "GeminiBitmap loaded (type=%s, RDB=v%d, 64-bit adaptive Roaring, simd=%s)",
-                  kBitmapTypeName, kBitmapRdbEncVer, BitmapSimdBackendName());
+  RedisModule_Log(ctx, "notice", "GeminiBitmap v%s loaded (type=%s, RDB=v%d, 64-bit adaptive Roaring, simd=%s)",
+                  GEMINI_MODULE_VERSION_STRING, kBitmapTypeName, kBitmapRdbEncVer, BitmapSimdBackendName());
   return REDISMODULE_OK;
 }
 

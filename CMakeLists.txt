@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(gemini_modules LANGUAGES CXX)
+project(gemini_modules VERSION 1.5.0 LANGUAGES CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   message(STATUS "Setting build type to 'Release' as none was specified.")
@@ -31,9 +31,35 @@ if(ENABLE_TSAN)
   add_link_options(-fsanitize=thread)
 endif()
 
+set(GEMINI_MODULE_GIT_SHA "" CACHE STRING "Git commit SHA embedded into module INFO (auto-detected if empty)")
+if(NOT GEMINI_MODULE_GIT_SHA)
+  find_package(Git QUIET)
+  if(GIT_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+      OUTPUT_VARIABLE _gemini_git_sha
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+  endif()
+  if(_gemini_git_sha)
+    set(GEMINI_MODULE_GIT_SHA "${_gemini_git_sha}")
+  else()
+    set(GEMINI_MODULE_GIT_SHA "unknown")
+  endif()
+endif()
+
+configure_file(
+  ${CMAKE_SOURCE_DIR}/include/gemini_version.h.in
+  ${CMAKE_BINARY_DIR}/generated/include/gemini_version.h
+  @ONLY
+)
+
 add_library(redis_module_api INTERFACE)
 target_include_directories(redis_module_api INTERFACE
   ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_BINARY_DIR}/generated/include
 )
 
 add_subdirectory(modules/gemini-bloom)

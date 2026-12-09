@@ -1,9 +1,9 @@
 #!/usr/bin/env tclsh
 #
-# TCL integration tests for the redis_json module.
+# TCL integration tests for the gemini_json module.
 # Self-contained: starts a redis-server, loads the module, runs tests, shuts down.
 #
-# Usage: tclsh json_test.tcl [path/to/redis_json.so]
+# Usage: tclsh json_test.tcl [path/to/gemini_json.so]
 
 package require Tcl 8.5
 
@@ -183,12 +183,12 @@ if {$argc > 0} {
   set module_path [file normalize [lindex $argv 0]]
 } else {
   set script_dir [file dirname [file normalize [info script]]]
-  set module_path [file normalize "$script_dir/../../../../build/redis_json.so"]
+  set module_path [file normalize "$script_dir/../../../../build/gemini_json.so"]
 }
 
 if {![file exists $module_path]} {
   puts "ERROR: Module not found at $module_path"
-  puts "Usage: tclsh json_test.tcl \[path/to/redis_json.so\]"
+  puts "Usage: tclsh json_test.tcl \[path/to/gemini_json.so\]"
   exit 1
 }
 

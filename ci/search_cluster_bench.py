@@ -7,7 +7,7 @@ Measures on identical 15,000-doc corpus (Hash + 128d HNSW + 2KB payload):
   3. Query-Then-Fetch bandwidth savings (LIMIT 0 10 and LIMIT 90 10 on 2KB docs)
 
 Usage:
-    python3 ci/search_cluster_bench.py [path/to/redis_search.so]
+    python3 ci/search_cluster_bench.py [path/to/gemini_search.so]
 """
 
 from __future__ import annotations
@@ -162,7 +162,7 @@ def bench_qps(ports: list[int], cmd: list, threads: int = 6, duration_s: float =
 
 
 def main() -> int:
-    search_so = sys.argv[1] if len(sys.argv) > 1 else "./build/redis_search.so"
+    search_so = sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_search.so"
     num_docs = int(os.environ.get("BENCH_DOCS", "12000"))
     workdir = tempfile.mkdtemp(prefix="search_cluster_bench_")
     ports = find_free_ports(4)

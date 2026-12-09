@@ -6,7 +6,7 @@ TS.ALTER / UNLINK / COPY / BGSAVE / BGREWRITEAOF workloads and verifies zero cra
 zero memory blowup, and exact LabelIndex consistency.
 
 Usage:
-  SOAK_DURATION_SEC=10 python3 ci/timeseries_soak_test.py [./build/redis_timeseries.so]
+  SOAK_DURATION_SEC=10 python3 ci/timeseries_soak_test.py [./build/gemini_timeseries.so]
 """
 
 import os
@@ -99,7 +99,7 @@ class RespClient:
 
 
 def main():
-    so_path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./build/redis_timeseries.so")
+    so_path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_timeseries.so")
     if not os.path.exists(so_path):
         print(f"ERROR: module not found: {so_path}", file=sys.stderr)
         return 1

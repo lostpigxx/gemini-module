@@ -1,9 +1,9 @@
 #!/usr/bin/env tclsh
 #
-# TCL integration tests for the redis_search module.
+# TCL integration tests for the gemini_search module.
 # Self-contained: starts a redis-server, loads the module, runs tests, shuts down.
 #
-# Usage: tclsh search_test.tcl [path/to/redis_search.so]
+# Usage: tclsh search_test.tcl [path/to/gemini_search.so]
 
 package require Tcl 8.5
 
@@ -184,12 +184,12 @@ if {$argc > 0} {
   set module_path [file normalize [lindex $argv 0]]
 } else {
   set script_dir [file dirname [file normalize [info script]]]
-  set module_path [file normalize "$script_dir/../../../../build/redis_search.so"]
+  set module_path [file normalize "$script_dir/../../../../build/gemini_search.so"]
 }
 
 if {![file exists $module_path]} {
   puts "ERROR: Module not found at $module_path"
-  puts "Usage: tclsh search_test.tcl \[path/to/redis_search.so\]"
+  puts "Usage: tclsh search_test.tcl \[path/to/gemini_search.so\]"
   exit 1
 }
 
@@ -3000,8 +3000,8 @@ test_assert "FLUSHDB clears aliases and suggest/term dicts via server event" {
   if {!$got_err} { error "Expected alias cleared on FLUSHDB" }
 }
 
-# End-to-end ON JSON test when redis_json.so is built alongside redis_search.so
-set json_so [file join [file dirname $module_path] "redis_json.so"]
+# End-to-end ON JSON test when gemini_json.so is built alongside gemini_search.so
+set json_so [file join [file dirname $module_path] "gemini_json.so"]
 if {[file exists $json_so]} {
   test_assert "ON JSON end-to-end with gemini-json (SET, MERGE, RENAME, UNLINK)" {
     set jport [find_free_port]
@@ -4239,7 +4239,7 @@ test_assert "Phase 60: WAND Top-K fast-path matches full BM25 ordering" {
   r FT.DROPINDEX p60wand
 }
 
-set json_so_p61 [file join [file dirname $module_path] "redis_json.so"]
+set json_so_p61 [file join [file dirname $module_path] "gemini_json.so"]
 if {[file exists $json_so_p61]} {
   test_assert "Phase 61: ON JSON multi-value array wildcards (TAG custom sep, TEXT, NUMERIC)" {
     set jport [find_free_port]
@@ -4731,7 +4731,7 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
   if {$err_caught} { error $err_msg }
 }
 
-set json_so_vec [file join [file dirname $module_path] "redis_json.so"]
+set json_so_vec [file join [file dirname $module_path] "gemini_json.so"]
 if {[file exists $json_so_vec]} {
   test_assert "ON JSON VECTOR indexing (FLAT + HNSW, FLOAT32/FLOAT64/FLOAT16, update/delete/invalid)" {
     set jport [find_free_port]

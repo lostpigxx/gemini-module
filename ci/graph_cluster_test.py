@@ -9,7 +9,7 @@ Covers:
      verified via canonical DEBUG DIGEST-VALUE and post-migration queries
 
 Usage:
-  python3 ci/graph_cluster_test.py [./build/redis_graph.so]
+  python3 ci/graph_cluster_test.py [./build/gemini_graph.so]
 """
 
 import os
@@ -170,7 +170,7 @@ def wait_ping(port, timeout=10.0):
 
 
 def main():
-    mod_path = os.path.abspath(sys.argv[1] if len(sys.argv) >= 2 else "./build/redis_graph.so")
+    mod_path = os.path.abspath(sys.argv[1] if len(sys.argv) >= 2 else "./build/gemini_graph.so")
     server_bin = os.environ.get("REDIS_SERVER") or shutil.which("redis-server") or shutil.which("valkey-server")
     if not server_bin:
         print("FAIL: neither redis-server nor valkey-server found in PATH")

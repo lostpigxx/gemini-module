@@ -1,4 +1,4 @@
-# gemini-bitmap (`redis_bitmap.so`)
+# gemini-bitmap (`gemini_bitmap.so`)
 
 Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x).
 
@@ -31,7 +31,16 @@ Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Redis 7** (7.2.
 | **Materialized Set Algebra** | `RB.OP <AND\|OR\|XOR\|DIFF\|SYMDIFF\|ANDOR\|NOT> dest k1 [k2 ...]` (`NOT` supports `[MIN s] [MAX e]`) |
 | **Admin & Wire Interop** | `RB.OPTIMIZE key` · `RB.STAT key` · `RB.EXPORT key` · `RB.IMPORT key bytes` · `RB.LOADCHUNK key chunk` |
 
-## Quick Example
+## Runtime Configuration (`CONFIG GET/SET`)
+
+All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiBitmap.*`):
+
+| Parameter | Default | Range | Description |
+|---|---|---|---|
+| `GeminiBitmap.aof-chunk-bytes` | `65536` | `4096 .. 16777216` | Target payload size in bytes per `RB.LOADCHUNK` during AOF rewrite |
+| `GeminiBitmap.auto-optimize-on-op` | `no` | `yes` / `no` | Automatically run container compaction after materialized `RB.OP` writes |
+
+## Examples
 
 ```bash
 # 64-bit offsets (e.g., Snowflake IDs) in < 1 KB memory
@@ -47,10 +56,19 @@ redis-cli RB.SELECT active:vip 500
 redis-cli RB.RANGE active:vip 1000 2000 LIMIT 0 10 REV
 ```
 
-## Build & Test
+## Testing & Further Reading
 
 ```bash
-cmake -B build && cmake --build build --target redis_bitmap bitmap_test bitmap_bench -j
-tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl ./build/redis_bitmap.so
+# Unit tests & microbenchmark
+cmake -B build && cmake --build build --target gemini_bitmap bitmap_test bitmap_bench -j
 ./build/modules/gemini-bitmap/bitmap_bench
+
+# Integration tests (TCL)
+tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl ./build/gemini_bitmap.so
+
+# 3-node Cluster & soak tests
+python3 ci/bitmap_cluster_test.py ./build/gemini_bitmap.so
+SOAK_DURATION_SEC=30 python3 ci/bitmap_soak_test.py ./build/gemini_bitmap.so
 ```
+
+- Architecture & container/SIMD design: [DESIGN.md](DESIGN.md)

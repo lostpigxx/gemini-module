@@ -13,19 +13,19 @@ set(BITMAP_MODULE_SOURCES
   ${BITMAP_CORE_SOURCES}
 )
 
-add_library(redis_bitmap SHARED ${BITMAP_MODULE_SOURCES})
+add_library(gemini_bitmap SHARED ${BITMAP_MODULE_SOURCES})
 
-target_include_directories(redis_bitmap PRIVATE
+target_include_directories(gemini_bitmap PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(redis_bitmap PRIVATE redis_module_api)
+target_link_libraries(gemini_bitmap PRIVATE redis_module_api)
 
-target_compile_options(redis_bitmap PRIVATE
+target_compile_options(gemini_bitmap PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions
 )
 
-set_target_properties(redis_bitmap PROPERTIES
+set_target_properties(gemini_bitmap PROPERTIES
   PREFIX ""
   SUFFIX ".so"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}

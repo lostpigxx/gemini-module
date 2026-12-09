@@ -15,19 +15,19 @@ set(TS_MODULE_SOURCES
   ${TS_CORE_SOURCES}
 )
 
-add_library(redis_timeseries SHARED ${TS_MODULE_SOURCES})
+add_library(gemini_timeseries SHARED ${TS_MODULE_SOURCES})
 
-target_include_directories(redis_timeseries PRIVATE
+target_include_directories(gemini_timeseries PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(redis_timeseries PRIVATE redis_module_api)
+target_link_libraries(gemini_timeseries PRIVATE redis_module_api)
 
-target_compile_options(redis_timeseries PRIVATE
+target_compile_options(gemini_timeseries PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions
 )
 
-set_target_properties(redis_timeseries PROPERTIES
+set_target_properties(gemini_timeseries PROPERTIES
   PREFIX ""
   SUFFIX ".so"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}

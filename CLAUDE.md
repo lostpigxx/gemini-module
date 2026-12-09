@@ -10,12 +10,12 @@ cmake -B build
 cmake --build build -j$(nproc)
 
 # Tcl 集成测试（需要 redis-server 可用）
-tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/redis_bloom.so
-tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/redis_json.so
-tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/redis_search.so
-tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl ./build/redis_bitmap.so
-tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl ./build/redis_timeseries.so
-tclsh modules/gemini-graph/tests/tcl/graph_test.tcl ./build/redis_graph.so
+tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
+tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/gemini_json.so
+tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/gemini_search.so
+tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl ./build/gemini_bitmap.so
+tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl ./build/gemini_timeseries.so
+tclsh modules/gemini-graph/tests/tcl/graph_test.tcl ./build/gemini_graph.so
 ```
 
 ## 编码规范

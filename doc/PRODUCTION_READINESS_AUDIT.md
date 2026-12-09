@@ -1,5 +1,8 @@
 # `gemini-module` 工业级生产就绪度审查报告
 
+> **状态：已归档 / 全部清零（Resolved）**  
+> 本报告为 `v1.2.0`（`main @ 9030551`）历史审查快照。报告中识别的**全部 P0 / P1 / P2 生产阻断与加固项已在 `v1.3.0` 清零**（由 `ci/search_p0_regression_test.py` 与 `ci/linux_combined_chaos_test.py` 持续回归），**全部 P3 运维项（原生 `CONFIG REWRITE`、Cluster RPC TLS/mTLS）已在 Phase 80 清零**（详见 [CHANGELOG.md](../CHANGELOG.md)）。
+
 审查基线：`main @ 9030551`（`v1.2.0`），基于真机编译实测、全量单测/Sanitizer/集成/Cluster/SDK 测试、源码深度审计与自构造红队对抗实验，遵循 Clean-room 审查规范。
 
 ---

@@ -19,7 +19,7 @@ Exercises realistic high-memory production workloads under sustained memory pres
       Master == Replica == Fresh RDB Restart == Fresh AOF-Only Restart.
 
 Usage:
-  SOAK_DURATION_SEC=1800 TARGET_MEM_MB=2048 python3 ci/bitmap_heavy_soak_test.py ./build_release/redis_bitmap.so
+  SOAK_DURATION_SEC=1800 TARGET_MEM_MB=2048 python3 ci/bitmap_heavy_soak_test.py ./build_release/gemini_bitmap.so
 """
 
 import os
@@ -297,7 +297,7 @@ def build_mixed_churn_payload(templates, n_bitsets, seed_idx):
 
 def main():
     if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <path/to/redis_bitmap.so>", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} <path/to/gemini_bitmap.so>", file=sys.stderr)
         sys.exit(2)
 
     module_path = os.path.abspath(sys.argv[1])

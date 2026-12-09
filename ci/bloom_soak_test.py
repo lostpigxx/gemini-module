@@ -8,7 +8,7 @@ every cycle. Any false negative, crash, or data inconsistency causes an
 immediate exit with nonzero status.
 
 Usage:
-    python3 bloom_soak_test.py <path/to/redis_bloom.so> [duration_seconds]
+    python3 bloom_soak_test.py <path/to/gemini_bloom.so> [duration_seconds]
 
 Environment:
     SOAK_DURATION_SEC  — test duration in seconds (default 300)
@@ -411,7 +411,7 @@ def main():
     global start_time
 
     if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <path/to/redis_bloom.so> [duration_seconds]",
+        print(f"Usage: {sys.argv[0]} <path/to/gemini_bloom.so> [duration_seconds]",
               file=sys.stderr)
         sys.exit(1)
 

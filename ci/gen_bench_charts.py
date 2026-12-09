@@ -337,7 +337,7 @@ def generate_all(json_path: Path) -> None:
             d.get("vector", {}).get("hnsw_fp32", {}).get("filtered_knn_ef64", {}).get("qps", 0.0),
         ]
 
-    qps_series = [("gemini-module v1.3.0", COLORS["gemini"], extract_qps_row(gem))]
+    qps_series = [("gemini-module v1.5.0", COLORS["gemini"], extract_qps_row(gem))]
     if val:
         qps_series.append(("Valkey Bundle 9.0.5", COLORS["valkey"], extract_qps_row(val)))
     if rb:
@@ -394,7 +394,7 @@ def generate_all(json_path: Path) -> None:
     # 3. Memory Footprint Comparison
     mem_cats = ["Bloom (cap=100k)", "JSON (10k docs)", "JSON (100k int array)", "HNSW 128D (FP32)"]
     mem_series = [
-        ("gemini-module v1.3.0", COLORS["gemini"], [
+        ("gemini-module v1.5.0", COLORS["gemini"], [
             gem.get("bloom", {}).get("memory_delta_mb", 0.0),
             gem.get("json", {}).get("docs_memory_delta_mb", 0.0),
             gem.get("json", {}).get("int100k_memory_delta_mb", 0.0),
@@ -472,7 +472,7 @@ def generate_all(json_path: Path) -> None:
 
     # 5. Full Markdown Report
     md: list[str] = [
-        "# Head-to-Head Benchmark Report (`gemini-module v1.3.0`)",
+        "# Head-to-Head Benchmark Report (`gemini-module v1.5.0`)",
         "",
         f"> Generated: `{data.get('timestamp', '')}`  ",
         f"> Environment: `{env.get('host_cpu', '')}` · Container kernel `{env.get('container_kernel', '')}` · `jemalloc-5.3.0` · Linux `127.0.0.1` loopback (`--network container`)  ",
@@ -481,7 +481,7 @@ def generate_all(json_path: Path) -> None:
         "## Reproduce",
         "",
         "```bash",
-        "# Runs gemini-module v1.3.0 vs Valkey Bundle 9.0.5 vs RedisBloom 2.6.25",
+        "# Runs gemini-module v1.5.0 vs Valkey Bundle 9.0.5 vs RedisBloom 2.6.25",
         "python3 ci/head_to_head_bench.py",
         "",
         "# Optional: include official Redis Stack in the same run",
@@ -501,7 +501,7 @@ def generate_all(json_path: Path) -> None:
     ]
 
     for label, d in [
-        ("**gemini-bloom v1.3.0**", gem),
+        ("**gemini-bloom v1.5.0**", gem),
         ("Valkey Bloom 1.0.1", val),
         ("RedisBloom 2.6.25", rb),
         ("Redis Stack", rs),
@@ -523,7 +523,7 @@ def generate_all(json_path: Path) -> None:
         "|---|---:|---:|---:|---:|---:|",
     ]
     for label, d in [
-        ("**gemini-json v1.3.0**", gem),
+        ("**gemini-json v1.5.0**", gem),
         ("Valkey JSON 1.0.2", val),
         ("Redis Stack", rs),
     ]:
@@ -587,7 +587,7 @@ def generate_all(json_path: Path) -> None:
         "| Engine | Index Throughput | `used_memory` Δ | BM25 Single QPS (P99) | BM25 + TAG QPS (P99) | `FT.AGGREGATE` QPS (P99) | `FT.HYBRID` RRF QPS (P99) |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for label, d in [("**gemini-search v1.3.0**", gem), ("Redis Stack", rs)]:
+    for label, d in [("**gemini-search v1.5.0**", gem), ("Redis Stack", rs)]:
         ft = d.get("fulltext")
         if ft:
             hy = ft.get("hybrid_rrf")
@@ -623,7 +623,7 @@ def generate_all(json_path: Path) -> None:
                 q1, q3 = g1[wkey]["qps"], g3[wkey]["qps"]
                 scale = f"{q3 / q1:.2f}×" if q1 > 0 else "—"
                 md.append(
-                    f"| **gemini-search v1.3.0** | {wname} "
+                    f"| **gemini-search v1.5.0** | {wname} "
                     f"| {q1:,.1f} ({g1[wkey]['p99_ms']:.2f} ms) "
                     f"| {q3:,.1f} ({g3[wkey]['p99_ms']:.2f} ms) | **{scale}** |"
                 )

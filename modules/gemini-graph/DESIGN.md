@@ -2,7 +2,7 @@
 
 ## 1. 概述
 
-`gemini-graph`（`redis_graph.so`，模块名 `GeminiGraph`，RDB 类型 `GmGraph--`）是面向 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）** 的 Clean-room C++20 内存属性图模块。它采用标准 Redis 原语路线（18 条 `G.*` 命令），与 `gemini-search` 保持 0% 代码重叠，专注 AI Agent 记忆与 GraphRAG 所需的拓扑存储、Bi-Temporal 时序演进、多跳子图提取与 Personalized PageRank 排序。
+`gemini-graph`（`gemini_graph.so`，模块名 `GeminiGraph`，RDB 类型 `GmGraph--`）是面向 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）** 的 Clean-room C++20 内存属性图模块。它采用标准 Redis 原语路线（18 条 `G.*` 命令），与 `gemini-search` 保持 0% 代码重叠，专注 AI Agent 记忆与 GraphRAG 所需的拓扑存储、Bi-Temporal 时序演进、多跳子图提取与 Personalized PageRank 排序。
 
 ## 2. 源码结构与跨平台隔离
 
@@ -33,3 +33,15 @@
    - RDB 保存紧凑 `GMGR` v1 流，节点槽位密集重排，同时保留存活边的原始 `EdgeId`（配合最小堆 `free_edges_` 确定性复用），确保 RDB 重载、AOF 重写增量重放、`COPY` 与 `PSYNC` 主从复制下 `EdgeId` 严格一致。
    - AOF 重写将二进制流按 64 KB 切分为 `G.LOADCHUNK` 命令。
    - `DEBUG DIGEST` 按 `ext_id` 与边规范序计算 128-bit 摘要，确保 `COPY`、RDB 重载、AOF 重放与主从复制后摘要严格一致。
+
+## 4. 持久化格式、复杂度与运维边界
+
+- **二进制线格式（`GMGR` v1）与 `EdgeId` 保真**：
+  - RDB 类型名 `GmGraph--`（`encver = 1`），使用紧凑 `GMGR` 魔数头 + 版本号，依次写入 `SymbolTable`、活跃节点表（密集重排 `NodeId`）、活跃边表（显式保留原始 `EdgeId`、端点、类型、权重、`(valid_from, valid_to, created_ms, superseded_by)` 及属性）。
+  - 解码时自动重建 `OUT`/`IN` 双邻接表、`ExtIdMap`、`LabelIndex` 以及确定性最小堆 `free_edges_`，确保重载/迁移/`COPY` 后既有 `EdgeId` 引用（如 `G.EDGE.SUPERSEDE`）不失效。
+- **典型复杂度与防护上限**：
+  - 点/边 CRUD（`G.NODE.*` / `G.EDGE.*`）：均摊 $O(1)$；删点级联删除所有关联出/入边并标记墓碑。
+  - 多跳子图（`G.SUBGRAPH`）与最短路（`G.SHORTESTPATH`）：分别受 `GeminiGraph.max-depth`、`default-max-nodes`、`default-max-edges` 预算保护，防止稠密图遍历阻塞 Redis 主线程。
+  - 个性化 PageRank（`G.PPR`）：仅维护稀疏活跃前沿（active frontier），无权边走 3.3× 单位权重快路径，迭代次数受 `GeminiGraph.ppr-max-iters` 上限保护。
+- **与 `gemini-search` 的组合模式（GraphRAG）**：
+  - 两者保持 0% 代码耦合：业务侧先调用 `FT.HYBRID` 召回带权重的种子实体，再通过 `G.PPR ... WEIGHTED_SEEDS` 或 `G.SUBGRAPH` 沿 Bi-Temporal 记忆图扩展多跳上下文（已由 `graph_agent_e2e_test.tcl` 端到端验证）。

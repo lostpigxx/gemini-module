@@ -2,7 +2,7 @@
 """Soak test for gemini-search (Redis 7, zero external Python dependencies).
 
 Usage:
-    python3 ci/search_soak_test.py <path/to/redis_search.so>
+    python3 ci/search_soak_test.py <path/to/gemini_search.so>
 
 Environment variables:
     SOAK_DURATION_SEC   Test duration in seconds (default: 60)
@@ -207,7 +207,7 @@ def make_title(rng, vocab, words_per_doc):
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: search_soak_test.py <redis_search.so>", file=sys.stderr)
+        print("Usage: search_soak_test.py <gemini_search.so>", file=sys.stderr)
         sys.exit(2)
 
     module_path = sys.argv[1]

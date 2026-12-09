@@ -22,19 +22,19 @@ set(BLOOM_SOURCES
   src/tdigest_commands.cc
 )
 
-add_library(redis_bloom SHARED ${BLOOM_SOURCES})
+add_library(gemini_bloom SHARED ${BLOOM_SOURCES})
 
-target_include_directories(redis_bloom PRIVATE
+target_include_directories(gemini_bloom PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(redis_bloom PRIVATE redis_module_api)
+target_link_libraries(gemini_bloom PRIVATE redis_module_api)
 
-target_compile_options(redis_bloom PRIVATE
+target_compile_options(gemini_bloom PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions -Wno-c++20-designator
 )
 
-set_target_properties(redis_bloom PROPERTIES
+set_target_properties(gemini_bloom PROPERTIES
   PREFIX ""
   SUFFIX ".so"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}

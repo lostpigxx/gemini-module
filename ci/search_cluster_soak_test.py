@@ -7,7 +7,7 @@ MIGRATE across 3 cluster masters, asserting zero crashes, zero duplicate
 doc_ids, bounded memory growth, and exact post-soak index/keyspace consistency.
 
 Usage:
-    python3 ci/search_cluster_soak_test.py <redis_json.so> <redis_search.so>
+    python3 ci/search_cluster_soak_test.py <gemini_json.so> <gemini_search.so>
 
 Environment variables:
     SOAK_DURATION_SEC   Test duration in seconds (default: 30)
@@ -164,7 +164,7 @@ def migrate_slot(
 
 def main() -> int:
     if len(sys.argv) < 3:
-        print("Usage: search_cluster_soak_test.py <redis_json.so> <redis_search.so>", file=sys.stderr)
+        print("Usage: search_cluster_soak_test.py <gemini_json.so> <gemini_search.so>", file=sys.stderr)
         return 2
 
     json_so = sys.argv[1]

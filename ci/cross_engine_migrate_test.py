@@ -3,10 +3,10 @@
 
 Verifies all 4 gemini-module shared libraries (single .so exporting both
 RedisModule_OnLoad and ValkeyModule_OnLoad):
-  - redis_bloom.so  (BF / CF / CMS / Top-K / T-Digest)
-  - redis_json.so   (JSON.*)
-  - redis_search.so (FT.* ON HASH & ON JSON, HNSW, Alias, Suggest, Synonym)
-  - redis_bitmap.so (RB.* 32/64-bit Array/Bitset/Run, SIMD analytics, RDB/AOF)
+  - gemini_bloom.so  (BF / CF / CMS / Top-K / T-Digest)
+  - gemini_json.so   (JSON.*)
+  - gemini_search.so (FT.* ON HASH & ON JSON, HNSW, Alias, Suggest, Synonym)
+  - gemini_bitmap.so (RB.* 32/64-bit Array/Bitset/Run, SIMD analytics, RDB/AOF)
 
 Stages:
   1. In-place RDB Upgrade: write rich 4-module dataset on Redis 7.2.11, SAVE,
@@ -33,7 +33,7 @@ import tempfile
 import time
 from pathlib import Path
 
-MODULES = ("redis_bloom.so", "redis_json.so", "redis_search.so", "redis_bitmap.so")
+MODULES = ("gemini_bloom.so", "gemini_json.so", "gemini_search.so", "gemini_bitmap.so")
 
 
 def sh(cmd: list[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
@@ -55,7 +55,7 @@ def ensure_linux_modules(repo_root: Path, redis_image: str, rebuild: bool) -> No
     print(f"==> Building Linux Release modules in {redis_image} -> {out_dir}")
     build_cmd = (
         "cmake -B /src/build_linux -S /src -DCMAKE_BUILD_TYPE=Release && "
-        "cmake --build /src/build_linux --target redis_bloom redis_json redis_search redis_bitmap -j$(nproc)"
+        "cmake --build /src/build_linux --target gemini_bloom gemini_json gemini_search gemini_bitmap -j$(nproc)"
     )
     sh([
         "docker", "run", "--rm",

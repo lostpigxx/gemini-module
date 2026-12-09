@@ -16,8 +16,8 @@ Exercises sustained multi-threaded churn across the full RB.* command surface:
   - Final RDB restart & AOF-only restart recovery verification
 
 Usage:
-  SOAK_DURATION_SEC=30 python3 ci/bitmap_soak_test.py ./build/redis_bitmap.so
-  RESP_PROTOCOL=2 SOAK_DURATION_SEC=30 python3 ci/bitmap_soak_test.py ./build/redis_bitmap.so
+  SOAK_DURATION_SEC=30 python3 ci/bitmap_soak_test.py ./build/gemini_bitmap.so
+  RESP_PROTOCOL=2 SOAK_DURATION_SEC=30 python3 ci/bitmap_soak_test.py ./build/gemini_bitmap.so
 """
 
 import os
@@ -223,7 +223,7 @@ def pick_offset(rng):
 
 def main():
     if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <path/to/redis_bitmap.so>", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} <path/to/gemini_bitmap.so>", file=sys.stderr)
         sys.exit(2)
 
     module_path = os.path.abspath(sys.argv[1])

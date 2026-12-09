@@ -1772,9 +1772,9 @@ def test_search_cluster_phase71(
 
 
 def main() -> int:
-    bloom_so = sys.argv[1] if len(sys.argv) > 1 else "./build/redis_bloom.so"
-    json_so = sys.argv[2] if len(sys.argv) > 2 else "./build/redis_json.so"
-    search_so = sys.argv[3] if len(sys.argv) > 3 else "./build/redis_search.so"
+    bloom_so = sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_bloom.so"
+    json_so = sys.argv[2] if len(sys.argv) > 2 else "./build/gemini_json.so"
+    search_so = sys.argv[3] if len(sys.argv) > 3 else "./build/gemini_search.so"
 
     modules = [bloom_so, json_so]
     if os.path.exists(search_so):

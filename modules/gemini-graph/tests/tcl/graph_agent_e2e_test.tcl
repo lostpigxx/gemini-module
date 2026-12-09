@@ -4,7 +4,7 @@
 # gemini-search (FT.SEARCH / BM25) + gemini-graph (G.SUBGRAPH / G.PPR / Bi-temporal)
 # in a single Redis 7 / Valkey 9 server (including 1-RTT Lua composition).
 #
-# Usage: tclsh graph_agent_e2e_test.tcl [path/to/redis_search.so] [path/to/redis_graph.so]
+# Usage: tclsh graph_agent_e2e_test.tcl [path/to/gemini_search.so] [path/to/gemini_graph.so]
 
 package require Tcl 8.5
 
@@ -106,8 +106,8 @@ proc kv_get {flat_list key} {
   return ""
 }
 
-set search_so [file normalize [expr {$argc >= 1 ? [lindex $argv 0] : "./build/redis_search.so"}]]
-set graph_so  [file normalize [expr {$argc >= 2 ? [lindex $argv 1] : "./build/redis_graph.so"}]]
+set search_so [file normalize [expr {$argc >= 1 ? [lindex $argv 0] : "./build/gemini_search.so"}]]
+set graph_so  [file normalize [expr {$argc >= 2 ? [lindex $argv 1] : "./build/gemini_graph.so"}]]
 set server_bin [expr {[info exists ::env(REDIS_SERVER)] ? $::env(REDIS_SERVER) : "redis-server"}]
 
 set port [find_free_port]

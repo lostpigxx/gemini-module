@@ -2,7 +2,7 @@
 """
 Combined Multi-Module Chaos Stress Test (Linux jemalloc + glibc):
   - 6-node Redis 7 Cluster (3 Masters + 3 Replicas)
-  - All 3 modules loaded (redis_bloom.so, redis_json.so, redis_search.so)
+  - All 3 modules loaded (gemini_bloom.so, gemini_json.so, gemini_search.so)
   - CLUSTER_AUTH_TOKEN enabled (HMAC-SHA256 + timestamp/nonce replay protection)
   - ASYNC_MIN_DOCS=1 (async SearchExecutor threads active during fork)
   - Concurrent RESP3 Cluster FT.SEARCH readers + live writers
@@ -55,7 +55,7 @@ def free_ports(n: int):
 
 def main() -> int:
     if len(sys.argv) < 4:
-        print(f"Usage: {sys.argv[0]} <redis_bloom.so> <redis_json.so> <redis_search.so>")
+        print(f"Usage: {sys.argv[0]} <gemini_bloom.so> <gemini_json.so> <gemini_search.so>")
         return 2
     bloom_so, json_so, search_so = [os.path.abspath(p) for p in sys.argv[1:4]]
 

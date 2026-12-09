@@ -1,7 +1,7 @@
 # gemini-module Post-v1.0.0 演进规划（Roadmap）
 
-> 基线版本：**`v1.0.0`**（2026-11-26）→ 当前版本：**`v1.4.0`**（2026-12-08，Redis 7.2.11 & Valkey 9.0.5 / 9.1.1，C++20 Clean-room）  
-> 现有模块：`gemini-bloom`（BF/CF/CMS/Top-K/T-Digest）、`gemini-json`、`gemini-search`、`gemini-bitmap`（64-bit Roaring Bitmap）
+> 基线版本：**`v1.0.0`**（2026-11-26）→ 最新正式版：**`v1.4.0`**（2026-12-08）→ `main` 演进中：**`v1.5.0`**（Redis 7.2.11 & Valkey 9.0.5 / 9.1.1，C++20 Clean-room）  
+> 现有 6 个模块：`gemini-bloom`（BF/CF/CMS/Top-K/T-Digest）、`gemini-json`、`gemini-search`、`gemini-bitmap`（64-bit Roaring Bitmap）、`gemini-timeseries`（Time Series）、`gemini-graph`（Bi-Temporal Property Graph）
 
 ---
 
@@ -35,37 +35,39 @@
    - 清零 [PRODUCTION_READINESS_AUDIT.md](./PRODUCTION_READINESS_AUDIT.md) 全部 P0/P1/P2 项（`fork()` AB-BA 死锁、`aof-use-rdb-preamble` 保护、全量 `RedisModule_Alloc`、Top-K `PSYNC` 确定性、T-Digest 重尾精度、原生 RESP3 Map、HNSW 在线墓碑压缩、运行时 CPUID AVX2/FMA 分发）。
    - 单 `.so` 双入口（`RedisModule_OnLoad` + `ValkeyModule_OnLoad`）原生兼容 **Redis 7.2.11** 与 **Valkey 9.0.5 / 9.1.1**，验证跨引擎 RDB 升级与实时 `PSYNC`；落地 Phase 78 性能与内存优化并产出可复现 Head-to-Head Benchmark 报告。
 3. **✅ `v1.4.0`（2026-12-08）— 新模块 `gemini-bitmap`（`RB.*`）与 CI 提速**
-   - 交付 Clean-room C++20 64-bit Adaptive Roaring Bitmap 模块（`redis_bitmap.so`，29 条 `RB.*` 命令、32/64 位自适应、Array/Bitset/Run 三容器、ARM64 NEON & x86-64 运行时 CPUID AVX2 零物化 SIMD 集合分析、最小堆多路 `OR`/`XOR`、RDB/AOF/Cluster/ACL/`INFO GeminiBitmap` 与 2 GB 重载 Soak）。
+   - 交付 Clean-room C++20 64-bit Adaptive Roaring Bitmap 模块（`gemini_bitmap.so`，29 条 `RB.*` 命令、32/64 位自适应、Array/Bitset/Run 三容器、ARM64 NEON & x86-64 运行时 CPUID AVX2 零物化 SIMD 集合分析、最小堆多路 `OR`/`XOR`、RDB/AOF/Cluster/ACL/`INFO GeminiBitmap` 与 2 GB 重载 Soak）。
    - GitHub Actions 作业并行化 + Ninja + ccache + GTest 共享静态库去重编译。
 
 ---
 
-## 三、下一步演进方向（v1.5+ / v2.0 规划）
+## 三、v1.5（`main` 已合入，待发版）— 生态补齐、运维标准化与 AI Agent 图引擎
 
-1. **新模块：`gemini-timeseries`（`TS.*`，补齐 Redis Stack 四大件）**
-   - Clean-room C++20 实现，复用现有 Redis 7 / Valkey 9 双入口、SIMD、RDB/AOF/PSYNC、Cluster 与 Fuzz/Soak 体系。
-   - 核心能力：Gorilla / Delta-of-Delta 压缩块、多标签倒排索引（`TS.MRANGE` / `TS.MGET` / `TS.QUERYINDEX`）、Compaction Rule 自动降采样、`RETENTION` / `DUPLICATE_POLICY`、Redis 7 KeySpecs。
-2. **`gemini-bitmap` 生态集成与对比基准**
-   - 接入 `ci/head_to_head_bench.py`（对比原生 `SETBIT`/`BITOP`/`BITCOUNT`）、`ci/soak_full` 四模块同载压测与跨引擎 Redis 7 → Valkey 9 RDB/PSYNC 验证。
-3. **运维标准化与集群安全增强（P3 收口）**
-   - 接入标准 `RedisModule_Register*Config`（支持原生 `CONFIG GET/SET` + `CONFIG REWRITE` 持久化）。
-   - 为 `gemini-search` Cluster RPC 增加可选 TLS/mTLS 加密传输。
+1. **✅ 运维标准化与集群安全增强（Phase 80，已完成）**
+   - 全 6 模块接入标准 `RedisModule_Register*Config` + `RedisModule_LoadConfigs`，支持原生 `CONFIG GET/SET` 与 `CONFIG REWRITE` 持久化，同时保持 `FT.CONFIG` 与传统模块加载参数兼容。
+   - `gemini-search` Cluster RPC 新增非阻塞 OpenSSL TLS 1.2+ / mTLS 加密传输（`GeminiSearch.cluster-tls-*`），由 `ci/config_tls_test.py` 端到端验证。
+   - 统一 6 模块动态库与 CMake 目标命名为 `gemini_*.so`，并引入自动生成的 `gemini_version.h` 统一暴露 `version` 与 `git_sha`。
+2. **✅ `gemini-bitmap` 生态集成与对比基准（已完成）**
+   - 接入 `ci/head_to_head_bench.py --only-bitmap`（对比 Redis 原生 `SETBIT`/`BITOP`/`BITCOUNT` 并生成 `bitmap_comparison.svg`）、`ci/soak_full` 多模块压测与 `ci/cross_engine_migrate_test.py` 跨引擎 Redis 7 → Valkey 9 RDB/PSYNC 验证。
+3. **✅ 新模块：`gemini-timeseries`（`TS.*`，PR #21 已合入）**
+   - Clean-room C++20 时序模块（`gemini_timeseries.so`，18 条 `TS.*` 命令，兼容 `redis-py` `r.ts()`）：Gorilla Delta-of-Delta/XOR 压缩块、`ChunkSummary` O(1) 零解压聚合快路径、13 种聚合器（含溢出加固 TWA）、Compaction Rule 自动降采样（`LATEST`）、LazyFree 安全 Per-DB 多标签倒排索引，并已接入 3 节点 Cluster、Soak 与 `ci/soak_full` 五模块同载压测。
+4. **✅ 新模块：`gemini-graph`（`G.*`，PR #22 已合入）**
+   - Clean-room C++20 Bi-Temporal 属性图模块（`gemini_graph.so`，18 条 `G.*` 命令），面向 AI Agent 记忆与 GraphRAG：紧凑 16B 双邻接表 + 24B SSO `PropValue` + `SymbolTable` 驻留、一等公民 `VALID_FROM`/`VALID_TO` 时间切片与原子 `G.EDGE.SUPERSEDE`、多源有界 `G.SUBGRAPH`、BFS/Dijkstra `G.SHORTESTPATH` 与 `G.PPR`（`WEIGHTED_SEEDS` 与 `gemini-search` `FT.HYBRID` 组合），覆盖 GTest/Fuzz/RDB、Search+Graph E2E、3 节点 Cluster `MIGRATE` 与 Soak。
 
 ---
 
-## 四、v2.0 — 架构跃迁与深度优化
+## 四、后续演进方向（v1.6+ / v2.0 规划）
 
-1. **✅ `gemini-search` 分布式集群查询（Cluster Scatter-Gather，Phases 66–72，已完成）**
-   - 完整落地 [cluster-scatter-gather-design.md](./gemini-search/cluster-scatter-gather-design.md) 全部 7 个阶段（Phases 66–72）：
-     - **P66**：Cluster Bus 自动拓扑与 RPC 端口发现、非阻塞二进制 TCP RPC 框架（`GMSC` 双 CRC32）、`FT._DEBUG CLUSTER [PING]`、`CLUSTER_*` 配置与 `std::shared_ptr<IndexEntry>` 并发安全生命周期。
-     - **P67**：两阶段 DDL 广播与冲突补偿回滚、`aux_save2` v2 集群持久化（无 DB 裸 key）、HNSW 重启恢复与新节点加入自动 SchemaSync 自愈。
-     - **P68**：`FT.SEARCH` Query-Then-Fetch + $M$-way 归并堆（远端零 Redis 主线程锁竞争），3,000 文档 / 33 组合查询与单机 100% 黄金对拍一致。
-     - **P69**：`FT.HYBRID` 全局 RRF/LINEAR 融合、可选 2-Phase BM25 DFS 全局精确 IDF、`FT.INFO` / `FT.TAGVALS` / `FT.SPELLCHECK` / `FT.SUG*` / `FT.PROFILE` 集群化。
-     - **P70**：`FT.AGGREGATE` 两阶段 Map-Reduce（全 12 种 `REDUCE` 并行合并）与 24-bit 节点标签跨节点透明 `FT.CURSOR` + `CLUSTER_AGG_MAX_GROUPS` 配额防护。
-     - **P71**：在线 500-slot 并发 `MIGRATE` 零重复一致性、6 节点（3M+3R）主从 `SIGKILL` Failover 自动恢复、`ON_TIMEOUT FAIL/RETURN` + `cluster_partial_results_total` 观测、`CLUSTER_AUTH_TOKEN` 鉴权与 IP 白名单 / 并发配额加固。
-     - **P72**：新增 `ci/search_cluster_soak_test.py` 接入 Docker 22 项并行 CI（60s 内全通过）、新增 `ci/search_cluster_bench.py`（3 节点吞吐扩展 `4.2×–5.9×`、Query-Then-Fetch 带宽节省 `65%–98%`）并完成文档收口。
+1. **全栈压测与基准补齐**
+   - 将 `gemini-graph` 纳入 `ci/soak_full/` 六模块同载压测，并将 `gemini-timeseries` / `gemini-graph` 纳入 `ci/run_benchmarks.sh` 与 `ci/cross_engine_migrate_test.py`。
 2. **`gemini-search` 千万级向量扩展（按需）**
    - **Product Quantization (PQ，乘积量化)**：面向千万级高维向量（如 768d/1536d）提供 64× 压缩（子空间 k-means 码本 + ADC 查表距离），以及评估 mmap / 磁盘混合存储。
    - 多语言分词增强（统计/HMM 分词、更多语种词干与音似编码）。
 3. **`gemini-bloom` 维护策略**
-   - 5 个子模块已在 v1.0 完成深度优化、Fuzz 与全量 Soak 闭环，并在 v1.1 补齐 Cluster `CROSSSLOT`/`MIGRATE` 与 `redis-py` 验证，默认进入稳定维护模式；仅在有明确业务需求时按需补充（如 `CF`/`CMS`/`Top-K`/`T-Digest` 与 RedisBloom RDB 互通或 `BF.DEBUG`）。
+   - 5 个子模块已在 v1.0 完成深度优化、Fuzz 与全量 Soak 闭环，并在 v1.1–v1.5 补齐 Cluster `CROSSSLOT`/`MIGRATE`、`redis-py` 与原生 `CONFIG REWRITE` 验证，进入稳定维护模式；仅在有明确业务需求时按需补充（如 `CF`/`CMS`/`Top-K`/`T-Digest` 与 RedisBloom RDB 互通或 `BF.DEBUG`）。
+
+---
+
+## 附录：已提前交付的 v2.0 架构能力（`v1.1.0` 完成）
+
+- **✅ `gemini-search` 分布式集群查询（Cluster Scatter-Gather，Phases 66–72）**
+  - 完整落地 [cluster-scatter-gather-design.md](./gemini-search/cluster-scatter-gather-design.md) 全部 7 个阶段：Cluster Bus 自动拓扑发现、二进制 TCP RPC（`GMSC` 双 CRC32 + HMAC-SHA256 + TLS/mTLS）、两阶段 DDL 广播/回滚与 `aux_save2` v2 SchemaSync 自愈、`FT.SEARCH` Query-Then-Fetch + $M$-way 归并、`FT.HYBRID` 全局融合 + 2-Phase BM25 DFS、`FT.AGGREGATE` 两阶段 Map-Reduce + 跨节点 `FT.CURSOR`、在线 500-slot `MIGRATE` 与 6 节点（3M+3R）Failover。

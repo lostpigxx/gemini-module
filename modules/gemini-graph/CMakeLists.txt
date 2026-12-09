@@ -13,19 +13,19 @@ set(GRAPH_MODULE_SOURCES
   ${GRAPH_CORE_SOURCES}
 )
 
-add_library(redis_graph SHARED ${GRAPH_MODULE_SOURCES})
+add_library(gemini_graph SHARED ${GRAPH_MODULE_SOURCES})
 
-target_include_directories(redis_graph PRIVATE
+target_include_directories(gemini_graph PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(redis_graph PRIVATE redis_module_api)
+target_link_libraries(gemini_graph PRIVATE redis_module_api)
 
-target_compile_options(redis_graph PRIVATE
+target_compile_options(gemini_graph PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions
 )
 
-set_target_properties(redis_graph PROPERTIES
+set_target_properties(gemini_graph PROPERTIES
   PREFIX ""
   SUFFIX ".so"
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}

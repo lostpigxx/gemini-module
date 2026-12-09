@@ -1,7 +1,7 @@
 #!/usr/bin/env tclsh
 #
-# TCL integration tests for the redis_graph module (Redis 7 & Valkey 9).
-# Usage: tclsh graph_test.tcl [path/to/redis_graph.so]
+# TCL integration tests for the gemini_graph module (Redis 7 & Valkey 9).
+# Usage: tclsh graph_test.tcl [path/to/gemini_graph.so]
 
 package require Tcl 8.5
 
@@ -129,7 +129,7 @@ proc kv_get {flat_list key} {
   return ""
 }
 
-set module_path [file normalize [expr {$argc >= 1 ? [lindex $argv 0] : "./build/redis_graph.so"}]]
+set module_path [file normalize [expr {$argc >= 1 ? [lindex $argv 0] : "./build/gemini_graph.so"}]]
 set server_bin [expr {[info exists ::env(REDIS_SERVER)] ? $::env(REDIS_SERVER) : "redis-server"}]
 
 set port [find_free_port]

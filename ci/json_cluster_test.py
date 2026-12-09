@@ -8,7 +8,7 @@ Covers:
      nested objects, and typed arrays
 
 Usage:
-  python3 ci/json_cluster_test.py ./build/redis_json.so
+  python3 ci/json_cluster_test.py ./build/gemini_json.so
 """
 
 import os
@@ -139,7 +139,7 @@ def key_slot(key: str) -> int:
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python3 ci/json_cluster_test.py <path/to/redis_json.so>")
+        print("Usage: python3 ci/json_cluster_test.py <path/to/gemini_json.so>")
         sys.exit(2)
     module_path = os.path.abspath(sys.argv[1])
     if not os.path.exists(module_path):

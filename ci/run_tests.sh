@@ -106,7 +106,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
   if [ "$RUN_INTEGRATION" -eq 1 ] || [ "$RUN_SOAK" -eq 1 ]; then
     header "Stage 1: Build modules (-j$NPROC)"
     cmake_configure "$BUILD_DIR" >/dev/null && \
-      cmake --build "$BUILD_DIR" --target redis_bloom redis_json redis_search redis_bitmap redis_timeseries redis_graph -j"$NPROC" || \
+      cmake --build "$BUILD_DIR" --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph -j"$NPROC" || \
       { red "FAIL: module build"; exit 1; }
   elif [ "$RUN_GTEST" -eq 1 ]; then
     header "Stage 1: Configure & run GTest (Normal + ASan + TSan)"
@@ -139,81 +139,81 @@ fi
 
 if [ "$RUN_INTEGRATION" -eq 1 ]; then
 # Tcl suites (all 9 have isolated /tmp files and dynamic ports)
-launch_job "Tcl: gemini-bloom (BF)"      tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl "./$BUILD_DIR/redis_bloom.so"
-launch_job "Tcl: gemini-bloom (CF)"      tclsh modules/gemini-bloom/tests/tcl/cf_test.tcl "./$BUILD_DIR/redis_bloom.so"
-launch_job "Tcl: gemini-bloom (CMS)"     tclsh modules/gemini-bloom/tests/tcl/cms_test.tcl "./$BUILD_DIR/redis_bloom.so"
-launch_job "Tcl: gemini-bloom (Top-K)"   tclsh modules/gemini-bloom/tests/tcl/topk_test.tcl "./$BUILD_DIR/redis_bloom.so"
-launch_job "Tcl: gemini-bloom (T-Digest)" tclsh modules/gemini-bloom/tests/tcl/tdigest_test.tcl "./$BUILD_DIR/redis_bloom.so"
-launch_job "Tcl: gemini-json"            tclsh modules/gemini-json/tests/tcl/json_test.tcl "./$BUILD_DIR/redis_json.so"
-launch_job "Tcl: gemini-bitmap"          tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl "./$BUILD_DIR/redis_bitmap.so"
-launch_job "Tcl: gemini-timeseries"      tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl "./$BUILD_DIR/redis_timeseries.so"
-launch_job "Tcl: gemini-graph"           tclsh modules/gemini-graph/tests/tcl/graph_test.tcl "./$BUILD_DIR/redis_graph.so"
+launch_job "Tcl: gemini-bloom (BF)"      tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl "./$BUILD_DIR/gemini_bloom.so"
+launch_job "Tcl: gemini-bloom (CF)"      tclsh modules/gemini-bloom/tests/tcl/cf_test.tcl "./$BUILD_DIR/gemini_bloom.so"
+launch_job "Tcl: gemini-bloom (CMS)"     tclsh modules/gemini-bloom/tests/tcl/cms_test.tcl "./$BUILD_DIR/gemini_bloom.so"
+launch_job "Tcl: gemini-bloom (Top-K)"   tclsh modules/gemini-bloom/tests/tcl/topk_test.tcl "./$BUILD_DIR/gemini_bloom.so"
+launch_job "Tcl: gemini-bloom (T-Digest)" tclsh modules/gemini-bloom/tests/tcl/tdigest_test.tcl "./$BUILD_DIR/gemini_bloom.so"
+launch_job "Tcl: gemini-json"            tclsh modules/gemini-json/tests/tcl/json_test.tcl "./$BUILD_DIR/gemini_json.so"
+launch_job "Tcl: gemini-bitmap"          tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl "./$BUILD_DIR/gemini_bitmap.so"
+launch_job "Tcl: gemini-timeseries"      tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl "./$BUILD_DIR/gemini_timeseries.so"
+launch_job "Tcl: gemini-graph"           tclsh modules/gemini-graph/tests/tcl/graph_test.tcl "./$BUILD_DIR/gemini_graph.so"
 if [ "$REDIS_MAJOR" -ge 7 ]; then
-  launch_job "Tcl: gemini-search"        tclsh modules/gemini-search/tests/tcl/search_test.tcl "./$BUILD_DIR/redis_search.so"
-  launch_job "Tcl: search+graph E2E"     tclsh modules/gemini-graph/tests/tcl/graph_agent_e2e_test.tcl "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_graph.so"
+  launch_job "Tcl: gemini-search"        tclsh modules/gemini-search/tests/tcl/search_test.tcl "./$BUILD_DIR/gemini_search.so"
+  launch_job "Tcl: search+graph E2E"     tclsh modules/gemini-graph/tests/tcl/graph_agent_e2e_test.tcl "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_graph.so"
 fi
 
 # RedisBloom Compat & RDB Migration (RESP3 + RESP2) — only when RedisBloom reference .so is installed
 if [ -f /opt/redisbloom.so ]; then
-  launch_job "Compat: bloom vs RedisBloom (RESP3)" python3 ci/bloom_compat_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
-  launch_job "Compat: bloom vs RedisBloom (RESP2)" env RESP_PROTOCOL=2 python3 ci/bloom_compat_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
-  launch_job "Migrate: RDB round-trip (RESP3)"     python3 ci/bloom_migrate_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
-  launch_job "Migrate: RDB round-trip (RESP2)"     env RESP_PROTOCOL=2 python3 ci/bloom_migrate_test.py "./$BUILD_DIR/redis_bloom.so" /opt/redisbloom.so
+  launch_job "Compat: bloom vs RedisBloom (RESP3)" python3 ci/bloom_compat_test.py "./$BUILD_DIR/gemini_bloom.so" /opt/redisbloom.so
+  launch_job "Compat: bloom vs RedisBloom (RESP2)" env RESP_PROTOCOL=2 python3 ci/bloom_compat_test.py "./$BUILD_DIR/gemini_bloom.so" /opt/redisbloom.so
+  launch_job "Migrate: RDB round-trip (RESP3)"     python3 ci/bloom_migrate_test.py "./$BUILD_DIR/gemini_bloom.so" /opt/redisbloom.so
+  launch_job "Migrate: RDB round-trip (RESP2)"     env RESP_PROTOCOL=2 python3 ci/bloom_migrate_test.py "./$BUILD_DIR/gemini_bloom.so" /opt/redisbloom.so
 fi
 
 # SDK Compat, Eviction/OOM, HA/Multi-Module & 3-node Redis 7 Cluster
 if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "SDK Compat: redis-py (RESP2 & RESP3)" \
-    python3 ci/sdk_compat_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bitmap.so" "./$BUILD_DIR/redis_timeseries.so" "./$BUILD_DIR/redis_graph.so"
+    python3 ci/sdk_compat_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bitmap.so" "./$BUILD_DIR/gemini_timeseries.so" "./$BUILD_DIR/gemini_graph.so"
   launch_job "Config & TLS: native CONFIG REWRITE & Cluster mTLS" \
-    python3 ci/config_tls_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bitmap.so" "./$BUILD_DIR/redis_timeseries.so" "./$BUILD_DIR/redis_graph.so"
+    python3 ci/config_tls_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bitmap.so" "./$BUILD_DIR/gemini_timeseries.so" "./$BUILD_DIR/gemini_graph.so"
   launch_job "Search: maxmemory eviction & OOM" \
-    python3 ci/search_eviction_oom_test.py "./$BUILD_DIR/redis_search.so"
+    python3 ci/search_eviction_oom_test.py "./$BUILD_DIR/gemini_search.so"
   launch_job "Search: HA (PSYNC/AOF) & Multi-Module" \
-    python3 ci/search_ha_multimodule_test.py "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
+    python3 ci/search_ha_multimodule_test.py "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
   launch_job "Cluster: gemini-json 3-node Cluster" \
-    python3 ci/json_cluster_test.py "./$BUILD_DIR/redis_json.so"
+    python3 ci/json_cluster_test.py "./$BUILD_DIR/gemini_json.so"
   launch_job "Cluster: gemini-bitmap 3-node Cluster" \
-    python3 ci/bitmap_cluster_test.py "./$BUILD_DIR/redis_bitmap.so"
+    python3 ci/bitmap_cluster_test.py "./$BUILD_DIR/gemini_bitmap.so"
   launch_job "Cluster: gemini-timeseries 3-node Cluster" \
-    python3 ci/timeseries_cluster_test.py "./$BUILD_DIR/redis_timeseries.so"
+    python3 ci/timeseries_cluster_test.py "./$BUILD_DIR/gemini_timeseries.so"
   launch_job "Cluster: gemini-graph 3-node Cluster" \
-    python3 ci/graph_cluster_test.py "./$BUILD_DIR/redis_graph.so"
+    python3 ci/graph_cluster_test.py "./$BUILD_DIR/gemini_graph.so"
   launch_job "Cluster: 3-node Redis 7 Cluster" \
-    python3 ci/cluster_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
+    python3 ci/cluster_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
   launch_job "Chaos: 6-node 3-module combined chaos" \
-    python3 ci/linux_combined_chaos_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
+    python3 ci/linux_combined_chaos_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
   launch_job "Regression: Phase 0/1 P0+P1 suite" \
-    python3 ci/search_p0_regression_test.py "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_bloom.so"
+    python3 ci/search_p0_regression_test.py "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bloom.so"
 fi
 fi
 
 if [ "$RUN_SOAK" -eq 1 ]; then
 # Soak tests (all 10 in parallel!)
 launch_job "Soak: gemini-bloom (${SOAK_DURATION_SEC:-300}s, RESP3)" \
-  env SOAK_DURATION_SEC="${SOAK_DURATION_SEC:-300}" python3 ci/bloom_soak_test.py "./$BUILD_DIR/redis_bloom.so"
+  env SOAK_DURATION_SEC="${SOAK_DURATION_SEC:-300}" python3 ci/bloom_soak_test.py "./$BUILD_DIR/gemini_bloom.so"
 launch_job "Soak: gemini-bloom (${SOAK_DURATION_SEC:-300}s, RESP2)" \
-  env SOAK_DURATION_SEC="${SOAK_DURATION_SEC:-300}" RESP_PROTOCOL=2 python3 ci/bloom_soak_test.py "./$BUILD_DIR/redis_bloom.so"
+  env SOAK_DURATION_SEC="${SOAK_DURATION_SEC:-300}" RESP_PROTOCOL=2 python3 ci/bloom_soak_test.py "./$BUILD_DIR/gemini_bloom.so"
 
 if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "Soak: gemini-json (${JSON_SOAK_DURATION_SEC:-30}s, RESP3)" \
-    env SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" python3 ci/json_soak_test.py "./$BUILD_DIR/redis_json.so"
+    env SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" python3 ci/json_soak_test.py "./$BUILD_DIR/gemini_json.so"
   launch_job "Soak: gemini-json (${JSON_SOAK_DURATION_SEC:-30}s, RESP2)" \
-    env SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/json_soak_test.py "./$BUILD_DIR/redis_json.so"
+    env SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/json_soak_test.py "./$BUILD_DIR/gemini_json.so"
   launch_job "Soak: gemini-bitmap (${BITMAP_SOAK_DURATION_SEC:-30}s, RESP3)" \
-    env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" python3 ci/bitmap_soak_test.py "./$BUILD_DIR/redis_bitmap.so"
+    env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" python3 ci/bitmap_soak_test.py "./$BUILD_DIR/gemini_bitmap.so"
   launch_job "Soak: gemini-bitmap (${BITMAP_SOAK_DURATION_SEC:-30}s, RESP2)" \
-    env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/bitmap_soak_test.py "./$BUILD_DIR/redis_bitmap.so"
+    env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/bitmap_soak_test.py "./$BUILD_DIR/gemini_bitmap.so"
   launch_job "Soak: gemini-timeseries (${TS_SOAK_DURATION_SEC:-30}s)" \
-    env SOAK_DURATION_SEC="${TS_SOAK_DURATION_SEC:-30}" python3 ci/timeseries_soak_test.py "./$BUILD_DIR/redis_timeseries.so"
+    env SOAK_DURATION_SEC="${TS_SOAK_DURATION_SEC:-30}" python3 ci/timeseries_soak_test.py "./$BUILD_DIR/gemini_timeseries.so"
   launch_job "Soak: gemini-graph (${GRAPH_SOAK_DURATION_SEC:-30}s)" \
-    env SOAK_DURATION_SEC="${GRAPH_SOAK_DURATION_SEC:-30}" python3 ci/graph_soak_test.py "./$BUILD_DIR/redis_graph.so"
+    env SOAK_DURATION_SEC="${GRAPH_SOAK_DURATION_SEC:-30}" python3 ci/graph_soak_test.py "./$BUILD_DIR/gemini_graph.so"
   launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP3)" \
-    env SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" python3 ci/search_soak_test.py "./$BUILD_DIR/redis_search.so"
+    env SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" python3 ci/search_soak_test.py "./$BUILD_DIR/gemini_search.so"
   launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP2)" \
-    env SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" RESP_PROTOCOL=2 python3 ci/search_soak_test.py "./$BUILD_DIR/redis_search.so"
+    env SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" RESP_PROTOCOL=2 python3 ci/search_soak_test.py "./$BUILD_DIR/gemini_search.so"
   launch_job "Soak: gemini-search Cluster (${CLUSTER_SOAK_DURATION_SEC:-30}s)" \
-    env SOAK_DURATION_SEC="${CLUSTER_SOAK_DURATION_SEC:-30}" python3 ci/search_cluster_soak_test.py "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
+    env SOAK_DURATION_SEC="${CLUSTER_SOAK_DURATION_SEC:-30}" python3 ci/search_cluster_soak_test.py "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
 fi
 fi
 

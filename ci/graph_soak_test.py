@@ -7,7 +7,7 @@ G.SHORTESTPATH / G.PPR / COPY / UNLINK / BGREWRITEAOF workloads and verifies
 zero crashes, invariant consistency, and clean AOF reload.
 
 Usage:
-  SOAK_DURATION_SEC=10 python3 ci/graph_soak_test.py [./build/redis_graph.so]
+  SOAK_DURATION_SEC=10 python3 ci/graph_soak_test.py [./build/gemini_graph.so]
 """
 
 import os
@@ -123,7 +123,7 @@ def wait_ping(port, timeout=10.0):
 
 
 def main():
-    so_path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./build/redis_graph.so")
+    so_path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_graph.so")
     if not os.path.exists(so_path):
         print(f"ERROR: module not found: {so_path}", file=sys.stderr)
         return 1

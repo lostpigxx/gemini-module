@@ -1,9 +1,9 @@
 #!/usr/bin/env tclsh
 #
-# TCL integration tests for the redis_bloom module.
+# TCL integration tests for the gemini_bloom module.
 # Self-contained: starts a redis-server, loads the module, runs tests, shuts down.
 #
-# Usage: tclsh bloom_test.tcl [path/to/redis_bloom.so]
+# Usage: tclsh bloom_test.tcl [path/to/gemini_bloom.so]
 
 package require Tcl 8.5
 
@@ -328,12 +328,12 @@ if {$argc > 0} {
   set module_path [file normalize [lindex $argv 0]]
 } else {
   set script_dir [file dirname [file normalize [info script]]]
-  set module_path [file normalize "$script_dir/../../../../build/redis_bloom.so"]
+  set module_path [file normalize "$script_dir/../../../../build/gemini_bloom.so"]
 }
 
 if {![file exists $module_path]} {
   puts "ERROR: Module not found at $module_path"
-  puts "Usage: tclsh bloom_test.tcl \[path/to/redis_bloom.so\]"
+  puts "Usage: tclsh bloom_test.tcl \[path/to/gemini_bloom.so\]"
   exit 1
 }
 

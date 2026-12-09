@@ -2,6 +2,8 @@ extern "C" {
 #include "redismodule.h"
 }
 
+#include "gemini_version.h"
+
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -75,7 +77,7 @@ CachedTsRmString g_cached_ignore_max_val_diff;
 }  // namespace
 
 extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
-  if (RedisModule_Init(ctx, "GeminiTimeSeries", 1, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
+  if (RedisModule_Init(ctx, "GeminiTimeSeries", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
 
@@ -239,6 +241,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
       const auto& m = GetTsMetrics();
       RedisModule_InfoAddSection(ictx, "info");
+      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
       RedisModule_InfoAddFieldCString(ictx, "type", kTsTypeName);
       RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kTsRdbEncVer);
       RedisModule_InfoAddFieldCString(ictx, "simd_backend", TsSimdBackendName());
@@ -257,8 +261,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     });
   }
 
-  RedisModule_Log(ctx, "notice", "GeminiTimeSeries loaded (type=%s, RDB=v%d, Gorilla DoD/XOR, simd=%s)",
-                  kTsTypeName, kTsRdbEncVer, TsSimdBackendName());
+  RedisModule_Log(ctx, "notice", "GeminiTimeSeries v%s loaded (type=%s, RDB=v%d, Gorilla DoD/XOR, simd=%s)",
+                  GEMINI_MODULE_VERSION_STRING, kTsTypeName, kTsRdbEncVer, TsSimdBackendName());
   return REDISMODULE_OK;
 }
 

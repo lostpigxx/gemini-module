@@ -1,7 +1,7 @@
 # Gemini Full-Stack Soak Test 设计文档
 
-> 状态：草案 v0.1 · 适用版本：Redis 7.2.x + gemini-bloom / gemini-json / gemini-search（同进程挂载）
-> 目标读者：soak 框架实现者、三个 module 的维护者
+> **状态：已实现并扩展至 5 模块**（初版设计基线：3 模块草案 v0.1；当前 `ci/soak_full/` 已落地并支持 Redis 7.2.x / Valkey 9.0.x 下 `gemini-bloom` / `gemini-json` / `gemini-search` / `gemini-bitmap` / `gemini-timeseries` 五模块同载、6 档规模模式与 8 种故障画像，最新用法请参考 [ci/README.md](../../ci/README.md)）  
+> 目标读者：soak 框架维护者、各 module 开发者
 
 ---
 
@@ -95,9 +95,9 @@ client-output-buffer-limit replica 1gb 512mb 60
 hz                      10                  # 阶段内调到 100 观察主动过期/定时器压力
 latency-monitor-threshold 50
 slowlog-log-slower-than 10000
-loadmodule /path/redis_json.so
-loadmodule /path/redis_bloom.so
-loadmodule /path/redis_search.so          # 必须在 json 之后，依赖 JSON module notification
+loadmodule /path/gemini_json.so
+loadmodule /path/gemini_bloom.so
+loadmodule /path/gemini_search.so          # 必须在 json 之后，依赖 JSON module notification
 ```
 
 > [!IMPORTANT]

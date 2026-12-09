@@ -1,9 +1,9 @@
 #!/usr/bin/env tclsh
 #
-# TCL integration tests for the redis_bitmap module (Redis 7 & Valkey 9).
-# Self-contained: starts a redis-server, loads redis_bitmap.so, runs tests, shuts down.
+# TCL integration tests for the gemini_bitmap module (Redis 7 & Valkey 9).
+# Self-contained: starts a redis-server, loads gemini_bitmap.so, runs tests, shuts down.
 #
-# Usage: tclsh bitmap_test.tcl [path/to/redis_bitmap.so]
+# Usage: tclsh bitmap_test.tcl [path/to/gemini_bitmap.so]
 
 package require Tcl 8.5
 
@@ -115,7 +115,7 @@ proc find_free_port {} {
   return $port
 }
 
-set module_path [expr {$argc > 0 ? [lindex $argv 0] : "./build/redis_bitmap.so"}]
+set module_path [expr {$argc > 0 ? [lindex $argv 0] : "./build/gemini_bitmap.so"}]
 if {![file exists $module_path]} {
   puts "ERROR: module not found: $module_path"
   exit 1

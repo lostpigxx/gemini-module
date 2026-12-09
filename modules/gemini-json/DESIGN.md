@@ -3,7 +3,7 @@
 ## 1. 概述
 
 ### 1.1 产品定位
-`gemini-json`（`redis_json.so`）是面向 **Redis 7**（基线 Redis 7.2.11）的 Clean-room C++20 JSON 数据类型模块，提供与 RedisJSON 命令集兼容的 JSONPath 读写、数组/对象/字符串/数值原地操作、RFC 7396 Merge Patch、RDB/AOF 持久化及与 `gemini-search`（`ON JSON`）联动的 keyspace 通知。
+`gemini-json`（`gemini_json.so`）是面向 **Redis 7**（基线 Redis 7.2.11）的 Clean-room C++20 JSON 数据类型模块，提供与 RedisJSON 命令集兼容的 JSONPath 读写、数组/对象/字符串/数值原地操作、RFC 7396 Merge Patch、RDB/AOF 持久化及与 `gemini-search`（`ON JSON`）联动的 keyspace 通知。
 
 ### 1.2 支持命令列表
 
@@ -62,7 +62,7 @@
 
 ### 3.1 RDB 双模式持久化
 - **原生二进制模式（默认，`encver = 2`）**：按紧凑类型标签直接序列化 DOM 树，跳过二次 JSON 文本解析。
-- **兼容文本模式（`MODULE LOAD redis_json.so COMPAT`，`encver = 3`，type name `ReJSON-RL`）**：写出 UTF-8 JSON 文本，支持与 RedisJSON 之间的 RDB 迁移；同时兼容读取旧版 `encver 2` 二进制 RDB。
+- **兼容文本模式（`MODULE LOAD gemini_json.so COMPAT`，`encver = 3`，type name `ReJSON-RL`）**：写出 UTF-8 JSON 文本，支持与 RedisJSON 之间的 RDB 迁移；同时兼容读取旧版 `encver 2` 二进制 RDB。
 - 反序列化包含完整的字节级截断、非法类型/长度、超深嵌套（`> 128`）防护，经字节级模糊测试验证。
 
 ### 3.2 Redis 7 ModuleType 回调

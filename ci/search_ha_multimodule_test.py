@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
 Phase 75 Stage 3: High-Availability (Master->Replica PSYNC, Live Replication, AOF Rewrite/Replay)
-and Multi-Module (redis_json.so + redis_search.so) load-order independence & concurrent BGSAVE test.
+and Multi-Module (gemini_json.so + gemini_search.so) load-order independence & concurrent BGSAVE test.
 
 Verifies:
-  1. Master -> Replica full PSYNC + live replication with BOTH redis_json.so & redis_search.so:
+  1. Master -> Replica full PSYNC + live replication with BOTH gemini_json.so & gemini_search.so:
      - ON HASH (TEXT/TAG/NUMERIC/HNSW VECTOR) + ON JSON (TEXT/TAG/NUMERIC/VECTOR).
      - Live HSET, JSON.SET, DEL, FT.DEL (underlying key deletion!), PEXPIRE, FT.ALTER.
      - 100% parity between Master and Replica across FT.INFO, FT.SEARCH, HNSW KNN, EXISTS.
   2. AOF rewrite (BGREWRITEAOF) + restart from AOF only (no dump.rdb):
      - Both ON HASH and ON JSON indices + FT.DEL deletions + updates survive AOF replay 100%.
   3. Multi-module load-order independence & concurrent ON JSON + BGSAVE stress:
-     - Load order A: [redis_json.so, redis_search.so]
-     - Load order B: [redis_search.so, redis_json.so]
+     - Load order A: [gemini_json.so, gemini_search.so]
+     - Load order B: [gemini_search.so, gemini_json.so]
      - Concurrent JSON.SET/DEL + HSET/DEL + repeated BGSAVE -> restart in reverse load order
        -> 100% parity between live DB keys and FT.SEARCH / FT.INFO.
 """
@@ -570,8 +570,8 @@ def test_multimodule_load_order_and_concurrent_bgsave(json_so: str, search_so: s
 
 
 def main() -> int:
-    json_so = sys.argv[1] if len(sys.argv) > 1 else "./build/redis_json.so"
-    search_so = sys.argv[2] if len(sys.argv) > 2 else "./build/redis_search.so"
+    json_so = sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_json.so"
+    search_so = sys.argv[2] if len(sys.argv) > 2 else "./build/gemini_search.so"
     for p in (json_so, search_so):
         if not os.path.exists(p):
             print(f"ERROR: module not found: {p}", file=sys.stderr)

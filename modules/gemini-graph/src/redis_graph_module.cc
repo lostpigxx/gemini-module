@@ -2,6 +2,7 @@ extern "C" {
 #include "redismodule.h"
 }
 
+#include "gemini_version.h"
 #include "graph_commands.h"
 #include "graph_type.h"
 
@@ -25,7 +26,7 @@ void OnSwapDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t /
 }  // namespace
 
 extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
-  if (RedisModule_Init(ctx, "GeminiGraph", 1, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
+  if (RedisModule_Init(ctx, "GeminiGraph", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
 
@@ -123,6 +124,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
       const auto& m = GetGraphMetrics();
       RedisModule_InfoAddSection(ictx, "info");
+      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
       RedisModule_InfoAddFieldCString(ictx, "type", kGraphTypeName);
       RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kGraphRdbEncVer);
       RedisModule_InfoAddFieldULongLong(ictx, "node_sets", m.node_sets.load(std::memory_order_relaxed));
@@ -141,8 +144,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     });
   }
 
-  RedisModule_Log(ctx, "notice", "GeminiGraph loaded (type=%s, RDB=v%d, Bi-Temporal Property Graph + PPR)",
-                  kGraphTypeName, kGraphRdbEncVer);
+  RedisModule_Log(ctx, "notice", "GeminiGraph v%s loaded (type=%s, RDB=v%d, Bi-Temporal Property Graph + PPR)",
+                  GEMINI_MODULE_VERSION_STRING, kGraphTypeName, kGraphRdbEncVer);
   return REDISMODULE_OK;
 }
 
