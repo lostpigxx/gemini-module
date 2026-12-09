@@ -1,0 +1,156 @@
+#include <gtest/gtest.h>
+
+#include <string>
+
+#include "graph_store.h"
+#include "graph_symbol.h"
+
+using namespace gemini_graph;
+
+TEST(GraphSymbolTest, PropValueSsoAndHeap) {
+  PropValue v_null = PropValue::Null();
+  EXPECT_EQ(v_null.Type(), PropType::kNull);
+
+  PropValue v_bool = PropValue::Bool(true);
+  EXPECT_EQ(v_bool.Type(), PropType::kBool);
+  EXPECT_TRUE(v_bool.AsBool());
+
+  PropValue v_int = PropValue::Int64(-42);
+  EXPECT_EQ(v_int.AsInt64(), -42);
+
+  PropValue v_dbl = PropValue::Double(3.14159);
+  EXPECT_DOUBLE_EQ(v_dbl.AsDouble(), 3.14159);
+
+  // SSO string (<= 15 bytes)
+  PropValue v_sso = PropValue::String("short_str_15chr");
+  EXPECT_EQ(v_sso.AsString(), "short_str_15chr");
+  EXPECT_EQ(v_sso.HeapBytes(), 0u);
+
+  // Heap string (> 15 bytes)
+  std::string long_s(128, 'x');
+  PropValue v_heap = PropValue::String(long_s);
+  EXPECT_EQ(v_heap.AsString(), long_s);
+  EXPECT_EQ(v_heap.HeapBytes(), 129u);
+
+  PropValue copy = v_heap;
+  EXPECT_EQ(copy, v_heap);
+  PropValue moved = std::move(copy);
+  EXPECT_EQ(moved, v_heap);
+  EXPECT_EQ(copy.Type(), PropType::kNull);
+}
+
+TEST(GraphStoreTest, NodeCrudAndLabelScan) {
+  Graph g;
+  bool created = false;
+  NodeSetOptions opts;
+  opts.labels = {"Person", "Engineer"};
+  opts.props = {{"name", PropValue::String("Alice")}, {"age", PropValue::Int64(30)}};
+  EXPECT_EQ(g.SetNode("alice", opts, &created), GraphErr::kOk);
+  EXPECT_TRUE(created);
+
+  // NX fails on existing
+  NodeSetOptions nx_opts;
+  nx_opts.nx = true;
+  EXPECT_EQ(g.SetNode("alice", nx_opts, &created), GraphErr::kNodeAlreadyExists);
+
+  // Upsert merges labels & props
+  NodeSetOptions up_opts;
+  up_opts.labels = {"Lead"};
+  up_opts.props = {{"age", PropValue::Int64(31)}, {"team", PropValue::String("AI")}};
+  EXPECT_EQ(g.SetNode("alice", up_opts, &created), GraphErr::kOk);
+  EXPECT_FALSE(created);
+
+  const NodeRecord* nr = g.GetNode("alice");
+  ASSERT_NE(nr, nullptr);
+  EXPECT_EQ(nr->labels.size(), 3u);
+  EXPECT_EQ(nr->props.size(), 3u);
+
+  // Scan by label
+  NodeSetOptions bob_opts;
+  bob_opts.labels = {"Person"};
+  EXPECT_EQ(g.SetNode("bob", bob_opts), GraphErr::kOk);
+
+  std::vector<std::string_view> scanned;
+  uint64_t next = 0;
+  g.ScanNodes("Person", 0, 10, &scanned, &next);
+  EXPECT_EQ(scanned.size(), 2u);
+  EXPECT_EQ(next, 0u);
+
+  EXPECT_TRUE(g.DelNode("alice"));
+  EXPECT_FALSE(g.NodeExists("alice"));
+  EXPECT_EQ(g.GetStats().node_count, 1u);
+}
+
+TEST(GraphStoreTest, BiTemporalSupersedeAndCascadeDelete) {
+  Graph g;
+  EdgeAddOptions eopts;
+  eopts.autocreate = true;
+  eopts.weight = 1.0;
+  eopts.temporal.valid_from_ms = 1000;
+  eopts.temporal.created_ms = 1000;
+  eopts.props = {{"plan", PropValue::String("free")}};
+
+  EdgeId e0 = kInvalidEdgeId;
+  EXPECT_EQ(g.AddEdge("user:1", "plan:free", "SUBSCRIBES", eopts, &e0), GraphErr::kOk);
+
+  // Supersede at t = 2000 -> user upgrades to enterprise
+  EdgeAddOptions sup_opts;
+  sup_opts.autocreate = true;
+  sup_opts.weight = 2.0;
+  sup_opts.props = {{"plan", PropValue::String("enterprise")}};
+  EdgeId e1 = kInvalidEdgeId;
+  EXPECT_EQ(g.SupersedeEdge(e0, "user:1", "plan:ent", "SUBSCRIBES", 2000, sup_opts, &e1), GraphErr::kOk);
+
+  const EdgeRecord* old_e = g.GetEdge(e0);
+  ASSERT_NE(old_e, nullptr);
+  EXPECT_EQ(old_e->temporal.valid_to_ms, 2000);
+  EXPECT_EQ(old_e->superseded_by, e1);
+
+  NodeId u1 = g.FindNodeId("user:1");
+  std::vector<SymId> no_filter;
+  // Current: only enterprise edge
+  EXPECT_EQ(g.Degree(u1, Direction::kOut, no_filter, TimeFilter::Current()), 1u);
+  // At t=1500: only free edge
+  EXPECT_EQ(g.Degree(u1, Direction::kOut, no_filter, TimeFilter::At(1500)), 1u);
+  // At t=2500: only enterprise edge
+  EXPECT_EQ(g.Degree(u1, Direction::kOut, no_filter, TimeFilter::At(2500)), 1u);
+  // All history: both edges
+  EXPECT_EQ(g.Degree(u1, Direction::kOut, no_filter, TimeFilter::All()), 2u);
+
+  auto st = g.GetStats();
+  EXPECT_EQ(st.edge_count, 2u);
+  EXPECT_EQ(st.active_edge_count, 1u);
+  EXPECT_EQ(st.expired_edge_count, 1u);
+
+  // Cascade delete user:1 removes both edges
+  EXPECT_TRUE(g.DelNode("user:1"));
+  EXPECT_EQ(g.GetStats().edge_count, 0u);
+  EXPECT_EQ(g.GetEdge(e0), nullptr);
+  EXPECT_EQ(g.GetEdge(e1), nullptr);
+}
+
+TEST(GraphStoreTest, ExpireMaxTsRejectedAndDeleteSupersededClearsBacklink) {
+  Graph g;
+  EdgeAddOptions eopts;
+  eopts.autocreate = true;
+  eopts.temporal.valid_from_ms = 1000;
+  EdgeId e0 = kInvalidEdgeId;
+  ASSERT_EQ(g.AddEdge("u", "a", "T", eopts, &e0), GraphErr::kOk);
+
+  // Expire with kTimePosInf must be rejected.
+  EXPECT_EQ(g.ExpireEdge(e0, kTimePosInf), GraphErr::kInvalidTemporalWindow);
+
+  // Supersede e0 -> e1, then delete e1: e0.superseded_by must be cleared and not alias reused slot.
+  EdgeId e1 = kInvalidEdgeId;
+  ASSERT_EQ(g.SupersedeEdge(e0, "u", "b", "T", 2000, eopts, &e1), GraphErr::kOk);
+  ASSERT_EQ(g.GetEdge(e0)->superseded_by, e1);
+
+  EXPECT_TRUE(g.DelEdge(e1));
+  EXPECT_EQ(g.GetEdge(e0)->superseded_by, kInvalidEdgeId);
+
+  // Adding a new edge reuses slot e1; e0 must NOT point to it.
+  EdgeId e_reused = kInvalidEdgeId;
+  ASSERT_EQ(g.AddEdge("u", "c", "T", eopts, &e_reused), GraphErr::kOk);
+  EXPECT_EQ(e_reused, e1);
+  EXPECT_EQ(g.GetEdge(e0)->superseded_by, kInvalidEdgeId);
+}

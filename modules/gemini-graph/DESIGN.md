@@ -1,0 +1,35 @@
+# gemini-graph 设计文档
+
+## 1. 概述
+
+`gemini-graph`（`redis_graph.so`，模块名 `GeminiGraph`，RDB 类型 `GmGraph--`）是面向 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）** 的 Clean-room C++20 内存属性图模块。它采用标准 Redis 原语路线（18 条 `G.*` 命令），与 `gemini-search` 保持 0% 代码重叠，专注 AI Agent 记忆与 GraphRAG 所需的拓扑存储、Bi-Temporal 时序演进、多跳子图提取与 Personalized PageRank 排序。
+
+## 2. 源码结构与跨平台隔离
+
+| 文件 | 职责 | 是否包含 `redismodule.h` |
+|---|---|---|
+| `rm_alloc.h` | `RedisModule_Alloc` / `std::malloc` 测试桩及 `RmAllocator<T>` | 仅非测试构建 |
+| `graph_types.h` | `NodeId`/`EdgeId`/`SymId`、`TemporalSpan`、`AdjEntry`（16B）、`TimeFilter`、`GraphErr` | 否 |
+| `graph_symbol.h/.cc` | 图内字符串驻留表 `SymbolTable` 与 24B SSO `PropValue` | 否 |
+| `graph_store.h/.cc` | `Graph` 存储引擎：`NodeStore`、`EdgeStore`、`ExtIdMap`、出入双邻接表、`LabelIndex`、CRUD 与 `SupersedeEdge` | 否 |
+| `graph_traversal.h/.cc` | `QueryNeighbors`、多源有界 `ExtractSubgraph`、无权 BFS / 带权 Dijkstra `FindShortestPath` | 否 |
+| `graph_algo.h/.cc` | 稀疏活跃前沿 `ComputePPR`（Personalized PageRank） | 否 |
+| `graph_codec.h/.cc` | `GMGR` v1 紧凑二进制编解码器、64 KB 分块与表示无关 Canonical 128-bit Digest | 否 |
+| `graph_type.h/.cc` | `GmGraph--` RDB / AOF / `mem_usage2` / `copy2` / `free_effort2` / `defrag` / `digest` 回调 | 是 |
+| `graph_commands.h/.cc` | 18 条 `G.*` 命令、`*` 时间戳确定性复制、`KeySpecs` 与 ACL | 是 |
+| `redis_graph_module.cc` | `RedisModule_OnLoad` + `ValkeyModule_OnLoad` 双入口、`CONFIG` 与 `INFO GeminiGraph` | 是 |
+
+## 3. 核心设计要点
+
+1. **紧凑内存与缓存友好布局**：
+   - `AdjEntry` 严格 16 字节（单条 64B Cache Line 连续装载 4 条边），内联 `neighbor`、`edge_id`、`type_id` 与 `flags`（`deleted` / `expired`）。默认 `AT CURRENT` 遍历完全无需回表 `EdgeStore`。
+   - `PropValue` 严格 24 字节，支持 ≤ 15 字节内联 SSO；Label / EdgeType / Property Key 统一由 `SymbolTable` 驻留为 `uint32_t`。
+   - 删边/删点采用邻接表墓碑标记 + 超过 25% 自动原地压缩，避免高频写场景内存碎片。
+2. **一等公民 Bi-Temporal 记忆模型**：
+   - 每条边记录 `(valid_from_ms, valid_to_ms, created_ms, superseded_by)`。
+   - `G.EDGE.SUPERSEDE` 原子失效旧边并写入新边，同时保留完整历史时间切片（`AT <ts>` / `AT ALL`）。
+   - 所有带 `*` 或默认当前时间的写命令在主节点解析为具体毫秒整数后经 `RedisModule_Replicate` 广播，确保主从 `PSYNC` 一致性。
+3. **持久化与表示无关摘要**：
+   - RDB 保存压缩重排后的紧凑 `GMGR` v1 流，加载时直接重建零空洞槽位与索引。
+   - AOF 重写将二进制流按 64 KB 切分为 `G.LOADCHUNK` 命令。
+   - `DEBUG DIGEST` 按 `ext_id` 与边规范序计算 128-bit 摘要，确保 `COPY`、RDB 重载、AOF 重放与主从复制后摘要严格一致。

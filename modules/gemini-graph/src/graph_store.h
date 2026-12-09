@@ -1,0 +1,160 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "graph_symbol.h"
+#include "graph_types.h"
+#include "rm_alloc.h"
+
+namespace gemini_graph {
+
+struct NodeRecord {
+  bool alive = false;
+  RmString ext_id;
+  RmVector<SymId> labels;       // Sorted, deduplicated
+  RmVector<PropEntry> props;    // Sorted by key SymId
+  RmVector<AdjEntry> out_edges;
+  RmVector<AdjEntry> in_edges;
+  uint32_t out_dead = 0;
+  uint32_t in_dead = 0;
+};
+
+struct EdgeRecord {
+  bool alive = false;
+  NodeId src = kInvalidNodeId;
+  NodeId dst = kInvalidNodeId;
+  SymId type_id = kInvalidSymId;
+  double weight = 1.0;
+  TemporalSpan temporal;
+  EdgeId superseded_by = kInvalidEdgeId;
+  EdgeId superseded_from = kInvalidEdgeId;
+  RmVector<PropEntry> props;    // Sorted by key SymId
+};
+
+struct NodeSetOptions {
+  std::vector<std::string_view> labels;
+  std::vector<std::pair<std::string_view, PropValue>> props;
+  bool nx = false;
+  bool xx = false;
+  bool replace_props = false;
+};
+
+struct EdgeAddOptions {
+  double weight = 1.0;
+  TemporalSpan temporal;
+  std::vector<std::pair<std::string_view, PropValue>> props;
+  bool autocreate = false;
+};
+
+struct EdgeUpdateOptions {
+  std::optional<double> weight;
+  std::optional<int64_t> valid_from_ms;
+  std::optional<int64_t> valid_to_ms;
+  std::vector<std::pair<std::string_view, PropValue>> props;
+  bool replace_props = false;
+};
+
+class Graph {
+ public:
+  Graph() = default;
+  ~Graph() = default;
+
+  // Non-copyable by accident; use Clone() for explicit deep copy.
+  Graph(const Graph&) = delete;
+  Graph& operator=(const Graph&) = delete;
+  Graph(Graph&&) noexcept = default;
+  Graph& operator=(Graph&&) noexcept = default;
+
+  // Node CRUD
+  GraphErr SetNode(std::string_view ext_id, const NodeSetOptions& opts, bool* created_out = nullptr);
+  const NodeRecord* GetNode(std::string_view ext_id) const noexcept;
+  const NodeRecord* GetNodeById(NodeId id) const noexcept;
+  NodeId FindNodeId(std::string_view ext_id) const noexcept;
+  bool NodeExists(std::string_view ext_id) const noexcept;
+  bool DelNode(std::string_view ext_id);
+
+  // Cursor-based node scan (optional label filter).
+  void ScanNodes(std::string_view label_filter, uint64_t cursor, uint64_t count,
+                 std::vector<std::string_view>* out_ext_ids, uint64_t* next_cursor) const;
+
+  // Edge CRUD & Bi-temporal operations
+  GraphErr AddEdge(std::string_view src_ext, std::string_view dst_ext, std::string_view type,
+                   const EdgeAddOptions& opts, EdgeId* edge_id_out = nullptr);
+  const EdgeRecord* GetEdge(EdgeId id) const noexcept;
+  GraphErr SetEdge(EdgeId id, const EdgeUpdateOptions& opts);
+  bool DelEdge(EdgeId id);
+  GraphErr ExpireEdge(EdgeId id, int64_t at_ts_ms);
+  GraphErr SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::string_view new_dst_ext,
+                         std::string_view new_type, int64_t at_ts_ms, const EdgeAddOptions& opts,
+                         EdgeId* new_edge_id_out = nullptr);
+
+  // Filtered degree query
+  uint64_t Degree(NodeId id, Direction dir, const std::vector<SymId>& type_filter, const TimeFilter& tf) const noexcept;
+
+  // Fast temporal check for an adjacency entry (avoids EdgeStore lookup on current-only queries).
+  bool EdgeMatchesFilter(const AdjEntry& entry, const std::vector<SymId>& type_filter,
+                         const TimeFilter& tf) const noexcept;
+
+  // Symbol table access
+  SymbolTable& Symbols() noexcept { return symbols_; }
+  const SymbolTable& Symbols() const noexcept { return symbols_; }
+
+  // Direct read access for traversal / algo / codec layers
+  const RmVector<NodeRecord>& Nodes() const noexcept { return nodes_; }
+  const RmVector<EdgeRecord>& Edges() const noexcept { return edges_; }
+
+  // Bulk restore helpers for RDB / G.LOADCHUNK codec
+  void Clear() noexcept;
+  GraphErr RestoreBegin(uint32_t num_symbols, uint32_t num_nodes, uint32_t num_edges);
+  GraphErr RestoreNode(std::string_view ext_id, const RmVector<SymId>& labels, RmVector<PropEntry> props,
+                       NodeId* out_id = nullptr);
+  GraphErr RestoreEdge(NodeId src, NodeId dst, SymId type_id, double weight, const TemporalSpan& temporal,
+                       EdgeId superseded_by, RmVector<PropEntry> props, EdgeId* out_id = nullptr);
+  void LinkSupersededBackPointers() noexcept;
+
+  // Introspection & lifecycle
+  uint64_t NodeCount() const noexcept { return node_count_; }
+  uint64_t EdgeCount() const noexcept { return edge_count_; }
+  GraphStats GetStats() const noexcept;
+  size_t MemoryUsage() const noexcept;
+  Graph* Clone() const;
+
+ private:
+  using ExtIdMap = std::unordered_map<RmString, NodeId, SvHash, SvEq, RmAllocator<std::pair<const RmString, NodeId>>>;
+  using LabelMap = std::unordered_map<SymId, RmVector<NodeId>, std::hash<SymId>, std::equal_to<SymId>,
+                                      RmAllocator<std::pair<const SymId, RmVector<NodeId>>>>;
+  using EdgeTypeCountMap = std::unordered_map<SymId, uint64_t, std::hash<SymId>, std::equal_to<SymId>,
+                                              RmAllocator<std::pair<const SymId, uint64_t>>>;
+
+  NodeId EnsureNode(std::string_view ext_id);
+  void AddLabelToIndex(SymId label, NodeId id);
+  void RemoveLabelFromIndex(SymId label, NodeId id);
+  void MergeProps(RmVector<PropEntry>* target, const std::vector<std::pair<std::string_view, PropValue>>& incoming,
+                  bool replace_all);
+  void MarkAdjDeleted(RmVector<AdjEntry>* adj, uint32_t* dead_count, EdgeId edge_id);
+  void UpdateAdjExpiredFlag(RmVector<AdjEntry>* adj, EdgeId edge_id, bool expired);
+  void MaybeCompactAdj(RmVector<AdjEntry>* adj, uint32_t* dead_count);
+  void DecrementEdgeTypeCount(SymId type_id);
+  void UnlinkSupersededLinks(EdgeId eid) noexcept;
+
+  SymbolTable symbols_;
+  ExtIdMap ext_to_id_;
+  RmVector<NodeRecord> nodes_;
+  RmVector<NodeId> free_nodes_;
+  RmVector<EdgeRecord> edges_;
+  RmVector<EdgeId> free_edges_;
+  LabelMap label_index_;
+  EdgeTypeCountMap edge_type_counts_;
+
+  uint64_t node_count_ = 0;
+  uint64_t edge_count_ = 0;
+  uint64_t active_edge_count_ = 0;
+  uint64_t expired_edge_count_ = 0;
+};
+
+}  // namespace gemini_graph

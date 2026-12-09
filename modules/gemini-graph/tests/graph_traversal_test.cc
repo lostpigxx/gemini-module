@@ -1,0 +1,179 @@
+#include <gtest/gtest.h>
+
+#include "graph_algo.h"
+#include "graph_store.h"
+#include "graph_traversal.h"
+
+using namespace gemini_graph;
+
+namespace {
+
+void BuildSampleAgentGraph(Graph* g) {
+  // alice -> proj_a (WORKS_ON, expired at 2000)
+  // alice -> proj_b (WORKS_ON, valid from 2000)
+  // proj_b -> svc_auth (DEPENDS_ON, weight 1.0)
+  // svc_auth -> db_pg (DEPENDS_ON, weight 2.0)
+  // proj_b -> db_pg (DEPENDS_ON, weight 10.0)  // longer weighted path, shorter unweighted path
+  EdgeAddOptions o;
+  o.autocreate = true;
+  o.temporal.valid_from_ms = 1000;
+  o.temporal.created_ms = 1000;
+  EdgeId e_old = kInvalidEdgeId;
+  ASSERT_EQ(g->AddEdge("alice", "proj_a", "WORKS_ON", o, &e_old), GraphErr::kOk);
+
+  EdgeAddOptions sup;
+  sup.autocreate = true;
+  sup.weight = 1.0;
+  ASSERT_EQ(g->SupersedeEdge(e_old, "alice", "proj_b", "WORKS_ON", 2000, sup), GraphErr::kOk);
+
+  EdgeAddOptions d1;
+  d1.autocreate = true;
+  d1.weight = 1.0;
+  ASSERT_EQ(g->AddEdge("proj_b", "svc_auth", "DEPENDS_ON", d1), GraphErr::kOk);
+
+  EdgeAddOptions d2;
+  d2.autocreate = true;
+  d2.weight = 2.0;
+  ASSERT_EQ(g->AddEdge("svc_auth", "db_pg", "DEPENDS_ON", d2), GraphErr::kOk);
+
+  EdgeAddOptions d3;
+  d3.autocreate = true;
+  d3.weight = 10.0;
+  ASSERT_EQ(g->AddEdge("proj_b", "db_pg", "DEPENDS_ON", d3), GraphErr::kOk);
+}
+
+}  // namespace
+
+TEST(GraphTraversalTest, SubgraphAndTemporalSlicing) {
+  Graph g;
+  BuildSampleAgentGraph(&g);
+
+  // Current 2-hop subgraph from alice should see proj_b, svc_auth, db_pg (NOT proj_a)
+  SubgraphQuery q;
+  q.seeds = {g.FindNodeId("alice")};
+  q.max_depth = 2;
+  q.dir = Direction::kOut;
+  q.time_filter = TimeFilter::Current();
+  auto res = ExtractSubgraph(g, q);
+  EXPECT_FALSE(res.truncated);
+  EXPECT_EQ(res.nodes.size(), 4u);  // alice, proj_b, svc_auth, db_pg
+
+  // Historical subgraph at t=1500 should only see alice -> proj_a
+  q.time_filter = TimeFilter::At(1500);
+  auto hist = ExtractSubgraph(g, q);
+  EXPECT_EQ(hist.nodes.size(), 2u);  // alice, proj_a
+  EXPECT_EQ(hist.edges.size(), 1u);
+}
+
+TEST(GraphTraversalTest, ShortestPathUnweightedVsWeighted) {
+  Graph g;
+  BuildSampleAgentGraph(&g);
+
+  ShortestPathQuery q;
+  q.src_id = g.FindNodeId("proj_b");
+  q.dst_id = g.FindNodeId("db_pg");
+  q.dir = Direction::kOut;
+
+  // Unweighted: direct edge proj_b -> db_pg (1 hop, weight 10)
+  q.weighted = false;
+  auto uw = FindShortestPath(g, q);
+  ASSERT_TRUE(uw.found);
+  EXPECT_EQ(uw.length, 1u);
+  EXPECT_DOUBLE_EQ(uw.total_weight, 10.0);
+
+  // Weighted: proj_b -> svc_auth -> db_pg (2 hops, weight 3.0)
+  q.weighted = true;
+  auto w = FindShortestPath(g, q);
+  ASSERT_TRUE(w.found);
+  EXPECT_EQ(w.length, 2u);
+  EXPECT_DOUBLE_EQ(w.total_weight, 3.0);
+  ASSERT_EQ(w.nodes.size(), 3u);
+  EXPECT_EQ(g.GetNodeById(w.nodes[1])->ext_id, "svc_auth");
+}
+
+TEST(GraphAlgoTest, PersonalizedPageRankRanking) {
+  Graph g;
+  BuildSampleAgentGraph(&g);
+
+  PprQuery q;
+  q.seeds = {{g.FindNodeId("alice"), 1.0}};
+  q.dir = Direction::kOut;
+  q.alpha = 0.85;
+  q.iterations = 25;
+  q.top_k = 10;
+  q.exclude_seeds = true;
+
+  auto ranked = ComputePPR(g, q);
+  ASSERT_EQ(ranked.size(), 3u);  // proj_b, svc_auth, db_pg (proj_a excluded because expired)
+  EXPECT_EQ(g.GetNodeById(ranked[0].node_id)->ext_id, "proj_b");
+  EXPECT_GT(ranked[0].score, ranked[1].score);
+}
+
+TEST(GraphTraversalTest, WeightedShortestPathRespectsMaxDepthHopTradeoff) {
+  Graph g;
+  EdgeAddOptions o;
+  o.autocreate = true;
+  // S -> A (1) -> B (1): total weight 2, hops 2
+  o.weight = 1.0;
+  ASSERT_EQ(g.AddEdge("S", "A", "E", o), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("A", "B", "E", o), GraphErr::kOk);
+  // S -> B (5): total weight 5, hops 1
+  o.weight = 5.0;
+  ASSERT_EQ(g.AddEdge("S", "B", "E", o), GraphErr::kOk);
+  // B -> T (1): total weight 1, hops 1
+  o.weight = 1.0;
+  ASSERT_EQ(g.AddEdge("B", "T", "E", o), GraphErr::kOk);
+
+  // With max_depth = 2, S -> A -> B -> T (3 hops) is too deep, but S -> B -> T (2 hops, weight 6) is valid!
+  ShortestPathQuery q;
+  q.src_id = g.FindNodeId("S");
+  q.dst_id = g.FindNodeId("T");
+  q.weighted = true;
+  q.max_depth = 2;
+  auto res = FindShortestPath(g, q);
+  ASSERT_TRUE(res.found);
+  EXPECT_EQ(res.length, 2u);
+  EXPECT_DOUBLE_EQ(res.total_weight, 6.0);
+  EXPECT_EQ(g.GetNodeById(res.nodes[1])->ext_id, "B");
+}
+
+TEST(GraphTraversalTest, SubgraphMaxEdgesDoesNotLeaveOrphanNodes) {
+  Graph g;
+  EdgeAddOptions o;
+  o.autocreate = true;
+  ASSERT_EQ(g.AddEdge("s", "n1", "E", o), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("s", "n2", "E", o), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("s", "n3", "E", o), GraphErr::kOk);
+
+  SubgraphQuery q;
+  q.seeds = {g.FindNodeId("s")};
+  q.max_depth = 1;
+  q.max_nodes = 100;
+  q.max_edges = 2;
+  auto res = ExtractSubgraph(g, q);
+  EXPECT_TRUE(res.truncated);
+  EXPECT_EQ(res.edges.size(), 2u);
+  EXPECT_EQ(res.nodes.size(), 3u);  // seed + 2 connected neighbors, no orphan 3rd neighbor
+}
+
+TEST(GraphAlgoTest, PprZeroWeightAndSelfLoop) {
+  Graph g;
+  EdgeAddOptions o;
+  o.autocreate = true;
+  o.weight = 0.0;
+  ASSERT_EQ(g.AddEdge("a", "zero_nbr", "E", o), GraphErr::kOk);
+  o.weight = 1.0;
+  ASSERT_EQ(g.AddEdge("a", "a", "E", o), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("a", "b", "E", o), GraphErr::kOk);
+
+  PprQuery q;
+  q.seeds = {{g.FindNodeId("a"), 1.0}};
+  q.dir = Direction::kBoth;
+  q.iterations = 15;
+  q.top_k = 10;
+  auto res = ComputePPR(g, q);
+  // zero_nbr should receive zero probability mass and not appear.
+  for (const auto& item : res) {
+    EXPECT_NE(g.GetNodeById(item.node_id)->ext_id, "zero_nbr");
+  }
+}
