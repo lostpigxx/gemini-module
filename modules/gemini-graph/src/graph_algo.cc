@@ -48,7 +48,10 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
     double weight;
   };
   std::vector<WeightedNeighbor> scratch_nbrs;
+  std::vector<NodeId> scratch_unit_nbrs;
   scratch_nbrs.reserve(32);
+  scratch_unit_nbrs.reserve(32);
+  const bool unit_weight_fast = g.AllUnitWeight();
 
   uint32_t epoch = 0;
   auto AddNextScore = [&](NodeId dst, double delta) {
@@ -76,6 +79,35 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
 
       const NodeRecord* nr = g.GetNodeById(u);
       if (!nr) continue;
+
+      if (unit_weight_fast) {
+        // Cache-local fast path: zero EdgeStore lookups when all edges have weight == 1.0.
+        scratch_unit_nbrs.clear();
+        if (q.dir == Direction::kOut || q.dir == Direction::kBoth) {
+          for (const auto& e : nr->out_edges) {
+            if (g.EdgeMatchesFilter(e, q.type_filter, q.time_filter)) {
+              scratch_unit_nbrs.push_back(e.neighbor);
+            }
+          }
+        }
+        if (q.dir == Direction::kIn || q.dir == Direction::kBoth) {
+          for (const auto& e : nr->in_edges) {
+            if (q.dir == Direction::kBoth && e.neighbor == u) continue;
+            if (g.EdgeMatchesFilter(e, q.type_filter, q.time_filter)) {
+              scratch_unit_nbrs.push_back(e.neighbor);
+            }
+          }
+        }
+        if (scratch_unit_nbrs.empty()) {
+          dangling_mass += prob;
+        } else {
+          double delta = q.alpha * prob / static_cast<double>(scratch_unit_nbrs.size());
+          for (NodeId dst : scratch_unit_nbrs) {
+            AddNextScore(dst, delta);
+          }
+        }
+        continue;
+      }
 
       scratch_nbrs.clear();
       double w_sum = 0.0;

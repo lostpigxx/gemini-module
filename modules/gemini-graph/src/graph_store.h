@@ -120,6 +120,7 @@ class Graph {
   // Introspection & lifecycle
   uint64_t NodeCount() const noexcept { return node_count_; }
   uint64_t EdgeCount() const noexcept { return edge_count_; }
+  bool AllUnitWeight() const noexcept { return non_unit_weight_edges_ == 0; }
   GraphStats GetStats() const noexcept;
   size_t MemoryUsage() const noexcept;
   Graph* Clone() const;
@@ -155,6 +156,7 @@ class Graph {
   uint64_t edge_count_ = 0;
   uint64_t active_edge_count_ = 0;
   uint64_t expired_edge_count_ = 0;
+  uint64_t non_unit_weight_edges_ = 0;
 };
 
 }  // namespace gemini_graph

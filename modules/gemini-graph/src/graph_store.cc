@@ -233,6 +233,7 @@ bool Graph::DelNode(std::string_view ext_id) {
     } else {
       --expired_edge_count_;
     }
+    if (er.weight != 1.0) --non_unit_weight_edges_;
     DecrementEdgeTypeCount(er.type_id);
     UnlinkSupersededLinks(eid);
     er.alive = false;
@@ -344,6 +345,7 @@ GraphErr Graph::AddEdge(std::string_view src_ext, std::string_view dst_ext, std:
   } else {
     ++expired_edge_count_;
   }
+  if (er.weight != 1.0) ++non_unit_weight_edges_;
   ++edge_type_counts_[type_id];
 
   if (edge_id_out) *edge_id_out = eid;
@@ -387,7 +389,9 @@ GraphErr Graph::SetEdge(EdgeId id, const EdgeUpdateOptions& opts) {
   }
 
   if (opts.weight.has_value()) {
+    if (er.weight != 1.0) --non_unit_weight_edges_;
     er.weight = *opts.weight;
+    if (er.weight != 1.0) ++non_unit_weight_edges_;
   }
   if (!opts.props.empty() || opts.replace_props) {
     MergeProps(&er.props, opts.props, opts.replace_props);
@@ -407,6 +411,7 @@ bool Graph::DelEdge(EdgeId id) {
   } else {
     --expired_edge_count_;
   }
+  if (er.weight != 1.0) --non_unit_weight_edges_;
   DecrementEdgeTypeCount(er.type_id);
   UnlinkSupersededLinks(id);
 
@@ -529,6 +534,7 @@ void Graph::Clear() noexcept {
   edge_count_ = 0;
   active_edge_count_ = 0;
   expired_edge_count_ = 0;
+  non_unit_weight_edges_ = 0;
 }
 
 GraphErr Graph::RestoreBegin(uint32_t num_symbols, uint32_t num_nodes, uint32_t num_edges) {
@@ -591,6 +597,7 @@ GraphErr Graph::RestoreEdge(NodeId src, NodeId dst, SymId type_id, double weight
   } else {
     ++expired_edge_count_;
   }
+  if (er.weight != 1.0) ++non_unit_weight_edges_;
   ++edge_type_counts_[type_id];
   if (out_id) *out_id = eid;
   return GraphErr::kOk;

@@ -150,6 +150,7 @@ launch_job "Tcl: gemini-timeseries"      tclsh modules/gemini-timeseries/tests/t
 launch_job "Tcl: gemini-graph"           tclsh modules/gemini-graph/tests/tcl/graph_test.tcl "./$BUILD_DIR/redis_graph.so"
 if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "Tcl: gemini-search"        tclsh modules/gemini-search/tests/tcl/search_test.tcl "./$BUILD_DIR/redis_search.so"
+  launch_job "Tcl: search+graph E2E"     tclsh modules/gemini-graph/tests/tcl/graph_agent_e2e_test.tcl "./$BUILD_DIR/redis_search.so" "./$BUILD_DIR/redis_graph.so"
 fi
 
 # RedisBloom Compat & RDB Migration (RESP3 + RESP2) — only when RedisBloom reference .so is installed

@@ -58,11 +58,17 @@ if(GTest_FOUND)
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   endforeach()
 
+  # Scope graph_type.cc and redis_module_api strictly to graph_rdb_test (cross-platform GNU ld hygiene)
+  add_executable(graph_rdb_test EXCLUDE_FROM_ALL tests/graph_rdb_test.cc src/graph_type.cc)
+  target_link_libraries(graph_rdb_test PRIVATE graph_core_test_lib redis_module_api GTest::gtest_main)
+  target_compile_options(graph_rdb_test PRIVATE -Wall -Wextra -Wpedantic)
+
   add_custom_target(graph_test
     COMMAND graph_store_test --gtest_color=yes
     COMMAND graph_traversal_test --gtest_color=yes
     COMMAND graph_codec_test --gtest_color=yes
     COMMAND graph_fuzz_test --gtest_color=yes
-    DEPENDS graph_store_test graph_traversal_test graph_codec_test graph_fuzz_test
+    COMMAND graph_rdb_test --gtest_color=yes
+    DEPENDS graph_store_test graph_traversal_test graph_codec_test graph_fuzz_test graph_rdb_test
   )
 endif()
