@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build & test dependencies
         run: |
@@ -32,7 +32,7 @@ jobs:
           sudo cp lib/*.a /usr/lib/ 2>/dev/null || sudo cp *.a /usr/lib/ 2>/dev/null || true
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-ubuntu22-gtest-${{ github.sha }}
@@ -53,7 +53,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build & test dependencies
         run: |
@@ -63,7 +63,7 @@ jobs:
           sudo cp lib/*.a /usr/lib/ 2>/dev/null || sudo cp *.a /usr/lib/ 2>/dev/null || true
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-ubuntu22-avx2-${{ github.sha }}
@@ -84,7 +84,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build & test dependencies
         run: |
@@ -94,7 +94,7 @@ jobs:
 
       - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
         id: cache-deps
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /opt/gemini-ci-deps
           key: redis7-deps-${{ runner.os }}-${{ hashFiles('deps/redis-7.2.11.tar.gz', 'deps/redisbloom-2.6.25.tar.gz') }}
@@ -118,7 +118,7 @@ jobs:
           sudo ln -sf /opt/gemini-ci-deps/lib/redisbloom.so /opt/redisbloom.so
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-ubuntu22-modules-${{ github.sha }}
@@ -139,7 +139,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build & test dependencies
         run: |
@@ -149,7 +149,7 @@ jobs:
 
       - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
         id: cache-deps
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /opt/gemini-ci-deps
           key: redis7-deps-${{ runner.os }}-${{ hashFiles('deps/redis-7.2.11.tar.gz', 'deps/redisbloom-2.6.25.tar.gz') }}
@@ -172,7 +172,7 @@ jobs:
           echo "/opt/gemini-ci-deps/bin" >> "$GITHUB_PATH"
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-ubuntu22-modules-${{ github.sha }}
@@ -202,7 +202,7 @@ jobs:
       image: valkey/valkey:9.0.5
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build & test dependencies
         run: |
@@ -214,7 +214,7 @@ jobs:
           fi
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-valkey9-gtest-${{ github.sha }}
@@ -237,7 +237,7 @@ jobs:
       image: valkey/valkey:9.0.5
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build & test dependencies
         run: |
@@ -245,7 +245,7 @@ jobs:
           apt-get install -y --no-install-recommends build-essential cmake ninja-build ccache g++ libssl-dev openssl python3 python3-redis tcl
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-valkey9-modules-${{ github.sha }}
@@ -273,13 +273,13 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install GTest, Ninja & ccache
         run: brew install googletest ninja ccache
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-macos15-normal-${{ github.sha }}
@@ -299,13 +299,13 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install GTest, Ninja & ccache
         run: brew install googletest ninja ccache
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-macos15-asan-${{ github.sha }}
