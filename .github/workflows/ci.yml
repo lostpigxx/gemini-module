@@ -186,6 +186,7 @@ jobs:
           JSON_SOAK_DURATION_SEC: "30"
           BITMAP_SOAK_DURATION_SEC: "20"
           TS_SOAK_DURATION_SEC: "20"
+          GRAPH_SOAK_DURATION_SEC: "20"
           SEARCH_SOAK_DURATION_SEC: "30"
           CLUSTER_SOAK_DURATION_SEC: "30"
         run: |
@@ -258,6 +259,7 @@ jobs:
           JSON_SOAK_DURATION_SEC: "30"
           BITMAP_SOAK_DURATION_SEC: "20"
           TS_SOAK_DURATION_SEC: "20"
+          GRAPH_SOAK_DURATION_SEC: "20"
           SEARCH_SOAK_DURATION_SEC: "30"
           CLUSTER_SOAK_DURATION_SEC: "30"
         run: |
@@ -288,7 +290,7 @@ jobs:
         run: |
           ccache --zero-stats
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build --target redis_bloom redis_json redis_search redis_bitmap redis_timeseries bloom_test json_test search_test bitmap_test timeseries_test -j$(sysctl -n hw.ncpu)
+          cmake --build build --target redis_bloom redis_json redis_search redis_bitmap redis_timeseries redis_graph bloom_test json_test search_test bitmap_test timeseries_test graph_test -j$(sysctl -n hw.ncpu)
           ccache --show-stats
 
   # ── macOS arm64: ASan/UBSan GTest ───────────────────────────────────
@@ -318,5 +320,5 @@ jobs:
         run: |
           ccache --zero-stats
           cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build_asan --target bloom_test json_test search_test bitmap_test timeseries_test -j$(sysctl -n hw.ncpu)
+          cmake --build build_asan --target bloom_test json_test search_test bitmap_test timeseries_test graph_test -j$(sysctl -n hw.ncpu)
           ccache --show-stats

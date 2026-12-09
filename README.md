@@ -13,6 +13,7 @@ A collection of native **Redis 7 & Valkey 9** modules built from scratch in C++2
 | **gemini-search** | `redis_search.so` | Clean-room Full-Text, Vector (HNSW/FLAT), Hybrid & Cluster Search | [Commands](modules/gemini-search/README.md) · [Design](modules/gemini-search/DESIGN.md) |
 | **gemini-bitmap** | `redis_bitmap.so` | 64-bit Adaptive Roaring Bitmap with SIMD Analytics (`RB.*`) | [Commands](modules/gemini-bitmap/README.md) · [Design](modules/gemini-bitmap/DESIGN.md) |
 | **gemini-timeseries** | `redis_timeseries.so` | Clean-room Time Series (`TS.*`) with Gorilla Compression, Compaction Rules & Label Index | [Commands](modules/gemini-timeseries/README.md) · [Design](modules/gemini-timeseries/DESIGN.md) |
+| **gemini-graph** | `redis_graph.so` | Clean-room Bi-Temporal Property Graph (`G.*`) with Subgraph, ShortestPath & PPR for AI Agents | [Commands](modules/gemini-graph/README.md) · [Design](modules/gemini-graph/DESIGN.md) |
 
 ### gemini-bloom — Probabilistic Data Structures
 
@@ -104,7 +105,7 @@ cmake -B build
 cmake --build build --parallel
 ```
 
-Outputs: `build/redis_bloom.so`, `build/redis_json.so`, `build/redis_search.so`, `build/redis_bitmap.so`, `build/redis_timeseries.so`.
+Outputs: `build/redis_bloom.so`, `build/redis_json.so`, `build/redis_search.so`, `build/redis_bitmap.so`, `build/redis_timeseries.so`, `build/redis_graph.so`.
 
 <details>
 <summary>Sanitizer builds (ASan / UBSan / TSan)</summary>
@@ -167,7 +168,7 @@ redis-cli RB.OPCARD AND dau:2026-12-08 active:vip
 
 ```bash
 # Unit tests (Google Test; pass -DGTest_DIR=... to cmake if GTest is in a non-standard path)
-cmake --build build --target bloom_test json_test search_test bitmap_test timeseries_test
+cmake --build build --target bloom_test json_test search_test bitmap_test timeseries_test graph_test
 
 # Integration tests (TCL; requires redis-server in $PATH)
 tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/redis_bloom.so
@@ -175,6 +176,7 @@ tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/redis_json.so
 tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/redis_search.so
 tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl ./build/redis_bitmap.so
 tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl ./build/redis_timeseries.so
+tclsh modules/gemini-graph/tests/tcl/graph_test.tcl ./build/redis_graph.so
 
 # Full Docker CI (Redis 7.2.11 & Valkey 9.0.5: Normal + ASan + TSan, GTest, TCL, compat, Cluster, chaos, soak)
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
@@ -205,6 +207,7 @@ gemini-module/
 └── modules/
     ├── gemini-bitmap/     # 64-bit Adaptive Roaring Bitmap (RB.*)
     ├── gemini-bloom/      # Bloom / CF / CMS / Top-K / T-Digest
+    ├── gemini-graph/      # Bi-Temporal Property Graph (G.*) for AI Agents & GraphRAG
     ├── gemini-json/       # JSON data type & JSONPath
     ├── gemini-search/     # Full-text, Vector & Hybrid search
     └── gemini-timeseries/ # Time Series (TS.*) with Gorilla & Compaction Rules
@@ -214,8 +217,8 @@ gemini-module/
 
 ## Documentation
 
-- **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md) · [gemini-bitmap](modules/gemini-bitmap/README.md) · [gemini-timeseries](modules/gemini-timeseries/README.md)
-- **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md) · [gemini-bitmap](modules/gemini-bitmap/DESIGN.md) · [gemini-timeseries](modules/gemini-timeseries/DESIGN.md)
+- **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md) · [gemini-bitmap](modules/gemini-bitmap/README.md) · [gemini-timeseries](modules/gemini-timeseries/README.md) · [gemini-graph](modules/gemini-graph/README.md)
+- **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md) · [gemini-bitmap](modules/gemini-bitmap/DESIGN.md) · [gemini-timeseries](modules/gemini-timeseries/DESIGN.md) · [gemini-graph](modules/gemini-graph/DESIGN.md)
 - **Testing, Benchmarks & Soak Guide**: [ci/README.md](ci/README.md) · [GitHub Actions CI/CD](doc/github_actions.md) · [Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md) · [Full-Stack Soak Design](doc/soak/full-stack-soak-design.md)
 - **Architecture & Roadmaps**: [Project Roadmap](doc/roadmap.md) · [v1.1 Plan](doc/v1.1-development-plan.md) · [Cluster Scatter-Gather RFC](doc/gemini-search/cluster-scatter-gather-design.md)
 - **Release Notes**: [CHANGELOG.md](CHANGELOG.md)
