@@ -177,6 +177,8 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
     python3 ci/bitmap_cluster_test.py "./$BUILD_DIR/redis_bitmap.so"
   launch_job "Cluster: gemini-timeseries 3-node Cluster" \
     python3 ci/timeseries_cluster_test.py "./$BUILD_DIR/redis_timeseries.so"
+  launch_job "Cluster: gemini-graph 3-node Cluster" \
+    python3 ci/graph_cluster_test.py "./$BUILD_DIR/redis_graph.so"
   launch_job "Cluster: 3-node Redis 7 Cluster" \
     python3 ci/cluster_test.py "./$BUILD_DIR/redis_bloom.so" "./$BUILD_DIR/redis_json.so" "./$BUILD_DIR/redis_search.so"
   launch_job "Chaos: 6-node 3-module combined chaos" \
