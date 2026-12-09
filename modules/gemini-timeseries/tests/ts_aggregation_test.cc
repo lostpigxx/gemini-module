@@ -240,4 +240,25 @@ TEST(TsAggregationTest, ReverseScanCountAndInt64MaxOverflowSafety) {
   EXPECT_EQ(out[0].ts, std::numeric_limits<int64_t>::max());
   EXPECT_DOUBLE_EQ(out[0].val, 42.0);
   TimeSeries::Destroy(ts_max);
+
+  // TWA overflow safety across INT64_MIN .. INT64_MAX span (UBSan)
+  TimeSeriesOptions o3;
+  TimeSeries* ts_twa = TimeSeries::Create(o3);
+  int64_t t_lo = std::numeric_limits<int64_t>::min() + 100;
+  int64_t t_hi = std::numeric_limits<int64_t>::max() - 100;
+  ASSERT_EQ(ts_twa->AddSample(t_lo, 10.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(ts_twa->AddSample(0, 20.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(ts_twa->AddSample(t_hi, 30.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  RangeQueryOptions twa_opts;
+  twa_opts.from_ts = std::numeric_limits<int64_t>::min();
+  twa_opts.to_ts = std::numeric_limits<int64_t>::max();
+  twa_opts.agg_type = AggType::kTwa;
+  twa_opts.bucket_duration = std::numeric_limits<int64_t>::max();
+  twa_opts.align_mode = AlignMode::kStart;
+  ExecuteRangeQuery(*ts_twa, twa_opts, nullptr, &out);
+  ASSERT_GE(out.size(), 1U);
+  for (const auto& s : out) {
+    EXPECT_TRUE(std::isfinite(s.val));
+  }
+  TimeSeries::Destroy(ts_twa);
 }

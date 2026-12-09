@@ -13,9 +13,13 @@ namespace gemini_ts {
 
 namespace {
 
+inline double DiffTsToDouble(int64_t hi, int64_t lo) {
+  return static_cast<double>(static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo));
+}
+
 inline double LinearInterp(int64_t t0, double v0, int64_t t1, double v1, int64_t t) {
-  if (t1 == t0) return v0;
-  double ratio = static_cast<double>(t - t0) / static_cast<double>(t1 - t0);
+  if (t1 <= t0) return v0;
+  double ratio = DiffTsToDouble(t, t0) / DiffTsToDouble(t1, t0);
   return v0 + (v1 - v0) * ratio;
 }
 
@@ -112,7 +116,7 @@ void BucketAccumulator::AddSample(int64_t ts, double val) {
     first_val = val;
   }
   if (ts > last_ts) {
-    twa_area += 0.5 * (last_val + val) * static_cast<double>(ts - last_ts);
+    twa_area += 0.5 * (last_val + val) * DiffTsToDouble(ts, last_ts);
     twa_end_ts = ts;
     last_ts = ts;
     last_val = val;
@@ -205,16 +209,16 @@ double BucketAccumulator::Finalize(AggType agg, const Sample* prev_before_bucket
       if (prev_before_bucket && prev_before_bucket->ts < bucket_start && first_ts > bucket_start) {
         double v_start =
             LinearInterp(prev_before_bucket->ts, prev_before_bucket->val, first_ts, first_val, bucket_start);
-        area += 0.5 * (v_start + first_val) * static_cast<double>(first_ts - bucket_start);
+        area += 0.5 * (v_start + first_val) * DiffTsToDouble(first_ts, bucket_start);
         span_start = bucket_start;
       }
       if (next_after_bucket && next_after_bucket->ts >= bucket_end && last_ts < bucket_end) {
         double v_end = LinearInterp(last_ts, last_val, next_after_bucket->ts, next_after_bucket->val, bucket_end);
-        area += 0.5 * (last_val + v_end) * static_cast<double>(bucket_end - last_ts);
+        area += 0.5 * (last_val + v_end) * DiffTsToDouble(bucket_end, last_ts);
         span_end = bucket_end;
       }
       if (span_end <= span_start) return first_val;
-      return area / static_cast<double>(span_end - span_start);
+      return area / DiffTsToDouble(span_end, span_start);
     }
     default: return last_val;
   }

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 
 namespace gemini_ts {
 
@@ -73,6 +74,8 @@ struct Sample {
   int64_t ts = 0;
   double val = 0.0;
 };
+static_assert(sizeof(Sample) == 16 && std::is_trivially_copyable_v<Sample>,
+              "Sample must be 16-byte trivially copyable for RDB/AOF binary layout");
 
 struct Label {
   std::string key;
