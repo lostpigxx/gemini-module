@@ -1,0 +1,61 @@
+#pragma once
+
+#ifndef REDISMODULE_API
+#define REDISMODULE_API extern
+#define _TS_TYPE_API_DEFINED
+#endif
+extern "C" {
+#include "redismodule.h"
+}
+#ifdef _TS_TYPE_API_DEFINED
+#undef REDISMODULE_API
+#undef _TS_TYPE_API_DEFINED
+#endif
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+#include "ts_types.h"
+
+namespace gemini_ts {
+
+struct TsModuleConfig {
+  std::atomic<uint64_t> retention_policy{kDefaultRetentionMs};
+  std::atomic<uint32_t> chunk_size_bytes{kDefaultChunkSizeBytes};
+  std::atomic<uint8_t> chunk_type{static_cast<uint8_t>(ChunkEncoding::kCompressed)};
+  std::atomic<uint8_t> duplicate_policy{static_cast<uint8_t>(DuplicatePolicy::kBlock)};
+  std::atomic<uint64_t> ignore_max_time_diff{0};
+  std::atomic<double> ignore_max_val_diff{0.0};
+  std::atomic<size_t> aof_chunk_bytes{kDefaultAofChunkBytes};
+};
+
+struct TsModuleMetrics {
+  std::atomic<uint64_t> adds_executed{0};
+  std::atomic<uint64_t> madds_executed{0};
+  std::atomic<uint64_t> ranges_executed{0};
+  std::atomic<uint64_t> mranges_executed{0};
+  std::atomic<uint64_t> compactions_flushed{0};
+  std::atomic<uint64_t> loadchunks_executed{0};
+  std::atomic<uint64_t> rdb_loads{0};
+  std::atomic<uint64_t> rdb_saves{0};
+  std::atomic<uint64_t> aof_rewrites{0};
+};
+
+extern RedisModuleType* TsModuleType;
+
+TsModuleConfig& GetTsConfig();
+TsModuleMetrics& GetTsMetrics();
+
+void RdbSaveTimeSeries(RedisModuleIO* rdb, void* value);
+void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver);
+void AofRewriteTimeSeries(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void FreeTimeSeries(void* value);
+size_t TimeSeriesMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestTimeSeries(RedisModuleDigest* digest, void* value);
+void* CopyTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
+void UnlinkTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
+int DefragTimeSeries(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+
+}  // namespace gemini_ts

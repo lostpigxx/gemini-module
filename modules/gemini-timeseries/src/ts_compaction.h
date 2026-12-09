@@ -1,0 +1,38 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "ts_aggregation.h"
+#include "ts_types.h"
+
+namespace gemini_ts {
+
+struct CompactionFlush {
+  std::string dest_key;
+  int64_t bucket_ts = 0;
+  double value = 0.0;
+};
+
+struct CompactionRule {
+  std::string dest_key;
+  AggType agg_type = AggType::kAvg;
+  int64_t bucket_duration = 0;
+  int64_t align_ts = 0;
+
+  // Open (unflushed) bucket state
+  bool has_open_bucket = false;
+  BucketAccumulator open_bucket;
+  bool has_prev_bucket_last = false;
+  Sample prev_bucket_last;
+
+  // Processes a new sample (ts, val) on the source series.
+  // If the sample advances past the current open bucket, populates `out_flush` and returns true.
+  bool OnSample(int64_t ts, double val, CompactionFlush* out_flush);
+
+  // Returns the current open bucket's live aggregated sample (for LATEST flag on destKey).
+  bool GetLatestSample(Sample* out) const;
+};
+
+}  // namespace gemini_ts

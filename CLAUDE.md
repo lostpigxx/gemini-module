@@ -14,6 +14,7 @@ tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/redis_bloom.so
 tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/redis_json.so
 tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/redis_search.so
 tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl ./build/redis_bitmap.so
+tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl ./build/redis_timeseries.so
 ```
 
 ## 编码规范
@@ -53,4 +54,4 @@ Dockerfile 必须支持纯离线构建（面向无外网的内网环境）。所
 
 ### 5. 目标服务端版本范围
 
-- **gemini-bloom / gemini-json / gemini-search / gemini-bitmap**：同时原生兼容 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）**（单 `.so` 双入口 `RedisModule_OnLoad` + `ValkeyModule_OnLoad`，无需兼容 Redis 5/6，可直接使用 Redis 7 / Valkey 9 Module API，如 `SetCommandInfo`、`mem_usage2`、`aux_save2`/`aux_load`、`EmitAOF` `"v"` 向量参数、`SubscribeToServerEvent`、`CreateTimer`、`ReplyWithMap` 等；Docker CI 覆盖 `Dockerfile.redis7` 与 `Dockerfile.valkey9`）
+- **gemini-bloom / gemini-json / gemini-search / gemini-bitmap / gemini-timeseries**：同时原生兼容 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）**（单 `.so` 双入口 `RedisModule_OnLoad` + `ValkeyModule_OnLoad`，无需兼容 Redis 5/6，可直接使用 Redis 7 / Valkey 9 Module API，如 `SetCommandInfo`、`mem_usage2`、`aux_save2`/`aux_load`、`EmitAOF` `"v"` 向量参数、`SubscribeToServerEvent`、`CreateTimer`、`ReplyWithMap` 等；Docker CI 覆盖 `Dockerfile.redis7` 与 `Dockerfile.valkey9`）

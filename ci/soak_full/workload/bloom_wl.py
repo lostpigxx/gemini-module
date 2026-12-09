@@ -178,6 +178,10 @@ def step_bloom(
             shadow.delete(cfk)
             return "bloom.cf"
         items = list(rec.meta.get("items", [])) if (rec and existed) else []
+        if items and shadow.allkeys_eviction_active:
+            # Guard against TOCTOU where cfk was evicted between EXISTS and CF.ADD auto-create.
+            if r.execute_command("CF.EXISTS", cfk, items[0]) != 1:
+                items = []
         if len(items) < 6:
             items.append(item)
         shadow.put(cfk, "cf", skclass, ver, meta={"items": items})

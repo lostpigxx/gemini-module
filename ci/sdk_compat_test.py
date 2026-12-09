@@ -375,6 +375,75 @@ def test_bitmap_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
     assert "geminibitmap_simd_backend:" in info_text.lower() or "simd_backend" in info_text.lower()
 
 
+def test_timeseries_sdk(r: redis.Redis, protocol: int) -> None:
+    ts = r.ts()
+    ts.create(
+        "sdk:ts:1",
+        retention_msecs=60000,
+        chunk_size=128,
+        duplicate_policy="last",
+        labels={"env": "prod", "region": "us", "metric": "cpu"},
+    )
+    ts.create(
+        "sdk:ts:2",
+        retention_msecs=60000,
+        duplicate_policy="last",
+        labels={"env": "prod", "region": "eu", "metric": "cpu"},
+    )
+    ts.create("sdk:ts:agg", labels={"env": "prod", "agg": "1s"})
+    ts.createrule("sdk:ts:1", "sdk:ts:agg", aggregation_type="avg", bucket_size_msec=1000)
+
+    assert ts.add("sdk:ts:1", 1000, 10.0) == 1000
+    assert ts.add("sdk:ts:1", 1500, 30.0) == 1500
+    assert ts.add("sdk:ts:1", 2100, 50.0) == 2100
+    res_madd = ts.madd([("sdk:ts:2", 1000, 5.0), ("sdk:ts:2", 2000, 15.0)])
+    assert res_madd == [1000, 2000], res_madd
+
+    last = ts.get("sdk:ts:1")
+    assert last[0] == 2100 and abs(float(last[1]) - 50.0) < 1e-6, last
+
+    # Compaction rule flushed [1000, 2000) -> 20.0; LATEST shows [2000, 3000) -> 50.0
+    agg_last = ts.get("sdk:ts:agg")
+    assert agg_last[0] == 1000 and abs(float(agg_last[1]) - 20.0) < 1e-6, agg_last
+    agg_latest = ts.get("sdk:ts:agg", latest=True)
+    assert agg_latest[0] == 2000 and abs(float(agg_latest[1]) - 50.0) < 1e-6, agg_latest
+
+    rng = ts.range("sdk:ts:1", 1000, 2500, aggregation_type="avg", bucket_size_msec=1000)
+    assert len(rng) == 2 and abs(float(rng[0][1]) - 20.0) < 1e-6, rng
+
+    rev = ts.revrange("sdk:ts:1", "-", "+", count=2)
+    assert [x[0] for x in rev] == [2100, 1500], rev
+
+    q = ts.queryindex(["metric=cpu", "env=prod"])
+    assert sorted(q) == ["sdk:ts:1", "sdk:ts:2"], q
+
+    # mget & mrange & mrevrange in BOTH RESP2 and RESP3
+    mg = ts.mget(["metric=cpu"], with_labels=True)
+    assert len(mg) == 2, mg
+    mr = ts.mrange("-", "+", filters=["metric=cpu"], with_labels=True)
+    assert len(mr) == 2, mr
+    mrev = ts.mrevrange("-", "+", filters=["metric=cpu"], with_labels=True)
+    assert len(mrev) == 2, mrev
+
+    ts.incrby("sdk:ts:cnt", 5.0, timestamp=1000)
+    ts.decrby("sdk:ts:cnt", 2.0, timestamp=2000)
+    cnt = ts.get("sdk:ts:cnt")
+    assert cnt[0] == 2000 and abs(float(cnt[1]) - 3.0) < 1e-6, cnt
+
+    info = ts.info("sdk:ts:1")
+    if isinstance(info, dict):
+        assert info["totalSamples"] == 3, info
+        assert info["duplicatePolicy"] == "last", info
+    else:
+        assert info.total_samples == 3, info
+        assert info.duplicate_policy == "last", info
+
+    ts.deleterule("sdk:ts:1", "sdk:ts:agg")
+    assert ts.delete("sdk:ts:2", 1000, 1500) == 1
+    ts.alter("sdk:ts:1", labels={"env": "stage"})
+    assert ts.queryindex(["env=stage"]) == ["sdk:ts:1"]
+
+
 def run_protocol(port: int, protocol: int) -> None:
     print(f"\n--- Running redis-py {redis.__version__} SDK compat (RESP{protocol}) ---")
     r = redis.Redis(
@@ -400,6 +469,8 @@ def run_protocol(port: int, protocol: int) -> None:
         print(f"  PASS: gemini-search SDK (FT.* ON HASH & ON JSON) [RESP{protocol}]")
         test_bitmap_sdk(r, r_raw, protocol)
         print(f"  PASS: gemini-bitmap SDK (RB.* 64-bit / SIMD / RESP3 Map) [RESP{protocol}]")
+        test_timeseries_sdk(r, protocol)
+        print(f"  PASS: gemini-timeseries SDK (TS.* Gorilla / Rules / Index) [RESP{protocol}]")
     finally:
         r_raw.close()
         r.close()
@@ -414,8 +485,13 @@ def main() -> int:
         if len(sys.argv) > 4
         else os.path.join(os.path.dirname(search_so) or "./build", "redis_bitmap.so")
     )
+    ts_so = (
+        sys.argv[5]
+        if len(sys.argv) > 5
+        else os.path.join(os.path.dirname(search_so) or "./build", "redis_timeseries.so")
+    )
 
-    for p in (bloom_so, json_so, search_so, bitmap_so):
+    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so):
         if not os.path.exists(p):
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
@@ -424,7 +500,7 @@ def main() -> int:
     workdir = tempfile.mkdtemp(prefix="gemini_sdk_compat_")
     proc = None
     try:
-        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so], workdir)
+        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so, ts_so], workdir)
         run_protocol(port, 2)
         run_protocol(port, 3)
         print("\nAll redis-py SDK compatibility tests PASSED (RESP2 & RESP3)!")

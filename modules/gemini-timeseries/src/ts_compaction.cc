@@ -1,0 +1,53 @@
+#include "ts_compaction.h"
+
+namespace gemini_ts {
+
+bool CompactionRule::OnSample(int64_t ts, double val, CompactionFlush* out_flush) {
+  if (bucket_duration <= 0) return false;
+  int64_t b_start = ComputeBucketStart(ts, align_ts, bucket_duration);
+
+  if (!has_open_bucket) {
+    open_bucket.Reset(b_start, ComputeBucketEnd(b_start, bucket_duration));
+    open_bucket.AddSample(ts, val);
+    has_open_bucket = true;
+    return false;
+  }
+
+  if (b_start < open_bucket.bucket_start) {
+    // Out-of-order sample older than current open bucket: ignored per RedisTimeSeries compaction spec.
+    return false;
+  }
+
+  if (b_start == open_bucket.bucket_start) {
+    open_bucket.AddSample(ts, val);
+    return false;
+  }
+
+  // New bucket started: finalize and flush previous open bucket.
+  Sample next_s{ts, val};
+  const Sample* prev_s = has_prev_bucket_last ? &prev_bucket_last : nullptr;
+  double flushed_val = open_bucket.Finalize(agg_type, prev_s, &next_s);
+  if (out_flush) {
+    out_flush->dest_key = dest_key;
+    out_flush->bucket_ts = open_bucket.bucket_start;
+    out_flush->value = flushed_val;
+  }
+
+  has_prev_bucket_last = true;
+  prev_bucket_last = Sample{open_bucket.last_ts, open_bucket.last_val};
+
+  open_bucket.Reset(b_start, ComputeBucketEnd(b_start, bucket_duration));
+  open_bucket.AddSample(ts, val);
+  return true;
+}
+
+bool CompactionRule::GetLatestSample(Sample* out) const {
+  if (!has_open_bucket || open_bucket.count == 0) return false;
+  if (out) {
+    out->ts = open_bucket.bucket_start;
+    out->val = open_bucket.Finalize(agg_type);
+  }
+  return true;
+}
+
+}  // namespace gemini_ts

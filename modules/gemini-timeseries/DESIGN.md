@@ -1,0 +1,40 @@
+# gemini-timeseries 设计文档
+
+## 1. 概述
+
+`gemini-timeseries`（`redis_timeseries.so`，模块名 `GeminiTimeSeries`）是面向 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）** 的 Clean-room C++20 高性能时序数据模块，提供全套 `TS.*` 命令（兼容 `redis-py` `r.ts()`）、Gorilla Delta-of-Delta/XOR 压缩块、`ChunkSummary` O(1) 聚合快路径、Compaction Rules 自动降采样、Per-DB 多标签倒排索引、私有二进制 RDB 持久化与分块 `TS.LOADCHUNK` AOF 重写。
+
+## 2. 源码结构与跨平台隔离
+
+| 文件 | 职责 | 是否包含 `redismodule.h` |
+|---|---|---|
+| `rm_alloc.h` | `RedisModule_Alloc` / 标准分配器测试桩统一封装 | 仅非测试构建 |
+| `ts_types.h` | 基础枚举与 POD（`Sample`、`ChunkSummary`、`AggType`、`DuplicatePolicy`、`ComputeBucketStart`/`End`） | 否 |
+| `ts_gorilla.h/.cc` | 位流读写器、Delta-of-Delta 时间戳与 XOR IEEE-754 浮点编解码器 | 否 |
+| `ts_simd.h` | ARM64 NEON / x86-64 运行时 CPUID AVX2 / 标量无压缩块归约 | 否 |
+| `ts_chunk.h/.cc` | `TsChunk`（压缩/非压缩双模式）、`ChunkSummary` 预计算、乱序重编码与恢复 | 否 |
+| `ts_aggregation.h/.cc` | 13 种聚合器（Welford/Chan 并行方差 + TWA 梯形积分）、桶对齐、`GROUPBY REDUCE` | 否 |
+| `ts_compaction.h/.cc` | `CompactionRule` 状态机、开放桶 `OpenBucket` 与 `LATEST` 实时读出 | 否 |
+| `ts_series.h/.cc` | `TimeSeries` 核心对象（块数组、二分查找、Retention 裁剪、`DUPLICATE_POLICY`、`IGNORE`） | 否 |
+| `ts_label_index.h/.cc` | Per-DB 多标签倒排索引、6 种过滤表达式解析与集合求交/差 | 否 |
+| `ts_codec.h/.cc` | `TS.LOADCHUNK` 分块二进制编解码器 | 否 |
+| `ts_type.h/.cc` | `GmTSeries` RDB / AOF / `mem_usage2` / `copy2` / `unlink2` / `defrag` / `digest` 回调 | 是 |
+| `ts_commands.h/.cc` | 18 条 `TS.*` 命令、`*` 时间戳确定性复制、`KeySpecs` 与 ACL | 是 |
+| `redis_timeseries_module.cc` | `RedisModule_OnLoad` + `ValkeyModule_OnLoad` 双入口、`CONFIG`、`INFO`、事件订阅 | 是 |
+
+## 3. 核心设计要点
+
+1. **Gorilla Delta-of-Delta + XOR 无损压缩与零溢出算术**：
+   - 时间戳差分使用无符号 64-bit 模运算 + 两补码分段编码（0 / 7 / 9 / 12 / 32 / 64 bit），在 `INT64_MIN .. INT64_MAX` 全域无符号溢出 UB。
+   - 浮点值采用 IEEE-754 64-bit XOR 窗口复用编码；尾块保留增量编码游标，顺序追加完全 O(1)。
+   - 典型 1s 周期监控指标压缩后约 **4.29 B/sample**（含元数据开销，相对未压缩 16.66 B/sample 节省 ~74% 内存）。
+2. **`ChunkSummary` 零解压聚合快路径**：
+   - 每个 `TsChunk` 实时维护 `ChunkSummary`（`first`/`last`/`min`/`max`/`sum`/Welford `mean` & `m2`/`count`/`has_nan`）。
+   - `TS.RANGE`/`TS.MRANGE` 中完全落入单个时间桶的块直接通过 Chan 并行方差合并公式 O(1) 归并，跳过 Gorilla 解压。
+3. **100% LazyFree 安全的 Per-DB 标签倒排索引**：
+   - `unlink2` 始终在 Redis 主线程执行并负责从 `LabelIndexManager` 移除键，`free` 回调绝不触碰倒排索引，彻底消除 LazyFree 后台线程竞态。
+   - 配合 `rdb_load`、`copy2` 及 Keyspace/Server 事件（`rename_from`/`rename_to`/`move_from`/`move_to`/`restore`/`FlushDB`/`SwapDB`），确保索引与键空间严格一致。
+4. **持久化与主从 `PSYNC` 确定性**：
+   - RDB（`GmTSeries`，`encver = 1`）完整保存压缩块比特流与 `CompactionRule` 的 `OpenBucket` 状态，重启后 `LATEST` 实时降采样桶零丢失。
+   - AOF 重写采用分块 `TS.LOADCHUNK`（默认 ≤ 64 KB/条）。
+   - 所有带 `*` 时间戳的写入（`TS.ADD`/`TS.MADD`/`TS.INCRBY`/`TS.DECRBY`）在主节点解析为具体毫秒时间戳后通过 `RedisModule_Replicate` 广播，保证主从 `DEBUG DIGEST` 严格一致。

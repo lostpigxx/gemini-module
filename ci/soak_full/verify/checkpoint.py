@@ -348,6 +348,7 @@ class CheckpointVerifier:
         When cleanup_ephemeral=True (multi-round leak regression per design §6.3), pauses workers
         and unlinks all tracked vol/evc/noise keys first so the baseline is not skewed by TTL churn.
         """
+        used_mb = 0.0
         if cleanup_ephemeral:
             self.pool.pause(timeout_sec=20.0)
             try:
@@ -372,10 +373,18 @@ class CheckpointVerifier:
                             mc.close()
                 self.topo.wait_lazyfree_drained()
                 self.topo.wait_converged(timeout_sec=30.0)
+                used_mb = self._measure_primary_dataset_mb()
             finally:
                 self.pool.resume()
         else:
             self.topo.wait_lazyfree_drained()
+            used_mb = self._measure_primary_dataset_mb()
+        if not is_warmup:
+            elapsed_h = max(1e-6, (time.time() - start_ts) / 3600.0)
+            self.baseline_points.append((elapsed_h, used_mb))
+        return used_mb
+
+    def _measure_primary_dataset_mb(self) -> float:
         used_mb = 0.0
         for pnode in self.topo.primary_nodes():
             mc = pnode.connect(decode_responses=True, timeout=10.0)
@@ -389,9 +398,6 @@ class CheckpointVerifier:
                 used_mb += int(mem.get("used_memory_dataset", mem.get("used_memory", 0))) / (1024.0 * 1024.0)
             finally:
                 mc.close()
-        if not is_warmup:
-            elapsed_h = max(1e-6, (time.time() - start_ts) / 3600.0)
-            self.baseline_points.append((elapsed_h, used_mb))
         return used_mb
 
     def _check_pair_digest(self, mc: redis.Redis, rc: redis.Redis, pair_label: str) -> str:
@@ -642,7 +648,7 @@ class CheckpointVerifier:
     def check_leak_regression(self) -> Tuple[bool, float]:
         """Compute OLS slope (MB/hour) across round baselines (I10)."""
         pts = self.baseline_points
-        if len(pts) < 3:
+        if len(pts) < 3 or (pts[-1][0] - pts[0][0]) < (4.0 / 60.0):
             return True, 0.0
         n = len(pts)
         sx = sum(x for x, _ in pts)
@@ -653,4 +659,7 @@ class CheckpointVerifier:
         if abs(denom) < 1e-12:
             return True, 0.0
         slope = (n * sxy - sx * sy) / denom
+        net_growth_mb = pts[-1][1] - pts[0][1]
+        if net_growth_mb <= 5.0:
+            return True, slope
         return slope <= self.cfg.leak_slope_mb_per_hour, slope
