@@ -177,3 +177,96 @@ TEST(GraphAlgoTest, PprZeroWeightAndSelfLoop) {
     EXPECT_NE(g.GetNodeById(item.node_id)->ext_id, "zero_nbr");
   }
 }
+
+TEST(GraphTraversalTest, NeighborsSubgraphShortestPathAndPprEdgeCases) {
+  Graph g;
+  NodeSetOptions n_person;
+  n_person.labels = {"Person"};
+  NodeSetOptions n_svc;
+  n_svc.labels = {"Service"};
+  ASSERT_EQ(g.SetNode("a", n_person), GraphErr::kOk);
+  ASSERT_EQ(g.SetNode("b", n_svc), GraphErr::kOk);
+  ASSERT_EQ(g.SetNode("c", n_person), GraphErr::kOk);
+  ASSERT_EQ(g.SetNode("isolated", n_person), GraphErr::kOk);
+
+  EdgeAddOptions o;
+  o.weight = 2.0;
+  o.temporal.valid_from_ms = 100;
+  o.temporal.valid_to_ms = 500;
+  ASSERT_EQ(g.AddEdge("a", "b", "CALLS", o), GraphErr::kOk);
+  o.temporal.valid_to_ms = kTimePosInf;
+  o.weight = 1.0;
+  ASSERT_EQ(g.AddEdge("a", "b", "OWNS", o), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("b", "c", "OWNS", o), GraphErr::kOk);
+
+  // QueryNeighbors with Direction::kIn, kBoth, limit, type filter, time filter
+  NeighborQuery nq;
+  nq.node_id = g.FindNodeId("b");
+  nq.dir = Direction::kIn;
+  nq.time_filter = TimeFilter::All();
+  nq.limit = 1;
+  auto nbrs = QueryNeighbors(g, nq);
+  EXPECT_EQ(nbrs.size(), 1u);
+
+  nq.dir = Direction::kBoth;
+  nq.limit = 10;
+  nq.time_filter = TimeFilter::At(200);
+  nbrs = QueryNeighbors(g, nq);
+  EXPECT_EQ(nbrs.size(), 3u);
+
+  // ExtractSubgraph with label_filter, type_filter, max_nodes truncation, invalid seed
+  SubgraphQuery sq;
+  sq.seeds = {g.FindNodeId("a"), kInvalidNodeId};
+  sq.max_depth = 2;
+  sq.dir = Direction::kOut;
+  sq.label_filter = {g.Symbols().Find("Person")};
+  sq.type_filter = {g.Symbols().Find("OWNS")};
+  auto sub_lbl = ExtractSubgraph(g, sq);
+  // b is Service so filtered out; only seed a remains
+  EXPECT_EQ(sub_lbl.nodes.size(), 1u);
+
+  sq.label_filter.clear();
+  sq.max_nodes = 2;
+  auto sub_trunc = ExtractSubgraph(g, sq);
+  EXPECT_TRUE(sub_trunc.truncated);
+  EXPECT_EQ(sub_trunc.nodes.size(), 2u);
+
+  // ShortestPath: same src==dst, unreachable dst, invalid node, Direction::kIn/kBoth
+  ShortestPathQuery sp;
+  sp.src_id = g.FindNodeId("a");
+  sp.dst_id = g.FindNodeId("a");
+  auto sp_same = FindShortestPath(g, sp);
+  EXPECT_TRUE(sp_same.found);
+  EXPECT_EQ(sp_same.length, 0u);
+
+  sp.dst_id = g.FindNodeId("isolated");
+  EXPECT_FALSE(FindShortestPath(g, sp).found);
+  sp.weighted = true;
+  EXPECT_FALSE(FindShortestPath(g, sp).found);
+
+  sp.src_id = g.FindNodeId("c");
+  sp.dst_id = g.FindNodeId("a");
+  sp.dir = Direction::kIn;
+  sp.weighted = false;
+  auto sp_in = FindShortestPath(g, sp);
+  EXPECT_TRUE(sp_in.found);
+  EXPECT_EQ(sp_in.length, 2u);
+
+  // PPR with dangling node (isolated), Direction::kIn, top_k=0, empty seeds
+  PprQuery pq;
+  pq.seeds = {{g.FindNodeId("isolated"), 1.0}};
+  pq.iterations = 5;
+  pq.top_k = 5;
+  auto ppr_iso = ComputePPR(g, pq);
+  EXPECT_EQ(ppr_iso.size(), 1u);
+
+  pq.seeds = {{g.FindNodeId("c"), 1.0}};
+  pq.dir = Direction::kIn;
+  pq.time_filter = TimeFilter::All();
+  pq.type_filter = {g.Symbols().Find("OWNS")};
+  auto ppr_in = ComputePPR(g, pq);
+  EXPECT_GE(ppr_in.size(), 2u);
+
+  pq.seeds.clear();
+  EXPECT_TRUE(ComputePPR(g, pq).empty());
+}

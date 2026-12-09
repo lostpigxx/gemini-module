@@ -378,6 +378,180 @@ assert_eq $big_post_digest $big_pre_digest "multi-chunk AOF reload digest matche
 set aof_e598 [redis_command $fd G.EDGE.GET big_g 598]
 assert_eq [kv_get $aof_e598 weight] "7.75" "AOF reload preserved EdgeId 598 and replayed incremental G.EDGE.SET"
 
+# 9. CONFIG GET/SET, SWAPDB + Chunk Staging, G.LOADCHUNK edge cases
+foreach {cfg_name def_val new_val} {
+  GeminiGraph.max-depth 10 12
+  GeminiGraph.default-max-nodes 1000 2000
+  GeminiGraph.default-max-edges 5000 6000
+  GeminiGraph.ppr-max-iters 50 60
+} {
+  set cur_cfg [redis_command $fd CONFIG GET $cfg_name]
+  assert_eq [lindex $cur_cfg 1] $def_val "CONFIG GET $cfg_name default"
+  assert_eq [redis_command $fd CONFIG SET $cfg_name $new_val] "OK" "CONFIG SET $cfg_name"
+  set upd_cfg [redis_command $fd CONFIG GET $cfg_name]
+  assert_eq [lindex $upd_cfg 1] $new_val "CONFIG GET $cfg_name updated"
+  assert_eq [redis_command $fd CONFIG SET $cfg_name $def_val] "OK" "CONFIG SET $cfg_name restore"
+}
+assert_err {redis_command $fd CONFIG SET GeminiGraph.max-depth 0} "ERR" "CONFIG SET max-depth out of range"
+
+# G.LOADCHUNK error paths & multi-chunk assembly & SWAPDB staging migration
+assert_err {redis_command $fd G.LOADCHUNK lc_key 0 0 "x"} "invalid chunk_idx" "LOADCHUNK total=0 rejected"
+assert_err {redis_command $fd G.LOADCHUNK lc_key 2 2 "x"} "invalid chunk_idx" "LOADCHUNK idx>=total rejected"
+assert_err {redis_command $fd G.LOADCHUNK lc_key bad 1 "x"} "invalid chunk_idx" "LOADCHUNK bad idx rejected"
+assert_err {redis_command $fd G.LOADCHUNK lc_key 1 2 "x"} "out-of-order" "LOADCHUNK out-of-order without chunk 0"
+assert_err {redis_command $fd G.LOADCHUNK lc_key 0} "wrong number of arguments" "LOADCHUNK wrong arity"
+
+# Build a minimal valid 24-byte empty GMGR v1 graph payload (magic, ver=1, syms=0, nodes=0, edges=0, slots=0)
+set valid_empty_graph [binary format iiiiii 0x52474D47 1 0 0 0 0]
+set part1 [string range $valid_empty_graph 0 11]
+set part2 [string range $valid_empty_graph 12 23]
+
+# Start 2-chunk transfer in DB 0, test mismatched total_chunks, then SWAPDB 0 1 and finish in DB 1!
+assert_eq [redis_command $fd G.LOADCHUNK swap_lc 0 2 $part1] "OK" "LOADCHUNK chunk 0/2 in DB 0"
+assert_err {redis_command $fd G.LOADCHUNK swap_lc 1 3 $part2} "out-of-order" "LOADCHUNK mismatched total rejected"
+assert_eq [redis_command $fd SWAPDB 0 1] "OK" "SWAPDB 0 1 with active chunk staging"
+assert_eq [redis_command $fd SELECT 1] "OK" "SELECT 1"
+assert_eq [redis_command $fd G.LOADCHUNK swap_lc 1 2 $part2] "OK" "LOADCHUNK chunk 1/2 succeeds in DB 1 after SWAPDB"
+assert_eq [redis_command $fd EXISTS swap_lc] 1 "swap_lc created in DB 1"
+# Re-send chunk 0/2 to exercise staging overwrite + FLUSHDB cleanup
+assert_eq [redis_command $fd G.LOADCHUNK stale_lc 0 2 $part1] "OK" "LOADCHUNK stale chunk 0/2 in DB 1"
+assert_eq [redis_command $fd G.LOADCHUNK stale_lc 0 2 $part1] "OK" "LOADCHUNK overwrite chunk 0/2 in DB 1"
+assert_eq [redis_command $fd FLUSHDB] "OK" "FLUSHDB DB 1 clears staging"
+assert_err {redis_command $fd G.LOADCHUNK stale_lc 1 2 $part2} "out-of-order" "stale staging cleared by FLUSHDB"
+assert_eq [redis_command $fd SELECT 0] "OK" "SELECT 0"
+assert_eq [redis_command $fd SWAPDB 0 1] "OK" "SWAPDB 0 1 restore"
+
+# 10. Comprehensive command options & negative/error branch coverage
+assert_eq [redis_command $fd SET str_key hello] "OK" "re-create str_key for WRONGTYPE tests"
+assert_eq [redis_command $fd G.NODE.SET cov_g n1 LABELS 2 Person VIP PROPS 2 name Alice score 10] 1 "cov_g n1"
+assert_eq [redis_command $fd G.NODE.SET cov_g n1 REPLACE_PROPS PROPS 1 name Alicia] 0 "G.NODE.SET REPLACE_PROPS"
+assert_eq [redis_command $fd G.NODE.SET cov_g n2 LABELS 1 Service PROPS 1 active true] 1 "cov_g n2"
+assert_eq [redis_command $fd G.NODE.SET cov_g n3 LABELS 1 Person] 1 "cov_g n3"
+set ce0 [redis_command $fd G.EDGE.ADD cov_g n1 n2 CALLS WEIGHT 2.0 VALID_FROM 100 VALID_TO 500 PROPS 1 env prod]
+set ce1 [redis_command $fd G.EDGE.ADD cov_g n1 n2 OWNS WEIGHT 1.0 VALID_FROM 100]
+set ce2 [redis_command $fd G.EDGE.ADD cov_g n2 n3 OWNS WEIGHT 1.5]
+
+# G.DEGREE: DIR IN / OUT / BOTH, TYPES (hit & miss), AT (ts / ALL / CURRENT), missing key/node, errors
+assert_eq [redis_command $fd G.DEGREE cov_g n1 DIR OUT] 1 "G.DEGREE OUT current"
+assert_eq [redis_command $fd G.DEGREE cov_g n1 DIR OUT AT ALL] 2 "G.DEGREE OUT AT ALL"
+assert_eq [redis_command $fd G.DEGREE cov_g n1 DIR OUT AT 200] 2 "G.DEGREE OUT AT 200"
+assert_eq [redis_command $fd G.DEGREE cov_g n1 DIR OUT AT CURRENT] 1 "G.DEGREE OUT AT CURRENT"
+assert_eq [redis_command $fd G.DEGREE cov_g n2 DIR IN AT ALL] 2 "G.DEGREE IN AT ALL"
+assert_eq [redis_command $fd G.DEGREE cov_g n2 DIR BOTH AT CURRENT] 2 "G.DEGREE BOTH current"
+assert_eq [redis_command $fd G.DEGREE cov_g n1 DIR OUT TYPES 1 OWNS] 1 "G.DEGREE TYPES hit"
+assert_eq [redis_command $fd G.DEGREE cov_g n1 DIR OUT TYPES 1 NO_SUCH_TYPE] 0 "G.DEGREE TYPES miss"
+assert_eq [redis_command $fd G.DEGREE cov_g missing_node] 0 "G.DEGREE missing node"
+assert_eq [redis_command $fd G.DEGREE no_such_key n1] 0 "G.DEGREE missing key"
+assert_err {redis_command $fd G.DEGREE str_key n1} "WRONGTYPE" "G.DEGREE WRONGTYPE"
+assert_err {redis_command $fd G.DEGREE cov_g n1 DIR BAD} "invalid DIR" "G.DEGREE invalid DIR"
+assert_err {redis_command $fd G.DEGREE cov_g n1 TYPES 5 a} "invalid TYPES" "G.DEGREE invalid TYPES"
+assert_err {redis_command $fd G.DEGREE cov_g n1 AT nope} "invalid AT" "G.DEGREE invalid AT"
+assert_err {redis_command $fd G.DEGREE cov_g n1 BOGUS} "syntax error" "G.DEGREE syntax error"
+assert_err {redis_command $fd G.DEGREE cov_g} "wrong number of arguments" "G.DEGREE wrong arity"
+
+# G.EDGE.SET: REPLACE_PROPS, errors
+assert_eq [redis_command $fd G.EDGE.SET cov_g $ce1 WEIGHT 2.5 REPLACE_PROPS PROPS 1 owner bob] "OK" "G.EDGE.SET REPLACE_PROPS"
+assert_err {redis_command $fd G.EDGE.SET cov_g $ce1 WEIGHT -1} "invalid weight" "G.EDGE.SET negative weight"
+assert_err {redis_command $fd G.EDGE.SET cov_g $ce1 PROPS 3 k1} "invalid PROPS" "G.EDGE.SET invalid PROPS"
+assert_err {redis_command $fd G.EDGE.SET cov_g $ce1 BOGUS} "syntax error" "G.EDGE.SET syntax error"
+assert_err {redis_command $fd G.EDGE.SET cov_g bad_id WEIGHT 1} "invalid edge_id" "G.EDGE.SET bad id"
+assert_err {redis_command $fd G.EDGE.SET cov_g 9999 WEIGHT 1} "not found" "G.EDGE.SET missing edge"
+assert_err {redis_command $fd G.EDGE.SET no_such_key 0 WEIGHT 1} "not found" "G.EDGE.SET missing key"
+assert_err {redis_command $fd G.EDGE.SET str_key 0 WEIGHT 1} "WRONGTYPE" "G.EDGE.SET WRONGTYPE"
+assert_err {redis_command $fd G.EDGE.SET cov_g} "wrong number of arguments" "G.EDGE.SET wrong arity"
+
+# G.SUBGRAPH: LABELS filter (hit & miss), TYPES, AT, MAX_NODES, MAX_EDGES, DIR IN/BOTH, missing key, errors
+set sub_lbl [redis_command $fd G.SUBGRAPH cov_g SEEDS 1 n1 DEPTH 2 DIR OUT LABELS 1 Person]
+assert_eq [llength [kv_get $sub_lbl nodes]] 1 "G.SUBGRAPH LABELS Person filters out Service"
+set sub_lbl_miss [redis_command $fd G.SUBGRAPH cov_g SEEDS 1 n1 DEPTH 2 LABELS 1 NoSuchLabel]
+assert_eq [llength [kv_get $sub_lbl_miss nodes]] 1 "G.SUBGRAPH unknown label keeps only seed"
+set sub_opts [redis_command $fd G.SUBGRAPH cov_g SEEDS 1 n2 DEPTH 2 DIR BOTH TYPES 1 OWNS AT ALL MAX_NODES 2 MAX_EDGES 2]
+assert_true [expr {[llength [kv_get $sub_opts nodes]] <= 2}] "G.SUBGRAPH MAX_NODES respected"
+set sub_miss [redis_command $fd G.SUBGRAPH no_such_key SEEDS 1 n1]
+assert_eq [llength [kv_get $sub_miss nodes]] 0 "G.SUBGRAPH missing key returns empty"
+assert_err {redis_command $fd G.SUBGRAPH str_key SEEDS 1 n1} "WRONGTYPE" "G.SUBGRAPH WRONGTYPE"
+assert_err {redis_command $fd G.SUBGRAPH cov_g DEPTH 2} "SEEDS is required" "G.SUBGRAPH missing SEEDS"
+assert_err {redis_command $fd G.SUBGRAPH cov_g SEEDS 1 n1 DIR BAD} "invalid DIR" "G.SUBGRAPH invalid DIR"
+assert_err {redis_command $fd G.SUBGRAPH cov_g SEEDS 1 n1 TYPES 2 a} "invalid TYPES" "G.SUBGRAPH invalid TYPES"
+assert_err {redis_command $fd G.SUBGRAPH cov_g SEEDS 1 n1 LABELS 2 a} "invalid LABELS" "G.SUBGRAPH invalid LABELS"
+assert_err {redis_command $fd G.SUBGRAPH cov_g SEEDS 1 n1 AT nope} "invalid AT" "G.SUBGRAPH invalid AT"
+assert_err {redis_command $fd G.SUBGRAPH cov_g SEEDS 1 n1 MAX_NODES bad} "invalid MAX_NODES" "G.SUBGRAPH MAX_NODES bad"
+assert_err {redis_command $fd G.SUBGRAPH cov_g SEEDS 1 n1 MAX_EDGES bad} "invalid MAX_EDGES" "G.SUBGRAPH MAX_EDGES bad"
+assert_err {redis_command $fd G.SUBGRAPH cov_g SEEDS 1 n1 BOGUS} "syntax error" "G.SUBGRAPH syntax error"
+
+# G.NEIGHBORS, G.SHORTESTPATH, G.PPR options & error paths
+set nbr_props [redis_command $fd G.NEIGHBORS cov_g n1 DIR BOTH TYPES 1 OWNS AT CURRENT LIMIT 1 WITH_PROPS]
+assert_eq [llength $nbr_props] 1 "G.NEIGHBORS WITH_PROPS + LIMIT + TYPES"
+assert_eq [llength [redis_command $fd G.NEIGHBORS no_such_key n1]] 0 "G.NEIGHBORS missing key"
+assert_eq [llength [redis_command $fd G.NEIGHBORS cov_g n1 TYPES 1 NO_TYPE]] 0 "G.NEIGHBORS unknown type"
+assert_err {redis_command $fd G.NEIGHBORS str_key n1} "WRONGTYPE" "G.NEIGHBORS WRONGTYPE"
+assert_err {redis_command $fd G.NEIGHBORS cov_g n1 DIR BAD} "invalid DIR" "G.NEIGHBORS invalid DIR"
+assert_err {redis_command $fd G.NEIGHBORS cov_g n1 LIMIT bad} "invalid LIMIT" "G.NEIGHBORS invalid LIMIT"
+assert_err {redis_command $fd G.NEIGHBORS cov_g n1 AT bad} "invalid AT" "G.NEIGHBORS invalid AT"
+assert_err {redis_command $fd G.NEIGHBORS cov_g n1 BOGUS} "syntax error" "G.NEIGHBORS syntax error"
+
+set sp_miss [redis_command $fd G.SHORTESTPATH no_such_key n1 n3]
+assert_eq [kv_get $sp_miss found] 0 "G.SHORTESTPATH missing key"
+set sp_in [redis_command $fd G.SHORTESTPATH cov_g n3 n1 DIR IN TYPES 1 OWNS AT ALL MAX_DEPTH 5]
+assert_eq [kv_get $sp_in found] 1 "G.SHORTESTPATH DIR IN + TYPES + AT"
+assert_err {redis_command $fd G.SHORTESTPATH str_key n1 n3} "WRONGTYPE" "G.SHORTESTPATH WRONGTYPE"
+assert_err {redis_command $fd G.SHORTESTPATH cov_g n1 n3 DIR BAD} "invalid DIR" "G.SHORTESTPATH invalid DIR"
+assert_err {redis_command $fd G.SHORTESTPATH cov_g n1 n3 TYPES 2 a} "invalid TYPES" "G.SHORTESTPATH invalid TYPES"
+assert_err {redis_command $fd G.SHORTESTPATH cov_g n1 n3 AT bad} "invalid AT" "G.SHORTESTPATH invalid AT"
+assert_err {redis_command $fd G.SHORTESTPATH cov_g n1 n3 BOGUS} "syntax error" "G.SHORTESTPATH syntax error"
+
+set ppr_miss [redis_command $fd G.PPR no_such_key SEEDS 1 n1]
+assert_eq [llength $ppr_miss] 0 "G.PPR missing key"
+set ppr_opts [redis_command $fd G.PPR cov_g SEEDS 1 n3 DIR IN TYPES 1 NO_TYPE AT ALL ALPHA 0.5 ITER 5 TOPK 3]
+assert_eq [llength $ppr_opts] 1 "G.PPR unknown type retains seed"
+assert_err {redis_command $fd G.PPR str_key SEEDS 1 n1} "WRONGTYPE" "G.PPR WRONGTYPE"
+assert_err {redis_command $fd G.PPR cov_g ITER 5} "SEEDS is required" "G.PPR missing SEEDS"
+assert_err {redis_command $fd G.PPR cov_g SEEDS 1 n1 ALPHA 1.5} "invalid ALPHA" "G.PPR invalid ALPHA"
+assert_err {redis_command $fd G.PPR cov_g SEEDS 1 n1 ITER 0} "invalid ITER" "G.PPR invalid ITER"
+assert_err {redis_command $fd G.PPR cov_g SEEDS 1 n1 TOPK bad} "invalid TOPK" "G.PPR invalid TOPK"
+assert_err {redis_command $fd G.PPR cov_g SEEDS 1 n1 DIR BAD} "invalid DIR" "G.PPR invalid DIR"
+assert_err {redis_command $fd G.PPR cov_g SEEDS 1 n1 AT bad} "invalid AT" "G.PPR invalid AT"
+assert_err {redis_command $fd G.PPR cov_g SEEDS 1 n1 BOGUS} "syntax error" "G.PPR syntax error"
+
+# Remaining node/edge/info error branches
+assert_eq [redis_command $fd G.NODE.GET no_such_key n1] "(nil)" "G.NODE.GET missing key"
+assert_eq [redis_command $fd G.NODE.GET cov_g missing_node] "(nil)" "G.NODE.GET missing node"
+assert_err {redis_command $fd G.NODE.GET str_key n1} "WRONGTYPE" "G.NODE.GET WRONGTYPE"
+assert_eq [redis_command $fd G.NODE.EXISTS no_such_key n1] 0 "G.NODE.EXISTS missing key"
+assert_eq [redis_command $fd G.NODE.EXISTS cov_g missing_node] 0 "G.NODE.EXISTS missing node"
+assert_err {redis_command $fd G.NODE.EXISTS str_key n1} "WRONGTYPE" "G.NODE.EXISTS WRONGTYPE"
+assert_eq [redis_command $fd G.NODE.DEL no_such_key n1] 0 "G.NODE.DEL missing key"
+assert_eq [redis_command $fd G.NODE.DEL cov_g missing_node] 0 "G.NODE.DEL missing node"
+assert_err {redis_command $fd G.NODE.DEL str_key n1} "WRONGTYPE" "G.NODE.DEL WRONGTYPE"
+assert_eq [lindex [redis_command $fd G.NODES no_such_key] 0] 0 "G.NODES missing key"
+assert_eq [llength [lindex [redis_command $fd G.NODES cov_g CURSOR 0 COUNT 1] 1]] 1 "G.NODES CURSOR + COUNT pagination"
+assert_err {redis_command $fd G.NODES str_key} "WRONGTYPE" "G.NODES WRONGTYPE"
+assert_err {redis_command $fd G.NODES cov_g CURSOR bad} "invalid CURSOR" "G.NODES bad cursor"
+assert_err {redis_command $fd G.NODES cov_g COUNT 0} "invalid COUNT" "G.NODES COUNT 0"
+assert_err {redis_command $fd G.NODES cov_g BOGUS} "syntax error" "G.NODES syntax error"
+assert_eq [redis_command $fd G.EDGE.GET no_such_key 0] "(nil)" "G.EDGE.GET missing key"
+assert_eq [redis_command $fd G.EDGE.GET cov_g 9999] "(nil)" "G.EDGE.GET missing edge"
+assert_err {redis_command $fd G.EDGE.GET cov_g bad_id} "invalid edge_id" "G.EDGE.GET bad id"
+assert_err {redis_command $fd G.EDGE.GET str_key 0} "WRONGTYPE" "G.EDGE.GET WRONGTYPE"
+assert_eq [redis_command $fd G.EDGE.DEL no_such_key 0] 0 "G.EDGE.DEL missing key"
+assert_err {redis_command $fd G.EDGE.DEL cov_g bad_id} "invalid edge_id" "G.EDGE.DEL bad id"
+assert_err {redis_command $fd G.EDGE.DEL str_key 0} "WRONGTYPE" "G.EDGE.DEL WRONGTYPE"
+assert_err {redis_command $fd G.EDGE.ADD cov_g ghost1 ghost2 T} "not found" "G.EDGE.ADD missing nodes without AUTOCREATE"
+assert_err {redis_command $fd G.EDGE.ADD cov_g n1 n2 T VALID_FROM 500 VALID_TO 100} "invalid temporal" "G.EDGE.ADD bad window"
+assert_err {redis_command $fd G.EDGE.ADD cov_g n1 n2 T BOGUS} "syntax error" "G.EDGE.ADD syntax error"
+assert_eq [redis_command $fd G.EDGE.EXPIRE no_such_key 0] 0 "G.EDGE.EXPIRE missing key"
+assert_err {redis_command $fd G.EDGE.EXPIRE cov_g bad_id} "invalid edge_id" "G.EDGE.EXPIRE bad id"
+assert_err {redis_command $fd G.EDGE.EXPIRE cov_g $ce1 AT bad} "invalid AT" "G.EDGE.EXPIRE bad AT"
+assert_err {redis_command $fd G.EDGE.EXPIRE cov_g $ce1 BOGUS 123} "syntax error" "G.EDGE.EXPIRE syntax error"
+assert_err {redis_command $fd G.EDGE.EXPIRE cov_g $ce1 BOGUS} "wrong number of arguments" "G.EDGE.EXPIRE wrong arity"
+assert_err {redis_command $fd G.EDGE.SUPERSEDE no_such_key 0 n1 n2 T} "not found" "G.EDGE.SUPERSEDE missing key"
+assert_err {redis_command $fd G.EDGE.SUPERSEDE cov_g bad_id n1 n2 T} "invalid old_edge_id" "G.EDGE.SUPERSEDE bad id"
+assert_err {redis_command $fd G.EDGE.SUPERSEDE cov_g $ce1 n1 n2 T WEIGHT -1} "invalid weight" "G.EDGE.SUPERSEDE bad weight"
+assert_err {redis_command $fd G.EDGE.SUPERSEDE cov_g $ce1 n1 n2 T BOGUS} "syntax error" "G.EDGE.SUPERSEDE syntax error"
+assert_err {redis_command $fd G.INFO no_such_key} "does not exist" "G.INFO missing key"
+assert_err {redis_command $fd G.NODE.SET cov_g n1 NX XX} "NX and XX" "G.NODE.SET NX+XX rejected"
+assert_err {redis_command $fd G.NODE.SET cov_g n1 BOGUS} "syntax error" "G.NODE.SET syntax error"
+
 close $fd
 catch {exec kill $pid4}
 after 100

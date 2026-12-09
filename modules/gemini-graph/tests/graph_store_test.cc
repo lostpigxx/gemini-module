@@ -37,6 +37,49 @@ TEST(GraphSymbolTest, PropValueSsoAndHeap) {
   PropValue moved = std::move(copy);
   EXPECT_EQ(moved, v_heap);
   EXPECT_EQ(copy.Type(), PropType::kNull);
+
+  // Copy assignment, move assignment, self-assignment, ToDisplayString, equality & inequality
+  PropValue assign_target = PropValue::String("initial_heap_string_over_15_bytes");
+  assign_target = v_heap;
+  EXPECT_EQ(assign_target, v_heap);
+  assign_target = std::move(moved);
+  EXPECT_EQ(assign_target, v_heap);
+  EXPECT_EQ(moved.Type(), PropType::kNull);
+
+  EXPECT_EQ(v_null.ToDisplayString(), "null");
+  EXPECT_EQ(v_bool.ToDisplayString(), "true");
+  EXPECT_EQ(PropValue::Bool(false).ToDisplayString(), "false");
+  EXPECT_EQ(v_int.ToDisplayString(), "-42");
+  EXPECT_EQ(PropValue::Double(2.5).ToDisplayString(), "2.5");
+  EXPECT_EQ(v_sso.ToDisplayString(), "short_str_15chr");
+  EXPECT_EQ(v_heap.ToDisplayString(), long_s);
+  EXPECT_EQ(v_null.AsString(), "");
+  EXPECT_EQ(PropValue::String("").AsString(), "");
+
+  EXPECT_EQ(v_null, PropValue::Null());
+  EXPECT_NE(v_null, v_bool);
+  EXPECT_EQ(v_bool, PropValue::Bool(true));
+  EXPECT_NE(v_bool, PropValue::Bool(false));
+  EXPECT_EQ(v_int, PropValue::Int64(-42));
+  EXPECT_NE(v_int, PropValue::Int64(0));
+  EXPECT_EQ(v_dbl, PropValue::Double(3.14159));
+  EXPECT_EQ(PropValue::Double(std::numeric_limits<double>::quiet_NaN()),
+            PropValue::Double(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_NE(v_sso, v_heap);
+
+  // SymbolTable Clear, Find missing, Resolve out-of-range, Reserve
+  SymbolTable sym;
+  sym.Reserve(8);
+  SymId s0 = sym.Intern("alpha");
+  EXPECT_EQ(sym.Intern("alpha"), s0);
+  EXPECT_EQ(sym.Find("alpha"), s0);
+  EXPECT_EQ(sym.Find("missing"), kInvalidSymId);
+  EXPECT_EQ(sym.Resolve(s0), "alpha");
+  EXPECT_EQ(sym.Resolve(999), "");
+  EXPECT_GT(sym.MemoryUsage(), 0u);
+  sym.Clear();
+  EXPECT_EQ(sym.Size(), 0u);
+  EXPECT_EQ(sym.Find("alpha"), kInvalidSymId);
 }
 
 TEST(GraphStoreTest, NodeCrudAndLabelScan) {

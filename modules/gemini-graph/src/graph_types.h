@@ -49,18 +49,6 @@ struct TemporalSpan {
   bool IsCurrent() const noexcept { return valid_to_ms == kTimePosInf; }
 
   bool IsActiveAt(int64_t ts) const noexcept { return ts >= valid_from_ms && ts < valid_to_ms; }
-
-  bool Matches(const TimeFilter& tf) const noexcept {
-    switch (tf.mode) {
-      case TimeFilterMode::kCurrent:
-        return IsCurrent();
-      case TimeFilterMode::kAt:
-        return IsActiveAt(tf.ts_ms);
-      case TimeFilterMode::kAll:
-        return true;
-    }
-    return false;
-  }
 };
 
 // 16-byte cache-line friendly adjacency entry (4 entries per 64B cache line).

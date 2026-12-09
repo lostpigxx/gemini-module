@@ -64,7 +64,75 @@ TEST_F(GraphRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {
   stream.Rewind();
   EXPECT_EQ(RdbLoadGraph(stream.IO(), kGraphRdbEncVer + 1), nullptr);
 
+  // Null-pointer safety across module type callbacks
+  EXPECT_EQ(GraphMemUsage2(nullptr, nullptr, 0), 0u);
+  EXPECT_EQ(CopyGraph2(nullptr, nullptr), nullptr);
+  EXPECT_EQ(FreeEffortGraph2(nullptr, nullptr), 1u);
+  MockDigest d_null;
+  DigestGraph(d_null.Handle(), nullptr);
+  EXPECT_FALSE(d_null.ended);
+  FreeGraph(nullptr);
+
+  // DefragGraph callback (no-op returning 0)
+  void* defrag_val = g;
+  EXPECT_EQ(DefragGraph(nullptr, nullptr, &defrag_val), 0);
+
+  // AOF rewrite (single-chunk)
+  MockAofStream aof_single;
+  AofRewriteGraph(aof_single.IO(), nullptr, g);
+  ASSERT_EQ(aof_single.commands.size(), 1u);
+  EXPECT_EQ(aof_single.commands[0].cmdname, "G.LOADCHUNK");
+  ASSERT_EQ(aof_single.commands[0].args.size(), 4u);
+  EXPECT_EQ(aof_single.commands[0].args[1], "0");
+  EXPECT_EQ(aof_single.commands[0].args[2], "1");
+
+  // Corrupt RDB payload & truncated IO stream error handling
+  MockRdbStream corrupt_stream;
+  const char* bad_bytes = "not_a_valid_graph";
+  Mock_SaveStringBuffer(corrupt_stream.IO(), bad_bytes, std::strlen(bad_bytes));
+  corrupt_stream.Rewind();
+  EXPECT_EQ(RdbLoadGraph(corrupt_stream.IO(), kGraphRdbEncVer), nullptr);
+
+  MockRdbStream empty_stream;
+  EXPECT_EQ(RdbLoadGraph(empty_stream.IO(), kGraphRdbEncVer), nullptr);
+
   FreeGraph(copied_raw);
+  FreeGraph(loaded);
+  FreeGraph(g);
+}
+
+TEST_F(GraphRdbTest, AofRewriteMultiChunk) {
+  auto* g = new (RMAlloc(sizeof(Graph))) Graph();
+  std::string big_val(256, 'A');
+  for (int i = 0; i < 400; ++i) {
+    NodeSetOptions opts;
+    opts.labels = {"ChunkNode"};
+    opts.props = {{"payload", PropValue::String(big_val)}};
+    ASSERT_EQ(g->SetNode("n_" + std::to_string(i), opts), GraphErr::kOk);
+  }
+
+  MockAofStream aof;
+  AofRewriteGraph(aof.IO(), nullptr, g);
+  ASSERT_GT(aof.commands.size(), 1u);
+
+  std::string reassembled;
+  for (size_t i = 0; i < aof.commands.size(); ++i) {
+    EXPECT_EQ(aof.commands[i].cmdname, "G.LOADCHUNK");
+    ASSERT_EQ(aof.commands[i].args.size(), 4u);
+    EXPECT_EQ(aof.commands[i].args[1], std::to_string(i));
+    EXPECT_EQ(aof.commands[i].args[2], std::to_string(aof.commands.size()));
+    reassembled.append(aof.commands[i].args[3]);
+  }
+
+  // Reassembled payload decodes cleanly via RdbLoadGraph
+  MockRdbStream stream;
+  Mock_SaveStringBuffer(stream.IO(), reassembled.data(), reassembled.size());
+  stream.Rewind();
+  void* raw = RdbLoadGraph(stream.IO(), kGraphRdbEncVer);
+  ASSERT_NE(raw, nullptr);
+  auto* loaded = static_cast<Graph*>(raw);
+  EXPECT_EQ(loaded->NodeCount(), 400u);
+
   FreeGraph(loaded);
   FreeGraph(g);
 }
