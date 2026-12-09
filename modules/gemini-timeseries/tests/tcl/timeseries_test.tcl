@@ -97,6 +97,31 @@ proc wait_for_server {port {timeout_ms 5000}} {
   return 0
 }
 
+proc wait_aof_rewrite_done {fd {timeout_ms 10000}} {
+  set start [clock milliseconds]
+  while {[clock milliseconds] - $start < $timeout_ms} {
+    set pinfo [redis_command $fd INFO persistence]
+    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} {
+      return 1
+    }
+    after 50
+  }
+  error "Timed out waiting for AOF rewrite to finish"
+}
+
+proc stop_server {pid {timeout_ms 10000}} {
+  catch {exec kill $pid}
+  set start [clock milliseconds]
+  while {[clock milliseconds] - $start < $timeout_ms} {
+    if {[catch {exec kill -0 $pid}]} {
+      return
+    }
+    after 50
+  }
+  catch {exec kill -9 $pid}
+  after 100
+}
+
 set ::passed 0
 set ::failed 0
 
@@ -401,8 +426,7 @@ test "RDB persistence and LabelIndex + OpenBucket recovery" {
 
   assert_eq [redis_command $fd SAVE] "OK"
   close $fd
-  catch {exec kill $server_pid}
-  after 300
+  stop_server $server_pid
 
   set server_pid [exec $redis_bin \
     --port $port \
@@ -426,14 +450,13 @@ test "RDB persistence and LabelIndex + OpenBucket recovery" {
 test "AOF rewrite (TS.LOADCHUNK, no RDB preamble) and restart recovery" {
   redis_command $fd CONFIG SET aof-use-rdb-preamble no
   redis_command $fd CONFIG SET appendonly yes
-  after 300
+  wait_aof_rewrite_done $fd
   redis_command $fd BGREWRITEAOF
-  after 500
+  wait_aof_rewrite_done $fd
   set orig_digest [redis_command $fd DEBUG DIGEST]
 
   close $fd
-  catch {exec kill $server_pid}
-  after 300
+  stop_server $server_pid
 
   set server_pid [exec $redis_bin \
     --port $port \
