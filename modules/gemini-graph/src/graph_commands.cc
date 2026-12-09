@@ -260,8 +260,9 @@ void ReplyEdgeMap(RedisModuleCtx* ctx, const Graph& g, EdgeId eid, const EdgeRec
   }
 }
 
-Graph* OpenGraphForRead(RedisModuleCtx* ctx, RedisModuleString* key_name, RedisModuleKey** key_out, int* err_reply) {
-  *err_reply = 0;
+Graph* OpenGraphForRead(RedisModuleCtx* ctx, RedisModuleString* key_name, RedisModuleKey** key_out,
+                        bool* replied_err) {
+  *replied_err = false;
   RedisModuleKey* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, key_name, REDISMODULE_READ));
   *key_out = key;
   int type = RedisModule_KeyType(key);
@@ -269,7 +270,8 @@ Graph* OpenGraphForRead(RedisModuleCtx* ctx, RedisModuleString* key_name, RedisM
     return nullptr;
   }
   if (RedisModule_ModuleTypeGetType(key) != GraphModuleType) {
-    *err_reply = RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    *replied_err = true;
     RedisModule_CloseKey(key);
     *key_out = nullptr;
     return nullptr;
@@ -278,8 +280,8 @@ Graph* OpenGraphForRead(RedisModuleCtx* ctx, RedisModuleString* key_name, RedisM
 }
 
 Graph* OpenGraphForWrite(RedisModuleCtx* ctx, RedisModuleString* key_name, bool create_if_empty,
-                         RedisModuleKey** key_out, int* err_reply, bool* created_key_out = nullptr) {
-  *err_reply = 0;
+                         RedisModuleKey** key_out, bool* replied_err, bool* created_key_out = nullptr) {
+  *replied_err = false;
   if (created_key_out) *created_key_out = false;
   RedisModuleKey* key =
       static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, key_name, REDISMODULE_READ | REDISMODULE_WRITE));
@@ -295,7 +297,8 @@ Graph* OpenGraphForWrite(RedisModuleCtx* ctx, RedisModuleString* key_name, bool 
     return g;
   }
   if (RedisModule_ModuleTypeGetType(key) != GraphModuleType) {
-    *err_reply = RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    *replied_err = true;
     RedisModule_CloseKey(key);
     *key_out = nullptr;
     return nullptr;
@@ -403,10 +406,10 @@ int CmdNodeSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
+  bool replied_err = false;
   bool created_key = false;
-  Graph* g = OpenGraphForWrite(ctx, argv[1], !opts.xx, &key, &err_reply, &created_key);
-  if (err_reply) return err_reply;
+  Graph* g = OpenGraphForWrite(ctx, argv[1], !opts.xx, &key, &replied_err, &created_key);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithError(ctx, "ERR node not found");
@@ -433,9 +436,9 @@ int CmdNodeGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc != 3) return RedisModule_WrongArity(ctx);
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithNull(ctx);
@@ -459,9 +462,9 @@ int CmdNodeDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 3) return RedisModule_WrongArity(ctx);
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForWrite(ctx, argv[1], false, &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForWrite(ctx, argv[1], false, &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithLongLong(ctx, 0);
@@ -485,9 +488,9 @@ int CmdNodeExists(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc != 3) return RedisModule_WrongArity(ctx);
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithLongLong(ctx, 0);
@@ -535,9 +538,9 @@ int CmdNodes(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     RedisModule_ReplyWithArray(ctx, 2);
@@ -637,10 +640,10 @@ int CmdEdgeAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
+  bool replied_err = false;
   bool created_key = false;
-  Graph* g = OpenGraphForWrite(ctx, argv[1], opts.autocreate, &key, &err_reply, &created_key);
-  if (err_reply) return err_reply;
+  Graph* g = OpenGraphForWrite(ctx, argv[1], opts.autocreate, &key, &replied_err, &created_key);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithError(ctx, "ERR node not found");
@@ -698,9 +701,9 @@ int CmdEdgeGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithNull(ctx);
@@ -774,9 +777,9 @@ int CmdEdgeSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForWrite(ctx, argv[1], false, &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForWrite(ctx, argv[1], false, &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithError(ctx, "ERR edge not found");
@@ -807,9 +810,9 @@ int CmdEdgeDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForWrite(ctx, argv[1], false, &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForWrite(ctx, argv[1], false, &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithLongLong(ctx, 0);
@@ -854,9 +857,9 @@ int CmdEdgeExpire(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForWrite(ctx, argv[1], false, &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForWrite(ctx, argv[1], false, &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithLongLong(ctx, 0);
@@ -940,9 +943,9 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForWrite(ctx, argv[1], false, &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForWrite(ctx, argv[1], false, &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithError(ctx, "ERR edge not found");
@@ -1021,9 +1024,9 @@ int CmdNeighbors(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithArray(ctx, 0);
@@ -1148,9 +1151,9 @@ int CmdSubgraph(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     RedisModule_ReplyWithMap(ctx, 3);
@@ -1261,9 +1264,9 @@ int CmdShortestPath(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (q.max_depth > sp_depth_cap) q.max_depth = sp_depth_cap;
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
 
   ShortestPathResult res;
   if (g) {
@@ -1391,9 +1394,9 @@ int CmdPpr(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithArray(ctx, 0);
@@ -1463,9 +1466,9 @@ int CmdDegree(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithLongLong(ctx, 0);
@@ -1490,9 +1493,9 @@ int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc != 2) return RedisModule_WrongArity(ctx);
 
   RedisModuleKey* key = nullptr;
-  int err_reply = 0;
-  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &err_reply);
-  if (err_reply) return err_reply;
+  bool replied_err = false;
+  Graph* g = OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+  if (replied_err) return REDISMODULE_OK;
   if (!g) {
     if (key) RedisModule_CloseKey(key);
     return RedisModule_ReplyWithError(ctx, "ERR key does not exist");

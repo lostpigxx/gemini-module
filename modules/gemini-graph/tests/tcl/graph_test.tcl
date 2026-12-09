@@ -286,8 +286,72 @@ assert_eq [redis_command $fd EXISTS evil_key] 0 "no key created on corrupt G.LOA
 assert_eq [redis_command $fd SET str_key hello] "OK" "SET string key"
 assert_err {redis_command $fd G.INFO str_key} "WRONGTYPE" "WRONGTYPE on string key"
 
+# 8. Multi-chunk AOF rewrite (> 64 KB graph) & Master-Replica PSYNC determinism
+for {set k 0} {$k < 600} {incr k} {
+  redis_command $fd G.NODE.SET big_g "node_$k" LABELS 1 Entity PROPS 1 payload "long_property_value_for_chunk_testing_$k"
+}
+for {set k 0} {$k < 599} {incr k} {
+  redis_command $fd G.EDGE.ADD big_g "node_$k" "node_[expr {$k + 1}]" NEXT WEIGHT 1.5
+}
+set big_pre_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]
+
+# Start a replica attached to current server (pid3)
+set rport [find_free_port]
+set rtmpdir "/tmp/gemini_graph_replica_$rport"
+file mkdir $rtmpdir
+set rpid [exec $server_bin --port $rport --dir $rtmpdir --save "" --appendonly no --enable-debug-command local \
+  --replicaof 127.0.0.1 $port --loadmodule $module_path --loglevel warning >& $rtmpdir/redis.log &]
+assert_true [wait_for_server $rport] "start replica"
+
+# Issue live replicated commands with wall-clock timestamps (*) & defaults
+set re0 [redis_command $fd G.EDGE.ADD repl_g u1 p1 WORKS_ON VALID_FROM * AUTOCREATE]
+after 5
+set re1 [redis_command $fd G.EDGE.SUPERSEDE repl_g $re0 u1 p2 WORKS_ON AUTOCREATE]
+after 5
+redis_command $fd G.EDGE.EXPIRE repl_g $re1
+
+# Wait deterministically for replica to finish full PSYNC and apply all writes
+set synced 0
+for {set attempt 0} {$attempt < 50} {incr attempt} {
+  if {[redis_command $fd WAIT 1 100] >= 1} {
+    set synced 1
+    break
+  }
+  after 100
+}
+assert_true $synced "replica synced via PSYNC"
+
+set rfd [redis_connect 127.0.0.1 $rport]
+set m_big_d [redis_command $fd DEBUG DIGEST-VALUE big_g]
+set r_big_d [redis_command $rfd DEBUG DIGEST-VALUE big_g]
+assert_eq $r_big_d $m_big_d "replica big_g digest matches master"
+
+set m_repl_d [redis_command $fd DEBUG DIGEST-VALUE repl_g]
+set r_repl_d [redis_command $rfd DEBUG DIGEST-VALUE repl_g]
+assert_eq $r_repl_d $m_repl_d "replica repl_g digest matches master (deterministic timestamps)"
+
+close $rfd
+catch {exec kill $rpid}
+after 150
+file delete -force $rtmpdir
+
+# Trigger multi-chunk BGREWRITEAOF on big_g and restart from AOF
+assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "multi-chunk BGREWRITEAOF"
+after 600
 close $fd
 catch {exec kill $pid3}
+after 200
+
+file delete -force $tmpdir/dump.rdb
+set pid4 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --enable-debug-command local \
+  --loadmodule $module_path --loglevel warning >& $tmpdir/redis4.log &]
+assert_true [wait_for_server $port] "restart from multi-chunk AOF"
+set fd [redis_connect 127.0.0.1 $port]
+set big_post_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]
+assert_eq $big_post_digest $big_pre_digest "multi-chunk AOF reload digest matches"
+
+close $fd
+catch {exec kill $pid4}
 after 100
 file delete -force $tmpdir
 

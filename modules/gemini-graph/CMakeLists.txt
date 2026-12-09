@@ -52,7 +52,7 @@ if(GTest_FOUND)
   target_compile_definitions(graph_core_test_lib PUBLIC REDIS_GRAPH_TESTING)
   target_compile_options(graph_core_test_lib PRIVATE -Wall -Wextra -Wpedantic)
 
-  foreach(t graph_store_test graph_traversal_test graph_codec_test)
+  foreach(t graph_store_test graph_traversal_test graph_codec_test graph_fuzz_test)
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
     target_link_libraries(${t} PRIVATE graph_core_test_lib GTest::gtest_main)
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
@@ -62,6 +62,7 @@ if(GTest_FOUND)
     COMMAND graph_store_test --gtest_color=yes
     COMMAND graph_traversal_test --gtest_color=yes
     COMMAND graph_codec_test --gtest_color=yes
-    DEPENDS graph_store_test graph_traversal_test graph_codec_test
+    COMMAND graph_fuzz_test --gtest_color=yes
+    DEPENDS graph_store_test graph_traversal_test graph_codec_test graph_fuzz_test
   )
 endif()
