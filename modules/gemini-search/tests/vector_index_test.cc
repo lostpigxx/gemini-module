@@ -409,3 +409,108 @@ TEST(FlatVectorIndexTest, BinaryQuantizationKnnFilteredAndRemove) {
   ASSERT_EQ(after.size(), 1u);
   EXPECT_EQ(after[0].doc_id, "d3");
 }
+
+TEST(VectorRabitqTest, FwhtRotationOrthogonalityAcrossDims) {
+  const size_t dims[] = {1, 3, 16, 63, 64, 65, 128, 384, 768, 1536};
+  for (size_t dim : dims) {
+    const size_t d_pad = RabitqPaddedDim(dim);
+    std::vector<float> a(dim), b(dim), ra(d_pad), rb(d_pad);
+    for (size_t i = 0; i < dim; ++i) {
+      a[i] = std::sin(static_cast<float>(i) * 0.29f + 0.3f);
+      b[i] = std::cos(static_cast<float>(i) * 0.41f - 0.5f);
+    }
+    RabitqRotate(a.data(), dim, ra.data());
+    RabitqRotate(b.data(), dim, rb.data());
+
+    float na = VectorNormSq(a.data(), dim);
+    float nra = VectorNormSq(ra.data(), d_pad);
+    float dot = DotProduct(a.data(), b.data(), dim);
+    float rdot = DotProduct(ra.data(), rb.data(), d_pad);
+    EXPECT_NEAR(nra, na, 1e-3f * (1.0f + na)) << "dim=" << dim;
+    EXPECT_NEAR(rdot, dot, 1e-3f * (1.0f + std::abs(dot) + na)) << "dim=" << dim;
+  }
+}
+
+TEST(VectorRabitqTest, UnbiasedDistanceEstimatorAcrossMetricsAndDims) {
+  const size_t dims[] = {64, 128, 384, 768};
+  for (size_t dim : dims) {
+    std::vector<float> x(dim), q(dim);
+    for (size_t i = 0; i < dim; ++i) {
+      x[i] = std::sin(static_cast<float>(i) * 0.17f + 0.2f);
+      q[i] = x[i] + 0.25f * std::cos(static_cast<float>(i) * 0.31f);
+    }
+    std::vector<uint64_t> code(RabitqWords(dim));
+    RabitqMeta meta;
+    QuantizeRabitq(x.data(), dim, code.data(), meta);
+    RabitqQuery rq;
+    PrepareRabitqQuery(q.data(), dim, rq);
+
+    float exact_cos = CosineDistance(q.data(), x.data(), dim);
+    float est_cos = RabitqDistance(rq, code.data(), meta, DistanceMetric::kCosine);
+    EXPECT_NEAR(est_cos, exact_cos, 0.15f) << "cos dim=" << dim;
+
+    float exact_l2 = L2Distance(q.data(), x.data(), dim);
+    float est_l2 = RabitqDistance(rq, code.data(), meta, DistanceMetric::kL2);
+    EXPECT_NEAR(est_l2, exact_l2, 0.25f * (1.0f + exact_l2 + VectorNormSq(x.data(), dim)))
+        << "l2 dim=" << dim;
+
+    float exact_ip = InnerProductDistance(q.data(), x.data(), dim);
+    float est_ip = RabitqDistance(rq, code.data(), meta, DistanceMetric::kIP);
+    EXPECT_NEAR(est_ip, exact_ip, 0.20f * (1.0f + std::abs(exact_ip)))
+        << "ip dim=" << dim;
+  }
+
+  // Zero-vector safety
+  std::vector<float> zero(128, 0.0f);
+  std::vector<uint64_t> zcode(RabitqWords(128));
+  RabitqMeta zmeta;
+  QuantizeRabitq(zero.data(), 128, zcode.data(), zmeta);
+  RabitqQuery zrq;
+  PrepareRabitqQuery(zero.data(), 128, zrq);
+  EXPECT_FLOAT_EQ(RabitqDistance(zrq, zcode.data(), zmeta, DistanceMetric::kCosine), 1.0f);
+  EXPECT_FLOAT_EQ(RabitqDistance(zrq, zcode.data(), zmeta, DistanceMetric::kL2), 0.0f);
+  EXPECT_FLOAT_EQ(RabitqDistance(zrq, zcode.data(), zmeta, DistanceMetric::kIP), 0.0f);
+}
+
+TEST(FlatVectorIndexTest, RabitqKnnFilteredRangeRemoveAndRerank) {
+  constexpr size_t DIM = 384;
+  FlatVectorIndex idx(DIM, DistanceMetric::kCosine, VectorQuantization::kRabitq);
+  FlatVectorIndex idx_fp16(DIM, DistanceMetric::kCosine, VectorQuantization::kRabitq,
+                           VectorRerankType::kFp16, 4);
+  std::vector<float> base(DIM), near_v(DIM), far_v(DIM);
+  for (size_t i = 0; i < DIM; ++i) {
+    base[i] = std::sin(static_cast<float>(i) * 0.23f);
+    near_v[i] = base[i] + 0.5f * std::cos(static_cast<float>(i) * 0.71f);
+    far_v[i] = -base[i];
+  }
+  idx.Add("d1", base.data());
+  idx.Add("d2", far_v.data());
+  idx.Add("d3", near_v.data());
+  idx_fp16.Add("d1", base.data());
+  idx_fp16.Add("d2", far_v.data());
+  idx_fp16.Add("d3", near_v.data());
+
+  auto res = idx.KnnQuery(base.data(), 3);
+  ASSERT_EQ(res.size(), 3u);
+  EXPECT_EQ(res[0].doc_id, "d1");
+  EXPECT_EQ(res[1].doc_id, "d3");
+  EXPECT_EQ(res[2].doc_id, "d2");
+
+  auto res_rr = idx_fp16.KnnQuery(base.data(), 2);
+  ASSERT_EQ(res_rr.size(), 2u);
+  EXPECT_EQ(res_rr[0].doc_id, "d1");
+  EXPECT_EQ(res_rr[1].doc_id, "d3");
+
+  auto filt = idx.KnnQueryFiltered(base.data(), 2, {"d2", "d3"});
+  ASSERT_EQ(filt.size(), 2u);
+  EXPECT_EQ(filt[0].doc_id, "d3");
+
+  auto rng = idx.RangeQuery(base.data(), 0.3f);
+  EXPECT_GE(rng.size(), 2u);
+
+  EXPECT_TRUE(idx.Remove("d1"));
+  EXPECT_EQ(idx.Size(), 2u);
+  auto after = idx.KnnQuery(base.data(), 1);
+  ASSERT_EQ(after.size(), 1u);
+  EXPECT_EQ(after[0].doc_id, "d3");
+}

@@ -450,6 +450,14 @@ def run_worker(args: argparse.Namespace) -> None:
                 vec_results["hnsw_bq_rerank"] = bench_vector_variant(
                     "vidx_bq", ["QUANTIZATION", "BQ", "RERANK", "FP16", "OVERSAMPLE", "16"], [32, 64, 128]
                 )
+                vec_results["hnsw_rabitq"] = bench_vector_variant(
+                    "vidx_rabitq", ["QUANTIZATION", "RABITQ"], [32, 64, 128]
+                )
+                vec_results["hnsw_rabitq_rerank"] = bench_vector_variant(
+                    "vidx_rabitq_fp16",
+                    ["QUANTIZATION", "RABITQ", "RERANK", "FP16", "OVERSAMPLE", "16"],
+                    [32, 64, 128],
+                )
             result["vector"] = vec_results
 
         # ---- 4. Full-Text BM25, FT.HYBRID & FT.AGGREGATE (gemini-search & Redis Stack) ----

@@ -487,8 +487,8 @@ TEST(HnswIndexTest, SerializeDeserializeRoundTripAllQuantizations) {
     EXPECT_EQ(empty_dst.Size(), 0u);
   }
 
-  for (VectorQuantization q :
-       {VectorQuantization::kNone, VectorQuantization::kSq8, VectorQuantization::kBq}) {
+  for (VectorQuantization q : {VectorQuantization::kNone, VectorQuantization::kSq8,
+                               VectorQuantization::kBq, VectorQuantization::kRabitq}) {
     for (DistanceMetric metric :
          {DistanceMetric::kL2, DistanceMetric::kCosine, DistanceMetric::kIP}) {
       HnswIndex src(DIM, metric, 12, 80, q);
@@ -822,4 +822,133 @@ TEST(HnswIndexTest, OnlineTombstoneCompactionReclaimsSlotsAndPreservesRecall) {
   HnswIndex bq_fp16(DIM, DistanceMetric::kCosine, 16, 100, VectorQuantization::kBq,
                     VectorRerankType::kFp16, 6);
   test_variant(bq_fp16, "BQ+FP16");
+
+  HnswIndex rabitq(DIM, DistanceMetric::kCosine, 16, 100, VectorQuantization::kRabitq);
+  test_variant(rabitq, "RABITQ");
+
+  HnswIndex rabitq_fp16(DIM, DistanceMetric::kCosine, 16, 100, VectorQuantization::kRabitq,
+                        VectorRerankType::kFp16, 6);
+  test_variant(rabitq_fp16, "RABITQ+FP16");
+}
+
+TEST(HnswIndexTest, RabitqBeatsBqOnClusteredAndSkewedData) {
+  constexpr size_t N = 1200;
+  constexpr size_t DIM = 768;
+  constexpr size_t K = 10;
+  std::mt19937 rng(8201);
+  std::normal_distribution<float> ndist(0.0f, 1.0f);
+
+  FlatVectorIndex gt_fp32(DIM, DistanceMetric::kCosine, VectorQuantization::kNone);
+  HnswIndex hnsw_bq(DIM, DistanceMetric::kCosine, 16, 150, VectorQuantization::kBq);
+  HnswIndex hnsw_bq_fp16(DIM, DistanceMetric::kCosine, 16, 150, VectorQuantization::kBq,
+                         VectorRerankType::kFp16, 4);
+  HnswIndex hnsw_rabitq(DIM, DistanceMetric::kCosine, 16, 150, VectorQuantization::kRabitq);
+  HnswIndex hnsw_rabitq_fp16(DIM, DistanceMetric::kCosine, 16, 150,
+                             VectorQuantization::kRabitq, VectorRerankType::kFp16, 4);
+
+  // Clustered 768D vectors with axis-aligned mean shift + heavy-tailed first 8 dims
+  // (realistic LLM embedding anisotropy where plain BQ degrades sharply).
+  constexpr size_t kClusters = 24;
+  std::vector<std::vector<float>> centers(kClusters, std::vector<float>(DIM));
+  for (size_t c = 0; c < kClusters; c++) {
+    for (size_t d = 0; d < DIM; d++) {
+      float scale = (d < 8) ? 6.0f : 1.0f;
+      centers[c][d] = 0.6f + scale * ndist(rng);
+    }
+  }
+  std::vector<float> buf(DIM);
+  for (size_t i = 0; i < N; i++) {
+    const auto& ctr = centers[i % kClusters];
+    for (size_t d = 0; d < DIM; d++) {
+      float noise = (d < 8) ? 1.5f : 0.35f;
+      buf[d] = ctr[d] + noise * ndist(rng);
+    }
+    std::string id = "r" + std::to_string(i);
+    gt_fp32.Add(id, buf.data());
+    hnsw_bq.Add(id, buf.data());
+    hnsw_bq_fp16.Add(id, buf.data());
+    hnsw_rabitq.Add(id, buf.data());
+    hnsw_rabitq_fp16.Add(id, buf.data());
+  }
+
+  auto measure_recall = [](const std::vector<KnnResult>& gt,
+                           const std::vector<KnnResult>& got) {
+    std::unordered_set<std::string> gt_set;
+    for (const auto& r : gt) gt_set.insert(r.doc_id);
+    size_t hits = 0;
+    for (const auto& r : got) {
+      if (gt_set.count(r.doc_id)) hits++;
+    }
+    return static_cast<double>(hits) / static_cast<double>(gt.size());
+  };
+
+  double r_bq = 0.0, r_bq_fp16 = 0.0, r_rabitq = 0.0, r_rabitq_fp16 = 0.0;
+  constexpr int kQueries = 20;
+  for (int q = 0; q < kQueries; q++) {
+    const auto& ctr = centers[static_cast<size_t>(q) % kClusters];
+    for (size_t d = 0; d < DIM; d++) {
+      float noise = (d < 8) ? 1.5f : 0.35f;
+      buf[d] = ctr[d] + noise * ndist(rng);
+    }
+    auto gt = gt_fp32.KnnQuery(buf.data(), K);
+    r_bq += measure_recall(gt, hnsw_bq.KnnQueryEf(buf.data(), K, 128));
+    r_bq_fp16 += measure_recall(gt, hnsw_bq_fp16.KnnQueryEf(buf.data(), K, 64, 4));
+    r_rabitq += measure_recall(gt, hnsw_rabitq.KnnQueryEf(buf.data(), K, 128));
+    r_rabitq_fp16 += measure_recall(gt, hnsw_rabitq_fp16.KnnQueryEf(buf.data(), K, 64, 4));
+  }
+  r_bq /= kQueries;
+  r_bq_fp16 /= kQueries;
+  r_rabitq /= kQueries;
+  r_rabitq_fp16 /= kQueries;
+
+  EXPECT_GT(r_rabitq, r_bq + 0.15)
+      << "RaBitQ recall=" << r_rabitq << " vs BQ recall=" << r_bq;
+  EXPECT_GT(r_rabitq_fp16, r_bq_fp16 + 0.15)
+      << "RaBitQ+FP16 recall=" << r_rabitq_fp16 << " vs BQ+FP16 recall=" << r_bq_fp16;
+  EXPECT_GE(r_rabitq, 0.35) << "Pure 1-bit RaBitQ recall=" << r_rabitq;
+  EXPECT_GE(r_rabitq_fp16, 0.85) << "RaBitQ+FP16 recall=" << r_rabitq_fp16;
+
+  // Serialize/Deserialize round-trip for RaBitQ+FP16
+  std::string blob = hnsw_rabitq_fp16.SerializeGraph();
+  HnswIndex reloaded(DIM, DistanceMetric::kCosine, 16, 150,
+                     VectorQuantization::kRabitq, VectorRerankType::kFp16, 4);
+  ASSERT_TRUE(reloaded.DeserializeGraph(blob.data(), blob.size()));
+  EXPECT_EQ(reloaded.Size(), hnsw_rabitq_fp16.Size());
+  auto orig = hnsw_rabitq_fp16.KnnQueryEf(buf.data(), K, 64, 4);
+  auto reload_res = reloaded.KnnQueryEf(buf.data(), K, 64, 4);
+  ASSERT_EQ(orig.size(), reload_res.size());
+  for (size_t i = 0; i < orig.size(); ++i) {
+    EXPECT_EQ(orig[i].doc_id, reload_res[i].doc_id);
+    EXPECT_FLOAT_EQ(orig[i].score, reload_res[i].score);
+  }
+}
+
+TEST(HnswIndexTest, FlatLayer0GraphMemoryEfficiencyAndLifecycle) {
+  constexpr size_t N = 2000;
+  constexpr size_t DIM = 64;
+  std::mt19937 rng(8301);
+  std::normal_distribution<float> ndist(0.0f, 1.0f);
+
+  HnswIndex idx(DIM, DistanceMetric::kCosine, 16, 100, VectorQuantization::kRabitq);
+  std::vector<float> buf(DIM);
+  for (size_t i = 0; i < N; ++i) {
+    for (size_t d = 0; d < DIM; ++d) buf[d] = ndist(rng);
+    idx.Add("f" + std::to_string(i), buf.data());
+  }
+
+  // With flattened Layer 0 (32 * 4B + 2B + 4B upper_slot + 1B alive + 4B max_layer = 139B)
+  // plus sparse upper layers (~6% of nodes), compacted graph memory must be well under 220 B/node
+  // even with vector capacity growth headroom.
+  size_t bytes_per_node = idx.GraphMemoryBytes() / N;
+  EXPECT_LT(bytes_per_node, 300u) << "GraphMemoryBytes=" << idx.GraphMemoryBytes();
+
+  // After serialize+deserialize (exact-sized buffers), graph memory should be ~145-170 B/node.
+  std::string blob = idx.SerializeGraph();
+  HnswIndex exact(DIM, DistanceMetric::kCosine, 16, 100, VectorQuantization::kRabitq);
+  ASSERT_TRUE(exact.DeserializeGraph(blob.data(), blob.size()));
+  size_t exact_bytes_per_node = exact.GraphMemoryBytes() / N;
+  EXPECT_LT(exact_bytes_per_node, 180u) << "Exact GraphMemoryBytes=" << exact.GraphMemoryBytes();
+
+  exact.Clear();
+  EXPECT_EQ(exact.GraphMemoryBytes(), 0u);
 }

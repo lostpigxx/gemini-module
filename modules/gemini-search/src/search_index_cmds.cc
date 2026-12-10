@@ -275,8 +275,10 @@ bool ParseCreateSpec(const std::vector<std::string>& args, IndexSpec& out_spec,
             fspec.vector_params.quantization = VectorQuantization::kSq8;
           } else if (MatchArg(qstr, "BQ")) {
             fspec.vector_params.quantization = VectorQuantization::kBq;
+          } else if (MatchArg(qstr, "RABITQ")) {
+            fspec.vector_params.quantization = VectorQuantization::kRabitq;
           } else {
-            err_out = "ERR unknown QUANTIZATION, expected NONE, SQ8, or BQ";
+            err_out = "ERR unknown QUANTIZATION, expected NONE, SQ8, BQ, or RABITQ";
             return false;
           }
           i += 2;
@@ -364,8 +366,9 @@ bool ParseCreateSpec(const std::vector<std::string>& args, IndexSpec& out_spec,
         return false;
       }
       if (fspec.vector_params.rerank != VectorRerankType::kNone &&
-          fspec.vector_params.quantization != VectorQuantization::kBq) {
-        err_out = "ERR RERANK requires QUANTIZATION BQ";
+          fspec.vector_params.quantization != VectorQuantization::kBq &&
+          fspec.vector_params.quantization != VectorQuantization::kRabitq) {
+        err_out = "ERR RERANK requires QUANTIZATION BQ or RABITQ";
         return false;
       }
     } else if (MatchArg(ftype_str, "TEXT")) {
@@ -697,6 +700,7 @@ void ReplyWithIndexInfo(
   for (auto& f : entry.spec.fields) {
     if (f.type == FieldType::kVector) {
       long vec_info_len = (f.vector_params.algorithm == VectorAlgorithm::kHnsw) ? 12 : 8;
+      if (f.vector_params.quantization != VectorQuantization::kNone) vec_info_len += 2;
       if (f.vector_params.rerank != VectorRerankType::kNone) vec_info_len += 4;
       RedisModule_ReplyWithArray(ctx, vec_info_len);
       RedisModule_ReplyWithCString(ctx, f.name.c_str());
@@ -713,6 +717,11 @@ void ReplyWithIndexInfo(
         RedisModule_ReplyWithSimpleString(ctx, "ef_construction");
         RedisModule_ReplyWithLongLong(ctx,
                                       static_cast<long long>(f.vector_params.ef_construction));
+      }
+      if (f.vector_params.quantization != VectorQuantization::kNone) {
+        RedisModule_ReplyWithSimpleString(ctx, "quantization");
+        RedisModule_ReplyWithSimpleString(
+            ctx, VectorQuantizationName(f.vector_params.quantization));
       }
       if (f.vector_params.rerank != VectorRerankType::kNone) {
         RedisModule_ReplyWithSimpleString(ctx, "rerank");
@@ -932,8 +941,12 @@ gemini_search::RpcInfoStatsResponse ExecuteLocalInfoStats(
       }
     } else if (f.type == FieldType::kVector) {
       if (const auto* vidx = entry.vector_indices.Get(f.name)) {
-        if (f.vector_params.quantization == VectorQuantization::kBq) {
-          size_t per_vec = BqWords(vidx->Dim()) * sizeof(uint64_t);
+        if (f.vector_params.quantization == VectorQuantization::kBq ||
+            f.vector_params.quantization == VectorQuantization::kRabitq) {
+          size_t per_vec =
+              (f.vector_params.quantization == VectorQuantization::kRabitq)
+                  ? (RabitqWords(vidx->Dim()) * sizeof(uint64_t) + sizeof(RabitqMeta))
+                  : (BqWords(vidx->Dim()) * sizeof(uint64_t));
           if (f.vector_params.rerank == VectorRerankType::kFp16) {
             per_vec += vidx->Dim() * sizeof(uint16_t);
           } else if (f.vector_params.rerank == VectorRerankType::kSq8) {

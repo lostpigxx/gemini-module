@@ -51,7 +51,53 @@ void QuantizeBq(const float* src, size_t dim, uint64_t* dst);
 void DequantizeBq(const uint64_t* src, size_t dim, float* dst);
 float BqHammingDistance(const uint64_t* a, const uint64_t* b, size_t dim);
 
-// FP16 exact distance helper (used for BQ two-stage reranking)
+// RaBitQ (1-bit + 3-round FWHT orthogonal rotation + 4-bit asymmetric query bit-planes)
+constexpr uint64_t kRabitqDefaultSeed = 0x5241424954515631ULL;  // "RABITQV1"
+
+inline size_t RabitqPaddedDim(size_t dim) {
+  if (dim == 0) return 0;
+  size_t p = 1;
+  while (p < dim) p <<= 1;
+  return p;
+}
+
+inline size_t RabitqWords(size_t dim) {
+  return (RabitqPaddedDim(dim) + 63) / 64;
+}
+
+struct RabitqMeta {
+  float norm = 0.0f;         // ||x||_2
+  float inv_l1_norm = 0.0f;  // 1.0f / sum_i |(Px / ||x||)_i|
+};
+
+struct RabitqQuery {
+  size_t d_pad = 0;
+  size_t words = 0;
+  float q_norm = 0.0f;
+  float c_bit = 0.0f;    // 2.0f * delta
+  float c_pop = 0.0f;    // 2.0f * v_min
+  float c_const = 0.0f;  // -sum_i (v_min + delta * u_i)
+  uint64_t stack_planes[4 * 32];
+  std::vector<uint64_t> heap_planes;
+  const uint64_t* plane0 = nullptr;
+  const uint64_t* plane1 = nullptr;
+  const uint64_t* plane2 = nullptr;
+  const uint64_t* plane3 = nullptr;
+};
+
+void RabitqRotate(const float* src, size_t dim, float* dst,
+                  uint64_t seed = kRabitqDefaultSeed);
+void QuantizeRabitq(const float* src, size_t dim, uint64_t* dst_bits,
+                    RabitqMeta& meta, uint64_t seed = kRabitqDefaultSeed);
+void PrepareRabitqQuery(const float* query, size_t dim, RabitqQuery& out,
+                        uint64_t seed = kRabitqDefaultSeed);
+float RabitqDistance(const RabitqQuery& query, const uint64_t* code,
+                     const RabitqMeta& meta, DistanceMetric metric);
+float RabitqSymmetricDistance(const uint64_t* code_a, const RabitqMeta& meta_a,
+                              const uint64_t* code_b, const RabitqMeta& meta_b,
+                              size_t d_pad, size_t words, DistanceMetric metric);
+
+// FP16 exact distance helper (used for BQ/RaBitQ two-stage reranking)
 float Fp16Distance(const float* query, const uint16_t* fp16_vec,
                    size_t dim, DistanceMetric metric);
 
@@ -90,6 +136,9 @@ class FlatVectorIndex : public VectorIndexBase {
   gemini_search::RmVector<uint16_t> fp16_data_;
   size_t bq_words_ = 0;
   gemini_search::RmVector<uint64_t> bq_data_;
+  size_t rabitq_words_ = 0;
+  gemini_search::RmVector<uint64_t> rabitq_data_;
+  gemini_search::RmVector<RabitqMeta> rabitq_meta_;
   gemini_search::RmVector<std::string> ids_;
   gemini_search::RmUnorderedMap<std::string, size_t> id_to_idx_;
 

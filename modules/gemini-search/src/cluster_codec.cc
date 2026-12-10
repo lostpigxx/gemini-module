@@ -672,7 +672,8 @@ bool ReadIndexSpec(BinaryReader& r, IndexSpec& out) {
       if (!r.ReadU8(raw_dtype) || raw_dtype > static_cast<uint8_t>(VectorDataType::kBFloat16)) {
         return false;
       }
-      if (!r.ReadU8(raw_quant) || raw_quant > static_cast<uint8_t>(VectorQuantization::kBq)) {
+      if (!r.ReadU8(raw_quant) ||
+          raw_quant > static_cast<uint8_t>(VectorQuantization::kRabitq)) {
         return false;
       }
       if (!r.ReadU8(raw_rerank) || raw_rerank > static_cast<uint8_t>(VectorRerankType::kSq8)) {

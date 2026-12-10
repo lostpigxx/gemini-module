@@ -103,6 +103,62 @@ __attribute__((target("avx2,fma"))) float InnerProductDistanceAvx2(const float* 
   return -DotProductAvx2(a, b, dim);
 }
 
+__attribute__((target("avx2,fma"))) inline __m256i Popcnt256(__m256i v, __m256i lut,
+                                                             __m256i low_mask) {
+  __m256i lo = _mm256_and_si256(v, low_mask);
+  __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), low_mask);
+  __m256i c_lo = _mm256_shuffle_epi8(lut, lo);
+  __m256i c_hi = _mm256_shuffle_epi8(lut, hi);
+  return _mm256_sad_epu8(_mm256_add_epi8(c_lo, c_hi), _mm256_setzero_si256());
+}
+
+__attribute__((target("avx2,fma"))) inline uint64_t HSumU64x4(__m256i v) {
+  alignas(32) uint64_t tmp[4];
+  _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), v);
+  return tmp[0] + tmp[1] + tmp[2] + tmp[3];
+}
+
+__attribute__((target("avx2,fma"))) void RabitqBitplanePopcntAvx2(
+    const uint64_t* code, const uint64_t* plane0, const uint64_t* plane1,
+    const uint64_t* plane2, const uint64_t* plane3, size_t words,
+    uint64_t& p0, uint64_t& p1, uint64_t& p2, uint64_t& p3, uint64_t& cb) {
+  const __m256i lut = _mm256_setr_epi8(
+      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+  const __m256i low_mask = _mm256_set1_epi8(0x0F);
+  __m256i acc0 = _mm256_setzero_si256();
+  __m256i acc1 = _mm256_setzero_si256();
+  __m256i acc2 = _mm256_setzero_si256();
+  __m256i acc3 = _mm256_setzero_si256();
+  __m256i accb = _mm256_setzero_si256();
+  size_t i = 0;
+  for (; i + 3 < words; i += 4) {
+    __m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(code + i));
+    __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(plane0 + i));
+    __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(plane1 + i));
+    __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(plane2 + i));
+    __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(plane3 + i));
+    acc0 = _mm256_add_epi64(acc0, Popcnt256(_mm256_and_si256(vc, v0), lut, low_mask));
+    acc1 = _mm256_add_epi64(acc1, Popcnt256(_mm256_and_si256(vc, v1), lut, low_mask));
+    acc2 = _mm256_add_epi64(acc2, Popcnt256(_mm256_and_si256(vc, v2), lut, low_mask));
+    acc3 = _mm256_add_epi64(acc3, Popcnt256(_mm256_and_si256(vc, v3), lut, low_mask));
+    accb = _mm256_add_epi64(accb, Popcnt256(vc, lut, low_mask));
+  }
+  p0 = HSumU64x4(acc0);
+  p1 = HSumU64x4(acc1);
+  p2 = HSumU64x4(acc2);
+  p3 = HSumU64x4(acc3);
+  cb = HSumU64x4(accb);
+  for (; i < words; ++i) {
+    uint64_t c = code[i];
+    p0 += static_cast<uint64_t>(__builtin_popcountll(c & plane0[i]));
+    p1 += static_cast<uint64_t>(__builtin_popcountll(c & plane1[i]));
+    p2 += static_cast<uint64_t>(__builtin_popcountll(c & plane2[i]));
+    p3 += static_cast<uint64_t>(__builtin_popcountll(c & plane3[i]));
+    cb += static_cast<uint64_t>(__builtin_popcountll(c));
+  }
+}
+
 }  // namespace
 #endif
 
@@ -548,6 +604,279 @@ float BqHammingDistance(const uint64_t* a, const uint64_t* b, size_t dim) {
   return static_cast<float>(diff) / static_cast<float>(dim);
 }
 
+namespace {
+
+inline uint64_t RabitqSplitMix64(uint64_t& x) {
+  uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
+inline void FwhtInPlace(float* data, size_t n) {
+  for (size_t h = 1; h < n; h <<= 1) {
+    for (size_t i = 0; i < n; i += (h << 1)) {
+      float* a = data + i;
+      float* b = data + i + h;
+      for (size_t j = 0; j < h; ++j) {
+        float x = a[j];
+        float y = b[j];
+        a[j] = x + y;
+        b[j] = x - y;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void RabitqRotate(const float* src, size_t dim, float* dst, uint64_t seed) {
+  const size_t d_pad = RabitqPaddedDim(dim);
+  if (d_pad == 0) return;
+  std::memcpy(dst, src, dim * sizeof(float));
+  if (d_pad > dim) {
+    std::memset(dst + dim, 0, (d_pad - dim) * sizeof(float));
+  }
+  if (d_pad == 1) return;
+
+  const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(d_pad));
+  for (uint64_t round = 0; round < 3; ++round) {
+    uint64_t state = seed ^ ((round + 1ULL) * 0x9e3779b97f4a7c15ULL) ^
+                     static_cast<uint64_t>(d_pad);
+    for (size_t i = 0; i < d_pad; i += 64) {
+      uint64_t bits = RabitqSplitMix64(state);
+      size_t limit = std::min<size_t>(64, d_pad - i);
+      for (size_t j = 0; j < limit; ++j) {
+        if ((bits >> j) & 1ULL) dst[i + j] = -dst[i + j];
+      }
+    }
+    FwhtInPlace(dst, d_pad);
+    for (size_t i = 0; i < d_pad; ++i) {
+      dst[i] *= inv_sqrt_d;
+    }
+  }
+}
+
+void QuantizeRabitq(const float* src, size_t dim, uint64_t* dst_bits,
+                    RabitqMeta& meta, uint64_t seed) {
+  const size_t d_pad = RabitqPaddedDim(dim);
+  const size_t words = RabitqWords(dim);
+  if (d_pad == 0 || words == 0) {
+    meta = {0.0f, 0.0f};
+    return;
+  }
+  std::memset(dst_bits, 0, words * sizeof(uint64_t));
+
+  float stack_rot[2048];
+  std::vector<float> heap_rot;
+  float* rot = stack_rot;
+  if (d_pad > 2048) {
+    heap_rot.resize(d_pad);
+    rot = heap_rot.data();
+  }
+  RabitqRotate(src, dim, rot, seed);
+
+  float norm_sq = VectorNormSq(rot, d_pad);
+  if (norm_sq <= 1e-24f) {
+    meta = {0.0f, 0.0f};
+    return;
+  }
+  float norm = std::sqrt(norm_sq);
+  float inv_norm = 1.0f / norm;
+  float l1_sum = 0.0f;
+  for (size_t i = 0; i < d_pad; ++i) {
+    float v = rot[i] * inv_norm;
+    if (v >= 0.0f) {
+      dst_bits[i >> 6] |= (uint64_t{1} << (i & 63));
+      l1_sum += v;
+    } else {
+      l1_sum -= v;
+    }
+  }
+  meta.norm = norm;
+  meta.inv_l1_norm = (l1_sum > 1e-12f) ? (1.0f / l1_sum) : 0.0f;
+}
+
+void PrepareRabitqQuery(const float* query, size_t dim, RabitqQuery& out,
+                        uint64_t seed) {
+  const size_t d_pad = RabitqPaddedDim(dim);
+  const size_t words = RabitqWords(dim);
+  out.d_pad = d_pad;
+  out.words = words;
+  out.q_norm = 0.0f;
+  out.c_bit = 0.0f;
+  out.c_pop = 0.0f;
+  out.c_const = 0.0f;
+
+  if (d_pad == 0 || words == 0 || !query) {
+    out.plane0 = out.plane1 = out.plane2 = out.plane3 = nullptr;
+    return;
+  }
+
+  uint64_t* base = out.stack_planes;
+  if (words > 32) {
+    out.heap_planes.assign(4 * words, 0ULL);
+    base = out.heap_planes.data();
+  } else {
+    std::memset(out.stack_planes, 0, 4 * words * sizeof(uint64_t));
+  }
+  uint64_t* p0 = base;
+  uint64_t* p1 = base + words;
+  uint64_t* p2 = base + 2 * words;
+  uint64_t* p3 = base + 3 * words;
+  out.plane0 = p0;
+  out.plane1 = p1;
+  out.plane2 = p2;
+  out.plane3 = p3;
+
+  float stack_rot[2048];
+  std::vector<float> heap_rot;
+  float* rot = stack_rot;
+  if (d_pad > 2048) {
+    heap_rot.resize(d_pad);
+    rot = heap_rot.data();
+  }
+  RabitqRotate(query, dim, rot, seed);
+
+  float norm_sq = VectorNormSq(rot, d_pad);
+  if (norm_sq <= 1e-24f) return;
+  float q_norm = std::sqrt(norm_sq);
+  float inv_norm = 1.0f / q_norm;
+  out.q_norm = q_norm;
+
+  float v_min = rot[0] * inv_norm;
+  float v_max = v_min;
+  for (size_t i = 0; i < d_pad; ++i) {
+    float v = rot[i] * inv_norm;
+    rot[i] = v;
+    if (v < v_min) v_min = v;
+    if (v > v_max) v_max = v;
+  }
+
+  float range = v_max - v_min;
+  float delta = range / 15.0f;
+  float inv_delta = (range > 1e-12f) ? (15.0f / range) : 0.0f;
+  float sum_q = 0.0f;
+  for (size_t i = 0; i < d_pad; ++i) {
+    int u = 0;
+    if (inv_delta > 0.0f) {
+      u = static_cast<int>(std::lround((rot[i] - v_min) * inv_delta));
+      if (u < 0) u = 0;
+      if (u > 15) u = 15;
+    }
+    sum_q += v_min + delta * static_cast<float>(u);
+    size_t w = i >> 6;
+    uint64_t bit = uint64_t{1} << (i & 63);
+    if (u & 1) p0[w] |= bit;
+    if (u & 2) p1[w] |= bit;
+    if (u & 4) p2[w] |= bit;
+    if (u & 8) p3[w] |= bit;
+  }
+
+  out.c_bit = 2.0f * delta;
+  out.c_pop = 2.0f * v_min;
+  out.c_const = -sum_q;
+}
+
+float RabitqDistance(const RabitqQuery& query, const uint64_t* code,
+                     const RabitqMeta& meta, DistanceMetric metric) {
+  if (query.words == 0 || query.q_norm == 0.0f || meta.norm == 0.0f ||
+      meta.inv_l1_norm == 0.0f) {
+    if (metric == DistanceMetric::kCosine) return 1.0f;
+    if (metric == DistanceMetric::kIP) return 0.0f;
+    return query.q_norm * query.q_norm + meta.norm * meta.norm;
+  }
+
+  const size_t words = query.words;
+  uint64_t p0 = 0, p1 = 0, p2 = 0, p3 = 0, cb = 0;
+  size_t i = 0;
+#if defined(GEMINI_SIMD_NEON)
+  uint16x8_t acc0 = vdupq_n_u16(0);
+  uint16x8_t acc1 = vdupq_n_u16(0);
+  uint16x8_t acc2 = vdupq_n_u16(0);
+  uint16x8_t acc3 = vdupq_n_u16(0);
+  uint16x8_t accb = vdupq_n_u16(0);
+  for (; i + 1 < words; i += 2) {
+    uint8x16_t vc = vld1q_u8(reinterpret_cast<const uint8_t*>(code + i));
+    uint8x16_t v0 = vld1q_u8(reinterpret_cast<const uint8_t*>(query.plane0 + i));
+    uint8x16_t v1 = vld1q_u8(reinterpret_cast<const uint8_t*>(query.plane1 + i));
+    uint8x16_t v2 = vld1q_u8(reinterpret_cast<const uint8_t*>(query.plane2 + i));
+    uint8x16_t v3 = vld1q_u8(reinterpret_cast<const uint8_t*>(query.plane3 + i));
+    acc0 = vpadalq_u8(acc0, vcntq_u8(vandq_u8(vc, v0)));
+    acc1 = vpadalq_u8(acc1, vcntq_u8(vandq_u8(vc, v1)));
+    acc2 = vpadalq_u8(acc2, vcntq_u8(vandq_u8(vc, v2)));
+    acc3 = vpadalq_u8(acc3, vcntq_u8(vandq_u8(vc, v3)));
+    accb = vpadalq_u8(accb, vcntq_u8(vc));
+  }
+  p0 = vaddlvq_u16(acc0);
+  p1 = vaddlvq_u16(acc1);
+  p2 = vaddlvq_u16(acc2);
+  p3 = vaddlvq_u16(acc3);
+  cb = vaddlvq_u16(accb);
+#elif defined(GEMINI_X86_RUNTIME_AVX2)
+  if (words >= 4 && CpuSupportsAvx2Fma()) {
+    RabitqBitplanePopcntAvx2(code, query.plane0, query.plane1, query.plane2,
+                             query.plane3, words, p0, p1, p2, p3, cb);
+    i = words;
+  }
+#endif
+  for (; i < words; ++i) {
+    uint64_t c = code[i];
+    p0 += static_cast<uint64_t>(__builtin_popcountll(c & query.plane0[i]));
+    p1 += static_cast<uint64_t>(__builtin_popcountll(c & query.plane1[i]));
+    p2 += static_cast<uint64_t>(__builtin_popcountll(c & query.plane2[i]));
+    p3 += static_cast<uint64_t>(__builtin_popcountll(c & query.plane3[i]));
+    cb += static_cast<uint64_t>(__builtin_popcountll(c));
+  }
+
+  uint64_t s_bit = p0 + (p1 << 1) + (p2 << 2) + (p3 << 3);
+  float raw_dot = query.c_bit * static_cast<float>(s_bit) +
+                  query.c_pop * static_cast<float>(cb) + query.c_const;
+  float est_cos = raw_dot * meta.inv_l1_norm;
+
+  if (metric == DistanceMetric::kCosine) {
+    return 1.0f - est_cos;
+  }
+  float est_ip = query.q_norm * meta.norm * est_cos;
+  if (metric == DistanceMetric::kIP) {
+    return -est_ip;
+  }
+  float l2 = query.q_norm * query.q_norm + meta.norm * meta.norm - 2.0f * est_ip;
+  return (l2 > 0.0f) ? l2 : 0.0f;
+}
+
+float RabitqSymmetricDistance(const uint64_t* code_a, const RabitqMeta& meta_a,
+                              const uint64_t* code_b, const RabitqMeta& meta_b,
+                              size_t d_pad, size_t words, DistanceMetric metric) {
+  if (d_pad == 0 || meta_a.norm == 0.0f || meta_b.norm == 0.0f ||
+      meta_a.inv_l1_norm == 0.0f || meta_b.inv_l1_norm == 0.0f) {
+    if (metric == DistanceMetric::kCosine) return 1.0f;
+    if (metric == DistanceMetric::kIP) return 0.0f;
+    return meta_a.norm * meta_a.norm + meta_b.norm * meta_b.norm;
+  }
+  uint64_t diff = 0;
+  size_t i = 0;
+#if defined(GEMINI_SIMD_NEON)
+  uint16x8_t acc = vdupq_n_u16(0);
+  for (; i + 1 < words; i += 2) {
+    uint8x16_t va = vld1q_u8(reinterpret_cast<const uint8_t*>(code_a + i));
+    uint8x16_t vb = vld1q_u8(reinterpret_cast<const uint8_t*>(code_b + i));
+    acc = vpadalq_u8(acc, vcntq_u8(veorq_u8(va, vb)));
+  }
+  diff = vaddlvq_u16(acc);
+#endif
+  for (; i < words; ++i) {
+    diff += static_cast<uint64_t>(__builtin_popcountll(code_a[i] ^ code_b[i]));
+  }
+  constexpr float kPi = 3.14159265358979323846f;
+  float est_cos = std::cos(kPi * static_cast<float>(diff) / static_cast<float>(d_pad));
+  if (metric == DistanceMetric::kCosine) return 1.0f - est_cos;
+  float est_ip = meta_a.norm * meta_b.norm * est_cos;
+  if (metric == DistanceMetric::kIP) return -est_ip;
+  float l2 = meta_a.norm * meta_a.norm + meta_b.norm * meta_b.norm - 2.0f * est_ip;
+  return (l2 > 0.0f) ? l2 : 0.0f;
+}
+
 float Fp16Distance(const float* query, const uint16_t* fp16_vec,
                    size_t dim, DistanceMetric metric) {
 #if defined(GEMINI_SIMD_NEON) && defined(__aarch64__)
@@ -645,9 +974,13 @@ FlatVectorIndex::FlatVectorIndex(size_t dim, DistanceMetric metric,
     : dim_(dim),
       metric_(metric),
       quantization_(quantization),
-      rerank_(quantization == VectorQuantization::kBq ? rerank : VectorRerankType::kNone),
+      rerank_((quantization == VectorQuantization::kBq ||
+               quantization == VectorQuantization::kRabitq)
+                  ? rerank
+                  : VectorRerankType::kNone),
       bq_oversample_(bq_oversample > 0 ? bq_oversample : 4),
-      bq_words_(BqWords(dim)) {}
+      bq_words_(BqWords(dim)),
+      rabitq_words_(RabitqWords(dim)) {}
 
 float FlatVectorIndex::RerankDistanceAt(const float* query, size_t idx) const {
   if (rerank_ == VectorRerankType::kFp16) {
@@ -670,6 +1003,12 @@ float FlatVectorIndex::DistanceAt(const float* query, size_t idx, DistFn dist_fn
     QuantizeBq(query, dim_, qbq.data());
     return BqHammingDistance(qbq.data(), bq_data_.data() + idx * bq_words_, dim_);
   }
+  if (quantization_ == VectorQuantization::kRabitq) {
+    RabitqQuery rq;
+    PrepareRabitqQuery(query, dim_, rq);
+    return RabitqDistance(rq, rabitq_data_.data() + idx * rabitq_words_,
+                          rabitq_meta_[idx], metric_);
+  }
   return dist_fn(query, data_.data() + idx * dim_, dim_);
 }
 
@@ -681,6 +1020,15 @@ void FlatVectorIndex::Add(const std::string& doc_id, const float* data) {
       QuantizeSq8(data, dim_, sq8_data_.data() + idx * dim_, sq8_meta_[idx]);
     } else if (quantization_ == VectorQuantization::kBq) {
       QuantizeBq(data, dim_, bq_data_.data() + idx * bq_words_);
+      if (rerank_ == VectorRerankType::kFp16) {
+        uint16_t* dst = fp16_data_.data() + idx * dim_;
+        for (size_t d = 0; d < dim_; d++) dst[d] = Float32ToFloat16(data[d]);
+      } else if (rerank_ == VectorRerankType::kSq8) {
+        QuantizeSq8(data, dim_, sq8_data_.data() + idx * dim_, sq8_meta_[idx]);
+      }
+    } else if (quantization_ == VectorQuantization::kRabitq) {
+      QuantizeRabitq(data, dim_, rabitq_data_.data() + idx * rabitq_words_,
+                     rabitq_meta_[idx]);
       if (rerank_ == VectorRerankType::kFp16) {
         uint16_t* dst = fp16_data_.data() + idx * dim_;
         for (size_t d = 0; d < dim_; d++) dst[d] = Float32ToFloat16(data[d]);
@@ -702,6 +1050,20 @@ void FlatVectorIndex::Add(const std::string& doc_id, const float* data) {
   } else if (quantization_ == VectorQuantization::kBq) {
     bq_data_.resize((idx + 1) * bq_words_);
     QuantizeBq(data, dim_, bq_data_.data() + idx * bq_words_);
+    if (rerank_ == VectorRerankType::kFp16) {
+      fp16_data_.resize((idx + 1) * dim_);
+      uint16_t* dst = fp16_data_.data() + idx * dim_;
+      for (size_t d = 0; d < dim_; d++) dst[d] = Float32ToFloat16(data[d]);
+    } else if (rerank_ == VectorRerankType::kSq8) {
+      sq8_data_.resize((idx + 1) * dim_);
+      sq8_meta_.emplace_back();
+      QuantizeSq8(data, dim_, sq8_data_.data() + idx * dim_, sq8_meta_[idx]);
+    }
+  } else if (quantization_ == VectorQuantization::kRabitq) {
+    rabitq_data_.resize((idx + 1) * rabitq_words_);
+    rabitq_meta_.emplace_back();
+    QuantizeRabitq(data, dim_, rabitq_data_.data() + idx * rabitq_words_,
+                   rabitq_meta_[idx]);
     if (rerank_ == VectorRerankType::kFp16) {
       fp16_data_.resize((idx + 1) * dim_);
       uint16_t* dst = fp16_data_.data() + idx * dim_;
@@ -738,6 +1100,20 @@ bool FlatVectorIndex::Remove(const std::string& doc_id) {
                     sq8_data_.data() + last * dim_, dim_);
         sq8_meta_[idx] = sq8_meta_[last];
       }
+    } else if (quantization_ == VectorQuantization::kRabitq) {
+      std::memcpy(rabitq_data_.data() + idx * rabitq_words_,
+                  rabitq_data_.data() + last * rabitq_words_,
+                  rabitq_words_ * sizeof(uint64_t));
+      rabitq_meta_[idx] = rabitq_meta_[last];
+      if (rerank_ == VectorRerankType::kFp16) {
+        std::memcpy(fp16_data_.data() + idx * dim_,
+                    fp16_data_.data() + last * dim_,
+                    dim_ * sizeof(uint16_t));
+      } else if (rerank_ == VectorRerankType::kSq8) {
+        std::memcpy(sq8_data_.data() + idx * dim_,
+                    sq8_data_.data() + last * dim_, dim_);
+        sq8_meta_[idx] = sq8_meta_[last];
+      }
     } else {
       std::memcpy(data_.data() + idx * dim_, data_.data() + last * dim_,
                   dim_ * sizeof(float));
@@ -751,6 +1127,15 @@ bool FlatVectorIndex::Remove(const std::string& doc_id) {
     sq8_meta_.pop_back();
   } else if (quantization_ == VectorQuantization::kBq) {
     bq_data_.resize(ids_.size() * bq_words_);
+    if (rerank_ == VectorRerankType::kFp16) {
+      fp16_data_.resize(ids_.size() * dim_);
+    } else if (rerank_ == VectorRerankType::kSq8) {
+      sq8_data_.resize(ids_.size() * dim_);
+      sq8_meta_.pop_back();
+    }
+  } else if (quantization_ == VectorQuantization::kRabitq) {
+    rabitq_data_.resize(ids_.size() * rabitq_words_);
+    rabitq_meta_.pop_back();
     if (rerank_ == VectorRerankType::kFp16) {
       fp16_data_.resize(ids_.size() * dim_);
     } else if (rerank_ == VectorRerankType::kSq8) {
@@ -775,18 +1160,31 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryEf(const float* query, size_t k,
   const size_t total = ids_.size();
   if (total == 0 || k == 0) return {};
 
-  if (quantization_ == VectorQuantization::kBq &&
+  if ((quantization_ == VectorQuantization::kBq ||
+       quantization_ == VectorQuantization::kRabitq) &&
       rerank_ != VectorRerankType::kNone) {
-    // Stage 1: ultra-fast BQ Hamming coarse scan
-    std::vector<uint64_t> qbq(bq_words_);
-    QuantizeBq(query, dim_, qbq.data());
+    // Stage 1: ultra-fast 1-bit coarse scan (BQ Hamming or RaBitQ 4-bit asymmetric)
     std::vector<std::pair<float, size_t>> coarse;
     coarse.reserve(total);
-    for (size_t idx = 0; idx < total; idx++) {
-      if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
-      coarse.emplace_back(
-          BqHammingDistance(qbq.data(), bq_data_.data() + idx * bq_words_, dim_),
-          idx);
+    if (quantization_ == VectorQuantization::kRabitq) {
+      RabitqQuery rq;
+      PrepareRabitqQuery(query, dim_, rq);
+      for (size_t idx = 0; idx < total; idx++) {
+        if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
+        coarse.emplace_back(
+            RabitqDistance(rq, rabitq_data_.data() + idx * rabitq_words_,
+                           rabitq_meta_[idx], metric_),
+            idx);
+      }
+    } else {
+      std::vector<uint64_t> qbq(bq_words_);
+      QuantizeBq(query, dim_, qbq.data());
+      for (size_t idx = 0; idx < total; idx++) {
+        if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
+        coarse.emplace_back(
+            BqHammingDistance(qbq.data(), bq_data_.data() + idx * bq_words_, dim_),
+            idx);
+      }
     }
     size_t os = (oversample > 0) ? oversample : bq_oversample_;
     size_t cand_k = std::min(total, std::max(k, k * os));
@@ -825,6 +1223,16 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryEf(const float* query, size_t k,
           {ids_[idx],
            BqHammingDistance(qbq.data(), bq_data_.data() + idx * bq_words_, dim_)});
     }
+  } else if (quantization_ == VectorQuantization::kRabitq) {
+    RabitqQuery rq;
+    PrepareRabitqQuery(query, dim_, rq);
+    for (size_t idx = 0; idx < total; idx++) {
+      if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
+      results.push_back(
+          {ids_[idx],
+           RabitqDistance(rq, rabitq_data_.data() + idx * rabitq_words_,
+                          rabitq_meta_[idx], metric_)});
+    }
   } else {
     for (size_t idx = 0; idx < total; idx++) {
       if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
@@ -848,7 +1256,8 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryFiltered(
     size_t /*ef_runtime*/, size_t /*oversample*/) const {
   DistFn dist_fn = GetDistanceFunction(metric_);
   std::vector<KnnResult> results;
-  if (quantization_ == VectorQuantization::kBq &&
+  if ((quantization_ == VectorQuantization::kBq ||
+       quantization_ == VectorQuantization::kRabitq) &&
       rerank_ != VectorRerankType::kNone) {
     for (const auto& doc_id : candidates) {
       auto it = id_to_idx_.find(doc_id);
@@ -864,6 +1273,17 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryFiltered(
       results.push_back(
           {doc_id,
            BqHammingDistance(qbq.data(), bq_data_.data() + it->second * bq_words_, dim_)});
+    }
+  } else if (quantization_ == VectorQuantization::kRabitq) {
+    RabitqQuery rq;
+    PrepareRabitqQuery(query, dim_, rq);
+    for (const auto& doc_id : candidates) {
+      auto it = id_to_idx_.find(doc_id);
+      if (it == id_to_idx_.end()) continue;
+      results.push_back(
+          {doc_id,
+           RabitqDistance(rq, rabitq_data_.data() + it->second * rabitq_words_,
+                          rabitq_meta_[it->second], metric_)});
     }
   } else {
     for (const auto& doc_id : candidates) {
@@ -896,6 +1316,14 @@ std::vector<KnnResult> FlatVectorIndex::RangeQuery(const float* query,
           BqHammingDistance(qbq.data(), bq_data_.data() + idx * bq_words_, dim_);
       if (score <= radius) results.push_back({ids_[idx], score});
     }
+  } else if (quantization_ == VectorQuantization::kRabitq) {
+    RabitqQuery rq;
+    PrepareRabitqQuery(query, dim_, rq);
+    for (size_t idx = 0; idx < total; idx++) {
+      float score = RabitqDistance(rq, rabitq_data_.data() + idx * rabitq_words_,
+                                   rabitq_meta_[idx], metric_);
+      if (score <= radius) results.push_back({ids_[idx], score});
+    }
   } else {
     for (size_t idx = 0; idx < total; idx++) {
       float score = DistanceAt(query, idx, dist_fn);
@@ -921,6 +1349,8 @@ void FlatVectorIndex::Clear() {
   sq8_meta_.clear();
   fp16_data_.clear();
   bq_data_.clear();
+  rabitq_data_.clear();
+  rabitq_meta_.clear();
   ids_.clear();
   id_to_idx_.clear();
 }

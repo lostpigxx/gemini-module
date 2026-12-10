@@ -279,7 +279,7 @@ void* RdbLoadSearch(RedisModuleIO* rdb, int encver) {
       if (encver >= 12) {
         uint64_t raw_q = 0;
         if (!SafeLoadUnsigned(rdb, raw_q) ||
-            raw_q > static_cast<uint64_t>(VectorQuantization::kBq)) {
+            raw_q > static_cast<uint64_t>(VectorQuantization::kRabitq)) {
           return nullptr;
         }
         f.vector_params.quantization = static_cast<VectorQuantization>(raw_q);
@@ -608,8 +608,12 @@ static size_t SearchMemUsageSampled(const void* value, size_t sample_size) {
       case FieldType::kVector:
         if (const auto* idx = entry->vector_indices.Get(f.name)) {
           size_t vec_bytes = 0;
-          if (f.vector_params.quantization == VectorQuantization::kBq) {
-            vec_bytes = BqWords(idx->Dim()) * sizeof(uint64_t);
+          if (f.vector_params.quantization == VectorQuantization::kBq ||
+              f.vector_params.quantization == VectorQuantization::kRabitq) {
+            vec_bytes =
+                (f.vector_params.quantization == VectorQuantization::kRabitq)
+                    ? (RabitqWords(idx->Dim()) * sizeof(uint64_t) + sizeof(RabitqMeta))
+                    : (BqWords(idx->Dim()) * sizeof(uint64_t));
             if (f.vector_params.rerank == VectorRerankType::kFp16) {
               vec_bytes += idx->Dim() * sizeof(uint16_t);
             } else if (f.vector_params.rerank == VectorRerankType::kSq8) {

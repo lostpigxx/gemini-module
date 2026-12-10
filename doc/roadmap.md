@@ -59,9 +59,10 @@
 
 1. **✅ 全栈压测与基准补齐（已完成）**
    - 已将 `gemini-graph` 与 `gemini-timeseries` 完整纳入 `ci/soak_full/` 六模块同载压测（含 9 类型 `RESTORE` fuzzing、`PS9` 6 模块升级校验与 §11 Q6 6 模块命令标志位审计）、`ci/run_benchmarks.sh`（全 6 模块 `*_bench` / `ts_bench`）与 `ci/cross_engine_migrate_test.py`（全 6 模块 Redis 7 → Valkey 9.0.5 / 9.1 RDB 升级与实时 PSYNC）。
-2. **`gemini-search` 千万级向量扩展（按需）**
-   - **Product Quantization (PQ，乘积量化)**：面向千万级高维向量（如 768d/1536d）提供 64× 压缩（子空间 k-means 码本 + ADC 查表距离），以及评估 mmap / 磁盘混合存储。
-   - 多语言分词增强（统计/HMM 分词、更多语种词干与音似编码）。
+2. **✅ `gemini-search` 千万级向量扩展（Phases 82–83，已完成）**
+   - **Phase 82 — RaBitQ 量化（`QUANTIZATION RABITQ`，零训练流式 1-bit + FWHT）**：3 轮确定性随机符号翻转 FWHT 正交旋转（零矩阵内存、天然确定性 PSYNC/RDB）+ 8B `RabitqMeta` 无偏估计 + 4-bit Query Bit-Plane NEON/AVX2 `AND+POPCNT` 非对称距离 + 可选 `RERANK FP16|SQ8` 与 RDB 图直存。`RaBitQ+FP16` 在 10k×128D COSINE 下达到 `ef=32/64/128` Recall@10 **`0.7092 / 0.8680 / 0.9512`**（较 `BQ+FP16` 全面提升 +0.19 ~ +0.26，并超越 FP32 0.9128）。
+   - **Phase 83 — HNSW Layer 0 扁平化连续邻接表**：将 Layer 0 邻接表压平为单块连续 `RmVector<uint32_t>`（stride=`m_max0_`，零节点堆分配与指针追踪），上层（`lc >= 1`，仅 ~6% 节点）稀疏索引存储；HNSW 图内存降至 **~150–170 B/node**，全系 HNSW 吞吐再提速 +4%–6%。
+   - **后续按需**：多语言分词增强（统计/HMM 分词、更多语种词干与音似编码）及 mmap / 磁盘混合存储评估。
 3. **`gemini-bloom` 维护策略**
    - 5 个子模块已在 v1.0 完成深度优化、Fuzz 与全量 Soak 闭环，并在 v1.1–v1.5 补齐 Cluster `CROSSSLOT`/`MIGRATE`、`redis-py` 与原生 `CONFIG REWRITE` 验证，进入稳定维护模式；仅在有明确业务需求时按需补充（如 `CF`/`CMS`/`Top-K`/`T-Digest` 与 RedisBloom RDB 互通或 `BF.DEBUG`）。
 

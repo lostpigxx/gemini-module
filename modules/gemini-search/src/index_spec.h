@@ -44,13 +44,14 @@ inline size_t VectorElementSize(VectorDataType t) {
   return sizeof(float);
 }
 
-enum class VectorQuantization { kNone, kSq8, kBq };
+enum class VectorQuantization { kNone, kSq8, kBq, kRabitq };
 
 inline const char* VectorQuantizationName(VectorQuantization q) {
   switch (q) {
     case VectorQuantization::kNone: return "NONE";
     case VectorQuantization::kSq8: return "SQ8";
     case VectorQuantization::kBq: return "BQ";
+    case VectorQuantization::kRabitq: return "RABITQ";
   }
   return "NONE";
 }

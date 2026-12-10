@@ -18,6 +18,8 @@ COLORS = {
     "gemini": "#2563EB",      # Royal Blue
     "gemini_sq8": "#0EA5E9",  # Sky Blue
     "gemini_bq": "#8B5CF6",   # Violet
+    "gemini_rabitq": "#10B981",       # Emerald
+    "gemini_rabitq_fp16": "#059669",  # Deep Emerald
     "valkey": "#F59E0B",      # Amber
     "redisbloom": "#EF4444",  # Red
     "redis_stack": "#DC2626", # Crimson
@@ -578,6 +580,16 @@ def generate_all(json_path: Path) -> None:
             "gemini-search (BQ+FP16)", COLORS["gemini_bq"],
             [(p["recall_at_10"], p["qps"], p["ef_runtime"]) for p in gem["vector"]["hnsw_bq_rerank"]["ef_curve"]],
         ))
+    if "hnsw_rabitq" in gem.get("vector", {}):
+        curves.append((
+            "gemini-search (RaBitQ)", COLORS["gemini_rabitq"],
+            [(p["recall_at_10"], p["qps"], p["ef_runtime"]) for p in gem["vector"]["hnsw_rabitq"]["ef_curve"]],
+        ))
+    if "hnsw_rabitq_rerank" in gem.get("vector", {}):
+        curves.append((
+            "gemini-search (RaBitQ+FP16)", COLORS["gemini_rabitq_fp16"],
+            [(p["recall_at_10"], p["qps"], p["ef_runtime"]) for p in gem["vector"]["hnsw_rabitq_rerank"]["ef_curve"]],
+        ))
     if "hnsw_fp32" in val.get("vector", {}):
         curves.append((
             "Valkey Search 1.0.3 (FP32)", COLORS["valkey"],
@@ -750,6 +762,8 @@ def generate_all(json_path: Path) -> None:
         ("**gemini-search (FP32)**", gem.get("vector", {}).get("hnsw_fp32")),
         ("**gemini-search (SQ8)**", gem.get("vector", {}).get("hnsw_sq8")),
         ("**gemini-search (BQ+FP16)**", gem.get("vector", {}).get("hnsw_bq_rerank")),
+        ("**gemini-search (RaBitQ)**", gem.get("vector", {}).get("hnsw_rabitq")),
+        ("**gemini-search (RaBitQ+FP16)**", gem.get("vector", {}).get("hnsw_rabitq_rerank")),
         ("Valkey Search 1.0.3 (FP32)", val.get("vector", {}).get("hnsw_fp32")),
         ("Redis Stack (FP32)", rs.get("vector", {}).get("hnsw_fp32")),
     ]

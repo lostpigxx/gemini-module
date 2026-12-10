@@ -5443,6 +5443,70 @@ test_assert "SWAPDB event handler keeps index state consistent" {
 }
 
 # ============================================================
+# Phase 82: RaBitQ (1-bit + FWHT + 4-bit Asymmetric SIMD + RDB)
+# ============================================================
+
+puts "\n=== Phase 82: RaBitQ Vector Quantization ==="
+
+test_assert "Phase 82: QUANTIZATION RABITQ (FLAT, HNSW, RERANK FP16) + RDB round-trip" {
+  r FT.CREATE p82_rq_flat ON HASH PREFIX 1 p82f: SCHEMA \
+    vec VECTOR FLAT TYPE FLOAT32 DIM 64 DISTANCE_METRIC COSINE QUANTIZATION RABITQ
+  r FT.CREATE p82_rq_hnsw ON HASH PREFIX 1 p82h: SCHEMA \
+    tag TAG \
+    vec VECTOR HNSW TYPE FLOAT32 DIM 64 DISTANCE_METRIC COSINE M 12 EF_CONSTRUCTION 64 QUANTIZATION RABITQ RERANK FP16 OVERSAMPLE 4
+
+  # Verify FT.INFO reports RABITQ
+  set info_str [join [r FT.INFO p82_rq_hnsw] " "]
+  if {![string match "*RABITQ*" $info_str]} {
+    error "Expected RABITQ in FT.INFO, got: $info_str"
+  }
+
+  # Insert 20 deterministic 64D vectors
+  set target_blob ""
+  for {set i 0} {$i < 20} {incr i} {
+    set vals {}
+    for {set d 0} {$d < 64} {incr d} {
+      lappend vals [expr {sin(($i + 1) * 0.37 + $d * 0.19)}]
+    }
+    set blob [binary format f* $vals]
+    if {$i == 7} { set target_blob $blob }
+    r HSET "p82f:$i" vec $blob
+    r HSET "p82h:$i" tag [expr {$i % 2 == 0 ? "even" : "odd"}] vec $blob
+  }
+
+  set res_f [r FT.SEARCH p82_rq_flat "*=>\[KNN 3 @vec \$q\]" PARAMS 2 q $target_blob NOCONTENT]
+  if {[lindex $res_f 0] != 3 || [lindex $res_f 1] ne "p82f:7"} {
+    error "Expected p82f:7 as top-1 in FLAT RABITQ, got: $res_f"
+  }
+
+  set res_h [r FT.SEARCH p82_rq_hnsw "*=>\[KNN 3 @vec \$q EF_RUNTIME 32\]" PARAMS 2 q $target_blob NOCONTENT]
+  if {[lindex $res_h 0] != 3 || [lindex $res_h 1] ne "p82h:7"} {
+    error "Expected p82h:7 as top-1 in HNSW RABITQ+FP16, got: $res_h"
+  }
+
+  set res_hf [r FT.SEARCH p82_rq_hnsw "@tag:{odd}=>\[KNN 3 @vec \$q EF_RUNTIME 32\]" PARAMS 2 q $target_blob NOCONTENT]
+  if {[lindex $res_hf 0] != 3 || [lindex $res_hf 1] ne "p82h:7"} {
+    error "Expected p82h:7 as top-1 in filtered HNSW RABITQ+FP16, got: $res_hf"
+  }
+
+  # Verify RDB persistence survives SHUTDOWN SAVE + restart
+  global redis_fd port module_path
+  catch {redis_command $redis_fd SHUTDOWN SAVE}
+  catch {close $redis_fd}
+  after 500
+  start_redis $module_path $port
+  set redis_fd [redis_connect localhost $port]
+
+  set res_h_after [r FT.SEARCH p82_rq_hnsw "*=>\[KNN 3 @vec \$q EF_RUNTIME 32\]" PARAMS 2 q $target_blob NOCONTENT]
+  if {[lindex $res_h_after 0] != 3 || [lindex $res_h_after 1] ne "p82h:7"} {
+    error "Expected p82h:7 after RDB reload, got: $res_h_after"
+  }
+
+  r FT.DROPINDEX p82_rq_flat DD
+  r FT.DROPINDEX p82_rq_hnsw DD
+}
+
+# ============================================================
 # Cleanup & Summary
 # ============================================================
 
