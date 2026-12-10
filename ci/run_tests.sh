@@ -4,6 +4,8 @@ set -uo pipefail
 BUILD_DIR="${BUILD_DIR:-build}"
 CI_MODE="${CI_MODE:-all}"  # all | gtest | integration | soak | integration-and-soak
 NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
+# Cap concurrent test jobs to avoid CPU/IO starvation and port races on 2-4 core CI VMs.
+MAX_PARALLEL_JOBS="${MAX_PARALLEL_JOBS:-$(( NPROC > 6 ? 6 : (NPROC < 2 ? 2 : NPROC) ))}"
 FAIL=0
 START_TS=$(date +%s)
 LOG_DIR=$(mktemp -d /tmp/gemini_ci_logs.XXXXXX)
@@ -42,16 +44,23 @@ else
   SERVER_VER="(no redis-server; gtest-only)"
   REDIS_MAJOR=7
 fi
-header "Server: $SERVER_VER (major=$REDIS_MAJOR, mode=$CI_MODE, ninja=$HAS_NINJA, ccache=$HAS_CCACHE)"
+header "Server: $SERVER_VER (major=$REDIS_MAJOR, mode=$CI_MODE, nproc=$NPROC, max_jobs=$MAX_PARALLEL_JOBS, ninja=$HAS_NINJA, ccache=$HAS_CCACHE)"
 
 # Parallel job runner helpers
 PIDS=()
 JOB_NAMES=()
 JOB_LOGS=()
 
+wait_for_slot() {
+  while [ "$(jobs -pr | wc -l | tr -d ' ')" -ge "$MAX_PARALLEL_JOBS" ]; do
+    sleep 0.1
+  done
+}
+
 launch_job() {
   local name="$1"
   shift
+  wait_for_slot
   local safe_name
   safe_name=$(printf '%s' "$name" | tr ' /():' '_____')
   local log_file="$LOG_DIR/${safe_name}.log"
@@ -188,8 +197,13 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
 fi
 fi
 
+if [ "$RUN_INTEGRATION" -eq 1 ]; then
+  wait_all_jobs
+fi
+
 if [ "$RUN_SOAK" -eq 1 ]; then
-# Soak tests (all 10 in parallel!)
+header "Stage 3: Parallel Soak Suite (max_jobs=$MAX_PARALLEL_JOBS)"
+# Soak tests (bounded concurrency)
 launch_job "Soak: gemini-bloom (${SOAK_DURATION_SEC:-300}s, RESP3)" \
   env SOAK_DURATION_SEC="${SOAK_DURATION_SEC:-300}" python3 ci/bloom_soak_test.py "./$BUILD_DIR/gemini_bloom.so"
 launch_job "Soak: gemini-bloom (${SOAK_DURATION_SEC:-300}s, RESP2)" \

@@ -68,7 +68,7 @@ proc find_free_port {} {
   return $port
 }
 
-proc wait_for_server {port {timeout_ms 5000}} {
+proc wait_for_server {port {timeout_ms 10000}} {
   set start [clock milliseconds]
   while {[clock milliseconds] - $start < $timeout_ms} {
     set ok 0
@@ -83,6 +83,31 @@ proc wait_for_server {port {timeout_ms 5000}} {
     after 50
   }
   return 0
+}
+
+proc wait_aof_rewrite_done {fd {timeout_ms 15000}} {
+  set start [clock milliseconds]
+  while {[clock milliseconds] - $start < $timeout_ms} {
+    set pinfo [redis_command $fd INFO persistence]
+    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} {
+      return 1
+    }
+    after 50
+  }
+  error "Timed out waiting for AOF rewrite to finish"
+}
+
+proc stop_server {pid {timeout_ms 10000}} {
+  catch {exec kill $pid}
+  set start [clock milliseconds]
+  while {[clock milliseconds] - $start < $timeout_ms} {
+    if {[catch {exec kill -0 $pid}]} {
+      return
+    }
+    after 50
+  }
+  catch {exec kill -9 $pid}
+  after 100
 }
 
 set ::passed 0
@@ -230,8 +255,7 @@ assert_true [expr {[string first "GmGraph--" $mod_info] >= 0}] "INFO GeminiGraph
 assert_eq [redis_command $fd SAVE] "OK" "RDB SAVE"
 set pre_digest [redis_command $fd DEBUG DIGEST-VALUE g1]
 close $fd
-catch {exec kill $pid}
-after 200
+stop_server $pid
 
 set pid2 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly no --enable-debug-command local \
   --loadmodule $module_path --loglevel warning >& $tmpdir/redis2.log &]
@@ -242,12 +266,11 @@ assert_eq $post_digest $pre_digest "digest identical after RDB reload"
 
 # 6. AOF Rewrite (G.LOADCHUNK) + Restart
 assert_eq [redis_command $fd CONFIG SET appendonly yes] "OK" "enable AOF"
-after 300
+wait_aof_rewrite_done $fd
 assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "BGREWRITEAOF"
-after 500
+wait_aof_rewrite_done $fd
 close $fd
-catch {exec kill $pid2}
-after 200
+stop_server $pid2
 
 file delete -force $tmpdir/dump.rdb
 set pid3 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --enable-debug-command local \
@@ -355,18 +378,17 @@ set r_repl_d [redis_command $rfd DEBUG DIGEST-VALUE repl_g]
 assert_eq $r_repl_d $m_repl_d "replica repl_g digest matches master (deterministic timestamps)"
 
 close $rfd
-catch {exec kill $rpid}
-after 150
+stop_server $rpid
 file delete -force $rtmpdir
 
 # Trigger multi-chunk BGREWRITEAOF on big_g, then issue incremental G.EDGE.SET on EdgeId 598, and restart from AOF
+wait_aof_rewrite_done $fd
 assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "multi-chunk BGREWRITEAOF"
-after 600
+wait_aof_rewrite_done $fd
 assert_eq [redis_command $fd G.EDGE.SET big_g 598 WEIGHT 7.75] "OK" "post-rewrite G.EDGE.SET on EdgeId 598"
 set big_pre_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]
 close $fd
-catch {exec kill $pid3}
-after 200
+stop_server $pid3
 
 file delete -force $tmpdir/dump.rdb
 set pid4 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --enable-debug-command local \
