@@ -225,5 +225,6 @@ gemini-module/
 - **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md) · [gemini-bitmap](modules/gemini-bitmap/README.md) · [gemini-timeseries](modules/gemini-timeseries/README.md) · [gemini-graph](modules/gemini-graph/README.md)
 - **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md) · [gemini-bitmap](modules/gemini-bitmap/DESIGN.md) · [gemini-timeseries](modules/gemini-timeseries/DESIGN.md) · [gemini-graph](modules/gemini-graph/DESIGN.md)
 - **Testing, Benchmarks & Soak Guide**: [ci/README.md](ci/README.md) · [GitHub Actions CI/CD](doc/github_actions.md) · [Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md) · [Full-Stack Soak Design](doc/soak/full-stack-soak-design.md)
+- **End-to-End Examples**: [Bi-Temporal AI Agent Memory & GraphRAG Demo (`gemini-search` + `gemini-graph`)](examples/agent_graphrag/README.md)
 - **Architecture & Roadmaps**: [Project Roadmap](doc/roadmap.md) · [Cluster Scatter-Gather RFC](doc/gemini-search/cluster-scatter-gather-design.md) · [Production Readiness Audit (Resolved)](doc/PRODUCTION_READINESS_AUDIT.md)
 - **Release Notes**: [CHANGELOG.md](CHANGELOG.md)
