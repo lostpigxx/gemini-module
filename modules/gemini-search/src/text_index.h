@@ -25,31 +25,48 @@ struct GlobalBm25Stats {
 };
 
 class TextIndex {
-  // Compact 12-byte trivially-copyable posting entry (Phase 77):
+  // Compact 8-byte trivially-copyable posting entry (Phase 81):
   // - bit 31 (kFlagHasPos): positions recorded (!nooffsets)
-  // - bit 30 (kFlagMultiPos): pos_or_idx indexes extra_positions_ (>= 2 positions);
-  //                           otherwise pos_or_idx stores the single inline position.
-  // - bits 0..29 (kTfMask): term frequency (up to 1B).
+  // - bit 30 (kFlagInlinePos):
+  //     * HasPos && InlinePos: bits 0..13 = tf (1..16383), bits 14..29 = single pos (0..65535)
+  //     * HasPos && !InlinePos: bits 0..29 = offset in extra_pos_pool_ storing [tf, count, pos0, ...]
+  //     * !HasPos: bits 0..29 = tf (up to 1B)
   struct Posting {
     static constexpr uint32_t kFlagHasPos = 1u << 31;
-    static constexpr uint32_t kFlagMultiPos = 1u << 30;
-    static constexpr uint32_t kTfMask = (1u << 30) - 1u;
+    static constexpr uint32_t kFlagInlinePos = 1u << 30;
+    static constexpr uint32_t kPayloadMask = (1u << 30) - 1u;
+    static constexpr uint32_t kInlineTfBits = 14u;
+    static constexpr uint32_t kInlineTfMask = (1u << kInlineTfBits) - 1u;
+    static constexpr uint32_t kInlinePosMax = (1u << 16) - 1u;
 
     uint32_t doc_id = 0;
-    uint32_t tf_flags = 0;
-    uint32_t pos_or_idx = 0;
+    uint32_t meta = 0;
 
-    int Tf() const { return static_cast<int>(tf_flags & kTfMask); }
-    bool HasPositions() const { return (tf_flags & kFlagHasPos) != 0; }
-    bool HasMultiPos() const { return (tf_flags & kFlagMultiPos) != 0; }
+    bool HasPositions() const { return (meta & kFlagHasPos) != 0; }
+    bool HasInlinePos() const {
+      return (meta & (kFlagHasPos | kFlagInlinePos)) == (kFlagHasPos | kFlagInlinePos);
+    }
+    bool UsesExtraPool() const {
+      return (meta & (kFlagHasPos | kFlagInlinePos)) == kFlagHasPos;
+    }
+    uint32_t ExtraOffset() const { return meta & kPayloadMask; }
+    int InlineTf() const { return static_cast<int>(meta & kInlineTfMask); }
+    uint32_t InlinePos() const { return (meta >> kInlineTfBits) & kInlinePosMax; }
   };
-  static_assert(sizeof(Posting) == 12, "Posting must remain 12 bytes");
+  static_assert(sizeof(Posting) == 8, "Posting must remain 8 bytes");
+
+  struct DocTermSpan {
+    uint32_t off = 0;
+    uint32_t len = 0;
+  };
 
   // Dense uint32_t doc ID table with slot reuse (allocated via RedisModule_Alloc)
   gemini_search::RmVector<std::string> id_to_str_;
   gemini_search::RmVector<int> doc_lengths_;
   gemini_search::RmVector<uint8_t> alive_;
-  gemini_search::RmVector<gemini_search::RmVector<uint32_t>> doc_terms_;
+  gemini_search::RmVector<DocTermSpan> doc_term_spans_;
+  gemini_search::RmVector<uint32_t> flat_doc_terms_;
+  size_t flat_doc_terms_dead_ = 0;
   gemini_search::RmVector<uint32_t> free_ids_;
   gemini_search::RmUnorderedMap<std::string, uint32_t> str_to_id_;
   gemini_search::RmVector<std::string> term_id_to_str_;
@@ -113,24 +130,31 @@ class TextIndex {
   void EnsureSortedTerms() const;
   void EnsureReversedTerms() const;
   void CompactExtraPosPool();
+  void CompactDocTerms();
 
   const gemini_search::RmVector<Posting>* FindPostings(const std::string& term) const {
     auto it = term_str_to_id_.find(term);
     if (it == term_str_to_id_.end()) return nullptr;
     return &postings_[it->second];
   }
+  int PostingTf(const Posting& p) const {
+    if (!p.HasPositions()) return static_cast<int>(p.meta & Posting::kPayloadMask);
+    if (p.HasInlinePos()) return p.InlineTf();
+    uint32_t off = p.ExtraOffset();
+    return (off < extra_pos_pool_.size()) ? static_cast<int>(extra_pos_pool_[off]) : 1;
+  }
   void AppendPositions(const Posting& p, std::vector<int>& out) const {
     if (!p.HasPositions()) return;
-    if (!p.HasMultiPos()) {
-      out.push_back(static_cast<int>(p.pos_or_idx));
+    if (p.HasInlinePos()) {
+      out.push_back(static_cast<int>(p.InlinePos()));
       return;
     }
-    uint32_t off = p.pos_or_idx;
-    if (off < extra_pos_pool_.size()) {
-      uint32_t cnt = extra_pos_pool_[off];
+    uint32_t off = p.ExtraOffset();
+    if (off + 1 < extra_pos_pool_.size()) {
+      uint32_t cnt = extra_pos_pool_[off + 1];
       out.reserve(out.size() + cnt);
-      for (uint32_t i = 0; i < cnt && off + 1 + i < extra_pos_pool_.size(); i++) {
-        out.push_back(static_cast<int>(extra_pos_pool_[off + 1 + i]));
+      for (uint32_t i = 0; i < cnt && off + 2 + i < extra_pos_pool_.size(); i++) {
+        out.push_back(static_cast<int>(extra_pos_pool_[off + 2 + i]));
       }
     }
   }

@@ -72,6 +72,92 @@ static inline uint8_t MakeTag(JsonType t, uint8_t flags = 0) {
   return static_cast<uint8_t>(static_cast<uint8_t>(t) | flags);
 }
 
+// ---------------------------------------------------------------------------
+// Bounded module-local short-key intern pool for CompactObjData.
+// Fixed capacity (4096 keys, <=24B each, ~144KB static memory, never freed):
+// - Zero memory leak (hard-capped).
+// - Zero lock / refcount overhead on Destroy() (safe under Redis lazyfree).
+// - Un-interned / long keys transparently stay in standard ObjectData.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr uint16_t kNoInternKey = 0xFFFFu;
+constexpr uint32_t kMaxInternKeys = 4096u;
+constexpr uint32_t kInternTableCap = 8192u;  // power of 2, max load 0.5
+constexpr uint32_t kMaxInternKeyLen = 24u;
+
+struct InternPool {
+  struct Slot {
+    uint32_t hash;
+    uint8_t len;
+    char data[kMaxInternKeyLen];
+  };
+
+  Slot slots[kMaxInternKeys];
+  uint16_t table[kInternTableCap];
+  uint32_t count = 0;
+  bool initialized = false;
+
+  void EnsureInit() {
+    if (!initialized) {
+      std::memset(table, 0xFF, sizeof(table));
+      initialized = true;
+    }
+  }
+
+  uint16_t Find(const char* key, uint32_t len) {
+    if (!initialized || len == 0 || len > kMaxInternKeyLen) return kNoInternKey;
+    uint32_t h = HashBytes(key, len);
+    uint32_t mask = kInternTableCap - 1u;
+    uint32_t pos = h & mask;
+    while (table[pos] != kNoInternKey) {
+      uint16_t id = table[pos];
+      const Slot& s = slots[id];
+      if (s.hash == h && s.len == len && std::memcmp(s.data, key, len) == 0) {
+        return id;
+      }
+      pos = (pos + 1u) & mask;
+    }
+    return kNoInternKey;
+  }
+
+  uint16_t Intern(const char* key, uint32_t len) {
+    if (len == 0 || len > kMaxInternKeyLen) return kNoInternKey;
+    EnsureInit();
+    uint32_t h = HashBytes(key, len);
+    uint32_t mask = kInternTableCap - 1u;
+    uint32_t pos = h & mask;
+    while (table[pos] != kNoInternKey) {
+      uint16_t id = table[pos];
+      const Slot& s = slots[id];
+      if (s.hash == h && s.len == len && std::memcmp(s.data, key, len) == 0) {
+        return id;
+      }
+      pos = (pos + 1u) & mask;
+    }
+    if (count >= kMaxInternKeys) return kNoInternKey;
+    auto id = static_cast<uint16_t>(count++);
+    Slot& s = slots[id];
+    s.hash = h;
+    s.len = static_cast<uint8_t>(len);
+    std::memcpy(s.data, key, len);
+    table[pos] = id;
+    return id;
+  }
+
+  std::string_view Get(uint16_t id) const {
+    const Slot& s = slots[id];
+    return {s.data, s.len};
+  }
+};
+
+InternPool& KeyInternPool() {
+  static InternPool pool;
+  return pool;
+}
+
+}  // namespace
+
 JsonValue* JsonValue::CreateNull() {
   auto* v = AllocValue();
   if (!v) return nullptr;
@@ -212,37 +298,46 @@ void JsonValue::FreeLeaf(JsonValue* v) {
   RMFree(v);
 }
 
-void JsonValue::Destroy(JsonValue* v) {
+void JsonValue::DestroyOwnedPayload(JsonValue* v) {
   if (!v) return;
-
-  JsonType root_type = v->Type();
-  if (root_type != JsonType::kArray && root_type != JsonType::kObject) {
-    FreeLeaf(v);
+  JsonType t = v->Type();
+  if (t == JsonType::kString) {
+    if (!v->IsInlineString()) RMFree(v->gen_.payload.str);
     return;
   }
+  if (t != JsonType::kArray && t != JsonType::kObject) return;
 
-  std::vector<JsonValue*> stack;
-  stack.push_back(v);
+  std::vector<JsonValue> stack;
+  stack.push_back(*v);
 
   while (!stack.empty()) {
-    JsonValue* cur = stack.back();
+    JsonValue cur = stack.back();
     stack.pop_back();
-    if (!cur) continue;
 
-    switch (cur->Type()) {
+    switch (cur.Type()) {
       case JsonType::kString:
-        if (!cur->IsInlineString()) RMFree(cur->gen_.payload.str);
+        if (!cur.IsInlineString()) RMFree(cur.gen_.payload.str);
         break;
       case JsonType::kArray: {
-        ArrayHeader* arr = cur->gen_.payload.arr;
+        ArrayHeader* arr = cur.gen_.payload.arr;
         if (arr) {
-          if (!cur->IsTypedArray()) {
+          if (cur.IsInlineArray()) {
+            JsonValue* items = arr->InlineItems();
+            for (uint32_t i = 0; i < arr->len; i++) {
+              if (items[i].IsArray() || items[i].IsObject()) {
+                stack.push_back(items[i]);
+              } else if (items[i].IsString() && !items[i].IsInlineString()) {
+                RMFree(items[i].gen_.payload.str);
+              }
+            }
+          } else if (!cur.IsTypedArray()) {
             JsonValue** items = arr->Items();
             for (uint32_t i = 0; i < arr->len; i++) {
               JsonValue* child = items[i];
               if (child) {
                 if (child->IsArray() || child->IsObject()) {
-                  stack.push_back(child);
+                  stack.push_back(*child);
+                  RMFree(child);
                 } else {
                   FreeLeaf(child);
                 }
@@ -254,31 +349,57 @@ void JsonValue::Destroy(JsonValue* v) {
         break;
       }
       case JsonType::kObject: {
-        ObjectData* od = cur->gen_.payload.obj;
-        if (od) {
-          ObjEntry* entries = od->Entries();
-          for (uint32_t i = 0; i < od->entries_len; i++) {
-            if (!entries[i].IsLive()) continue;
-            FreeEntryKey(entries[i]);
-            JsonValue* child = entries[i].value;
-            if (child) {
-              if (child->IsArray() || child->IsObject()) {
-                stack.push_back(child);
-              } else {
-                FreeLeaf(child);
+        if (cur.IsCompactObject()) {
+          CompactObjData* cobj = cur.gen_.payload.cobj;
+          if (cobj) {
+            JsonValue* vals = cobj->Values();
+            for (uint32_t i = 0; i < cobj->len; i++) {
+              if (vals[i].IsArray() || vals[i].IsObject()) {
+                stack.push_back(vals[i]);
+              } else if (vals[i].IsString() && !vals[i].IsInlineString()) {
+                RMFree(vals[i].gen_.payload.str);
               }
             }
+            RMFree(cobj);
           }
-          RMFree(od->hash_idx);
-          RMFree(od);
+        } else {
+          ObjectData* od = cur.gen_.payload.obj;
+          if (od) {
+            ObjEntry* entries = od->Entries();
+            for (uint32_t i = 0; i < od->entries_len; i++) {
+              if (!entries[i].IsLive()) continue;
+              FreeEntryKey(entries[i]);
+              JsonValue* child = entries[i].value;
+              if (child) {
+                if (child->IsArray() || child->IsObject()) {
+                  stack.push_back(*child);
+                  RMFree(child);
+                } else {
+                  FreeLeaf(child);
+                }
+              }
+            }
+            RMFree(od->hash_idx);
+            RMFree(od);
+          }
         }
         break;
       }
       default:
         break;
     }
-    RMFree(cur);
   }
+}
+
+void JsonValue::Destroy(JsonValue* v) {
+  if (!v) return;
+  JsonType root_type = v->Type();
+  if (root_type != JsonType::kArray && root_type != JsonType::kObject) {
+    FreeLeaf(v);
+    return;
+  }
+  DestroyOwnedPayload(v);
+  RMFree(v);
 }
 
 static JsonValue* CloneDepth(const JsonValue* v, int depth) {
@@ -320,6 +441,7 @@ static JsonValue* CloneDepth(const JsonValue* v, int depth) {
           return nullptr;
         }
       }
+      a->ArrayShrinkToFit();
       return a;
     }
     case JsonType::kObject: {
@@ -330,15 +452,16 @@ static JsonValue* CloneDepth(const JsonValue* v, int depth) {
         JsonValue::Destroy(o);
         return nullptr;
       }
-      auto* entries = v->ObjectEntries();
       for (uint32_t i = 0; i < n; i++) {
-        auto* child = CloneDepth(entries[i].value, depth + 1);
-        if (!child || !o->ObjectSet(entries[i].KeyData(), entries[i].KeyLen(), child)) {
+        std::string_view key = v->ObjectKeyAt(i);
+        auto* child = CloneDepth(v->ObjectValueAt(i), depth + 1);
+        if (!child || !o->ObjectSet(key.data(), static_cast<uint32_t>(key.size()), child)) {
           JsonValue::Destroy(child);
           JsonValue::Destroy(o);
           return nullptr;
         }
       }
+      o->ObjectShrinkToFit();
       return o;
     }
   }
@@ -411,6 +534,10 @@ bool JsonValue::StringAppend(std::string_view suffix) {
 // --- Array operations ---
 
 bool JsonValue::ArrayReserve(uint32_t new_cap) {
+  if (IsInlineArray()) {
+    if (gen_.payload.arr && new_cap <= gen_.payload.arr->cap) return true;
+    if (!EnsureBoxedArray()) return false;
+  }
   ArrayHeader* arr = gen_.payload.arr;
   uint32_t cur_cap = arr ? arr->cap : 0;
   if (new_cap <= cur_cap) return true;
@@ -456,7 +583,7 @@ static inline bool IntFitsExactDouble(int64_t v) {
 }
 
 bool JsonValue::EnsureBoxedArray() const {
-  if (!IsTypedArray()) return true;
+  if (!IsTypedArray() && !IsInlineArray()) return true;
   auto* self = const_cast<JsonValue*>(this);
   ArrayHeader* arr = self->gen_.payload.arr;
   uint32_t n = arr ? arr->len : 0;
@@ -473,7 +600,19 @@ bool JsonValue::EnsureBoxedArray() const {
   boxed_arr->cap = cap;
   JsonValue** boxed = boxed_arr->Items();
 
-  if (IsIntArray()) {
+  if (IsInlineArray()) {
+    const JsonValue* src = arr->InlineItems();
+    for (uint32_t i = 0; i < n; i++) {
+      auto* node = AllocValue();
+      if (!node) {
+        for (uint32_t j = 0; j < i; j++) RMFree(boxed[j]);
+        RMFree(boxed_arr);
+        return false;
+      }
+      *node = src[i];
+      boxed[i] = node;
+    }
+  } else if (IsIntArray()) {
     const int64_t* src = arr->Ints();
     for (uint32_t i = 0; i < n; i++) {
       boxed[i] = CreateInteger(src[i]);
@@ -507,6 +646,51 @@ void JsonValue::ArrayShrinkToFit() {
   if (arr->len == 0) {
     RMFree(arr);
     gen_.payload.arr = nullptr;
+    gen_.tag = MakeTag(JsonType::kArray);
+    return;
+  }
+  if (IsTypedArray()) {
+    if (arr->cap <= arr->len) return;
+    auto* shrunk = static_cast<ArrayHeader*>(
+        RMRealloc(arr, sizeof(ArrayHeader) + static_cast<size_t>(arr->len) * sizeof(int64_t)));
+    if (shrunk) {
+      shrunk->cap = shrunk->len;
+      gen_.payload.arr = shrunk;
+    }
+    return;
+  }
+  if (IsInlineArray()) {
+    if (arr->cap <= arr->len) return;
+    auto* shrunk = static_cast<ArrayHeader*>(
+        RMRealloc(arr, sizeof(ArrayHeader) + static_cast<size_t>(arr->len) * sizeof(JsonValue)));
+    if (shrunk) {
+      shrunk->cap = shrunk->len;
+      gen_.payload.arr = shrunk;
+    }
+    return;
+  }
+  // Pack boxed pointer array into contiguous inline-value array (eliminates len * 8B pointers
+  // and len separate 16B heap allocations).
+  uint32_t n = arr->len;
+  auto* packed = static_cast<ArrayHeader*>(
+      RMAlloc(sizeof(ArrayHeader) + static_cast<size_t>(n) * sizeof(JsonValue)));
+  if (packed) {
+    packed->len = n;
+    packed->cap = n;
+    JsonValue** src = arr->Items();
+    JsonValue* dst = packed->InlineItems();
+    for (uint32_t i = 0; i < n; i++) {
+      if (src[i]) {
+        dst[i] = *src[i];
+        RMFree(src[i]);
+      } else {
+        dst[i].gen_.tag = MakeTag(JsonType::kNull);
+        dst[i].gen_.payload.uint_val = 0;
+      }
+    }
+    RMFree(arr);
+    gen_.payload.arr = packed;
+    gen_.tag = MakeTag(JsonType::kArray, kFlagInlineArray);
     return;
   }
   if (arr->cap <= arr->len) return;
@@ -516,6 +700,28 @@ void JsonValue::ArrayShrinkToFit() {
     shrunk->cap = shrunk->len;
     gen_.payload.arr = shrunk;
   }
+}
+
+bool JsonValue::ArrayReplace(uint32_t index, JsonValue* new_val) {
+  ArrayHeader* arr = gen_.payload.arr;
+  if (!arr || index >= arr->len) return false;
+  if (IsInlineArray()) {
+    JsonValue* dst = &arr->InlineItems()[index];
+    DestroyOwnedPayload(dst);
+    if (new_val) {
+      *dst = *new_val;
+      RMFree(new_val);
+    } else {
+      dst->gen_.tag = MakeTag(JsonType::kNull);
+      dst->gen_.payload.uint_val = 0;
+    }
+    return true;
+  }
+  if (IsTypedArray() && !EnsureBoxedArray()) return false;
+  arr = gen_.payload.arr;
+  Destroy(arr->Items()[index]);
+  arr->Items()[index] = new_val;
+  return true;
 }
 
 bool JsonValue::ArrayAppendInt(int64_t val) {
@@ -592,6 +798,7 @@ bool JsonValue::ArrayAppendDouble(double val) {
 }
 
 bool JsonValue::ArrayAppend(JsonValue* child) {
+  if (IsInlineArray() && !EnsureBoxedArray()) return false;
   if (child && (ArrayLen() == 0 || IsTypedArray())) {
     if (child->Type() == JsonType::kInteger && !child->IsUnsigned()) {
       int64_t v = child->GetInteger();
@@ -620,6 +827,7 @@ bool JsonValue::ArrayAppend(JsonValue* child) {
 bool JsonValue::ArrayInsert(uint32_t index, JsonValue* child) {
   uint32_t cur_len = ArrayLen();
   if (index > cur_len) return false;
+  if (IsInlineArray() && !EnsureBoxedArray()) return false;
   if (IsTypedArray()) {
     if (child && IsIntArray() && child->Type() == JsonType::kInteger && !child->IsUnsigned()) {
       if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
@@ -662,6 +870,7 @@ bool JsonValue::ArrayInsert(uint32_t index, JsonValue* child) {
 }
 
 JsonValue* JsonValue::ArrayPop(int32_t index) {
+  if (IsInlineArray() && !EnsureBoxedArray()) return nullptr;
   ArrayHeader* arr = gen_.payload.arr;
   if (!arr || arr->len == 0) return nullptr;
   int32_t resolved = index;
@@ -708,6 +917,7 @@ JsonValue* JsonValue::ArrayPop(int32_t index) {
 }
 
 void JsonValue::ArrayTrim(uint32_t start, uint32_t stop) {
+  if (IsInlineArray() && !EnsureBoxedArray()) return;
   ArrayHeader* arr = gen_.payload.arr;
   if (!arr) return;
   if (IsTypedArray()) {
@@ -896,7 +1106,75 @@ int32_t JsonValue::ObjHashProbe(const char* key, uint32_t key_len, uint32_t hash
   return -1;
 }
 
+bool JsonValue::EnsureStandardObject() const {
+  if (!IsCompactObject()) return true;
+  auto* self = const_cast<JsonValue*>(this);
+  CompactObjData* cobj = self->gen_.payload.cobj;
+  uint32_t n = cobj ? cobj->len : 0;
+  if (n == 0) {
+    RMFree(cobj);
+    self->gen_.payload.obj = nullptr;
+    self->gen_.tag = MakeTag(JsonType::kObject);
+    return true;
+  }
+
+  size_t bytes = sizeof(ObjectData) + static_cast<size_t>(n) * sizeof(ObjEntry);
+  auto* od = static_cast<ObjectData*>(RMAlloc(bytes));
+  if (!od) return false;
+  od->hash_idx = nullptr;
+  od->len = n;
+  od->entries_len = n;
+  od->cap = n;
+  od->hash_cap = 0;
+
+  ObjEntry* dst = od->Entries();
+  const uint16_t* kids = cobj->KeyIds();
+  const JsonValue* src_vals = cobj->Values();
+  auto& pool = KeyInternPool();
+  for (uint32_t i = 0; i < n; i++) {
+    std::string_view key = pool.Get(kids[i]);
+    auto* node = AllocValue();
+    if (!node || !InitEntryKey(dst[i], key.data(), static_cast<uint32_t>(key.size()))) {
+      RMFree(node);
+      for (uint32_t j = 0; j < i; j++) {
+        FreeEntryKey(dst[j]);
+        RMFree(dst[j].value);
+      }
+      RMFree(od);
+      return false;
+    }
+    *node = src_vals[i];
+    dst[i].SetKeyHash(HashBytes(key.data(), static_cast<uint32_t>(key.size())));
+    dst[i].value = node;
+  }
+
+  RMFree(cobj);
+  self->gen_.payload.obj = od;
+  self->gen_.tag = MakeTag(JsonType::kObject);
+  if (n > kObjHashThreshold) {
+    self->ObjHashRebuild(n * 4 / 3 + 1);
+  }
+  return true;
+}
+
+std::string_view JsonValue::ObjectKeyAt(uint32_t index) const {
+  if (IsCompactObject()) {
+    return KeyInternPool().Get(gen_.payload.cobj->KeyIds()[index]);
+  }
+  return ObjectEntries()[index].KeyView();
+}
+
+JsonValue* JsonValue::ObjectValueAt(uint32_t index) const {
+  if (IsCompactObject()) {
+    return &gen_.payload.cobj->Values()[index];
+  }
+  return ObjectEntries()[index].value;
+}
+
 JsonValue::ObjEntry* JsonValue::ObjectEntries() const {
+  if (IsCompactObject()) {
+    if (!EnsureStandardObject()) return nullptr;
+  }
   ObjectData* od = gen_.payload.obj;
   if (!od) return nullptr;
   if (od->len != od->entries_len) {
@@ -907,6 +1185,10 @@ JsonValue::ObjEntry* JsonValue::ObjectEntries() const {
 
 bool JsonValue::ObjectReserve(uint32_t new_cap) {
   if (new_cap == 0) return true;
+  if (IsCompactObject()) {
+    if (gen_.payload.cobj && new_cap <= gen_.payload.cobj->cap) return true;
+    if (!EnsureStandardObject()) return false;
+  }
   if (gen_.payload.obj && new_cap <= gen_.payload.obj->cap) return true;
   if (!ObjectRealloc(new_cap)) return false;
   ObjectData* od = gen_.payload.obj;
@@ -917,6 +1199,16 @@ bool JsonValue::ObjectReserve(uint32_t new_cap) {
 }
 
 void JsonValue::ObjectShrinkToFit() {
+  if (IsCompactObject()) {
+    CompactObjData* cobj = gen_.payload.cobj;
+    if (!cobj) return;
+    if (cobj->len == 0) {
+      RMFree(cobj);
+      gen_.payload.cobj = nullptr;
+      gen_.tag = MakeTag(JsonType::kObject);
+    }
+    return;
+  }
   ObjectData* od = gen_.payload.obj;
   if (!od) return;
   if (od->len != od->entries_len) {
@@ -927,6 +1219,49 @@ void JsonValue::ObjectShrinkToFit() {
     RMFree(od);
     gen_.payload.obj = nullptr;
     return;
+  }
+  // Pack small objects (<= kObjHashThreshold) with internable keys into a single
+  // CompactObjData block (2B key_id + 16B inline JsonValue per entry, zero child mallocs).
+  if (od->entries_len <= kObjHashThreshold) {
+    uint16_t kids[kObjHashThreshold];
+    const ObjEntry* entries = od->Entries();
+    auto& pool = KeyInternPool();
+    bool all_interned = true;
+    for (uint32_t i = 0; i < od->entries_len; i++) {
+      uint16_t id = pool.Intern(entries[i].KeyData(), entries[i].KeyLen());
+      if (id == kNoInternKey) {
+        all_interned = false;
+        break;
+      }
+      kids[i] = id;
+    }
+    if (all_interned) {
+      uint32_t n = od->entries_len;
+      auto* cobj = static_cast<CompactObjData*>(RMAlloc(CompactObjData::AllocBytes(n)));
+      if (cobj) {
+        cobj->len = static_cast<uint16_t>(n);
+        cobj->cap = static_cast<uint16_t>(n);
+        uint16_t* dst_kids = cobj->KeyIds();
+        JsonValue* dst_vals = cobj->Values();
+        ObjEntry* mut_entries = od->Entries();
+        for (uint32_t i = 0; i < n; i++) {
+          dst_kids[i] = kids[i];
+          if (mut_entries[i].value) {
+            dst_vals[i] = *mut_entries[i].value;
+            RMFree(mut_entries[i].value);
+          } else {
+            dst_vals[i].gen_.tag = MakeTag(JsonType::kNull);
+            dst_vals[i].gen_.payload.uint_val = 0;
+          }
+          FreeEntryKey(mut_entries[i]);
+        }
+        ObjHashClear();
+        RMFree(od);
+        gen_.payload.cobj = cobj;
+        gen_.tag = MakeTag(JsonType::kObject, kFlagCompactObj);
+        return;
+      }
+    }
   }
   if (od->cap > od->entries_len) {
     ObjectRealloc(od->entries_len);
@@ -942,6 +1277,17 @@ bool JsonValue::ObjectGrow(uint32_t min_cap) {
 }
 
 JsonValue* JsonValue::ObjectGet(std::string_view key) const {
+  if (IsCompactObject()) {
+    CompactObjData* cobj = gen_.payload.cobj;
+    if (!cobj || cobj->len == 0) return nullptr;
+    uint16_t kid = KeyInternPool().Find(key.data(), static_cast<uint32_t>(key.size()));
+    if (kid == kNoInternKey) return nullptr;
+    const uint16_t* kids = cobj->KeyIds();
+    for (uint32_t i = 0; i < cobj->len; i++) {
+      if (kids[i] == kid) return &cobj->Values()[i];
+    }
+    return nullptr;
+  }
   ObjectData* od = gen_.payload.obj;
   if (!od || od->len == 0) return nullptr;
 
@@ -964,6 +1310,30 @@ JsonValue* JsonValue::ObjectGet(std::string_view key) const {
 }
 
 bool JsonValue::ObjectSet(const char* key, uint32_t key_len, JsonValue* child) {
+  if (IsCompactObject()) {
+    CompactObjData* cobj = gen_.payload.cobj;
+    if (cobj && cobj->len > 0) {
+      uint16_t kid = KeyInternPool().Find(key, key_len);
+      if (kid != kNoInternKey) {
+        const uint16_t* kids = cobj->KeyIds();
+        for (uint32_t i = 0; i < cobj->len; i++) {
+          if (kids[i] == kid) {
+            JsonValue* dst = &cobj->Values()[i];
+            DestroyOwnedPayload(dst);
+            if (child) {
+              *dst = *child;
+              RMFree(child);
+            } else {
+              dst->gen_.tag = MakeTag(JsonType::kNull);
+              dst->gen_.payload.uint_val = 0;
+            }
+            return true;
+          }
+        }
+      }
+    }
+    if (!EnsureStandardObject()) return false;
+  }
   ObjectData* od = gen_.payload.obj;
 
   uint32_t hash = 0;
@@ -1027,6 +1397,19 @@ bool JsonValue::ObjectSet(const char* key, uint32_t key_len, JsonValue* child) {
 }
 
 bool JsonValue::ObjectDelete(std::string_view key) {
+  if (IsCompactObject()) {
+    CompactObjData* cobj = gen_.payload.cobj;
+    if (!cobj || cobj->len == 0) return false;
+    uint16_t kid = KeyInternPool().Find(key.data(), static_cast<uint32_t>(key.size()));
+    if (kid == kNoInternKey) return false;
+    const uint16_t* kids = cobj->KeyIds();
+    bool exists = false;
+    for (uint32_t i = 0; i < cobj->len; i++) {
+      if (kids[i] == kid) { exists = true; break; }
+    }
+    if (!exists) return false;
+    if (!EnsureStandardObject()) return false;
+  }
   ObjectData* od = gen_.payload.obj;
   if (!od || od->len == 0) return false;
 
@@ -1088,18 +1471,37 @@ void JsonValue::Clear() {
     case JsonType::kArray: {
       ArrayHeader* arr = gen_.payload.arr;
       if (arr) {
-        if (!IsTypedArray()) {
+        if (IsInlineArray()) {
+          JsonValue* items = arr->InlineItems();
+          for (uint32_t i = 0; i < arr->len; i++) DestroyOwnedPayload(&items[i]);
+          RMFree(arr);
+          gen_.payload.arr = nullptr;
+          gen_.tag = MakeTag(JsonType::kArray);
+        } else if (!IsTypedArray()) {
           JsonValue** items = arr->Items();
           for (uint32_t i = 0; i < arr->len; i++) Destroy(items[i]);
+          arr->len = 0;
+          ArrayShrinkIfNeeded();
         } else {
           gen_.tag = MakeTag(JsonType::kArray);
+          arr->len = 0;
+          ArrayShrinkIfNeeded();
         }
-        arr->len = 0;
-        ArrayShrinkIfNeeded();
       }
       break;
     }
     case JsonType::kObject: {
+      if (IsCompactObject()) {
+        CompactObjData* cobj = gen_.payload.cobj;
+        if (cobj) {
+          JsonValue* vals = cobj->Values();
+          for (uint32_t i = 0; i < cobj->len; i++) DestroyOwnedPayload(&vals[i]);
+          RMFree(cobj);
+          gen_.payload.cobj = nullptr;
+        }
+        gen_.tag = MakeTag(JsonType::kObject);
+        break;
+      }
       ObjectData* od = gen_.payload.obj;
       if (od) {
         ObjEntry* entries = od->Entries();
@@ -1132,13 +1534,18 @@ void JsonValue::Clear() {
 
 size_t JsonValue::MemoryUsage() const {
   size_t total = 0;
-  std::vector<const JsonValue*> stack;
-  stack.push_back(this);
+  struct Frame {
+    const JsonValue* node;
+    bool count_self;
+  };
+  std::vector<Frame> stack;
+  stack.push_back({this, true});
   while (!stack.empty()) {
-    const JsonValue* cur = stack.back();
+    Frame fr = stack.back();
     stack.pop_back();
+    const JsonValue* cur = fr.node;
     if (!cur) continue;
-    total += sizeof(JsonValue);
+    if (fr.count_self) total += sizeof(JsonValue);
     switch (cur->Type()) {
       case JsonType::kString:
         if (!cur->IsInlineString()) {
@@ -1149,31 +1556,48 @@ size_t JsonValue::MemoryUsage() const {
         const ArrayHeader* arr = cur->gen_.payload.arr;
         if (arr) {
           total += sizeof(ArrayHeader);
-          if (cur->IsTypedArray()) {
+          if (cur->IsInlineArray()) {
+            total += static_cast<size_t>(arr->cap) * sizeof(JsonValue);
+            const JsonValue* items = arr->InlineItems();
+            for (uint32_t i = 0; i < arr->len; i++) {
+              stack.push_back({&items[i], false});
+            }
+          } else if (cur->IsTypedArray()) {
             total += static_cast<size_t>(arr->cap) * sizeof(int64_t);
           } else {
             total += static_cast<size_t>(arr->cap) * sizeof(JsonValue*);
             const JsonValue* const* items = arr->Items();
             for (uint32_t i = 0; i < arr->len; i++) {
-              stack.push_back(items[i]);
+              stack.push_back({items[i], true});
             }
           }
         }
         break;
       }
       case JsonType::kObject: {
-        const ObjectData* od = cur->gen_.payload.obj;
-        if (od) {
-          total += sizeof(ObjectData);
-          total += static_cast<size_t>(od->cap) * sizeof(ObjEntry);
-          total += static_cast<size_t>(od->hash_cap) * sizeof(int32_t);
-          const ObjEntry* entries = od->Entries();
-          for (uint32_t i = 0; i < od->entries_len; i++) {
-            if (!entries[i].IsLive()) continue;
-            if (!entries[i].IsInlineKey()) {
-              total += static_cast<size_t>(entries[i].KeyLen()) + 1;
+        if (cur->IsCompactObject()) {
+          const CompactObjData* cobj = cur->gen_.payload.cobj;
+          if (cobj) {
+            total += CompactObjData::AllocBytes(cobj->cap);
+            const JsonValue* vals = cobj->Values();
+            for (uint32_t i = 0; i < cobj->len; i++) {
+              stack.push_back({&vals[i], false});
             }
-            stack.push_back(entries[i].value);
+          }
+        } else {
+          const ObjectData* od = cur->gen_.payload.obj;
+          if (od) {
+            total += sizeof(ObjectData);
+            total += static_cast<size_t>(od->cap) * sizeof(ObjEntry);
+            total += static_cast<size_t>(od->hash_cap) * sizeof(int32_t);
+            const ObjEntry* entries = od->Entries();
+            for (uint32_t i = 0; i < od->entries_len; i++) {
+              if (!entries[i].IsLive()) continue;
+              if (!entries[i].IsInlineKey()) {
+                total += static_cast<size_t>(entries[i].KeyLen()) + 1;
+              }
+              stack.push_back({entries[i].value, true});
+            }
           }
         }
         break;
@@ -1320,10 +1744,9 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
     }
     case JsonType::kObject: {
       if (a->ObjectLen() != b->ObjectLen()) return false;
-      auto* entries = a->ObjectEntries();
       for (uint32_t i = 0; i < a->ObjectLen(); i++) {
-        auto* other_val = b->ObjectGet(entries[i].KeyView());
-        if (!other_val || !DeepEqualDepth(entries[i].value, other_val, depth + 1)) return false;
+        auto* other_val = b->ObjectGet(a->ObjectKeyAt(i));
+        if (!other_val || !DeepEqualDepth(a->ObjectValueAt(i), other_val, depth + 1)) return false;
       }
       return true;
     }
@@ -1363,28 +1786,46 @@ JsonValue* JsonValue::DefragTree(JsonValue* root, DefragAllocFn defrag_fn, void*
       case JsonType::kArray: {
         Reloc(cur->gen_.payload.arr);
         ArrayHeader* arr = cur->gen_.payload.arr;
-        if (arr && !cur->IsTypedArray()) {
-          JsonValue** items = arr->Items();
-          for (uint32_t i = 0; i < arr->len; i++) {
-            Reloc(items[i]);
-            if (items[i]) stack.push_back(items[i]);
+        if (arr) {
+          if (cur->IsInlineArray()) {
+            JsonValue* items = arr->InlineItems();
+            for (uint32_t i = 0; i < arr->len; i++) {
+              stack.push_back(&items[i]);
+            }
+          } else if (!cur->IsTypedArray()) {
+            JsonValue** items = arr->Items();
+            for (uint32_t i = 0; i < arr->len; i++) {
+              Reloc(items[i]);
+              if (items[i]) stack.push_back(items[i]);
+            }
           }
         }
         break;
       }
       case JsonType::kObject: {
-        Reloc(cur->gen_.payload.obj);
-        ObjectData* od = cur->gen_.payload.obj;
-        if (od) {
-          Reloc(od->hash_idx);
-          ObjEntry* entries = od->Entries();
-          for (uint32_t i = 0; i < od->entries_len; i++) {
-            if (!entries[i].IsLive()) continue;
-            if (!entries[i].IsInlineKey()) {
-              Reloc(entries[i].heap.ptr);
+        if (cur->IsCompactObject()) {
+          Reloc(cur->gen_.payload.cobj);
+          CompactObjData* cobj = cur->gen_.payload.cobj;
+          if (cobj) {
+            JsonValue* vals = cobj->Values();
+            for (uint32_t i = 0; i < cobj->len; i++) {
+              stack.push_back(&vals[i]);
             }
-            Reloc(entries[i].value);
-            if (entries[i].value) stack.push_back(entries[i].value);
+          }
+        } else {
+          Reloc(cur->gen_.payload.obj);
+          ObjectData* od = cur->gen_.payload.obj;
+          if (od) {
+            Reloc(od->hash_idx);
+            ObjEntry* entries = od->Entries();
+            for (uint32_t i = 0; i < od->entries_len; i++) {
+              if (!entries[i].IsLive()) continue;
+              if (!entries[i].IsInlineKey()) {
+                Reloc(entries[i].heap.ptr);
+              }
+              Reloc(entries[i].value);
+              if (entries[i].value) stack.push_back(entries[i].value);
+            }
           }
         }
         break;

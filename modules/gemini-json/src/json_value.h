@@ -71,6 +71,27 @@ public:
     const ObjEntry* Entries() const { return reinterpret_cast<const ObjEntry*>(this + 1); }
   };
 
+  struct CompactObjData {
+    uint16_t len;
+    uint16_t cap;
+
+    static constexpr size_t ValuesOffset(uint32_t c) {
+      return (sizeof(CompactObjData) + static_cast<size_t>(c) * sizeof(uint16_t) + 7u) & ~size_t{7u};
+    }
+    static constexpr size_t AllocBytes(uint32_t c) {
+      return ValuesOffset(c) + static_cast<size_t>(c) * sizeof(JsonValue);
+    }
+    uint16_t* KeyIds() { return reinterpret_cast<uint16_t*>(this + 1); }
+    const uint16_t* KeyIds() const { return reinterpret_cast<const uint16_t*>(this + 1); }
+    JsonValue* Values() {
+      return reinterpret_cast<JsonValue*>(reinterpret_cast<char*>(this) + ValuesOffset(cap));
+    }
+    const JsonValue* Values() const {
+      return reinterpret_cast<const JsonValue*>(
+          reinterpret_cast<const char*>(this) + ValuesOffset(cap));
+    }
+  };
+
   static constexpr uint32_t kInlineStrMaxLen = 13;  // 13 bytes + '\0' inside 16B node
 
   static JsonValue* CreateNull();
@@ -127,6 +148,12 @@ public:
     return Type() == JsonType::kArray &&
            (gen_.tag & (kFlagIntArray | kFlagDoubleArray)) != 0;
   }
+  bool IsInlineArray() const {
+    return Type() == JsonType::kArray && (gen_.tag & kFlagInlineArray) != 0;
+  }
+  bool IsCompactObject() const {
+    return Type() == JsonType::kObject && (gen_.tag & kFlagCompactObj) != 0;
+  }
   const int64_t* IntArrayData() const {
     return gen_.payload.arr ? gen_.payload.arr->Ints() : nullptr;
   }
@@ -144,13 +171,15 @@ public:
   uint32_t ArrayLen() const { return gen_.payload.arr ? gen_.payload.arr->len : 0; }
   uint32_t ArrayCap() const { return gen_.payload.arr ? gen_.payload.arr->cap : 0; }
   JsonValue* ArrayGet(uint32_t index) const {
+    if (IsInlineArray()) return &gen_.payload.arr->InlineItems()[index];
     if (IsTypedArray()) EnsureBoxedArray();
     return gen_.payload.arr->Items()[index];
   }
   JsonValue** ArrayData() const {
-    if (IsTypedArray()) EnsureBoxedArray();
+    if (IsTypedArray() || IsInlineArray()) EnsureBoxedArray();
     return gen_.payload.arr ? gen_.payload.arr->Items() : nullptr;
   }
+  bool ArrayReplace(uint32_t index, JsonValue* new_val);
   bool ArrayReserve(uint32_t new_cap);
   void ArrayShrinkToFit();
   bool ArrayAppend(JsonValue* child);
@@ -161,8 +190,14 @@ public:
   void ArrayTrim(uint32_t start, uint32_t stop);
 
   // Object operations
-  uint32_t ObjectLen() const { return gen_.payload.obj ? gen_.payload.obj->len : 0; }
-  uint32_t ObjectCap() const { return gen_.payload.obj ? gen_.payload.obj->cap : 0; }
+  uint32_t ObjectLen() const {
+    if (IsCompactObject()) return gen_.payload.cobj ? gen_.payload.cobj->len : 0;
+    return gen_.payload.obj ? gen_.payload.obj->len : 0;
+  }
+  uint32_t ObjectCap() const {
+    if (IsCompactObject()) return gen_.payload.cobj ? gen_.payload.cobj->cap : 0;
+    return gen_.payload.obj ? gen_.payload.obj->cap : 0;
+  }
   bool ObjectReserve(uint32_t new_cap);
   void ObjectShrinkToFit();
   JsonValue* ObjectGet(std::string_view key) const;
@@ -170,6 +205,10 @@ public:
   bool ObjectDelete(std::string_view key);
   ObjEntry* ObjectEntries() const;
   uint32_t ObjectEntryCount() const { return ObjectLen(); }
+  // Compact-aware iteration (never unpacks kFlagCompactObj).
+  std::string_view ObjectKeyAt(uint32_t index) const;
+  JsonValue* ObjectValueAt(uint32_t index) const;
+  bool EnsureStandardObject() const;
 
   void Clear();
 
@@ -186,6 +225,7 @@ private:
   JsonValue() = default;
 
   static void FreeLeaf(JsonValue* v);
+  static void DestroyOwnedPayload(JsonValue* v);
 
   bool ArrayGrow();
   void ArrayShrinkIfNeeded();
@@ -201,6 +241,8 @@ private:
 
   static constexpr uint8_t kTypeMask = 0x0F;
   static constexpr uint8_t kFlagInlineStr = 0x10;
+  static constexpr uint8_t kFlagInlineArray = 0x10;  // Only valid when Type() == kArray
+  static constexpr uint8_t kFlagCompactObj = 0x10;   // Only valid when Type() == kObject
   static constexpr uint8_t kFlagIntArray = 0x20;
   static constexpr uint8_t kFlagDoubleArray = 0x40;
   static constexpr uint8_t kFlagUnsigned = 0x80;
@@ -218,6 +260,8 @@ private:
     uint32_t cap;
     JsonValue** Items() { return reinterpret_cast<JsonValue**>(this + 1); }
     const JsonValue* const* Items() const { return reinterpret_cast<const JsonValue* const*>(this + 1); }
+    JsonValue* InlineItems() { return reinterpret_cast<JsonValue*>(this + 1); }
+    const JsonValue* InlineItems() const { return reinterpret_cast<const JsonValue*>(this + 1); }
     int64_t* Ints() { return reinterpret_cast<int64_t*>(this + 1); }
     const int64_t* Ints() const { return reinterpret_cast<const int64_t*>(this + 1); }
     double* Doubles() { return reinterpret_cast<double*>(this + 1); }
@@ -232,6 +276,7 @@ private:
     HeapStrData* str;
     ArrayHeader* arr;
     ObjectData* obj;
+    CompactObjData* cobj;
   };
 
   struct GeneralNode {

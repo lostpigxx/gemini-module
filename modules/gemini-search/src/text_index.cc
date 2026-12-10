@@ -210,13 +210,13 @@ void TextIndex::Add(const std::string& doc_id, const std::string& text,
     id_to_str_[did] = doc_id;
     doc_lengths_[did] = static_cast<int>(tokens.size());
     alive_[did] = 1;
-    doc_terms_[did].clear();
+    doc_term_spans_[did] = {0, 0};
   } else {
     did = static_cast<uint32_t>(id_to_str_.size());
     id_to_str_.push_back(doc_id);
     doc_lengths_.push_back(static_cast<int>(tokens.size()));
     alive_.push_back(1);
-    doc_terms_.emplace_back();
+    doc_term_spans_.push_back({0, 0});
   }
   str_to_id_[doc_id] = did;
   live_docs_++;
@@ -244,8 +244,12 @@ void TextIndex::Add(const std::string& doc_id, const std::string& text,
     }
   }
 
-  auto& fwd = doc_terms_[did];
-  fwd.reserve(tf_map.size());
+  if (flat_doc_terms_.size() + tf_map.size() > std::numeric_limits<uint32_t>::max()) {
+    CompactDocTerms();
+  }
+  uint32_t span_off = static_cast<uint32_t>(flat_doc_terms_.size());
+  uint32_t span_len = 0;
+  flat_doc_terms_.reserve(flat_doc_terms_.size() + tf_map.size());
   for (auto& [term, info] : tf_map) {
     uint32_t tid = 0;
     auto tit = term_str_to_id_.find(term);
@@ -265,7 +269,8 @@ void TextIndex::Add(const std::string& doc_id, const std::string& text,
       postings_.emplace_back();
       term_stats_.emplace_back();
     }
-    fwd.push_back(tid);
+    flat_doc_terms_.push_back(tid);
+    span_len++;
     auto& vec = postings_[tid];
     if (vec.empty()) {
       sorted_terms_dirty_.store(true, std::memory_order_relaxed);
@@ -274,28 +279,36 @@ void TextIndex::Add(const std::string& doc_id, const std::string& text,
     Posting p;
     p.doc_id = did;
     uint32_t tf_clamped =
-        static_cast<uint32_t>(std::min(info.tf, static_cast<int>(Posting::kTfMask)));
+        static_cast<uint32_t>(std::min(info.tf, static_cast<int>(Posting::kPayloadMask)));
     if (info.pos_count == 0) {
-      p.tf_flags = tf_clamped;
-      p.pos_or_idx = 0;
-    } else if (info.pos_count == 1) {
-      p.tf_flags = tf_clamped | Posting::kFlagHasPos;
-      p.pos_or_idx = info.first_pos;
+      p.meta = tf_clamped;
+    } else if (info.pos_count == 1 &&
+               tf_clamped <= Posting::kInlineTfMask &&
+               info.first_pos <= Posting::kInlinePosMax) {
+      p.meta = Posting::kFlagHasPos | Posting::kFlagInlinePos |
+               (info.first_pos << Posting::kInlineTfBits) | tf_clamped;
     } else {
-      uint32_t cnt = static_cast<uint32_t>(info.extra_pos.size());
-      if (extra_pos_pool_.size() + 1U + cnt > std::numeric_limits<uint32_t>::max()) {
+      uint32_t cnt = (info.pos_count == 1) ? 1u : static_cast<uint32_t>(info.extra_pos.size());
+      if (extra_pos_pool_.size() + 2U + cnt > Posting::kPayloadMask) {
         CompactExtraPosPool();
       }
-      if (extra_pos_pool_.size() + 1U + cnt <= std::numeric_limits<uint32_t>::max()) {
+      if (extra_pos_pool_.size() + 2U + cnt <= Posting::kPayloadMask) {
         uint32_t off = static_cast<uint32_t>(extra_pos_pool_.size());
+        extra_pos_pool_.push_back(tf_clamped);
         extra_pos_pool_.push_back(cnt);
-        extra_pos_pool_.insert(extra_pos_pool_.end(), info.extra_pos.begin(), info.extra_pos.end());
-        p.tf_flags = tf_clamped | Posting::kFlagHasPos | Posting::kFlagMultiPos;
-        p.pos_or_idx = off;
+        if (info.pos_count == 1) {
+          extra_pos_pool_.push_back(info.first_pos);
+        } else {
+          extra_pos_pool_.insert(extra_pos_pool_.end(),
+                                 info.extra_pos.begin(), info.extra_pos.end());
+        }
+        p.meta = Posting::kFlagHasPos | off;
       } else {
-        // Pool saturated at 32-bit offset limit: degrade gracefully to first position only.
-        p.tf_flags = tf_clamped | Posting::kFlagHasPos;
-        p.pos_or_idx = info.first_pos;
+        // Pool saturated at 30-bit offset limit: degrade gracefully to clamped inline pos.
+        uint32_t tf_i = std::min(tf_clamped, Posting::kInlineTfMask);
+        uint32_t pos_i = std::min(info.first_pos, Posting::kInlinePosMax);
+        p.meta = Posting::kFlagHasPos | Posting::kFlagInlinePos |
+                 (pos_i << Posting::kInlineTfBits) | tf_i;
       }
     }
     if (vec.empty() || vec.back().doc_id < did) {
@@ -332,6 +345,7 @@ void TextIndex::Add(const std::string& doc_id, const std::string& text,
       if (!p2.empty() && p2 != p1) phonetic_map_[p2].insert(term);
     }
   }
+  doc_term_spans_[did] = {span_off, span_len};
 }
 
 void TextIndex::Remove(const std::string& doc_id) {
@@ -344,7 +358,9 @@ void TextIndex::Remove(const std::string& doc_id) {
   live_docs_--;
   UpdateAvgDocLen();
 
-  for (uint32_t tid : doc_terms_[did]) {
+  DocTermSpan span = doc_term_spans_[did];
+  for (uint32_t si = 0; si < span.len; si++) {
+    uint32_t tid = flat_doc_terms_[span.off + si];
     if (tid >= postings_.size()) continue;
     auto& vec = postings_[tid];
     if (vec.empty()) continue;
@@ -352,11 +368,11 @@ void TextIndex::Remove(const std::string& doc_id) {
         vec.begin(), vec.end(), did,
         [](const Posting& a, uint32_t id) { return a.doc_id < id; });
     if (pos != vec.end() && pos->doc_id == did) {
-      int removed_tf = pos->Tf();
-      if (pos->HasMultiPos()) {
-        uint32_t off = pos->pos_or_idx;
-        if (off < extra_pos_pool_.size()) {
-          extra_pos_dead_ += 1U + static_cast<size_t>(extra_pos_pool_[off]);
+      int removed_tf = PostingTf(*pos);
+      if (pos->UsesExtraPool()) {
+        uint32_t off = pos->ExtraOffset();
+        if (off + 1 < extra_pos_pool_.size()) {
+          extra_pos_dead_ += 2U + static_cast<size_t>(extra_pos_pool_[off + 1]);
         }
       }
       vec.erase(pos);
@@ -409,15 +425,42 @@ void TextIndex::Remove(const std::string& doc_id) {
     }
   }
 
-  doc_terms_[did].clear();
+  flat_doc_terms_dead_ += span.len;
+  doc_term_spans_[did] = {0, 0};
   id_to_str_[did].clear();
   doc_lengths_[did] = 0;
   alive_[did] = 0;
   free_ids_.push_back(did);
 
-  if (extra_pos_dead_ > 4096 && extra_pos_dead_ * 2 > extra_pos_pool_.size()) {
+  if (extra_pos_dead_ > 1024 && extra_pos_dead_ * 2 > extra_pos_pool_.size()) {
     CompactExtraPosPool();
   }
+  if (flat_doc_terms_dead_ > 1024 && flat_doc_terms_dead_ * 2 > flat_doc_terms_.size()) {
+    CompactDocTerms();
+  }
+}
+
+void TextIndex::CompactDocTerms() {
+  if (flat_doc_terms_dead_ == 0) return;
+  gemini_search::RmVector<uint32_t> new_pool;
+  if (flat_doc_terms_.size() > flat_doc_terms_dead_) {
+    new_pool.reserve(flat_doc_terms_.size() - flat_doc_terms_dead_);
+  }
+  for (uint32_t did = 0; did < doc_term_spans_.size(); did++) {
+    if (!alive_[did] || doc_term_spans_[did].len == 0) {
+      doc_term_spans_[did] = {0, 0};
+      continue;
+    }
+    uint32_t old_off = doc_term_spans_[did].off;
+    uint32_t len = doc_term_spans_[did].len;
+    uint32_t new_off = static_cast<uint32_t>(new_pool.size());
+    new_pool.insert(new_pool.end(),
+                    flat_doc_terms_.begin() + old_off,
+                    flat_doc_terms_.begin() + old_off + len);
+    doc_term_spans_[did] = {new_off, len};
+  }
+  flat_doc_terms_.swap(new_pool);
+  flat_doc_terms_dead_ = 0;
 }
 
 void TextIndex::CompactExtraPosPool() {
@@ -428,17 +471,19 @@ void TextIndex::CompactExtraPosPool() {
   }
   for (auto& vec : postings_) {
     for (auto& p : vec) {
-      if (!p.HasMultiPos()) continue;
-      uint32_t old_off = p.pos_or_idx;
-      if (old_off < extra_pos_pool_.size()) {
-        uint32_t cnt = extra_pos_pool_[old_off];
-        if (old_off + 1U + cnt <= extra_pos_pool_.size()) {
+      if (!p.UsesExtraPool()) continue;
+      uint32_t old_off = p.ExtraOffset();
+      if (old_off + 1 < extra_pos_pool_.size()) {
+        uint32_t tf_val = extra_pos_pool_[old_off];
+        uint32_t cnt = extra_pos_pool_[old_off + 1];
+        if (old_off + 2U + cnt <= extra_pos_pool_.size()) {
           uint32_t new_off = static_cast<uint32_t>(new_pool.size());
+          new_pool.push_back(tf_val);
           new_pool.push_back(cnt);
           new_pool.insert(new_pool.end(),
-                          extra_pos_pool_.begin() + old_off + 1,
-                          extra_pos_pool_.begin() + old_off + 1 + cnt);
-          p.pos_or_idx = new_off;
+                          extra_pos_pool_.begin() + old_off + 2,
+                          extra_pos_pool_.begin() + old_off + 2 + cnt);
+          p.meta = Posting::kFlagHasPos | new_off;
         }
       }
     }
@@ -477,7 +522,7 @@ std::vector<TextSearchResult> TextIndex::Search(
     double idf = std::log((N - df + 0.5) / (df + 0.5) + 1.0);
 
     for (auto& p : posts) {
-      double tf = static_cast<double>(p.Tf());
+      double tf = static_cast<double>(PostingTf(p));
       double dl = static_cast<double>(doc_lengths_[p.doc_id]);
       double tf_norm = (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl));
       scores[p.doc_id] += idf * tf_norm;
@@ -546,7 +591,7 @@ std::vector<TextSearchResult> TextIndex::SearchTopK(
       mtf = 0;
       mdl = doc_lengths_[posts[0].doc_id];
       for (const auto& p : posts) {
-        int ptf = p.Tf();
+        int ptf = PostingTf(p);
         if (ptf > mtf) mtf = ptf;
         int dl = doc_lengths_[p.doc_id];
         if (dl < mdl) mdl = dl;
@@ -637,7 +682,7 @@ std::vector<TextSearchResult> TextIndex::SearchTopK(
       for (size_t i = 0; i < cursors.size(); i++) {
         auto& c = cursors[i];
         if (c.CurDoc() == pivot_doc) {
-          double tf = static_cast<double>((*c.posts)[c.idx].Tf());
+          double tf = static_cast<double>(PostingTf((*c.posts)[c.idx]));
           double tf_norm = (tf * (k1 + 1.0)) / (tf + dl_factor);
           for (int w = 0; w < c.weight; w++) score += c.idf * tf_norm;
           c.idx++;
@@ -975,7 +1020,7 @@ void TextIndex::ScoreCandidatesForTerm(const std::vector<std::string>& cands,
           plist->begin(), plist->end(), did,
           [](const Posting& p, uint32_t target) { return p.doc_id < target; });
       if (it != plist->end() && it->doc_id == did) {
-        double tf = static_cast<double>(it->Tf());
+        double tf = static_cast<double>(PostingTf(*it));
         doc_s += tl.idf * ((tf * (k1 + 1.0)) / (tf + dl_factor));
         hit = true;
       }
@@ -1500,8 +1545,8 @@ size_t TextIndex::MemoryUsage() const {
   bytes += doc_lengths_.capacity() * sizeof(int);
   bytes += alive_.capacity() * sizeof(uint8_t);
   bytes += free_ids_.capacity() * sizeof(uint32_t);
-  bytes += doc_terms_.capacity() * sizeof(gemini_search::RmVector<uint32_t>);
-  for (const auto& v : doc_terms_) bytes += v.capacity() * sizeof(uint32_t);
+  bytes += doc_term_spans_.capacity() * sizeof(DocTermSpan);
+  bytes += flat_doc_terms_.capacity() * sizeof(uint32_t);
   bytes += str_to_id_.bucket_count() * sizeof(void*) +
            str_to_id_.size() * (sizeof(std::pair<const std::string, uint32_t>) + sizeof(void*));
   bytes += term_id_to_str_.capacity() * sizeof(std::string);
@@ -1522,7 +1567,9 @@ void TextIndex::Clear() {
   id_to_str_.clear();
   doc_lengths_.clear();
   alive_.clear();
-  doc_terms_.clear();
+  doc_term_spans_.clear();
+  flat_doc_terms_.clear();
+  flat_doc_terms_dead_ = 0;
   free_ids_.clear();
   str_to_id_.clear();
   term_id_to_str_.clear();

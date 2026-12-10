@@ -266,7 +266,8 @@ std::vector<std::pair<float, uint32_t>> HnswIndex::SearchLayer(
 
 gemini_search::RmVector<uint32_t> HnswIndex::SelectNeighbors(
     const float* query, const uint64_t* query_bq,
-    const gemini_search::RmVector<uint32_t>& candidates, size_t max_neighbors) const {
+    const gemini_search::RmVector<uint32_t>& candidates,
+    size_t max_neighbors) const {
   std::vector<std::pair<float, uint32_t>> scored;
   scored.reserve(candidates.size());
   for (uint32_t id : candidates) {
@@ -379,7 +380,8 @@ void HnswIndex::Add(const std::string& doc_id, const float* data) {
 
   std::vector<float> tmp_nb_vec;
   for (int lc = std::min(level, max_level_); lc >= 0; lc--) {
-    auto candidates = SearchLayer(data, data_inv_norm, data_bq, cur_entry, ef_construction_, lc);
+    auto candidates = SearchLayer(data, data_inv_norm, data_bq, cur_entry,
+                                  ef_construction_, lc);
     size_t max_conn = (lc == 0) ? m_max0_ : m_;
 
     // candidates are already sorted ascending by distance from SearchLayer
@@ -621,23 +623,34 @@ std::vector<KnnResult> HnswIndex::KnnQueryEf(const float* query, size_t k,
 
   const bool do_rerank =
       (quantization_ == VectorQuantization::kBq && rerank_ != VectorRerankType::kNone);
-  size_t cand_k = k;
+  const size_t req_ef = (ef_runtime > 0) ? ef_runtime : ef_runtime_;
+  size_t ef = std::max(req_ef, k);
+  size_t rerank_k = k;
   if (do_rerank) {
     size_t os = (oversample > 0) ? oversample : bq_oversample_;
-    cand_k = std::min(live_count_, std::max(k, k * os));
+    size_t cand_k = std::min(live_count_, std::max(k, k * os));
+    if (ef_runtime > 0) {
+      // Scale both coarse BQ search and rerank pool smoothly with EF_RUNTIME so
+      // EF_RUNTIME sweeps trade QPS vs Recall monotonically without clamping to cand_k.
+      size_t scale = std::max<size_t>(2, (os + 3) / 4);
+      ef = std::min(live_count_, std::max(k, req_ef * scale));
+      rerank_k = std::min(live_count_, std::max(k, ef));
+    } else {
+      ef = std::min(live_count_, std::max(req_ef, cand_k));
+      rerank_k = std::min(cand_k, ef);
+    }
   }
 
-  size_t ef = std::max(ef_runtime > 0 ? ef_runtime : ef_runtime_, cand_k);
   auto candidates = SearchLayer(query, q_inv_norm, qbq.ptr, cur, ef, 0);
 
   if (do_rerank) {
     std::vector<KnnResult> reranked;
-    reranked.reserve(std::min(cand_k, candidates.size()));
+    reranked.reserve(std::min(rerank_k, candidates.size()));
     for (const auto& [dist, nid] : candidates) {
       (void)dist;
       if (alive_[nid]) {
         reranked.push_back({doc_ids_[nid], RerankDistanceTo(query, nid)});
-        if (reranked.size() >= cand_k) break;
+        if (reranked.size() >= rerank_k) break;
       }
     }
     size_t n = std::min(k, reranked.size());

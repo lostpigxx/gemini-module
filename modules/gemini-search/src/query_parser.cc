@@ -1124,7 +1124,9 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
         }
 
         // Verify no referenced TEXT field has phonetic enabled (which needs phonetic expansion).
-        if (ok_for_fast && !simple_texts.empty() && !filter_nodes.empty()) {
+        // Applies both to text+filter conjunctions and multi-term pure-text AND conjunctions.
+        if (ok_for_fast && !simple_texts.empty() &&
+            (!filter_nodes.empty() || simple_texts.size() >= 2)) {
           std::unordered_set<std::string> infield_set(qopts.infields.begin(), qopts.infields.end());
           for (const QueryNode* tn : simple_texts) {
             if (!tn->field_name.empty()) {
@@ -1204,8 +1206,27 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
             }
 
             const bool is_dismax = (qopts.scorer == ScorerType::kDismax);
-            std::vector<double> total_scores(cands.size(),
-                                             static_cast<double>(filter_nodes.size()));
+            std::vector<double> total_scores;
+            size_t text_start_idx = 0;
+
+            if (have_cands) {
+              total_scores.assign(cands.size(), static_cast<double>(filter_nodes.size()));
+            } else {
+              // Pure multi-term text AND: seed candidates from the first term, then filter/score
+              // remaining terms in-place via ScoreCandidatesForTerm (avoids N-1 hash-map merges).
+              auto first_hits = EvaluateQueryScored(
+                  *simple_texts[0], spec, doc_store, tag_indices, numeric_indices,
+                  text_indices, geo_indices, error_msg, qopts, geoshape_indices,
+                  params, vector_indices, synonyms);
+              if (!error_msg.empty() || first_hits.empty()) return {};
+              cands.reserve(first_hits.size());
+              total_scores.reserve(first_hits.size());
+              for (auto& h : first_hits) {
+                cands.push_back(std::move(h.doc_id));
+                total_scores.push_back(h.score);
+              }
+              text_start_idx = 1;
+            }
             std::vector<double> term_scores;
             std::vector<uint8_t> matched;
 
@@ -1215,7 +1236,8 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
               return (git != qopts.global_bm25_stats->end()) ? &git->second : nullptr;
             };
 
-            for (const QueryNode* tn : simple_texts) {
+            for (size_t ti = text_start_idx; ti < simple_texts.size(); ti++) {
+              const QueryNode* tn = simple_texts[ti];
               const std::string& term = tn->text_terms[0];
               matched.assign(cands.size(), 0);
               term_scores.assign(cands.size(), 0.0);

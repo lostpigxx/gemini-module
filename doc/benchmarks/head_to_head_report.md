@@ -1,6 +1,6 @@
 # Head-to-Head Benchmark Report (`gemini-module v1.5.0`)
 
-> Generated: `2026-12-09 17:37:56 CST`  
+> Generated: `2026-12-10 16:52:46 CST`  
 > Environment: `Apple M5 Pro` · Container kernel `Linux 7.2.12-orbstack-00394-gbecdd6130068 aarch64` · `jemalloc-5.3.0` · Linux `127.0.0.1` loopback (`--network container`)  
 > Raw data: [head_to_head_results.json](head_to_head_results.json) · Reproducible script: [ci/head_to_head_bench.py](../../ci/head_to_head_bench.py)
 
@@ -27,7 +27,7 @@ Dataset: Scalable Bloom Filter (`cap=100,000`, `err=0.01`, 50,000 items loaded).
 
 | Engine | `BF.ADD` QPS (P99) | `BF.EXISTS` Hit QPS (P99) | `BF.EXISTS` Miss QPS (P99) | `used_memory` Δ |
 |---|---:|---:|---:|---:|
-| **gemini-bloom v1.5.0** | 76,077.5 (0.019 ms) | 75,944.9 (0.017 ms) | 75,392.9 (0.019 ms) | 0.190 MB |
+| **gemini-bloom v1.5.0** | 71,917.9 (0.022 ms) | 71,738.1 (0.022 ms) | 70,571.9 (0.022 ms) | 0.190 MB |
 | Valkey Bloom 1.0.1 | 73,078.0 (0.022 ms) | 73,986.2 (0.020 ms) | 72,827.6 (0.021 ms) | 0.178 MB |
 | RedisBloom 2.6.25 | 74,931.9 (0.021 ms) | 75,449.3 (0.021 ms) | 75,005.5 (0.021 ms) | 0.188 MB |
 | Redis Stack | 69,992.4 (0.028 ms) | 69,442.2 (0.025 ms) | 69,018.8 (0.027 ms) | 0.182 MB |
@@ -42,7 +42,7 @@ Dataset: 10,000 nested documents + 100k-int Typed Numeric Array.
 
 | Engine | `JSON.SET` QPS (P99) | `JSON.GET $.path` QPS (P99) | JSONPath Filter QPS (P99) | 10k Docs Mem Δ | 100k Int Array Mem Δ |
 |---|---:|---:|---:|---:|---:|
-| **gemini-json v1.5.0** | 64,264.6 (0.022 ms) | 72,939.1 (0.017 ms) | 72,577.6 (0.017 ms) | 9.77 MB | **0.76 MB** |
+| **gemini-json v1.5.0** | 60,525.1 (0.025 ms) | 68,233.4 (0.022 ms) | 67,697.3 (0.023 ms) | 5.34 MB | **0.76 MB** |
 | Valkey JSON 1.0.2 | 64,300.8 (0.023 ms) | 68,283.5 (0.021 ms) | 65,924.0 (0.022 ms) | 5.60 MB | **1.75 MB** |
 | Redis Stack | 57,364.2 (0.031 ms) | 61,933.9 (0.031 ms) | 58,789.3 (0.029 ms) | 10.90 MB | **1.38 MB** |
 
@@ -56,9 +56,9 @@ Dataset: 10,000 nested documents + 100k-int Typed Numeric Array.
 
 | Engine / Variant | Index Speed | `used_memory` Δ | `ef=32` QPS / Recall@10 / P99 | `ef=64` QPS / Recall@10 / P99 | `ef=128` QPS / Recall@10 / P99 | Filtered KNN (`ef=64`) QPS (P99) |
 |---|---:|---:|---:|---:|---:|---:|
-| **gemini-search (FP32)** | 8,413 docs/s | 17.27 MB | 10,082 / 0.5652 / 0.12ms | 8,473 / 0.7580 / 0.16ms | 6,429 / 0.9128 / 0.18ms | 8,357 (0.14ms) |
-| **gemini-search (SQ8)** | 6,926 docs/s | 14.22 MB | 13,564 / 0.5712 / 0.12ms | 9,826 / 0.7564 / 0.15ms | 6,900 / 0.9060 / 0.19ms | 10,793 (0.13ms) |
-| **gemini-search (BQ+FP16)** | 11,222 docs/s | 15.29 MB | 7,346 / 0.4992 / 0.18ms | 7,528 / 0.4992 / 0.17ms | 7,642 / 0.4992 / 0.17ms | 7,394 (0.18ms) |
+| **gemini-search (FP32)** | 8,184 docs/s | 17.27 MB | 10,142 / 0.5652 / 0.13ms | 8,319 / 0.7580 / 0.15ms | 6,087 / 0.9128 / 0.21ms | 8,022 (0.15ms) |
+| **gemini-search (SQ8)** | 6,637 docs/s | 14.22 MB | 13,344 / 0.5712 / 0.10ms | 9,809 / 0.7564 / 0.14ms | 6,613 / 0.9060 / 0.19ms | 10,444 (0.13ms) |
+| **gemini-search (BQ+FP16)** | 11,154 docs/s | 15.29 MB | 9,740 / 0.4456 / 0.14ms | 6,077 / 0.6100 / 0.21ms | 4,189 / 0.7656 / 0.29ms | 10,436 (0.13ms) |
 | Valkey Search 1.0.3 (FP32) | 3,352 docs/s | 20.80 MB | 7,135 / 0.4744 / 0.18ms | 5,206 / 0.6844 / 0.27ms | 3,325 / 0.8592 / 0.41ms | 1,036 (1.36ms) |
 | Redis Stack (FP32) | 8,817 docs/s | 15.25 MB | 12,435 / 0.4744 / 0.11ms | 9,974 / 0.6844 / 0.15ms | 7,318 / 0.8592 / 0.18ms | 6,094 (0.21ms) |
 
@@ -68,7 +68,7 @@ Dataset: 10,000 nested documents + 100k-int Typed Numeric Array.
 
 | Engine | Index Throughput | `used_memory` Δ | BM25 Single QPS (P99) | BM25 + TAG QPS (P99) | `FT.AGGREGATE` QPS (P99) | `FT.HYBRID` RRF QPS (P99) |
 |---|---:|---:|---:|---:|---:|---:|
-| **gemini-search v1.5.0** | 7,280 docs/s | 40.84 MB | 9,775.7 (0.20 ms) | 5,367.4 (0.23 ms) | 4,515.2 (0.30 ms) | 397.5 (2.77 ms) |
+| **gemini-search v1.5.0** | 6,630 docs/s | 39.66 MB | 9,251.9 (0.22 ms) | 4,824.4 (0.25 ms) | 3,848.8 (0.38 ms) | 592.8 (1.99 ms) |
 | Redis Stack | 7,526 docs/s | 28.74 MB | 8,037.0 (0.18 ms) | 5,111.2 (0.28 ms) | 1,265.0 (1.42 ms) | — |
 
 ### 3.3 3-Node Cluster Scaling (6 Concurrent Workers)
@@ -77,11 +77,11 @@ Dataset: 10,000 nested documents + 100k-int Typed Numeric Array.
 
 | Engine | Workload | 1-Node QPS (P99) | 3-Node Cluster QPS (P99) | Scaling |
 |---|---|---:|---:|---:|
-| **gemini-search v1.5.0** | HNSW KNN (`ef=64`) | 16,312.0 (1.08 ms) | 10,947.9 (1.36 ms) | **0.67×** |
-| **gemini-search v1.5.0** | Filtered KNN (`ef=64`) | 16,317.9 (1.06 ms) | 11,094.6 (1.43 ms) | **0.68×** |
-| **gemini-search v1.5.0** | BM25 Full-Text | 6,942.6 (1.86 ms) | 7,379.6 (1.63 ms) | **1.06×** |
-| **gemini-search v1.5.0** | `FT.HYBRID` RRF | 4,223.0 (2.95 ms) | 2,899.0 (3.51 ms) | **0.69×** |
-| **gemini-search v1.5.0** | `FT.AGGREGATE` Map-Reduce | 5,271.1 (2.34 ms) | 3,984.1 (3.07 ms) | **0.76×** |
+| **gemini-search v1.5.0** | HNSW KNN (`ef=64`) | 16,697.7 (1.04 ms) | 10,978.6 (1.37 ms) | **0.66×** |
+| **gemini-search v1.5.0** | Filtered KNN (`ef=64`) | 16,670.4 (1.02 ms) | 11,168.2 (1.41 ms) | **0.67×** |
+| **gemini-search v1.5.0** | BM25 Full-Text | 6,840.2 (1.94 ms) | 7,445.2 (1.64 ms) | **1.09×** |
+| **gemini-search v1.5.0** | `FT.HYBRID` RRF | 5,129.6 (2.54 ms) | 2,756.9 (3.73 ms) | **0.54×** |
+| **gemini-search v1.5.0** | `FT.AGGREGATE` Map-Reduce | 4,961.4 (2.56 ms) | 3,889.8 (3.16 ms) | **0.78×** |
 | Valkey Search 1.0.3 | HNSW KNN (`ef=64`) | 15,444.5 (1.06 ms) | 4,620.5 (1.37 ms) | 0.30× |
 | Valkey Search 1.0.3 | Filtered KNN (`ef=64`) | 4,385.2 (2.90 ms) | 2,258.3 (1.93 ms) | 0.51× |
 
@@ -95,11 +95,11 @@ Dataset: 10,000 nested documents + 100k-int Typed Numeric Array.
 
 | Operation | **`gemini-bitmap` (`RB.*`)** QPS (P99) | **Redis Native** QPS (P99) | Speedup |
 |---|---:|---:|---:|
-| Point Write (`RB.ADD` vs `SETBIT`) | **73,734.4** (0.017 ms) | 72,841.8 (0.019 ms) | **1.01×** |
-| Point Read (`RB.GET` vs `GETBIT`) | **74,499.7** (0.017 ms) | 75,766.0 (0.017 ms) | **0.98×** |
-| Cardinality (`RB.CARD` vs `BITCOUNT`) | **76,154.1** (0.016 ms) | 38,609.8 (0.033 ms) | **1.97×** |
-| Intersection Count (`RB.OPCARD AND` vs `BITOP AND` + `BITCOUNT`) | **58,980.3** (0.025 ms) | 26,523.1 (0.047 ms) | **2.22×** |
-| Materialized AND (`RB.OP AND` vs `BITOP AND`) | **46,694.1** (0.028 ms) | 46,845.0 (0.028 ms) | **1.00×** |
+| Point Write (`RB.ADD` vs `SETBIT`) | **71,434.5** (0.021 ms) | 70,844.5 (0.021 ms) | **1.01×** |
+| Point Read (`RB.GET` vs `GETBIT`) | **72,201.8** (0.021 ms) | 73,272.4 (0.021 ms) | **0.99×** |
+| Cardinality (`RB.CARD` vs `BITCOUNT`) | **73,819.6** (0.020 ms) | 37,620.7 (0.038 ms) | **1.96×** |
+| Intersection Count (`RB.OPCARD AND` vs `BITOP AND` + `BITCOUNT`) | **56,271.2** (0.028 ms) | 25,684.8 (0.051 ms) | **2.19×** |
+| Materialized AND (`RB.OP AND` vs `BITOP AND`) | **43,769.7** (0.030 ms) | 45,583.9 (0.032 ms) | **0.96×** |
 
 ### Memory Footprint (`MEMORY USAGE`)
 

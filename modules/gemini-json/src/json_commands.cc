@@ -98,24 +98,27 @@ static void ReplyWithJsonValue(RedisModuleCtx* ctx, const JsonValue* val,
   RedisModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
 }
 
-// Replace value at a path match location.
-static bool SetAtMatch(PathMatch& m, JsonValue* new_val) {
-  if (!m.parent) return false;
+// Replace value at a path match location and return the stored live JsonValue*.
+// Note: CompactObj/InlineArray may move `new_val`'s payload inline and free `new_val`,
+// so callers must use the returned pointer rather than `new_val` after this call.
+static JsonValue* SetAtMatch(PathMatch& m, JsonValue* new_val) {
+  if (!m.parent) return nullptr;
 
   if (m.parent->IsObject() && m.has_object_key) {
-    m.parent->ObjectSet(m.object_key.c_str(),
-                        static_cast<uint32_t>(m.object_key.size()), new_val);
-    return true;
+    if (!m.parent->ObjectSet(m.object_key.c_str(),
+                             static_cast<uint32_t>(m.object_key.size()), new_val)) {
+      return nullptr;
+    }
+    return m.parent->ObjectGet(m.object_key);
   }
   if (m.parent->IsArray() && m.array_index >= 0) {
     auto idx = static_cast<uint32_t>(m.array_index);
     if (idx < m.parent->ArrayLen()) {
-      JsonValue::Destroy(m.parent->ArrayData()[idx]);
-      m.parent->ArrayData()[idx] = new_val;
-      return true;
+      if (!m.parent->ArrayReplace(idx, new_val)) return nullptr;
+      return m.parent->ArrayGet(idx);
     }
   }
-  return false;
+  return nullptr;
 }
 
 // Delete value at a path match location.
@@ -162,9 +165,8 @@ static void PruneAndSortMatchesForMutation(std::vector<PathMatch>& matches) {
           if (v->ArrayGet(i)) stack.push_back(v->ArrayGet(i));
         }
       } else {
-        auto* entries = v->ObjectEntries();
         for (uint32_t i = 0; i < v->ObjectLen(); i++) {
-          if (entries[i].value) stack.push_back(entries[i].value);
+          if (v->ObjectValueAt(i)) stack.push_back(v->ObjectValueAt(i));
         }
       }
 
@@ -177,9 +179,8 @@ static void PruneAndSortMatchesForMutation(std::vector<PathMatch>& matches) {
             if (cur->ArrayGet(i)) stack.push_back(cur->ArrayGet(i));
           }
         } else if (cur->IsObject()) {
-          auto* entries = cur->ObjectEntries();
           for (uint32_t i = 0; i < cur->ObjectLen(); i++) {
-            if (entries[i].value) stack.push_back(entries[i].value);
+            if (cur->ObjectValueAt(i)) stack.push_back(cur->ObjectValueAt(i));
           }
         }
       }
@@ -220,9 +221,8 @@ static size_t CalcDepth(const JsonValue* v, int depth = 0) {
     return 1 + max_child;
   }
   if (v->IsObject()) {
-    auto* entries = v->ObjectEntries();
     for (uint32_t i = 0; i < v->ObjectLen(); i++) {
-      max_child = std::max(max_child, CalcDepth(entries[i].value, depth + 1));
+      max_child = std::max(max_child, CalcDepth(v->ObjectValueAt(i), depth + 1));
     }
     return 1 + max_child;
   }
@@ -1201,10 +1201,10 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     auto* new_val = IncrementValue(matches[0].value, overflow);
     if (overflow || !new_val)
       return RedisModule_ReplyWithError(ctx, "ERR result is not a finite number");
+    auto result = JsonSerialize(new_val);
     if (matches[0].parent) SetAtMatch(matches[0], new_val);
     else RedisModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
 
-    auto result = JsonSerialize(new_val);
     NotifyJsonEvent(ctx, "json.numincrby", argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
     return RedisModule_ReplyWithStringBuffer(ctx, result.data(), result.size());
@@ -1293,9 +1293,9 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     auto* new_val = MultiplyValue(matches[0].value, overflow);
     if (overflow || !new_val)
       return RedisModule_ReplyWithError(ctx, "ERR result is not a finite number");
+    auto reply = JsonSerialize(new_val);
     if (matches[0].parent) SetAtMatch(matches[0], new_val);
     else RedisModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
-    auto reply = JsonSerialize(new_val);
     NotifyJsonEvent(ctx, "json.nummultby", argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
     return RedisModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
@@ -1354,9 +1354,9 @@ static int CmdObjKeys(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       return RedisModule_ReplyWithNull(ctx);
     auto* obj = matches[0].value;
     RedisModule_ReplyWithArray(ctx, obj->ObjectLen());
-    auto* entries = obj->ObjectEntries();
     for (uint32_t i = 0; i < obj->ObjectLen(); i++) {
-      RedisModule_ReplyWithStringBuffer(ctx, entries[i].KeyData(), entries[i].KeyLen());
+      std::string_view key = obj->ObjectKeyAt(i);
+      RedisModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
     }
     return REDISMODULE_OK;
   }
@@ -1366,9 +1366,9 @@ static int CmdObjKeys(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (!m.value->IsObject()) { RedisModule_ReplyWithNull(ctx); continue; }
     auto* obj = m.value;
     RedisModule_ReplyWithArray(ctx, obj->ObjectLen());
-    auto* entries = obj->ObjectEntries();
     for (uint32_t i = 0; i < obj->ObjectLen(); i++) {
-      RedisModule_ReplyWithStringBuffer(ctx, entries[i].KeyData(), entries[i].KeyLen());
+      std::string_view key = obj->ObjectKeyAt(i);
+      RedisModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
     }
   }
   return REDISMODULE_OK;
@@ -1643,8 +1643,7 @@ static void MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*
   if (!patch->IsObject()) {
     auto* cloned = patch->Clone();
     if (match.parent) {
-      SetAtMatch(match, cloned);
-      match.value = cloned;
+      match.value = SetAtMatch(match, cloned);
     } else {
       RedisModule_ModuleTypeSetValue(key, JsonModuleType, cloned);
       match.value = cloned;
@@ -1655,19 +1654,19 @@ static void MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*
   if (!target->IsObject()) {
     auto* new_obj = JsonValue::CreateObject();
     if (match.parent) {
-      SetAtMatch(match, new_obj);
+      new_obj = SetAtMatch(match, new_obj);
       match.value = new_obj;
     } else {
       RedisModule_ModuleTypeSetValue(key, JsonModuleType, new_obj);
       match.value = new_obj;
     }
     target = new_obj;
+    if (!target) return;
   }
 
-  auto* patch_entries = patch->ObjectEntries();
   for (uint32_t i = 0; i < patch->ObjectLen(); i++) {
-    auto pk = patch_entries[i].KeyView();
-    auto* pv = patch_entries[i].value;
+    auto pk = patch->ObjectKeyAt(i);
+    auto* pv = patch->ObjectValueAt(i);
 
     if (pv->IsNull()) {
       target->ObjectDelete(pk);
@@ -1681,7 +1680,7 @@ static void MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*
         child_match.has_object_key = true;
         MergePatch(existing, pv, target, child_match, key);
       } else {
-        target->ObjectSet(patch_entries[i].KeyData(), patch_entries[i].KeyLen(), pv->Clone());
+        target->ObjectSet(pk.data(), static_cast<uint32_t>(pk.size()), pv->Clone());
       }
     }
   }
@@ -1776,9 +1775,8 @@ static size_t CalcFields(const JsonValue* v, int depth = 0) {
   }
   if (v->IsObject()) {
     size_t total = v->ObjectLen();
-    auto* entries = v->ObjectEntries();
     for (uint32_t i = 0; i < v->ObjectLen(); i++) {
-      total += CalcFields(entries[i].value, depth + 1);
+      total += CalcFields(v->ObjectValueAt(i), depth + 1);
     }
     return total;
   }
@@ -1893,12 +1891,12 @@ static void ReplyResp(RedisModuleCtx* ctx, const JsonValue* v, int depth = 0) {
       break;
     }
     case JsonType::kObject: {
-      auto* entries = v->ObjectEntries();
       RedisModule_ReplyWithArray(ctx, v->ObjectLen() * 2 + 1);
       RedisModule_ReplyWithSimpleString(ctx, "{");
       for (uint32_t i = 0; i < v->ObjectLen(); i++) {
-        RedisModule_ReplyWithStringBuffer(ctx, entries[i].KeyData(), entries[i].KeyLen());
-        ReplyResp(ctx, entries[i].value, depth + 1);
+        std::string_view key = v->ObjectKeyAt(i);
+        RedisModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
+        ReplyResp(ctx, v->ObjectValueAt(i), depth + 1);
       }
       break;
     }

@@ -31,9 +31,8 @@ size_t CountNodesBounded(const JsonValue* v, size_t limit, int depth = 0) {
       count += CountNodesBounded(v->ArrayGet(i), limit - count, depth + 1);
     }
   } else if (v->IsObject()) {
-    auto* entries = v->ObjectEntries();
     for (uint32_t i = 0; i < v->ObjectLen() && count < limit; i++) {
-      count += CountNodesBounded(entries[i].value, limit - count, depth + 1);
+      count += CountNodesBounded(v->ObjectValueAt(i), limit - count, depth + 1);
     }
   }
   return count;
@@ -97,16 +96,16 @@ void DigestNode(RedisModuleDigest* digest, const JsonValue* v, int depth = 0) {
     case JsonType::kObject: {
       uint32_t n = v->ObjectLen();
       RedisModule_DigestAddLongLong(digest, static_cast<long long>(n));
-      auto* entries = v->ObjectEntries();
       std::vector<uint32_t> order(n);
       for (uint32_t i = 0; i < n; i++) order[i] = i;
       std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-        return entries[a].KeyView() < entries[b].KeyView();
+        return v->ObjectKeyAt(a) < v->ObjectKeyAt(b);
       });
       for (uint32_t idx : order) {
-        RedisModule_DigestAddLongLong(digest, static_cast<long long>(entries[idx].KeyLen()));
-        RedisModule_DigestAddStringBuffer(digest, entries[idx].KeyData(), entries[idx].KeyLen());
-        DigestNode(digest, entries[idx].value, depth + 1);
+        std::string_view key = v->ObjectKeyAt(idx);
+        RedisModule_DigestAddLongLong(digest, static_cast<long long>(key.size()));
+        RedisModule_DigestAddStringBuffer(digest, key.data(), key.size());
+        DigestNode(digest, v->ObjectValueAt(idx), depth + 1);
       }
       break;
     }
@@ -194,10 +193,10 @@ static void BinarySave(RedisModuleIO* rdb, const JsonValue* v, int depth = 0) {
     case JsonType::kObject: {
       RedisModule_SaveUnsigned(rdb, kTagObject);
       RedisModule_SaveUnsigned(rdb, v->ObjectLen());
-      auto* entries = v->ObjectEntries();
       for (uint32_t i = 0; i < v->ObjectLen(); i++) {
-        RedisModule_SaveStringBuffer(rdb, entries[i].KeyData(), entries[i].KeyLen());
-        BinarySave(rdb, entries[i].value, depth + 1);
+        std::string_view key = v->ObjectKeyAt(i);
+        RedisModule_SaveStringBuffer(rdb, key.data(), key.size());
+        BinarySave(rdb, v->ObjectValueAt(i), depth + 1);
       }
       break;
     }
@@ -319,6 +318,7 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
           return nullptr;
         }
       }
+      arr->ArrayShrinkToFit();
       return arr;
     }
     case kTagObject: {
@@ -352,6 +352,7 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
           return nullptr;
         }
       }
+      obj->ObjectShrinkToFit();
       return obj;
     }
     default:

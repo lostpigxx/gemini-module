@@ -2,54 +2,205 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
+#include <numeric>
+#include <string_view>
 #include <unordered_map>
 
 std::vector<HybridHit> FuseHybridResults(
     const std::vector<ScoredResult>& text_hits,
     const std::vector<KnnResult>& vec_hits,
-    const HybridConfig& cfg) {
-  // Sort text hits descending by score (tie-break by doc_id asc)
-  std::vector<ScoredResult> sorted_text = text_hits;
-  std::sort(sorted_text.begin(), sorted_text.end(),
-            [](const ScoredResult& a, const ScoredResult& b) {
-              if (a.score != b.score) return a.score > b.score;
-              return a.doc_id < b.doc_id;
-            });
+    const HybridConfig& cfg,
+    size_t top_k,
+    size_t* total_out) {
+  const size_t n_text = text_hits.size();
+  const size_t n_vec = vec_hits.size();
 
-  // Sort vector hits ascending by distance (tie-break by doc_id asc)
-  std::vector<KnnResult> sorted_vec = vec_hits;
-  std::sort(sorted_vec.begin(), sorted_vec.end(),
-            [](const KnnResult& a, const KnnResult& b) {
-              if (a.score != b.score) return a.score < b.score;
-              return a.doc_id < b.doc_id;
-            });
+  auto text_better = [&](uint32_t a, uint32_t b) {
+    if (text_hits[a].score != text_hits[b].score) {
+      return text_hits[a].score > text_hits[b].score;
+    }
+    return text_hits[a].doc_id < text_hits[b].doc_id;
+  };
+  auto vec_better = [&](uint32_t a, uint32_t b) {
+    if (vec_hits[a].score != vec_hits[b].score) {
+      return vec_hits[a].score < vec_hits[b].score;
+    }
+    return vec_hits[a].doc_id < vec_hits[b].doc_id;
+  };
+  auto hit_better = [](const HybridHit& a, const HybridHit& b) {
+    if (a.score != b.score) return a.score > b.score;
+    return a.doc_id < b.doc_id;
+  };
 
-  std::unordered_map<std::string, HybridHit> merged;
-  merged.reserve(sorted_text.size() + sorted_vec.size());
+  // Sort vector hits by index (avoids copying std::string doc_ids).
+  std::vector<uint32_t> vec_ord(n_vec);
+  std::iota(vec_ord.begin(), vec_ord.end(), 0u);
+  std::sort(vec_ord.begin(), vec_ord.end(), vec_better);
 
-  for (size_t i = 0; i < sorted_text.size(); i++) {
-    auto& h = merged[sorted_text[i].doc_id];
-    h.doc_id = sorted_text[i].doc_id;
-    h.text_score = sorted_text[i].score;
-    h.text_rank = static_cast<int>(i + 1);
+  // Fast exact Top-K path for RRF when text_hits >> top_k + n_vec.
+  // Any text-only doc ranked beyond (top_k + n_vec) cannot enter Top-K because
+  // at least top_k higher-ranked text-only docs strictly dominate its RRF score.
+  const size_t keep = (top_k > 0) ? (top_k + n_vec) : 0;
+  if (cfg.method == FusionMethod::kRrf && top_k > 0 && n_text > keep) {
+    const double k = (std::isfinite(cfg.rrf_k) && cfg.rrf_k > 0.0) ? cfg.rrf_k : 60.0;
+    const double tw = (std::isfinite(cfg.text_weight) && cfg.text_weight >= 0.0)
+                          ? cfg.text_weight
+                          : 1.0;
+    const double vw = (std::isfinite(cfg.vector_weight) && cfg.vector_weight >= 0.0)
+                          ? cfg.vector_weight
+                          : 1.0;
+
+    // Build tiny string_view map over vec_hits only (typically K <= 100).
+    std::unordered_map<std::string_view, uint32_t> vec_pos;
+    vec_pos.reserve(n_vec * 2 + 1);
+    std::vector<HybridHit> out;
+    out.reserve(n_vec + keep);
+    for (size_t i = 0; i < n_vec; i++) {
+      const auto& vh = vec_hits[vec_ord[i]];
+      auto [it, inserted] = vec_pos.emplace(vh.doc_id, static_cast<uint32_t>(out.size()));
+      if (inserted) {
+        HybridHit h;
+        h.doc_id = vh.doc_id;
+        h.vector_distance = static_cast<double>(vh.score);
+        h.vector_rank = static_cast<int>(i + 1);
+        out.push_back(std::move(h));
+      } else {
+        auto& h = out[it->second];
+        h.vector_distance = static_cast<double>(vh.score);
+        h.vector_rank = static_cast<int>(i + 1);
+      }
+    }
+
+    // Select top `keep` text indices in O(n_text) via nth_element, then sort only `keep`.
+    std::vector<uint32_t> text_ord(n_text);
+    std::iota(text_ord.begin(), text_ord.end(), 0u);
+    std::nth_element(text_ord.begin(),
+                     text_ord.begin() + static_cast<ptrdiff_t>(keep),
+                     text_ord.end(), text_better);
+    std::sort(text_ord.begin(),
+              text_ord.begin() + static_cast<ptrdiff_t>(keep),
+              text_better);
+
+    size_t overlap = 0;
+    for (size_t i = 0; i < keep; i++) {
+      const auto& th = text_hits[text_ord[i]];
+      auto it = vec_pos.find(th.doc_id);
+      if (it != vec_pos.end()) {
+        auto& h = out[it->second];
+        if (h.text_rank == 0) overlap++;
+        h.text_score = th.score;
+        h.text_rank = static_cast<int>(i + 1);
+      } else {
+        HybridHit h;
+        h.doc_id = th.doc_id;
+        h.text_score = th.score;
+        h.text_rank = static_cast<int>(i + 1);
+        out.push_back(std::move(h));
+      }
+    }
+
+    // Check if any vec_hit appears in the tail [keep, n_text) of text_hits.
+    std::vector<std::pair<uint32_t, uint32_t>> tail_vec_matches;  // (out_idx, text_idx)
+    if (!vec_pos.empty()) {
+      for (size_t i = keep; i < n_text; i++) {
+        uint32_t tidx = text_ord[i];
+        auto it = vec_pos.find(text_hits[tidx].doc_id);
+        if (it != vec_pos.end()) {
+          auto& h = out[it->second];
+          if (h.text_rank == 0) overlap++;
+          h.text_score = text_hits[tidx].score;
+          tail_vec_matches.emplace_back(it->second, tidx);
+        }
+      }
+      // Compute exact 1-based text_rank for each tail vec_hit in O(|tail_vec_matches| * tail).
+      for (const auto& [out_idx, tidx] : tail_vec_matches) {
+        size_t ahead = keep;
+        for (size_t i = keep; i < n_text; i++) {
+          uint32_t other = text_ord[i];
+          if (other != tidx && text_better(other, tidx)) {
+            ahead++;
+          }
+        }
+        out[out_idx].text_rank = static_cast<int>(ahead + 1);
+      }
+    }
+
+    if (total_out) {
+      *total_out = n_text + vec_pos.size() - overlap;
+    }
+
+    for (auto& h : out) {
+      double s = 0.0;
+      if (h.text_rank > 0) s += tw / (k + static_cast<double>(h.text_rank));
+      if (h.vector_rank > 0) s += vw / (k + static_cast<double>(h.vector_rank));
+      h.score = s;
+    }
+
+    const size_t ret_n = std::min(top_k, out.size());
+    if (ret_n < out.size()) {
+      std::partial_sort(out.begin(), out.begin() + static_cast<ptrdiff_t>(ret_n),
+                        out.end(), hit_better);
+      out.resize(ret_n);
+    } else {
+      std::sort(out.begin(), out.end(), hit_better);
+    }
+    return out;
   }
-  for (size_t i = 0; i < sorted_vec.size(); i++) {
-    auto& h = merged[sorted_vec[i].doc_id];
-    h.doc_id = sorted_vec[i].doc_id;
-    h.vector_distance = static_cast<double>(sorted_vec[i].score);
-    h.vector_rank = static_cast<int>(i + 1);
+
+  // General path (LINEAR or full result set): index-sort + string_view map (zero extra string copies).
+  std::vector<uint32_t> text_ord(n_text);
+  std::iota(text_ord.begin(), text_ord.end(), 0u);
+  std::sort(text_ord.begin(), text_ord.end(), text_better);
+
+  std::unordered_map<std::string_view, size_t> pos_map;
+  pos_map.reserve((n_text + n_vec) * 2 + 1);
+  std::vector<HybridHit> out;
+  out.reserve(n_text + n_vec);
+
+  for (size_t i = 0; i < n_text; i++) {
+    const auto& th = text_hits[text_ord[i]];
+    auto [it, inserted] = pos_map.emplace(th.doc_id, out.size());
+    if (inserted) {
+      HybridHit h;
+      h.doc_id = th.doc_id;
+      h.text_score = th.score;
+      h.text_rank = static_cast<int>(i + 1);
+      out.push_back(std::move(h));
+    } else {
+      auto& h = out[it->second];
+      h.text_score = th.score;
+      h.text_rank = static_cast<int>(i + 1);
+    }
   }
+  for (size_t i = 0; i < n_vec; i++) {
+    const auto& vh = vec_hits[vec_ord[i]];
+    auto [it, inserted] = pos_map.emplace(vh.doc_id, out.size());
+    if (inserted) {
+      HybridHit h;
+      h.doc_id = vh.doc_id;
+      h.vector_distance = static_cast<double>(vh.score);
+      h.vector_rank = static_cast<int>(i + 1);
+      out.push_back(std::move(h));
+    } else {
+      auto& h = out[it->second];
+      h.vector_distance = static_cast<double>(vh.score);
+      h.vector_rank = static_cast<int>(i + 1);
+    }
+  }
+
+  if (total_out) *total_out = out.size();
 
   if (cfg.method == FusionMethod::kRrf) {
-    double k = (std::isfinite(cfg.rrf_k) && cfg.rrf_k > 0.0) ? cfg.rrf_k : 60.0;
-    double tw = (std::isfinite(cfg.text_weight) && cfg.text_weight >= 0.0)
-                    ? cfg.text_weight
-                    : 1.0;
-    double vw = (std::isfinite(cfg.vector_weight) && cfg.vector_weight >= 0.0)
-                    ? cfg.vector_weight
-                    : 1.0;
-    for (auto& [id, h] : merged) {
+    const double k = (std::isfinite(cfg.rrf_k) && cfg.rrf_k > 0.0) ? cfg.rrf_k : 60.0;
+    const double tw = (std::isfinite(cfg.text_weight) && cfg.text_weight >= 0.0)
+                          ? cfg.text_weight
+                          : 1.0;
+    const double vw = (std::isfinite(cfg.vector_weight) && cfg.vector_weight >= 0.0)
+                          ? cfg.vector_weight
+                          : 1.0;
+    for (auto& h : out) {
       double s = 0.0;
       if (h.text_rank > 0) s += tw / (k + static_cast<double>(h.text_rank));
       if (h.vector_rank > 0) s += vw / (k + static_cast<double>(h.vector_rank));
@@ -57,52 +208,41 @@ std::vector<HybridHit> FuseHybridResults(
     }
   } else {
     // LINEAR: min-max normalize text scores (higher = better) and vector distances (lower = better)
-    double alpha = std::isfinite(cfg.alpha)
-                       ? std::clamp(cfg.alpha, 0.0, 1.0)
-                       : 0.5;
+    const double alpha = std::isfinite(cfg.alpha)
+                             ? std::clamp(cfg.alpha, 0.0, 1.0)
+                             : 0.5;
     double t_min = std::numeric_limits<double>::infinity();
     double t_max = -std::numeric_limits<double>::infinity();
-    for (const auto& t : sorted_text) {
-      if (t.score < t_min) t_min = t.score;
-      if (t.score > t_max) t_max = t.score;
+    if (n_text > 0) {
+      t_max = text_hits[text_ord.front()].score;
+      t_min = text_hits[text_ord.back()].score;
     }
     double v_min = std::numeric_limits<double>::infinity();
     double v_max = -std::numeric_limits<double>::infinity();
-    for (const auto& v : sorted_vec) {
-      double d = static_cast<double>(v.score);
-      if (d < v_min) v_min = d;
-      if (d > v_max) v_max = d;
+    if (n_vec > 0) {
+      v_min = static_cast<double>(vec_hits[vec_ord.front()].score);
+      v_max = static_cast<double>(vec_hits[vec_ord.back()].score);
     }
 
-    for (auto& [id, h] : merged) {
+    for (auto& h : out) {
       double t_norm = 0.0;
       if (h.text_rank > 0) {
-        if (t_max > t_min) {
-          t_norm = (h.text_score - t_min) / (t_max - t_min);
-        } else {
-          t_norm = 1.0;
-        }
+        t_norm = (t_max > t_min) ? ((h.text_score - t_min) / (t_max - t_min)) : 1.0;
       }
       double v_norm = 0.0;
       if (h.vector_rank > 0) {
-        if (v_max > v_min) {
-          v_norm = (v_max - h.vector_distance) / (v_max - v_min);
-        } else {
-          v_norm = 1.0;
-        }
+        v_norm = (v_max > v_min) ? ((v_max - h.vector_distance) / (v_max - v_min)) : 1.0;
       }
       h.score = alpha * t_norm + (1.0 - alpha) * v_norm;
     }
   }
 
-  std::vector<HybridHit> out;
-  out.reserve(merged.size());
-  for (auto& [id, h] : merged) {
-    out.push_back(std::move(h));
+  if (top_k > 0 && top_k < out.size()) {
+    std::partial_sort(out.begin(), out.begin() + static_cast<ptrdiff_t>(top_k),
+                      out.end(), hit_better);
+    out.resize(top_k);
+  } else {
+    std::sort(out.begin(), out.end(), hit_better);
   }
-  std::sort(out.begin(), out.end(), [](const HybridHit& a, const HybridHit& b) {
-    if (a.score != b.score) return a.score > b.score;
-    return a.doc_id < b.doc_id;
-  });
   return out;
 }

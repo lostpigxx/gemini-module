@@ -28,4 +28,6 @@ struct HybridHit {
 std::vector<HybridHit> FuseHybridResults(
     const std::vector<ScoredResult>& text_hits,
     const std::vector<KnnResult>& vec_hits,
-    const HybridConfig& cfg);
+    const HybridConfig& cfg,
+    size_t top_k = 0,
+    size_t* total_out = nullptr);

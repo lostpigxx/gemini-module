@@ -139,11 +139,10 @@ struct Writer {
             out.append(buf, n);
           }
         } else {
-          JsonValue** items = v->ArrayData();
           for (uint32_t i = 0; i < len; i++) {
             if (i > 0) out.push_back(',');
             if (!compact) WriteIndent();
-            WriteValue(items[i]);
+            WriteValue(v->ArrayGet(i));
           }
         }
         depth--;
@@ -157,21 +156,22 @@ struct Writer {
         if (len == 0) { out.append("{}", 2); break; }
         out.push_back('{');
         depth++;
-        auto* entries = v->ObjectEntries();
         if (compact) {
           for (uint32_t i = 0; i < len; i++) {
             if (i > 0) out.push_back(',');
-            WriteString(entries[i].KeyData(), entries[i].KeyLen());
+            std::string_view key = v->ObjectKeyAt(i);
+            WriteString(key.data(), key.size());
             out.push_back(':');
-            WriteValue(entries[i].value);
+            WriteValue(v->ObjectValueAt(i));
           }
         } else {
           for (uint32_t i = 0; i < len; i++) {
             if (i > 0) out.push_back(',');
             WriteIndent();
-            WriteString(entries[i].KeyData(), entries[i].KeyLen());
+            std::string_view key = v->ObjectKeyAt(i);
+            WriteString(key.data(), key.size());
             WriteColon();
-            WriteValue(entries[i].value);
+            WriteValue(v->ObjectValueAt(i));
           }
         }
         depth--;
@@ -216,11 +216,10 @@ static size_t EstimateReserve(const JsonValue* v, int depth = 0) {
       if (v->IsIntArray()) return static_cast<size_t>(len) * 8 + 2;
       if (v->IsDoubleArray()) return static_cast<size_t>(len) * 14 + 2;
       if (depth >= 4) return static_cast<size_t>(len) * 16 + 2;
-      JsonValue** items = v->ArrayData();
       uint32_t sample = len < 4 ? len : 4;
       size_t sum = 0;
       for (uint32_t i = 0; i < sample; i++) {
-        sum += EstimateReserve(items[i], depth + 1) + 1;
+        sum += EstimateReserve(v->ArrayGet(i), depth + 1) + 1;
       }
       size_t avg = (sum + sample - 1) / sample;
       size_t est = static_cast<size_t>(len) * avg + 2;
@@ -231,11 +230,10 @@ static size_t EstimateReserve(const JsonValue* v, int depth = 0) {
       uint32_t len = v->ObjectLen();
       if (len == 0) return 2;
       if (depth >= 4) return static_cast<size_t>(len) * 24 + 2;
-      auto* entries = v->ObjectEntries();
       uint32_t sample = len < 8 ? len : 8;
       size_t sum = 0;
       for (uint32_t i = 0; i < sample; i++) {
-        sum += entries[i].KeyLen() + 4 + EstimateReserve(entries[i].value, depth + 1);
+        sum += v->ObjectKeyAt(i).size() + 4 + EstimateReserve(v->ObjectValueAt(i), depth + 1);
       }
       size_t avg = (sum + sample - 1) / sample;
       size_t est = static_cast<size_t>(len) * avg + 2;

@@ -4537,15 +4537,27 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
               if (hctx->error.empty()) {
                 if (text_limit > 0 &&
                     static_cast<long long>(text_hits.size()) > text_limit) {
-                  std::sort(text_hits.begin(), text_hits.end(),
-                            [](const ScoredResult& a, const ScoredResult& b) {
-                              if (a.score != b.score) return a.score > b.score;
-                              return a.doc_id < b.doc_id;
-                            });
-                  text_hits.resize(static_cast<size_t>(text_limit));
+                  size_t tl = static_cast<size_t>(text_limit);
+                  std::partial_sort(text_hits.begin(),
+                                    text_hits.begin() + static_cast<ptrdiff_t>(tl),
+                                    text_hits.end(),
+                                    [](const ScoredResult& a, const ScoredResult& b) {
+                                      if (a.score != b.score) return a.score > b.score;
+                                      return a.doc_id < b.doc_id;
+                                    });
+                  text_hits.resize(tl);
                 }
-                auto fused = FuseHybridResults(text_hits, vec_hits, hcfg);
-                hctx->total_count = static_cast<long long>(fused.size());
+                size_t fuse_top_k = 0;
+                if (opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0) {
+                  uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
+                  uint64_t cnt_u = static_cast<uint64_t>(opts.limit_count);
+                  if (cnt_u > 0 && cnt_u <= std::numeric_limits<uint64_t>::max() - off_u) {
+                    fuse_top_k = static_cast<size_t>(off_u + cnt_u);
+                  }
+                }
+                size_t total_fused = 0;
+                auto fused = FuseHybridResults(text_hits, vec_hits, hcfg, fuse_top_k, &total_fused);
+                hctx->total_count = static_cast<long long>(total_fused);
                 if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
                   hctx->count_only = true;
                 } else {
@@ -4631,35 +4643,47 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!terr.empty()) return RedisModule_ReplyWithError(ctx, terr.c_str());
 
   if (text_limit > 0 && static_cast<long long>(text_hits.size()) > text_limit) {
-    std::sort(text_hits.begin(), text_hits.end(),
-              [](const ScoredResult& a, const ScoredResult& b) {
-                if (a.score != b.score) return a.score > b.score;
-                return a.doc_id < b.doc_id;
-              });
-    text_hits.resize(static_cast<size_t>(text_limit));
+    size_t tl = static_cast<size_t>(text_limit);
+    std::partial_sort(text_hits.begin(),
+                      text_hits.begin() + static_cast<ptrdiff_t>(tl),
+                      text_hits.end(),
+                      [](const ScoredResult& a, const ScoredResult& b) {
+                        if (a.score != b.score) return a.score > b.score;
+                        return a.doc_id < b.doc_id;
+                      });
+    text_hits.resize(tl);
   }
 
   // 3. Fuse results
-  auto fused = FuseHybridResults(text_hits, vec_hits, hcfg);
+  size_t fuse_top_k = 0;
+  if (opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0) {
+    uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
+    uint64_t cnt_u = static_cast<uint64_t>(opts.limit_count);
+    if (cnt_u > 0 && cnt_u <= std::numeric_limits<uint64_t>::max() - off_u) {
+      fuse_top_k = static_cast<size_t>(off_u + cnt_u);
+    }
+  }
+  size_t total_fused = 0;
+  auto fused = FuseHybridResults(text_hits, vec_hits, hcfg, fuse_top_k, &total_fused);
 
   // LIMIT 0 0 fast path
   if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
     if (IsResp3Client(ctx)) {
       RedisModule_ReplyWithMap(ctx, 3);
       RedisModule_ReplyWithSimpleString(ctx, "total_results");
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(fused.size()));
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(total_fused));
       RedisModule_ReplyWithSimpleString(ctx, "results");
       RedisModule_ReplyWithArray(ctx, 0);
       RedisModule_ReplyWithSimpleString(ctx, "warning");
       RedisModule_ReplyWithArray(ctx, 0);
     } else {
       RedisModule_ReplyWithArray(ctx, 1);
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(fused.size()));
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(total_fused));
     }
     return REDISMODULE_OK;
   }
 
-  long long total_hits = static_cast<long long>(fused.size());
+  long long total_hits = static_cast<long long>(total_fused);
   if (opts.has_limit) {
     SliceByLimit(fused, opts.limit_offset, opts.limit_count);
   }

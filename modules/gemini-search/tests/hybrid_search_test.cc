@@ -187,3 +187,41 @@ TEST(HybridFusionTest, InvalidConfigValuesFallBackSafely) {
   ASSERT_EQ(r2.size(), 1u);
   EXPECT_NEAR(r2[0].score, 1.0, 1e-9);
 }
+
+TEST(HybridFusionTest, RrfTopKExactParityWithFullSort) {
+  std::vector<ScoredResult> text;
+  text.reserve(2000);
+  for (int i = 0; i < 2000; i++) {
+    // Non-monotonic scores with intentional ties
+    double s = static_cast<double>((i * 37) % 500) * 0.1;
+    text.push_back({"doc:" + std::to_string(i), s});
+  }
+  std::vector<KnnResult> vec;
+  // Mix of high-rank text hits, tail text hits, and vector-only hits
+  for (int i = 0; i < 20; i++) {
+    std::string id = (i < 15) ? ("doc:" + std::to_string(i * 113 % 2000))
+                              : ("vec_only:" + std::to_string(i));
+    vec.push_back({id, 0.05f * static_cast<float>(i + 1)});
+  }
+
+  HybridConfig cfg;
+  cfg.method = FusionMethod::kRrf;
+  cfg.rrf_k = 60.0;
+  cfg.text_weight = 1.2;
+  cfg.vector_weight = 0.8;
+
+  size_t full_total = 0;
+  auto full = FuseHybridResults(text, vec, cfg, 0, &full_total);
+  size_t topk_total = 0;
+  auto top10 = FuseHybridResults(text, vec, cfg, 10, &topk_total);
+
+  ASSERT_EQ(topk_total, full.size());
+  ASSERT_EQ(full_total, full.size());
+  ASSERT_EQ(top10.size(), 10u);
+  for (size_t i = 0; i < 10; i++) {
+    EXPECT_EQ(top10[i].doc_id, full[i].doc_id) << "at rank " << i;
+    EXPECT_DOUBLE_EQ(top10[i].score, full[i].score) << "at rank " << i;
+    EXPECT_EQ(top10[i].text_rank, full[i].text_rank) << "at rank " << i;
+    EXPECT_EQ(top10[i].vector_rank, full[i].vector_rank) << "at rank " << i;
+  }
+}

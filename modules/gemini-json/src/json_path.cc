@@ -1001,9 +1001,8 @@ static size_t CountPathMatches(const std::vector<FilterStep>& steps, size_t idx,
         total += CountPathMatches(steps, idx + 1, cur->ArrayGet(i));
       }
     } else if (cur->IsObject()) {
-      auto* entries = cur->ObjectEntries();
       for (uint32_t i = 0; i < cur->ObjectLen(); i++) {
-        total += CountPathMatches(steps, idx + 1, entries[i].value);
+        total += CountPathMatches(steps, idx + 1, cur->ObjectValueAt(i));
       }
     }
     return total;
@@ -1258,10 +1257,9 @@ static void EvalRecursive(EvalState& st, size_t seg_idx,
     }
   } else if (current->IsObject()) {
     uint32_t n = current->ObjectLen();
-    auto* entries = current->ObjectEntries();
     for (uint32_t i = 0; i < n; i++) {
-      EvalRecursive(st, seg_idx, entries[i].value, current, -1,
-                    entries[i].KeyView(), true,
+      EvalRecursive(st, seg_idx, current->ObjectValueAt(i), current, -1,
+                    current->ObjectKeyAt(i), true,
                     depth + 1);
     }
   }
@@ -1345,10 +1343,9 @@ static void Evaluate(EvalState& st, size_t seg_idx,
         }
       } else if (current->IsObject()) {
         uint32_t n = current->ObjectLen();
-        auto* entries = current->ObjectEntries();
         for (uint32_t i = 0; i < n; i++) {
-          Evaluate(st, seg_idx + 1, entries[i].value, current, -1,
-                   entries[i].KeyView(), true, depth + 1);
+          Evaluate(st, seg_idx + 1, current->ObjectValueAt(i), current, -1,
+                   current->ObjectKeyAt(i), true, depth + 1);
         }
       }
       break;
@@ -1369,11 +1366,11 @@ static void Evaluate(EvalState& st, size_t seg_idx,
         }
       } else if (current->IsObject()) {
         uint32_t n = current->ObjectLen();
-        auto* entries = current->ObjectEntries();
         for (uint32_t i = 0; i < n; i++) {
-          if (EvalFilterNode(cond, cond.root, entries[i].value, st.root)) {
-            Evaluate(st, seg_idx + 1, entries[i].value, current, -1,
-                     entries[i].KeyView(), true, depth + 1);
+          JsonValue* child = current->ObjectValueAt(i);
+          if (EvalFilterNode(cond, cond.root, child, st.root)) {
+            Evaluate(st, seg_idx + 1, child, current, -1,
+                     current->ObjectKeyAt(i), true, depth + 1);
           }
         }
       }
