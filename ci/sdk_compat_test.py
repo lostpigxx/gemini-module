@@ -488,6 +488,36 @@ def test_graph_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
     assert "GmGraph--" in info_text or "gmgraph--" in info_text.lower()
 
 
+def test_ratelimit_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
+    k = "sdk:rl:1"
+    assert r.execute_command(
+        "RL.CREATE", k,
+        "RULE", "rpm", "GCRA", "LIMIT", 60, "PERIOD", 60000, "BURST", 5,
+        "RULE", "tpm", "TOKEN_BUCKET", "CAPACITY", 10000, "REFILL", 10000, "PERIOD", 60000, "MAX_DEBT", 2000,
+        "RULE", "win", "SLIDING_WINDOW", "LIMIT", 50, "PERIOD", 60000,
+        "RULE", "conc", "CONCURRENCY", "LIMIT", 2, "DEFAULT_TTL", 10000,
+    ) == "OK"
+
+    acq = _as_map(
+        r.execute_command("RL.ACQUIRE", k, "LEASE", "l1", "TTL", 10000, "NOW", 1000, "COST", "rpm", 1, "tpm", 4000, "win", 1, "conc", 1),
+        protocol,
+    )
+    assert int(acq["allowed"]) == 1 and acq["lease_id"] == "l1"
+
+    settle = _as_map(r.execute_command("RL.SETTLE", k, "l1", "NOW", 1000, "ACTUAL", "tpm", 1200), protocol)
+    assert int(settle["settled"]) == 1 and settle["status"] == "settled"
+
+    rlinfo = _as_map(r.execute_command("RL.INFO", k, "NOW", 1000), protocol)
+    assert int(rlinfo["rule_count"]) == 4 and int(rlinfo["active_leases"]) == 0
+
+    th = r.execute_command("RL.THROTTLE", "sdk:rl:fast", 10, 1000, 3, "COST", 1, "NOW", 1000)
+    assert int(th[0]) == 1 and int(th[2]) == 2
+
+    info_raw = r_raw.execute_command("INFO", "GeminiRateLimit")
+    info_text = info_raw.decode("utf-8", errors="replace") if isinstance(info_raw, (bytes, bytearray)) else str(info_raw)
+    assert "GmRLimit-" in info_text or "gmrlimit-" in info_text.lower()
+
+
 def run_protocol(port: int, protocol: int) -> None:
     print(f"\n--- Running redis-py {redis.__version__} SDK compat (RESP{protocol}) ---")
     r = redis.Redis(
@@ -517,6 +547,8 @@ def run_protocol(port: int, protocol: int) -> None:
         print(f"  PASS: gemini-timeseries SDK (TS.* Gorilla / Rules / Index) [RESP{protocol}]")
         test_graph_sdk(r, r_raw, protocol)
         print(f"  PASS: gemini-graph SDK (G.* Bi-Temporal / Subgraph / PPR / RESP3 Map) [RESP{protocol}]")
+        test_ratelimit_sdk(r, r_raw, protocol)
+        print(f"  PASS: gemini-ratelimit SDK (RL.* Composite / Settle / Throttle / RESP3 Map) [RESP{protocol}]")
     finally:
         r_raw.close()
         r.close()
@@ -541,8 +573,13 @@ def main() -> int:
         if len(sys.argv) > 6
         else os.path.join(os.path.dirname(search_so) or "./build", "gemini_graph.so")
     )
+    rl_so = (
+        sys.argv[7]
+        if len(sys.argv) > 7
+        else os.path.join(os.path.dirname(search_so) or "./build", "gemini_ratelimit.so")
+    )
 
-    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so):
+    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so):
         if not os.path.exists(p):
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
@@ -551,7 +588,7 @@ def main() -> int:
     workdir = tempfile.mkdtemp(prefix="gemini_sdk_compat_")
     proc = None
     try:
-        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so], workdir)
+        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so], workdir)
         run_protocol(port, 2)
         run_protocol(port, 3)
         print("\nAll redis-py SDK compatibility tests PASSED (RESP2 & RESP3)!")

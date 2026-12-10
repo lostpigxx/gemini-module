@@ -65,6 +65,14 @@ Clean-room C++20 Bi-Temporal Property Graph engine (`G.*` command suite) in `gem
 - **First-Class Bi-Temporal Edges & AI Agent Primitives**: `VALID_FROM`/`VALID_TO` intervals, historical time-slicing (`AT <ts>` / `AT ALL` / `CURRENT`), `G.EDGE.EXPIRE`, atomic `G.EDGE.SUPERSEDE`, bounded multi-seed `G.SUBGRAPH`, BFS/Dijkstra `G.SHORTESTPATH`, and active-frontier `G.PPR` (`WEIGHTED_SEEDS` composable with `gemini-search` `FT.HYBRID`).
 - **Persistence & Operations**: `GmGraph--` binary RDB preserving `EdgeId` across reload/`COPY`/`PSYNC`, 64 KB chunked AOF rewrite (`G.LOADCHUNK`), representation-independent canonical 128-bit `DEBUG DIGEST`, native `CONFIG GET/SET/REWRITE` (`GeminiGraph.*`), `KeySpecs`, ACL categories, and `INFO GeminiGraph`.
 
+### gemini-ratelimit — AI Gateway Rate Limiter & Quota Engine
+
+Clean-room C++20 composite rate limiter & quota engine (`RL.*` command suite) in `gemini_ratelimit.so`, built for LLM Gateways and multi-tenant APIs:
+
+- **Four Native Rule Engines in One Key**: microsecond `__int128` **GCRA**, **Token Bucket** with controllable `MAX_DEBT` overage, O(1) two-bucket **Sliding Window Counter**, and TTL-leased **Concurrency** slot pools with automatic expiry-heap compaction (~696 B/key idle).
+- **Atomic Multi-Dimensional Deduction & Two-Phase LLM Settlement**: single-command all-or-nothing `RL.ACQUIRE` (RPM + TPM + Concurrency + RPD), idempotent `RL.SETTLE` (`ACTUAL` refund/overage & `ADJUST`), `RL.RELEASE` (`REFUND_ALL`), `RL.RENEW`, read-only `RL.PEEK`, and zero-setup `RL.THROTTLE` (`redis-cell`-style fast path, 21.2M ops/sec).
+- **Persistence & Operations**: `GmRLimit-` binary RDB (`GMRL` v1), 64 KB chunked AOF rewrite (`RL.LOADCHUNK`) with `FLUSHDB`/`SWAPDB` hooks, representation-independent 128-bit `DEBUG DIGEST`, deterministic `NOW` + canonical rule + `PEXPIREAT` `PSYNC` replication, native `CONFIG GET/SET/REWRITE` (`GeminiRateLimit.*`), `KeySpecs`, and `INFO GeminiRateLimit`.
+
 ---
 
 ## Benchmarks
