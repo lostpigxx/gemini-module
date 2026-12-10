@@ -244,6 +244,7 @@ def test_psync_and_live_replication(json_so: str, search_so: str, workdir: str) 
             mc.cmd("JSON.SET", f"j:{i}", "$", jdoc)
 
         # Start Replica with REPLICAOF -> triggers full PSYNC (RDB + aux_save2)
+        mc.cmd("CONFIG", "SET", "repl-diskless-sync-delay", "0")
         r_proc = start_redis(
             r_port, mods, os.path.join(workdir, "repl_replica"),
             extra_args=["--replicaof", "127.0.0.1", str(m_port)],

@@ -280,7 +280,7 @@ def test_p1_2_ft_config_auth_and_validation(search_so: str, workdir: str) -> Non
     print("[P1-2] Testing FT.CONFIG validation & read-only replica protection...")
     m_port = find_free_port()
     r_port = find_free_port()
-    m_proc = start_redis(m_port, search_so, os.path.join(workdir, "p1_2_m"), extra_args=["--save", ""])
+    m_proc = start_redis(m_port, search_so, os.path.join(workdir, "p1_2_m"), extra_args=["--save", "", "--repl-diskless-sync-delay", "0"])
     r_proc = start_redis(
         r_port, search_so, os.path.join(workdir, "p1_2_r"),
         extra_args=["--save", "", "--replicaof", "127.0.0.1", str(m_port), "--replica-read-only", "yes"],
@@ -338,7 +338,7 @@ def test_p1_1_topk_psync_parity(bloom_so: str, workdir: str) -> None:
     print("[P1-1] Testing Top-K PSYNC master/replica determinism (rngState_ persistence)...")
     m_port = find_free_port()
     r_port = find_free_port()
-    m_proc = start_redis(m_port, bloom_so, os.path.join(workdir, "p1_1_m"), extra_args=["--save", ""])
+    m_proc = start_redis(m_port, bloom_so, os.path.join(workdir, "p1_1_m"), extra_args=["--save", "", "--repl-diskless-sync-delay", "0"])
     r_proc = None
     try:
         m = redis.Redis(host="127.0.0.1", port=m_port, decode_responses=True, socket_timeout=5.0)

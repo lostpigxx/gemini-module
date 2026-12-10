@@ -3495,6 +3495,7 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   set rep_port [find_free_port]
   set rep_rdb "search_tcl_replica_${rep_port}.rdb"
   set rep_log "/tmp/search_tcl_replica_${rep_port}.log"
+  catch { r CONFIG SET repl-diskless-sync-delay 0 }
   catch {
     exec redis-server \
       --port $rep_port \
@@ -4654,6 +4655,7 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
   set rep_port [find_free_port]
   set rep_log "/tmp/search_exp_rep_${rep_port}.log"
   set rep_rdb "search_exp_rep_${rep_port}.rdb"
+  catch { r CONFIG SET repl-diskless-sync-delay 0 }
   catch {
     exec redis-server \
       --port $rep_port \

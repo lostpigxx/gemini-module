@@ -243,7 +243,10 @@ def main():
     master_log = replica_log = None
 
     try:
-        master_proc, master_log = start_server(master_port, master_dir, module_path)
+        master_proc, master_log = start_server(
+            master_port, master_dir, module_path,
+            extra_args=["--repl-diskless-sync-delay", "0"],
+        )
         replica_proc, replica_log = start_server(
             replica_port,
             replica_dir,
@@ -255,11 +258,14 @@ def main():
         rep = RespClient("127.0.0.1", replica_port, proto=proto)
 
         # Wait for initial replication link
-        for _ in range(100):
+        synced = False
+        for _ in range(300):
             info = rep.cmd("INFO", "replication")
             if "master_link_status:up" in info:
+                synced = True
                 break
             time.sleep(0.05)
+        assert synced, "Replica link did not come up within 15s"
 
         # Seed a large multi-bitset key (> 96 KB) to exercise multi-chunk (> 64 KB) AOF rewrite
         for c_idx in range(12):

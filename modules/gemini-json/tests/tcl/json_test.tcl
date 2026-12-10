@@ -746,6 +746,7 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
   set rep_port [find_free_port]
   set rep_rdb "json_tcl_replica_${rep_port}.rdb"
   set rep_log "/tmp/json_tcl_replica_${rep_port}.log"
+  catch { r CONFIG SET repl-diskless-sync-delay 0 }
   catch {
     exec redis-server \
       --port $rep_port \
