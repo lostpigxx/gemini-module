@@ -1292,6 +1292,44 @@ test_error "JSON.ARRAPPEND rejects invalid JSON value" {
 
 r DEL num_err num_err2 arr_err
 
+puts "\n=== Phase 81: CompactObj / InlineArray Recursive Mutation Safety ==="
+
+test_assert "JSON.DEL recursive path on nested CompactObj (no UAF on unpack)" {
+  r JSON.SET uaf_obj $ {{"x":1,"b":{"x":2,"c":{"x":3}}}}
+  set n [r JSON.DEL uaf_obj {$..x}]
+  if {$n != 3} { error "expected 3 deletions, got $n" }
+  set res [r JSON.GET uaf_obj $]
+  if {$res ne {[{"b":{"c":{}}}]}} { error "unexpected result: $res" }
+  r DEL uaf_obj
+}
+
+test_assert "JSON.DEL recursive path on nested InlineArray (no UAF on unpack)" {
+  r JSON.SET uaf_arr $ {[1,[2,3],[4,[5,6]]]}
+  set n [r JSON.DEL uaf_arr {$..[0]}]
+  if {$n != 4} { error "expected 4 deletions, got $n" }
+  set res [r JSON.GET uaf_arr $]
+  if {$res ne {[[[3],[[6]]]]}} { error "unexpected result: $res" }
+  r DEL uaf_arr
+}
+
+test_assert "JSON.ARRAPPEND and ARRINSERT recursive path on nested InlineArray (no UAF)" {
+  r JSON.SET uaf_nest $ {[[[1]]]}
+  set app [r JSON.ARRAPPEND uaf_nest {$..*} 2]
+  if {[llength $app] != 3} { error "expected 3 replies, got $app" }
+  r JSON.SET uaf_nest2 $ {[[[1]]]}
+  set ins [r JSON.ARRINSERT uaf_nest2 {$..*} 0 99]
+  if {[llength $ins] != 3} { error "expected 3 replies, got $ins" }
+  r DEL uaf_nest uaf_nest2
+}
+
+test_assert "JSON.SET TryCreateAtLeafKey recursive path on nested CompactObj (no UAF)" {
+  r JSON.SET uaf_leaf $ {{"a":{"b":{"c":1}}}}
+  r JSON.SET uaf_leaf {$..*.new_key} 42
+  set res [r JSON.GET uaf_leaf {$..new_key}]
+  if {$res ne {[42,42]}} { error "expected [42,42], got $res" }
+  r DEL uaf_leaf
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

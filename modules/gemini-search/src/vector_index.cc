@@ -550,13 +550,13 @@ float BqHammingDistance(const uint64_t* a, const uint64_t* b, size_t dim) {
 
 float Fp16Distance(const float* query, const uint16_t* fp16_vec,
                    size_t dim, DistanceMetric metric) {
-#if defined(__ARM_NEON) || defined(__aarch64__)
+#if defined(GEMINI_SIMD_NEON) && defined(__aarch64__)
   size_t i = 0;
   if (metric == DistanceMetric::kL2) {
     float32x4_t acc = vdupq_n_f32(0.0f);
     for (; i + 4 <= dim; i += 4) {
       float32x4_t qa = vld1q_f32(query + i);
-      float16x4_t hb = vld1_f16(reinterpret_cast<const __fp16*>(fp16_vec + i));
+      float16x4_t hb = vreinterpret_f16_u16(vld1_u16(fp16_vec + i));
       float32x4_t qb = vcvt_f32_f16(hb);
       float32x4_t diff = vsubq_f32(qa, qb);
       acc = vfmaq_f32(acc, diff, diff);
@@ -572,7 +572,7 @@ float Fp16Distance(const float* query, const uint16_t* fp16_vec,
     float32x4_t acc = vdupq_n_f32(0.0f);
     for (; i + 4 <= dim; i += 4) {
       float32x4_t qa = vld1q_f32(query + i);
-      float16x4_t hb = vld1_f16(reinterpret_cast<const __fp16*>(fp16_vec + i));
+      float16x4_t hb = vreinterpret_f16_u16(vld1_u16(fp16_vec + i));
       float32x4_t qb = vcvt_f32_f16(hb);
       acc = vfmaq_f32(acc, qa, qb);
     }
@@ -588,7 +588,7 @@ float Fp16Distance(const float* query, const uint16_t* fp16_vec,
   float32x4_t vnb = vdupq_n_f32(0.0f);
   for (; i + 4 <= dim; i += 4) {
     float32x4_t qa = vld1q_f32(query + i);
-    float16x4_t hb = vld1_f16(reinterpret_cast<const __fp16*>(fp16_vec + i));
+    float16x4_t hb = vreinterpret_f16_u16(vld1_u16(fp16_vec + i));
     float32x4_t qb = vcvt_f32_f16(hb);
     vdot = vfmaq_f32(vdot, qa, qb);
     vna = vfmaq_f32(vna, qa, qa);

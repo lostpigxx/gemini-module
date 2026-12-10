@@ -144,12 +144,12 @@ class RdbFuzzChaosMixin:
             mc.execute_command(
                 "G.NODE.SET", src_keys["graph"], "a", "LABELS", "1", "Entity", "PROPS", "1", "k", "v",
             )
-            mc.execute_command(
+            e0 = int(mc.execute_command(
                 "G.EDGE.ADD", src_keys["graph"], "a", "b", "RELATES",
                 "WEIGHT", "2.0", "VALID_FROM", "1000", "PROPS", "1", "r", str(round_idx), "AUTOCREATE",
-            )
+            ))
             mc.execute_command(
-                "G.EDGE.SUPERSEDE", src_keys["graph"], "0", "a", "c", "RELATES",
+                "G.EDGE.SUPERSEDE", src_keys["graph"], str(e0), "a", "c", "RELATES",
                 "AT", "2000", "WEIGHT", "3.0", "AUTOCREATE",
             )
 
@@ -354,8 +354,12 @@ class RdbFuzzChaosMixin:
                 for s in range(12):
                     c1.execute_command("TS.ADD", "upg:ts", str(1_700_000_000_000 + s * 1000), f"{s * 1.5:.2f}")
                 c1.execute_command("G.NODE.SET", "upg:g", "n1", "LABELS", "1", "Node", "PROPS", "1", "p", "ok")
-                c1.execute_command("G.EDGE.ADD", "upg:g", "n1", "n2", "LINKS", "WEIGHT", "2.5", "VALID_FROM", "1000", "AUTOCREATE")
-                c1.execute_command("G.EDGE.SUPERSEDE", "upg:g", "0", "n1", "n3", "LINKS", "AT", "2000", "WEIGHT", "3.5", "AUTOCREATE")
+                e_upg = int(c1.execute_command(
+                    "G.EDGE.ADD", "upg:g", "n1", "n2", "LINKS", "WEIGHT", "2.5", "VALID_FROM", "1000", "AUTOCREATE"
+                ))
+                c1.execute_command(
+                    "G.EDGE.SUPERSEDE", "upg:g", str(e_upg), "n1", "n3", "LINKS", "AT", "2000", "WEIGHT", "3.5", "AUTOCREATE"
+                )
             finally:
                 c1.close()
 

@@ -176,7 +176,9 @@ public:
     return gen_.payload.arr->Items()[index];
   }
   JsonValue** ArrayData() const {
-    if (IsTypedArray() || IsInlineArray()) EnsureBoxedArray();
+    if (IsTypedArray() || IsInlineArray()) {
+      if (!EnsureBoxedArray()) return nullptr;
+    }
     return gen_.payload.arr ? gen_.payload.arr->Items() : nullptr;
   }
   bool ArrayReplace(uint32_t index, JsonValue* new_val);

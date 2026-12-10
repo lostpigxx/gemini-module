@@ -225,3 +225,38 @@ TEST(HybridFusionTest, RrfTopKExactParityWithFullSort) {
     EXPECT_EQ(top10[i].vector_rank, full[i].vector_rank) << "at rank " << i;
   }
 }
+
+TEST(HybridFusionTest, RrfTopKOverflowAndZeroTextWeight) {
+  std::vector<ScoredResult> text;
+  for (int i = 0; i < 200; i++) {
+    // Lower doc_id has lower BM25 score so lexicographic tie-break picks tail docs when tw == 0.
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "d%04d", i);
+    text.push_back({buf, static_cast<double>(i + 1)});
+  }
+  std::vector<KnnResult> vec = {{"v0", 0.1f}, {"v1", 0.2f}};
+
+  HybridConfig cfg;
+  cfg.method = FusionMethod::kRrf;
+  cfg.rrf_k = 60.0;
+
+  // 1. Overflow guard: top_k near UINT64_MAX must not wrap around top_k + n_vec.
+  size_t ov_total = 0;
+  auto ov = FuseHybridResults(text, vec, cfg, std::numeric_limits<size_t>::max() - 1, &ov_total);
+  EXPECT_EQ(ov_total, 202u);
+  EXPECT_EQ(ov.size(), 202u);
+
+  // 2. text_weight == 0.0: must match full-sort lexicographic tie-break across all text-only docs.
+  cfg.text_weight = 0.0;
+  cfg.vector_weight = 1.0;
+  size_t full_total = 0;
+  auto full = FuseHybridResults(text, vec, cfg, 0, &full_total);
+  size_t top5_total = 0;
+  auto top5 = FuseHybridResults(text, vec, cfg, 5, &top5_total);
+  ASSERT_EQ(top5_total, full_total);
+  ASSERT_EQ(top5.size(), 5u);
+  for (size_t i = 0; i < 5; i++) {
+    EXPECT_EQ(top5[i].doc_id, full[i].doc_id) << "at rank " << i;
+    EXPECT_DOUBLE_EQ(top5[i].score, full[i].score) << "at rank " << i;
+  }
+}

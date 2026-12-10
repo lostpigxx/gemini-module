@@ -200,9 +200,11 @@ static void PruneAndSortMatchesForMutation(std::vector<PathMatch>& matches) {
   }
   matches.swap(filtered);
 
-  // Step 3: Strict weak ordering: group by parent pointer, then descending
-  // array_index for arrays, then object_key for objects.
+  // Step 3: Strict weak ordering: process deepest nodes first so unpacking an
+  // ancestor CompactObj / InlineArray never invalidates deeper PathMatch pointers,
+  // then group by parent pointer, then descending array_index / object_key.
   std::sort(matches.begin(), matches.end(), [](const PathMatch& a, const PathMatch& b) {
+    if (a.depth != b.depth) return a.depth > b.depth;
     if (a.parent != b.parent) return a.parent < b.parent;
     if (a.parent && a.parent->IsArray()) return a.array_index > b.array_index;
     if (a.has_object_key != b.has_object_key) return a.has_object_key < b.has_object_key;
@@ -233,13 +235,13 @@ static size_t CalcDepth(const JsonValue* v, int depth = 0) {
 // null-valued object members in the patch must be stripped recursively.
 static void StripNullKeys(JsonValue* v, int depth = 0) {
   if (!v || depth > kMaxJsonDepth || !v->IsObject()) return;
-  auto* entries = v->ObjectEntries();
   std::vector<std::string> to_delete;
   for (uint32_t i = 0; i < v->ObjectLen(); i++) {
-    if (entries[i].value->IsNull()) {
-      to_delete.emplace_back(entries[i].KeyView());
-    } else if (entries[i].value->IsObject()) {
-      StripNullKeys(entries[i].value, depth + 1);
+    JsonValue* child = v->ObjectValueAt(i);
+    if (child && child->IsNull()) {
+      to_delete.emplace_back(v->ObjectKeyAt(i));
+    } else if (child && child->IsObject()) {
+      StripNullKeys(child, depth + 1);
     }
   }
   for (const auto& k : to_delete) {
@@ -277,15 +279,27 @@ static bool TryCreateAtLeafKey(const JsonPath& path, JsonValue* root,
     }
   }
 
-  bool inserted = false;
+  // Process deepest objects first (and deduplicate) so unpacking an outer
+  // CompactObj cannot invalidate inline child pointers in `candidates`.
+  std::vector<PathMatch> obj_cands;
+  obj_cands.reserve(candidates.size());
+  std::unordered_set<const JsonValue*> seen_objs;
   for (auto& c : candidates) {
-    if (c.value && c.value->IsObject()) {
-      auto* val = inserted ? new_val->Clone() : new_val;
-      if (!val) continue;
-      c.value->ObjectSet(leaf.key.c_str(),
-                         static_cast<uint32_t>(leaf.key.size()), val);
-      inserted = true;
+    if (c.value && c.value->IsObject() && seen_objs.insert(c.value).second) {
+      obj_cands.push_back(std::move(c));
     }
+  }
+  std::sort(obj_cands.begin(), obj_cands.end(), [](const PathMatch& a, const PathMatch& b) {
+    return a.depth > b.depth;
+  });
+
+  bool inserted = false;
+  for (auto& c : obj_cands) {
+    auto* val = inserted ? new_val->Clone() : new_val;
+    if (!val) continue;
+    c.value->ObjectSet(leaf.key.c_str(),
+                       static_cast<uint32_t>(leaf.key.size()), val);
+    inserted = true;
   }
   return inserted;
 }
@@ -621,30 +635,41 @@ static int CmdArrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     }
   }
 
-  // Find last matching array index so we can move `values` directly without Clone
-  size_t last_arr_idx = matches.size();
-  for (size_t i = 0; i < matches.size(); i++) {
-    if (matches[i].value->IsArray()) last_arr_idx = i;
+  // Mutate deepest arrays first so unpacking an outer InlineArray never invalidates
+  // inner match pointers, while buffering replies to preserve original match order.
+  std::vector<size_t> order(matches.size());
+  for (size_t i = 0; i < matches.size(); i++) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return matches[a].depth > matches[b].depth;
+  });
+
+  size_t last_arr_pos = order.size();
+  for (size_t p = 0; p < order.size(); p++) {
+    if (matches[order[p]].value->IsArray()) last_arr_pos = p;
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  std::vector<int64_t> reply_lens(matches.size(), -1);
   bool changed = false;
-  for (size_t i = 0; i < matches.size(); i++) {
-    auto& m = matches[i];
-    if (!m.value->IsArray()) {
-      RedisModule_ReplyWithNull(ctx);
-      continue;
-    }
-    if (i == last_arr_idx) {
+  for (size_t p = 0; p < order.size(); p++) {
+    size_t idx = order[p];
+    auto& m = matches[idx];
+    if (!m.value->IsArray()) continue;
+    if (p == last_arr_pos) {
       for (auto* v : values) m.value->ArrayAppend(v);
       values.clear();
     } else {
       for (auto* v : values) m.value->ArrayAppend(v->Clone());
     }
-    RedisModule_ReplyWithLongLong(ctx, m.value->ArrayLen());
+    reply_lens[idx] = static_cast<int64_t>(m.value->ArrayLen());
     changed = true;
   }
   for (auto* v : values) JsonValue::Destroy(v);
+
+  RedisModule_ReplyWithArray(ctx, matches.size());
+  for (size_t i = 0; i < matches.size(); i++) {
+    if (reply_lens[i] < 0) RedisModule_ReplyWithNull(ctx);
+    else RedisModule_ReplyWithLongLong(ctx, reply_lens[i]);
+  }
   if (changed) {
     NotifyJsonEvent(ctx, "json.arrappend", argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
@@ -826,18 +851,30 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     }
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  // Mutate deepest arrays first so unpacking an outer InlineArray never invalidates
+  // inner match pointers, while buffering replies to preserve original match order.
+  std::vector<size_t> order(matches.size());
+  for (size_t i = 0; i < matches.size(); i++) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return matches[a].depth > matches[b].depth;
+  });
+
+  enum class InsertReplyKind : uint8_t { kNull, kErr, kLen };
+  struct InsertReply {
+    InsertReplyKind kind = InsertReplyKind::kNull;
+    int64_t len = 0;
+  };
+  std::vector<InsertReply> replies(matches.size());
+
   bool changed = false;
-  for (auto& m : matches) {
-    if (!m.value->IsArray()) {
-      RedisModule_ReplyWithNull(ctx);
-      continue;
-    }
+  for (size_t pos : order) {
+    auto& m = matches[pos];
+    if (!m.value->IsArray()) continue;
     auto* arr = m.value;
     int64_t len = static_cast<int64_t>(arr->ArrayLen());
     int64_t idx = index_arg < 0 ? index_arg + len : index_arg;
     if (idx < 0 || idx > len) {
-      RedisModule_ReplyWithError(ctx, "ERR index out of range");
+      replies[pos].kind = InsertReplyKind::kErr;
       continue;
     }
     for (size_t i = 0; i < values.size(); i++) {
@@ -845,10 +882,22 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
       if (!cloned) break;
       arr->ArrayInsert(static_cast<uint32_t>(idx + static_cast<int64_t>(i)), cloned);
     }
-    RedisModule_ReplyWithLongLong(ctx, arr->ArrayLen());
+    replies[pos].kind = InsertReplyKind::kLen;
+    replies[pos].len = static_cast<int64_t>(arr->ArrayLen());
     changed = true;
   }
   for (auto* v : values) JsonValue::Destroy(v);
+
+  RedisModule_ReplyWithArray(ctx, matches.size());
+  for (const auto& rep : replies) {
+    if (rep.kind == InsertReplyKind::kNull) {
+      RedisModule_ReplyWithNull(ctx);
+    } else if (rep.kind == InsertReplyKind::kErr) {
+      RedisModule_ReplyWithError(ctx, "ERR index out of range");
+    } else {
+      RedisModule_ReplyWithLongLong(ctx, rep.len);
+    }
+  }
   if (changed) {
     NotifyJsonEvent(ctx, "json.arrinsert", argv[1]);
     RedisModule_ReplicateVerbatim(ctx);

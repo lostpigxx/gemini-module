@@ -40,14 +40,19 @@ std::vector<HybridHit> FuseHybridResults(
   std::sort(vec_ord.begin(), vec_ord.end(), vec_better);
 
   // Fast exact Top-K path for RRF when text_hits >> top_k + n_vec.
-  // Any text-only doc ranked beyond (top_k + n_vec) cannot enter Top-K because
-  // at least top_k higher-ranked text-only docs strictly dominate its RRF score.
-  const size_t keep = (top_k > 0) ? (top_k + n_vec) : 0;
-  if (cfg.method == FusionMethod::kRrf && top_k > 0 && n_text > keep) {
+  // Requires tw > 0 so text-only scores strictly decrease with rank (when tw == 0,
+  // all text-only docs tie at 0.0 and break ties lexicographically across all hits).
+  // Overflow-safe check avoids wrap-around when top_k is near UINT64_MAX.
+  const double rrf_tw = (std::isfinite(cfg.text_weight) && cfg.text_weight >= 0.0)
+                            ? cfg.text_weight
+                            : 1.0;
+  const bool use_rrf_topk =
+      (cfg.method == FusionMethod::kRrf && top_k > 0 && rrf_tw > 0.0 &&
+       top_k < n_text && n_vec < n_text - top_k);
+  if (use_rrf_topk) {
+    const size_t keep = top_k + n_vec;
     const double k = (std::isfinite(cfg.rrf_k) && cfg.rrf_k > 0.0) ? cfg.rrf_k : 60.0;
-    const double tw = (std::isfinite(cfg.text_weight) && cfg.text_weight >= 0.0)
-                          ? cfg.text_weight
-                          : 1.0;
+    const double tw = rrf_tw;
     const double vw = (std::isfinite(cfg.vector_weight) && cfg.vector_weight >= 0.0)
                           ? cfg.vector_weight
                           : 1.0;

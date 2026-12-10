@@ -76,8 +76,10 @@ static inline uint8_t MakeTag(JsonType t, uint8_t flags = 0) {
 // Bounded module-local short-key intern pool for CompactObjData.
 // Fixed capacity (4096 keys, <=24B each, ~144KB static memory, never freed):
 // - Zero memory leak (hard-capped).
-// - Zero lock / refcount overhead on Destroy() (safe under Redis lazyfree).
-// - Un-interned / long keys transparently stay in standard ObjectData.
+// - Zero lock / refcount overhead on Destroy() (safe under Redis lazyfree;
+//   Destroy/DestroyOwnedPayload never touch KeyInternPool()).
+// - Thread-safety contract: Intern/Find/Get are main-thread-only (Redis command
+//   execution and RDB save/load). Un-interned / long keys stay in standard ObjectData.
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -1161,14 +1163,16 @@ std::string_view JsonValue::ObjectKeyAt(uint32_t index) const {
   if (IsCompactObject()) {
     return KeyInternPool().Get(gen_.payload.cobj->KeyIds()[index]);
   }
-  return ObjectEntries()[index].KeyView();
+  ObjEntry* entries = ObjectEntries();
+  return entries ? entries[index].KeyView() : std::string_view{};
 }
 
 JsonValue* JsonValue::ObjectValueAt(uint32_t index) const {
   if (IsCompactObject()) {
     return &gen_.payload.cobj->Values()[index];
   }
-  return ObjectEntries()[index].value;
+  ObjEntry* entries = ObjectEntries();
+  return entries ? entries[index].value : nullptr;
 }
 
 JsonValue::ObjEntry* JsonValue::ObjectEntries() const {
