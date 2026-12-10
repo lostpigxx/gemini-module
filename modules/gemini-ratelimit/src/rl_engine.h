@@ -1,0 +1,96 @@
+#pragma once
+
+#include <cstdint>
+#include <queue>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "rl_types.h"
+
+namespace gemini_ratelimit {
+
+class QuotaLimiter {
+ public:
+  QuotaLimiter() = default;
+  ~QuotaLimiter() = default;
+
+  QuotaLimiter(const QuotaLimiter&) = default;
+  QuotaLimiter& operator=(const QuotaLimiter&) = default;
+  QuotaLimiter(QuotaLimiter&&) noexcept = default;
+  QuotaLimiter& operator=(QuotaLimiter&&) noexcept = default;
+
+  static RlErr ValidateRuleConfig(const RuleConfig& cfg);
+
+  RlErr SetRule(const RuleConfig& cfg, uint32_t max_rules = kDefaultMaxRulesPerKey);
+  RlErr DeleteRule(std::string_view name);
+  RlErr Reset(std::string_view rule_name, int64_t now_ms);
+
+  // Two-phase atomic acquire across one or more rules.
+  // If dry_run is true (RL.PEEK), evaluates without mutating state.
+  RlErr Acquire(const std::vector<RuleCost>& costs, std::string_view lease_id, int64_t lease_ttl_ms, int64_t now_ms,
+                bool dry_run, const LimiterLimits& limits, AcquireResult* out);
+
+  // Single-rule GCRA fast path (RL.THROTTLE). Auto-configures rule "default".
+  RlErr Throttle(int64_t limit, int64_t period_ms, int64_t burst, int64_t cost, int64_t now_ms, RuleEvalResult* out);
+
+  // Two-phase settlement: releases lease and adjusts rule quotas by ACTUAL or ADJUST.
+  RlErr Settle(std::string_view lease_id, SettleMode mode, const std::vector<SettleItem>& items, int64_t now_ms,
+               SettleResult* out);
+
+  // Early release of an active lease; if refund_all is true, refunds all reserved non-concurrency costs.
+  RlErr Release(std::string_view lease_id, bool refund_all, int64_t now_ms, SettleResult* out);
+
+  // Extend an active lease's TTL to now_ms + new_ttl_ms.
+  RlErr Renew(std::string_view lease_id, int64_t new_ttl_ms, int64_t now_ms, int64_t* new_expire_ms,
+              uint64_t* evicted_out = nullptr);
+
+  // Evict all leases with expire_ms <= now_ms. Returns number of evicted leases.
+  uint64_t EvictExpiredLeases(int64_t now_ms);
+
+  // Read-only inspection of all rules at now_ms.
+  std::vector<RuleInfo> Inspect(int64_t now_ms) const;
+
+  // Accessors for codec / testing / module callbacks.
+  const std::vector<Rule>& Rules() const { return rules_; }
+  const std::unordered_map<std::string, LeaseRecord>& Leases() const { return leases_; }
+  uint64_t NextLeaseSeq() const { return next_lease_seq_; }
+  size_t RuleCount() const { return rules_.size(); }
+  size_t ActiveLeaseCount() const { return leases_.size(); }
+  size_t MemoryUsage() const;
+
+  // Used by codec decoder to restore exact persisted state.
+  void Clear();
+  RlErr RestoreState(std::vector<Rule> rules, std::vector<LeaseRecord> leases, uint64_t next_seq);
+
+  QuotaLimiter* Clone() const;
+
+ private:
+  struct ExpiryEntry {
+    int64_t expire_ms = 0;
+    uint64_t seq = 0;
+    std::string lease_id;
+
+    bool operator>(const ExpiryEntry& other) const {
+      if (expire_ms != other.expire_ms) return expire_ms > other.expire_ms;
+      return seq > other.seq;
+    }
+  };
+
+  int FindRuleIndex(std::string_view name) const;
+  void RebuildExpiryHeap();
+  int64_t EarliestConcurrencyExpiry(std::string_view rule_name, int64_t now_ms) const;
+  int64_t LatestConcurrencyExpiry(std::string_view rule_name, int64_t now_ms) const;
+
+  static void EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, int64_t earliest_conc_exp,
+                           int64_t latest_conc_exp, RuleEvalResult* eval_out, RuleState* next_state);
+  static int64_t ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t* remaining_out);
+
+  std::vector<Rule> rules_;
+  std::unordered_map<std::string, LeaseRecord> leases_;
+  std::priority_queue<ExpiryEntry, std::vector<ExpiryEntry>, std::greater<ExpiryEntry>> expiry_heap_;
+  uint64_t next_lease_seq_ = 1;
+};
+
+}  // namespace gemini_ratelimit

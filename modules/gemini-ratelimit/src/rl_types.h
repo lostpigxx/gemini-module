@@ -1,0 +1,193 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace gemini_ratelimit {
+
+inline constexpr int64_t kTokenScale = 1000000LL;
+inline constexpr uint32_t kDefaultMaxRulesPerKey = 16;
+inline constexpr uint32_t kDefaultMaxLeasesPerKey = 4096;
+inline constexpr int64_t kDefaultLeaseTtlMs = 60000;
+inline constexpr size_t kDefaultAofChunkSize = 64 * 1024;
+
+enum class RuleType : uint8_t {
+  kGcra = 0,
+  kTokenBucket = 1,
+  kSlidingWindow = 2,
+  kConcurrency = 3,
+};
+
+inline const char* RuleTypeToString(RuleType t) {
+  switch (t) {
+    case RuleType::kGcra:
+      return "GCRA";
+    case RuleType::kTokenBucket:
+      return "TOKEN_BUCKET";
+    case RuleType::kSlidingWindow:
+      return "SLIDING_WINDOW";
+    case RuleType::kConcurrency:
+      return "CONCURRENCY";
+  }
+  return "UNKNOWN";
+}
+
+enum class RlErr : uint8_t {
+  kOk = 0,
+  kInvalidArg,
+  kRuleNotFound,
+  kDuplicateRule,
+  kTooManyRules,
+  kTooManyLeases,
+  kLeaseRequired,
+  kDuplicateLease,
+  kLeaseNotFound,
+  kLeaseExpired,
+  kCorruptData,
+  kUnsupportedVersion,
+};
+
+inline const char* RlErrToMessage(RlErr err) {
+  switch (err) {
+    case RlErr::kOk:
+      return "OK";
+    case RlErr::kInvalidArg:
+      return "ERR invalid ratelimit argument";
+    case RlErr::kRuleNotFound:
+      return "ERR ratelimit rule not found";
+    case RlErr::kDuplicateRule:
+      return "ERR duplicate ratelimit rule name";
+    case RlErr::kTooManyRules:
+      return "ERR max rules per key exceeded";
+    case RlErr::kTooManyLeases:
+      return "ERR max active leases per key exceeded";
+    case RlErr::kLeaseRequired:
+      return "ERR LEASE <id> is required when acquiring a CONCURRENCY rule";
+    case RlErr::kDuplicateLease:
+      return "ERR lease id already active";
+    case RlErr::kLeaseNotFound:
+      return "ERR lease id not found";
+    case RlErr::kLeaseExpired:
+      return "ERR lease already expired";
+    case RlErr::kCorruptData:
+      return "ERR corrupt ratelimit data";
+    case RlErr::kUnsupportedVersion:
+      return "ERR unsupported ratelimit encoding version";
+  }
+  return "ERR ratelimit error";
+}
+
+struct RuleConfig {
+  std::string name;
+  RuleType type = RuleType::kGcra;
+  // GCRA: limit = count per period, period_ms = period, burst = max burst capacity (>= 1)
+  // TOKEN_BUCKET: limit = capacity, refill_rate = refill per period, period_ms = period, max_debt = max negative tokens
+  // SLIDING_WINDOW: limit = max count per period, period_ms = window size
+  // CONCURRENCY: limit = max concurrent slots, default_ttl_ms = default lease ttl
+  int64_t limit = 0;
+  int64_t period_ms = 0;
+  int64_t burst = 0;
+  int64_t refill_rate = 0;
+  int64_t max_debt = 0;
+  int64_t default_ttl_ms = kDefaultLeaseTtlMs;
+};
+
+struct RuleState {
+  // GCRA
+  int64_t tat_us = 0;
+  // TOKEN_BUCKET
+  int64_t tokens_scaled = 0;
+  int64_t last_refill_ms = 0;
+  // SLIDING_WINDOW
+  int64_t window_start_ms = 0;
+  int64_t prev_count = 0;
+  int64_t curr_count = 0;
+  // CONCURRENCY
+  int64_t active_slots = 0;
+  // Common
+  bool initialized = false;
+};
+
+struct Rule {
+  RuleConfig config;
+  RuleState state;
+};
+
+struct RuleCost {
+  std::string rule_name;
+  int64_t cost = 0;
+};
+
+struct LeaseRuleEntry {
+  std::string rule_name;
+  int64_t reserved_cost = 0;
+  bool is_concurrency = false;
+};
+
+struct LeaseRecord {
+  std::string lease_id;
+  int64_t acquired_ms = 0;
+  int64_t expire_ms = 0;
+  uint64_t seq = 0;
+  std::vector<LeaseRuleEntry> entries;
+};
+
+struct RuleEvalResult {
+  std::string rule_name;
+  bool allowed = true;
+  int64_t limit = 0;
+  int64_t remaining = 0;
+  int64_t retry_after_ms = 0;
+  int64_t reset_after_ms = 0;
+};
+
+struct AcquireResult {
+  bool allowed = true;
+  std::string blocking_rule;
+  int64_t retry_after_ms = 0;
+  int64_t reset_after_ms = 0;
+  std::string lease_id;
+  uint64_t expired_leases_evicted = 0;
+  std::vector<RuleEvalResult> rules;
+};
+
+enum class SettleMode : uint8_t {
+  kActual = 0,
+  kAdjust = 1,
+};
+
+struct SettleItem {
+  std::string rule_name;
+  int64_t value = 0;  // actual cost (kActual) or signed delta (kAdjust)
+};
+
+struct SettleRuleDelta {
+  std::string rule_name;
+  int64_t delta = 0;  // negative = refunded, positive = extra debited
+  int64_t remaining = 0;
+};
+
+struct SettleResult {
+  bool settled = false;
+  std::string status;  // "settled", "not_found", "expired"
+  uint64_t expired_leases_evicted = 0;
+  std::vector<SettleRuleDelta> adjustments;
+};
+
+struct RuleInfo {
+  RuleConfig config;
+  int64_t remaining = 0;
+  int64_t reset_after_ms = 0;
+  int64_t active_slots = 0;
+  int64_t debt = 0;
+};
+
+struct LimiterLimits {
+  uint32_t max_rules = kDefaultMaxRulesPerKey;
+  uint32_t max_leases = kDefaultMaxLeasesPerKey;
+  int64_t default_lease_ttl_ms = kDefaultLeaseTtlMs;
+};
+
+}  // namespace gemini_ratelimit
