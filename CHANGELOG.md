@@ -4,6 +4,8 @@ All notable changes to `gemini-module` are documented in this file.
 
 ## [Unreleased]
 
+## [v1.5.1] - 2026-12-10
+
 ### Performance (`gemini-timeseries` & `gemini-search`)
 - **`gemini-timeseries` Memory & Aggregation Speedup**: Added Gorilla chunk `ShrinkToFit()` on seal/rebuild with 4 KiB boundary clamping (100k sine series memory **13.68 → 7.00 B/sample, -48.8%**, beating RedisTimeSeries 7.47 B/sample), upgraded `GorillaBitReader` to 64-bit MSB-first buffered decoding with streaming `ForEachSample`, and specialized simple aggregation fast paths (`AVG`/`SUM`/`MIN`/`MAX`/`RANGE`/`COUNT`/`FIRST`/`LAST`) with incremental bucket cursors (`TS.RANGE AGGREGATION avg` **861.6 → 1,618.7 QPS, 1.88× / 1.31× vs RTS**; `TS.MRANGE` **642.3 → 885.5 QPS, 1.38× / 1.04× vs RTS**).
 - **`gemini-search` Filtered HNSW KNN & FP32 Vector Throughput**: Added O(1) forward `NumericIndex::MatchesDoc` predicate pushdown and zero-copy `TagIndex::ForEachDocOr` for `TAG + NUMERIC` conjunctions, 4-way unrolled NEON/AVX2 `DotProduct` + precomputed FP32 Cosine `inv_norms_`, L1-resident `uint64_t` allowed bitset, `thread_local` heap reuse, top-K max-heap brute force, and neighbor prefetching (`Filtered HNSW ef=64` **3,130 → 8,616 QPS, 2.75× / 1.41× vs Redis Stack**; `Unfiltered HNSW FP32 ef=64` **7,182 → 8,614 QPS, +20.0%**).

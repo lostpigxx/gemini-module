@@ -1,6 +1,6 @@
 # gemini-module Post-v1.0.0 演进规划（Roadmap）
 
-> 基线版本：**`v1.0.0`**（2026-11-26）→ 最新正式版：**`v1.4.0`**（2026-12-08）→ `main` 演进中：**`v1.5.0`**（Redis 7.2.11 & Valkey 9.0.5 / 9.1.1，C++20 Clean-room）  
+> 基线版本：**`v1.0.0`**（2026-11-26）→ 最新正式版：**`v1.5.1`**（2026-12-10，Redis 7.2.11 & Valkey 9.0.5 / 9.1.1，C++20 Clean-room）  
 > 现有 6 个模块：`gemini-bloom`（BF/CF/CMS/Top-K/T-Digest）、`gemini-json`、`gemini-search`、`gemini-bitmap`（64-bit Roaring Bitmap）、`gemini-timeseries`（Time Series）、`gemini-graph`（Bi-Temporal Property Graph）
 
 ---
@@ -40,7 +40,7 @@
 
 ---
 
-## 三、v1.5（`main` 已合入，待发版）— 生态补齐、运维标准化与 AI Agent 图引擎
+## 三、v1.5 — 生态补齐、运维标准化、AI Agent 图引擎与性能优化（✅ 已发布 `v1.5.0` / `v1.5.1`）
 
 1. **✅ 运维标准化与集群安全增强（Phase 80，已完成）**
    - 全 6 模块接入标准 `RedisModule_Register*Config` + `RedisModule_LoadConfigs`，支持原生 `CONFIG GET/SET` 与 `CONFIG REWRITE` 持久化，同时保持 `FT.CONFIG` 与传统模块加载参数兼容。
