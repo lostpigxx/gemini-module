@@ -2,6 +2,7 @@
 
 #include "search_alloc.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -34,6 +35,35 @@ class TagIndex {
   std::vector<std::string> LookupOr(
       const std::vector<std::string>& values,
       bool case_sensitive = true) const;
+
+  // Zero-copy iteration over unique doc_ids matching any of `values`.
+  template <typename Fn>
+  void ForEachDocOr(const std::vector<std::string>& values,
+                    bool case_sensitive, Fn&& fn) const {
+    if (values.size() == 1) {
+      std::string key = NormalizeTag(values[0], case_sensitive);
+      auto it = postings_.find(key);
+      if (it == postings_.end()) return;
+      for (uint32_t did : it->second) {
+        fn(id_to_str_[did]);
+      }
+      return;
+    }
+    std::vector<uint32_t> merged;
+    for (const auto& v : values) {
+      std::string key = NormalizeTag(v, case_sensitive);
+      auto it = postings_.find(key);
+      if (it != postings_.end()) {
+        merged.insert(merged.end(), it->second.begin(), it->second.end());
+      }
+    }
+    if (merged.empty()) return;
+    std::sort(merged.begin(), merged.end());
+    merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+    for (uint32_t did : merged) {
+      fn(id_to_str_[did]);
+    }
+  }
   std::vector<std::string> AllTags() const;
   size_t NumTags() const;
   void Clear();

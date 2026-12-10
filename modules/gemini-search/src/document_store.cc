@@ -15,10 +15,10 @@ bool DocumentStore::Add(std::string doc_id,
                         std::string payload, bool has_payload,
                         int64_t expire_at_ms) {
   if (expire_at_ms < 0) expire_at_ms = 0;
-  gemini_search::RmStringMap<gemini_search::RmString> rm_fields;
+  FlatRmStringMap rm_fields;
   rm_fields.reserve(fields.size());
   for (const auto& [fk, fv] : fields) {
-    rm_fields.emplace(gemini_search::ToRmString(fk), gemini_search::ToRmString(fv));
+    rm_fields.emplace_unique(gemini_search::ToRmString(fk), gemini_search::ToRmString(fv));
   }
   gemini_search::RmString rm_payload = gemini_search::ToRmString(payload);
 
@@ -120,9 +120,8 @@ size_t DocumentStore::MemoryUsage(size_t sample_size) const {
   for (const auto& [k, doc] : docs_) {
     sampled += sizeof(std::pair<const gemini_search::RmString, Document>) + sizeof(void*);
     sampled += k.capacity() + doc.id.capacity() + doc.payload.capacity();
-    sampled += doc.fields.bucket_count() * sizeof(void*);
+    sampled += doc.fields.capacity() * sizeof(FlatRmStringMap::value_type);
     for (const auto& [fk, fv] : doc.fields) {
-      sampled += sizeof(std::pair<const gemini_search::RmString, gemini_search::RmString>) + sizeof(void*);
       sampled += fk.capacity() + fv.capacity();
     }
     if (++count >= limit) break;

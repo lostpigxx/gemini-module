@@ -72,6 +72,7 @@ class HnswIndex : public VectorIndexBase {
 
   // Dense node storage indexed by uint32_t node_id (allocated via RedisModule_Alloc)
   gemini_search::RmVector<float> vectors_;
+  gemini_search::RmVector<float> inv_norms_;  // Precomputed 1/||v|| for FP32 Cosine
   gemini_search::RmVector<uint8_t> sq8_vectors_;
   gemini_search::RmVector<Sq8Meta> sq8_meta_;
   gemini_search::RmVector<uint16_t> fp16_vectors_;
@@ -85,14 +86,19 @@ class HnswIndex : public VectorIndexBase {
   gemini_search::RmUnorderedMap<std::string, uint32_t> id_to_node_;
 
   int RandomLevel(const std::string& doc_id) const;
+  float ComputeInvNorm(const float* v) const;
   float DistanceTo(const float* query, const uint64_t* query_bq, uint32_t node_id) const;
+  float DistanceToFast(const float* query, float query_inv_norm,
+                       const uint64_t* query_bq, uint32_t node_id) const;
+  void PrefetchNodeVector(uint32_t node_id) const;
   float RerankDistanceTo(const float* query, uint32_t node_id) const;
 
-  uint32_t GreedySearchLayer(const float* query, const uint64_t* query_bq,
+  uint32_t GreedySearchLayer(const float* query, float query_inv_norm,
+                             const uint64_t* query_bq,
                              uint32_t entry, int layer) const;
   std::vector<std::pair<float, uint32_t>> SearchLayer(
-      const float* query, const uint64_t* query_bq, uint32_t entry,
-      size_t ef, int layer) const;
+      const float* query, float query_inv_norm, const uint64_t* query_bq,
+      uint32_t entry, size_t ef, int layer) const;
   gemini_search::RmVector<uint32_t> SelectNeighbors(
       const float* query, const uint64_t* query_bq,
       const gemini_search::RmVector<uint32_t>& candidates,

@@ -81,6 +81,18 @@ uint32_t TsChunk::PayloadBytes() const {
   return uncomp_count_ * static_cast<uint32_t>(sizeof(Sample));
 }
 
+void TsChunk::ShrinkToFit() {
+  if (encoding_ == ChunkEncoding::kCompressed) {
+    GorillaShrinkToFit(&gorilla_);
+  } else if (uncomp_data_ && uncomp_count_ > 0 && uncomp_cap_ > uncomp_count_) {
+    Sample* nb = static_cast<Sample*>(RMRealloc(uncomp_data_, static_cast<size_t>(uncomp_count_) * sizeof(Sample)));
+    if (nb) {
+      uncomp_data_ = nb;
+      uncomp_cap_ = uncomp_count_;
+    }
+  }
+}
+
 size_t TsChunk::MemoryUsage() const {
   size_t total = sizeof(TsChunk);
   if (encoding_ == ChunkEncoding::kCompressed) {
@@ -93,7 +105,7 @@ size_t TsChunk::MemoryUsage() const {
 
 bool TsChunk::Append(int64_t ts, double val) {
   if (encoding_ == ChunkEncoding::kCompressed) {
-    if (!GorillaAppend(&gorilla_, ts, val)) return false;
+    if (!GorillaAppend(&gorilla_, ts, val, max_bytes_)) return false;
   } else {
     if (uncomp_count_ >= uncomp_cap_) {
       uint32_t max_elems = std::max<uint32_t>(1, max_bytes_ / static_cast<uint32_t>(sizeof(Sample)));
@@ -126,12 +138,13 @@ bool TsChunk::RebuildFromSamples(const Sample* samples, size_t n) {
     uint32_t init_cap = std::min<uint32_t>(max_bytes_, std::max<uint32_t>(64, static_cast<uint32_t>(n * 4)));
     GorillaInit(&tmp, init_cap);
     for (size_t i = 0; i < n; i++) {
-      if (!GorillaAppend(&tmp, samples[i].ts, samples[i].val)) {
+      if (!GorillaAppend(&tmp, samples[i].ts, samples[i].val, max_bytes_)) {
         GorillaDestroy(&tmp);
         return false;
       }
       new_summary.AddSample(samples[i].ts, samples[i].val);
     }
+    GorillaShrinkToFit(&tmp);
     GorillaDestroy(&gorilla_);
     gorilla_ = tmp;
     summary_ = new_summary;

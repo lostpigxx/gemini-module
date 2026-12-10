@@ -74,18 +74,33 @@ __attribute__((target("avx2,fma"))) float CosineDistanceAvx2(const float* a, con
   return 1.0f - dot / denom;
 }
 
-__attribute__((target("avx2,fma"))) float InnerProductDistanceAvx2(const float* a, const float* b,
-                                                                   size_t dim) {
+__attribute__((target("avx2,fma"))) float DotProductAvx2(const float* a, const float* b,
+                                                         size_t dim) {
   size_t i = 0;
-  __m256 acc = _mm256_setzero_ps();
-  for (; i + 7 < dim; i += 8) {
-    acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  __m256 acc2 = _mm256_setzero_ps();
+  __m256 acc3 = _mm256_setzero_ps();
+  for (; i + 31 < dim; i += 32) {
+    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+    acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), acc2);
+    acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), acc3);
   }
-  float dot = HSum256(acc);
+  acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+  for (; i + 7 < dim; i += 8) {
+    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+  }
+  float dot = HSum256(acc0);
   for (; i < dim; i++) {
     dot += a[i] * b[i];
   }
-  return -dot;
+  return dot;
+}
+
+__attribute__((target("avx2,fma"))) float InnerProductDistanceAvx2(const float* a, const float* b,
+                                                                   size_t dim) {
+  return -DotProductAvx2(a, b, dim);
 }
 
 }  // namespace
@@ -195,23 +210,27 @@ float CosineDistance(const float* a, const float* b, size_t dim) {
   return 1.0f - dot / denom;
 }
 
-float InnerProductDistance(const float* a, const float* b, size_t dim) {
+float DotProduct(const float* a, const float* b, size_t dim) {
   size_t i = 0;
   float dot = 0.0f;
 #if defined(GEMINI_SIMD_NEON)
   float32x4_t acc0 = vdupq_n_f32(0.0f);
   float32x4_t acc1 = vdupq_n_f32(0.0f);
-  for (; i + 7 < dim; i += 8) {
+  float32x4_t acc2 = vdupq_n_f32(0.0f);
+  float32x4_t acc3 = vdupq_n_f32(0.0f);
+  for (; i + 15 < dim; i += 16) {
     acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
     acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    acc2 = vfmaq_f32(acc2, vld1q_f32(a + i + 8), vld1q_f32(b + i + 8));
+    acc3 = vfmaq_f32(acc3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
   }
-  acc0 = vaddq_f32(acc0, acc1);
+  acc0 = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
   for (; i + 3 < dim; i += 4) {
     acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
   }
   dot = vaddvq_f32(acc0);
 #elif defined(GEMINI_X86_RUNTIME_AVX2)
-  if (CpuSupportsAvx2Fma()) return InnerProductDistanceAvx2(a, b, dim);
+  if (CpuSupportsAvx2Fma()) return DotProductAvx2(a, b, dim);
   float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
   for (; i + 3 < dim; i += 4) {
     s0 += a[i] * b[i];
@@ -233,7 +252,15 @@ float InnerProductDistance(const float* a, const float* b, size_t dim) {
   for (; i < dim; i++) {
     dot += a[i] * b[i];
   }
-  return -dot;
+  return dot;
+}
+
+float VectorNormSq(const float* a, size_t dim) {
+  return DotProduct(a, a, dim);
+}
+
+float InnerProductDistance(const float* a, const float* b, size_t dim) {
+  return -DotProduct(a, b, dim);
 }
 
 float Float16ToFloat32(uint16_t h) {

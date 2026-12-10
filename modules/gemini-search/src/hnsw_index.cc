@@ -71,6 +71,59 @@ float HnswIndex::RerankDistanceTo(const float* query, uint32_t node_id) const {
   return DistanceTo(query, nullptr, node_id);
 }
 
+float HnswIndex::ComputeInvNorm(const float* v) const {
+  if (metric_ != DistanceMetric::kCosine || quantization_ != VectorQuantization::kNone) {
+    return 0.0f;
+  }
+  float nsq = VectorNormSq(v, dim_);
+  return (nsq > 0.0f) ? (1.0f / std::sqrt(nsq)) : 0.0f;
+}
+
+void HnswIndex::PrefetchNodeVector(uint32_t node_id) const {
+  if (quantization_ == VectorQuantization::kNone) {
+    const float* p = vectors_.data() + static_cast<size_t>(node_id) * dim_;
+    __builtin_prefetch(p, 0, 1);
+    if (dim_ > 16) __builtin_prefetch(p + 16, 0, 1);
+    if (dim_ > 32) __builtin_prefetch(p + 32, 0, 1);
+    if (metric_ == DistanceMetric::kCosine) {
+      __builtin_prefetch(inv_norms_.data() + node_id, 0, 1);
+    }
+  } else if (quantization_ == VectorQuantization::kSq8) {
+    __builtin_prefetch(sq8_vectors_.data() + static_cast<size_t>(node_id) * dim_, 0, 1);
+    __builtin_prefetch(sq8_meta_.data() + node_id, 0, 1);
+  } else if (quantization_ == VectorQuantization::kBq) {
+    __builtin_prefetch(bq_vectors_.data() + static_cast<size_t>(node_id) * bq_words_, 0, 1);
+  }
+}
+
+float HnswIndex::DistanceToFast(const float* query, float query_inv_norm,
+                                const uint64_t* query_bq, uint32_t node_id) const {
+  if (quantization_ == VectorQuantization::kNone) {
+    const float* v = vectors_.data() + static_cast<size_t>(node_id) * dim_;
+    if (metric_ == DistanceMetric::kCosine) {
+      float scale = query_inv_norm * inv_norms_[node_id];
+      if (scale == 0.0f) return 1.0f;
+      return 1.0f - DotProduct(query, v, dim_) * scale;
+    }
+    if (metric_ == DistanceMetric::kL2) {
+      return L2Distance(query, v, dim_);
+    }
+    return -DotProduct(query, v, dim_);
+  }
+  if (quantization_ == VectorQuantization::kSq8) {
+    return Sq8Distance(query, sq8_vectors_.data() + static_cast<size_t>(node_id) * dim_,
+                       sq8_meta_[node_id], dim_, metric_);
+  }
+  if (query_bq) {
+    return BqHammingDistance(
+        query_bq, bq_vectors_.data() + static_cast<size_t>(node_id) * bq_words_, dim_);
+  }
+  BqQueryBuf buf;
+  buf.Init(query, dim_, bq_words_, quantization_);
+  return BqHammingDistance(
+      buf.ptr, bq_vectors_.data() + static_cast<size_t>(node_id) * bq_words_, dim_);
+}
+
 float HnswIndex::DistanceTo(const float* query, const uint64_t* query_bq,
                             uint32_t node_id) const {
   if (node_id >= alive_.size() || !alive_[node_id]) {
@@ -93,16 +146,22 @@ float HnswIndex::DistanceTo(const float* query, const uint64_t* query_bq,
   return dist_fn_(query, vectors_.data() + static_cast<size_t>(node_id) * dim_, dim_);
 }
 
-uint32_t HnswIndex::GreedySearchLayer(const float* query, const uint64_t* query_bq,
+uint32_t HnswIndex::GreedySearchLayer(const float* query, float query_inv_norm,
+                                      const uint64_t* query_bq,
                                       uint32_t entry, int layer) const {
   uint32_t cur = entry;
-  float cur_dist = DistanceTo(query, query_bq, cur);
+  float cur_dist = alive_[cur] ? DistanceToFast(query, query_inv_norm, query_bq, cur)
+                               : std::numeric_limits<float>::max();
   while (true) {
     bool improved = false;
     if (layer < static_cast<int>(neighbors_[cur].size())) {
-      for (uint32_t nb_id : neighbors_[cur][static_cast<size_t>(layer)]) {
+      const auto& nb_list = neighbors_[cur][static_cast<size_t>(layer)];
+      const size_t n_nb = nb_list.size();
+      for (size_t i = 0; i < n_nb; ++i) {
+        if (i + 1 < n_nb) PrefetchNodeVector(nb_list[i + 1]);
+        uint32_t nb_id = nb_list[i];
         if (!alive_[nb_id]) continue;
-        float d = DistanceTo(query, query_bq, nb_id);
+        float d = DistanceToFast(query, query_inv_norm, query_bq, nb_id);
         if (d < cur_dist) {
           cur_dist = d;
           cur = nb_id;
@@ -116,19 +175,18 @@ uint32_t HnswIndex::GreedySearchLayer(const float* query, const uint64_t* query_
 }
 
 std::vector<std::pair<float, uint32_t>> HnswIndex::SearchLayer(
-    const float* query, const uint64_t* query_bq, uint32_t entry,
-    size_t ef, int layer) const {
+    const float* query, float query_inv_norm, const uint64_t* query_bq,
+    uint32_t entry, size_t ef, int layer) const {
   using Pair = std::pair<float, uint32_t>;
   auto cmp_min = [](const Pair& a, const Pair& b) { return a.first > b.first; };
   auto cmp_max = [](const Pair& a, const Pair& b) { return a.first < b.first; };
 
-  std::priority_queue<Pair, std::vector<Pair>, decltype(cmp_min)> candidates(cmp_min);
-  std::priority_queue<Pair, std::vector<Pair>, decltype(cmp_max)> result(cmp_max);
-
-  // Thread-local zero-allocation visited-epoch buffer (safe for concurrent readers)
-  struct ThreadVisited {
+  // Thread-local zero-allocation heap buffers & visited-epoch buffer (safe for concurrent readers)
+  struct ThreadSearchBuf {
     std::vector<uint32_t> epoch;
     uint32_t cur = 0;
+    std::vector<Pair> cand_heap;
+    std::vector<Pair> res_heap;
     uint32_t Next(size_t n) {
       if (epoch.size() < n) epoch.resize(n, 0);
       if (cur == std::numeric_limits<uint32_t>::max()) {
@@ -140,47 +198,69 @@ std::vector<std::pair<float, uint32_t>> HnswIndex::SearchLayer(
       return cur;
     }
   };
-  thread_local ThreadVisited tv;
-  const uint32_t epoch = tv.Next(alive_.size());
-  float entry_dist = DistanceTo(query, query_bq, entry);
-  candidates.push({entry_dist, entry});
-  result.push({entry_dist, entry});
-  tv.epoch[entry] = epoch;
+  thread_local ThreadSearchBuf tb;
+  const uint32_t epoch = tb.Next(alive_.size());
+  auto& candidates = tb.cand_heap;
+  auto& result = tb.res_heap;
+  candidates.clear();
+  result.clear();
+
+  float entry_dist = alive_[entry] ? DistanceToFast(query, query_inv_norm, query_bq, entry)
+                                   : std::numeric_limits<float>::max();
+  candidates.push_back({entry_dist, entry});
+  result.push_back({entry_dist, entry});
+  tb.epoch[entry] = epoch;
 
   size_t hops = 0;
   while (!candidates.empty()) {
     if ((++hops & 255) == 0 && gemini_search::IsQueryTimedOut()) break;
-    auto [c_dist, c_id] = candidates.top();
-    candidates.pop();
+    std::pop_heap(candidates.begin(), candidates.end(), cmp_min);
+    auto [c_dist, c_id] = candidates.back();
+    candidates.pop_back();
 
-    float worst_result = result.top().first;
+    float worst_result = result.front().first;
     if (c_dist > worst_result) break;
 
     if (layer >= static_cast<int>(neighbors_[c_id].size())) continue;
     const auto& nb_list = neighbors_[c_id][static_cast<size_t>(layer)];
-    for (uint32_t nb_id : nb_list) {
-      if (tv.epoch[nb_id] == epoch) continue;
-      tv.epoch[nb_id] = epoch;
+    const size_t n_nb = nb_list.size();
+    const uint32_t* nb_data = nb_list.data();
+    uint32_t* ep_data = tb.epoch.data();
+
+    for (size_t i = 0; i < n_nb; ++i) {
+      if (i + 2 < n_nb) {
+        __builtin_prefetch(ep_data + nb_data[i + 2], 0, 1);
+      }
+      if (i + 1 < n_nb) {
+        uint32_t next_nb = nb_data[i + 1];
+        if (ep_data[next_nb] != epoch) {
+          PrefetchNodeVector(next_nb);
+        }
+      }
+      uint32_t nb_id = nb_data[i];
+      if (ep_data[nb_id] == epoch) continue;
+      ep_data[nb_id] = epoch;
       if (!alive_[nb_id]) continue;
 
-      float n_dist = DistanceTo(query, query_bq, nb_id);
-      worst_result = result.top().first;
+      float n_dist = DistanceToFast(query, query_inv_norm, query_bq, nb_id);
+      worst_result = result.front().first;
 
       if (n_dist < worst_result || result.size() < ef) {
-        candidates.push({n_dist, nb_id});
-        result.push({n_dist, nb_id});
-        if (result.size() > ef) result.pop();
+        candidates.push_back({n_dist, nb_id});
+        std::push_heap(candidates.begin(), candidates.end(), cmp_min);
+        result.push_back({n_dist, nb_id});
+        std::push_heap(result.begin(), result.end(), cmp_max);
+        if (result.size() > ef) {
+          std::pop_heap(result.begin(), result.end(), cmp_max);
+          result.pop_back();
+        }
       }
     }
   }
 
-  std::vector<Pair> out;
-  out.reserve(result.size());
-  while (!result.empty()) {
-    out.push_back(result.top());
-    result.pop();
-  }
-  std::reverse(out.begin(), out.end());
+  std::vector<Pair> out(result.begin(), result.end());
+  std::sort(out.begin(), out.end(),
+            [](const Pair& a, const Pair& b) { return a.first < b.first; });
   return out;
 }
 
@@ -239,6 +319,9 @@ void HnswIndex::Add(const std::string& doc_id, const float* data) {
     } else {
       std::memcpy(vectors_.data() + static_cast<size_t>(nid) * dim_, data,
                   dim_ * sizeof(float));
+      if (metric_ == DistanceMetric::kCosine) {
+        inv_norms_[nid] = ComputeInvNorm(data);
+      }
     }
   } else {
     nid = static_cast<uint32_t>(alive_.size());
@@ -266,6 +349,9 @@ void HnswIndex::Add(const std::string& doc_id, const float* data) {
       }
     } else {
       vectors_.insert(vectors_.end(), data, data + dim_);
+      if (metric_ == DistanceMetric::kCosine) {
+        inv_norms_.push_back(ComputeInvNorm(data));
+      }
     }
   }
   id_to_node_[doc_id] = nid;
@@ -282,14 +368,18 @@ void HnswIndex::Add(const std::string& doc_id, const float* data) {
       (quantization_ == VectorQuantization::kBq)
           ? (bq_vectors_.data() + static_cast<size_t>(nid) * bq_words_)
           : nullptr;
+  const float data_inv_norm =
+      (metric_ == DistanceMetric::kCosine && quantization_ == VectorQuantization::kNone)
+          ? inv_norms_[nid]
+          : 0.0f;
 
   for (int lc = max_level_; lc > level; lc--) {
-    cur_entry = GreedySearchLayer(data, data_bq, cur_entry, lc);
+    cur_entry = GreedySearchLayer(data, data_inv_norm, data_bq, cur_entry, lc);
   }
 
   std::vector<float> tmp_nb_vec;
   for (int lc = std::min(level, max_level_); lc >= 0; lc--) {
-    auto candidates = SearchLayer(data, data_bq, cur_entry, ef_construction_, lc);
+    auto candidates = SearchLayer(data, data_inv_norm, data_bq, cur_entry, ef_construction_, lc);
     size_t max_conn = (lc == 0) ? m_max0_ : m_;
 
     // candidates are already sorted ascending by distance from SearchLayer
@@ -407,6 +497,7 @@ void HnswIndex::Compact() {
   }
 
   gemini_search::RmVector<float> new_vectors;
+  gemini_search::RmVector<float> new_inv_norms;
   gemini_search::RmVector<uint8_t> new_sq8_vectors;
   gemini_search::RmVector<Sq8Meta> new_sq8_meta;
   gemini_search::RmVector<uint16_t> new_fp16_vectors;
@@ -414,6 +505,7 @@ void HnswIndex::Compact() {
 
   if (quantization_ == VectorQuantization::kNone) {
     new_vectors.resize(new_n * dim_);
+    if (metric_ == DistanceMetric::kCosine) new_inv_norms.resize(new_n);
   } else if (quantization_ == VectorQuantization::kSq8) {
     new_sq8_vectors.resize(new_n * dim_);
     new_sq8_meta.resize(new_n);
@@ -441,6 +533,9 @@ void HnswIndex::Compact() {
     if (quantization_ == VectorQuantization::kNone) {
       std::memcpy(new_vectors.data() + static_cast<size_t>(ni) * dim_,
                   vectors_.data() + old_i * dim_, dim_ * sizeof(float));
+      if (metric_ == DistanceMetric::kCosine) {
+        new_inv_norms[ni] = inv_norms_[old_i];
+      }
     } else if (quantization_ == VectorQuantization::kSq8) {
       std::memcpy(new_sq8_vectors.data() + static_cast<size_t>(ni) * dim_,
                   sq8_vectors_.data() + old_i * dim_, dim_ * sizeof(uint8_t));
@@ -477,6 +572,7 @@ void HnswIndex::Compact() {
   }
 
   vectors_.swap(new_vectors);
+  inv_norms_.swap(new_inv_norms);
   sq8_vectors_.swap(new_sq8_vectors);
   sq8_meta_.swap(new_sq8_meta);
   fp16_vectors_.swap(new_fp16_vectors);
@@ -516,10 +612,11 @@ std::vector<KnnResult> HnswIndex::KnnQueryEf(const float* query, size_t k,
 
   BqQueryBuf qbq;
   qbq.Init(query, dim_, bq_words_, quantization_);
+  const float q_inv_norm = ComputeInvNorm(query);
 
   uint32_t cur = entry_point_;
   for (int lc = max_level_; lc > 0; lc--) {
-    cur = GreedySearchLayer(query, qbq.ptr, cur, lc);
+    cur = GreedySearchLayer(query, q_inv_norm, qbq.ptr, cur, lc);
   }
 
   const bool do_rerank =
@@ -531,7 +628,7 @@ std::vector<KnnResult> HnswIndex::KnnQueryEf(const float* query, size_t k,
   }
 
   size_t ef = std::max(ef_runtime > 0 ? ef_runtime : ef_runtime_, cand_k);
-  auto candidates = SearchLayer(query, qbq.ptr, cur, ef, 0);
+  auto candidates = SearchLayer(query, q_inv_norm, qbq.ptr, cur, ef, 0);
 
   if (do_rerank) {
     std::vector<KnnResult> reranked;
@@ -596,45 +693,104 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
 
   const bool do_rerank =
       (quantization_ == VectorQuantization::kBq && rerank_ != VectorRerankType::kNone);
+  const float q_inv_norm = ComputeInvNorm(query);
 
-  auto brute_force = [&](const std::vector<uint32_t>* resolved_nids) -> std::vector<KnnResult> {
+  using Pair = std::pair<float, uint32_t>;
+  auto cmp_min = [](const Pair& a, const Pair& b) { return a.first > b.first; };
+  auto cmp_max = [](const Pair& a, const Pair& b) { return a.first < b.first; };
+
+  // Thread-local zero-allocation buffers for filtered search
+  struct ThreadFilteredBuf {
+    std::vector<uint64_t> allowed_bits;
+    std::vector<uint32_t> touched_words;
+    std::vector<uint32_t> valid_nids;
+    std::vector<uint32_t> visited_epoch;
+    uint32_t cur_epoch = 0;
+    std::vector<Pair> frontier;
+    std::vector<Pair> filtered;
+
+    void PrepareAllowed(size_t n_nodes) {
+      size_t n_words = (n_nodes + 63U) >> 6;
+      if (allowed_bits.size() < n_words) {
+        allowed_bits.resize(n_words, 0ULL);
+      }
+      for (uint32_t w : touched_words) {
+        allowed_bits[w] = 0ULL;
+      }
+      touched_words.clear();
+      valid_nids.clear();
+    }
+
+    inline bool MarkAllowed(uint32_t nid) {
+      uint32_t w = nid >> 6;
+      uint64_t mask = 1ULL << (nid & 63U);
+      uint64_t prev = allowed_bits[w];
+      if (prev & mask) return false;
+      if (prev == 0ULL) touched_words.push_back(w);
+      allowed_bits[w] = prev | mask;
+      return true;
+    }
+
+    inline bool IsAllowed(uint32_t nid) const {
+      return ((allowed_bits[nid >> 6] >> (nid & 63U)) & 1ULL) != 0ULL;
+    }
+
+    uint32_t NextVisitedEpoch(size_t n_nodes) {
+      if (visited_epoch.size() < n_nodes) visited_epoch.resize(n_nodes, 0);
+      if (cur_epoch == std::numeric_limits<uint32_t>::max()) {
+        std::fill(visited_epoch.begin(), visited_epoch.end(), 0);
+        cur_epoch = 1;
+      } else {
+        cur_epoch++;
+      }
+      return cur_epoch;
+    }
+  };
+  thread_local ThreadFilteredBuf fb;
+
+  auto brute_force = [&](const std::vector<uint32_t>& nids) -> std::vector<KnnResult> {
+    if (nids.empty()) return {};
     BqQueryBuf qbq;
     if (!do_rerank) qbq.Init(query, dim_, bq_words_, quantization_);
 
-    std::vector<KnnResult> results;
-    if (resolved_nids) {
-      results.reserve(resolved_nids->size());
-      for (uint32_t nid : *resolved_nids) {
-        float d = do_rerank ? RerankDistanceTo(query, nid)
-                            : DistanceTo(query, qbq.ptr, nid);
-        results.push_back({doc_ids_[nid], d});
-      }
-    } else {
-      results.reserve(candidates.size());
-      for (const auto& doc_id : candidates) {
-        auto it = id_to_node_.find(doc_id);
-        if (it == id_to_node_.end()) continue;
-        float d = do_rerank ? RerankDistanceTo(query, it->second)
-                            : DistanceTo(query, qbq.ptr, it->second);
-        results.push_back({doc_id, d});
+    auto& topk = fb.filtered;
+    topk.clear();
+    if (topk.capacity() < k) topk.reserve(k);
+
+    const size_t n_nids = nids.size();
+    const uint32_t* nid_ptr = nids.data();
+    for (size_t i = 0; i < n_nids; ++i) {
+      if (i + 2 < n_nids) PrefetchNodeVector(nid_ptr[i + 2]);
+      uint32_t nid = nid_ptr[i];
+      float d = do_rerank ? RerankDistanceTo(query, nid)
+                          : DistanceToFast(query, q_inv_norm, qbq.ptr, nid);
+      if (topk.size() < k) {
+        topk.push_back({d, nid});
+        if (topk.size() == k) {
+          std::make_heap(topk.begin(), topk.end(), cmp_max);
+        }
+      } else if (d < topk.front().first) {
+        std::pop_heap(topk.begin(), topk.end(), cmp_max);
+        topk.back() = {d, nid};
+        std::push_heap(topk.begin(), topk.end(), cmp_max);
       }
     }
-    size_t n = std::min(k, results.size());
-    std::partial_sort(results.begin(), results.begin() + static_cast<ptrdiff_t>(n),
-                      results.end(),
-                      [](const KnnResult& a, const KnnResult& b) {
-                        return a.score < b.score;
-                      });
-    results.resize(n);
+    std::sort(topk.begin(), topk.end(),
+              [](const Pair& a, const Pair& b) { return a.first < b.first; });
+    std::vector<KnnResult> results;
+    results.reserve(topk.size());
+    for (const auto& [dist, nid] : topk) {
+      results.push_back({doc_ids_[nid], dist});
+    }
     return results;
   };
 
   // Adaptive selectivity threshold:
-  // For small candidate sets (< 512) or low selectivity (< 5%) or small graphs (< 1024),
-  // direct brute-force over candidates is faster and 100% exact.
-  constexpr size_t kBruteForceMaxCands = 512;
+  // With 4-way SIMD dot product + zero-string-copy top-k heap, direct brute-force over
+  // up to 768 candidates (or < 8% selectivity) is both faster and 100% exact.
+  constexpr size_t kBruteForceMaxCands = 768;
   constexpr size_t kMinGraphSizeForFilteredHnsw = 1024;
-  constexpr double kMinSelectivityForFilteredHnsw = 0.05;
+  constexpr double kMinSelectivityForFilteredHnsw = 0.08;
 
   double est_selectivity =
       static_cast<double>(std::min(candidates.size(), live_count_)) /
@@ -642,55 +798,43 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
   if (live_count_ < kMinGraphSizeForFilteredHnsw ||
       candidates.size() <= kBruteForceMaxCands ||
       est_selectivity < kMinSelectivityForFilteredHnsw) {
-    return brute_force(nullptr);
+    fb.valid_nids.clear();
+    fb.valid_nids.reserve(candidates.size());
+    for (const auto& doc_id : candidates) {
+      auto it = id_to_node_.find(doc_id);
+      if (it == id_to_node_.end()) continue;
+      uint32_t nid = it->second;
+      if (nid < alive_.size() && alive_[nid]) {
+        fb.valid_nids.push_back(nid);
+      }
+    }
+    return brute_force(fb.valid_nids);
   }
 
-  // Thread-local zero-allocation epoch-stamped allowed set & visited set
-  struct ThreadEpochBuf {
-    std::vector<uint32_t> epoch;
-    uint32_t cur = 0;
-    uint32_t Next(size_t n) {
-      if (epoch.size() < n) epoch.resize(n, 0);
-      if (cur == std::numeric_limits<uint32_t>::max()) {
-        std::fill(epoch.begin(), epoch.end(), 0);
-        cur = 1;
-      } else {
-        cur++;
-      }
-      return cur;
-    }
-  };
-  thread_local ThreadEpochBuf allowed_buf;
-  thread_local ThreadEpochBuf visited_buf;
-
-  const uint32_t allow_epoch = allowed_buf.Next(alive_.size());
-  size_t valid_cands = 0;
-  std::vector<uint32_t> valid_nids;
-  valid_nids.reserve(std::min(candidates.size(), live_count_));
+  fb.PrepareAllowed(alive_.size());
   for (const auto& doc_id : candidates) {
     auto it = id_to_node_.find(doc_id);
     if (it == id_to_node_.end()) continue;
     uint32_t nid = it->second;
-    if (nid < alive_.size() && alive_[nid] && allowed_buf.epoch[nid] != allow_epoch) {
-      allowed_buf.epoch[nid] = allow_epoch;
-      valid_nids.push_back(nid);
-      valid_cands++;
+    if (nid < alive_.size() && alive_[nid] && fb.MarkAllowed(nid)) {
+      fb.valid_nids.push_back(nid);
     }
   }
+  const size_t valid_cands = fb.valid_nids.size();
   if (valid_cands == 0) return {};
 
   double actual_sel = static_cast<double>(valid_cands) / static_cast<double>(live_count_);
   if (valid_cands <= kBruteForceMaxCands || actual_sel < kMinSelectivityForFilteredHnsw) {
-    return brute_force(&valid_nids);
+    return brute_force(fb.valid_nids);
   }
 
-  // Filtered HNSW graph traversal (uses BQ Hamming if quantized, with optional rerank)
+  // Filtered HNSW graph traversal with compact uint64_t L1-resident allowed bitset
   BqQueryBuf qbq;
   qbq.Init(query, dim_, bq_words_, quantization_);
 
   uint32_t cur = entry_point_;
   for (int lc = max_level_; lc > 0; lc--) {
-    cur = GreedySearchLayer(query, qbq.ptr, cur, lc);
+    cur = GreedySearchLayer(query, q_inv_norm, qbq.ptr, cur, lc);
   }
 
   size_t cand_k = k;
@@ -705,43 +849,63 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
       std::ceil(static_cast<double>(target_ef) / std::max(actual_sel, 0.05)));
   max_expansions = std::min(live_count_, std::max(max_expansions * 2, target_ef * 4));
 
-  using Pair = std::pair<float, uint32_t>;
-  auto cmp_min = [](const Pair& a, const Pair& b) { return a.first > b.first; };
-  auto cmp_max = [](const Pair& a, const Pair& b) { return a.first < b.first; };
-  std::priority_queue<Pair, std::vector<Pair>, decltype(cmp_min)> frontier(cmp_min);
-  std::priority_queue<Pair, std::vector<Pair>, decltype(cmp_max)> filtered(cmp_max);
+  auto& frontier = fb.frontier;
+  auto& filtered = fb.filtered;
+  frontier.clear();
+  filtered.clear();
 
-  const uint32_t visit_epoch = visited_buf.Next(alive_.size());
-  float entry_dist = DistanceTo(query, qbq.ptr, cur);
-  frontier.push({entry_dist, cur});
-  visited_buf.epoch[cur] = visit_epoch;
-  if (allowed_buf.epoch[cur] == allow_epoch) {
-    filtered.push({entry_dist, cur});
+  const uint32_t visit_epoch = fb.NextVisitedEpoch(alive_.size());
+  uint32_t* vis_data = fb.visited_epoch.data();
+  float entry_dist = alive_[cur] ? DistanceToFast(query, q_inv_norm, qbq.ptr, cur)
+                                 : std::numeric_limits<float>::max();
+  frontier.push_back({entry_dist, cur});
+  vis_data[cur] = visit_epoch;
+  if (fb.IsAllowed(cur)) {
+    filtered.push_back({entry_dist, cur});
   }
 
   size_t expanded = 0;
   while (!frontier.empty() && expanded < max_expansions) {
-    auto [c_dist, c_id] = frontier.top();
-    frontier.pop();
+    std::pop_heap(frontier.begin(), frontier.end(), cmp_min);
+    auto [c_dist, c_id] = frontier.back();
+    frontier.pop_back();
     expanded++;
 
-    if (filtered.size() >= target_ef && c_dist > filtered.top().first) {
+    if (filtered.size() >= target_ef && c_dist > filtered.front().first) {
       break;
     }
 
     if (neighbors_[c_id].empty()) continue;
     const auto& nb_list = neighbors_[c_id][0];
-    for (uint32_t nb_id : nb_list) {
-      if (visited_buf.epoch[nb_id] == visit_epoch) continue;
-      visited_buf.epoch[nb_id] = visit_epoch;
+    const size_t n_nb = nb_list.size();
+    const uint32_t* nb_data = nb_list.data();
+
+    for (size_t i = 0; i < n_nb; ++i) {
+      if (i + 2 < n_nb) {
+        __builtin_prefetch(vis_data + nb_data[i + 2], 0, 1);
+      }
+      if (i + 1 < n_nb) {
+        uint32_t next_nb = nb_data[i + 1];
+        if (vis_data[next_nb] != visit_epoch) {
+          PrefetchNodeVector(next_nb);
+        }
+      }
+      uint32_t nb_id = nb_data[i];
+      if (vis_data[nb_id] == visit_epoch) continue;
+      vis_data[nb_id] = visit_epoch;
       if (!alive_[nb_id]) continue;
 
-      float n_dist = DistanceTo(query, qbq.ptr, nb_id);
-      if (filtered.size() < target_ef || n_dist < filtered.top().first) {
-        frontier.push({n_dist, nb_id});
-        if (allowed_buf.epoch[nb_id] == allow_epoch) {
-          filtered.push({n_dist, nb_id});
-          if (filtered.size() > target_ef) filtered.pop();
+      float n_dist = DistanceToFast(query, q_inv_norm, qbq.ptr, nb_id);
+      if (filtered.size() < target_ef || n_dist < filtered.front().first) {
+        frontier.push_back({n_dist, nb_id});
+        std::push_heap(frontier.begin(), frontier.end(), cmp_min);
+        if (fb.IsAllowed(nb_id)) {
+          filtered.push_back({n_dist, nb_id});
+          std::push_heap(filtered.begin(), filtered.end(), cmp_max);
+          if (filtered.size() > target_ef) {
+            std::pop_heap(filtered.begin(), filtered.end(), cmp_max);
+            filtered.pop_back();
+          }
         }
       }
     }
@@ -749,21 +913,16 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
 
   // Fallback to exact brute-force if disconnected graph yielded fewer than min(k, valid_cands)
   if (filtered.size() < std::min(k, valid_cands)) {
-    return brute_force(&valid_nids);
+    return brute_force(fb.valid_nids);
   }
 
-  std::vector<Pair> matched;
-  matched.reserve(filtered.size());
-  while (!filtered.empty()) {
-    matched.push_back(filtered.top());
-    filtered.pop();
-  }
-  std::reverse(matched.begin(), matched.end());
+  std::sort(filtered.begin(), filtered.end(),
+            [](const Pair& a, const Pair& b) { return a.first < b.first; });
 
   if (do_rerank) {
     std::vector<KnnResult> reranked;
-    reranked.reserve(std::min(cand_k, matched.size()));
-    for (const auto& [dist, nid] : matched) {
+    reranked.reserve(std::min(cand_k, filtered.size()));
+    for (const auto& [dist, nid] : filtered) {
       (void)dist;
       reranked.push_back({doc_ids_[nid], RerankDistanceTo(query, nid)});
       if (reranked.size() >= cand_k) break;
@@ -780,8 +939,8 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
   }
 
   std::vector<KnnResult> results;
-  results.reserve(std::min(k, matched.size()));
-  for (const auto& [dist, nid] : matched) {
+  results.reserve(std::min(k, filtered.size()));
+  for (const auto& [dist, nid] : filtered) {
     results.push_back({doc_ids_[nid], dist});
     if (results.size() >= k) break;
   }
@@ -798,6 +957,7 @@ void HnswIndex::SetEfRuntime(size_t ef) { ef_runtime_ = ef; }
 
 void HnswIndex::Clear() {
   gemini_search::RmVector<float>().swap(vectors_);
+  gemini_search::RmVector<float>().swap(inv_norms_);
   gemini_search::RmVector<uint8_t>().swap(sq8_vectors_);
   gemini_search::RmVector<Sq8Meta>().swap(sq8_meta_);
   gemini_search::RmVector<uint16_t>().swap(fp16_vectors_);
@@ -1035,6 +1195,7 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
   if (num_nodes > (len - pos) / min_node_bytes) return false;
 
   gemini_search::RmVector<float> new_vectors;
+  gemini_search::RmVector<float> new_inv_norms;
   gemini_search::RmVector<uint8_t> new_sq8_vectors;
   gemini_search::RmVector<Sq8Meta> new_sq8_meta;
   gemini_search::RmVector<uint16_t> new_fp16_vectors;
@@ -1052,6 +1213,7 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
     }
   } else {
     new_vectors.resize(static_cast<size_t>(num_nodes) * dim_);
+    if (metric_ == DistanceMetric::kCosine) new_inv_norms.resize(num_nodes);
   }
 
   gemini_search::RmVector<std::string> new_doc_ids(num_nodes);
@@ -1113,10 +1275,13 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
         }
       }
     } else {
-      if (!ReadBytes(data, len, pos,
-                     new_vectors.data() + static_cast<size_t>(nid) * dim_,
-                     dim_ * sizeof(float))) {
+      float* dst = new_vectors.data() + static_cast<size_t>(nid) * dim_;
+      if (!ReadBytes(data, len, pos, dst, dim_ * sizeof(float))) {
         return false;
+      }
+      if (metric_ == DistanceMetric::kCosine) {
+        float nsq = VectorNormSq(dst, dim_);
+        new_inv_norms[nid] = (nsq > 0.0f) ? (1.0f / std::sqrt(nsq)) : 0.0f;
       }
     }
 
@@ -1153,6 +1318,7 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
   max_level_ = max_level;
   live_count_ = num_nodes;
   vectors_ = std::move(new_vectors);
+  inv_norms_ = std::move(new_inv_norms);
   sq8_vectors_ = std::move(new_sq8_vectors);
   sq8_meta_ = std::move(new_sq8_meta);
   fp16_vectors_ = std::move(new_fp16_vectors);

@@ -260,11 +260,11 @@ static bool TryMatchAllSortByFastPath(const QueryNode& root, const IndexEntry& e
     for (size_t i = 0; i < need; i++) out_ids.push_back(*keyed[i].second);
     return true;
   }
-  const auto& mp = sort_col->StringMap();
+  const auto& mp = sort_col->StringDictMap();
   if (mp.size() != doc_cnt) return false;
   std::vector<std::pair<std::string_view, const std::string*>> keyed;
   keyed.reserve(doc_cnt);
-  for (const auto& [k, v] : mp) keyed.emplace_back(v, &k);
+  for (const auto& [k, did] : mp) keyed.emplace_back(sort_col->DictValue(did), &k);
   auto cmp = [desc](const auto& a, const auto& b) {
     if (a.first != b.first) return desc ? (a.first > b.first) : (a.first < b.first);
     return *a.second < *b.second;
@@ -3835,8 +3835,8 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
               [&](const std::string& a, const std::string& b) {
                 const auto* da = entry.doc_store.Get(a);
                 const auto* db = entry.doc_store.Get(b);
-                auto fa = da ? da->fields.find(sopts.sortby_field) : gemini_search::RmStringMap<gemini_search::RmString>::const_iterator{};
-                auto fb = db ? db->fields.find(sopts.sortby_field) : gemini_search::RmStringMap<gemini_search::RmString>::const_iterator{};
+                auto fa = da ? da->fields.find(sopts.sortby_field) : FlatRmStringMap::const_iterator{};
+                auto fb = db ? db->fields.find(sopts.sortby_field) : FlatRmStringMap::const_iterator{};
                 std::string va = (da && fa != da->fields.end())
                                      ? gemini_search::ToStdString(fa->second)
                                      : "";

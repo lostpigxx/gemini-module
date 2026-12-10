@@ -463,3 +463,45 @@ TEST(TextIndexLeakTest, RemoveCleansStemAndPhoneticMaps) {
   EXPECT_EQ(idx.StemMapSize(), 0u);
   EXPECT_EQ(idx.PhoneticMapSize(), 0u);
 }
+
+TEST(TextIndexMultiTermTest, MarkCandidatesMatchingMultiTermsGallopingBoundaryAndNonMonotonic) {
+  TextIndex idx;
+  std::vector<std::string> cands;
+  for (int i = 0; i < 64; i++) {
+    std::string id = "d:" + std::to_string(i);
+    idx.Add(id, "redis search vector", false, "english");
+    cands.push_back(id);
+  }
+  // Consecutive monotonic candidates hit every galloping boundary (cur+1, cur+3, cur+7, ...).
+  std::vector<uint64_t> mask(cands.size(), 0ULL);
+  idx.MarkCandidatesMatchingMultiTerms(cands, {"redis", "search"}, false, "english", 3, 0b11ULL, mask);
+  for (size_t i = 0; i < cands.size(); i++) {
+    EXPECT_EQ(mask[i], 0b11ULL) << "missed consecutive doc at index " << i;
+  }
+
+  // Non-monotonic (reversed) candidates must also match 100%.
+  std::vector<std::string> rev_cands(cands.rbegin(), cands.rend());
+  std::vector<uint64_t> rev_mask(rev_cands.size(), 0ULL);
+  idx.MarkCandidatesMatchingMultiTerms(rev_cands, {"redis", "search"}, false, "english", 3, 0b11ULL, rev_mask);
+  for (size_t i = 0; i < rev_cands.size(); i++) {
+    EXPECT_EQ(rev_mask[i], 0b11ULL) << "missed reversed doc at index " << i;
+  }
+}
+
+TEST(TextIndexLeakTest, ExtraPosPoolCompactsOnRepeatedUpdates) {
+  TextIndex idx;
+  for (int i = 0; i < 50; i++) {
+    idx.Add("d:" + std::to_string(i), "alpha alpha alpha beta beta", false, "english");
+  }
+  size_t baseline_mem = idx.MemoryUsage();
+  // Repeatedly overwrite docs with multi-position postings to trigger pool compaction.
+  for (int round = 0; round < 40; round++) {
+    for (int i = 0; i < 50; i++) {
+      idx.Add("d:" + std::to_string(i), "alpha alpha alpha beta beta", false, "english");
+    }
+  }
+  EXPECT_LT(idx.MemoryUsage(), baseline_mem * 3);
+  // Phrase positions remain intact after compaction.
+  auto hits = idx.PhraseLookup({"alpha", "beta"}, 0, true);
+  EXPECT_EQ(hits.size(), 50u);
+}

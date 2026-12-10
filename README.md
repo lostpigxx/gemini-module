@@ -74,9 +74,9 @@ All per-module charts, full comparison tables, and raw JSON data live in the ded
 |---|---|---|---|
 | **gemini-bloom** | Valkey Bloom 1.0.1 · RedisBloom 2.6.25 · Redis Stack 7.2.0 | `BF.ADD` / `BF.EXISTS` **74.8k / 75.1k QPS** (+7–8% vs Redis Stack, parity with standalone RedisBloom) + 5 structures | [Bloom](doc/benchmarks/head_to_head_report.md#1-gemini-bloom) |
 | **gemini-json** | Valkey JSON 1.0.2 · Redis Stack 7.2.0 | JSONPath filter **71.8k QPS** (**+22.2% vs Redis Stack**, **+9.0% vs Valkey**); 100k-int array **0.76 MB** (**-44.9% / -56.6%**) | [JSON](doc/benchmarks/head_to_head_report.md#2-gemini-json) |
-| **gemini-search** | Valkey Search 1.0.3 · Redis Stack 7.2.0 | HNSW `ef=64` **+7.4% Recall@10** (SQ8 **9,097 QPS**); BM25 **+12.6% vs Redis Stack**; 3-Node Cluster **2.17× / 4.34×** vs Valkey | [Search](doc/benchmarks/head_to_head_report.md#3-gemini-search) |
+| **gemini-search** | Valkey Search 1.0.3 · Redis Stack 7.2.0 | Filtered HNSW `ef=64` **8,616 QPS (1.41×)**; `BM25` **1.22×** / `BM25+TAG` **1.05×**; `FT.AGGREGATE` **4,515 QPS (3.57×)**; 3-Node Cluster **2.17× / 4.34×** vs Valkey | [Search](doc/benchmarks/head_to_head_report.md#3-gemini-search) |
 | **gemini-bitmap** | Redis Native Bitmap (`BITCOUNT` / `BITOP`) | `RB.CARD` / `RB.OPCARD AND` **1.96× / 2.26× faster**; **147×–222× smaller** memory on sparse/range sets + native 64-bit | [Bitmap](doc/benchmarks/head_to_head_report.md#4-gemini-bitmap) |
-| **gemini-timeseries** | RedisTimeSeries (Redis Stack 7.2.0) | `TS.ADD` **71.5k QPS (+3.9%)**, `TS.MADD` **550k samples/s**, parity on `TS.GET` / `TS.RANGE` & 50-series memory (**0.49 MB**) | [TimeSeries](doc/benchmarks/head_to_head_report.md#5-gemini-timeseries) |
+| **gemini-timeseries** | RedisTimeSeries (Redis Stack 7.2.0) | `TS.RANGE AGGREGATION avg` **1,618.7 QPS (1.31×)**, `TS.MRANGE` **1.04×**, 100k memory **7.00 B/sample (-6.3%)** & 50-series **0.44 MB (-7.1%)** | [TimeSeries](doc/benchmarks/head_to_head_report.md#5-gemini-timeseries) |
 | **gemini-graph** | Built-in `graph_bench` & Search+Graph Agent E2E | Bi-temporal adjacency traversal, shortest path, and 3.3× unit-weight PPR fast path | [Graph](doc/benchmarks/head_to_head_report.md#6-gemini-graph) |
 
 Reproduce all head-to-head benchmarks locally:

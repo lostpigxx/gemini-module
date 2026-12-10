@@ -444,6 +444,7 @@ static std::vector<std::string> EvaluateQueryImpl(
         if (!simple_texts.empty() && (!filter_nodes.empty() || simple_texts.size() >= 2)) {
           std::vector<std::string> cands;
           bool have_cands = false;
+          bool cands_unsorted = false;
           auto intersect_eval = [&](const QueryNode* cn) -> bool {
             auto ids = EvaluateQuery(*cn, spec, doc_store, tag_indices, numeric_indices,
                                      text_indices, geo_indices, error_msg, qopts,
@@ -454,13 +455,37 @@ static std::vector<std::string> EvaluateQueryImpl(
             return true;
           };
 
-          for (const QueryNode* cn : filter_nodes) {
-            if (!intersect_eval(cn)) return {};
+          // Fast seed: single TAG filter without other non-text filters — collect unsorted
+          // in insertion order (avoiding sorting all TAG docs before text pruning, and
+          // keeping doc IDs monotonic for TextIndex galloping cursors).
+          if (filter_nodes.size() == 1 && other_nodes.empty() &&
+              filter_nodes[0]->type == QueryNode::Type::kTagMatch) {
+            const QueryNode* tn = filter_nodes[0];
+            const auto* tf = spec.FindField(tn->field_name);
+            if (!tf) {
+              error_msg = "ERR query field not in schema";
+              return {};
+            }
+            if (tf->type != FieldType::kTag) {
+              error_msg = "ERR field is not a TAG field";
+              return {};
+            }
+            const auto* tidx = tag_indices.Get(tn->field_name);
+            if (!tidx) return {};
+            tidx->ForEachDocOr(tn->tag_values, tf->case_sensitive,
+                               [&](const std::string& doc_id) { cands.push_back(doc_id); });
             if (cands.empty()) return {};
-          }
-          for (const QueryNode* cn : other_nodes) {
-            if (!intersect_eval(cn)) return {};
-            if (cands.empty()) return {};
+            have_cands = true;
+            cands_unsorted = true;
+          } else {
+            for (const QueryNode* cn : filter_nodes) {
+              if (!intersect_eval(cn)) return {};
+              if (cands.empty()) return {};
+            }
+            for (const QueryNode* cn : other_nodes) {
+              if (!intersect_eval(cn)) return {};
+              if (cands.empty()) return {};
+            }
           }
 
           std::unordered_set<std::string> infield_set(qopts.infields.begin(), qopts.infields.end());
@@ -494,6 +519,53 @@ static std::vector<std::string> EvaluateQueryImpl(
             if (!intersect_eval(simple_texts[0])) return {};
             if (cands.empty()) return {};
             start_text_idx = 1;
+          }
+
+          // Batched multi-term path when all remaining simple_texts are unscoped (bare terms)
+          // and count <= 64: looks up each doc_id once per TEXT field instead of once per term.
+          bool all_unscoped = (simple_texts.size() - start_text_idx >= 2 &&
+                               simple_texts.size() - start_text_idx <= 64);
+          if (all_unscoped) {
+            for (size_t ti_idx = start_text_idx; ti_idx < simple_texts.size(); ti_idx++) {
+              if (!simple_texts[ti_idx]->field_name.empty()) {
+                all_unscoped = false;
+                break;
+              }
+            }
+          }
+
+          if (all_unscoped) {
+            std::vector<std::string> batch_terms;
+            batch_terms.reserve(simple_texts.size() - start_text_idx);
+            for (size_t ti_idx = start_text_idx; ti_idx < simple_texts.size(); ti_idx++) {
+              batch_terms.push_back(simple_texts[ti_idx]->text_terms[0]);
+            }
+            const size_t nt = batch_terms.size();
+            const uint64_t all_mask = (nt == 64) ? ~0ULL : ((1ULL << nt) - 1ULL);
+            std::vector<uint64_t> hit_mask(cands.size(), 0ULL);
+            for (const auto& f : spec.fields) {
+              if (f.type != FieldType::kText) continue;
+              if (!infield_set.empty() && infield_set.find(f.name) == infield_set.end()) continue;
+              const auto* idx = text_indices.Get(f.name);
+              if (!idx) continue;
+              bool use_stem = qopts.stem && !f.nostem &&
+                              IsSupportedStemLanguage(qopts.language);
+              idx->MarkCandidatesMatchingMultiTerms(cands, batch_terms, use_stem,
+                                                    qopts.language, qopts.min_stem_len,
+                                                    all_mask, hit_mask);
+            }
+            size_t w = 0;
+            for (size_t i = 0; i < cands.size(); i++) {
+              if (hit_mask[i] == all_mask) {
+                if (w != i) cands[w] = std::move(cands[i]);
+                w++;
+              }
+            }
+            cands.resize(w);
+            if (cands_unsorted && !cands.empty()) {
+              std::sort(cands.begin(), cands.end());
+            }
+            return cands;
           }
 
           std::vector<uint8_t> matched;
@@ -532,6 +604,98 @@ static std::vector<std::string> EvaluateQueryImpl(
             cands.resize(w);
             if (cands.empty()) return {};
           }
+          if (cands_unsorted && !cands.empty()) {
+            std::sort(cands.begin(), cands.end());
+          }
+          return cands;
+        }
+      }
+
+      // Fast-path: TAG + NUMERIC conjunction — stream TAG posting list directly through
+      // O(1) NumericIndex::MatchesDoc without materializing or sorting the numeric range.
+      {
+        const QueryNode& c0 = node.children[0];
+        const QueryNode& c1 = node.children[1];
+        const QueryNode* tag_n = nullptr;
+        const QueryNode* num_n = nullptr;
+        if (c0.type == QueryNode::Type::kTagMatch && c1.type == QueryNode::Type::kNumericRange) {
+          tag_n = &c0;
+          num_n = &c1;
+        } else if (c0.type == QueryNode::Type::kNumericRange && c1.type == QueryNode::Type::kTagMatch) {
+          num_n = &c0;
+          tag_n = &c1;
+        }
+        if (tag_n && num_n) {
+          const auto* tf = spec.FindField(tag_n->field_name);
+          if (!tf) {
+            error_msg = "ERR query field not in schema";
+            return {};
+          }
+          if (tf->type != FieldType::kTag) {
+            error_msg = "ERR field is not a TAG field";
+            return {};
+          }
+          const auto* nf = spec.FindField(num_n->field_name);
+          if (!nf) {
+            error_msg = "ERR query field not in schema";
+            return {};
+          }
+          if (nf->type != FieldType::kNumeric) {
+            error_msg = "ERR field is not a NUMERIC field";
+            return {};
+          }
+          const auto* tidx = tag_indices.Get(tag_n->field_name);
+          const auto* nidx = numeric_indices.Get(num_n->field_name);
+          if (!tidx || !nidx) return {};
+          std::vector<std::string> out;
+          tidx->ForEachDocOr(tag_n->tag_values, tf->case_sensitive,
+                             [&](const std::string& doc_id) {
+                               if (nidx->MatchesDoc(doc_id, num_n->range_min,
+                                                    num_n->min_exclusive, num_n->range_max,
+                                                    num_n->max_exclusive)) {
+                                 out.push_back(doc_id);
+                               }
+                             });
+          std::sort(out.begin(), out.end());
+          return out;
+        }
+
+        // General NUMERIC pushdown: if one side is kNumericRange and the other is not,
+        // evaluate the non-numeric side first and filter in-place via O(1) MatchesDoc.
+        const QueryNode* other_n = nullptr;
+        if (c0.type == QueryNode::Type::kNumericRange && c1.type != QueryNode::Type::kNumericRange) {
+          num_n = &c0;
+          other_n = &c1;
+        } else if (c1.type == QueryNode::Type::kNumericRange && c0.type != QueryNode::Type::kNumericRange) {
+          num_n = &c1;
+          other_n = &c0;
+        }
+        if (num_n && other_n) {
+          const auto* nf = spec.FindField(num_n->field_name);
+          if (!nf) {
+            error_msg = "ERR query field not in schema";
+            return {};
+          }
+          if (nf->type != FieldType::kNumeric) {
+            error_msg = "ERR field is not a NUMERIC field";
+            return {};
+          }
+          auto cands = EvaluateQuery(*other_n, spec, doc_store,
+                                     tag_indices, numeric_indices, text_indices,
+                                     geo_indices, error_msg, qopts, geoshape_indices, params,
+                                     vector_indices, synonyms);
+          if (!error_msg.empty() || cands.empty()) return {};
+          const auto* nidx = numeric_indices.Get(num_n->field_name);
+          if (!nidx) return {};
+          size_t w = 0;
+          for (size_t i = 0; i < cands.size(); i++) {
+            if (nidx->MatchesDoc(cands[i], num_n->range_min, num_n->min_exclusive,
+                                 num_n->range_max, num_n->max_exclusive)) {
+              if (w != i) cands[w] = std::move(cands[i]);
+              w++;
+            }
+          }
+          cands.resize(w);
           return cands;
         }
       }
@@ -915,6 +1079,194 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
         error_msg = "ERR internal: AND requires 2 children";
         return {};
       }
+
+      // Candidate-driven BM25/DISMAX fast-path for AND conjunctions combining
+      // simple text terms with selective filters (e.g. "term1 term2 @cat:{tag}").
+      if (!qopts.has_slop && !qopts.inorder &&
+          (qopts.scorer == ScorerType::kBm25 || qopts.scorer == ScorerType::kDismax) &&
+          (!synonyms || synonyms->Size() == 0)) {
+        std::vector<const QueryNode*> flat;
+        std::function<void(const QueryNode&)> flatten = [&](const QueryNode& n) {
+          if (n.type == QueryNode::Type::kAnd && n.children.size() == 2) {
+            flatten(n.children[0]);
+            flatten(n.children[1]);
+          } else {
+            flat.push_back(&n);
+          }
+        };
+        flatten(node);
+
+        std::vector<const QueryNode*> simple_texts;
+        std::vector<const QueryNode*> filter_nodes;
+        bool ok_for_fast = true;
+        for (const QueryNode* cn : flat) {
+          if (cn->type == QueryNode::Type::kTextMatch && !cn->is_phrase &&
+              cn->text_terms.size() == 1) {
+            TextTermModifier mod = cn->text_term_mods.empty() ? TextTermModifier{}
+                                                              : cn->text_term_mods[0];
+            if (!mod.is_prefix && !mod.is_suffix && !mod.is_infix &&
+                mod.fuzzy_dist == 0 && !mod.is_optional) {
+              simple_texts.push_back(cn);
+              continue;
+            }
+            ok_for_fast = false;
+            break;
+          }
+          if (cn->type == QueryNode::Type::kTagMatch ||
+              cn->type == QueryNode::Type::kNumericRange ||
+              cn->type == QueryNode::Type::kGeoFilter ||
+              cn->type == QueryNode::Type::kGeoShapeQuery) {
+            filter_nodes.push_back(cn);
+          } else {
+            ok_for_fast = false;
+            break;
+          }
+        }
+
+        // Verify no referenced TEXT field has phonetic enabled (which needs phonetic expansion).
+        if (ok_for_fast && !simple_texts.empty() && !filter_nodes.empty()) {
+          std::unordered_set<std::string> infield_set(qopts.infields.begin(), qopts.infields.end());
+          for (const QueryNode* tn : simple_texts) {
+            if (!tn->field_name.empty()) {
+              const auto* fspec = spec.FindField(tn->field_name);
+              if (!fspec || fspec->type != FieldType::kText || !fspec->phonetic.empty()) {
+                ok_for_fast = false;
+                break;
+              }
+            } else {
+              for (const auto& f : spec.fields) {
+                if (f.type != FieldType::kText) continue;
+                if (!infield_set.empty() && infield_set.find(f.name) == infield_set.end()) continue;
+                if (!f.phonetic.empty()) {
+                  ok_for_fast = false;
+                  break;
+                }
+              }
+              if (!ok_for_fast) break;
+            }
+          }
+
+          if (ok_for_fast) {
+            // Evaluate selective filter nodes first (TAG before NUMERIC so we can push down).
+            std::vector<const QueryNode*> non_num_filters;
+            std::vector<const QueryNode*> num_filters;
+            for (const QueryNode* fn : filter_nodes) {
+              if (fn->type == QueryNode::Type::kNumericRange) {
+                num_filters.push_back(fn);
+              } else {
+                non_num_filters.push_back(fn);
+              }
+            }
+
+            std::vector<std::string> cands;
+            bool have_cands = false;
+            for (const QueryNode* fn : non_num_filters) {
+              auto ids = EvaluateQuery(*fn, spec, doc_store, tag_indices, numeric_indices,
+                                       text_indices, geo_indices, error_msg, qopts,
+                                       geoshape_indices, params, vector_indices, synonyms);
+              if (!error_msg.empty()) return {};
+              cands = have_cands ? SetIntersect(cands, ids) : std::move(ids);
+              have_cands = true;
+              if (cands.empty()) return {};
+            }
+            for (const QueryNode* fn : num_filters) {
+              const auto* nf = spec.FindField(fn->field_name);
+              if (!nf) {
+                error_msg = "ERR query field not in schema";
+                return {};
+              }
+              if (nf->type != FieldType::kNumeric) {
+                error_msg = "ERR field is not a NUMERIC field";
+                return {};
+              }
+              if (have_cands) {
+                const auto* nidx = numeric_indices.Get(fn->field_name);
+                if (!nidx) return {};
+                size_t w = 0;
+                for (size_t i = 0; i < cands.size(); i++) {
+                  if (nidx->MatchesDoc(cands[i], fn->range_min, fn->min_exclusive,
+                                       fn->range_max, fn->max_exclusive)) {
+                    if (w != i) cands[w] = std::move(cands[i]);
+                    w++;
+                  }
+                }
+                cands.resize(w);
+                if (cands.empty()) return {};
+              } else {
+                auto ids = EvaluateQuery(*fn, spec, doc_store, tag_indices, numeric_indices,
+                                         text_indices, geo_indices, error_msg, qopts,
+                                         geoshape_indices, params, vector_indices, synonyms);
+                if (!error_msg.empty()) return {};
+                cands = std::move(ids);
+                have_cands = true;
+                if (cands.empty()) return {};
+              }
+            }
+
+            const bool is_dismax = (qopts.scorer == ScorerType::kDismax);
+            std::vector<double> total_scores(cands.size(),
+                                             static_cast<double>(filter_nodes.size()));
+            std::vector<double> term_scores;
+            std::vector<uint8_t> matched;
+
+            auto lookup_gstats = [&qopts](const std::string& fname) -> const GlobalBm25Stats* {
+              if (!qopts.global_bm25_stats) return nullptr;
+              auto git = qopts.global_bm25_stats->find(fname);
+              return (git != qopts.global_bm25_stats->end()) ? &git->second : nullptr;
+            };
+
+            for (const QueryNode* tn : simple_texts) {
+              const std::string& term = tn->text_terms[0];
+              matched.assign(cands.size(), 0);
+              term_scores.assign(cands.size(), 0.0);
+              if (!tn->field_name.empty()) {
+                const auto* fspec = spec.FindField(tn->field_name);
+                const auto* idx = text_indices.Get(tn->field_name);
+                if (fspec && idx) {
+                  bool use_stem = qopts.stem && !fspec->nostem &&
+                                  IsSupportedStemLanguage(qopts.language);
+                  idx->ScoreCandidatesForTerm(cands, term, use_stem, qopts.language,
+                                              qopts.min_stem_len, fspec->weight, is_dismax,
+                                              lookup_gstats(tn->field_name),
+                                              term_scores, matched);
+                }
+              } else {
+                for (const auto& f : spec.fields) {
+                  if (f.type != FieldType::kText) continue;
+                  if (!infield_set.empty() && infield_set.find(f.name) == infield_set.end()) continue;
+                  const auto* idx = text_indices.Get(f.name);
+                  if (!idx) continue;
+                  bool use_stem = qopts.stem && !f.nostem &&
+                                  IsSupportedStemLanguage(qopts.language);
+                  idx->ScoreCandidatesForTerm(cands, term, use_stem, qopts.language,
+                                              qopts.min_stem_len, f.weight, is_dismax,
+                                              lookup_gstats(f.name),
+                                              term_scores, matched);
+                }
+              }
+              size_t w = 0;
+              for (size_t i = 0; i < cands.size(); i++) {
+                if (matched[i]) {
+                  if (w != i) cands[w] = std::move(cands[i]);
+                  total_scores[w] = total_scores[i] + term_scores[i];
+                  w++;
+                }
+              }
+              cands.resize(w);
+              total_scores.resize(w);
+              if (cands.empty()) return {};
+            }
+
+            std::vector<ScoredResult> out;
+            out.reserve(cands.size());
+            for (size_t i = 0; i < cands.size(); i++) {
+              out.push_back({std::move(cands[i]), total_scores[i]});
+            }
+            return out;
+          }
+        }
+      }
+
       auto left = EvaluateQueryScored(node.children[0], spec, doc_store,
                                        tag_indices, numeric_indices,
                                        text_indices, geo_indices,

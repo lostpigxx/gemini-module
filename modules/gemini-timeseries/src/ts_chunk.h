@@ -26,7 +26,14 @@ class TsChunk {
   const ChunkSummary& Summary() const { return summary_; }
 
   uint32_t PayloadBytes() const;
-  bool IsFull() const { return summary_.count > 0 && PayloadBytes() >= max_bytes_; }
+  bool IsFull() const {
+    if (summary_.count == 0) return false;
+    if (encoding_ == ChunkEncoding::kCompressed && max_bytes_ >= 64U) {
+      return PayloadBytes() + 20U > max_bytes_;
+    }
+    return PayloadBytes() >= max_bytes_;
+  }
+  void ShrinkToFit();
   size_t MemoryUsage() const;
 
   // O(1) append when Empty() or ts > LastTs().
@@ -34,6 +41,28 @@ class TsChunk {
 
   // Decodes all samples in this chunk in ascending timestamp order.
   bool Decode(std::vector<Sample>* out) const;
+
+  // Streaming iteration over samples in ascending timestamp order without materializing a vector.
+  // `fn(int64_t ts, double val)` may return `void` or `bool` (`false` stops iteration early).
+  template <typename Fn>
+  bool ForEachSample(Fn&& fn) const {
+    if (summary_.count == 0) return true;
+    if (encoding_ == ChunkEncoding::kUncompressed) {
+      using RetType = decltype(fn(uncomp_data_[0].ts, uncomp_data_[0].val));
+      for (uint32_t i = 0; i < uncomp_count_; i++) {
+        if constexpr (std::is_same_v<RetType, bool>) {
+          if (!fn(uncomp_data_[i].ts, uncomp_data_[i].val)) return true;
+        } else {
+          fn(uncomp_data_[i].ts, uncomp_data_[i].val);
+        }
+      }
+      return true;
+    }
+    uint32_t byte_len = gorilla_.UsedBytes();
+    if (!gorilla_.data || byte_len == 0 || byte_len > (UINT32_MAX / 8U)) return false;
+    GorillaBitReader br(gorilla_.data, byte_len * 8U);
+    return GorillaDecodeStream(&br, gorilla_.count, false, std::forward<Fn>(fn), nullptr);
+  }
 
   // Direct read-only view for uncompressed chunks (returns nullptr if compressed).
   const Sample* UncompressedData() const { return encoding_ == ChunkEncoding::kUncompressed ? uncomp_data_ : nullptr; }

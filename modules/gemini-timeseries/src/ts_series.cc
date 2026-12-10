@@ -249,6 +249,9 @@ AddStatus TimeSeries::AddSample(int64_t ts, double val, DuplicatePolicy override
   // Fast path: strictly increasing append to tail chunk
   if (Empty() || ts > last_ts_) {
     if (chunk_count_ == 0 || chunks_[chunk_count_ - 1]->IsFull()) {
+      if (chunk_count_ > 0) {
+        chunks_[chunk_count_ - 1]->ShrinkToFit();
+      }
       TsChunk* nc = TsChunk::Create(encoding_, chunk_size_bytes_);
       if (!nc) return AddStatus::kOutOfMemory;
       if (!nc->Append(ts, val)) {

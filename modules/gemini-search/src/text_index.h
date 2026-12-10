@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -94,13 +95,24 @@ class TextIndex {
   };
   gemini_search::RmVector<gemini_search::RmVector<Posting>> postings_;
   gemini_search::RmVector<TermStats> term_stats_;
-  gemini_search::RmVector<gemini_search::RmVector<uint32_t>> extra_positions_;
-  gemini_search::RmVector<uint32_t> free_pos_slots_;
-  gemini_search::RmSet<std::string> sorted_terms_;
-  gemini_search::RmSet<std::string> reversed_terms_;
+  // Flat contiguous pool for multi-position postings: [count, pos0, pos1, ...].
+  // Eliminates per-posting RmVector header (24B) + heap allocation overhead.
+  gemini_search::RmVector<uint32_t> extra_pos_pool_;
+  size_t extra_pos_dead_ = 0;
+  // Lazily-built sorted / reversed term arrays for prefix & suffix wildcard queries.
+  // Eliminates 2 red-black tree nodes per unique term during indexing.
+  mutable std::mutex term_cache_mu_;
+  mutable std::atomic<bool> sorted_terms_dirty_{true};
+  mutable std::atomic<bool> reversed_terms_dirty_{true};
+  mutable gemini_search::RmVector<std::string> sorted_terms_;
+  mutable gemini_search::RmVector<std::string> reversed_terms_;
   gemini_search::RmUnorderedMap<std::string, gemini_search::RmSet<std::string>> stem_map_;
   gemini_search::RmUnorderedMap<uint32_t, gemini_search::RmVector<std::string>> term_stems_;
   gemini_search::RmUnorderedMap<std::string, gemini_search::RmSet<std::string>> phonetic_map_;
+
+  void EnsureSortedTerms() const;
+  void EnsureReversedTerms() const;
+  void CompactExtraPosPool();
 
   const gemini_search::RmVector<Posting>* FindPostings(const std::string& term) const {
     auto it = term_str_to_id_.find(term);
@@ -113,9 +125,14 @@ class TextIndex {
       out.push_back(static_cast<int>(p.pos_or_idx));
       return;
     }
-    const auto& vec = extra_positions_[p.pos_or_idx];
-    out.reserve(out.size() + vec.size());
-    for (uint32_t pos : vec) out.push_back(static_cast<int>(pos));
+    uint32_t off = p.pos_or_idx;
+    if (off < extra_pos_pool_.size()) {
+      uint32_t cnt = extra_pos_pool_[off];
+      out.reserve(out.size() + cnt);
+      for (uint32_t i = 0; i < cnt && off + 1 + i < extra_pos_pool_.size(); i++) {
+        out.push_back(static_cast<int>(extra_pos_pool_[off + 1 + i]));
+      }
+    }
   }
   void UpdateAvgDocLen();
 
@@ -147,6 +164,29 @@ class TextIndex {
                                   const std::string& language,
                                   size_t min_stem_len,
                                   std::vector<uint8_t>& matched) const;
+
+  // Batched multi-term candidate filter: looks up each candidate doc_id once in str_to_id_
+  // and sets bit `ti` in `hit_mask[i]` for every term `terms[ti]` present in this field.
+  // Uses monotonic galloping cursors to exploit insertion-ordered candidate streams.
+  void MarkCandidatesMatchingMultiTerms(const std::vector<std::string>& cands,
+                                        const std::vector<std::string>& terms,
+                                        bool use_stem,
+                                        const std::string& language,
+                                        size_t min_stem_len,
+                                        uint64_t all_mask,
+                                        std::vector<uint64_t>& hit_mask) const;
+
+  // Candidate-filtered BM25 scoring: updates scores[i] and sets matched[i] = 1 for matching cands[i].
+  void ScoreCandidatesForTerm(const std::vector<std::string>& cands,
+                              const std::string& term,
+                              bool use_stem,
+                              const std::string& language,
+                              size_t min_stem_len,
+                              double weight,
+                              bool is_dismax,
+                              const GlobalBm25Stats* global_stats,
+                              std::vector<double>& scores,
+                              std::vector<uint8_t>& matched) const;
   bool HasStemExpansion(const std::string& term,
                         const std::string& language = "english") const;
   std::vector<std::string> PrefixLookup(const std::string& prefix,

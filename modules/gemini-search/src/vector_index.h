@@ -18,6 +18,8 @@ struct KnnResult {
 float L2Distance(const float* a, const float* b, size_t dim);
 float CosineDistance(const float* a, const float* b, size_t dim);
 float InnerProductDistance(const float* a, const float* b, size_t dim);
+float DotProduct(const float* a, const float* b, size_t dim);
+float VectorNormSq(const float* a, size_t dim);
 
 using DistFn = float (*)(const float*, const float*, size_t);
 DistFn GetDistanceFunction(DistanceMetric metric);

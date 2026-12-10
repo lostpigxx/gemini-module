@@ -17,13 +17,8 @@ inline uint64_t DoubleToBits(double v) {
   return bits;
 }
 
-inline double BitsToDouble(uint64_t bits) {
-  double v = 0.0;
-  std::memcpy(&v, &bits, sizeof(v));
-  return v;
-}
 
-inline bool EnsureBitCapacity(GorillaEncoderState* st, uint32_t extra_bits) {
+inline bool EnsureBitCapacity(GorillaEncoderState* st, uint32_t extra_bits, uint32_t max_bytes) {
   if (extra_bits > UINT32_MAX - 7U - st->bit_pos) return false;
   uint32_t needed_bytes = (st->bit_pos + extra_bits + 7U) / 8U;
   if (needed_bytes <= st->cap_bytes) return true;
@@ -34,6 +29,9 @@ inline bool EnsureBitCapacity(GorillaEncoderState* st, uint32_t extra_bits) {
       break;
     }
     new_cap *= 2U;
+  }
+  if (max_bytes > 0 && needed_bytes <= max_bytes && new_cap > max_bytes) {
+    new_cap = max_bytes;
   }
   uint8_t* nb = static_cast<uint8_t*>(RMRealloc(st->data, new_cap));
   if (!nb) return false;
@@ -73,160 +71,6 @@ inline void WriteBits(GorillaEncoderState* st, uint64_t val, uint8_t nbits) {
   }
 }
 
-class BitReader {
- public:
-  BitReader(const uint8_t* data, uint32_t total_bits) : data_(data), total_bits_(total_bits) {}
-
-  bool ReadBit(uint32_t* out) {
-    if (pos_ >= total_bits_) return false;
-    uint32_t byte_idx = pos_ >> 3;
-    uint32_t bit_in_byte = 7 - (pos_ & 7);
-    *out = (data_[byte_idx] >> bit_in_byte) & 1U;
-    pos_++;
-    return true;
-  }
-
-  bool ReadBits(uint8_t nbits, uint64_t* out) {
-    if (nbits == 0) {
-      *out = 0;
-      return true;
-    }
-    if (nbits > total_bits_ - pos_) return false;
-    uint64_t res = 0;
-    uint8_t rem = nbits;
-    while (rem > 0) {
-      uint32_t byte_idx = pos_ >> 3;
-      uint32_t bit_offset = pos_ & 7;
-      uint8_t avail = static_cast<uint8_t>(8 - bit_offset);
-      uint8_t take = rem < avail ? rem : avail;
-      uint8_t shift = static_cast<uint8_t>(avail - take);
-      uint8_t mask = static_cast<uint8_t>((1U << take) - 1U);
-      uint8_t chunk = static_cast<uint8_t>((data_[byte_idx] >> shift) & mask);
-      res = (res << take) | chunk;
-      pos_ += take;
-      rem = static_cast<uint8_t>(rem - take);
-    }
-    *out = res;
-    return true;
-  }
-
-  uint32_t Pos() const { return pos_; }
-
- private:
-  const uint8_t* data_;
-  uint32_t total_bits_;
-  uint32_t pos_ = 0;
-};
-
-struct GorillaDecodeCursor {
-  int64_t prev_ts = 0;
-  uint64_t prev_delta = 0;
-  uint64_t prev_val_bits = 0;
-  uint8_t prev_leading = 0xFF;
-  uint8_t prev_trailing = 0;
-};
-
-template <typename OnSample>
-bool GorillaDecodeStream(BitReader* br, uint32_t count, bool check_strict_monotonic, OnSample&& on_sample,
-                         GorillaDecodeCursor* out_cursor) {
-  uint64_t ts_u = 0;
-  uint64_t val_bits = 0;
-  if (!br->ReadBits(64, &ts_u) || !br->ReadBits(64, &val_bits)) return false;
-
-  GorillaDecodeCursor cur;
-  cur.prev_ts = static_cast<int64_t>(ts_u);
-  cur.prev_val_bits = val_bits;
-  on_sample(cur.prev_ts, BitsToDouble(val_bits));
-
-  for (uint32_t i = 1; i < count; i++) {
-    uint64_t delta = 0;
-    if (i == 1) {
-      uint32_t b0 = 0;
-      if (!br->ReadBit(&b0)) return false;
-      if (b0 == 0) {
-        if (!br->ReadBits(14, &delta)) return false;
-      } else {
-        uint32_t b1 = 0;
-        if (!br->ReadBit(&b1)) return false;
-        if (!br->ReadBits(b1 == 0 ? 32 : 64, &delta)) return false;
-      }
-    } else {
-      uint32_t b = 0;
-      if (!br->ReadBit(&b)) return false;
-      uint64_t dod_u = 0;
-      if (b != 0) {
-        if (!br->ReadBit(&b)) return false;
-        if (b == 0) {
-          uint64_t v = 0;
-          if (!br->ReadBits(7, &v)) return false;
-          dod_u = static_cast<uint64_t>(static_cast<int64_t>(v) - 63);
-        } else {
-          if (!br->ReadBit(&b)) return false;
-          if (b == 0) {
-            uint64_t v = 0;
-            if (!br->ReadBits(9, &v)) return false;
-            dod_u = static_cast<uint64_t>(static_cast<int64_t>(v) - 255);
-          } else {
-            if (!br->ReadBit(&b)) return false;
-            if (b == 0) {
-              uint64_t v = 0;
-              if (!br->ReadBits(12, &v)) return false;
-              dod_u = static_cast<uint64_t>(static_cast<int64_t>(v) - 2047);
-            } else {
-              if (!br->ReadBit(&b)) return false;
-              if (b == 0) {
-                uint64_t v = 0;
-                if (!br->ReadBits(32, &v)) return false;
-                dod_u = static_cast<uint64_t>(static_cast<int64_t>(v) - 2147483647LL);
-              } else {
-                if (!br->ReadBits(64, &dod_u)) return false;
-              }
-            }
-          }
-        }
-      }
-      delta = cur.prev_delta + dod_u;
-    }
-
-    int64_t cur_ts = static_cast<int64_t>(static_cast<uint64_t>(cur.prev_ts) + delta);
-    if (check_strict_monotonic && cur_ts <= cur.prev_ts) return false;
-
-    uint32_t vbit = 0;
-    if (!br->ReadBit(&vbit)) return false;
-    uint64_t cur_val_bits = cur.prev_val_bits;
-    if (vbit == 1) {
-      uint32_t ctrl = 0;
-      if (!br->ReadBit(&ctrl)) return false;
-      if (ctrl == 0) {
-        if (cur.prev_leading == 0xFF) return false;
-        uint8_t sig_bits = static_cast<uint8_t>(64 - cur.prev_leading - cur.prev_trailing);
-        uint64_t sig = 0;
-        if (!br->ReadBits(sig_bits, &sig)) return false;
-        cur_val_bits = cur.prev_val_bits ^ (sig << cur.prev_trailing);
-      } else {
-        uint64_t lead = 0, sig_m1 = 0;
-        if (!br->ReadBits(5, &lead) || !br->ReadBits(6, &sig_m1)) return false;
-        uint8_t sig_bits = static_cast<uint8_t>(sig_m1 + 1);
-        if (lead + sig_bits > 64) return false;
-        uint8_t trailing = static_cast<uint8_t>(64 - lead - sig_bits);
-        uint64_t sig = 0;
-        if (!br->ReadBits(sig_bits, &sig)) return false;
-        cur_val_bits = cur.prev_val_bits ^ (sig << trailing);
-        cur.prev_leading = static_cast<uint8_t>(lead);
-        cur.prev_trailing = trailing;
-      }
-    }
-
-    on_sample(cur_ts, BitsToDouble(cur_val_bits));
-    cur.prev_ts = cur_ts;
-    cur.prev_delta = delta;
-    cur.prev_val_bits = cur_val_bits;
-  }
-
-  if (out_cursor) *out_cursor = cur;
-  return true;
-}
-
 }  // namespace
 
 void GorillaInit(GorillaEncoderState* st, uint32_t initial_cap_bytes) {
@@ -247,6 +91,17 @@ void GorillaDestroy(GorillaEncoderState* st) {
   st->cap_bytes = 0;
   st->bit_pos = 0;
   st->count = 0;
+}
+
+void GorillaShrinkToFit(GorillaEncoderState* st) {
+  if (!st || !st->data) return;
+  uint32_t used = st->UsedBytes();
+  if (used == 0 || st->cap_bytes <= used) return;
+  uint8_t* nb = static_cast<uint8_t*>(RMRealloc(st->data, used));
+  if (nb) {
+    st->data = nb;
+    st->cap_bytes = used;
+  }
 }
 
 bool GorillaClone(const GorillaEncoderState& src, GorillaEncoderState* dst) {
@@ -273,9 +128,9 @@ void GorillaDefrag(GorillaEncoderState* st, DefragAllocFn fn, void* ctx) {
   }
 }
 
-bool GorillaAppend(GorillaEncoderState* st, int64_t ts, double val) {
+bool GorillaAppend(GorillaEncoderState* st, int64_t ts, double val, uint32_t max_bytes) {
   // Worst-case bits per sample: 5 + 64 (ts) + 1 + 1 + 5 + 6 + 64 (val) = 146 bits.
-  if (!EnsureBitCapacity(st, 160)) return false;
+  if (!EnsureBitCapacity(st, 160, max_bytes)) return false;
 
   uint64_t val_bits = DoubleToBits(val);
 
@@ -365,7 +220,7 @@ bool GorillaDecodeAll(const uint8_t* data, uint32_t byte_len, uint32_t count, st
   if (!data || byte_len == 0 || byte_len > (UINT32_MAX / 8)) return false;
 
   out->reserve(count);
-  BitReader br(data, byte_len * 8);
+  GorillaBitReader br(data, byte_len * 8);
   return GorillaDecodeStream(
       &br, count, false, [&](int64_t ts, double val) { out->push_back(Sample{ts, val}); }, nullptr);
 }
@@ -377,7 +232,7 @@ bool GorillaRestoreState(const uint8_t* data, uint32_t byte_len, uint32_t bit_po
   if (count == 0) return bit_pos == 0;
   if (!data || byte_len == 0 || byte_len > (UINT32_MAX / 8) || bit_pos > byte_len * 8) return false;
 
-  BitReader br(data, bit_pos);
+  GorillaBitReader br(data, bit_pos);
   GorillaDecodeCursor cur;
   if (!GorillaDecodeStream(
           &br, count, true,

@@ -56,6 +56,335 @@ inline bool PassesTsFilter(int64_t ts, const RangeQueryOptions& opts) {
   return std::binary_search(opts.filter_ts.begin(), opts.filter_ts.end(), ts);
 }
 
+inline bool IsSimpleAgg(AggType agg) {
+  return agg == AggType::kAvg || agg == AggType::kSum || agg == AggType::kMin || agg == AggType::kMax ||
+         agg == AggType::kRange || agg == AggType::kCount || agg == AggType::kFirst || agg == AggType::kLast;
+}
+
+struct SimpleBucket {
+  int64_t bucket_start = 0;
+  int64_t bucket_end = 0;
+  int64_t last_ts = 0;
+  double acc1 = 0.0;  // sum / min / max / first / last
+  double acc2 = 0.0;  // max (for kRange)
+  uint64_t count = 0;
+  bool has_nan = false;
+};
+
+template <AggType Agg>
+inline void SimpleAddSample(SimpleBucket* b, int64_t ts, double val) {
+  if constexpr (Agg == AggType::kAvg || Agg == AggType::kSum) {
+    if (b->count == 0) {
+      b->acc1 = val;
+      b->has_nan = std::isnan(val);
+    } else {
+      b->acc1 += val;
+    }
+    b->last_ts = ts;
+    b->count++;
+  } else if constexpr (Agg == AggType::kMin) {
+    if (b->count == 0) {
+      b->acc1 = val;
+      b->has_nan = std::isnan(val);
+    } else if (std::isnan(val)) {
+      b->has_nan = true;
+    } else if (!b->has_nan && val < b->acc1) {
+      b->acc1 = val;
+    }
+    b->last_ts = ts;
+    b->count++;
+  } else if constexpr (Agg == AggType::kMax) {
+    if (b->count == 0) {
+      b->acc1 = val;
+      b->has_nan = std::isnan(val);
+    } else if (std::isnan(val)) {
+      b->has_nan = true;
+    } else if (!b->has_nan && val > b->acc1) {
+      b->acc1 = val;
+    }
+    b->last_ts = ts;
+    b->count++;
+  } else if constexpr (Agg == AggType::kRange) {
+    if (b->count == 0) {
+      b->acc1 = val;
+      b->acc2 = val;
+      b->has_nan = std::isnan(val);
+    } else if (std::isnan(val)) {
+      b->has_nan = true;
+    } else if (!b->has_nan) {
+      if (val < b->acc1) b->acc1 = val;
+      if (val > b->acc2) b->acc2 = val;
+    }
+    b->last_ts = ts;
+    b->count++;
+  } else if constexpr (Agg == AggType::kCount) {
+    b->last_ts = ts;
+    b->count++;
+  } else if constexpr (Agg == AggType::kFirst) {
+    if (b->count == 0) {
+      b->acc1 = val;
+    }
+    b->last_ts = ts;
+    b->count++;
+  } else if constexpr (Agg == AggType::kLast) {
+    b->acc1 = val;
+    b->last_ts = ts;
+    b->count++;
+  }
+}
+
+template <AggType Agg>
+inline void SimpleMergeSummary(SimpleBucket* b, const ChunkSummary& s) {
+  if (s.count == 0) return;
+  if constexpr (Agg == AggType::kAvg || Agg == AggType::kSum) {
+    if (b->count == 0) {
+      b->acc1 = s.sum;
+      b->has_nan = s.has_nan;
+    } else {
+      b->acc1 += s.sum;
+      b->has_nan = b->has_nan || s.has_nan;
+    }
+    b->last_ts = s.last_ts;
+    b->count += s.count;
+  } else if constexpr (Agg == AggType::kMin) {
+    if (b->count == 0) {
+      b->acc1 = s.min_val;
+      b->has_nan = s.has_nan;
+    } else if (s.has_nan || b->has_nan) {
+      b->has_nan = true;
+    } else if (s.min_val < b->acc1) {
+      b->acc1 = s.min_val;
+    }
+    b->last_ts = s.last_ts;
+    b->count += s.count;
+  } else if constexpr (Agg == AggType::kMax) {
+    if (b->count == 0) {
+      b->acc1 = s.max_val;
+      b->has_nan = s.has_nan;
+    } else if (s.has_nan || b->has_nan) {
+      b->has_nan = true;
+    } else if (s.max_val > b->acc1) {
+      b->acc1 = s.max_val;
+    }
+    b->last_ts = s.last_ts;
+    b->count += s.count;
+  } else if constexpr (Agg == AggType::kRange) {
+    if (b->count == 0) {
+      b->acc1 = s.min_val;
+      b->acc2 = s.max_val;
+      b->has_nan = s.has_nan;
+    } else if (s.has_nan || b->has_nan) {
+      b->has_nan = true;
+    } else {
+      if (s.min_val < b->acc1) b->acc1 = s.min_val;
+      if (s.max_val > b->acc2) b->acc2 = s.max_val;
+    }
+    b->last_ts = s.last_ts;
+    b->count += s.count;
+  } else if constexpr (Agg == AggType::kCount) {
+    b->last_ts = s.last_ts;
+    b->count += s.count;
+  } else if constexpr (Agg == AggType::kFirst) {
+    if (b->count == 0) {
+      b->acc1 = s.first_val;
+    }
+    b->last_ts = s.last_ts;
+    b->count += s.count;
+  } else if constexpr (Agg == AggType::kLast) {
+    b->acc1 = s.last_val;
+    b->last_ts = s.last_ts;
+    b->count += s.count;
+  }
+}
+
+template <AggType Agg>
+inline double SimpleFinalize(const SimpleBucket& b) {
+  if (b.count == 0) return EmptyBucketValue(Agg);
+  if constexpr (Agg == AggType::kCount) {
+    return static_cast<double>(b.count);
+  } else if constexpr (Agg == AggType::kFirst || Agg == AggType::kLast) {
+    return b.acc1;
+  } else if constexpr (Agg == AggType::kAvg) {
+    if (b.has_nan) return std::numeric_limits<double>::quiet_NaN();
+    return b.acc1 / static_cast<double>(b.count);
+  } else if constexpr (Agg == AggType::kSum) {
+    if (b.has_nan) return std::numeric_limits<double>::quiet_NaN();
+    return b.acc1;
+  } else if constexpr (Agg == AggType::kMin || Agg == AggType::kMax) {
+    if (b.has_nan) return std::numeric_limits<double>::quiet_NaN();
+    return b.acc1;
+  } else if constexpr (Agg == AggType::kRange) {
+    if (b.has_nan) return std::numeric_limits<double>::quiet_NaN();
+    return b.acc2 - b.acc1;
+  }
+  return 0.0;
+}
+
+template <AggType Agg>
+void ExecuteSimpleAggRange(const TimeSeries& ts, const RangeQueryOptions& opts, int64_t eff_from, int64_t align_ts,
+                           const Sample* latest_sample, std::vector<Sample>* out) {
+  const int64_t dur = opts.bucket_duration;
+  std::vector<SimpleBucket> buckets;
+
+  // Incremental bucket cursor: avoids per-sample 64-bit integer division.
+  SimpleBucket* cur = nullptr;
+  int64_t cur_end = std::numeric_limits<int64_t>::min();
+
+  auto advance_bucket = [&](int64_t sample_ts) -> SimpleBucket* {
+    int64_t b_start;
+    if (cur && cur->bucket_start != std::numeric_limits<int64_t>::min() &&
+        sample_ts >= cur_end && sample_ts < ComputeBucketEnd(cur_end, dur)) {
+      b_start = cur_end;
+    } else {
+      b_start = ComputeBucketStart(sample_ts, align_ts, dur);
+    }
+    if (!buckets.empty() && buckets.back().bucket_start == b_start) {
+      cur = &buckets.back();
+      cur_end = cur->bucket_end;
+      return cur;
+    }
+    SimpleBucket nb;
+    nb.bucket_start = b_start;
+    nb.bucket_end = ComputeBucketEnd(b_start, dur);
+    buckets.push_back(nb);
+    cur = &buckets.back();
+    cur_end = cur->bucket_end;
+    return cur;
+  };
+
+  size_t start_idx = ts.FindFirstChunkCovering(eff_from);
+  for (size_t i = start_idx; i < ts.ChunkCount(); i++) {
+    const TsChunk* c = ts.ChunkAt(i);
+    if (c->FirstTs() > opts.to_ts) break;
+    if (c->LastTs() < eff_from) continue;
+
+    // O(1) ChunkSummary fast-path when entire chunk falls strictly inside a single bucket
+    // and within [eff_from, opts.to_ts].
+    if (c->FirstTs() >= eff_from && c->LastTs() <= opts.to_ts) {
+      int64_t b_first = (cur && c->FirstTs() >= cur->bucket_start && c->FirstTs() < cur_end)
+                            ? cur->bucket_start
+                            : ComputeBucketStart(c->FirstTs(), align_ts, dur);
+      int64_t b_first_end = ComputeBucketEnd(b_first, dur);
+      if (c->LastTs() < b_first_end) {
+        if (!cur || cur->bucket_start != b_first) {
+          if (!buckets.empty() && buckets.back().bucket_start == b_first) {
+            cur = &buckets.back();
+          } else {
+            SimpleBucket nb;
+            nb.bucket_start = b_first;
+            nb.bucket_end = b_first_end;
+            buckets.push_back(nb);
+            cur = &buckets.back();
+          }
+          cur_end = cur->bucket_end;
+        }
+        SimpleMergeSummary<Agg>(cur, c->Summary());
+        continue;
+      }
+    }
+
+    const Sample* raw = c->UncompressedData();
+    if (raw) {
+      size_t n = c->Count();
+      auto lo = (c->FirstTs() >= eff_from)
+                    ? raw
+                    : std::lower_bound(raw, raw + n, eff_from,
+                                       [](const Sample& s, int64_t t) { return s.ts < t; });
+      auto hi = (c->LastTs() <= opts.to_ts)
+                    ? (raw + n)
+                    : std::upper_bound(lo, raw + n, opts.to_ts,
+                                       [](int64_t t, const Sample& s) { return t < s.ts; });
+      for (auto it = lo; it != hi; ++it) {
+        if (!cur || it->ts >= cur_end) {
+          advance_bucket(it->ts);
+        }
+        SimpleAddSample<Agg>(cur, it->ts, it->val);
+      }
+    } else {
+      // Streaming Gorilla decode fused directly with specialized bucket accumulation.
+      const bool need_lo_check = (c->FirstTs() < eff_from);
+      const bool need_hi_check = (c->LastTs() > opts.to_ts);
+      if (!need_lo_check && !need_hi_check) {
+        c->ForEachSample([&](int64_t s_ts, double val) {
+          if (!cur || s_ts >= cur_end) {
+            advance_bucket(s_ts);
+          }
+          SimpleAddSample<Agg>(cur, s_ts, val);
+        });
+      } else {
+        c->ForEachSample([&](int64_t s_ts, double val) -> bool {
+          if (s_ts < eff_from) return true;
+          if (s_ts > opts.to_ts) return false;
+          if (!cur || s_ts >= cur_end) {
+            advance_bucket(s_ts);
+          }
+          SimpleAddSample<Agg>(cur, s_ts, val);
+          return true;
+        });
+      }
+    }
+  }
+
+  if (opts.latest && latest_sample && latest_sample->ts >= eff_from && latest_sample->ts <= opts.to_ts) {
+    int64_t b_start = ComputeBucketStart(latest_sample->ts, align_ts, dur);
+    auto bit = std::lower_bound(buckets.begin(), buckets.end(), b_start,
+                                [](const SimpleBucket& a, int64_t b) { return a.bucket_start < b; });
+    if (bit == buckets.end() || bit->bucket_start != b_start) {
+      SimpleBucket acc;
+      acc.bucket_start = b_start;
+      acc.bucket_end = ComputeBucketEnd(b_start, dur);
+      SimpleAddSample<Agg>(&acc, latest_sample->ts, latest_sample->val);
+      buckets.insert(bit, acc);
+    } else if (latest_sample->ts > bit->last_ts) {
+      SimpleAddSample<Agg>(&(*bit), latest_sample->ts, latest_sample->val);
+    }
+  }
+
+  if (buckets.empty()) return;
+
+  if (opts.report_empty) {
+    int64_t first_b = buckets.front().bucket_start;
+    int64_t last_b = buckets.back().bucket_start;
+    static constexpr uint64_t kMaxEmptyBuckets = 1000000ULL;
+    uint64_t span = static_cast<uint64_t>(last_b) - static_cast<uint64_t>(first_b);
+    uint64_t steps = span / static_cast<uint64_t>(dur);
+    if (steps >= kMaxEmptyBuckets) {
+      out->reserve(buckets.size());
+      for (const auto& acc : buckets) {
+        out->push_back(Sample{ComputeBucketTimestamp(acc.bucket_start, dur, opts.bucket_ts_align),
+                              SimpleFinalize<Agg>(acc)});
+      }
+    } else {
+      out->reserve(static_cast<size_t>(steps + 1));
+      size_t bi = 0;
+      double empty_val = EmptyBucketValue(Agg);
+      for (uint64_t k = 0; k <= steps; k++) {
+        int64_t b = static_cast<int64_t>(static_cast<uint64_t>(first_b) + k * static_cast<uint64_t>(dur));
+        int64_t out_ts = ComputeBucketTimestamp(b, dur, opts.bucket_ts_align);
+        if (bi < buckets.size() && buckets[bi].bucket_start == b) {
+          out->push_back(Sample{out_ts, SimpleFinalize<Agg>(buckets[bi])});
+          bi++;
+        } else {
+          out->push_back(Sample{out_ts, empty_val});
+        }
+      }
+    }
+  } else {
+    out->reserve(buckets.size());
+    for (const auto& acc : buckets) {
+      out->push_back(Sample{ComputeBucketTimestamp(acc.bucket_start, dur, opts.bucket_ts_align),
+                            SimpleFinalize<Agg>(acc)});
+    }
+  }
+
+  if (opts.reverse) {
+    std::reverse(out->begin(), out->end());
+  }
+  if (opts.has_count_limit && out->size() > opts.count_limit) {
+    out->resize(opts.count_limit);
+  }
+}
+
 }  // namespace
 
 void BucketAccumulator::Reset(int64_t b_start, int64_t b_end) {
@@ -296,23 +625,33 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
       if (c->LastTs() < eff_from) continue;
 
       const Sample* raw = c->UncompressedData();
-      size_t n = c->Count();
-      if (!raw) {
-        if (!c->Decode(&buf)) continue;
-        raw = buf.data();
-        n = buf.size();
-      }
-
-      // Binary search first sample >= eff_from
-      auto it = std::lower_bound(raw, raw + n, eff_from,
-                                 [](const Sample& s, int64_t t) { return s.ts < t; });
-      for (; it != raw + n && it->ts <= opts.to_ts; ++it) {
-        if (PassesTsFilter(it->ts, opts) && PassesValueFilter(it->val, opts)) {
-          out->push_back(*it);
-          if (opts.has_count_limit && out->size() >= opts.count_limit) {
-            return;
+      if (raw) {
+        size_t n = c->Count();
+        auto it = std::lower_bound(raw, raw + n, eff_from,
+                                   [](const Sample& s, int64_t t) { return s.ts < t; });
+        for (; it != raw + n && it->ts <= opts.to_ts; ++it) {
+          if (PassesTsFilter(it->ts, opts) && PassesValueFilter(it->val, opts)) {
+            out->push_back(*it);
+            if (opts.has_count_limit && out->size() >= opts.count_limit) {
+              return;
+            }
           }
         }
+      } else {
+        bool hit_limit = false;
+        c->ForEachSample([&](int64_t s_ts, double val) -> bool {
+          if (s_ts < eff_from) return true;
+          if (s_ts > opts.to_ts) return false;
+          if (PassesTsFilter(s_ts, opts) && PassesValueFilter(val, opts)) {
+            out->push_back(Sample{s_ts, val});
+            if (opts.has_count_limit && out->size() >= opts.count_limit) {
+              hit_limit = true;
+              return false;
+            }
+          }
+          return true;
+        });
+        if (hit_limit) return;
       }
     }
 
@@ -339,6 +678,38 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
   const int64_t dur = opts.bucket_duration;
   const bool can_use_summary =
       !opts.has_filter_by_ts && !opts.has_filter_by_value && opts.agg_type != AggType::kTwa;
+
+  // Specialized zero-materialization fast-path for simple aggregations without filters.
+  if (can_use_summary && IsSimpleAgg(opts.agg_type)) {
+    switch (opts.agg_type) {
+      case AggType::kAvg:
+        ExecuteSimpleAggRange<AggType::kAvg>(ts, opts, eff_from, align_ts, latest_sample, out);
+        return;
+      case AggType::kSum:
+        ExecuteSimpleAggRange<AggType::kSum>(ts, opts, eff_from, align_ts, latest_sample, out);
+        return;
+      case AggType::kMin:
+        ExecuteSimpleAggRange<AggType::kMin>(ts, opts, eff_from, align_ts, latest_sample, out);
+        return;
+      case AggType::kMax:
+        ExecuteSimpleAggRange<AggType::kMax>(ts, opts, eff_from, align_ts, latest_sample, out);
+        return;
+      case AggType::kRange:
+        ExecuteSimpleAggRange<AggType::kRange>(ts, opts, eff_from, align_ts, latest_sample, out);
+        return;
+      case AggType::kCount:
+        ExecuteSimpleAggRange<AggType::kCount>(ts, opts, eff_from, align_ts, latest_sample, out);
+        return;
+      case AggType::kFirst:
+        ExecuteSimpleAggRange<AggType::kFirst>(ts, opts, eff_from, align_ts, latest_sample, out);
+        return;
+      case AggType::kLast:
+        ExecuteSimpleAggRange<AggType::kLast>(ts, opts, eff_from, align_ts, latest_sample, out);
+        return;
+      default:
+        break;
+    }
+  }
 
   // Flat sorted bucket vector: samples arrive strictly increasing, so lookups are O(1) tail checks.
   std::vector<BucketAccumulator> buckets;
@@ -542,5 +913,6 @@ void ExecuteGroupByReduce(const std::vector<GroupReduceInput>& inputs, AggType r
     out->push_back(std::move(g));
   }
 }
+
 
 }  // namespace gemini_ts
