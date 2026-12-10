@@ -1,12 +1,12 @@
 """RDB malformed/truncated fuzz soak & cross-version upgrade chaos phases (rdb-fuzz-upgrade).
 
 Covers:
-  - P_rdb_restore_fuzz: Mutate/truncate DUMP payloads for all module types (BF/CF/CMS/TOPK/TDigest/JSON)
-    and fuzz RESTORE; asserts zero crashes & zero sanitizer hits.
-  - P_rdb_file_fuzz: Copy live dump.rdb (all 3 modules + Search AUX v3 + HNSW), truncate/corrupt at
+  - P_rdb_restore_fuzz: Mutate/truncate DUMP payloads for all 6 modules' data types
+    (BF/CF/CMS/TOPK/TDigest/JSON/Bitmap/TimeSeries/Graph) and fuzz RESTORE; asserts zero crashes & zero sanitizer hits.
+  - P_rdb_file_fuzz: Copy live dump.rdb (all 6 modules + Search AUX v3 + HNSW), truncate/corrupt at
     multiple offsets, boot isolated temp redis-server instances, assert graceful rejection (no SIGSEGV/ASan).
   - P_rdb_upgrade_ps9: Cross-version RDB/AOF upgrade check (--prev-build-dir -> current build_dir)
-    verifying 100% data integrity across BF/CF/CMS/TOPK/TDigest, JSON, and Search HASH/JSON/HNSW/SQ8.
+    verifying 100% data integrity across all 6 modules (Bloom/JSON/Search/Bitmap/TimeSeries/Graph).
 """
 
 from __future__ import annotations
@@ -103,6 +103,9 @@ class RdbFuzzChaosMixin:
             "topk": f"topk:evc:rfz_src:{round_idx}",
             "td": f"td:evc:rfz_src:{round_idx}",
             "json": f"json:evc:rfz_src:{round_idx}",
+            "bitmap": f"rb:evc:rfz_src:{round_idx}",
+            "timeseries": f"ts:evc:rfz_src:{round_idx}",
+            "graph": f"g:evc:rfz_src:{round_idx}",
         }
         dst_key = f"evc:rfz_dst:{round_idx}"
         chunk_dst_bf = f"bf:evc:rfz_chk:{round_idx}"
@@ -126,6 +129,28 @@ class RdbFuzzChaosMixin:
                     "nested": {"a": {"b": {"c": [True, False, None, 3.14159]}}},
                     "blob": "z" * 1024,
                 }),
+            )
+            mc.execute_command(
+                "RB.ADD", src_keys["bitmap"], "0", "42", str(1 << 32), str((1 << 64) - 1),
+            )
+            mc.execute_command("RB.SETRANGE", src_keys["bitmap"], "10000", "15000")
+            mc.execute_command("RB.OPTIMIZE", src_keys["bitmap"])
+            mc.execute_command(
+                "TS.CREATE", src_keys["timeseries"], "ENCODING", "COMPRESSED",
+                "CHUNK_SIZE", "256", "LABELS", "fuzz", "yes", "round", str(round_idx),
+            )
+            for s in range(20):
+                mc.execute_command("TS.ADD", src_keys["timeseries"], str(1_700_000_000_000 + s * 1000), f"{10.5 + s * 0.25:.3f}")
+            mc.execute_command(
+                "G.NODE.SET", src_keys["graph"], "a", "LABELS", "1", "Entity", "PROPS", "1", "k", "v",
+            )
+            mc.execute_command(
+                "G.EDGE.ADD", src_keys["graph"], "a", "b", "RELATES",
+                "WEIGHT", "2.0", "VALID_FROM", "1000", "PROPS", "1", "r", str(round_idx), "AUTOCREATE",
+            )
+            mc.execute_command(
+                "G.EDGE.SUPERSEDE", src_keys["graph"], "0", "a", "c", "RELATES",
+                "AT", "2000", "WEIGHT", "3.0", "AUTOCREATE",
             )
 
             dumps = {kind: mc.dump(k) for kind, k in src_keys.items()}
@@ -208,7 +233,7 @@ class RdbFuzzChaosMixin:
                     raise AssertionError(f"P_rdb_restore_fuzz: Bug/Sanitizer hit on {node.name}: {bugs[:3]}")
 
             return (
-                f"restore={fuzz_iters} (6 types, crc_ok, rej={rejected}/acc={accepted}), "
+                f"restore={fuzz_iters} ({len(dumps)} types, crc_ok, rej={rejected}/acc={accepted}), "
                 f"loadchunk={chunk_iters} (rej={chunk_rej}), 0 crashes"
             )
         finally:
@@ -321,6 +346,16 @@ class RdbFuzzChaosMixin:
                 for i in range(15):
                     vb, _ = make_vec_bytes(f"upg:{i}", 1, dim)
                     c1.hset(f"upgh:{i}", mapping={"cat": "upg", "price": str(i * 10), "emb": vb})
+
+                c1.execute_command("RB.ADD", "upg:rb", "1", "7", str(1 << 40), str((1 << 64) - 1))
+                c1.execute_command("RB.SETRANGE", "upg:rb", "50000", "59999")
+                c1.execute_command("RB.OPTIMIZE", "upg:rb")
+                c1.execute_command("TS.CREATE", "upg:ts", "ENCODING", "COMPRESSED", "LABELS", "upg", "1")
+                for s in range(12):
+                    c1.execute_command("TS.ADD", "upg:ts", str(1_700_000_000_000 + s * 1000), f"{s * 1.5:.2f}")
+                c1.execute_command("G.NODE.SET", "upg:g", "n1", "LABELS", "1", "Node", "PROPS", "1", "p", "ok")
+                c1.execute_command("G.EDGE.ADD", "upg:g", "n1", "n2", "LINKS", "WEIGHT", "2.5", "VALID_FROM", "1000", "AUTOCREATE")
+                c1.execute_command("G.EDGE.SUPERSEDE", "upg:g", "0", "n1", "n3", "LINKS", "AT", "2000", "WEIGHT", "3.5", "AUTOCREATE")
             finally:
                 c1.close()
 
@@ -357,6 +392,20 @@ class RdbFuzzChaosMixin:
                 )
                 if int(kres[0]) != 5:
                     raise AssertionError(f"PS9: HNSW KNN after RDB reload returned {kres!r}")
+                if int(c2.execute_command("RB.CARD", "upg:rb")) != 10004:
+                    raise AssertionError("PS9: Bitmap cardinality mismatch after RDB reload")
+                if c2.execute_command("RB.MAX", "upg:rb").decode() != str((1 << 64) - 1):
+                    raise AssertionError("PS9: Bitmap UINT64_MAX lost after RDB reload")
+                if len(c2.execute_command("TS.RANGE", "upg:ts", "-", "+")) != 12:
+                    raise AssertionError("PS9: TimeSeries range length mismatch after RDB reload")
+                if c2.execute_command("TS.QUERYINDEX", "upg=1") != [b"upg:ts"]:
+                    raise AssertionError("PS9: TimeSeries label index mismatch after RDB reload")
+                if c2.execute_command("G.NODE.EXISTS", "upg:g", "n1") != 1:
+                    raise AssertionError("PS9: Graph node lost after RDB reload")
+                if len(c2.execute_command("G.NEIGHBORS", "upg:g", "n1", "DIR", "OUT", "AT", "1500")) != 1:
+                    raise AssertionError("PS9: Graph historical neighbor mismatch after RDB reload")
+                if len(c2.execute_command("G.NEIGHBORS", "upg:g", "n1", "DIR", "OUT")) != 1:
+                    raise AssertionError("PS9: Graph current neighbor mismatch after RDB reload")
             finally:
                 c2.close()
 
@@ -364,7 +413,7 @@ class RdbFuzzChaosMixin:
             if bugs:
                 raise AssertionError(f"PS9: Bug/Sanitizer hit after upgrade load: {bugs[:3]}")
 
-            return f"mode={prev_label} ({prev_dir} -> {self.cfg.build_dir}), all 3 modules + HNSW OK"
+            return f"mode={prev_label} ({prev_dir} -> {self.cfg.build_dir}), all 6 modules + HNSW OK"
         finally:
             if node_old is not None:
                 node_old.stop(save=False)

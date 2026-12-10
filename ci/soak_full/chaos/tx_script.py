@@ -344,16 +344,22 @@ class TxScriptChaosMixin:
             if not mc.ping():
                 raise AssertionError("P_tx_module_ops: Master unresponsive after MODULE UNLOAD probes")
 
-            # B. COMMAND INFO flags audit (§11 Q6): check write / deny-oom / readonly flags
+            # B. COMMAND INFO flags audit (§11 Q6): check write / deny-oom / readonly flags across all 6 modules
             write_cmds = [
                 "JSON.SET", "JSON.MERGE", "JSON.NUMINCRBY",
                 "BF.ADD", "BF.RESERVE", "CF.ADD", "CMS.INCRBY", "TOPK.ADD", "TDIGEST.ADD",
                 "FT.CREATE", "FT.ALTER", "FT.ADD",
+                "RB.ADD", "RB.SETRANGE", "RB.OP",
+                "TS.CREATE", "TS.ADD", "TS.MADD", "TS.INCRBY",
+                "G.NODE.SET", "G.EDGE.ADD", "G.EDGE.SUPERSEDE",
             ]
             read_cmds = [
                 "JSON.GET", "JSON.TYPE",
                 "BF.EXISTS", "CF.EXISTS", "CMS.QUERY", "TOPK.LIST", "TDIGEST.QUANTILE",
                 "FT.SEARCH", "FT.AGGREGATE", "FT.INFO",
+                "RB.GET", "RB.CARD", "RB.OPCARD", "RB.JACCARD", "RB.STAT",
+                "TS.GET", "TS.RANGE", "TS.MRANGE", "TS.QUERYINDEX", "TS.INFO",
+                "G.NODE.GET", "G.EDGE.GET", "G.NEIGHBORS", "G.SUBGRAPH", "G.SHORTESTPATH", "G.PPR", "G.INFO",
             ]
             missing_write: List[str] = []
             missing_oom: List[str] = []

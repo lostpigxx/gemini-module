@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Unified benchmark runner for gemini-bloom, gemini-json, gemini-search, and gemini-bitmap.
+# Unified benchmark runner for all 6 gemini-module modules:
+# gemini-bloom, gemini-json, gemini-search, gemini-bitmap, gemini-timeseries, and gemini-graph.
 #
 # Usage:
-#   bash ci/run_benchmarks.sh [--build-dir build_bench] [--out report.md] [bloom|json|search|bitmap ...]
+#   bash ci/run_benchmarks.sh [--build-dir build_bench] [--out report.md] [bloom|json|search|bitmap|timeseries|graph ...]
 set -euo pipefail
 
 BUILD_DIR="${BUILD_DIR:-build}"
@@ -19,12 +20,12 @@ while [ $# -gt 0 ]; do
       OUT_FILE="$2"
       shift 2
       ;;
-    bloom|json|search|bitmap)
+    bloom|json|search|bitmap|timeseries|graph)
       TARGETS+=("$1")
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--build-dir DIR] [--out FILE.md] [bloom|json|search|bitmap ...]"
+      echo "Usage: $0 [--build-dir DIR] [--out FILE.md] [bloom|json|search|bitmap|timeseries|graph ...]"
       exit 0
       ;;
     *)
@@ -35,14 +36,21 @@ while [ $# -gt 0 ]; do
 done
 
 if [ ${#TARGETS[@]} -eq 0 ]; then
-  TARGETS=(bloom json search bitmap)
+  TARGETS=(bloom json search bitmap timeseries graph)
 fi
 
 NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
 
+bench_target_name() {
+  case "$1" in
+    timeseries) echo "ts_bench" ;;
+    *)          echo "${1}_bench" ;;
+  esac
+}
+
 CMAKE_TARGETS=()
 for t in "${TARGETS[@]}"; do
-  CMAKE_TARGETS+=("${t}_bench")
+  CMAKE_TARGETS+=("$(bench_target_name "$t")")
 done
 
 if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
@@ -54,7 +62,7 @@ cmake --build "$BUILD_DIR" --target "${CMAKE_TARGETS[@]}" -j"$NPROC"
 
 run_one() {
   local mod="$1"
-  local bin="$BUILD_DIR/modules/gemini-${mod}/${mod}_bench"
+  local bin="$BUILD_DIR/modules/gemini-${mod}/$(bench_target_name "$mod")"
   echo
   echo "============================================================"
   echo "  gemini-${mod} benchmark (${bin})"
@@ -74,7 +82,7 @@ if [ -n "$OUT_FILE" ]; then
       echo "## gemini-${t}"
       echo
       echo '```'
-      "$BUILD_DIR/modules/gemini-${t}/${t}_bench"
+      "$BUILD_DIR/modules/gemini-${t}/$(bench_target_name "$t")"
       echo '```'
       echo
     done

@@ -189,7 +189,7 @@ SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 docker build --build-arg BASE_IMAGE=valkey/valkey:9.1 -f Dockerfile.valkey9 -t gemini-module:valkey91 .
 docker run --rm -e SOAK_DURATION_SEC=30 gemini-module:valkey91
 
-# Full-stack 5-module soak smoke test (~60s)
+# Full-stack 6-module soak smoke test (~60s)
 ci/run_full_soak.sh smoke
 ```
 

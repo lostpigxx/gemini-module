@@ -57,8 +57,8 @@
 
 ## 四、后续演进方向（v1.6+ / v2.0 规划）
 
-1. **全栈压测与基准补齐**
-   - 将 `gemini-graph` 纳入 `ci/soak_full/` 六模块同载压测，并将 `gemini-timeseries` / `gemini-graph` 纳入 `ci/run_benchmarks.sh` 与 `ci/cross_engine_migrate_test.py`。
+1. **✅ 全栈压测与基准补齐（已完成）**
+   - 已将 `gemini-graph` 与 `gemini-timeseries` 完整纳入 `ci/soak_full/` 六模块同载压测（含 9 类型 `RESTORE` fuzzing、`PS9` 6 模块升级校验与 §11 Q6 6 模块命令标志位审计）、`ci/run_benchmarks.sh`（全 6 模块 `*_bench` / `ts_bench`）与 `ci/cross_engine_migrate_test.py`（全 6 模块 Redis 7 → Valkey 9.0.5 / 9.1 RDB 升级与实时 PSYNC）。
 2. **`gemini-search` 千万级向量扩展（按需）**
    - **Product Quantization (PQ，乘积量化)**：面向千万级高维向量（如 768d/1536d）提供 64× 压缩（子空间 k-means 码本 + ADC 查表距离），以及评估 mmap / 磁盘混合存储。
    - 多语言分词增强（统计/HMM 分词、更多语种词干与音似编码）。

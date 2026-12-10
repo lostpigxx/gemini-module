@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Cross-Engine Migration & Replication Test: Redis 7.2.11 -> Valkey 9.0.5.
 
-Verifies all 4 gemini-module shared libraries (single .so exporting both
+Verifies all 6 gemini-module shared libraries (single .so exporting both
 RedisModule_OnLoad and ValkeyModule_OnLoad):
-  - gemini_bloom.so  (BF / CF / CMS / Top-K / T-Digest)
-  - gemini_json.so   (JSON.*)
-  - gemini_search.so (FT.* ON HASH & ON JSON, HNSW, Alias, Suggest, Synonym)
-  - gemini_bitmap.so (RB.* 32/64-bit Array/Bitset/Run, SIMD analytics, RDB/AOF)
+  - gemini_bloom.so      (BF / CF / CMS / Top-K / T-Digest)
+  - gemini_json.so       (JSON.*)
+  - gemini_search.so     (FT.* ON HASH & ON JSON, HNSW, Alias, Suggest, Synonym)
+  - gemini_bitmap.so     (RB.* 32/64-bit Array/Bitset/Run, SIMD analytics, RDB/AOF)
+  - gemini_timeseries.so (TS.* Gorilla compression, Compaction Rules, Label Index, OpenBucket RDB)
+  - gemini_graph.so      (G.* Bi-Temporal Property Graph, SUPERSEDE/EXPIRE, Subgraph, ShortestPath, PPR)
 
 Stages:
-  1. In-place RDB Upgrade: write rich 4-module dataset on Redis 7.2.11, SAVE,
+  1. In-place RDB Upgrade: write rich 6-module dataset on Redis 7.2.11, SAVE,
      mount the exact same dump.rdb + .so binaries into Valkey 9.0.5, and assert
      100% logical + DEBUG DIGEST parity.
   2. Live Cross-Engine PSYNC: Redis 7.2.11 Master -> Valkey 9.0.5 Replica
-     (full RDB sync + incremental streaming mutations across all 4 modules)
+     (full RDB sync + incremental streaming mutations across all 6 modules)
      and assert 100% live parity.
 
 Usage:
@@ -33,7 +35,14 @@ import tempfile
 import time
 from pathlib import Path
 
-MODULES = ("gemini_bloom.so", "gemini_json.so", "gemini_search.so", "gemini_bitmap.so")
+MODULES = (
+    "gemini_bloom.so",
+    "gemini_json.so",
+    "gemini_search.so",
+    "gemini_bitmap.so",
+    "gemini_timeseries.so",
+    "gemini_graph.so",
+)
 
 
 def sh(cmd: list[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
@@ -55,7 +64,8 @@ def ensure_linux_modules(repo_root: Path, redis_image: str, rebuild: bool) -> No
     print(f"==> Building Linux Release modules in {redis_image} -> {out_dir}")
     build_cmd = (
         "cmake -B /src/build_linux -S /src -DCMAKE_BUILD_TYPE=Release && "
-        "cmake --build /src/build_linux --target gemini_bloom gemini_json gemini_search gemini_bitmap -j$(nproc)"
+        "cmake --build /src/build_linux --target "
+        "gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph -j$(nproc)"
     )
     sh([
         "docker", "run", "--rm",
@@ -106,7 +116,7 @@ def wait_ready(port: int, timeout_s: float = 15.0):
     raise RuntimeError(f"Server on port {port} not ready: {last_err}")
 
 
-def populate_4module_dataset(r) -> dict:
+def populate_6module_dataset(r) -> dict:
     import struct
 
     # 1. gemini-bloom (all 5 structures)
@@ -168,13 +178,69 @@ def populate_4module_dataset(r) -> dict:
     # Multi-shard mixed + materialized op
     r.execute_command("RB.OP", "OR", "ce:rb:union", "ce:rb:sparse64", "ce:rb:dense", "ce:rb:run")
 
+    # 5. gemini-timeseries (Gorilla compressed + uncompressed + Compaction Rule + OpenBucket + Label Index)
+    r.execute_command(
+        "TS.CREATE", "ce:ts:avg",
+        "ENCODING", "COMPRESSED", "DUPLICATE_POLICY", "LAST",
+        "LABELS", "metric", "temp_avg", "region", "us", "role", "compaction",
+    )
+    r.execute_command(
+        "TS.CREATE", "ce:ts:raw1",
+        "ENCODING", "COMPRESSED", "CHUNK_SIZE", "256", "DUPLICATE_POLICY", "LAST",
+        "LABELS", "metric", "temp", "region", "us", "host", "h1",
+    )
+    r.execute_command(
+        "TS.CREATE", "ce:ts:raw2",
+        "ENCODING", "UNCOMPRESSED", "CHUNK_SIZE", "256", "DUPLICATE_POLICY", "LAST",
+        "LABELS", "metric", "temp", "region", "eu", "host", "h2",
+    )
+    r.execute_command("TS.CREATERULE", "ce:ts:raw1", "ce:ts:avg", "AGGREGATION", "avg", "5000")
+    for i in range(23):
+        ts_ms = 1_700_000_000_000 + i * 1000
+        r.execute_command("TS.ADD", "ce:ts:raw1", str(ts_ms), f"{20.0 + (i % 7) * 0.5:.3f}")
+        r.execute_command("TS.ADD", "ce:ts:raw2", str(ts_ms), f"{15.0 + (i % 5) * 0.25:.3f}")
+
+    # 6. gemini-graph (Bi-Temporal Property Graph: nodes, weighted edges, SUPERSEDE, EXPIRE, PPR)
+    r.execute_command("G.NODE.SET", "ce:graph:1", "alice", "LABELS", "1", "Person", "PROPS", "1", "role", "lead")
+    r.execute_command("G.NODE.SET", "ce:graph:1", "bob", "LABELS", "1", "Person", "PROPS", "1", "role", "eng")
+    r.execute_command("G.NODE.SET", "ce:graph:1", "proj_a", "LABELS", "1", "Project", "PROPS", "1", "tier", "1")
+    r.execute_command("G.NODE.SET", "ce:graph:1", "proj_b", "LABELS", "1", "Project", "PROPS", "1", "tier", "2")
+    e0 = int(r.execute_command(
+        "G.EDGE.ADD", "ce:graph:1", "alice", "proj_a", "WORKS_ON",
+        "WEIGHT", "2.0", "VALID_FROM", "1000", "PROPS", "1", "sprint", "1",
+    ))
+    e1 = int(r.execute_command(
+        "G.EDGE.ADD", "ce:graph:1", "alice", "bob", "COLLABS",
+        "WEIGHT", "1.5", "VALID_FROM", "1000",
+    ))
+    e2 = int(r.execute_command(
+        "G.EDGE.ADD", "ce:graph:1", "bob", "proj_b", "WORKS_ON",
+        "WEIGHT", "1.0", "VALID_FROM", "1000",
+    ))
+    # Atomically supersede alice->proj_a with alice->proj_b at ts=2000, and expire e1 at ts=2500
+    e_new = int(r.execute_command(
+        "G.EDGE.SUPERSEDE", "ce:graph:1", str(e0), "alice", "proj_b", "WORKS_ON",
+        "AT", "2000", "WEIGHT", "3.0", "PROPS", "1", "sprint", "2",
+    ))
+    r.execute_command("G.EDGE.EXPIRE", "ce:graph:1", str(e1), "AT", "2500")
+
     # Capture ground truth digests & query outputs
     digest_keys = [
         "ce:bf", "ce:cf", "ce:cms", "ce:topk", "ce:td",
         "ce:json:1",
         "ce:rb:sparse64", "ce:rb:dense", "ce:rb:run", "ce:rb:union",
+        "ce:ts:raw1", "ce:ts:raw2", "ce:ts:avg",
+        "ce:graph:1",
     ]
     digests = {k: r.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode() for k in digest_keys}
+    ts_avg_latest = r.execute_command("TS.GET", "ce:ts:avg", "LATEST")
+    ts_mrange = r.execute_command("TS.MRANGE", "-", "+", "FILTER", "metric=temp", "GROUPBY", "region", "REDUCE", "avg")
+    g_nb_hist = r.execute_command("G.NEIGHBORS", "ce:graph:1", "alice", "DIR", "OUT", "AT", "1500")
+    g_nb_cur = r.execute_command("G.NEIGHBORS", "ce:graph:1", "alice", "DIR", "OUT")
+    g_ppr = r.execute_command(
+        "G.PPR", "ce:graph:1", "SEEDS", "1", "alice", "1.0", "WEIGHTED_SEEDS",
+        "ITER", "15", "TOPK", "3", "DIR", "OUT", "AT", "1500", "EXCLUDE_SEEDS",
+    )
     return {
         "digests": digests,
         "rb_union_card": int(r.execute_command("RB.CARD", "ce:rb:union")),
@@ -182,6 +248,16 @@ def populate_4module_dataset(r) -> dict:
         "rb_jaccard": round(float(r.execute_command("RB.JACCARD", "ce:rb:dense", "ce:rb:union")), 6),
         "rb_max": r.execute_command("RB.MAX", "ce:rb:sparse64").decode(),
         "topk": [x.decode() if isinstance(x, bytes) else str(x) for x in r.execute_command("TOPK.LIST", "ce:topk")],
+        "ts_raw1_len": len(r.execute_command("TS.RANGE", "ce:ts:raw1", "-", "+")),
+        "ts_avg_latest": [int(ts_avg_latest[0]), round(float(ts_avg_latest[1]), 6)],
+        "ts_mrange_groups": len(ts_mrange),
+        "ts_queryindex": sorted(x.decode() if isinstance(x, bytes) else str(x)
+                                for x in r.execute_command("TS.QUERYINDEX", "metric=temp")),
+        "g_e_new": e_new,
+        "g_e2": e2,
+        "g_nb_hist_len": len(g_nb_hist),
+        "g_nb_cur_len": len(g_nb_cur),
+        "g_ppr_len": len(g_ppr),
     }
 
 
@@ -198,10 +274,10 @@ def ft_search_total_and_ids(res) -> tuple[int, list[bytes]]:
     return int(res[0]), [x.encode() if isinstance(x, str) else x for x in res[1:]]
 
 
-def verify_4module_dataset(r, expected: dict, label: str) -> None:
+def verify_6module_dataset(r, expected: dict, label: str) -> None:
     import struct
 
-    # Verify DEBUG DIGEST-VALUE parity across all 4 module key types
+    # Verify DEBUG DIGEST-VALUE parity across all 6 module key types
     for k, exp_d in expected["digests"].items():
         got_d = r.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode()
         assert got_d == exp_d, f"[{label}] DEBUG DIGEST mismatch on {k}: got={got_d} expected={exp_d}"
@@ -242,10 +318,40 @@ def verify_4module_dataset(r, expected: dict, label: str) -> None:
     assert r.execute_command("RB.GET", "ce:rb:run", "250000") == 1
     assert r.execute_command("RB.GET", "ce:rb:run", "300000") == 0
 
+    # Verify TimeSeries (Gorilla range, OpenBucket LATEST, Label Index, MRANGE GROUPBY)
+    assert len(r.execute_command("TS.RANGE", "ce:ts:raw1", "-", "+")) == expected["ts_raw1_len"], (
+        f"[{label}] TS.RANGE length mismatch"
+    )
+    got_latest = r.execute_command("TS.GET", "ce:ts:avg", "LATEST")
+    assert [int(got_latest[0]), round(float(got_latest[1]), 6)] == expected["ts_avg_latest"], (
+        f"[{label}] TS.GET LATEST OpenBucket mismatch: {got_latest} != {expected['ts_avg_latest']}"
+    )
+    got_qidx = sorted(x.decode() if isinstance(x, bytes) else str(x)
+                      for x in r.execute_command("TS.QUERYINDEX", "metric=temp"))
+    assert got_qidx == expected["ts_queryindex"], f"[{label}] TS.QUERYINDEX mismatch: {got_qidx}"
+    got_mrange = r.execute_command("TS.MRANGE", "-", "+", "FILTER", "metric=temp", "GROUPBY", "region", "REDUCE", "avg")
+    assert len(got_mrange) == expected["ts_mrange_groups"], f"[{label}] TS.MRANGE group count mismatch"
+
+    # Verify Graph (EdgeId preservation, Bi-Temporal slicing, Subgraph, ShortestPath, PPR)
+    assert r.execute_command("G.NODE.EXISTS", "ce:graph:1", "alice") == 1
+    edge_new = r.execute_command("G.EDGE.GET", "ce:graph:1", str(expected["g_e_new"]))
+    assert edge_new is not None, f"[{label}] Graph EdgeId {expected['g_e_new']} lost after reload"
+    nb_hist = r.execute_command("G.NEIGHBORS", "ce:graph:1", "alice", "DIR", "OUT", "AT", "1500")
+    nb_cur = r.execute_command("G.NEIGHBORS", "ce:graph:1", "alice", "DIR", "OUT")
+    assert len(nb_hist) == expected["g_nb_hist_len"], f"[{label}] Graph historical neighbors mismatch"
+    assert len(nb_cur) == expected["g_nb_cur_len"], f"[{label}] Graph current neighbors mismatch"
+    sp = r.execute_command("G.SHORTESTPATH", "ce:graph:1", "alice", "proj_b", "DIR", "OUT", "AT", "1500")
+    assert sp is not None and len(sp) > 0, f"[{label}] Graph shortest path failed"
+    ppr = r.execute_command(
+        "G.PPR", "ce:graph:1", "SEEDS", "1", "alice", "1.0", "WEIGHTED_SEEDS",
+        "ITER", "15", "TOPK", "3", "DIR", "OUT", "AT", "1500", "EXCLUDE_SEEDS",
+    )
+    assert len(ppr) == expected["g_ppr_len"], f"[{label}] Graph PPR length mismatch"
+
 
 def worker_populate_and_save(port: int) -> None:
     r = wait_ready(port)
-    meta = populate_4module_dataset(r)
+    meta = populate_6module_dataset(r)
     r.save()
     print(json.dumps(meta))
 
@@ -254,7 +360,7 @@ def worker_verify_rdb(port: int, meta_json: str) -> None:
     r = wait_ready(port)
     info = r.info("server")
     assert "valkey_version" in info or b"valkey_version" in info, f"Expected Valkey server, got {info}"
-    verify_4module_dataset(r, json.loads(meta_json), label="RDB-Upgrade-Valkey9")
+    verify_6module_dataset(r, json.loads(meta_json), label="RDB-Upgrade-Valkey9")
     print("RDB_UPGRADE_OK")
 
 
@@ -263,7 +369,7 @@ def worker_psync(master_port: int, replica_port: int) -> None:
     rep = wait_ready(replica_port)
 
     # 1. Populate initial data on Redis 7 Master
-    meta = populate_4module_dataset(m)
+    meta = populate_6module_dataset(m)
 
     # 2. Attach Valkey 9 Replica (triggers full RDB PSYNC)
     rep.execute_command("REPLICAOF", "127.0.0.1", str(master_port))
@@ -277,9 +383,9 @@ def worker_psync(master_port: int, replica_port: int) -> None:
         raise RuntimeError(f"Replica failed to sync: {rep.info('replication')}")
 
     m.execute_command("WAIT", "1", "10000")
-    verify_4module_dataset(rep, meta, label="PSYNC-Full-Valkey9")
+    verify_6module_dataset(rep, meta, label="PSYNC-Full-Valkey9")
 
-    # 3. Stream incremental mutations across all 4 modules
+    # 3. Stream incremental mutations across all 6 modules
     m.execute_command("RB.ADD", "ce:rb:sparse64", "999999", str((1 << 63) + 77))
     m.execute_command("RB.REM", "ce:rb:sparse64", "7")
     m.execute_command("RB.CLEARRANGE", "ce:rb:run", "150000", "199999")
@@ -290,11 +396,30 @@ def worker_psync(master_port: int, replica_port: int) -> None:
     m.execute_command("BF.ADD", "ce:bf", "live_stream_item")
     m.execute_command("JSON.SET", "ce:json:1", "$.nested.live", "true")
     m.hset("ce:doc:3", mapping={"title": "live psync delta", "cat": "ops", "score": "77"})
+    # TimeSeries incremental: deterministic '*' auto-timestamp + explicit TS.MADD + label update
+    m.execute_command("TS.ADD", "ce:ts:raw1", "*", "42.5")
+    m.execute_command("TS.MADD", "ce:ts:raw2", "1700000099000", "31.25")
+    m.execute_command("TS.ALTER", "ce:ts:raw2", "LABELS", "metric", "temp", "region", "eu", "host", "h2", "live", "yes")
+    # Graph incremental: node upsert + edge add + atomic supersede with explicit timestamp
+    m.execute_command("G.NODE.SET", "ce:graph:1", "carol", "LABELS", "1", "Person", "PROPS", "1", "role", "pm")
+    e_live = int(m.execute_command(
+        "G.EDGE.ADD", "ce:graph:1", "carol", "proj_b", "MANAGES",
+        "WEIGHT", "2.5", "VALID_FROM", "3000",
+    ))
+    m.execute_command(
+        "G.EDGE.SUPERSEDE", "ce:graph:1", str(meta["g_e_new"]), "alice", "carol", "REPORTS_TO",
+        "AT", "3500", "WEIGHT", "1.0",
+    )
 
     m.execute_command("WAIT", "1", "10000")
 
     # Verify incremental parity on Valkey 9 Replica
-    for k in ("ce:rb:sparse64", "ce:rb:run", "ce:rb:xored", "ce:rb:imported", "ce:bf", "ce:json:1"):
+    for k in (
+        "ce:rb:sparse64", "ce:rb:run", "ce:rb:xored", "ce:rb:imported",
+        "ce:bf", "ce:json:1",
+        "ce:ts:raw1", "ce:ts:raw2", "ce:ts:avg",
+        "ce:graph:1",
+    ):
         dm = m.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode()
         dr = rep.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode()
         assert dm == dr, f"[PSYNC-Incr] DEBUG DIGEST mismatch on {k}: master={dm} replica={dr}"
@@ -304,6 +429,9 @@ def worker_psync(master_port: int, replica_port: int) -> None:
     tot, ids = ft_search_total_and_ids(rep.execute_command("FT.SEARCH", "ce:idx:hash", "delta", "NOCONTENT"))
     assert tot == 1 and ids == [b"ce:doc:3"], f"[PSYNC-Incr] Search mismatch: {(tot, ids)}"
     assert int(rep.execute_command("RB.OPCARD", "SYMDIFF", "ce:rb:xored", "ce:rb:imported")) == 0
+    assert rep.execute_command("TS.QUERYINDEX", "live=yes") == [b"ce:ts:raw2"]
+    assert rep.execute_command("G.NODE.EXISTS", "ce:graph:1", "carol") == 1
+    assert rep.execute_command("G.EDGE.GET", "ce:graph:1", str(e_live)) is not None
     print("PSYNC_OK")
 
 
@@ -385,7 +513,7 @@ def main() -> int:
             "--worker", "verify_rdb", "--port1", "6379",
         ], capture=True)
         assert "RDB_UPGRADE_OK" in res.stdout, res.stdout + res.stderr
-        print("  PASS: In-place RDB upgrade (all 4 modules + DEBUG DIGEST parity)")
+        print("  PASS: In-place RDB upgrade (all 6 modules + DEBUG DIGEST parity)")
         docker_rm_f(v9_name)
 
         # ── Stage 2: Live Cross-Engine PSYNC (Redis 7 Master -> Valkey 9 Replica) ──
@@ -396,6 +524,7 @@ def main() -> int:
             args.redis_image,
             "redis-server", "--bind", "127.0.0.1", "--port", "6379",
             "--save", "", "--appendonly", "no", "--loglevel", "warning",
+            "--repl-diskless-sync-delay", "0",
             "--enable-debug-command", "local",
             *loadmodule_args(),
         ], capture=True)
@@ -406,12 +535,13 @@ def main() -> int:
             args.valkey_image,
             "valkey-server", "--bind", "127.0.0.1", "--port", "6380",
             "--save", "", "--appendonly", "no", "--loglevel", "warning",
+            "--repl-diskless-sync-delay", "0",
             "--enable-debug-command", "local",
             *loadmodule_args(),
         ], capture=True)
         out = run_worker_in_net(repo_root, args.redis_image, r7_name, "psync", 6379, 6380)
         assert "PSYNC_OK" in out, out
-        print("  PASS: Live cross-engine PSYNC (full + incremental streaming across all 4 modules)")
+        print("  PASS: Live cross-engine PSYNC (full + incremental streaming across all 6 modules)")
         print("\nAll cross-engine Redis 7 -> Valkey 9 migration & replication tests PASSED!")
         return 0
     finally:

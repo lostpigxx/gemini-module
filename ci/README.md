@@ -14,7 +14,7 @@ All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisB
 | `ci/bloom_migrate_test.py` | RDB Migration | 4-way RDB migration (`RedisBloom <-> gemini-bloom`, homogeneous, multi-hop chains) verifying `BF.EXISTS` parity. | `python3 ci/bloom_migrate_test.py ./build/gemini_bloom.so /opt/redisbloom.so` |
 | `ci/sdk_compat_test.py` | SDK E2E | End-to-end verification of all 6 modules (`bloom`/`json`/`search`/`bitmap`/`timeseries`/`graph`) via `redis-py` with strict RESP2 & RESP3 Map assertions. | `python3 ci/sdk_compat_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so ./build/gemini_bitmap.so ./build/gemini_timeseries.so ./build/gemini_graph.so` |
 | `ci/config_tls_test.py` | Config & Cluster mTLS | Verifies native `CONFIG GET/SET/REWRITE` persistence across all 6 modules (`GeminiBloom.*`/`GeminiJSON.*`/`GeminiBitmap.*`/`GeminiSearch.*`/`GeminiTimeSeries.*`/`GeminiGraph.*`) and 3-node Cluster RPC mTLS (`FT._DEBUG CLUSTER PING`, `FT.CREATE`, `FT.SEARCH`, `FT.AGGREGATE`). | `python3 ci/config_tls_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so ./build/gemini_bitmap.so ./build/gemini_timeseries.so ./build/gemini_graph.so` |
-| `ci/cross_engine_migrate_test.py` | Cross-Engine Migration | Verifies in-place `Redis 7.2.11 → Valkey 9` RDB upgrade (`DEBUG DIGEST` parity) and live `Redis 7 Master → Valkey 9 Replica` `PSYNC` across all 4 modules. | `python3 ci/cross_engine_migrate_test.py [--valkey-image valkey/valkey:9.1]` |
+| `ci/cross_engine_migrate_test.py` | Cross-Engine Migration | Verifies in-place `Redis 7.2.11 → Valkey 9` RDB upgrade (`DEBUG DIGEST` parity) and live `Redis 7 Master → Valkey 9 Replica` `PSYNC` across all 6 modules. | `python3 ci/cross_engine_migrate_test.py [--valkey-image valkey/valkey:9.1]` |
 | `ci/search_eviction_oom_test.py` | Eviction & OOM | Verifies `allkeys-lru`/`volatile-lru` zero-ghost-doc parity and `noeviction` OOM boundary under `maxmemory`. | `python3 ci/search_eviction_oom_test.py ./build/gemini_search.so` |
 | `ci/search_ha_multimodule_test.py` | HA & Multi-Module | Master→Replica `PSYNC`, `BGREWRITEAOF` replay, bidirectional `gemini_json.so` + `gemini_search.so` load-order & `BGSAVE` recovery. | `python3 ci/search_ha_multimodule_test.py ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/search_p0_regression_test.py` | Audit Regression | Regression suite for `fork()` AB-BA deadlock, `aof-use-rdb-preamble`, OOM accounting, `FT.CONFIG` security, `SWAPDB`, and Top-K `PSYNC`. | `python3 ci/search_p0_regression_test.py ./build/gemini_search.so ./build/gemini_bloom.so` |
@@ -25,9 +25,9 @@ All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisB
 | `ci/cluster_test.py` | Cluster Integration | 9-stage Redis 7 Cluster suite: routing/`MOVED`/`CROSSSLOT`, 6-type `MIGRATE`, distributed `FT.SEARCH`/`FT.HYBRID`/DFS/`FT.AGGREGATE` (12 reducers + cross-node cursors), DDL broadcast/rollback/self-healing, 500-slot live `MIGRATE`, 6-node `SIGKILL` failover, and `CLUSTER_AUTH_TOKEN`. | `python3 ci/cluster_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/linux_combined_chaos_test.py` | Combined Chaos | 6-node (3M+3R) 3-module Cluster with `CLUSTER_AUTH_TOKEN` + `ASYNC_MIN_DOCS=1`, simultaneously injecting `BGSAVE`, live `MIGRATE`, and master `SIGKILL` failover under concurrent RESP3 traffic. | `python3 ci/linux_combined_chaos_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/*_soak_test.py` | Lightweight Soak | Per-module and Cluster soak scripts included in CI Stage 2 (see [Lightweight Soak](#1-lightweight-soak-included-in-ci)). | See table below |
-| `ci/run_full_soak.sh` + `ci/soak_full/` | Full-Stack Soak | Standalone 5-module (`json`/`bloom`/`search`/`bitmap`/`timeseries`) soak framework with 6 scale modes and 8 targeted stress profiles (not run automatically by `run_tests.sh`). | `ci/run_full_soak.sh <mode> [--profile <name>]` |
+| `ci/run_full_soak.sh` + `ci/soak_full/` | Full-Stack Soak | Standalone 6-module (`json`/`bloom`/`search`/`bitmap`/`timeseries`/`graph`) soak framework with 6 scale modes and 8 targeted stress profiles (not run automatically by `run_tests.sh`). | `ci/run_full_soak.sh <mode> [--profile <name>]` |
 | `ci/bitmap_heavy_soak_test.py` | Heavy Bitmap Soak | Standalone 2 GB / 30-minute multi-workload soak for `gemini-bitmap` (RDB/AOF reload, `PSYNC`, `MIGRATE`, TTL/eviction). | `SOAK_DURATION_SEC=1800 TARGET_MEM_MB=2048 python3 ci/bitmap_heavy_soak_test.py ./build/gemini_bitmap.so` |
-| `ci/run_benchmarks.sh` | Microbenchmarks | Builds and runs `bloom_bench`, `json_bench`, `search_bench`, and `bitmap_bench`, with optional Markdown report output. | `bash ci/run_benchmarks.sh [--out bench_report.md]` |
+| `ci/run_benchmarks.sh` | Microbenchmarks | Builds and runs `bloom_bench`, `json_bench`, `search_bench`, `bitmap_bench`, `ts_bench`, and `graph_bench`, with optional Markdown report output. | `bash ci/run_benchmarks.sh [--out bench_report.md]` |
 | `ci/search_cluster_bench.py` | Cluster Benchmark | Standalone vs 3-node Cluster benchmark (15k docs, 128d HNSW): throughput, coordination latency, and QTF bandwidth. | `python3 ci/search_cluster_bench.py ./build/gemini_search.so` |
 | `ci/head_to_head_bench.py` + `ci/gen_bench_charts.py` | Head-to-Head Benchmark | Reproducible Docker container comparison (`gemini-module` vs `Valkey Bundle 9.0.5`, `RedisBloom 2.6.25`, and Redis Native Bitmaps, optional `Redis Stack`) with SVG chart & report generation. | `python3 ci/head_to_head_bench.py [--only-bitmap]` |
 
@@ -62,9 +62,9 @@ SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 ## Benchmarks
 
 ```bash
-# Release microbenchmarks for all 4 modules
+# Release microbenchmarks for all 6 modules
 bash ci/run_benchmarks.sh
-bash ci/run_benchmarks.sh --out bench_report.md bloom json search bitmap
+bash ci/run_benchmarks.sh --out bench_report.md bloom json search bitmap timeseries graph
 
 # gemini-search Cluster vs Standalone benchmark (15k docs, 128d HNSW)
 python3 ci/search_cluster_bench.py ./build/gemini_search.so
@@ -110,7 +110,7 @@ Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (str
 
 | Profile | Topology | Focus Areas |
 |---|---|---|
-| `default` | 1 Primary + 1 Replica | Balanced 5-module R/W, expiration, all 8 eviction policies, RDB/AOF persistence, replication, failover, admin commands, and active defragmentation. |
+| `default` | 1 Primary + 1 Replica | Balanced 6-module R/W, expiration, all 8 eviction policies, RDB/AOF persistence, replication, failover, admin commands, and active defragmentation. |
 | `crash-recovery` | 1 Primary + 1 Replica | `WAIT 1` durability barriers, random `kill -9` primary AOF recovery, old-primary `kill -9` failover & resync, truncated AOF startup resilience. |
 | `cluster-failover` | 3 Primary + 3 Replica Cluster | Concurrent R/W + expiration/eviction with live slot `MIGRATE`, shard `kill -9` failover, transient shard outage (`CLUSTERDOWN` recovery), cross-shard `FT.SEARCH` / `FT.AGGREGATE` / `FT.HYBRID` / `FT.CURSOR`. |
 | `asan-concurrency` | 1 Primary + 1 Replica (ASan/UBSan/TSan) | Auto-detects sanitizer `.so` and injects runtime preload; stresses `CLIENT KILL` against in-flight `BlockClient`/`SearchExecutor`, `lazyfree` bio frees (`UNLINK`/`EXPIRE`/`FLUSHDB ASYNC` + `BGSAVE`), `FT.ALTER`/`FT.DROPINDEX DD` racing with async queries/cursors, and `activedefrag`/`MEMORY PURGE`. |

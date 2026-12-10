@@ -145,7 +145,7 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "BlockClient / SearchExecutor queries (AD12), lazyfree bio-thread free races "
             "(UNLINK/EXPIRE/FLUSHDB ASYNC + BGSAVE), FT.DROPINDEX DD / FT.ALTER racing "
             "against live async queries & cursors, and activedefrag / MEMORY PURGE "
-            "concurrency across all 4 modules."
+            "concurrency across all 6 modules."
         ),
         topology_kind="master_replica",
         default_phases=[
@@ -232,7 +232,7 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "RDB malformed/truncated fuzz soak & cross-version upgrade (PS9): "
             "mutated/truncated RESTORE fuzzing across all module data types, "
             "truncated live dump.rdb cold-start fuzzing (verifying zero SIGSEGV/ASan), "
-            "and cross-version (--prev-build-dir) RDB reload integrity across all 4 modules."
+            "and cross-version (--prev-build-dir) RDB reload integrity across all 6 modules."
         ),
         topology_kind="master_replica",
         default_phases=[
