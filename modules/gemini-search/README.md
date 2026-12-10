@@ -8,7 +8,7 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
   - `TEXT`: BM25 + WAND Top-K pruning, TFIDF / DISMAX / DOCSCORE scoring, English/French/German/Spanish stemming, UTF-8 CJK bigram + custom dictionary FMM segmentation, Double Metaphone phonetic matching.
   - `TAG`: configurable `SEPARATOR` and `CASESENSITIVE`.
   - `NUMERIC`: range queries and pre-parsed `SORTABLE` columns.
-  - `VECTOR`: `FLAT` and thread-safe `HNSW` (direct RDB graph persistence), ARM NEON / AVX2 SIMD kernels, `FLOAT32`/`FLOAT64`/`FLOAT16`/`BFLOAT16`, `QUANTIZATION SQ8` & 1-bit `BQ` with two-stage `RERANK` (`FP16`/`SQ8`) + `OVERSAMPLE`, and selectivity-aware Adaptive Filtered HNSW.
+  - `VECTOR`: `FLAT` and thread-safe `HNSW` (flattened contiguous Layer 0 adjacency list + direct RDB graph persistence), ARM NEON / AVX2 SIMD kernels, `FLOAT32`/`FLOAT64`/`FLOAT16`/`BFLOAT16`, optional `QUANTIZATION SQ8` / 1-bit `BQ` / zero-training 1-bit **`RABITQ`** (3-round FWHT orthogonal rotation + 4-bit asymmetric query bit-plane SIMD) with optional two-stage `RERANK` (`FP16`/`SQ8`) + `OVERSAMPLE`, and selectivity-aware Adaptive Filtered HNSW.
   - `GEO` (0.5° spatial grid) and `GEOSHAPE` (`FLAT`/`SPHERICAL`).
 - **Query Engine**: `DIALECT 1/2`, boolean expressions, prefix/suffix/infix/fuzzy/optional terms, synonyms, exact phrase with `SLOP`/`INORDER`, `ismissing(@f)` / `isempty(@f)`, numeric ranges, `GEOFILTER`, KNN (`EF_RUNTIME`, `OVERSAMPLE`, `AS`), `VECTOR_RANGE`, **`FT.HYBRID`** (BM25 + Vector `RRF`/`LINEAR` fusion), `HIGHLIGHT` / `SUMMARIZE`, `SORTBY`, `RETURN AS`, `WITHPAYLOADS`, `WITHSORTKEYS`, `EXPLAINSCORE`.
 - **Concurrency & Replication**: per-index `shared_mutex` with non-blocking async query offload (`RedisModule_BlockClient`), timer-driven background incremental indexing on `FT.CREATE`, and full Master-Replica `PSYNC` replication.
@@ -109,6 +109,29 @@ redis-cli FT.SEARCH items '@title:keyboard @price:[50 200]'
 
 # Aggregation
 redis-cli FT.AGGREGATE items '*' GROUPBY 0 REDUCE AVG 1 @price AS avg_price
+```
+
+### Vector Quantization (`QUANTIZATION`, Optional — Default `NONE`)
+
+`VECTOR` fields default to `QUANTIZATION NONE` (`FP32`) for full RediSearch / Valkey Search compatibility. For memory-sensitive or multi-million-vector deployments, specify `QUANTIZATION` on either `FLAT` or `HNSW` fields:
+
+| Option | Compression (768D) | Rerank Support | Best For |
+|---|---:|---|---|
+| `NONE` *(default)* | 1× (3,072 B/vec) | — | Maximum raw precision, small/medium datasets |
+| `SQ8` | 4× (776 B/vec) | — | Drop-in 4× memory savings with minimal recall loss |
+| `BQ` | 32× (96 B/vec) | `FP16` / `SQ8` | Ultra-fast Hamming scan on isotropic embeddings |
+| `RABITQ` | 22.6× (136 B/vec) | `FP16` / `SQ8` | High-dimensional / skewed LLM embeddings; zero-training, deterministic PSYNC/RDB, +0.19–0.26 Recall@10 over `BQ` |
+
+```bash
+# Pure 1-bit RaBitQ (~0.30 GB per 1M x 768D vectors including flattened HNSW Layer 0 graph)
+redis-cli FT.CREATE emb_rq ON HASH PREFIX 1 doc: SCHEMA \
+  vec VECTOR HNSW TYPE FLOAT32 DIM 768 DISTANCE_METRIC COSINE \
+  M 16 EF_CONSTRUCTION 200 QUANTIZATION RABITQ
+
+# RaBitQ + FP16 two-stage rerank (highest Recall@10, supports per-query OVERSAMPLE override)
+redis-cli FT.CREATE emb_rq_fp16 ON HASH PREFIX 1 doc: SCHEMA \
+  vec VECTOR HNSW TYPE FLOAT32 DIM 768 DISTANCE_METRIC COSINE \
+  M 16 EF_CONSTRUCTION 200 QUANTIZATION RABITQ RERANK FP16 OVERSAMPLE 16
 ```
 
 ## Operational Notes

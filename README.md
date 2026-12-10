@@ -35,7 +35,7 @@ RedisJSON-compatible `JSON.*` command suite (`JSON.SET`, `JSON.GET`, `JSON.DEL`,
 
 Clean-room search engine indexing Redis Hash (`ON HASH`) and JSON (`ON JSON`) documents:
 
-- **Field types**: `TEXT` (BM25 + WAND pruning, TFIDF/DISMAX/DOCSCORE, multi-language stemming, CJK bigram + custom dictionary FMM, phonetics), `TAG`, `NUMERIC`, `VECTOR` (`FLAT` & `HNSW` with NEON/AVX2 SIMD, `FP32`/`FP64`/`FP16`/`BF16`, `SQ8` & 1-bit `BQ` quantization with two-stage `RERANK`, and Adaptive Filtered HNSW), `GEO`, and `GEOSHAPE`.
+- **Field types**: `TEXT` (BM25 + WAND pruning, TFIDF/DISMAX/DOCSCORE, multi-language stemming, CJK bigram + custom dictionary FMM, phonetics), `TAG`, `NUMERIC`, `VECTOR` (`FLAT` & flattened-Layer-0 `HNSW` with NEON/AVX2 SIMD, `FP32`/`FP64`/`FP16`/`BF16`, `SQ8`, 1-bit `BQ` & zero-training `RABITQ` (FWHT + 4-bit asymmetric SIMD) with optional two-stage `RERANK FP16|SQ8`, and Adaptive Filtered HNSW), `GEO`, and `GEOSHAPE`.
 - **Query & aggregation**: boolean expressions, phrase (`SLOP`/`INORDER`), fuzzy/prefix/suffix/infix, synonyms, `GEOFILTER`, KNN & `VECTOR_RANGE`, **`FT.HYBRID`** (BM25 + Vector RRF/LINEAR fusion), `FT.AGGREGATE` + `FT.CURSOR`, `HIGHLIGHT`/`SUMMARIZE`, autocomplete (`FT.SUG*`), and spellcheck (`FT.SPELLCHECK`).
 - **Concurrency & persistence**: non-blocking async query execution, background incremental indexing on `FT.CREATE`, direct HNSW RDB persistence, and full Master-Replica `PSYNC` replication.
 - **Redis Cluster**: distributed scatter-gather `FT.SEARCH`, `FT.HYBRID` (with optional 2-phase BM25 DFS), and two-phase Map-Reduce `FT.AGGREGATE` + cross-node `FT.CURSOR`, DDL broadcast/self-healing, live `MIGRATE` deduplication, failover handling, and optional HMAC-SHA256 RPC auth.
