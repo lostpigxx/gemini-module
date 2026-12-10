@@ -217,3 +217,82 @@ TEST(RlEngineTest, ThrottleFastPath) {
   EXPECT_FALSE(ev.allowed);
   EXPECT_EQ(ev.retry_after_ms, 1000);
 }
+
+TEST(RlEngineTest, RegressionTokenBucketNoInfiniteRefillAtSameMs) {
+  // P0 #1: Fractional rate 10000 / 60000 ms at elapsed == 1ms must NOT grant free tokens on repeated calls.
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tpm", 100, 10000, 60000, 0)), RlErr::kOk);
+  LimiterLimits limits;
+  AcquireResult res;
+
+  ASSERT_EQ(lim.Acquire({{"tpm", 100}}, "", 0, 1000, false, limits, &res), RlErr::kOk);
+  EXPECT_TRUE(res.allowed);
+  EXPECT_EQ(res.rules[0].remaining, 0);
+
+  // Repeatedly call at t=1001 (1ms elapsed -> ~0.166 tokens refilled, < 1 token).
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_EQ(lim.Acquire({{"tpm", 1}}, "", 0, 1001, false, limits, &res), RlErr::kOk);
+    EXPECT_FALSE(res.allowed);
+  }
+
+  // Repeatedly call with cost=0 at t=1001 -> must NOT accumulate extra tokens!
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_EQ(lim.Acquire({{"tpm", 0}}, "", 0, 1001, false, limits, &res), RlErr::kOk);
+    EXPECT_TRUE(res.allowed);
+    EXPECT_EQ(res.rules[0].remaining, 0);
+  }
+}
+
+TEST(RlEngineTest, RegressionOverflowAndBoundarySafety) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("conc", 2, 10000)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tpm", 1000, 1000, 60000, 500)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeSlidingWindow("win", 10, 10000)), RlErr::kOk);
+
+  LimiterLimits limits;
+  AcquireResult res;
+
+  // P0 #2: Concurrency cost = INT64_MAX must be rejected, not overflow active_slots
+  ASSERT_EQ(lim.Acquire({{"conc", 1}}, "L1", 10000, 1000, false, limits, &res), RlErr::kOk);
+  EXPECT_TRUE(res.allowed);
+  ASSERT_EQ(lim.Acquire({{"conc", std::numeric_limits<int64_t>::max()}}, "L_evil", 10000, 1000, false, limits, &res),
+            RlErr::kOk);
+  EXPECT_FALSE(res.allowed);
+  EXPECT_EQ(lim.Inspect(1000)[0].active_slots, 1);
+
+  // P1 #5: Oversized lease_id > 512 rejected
+  std::string huge_id(513, 'x');
+  EXPECT_EQ(lim.Acquire({{"conc", 1}}, huge_id, 10000, 1000, false, limits, &res), RlErr::kInvalidArg);
+
+  // P1 #6: Duplicate rule name in Settle rejected
+  SettleResult sres;
+  EXPECT_EQ(lim.Settle("L1", SettleMode::kActual, {{"tpm", 0}, {"tpm", 0}}, 1000, &sres), RlErr::kDuplicateRule);
+
+  // P0 #3: Failing Renew must NOT mutate state (expired leases stay intact until a mutating op)
+  ASSERT_EQ(lim.Acquire({{"conc", 1}}, "L2", 2000, 1000, false, limits, &res), RlErr::kOk);
+  EXPECT_TRUE(res.allowed);
+  int64_t new_exp = 0;
+  uint64_t evicted = 99;
+  EXPECT_EQ(lim.Renew("nonexistent", 5000, 5000, &new_exp, &evicted), RlErr::kLeaseNotFound);
+  EXPECT_EQ(evicted, 0u);
+  EXPECT_EQ(lim.ActiveLeaseCount(), 2u);
+  EXPECT_EQ(lim.Renew("L2", 5000, 5000, &new_exp, &evicted), RlErr::kLeaseExpired);
+  EXPECT_EQ(evicted, 0u);
+  EXPECT_EQ(lim.ActiveLeaseCount(), 2u);
+
+  // P2 #10 & #15: Reserved rule names & huge token bucket limits rejected
+  EXPECT_EQ(lim.SetRule(MakeGcra("NOW", 10, 1000, 10)), RlErr::kInvalidArg);
+  EXPECT_EQ(lim.SetRule(MakeGcra("lease", 10, 1000, 10)), RlErr::kInvalidArg);
+  EXPECT_EQ(lim.SetRule(MakeTokenBucket("huge", kMaxTokenBucketValue + 1, 10, 1000, 0)), RlErr::kInvalidArg);
+
+  // P2 #10: Backward clock jump and huge TTL saturating add
+  ASSERT_EQ(lim.Acquire({{"tpm", 100}, {"win", 1}}, "", 0, 5000, false, limits, &res), RlErr::kOk);
+  EXPECT_TRUE(res.allowed);
+  ASSERT_EQ(lim.Acquire({{"tpm", 100}, {"win", 1}}, "", 0, 2000, false, limits, &res), RlErr::kOk);
+  EXPECT_TRUE(res.allowed);
+
+  // P2 #11: Rule type change strips stale lease entries; Throttle checks max_rules
+  ASSERT_EQ(lim.SetRule(MakeGcra("conc", 10, 1000, 10)), RlErr::kOk);
+  RuleEvalResult tev;
+  EXPECT_EQ(lim.Throttle(10, 1000, 10, 1, 1000, &tev, 3), RlErr::kTooManyRules);
+}

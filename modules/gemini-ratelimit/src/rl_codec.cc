@@ -106,7 +106,11 @@ struct Hash128 {
     h2 = Mix64(h2 ^ (n * 0x9e3779b97f4a7c15ULL));
   }
 
-  void UpdateU64(uint64_t v) { UpdateBytes(&v, sizeof(v)); }
+  void UpdateU64(uint64_t v) {
+    uint8_t le[8];
+    for (int i = 0; i < 8; ++i) le[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFF);
+    UpdateBytes(le, sizeof(le));
+  }
   void UpdateI64(int64_t v) { UpdateU64(static_cast<uint64_t>(v)); }
   void UpdateU8(uint8_t v) { UpdateBytes(&v, sizeof(v)); }
   void UpdateStr(std::string_view s) {
@@ -117,8 +121,8 @@ struct Hash128 {
   void Finalize(uint8_t out[16]) const {
     uint64_t a = Mix64(h1 ^ (h2 >> 1));
     uint64_t b = Mix64(h2 ^ (h1 << 1));
-    std::memcpy(out, &a, 8);
-    std::memcpy(out + 8, &b, 8);
+    for (int i = 0; i < 8; ++i) out[i] = static_cast<uint8_t>((a >> (i * 8)) & 0xFF);
+    for (int i = 0; i < 8; ++i) out[8 + i] = static_cast<uint8_t>((b >> (i * 8)) & 0xFF);
   }
 };
 
@@ -194,7 +198,8 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
 
   uint32_t num_rules = 0;
   if (!rd.ReadU32(&num_rules)) return RlErr::kCorruptData;
-  if (num_rules > 10000) return RlErr::kCorruptData;
+  constexpr size_t kMinRuleBytes = 4 + 1 + 1 + 6 * 8 + 1 + 7 * 8;
+  if (num_rules > 10000 || num_rules > (rd.len - rd.pos) / kMinRuleBytes) return RlErr::kCorruptData;
 
   std::vector<Rule> rules;
   rules.reserve(num_rules);
@@ -222,15 +227,20 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
 
   uint32_t num_leases = 0;
   if (!rd.ReadU32(&num_leases)) return RlErr::kCorruptData;
-  if (num_leases > 1000000) return RlErr::kCorruptData;
+  constexpr size_t kMinLeaseBytes = 4 + 1 + 3 * 8 + 4;
+  if (num_leases > 1000000 || num_leases > (rd.len - rd.pos) / kMinLeaseBytes) return RlErr::kCorruptData;
 
   std::vector<LeaseRecord> leases;
   leases.reserve(num_leases);
   for (uint32_t i = 0; i < num_leases; ++i) {
     LeaseRecord rec;
     uint32_t num_entries = 0;
-    if (!rd.ReadStr(&rec.lease_id, 512) || !rd.ReadI64(&rec.acquired_ms) || !rd.ReadI64(&rec.expire_ms) ||
-        !rd.ReadU64(&rec.seq) || !rd.ReadU32(&num_entries) || num_entries > 10000) {
+    if (!rd.ReadStr(&rec.lease_id, kMaxLeaseIdLen) || !rd.ReadI64(&rec.acquired_ms) || !rd.ReadI64(&rec.expire_ms) ||
+        !rd.ReadU64(&rec.seq) || !rd.ReadU32(&num_entries)) {
+      return RlErr::kCorruptData;
+    }
+    constexpr size_t kMinEntryBytes = 4 + 1 + 8 + 1;
+    if (num_entries > 10000 || num_entries > (rd.len - rd.pos) / kMinEntryBytes) {
       return RlErr::kCorruptData;
     }
     rec.entries.reserve(num_entries);

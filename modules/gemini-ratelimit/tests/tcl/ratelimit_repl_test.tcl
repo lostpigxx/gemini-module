@@ -150,19 +150,31 @@ if {[catch {
   redis_command $mfd RL.RENEW rl:gw l1 TTL 20000
   redis_command $mfd RL.SETTLE rl:gw l1 ACTUAL tpm 1200
   redis_command $mfd RL.RELEASE rl:gw l2 REFUND_ALL
-  # Fast path throttle
+  # Fast path throttle + RL.CREATE with TTL (absolute PEXPIREAT replication)
   redis_command $mfd RL.THROTTLE rl:simple 100 60000 10 COST 3
+  redis_command $mfd RL.CREATE rl:expiring TTL 60000 RULE rpm GCRA LIMIT 10 PERIOD 1000
+
+  # Failing RL.RENEW on expired/missing lease must NOT diverge Master & Replica
+  redis_command $mfd RL.ACQUIRE rl:gw LEASE l_short TTL 100 NOW 1000 COST conc 1
+  catch {redis_command $mfd RL.RENEW rl:gw l_short TTL 5000 NOW 5000}
+  catch {redis_command $mfd RL.RENEW rl:gw no_such_lease TTL 5000 NOW 5000}
 
   # Wait for replication sync
   redis_command $mfd WAIT 1 5000
 
   set md1 [redis_command $mfd DEBUG DIGEST-VALUE rl:gw]
   set rd1 [redis_command $rfd DEBUG DIGEST-VALUE rl:gw]
-  assert_eq $rd1 $md1 "Master and Replica DEBUG DIGEST match for composite rl:gw"
+  assert_eq $rd1 $md1 "Master and Replica DEBUG DIGEST match for composite rl:gw (incl. failing RENEW)"
 
   set md2 [redis_command $mfd DEBUG DIGEST-VALUE rl:simple]
   set rd2 [redis_command $rfd DEBUG DIGEST-VALUE rl:simple]
   assert_eq $rd2 $md2 "Master and Replica DEBUG DIGEST match for rl:simple"
+
+  set md3 [redis_command $mfd DEBUG DIGEST-VALUE rl:expiring]
+  set rd3 [redis_command $rfd DEBUG DIGEST-VALUE rl:expiring]
+  assert_eq $rd3 $md3 "Master and Replica DEBUG DIGEST match for rl:expiring"
+  set r_pttl [redis_command $rfd PTTL rl:expiring]
+  assert_eq [expr {$r_pttl > 0}] 1 "Replica received absolute expiry for RL.CREATE TTL"
 
   close $mfd
   close $rfd

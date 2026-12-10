@@ -33,7 +33,8 @@ class QuotaLimiter {
                 bool dry_run, const LimiterLimits& limits, AcquireResult* out);
 
   // Single-rule GCRA fast path (RL.THROTTLE). Auto-configures rule "default".
-  RlErr Throttle(int64_t limit, int64_t period_ms, int64_t burst, int64_t cost, int64_t now_ms, RuleEvalResult* out);
+  RlErr Throttle(int64_t limit, int64_t period_ms, int64_t burst, int64_t cost, int64_t now_ms, RuleEvalResult* out,
+                 uint32_t max_rules = kDefaultMaxRulesPerKey);
 
   // Two-phase settlement: releases lease and adjusts rule quotas by ACTUAL or ADJUST.
   RlErr Settle(std::string_view lease_id, SettleMode mode, const std::vector<SettleItem>& items, int64_t now_ms,

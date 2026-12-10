@@ -223,10 +223,20 @@ if {[catch {
   assert_eq [lindex $th2 0] 0 "RL.THROTTLE #2 rejected"
   assert_eq [lindex $th2 3] 1000 "RL.THROTTLE #2 retry_after_ms=1000"
 
-  # 8. RL.RULE.SET / RL.RULE.DEL / RL.RESET
+  # 8. RL.RULE.SET / RL.RULE.DEL / RL.RESET & review regression checks
   assert_eq [redis_command $fd RL.RULE.SET rl:acme extra GCRA LIMIT 10 PERIOD 1000] "OK" "RL.RULE.SET adds rule"
   assert_eq [redis_command $fd RL.RULE.DEL rl:acme extra] 1 "RL.RULE.DEL deletes rule"
   assert_eq [redis_command $fd RL.RULE.DEL rl:acme extra] 0 "RL.RULE.DEL missing returns 0"
+  assert_err {redis_command $fd RL.RULE.SET rl:acme NOW GCRA LIMIT 10 PERIOD 1000} "*invalid*" \
+    "Reserved keyword rule name rejected"
+  assert_err {redis_command $fd RL.LOADCHUNK rl:bad 1 2 "abc"} "*out-of-order*" \
+    "Out-of-order RL.LOADCHUNK rejected"
+  assert_err {redis_command $fd RL.LOADCHUNK rl:bad 0 1 "corrupt"} "*corrupt*" \
+    "Corrupt RL.LOADCHUNK rejected"
+  assert_eq [redis_command $fd RL.CREATE rl:ttl_key TTL 60000 RULE rpm GCRA LIMIT 10 PERIOD 1000] "OK" \
+    "RL.CREATE with TTL succeeds"
+  set pttl [redis_command $fd PTTL rl:ttl_key]
+  assert_eq [expr {$pttl > 0 && $pttl <= 60000}] 1 "RL.CREATE TTL sets key expiry"
 
   # 9. COPY + DEBUG DIGEST + WRONGTYPE
   assert_eq [redis_command $fd COPY rl:acme rl:acme_copy] 1 "COPY succeeds"

@@ -106,3 +106,36 @@ TEST(RlCodecTest, ChunkSplitting) {
   for (const auto& c : chunks) joined += c;
   EXPECT_EQ(joined, payload);
 }
+
+TEST(RlCodecTest, RegressionReserveOomDosRejected) {
+  // P0 #4: Tiny crafted payload claiming 1,000,000 leases must fail immediately without reserving.
+  std::string crafted;
+  crafted.append("GMRL", 4);
+  crafted.push_back(1);
+  crafted.push_back(0);  // version = 1
+  crafted.append(8, '\0');  // next_seq = 0
+  crafted.append(4, '\0');  // num_rules = 0
+  // num_leases = 1,000,000 (0x000F4240 LE)
+  crafted.push_back(static_cast<char>(0x40));
+  crafted.push_back(static_cast<char>(0x42));
+  crafted.push_back(static_cast<char>(0x0F));
+  crafted.push_back(static_cast<char>(0x00));
+
+  QuotaLimiter out;
+  EXPECT_EQ(DecodeLimiter(crafted, &out), RlErr::kCorruptData);
+}
+
+TEST(RlCodecTest, RegressionRestoreStateInvariants) {
+  // P2 #14: Reject duplicate rule names, negative counts, and empty/duplicate leases.
+  QuotaLimiter lim;
+  Rule r;
+  r.config = RuleConfig{"rpm", RuleType::kGcra, 10, 1000, 10, 0, 0, 0};
+  EXPECT_EQ(lim.RestoreState({r, r}, {}, 1), RlErr::kCorruptData);
+
+  Rule neg = r;
+  neg.state.active_slots = -1;
+  EXPECT_EQ(lim.RestoreState({neg}, {}, 1), RlErr::kCorruptData);
+
+  LeaseRecord empty_lease;
+  EXPECT_EQ(lim.RestoreState({r}, {empty_lease}, 1), RlErr::kCorruptData);
+}

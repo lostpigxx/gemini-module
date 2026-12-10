@@ -35,6 +35,10 @@ struct ChunkStage {
   std::string buffer;
 };
 
+inline constexpr size_t kMaxStagedKeys = 1024;
+inline constexpr int64_t kMaxLoadChunkTotal = 4096;
+inline constexpr size_t kMaxStagedPayloadBytes = 64 * 1024 * 1024;
+
 std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash>& GetChunkStaging() {
   static std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> staging;
   return staging;
@@ -332,7 +336,8 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, RlErrToMessage(RlErr::kTooManyRules));
   }
 
-  RedisModuleKey* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
+  RedisModuleKey* key =
+      static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
   int ktype = RedisModule_KeyType(key);
   if (ktype != REDISMODULE_KEYTYPE_EMPTY) {
     bool is_rl = (RedisModule_ModuleTypeGetType(key) == RateLimitModuleType);
@@ -357,12 +362,25 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModule_ModuleTypeSetValue(key, RateLimitModuleType, lim);
+  int64_t expire_at_ms = 0;
   if (key_ttl_ms > 0) {
+    int64_t now_ms = RedisModule_Milliseconds();
+    expire_at_ms = now_ms + key_ttl_ms;
     RedisModule_SetExpire(key, static_cast<mstime_t>(key_ttl_ms));
   }
   RedisModule_CloseKey(key);
 
-  RedisModule_ReplicateVerbatim(ctx);
+  if (key_ttl_ms > 0) {
+    // Replicate RL.CREATE without relative TTL, followed by deterministic absolute PEXPIREAT.
+    std::vector<RedisModuleString*> rep_args;
+    rep_args.reserve(static_cast<size_t>(argc - 2));
+    rep_args.push_back(argv[1]);
+    for (int i = 4; i < argc; ++i) rep_args.push_back(argv[i]);
+    RedisModule_Replicate(ctx, "RL.CREATE", "v", rep_args.data(), rep_args.size());
+    RedisModule_Replicate(ctx, "PEXPIREAT", "sl", argv[1], static_cast<long long>(expire_at_ms));
+  } else {
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -556,6 +574,13 @@ int CmdAcquire(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   AcquireResult res;
   RlErr err = lim->Acquire(costs, lease_id, lease_ttl_ms, now_ms, false, SnapshotLimiterLimits(), &res);
+  int64_t effective_ttl_ms = lease_ttl_ms;
+  if (err == RlErr::kOk && res.allowed && !lease_id.empty()) {
+    auto lit = lim->Leases().find(std::string(lease_id));
+    if (lit != lim->Leases().end()) {
+      effective_ttl_ms = std::max<int64_t>(1, lit->second.expire_ms - now_ms);
+    }
+  }
   RedisModule_CloseKey(key);
   if (err != RlErr::kOk) {
     return RedisModule_ReplyWithError(ctx, RlErrToMessage(err));
@@ -569,16 +594,16 @@ int CmdAcquire(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (res.allowed) {
     metrics.allowed.fetch_add(1, std::memory_order_relaxed);
-    // Deterministically replicate with explicit NOW <now_ms>
+    // Deterministically replicate with explicit resolved TTL and NOW <now_ms>
     std::vector<RedisModuleString*> rep_args;
-    rep_args.reserve(6 + costs.size() * 2);
+    rep_args.reserve(8 + costs.size() * 2);
     rep_args.push_back(argv[1]);
     if (!lease_id.empty()) {
       rep_args.push_back(RedisModule_CreateString(ctx, "LEASE", 5));
       rep_args.push_back(RedisModule_CreateString(ctx, lease_id.data(), lease_id.size()));
-      if (lease_ttl_ms > 0) {
+      if (effective_ttl_ms > 0) {
         rep_args.push_back(RedisModule_CreateString(ctx, "TTL", 3));
-        rep_args.push_back(RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(lease_ttl_ms)));
+        rep_args.push_back(RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(effective_ttl_ms)));
       }
     }
     rep_args.push_back(RedisModule_CreateString(ctx, "NOW", 3));
@@ -867,7 +892,7 @@ int CmdThrottle(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RuleEvalResult ev;
-  RlErr err = lim->Throttle(limit, period_ms, burst, cost, now_ms, &ev);
+  RlErr err = lim->Throttle(limit, period_ms, burst, cost, now_ms, &ev, SnapshotLimiterLimits().max_rules);
   if (err != RlErr::kOk) {
     if (created) {
       lim->~QuotaLimiter();
@@ -1034,18 +1059,25 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc != 5) return RedisModule_WrongArity(ctx);
 
   int64_t idx = 0, total = 0;
-  if (!ParseI64(argv[2], &idx) || !ParseI64(argv[3], &total) || idx < 0 || total <= 0 || idx >= total) {
+  if (!ParseI64(argv[2], &idx) || !ParseI64(argv[3], &total) || idx < 0 || total <= 0 || total > kMaxLoadChunkTotal ||
+      idx >= total) {
     return RedisModule_ReplyWithError(ctx, "ERR invalid RL.LOADCHUNK index/total");
   }
 
   std::string_view key_sv = ArgView(argv[1]);
   std::string_view chunk = ArgView(argv[4]);
+  if (chunk.size() > kMaxStagedPayloadBytes) {
+    return RedisModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK payload exceeds maximum size");
+  }
   int db = RedisModule_GetSelectedDb(ctx);
 
   auto& staging = GetChunkStaging();
   ChunkStageKey sk{db, std::string(key_sv)};
 
   if (idx == 0) {
+    if (staging.find(sk) == staging.end() && staging.size() >= kMaxStagedKeys) {
+      return RedisModule_ReplyWithError(ctx, "ERR too many concurrent RL.LOADCHUNK staging keys");
+    }
     ChunkStage st;
     st.total = total;
     st.next_idx = 1;
@@ -1057,6 +1089,10 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       staging.erase(sk);
       return RedisModule_ReplyWithError(ctx, "ERR out-of-order RL.LOADCHUNK");
     }
+    if (it->second.buffer.size() + chunk.size() > kMaxStagedPayloadBytes) {
+      staging.erase(sk);
+      return RedisModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK payload exceeds maximum size");
+    }
     it->second.buffer.append(chunk.data(), chunk.size());
     it->second.next_idx = idx + 1;
   }
@@ -1064,7 +1100,6 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   GetRateLimitMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
 
   if (idx + 1 < total) {
-    RedisModule_ReplicateVerbatim(ctx);
     return RedisModule_ReplyWithSimpleString(ctx, "OK");
   }
 
@@ -1082,16 +1117,22 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, RlErrToMessage(err));
   }
 
-  RedisModuleKey* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
+  RedisModuleKey* key =
+      static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
   RedisModule_ModuleTypeSetValue(key, RateLimitModuleType, lim);
   RedisModule_CloseKey(key);
 
-  RedisModule_ReplicateVerbatim(ctx);
+  // Replicate only after full decode succeeds so failed loads never leak staging state to replicas/AOF.
+  auto chunks = SplitIntoChunks(full_payload, kDefaultAofChunkSize);
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    RedisModule_Replicate(ctx, "RL.LOADCHUNK", "sllb", argv[1], static_cast<long long>(i),
+                          static_cast<long long>(chunks.size()), chunks[i].data(), chunks[i].size());
+  }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
-int RegisterSingleKeyCmd(RedisModuleCtx* ctx, const char* name, RedisModuleCmdFunc fn, const char* flags,
-                         bool is_write) {
+int RegisterSingleKeyCmd(RedisModuleCtx* ctx, const char* name, RedisModuleCmdFunc fn, const char* flags, int arity,
+                         bool is_write, bool is_insert) {
   if (RedisModule_CreateCommand(ctx, name, fn, flags, 1, 1, 1) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
@@ -1100,10 +1141,14 @@ int RegisterSingleKeyCmd(RedisModuleCtx* ctx, const char* name, RedisModuleCmdFu
     if (cmd) {
       RedisModuleCommandInfo info = {};
       info.version = REDISMODULE_COMMAND_INFO_VERSION;
-      info.arity = -2;
+      info.arity = arity;
       RedisModuleCommandKeySpec spec = {};
-      spec.flags = is_write ? (REDISMODULE_CMD_KEY_RW | REDISMODULE_CMD_KEY_UPDATE)
-                            : (REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS);
+      if (is_write) {
+        spec.flags = REDISMODULE_CMD_KEY_RW | REDISMODULE_CMD_KEY_UPDATE;
+        if (is_insert) spec.flags |= REDISMODULE_CMD_KEY_INSERT;
+      } else {
+        spec.flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
+      }
       spec.begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
       spec.bs.index.pos = 1;
       spec.find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
@@ -1151,40 +1196,40 @@ void SwapRateLimitChunkStaging(int db1, int db2) {
 }
 
 int RegisterRateLimitCommands(RedisModuleCtx* ctx) {
-  if (RegisterSingleKeyCmd(ctx, "RL.CREATE", CmdCreate, "write deny-oom fast", true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.CREATE", CmdCreate, "write deny-oom fast", -5, true, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.RULE.SET", CmdRuleSet, "write deny-oom fast", true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.RULE.SET", CmdRuleSet, "write deny-oom fast", -5, true, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.RULE.DEL", CmdRuleDel, "write fast", true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.RULE.DEL", CmdRuleDel, "write fast", 3, true, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.RESET", CmdReset, "write fast", true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.RESET", CmdReset, "write fast", -2, true, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.ACQUIRE", CmdAcquire, "write deny-oom fast", true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.ACQUIRE", CmdAcquire, "write deny-oom", -5, true, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.SETTLE", CmdSettle, "write fast", true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.SETTLE", CmdSettle, "write", -3, true, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.RELEASE", CmdRelease, "write fast", true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.RELEASE", CmdRelease, "write", -3, true, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.RENEW", CmdRenew, "write fast", true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.RENEW", CmdRenew, "write", -5, true, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.THROTTLE", CmdThrottle, "write deny-oom fast", true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.THROTTLE", CmdThrottle, "write deny-oom fast", -5, true, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.PEEK", CmdPeek, "readonly fast", false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.PEEK", CmdPeek, "readonly", -2, false, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.INFO", CmdInfo, "readonly fast", false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.INFO", CmdInfo, "readonly", -2, false, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.LOADCHUNK", CmdLoadChunk, "write deny-oom", true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.LOADCHUNK", CmdLoadChunk, "write deny-oom", 5, true, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;

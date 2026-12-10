@@ -8,6 +8,10 @@
 namespace gemini_ratelimit {
 
 inline constexpr int64_t kTokenScale = 1000000LL;
+inline constexpr int64_t kMaxTokenBucketValue = 9000000000000LL;  // <= INT64_MAX / kTokenScale
+inline constexpr int64_t kMaxGcraPeriodMs = 9000000000000000LL;   // <= INT64_MAX / 1000
+inline constexpr size_t kMaxRuleNameLen = 128;
+inline constexpr size_t kMaxLeaseIdLen = 512;
 inline constexpr uint32_t kDefaultMaxRulesPerKey = 16;
 inline constexpr uint32_t kDefaultMaxLeasesPerKey = 4096;
 inline constexpr int64_t kDefaultLeaseTtlMs = 60000;
