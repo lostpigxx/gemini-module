@@ -339,6 +339,7 @@ assert_eq [kv_get $copy_e598 id] 598 "COPY preserves EdgeId 598 despite holes"
 redis_command $fd DEL big_g_copy
 
 # Start a replica attached to current server (pid3)
+catch {redis_command $fd CONFIG SET repl-diskless-sync-delay 0}
 set rport [find_free_port]
 set rtmpdir "/tmp/gemini_graph_replica_$rport"
 file mkdir $rtmpdir

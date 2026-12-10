@@ -476,6 +476,8 @@ test "AOF rewrite (TS.LOADCHUNK, no RDB preamble) and restart recovery" {
 
 # ---- 7. Master-Replica PSYNC + '*' Timestamp Determinism ----
 test "Master-Replica PSYNC with '*' timestamp determinism and DEBUG DIGEST" {
+  # Avoid default 5s repl-diskless-sync-delay causing flaky sync timeouts on busy CI runners.
+  catch {redis_command $fd CONFIG SET repl-diskless-sync-delay 0}
   set rport [find_free_port]
   set rdir [file join $tmpdir replica]
   file mkdir $rdir
@@ -490,7 +492,7 @@ test "Master-Replica PSYNC with '*' timestamp determinism and DEBUG DIGEST" {
     --loglevel notice \
     --logfile [file join $rdir replica.log] &]
 
-  if {![wait_for_server $rport]} {
+  if {![wait_for_server $rport 10000]} {
     catch {exec kill -9 $replica_pid}
     error "Failed to start replica"
   }
@@ -498,7 +500,7 @@ test "Master-Replica PSYNC with '*' timestamp determinism and DEBUG DIGEST" {
   # Wait for replica initial full sync (master_link_status:up)
   set rfd [redis_connect 127.0.0.1 $rport]
   set synced 0
-  for {set i 0} {$i < 60} {incr i} {
+  for {set i 0} {$i < 150} {incr i} {
     set rinfo [redis_command $rfd INFO replication]
     if {[string match "*master_link_status:up*" $rinfo]} {
       set synced 1
@@ -508,7 +510,7 @@ test "Master-Replica PSYNC with '*' timestamp determinism and DEBUG DIGEST" {
   }
   if {!$synced} {
     close $rfd
-    catch {exec kill -9 $replica_pid}
+    stop_server $replica_pid
     error "Replica failed to sync with master"
   }
 
@@ -519,12 +521,12 @@ test "Master-Replica PSYNC with '*' timestamp determinism and DEBUG DIGEST" {
   after 5
   redis_command $fd TS.MADD rep:ts * 18.5
   redis_command $fd TS.INCRBY rep:cnt 4.5
-  assert_eq [redis_command $fd WAIT 1 5000] 1 "WAIT for replica"
+  assert_eq [redis_command $fd WAIT 1 10000] 1 "WAIT for replica"
 
   assert_eq [redis_command $fd DEBUG DIGEST] [redis_command $rfd DEBUG DIGEST]
   assert_eq [redis_command $rfd TS.QUERYINDEX role=sync] {rep:ts}
   close $rfd
-  catch {exec kill $replica_pid}
+  stop_server $replica_pid
 }
 
 test "TS.CREATERULE rejects reverse-order chaining (B->C then A->B) and config enum/float precision" {
