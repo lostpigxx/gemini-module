@@ -4,6 +4,19 @@ All notable changes to `gemini-module` are documented in this file.
 
 ## [Unreleased]
 
+## [v1.5.2] - 2026-12-10
+
+### Features (`gemini-search` — Phases 82–83)
+- **RaBitQ Vector Quantization (`QUANTIZATION RABITQ`, Phase 82)**: Added optional zero-training streaming 1-bit RaBitQ quantization for both `FLAT` and `HNSW` vector fields (default remains `QUANTIZATION NONE` / FP32). Uses 3-round deterministic sign-flip FWHT orthogonal rotation (zero matrix storage, deterministic across RDB & `PSYNC`), 8-byte `RabitqMeta { norm, inv_l1_norm }`, Charikar arc-cosine symmetric graph pruning, ARM64 NEON & x86-64 AVX2 4-bit query bit-plane `AND + POPCNT` asymmetric distance across `COSINE`/`L2`/`IP`, optional two-stage `RERANK FP16|SQ8` + `OVERSAMPLE`, `FT.INFO` `quantization` reporting, and direct HNSW RDB graph persistence. On 10k × 128D COSINE, `RaBitQ+FP16` achieves Recall@10 **`0.7092 / 0.8680 / 0.9512`** at `ef=32/64/128` (+0.19 to +0.26 over `BQ+FP16`, surpassing FP32 `0.9128`).
+- **Flattened HNSW Layer 0 Adjacency List (Phase 83)**: Replaced triple-nested per-node `RmVector` adjacency lists with a single contiguous `layer0_neighbors_` array (`stride = m_max0_`) + `layer0_counts_` and sparse `upper_slot_` / `upper_neighbors_` for upper layers (`lc >= 1`, ~6% of nodes), eliminating per-node heap allocations and pointer chasing while keeping the RDB v2 wire format 100% compatible. Cuts HNSW graph memory to ~150–190 B/node (~0.30 GB per 1M × 768D RaBitQ vectors; ~3.04 GB per 10M × 768D vs ~32 GB FP32) and boosts HNSW throughput +4%–5.4%.
+
+### Performance & Reliability (`gemini-json` & `gemini-search` — Phase 81)
+- **`gemini-json` Compact Nested DOM**: Added a bounded static short-key intern pool (4,096 keys, ≤24B, LazyFree-safe), `CompactObjData` (`len <= 16`, 2B key ID + 16B inline `JsonValue`), `kFlagInlineArray`, and zero-unpack read iteration (`ObjectKeyAt`/`ObjectValueAt`), slashing 10k nested document memory **9.77 → 5.34 MB (-45.3%)**, beating Valkey JSON (5.60 MB) and Redis Stack (10.90 MB). Hardened recursive JSONPath mutations (`$..x`, `$..[0]`, `$..*`) with deepest-first execution and OOM null-guards.
+- **`gemini-search` `FT.HYBRID` RRF, `BQ+FP16` & 8B Postings**: Added exact O(N) `nth_element` + `string_view` RRF Top-K fast path and candidate-driven multi-term AND (`FT.HYBRID` single-thread **391.9 → 627.4 QPS, +60.1%**; 6-worker 1-node **4,203 → 5,159.5 QPS**), un-clamped `BQ+FP16` `EF_RUNTIME` scaling + ARM64 NEON FP16→FP32 FMA (`Filtered KNN ef=64` **7,394 → 10,813 QPS**), and 8-byte `Posting` + flattened `flat_doc_terms_` (`ftidx` **40.84 → 39.66 MB**).
+
+### Testing, CI & Examples
+- **Full 6-Module Verification**: Expanded `ci/run_benchmarks.sh`, `ci/cross_engine_migrate_test.py` (Redis 7.2.11 → Valkey 9.0.5 / 9.1 RDB upgrade + live `PSYNC`), and `ci/soak_full/` chaos checks (9-type `RESTORE` fuzzing, `PS9` upgrade, §11 Q6 `COMMAND INFO` audit) to all 6 modules, stabilized parallel CI `/tmp` isolation and `repl-diskless-sync-delay 0`, and added the Bi-Temporal AI Agent Memory & GraphRAG end-to-end example.
+
 ## [v1.5.1] - 2026-12-10
 
 ### Performance (`gemini-timeseries` & `gemini-search`)

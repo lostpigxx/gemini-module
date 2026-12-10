@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(gemini_modules VERSION 1.5.1 LANGUAGES CXX)
+project(gemini_modules VERSION 1.5.2 LANGUAGES CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   message(STATUS "Setting build type to 'Release' as none was specified.")
