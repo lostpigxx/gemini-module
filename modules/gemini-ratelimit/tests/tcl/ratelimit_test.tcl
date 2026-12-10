@@ -1,0 +1,387 @@
+#!/usr/bin/env tclsh
+#
+# TCL integration tests for the gemini_ratelimit module (Redis 7 & Valkey 9).
+# Usage: tclsh ratelimit_test.tcl [path/to/gemini_ratelimit.so]
+
+package require Tcl 8.5
+
+proc redis_connect {host port} {
+  set fd [socket $host $port]
+  fconfigure $fd -translation binary -buffering full
+  return $fd
+}
+
+proc redis_read_reply_typed {fd} {
+  gets $fd line
+  set type [string index $line 0]
+  set data [string trimright [string range $line 1 end] "\r"]
+
+  switch $type {
+    "+" { return [list "+" $data] }
+    "-" { error $data }
+    ":" { return [list ":" $data] }
+    "," { return [list "," $data] }
+    "_" { return [list "_" "(nil)"] }
+    "$" {
+      set len $data
+      if {$len == -1} { return [list "$" "(nil)"] }
+      set payload [read $fd [expr {$len + 2}]]
+      return [list "$" [string range $payload 0 end-2]]
+    }
+    "*" {
+      set count $data
+      if {$count == -1} { return [list "*" "(nil)"] }
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [lindex [redis_read_reply_typed $fd] 1]
+      }
+      return [list "*" $result]
+    }
+    "%" {
+      set count [expr {$data * 2}]
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [lindex [redis_read_reply_typed $fd] 1]
+      }
+      return [list "%" $result]
+    }
+    default {
+      error "Unknown reply type: $type ($line)"
+    }
+  }
+}
+
+proc redis_command {fd args} {
+  set cmd "*[llength $args]\r\n"
+  foreach arg $args {
+    append cmd "\$[string length $arg]\r\n$arg\r\n"
+  }
+  puts -nonewline $fd $cmd
+  flush $fd
+  return [lindex [redis_read_reply_typed $fd] 1]
+}
+
+proc kv_get {flat key} {
+  for {set i 0} {$i < [llength $flat]} {incr i 2} {
+    if {[lindex $flat $i] eq $key} {
+      return [lindex $flat [expr {$i + 1}]]
+    }
+  }
+  error "Key '$key' not found in: $flat"
+}
+
+proc find_free_port {} {
+  set s [socket -server {} 0]
+  set port [lindex [fconfigure $s -sockname] 2]
+  close $s
+  return $port
+}
+
+proc find_redis_bin {} {
+  if {[info exists ::env(REDIS_SERVER_BIN)] && $::env(REDIS_SERVER_BIN) ne ""} {
+    return $::env(REDIS_SERVER_BIN)
+  }
+  foreach bin {redis-server valkey-server} {
+    if {![catch {exec which $bin} path]} {
+      return $path
+    }
+  }
+  error "Neither redis-server nor valkey-server found in PATH"
+}
+
+set passed 0
+set failed 0
+
+proc assert_eq {actual expected msg} {
+  global passed failed
+  if {$actual eq $expected} {
+    incr passed
+  } else {
+    incr failed
+    puts "FAIL: $msg (expected '$expected', got '$actual')"
+  }
+}
+
+proc assert_err {script pattern msg} {
+  global passed failed
+  if {[catch {uplevel 1 $script} err]} {
+    if {[string match $pattern $err]} {
+      incr passed
+    } else {
+      incr failed
+      puts "FAIL: $msg (expected error matching '$pattern', got '$err')"
+    }
+  } else {
+    incr failed
+    puts "FAIL: $msg (expected error matching '$pattern', succeeded with '$err')"
+  }
+}
+
+proc start_server {bin mod_path port dir extra_args} {
+  set cmd [list $bin --port $port --dir $dir --save "" --enable-debug-command yes --loadmodule $mod_path --daemonize no]
+  foreach a $extra_args { lappend cmd $a }
+  set pid [exec {*}$cmd >& "$dir/server.log" &]
+  for {set i 0} {$i < 50} {incr i} {
+    if {![catch {set fd [redis_connect 127.0.0.1 $port]}]} {
+      if {![catch {redis_command $fd PING}]} {
+        close $fd
+        return $pid
+      }
+      close $fd
+    }
+    after 100
+  }
+  error "Server failed to start on port $port"
+}
+
+proc stop_server {pid port} {
+  catch {
+    set fd [redis_connect 127.0.0.1 $port]
+    redis_command $fd SHUTDOWN NOSAVE
+    close $fd
+  }
+  after 200
+  catch {exec kill $pid}
+}
+
+set mod_path [expr {$argc > 0 ? [lindex $argv 0] : "./build/gemini_ratelimit.so"}]
+set mod_path [file normalize $mod_path]
+set server_bin [find_redis_bin]
+set port [find_free_port]
+set tmpdir "/tmp/gemini_rl_test_[pid]"
+file mkdir $tmpdir
+
+set pid [start_server $server_bin $mod_path $port $tmpdir {}]
+
+if {[catch {
+  set fd [redis_connect 127.0.0.1 $port]
+
+  # 1. RL.CREATE with all 4 rule types
+  set ok [redis_command $fd RL.CREATE rl:acme \
+    RULE rpm GCRA LIMIT 60 PERIOD 60000 BURST 5 \
+    RULE tpm TOKEN_BUCKET CAPACITY 10000 REFILL 10000 PERIOD 60000 MAX_DEBT 3000 \
+    RULE rpd SLIDING_WINDOW LIMIT 100 PERIOD 86400000 \
+    RULE conc CONCURRENCY LIMIT 2 DEFAULT_TTL 10000]
+  assert_eq $ok "OK" "RL.CREATE succeeds"
+
+  assert_err {redis_command $fd RL.CREATE rl:acme RULE x GCRA LIMIT 1 PERIOD 1000} "*already exists*" \
+    "RL.CREATE rejects duplicate key"
+
+  # 2. Composite RL.ACQUIRE (RPM + TPM + RPD + Concurrency)
+  set r1 [redis_command $fd RL.ACQUIRE rl:acme LEASE req1 TTL 5000 NOW 10000 COST rpm 1 tpm 4000 rpd 1 conc 1]
+  assert_eq [kv_get $r1 allowed] 1 "Composite ACQUIRE #1 allowed"
+  assert_eq [kv_get $r1 lease_id] "req1" "Composite ACQUIRE #1 returns lease_id"
+
+  set r2 [redis_command $fd RL.ACQUIRE rl:acme LEASE req2 TTL 8000 NOW 10000 COST rpm 1 tpm 4000 rpd 1 conc 1]
+  assert_eq [kv_get $r2 allowed] 1 "Composite ACQUIRE #2 allowed"
+
+  # 3. All-or-nothing rollback when conc hits limit
+  set r3 [redis_command $fd RL.ACQUIRE rl:acme LEASE req3 TTL 5000 NOW 10000 COST rpm 1 tpm 1000 rpd 1 conc 1]
+  assert_eq [kv_get $r3 allowed] 0 "Composite ACQUIRE #3 rejected on concurrency"
+  assert_eq [kv_get $r3 blocking_rule] "conc" "Blocking rule is conc"
+  assert_eq [kv_get $r3 retry_after_ms] 5000 "retry_after_ms matches earliest lease expiry"
+
+  # Verify RPM/TPM were NOT deducted by rejected req3 via RL.PEEK
+  set pk [redis_command $fd RL.PEEK rl:acme NOW 10000]
+  set pk_rules [kv_get $pk rules]
+  assert_eq [kv_get [kv_get $pk_rules rpm] remaining] 3 "RPM not deducted on rollback"
+  assert_eq [kv_get [kv_get $pk_rules tpm] remaining] 2000 "TPM not deducted on rollback"
+
+  # 4. RL.SETTLE ACTUAL (refund unused tokens + release concurrency slot)
+  set st1 [redis_command $fd RL.SETTLE rl:acme req1 NOW 10000 ACTUAL tpm 1500]
+  assert_eq [kv_get $st1 settled] 1 "RL.SETTLE req1 succeeds"
+  assert_eq [kv_get $st1 status] "settled" "RL.SETTLE status is settled"
+  set adj1 [kv_get [kv_get $st1 adjustments] tpm]
+  assert_eq [kv_get $adj1 delta] -2500 "RL.SETTLE refunded 2500 tokens"
+  assert_eq [kv_get $adj1 remaining] 4500 "TPM remaining updated to 4500"
+
+  # Idempotent second settle
+  set st1_dup [redis_command $fd RL.SETTLE rl:acme req1 NOW 10000 ACTUAL tpm 1500]
+  assert_eq [kv_get $st1_dup settled] 0 "Duplicate RL.SETTLE is idempotent no-op"
+  assert_eq [kv_get $st1_dup status] "not_found" "Duplicate RL.SETTLE returns not_found"
+
+  # 5. RL.SETTLE ADJUST with overage into debt
+  set st2 [redis_command $fd RL.SETTLE rl:acme req2 NOW 10000 ADJUST tpm 6000]
+  assert_eq [kv_get $st2 settled] 1 "RL.SETTLE ADJUST req2 succeeds"
+  set info [redis_command $fd RL.INFO rl:acme NOW 10000]
+  assert_eq [kv_get $info active_leases] 0 "All leases released"
+  assert_eq [kv_get [kv_get [kv_get $info rules] tpm] debt] 1500 "TPM debt recorded as 1500"
+
+  # 6. RL.RENEW and RL.RELEASE REFUND_ALL (at t=31000, 21s later: -1500 + 3500 = 2000 tokens)
+  set r4 [redis_command $fd RL.ACQUIRE rl:acme LEASE req4 TTL 5000 NOW 31000 COST rpm 1 tpm 2000 conc 1]
+  assert_eq [kv_get $r4 allowed] 1 "ACQUIRE after refill allowed"
+  set new_exp [redis_command $fd RL.RENEW rl:acme req4 TTL 20000 NOW 32000]
+  assert_eq $new_exp 52000 "RL.RENEW extends lease expiry"
+  set rel4 [redis_command $fd RL.RELEASE rl:acme req4 REFUND_ALL NOW 32000]
+  assert_eq [kv_get $rel4 settled] 1 "RL.RELEASE REFUND_ALL succeeds"
+
+  # 7. RL.THROTTLE fast path
+  set th1 [redis_command $fd RL.THROTTLE rl:fast 10 10000 3 COST 2 NOW 1000]
+  assert_eq [lindex $th1 0] 1 "RL.THROTTLE #1 allowed"
+  assert_eq [lindex $th1 2] 1 "RL.THROTTLE #1 remaining=1"
+  set th2 [redis_command $fd RL.THROTTLE rl:fast 10 10000 3 COST 2 NOW 1000]
+  assert_eq [lindex $th2 0] 0 "RL.THROTTLE #2 rejected"
+  assert_eq [lindex $th2 3] 1000 "RL.THROTTLE #2 retry_after_ms=1000"
+
+  # 8. RL.RULE.SET / RL.RULE.DEL / RL.RESET & review regression checks
+  assert_eq [redis_command $fd RL.RULE.SET rl:acme extra GCRA LIMIT 10 PERIOD 1000] "OK" "RL.RULE.SET adds rule"
+  assert_eq [redis_command $fd RL.RULE.DEL rl:acme extra] 1 "RL.RULE.DEL deletes rule"
+  assert_eq [redis_command $fd RL.RULE.DEL rl:acme extra] 0 "RL.RULE.DEL missing returns 0"
+  assert_err {redis_command $fd RL.RULE.SET rl:acme NOW GCRA LIMIT 10 PERIOD 1000} "*invalid*" \
+    "Reserved keyword rule name rejected"
+  assert_err {redis_command $fd RL.LOADCHUNK rl:bad 1 2 "abc"} "*out-of-order*" \
+    "Out-of-order RL.LOADCHUNK rejected"
+  assert_err {redis_command $fd RL.LOADCHUNK rl:bad 0 1 "corrupt"} "*corrupt*" \
+    "Corrupt RL.LOADCHUNK rejected"
+  assert_eq [redis_command $fd RL.CREATE rl:ttl_key TTL 60000 RULE rpm GCRA LIMIT 10 PERIOD 1000] "OK" \
+    "RL.CREATE with TTL succeeds"
+  set pttl [redis_command $fd PTTL rl:ttl_key]
+  assert_eq [expr {$pttl > 0 && $pttl <= 60000}] 1 "RL.CREATE TTL sets key expiry"
+
+  # 8b. RL.RULE.SET auto-create, RL.RULE.DEL on missing key, RL.RESET (single-rule & full)
+  assert_eq [redis_command $fd RL.RULE.DEL rl:nonexistent foo] 0 "RL.RULE.DEL on missing key returns 0"
+  assert_eq [redis_command $fd RL.RULE.SET rl:auto rpm GCRA LIMIT 10 PERIOD 1000 BURST 3] "OK" \
+    "RL.RULE.SET auto-creates key"
+  assert_eq [redis_command $fd RL.RULE.SET rl:auto conc CONCURRENCY LIMIT 2 DEFAULT_TTL 5000] "OK" \
+    "RL.RULE.SET adds second rule"
+  set ra1 [redis_command $fd RL.ACQUIRE rl:auto LEASE a1 TTL 5000 NOW 1000 COST rpm 3 conc 1]
+  assert_eq [kv_get $ra1 allowed] 1 "Auto-created key ACQUIRE succeeds"
+  assert_eq [redis_command $fd RL.RESET rl:auto RULE conc NOW 1000] "OK" "RL.RESET single rule succeeds"
+  set ia1 [redis_command $fd RL.INFO rl:auto NOW 1000]
+  assert_eq [kv_get [kv_get [kv_get $ia1 rules] conc] active_slots] 0 "Single-rule RESET cleared conc slots"
+  assert_eq [kv_get [kv_get [kv_get $ia1 rules] rpm] remaining] 0 "Single-rule RESET kept rpm state"
+  assert_eq [redis_command $fd RL.RESET rl:auto NOW 1000] "OK" "RL.RESET full key succeeds"
+  set ia2 [redis_command $fd RL.INFO rl:auto NOW 1000]
+  assert_eq [kv_get $ia2 active_leases] 0 "Full RESET cleared leases"
+  assert_eq [kv_get [kv_get [kv_get $ia2 rules] rpm] remaining] 3 "Full RESET restored rpm burst"
+
+  # 8c. RL.PEEK with COST & empty-rules key
+  set pk_cost [redis_command $fd RL.PEEK rl:auto NOW 1000 COST rpm 2 conc 1]
+  assert_eq [kv_get $pk_cost allowed] 1 "RL.PEEK with COST allowed without lease"
+  set pk_rej [redis_command $fd RL.PEEK rl:auto NOW 1000 COST rpm 5]
+  assert_eq [kv_get $pk_rej allowed] 0 "RL.PEEK with excessive COST rejected"
+  redis_command $fd RL.RULE.DEL rl:auto rpm
+  redis_command $fd RL.RULE.DEL rl:auto conc
+  set pk_empty [redis_command $fd RL.PEEK rl:auto NOW 1000]
+  assert_eq [kv_get $pk_empty allowed] 1 "RL.PEEK on 0-rule key succeeds"
+
+  # 8d. RL.RELEASE without REFUND_ALL & expired-lease SETTLE/RELEASE & RL.THROTTLE rejected on missing key
+  set ra2 [redis_command $fd RL.ACQUIRE rl:acme LEASE no_ref TTL 2000 NOW 40000 COST tpm 1000 conc 1]
+  assert_eq [kv_get $ra2 allowed] 1 "ACQUIRE for non-refund release"
+  set rel_no [redis_command $fd RL.RELEASE rl:acme no_ref NOW 40000]
+  assert_eq [kv_get $rel_no settled] 1 "RL.RELEASE without REFUND_ALL succeeds"
+  assert_eq [llength [kv_get $rel_no adjustments]] 0 "RL.RELEASE without REFUND_ALL has no quota refund"
+
+  set ra3 [redis_command $fd RL.ACQUIRE rl:acme LEASE exp_l1 TTL 1000 NOW 40000 COST conc 1]
+  assert_eq [kv_get $ra3 allowed] 1 "ACQUIRE short lease for expiry settle"
+  set st_exp [redis_command $fd RL.SETTLE rl:acme exp_l1 NOW 42000]
+  assert_eq [kv_get $st_exp settled] 0 "Expired RL.SETTLE returns settled=0"
+  assert_eq [kv_get $st_exp status] "expired" "Expired RL.SETTLE returns status=expired"
+
+  set th_rej [redis_command $fd RL.THROTTLE rl:never_created 10 1000 2 COST 5 NOW 1000]
+  assert_eq [lindex $th_rej 0] 0 "RL.THROTTLE first-call rejection returns 0"
+  assert_eq [redis_command $fd EXISTS rl:never_created] 0 "RL.THROTTLE first-call rejection does not create key"
+
+  # 8e. Active lease on rl:acme kept for COPY isolation, RDB & AOF persistence checks
+  set ra_keep [redis_command $fd RL.ACQUIRE rl:acme LEASE live_lease TTL 600000 NOW 42000 COST conc 1]
+  assert_eq [kv_get $ra_keep allowed] 1 "Active lease created for persistence tests"
+
+  # 9. COPY isolation + DEBUG DIGEST + WRONGTYPE
+  assert_eq [redis_command $fd COPY rl:acme rl:acme_copy] 1 "COPY succeeds"
+  set d1 [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
+  set d2 [redis_command $fd DEBUG DIGEST-VALUE rl:acme_copy]
+  assert_eq $d1 $d2 "COPY preserves canonical DEBUG DIGEST"
+  redis_command $fd RL.RELEASE rl:acme_copy live_lease NOW 42000
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:acme] $d1 "Mutating COPY does not affect original key"
+
+  redis_command $fd SET plain_str hello
+  assert_err {redis_command $fd RL.INFO plain_str} "*WRONGTYPE*" "WRONGTYPE on non-RL key"
+
+  # 10. CONFIG GET/SET (all 3 params + range guard + enforcement) & INFO GeminiRateLimit
+  set cfg [redis_command $fd CONFIG GET GeminiRateLimit.max-rules-per-key]
+  assert_eq [lindex $cfg 1] 16 "Default max-rules-per-key is 16"
+  assert_eq [redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 32] "OK" "CONFIG SET max-rules-per-key works"
+  assert_eq [redis_command $fd CONFIG SET GeminiRateLimit.max-leases-per-key 2] "OK" "CONFIG SET max-leases-per-key works"
+  assert_eq [redis_command $fd CONFIG SET GeminiRateLimit.default-lease-ttl-ms 15000] "OK" \
+    "CONFIG SET default-lease-ttl-ms works"
+  assert_err {redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 999999} "*ERR*" \
+    "CONFIG SET out-of-range rejected"
+  redis_command $fd RL.CREATE rl:cap RULE conc CONCURRENCY LIMIT 5 DEFAULT_TTL 10000
+  redis_command $fd RL.ACQUIRE rl:cap LEASE c1 TTL 10000 NOW 1000 COST conc 1
+  redis_command $fd RL.ACQUIRE rl:cap LEASE c2 TTL 10000 NOW 1000 COST conc 1
+  assert_err {redis_command $fd RL.ACQUIRE rl:cap LEASE c3 TTL 10000 NOW 1000 COST conc 1} "*max active leases*" \
+    "CONFIG max-leases-per-key enforced"
+  redis_command $fd CONFIG SET GeminiRateLimit.max-leases-per-key 4096
+
+  set info_mod [redis_command $fd INFO GeminiRateLimit]
+  foreach field {acquires: allowed: rejected: throttles: settles: releases: renews: expired_leases:} {
+    assert_eq [expr {[string first $field $info_mod] >= 0}] 1 "INFO GeminiRateLimit exposes $field"
+  }
+
+  # 10b. FLUSHDB & SWAPDB chunk staging lifecycle (in separate DBs 2 and 3)
+  redis_command $fd SELECT 2
+  assert_eq [redis_command $fd RL.LOADCHUNK rl:stage 0 2 "partial_chunk_0"] "OK" "RL.LOADCHUNK stage chunk 0 in DB 2"
+  redis_command $fd FLUSHDB
+  assert_err {redis_command $fd RL.LOADCHUNK rl:stage 1 2 "partial_chunk_1"} "*out-of-order*" \
+    "FLUSHDB clears chunk staging in DB 2"
+  assert_eq [redis_command $fd RL.LOADCHUNK rl:swap 0 2 "chunk_for_swap"] "OK" "Stage chunk 0 in DB 2 for SWAPDB"
+  redis_command $fd SWAPDB 2 3
+  assert_err {redis_command $fd RL.LOADCHUNK rl:swap 1 2 "tail"} "*out-of-order*" \
+    "SWAPDB moved staging out of DB 2"
+  redis_command $fd SELECT 3
+  assert_err {redis_command $fd RL.LOADCHUNK rl:swap 1 2 "bad_tail"} "*corrupt*" \
+    "SWAPDB moved staging into DB 3 (reaches DecodeLimiter)"
+  redis_command $fd SELECT 0
+
+  # 10c. Multi-chunk key (>64KB) for multi-chunk AOF rewrite + restart verification
+  redis_command $fd RL.CREATE rl:big RULE conc CONCURRENCY LIMIT 2000 DEFAULT_TTL 600000
+  for {set i 0} {$i < 1200} {incr i} {
+    redis_command $fd RL.ACQUIRE rl:big LEASE "big_lease_payload_identifier_padding_$i" TTL 600000 NOW 50000 COST conc 1
+  }
+  set big_digest_before [redis_command $fd DEBUG DIGEST-VALUE rl:big]
+
+  # 11. RESP3 verification
+  redis_command $fd HELLO 3
+  set r3_resp [redis_command $fd RL.INFO rl:acme NOW 31000]
+  assert_eq [kv_get $r3_resp rule_count] 4 "RESP3 RL.INFO works"
+
+  # 12. RDB persistence (BGSAVE + restart)
+  set digest_before [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
+  redis_command $fd SAVE
+  close $fd
+  stop_server $pid $port
+
+  set pid [start_server $server_bin $mod_path $port $tmpdir {}]
+  set fd [redis_connect 127.0.0.1 $port]
+  set digest_after_rdb [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
+  assert_eq $digest_after_rdb $digest_before "RDB reload preserves exact canonical DEBUG DIGEST"
+
+  # 13. AOF rewrite + restart replay
+  redis_command $fd CONFIG SET appendonly yes
+  for {set i 0} {$i < 50} {incr i} {
+    set pinfo [redis_command $fd INFO persistence]
+    if {[string first "aof_rewrite_in_progress:0" $pinfo] >= 0} break
+    after 100
+  }
+  close $fd
+  stop_server $pid $port
+
+  set pid [start_server $server_bin $mod_path $port $tmpdir {--appendonly yes}]
+  set fd [redis_connect 127.0.0.1 $port]
+  set digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
+  assert_eq $digest_after_aof $digest_before "AOF rewrite & replay preserves exact canonical DEBUG DIGEST"
+  set big_digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:big]
+  assert_eq $big_digest_after_aof $big_digest_before "Multi-chunk AOF rewrite & replay preserves >64KB active-lease key"
+
+  close $fd
+} err]} {
+  puts "FATAL ERROR: $err"
+  incr failed
+}
+
+stop_server $pid $port
+file delete -force $tmpdir
+
+puts "=== gemini_ratelimit TCL tests: $passed passed, $failed failed ==="
+if {$failed > 0} { exit 1 }
+exit 0

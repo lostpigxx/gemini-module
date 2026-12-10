@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Unified benchmark runner for all 6 gemini-module modules:
-# gemini-bloom, gemini-json, gemini-search, gemini-bitmap, gemini-timeseries, and gemini-graph.
+# Unified benchmark runner for all 7 gemini-module modules:
+# gemini-bloom, gemini-json, gemini-search, gemini-bitmap, gemini-timeseries, gemini-graph, and gemini-ratelimit.
 #
 # Usage:
-#   bash ci/run_benchmarks.sh [--build-dir build_bench] [--out report.md] [bloom|json|search|bitmap|timeseries|graph ...]
+#   bash ci/run_benchmarks.sh [--build-dir build_bench] [--out report.md] [bloom|json|search|bitmap|timeseries|graph|ratelimit ...]
 set -euo pipefail
 
 BUILD_DIR="${BUILD_DIR:-build}"
@@ -20,12 +20,12 @@ while [ $# -gt 0 ]; do
       OUT_FILE="$2"
       shift 2
       ;;
-    bloom|json|search|bitmap|timeseries|graph)
+    bloom|json|search|bitmap|timeseries|graph|ratelimit)
       TARGETS+=("$1")
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--build-dir DIR] [--out FILE.md] [bloom|json|search|bitmap|timeseries|graph ...]"
+      echo "Usage: $0 [--build-dir DIR] [--out FILE.md] [bloom|json|search|bitmap|timeseries|graph|ratelimit ...]"
       exit 0
       ;;
     *)
@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ ${#TARGETS[@]} -eq 0 ]; then
-  TARGETS=(bloom json search bitmap timeseries graph)
+  TARGETS=(bloom json search bitmap timeseries graph ratelimit)
 fi
 
 NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
@@ -44,6 +44,7 @@ NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
 bench_target_name() {
   case "$1" in
     timeseries) echo "ts_bench" ;;
+    ratelimit)  echo "rl_bench" ;;
     *)          echo "${1}_bench" ;;
   esac
 }

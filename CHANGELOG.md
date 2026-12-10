@@ -4,6 +4,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 ## [Unreleased]
 
+### gemini-ratelimit (`gemini_ratelimit.so`)
+- **AI Gateway Composite Rate Limiter & Quota Engine**: Added `gemini_ratelimit.so` (`GeminiRateLimit`, RDB type `GmRLimit-`) with 12 `RL.*` commands packing **GCRA** (microsecond `__int128`), **Token Bucket with `MAX_DEBT`**, **O(1) Weighted Sliding Window Counter**, and **Lease-Based Concurrency** into a single Redis key.
+- **Two-Phase Atomic Deduction & LLM Settlement**: Single-command all-or-nothing `RL.ACQUIRE` across RPM + TPM + Concurrency + RPD (zero state mutation & zero replication on reject), idempotent `RL.SETTLE` (`ACTUAL` auto-diff refund/overage & `ADJUST`), `RL.RELEASE` (`REFUND_ALL`), `RL.RENEW` with automatic expiry-heap compaction, and zero-setup `RL.THROTTLE` (`redis-cell`-style fast path).
+- **Persistence, Deterministic Replication & Verification**: `GMRL` v1 binary RDB with reserve-DoS guards, 64 KB chunked AOF rewrite (`RL.LOADCHUNK`) with `FLUSHDB`/`SWAPDB` staging hooks, canonical 128-bit `DEBUG DIGEST`, explicit `NOW` + canonical rule + absolute `PEXPIREAT` `PSYNC` replication, native `CONFIG GET/SET/REWRITE` (`GeminiRateLimit.*`), `INFO GeminiRateLimit`, GTest/Fuzz/RDB suites (ASan+UBSan), Tcl integration + PSYNC suites, 3-node Cluster (`ci/ratelimit_cluster_test.py`), soak (`ci/ratelimit_soak_test.py`), and cross-engine Redis 7 → Valkey 9 migration coverage.
+
 ## [v1.5.2] - 2026-12-10
 
 ### Features (`gemini-search` — Phases 82–83)

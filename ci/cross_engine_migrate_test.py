@@ -42,6 +42,7 @@ MODULES = (
     "gemini_bitmap.so",
     "gemini_timeseries.so",
     "gemini_graph.so",
+    "gemini_ratelimit.so",
 )
 
 
@@ -65,7 +66,7 @@ def ensure_linux_modules(repo_root: Path, redis_image: str, rebuild: bool) -> No
     build_cmd = (
         "cmake -B /src/build_linux -S /src -DCMAKE_BUILD_TYPE=Release && "
         "cmake --build /src/build_linux --target "
-        "gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph -j$(nproc)"
+        "gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit -j$(nproc)"
     )
     sh([
         "docker", "run", "--rm",
@@ -224,6 +225,19 @@ def populate_6module_dataset(r) -> dict:
     ))
     r.execute_command("G.EDGE.EXPIRE", "ce:graph:1", str(e1), "AT", "2500")
 
+    # 7. gemini-ratelimit (Composite RPM + TPM + SlidingWindow + Concurrency with active lease)
+    r.execute_command(
+        "RL.CREATE", "ce:rl:1",
+        "RULE", "rpm", "GCRA", "LIMIT", "60", "PERIOD", "60000", "BURST", "10",
+        "RULE", "tpm", "TOKEN_BUCKET", "CAPACITY", "50000", "REFILL", "50000", "PERIOD", "60000", "MAX_DEBT", "5000",
+        "RULE", "win", "SLIDING_WINDOW", "LIMIT", "100", "PERIOD", "60000",
+        "RULE", "conc", "CONCURRENCY", "LIMIT", "4", "DEFAULT_TTL", "60000",
+    )
+    r.execute_command(
+        "RL.ACQUIRE", "ce:rl:1", "LEASE", "ce_l1", "TTL", "600000", "NOW", "10000",
+        "COST", "rpm", "1", "tpm", "4000", "win", "2", "conc", "1",
+    )
+
     # Capture ground truth digests & query outputs
     digest_keys = [
         "ce:bf", "ce:cf", "ce:cms", "ce:topk", "ce:td",
@@ -231,6 +245,7 @@ def populate_6module_dataset(r) -> dict:
         "ce:rb:sparse64", "ce:rb:dense", "ce:rb:run", "ce:rb:union",
         "ce:ts:raw1", "ce:ts:raw2", "ce:ts:avg",
         "ce:graph:1",
+        "ce:rl:1",
     ]
     digests = {k: r.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode() for k in digest_keys}
     ts_avg_latest = r.execute_command("TS.GET", "ce:ts:avg", "LATEST")
@@ -348,6 +363,10 @@ def verify_6module_dataset(r, expected: dict, label: str) -> None:
     )
     assert len(ppr) == expected["g_ppr_len"], f"[{label}] Graph PPR length mismatch"
 
+    # Verify RateLimit (active lease & rule state preserved across Redis 7 -> Valkey 9 RDB reload)
+    rl_info = r.execute_command("RL.INFO", "ce:rl:1", "NOW", "10000")
+    assert rl_info is not None and len(rl_info) > 0, f"[{label}] RL.INFO failed after reload"
+
 
 def worker_populate_and_save(port: int) -> None:
     r = wait_ready(port)
@@ -410,6 +429,10 @@ def worker_psync(master_port: int, replica_port: int) -> None:
         "G.EDGE.SUPERSEDE", "ce:graph:1", str(meta["g_e_new"]), "alice", "carol", "REPORTS_TO",
         "AT", "3500", "WEIGHT", "1.0",
     )
+    # RateLimit incremental: settle active lease + acquire new lease + throttle
+    m.execute_command("RL.SETTLE", "ce:rl:1", "ce_l1", "NOW", "12000", "ACTUAL", "tpm", "1500")
+    m.execute_command("RL.ACQUIRE", "ce:rl:1", "LEASE", "ce_l2", "TTL", "60000", "COST", "rpm", "1", "tpm", "2000", "conc", "1")
+    m.execute_command("RL.THROTTLE", "ce:rl:fast", "100", "60000", "10", "COST", "2")
 
     m.execute_command("WAIT", "1", "10000")
 
@@ -419,6 +442,7 @@ def worker_psync(master_port: int, replica_port: int) -> None:
         "ce:bf", "ce:json:1",
         "ce:ts:raw1", "ce:ts:raw2", "ce:ts:avg",
         "ce:graph:1",
+        "ce:rl:1", "ce:rl:fast",
     ):
         dm = m.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode()
         dr = rep.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode()

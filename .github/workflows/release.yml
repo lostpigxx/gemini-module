@@ -50,7 +50,7 @@ jobs:
             extra_flags="-DOPENSSL_USE_STATIC_LIBS=ON"
           fi
           cmake -B build -DCMAKE_BUILD_TYPE=Release ${extra_flags}
-          cmake --build build --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph -j
+          cmake --build build --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit -j
 
       - name: Package tarball
         env:
@@ -59,7 +59,7 @@ jobs:
         run: |
           pkg="gemini-module-${TAG}-${ARTIFACT}"
           mkdir -p "dist/${pkg}"
-          cp build/gemini_bloom.so build/gemini_json.so build/gemini_search.so build/gemini_bitmap.so build/gemini_timeseries.so build/gemini_graph.so "dist/${pkg}/"
+          cp build/gemini_bloom.so build/gemini_json.so build/gemini_search.so build/gemini_bitmap.so build/gemini_timeseries.so build/gemini_graph.so build/gemini_ratelimit.so "dist/${pkg}/"
           cp LICENSE README.md CHANGELOG.md "dist/${pkg}/"
           COPYFILE_DISABLE=1 tar -czf "dist/${pkg}.tar.gz" -C dist "${pkg}"
           rm -rf "dist/${pkg}"

@@ -2,7 +2,7 @@
 
 > **Release `v1.5.2`** · Target: **Redis 7** (7.2.11) & **Valkey 9** (9.0.5 / 9.1.1) · C++20 · [Changelog](CHANGELOG.md)
 
-A collection of six native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), and a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`). Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
+A collection of seven native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), and an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`). Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
 
 ## Modules
 
@@ -14,6 +14,7 @@ A collection of six native **Redis 7 & Valkey 9** modules built from scratch in 
 | **gemini-bitmap** | `gemini_bitmap.so` | 64-bit Adaptive Roaring Bitmap with SIMD Analytics (`RB.*`) | [Commands](modules/gemini-bitmap/README.md) · [Design](modules/gemini-bitmap/DESIGN.md) |
 | **gemini-timeseries** | `gemini_timeseries.so` | Clean-room Time Series (`TS.*`) with Gorilla Compression, Compaction Rules & Label Index | [Commands](modules/gemini-timeseries/README.md) · [Design](modules/gemini-timeseries/DESIGN.md) |
 | **gemini-graph** | `gemini_graph.so` | Clean-room Bi-Temporal Property Graph (`G.*`) with Subgraph, ShortestPath & PPR for AI Agents | [Commands](modules/gemini-graph/README.md) · [Design](modules/gemini-graph/DESIGN.md) |
+| **gemini-ratelimit** | `gemini_ratelimit.so` | AI Gateway Composite Rate Limiter & Quota Engine (`RL.*`) with GCRA, Token Bucket (Debt), Sliding Window & Concurrency Leases | [Commands](modules/gemini-ratelimit/README.md) · [Design](modules/gemini-ratelimit/DESIGN.md) |
 
 ### gemini-bloom — Probabilistic Data Structures
 
@@ -64,6 +65,14 @@ Clean-room C++20 Bi-Temporal Property Graph engine (`G.*` command suite) in `gem
 - **First-Class Bi-Temporal Edges & AI Agent Primitives**: `VALID_FROM`/`VALID_TO` intervals, historical time-slicing (`AT <ts>` / `AT ALL` / `CURRENT`), `G.EDGE.EXPIRE`, atomic `G.EDGE.SUPERSEDE`, bounded multi-seed `G.SUBGRAPH`, BFS/Dijkstra `G.SHORTESTPATH`, and active-frontier `G.PPR` (`WEIGHTED_SEEDS` composable with `gemini-search` `FT.HYBRID`).
 - **Persistence & Operations**: `GmGraph--` binary RDB preserving `EdgeId` across reload/`COPY`/`PSYNC`, 64 KB chunked AOF rewrite (`G.LOADCHUNK`), representation-independent canonical 128-bit `DEBUG DIGEST`, native `CONFIG GET/SET/REWRITE` (`GeminiGraph.*`), `KeySpecs`, ACL categories, and `INFO GeminiGraph`.
 
+### gemini-ratelimit — AI Gateway Rate Limiter & Quota Engine
+
+Clean-room C++20 composite rate limiter & quota engine (`RL.*` command suite) in `gemini_ratelimit.so`, built for LLM Gateways and multi-tenant APIs:
+
+- **Four Native Rule Engines in One Key**: microsecond `__int128` **GCRA**, **Token Bucket** with controllable `MAX_DEBT` overage, O(1) two-bucket **Sliding Window Counter**, and TTL-leased **Concurrency** slot pools with automatic expiry-heap compaction (~696 B/key idle).
+- **Atomic Multi-Dimensional Deduction & Two-Phase LLM Settlement**: single-command all-or-nothing `RL.ACQUIRE` (RPM + TPM + Concurrency + RPD), idempotent `RL.SETTLE` (`ACTUAL` refund/overage & `ADJUST`), `RL.RELEASE` (`REFUND_ALL`), `RL.RENEW`, read-only `RL.PEEK`, and zero-setup `RL.THROTTLE` (`redis-cell`-style fast path, 21.2M ops/sec).
+- **Persistence & Operations**: `GmRLimit-` binary RDB (`GMRL` v1), 64 KB chunked AOF rewrite (`RL.LOADCHUNK`) with `FLUSHDB`/`SWAPDB` hooks, representation-independent 128-bit `DEBUG DIGEST`, deterministic `NOW` + canonical rule + `PEXPIREAT` `PSYNC` replication, native `CONFIG GET/SET/REWRITE` (`GeminiRateLimit.*`), `KeySpecs`, and `INFO GeminiRateLimit`.
+
 ---
 
 ## Benchmarks
@@ -97,7 +106,7 @@ cmake -B build
 cmake --build build --parallel
 ```
 
-Outputs: `build/gemini_bloom.so`, `build/gemini_json.so`, `build/gemini_search.so`, `build/gemini_bitmap.so`, `build/gemini_timeseries.so`, `build/gemini_graph.so`.
+Outputs: `build/gemini_bloom.so`, `build/gemini_json.so`, `build/gemini_search.so`, `build/gemini_bitmap.so`, `build/gemini_timeseries.so`, `build/gemini_graph.so`, `build/gemini_ratelimit.so`.
 
 <details>
 <summary>Sanitizer builds (ASan / UBSan / TSan)</summary>
