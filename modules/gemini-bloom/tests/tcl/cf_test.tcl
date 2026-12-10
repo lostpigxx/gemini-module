@@ -239,20 +239,25 @@ proc find_free_port {} {
   return $port
 }
 
+set test_dir "/tmp/cf_tcl_test_[pid]"
+file delete -force $test_dir
+file mkdir $test_dir
+
 proc start_redis {module_path port} {
+  global test_dir
   catch {
     exec redis-server \
       --port $port \
       --daemonize yes \
       --loglevel warning \
-      --logfile /tmp/cf_tcl_test.log \
+      --logfile $test_dir/cf_tcl_test.log \
       --dbfilename cf_tcl_test.rdb \
-      --dir /tmp \
+      --dir $test_dir \
       --enable-debug-command yes \
       --repl-diskless-sync-delay 0 \
       --loadmodule $module_path
   }
-  for {set i 0} {$i < 50} {incr i} {
+  for {set i 0} {$i < 100} {incr i} {
     if {![catch {socket localhost $port} fd]} {
       close $fd
       return
@@ -261,7 +266,7 @@ proc start_redis {module_path port} {
   }
   # Print log for debugging
   catch {
-    set f [open /tmp/cf_tcl_test.log r]
+    set f [open $test_dir/cf_tcl_test.log r]
     puts "Redis log:\n[read $f]"
     close $f
   }
@@ -319,11 +324,11 @@ proc module_load_should_fail {name args} {
 }
 
 proc stop_redis {fd} {
+  global test_dir
   catch {redis_command $fd SHUTDOWN NOSAVE}
   catch {close $fd}
   after 200
-  file delete -force /tmp/cf_tcl_test.rdb
-  file delete -force /tmp/cf_tcl_test.log
+  catch {file delete -force $test_dir}
 }
 
 # ============================================================
@@ -1050,17 +1055,26 @@ test_assert "Module load args override CF_BUCKET_SIZE, CF_INITIAL_SIZE, CF_EXPAN
   set cfg_fd [redis_connect localhost $cfg_port]
 
   set old_fd $::redis_fd
-  set ::redis_fd $cfg_fd
-  r CF.ADD cfg_override item
-  set info [r CF.INFO cfg_override]
-  set idx [lsearch $info "Bucket size"]
-  set bs [lindex $info [expr {$idx + 1}]]
-  set idx [lsearch $info "Expansion rate"]
-  set exp [lindex $info [expr {$idx + 1}]]
-  set idx [lsearch $info "Max iterations"]
-  set mi [lindex $info [expr {$idx + 1}]]
-  set idx [lsearch $info "Number of buckets"]
-  set buckets [lindex $info [expr {$idx + 1}]]
+  set cfg_err ""
+  if {[catch {
+    set ::redis_fd $cfg_fd
+    r CF.ADD cfg_override item
+    set info [r CF.INFO cfg_override]
+    set idx [lsearch $info "Bucket size"]
+    set bs [lindex $info [expr {$idx + 1}]]
+    set idx [lsearch $info "Expansion rate"]
+    set exp [lindex $info [expr {$idx + 1}]]
+    set idx [lsearch $info "Max iterations"]
+    set mi [lindex $info [expr {$idx + 1}]]
+    set idx [lsearch $info "Number of buckets"]
+    set buckets [lindex $info [expr {$idx + 1}]]
+  } cfg_err]} {
+    set ::redis_fd $old_fd
+    catch {redis_command $cfg_fd SHUTDOWN NOSAVE}
+    catch {close $cfg_fd}
+    file delete -force $cfg_dir
+    error $cfg_err
+  }
   set ::redis_fd $old_fd
 
   catch {redis_command $cfg_fd SHUTDOWN NOSAVE}
@@ -1192,6 +1206,5 @@ if {$test_failed > 0} {
 }
 
 stop_redis $redis_fd
-file delete -force /tmp/cf_tcl_test.rdb
 
 exit $test_failed

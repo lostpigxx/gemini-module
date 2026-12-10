@@ -233,20 +233,25 @@ proc find_free_port {} {
   return $port
 }
 
-proc start_redis {module_path port} {
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile /tmp/bloom_tcl_test.log \
-      --dbfilename bloom_tcl_test.rdb \
-      --dir /tmp \
-      --enable-debug-command yes \
-      --repl-diskless-sync-delay 0 \
-      --loadmodule $module_path
-  }
-  for {set i 0} {$i < 50} {incr i} {
+set test_dir "/tmp/bloom_tcl_test_[pid]"
+file delete -force $test_dir
+file mkdir $test_dir
+
+proc start_redis {module_path port {extra_args {}}} {
+  global test_dir
+  set cmd [list redis-server \
+    --port $port \
+    --daemonize yes \
+    --loglevel warning \
+    --logfile $test_dir/bloom_tcl_test.log \
+    --dbfilename bloom_tcl_test.rdb \
+    --dir $test_dir \
+    --enable-debug-command yes \
+    --repl-diskless-sync-delay 0 \
+    --loadmodule $module_path]
+  foreach arg $extra_args { lappend cmd $arg }
+  catch {exec {*}$cmd}
+  for {set i 0} {$i < 100} {incr i} {
     if {![catch {socket localhost $port} fd]} {
       close $fd
       return
@@ -255,11 +260,32 @@ proc start_redis {module_path port} {
   }
   # Print log for debugging
   catch {
-    set f [open /tmp/bloom_tcl_test.log r]
+    set f [open $test_dir/bloom_tcl_test.log r]
     puts "Redis log:\n[read $f]"
     close $f
   }
   error "redis-server failed to start on port $port"
+}
+
+proc wait_port_closed {host port} {
+  for {set i 0} {$i < 100} {incr i} {
+    if {[catch {socket $host $port} fd]} {
+      return
+    }
+    catch {close $fd}
+    after 100
+  }
+}
+
+proc wait_persistence_idle {field} {
+  for {set i 0} {$i < 150} {incr i} {
+    set info [r INFO persistence]
+    if {[string first "${field}:0" $info] >= 0} {
+      return
+    }
+    after 100
+  }
+  error "Timed out waiting for ${field}:0"
 }
 
 proc wait_redis_ready {host port} {
@@ -313,11 +339,11 @@ proc module_load_should_fail {name args} {
 }
 
 proc stop_redis {fd} {
+  global test_dir
   catch {redis_command $fd SHUTDOWN NOSAVE}
   catch {close $fd}
   after 200
-  file delete -force /tmp/bloom_tcl_test.rdb
-  file delete -force /tmp/bloom_tcl_test.log
+  catch {file delete -force $test_dir}
 }
 
 # ============================================================
@@ -1009,13 +1035,13 @@ test_assert "Data survives BGSAVE + restart" {
   r BF.ADD persist_test gamma
 
   r BGSAVE
-  after 2000
+  wait_persistence_idle rdb_bgsave_in_progress
 
   # Reconnect on same port after restart
   global redis_fd port module_path
   catch {redis_command $redis_fd SHUTDOWN SAVE}
   catch {close $redis_fd}
-  after 1000
+  wait_port_closed localhost $port
 
   start_redis $module_path $port
   wait_redis_ready localhost $port
@@ -1035,37 +1061,18 @@ test_assert "Data survives BGSAVE + restart" {
 puts "\n=== AOF persistence ==="
 
 test_assert "Data survives AOF rewrite + restart" {
-  global redis_fd port module_path
+  global redis_fd port module_path test_dir
 
   # Restart server with AOF enabled
   catch {redis_command $redis_fd SHUTDOWN NOSAVE}
   catch {close $redis_fd}
-  after 500
+  wait_port_closed localhost $port
 
-  # Cleanup old AOF/RDB
-  catch {file delete -force /tmp/bloom_tcl_test.rdb}
-  catch {file delete -force /tmp/appendonlydir}
+  # Cleanup old AOF/RDB inside isolated test_dir
+  catch {file delete -force $test_dir/bloom_tcl_test.rdb}
+  catch {file delete -force $test_dir/appendonlydir}
 
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile /tmp/bloom_tcl_test.log \
-      --dbfilename bloom_tcl_test.rdb \
-      --dir /tmp \
-      --appendonly yes \
-      --enable-debug-command yes \
-      --repl-diskless-sync-delay 0 \
-      --loadmodule $module_path
-  }
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      break
-    }
-    after 100
-  }
+  start_redis $module_path $port {--appendonly yes}
   wait_redis_ready localhost $port
   set redis_fd [redis_connect localhost $port]
 
@@ -1076,33 +1083,14 @@ test_assert "Data survives AOF rewrite + restart" {
   }
 
   r BGREWRITEAOF
-  after 2000
+  wait_persistence_idle aof_rewrite_in_progress
 
   # Restart
   catch {redis_command $redis_fd SHUTDOWN NOSAVE}
   catch {close $redis_fd}
-  after 1000
+  wait_port_closed localhost $port
 
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile /tmp/bloom_tcl_test.log \
-      --dbfilename bloom_tcl_test.rdb \
-      --dir /tmp \
-      --appendonly yes \
-      --enable-debug-command yes \
-      --repl-diskless-sync-delay 0 \
-      --loadmodule $module_path
-  }
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      break
-    }
-    after 100
-  }
+  start_redis $module_path $port {--appendonly yes}
   wait_redis_ready localhost $port
   set redis_fd [redis_connect localhost $port]
 
@@ -1116,8 +1104,7 @@ test_assert "Data survives AOF rewrite + restart" {
 
   # Disable AOF and clean up for subsequent tests
   r CONFIG SET appendonly no
-  catch {file delete -force {*}[glob -nocomplain /tmp/appendonlydir/*]}
-  catch {file delete -force /tmp/appendonlydir}
+  catch {file delete -force $test_dir/appendonlydir}
 }
 
 puts "\n=== Resource limits (BUG-04) ==="
@@ -1259,13 +1246,22 @@ test_assert "Module load args override default ERROR_RATE INITIAL_SIZE and EXPAN
   set cfg_fd [redis_connect localhost $cfg_port]
 
   set old_fd $::redis_fd
-  set ::redis_fd $cfg_fd
-  r BF.ADD cfg_override item
-  set info [r BF.INFO cfg_override]
-  set idx [lsearch $info "Capacity"]
-  set cap [lindex $info [expr {$idx + 1}]]
-  set idx [lsearch $info "Expansion rate"]
-  set exp [lindex $info [expr {$idx + 1}]]
+  set cfg_err ""
+  if {[catch {
+    set ::redis_fd $cfg_fd
+    r BF.ADD cfg_override item
+    set info [r BF.INFO cfg_override]
+    set idx [lsearch $info "Capacity"]
+    set cap [lindex $info [expr {$idx + 1}]]
+    set idx [lsearch $info "Expansion rate"]
+    set exp [lindex $info [expr {$idx + 1}]]
+  } cfg_err]} {
+    set ::redis_fd $old_fd
+    catch {redis_command $cfg_fd SHUTDOWN NOSAVE}
+    catch {close $cfg_fd}
+    file delete -force $cfg_dir
+    error $cfg_err
+  }
   set ::redis_fd $old_fd
 
   catch {redis_command $cfg_fd SHUTDOWN NOSAVE}
@@ -2158,6 +2154,5 @@ if {$test_failed > 0} {
 }
 
 stop_redis $redis_fd
-file delete -force /tmp/bloom_tcl_test.rdb
 
 exit $test_failed

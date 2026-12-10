@@ -141,19 +141,24 @@ proc find_free_port {} {
   return $port
 }
 
+set test_dir "/tmp/search_tcl_test_[pid]"
+file delete -force $test_dir
+file mkdir $test_dir
+
 proc start_redis {module_path port} {
+  global test_dir
   catch {
     exec redis-server \
       --port $port \
       --daemonize yes \
       --loglevel warning \
-      --logfile /tmp/search_tcl_test.log \
+      --logfile $test_dir/search_tcl_test.log \
       --dbfilename search_tcl_test.rdb \
-      --dir /tmp \
+      --dir $test_dir \
       --enable-debug-command local \
       --loadmodule $module_path
   }
-  for {set i 0} {$i < 50} {incr i} {
+  for {set i 0} {$i < 100} {incr i} {
     if {![catch {socket localhost $port} fd]} {
       close $fd
       return
@@ -161,7 +166,7 @@ proc start_redis {module_path port} {
     after 100
   }
   catch {
-    set f [open /tmp/search_tcl_test.log r]
+    set f [open $test_dir/search_tcl_test.log r]
     puts "Redis log:\n[read $f]"
     close $f
   }
@@ -169,11 +174,11 @@ proc start_redis {module_path port} {
 }
 
 proc stop_redis {fd} {
+  global test_dir
   catch {redis_command $fd SHUTDOWN NOSAVE}
   catch {close $fd}
   after 200
-  file delete -force /tmp/search_tcl_test.rdb
-  file delete -force /tmp/search_tcl_test.log
+  catch {file delete -force $test_dir}
 }
 
 # ============================================================
@@ -5454,6 +5459,5 @@ if {$test_failed > 0} {
 }
 
 stop_redis $redis_fd
-file delete -force /tmp/search_tcl_test.rdb
 
 exit $test_failed
