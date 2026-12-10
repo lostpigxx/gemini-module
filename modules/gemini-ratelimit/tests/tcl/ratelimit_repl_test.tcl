@@ -136,20 +136,34 @@ if {[catch {
     after 100
   }
 
+  # Set different default-lease-ttl-ms on replica to verify master replicates resolved effective TTL
+  redis_command $rfd CONFIG SET GeminiRateLimit.default-lease-ttl-ms 1000
+
   # Execute time-dependent commands WITHOUT explicit NOW (master resolves server clock and replicates deterministically)
   redis_command $mfd RL.CREATE rl:gw \
     RULE rpm GCRA LIMIT 60 PERIOD 60000 BURST 5 \
     RULE tpm TOKEN_BUCKET CAPACITY 10000 REFILL 10000 PERIOD 60000 MAX_DEBT 2000 \
-    RULE conc CONCURRENCY LIMIT 2 DEFAULT_TTL 30000
+    RULE win SLIDING_WINDOW LIMIT 100 PERIOD 60000 \
+    RULE conc CONCURRENCY LIMIT 3 DEFAULT_TTL 30000
 
-  redis_command $mfd RL.ACQUIRE rl:gw LEASE l1 TTL 15000 COST rpm 1 tpm 4000 conc 1
-  redis_command $mfd RL.ACQUIRE rl:gw LEASE l2 TTL 15000 COST rpm 1 tpm 4000 conc 1
+  redis_command $mfd RL.ACQUIRE rl:gw LEASE l1 TTL 15000 COST rpm 1 tpm 4000 win 2 conc 1
+  redis_command $mfd RL.ACQUIRE rl:gw LEASE l2 COST rpm 1 tpm 4000 win 2 conc 1
+  redis_command $mfd RL.ACQUIRE rl:gw LEASE l_adj TTL 15000 COST tpm 1000 conc 1
   # Rejected acquire (must not diverge master/replica)
   redis_command $mfd RL.ACQUIRE rl:gw LEASE l3 TTL 15000 COST rpm 1 tpm 1000 conc 1
-  # Renew + Settle + Release
+  # Renew + Settle (ACTUAL & ADJUST) + Release (with and without REFUND_ALL)
   redis_command $mfd RL.RENEW rl:gw l1 TTL 20000
   redis_command $mfd RL.SETTLE rl:gw l1 ACTUAL tpm 1200
-  redis_command $mfd RL.RELEASE rl:gw l2 REFUND_ALL
+  redis_command $mfd RL.SETTLE rl:gw l_adj ADJUST tpm 500
+  redis_command $mfd RL.RELEASE rl:gw l2
+  # RL.RULE.SET + RL.RULE.DEL + RL.RESET (single-rule & full on separate key)
+  redis_command $mfd RL.RULE.SET rl:gw extra GCRA LIMIT 10 PERIOD 1000
+  redis_command $mfd RL.RULE.DEL rl:gw extra
+  redis_command $mfd RL.CREATE rl:reset_k RULE rpm GCRA LIMIT 10 PERIOD 1000 BURST 2 RULE conc CONCURRENCY LIMIT 2
+  redis_command $mfd RL.ACQUIRE rl:reset_k LEASE rk1 TTL 5000 COST rpm 2 conc 1
+  redis_command $mfd RL.RESET rl:reset_k RULE conc
+  redis_command $mfd RL.RESET rl:reset_k
+
   # Fast path throttle + RL.CREATE with TTL (absolute PEXPIREAT replication)
   redis_command $mfd RL.THROTTLE rl:simple 100 60000 10 COST 3
   redis_command $mfd RL.CREATE rl:expiring TTL 60000 RULE rpm GCRA LIMIT 10 PERIOD 1000
@@ -158,13 +172,15 @@ if {[catch {
   redis_command $mfd RL.ACQUIRE rl:gw LEASE l_short TTL 100 NOW 1000 COST conc 1
   catch {redis_command $mfd RL.RENEW rl:gw l_short TTL 5000 NOW 5000}
   catch {redis_command $mfd RL.RENEW rl:gw no_such_lease TTL 5000 NOW 5000}
+  # Eviction-only RL.SETTLE on expired lease replicates eviction deterministically
+  redis_command $mfd RL.SETTLE rl:gw l_short NOW 5000
 
   # Wait for replication sync
   redis_command $mfd WAIT 1 5000
 
   set md1 [redis_command $mfd DEBUG DIGEST-VALUE rl:gw]
   set rd1 [redis_command $rfd DEBUG DIGEST-VALUE rl:gw]
-  assert_eq $rd1 $md1 "Master and Replica DEBUG DIGEST match for composite rl:gw (incl. failing RENEW)"
+  assert_eq $rd1 $md1 "Master and Replica DEBUG DIGEST match for composite rl:gw (incl. SLIDING_WINDOW, ADJUST, eviction-only SETTLE, failing RENEW)"
 
   set md2 [redis_command $mfd DEBUG DIGEST-VALUE rl:simple]
   set rd2 [redis_command $rfd DEBUG DIGEST-VALUE rl:simple]
@@ -175,6 +191,10 @@ if {[catch {
   assert_eq $rd3 $md3 "Master and Replica DEBUG DIGEST match for rl:expiring"
   set r_pttl [redis_command $rfd PTTL rl:expiring]
   assert_eq [expr {$r_pttl > 0}] 1 "Replica received absolute expiry for RL.CREATE TTL"
+
+  set md4 [redis_command $mfd DEBUG DIGEST-VALUE rl:reset_k]
+  set rd4 [redis_command $rfd DEBUG DIGEST-VALUE rl:reset_k]
+  assert_eq $rd4 $md4 "Master and Replica DEBUG DIGEST match for rl:reset_k (single & full RL.RESET)"
 
   close $mfd
   close $rfd

@@ -30,13 +30,21 @@ TEST(RlCodecTest, RoundTripAndCanonicalDigest) {
   r3.limit = 4;
   r3.default_ttl_ms = 30000;
 
+  RuleConfig r4;
+  r4.name = "win";
+  r4.type = RuleType::kSlidingWindow;
+  r4.limit = 50;
+  r4.period_ms = 10000;
+
   ASSERT_EQ(lim.SetRule(r1), RlErr::kOk);
   ASSERT_EQ(lim.SetRule(r2), RlErr::kOk);
   ASSERT_EQ(lim.SetRule(r3), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(r4), RlErr::kOk);
 
   LimiterLimits limits;
   AcquireResult acq;
-  ASSERT_EQ(lim.Acquire({{"rpm", 1}, {"tpm", 4000}, {"conc", 1}}, "lease-a", 15000, 5000, false, limits, &acq),
+  ASSERT_EQ(lim.Acquire({{"rpm", 1}, {"tpm", 4000}, {"conc", 1}, {"win", 3}}, "lease-a", 15000, 5000, false, limits,
+                        &acq),
             RlErr::kOk);
   ASSERT_TRUE(acq.allowed);
 
@@ -46,7 +54,7 @@ TEST(RlCodecTest, RoundTripAndCanonicalDigest) {
 
   QuotaLimiter decoded;
   ASSERT_EQ(DecodeLimiter(encoded, &decoded), RlErr::kOk);
-  EXPECT_EQ(decoded.RuleCount(), 3u);
+  EXPECT_EQ(decoded.RuleCount(), 4u);
   EXPECT_EQ(decoded.ActiveLeaseCount(), 1u);
 
   uint8_t d1[16], d2[16];
@@ -54,16 +62,35 @@ TEST(RlCodecTest, RoundTripAndCanonicalDigest) {
   ComputeCanonicalDigest(decoded, d2);
   EXPECT_EQ(std::memcmp(d1, d2, 16), 0);
 
-  // Order-independence: insert rules in reverse order and perform identical acquire -> same digest
+  // Order-independence: insert rules & leases in reverse order -> identical canonical digest
   QuotaLimiter rev;
+  ASSERT_EQ(rev.SetRule(r4), RlErr::kOk);
   ASSERT_EQ(rev.SetRule(r3), RlErr::kOk);
   ASSERT_EQ(rev.SetRule(r2), RlErr::kOk);
   ASSERT_EQ(rev.SetRule(r1), RlErr::kOk);
-  ASSERT_EQ(rev.Acquire({{"conc", 1}, {"tpm", 4000}, {"rpm", 1}}, "lease-a", 15000, 5000, false, limits, &acq),
+  ASSERT_EQ(rev.Acquire({{"win", 3}, {"conc", 1}, {"tpm", 4000}, {"rpm", 1}}, "lease-a", 15000, 5000, false, limits,
+                        &acq),
             RlErr::kOk);
   uint8_t d3[16];
   ComputeCanonicalDigest(rev, d3);
   EXPECT_EQ(std::memcmp(d1, d3, 16), 0);
+
+  // Lease order-independence (different seq values) and mutation sensitivity
+  ASSERT_EQ(lim.Acquire({{"conc", 1}}, "lease-b", 15000, 5000, false, limits, &acq), RlErr::kOk);
+  QuotaLimiter lease_rev;
+  ASSERT_EQ(lease_rev.SetRule(r1), RlErr::kOk);
+  ASSERT_EQ(lease_rev.SetRule(r2), RlErr::kOk);
+  ASSERT_EQ(lease_rev.SetRule(r3), RlErr::kOk);
+  ASSERT_EQ(lease_rev.SetRule(r4), RlErr::kOk);
+  ASSERT_EQ(lease_rev.Acquire({{"conc", 1}}, "lease-b", 15000, 5000, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lease_rev.Acquire({{"rpm", 1}, {"tpm", 4000}, {"conc", 1}, {"win", 3}}, "lease-a", 15000, 5000, false,
+                              limits, &acq),
+            RlErr::kOk);
+  uint8_t d4[16], d5[16];
+  ComputeCanonicalDigest(lim, d4);
+  ComputeCanonicalDigest(lease_rev, d5);
+  EXPECT_EQ(std::memcmp(d4, d5, 16), 0);
+  EXPECT_NE(std::memcmp(d1, d4, 16), 0);  // mutating state changes digest
 }
 
 TEST(RlCodecTest, CorruptAndTruncatedInputs) {
@@ -138,4 +165,29 @@ TEST(RlCodecTest, RegressionRestoreStateInvariants) {
 
   LeaseRecord empty_lease;
   EXPECT_EQ(lim.RestoreState({r}, {empty_lease}, 1), RlErr::kCorruptData);
+
+  Rule neg_prev = r;
+  neg_prev.state.prev_count = -1;
+  EXPECT_EQ(lim.RestoreState({neg_prev}, {}, 1), RlErr::kCorruptData);
+
+  Rule neg_curr = r;
+  neg_curr.state.curr_count = -1;
+  EXPECT_EQ(lim.RestoreState({neg_curr}, {}, 1), RlErr::kCorruptData);
+
+  LeaseRecord l1{"dup", 100, 200, 1, {{"rpm", 1, false}}};
+  EXPECT_EQ(lim.RestoreState({r}, {l1, l1}, 1), RlErr::kCorruptData);
+
+  LeaseRecord neg_cost{"bad_cost", 100, 200, 1, {{"rpm", -1, false}}};
+  EXPECT_EQ(lim.RestoreState({r}, {neg_cost}, 1), RlErr::kCorruptData);
+
+  LeaseRecord huge_id{std::string(kMaxLeaseIdLen + 1, 'a'), 100, 200, 1, {}};
+  EXPECT_EQ(lim.RestoreState({r}, {huge_id}, 1), RlErr::kCorruptData);
+
+  // SplitIntoChunks edge cases
+  auto empty_chunks = SplitIntoChunks("", 1024);
+  ASSERT_EQ(empty_chunks.size(), 1u);
+  EXPECT_TRUE(empty_chunks[0].empty());
+  auto zero_size_chunks = SplitIntoChunks("abc", 0);
+  ASSERT_EQ(zero_size_chunks.size(), 1u);
+  EXPECT_EQ(zero_size_chunks[0], "abc");
 }

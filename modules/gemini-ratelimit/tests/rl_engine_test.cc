@@ -296,3 +296,255 @@ TEST(RlEngineTest, RegressionOverflowAndBoundarySafety) {
   RuleEvalResult tev;
   EXPECT_EQ(lim.Throttle(10, 1000, 10, 1, 1000, &tev, 3), RlErr::kTooManyRules);
 }
+
+TEST(RlEngineTest, ResetFullAndSingleRule) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeGcra("rpm", 60, 60000, 5)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tpm", 10000, 10000, 60000, 2000)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeSlidingWindow("win", 10, 10000)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("conc", 2, 10000)), RlErr::kOk);
+
+  LimiterLimits limits;
+  AcquireResult acq;
+  ASSERT_EQ(lim.Acquire({{"rpm", 2}, {"tpm", 4000}, {"win", 3}, {"conc", 1}}, "L1", 10000, 1000, false, limits, &acq),
+            RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+  ASSERT_EQ(lim.Acquire({{"rpm", 1}, {"tpm", 2000}, {"win", 2}, {"conc", 1}}, "L2", 10000, 1000, false, limits, &acq),
+            RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+
+  // Unknown rule reset returns kRuleNotFound
+  EXPECT_EQ(lim.Reset("missing", 1000), RlErr::kRuleNotFound);
+
+  // Single-rule reset clears conc state and conc entries, keeps other rules and leases intact
+  ASSERT_EQ(lim.Reset("conc", 1000), RlErr::kOk);
+  auto infos = lim.Inspect(1000);
+  EXPECT_EQ(infos[0].remaining, 2);       // rpm unchanged
+  EXPECT_EQ(infos[1].remaining, 4000);    // tpm unchanged
+  EXPECT_EQ(infos[2].remaining, 5);       // win unchanged
+  EXPECT_EQ(infos[3].active_slots, 0);    // conc reset
+  EXPECT_EQ(lim.ActiveLeaseCount(), 2u);  // leases kept for non-conc rules
+
+  // Full reset clears all rule states and all leases
+  ASSERT_EQ(lim.Reset("", 1000), RlErr::kOk);
+  infos = lim.Inspect(1000);
+  EXPECT_EQ(infos[0].remaining, 5);
+  EXPECT_EQ(infos[1].remaining, 10000);
+  EXPECT_EQ(infos[2].remaining, 10);
+  EXPECT_EQ(infos[3].active_slots, 0);
+  EXPECT_EQ(lim.ActiveLeaseCount(), 0u);
+}
+
+TEST(RlEngineTest, DeleteRuleCleansLeaseEntries) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tpm", 10000, 10000, 60000, 0)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("conc", 2, 10000)), RlErr::kOk);
+
+  LimiterLimits limits;
+  AcquireResult acq;
+  ASSERT_EQ(lim.Acquire({{"tpm", 3000}, {"conc", 1}}, "L1", 5000, 1000, false, limits, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+
+  EXPECT_EQ(lim.DeleteRule("no_such_rule"), RlErr::kRuleNotFound);
+  ASSERT_EQ(lim.DeleteRule("conc"), RlErr::kOk);
+  EXPECT_EQ(lim.RuleCount(), 1u);
+
+  // Settling L1 after conc deletion still refunds tpm cleanly without crashing
+  SettleResult sres;
+  ASSERT_EQ(lim.Settle("L1", SettleMode::kActual, {{"tpm", 1000}}, 1000, &sres), RlErr::kOk);
+  EXPECT_TRUE(sres.settled);
+  EXPECT_EQ(sres.adjustments[0].delta, -2000);
+  EXPECT_EQ(sres.adjustments[0].remaining, 9000);
+}
+
+TEST(RlEngineTest, LeaseLimitsDuplicateAndExpiredReuse) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("conc", 5, 5000)), RlErr::kOk);
+
+  LimiterLimits limits;
+  limits.max_leases = 2;
+  AcquireResult acq;
+
+  ASSERT_EQ(lim.Acquire({{"conc", 1}}, "L1", 3000, 1000, false, limits, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+
+  // Duplicate active lease_id rejected
+  EXPECT_EQ(lim.Acquire({{"conc", 1}}, "L1", 3000, 2000, false, limits, &acq), RlErr::kDuplicateLease);
+
+  ASSERT_EQ(lim.Acquire({{"conc", 1}}, "L2", 10000, 1000, false, limits, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+
+  // max_leases reached
+  EXPECT_EQ(lim.Acquire({{"conc", 1}}, "L3", 3000, 2000, false, limits, &acq), RlErr::kTooManyLeases);
+
+  // Once L1 expires at t=4000, L1 ID can be reused and L1 is evicted
+  ASSERT_EQ(lim.Acquire({{"conc", 1}}, "L1", 5000, 4000, false, limits, &acq), RlErr::kOk);
+  EXPECT_TRUE(acq.allowed);
+  EXPECT_EQ(acq.expired_leases_evicted, 1u);
+
+  // Valid Renew of L2 at t=9500 evicts expired L1 (expired at 9000)
+  int64_t new_exp = 0;
+  uint64_t evicted = 0;
+  ASSERT_EQ(lim.Renew("L2", 5000, 9500, &new_exp, &evicted), RlErr::kOk);
+  EXPECT_EQ(new_exp, 14500);
+  EXPECT_EQ(evicted, 1u);
+}
+
+TEST(RlEngineTest, SettleAndReleaseAllModesAndClamping) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeGcra("rpm", 60, 60000, 5)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tpm", 1000, 1000, 60000, 300)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeSlidingWindow("win", 10, 10000)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("conc", 2, 5000)), RlErr::kOk);
+
+  LimiterLimits limits;
+  AcquireResult acq;
+  ASSERT_EQ(lim.Acquire({{"rpm", 3}, {"tpm", 500}, {"win", 4}, {"conc", 1}}, "L1", 5000, 1000, false, limits, &acq),
+            RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+
+  // Settle ADJUST across GCRA, TB (clamped at cap=1000), SW, and CONCURRENCY (ignored)
+  SettleResult sres;
+  ASSERT_EQ(lim.Settle("L1", SettleMode::kAdjust, {{"rpm", -2}, {"tpm", -9999}, {"win", -2}, {"conc", -1}}, 1000,
+                       &sres),
+            RlErr::kOk);
+  EXPECT_TRUE(sres.settled);
+  ASSERT_EQ(sres.adjustments.size(), 3u);  // conc is skipped
+  EXPECT_EQ(sres.adjustments[0].remaining, 4);     // rpm refunded 2
+  EXPECT_EQ(sres.adjustments[1].remaining, 1000);  // tpm clamped to cap
+  EXPECT_EQ(sres.adjustments[2].remaining, 8);     // win refunded 2
+
+  // Over-debit TB clamped at -max_debt (-300)
+  ASSERT_EQ(lim.Acquire({{"tpm", 1000}, {"conc", 1}}, "L2", 5000, 1000, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Settle("L2", SettleMode::kAdjust, {{"tpm", 5000}}, 1000, &sres), RlErr::kOk);
+  EXPECT_EQ(lim.Inspect(1000)[1].debt, 300);
+
+  // Release without refund_all frees conc slot but keeps quota consumed
+  ASSERT_EQ(lim.Acquire({{"win", 2}, {"conc", 1}}, "L3", 5000, 1000, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Release("L3", false, 1000, &sres), RlErr::kOk);
+  EXPECT_TRUE(sres.settled);
+  EXPECT_TRUE(sres.adjustments.empty());
+  EXPECT_EQ(lim.Inspect(1000)[2].remaining, 6);
+  EXPECT_EQ(lim.Inspect(1000)[3].active_slots, 0);
+
+  // Release/Settle on expired lease returns settled=false, status="expired" and evicts it
+  ASSERT_EQ(lim.Acquire({{"conc", 1}}, "L4", 1000, 1000, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Settle("L4", SettleMode::kActual, {}, 3000, &sres), RlErr::kOk);
+  EXPECT_FALSE(sres.settled);
+  EXPECT_EQ(sres.status, "expired");
+  EXPECT_EQ(sres.expired_leases_evicted, 1u);
+
+  ASSERT_EQ(lim.Acquire({{"conc", 1}}, "L5", 1000, 3000, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Release("L5", true, 5000, &sres), RlErr::kOk);
+  EXPECT_FALSE(sres.settled);
+  EXPECT_EQ(sres.status, "expired");
+  EXPECT_EQ(sres.expired_leases_evicted, 1u);
+}
+
+TEST(RlEngineTest, SetRuleTokenBucketClamping) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tpm", 10000, 10000, 60000, 5000)), RlErr::kOk);
+  LimiterLimits limits;
+  AcquireResult acq;
+  ASSERT_EQ(lim.Acquire({{"tpm", 1000}}, "", 0, 1000, false, limits, &acq), RlErr::kOk);
+  EXPECT_EQ(acq.rules[0].remaining, 9000);
+
+  // Lower cap below current balance -> clamps to 4000
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tpm", 4000, 4000, 60000, 5000)), RlErr::kOk);
+  EXPECT_EQ(lim.Inspect(1000)[0].remaining, 4000);
+
+  // Drive into debt -4000, then lower max_debt to 1000 -> clamps debt to 1000
+  ASSERT_EQ(lim.Acquire({{"tpm", 4000}}, "L1", 5000, 1000, false, limits, &acq), RlErr::kOk);
+  SettleResult sres;
+  ASSERT_EQ(lim.Settle("L1", SettleMode::kAdjust, {{"tpm", 4000}}, 1000, &sres), RlErr::kOk);
+  EXPECT_EQ(lim.Inspect(1000)[0].debt, 4000);
+
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tpm", 4000, 4000, 60000, 1000)), RlErr::kOk);
+  EXPECT_EQ(lim.Inspect(1000)[0].debt, 1000);
+}
+
+TEST(RlEngineTest, SlidingWindowMultiJumpRetryBranchesAndNegativeTs) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeSlidingWindow("win", 10, 10000)), RlErr::kOk);
+  LimiterLimits limits;
+  AcquireResult acq;
+
+  // Negative timestamp alignment
+  ASSERT_EQ(lim.Acquire({{"win", 4}}, "", 0, -5000, false, limits, &acq), RlErr::kOk);
+  EXPECT_TRUE(acq.allowed);
+  EXPECT_EQ(acq.rules[0].remaining, 6);
+
+  // Jump >= 2 windows -> full reset
+  ASSERT_EQ(lim.Acquire({{"win", 8}}, "", 0, 50000, false, limits, &acq), RlErr::kOk);
+  EXPECT_TRUE(acq.allowed);
+  EXPECT_EQ(acq.rules[0].remaining, 2);
+
+  // Branch 2: curr_cnt=8, cost=5 -> curr_cnt+cost > limit, cost <= limit -> wait into next window
+  ASSERT_EQ(lim.Acquire({{"win", 5}}, "", 0, 52000, false, limits, &acq), RlErr::kOk);
+  EXPECT_FALSE(acq.allowed);
+  EXPECT_GT(acq.retry_after_ms, 8000);  // > remaining 8000ms of current window
+
+  // Branch 3: cost > limit
+  ASSERT_EQ(lim.Acquire({{"win", 15}}, "", 0, 52000, false, limits, &acq), RlErr::kOk);
+  EXPECT_FALSE(acq.allowed);
+  EXPECT_EQ(acq.retry_after_ms, 8000);
+}
+
+TEST(RlEngineTest, CompositeBlockingRuleTieBreakDryRunAndConcurrencyEdges) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeGcra("rpm", 60, 60000, 1)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("conc", 4, 10000)), RlErr::kOk);
+
+  LimiterLimits limits;
+  AcquireResult acq;
+
+  // CONCURRENCY cost == 0 does not require a lease
+  ASSERT_EQ(lim.Acquire({{"conc", 0}}, "", 0, 1000, false, limits, &acq), RlErr::kOk);
+  EXPECT_TRUE(acq.allowed);
+
+  // Multi-slot CONCURRENCY acquire (cost=2 each) with different TTLs
+  ASSERT_EQ(lim.Acquire({{"rpm", 1}, {"conc", 2}}, "L1", 5000, 1000, false, limits, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+  ASSERT_EQ(lim.Acquire({{"conc", 2}}, "L2", 9000, 1000, false, limits, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+  EXPECT_EQ(acq.rules[0].reset_after_ms, 9000);
+
+  // Both rpm (retry=1000ms) and conc (retry=5000ms) fail -> blocking_rule picks conc (largest retry)
+  ASSERT_EQ(lim.Acquire({{"rpm", 1}, {"conc", 1}}, "L3", 5000, 1000, false, limits, &acq), RlErr::kOk);
+  EXPECT_FALSE(acq.allowed);
+  EXPECT_EQ(acq.blocking_rule, "conc");
+  EXPECT_EQ(acq.retry_after_ms, 5000);
+
+  // Dry-run (PEEK) with CONCURRENCY and no lease_id succeeds and discounts expired L1 at t=6500 without mutating
+  ASSERT_EQ(lim.Acquire({{"conc", 2}}, "", 0, 6500, true, limits, &acq), RlErr::kOk);
+  EXPECT_TRUE(acq.allowed);
+  EXPECT_EQ(lim.ActiveLeaseCount(), 2u);  // still unmutated
+}
+
+TEST(RlEngineTest, ThrottleOverwriteNonGcraAndExpiryHeapRebuild) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("default", 2, 10000)), RlErr::kOk);
+  LimiterLimits limits;
+  AcquireResult acq;
+  ASSERT_EQ(lim.Acquire({{"default", 1}}, "L1", 10000, 1000, false, limits, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+
+  // Throttle overwrites non-GCRA "default" and strips lease entries
+  RuleEvalResult tev;
+  ASSERT_EQ(lim.Throttle(10, 1000, 5, 1, 1000, &tev), RlErr::kOk);
+  EXPECT_TRUE(tev.allowed);
+  EXPECT_EQ(lim.Throttle(10, kMaxGcraPeriodMs + 1, 5, 1, 1000, &tev), RlErr::kInvalidArg);
+
+  // Renew churn (80+ times) triggers RebuildExpiryHeap() without premature eviction
+  int64_t new_exp = 0;
+  for (int i = 1; i <= 80; ++i) {
+    ASSERT_EQ(lim.Renew("L1", 10000, 1000 + i * 100, &new_exp), RlErr::kOk);
+  }
+  EXPECT_EQ(new_exp, 19000);
+  // Advance past initial expiry (11000) -> L1 must still be active
+  EXPECT_EQ(lim.EvictExpiredLeases(15000), 0u);
+  EXPECT_EQ(lim.ActiveLeaseCount(), 1u);
+  // Advance to 19000 -> L1 expires
+  EXPECT_EQ(lim.EvictExpiredLeases(19000), 1u);
+  EXPECT_EQ(lim.ActiveLeaseCount(), 0u);
+}

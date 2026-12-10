@@ -28,13 +28,16 @@ TEST_F(RateLimitRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {
   RuleConfig r1{"rpm", RuleType::kGcra, 60, 60000, 10, 0, 0, 0};
   RuleConfig r2{"tpm", RuleType::kTokenBucket, 100000, 60000, 0, 100000, 5000, 0};
   RuleConfig r3{"conc", RuleType::kConcurrency, 4, 0, 0, 0, 0, 30000};
+  RuleConfig r4{"win", RuleType::kSlidingWindow, 50, 10000, 0, 0, 0, 0};
   ASSERT_EQ(lim->SetRule(r1), RlErr::kOk);
   ASSERT_EQ(lim->SetRule(r2), RlErr::kOk);
   ASSERT_EQ(lim->SetRule(r3), RlErr::kOk);
+  ASSERT_EQ(lim->SetRule(r4), RlErr::kOk);
 
   LimiterLimits limits;
   AcquireResult acq;
-  ASSERT_EQ(lim->Acquire({{"rpm", 1}, {"tpm", 4000}, {"conc", 1}}, "req-1", 10000, 5000, false, limits, &acq),
+  ASSERT_EQ(lim->Acquire({{"rpm", 1}, {"tpm", 4000}, {"conc", 1}, {"win", 5}}, "req-1", 10000, 5000, false, limits,
+                         &acq),
             RlErr::kOk);
   ASSERT_TRUE(acq.allowed);
 
@@ -61,6 +64,18 @@ TEST_F(RateLimitRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {
   ASSERT_NE(copied_raw, nullptr);
   DigestRateLimit(d3.Handle(), copied_raw);
   EXPECT_EQ(d1.bytes, d3.bytes);
+
+  // Verify deep-copy isolation: mutating copied limiter does not affect original
+  auto* copied_lim = static_cast<QuotaLimiter*>(copied_raw);
+  SettleResult copy_settle;
+  ASSERT_EQ(copied_lim->Settle("req-1", SettleMode::kActual, {{"tpm", 1000}}, 5000, &copy_settle), RlErr::kOk);
+  EXPECT_EQ(copied_lim->ActiveLeaseCount(), 0u);
+  EXPECT_EQ(lim->ActiveLeaseCount(), 1u);
+  MockDigest d_orig_after, d_copy_after;
+  DigestRateLimit(d_orig_after.Handle(), lim);
+  DigestRateLimit(d_copy_after.Handle(), copied_lim);
+  EXPECT_EQ(d_orig_after.bytes, d1.bytes);
+  EXPECT_NE(d_copy_after.bytes, d1.bytes);
 
   // Unsupported encver
   stream.Rewind();

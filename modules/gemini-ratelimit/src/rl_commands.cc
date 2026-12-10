@@ -297,6 +297,55 @@ void ReplySettleResult(RedisModuleCtx* ctx, const SettleResult& res) {
   }
 }
 
+void AppendCanonicalRuleArgs(RedisModuleCtx* ctx, const RuleConfig& cfg, std::vector<RedisModuleString*>* args,
+                             std::vector<RedisModuleString*>* owned) {
+  auto add_str = [&](std::string_view sv) {
+    RedisModuleString* s = RedisModule_CreateString(ctx, sv.data(), sv.size());
+    args->push_back(s);
+    owned->push_back(s);
+  };
+  auto add_i64 = [&](int64_t v) {
+    RedisModuleString* s = RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(v));
+    args->push_back(s);
+    owned->push_back(s);
+  };
+
+  add_str(cfg.name);
+  add_str(RuleTypeToString(cfg.type));
+  switch (cfg.type) {
+    case RuleType::kGcra:
+      add_str("LIMIT");
+      add_i64(cfg.limit);
+      add_str("PERIOD");
+      add_i64(cfg.period_ms);
+      add_str("BURST");
+      add_i64(cfg.burst);
+      break;
+    case RuleType::kTokenBucket:
+      add_str("CAPACITY");
+      add_i64(cfg.limit);
+      add_str("REFILL");
+      add_i64(cfg.refill_rate);
+      add_str("PERIOD");
+      add_i64(cfg.period_ms);
+      add_str("MAX_DEBT");
+      add_i64(cfg.max_debt);
+      break;
+    case RuleType::kSlidingWindow:
+      add_str("LIMIT");
+      add_i64(cfg.limit);
+      add_str("PERIOD");
+      add_i64(cfg.period_ms);
+      break;
+    case RuleType::kConcurrency:
+      add_str("LIMIT");
+      add_i64(cfg.limit);
+      add_str("DEFAULT_TTL");
+      add_i64(cfg.default_ttl_ms);
+      break;
+  }
+}
+
 // RL.CREATE key [TTL <ms>] RULE <name> <type> ... [RULE ...]
 int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 5) return RedisModule_WrongArity(ctx);
@@ -370,16 +419,20 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   RedisModule_CloseKey(key);
 
+  // Replicate canonical explicit rule specs (incl. resolved DEFAULT_TTL) so replicas never drift on config.
+  std::vector<RedisModuleString*> rep_args;
+  std::vector<RedisModuleString*> owned;
+  rep_args.push_back(argv[1]);
+  for (const auto& cfg : parsed_rules) {
+    RedisModuleString* kw = RedisModule_CreateString(ctx, "RULE", 4);
+    rep_args.push_back(kw);
+    owned.push_back(kw);
+    AppendCanonicalRuleArgs(ctx, cfg, &rep_args, &owned);
+  }
+  RedisModule_Replicate(ctx, "RL.CREATE", "v", rep_args.data(), rep_args.size());
+  for (auto* s : owned) RedisModule_FreeString(ctx, s);
   if (key_ttl_ms > 0) {
-    // Replicate RL.CREATE without relative TTL, followed by deterministic absolute PEXPIREAT.
-    std::vector<RedisModuleString*> rep_args;
-    rep_args.reserve(static_cast<size_t>(argc - 2));
-    rep_args.push_back(argv[1]);
-    for (int i = 4; i < argc; ++i) rep_args.push_back(argv[i]);
-    RedisModule_Replicate(ctx, "RL.CREATE", "v", rep_args.data(), rep_args.size());
     RedisModule_Replicate(ctx, "PEXPIREAT", "sl", argv[1], static_cast<long long>(expire_at_ms));
-  } else {
-    RedisModule_ReplicateVerbatim(ctx);
   }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
@@ -430,7 +483,12 @@ int CmdRuleSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   RedisModule_CloseKey(key);
 
-  RedisModule_ReplicateVerbatim(ctx);
+  std::vector<RedisModuleString*> rep_args;
+  std::vector<RedisModuleString*> owned;
+  rep_args.push_back(argv[1]);
+  AppendCanonicalRuleArgs(ctx, cfg, &rep_args, &owned);
+  RedisModule_Replicate(ctx, "RL.RULE.SET", "v", rep_args.data(), rep_args.size());
+  for (auto* s : owned) RedisModule_FreeString(ctx, s);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
