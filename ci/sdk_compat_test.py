@@ -43,7 +43,7 @@ def find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def start_redis(port: int, modules: list[str], workdir: str) -> subprocess.Popen:
+def start_redis(port: int, modules: list[str], workdir: str, extra_args: tuple[str, ...] = ()) -> subprocess.Popen:
     cmd = [
         "redis-server",
         "--port", str(port),
@@ -54,6 +54,7 @@ def start_redis(port: int, modules: list[str], workdir: str) -> subprocess.Popen
     ]
     for m in modules:
         cmd.extend(["--loadmodule", os.path.abspath(m)])
+    cmd.extend(extra_args)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     deadline = time.time() + 10.0
     while time.time() < deadline:
@@ -518,6 +519,75 @@ def test_ratelimit_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> Non
     assert "GmRLimit-" in info_text or "gmrlimit-" in info_text.lower()
 
 
+def test_crdt_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
+    c = "sdk:crdt:counter"
+    assert r.execute_command("CRDT.COUNTER.INCRBY", c, 10) == 10
+    assert r.execute_command("CRDT.COUNTER.DECRBY", c, 3) == 7
+    assert int(r.execute_command("CRDT.COUNTER.GET", c)) == 7
+    big = "sdk:crdt:big"
+    r.execute_command("CRDT.COUNTER.INCRBY", big, 2**63 - 1)
+    # Values beyond int64 are a RESP3 big number or a RESP2 bulk string.
+    assert int(r.execute_command("CRDT.COUNTER.INCRBY", big, 2**63 - 1)) == 2**64 - 2
+
+    s = "sdk:crdt:set"
+    assert r.execute_command("CRDT.SET.ADD", s, "a", "b", "c") == 3
+    assert r.execute_command("CRDT.SET.REM", s, "b") == 1
+    assert sorted(r.execute_command("CRDT.SET.MEMBERS", s)) == ["a", "c"]
+    assert r.execute_command("CRDT.SET.ISMEMBER", s, "a") == 1
+    assert r.execute_command("CRDT.SET.CARD", s) == 2
+
+    assert r.execute_command("CRDT.LWW.SET", "sdk:crdt:lww", "v1") == "OK"
+    assert r.execute_command("CRDT.LWW.GET", "sdk:crdt:lww") == "v1"
+    assert r.execute_command("CRDT.LWW.GET", "sdk:crdt:missing") is None
+    assert r.execute_command("CRDT.MVREG.SET", "sdk:crdt:mv", "x") == "OK"
+    assert r.execute_command("CRDT.MVREG.GET", "sdk:crdt:mv") == ["x"]
+
+    m = "sdk:crdt:map"
+    assert r.execute_command("CRDT.MAP.SET", m, "f1", "v1", "f2", "v2") == 2
+    assert int(r.execute_command("CRDT.MAP.INCRBY", m, "n", 5)) == 5
+    assert _as_map(r.execute_command("CRDT.MAP.GETALL", m), protocol) == {"f1": "v1", "f2": "v2", "n": "5"}
+    assert r.execute_command("CRDT.MAP.LEN", m) == 3
+
+    # Binary sync payloads through the raw client: a full delta rebuilds a deleted key.
+    ctx = r_raw.execute_command("CRDT.CONTEXT", s)
+    assert isinstance(ctx, bytes) and ctx[:4] == b"GMCD"
+    full = r_raw.execute_command("CRDT.DELTA", s)
+    assert isinstance(full, bytes) and full[:4] == b"GMCD"
+    assert r.delete(s) == 1
+    merged = _as_map(r_raw.execute_command("CRDT.MERGE", s, full), protocol)
+    assert int(merged[b"changed"]) == 1
+    assert sorted(r.execute_command("CRDT.SET.MEMBERS", s)) == ["a", "c"]
+    # A delta computed against a context the key no longer contains is rejected with CRDTSTALE.
+    st = "sdk:crdt:stale"
+    r.execute_command("CRDT.SET.ADD", st, "x")
+    base = r_raw.execute_command("CRDT.CONTEXT", st)
+    r.execute_command("CRDT.SET.ADD", st, "y")
+    inc = r_raw.execute_command("CRDT.DELTA", st, "CONTEXT", base)
+    assert r.delete(st) == 1
+    try:
+        r_raw.execute_command("CRDT.MERGE", st, inc)
+        raise AssertionError("CRDT.MERGE of a stale delta was accepted")
+    except redis.ResponseError as e:
+        assert str(e).startswith("CRDTSTALE"), e
+    assert r.execute_command("EXISTS", st) == 0
+
+    # A copy keeps the object bound to the source key name: reads work, writes get CRDTKEY.
+    assert r.execute_command("COPY", s, "sdk:crdt:copy") == 1
+    assert sorted(r.execute_command("CRDT.SET.MEMBERS", "sdk:crdt:copy")) == ["a", "c"]
+    try:
+        r.execute_command("CRDT.SET.ADD", "sdk:crdt:copy", "z")
+        raise AssertionError("write to a copied CRDT key was accepted")
+    except redis.ResponseError as e:
+        assert str(e).startswith("CRDTKEY"), e
+
+    info = _as_map(r.execute_command("CRDT.INFO", m), protocol)
+    assert info["type"] == "MAP" and int(info["values"]) == 3 and info["binding"] == "ok", info
+
+    info_raw = r_raw.execute_command("INFO", "GeminiCRDT")
+    info_text = info_raw.decode("utf-8", errors="replace") if isinstance(info_raw, (bytes, bytearray)) else str(info_raw)
+    assert "GmCRDT---" in info_text
+
+
 def run_protocol(port: int, protocol: int) -> None:
     print(f"\n--- Running redis-py {redis.__version__} SDK compat (RESP{protocol}) ---")
     r = redis.Redis(
@@ -549,6 +619,8 @@ def run_protocol(port: int, protocol: int) -> None:
         print(f"  PASS: gemini-graph SDK (G.* Bi-Temporal / Subgraph / PPR / RESP3 Map) [RESP{protocol}]")
         test_ratelimit_sdk(r, r_raw, protocol)
         print(f"  PASS: gemini-ratelimit SDK (RL.* Composite / Settle / Throttle / RESP3 Map) [RESP{protocol}]")
+        test_crdt_sdk(r, r_raw, protocol)
+        print(f"  PASS: gemini-crdt SDK (CRDT.* Counter / Set / Register / Map / Delta-Merge) [RESP{protocol}]")
     finally:
         r_raw.close()
         r.close()
@@ -578,8 +650,13 @@ def main() -> int:
         if len(sys.argv) > 7
         else os.path.join(os.path.dirname(search_so) or "./build", "gemini_ratelimit.so")
     )
+    crdt_so = (
+        sys.argv[8]
+        if len(sys.argv) > 8
+        else os.path.join(os.path.dirname(search_so) or "./build", "gemini_crdt.so")
+    )
 
-    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so):
+    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, crdt_so):
         if not os.path.exists(p):
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
@@ -588,7 +665,9 @@ def main() -> int:
     workdir = tempfile.mkdtemp(prefix="gemini_sdk_compat_")
     proc = None
     try:
-        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so], workdir)
+        # gemini-crdt accepts writes only on a server with a site identifier.
+        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, crdt_so], workdir,
+                           ("--GeminiCRDT.site-id", "sdk"))
         run_protocol(port, 2)
         run_protocol(port, 3)
         print("\nAll redis-py SDK compatibility tests PASSED (RESP2 & RESP3)!")

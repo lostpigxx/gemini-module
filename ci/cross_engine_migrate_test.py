@@ -43,7 +43,12 @@ MODULES = (
     "gemini_timeseries.so",
     "gemini_graph.so",
     "gemini_ratelimit.so",
+    "gemini_crdt.so",
 )
+
+# gemini-crdt accepts writes only on a server with a site identifier.
+CRDT_SITE_ARGS = ["--GeminiCRDT.site-id", "ce1"]
+CRDT_KEYS = ("ce:crdt:cnt", "ce:crdt:set", "ce:crdt:lww", "ce:crdt:mv", "ce:crdt:map")
 
 
 def sh(cmd: list[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
@@ -66,7 +71,7 @@ def ensure_linux_modules(repo_root: Path, redis_image: str, rebuild: bool) -> No
     build_cmd = (
         "cmake -B /src/build_linux -S /src -DCMAKE_BUILD_TYPE=Release && "
         "cmake --build /src/build_linux --target "
-        "gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit -j$(nproc)"
+        "gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit gemini_crdt -j$(nproc)"
     )
     sh([
         "docker", "run", "--rm",
@@ -115,6 +120,45 @@ def wait_ready(port: int, timeout_s: float = 15.0):
             last_err = e
             time.sleep(0.1)
     raise RuntimeError(f"Server on port {port} not ready: {last_err}")
+
+
+def populate_crdt_dataset(r) -> None:
+    r.execute_command("CRDT.COUNTER.INCRBY", "ce:crdt:cnt", "9")
+    r.execute_command("CRDT.COUNTER.DECRBY", "ce:crdt:cnt", "2")
+    r.execute_command("CRDT.SET.ADD", "ce:crdt:set", *[f"m{i}" for i in range(50)])
+    r.execute_command("CRDT.SET.REM", "ce:crdt:set", "m3", "m7")
+    r.execute_command("CRDT.LWW.SET", "ce:crdt:lww", "v1")
+    r.execute_command("CRDT.MVREG.SET", "ce:crdt:mv", "x")
+    r.execute_command("CRDT.MAP.SET", "ce:crdt:map", "f1", "v1", "f2", "v2")
+    r.execute_command("CRDT.MAP.INCRBY", "ce:crdt:map", "n", "4")
+    r.execute_command("CRDT.MAP.DEL", "ce:crdt:map", "f2")
+
+
+def crdt_info(r, key: str) -> dict:
+    res = r.execute_command("CRDT.INFO", key)
+    if isinstance(res, dict):
+        items = list(res.items())
+    else:
+        items = list(zip(res[0::2], res[1::2]))
+    return {(k.decode() if isinstance(k, bytes) else k): v for k, v in items}
+
+
+def verify_crdt_dataset(r, label: str) -> None:
+    assert int(r.execute_command("CRDT.COUNTER.GET", "ce:crdt:cnt")) == 7, f"[{label}] CRDT counter mismatch"
+    assert int(r.execute_command("CRDT.SET.CARD", "ce:crdt:set")) == 48, f"[{label}] CRDT set mismatch"
+    lww = r.execute_command("CRDT.LWW.GET", "ce:crdt:lww")
+    assert lww in (b"v1", "v1"), f"[{label}] CRDT LWW mismatch: {lww!r}"
+    for k in CRDT_KEYS:
+        b = crdt_info(r, k)["binding"]
+        assert b in (b"ok", "ok"), f"[{label}] CRDT key binding of {k} lost: {b!r}"
+
+
+def verify_crdt_new_writer(r, label: str) -> None:
+    """The first write after loading the RDB on another engine uses a new writer."""
+    before = int(crdt_info(r, "ce:crdt:set")["writers"])
+    assert int(r.execute_command("CRDT.SET.ADD", "ce:crdt:set", "after-load")) == 1
+    after = int(crdt_info(r, "ce:crdt:set")["writers"])
+    assert after == before + 1, f"[{label}] write after load did not allocate a new writer: {before} -> {after}"
 
 
 def populate_6module_dataset(r) -> dict:
@@ -238,6 +282,9 @@ def populate_6module_dataset(r) -> dict:
         "COST", "rpm", "1", "tpm", "4000", "win", "2", "conc", "1",
     )
 
+    # 8. gemini-crdt (all five types, with removes and a deleted map field)
+    populate_crdt_dataset(r)
+
     # Capture ground truth digests & query outputs
     digest_keys = [
         "ce:bf", "ce:cf", "ce:cms", "ce:topk", "ce:td",
@@ -246,6 +293,7 @@ def populate_6module_dataset(r) -> dict:
         "ce:ts:raw1", "ce:ts:raw2", "ce:ts:avg",
         "ce:graph:1",
         "ce:rl:1",
+        *CRDT_KEYS,
     ]
     digests = {k: r.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode() for k in digest_keys}
     ts_avg_latest = r.execute_command("TS.GET", "ce:ts:avg", "LATEST")
@@ -367,6 +415,9 @@ def verify_6module_dataset(r, expected: dict, label: str) -> None:
     rl_info = r.execute_command("RL.INFO", "ce:rl:1", "NOW", "10000")
     assert rl_info is not None and len(rl_info) > 0, f"[{label}] RL.INFO failed after reload"
 
+    # Verify CRDT values and key binding
+    verify_crdt_dataset(r, label)
+
 
 def worker_populate_and_save(port: int) -> None:
     r = wait_ready(port)
@@ -380,6 +431,7 @@ def worker_verify_rdb(port: int, meta_json: str) -> None:
     info = r.info("server")
     assert "valkey_version" in info or b"valkey_version" in info, f"Expected Valkey server, got {info}"
     verify_6module_dataset(r, json.loads(meta_json), label="RDB-Upgrade-Valkey9")
+    verify_crdt_new_writer(r, label="RDB-Upgrade-Valkey9")
     print("RDB_UPGRADE_OK")
 
 
@@ -433,6 +485,11 @@ def worker_psync(master_port: int, replica_port: int) -> None:
     m.execute_command("RL.SETTLE", "ce:rl:1", "ce_l1", "NOW", "12000", "ACTUAL", "tpm", "1500")
     m.execute_command("RL.ACQUIRE", "ce:rl:1", "LEASE", "ce_l2", "TTL", "60000", "COST", "rpm", "1", "tpm", "2000", "conc", "1")
     m.execute_command("RL.THROTTLE", "ce:rl:fast", "100", "60000", "10", "COST", "2")
+    # CRDT incremental: writes on the master replicate as effect deltas
+    m.execute_command("CRDT.SET.ADD", "ce:crdt:set", "live")
+    m.execute_command("CRDT.SET.REM", "ce:crdt:set", "m1")
+    m.execute_command("CRDT.COUNTER.INCRBY", "ce:crdt:cnt", "5")
+    m.execute_command("CRDT.MAP.SET", "ce:crdt:map", "f3", "v3")
 
     m.execute_command("WAIT", "1", "10000")
 
@@ -443,6 +500,7 @@ def worker_psync(master_port: int, replica_port: int) -> None:
         "ce:ts:raw1", "ce:ts:raw2", "ce:ts:avg",
         "ce:graph:1",
         "ce:rl:1", "ce:rl:fast",
+        *CRDT_KEYS,
     ):
         dm = m.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode()
         dr = rep.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode()
@@ -455,6 +513,8 @@ def worker_psync(master_port: int, replica_port: int) -> None:
     assert int(rep.execute_command("RB.OPCARD", "SYMDIFF", "ce:rb:xored", "ce:rb:imported")) == 0
     assert rep.execute_command("TS.QUERYINDEX", "live=yes") == [b"ce:ts:raw2"]
     assert rep.execute_command("G.NODE.EXISTS", "ce:graph:1", "carol") == 1
+    assert int(rep.execute_command("CRDT.COUNTER.GET", "ce:crdt:cnt")) == 12
+    assert int(rep.execute_command("CRDT.SET.ISMEMBER", "ce:crdt:set", "live")) == 1
     assert rep.execute_command("G.EDGE.GET", "ce:graph:1", str(e_live)) is not None
     print("PSYNC_OK")
 
@@ -467,7 +527,7 @@ def loadmodule_args() -> list[str]:
     args: list[str] = []
     for m in MODULES:
         args.extend(["--loadmodule", f"/mods/{m}"])
-    return args
+    return args + CRDT_SITE_ARGS
 
 
 def main() -> int:
