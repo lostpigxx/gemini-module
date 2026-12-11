@@ -719,6 +719,7 @@ CRDT.LOADCHUNK <key> <idx> <total> <chunk>
 | `DEL`、`UNLINK`、过期、内存淘汰、`FLUSHDB`、`FLUSHALL` | 只影响本站点。被删除的数据在下一轮同步时由其他站点的增量送回；删除后本地再写入的数据使用新的写入者，与送回的数据合并（3.1 节）。跨站点删除内容应使用 `CRDT.CLEAR`。 |
 | `RENAME`、`MOVE`、`SWAPDB`、`COPY`、以另一键名或库号 `RESTORE` | 目标位置的对象只读（3.4 节）。 |
 | 集群 `MIGRATE`、以原键名 `DUMP` / `RESTORE` | 经 RDB 回调完整保留上下文、墓碑、`gc_floor`、`peers` 与 `binding`，行为不变。 |
+| Valkey 9 在线槽迁移（`CLUSTER MIGRATESLOTS`） | 首版不支持。模块不声明支持在线槽迁移，服务端在发送任何数据之前以错误拒绝该命令，槽与键留在源节点（15 节第 14 条）。 |
 | `FLUSHDB` / `SWAPDB`（加载期间） | 清理或交换 `CRDT.LOADCHUNK` 暂存区（7.2 节）。 |
 
 存放 CRDT 键的实例应使用 `maxmemory-policy noeviction`，或只淘汰带过期时间的键的策略（`volatile-*`）且不给 CRDT 键设置过期时间。被淘汰的 CRDT 键与本地 `DEL` 等价，数据会被其他站点送回，内存压力因此无法通过淘汰缓解。
@@ -997,7 +998,7 @@ CRDTKEY（本地或远端）：记录警告并计入跳过计数，在键名绑�
 | 自定义 ACL 分类 | `RedisModule_AddACLCategory` 不在 Redis 7.2.11 中，只存在于仓库的头文件里。Valkey 9.0.5 与 9.1.0 的服务端二进制包含该接口名，以加载时的运行时检测为准。模块检查函数指针后调用，失败时只使用内置分类（8.5 节），与 `gemini-timeseries` 的做法相同。 |
 | 其他可选接口 | 调用前检查函数指针，缺失时退化：无 `ReplyWithMap` 时返回扁平数组，与现有模块的处理方式相同。 |
 | RDB 跨引擎 | 类型名与 `encver` 在两个引擎上相同；`ci/cross_engine_migrate_test.py` 增加 CRDT 键，验证 Redis 7.2.11 生成的 RDB 由 Valkey 9.0.5 / 9.1.0 加载，以及跨引擎实时 `PSYNC` 后摘要一致。 |
-| 集群 | 单键命令与 KeySpecs 保证集群路由；`MIGRATE` 经 RDB 回调保留完整状态，键名与库号不变，绑定一致。Valkey 9 集群测试同时覆盖 `MIGRATE` 与 Valkey 9 提供的槽迁移方式，两者都需保持 `DEBUG DIGEST-VALUE` 不变。 |
+| 集群 | 单键命令与 KeySpecs 保证集群路由；`MIGRATE` 经 RDB 回调保留完整状态，键名与库号不变，绑定一致，迁移前后 `DEBUG DIGEST-VALUE` 不变。Valkey 9 的在线槽迁移（`CLUSTER MIGRATESLOTS`）首版不支持，原因与验证见 15 节第 14 条。 |
 | RESP3 | 映射类回复在 RESP3 下为 Map，RESP2 下为扁平数组；`CRDT.COUNTER.*` 超出 `int64` 的值在 RESP3 下为大数。 |
 
 ---
@@ -1107,6 +1108,7 @@ ci/
 | 脚本 | 覆盖内容 |
 |---|---|
 | `ci/crdt_cluster_test.py` | 3 节点集群：键分布到 3 个分片、`MOVED` 路由、实时 `MIGRATE` 前后摘要一致、迁移后继续写入与跨键增量合并；在一个分片上 `DEL` 键、迁移槽后由同步重建并写入，与其他站点收敛 |
+| `ci/crdt_atomic_slot_migration_test.py` | Valkey 9 在线槽迁移：两节点集群，一个槽内放入五种类型的 CRDT 键（含 AOF 重写时拆为多个 `CRDT.LOADCHUNK` 的大集合），执行 `CLUSTER MIGRATESLOTS`。服务端执行迁移时，断言目标端的值与 `DEBUG DIGEST-VALUE` 等于源端，且目标端下一次写入分配新的写入者；服务端拒绝时，断言错误明确、槽与键留在源节点、源端摘要不变且可继续写入、目标端没有该槽的键。Redis 7 上输出 SKIP |
 | `ci/crdt_soak_test.py` | 2–3 个站点并发读写，以子进程运行 `examples/crdt_syncer` 进行同步，期间执行 `BGREWRITEAOF`、重启与故障切换；结束时断言零崩溃、`state_digest` 一致、墓碑回收；时长由 `CRDT_SOAK_DURATION_SEC` 控制 |
 | `ci/sdk_compat_test.py` 等共享脚本 | 增加 `test_crdt_sdk`（redis-py RESP2 / RESP3，含 `CRDTSTALE`、`CRDTKEY` 错误码的识别）、`GeminiCRDT.*` 配置的 `CONFIG REWRITE`、跨引擎迁移数据集中的 CRDT 键 |
 
@@ -1154,7 +1156,7 @@ ci/
 11. **全量回退的代价**：上下文落后于回收下界的站点收到全量状态，大对象的回退增量与对象本身同量级。
 12. **内存整理**：第一个版本的 `defrag` 回调不迁移内存。
 13. **同步器示例**：示例不保证恰好一次投递，依靠合并幂等；Kafka 与 NATS 只有接口定义。
-14. **未核对：Valkey 9 槽迁移的对象创建路径**：3.1 节要求迁移到目标节点的对象不带有效的写入者。`MIGRATE` 经 `rdb_load` 创建对象，满足这一要求；Valkey 9 提供的槽迁移方式是否同样经由加载路径创建目标对象，尚未对照 Valkey 源码核对，实现前需确认，并由 13.5 节的集群测试覆盖。
+14. **首版不支持 Valkey 9 在线槽迁移**：3.1 节要求迁移到目标节点的对象不带有效的写入者。`MIGRATE` 经 `rdb_load` 创建对象，满足这一要求。按 Valkey 9.0.5 与 9.1.0 的源码（`src/cluster_migrateslots.c`，9.0.5 第 1555–1574 行，9.1.0 第 1556–1575 行），在线槽迁移（`CLUSTER MIGRATESLOTS`）以 AOF 重写的方式生成命令流发送给目标节点，不经过 `rdb_load`；本模块的 AOF 重写输出为 `CRDT.LOADCHUNK`，按 7.2 节只在加载 AOF 期间接受，目标节点因此可能拒绝迁移快照，目标对象的写入者状态也未经验证。首版不声明支持在线槽迁移，也不放宽 `CRDT.LOADCHUNK` 的加载限制。模块未声明支持时，Valkey 在发送任何数据之前拒绝该命令，错误为 `ERR The module GeminiCRDT does not support atomic slot migrations. Please ensure all modules have declared support for atomic slot migration and try again`，槽与键留在源节点；`ci/crdt_atomic_slot_migration_test.py` 在 Valkey 9.0.5 与 9.1.0 上验证了这一行为。集群扩缩容使用基于 `MIGRATE` 的槽迁移。
 15. **未核对：Valkey 9 的 `AddACLCategory`**：11 节关于 Valkey 9.0.5 与 9.1.0 提供该接口的说法只来自服务端二进制的字符串检查，尚未对照 Valkey 源码核对；模块以加载时的运行时检测为准，接口缺失时只使用内置分类。
 
 ---
