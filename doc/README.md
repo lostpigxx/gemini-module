@@ -27,6 +27,7 @@
 | `gemini-timeseries` (`gemini_timeseries.so`) | [README](../modules/gemini-timeseries/README.md) | [DESIGN](../modules/gemini-timeseries/DESIGN.md) |
 | `gemini-graph` (`gemini_graph.so`) | [README](../modules/gemini-graph/README.md) | [DESIGN](../modules/gemini-graph/DESIGN.md) |
 | `gemini-ratelimit` (`gemini_ratelimit.so`) | [README](../modules/gemini-ratelimit/README.md) | [DESIGN](../modules/gemini-ratelimit/DESIGN.md) |
+| `gemini-crdt` (`gemini_crdt.so`) | [README](../modules/gemini-crdt/README.md) | [DESIGN](../modules/gemini-crdt/DESIGN.md) · [设计 RFC](gemini-crdt/crdt-design.md) |
 
 ---
 
