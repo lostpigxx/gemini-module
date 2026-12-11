@@ -96,6 +96,10 @@ ACL SETUSER crdt-syncer on >syncer-password -@all +@crdt-sync +scan +ping +psubs
 
 On Redis 7.2 the custom categories are not available; grant the four synchronization commands individually.
 
+**Trust boundary.** Deltas received through `CRDT.MERGE` are trusted. A client allowed to run `CRDT.MERGE` can send a
+forged delta that makes local writes on the whole process fail (for example with `ERR CRDT clock exhausted`) until
+the server restarts, so grant the synchronization commands only to the syncer user.
+
 ## Persistence, replication and cluster
 
 - **RDB** stores the complete state including contexts, tombstones, collection floor, peer contexts and key binding.
@@ -111,7 +115,8 @@ On Redis 7.2 the custom categories are not available; grant the four synchroniza
 - **Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`).** The module does not declare support for atomic slot
   migration, so Valkey 9.0.5 and 9.1.0 refuse the command with
   `ERR The module GeminiCRDT does not support atomic slot migrations...` before any data is sent; keys stay on the
-  source (see `ci/crdt_atomic_slot_migration_test.py`). In the Valkey sources (`src/cluster_migrateslots.c`) the
+  source (see `ci/crdt_atomic_slot_migration_test.py`). Valkey checks every loaded module, so once this module is
+  loaded no slot of that node can be migrated this way, including slots without CRDT keys. In the Valkey sources (`src/cluster_migrateslots.c`) the
   migration snapshot is produced by the AOF rewrite callbacks, while `CRDT.LOADCHUNK` is accepted only while an AOF
   is being loaded and objects created that way must not continue an existing writer. Supporting it needs a design
   change and is left for a later release. Use classic `MIGRATE`-based resharding.
