@@ -67,6 +67,8 @@ if(GTest_FOUND)
     crdt_context_test
     crdt_object_test
     crdt_codec_test
+    crdt_property_test
+    crdt_fuzz_test
   )
   foreach(t ${CRDT_CORE_TESTS})
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
@@ -84,6 +86,8 @@ if(GTest_FOUND)
     COMMAND crdt_context_test --gtest_color=yes
     COMMAND crdt_object_test --gtest_color=yes
     COMMAND crdt_codec_test --gtest_color=yes
+    COMMAND crdt_property_test --gtest_color=yes
+    COMMAND crdt_fuzz_test --gtest_color=yes
     COMMAND crdt_rdb_test --gtest_color=yes
     DEPENDS ${CRDT_CORE_TESTS} crdt_rdb_test
   )
