@@ -1,0 +1,726 @@
+#include <gtest/gtest.h>
+
+#include <string>
+#include <vector>
+
+#include "crdt_codec.h"
+#include "crdt_object.h"
+#include "crdt_test_util.h"
+
+using namespace gemini_crdt;
+using namespace gemini_crdt::testutil;
+
+namespace {
+
+using Strs = std::vector<std::string>;
+
+uint32_t OnlyWriterOf(const CrdtState& st, std::string_view site) {
+  for (const auto& [w, list] : st.ctx.Writers()) {
+    if (st.tables.WriterSite(w) == site) return w;
+  }
+  return UINT32_MAX;
+}
+
+size_t WritersOfSite(const CrdtState& st, std::string_view site) {
+  size_t n = 0;
+  for (const auto& [w, list] : st.ctx.Writers()) n += st.tables.WriterSite(w) == site ? 1 : 0;
+  return n;
+}
+
+void ExpectInvariants(const Node& n) {
+  if (!n.obj) return;
+  std::string why;
+  EXPECT_TRUE(n.obj->CheckInvariants(&why)) << n.site << ": " << why;
+}
+
+// ---------------------------------------------------------------------------
+// PN-Counter
+// ---------------------------------------------------------------------------
+
+TEST(CrdtObjectTest, CounterIncrDecrAndValue) {
+  Node a("dc1", CrdtType::kCounter);
+  LocalResult r;
+  ASSERT_EQ(a.Incr(5, &r), CrdtErr::kOk);
+  EXPECT_EQ(r.value, 5);
+  EXPECT_TRUE(r.new_writer);
+  ASSERT_EQ(a.Incr(-7, &r), CrdtErr::kOk);
+  EXPECT_EQ(r.value, -2);
+  EXPECT_FALSE(r.new_writer);
+  EXPECT_EQ(a.obj->CounterValue(), -2);
+  const CounterSlot& s = a.obj->Counter()->slots.begin()->second;
+  EXPECT_EQ(s.p, 5u);
+  EXPECT_EQ(s.n, 7u);
+  EXPECT_EQ(s.k, 2u);
+  ExpectInvariants(a);
+}
+
+TEST(CrdtObjectTest, CounterConcurrentIncrementsAdd) {
+  Node a("dc1", CrdtType::kCounter, 1), b("dc2", CrdtType::kCounter, 2);
+  ASSERT_EQ(a.Incr(5), CrdtErr::kOk);
+  ASSERT_EQ(b.Incr(3), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  EXPECT_EQ(a.obj->CounterValue(), 8);
+  EXPECT_EQ(b.obj->CounterValue(), 8);
+  EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+}
+
+TEST(CrdtObjectTest, CounterResetIsObservedRemove) {
+  // Design 3.7: dc1 +5, dc2 +3, sync; dc1 CLEAR while dc2 +2 concurrently; result 2.
+  Node a("dc1", CrdtType::kCounter, 1), b("dc2", CrdtType::kCounter, 2);
+  ASSERT_EQ(a.Incr(5), CrdtErr::kOk);
+  ASSERT_EQ(b.Incr(3), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  LocalResult r;
+  ASSERT_EQ(a.Clear(&r), CrdtErr::kOk);
+  EXPECT_EQ(r.count, 1);
+  EXPECT_EQ(a.obj->CounterValue(), 0);
+  ASSERT_EQ(b.Incr(2), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  EXPECT_EQ(a.obj->CounterValue(), 2);
+  EXPECT_EQ(b.obj->CounterValue(), 2);
+  // Clearing an already reset counter produces no event.
+  Node c("dc3", CrdtType::kCounter, 3);
+  ASSERT_EQ(c.Incr(1), CrdtErr::kOk);
+  ASSERT_EQ(c.Clear(&r), CrdtErr::kOk);
+  EXPECT_TRUE(r.has_event);
+  LocalResult r2;
+  ASSERT_EQ(c.Clear(&r2), CrdtErr::kOk);
+  EXPECT_FALSE(r2.has_event);
+  EXPECT_EQ(r2.count, 0);
+  ExpectInvariants(a);
+  ExpectInvariants(b);
+}
+
+TEST(CrdtObjectTest, CounterFailoverKeepsIncrementsDeliveredElsewhere) {
+  // Design 3.7: primary w1 reaches p=15, dc2 has p=15, replica only p=10; promote; +3 -> 18.
+  Node primary("dc1", CrdtType::kCounter, 1), dc2("dc2", CrdtType::kCounter, 2);
+  ASSERT_EQ(primary.Incr(10), CrdtErr::kOk);
+  std::string replica_state = StateBytes(*primary.obj);  // replica copy at p=10
+  ASSERT_EQ(primary.Incr(5), CrdtErr::kOk);
+  ASSERT_EQ(SyncOnce(primary, dc2), CrdtErr::kOk);
+  EXPECT_EQ(dc2.obj->CounterValue(), 15);
+
+  Node promoted("dc1", CrdtType::kCounter, 3);
+  promoted.obj = std::make_unique<CrdtObject>();
+  ASSERT_EQ(DecodeState(replica_state, promoted.obj.get()), CrdtErr::kOk);
+  promoted.epoch = 7;
+  LocalResult r;
+  ASSERT_EQ(promoted.Incr(3, &r), CrdtErr::kOk);
+  EXPECT_TRUE(r.new_writer);
+  EXPECT_EQ(WritersOfSite(*promoted.obj, "dc1"), 2u);
+  SyncAll({&promoted, &dc2});
+  EXPECT_EQ(promoted.obj->CounterValue(), 18);
+  EXPECT_EQ(dc2.obj->CounterValue(), 18);
+
+  // Variant: dc2 had reset w1's p=15 before the exchange: total 3.
+  Node dc2b("dc2", CrdtType::kCounter, 4);
+  ASSERT_EQ(SyncOnce(primary, dc2b), CrdtErr::kOk);
+  ASSERT_EQ(dc2b.Clear(), CrdtErr::kOk);
+  Node promoted2("dc1", CrdtType::kCounter, 5);
+  promoted2.obj = std::make_unique<CrdtObject>();
+  ASSERT_EQ(DecodeState(replica_state, promoted2.obj.get()), CrdtErr::kOk);
+  promoted2.epoch = 9;
+  ASSERT_EQ(promoted2.Incr(3), CrdtErr::kOk);
+  SyncAll({&promoted2, &dc2b});
+  EXPECT_EQ(promoted2.obj->CounterValue(), 3);
+  EXPECT_EQ(dc2b.obj->CounterValue(), 3);
+}
+
+TEST(CrdtObjectTest, CounterOverflowIsRejectedWithoutChange) {
+  Node a("dc1", CrdtType::kCounter);
+  ASSERT_EQ(a.Incr(INT64_MAX), CrdtErr::kOk);
+  ASSERT_EQ(a.Incr(INT64_MAX), CrdtErr::kOk);
+  ASSERT_EQ(a.Incr(1), CrdtErr::kOk);  // p = 2^64 - 1
+  std::string before = StateBytes(*a.obj);
+  EXPECT_EQ(a.Incr(1), CrdtErr::kCounterOverflow);
+  EXPECT_EQ(StateBytes(*a.obj), before);
+  // Negative side independent.
+  ASSERT_EQ(a.Incr(INT64_MIN), CrdtErr::kOk);
+  Int128 expect = static_cast<Int128>(UINT64_MAX) - (static_cast<Int128>(1) << 63);
+  EXPECT_EQ(a.obj->CounterValue(), expect);
+}
+
+TEST(CrdtObjectTest, CounterBigValuesUse128BitArithmetic) {
+  Node a("dc1", CrdtType::kCounter, 1), b("dc2", CrdtType::kCounter, 2);
+  ASSERT_EQ(a.Incr(INT64_MAX), CrdtErr::kOk);
+  ASSERT_EQ(b.Incr(INT64_MAX), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  Int128 v = a.obj->CounterValue();
+  EXPECT_FALSE(FitsInt64(v));
+  EXPECT_EQ(Int128ToString(v), "18446744073709551614");
+  EXPECT_EQ(Int128ToString(-v), "-18446744073709551614");
+  EXPECT_EQ(Int128ToString(0), "0");
+  EXPECT_EQ(Int128ToString(static_cast<Int128>(INT64_MIN)), "-9223372036854775808");
+  EXPECT_TRUE(FitsInt64(static_cast<Int128>(INT64_MIN)));
+}
+
+// ---------------------------------------------------------------------------
+// OR-Set
+// ---------------------------------------------------------------------------
+
+TEST(CrdtObjectTest, SetAddRemCounts) {
+  Node a("dc1", CrdtType::kSet);
+  LocalResult r;
+  ASSERT_EQ(a.Add({"apple", "pear", "apple"}, &r), CrdtErr::kOk);
+  EXPECT_EQ(r.count, 2);
+  EXPECT_EQ(r.events, 2u);
+  EXPECT_EQ(Members(*a.obj), (Strs{"apple", "pear"}));
+  // Re-adding an existing member: not counted, but a new dot and a tombstone.
+  ASSERT_EQ(a.Add({"apple"}, &r), CrdtErr::kOk);
+  EXPECT_EQ(r.count, 0);
+  EXPECT_TRUE(r.has_event);
+  EXPECT_EQ(a.obj->tombstones.size(), 1u);
+  EXPECT_EQ(a.obj->Set()->members.find(std::string_view("apple"))->second.size(), 1u);
+  ASSERT_EQ(a.Rem({"apple", "kiwi"}, &r), CrdtErr::kOk);
+  EXPECT_EQ(r.count, 1);
+  EXPECT_EQ(Members(*a.obj), (Strs{"pear"}));
+  LocalResult r2;
+  ASSERT_EQ(a.Rem({"kiwi"}, &r2), CrdtErr::kOk);
+  EXPECT_FALSE(r2.has_event);
+  EXPECT_EQ(r2.count, 0);
+  EXPECT_EQ(a.obj->SetCard(), 1u);
+  ExpectInvariants(a);
+}
+
+TEST(CrdtObjectTest, SetConcurrentAddWinsOverRemove) {
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2);
+  ASSERT_EQ(a.Add({"apple"}), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  ASSERT_EQ(a.Rem({"apple"}), CrdtErr::kOk);
+  ASSERT_EQ(b.Add({"apple"}), CrdtErr::kOk);  // existing member: new dot wins over the concurrent remove
+  SyncAll({&a, &b});
+  EXPECT_EQ(Members(*a.obj), (Strs{"apple"}));
+  EXPECT_EQ(Members(*b.obj), (Strs{"apple"}));
+  ExpectInvariants(a);
+  ExpectInvariants(b);
+}
+
+TEST(CrdtObjectTest, SetConcurrentRemovesAndTombstoneCollection) {
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2);
+  ASSERT_EQ(a.Add({"m", "n"}), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  ASSERT_EQ(a.Rem({"m"}), CrdtErr::kOk);
+  ASSERT_EQ(b.Rem({"m"}), CrdtErr::kOk);
+  SyncAll({&a, &b}, 4);
+  EXPECT_EQ(Members(*a.obj), (Strs{"n"}));
+  EXPECT_EQ(Members(*b.obj), (Strs{"n"}));
+  EXPECT_EQ(a.obj->tombstones.size(), 0u);
+  EXPECT_EQ(b.obj->tombstones.size(), 0u);
+  EXPECT_FALSE(a.obj->gc_floor.Empty());
+  EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+}
+
+TEST(CrdtObjectTest, SetLocalDeleteThenRewriteMergesBack) {
+  // Design 3.1 example: dc1 adds apple, syncs; DEL; adds pear with a new writer; sync -> {apple, pear}.
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2);
+  ASSERT_EQ(a.Add({"apple"}), CrdtErr::kOk);
+  ASSERT_EQ(SyncOnce(a, b), CrdtErr::kOk);
+  a.obj.reset();  // DEL
+  LocalResult r;
+  ASSERT_EQ(a.Add({"pear"}, &r), CrdtErr::kOk);
+  EXPECT_TRUE(r.new_writer);
+  EXPECT_EQ(a.obj->ctx.WriterCount(), 1u);
+  SyncAll({&a, &b});
+  EXPECT_EQ(Members(*a.obj), (Strs{"apple", "pear"}));
+  EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+}
+
+// ---------------------------------------------------------------------------
+// Registers
+// ---------------------------------------------------------------------------
+
+TEST(CrdtObjectTest, LwwConcurrentWritesPickLargestAndKeepBoth) {
+  Node a("dc1", CrdtType::kLww, 1), b("dc2", CrdtType::kLww, 2);
+  a.now_ms = 1000;
+  b.now_ms = 2000;
+  ASSERT_EQ(a.Set("x"), CrdtErr::kOk);
+  ASSERT_EQ(b.Set("y"), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  EXPECT_EQ(Lww(*a.obj), "y");
+  EXPECT_EQ(Lww(*b.obj), "y");
+  EXPECT_EQ(a.obj->Reg()->entries.size(), 2u);
+  // Next write supersedes both.
+  ASSERT_EQ(a.Set("z"), CrdtErr::kOk);
+  EXPECT_EQ(a.obj->Reg()->entries.size(), 1u);
+  SyncAll({&a, &b});
+  EXPECT_EQ(Lww(*b.obj), "z");
+}
+
+TEST(CrdtObjectTest, LwwTieBreaksOnSiteName) {
+  Node a("dc1", CrdtType::kLww, 1), b("dc2", CrdtType::kLww, 2);
+  a.now_ms = b.now_ms = 5000;
+  ASSERT_EQ(a.Set("from-dc1"), CrdtErr::kOk);
+  ASSERT_EQ(b.Set("from-dc2"), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  EXPECT_EQ(Lww(*a.obj), "from-dc2");
+}
+
+TEST(CrdtObjectTest, LwwCausalSuccessorWinsDespiteSlowClock) {
+  Node a("dc1", CrdtType::kLww, 1), b("dc2", CrdtType::kLww, 2);
+  a.now_ms = 1'000'000;
+  b.now_ms = 1000;  // b's clock is far behind
+  b.drift_ms = 86'400'000;
+  ASSERT_EQ(a.Set("old"), CrdtErr::kOk);
+  ASSERT_EQ(SyncOnce(a, b), CrdtErr::kOk);
+  ASSERT_EQ(b.Set("new"), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  EXPECT_EQ(Lww(*a.obj), "new");
+  EXPECT_EQ(a.obj->Reg()->entries.size(), 1u);
+}
+
+TEST(CrdtObjectTest, MvRegisterReturnsConcurrentValuesInDotOrder) {
+  Node a("dc1", CrdtType::kMvReg, 1), b("dc2", CrdtType::kMvReg, 2);
+  ASSERT_EQ(a.Set("x"), CrdtErr::kOk);
+  ASSERT_EQ(b.Set("y"), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  EXPECT_EQ(MvVals(*a.obj), (Strs{"x", "y"}));
+  EXPECT_EQ(MvVals(*b.obj), (Strs{"x", "y"}));
+  ASSERT_EQ(b.Set("z"), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  EXPECT_EQ(MvVals(*a.obj), (Strs{"z"}));
+  LocalResult r;
+  ASSERT_EQ(a.Clear(&r), CrdtErr::kOk);
+  EXPECT_EQ(r.count, 1);
+  EXPECT_TRUE(MvVals(*a.obj).empty());
+  EXPECT_EQ(Lww(*a.obj), "(nil)");
+}
+
+// ---------------------------------------------------------------------------
+// OR-Map
+// ---------------------------------------------------------------------------
+
+TEST(CrdtObjectTest, MapSetCountsAndDuplicateFields) {
+  Node a("dc1", CrdtType::kMap);
+  LocalResult r;
+  ASSERT_EQ(a.MapSet({{"name", "a"}, {"age", "1"}, {"name", "b"}}, &r), CrdtErr::kOk);
+  EXPECT_EQ(r.count, 2);
+  EXPECT_EQ(MapAll(*a.obj), (std::vector<std::pair<std::string, std::string>>{{"age", "1"}, {"name", "b"}}));
+  ASSERT_EQ(a.MapSet({{"name", "c"}, {"city", "x"}}, &r), CrdtErr::kOk);
+  EXPECT_EQ(r.count, 1);
+  EXPECT_EQ(a.obj->MapVisibleCount(), 3u);
+  ASSERT_EQ(a.MapDel({"name", "zzz"}, &r), CrdtErr::kOk);
+  EXPECT_EQ(r.count, 1);
+  EXPECT_EQ(a.obj->MapVisibleCount(), 2u);
+  LocalResult r2;
+  ASSERT_EQ(a.MapDel({"zzz"}, &r2), CrdtErr::kOk);
+  EXPECT_FALSE(r2.has_event);
+  ExpectInvariants(a);
+}
+
+TEST(CrdtObjectTest, MapConcurrentDifferentFieldsBothKept) {
+  Node a("dc1", CrdtType::kMap, 1), b("dc2", CrdtType::kMap, 2);
+  ASSERT_EQ(a.MapSet({{"f", "0"}}), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  ASSERT_EQ(a.MapSet({{"name", "alice"}}), CrdtErr::kOk);
+  ASSERT_EQ(b.MapSet({{"city", "paris"}}), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  auto expect = std::vector<std::pair<std::string, std::string>>{{"city", "paris"}, {"f", "0"}, {"name", "alice"}};
+  EXPECT_EQ(MapAll(*a.obj), expect);
+  EXPECT_EQ(MapAll(*b.obj), expect);
+}
+
+TEST(CrdtObjectTest, MapDeleteVersusConcurrentUpdateKeepsUpdate) {
+  Node a("dc1", CrdtType::kMap, 1), b("dc2", CrdtType::kMap, 2);
+  ASSERT_EQ(a.MapSet({{"f", "v1"}}), CrdtErr::kOk);
+  ASSERT_EQ(a.MapIncr("c", 5), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  ASSERT_EQ(a.MapDel({"f", "c"}), CrdtErr::kOk);
+  ASSERT_EQ(b.MapSet({{"f", "v2"}}), CrdtErr::kOk);
+  ASSERT_EQ(b.MapIncr("c", 2), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  auto expect = std::vector<std::pair<std::string, std::string>>{{"c", "2"}, {"f", "v2"}};
+  EXPECT_EQ(MapAll(*a.obj), expect);
+  EXPECT_EQ(MapAll(*b.obj), expect);
+  ExpectInvariants(a);
+}
+
+TEST(CrdtObjectTest, MapRegisterAndCounterOnSameField) {
+  Node a("dc1", CrdtType::kMap, 1), b("dc2", CrdtType::kMap, 2);
+  ASSERT_EQ(a.MapSet({{"f", "text"}}), CrdtErr::kOk);
+  ASSERT_EQ(b.MapIncr("f", 4), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  std::string v;
+  ASSERT_TRUE(a.obj->MapFieldValue("f", &v));
+  EXPECT_EQ(v, "text");
+  EXPECT_EQ(a.MapIncr("f", 1), CrdtErr::kNotCounter);
+  // MAP.SET supersedes the register entries and resets the counter contribution.
+  ASSERT_EQ(a.MapSet({{"f", "v2"}}), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  ASSERT_TRUE(b.obj->MapFieldValue("f", &v));
+  EXPECT_EQ(v, "v2");
+  ASSERT_EQ(b.MapDel({"f"}), CrdtErr::kOk);
+  EXPECT_FALSE(b.obj->MapFieldValue("f", &v));
+  LocalResult r;
+  ASSERT_EQ(b.MapIncr("f", 3, &r), CrdtErr::kOk);  // counter again after the field was removed
+  EXPECT_EQ(r.value, 3);
+  ASSERT_TRUE(b.obj->MapFieldValue("f", &v));
+  EXPECT_EQ(v, "3");
+}
+
+TEST(CrdtObjectTest, MapCounterFieldVisibility) {
+  Node a("dc1", CrdtType::kMap, 1);
+  LocalResult r;
+  ASSERT_EQ(a.MapIncr("hits", 0, &r), CrdtErr::kOk);  // a zero increment still makes the field visible
+  EXPECT_EQ(a.obj->MapVisibleCount(), 1u);
+  ASSERT_EQ(a.MapIncr("hits", -3, &r), CrdtErr::kOk);
+  EXPECT_EQ(r.value, -3);
+  ASSERT_EQ(a.Clear(&r), CrdtErr::kOk);
+  EXPECT_EQ(r.count, 1);
+  EXPECT_EQ(a.obj->MapVisibleCount(), 0u);
+  // Counter metadata stays (D17) but the field is not visible.
+  EXPECT_EQ(a.obj->Map()->fields.size(), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// Writers and claimed intervals
+// ---------------------------------------------------------------------------
+
+TEST(CrdtObjectTest, WriterLifecycleAndClaimedIntervals) {
+  Node a("dc1", CrdtType::kSet, 1);
+  LocalResult r;
+  ASSERT_EQ(a.Add({"a"}, &r), CrdtErr::kOk);
+  EXPECT_TRUE(r.new_writer);
+  uint32_t w1 = OnlyWriterOf(*a.obj, "dc1");
+  const IntervalList* l = a.obj->ctx.Find(w1);
+  ASSERT_EQ(l->size(), 1u);
+  uint64_t t1 = (*l)[0].hi;
+  EXPECT_EQ((*l)[0].lo, t1 - 1);  // new writer claims only its own new event
+
+  ASSERT_EQ(a.Add({"b", "c"}, &r), CrdtErr::kOk);
+  EXPECT_FALSE(r.new_writer);
+  l = a.obj->ctx.Find(w1);
+  ASSERT_EQ(l->size(), 1u);
+  EXPECT_EQ((*l)[0].lo, t1 - 1);
+  EXPECT_GT((*l)[0].hi, t1 + 1);
+
+  // Epoch change (restart / failover): new writer whose claim starts at its first event.
+  a.epoch++;
+  ASSERT_EQ(a.Add({"d"}, &r), CrdtErr::kOk);
+  EXPECT_TRUE(r.new_writer);
+  EXPECT_EQ(WritersOfSite(*a.obj, "dc1"), 2u);
+  for (const auto& [w, list] : a.obj->ctx.Writers()) EXPECT_EQ(list.size(), 1u);
+
+  // A decoded instance (RDB load / RESTORE) has no valid writer.
+  std::string bytes = StateBytes(*a.obj);
+  Node c("dc1", CrdtType::kSet, 9);
+  c.epoch = a.epoch;
+  c.obj = std::make_unique<CrdtObject>();
+  ASSERT_EQ(DecodeState(bytes, c.obj.get()), CrdtErr::kOk);
+  EXPECT_FALSE(c.obj->own.valid);
+  ASSERT_EQ(c.Add({"e"}, &r), CrdtErr::kOk);
+  EXPECT_TRUE(r.new_writer);
+  EXPECT_EQ(WritersOfSite(*c.obj, "dc1"), 3u);
+
+  // CloneInto (COPY) keeps the binding and drops `own`.
+  a.obj->binding = 42;
+  CrdtObject copy;
+  a.obj->CloneInto(&copy);
+  EXPECT_EQ(copy.binding, 42u);
+  EXPECT_FALSE(copy.own.valid);
+  EXPECT_TRUE(a.obj->own.valid);
+  EXPECT_EQ(Hex(copy), Hex(*a.obj));
+}
+
+TEST(CrdtObjectTest, OwnWriterIsNeverEncoded) {
+  Node a("dc1", CrdtType::kSet, 1);
+  ASSERT_EQ(a.Add({"a"}), CrdtErr::kOk);
+  std::string with_own = StateBytes(*a.obj);
+  a.obj->own = OwnWriter();
+  EXPECT_EQ(StateBytes(*a.obj), with_own);
+}
+
+TEST(CrdtObjectTest, ClockExhaustionLeavesStateUnchanged) {
+  Node a("dc1", CrdtType::kSet, 1);
+  ASSERT_EQ(a.Add({"a"}), CrdtErr::kOk);
+  std::string before = StateBytes(*a.obj);
+  a.clock.Reset(kMaxTimestamp);
+  EXPECT_EQ(a.Add({"b"}), CrdtErr::kClockExhausted);
+  EXPECT_EQ(StateBytes(*a.obj), before);
+}
+
+// ---------------------------------------------------------------------------
+// Delta extraction, base check, full fallback
+// ---------------------------------------------------------------------------
+
+TEST(CrdtObjectTest, DeltaForUpToDateRequesterCarriesOnlyOriginAndPeers) {
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2);
+  ASSERT_EQ(a.Add({"x", "y"}), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  ContextMsg cq = ContextOf(*b.obj);
+  Delta d;
+  ASSERT_EQ(a.DeltaFor(&cq, &d), CrdtErr::kOk);
+  EXPECT_FALSE(d.full);
+  EXPECT_TRUE(d.st.ctx.Empty());
+  EXPECT_TRUE(d.st.Set()->members.empty());
+  EXPECT_GE(d.origin, 0);
+  MergeStats st;
+  ASSERT_EQ(b.MergeDelta(d, &st), CrdtErr::kOk);
+  EXPECT_FALSE(st.changed);
+}
+
+TEST(CrdtObjectTest, DeltaContainsOnlyUnknownEvents) {
+  // Design 4.7: dc2 removes pear; delta for dc1's context holds only the remove event and its tombstone.
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2);
+  ASSERT_EQ(a.Add({"apple", "pear"}), CrdtErr::kOk);
+  ASSERT_EQ(SyncOnce(a, b), CrdtErr::kOk);
+  ASSERT_EQ(b.Rem({"pear"}), CrdtErr::kOk);
+  ContextMsg cq = ContextOf(*a.obj);
+  Delta d;
+  ASSERT_EQ(b.DeltaFor(&cq, &d), CrdtErr::kOk);
+  EXPECT_FALSE(d.full);
+  EXPECT_TRUE(d.st.Set()->members.empty());
+  EXPECT_EQ(d.st.tombstones.size(), 1u);
+  EXPECT_EQ(d.st.ctx.IntervalCount(), 1u);
+  EXPECT_FALSE(d.base.Empty());
+  MergeStats st;
+  ASSERT_EQ(a.MergeDelta(d, &st), CrdtErr::kOk);
+  EXPECT_TRUE(st.changed);
+  EXPECT_EQ(Members(*a.obj), (Strs{"apple"}));
+}
+
+TEST(CrdtObjectTest, StaleBaseIsRejectedAndStateUnchanged) {
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2);
+  ASSERT_EQ(a.Add({"apple", "pear"}), CrdtErr::kOk);
+  ASSERT_EQ(SyncOnce(a, b), CrdtErr::kOk);
+  ASSERT_EQ(b.Rem({"pear"}), CrdtErr::kOk);
+  ContextMsg cached = ContextOf(*a.obj);  // the syncer's cached context of dc1
+  a.obj.reset();                          // DEL on dc1
+  ASSERT_EQ(a.Add({"kiwi"}), CrdtErr::kOk);
+  std::string before = StateBytes(*a.obj);
+  Delta d;
+  ASSERT_EQ(b.DeltaFor(&cached, &d), CrdtErr::kOk);
+  EXPECT_EQ(a.MergeDelta(d), CrdtErr::kStale);
+  EXPECT_EQ(StateBytes(*a.obj), before);
+  // Re-extract with the current context: converges to pre-delete content plus the new write.
+  SyncAll({&a, &b});
+  EXPECT_EQ(Members(*a.obj), (Strs{"apple", "kiwi"}));
+  EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+  // A missing key is an empty context: a based delta is stale there too.
+  Node c("dc3", CrdtType::kSet, 3);
+  EXPECT_EQ(c.MergeDelta(d), CrdtErr::kStale);
+  EXPECT_EQ(c.obj, nullptr);
+}
+
+TEST(CrdtObjectTest, FullFallbackWhenRequesterIsBelowCollectionFloor) {
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2), c("dc3", CrdtType::kSet, 3);
+  ASSERT_EQ(a.Add({"apple", "pear"}), CrdtErr::kOk);
+  SyncAll({&a, &b, &c});
+  Node stale_c("dc3", CrdtType::kSet, 4);
+  stale_c.obj = std::make_unique<CrdtObject>();
+  c.obj->CloneInto(stale_c.obj.get());
+  ASSERT_EQ(a.Rem({"apple"}), CrdtErr::kOk);
+  SyncAll({&a, &b, &c}, 4);
+  EXPECT_EQ(a.obj->tombstones.size(), 0u);  // collected: every member reported
+  // The stale replica of dc3 asks for a delta: dc1's floor is not in its context -> FULL.
+  ContextMsg cq = ContextOf(*stale_c.obj);
+  Delta d;
+  ASSERT_EQ(a.DeltaFor(&cq, &d), CrdtErr::kOk);
+  EXPECT_TRUE(d.full);
+  EXPECT_TRUE(d.base.Empty());
+  ASSERT_EQ(stale_c.MergeDelta(d), CrdtErr::kOk);
+  EXPECT_EQ(Members(*stale_c.obj), (Strs{"pear"}));
+  ASSERT_EQ(SyncOnce(stale_c, a), CrdtErr::kOk);
+  EXPECT_EQ(Members(*a.obj), (Strs{"pear"}));
+  ExpectInvariants(a);
+  ExpectInvariants(stale_c);
+}
+
+TEST(CrdtObjectTest, CollectedEntriesAreNotRevivedByOldReplicas) {
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2);
+  ASSERT_EQ(a.Add({"apple", "pear"}), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  std::string old_b = StateBytes(*b.obj);
+  ASSERT_EQ(a.Rem({"apple"}), CrdtErr::kOk);
+  SyncAll({&a, &b}, 4);
+  ASSERT_EQ(a.obj->tombstones.size(), 0u);
+  // An old copy of dc2 (before the remove) merges its full state into dc1.
+  CrdtObject old;
+  ASSERT_EQ(DecodeState(old_b, &old), CrdtErr::kOk);
+  Delta full;
+  ASSERT_EQ(old.ExtractDelta(nullptr, "dc2", &full), CrdtErr::kOk);
+  Delta wire;
+  ASSERT_EQ(Wire(full, &wire), CrdtErr::kOk);
+  ASSERT_EQ(a.MergeDelta(wire), CrdtErr::kOk);
+  EXPECT_EQ(Members(*a.obj), (Strs{"pear"}));
+}
+
+TEST(CrdtObjectTest, TypeMismatchIsRejected) {
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kCounter, 2);
+  ASSERT_EQ(a.Add({"x"}), CrdtErr::kOk);
+  ASSERT_EQ(b.Incr(1), CrdtErr::kOk);
+  std::string before = StateBytes(*b.obj);
+  EXPECT_EQ(SyncOnce(a, b), CrdtErr::kWrongType);
+  EXPECT_EQ(StateBytes(*b.obj), before);
+  Delta d;
+  EXPECT_EQ(b.obj->SetAdd(a.Env(), {"x"}, &d, nullptr), CrdtErr::kWrongType);
+}
+
+// ---------------------------------------------------------------------------
+// Collection: stable point, chain topology, manual floor
+// ---------------------------------------------------------------------------
+
+TEST(CrdtObjectTest, StablePointWaitsForEverySiteAndUsesForwardedPeers) {
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2), c("dc3", CrdtType::kSet, 3);
+  a.auto_gc = b.auto_gc = c.auto_gc = false;
+  ASSERT_EQ(a.Add({"m"}), CrdtErr::kOk);
+  // Chain: a <-> b <-> c.
+  for (int i = 0; i < 3; ++i) {
+    SyncAll({&a, &b});
+    SyncAll({&b, &c});
+  }
+  ASSERT_EQ(c.Add({"n"}), CrdtErr::kOk);
+  ASSERT_EQ(c.Rem({"m"}), CrdtErr::kOk);
+  for (int i = 0; i < 4; ++i) {
+    SyncAll({&b, &c});
+    SyncAll({&a, &b});
+  }
+  ASSERT_EQ(a.obj->tombstones.size(), 1u);
+  // a never talked to c, but learned c's context through b's peers.
+  CausalContext st = a.obj->StablePoint("dc1");
+  EXPECT_TRUE(a.obj->HasTombstoneIn(st));
+  EXPECT_EQ(a.AutoGc(), 1u);
+
+  // With a silent member, nothing is stable.
+  Node d("dc4", CrdtType::kSet, 4);
+  ASSERT_EQ(d.Add({"z"}), CrdtErr::kOk);
+  ASSERT_EQ(SyncOnce(d, b), CrdtErr::kOk);
+  ASSERT_EQ(b.Rem({"z"}), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  EXPECT_FALSE(b.obj->tombstones.empty());
+  EXPECT_EQ(b.AutoGc(), 0u);
+  EXPECT_EQ(a.AutoGc(), 0u);
+}
+
+TEST(CrdtObjectTest, SiteWithoutReportedContextBlocksCollection) {
+  // dc1's writer is in dc2's context, but dc1 never reported its context (no origin: site-id unset
+  // when the delta was produced). Nothing may be collected on dc2.
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2);
+  ASSERT_EQ(a.Add({"x", "y"}), CrdtErr::kOk);
+  Delta raw, d;
+  ASSERT_EQ(a.obj->ExtractDelta(nullptr, "", &raw), CrdtErr::kOk);
+  ASSERT_EQ(Wire(raw, &d), CrdtErr::kOk);
+  EXPECT_EQ(d.origin, -1);
+  ASSERT_EQ(b.MergeDelta(d), CrdtErr::kOk);
+  EXPECT_TRUE(b.obj->peers.empty());
+  ASSERT_EQ(b.Rem({"x"}), CrdtErr::kOk);
+  EXPECT_TRUE(b.obj->StablePoint("dc2").Empty());
+  EXPECT_EQ(b.AutoGc(), 0u);
+  EXPECT_EQ(b.obj->tombstones.size(), 1u);
+  // Once dc1 reports a context that covers the remove, the tombstone is collected.
+  SyncAll({&b, &a}, 1);
+  SyncAll({&a, &b}, 1);
+  EXPECT_EQ(b.obj->tombstones.size(), 0u);
+}
+
+TEST(CrdtObjectTest, ConcurrentResetsOfOneSlotKeepTheLargerResetDot) {
+  Node a("dc1", CrdtType::kCounter, 1), b("dc2", CrdtType::kCounter, 2);
+  ASSERT_EQ(a.Incr(7), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  ASSERT_EQ(a.Clear(), CrdtErr::kOk);
+  ASSERT_EQ(b.Clear(), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  EXPECT_EQ(a.obj->CounterValue(), 0);
+  EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+  const CounterState* c = a.obj->Counter();
+  ASSERT_EQ(c->bases.size(), 1u);
+  const CounterBase& base = c->bases.begin()->second;
+  // Both resets observed the same slot; the canonical larger reset dot wins (dc2 > dc1).
+  EXPECT_EQ(a.obj->tables.WriterSite(base.rdot.writer), "dc2");
+}
+
+TEST(CrdtObjectTest, ManualFloorCollectsAndForcesFullDelta) {
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2);
+  a.auto_gc = b.auto_gc = false;
+  ASSERT_EQ(a.Add({"x", "y"}), CrdtErr::kOk);
+  ASSERT_EQ(SyncOnce(a, b), CrdtErr::kOk);
+  ASSERT_EQ(a.Rem({"x"}), CrdtErr::kOk);
+  ASSERT_EQ(a.obj->tombstones.size(), 1u);
+  CausalContext eff;
+  bool changed = false;
+  EXPECT_EQ(a.obj->ApplyFloor(a.obj->ctx, &eff, &changed), 1u);
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(a.obj->tombstones.size(), 0u);
+  EXPECT_EQ(eff, a.obj->ctx);
+  // Applying the same floor again changes nothing.
+  EXPECT_EQ(a.obj->ApplyFloor(a.obj->ctx, &eff, &changed), 0u);
+  EXPECT_FALSE(changed);
+  // b has not seen the remove: full delta, and the remove still reaches b.
+  ContextMsg cq = ContextOf(*b.obj);
+  Delta d;
+  ASSERT_EQ(a.DeltaFor(&cq, &d), CrdtErr::kOk);
+  EXPECT_TRUE(d.full);
+  ASSERT_EQ(b.MergeDelta(d), CrdtErr::kOk);
+  EXPECT_EQ(Members(*b.obj), (Strs{"y"}));
+  EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+  // The floor is clipped to the known context.
+  CausalContext beyond;
+  beyond.AddRange(0, 0, kMaxTimestamp);
+  a.obj->ApplyFloor(beyond, &eff, &changed);
+  EXPECT_TRUE(a.obj->ctx.Includes(a.obj->gc_floor));
+}
+
+// ---------------------------------------------------------------------------
+// Writer and site limits (D18)
+// ---------------------------------------------------------------------------
+
+TEST(CrdtObjectTest, WriterLimitRejectsWithoutChangeAndStateStaysLoadable) {
+  Node a("dc1", CrdtType::kSet, 1);
+  std::vector<std::string> names(kMaxWriters + 1);
+  for (size_t i = 0; i < names.size(); ++i) names[i] = "m" + std::to_string(i);
+  for (size_t i = 0; i < kMaxWriters; ++i) {
+    a.epoch++;  // every write after a restart or failover needs a new writer
+    ASSERT_EQ(a.Add({names[i]}), CrdtErr::kOk) << i;
+  }
+  ASSERT_EQ(a.obj->tables.WriterCount(), kMaxWriters);
+  std::string before = StateBytes(*a.obj);
+  // Local write needing a new writer.
+  a.epoch++;
+  EXPECT_EQ(a.Add({names[kMaxWriters]}), CrdtErr::kWriterLimit);
+  EXPECT_EQ(StateBytes(*a.obj), before);
+  // Merge that would add a writer.
+  Node b("dc2", CrdtType::kSet, 2);
+  ASSERT_EQ(b.Add({"other"}), CrdtErr::kOk);
+  EXPECT_EQ(SyncOnce(b, a), CrdtErr::kWriterLimit);
+  EXPECT_EQ(StateBytes(*a.obj), before);
+  // The full state is still loadable and extractable.
+  CrdtObject reloaded;
+  ASSERT_EQ(DecodeState(before, &reloaded), CrdtErr::kOk);
+  EXPECT_EQ(reloaded.SetCard(), kMaxWriters);
+  Delta full;
+  ASSERT_EQ(reloaded.ExtractDelta(nullptr, "dc1", &full), CrdtErr::kOk);
+  Delta wire;
+  ASSERT_EQ(Wire(full, &wire), CrdtErr::kOk);
+  // Writes with the current writer still succeed (no new writer needed).
+  a.epoch--;
+  ASSERT_EQ(a.Add({names[kMaxWriters]}), CrdtErr::kOk);
+  // Removes that touch many writers' dots use only the current writer.
+  ASSERT_EQ(a.Rem({names[0], names[1000], names[60000]}), CrdtErr::kOk);
+  EXPECT_EQ(a.obj->SetCard(), kMaxWriters - 2);
+}
+
+TEST(CrdtObjectTest, SiteLimitRejectsMerge) {
+  Node base("s0000", CrdtType::kSet, 1);
+  ASSERT_EQ(base.Add({"x"}), CrdtErr::kOk);
+  for (size_t i = 1; i < kMaxSites; ++i) {
+    char name[16];
+    std::snprintf(name, sizeof(name), "s%04zu", i);
+    Node n(name, CrdtType::kSet, i + 10);
+    ASSERT_EQ(n.Add({"y"}), CrdtErr::kOk);
+    ASSERT_EQ(SyncOnce(n, base), CrdtErr::kOk) << i;
+  }
+  EXPECT_EQ(base.obj->tables.SiteCount(), kMaxSites);
+  std::string before = StateBytes(*base.obj);
+  Node extra("s9999", CrdtType::kSet, 99);
+  ASSERT_EQ(extra.Add({"z"}), CrdtErr::kOk);
+  EXPECT_EQ(SyncOnce(extra, base), CrdtErr::kWriterLimit);
+  EXPECT_EQ(StateBytes(*base.obj), before);
+  CrdtObject reloaded;
+  EXPECT_EQ(DecodeState(before, &reloaded), CrdtErr::kOk);
+  // A local write from a site not yet in the table is rejected as well.
+  Node newsite("s9998", CrdtType::kSet, 100);
+  newsite.obj = std::make_unique<CrdtObject>();
+  base.obj->CloneInto(newsite.obj.get());
+  EXPECT_EQ(newsite.Add({"w"}), CrdtErr::kWriterLimit);
+}
+
+}  // namespace

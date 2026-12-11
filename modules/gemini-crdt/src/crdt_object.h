@@ -1,0 +1,297 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "crdt_context.h"
+#include "crdt_hlc.h"
+#include "crdt_types.h"
+#include "rm_alloc.h"
+
+namespace gemini_crdt {
+
+// ---------------------------------------------------------------------------
+// Site and writer tables
+// ---------------------------------------------------------------------------
+
+// Interned site names and writer identities. Indices are local to the owning object or message;
+// encodings remap them to the canonical order (sites by name, writers by (site name, wid)).
+class WriterTable {
+ public:
+  size_t SiteCount() const { return sites_.size(); }
+  size_t WriterCount() const { return writers_.size(); }
+  std::string_view SiteName(uint32_t site) const { return std::string_view(sites_[site].data(), sites_[site].size()); }
+  const WriterId& Writer(uint32_t w) const { return writers_[w]; }
+  std::string_view WriterSite(uint32_t w) const { return SiteName(writers_[w].site); }
+
+  int64_t FindSite(std::string_view name) const;
+  int64_t FindWriter(std::string_view site, uint64_t wid) const;
+  uint32_t InternSite(std::string_view name);
+  uint32_t InternWriter(std::string_view site, uint64_t wid);
+
+  // Canonical writer order: (site name bytes, wid).
+  int CompareWriters(uint32_t a, uint32_t b) const;
+  // Canonical dot order: (writer canonical order, t).
+  bool CanonDotLess(const Dot& a, const Dot& b) const;
+  // LWW total order: (t, site name bytes, wid).
+  bool LwwLess(const Dot& a, const Dot& b) const;
+
+  void Clear();
+  size_t MemoryUsage() const;
+
+ private:
+  RmVector<RmString> sites_;
+  RmVector<WriterId> writers_;
+  RmMap<RmString, uint32_t, std::less<>> site_index_;
+  RmMap<std::pair<uint32_t, uint64_t>, uint32_t> writer_index_;
+};
+
+// ---------------------------------------------------------------------------
+// Payload structures
+// ---------------------------------------------------------------------------
+
+struct RegEntry {
+  Dot dot;
+  RmString value;
+};
+
+// Accumulated increments of one writer: positive sum, negative sum, event count, latest event.
+struct CounterSlot {
+  uint64_t p = 0;
+  uint64_t n = 0;
+  uint64_t k = 0;
+  uint64_t t = 0;
+
+  bool operator==(const CounterSlot& o) const { return p == o.p && n == o.n && k == o.k && t == o.t; }
+};
+
+// Offset written by an observed reset: the slot as observed (bp, bn, bk at obs_t) and the reset event.
+struct CounterBase {
+  uint64_t bp = 0;
+  uint64_t bn = 0;
+  uint64_t bk = 0;
+  uint64_t obs_t = 0;
+  Dot rdot;
+
+  bool operator==(const CounterBase& o) const {
+    return bp == o.bp && bn == o.bn && bk == o.bk && obs_t == o.obs_t && rdot == o.rdot;
+  }
+};
+
+struct CounterState {
+  RmMap<uint32_t, CounterSlot> slots;  // writer -> slot
+  RmMap<uint32_t, CounterBase> bases;  // writer -> reset offset
+
+  bool Empty() const { return slots.empty() && bases.empty(); }
+  // Sum of contributions (signed 128-bit).
+  Int128 Value() const;
+  // Sum over writers of (k - bk) after per-writer truncation; > 0 means the counter is visible.
+  uint64_t LiveEvents() const;
+  // True when the slot of `writer` has a contribution not yet covered by a reset.
+  bool SlotLive(uint32_t writer, const CounterSlot& s) const;
+};
+
+struct SetState {
+  RmMap<RmString, RmVector<Dot>, std::less<>> members;  // member -> live dots (sorted by local Dot)
+  RmMap<Dot, const RmString*> by_dot;                    // dot -> member key (points into `members`)
+};
+
+struct RegisterState {
+  RmVector<RegEntry> entries;  // sorted by local Dot
+};
+
+struct FieldState {
+  RmVector<RegEntry> regs;  // sorted by local Dot
+  CounterState counter;
+
+  bool Empty() const { return regs.empty() && counter.Empty(); }
+};
+
+struct MapState {
+  RmMap<RmString, FieldState, std::less<>> fields;
+  RmMap<Dot, const RmString*> by_dot;  // register entries only
+};
+
+using Payload = std::variant<std::monostate, CounterState, SetState, RegisterState, MapState>;
+
+using TombstoneMap = RmMap<Dot, RmVector<Dot>>;  // r -> D_r (D_r sorted by local Dot)
+using PeerMap = RmMap<uint32_t, CausalContext>;  // site -> context lower bound
+
+// ---------------------------------------------------------------------------
+// State shared by objects and deltas
+// ---------------------------------------------------------------------------
+
+struct Delta;
+struct ContextMsg;
+
+struct MergeStats {
+  bool changed = false;
+  uint64_t dot_conflicts = 0;
+};
+
+struct CrdtState {
+  CrdtType type = CrdtType::kNone;
+  WriterTable tables;
+  CausalContext ctx;       // object: known dots; delta: range
+  CausalContext gc_floor;  // object: collected events; delta: only for FULL
+  PeerMap peers;
+  TombstoneMap tombstones;
+  Payload payload;
+
+  CrdtState() = default;
+  CrdtState(const CrdtState&) = delete;
+  CrdtState& operator=(const CrdtState&) = delete;
+  CrdtState(CrdtState&&) = default;
+  CrdtState& operator=(CrdtState&&) = default;
+
+  // Resets the payload to an empty structure of `type`.
+  void InitPayload(CrdtType t);
+  // Deep copy with rebuilt dot indexes (the by_dot maps hold pointers into map keys).
+  void CopyFrom(const CrdtState& o);
+
+  CounterState* Counter() { return std::get_if<CounterState>(&payload); }
+  const CounterState* Counter() const { return std::get_if<CounterState>(&payload); }
+  SetState* Set() { return std::get_if<SetState>(&payload); }
+  const SetState* Set() const { return std::get_if<SetState>(&payload); }
+  RegisterState* Reg() { return std::get_if<RegisterState>(&payload); }
+  const RegisterState* Reg() const { return std::get_if<RegisterState>(&payload); }
+  MapState* Map() { return std::get_if<MapState>(&payload); }
+  const MapState* Map() const { return std::get_if<MapState>(&payload); }
+
+  // Payload mutation helpers that keep the dot indexes consistent.
+  bool HasStoreDot(const Dot& d) const;
+  bool RemoveStoreDot(const Dot& d);
+  void AddSetDot(std::string_view member, const Dot& d);
+  void AddRegEntry(const Dot& d, std::string_view value);
+  void AddMapRegEntry(std::string_view field, const Dot& d, std::string_view value);
+  // Collects all dot-store dots (set dots, register dots, map register dots).
+  void CollectStoreDots(std::vector<Dot>* out) const;
+  // Collects dot-store dots of `writer` with lo < t <= hi.
+  void CollectStoreDotsInRange(uint32_t writer, uint64_t lo, uint64_t hi, std::vector<Dot>* out) const;
+  void RebuildIndexes();
+  void EraseEmptyFields();
+
+  // Merges delta `d` (indices in d.st.tables) into this state; see design section 4.3.
+  // Atomic: on any error the state is unchanged.
+  CrdtErr Merge(const Delta& d, MergeStats* stats);
+
+  // Extracts the delta for requester context `cq` (nullptr = empty context); design section 4.2.
+  CrdtErr ExtractDelta(const ContextMsg* cq, std::string_view origin_site, Delta* out) const;
+
+  // Maps a context message into this state's writer index space, dropping unknown writers.
+  CausalContext ToLocal(const ContextMsg& msg) const;
+
+  // Tombstone collection (design section 5).
+  CausalContext StablePoint(std::string_view self_site) const;
+  bool HasTombstoneIn(const CausalContext& c) const;
+  // gc_floor |= (floor & ctx); removes tombstones r in gc_floor. Returns the number removed.
+  size_t ApplyFloor(const CausalContext& floor, CausalContext* effective, bool* changed);
+
+  // Reads.
+  Int128 CounterValue() const;
+  bool LwwValue(std::string_view* out) const;
+  void MvValues(std::vector<std::string_view>* out) const;
+  bool MapFieldVisible(const FieldState& f) const;
+  // Visible value of a field: LWW register value, else the counter value as decimal.
+  bool MapFieldValue(std::string_view field, std::string* out) const;
+  void MapVisible(std::vector<std::pair<std::string_view, std::string>>* out) const;
+  size_t MapVisibleCount() const;
+  size_t SetCard() const;
+
+  // Statistics for CRDT.INFO.
+  size_t ValuesCount() const;
+  size_t EntriesCount() const;
+  size_t MemoryUsage() const;
+  uint64_t MaxTimestamp() const;
+
+  // Validates internal invariants I1/I2 and index consistency (tests and fuzzing).
+  bool CheckInvariants(std::string* why) const;
+};
+
+// A decoded or extracted delta. `st.ctx` is the range; `base` is the requester context the delta
+// was computed against; `origin` is the source site index in `st.tables` (-1 when absent).
+struct Delta {
+  CrdtState st;
+  CausalContext base;
+  int64_t origin = -1;
+  bool full = false;
+};
+
+// A decoded CONTEXT message.
+struct ContextMsg {
+  WriterTable tables;
+  CausalContext ctx;
+};
+
+// ---------------------------------------------------------------------------
+// Objects (one per key)
+// ---------------------------------------------------------------------------
+
+// Environment of a local write, supplied by the command layer.
+struct LocalEnv {
+  std::string_view site;  // configured site-id, non-empty
+  uint64_t epoch = 0;     // current primary epoch
+  uint64_t now_ms = 0;    // wall clock
+  HybridClock* clock = nullptr;
+  std::function<uint64_t()> random_wid;
+};
+
+struct LocalResult {
+  bool has_event = false;   // an event delta was produced and applied
+  bool new_writer = false;  // a writer was created for this object
+  uint32_t events = 0;      // number of events
+  int64_t count = 0;        // command-specific count reply
+  Int128 value = 0;       // counter value reply
+  MergeStats merge;
+};
+
+struct OwnWriter {
+  bool valid = false;
+  uint32_t writer = 0;
+  uint64_t epoch = 0;
+};
+
+class CrdtObject : public CrdtState {
+ public:
+  uint64_t binding = 0;
+  OwnWriter own;  // memory only: never encoded, replicated, digested or copied
+
+  CrdtObject() = default;
+  explicit CrdtObject(CrdtType t) {
+    type = t;
+    InitPayload(t);
+  }
+
+  // Deep copy for copy2: keeps binding, drops `own`.
+  void CloneInto(CrdtObject* out) const;
+
+  // Local writes. Each builds the event delta into `delta` (with its own tables) and applies it
+  // through Merge. When no event is produced, `delta` is left empty and result.has_event is false.
+  CrdtErr CounterIncr(const LocalEnv& env, uint64_t pos, uint64_t neg, Delta* delta, LocalResult* res);
+  CrdtErr SetAdd(const LocalEnv& env, const std::vector<std::string_view>& members, Delta* delta, LocalResult* res);
+  CrdtErr SetRem(const LocalEnv& env, const std::vector<std::string_view>& members, Delta* delta, LocalResult* res);
+  CrdtErr RegSet(const LocalEnv& env, std::string_view value, Delta* delta, LocalResult* res);
+  CrdtErr MapSet(const LocalEnv& env, const std::vector<std::pair<std::string_view, std::string_view>>& fv,
+                 Delta* delta, LocalResult* res);
+  CrdtErr MapDel(const LocalEnv& env, const std::vector<std::string_view>& fields, Delta* delta, LocalResult* res);
+  CrdtErr MapIncr(const LocalEnv& env, std::string_view field, uint64_t pos, uint64_t neg, Delta* delta,
+                  LocalResult* res);
+  CrdtErr Clear(const LocalEnv& env, Delta* delta, LocalResult* res);
+
+  size_t MemoryUsage() const { return CrdtState::MemoryUsage() + sizeof(binding) + sizeof(own); }
+};
+
+// Formats a signed 128-bit integer in decimal.
+std::string Int128ToString(Int128 v);
+// True when v fits in int64.
+inline bool FitsInt64(Int128 v) {
+  return v >= static_cast<Int128>(INT64_MIN) && v <= static_cast<Int128>(INT64_MAX);
+}
+
+}  // namespace gemini_crdt
