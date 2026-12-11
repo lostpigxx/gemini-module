@@ -719,7 +719,7 @@ CRDT.LOADCHUNK <key> <idx> <total> <chunk>
 | `DEL`、`UNLINK`、过期、内存淘汰、`FLUSHDB`、`FLUSHALL` | 只影响本站点。被删除的数据在下一轮同步时由其他站点的增量送回；删除后本地再写入的数据使用新的写入者，与送回的数据合并（3.1 节）。跨站点删除内容应使用 `CRDT.CLEAR`。 |
 | `RENAME`、`MOVE`、`SWAPDB`、`COPY`、以另一键名或库号 `RESTORE` | 目标位置的对象只读（3.4 节）。 |
 | 集群 `MIGRATE`、以原键名 `DUMP` / `RESTORE` | 经 RDB 回调完整保留上下文、墓碑、`gc_floor`、`peers` 与 `binding`，行为不变。 |
-| Valkey 9 在线槽迁移（`CLUSTER MIGRATESLOTS`） | 首版不支持。模块不声明支持在线槽迁移，服务端在发送任何数据之前以错误拒绝该命令，槽与键留在源节点（15 节第 14 条）。 |
+| Valkey 9 在线槽迁移（`CLUSTER MIGRATESLOTS`） | 首版不支持。模块不声明支持在线槽迁移，服务端在发送任何数据之前以错误拒绝该命令，槽与键留在源节点。加载本模块后，该节点的所有槽（包括没有 CRDT 键的槽）都不能做在线槽迁移（15 节第 14 条）。 |
 | `FLUSHDB` / `SWAPDB`（加载期间） | 清理或交换 `CRDT.LOADCHUNK` 暂存区（7.2 节）。 |
 
 存放 CRDT 键的实例应使用 `maxmemory-policy noeviction`，或只淘汰带过期时间的键的策略（`volatile-*`）且不给 CRDT 键设置过期时间。被淘汰的 CRDT 键与本地 `DEL` 等价，数据会被其他站点送回，内存压力因此无法通过淘汰缓解。
@@ -1156,7 +1156,7 @@ ci/
 11. **全量回退的代价**：上下文落后于回收下界的站点收到全量状态，大对象的回退增量与对象本身同量级。
 12. **内存整理**：第一个版本的 `defrag` 回调不迁移内存。
 13. **同步器示例**：示例不保证恰好一次投递，依靠合并幂等；Kafka 与 NATS 只有接口定义。
-14. **首版不支持 Valkey 9 在线槽迁移**：3.1 节要求迁移到目标节点的对象不带有效的写入者。`MIGRATE` 经 `rdb_load` 创建对象，满足这一要求。按 Valkey 9.0.5 与 9.1.0 的源码（`src/cluster_migrateslots.c`，9.0.5 第 1555–1574 行，9.1.0 第 1556–1575 行），在线槽迁移（`CLUSTER MIGRATESLOTS`）以 AOF 重写的方式生成命令流发送给目标节点，不经过 `rdb_load`；本模块的 AOF 重写输出为 `CRDT.LOADCHUNK`，按 7.2 节只在加载 AOF 期间接受，目标节点因此可能拒绝迁移快照，目标对象的写入者状态也未经验证。首版不声明支持在线槽迁移，也不放宽 `CRDT.LOADCHUNK` 的加载限制。模块未声明支持时，Valkey 在发送任何数据之前拒绝该命令，错误为 `ERR The module GeminiCRDT does not support atomic slot migrations. Please ensure all modules have declared support for atomic slot migration and try again`，槽与键留在源节点；`ci/crdt_atomic_slot_migration_test.py` 在 Valkey 9.0.5 与 9.1.0 上验证了这一行为。集群扩缩容使用基于 `MIGRATE` 的槽迁移。
+14. **首版不支持 Valkey 9 在线槽迁移**：3.1 节要求迁移到目标节点的对象不带有效的写入者。`MIGRATE` 经 `rdb_load` 创建对象，满足这一要求。按 Valkey 9.0.5 与 9.1.0 的源码（`src/cluster_migrateslots.c`，9.0.5 第 1555–1574 行，9.1.0 第 1556–1575 行），在线槽迁移（`CLUSTER MIGRATESLOTS`）以 AOF 重写的方式生成命令流发送给目标节点，不经过 `rdb_load`；本模块的 AOF 重写输出为 `CRDT.LOADCHUNK`，按 7.2 节只在加载 AOF 期间接受，目标节点因此可能拒绝迁移快照，目标对象的写入者状态也未经验证。首版不声明支持在线槽迁移，也不放宽 `CRDT.LOADCHUNK` 的加载限制。Valkey 检查的是已加载的全部模块，与槽内是否有 CRDT 键无关，所以加载本模块后，该节点的所有槽（包括没有 CRDT 键的槽）都不能做在线槽迁移。模块未声明支持时，Valkey 在发送任何数据之前拒绝该命令，错误为 `ERR The module GeminiCRDT does not support atomic slot migrations. Please ensure all modules have declared support for atomic slot migration and try again`，槽与键留在源节点；`ci/crdt_atomic_slot_migration_test.py` 在 Valkey 9.0.5 与 9.1.0 上验证了这一行为。集群扩缩容使用基于 `MIGRATE` 的槽迁移。
 15. **未核对：Valkey 9 的 `AddACLCategory`**：11 节关于 Valkey 9.0.5 与 9.1.0 提供该接口的说法只来自服务端二进制的字符串检查，尚未对照 Valkey 源码核对；模块以加载时的运行时检测为准，接口缺失时只使用内置分类。
 
 ---
