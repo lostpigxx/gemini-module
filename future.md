@@ -36,7 +36,7 @@
 ## 2. `gemini-crdt` — 多活无冲突复制数据类型（CRDT）
 
 - **产物与命名**：`gemini_crdt.so` / 模块名 `GeminiCRDT` / 命令前缀 `CRDT.*`
-- **状态**：首版已实现，见 [modules/gemini-crdt/README.md](modules/gemini-crdt/README.md) 与设计文档 [doc/gemini-crdt/crdt-design.md](doc/gemini-crdt/crdt-design.md)；Valkey 9 在线槽迁移（`CLUSTER MIGRATESLOTS`）留待后续版本
+- **状态**：首版已实现，见 [modules/gemini-crdt/README.md](modules/gemini-crdt/README.md) 与设计文档 [doc/gemini-crdt/crdt-design.md](doc/gemini-crdt/crdt-design.md)；尚未实现或尚未验证的事项（含 Valkey 9 在线槽迁移）见 [doc/gemini-crdt/crdt-followups.md](doc/gemini-crdt/crdt-followups.md)
 
 ### 背景与痛点
 - 开源 Redis / Valkey 仅支持单主异步复制，跨地域多活（Active-Active）双写时容易出现计数丢失或集合覆盖。
