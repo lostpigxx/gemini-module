@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""
+Multi-site soak test for gemini-crdt (Redis 7 & Valkey 9).
+
+Three sites run concurrent writers on CRDT keys of all five types while one syncer process per
+site (examples/crdt_syncer, direct and HTTP transports, keyspace events) keeps them in sync.
+During the run the test rewrites AOF files, restarts site dc2 from its AOF, and fails site dc1
+over to its replica. At the end it waits for convergence and asserts:
+  - no server crashed;
+  - every key has the same state_digest on all sites, counters equal the sum of all increments;
+  - all tombstones are collected and dot_conflicts is 0;
+  - the replica of dc1 holds the same digests as its primary.
+
+Usage:
+  SOAK_DURATION_SEC=30 python3 ci/crdt_soak_test.py [./build/gemini_crdt.so]
+
+Environment: REDIS_SERVER_BIN (server binary), GEMINI_TEST_PORT_BASE (sequential server ports).
+"""
+
+import os
+import random
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SYNCER = os.path.join(ROOT, "examples", "crdt_syncer", "crdt_syncer.py")
+sys.path.insert(0, os.path.dirname(SYNCER))
+import crdt_syncer as cs  # noqa: E402
+
+RespClient, RespError = cs.RespClient, cs.RespError
+DURATION = float(os.environ.get("SOAK_DURATION_SEC", "30"))
+NKEYS = 40
+_next_port = [0]
+
+
+def free_port(host_only=False):
+    base = os.environ.get("GEMINI_TEST_PORT_BASE")
+    if base and not host_only:
+        p = int(base) + _next_port[0]
+        _next_port[0] += 1
+        return p
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def find_server_bin():
+    if os.environ.get("REDIS_SERVER_BIN"):
+        return os.environ["REDIS_SERVER_BIN"]
+    for name in ("redis-server", "valkey-server"):
+        p = shutil.which(name)
+        if p:
+            return p
+    raise RuntimeError("Neither redis-server nor valkey-server found in PATH")
+
+
+class Server:
+    def __init__(self, name, bin_path, mod_path, workdir, args):
+        self.name, self.bin, self.mod = name, bin_path, os.path.abspath(mod_path)
+        self.port = free_port()
+        self.dir = os.path.join(workdir, name)
+        os.makedirs(self.dir, exist_ok=True)
+        self.args = args
+        self.proc = None
+        self.log = open(os.path.join(self.dir, "server.log"), "ab")
+        self.exits = []
+        self.generation = 0
+
+    def start(self):
+        cmd = [self.bin, "--port", str(self.port), "--dir", self.dir, "--save", "", "--enable-debug-command", "yes",
+               "--notify-keyspace-events", "Ed", "--loadmodule", self.mod] + self.args
+        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
+        self.generation += 1
+        deadline = time.time() + 30
+        ok = 0
+        while time.time() < deadline:
+            try:
+                # Commands without the loading flag are refused until every AOF part is loaded.
+                c = self.client()
+                c.execute("EXISTS", "__soak_probe__")
+                c.close()
+                ok += 1
+                if ok >= 3:
+                    return
+            except (OSError, RespError, ConnectionError):
+                ok = 0
+            time.sleep(0.1)
+        raise RuntimeError("%s failed to start" % self.name)
+
+    def stop(self):
+        try:
+            c = self.client()
+            c.execute("SHUTDOWN", "NOSAVE")
+        except ConnectionError:
+            pass  # the server closes the connection when it shuts down
+        except (OSError, RespError) as e:
+            print("SHUTDOWN of %s failed (%s); sending SIGTERM" % (self.name, e))
+            self.proc.terminate()
+        try:
+            self.exits.append(self.proc.wait(timeout=20))
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.exits.append(self.proc.wait())
+        self.proc = None
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def client(self):
+        return RespClient("127.0.0.1", self.port, timeout=30)
+
+    def url(self):
+        return "redis://127.0.0.1:%d" % self.port
+
+
+class Site:
+    """Primary plus a gate that pauses the writers during restarts and failovers."""
+
+    def __init__(self, name, primary, replica=None):
+        self.name, self.primary, self.replica = name, primary, replica
+        self.open = threading.Event()
+        self.open.set()
+        self.inflight = 0
+        self.lock = threading.Lock()
+
+    def pause(self):
+        self.open.clear()
+        while True:
+            with self.lock:
+                if self.inflight == 0:
+                    return
+            time.sleep(0.01)
+
+    def resume(self):
+        self.open.set()
+
+
+class Syncers:
+    def __init__(self, workdir):
+        self.workdir = workdir
+        self.procs = {}
+        self.http_port = free_port(host_only=True)
+
+    def start(self, sites):
+        self.stop()
+        urls = {s.name: s.primary.url() for s in sites}
+        for s in sites:
+            cmd = [sys.executable, SYNCER, "--log-level", "WARNING", "run", "--site", s.name,
+                   "--redis", urls[s.name], "--scan-interval", "0.3", "--refresh-interval", "1", "--events"]
+            for o in sites:
+                if o is s:
+                    continue
+                if o.name == "dc3":
+                    cmd += ["--peer", "dc3=http://127.0.0.1:%d" % self.http_port]
+                else:
+                    cmd += ["--peer", "%s=%s" % (o.name, urls[o.name])]
+            if s.name == "dc3":
+                cmd += ["--listen", "127.0.0.1:%d" % self.http_port]
+            log = open(os.path.join(self.workdir, "syncer_%s.log" % s.name), "ab")
+            self.procs[s.name] = (subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT), log)
+        time.sleep(0.5)
+
+    def stop(self):
+        for p, log in self.procs.values():
+            p.terminate()
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+            log.close()
+        self.procs = {}
+
+
+def key_type(i):
+    return ("counter", "set", "lww", "mvreg", "map")[i % 5]
+
+
+def writer(site, seed, stop, expected, exp_lock, stats):
+    rnd = random.Random(seed)
+    c = None
+    c_of = None
+    while not stop.is_set():
+        site.open.wait(0.2)
+        if not site.open.is_set():
+            continue
+        with site.lock:
+            site.inflight += 1
+        try:
+            if c is not None and c_of != (site.primary, site.primary.generation):
+                c.close()
+                c = None
+            if c is None:
+                c_of = (site.primary, site.primary.generation)
+                c = site.primary.client()
+            i = rnd.randrange(NKEYS)
+            k = "soak:%d" % i
+            t = key_type(i)
+            m = "m%d" % rnd.randrange(8)
+            if t == "counter":
+                d = rnd.randint(-5, 10)
+                c.execute("CRDT.COUNTER.INCRBY", k, d)
+                with exp_lock:
+                    expected[k] = expected.get(k, 0) + d
+            elif t == "set":
+                r = rnd.random()
+                if r < 0.6:
+                    c.execute("CRDT.SET.ADD", k, m)
+                elif r < 0.97:
+                    c.execute("CRDT.SET.REM", k, m)
+                else:
+                    c.execute("CRDT.CLEAR", k)
+            elif t == "lww":
+                c.execute("CRDT.LWW.SET", k, "%s-%d" % (site.name, rnd.randrange(1000)))
+            elif t == "mvreg":
+                c.execute("CRDT.MVREG.SET", k, "%s-%d" % (site.name, rnd.randrange(1000)))
+            else:
+                r = rnd.random()
+                if r < 0.4:
+                    c.execute("CRDT.MAP.SET", k, m, str(rnd.randrange(100)))
+                elif r < 0.7:
+                    c.execute("CRDT.MAP.DEL", k, m)
+                else:
+                    try:
+                        c.execute("CRDT.MAP.INCRBY", k, "n" + m, rnd.randint(-3, 3))
+                    except RespError as e:
+                        if "not a counter" not in e.message:
+                            raise
+            stats[site.name] = stats.get(site.name, 0) + 1
+        except (OSError, ConnectionError, RespError) as e:
+            # The gate is open: any error here is a failure.
+            stats.setdefault("errors", []).append("%s: %s" % (site.name, e))
+            c = None
+        finally:
+            with site.lock:
+                site.inflight -= 1
+        time.sleep(rnd.random() * 0.004)
+
+
+def digests(server, keys):
+    c = server.client()
+    out = {}
+    for k in keys:
+        r = c.execute("CRDT.INFO", k)
+        if r is None:
+            out[k] = None
+        else:
+            d = dict(zip(r[0::2], r[1::2]))
+            out[k] = (d["state_digest"], d["tombstones"])
+    c.close()
+    return out
+
+
+def info_field(server, field):
+    text = server.client().execute("INFO", "GeminiCRDT").decode()
+    return int(text.split("GeminiCRDT_%s:" % field)[1].split()[0])
+
+
+def main():
+    mod_path = sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_crdt.so"
+    if not os.path.exists(mod_path):
+        print("ERROR: module not found: %s" % mod_path, file=sys.stderr)
+        sys.exit(1)
+    bin_path = find_server_bin()
+    workdir = tempfile.mkdtemp(prefix="gemini_crdt_soak_")
+    servers = []
+    syncers = Syncers(workdir)
+    stop = threading.Event()
+    ok = False
+    try:
+        p1 = Server("dc1a", bin_path, mod_path, workdir, ["--GeminiCRDT.site-id", "dc1"])
+        r1 = Server("dc1b", bin_path, mod_path, workdir, ["--GeminiCRDT.site-id", "dc1"])
+        p2 = Server("dc2", bin_path, mod_path, workdir,
+                    ["--GeminiCRDT.site-id", "dc2", "--appendonly", "yes", "--appendfsync", "everysec"])
+        p3 = Server("dc3", bin_path, mod_path, workdir,
+                    ["--GeminiCRDT.site-id", "dc3", "--appendonly", "yes", "--aof-use-rdb-preamble", "no"])
+        servers = [p1, r1, p2, p3]
+        for s in servers:
+            s.start()
+        r1.client().execute("REPLICAOF", "127.0.0.1", str(p1.port))
+        sites = [Site("dc1", p1, r1), Site("dc2", p2), Site("dc3", p3)]
+        syncers.start(sites)
+
+        expected, exp_lock, stats = {}, threading.Lock(), {}
+        threads = [threading.Thread(target=writer, args=(s, 1000 * j + i, stop, expected, exp_lock, stats))
+                   for j, s in enumerate(sites) for i in range(2)]
+        for t in threads:
+            t.start()
+
+        rnd = random.Random(7)
+        deadline = time.time() + DURATION
+        events = []
+        failed_over = False
+        while time.time() < deadline:
+            time.sleep(min(2.0 + rnd.random() * 2, max(0.1, deadline - time.time())))
+            if time.time() >= deadline:
+                break
+            action = rnd.choice(["rewrite", "restart", "failover"] if not failed_over else ["rewrite", "restart"])
+            if action == "rewrite":
+                s = rnd.choice([p2, p3])
+                s.client().execute("BGREWRITEAOF")
+                events.append("BGREWRITEAOF %s" % s.name)
+            elif action == "restart":
+                sites[1].pause()
+                p2.stop()
+                p2.start()
+                sites[1].resume()
+                events.append("restart dc2 from AOF")
+            else:
+                site = sites[0]
+                site.pause()
+                old, new = site.primary, site.replica
+                c = old.client()
+                c.execute("WAIT", "1", "5000")
+                new.client().execute("REPLICAOF", "NO", "ONE")
+                c.execute("REPLICAOF", "127.0.0.1", str(new.port))
+                site.primary, site.replica = new, old
+                syncers.start(sites)
+                site.resume()
+                failed_over = True
+                events.append("failover dc1 %s -> %s" % (old.name, new.name))
+        stop.set()
+        for t in threads:
+            t.join()
+        print("chaos events: %s" % "; ".join(events))
+        print("writes per site: %s" % {k: v for k, v in stats.items() if k != "errors"})
+        assert not stats.get("errors"), stats.get("errors")
+
+        keys = ["soak:%d" % i for i in range(NKEYS)]
+        primaries = [s.primary for s in sites]
+        converged = False
+        last = None
+        conv_deadline = time.time() + 120
+        while time.time() < conv_deadline:
+            snap = [digests(p, keys) for p in primaries]
+            if all(snap[0][k] is not None and snap[0][k][1] == 0 and all(s[k] == snap[0][k] for s in snap)
+                   for k in keys):
+                converged = True
+                break
+            last = snap
+            time.sleep(1)
+        if not converged:
+            diff = [k for k in keys if not all(s[k] == last[0][k] for s in last)]
+            raise AssertionError("sites did not converge; differing keys: %s; tombstones: %s" % (
+                diff, {k: [s[k][1] if s[k] else None for s in last] for k in keys if last[0][k] and last[0][k][1]}))
+        for p in primaries:
+            c = p.client()
+            for k, v in expected.items():
+                got = c.execute("CRDT.COUNTER.GET", k)
+                assert got == v, "%s %s: %s != %s" % (p.name, k, got, v)
+            c.close()
+        c = sites[0].primary.client()
+        c.execute("WAIT", "1", "5000")
+        c.close()
+        assert digests(sites[0].primary, keys) == digests(sites[0].replica, keys), "dc1 replica differs"
+        for s in servers:
+            assert s.alive(), "%s is not running" % s.name
+            assert info_field(s, "dot_conflicts") == 0, s.name
+            for code in s.exits:
+                assert code == 0, "%s exited with %s" % (s.name, code)
+            with open(os.path.join(s.dir, "server.log"), "rb") as f:
+                assert b"crashed by signal" not in f.read(), "%s crashed" % s.name
+        for name, (proc, _) in syncers.procs.items():
+            assert proc.poll() is None, "syncer %s exited" % name
+        ok = True
+        print("PASS: gemini-crdt soak (%.0f s, %d keys, %d counter keys exact)" % (DURATION, NKEYS, len(expected)))
+    finally:
+        stop.set()
+        syncers.stop()
+        for s in servers:
+            if s.alive():
+                s.stop()
+            s.log.close()
+        if ok:
+            shutil.rmtree(workdir, ignore_errors=True)
+        else:
+            print("logs kept in %s" % workdir)
+
+
+if __name__ == "__main__":
+    main()
