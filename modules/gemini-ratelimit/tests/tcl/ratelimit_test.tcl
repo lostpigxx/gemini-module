@@ -366,11 +366,22 @@ if {[catch {
     after 100
   }
   assert_aof_chunks $tmpdir RL.LOADCHUNK rl:big 2
+  # Append commands after rewrite so replay goes through RL.CREATE and RL.RULE.SET.
+  redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 32
+  set rules {}
+  for {set i 0} {$i < 17} {incr i} {
+    lappend rules RULE rule$i GCRA LIMIT 10 PERIOD 1000
+  }
+  redis_command $fd RL.CREATE rl:quota {*}$rules
+  redis_command $fd RL.RULE.SET rl:quota extra GCRA LIMIT 10 PERIOD 1000
+  set quota_digest [redis_command $fd DEBUG DIGEST-VALUE rl:quota]
   close $fd
   stop_server $pid $port
 
   set pid [start_server $server_bin $mod_path $port $tmpdir {--appendonly yes --aof-use-rdb-preamble no}]
   set fd [redis_connect 127.0.0.1 $port]
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:quota] $quota_digest "AOF replay preserves above-default rule count"
+  assert_err {redis_command $fd RL.CREATE rl:local {*}$rules} "*max rules*" "Local clients still use the startup limit"
   set digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   assert_eq $digest_after_aof $digest_before "AOF rewrite & replay preserves exact canonical DEBUG DIGEST"
   set big_digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:big]

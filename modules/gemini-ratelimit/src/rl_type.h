@@ -43,7 +43,7 @@ struct RateLimitModuleMetrics {
 RateLimitModuleConfig& GetRateLimitConfig();
 RateLimitModuleMetrics& GetRateLimitMetrics();
 
-LimiterLimits SnapshotLimiterLimits();
+LimiterLimits SnapshotLimiterLimits(RedisModuleCtx* ctx);
 
 void* RdbLoadRateLimit(RedisModuleIO* rdb, int encver);
 void RdbSaveRateLimit(RedisModuleIO* rdb, void* value);

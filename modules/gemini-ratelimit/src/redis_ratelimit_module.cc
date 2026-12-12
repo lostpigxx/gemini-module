@@ -36,7 +36,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
 
   if (RedisModule_RegisterNumericConfig && RedisModule_LoadConfigs) {
     if (RedisModule_RegisterNumericConfig(
-            ctx, "max-rules-per-key", kDefaultMaxRulesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, 256,
+            ctx, "max-rules-per-key", kDefaultMaxRulesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, kMaxRulesPerKey,
             [](const char*, void*) -> long long {
               return static_cast<long long>(GetRateLimitConfig().max_rules_per_key.load(std::memory_order_relaxed));
             },
@@ -49,7 +49,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     }
 
     if (RedisModule_RegisterNumericConfig(
-            ctx, "max-leases-per-key", kDefaultMaxLeasesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, 1000000,
+            ctx, "max-leases-per-key", kDefaultMaxLeasesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, kMaxLeasesPerKey,
             [](const char*, void*) -> long long {
               return static_cast<long long>(GetRateLimitConfig().max_leases_per_key.load(std::memory_order_relaxed));
             },

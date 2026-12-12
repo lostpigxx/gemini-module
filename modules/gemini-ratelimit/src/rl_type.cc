@@ -21,11 +21,14 @@ RateLimitModuleMetrics& GetRateLimitMetrics() {
   return metrics;
 }
 
-LimiterLimits SnapshotLimiterLimits() {
+LimiterLimits SnapshotLimiterLimits(RedisModuleCtx* ctx) {
   const auto& cfg = GetRateLimitConfig();
   LimiterLimits lim;
-  lim.max_rules = cfg.max_rules_per_key.load(std::memory_order_relaxed);
-  lim.max_leases = cfg.max_leases_per_key.load(std::memory_order_relaxed);
+  // Replay writes admitted by the original primary, retaining the module's hard bounds.
+  const int flags = RedisModule_GetContextFlags(ctx);
+  const bool replay = flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING);
+  lim.max_rules = replay ? kMaxRulesPerKey : cfg.max_rules_per_key.load(std::memory_order_relaxed);
+  lim.max_leases = replay ? kMaxLeasesPerKey : cfg.max_leases_per_key.load(std::memory_order_relaxed);
   lim.default_lease_ttl_ms = cfg.default_lease_ttl_ms.load(std::memory_order_relaxed);
   return lim;
 }

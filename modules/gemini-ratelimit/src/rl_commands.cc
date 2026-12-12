@@ -359,7 +359,7 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     pos += 2;
   }
 
-  LimiterLimits limits = SnapshotLimiterLimits();
+  LimiterLimits limits = SnapshotLimiterLimits(ctx);
   std::vector<RuleConfig> parsed_rules;
   while (pos < argc) {
     if (!EqIgnoreCase(ArgView(argv[pos]), "RULE")) {
@@ -441,7 +441,7 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 int CmdRuleSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 5) return RedisModule_WrongArity(ctx);
 
-  LimiterLimits limits = SnapshotLimiterLimits();
+  LimiterLimits limits = SnapshotLimiterLimits(ctx);
   int pos = 2;
   RuleConfig cfg;
   std::string err_msg;
@@ -631,7 +631,7 @@ int CmdAcquire(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   AcquireResult res;
-  RlErr err = lim->Acquire(costs, lease_id, lease_ttl_ms, now_ms, false, SnapshotLimiterLimits(), &res);
+  RlErr err = lim->Acquire(costs, lease_id, lease_ttl_ms, now_ms, false, SnapshotLimiterLimits(ctx), &res);
   int64_t effective_ttl_ms = lease_ttl_ms;
   if (err == RlErr::kOk && res.allowed && !lease_id.empty()) {
     auto lit = lim->Leases().find(std::string(lease_id));
@@ -950,7 +950,7 @@ int CmdThrottle(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RuleEvalResult ev;
-  RlErr err = lim->Throttle(limit, period_ms, burst, cost, now_ms, &ev, SnapshotLimiterLimits().max_rules);
+  RlErr err = lim->Throttle(limit, period_ms, burst, cost, now_ms, &ev, SnapshotLimiterLimits(ctx).max_rules);
   if (err != RlErr::kOk) {
     if (created) {
       lim->~QuotaLimiter();
@@ -1047,7 +1047,7 @@ int CmdPeek(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   AcquireResult res;
-  RlErr err = lim->Acquire(costs, "", 0, now_ms, true, SnapshotLimiterLimits(), &res);
+  RlErr err = lim->Acquire(costs, "", 0, now_ms, true, SnapshotLimiterLimits(ctx), &res);
   RedisModule_CloseKey(key);
   if (err != RlErr::kOk) {
     return RedisModule_ReplyWithError(ctx, RlErrToMessage(err));
