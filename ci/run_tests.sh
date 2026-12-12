@@ -8,8 +8,24 @@ NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
 MAX_PARALLEL_JOBS="${MAX_PARALLEL_JOBS:-$(( NPROC > 6 ? 6 : (NPROC < 2 ? 2 : NPROC) ))}"
 FAIL=0
 START_TS=$(date +%s)
-LOG_DIR=$(mktemp -d /tmp/gemini_ci_logs.XXXXXX)
-trap 'rm -rf "$LOG_DIR"' EXIT
+JOB_TIMEOUT_SEC=${JOB_TIMEOUT_SEC:-720}
+if ! [[ "$JOB_TIMEOUT_SEC" =~ ^[1-9][0-9]*$ ]]; then
+  echo "JOB_TIMEOUT_SEC must be a positive integer" >&2
+  exit 1
+fi
+TIMEOUT_BIN=$(command -v timeout || command -v gtimeout) || {
+  echo "GNU timeout is required (macOS: brew install coreutils)" >&2
+  exit 1
+}
+LOG_DIR=$(mktemp -d /tmp/gemini_ci_logs.XXXXXX) || exit 1
+cleanup_logs() {
+  if [ "$?" -eq 0 ]; then
+    rm -rf "$LOG_DIR"
+  else
+    echo "CI logs retained in $LOG_DIR" >&2
+  fi
+}
+trap cleanup_logs EXIT
 
 green()  { printf '\033[32m%s\033[0m\n' "$*"; }
 red()    { printf '\033[31m%s\033[0m\n' "$*"; }
@@ -67,8 +83,11 @@ launch_job() {
   local t0
   t0=$(date +%s)
   (
-    "$@" >"$log_file" 2>&1
+    "$TIMEOUT_BIN" --kill-after=10s "${JOB_TIMEOUT_SEC}s" "$@" >"$log_file" 2>&1
     rc=$?
+    if [ "$rc" -eq 124 ]; then
+      echo "Timed out after ${JOB_TIMEOUT_SEC}s: $name" >>"$log_file"
+    fi
     t1=$(date +%s)
     elapsed=$((t1 - t0))
     if [ "$rc" -eq 0 ]; then
@@ -89,7 +108,7 @@ wait_all_jobs() {
     if ! wait "${PIDS[$idx]}"; then
       FAIL=1
       red "--- Failure log: ${JOB_NAMES[$idx]} ---"
-      tail -n 80 "${JOB_LOGS[$idx]}" || true
+      cat "${JOB_LOGS[$idx]}" || true
       red "--- End log: ${JOB_NAMES[$idx]} ---"
     fi
   done
@@ -133,8 +152,13 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
       export -f cmake_configure
       launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit (ASan+UBSan)" \
         bash -c "cmake_configure '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target bloom_test json_test search_test bitmap_test timeseries_test graph_test ratelimit_test -j$GTEST_JOBS"
+      # Keep the compiler override local to the separate TSan build tree.
+      tsan_env=(env)
+      if [ -n "${TSAN_CXX:-}" ]; then
+        tsan_env+=("CXX=$TSAN_CXX")
+      fi
       launch_job "GTest: search concurrency (TSan)" \
-        bash -c "cmake_configure '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$GTEST_JOBS && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
+        "${tsan_env[@]}" bash -c "cmake_configure '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$GTEST_JOBS && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
     fi
   fi
 else

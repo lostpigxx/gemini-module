@@ -4,6 +4,14 @@ This directory contains the CI orchestration scripts, compatibility/migration te
 
 All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisBloom 2.6.25** for compatibility and RDB migration checks) and **Valkey 9** (**Valkey 9.0.5** and **Valkey 9.1.1**). For GitHub Actions workflow rules, runners, triggers, and local script mappings, see **[doc/github_actions.md](../doc/github_actions.md)**.
 
+## Test runner limits and diagnostics
+
+`ci/run_tests.sh` uses GNU `timeout` (`gtimeout` from Homebrew coreutils on macOS).
+Each parallel job has a 720-second limit and a 10-second termination grace period.
+Set `JOB_TIMEOUT_SEC` to a positive integer for longer builds or soak runs.
+The runner prints complete failed-job logs and keeps the temporary log directory on failure.
+Copy the logs before removing a test container. UBSan findings fail instrumented builds on both Linux and macOS.
+
 ## Script Reference
 
 | Script / Directory | Category | Description | Standalone Usage |
@@ -33,10 +41,10 @@ All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisB
 
 ---
 
-## Docker CI & Offline Builds
+## Docker CI
 
 Two CI images are provided:
-- [Dockerfile.redis7](../Dockerfile.redis7) (`Redis 7.2.11`, `RedisBloom 2.6.25`): all external dependencies are vendored as tarballs under `deps/`, so it builds completely offline without network access.
+- [Dockerfile.redis7](../Dockerfile.redis7) uses Ubuntu 24.04. Redis 7.2.11 and RedisBloom 2.6.25 come from `deps/`. Building the image also requires access to Ubuntu packages and the redis-py package index.
 - [Dockerfile.valkey9](../Dockerfile.valkey9) (`Valkey 9.0.5` by default; pass `--build-arg BASE_IMAGE=valkey/valkey:9.1` for `9.1.1`): verifies full native Valkey 9 compatibility across all 6 modules.
 
 ```bash
@@ -56,6 +64,15 @@ docker run --rm \
 # One-step wrapper (runs both redis7 and valkey9 by default)
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 ```
+
+### Redis 7 on Linux arm64
+
+Rebuild older Redis 7 images before running TSan. On arm64, the Ubuntu 22.04 GCC 11 and 12
+runtimes can abort before the tests start with a `personality(... ADDR_NO_RANDOMIZE)` error.
+The Ubuntu 24.04 image sets `TSAN_CXX=/usr/bin/g++-13` for the dedicated TSan build
+and uses Docker's default security profile. Module builds, normal tests and ASan/UBSan
+tests stay on GCC 11. Use a fresh TSan build directory when switching compilers because
+CMake caches the compiler path. The Python client runs in `/opt/ci-venv`.
 
 ---
 

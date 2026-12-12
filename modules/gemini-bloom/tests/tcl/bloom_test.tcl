@@ -237,35 +237,7 @@ set test_dir "/tmp/bloom_tcl_test_[pid]"
 file delete -force $test_dir
 file mkdir $test_dir
 
-proc start_redis {module_path port {extra_args {}}} {
-  global test_dir
-  set cmd [list redis-server \
-    --port $port \
-    --daemonize yes \
-    --loglevel warning \
-    --logfile $test_dir/bloom_tcl_test.log \
-    --dbfilename bloom_tcl_test.rdb \
-    --dir $test_dir \
-    --enable-debug-command yes \
-    --repl-diskless-sync-delay 0 \
-    --loadmodule $module_path]
-  foreach arg $extra_args { lappend cmd $arg }
-  catch {exec {*}$cmd}
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      return
-    }
-    after 100
-  }
-  # Print log for debugging
-  catch {
-    set f [open $test_dir/bloom_tcl_test.log r]
-    puts "Redis log:\n[read $f]"
-    close $f
-  }
-  error "redis-server failed to start on port $port"
-}
+source [file join [file dirname [info script]] server_helpers.tcl]
 
 proc wait_port_closed {host port} {
   for {set i 0} {$i < 100} {incr i} {
@@ -286,56 +258,6 @@ proc wait_persistence_idle {field} {
     after 100
   }
   error "Timed out waiting for ${field}:0"
-}
-
-proc wait_redis_ready {host port} {
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {
-      set fd [redis_connect $host $port]
-      set pong [redis_command $fd PING]
-      close $fd
-      set pong
-    } result] && $result eq "PONG"} {
-      return
-    }
-    catch {close $fd}
-    after 100
-  }
-  error "redis-server did not become ready on port $port"
-}
-
-proc module_load_should_fail {name args} {
-  global module_path
-  set cfg_port [find_free_port]
-  set cfg_dir "/tmp/bloom_bad_cfg_$cfg_port"
-  file delete -force $cfg_dir
-  file mkdir $cfg_dir
-
-  set cmd [list redis-server \
-    --port $cfg_port \
-    --daemonize yes \
-    --loglevel warning \
-    --logfile $cfg_dir/redis.log \
-    --dbfilename dump.rdb \
-    --dir $cfg_dir \
-    --loadmodule $module_path]
-  foreach arg $args { lappend cmd $arg }
-
-  catch {exec {*}$cmd} err
-  after 300
-  if {![catch {set fd [redis_connect localhost $cfg_port]}]} {
-    set module_accepted 0
-    if {![catch {redis_command $fd BF.ADD bad_cfg_probe item}]} {
-      set module_accepted 1
-    }
-    catch {redis_command $fd SHUTDOWN NOSAVE}
-    catch {close $fd}
-    if {$module_accepted} {
-      file delete -force $cfg_dir
-      error "$name: module load unexpectedly succeeded"
-    }
-  }
-  file delete -force $cfg_dir
 }
 
 proc stop_redis {fd} {
@@ -371,9 +293,7 @@ puts "Module: $module_path"
 
 set port [find_free_port]
 puts "Starting redis-server on port $port..."
-start_redis $module_path $port
-wait_redis_ready localhost $port
-set redis_fd [redis_connect localhost $port]
+set redis_fd [start_redis $port $::test_dir bloom_tcl_test.rdb]
 puts "Connected.\n"
 
 # ============================================================
@@ -1043,9 +963,7 @@ test_assert "Data survives BGSAVE + restart" {
   catch {close $redis_fd}
   wait_port_closed localhost $port
 
-  start_redis $module_path $port
-  wait_redis_ready localhost $port
-  set redis_fd [redis_connect localhost $port]
+  set redis_fd [start_redis $port $::test_dir bloom_tcl_test.rdb]
 
   set e1 [r BF.EXISTS persist_test alpha]
   set e2 [r BF.EXISTS persist_test beta]
@@ -1072,9 +990,7 @@ test_assert "Data survives AOF rewrite + restart" {
   catch {file delete -force $test_dir/bloom_tcl_test.rdb}
   catch {file delete -force $test_dir/appendonlydir}
 
-  start_redis $module_path $port {--appendonly yes}
-  wait_redis_ready localhost $port
-  set redis_fd [redis_connect localhost $port]
+  set redis_fd [start_redis $port $::test_dir bloom_tcl_test.rdb --appendonly yes]
 
   r DEL aof_test
   r BF.RESERVE aof_test 0.01 100
@@ -1090,9 +1006,7 @@ test_assert "Data survives AOF rewrite + restart" {
   catch {close $redis_fd}
   wait_port_closed localhost $port
 
-  start_redis $module_path $port {--appendonly yes}
-  wait_redis_ready localhost $port
-  set redis_fd [redis_connect localhost $port]
+  set redis_fd [start_redis $port $::test_dir bloom_tcl_test.rdb --appendonly yes]
 
   set card [r BF.CARD aof_test]
   if {$card != 50} { error "Card=$card after AOF restart, expected 50" }
@@ -1228,22 +1142,10 @@ test_assert "Default config creates filter with expected defaults" {
 test_assert "Module load args override default ERROR_RATE INITIAL_SIZE and EXPANSION" {
   global module_path
   set cfg_port [find_free_port]
-  set cfg_dir "/tmp/bloom_cfg_$cfg_port"
-  file delete -force $cfg_dir
+  set cfg_dir [file join $::test_dir cfg]
   file mkdir $cfg_dir
-
-  catch {
-    exec redis-server \
-      --port $cfg_port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $cfg_dir/redis.log \
-      --dbfilename dump.rdb \
-      --dir $cfg_dir \
-      --loadmodule $module_path ERROR_RATE 0.02 INITIAL_SIZE 123 EXPANSION 3
-  } err
-  wait_redis_ready localhost $cfg_port
-  set cfg_fd [redis_connect localhost $cfg_port]
+  set cfg_fd [start_redis $cfg_port $cfg_dir dump.rdb \
+    ERROR_RATE 0.02 INITIAL_SIZE 123 EXPANSION 3]
 
   set old_fd $::redis_fd
   set cfg_err ""
@@ -1270,6 +1172,14 @@ test_assert "Module load args override default ERROR_RATE INITIAL_SIZE and EXPAN
 
   if {$cap != 123} { error "configured capacity should be 123, got $cap" }
   if {$exp != 3} { error "configured expansion should be 3, got $exp" }
+}
+
+test_error "Startup rejects an occupied port without shutting down its owner" {
+  start_redis $port $test_dir collision.rdb
+} "Port $port belongs to PID *"
+
+test_assert "Original server still responds after a port collision" {
+  if {[r PING] ne "PONG"} { error "Original server is unavailable" }
 }
 
 test_assert "Module load rejects ERROR_RATE missing value" {
@@ -2056,76 +1966,47 @@ test_assert "Bloom data replicates to a replica" {
 
   # Start a replica
   set rep_port [find_free_port]
-  set rep_dir "/tmp/bloom_replica_$rep_port"
-  file delete -force $rep_dir
+  set rep_dir [file join $::test_dir rep]
   file mkdir $rep_dir
-
-  catch {
-    exec redis-server \
-      --port $rep_port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $rep_dir/redis.log \
-      --dbfilename replica.rdb \
-      --dir $rep_dir \
-      --loadmodule $module_path \
-      --replicaof 127.0.0.1 $port
-  }
-  wait_redis_ready localhost $rep_port
-  set rep_fd [redis_connect localhost $rep_port]
-
-  # Wait for the master to recognize the replica as fully connected
-  # (PSYNC completed) before writing — otherwise writes issued while the
-  # replica is still mid-handshake are never buffered for it at all, and
-  # WAIT below would silently return 0 without failing the test.
-  set replica_linked 0
-  for {set i 0} {$i < 50} {incr i} {
-    set info [r INFO replication]
-    if {[string match "*connected_slaves:1*" $info] ||
-        [string match "*slave0:*state=online*" $info]} {
-      set replica_linked 1
-      break
+  set rep_fd [start_redis $rep_port $rep_dir replica.rdb \
+    --replicaof 127.0.0.1 $port]
+  set failed [catch {
+    wait_replica_link $rep_fd
+    r DEL repl_test repl_cf repl_cms repl_topk repl_td
+    r BF.RESERVE repl_test 0.01 200
+    for {set i 0} {$i < 50} {incr i} {
+      r BF.ADD repl_test "repl_item_$i"
     }
-    after 100
-  }
-  if {!$replica_linked} { error "Master never saw replica as connected" }
+    r CF.RESERVE repl_cf 100
+    r CF.ADD repl_cf "cf_elem"
+    r CMS.INITBYDIM repl_cms 100 5
+    r CMS.INCRBY repl_cms "cms_elem" 7
+    r TOPK.RESERVE repl_topk 3
+    r TOPK.ADD repl_topk "hot1" "hot1" "hot2"
+    r TDIGEST.CREATE repl_td
+    r TDIGEST.ADD repl_td 10 20 30 40 50
 
-  # Create data on master across all 5 probabilistic types
-  r DEL repl_test repl_cf repl_cms repl_topk repl_td
-  r BF.RESERVE repl_test 0.01 200
-  for {set i 0} {$i < 50} {incr i} {
-    r BF.ADD repl_test "repl_item_$i"
-  }
-  r CF.RESERVE repl_cf 100
-  r CF.ADD repl_cf "cf_elem"
-  r CMS.INITBYDIM repl_cms 100 5
-  r CMS.INCRBY repl_cms "cms_elem" 7
-  r TOPK.RESERVE repl_topk 3
-  r TOPK.ADD repl_topk "hot1" "hot1" "hot2"
-  r TDIGEST.CREATE repl_td
-  r TDIGEST.ADD repl_td 10 20 30 40 50
+    # Wait for replication to catch up
+    if {[r WAIT 1 5000] < 1} { error "Replica did not acknowledge writes" }
 
-  # Wait for replication to catch up
-  r WAIT 1 5000
-
-  # Verify on replica
-  set rep_card [redis_command $rep_fd BF.CARD repl_test]
-  set all_found 1
-  for {set i 0} {$i < 50} {incr i} {
-    set e [redis_command $rep_fd BF.EXISTS repl_test "repl_item_$i"]
-    if {$e != 1} { set all_found 0; break }
-  }
-  set rep_cf [redis_command $rep_fd CF.EXISTS repl_cf "cf_elem"]
-  set rep_cms [lindex [redis_command $rep_fd CMS.QUERY repl_cms "cms_elem"] 0]
-  set rep_topk [lindex [redis_command $rep_fd TOPK.QUERY repl_topk "hot1"] 0]
-  set rep_td_min [redis_command $rep_fd TDIGEST.MIN repl_td]
-  set rep_td_max [redis_command $rep_fd TDIGEST.MAX repl_td]
-
-  # Cleanup
+    # Verify on replica
+    set rep_card [redis_command $rep_fd BF.CARD repl_test]
+    set all_found 1
+    for {set i 0} {$i < 50} {incr i} {
+      set e [redis_command $rep_fd BF.EXISTS repl_test "repl_item_$i"]
+      if {$e != 1} { set all_found 0; break }
+    }
+    set rep_cf [redis_command $rep_fd CF.EXISTS repl_cf "cf_elem"]
+    set rep_cms [lindex [redis_command $rep_fd CMS.QUERY repl_cms "cms_elem"] 0]
+    set rep_topk [lindex [redis_command $rep_fd TOPK.QUERY repl_topk "hot1"] 0]
+    set rep_td_min [redis_command $rep_fd TDIGEST.MIN repl_td]
+    set rep_td_max [redis_command $rep_fd TDIGEST.MAX repl_td]
+  } err opts]
   catch {redis_command $rep_fd SHUTDOWN NOSAVE}
   catch {close $rep_fd}
   after 200
   file delete -force $rep_dir
+  if {$failed} { return -options $opts $err }
 
   if {$rep_card != 50} { error "Replica CARD=$rep_card, expected 50" }
   if {!$all_found} { error "Some items missing on replica" }
@@ -2155,4 +2036,4 @@ if {$test_failed > 0} {
 
 stop_redis $redis_fd
 
-exit $test_failed
+exit [expr {$test_failed != 0}]

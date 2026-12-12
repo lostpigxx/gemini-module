@@ -1,17 +1,21 @@
-FROM docker.m.daocloud.io/library/ubuntu:22.04
+# On arm64, Jammy's GCC 11/12 TSan fails before main under Docker's default seccomp profile.
+FROM docker.m.daocloud.io/library/ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
+ENV PATH="/opt/ci-venv/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y \
     build-essential \
     cmake \
-    g++ \
+    g++-11 \
+    g++-13 \
     libgtest-dev \
     libssl-dev \
     openssl \
     python3 \
-    python3-pip \
+    python3-venv \
     tcl \
+    && python3 -m venv /opt/ci-venv \
     && pip3 install --no-cache-dir redis \
     && rm -rf /var/lib/apt/lists/*
 
@@ -31,6 +35,9 @@ RUN cd /opt/deps && tar xzf redisbloom-2.6.25.tar.gz \
     && cd redisbloom-2.6.25 && make -j$(nproc) \
     && cp bin/*/redisbloom.so /opt/redisbloom.so \
     && cd / && rm -rf /opt/deps/redisbloom-2.6.25
+
+# Preserve the GCC 11 module and ASan/UBSan baseline. Only TSan needs GCC 13.
+ENV CXX=/usr/bin/g++-11 TSAN_CXX=/usr/bin/g++-13
 
 WORKDIR /src
 COPY . .

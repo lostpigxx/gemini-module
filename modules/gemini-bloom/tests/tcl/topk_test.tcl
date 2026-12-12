@@ -523,4 +523,4 @@ if {$test_failed > 0} {
 stop_redis $redis_fd
 file delete -force /tmp/topk_tcl_test.rdb
 
-exit $test_failed
+exit [expr {$test_failed != 0}]

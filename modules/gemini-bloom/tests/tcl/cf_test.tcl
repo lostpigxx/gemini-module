@@ -243,85 +243,7 @@ set test_dir "/tmp/cf_tcl_test_[pid]"
 file delete -force $test_dir
 file mkdir $test_dir
 
-proc start_redis {module_path port} {
-  global test_dir
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $test_dir/cf_tcl_test.log \
-      --dbfilename cf_tcl_test.rdb \
-      --dir $test_dir \
-      --enable-debug-command yes \
-      --repl-diskless-sync-delay 0 \
-      --loadmodule $module_path
-  }
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      return
-    }
-    after 100
-  }
-  # Print log for debugging
-  catch {
-    set f [open $test_dir/cf_tcl_test.log r]
-    puts "Redis log:\n[read $f]"
-    close $f
-  }
-  error "redis-server failed to start on port $port"
-}
-
-proc wait_redis_ready {host port} {
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {
-      set fd [redis_connect $host $port]
-      set pong [redis_command $fd PING]
-      close $fd
-      set pong
-    } result] && $result eq "PONG"} {
-      return
-    }
-    catch {close $fd}
-    after 100
-  }
-  error "redis-server did not become ready on port $port"
-}
-
-proc module_load_should_fail {name args} {
-  global module_path
-  set cfg_port [find_free_port]
-  set cfg_dir "/tmp/cf_bad_cfg_$cfg_port"
-  file delete -force $cfg_dir
-  file mkdir $cfg_dir
-
-  set cmd [list redis-server \
-    --port $cfg_port \
-    --daemonize yes \
-    --loglevel warning \
-    --logfile $cfg_dir/redis.log \
-    --dbfilename dump.rdb \
-    --dir $cfg_dir \
-    --loadmodule $module_path]
-  foreach arg $args { lappend cmd $arg }
-
-  catch {exec {*}$cmd} err
-  after 300
-  if {![catch {set fd [redis_connect localhost $cfg_port]}]} {
-    set module_accepted 0
-    if {![catch {redis_command $fd CF.ADD bad_cfg_probe item}]} {
-      set module_accepted 1
-    }
-    catch {redis_command $fd SHUTDOWN NOSAVE}
-    catch {close $fd}
-    if {$module_accepted} {
-      file delete -force $cfg_dir
-      error "$name: module load unexpectedly succeeded"
-    }
-  }
-  file delete -force $cfg_dir
-}
+source [file join [file dirname [info script]] server_helpers.tcl]
 
 proc stop_redis {fd} {
   global test_dir
@@ -356,9 +278,7 @@ puts "Module: $module_path"
 
 set port [find_free_port]
 puts "Starting redis-server on port $port..."
-start_redis $module_path $port
-wait_redis_ready localhost $port
-set redis_fd [redis_connect localhost $port]
+set redis_fd [start_redis $port $::test_dir cf_tcl_test.rdb]
 puts "Connected.\n"
 
 # ============================================================
@@ -1037,22 +957,10 @@ test_assert "Default config creates filter with expected defaults" {
 test_assert "Module load args override CF_BUCKET_SIZE, CF_INITIAL_SIZE, CF_EXPANSION, CF_MAX_ITERATIONS" {
   global module_path
   set cfg_port [find_free_port]
-  set cfg_dir "/tmp/cf_cfg_$cfg_port"
-  file delete -force $cfg_dir
+  set cfg_dir [file join $::test_dir cfg]
   file mkdir $cfg_dir
-
-  catch {
-    exec redis-server \
-      --port $cfg_port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $cfg_dir/redis.log \
-      --dbfilename dump.rdb \
-      --dir $cfg_dir \
-      --loadmodule $module_path CF_BUCKET_SIZE 4 CF_INITIAL_SIZE 256 CF_EXPANSION 3 CF_MAX_ITERATIONS 30
-  } err
-  wait_redis_ready localhost $cfg_port
-  set cfg_fd [redis_connect localhost $cfg_port]
+  set cfg_fd [start_redis $cfg_port $cfg_dir dump.rdb \
+    CF_BUCKET_SIZE 4 CF_INITIAL_SIZE 256 CF_EXPANSION 3 CF_MAX_ITERATIONS 30]
 
   set old_fd $::redis_fd
   set cfg_err ""
@@ -1137,54 +1045,31 @@ test_assert "Cuckoo data replicates to a replica" {
   global port module_path
 
   set rep_port [find_free_port]
-  set rep_dir "/tmp/cf_replica_$rep_port"
-  file delete -force $rep_dir
+  set rep_dir [file join $::test_dir rep]
   file mkdir $rep_dir
-
-  catch {
-    exec redis-server \
-      --port $rep_port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $rep_dir/redis.log \
-      --dbfilename replica.rdb \
-      --dir $rep_dir \
-      --loadmodule $module_path \
-      --replicaof 127.0.0.1 $port
-  }
-  wait_redis_ready localhost $rep_port
-  set rep_fd [redis_connect localhost $rep_port]
-
-  set replica_linked 0
-  for {set i 0} {$i < 50} {incr i} {
-    set info [r INFO replication]
-    if {[string match "*connected_slaves:1*" $info] ||
-        [string match "*slave0:*state=online*" $info]} {
-      set replica_linked 1
-      break
+  set rep_fd [start_redis $rep_port $rep_dir replica.rdb \
+    --replicaof 127.0.0.1 $port]
+  set failed [catch {
+    wait_replica_link $rep_fd
+    r DEL cf_repl_test
+    r CF.RESERVE cf_repl_test 200
+    for {set i 0} {$i < 50} {incr i} {
+      r CF.ADD cf_repl_test "cfrepl_item_$i"
     }
-    after 100
-  }
-  if {!$replica_linked} { error "Master never saw replica as connected" }
 
-  r DEL cf_repl_test
-  r CF.RESERVE cf_repl_test 200
-  for {set i 0} {$i < 50} {incr i} {
-    r CF.ADD cf_repl_test "cfrepl_item_$i"
-  }
+    if {[r WAIT 1 5000] < 1} { error "Replica did not acknowledge writes" }
 
-  r WAIT 1 5000
-
-  set all_found 1
-  for {set i 0} {$i < 50} {incr i} {
-    set e [redis_command $rep_fd CF.EXISTS cf_repl_test "cfrepl_item_$i"]
-    if {$e != 1} { set all_found 0; break }
-  }
-
+    set all_found 1
+    for {set i 0} {$i < 50} {incr i} {
+      set e [redis_command $rep_fd CF.EXISTS cf_repl_test "cfrepl_item_$i"]
+      if {$e != 1} { set all_found 0; break }
+    }
+  } err opts]
   catch {redis_command $rep_fd SHUTDOWN NOSAVE}
   catch {close $rep_fd}
   after 200
   file delete -force $rep_dir
+  if {$failed} { return -options $opts $err }
 
   if {!$all_found} { error "Some items missing on replica" }
 }
@@ -1207,4 +1092,4 @@ if {$test_failed > 0} {
 
 stop_redis $redis_fd
 
-exit $test_failed
+exit [expr {$test_failed != 0}]
