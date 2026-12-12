@@ -17,6 +17,10 @@ RedisModuleType* SearchModuleType = nullptr;
 
 namespace {
 
+// The main thread retires legacy anchor keys after the server finishes
+// inserting RDB keys. Index lifetime belongs to the AUX table, not these keys.
+std::vector<std::pair<int, std::string>> legacy_anchors;
+
 constexpr uint64_t kMaxRdbPrefixes = 1024;
 constexpr uint64_t kMaxRdbFields = 4096;
 constexpr uint64_t kMaxRdbStopwords = 100000;
@@ -217,6 +221,9 @@ void RdbSaveSearch(RedisModuleIO* rdb, void* value) {
 }
 
 void* RdbLoadSearch(RedisModuleIO* rdb, int encver) {
+  // RESTORE and MIGRATE also invoke this callback for individual keys.
+  // Only a server-wide load may import legacy index metadata.
+  if (!(RedisModule_GetContextFlags(nullptr) & REDISMODULE_CTX_FLAGS_LOADING)) return nullptr;
   if (encver < 1 || encver > kSearchEncVer) return nullptr;
 
   std::string index_name;
@@ -469,7 +476,12 @@ void* RdbLoadSearch(RedisModuleIO* rdb, int encver) {
     return nullptr;
   }
 
-  if (auto entry = GetIndexEntryShared(index_name)) {
+  {
+    // Legacy RDB records name the index directly, never through an alias.
+    std::shared_lock<std::shared_mutex> table_lk(GetIndicesMutex());
+    auto it = GetIndices().find(index_name);
+    if (it == GetIndices().end()) return nullptr;
+    const auto& entry = it->second;
     std::unique_lock<std::shared_mutex> idx_lk(entry->Mutex());
     for (auto& [did, pl] : doc_payloads) {
       entry->doc_store.SetPayload(did, std::move(pl));
@@ -479,6 +491,13 @@ void* RdbLoadSearch(RedisModuleIO* rdb, int encver) {
     }
   }
 
+  if (RedisModule_GetKeyNameFromIO) {
+    if (const auto* key = RedisModule_GetKeyNameFromIO(rdb)) {
+      size_t len = 0;
+      const char* name = RedisModule_StringPtrLen(key, &len);
+      legacy_anchors.emplace_back(RedisModule_GetDbIdFromIO(rdb), std::string(name, len));
+    }
+  }
   return new std::string(std::move(index_name));
 }
 
@@ -568,9 +587,30 @@ void AofRewriteSearch(RedisModuleIO* aof, RedisModuleString* key, void* value) {
 }
 
 void FreeSearch(void* value) {
-  auto* name_ptr = static_cast<std::string*>(value);
-  EraseIndexEntry(*name_ptr);
-  delete name_ptr;
+  // May run on a lazy-free thread after the index name has been reused.
+  delete static_cast<std::string*>(value);
+}
+
+void FinishLegacySearchLoad(RedisModuleCtx* ctx) {
+  if (legacy_anchors.empty()) return;
+  if (ctx) {
+    const int original_db = RedisModule_GetSelectedDb(ctx);
+    for (const auto& [db, name] : legacy_anchors) {
+      if (RedisModule_SelectDb(ctx, db) != REDISMODULE_OK) continue;
+      auto* key_name = RedisModule_CreateString(ctx, name.data(), name.size());
+      auto* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, key_name, REDISMODULE_WRITE));
+      if (key) {
+        if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_MODULE &&
+            RedisModule_ModuleTypeGetType(key) == SearchModuleType) {
+          RedisModule_DeleteKey(key);
+        }
+        RedisModule_CloseKey(key);
+      }
+      RedisModule_FreeString(ctx, key_name);
+    }
+    RedisModule_SelectDb(ctx, original_db);
+  }
+  legacy_anchors.clear();
 }
 
 static size_t SearchMemUsageSampled(const void* value, size_t sample_size) {
@@ -766,7 +806,7 @@ void* CopySearch2(RedisModuleKeyOptCtx* ctx, const void* value) {
     syn_dump = src_entry->synonyms.Dump();
   }
 
-  CreateIndexFromRdb(dst_name, std::move(spec_copy), docs);
+  if (!CreateIndexFromRdb(dst_name, std::move(spec_copy), docs)) return nullptr;
   if (auto dst_entry = GetIndexEntryShared(dst_name)) {
     std::unique_lock<std::shared_mutex> dst_lk(dst_entry->Mutex());
     for (const auto& [gid, terms] : syn_dump) {
@@ -1043,11 +1083,12 @@ int AuxLoadSearch(RedisModuleIO* rdb, int encver, int when) {
       return REDISMODULE_ERR;
     }
     loaded_aux_indices.reserve(static_cast<size_t>(aux_idx_count));
+    std::unordered_set<std::string> names;
     for (uint64_t i = 0; i < aux_idx_count; i++) {
       std::string spec_blob;
       if (!SafeLoadString(rdb, spec_blob)) return REDISMODULE_ERR;
       gemini_search::SchemaIndexSnapshot snap;
-      if (!gemini_search::DecodeSchemaIndexSnapshot(spec_blob, snap)) {
+      if (!gemini_search::DecodeSchemaIndexSnapshot(spec_blob, snap) || !names.insert(snap.spec.name).second) {
         return REDISMODULE_ERR;
       }
 

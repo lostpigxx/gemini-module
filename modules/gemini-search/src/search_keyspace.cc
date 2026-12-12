@@ -1,5 +1,6 @@
 #include "cluster_topology.h"
 #include "search_internal.h"
+#include "search_rdb.h"
 
 #include <algorithm>
 #include <cstring>
@@ -705,11 +706,18 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
   bool fetched_expire = false;
   int64_t key_abs_expire_ms = 0;
 
-  for (auto& [idx_name, entry_ptr] : GetIndices()) {
-    if (!entry_ptr) continue;
+  // Pin matching entries, then release the table lock before calling Redis.
+  std::vector<std::shared_ptr<IndexEntry>> matches;
+  {
+    std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    for (const auto& [name, entry] : GetIndices()) {
+      if (entry && entry->spec.HasPrefixes() && entry->spec.MatchesPrefix(key_str)) {
+        matches.push_back(entry);
+      }
+    }
+  }
+  for (const auto& entry_ptr : matches) {
     auto& entry = *entry_ptr;
-    if (!entry.spec.HasPrefixes()) continue;
-    if (!entry.spec.MatchesPrefix(key_str)) continue;
 
     if (is_del) {
       RemoveIndexedKey(entry, key_str);
@@ -910,6 +918,7 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
     g_aof_dirty_json_keys.clear();
     if (ctx) StopAllBackgroundIndexing(ctx);
   } else if (subevent == REDISMODULE_SUBEVENT_LOADING_ENDED) {
+    FinishLegacySearchLoad(ctx);
     g_is_loading = false;
     g_is_aof_loading = false;
     std::unordered_set<std::string> dirty_json;
@@ -1011,6 +1020,7 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
       }
     }
   } else if (subevent == REDISMODULE_SUBEVENT_LOADING_FAILED) {
+    FinishLegacySearchLoad(nullptr);
     g_is_loading = false;
     g_is_aof_loading = false;
     g_aof_dirty_json_keys.clear();

@@ -513,11 +513,7 @@ bool CreateIndexFromRdb(
     entry.doc_store.Add(doc_id, fields);
     AddDocToIndicesInternal(entry, doc_id, fields, skip_ptr);
   }
-  {
-    std::unique_lock<std::shared_mutex> lk(g_indices_mutex);
-    g_indices[name] = std::make_shared<IndexEntry>(std::move(entry));
-  }
-  return true;
+  return CreateIndexEntry(name, std::move(entry));
 }
 
 bool TryParseDouble(const std::string& s, double& out) {

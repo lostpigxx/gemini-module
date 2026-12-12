@@ -569,21 +569,6 @@ bool ApplyLocalDropIndex(RedisModuleCtx* ctx, const std::vector<std::string>& ar
     }
   }
 
-  // Clean up any legacy GmSearch- anchor key loaded from an older RDB without touching user keys.
-  if (SearchModuleType && !is_cluster_mode) {
-    RedisModuleString* key_rms = RedisModule_CreateString(ctx, idx_str.data(), idx_str.size());
-    auto* key = static_cast<RedisModuleKey*>(
-        RedisModule_OpenKey(ctx, key_rms, REDISMODULE_READ | REDISMODULE_WRITE));
-    if (key) {
-      if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_MODULE &&
-          RedisModule_ModuleTypeGetType(key) == SearchModuleType) {
-        RedisModule_DeleteKey(key);
-      }
-      RedisModule_CloseKey(key);
-    }
-    RedisModule_FreeString(ctx, key_rms);
-  }
-
   for (const auto& doc_id : doc_ids) {
     RedisModuleString* dk = RedisModule_CreateString(ctx, doc_id.data(), doc_id.size());
     DeleteDocumentKey(ctx, dk);
