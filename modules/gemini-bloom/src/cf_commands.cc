@@ -602,6 +602,13 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     layer.cuckoo.RecountItems();
     filter->IncrementChunksLoaded();
     if (filter->ChunksLoaded() == filter->NumLayers()) {
+      // A live source can change between SCANDUMP calls. Never publish a
+      // completed key that the next full sync or restart would reject.
+      if (!filter->HasConsistentItemCount()) {
+        RedisModule_DeleteKey(key);
+        RedisModule_Replicate(ctx, "DEL", "s", argv[1]);
+        return RedisModule_ReplyWithError(ctx, "ERR layer item count does not match header");
+      }
       filter->ClearLoading();
     }
   }

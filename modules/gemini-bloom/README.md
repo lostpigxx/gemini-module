@@ -48,6 +48,10 @@ Probabilistic data structures for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x /
 | `CF.SCANDUMP key iterator` | `readonly fast` | Incrementally serialize filter chunks. |
 | `CF.LOADCHUNK key iterator data` | `write deny-oom` | Restore filter chunks produced by `CF.SCANDUMP`. |
 
+Keep the source stable during a dump. If the final layer counts disagree with the header, the import
+fails and removes the incomplete destination. Retry from the header with a consistent dump.
+`COPY`, RDB and AOF preserve the next expected layer of an unfinished import.
+
 ### Count-Min Sketch (`CMS.*`)
 
 | Command | Flags | Description |

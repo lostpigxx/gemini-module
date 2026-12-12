@@ -468,12 +468,41 @@ test "RDB persistence and LabelIndex + OpenBucket recovery" {
   assert_near [lindex $lat 1] 7.0
 }
 
+# Change only the writer's defaults. Exercise explicit and implicit series creation.
+proc write_custom_series {fd prefix} {
+  redis_command $fd CONFIG SET GeminiTimeSeries.retention-policy 1000 GeminiTimeSeries.duplicate-policy last \
+    GeminiTimeSeries.chunk-size-bytes 512 GeminiTimeSeries.chunk-type uncompressed \
+    GeminiTimeSeries.ignore-max-time-diff 2 GeminiTimeSeries.ignore-max-val-diff 1e-7
+  redis_command $fd TS.CREATE $prefix:create LABELS role $prefix
+  redis_command $fd TS.ADD $prefix:create 1000 1
+  redis_command $fd TS.ADD $prefix:create 1000 2
+  redis_command $fd TS.ADD $prefix:create 5000 3
+  redis_command $fd TS.ADD $prefix:add * 1 RETENTION 2000 LABELS role $prefix
+  redis_command $fd TS.INCRBY $prefix:incr 4 TIMESTAMP 123 LABELS TIMESTAMP $prefix
+  redis_command $fd TS.DECRBY $prefix:decr 5 LABELS role $prefix
+}
+
+proc check_custom_series {fd prefix} {
+  foreach suffix {create add incr decr} {
+    set info [redis_command $fd TS.INFO $prefix:$suffix]
+    assert_eq [dict get $info retentionTime] [expr {$suffix eq "add" ? 2000 : 1000}]
+    assert_eq [dict get $info duplicatePolicy] last
+    assert_eq [dict get $info chunkSize] 512
+    assert_eq [dict get $info chunkType] uncompressed
+    assert_eq [dict get $info ignoreMaxTimeDiff] 2
+    assert_near [dict get $info ignoreMaxValDiff] 1e-7 1e-15
+  }
+  assert_eq [llength [redis_command $fd TS.RANGE $prefix:create - +]] 1
+  assert_eq [redis_command $fd TS.QUERYINDEX TIMESTAMP=$prefix] $prefix:incr
+}
+
 test "AOF rewrite (TS.LOADCHUNK, no RDB preamble) and restart recovery" {
   redis_command $fd CONFIG SET aof-use-rdb-preamble no
   redis_command $fd CONFIG SET appendonly yes
   wait_aof_rewrite_done $fd
   redis_command $fd BGREWRITEAOF
   wait_aof_rewrite_done $fd
+  write_custom_series $fd aofcfg
   set orig_digest [redis_command $fd DEBUG DIGEST]
 
   close $fd
@@ -493,6 +522,7 @@ test "AOF rewrite (TS.LOADCHUNK, no RDB preamble) and restart recovery" {
   set fd [redis_connect 127.0.0.1 $port]
   assert_eq [redis_command $fd DEBUG DIGEST] $orig_digest
   assert_eq [redis_command $fd TS.QUERYINDEX grp=persist] {p:dst p:src}
+  check_custom_series $fd aofcfg
 }
 
 # ---- 7. Master-Replica PSYNC + '*' Timestamp Determinism ----
@@ -542,10 +572,12 @@ test "Master-Replica PSYNC with '*' timestamp determinism and DEBUG DIGEST" {
   after 5
   redis_command $fd TS.MADD rep:ts * 18.5
   redis_command $fd TS.INCRBY rep:cnt 4.5
+  write_custom_series $fd replcfg
   assert_eq [redis_command $fd WAIT 1 10000] 1 "WAIT for replica"
 
   assert_eq [redis_command $fd DEBUG DIGEST] [redis_command $rfd DEBUG DIGEST]
   assert_eq [redis_command $rfd TS.QUERYINDEX role=sync] {rep:ts}
+  check_custom_series $rfd replcfg
   close $rfd
   stop_server $replica_pid
 }

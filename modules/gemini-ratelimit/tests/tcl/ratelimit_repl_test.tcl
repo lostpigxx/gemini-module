@@ -139,6 +139,14 @@ if {[catch {
   # Set different default-lease-ttl-ms on replica to verify master replicates resolved effective TTL
   redis_command $rfd CONFIG SET GeminiRateLimit.default-lease-ttl-ms 1000
 
+  # The primary admits more rules and leases than this replica would accept locally.
+  redis_command $rfd CONFIG SET GeminiRateLimit.max-rules-per-key 2 GeminiRateLimit.max-leases-per-key 1
+  redis_command $mfd RL.CREATE rl:quota RULE conc CONCURRENCY LIMIT 10 RULE one GCRA LIMIT 5 PERIOD 1000
+  redis_command $mfd RL.RULE.SET rl:quota two GCRA LIMIT 5 PERIOD 1000
+  foreach id {first second} {
+    redis_command $mfd RL.ACQUIRE rl:quota LEASE $id TTL 60000 NOW 1000 COST conc 1
+  }
+
   # Execute time-dependent commands WITHOUT explicit NOW (master resolves server clock and replicates deterministically)
   redis_command $mfd RL.CREATE rl:gw \
     RULE rpm GCRA LIMIT 60 PERIOD 60000 BURST 5 \
@@ -176,7 +184,9 @@ if {[catch {
   redis_command $mfd RL.SETTLE rl:gw l_short NOW 5000
 
   # Wait for replication sync
-  redis_command $mfd WAIT 1 5000
+  assert_eq [redis_command $mfd WAIT 1 5000] 1 "replica acknowledged all writes"
+  assert_eq [redis_command $rfd DEBUG DIGEST-VALUE rl:quota] [redis_command $mfd DEBUG DIGEST-VALUE rl:quota] \
+    "Replica replays RL.RULE.SET and RL.ACQUIRE above local quotas"
 
   set md1 [redis_command $mfd DEBUG DIGEST-VALUE rl:gw]
   set rd1 [redis_command $rfd DEBUG DIGEST-VALUE rl:gw]

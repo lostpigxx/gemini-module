@@ -1348,10 +1348,10 @@ TEST(BloomWire, HeaderSizeScalesWithLayers) {
 }
 
 // ==================================================================
-// Loading flag must not leak to RDB or wire format
+// Incomplete filters preserve their cursor in RDB only
 // ==================================================================
 
-TEST(BloomRdb, LoadingFlagStrippedOnRdbRoundTrip) {
+TEST(BloomRdb, LoadingFlagPreservedOnRdbRoundTrip) {
   auto* filter = CreateFilter(100, 0.01, DefaultFlags(), 2);
   filter->Put(AsBytes("x", 1));
   filter->SetLoading();
@@ -1359,8 +1359,8 @@ TEST(BloomRdb, LoadingFlagStrippedOnRdbRoundTrip) {
 
   auto* loaded = RdbRoundTrip(filter, kCurrentEncVer);
   ASSERT_NE(loaded, nullptr);
-  EXPECT_FALSE(loaded->IsLoading())
-    << "Loading flag must be stripped during RDB serialization";
+  EXPECT_TRUE(loaded->IsLoading());
+  EXPECT_EQ(loaded->ChunksLoaded(), 0u);
   EXPECT_TRUE(loaded->Contains(AsBytes("x", 1)));
 
   DestroyFilter(filter);
@@ -1371,6 +1371,14 @@ TEST(BloomRdb, LoadingFlagStrippedOnRdbRoundTrip) {
 // Module type callbacks: CopyBloom2 / DigestBloom / FreeEffortBloom2 /
 // DefragBloom
 // ==================================================================
+
+TEST(BloomRdb, RejectsLoadingCursorPastLastLayer) {
+  auto* filter = CreateFilter(100, 0.01, DefaultFlags(), 2);
+  filter->SetLoading();
+  filter->IncrementChunksLoaded();
+  EXPECT_EQ(RdbRoundTrip(filter, kCurrentEncVer), nullptr);
+  DestroyFilter(filter);
+}
 
 TEST(BloomModuleType, CopyBloom2ProducesIndependentEqualClone) {
   auto* filter = CreateFilter(200, 0.01, DefaultFlags(), 2);

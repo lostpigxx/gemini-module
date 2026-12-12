@@ -45,7 +45,7 @@ static void WriteCfChain(const CuckooChain& chain, RdbWriter& w) {
   w.PutUint(chain.Expansion());
   w.PutUint(chain.MaxExpansions());
   // A chain that is still mid-LOADCHUNK has layers whose bucket arrays
-  // aren't populated yet; itemSum recomputed from them on load will not
+  // aren't populated yet; the item count recomputed on load will not
   // match totalItems_. Persist the loading state so ReadCfChain can skip
   // that cross-check and keep treating the reloaded chain as loading,
   // instead of rejecting it as corrupted.
@@ -92,7 +92,6 @@ static CuckooChain* ReadCfChain(RdbReader& r) {
   auto* chain = CuckooChain::FromRdbShell(shell);
   if (!chain) return nullptr;
 
-  uint64_t itemSum = 0;
   uint64_t totalDataSize = 0;
   for (uint32_t i = 0; i < shell.numLayers; i++) {
     uint64_t numBuckets = r.GetUint();
@@ -122,13 +121,12 @@ static CuckooChain* ReadCfChain(RdbReader& r) {
       RMFree(chain);
       return nullptr;
     }
-    itemSum += maybeFilter->NumItems();
 
     chain->SetLayer(i, CfFilterLayer{std::move(*maybeFilter)});
   }
 
   // A chain saved mid-LOADCHUNK has layers whose bucket data was never
-  // populated (still all-zero), so the recomputed itemSum legitimately
+  // populated (still all-zero), so the recomputed count legitimately
   // disagrees with the item count carried over from the source filter's
   // header. Skip the cross-check in that case and restore the loading
   // state instead, so the reloaded key still rejects reads until the
@@ -142,7 +140,7 @@ static CuckooChain* ReadCfChain(RdbReader& r) {
   // (see TotalItems()/TotalDeleted() in cf_chain.h); the number of items
   // actually present in the bucket arrays is their difference, not
   // totalItems_ alone.
-  if (shell.totalDeleted > shell.totalItems || itemSum != shell.totalItems - shell.totalDeleted) {
+  if (!chain->HasConsistentItemCount()) {
     chain->~CuckooChain();
     RMFree(chain);
     return nullptr;
@@ -249,11 +247,6 @@ void RdbSaveCuckoo(RedisModuleIO* rdb, void* value) {
 
 void AofRewriteCuckoo(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   auto* chain = static_cast<CuckooChain*>(value);
-  if (chain->IsLoading()) {
-    RedisModule_LogIOError(aof, "warning",
-      "GeminiBloom: skipping AOF rewrite of partially loaded filter");
-    return;
-  }
 
   size_t hdrBytes = CfComputeHeaderSize(*chain);
   auto* hdrBuf = static_cast<char*>(RMAlloc(hdrBytes));
@@ -268,7 +261,9 @@ void AofRewriteCuckoo(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   RMFree(hdrBuf);
 
   long long cursor = 2;
-  for (const auto& layer : chain->Layers()) {
+  auto layers = chain->Layers();
+  if (chain->IsLoading()) layers = layers.first(chain->ChunksLoaded());
+  for (const auto& layer : layers) {
     RedisModule_EmitAOF(aof, "CF.LOADCHUNK", "slb", key, cursor++,
       reinterpret_cast<const char*>(layer.cuckoo.GetBucketArray()), layer.cuckoo.GetDataSize());
   }
@@ -302,6 +297,9 @@ void DigestCuckoo(RedisModuleDigest* digest, void* value) {
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->Expansion()));
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->MaxIterations()));
 
+  if (chain->IsLoading()) {
+    RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->ChunksLoaded()));
+  }
   for (const auto& layer : chain->Layers()) {
     RedisModule_DigestAddLongLong(digest, static_cast<long long>(layer.cuckoo.NumBuckets()));
     RedisModule_DigestAddStringBuffer(digest,

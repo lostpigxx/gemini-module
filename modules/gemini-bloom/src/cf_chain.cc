@@ -222,10 +222,21 @@ void CuckooChain::SetLayer(size_t index, CfFilterLayer&& layer) {
   }
 }
 
+bool CuckooChain::HasConsistentItemCount() const {
+  if (totalDeleted_ > totalItems_) return false;
+  uint64_t remaining = totalItems_ - totalDeleted_;
+  for (const auto& layer : Layers()) {
+    if (layer.cuckoo.NumItems() > remaining) return false;
+    remaining -= layer.cuckoo.NumItems();
+  }
+  return remaining == 0;
+}
+
 CuckooChain* CuckooChain::Clone() const {
   auto* clone = FromRdbShell({totalItems_, totalDeleted_, static_cast<uint32_t>(numLayers_),
                                bucketSize_, maxIterations_, expansion_, maxExpansions_});
   if (!clone) return nullptr;
+  clone->RestoreLoadingState(loading_, chunksLoaded_);
 
   for (size_t i = 0; i < numLayers_; i++) {
     auto clonedFilter = layers_[i].cuckoo.Clone();

@@ -12,6 +12,8 @@ inline constexpr int64_t kMaxTokenBucketValue = 9000000000000LL;  // <= INT64_MA
 inline constexpr int64_t kMaxGcraPeriodMs = 9000000000000000LL;   // <= INT64_MAX / 1000
 inline constexpr size_t kMaxRuleNameLen = 128;
 inline constexpr size_t kMaxLeaseIdLen = 512;
+inline constexpr uint32_t kMaxRulesPerKey = 256;
+inline constexpr uint32_t kMaxLeasesPerKey = 1000000;
 inline constexpr uint32_t kDefaultMaxRulesPerKey = 16;
 inline constexpr uint32_t kDefaultMaxLeasesPerKey = 4096;
 inline constexpr int64_t kDefaultLeaseTtlMs = 60000;
