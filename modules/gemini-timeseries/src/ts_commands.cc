@@ -1,4 +1,5 @@
 #include "ts_commands.h"
+#include "module_key_acl.h"
 
 #include <algorithm>
 #include <cctype>
@@ -783,6 +784,15 @@ int TsGetCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // ============================================================================
 // TS.MGET
 // ============================================================================
+// Label filters resolve keys dynamically. Filter before opening any series,
+// calculating reply lengths, or collecting GROUPBY sources and samples.
+static void KeepReadableSeries(RedisModuleCtx* ctx, std::vector<std::string>& keys) {
+  gemini::KeyAcl acl(ctx);
+  std::erase_if(keys, [&](const std::string& key) {
+    return !acl.Allows(key, REDISMODULE_CMD_KEY_ACCESS);
+  });
+}
+
 int TsMgetCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 3) return RedisModule_WrongArity(ctx);
 
@@ -838,6 +848,7 @@ int TsMgetCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!LabelIndexManager::Instance().GetDb(dbid).Query(filters, &matched_keys)) {
     return RedisModule_ReplyWithError(ctx, "ERR TSDB: please provide at least one matcher");
   }
+  KeepReadableSeries(ctx, matched_keys);
 
   struct MgetItem {
     std::string key;
@@ -1165,6 +1176,7 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
   if (!LabelIndexManager::Instance().GetDb(dbid).Query(multi.filters, &matched_keys)) {
     return RedisModule_ReplyWithError(ctx, "ERR TSDB: please provide at least one matcher");
   }
+  KeepReadableSeries(ctx, matched_keys);
 
   GetTsMetrics().mranges_executed.fetch_add(1, std::memory_order_relaxed);
 
@@ -1307,6 +1319,7 @@ int TsQueryIndexCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!LabelIndexManager::Instance().GetDb(dbid).Query(filters, &keys)) {
     return RedisModule_ReplyWithError(ctx, "ERR TSDB: please provide at least one matcher");
   }
+  KeepReadableSeries(ctx, keys);
 
   RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()));
   for (const auto& k : keys) {

@@ -307,6 +307,27 @@ test "TS.CREATERULE / TS.DELETERULE / LATEST" {
 }
 
 # ---- 4. Label Index, MGET, MRANGE, GROUPBY REDUCE & Lifecycle Sync ----
+test "Label queries exclude unreadable keys before grouping or formatting" {
+  redis_command $fd TS.ADD own:ts 1 3 LABELS group acl
+  redis_command $fd TS.ADD other:ts 1 9 LABELS group acl
+  redis_command $fd ACL SETUSER ts_reader reset on nopass %R~own:* %W~other:* \
+    +ts.mget +ts.mrange +ts.mrevrange +ts.queryindex
+  set reader [redis_connect 127.0.0.1 $port]
+  redis_command $reader AUTH ts_reader unused
+  assert_eq [redis_command $reader TS.QUERYINDEX group=acl] own:ts
+  foreach query {{TS.MGET} {TS.MRANGE - +} {TS.MREVRANGE - +}} {
+    set reply [redis_command $reader {*}$query WITHLABELS FILTER group=acl]
+    assert_eq [llength $reply] 1
+    assert_eq [lindex $reply 0 0] own:ts
+  }
+  set grouped [redis_command $reader TS.MRANGE - + WITHLABELS FILTER group=acl GROUPBY group REDUCE sum]
+  assert_near [lindex $grouped 0 2 0 1] 3
+  assert_eq [string first "other:ts" $grouped] -1
+  close $reader
+  redis_command $fd ACL DELUSER ts_reader
+  redis_command $fd DEL own:ts other:ts
+}
+
 test "TS.QUERYINDEX / TS.MGET / TS.MRANGE / GROUPBY REDUCE" {
   redis_command $fd TS.CREATE m:us1 LABELS metric cpu region us host h1
   redis_command $fd TS.CREATE m:us2 LABELS metric cpu region us host h2

@@ -34,6 +34,8 @@ redis-cli TS.MRANGE - + WITHLABELS FILTER metric=temp GROUPBY region REDUCE avg
 | Compaction Rules | `TS.CREATERULE`, `TS.DELETERULE` |
 | Internal AOF Replay | `TS.LOADCHUNK` |
 
+Label queries omit keys the caller cannot read. This also applies to `TS.QUERYINDEX` and to source series before `GROUPBY` reduction.
+
 ### Aggregators (13)
 
 `avg`, `sum`, `min`, `max`, `range`, `count`, `first`, `last`, `std.p`, `std.s`, `var.p`, `var.s`, `twa`.
