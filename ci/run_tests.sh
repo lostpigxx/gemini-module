@@ -152,8 +152,13 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
       export -f cmake_configure
       launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit (ASan+UBSan)" \
         bash -c "cmake_configure '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target bloom_test json_test search_test bitmap_test timeseries_test graph_test ratelimit_test -j$GTEST_JOBS"
+      # Keep the compiler override local to the separate TSan build tree.
+      tsan_env=(env)
+      if [ -n "${TSAN_CXX:-}" ]; then
+        tsan_env+=("CXX=$TSAN_CXX")
+      fi
       launch_job "GTest: search concurrency (TSan)" \
-        bash -c "cmake_configure '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$GTEST_JOBS && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
+        "${tsan_env[@]}" bash -c "cmake_configure '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$GTEST_JOBS && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
     fi
   fi
 else
