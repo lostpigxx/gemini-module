@@ -124,6 +124,27 @@ TimeSeriesOptions DefaultOptionsFromConfig() {
   return opts;
 }
 
+// Emit the primary's effective options before the first sample. Replicate groups
+// these writes in one transaction, so replicas and incremental AOF see the same series.
+void ReplicateCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, const TimeSeriesOptions& opts) {
+  auto str = [ctx](const char* s) { return RedisModule_CreateString(ctx, s, std::strlen(s)); };
+  std::vector<RedisModuleString*> args = {
+      argv[1],
+      str("RETENTION"), RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(opts.retention_ms)),
+      str("CHUNK_SIZE"), RedisModule_CreateStringFromLongLong(ctx, opts.chunk_size_bytes),
+      str("ENCODING"), str(ChunkEncodingName(opts.encoding)),
+      str("DUPLICATE_POLICY"), str(DuplicatePolicyName(opts.duplicate_policy)),
+      str("IGNORE"), RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(opts.ignore_max_time_diff)),
+      RedisModule_CreateStringFromDouble(ctx, opts.ignore_max_val_diff)};
+  // LABELS always consumes the entire tail. Reuse the caller's binary-safe strings.
+  const size_t owned_end = args.size();
+  if (!opts.labels.empty()) {
+    args.insert(args.end(), argv + argc - (1 + 2 * opts.labels.size()), argv + argc);
+  }
+  RedisModule_Replicate(ctx, "TS.CREATE", "v", args.data(), args.size());
+  for (size_t i = 1; i < owned_end; ++i) RedisModule_FreeString(ctx, args[i]);
+}
+
 // Opens key and verifies it is GmTSeries. Returns nullptr and replies with error if wrongtype or missing.
 TimeSeries* OpenExistingTs(RedisModuleCtx* ctx, RedisModuleString* key_str, int mode, RedisModuleKey** out_key) {
   RedisModuleKey* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, key_str, mode));
@@ -432,7 +453,7 @@ int TsCreateCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   int dbid = RedisModule_GetSelectedDb(ctx);
   LabelIndexManager::Instance().GetDb(dbid).Upsert(StrFromArg(argv[1]), ts->Labels());
 
-  RedisModule_ReplicateVerbatim(ctx);
+  ReplicateCreate(ctx, argv, argc, parsed.opts);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -524,7 +545,10 @@ int TsAddCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   // Skip replication if ignored on an existing key (no-op).
   if (created || st != AddStatus::kIgnored) {
     // Deterministic replication: replace '*' with concrete timestamp!
-    if (is_star) {
+    if (created) {
+      ReplicateCreate(ctx, argv, argc, parsed.opts);
+      RedisModule_Replicate(ctx, "TS.ADD", "sls", argv[1], static_cast<long long>(ts_val), argv[3]);
+    } else if (is_star) {
       std::vector<RedisModuleString*> rep_args;
       rep_args.reserve(static_cast<size_t>(argc - 1));
       RedisModuleString* ts_str = RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(ts_val));
@@ -686,8 +710,11 @@ int TsIncrDecrCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, bool 
   if (!flushes.empty()) ApplyCompactionFlushes(ctx, flushes);
 
   // Deterministic replication with resolved concrete timestamp (never strip inside LABELS)
-  if (created || st != AddStatus::kIgnored) {
-    const char* cmd_name = is_decr ? "TS.DECRBY" : "TS.INCRBY";
+  const char* cmd_name = is_decr ? "TS.DECRBY" : "TS.INCRBY";
+  if (created) {
+    ReplicateCreate(ctx, argv, argc, parsed.opts);
+    RedisModule_Replicate(ctx, cmd_name, "sscl", argv[1], argv[2], "TIMESTAMP", static_cast<long long>(ts_val));
+  } else if (st != AddStatus::kIgnored) {
     std::vector<RedisModuleString*> rep_args;
     RedisModuleString* kw_ts = RedisModule_CreateString(ctx, "TIMESTAMP", 9);
     RedisModuleString* ts_str = RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(ts_val));
