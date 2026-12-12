@@ -2036,4 +2036,4 @@ if {$test_failed > 0} {
 
 stop_redis $redis_fd
 
-exit $test_failed
+exit [expr {$test_failed != 0}]
