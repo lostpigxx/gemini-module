@@ -264,16 +264,19 @@ set fd [redis_connect 127.0.0.1 $port]
 set post_digest [redis_command $fd DEBUG DIGEST-VALUE g1]
 assert_eq $post_digest $pre_digest "digest identical after RDB reload"
 
-# 6. AOF Rewrite (G.LOADCHUNK) + Restart
+# 6. Command-based AOF rewrite and G.LOADCHUNK replay
+source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
+redis_command $fd CONFIG SET aof-use-rdb-preamble no
 assert_eq [redis_command $fd CONFIG SET appendonly yes] "OK" "enable AOF"
 wait_aof_rewrite_done $fd
 assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "BGREWRITEAOF"
 wait_aof_rewrite_done $fd
+assert_aof_chunks $tmpdir G.LOADCHUNK g1 1
 close $fd
 stop_server $pid2
 
 file delete -force $tmpdir/dump.rdb
-set pid3 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --enable-debug-command local \
+set pid3 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --aof-use-rdb-preamble no --enable-debug-command local \
   --loadmodule $module_path --loglevel warning >& $tmpdir/redis3.log &]
 assert_true [wait_for_server $port] "restart from AOF"
 set fd [redis_connect 127.0.0.1 $port]
@@ -386,13 +389,14 @@ file delete -force $rtmpdir
 wait_aof_rewrite_done $fd
 assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "multi-chunk BGREWRITEAOF"
 wait_aof_rewrite_done $fd
+assert_aof_chunks $tmpdir G.LOADCHUNK big_g 2
 assert_eq [redis_command $fd G.EDGE.SET big_g 598 WEIGHT 7.75] "OK" "post-rewrite G.EDGE.SET on EdgeId 598"
 set big_pre_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]
 close $fd
 stop_server $pid3
 
 file delete -force $tmpdir/dump.rdb
-set pid4 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --enable-debug-command local \
+set pid4 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --aof-use-rdb-preamble no --enable-debug-command local \
   --loadmodule $module_path --loglevel warning >& $tmpdir/redis4.log &]
 assert_true [wait_for_server $port] "restart from multi-chunk AOF"
 set fd [redis_connect 127.0.0.1 $port]

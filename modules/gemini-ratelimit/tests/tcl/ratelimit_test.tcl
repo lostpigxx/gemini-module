@@ -356,17 +356,20 @@ if {[catch {
   set digest_after_rdb [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   assert_eq $digest_after_rdb $digest_before "RDB reload preserves exact canonical DEBUG DIGEST"
 
-  # 13. AOF rewrite + restart replay
+  # 13. Command-based AOF rewrite and multi-chunk RL.LOADCHUNK replay
+  source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
+  redis_command $fd CONFIG SET aof-use-rdb-preamble no
   redis_command $fd CONFIG SET appendonly yes
   for {set i 0} {$i < 50} {incr i} {
     set pinfo [redis_command $fd INFO persistence]
     if {[string first "aof_rewrite_in_progress:0" $pinfo] >= 0} break
     after 100
   }
+  assert_aof_chunks $tmpdir RL.LOADCHUNK rl:big 2
   close $fd
   stop_server $pid $port
 
-  set pid [start_server $server_bin $mod_path $port $tmpdir {--appendonly yes}]
+  set pid [start_server $server_bin $mod_path $port $tmpdir {--appendonly yes --aof-use-rdb-preamble no}]
   set fd [redis_connect 127.0.0.1 $port]
   set digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   assert_eq $digest_after_aof $digest_before "AOF rewrite & replay preserves exact canonical DEBUG DIGEST"
