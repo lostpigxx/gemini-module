@@ -157,7 +157,13 @@ int RegisterSearchModuleConfigs(RedisModuleCtx* ctx) {
             size_t len = 0;
             const char* p = RedisModule_StringPtrLen(val, &len);
             std::string s(p, len);
-            gemini_search::ClusterManager::Instance().SetAuthToken(s);
+            auto& mgr = gemini_search::ClusterManager::Instance();
+            if (s.empty() && mgr.RpcServer().IsRunning() &&
+                !(mgr.IsTlsEnabled() && mgr.GetTlsConfig().auth_clients)) {
+              const auto addr = mgr.RpcServer().BoundAddress();
+              if (addr != "127.0.0.1" && addr != "::1") return REDISMODULE_ERR;
+            }
+            mgr.SetAuthToken(s);
             (void)g_cached_auth_token.Get(s);
             return REDISMODULE_OK;
           },

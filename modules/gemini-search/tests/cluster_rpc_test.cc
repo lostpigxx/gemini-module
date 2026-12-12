@@ -32,6 +32,9 @@ TEST(ClusterRpcTest, PingPongRoundTripAndEphemeralFallback) {
   });
 
   ASSERT_TRUE(srv1.Start("127.0.0.1", 0));
+  EXPECT_EQ(srv1.BoundAddress(), "127.0.0.1");
+  ClusterRpcServer invalid;
+  EXPECT_FALSE(invalid.Start("invalid-bind-address", 0, true));
   int port1 = srv1.BoundPort();
   ASSERT_GT(port1, 0);
 
@@ -805,8 +808,12 @@ TEST(ClusterRpcTest, TlsMtlsRoundTripAndRejectPlaintextOrUntrusted) {
       "/ca.crt -days 1 -subj '/CN=TestCA' >/dev/null 2>&1 && "
       "openssl req -newkey rsa:2048 -nodes -keyout " + dir + "/node.key -out " + dir +
       "/node.csr -subj '/CN=127.0.0.1' >/dev/null 2>&1 && "
+      "echo subjectAltName=IP:127.0.0.1 > " + dir + "/node.ext && "
+      "echo subjectAltName=IP:192.0.2.1 > " + dir + "/wrong.ext && "
       "openssl x509 -req -in " + dir + "/node.csr -CA " + dir + "/ca.crt -CAkey " + dir +
-      "/ca.key -CAcreateserial -out " + dir + "/node.crt -days 1 >/dev/null 2>&1 && "
+      "/ca.key -CAcreateserial -extfile " + dir + "/node.ext -out " + dir + "/node.crt -days 1 >/dev/null 2>&1 && "
+      "openssl x509 -req -in " + dir + "/node.csr -CA " + dir + "/ca.crt -CAkey " + dir +
+      "/ca.key -CAcreateserial -extfile " + dir + "/wrong.ext -out " + dir + "/wrong.crt -days 1 >/dev/null 2>&1 && "
       "openssl req -x509 -newkey rsa:2048 -nodes -keyout " + dir + "/rogue.key -out " + dir +
       "/rogue.crt -days 1 -subj '/CN=Rogue' >/dev/null 2>&1";
   if (std::system(gen_cmd.c_str()) != 0) {
@@ -889,6 +896,20 @@ TEST(ClusterRpcTest, TlsMtlsRoundTripAndRejectPlaintextOrUntrusted) {
   ASSERT_TRUE(rogue_cli.Start());
   RpcResponse r_rogue = rogue_cli.SendSync("p1", "127.0.0.1", port, RpcOpCode::kRpcPing, "hi", 1500);
   EXPECT_NE(r_rogue.status, RpcStatus::kOk);
+
+  // Same trusted CA and key, but a different IP in the server certificate.
+  ClusterRpcServer wrong;
+  auto wrong_tls = srv_tls;
+  wrong_tls.cert_file = dir + "/wrong.crt";
+  ASSERT_TRUE(wrong.SetTlsConfig(wrong_tls, &err)) << err;
+  wrong.SetAuthToken("mtls-hmac-token");
+  wrong.SetRequestHandler([](const RpcFrame& req, const std::string&, ClusterRpcServer::ResponseSender reply) {
+    reply(RpcOpCode::kRpcPong, kRpcFlagNone, "tls:" + req.payload);
+  });
+  ASSERT_TRUE(wrong.Start("127.0.0.1", 0));
+  auto mismatch = cli.SendSync("wrong", "127.0.0.1", wrong.BoundPort(), RpcOpCode::kRpcPing, "hi", 1500);
+  EXPECT_NE(mismatch.status, RpcStatus::kOk);
+  wrong.Stop();
 
   rogue_cli.Stop();
   plain_cli.Stop();

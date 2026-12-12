@@ -92,6 +92,22 @@ All runtime parameters are registered as native Redis 7 / Valkey 9 module config
 | `cluster-auth-token` | `CLUSTER_AUTH_TOKEN` | `""` | Sensitive HMAC-SHA256 shared secret for Cluster RPC mutual auth |
 | `cluster-tls-enabled` / `cluster-tls-cert-file` / `cluster-tls-key-file` / `cluster-tls-ca-file` / `cluster-tls-auth-clients` | `CLUSTER_TLS_*` | `no` / `""` / `""` / `""` / `yes` | Immutable OpenSSL TLS 1.2+ / mTLS settings for Cluster RPC |
 
+### Cluster RPC deployment
+
+The RPC port is separate from the Redis client port. Redis `requirepass` and command ACLs do not
+authenticate RPC. Without a shared token or mutual TLS, the listener is restricted to loopback,
+even if `CLUSTER_RPC_BIND` requests a wildcard. Only trusted local processes should share that host.
+
+For a multi-host deployment, configure the same `cluster-auth-token` on every node or enable
+TLS with client authentication and a trusted CA **before starting the nodes**. Changing the token
+does not rebind a running listener. A non-loopback listener requires mutual TLS to clear its token.
+Each TLS server certificate must include the node's advertised IP address as an IP subject
+alternative name. A matching common name alone is insufficient.
+
+The peer list starts empty and denies connections until topology discovery supplies peer IPs.
+If the advertised IP is unavailable locally, set `CLUSTER_RPC_BIND` to a local interface.
+Port fallback keeps the same bind address. The startup log reports the actual listener address.
+
 ## Examples
 
 ```bash

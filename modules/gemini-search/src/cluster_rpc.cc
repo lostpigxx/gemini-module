@@ -103,6 +103,13 @@ void* CreateTlsContext(const RpcTlsConfig& cfg, bool is_server, std::string* err
   return static_cast<void*>(ctx);
 }
 
+// RPC endpoints are numeric IPv4/IPv6 addresses. Verify the certificate IP
+// SAN on both immediate and deferred nonblocking connects.
+bool ConfigurePeerTls(SSL* ssl, int fd, const std::string& ip) {
+  return ssl && SSL_set_fd(ssl, fd) == 1 &&
+         X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), ip.c_str()) == 1;
+}
+
 void FreeTlsContext(void*& ctx) {
   if (ctx) {
     SSL_CTX_free(static_cast<SSL_CTX*>(ctx));
@@ -735,6 +742,13 @@ void ClusterRpcServer::SetMaxConnections(size_t max_connections) {
   max_connections_.store(max_connections, std::memory_order_release);
 }
 
+std::string ClusterRpcServer::BoundAddress() const {
+  sockaddr_storage addr{};
+  socklen_t len = sizeof(addr);
+  if (getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return {};
+  return SockAddrToIp(addr);
+}
+
 bool ClusterRpcServer::Start(const std::string& bind_ip, int port, bool allow_ephemeral_fallback) {
   if (running_.load(std::memory_order_acquire)) return true;
   if (port < 0 || port > 65535) return false;
@@ -744,22 +758,9 @@ bool ClusterRpcServer::Start(const std::string& bind_ip, int port, bool allow_ep
   int actual_port = 0;
   int bind_err = 0;
   listen_fd_ = CreateListeningSocket(bind_ip, port, actual_port, bind_err);
-  if (listen_fd_ < 0 && (bind_err == EADDRNOTAVAIL || bind_err == EINVAL) &&
-      !bind_ip.empty() && bind_ip != "0.0.0.0" && bind_ip != "*" && bind_ip != "::") {
-    // In Docker/NAT/K8s, cluster-announce-ip may not be a local interface address;
-    // fall back to wildcard bind on the requested port (then IPv4 0.0.0.0, then ephemeral).
-    std::string fallback_ip = (bind_ip.find(':') != std::string::npos) ? "::" : "0.0.0.0";
-    listen_fd_ = CreateListeningSocket(fallback_ip, port, actual_port, bind_err);
-    if (listen_fd_ < 0 && fallback_ip == "::") {
-      listen_fd_ = CreateListeningSocket("0.0.0.0", port, actual_port, bind_err);
-      fallback_ip = "0.0.0.0";
-    }
-    if (listen_fd_ < 0 && port != 0 && allow_ephemeral_fallback &&
-        (bind_err == EADDRINUSE || bind_err == EACCES)) {
-      listen_fd_ = CreateListeningSocket(fallback_ip, 0, actual_port, bind_err);
-    }
-  } else if (listen_fd_ < 0 && port != 0 && allow_ephemeral_fallback &&
-             (bind_err == EADDRINUSE || bind_err == EACCES)) {
+  // Port fallback must never broaden the requested network interface.
+  if (listen_fd_ < 0 && port != 0 && allow_ephemeral_fallback &&
+      (bind_err == EADDRINUSE || bind_err == EACCES)) {
     listen_fd_ = CreateListeningSocket(bind_ip, 0, actual_port, bind_err);
   }
   if (listen_fd_ < 0) {
@@ -1762,9 +1763,9 @@ bool ClusterRpcClient::StartConnect(PeerConn& peer, std::vector<CompletedCallbac
 #ifdef GEMINI_SEARCH_HAS_TLS
     if (ssl_ctx_) {
       SSL* ssl = SSL_new(static_cast<SSL_CTX*>(ssl_ctx_));
-      if (!ssl || SSL_set_fd(ssl, peer.fd) != 1) {
+      if (!ConfigurePeerTls(ssl, peer.fd, peer.ip)) {
         if (ssl) SSL_free(ssl);
-        FailPeer(peer, RpcStatus::kConnectFailed, "SSL_new/SSL_set_fd failed", completions);
+        FailPeer(peer, RpcStatus::kConnectFailed, "failed to configure TLS peer verification", completions);
         return false;
       }
       SSL_set_connect_state(ssl);
@@ -1801,9 +1802,9 @@ void ClusterRpcClient::HandleConnectComplete(PeerConn& peer,
 #ifdef GEMINI_SEARCH_HAS_TLS
   if (ssl_ctx_) {
     SSL* ssl = SSL_new(static_cast<SSL_CTX*>(ssl_ctx_));
-    if (!ssl || SSL_set_fd(ssl, peer.fd) != 1) {
+    if (!ConfigurePeerTls(ssl, peer.fd, peer.ip)) {
       if (ssl) SSL_free(ssl);
-      FailPeer(peer, RpcStatus::kConnectFailed, "SSL_new/SSL_set_fd failed", completions);
+      FailPeer(peer, RpcStatus::kConnectFailed, "failed to configure TLS peer verification", completions);
       return;
     }
     SSL_set_connect_state(ssl);

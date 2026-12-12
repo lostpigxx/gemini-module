@@ -118,6 +118,7 @@ class ClusterRpcServer {
   void Stop();
 
   bool IsRunning() const { return running_.load(std::memory_order_acquire); }
+  std::string BoundAddress() const;
   int BoundPort() const { return bound_port_.load(std::memory_order_acquire); }
   RpcServerStats GetStats() const;
 

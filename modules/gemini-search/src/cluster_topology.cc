@@ -315,10 +315,9 @@ int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
         DispatchRpcRequest(req, peer_ip, std::move(send_resp));
       });
 
-  // Phase 71: Bind peer IP whitelist validator (enforced once topology discovers peer IPs)
+  // An empty topology grants no access, including during startup.
   rpc_server_.SetPeerValidator([this](const std::string& peer_ip) -> bool {
     std::lock_guard<std::mutex> lk(allowed_ips_mu_);
-    if (!peer_ip_whitelist_ready_) return true;
     std::string norm = peer_ip;
     if (norm.size() > 7 && norm.compare(0, 7, "::ffff:") == 0) {
       norm.erase(0, 7);
@@ -331,9 +330,13 @@ int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
     rpc_server_.SetAuthToken(tok);
     rpc_client_.SetAuthToken(tok);
     RedisModule_Log(ctx, "notice", "GeminiSearch cluster: RPC auth token enabled (with replay protection)");
-  } else if (!tls_config_.enabled) {
+  }
+  const bool authenticated = !tok.empty() || (tls_config_.enabled && tls_config_.auth_clients);
+  if (!authenticated) {
+    // One-way TLS authenticates only the server. Redis ACLs do not cover RPC.
+    bind_ip = (bind_ip.find(':') != std::string::npos) ? "::1" : "127.0.0.1";
     RedisModule_Log(ctx, "warning",
-                    "GeminiSearch cluster: CLUSTER_AUTH_TOKEN is not set; configure it or enable TLS/mTLS for production security");
+                    "GeminiSearch cluster: limiting RPC to loopback until a token or mTLS is configured at startup");
   }
 
   if (tls_config_.enabled) {
@@ -353,7 +356,7 @@ int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
   }
 
   bool started = rpc_server_.Start(bind_ip, target_rpc_port, /*allow_ephemeral_fallback=*/true);
-  if (!started && explicit_bind_ip_.empty()) {
+  if (!started && authenticated && explicit_bind_ip_.empty()) {
     std::string cfg_bind = DetectConfigBindIp(ctx);
     if (cfg_bind != bind_ip && cfg_bind != "0.0.0.0") {
       started = rpc_server_.Start(cfg_bind, target_rpc_port, /*allow_ephemeral_fallback=*/true);
@@ -368,7 +371,7 @@ int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
     my_rpc_port_.store(rpc_server_.BoundPort(), std::memory_order_release);
     RedisModule_Log(ctx, "notice",
                     "GeminiSearch cluster: RPC server listening on %s:%d (node=%.8s)",
-                    bind_ip.c_str(), my_rpc_port_.load(), my_node_id_.c_str());
+                    rpc_server_.BoundAddress().c_str(), my_rpc_port_.load(), my_node_id_.c_str());
   }
 
   if (!rpc_client_.Start()) {
@@ -701,10 +704,6 @@ void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
 
   std::unordered_set<std::string> new_allowed_ips;
   std::vector<std::string> unhealthy_ids;
-  if (!explicit_bind_ip_.empty() && explicit_bind_ip_ != "0.0.0.0" && explicit_bind_ip_ != "::" &&
-      explicit_bind_ip_ != "*") {
-    new_allowed_ips.insert(explicit_bind_ip_);
-  }
   for (auto& n : topo->nodes) {
     if (slot_owner_ids.count(n.node_id) > 0) {
       n.owns_slots = true;
@@ -721,11 +720,8 @@ void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
   bool whitelist_changed = false;
   {
     std::lock_guard<std::mutex> lk(allowed_ips_mu_);
-    if (!new_allowed_ips.empty()) {
-      whitelist_changed = !peer_ip_whitelist_ready_ || (allowed_peer_ips_ != new_allowed_ips);
-      allowed_peer_ips_ = std::move(new_allowed_ips);
-      peer_ip_whitelist_ready_ = true;
-    }
+    whitelist_changed = allowed_peer_ips_ != new_allowed_ips;
+    allowed_peer_ips_ = std::move(new_allowed_ips);
   }
   if (whitelist_changed && rpc_server_.IsRunning()) {
     rpc_server_.RevalidatePeers();
