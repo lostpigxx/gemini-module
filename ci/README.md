@@ -4,6 +4,14 @@ This directory contains the CI orchestration scripts, compatibility/migration te
 
 All CI environments target **Redis 7** (baseline **Redis 7.2.11**, with **RedisBloom 2.6.25** for compatibility and RDB migration checks) and **Valkey 9** (**Valkey 9.0.5** and **Valkey 9.1.1**). For GitHub Actions workflow rules, runners, triggers, and local script mappings, see **[doc/github_actions.md](../doc/github_actions.md)**.
 
+## Test runner limits and diagnostics
+
+`ci/run_tests.sh` uses GNU `timeout` (`gtimeout` from Homebrew coreutils on macOS).
+Each parallel job has a 720-second limit and a 10-second termination grace period.
+Set `JOB_TIMEOUT_SEC` to a positive integer for longer builds or soak runs.
+The runner prints complete failed-job logs and keeps the temporary log directory on failure.
+Copy the logs before removing a test container. UBSan findings fail instrumented builds on both Linux and macOS.
+
 ## Script Reference
 
 | Script / Directory | Category | Description | Standalone Usage |
