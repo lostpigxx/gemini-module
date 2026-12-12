@@ -698,6 +698,52 @@ test_assert "SCANDUMP/LOADCHUNK preserves binary chunk payloads" {
 
 puts "\n=== LOADCHUNK half-restore safety ==="
 
+proc reject_changed_dump {} {
+  r DEL cf_changing cf_inconsistent
+  r CF.RESERVE cf_changing 100
+  r CF.ADD cf_changing first
+  r CF.LOADCHUNK cf_inconsistent {*}[r CF.SCANDUMP cf_changing 0]
+  r CF.ADD cf_changing second
+  if {![catch {r CF.LOADCHUNK cf_inconsistent {*}[r CF.SCANDUMP cf_changing 1]} err] ||
+      ![string match "*item count does not match*" $err]} {
+    error "Expected an inconsistent import to fail, got $err"
+  }
+  if {[r EXISTS cf_inconsistent]} { error "Rejected import left a destination key" }
+}
+
+proc copy_partial_cf {} {
+  r DEL cf_stable cf_partial cf_partial_copy
+  r CF.RESERVE cf_stable 16 EXPANSION 2
+  for {set i 0} {$i < 100} {incr i} { r CF.ADD cf_stable "persist:$i" }
+  r CF.DEL cf_stable persist:0
+  r CF.LOADCHUNK cf_partial {*}[r CF.SCANDUMP cf_stable 0]
+  r CF.LOADCHUNK cf_partial {*}[r CF.SCANDUMP cf_stable 1]
+  if {[r COPY cf_partial cf_partial_copy] != 1} { error "COPY failed" }
+}
+
+proc finish_partial_cf {} {
+  foreach dst {cf_partial cf_partial_copy} {
+    if {![catch {r CF.EXISTS $dst persist:1} err] || $err ne "ERR filter is being loaded"} {
+      error "Lost loading state on $dst"
+    }
+    set cursor 2
+    while {1} {
+      lassign [r CF.SCANDUMP cf_stable $cursor] cursor bytes
+      if {!$cursor} break
+      r CF.LOADCHUNK $dst $cursor $bytes
+    }
+    if {[r DEBUG DIGEST-VALUE $dst] ne [r DEBUG DIGEST-VALUE cf_stable]} { error "$dst changed during import" }
+  }
+}
+
+test_assert "Rejected CF.LOADCHUNK and partial COPY survive RDB reload" {
+  reject_changed_dump
+  copy_partial_cf
+  r DEBUG RELOAD
+  if {[r EXISTS cf_inconsistent]} { error "Rejected import reappeared" }
+  finish_partial_cf
+}
+
 test_error "Half-restored filter rejects EXISTS (loading state)" {
   r DEL cf_half_src cf_half_dst
   r CF.RESERVE cf_half_src 100
@@ -1044,6 +1090,7 @@ puts "\n=== Replication (master/replica) ==="
 test_assert "Cuckoo data replicates to a replica" {
   global port module_path
 
+  copy_partial_cf
   set rep_port [find_free_port]
   set rep_dir [file join $::test_dir rep]
   file mkdir $rep_dir
@@ -1051,6 +1098,8 @@ test_assert "Cuckoo data replicates to a replica" {
     --replicaof 127.0.0.1 $port]
   set failed [catch {
     wait_replica_link $rep_fd
+    finish_partial_cf
+    reject_changed_dump
     r DEL cf_repl_test
     r CF.RESERVE cf_repl_test 200
     for {set i 0} {$i < 50} {incr i} {
@@ -1059,6 +1108,10 @@ test_assert "Cuckoo data replicates to a replica" {
 
     if {[r WAIT 1 5000] < 1} { error "Replica did not acknowledge writes" }
 
+    if {[redis_command $rep_fd EXISTS cf_inconsistent]} { error "Replica retained rejected import" }
+    if {[redis_command $rep_fd DEBUG DIGEST-VALUE cf_partial_copy] ne [r DEBUG DIGEST-VALUE cf_stable]} {
+      error "Replica lost the copied import during full sync"
+    }
     set all_found 1
     for {set i 0} {$i < 50} {incr i} {
       set e [redis_command $rep_fd CF.EXISTS cf_repl_test "cfrepl_item_$i"]
@@ -1072,6 +1125,23 @@ test_assert "Cuckoo data replicates to a replica" {
   if {$failed} { return -options $opts $err }
 
   if {!$all_found} { error "Some items missing on replica" }
+}
+
+test_assert "Command-based AOF rewrite preserves an incomplete Cuckoo import and its copy" {
+  copy_partial_cf
+  r CONFIG SET aof-use-rdb-preamble no
+  r CONFIG SET appendonly yes
+  for {set i 0} {$i < 150} {incr i} {
+    set info [r INFO persistence]
+    if {[string match "*aof_rewrite_in_progress:0*" $info]} break
+    after 100
+  }
+  if {$i == 150 || ![string match "*aof_last_bgrewrite_status:ok*" $info]} { error "AOF rewrite failed" }
+  catch {redis_command $redis_fd SHUTDOWN NOSAVE}
+  close $redis_fd
+  set port [find_free_port]
+  set redis_fd [start_redis $port $::test_dir cf_tcl_test.rdb --appendonly yes --aof-use-rdb-preamble no]
+  finish_partial_cf
 }
 
 # ============================================================

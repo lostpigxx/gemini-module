@@ -57,6 +57,7 @@ public:
   uint32_t Expansion() const { return expansion_; }
   uint32_t MaxIterations() const { return maxIterations_; }
   uint32_t MaxExpansions() const { return maxExpansions_; }
+  bool HasConsistentItemCount() const;
   uint64_t TotalBuckets() const;
   uint64_t TotalDataSize() const;
   uint64_t BytesUsed() const;
