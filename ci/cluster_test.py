@@ -597,6 +597,22 @@ def test_search_cluster_phase67(
         assert synced, f"4th node failed to auto-sync schema; FT._LIST={node4.execute_command('FT._LIST')}"
         print("  PASS: gemini-search Phase 67 dynamic 4th-node join automatic SchemaSync self-healing")
 
+        # A restricted coordinator user cannot authorize deletes on remote shards.
+        nodes[0].execute_command("ACL", "SETUSER", "localdrop", "reset", "on", "nopass",
+                                 "+ft.dropindex", f"~p67h:{{{t0}}}:*")
+        try:
+            with redis.Redis(protocol=2, host="127.0.0.1", port=ports[0],
+                             username="localdrop", password="unused") as restricted:
+                try:
+                    restricted.execute_command("FT.DROPINDEX", "p67_hash", "DD")
+                    raise AssertionError("Restricted cluster DD was accepted")
+                except redis.exceptions.NoPermissionError as err:
+                    assert "write access to all keys" in str(err), str(err)
+            for n in nodes + [node4]:
+                assert "p67_hash" in n.execute_command("FT._LIST")
+        finally:
+            nodes[0].execute_command("ACL", "DELUSER", "localdrop")
+
         # 8. Broadcast FT.DROPINDEX DD across all masters (including 4th node)
         assert nodes[0].execute_command("FT.DROPINDEX", "p67_hash", "DD") == "OK"
         assert nodes[0].execute_command("FT.DROPINDEX", "p67_json") == "OK"

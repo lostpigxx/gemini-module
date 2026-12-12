@@ -5506,6 +5506,44 @@ test_assert "Phase 82: QUANTIZATION RABITQ (FLAT, HNSW, RERANK FP16) + RDB round
   r FT.DROPINDEX p82_rq_hnsw DD
 }
 
+test_assert "FT.DEL and FT.DROPINDEX DD enforce ACLs before any mutation" {
+  r FT.CREATE acl_docs ON HASH PREFIX 1 acl: SCHEMA title TEXT
+  r FT.CREATE acl_other ON HASH PREFIX 1 acl: SCHEMA title TEXT
+  r HSET acl:own:1 title visible
+  r HSET acl:other:1 title protected
+  r ACL SETUSER search_del reset on nopass +ft.del +ft.dropindex %W~acl:own:*
+  set restricted [redis_connect localhost $port]
+  redis_command $restricted AUTH search_del unused
+  foreach cmd {{FT.DEL acl_docs acl:other:1} {FT.DROPINDEX acl_docs DD}} {
+    if {![catch {redis_command $restricted {*}$cmd} msg] || ![string match "NOPERM*" $msg]} {
+      error "Expected NOPERM for $cmd, got $msg"
+    }
+  }
+  if {[r EXISTS acl:own:1 acl:other:1] != 2 || [lindex [r FT.SEARCH acl_docs *] 0] != 2} {
+    error "Rejected operation changed documents"
+  }
+  if {[redis_command $restricted FT.DEL acl_docs acl:own:1] != 1 ||
+      [lindex [r FT.SEARCH acl_other *] 0] != 1} { error "FT.DEL did not update the other index" }
+  close $restricted
+  r ACL DELUSER search_del
+  set db1 [redis_connect localhost $port]
+  redis_command $db1 SELECT 1
+  redis_command $db1 SET acl:other:1 untouched
+  foreach cmd {{FT.DEL acl_docs acl:other:1} {FT.DROPINDEX acl_docs DD}} {
+    if {![catch {redis_command $db1 {*}$cmd} msg] || ![string match "*database 0*" $msg]} {
+      error "Expected DB rejection for $cmd, got $msg"
+    }
+  }
+  if {[redis_command $db1 GET acl:other:1] ne "untouched"} { error "Wrong DB modified" }
+  redis_command $db1 DEL acl:other:1
+  close $db1
+  r FT.DROPINDEX acl_docs DD
+  if {[r EXISTS acl:other:1] || [lindex [r FT.SEARCH acl_other *] 0] != 0} {
+    error "DROPINDEX DD did not remove the document from both indexes"
+  }
+  r FT.DROPINDEX acl_other
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

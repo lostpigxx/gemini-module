@@ -1,6 +1,7 @@
 #include "cluster_coordinator.h"
 #include "cluster_topology.h"
 #include "search_internal.h"
+#include "module_key_acl.h"
 #include "expr_engine.h"
 #include "search_rdb.h"
 
@@ -503,6 +504,20 @@ bool ApplyLocalCreate(RedisModuleCtx* ctx, const std::vector<std::string>& args,
   return true;
 }
 
+static bool DeleteDocumentKey(RedisModuleCtx* ctx, RedisModuleString* name) {
+  auto* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, name, REDISMODULE_WRITE));
+  if (!key) return false;
+  bool deleted = RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY &&
+                 RedisModule_DeleteKey(key) == REDISMODULE_OK;
+  RedisModule_CloseKey(key);
+  if (deleted) RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_GENERIC, "del", name);
+  return deleted;
+}
+
+static bool IsReplay(RedisModuleCtx* ctx) {
+  return RedisModule_GetContextFlags(ctx) & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING);
+}
+
 bool ApplyLocalDropIndex(RedisModuleCtx* ctx, const std::vector<std::string>& args,
                          bool is_cluster_mode, bool idempotent_missing, std::string& err_out) {
   if (args.empty() || args.size() > 2) {
@@ -529,7 +544,19 @@ bool ApplyLocalDropIndex(RedisModuleCtx* ctx, const std::vector<std::string>& ar
       return false;
     }
     if (delete_docs) {
+      std::shared_lock<std::shared_mutex> idx_lk(it->second->Mutex());
       doc_ids = it->second->doc_store.AllIds();
+      // Check the whole set before touching the index, aliases or any keys.
+      // Cluster requests were authorized by the coordinator before dispatch.
+      if (!is_cluster_mode && !IsReplay(ctx)) {
+        gemini::KeyAcl acl(ctx);
+        for (const auto& id : doc_ids) {
+          if (!acl.Allows(id, REDISMODULE_CMD_KEY_DELETE)) {
+            err_out = "NOPERM insufficient key permissions for FT.DROPINDEX DD";
+            return false;
+          }
+        }
+      }
     }
     StopBackgroundIndexing(ctx, idx_str);
     GetIndices().erase(it);
@@ -559,12 +586,7 @@ bool ApplyLocalDropIndex(RedisModuleCtx* ctx, const std::vector<std::string>& ar
 
   for (const auto& doc_id : doc_ids) {
     RedisModuleString* dk = RedisModule_CreateString(ctx, doc_id.data(), doc_id.size());
-    auto* dkey = static_cast<RedisModuleKey*>(
-        RedisModule_OpenKey(ctx, dk, REDISMODULE_WRITE));
-    if (dkey) {
-      RedisModule_DeleteKey(dkey);
-      RedisModule_CloseKey(dkey);
-    }
+    DeleteDocumentKey(ctx, dk);
     RedisModule_FreeString(ctx, dk);
   }
   return true;
@@ -626,6 +648,16 @@ int FtDropIndexCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   if (args.size() == 2 && !MatchArg(args[1], "DD")) {
     return RedisModule_ReplyWithError(ctx, "ERR unknown option, expected DD");
+  }
+
+  if (args.size() == 2) {
+    if (RedisModule_GetSelectedDb(ctx) != 0) {
+      return RedisModule_ReplyWithError(ctx, "ERR FT.DROPINDEX DD requires database 0");
+    }
+    if (gemini_search::ClusterManager::Instance().IsClusterMode() && !IsReplay(ctx) &&
+        !gemini::KeyAcl(ctx).CanWriteAllKeys()) {
+      return RedisModule_ReplyWithError(ctx, "NOPERM cluster FT.DROPINDEX DD requires write access to all keys");
+    }
   }
 
   std::string idx_str = ResolveAlias(args[0]);
@@ -1167,6 +1199,13 @@ int FtDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         ctx, "ERR FT.ADD/FT.DEL not supported in cluster mode, use HSET/JSON.SET");
   }
 
+  if (RedisModule_GetSelectedDb(ctx) != 0) {
+    return RedisModule_ReplyWithError(ctx, "ERR FT.DEL requires database 0");
+  }
+  if (!is_replay && !gemini::KeyAcl(ctx).Allows(argv[2], REDISMODULE_CMD_KEY_DELETE)) {
+    return RedisModule_ReplyWithError(ctx, "NOPERM insufficient key permissions for FT.DEL");
+  }
+
   std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
   std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
   auto it = GetIndices().find(idx_str);
@@ -1184,16 +1223,9 @@ int FtDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       deleted = true;
     }
   }
-  // Delete underlying Redis key if present (matches RediSearch FT.DEL semantics)
-  RedisModuleKey* key = static_cast<RedisModuleKey*>(
-      RedisModule_OpenKey(ctx, argv[2], REDISMODULE_WRITE));
-  if (key) {
-    if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
-      RedisModule_DeleteKey(key);
-      deleted = true;
-    }
-    RedisModule_CloseKey(key);
-  }
+  // Notification callbacks may re-enter the index table.
+  tbl_lk.unlock();
+  if (DeleteDocumentKey(ctx, argv[2])) deleted = true;
 
   if (deleted) {
     RedisModule_ReplicateVerbatim(ctx);

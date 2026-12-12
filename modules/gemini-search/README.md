@@ -22,7 +22,7 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
 |---|---|---|
 | `FT.CREATE index [ON HASH \| JSON] [PREFIX ...] [FILTER expr] SCHEMA ...` | `write deny-oom` | Create a search index and start initial/background indexing. |
 | `FT.ALTER index SCHEMA ADD field ...` | `write deny-oom` | Add new fields to an existing index schema. |
-| `FT.DROPINDEX index [DD]` | `write` | Drop an index (optionally delete indexed documents with `DD`). |
+| `FT.DROPINDEX index [DD]` | `write` | Drop an index. `DD` requires DB 0 and write access to every indexed key. Cluster-wide `DD` requires a global write grant in the root ACL selector. |
 | `FT.INFO index` | `readonly` | Return index schema, attributes, doc/term counts, memory usage (`inverted_sz_mb`, `vector_index_sz_mb`, `doc_table_size_mb`, `total_index_memory_sz_mb`), live stats (`number_of_uses`, `dialect_stats`, `total_indexing_time`), and indexing progress (`indexing`, `percent_indexed`). |
 | `FT._LIST` | `readonly` | List all active index names. |
 | `FT.ALIASADD alias index` | `write` | Create an alias pointing to an index. |
@@ -47,7 +47,7 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
 | Command | Flags | Description |
 |---|---|---|
 | `FT.ADD index doc_id score [PAYLOAD payload] FIELDS field value [...]` | `write deny-oom` | Directly index a document (legacy API). |
-| `FT.DEL index doc_id [DD]` | `write` | Remove a document from an index and delete the underlying Redis key (returns `1` if deleted, `0` otherwise). |
+| `FT.DEL index doc_id [DD]` | `write` | In DB 0, remove a document and delete its key with the caller’s write permission (returns `1` if deleted, `0` otherwise). |
 
 ### Autocomplete, Spellcheck, Dictionaries & Synonyms
 
