@@ -978,47 +978,87 @@ test_assert "Data survives BGSAVE + restart" {
 
 puts "\n=== AOF persistence ==="
 
-test_assert "Data survives AOF rewrite + restart" {
-  global redis_fd port module_path test_dir
-
-  # Restart server with AOF enabled
-  catch {redis_command $redis_fd SHUTDOWN NOSAVE}
-  catch {close $redis_fd}
-  wait_port_closed localhost $port
-
-  # Cleanup old AOF/RDB inside isolated test_dir
-  catch {file delete -force $test_dir/bloom_tcl_test.rdb}
-  catch {file delete -force $test_dir/appendonlydir}
-
-  set redis_fd [start_redis $port $::test_dir bloom_tcl_test.rdb --appendonly yes]
-
-  r DEL aof_test
-  r BF.RESERVE aof_test 0.01 100
-  for {set i 0} {$i < 50} {incr i} {
-    r BF.ADD aof_test "aof_item_$i"
+# A header-only import exercises the zero cursor. A multi-layer import with
+# the first layer present checks that COPY and reload preserve non-zero cursors.
+proc begin_bloom_import {src dst cursor} {
+  r DEL $src $dst
+  r BF.RESERVE $src 0.001 10
+  for {set i 0} {$i < 100} {incr i} { r BF.ADD $src "persist:$i" }
+  for {set i 0} {$i <= $cursor} {incr i} {
+    r BF.LOADCHUNK $dst {*}[r BF.SCANDUMP $src $i]
   }
-
-  r BGREWRITEAOF
-  wait_persistence_idle aof_rewrite_in_progress
-
-  # Restart
-  catch {redis_command $redis_fd SHUTDOWN NOSAVE}
-  catch {close $redis_fd}
-  wait_port_closed localhost $port
-
-  set redis_fd [start_redis $port $::test_dir bloom_tcl_test.rdb --appendonly yes]
-
-  set card [r BF.CARD aof_test]
-  if {$card != 50} { error "Card=$card after AOF restart, expected 50" }
-
-  for {set i 0} {$i < 50} {incr i} {
-    set exists [r BF.EXISTS aof_test "aof_item_$i"]
-    if {$exists != 1} { error "False negative for aof_item_$i after AOF restart" }
+}
+proc finish_bloom_import {src dst cursor} {
+  if {![catch {r BF.EXISTS $dst persist:0} err] || $err ne "ERR filter is being loaded"} {
+    error "$dst did not retain the loading state: $err"
   }
+  set next [expr {$cursor + 1}]
+  while {1} {
+    lassign [r BF.SCANDUMP $src $next] next bytes
+    if {!$next} break
+    r BF.LOADCHUNK $dst $next $bytes
+  }
+  if {[r DEBUG DIGEST-VALUE $src] ne [r DEBUG DIGEST-VALUE $dst]} { error "Incomplete import of $dst" }
+  if {![r BF.EXISTS $dst persist:99]} { error "Missing item in $dst" }
+}
 
-  # Disable AOF and clean up for subsequent tests
-  r CONFIG SET appendonly no
-  catch {file delete -force $test_dir/appendonlydir}
+test_assert "BF.LOADCHUNK resumes after header reload, COPY, DUMP/RESTORE and multi-layer reload" {
+  begin_bloom_import progress_src progress_dst 0
+  r DEBUG RELOAD
+  r BF.LOADCHUNK progress_dst {*}[r BF.SCANDUMP progress_src 1]
+  r COPY progress_dst progress_copy
+  r RESTORE progress_restore 0 [r DUMP progress_dst]
+  r DEBUG RELOAD
+  foreach dst {progress_dst progress_copy progress_restore} { finish_bloom_import progress_src $dst 1 }
+}
+
+foreach preamble {yes no} {
+  test_assert "Data and partial imports survive AOF rewrite + restart (preamble $preamble)" {
+    global redis_fd port module_path test_dir
+
+    # Restart server with AOF enabled
+    catch {redis_command $redis_fd SHUTDOWN NOSAVE}
+    catch {close $redis_fd}
+    wait_port_closed localhost $port
+
+    # Cleanup old AOF/RDB inside isolated test_dir
+    catch {file delete -force $test_dir/bloom_tcl_test.rdb}
+    catch {file delete -force $test_dir/appendonlydir}
+
+    set redis_fd [start_redis $port $::test_dir bloom_tcl_test.rdb --appendonly yes]
+
+    r DEL aof_test
+    r BF.RESERVE aof_test 0.01 100
+    for {set i 0} {$i < 50} {incr i} {
+      r BF.ADD aof_test "aof_item_$i"
+    }
+
+    begin_bloom_import aof_src aof_dst 1
+    r CONFIG SET aof-use-rdb-preamble $preamble
+    r BGREWRITEAOF
+    wait_persistence_idle aof_rewrite_in_progress
+    if {![string match "*aof_last_bgrewrite_status:ok*" [r INFO persistence]]} { error "AOF rewrite failed" }
+
+    # Restart
+    catch {redis_command $redis_fd SHUTDOWN NOSAVE}
+    catch {close $redis_fd}
+    wait_port_closed localhost $port
+
+    set redis_fd [start_redis $port $::test_dir bloom_tcl_test.rdb --appendonly yes]
+
+    finish_bloom_import aof_src aof_dst 1
+    set card [r BF.CARD aof_test]
+    if {$card != 50} { error "Card=$card after AOF restart, expected 50" }
+
+    for {set i 0} {$i < 50} {incr i} {
+      set exists [r BF.EXISTS aof_test "aof_item_$i"]
+      if {$exists != 1} { error "False negative for aof_item_$i after AOF restart" }
+    }
+
+    # Disable AOF and clean up for subsequent tests
+    r CONFIG SET appendonly no
+    catch {file delete -force $test_dir/appendonlydir}
+  }
 }
 
 puts "\n=== Resource limits (BUG-04) ==="
@@ -1964,6 +2004,7 @@ puts "\n=== Replication (master/replica) ==="
 test_assert "Bloom data replicates to a replica" {
   global port module_path
 
+  begin_bloom_import sync_src sync_dst 0
   # Start a replica
   set rep_port [find_free_port]
   set rep_dir [file join $::test_dir rep]
@@ -1972,6 +2013,7 @@ test_assert "Bloom data replicates to a replica" {
     --replicaof 127.0.0.1 $port]
   set failed [catch {
     wait_replica_link $rep_fd
+    finish_bloom_import sync_src sync_dst 0
     r DEL repl_test repl_cf repl_cms repl_topk repl_td
     r BF.RESERVE repl_test 0.01 200
     for {set i 0} {$i < 50} {incr i} {
@@ -1989,6 +2031,9 @@ test_assert "Bloom data replicates to a replica" {
     # Wait for replication to catch up
     if {[r WAIT 1 5000] < 1} { error "Replica did not acknowledge writes" }
 
+    if {[redis_command $rep_fd DEBUG DIGEST-VALUE sync_dst] ne [r DEBUG DIGEST-VALUE sync_src]} {
+      error "Replica lost BF.LOADCHUNK progress across full sync"
+    }
     # Verify on replica
     set rep_card [redis_command $rep_fd BF.CARD repl_test]
     set all_found 1

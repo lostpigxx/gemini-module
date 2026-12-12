@@ -35,7 +35,8 @@ ScalingBloomFilter::ScalingBloomFilter(ScalingBloomFilter&& other) noexcept
       numLayers_(other.numLayers_),
       layerCapacity_(other.layerCapacity_),
       flags_(other.flags_),
-      expansionFactor_(other.expansionFactor_) {
+      expansionFactor_(other.expansionFactor_),
+      chunksLoaded_(other.chunksLoaded_) {
   other.layers_ = nullptr;
   other.numLayers_ = 0;
   other.layerCapacity_ = 0;
@@ -52,6 +53,7 @@ ScalingBloomFilter& ScalingBloomFilter::operator=(ScalingBloomFilter&& other) no
     layerCapacity_ = other.layerCapacity_;
     flags_ = other.flags_;
     expansionFactor_ = other.expansionFactor_;
+    chunksLoaded_ = other.chunksLoaded_;
     other.layers_ = nullptr;
     other.numLayers_ = 0;
     other.layerCapacity_ = 0;
@@ -223,6 +225,7 @@ void ScalingBloomFilter::SetLayer(size_t index, FilterLayer&& layer) {
 ScalingBloomFilter* ScalingBloomFilter::Clone() const {
   auto* clone = FromRdbShell({totalItems_, numLayers_, flags_, expansionFactor_});
   if (!clone) return nullptr;
+  clone->chunksLoaded_ = chunksLoaded_;
 
   for (size_t i = 0; i < numLayers_; i++) {
     auto clonedLayer = layers_[i].bloom.Clone();

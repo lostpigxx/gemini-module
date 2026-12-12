@@ -155,8 +155,11 @@ std::optional<BloomLayer> BloomLayer::FromWireMeta(const WireLayerMeta& meta, Bl
 void ScalingBloomFilter::WriteTo(RdbWriter& w) const {
   w.PutUint(totalItems_);
   w.PutUint(numLayers_);
-  w.PutUint(ToUnderlying(flags_) & kPersistentFlagsMask);
+  // Only incomplete imports use this extension. Completed filters retain the
+  // RedisBloom layout and SCANDUMP headers never carry the loading flag.
+  w.PutUint(ToUnderlying(flags_) & (kPersistentFlagsMask | ToUnderlying(BloomFlags::Loading)));
   w.PutUint(expansionFactor_);
+  if (IsLoading()) w.PutUint(chunksLoaded_);
 
   for (const auto& layer : Layers()) {
     layer.bloom.WriteTo(w);
@@ -173,6 +176,11 @@ ScalingBloomFilter* ScalingBloomFilter::ReadFrom(RdbReader& r, int encver) {
     ? r.GetUint()
     : ToUnderlying(BloomFlags::Use64Bit | BloomFlags::NoRound);
 
+  const bool loading = (rawFlags & ToUnderlying(BloomFlags::Loading)) != 0;
+  if (loading) {
+    if (encver != kCurrentEncVer) return nullptr;
+    rawFlags &= ~static_cast<uint64_t>(ToUnderlying(BloomFlags::Loading));
+  }
   if (rawFlags > UINT_MAX || !ValidateFlags(static_cast<unsigned>(rawFlags)))
     return nullptr;
   shell.flags = FromUnderlying(static_cast<unsigned>(rawFlags));
@@ -188,8 +196,15 @@ ScalingBloomFilter* ScalingBloomFilter::ReadFrom(RdbReader& r, int encver) {
   if (!HasFlag(shell.flags, BloomFlags::FixedSize) && shell.expansionFactor == 0)
     return nullptr;
 
+  const uint64_t loaded = loading ? r.GetUint() : 0;
+  if (!r.Ok() || loaded >= shell.numLayers) return nullptr;
+
   auto* filter = FromRdbShell(shell);
   if (!filter) return nullptr;
+  if (loading) {
+    filter->SetLoading();
+    filter->chunksLoaded_ = static_cast<size_t>(loaded);
+  }
 
   uint64_t itemSum = 0;
   uint64_t totalDataSize = 0;
@@ -346,11 +361,6 @@ void RdbSaveBloom(RedisModuleIO* rdb, void* value) {
 
 void AofRewriteBloom(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   auto* filter = static_cast<ScalingBloomFilter*>(value);
-  if (filter->IsLoading()) {
-    RedisModule_LogIOError(aof, "warning",
-      "GeminiBloom: skipping AOF rewrite of partially loaded filter");
-    return;
-  }
 
   size_t hdrBytes = ComputeHeaderSize(*filter);
   auto* hdrBuf = static_cast<char*>(RMAlloc(hdrBytes));
@@ -365,7 +375,9 @@ void AofRewriteBloom(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   RMFree(hdrBuf);
 
   long long cursor = 2;
-  for (const auto& layer : filter->Layers()) {
+  auto layers = filter->Layers();
+  if (filter->IsLoading()) layers = layers.first(filter->ChunksLoaded());
+  for (const auto& layer : layers) {
     RedisModule_EmitAOF(aof, "BF.LOADCHUNK", "slb", key, cursor++,
       reinterpret_cast<const char*>(layer.bloom.GetBitArray()),
       layer.bloom.GetDataSize());
@@ -399,6 +411,9 @@ void DigestBloom(RedisModuleDigest* digest, void* value) {
     static_cast<long long>(ToUnderlying(filter->Flags()) & kPersistentFlagsMask));
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(filter->ExpansionFactor()));
 
+  if (filter->IsLoading()) {
+    RedisModule_DigestAddLongLong(digest, static_cast<long long>(filter->ChunksLoaded()));
+  }
   for (const auto& layer : filter->Layers()) {
     RedisModule_DigestAddLongLong(digest, static_cast<long long>(layer.itemCount));
     RedisModule_DigestAddLongLong(digest, static_cast<long long>(layer.bloom.GetCapacity()));

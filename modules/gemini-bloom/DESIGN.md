@@ -393,7 +393,7 @@ modules/gemini-bloom/
 - `RawBits(2)`: 原始位模式（不通过 RDB/wire 校验接受）
 - `Use64Bit(4)`: 使用 64-bit hash
 - `FixedSize(8)`: 禁止自动扩容
-- `Loading(16)`: LOADCHUNK 正在加载中（runtime-only，不持久化，序列化时通过 `kPersistentFlagsMask` 剥离）
+- `Loading(16)`: LOADCHUNK 正在加载中（仅未完成导入时写入 RDB，SCANDUMP 头始终剥离此标记）
 
 ### 4.4 内存管理
 
@@ -547,7 +547,8 @@ LOADCHUNK key N+1 <layerN_bits>
 **Loading 状态约束：**
 - Loading 状态的 key：所有读写命令（BF.EXISTS/ADD/MADD/INSERT/INFO/CARD/SCANDUMP）返回 `ERR filter is being loaded`
 - 已完成的 key：LOADCHUNK cursor>1 返回 `ERR received bad data`，不可被覆写
-- Loading 标记是 runtime-only flag（`BloomFlags::Loading`），不会持久化到 RDB/wire 格式
+- 导入未完成时，RDB 在 flags 中保留 Loading 位，并在 expansion 后写入已接收的数据层数。重启、全量同步、DUMP/RESTORE 和 COPY 后均可从下一层继续。纯命令 AOF 重写只输出头部和已收到的层。
+- 已完成的过滤器沿用原有 RDB 格式。未完成的过滤器使用 Gemini 扩展，请在降级或迁移到 RedisBloom 前完成导入。旧版已保存的不完整快照缺少进度信息，需要从源数据重新导入。
 
 这保证了已插入数据的 Bloom Filter 不会被 LOADCHUNK 覆写破坏（避免 false negative）。
 
@@ -612,7 +613,7 @@ RDB 文件、LOADCHUNK payload 均视为非信任输入：
 |---|---|---|---|
 | BloomLayer 单元测试 | GTest (`bloom_filter_test`) | 30 | 单层 Bloom Filter 核心逻辑、hash 函数、flags、Clone |
 | ScalingBloomFilter 单元测试 | GTest (`sb_chain_test`) | 23 | 多层管理、扩容、固定大小、loading 状态、极端参数、Clone |
-| RDB/wire 序列化测试 | GTest (`bloom_rdb_test` + `bloom_fuzz_test`) | 69+ & Fuzz | 序列化 round-trip、恶意输入拒绝、逐字节截断/篡改 Fuzz、encver 兼容、loading flag 剥离、digest/copy/defrag callbacks |
+| RDB/wire 序列化测试 | GTest (`bloom_rdb_test` + `bloom_fuzz_test`) | 69+ & Fuzz | 序列化 round-trip、恶意输入拒绝、逐字节截断/篡改 Fuzz、encver 兼容、RDB 加载进度与 wire 标记隔离、digest/copy/defrag callbacks |
 | 集成测试 | TCL (`bloom_test.tcl`) | ~185 | 完整命令语义、Redis 持久化、loading 状态保护、模块配置、通用命令（RENAME/COPY/DUMP/RESTORE/MULTI/Lua）、FP rate |
 | 对照测试 | Python (`ci/bloom_compat_test.py`) | 12 场景 | 与 RedisBloom 2.6.25 逐条对比 `BF.*` 返回值（RESP2 + RESP3） |
 | SDK 兼容测试 | Python (`ci/sdk_compat_test.py`) | 全 5 子模块 | `redis-py` 高层 API 端到端验证（RESP2 + RESP3） |
