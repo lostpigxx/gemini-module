@@ -426,7 +426,9 @@ TEST(BloomWire, LayerMetaRoundTrip) {
 
   WireLayerMeta meta = layer->ToWireMeta(42);
   EXPECT_EQ(meta.itemCount, 42u);
-  EXPECT_EQ(meta.capacity, layer->GetCapacity());
+  // GTest binds references, but the packed wire fields may be unaligned.
+  const uint64_t capacity = meta.capacity;
+  EXPECT_EQ(capacity, layer->GetCapacity());
   EXPECT_DOUBLE_EQ(meta.fpRate, layer->GetFpRate());
   EXPECT_EQ(meta.hashCount, layer->GetHashCount());
   EXPECT_EQ(meta.totalBits, layer->GetTotalBits());
@@ -1220,7 +1222,8 @@ TEST(BloomWire, RejectsDataSizeMismatch) {
 
   auto* meta = reinterpret_cast<WireLayerMeta*>(
     buf.data() + sizeof(WireFilterHeader));
-  ASSERT_GT(meta[0].dataSize, 1u);
+  const uint64_t data_size = meta[0].dataSize;
+  ASSERT_GT(data_size, 1u);
   meta[0].dataSize -= 1;
 
   auto* loaded = DeserializeHeader(buf.data(), buf.size());
