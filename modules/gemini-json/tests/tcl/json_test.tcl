@@ -216,6 +216,29 @@ puts "Connected.\n"
 
 puts "=== JSON.SET / JSON.GET ==="
 
+test_assert "JSON key specs and read-only ACL" {
+  global port
+  r JSON.SET perm:a $ 1
+  r JSON.SET perm:b $ 2
+  r ACL SETUSER json_reader reset on >readerpass +@all %R~perm:*
+  set reader [redis_connect localhost $port]
+  redis_command $reader AUTH json_reader readerpass
+  set got [redis_command $reader JSON.MGET perm:a perm:b .]
+  set denied [catch {redis_command $reader JSON.MSET perm:a $ 3 perm:b $ 4} err]
+  close $reader
+  r ACL DELUSER json_reader
+  if {$got ne "1 2" || !$denied || ![string match "*NOPERM*" $err]} {error "unexpected JSON ACL result"}
+  foreach {cmd access} {
+    {JSON.MGET perm:a perm:b .} RO
+    {JSON.MSET perm:a $ 3 perm:b $ 4} RW
+  } {
+    set keys [r COMMAND GETKEYSANDFLAGS {*}$cmd]
+    if {[llength $keys] != 2 || [lindex $keys 1 0] ne "perm:b" ||
+        [lsearch -exact [lindex $keys 1 1] $access] < 0} {error "invalid key specs: $keys"}
+  }
+  r DEL perm:a perm:b
+}
+
 test "JSON.SET root object" {
   r JSON.SET doc1 $ {{"name":"Alice","age":30}}
 } {OK}

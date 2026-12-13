@@ -1,4 +1,5 @@
 #include "json_commands.h"
+#include "module_key_spec.h"
 #include "json_type.h"
 #include "json_value.h"
 #include "json_parse.h"
@@ -2024,6 +2025,14 @@ int RegisterJsonCommands(RedisModuleCtx* ctx) {
     if (RedisModule_CreateCommand(ctx, cmd.name, cmd.handler, cmd.flags,
                                   cmd.firstkey, cmd.lastkey, cmd.keystep) ==
         REDISMODULE_ERR) {
+      return REDISMODULE_ERR;
+    }
+    uint64_t flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
+    if (std::strstr(cmd.flags, "write")) {
+      flags = REDISMODULE_CMD_KEY_RW |
+              (cmd.handler == CmdDel ? REDISMODULE_CMD_KEY_DELETE : REDISMODULE_CMD_KEY_UPDATE);
+    }
+    if (gemini::SetRangeKeySpec(ctx, cmd.name, cmd.firstkey, cmd.lastkey, cmd.keystep, flags) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
   }

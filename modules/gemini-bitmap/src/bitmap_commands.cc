@@ -1,4 +1,5 @@
 #include "bitmap_commands.h"
+#include "module_key_spec.h"
 
 #include <charconv>
 #include <climits>
@@ -730,12 +731,17 @@ int CmdJaccard(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (RedisModule_IsKeysPositionRequest && RedisModule_IsKeysPositionRequest(ctx)) {
     if (argc >= 4) {
-      RedisModule_KeyAtPos(ctx, 2);
+      auto report = [ctx](int pos, int flags) {
+        if (RedisModule_KeyAtPosWithFlags) RedisModule_KeyAtPosWithFlags(ctx, pos, flags);
+        else RedisModule_KeyAtPos(ctx, pos);
+      };
+      report(2, REDISMODULE_CMD_KEY_OW | REDISMODULE_CMD_KEY_UPDATE);
+      const int read_flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
       BitmapOpType op;
       if (ParseOpType(argv[1], true, &op) && op == BitmapOpType::kNot) {
-        RedisModule_KeyAtPos(ctx, 3);
+        report(3, read_flags);
       } else {
-        for (int i = 3; i < argc; i++) RedisModule_KeyAtPos(ctx, i);
+        for (int i = 3; i < argc; i++) report(i, read_flags);
       }
     }
     return REDISMODULE_OK;
@@ -967,26 +973,8 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 }
 
 // Helper to register Redis 7 / Valkey 9 KeySpecs for multi-key commands.
-int RegisterMultiKeySpecs(RedisModuleCtx* ctx) {
+int RegisterOpInfo(RedisModuleCtx* ctx) {
   if (!RedisModule_GetCommand || !RedisModule_SetCommandInfo) return REDISMODULE_OK;
-
-  // RB.OPCARD <op> k1 [k2 ...]
-  if (RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, "RB.OPCARD")) {
-    static RedisModuleCommandKeySpec kSpecs[2] = {};
-    kSpecs[0].flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
-    kSpecs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-    kSpecs[0].bs.index.pos = 2;
-    kSpecs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
-    kSpecs[0].fk.range.lastkey = -1;
-    kSpecs[0].fk.range.keystep = 1;
-    kSpecs[0].fk.range.limit = 0;
-
-    RedisModuleCommandInfo info = {};
-    info.version = REDISMODULE_COMMAND_INFO_VERSION;
-    info.arity = -3;
-    info.key_specs = kSpecs;
-    if (RedisModule_SetCommandInfo(cmd, &info) == REDISMODULE_ERR) return REDISMODULE_ERR;
-  }
 
   // RB.OP <op> dest k1 [k2 ...]
   // NOTE: Do NOT attach a static FK_RANGE(pos=3..-1) key_spec here, because
@@ -1051,6 +1039,17 @@ int RegisterBitmapCommands(RedisModuleCtx* ctx) {
     if (RedisModule_CreateCommand(ctx, d.name, d.fn, d.flags, d.firstkey, d.lastkey, d.keystep) == REDISMODULE_ERR) {
       return REDISMODULE_ERR;
     }
+    if (d.fn != CmdOp) {
+      uint64_t flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
+      if (std::strstr(d.flags, "write")) {
+        flags = (d.fn == CmdImport ? REDISMODULE_CMD_KEY_OW : REDISMODULE_CMD_KEY_RW) |
+                REDISMODULE_CMD_KEY_UPDATE;
+      }
+      if (gemini::SetRangeKeySpec(ctx, d.name, d.firstkey, d.lastkey, d.keystep, flags,
+                                  d.fn == CmdOpCard ? -3 : 0) != REDISMODULE_OK) {
+        return REDISMODULE_ERR;
+      }
+    }
     if (RedisModule_GetCommand && RedisModule_SetCommandACLCategories) {
       if (RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, d.name)) {
         bool is_write = (std::strstr(d.flags, "write") != nullptr);
@@ -1061,7 +1060,7 @@ int RegisterBitmapCommands(RedisModuleCtx* ctx) {
       }
     }
   }
-  return RegisterMultiKeySpecs(ctx);
+  return RegisterOpInfo(ctx);
 }
 
 }  // namespace gemini_bitmap

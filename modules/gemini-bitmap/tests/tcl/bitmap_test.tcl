@@ -481,6 +481,20 @@ set lua_res [redis_command $fd EVAL {
 } 2 bm_lua_src bm_lua_not]
 assert_eq "Lua EVAL with RB.ADD + RB.OP NOT + RB.OPCARD" $lua_res "6"
 
+redis_command $fd ACL SETUSER rb_reader reset on >readerpass +@all %R~s* %W~dst:*
+set rd [redis_connect 127.0.0.1 $port]
+redis_command $rd AUTH rb_reader readerpass
+assert_eq "read-only source" [redis_command $rd RB.CARD s1] [redis_command $fd RB.CARD s1]
+assert_eq "separate source and destination access" [redis_command $rd RB.OP AND dst:1 s1 s2] 51
+assert_err "cannot modify read-only key" {redis_command $rd RB.ADD s1 1} "*NOPERM*"
+set specs [redis_command $fd COMMAND GETKEYSANDFLAGS RB.OP NOT dst:1 s1 MIN 1 MAX 5]
+assert_eq "NOT only reports two keys" [llength $specs] 2
+assert_eq "NOT destination overwrite" [lindex $specs 0 1 0] OW
+assert_eq "NOT source read" [lindex $specs 1 1 0] RO
+close $rd
+redis_command $fd ACL DELUSER rb_reader
+redis_command $fd DEL dst:1
+
 # ACL enforcement: readonly user & key-restricted user (including RB.OP NOT getkeys-api)
 assert_eq "ACL create ro_user" [redis_command $fd ACL SETUSER ro_user on >ropass +@read -@write ~*] "OK"
 assert_eq "ACL create k_user" [redis_command $fd ACL SETUSER k_user on >kpass +@all ~acl:*] "OK"
