@@ -3633,6 +3633,28 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   set r_live [redis_command $rep_fd FT.SEARCH p41rep "live" WITHPAYLOADS NOCONTENT]
   set r_hash [redis_command $rep_fd FT.SEARCH p41hash "streamed" NOCONTENT]
 
+  # Primary-only traffic must keep the replica index alive. Replica-only
+  # traffic must not keep it alive after the primary expires it.
+  r FT.CREATE p41tmp ON HASH PREFIX 1 p41h: TEMPORARY 1 SCHEMA name TEXT
+  for {set i 0} {$i < 11} {incr i} {
+    after 200
+    r FT.SEARCH p41tmp "*" NOCONTENT
+  }
+  set alive [expr {![catch {redis_command $rep_fd FT.SEARCH p41tmp "*" NOCONTENT}]}]
+  set expired 0
+  for {set i 0} {$i < 18} {incr i} {
+    after 200
+    if {[catch {redis_command $rep_fd FT.SEARCH p41tmp "*" NOCONTENT} why]} {
+      set expired [string match "*index not found*" $why]
+      break
+    }
+  }
+  set kept_doc [redis_command $rep_fd EXISTS p41h:1]
+  r FT.CREATE p41tmp SCHEMA changed TAG
+  r WAIT 1 2000
+  set recreated [redis_command $rep_fd FT.INFO p41tmp]
+  r FT.DROPINDEX p41tmp
+
   catch {redis_command $rep_fd SHUTDOWN NOSAVE}
   catch {close $rep_fd}
   file delete -force "/tmp/$rep_rdb" $rep_log
@@ -3642,6 +3664,9 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   r FT.DROPINDEX p41hash
   r DEL p41h:1
 
+  if {!$alive || !$expired || !$kept_doc || ![string match "*changed*" $recreated]} {
+    error "TEMPORARY replication mismatch: alive=$alive expired=$expired kept=$kept_doc info=$recreated"
+  }
   if {[lindex $r_live 0] != 1 || [lindex $r_live 1] ne "d3" || [lindex $r_live 2] ne "pl3"} {
     error "Live FT.ADD replication mismatch on replica: $r_live"
   }

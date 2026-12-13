@@ -153,9 +153,10 @@ static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   // 1. Purge idle aggregation cursors
   PurgeExpiredCursors(now_ms);
 
-  // 2. Drop expired TEMPORARY indices
+  // Replica reads must not independently extend or expire an index.
+  const int flags = RedisModule_GetContextFlags(ctx);
   std::vector<std::string> expired;
-  {
+  if ((flags & REDISMODULE_CTX_FLAGS_MASTER) && !(flags & REDISMODULE_CTX_FLAGS_LOADING)) {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
     for (const auto& [name, entry_ptr] : GetIndices()) {
       if (!entry_ptr) continue;
@@ -169,18 +170,13 @@ static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
     }
   }
   for (const auto& name : expired) {
-    StopBackgroundIndexing(ctx, name);
-    {
-      std::unique_lock<std::shared_mutex> lk(GetIndicesMutex());
-      RemoveIndexCursors(name);
-      GetIndices().erase(name);
-    }
-    {
-      std::unique_lock<std::shared_mutex> alk(GetAliasesMutex());
-      auto& aliases = GetAliases();
-      for (auto ait = aliases.begin(); ait != aliases.end(); ) {
-        if (ait->second == name) ait = aliases.erase(ait);
-        else ++ait;
+    std::string err;
+    const bool cluster = gemini_search::ClusterManager::Instance().IsClusterMode();
+    if (ApplyLocalDropIndex(ctx, {name}, cluster, false, err)) {
+      // No DD: expiration only removes the index, aliases and cursors.
+      ReplicateDdlCommand(ctx, "FT.DROPINDEX", {name});
+      if (cluster) {
+        SetPersistedSchemaEpoch(gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
       }
     }
   }

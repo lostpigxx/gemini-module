@@ -18,6 +18,12 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
 
 ### Index Management
 
+For `TEMPORARY <seconds>`, the primary checks the idle time once a second.
+Queries on the primary refresh the idle timer. Reads served by replicas do not extend
+the primary's deadline. Expiration propagates `FT.DROPINDEX` without `DD` to replicas
+and AOF, keeping the underlying document keys. In cluster mode each primary
+tracks its own shard's activity.
+
 | Command | Flags | Description |
 |---|---|---|
 | `FT.CREATE index [ON HASH \| JSON] [PREFIX ...] [FILTER expr] SCHEMA ...` | `write deny-oom` | Create a search index and start initial/background indexing. |
