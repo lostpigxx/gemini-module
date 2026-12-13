@@ -1,4 +1,5 @@
 #include "cluster_rpc.h"
+#include "replay_nonce_cache.h"
 
 #include <arpa/inet.h>
 #include <csignal>
@@ -17,6 +18,25 @@
 #include <vector>
 
 using namespace gemini_search;
+
+TEST(ClusterRpcTest, NonceExpiryHandlesSkewAndReusedIds) {
+  ReplayNonceCache cache;
+  EXPECT_TRUE(cache.Check(50000, 51000, 1, true));
+  EXPECT_TRUE(cache.Check(50000, 20000, 2, true));
+  EXPECT_FALSE(cache.Check(50000, 50000, 2, true));
+  EXPECT_TRUE(cache.Check(50001, 50001, 2, true));
+  for (uint64_t i = 3; i < 10003; ++i) {
+    ASSERT_TRUE(cache.Check(50001, 20800, i, true));
+  }
+  EXPECT_EQ(cache.Size(), 10002u);
+  EXPECT_FALSE(cache.Check(51000, 51000, 2, true));
+  EXPECT_EQ(cache.Size(), 2u);
+  EXPECT_FALSE(cache.Check(81000, 81000, 1, true));
+  EXPECT_TRUE(cache.Check(81001, 81001, 1, true));
+  EXPECT_TRUE(cache.Check(82000, 82000, 3, false));
+  EXPECT_TRUE(cache.Check(82000, 82000, 3, true));
+  EXPECT_FALSE(cache.Check(82000, std::numeric_limits<int64_t>::min(), 4, true));
+}
 
 TEST(ClusterRpcTest, PingPongRoundTripAndEphemeralFallback) {
   ClusterRpcServer srv1;

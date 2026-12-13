@@ -1,4 +1,5 @@
 #include "cluster_rpc.h"
+#include "replay_nonce_cache.h"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -454,7 +455,6 @@ bool ConstantTimeEqBytes(const uint8_t* a, const uint8_t* b, size_t n) {
 }
 
 constexpr size_t kRpcAuthReplayHdrBytes = 16;  // uint64_t epoch_ms + uint64_t nonce
-constexpr int64_t kRpcAuthReplayWindowMs = 30000;
 
 int64_t NowEpochMs() {
   using namespace std::chrono;
@@ -474,32 +474,8 @@ uint64_t NextRpcAuthNonce() {
 }
 
 bool CheckAndRecordReplayNonce(int64_t ts_ms, uint64_t nonce, bool check_dedup) {
-  int64_t now_ms = NowEpochMs();
-  if (std::llabs(now_ms - ts_ms) > kRpcAuthReplayWindowMs) {
-    return false;
-  }
-  if (!check_dedup) return true;
-
-  static std::mutex replay_mu;
-  static std::unordered_map<uint64_t, int64_t> seen_nonces;
-  std::lock_guard<std::mutex> lk(replay_mu);
-  if (seen_nonces.size() > 4096) {
-    for (auto it = seen_nonces.begin(); it != seen_nonces.end();) {
-      if (now_ms - it->second > kRpcAuthReplayWindowMs) {
-        it = seen_nonces.erase(it);
-      } else {
-        ++it;
-      }
-    }
-  }
-  auto [it, inserted] = seen_nonces.emplace(nonce, ts_ms);
-  if (!inserted) {
-    if (now_ms - it->second <= kRpcAuthReplayWindowMs) {
-      return false;  // Replay detected within window
-    }
-    it->second = ts_ms;
-  }
-  return true;
+  static ReplayNonceCache cache;
+  return cache.Check(NowEpochMs(), ts_ms, nonce, check_dedup);
 }
 
 bool EncodeAuthenticatedFrame(RpcOpCode opcode, uint16_t flags, uint64_t request_id,
