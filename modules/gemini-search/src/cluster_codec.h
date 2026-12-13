@@ -307,6 +307,7 @@ struct RpcSearchPhase1Request {
   bool nostopwords = false;
   bool inorder = false;
   int32_t slop = 0;
+  bool has_slop = false;
   int32_t dialect = 2;
   uint8_t scorer = 0;
   bool has_language = false;

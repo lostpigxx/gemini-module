@@ -514,6 +514,7 @@ TEST(ClusterCodecTest, SearchPhase1AndFetchDocsRoundTripAndFuzz) {
   p1_req.verbatim = false;
   p1_req.nostopwords = true;
   p1_req.inorder = true;
+  p1_req.has_slop = true;
   p1_req.slop = 2;
   p1_req.dialect = 2;
   p1_req.scorer = 1;
@@ -548,6 +549,19 @@ TEST(ClusterCodecTest, SearchPhase1AndFetchDocsRoundTripAndFuzz) {
   EXPECT_TRUE(std::isinf(p1_req_out.numeric_filters[0].min));
   EXPECT_TRUE(p1_req_out.has_geofilter);
   EXPECT_DOUBLE_EQ(p1_req_out.geofilter_radius, 10.5);
+  EXPECT_TRUE(p1_req_out.has_slop);
+  EXPECT_EQ(p1_req_out.slop, 2);
+  for (bool enabled : {true, false}) {
+    auto zero = p1_req;
+    zero.has_slop = enabled;
+    zero.slop = 0;
+    std::string encoded;
+    EncodeSearchPhase1Request(zero, encoded);
+    RpcSearchPhase1Request decoded;
+    ASSERT_TRUE(DecodeSearchPhase1Request(encoded, decoded));
+    EXPECT_EQ(decoded.has_slop, enabled);
+    EXPECT_EQ(decoded.slop, 0);
+  }
 
   RpcSearchPhase1Response p1_resp;
   p1_resp.ok = true;

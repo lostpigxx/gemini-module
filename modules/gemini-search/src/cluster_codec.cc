@@ -873,7 +873,9 @@ void EncodeSearchPhase1Request(const RpcSearchPhase1Request& req, std::string& o
   w.WriteBool(req.verbatim);
   w.WriteBool(req.nostopwords);
   w.WriteBool(req.inorder);
-  w.WriteVarInt(static_cast<int64_t>(req.slop));
+  // Preserve the legacy wire encoding for omitted and positive SLOP.
+  // An explicit zero uses the previously invalid value -1.
+  w.WriteVarInt(req.has_slop && req.slop == 0 ? -1 : static_cast<int64_t>(req.slop));
   w.WriteVarInt(static_cast<int64_t>(req.dialect));
   w.WriteU8(req.scorer);
   w.WriteBool(req.has_language);
@@ -930,9 +932,10 @@ bool DecodeSearchPhase1Request(std::string_view data, RpcSearchPhase1Request& ou
       !r.ReadBool(out.nostopwords) || !r.ReadBool(out.inorder)) {
     return false;
   }
-  if (!r.ReadVarInt(slop) || slop < 0 || slop > 1000000) return false;
+  if (!r.ReadVarInt(slop) || slop < -1 || slop > 1000000) return false;
   if (!r.ReadVarInt(dialect) || dialect < 0 || dialect > 100) return false;
-  out.slop = static_cast<int32_t>(slop);
+  out.has_slop = slop != 0;
+  out.slop = slop == -1 ? 0 : static_cast<int32_t>(slop);
   out.dialect = static_cast<int32_t>(dialect);
   if (!r.ReadU8(out.scorer)) return false;
   if (!r.ReadBool(out.has_language)) return false;

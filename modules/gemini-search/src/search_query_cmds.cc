@@ -896,12 +896,11 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       if (arg_i >= argc) {
         return RedisModule_ReplyWithError(ctx, "ERR SLOP requires value");
       }
-      char* endptr = nullptr;
-      std::string slop_s(ArgView(argv[arg_i]));
-      long slop_val = std::strtol(slop_s.c_str(), &endptr, 10);
-      if (*endptr != '\0' || slop_val < 0) {
+      long long slop_val = 0;
+      if (RedisModule_StringToLongLong(argv[arg_i], &slop_val) != REDISMODULE_OK ||
+          slop_val < 0 || slop_val > 1000000) {
         return RedisModule_ReplyWithError(
-            ctx, "ERR SLOP must be a non-negative integer");
+            ctx, "ERR SLOP must be an integer in [0, 1000000]");
       }
       opts.slop = static_cast<int>(slop_val);
       opts.has_slop = true;
@@ -1257,6 +1256,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     plan.phase1_req.nostopwords = opts.nostopwords;
     plan.phase1_req.inorder = opts.inorder;
     plan.phase1_req.slop = opts.slop;
+    plan.phase1_req.has_slop = opts.has_slop;
     plan.phase1_req.dialect = qopts.dialect;
     plan.phase1_req.scorer = static_cast<uint8_t>(opts.scorer);
     plan.phase1_req.has_language = opts.has_language;
@@ -2608,6 +2608,7 @@ gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
   qopts.nostopwords = req.nostopwords || req.verbatim;
   qopts.infields = req.infields;
   qopts.slop = req.slop;
+  qopts.has_slop = req.has_slop;
   qopts.inorder = req.inorder;
   qopts.stem = !req.verbatim;
   qopts.language = req.has_language ? req.language : entry.spec.language;
@@ -3524,8 +3525,13 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         sopts.inorder = true;
         qopts.inorder = true;
         oi++;
-      } else if (MatchArg(kw, "SLOP") && oi + 1 < argc) {
-        sopts.slop = static_cast<int>(std::strtol(std::string(ArgView(argv[oi + 1])).c_str(), nullptr, 10));
+      } else if (MatchArg(kw, "SLOP")) {
+        long long slop_val = 0;
+        if (oi + 1 >= argc || RedisModule_StringToLongLong(argv[oi + 1], &slop_val) != REDISMODULE_OK ||
+            slop_val < 0 || slop_val > 1000000) {
+          return RedisModule_ReplyWithError(ctx, "ERR SLOP must be an integer in [0, 1000000]");
+        }
+        sopts.slop = static_cast<int>(slop_val);
         sopts.has_slop = true;
         qopts.slop = sopts.slop;
         qopts.has_slop = true;
@@ -3718,6 +3724,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     p1.nostopwords = sopts.nostopwords;
     p1.inorder = sopts.inorder;
     p1.slop = sopts.slop;
+    p1.has_slop = sopts.has_slop;
     p1.dialect = qopts.dialect;
     p1.scorer = static_cast<uint8_t>(sopts.scorer);
     p1.has_language = sopts.has_language;
