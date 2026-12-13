@@ -4292,10 +4292,13 @@ if {[file exists $json_so_p61]} {
     set r_txt [redis_command $jfd FT.SEARCH jarr {@titles:whale} NOCONTENT]
     set r_num1 [redis_command $jfd FT.SEARCH jarr {@prices:[45 55]} NOCONTENT]
     set r_num2 [redis_command $jfd FT.SEARCH jarr {@prices:[95 105]} NOCONTENT]
+    redis_command $jfd SET ja:1 replacement
+    set after_set [redis_command $jfd FT.SEARCH jarr "*" NOCONTENT]
 
     catch {redis_command $jfd SHUTDOWN NOSAVE}
     catch {close $jfd}
     file delete -force /tmp/search_json_p61.log
+    if {[lindex $after_set 0] != 0} { error "stale JSON document after SET" }
 
     if {[lindex $r_tag 0] != 1} {
       error "TAG custom separator array failed: r_tag=$r_tag raw=$r_raw all=$r_all tagvals=$r_tv txt=$r_txt num1=$r_num1 num2=$r_num2"
@@ -5348,6 +5351,21 @@ test_error "FT.ALTER with invalid syntax returns error" {
   if {!$caught} { error "expected syntax error" }
   error $err
 } {ERR*}
+
+test_assert "Replacing a hash with other key types removes stale documents" {
+  r FT.CREATE typerepl ON HASH PREFIX 1 typerepl: SCHEMA name TEXT
+  r SADD replset member
+  r ZADD replz 1 member
+  foreach cmd {{SET typerepl:1 value} {SUNIONSTORE typerepl:1 replset} {ZUNIONSTORE typerepl:1 1 replz}} {
+    r DEL typerepl:1
+    r HSET typerepl:1 name before
+    if {[lindex [r FT.SEARCH typerepl before NOCONTENT] 0] != 1} { error "missing hash" }
+    r {*}$cmd
+    if {[lindex [r FT.SEARCH typerepl * NOCONTENT] 0] != 0} { error "stale hash after $cmd" }
+  }
+  r FT.DROPINDEX typerepl
+  r DEL typerepl:1 replset replz
+}
 
 test_assert "FT.ALIASUPDATE creates and switches alias target" {
   r FT.CREATE cov_al1 ON HASH PREFIX 1 coval1: SCHEMA name TEXT

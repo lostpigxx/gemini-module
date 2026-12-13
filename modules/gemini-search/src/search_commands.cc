@@ -238,9 +238,7 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
 
   if (RedisModule_SubscribeToKeyspaceEvents(
           ctx,
-          REDISMODULE_NOTIFY_HASH | REDISMODULE_NOTIFY_GENERIC |
-          REDISMODULE_NOTIFY_MODULE | REDISMODULE_NOTIFY_EXPIRED |
-          REDISMODULE_NOTIFY_EVICTED,
+          REDISMODULE_NOTIFY_ALL,
           OnKeyspaceEvent) == REDISMODULE_ERR) {
     RedisModule_Log(ctx, "warning", "Failed to subscribe to keyspace events");
   }

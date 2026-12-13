@@ -667,7 +667,6 @@ void StartOrRunInitialScan(RedisModuleCtx* ctx, IndexEntry& entry) {
 
 int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
                     RedisModuleString* key) {
-  (void)type;
   if (g_is_loading) return REDISMODULE_OK;
   // Search indices only track DB 0; ignore keyspace events originating from other DBs.
   if (RedisModule_GetSelectedDb(ctx) != 0) return REDISMODULE_OK;
@@ -716,10 +715,25 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
       }
     }
   }
+  // SET and destination writes such as SUNIONSTORE can replace an indexed
+  // key without emitting a separate deletion event. Check the destination
+  // once, outside all index locks, even when multiple prefixes match.
+  constexpr int other_types = REDISMODULE_NOTIFY_STRING | REDISMODULE_NOTIFY_LIST |
+                              REDISMODULE_NOTIFY_SET | REDISMODULE_NOTIFY_ZSET |
+                              REDISMODULE_NOTIFY_STREAM;
+  if ((type & other_types) && !matches.empty()) {
+    auto* current = RedisModule_OpenKey(ctx, key, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOTOUCH);
+    int current_type = current ? RedisModule_KeyType(current) : REDISMODULE_KEYTYPE_EMPTY;
+    if (current) RedisModule_CloseKey(current);
+    if (current_type != REDISMODULE_KEYTYPE_HASH && current_type != REDISMODULE_KEYTYPE_MODULE) {
+      is_del = true;
+    }
+  }
   for (const auto& entry_ptr : matches) {
     auto& entry = *entry_ptr;
 
-    if (is_del) {
+    if (is_del || (is_hash_write && entry.spec.source_type == IndexSourceType::kJson) ||
+        (is_json_write && entry.spec.source_type != IndexSourceType::kJson)) {
       RemoveIndexedKey(entry, key_str);
       if (g_is_aof_loading && entry.spec.source_type == IndexSourceType::kJson) {
         g_aof_dirty_json_keys.erase(key_str);
