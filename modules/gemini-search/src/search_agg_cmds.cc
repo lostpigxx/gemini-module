@@ -817,7 +817,7 @@ struct ParsedAggOptions {
   std::vector<PipelineStage> stages;
   std::unordered_map<std::string, std::string> params;
   int dialect = 2;
-  long long timeout_ms = 0;
+  long long timeout_ms = GetQueryTimeoutMs();
   bool with_cursor = false;
   size_t cursor_count = 1000;
   int64_t cursor_max_idle_ms = 300000;
@@ -1124,7 +1124,11 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
       arg_i++;
       if (arg_i >= argc) { err_out = "ERR option requires a value"; return false; }
       long long tms = 0;
-      if (ParseAggLong(argv[arg_i], tms) && tms > 0) out.timeout_ms = tms;
+      if (!ParseAggLong(argv[arg_i], tms) || tms < 0) {
+        err_out = "ERR TIMEOUT must be a non-negative integer";
+        return false;
+      }
+      out.timeout_ms = tms;
       arg_i++;
     } else if (MatchArg(kw, "SCORER")) {
       pending_groupby = nullptr;
@@ -1508,6 +1512,9 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
           {
             std::lock_guard<std::mutex> lk(actx->mu);
             if (!actx->cancelled) {
+              if (err.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+                err = "ERR query timeout";
+              }
               actx->error = std::move(err);
               actx->rows = std::move(out_rows);
               to_unblock = actx->bc;
@@ -1597,6 +1604,10 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (!rem_stages.empty() &&
       !ExecuteAggPipeline(rows, rem_stages, qopts.deadline_ms, pipe_err)) {
     return RedisModule_ReplyWithError(ctx, pipe_err.c_str());
+  }
+
+  if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+    return RedisModule_ReplyWithError(ctx, "ERR query timeout");
   }
 
   // Reply

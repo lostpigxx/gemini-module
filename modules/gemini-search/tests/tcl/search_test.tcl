@@ -2265,6 +2265,25 @@ test "INKEYS with nonexistent key" {
 
 # --- TIMEOUT ---
 
+test_assert "AGGREGATE and PROFILE inherit TIMEOUT and accept explicit zero" {
+  set saved [lindex [lindex [r FT.CONFIG GET TIMEOUT] 0] 1]
+  r FT.CREATE deadlineidx SCHEMA tag TAG payload TEXT NOINDEX
+  r FT.ADD deadlineidx doc FIELDS tag ok payload [string repeat a 500000]
+  set pipeline [list APPLY {strlen(replace(@payload,"a","aa"))} AS n]
+  r FT.CONFIG SET TIMEOUT 1
+  set code [catch {
+    foreach cmd {{FT.AGGREGATE deadlineidx *} {FT.PROFILE deadlineidx AGGREGATE QUERY *}} {
+      if {![catch {r {*}$cmd {*}$pipeline} err] || ![string match -nocase "*timeout*" $err]} {
+        error "expected timeout for $cmd, got $err"
+      }
+      r {*}$cmd {*}$pipeline TIMEOUT 0
+    }
+  } err]
+  r FT.CONFIG SET TIMEOUT $saved
+  r FT.DROPINDEX deadlineidx
+  if {$code} {error $err}
+}
+
 test "TIMEOUT option accepted" {
   set res [r FT.SEARCH p13idx "@status:{active}" TIMEOUT 5000]
   lindex $res 0

@@ -106,7 +106,6 @@ struct SearchOptions {
   std::vector<std::string> inkeys;
   bool has_inkeys = false;
   long long timeout_ms = 0;
-  bool has_timeout = false;
   int slop = 0;
   bool has_slop = false;
   bool inorder = false;
@@ -733,6 +732,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   // Parse optional blocks: PARAMS, RETURN, SORTBY, LIMIT, etc.
   std::unordered_map<std::string, std::string> params;
   SearchOptions opts;
+  opts.timeout_ms = GetQueryTimeoutMs();
   opts.scorer_name = GetDefaultScorerName();
   if (opts.scorer_name == "TFIDF") opts.scorer = ScorerType::kTfIdf;
   else if (opts.scorer_name == "TFIDF.DOCNORM") opts.scorer = ScorerType::kTfIdfDocNorm;
@@ -930,7 +930,6 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
             ctx, "ERR TIMEOUT must be a non-negative integer");
       }
       opts.timeout_ms = tms;
-      opts.has_timeout = true;
       arg_i++;
     } else if (MatchArg(kw, "DIALECT")) {
       arg_i++;
@@ -1143,7 +1142,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       opts.has_highlight = false;
     }
   }
-  if (opts.has_timeout && opts.timeout_ms > 0) {
+  if (opts.timeout_ms > 0) {
     qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(opts.timeout_ms));
   }
   entry.RecordQueryUse(qopts.dialect);
@@ -1246,7 +1245,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     plan.phase1_req.params.reserve(params.size());
     for (const auto& [k, v] : params) plan.phase1_req.params.emplace_back(k, v);
 
-    int64_t eff_timeout = (opts.has_timeout && opts.timeout_ms > 0)
+    int64_t eff_timeout = (opts.timeout_ms > 0)
                               ? static_cast<int64_t>(opts.timeout_ms)
                               : static_cast<int64_t>(GetClusterQueryTimeoutMs());
     plan.timeout_ms = eff_timeout;
@@ -1317,12 +1316,6 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     plan.nocontent = opts.nocontent;
 
     return gemini_search::ExecuteClusterSearch(ctx, std::move(plan));
-  }
-
-  // Record start time for TIMEOUT
-  struct timespec start_time;
-  if (opts.has_timeout) {
-    clock_gettime(CLOCK_MONOTONIC, &start_time);
   }
 
   // KNN path
@@ -1540,7 +1533,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                                      parsed.knn_ef_runtime, parsed.knn_oversample);
                   }
                 }
-                if (kctx->error.empty() && qopts.deadline_ms > 0 && NowMs() > qopts.deadline_ms) {
+                if (kctx->error.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
                   kctx->error = "ERR query timeout";
                 }
                 if (kctx->error.empty()) {
@@ -1625,8 +1618,8 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       }
     }
 
-    // TIMEOUT check (covers both explicit TIMEOUT and global FT.CONFIG TIMEOUT)
-    if (qopts.deadline_ms > 0 && NowMs() > qopts.deadline_ms) {
+    // Use the same monotonic deadline as the worker path.
+    if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
       if (IsOnTimeoutReturn()) {
         RedisModule_ReplyWithArray(ctx, 1);
         RedisModule_ReplyWithLongLong(ctx, 0);
@@ -1949,7 +1942,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                         &e.vector_indices, &e.synonyms);
                   }
                 }
-                if (sctx->error.empty() && qopts.deadline_ms > 0 && NowMs() > qopts.deadline_ms) {
+                if (sctx->error.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
                   sctx->error = "ERR query timeout";
                 }
                 if (sctx->error.empty() && opts.has_inkeys) {
@@ -2236,20 +2229,13 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  // TIMEOUT check (coarse, post-evaluation)
-  if (opts.has_timeout) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    long long elapsed_ms = (now.tv_sec - start_time.tv_sec) * 1000LL +
-                           (now.tv_nsec - start_time.tv_nsec) / 1000000LL;
-    if (elapsed_ms > opts.timeout_ms) {
-      if (IsOnTimeoutReturn()) {
-        RedisModule_ReplyWithArray(ctx, 1);
-        RedisModule_ReplyWithLongLong(ctx, 0);
-        return REDISMODULE_OK;
-      }
-      return RedisModule_ReplyWithError(ctx, "ERR query timed out");
+  if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+    if (IsOnTimeoutReturn()) {
+      RedisModule_ReplyWithArray(ctx, 1);
+      RedisModule_ReplyWithLongLong(ctx, 0);
+      return REDISMODULE_OK;
     }
+    return RedisModule_ReplyWithError(ctx, "ERR query timeout");
   }
 
   // INKEYS filter
@@ -3497,6 +3483,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   std::unordered_map<std::string, std::string> params;
   SearchOptions sopts;
+  sopts.timeout_ms = GetQueryTimeoutMs();
   std::vector<gemini_search::PipelineStage> agg_stages;
   long long agg_timeout_ms = 0;
 
@@ -3643,18 +3630,18 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
           sopts.sortby_desc = false;
           oi++;
         }
-      } else if (MatchArg(kw, "TIMEOUT") && oi + 1 < argc) {
-        long long tms = std::strtoll(std::string(ArgView(argv[oi + 1])).c_str(), nullptr, 10);
-        if (tms > 0) {
-          sopts.timeout_ms = tms;
-          sopts.has_timeout = true;
-          qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(tms));
+      } else if (MatchArg(kw, "TIMEOUT")) {
+        long long tms = 0;
+        if (oi + 1 >= argc || RedisModule_StringToLongLong(argv[oi + 1], &tms) != REDISMODULE_OK || tms < 0) {
+          return RedisModule_ReplyWithError(ctx, "ERR TIMEOUT must be a non-negative integer");
         }
+        sopts.timeout_ms = tms;
         oi += 2;
       } else {
         oi++;
       }
     }
+    if (sopts.timeout_ms > 0) qopts.deadline_ms = SaturatingAddMs(NowMs(), sopts.timeout_ms);
   } else if (is_aggregate) {
     std::string agg_opt_err;
     if (!ParseAggArgsForProfile(argv, opt_start, argc, agg_stages, params,
@@ -3710,7 +3697,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
     gemini_search::ClusterProfileSearchPlan pplan;
     pplan.parse_time_us = ElapsedUs(t_start, t_parse);
-    pplan.timeout_ms = (sopts.has_timeout && sopts.timeout_ms > 0)
+    pplan.timeout_ms = (sopts.timeout_ms > 0)
                            ? static_cast<int64_t>(sopts.timeout_ms)
                            : static_cast<int64_t>(GetClusterQueryTimeoutMs());
     pplan.has_limit = sopts.has_limit;
@@ -3797,6 +3784,9 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       qopts, &entry.geoshape_indices, &params, &entry.vector_indices, &entry.synonyms);
   if (!eval_error.empty()) {
     return RedisModule_ReplyWithError(ctx, eval_error.c_str());
+  }
+  if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+    return RedisModule_ReplyWithError(ctx, "ERR query timeout");
   }
   clock_gettime(CLOCK_MONOTONIC, &t_eval);
 
@@ -3980,6 +3970,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   HybridConfig hcfg;
   SearchOptions opts;
+  opts.timeout_ms = GetQueryTimeoutMs();
   std::unordered_map<std::string, std::string> params;
 
   auto ParseLongArg = [](RedisModuleString* arg, long long& out) -> bool {
@@ -4229,7 +4220,6 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR TIMEOUT must be a non-negative integer");
       }
       opts.timeout_ms = tms;
-      opts.has_timeout = true;
       i += 2;
     } else if (MatchArg(kw, "DIALECT")) {
       if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR DIALECT requires value");
@@ -4290,7 +4280,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
     doc_count = entry.doc_store.Size();
   }
-  if (opts.has_timeout && opts.timeout_ms > 0) {
+  if (opts.timeout_ms > 0) {
     qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(opts.timeout_ms));
   }
   entry.RecordQueryUse(qopts.dialect);
@@ -4333,7 +4323,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
 
     int64_t cluster_timeout_ms =
-        (opts.has_timeout && opts.timeout_ms > 0)
+        (opts.timeout_ms > 0)
             ? static_cast<int64_t>(opts.timeout_ms)
             : static_cast<int64_t>(GetClusterQueryTimeoutMs());
 
@@ -4598,7 +4588,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                     &e.vector_indices, &e.synonyms);
                 if (!err.empty()) hctx->error = err;
               }
-              if (hctx->error.empty() && qopts.deadline_ms > 0 && NowMs() > qopts.deadline_ms) {
+              if (hctx->error.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
                 hctx->error = "ERR query timeout";
               }
               if (hctx->error.empty()) {
@@ -4682,6 +4672,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return REDISMODULE_OK;
   }
 
+  gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
   std::vector<KnnResult> vec_hits;
   if (const auto* vidx = entry.vector_indices.Get(vec_field)) {
@@ -4719,6 +4710,10 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                         return a.doc_id < b.doc_id;
                       });
     text_hits.resize(tl);
+  }
+
+  if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+    return RedisModule_ReplyWithError(ctx, "ERR query timeout");
   }
 
   // 3. Fuse results

@@ -208,6 +208,16 @@ int GetClusterRpcPortOffset() {
   return 20000;
 }
 
+long long GetQueryTimeoutMs() {
+  std::string val;
+  if (ReadConfigValue("TIMEOUT", val)) {
+    char* end = nullptr;
+    long long ms = std::strtoll(val.c_str(), &end, 10);
+    if (end != val.c_str() && *end == '\0' && ms >= 0) return ms;
+  }
+  return 500;
+}
+
 uint64_t GetClusterQueryTimeoutMs() {
   std::string val;
   if (ReadConfigValue("CLUSTER_QUERY_TIMEOUT_MS", val)) {
