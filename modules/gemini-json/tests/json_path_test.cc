@@ -628,6 +628,25 @@ TEST(PathEvalTest, FilterSelfScalarAndNestedIndexAndRootRef) {
   JsonValue::Destroy(doc);
 }
 
+TEST(PathEvalTest, RegexAdmissionAndAccounting) {
+  size_t count = JsonRegexCount();
+  size_t bytes = JsonRegexBytesEstimate();
+  EXPECT_NE(ParsePath(R"($[?(@.name =~ /(abc)\1/)])").error, nullptr);
+  EXPECT_NE(ParsePath("$[?(match(@.name,'(a{2}){2}'))]").error, nullptr);
+  EXPECT_NE(ParsePath("$[?(search(@.name,'a{65}'))]").error, nullptr);
+  std::string path = "$[?(@.name =~ /[a-z]{2,4}/)]";
+  for (int i = 0; i < 3; ++i) path += "[?(search(@.name,'abc'))]";
+  EXPECT_NE(ParsePath(path + "[?(match(@.name,'abc'))]").error, nullptr);
+  {
+    auto ok = ParsePath(path);
+    ASSERT_EQ(ok.error, nullptr);
+    EXPECT_EQ(JsonRegexCount(), count + 4);
+    EXPECT_GT(JsonRegexBytesEstimate(), bytes);
+  }
+  EXPECT_EQ(JsonRegexCount(), count);
+  EXPECT_EQ(JsonRegexBytesEstimate(), bytes);
+}
+
 TEST(PathEvalTest, FilterRegexAndLargeIntPrecision) {
   auto* doc = MakeTestDoc();
   auto r1 = ParsePath("$.store.book[?(@.author =~ /^tolk/i)]");

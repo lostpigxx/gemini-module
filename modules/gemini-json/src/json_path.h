@@ -9,6 +9,8 @@
 #include <vector>
 
 struct CompiledRegex;
+size_t JsonRegexBytesEstimate();
+size_t JsonRegexCount();
 
 enum class PathSegType : uint8_t {
   kRoot,

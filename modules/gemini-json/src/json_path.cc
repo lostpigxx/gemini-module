@@ -3,6 +3,7 @@
 #include <regex.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -14,7 +15,14 @@
 
 constexpr size_t kMaxRegexInputLen = 65536;
 
+static std::atomic<size_t> regex_bytes{0};
+static std::atomic<size_t> regex_count{0};
+
+size_t JsonRegexBytesEstimate() { return regex_bytes.load(std::memory_order_relaxed); }
+size_t JsonRegexCount() { return regex_count.load(std::memory_order_relaxed); }
+
 struct CompiledRegex {
+  size_t bytes = 0;
   regex_t re;
   bool valid = false;
 
@@ -22,7 +30,11 @@ struct CompiledRegex {
   CompiledRegex(const CompiledRegex&) = delete;
   CompiledRegex& operator=(const CompiledRegex&) = delete;
   ~CompiledRegex() {
-    if (valid) regfree(&re);
+    if (valid) {
+      regfree(&re);
+      regex_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+      regex_count.fetch_sub(1, std::memory_order_relaxed);
+    }
   }
 
   bool Match(std::string_view sv) const {
@@ -54,6 +66,7 @@ struct PathParser {
   const char* pos;
   const char* end;
   const char* error = nullptr;
+  size_t regexes = 0;
 
   bool HasMore() const { return pos < end; }
   char Peek() const { return *pos; }
@@ -343,25 +356,71 @@ static bool ParseFilterPathOperand(PathParser& p, FilterOperand& out) {
   return true;
 }
 
-static bool CompileRegexFromString(std::string pat, bool anchor_full,
-                                   std::shared_ptr<const CompiledRegex>& out_re,
-                                   const char*& err) {
-  bool icase = false;
-  if (pat.size() >= 4 && pat.compare(0, 4, "(?i)") == 0) {
+// Validate the bytes actually passed to libc. Only permit counted repeats
+// on simple atoms, with a shared expansion budget. Rejecting ambiguous
+// syntax is preferable to trying to reproduce platform-specific ERE parsing.
+static bool CheckRegex(std::string_view pat, size_t& units) {
+  units = pat.size();
+  for (size_t i = 0; i < pat.size(); ++i) {
+    if (pat[i] == '\0') return false;
+    if (pat[i] == '\\') {
+      if (++i == pat.size() || pat[i] == '\0' || (pat[i] >= '0' && pat[i] <= '9')) return false;
+      continue;
+    }
+    if (pat[i] != '{') continue;
+    if (i == 0) return false;
+    char atom = pat[i - 1];
+    if (!(atom == ']' || atom == '.' || atom == '_' || (atom >= '0' && atom <= '9') ||
+          (atom >= 'A' && atom <= 'Z') || (atom >= 'a' && atom <= 'z'))) return false;
+    auto count = [&]() {
+      size_t start = i;
+      size_t n = 0;
+      while (i < pat.size() && pat[i] >= '0' && pat[i] <= '9') {
+        n = n * 10 + static_cast<size_t>(pat[i++] - '0');
+        if (n > 64) return false;
+      }
+      if (i == start) return false;
+      units += n;
+      return units <= kMaxRegexPatternLen;
+    };
+    ++i;
+    if (!count()) return false;
+    if (i < pat.size() && pat[i] == ',') {
+      ++i;
+      if (i < pat.size() && pat[i] != '}' && !count()) return false;
+    }
+    if (i == pat.size() || pat[i] != '}') return false;
+  }
+  return true;
+}
+
+static bool CompileRegexFromString(PathParser& p, std::string pat, bool anchor_full, bool icase,
+                                   std::shared_ptr<const CompiledRegex>& out_re) {
+  if (++p.regexes > 4) {
+    p.error = "too many regexes in JSONPath";
+    return false;
+  }
+  if (pat.compare(0, 4, "(?i)") == 0) {
     icase = true;
     pat.erase(0, 4);
   }
-  if (pat.size() > kMaxRegexPatternLen) {
-    err = "regex pattern too long";
+  size_t units = 0;
+  if (pat.size() > kMaxRegexPatternLen || !CheckRegex(pat, units)) {
+    p.error = "unsupported or oversized regex pattern";
     return false;
   }
   std::string final_pat = anchor_full ? ("^(" + pat + ")$") : pat;
   auto compiled = std::make_shared<CompiledRegex>();
   int flags = REG_EXTENDED | REG_NOSUB | (icase ? REG_ICASE : 0);
   if (regcomp(&compiled->re, final_pat.c_str(), flags) != 0) {
-    err = "invalid regex pattern";
+    p.error = "invalid regex pattern";
     return false;
   }
+  // POSIX has no API for the size of the private automaton. Report an
+  // estimate (wrapper, pattern and per-position state) separately from RSS.
+  compiled->bytes = sizeof(CompiledRegex) + final_pat.size() + 1 + units * 128;
+  regex_bytes.fetch_add(compiled->bytes, std::memory_order_relaxed);
+  regex_count.fetch_add(1, std::memory_order_relaxed);
   compiled->valid = true;
   out_re = std::move(compiled);
   return true;
@@ -420,9 +479,8 @@ static bool ParseFilterFuncCall(PathParser& p, std::string_view fname, FilterOpe
       p.error = "match()/search() requires a string literal pattern";
       return false;
     }
-    if (!CompileRegexFromString(pat_arg.literal.str_val,
-                                fk == FilterFuncKind::kMatch,
-                                out.compiled_regex, p.error)) {
+    if (!CompileRegexFromString(p, pat_arg.literal.str_val, fk == FilterFuncKind::kMatch,
+                                false, out.compiled_regex)) {
       return false;
     }
   }
@@ -537,20 +595,7 @@ static bool ParseRegexPattern(PathParser& p, std::string& pattern, bool& icase,
     return false;
   }
 
-  if (pattern.size() > kMaxRegexPatternLen) {
-    p.error = "regex pattern too long";
-    return false;
-  }
-  // Compile regex once upfront (exception-free POSIX NFA)
-  auto compiled = std::make_shared<CompiledRegex>();
-  int flags = REG_EXTENDED | REG_NOSUB | (icase ? REG_ICASE : 0);
-  if (regcomp(&compiled->re, pattern.c_str(), flags) != 0) {
-    p.error = "invalid regex pattern";
-    return false;
-  }
-  compiled->valid = true;
-  out_re = std::move(compiled);
-  return true;
+  return CompileRegexFromString(p, pattern, false, icase, out_re);
 }
 
 static int32_t ParseFilterOr(PathParser& p, std::vector<FilterNode>& nodes, int depth);

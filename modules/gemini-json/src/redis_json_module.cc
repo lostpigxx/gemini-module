@@ -5,6 +5,7 @@ extern "C" {
 #include "gemini_version.h"
 #include "json_commands.h"
 #include "json_type.h"
+#include "json_path.h"
 
 #include <cstring>
 
@@ -79,6 +80,9 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
 
   if (RedisModule_RegisterInfoFunc) {
     RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
+      RedisModule_InfoAddSection(ictx, "jsonpath");
+      RedisModule_InfoAddFieldLongLong(ictx, "compiled_regex_count", JsonRegexCount());
+      RedisModule_InfoAddFieldLongLong(ictx, "compiled_regex_bytes_estimate", JsonRegexBytesEstimate());
       RedisModule_InfoAddSection(ictx, "config");
       RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
       RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
