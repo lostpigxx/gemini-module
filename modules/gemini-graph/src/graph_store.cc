@@ -460,9 +460,13 @@ GraphErr Graph::ExpireEdge(EdgeId id, int64_t at_ts_ms) {
 
 GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::string_view new_dst_ext,
                               std::string_view new_type, int64_t at_ts_ms, const EdgeAddOptions& opts,
-                              EdgeId* new_edge_id_out) {
+                              EdgeId* new_edge_id_out, bool legacy_replay) {
   if (!GetEdge(old_id)) {
     return GraphErr::kEdgeNotFound;
+  }
+  const auto& old = EdgeAt(old_id);
+  if (!legacy_replay && (!old.temporal.IsCurrent() || old.superseded_by != kInvalidEdgeId)) {
+    return GraphErr::kEdgeNotCurrent;
   }
   if (new_src_ext.empty() || new_dst_ext.empty() || new_type.empty()) {
     return GraphErr::kInvalidArgument;
@@ -482,7 +486,6 @@ GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::
   EdgeAddOptions new_opts = opts;
   new_opts.temporal.valid_from_ms = at_ts_ms;
   new_opts.temporal.valid_to_ms = kTimePosInf;
-  new_opts.temporal.created_ms = at_ts_ms;
 
   EdgeId new_id = kInvalidEdgeId;
   GraphErr err = AddEdge(new_src_ext, new_dst_ext, new_type, new_opts, &new_id);

@@ -70,6 +70,7 @@ enum class GraphErr : uint8_t {
   kEdgeNotFound,
   kInvalidArgument,
   kInvalidTemporalWindow,
+  kEdgeNotCurrent,
   kInvalidWeight,
   kCorruptData,
 };

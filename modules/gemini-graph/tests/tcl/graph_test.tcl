@@ -195,6 +195,9 @@ assert_eq $e0 0 "first edge id 0"
 set e1 [redis_command $fd G.EDGE.SUPERSEDE g1 $e0 alice proj_b WORKS_ON AT 2000 WEIGHT 2.0 PROPS 1 role lead AUTOCREATE]
 assert_eq $e1 1 "superseded edge id 1"
 
+set replacement [redis_command $fd G.EDGE.GET g1 $e1]
+assert_true [expr {[kv_get $replacement created_at] > 2000}] "creation time independent from AT"
+assert_err {redis_command $fd G.EDGE.SUPERSEDE g1 $e0 alice proj_c WORKS_ON AT 3000 AUTOCREATE} "not current" "reject repeated supersede"
 set old_e [redis_command $fd G.EDGE.GET g1 $e0]
 assert_eq [kv_get $old_e valid_to] 2000 "old edge expired at 2000"
 assert_eq [kv_get $old_e superseded_by] $e1 "old edge superseded_by new"

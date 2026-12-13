@@ -23,7 +23,7 @@ Clean-room C++20 **Bi-Temporal Property Graph** module (`gemini_graph.so`, `Gemi
 | `G.EDGE.SET key edge_id [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [REPLACE_PROPS]` | `write deny-oom fast` | Update an existing edge's weight, temporal bounds, or properties. |
 | `G.EDGE.DEL key edge_id [edge_id ...]` | `write` | Physically delete one or more edges. |
 | `G.EDGE.EXPIRE key edge_id [AT ts \| *]` | `write fast` | Logically expire an edge at `ts` while preserving history. |
-| `G.EDGE.SUPERSEDE key old_edge_id src dst type [AT ts \| *] [WEIGHT w] [PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Atomically expire `old_edge_id` and create a replacement edge with `superseded_by` link. |
+| `G.EDGE.SUPERSEDE key old_edge_id src dst type [AT ts \| *] [CREATED_AT ts \| *] [WEIGHT w] [PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Requires an open-ended edge with no successor. Repeated calls on the same old edge fail. AT sets valid time and CREATED_AT defaults to execution time. |
 | `G.NEIGHBORS key node [DIR OUT \| IN \| BOTH] [TYPES n t...] [AT ts \| CURRENT \| ALL] [LIMIT n] [WITH_PROPS]` | `readonly fast` | Filtered 1-hop neighborhood query. |
 | `G.SUBGRAPH key SEEDS n s... [DEPTH d] [DIR ...] [TYPES ...] [LABELS ...] [AT ...] [MAX_NODES n] [MAX_EDGES n]` | `readonly` | Bounded multi-seed $k$-hop BFS subgraph extraction. |
 | `G.SHORTESTPATH key src dst [DIR ...] [TYPES ...] [AT ...] [MAX_DEPTH d] [WEIGHTED]` | `readonly` | Unweighted BFS or weighted Dijkstra shortest path. |

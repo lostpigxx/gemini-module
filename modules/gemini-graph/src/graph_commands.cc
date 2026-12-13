@@ -132,6 +132,8 @@ int ReplyGraphErr(RedisModuleCtx* ctx, GraphErr err) {
       return RedisModule_ReplyWithError(ctx, "ERR edge not found");
     case GraphErr::kInvalidArgument:
       return RedisModule_ReplyWithError(ctx, "ERR invalid argument");
+    case GraphErr::kEdgeNotCurrent:
+      return RedisModule_ReplyWithError(ctx, "ERR edge is not current or already superseded");
     case GraphErr::kInvalidTemporalWindow:
       return RedisModule_ReplyWithError(ctx, "ERR invalid temporal window (valid_from must be < valid_to)");
     case GraphErr::kInvalidWeight:
@@ -330,8 +332,9 @@ bool ResolveLabelFilter(const Graph& g, const std::vector<std::string_view>& nam
 
 // Replicate command with any "*" timestamp arguments replaced by concrete ms strings.
 void ReplicateWithConcreteTs(RedisModuleCtx* ctx, const char* cmd, RedisModuleString** argv, int argc,
-                             const std::vector<std::pair<int, int64_t>>& replacements) {
-  if (replacements.empty()) {
+                             const std::vector<std::pair<int, int64_t>>& replacements,
+                             const std::vector<std::pair<std::string_view, int64_t>>& extra = {}) {
+  if (replacements.empty() && extra.empty()) {
     RedisModule_ReplicateVerbatim(ctx);
     return;
   }
@@ -348,6 +351,14 @@ void ReplicateWithConcreteTs(RedisModuleCtx* ctx, const char* cmd, RedisModuleSt
       }
     }
     args.push_back(s);
+  }
+  for (const auto& [name, value] : extra) {
+    auto* kw = RedisModule_CreateString(ctx, name.data(), name.size());
+    auto* ts = RedisModule_CreateStringFromLongLong(ctx, value);
+    args.push_back(kw);
+    args.push_back(ts);
+    created.push_back(kw);
+    created.push_back(ts);
   }
   RedisModule_Replicate(ctx, cmd, "v", args.data(), static_cast<size_t>(args.size()));
   for (auto* s : created) {
@@ -900,8 +911,10 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   const int64_t now_ms = RedisModule_Milliseconds();
   int64_t at_ts = now_ms;
   bool has_at_arg = false;
+  bool has_created_at = false;
   std::vector<std::pair<int, int64_t>> ts_replacements;
   EdgeAddOptions opts;
+  opts.temporal.created_ms = now_ms;
 
   int i = 6;
   while (i < argc) {
@@ -915,6 +928,17 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         ts_replacements.emplace_back(i + 1, now_ms);
       } else if (!ParseInt64(v, &at_ts)) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid AT timestamp");
+      }
+      i += 2;
+    } else if (EqIgnoreCase(tok, "CREATED_AT")) {
+      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: CREATED_AT requires value");
+      has_created_at = true;
+      std::string_view v = StrView(argv[i + 1]);
+      if (v == "*") {
+        opts.temporal.created_ms = now_ms;
+        ts_replacements.emplace_back(i + 1, now_ms);
+      } else if (!ParseInt64(v, &opts.temporal.created_ms)) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid CREATED_AT");
       }
       i += 2;
     } else if (EqIgnoreCase(tok, "WEIGHT")) {
@@ -952,28 +976,20 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EdgeId new_eid = kInvalidEdgeId;
-  GraphErr err = g->SupersedeEdge(old_eid, new_src, new_dst, new_type, at_ts, opts, &new_eid);
+  // Pre-upgrade AOF/replication used AT as creation time and allowed
+  // multiple replacements. Preserve its edge IDs while replaying that format.
+  const int flags = RedisModule_GetContextFlags(ctx);
+  const bool legacy = !has_created_at && (flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED));
+  if (legacy) opts.temporal.created_ms = at_ts;
+  GraphErr err = g->SupersedeEdge(old_eid, new_src, new_dst, new_type, at_ts, opts, &new_eid, legacy);
   RedisModule_CloseKey(key);
   if (err != GraphErr::kOk) return ReplyGraphErr(ctx, err);
 
   GetGraphMetrics().edge_supersedes.fetch_add(1, std::memory_order_relaxed);
-  if (!ts_replacements.empty()) {
-    ReplicateWithConcreteTs(ctx, "G.EDGE.SUPERSEDE", argv, argc, ts_replacements);
-  } else if (!has_at_arg) {
-    // Append explicit AT <at_ts> for deterministic master-replica replay.
-    std::vector<RedisModuleString*> args;
-    args.reserve(static_cast<size_t>(argc + 1));
-    for (int k = 1; k < argc; ++k) args.push_back(argv[k]);
-    RedisModuleString* at_kw = RedisModule_CreateString(ctx, "AT", 2);
-    RedisModuleString* at_val = RedisModule_CreateStringFromLongLong(ctx, at_ts);
-    args.push_back(at_kw);
-    args.push_back(at_val);
-    RedisModule_Replicate(ctx, "G.EDGE.SUPERSEDE", "v", args.data(), static_cast<size_t>(args.size()));
-    RedisModule_FreeString(ctx, at_kw);
-    RedisModule_FreeString(ctx, at_val);
-  } else {
-    RedisModule_ReplicateVerbatim(ctx);
-  }
+  std::vector<std::pair<std::string_view, int64_t>> extra;
+  if (!has_at_arg) extra.emplace_back("AT", at_ts);
+  if (!has_created_at) extra.emplace_back("CREATED_AT", opts.temporal.created_ms);
+  ReplicateWithConcreteTs(ctx, "G.EDGE.SUPERSEDE", argv, argc, ts_replacements, extra);
   return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(new_eid));
 }
 
