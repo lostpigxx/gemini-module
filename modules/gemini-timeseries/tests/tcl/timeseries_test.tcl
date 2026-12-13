@@ -455,9 +455,12 @@ test "RDB persistence and LabelIndex + OpenBucket recovery" {
   redis_command $fd TS.ADD p:src 1200 7
   set orig_digest [redis_command $fd DEBUG DIGEST]
 
+  redis_command $fd TS.CREATE p:expired LABELS grp persist
+  redis_command $fd PEXPIRE p:expired 500
   assert_eq [redis_command $fd SAVE] "OK"
   close $fd
   stop_server $server_pid
+  after 550
 
   set server_pid [exec $redis_bin \
     --port $port \
@@ -472,7 +475,14 @@ test "RDB persistence and LabelIndex + OpenBucket recovery" {
 
   set fd [redis_connect 127.0.0.1 $port]
   assert_eq [redis_command $fd DEBUG DIGEST] $orig_digest
+  assert_eq [redis_command $fd EXISTS p:expired] 0
+  set dump [redis_command $fd DUMP p:src]
+  redis_command $fd RESTORE p:discarded 1 $dump ABSTTL
+  assert_eq [redis_command $fd EXISTS p:discarded] 0
   assert_eq [redis_command $fd TS.QUERYINDEX grp=persist] {p:dst p:src}
+  redis_command $fd RESTORE p:live 0 $dump
+  assert_eq [redis_command $fd TS.QUERYINDEX grp=persist] {p:dst p:live p:src}
+  redis_command $fd DEL p:live
   set lat [redis_command $fd TS.GET p:dst LATEST]
   assert_eq [lindex $lat 0] 1000
   assert_near [lindex $lat 1] 7.0

@@ -29,14 +29,19 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int /*type*/, const char* event, RedisM
   if (std::strcmp(event, "rename_from") == 0 || std::strcmp(event, "move_from") == 0) {
     LabelIndexManager::Instance().GetDb(dbid).Remove(kname);
   } else if (std::strcmp(event, "rename_to") == 0 || std::strcmp(event, "move_to") == 0 ||
-             std::strcmp(event, "restore") == 0 || std::strcmp(event, "copy_to") == 0) {
-    RedisModuleKey* rk = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, key, REDISMODULE_READ));
-    if (RedisModule_KeyType(rk) != REDISMODULE_KEYTYPE_EMPTY &&
+             std::strcmp(event, "loaded") == 0 || std::strcmp(event, "restore") == 0 ||
+             std::strcmp(event, "copy_to") == 0) {
+    // During RDB load the event key can be stack-backed. OpenKey retains
+    // its argument, so pass an owned name instead of the borrowed string.
+    auto* name = RedisModule_CreateString(ctx, kname.data(), kname.size());
+    auto* rk = RedisModule_OpenKey(ctx, name, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOTOUCH);
+    if (rk && RedisModule_KeyType(rk) == REDISMODULE_KEYTYPE_MODULE &&
         RedisModule_ModuleTypeGetType(rk) == TsModuleType) {
       const auto* ts = static_cast<const TimeSeries*>(RedisModule_ModuleTypeGetValue(rk));
       LabelIndexManager::Instance().GetDb(dbid).Upsert(kname, ts->Labels());
     }
-    RedisModule_CloseKey(rk);
+    if (rk) RedisModule_CloseKey(rk);
+    RedisModule_FreeString(ctx, name);
   }
   return REDISMODULE_OK;
 }
@@ -230,7 +235,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
   }
 
   if (RedisModule_SubscribeToKeyspaceEvents) {
-    RedisModule_SubscribeToKeyspaceEvents(ctx, REDISMODULE_NOTIFY_GENERIC, OnKeyspaceEvent);
+    RedisModule_SubscribeToKeyspaceEvents(ctx, REDISMODULE_NOTIFY_GENERIC | REDISMODULE_NOTIFY_LOADED,
+                                         OnKeyspaceEvent);
   }
   if (RedisModule_SubscribeToServerEvent) {
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);

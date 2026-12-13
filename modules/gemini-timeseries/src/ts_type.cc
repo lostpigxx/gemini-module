@@ -282,19 +282,8 @@ void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver) {
     }
   }
 
-#ifndef REDIS_TIMESERIES_TESTING
-  // Register loaded key in Per-DB LabelIndex if key context is available.
-  if (RedisModule_GetDbIdFromIO && RedisModule_GetKeyNameFromIO) {
-    int dbid = RedisModule_GetDbIdFromIO(rdb);
-    const RedisModuleString* kstr = RedisModule_GetKeyNameFromIO(rdb);
-    if (dbid >= 0 && kstr) {
-      size_t klen = 0;
-      const char* kptr = RedisModule_StringPtrLen(kstr, &klen);
-      LabelIndexManager::Instance().GetDb(dbid).Upsert(std::string(kptr, klen), ts->Labels());
-    }
-  }
-#endif
-
+  // Index only after the server accepts the key (loaded/restore events).
+  // A successfully decoded value may still be discarded due to its TTL.
   GetTsMetrics().rdb_loads.fetch_add(1, std::memory_order_relaxed);
   return ts;
 }
