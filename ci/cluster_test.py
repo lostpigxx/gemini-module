@@ -859,6 +859,14 @@ def test_search_cluster_phase68_golden_parity(
         qv777 = saved_v128[777]
         qv768 = saved_v768[17]
 
+        for label, options in [
+            ("numeric", ["FILTER", "price", "(100", "500"]),
+            ("geo", ["GEOFILTER", "loc", "-122.4", "37.6", "15", "km"]),
+        ]:
+            assert_exact_parity("knn_option_" + label, [
+                "FT.SEARCH", "p68_hash", "*=>[KNN 10 @v_flat $qv]", "PARAMS", "2", "qv", qv42,
+                *options, "NOCONTENT", "DIALECT", "2",
+            ], 0)
         assert_exact_parity("knn_flat_128d", ["FT.SEARCH", "p68_hash", "*=>[KNN 10 @v_flat $qv AS dist]", "PARAMS", "2", "qv", qv42, "RETURN", "2", "title", "price", "DIALECT", "2"], 0)
         assert_exact_parity("knn_flat_limit_slice", ["FT.SEARCH", "p68_hash", "*=>[KNN 15 @v_flat $qv]", "PARAMS", "2", "qv", qv777, "NOCONTENT", "LIMIT", "3", "7", "DIALECT", "2"], 1)
         assert_exact_parity("knn_flat_limit_0_0", ["FT.SEARCH", "p68_hash", "*=>[KNN 12 @v_flat $qv]", "PARAMS", "2", "qv", qv42, "LIMIT", "0", "0", "DIALECT", "2"], 2)

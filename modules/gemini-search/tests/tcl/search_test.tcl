@@ -1809,6 +1809,22 @@ test "Filtered HNSW KNN can request more than the matching count" {
   lindex [r FT.SEARCH hnswi {@label:{diagonal}=>[KNN 50 @embedding $q]} PARAMS 2 q [float_blob {1.0 0.0 0.0}]] 0
 } {1}
 
+test_assert "KNN legacy filters select candidates before top-k" {
+  r FT.CREATE knnopts SCHEMA price NUMERIC loc GEO vec VECTOR FLAT DIM 2 DISTANCE_METRIC L2
+  set q [float_blob {1 0}]
+  r FT.ADD knnopts near FIELDS price 1 loc 0,0 vec $q
+  r FT.ADD knnopts far FIELDS price 2 loc 1,1 vec [float_blob {0 1}]
+  foreach options {{FILTER price (1 2} {GEOFILTER loc 1 1 1 km} {FILTER price 1 2 GEOFILTER loc 1 1 1 km}} {
+    set res [r FT.SEARCH knnopts {*=>[KNN 1 @vec $q]} PARAMS 2 q $q NOCONTENT {*}$options]
+    if {$res ne "1 far"} {error "unexpected KNN result with $options: $res"}
+  }
+  foreach options {{FILTER loc 0 1} {GEOFILTER price 1 1 1 km}} {
+    if {![catch {r FT.SEARCH knnopts {*=>[KNN 1 @vec $q]} PARAMS 2 q $q {*}$options} err] ||
+        ![string match "*field is not*" $err]} {error "unvalidated filter field"}
+  }
+  r FT.DROPINDEX knnopts
+}
+
 test_assert "HNSW KNN returns nearest" {
   set query [float_blob {1.0 0.0 0.0}]
   set result [r FT.SEARCH hnswi {*=>[KNN 2 @embedding $q]} PARAMS 2 q $query]

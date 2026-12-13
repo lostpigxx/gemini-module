@@ -139,6 +139,55 @@ struct SearchOptions {
   std::vector<NumericFilterOpt> numeric_filters;
 };
 
+// Integrate legacy option filters into the candidate query before local
+// top-k selection. Shards reconstruct the same tree from the RPC options.
+template <typename Options>
+static const char* AddKnnFilters(ParsedQuery& query, const IndexSpec& spec, const Options& opts) {
+  if (!query.has_knn || (opts.numeric_filters.empty() && !opts.has_geofilter)) return nullptr;
+  std::vector<QueryNode> filters;
+  for (const auto& nf : opts.numeric_filters) {
+    const auto* field = spec.FindField(nf.field);
+    if (!field || field->type != FieldType::kNumeric) return "ERR FILTER field is not a NUMERIC field";
+    auto& node = filters.emplace_back();
+    node.type = QueryNode::Type::kNumericRange;
+    node.field_name = nf.field;
+    node.range_min = nf.min;
+    node.range_max = nf.max;
+    node.min_exclusive = nf.min_exclusive;
+    node.max_exclusive = nf.max_exclusive;
+  }
+  if (opts.has_geofilter) {
+    const auto* field = spec.FindField(opts.geofilter_field);
+    if (!field || field->type != FieldType::kGeo) return "ERR GEOFILTER field is not a GEO field";
+    auto& node = filters.emplace_back();
+    node.type = QueryNode::Type::kGeoFilter;
+    node.field_name = opts.geofilter_field;
+    node.geo_lon = opts.geofilter_lon;
+    node.geo_lat = opts.geofilter_lat;
+    node.geo_radius = opts.geofilter_radius;
+    node.geo_unit = static_cast<GeoUnit>(opts.geofilter_unit);
+  }
+  if (query.root.type != QueryNode::Type::kMatchAll) filters.push_back(std::move(query.root));
+  // Pairwise reduction keeps repeated FILTER options logarithmic in depth.
+  while (filters.size() > 1) {
+    std::vector<QueryNode> next;
+    next.reserve((filters.size() + 1) / 2);
+    for (size_t i = 0; i < filters.size(); i += 2) {
+      if (i + 1 == filters.size()) {
+        next.push_back(std::move(filters[i]));
+        break;
+      }
+      auto& node = next.emplace_back();
+      node.type = QueryNode::Type::kAnd;
+      node.children.push_back(std::move(filters[i]));
+      node.children.push_back(std::move(filters[i + 1]));
+    }
+    filters = std::move(next);
+  }
+  query.root = std::move(filters.front());
+  return nullptr;
+}
+
 // Pre-extracts sort keys once (O(N)) using sort_indices or doc_store and uses
 // std::partial_sort when LIMIT bounds the needed prefix to top_k < N.
 // Fast path for single-term / prefix queries with LIMIT and no SORTBY/WITHSCORES:
@@ -1108,6 +1157,10 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   qopts.params = nullptr;
 
   // Match RediSearch default pagination: FT.SEARCH defaults to LIMIT 0 10 when omitted
+  if (parsed.has_knn) {
+    std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
+    if (auto* err = AddKnnFilters(parsed, entry.spec, opts)) return RedisModule_ReplyWithError(ctx, err);
+  }
   if (!opts.has_limit && !parsed.has_knn) {
     opts.has_limit = true;
     opts.limit_offset = 0;
@@ -2618,6 +2671,11 @@ gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
 
   // ── KNN / Filtered HNSW path ──
   if (parsed.has_knn) {
+    if (auto* err = AddKnnFilters(parsed, entry.spec, req)) {
+      resp.ok = false;
+      resp.error_msg = err;
+      return resp;
+    }
     const auto* fspec = entry.spec.FindField(parsed.knn_field);
     if (!fspec) {
       resp.ok = false;
