@@ -1920,6 +1920,10 @@ test "FT.ADD aggregate test data" {
 
 puts "\n--- GROUPBY + COUNT ---"
 
+test_error "REDUCE rejects an argument count greater than the remaining request" {
+  r FT.AGGREGATE aggidx * GROUPBY 0 REDUCE COUNT 3 AS count
+} {ERR REDUCE nargs exceeds remaining arguments}
+
 test_assert "FT.AGGREGATE GROUPBY category REDUCE COUNT" {
   set result [r FT.AGGREGATE aggidx * GROUPBY 1 @category REDUCE COUNT 0 AS count]
   if {[lindex $result 0] != 3 || [llength $result] != 4} {

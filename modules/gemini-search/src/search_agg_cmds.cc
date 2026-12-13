@@ -955,6 +955,11 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
         return false;
       }
 
+      if (nargs > argc - arg_i) {
+        err_out = "ERR REDUCE nargs exceeds remaining arguments";
+        return false;
+      }
+      const int args_end = arg_i + static_cast<int>(nargs);
       long long consumed = 0;
       if (needs_field && nargs >= 1) {
         if (arg_i >= argc) { err_out = "ERR REDUCE missing field argument"; return false; }
@@ -996,9 +1001,7 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
         consumed++;
       }
 
-      for (long long skip = consumed; skip < nargs; skip++) {
-        if (arg_i < argc) arg_i++;
-      }
+      arg_i = args_end;
 
       if (arg_i >= argc || !MatchArg(ArgView(argv[arg_i]), "AS")) {
         err_out = "ERR REDUCE requires AS alias";
