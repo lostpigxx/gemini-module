@@ -483,6 +483,7 @@ TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
 
   GetConfig()["DEFAULT_DIALECT"] = "1";
   GetConfig()["TIMEOUT"] = "1500";
+  GetConfig()["MINSTEMLEN"] = "65";  // Invalid legacy value.
 
   MockRdbStream stream;
   AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
@@ -515,6 +516,7 @@ TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
 
   EXPECT_EQ(GetConfig()["DEFAULT_DIALECT"], "1");
   EXPECT_EQ(GetConfig()["TIMEOUT"], "1500");
+  EXPECT_EQ(GetConfig()["MINSTEMLEN"], "3");
 }
 
 TEST_F(SearchRdbTest, AuxCorruptedStreamIsAtomicAndReturnsErr) {

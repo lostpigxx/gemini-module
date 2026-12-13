@@ -3,6 +3,7 @@
 #include "hnsw_index.h"
 #include "search_commands.h"
 #include "search_internal.h"
+#include "search_config.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1068,6 +1069,12 @@ int AuxLoadSearch(RedisModuleIO* rdb, int encver, int when) {
   for (uint64_t i = 0; i < cfg_count; i++) {
     std::string k, v;
     if (!SafeLoadString(rdb, k) || !SafeLoadString(rdb, v)) return REDISMODULE_ERR;
+    if (!SearchNumericValueInRange(k, v)) {
+      if (RedisModule_LogIOError) {
+        RedisModule_LogIOError(rdb, "warning", "Ignoring out-of-range Search numeric configuration");
+      }
+      continue;
+    }
     loaded_cfg[std::move(k)] = std::move(v);
   }
 

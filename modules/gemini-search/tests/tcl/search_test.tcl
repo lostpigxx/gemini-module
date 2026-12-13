@@ -3952,6 +3952,21 @@ test_assert "FT.INFO exposes num_terms, inverted_sz_mb, vector_index_sz_mb, curs
   r FT.DROPINDEX p46obs
 }
 
+test_assert "FT.CONFIG numeric values stay within restart-safe native limits" {
+  foreach {key invalid} {
+    DEFAULT_DIALECT 5 TIMEOUT 3600001 MAXEXPANSIONS 1000001 MINSTEMLEN 65
+    MAXSEARCHRESULTS 100000001 ASYNC_MIN_DOCS 100000001 BG_INDEX_MIN_KEYS 100000001
+    BG_INDEX_BATCH_KEYS 100001 BG_INDEX_TICK_MS 10001 CLUSTER_RPC_PORT_OFFSET 50001
+    CLUSTER_QUERY_TIMEOUT_MS 600001 CLUSTER_MAX_SCATTER_LIMIT 10000001 CLUSTER_AGG_MAX_GROUPS 10000001
+    TIMEOUT 99999999999999999999999 MINSTEMLEN 0
+  } {
+    set before [r FT.CONFIG GET $key]
+    if {![catch {r FT.CONFIG SET $key $invalid}] || [r FT.CONFIG GET $key] ne $before} {
+      error "accepted or persisted invalid $key"
+    }
+  }
+}
+
 test_assert "FT.CONFIG MAXSEARCHRESULTS and ON_TIMEOUT governance" {
   r FT.CREATE p46gov SCHEMA title TEXT
   for {set i 1} {$i <= 5} {incr i} {
