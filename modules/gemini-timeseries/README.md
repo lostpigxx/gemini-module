@@ -34,6 +34,10 @@ redis-cli TS.MRANGE - + WITHLABELS FILTER metric=temp GROUPBY region REDUCE avg
 | Compaction Rules | `TS.CREATERULE`, `TS.DELETERULE` |
 | Internal AOF Replay | `TS.LOADCHUNK` |
 
+Late inserts and duplicate updates rebuild the affected compaction bucket from retained
+source samples. TWA also refreshes neighbouring buckets when interpolation endpoints
+change. Samples outside the retention window cannot be recovered during a refresh.
+
 Label queries omit keys the caller cannot read. This also applies to `TS.QUERYINDEX` and to source series before `GROUPBY` reduction.
 
 ### Aggregators (13)

@@ -296,6 +296,30 @@ test "TS.RANGE / TS.REVRANGE with Filters and Aggregations" {
 }
 
 # ---- 3. Compaction Rules & LATEST ----
+test "Late inserts and corrections refresh closed and open compactions" {
+  redis_command $fd TS.CREATE late:src DUPLICATE_POLICY last
+  foreach agg {sum twa first last} {
+    redis_command $fd TS.CREATE late:$agg
+    redis_command $fd TS.CREATERULE late:src late:$agg AGGREGATION $agg 1000
+  }
+  foreach {t v} {100 1 1100 1 2100 1 200 10 1100 50 2050 4 2100 6} {
+    redis_command $fd TS.ADD late:src $t $v
+  }
+  foreach {agg value} {sum 10 first 4 last 6} {
+    assert_near [lindex [redis_command $fd TS.GET late:$agg LATEST] 1] $value
+  }
+  set sums [redis_command $fd TS.RANGE late:sum - +]
+  assert_near [lindex $sums 0 1] 11
+  assert_near [lindex $sums 1 1] 50
+  redis_command $fd TS.ADD late:src 3100 8
+  set expected [redis_command $fd TS.RANGE late:src - + AGGREGATION twa 1000]
+  set actual [redis_command $fd TS.RANGE late:twa - +]
+  assert_eq [llength $actual] 3
+  for {set i 0} {$i < 3} {incr i} {
+    assert_near [lindex $actual $i 1] [lindex $expected $i 1]
+  }
+}
+
 test "TS.CREATERULE / TS.DELETERULE / LATEST" {
   assert_eq [redis_command $fd TS.CREATE ts:raw] "OK"
   assert_eq [redis_command $fd TS.CREATE ts:1m] "OK"
