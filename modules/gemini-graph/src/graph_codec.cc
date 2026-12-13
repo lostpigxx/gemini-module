@@ -303,14 +303,10 @@ GraphErr DecodeGraph(std::string_view data, Graph* out) {
   if (4ULL * num_syms + 12ULL * num_nodes + 56ULL * num_edges > r.Remaining()) {
     return GraphErr::kCorruptData;
   }
-  constexpr uint32_t kMaxEdgeSlotCount = 16u * 1024u * 1024u;
-  if (num_edges == 0) {
-    if (edge_slot_count != 0) return GraphErr::kCorruptData;
-  } else {
-    uint64_t max_sparse_slots = std::max<uint64_t>(static_cast<uint64_t>(num_edges) * 1024ULL, 65536ULL);
-    if (edge_slot_count < num_edges || edge_slot_count > kMaxEdgeSlotCount || edge_slot_count > max_sparse_slots) {
-      return GraphErr::kCorruptData;
-    }
+  // RestoreEdge stores gaps sparsely. Validate the logical extent against
+  // the ordered records below, independent of the ratio of dead to live IDs.
+  if (edge_slot_count < num_edges || (num_edges == 0 && edge_slot_count != 0)) {
+    return GraphErr::kCorruptData;
   }
 
   out->RestoreBegin(num_syms, num_nodes);

@@ -14,7 +14,9 @@ bool JsonCompatMode = false;
 namespace {
 
 constexpr int kMaxRdbDepth = kMaxJsonDepth;
-constexpr uint64_t kMaxRdbCollectionLen = 10000000;
+// Native array and object lengths are uint32_t. Generic collections grow
+// incrementally and typed arrays validate the full byte string before reserving.
+constexpr uint64_t kMaxRdbCollectionLen = UINT32_MAX;
 constexpr size_t kLazyFreeEffortCutoff = 64;
 
 bool HasIoError(RedisModuleIO* rdb) {

@@ -1650,6 +1650,12 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       continue;
     }
     PruneAndSortMatchesForMutation(matches);
+    const int value_depth = static_cast<int>(CalcDepth(value.get()));
+    for (const auto& match : matches) {
+      if (match.depth + value_depth > kMaxJsonDepth) {
+        return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+      }
+    }
     for (size_t j = 0; j < matches.size(); ++j) {
       Value next(j + 1 == matches.size() ? value.release() : value->Clone(), JsonValue::Destroy);
       if (!next) return RedisModule_ReplyWithError(ctx, "ERR out of memory");

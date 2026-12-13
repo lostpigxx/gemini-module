@@ -216,3 +216,27 @@ TEST_F(TsRdbTest, TwaPrevBucketLastPersistsAcrossRdbAndAof) {
   TimeSeries::Destroy(rdb_loaded);
   TimeSeries::Destroy(ts);
 }
+
+TEST_F(TsRdbTest, MetadataBeyondLegacyReadLimitsSurvivesRdbAndAof) {
+  TimeSeriesOptions opts;
+  for (int i = 0; i < 100001; ++i) opts.labels.push_back({"l" + std::to_string(i), "v"});
+  auto* ts = TimeSeries::Create(opts);
+  ASSERT_NE(ts, nullptr);
+  for (int i = 0; i < 10001; ++i) ASSERT_TRUE(ts->AddRule("r" + std::to_string(i), AggType::kAvg, 1000, 0));
+  MockRdbStream stream;
+  RdbSaveTimeSeries(stream.IO(), ts);
+  stream.Rewind();
+  auto* rdb = static_cast<TimeSeries*>(RdbLoadTimeSeries(stream.IO(), kTsRdbEncVer));
+  TimeSeries* aof = nullptr;
+  for (const auto& chunk : EncodeTimeSeriesAofChunks(*ts, 65536)) {
+    ASSERT_TRUE(ApplyTimeSeriesAofChunk(reinterpret_cast<const uint8_t*>(chunk.data()), chunk.size(), &aof));
+  }
+  for (auto* copy : {rdb, aof}) {
+    ASSERT_NE(copy, nullptr);
+    EXPECT_EQ(copy->Labels().size(), 100001u);
+    EXPECT_EQ(copy->Rules().size(), 10001u);
+    EXPECT_EQ(copy->Rules().back().dest_key, "r10000");
+    TimeSeries::Destroy(copy);
+  }
+  TimeSeries::Destroy(ts);
+}

@@ -98,8 +98,9 @@ uint32_t RoaringBitmap::FindHighShard(uint32_t high32) const {
 
 void RoaringBitmap::EnsureHighCap(uint32_t needed) {
   if (needed <= high_cap_) return;
-  uint32_t new_cap = high_cap_ ? high_cap_ * 2 : 4;
-  while (new_cap < needed) new_cap *= 2;
+  uint64_t grown = high_cap_ ? static_cast<uint64_t>(high_cap_) * 2 : 4;
+  while (grown < needed) grown *= 2;
+  uint32_t new_cap = static_cast<uint32_t>(grown > UINT32_MAX ? UINT32_MAX : grown);
   high_shards_ = static_cast<HighShard*>(RMRealloc(high_shards_, sizeof(HighShard) * new_cap));
   high_cap_ = new_cap;
 }

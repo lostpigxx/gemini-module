@@ -1628,7 +1628,16 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto ksv = StrView(argv[1]);
   std::string skey = std::to_string(dbid) + ":" + std::string(ksv.data(), ksv.size());
   auto& st_state = GetChunkStagingState();
-  EvictExpiredChunkStaging(&st_state, now_ms);
+  // AOF rewrite emits a contiguous sequence of 64 KiB records, including
+  // for graphs larger than the interactive transfer budget. Do not expire
+  // or apply the client quota to an already admitted persistence stream.
+  const int flags = RedisModule_GetContextFlags(ctx);
+  const bool replay = flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED);
+  if (!replay) EvictExpiredChunkStaging(&st_state, now_ms);
+  const auto exceeds_budget = [&](size_t staged) {
+    return !replay && (payload.size() > kMaxChunkStagingTotalBytes ||
+                       staged > kMaxChunkStagingTotalBytes - payload.size());
+  };
 
   auto erase_staging = [&](const std::string& k) {
     auto it = st_state.entries.find(k);
@@ -1653,6 +1662,8 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RedisModule_ModuleTypeSetValue(key, GraphModuleType, g);
     RedisModule_CloseKey(key);
 
+    if (flags & REDISMODULE_CTX_FLAGS_LOADING) return RedisModule_ReplyWithSimpleString(ctx, "OK");
+
     // Atomic replication: emit all chunks only after decode succeeds so failed transfers never leak.
     auto chunks = SplitIntoChunks(full_payload, kDefaultAofChunkSize);
     uint64_t nchunks = chunks.size();
@@ -1666,7 +1677,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (total_chunks == 1 && chunk_idx == 0) {
     erase_staging(skey);
-    if (payload.size() > kMaxChunkStagingTotalBytes) {
+    if (exceeds_budget(0)) {
       return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
     }
     return finalize_decode(payload);
@@ -1674,8 +1685,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (chunk_idx == 0) {
     erase_staging(skey);
-    if (payload.size() > kMaxChunkStagingTotalBytes ||
-        st_state.total_bytes > kMaxChunkStagingTotalBytes - payload.size()) {
+    if (exceeds_budget(st_state.total_bytes)) {
       return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
     }
     ChunkStaging st;
@@ -1694,8 +1704,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR out-of-order G.LOADCHUNK");
   }
 
-  if (payload.size() > kMaxChunkStagingTotalBytes ||
-      st_state.total_bytes > kMaxChunkStagingTotalBytes - payload.size()) {
+  if (exceeds_budget(st_state.total_bytes)) {
     erase_staging(skey);
     return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
   }

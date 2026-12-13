@@ -152,15 +152,15 @@ TEST(GraphCodecTest, RestoreDoesNotMaterializeMissingEdges) {
   auto type = graph.Symbols().Intern("R");
   ASSERT_EQ(graph.RestoreNode("a", {}, {}), GraphErr::kOk);
   ASSERT_EQ(graph.RestoreNode("b", {}, {}), GraphErr::kOk);
-  ASSERT_EQ(graph.RestoreEdge(65535, 0, 1, type, 1, {}, kInvalidEdgeId, {}), GraphErr::kOk);
+  ASSERT_EQ(graph.RestoreEdge(70000, 0, 1, type, 1, {}, kInvalidEdgeId, {}), GraphErr::kOk);
   graph.FinalizeRestore();
   std::string bytes;
   EncodeGraph(graph, &bytes);
   Graph loaded;
   ASSERT_EQ(DecodeGraph(bytes, &loaded), GraphErr::kOk);
   EXPECT_LT(loaded.MemoryUsage(), 65536u);
-  EXPECT_NE(loaded.GetEdge(65535), nullptr);
-  EXPECT_EQ(loaded.GetEdge(65534), nullptr);
+  EXPECT_NE(loaded.GetEdge(70000), nullptr);
+  EXPECT_EQ(loaded.GetEdge(69999), nullptr);
   EdgeId first = kInvalidEdgeId;
   ASSERT_EQ(loaded.AddEdge("a", "b", "R", {}, &first), GraphErr::kOk);
   EXPECT_EQ(first, 0u);
@@ -168,4 +168,28 @@ TEST(GraphCodecTest, RestoreDoesNotMaterializeMissingEdges) {
   Graph truncated;
   EXPECT_EQ(DecodeGraph(bytes, &truncated), GraphErr::kCorruptData);
   EXPECT_LT(truncated.MemoryUsage(), 65536u);
+}
+
+TEST(GraphCodecTest, SparseExtentBeyondFormerLimitPreservesFreeIdOrdering) {
+  Graph g;
+  g.RestoreBegin(1, 2);
+  auto type = g.Symbols().Intern("R");
+  ASSERT_EQ(g.RestoreNode("a", {}, {}), GraphErr::kOk);
+  ASSERT_EQ(g.RestoreNode("b", {}, {}), GraphErr::kOk);
+  for (EdgeId id : {1u, 3u, 20000000u}) {
+    ASSERT_EQ(g.RestoreEdge(id, 0, 1, type, 1, {}, kInvalidEdgeId, {}), GraphErr::kOk);
+  }
+  g.FinalizeRestore();
+  std::string data;
+  EncodeGraph(g, &data);
+  Graph loaded;
+  ASSERT_EQ(DecodeGraph(data, &loaded), GraphErr::kOk);
+  EXPECT_TRUE(loaded.DelEdge(3));
+  for (EdgeId expected : {0u, 2u, 3u, 4u}) {
+    EdgeId id = kInvalidEdgeId;
+    ASSERT_EQ(loaded.AddEdge("a", "b", "R", {}, &id), GraphErr::kOk);
+    EXPECT_EQ(id, expected);
+  }
+  EXPECT_NE(loaded.GetEdge(20000000), nullptr);
+  EXPECT_LT(loaded.MemoryUsage(), 65536u);
 }

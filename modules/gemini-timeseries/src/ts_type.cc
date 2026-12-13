@@ -182,8 +182,8 @@ void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver) {
 
   // Labels
   uint64_t n_labels = RedisModule_LoadUnsigned(rdb);
-  if (HasIoError(rdb) || n_labels > 100000) return nullptr;
-  opts.labels.reserve(n_labels);
+  if (HasIoError(rdb) || n_labels > UINT32_MAX) return nullptr;
+  // Grow only as complete records arrive. Older writers allowed large metadata lists.
   for (uint64_t i = 0; i < n_labels; i++) {
     Label l;
     if (!LoadStdString(rdb, &l.key) || !LoadStdString(rdb, &l.value)) return nullptr;
@@ -192,9 +192,8 @@ void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver) {
 
   // Compaction Rules
   uint64_t n_rules = RedisModule_LoadUnsigned(rdb);
-  if (HasIoError(rdb) || n_rules > 10000) return nullptr;
+  if (HasIoError(rdb) || n_rules > UINT32_MAX) return nullptr;
   std::vector<CompactionRule> rules;
-  rules.reserve(n_rules);
   for (uint64_t i = 0; i < n_rules; i++) {
     CompactionRule r;
     if (!LoadStdString(rdb, &r.dest_key)) return nullptr;

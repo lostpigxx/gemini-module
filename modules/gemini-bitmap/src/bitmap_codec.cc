@@ -213,7 +213,7 @@ RoaringBitmap* DecodeBitmap(const char* data, size_t len) {
   // tag(1) + cnt_m1(2) + 1*uint16(2) = 15 bytes.
   constexpr size_t kMinEncodedShardBytes = 15;
   constexpr size_t kMinEncodedContainerBytes = 7;  // key16(2) + tag(1) + cnt_m1(2) + 1*uint16(2)
-  if (num_shards > 10000000U || r.Remaining() / kMinEncodedShardBytes < num_shards) return nullptr;
+  if (r.Remaining() / kMinEncodedShardBytes < num_shards) return nullptr;
 
   void* mem = RMAlloc(sizeof(RoaringBitmap));
   auto* bm = new (mem) RoaringBitmap();

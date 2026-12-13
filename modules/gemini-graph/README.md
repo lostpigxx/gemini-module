@@ -32,6 +32,10 @@ Clean-room C++20 **Bi-Temporal Property Graph** module (`gemini_graph.so`, `Gemi
 | `G.INFO key` | `readonly fast` | Graph statistics (nodes, active/expired edges, memory, dead adjacency ratio). |
 | `G.LOADCHUNK key seq total payload` | `write deny-oom` | Internal chunked binary restore command emitted by AOF rewrite. |
 
+Interactive chunk transfers share a 256 MiB staging budget. AOF and replication replay can restore
+larger graphs. Plan for the encoded graph and the decoded graph to coexist in memory during recovery.
+Sparse edge IDs retain their values across restarts without allocating records for unused IDs.
+
 ## Runtime Configuration (`CONFIG GET/SET`)
 
 All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiGraph.*`):

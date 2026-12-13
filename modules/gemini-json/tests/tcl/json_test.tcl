@@ -153,6 +153,7 @@ proc start_redis {module_path port} {
       --daemonize yes \
       --loglevel warning \
       --logfile $test_dir/json_tcl_test.log \
+      --enable-debug-command local \
       --dbfilename json_tcl_test.rdb \
       --dir $test_dir \
       --loadmodule $module_path
@@ -1141,6 +1142,23 @@ test_error "JSON.SET rejects combined depth > 128" {
   set p "\$[string repeat {.a} 80]"
   r JSON.SET depth_guard $p $graft
 } {ERR*depth*}
+
+test_assert "JSON.MSET rejects excessive combined depth before committing repeated keys" {
+  set doc "[string repeat {[} 80]1[string repeat {]} 80]"
+  set path "\$[string repeat {[0]} 80]"
+  set graft "[string repeat {[} 49]2[string repeat {]} 49]"
+  r JSON.SET mset_guard $ $doc
+  r JSON.SET mset_other $ 7
+  foreach cmd [list [list JSON.MSET mset_other $ 8 mset_guard $path $graft] \
+                    [list JSON.MSET mset_other $ $doc mset_other $path $graft]] {
+    if {![catch {r {*}$cmd} err] || ![string match "ERR *depth*" $err]} { error "depth not rejected: $err" }
+  }
+  r DEBUG RELOAD
+  if {[r JSON.GET mset_other .] ne "7" || [r JSON.GET mset_guard .] ne $doc} { error "partial MSET" }
+  r JSON.MSET mset_guard $path "[string repeat {[} 48]2[string repeat {]} 48]"
+  r DEBUG RELOAD
+  if {[string first 2 [r JSON.GET mset_guard .]] < 0} { error "legal boundary did not survive reload" }
+}
 
 test "JSONPath grouped OR without outer parens and bare filter" {
   r JSON.SET grp_flt $ {[{"a":1,"b":0},{"a":0,"b":2},{"a":0,"b":0}]}

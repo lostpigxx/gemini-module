@@ -180,3 +180,14 @@ python3 -m ci.soak_full.orchestrator --mode smoke --profile extreme-hnsw --build
 
 - **Flags**: `--seed <int>` (reproducible RNG), `--duration <sec>`, `--steady-sec <sec>`, `--phase-sec <sec>`, `--maxmemory-mb <mb>`, `--workers <n>`, `--replica-readers <n>`, `--phases <list>`, `--sanitizer <auto|none|asan|tsan>`, `--prev-build-dir <dir>` (for PS9 cross-version RDB upgrade checks), `--keep-on-fail` (preserve Redis workdir & logs on failure).
 - **Artifacts**: Written to `soak_reports/<mode>_<profile>_<timestamp>/` containing `report.md`, `metrics.csv`, and `metrics.sqlite` (plus `op_journal_tail.log`, `failure_info_snapshot.json`, and node log tails on failure).
+
+### Large persistence regression tests
+
+Run `python3 ci/persistence_limits_test.py` in an isolated test container after building the modules.
+The script uses redis-py, starts its own servers on loopback and runs one module at a time.
+Pass one or more of `json`, `timeseries`, `graph`, and `bitmap` to select cases.
+Allow several GiB of RAM and disk for the bitmap and graph cases.
+
+These tests exercise writes, DUMP/RESTORE, an RDB restart, a full replica sync and a command-based
+AOF rewrite and restart. Cases include 10,000,001 array elements or bitmap shards, a series with
+100,001 labels and 10,001 rules, sparse graph edge IDs, and a graph exceeding 256 MiB.
