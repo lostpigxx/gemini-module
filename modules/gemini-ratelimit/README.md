@@ -22,7 +22,15 @@
 - `RL.SETTLE key <lease_id> [NOW <ms>] [ACTUAL <rule1> <n1> ... | ADJUST <rule1> <delta1> ...]`
   - Releases concurrency slots and refunds unused estimated tokens (or debits overage up to `MAX_DEBT`). Idempotent by `lease_id`.
 - `RL.RELEASE key <lease_id> [REFUND_ALL] [NOW <ms>]`
-  - Early lease release (e.g., cancelled upstream request); optional `REFUND_ALL` refunds all pre-reserved quota costs.
+  - Early lease release (e.g., cancelled upstream request); optional `REFUND_ALL` returns eligible reserved quota.
+
+  Both settlement and release report the applied whole-unit change in each
+  adjustment's delta. Negative adjustments are limited to the reservation.
+  Sliding-window refunds apply to the original window while it is current
+  or previous. Older windows receive no refund. GCRA and token buckets deduct
+  elapsed recovery at the current rate, rounding the refundable amount down
+  to whole units. Extra charges apply at settlement time, subject to debt
+  and storage limits.
 - `RL.RENEW key <lease_id> TTL <ms> [NOW <ms>]`
   - Extends an active lease's expiration to `now_ms + ttl_ms`.
 - `RL.THROTTLE key <limit> <period_ms> <burst> [COST <n>] [NOW <ms>]`

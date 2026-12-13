@@ -634,12 +634,26 @@ RlErr QuotaLimiter::Throttle(int64_t limit, int64_t period_ms, int64_t burst, in
   return RlErr::kOk;
 }
 
-int64_t QuotaLimiter::ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t* remaining_out) {
+int64_t QuotaLimiter::ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t acquired_ms,
+                                      int64_t reserved, int64_t* remaining_out) {
   const RuleConfig& cfg = rule->config;
+  if (delta < 0) {
+    // Refund only whole units still outstanding on this reservation. Time
+    // already repaid cannot be used to undo a subsequent caller's charge.
+    if (cfg.type == RuleType::kTokenBucket || cfg.type == RuleType::kGcra) {
+      const auto rate = cfg.type == RuleType::kGcra ? cfg.limit : cfg.refill_rate;
+      const auto elapsed = std::max<__int128>(0, static_cast<__int128>(now_ms) - acquired_ms);
+      reserved = std::max<int64_t>(0, reserved - CeilDiv128(elapsed * rate, cfg.period_ms));
+    }
+    delta = std::max(delta, -reserved);
+  }
   switch (cfg.type) {
     case RuleType::kGcra: {
       const GcraClock clock(*rule, now_ms);
-      const auto tat = std::max(clock.now, clock.base + delta * clock.interval);
+      const auto max_tat = static_cast<__int128>(std::numeric_limits<int64_t>::max()) * clock.limit;
+      delta = std::clamp(delta, ClampI64((clock.now - clock.base) / clock.interval),
+                         ClampI64((max_tat - clock.base) / clock.interval));
+      const auto tat = clock.base + delta * clock.interval;
       clock.Store(tat, &rule->state);
       *remaining_out = tat >= clock.deadline ? 0 : static_cast<int64_t>((clock.deadline - tat) / clock.interval);
       return delta;
@@ -650,9 +664,9 @@ int64_t QuotaLimiter::ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms,
       __int128 cur_scaled = RefillTokenBucket(cfg, rule->state, now_ms, &new_last_ms);
       __int128 cap_scaled = static_cast<__int128>(cfg.limit) * kTokenScale;
       __int128 min_scaled = -static_cast<__int128>(cfg.max_debt) * kTokenScale;
-      __int128 target = cur_scaled - static_cast<__int128>(delta) * kTokenScale;
-      if (target > cap_scaled) target = cap_scaled;
-      if (target < min_scaled) target = min_scaled;
+      delta = std::clamp(delta, ClampI64((cur_scaled - cap_scaled) / kTokenScale),
+                         ClampI64((cur_scaled - min_scaled) / kTokenScale));
+      const auto target = cur_scaled - static_cast<__int128>(delta) * kTokenScale;
       rule->state.tokens_scaled = ClampI64(target);
       rule->state.last_refill_ms = std::max(new_last_ms, now_ms);
       rule->state.initialized = true;
@@ -665,17 +679,24 @@ int64_t QuotaLimiter::ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms,
       int64_t prev_cnt = 0;
       int64_t curr_cnt = 0;
       AdvanceSlidingWindow(cfg, rule->state, now_ms, &win_start, &prev_cnt, &curr_cnt);
-      __int128 updated = static_cast<__int128>(curr_cnt) + delta;
-      int64_t new_curr = updated <= 0 ? 0 : ClampI64(updated);
+      int64_t* count = &curr_cnt;
+      if (delta < 0) {
+        const auto age = static_cast<__int128>(win_start) - AlignWindow(acquired_ms, cfg.period_ms);
+        if (age == cfg.period_ms) count = &prev_cnt;
+        else if (age != 0) delta = 0;
+      }
+      const auto updated = std::max<int64_t>(0, SaturatingAddI64(*count, delta));
+      delta = updated - *count;
+      *count = updated;
       rule->state.window_start_ms = win_start;
       rule->state.prev_count = prev_cnt;
-      rule->state.curr_count = new_curr;
+      rule->state.curr_count = curr_cnt;
       rule->state.initialized = true;
 
       __int128 raw_elapsed = static_cast<__int128>(now_ms) - static_cast<__int128>(win_start);
       int64_t elapsed = static_cast<int64_t>(std::clamp<__int128>(raw_elapsed, 0, cfg.period_ms));
       __int128 eff_scaled = static_cast<__int128>(prev_cnt) * (cfg.period_ms - elapsed) +
-                            static_cast<__int128>(new_curr) * cfg.period_ms;
+                            static_cast<__int128>(curr_cnt) * cfg.period_ms;
       __int128 limit_scaled = static_cast<__int128>(cfg.limit) * cfg.period_ms;
       *remaining_out =
           eff_scaled >= limit_scaled ? 0 : static_cast<int64_t>((limit_scaled - eff_scaled) / cfg.period_ms);
@@ -759,20 +780,16 @@ RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std
     Rule& r = rules_[static_cast<size_t>(item_indices[i])];
     if (r.config.type == RuleType::kConcurrency) continue;
 
-    int64_t delta = item.value;
-    if (mode == SettleMode::kActual) {
-      int64_t reserved = 0;
-      for (const auto& e : rec.entries) {
-        if (e.rule_name == item.rule_name) {
-          reserved = e.reserved_cost;
-          break;
-        }
+    int64_t reserved = 0;
+    for (const auto& e : rec.entries) {
+      if (e.rule_name == item.rule_name) {
+        reserved = e.reserved_cost;
+        break;
       }
-      delta = ClampI64(static_cast<__int128>(item.value) - static_cast<__int128>(reserved));
     }
-
+    const auto requested = mode == SettleMode::kActual ? item.value - reserved : item.value;
     int64_t remaining = 0;
-    ApplyQuotaDelta(&r, delta, now_ms, &remaining);
+    const auto delta = ApplyQuotaDelta(&r, requested, now_ms, rec.acquired_ms, reserved, &remaining);
     out->adjustments.push_back(SettleRuleDelta{r.config.name, delta, remaining});
   }
 
@@ -831,8 +848,9 @@ RlErr QuotaLimiter::Release(std::string_view lease_id, bool refund_all, int64_t 
       r.state.active_slots = std::max<int64_t>(0, r.state.active_slots - entry.reserved_cost);
     } else if (refund_all && entry.reserved_cost > 0) {
       int64_t remaining = 0;
-      ApplyQuotaDelta(&r, -entry.reserved_cost, now_ms, &remaining);
-      out->adjustments.push_back(SettleRuleDelta{r.config.name, -entry.reserved_cost, remaining});
+      const auto delta = ApplyQuotaDelta(&r, -entry.reserved_cost, now_ms, rec.acquired_ms,
+                                         entry.reserved_cost, &remaining);
+      out->adjustments.push_back(SettleRuleDelta{r.config.name, delta, remaining});
     }
   }
 

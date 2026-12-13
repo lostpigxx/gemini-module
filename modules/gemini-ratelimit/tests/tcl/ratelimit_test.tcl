@@ -223,6 +223,19 @@ if {[catch {
   set rel4 [redis_command $fd RL.RELEASE rl:acme req4 REFUND_ALL NOW 32000]
   assert_eq [kv_get $rel4 settled] 1 "RL.RELEASE REFUND_ALL succeeds"
 
+  redis_command $fd RL.CREATE rl:refund RULE sw SLIDING_WINDOW LIMIT 10 PERIOD 1000 \
+    RULE tb TOKEN_BUCKET CAPACITY 100 REFILL 100 PERIOD 60000 MAX_DEBT 10
+  redis_command $fd RL.ACQUIRE rl:refund LEASE reserve TTL 5000 NOW 0 COST sw 8 tb 50
+  set st [redis_command $fd RL.SETTLE rl:refund reserve NOW 0 ACTUAL tb 1000]
+  assert_eq [kv_get [kv_get [kv_get $st adjustments] tb] delta] 60 "SETTLE returns capped debit"
+  redis_command $fd RL.ACQUIRE rl:refund LEASE older TTL 5000 NOW 0 COST sw 2
+  redis_command $fd RL.ACQUIRE rl:refund NOW 2000 COST sw 7
+  set rel [redis_command $fd RL.RELEASE rl:refund older REFUND_ALL NOW 2000]
+  set adj [kv_get [kv_get $rel adjustments] sw]
+  assert_eq [kv_get $adj delta] 0 "RELEASE reports no refund for a retired window"
+  assert_eq [kv_get $adj remaining] 3 "RELEASE preserves newer admissions"
+  redis_command $fd DEL rl:refund
+
   # 7. RL.THROTTLE fast path
   set th1 [redis_command $fd RL.THROTTLE rl:fast 10 10000 3 COST 2 NOW 1000]
   assert_eq [lindex $th1 0] 1 "RL.THROTTLE #1 allowed"

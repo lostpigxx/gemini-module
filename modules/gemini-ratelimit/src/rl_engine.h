@@ -86,7 +86,8 @@ class QuotaLimiter {
 
   static void EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, int64_t earliest_conc_exp,
                            int64_t latest_conc_exp, RuleEvalResult* eval_out, RuleState* next_state);
-  static int64_t ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t* remaining_out);
+  static int64_t ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t acquired_ms,
+                                 int64_t reserved, int64_t* remaining_out);
 
   std::vector<Rule> rules_;
   std::unordered_map<std::string, LeaseRecord> leases_;

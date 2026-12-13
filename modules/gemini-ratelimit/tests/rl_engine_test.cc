@@ -426,6 +426,58 @@ TEST(RlEngineTest, LeaseLimitsDuplicateAndExpiredReuse) {
   EXPECT_EQ(evicted, 1u);
 }
 
+TEST(RlEngineTest, RefundsTrackReservationWindowAndElapsedRecovery) {
+  for (bool release : {false, true}) {
+    QuotaLimiter lim;
+    ASSERT_EQ(lim.SetRule(MakeSlidingWindow("sw", 10, 1000)), RlErr::kOk);
+    ASSERT_EQ(lim.SetRule(MakeTokenBucket("tb", 10, 10, 1000)), RlErr::kOk);
+    ASSERT_EQ(lim.SetRule(MakeGcra("g", 10, 1000, 10)), RlErr::kOk);
+    LimiterLimits limits;
+    AcquireResult acq;
+    SettleResult res;
+    ASSERT_EQ(lim.Acquire({{"sw", 8}, {"tb", 10}, {"g", 10}}, "L", 5000, 0, false, limits, &acq), RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+    ASSERT_EQ(lim.Acquire({{"sw", 6}, {"tb", 10}, {"g", 10}}, "", 0, 1500, false, limits, &acq), RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+    if (release) {
+      ASSERT_EQ(lim.Release("L", true, 1500, &res), RlErr::kOk);
+    } else {
+      ASSERT_EQ(lim.Settle("L", SettleMode::kActual, {{"sw", 0}, {"tb", 0}, {"g", 0}}, 1500, &res), RlErr::kOk);
+    }
+    ASSERT_EQ(res.adjustments.size(), 3u);
+    for (const auto& adj : res.adjustments) {
+      EXPECT_EQ(adj.delta, adj.rule_name == "sw" ? -8 : 0);
+      EXPECT_EQ(adj.remaining, adj.rule_name == "sw" ? 4 : 0);
+    }
+    ASSERT_EQ(lim.Acquire({{"sw", 5}}, "", 0, 1500, false, limits, &acq), RlErr::kOk);
+    EXPECT_FALSE(acq.allowed);
+  }
+}
+
+TEST(RlEngineTest, OldWindowsAreIneligibleAndRecoveryIsPartial) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeSlidingWindow("sw", 10, 1000)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tb", 10, 10, 1000)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeGcra("g", 10, 1000, 10)), RlErr::kOk);
+  LimiterLimits limits;
+  AcquireResult acq;
+  SettleResult res;
+  ASSERT_EQ(lim.Acquire({{"sw", 5}}, "old", 5000, 0, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Acquire({{"sw", 6}}, "", 0, 2000, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Release("old", true, 2000, &res), RlErr::kOk);
+  ASSERT_EQ(res.adjustments.size(), 1u);
+  EXPECT_EQ(res.adjustments[0].delta, 0);
+  EXPECT_EQ(res.adjustments[0].remaining, 4);
+  ASSERT_EQ(lim.Acquire({{"tb", 10}, {"g", 10}}, "half", 5000, 2000, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Acquire({{"tb", 5}, {"g", 5}}, "", 0, 2500, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Release("half", true, 2500, &res), RlErr::kOk);
+  ASSERT_EQ(res.adjustments.size(), 2u);
+  for (const auto& adj : res.adjustments) {
+    EXPECT_EQ(adj.delta, -5);
+    EXPECT_EQ(adj.remaining, 5);
+  }
+}
+
 TEST(RlEngineTest, SettleAndReleaseAllModesAndClamping) {
   QuotaLimiter lim;
   ASSERT_EQ(lim.SetRule(MakeGcra("rpm", 60, 60000, 5)), RlErr::kOk);
@@ -453,6 +505,7 @@ TEST(RlEngineTest, SettleAndReleaseAllModesAndClamping) {
   // Over-debit TB clamped at -max_debt (-300)
   ASSERT_EQ(lim.Acquire({{"tpm", 1000}, {"conc", 1}}, "L2", 5000, 1000, false, limits, &acq), RlErr::kOk);
   ASSERT_EQ(lim.Settle("L2", SettleMode::kAdjust, {{"tpm", 5000}}, 1000, &sres), RlErr::kOk);
+  EXPECT_EQ(sres.adjustments[0].delta, 300);
   EXPECT_EQ(lim.Inspect(1000)[1].debt, 300);
 
   // Release without refund_all frees conc slot but keeps quota consumed
