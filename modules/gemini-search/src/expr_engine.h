@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -42,5 +43,9 @@ struct ExprNode {
 using ExprRow = std::unordered_map<std::string, std::string>;
 
 bool ParseExpr(const std::string& input, ExprNode& out, std::string& error);
+
+inline constexpr size_t kMaxExprStringBytes = 1024 * 1024;
+bool TryEvalExpr(const ExprNode& node, const ExprRow& row, int64_t deadline_ms,
+                 ExprValue& value, std::string& error);
 
 ExprValue EvalExpr(const ExprNode& node, const ExprRow& row);

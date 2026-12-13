@@ -32,15 +32,42 @@ bool ExprValue::Truthy() const {
 // Evaluator
 // =============================================================
 
-ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
+namespace {
+struct Evaluation {
+  int64_t deadline_ms;
+  std::string& error;
+
+  bool Check() {
+    if (!error.empty()) return false;
+    if (deadline_ms <= 0) return true;
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL < deadline_ms) return true;
+    error = "ERR query timeout";
+    return false;
+  }
+
+  bool Fits(size_t len, size_t used = 0) {
+    if (len <= kMaxExprStringBytes - used) return true;
+    error = "ERR expression string exceeds 1 MiB";
+    return false;
+  }
+
+  ExprValue EvalExpr(const ExprNode& node, const ExprRow& row);
+};
+
+ExprValue Evaluation::EvalExpr(const ExprNode& node, const ExprRow& row) {
+  if (!Check()) return {};
   switch (node.op) {
     case ExprNode::Op::kLitNum:
       return ExprValue::Num(node.num_val);
     case ExprNode::Op::kLitStr:
+      if (!Fits(node.str_val.size())) return {};
       return ExprValue::Str(node.str_val);
     case ExprNode::Op::kFieldRef: {
       auto it = row.find(node.str_val);
       if (it == row.end()) return ExprValue::Str("");
+      if (!Fits(it->second.size())) return {};
       return ExprValue::Str(it->second);
     }
 
@@ -136,12 +163,18 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
 
     case ExprNode::Op::kFnLower: {
       auto s = EvalExpr(node.children[0], row).AsString();
-      for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      for (size_t i = 0; i < s.size(); ++i) {
+        if ((i & 4095) == 0 && !Check()) return {};
+        s[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+      }
       return ExprValue::Str(std::move(s));
     }
     case ExprNode::Op::kFnUpper: {
       auto s = EvalExpr(node.children[0], row).AsString();
-      for (auto& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      for (size_t i = 0; i < s.size(); ++i) {
+        if ((i & 4095) == 0 && !Check()) return {};
+        s[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[i])));
+      }
       return ExprValue::Str(std::move(s));
     }
     case ExprNode::Op::kFnStrlen:
@@ -160,13 +193,17 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
       std::string result;
       size_t ci = 1;
       for (size_t fi = 0; fi < fmt.size(); fi++) {
+        if ((fi & 4095) == 0 && !Check()) return {};
         if (fmt[fi] == '%' && fi + 1 < fmt.size() && fmt[fi + 1] == 's') {
           if (ci < node.children.size()) {
-            result += EvalExpr(node.children[ci], row).AsString();
+            auto part = EvalExpr(node.children[ci], row).AsString();
+            if (!Fits(part.size(), result.size())) return {};
+            result += part;
             ci++;
           }
           fi++;
         } else {
+          if (!Fits(1, result.size())) return {};
           result += fmt[fi];
         }
       }
@@ -206,12 +243,33 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
       auto from = EvalExpr(node.children[1], row).AsString();
       auto to = EvalExpr(node.children[2], row).AsString();
       if (from.empty()) return ExprValue::Str(std::move(s));
-      size_t p = 0;
-      while ((p = s.find(from, p)) != std::string::npos) {
-        s.replace(p, from.size(), to);
-        p += to.size();
+      if (from.size() > s.size()) return ExprValue::Str(std::move(s));
+      // KMP keeps repeated partial matches linear. Reset after a full match
+      // because replacements are non-overlapping and never scan inserted text.
+      std::vector<uint32_t> failure(from.size());
+      for (size_t i = 1, j = 0; i < from.size(); ++i) {
+        if ((i & 4095) == 0 && !Check()) return {};
+        while (j && from[i] != from[j]) j = failure[j - 1];
+        if (from[i] == from[j]) ++j;
+        failure[i] = static_cast<uint32_t>(j);
       }
-      return ExprValue::Str(std::move(s));
+      std::string result;
+      size_t start = 0;
+      for (size_t i = 0, j = 0; i < s.size(); ++i) {
+        if ((i & 4095) == 0 && !Check()) return {};
+        while (j && s[i] != from[j]) j = failure[j - 1];
+        if (s[i] == from[j]) ++j;
+        if (j != from.size()) continue;
+        size_t span = i + 1 - j - start;
+        if (!Fits(span + to.size(), result.size())) return {};
+        result.append(s, start, span);
+        result += to;
+        start = i + 1;
+        j = 0;
+      }
+      if (!Fits(s.size() - start, result.size())) return {};
+      result.append(s, start);
+      return ExprValue::Str(std::move(result));
     }
     case ExprNode::Op::kFnSplit: {
       auto s = EvalExpr(node.children[0], row).AsString();
@@ -223,6 +281,7 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
       int cur = 0;
       size_t start = 0;
       while (true) {
+        if ((cur & 1023) == 0 && !Check()) return {};
         size_t pos = s.find(sep, start);
         if (cur == target_idx) {
           return ExprValue::Str(pos == std::string::npos ? s.substr(start)
@@ -299,6 +358,23 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
     }
   }
   return ExprValue::Num(0.0);
+}
+
+}  // namespace
+
+bool TryEvalExpr(const ExprNode& node, const ExprRow& row, int64_t deadline_ms,
+                 ExprValue& value, std::string& error) {
+  error.clear();
+  Evaluation eval{deadline_ms, error};
+  value = eval.EvalExpr(node, row);
+  return eval.Check();
+}
+
+ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
+  ExprValue value;
+  std::string error;
+  if (!TryEvalExpr(node, row, 0, value, error)) return {};
+  return value;
 }
 
 // =============================================================

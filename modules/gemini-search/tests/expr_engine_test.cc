@@ -29,6 +29,23 @@ static ExprValue Eval(const std::string& expr, const Row& row = {}) {
   return EvalExpr(node, row);
 }
 
+TEST(ExprLimitsTest, StringResultsAndDeadline) {
+  Row row{{"v", std::string(kMaxExprStringBytes, 'a')}};
+  ExprNode expr;
+  ExprValue value;
+  std::string err;
+  ASSERT_TRUE(ParseExpr(R"(replace(@v,"a","aa"))", expr, err));
+  EXPECT_FALSE(TryEvalExpr(expr, row, 0, value, err));
+  EXPECT_NE(err.find("1 MiB"), std::string::npos);
+  EXPECT_FALSE(TryEvalExpr(expr, row, 1, value, err));
+  EXPECT_EQ(err, "ERR query timeout");
+  ExprNode format;
+  ASSERT_TRUE(ParseExpr(R"(format("%sx",@v))", format, err));
+  EXPECT_FALSE(TryEvalExpr(format, row, 0, value, err));
+  EXPECT_EQ(Eval(R"(replace("aaaaa","aa","aaa"))").AsString(), "aaaaaaa");
+  EXPECT_EQ(Eval(R"(replace("aababa","aba",""))").AsString(), "aba");
+}
+
 static bool ParseFails(const std::string& expr) {
   ExprNode node;
   std::string err;
