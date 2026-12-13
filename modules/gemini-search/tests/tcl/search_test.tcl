@@ -5232,6 +5232,38 @@ test_assert "P2: Index allocations are tracked in Redis used_memory and freed on
   }
 }
 
+test_assert "Phase 101: interrupted async aggregates release blocked clients" {
+  r FT.CREATE p101 SCHEMA price NUMERIC
+  for {set i 0} {$i < 1500} {incr i} {
+    r FT.ADD p101 "async$i" FIELDS price $i
+  }
+  set saved_threshold [lindex [r FT.CONFIG GET ASYNC_MIN_DOCS] 0 1]
+  r FT.CONFIG SET ASYNC_MIN_DOCS 1
+  set query "FT.AGGREGATE p101 * GROUPBY 1 @price REDUCE COUNT 0 AS n SORTBY 2 @price ASC LIMIT 0 1"
+  r {*}$query
+  foreach count {8 48} {
+    for {set i 0} {$i < $count} {incr i} {
+      set reader [redis_connect 127.0.0.1 $port]
+      # The PONG confirms the pipeline was received. Close without consuming
+      # the aggregate result, as a caller cancelling its request would do.
+      puts -nonewline $reader "PING\r\n$query\r\n"
+      flush $reader
+      set pong [redis_read_reply $reader]
+      close $reader
+      if {$pong ne "PONG"} { error "missing pipeline acknowledgement" }
+    }
+    # Drain the executor and give the server time to recycle temporary clients.
+    for {set i 0} {$i < 3} {incr i} { r {*}$query }
+    after 150
+    if {$count == 8} { set baseline [get_used_mem] }
+  }
+  set growth [expr {[get_used_mem] - $baseline}]
+  r FT.CONFIG SET ASYNC_MIN_DOCS $saved_threshold
+  r FT.DROPINDEX p101
+  puts "  Async disconnect memory delta after warmup = $growth bytes"
+  if {$growth > 524288} { error "interrupted queries retained $growth bytes" }
+}
+
 test_assert "Phase 74: Stemmer -ly (quickly->quick), FT.DEL deletes key, default LIMIT 0 10, FT.INFO stats" {
   r FT.CREATE p74idx ON HASH PREFIX 1 p74: SCHEMA body TEXT
   r HSET p74:1 body "the car drives quickly down the road"

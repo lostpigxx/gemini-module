@@ -33,9 +33,10 @@ std::shared_mutex& GetTermDictsMutex();
 std::shared_mutex& GetSuggestDictsMutex();
 std::mutex& GetCursorsMutex();
 
-// Race-free synchronization between worker/IO-thread RedisModule_UnblockClient and
-// Redis main-thread DisconnectCallback: holds `mu` across RedisModule_UnblockClient so
-// Redis cannot free `bc` in DisconnectCallback while UnblockClient is executing.
+// Thread-blocked handles require exactly one UnblockClient even after a
+// disconnect. Removing the registration transfers that duty to the winner.
+// A late worker may still hold the old address after Redis reuses it, so
+// completion must match both the handle and its original context.
 template <typename CtxT>
 struct BlockedClientRegistry {
   std::mutex mu;
@@ -51,7 +52,7 @@ struct BlockedClientRegistry {
     if (!bc) return false;
     std::lock_guard<std::mutex> lk(mu);
     auto it = active.find(bc);
-    if (it == active.end()) {
+    if (it == active.end() || it->second != ctx) {
       return false;
     }
     active.erase(it);
@@ -71,9 +72,14 @@ struct BlockedClientRegistry {
       }
     }
     if (ctx) {
-      std::lock_guard<std::mutex> lk(ctx->mu);
-      ctx->cancelled = true;
-      ctx->bc = nullptr;
+      {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->cancelled = true;
+        ctx->bc = nullptr;
+      }
+      // Disconnect owns the registration. Workers retain their shared
+      // contexts and need no reply holder for the disconnected client.
+      RedisModule_UnblockClient(bc, nullptr);
     }
   }
 };
