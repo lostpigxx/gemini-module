@@ -529,6 +529,25 @@ test_assert "JSON.MSET can replace an existing root repeatedly in one command" {
   if {[r JSON.GET mset_repeat .] ne {{"final":3}}} { error "unexpected root after repeated replacement" }
 }
 
+test_assert "JSON.MSET rejects an uncreatable path atomically and preserves child-update TTL" {
+  r JSON.SET atomic_path $ {{"a":1}}
+  r PEXPIRE atomic_path 60000
+  if {![catch {r JSON.MSET atomic_path .a 2 atomic_path .missing.x 3} err]} { error "accepted missing parent" }
+  if {[r JSON.GET atomic_path .a] != 1} { error "partial MSET" }
+  r JSON.MSET atomic_path .a 2 atomic_path .b 4
+  if {[r PTTL atomic_path] <= 0 || [r JSON.GET atomic_path .b] != 4} { error "missing TTL or value" }
+}
+
+test_assert "JSONPath reply wrappers preserve depth-128 leaves and parser errors have ERR prefix" {
+  set nested "[string repeat {[} 128]7[string repeat {]} 128]"
+  r JSON.SET depth_reply $ $nested
+  if {[r JSON.GET depth_reply $] ne "\[$nested\]"} { error "truncated deep leaf" }
+  if {[string first $nested [r JSON.GET depth_reply $ {$.missing}]] == -1} { error "truncated multi-path reply" }
+  foreach cmd {{JSON.GET depth_reply {a b}} {JSON.SET depth_reply {$..} 1} {JSON.GET depth_reply $ {$..}}} {
+    if {![catch {r {*}$cmd} err] || ![string match "ERR *" $err]} { error "missing ERR prefix: $err" }
+  }
+}
+
 test_assert "JSON.MSET values correct" {
   set v1 [r JSON.GET mset1 .a]
   set v2 [r JSON.GET mset2 .b]

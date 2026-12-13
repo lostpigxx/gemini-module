@@ -10,7 +10,9 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -33,13 +35,19 @@ static std::string_view ArgView(RedisModuleString* s) {
   return {data, len};
 }
 
+static int ReplyPathError(RedisModuleCtx* ctx, const char* error) {
+  std::string message = error ? error : "invalid path";
+  if (!message.starts_with("ERR ")) message.insert(0, "ERR ");
+  return RedisModule_ReplyWithError(ctx, message.c_str());
+}
+
 static const JsonPath* ParsePathFromArgCached(RedisModuleCtx* ctx,
                                               RedisModuleString* arg) {
   auto sv = ArgView(arg);
   const char* err = nullptr;
   const JsonPath* cached = ParsePathCached(sv, &err);
   if (!cached) {
-    RedisModule_ReplyWithError(ctx, err ? err : "ERR invalid path");
+    ReplyPathError(ctx, err);
     return nullptr;
   }
   return cached;
@@ -293,15 +301,15 @@ static bool TryCreateAtLeafKey(const JsonPath& path, JsonValue* root,
     return a.depth > b.depth;
   });
 
-  bool inserted = false;
-  for (auto& c : obj_cands) {
-    auto* val = inserted ? new_val->Clone() : new_val;
-    if (!val) continue;
-    c.value->ObjectSet(leaf.key.c_str(),
-                       static_cast<uint32_t>(leaf.key.size()), val);
-    inserted = true;
+  // ObjectSet may consume and free its argument when storing inline.
+  for (size_t i = 0; i < obj_cands.size(); ++i) {
+    auto* val = i + 1 == obj_cands.size() ? new_val : new_val->Clone();
+    if (!val || !obj_cands[i].value->ObjectSet(leaf.key.data(), static_cast<uint32_t>(leaf.key.size()), val)) {
+      if (val != new_val) JsonValue::Destroy(val);
+      return false;
+    }
   }
-  return inserted;
+  return !obj_cands.empty();
 }
 
 // --- JSON.SET ---
@@ -461,7 +469,7 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (path_args.size() == 1) {
     const char* err = nullptr;
     const JsonPath* path = ParsePathCached(path_args[0], &err);
-    if (!path) return RedisModule_ReplyWithError(ctx, err);
+    if (!path) return ReplyPathError(ctx, err);
 
     auto matches = EvaluatePath(*path, root);
 
@@ -485,7 +493,7 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     const char* err = nullptr;
     const JsonPath* path = ParsePathCached(path_args[idx], &err);
     if (!path) {
-      return RedisModule_ReplyWithError(ctx, err);
+      return ReplyPathError(ctx, err);
     }
     auto matches = EvaluatePath(*path, root);
     all_ptrs[idx].reserve(matches.size());
@@ -1595,92 +1603,79 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 4 || (argc - 1) % 3 != 0) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
 
-  int num_triplets = (argc - 1) / 3;
-
-  struct SetOp {
-    int key_idx;
-    JsonPath path;
-    JsonValue* value;
+  // Evaluate repeated keys in command order on private roots. Commit once
+  // per key only after all paths resolve, without retaining read handles.
+  using Value = std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)>;
+  struct Document {
+    RedisModuleString* key;
+    Value root{nullptr, JsonValue::Destroy};
+    bool replace_root = false;
   };
+  std::unordered_map<std::string_view, size_t> index;
+  std::vector<Document> docs;
+  for (int i = 1; i < argc; i += 3) {
+    JsonPath path;
+    if (!ParsePathFromArg(ctx, argv[i + 1], path)) return REDISMODULE_OK;
+    Value value(ParseJsonArg(ctx, argv[i + 2]), JsonValue::Destroy);
+    if (!value) return REDISMODULE_OK;
 
-  std::vector<SetOp> ops;
-
-  for (int i = 0; i < num_triplets; i++) {
-    int base = 1 + i * 3;
-    SetOp op;
-    op.key_idx = base;
-    if (!ParsePathFromArg(ctx, argv[base + 1], op.path)) {
-      for (auto& prev : ops) JsonValue::Destroy(prev.value);
-      return REDISMODULE_OK;
-    }
-    op.value = ParseJsonArg(ctx, argv[base + 2]);
-    if (!op.value) {
-      for (auto& prev : ops) JsonValue::Destroy(prev.value);
-      return REDISMODULE_OK;
-    }
-    ops.push_back(std::move(op));
-  }
-
-  // Phase 1: Validate all keys and paths before applying any mutation (atomic MSET).
-  std::unordered_set<std::string_view> will_exist;
-  for (auto& op : ops) {
-    auto key_sv = ArgView(argv[op.key_idx]);
-    auto* key = static_cast<RedisModuleKey*>(
-      RedisModule_OpenKey(ctx, argv[op.key_idx], REDISMODULE_READ));
-    int key_type = RedisModule_KeyType(key);
-    const bool is_json = key_type == REDISMODULE_KEYTYPE_MODULE && GetJsonValue(key);
-    // A later root replacement invalidates the object cached by this handle.
-    RedisModule_CloseKey(key);
-
-    if (key_type == REDISMODULE_KEYTYPE_EMPTY) {
-      if (IsRootOnlyPath(op.path)) {
-        will_exist.insert(key_sv);
-      } else if (!will_exist.count(key_sv)) {
-        for (auto& rem : ops) JsonValue::Destroy(rem.value);
-        return RedisModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
+    auto [it, first] = index.emplace(ArgView(argv[i]), docs.size());
+    if (first) {
+      docs.push_back(Document{argv[i]});
+      auto* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, argv[i], REDISMODULE_READ));
+      const bool exists = RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY;
+      auto* existing = exists ? GetJsonValue(key) : nullptr;
+      if (existing && !IsRootOnlyPath(path)) docs.back().root.reset(existing->Clone());
+      RedisModule_CloseKey(key);
+      if (exists && !existing) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+      if (existing && !IsRootOnlyPath(path) && !docs.back().root) {
+        return RedisModule_ReplyWithError(ctx, "ERR out of memory");
       }
-    } else if (!is_json) {
-      for (auto& rem : ops) JsonValue::Destroy(rem.value);
-      return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
     }
-  }
-
-  // Phase 2: All checks passed — apply mutations.
-  for (auto& op : ops) {
-    auto* key = static_cast<RedisModuleKey*>(
-      RedisModule_OpenKey(ctx, argv[op.key_idx], REDISMODULE_READ | REDISMODULE_WRITE));
-    int key_type = RedisModule_KeyType(key);
-
-    if (key_type == REDISMODULE_KEYTYPE_EMPTY || IsRootOnlyPath(op.path)) {
-      RedisModule_ModuleTypeSetValue(key, JsonModuleType, op.value);
-      op.value = nullptr;
-    } else {
-      auto* existing = GetJsonValue(key);
-      auto matches = EvaluatePath(op.path, existing);
-      if (!matches.empty()) {
-        PruneAndSortMatchesForMutation(matches);
-        for (size_t j = 0; j < matches.size(); j++) {
-          auto* val = (j == matches.size() - 1) ? op.value : op.value->Clone();
-          if (!matches[j].parent) {
-            RedisModule_ModuleTypeSetValue(key, JsonModuleType, val);
-          } else {
-            SetAtMatch(matches[j], val);
-          }
-        }
-        op.value = nullptr;
+    auto& doc = docs[it->second];
+    if (IsRootOnlyPath(path)) {
+      doc.root = std::move(value);
+      doc.replace_root = true;
+      continue;
+    }
+    if (!doc.root) return RedisModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
+    auto matches = EvaluatePath(path, doc.root.get());
+    if (matches.empty()) {
+      bool exceeded = false;
+      if (!TryCreateAtLeafKey(path, doc.root.get(), value.get(), &exceeded)) {
+        return RedisModule_ReplyWithError(ctx, exceeded ? "ERR maximum nesting depth exceeded" :
+                                                        "ERR path does not exist or cannot be created");
+      }
+      value.release();
+      continue;
+    }
+    PruneAndSortMatchesForMutation(matches);
+    for (size_t j = 0; j < matches.size(); ++j) {
+      Value next(j + 1 == matches.size() ? value.release() : value->Clone(), JsonValue::Destroy);
+      if (!next) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
+      if (!matches[j].parent) {
+        doc.root = std::move(next);
+        doc.replace_root = true;
       } else {
-        if (TryCreateAtLeafKey(op.path, existing, op.value)) {
-          op.value = nullptr;
-        }
+        if (!SetAtMatch(matches[j], next.get())) return RedisModule_ReplyWithError(ctx, "ERR failed to set path");
+        next.release();
       }
+    }
+  }
+
+  for (auto& doc : docs) {
+    auto* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, doc.key, REDISMODULE_WRITE));
+    if (doc.replace_root) {
+      RedisModule_ModuleTypeSetValue(key, JsonModuleType, doc.root.release());
+    } else {
+      // Keep the original key's TTL for child updates.
+      void* old = nullptr;
+      RedisModule_ModuleTypeReplaceValue(key, JsonModuleType, doc.root.release(), &old);
+      JsonValue::Destroy(static_cast<JsonValue*>(old));
     }
     RedisModule_CloseKey(key);
   }
-
-  for (auto& op : ops) JsonValue::Destroy(op.value);
-  for (int k = 1; k + 2 < argc; k += 3) {
-    NotifyJsonEvent(ctx, "json.set", argv[k]);
-  }
+  for (const auto& doc : docs) NotifyJsonEvent(ctx, "json.set", doc.key);
   RedisModule_ReplicateVerbatim(ctx);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }

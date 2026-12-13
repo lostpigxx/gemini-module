@@ -77,8 +77,9 @@ struct Writer {
     out.push_back('"');
   }
 
-  void WriteValue(const JsonValue* v) {
-    if (!v || depth > kMaxJsonDepth) { out.append("null", 4); return; }
+  void WriteValue(const JsonValue* v, int document_depth = 0) {
+    // Reply wrappers affect indentation only.
+    if (!v || document_depth > kMaxJsonDepth) { out.append("null", 4); return; }
 
     switch (v->Type()) {
       case JsonType::kNull:
@@ -142,7 +143,7 @@ struct Writer {
           for (uint32_t i = 0; i < len; i++) {
             if (i > 0) out.push_back(',');
             if (!compact) WriteIndent();
-            WriteValue(v->ArrayGet(i));
+            WriteValue(v->ArrayGet(i), document_depth + 1);
           }
         }
         depth--;
@@ -162,7 +163,7 @@ struct Writer {
             std::string_view key = v->ObjectKeyAt(i);
             WriteString(key.data(), key.size());
             out.push_back(':');
-            WriteValue(v->ObjectValueAt(i));
+            WriteValue(v->ObjectValueAt(i), document_depth + 1);
           }
         } else {
           for (uint32_t i = 0; i < len; i++) {
@@ -171,7 +172,7 @@ struct Writer {
             std::string_view key = v->ObjectKeyAt(i);
             WriteString(key.data(), key.size());
             WriteColon();
-            WriteValue(v->ObjectValueAt(i));
+            WriteValue(v->ObjectValueAt(i), document_depth + 1);
           }
         }
         depth--;
