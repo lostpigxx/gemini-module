@@ -126,7 +126,7 @@ bool ReadProps(Reader* r, uint32_t max_sym, RmVector<PropEntry>* out) {
   // Minimum 5 bytes per prop (4B key SymId + 1B type).
   if (count > r->Remaining() / 5) return false;
   out->clear();
-  out->reserve(count);
+  out->reserve(std::min(count, 256u));
   SymId prev_key = 0;
   for (uint32_t i = 0; i < count; ++i) {
     uint32_t key = 0;
@@ -226,7 +226,6 @@ struct DigestState {
 void EncodeGraph(const Graph& g, std::string* out) {
   out->clear();
   const auto& nodes = g.Nodes();
-  const auto& edges = g.Edges();
   const auto& syms = g.Symbols();
 
   // Build dense remap for alive nodes; preserve original EdgeIds so incremental AOF / PSYNC / COPY stay aligned.
@@ -236,14 +235,9 @@ void EncodeGraph(const Graph& g, std::string* out) {
     if (nodes[i].alive) node_remap[i] = alive_nodes++;
   }
 
-  uint32_t alive_edges = 0;
+  uint32_t alive_edges = static_cast<uint32_t>(g.EdgeCount());
   uint32_t edge_slot_count = 0;
-  for (EdgeId i = 0; i < edges.size(); ++i) {
-    if (edges[i].alive) {
-      ++alive_edges;
-      edge_slot_count = i + 1;
-    }
-  }
+  g.ForEachEdge([&](EdgeId id, const EdgeRecord&) { edge_slot_count = id + 1; });
 
   AppendU32(out, kGraphCodecMagic);
   AppendU32(out, kGraphCodecVersion);
@@ -270,9 +264,7 @@ void EncodeGraph(const Graph& g, std::string* out) {
   }
 
   // Active edges (original EdgeId preserved)
-  for (EdgeId i = 0; i < edge_slot_count; ++i) {
-    if (!edges[i].alive) continue;
-    const EdgeRecord& er = edges[i];
+  g.ForEachEdge([&](EdgeId i, const EdgeRecord& er) {
     AppendU32(out, i);
     AppendU32(out, node_remap[er.src]);
     AppendU32(out, node_remap[er.dst]);
@@ -282,12 +274,12 @@ void EncodeGraph(const Graph& g, std::string* out) {
     AppendI64(out, er.temporal.valid_to_ms);
     AppendI64(out, er.temporal.created_ms);
     EdgeId sup = er.superseded_by;
-    if (sup != kInvalidEdgeId && (sup >= edge_slot_count || !edges[sup].alive)) {
+    if (sup != kInvalidEdgeId && !g.GetEdge(sup)) {
       sup = kInvalidEdgeId;
     }
     AppendU32(out, sup);
     AppendProps(out, er.props);
-  }
+  });
 }
 
 GraphErr DecodeGraph(std::string_view data, Graph* out) {
@@ -308,7 +300,7 @@ GraphErr DecodeGraph(std::string_view data, Graph* out) {
 
   // Bound counts against remaining payload size before reserve() to prevent OOM abort.
   // Min bytes: symbol >= 4B, node >= 12B (ext_len+lbl_cnt+prop_cnt), edge >= 56B (eid+src+dst+type+w+3*ts+sup+prop_cnt).
-  if (num_syms > r.Remaining() / 4 || num_nodes > r.Remaining() / 12 || num_edges > r.Remaining() / 56) {
+  if (4ULL * num_syms + 12ULL * num_nodes + 56ULL * num_edges > r.Remaining()) {
     return GraphErr::kCorruptData;
   }
   constexpr uint32_t kMaxEdgeSlotCount = 16u * 1024u * 1024u;
@@ -321,7 +313,7 @@ GraphErr DecodeGraph(std::string_view data, Graph* out) {
     }
   }
 
-  out->RestoreBegin(num_syms, num_nodes, num_edges, edge_slot_count);
+  out->RestoreBegin(num_syms, num_nodes);
   for (uint32_t i = 0; i < num_syms; ++i) {
     std::string_view s;
     if (!r.ReadBytes(&s)) return GraphErr::kCorruptData;
@@ -336,7 +328,7 @@ GraphErr DecodeGraph(std::string_view data, Graph* out) {
     if (!r.ReadBytes(&ext_id) || !r.ReadU32(&label_cnt)) return GraphErr::kCorruptData;
     if (label_cnt > r.Remaining() / 4) return GraphErr::kCorruptData;
     RmVector<SymId> labels;
-    labels.reserve(label_cnt);
+    labels.reserve(std::min(label_cnt, 256u));
     SymId prev_lid = 0;
     for (uint32_t j = 0; j < label_cnt; ++j) {
       SymId lid = kInvalidSymId;
@@ -401,7 +393,6 @@ std::vector<std::string_view> SplitIntoChunks(std::string_view data, size_t max_
 void ComputeCanonicalDigest(const Graph& g, uint8_t out_digest[16]) {
   DigestState st;
   const auto& nodes = g.Nodes();
-  const auto& edges = g.Edges();
   const auto& syms = g.Symbols();
 
   // Canonical node order: sorted by ext_id.
@@ -444,13 +435,12 @@ void ComputeCanonicalDigest(const Graph& g, uint8_t out_digest[16]) {
     uint64_t props_h2;
   };
   std::vector<EdgeSortItem> sorted_edges;
-  sorted_edges.reserve(edges.size());
-  for (EdgeId i = 0; i < edges.size(); ++i) {
-    if (!edges[i].alive) continue;
+  sorted_edges.reserve(g.EdgeCount());
+  g.ForEachEdge([&](EdgeId i, const EdgeRecord& edge) {
     DigestState ps;
     std::vector<std::pair<std::string_view, const PropValue*>> props;
-    props.reserve(edges[i].props.size());
-    for (const auto& p : edges[i].props) props.emplace_back(syms.Resolve(p.key), &p.value);
+    props.reserve(edge.props.size());
+    for (const auto& p : edge.props) props.emplace_back(syms.Resolve(p.key), &p.value);
     std::sort(props.begin(), props.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     ps.MixU64(props.size());
     for (const auto& [k, pv] : props) {
@@ -458,10 +448,10 @@ void ComputeCanonicalDigest(const Graph& g, uint8_t out_digest[16]) {
       ps.MixPropValue(*pv);
     }
     sorted_edges.push_back(EdgeSortItem{i, ps.h1, ps.h2});
-  }
+  });
   std::sort(sorted_edges.begin(), sorted_edges.end(), [&](const EdgeSortItem& sa, const EdgeSortItem& sb) {
-    const EdgeRecord& ea = edges[sa.eid];
-    const EdgeRecord& eb = edges[sb.eid];
+    const EdgeRecord& ea = *g.GetEdge(sa.eid);
+    const EdgeRecord& eb = *g.GetEdge(sb.eid);
     if (nodes[ea.src].ext_id != nodes[eb.src].ext_id) return nodes[ea.src].ext_id < nodes[eb.src].ext_id;
     if (nodes[ea.dst].ext_id != nodes[eb.dst].ext_id) return nodes[ea.dst].ext_id < nodes[eb.dst].ext_id;
     auto ta = syms.Resolve(ea.type_id);
@@ -484,7 +474,7 @@ void ComputeCanonicalDigest(const Graph& g, uint8_t out_digest[16]) {
 
   st.MixU64(sorted_edges.size());
   for (const auto& item : sorted_edges) {
-    const EdgeRecord& er = edges[item.eid];
+    const EdgeRecord& er = *g.GetEdge(item.eid);
     st.MixString(nodes[er.src].ext_id);
     st.MixString(nodes[er.dst].ext_id);
     st.MixString(syms.Resolve(er.type_id));

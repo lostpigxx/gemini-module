@@ -306,7 +306,7 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
       if (HasIoError(rdb) || count > kMaxRdbCollectionLen) return nullptr;
       auto* arr = JsonValue::CreateArray();
       if (!arr) return nullptr;
-      if (count > 0 && !arr->ArrayReserve(static_cast<uint32_t>(count))) {
+      if (count > 0 && !arr->ArrayReserve(static_cast<uint32_t>(std::min<uint64_t>(count, 256)))) {
         JsonValue::Destroy(arr);
         return nullptr;
       }
@@ -326,7 +326,7 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
       if (HasIoError(rdb) || count > kMaxRdbCollectionLen) return nullptr;
       auto* obj = JsonValue::CreateObject();
       if (!obj) return nullptr;
-      if (count > 0 && !obj->ObjectReserve(static_cast<uint32_t>(count))) {
+      if (count > 0 && !obj->ObjectReserve(static_cast<uint32_t>(std::min<uint64_t>(count, 256)))) {
         JsonValue::Destroy(obj);
         return nullptr;
       }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -106,12 +107,21 @@ class Graph {
 
   // Direct read access for traversal / algo / codec layers
   const RmVector<NodeRecord>& Nodes() const noexcept { return nodes_; }
-  const RmVector<EdgeRecord>& Edges() const noexcept { return edges_; }
+  // Dense IDs keep direct indexing. After restoring a gap, store only the
+  // surviving tail until ordinary insertions fill the gap in ascending order.
+  template <typename F>
+  void ForEachEdge(F visit) const {
+    for (EdgeId i = 0; i < edges_.size(); ++i) {
+      if (edges_[i].alive) visit(i, edges_[i]);
+    }
+    for (const auto& [id, edge] : sparse_edges_) {
+      if (edge.alive) visit(id, edge);
+    }
+  }
 
   // Bulk restore helpers for RDB / G.LOADCHUNK codec
   void Clear() noexcept;
-  GraphErr RestoreBegin(uint32_t num_symbols, uint32_t num_nodes, uint32_t num_edges,
-                        uint32_t edge_slot_count = 0);
+  void RestoreBegin(uint32_t num_symbols, uint32_t num_nodes);
   GraphErr RestoreNode(std::string_view ext_id, const RmVector<SymId>& labels, RmVector<PropEntry> props,
                        NodeId* out_id = nullptr);
   GraphErr RestoreEdge(EdgeId edge_id, NodeId src, NodeId dst, SymId type_id, double weight,
@@ -150,7 +160,11 @@ class Graph {
   ExtIdMap ext_to_id_;
   RmVector<NodeRecord> nodes_;
   RmVector<NodeId> free_nodes_;
+  EdgeRecord& EdgeAt(EdgeId id) {
+    return id < edges_.size() ? edges_[id] : sparse_edges_.at(id);
+  }
   RmVector<EdgeRecord> edges_;
+  std::map<EdgeId, EdgeRecord, std::less<EdgeId>, RmAllocator<std::pair<const EdgeId, EdgeRecord>>> sparse_edges_;
   RmVector<EdgeId> free_edges_;
   LabelMap label_index_;
   EdgeTypeCountMap edge_type_counts_;

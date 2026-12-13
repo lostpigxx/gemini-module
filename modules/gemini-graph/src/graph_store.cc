@@ -196,15 +196,15 @@ EdgeId Graph::PopFreeEdge() {
 }
 
 void Graph::UnlinkSupersededLinks(EdgeId eid) noexcept {
-  EdgeRecord& er = edges_[eid];
-  if (er.superseded_from != kInvalidEdgeId && er.superseded_from < edges_.size()) {
-    EdgeRecord& prev = edges_[er.superseded_from];
+  EdgeRecord& er = EdgeAt(eid);
+  if (GetEdge(er.superseded_from)) {
+    EdgeRecord& prev = EdgeAt(er.superseded_from);
     if (prev.alive && prev.superseded_by == eid) {
       prev.superseded_by = kInvalidEdgeId;
     }
   }
-  if (er.superseded_by != kInvalidEdgeId && er.superseded_by < edges_.size()) {
-    EdgeRecord& next = edges_[er.superseded_by];
+  if (GetEdge(er.superseded_by)) {
+    EdgeRecord& next = EdgeAt(er.superseded_by);
     if (next.alive && next.superseded_from == eid) {
       next.superseded_from = kInvalidEdgeId;
     }
@@ -235,8 +235,8 @@ bool Graph::DelNode(std::string_view ext_id) {
   }
 
   for (EdgeId eid : incident) {
-    if (eid >= edges_.size() || !edges_[eid].alive) continue;
-    EdgeRecord& er = edges_[eid];
+    if (!GetEdge(eid)) continue;
+    EdgeRecord& er = EdgeAt(eid);
     if (er.src != id) {
       MarkAdjDeleted(&nodes_[er.src].out_edges, &nodes_[er.src].out_dead, eid);
     }
@@ -329,15 +329,19 @@ GraphErr Graph::AddEdge(std::string_view src_ext, std::string_view dst_ext, std:
 
   SymId type_id = symbols_.Intern(type);
   EdgeId eid;
-  if (!free_edges_.empty()) {
+  if (!free_edges_.empty() && free_edges_.front() < edges_.size()) {
     eid = PopFreeEdge();
-    edges_[eid] = EdgeRecord{};
+    EdgeAt(eid) = EdgeRecord{};
   } else {
     eid = static_cast<EdgeId>(edges_.size());
     edges_.emplace_back();
+    while (!sparse_edges_.empty() && sparse_edges_.begin()->first == edges_.size()) {
+      edges_.push_back(std::move(sparse_edges_.begin()->second));
+      sparse_edges_.erase(sparse_edges_.begin());
+    }
   }
 
-  EdgeRecord& er = edges_[eid];
+  EdgeRecord& er = EdgeAt(eid);
   er.alive = true;
   er.src = src_id;
   er.dst = dst_id;
@@ -367,13 +371,14 @@ GraphErr Graph::AddEdge(std::string_view src_ext, std::string_view dst_ext, std:
 }
 
 const EdgeRecord* Graph::GetEdge(EdgeId id) const noexcept {
-  if (id >= edges_.size() || !edges_[id].alive) return nullptr;
-  return &edges_[id];
+  if (id < edges_.size()) return edges_[id].alive ? &edges_[id] : nullptr;
+  auto it = sparse_edges_.find(id);
+  return it != sparse_edges_.end() && it->second.alive ? &it->second : nullptr;
 }
 
 GraphErr Graph::SetEdge(EdgeId id, const EdgeUpdateOptions& opts) {
-  if (id >= edges_.size() || !edges_[id].alive) return GraphErr::kEdgeNotFound;
-  EdgeRecord& er = edges_[id];
+  if (!GetEdge(id)) return GraphErr::kEdgeNotFound;
+  EdgeRecord& er = EdgeAt(id);
 
   if (opts.weight.has_value() && !IsValidWeight(*opts.weight)) {
     return GraphErr::kInvalidWeight;
@@ -414,8 +419,8 @@ GraphErr Graph::SetEdge(EdgeId id, const EdgeUpdateOptions& opts) {
 }
 
 bool Graph::DelEdge(EdgeId id) {
-  if (id >= edges_.size() || !edges_[id].alive) return false;
-  EdgeRecord& er = edges_[id];
+  if (!GetEdge(id)) return false;
+  EdgeRecord& er = EdgeAt(id);
 
   MarkAdjDeleted(&nodes_[er.src].out_edges, &nodes_[er.src].out_dead, id);
   MarkAdjDeleted(&nodes_[er.dst].in_edges, &nodes_[er.dst].in_dead, id);
@@ -437,8 +442,8 @@ bool Graph::DelEdge(EdgeId id) {
 }
 
 GraphErr Graph::ExpireEdge(EdgeId id, int64_t at_ts_ms) {
-  if (id >= edges_.size() || !edges_[id].alive) return GraphErr::kEdgeNotFound;
-  EdgeRecord& er = edges_[id];
+  if (!GetEdge(id)) return GraphErr::kEdgeNotFound;
+  EdgeRecord& er = EdgeAt(id);
   if (at_ts_ms == kTimePosInf || at_ts_ms <= er.temporal.valid_from_ms) {
     return GraphErr::kInvalidTemporalWindow;
   }
@@ -456,7 +461,7 @@ GraphErr Graph::ExpireEdge(EdgeId id, int64_t at_ts_ms) {
 GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::string_view new_dst_ext,
                               std::string_view new_type, int64_t at_ts_ms, const EdgeAddOptions& opts,
                               EdgeId* new_edge_id_out) {
-  if (old_id >= edges_.size() || !edges_[old_id].alive) {
+  if (!GetEdge(old_id)) {
     return GraphErr::kEdgeNotFound;
   }
   if (new_src_ext.empty() || new_dst_ext.empty() || new_type.empty()) {
@@ -465,7 +470,7 @@ GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::
   if (!IsValidWeight(opts.weight)) {
     return GraphErr::kInvalidWeight;
   }
-  if (at_ts_ms == kTimePosInf || at_ts_ms <= edges_[old_id].temporal.valid_from_ms) {
+  if (at_ts_ms == kTimePosInf || at_ts_ms <= EdgeAt(old_id).temporal.valid_from_ms) {
     return GraphErr::kInvalidTemporalWindow;
   }
   if (!opts.autocreate) {
@@ -484,9 +489,9 @@ GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::
   if (err != GraphErr::kOk) return err;
 
   // Expire old edge and link superseded_by / superseded_from.
-  EdgeRecord& old_er = edges_[old_id];
-  if (old_er.superseded_by != kInvalidEdgeId && old_er.superseded_by < edges_.size()) {
-    EdgeRecord& prev_next = edges_[old_er.superseded_by];
+  EdgeRecord& old_er = EdgeAt(old_id);
+  if (GetEdge(old_er.superseded_by)) {
+    EdgeRecord& prev_next = EdgeAt(old_er.superseded_by);
     if (prev_next.alive && prev_next.superseded_from == old_id) {
       prev_next.superseded_from = kInvalidEdgeId;
     }
@@ -494,7 +499,7 @@ GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::
   bool was_current = old_er.temporal.IsCurrent();
   old_er.temporal.valid_to_ms = at_ts_ms;
   old_er.superseded_by = new_id;
-  edges_[new_id].superseded_from = old_id;
+  EdgeAt(new_id).superseded_from = old_id;
   if (was_current && !old_er.temporal.IsCurrent()) {
     --active_edge_count_;
     ++expired_edge_count_;
@@ -518,7 +523,7 @@ bool Graph::EdgeMatchesFilter(const AdjEntry& entry, const std::vector<SymId>& t
     case TimeFilterMode::kAll:
       return true;
     case TimeFilterMode::kAt:
-      return edges_[entry.edge_id].temporal.IsActiveAt(tf.ts_ms);
+      return GetEdge(entry.edge_id)->temporal.IsActiveAt(tf.ts_ms);
   }
   return false;
 }
@@ -547,6 +552,7 @@ void Graph::Clear() noexcept {
   nodes_.clear();
   free_nodes_.clear();
   edges_.clear();
+  sparse_edges_.clear();
   free_edges_.clear();
   label_index_.clear();
   edge_type_counts_.clear();
@@ -557,15 +563,12 @@ void Graph::Clear() noexcept {
   non_unit_weight_edges_ = 0;
 }
 
-GraphErr Graph::RestoreBegin(uint32_t num_symbols, uint32_t num_nodes, uint32_t num_edges,
-                             uint32_t edge_slot_count) {
+void Graph::RestoreBegin(uint32_t num_symbols, uint32_t num_nodes) {
   Clear();
-  symbols_.Reserve(num_symbols);
-  nodes_.reserve(num_nodes);
-  ext_to_id_.reserve(num_nodes);
-  uint32_t slots = std::max(edge_slot_count, num_edges);
-  edges_.resize(slots);
-  return GraphErr::kOk;
+  // Header counts are hints, not proof that those records are present.
+  symbols_.Reserve(std::min(num_symbols, 4096u));
+  nodes_.reserve(std::min(num_nodes, 4096u));
+  ext_to_id_.reserve(std::min(num_nodes, 4096u));
 }
 
 GraphErr Graph::RestoreNode(std::string_view ext_id, const RmVector<SymId>& labels, RmVector<PropEntry> props,
@@ -591,7 +594,8 @@ GraphErr Graph::RestoreNode(std::string_view ext_id, const RmVector<SymId>& labe
 
 GraphErr Graph::RestoreEdge(EdgeId edge_id, NodeId src, NodeId dst, SymId type_id, double weight,
                             const TemporalSpan& temporal, EdgeId superseded_by, RmVector<PropEntry> props) {
-  if (edge_id >= edges_.size() || edges_[edge_id].alive) {
+  if (edge_id == kInvalidEdgeId || edge_id < edges_.size() ||
+      (!sparse_edges_.empty() && edge_id <= sparse_edges_.rbegin()->first)) {
     return GraphErr::kCorruptData;
   }
   if (src >= nodes_.size() || dst >= nodes_.size() || !nodes_[src].alive || !nodes_[dst].alive) {
@@ -600,7 +604,7 @@ GraphErr Graph::RestoreEdge(EdgeId edge_id, NodeId src, NodeId dst, SymId type_i
   if (!IsValidWeight(weight) || temporal.valid_from_ms >= temporal.valid_to_ms) {
     return GraphErr::kCorruptData;
   }
-  EdgeRecord& er = edges_[edge_id];
+  EdgeRecord& er = edge_id == edges_.size() ? edges_.emplace_back() : sparse_edges_.try_emplace(edge_id).first->second;
   er.alive = true;
   er.src = src;
   er.dst = dst;
@@ -627,19 +631,15 @@ GraphErr Graph::RestoreEdge(EdgeId edge_id, NodeId src, NodeId dst, SymId type_i
 
 void Graph::FinalizeRestore() noexcept {
   free_edges_.clear();
-  for (EdgeId eid = 0; eid < edges_.size(); ++eid) {
-    if (!edges_[eid].alive) {
-      free_edges_.push_back(eid);
-      continue;
-    }
-    EdgeId sup = edges_[eid].superseded_by;
-    if (sup != kInvalidEdgeId && sup != eid && sup < edges_.size() && edges_[sup].alive) {
-      edges_[sup].superseded_from = eid;
+  ForEachEdge([&](EdgeId eid, const EdgeRecord& edge) {
+    EdgeId sup = edge.superseded_by;
+    if (sup == kInvalidEdgeId) return;
+    if (sup != eid && GetEdge(sup)) {
+      EdgeAt(sup).superseded_from = eid;
     } else {
-      edges_[eid].superseded_by = kInvalidEdgeId;
+      EdgeAt(eid).superseded_by = kInvalidEdgeId;
     }
-  }
-  // free_edges_ is already in ascending order, which satisfies the min-heap invariant.
+  });
 }
 
 size_t Graph::MemoryUsage() const noexcept {
@@ -660,11 +660,11 @@ size_t Graph::MemoryUsage() const noexcept {
   }
   total += edges_.capacity() * sizeof(EdgeRecord);
   total += free_edges_.capacity() * sizeof(EdgeId);
-  for (const auto& er : edges_) {
-    if (!er.alive) continue;
+  total += sparse_edges_.size() * (sizeof(EdgeRecord) + sizeof(EdgeId) + 4 * sizeof(void*));
+  ForEachEdge([&](EdgeId, const EdgeRecord& er) {
     total += er.props.capacity() * sizeof(PropEntry);
     for (const auto& p : er.props) total += p.value.HeapBytes();
-  }
+  });
   total += label_index_.bucket_count() * sizeof(void*);
   for (const auto& [k, v] : label_index_) {
     (void)k;
@@ -702,13 +702,7 @@ Graph* Graph::Clone() const {
   if (!raw) std::abort();
   auto* copy = new (raw) Graph();
 
-  uint32_t edge_slot_count = 0;
-  for (EdgeId i = 0; i < edges_.size(); ++i) {
-    if (edges_[i].alive) edge_slot_count = i + 1;
-  }
-
-  copy->RestoreBegin(symbols_.Size(), static_cast<uint32_t>(node_count_), static_cast<uint32_t>(edge_count_),
-                     edge_slot_count);
+  copy->RestoreBegin(symbols_.Size(), static_cast<uint32_t>(node_count_));
   for (uint32_t i = 0; i < symbols_.Size(); ++i) {
     copy->symbols_.Intern(symbols_.Resolve(i));
   }
@@ -719,12 +713,10 @@ Graph* Graph::Clone() const {
     copy->RestoreNode(nodes_[i].ext_id, nodes_[i].labels, nodes_[i].props, &new_nid);
     node_remap[i] = new_nid;
   }
-  for (EdgeId i = 0; i < edge_slot_count; ++i) {
-    if (!edges_[i].alive) continue;
-    const EdgeRecord& er = edges_[i];
+  ForEachEdge([&](EdgeId i, const EdgeRecord& er) {
     copy->RestoreEdge(i, node_remap[er.src], node_remap[er.dst], er.type_id, er.weight, er.temporal,
                       er.superseded_by, er.props);
-  }
+  });
   copy->FinalizeRestore();
   return copy;
 }

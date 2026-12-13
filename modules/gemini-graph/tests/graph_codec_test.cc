@@ -145,3 +145,27 @@ TEST(GraphCodecTest, RejectsDuplicateSymbolsInPayload) {
   Graph out;
   EXPECT_EQ(DecodeGraph(payload, &out), GraphErr::kCorruptData);
 }
+
+TEST(GraphCodecTest, RestoreDoesNotMaterializeMissingEdges) {
+  Graph graph;
+  graph.RestoreBegin(1, 2);
+  auto type = graph.Symbols().Intern("R");
+  ASSERT_EQ(graph.RestoreNode("a", {}, {}), GraphErr::kOk);
+  ASSERT_EQ(graph.RestoreNode("b", {}, {}), GraphErr::kOk);
+  ASSERT_EQ(graph.RestoreEdge(65535, 0, 1, type, 1, {}, kInvalidEdgeId, {}), GraphErr::kOk);
+  graph.FinalizeRestore();
+  std::string bytes;
+  EncodeGraph(graph, &bytes);
+  Graph loaded;
+  ASSERT_EQ(DecodeGraph(bytes, &loaded), GraphErr::kOk);
+  EXPECT_LT(loaded.MemoryUsage(), 65536u);
+  EXPECT_NE(loaded.GetEdge(65535), nullptr);
+  EXPECT_EQ(loaded.GetEdge(65534), nullptr);
+  EdgeId first = kInvalidEdgeId;
+  ASSERT_EQ(loaded.AddEdge("a", "b", "R", {}, &first), GraphErr::kOk);
+  EXPECT_EQ(first, 0u);
+  bytes.pop_back();
+  Graph truncated;
+  EXPECT_EQ(DecodeGraph(bytes, &truncated), GraphErr::kCorruptData);
+  EXPECT_LT(truncated.MemoryUsage(), 65536u);
+}

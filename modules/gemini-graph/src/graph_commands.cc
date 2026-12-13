@@ -1666,6 +1666,9 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (total_chunks == 1 && chunk_idx == 0) {
     erase_staging(skey);
+    if (payload.size() > kMaxChunkStagingTotalBytes) {
+      return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
+    }
     return finalize_decode(payload);
   }
 
