@@ -628,6 +628,21 @@ TEST(PathEvalTest, FilterSelfScalarAndNestedIndexAndRootRef) {
   JsonValue::Destroy(doc);
 }
 
+TEST(PathEvalTest, WildcardExistenceRequiresANonemptyNodeList) {
+  auto* doc = Parse(R"([{"a":1},{"":5},{},[null],[],[{"k":false}],0])");
+  for (auto path : {"$[?(@.*)]", "$[?(@[*])]", "$[?(count(@.*) > 0)]"}) {
+    auto parsed = ParsePath(path);
+    ASSERT_EQ(parsed.error, nullptr);
+    EXPECT_EQ(EvaluatePath(parsed.path, doc).size(), 4u);
+  }
+  EXPECT_EQ(EvaluatePath(ParsePath("$[?(@[*].k)]").path, doc).size(), 1u);
+  EXPECT_EQ(EvaluatePath(ParsePath("$[?(@[''] == 5)]").path, doc).size(), 1u);
+  for (auto path : {"$[?(@.* == 5)]", "$[?(5 == @[*])]", "$[?(@[*] =~ /x/)]", "$[?(length(@.*) == 1)]"}) {
+    EXPECT_NE(ParsePath(path).error, nullptr);
+  }
+  JsonValue::Destroy(doc);
+}
+
 TEST(PathEvalTest, RegexAdmissionAndAccounting) {
   size_t count = JsonRegexCount();
   size_t bytes = JsonRegexBytesEstimate();

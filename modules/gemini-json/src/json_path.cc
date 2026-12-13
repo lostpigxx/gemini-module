@@ -296,6 +296,10 @@ static bool ParseFilterPathOperand(PathParser& p, FilterOperand& out) {
   out.steps.clear();
 
   while (p.HasMore()) {
+    if (out.steps.size() >= kMaxPathSegments && (p.Peek() == '.' || p.Peek() == '[')) {
+      p.error = "too many steps in filter path";
+      return false;
+    }
     if (p.Peek() == '.') {
       p.Advance();
       if (p.HasMore() && p.Peek() == '*') {
@@ -426,6 +430,10 @@ static bool CompileRegexFromString(PathParser& p, std::string pat, bool anchor_f
   return true;
 }
 
+static bool HasWildcard(const FilterOperand& op) {
+  return std::any_of(op.steps.begin(), op.steps.end(), [](const FilterStep& step) { return step.is_wildcard; });
+}
+
 static bool ParseFilterOperand(PathParser& p, FilterOperand& out);
 
 static bool ParseFilterFuncCall(PathParser& p, std::string_view fname, FilterOperand& out) {
@@ -456,6 +464,10 @@ static bool ParseFilterFuncCall(PathParser& p, std::string_view fname, FilterOpe
     }
     FilterOperand arg;
     if (!ParseFilterOperand(p, arg)) return false;
+    if (fk != FilterFuncKind::kCount && HasWildcard(arg)) {
+      p.error = "expected singular path in filter function";
+      return false;
+    }
     out.func_args.push_back(std::move(arg));
   }
 
@@ -682,6 +694,10 @@ static int32_t ParseFilterPrimary(PathParser& p, std::vector<FilterNode>& nodes,
     return static_cast<int32_t>(nodes.size() - 1);
   }
 
+  if (HasWildcard(lhs)) {
+    p.error = "expected singular path in comparison";
+    return -1;
+  }
   if (op == FilterOp::kRegex) {
     std::string pat;
     bool icase = false;
@@ -703,6 +719,10 @@ static int32_t ParseFilterPrimary(PathParser& p, std::vector<FilterNode>& nodes,
   FilterOperand rhs;
   if (!ParseFilterOperand(p, rhs)) return -1;
 
+  if (HasWildcard(rhs)) {
+    p.error = "expected singular path in comparison";
+    return -1;
+  }
   FilterNode n;
   n.kind = FilterNode::Kind::kCompare;
   n.op = op;
@@ -774,7 +794,7 @@ static bool ParseFilterExpression(PathParser& p, FilterCondition& cond) {
       rn.lhs.kind == FilterOperand::Kind::kCurrentPath) {
     cond.field_path.clear();
     for (const auto& st : rn.lhs.steps) {
-      if (!st.is_index) cond.field_path.push_back(st.key);
+      if (!st.is_index && !st.is_wildcard) cond.field_path.push_back(st.key);
     }
     cond.op = rn.op;
     if (rn.kind == FilterNode::Kind::kCompare &&
@@ -1035,7 +1055,7 @@ static size_t CountUtf8CodePoints(std::string_view sv) {
 }
 
 static size_t CountPathMatches(const std::vector<FilterStep>& steps, size_t idx,
-                               JsonValue* cur) {
+                               JsonValue* cur, bool first_only = false) {
   if (!cur) return 0;
   if (idx >= steps.size()) return 1;
   const auto& step = steps[idx];
@@ -1043,11 +1063,13 @@ static size_t CountPathMatches(const std::vector<FilterStep>& steps, size_t idx,
     size_t total = 0;
     if (cur->IsArray()) {
       for (uint32_t i = 0; i < cur->ArrayLen(); i++) {
-        total += CountPathMatches(steps, idx + 1, cur->ArrayGet(i));
+        total += CountPathMatches(steps, idx + 1, cur->ArrayGet(i), first_only);
+        if (first_only && total) return 1;
       }
     } else if (cur->IsObject()) {
       for (uint32_t i = 0; i < cur->ObjectLen(); i++) {
-        total += CountPathMatches(steps, idx + 1, cur->ObjectValueAt(i));
+        total += CountPathMatches(steps, idx + 1, cur->ObjectValueAt(i), first_only);
+        if (first_only && total) return 1;
       }
     }
     return total;
@@ -1056,10 +1078,10 @@ static size_t CountPathMatches(const std::vector<FilterStep>& steps, size_t idx,
     if (!cur->IsArray()) return 0;
     int64_t r = ResolveIndex64(step.index, cur->ArrayLen());
     if (r < 0 || r >= static_cast<int64_t>(cur->ArrayLen())) return 0;
-    return CountPathMatches(steps, idx + 1, cur->ArrayGet(static_cast<uint32_t>(r)));
+    return CountPathMatches(steps, idx + 1, cur->ArrayGet(static_cast<uint32_t>(r)), first_only);
   }
   if (!cur->IsObject()) return 0;
-  return CountPathMatches(steps, idx + 1, cur->ObjectGet(step.key));
+  return CountPathMatches(steps, idx + 1, cur->ObjectGet(step.key), first_only);
 }
 
 static EvalValue ResolveOperand(const FilterOperand& op, JsonValue* elem, JsonValue* root) {
@@ -1249,8 +1271,8 @@ static bool EvalFilterNode(const FilterCondition& cond, int32_t node_idx,
     case FilterNode::Kind::kNot:
       return !EvalFilterNode(cond, n.left, elem, root);
     case FilterNode::Kind::kExists: {
-      EvalValue v = ResolveOperand(n.lhs, elem, root);
-      return v.kind != EvalValue::Kind::kMissing;
+      JsonValue* base = n.lhs.kind == FilterOperand::Kind::kCurrentPath ? elem : root;
+      return CountPathMatches(n.lhs.steps, 0, base, /*first_only=*/true) != 0;
     }
     case FilterNode::Kind::kCompare: {
       EvalValue lv = ResolveOperand(n.lhs, elem, root);

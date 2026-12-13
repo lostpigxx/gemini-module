@@ -975,6 +975,13 @@ test "JSONPath filter negation !" {
   r JSON.GET p4doc {$.items[?(!(@.cat == 'a'))].name}
 } {["Gamma"]}
 
+test "JSONPath wildcard existence and rejected comparison writes" {
+  r JSON.SET wc $ {[{"a":1},{"":5},{},[null],[]]}
+  if {![catch {r JSON.DEL wc {$[?(@.* == 5)]}}]} {error "wildcard comparison accepted"}
+  if {[r JSON.DEL wc {$[?(@[*])]}] != 3} {error "wrong wildcard deletion count"}
+  r JSON.GET wc
+} {[{},[]]}
+
 test "JSONPath filter regex =~ case-insensitive" {
   r JSON.GET p4doc {$.items[?(@.name =~ /^alp/i)].name}
 } {["Alpha"]}
