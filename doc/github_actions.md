@@ -8,10 +8,10 @@
 
 | Workflow 文件 | 名称 | 触发条件 | 并发策略 | 作用 |
 | --- | --- | --- | --- | --- |
-| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main` | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | 6 模块多平台并行编译（Ninja + `ccache`）、单元测试（Normal/ASan/UBSan/TSan/AVX2）、集成/兼容/Cluster/Chaos/Soak 全量回归 |
+| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | 6 模块多平台并行编译（Ninja + `ccache`）、单元测试（Normal/ASan/UBSan/TSan/AVX2）、集成/兼容/Cluster/Chaos/Soak 全量回归 |
 | `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`） | 默认并行 | 版本号校验、三平台 6 模块 Release 打包、生成 `SHA256SUMS.txt` 并自动发布 GitHub Release |
 
-> 注：`ci.yml` 故意不监听 `tags: ["v*"]`，避免推送 `main` 与打版本标签时对同一个 commit 重复跑两次 CI。
+> Release 通过 `workflow_call` 对标签指向的提交重新执行完整 CI。CI 通过后才会构建发布包。只有 `publish-release` 可写入仓库内容，其他任务使用只读权限。外部 Action 均固定到提交 SHA。
 
 ---
 
@@ -61,8 +61,9 @@ ASAN_OPTIONS=detect_container_overflow=0 cmake --build build_asan \
   git tag -a v1.5.0 -m "Release v1.5.0: ..."
   git push origin v1.5.0
   ```
+- **Job 1 — `ci`** 复用标签提交中的 `ci.yml`，失败或取消时跳过构建和发布。
 - **前置校验**：`Verify CMakeLists.txt version matches release tag` 会强制检查 `CMakeLists.txt` 版本号与 tag（去掉前缀 `v` 与 prerelease 后缀）完全一致，不一致直接失败。
-- **Job 1 — `build-artifacts`**（3 平台矩阵并行，`fail-fast: false`，macOS 静态链接 OpenSSL）：
+- **Job 2 — `build-artifacts`**（3 平台矩阵并行，`fail-fast: false`，macOS 静态链接 OpenSSL）：
 
 | Runner | 产物名 | 打包内容 |
 | --- | --- | --- |
@@ -70,7 +71,7 @@ ASAN_OPTIONS=detect_container_overflow=0 cmake --build build_asan \
 | `ubuntu-22.04-arm` | `gemini-module-<tag>-linux-arm64.tar.gz` | 同上 |
 | `macos-15` | `gemini-module-<tag>-darwin-arm64.tar.gz` | 同上 |
 
-- **Job 2 — `publish-release`**：等待三平台全部构建成功后，下载产物生成 `SHA256SUMS.txt`，通过 `softprops/action-gh-release@v2` 自动创建/更新对应标签的 GitHub Release。
+- **Job 3 — `publish-release`**：等待三平台全部构建成功后，下载产物生成 `SHA256SUMS.txt`，通过 `softprops/action-gh-release@v3.0.6` 自动创建/更新对应标签的 GitHub Release。
 
 ---
 
