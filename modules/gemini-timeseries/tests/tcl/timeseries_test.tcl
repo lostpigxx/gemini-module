@@ -295,6 +295,33 @@ test "TS.RANGE / TS.REVRANGE with Filters and Aggregations" {
   }
 }
 
+test "EMPTY carries last, interpolates TWA and honours COUNT in either direction" {
+  foreach key {gap:a gap:b} {
+    redis_command $fd TS.CREATE $key LABELS gap yes
+    redis_command $fd TS.MADD $key 0 2 $key 3000 32
+  }
+  foreach filter {{} {FILTER_BY_VALUE 0 100}} {
+    set rows [redis_command $fd TS.REVRANGE gap:a - + {*}$filter COUNT 3 AGGREGATION last 1000 EMPTY]
+    assert_eq $rows {{3000 32} {2000 2} {1000 2}}
+  }
+  set rows [redis_command $fd TS.MRANGE - + COUNT 3 AGGREGATION twa 1000 EMPTY FILTER gap=yes]
+  assert_eq [llength $rows] 2
+  foreach row $rows {
+    assert_near [lindex $row 2 1 1] 17
+    assert_near [lindex $row 2 2 1] 27
+  }
+  redis_command $fd TS.ADD gap:a 2000000 1
+  assert_eq [redis_command $fd TS.RANGE gap:a - + COUNT 2 AGGREGATION last 1 EMPTY] {{0 2} {1 2}}
+  set rows [redis_command $fd TS.MREVRANGE - + COUNT 2 AGGREGATION last 1 EMPTY FILTER gap=yes]
+  assert_eq [lindex $rows 0 2] {{2000000 1} {1999999 32}}
+  assert_eq [lindex $rows 1 2] {{3000 32} {2999 2}}
+  assert_eq [llength [redis_command $fd TS.RANGE gap:a - + AGGREGATION last 1 EMPTY]] 3
+  redis_command $fd TS.ADD gap:b 500000 5
+  redis_command $fd TS.ADD gap:a 500000 5
+  assert_err {redis_command $fd TS.MRANGE 0 500000 AGGREGATION sum 1 EMPTY FILTER gap=yes GROUPBY gap REDUCE sum} "1000000"
+  redis_command $fd DEL gap:a gap:b
+}
+
 # ---- 3. Compaction Rules & LATEST ----
 test "Late inserts and corrections refresh closed and open compactions" {
   redis_command $fd TS.CREATE late:src DUPLICATE_POLICY last
@@ -519,6 +546,7 @@ test "RESP3 TS.INFO Map, CONFIG GET/SET, INFO GeminiTimeSeries, MEMORY USAGE" {
   assert_eq [redis_command $fd CONFIG SET geminitimeseries.ignore-max-val-diff 0.5] "OK"
 
   set info_sec [redis_command $fd INFO GeminiTimeSeries]
+  assert_eq [regexp {label_index_estimated_bytes:[1-9][0-9]*} $info_sec] 1
   if {![string match "*GmTSeries*" $info_sec]} {
     error "INFO GeminiTimeSeries missing type GmTSeries: $info_sec"
   }

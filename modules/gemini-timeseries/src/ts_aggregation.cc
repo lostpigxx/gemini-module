@@ -220,6 +220,45 @@ inline double SimpleFinalize(const SimpleBucket& b) {
   return 0.0;
 }
 
+// Walk only the requested window. The insertion point of a missing bucket
+// gives us its two real neighbours even for a reverse scan.
+template <typename Bucket, typename Value>
+void EmitBuckets(const std::vector<Bucket>& buckets, const RangeQueryOptions& opts,
+                 std::vector<Sample>* out, Value value) {
+  if (buckets.empty()) return;
+  constexpr uint64_t kMaxExpanded = 1000000;
+  const auto dur = static_cast<uint64_t>(opts.bucket_duration);
+  const auto first = static_cast<uint64_t>(buckets.front().bucket_start);
+  const auto last = static_cast<uint64_t>(buckets.back().bucket_start);
+  const uint64_t steps = (last - first) / dur;
+  const uint64_t limit = opts.has_count_limit ? opts.count_limit : std::numeric_limits<uint64_t>::max();
+  // Preserve the documented sparse fallback for oversized unbounded replies.
+  const bool expand = opts.report_empty && (steps < kMaxExpanded || limit <= kMaxExpanded);
+  const auto n = std::min<uint64_t>(limit, expand ? std::min(steps, kMaxExpanded) + 1 : buckets.size());
+  out->reserve(n);
+  size_t pos = opts.reverse ? buckets.size() : 0;
+  for (uint64_t i = 0; i < n; ++i) {
+    int64_t start;
+    if (expand) {
+      start = static_cast<int64_t>(opts.reverse ? last - i * dur : first + i * dur);
+      if (opts.reverse) {
+        while (pos > 0 && buckets[pos - 1].bucket_start >= start) --pos;
+      } else {
+        while (pos < buckets.size() && buckets[pos].bucket_start < start) ++pos;
+      }
+    } else {
+      pos = opts.reverse ? buckets.size() - 1 - i : i;
+      start = buckets[pos].bucket_start;
+    }
+    const bool present = pos < buckets.size() && buckets[pos].bucket_start == start;
+    const auto* prev = pos ? &buckets[pos - 1] : nullptr;
+    const size_t next_pos = pos + present;
+    const auto* next = next_pos < buckets.size() ? &buckets[next_pos] : nullptr;
+    out->push_back({ComputeBucketTimestamp(start, opts.bucket_duration, opts.bucket_ts_align),
+                    value(start, present ? &buckets[pos] : nullptr, prev, next)});
+  }
+}
+
 template <AggType Agg>
 void ExecuteSimpleAggRange(const TimeSeries& ts, const RangeQueryOptions& opts, int64_t eff_from, int64_t align_ts,
                            const Sample* latest_sample, std::vector<Sample>* out) {
@@ -356,49 +395,14 @@ void ExecuteSimpleAggRange(const TimeSeries& ts, const RangeQueryOptions& opts, 
     }
   }
 
-  if (buckets.empty()) return;
-
-  if (opts.report_empty) {
-    int64_t first_b = buckets.front().bucket_start;
-    int64_t last_b = buckets.back().bucket_start;
-    static constexpr uint64_t kMaxEmptyBuckets = 1000000ULL;
-    uint64_t span = static_cast<uint64_t>(last_b) - static_cast<uint64_t>(first_b);
-    uint64_t steps = span / static_cast<uint64_t>(dur);
-    if (steps >= kMaxEmptyBuckets) {
-      out->reserve(buckets.size());
-      for (const auto& acc : buckets) {
-        out->push_back(Sample{ComputeBucketTimestamp(acc.bucket_start, dur, opts.bucket_ts_align),
-                              SimpleFinalize<Agg>(acc)});
-      }
-    } else {
-      out->reserve(static_cast<size_t>(steps + 1));
-      size_t bi = 0;
-      double empty_val = EmptyBucketValue(Agg);
-      for (uint64_t k = 0; k <= steps; k++) {
-        int64_t b = static_cast<int64_t>(static_cast<uint64_t>(first_b) + k * static_cast<uint64_t>(dur));
-        int64_t out_ts = ComputeBucketTimestamp(b, dur, opts.bucket_ts_align);
-        if (bi < buckets.size() && buckets[bi].bucket_start == b) {
-          out->push_back(Sample{out_ts, SimpleFinalize<Agg>(buckets[bi])});
-          bi++;
-        } else {
-          out->push_back(Sample{out_ts, empty_val});
-        }
-      }
+  EmitBuckets(buckets, opts, out, [](int64_t, const SimpleBucket* cur, const SimpleBucket* prev,
+                                     const SimpleBucket*) {
+    if (cur) return SimpleFinalize<Agg>(*cur);
+    if constexpr (Agg == AggType::kLast) {
+      if (prev) return SimpleFinalize<Agg>(*prev);
     }
-  } else {
-    out->reserve(buckets.size());
-    for (const auto& acc : buckets) {
-      out->push_back(Sample{ComputeBucketTimestamp(acc.bucket_start, dur, opts.bucket_ts_align),
-                            SimpleFinalize<Agg>(acc)});
-    }
-  }
-
-  if (opts.reverse) {
-    std::reverse(out->begin(), out->end());
-  }
-  if (opts.has_count_limit && out->size() > opts.count_limit) {
-    out->resize(opts.count_limit);
-  }
+    return EmptyBucketValue(Agg);
+  });
 }
 
 }  // namespace
@@ -729,7 +733,6 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
 
   // Flat sorted bucket vector: samples arrive strictly increasing, so lookups are O(1) tail checks.
   std::vector<BucketAccumulator> buckets;
-  std::vector<Sample> all_samples_for_twa;
   std::vector<Sample> buf;
 
   auto get_or_append_bucket = [&](int64_t b_start) -> BucketAccumulator& {
@@ -774,9 +777,6 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
       if (!PassesTsFilter(it->ts, opts) || !PassesValueFilter(it->val, opts)) continue;
       int64_t b_start = ComputeBucketStart(it->ts, align_ts, dur);
       get_or_append_bucket(b_start).AddSample(it->ts, it->val);
-      if (opts.agg_type == AggType::kTwa) {
-        all_samples_for_twa.push_back(*it);
-      }
     }
   }
 
@@ -785,88 +785,35 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
       int64_t b_start = ComputeBucketStart(latest_sample->ts, align_ts, dur);
       auto bit = std::lower_bound(buckets.begin(), buckets.end(), b_start,
                                   [](const BucketAccumulator& a, int64_t b) { return a.bucket_start < b; });
-      bool added_latest = false;
       if (bit == buckets.end() || bit->bucket_start != b_start) {
         BucketAccumulator acc;
         acc.Reset(b_start, ComputeBucketEnd(b_start, dur));
         acc.AddSample(latest_sample->ts, latest_sample->val);
         buckets.insert(bit, acc);
-        added_latest = true;
       } else if (latest_sample->ts > bit->last_ts) {
         bit->AddSample(latest_sample->ts, latest_sample->val);
-        added_latest = true;
-      }
-      if (added_latest && opts.agg_type == AggType::kTwa) {
-        all_samples_for_twa.push_back(*latest_sample);
       }
     }
   }
 
-  if (buckets.empty()) return;
-
-  // Emit buckets (filling empty buckets if opts.report_empty is set).
-  auto emit_bucket = [&](int64_t b_start, const BucketAccumulator* acc) {
-    int64_t out_ts = ComputeBucketTimestamp(b_start, dur, opts.bucket_ts_align);
-    double out_val = EmptyBucketValue(opts.agg_type);
-    if (acc) {
-      const Sample* prev_s = nullptr;
-      const Sample* next_s = nullptr;
-      if (opts.agg_type == AggType::kTwa && !all_samples_for_twa.empty()) {
-        auto pit = std::lower_bound(all_samples_for_twa.begin(), all_samples_for_twa.end(), b_start,
-                                    [](const Sample& s, int64_t t) { return s.ts < t; });
-        if (pit != all_samples_for_twa.begin()) {
-          prev_s = &(*(pit - 1));
-        }
-        int64_t b_end = ComputeBucketEnd(b_start, dur);
-        auto nit = std::lower_bound(all_samples_for_twa.begin(), all_samples_for_twa.end(), b_end,
-                                    [](const Sample& s, int64_t t) { return s.ts < t; });
-        if (nit != all_samples_for_twa.end()) {
-          next_s = &(*nit);
-        }
+  EmitBuckets(buckets, opts, out, [&](int64_t start, const BucketAccumulator* cur,
+                                      const BucketAccumulator* prev, const BucketAccumulator* next) {
+    if (!cur) {
+      if (opts.agg_type == AggType::kLast && prev) return prev->last_val;
+      if (opts.agg_type == AggType::kTwa && prev && next) {
+        auto interpolate = [&](int64_t t) {
+          return LinearInterp(prev->last_ts, prev->last_val, next->first_ts, next->first_val, t);
+        };
+        return 0.5 * interpolate(start) + 0.5 * interpolate(ComputeBucketEnd(start, dur));
       }
-      out_val = acc->Finalize(opts.agg_type, prev_s, next_s);
+      return EmptyBucketValue(opts.agg_type);
     }
-    out->push_back(Sample{out_ts, out_val});
-  };
-
-  if (opts.report_empty) {
-    int64_t first_b = buckets.front().bucket_start;
-    int64_t last_b = buckets.back().bucket_start;
-    // Overflow-safe span & empty-bucket DoS cap (max 1,000,000 buckets).
-    static constexpr uint64_t kMaxEmptyBuckets = 1000000ULL;
-    uint64_t span = static_cast<uint64_t>(last_b) - static_cast<uint64_t>(first_b);
-    uint64_t steps = span / static_cast<uint64_t>(dur);
-    if (steps >= kMaxEmptyBuckets) {
-      out->reserve(buckets.size());
-      for (const auto& acc : buckets) {
-        emit_bucket(acc.bucket_start, &acc);
-      }
-    } else {
-      out->reserve(static_cast<size_t>(steps + 1));
-      size_t bi = 0;
-      for (uint64_t k = 0; k <= steps; k++) {
-        int64_t b = static_cast<int64_t>(static_cast<uint64_t>(first_b) + k * static_cast<uint64_t>(dur));
-        if (bi < buckets.size() && buckets[bi].bucket_start == b) {
-          emit_bucket(b, &buckets[bi]);
-          bi++;
-        } else {
-          emit_bucket(b, nullptr);
-        }
-      }
-    }
-  } else {
-    out->reserve(buckets.size());
-    for (const auto& acc : buckets) {
-      emit_bucket(acc.bucket_start, &acc);
-    }
-  }
-
-  if (opts.reverse) {
-    std::reverse(out->begin(), out->end());
-  }
-  if (opts.has_count_limit && out->size() > opts.count_limit) {
-    out->resize(opts.count_limit);
-  }
+    if (opts.agg_type != AggType::kTwa) return cur->Finalize(opts.agg_type);
+    Sample before{}, after{};
+    if (prev) before = {prev->last_ts, prev->last_val};
+    if (next) after = {next->first_ts, next->first_val};
+    return cur->Finalize(opts.agg_type, prev ? &before : nullptr, next ? &after : nullptr);
+  });
 }
 
 void ExecuteGroupByReduce(const std::vector<GroupReduceInput>& inputs, AggType reducer, bool reverse,

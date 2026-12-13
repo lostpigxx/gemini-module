@@ -60,6 +60,24 @@ Label queries omit keys the caller cannot read. This also applies to `TS.QUERYIN
 | `geminitimeseries.ignore-max-val-diff` | `0` | Default `IGNORE` max value difference |
 | `geminitimeseries.aof-chunk-bytes` | `65536` | Target payload size per `TS.LOADCHUNK` during AOF rewrite |
 
+## Sparse series and memory
+
+With `AGGREGATION ... EMPTY`, missing buckets between observed samples carry
+the previous value for `last`. For `twa`, they use the mean of the linearly
+interpolated values at the two bucket boundaries. The requested window
+after `COUNT` can expand up to 1,000,000 buckets per series. Larger windows
+return only populated buckets. Use a smaller `COUNT` or a wider bucket
+to keep gap filling enabled.
+
+Ungrouped multi-series queries emit one series at a time. `GROUPBY` applies
+`COUNT` after reduction. With `EMPTY`, it rejects more than 1,000,000
+input buckets across the group query before sending results.
+
+`INFO GeminiTimeSeries` reports `label_index_estimated_bytes` for the logical
+payload of keys, label records and posting IDs across databases. This estimate
+excludes hash table overhead, spare capacity and temporary query buffers.
+The STL allocations remain outside Redis memory accounting.
+
 ## Testing & Further Reading
 
 ```bash

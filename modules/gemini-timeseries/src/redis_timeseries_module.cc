@@ -305,6 +305,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
       RedisModule_InfoAddFieldCString(ictx, "type", kTsTypeName);
       RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kTsRdbEncVer);
       RedisModule_InfoAddFieldCString(ictx, "simd_backend", TsSimdBackendName());
+      RedisModule_InfoAddFieldULongLong(ictx, "label_index_estimated_bytes",
+                                       LabelIndexManager::Instance().EstimatedBytes());
       RedisModule_InfoAddFieldULongLong(ictx, "indexed_series", LabelIndexManager::Instance().TotalSeries());
       RedisModule_InfoAddFieldULongLong(ictx, "adds_executed", m.adds_executed.load(std::memory_order_relaxed));
       RedisModule_InfoAddFieldULongLong(ictx, "madds_executed", m.madds_executed.load(std::memory_order_relaxed));

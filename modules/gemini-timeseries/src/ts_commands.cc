@@ -1237,6 +1237,7 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
     RangeQueryOptions series_opts = opts;
     series_opts.has_count_limit = false;
 
+    size_t remaining_expanded = 1000000;
     std::vector<GroupReduceInput> inputs;
     std::unordered_map<std::string, std::vector<std::string>> group_sources;
 
@@ -1256,6 +1257,14 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
           GroupReduceInput inp;
           inp.group_value = *gv;
           ExecuteRangeQuery(*ts, series_opts, latest_ptr, &inp.samples);
+          if (series_opts.report_empty) {
+            if (inp.samples.size() > remaining_expanded) {
+              RedisModule_CloseKey(key);
+              RedisModule_FreeString(ctx, kstr);
+              return RedisModule_ReplyWithError(ctx, "ERR TSDB: GROUPBY EMPTY exceeds 1000000 input buckets");
+            }
+            remaining_expanded -= inp.samples.size();
+          }
           group_sources[*gv].push_back(k);
           inputs.push_back(std::move(inp));
         }
@@ -1299,14 +1308,10 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
     return REDISMODULE_OK;
   }
 
-  struct MrangeItem {
-    std::string key;
-    std::vector<Label> labels;
-    std::vector<Sample> samples;
-  };
-  std::vector<MrangeItem> items;
-  items.reserve(matched_keys.size());
-
+  if (is_resp3) RedisModule_ReplyWithMap(ctx, REDISMODULE_POSTPONED_LEN);
+  else RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_LEN);
+  long replied = 0;
+  std::vector<Sample> samples;
   for (const auto& k : matched_keys) {
     RedisModuleString* kstr = RedisModule_CreateString(ctx, k.data(), k.size());
     RedisModuleKey* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, kstr, REDISMODULE_READ));
@@ -1318,24 +1323,16 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
       if (opts.latest && FetchLatestCompactionSample(ctx, ts, k, &latest_comp)) {
         latest_ptr = &latest_comp;
       }
-      MrangeItem item;
-      item.key = k;
-      if (want_labels) item.labels = ts->Labels();
-      ExecuteRangeQuery(*ts, opts, latest_ptr, &item.samples);
-      items.push_back(std::move(item));
+      ExecuteRangeQuery(*ts, opts, latest_ptr, &samples);
+      ReplyMrangeEntry(ctx, k, ts->Labels(), samples, multi.with_labels, multi.selected_labels, is_resp3);
+      ++replied;
     }
     RedisModule_CloseKey(key);
     RedisModule_FreeString(ctx, kstr);
   }
 
-  if (is_resp3) {
-    RedisModule_ReplyWithMap(ctx, static_cast<long>(items.size()));
-  } else {
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(items.size()));
-  }
-  for (const auto& item : items) {
-    ReplyMrangeEntry(ctx, item.key, item.labels, item.samples, multi.with_labels, multi.selected_labels, is_resp3);
-  }
+  if (is_resp3) RedisModule_ReplySetMapLength(ctx, replied);
+  else RedisModule_ReplySetArrayLength(ctx, replied);
   return REDISMODULE_OK;
 }
 

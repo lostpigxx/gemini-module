@@ -42,6 +42,7 @@ class DbLabelIndex {
   // Returns false if no positive filter is present; otherwise populates `out_keys` sorted ascending.
   bool Query(const std::vector<LabelFilter>& filters, std::vector<std::string>* out_keys) const;
 
+  size_t EstimatedBytes() const { return estimated_bytes_; }
   size_t SeriesCount() const { return key_to_id_.size(); }
 
  private:
@@ -50,6 +51,7 @@ class DbLabelIndex {
   void RemovePostingsForId(uint64_t id, const std::vector<Label>& labels);
   void AddPostingsForId(uint64_t id, const std::vector<Label>& labels);
 
+  size_t estimated_bytes_ = 0;
   uint64_t next_id_ = 1;
   std::unordered_map<std::string, uint64_t> key_to_id_;
   std::unordered_map<uint64_t, std::string> id_to_key_;
@@ -69,6 +71,7 @@ class LabelIndexManager {
   void ClearDb(int dbid);
   void SwapDb(int db1, int db2);
   void ClearAll();
+  size_t EstimatedBytes() const;
   size_t TotalSeries() const;
 
  private:
