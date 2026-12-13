@@ -67,6 +67,23 @@ TEST(RlEngineTest, ExtremePeriodsAndCostsSaturateWithoutWrapping) {
   EXPECT_EQ(result.retry_after_ms, max);
 }
 
+TEST(RlEngineTest, FractionalMicrosecondsPreserveBurstAndRefill) {
+  for (int64_t rate : {600000, 1500000}) {
+    QuotaLimiter lim;
+    RuleEvalResult result;
+    for (int now = 0; now < 4; ++now) {
+      int allowed = 0;
+      for (int i = 0; i < 2 * rate / 1000; ++i) {
+        ASSERT_EQ(lim.Throttle(rate, 1000, rate / 1000, 1, now, &result), RlErr::kOk);
+        allowed += result.allowed;
+      }
+      EXPECT_EQ(allowed, rate / 1000);
+      EXPECT_EQ(result.remaining, 0);
+      EXPECT_EQ(result.retry_after_ms, 1);
+    }
+  }
+}
+
 TEST(RlEngineTest, GcraBurstAndRecovery) {
   QuotaLimiter lim;
   ASSERT_EQ(lim.SetRule(MakeGcra("rpm", 60, 60000, 10)), RlErr::kOk);

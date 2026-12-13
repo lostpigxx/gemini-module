@@ -27,6 +27,46 @@ int64_t ClampI64(__int128 v) {
   return static_cast<int64_t>(v);
 }
 
+// Keep absolute times in units of 1/limit microseconds. Each absolute
+// timestamp and each charge fit in 126 bits, so their sum fits in int128.
+struct GcraClock {
+  const int64_t limit;
+  const __int128 interval;
+  const __int128 now;
+  const __int128 base;
+  const __int128 deadline;
+
+  GcraClock(const Rule& rule, int64_t now_ms)
+      : limit(rule.config.limit),
+        interval(static_cast<__int128>(rule.config.period_ms) * 1000),
+        now(static_cast<__int128>(ClampI64(static_cast<__int128>(now_ms) * 1000)) * limit),
+        base(rule.state.initialized
+                 ? std::max(now, static_cast<__int128>(rule.state.tat_us) * limit - rule.state.tat_credit)
+                 : now),
+        deadline(now + rule.config.burst * interval) {}
+
+  int64_t Delay(__int128 end, __int128 start) const {
+    if (end <= start) return 0;
+    const auto diff = static_cast<unsigned __int128>(end) - static_cast<unsigned __int128>(start);
+    const auto scale = static_cast<unsigned __int128>(limit) * 1000;
+    return ClampI64(diff / scale + (diff % scale != 0));
+  }
+
+  void Store(__int128 tat, RuleState* state) const {
+    tat = std::clamp(tat, now, static_cast<__int128>(std::numeric_limits<int64_t>::max()) * limit);
+    state->tat_us = static_cast<int64_t>(tat / limit + (tat % limit > 0));
+    state->tat_credit = static_cast<int64_t>(static_cast<__int128>(state->tat_us) * limit - tat);
+    state->initialized = true;
+  }
+};
+
+void RescaleCredit(Rule& rule, int64_t limit) {
+  if (rule.config.limit != limit) {
+    rule.state.tat_credit = static_cast<int64_t>(static_cast<__int128>(rule.state.tat_credit) * limit /
+                                                 rule.config.limit);
+  }
+}
+
 int64_t SaturatingAddI64(int64_t a, int64_t b) {
   return ClampI64(static_cast<__int128>(a) + static_cast<__int128>(b));
 }
@@ -171,6 +211,7 @@ RlErr QuotaLimiter::SetRule(const RuleConfig& cfg, uint32_t max_rules) {
   if (idx >= 0) {
     Rule& existing = rules_[static_cast<size_t>(idx)];
     bool same_type = (existing.config.type == cfg.type);
+    if (same_type && cfg.type == RuleType::kGcra) RescaleCredit(existing, cfg.limit);
     existing.config = cfg;
     if (!same_type) {
       existing.state = RuleState{};
@@ -302,31 +343,14 @@ void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, 
 
   switch (cfg.type) {
     case RuleType::kGcra: {
-      __int128 now_us = static_cast<__int128>(now_ms) * 1000;
-      __int128 period_us = static_cast<__int128>(cfg.period_ms) * 1000;
-      __int128 dvt_us = (static_cast<__int128>(cfg.burst) * period_us) / cfg.limit;
-      __int128 inc_us = (static_cast<__int128>(cost) * period_us) / cfg.limit;
-      if (cost > 0 && inc_us == 0) inc_us = 1;
-
-      __int128 base_tat = rule.state.initialized ? std::max<__int128>(rule.state.tat_us, now_us) : now_us;
-      __int128 new_tat = base_tat + inc_us;
-      __int128 allow_at = new_tat - dvt_us;
-
-      if (now_us >= allow_at) {
-        eval_out->allowed = true;
-        __int128 diff_us = dvt_us - (new_tat - now_us);
-        eval_out->remaining = diff_us <= 0 ? 0 : static_cast<int64_t>((diff_us * cfg.limit) / period_us);
-        eval_out->retry_after_ms = 0;
-        eval_out->reset_after_ms = CeilDiv128(new_tat - now_us, 1000);
-        next_state->tat_us = ClampI64(new_tat);
-        next_state->initialized = true;
-      } else {
-        eval_out->allowed = false;
-        __int128 cur_diff_us = dvt_us - (base_tat - now_us);
-        eval_out->remaining = cur_diff_us <= 0 ? 0 : static_cast<int64_t>((cur_diff_us * cfg.limit) / period_us);
-        eval_out->retry_after_ms = CeilDiv128(allow_at - now_us, 1000);
-        eval_out->reset_after_ms = CeilDiv128(base_tat - now_us, 1000);
-      }
+      const GcraClock clock(rule, now_ms);
+      const auto next = clock.base + cost * clock.interval;
+      eval_out->allowed = next <= clock.deadline;
+      const auto tat = eval_out->allowed ? next : clock.base;
+      eval_out->remaining = tat >= clock.deadline ? 0 : static_cast<int64_t>((clock.deadline - tat) / clock.interval);
+      eval_out->retry_after_ms = clock.Delay(next, clock.deadline);
+      eval_out->reset_after_ms = clock.Delay(tat, clock.now);
+      if (eval_out->allowed) clock.Store(next, next_state);
       return;
     }
 
@@ -581,6 +605,7 @@ RlErr QuotaLimiter::Throttle(int64_t limit, int64_t period_ms, int64_t burst, in
   bool overwriting_other_type = false;
   if (idx >= 0 && rules_[static_cast<size_t>(idx)].config.type == RuleType::kGcra) {
     temp_rule = rules_[static_cast<size_t>(idx)];
+    RescaleCredit(temp_rule, limit);
     temp_rule.config = cfg;
   } else {
     temp_rule.config = cfg;
@@ -613,16 +638,10 @@ int64_t QuotaLimiter::ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms,
   const RuleConfig& cfg = rule->config;
   switch (cfg.type) {
     case RuleType::kGcra: {
-      __int128 now_us = static_cast<__int128>(now_ms) * 1000;
-      __int128 period_us = static_cast<__int128>(cfg.period_ms) * 1000;
-      __int128 dvt_us = (static_cast<__int128>(cfg.burst) * period_us) / cfg.limit;
-      __int128 base_tat = rule->state.initialized ? std::max<__int128>(rule->state.tat_us, now_us) : now_us;
-      __int128 delta_us = (static_cast<__int128>(delta) * period_us) / cfg.limit;
-      __int128 new_tat = std::max<__int128>(now_us, base_tat + delta_us);
-      rule->state.tat_us = ClampI64(new_tat);
-      rule->state.initialized = true;
-      __int128 diff_us = dvt_us - (new_tat - now_us);
-      *remaining_out = diff_us <= 0 ? 0 : static_cast<int64_t>((diff_us * cfg.limit) / period_us);
+      const GcraClock clock(*rule, now_ms);
+      const auto tat = std::max(clock.now, clock.base + delta * clock.interval);
+      clock.Store(tat, &rule->state);
+      *remaining_out = tat >= clock.deadline ? 0 : static_cast<int64_t>((clock.deadline - tat) / clock.interval);
       return delta;
     }
 

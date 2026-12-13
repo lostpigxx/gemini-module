@@ -102,7 +102,9 @@ struct RuleConfig {
 
 struct RuleState {
   // GCRA
+  // Exact theoretical arrival time = tat_us - tat_credit / config.limit.
   int64_t tat_us = 0;
+  int64_t tat_credit = 0;
   // TOKEN_BUCKET
   int64_t tokens_scaled = 0;
   int64_t last_refill_ms = 0;

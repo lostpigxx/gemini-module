@@ -7,6 +7,21 @@
 
 using namespace gemini_ratelimit;
 
+TEST(RlCodecTest, GcraFractionSurvivesRoundTrip) {
+  QuotaLimiter original, restored;
+  RuleEvalResult result;
+  ASSERT_EQ(original.Throttle(3, 1, 3, 1, 0, &result), RlErr::kOk);
+  ASSERT_TRUE(result.allowed);
+  std::string encoded;
+  EncodeLimiter(original, &encoded);
+  ASSERT_EQ(DecodeLimiter(encoded, &restored), RlErr::kOk);
+  ASSERT_EQ(restored.Throttle(3, 1, 3, 2, 0, &result), RlErr::kOk);
+  EXPECT_TRUE(result.allowed);
+  EXPECT_EQ(result.remaining, 0);
+  ASSERT_EQ(restored.Throttle(3, 1, 3, 1, 0, &result), RlErr::kOk);
+  EXPECT_FALSE(result.allowed);
+}
+
 TEST(RlCodecTest, RoundTripAndCanonicalDigest) {
   QuotaLimiter lim;
   RuleConfig r1;

@@ -154,7 +154,9 @@ void EncodeLimiter(const QuotaLimiter& limiter, std::string* out) {
 
     AppendU8(out, r->state.initialized ? 1 : 0);
     AppendI64(out, r->state.tat_us);
-    AppendI64(out, r->state.tokens_scaled);
+    // GCRA has no token balance. Older encoders wrote zero to this slot,
+    // and older readers use the conservative rounded-up tat_us.
+    AppendI64(out, r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
     AppendI64(out, r->state.last_refill_ms);
     AppendI64(out, r->state.window_start_ms);
     AppendI64(out, r->state.prev_count);
@@ -220,6 +222,11 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
         !rd.ReadI64(&r.state.last_refill_ms) || !rd.ReadI64(&r.state.window_start_ms) ||
         !rd.ReadI64(&r.state.prev_count) || !rd.ReadI64(&r.state.curr_count) || !rd.ReadI64(&r.state.active_slots)) {
       return RlErr::kCorruptData;
+    }
+    if (r.config.type == RuleType::kGcra) {
+      r.state.tat_credit = r.state.tokens_scaled;
+      r.state.tokens_scaled = 0;
+      if (r.state.tat_credit < 0 || r.state.tat_credit >= r.config.limit) return RlErr::kCorruptData;
     }
     r.state.initialized = (init_raw != 0);
     rules.push_back(std::move(r));
@@ -296,7 +303,7 @@ void ComputeCanonicalDigest(const QuotaLimiter& limiter, uint8_t out_digest[16])
     h.UpdateI64(r->config.default_ttl_ms);
     h.UpdateU8(r->state.initialized ? 1 : 0);
     h.UpdateI64(r->state.tat_us);
-    h.UpdateI64(r->state.tokens_scaled);
+    h.UpdateI64(r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
     h.UpdateI64(r->state.last_refill_ms);
     h.UpdateI64(r->state.window_start_ms);
     h.UpdateI64(r->state.prev_count);
