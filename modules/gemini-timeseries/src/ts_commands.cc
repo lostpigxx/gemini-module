@@ -515,6 +515,7 @@ int TsAddCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   std::vector<CompactionFlush> flushes;
   AddStatus st = ts->AddSample(ts_val, val, parsed.on_duplicate, &flushes);
+  if (st == AddStatus::kIgnored) ts_val = ts->LastTimestamp();
   if (created && st != AddStatus::kOk && st != AddStatus::kIgnored) {
     RedisModule_DeleteKey(key);
     RedisModule_CloseKey(key);
@@ -613,6 +614,11 @@ int TsMaddCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     auto* ts = static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(key));
     std::vector<CompactionFlush> flushes;
     AddStatus st = ts->AddSample(ts_val, val, DuplicatePolicy::kDefault, &flushes);
+    if (st == AddStatus::kIgnored) {
+      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(ts->LastTimestamp()));
+      RedisModule_CloseKey(key);
+      continue;
+    }
     RedisModule_CloseKey(key);
 
     if (st == AddStatus::kDuplicateBlocked) {
@@ -694,6 +700,7 @@ int TsIncrDecrCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, bool 
   double new_val = (ts->Empty() ? 0.0 : ts->LastValue()) + delta;
   std::vector<CompactionFlush> flushes;
   AddStatus st = ts->AddSample(ts_val, new_val, DuplicatePolicy::kLast, &flushes);
+  if (st == AddStatus::kIgnored) ts_val = ts->LastTimestamp();
   if (st != AddStatus::kOk && st != AddStatus::kIgnored) {
     if (created) RedisModule_DeleteKey(key);
     RedisModule_CloseKey(key);

@@ -232,8 +232,11 @@ AddStatus TimeSeries::AddSample(int64_t ts, double val, DuplicatePolicy override
       return AddStatus::kOlderThanRetention;
     }
 
-    // 2. Check IGNORE policy (only active if at least one threshold > 0)
-    if ((ignore_max_time_diff_ > 0 || ignore_max_val_diff_ > 0.0) && ts >= last_ts_) {
+    // IGNORE is specific to LAST series. Never suppress compaction buckets
+    // or an explicit non-LAST duplicate operation.
+    if (duplicate_policy_ == DuplicatePolicy::kLast && source_key_.empty() &&
+        (override_policy == DuplicatePolicy::kDefault || override_policy == DuplicatePolicy::kLast) &&
+        (ignore_max_time_diff_ > 0 || ignore_max_val_diff_ > 0.0) && ts >= last_ts_) {
       uint64_t dt = static_cast<uint64_t>(ts) - static_cast<uint64_t>(last_ts_);
       double dv = std::fabs(val - last_val_);
       bool val_within = (val == last_val_) || (!std::isnan(dv) && dv <= ignore_max_val_diff_);

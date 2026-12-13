@@ -214,9 +214,19 @@ test "TS.CREATE / TS.ADD / TS.GET / TS.INFO" {
 test "TS.ADD ON_DUPLICATE policies and IGNORE" {
   assert_eq [redis_command $fd TS.CREATE ts:dup DUPLICATE_POLICY block IGNORE 10 0.5] "OK"
   assert_eq [redis_command $fd TS.ADD ts:dup 100 10.0] 100
-  # Ignored (dt=5<=10, dv=0.2<=0.5)
+  # BLOCK accepts distinct timestamps regardless of IGNORE.
   assert_eq [redis_command $fd TS.ADD ts:dup 105 10.2] 105
-  assert_eq [lindex [redis_command $fd TS.GET ts:dup] 0] 100
+  assert_eq [lindex [redis_command $fd TS.GET ts:dup] 0] 105
+  assert_eq [redis_command $fd TS.DEL ts:dup 105 105] 1
+  redis_command $fd TS.CREATE ts:last DUPLICATE_POLICY last IGNORE 10 0.5
+  assert_eq [redis_command $fd TS.ADD ts:last 100 10] 100
+  assert_eq [redis_command $fd TS.ADD ts:last 105 10.2] 100
+  assert_eq [redis_command $fd TS.MADD ts:last 106 10.1 ts:last 120 11] {100 120}
+  redis_command $fd TS.CREATE ig:src
+  redis_command $fd TS.CREATE ig:dst DUPLICATE_POLICY last IGNORE 5000 1
+  redis_command $fd TS.CREATERULE ig:src ig:dst AGGREGATION avg 1000
+  foreach t {1 1001 2001 3001} {redis_command $fd TS.ADD ig:src $t 10}
+  assert_eq [llength [redis_command $fd TS.RANGE ig:dst - +]] 3
   # Duplicate blocked
   assert_err {redis_command $fd TS.ADD ts:dup 100 20.0} "BLOCK"
   # Override with SUM
