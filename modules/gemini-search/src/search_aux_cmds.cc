@@ -27,6 +27,10 @@ bool ApplyLocalSuggestCommand(const std::string& cmd_name,
       resp.error_msg = "ERR wrong number of arguments for 'FT.SUGADD' command";
       return false;
     }
+    if (args[1].size() > SuggestDict::kMaxSuggestionBytes) {
+      resp.error_msg = "ERR suggestion exceeds maximum length";
+      return false;
+    }
     char* ep = nullptr;
     double score = std::strtod(args[2].c_str(), &ep);
     if (args[2].empty() || *ep != '\0' || !std::isfinite(score)) {
@@ -119,6 +123,9 @@ int FtSugAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   RedisModule_AutoMemory(ctx);
 
   std::string dict_name(ArgView(argv[1]));
+  if (ArgView(argv[2]).size() > SuggestDict::kMaxSuggestionBytes) {
+    return RedisModule_ReplyWithError(ctx, "ERR suggestion exceeds maximum length");
+  }
   std::string score_str(ArgView(argv[3]));
   char* ep = nullptr;
   double score_check = std::strtod(score_str.c_str(), &ep);

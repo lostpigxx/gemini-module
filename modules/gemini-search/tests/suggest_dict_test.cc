@@ -5,6 +5,18 @@
 // SuggestDict
 // =============================================================
 
+TEST(SuggestDictTest, LengthBoundaryAndTraversal) {
+  SuggestDict sd;
+  std::string key(SuggestDict::kMaxSuggestionBytes, 'a');
+  EXPECT_FALSE(sd.Add(key + "b", 2));
+  ASSERT_TRUE(sd.Add(key, 1));
+  EXPECT_EQ(sd.NodeCount(), key.size() + 1);
+  ASSERT_EQ(sd.DumpAll().size(), 1u);
+  EXPECT_EQ(sd.Get("a").size(), 1u);
+  EXPECT_EQ(sd.Get("b" + key, true).size(), 1u);
+  EXPECT_TRUE(sd.Get("bb" + key.substr(2), true).empty());
+}
+
 TEST(SuggestDictTest, AddAndGet) {
   SuggestDict sd;
   sd.Add("hello world", 5.0);

@@ -1029,7 +1029,8 @@ int AuxLoadSearch(RedisModuleIO* rdb, int encver, int when) {
     for (uint64_t j = 0; j < entry_count; j++) {
       std::string s, payload;
       double score = 0.0;
-      if (!SafeLoadString(rdb, s) || !SafeLoadDouble(rdb, score) ||
+      if (!SafeLoadString(rdb, s) || s.size() > SuggestDict::kMaxSuggestionBytes ||
+          !SafeLoadDouble(rdb, score) ||
           !std::isfinite(score) || !SafeLoadString(rdb, payload)) {
         return REDISMODULE_ERR;
       }

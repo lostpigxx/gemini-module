@@ -4977,6 +4977,10 @@ test_assert "P0: FT.SPELLCHECK returns candidate terms with scores and FT.SUGGET
   }
   r FT.DROPINDEX p0sp
 
+  if {![catch {r FT.SUGADD p0sug [string repeat z 1025] 1} err] ||
+      ![string match "*exceeds maximum length*" $err] || [r FT.SUGLEN p0sug] != 0} {
+    error "Expected oversized suggestions to be rejected without mutation"
+  }
   # FT.SUGGET FUZZY prefix match on longer string
   r FT.SUGADD p0sug "hello world" 1.0
   r FT.SUGADD p0sug "goodbye world" 1.0

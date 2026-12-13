@@ -33,19 +33,17 @@ class SuggestDict {
       gemini_search::SearchFree(p);
     }
 
-    ~TrieNode() { for (auto& [c, n] : children) delete n; }
+    ~TrieNode();
   };
 
   TrieNode root_;
   size_t size_ = 0;
 
-  void Collect(const TrieNode* node, const std::string& prefix,
-               std::vector<SuggestEntry>& out) const;
-  void CollectFuzzy(const TrieNode* node, const std::string& prefix,
-                    const std::string& target, int max_dist,
-                    std::vector<SuggestEntry>& out) const;
+  void Collect(const TrieNode* node, std::string prefix, std::vector<SuggestEntry>& out,
+               const std::string* fuzzy_target = nullptr) const;
 
  public:
+  static constexpr size_t kMaxSuggestionBytes = 1024;
   ~SuggestDict() = default;
   bool Add(const std::string& str, double score,
            bool incr = false, const std::string& payload = "");
@@ -54,17 +52,7 @@ class SuggestDict {
                                 size_t max_results = 5) const;
   std::vector<SuggestEntry> DumpAll() const;
   size_t Len() const;
-  size_t NodeCount() const { return CountNodes(&root_); }
-
- private:
-  static size_t CountNodes(const TrieNode* node) {
-    if (!node) return 0;
-    size_t count = 1;
-    for (const auto& [c, child] : node->children) {
-      count += CountNodes(child);
-    }
-    return count;
-  }
+  size_t NodeCount() const;
 };
 
 // =============================================================
