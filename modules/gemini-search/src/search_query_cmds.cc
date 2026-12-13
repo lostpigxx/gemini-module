@@ -3240,16 +3240,15 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
 }
 
 // Query tree serializer for EXPLAIN
-static std::string ExplainNode(const QueryNode& node, int indent) {
+static void ExplainNode(const QueryNode& node, int indent, std::string& result) {
   std::string pad(static_cast<size_t>(indent * 2), ' ');
-  std::string result;
 
   switch (node.type) {
     case QueryNode::Type::kMatchAll:
-      result = pad + "*\n";
+      result += pad + "*\n";
       break;
     case QueryNode::Type::kTagMatch:
-      result = pad + "TAG @" + node.field_name + ":{";
+      result += pad + "TAG @" + node.field_name + ":{";
       for (size_t i = 0; i < node.tag_values.size(); i++) {
         if (i > 0) result += " | ";
         result += node.tag_values[i];
@@ -3257,14 +3256,14 @@ static std::string ExplainNode(const QueryNode& node, int indent) {
       result += "}\n";
       break;
     case QueryNode::Type::kNumericRange:
-      result = pad + "NUMERIC @" + node.field_name + ":[" +
+      result += pad + "NUMERIC @" + node.field_name + ":[" +
                (node.min_exclusive ? "(" : "") + std::to_string(node.range_min) +
                " " +
                (node.max_exclusive ? "(" : "") + std::to_string(node.range_max) +
                "]\n";
       break;
     case QueryNode::Type::kTextMatch:
-      result = pad + "TEXT";
+      result += pad + "TEXT";
       if (!node.field_name.empty()) result += " @" + node.field_name;
       if (node.is_phrase) result += " PHRASE";
       result += ":";
@@ -3274,7 +3273,7 @@ static std::string ExplainNode(const QueryNode& node, int indent) {
       result += "\n";
       break;
     case QueryNode::Type::kGeoFilter:
-      result = pad + "GEO @" + node.field_name + ":[" +
+      result += pad + "GEO @" + node.field_name + ":[" +
                std::to_string(node.geo_lon) + " " +
                std::to_string(node.geo_lat) + " " +
                std::to_string(node.geo_radius) + "]\n";
@@ -3284,38 +3283,37 @@ static std::string ExplainNode(const QueryNode& node, int indent) {
       if (node.geoshape_op == GeoShapeOp::kContains) op_name = "CONTAINS";
       else if (node.geoshape_op == GeoShapeOp::kIntersects) op_name = "INTERSECTS";
       else if (node.geoshape_op == GeoShapeOp::kDisjoint) op_name = "DISJOINT";
-      result = pad + "GEOSHAPE @" + node.field_name + ":[" +
+      result += pad + "GEOSHAPE @" + node.field_name + ":[" +
                op_name + " $" + node.geoshape_param_name + "]\n";
       break;
     }
     case QueryNode::Type::kVectorRange:
-      result = pad + "VECTOR_RANGE @" + node.field_name + ":[" +
+      result += pad + "VECTOR_RANGE @" + node.field_name + ":[" +
                std::to_string(node.vec_radius) + " $" + node.vec_param_name + "]\n";
       break;
     case QueryNode::Type::kIsMissing:
-      result = pad + "ISMISSING @" + node.field_name + "\n";
+      result += pad + "ISMISSING @" + node.field_name + "\n";
       break;
     case QueryNode::Type::kIsEmpty:
-      result = pad + "ISEMPTY @" + node.field_name + "\n";
+      result += pad + "ISEMPTY @" + node.field_name + "\n";
       break;
     case QueryNode::Type::kAnd:
-      result = pad + "AND\n";
-      for (auto& c : node.children) result += ExplainNode(c, indent + 1);
+      result += pad + "AND\n";
+      for (auto& c : node.children) ExplainNode(c, indent + 1, result);
       break;
     case QueryNode::Type::kOr:
-      result = pad + "OR\n";
-      for (auto& c : node.children) result += ExplainNode(c, indent + 1);
+      result += pad + "OR\n";
+      for (auto& c : node.children) ExplainNode(c, indent + 1, result);
       break;
     case QueryNode::Type::kNot:
-      result = pad + "NOT\n";
-      for (auto& c : node.children) result += ExplainNode(c, indent + 1);
+      result += pad + "NOT\n";
+      for (auto& c : node.children) ExplainNode(c, indent + 1, result);
       break;
     case QueryNode::Type::kOptional:
-      result = pad + "OPTIONAL\n";
-      for (auto& c : node.children) result += ExplainNode(c, indent + 1);
+      result += pad + "OPTIONAL\n";
+      for (auto& c : node.children) ExplainNode(c, indent + 1, result);
       break;
   }
-  return result;
 }
 
 // FT.EXPLAIN <index> <query>
@@ -3335,7 +3333,8 @@ int FtExplainCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     return RedisModule_ReplyWithError(ctx, parse_error.c_str());
   }
 
-  std::string plan = ExplainNode(parsed.root, 0);
+  std::string plan;
+  ExplainNode(parsed.root, 0, plan);
   if (parsed.has_knn) {
     plan += "KNN k=" + std::to_string(parsed.knn_k) +
             " @" + parsed.knn_field +
@@ -3365,7 +3364,8 @@ int FtExplainCliCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     return RedisModule_ReplyWithError(ctx, parse_error.c_str());
   }
 
-  std::string plan = ExplainNode(parsed.root, 0);
+  std::string plan;
+  ExplainNode(parsed.root, 0, plan);
   if (parsed.has_knn) {
     plan += "KNN k=" + std::to_string(parsed.knn_k) +
             " @" + parsed.knn_field +

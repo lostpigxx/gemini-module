@@ -456,6 +456,19 @@ TEST(VectorQueryParserTest, VectorRangeWithYieldDistanceAlias) {
   EXPECT_EQ(pq.root.vec_score_alias, "vdist");
 }
 
+TEST(SecurityParserTest, BoundFlatChains) {
+  for (const auto* separator : {" ", "|"}) {
+    ParsedQuery pq;
+    std::string err;
+    std::string q = "term";
+    for (int i = 1; i < 128; ++i) q += std::string(separator) + "term";
+    EXPECT_TRUE(ParseQuery(q, pq, err)) << err;
+    ParsedQuery rejected;
+    EXPECT_FALSE(ParseQuery(q + separator + "term", rejected, err));
+    EXPECT_NE(err.find("128 terms"), std::string::npos);
+  }
+}
+
 TEST(SecurityParserTest, DeepParenNestingRejected) {
   std::string q(200, '(');
   q += "hello";

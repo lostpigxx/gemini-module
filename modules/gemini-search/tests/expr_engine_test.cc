@@ -7,6 +7,21 @@
 
 using Row = std::unordered_map<std::string, std::string>;
 
+TEST(ExprLimitsTest, NestedCallsUnaryAndFlatArithmetic) {
+  std::string calls = "@v";
+  std::string sum = "1";
+  for (int i = 0; i < 150; ++i) {
+    calls = "abs(" + calls + ")";
+    sum += "+1";
+  }
+  for (const auto& input : {calls, std::string(80, '-') + "@v", sum}) {
+    ExprNode node;
+    std::string err;
+    EXPECT_FALSE(ParseExpr(input, node, err));
+    EXPECT_FALSE(err.empty());
+  }
+}
+
 static ExprValue Eval(const std::string& expr, const Row& row = {}) {
   ExprNode node;
   std::string err;

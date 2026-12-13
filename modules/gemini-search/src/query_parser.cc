@@ -1513,6 +1513,15 @@ struct Parser {
   bool nostopwords = false;
   int dialect = 2;
   int depth = 0;
+  size_t joins = 0;
+
+  // Shared across groups and token expansion. Binary trees are also walked
+  // during evaluation, explain, copying and destruction.
+  bool AllowJoin() {
+    if (++joins <= 127) return true;
+    error_msg = "ERR query exceeds maximum of 128 terms";
+    return false;
+  }
   const std::unordered_set<std::string>* custom_dict = nullptr;
   const std::unordered_map<std::string, std::string>* params = nullptr;
 
@@ -1984,6 +1993,7 @@ struct Parser {
         rhs.field_name = field_name;
         rhs.text_terms = {std::move(terms[ti])};
         rhs.text_term_mods = {mods[ti]};
+        if (!AllowJoin()) return false;
         QueryNode combined;
         combined.type = QueryNode::Type::kAnd;
         combined.children.push_back(std::move(acc));
@@ -2113,6 +2123,7 @@ struct Parser {
         rhs.field_name = "";
         rhs.text_terms = {std::move(terms[ti])};
         rhs.text_term_mods = {mods[ti]};
+        if (!AllowJoin()) return false;
         QueryNode combined;
         combined.type = QueryNode::Type::kAnd;
         combined.children.push_back(std::move(acc));
@@ -2173,6 +2184,7 @@ struct Parser {
       QueryNode right;
       if (!ParseUnary(right)) return false;
 
+      if (!AllowJoin()) return false;
       QueryNode combined;
       combined.type = QueryNode::Type::kAnd;
       combined.children.push_back(std::move(out));
@@ -2194,6 +2206,7 @@ struct Parser {
       QueryNode right;
       if (!ParseAnd(right)) return false;
 
+      if (!AllowJoin()) return false;
       QueryNode combined;
       combined.type = QueryNode::Type::kOr;
       combined.children.push_back(std::move(out));

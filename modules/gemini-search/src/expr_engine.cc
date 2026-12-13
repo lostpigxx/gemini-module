@@ -311,6 +311,7 @@ struct ExprParser {
   size_t pos = 0;
   std::string& error;
   int depth = 0;
+  size_t primaries = 0;
 
   ExprParser(const std::string& s, std::string& err) : input(s), error(err) {}
 
@@ -337,16 +338,26 @@ struct ExprParser {
       error = "ERR expr: exceeds maximum nesting depth";
       return false;
     }
+    // Count leaves too: a left-associated operator chain does not recurse
+    // during parsing but still recurses during evaluation and destruction.
+    if (++primaries > 128) {
+      error = "ERR expr: too many terms";
+      return false;
+    }
+    ++depth;
+    bool ok = ParsePrimaryBody(out);
+    --depth;
+    return ok;
+  }
+
+  bool ParsePrimaryBody(ExprNode& out) {
     SkipSpaces();
     char c = Peek();
 
     if (c == '!') {
       pos++;
       ExprNode child;
-      depth++;
-      bool ok = ParsePrimary(child);
-      depth--;
-      if (!ok) return false;
+      if (!ParsePrimary(child)) return false;
       out.op = ExprNode::Op::kNot;
       out.children.push_back(std::move(child));
       return true;
@@ -354,10 +365,7 @@ struct ExprParser {
 
     if (c == '(') {
       pos++;
-      depth++;
-      bool ok = ParseOr(out);
-      depth--;
-      if (!ok) return false;
+      if (!ParseOr(out)) return false;
       SkipSpaces();
       if (Peek() != ')') {
         error = "ERR expr: expected )";
