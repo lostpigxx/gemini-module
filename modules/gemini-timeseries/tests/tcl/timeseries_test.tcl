@@ -320,6 +320,53 @@ test "Late inserts and corrections refresh closed and open compactions" {
   }
 }
 
+test "Compaction peers follow renames and detach on removal or database changes" {
+  foreach key {link:s link:d link:other} { redis_command $fd TS.CREATE $key }
+  redis_command $fd TS.CREATERULE link:s link:d AGGREGATION sum 1000
+  redis_command $fd TS.ADD link:s 100 5
+  redis_command $fd RENAME link:d link:d2
+  redis_command $fd RENAME link:s link:s2
+  redis_command $fd TS.CREATE link:d
+  assert_eq [dict get [redis_command $fd TS.INFO link:d2] sourceKey] link:s2
+  assert_err {redis_command $fd TS.CREATERULE link:other link:d2 AGGREGATION max 1000} "already has"
+  redis_command $fd TS.ADD link:s2 1100 9
+  assert_eq [redis_command $fd TS.RANGE link:d2 - +] {{0 5}}
+  assert_eq [redis_command $fd TS.RANGE link:d - +] {}
+  redis_command $fd UNLINK link:d2
+  assert_eq [dict get [redis_command $fd TS.INFO link:s2] rules] {}
+  redis_command $fd TS.CREATE link:d2
+  redis_command $fd TS.ADD link:s2 2100 7
+  assert_eq [redis_command $fd TS.RANGE link:d2 - +] {}
+  redis_command $fd TS.CREATERULE link:s2 link:d AGGREGATION sum 1000
+  redis_command $fd DEL link:s2
+  assert_eq [dict get [redis_command $fd TS.INFO link:d] sourceKey] "(nil)"
+  redis_command $fd TS.CREATERULE link:d link:d2 AGGREGATION sum 1000
+  assert_eq [redis_command $fd MOVE link:d 1] 1
+  assert_eq [dict get [redis_command $fd TS.INFO link:d2] sourceKey] "(nil)"
+  redis_command $fd TS.CREATERULE link:other link:d2 AGGREGATION sum 1000
+  assert_eq [redis_command $fd MOVE link:d2 1] 1
+  assert_eq [dict get [redis_command $fd TS.INFO link:other] rules] {}
+  redis_command $fd SELECT 1
+  assert_eq [dict get [redis_command $fd TS.INFO link:d2] sourceKey] "(nil)"
+  assert_eq [dict get [redis_command $fd TS.INFO link:d] rules] {}
+  redis_command $fd DEL link:d link:d2
+  redis_command $fd SELECT 0
+  foreach key {link:a link:b link:c} { redis_command $fd TS.CREATE $key }
+  redis_command $fd TS.CREATERULE link:a link:b AGGREGATION sum 1000
+  set snapshot [redis_command $fd DUMP link:a]
+  redis_command $fd RENAME link:a link:b
+  assert_eq [dict get [redis_command $fd TS.INFO link:b] rules] {}
+  redis_command $fd TS.CREATERULE link:c link:b AGGREGATION sum 1000
+  # A restored old source must not write to or detach another source's target.
+  redis_command $fd RESTORE link:a 0 $snapshot
+  redis_command $fd TS.DELETERULE link:a link:b
+  assert_eq [dict get [redis_command $fd TS.INFO link:b] sourceKey] link:c
+  redis_command $fd RESTORE link:a 0 $snapshot REPLACE
+  redis_command $fd TS.MADD link:a 100 5 link:a 1100 7
+  assert_eq [redis_command $fd TS.RANGE link:b - +] {}
+  assert_eq [dict get [redis_command $fd TS.INFO link:a] rules] {}
+}
+
 test "TS.CREATERULE / TS.DELETERULE / LATEST" {
   assert_eq [redis_command $fd TS.CREATE ts:raw] "OK"
   assert_eq [redis_command $fd TS.CREATE ts:1m] "OK"

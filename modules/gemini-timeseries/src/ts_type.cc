@@ -397,7 +397,9 @@ size_t FreeEffortTimeSeries2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
   return static_cast<const TimeSeries*>(value)->FreeEffort();
 }
 
-void UnlinkTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* /*value*/) {
+std::vector<RemovedSeries> removed_series;
+
+void UnlinkTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value) {
 #ifndef REDIS_TIMESERIES_TESTING
   if (ctx && RedisModule_GetDbIdFromOptCtx && RedisModule_GetKeyNameFromOptCtx) {
     int dbid = RedisModule_GetDbIdFromOptCtx(ctx);
@@ -405,11 +407,18 @@ void UnlinkTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* /*value*/) {
     if (dbid >= 0 && kstr) {
       size_t klen = 0;
       const char* kptr = RedisModule_StringPtrLen(kstr, &klen);
-      LabelIndexManager::Instance().GetDb(dbid).Remove(std::string(kptr, klen));
+      std::string name(kptr, klen);
+      LabelIndexManager::Instance().GetDb(dbid).Remove(name);
+      const auto* ts = static_cast<const TimeSeries*>(value);
+      if (ts && (!ts->SourceKey().empty() || !ts->Rules().empty())) {
+        removed_series.push_back({dbid, name, ts->SourceKey(), {}});
+        for (const auto& rule : ts->Rules()) removed_series.back().destinations.push_back(rule.dest_key);
+      }
     }
   }
 #else
   (void)ctx;
+  (void)value;
 #endif
 }
 

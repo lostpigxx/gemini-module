@@ -7,6 +7,7 @@ extern "C" {
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 
 #include "ts_commands.h"
@@ -19,35 +20,87 @@ using namespace gemini_ts;
 
 namespace {
 
-int OnKeyspaceEvent(RedisModuleCtx* ctx, int /*type*/, const char* event, RedisModuleString* key) {
+// RENAME unlinks the overwritten target first, then the original key. Only
+// the latter keeps its bindings. MOVE never carries rules across databases.
+std::optional<RemovedSeries> renaming;
+
+template <typename Func>
+void WithSeries(RedisModuleCtx* ctx, const std::string& name, Func fn) {
+  auto* str = RedisModule_CreateString(ctx, name.data(), name.size());
+  auto* key = RedisModule_OpenKey(ctx, str, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOEFFECTS);
+  if (key && RedisModule_ModuleTypeGetType(key) == TsModuleType) {
+    fn(*static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(key)));
+  }
+  if (key) RedisModule_CloseKey(key);
+  RedisModule_FreeString(ctx, str);
+}
+
+void UpdatePeers(RedisModuleCtx* ctx, const RemovedSeries& old, const std::string* replacement) {
+  if (!old.source.empty()) {
+    WithSeries(ctx, old.source, [&](TimeSeries& src) {
+      if (replacement && *replacement != old.source) {
+        if (auto* rule = src.FindRuleToMutable(old.name)) rule->dest_key = *replacement;
+      } else {
+        src.DeleteRule(old.name);
+      }
+    });
+  }
+  for (const auto& dest : old.destinations) {
+    WithSeries(ctx, dest, [&](TimeSeries& dst) {
+      if (dst.SourceKey() != old.name) return;
+      if (replacement && *replacement != dest) dst.SetSourceKey(*replacement);
+      else dst.ClearSourceKey();
+    });
+  }
+}
+
+int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event, RedisModuleString* key) {
   if (!event || !key) return REDISMODULE_OK;
+  if (removed_series.empty() && !(type & (REDISMODULE_NOTIFY_GENERIC | REDISMODULE_NOTIFY_LOADED))) {
+    return REDISMODULE_OK;
+  }
   int dbid = RedisModule_GetSelectedDb(ctx);
   size_t klen = 0;
   const char* kptr = RedisModule_StringPtrLen(key, &klen);
   std::string kname(kptr, klen);
 
+  for (auto& old : removed_series) {
+    if (old.db != dbid) continue;
+    if (std::strcmp(event, "rename_from") == 0 && old.name == kname) {
+      renaming = std::move(old);
+    } else {
+      UpdatePeers(ctx, old, nullptr);
+    }
+  }
+  removed_series.clear();
+  if (std::strcmp(event, "rename_to") == 0 && renaming) {
+    if (renaming->db == dbid) UpdatePeers(ctx, *renaming, &kname);
+    renaming.reset();
+  }
   if (std::strcmp(event, "rename_from") == 0 || std::strcmp(event, "move_from") == 0) {
     LabelIndexManager::Instance().GetDb(dbid).Remove(kname);
   } else if (std::strcmp(event, "rename_to") == 0 || std::strcmp(event, "move_to") == 0 ||
              std::strcmp(event, "loaded") == 0 || std::strcmp(event, "restore") == 0 ||
              std::strcmp(event, "copy_to") == 0) {
-    // During RDB load the event key can be stack-backed. OpenKey retains
-    // its argument, so pass an owned name instead of the borrowed string.
-    auto* name = RedisModule_CreateString(ctx, kname.data(), kname.size());
-    auto* rk = RedisModule_OpenKey(ctx, name, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOTOUCH);
-    if (rk && RedisModule_KeyType(rk) == REDISMODULE_KEYTYPE_MODULE &&
-        RedisModule_ModuleTypeGetType(rk) == TsModuleType) {
-      const auto* ts = static_cast<const TimeSeries*>(RedisModule_ModuleTypeGetValue(rk));
-      LabelIndexManager::Instance().GetDb(dbid).Upsert(kname, ts->Labels());
-    }
-    if (rk) RedisModule_CloseKey(rk);
-    RedisModule_FreeString(ctx, name);
+    WithSeries(ctx, kname, [&](TimeSeries& ts) {
+      if (std::strcmp(event, "rename_to") == 0) {
+        // The target may itself have been the other endpoint.
+        ts.DeleteRule(kname);
+        if (ts.SourceKey() == kname) ts.ClearSourceKey();
+      } else if (std::strcmp(event, "move_to") == 0) {
+        ts.ClearSourceKey();
+        ts.MutableRules().clear();
+      }
+      LabelIndexManager::Instance().GetDb(dbid).Upsert(kname, ts.Labels());
+    });
   }
   return REDISMODULE_OK;
 }
 
 void OnFlushDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t subevent, void* data) {
   if (subevent != REDISMODULE_SUBEVENT_FLUSHDB_START) return;
+  removed_series.clear();
+  renaming.reset();
   auto* fi = static_cast<RedisModuleFlushInfo*>(data);
   if (!fi || fi->dbnum < 0) {
     LabelIndexManager::Instance().ClearAll();
@@ -235,7 +288,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
   }
 
   if (RedisModule_SubscribeToKeyspaceEvents) {
-    RedisModule_SubscribeToKeyspaceEvents(ctx, REDISMODULE_NOTIFY_GENERIC | REDISMODULE_NOTIFY_LOADED,
+    RedisModule_SubscribeToKeyspaceEvents(ctx, REDISMODULE_NOTIFY_ALL | REDISMODULE_NOTIFY_LOADED,
                                          OnKeyspaceEvent);
   }
   if (RedisModule_SubscribeToServerEvent) {

@@ -165,19 +165,28 @@ TimeSeries* OpenExistingTs(RedisModuleCtx* ctx, RedisModuleString* key_str, int 
 }
 
 // Applies flushed compaction samples to destination keys in the same DB.
-void ApplyCompactionFlushes(RedisModuleCtx* ctx, const std::vector<CompactionFlush>& flushes) {
+void ApplyCompactionFlushes(RedisModuleCtx* ctx, RedisModuleString* source,
+                            const std::vector<CompactionFlush>& flushes) {
+  const auto src_name = StrFromArg(source);
+  auto* skey = RedisModule_OpenKey(ctx, source, REDISMODULE_WRITE);
+  auto* src = RedisModule_ModuleTypeGetType(skey) == TsModuleType
+                  ? static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(skey)) : nullptr;
   for (const auto& fl : flushes) {
+    if (!src) break;
     RedisModuleString* dkey_str = RedisModule_CreateString(ctx, fl.dest_key.data(), fl.dest_key.size());
     RedisModuleKey* dkey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, dkey_str, REDISMODULE_WRITE));
-    if (RedisModule_KeyType(dkey) != REDISMODULE_KEYTYPE_EMPTY &&
-        RedisModule_ModuleTypeGetType(dkey) == TsModuleType) {
-      auto* dst_ts = static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(dkey));
-      dst_ts->AddSample(fl.bucket_ts, fl.value, DuplicatePolicy::kLast, nullptr);
+    auto* dst = RedisModule_ModuleTypeGetType(dkey) == TsModuleType
+                    ? static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(dkey)) : nullptr;
+    if (dst && dst != src && dst->SourceKey() == src_name) {
+      dst->AddSample(fl.bucket_ts, fl.value, DuplicatePolicy::kLast, nullptr);
       GetTsMetrics().compactions_flushed.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      src->DeleteRule(fl.dest_key);
     }
     RedisModule_CloseKey(dkey);
     RedisModule_FreeString(ctx, dkey_str);
   }
+  RedisModule_CloseKey(skey);
 }
 
 // Fetches the open compaction bucket sample for `dest_key` if it has a `source_key` and `latest` is requested.
@@ -539,7 +548,7 @@ int TsAddCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   if (!flushes.empty()) {
-    ApplyCompactionFlushes(ctx, flushes);
+    ApplyCompactionFlushes(ctx, argv[1], flushes);
   }
 
   GetTsMetrics().adds_executed.fetch_add(1, std::memory_order_relaxed);
@@ -636,7 +645,7 @@ int TsMaddCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
 
     if (!flushes.empty()) {
-      ApplyCompactionFlushes(ctx, flushes);
+      ApplyCompactionFlushes(ctx, key_arg, flushes);
     }
 
     RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(ts_val));
@@ -715,7 +724,7 @@ int TsIncrDecrCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, bool 
   }
   RedisModule_CloseKey(key);
 
-  if (!flushes.empty()) ApplyCompactionFlushes(ctx, flushes);
+  if (!flushes.empty()) ApplyCompactionFlushes(ctx, argv[1], flushes);
 
   // Deterministic replication with resolved concrete timestamp (never strip inside LABELS)
   const char* cmd_name = is_decr ? "TS.DECRBY" : "TS.INCRBY";
@@ -1371,6 +1380,19 @@ int TsQueryIndexCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // ============================================================================
 // TS.CREATERULE / TS.DELETERULE
 // ============================================================================
+// Older snapshots can contain one-sided references. Check both endpoints
+// before enforcing the restriction against chained compactions.
+void ClearStaleSource(RedisModuleCtx* ctx, TimeSeries* ts, const std::string& name) {
+  if (ts->SourceKey().empty()) return;
+  auto* str = RedisModule_CreateString(ctx, ts->SourceKey().data(), ts->SourceKey().size());
+  auto* key = RedisModule_OpenKey(ctx, str, REDISMODULE_READ);
+  const auto* src = key && RedisModule_ModuleTypeGetType(key) == TsModuleType
+                        ? static_cast<const TimeSeries*>(RedisModule_ModuleTypeGetValue(key)) : nullptr;
+  if (!src || !src->HasRuleTo(name)) ts->ClearSourceKey();
+  if (key) RedisModule_CloseKey(key);
+  RedisModule_FreeString(ctx, str);
+}
+
 int TsCreateRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 6 || argc > 7) return RedisModule_WrongArity(ctx);
   if (!EqCase(argv[3], "AGGREGATION")) {
@@ -1409,6 +1431,8 @@ int TsCreateRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return REDISMODULE_OK;
   }
 
+  ClearStaleSource(ctx, src_ts, src_name);
+  ClearStaleSource(ctx, dst_ts, dst_name);
   if (!src_ts->SourceKey().empty()) {
     RedisModule_CloseKey(dkey);
     RedisModule_CloseKey(skey);
@@ -1420,24 +1444,9 @@ int TsCreateRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR TSDB: destination key cannot be a compaction source");
   }
   if (!dst_ts->SourceKey().empty()) {
-    // Auto-clear stale source_key_ if the previous source key was deleted/expired.
-    RedisModuleString* old_src_str =
-        RedisModule_CreateString(ctx, dst_ts->SourceKey().data(), dst_ts->SourceKey().size());
-    RedisModuleKey* old_skey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, old_src_str, REDISMODULE_READ));
-    bool still_bound = false;
-    if (RedisModule_KeyType(old_skey) != REDISMODULE_KEYTYPE_EMPTY &&
-        RedisModule_ModuleTypeGetType(old_skey) == TsModuleType) {
-      const auto* old_src = static_cast<const TimeSeries*>(RedisModule_ModuleTypeGetValue(old_skey));
-      still_bound = old_src->HasRuleTo(dst_name);
-    }
-    RedisModule_CloseKey(old_skey);
-    RedisModule_FreeString(ctx, old_src_str);
-    if (still_bound) {
-      RedisModule_CloseKey(dkey);
-      RedisModule_CloseKey(skey);
-      return RedisModule_ReplyWithError(ctx, "ERR TSDB: the destination key already has a src rule");
-    }
-    dst_ts->ClearSourceKey();
+    RedisModule_CloseKey(dkey);
+    RedisModule_CloseKey(skey);
+    return RedisModule_ReplyWithError(ctx, "ERR TSDB: the destination key already has a src rule");
   }
   if (src_ts->HasRuleTo(dst_name)) {
     RedisModule_CloseKey(dkey);
@@ -1472,7 +1481,7 @@ int TsDeleteRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (RedisModule_KeyType(dkey) != REDISMODULE_KEYTYPE_EMPTY &&
       RedisModule_ModuleTypeGetType(dkey) == TsModuleType) {
     auto* dst_ts = static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(dkey));
-    dst_ts->ClearSourceKey();
+    if (dst_ts->SourceKey() == StrFromArg(argv[1])) dst_ts->ClearSourceKey();
   }
   RedisModule_CloseKey(dkey);
   RedisModule_CloseKey(skey);
