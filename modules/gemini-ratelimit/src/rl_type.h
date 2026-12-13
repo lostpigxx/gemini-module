@@ -36,8 +36,6 @@ struct RateLimitModuleMetrics {
   std::atomic<uint64_t> expired_leases{0};
   std::atomic<uint64_t> loadchunks_executed{0};
   std::atomic<uint64_t> rdb_loads{0};
-  std::atomic<uint64_t> rdb_saves{0};
-  std::atomic<uint64_t> aof_rewrites{0};
 };
 
 RateLimitModuleConfig& GetRateLimitConfig();

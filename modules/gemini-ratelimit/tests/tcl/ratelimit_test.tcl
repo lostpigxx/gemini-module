@@ -354,8 +354,12 @@ if {[catch {
     "CONFIG max-leases-per-key enforced"
   redis_command $fd CONFIG SET GeminiRateLimit.max-leases-per-key 4096
 
+  redis_command $fd DUMP rl:acme
   set info_mod [redis_command $fd INFO GeminiRateLimit]
-  foreach field {acquires: allowed: rejected: throttles: settles: releases: renews: expired_leases:} {
+  foreach field {rdb_saves: aof_rewrites:} {
+    assert_eq [string first $field $info_mod] -1 "INFO omits misleading per-key save counter $field"
+  }
+  foreach field {acquires: allowed: rejected: throttles: settles: releases: renews: expired_leases: rdb_loads: loadchunks_executed:} {
     assert_eq [expr {[string first $field $info_mod] >= 0}] 1 "INFO GeminiRateLimit exposes $field"
   }
 

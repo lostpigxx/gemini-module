@@ -40,7 +40,6 @@ bool HasIoError(RedisModuleIO* rdb) { return RedisModule_IsIOError && RedisModul
 }  // namespace
 
 void RdbSaveRateLimit(RedisModuleIO* rdb, void* value) {
-  GetRateLimitMetrics().rdb_saves.fetch_add(1, std::memory_order_relaxed);
   const auto* lim = static_cast<const QuotaLimiter*>(value);
   std::string encoded;
   EncodeLimiter(*lim, &encoded);
@@ -88,7 +87,6 @@ void* RdbLoadRateLimit(RedisModuleIO* rdb, int encver) {
 }
 
 void AofRewriteRateLimit(RedisModuleIO* aof, RedisModuleString* key, void* value) {
-  GetRateLimitMetrics().aof_rewrites.fetch_add(1, std::memory_order_relaxed);
   const auto* lim = static_cast<const QuotaLimiter*>(value);
   std::string encoded;
   EncodeLimiter(*lim, &encoded);
