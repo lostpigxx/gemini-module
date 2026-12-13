@@ -67,7 +67,7 @@ tracks its own shard's activity.
 | `FT.DICTADD dict term [term ...]` | `write deny-oom` | Add terms to a custom dictionary (also used for CJK FMM segmentation). |
 | `FT.DICTDEL dict term [term ...]` | `write` | Remove terms from a dictionary. |
 | `FT.DICTDUMP dict` | `readonly` | Dump all terms in a dictionary. |
-| `FT.SYNUPDATE index group_id [SKIPINITIALSCAN] term [term ...]` | `write` | Create or update a synonym group. |
+| `FT.SYNUPDATE index group_id [SKIPINITIALSCAN] term [term ...]` | `write` | Create or update a synonym group. SKIPINITIALSCAN is accepted and ignored because expansion happens at query time. |
 | `FT.SYNDUMP index` | `readonly` | Dump all synonym groups for an index. |
 
 ### Configuration & Diagnostics

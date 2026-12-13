@@ -3396,7 +3396,11 @@ puts "\n=== Phase 36: Plan v2 Gap Closure ==="
 test_assert "Synonyms expand automatically in FT.SEARCH" {
   r FT.CREATE p36syn SCHEMA body TEXT
   r FT.ADD p36syn d1 FIELDS body "automobile engine"
-  r FT.SYNUPDATE p36syn g1 car automobile vehicle
+  r FT.SYNUPDATE p36syn g1 SKIPINITIALSCAN car automobile vehicle
+  if {[lsearch -nocase -exact [r FT.SYNDUMP p36syn] SKIPINITIALSCAN] >= 0} {
+    error "SKIPINITIALSCAN was indexed as a term"
+  }
+  if {![catch {r FT.SYNUPDATE p36syn g1 skipinitialscan}]} {error "missing synonym term accepted"}
   set res [r FT.SEARCH p36syn "car"]
   if {[lindex $res 0] != 1} { error "Expected synonym match for car -> automobile, got $res" }
   # VERBATIM disables synonym expansion

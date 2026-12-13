@@ -302,7 +302,13 @@ bool ApplyLocalSynUpdate(const std::vector<std::string>& args, std::string& err_
     return false;
   }
   std::unique_lock<std::shared_mutex> idx_lk(it->second->Mutex());
-  std::vector<std::string> terms(args.begin() + 2, args.end());
+  // Synonyms expand at query time, so no initial scan is required.
+  const size_t first = MatchArg(args[2], "SKIPINITIALSCAN") ? 3 : 2;
+  if (first == args.size()) {
+    err_out = "ERR FT.SYNUPDATE requires at least one term";
+    return false;
+  }
+  std::vector<std::string> terms(args.begin() + first, args.end());
   it->second->synonyms.Update(args[1], terms);
   return true;
 }
@@ -397,10 +403,12 @@ int FtDictDumpCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   return REDISMODULE_OK;
 }
 
-// FT.SYNUPDATE <index> <group_id> <term> [term ...]
+// FT.SYNUPDATE <index> <group_id> [SKIPINITIALSCAN] <term> [term ...]
 int FtSynUpdateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                int argc) {
-  if (argc < 4) return RedisModule_WrongArity(ctx);
+  if (argc < 4 || (argc == 4 && MatchArg(ArgView(argv[3]), "SKIPINITIALSCAN"))) {
+    return RedisModule_WrongArity(ctx);
+  }
   RedisModule_AutoMemory(ctx);
 
   std::vector<std::string> args;
