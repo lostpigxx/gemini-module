@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <string>
 #include <string_view>
@@ -351,11 +352,15 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 5) return RedisModule_WrongArity(ctx);
 
   int pos = 2;
-  int64_t key_ttl_ms = 0;
+  int64_t expire_at_ms = 0;
   if (pos < argc && EqIgnoreCase(ArgView(argv[pos]), "TTL")) {
-    if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &key_ttl_ms) || key_ttl_ms <= 0) {
+    int64_t key_ttl_ms = 0;
+    const int64_t now_ms = RedisModule_Milliseconds();
+    if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &key_ttl_ms) || key_ttl_ms <= 0 ||
+        key_ttl_ms > std::numeric_limits<int64_t>::max() - now_ms) {
       return RedisModule_ReplyWithError(ctx, "ERR invalid TTL");
     }
+    expire_at_ms = now_ms + key_ttl_ms;
     pos += 2;
   }
 
@@ -411,11 +416,10 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModule_ModuleTypeSetValue(key, RateLimitModuleType, lim);
-  int64_t expire_at_ms = 0;
-  if (key_ttl_ms > 0) {
-    int64_t now_ms = RedisModule_Milliseconds();
-    expire_at_ms = now_ms + key_ttl_ms;
-    RedisModule_SetExpire(key, static_cast<mstime_t>(key_ttl_ms));
+  if (expire_at_ms > 0 && RedisModule_SetAbsExpire(key, expire_at_ms) != REDISMODULE_OK) {
+    RedisModule_DeleteKey(key);
+    RedisModule_CloseKey(key);
+    return RedisModule_ReplyWithError(ctx, "ERR invalid TTL");
   }
   RedisModule_CloseKey(key);
 
@@ -431,7 +435,7 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   RedisModule_Replicate(ctx, "RL.CREATE", "v", rep_args.data(), rep_args.size());
   for (auto* s : owned) RedisModule_FreeString(ctx, s);
-  if (key_ttl_ms > 0) {
+  if (expire_at_ms > 0) {
     RedisModule_Replicate(ctx, "PEXPIREAT", "sl", argv[1], static_cast<long long>(expire_at_ms));
   }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");

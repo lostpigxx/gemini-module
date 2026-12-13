@@ -156,6 +156,14 @@ set pid [start_server $server_bin $mod_path $port $tmpdir {}]
 if {[catch {
   set fd [redis_connect 127.0.0.1 $port]
 
+  assert_err {redis_command $fd RL.CREATE rl:bad TTL 9223372036854775807 RULE x GCRA LIMIT 1 PERIOD 1000} \
+    "*invalid TTL*" "absolute expiry overflow rejected"
+  assert_eq [redis_command $fd EXISTS rl:bad] 0 "invalid TTL leaves no key"
+  redis_command $fd RL.CREATE rl:long TTL 60000 RULE x GCRA LIMIT 1 PERIOD 1000
+  set ttl [redis_command $fd PTTL rl:long]
+  assert_eq [expr {$ttl > 0 && $ttl <= 60000}] 1 "valid TTL installed"
+  redis_command $fd DEL rl:long
+
   # 1. RL.CREATE with all 4 rule types
   set ok [redis_command $fd RL.CREATE rl:acme \
     RULE rpm GCRA LIMIT 60 PERIOD 60000 BURST 5 \

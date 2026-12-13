@@ -14,7 +14,7 @@ namespace {
 
 int64_t CeilDiv128(__int128 num, __int128 den) {
   if (num <= 0 || den <= 0) return 0;
-  __int128 q = (num + den - 1) / den;
+  __int128 q = num / den + (num % den != 0);
   if (q > std::numeric_limits<int64_t>::max()) {
     return std::numeric_limits<int64_t>::max();
   }
@@ -350,8 +350,12 @@ void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, 
         eval_out->allowed = false;
         eval_out->remaining = cur_scaled <= 0 ? 0 : static_cast<int64_t>(cur_scaled / kTokenScale);
         __int128 deficit = cost_scaled - cur_scaled;
-        eval_out->retry_after_ms =
-            CeilDiv128(deficit * cfg.period_ms, static_cast<__int128>(cfg.refill_rate) * kTokenScale);
+        // A scaled cost can exceed int64. Check the largest representable
+        // delay before multiplying by the period, even in 128-bit arithmetic.
+        const __int128 rate = static_cast<__int128>(cfg.refill_rate) * kTokenScale;
+        constexpr int64_t max_delay = std::numeric_limits<int64_t>::max();
+        eval_out->retry_after_ms = deficit > rate * max_delay / cfg.period_ms
+                                       ? max_delay : CeilDiv128(deficit * cfg.period_ms, rate);
         eval_out->reset_after_ms = CeilDiv128((cap_scaled - cur_scaled) * cfg.period_ms,
                                               static_cast<__int128>(cfg.refill_rate) * kTokenScale);
       }
@@ -372,7 +376,8 @@ void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, 
       __int128 limit_scaled = static_cast<__int128>(cfg.limit) * cfg.period_ms;
       __int128 cost_scaled = static_cast<__int128>(cost) * cfg.period_ms;
 
-      if (eff_scaled + cost_scaled <= limit_scaled) {
+      // Two window products fit in int128, but a third cost product might not.
+      if (eff_scaled <= limit_scaled - cost_scaled) {
         __int128 new_eff = eff_scaled + cost_scaled;
         eval_out->allowed = true;
         eval_out->remaining = static_cast<int64_t>((limit_scaled - new_eff) / cfg.period_ms);
@@ -388,7 +393,7 @@ void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, 
             eff_scaled >= limit_scaled ? 0 : static_cast<int64_t>((limit_scaled - eff_scaled) / cfg.period_ms);
         __int128 curr_plus_cost = static_cast<__int128>(curr_cnt) + cost;
         if (prev_cnt > 0 && curr_plus_cost <= cfg.limit) {
-          __int128 excess = eff_scaled + cost_scaled - limit_scaled;
+          __int128 excess = eff_scaled - (limit_scaled - cost_scaled);
           eval_out->retry_after_ms = std::min<int64_t>(cfg.period_ms - elapsed, CeilDiv128(excess, prev_cnt));
         } else if (curr_cnt > 0 && cost <= cfg.limit) {
           // After current window ends, curr_cnt becomes prev_cnt with decaying weight; compute exact time in next win.

@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "rl_engine.h"
 
 using namespace gemini_ratelimit;
@@ -47,6 +49,23 @@ RuleConfig MakeConcurrency(const std::string& name, int64_t limit, int64_t defau
 }
 
 }  // namespace
+
+TEST(RlEngineTest, ExtremePeriodsAndCostsSaturateWithoutWrapping) {
+  QuotaLimiter lim;
+  constexpr int64_t max = std::numeric_limits<int64_t>::max();
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tb", 1, 1, max)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeSlidingWindow("sw", max, max)), RlErr::kOk);
+  AcquireResult result;
+  LimiterLimits limits;
+  ASSERT_EQ(lim.Acquire({{"tb", max}}, "", 0, 0, false, limits, &result), RlErr::kOk);
+  EXPECT_FALSE(result.allowed);
+  EXPECT_EQ(result.retry_after_ms, max);
+  ASSERT_EQ(lim.Acquire({{"sw", max}}, "a", 100, 0, false, limits, &result), RlErr::kOk);
+  EXPECT_TRUE(result.allowed);
+  ASSERT_EQ(lim.Acquire({{"sw", max}}, "", 0, 0, false, limits, &result), RlErr::kOk);
+  EXPECT_FALSE(result.allowed);
+  EXPECT_EQ(result.retry_after_ms, max);
+}
 
 TEST(RlEngineTest, GcraBurstAndRecovery) {
   QuotaLimiter lim;
