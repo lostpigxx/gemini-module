@@ -10,6 +10,7 @@ extern "C" {
 namespace gemini_ratelimit {
 
 int RegisterRateLimitCommands(RedisModuleCtx* ctx);
+void DiscardRateLimitChunks(uint64_t client);
 void ClearRateLimitChunkStaging(int dbnum);
 void SwapRateLimitChunkStaging(int db1, int db2);
 

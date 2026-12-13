@@ -374,6 +374,37 @@ if {[catch {
     "SWAPDB moved staging into DB 3 (reaches DecodeLimiter)"
   redis_command $fd SELECT 0
 
+  set client [redis_connect 127.0.0.1 $port]
+  redis_command $client RL.LOADCHUNK rl:owned 0 2 head
+  assert_err {redis_command $fd RL.LOADCHUNK rl:owned 1 2 tail} "*out-of-order*" "staging is client-local"
+  assert_err {redis_command $client RL.LOADCHUNK rl:owned 1 2 tail} "*corrupt*" "other client cannot erase stage"
+  for {set i 0} {$i < 16} {incr i} {
+    redis_command $client RL.LOADCHUNK rl:staged$i 0 2 head
+  }
+  assert_err {redis_command $fd RL.LOADCHUNK rl:full 0 2 head} "*too many*" "staging key cap"
+  close $client
+  after 50
+  assert_err {redis_command $fd RL.LOADCHUNK rl:full 0 1 bad} "*corrupt*" "disconnect releases staging"
+  set flags [lindex [redis_command $fd COMMAND INFO RL.LOADCHUNK] 0 2]
+  assert_eq [expr {[lsearch -exact $flags admin] >= 0}] 1 "LOADCHUNK has the admin flag"
+  redis_command $fd ACL SETUSER rl_writer on nopass ~* +@write -@admin
+  set writer [redis_connect 127.0.0.1 $port]
+  redis_command $writer AUTH rl_writer unused
+  assert_err {redis_command $writer RL.LOADCHUNK rl:key 0 1 test} "*NOPERM*" "non-admin ACL rejects LOADCHUNK"
+  close $writer
+  redis_command $fd ACL DELUSER rl_writer
+  set saved [redis_command $fd DUMP rl:acme]
+  redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 2
+  assert_err {redis_command $fd RESTORE rl:too-many 0 $saved} "*ERR*" "client restore enforces rule limit"
+  assert_eq [redis_command $fd EXISTS rl:too-many] 0 "failed restore leaves no key"
+  redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 32
+  set saved [redis_command $fd DUMP rl:cap]
+  redis_command $fd CONFIG SET GeminiRateLimit.max-leases-per-key 1
+  assert_err {redis_command $fd RESTORE rl:too-many 0 $saved} "*ERR*" "client restore enforces lease limit"
+  redis_command $fd CONFIG SET GeminiRateLimit.max-leases-per-key 4096
+  assert_eq [redis_command $fd RESTORE rl:restored 0 $saved] "OK" "restore under limit"
+  redis_command $fd DEL rl:restored
+
   # 10c. Multi-chunk key (>64KB) for multi-chunk AOF rewrite + restart verification
   redis_command $fd RL.CREATE rl:big RULE conc CONCURRENCY LIMIT 2000 DEFAULT_TTL 600000
   for {set i 0} {$i < 1200} {incr i} {

@@ -186,7 +186,7 @@ void EncodeLimiter(const QuotaLimiter& limiter, std::string* out) {
   }
 }
 
-RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
+RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out, const LimiterLimits* limits) {
   if (!out || data.size() < 6) return RlErr::kCorruptData;
   if (std::memcmp(data.data(), kMagic, 4) != 0) return RlErr::kCorruptData;
 
@@ -203,6 +203,7 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
   constexpr size_t kMinRuleBytes = 4 + 1 + 1 + 6 * 8 + 1 + 7 * 8;
   if (num_rules > 10000 || num_rules > (rd.len - rd.pos) / kMinRuleBytes) return RlErr::kCorruptData;
 
+  if (limits && num_rules > limits->max_rules) return RlErr::kTooManyRules;
   std::vector<Rule> rules;
   rules.reserve(num_rules);
   for (uint32_t i = 0; i < num_rules; ++i) {
@@ -237,6 +238,7 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
   constexpr size_t kMinLeaseBytes = 4 + 1 + 3 * 8 + 4;
   if (num_leases > 1000000 || num_leases > (rd.len - rd.pos) / kMinLeaseBytes) return RlErr::kCorruptData;
 
+  if (limits && num_leases > limits->max_leases) return RlErr::kTooManyLeases;
   std::vector<LeaseRecord> leases;
   leases.reserve(num_leases);
   for (uint32_t i = 0; i < num_leases; ++i) {
@@ -247,7 +249,7 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
       return RlErr::kCorruptData;
     }
     constexpr size_t kMinEntryBytes = 4 + 1 + 8 + 1;
-    if (num_entries > 10000 || num_entries > (rd.len - rd.pos) / kMinEntryBytes) {
+    if (num_entries > num_rules || num_entries > (rd.len - rd.pos) / kMinEntryBytes) {
       return RlErr::kCorruptData;
     }
     rec.entries.reserve(num_entries);

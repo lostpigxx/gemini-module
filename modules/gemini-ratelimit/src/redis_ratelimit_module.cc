@@ -10,6 +10,12 @@ using namespace gemini_ratelimit;
 
 namespace {
 
+void OnClientChange(RedisModuleCtx*, RedisModuleEvent, uint64_t subevent, void* data) {
+  if (subevent == REDISMODULE_SUBEVENT_CLIENT_CHANGE_DISCONNECTED && data) {
+    DiscardRateLimitChunks(static_cast<RedisModuleClientInfo*>(data)->id);
+  }
+}
+
 void OnFlushDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t subevent, void* data) {
   if (subevent != REDISMODULE_SUBEVENT_FLUSHDB_START) return;
   auto* fi = static_cast<RedisModuleFlushInfo*>(data);
@@ -103,6 +109,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
   }
 
   if (RedisModule_SubscribeToServerEvent) {
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClientChange, OnClientChange);
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
   }

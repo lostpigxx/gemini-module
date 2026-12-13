@@ -224,6 +224,7 @@ RlErr QuotaLimiter::SetRule(const RuleConfig& cfg, uint32_t max_rules) {
                                      [&cfg](const LeaseRuleEntry& e) { return e.rule_name == cfg.name; }),
                       entries.end());
       }
+      RebuildLeaseIndexes();
     } else if (cfg.type == RuleType::kTokenBucket && existing.state.initialized) {
       __int128 cap_scaled = static_cast<__int128>(cfg.limit) * kTokenScale;
       __int128 min_scaled = -static_cast<__int128>(cfg.max_debt) * kTokenScale;
@@ -256,6 +257,7 @@ RlErr QuotaLimiter::DeleteRule(std::string_view name) {
                                  [name](const LeaseRuleEntry& e) { return e.rule_name == name; }),
                   entries.end());
   }
+  RebuildLeaseIndexes();
   return RlErr::kOk;
 }
 
@@ -265,7 +267,8 @@ RlErr QuotaLimiter::Reset(std::string_view rule_name, int64_t /*now_ms*/) {
       r.state = RuleState{};
     }
     leases_.clear();
-    while (!expiry_heap_.empty()) expiry_heap_.pop();
+    RebuildLeaseIndexes();
+    while (!expiry_heap_.empty()) expiry_heap_.Pop();
     return RlErr::kOk;
   }
 
@@ -278,6 +281,7 @@ RlErr QuotaLimiter::Reset(std::string_view rule_name, int64_t /*now_ms*/) {
                                  [rule_name](const LeaseRuleEntry& e) { return e.rule_name == rule_name; }),
                   entries.end());
   }
+  RebuildLeaseIndexes();
   return RlErr::kOk;
 }
 
@@ -285,7 +289,7 @@ uint64_t QuotaLimiter::EvictExpiredLeases(int64_t now_ms) {
   uint64_t evicted = 0;
   while (!expiry_heap_.empty() && expiry_heap_.top().expire_ms <= now_ms) {
     ExpiryEntry top = expiry_heap_.top();
-    expiry_heap_.pop();
+    expiry_heap_.Pop();
 
     auto it = leases_.find(top.lease_id);
     if (it == leases_.end()) continue;
@@ -299,38 +303,78 @@ uint64_t QuotaLimiter::EvictExpiredLeases(int64_t now_ms) {
         r.state.active_slots = std::max<int64_t>(0, r.state.active_slots - entry.reserved_cost);
       }
     }
+    IndexLease(it->second, -1);
     leases_.erase(it);
     ++evicted;
   }
   return evicted;
 }
 
-int64_t QuotaLimiter::EarliestConcurrencyExpiry(std::string_view rule_name, int64_t now_ms) const {
-  int64_t earliest = std::numeric_limits<int64_t>::max();
-  for (const auto& [id, rec] : leases_) {
-    if (rec.expire_ms <= now_ms) continue;
-    for (const auto& e : rec.entries) {
-      if (e.is_concurrency && e.reserved_cost > 0 && e.rule_name == rule_name) {
-        earliest = std::min(earliest, rec.expire_ms);
-        break;
-      }
-    }
-  }
-  return earliest == std::numeric_limits<int64_t>::max() ? now_ms : earliest;
+void QuotaLimiter::ExpiryHeap::Push(ExpiryEntry entry) {
+  id_bytes += HeapBytes(entry.lease_id);
+  push(std::move(entry));
 }
 
-int64_t QuotaLimiter::LatestConcurrencyExpiry(std::string_view rule_name, int64_t now_ms) const {
-  int64_t latest = now_ms;
-  for (const auto& [id, rec] : leases_) {
-    if (rec.expire_ms <= now_ms) continue;
-    for (const auto& e : rec.entries) {
-      if (e.is_concurrency && e.reserved_cost > 0 && e.rule_name == rule_name) {
-        latest = std::max(latest, rec.expire_ms);
-        break;
-      }
-    }
+void QuotaLimiter::ExpiryHeap::Pop() {
+  id_bytes -= HeapBytes(top().lease_id);
+  pop();
+}
+
+// Group equal deadlines together. Read-only commands can skip all live
+// leases without evicting anything or changing the replication digest.
+void QuotaLimiter::IndexLease(const LeaseRecord& rec, int direction) {
+  auto update = [&](Expiries& index, int64_t amount) {
+    auto it = index.try_emplace(rec.expire_ms, 0).first;
+    it->second += static_cast<__int128>(direction) * amount;
+    if (it->second == 0) index.erase(it);
+  };
+  update(lease_expiries_, 1);
+  size_t bytes = sizeof(LeaseMap::value_type) + sizeof(void*) + 2 * HeapBytes(rec.lease_id);
+  bytes += rec.entries.size() * sizeof(LeaseRuleEntry);
+  for (const auto& entry : rec.entries) {
+    bytes += HeapBytes(entry.rule_name);
+    if (!entry.is_concurrency || !entry.reserved_cost) continue;
+    auto it = slot_expiries_.try_emplace(entry.rule_name).first;
+    update(it->second, entry.reserved_cost);
+    if (it->second.empty()) slot_expiries_.erase(it);
   }
-  return latest;
+  if (direction > 0) lease_bytes_ += bytes;
+  else lease_bytes_ -= bytes;
+}
+
+void QuotaLimiter::RebuildLeaseIndexes() {
+  lease_bytes_ = 0;
+  slot_expiries_.clear();
+  lease_expiries_.clear();
+  for (const auto& [id, rec] : leases_) IndexLease(rec, 1);
+}
+
+size_t QuotaLimiter::ActiveLeaseCountAt(int64_t now_ms) const {
+  if (lease_expiries_.empty() || lease_expiries_.rbegin()->first <= now_ms) return 0;
+  size_t active = leases_.size();
+  for (const auto& [expiry, count] : lease_expiries_) {
+    if (expiry > now_ms) break;
+    active -= static_cast<size_t>(count);
+  }
+  return active;
+}
+
+void QuotaLimiter::ReadConcurrency(Rule& rule, int64_t now_ms, int64_t& earliest, int64_t& latest) const {
+  earliest = latest = now_ms;
+  if (rule.config.type != RuleType::kConcurrency) return;
+  auto index = slot_expiries_.find(rule.config.name);
+  if (index == slot_expiries_.end()) return;
+  const auto& slots = index->second;
+  const auto first = slots.upper_bound(now_ms);
+  if (first == slots.end()) {
+    rule.state.active_slots = 0;
+    return;
+  }
+  earliest = first->first;
+  latest = slots.rbegin()->first;
+  for (auto it = slots.begin(); it != first; ++it) {
+    rule.state.active_slots = std::max<int64_t>(0, ClampI64(rule.state.active_slots - it->second));
+  }
 }
 
 void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, int64_t earliest_conc_exp,
@@ -491,27 +535,12 @@ RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view
     return RlErr::kInvalidArg;
   }
 
-  std::unordered_map<std::string_view, int64_t> expired_conc_slots;
-  size_t active_lease_count = leases_.size();
-  bool lease_already_active = false;
-  for (const auto& [id, rec] : leases_) {
-    if (rec.expire_ms <= now_ms) {
-      --active_lease_count;
-      for (const auto& e : rec.entries) {
-        if (e.is_concurrency) {
-          expired_conc_slots[e.rule_name] += e.reserved_cost;
-        }
-      }
-    } else if (!lease_id.empty() && id == lease_id) {
-      lease_already_active = true;
+  if (!dry_run && !lease_id.empty()) {
+    auto it = leases_.find(lease_id);
+    if (it != leases_.end() && it->second.expire_ms > now_ms) return RlErr::kDuplicateLease;
+    if (leases_.size() >= limits.max_leases && ActiveLeaseCountAt(now_ms) >= limits.max_leases) {
+      return RlErr::kTooManyLeases;
     }
-  }
-
-  if (!dry_run && lease_already_active) {
-    return RlErr::kDuplicateLease;
-  }
-  if (!dry_run && !lease_id.empty() && active_lease_count >= limits.max_leases) {
-    return RlErr::kTooManyLeases;
   }
 
   std::vector<RuleState> next_states(costs.size());
@@ -522,19 +551,8 @@ RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view
 
   for (size_t i = 0; i < costs.size(); ++i) {
     Rule temp_rule = rules_[static_cast<size_t>(indices[i])];
-    if (temp_rule.config.type == RuleType::kConcurrency) {
-      auto it = expired_conc_slots.find(temp_rule.config.name);
-      if (it != expired_conc_slots.end()) {
-        temp_rule.state.active_slots = std::max<int64_t>(0, temp_rule.state.active_slots - it->second);
-      }
-    }
-    int64_t earliest_exp = (temp_rule.config.type == RuleType::kConcurrency)
-                               ? EarliestConcurrencyExpiry(temp_rule.config.name, now_ms)
-                               : now_ms;
-    int64_t latest_exp = (temp_rule.config.type == RuleType::kConcurrency)
-                             ? LatestConcurrencyExpiry(temp_rule.config.name, now_ms)
-                             : now_ms;
-
+    int64_t earliest_exp, latest_exp;
+    ReadConcurrency(temp_rule, now_ms, earliest_exp, latest_exp);
     EvaluateRule(temp_rule, costs[i].cost, now_ms, earliest_exp, latest_exp, &out->rules[i], &next_states[i]);
     if (!out->rules[i].allowed) {
       if (out->allowed) {
@@ -571,7 +589,8 @@ RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view
       const Rule& r = rules_[static_cast<size_t>(indices[i])];
       rec.entries.push_back(LeaseRuleEntry{r.config.name, costs[i].cost, r.config.type == RuleType::kConcurrency});
     }
-    expiry_heap_.push(ExpiryEntry{rec.expire_ms, rec.seq, rec.lease_id});
+    expiry_heap_.Push(ExpiryEntry{rec.expire_ms, rec.seq, rec.lease_id});
+    IndexLease(rec, 1);
     leases_.emplace(rec.lease_id, std::move(rec));
     out->lease_id = std::string(lease_id);
 
@@ -629,6 +648,7 @@ RlErr QuotaLimiter::Throttle(int64_t limit, int64_t period_ms, int64_t burst, in
                                        [](const LeaseRuleEntry& e) { return e.rule_name == "default"; }),
                         entries.end());
         }
+        RebuildLeaseIndexes();
       }
       rules_[static_cast<size_t>(idx)].config = cfg;
       rules_[static_cast<size_t>(idx)].state = next_state;
@@ -761,10 +781,11 @@ RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std
     return RlErr::kOk;
   }
 
+  IndexLease(it->second, -1);
   LeaseRecord rec = std::move(it->second);
   leases_.erase(it);
   if (leases_.empty()) {
-    while (!expiry_heap_.empty()) expiry_heap_.pop();
+    while (!expiry_heap_.empty()) expiry_heap_.Pop();
   } else if (expiry_heap_.size() > std::max<size_t>(64, leases_.size() * 4)) {
     RebuildExpiryHeap();
   }
@@ -835,10 +856,11 @@ RlErr QuotaLimiter::Release(std::string_view lease_id, bool refund_all, int64_t 
     return RlErr::kOk;
   }
 
+  IndexLease(it->second, -1);
   LeaseRecord rec = std::move(it->second);
   leases_.erase(it);
   if (leases_.empty()) {
-    while (!expiry_heap_.empty()) expiry_heap_.pop();
+    while (!expiry_heap_.empty()) expiry_heap_.Pop();
   } else if (expiry_heap_.size() > std::max<size_t>(64, leases_.size() * 4)) {
     RebuildExpiryHeap();
   }
@@ -878,9 +900,11 @@ RlErr QuotaLimiter::Renew(std::string_view lease_id, int64_t new_ttl_ms, int64_t
   auto it = leases_.find(lease_id);
   if (it == leases_.end()) return RlErr::kLeaseExpired;
 
+  IndexLease(it->second, -1);
   it->second.expire_ms = SaturatingAddI64(now_ms, new_ttl_ms);
+  IndexLease(it->second, 1);
   it->second.seq = next_lease_seq_++;
-  expiry_heap_.push(ExpiryEntry{it->second.expire_ms, it->second.seq, it->second.lease_id});
+  expiry_heap_.Push(ExpiryEntry{it->second.expire_ms, it->second.seq, it->second.lease_id});
   if (expiry_heap_.size() > std::max<size_t>(64, leases_.size() * 4)) {
     RebuildExpiryHeap();
   }
@@ -889,31 +913,12 @@ RlErr QuotaLimiter::Renew(std::string_view lease_id, int64_t new_ttl_ms, int64_t
 }
 
 std::vector<RuleInfo> QuotaLimiter::Inspect(int64_t now_ms) const {
-  std::unordered_map<std::string_view, int64_t> expired_conc;
-  for (const auto& [id, rec] : leases_) {
-    if (rec.expire_ms <= now_ms) {
-      for (const auto& e : rec.entries) {
-        if (e.is_concurrency) expired_conc[e.rule_name] += e.reserved_cost;
-      }
-    }
-  }
-
   std::vector<RuleInfo> out;
   out.reserve(rules_.size());
   for (const auto& r : rules_) {
     Rule temp = r;
-    if (temp.config.type == RuleType::kConcurrency) {
-      auto it = expired_conc.find(temp.config.name);
-      if (it != expired_conc.end()) {
-        temp.state.active_slots = std::max<int64_t>(0, temp.state.active_slots - it->second);
-      }
-    }
-    int64_t earliest_exp = (temp.config.type == RuleType::kConcurrency)
-                               ? EarliestConcurrencyExpiry(temp.config.name, now_ms)
-                               : now_ms;
-    int64_t latest_exp =
-        (temp.config.type == RuleType::kConcurrency) ? LatestConcurrencyExpiry(temp.config.name, now_ms) : now_ms;
-
+    int64_t earliest_exp, latest_exp;
+    ReadConcurrency(temp, now_ms, earliest_exp, latest_exp);
     RuleEvalResult ev;
     RuleState dummy;
     EvaluateRule(temp, 0, now_ms, earliest_exp, latest_exp, &ev, &dummy);
@@ -936,14 +941,15 @@ std::vector<RuleInfo> QuotaLimiter::Inspect(int64_t now_ms) const {
 void QuotaLimiter::Clear() {
   rules_.clear();
   leases_.clear();
-  while (!expiry_heap_.empty()) expiry_heap_.pop();
+  RebuildLeaseIndexes();
+  while (!expiry_heap_.empty()) expiry_heap_.Pop();
   next_lease_seq_ = 1;
 }
 
 void QuotaLimiter::RebuildExpiryHeap() {
-  while (!expiry_heap_.empty()) expiry_heap_.pop();
+  while (!expiry_heap_.empty()) expiry_heap_.Pop();
   for (const auto& [id, rec] : leases_) {
-    expiry_heap_.push(ExpiryEntry{rec.expire_ms, rec.seq, rec.lease_id});
+    expiry_heap_.Push(ExpiryEntry{rec.expire_ms, rec.seq, rec.lease_id});
   }
 }
 
@@ -974,6 +980,7 @@ RlErr QuotaLimiter::RestoreState(std::vector<Rule> rules, std::vector<LeaseRecor
     RmString id = rec.lease_id;
     leases_.emplace(std::move(id), std::move(rec));
   }
+  RebuildLeaseIndexes();
   next_lease_seq_ = std::max<uint64_t>(1, next_seq);
   RebuildExpiryHeap();
   return RlErr::kOk;
@@ -986,15 +993,12 @@ size_t QuotaLimiter::MemoryUsage() const {
     bytes += HeapBytes(r.config.name);
   }
   bytes += leases_.bucket_count() * sizeof(void*);
-  for (const auto& [id, rec] : leases_) {
-    bytes += sizeof(LeaseMap::value_type) + sizeof(void*) + HeapBytes(id) + HeapBytes(rec.lease_id);
-    bytes += rec.entries.capacity() * sizeof(LeaseRuleEntry);
-    for (const auto& e : rec.entries) {
-      bytes += HeapBytes(e.rule_name);
-    }
+  bytes += lease_bytes_ + expiry_heap_.Bytes();
+  constexpr size_t node = sizeof(Expiries::value_type) + 4 * sizeof(void*);
+  bytes += lease_expiries_.size() * node;
+  for (const auto& [name, deadlines] : slot_expiries_) {
+    bytes += sizeof(SlotExpiries::value_type) + 4 * sizeof(void*) + HeapBytes(name) + deadlines.size() * node;
   }
-  bytes += expiry_heap_.Entries().capacity() * sizeof(ExpiryEntry);
-  for (const auto& entry : expiry_heap_.Entries()) bytes += HeapBytes(entry.lease_id);
   return bytes;
 }
 

@@ -62,7 +62,19 @@ void* RdbLoadRateLimit(RedisModuleIO* rdb, int encver) {
     return nullptr;
   }
   auto* lim = new (raw) QuotaLimiter();
-  RlErr err = DecodeLimiter(std::string_view(buf, len), lim);
+  const LimiterLimits* client_limits = nullptr;
+#ifndef REDIS_RATELIMIT_TESTING
+  // RDB callbacks have no calling client. Replica RESTOREs arrive here
+  // without REPLICATED, so use the server role when replaying a primary.
+  const auto flags = RedisModule_GetContextFlags(nullptr);
+  LimiterLimits limits;
+  if (!(flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_ASYNC_LOADING |
+                 REDISMODULE_CTX_FLAGS_SLAVE))) {
+    limits = SnapshotLimiterLimits(nullptr);
+    client_limits = &limits;
+  }
+#endif
+  RlErr err = DecodeLimiter(std::string_view(buf, len), lim, client_limits);
   RedisModule_Free(buf);
 
   if (err != RlErr::kOk) {

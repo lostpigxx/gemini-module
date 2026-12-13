@@ -69,6 +69,12 @@ TEST(RlCodecTest, RoundTripAndCanonicalDigest) {
 
   QuotaLimiter decoded;
   ASSERT_EQ(DecodeLimiter(encoded, &decoded), RlErr::kOk);
+  auto restricted = limits;
+  restricted.max_rules = 3;
+  EXPECT_EQ(DecodeLimiter(encoded, &decoded, &restricted), RlErr::kTooManyRules);
+  restricted.max_rules = 4;
+  restricted.max_leases = 0;
+  EXPECT_EQ(DecodeLimiter(encoded, &decoded, &restricted), RlErr::kTooManyLeases);
   EXPECT_EQ(decoded.RuleCount(), 4u);
   EXPECT_EQ(decoded.ActiveLeaseCount(), 1u);
 

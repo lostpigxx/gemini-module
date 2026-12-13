@@ -610,6 +610,32 @@ TEST(RlEngineTest, CompositeBlockingRuleTieBreakDryRunAndConcurrencyEdges) {
   EXPECT_EQ(lim.ActiveLeaseCount(), 2u);  // still unmutated
 }
 
+TEST(RlEngineTest, DeadlineIndexesFollowRenewReleaseAndPartialExpiration) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("c", 7, 1000)), RlErr::kOk);
+  LimiterLimits limits;
+  AcquireResult acq;
+  ASSERT_EQ(lim.Acquire({{"c", 2}}, "a", 100, 0, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Acquire({{"c", 3}}, "b", 100, 0, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Acquire({{"c", 2}}, "c", 300, 0, false, limits, &acq), RlErr::kOk);
+  int64_t until;
+  ASSERT_EQ(lim.Renew("a", 200, 0, &until), RlErr::kOk);
+  EXPECT_EQ(lim.ActiveLeaseCountAt(100), 2u);
+  EXPECT_EQ(lim.Inspect(100)[0].active_slots, 4);
+  ASSERT_EQ(lim.Acquire({{"c", 4}}, "", 0, 100, true, limits, &acq), RlErr::kOk);
+  EXPECT_FALSE(acq.allowed);
+  EXPECT_EQ(acq.retry_after_ms, 100);
+  EXPECT_EQ(acq.reset_after_ms, 200);
+  EXPECT_EQ(lim.ActiveLeaseCountAt(0), 3u);
+  SettleResult res;
+  ASSERT_EQ(lim.Release("c", false, 100, &res), RlErr::kOk);
+  EXPECT_EQ(lim.ActiveLeaseCountAt(100), 1u);
+  EXPECT_EQ(lim.Inspect(100)[0].active_slots, 2);
+  EXPECT_EQ(lim.Inspect(200)[0].active_slots, 0);
+  ASSERT_EQ(lim.Reset("c", 100), RlErr::kOk);
+  EXPECT_EQ(lim.Inspect(100)[0].active_slots, 0);
+}
+
 TEST(RlEngineTest, ThrottleOverwriteNonGcraAndExpiryHeapRebuild) {
   QuotaLimiter lim;
   ASSERT_EQ(lim.SetRule(MakeConcurrency("default", 2, 10000)), RlErr::kOk);

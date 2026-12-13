@@ -20,28 +20,33 @@ namespace {
 
 struct ChunkStageKey {
   int db = 0;
-  std::string key;
-  bool operator==(const ChunkStageKey& o) const { return db == o.db && key == o.key; }
+  uint64_t client = 0;
+  RmString key;
+  bool operator==(const ChunkStageKey& o) const { return client == o.client && db == o.db && key == o.key; }
 };
 
 struct ChunkStageKeyHash {
   size_t operator()(const ChunkStageKey& k) const {
-    return std::hash<int>{}(k.db) ^ (std::hash<std::string>{}(k.key) << 1);
+    return std::hash<int>{}(k.db) ^ (std::hash<std::string_view>{}(k.key) << 1) ^ k.client;
   }
 };
 
 struct ChunkStage {
   int64_t total = 0;
   int64_t next_idx = 0;
-  std::string buffer;
+  RmString buffer;
 };
 
-inline constexpr size_t kMaxStagedKeys = 1024;
+inline constexpr size_t kMaxStagedKeys = 16;
 inline constexpr int64_t kMaxLoadChunkTotal = 4096;
 inline constexpr size_t kMaxStagedPayloadBytes = 64 * 1024 * 1024;
 
-std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash>& GetChunkStaging() {
-  static std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> staging;
+using StagingMap = std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash,
+                                      std::equal_to<ChunkStageKey>,
+                                      RmAllocator<std::pair<const ChunkStageKey, ChunkStage>>>;
+
+StagingMap& GetChunkStaging() {
+  static StagingMap staging;
   return staging;
 }
 
@@ -1085,10 +1090,7 @@ int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   auto infos = lim->Inspect(now_ms);
-  size_t active_leases = 0;
-  for (const auto& [id, rec] : lim->Leases()) {
-    if (rec.expire_ms > now_ms) ++active_leases;
-  }
+  const size_t active_leases = lim->ActiveLeaseCountAt(now_ms);
   size_t mem_bytes = lim->MemoryUsage();
   RedisModule_CloseKey(key);
 
@@ -1134,10 +1136,25 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   int db = RedisModule_GetSelectedDb(ctx);
 
   auto& staging = GetChunkStaging();
-  ChunkStageKey sk{db, std::string(key_sv)};
+  const auto flags = RedisModule_GetContextFlags(ctx);
+  const bool replay = flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED);
+  const uint64_t client = replay ? 0 : RedisModule_GetClientId(ctx);
+  if (!replay && !client) return RedisModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK requires a client");
+  ChunkStageKey sk{db, client, RmString(key_sv)};
+  if (!replay) {
+    // Reserve a separate replay path so client buffers never block AOF or PSYNC.
+    size_t staged = chunk.size();
+    for (const auto& [key, value] : staging) {
+      if (key.client && !(idx == 0 && sk == key)) staged += value.buffer.size();
+    }
+    if (staged > kMaxStagedPayloadBytes) {
+      staging.erase(sk);
+      return RedisModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK staging budget exceeded");
+    }
+  }
 
   if (idx == 0) {
-    if (staging.find(sk) == staging.end() && staging.size() >= kMaxStagedKeys) {
+    if (!replay && staging.find(sk) == staging.end() && staging.size() >= kMaxStagedKeys) {
       return RedisModule_ReplyWithError(ctx, "ERR too many concurrent RL.LOADCHUNK staging keys");
     }
     ChunkStage st;
@@ -1166,13 +1183,14 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   auto it = staging.find(sk);
-  std::string full_payload = std::move(it->second.buffer);
+  RmString full_payload = std::move(it->second.buffer);
   staging.erase(it);
 
   void* raw = RMAlloc(sizeof(QuotaLimiter));
   if (!raw) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
   auto* lim = new (raw) QuotaLimiter();
-  RlErr err = DecodeLimiter(full_payload, lim);
+  const auto limits = SnapshotLimiterLimits(ctx);
+  RlErr err = DecodeLimiter(full_payload, lim, replay ? nullptr : &limits);
   if (err != RlErr::kOk) {
     lim->~QuotaLimiter();
     RMFree(lim);
@@ -1227,6 +1245,14 @@ int RegisterSingleKeyCmd(RedisModuleCtx* ctx, const char* name, RedisModuleCmdFu
 
 }  // namespace
 
+void DiscardRateLimitChunks(uint64_t client) {
+  auto& staging = GetChunkStaging();
+  for (auto it = staging.begin(); it != staging.end();) {
+    if (it->first.client == client) it = staging.erase(it);
+    else ++it;
+  }
+}
+
 void ClearRateLimitChunkStaging(int dbnum) {
   auto& staging = GetChunkStaging();
   if (dbnum < 0) {
@@ -1244,7 +1270,7 @@ void ClearRateLimitChunkStaging(int dbnum) {
 
 void SwapRateLimitChunkStaging(int db1, int db2) {
   auto& staging = GetChunkStaging();
-  std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> updated;
+  StagingMap updated;
   for (auto& [k, v] : staging) {
     ChunkStageKey nk = k;
     if (nk.db == db1) {
@@ -1291,8 +1317,12 @@ int RegisterRateLimitCommands(RedisModuleCtx* ctx) {
   if (RegisterSingleKeyCmd(ctx, "RL.INFO", CmdInfo, "readonly", -2, false, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.LOADCHUNK", CmdLoadChunk, "write deny-oom", 5, true, true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.LOADCHUNK", CmdLoadChunk, "write deny-oom admin", 5, true, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
+  }
+  if (RedisModule_SetCommandACLCategories && RedisModule_GetCommand) {
+    auto* cmd = RedisModule_GetCommand(ctx, "RL.LOADCHUNK");
+    if (!cmd || RedisModule_SetCommandACLCategories(cmd, "admin") != REDISMODULE_OK) return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;
 }
