@@ -62,6 +62,24 @@ target_include_directories(redis_module_api INTERFACE
   ${CMAKE_BINARY_DIR}/generated/include
 )
 
+enable_testing()
+include(GoogleTest)
+
+# Keep module-specific targets available while providing one build-only
+# dependency for CTest on all platforms. A missing GTest package leaves
+# gemini_tests undefined, so a CI build cannot pass with an empty suite.
+function(gemini_register_test target)
+  if(NOT TARGET gemini_tests)
+    add_custom_target(gemini_tests)
+  endif()
+  add_dependencies(gemini_tests ${target})
+  set(discovery_options)
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.18)
+    set(discovery_options DISCOVERY_MODE PRE_TEST)
+  endif()
+  gtest_discover_tests(${target} TEST_PREFIX "${target}." DISCOVERY_TIMEOUT 30 ${discovery_options})
+endfunction()
+
 add_subdirectory(modules/gemini-bloom)
 add_subdirectory(modules/gemini-json)
 add_subdirectory(modules/gemini-search)

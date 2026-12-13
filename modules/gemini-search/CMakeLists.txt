@@ -155,6 +155,7 @@ if(GTest_FOUND)
   )
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
     target_link_libraries(${t} PRIVATE search_test_lib GTest::gtest_main)
+    gemini_register_test(${t})
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
   endforeach()
 

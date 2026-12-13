@@ -57,6 +57,7 @@ if(GTest_FOUND)
   foreach(t bitmap_container_test roaring_bitmap_test bitmap_ops_test bitmap_rdb_test bitmap_fuzz_test)
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
     target_link_libraries(${t} PRIVATE bitmap_test_lib GTest::gtest_main)
+    gemini_register_test(${t})
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   endforeach()
 

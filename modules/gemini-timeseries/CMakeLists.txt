@@ -57,12 +57,14 @@ if(GTest_FOUND)
   foreach(t ts_gorilla_test ts_series_test ts_aggregation_test ts_label_index_test ts_fuzz_test)
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
     target_link_libraries(${t} PRIVATE ts_core_test_lib GTest::gtest_main)
+    gemini_register_test(${t})
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   endforeach()
 
   # Scope ts_type.cc and redis_module_api strictly to ts_rdb_test (cross-platform GNU ld hygiene)
   add_executable(ts_rdb_test EXCLUDE_FROM_ALL tests/ts_rdb_test.cc src/ts_type.cc)
   target_link_libraries(ts_rdb_test PRIVATE ts_core_test_lib redis_module_api GTest::gtest_main)
+  gemini_register_test(ts_rdb_test)
   target_compile_options(ts_rdb_test PRIVATE -Wall -Wextra -Wpedantic)
 
   add_custom_target(timeseries_test

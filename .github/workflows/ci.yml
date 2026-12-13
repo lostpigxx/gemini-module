@@ -48,6 +48,35 @@ jobs:
           bash ci/run_tests.sh
           ccache --show-stats
 
+  # ── Linux arm64: Release GTest ──────
+  linux-arm64-gtest:
+    name: Linux (Ubuntu 22.04 arm64, Release GTest)
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build ccache g++ libgtest-dev libssl-dev openssl
+          cd /usr/src/gtest && sudo cmake . && sudo make -j$(nproc)
+          sudo cp lib/*.a /usr/lib/ 2>/dev/null || sudo cp *.a /usr/lib/ 2>/dev/null || true
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-ubuntu22-arm64-gtest-${{ github.sha }}
+          restore-keys: |
+            ccache-ubuntu22-arm64-gtest-
+
+      - name: Build all seven modules and run CTest
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build --target all gemini_tests -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+
   # ── Linux Ubuntu 22.04: Bitmap AVX2 SIMD GTest ──────────────────────
   linux-bitmap-avx2:
     name: Linux (Ubuntu 22.04, Bitmap AVX2 SIMD GTest)
@@ -291,7 +320,8 @@ jobs:
         run: |
           ccache --zero-stats
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph bloom_test json_test search_test bitmap_test timeseries_test graph_test -j$(sysctl -n hw.ncpu)
+          cmake --build build --target all gemini_tests -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build --output-on-failure
           ccache --show-stats
 
   # ── macOS arm64: ASan/UBSan GTest ───────────────────────────────────
@@ -321,5 +351,6 @@ jobs:
         run: |
           ccache --zero-stats
           cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build_asan --target bloom_test json_test search_test bitmap_test timeseries_test graph_test -j$(sysctl -n hw.ncpu)
+          cmake --build build_asan --target gemini_tests -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build_asan --output-on-failure
           ccache --show-stats
