@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <limits>
 #include <new>
 #include <unordered_set>
@@ -162,9 +163,11 @@ void AdvanceSlidingWindow(const RuleConfig& cfg, const RuleState& st, int64_t no
   }
 }
 
-size_t HeapBytes(const std::string& s) {
-  // std::string stores small strings inline (SSO); only count extra heap capacity beyond sizeof(std::string).
-  return s.capacity() >= sizeof(std::string) ? s.capacity() : 0;
+size_t HeapBytes(const RmString& s) {
+  // Short strings point inside their containing object on both libc++ and libstdc++.
+  const auto ptr = reinterpret_cast<uintptr_t>(s.data());
+  const auto obj = reinterpret_cast<uintptr_t>(&s);
+  return ptr >= obj && ptr - obj < sizeof(s) ? 0 : s.capacity() + 1;
 }
 
 }  // namespace
@@ -559,7 +562,7 @@ RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view
     int64_t ttl =
         lease_ttl_ms > 0 ? lease_ttl_ms : (conc_default_ttl > 0 ? conc_default_ttl : limits.default_lease_ttl_ms);
     LeaseRecord rec;
-    rec.lease_id = std::string(lease_id);
+    rec.lease_id = lease_id;
     rec.acquired_ms = now_ms;
     rec.expire_ms = SaturatingAddI64(now_ms, ttl);
     rec.seq = next_lease_seq_++;
@@ -731,7 +734,7 @@ RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std
   bool existed_before = false;
   bool expired_now = false;
   {
-    auto it = leases_.find(std::string(lease_id));
+    auto it = leases_.find(lease_id);
     if (it != leases_.end()) {
       existed_before = true;
       expired_now = (it->second.expire_ms <= now_ms);
@@ -751,7 +754,7 @@ RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std
     return RlErr::kOk;
   }
 
-  auto it = leases_.find(std::string(lease_id));
+  auto it = leases_.find(lease_id);
   if (it == leases_.end()) {
     out->settled = false;
     out->status = "expired";
@@ -782,7 +785,7 @@ RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std
 
     int64_t reserved = 0;
     for (const auto& e : rec.entries) {
-      if (e.rule_name == item.rule_name) {
+      if (e.rule_name == std::string_view(item.rule_name)) {
         reserved = e.reserved_cost;
         break;
       }
@@ -805,7 +808,7 @@ RlErr QuotaLimiter::Release(std::string_view lease_id, bool refund_all, int64_t 
   bool existed_before = false;
   bool expired_now = false;
   {
-    auto it = leases_.find(std::string(lease_id));
+    auto it = leases_.find(lease_id);
     if (it != leases_.end()) {
       existed_before = true;
       expired_now = (it->second.expire_ms <= now_ms);
@@ -825,7 +828,7 @@ RlErr QuotaLimiter::Release(std::string_view lease_id, bool refund_all, int64_t 
     return RlErr::kOk;
   }
 
-  auto it = leases_.find(std::string(lease_id));
+  auto it = leases_.find(lease_id);
   if (it == leases_.end()) {
     out->settled = false;
     out->status = "expired";
@@ -865,14 +868,14 @@ RlErr QuotaLimiter::Renew(std::string_view lease_id, int64_t new_ttl_ms, int64_t
   if (evicted_out) *evicted_out = 0;
 
   // Validate lease existence & expiry BEFORE mutating state so failing RL.RENEW is side-effect-free for replication.
-  auto check_it = leases_.find(std::string(lease_id));
+  auto check_it = leases_.find(lease_id);
   if (check_it == leases_.end()) return RlErr::kLeaseNotFound;
   if (check_it->second.expire_ms <= now_ms) return RlErr::kLeaseExpired;
 
   uint64_t evicted = EvictExpiredLeases(now_ms);
   if (evicted_out) *evicted_out = evicted;
 
-  auto it = leases_.find(std::string(lease_id));
+  auto it = leases_.find(lease_id);
   if (it == leases_.end()) return RlErr::kLeaseExpired;
 
   it->second.expire_ms = SaturatingAddI64(now_ms, new_ttl_ms);
@@ -966,9 +969,9 @@ RlErr QuotaLimiter::RestoreState(std::vector<Rule> rules, std::vector<LeaseRecor
   }
 
   Clear();
-  rules_ = std::move(rules);
+  rules_.assign(std::make_move_iterator(rules.begin()), std::make_move_iterator(rules.end()));
   for (auto& rec : leases) {
-    std::string id = rec.lease_id;
+    RmString id = rec.lease_id;
     leases_.emplace(std::move(id), std::move(rec));
   }
   next_lease_seq_ = std::max<uint64_t>(1, next_seq);
@@ -984,13 +987,14 @@ size_t QuotaLimiter::MemoryUsage() const {
   }
   bytes += leases_.bucket_count() * sizeof(void*);
   for (const auto& [id, rec] : leases_) {
-    bytes += sizeof(std::pair<const std::string, LeaseRecord>) + HeapBytes(id) + HeapBytes(rec.lease_id);
+    bytes += sizeof(LeaseMap::value_type) + sizeof(void*) + HeapBytes(id) + HeapBytes(rec.lease_id);
     bytes += rec.entries.capacity() * sizeof(LeaseRuleEntry);
     for (const auto& e : rec.entries) {
       bytes += HeapBytes(e.rule_name);
     }
   }
-  bytes += expiry_heap_.size() * (sizeof(ExpiryEntry) + 16);
+  bytes += expiry_heap_.Entries().capacity() * sizeof(ExpiryEntry);
+  for (const auto& entry : expiry_heap_.Entries()) bytes += HeapBytes(entry.lease_id);
   return bytes;
 }
 

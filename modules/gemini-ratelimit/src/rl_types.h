@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rm_alloc.h"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -86,7 +88,7 @@ inline const char* RlErrToMessage(RlErr err) {
 }
 
 struct RuleConfig {
-  std::string name;
+  RmString name;
   RuleType type = RuleType::kGcra;
   // GCRA: limit = count per period, period_ms = period, burst = max burst capacity (>= 1)
   // TOKEN_BUCKET: limit = capacity, refill_rate = refill per period, period_ms = period, max_debt = max negative tokens
@@ -129,17 +131,17 @@ struct RuleCost {
 };
 
 struct LeaseRuleEntry {
-  std::string rule_name;
+  RmString rule_name;
   int64_t reserved_cost = 0;
   bool is_concurrency = false;
 };
 
 struct LeaseRecord {
-  std::string lease_id;
+  RmString lease_id;
   int64_t acquired_ms = 0;
   int64_t expire_ms = 0;
   uint64_t seq = 0;
-  std::vector<LeaseRuleEntry> entries;
+  RmVector<LeaseRuleEntry> entries;
 };
 
 struct RuleEvalResult {
@@ -172,7 +174,7 @@ struct SettleItem {
 };
 
 struct SettleRuleDelta {
-  std::string rule_name;
+  RmString rule_name;
   int64_t delta = 0;  // negative = refunded, positive = extra debited
   int64_t remaining = 0;
 };

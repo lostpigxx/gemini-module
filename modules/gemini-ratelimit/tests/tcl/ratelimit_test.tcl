@@ -318,6 +318,26 @@ if {[catch {
   redis_command $fd SET plain_str hello
   assert_err {redis_command $fd RL.INFO plain_str} "*WRONGTYPE*" "WRONGTYPE on non-RL key"
 
+  # Large IDs are separately owned by the lease table, record and expiry index.
+  redis_command $fd RL.CREATE rl:mem RULE slots CONCURRENCY LIMIT 500
+  regexp {used_memory:([0-9]+)} [redis_command $fd INFO memory] _ before
+  set prefix [string repeat m 400]
+  for {set i 0} {$i < 300} {incr i} {
+    redis_command $fd RL.ACQUIRE rl:mem LEASE $prefix$i TTL 60000 NOW 0 COST slots 1
+  }
+  regexp {used_memory:([0-9]+)} [redis_command $fd INFO memory] _ after
+  set charged [redis_command $fd MEMORY USAGE rl:mem]
+  assert_eq [expr {$charged > 300 * 400 * 3}] 1 "MEMORY USAGE includes long lease IDs"
+  assert_eq [expr {$after - $before > 300 * 400 * 2}] 1 "Redis accounts for persistent lease allocations"
+  redis_command $fd DEL rl:mem
+  # Some servers defer freeing large values.
+  for {set i 0} {$i < 50} {incr i} {
+    regexp {used_memory:([0-9]+)} [redis_command $fd INFO memory] _ freed
+    if {$after - $freed > 300 * 400 * 2} break
+    after 10
+  }
+  assert_eq [expr {$after - $freed > 300 * 400 * 2}] 1 "deleting limiter releases tracked allocations ($before -> $after -> $freed)"
+
   # 10. CONFIG GET/SET (all 3 params + range guard + enforcement) & INFO GeminiRateLimit
   set cfg [redis_command $fd CONFIG GET GeminiRateLimit.max-rules-per-key]
   assert_eq [lindex $cfg 1] 16 "Default max-rules-per-key is 16"

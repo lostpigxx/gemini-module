@@ -11,6 +11,14 @@
 
 namespace gemini_ratelimit {
 
+struct LeaseHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view id) const noexcept { return std::hash<std::string_view>{}(id); }
+};
+
+using LeaseMap = std::unordered_map<RmString, LeaseRecord, LeaseHash, std::equal_to<>,
+                                    RmAllocator<std::pair<const RmString, LeaseRecord>>>;
+
 class QuotaLimiter {
  public:
   QuotaLimiter() = default;
@@ -54,8 +62,8 @@ class QuotaLimiter {
   std::vector<RuleInfo> Inspect(int64_t now_ms) const;
 
   // Accessors for codec / testing / module callbacks.
-  const std::vector<Rule>& Rules() const { return rules_; }
-  const std::unordered_map<std::string, LeaseRecord>& Leases() const { return leases_; }
+  const RmVector<Rule>& Rules() const { return rules_; }
+  const LeaseMap& Leases() const { return leases_; }
   uint64_t NextLeaseSeq() const { return next_lease_seq_; }
   size_t RuleCount() const { return rules_.size(); }
   size_t ActiveLeaseCount() const { return leases_.size(); }
@@ -71,7 +79,7 @@ class QuotaLimiter {
   struct ExpiryEntry {
     int64_t expire_ms = 0;
     uint64_t seq = 0;
-    std::string lease_id;
+    RmString lease_id;
 
     bool operator>(const ExpiryEntry& other) const {
       if (expire_ms != other.expire_ms) return expire_ms > other.expire_ms;
@@ -89,9 +97,12 @@ class QuotaLimiter {
   static int64_t ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t acquired_ms,
                                  int64_t reserved, int64_t* remaining_out);
 
-  std::vector<Rule> rules_;
-  std::unordered_map<std::string, LeaseRecord> leases_;
-  std::priority_queue<ExpiryEntry, std::vector<ExpiryEntry>, std::greater<ExpiryEntry>> expiry_heap_;
+  struct ExpiryHeap : std::priority_queue<ExpiryEntry, RmVector<ExpiryEntry>, std::greater<ExpiryEntry>> {
+    const RmVector<ExpiryEntry>& Entries() const { return c; }
+  };
+  RmVector<Rule> rules_;
+  LeaseMap leases_;
+  ExpiryHeap expiry_heap_;
   uint64_t next_lease_seq_ = 1;
 };
 

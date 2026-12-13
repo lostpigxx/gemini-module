@@ -195,7 +195,7 @@ TEST(RlCodecTest, RegressionRestoreStateInvariants) {
   LeaseRecord neg_cost{"bad_cost", 100, 200, 1, {{"rpm", -1, false}}};
   EXPECT_EQ(lim.RestoreState({r}, {neg_cost}, 1), RlErr::kCorruptData);
 
-  LeaseRecord huge_id{std::string(kMaxLeaseIdLen + 1, 'a'), 100, 200, 1, {}};
+  LeaseRecord huge_id{RmString(kMaxLeaseIdLen + 1, 'a'), 100, 200, 1, {}};
   EXPECT_EQ(lim.RestoreState({r}, {huge_id}, 1), RlErr::kCorruptData);
 
   // SplitIntoChunks edge cases

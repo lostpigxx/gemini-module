@@ -638,7 +638,7 @@ int CmdAcquire(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RlErr err = lim->Acquire(costs, lease_id, lease_ttl_ms, now_ms, false, SnapshotLimiterLimits(ctx), &res);
   int64_t effective_ttl_ms = lease_ttl_ms;
   if (err == RlErr::kOk && res.allowed && !lease_id.empty()) {
-    auto lit = lim->Leases().find(std::string(lease_id));
+    auto lit = lim->Leases().find(lease_id);
     if (lit != lim->Leases().end()) {
       effective_ttl_ms = std::max<int64_t>(1, lit->second.expire_ms - now_ms);
     }
@@ -1040,7 +1040,7 @@ int CmdPeek(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (costs.empty()) {
     for (const auto& r : lim->Rules()) {
-      costs.push_back(RuleCost{r.config.name, 0});
+      costs.push_back(RuleCost{std::string(r.config.name), 0});
     }
   }
   if (costs.empty()) {

@@ -72,7 +72,7 @@ struct Reader {
     return true;
   }
 
-  bool ReadStr(std::string* out, size_t max_len = 1024 * 1024) {
+  bool ReadStr(RmString* out, size_t max_len = 1024 * 1024) {
     uint32_t n = 0;
     if (!ReadU32(&n)) return false;
     if (n > max_len || pos + n > len) return false;
