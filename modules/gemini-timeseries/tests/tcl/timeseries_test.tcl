@@ -274,6 +274,15 @@ test "TS.RANGE / TS.REVRANGE with Filters and Aggregations" {
   assert_eq [lindex [lindex $rev 0] 0] 2900
   assert_eq [lindex [lindex $rev 1] 0] 2800
 
+  foreach {from to align} {- 2900 start 1000 + end - + - - + +} {
+    foreach cmd {TS.RANGE TS.REVRANGE} {
+      assert_err [list redis_command $fd $cmd ts:agg $from $to ALIGN $align AGGREGATION avg 1000] ALIGN
+    }
+    foreach cmd {TS.MRANGE TS.MREVRANGE} {
+      assert_err [list redis_command $fd $cmd $from $to ALIGN $align AGGREGATION avg 1000 FILTER k=x] ALIGN
+    }
+  }
+  redis_command $fd TS.RANGE ts:agg 1000 + ALIGN start AGGREGATION avg 1000
   set avg [redis_command $fd TS.RANGE ts:agg 1000 2900 AGGREGATION avg 1000]
   assert_eq [llength $avg] 2
   assert_near [lindex [lindex $avg 0] 1] 5.5

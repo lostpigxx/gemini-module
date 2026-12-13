@@ -43,11 +43,11 @@
 
 - **RDB 与 AOF 布局**：
   - RDB 类型名 `GmTSeries`（`encver = 1`），依次写入序列元数据（`retention_ms`、`chunk_size`、`encoding`、`duplicate_policy`、`ignore` 阈值）、标签对、Compaction Rules（含目标 Key、聚合器、桶宽、对齐偏移及实时 `OpenBucket` 状态）和压缩/非压缩 `TsChunk` 列表。
-  - AOF 重写按 `geminitimeseries.aof-chunk-bytes`（默认 64 KB）分块发射 `TS.LOADCHUNK`，并在末尾补发规则重建命令，确保重放后序列数据与降采样规则完全恢复。
+  - AOF 重写按 `geminitimeseries.aof-chunk-bytes`（默认 64 KB）分块发射 `TS.LOADCHUNK`，降采样规则及未关闭的桶随首块头部恢复。
 - **典型复杂度与内存特征**：
   - 顺序追加（`TS.ADD`）：均摊 $O(1)$（尾块保留 Gorilla 位流游标，满块自动切分并按 `RETENTION` 裁剪头部过期块）。
   - 乱序写入：定位目标块 $O(\log B)$ + 块内局部重编码（仅触及单块，不波及整条序列）。
-  - 范围聚合（`TS.RANGE`/`TS.MRANGE`）：二分定位起止块 $O(\log B)$；整块落入单桶时直接读取 `ChunkSummary` $O(1)$ 合并，仅边界块解压或走 NEON/AVX2 归约。
+  - 范围聚合（`TS.RANGE`/`TS.MRANGE`）：二分定位起止块 $O(\log B)$；整块落入单桶时直接读取 `ChunkSummary` $O(1)$ 合并，无过滤条件的未压缩单桶切片在至少 16 个样本时可通过 NEON/AVX2 计算最小值、最大值、极差、总和与均值。
 - **运维配置与观测**：
   - 原生 `CONFIG GET/SET/REWRITE` 支持 7 项 `GeminiTimeSeries.*` 参数（默认保留期、块大小、编码、重复策略、`IGNORE` 阈值与 AOF 分块大小）。
   - `INFO GeminiTimeSeries` 暴露 `version`、`git_sha`、压缩/非压缩块统计与标签索引状态。

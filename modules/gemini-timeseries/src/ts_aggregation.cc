@@ -294,6 +294,22 @@ void ExecuteSimpleAggRange(const TimeSeries& ts, const RangeQueryOptions& opts, 
                     ? (raw + n)
                     : std::upper_bound(lo, raw + n, opts.to_ts,
                                        [](int64_t t, const Sample& s) { return t < s.ts; });
+      // Only partial uncompressed slices reach this point. Whole chunks
+      // use their cached summary when they fit in one bucket.
+      const size_t length = static_cast<size_t>(hi - lo);
+      if (CanUseSimdSliceReduce(Agg) && length >= 16 &&
+          ComputeBucketStart(lo->ts, align_ts, dur) == ComputeBucketStart((hi - 1)->ts, align_ts, dur)) {
+        const auto sr = ReduceSamplesSimd(lo, length);
+        ChunkSummary summary{};
+        summary.last_ts = (hi - 1)->ts;
+        summary.count = sr.count;
+        summary.has_nan = sr.has_nan;
+        summary.min_val = sr.min_val;
+        summary.max_val = sr.max_val;
+        summary.sum = sr.sum;
+        SimpleMergeSummary<Agg>(advance_bucket(lo->ts), summary);
+        continue;
+      }
       for (auto it = lo; it != hi; ++it) {
         if (!cur || it->ts >= cur_end) {
           advance_bucket(it->ts);
@@ -754,32 +770,6 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
                                [](const Sample& s, int64_t t) { return s.ts < t; });
     auto hi = std::upper_bound(lo, raw + n, opts.to_ts,
                                [](int64_t t, const Sample& s) { return t < s.ts; });
-    size_t slice_len = static_cast<size_t>(hi - lo);
-
-    // SIMD fast-path for contiguous single-bucket slices on simple aggregations.
-    if (can_use_summary && CanUseSimdSliceReduce(opts.agg_type) && slice_len >= 16) {
-      int64_t b_first = ComputeBucketStart(lo->ts, align_ts, dur);
-      int64_t b_last = ComputeBucketStart((hi - 1)->ts, align_ts, dur);
-      if (b_first == b_last) {
-        SimdReduceResult sr = ReduceSamplesSimd(lo, slice_len);
-        ChunkSummary cs;
-        cs.first_ts = lo->ts;
-        cs.last_ts = (hi - 1)->ts;
-        cs.first_val = lo->val;
-        cs.last_val = (hi - 1)->val;
-        cs.min_val = sr.min_val;
-        cs.max_val = sr.max_val;
-        cs.sum = sr.sum;
-        cs.mean = sr.has_nan ? std::numeric_limits<double>::quiet_NaN()
-                             : (sr.sum / static_cast<double>(sr.count));
-        cs.m2 = 0.0;
-        cs.count = sr.count;
-        cs.has_nan = sr.has_nan;
-        get_or_append_bucket(b_first).MergeSummary(cs);
-        continue;
-      }
-    }
-
     for (auto it = lo; it != hi; ++it) {
       if (!PassesTsFilter(it->ts, opts) || !PassesValueFilter(it->val, opts)) continue;
       int64_t b_start = ComputeBucketStart(it->ts, align_ts, dur);

@@ -1114,6 +1114,12 @@ bool ParseRangeOptions(RedisModuleString** argv, int argc, int idx, RangeQueryOp
     }
   }
 
+  const int bound = is_multi ? 1 : 2;
+  if ((opts->align_mode == AlignMode::kStart && EqCase(argv[bound], "-")) ||
+      (opts->align_mode == AlignMode::kEnd && EqCase(argv[bound + 1], "+"))) {
+    *err = "ERR TSDB: ALIGN requires a finite matching range bound";
+    return false;
+  }
   if (is_multi && (!saw_filter || multi->filters.empty())) {
     *err = "ERR TSDB: please provide at least one matcher";
     return false;
