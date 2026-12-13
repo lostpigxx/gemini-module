@@ -1628,6 +1628,9 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     auto* key = static_cast<RedisModuleKey*>(
       RedisModule_OpenKey(ctx, argv[op.key_idx], REDISMODULE_READ));
     int key_type = RedisModule_KeyType(key);
+    const bool is_json = key_type == REDISMODULE_KEYTYPE_MODULE && GetJsonValue(key);
+    // A later root replacement invalidates the object cached by this handle.
+    RedisModule_CloseKey(key);
 
     if (key_type == REDISMODULE_KEYTYPE_EMPTY) {
       if (IsRootOnlyPath(op.path)) {
@@ -1636,12 +1639,7 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         for (auto& rem : ops) JsonValue::Destroy(rem.value);
         return RedisModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
       }
-    } else if (key_type == REDISMODULE_KEYTYPE_MODULE) {
-      if (!GetJsonValue(key)) {
-        for (auto& rem : ops) JsonValue::Destroy(rem.value);
-        return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
-      }
-    } else {
+    } else if (!is_json) {
       for (auto& rem : ops) JsonValue::Destroy(rem.value);
       return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
     }
@@ -1676,6 +1674,7 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         }
       }
     }
+    RedisModule_CloseKey(key);
   }
 
   for (auto& op : ops) JsonValue::Destroy(op.value);

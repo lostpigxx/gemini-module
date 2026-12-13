@@ -523,6 +523,12 @@ test "JSON.MSET multiple keys" {
   r JSON.MSET mset1 $ {{"a":1}} mset2 $ {{"b":2}}
 } {OK}
 
+test_assert "JSON.MSET can replace an existing root repeatedly in one command" {
+  r JSON.SET mset_repeat $ {{"old":1}}
+  r JSON.MSET mset_repeat $ {{"x":1}} mset_repeat .x 2 mset_repeat $ {{"final":3}}
+  if {[r JSON.GET mset_repeat .] ne {{"final":3}}} { error "unexpected root after repeated replacement" }
+}
+
 test_assert "JSON.MSET values correct" {
   set v1 [r JSON.GET mset1 .a]
   set v2 [r JSON.GET mset2 .b]
