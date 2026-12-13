@@ -1799,6 +1799,16 @@ test "FT.ADD HNSW docs" {
   r FT.ADD hnswi h4 FIELDS label diagonal embedding [float_blob {1.0 1.0 0.0}]
 } {OK}
 
+foreach cmd {FT.SEARCH FT.AGGREGATE} {
+  test_error "$cmd bounds filtered KNN before execution" {
+    r $cmd hnswi {@label:{diagonal}=>[KNN 1000001 @embedding $q]} PARAMS 2 q [float_blob {1.0 0.0 0.0}]
+  } {*exceeds MAXSEARCHRESULTS*}
+}
+
+test "Filtered HNSW KNN can request more than the matching count" {
+  lindex [r FT.SEARCH hnswi {@label:{diagonal}=>[KNN 50 @embedding $q]} PARAMS 2 q [float_blob {1.0 0.0 0.0}]] 0
+} {1}
+
 test_assert "HNSW KNN returns nearest" {
   set query [float_blob {1.0 0.0 0.0}]
   set result [r FT.SEARCH hnswi {*=>[KNN 2 @embedding $q]} PARAMS 2 q $query]

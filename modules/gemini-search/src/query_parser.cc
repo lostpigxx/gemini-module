@@ -2,6 +2,7 @@
 #include "stemmer.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -2233,9 +2234,10 @@ static bool ParseKnnSuffix(const std::string& knn_str, ParsedQuery& out,
     return false;
   }
 
-  char* endptr = nullptr;
-  long k_val = std::strtol(tokens[1].c_str(), &endptr, 10);
-  if (*endptr != '\0' || k_val <= 0) {
+  size_t k_val = 0;
+  const char* end = tokens[1].data() + tokens[1].size();
+  const auto [ptr, ec] = std::from_chars(tokens[1].data(), end, k_val);
+  if (ec != std::errc{} || ptr != end || k_val == 0) {
     error_msg = "ERR syntax error: KNN k must be a positive integer";
     return false;
   }
@@ -2294,7 +2296,7 @@ static bool ParseKnnSuffix(const std::string& knn_str, ParsedQuery& out,
   }
 
   out.has_knn = true;
-  out.knn_k = static_cast<size_t>(k_val);
+  out.knn_k = k_val;
   out.knn_field = std::move(knn_field);
   out.knn_param_name = std::move(knn_param);
   out.knn_ef_runtime = ef_runtime;
@@ -2331,6 +2333,11 @@ bool ParseQuery(const std::string& input, ParsedQuery& out,
     std::string knn_part = trimmed.substr(arrow + 2);
 
     if (!ParseKnnSuffix(knn_part, out, error_msg)) return false;
+
+    if (out.knn_k > qopts.max_knn_k) {
+      error_msg = "ERR KNN k exceeds MAXSEARCHRESULTS";
+      return false;
+    }
 
     // Parse filter part as query tree
     size_t fs = filter_part.find_first_not_of(" \t");

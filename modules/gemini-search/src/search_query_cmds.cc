@@ -1065,6 +1065,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   // Build query options
   TouchIndex(entry);
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   std::unordered_set<std::string> custom_dict_copy;
   bool has_custom_dict = false;
   {
@@ -2564,6 +2565,7 @@ gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
   for (const auto& [k, v] : req.params) params[k] = v;
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   qopts.nostopwords = req.nostopwords || req.verbatim;
   qopts.infields = req.infields;
   qopts.slop = req.slop;
@@ -3043,6 +3045,7 @@ gemini_search::RpcDfsTermStatsResponse ExecuteLocalDfsTermStats(
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   qopts.nostopwords = req.nostopwords || req.verbatim;
   qopts.infields = req.infields;
   qopts.stem = !req.verbatim;
@@ -3109,6 +3112,7 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
   for (const auto& [k, v] : req.params) params[k] = v;
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   qopts.language = entry.spec.language;
   qopts.dialect = req.dialect;
   qopts.scorer = static_cast<ScorerType>(req.scorer);
@@ -3415,6 +3419,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   int opt_start = qidx + 1;
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   std::unordered_set<std::string> custom_dict_copy;
   {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
@@ -4180,12 +4185,16 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
+  if (knn_k > GetMaxSearchResults()) {
+    return RedisModule_ReplyWithError(ctx, "ERR KNN k exceeds MAXSEARCHRESULTS");
+  }
   if (!has_search || !has_vsim) {
     return RedisModule_ReplyWithError(ctx, "ERR FT.HYBRID requires both SEARCH and VSIM clauses");
   }
 
   TouchIndex(entry);
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   std::unordered_set<std::string> custom_dict_copy;
   bool has_custom_dict = false;
   std::vector<float> qvec;

@@ -98,6 +98,7 @@ struct QueryOptions {
   const std::unordered_map<std::string, GlobalBm25Stats>* global_bm25_stats = nullptr;
   // Optional PARAMS map for $param substitution in TEXT/NUMERIC/TAG/GEO/KNN queries
   const std::unordered_map<std::string, std::string>* params = nullptr;
+  size_t max_knn_k = 1000000;
 };
 
 struct LocalFieldBm25Stats {

@@ -615,6 +615,7 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
   for (const auto& [k, v] : req.params) params[k] = v;
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   qopts.language = entry.spec.language;
   qopts.dialect = req.dialect;
   qopts.max_expansions = GetMaxExpansions();
@@ -1295,6 +1296,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   }
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   std::unordered_set<std::string> custom_dict_copy;
   {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
