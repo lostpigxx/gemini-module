@@ -5361,6 +5361,14 @@ test_assert "FT.ALIASUPDATE creates and switches alias target" {
   set s1 [r FT.SEARCH cov_myalias "alpha" NOCONTENT]
   if {[lindex $s1 0] != 1} { error "expected 1 hit on cov_al1, got $s1" }
 
+  foreach cmd {FT.ALIASADD FT.ALIASUPDATE} {
+    if {![catch {r $cmd cov_al1 cov_al2} err] || ![string match "*index already exists*" $err]} {
+      error "$cmd allowed shadowing an index"
+    }
+  }
+  if {![catch {r FT.CREATE cov_myalias SCHEMA name TEXT} err] || ![string match "*alias already exists*" $err]} {
+    error "FT.CREATE allowed shadowing an alias"
+  }
   # Switch existing alias to cov_al2
   set r2 [r FT.ALIASUPDATE cov_myalias cov_al2]
   if {$r2 ne "OK"} { error "expected OK updating alias, got $r2" }

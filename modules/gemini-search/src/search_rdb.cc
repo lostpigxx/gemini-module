@@ -1173,10 +1173,6 @@ int AuxLoadSearch(RedisModuleIO* rdb, int encver, int when) {
   }
 
   {
-    std::unique_lock<std::shared_mutex> lk(GetAliasesMutex());
-    GetAliases() = std::move(loaded_aliases);
-  }
-  {
     std::unique_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
     GetSuggestDicts() = std::move(loaded_suggest);
   }
@@ -1216,5 +1212,22 @@ int AuxLoadSearch(RedisModuleIO* rdb, int encver, int when) {
     }
   }
 
+  // Old snapshots could contain an alias shadowing a real index. Keep
+  // the index accessible and discard only conflicting alias metadata.
+  {
+    std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    std::unique_lock<std::shared_mutex> alk(GetAliasesMutex());
+    for (auto it = loaded_aliases.begin(); it != loaded_aliases.end();) {
+      if (GetIndices().count(it->first)) {
+        if (RedisModule_LogIOError) {
+          RedisModule_LogIOError(rdb, "warning", "Ignoring Search alias that conflicts with an index");
+        }
+        it = loaded_aliases.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    GetAliases() = std::move(loaded_aliases);
+  }
   return REDISMODULE_OK;
 }

@@ -484,6 +484,11 @@ bool ApplyLocalCreate(RedisModuleCtx* ctx, const std::vector<std::string>& args,
   std::shared_ptr<IndexEntry> entry_ptr;
   {
     std::unique_lock<std::shared_mutex> lk(GetIndicesMutex());
+    std::shared_lock<std::shared_mutex> alk(GetAliasesMutex());
+    if (GetAliases().count(idx_str)) {
+      err_out = "ERR alias already exists";
+      return false;
+    }
     auto [it, inserted] = GetIndices().try_emplace(idx_str, std::make_shared<IndexEntry>());
     if (!inserted) {
       err_out = "ERR index already exists";
@@ -595,6 +600,10 @@ int FtCreateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    std::shared_lock<std::shared_mutex> alk(GetAliasesMutex());
+    if (GetAliases().count(spec_check.name)) {
+      return RedisModule_ReplyWithError(ctx, "ERR alias already exists");
+    }
     if (GetIndices().find(spec_check.name) != GetIndices().end()) {
       return RedisModule_ReplyWithError(ctx, "ERR index already exists");
     }
@@ -1324,6 +1333,10 @@ bool ApplyLocalAliasAdd(const std::vector<std::string>& args, std::string& err_o
   const std::string& alias = args[0];
   const std::string& idx = args[1];
   std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+  if (GetIndices().count(alias)) {
+    err_out = "ERR index already exists";
+    return false;
+  }
   if (GetIndices().find(idx) == GetIndices().end()) {
     err_out = "ERR index not found";
     return false;
@@ -1360,6 +1373,10 @@ bool ApplyLocalAliasUpdate(const std::vector<std::string>& args, std::string& er
   const std::string& alias = args[0];
   const std::string& idx = args[1];
   std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+  if (GetIndices().count(alias)) {
+    err_out = "ERR index already exists";
+    return false;
+  }
   if (GetIndices().find(idx) == GetIndices().end()) {
     err_out = "ERR index not found";
     return false;
@@ -1470,6 +1487,9 @@ int FtAliasAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::vector<std::string> args = {ArgStr(argv[1]), ArgStr(argv[2])};
   {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    if (GetIndices().count(args[0])) {
+      return RedisModule_ReplyWithError(ctx, "ERR index already exists");
+    }
     if (GetIndices().find(args[1]) == GetIndices().end()) {
       return RedisModule_ReplyWithError(ctx, "ERR index not found");
     }
@@ -1548,6 +1568,9 @@ int FtAliasUpdateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::vector<std::string> args = {ArgStr(argv[1]), ArgStr(argv[2])};
   {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    if (GetIndices().count(args[0])) {
+      return RedisModule_ReplyWithError(ctx, "ERR index already exists");
+    }
     if (GetIndices().find(args[1]) == GetIndices().end()) {
       return RedisModule_ReplyWithError(ctx, "ERR index not found");
     }

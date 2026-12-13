@@ -591,6 +591,7 @@ TEST_F(SearchRdbTest, AuxV2ClusterMetadataAndHnswRoundTrip) {
   };
   ASSERT_TRUE(CreateIndexFromRdb("cluster_hnsw_idx", spec, docs));
   GetIndexEntry("cluster_hnsw_idx")->synonyms.Update("g1", {"alpha", "first"});
+  GetAliases()["cluster_hnsw_idx"] = "other_index";  // Legacy collision.
   GetAliases()["ch_alias"] = "cluster_hnsw_idx";
 
   MockRdbStream stream;
@@ -603,6 +604,7 @@ TEST_F(SearchRdbTest, AuxV2ClusterMetadataAndHnswRoundTrip) {
 
   ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
   EXPECT_EQ(GetPersistedSchemaEpoch(), 7777u);
+  EXPECT_EQ(GetAliases().count("cluster_hnsw_idx"), 0u);
   EXPECT_EQ(GetAliases()["ch_alias"], "cluster_hnsw_idx");
   ASSERT_EQ(GetPendingClusterRecoveries().size(), 1u);
   EXPECT_EQ(GetPendingClusterRecoveries()[0], "cluster_hnsw_idx");
