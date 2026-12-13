@@ -1106,8 +1106,8 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
       arg_i++;
       if (arg_i >= argc) { err_out = "ERR MAXIDLE requires a value"; return false; }
       long long mv = 0;
-      if (!ParseAggLong(argv[arg_i], mv) || mv < 0) {
-        err_out = "ERR MAXIDLE must be a non-negative integer";
+      if (!ParseAggLong(argv[arg_i], mv) || mv <= 0) {
+        err_out = "ERR MAXIDLE must be a positive integer";
         return false;
       }
       out.cursor_max_idle_ms = static_cast<int64_t>(mv);
@@ -1366,6 +1366,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     aplan.is_knn = parsed.has_knn;
     aplan.knn_k = parsed.knn_k;
     aplan.with_cursor = with_cursor;
+    aplan.cursor_owner = entry_ptr;
     aplan.cursor_count = cursor_count;
     aplan.cursor_max_idle_ms = cursor_max_idle_ms;
     aplan.timeout_ms = cluster_timeout_ms;
@@ -1620,6 +1621,11 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     int64_t now_ms = NowMs();
     uint64_t cid = 0;
     {
+      std::shared_lock<std::shared_mutex> table_lk(GetIndicesMutex());
+      auto owner = GetIndices().find(idx_str);
+      if (owner == GetIndices().end() || owner->second != entry_ptr) {
+        return RedisModule_ReplyWithError(ctx, "ERR index changed during aggregation");
+      }
       std::lock_guard<std::mutex> clk(GetCursorsMutex());
       PurgeExpiredCursorsLocked(now_ms);
       size_t idx_cursors = 0;

@@ -266,6 +266,11 @@ bool IsOnTimeoutReturn() {
   return false;
 }
 
+void RemoveIndexCursors(const std::string& name) {
+  std::lock_guard<std::mutex> lk(g_cursors_mutex);
+  std::erase_if(g_cursors, [&](const auto& item) { return item.second.index_name == name; });
+}
+
 void PurgeExpiredCursorsLocked(int64_t now_ms) {
   for (auto it = g_cursors.begin(); it != g_cursors.end(); ) {
     if (it->second.max_idle_ms > 0 && it->second.last_access_ms > 0 &&

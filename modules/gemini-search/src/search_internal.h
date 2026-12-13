@@ -142,6 +142,7 @@ bool IsOnTimeoutReturn();
 uint64_t GetTotalCursorsCreated();
 uint64_t GetTotalCursorsExpired();
 void PurgeExpiredCursors(int64_t now_ms);
+void RemoveIndexCursors(const std::string& name);
 void PurgeExpiredCursorsLocked(int64_t now_ms);
 
 // Shared argument & indexing helpers (defined in search_state.cc)

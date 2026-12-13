@@ -564,6 +564,7 @@ bool ApplyLocalDropIndex(RedisModuleCtx* ctx, const std::vector<std::string>& ar
       }
     }
     StopBackgroundIndexing(ctx, idx_str);
+    RemoveIndexCursors(idx_str);
     GetIndices().erase(it);
     {
       std::unique_lock<std::shared_mutex> alk(GetAliasesMutex());

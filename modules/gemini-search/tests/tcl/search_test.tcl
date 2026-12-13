@@ -2969,6 +2969,20 @@ test_assert "FT.PROFILE supports SEARCH options and AGGREGATE pipeline" {
   r FT.DROPINDEX p29prof
 }
 
+test_assert "DROPINDEX retires cursors even after same-name recreation" {
+  r FT.CREATE curdrop SCHEMA tag TAG
+  foreach id {a b c} {r FT.ADD curdrop $id FIELDS tag x}
+  if {![catch {r FT.AGGREGATE curdrop * WITHCURSOR COUNT 1 MAXIDLE 0}]} {error "unbounded MAXIDLE"}
+  set a [lindex [r FT.AGGREGATE curdrop * WITHCURSOR COUNT 1] 1]
+  set b [lindex [r FT.AGGREGATE curdrop * WITHCURSOR COUNT 1] 1]
+  if {$a == 0 || $b == 0} {error "expected live cursors"}
+  r FT.DROPINDEX curdrop
+  if {![catch {r FT.CURSOR READ curdrop $a}]} {error "old cursor survived DROPINDEX"}
+  r FT.CREATE curdrop SCHEMA tag TAG
+  if {![catch {r FT.CURSOR READ curdrop $b}]} {error "cursor survived index recreation"}
+  r FT.DROPINDEX curdrop
+}
+
 test_assert "FT.CURSOR MAXIDLE expires idle cursors" {
   r FT.CREATE p29cur SCHEMA tag TAG
   r FT.ADD p29cur d1 FIELDS tag a

@@ -459,6 +459,7 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp) {
         if (remote_names.count(it->first) == 0) {
           StopBackgroundIndexing(tctx, it->first);
           ddl_to_replicate.emplace_back("FT.DROPINDEX", std::vector<std::string>{it->first});
+          RemoveIndexCursors(it->first);
           it = GetIndices().erase(it);
         } else {
           ++it;
@@ -513,6 +514,7 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp) {
               sargs.insert(sargs.end(), terms.begin(), terms.end());
               ddl_to_replicate.emplace_back("FT.SYNUPDATE", std::move(sargs));
             }
+            RemoveIndexCursors(it->first);
             it->second = entry;
             if (entry->spec.HasPrefixes() && !entry->spec.skip_initial_scan) {
               to_scan.push_back(entry);
@@ -2412,6 +2414,12 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
     int64_t now_ms = NowMs();
     uint64_t cid = 0;
     {
+      // A DROP followed by CREATE may have completed while shards were running.
+      std::shared_lock<std::shared_mutex> table_lk(GetIndicesMutex());
+      auto owner = GetIndices().find(actx.plan.map_req.index_name);
+      if (owner == GetIndices().end() || owner->second != actx.plan.cursor_owner.lock()) {
+        return RedisModule_ReplyWithError(ctx, "ERR index changed during aggregation");
+      }
       std::lock_guard<std::mutex> clk(GetCursorsMutex());
       PurgeExpiredCursorsLocked(now_ms);
       size_t idx_cursors = 0;

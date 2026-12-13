@@ -172,6 +172,7 @@ static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
     StopBackgroundIndexing(ctx, name);
     {
       std::unique_lock<std::shared_mutex> lk(GetIndicesMutex());
+      RemoveIndexCursors(name);
       GetIndices().erase(name);
     }
     {
