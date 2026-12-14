@@ -114,6 +114,7 @@ TEST(RoaringBitmapTest, CodecRoundTripAndChunkedReplay) {
 
   // Chunked AOF replay with small chunk size
   auto chunks = EncodeBitmapChunks(bm, 16384);
+  EXPECT_EQ(EncodeBitmapChunks(bm, 4096), chunks);
   EXPECT_GE(chunks.size(), 1U);
   RoaringBitmap replayed;
   replayed.Add(9999999);  // Should be wiped by chunk 0 reset flag

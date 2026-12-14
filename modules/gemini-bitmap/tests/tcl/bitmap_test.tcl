@@ -327,6 +327,13 @@ assert_eq "Key deleted after empty IMPORT" [redis_command $fd EXISTS dst_single]
 redis_command $fd RB.SETRANGE bm_lim 0 119999
 set lim_res [redis_command $fd RB.RANGE bm_lim 0 119999]
 assert_eq "RANGE default limit caps at 100000" [llength $lim_res] "100000"
+set scan_limit [redis_command $fd RB.SCAN bm_lim 0 COUNT 100001]
+assert_eq "SCAN clamps count" [llength [lindex $scan_limit 1]] 100000
+assert_eq "SCAN resumes at first omitted value" [lindex $scan_limit 0] 100000
+foreach cmd {CARD RANK SELECT INTERSECTS STAT ADD REM SET FLIP} {
+  set flags [lindex [redis_command $fd COMMAND INFO RB.$cmd] 0 2]
+  assert_eq "$cmd omits fast flag" [expr {"fast" ni $flags && "module" in $flags}] 1
+}
 # UNLINK exercises FreeEffortBitmap2 + RoaringBitmap::FreeEffort()
 assert_eq "UNLINK bitmap key" [redis_command $fd UNLINK bm_lim] "1"
 
@@ -394,7 +401,10 @@ assert_eq "ReplyU64 == UINT64_MAX returns RESP Bulk String ($)" \
 
 # Operator aliases, case-insensitive keywords, and materialized OR/ANDOR/SYMDIFF/NOT defaults
 assert_eq "OPCARD SYMDIFF" [redis_command $fd RB.OPCARD SYMDIFF s1 s2] "99"
-assert_eq "OPCARD DIFF1 alias" [redis_command $fd RB.OPCARD DIFF1 s1 s2] "49"
+assert_err "OPCARD rejects DIFF1" {redis_command $fd RB.OPCARD DIFF1 s1 s2} "*unsupported operation*"
+assert_err "OP rejects DIFF1" {redis_command $fd RB.OP diff1 s1 s1 s2} "*unsupported operation*"
+assert_eq "failed OP preserves destination" [redis_command $fd RB.CARD s1] 100
+assert_eq "OP ANDNOT alias" [redis_command $fd RB.OP ANDNOT dst_andnot s1 s2] 49
 assert_eq "OPCARD ANDNOT alias" [redis_command $fd RB.OPCARD ANDNOT s1 s2] "49"
 assert_eq "OPCARD lowercase and" [redis_command $fd RB.OPCARD and s1 s2 s3] "21"
 assert_eq "OP OR materialized" [redis_command $fd RB.OP or dst_or s1 s2] "150"

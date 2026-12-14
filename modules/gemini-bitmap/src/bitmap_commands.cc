@@ -124,7 +124,7 @@ bool ParseOpType(RedisModuleString* s, bool allow_not, BitmapOpType* out) {
   if (MatchCI(sv, "AND")) { *out = BitmapOpType::kAnd; return true; }
   if (MatchCI(sv, "OR")) { *out = BitmapOpType::kOr; return true; }
   if (MatchCI(sv, "XOR")) { *out = BitmapOpType::kXor; return true; }
-  if (MatchCI(sv, "DIFF") || MatchCI(sv, "DIFF1") || MatchCI(sv, "ANDNOT")) {
+  if (MatchCI(sv, "DIFF") || MatchCI(sv, "ANDNOT")) {
     *out = BitmapOpType::kDiff;
     return true;
   }
@@ -670,14 +670,14 @@ int CmdScan(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // Zero-Materialization Set Analytics
 // ======================================================================
 
-// RB.OPCARD <AND|OR|XOR|DIFF|SYMDIFF|ANDOR> k1 [k2 ...]
+// RB.OPCARD <AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR> k1 [k2 ...]
 int CmdOpCard(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 3) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
 
   BitmapOpType op;
   if (!ParseOpType(argv[1], false, &op)) {
-    return RedisModule_ReplyWithError(ctx, "ERR unsupported operation (use AND|OR|XOR|DIFF|SYMDIFF|ANDOR)");
+    return RedisModule_ReplyWithError(ctx, "ERR unsupported operation (use AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR)");
   }
 
   std::vector<const RoaringBitmap*> inputs;
@@ -742,7 +742,7 @@ int CmdJaccard(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // Materialized Set Operations
 // ======================================================================
 
-// RB.OP <AND|OR|XOR|DIFF|SYMDIFF|ANDOR|NOT> dest k1 [k2 ...]
+// RB.OP <AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR|NOT> dest k1 [k2 ...]
 // For NOT: RB.OP NOT dest k1 [MIN start] [MAX end]
 int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (RedisModule_IsKeysPositionRequest && RedisModule_IsKeysPositionRequest(ctx)) {
@@ -767,8 +767,12 @@ int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_AutoMemory(ctx);
 
   BitmapOpType op;
-  if (!ParseOpType(argv[1], true, &op)) {
-    return RedisModule_ReplyWithError(ctx, "ERR unsupported operation (use AND|OR|XOR|DIFF|SYMDIFF|ANDOR|NOT)");
+  // Older versions propagated this undocumented alias verbatim.
+  if (MatchCI(StrView(argv[1]), "DIFF1") &&
+      (RedisModule_GetContextFlags(ctx) & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED))) {
+    op = BitmapOpType::kDiff;
+  } else if (!ParseOpType(argv[1], true, &op)) {
+    return RedisModule_ReplyWithError(ctx, "ERR unsupported operation (use AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR|NOT)");
   }
 
   uint64_t not_start = 0;
@@ -1020,32 +1024,32 @@ int RegisterBitmapCommands(RedisModuleCtx* ctx) {
   };
 
   const CmdDef defs[] = {
-      {"RB.ADD",        CmdAdd,        "write deny-oom fast",         1, 1, 1},
-      {"RB.REM",        CmdRem,        "write fast",                  1, 1, 1},
-      {"RB.SET",        CmdSet,        "write deny-oom fast",         1, 1, 1},
-      {"RB.FLIP",       CmdFlip,       "write deny-oom fast",         1, 1, 1},
+      {"RB.ADD",        CmdAdd,        "write deny-oom",              1, 1, 1},
+      {"RB.REM",        CmdRem,        "write",                       1, 1, 1},
+      {"RB.SET",        CmdSet,        "write deny-oom",              1, 1, 1},
+      {"RB.FLIP",       CmdFlip,       "write deny-oom",              1, 1, 1},
       {"RB.SETRANGE",   CmdSetRange,   "write deny-oom",              1, 1, 1},
       {"RB.CLEARRANGE", CmdClearRange, "write",                       1, 1, 1},
       {"RB.FLIPRANGE",  CmdFlipRange,  "write deny-oom",              1, 1, 1},
       {"RB.GET",        CmdGet,        "readonly fast",               1, 1, 1},
       {"RB.MGET",       CmdMGet,       "readonly fast",               1, 1, 1},
       {"RB.EXISTS",     CmdMGet,       "readonly fast",               1, 1, 1},
-      {"RB.CARD",       CmdCard,       "readonly fast",               1, 1, 1},
+      {"RB.CARD",       CmdCard,       "readonly",                    1, 1, 1},
       {"RB.MIN",        CmdMin,        "readonly fast",               1, 1, 1},
       {"RB.MAX",        CmdMax,        "readonly fast",               1, 1, 1},
-      {"RB.RANK",       CmdRank,       "readonly fast",               1, 1, 1},
-      {"RB.SELECT",     CmdSelect,     "readonly fast",               1, 1, 1},
+      {"RB.RANK",       CmdRank,       "readonly",                    1, 1, 1},
+      {"RB.SELECT",     CmdSelect,     "readonly",                    1, 1, 1},
       {"RB.NEXT",       CmdNext,       "readonly fast",               1, 1, 1},
       {"RB.PREV",       CmdPrev,       "readonly fast",               1, 1, 1},
       {"RB.RANGE",      CmdRange,      "readonly",                    1, 1, 1},
       {"RB.SCAN",       CmdScan,       "readonly",                    1, 1, 1},
       {"RB.OPCARD",     CmdOpCard,     "readonly",                    2, -1, 1},
-      {"RB.INTERSECTS", CmdIntersects, "readonly fast",               1, 2, 1},
+      {"RB.INTERSECTS", CmdIntersects, "readonly",                    1, 2, 1},
       {"RB.SUBSET",     CmdSubset,     "readonly",                    1, 2, 1},
       {"RB.JACCARD",    CmdJaccard,    "readonly",                    1, 2, 1},
       {"RB.OP",         CmdOp,         "write deny-oom getkeys-api",  0, 0, 0},
       {"RB.OPTIMIZE",   CmdOptimize,   "write",                       1, 1, 1},
-      {"RB.STAT",       CmdStat,       "readonly fast",               1, 1, 1},
+      {"RB.STAT",       CmdStat,       "readonly",                    1, 1, 1},
       {"RB.EXPORT",     CmdExport,     "readonly",                    1, 1, 1},
       {"RB.IMPORT",     CmdImport,     "write deny-oom",              1, 1, 1},
       {"RB.LOADCHUNK",  CmdLoadChunk,  "write deny-oom",              1, 1, 1},

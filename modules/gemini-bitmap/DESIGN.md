@@ -33,7 +33,7 @@
    - `DigestBitmap` 始终按逻辑有序元素计算摘要，保证 `Array` / `Bitset` / `Run` 表示差异不影响主从 `DEBUG DIGEST` 一致性。
 4. **安全与运维防护**：
    - `RB.SETRANGE` / `RB.FLIPRANGE` / `RB.OP NOT` 限制单次最大跨度（`end - start < 16 << 32`，未对齐时最多触及 17 个高 32 位分片），防止恶意全 64-bit 范围打爆内存。
-   - `RB.RANGE` / `RB.SCAN` 具备结果集上限保护；所有解码入口（RDB / `RB.IMPORT` / `RB.LOADCHUNK`）强制执行容器规范化（`Run <= 2048 runs`、`Bitset > 4096 card`），确保 `aof_rewrite` 严格按 $\le 64$ KB 分块输出 `RB.LOADCHUNK`。
+   - `RB.RANGE` / `RB.SCAN` 具备结果集上限保护；所有解码入口（RDB / `RB.IMPORT` / `RB.LOADCHUNK`）强制执行容器规范化（`Run <= 2048 runs`、`Bitset > 4096 card`），`aof_rewrite` 每个 `RB.LOADCHUNK` 的载荷上限为 `max(16384, aof-chunk-bytes)` 字节，默认 64 KiB，最大 16 MiB。
 
 ## 4. 持久化格式、复杂度与运维边界
 
@@ -46,4 +46,4 @@
   - 多路 `RB.OP OR`/`XOR`：采用最小堆两两合并，中间拷贝开销 $O(\log K)$。
 - **运维配置与观测**：
   - 原生 `CONFIG GET/SET/REWRITE` 支持 `GeminiBitmap.aof-chunk-bytes` 与 `GeminiBitmap.auto-optimize-on-op`。
-  - `INFO GeminiBitmap` 暴露 `version`、`git_sha`、`simd_backend`（`NEON` / `AVX2` / `Scalar`）及操作/持久化计数。
+  - `INFO GeminiBitmap` 暴露 `version`、`git_sha`、`simd_backend`（`neon` / `avx2` / `scalar`）及操作/持久化计数。
