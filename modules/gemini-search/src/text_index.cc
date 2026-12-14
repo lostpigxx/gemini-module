@@ -260,7 +260,7 @@ void TextIndex::Add(const std::string& doc_id, const std::string& text,
       free_term_ids_.pop_back();
       term_id_to_str_[tid] = term;
       term_str_to_id_.emplace(term, tid);
-      postings_[tid].clear();
+      postings_[tid] = {};
       term_stats_[tid].Store(0, 0, false);
     } else {
       tid = static_cast<uint32_t>(term_id_to_str_.size());
@@ -311,14 +311,7 @@ void TextIndex::Add(const std::string& doc_id, const std::string& text,
                  (pos_i << Posting::kInlineTfBits) | tf_i;
       }
     }
-    if (vec.empty() || vec.back().doc_id < did) {
-      vec.push_back(p);
-    } else {
-      auto pos = std::lower_bound(
-          vec.begin(), vec.end(), did,
-          [](const Posting& a, uint32_t id) { return a.doc_id < id; });
-      vec.insert(pos, p);
-    }
+    vec.Insert(p);
     auto& st = term_stats_[tid];
     int dl = doc_lengths_[did];
     int cur_mtf = 0, cur_mdl = 0;
@@ -364,18 +357,15 @@ void TextIndex::Remove(const std::string& doc_id) {
     if (tid >= postings_.size()) continue;
     auto& vec = postings_[tid];
     if (vec.empty()) continue;
-    auto pos = std::lower_bound(
-        vec.begin(), vec.end(), did,
-        [](const Posting& a, uint32_t id) { return a.doc_id < id; });
-    if (pos != vec.end() && pos->doc_id == did) {
-      int removed_tf = PostingTf(*pos);
-      if (pos->UsesExtraPool()) {
-        uint32_t off = pos->ExtraOffset();
+    Posting removed;
+    if (vec.Remove(did, &removed)) {
+      int removed_tf = PostingTf(removed);
+      if (removed.UsesExtraPool()) {
+        uint32_t off = removed.ExtraOffset();
         if (off + 1 < extra_pos_pool_.size()) {
           extra_pos_dead_ += 2U + static_cast<size_t>(extra_pos_pool_[off + 1]);
         }
       }
-      vec.erase(pos);
       if (!vec.empty()) {
         int cur_mtf = 0, cur_mdl = 0;
         bool cur_dirty = false;
@@ -386,7 +376,7 @@ void TextIndex::Remove(const std::string& doc_id) {
       }
     }
     if (vec.empty()) {
-      gemini_search::RmVector<Posting>().swap(vec);
+      vec = {};
       term_stats_[tid].Store(0, 0, false);
       const std::string& term = term_id_to_str_[tid];
       sorted_terms_dirty_.store(true, std::memory_order_relaxed);
@@ -470,8 +460,8 @@ void TextIndex::CompactExtraPosPool() {
     new_pool.reserve(extra_pos_pool_.size() - extra_pos_dead_);
   }
   for (auto& vec : postings_) {
-    for (auto& p : vec) {
-      if (!p.UsesExtraPool()) continue;
+    vec.Update([&](Posting& p) {
+      if (!p.UsesExtraPool()) return;
       uint32_t old_off = p.ExtraOffset();
       if (old_off + 1 < extra_pos_pool_.size()) {
         uint32_t tf_val = extra_pos_pool_[old_off];
@@ -486,7 +476,7 @@ void TextIndex::CompactExtraPosPool() {
           p.meta = Posting::kFlagHasPos | new_off;
         }
       }
-    }
+    });
   }
   extra_pos_pool_.swap(new_pool);
   extra_pos_dead_ = 0;
@@ -580,7 +570,7 @@ std::vector<TextSearchResult> TextIndex::SearchTopK(
     const auto& [term, weight] = ordered_terms[qi];
     auto tit = term_str_to_id_.find(term);
     if (tit == term_str_to_id_.end() || postings_[tit->second].empty()) continue;
-    const auto& posts = postings_[tit->second];
+    const auto& posts = postings_[tit->second].View();
     const auto& st = term_stats_[tit->second];
 
     int mtf = 0;
@@ -1143,7 +1133,7 @@ std::vector<std::string> TextIndex::InfixLookup(const std::string& infix,
   size_t matched = 0;
   for (const auto& [term, tid] : term_str_to_id_) {
     if (term.find(infix) != std::string::npos) {
-      for (const auto& p : postings_[tid]) seen.insert(p.doc_id);
+      for (const auto& p : postings_[tid].View()) seen.insert(p.doc_id);
       if (++matched >= max_expansions) break;
     }
   }
@@ -1163,7 +1153,7 @@ std::vector<std::string> TextIndex::FuzzyLookup(const std::string& term, int max
   for (const auto& [posting_term, tid] : term_str_to_id_) {
     if (std::abs(static_cast<int>(posting_term.size()) - tlen) > max_dist) continue;
     if (LevenshteinDistance(term, posting_term) <= max_dist) {
-      for (const auto& p : postings_[tid]) seen.insert(p.doc_id);
+      for (const auto& p : postings_[tid].View()) seen.insert(p.doc_id);
       if (++matched >= max_expansions) break;
     }
   }
@@ -1554,9 +1544,9 @@ size_t TextIndex::MemoryUsage() const {
   bytes += free_term_ids_.capacity() * sizeof(uint32_t);
   bytes += term_str_to_id_.bucket_count() * sizeof(void*) +
            term_str_to_id_.size() * (sizeof(std::pair<const std::string, uint32_t>) + sizeof(void*));
-  bytes += postings_.capacity() * sizeof(gemini_search::RmVector<Posting>);
+  bytes += postings_.capacity() * sizeof(gemini_search::PostingList<Posting>);
   for (const auto& posts : postings_) {
-    bytes += posts.capacity() * sizeof(Posting);
+    bytes += posts.MemoryUsage();
   }
   bytes += term_stats_.capacity() * sizeof(TermStats);
   bytes += extra_pos_pool_.capacity() * sizeof(uint32_t);

@@ -505,3 +505,16 @@ TEST(TextIndexLeakTest, ExtraPosPoolCompactsOnRepeatedUpdates) {
   auto hits = idx.PhraseLookup({"alpha", "beta"}, 0, true);
   EXPECT_EQ(hits.size(), 50u);
 }
+
+TEST(TextIndexBlocks, DeleteAndReinsertAcrossPages) {
+  TextIndex idx;
+  for (int i = 0; i < 8192; ++i) idx.Add(std::to_string(i), "hello hello world");
+  EXPECT_EQ(idx.Search({"hello"}).size(), 8192u);
+  for (int i = 0; i < 8192; i += 2) idx.Remove(std::to_string(i));
+  EXPECT_EQ(idx.TermDocFreq("hello"), 4096u);
+  for (int i = 0; i < 4096; ++i) idx.Add(std::to_string(9000 + i), "world");
+  EXPECT_EQ(idx.Search({"world"}).size(), 8192u);
+  for (int i = 1; i < 8192; i += 2) idx.Remove(std::to_string(i));
+  EXPECT_EQ(idx.TermDocFreq("hello"), 0u);
+  EXPECT_EQ(idx.TermDocFreq("world"), 4096u);
+}
