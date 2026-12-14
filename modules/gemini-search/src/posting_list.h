@@ -4,32 +4,33 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <memory>
-#include <mutex>
 #include <type_traits>
 
 namespace gemini_search {
 
 // Writers hold the index's exclusive lock. Large lists partition on the
 // high ID bits so any insert/erase shifts at most 255 neighbors. Readers
-// under a shared lock build one dense view for positional and WAND cursors.
+// hold the shared lock for the lifetime of their page iterators.
 template <typename T>
 class PostingList {
   using Values = RmVector<T>;
+  using Pages = RmMap<uint32_t, Values>;
+  using Page = typename Pages::const_iterator;
   struct Blocks {
-    RmMap<uint32_t, Values> pages;
+    Pages pages;
     size_t count = 0;
-    std::mutex mutex;
   };
   std::shared_ptr<Blocks> blocks_;
-  mutable Values flat_;
+  Values small_;
 
   static uint32_t Id(const T& value) {
     if constexpr (std::is_same_v<T, uint32_t>) return value;
     else return value.doc_id;
   }
 
-  static auto Find(Values& values, uint32_t id) {
+  static auto Find(const Values& values, uint32_t id) {
     return std::lower_bound(values.begin(), values.end(), id,
                             [](const T& v, uint32_t key) { return Id(v) < key; });
   }
@@ -39,18 +40,18 @@ class PostingList {
   PostingList(PostingList&&) noexcept = default;
   PostingList& operator=(PostingList&&) noexcept = default;
 
-  size_t size() const { return blocks_ ? blocks_->count : flat_.size(); }
+  size_t size() const { return blocks_ ? blocks_->count : small_.size(); }
   bool empty() const { return size() == 0; }
 
   bool Insert(T value) {
     uint32_t id = Id(value);
-    if (!blocks_ && flat_.size() >= 256) {
+    if (!blocks_ && small_.size() >= 256) {
       blocks_ = std::allocate_shared<Blocks>(SearchAllocator<Blocks>{});
-      for (auto v : flat_) blocks_->pages[Id(v) >> 8].push_back(v);
-      blocks_->count = flat_.size();
-      flat_.clear();
+      for (auto v : small_) blocks_->pages[Id(v) >> 8].push_back(v);
+      blocks_->count = small_.size();
+      Values().swap(small_);
     }
-    auto& values = blocks_ ? blocks_->pages[id >> 8] : flat_;
+    auto& values = blocks_ ? blocks_->pages[id >> 8] : small_;
     if (values.empty() || Id(values.back()) < id) {
       values.push_back(value);
     } else {
@@ -58,15 +59,12 @@ class PostingList {
       if (pos != values.end() && Id(*pos) == id) return false;
       values.insert(pos, value);
     }
-    if (blocks_) {
-      ++blocks_->count;
-      flat_.clear();
-    }
+    if (blocks_) ++blocks_->count;
     return true;
   }
 
   bool Remove(uint32_t id, T* removed = nullptr) {
-    Values* values = &flat_;
+    Values* values = &small_;
     if (blocks_) {
       auto it = blocks_->pages.find(id >> 8);
       if (it == blocks_->pages.end()) return false;
@@ -79,44 +77,106 @@ class PostingList {
     if (blocks_) {
       if (values->empty()) blocks_->pages.erase(id >> 8);
       --blocks_->count;
-      flat_.clear();
       if (blocks_->count <= 128) {
         Values small;
         small.reserve(blocks_->count);
         for (const auto& [_, page] : blocks_->pages) small.insert(small.end(), page.begin(), page.end());
         blocks_.reset();
-        flat_.swap(small);
-      } else if (flat_.capacity() > blocks_->count * 4) {
-        Values().swap(flat_);
+        small_.swap(small);
       }
     }
     return true;
   }
 
-  const Values& View() const {
-    if (!blocks_) return flat_;
-    std::lock_guard lock(blocks_->mutex);
-    if (flat_.empty()) {
-      flat_.reserve(blocks_->count);
-      for (const auto& [_, page] : blocks_->pages) flat_.insert(flat_.end(), page.begin(), page.end());
+  class const_iterator {
+    friend class PostingList;
+    const Pages* pages_ = nullptr;
+    Page page_{};
+    const T* current_ = nullptr;
+    const T* limit_ = nullptr;
+
+    explicit const_iterator(const Values& values, size_t offset)
+        : current_(values.data() + offset), limit_(values.data() + values.size()) {}
+    const_iterator(const Pages& pages, Page page, size_t offset)
+        : const_iterator(page->second, offset) {
+      pages_ = &pages;
+      page_ = page;
     }
-    return flat_;
+
+   public:
+    using iterator_category = std::forward_iterator_tag;
+    using value_type = T;
+    using difference_type = std::ptrdiff_t;
+    using pointer = const T*;
+    using reference = const T&;
+
+    const_iterator() = default;
+    reference operator*() const { return *current_; }
+    pointer operator->() const { return current_; }
+    bool operator==(const const_iterator& other) const { return current_ == other.current_; }
+    const_iterator& operator++() {
+      if (++current_ == limit_) {
+        if (pages_ && ++page_ != pages_->end()) {
+          current_ = page_->second.data();
+          limit_ = current_ + page_->second.size();
+        } else {
+          current_ = nullptr;
+        }
+      }
+      return *this;
+    }
+    const_iterator operator++(int) {
+      auto prev = *this;
+      ++*this;
+      return prev;
+    }
+  };
+
+  const_iterator begin() const { return AtOffset(0); }
+  const_iterator end() const { return {}; }
+
+  // Positional LIMIT skips whole pages, including partially filled ones.
+  const_iterator AtOffset(size_t offset) const {
+    if (offset >= size()) return end();
+    if (!blocks_) return const_iterator(small_, offset);
+    const auto& pages = blocks_->pages;
+    for (auto it = pages.begin(); it != pages.end(); ++it) {
+      if (offset < it->second.size()) return const_iterator(pages, it, offset);
+      offset -= it->second.size();
+    }
+    return end();
+  }
+
+  // Seek by document ID in the page directory, then within at most 256 values.
+  const_iterator LowerBound(uint32_t id) const {
+    if (!blocks_) {
+      auto pos = Find(small_, id);
+      if (pos == small_.end()) return end();
+      return const_iterator(small_, pos - small_.begin());
+    }
+    const auto& pages = blocks_->pages;
+    auto page = pages.lower_bound(id >> 8);
+    if (page == pages.end()) return end();
+    if (page->first != (id >> 8)) return const_iterator(pages, page, 0);
+    const auto& values = page->second;
+    auto pos = Find(values, id);
+    if (pos != values.end()) return const_iterator(pages, page, pos - values.begin());
+    if (++page == pages.end()) return end();
+    return const_iterator(pages, page, 0);
   }
 
   template <class Fn>
   void Update(Fn fn) {
     if (blocks_) {
-      flat_.clear();
       for (auto& [_, page] : blocks_->pages) for (auto& value : page) fn(value);
     } else {
-      for (auto& value : flat_) fn(value);
+      for (auto& value : small_) fn(value);
     }
   }
 
   size_t MemoryUsage() const {
-    if (!blocks_) return flat_.capacity() * sizeof(T);
-    std::lock_guard lock(blocks_->mutex);
-    size_t bytes = sizeof(Blocks) + flat_.capacity() * sizeof(T);
+    if (!blocks_) return small_.capacity() * sizeof(T);
+    size_t bytes = sizeof(Blocks);
     for (const auto& [_, page] : blocks_->pages) {
       bytes += sizeof(Values) + 4 * sizeof(void*) + page.capacity() * sizeof(T);
     }

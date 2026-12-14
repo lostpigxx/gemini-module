@@ -7,6 +7,51 @@
 #include <thread>
 #include <vector>
 
+TEST(PostingListTest, MixedWritesSeeksAndPageRemoval) {
+  gemini_search::PostingList<uint32_t> ids;
+  EXPECT_EQ(ids.begin(), ids.end());
+  for (uint32_t i = 0; i < 2048; ++i) ASSERT_TRUE(ids.Insert(i));
+  for (uint32_t i = 255; i < 768; ++i) ASSERT_TRUE(ids.Remove(i));
+  const auto bytes = ids.MemoryUsage();
+  for (uint32_t i = 0; i < 500; ++i) {
+    ASSERT_TRUE(ids.Remove(10));
+    EXPECT_EQ(*ids.AtOffset(10), 11u);
+    ASSERT_TRUE(ids.Insert(10));
+    EXPECT_EQ(*ids.AtOffset(10), 10u);
+    EXPECT_EQ(*ids.AtOffset(255), 768u);
+    EXPECT_EQ(*ids.LowerBound(255), 768u);
+    EXPECT_EQ(*ids.LowerBound(500), 768u);
+    EXPECT_EQ(ids.LowerBound(2048), ids.end());
+    EXPECT_EQ(ids.AtOffset(ids.size()), ids.end());
+  }
+  EXPECT_EQ(bytes, ids.MemoryUsage());
+  EXPECT_EQ(static_cast<size_t>(std::distance(ids.begin(), ids.end())), ids.size());
+  for (uint32_t i = 768; i < 2048; ++i) ASSERT_TRUE(ids.Remove(i));
+  for (uint32_t i = 128; i < 255; ++i) ASSERT_TRUE(ids.Remove(i));
+  ASSERT_EQ(ids.size(), 128u);
+  EXPECT_EQ(*ids.LowerBound(127), 127u);
+  EXPECT_EQ(ids.LowerBound(128), ids.end());
+}
+
+TEST(PostingListTest, PagedSliceAndSeekAfterUpdates) {
+  TextIndex idx;
+  for (int i = 0; i < 2000; ++i) {
+    idx.Add(std::to_string(i), i % 2 ? "alpha" : "alpha beta");
+  }
+  idx.Remove("255");
+  size_t total = 0;
+  const std::vector<std::string> expected{"254", "256", "257"};
+  EXPECT_EQ(idx.LookupSlice("alpha", 254, 3, total), expected);
+  EXPECT_EQ(total, 1999u);
+  EXPECT_EQ(idx.PrefixLookupSlice("alph", 254, 3, 5, total), expected);
+  EXPECT_EQ(idx.LookupAnd({"alpha", "beta"}).size(), 1000u);
+  EXPECT_EQ(idx.PhraseLookup({"alpha", "beta"}, 0, true).size(), 1000u);
+  std::vector<uint64_t> hits(4);
+  idx.MarkCandidatesMatchingMultiTerms({"1998", "255", "25", "0"}, {"alpha", "beta"},
+                                       false, "english", 3, 3, hits);
+  EXPECT_EQ(hits, (std::vector<uint64_t>{3, 0, 1, 3}));
+}
+
 TEST(TextIndexTokenize, BasicTokenization) {
   auto tokens = TextIndex::Tokenize("Hello World");
   ASSERT_EQ(tokens.size(), 2u);

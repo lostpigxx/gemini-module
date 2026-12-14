@@ -98,7 +98,7 @@ std::vector<std::string> TagIndex::Lookup(const std::string& tag_value) const {
   if (it == postings_.end()) return {};
   std::vector<std::string> out;
   out.reserve(it->second.size());
-  for (uint32_t did : it->second.View()) out.push_back(id_to_str_[did]);
+  for (uint32_t did : it->second) out.push_back(id_to_str_[did]);
   std::sort(out.begin(), out.end());
   return out;
 }
@@ -110,7 +110,7 @@ std::vector<std::string> TagIndex::LookupOr(
     std::string key = NormalizeTag(v, case_sensitive);
     auto it = postings_.find(key);
     if (it != postings_.end()) {
-      const auto& ids = it->second.View();
+      const auto& ids = it->second;
       merged.insert(merged.end(), ids.begin(), ids.end());
     }
   }

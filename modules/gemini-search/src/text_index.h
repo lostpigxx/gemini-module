@@ -133,10 +133,10 @@ class TextIndex {
   void CompactExtraPosPool();
   void CompactDocTerms();
 
-  const gemini_search::RmVector<Posting>* FindPostings(const std::string& term) const {
+  const gemini_search::PostingList<Posting>* FindPostings(const std::string& term) const {
     auto it = term_str_to_id_.find(term);
     if (it == term_str_to_id_.end()) return nullptr;
-    return &postings_[it->second].View();
+    return &postings_[it->second];
   }
   int PostingTf(const Posting& p) const {
     if (!p.HasPositions()) return static_cast<int>(p.meta & Posting::kPayloadMask);

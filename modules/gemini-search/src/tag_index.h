@@ -45,7 +45,7 @@ class TagIndex {
       std::string key = NormalizeTag(values[0], case_sensitive);
       auto it = postings_.find(key);
       if (it == postings_.end()) return;
-      for (uint32_t did : it->second.View()) {
+      for (uint32_t did : it->second) {
         fn(id_to_str_[did]);
       }
       return;
@@ -55,7 +55,7 @@ class TagIndex {
       std::string key = NormalizeTag(v, case_sensitive);
       auto it = postings_.find(key);
       if (it != postings_.end()) {
-        const auto& ids = it->second.View();
+        const auto& ids = it->second;
         merged.insert(merged.end(), ids.begin(), ids.end());
       }
     }
