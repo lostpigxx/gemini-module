@@ -1241,6 +1241,56 @@ TEST(QueueEngineTest, MemoryUsageAccountsForTtlDedupKeyAndJobIdDynamicStrings) {
   EXPECT_GT(mem_id1024 - mem_dk8, 45000u);
 }
 
+TEST(QueueEngineTest, LargeQueueReleasesSlotsOnlyAfterLastJobAndDedupRecord) {
+  const QueueLimits lim = DefaultLimits();
+  for (bool with_ttl : {false, true}) {
+    SCOPED_TRACE(with_ttl);
+    QueueEngine q;
+    EnqueueOpts o;
+    o.payload = "x";
+    o.keep_completed = false;
+    for (int i = 0; i < 1025; ++i) {
+      o.job_id = std::to_string(i);
+      if (with_ttl && i == 1024) {
+        o.dedup_key = "ttl";
+        o.dedup_ttl_ms = 500;
+      }
+      ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+    }
+    const size_t peak = q.SlotCapacity();
+    ASSERT_GT(peak, 1024u);
+    auto first = q.Dequeue(1, "worker", 5000, 1010, lim);
+    ASSERT_EQ(first.size(), 1u);
+    const auto lease = first[0].lease_id;
+    for (int i = 1; i < 1025; ++i) {
+      ASSERT_EQ(q.Cancel(std::to_string(i), false, 1020, lim).err, QErr::kOk);
+    }
+    EXPECT_EQ(q.SlotCapacity(), peak);
+    EXPECT_GE(q.FreeSlotCapacity(), 1024u);
+    ASSERT_EQ(q.Ack("0", lease, true, "", 1030, lim).err, QErr::kOk);
+    ASSERT_EQ(q.TotalJobs(), 0u);
+    if (with_ttl) {
+      EXPECT_EQ(q.GetInfo().dedup_entries, 1u);
+      EXPECT_EQ(q.SlotCapacity(), peak);
+      q.Tick(1600, 256, lim);
+    }
+    EXPECT_EQ(q.GetInfo().dedup_entries, 0u);
+    EXPECT_EQ(q.SlotCapacity(), 0u);
+    EXPECT_EQ(q.FreeSlotCapacity(), 0u);
+
+    o.job_id = "0";
+    o.dedup_key.clear();
+    o.dedup_ttl_ms = 0;
+    ASSERT_EQ(q.Enqueue(o, 1700, lim).err, QErr::kOk);
+    auto next = q.Dequeue(1, "worker", 5000, 1710, lim);
+    ASSERT_EQ(next.size(), 1u);
+    EXPECT_EQ(q.Ack("0", lease, true, "", 1720, lim).err, QErr::kLeaseMismatch);
+    EXPECT_EQ(q.Ack("0", next[0].lease_id, true, "", 1730, lim).err, QErr::kOk);
+    EXPECT_EQ(q.TotalJobs(), 0u);
+    EXPECT_GT(q.SlotCapacity(), 0u);  // Small queues retain reusable slots.
+  }
+}
+
 TEST(QueueEngineTest, FreeSlotReleasesDynamicBuffersAcrossAllReleasePathsAndReuse) {
   QueueEngine q;
   QueueLimits lim = DefaultLimits();

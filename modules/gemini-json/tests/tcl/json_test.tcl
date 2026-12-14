@@ -855,6 +855,17 @@ test_assert "COPY clones JSON key independently (Redis 7+)" {
   }
 }
 
+proc replication_progress {rep_fd start} {
+  set primary [r INFO replication]
+  set replica [redis_command $rep_fd INFO replication]
+  if {![regexp {master_repl_offset:([0-9]+)} $primary _ target] ||
+      ![regexp {slave_repl_offset:([0-9]+)} $replica _ applied] ||
+      ![regexp {master_link_status:([a-z]+)} $replica _ link]} {
+    error "Missing replication progress: primary=$primary replica=$replica"
+  }
+  return [dict create elapsed_ms [expr {[clock milliseconds] - $start}] link $link primary $target replica $applied]
+}
+
 test_assert "Master-Replica PSYNC full sync and live JSON replication" {
   global port module_path
 
@@ -902,28 +913,39 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
     error "Replica did not complete PSYNC within timeout"
   }
 
-  # Verify full PSYNC RDB state
-  set pre_name [redis_command $rep_fd JSON.GET rep_pre .name]
+  set failed [catch {
+    set pre_name [redis_command $rep_fd JSON.GET rep_pre .name]
+    if {$pre_name ne {"before"}} { error "Full PSYNC mismatch: $pre_name" }
 
-  # Live replication after PSYNC
-  r JSON.NUMINCRBY rep_pre .n 5
-  r JSON.ARRAPPEND rep_pre .tags {"b"}
-  r JSON.SET rep_live $ {{"ok":true}}
-  after 300
-
-  set live_n [redis_command $rep_fd JSON.GET rep_pre .n]
-  set live_len [redis_command $rep_fd JSON.ARRLEN rep_pre .tags]
-  set live_ok [redis_command $rep_fd JSON.GET rep_live .ok]
+    # Link-up after diskless PSYNC can precede delivery of buffered writes.
+    set start [clock milliseconds]
+    r JSON.NUMINCRBY rep_pre .n 5
+    r JSON.ARRAPPEND rep_pre .tags {"b"}
+    r JSON.SET rep_live $ {{"ok":true}}
+    set written [replication_progress $rep_fd $start]
+    puts "  PSYNC after writes: $written"
+    # WAIT must run on the same connection as the writes.
+    set acked [r WAIT 1 5000]
+    set progress [replication_progress $rep_fd $start]
+    puts "  PSYNC before reads: acked=$acked $progress"
+    if {$acked != 1 || [dict get $progress link] ne "up" ||
+        [dict get $progress replica] < [dict get $written primary]} {
+      error "Replica did not catch up: written=($written) acked=$acked progress=($progress)"
+    }
+    set live_n [redis_command $rep_fd JSON.GET rep_pre .n]
+    set live_len [redis_command $rep_fd JSON.ARRLEN rep_pre .tags]
+    set live_ok [redis_command $rep_fd JSON.GET rep_live .ok]
+    if {$live_n != 15 || $live_len != 2 || $live_ok ne "true"} {
+      error "Live replication mismatch: n=$live_n len=$live_len ok=$live_ok ($progress)"
+    }
+  } failure]
 
   catch {redis_command $rep_fd SHUTDOWN NOSAVE}
   catch {close $rep_fd}
   file delete -force "/tmp/$rep_rdb" $rep_log
   r DEL rep_pre rep_live
 
-  if {$pre_name ne {"before"}} { error "Full PSYNC mismatch: $pre_name" }
-  if {$live_n != 15 || $live_len != 2 || $live_ok ne "true"} {
-    error "Live replication mismatch: n=$live_n len=$live_len ok=$live_ok"
-  }
+  if {$failed} { error $failure }
 }
 
 puts "\n=== Phase 1: Safety, Boundaries & Correctness ==="

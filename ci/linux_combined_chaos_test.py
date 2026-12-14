@@ -26,6 +26,68 @@ import time
 
 import redis
 from redis.cluster import RedisCluster
+from redis.crc import key_slot
+
+
+def wait_for_seed(masters, replicas):
+    # The cluster client writes on different connections. WAIT on the admin
+    # connections would only cover their own last writes, not the seed data.
+    targets = {port: c.info("replication") for _, port, c in masters}
+    start = time.monotonic()
+    while True:
+        caught_up = set()
+        progress = {}
+        for _, port, c in replicas:
+            info = c.info("replication")
+            primary = info.get("master_port")
+            target = targets.get(primary, {})
+            applied = info.get("slave_repl_offset", -1)
+            offset = target.get("master_repl_offset")
+            link = info.get("master_link_status")
+            same_history = primary in targets and info["master_replid"] == target["master_replid"]
+            progress[port] = (primary, link, same_history, applied, offset)
+            if link == "up" and same_history and offset is not None and applied >= offset:
+                caught_up.add(primary)
+        elapsed = time.monotonic() - start
+        if caught_up == targets.keys():
+            print(f"  Seed replicated in {elapsed:.3f}s (primary, link, same history, applied, target): {progress}")
+            return
+        if elapsed >= 10:
+            raise AssertionError(f"Seed replication timeout after {elapsed:.3f}s: {progress}")
+        time.sleep(0.05)
+
+
+def slot_owners(client):
+    return sorted((start, end, owner[1]) for start, end, owner, *_ in client.cluster("SLOTS"))
+
+
+def check_json_keys(masters, acked, original_slots):
+    # Compare local inventories with both the acknowledged keys and cluster routing.
+    deadline = time.monotonic() + 5
+    first = True
+    while True:
+        views = {port: slot_owners(c) for port, c in masters}
+        current = next(iter(views.values()))
+        states = {port: c.cluster("INFO").get("cluster_state") for port, c in masters}
+        actual = {(key, port) for port, c in masters for key in c.keys("cj:*")}
+        expected = {(key, port) for key, slot in acked.items()
+                    for start, end, port in current if start <= slot <= end}
+        if (all(view == current for view in views.values()) and set(states.values()) == {"ok"}
+                and len(expected) == len(acked) and actual == expected):
+            print(f"  Post-failover slots: {current}, verified {len(actual)} acknowledged JSON keys")
+            return len(actual)
+        expired = time.monotonic() >= deadline
+        if first or expired:
+            missing = acked.keys() - {key for key, _ in actual}
+            print(f"  JSON check: original slots={original_slots}, current views={views}, states={states}, "
+                  f"acked key -> slot={acked}, missing={sorted(missing)}, "
+                  f"absent on owner={sorted(expected - actual)}, unexpected={sorted(actual - expected)}")
+            for port, c in masters:
+                print(f"  Node {port}: {c.info('replication')}")
+            first = False
+        if expired:
+            raise AssertionError(f"Expected 300 JSON docs on their slot owners, got {len(actual)}")
+        time.sleep(0.2)
 
 
 def free_ports(n: int):
@@ -129,19 +191,22 @@ def main() -> int:
             "SCHEMA", "$.title", "AS", "title", "TEXT", "$.v", "AS", "v", "NUMERIC"
         ) == "OK"
 
+        original_slots = slot_owners(masters[0][2])
+        acked_json = {}
         acked_bf = set()
         for i in range(300):
             k = f"ch:{{t{i % 30}}}:{i}"
             rc.hset(k, mapping={"title": f"chaosdoc item{i}", "cat": f"g{i % 5}", "v": str(i)})
             jk = f"cj:{{t{i % 30}}}:{i}"
-            rc.execute_command("JSON.SET", jk, "$", json.dumps({"title": f"chaosjson item{i}", "v": i}))
+            reply = rc.execute_command("JSON.SET", jk, "$", json.dumps({"title": f"chaosjson item{i}", "v": i}))
+            assert reply in ("OK", True), f"JSON.SET {jk} failed: {reply}"
+            acked_json[jk] = key_slot(jk.encode())
             bk = f"bf:{{t{i % 10}}}"
             rc.execute_command("BF.ADD", bk, f"elem_{i}")
             acked_bf.add((bk, f"elem_{i}"))
 
-        # Ensure seeded data has replicated to all replicas before SIGKILL
-        for _, _, mc in masters:
-            mc.execute_command("WAIT", "1", "5000")
+        assert len(acked_json) == 300
+        wait_for_seed(masters, replicas)
 
         r3_pre = masters[0][2].execute_command("FT.SEARCH", "ch_hash", "chaosdoc", "LIMIT", "0", "5")
         assert isinstance(r3_pre, dict) and r3_pre["total_results"] == 300, f"Expected RESP3 dict(300), got {r3_pre}"
@@ -231,11 +296,8 @@ def main() -> int:
                     if idx != kill_idx
                 ]
                 if last_ci.get("cluster_state") == "ok":
-                    live_masters = [
-                        c for idx, c in enumerate(nodes)
-                        if idx != kill_idx and str(c.role()[0]) == "master"
-                    ]
-                    if len(live_masters) == 3:
+                    survivors = [(ports[idx], nodes[idx]) for idx, role in last_roles if role == "master"]
+                    if len(survivors) == 3:
                         break
             except Exception as e:
                 last_ci = repr(e)
@@ -251,10 +313,9 @@ def main() -> int:
             t.join(timeout=5.0)
         print(f"  Chaos traffic summary: reads={stats['reads']}, writes={stats['writes']}, transient_errs={stats['transient_errs']}")
 
-        time.sleep(1.0)
-        live_masters = [c for idx, c in enumerate(nodes) if idx != kill_idx and c.role()[0] == "master"]
+        live_json_keys = check_json_keys(survivors, acked_json, original_slots)
+        live_masters = [c for _, c in survivors]
         live_hash_keys = sum(len(lm.keys("ch:*")) for lm in live_masters)
-        live_json_keys = sum(len(lm.keys("cj:*")) for lm in live_masters)
 
         r3_hash = live_masters[0].execute_command("FT.SEARCH", "ch_hash", "*", "LIMIT", "0", "0")
         r3_json = live_masters[0].execute_command("FT.SEARCH", "ch_json", "*", "LIMIT", "0", "0")
