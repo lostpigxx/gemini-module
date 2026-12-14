@@ -180,6 +180,9 @@ static int CmdQuantile(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) 
     if (RedisModule_StringToDouble(argv[2 + i], &qs[i]) != REDISMODULE_OK) {
       return RedisModule_ReplyWithError(ctx, "ERR invalid quantile");
     }
+    if (!(qs[i] >= 0 && qs[i] <= 1)) {
+      return RedisModule_ReplyWithError(ctx, "ERR T-Digest: quantile should be in [0,1]");
+    }
   }
 
   std::optional<TdigestSketch> scratch;
@@ -308,6 +311,9 @@ static int CmdByrank(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (RedisModule_StringToLongLong(argv[2 + i], &ranks[i]) != REDISMODULE_OK) {
       return RedisModule_ReplyWithError(ctx, "ERR invalid rank");
     }
+    if (ranks[i] < 0) {
+      return RedisModule_ReplyWithError(ctx, "ERR T-Digest: rank needs to be non negative");
+    }
   }
 
   std::optional<TdigestSketch> scratch;
@@ -340,6 +346,9 @@ static int CmdByrevrank(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     if (RedisModule_StringToLongLong(argv[2 + i], &ranks[i]) != REDISMODULE_OK) {
       return RedisModule_ReplyWithError(ctx, "ERR invalid rank");
     }
+    if (ranks[i] < 0) {
+      return RedisModule_ReplyWithError(ctx, "ERR T-Digest: rank needs to be non negative");
+    }
   }
 
   std::optional<TdigestSketch> scratch;
@@ -371,6 +380,9 @@ static int CmdTrimmedMean(RedisModuleCtx* ctx, RedisModuleString** argv, int arg
   }
   if (RedisModule_StringToDouble(argv[3], &highQ) != REDISMODULE_OK) {
     return RedisModule_ReplyWithError(ctx, "ERR invalid high cut quantile");
+  }
+  if (!(lowQ >= 0 && lowQ < highQ && highQ <= 1)) {
+    return RedisModule_ReplyWithError(ctx, "ERR T-Digest: expected 0 <= low < high <= 1");
   }
 
   std::optional<TdigestSketch> scratch;

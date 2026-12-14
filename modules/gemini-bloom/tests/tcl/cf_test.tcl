@@ -790,9 +790,13 @@ test_error "CF.ADD on string key" {
   r CF.ADD cf_wrongtype_string item
 } {WRONGTYPE*}
 
-test_error "CF.EXISTS on string key" {
+test "CF.EXISTS on string key" {
   r CF.EXISTS cf_wrongtype_string item
-} {WRONGTYPE*}
+} 0
+
+test "CF.MEXISTS on string key" {
+  r CF.MEXISTS cf_wrongtype_string item other
+} {0 0}
 
 test_error "CF.INFO on string key" {
   r CF.INFO cf_wrongtype_string

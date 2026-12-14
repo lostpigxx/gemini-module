@@ -269,6 +269,13 @@ test_error "CMS.INCRBY on missing key returns error" {
   r CMS.INCRBY cms_missing item 1
 } {ERR*}
 
+test "CMS.INCRBY supports signed increments" {
+  r CMS.INITBYDIM cms_signed 100 3
+  r CMS.INCRBY cms_signed x 5
+  r CMS.INCRBY cms_signed x -2
+  r CMS.QUERY cms_signed x
+} 3
+
 test "CMS.INCRBY single item" {
   r CMS.INCRBY cms_basic foo 5
 } {5}

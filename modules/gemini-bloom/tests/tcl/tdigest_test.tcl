@@ -390,6 +390,14 @@ test_assert "TDIGEST.BYREVRANK at revrank>=n returns -inf" {
 
 puts "\n=== TDIGEST.TRIMMED_MEAN ==="
 
+foreach args {{QUANTILE 0.5 -0.1} {QUANTILE 0 1.1} {BYRANK 0 -1} {BYREVRANK 1 -1}
+              {TRIMMED_MEAN -0.1 1} {TRIMMED_MEAN 0 1.1} {TRIMMED_MEAN 0.4 0.4}
+              {TRIMMED_MEAN 0.7 0.3}} {
+  test_error "TDIGEST rejects $args" {
+    r TDIGEST.[lindex $args 0] td_quantile {*}[lrange $args 1 end]
+  } {ERR T-Digest*}
+}
+
 test_assert "TDIGEST.TRIMMED_MEAN over full range approximates mean" {
   set v [r TDIGEST.TRIMMED_MEAN td_quantile 0.0 1.0]
   if {abs($v - 500.5) > 20.0} { error "expected ~500.5, got $v" }

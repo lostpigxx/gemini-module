@@ -362,7 +362,7 @@ static int CmdExists(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   auto* filter = GetFilter(key);
-  if (!filter) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!filter) return RedisModule_ReplyWithLongLong(ctx, 0);
   if (RejectIfLoading(ctx, filter)) return REDISMODULE_OK;
 
   size_t len;
