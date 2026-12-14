@@ -431,3 +431,18 @@ TEST(BitmapContainerTest, All3x3DisjointSubsetAndEqualVariants) {
     }
   }
 }
+
+TEST(BitmapComplement, DenseResultsUseRunsWhenSmaller) {
+  auto full = Container::MakeRange(0, 65535);
+  auto sparse = Container::MakeSingle(1234);
+  auto diff = ContainerAndNot(full, sparse);
+  auto xored = ContainerXor(full, sparse);
+  sparse.ConvertToBitset();
+  sparse.FlipRange(0, 65535);
+  for (const auto* c : {&diff, &xored, &sparse}) {
+    EXPECT_EQ(c->type, ContainerType::kRun);
+    EXPECT_EQ(c->Cardinality(), 65535u);
+    EXPECT_FALSE(c->Contains(1234));
+    EXPECT_LT(c->MemoryUsage(), 128u);
+  }
+}

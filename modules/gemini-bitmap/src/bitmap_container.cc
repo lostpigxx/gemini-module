@@ -248,7 +248,7 @@ uint32_t SelectInWord(uint64_t w, uint32_t k) {
   return Ctz64(w);
 }
 
-// Convert a bitset word buffer with known cardinality into an Array or Bitset Container.
+// Prefer runs when the result contains long contiguous spans.
 Container ContainerFromBitsetWords(const uint64_t* words, uint32_t card) {
   if (card == 0) return Container();
   if (card <= kArrayMaxSize) {
@@ -269,7 +269,9 @@ Container ContainerFromBitsetWords(const uint64_t* words, uint32_t card) {
     Run16 full{0, 65535};
     return Container::MakeRunFromRuns(&full, 1, kContainerMaxCard);
   }
-  return Container::MakeBitsetFromWords(words, card);
+  auto result = Container::MakeBitsetFromWords(words, card);
+  result.Optimize();
+  return result;
 }
 
 // Helper: merge a new interval [s, e] into a sorted vector of runs.
@@ -546,9 +548,9 @@ void Container::Optimize() {
     n_runs = AsRun()->n_runs;
   }
 
-  uint32_t run_bytes = n_runs * 4;
-  uint32_t arr_bytes = (card <= kArrayMaxSize) ? (card * 2) : 0xFFFFFFFFU;
-  uint32_t bit_bytes = 8192;
+  size_t run_bytes = sizeof(RunContainer) + n_runs * sizeof(Run16);
+  size_t arr_bytes = card <= kArrayMaxSize ? sizeof(ArrayContainer) + card * sizeof(uint16_t) : SIZE_MAX;
+  size_t bit_bytes = type == ContainerType::kBitset ? MemoryUsage() : sizeof(BitsetContainer);
 
   if (run_bytes < arr_bytes && run_bytes < bit_bytes) {
     ConvertToRun();
@@ -575,6 +577,9 @@ size_t Container::MemoryUsage() const {
     case ContainerType::kArray:
       return sizeof(ArrayContainer) + sizeof(uint16_t) * AsArray()->capacity;
     case ContainerType::kBitset:
+#ifndef REDIS_BITMAP_TESTING
+      if (RedisModule_MallocSize) return RedisModule_MallocSize(ptr);
+#endif
       return sizeof(BitsetContainer);
     case ContainerType::kRun:
       return sizeof(RunContainer) + sizeof(Run16) * AsRun()->capacity;
@@ -895,6 +900,8 @@ int64_t Container::FlipRange(uint16_t start, uint16_t end) {
       Destroy();
       Run16 full{0, 65535};
       *this = MakeRunFromRuns(&full, 1, kContainerMaxCard);
+    } else {
+      Optimize();
     }
     return delta;
   }
