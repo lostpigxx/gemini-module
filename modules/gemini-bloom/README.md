@@ -79,7 +79,7 @@ fails and removes the incomplete destination. Retry from the header with a consi
 
 | Command | Flags | Description |
 |---|---|---|
-| `TDIGEST.CREATE key [COMPRESSION compression]` | `write deny-oom` | Create an empty T-Digest sketch. |
+| `TDIGEST.CREATE key [COMPRESSION compression]` | `write deny-oom` | Create an empty T-Digest sketch. Above 4,194,304 centroids, compression folds adjacent interior pairs to preserve all observations at reduced precision. |
 | `TDIGEST.ADD key value [value ...]` | `write deny-oom` | Add observations to the sketch. |
 | `TDIGEST.RESET key` | `write deny-oom` | Clear all observations while preserving compression. |
 | `TDIGEST.MERGE dest numkeys src [src ...] [COMPRESSION c] [OVERRIDE]` | `write deny-oom getkeys-api` | Merge multiple sketches into `dest` (supports Redis 7 KeySpecs). |

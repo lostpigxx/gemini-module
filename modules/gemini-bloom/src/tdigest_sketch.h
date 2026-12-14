@@ -62,7 +62,8 @@ public:
 
   // Folds all buffered observations into the sorted centroid list. No-op if
   // the buffer is already empty.
-  void Compress();
+  bool Compress();
+  bool AddBatch(std::span<const double> values);
 
   // Merges the full (centroid + buffered) contents of every source into
   // *this*, then compresses using this sketch's own compression setting.

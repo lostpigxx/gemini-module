@@ -301,3 +301,21 @@ TEST(TdigestSketchTest, K1ScaleFunctionHighTailAccuracyOnHeavyTailedData) {
   CheckQ(0.999, 0.03);
   CheckQ(0.9999, 0.05);
 }
+
+TEST(TdigestSketchTest, BatchCommitAcrossFlushes) {
+  auto sketch = TdigestSketch::Create(100);
+  ASSERT_TRUE(sketch);
+  ASSERT_TRUE(sketch->Add(2));
+  std::vector<double> batch(999, 3);
+  batch.back() = std::nan("");
+  EXPECT_FALSE(sketch->AddBatch(batch));
+  EXPECT_EQ(sketch->TotalWeight(), 1);
+  EXPECT_EQ(sketch->NumCompressions(), 0u);
+  batch.back() = 5;
+  ASSERT_TRUE(sketch->AddBatch(batch));
+  EXPECT_EQ(sketch->TotalWeight(), 1000);
+  EXPECT_EQ(sketch->NumCompressions(), 2u);
+  ASSERT_TRUE(sketch->Compress());
+  EXPECT_EQ(sketch->NumBuffered(), 0u);
+  EXPECT_EQ(sketch->Max(), 5);
+}

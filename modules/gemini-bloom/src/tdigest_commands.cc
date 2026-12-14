@@ -138,10 +138,8 @@ static int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
-  for (size_t i = 0; i < numValues; i++) {
-    if (!sketch->Add(values[i])) {
-      return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
-    }
+  if (!sketch->AddBatch({values.data(), numValues})) {
+    return RedisModule_ReplyWithError(ctx, "ERR cannot append or compress digest");
   }
 
   RedisModule_ReplicateVerbatim(ctx);
@@ -153,8 +151,7 @@ static int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 static bool PrepareReadView(RedisModuleCtx* ctx, TdigestSketch*& sketch, std::optional<TdigestSketch>& scratch) {
   if (!sketch->NumBuffered()) return true;
   scratch = sketch->Clone();
-  if (scratch) scratch->Compress();
-  if (!scratch || scratch->NumBuffered()) {
+  if (!scratch || !scratch->Compress()) {
     RedisModule_ReplyWithError(ctx, "ERR cannot prepare merged digest");
     return false;
   }

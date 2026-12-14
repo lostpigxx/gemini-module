@@ -199,7 +199,27 @@ bool TdigestSketch::Add(double value, double weight) {
   numBuffered_++;
   unmergedWeight_ += weight;
 
-  if (numBuffered_ >= BufferFlushThreshold(compression_)) Compress();
+  return numBuffered_ < BufferFlushThreshold(compression_) || Compress();
+}
+
+bool TdigestSketch::AddBatch(std::span<const double> values) {
+  for (double v : values) {
+    if (!std::isfinite(v)) return false;
+  }
+  // Reserve once for a pure append. Stage any flush so a failed rebuild
+  // cannot leave an unreplicated prefix or reorder the stored buffer.
+  if (values.size() + numBuffered_ < BufferFlushThreshold(compression_)) {
+    if (!EnsureBufferCapacity(numBuffered_ + static_cast<uint32_t>(values.size()))) return false;
+    for (double v : values) Add(v);
+    return true;
+  }
+  auto staged = Clone();
+  if (!staged) return false;
+  if (staged->numBuffered_ >= BufferFlushThreshold(compression_) && !staged->Compress()) return false;
+  for (double v : values) {
+    if (!staged->Add(v)) return false;
+  }
+  *this = std::move(*staged);
   return true;
 }
 
@@ -262,7 +282,25 @@ bool TdigestSketch::RebuildFromSorted(const Centroid* points, size_t count, doub
     std::reverse(out, out + outCount);
   }
 
-  if (outCount > kTdigestMaxCentroids || !EnsureCentroidCapacity(static_cast<uint32_t>(outCount))) {
+  // At extreme compression the scale sweep can exceed the persisted
+  // centroid limit. Combine adjacent interior pairs in place, keeping
+  // both endpoints and all weight, with room for subsequent batches.
+  while (outCount > kTdigestMaxCentroids) {
+    size_t write = 1;
+    for (size_t read = 1; read + 1 < outCount; read += 2) {
+      const auto a = out[read];
+      if (read + 2 == outCount) {
+        out[write++] = a;
+        break;
+      }
+      const auto b = out[read + 1];
+      double weight = a.weight + b.weight;
+      out[write++] = {std::lerp(a.mean, b.mean, b.weight / weight), weight};
+    }
+    out[write++] = out[outCount - 1];
+    outCount = write;
+  }
+  if (!EnsureCentroidCapacity(static_cast<uint32_t>(outCount))) {
     RMFree(out);
     return false;
   }
@@ -274,8 +312,8 @@ bool TdigestSketch::RebuildFromSorted(const Centroid* points, size_t count, doub
   return true;
 }
 
-void TdigestSketch::Compress() {
-  if (numBuffered_ == 0) return;
+bool TdigestSketch::Compress() {
+  if (numBuffered_ == 0) return true;
 
   double totalWeight = mergedWeight_ + unmergedWeight_;
   size_t totalCount = static_cast<size_t>(numCentroids_) + numBuffered_;
@@ -285,7 +323,7 @@ void TdigestSketch::Compress() {
             [](const Centroid& a, const Centroid& b) { return a.mean < b.mean; });
 
   auto* merged = static_cast<Centroid*>(RMAlloc(sizeof(Centroid) * totalCount));
-  if (!merged) return;
+  if (!merged) return false;
 
   std::merge(centroids_, centroids_ + numCentroids_,
              buffer_, buffer_ + numBuffered_,
@@ -294,11 +332,12 @@ void TdigestSketch::Compress() {
 
   bool ok = RebuildFromSorted(merged, totalCount, totalWeight);
   RMFree(merged);
-  if (!ok) return;
+  if (!ok) return false;
 
   numBuffered_ = 0;
   unmergedWeight_ = 0.0;
   numCompressions_++;
+  return true;
 }
 
 bool TdigestSketch::Merge(std::span<const TdigestSketch* const> sources) {
@@ -431,8 +470,7 @@ double TdigestSketch::RankReal(double value) const {
 }
 
 double TdigestSketch::Quantile(double q) {
-  Compress();
-  if (Empty()) return kNan;
+  if (!Compress() || Empty()) return kNan;
   if (!std::isfinite(q)) return kNan;
   if (q <= 0.0) return min_;
   if (q >= 1.0) return max_;
@@ -441,8 +479,7 @@ double TdigestSketch::Quantile(double q) {
 }
 
 double TdigestSketch::Cdf(double value) {
-  Compress();
-  if (Empty()) return kNan;
+  if (!Compress() || Empty()) return kNan;
   if (value < min_) return 0.0;
   if (value > max_) return 1.0;
   return RankReal(value) / TotalWeight();
@@ -459,24 +496,21 @@ int64_t ClampFloorToInt64(double v) {
 }  // namespace
 
 int64_t TdigestSketch::Rank(double value) {
-  Compress();
-  if (Empty()) return -2;
+  if (!Compress() || Empty()) return -2;
   if (value < min_) return -1;
   if (value > max_) return ClampFloorToInt64(TotalWeight());
   return ClampFloorToInt64(RankReal(value));
 }
 
 int64_t TdigestSketch::RevRank(double value) {
-  Compress();
-  if (Empty()) return -2;
+  if (!Compress() || Empty()) return -2;
   if (value > max_) return -1;
   if (value < min_) return ClampFloorToInt64(TotalWeight());
   return ClampFloorToInt64(TotalWeight() - RankReal(value));
 }
 
 double TdigestSketch::ByRank(double rank) {
-  Compress();
-  if (Empty()) return kNan;
+  if (!Compress() || Empty()) return kNan;
   double n = TotalWeight();
   if (rank <= 0.0) return min_;
   if (rank >= n) return kInf;
@@ -486,8 +520,7 @@ double TdigestSketch::ByRank(double rank) {
 }
 
 double TdigestSketch::ByRevRank(double revRank) {
-  Compress();
-  if (Empty()) return kNan;
+  if (!Compress() || Empty()) return kNan;
   double n = TotalWeight();
   if (revRank <= 0.0) return max_;
   if (revRank >= n) return -kInf;
@@ -497,8 +530,7 @@ double TdigestSketch::ByRevRank(double revRank) {
 }
 
 double TdigestSketch::TrimmedMean(double lowQ, double highQ) {
-  Compress();
-  if (Empty()) return kNan;
+  if (!Compress() || Empty()) return kNan;
   if (!std::isfinite(lowQ) || !std::isfinite(highQ) || lowQ < 0.0 || highQ > 1.0 || lowQ >= highQ) {
     return kNan;
   }
