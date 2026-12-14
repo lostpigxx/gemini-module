@@ -268,6 +268,7 @@ void ReplyWithIndexInfo(
     RedisModuleCtx* ctx, const IndexEntry& entry, uint64_t num_docs, uint64_t num_terms,
     uint64_t inverted_bytes, uint64_t vector_bytes, bool bg_indexing, double percent_indexed,
     uint64_t cursor_idle, uint64_t cursor_created, uint64_t cursor_expired,
+    const gemini_search::FieldFailures& failures,
     const std::vector<std::tuple<std::string, uint64_t, bool, double>>* cluster_shards = nullptr);
 
 // Aggregation & cursor commands (search_agg_cmds.cc)

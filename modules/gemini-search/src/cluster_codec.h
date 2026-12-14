@@ -455,6 +455,12 @@ struct RpcInfoStatsRequest {
   std::string index_name;
 };
 
+struct FieldFailures {
+  uint64_t vector = 0;
+  uint64_t geo = 0;
+  uint64_t shape = 0;
+};
+
 struct RpcInfoStatsResponse {
   bool ok = false;
   std::string error_msg;
@@ -469,6 +475,7 @@ struct RpcInfoStatsResponse {
   uint64_t cursor_idle = 0;
   uint64_t cursor_total_created = 0;
   uint64_t cursor_total_expired = 0;
+  FieldFailures failures{};
 };
 
 void EncodeInfoStatsRequest(const RpcInfoStatsRequest& req, std::string& out);

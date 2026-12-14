@@ -313,6 +313,7 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
                                  bool schedule_on_moved = true) {
   std::unordered_map<std::string, std::string> doc_fields;
 
+  gemini_search::FieldFailures malformed;
   for (auto& fspec : entry.spec.fields) {
     const std::string& path =
         fspec.json_path.empty() ? fspec.name : fspec.json_path;
@@ -363,7 +364,9 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
     const char* data = RedisModule_CallReplyStringPtr(reply, &len);
     std::string raw = (data && len > 0) ? std::string(data, len) : std::string();
     RedisModule_FreeCallReply(reply);
-    if (raw.empty()) continue;
+    // JSONPath wraps matches in an array. [] is absent, [[]] is a present empty array.
+    const bool wrapped = !path.empty() && path.front() == '$';
+    if (raw.empty() || raw == "null" || (wrapped && (raw == "[]" || raw == "[null]"))) continue;
 
     if (fspec.type == FieldType::kTag) {
       auto vals = ExtractJsonArray(raw);
@@ -405,13 +408,24 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
       std::string blob = ExtractJsonVectorBlob(
           raw, fspec.vector_params.dim, fspec.vector_params.data_type);
       if (!blob.empty()) doc_fields[fspec.name] = std::move(blob);
+      else if (!fspec.noindex) ++malformed.vector;
     } else {
-      std::string scalar = ExtractJsonScalar(raw);
+      const bool nested = wrapped ? raw.starts_with("[[") : raw.front() == '[';
+      std::string scalar = nested ? std::string{} : ExtractJsonScalar(raw);
       if (!scalar.empty()) doc_fields[fspec.name] = std::move(scalar);
+      else if (!fspec.noindex && fspec.type == FieldType::kGeo) ++malformed.geo;
+      else if (!fspec.noindex && fspec.type == FieldType::kGeoShape) ++malformed.shape;
     }
   }
 
-  if (doc_fields.empty() || !PassesIndexFilter(entry.spec, doc_fields)) {
+  const bool accepted = PassesIndexFilter(entry.spec, doc_fields);
+  // Only extraction failures need counting here. Parsed values are validated downstream.
+  if (accepted && entry.stats) {
+    if (malformed.vector) entry.stats->vector_errors.fetch_add(malformed.vector, std::memory_order_relaxed);
+    if (malformed.geo) entry.stats->geo_errors.fetch_add(malformed.geo, std::memory_order_relaxed);
+    if (malformed.shape) entry.stats->shape_errors.fetch_add(malformed.shape, std::memory_order_relaxed);
+  }
+  if (doc_fields.empty() || !accepted) {
     RemoveIndexedKey(entry, key_name);
     return true;
   }

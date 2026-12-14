@@ -2000,6 +2000,7 @@ int ClusterInfoReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, 
   uint64_t total_cursor_idle = 0;
   uint64_t total_cursor_created = 0;
   uint64_t total_cursor_expired = 0;
+  FieldFailures failures;
   bool any_indexing = false;
   double weighted_done = 0.0;
   double weighted_total = 0.0;
@@ -2019,6 +2020,9 @@ int ClusterInfoReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, 
     total_cursor_idle += st.cursor_idle;
     total_cursor_created += st.cursor_total_created;
     total_cursor_expired += st.cursor_total_expired;
+    failures.vector += st.failures.vector;
+    failures.geo += st.failures.geo;
+    failures.shape += st.failures.shape;
     if (st.bg_indexing) any_indexing = true;
 
     if (st.bg_indexing && st.bg_total_keys > 0) {
@@ -2046,7 +2050,7 @@ int ClusterInfoReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, 
   std::shared_lock<std::shared_mutex> idx_lk(entry_ptr->Mutex());
   ReplyWithIndexInfo(ctx, *entry_ptr, total_docs, total_terms, total_inv_bytes, total_vec_bytes,
                      any_indexing, global_pct, total_cursor_idle, total_cursor_created,
-                     total_cursor_expired, &shard_summary);
+                     total_cursor_expired, failures, &shard_summary);
   return REDISMODULE_OK;
 }
 

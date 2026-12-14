@@ -18,6 +18,9 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
 
 FT.INFO reports skipped VECTOR, GEO and GEOSHAPE field values in
 `hash_indexing_failures` and breaks them down by type in `field_indexing_failures`.
+This includes malformed JSON values, excluding missing paths and nulls. Cluster
+coordinators sum the counters across shards. Use matching module versions on all
+shards to receive the extended statistics.
 Each failed decode during indexing or reindexing counts once. Valid fields
 remain searchable. These are local, in-memory counters for the current index
 instance. Reloads can recount bad values during an index rebuild.

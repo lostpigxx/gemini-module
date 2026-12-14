@@ -443,6 +443,26 @@ def test_search_cluster_phase67(
     rc.execute_command("JSON.SET", f"p67j:{{{t1}}}:2", "$", '{"name":"beta","score":22}')
     rc.execute_command("JSON.SET", f"p67j:{{{t2}}}:3", "$", '{"name":"gamma","score":33}')
 
+    # Malformed fields on remote shards must be visible from every coordinator.
+    assert nodes[0].execute_command(
+        "FT.CREATE", "bad_json", "ON", "JSON", "PREFIX", "1", "badj:",
+        "SCHEMA", "$.name", "AS", "name", "TEXT",
+        "$.v", "AS", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2",
+        "$.g", "AS", "g", "GEO", "$.s", "AS", "s", "GEOSHAPE", "FLAT",
+    ) == "OK"
+    for tag, doc in [(t0, '{"name":"missing","v":null}'),
+                     (t1, '{"name":"short","v":[1,2],"g":{},"s":[]}'),
+                     (t2, '{"name":"invalid","v":["a","b","c","d"],"g":"bad"}')]:
+        rc.execute_command("JSON.SET", f"badj:{{{tag}}}", "$", doc)
+    for node in nodes:
+        info = kv_list_to_dict(node.execute_command("FT.INFO", "bad_json"))
+        counts = kv_list_to_dict(info["field_indexing_failures"])
+        assert counts == {"VECTOR": 2, "GEO": 2, "GEOSHAPE": 1}, counts
+        assert int(info["hash_indexing_failures"]) == 5, info
+    nodes[0].execute_command("FT.DROPINDEX", "bad_json")
+    for tag in [t0, t1, t2]:
+        rc.delete(f"badj:{{{tag}}}")
+
     # 2. FT.CREATE from node0 -> immediately visible & auto-indexed on ALL 3 nodes, NO bare DB key!
     assert nodes[0].execute_command(
         "FT.CREATE", "p67_hash", "ON", "HASH", "PREFIX", "1", "p67h:",

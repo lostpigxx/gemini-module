@@ -756,6 +756,17 @@ TEST(ClusterCodecTest, Phase69PayloadsAndClusterHashSlotRoundTrip) {
   EXPECT_EQ(info_resp_out.num_docs, 500u);
   EXPECT_TRUE(info_resp_out.bg_indexing);
   EXPECT_DOUBLE_EQ(info_resp_out.percent_indexed, 0.50);
+  EXPECT_EQ(info_resp_out.failures.vector, 0u);
+  info_resp.failures = {255, 3, 5};
+  std::string extended;
+  EncodeInfoStatsResponse(info_resp, extended);
+  ASSERT_TRUE(DecodeInfoStatsResponse(extended, info_resp_out));
+  EXPECT_EQ(info_resp_out.failures.vector, 255u);
+  EXPECT_EQ(info_resp_out.failures.geo, 3u);
+  EXPECT_EQ(info_resp_out.failures.shape, 5u);
+  for (size_t n = info_resp_buf.size() + 1; n < extended.size(); ++n) {
+    EXPECT_FALSE(DecodeInfoStatsResponse(extended.substr(0, n), info_resp_out));
+  }
 
   // TagVals
   RpcTagValsRequest tv_req{"idx_tv", "tags"};

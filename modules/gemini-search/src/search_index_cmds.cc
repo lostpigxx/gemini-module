@@ -692,6 +692,7 @@ void ReplyWithIndexInfo(
     RedisModuleCtx* ctx, const IndexEntry& entry, uint64_t num_docs, uint64_t num_terms,
     uint64_t inverted_bytes, uint64_t vector_bytes, bool bg_indexing, double percent_indexed,
     uint64_t cursor_idle, uint64_t cursor_created, uint64_t cursor_expired,
+    const gemini_search::FieldFailures& failures,
     const std::vector<std::tuple<std::string, uint64_t, bool, double>>* cluster_shards) {
   long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 42 +
                   (!entry.spec.custom_dict.empty() ? 2 : 0) +
@@ -821,9 +822,7 @@ void ReplyWithIndexInfo(
   RedisModule_ReplyWithSimpleString(ctx, "key_table_size_mb");
   RedisModule_ReplyWithCString(ctx, FormatMb(doc_mem).c_str());
 
-  const auto vectors = entry.stats ? entry.stats->vector_errors.load(std::memory_order_relaxed) : 0;
-  const auto geo = entry.stats ? entry.stats->geo_errors.load(std::memory_order_relaxed) : 0;
-  const auto shapes = entry.stats ? entry.stats->shape_errors.load(std::memory_order_relaxed) : 0;
+  const auto& [vectors, geo, shapes] = failures;
   RedisModule_ReplyWithSimpleString(ctx, "hash_indexing_failures");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(vectors + geo + shapes));
   RedisModule_ReplyWithSimpleString(ctx, "field_indexing_failures");
@@ -1011,6 +1010,11 @@ gemini_search::RpcInfoStatsResponse ExecuteLocalInfoStats(
   resp.bg_scanned_keys = static_cast<uint64_t>(entry.bg_scanned_keys);
   resp.bg_total_keys = static_cast<uint64_t>(entry.bg_total_keys);
   resp.percent_indexed = entry.percent_indexed;
+  if (entry.stats) {
+    resp.failures.vector = entry.stats->vector_errors.load(std::memory_order_relaxed);
+    resp.failures.geo = entry.stats->geo_errors.load(std::memory_order_relaxed);
+    resp.failures.shape = entry.stats->shape_errors.load(std::memory_order_relaxed);
+  }
   {
     std::lock_guard<std::mutex> clk(GetCursorsMutex());
     resp.cursor_idle = static_cast<uint64_t>(GetCursors().size());
@@ -1052,7 +1056,8 @@ int FtInfoCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::shared_lock<std::shared_mutex> idx_lk(entry_ptr->Mutex());
   ReplyWithIndexInfo(ctx, *entry_ptr, stats.num_docs, stats.num_terms, stats.inverted_bytes,
                      stats.vector_bytes, stats.bg_indexing, stats.percent_indexed,
-                     stats.cursor_idle, stats.cursor_total_created, stats.cursor_total_expired);
+                     stats.cursor_idle, stats.cursor_total_created, stats.cursor_total_expired,
+                     stats.failures);
   return REDISMODULE_OK;
 }
 
