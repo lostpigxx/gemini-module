@@ -457,6 +457,7 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!root) return REDISMODULE_OK;
 
   EvalBudget budget;
+  budget.read_only = true;
   SerializeOptions opts{};
   opts.byte_limit = kMaxReplyBytes;
   std::vector<std::string_view> path_args;
@@ -601,6 +602,7 @@ static int CmdType(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
@@ -748,6 +750,7 @@ static int CmdArrIndex(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) 
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     JsonValue::Destroy(search_val);
@@ -972,6 +975,7 @@ static int CmdArrLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
@@ -1243,6 +1247,7 @@ static int CmdStrLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
@@ -1464,6 +1469,7 @@ static int CmdObjKeys(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
@@ -1509,6 +1515,7 @@ static int CmdObjLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
@@ -1637,6 +1644,7 @@ static int CmdMGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   int num_keys = argc - 2;
   EvalBudget budget;
+  budget.read_only = true;
   SerializeOptions opts{};
   opts.byte_limit = kMaxReplyBytes;
   std::vector<std::string> replies(num_keys);
@@ -1932,6 +1940,7 @@ static int CmdDebug(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
 
     EvalBudget budget;
+    budget.read_only = true;
     auto matches = EvaluatePath(path, root, budget);
     if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
     bool is_mem = MatchArg(subcmd, "MEMORY");
@@ -2049,6 +2058,7 @@ static int CmdResp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 

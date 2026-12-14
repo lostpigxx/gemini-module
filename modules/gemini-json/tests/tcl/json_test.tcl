@@ -214,6 +214,27 @@ puts "Connected.\n"
 # Test cases
 # ============================================================
 
+test_assert "Numeric array reads preserve compact storage" {
+  foreach scalar {7 7.5} {
+    r JSON.SET compact $ [format {{"v":[%s%s]}} [string repeat "$scalar," 99999] $scalar]
+    set before [list [r MEMORY USAGE compact] [r JSON.DEBUG MEMORY compact]]
+    if {[r JSON.GET compact {$.v[0]}] ne [format {[%s]} $scalar]} {error "bad index view"}
+    if {[r JSON.GET compact {$.v[?(@>8)]}] ne {[]}} {error "bad filter"}
+    if {[string length [r JSON.GET compact {$.v[*]}]] < 200000} {error "bad wildcard"}
+    r JSON.GET compact {$.v[1,2]} {$.v[1:20]}
+    r JSON.MGET compact {$.v[0]}
+    r JSON.TYPE compact {$.v[1]}
+    r JSON.RESP compact {$.v[0]}
+    r JSON.DEBUG MEMORY compact {$.v[0]}
+    if {$before ne [list [r MEMORY USAGE compact] [r JSON.DEBUG MEMORY compact]]} {
+      error "numeric read changed resident memory"
+    }
+    r JSON.SET compact {$.v[1]} 42
+    if {[r JSON.GET compact {$.v[1]}] ne {[42]}} {error "write did not persist"}
+    r DEL compact
+  }
+}
+
 test_assert "Filter and match limits reject partial writes" {
   r JSON.SET budget $ [format {[%s"x"]} [string repeat {"x",} 500000]]
   foreach cmd {{JSON.SET budget $[*] 1} {JSON.DEL budget $[*]} {JSON.GET budget $[*]}

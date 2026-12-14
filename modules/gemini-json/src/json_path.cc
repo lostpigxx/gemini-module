@@ -1061,7 +1061,7 @@ static size_t CountPathMatches(EvalBudget& budget, const std::vector<FilterStep>
     size_t total = 0;
     if (cur->IsArray()) {
       for (uint32_t i = 0; i < cur->ArrayLen(); i++) {
-        total += CountPathMatches(budget, steps, idx + 1, cur->ArrayGet(i), first_only);
+        total += CountPathMatches(budget, steps, idx + 1, budget.Element(cur, i), first_only);
         if (budget.exhausted) return 0;
         if (first_only && total) return 1;
       }
@@ -1078,7 +1078,7 @@ static size_t CountPathMatches(EvalBudget& budget, const std::vector<FilterStep>
     if (!cur->IsArray()) return 0;
     int64_t r = ResolveIndex64(step.index, cur->ArrayLen());
     if (r < 0 || r >= static_cast<int64_t>(cur->ArrayLen())) return 0;
-    return CountPathMatches(budget, steps, idx + 1, cur->ArrayGet(static_cast<uint32_t>(r)), first_only);
+    return CountPathMatches(budget, steps, idx + 1, budget.Element(cur, static_cast<uint32_t>(r)), first_only);
   }
   if (!cur->IsObject()) return 0;
   return CountPathMatches(budget, steps, idx + 1, cur->ObjectGet(step.key), first_only);
@@ -1147,7 +1147,7 @@ static EvalValue ResolveOperand(EvalBudget& budget, const FilterOperand& op, Jso
       if (!cur->IsArray()) return out;
       int64_t r = ResolveIndex64(step.index, cur->ArrayLen());
       if (r < 0 || r >= static_cast<int64_t>(cur->ArrayLen())) return out;
-      cur = cur->ArrayGet(static_cast<uint32_t>(r));
+      cur = budget.Element(cur, static_cast<uint32_t>(r));
     } else {
       if (!cur->IsObject()) return out;
       cur = cur->ObjectGet(step.key);
@@ -1319,7 +1319,7 @@ static void EvalRecursive(EvalState& st, size_t seg_idx,
   if (current->IsArray()) {
     uint32_t n = current->ArrayLen();
     for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
-      EvalRecursive(st, seg_idx, current->ArrayGet(i), current,
+      EvalRecursive(st, seg_idx, st.budget.Element(current, i), current,
                     static_cast<int32_t>(i), {}, false, depth + 1);
     }
   } else if (current->IsObject()) {
@@ -1345,14 +1345,14 @@ static void EvalSlice(EvalState& st, size_t next_seg, const SliceParams& sp,
   if (step > 0) {
     for (int64_t i = start; i < stop && !st.budget.exhausted; i += step) {
       if (i >= 0 && i < static_cast<int64_t>(len)) {
-        Evaluate(st, next_seg, current->ArrayGet(static_cast<uint32_t>(i)),
+        Evaluate(st, next_seg, st.budget.Element(current, static_cast<uint32_t>(i)),
                  current, static_cast<int32_t>(i), {}, false, depth + 1);
       }
     }
   } else {
     for (int64_t i = start; i > stop && !st.budget.exhausted; i += step) {
       if (i >= 0 && i < static_cast<int64_t>(len)) {
-        Evaluate(st, next_seg, current->ArrayGet(static_cast<uint32_t>(i)),
+        Evaluate(st, next_seg, st.budget.Element(current, static_cast<uint32_t>(i)),
                  current, static_cast<int32_t>(i), {}, false, depth + 1);
       }
     }
@@ -1392,7 +1392,7 @@ static void Evaluate(EvalState& st, size_t seg_idx,
       if (current->IsArray()) {
         int64_t resolved = ResolveIndex64(seg.index, current->ArrayLen());
         if (resolved >= 0 && resolved < static_cast<int64_t>(current->ArrayLen())) {
-          Evaluate(st, seg_idx + 1, current->ArrayGet(static_cast<uint32_t>(resolved)),
+          Evaluate(st, seg_idx + 1, st.budget.Element(current, static_cast<uint32_t>(resolved)),
                    current, static_cast<int32_t>(resolved), {}, false, depth + 1);
         }
       }
@@ -1406,7 +1406,7 @@ static void Evaluate(EvalState& st, size_t seg_idx,
       if (current->IsArray()) {
         uint32_t n = current->ArrayLen();
         for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
-          Evaluate(st, seg_idx + 1, current->ArrayGet(i),
+          Evaluate(st, seg_idx + 1, st.budget.Element(current, i),
                    current, static_cast<int32_t>(i), {}, false, depth + 1);
         }
       } else if (current->IsObject()) {
@@ -1427,7 +1427,7 @@ static void Evaluate(EvalState& st, size_t seg_idx,
       if (current->IsArray()) {
         uint32_t n = current->ArrayLen();
         for (uint32_t i = 0; i < n && !st.budget.exhausted; i++) {
-          JsonValue* elem = current->ArrayGet(i);
+          JsonValue* elem = st.budget.Element(current, i);
           if (EvalFilterNode(st.budget, cond, cond.root, elem, st.root)) {
             Evaluate(st, seg_idx + 1, elem, current, static_cast<int32_t>(i), {}, false, depth + 1);
           }
@@ -1453,7 +1453,7 @@ static void Evaluate(EvalState& st, size_t seg_idx,
             int64_t resolved = ResolveIndex64(member.index, current->ArrayLen());
             if (resolved >= 0 && resolved < static_cast<int64_t>(current->ArrayLen())) {
               Evaluate(st, seg_idx + 1,
-                       current->ArrayGet(static_cast<uint32_t>(resolved)),
+                       st.budget.Element(current, static_cast<uint32_t>(resolved)),
                        current, static_cast<int32_t>(resolved), {}, false, depth + 1);
             }
           }
@@ -1686,7 +1686,7 @@ std::vector<PathMatch> EvaluatePath(const JsonPath& path, JsonValue* root, EvalB
         int64_t r = ResolveIndex64(seg.index, cur->ArrayLen());
         if (r < 0 || r >= static_cast<int64_t>(cur->ArrayLen())) return results;
         parent = cur;
-        cur = cur->ArrayGet(static_cast<uint32_t>(r));
+        cur = budget.Element(cur, static_cast<uint32_t>(r));
         arr_idx = static_cast<int32_t>(r);
         has_obj_key = false;
         depth++;

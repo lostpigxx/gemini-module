@@ -2,32 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <optional>
 #include <string_view>
 
 // Unified maximum nesting depth across Parse, Serialize, Path, Clone, and RDB.
 constexpr int kMaxJsonDepth = 128;
 
-struct EvalBudget {
-  size_t steps = 2000000;
-  size_t matches = 500000;
-  bool exhausted = false;
-
-  bool Charge(size_t work = 1) {
-    if (exhausted || work > steps) {
-      exhausted = true;
-      return false;
-    }
-    steps -= work;
-    return true;
-  }
-
-  bool Match() {
-    if (!matches) exhausted = true;
-    if (exhausted) return false;
-    --matches;
-    return true;
-  }
-};
+struct EvalBudget;
 
 enum class JsonType : uint8_t {
   kNull = 0,
@@ -246,6 +228,7 @@ public:
   static JsonValue* DefragTree(JsonValue* root, DefragAllocFn defrag_fn, void* ctx);
 
 private:
+  friend struct EvalBudget;
   JsonValue() = default;
 
   static void FreeLeaf(JsonValue* v);
@@ -324,3 +307,44 @@ private:
 static_assert(sizeof(JsonValue) == 16, "JsonValue must fit in 16-byte jemalloc size class");
 static_assert(sizeof(JsonValue::ObjEntry) == 24, "ObjEntry must remain compact (24 bytes)");
 static_assert(sizeof(JsonValue::ObjectData) == 24, "ObjectData header must remain 8-byte aligned (24 bytes)");
+
+struct EvalBudget {
+  size_t steps = 2000000;
+  size_t matches = 500000;
+  bool exhausted = false;
+
+  bool Charge(size_t work = 1) {
+    if (exhausted || work > steps) {
+      exhausted = true;
+      return false;
+    }
+    steps -= work;
+    return true;
+  }
+
+  bool Match() {
+    if (!matches) exhausted = true;
+    if (exhausted) return false;
+    --matches;
+    return true;
+  }
+
+  // Keep scalar addresses stable until all paths in a read command have
+  // been serialized. Mutators still require pointers into the document.
+  bool read_only = false;
+  std::optional<std::deque<JsonValue>> scalars;
+  JsonValue* Element(JsonValue* array, uint32_t index) {
+    if (!read_only || !array->IsTypedArray()) return array->ArrayGet(index);
+    if (!scalars) scalars.emplace();
+    JsonValue value{};
+    if (array->IsIntArray()) {
+      value.gen_.tag = static_cast<uint8_t>(JsonType::kInteger);
+      value.gen_.payload.int_val = array->IntArrayData()[index];
+    } else {
+      value.gen_.tag = static_cast<uint8_t>(JsonType::kNumber);
+      value.gen_.payload.num_val = array->DoubleArrayData()[index];
+    }
+    scalars->push_back(value);
+    return &scalars->back();
+  }
+};

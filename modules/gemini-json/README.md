@@ -4,7 +4,7 @@ RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Redis
 
 ## Highlights
 
-- **Compact DOM**: 16-byte `JsonValue` (matching jemalloc's 16B size class) with inline SSO strings (≤13 bytes), exact `int64_t`/`uint64_t` integers, single-allocation `ObjectData + ObjEntry[]` (24B SKO entries, ≤11B inline keys) with post-parse shrink-to-fit, and contiguous typed numeric arrays (`int64_t[]` / `double[]`, 8 B/element) with transparent lazy boxing.
+- **Compact DOM**: 16-byte `JsonValue` (matching jemalloc's 16B size class) with inline SSO strings (≤13 bytes), exact `int64_t`/`uint64_t` integers, single-allocation `ObjectData + ObjEntry[]` (24B SKO entries, ≤11B inline keys) with post-parse shrink-to-fit, and contiguous typed numeric arrays (`int64_t[]` / `double[]`, 8 B/element) with transparent lazy boxing. Read-only paths use temporary scalar views and leave typed arrays compact.
 - **SIMD Parser & Serializer**: ARM NEON, x86-64 SSE2, and SWAR fast paths with sampling pre-allocation and float `.0` type fidelity across `JSON.GET`, `COMPAT` RDB, and AOF rewrite.
 - **RFC 9535 JSONPath**: Supports both modern `$`-rooted paths and legacy `.`-rooted paths, filter expressions, and functions (`length`, `count`, `match`, `search`) with LRU path cache and precompiled regexes.
   Each path accepts up to four regexes. Backreferences and counted group repetition are unsupported.
