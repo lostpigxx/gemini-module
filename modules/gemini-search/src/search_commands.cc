@@ -1,3 +1,4 @@
+#include "cluster_coordinator.h"
 #include "cluster_topology.h"
 #include "search_internal.h"
 #include "search_rdb.h"
@@ -156,7 +157,8 @@ static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   // Replica reads must not independently extend or expire an index.
   const int flags = RedisModule_GetContextFlags(ctx);
   std::vector<std::string> expired;
-  if ((flags & REDISMODULE_CTX_FLAGS_MASTER) && !(flags & REDISMODULE_CTX_FLAGS_LOADING)) {
+  if ((flags & REDISMODULE_CTX_FLAGS_MASTER) && !(flags & REDISMODULE_CTX_FLAGS_LOADING) &&
+      !gemini_search::HasDdlReservation()) {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
     for (const auto& [name, entry_ptr] : GetIndices()) {
       if (!entry_ptr) continue;

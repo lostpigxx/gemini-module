@@ -491,7 +491,7 @@ def test_search_cluster_phase67(
     # 4. FT.ADD / FT.DEL rejected in multi-shard cluster mode
     for bad in (
         ("FT.ADD", "p67_hash", "doc:bad", "FIELDS", "title", "x"),
-        ("FT.DEL", "p67_hash", "doc:bad"),
+        ("FT.DEL", "p67_hash", f"doc:{{{t0}}}:bad"),
     ):
         try:
             nodes[0].execute_command(*bad)
@@ -521,6 +521,21 @@ def test_search_cluster_phase67(
         assert "late" not in n.execute_command("FT.DICTDUMP", "p67_dict")
     assert [epoch(n) for n in nodes] == before
     print("  PASS: late DDL prepare cannot change the schema or advance its epoch")
+
+    # A slow but successful prepare must leave a full RPC budget for commit.
+    nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "1000")
+    import threading
+    resume = threading.Timer(0.75, procs[2].send_signal, args=(signal.SIGCONT,))
+    try:
+        procs[2].send_signal(signal.SIGSTOP)
+        resume.start()
+        assert nodes[0].execute_command("FT.DICTADD", "p67_delayed", "committed") == 1
+    finally:
+        procs[2].send_signal(signal.SIGCONT)
+        resume.join()
+        nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "5000")
+    assert all(n.execute_command("FT.DICTDUMP", "p67_delayed") == ["committed"] for n in nodes)
+    assert len({epoch(n) for n in nodes}) == 1
 
     # Equal epochs can hide divergent snapshots. Reconcile from the lowest primary ID.
     for n in nodes:

@@ -114,6 +114,9 @@ bool IsAppendOnlyAlterSpec(const IndexSpec& cur, const IndexSpec& target) {
 // server lock (command callback or DetachedCtxGuard). Preparation never
 // changes the schema, consumes an epoch, or propagates a write.
 RpcDdlRequest reservation;
+// Peers retain their prepared state for one additional decision RPC window.
+// Keep the original deadline in the request as part of the transaction identity.
+int64_t reservation_until = 0;
 uint64_t next_transaction = 0;
 
 RpcSchemaSyncResponse ReadSchemaSnapshot() {
@@ -175,7 +178,7 @@ uint64_t CurrentSchemaDigest() {
 }
 
 bool DdlReserved() {
-  if (reservation.transaction && reservation.deadline_ms <= RedisModule_Milliseconds()) reservation = {};
+  if (reservation.transaction && reservation_until <= RedisModule_Milliseconds()) reservation = {};
   return reservation.transaction != 0;
 }
 
@@ -191,7 +194,8 @@ bool ApplyDdlPhase(RedisModuleCtx* ctx, const RpcDdlRequest& req, int64_t& reply
     if (OwnsReservation(req)) reservation = {};
     return true;
   }
-  if (!req.transaction || req.deadline_ms <= RedisModule_Milliseconds() || !mgr.IsClusterEnabled()) {
+  if (!req.transaction || !mgr.IsClusterEnabled() ||
+      (req.flags == kDdlPrepare && req.deadline_ms <= RedisModule_Milliseconds())) {
     err = "expired or unsupported DDL request, or cluster execution disabled";
     return false;
   }
@@ -205,14 +209,16 @@ bool ApplyDdlPhase(RedisModuleCtx* ctx, const RpcDdlRequest& req, int64_t& reply
       return false;
     }
     reservation = req;
+    reservation_until = SaturatingAddMs(req.deadline_ms, GetClusterQueryTimeoutMs());
     return true;
   }
-  if (req.flags != kDdlCommit || !OwnsReservation(req) || req.schema_epoch <= mgr.GetSchemaEpoch()) {
+  if (req.flags != kDdlCommit || !DdlReserved() || !OwnsReservation(req) ||
+      req.schema_epoch <= mgr.GetSchemaEpoch()) {
     err = "unprepared or stale DDL commit";
     return false;
   }
   reservation = {};
-  if (CurrentSchemaDigest() != req.schema_digest || req.deadline_ms <= RedisModule_Milliseconds()) {
+  if (CurrentSchemaDigest() != req.schema_digest || reservation_until <= RedisModule_Milliseconds()) {
     err = "schema changed or deadline elapsed during prepare";
     return false;
   }
@@ -2598,6 +2604,8 @@ int ClusterCursorReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
 
 }  // namespace
 
+bool HasDdlReservation() { return DdlReserved(); }
+
 void RegisterClusterCoordinatorHandlers() {
   auto& mgr = ClusterManager::Instance();
   mgr.RegisterRpcHandler(RpcOpCode::kRpcDdlCreate, HandleRemoteDdlRequest);
@@ -2663,7 +2671,9 @@ void SendDdlPhase(const std::shared_ptr<ClusterDdlContext>& ddl) {
   std::string payload;
   EncodeDdlRequest(ddl->req, payload);
   ddl->pending = ddl->peers.size();
-  const auto remaining = std::max<int64_t>(1, ddl->req.deadline_ms - RedisModule_Milliseconds());
+  const auto remaining = phase == kDdlPrepare
+      ? std::max<int64_t>(1, ddl->req.deadline_ms - RedisModule_Milliseconds())
+      : static_cast<int64_t>(GetClusterQueryTimeoutMs());
   for (const auto& peer : ddl->peers) {
     mgr.RpcClient().SendAsync(peer.node_id, peer.ip, peer.rpc_port, ddl->opcode, payload, remaining,
         [ddl, phase, id = peer.node_id](RpcResponse response) {
@@ -2759,6 +2769,8 @@ int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& 
                                      ClusterDdlFreePrivData, 0);
   if (!bc) return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster DDL");
   reservation = req;
+  // The coordinator must still decide before its original prepare deadline.
+  reservation_until = req.deadline_ms;
   ddl->bc = bc;
   g_active_ddls.Register(bc, ddl);
   if (RedisModule_SetDisconnectCallback) RedisModule_SetDisconnectCallback(bc, ClusterDdlDisconnectCallback);
