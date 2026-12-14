@@ -7,8 +7,13 @@ GitHub Actions tests Redis 7.2.11 (including RedisBloom 2.6.25 comparisons) and 
 ## Test runner limits and diagnostics
 
 `ci/run_tests.sh` uses GNU `timeout` (`gtimeout` from Homebrew coreutils on macOS).
-Each parallel job has a 720-second limit and a 10-second termination grace period.
+By default, each parallel job has a 720-second limit and a 10-second termination grace period.
+The Ubuntu x86-64 GTest workflow allows 1,200 seconds per parallel job, including configuration, compilation and CTest.
 Set `JOB_TIMEOUT_SEC` to a positive integer for longer builds or soak runs.
+The two Linux jobs that share ccache across normal, ASan/UBSan and TSan builds allow 2 GB each.
+Sanitizer test builds use `-O1 -DNDEBUG` in Release mode. Regular builds keep the default optimization level.
+Run `bash ci/run_ctest.sh build` to use the same CTest parallelism as CI. It uses up to four workers,
+bounded by CPU count and one worker per 2 GiB of memory (at least one worker).
 The runner prints complete failed-job logs and keeps the temporary log directory on failure.
 Copy the logs before removing a test container. UBSan findings fail instrumented builds on both Linux and macOS.
 
