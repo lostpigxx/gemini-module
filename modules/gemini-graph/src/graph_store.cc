@@ -252,19 +252,14 @@ bool Graph::DelNode(std::string_view ext_id) {
     DecrementEdgeTypeCount(er.type_id);
     UnlinkSupersededLinks(eid);
     er.alive = false;
-    er.props.clear();
+    RmVector<PropEntry>().swap(er.props);
     PushFreeEdge(eid);
     --edge_count_;
   }
 
-  nr.alive = false;
-  nr.ext_id.clear();
-  nr.labels.clear();
-  nr.props.clear();
-  nr.out_edges.clear();
-  nr.in_edges.clear();
-  nr.out_dead = 0;
-  nr.in_dead = 0;
+  // A dead slot retains only the fixed record until its ID is reused.
+  NodeRecord empty;
+  std::swap(nr, empty);
   free_nodes_.push_back(id);
   --node_count_;
   return true;
@@ -435,7 +430,7 @@ bool Graph::DelEdge(EdgeId id) {
   UnlinkSupersededLinks(id);
 
   er.alive = false;
-  er.props.clear();
+  RmVector<PropEntry>().swap(er.props);
   PushFreeEdge(id);
   --edge_count_;
   return true;

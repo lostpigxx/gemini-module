@@ -39,10 +39,10 @@ void AppendBytes(std::string* out, std::string_view sv) {
   out->append(sv.data(), sv.size());
 }
 
-void AppendProps(std::string* out, const RmVector<PropEntry>& props) {
+void AppendProps(std::string* out, const RmVector<PropEntry>& props, const RmVector<SymId>& remap) {
   AppendU32(out, static_cast<uint32_t>(props.size()));
   for (const auto& p : props) {
-    AppendU32(out, p.key);
+    AppendU32(out, remap[p.key]);
     AppendU8(out, static_cast<uint8_t>(p.value.Type()));
     switch (p.value.Type()) {
       case PropType::kNull:
@@ -229,26 +229,39 @@ void EncodeGraph(const Graph& g, std::string* out) {
   const auto& syms = g.Symbols();
 
   // Build dense remap for alive nodes; preserve original EdgeIds so incremental AOF / PSYNC / COPY stay aligned.
-  std::vector<NodeId> node_remap(nodes.size(), kInvalidNodeId);
+  RmVector<NodeId> node_remap(nodes.size(), kInvalidNodeId);
+  RmVector<SymId> symbols(syms.Size(), kInvalidSymId);
   uint32_t alive_nodes = 0;
   for (NodeId i = 0; i < nodes.size(); ++i) {
-    if (nodes[i].alive) node_remap[i] = alive_nodes++;
+    if (!nodes[i].alive) continue;
+    node_remap[i] = alive_nodes++;
+    for (auto label : nodes[i].labels) symbols[label] = 0;
+    for (const auto& prop : nodes[i].props) symbols[prop.key] = 0;
   }
 
   uint32_t alive_edges = static_cast<uint32_t>(g.EdgeCount());
   uint32_t edge_slot_count = 0;
-  g.ForEachEdge([&](EdgeId id, const EdgeRecord&) { edge_slot_count = id + 1; });
+  g.ForEachEdge([&](EdgeId id, const EdgeRecord& edge) {
+    edge_slot_count = id + 1;
+    symbols[edge.type_id] = 0;
+    for (const auto& prop : edge.props) symbols[prop.key] = 0;
+  });
+  // Preserve symbol order so sorted labels and properties remain sorted.
+  SymId live_symbols = 0;
+  for (auto& id : symbols) {
+    if (id != kInvalidSymId) id = live_symbols++;
+  }
 
   AppendU32(out, kGraphCodecMagic);
   AppendU32(out, kGraphCodecVersion);
-  AppendU32(out, syms.Size());
+  AppendU32(out, live_symbols);
   AppendU32(out, alive_nodes);
   AppendU32(out, alive_edges);
   AppendU32(out, edge_slot_count);
 
   // Symbol table
   for (uint32_t i = 0; i < syms.Size(); ++i) {
-    AppendBytes(out, syms.Resolve(i));
+    if (symbols[i] != kInvalidSymId) AppendBytes(out, syms.Resolve(i));
   }
 
   // Active nodes
@@ -258,9 +271,9 @@ void EncodeGraph(const Graph& g, std::string* out) {
     AppendBytes(out, nr.ext_id);
     AppendU32(out, static_cast<uint32_t>(nr.labels.size()));
     for (SymId lid : nr.labels) {
-      AppendU32(out, lid);
+      AppendU32(out, symbols[lid]);
     }
-    AppendProps(out, nr.props);
+    AppendProps(out, nr.props, symbols);
   }
 
   // Active edges (original EdgeId preserved)
@@ -268,7 +281,7 @@ void EncodeGraph(const Graph& g, std::string* out) {
     AppendU32(out, i);
     AppendU32(out, node_remap[er.src]);
     AppendU32(out, node_remap[er.dst]);
-    AppendU32(out, er.type_id);
+    AppendU32(out, symbols[er.type_id]);
     AppendDouble(out, er.weight);
     AppendI64(out, er.temporal.valid_from_ms);
     AppendI64(out, er.temporal.valid_to_ms);
@@ -278,7 +291,7 @@ void EncodeGraph(const Graph& g, std::string* out) {
       sup = kInvalidEdgeId;
     }
     AppendU32(out, sup);
-    AppendProps(out, er.props);
+    AppendProps(out, er.props, symbols);
   });
 }
 

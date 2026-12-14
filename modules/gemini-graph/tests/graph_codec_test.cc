@@ -193,3 +193,34 @@ TEST(GraphCodecTest, SparseExtentBeyondFormerLimitPreservesFreeIdOrdering) {
   EXPECT_NE(loaded.GetEdge(20000000), nullptr);
   EXPECT_LT(loaded.MemoryUsage(), 65536u);
 }
+
+TEST(GraphCodecTest, DropUnusedSymbolsAcrossReload) {
+  Graph source;
+  ASSERT_EQ(source.SetNode("keep", {}), GraphErr::kOk);
+  for (int i = 0; i < 2000; ++i) {
+    std::string label = "old" + std::to_string(i);
+    NodeSetOptions opts;
+    opts.labels = {label};
+    ASSERT_EQ(source.SetNode("temp", opts), GraphErr::kOk);
+    ASSERT_TRUE(source.DelNode("temp"));
+  }
+  NodeSetOptions node;
+  node.labels = {"live"};
+  node.props = {{"name", PropValue::String("Alice")}};
+  ASSERT_EQ(source.SetNode("alice", node), GraphErr::kOk);
+  EdgeAddOptions edge;
+  edge.props = {{"cost", PropValue::Int64(10)}};
+  EdgeId id;
+  ASSERT_EQ(source.AddEdge("alice", "keep", "LIKES", edge, &id), GraphErr::kOk);
+  std::string encoded;
+  EncodeGraph(source, &encoded);
+  EXPECT_LT(encoded.size(), 512u);
+  Graph restored;
+  ASSERT_EQ(DecodeGraph(encoded, &restored), GraphErr::kOk);
+  EXPECT_EQ(restored.Symbols().Size(), 4u);
+  EXPECT_LT(restored.MemoryUsage(), source.MemoryUsage());
+  uint8_t a[16], b[16];
+  ComputeCanonicalDigest(source, a);
+  ComputeCanonicalDigest(restored, b);
+  EXPECT_EQ(std::memcmp(a, b, 16), 0);
+}

@@ -37,7 +37,7 @@
 ## 4. 持久化格式、复杂度与运维边界
 
 - **二进制线格式（`GMGR` v1）与 `EdgeId` 保真**：
-  - RDB 类型名 `GmGraph--`（`encver = 1`），使用紧凑 `GMGR` 魔数头 + 版本号，依次写入 `SymbolTable`、活跃节点表（密集重排 `NodeId`）、活跃边表（显式保留原始 `EdgeId`、端点、类型、权重、`(valid_from, valid_to, created_ms, superseded_by)` 及属性）。
+  - RDB 类型名 `GmGraph--`（`encver = 1`），使用紧凑 `GMGR` 魔数头 + 版本号，仅编码仍被引用的符号，并同步重映射标签、边类型及属性键。运行中的符号表在重载后回收旧条目。依次写入 `SymbolTable`、活跃节点表（密集重排 `NodeId`）、活跃边表（显式保留原始 `EdgeId`、端点、类型、权重、`(valid_from, valid_to, created_ms, superseded_by)` 及属性）。
   - 解码时自动重建 `OUT`/`IN` 双邻接表、`ExtIdMap`、`LabelIndex` 以及确定性最小堆 `free_edges_`，确保重载/迁移/`COPY` 后既有 `EdgeId` 引用（如 `G.EDGE.SUPERSEDE`）不失效。
 - **典型复杂度与防护上限**：
   - 点/边 CRUD（`G.NODE.*` / `G.EDGE.*`）：均摊 $O(1)$；删点级联删除所有关联出/入边并标记墓碑。

@@ -15,17 +15,17 @@ struct WeightedNeighbor {
 };
 
 struct PprScratch {
-  std::vector<double> seed_weights;
-  std::vector<double> scores;
-  std::vector<double> next_scores;
-  std::vector<uint32_t> touched_epoch;
+  RmVector<double> seed_weights;
+  RmVector<double> scores;
+  RmVector<double> next_scores;
+  RmVector<uint32_t> touched_epoch;
   uint32_t epoch = 0;
 
-  std::vector<NodeId> seed_ids;
-  std::vector<NodeId> active;
-  std::vector<NodeId> next_active;
-  std::vector<WeightedNeighbor> scratch_nbrs;
-  std::vector<NodeId> scratch_unit_nbrs;
+  RmVector<NodeId> seed_ids;
+  RmVector<NodeId> active;
+  RmVector<NodeId> next_active;
+  RmVector<WeightedNeighbor> scratch_nbrs;
+  RmVector<NodeId> scratch_unit_nbrs;
 
   void EnsureCapacity(size_t n, uint32_t iterations) {
     if (scores.size() < n) {
@@ -49,8 +49,8 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
   if (n == 0 || q.seeds.empty() || q.top_k == 0 || q.iterations == 0) return out;
   if (q.alpha <= 0.0 || q.alpha >= 1.0) return out;
 
-  // Reuse thread-local flat buffers to keep small-frontier queries O(active) even on large sparse graphs.
-  thread_local PprScratch sc;
+  // Charge temporary storage to the server and release it on every return.
+  PprScratch sc;
   sc.EnsureCapacity(n, q.iterations);
   auto& seed_weights = sc.seed_weights;
   auto& scores = sc.scores;
