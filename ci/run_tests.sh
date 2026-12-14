@@ -91,6 +91,9 @@ launch_job() {
     t1=$(date +%s)
     elapsed=$((t1 - t0))
     if [ "$rc" -eq 0 ]; then
+      if [[ $name == GTest:* ]]; then
+        grep -E '^CTest: |tests passed|^Total Test time' "$log_file" || true
+      fi
       printf '\033[32m  [PASS %3ds]\033[0m %s\n' "$elapsed" "$name"
     else
       printf '\033[31m  [FAIL %3ds]\033[0m %s\n' "$elapsed" "$name"
@@ -145,20 +148,20 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     # Run normal GTest, ASan+UBSan GTest, and TSan GTest in parallel
     GTEST_JOBS=$(( NPROC > 2 ? NPROC / 2 : 1 ))
     launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit (normal)" \
-      bash -c "cmake --build '$BUILD_DIR' --target gemini_tests -j$GTEST_JOBS && cd '$BUILD_DIR' && ctest -j2 --output-on-failure"
+      bash -c "cmake --build '$BUILD_DIR' --target gemini_tests -j$GTEST_JOBS && bash ci/run_ctest.sh '$BUILD_DIR'"
 
     if [ "$REDIS_MAJOR" -ge 7 ]; then
       export HAS_NINJA HAS_CCACHE
       export -f cmake_configure
       launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit (ASan+UBSan)" \
-        bash -c "cmake_configure '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target gemini_tests -j$GTEST_JOBS && cd '${BUILD_DIR}_asan' && ctest -j2 --output-on-failure"
+        bash -c "cmake_configure '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' >/dev/null && cmake --build '${BUILD_DIR}_asan' --target gemini_tests -j$GTEST_JOBS && bash ci/run_ctest.sh '${BUILD_DIR}_asan'"
       # Keep the compiler override local to the separate TSan build tree.
       tsan_env=(env)
       if [ -n "${TSAN_CXX:-}" ]; then
         tsan_env+=("CXX=$TSAN_CXX")
       fi
       launch_job "GTest: search concurrency (TSan)" \
-        "${tsan_env[@]}" bash -c "cmake_configure '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$GTEST_JOBS && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
+        "${tsan_env[@]}" bash -c "cmake_configure '${BUILD_DIR}_tsan' -DENABLE_TSAN=ON '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' >/dev/null && cmake --build '${BUILD_DIR}_tsan' --target search_executor_test cluster_rpc_test -j$GTEST_JOBS && '${BUILD_DIR}_tsan/modules/gemini-search/search_executor_test' && '${BUILD_DIR}_tsan/modules/gemini-search/cluster_rpc_test'"
     fi
   fi
 else

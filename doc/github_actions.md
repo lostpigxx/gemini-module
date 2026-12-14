@@ -17,11 +17,11 @@
 
 ## 2. CI 流水线详解（`.github/workflows/ci.yml`）
 
-`CI` 共拆分为 **9 个并行 Job**，统一开启 Ninja + `ccache`（500 MB 缓存上限）以缩短端到端反馈时间：
+`CI` 共拆分为 **9 个并行 Job**，统一开启 Ninja + `ccache`（Linux 两个同时编译三种配置的 GTest 任务各限 2 GB，其余各限 500 MB）以缩短端到端反馈时间：
 
 | Job ID | Runner / 容器 | `CI_MODE` / 目标 | 超时 | 覆盖内容 |
 | --- | --- | --- | --- | --- |
-| `linux-redis7-gtest` | `ubuntu-22.04` (x86_64) | `CI_MODE=gtest` | 15 min | 全 7 模块 Normal GTest、ASan+UBSan GTest、以及 `gemini-search` TSan 并发单测 |
+| `linux-redis7-gtest` | `ubuntu-22.04` (x86_64) | `CI_MODE=gtest` | 25 min | 每组配置、编译和测试合计限时 1,200 秒。全 7 模块 Normal GTest、ASan+UBSan GTest、以及 `gemini-search` TSan 并发单测 |
 | `linux-arm64-gtest` | `ubuntu-22.04-arm` | Release + CTest | 15 min | 构建 7 个模块并运行全部 GTest |
 | `linux-bitmap-avx2` | `ubuntu-22.04` (x86_64) | `-mavx2` 编译 | 10 min | 通过 CTest 并行运行 Bitmap 与 TimeSeries 的 x86-64 AVX2 SIMD 路径 GTest |
 | `linux-redis7-integration` | `ubuntu-22.04` + Redis 7.2.11 + RedisBloom 2.6.25 | `CI_MODE=integration` | 15 min | 13 组 Tcl（含 Search+Graph E2E）、4 组 RedisBloom 兼容/RDB 迁移、12 组 Python 集成/Cluster/Chaos/Config&mTLS/P0 回归 |
@@ -30,6 +30,8 @@
 | `linux-valkey9-runtime` | `valkey/valkey:9.0.5` (Debian 13 / GCC 14) | `CI_MODE=integration-and-soak` | 15 min | Valkey 9 原生双入口集成、Cluster、Chaos、Config&mTLS 与并行 Soak（自动跳过 `/opt/redisbloom.so` 对照组） |
 | `macos-arm64-normal` | `macos-15` (Apple Silicon) | Release + Normal GTest | 15 min | 构建 7 个 `.so` 并运行全 7 模块 Normal GTest |
 | `macos-arm64-asan` | `macos-15` (Apple Silicon) | ASan + UBSan GTest | 15 min | `ASAN_OPTIONS=detect_container_overflow=0` 下运行全 7 模块 ASan+UBSan GTest |
+
+常规 Release 构建保留默认优化。CI 中的 ASan/UBSan 和 TSan 测试使用 `-O1 -DNDEBUG`，并保留调试信息与全部检测选项。`ci/run_ctest.sh` 根据 CPU 数和可用内存上限选择 1 至 4 个并行进程，每 2 GiB 内存分配一个进程，至少一个。
 
 ### 本地等价运行方式
 
@@ -46,11 +48,11 @@ docker run --rm -e SOAK_DURATION_SEC=30 gemini-module:valkey91
 # 3. 本地 macOS Release + Normal / ASan GTest
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target all gemini_tests -j"$(sysctl -n hw.ncpu)"
-ctest --test-dir build -j2 --output-on-failure
+bash ci/run_ctest.sh build
 
-cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON
+cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG"
 cmake --build build_asan --target gemini_tests -j"$(sysctl -n hw.ncpu)"
-ASAN_OPTIONS=detect_container_overflow=0 ctest --test-dir build_asan -j2 --output-on-failure
+ASAN_OPTIONS=detect_container_overflow=0 bash ci/run_ctest.sh build_asan
 ```
 
 ---

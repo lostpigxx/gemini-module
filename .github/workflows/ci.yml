@@ -22,9 +22,11 @@ env:
 jobs:
   # ── Linux Ubuntu 22.04: C++ GTest (Normal + ASan/UBSan + TSan) ──────
   linux-redis7-gtest:
+    env:
+      CCACHE_MAXSIZE: 2G
     name: Linux (Ubuntu 22.04, GTest Normal + ASan + TSan)
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -46,6 +48,8 @@ jobs:
       - name: Run Normal + ASan/UBSan + TSan GTest
         env:
           CI_MODE: gtest
+          # The timer covers configure, compile and CTest, including cold sanitizer builds.
+          JOB_TIMEOUT_SEC: "1200"
         run: |
           ccache --zero-stats
           bash ci/run_tests.sh
@@ -78,7 +82,7 @@ jobs:
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target all gemini_tests -j"$(nproc)"
-          ctest --test-dir build -j2 --output-on-failure
+          bash ci/run_ctest.sh build
 
   # ── Linux Ubuntu 22.04: Bitmap AVX2 SIMD GTest ──────────────────────
   linux-bitmap-avx2:
@@ -109,7 +113,7 @@ jobs:
           cmake -B build_avx2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_FLAGS="-mavx2"
           cmake --build build_avx2 --target bitmap_test_binaries timeseries_test_binaries -j$(nproc)
-          ctest --test-dir build_avx2 -j2 --output-on-failure --no-tests=error -R '^(bitmap_|roaring_bitmap_|ts_)'
+          bash ci/run_ctest.sh build_avx2 --no-tests=error -R '^(bitmap_|roaring_bitmap_|ts_)'
           ccache --show-stats
 
   # ── Linux Ubuntu 22.04 (Redis 7.2.11): Integration, Compat, Cluster & Chaos ──
@@ -230,6 +234,8 @@ jobs:
 
   # ── Linux Valkey 9.0.5 (GCC 14): C++ GTest (Normal + ASan + TSan) ───
   linux-valkey9-gtest:
+    env:
+      CCACHE_MAXSIZE: 2G
     name: Linux (Valkey 9.0.5 / GCC 14, GTest Normal + ASan + TSan)
     runs-on: ubuntu-22.04
     container:
@@ -325,7 +331,7 @@ jobs:
           ccache --zero-stats
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target all gemini_tests -j"$(sysctl -n hw.ncpu)"
-          ctest --test-dir build -j2 --output-on-failure
+          bash ci/run_ctest.sh build
           ccache --show-stats
 
   # ── macOS arm64: ASan/UBSan GTest ───────────────────────────────────
@@ -354,7 +360,8 @@ jobs:
           ASAN_OPTIONS: detect_container_overflow=0
         run: |
           ccache --zero-stats
-          cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build_asan --target gemini_tests -j"$(sysctl -n hw.ncpu)"
-          ctest --test-dir build_asan -j2 --output-on-failure
+          bash ci/run_ctest.sh build_asan
           ccache --show-stats
