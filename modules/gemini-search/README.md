@@ -44,8 +44,8 @@ tracks its own shard's activity.
 | `FT.HYBRID index ...` | `readonly` | Combine full-text BM25 and vector search via `RRF` or `LINEAR` fusion (supports 2-phase DFS in Cluster). |
 | `FT.AGGREGATE index query [LOAD ...] [GROUPBY ... REDUCE ...] [SORTBY ... MAX n] [APPLY expr AS alias] [LIMIT ...] [FILTER expr] [WITHCURSOR ...] [PARAMS ...] [DIALECT n]` | `readonly` | Run multi-stage aggregation pipelines (12 reducers, `APPLY` expressions, KNN, cursors). |
 | `FT.CURSOR READ index cursor [COUNT n]` / `FT.CURSOR DEL index cursor` | `readonly` | Iterate or delete an aggregation cursor (standalone & cross-node Cluster). |
-| `FT.EXPLAIN index query [DIALECT n]` | `readonly` | Return the parsed query execution plan as a string. |
-| `FT.EXPLAINCLI index query [DIALECT n]` | `readonly` | Return the query execution plan as an array of lines. |
+| `FT.EXPLAIN index query [PARAMS nargs name value ...] [DIALECT n]` | `readonly` | Return the parsed query execution plan as a string. |
+| `FT.EXPLAINCLI index query [PARAMS nargs name value ...] [DIALECT n]` | `readonly` | Return the query execution plan as an array of lines. |
 | `FT.PROFILE index SEARCH \| AGGREGATE [LIMITED] QUERY ...` | `readonly` | Profile query execution time and iterator statistics. |
 
 ### Legacy Document Commands

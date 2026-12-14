@@ -2952,6 +2952,28 @@ test_assert "DIALECT 1 vs DIALECT 2 negation scoping differs" {
   r FT.DROPINDEX p29dia
 }
 
+test_assert "EXPLAIN dialect and PARAMS, PROFILE KNN and unknown options" {
+  r FT.CREATE diag SCHEMA title TEXT price NUMERIC v VECTOR FLAT DIM 2 DISTANCE_METRIC L2
+  foreach i {1 2 3 4 5} {
+    r FT.ADD diag d$i FIELDS title hello price $i v [binary format ff $i 0]
+  }
+  foreach cmd {FT.EXPLAIN FT.EXPLAINCLI} {
+    set one [r $cmd diag {-hello world} DIALECT 1]
+    set two [r $cmd diag {-hello world} DIALECT 2]
+    if {$one eq $two} {error "same dialect plans"}
+    r FT.CONFIG SET DEFAULT_DIALECT 1
+    set implicit [r $cmd diag {-hello world}]
+    r FT.CONFIG SET DEFAULT_DIALECT 2
+    if {$one ne $implicit} {error "ignored default dialect"}
+    if {[r $cmd diag {$term} PARAMS 2 term hello] ne [r $cmd diag hello]} {error "incorrect PARAMS"}
+  }
+  set args [list {*=>[KNN 2 @v $q]} PARAMS 2 q [binary format ff 0 0] FILTER price 2 5 NOCONTENT]
+  set ids [lrange [r FT.SEARCH diag {*}$args] 1 end]
+  if {$ids ne "d2 d3" || [lindex [r FT.PROFILE diag SEARCH QUERY {*}$args] 0] ne $ids} {error "KNN mismatch"}
+  if {![catch {r FT.PROFILE diag SEARCH QUERY * LIMT 0 1}]} {error "unknown option ignored"}
+  r FT.DROPINDEX diag
+}
+
 test_assert "FT.PROFILE supports SEARCH options and AGGREGATE pipeline" {
   r FT.CREATE p29prof SCHEMA cat TAG price NUMERIC
   r FT.ADD p29prof d1 FIELDS cat book price 10
