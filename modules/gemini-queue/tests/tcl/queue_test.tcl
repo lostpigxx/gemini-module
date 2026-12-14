@@ -858,6 +858,57 @@ test_assert "Round-4 regressions: TTL dedup terminal state, timer cleanup budget
   redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 3600000
 }
 
+# 14. PR #94 Round-5 regressions: DAG cascade budget accounting and small-limit (LIMIT 1/2) cleanup fairness
+test_assert "Round-5 regressions: DAG cascade budget cap and LIMIT 1/2 cleanup under delay backlog" {
+  # P2-1: 256 parents x 3 children (group size 4), Q.TICK LIMIT 256 stops at 64 groups = 256 transitions
+  set t_r5 [expr {[clock milliseconds] + 600000}]
+  for {set p 0} {$p < 256} {incr p} {
+    redis_command $fd Q.ENQUEUE q_r5_dag "p$p" ID "p_$p" MAX_ATTEMPTS 1 LEASE_TTL 100 NOW $t_r5
+  }
+  set dq_all [redis_command $fd Q.DEQUEUE q_r5_dag COUNT 256 LEASE_TTL 100 NOW $t_r5]
+  assert_eq [llength $dq_all] 256 "dequeued all 256 parents"
+  for {set p 0} {$p < 256} {incr p} {
+    for {set c 0} {$c < 3} {incr c} {
+      redis_command $fd Q.ENQUEUE q_r5_dag "c" ID "c_${p}_${c}" DEPENDS_ON 1 "p_$p" NOW $t_r5
+    }
+  }
+  set tr_cnt [redis_command $fd Q.TICK q_r5_dag NOW [expr {$t_r5 + 100}] LIMIT 256]
+  assert_eq $tr_cnt 256 "DAG cascade Q.TICK LIMIT 256 capped at 256 transitions (64 groups x 4)"
+  set qi_dag [redis_command $fd Q.INFO q_r5_dag]
+  assert_eq [kv_get $qi_dag dead] 256 "exact 256 dead jobs after LIMIT 256"
+  assert_eq [kv_get $qi_dag active] 192 "remaining 192 active parents"
+  assert_eq [kv_get $qi_dag pending] 576 "remaining 576 pending children"
+
+  # P2-2: LIMIT 1 and LIMIT 2 clean expired terminal + dedup under continuous delay backlog, and COPY stays in lockstep
+  redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 100
+  foreach lim {1 2} {
+    set qk "q_r5_sm_$lim"
+    redis_command $fd Q.ENQUEUE $qk "c" ID C DEDUP_KEY "dk_c" DEDUP_TTL 100 KEEP_COMPLETED 1 NOW $t_r5
+    redis_command $fd Q.CANCEL $qk C NOW $t_r5
+    for {set i 0} {$i < 256} {incr i} {
+      redis_command $fd Q.ENQUEUE $qk "d$i" ID "d_$i" DELAY 101 NOW $t_r5
+    }
+    # Step 1 advances tick_rr_phase_, then COPY and verify lockstep across subsequent steps
+    redis_command $fd Q.TICK $qk NOW [expr {$t_r5 + 101}] LIMIT $lim
+    assert_eq [redis_command $fd COPY $qk "${qk}_copy"] 1 "COPY after step 1 (LIMIT $lim)"
+    for {set s 0} {$s < 5} {incr s} {
+      set r_o [redis_command $fd Q.TICK $qk NOW [expr {$t_r5 + 101}] LIMIT $lim]
+      set r_c [redis_command $fd Q.TICK "${qk}_copy" NOW [expr {$t_r5 + 101}] LIMIT $lim]
+      assert_eq $r_o $r_c "step $s return matches COPY (LIMIT $lim)"
+      assert_eq [redis_command $fd DEBUG DIGEST-VALUE $qk] [redis_command $fd DEBUG DIGEST-VALUE "${qk}_copy"] "step $s digest matches COPY (LIMIT $lim)"
+    }
+    set qi_sm [redis_command $fd Q.INFO $qk]
+    assert_eq [kv_get $qi_sm cancelled] 0 "cancelled terminal evicted under backlog (LIMIT $lim)"
+    assert_eq [kv_get $qi_sm dedup_entries] 0 "expired dedup cleaned under backlog (LIMIT $lim)"
+    assert_true {[kv_get $qi_sm delayed] > 200} "delayed backlog still present when cleanup completed (LIMIT $lim)"
+    # Job ID C can now be reused cleanly
+    set r_reuse [redis_command $fd Q.ENQUEUE $qk "new_c" ID C NOW [expr {$t_r5 + 101}]]
+    assert_eq [kv_get $r_reuse id] "C" "reused ID C succeeded (LIMIT $lim)"
+    assert_eq [kv_get $r_reuse duplicate] 0 "reused ID C is not duplicate (LIMIT $lim)"
+  }
+  redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 3600000
+}
+
 close $fd
 stop_server $pid
 file delete -force $tmpdir

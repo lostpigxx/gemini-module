@@ -107,6 +107,7 @@ void EncodeQueue(const QueueEngine& q, std::string* out) {
   out->append(kMagic, 4);
   AppendU8(out, kQueueCodecVersion);
   AppendU8(out, q.IsPaused() ? 1 : 0);
+  AppendU8(out, q.TickRrPhase());
   AppendU64(out, q.NextJobSeq());
   AppendU64(out, q.NextCreateSeq());
   AppendU64(out, q.NextReadySeq());
@@ -212,9 +213,10 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
   Reader r{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 4};
   uint8_t ver = 0;
   uint8_t paused_u8 = 0;
+  uint8_t tick_rr_phase = 0;
   if (!r.ReadU8(&ver)) return QErr::kCorruptStream;
   if (ver != kQueueCodecVersion) return QErr::kUnsupportedVersion;
-  if (!r.ReadU8(&paused_u8)) return QErr::kCorruptStream;
+  if (!r.ReadU8(&paused_u8) || !r.ReadU8(&tick_rr_phase) || tick_rr_phase >= 3) return QErr::kCorruptStream;
 
   uint64_t next_job_seq = 0, next_create_seq = 0, next_ready_seq = 0, next_lease_id = 0, next_dlq_seq = 0;
   QueueStats st;
@@ -239,7 +241,8 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
     return QErr::kCorruptStream;
   }
 
-  out->ResetForDecode(paused_u8 != 0, next_job_seq, next_create_seq, next_ready_seq, next_lease_id, next_dlq_seq, st);
+  out->ResetForDecode(paused_u8 != 0, tick_rr_phase, next_job_seq, next_create_seq, next_ready_seq, next_lease_id,
+                      next_dlq_seq, st);
 
   for (uint32_t i = 0; i < job_count; ++i) {
     JobRecord j;

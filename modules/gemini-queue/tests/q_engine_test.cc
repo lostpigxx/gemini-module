@@ -1060,5 +1060,88 @@ TEST(QueueEngineTest, TickSharesBudgetAcrossTransitionsTerminalsAndDedup) {
   }
 }
 
+TEST(QueueEngineTest, TickChargesDagCascadeTransitionsAgainstBudget) {
+  QueueLimits lim = DefaultLimits();
+  for (uint32_t children_per_parent : {0u, 1u, 3u}) {
+    QueueEngine q;
+    constexpr int64_t kT = 10000;
+    for (uint32_t p = 0; p < 256; ++p) {
+      EnqueueOpts po;
+      po.job_id = "p_" + std::to_string(p);
+      po.max_attempts = 1;
+      po.lease_ttl_ms = 100;
+      ASSERT_EQ(q.Enqueue(po, kT, lim).err, QErr::kOk);
+    }
+    auto dq = q.Dequeue(256, "w", 100, kT, lim);
+    ASSERT_EQ(dq.size(), 256u);
+
+    for (uint32_t p = 0; p < 256; ++p) {
+      std::string pid = "p_" + std::to_string(p);
+      for (uint32_t c = 0; c < children_per_parent; ++c) {
+        EnqueueOpts co;
+        co.job_id = "c_" + std::to_string(p) + "_" + std::to_string(c);
+        co.depends_on = {pid};
+        co.on_dep_fail = OnDepFail::kFail;
+        ASSERT_EQ(q.Enqueue(co, kT, lim).err, QErr::kOk);
+      }
+    }
+
+    auto tr = q.Tick(kT + 100, 256, lim);
+    uint32_t expected_groups = 256u / (1u + children_per_parent);
+    EXPECT_EQ(tr.TotalTransitions(), 256u);
+    EXPECT_EQ(tr.TotalWork(), 256u);
+    EXPECT_EQ(tr.leases_dead_lettered, expected_groups);
+    EXPECT_EQ(tr.cascaded_dead, expected_groups * children_per_parent);
+    EXPECT_EQ(q.Counts().dead, 256u);
+  }
+}
+
+TEST(QueueEngineTest, SmallLimitTickCleansExpiredRecordsUnderContinuousDelayBacklog) {
+  for (uint32_t limit : {1u, 2u}) {
+    QueueEngine q;
+    QueueLimits lim = DefaultLimits();
+    lim.completed_ttl_ms = 100;
+    constexpr int64_t kT = 20000;
+
+    EnqueueOpts c;
+    c.job_id = "C";
+    c.dedup_key = "dk_C";
+    c.dedup_ttl_ms = 100;
+    c.keep_completed = true;
+    ASSERT_EQ(q.Enqueue(c, kT, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Cancel("C", false, kT, lim).err, QErr::kOk);
+
+    for (int i = 0; i < 256; ++i) {
+      EnqueueOpts d;
+      d.job_id = "del_" + std::to_string(i);
+      d.delay_ms = 101;
+      ASSERT_EQ(q.Enqueue(d, kT, lim).err, QErr::kOk);
+    }
+
+    uint32_t total_promoted = 0, total_evicted = 0, total_dedup_exp = 0;
+    for (int step = 0; step < 10; ++step) {
+      auto tr = q.Tick(kT + 101, limit, lim);
+      EXPECT_LE(tr.TotalWork(), limit);
+      total_promoted += tr.delayed_promoted;
+      total_evicted += tr.terminals_evicted;
+      total_dedup_exp += tr.dedups_expired;
+    }
+
+    // Both expired records cleaned while >230 delayed jobs remain backlogged
+    EXPECT_EQ(total_evicted, 1u);
+    EXPECT_EQ(total_dedup_exp, 1u);
+    EXPECT_GT(total_promoted, 0u);
+    EXPECT_GT(q.Counts().delayed, 230u);
+    EXPECT_EQ(q.Counts().cancelled, 0u);
+    EXPECT_EQ(q.GetInfo().dedup_entries, 0u);
+
+    // Job ID "C" is now immediately reusable
+    EnqueueOpts reuse;
+    reuse.job_id = "C";
+    reuse.payload = "reused";
+    EXPECT_EQ(q.Enqueue(reuse, kT + 101, lim).err, QErr::kOk);
+  }
+}
+
 }  // namespace
 }  // namespace gemini_queue

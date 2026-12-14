@@ -517,5 +517,67 @@ TEST(QueueCodecTest, TtlDedupTerminalStateAndDepsOrderSurviveCloneAndCodecReload
   RMFree(q_clone);
 }
 
+TEST(QueueCodecTest, SmallLimitTickPhaseSurvivesCloneAndCodecReloadStepByStep) {
+  QueueEngine q1;
+  QueueLimits lim = TestLimits();
+  lim.completed_ttl_ms = 100;
+  constexpr int64_t kT = 50000;
+
+  // Create 3 expired cancelled terminals + 3 expired dedups + 20 delayed jobs
+  for (int i = 0; i < 3; ++i) {
+    EnqueueOpts c;
+    c.job_id = "C_" + std::to_string(i);
+    c.dedup_key = "dk_" + std::to_string(i);
+    c.dedup_ttl_ms = 100;
+    c.keep_completed = true;
+    ASSERT_EQ(q1.Enqueue(c, kT, lim).err, QErr::kOk);
+    ASSERT_EQ(q1.Cancel(c.job_id, false, kT, lim).err, QErr::kOk);
+  }
+  for (int i = 0; i < 20; ++i) {
+    EnqueueOpts d;
+    d.job_id = "d_" + std::to_string(i);
+    d.delay_ms = 101;
+    ASSERT_EQ(q1.Enqueue(d, kT, lim).err, QErr::kOk);
+  }
+
+  // Advance 1 step with LIMIT 1 so tick_rr_phase_ becomes non-zero (1)
+  auto t0 = q1.Tick(kT + 101, 1, lim);
+  EXPECT_EQ(t0.delayed_promoted, 1u);
+  EXPECT_EQ(q1.TickRrPhase(), 1u);
+
+  QueueEngine* q_clone = q1.Clone();
+  ASSERT_NE(q_clone, nullptr);
+
+  std::string enc;
+  EncodeQueue(q1, &enc);
+  QueueEngine q_dec;
+  ASSERT_EQ(DecodeQueue(enc, &q_dec), QErr::kOk);
+
+  // Step all three identically with LIMIT 1 and verify exact per-step parity & digest parity
+  for (int step = 0; step < 8; ++step) {
+    auto r1 = q1.Tick(kT + 101, 1, lim);
+    auto r2 = q_clone->Tick(kT + 101, 1, lim);
+    auto r3 = q_dec.Tick(kT + 101, 1, lim);
+    EXPECT_EQ(r1.delayed_promoted, r2.delayed_promoted);
+    EXPECT_EQ(r1.delayed_promoted, r3.delayed_promoted);
+    EXPECT_EQ(r1.terminals_evicted, r2.terminals_evicted);
+    EXPECT_EQ(r1.terminals_evicted, r3.terminals_evicted);
+    EXPECT_EQ(r1.dedups_expired, r2.dedups_expired);
+    EXPECT_EQ(r1.dedups_expired, r3.dedups_expired);
+
+    uint8_t d1[16], d2[16], d3[16];
+    ComputeCanonicalDigest(q1, d1);
+    ComputeCanonicalDigest(*q_clone, d2);
+    ComputeCanonicalDigest(q_dec, d3);
+    EXPECT_EQ(std::memcmp(d1, d2, 16), 0);
+    EXPECT_EQ(std::memcmp(d1, d3, 16), 0);
+  }
+  EXPECT_EQ(q1.Counts().cancelled, 0u);
+  EXPECT_EQ(q1.GetInfo().dedup_entries, 0u);
+
+  q_clone->~QueueEngine();
+  RMFree(q_clone);
+}
+
 }  // namespace
 }  // namespace gemini_queue

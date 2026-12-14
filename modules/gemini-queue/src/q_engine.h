@@ -139,6 +139,7 @@ class QueueEngine {
   uint64_t NextReadySeq() const { return next_ready_seq_; }
   uint64_t NextLeaseId() const { return next_lease_id_; }
   uint64_t NextDlqSeq() const { return next_dlq_seq_; }
+  uint8_t TickRrPhase() const { return tick_rr_phase_; }
 
   template <typename Fn>
   void ForEachOccupiedJob(Fn&& fn) const {
@@ -161,8 +162,9 @@ class QueueEngine {
   }
 
   // Used by codec decoder to reconstruct engine cleanly
-  void ResetForDecode(bool paused, uint64_t next_job_seq, uint64_t next_create_seq, uint64_t next_ready_seq,
-                      uint64_t next_lease_id, uint64_t next_dlq_seq, const QueueStats& stats);
+  void ResetForDecode(bool paused, uint8_t tick_rr_phase, uint64_t next_job_seq, uint64_t next_create_seq,
+                      uint64_t next_ready_seq, uint64_t next_lease_id, uint64_t next_dlq_seq,
+                      const QueueStats& stats);
   QErr LoadDecodedJob(JobRecord&& job);
   void LoadDecodedDedup(RmString&& key, int64_t expire_at_ms, uint64_t job_create_seq, JobState last_known_state,
                         RmString&& job_id);
@@ -291,6 +293,7 @@ class QueueEngine {
   QueueStats stats_;
   uint64_t local_dedup_hits_ = 0;  // Node-local counter; excluded from RDB/Digest to keep dedup hits zero-replication
   bool paused_ = false;
+  uint8_t tick_rr_phase_ = 0;  // Persisted 3-way RR phase (0=trans, 1=term, 2=dedup) for small-limit Tick fairness
   uint64_t next_job_seq_ = 0;
   uint64_t next_create_seq_ = 0;
   uint64_t next_ready_seq_ = 0;

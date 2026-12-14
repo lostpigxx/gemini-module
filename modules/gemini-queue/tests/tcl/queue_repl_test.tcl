@@ -354,6 +354,34 @@ test_assert "Q.GET deps order and CANCEL/DEAD TTL dedup states match across full
   }
 }
 
+test_assert "Small-limit Tick RR phase and cleanup under backlog stay identical across full PSYNC" {
+  set t_r5 [expr {[clock milliseconds] + 600000}]
+  redis_command $mfd CONFIG SET GeminiQueue.completed-ttl-ms 100
+  redis_command $mfd Q.ENQUEUE q_r5_repl "c" ID C DEDUP_KEY dk_c DEDUP_TTL 100 KEEP_COMPLETED 1 NOW $t_r5
+  redis_command $mfd Q.CANCEL q_r5_repl C NOW $t_r5
+  for {set i 0} {$i < 64} {incr i} {
+    redis_command $mfd Q.ENQUEUE q_r5_repl "d$i" ID "d_$i" DELAY 101 NOW $t_r5
+  }
+  # Advance 1 step before full PSYNC so tick_rr_phase_ is non-zero in RDB transfer
+  redis_command $mfd Q.TICK q_r5_repl NOW [expr {$t_r5 + 101}] LIMIT 1
+
+  redis_command $rfd REPLICAOF 127.0.0.1 $mport
+  wait_for_sync $mfd $rfd
+  assert_digest_match $mfd $rfd q_r5_repl "initial small-limit phase full PSYNC"
+
+  for {set s 0} {$s < 5} {incr s} {
+    redis_command $mfd Q.TICK q_r5_repl NOW [expr {$t_r5 + 101}] LIMIT 1
+    assert_digest_match $mfd $rfd q_r5_repl "small-limit step $s PSYNC"
+  }
+  if {[kv_get [redis_command $rfd Q.INFO q_r5_repl] cancelled] != 0 ||
+      [kv_get [redis_command $rfd Q.INFO q_r5_repl] dedup_entries] != 0} {
+    error "replica did not clean expired terminal/dedup under LIMIT 1 backlog"
+  }
+  # Reuse ID C on master and confirm digest parity on replica
+  redis_command $mfd Q.ENQUEUE q_r5_repl "reused" ID C NOW [expr {$t_r5 + 101}]
+  assert_digest_match $mfd $rfd q_r5_repl "reused ID C after LIMIT 1 cleanup PSYNC"
+}
+
 close $mfd
 close $rfd
 stop_server $mpid

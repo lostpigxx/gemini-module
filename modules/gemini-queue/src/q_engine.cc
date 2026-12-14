@@ -1092,7 +1092,7 @@ TickResult QueueEngine::Tick(int64_t now_ms, uint32_t batch_limit, const QueueLi
     stats_.delayed_promoted++;
   };
 
-  auto step_lease = [&]() {
+  auto step_lease = [&]() -> uint32_t {
     const TimeEntry top = lease_heap_.front();
     std::pop_heap(lease_heap_.begin(), lease_heap_.end(), TimeMinCmp{});
     lease_heap_.pop_back();
@@ -1113,24 +1113,29 @@ TickResult QueueEngine::Tick(int64_t now_ms, uint32_t batch_limit, const QueueLi
       ClearLifecycleDedup(top.slot_id);
       stats_.dead_lettered++;
       res.leases_dead_lettered++;
+      uint32_t prev_cascaded = res.cascaded_dead;
+      uint32_t prev_ur = res.unblocked_ready;
+      uint32_t prev_ud = res.unblocked_delayed;
       HandleParentFailed(top.slot_id, now_ms, &res.cascaded_dead, &res.unblocked_ready, &res.unblocked_delayed);
-    } else {
-      int64_t retry_delay = ComputeRetryDelayMs(job);
-      if (retry_delay > 0) {
-        job.state = JobState::kDelayed;
-        job.visible_at_ms = SaturatingAddI64(now_ms, retry_delay);
-        IncCount(JobState::kDelayed);
-        PushDelay(top.slot_id);
-        res.leases_requeued_delayed++;
-      } else {
-        job.state = JobState::kReady;
-        job.visible_at_ms = now_ms;
-        job.ready_seq = ++next_ready_seq_;
-        IncCount(JobState::kReady);
-        PushReady(top.slot_id);
-        res.leases_requeued_ready++;
-      }
+      return 1u + (res.cascaded_dead - prev_cascaded) + (res.unblocked_ready - prev_ur) +
+             (res.unblocked_delayed - prev_ud);
     }
+    int64_t retry_delay = ComputeRetryDelayMs(job);
+    if (retry_delay > 0) {
+      job.state = JobState::kDelayed;
+      job.visible_at_ms = SaturatingAddI64(now_ms, retry_delay);
+      IncCount(JobState::kDelayed);
+      PushDelay(top.slot_id);
+      res.leases_requeued_delayed++;
+    } else {
+      job.state = JobState::kReady;
+      job.visible_at_ms = now_ms;
+      job.ready_seq = ++next_ready_seq_;
+      IncCount(JobState::kReady);
+      PushReady(top.slot_id);
+      res.leases_requeued_ready++;
+    }
+    return 1u;
   };
 
   auto peek_due_term = [&]() -> bool {
@@ -1164,20 +1169,54 @@ TickResult QueueEngine::Tick(int64_t now_ms, uint32_t batch_limit, const QueueLi
     return false;
   };
 
-  // Share batch_limit across state transitions, terminal evictions, and dedup expirations so total work <= batch_limit.
-  // Reserve a small fair slice for due cleanup on multi-step ticks (>= 3) so continuous transitions cannot starve cleanup.
-  bool has_due_term = peek_due_term();
-  bool has_due_dedup = peek_due_dedup();
-  uint32_t cleanup_kinds = (has_due_term ? 1u : 0u) + (has_due_dedup ? 1u : 0u);
-  uint32_t cleanup_reserve = 0;
-  if (batch_limit >= 3 && cleanup_kinds > 0) {
-    uint32_t per_kind = std::max<uint32_t>(1u, batch_limit / 8u);
-    cleanup_reserve = std::min<uint32_t>(cleanup_kinds * per_kind, batch_limit - 2u);
-  }
-  uint32_t trans_budget = batch_limit - cleanup_reserve;
+  enum class CleanupPref { kAuto, kTermFirst, kDedupFirst };
 
-  uint32_t done_delay = 0;
-  uint32_t done_lease = 0;
+  auto run_cleanup = [&](uint32_t budget, CleanupPref pref) {
+    if (budget == 0) return;
+    bool term_due = peek_due_term();
+    bool dedup_due = peek_due_dedup();
+    if (!term_due && !dedup_due) return;
+
+    uint32_t term_before = res.terminals_evicted;
+    uint32_t dedup_before = res.dedups_expired;
+    if (term_due && dedup_due) {
+      bool dedup_first = false;
+      if (pref == CleanupPref::kDedupFirst) {
+        dedup_first = true;
+      } else if (pref == CleanupPref::kTermFirst) {
+        dedup_first = false;
+      } else {
+        dedup_first = (((counts_.TotalTerminal() + dedup_map_.size()) & 1u) != 0u);
+      }
+      uint32_t first_share = (budget + 1) / 2;
+      if (dedup_first) {
+        ExpireDedupEntries(now_ms, first_share, &res.dedups_expired);
+        uint32_t used_d = res.dedups_expired - dedup_before;
+        if (used_d < budget) {
+          EvictTerminalsIfNeeded(now_ms, limits, budget - used_d, &res.terminals_evicted);
+        }
+        uint32_t used_total = (res.dedups_expired - dedup_before) + (res.terminals_evicted - term_before);
+        if (used_total < budget) {
+          ExpireDedupEntries(now_ms, budget - used_total, &res.dedups_expired);
+        }
+      } else {
+        EvictTerminalsIfNeeded(now_ms, limits, first_share, &res.terminals_evicted);
+        uint32_t used_t = res.terminals_evicted - term_before;
+        if (used_t < budget) {
+          ExpireDedupEntries(now_ms, budget - used_t, &res.dedups_expired);
+        }
+        uint32_t used_total = (res.terminals_evicted - term_before) + (res.dedups_expired - dedup_before);
+        if (used_total < budget) {
+          EvictTerminalsIfNeeded(now_ms, limits, budget - used_total, &res.terminals_evicted);
+        }
+      }
+    } else if (term_due) {
+      EvictTerminalsIfNeeded(now_ms, limits, budget, &res.terminals_evicted);
+    } else {
+      ExpireDedupEntries(now_ms, budget, &res.dedups_expired);
+    }
+  };
+
   auto run_transitions = [&](uint32_t step_budget) {
     const uint32_t half_hi = (step_budget + 1) / 2;
     const uint32_t half_lo = step_budget / 2;
@@ -1204,62 +1243,89 @@ TickResult QueueEngine::Tick(int64_t now_ms, uint32_t batch_limit, const QueueLi
         pick_lease = (((stats_.delayed_promoted + stats_.expired_leases) & 1ULL) == 0ULL);
       }
 
+      uint32_t step_cost = 1u;
       if (pick_lease) {
-        step_lease();
-        local_lease++;
-        done_lease++;
+        step_cost = step_lease();
+        local_lease += step_cost;
       } else {
         step_delay();
-        local_delay++;
-        done_delay++;
+        local_delay += 1u;
       }
-      rem--;
+      rem = (step_cost >= rem) ? 0u : (rem - step_cost);
     }
   };
 
-  run_transitions(trans_budget);
+  // Share batch_limit across state transitions (including DAG cascades), terminal evictions, and dedup expirations.
+  // Use persisted tick_rr_phase_ under small limits (1-2) so continuous transitions cannot starve expired cleanup.
+  bool has_due_trans = (peek_due_delay() != nullptr) || (peek_due_lease() != nullptr);
+  bool has_due_term = peek_due_term();
+  bool has_due_dedup = peek_due_dedup();
+  uint32_t cleanup_kinds = (has_due_term ? 1u : 0u) + (has_due_dedup ? 1u : 0u);
 
-  // Split remaining budget fairly between terminal eviction and dedup expiration (using persisted parity for odd/1).
-  uint32_t used_trans = done_delay + done_lease;
-  uint32_t cleanup_budget = (used_trans < batch_limit) ? (batch_limit - used_trans) : 0u;
-  if (cleanup_budget > 0) {
-    bool term_due = peek_due_term();
-    bool dedup_due = peek_due_dedup();
-    if (term_due && dedup_due) {
-      bool dedup_first = (((counts_.TotalTerminal() + dedup_map_.size()) & 1u) != 0u);
-      uint32_t first_share = (cleanup_budget + 1) / 2;
-      if (dedup_first) {
-        ExpireDedupEntries(now_ms, first_share, &res.dedups_expired);
-        uint32_t rem_after_dedup = cleanup_budget - res.dedups_expired;
-        if (rem_after_dedup > 0) {
-          EvictTerminalsIfNeeded(now_ms, limits, rem_after_dedup, &res.terminals_evicted);
-        }
-        uint32_t leftover = cleanup_budget - res.dedups_expired - res.terminals_evicted;
-        if (leftover > 0) {
-          ExpireDedupEntries(now_ms, leftover, &res.dedups_expired);
+  uint32_t guaranteed_cleanup = 0;
+  CleanupPref cleanup_pref = CleanupPref::kAuto;
+
+  if (!has_due_trans) {
+    guaranteed_cleanup = batch_limit;
+  } else if (cleanup_kinds > 0) {
+    if (batch_limit == 1) {
+      if (tick_rr_phase_ == 0) {
+        guaranteed_cleanup = 0;
+        tick_rr_phase_ = has_due_term ? 1 : 2;
+      } else if (tick_rr_phase_ == 1) {
+        if (has_due_term) {
+          guaranteed_cleanup = 1;
+          cleanup_pref = CleanupPref::kTermFirst;
+          tick_rr_phase_ = has_due_dedup ? 2 : 0;
+        } else {
+          guaranteed_cleanup = 1;
+          cleanup_pref = CleanupPref::kDedupFirst;
+          tick_rr_phase_ = 0;
         }
       } else {
-        EvictTerminalsIfNeeded(now_ms, limits, first_share, &res.terminals_evicted);
-        uint32_t rem_after_term = cleanup_budget - res.terminals_evicted;
-        if (rem_after_term > 0) {
-          ExpireDedupEntries(now_ms, rem_after_term, &res.dedups_expired);
-        }
-        uint32_t leftover = cleanup_budget - res.terminals_evicted - res.dedups_expired;
-        if (leftover > 0) {
-          EvictTerminalsIfNeeded(now_ms, limits, leftover, &res.terminals_evicted);
+        if (has_due_dedup) {
+          guaranteed_cleanup = 1;
+          cleanup_pref = CleanupPref::kDedupFirst;
+          tick_rr_phase_ = 0;
+        } else {
+          guaranteed_cleanup = 0;
+          tick_rr_phase_ = 1;
         }
       }
-    } else if (term_due) {
-      EvictTerminalsIfNeeded(now_ms, limits, cleanup_budget, &res.terminals_evicted);
-    } else if (dedup_due) {
-      ExpireDedupEntries(now_ms, cleanup_budget, &res.dedups_expired);
+    } else if (batch_limit == 2) {
+      guaranteed_cleanup = 1;
+      if (has_due_term && has_due_dedup) {
+        if (tick_rr_phase_ == 2) {
+          cleanup_pref = CleanupPref::kDedupFirst;
+          tick_rr_phase_ = 1;
+        } else {
+          cleanup_pref = CleanupPref::kTermFirst;
+          tick_rr_phase_ = 2;
+        }
+      } else {
+        cleanup_pref = has_due_term ? CleanupPref::kTermFirst : CleanupPref::kDedupFirst;
+      }
+    } else {
+      uint32_t per_kind = std::max<uint32_t>(1u, batch_limit / 8u);
+      guaranteed_cleanup = std::min<uint32_t>(cleanup_kinds * per_kind, batch_limit - 2u);
     }
   }
 
-  // Return any unused cleanup reserve back to transitions so total budget is never wasted.
-  uint32_t total_used = used_trans + res.terminals_evicted + res.dedups_expired;
-  if (total_used < batch_limit) {
-    run_transitions(batch_limit - total_used);
+  // Phase 1: Guaranteed cleanup slice (bounded strictly by guaranteed_cleanup)
+  if (guaranteed_cleanup > 0) {
+    run_cleanup(guaranteed_cleanup, cleanup_pref);
+  }
+
+  // Phase 2: State transitions using remaining budget (charging full DAG cascade cost per parent)
+  uint32_t used_after_p1 = res.TotalWork();
+  if (has_due_trans && used_after_p1 < batch_limit) {
+    run_transitions(batch_limit - used_after_p1);
+  }
+
+  // Phase 3: Any leftover budget (e.g., transitions finished early) flows back to remaining cleanup
+  uint32_t used_after_p2 = res.TotalWork();
+  if (used_after_p2 < batch_limit) {
+    run_cleanup(batch_limit - used_after_p2, CleanupPref::kAuto);
   }
 
   MaybeCompactDelayHeap();
@@ -1513,8 +1579,8 @@ QueueEngine* QueueEngine::Clone() const {
   void* raw = RMAlloc(sizeof(QueueEngine));
   if (!raw) return nullptr;
   auto* copy = new (raw) QueueEngine();
-  copy->ResetForDecode(paused_, next_job_seq_, next_create_seq_, next_ready_seq_, next_lease_id_, next_dlq_seq_,
-                       stats_);
+  copy->ResetForDecode(paused_, tick_rr_phase_, next_job_seq_, next_create_seq_, next_ready_seq_, next_lease_id_,
+                       next_dlq_seq_, stats_);
   for (const auto& slot : slots_) {
     if (!slot.occupied) continue;
     JobRecord jr = slot.job;
@@ -1535,8 +1601,9 @@ QueueEngine* QueueEngine::Clone() const {
   return copy;
 }
 
-void QueueEngine::ResetForDecode(bool paused, uint64_t next_job_seq, uint64_t next_create_seq, uint64_t next_ready_seq,
-                                 uint64_t next_lease_id, uint64_t next_dlq_seq, const QueueStats& stats) {
+void QueueEngine::ResetForDecode(bool paused, uint8_t tick_rr_phase, uint64_t next_job_seq, uint64_t next_create_seq,
+                                 uint64_t next_ready_seq, uint64_t next_lease_id, uint64_t next_dlq_seq,
+                                 const QueueStats& stats) {
   slots_.clear();
   free_slots_.clear();
   id_to_slot_.clear();
@@ -1549,6 +1616,7 @@ void QueueEngine::ResetForDecode(bool paused, uint64_t next_job_seq, uint64_t ne
   dlq_order_.clear();
   counts_ = StateCounts{};
   paused_ = paused;
+  tick_rr_phase_ = tick_rr_phase % 3;
   next_job_seq_ = next_job_seq;
   next_create_seq_ = next_create_seq;
   next_ready_seq_ = next_ready_seq;
