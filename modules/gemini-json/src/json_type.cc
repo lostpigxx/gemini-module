@@ -9,6 +9,7 @@
 #include <vector>
 
 RedisModuleType* JsonModuleType = nullptr;
+RedisModuleType* JsonAlternateType = nullptr;
 bool JsonCompatMode = false;
 
 namespace {
@@ -400,6 +401,14 @@ void RdbSaveJson(RedisModuleIO* rdb, void* value) {
   } else {
     BinarySave(rdb, v);
   }
+}
+
+// Redis retains the registered type on load. Its encoding must continue
+// to match the type ID even after changing the default for new keys.
+void RdbSaveAlternateJson(RedisModuleIO* rdb, void* value) {
+  auto* v = static_cast<JsonValue*>(value);
+  if (JsonCompatMode) BinarySave(rdb, v);
+  else TextSave(rdb, v);
 }
 
 void AofRewriteJson(RedisModuleIO* aof, RedisModuleString* key, void* value) {

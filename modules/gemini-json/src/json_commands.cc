@@ -21,7 +21,8 @@
 // --- Helpers ---
 
 static JsonValue* GetJsonValue(RedisModuleKey* key) {
-  if (RedisModule_ModuleTypeGetType(key) != JsonModuleType) return nullptr;
+  auto* type = RedisModule_ModuleTypeGetType(key);
+  if (type != JsonModuleType && type != JsonAlternateType) return nullptr;
   return static_cast<JsonValue*>(RedisModule_ModuleTypeGetValue(key));
 }
 
@@ -1748,7 +1749,7 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     } else {
       // Keep the original key's TTL for child updates.
       void* old = nullptr;
-      RedisModule_ModuleTypeReplaceValue(key, JsonModuleType, doc.root.release(), &old);
+      RedisModule_ModuleTypeReplaceValue(key, RedisModule_ModuleTypeGetType(key), doc.root.release(), &old);
       JsonValue::Destroy(static_cast<JsonValue*>(old));
     }
     RedisModule_CloseKey(key);

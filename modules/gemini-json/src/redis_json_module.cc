@@ -73,6 +73,15 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     return REDISMODULE_ERR;
   }
 
+  tm.rdb_save = RdbSaveAlternateJson;
+  const char* alternate = JsonCompatMode ? kTypeNameNative : kTypeNameCompat;
+  JsonAlternateType = RedisModule_CreateDataType(ctx, alternate,
+                                                JsonCompatMode ? kJsonEncVerBinary : kJsonEncVerCompat, &tm);
+  if (!JsonAlternateType) {
+    RedisModule_Log(ctx, "warning", "Failed to register alternate JSON data type '%s'", alternate);
+    return REDISMODULE_ERR;
+  }
+
   if (RegisterJsonCommands(ctx) != REDISMODULE_OK) {
     RedisModule_Log(ctx, "warning", "Failed to register JSON commands");
     return REDISMODULE_ERR;
@@ -94,7 +103,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   if (JsonCompatMode) {
     RedisModule_Log(ctx, "notice",
       "GeminiJSON v%s loaded in COMPAT mode (type=%s, RDB=text) — "
-      "RDB files are cross-compatible with RedisJSON", GEMINI_MODULE_VERSION_STRING, type_name);
+      "existing native keys retain their original type", GEMINI_MODULE_VERSION_STRING, type_name);
   } else {
     RedisModule_Log(ctx, "notice",
       "GeminiJSON v%s loaded in native mode (type=%s, RDB=binary)", GEMINI_MODULE_VERSION_STRING, type_name);

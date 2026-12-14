@@ -62,7 +62,7 @@
 
 ### 3.1 RDB 双模式持久化
 - **原生二进制模式（默认，`encver = 2`）**：按紧凑类型标签直接序列化 DOM 树，跳过二次 JSON 文本解析。
-- **兼容文本模式（`MODULE LOAD gemini_json.so COMPAT`，`encver = 3`，type name `ReJSON-RL`）**：写出 UTF-8 JSON 文本，支持与 RedisJSON 之间的 RDB 迁移；同时兼容读取旧版 `encver 2` 二进制 RDB。
+- **兼容文本模式（`MODULE LOAD gemini_json.so COMPAT`，`encver = 3`，type name `ReJSON-RL`）**：新键使用 UTF-8 JSON 文本。两种模式均注册 `GmJsonDo-` 和 `ReJSON-RL`，可双向读取。已有键保留原类型和编码，切换配置后执行 SAVE 仍可能生成混合快照。迁移到仅支持一种格式的系统前需逐键转换并检查类型。
 - 反序列化包含完整的字节级截断、非法类型/长度、超深嵌套（`> 128`）防护，经字节级模糊测试验证。
 
 ### 3.2 Redis 7 ModuleType 回调

@@ -12,6 +12,17 @@ RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Redis
   INFO exposes the live compiled count and estimated bytes. POSIX does not expose exact allocator usage.
 - **Dual-Mode RDB & Integration**: Native binary RDB and RedisJSON `COMPAT` text mode, Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
 
+## Switching persistence modes
+
+Back up the snapshot before switching. Both modes register `GmJsonDo-` (native binary)
+and `ReJSON-RL` (COMPAT text). The mode selects the default for new keys and
+root replacements. Existing keys retain their original type across child updates,
+COPY and SAVE. A mixed snapshot requires a reader supporting both names.
+For a single-format export, pause writes, logically reinsert each document under
+the desired mode, restore its absolute expiration, and verify TYPE and contents
+before saving and testing the snapshot on the target. Switching modes alone
+does not convert old keys. Older single-type builds require the original backup.
+
 ## Evaluation limits
 
 A command shares 2,000,000 evaluation steps and 500,000 matches across paths and keys.

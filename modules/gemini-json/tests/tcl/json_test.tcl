@@ -145,7 +145,7 @@ set test_dir "/tmp/json_tcl_test_[pid]"
 file delete -force $test_dir
 file mkdir $test_dir
 
-proc start_redis {module_path port} {
+proc start_redis {module_path port args} {
   global test_dir
   catch {
     exec redis-server \
@@ -156,7 +156,7 @@ proc start_redis {module_path port} {
       --enable-debug-command local \
       --dbfilename json_tcl_test.rdb \
       --dir $test_dir \
-      --loadmodule $module_path
+      --loadmodule $module_path {*}$args
   }
   for {set i 0} {$i < 100} {incr i} {
     if {![catch {socket localhost $port} fd]} {
@@ -1426,6 +1426,27 @@ test_assert "JSON.SET TryCreateAtLeafKey recursive path on nested CompactObj (no
 }
 
 # ============================================================
+test_assert "Restart native to COMPAT to native with a mixed snapshot" {
+  r JSON.SET native $ {{"n":1}}
+  r PEXPIRE native 90000
+  foreach mode {COMPAT {} COMPAT} {
+    r SAVE
+    catch {r SHUTDOWN NOSAVE}
+    catch {close $redis_fd}
+    after 200
+    start_redis $module_path $port {*}$mode
+    set redis_fd [redis_connect localhost $port]
+    if {[r TYPE native] ne "GmJsonDo-" || [r PTTL native] <= 0} {error "native type or TTL lost"}
+    if {![r EXISTS compat]} {
+      if {[r JSON.GET native] ne {{"n":1}}} {error "bad native import"}
+      r JSON.MSET native $.n 2 compat $ {{"n":3}}
+    } elseif {[r JSON.GET compat] ne {{"n":3}} || [r JSON.GET native] ne {{"n":2}}} {
+      error "bad mixed snapshot"
+    }
+    if {[r TYPE compat] ne "ReJSON-RL"} {error "compat type lost"}
+  }
+}
+
 # Cleanup & Summary
 # ============================================================
 
