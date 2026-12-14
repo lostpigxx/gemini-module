@@ -7,6 +7,28 @@
 // Unified maximum nesting depth across Parse, Serialize, Path, Clone, and RDB.
 constexpr int kMaxJsonDepth = 128;
 
+struct EvalBudget {
+  size_t steps = 2000000;
+  size_t matches = 500000;
+  bool exhausted = false;
+
+  bool Charge(size_t work = 1) {
+    if (exhausted || work > steps) {
+      exhausted = true;
+      return false;
+    }
+    steps -= work;
+    return true;
+  }
+
+  bool Match() {
+    if (!matches) exhausted = true;
+    if (exhausted) return false;
+    --matches;
+    return true;
+  }
+};
+
 enum class JsonType : uint8_t {
   kNull = 0,
   kBool = 1,
@@ -216,7 +238,7 @@ public:
 
   size_t MemoryUsage() const;
 
-  bool DeepEqual(const JsonValue* other) const;
+  bool DeepEqual(const JsonValue* other, EvalBudget* budget = nullptr) const;
 
   // Relocate all heap allocations owned by this tree via `defrag_fn`.
   // Returns the (possibly relocated) root pointer.

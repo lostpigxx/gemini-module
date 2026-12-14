@@ -1635,7 +1635,8 @@ static bool UintEqualsDouble(uint64_t u, double d) {
   return static_cast<uint64_t>(d) == u;
 }
 
-static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
+static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth, EvalBudget* budget) {
+  if (budget && !budget->Charge()) return false;
   if (!a || !b || depth > kMaxJsonDepth) return false;
   if (a == b) return true;
 
@@ -1665,10 +1666,12 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
     case JsonType::kNumber:
       return NumbersEqual(a->GetNumber(), b->GetNumber());
     case JsonType::kString:
+      if (budget && !budget->Charge(a->GetString().size() / 64)) return false;
       return a->GetString() == b->GetString();
     case JsonType::kArray: {
       uint32_t n = a->ArrayLen();
       if (n != b->ArrayLen()) return false;
+      if (budget && (a->IsTypedArray() || b->IsTypedArray()) && !budget->Charge(n)) return false;
       if (a->IsIntArray() && b->IsIntArray()) {
         return n == 0 || std::memcmp(a->IntArrayData(), b->IntArrayData(),
                                      static_cast<size_t>(n) * sizeof(int64_t)) == 0;
@@ -1742,7 +1745,7 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
         return true;
       }
       for (uint32_t i = 0; i < n; i++) {
-        if (!DeepEqualDepth(a->ArrayGet(i), b->ArrayGet(i), depth + 1)) return false;
+        if (!DeepEqualDepth(a->ArrayGet(i), b->ArrayGet(i), depth + 1, budget)) return false;
       }
       return true;
     }
@@ -1750,7 +1753,7 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
       if (a->ObjectLen() != b->ObjectLen()) return false;
       for (uint32_t i = 0; i < a->ObjectLen(); i++) {
         auto* other_val = b->ObjectGet(a->ObjectKeyAt(i));
-        if (!other_val || !DeepEqualDepth(a->ObjectValueAt(i), other_val, depth + 1)) return false;
+        if (!other_val || !DeepEqualDepth(a->ObjectValueAt(i), other_val, depth + 1, budget)) return false;
       }
       return true;
     }
@@ -1758,8 +1761,8 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth) {
   return false;
 }
 
-bool JsonValue::DeepEqual(const JsonValue* other) const {
-  return DeepEqualDepth(this, other, 0);
+bool JsonValue::DeepEqual(const JsonValue* other, EvalBudget* budget) const {
+  return DeepEqualDepth(this, other, 0, budget);
 }
 
 JsonValue* JsonValue::DefragTree(JsonValue* root, DefragAllocFn defrag_fn, void* ctx) {

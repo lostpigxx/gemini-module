@@ -214,6 +214,28 @@ puts "Connected.\n"
 # Test cases
 # ============================================================
 
+test_assert "Filter and match limits reject partial writes" {
+  r JSON.SET budget $ [format {[%s"x"]} [string repeat {"x",} 500000]]
+  foreach cmd {{JSON.SET budget $[*] 1} {JSON.DEL budget $[*]} {JSON.GET budget $[*]}
+               {JSON.MSET other $ 1 budget $[*] 1} {JSON.GET budget {$[?(count($[*]) == 0)]}}} {
+    if {![catch {r {*}$cmd} err] || ![string match "*evaluation limit*" $err]} {error "$cmd -> $err"}
+  }
+  if {[r EXISTS other] || [r JSON.ARRLEN budget $] != 500001 || [r JSON.GET budget {$[0]}] ne {["x"]}} {
+    error "partial mutation"
+  }
+  r DEL budget
+}
+
+test_assert "GET and MGET reject oversized aggregate replies" {
+  r JSON.SET wide $ [format {[["%s"]]} [string repeat x 1024]]
+  set part [join [lrepeat 200 0] ,]
+  set path [format {$[%s][%s]} $part $part]
+  foreach cmd [list [list JSON.GET wide $path $path] [list JSON.MGET wide wide $path]] {
+    if {![catch {r {*}$cmd} err] || ![string match "*byte limit*" $err]} {error "expected reply limit"}
+  }
+  r DEL wide
+}
+
 puts "=== JSON.SET / JSON.GET ==="
 
 test_assert "JSON key specs and read-only ACL" {

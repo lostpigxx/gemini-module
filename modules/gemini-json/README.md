@@ -12,6 +12,14 @@ RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Redis
   INFO exposes the live compiled count and estimated bytes. POSIX does not expose exact allocator usage.
 - **Dual-Mode RDB & Integration**: Native binary RDB and RedisJSON `COMPAT` text mode, Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
 
+## Evaluation limits
+
+A command shares 2,000,000 evaluation steps and 500,000 matches across paths and keys.
+Filter operands, wildcard counts, deep comparisons and union members consume steps.
+Exhaustion returns an error before applying mutations. JSON.GET and JSON.MGET
+limit the combined serialized JSON payload to 64 MiB, including repeated matches
+and formatting. Request smaller slices to retrieve larger documents.
+
 ## Commands
 
 | Command | Flags | Description |
