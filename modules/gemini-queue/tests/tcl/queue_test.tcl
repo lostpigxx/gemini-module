@@ -1,0 +1,466 @@
+#!/usr/bin/env tclsh
+#
+# TCL integration tests for the gemini_queue module (Redis 7 & Valkey 9).
+# Usage: tclsh queue_test.tcl [path/to/gemini_queue.so]
+
+package require Tcl 8.5
+
+proc redis_connect {host port} {
+  set fd [socket $host $port]
+  fconfigure $fd -translation binary -buffering full
+  return $fd
+}
+
+proc redis_read_reply_typed {fd} {
+  gets $fd line
+  set type [string index $line 0]
+  set data [string trimright [string range $line 1 end] "\r"]
+
+  switch $type {
+    "+" { return [list "+" $data] }
+    "-" { error $data }
+    ":" { return [list ":" $data] }
+    "," { return [list "," $data] }
+    "_" { return [list "_" "(nil)"] }
+    "$" {
+      set len $data
+      if {$len == -1} { return [list "$" "(nil)"] }
+      set payload [read $fd [expr {$len + 2}]]
+      return [list "$" [string range $payload 0 end-2]]
+    }
+    "*" {
+      set count $data
+      if {$count == -1} { return [list "*" "(nil)"] }
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [lindex [redis_read_reply_typed $fd] 1]
+      }
+      return [list "*" $result]
+    }
+    "%" {
+      set count [expr {$data * 2}]
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [lindex [redis_read_reply_typed $fd] 1]
+      }
+      return [list "%" $result]
+    }
+    default {
+      error "Unknown reply type: $type ($line)"
+    }
+  }
+}
+
+proc redis_send_raw {fd args} {
+  set cmd "*[llength $args]\r\n"
+  foreach arg $args {
+    append cmd "\$[string length $arg]\r\n$arg\r\n"
+  }
+  puts -nonewline $fd $cmd
+  flush $fd
+}
+
+proc redis_command {fd args} {
+  redis_send_raw $fd {*}$args
+  return [lindex [redis_read_reply_typed $fd] 1]
+}
+
+proc kv_get {flat key} {
+  for {set i 0} {$i < [llength $flat]} {incr i 2} {
+    if {[lindex $flat $i] eq $key} {
+      return [lindex $flat [expr {$i + 1}]]
+    }
+  }
+  error "Key '$key' not found in: $flat"
+}
+
+proc find_free_port {} {
+  set s [socket -server {} 0]
+  set port [lindex [fconfigure $s -sockname] 2]
+  close $s
+  return $port
+}
+
+proc find_redis_bin {} {
+  if {[info exists ::env(REDIS_SERVER_BIN)] && $::env(REDIS_SERVER_BIN) ne ""} {
+    return $::env(REDIS_SERVER_BIN)
+  }
+  foreach bin {redis-server valkey-server} {
+    if {![catch {exec which $bin} path]} {
+      return $path
+    }
+  }
+  error "Neither redis-server nor valkey-server found in PATH"
+}
+
+proc start_server {bin mod_path port dir extra_args} {
+  set cmd [list $bin --port $port --dir $dir --save "" --enable-debug-command yes --loadmodule $mod_path --daemonize no]
+  foreach a $extra_args { lappend cmd $a }
+  set pid [exec {*}$cmd >& "$dir/server.log" &]
+  for {set i 0} {$i < 50} {incr i} {
+    if {![catch {set fd [redis_connect 127.0.0.1 $port]}]} {
+      if {![catch {redis_command $fd PING}]} {
+        close $fd
+        return $pid
+      }
+      close $fd
+    }
+    after 100
+  }
+  error "Server failed to start on port $port (see $dir/server.log)"
+}
+
+proc stop_server {pid} {
+  catch {exec kill $pid}
+  for {set i 0} {$i < 30} {incr i} {
+    if {[catch {exec kill -0 $pid}]} { break }
+    after 50
+  }
+}
+
+set ::passed 0
+set ::failed 0
+
+proc test_assert {name body} {
+  if {[catch {uplevel 1 $body} err]} {
+    puts "  \[FAIL\] $name: $err"
+    incr ::failed
+  } else {
+    puts "  \[PASS\] $name"
+    incr ::passed
+  }
+}
+
+proc assert_eq {actual expected {msg ""}} {
+  if {$actual ne $expected} {
+    error "Assertion failed ($msg): expected '$expected', got '$actual'"
+  }
+}
+
+proc assert_true {cond {msg ""}} {
+  if {![uplevel 1 [list expr $cond]]} {
+    error "Assertion failed ($msg): $cond"
+  }
+}
+
+set mod_path [expr {[llength $argv] >= 1 ? [lindex $argv 0] : "./build/gemini_queue.so"}]
+set mod_path [file normalize $mod_path]
+set bin [find_redis_bin]
+set port [find_free_port]
+set tmpdir "/tmp/gemini_queue_test_[pid]_$port"
+file mkdir $tmpdir
+
+puts "=== GeminiQueue TCL Integration Tests ==="
+puts "Module: $mod_path"
+puts "Server: $bin (port $port)"
+
+set pid [start_server $bin $mod_path $port $tmpdir [list --GeminiQueue.tick-interval-ms 25]]
+set fd [redis_connect 127.0.0.1 $port]
+
+# 1. Basic Enqueue / Dequeue / Ack / Get / Info
+test_assert "Basic Q.ENQUEUE + Q.DEQUEUE + Q.ACK + Q.GET + Q.INFO" {
+  set r [redis_command $fd Q.ENQUEUE q1 "hello world" PRIORITY 5]
+  set jid [kv_get $r id]
+  assert_eq $jid "j1" "auto id"
+  assert_eq [kv_get $r state] "READY" "initial state"
+  assert_eq [kv_get $r duplicate] 0 "not dup"
+
+  set jobs [redis_command $fd Q.DEQUEUE q1 WORKER w1 LEASE_TTL 5000]
+  assert_eq [llength $jobs] 1 "1 job dequeued"
+  set j0 [lindex $jobs 0]
+  assert_eq [kv_get $j0 id] "j1" "id"
+  assert_eq [kv_get $j0 payload] "hello world" "payload"
+  set lid [kv_get $j0 lease_id]
+  assert_true {$lid > 0} "lease_id > 0"
+
+  # Wrong lease rejected
+  assert_true {[catch {redis_command $fd Q.ACK q1 j1 LEASE [expr {$lid + 99}]}]} "lease mismatch"
+
+  # Correct ACK with result
+  set ack [redis_command $fd Q.ACK q1 j1 LEASE $lid RESULT "{\"tokens\":42}"]
+  assert_eq [kv_get $ack ok] 1 "ack ok"
+
+  set g [redis_command $fd Q.GET q1 j1]
+  assert_eq [kv_get $g state] "COMPLETED" "completed state"
+  assert_eq [kv_get $g result] "{\"tokens\":42}" "stored result"
+
+  set info [redis_command $fd Q.INFO q1]
+  assert_eq [kv_get $info completed] 1 "completed count"
+  assert_eq [kv_get $info active] 0 "active count"
+}
+
+# 2. Priority + FIFO tie-breaking + batch COUNT
+test_assert "Priority ordering and FIFO tie-break" {
+  redis_command $fd Q.ENQUEUE q_prio p_low1 ID low1 PRIORITY 1
+  redis_command $fd Q.ENQUEUE q_prio p_hi1 ID hi1 PRIORITY 20
+  redis_command $fd Q.ENQUEUE q_prio p_mid ID mid PRIORITY 10
+  redis_command $fd Q.ENQUEUE q_prio p_hi2 ID hi2 PRIORITY 20
+
+  set batch [redis_command $fd Q.DEQUEUE q_prio COUNT 4 WORKER w]
+  assert_eq [llength $batch] 4 "batch size 4"
+  assert_eq [kv_get [lindex $batch 0] id] "hi1" "1st"
+  assert_eq [kv_get [lindex $batch 1] id] "hi2" "2nd"
+  assert_eq [kv_get [lindex $batch 2] id] "mid" "3rd"
+  assert_eq [kv_get [lindex $batch 3] id] "low1" "4th"
+}
+
+# 3. Real background timer promoting DELAYED job & reclaiming expired ACTIVE lease
+test_assert "Background timer auto-promotes DELAYED job and reclaims expired lease" {
+  set r [redis_command $fd Q.ENQUEUE q_timer "delayed_payload" ID d1 DELAY 120 LEASE_TTL 120 MAX_ATTEMPTS 2]
+  assert_eq [kv_get $r state] "DELAYED" "initially delayed"
+  assert_eq [llength [redis_command $fd Q.DEQUEUE q_timer]] 0 "not ready yet"
+
+  # Wait for timer (tick-interval-ms=25) to promote d1 -> READY
+  set promoted 0
+  for {set i 0} {$i < 20} {incr i} {
+    after 40
+    set info [redis_command $fd Q.INFO q_timer]
+    if {[kv_get $info ready] == 1} {
+      set promoted 1
+      break
+    }
+  }
+  assert_true $promoted "timer promoted delayed job"
+
+  # Dequeue attempt 1 and let lease expire without ACK
+  set d1 [redis_command $fd Q.DEQUEUE q_timer]
+  assert_eq [llength $d1] 1 "dequeued attempt 1"
+  assert_eq [kv_get [lindex $d1 0] attempt] 1 "attempt 1"
+
+  # Wait for timer to reclaim expired lease -> READY
+  set reclaimed 0
+  for {set i 0} {$i < 20} {incr i} {
+    after 40
+    set info [redis_command $fd Q.INFO q_timer]
+    if {[kv_get $info ready] == 1} {
+      set reclaimed 1
+      break
+    }
+  }
+  assert_true $reclaimed "timer reclaimed expired lease"
+
+  # Dequeue attempt 2 and let it expire -> DEAD (max_attempts=2)
+  set d2 [redis_command $fd Q.DEQUEUE q_timer]
+  assert_eq [kv_get [lindex $d2 0] attempt] 2 "attempt 2"
+
+  set dead 0
+  for {set i 0} {$i < 20} {incr i} {
+    after 40
+    set info [redis_command $fd Q.INFO q_timer]
+    if {[kv_get $info dead] == 1} {
+      set dead 1
+      break
+    }
+  }
+  assert_true $dead "timer dead-lettered exhausted job"
+}
+
+# Synthetic future base timestamp for deterministic NOW tests so 25ms real-clock background timer never interferes
+set base_now [expr {[clock milliseconds] + 600000}]
+
+# 4. NACK + Exp Backoff + RENEW + DLQ operations
+test_assert "Q.NACK, Q.RENEW, Q.DLQ.LIST, Q.DLQ.REPLAY, Q.DLQ.PURGE" {
+  set t0 $base_now
+  redis_command $fd Q.ENQUEUE q_dlq "work" ID job1 MAX_ATTEMPTS 3 BACKOFF EXP 200 MAX 1000 NOW $t0
+  set dq [redis_command $fd Q.DEQUEUE q_dlq NOW $t0]
+  set lid [kv_get [lindex $dq 0] lease_id]
+
+  set new_exp [redis_command $fd Q.RENEW q_dlq job1 LEASE $lid TTL 5000 NOW [expr {$t0 + 500}]]
+  assert_eq $new_exp [expr {$t0 + 5500}] "renewed expiry"
+
+  set nr [redis_command $fd Q.NACK q_dlq job1 LEASE $lid ERROR "upstream 503" NOW [expr {$t0 + 600}]]
+  assert_eq [kv_get $nr state] "DELAYED" "backed off"
+  assert_eq [kv_get $nr next_visible_at_ms] [expr {$t0 + 800}] "exp backoff 200ms"
+
+  set dq2 [redis_command $fd Q.DEQUEUE q_dlq NOW [expr {$t0 + 800}]]
+  set lid2 [kv_get [lindex $dq2 0] lease_id]
+  set nr2 [redis_command $fd Q.NACK q_dlq job1 LEASE $lid2 ERROR "fatal" DEAD NOW [expr {$t0 + 850}]]
+  assert_eq [kv_get $nr2 state] "DEAD" "forced dead"
+
+  set dlq [redis_command $fd Q.DLQ.LIST q_dlq OFFSET 0 COUNT 10]
+  assert_eq [llength $dlq] 1 "dlq len 1"
+  assert_eq [kv_get [lindex $dlq 0] last_error] "fatal" "dlq error"
+
+  assert_eq [redis_command $fd Q.DLQ.REPLAY q_dlq ID job1 NOW [expr {$t0 + 1000}]] 1 "replayed 1"
+  set dq3 [redis_command $fd Q.DEQUEUE q_dlq NOW [expr {$t0 + 1000}]]
+  assert_eq [kv_get [lindex $dq3 0] attempt] 1 "attempts reset"
+
+  redis_command $fd Q.NACK q_dlq job1 DEAD NOW [expr {$t0 + 1010}]
+  assert_eq [redis_command $fd Q.DLQ.PURGE q_dlq] 1 "purged 1"
+  assert_eq [llength [redis_command $fd Q.DLQ.LIST q_dlq]] 0 "dlq empty"
+}
+
+# 5. Deduplication + PAUSE/RESUME + CANCEL
+test_assert "Deduplication, PAUSE/RESUME, and CANCEL" {
+  set t0 $base_now
+  set r1 [redis_command $fd Q.ENQUEUE q_dedup "a" ID j_a DEDUP_KEY k1 DEDUP_TTL 500 NOW $t0]
+  assert_eq [kv_get $r1 duplicate] 0 "first not dup"
+  set r2 [redis_command $fd Q.ENQUEUE q_dedup "b" ID j_b DEDUP_KEY k1 DEDUP_TTL 500 NOW [expr {$t0 + 200}]]
+  assert_eq [kv_get $r2 duplicate] 1 "second is dup"
+  assert_eq [kv_get $r2 id] "j_a" "returns original id"
+
+  # Pause blocks dequeue
+  assert_eq [redis_command $fd Q.PAUSE q_dedup] 1 "paused"
+  assert_eq [llength [redis_command $fd Q.DEQUEUE q_dedup NOW [expr {$t0 + 300}]]] 0 "paused dequeue empty"
+  assert_eq [redis_command $fd Q.RESUME q_dedup] 1 "resumed"
+
+  set dq [redis_command $fd Q.DEQUEUE q_dedup NOW [expr {$t0 + 300}]]
+  assert_eq [llength $dq] 1 "dequeued after resume"
+
+  # Active cancel needs FORCE
+  assert_true {[catch {redis_command $fd Q.CANCEL q_dedup j_a NOW [expr {$t0 + 310}]}]} "cancel active without force fails"
+  set cr [redis_command $fd Q.CANCEL q_dedup j_a FORCE NOW [expr {$t0 + 310}]]
+  assert_eq [kv_get $cr ok] 1 "force cancel ok"
+}
+
+# 6. DAG Dependencies & Failure Cascade (FAIL vs IGNORE)
+test_assert "DAG Diamond workflow and ON_DEP_FAIL cascade" {
+  set t0 $base_now
+  redis_command $fd Q.ENQUEUE q_dag "stepA" ID A NOW $t0
+  redis_command $fd Q.ENQUEUE q_dag "stepB" ID B DEPENDS_ON 1 A NOW $t0
+  redis_command $fd Q.ENQUEUE q_dag "stepC" ID C DEPENDS_ON 1 A NOW $t0
+  redis_command $fd Q.ENQUEUE q_dag "stepD" ID D DEPENDS_ON 2 B C NOW $t0
+
+  set d1 [redis_command $fd Q.DEQUEUE q_dag COUNT 10 NOW $t0]
+  assert_eq [llength $d1] 1 "only A ready"
+  assert_eq [kv_get [lindex $d1 0] id] "A" "A dequeued"
+
+  set ack_a [redis_command $fd Q.ACK q_dag A RESULT "outA" NOW [expr {$t0 + 10}]]
+  assert_eq [kv_get $ack_a unblocked_ready] 2 "B and C unblocked"
+
+  set d2 [redis_command $fd Q.DEQUEUE q_dag COUNT 10 NOW [expr {$t0 + 10}]]
+  assert_eq [llength $d2] 2 "B and C dequeued"
+  redis_command $fd Q.ACK q_dag B NOW [expr {$t0 + 20}]
+  set ack_c [redis_command $fd Q.ACK q_dag C NOW [expr {$t0 + 30}]]
+  assert_eq [kv_get $ack_c unblocked_ready] 1 "D unblocked"
+
+  set d3 [redis_command $fd Q.DEQUEUE q_dag COUNT 10 NOW [expr {$t0 + 30}]]
+  assert_eq [llength $d3] 1 "D dequeued"
+  assert_eq [kv_get [lindex $d3 0] id] "D" "D id"
+
+  # Cascade test
+  redis_command $fd Q.ENQUEUE q_dag2 "root" ID R MAX_ATTEMPTS 1 NOW $t0
+  redis_command $fd Q.ENQUEUE q_dag2 "fail_child" ID CF DEPENDS_ON 1 R ON_DEP_FAIL FAIL NOW $t0
+  redis_command $fd Q.ENQUEUE q_dag2 "ignore_child" ID CI DEPENDS_ON 1 R ON_DEP_FAIL IGNORE NOW $t0
+
+  redis_command $fd Q.DEQUEUE q_dag2 NOW $t0
+  set nr [redis_command $fd Q.NACK q_dag2 R ERROR "crash" DEAD NOW [expr {$t0 + 10}]]
+  assert_eq [kv_get $nr cascaded_dead] 1 "CF cascaded dead"
+  assert_eq [kv_get $nr unblocked_ready] 1 "CI unblocked"
+  assert_eq [kv_get [redis_command $fd Q.GET q_dag2 CF] state] "DEAD" "CF is DEAD"
+  assert_eq [kv_get [redis_command $fd Q.GET q_dag2 CI] state] "READY" "CI is READY"
+}
+
+# 7. Blocking Q.DEQUEUE (timeout, wakeup via ENQUEUE, wakeup via DAG ACK, wakeup via timer, MULTI/EXEC)
+test_assert "Q.DEQUEUE BLOCK timeout, ENQUEUE/ACK/Timer wakeups, and MULTI non-blocking" {
+  # Timeout returns empty
+  set t0 [clock milliseconds]
+  set empty [redis_command $fd Q.DEQUEUE q_block_timeout BLOCK 100]
+  set dt [expr {[clock milliseconds] - $t0}]
+  assert_eq [llength $empty] 0 "timeout returns empty"
+  assert_true {$dt >= 80} "waited at least 80ms"
+
+  # MULTI/EXEC must NOT block
+  redis_command $fd MULTI
+  redis_command $fd Q.DEQUEUE q_block_timeout BLOCK 5000
+  set mres [redis_command $fd EXEC]
+  assert_eq [llength [lindex $mres 0]] 0 "MULTI BLOCK returns empty immediately"
+
+  # Wakeup via Q.ENQUEUE from second connection
+  set fd_wait [redis_connect 127.0.0.1 $port]
+  redis_send_raw $fd_wait Q.DEQUEUE q_blk BLOCK 3000 WORKER bw1
+  after 80
+  redis_command $fd Q.ENQUEUE q_blk "wake_payload" ID blk1
+  set woken [lindex [redis_read_reply_typed $fd_wait] 1]
+  assert_eq [llength $woken] 1 "woken by ENQUEUE"
+  assert_eq [kv_get [lindex $woken 0] id] "blk1" "got blk1"
+
+  # Wakeup via DAG Q.ACK unblocking child
+  redis_command $fd Q.ENQUEUE q_blk "child_payload" ID blk_child DEPENDS_ON 1 blk1
+  redis_send_raw $fd_wait Q.DEQUEUE q_blk BLOCK 3000 WORKER bw2
+  after 80
+  redis_command $fd Q.ACK q_blk blk1
+  set woken2 [lindex [redis_read_reply_typed $fd_wait] 1]
+  assert_eq [llength $woken2] 1 "woken by DAG ACK"
+  assert_eq [kv_get [lindex $woken2 0] id] "blk_child" "got blk_child"
+
+  # Wakeup via background timer promoting DELAYED job
+  redis_command $fd Q.ENQUEUE q_blk_delay "timer_wake" ID d_wake DELAY 120
+  redis_send_raw $fd_wait Q.DEQUEUE q_blk_delay BLOCK 3000 WORKER bw3
+  set woken3 [lindex [redis_read_reply_typed $fd_wait] 1]
+  assert_eq [llength $woken3] 1 "woken by background timer"
+  assert_eq [kv_get [lindex $woken3 0] id] "d_wake" "got d_wake"
+  close $fd_wait
+}
+
+# 8. COPY, DEBUG DIGEST, MEMORY USAGE, CONFIG, INFO, WRONGTYPE
+test_assert "COPY, DEBUG DIGEST, MEMORY USAGE, CONFIG, INFO, WRONGTYPE" {
+  assert_eq [redis_command $fd COPY q_dag q_dag_copy] 1 "COPY ok"
+  set d1 [redis_command $fd DEBUG DIGEST-VALUE q_dag]
+  set d2 [redis_command $fd DEBUG DIGEST-VALUE q_dag_copy]
+  assert_eq $d1 $d2 "canonical digest matches after COPY"
+
+  set mem [redis_command $fd MEMORY USAGE q_dag]
+  assert_true {$mem > 0} "MEMORY USAGE > 0"
+
+  redis_command $fd SET str_key "not_a_queue"
+  assert_true {[catch {redis_command $fd Q.INFO str_key} err] && [string match "*WRONGTYPE*" $err]} "WRONGTYPE on Q.INFO"
+
+  set cfg [redis_command $fd CONFIG GET GeminiQueue.max-jobs-per-key]
+  assert_eq [lindex $cfg 1] "100000" "default config"
+  assert_eq [redis_command $fd CONFIG SET GeminiQueue.max-jobs-per-key 50000] "OK" "config set"
+  assert_eq [lindex [redis_command $fd CONFIG GET GeminiQueue.max-jobs-per-key] 1] "50000" "config updated"
+
+  set info_str [redis_command $fd INFO GeminiQueue]
+  assert_true {[string match "*enqueued:*" $info_str]} "INFO GeminiQueue has enqueued"
+  assert_true {[string match "*blocked_waiters_served:*" $info_str]} "INFO GeminiQueue has blocked_waiters_served"
+}
+
+# 9. RDB persistence + Restart
+test_assert "RDB SAVE and restart recovery with DEBUG DIGEST parity" {
+  redis_command $fd Q.ENQUEUE q_persist "root_p" ID P1
+  redis_command $fd Q.ENQUEUE q_persist "child_p" ID C1 DEPENDS_ON 1 P1
+  set dp [redis_command $fd Q.DEQUEUE q_persist]
+  redis_command $fd Q.ACK q_persist P1 LEASE [kv_get [lindex $dp 0] lease_id] RESULT "outP1"
+
+  set pre_digest [redis_command $fd DEBUG DIGEST-VALUE q_persist]
+  assert_eq [redis_command $fd SAVE] "OK" "RDB SAVE"
+  close $fd
+  stop_server $pid
+
+  set pid [start_server $bin $mod_path $port $tmpdir [list --GeminiQueue.tick-interval-ms 25]]
+  set fd [redis_connect 127.0.0.1 $port]
+  set post_digest [redis_command $fd DEBUG DIGEST-VALUE q_persist]
+  assert_eq $post_digest $pre_digest "digest preserved after RDB reload"
+  assert_eq [kv_get [redis_command $fd Q.GET q_persist P1] result] "outP1" "result preserved"
+}
+
+# 10. AOF BGREWRITEAOF (Q.LOADCHUNK) + Restart
+test_assert "BGREWRITEAOF (Q.LOADCHUNK) and AOF reload parity" {
+  set pre_digest [redis_command $fd DEBUG DIGEST-VALUE q_persist]
+  assert_eq [redis_command $fd CONFIG SET appendonly yes] "OK" "enable aof"
+  after 200
+  assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "bgrewriteaof"
+  for {set i 0} {$i < 40} {incr i} {
+    set pinfo [redis_command $fd INFO persistence]
+    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
+    after 50
+  }
+  close $fd
+  stop_server $pid
+
+  # Delete dump.rdb so reload MUST come from AOF
+  file delete -force "$tmpdir/dump.rdb"
+  set pid [start_server $bin $mod_path $port $tmpdir [list --appendonly yes --GeminiQueue.tick-interval-ms 25]]
+  set fd [redis_connect 127.0.0.1 $port]
+  set post_digest [redis_command $fd DEBUG DIGEST-VALUE q_persist]
+  assert_eq $post_digest $pre_digest "digest preserved after AOF Q.LOADCHUNK reload"
+}
+
+close $fd
+stop_server $pid
+file delete -force $tmpdir
+
+puts "\n=== Summary: $::passed passed, $::failed failed ==="
+if {$::failed > 0} { exit 1 }
+exit 0

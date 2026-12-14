@@ -1,0 +1,243 @@
+#!/usr/bin/env tclsh
+#
+# Master-Replica PSYNC deterministic replication test for gemini_queue.
+# Verifies deterministic NOW/ID replication, background timer Q.TICK replication,
+# blocking Q.DEQUEUE wakeup replication, and AOF Q.LOADCHUNK digest parity.
+# Usage: tclsh queue_repl_test.tcl [path/to/gemini_queue.so]
+
+package require Tcl 8.5
+
+proc redis_connect {host port} {
+  set fd [socket $host $port]
+  fconfigure $fd -translation binary -buffering full
+  return $fd
+}
+
+proc redis_read_reply_typed {fd} {
+  gets $fd line
+  set type [string index $line 0]
+  set data [string trimright [string range $line 1 end] "\r"]
+  switch $type {
+    "+" { return [list "+" $data] }
+    "-" { error $data }
+    ":" { return [list ":" $data] }
+    "_" { return [list "_" "(nil)"] }
+    "$" {
+      set len $data
+      if {$len == -1} { return [list "$" "(nil)"] }
+      set payload [read $fd [expr {$len + 2}]]
+      return [list "$" [string range $payload 0 end-2]]
+    }
+    "*" {
+      set count $data
+      if {$count == -1} { return [list "*" "(nil)"] }
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [lindex [redis_read_reply_typed $fd] 1]
+      }
+      return [list "*" $result]
+    }
+    "%" {
+      set count [expr {$data * 2}]
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [lindex [redis_read_reply_typed $fd] 1]
+      }
+      return [list "%" $result]
+    }
+    default { error "Unknown reply type: $type ($line)" }
+  }
+}
+
+proc redis_send_raw {fd args} {
+  set cmd "*[llength $args]\r\n"
+  foreach arg $args {
+    append cmd "\$[string length $arg]\r\n$arg\r\n"
+  }
+  puts -nonewline $fd $cmd
+  flush $fd
+}
+
+proc redis_command {fd args} {
+  redis_send_raw $fd {*}$args
+  return [lindex [redis_read_reply_typed $fd] 1]
+}
+
+proc kv_get {flat key} {
+  for {set i 0} {$i < [llength $flat]} {incr i 2} {
+    if {[lindex $flat $i] eq $key} {
+      return [lindex $flat [expr {$i + 1}]]
+    }
+  }
+  error "Key '$key' not found in: $flat"
+}
+
+proc find_free_port {} {
+  set s [socket -server {} 0]
+  set port [lindex [fconfigure $s -sockname] 2]
+  close $s
+  return $port
+}
+
+proc find_redis_bin {} {
+  if {[info exists ::env(REDIS_SERVER_BIN)] && $::env(REDIS_SERVER_BIN) ne ""} {
+    return $::env(REDIS_SERVER_BIN)
+  }
+  foreach bin {redis-server valkey-server} {
+    if {![catch {exec which $bin} path]} { return $path }
+  }
+  error "Neither redis-server nor valkey-server found in PATH"
+}
+
+proc start_server {bin mod_path port dir extra_args} {
+  set cmd [list $bin --port $port --dir $dir --save "" --enable-debug-command yes --loadmodule $mod_path --daemonize no]
+  foreach a $extra_args { lappend cmd $a }
+  set pid [exec {*}$cmd >& "$dir/server.log" &]
+  for {set i 0} {$i < 50} {incr i} {
+    if {![catch {set fd [redis_connect 127.0.0.1 $port]}]} {
+      if {![catch {redis_command $fd PING}]} {
+        close $fd
+        return $pid
+      }
+      close $fd
+    }
+    after 100
+  }
+  error "Server failed to start on port $port (see $dir/server.log)"
+}
+
+proc stop_server {pid} {
+  catch {exec kill $pid}
+  for {set i 0} {$i < 30} {incr i} {
+    if {[catch {exec kill -0 $pid}]} { break }
+    after 50
+  }
+}
+
+proc wait_for_sync {mfd rfd} {
+  for {set i 0} {$i < 60} {incr i} {
+    set minfo [redis_command $mfd INFO replication]
+    if {[string first "state=online" $minfo] >= 0} { return }
+    after 100
+  }
+  set rinfo [redis_command $rfd INFO replication]
+  error "Replica failed to sync with master (replica info: $rinfo)"
+}
+
+proc assert_digest_match {mfd rfd key label} {
+  redis_command $mfd WAIT 1 5000
+  set md [redis_command $mfd DEBUG DIGEST-VALUE $key]
+  set rd [redis_command $rfd DEBUG DIGEST-VALUE $key]
+  if {$md ne $rd} {
+    error "$label: digest mismatch for '$key' (master=$md vs replica=$rd)"
+  }
+}
+
+set ::passed 0
+set ::failed 0
+
+proc test_assert {name body} {
+  if {[catch {uplevel 1 $body} err]} {
+    puts "  \[FAIL\] $name: $err"
+    incr ::failed
+  } else {
+    puts "  \[PASS\] $name"
+    incr ::passed
+  }
+}
+
+set mod_path [expr {[llength $argv] >= 1 ? [lindex $argv 0] : "./build/gemini_queue.so"}]
+set mod_path [file normalize $mod_path]
+set bin [find_redis_bin]
+
+set mport [find_free_port]
+set rport [find_free_port]
+set mdir "/tmp/gemini_queue_repl_m_[pid]_$mport"
+set rdir "/tmp/gemini_queue_repl_r_[pid]_$rport"
+file mkdir $mdir
+file mkdir $rdir
+
+puts "=== GeminiQueue Master-Replica PSYNC Tests ==="
+set mpid [start_server $bin $mod_path $mport $mdir [list --GeminiQueue.tick-interval-ms 25]]
+set rpid [start_server $bin $mod_path $rport $rdir [list --GeminiQueue.tick-interval-ms 25 --replicaof 127.0.0.1 $mport]]
+
+set mfd [redis_connect 127.0.0.1 $mport]
+set rfd [redis_connect 127.0.0.1 $rport]
+wait_for_sync $mfd $rfd
+
+test_assert "Deterministic PSYNC across ENQUEUE/DEQUEUE/ACK/NACK/RENEW/DAG/DLQ" {
+  redis_command $mfd Q.ENQUEUE rq "root_job" PRIORITY 10 DEDUP_KEY dk1 DEDUP_TTL 60000
+  redis_command $mfd Q.ENQUEUE rq "child_job" DEPENDS_ON 1 j1
+  redis_command $mfd Q.ENQUEUE rq "fail_job" ID fj1 MAX_ATTEMPTS 1
+  redis_command $mfd Q.ENQUEUE rq "cascade_child" ID cc1 DEPENDS_ON 1 fj1
+
+  # Dequeue j1 (priority 10), renew, ack with result -> unblocks j2
+  set dq1 [redis_command $mfd Q.DEQUEUE rq WORKER w1 LEASE_TTL 30000]
+  set lid1 [kv_get [lindex $dq1 0] lease_id]
+  redis_command $mfd Q.RENEW rq j1 LEASE $lid1 TTL 40000
+  redis_command $mfd Q.ACK rq j1 LEASE $lid1 RESULT "root_out"
+
+  # Dequeue fj1 and dead-letter it -> cascades cc1
+  set dq2 [redis_command $mfd Q.DEQUEUE rq COUNT 2 WORKER w2]
+  foreach item $dq2 {
+    if {[kv_get $item id] eq "fj1"} {
+      redis_command $mfd Q.NACK rq fj1 LEASE [kv_get $item lease_id] ERROR "boom" DEAD
+    }
+  }
+  redis_command $mfd Q.DLQ.REPLAY rq ID fj1
+  redis_command $mfd Q.PAUSE rq
+  redis_command $mfd Q.RESUME rq
+
+  assert_digest_match $mfd $rfd rq "core commands PSYNC"
+}
+
+test_assert "Master background timer Q.TICK replicates deterministically to replica" {
+  redis_command $mfd Q.ENQUEUE tq "delayed_item" ID d1 DELAY 120 LEASE_TTL 120 MAX_ATTEMPTS 2
+  # Wait for timer to promote d1 -> READY on master
+  for {set i 0} {$i < 25} {incr i} {
+    after 40
+    set info [redis_command $mfd Q.INFO tq]
+    if {[kv_get $info ready] == 1} { break }
+  }
+  assert_digest_match $mfd $rfd tq "timer delayed promotion PSYNC"
+
+  # Dequeue and let lease expire via timer
+  redis_command $mfd Q.DEQUEUE tq
+  for {set i 0} {$i < 25} {incr i} {
+    after 40
+    set info [redis_command $mfd Q.INFO tq]
+    if {[kv_get $info ready] == 1} { break }
+  }
+  assert_digest_match $mfd $rfd tq "timer lease reclaim PSYNC"
+}
+
+test_assert "Blocking Q.DEQUEUE wakeup replicates deterministically to replica" {
+  set wfd [redis_connect 127.0.0.1 $mport]
+  redis_send_raw $wfd Q.DEQUEUE bq BLOCK 3000 WORKER blk_w
+  after 80
+  redis_command $mfd Q.ENQUEUE bq "hello_block" ID b1
+  set res [lindex [redis_read_reply_typed $wfd] 1]
+  if {[llength $res] != 1} { error "expected 1 job from blocked dequeue" }
+  close $wfd
+
+  assert_digest_match $mfd $rfd bq "blocked dequeue PSYNC"
+}
+
+test_assert "Full DB DEBUG DIGEST matches between Master and Replica" {
+  redis_command $mfd WAIT 1 5000
+  set md [redis_command $mfd DEBUG DIGEST]
+  set rd [redis_command $rfd DEBUG DIGEST]
+  if {$md ne $rd} {
+    error "Full DB DEBUG DIGEST mismatch (master=$md vs replica=$rd)"
+  }
+}
+
+close $mfd
+close $rfd
+stop_server $mpid
+stop_server $rpid
+file delete -force $mdir $rdir
+
+puts "\n=== Summary: $::passed passed, $::failed failed ==="
+if {$::failed > 0} { exit 1 }
+exit 0

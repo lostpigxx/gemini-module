@@ -137,7 +137,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
   if [ "$RUN_INTEGRATION" -eq 1 ] || [ "$RUN_SOAK" -eq 1 ]; then
     header "Stage 1: Build modules (-j$NPROC)"
     cmake_configure "$BUILD_DIR" >/dev/null && \
-      cmake --build "$BUILD_DIR" --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit -j"$NPROC" || \
+      cmake --build "$BUILD_DIR" --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit gemini_queue -j"$NPROC" || \
       { red "FAIL: module build"; exit 1; }
   elif [ "$RUN_GTEST" -eq 1 ]; then
     header "Stage 1: Configure & run GTest (Normal + ASan + TSan)"
@@ -147,13 +147,13 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
   if [ "$RUN_GTEST" -eq 1 ]; then
     # Run normal GTest, ASan+UBSan GTest, and TSan GTest in parallel
     GTEST_JOBS=$(( NPROC > 2 ? NPROC / 2 : 1 ))
-    launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit (normal)" \
+    launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit + queue (normal)" \
       bash -c "cmake --build '$BUILD_DIR' --target gemini_tests -j$GTEST_JOBS && bash ci/run_ctest.sh '$BUILD_DIR'"
 
     if [ "$REDIS_MAJOR" -ge 7 ]; then
       export HAS_NINJA HAS_CCACHE
       export -f cmake_configure
-      launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit (ASan+UBSan)" \
+      launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit + queue (ASan+UBSan)" \
         bash -c "cmake_configure '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' >/dev/null && cmake --build '${BUILD_DIR}_asan' --target gemini_tests -j$GTEST_JOBS && bash ci/run_ctest.sh '${BUILD_DIR}_asan'"
       # Keep the compiler override local to the separate TSan build tree.
       tsan_env=(env)
@@ -186,6 +186,8 @@ launch_job "Tcl: gemini-timeseries"      tclsh modules/gemini-timeseries/tests/t
 launch_job "Tcl: gemini-graph"           tclsh modules/gemini-graph/tests/tcl/graph_test.tcl "./$BUILD_DIR/gemini_graph.so"
 launch_job "Tcl: gemini-ratelimit"       tclsh modules/gemini-ratelimit/tests/tcl/ratelimit_test.tcl "./$BUILD_DIR/gemini_ratelimit.so"
 launch_job "Tcl: gemini-ratelimit PSYNC" tclsh modules/gemini-ratelimit/tests/tcl/ratelimit_repl_test.tcl "./$BUILD_DIR/gemini_ratelimit.so"
+launch_job "Tcl: gemini-queue"           tclsh modules/gemini-queue/tests/tcl/queue_test.tcl "./$BUILD_DIR/gemini_queue.so"
+launch_job "Tcl: gemini-queue PSYNC"     tclsh modules/gemini-queue/tests/tcl/queue_repl_test.tcl "./$BUILD_DIR/gemini_queue.so"
 if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "Tcl: gemini-search"        tclsh modules/gemini-search/tests/tcl/search_test.tcl "./$BUILD_DIR/gemini_search.so"
   launch_job "Tcl: search+graph E2E"     tclsh modules/gemini-graph/tests/tcl/graph_agent_e2e_test.tcl "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_graph.so"
@@ -219,6 +221,8 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
     python3 ci/graph_cluster_test.py "./$BUILD_DIR/gemini_graph.so"
   launch_job "Cluster: gemini-ratelimit 3-node Cluster" \
     python3 ci/ratelimit_cluster_test.py "./$BUILD_DIR/gemini_ratelimit.so"
+  launch_job "Cluster: gemini-queue 3-node Cluster" \
+    python3 ci/queue_cluster_test.py "./$BUILD_DIR/gemini_queue.so"
   launch_job "Cluster: 3-node Redis 7 Cluster" \
     python3 ci/cluster_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
   launch_job "Chaos: 6-node 3-module combined chaos" \
@@ -255,6 +259,8 @@ if [ "$REDIS_MAJOR" -ge 7 ]; then
     env SOAK_DURATION_SEC="${GRAPH_SOAK_DURATION_SEC:-30}" python3 ci/graph_soak_test.py "./$BUILD_DIR/gemini_graph.so"
   launch_job "Soak: gemini-ratelimit (${RL_SOAK_DURATION_SEC:-30}s)" \
     env SOAK_DURATION_SEC="${RL_SOAK_DURATION_SEC:-30}" python3 ci/ratelimit_soak_test.py "./$BUILD_DIR/gemini_ratelimit.so"
+  launch_job "Soak: gemini-queue (${QUEUE_SOAK_DURATION_SEC:-30}s)" \
+    env SOAK_DURATION_SEC="${QUEUE_SOAK_DURATION_SEC:-30}" python3 ci/queue_soak_test.py "./$BUILD_DIR/gemini_queue.so"
   launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP3)" \
     env SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" python3 ci/search_soak_test.py "./$BUILD_DIR/gemini_search.so"
   launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP2)" \

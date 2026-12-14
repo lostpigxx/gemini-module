@@ -1,0 +1,258 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "q_types.h"
+#include "rm_alloc.h"
+
+namespace gemini_queue {
+
+struct JobRecord {
+  RmString job_id;
+  RmString payload;
+  RmString result;
+  RmString last_error;
+  RmString worker_id;
+  RmString dedup_key;
+
+  JobState state = JobState::kPending;
+  int32_t priority = 0;
+  uint64_t ready_seq = 0;
+
+  int64_t created_at_ms = 0;
+  int64_t visible_at_ms = 0;
+  int64_t delay_ms = 0;
+  int64_t completed_at_ms = 0;
+  int64_t terminal_expire_at_ms = 0;
+
+  uint32_t attempts = 0;
+  uint32_t max_attempts = kDefaultMaxAttempts;
+  BackoffType backoff_type = BackoffType::kNone;
+  int64_t backoff_base_ms = 0;
+  int64_t backoff_max_ms = kDefaultBackoffMaxMs;
+
+  uint64_t lease_id = 0;
+  int64_t lease_ttl_ms = 0;
+  int64_t lease_expire_at_ms = 0;
+
+  uint32_t pending_deps = 0;
+  OnDepFail on_dep_fail = OnDepFail::kFail;
+  bool keep_completed = true;
+
+  RmVector<RmString> deps;
+  RmVector<uint32_t> dependents;
+};
+
+struct DedupRecord {
+  uint32_t slot_id = 0;
+  uint32_t gen = 0;
+  int64_t expire_at_ms = 0;  // 0 => bound to job's non-terminal lifecycle
+  RmString job_id;
+};
+
+struct StateCounts {
+  uint32_t pending = 0;
+  uint32_t delayed = 0;
+  uint32_t ready = 0;
+  uint32_t active = 0;
+  uint32_t completed = 0;
+  uint32_t dead = 0;
+  uint32_t cancelled = 0;
+
+  uint32_t TotalLive() const { return pending + delayed + ready + active + completed + dead + cancelled; }
+  uint32_t TotalTerminal() const { return completed + cancelled; }
+};
+
+class QueueEngine {
+ public:
+  QueueEngine() = default;
+  ~QueueEngine() = default;
+
+  QueueEngine(const QueueEngine&) = delete;
+  QueueEngine& operator=(const QueueEngine&) = delete;
+  QueueEngine(QueueEngine&&) noexcept = default;
+  QueueEngine& operator=(QueueEngine&&) noexcept = default;
+
+  EnqueueResult Enqueue(const EnqueueOpts& opts, int64_t now_ms, const QueueLimits& limits);
+
+  std::vector<DequeuedJob> Dequeue(uint32_t count, std::string_view worker_id, int64_t lease_ttl_override_ms,
+                                   int64_t now_ms, const QueueLimits& limits, TickResult* tick_out = nullptr);
+
+  AckResult Ack(std::string_view job_id, uint64_t lease_id, bool check_lease, std::string_view result_payload,
+                int64_t now_ms, const QueueLimits& limits);
+
+  NackResult Nack(std::string_view job_id, uint64_t lease_id, bool check_lease, std::string_view error_msg,
+                  int64_t delay_override_ms, bool force_dead, int64_t now_ms, const QueueLimits& limits);
+
+  QErr Renew(std::string_view job_id, uint64_t lease_id, int64_t ttl_override_ms, int64_t now_ms,
+             const QueueLimits& limits, int64_t* new_expire_at_ms);
+
+  CancelResult Cancel(std::string_view job_id, bool force_active, int64_t now_ms, const QueueLimits& limits);
+
+  TickResult Tick(int64_t now_ms, uint32_t batch_limit, const QueueLimits& limits);
+
+  bool Pause();
+  bool Resume();
+  bool IsPaused() const { return paused_; }
+
+  bool GetJob(std::string_view job_id, JobSnapshot* out) const;
+  QueueInfoSnapshot GetInfo() const;
+
+  std::vector<JobSnapshot> DlqList(uint32_t offset, uint32_t count) const;
+  uint32_t DlqReplayByIds(const std::vector<std::string>& ids, int64_t delay_ms, int64_t now_ms,
+                          bool* any_became_ready);
+  uint32_t DlqReplayCount(uint32_t count, int64_t delay_ms, int64_t now_ms, bool* any_became_ready);
+  uint32_t DlqPurge(uint32_t count);  // 0 => purge all
+
+  int64_t NextWakeMs() const;
+  bool NeedsTimerTick() const { return counts_.delayed > 0 || counts_.active > 0; }
+  uint32_t ReadyCount() const { return counts_.ready; }
+  uint32_t TotalJobs() const { return counts_.TotalLive(); }
+  const StateCounts& Counts() const { return counts_; }
+  const QueueStats& Stats() const { return stats_; }
+
+  size_t MemoryUsage() const;
+  QueueEngine* Clone() const;
+
+  // Codec / Persistence accessors
+  uint64_t NextJobSeq() const { return next_job_seq_; }
+  uint64_t NextReadySeq() const { return next_ready_seq_; }
+  uint64_t NextLeaseId() const { return next_lease_id_; }
+
+  template <typename Fn>
+  void ForEachOccupiedJob(Fn&& fn) const {
+    for (const auto& slot : slots_) {
+      if (slot.occupied) {
+        fn(slot.job);
+      }
+    }
+  }
+
+  template <typename Fn>
+  void ForEachDedup(Fn&& fn) const {
+    for (const auto& kv : dedup_map_) {
+      fn(kv.first, kv.second);
+    }
+  }
+
+  // Used by codec decoder to reconstruct engine cleanly
+  void ResetForDecode(bool paused, uint64_t next_job_seq, uint64_t next_ready_seq, uint64_t next_lease_id,
+                      const QueueStats& stats);
+  QErr LoadDecodedJob(JobRecord&& job);
+  void LoadDecodedDedup(RmString&& key, int64_t expire_at_ms, RmString&& job_id);
+  QErr FinalizeDecode();
+
+  // Internal heap diagnostics (for tests)
+  size_t ReadyHeapSize() const { return ready_heap_.size(); }
+  size_t DelayHeapSize() const { return delay_heap_.size(); }
+  size_t LeaseHeapSize() const { return lease_heap_.size(); }
+  size_t TerminalHeapSize() const { return terminal_heap_.size(); }
+
+ private:
+  struct JobSlot {
+    bool occupied = false;
+    uint32_t gen = 1;
+    JobRecord job;
+  };
+
+  struct SlotRef {
+    uint32_t slot_id = 0;
+    uint32_t gen = 0;
+  };
+
+  struct ReadyEntry {
+    int32_t priority = 0;
+    uint64_t ready_seq = 0;
+    uint32_t slot_id = 0;
+    uint32_t gen = 0;
+  };
+
+  struct TimeEntry {
+    int64_t at_ms = 0;
+    uint32_t slot_id = 0;
+    uint32_t gen = 0;
+  };
+
+  struct DedupHeapEntry {
+    int64_t expire_at_ms = 0;
+    RmString key;
+  };
+
+  struct ReadyCmp {
+    bool operator()(const ReadyEntry& a, const ReadyEntry& b) const noexcept {
+      if (a.priority != b.priority) return a.priority < b.priority;
+      return a.ready_seq > b.ready_seq;
+    }
+  };
+
+  struct TimeMinCmp {
+    bool operator()(const TimeEntry& a, const TimeEntry& b) const noexcept {
+      if (a.at_ms != b.at_ms) return a.at_ms > b.at_ms;
+      return a.slot_id > b.slot_id;
+    }
+  };
+
+  struct DedupMinCmp {
+    bool operator()(const DedupHeapEntry& a, const DedupHeapEntry& b) const noexcept {
+      return a.expire_at_ms > b.expire_at_ms;
+    }
+  };
+
+  bool IsValidRef(uint32_t slot_id, uint32_t gen) const {
+    return slot_id < slots_.size() && slots_[slot_id].occupied && slots_[slot_id].gen == gen;
+  }
+
+  uint32_t AllocSlot();
+  void FreeSlot(uint32_t slot_id);
+  void IncCount(JobState s);
+  void DecCount(JobState s);
+
+  void PushReady(uint32_t slot_id);
+  void PushDelay(uint32_t slot_id);
+  void PushLease(uint32_t slot_id);
+  void PushTerminal(uint32_t slot_id);
+  void PushDlq(uint32_t slot_id);
+
+  void MaybeCompactReadyHeap();
+  void MaybeCompactDelayHeap();
+  void MaybeCompactLeaseHeap();
+  void MaybeCompactTerminalHeap();
+  void MaybeCompactDlqOrder();
+
+  void ClearLifecycleDedup(uint32_t slot_id);
+  void EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limits, uint32_t* evicted_out);
+  void ExpireDedupEntries(int64_t now_ms, uint32_t limit, uint32_t* expired_out);
+
+  void HandleParentCompleted(uint32_t parent_slot, int64_t now_ms, uint32_t* unblocked_ready,
+                             uint32_t* unblocked_delayed);
+  void HandleParentFailed(uint32_t initial_parent_slot, int64_t now_ms, uint32_t* cascaded_dead,
+                          uint32_t* unblocked_ready);
+  int64_t ComputeRetryDelayMs(const JobRecord& job) const;
+  JobSnapshot BuildSnapshot(uint32_t slot_id) const;
+
+  RmVector<JobSlot> slots_;
+  RmVector<uint32_t> free_slots_;
+  RmStringMap<uint32_t> id_to_slot_;
+  RmStringMap<DedupRecord> dedup_map_;
+
+  RmVector<ReadyEntry> ready_heap_;
+  RmVector<TimeEntry> delay_heap_;
+  RmVector<TimeEntry> lease_heap_;
+  RmVector<TimeEntry> terminal_heap_;
+  RmVector<DedupHeapEntry> dedup_heap_;
+  RmVector<SlotRef> dlq_order_;
+
+  StateCounts counts_;
+  QueueStats stats_;
+  bool paused_ = false;
+  uint64_t next_job_seq_ = 0;
+  uint64_t next_ready_seq_ = 0;
+  uint64_t next_lease_id_ = 0;
+};
+
+}  // namespace gemini_queue

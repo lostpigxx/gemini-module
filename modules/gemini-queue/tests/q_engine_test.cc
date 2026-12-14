@@ -1,0 +1,411 @@
+#include "q_engine.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <vector>
+
+namespace gemini_queue {
+namespace {
+
+QueueLimits DefaultLimits() {
+  QueueLimits lim;
+  lim.max_jobs = 10000;
+  lim.default_lease_ttl_ms = 5000;
+  lim.completed_ttl_ms = 60000;
+  lim.max_completed = 1000;
+  return lim;
+}
+
+TEST(QueueEngineTest, BasicEnqueueDequeueAckAndResult) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts o1;
+  o1.payload = "hello";
+  auto r1 = q.Enqueue(o1, 1000, lim);
+  ASSERT_EQ(r1.err, QErr::kOk);
+  EXPECT_EQ(r1.job_id, "j1");
+  EXPECT_EQ(r1.state, JobState::kReady);
+  EXPECT_TRUE(r1.became_ready);
+  EXPECT_FALSE(r1.is_duplicate);
+
+  auto jobs = q.Dequeue(1, "worker-1", 0, 1010, lim);
+  ASSERT_EQ(jobs.size(), 1u);
+  EXPECT_EQ(jobs[0].job_id, "j1");
+  EXPECT_EQ(jobs[0].payload, "hello");
+  EXPECT_EQ(jobs[0].attempt, 1u);
+  EXPECT_EQ(jobs[0].lease_expire_at_ms, 6010);
+
+  // Wrong lease rejected
+  auto bad_ack = q.Ack("j1", jobs[0].lease_id + 1, true, "res", 1020, lim);
+  EXPECT_EQ(bad_ack.err, QErr::kLeaseMismatch);
+
+  // Correct lease succeeds
+  auto ok_ack = q.Ack("j1", jobs[0].lease_id, true, "{\"ok\":true}", 1020, lim);
+  EXPECT_EQ(ok_ack.err, QErr::kOk);
+
+  JobSnapshot snap;
+  ASSERT_TRUE(q.GetJob("j1", &snap));
+  EXPECT_EQ(snap.state, JobState::kCompleted);
+  EXPECT_EQ(snap.result, "{\"ok\":true}");
+  EXPECT_EQ(q.Counts().completed, 1u);
+  EXPECT_EQ(q.Counts().active, 0u);
+}
+
+TEST(QueueEngineTest, PriorityAndFifoOrdering) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  auto enq = [&](const char* id, int32_t prio) {
+    EnqueueOpts o;
+    o.job_id = id;
+    o.payload = id;
+    o.priority = prio;
+    ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+  };
+
+  enq("low1", 1);
+  enq("high1", 10);
+  enq("mid1", 5);
+  enq("high2", 10);
+  enq("low2", 1);
+
+  auto jobs = q.Dequeue(5, "w", 0, 1000, lim);
+  ASSERT_EQ(jobs.size(), 5u);
+  EXPECT_EQ(jobs[0].job_id, "high1");
+  EXPECT_EQ(jobs[1].job_id, "high2");
+  EXPECT_EQ(jobs[2].job_id, "mid1");
+  EXPECT_EQ(jobs[3].job_id, "low1");
+  EXPECT_EQ(jobs[4].job_id, "low2");
+}
+
+TEST(QueueEngineTest, DelayedJobsAndTickPromotion) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts o;
+  o.job_id = "d1";
+  o.payload = "later";
+  o.delay_ms = 500;
+  auto r = q.Enqueue(o, 1000, lim);
+  ASSERT_EQ(r.err, QErr::kOk);
+  EXPECT_EQ(r.state, JobState::kDelayed);
+  EXPECT_FALSE(r.became_ready);
+  EXPECT_EQ(q.NextWakeMs(), 1500);
+
+  // Before delay expires
+  EXPECT_TRUE(q.Dequeue(1, "w", 0, 1499, lim).empty());
+
+  // At delay expiry
+  auto tr = q.Tick(1500, 100, lim);
+  EXPECT_EQ(tr.delayed_promoted, 1u);
+  EXPECT_TRUE(tr.AnyBecameReady());
+
+  auto jobs = q.Dequeue(1, "w", 0, 1500, lim);
+  ASSERT_EQ(jobs.size(), 1u);
+  EXPECT_EQ(jobs[0].job_id, "d1");
+}
+
+TEST(QueueEngineTest, LeaseExpiryExpBackoffAndDlq) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts o;
+  o.job_id = "retry1";
+  o.payload = "flaky";
+  o.max_attempts = 3;
+  o.lease_ttl_ms = 1000;
+  o.backoff_type = BackoffType::kExp;
+  o.backoff_base_ms = 200;
+  o.backoff_max_ms = 1000;
+  ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+
+  // Attempt 1: expires at 2000 -> exp backoff = 200ms -> visible at 2200
+  auto j1 = q.Dequeue(1, "w1", 0, 1000, lim);
+  ASSERT_EQ(j1.size(), 1u);
+  EXPECT_EQ(j1[0].attempt, 1u);
+  EXPECT_EQ(j1[0].lease_expire_at_ms, 2000);
+
+  auto t1 = q.Tick(2000, 100, lim);
+  EXPECT_EQ(t1.leases_requeued_delayed, 1u);
+  JobSnapshot snap;
+  ASSERT_TRUE(q.GetJob("retry1", &snap));
+  EXPECT_EQ(snap.state, JobState::kDelayed);
+  EXPECT_EQ(snap.visible_at_ms, 2200);
+
+  // Attempt 2 at 2200: NACK -> exp backoff = 200 * 2 = 400ms -> visible at 2600
+  auto j2 = q.Dequeue(1, "w2", 0, 2200, lim);
+  ASSERT_EQ(j2.size(), 1u);
+  EXPECT_EQ(j2[0].attempt, 2u);
+  auto nr = q.Nack("retry1", j2[0].lease_id, true, "transient err", -1, false, 2250, lim);
+  ASSERT_EQ(nr.err, QErr::kOk);
+  EXPECT_EQ(nr.new_state, JobState::kDelayed);
+  EXPECT_EQ(nr.next_visible_at_ms, 2650);
+
+  // Attempt 3 at 2650: lease expires at 3650 -> max_attempts reached -> DEAD
+  auto j3 = q.Dequeue(1, "w3", 0, 2650, lim);
+  ASSERT_EQ(j3.size(), 1u);
+  EXPECT_EQ(j3[0].attempt, 3u);
+  auto t3 = q.Tick(3650, 100, lim);
+  EXPECT_EQ(t3.leases_dead_lettered, 1u);
+
+  ASSERT_TRUE(q.GetJob("retry1", &snap));
+  EXPECT_EQ(snap.state, JobState::kDead);
+  EXPECT_EQ(q.Counts().dead, 1u);
+
+  // DLQ list & replay
+  auto dlq = q.DlqList(0, 10);
+  ASSERT_EQ(dlq.size(), 1u);
+  EXPECT_EQ(dlq[0].job_id, "retry1");
+
+  bool ready = false;
+  EXPECT_EQ(q.DlqReplayCount(1, 0, 4000, &ready), 1u);
+  EXPECT_TRUE(ready);
+  auto j4 = q.Dequeue(1, "w4", 0, 4000, lim);
+  ASSERT_EQ(j4.size(), 1u);
+  EXPECT_EQ(j4[0].attempt, 1u);
+}
+
+TEST(QueueEngineTest, RenewExtendsLease) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts o;
+  o.job_id = "long";
+  o.lease_ttl_ms = 1000;
+  ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+
+  auto jobs = q.Dequeue(1, "w", 0, 1000, lim);
+  ASSERT_EQ(jobs.size(), 1u);
+
+  int64_t new_exp = 0;
+  ASSERT_EQ(q.Renew("long", jobs[0].lease_id, 3000, 1800, lim, &new_exp), QErr::kOk);
+  EXPECT_EQ(new_exp, 4800);
+
+  // Old expiry (2000) should NOT reclaim lease
+  auto t1 = q.Tick(2500, 100, lim);
+  EXPECT_EQ(t1.TotalTransitions(), 0u);
+  EXPECT_EQ(q.Counts().active, 1u);
+
+  // New expiry (4800) reclaims lease
+  auto t2 = q.Tick(4800, 100, lim);
+  EXPECT_EQ(t2.leases_requeued_ready, 1u);
+}
+
+TEST(QueueEngineTest, DeduplicationLifecycleAndTtl) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  // Lifecycle dedup (ttl = 0)
+  EnqueueOpts o;
+  o.job_id = "j_a";
+  o.dedup_key = "order-123";
+  auto r1 = q.Enqueue(o, 1000, lim);
+  ASSERT_EQ(r1.err, QErr::kOk);
+  EXPECT_FALSE(r1.is_duplicate);
+
+  o.job_id = "j_b";
+  auto r2 = q.Enqueue(o, 1010, lim);
+  ASSERT_EQ(r2.err, QErr::kOk);
+  EXPECT_TRUE(r2.is_duplicate);
+  EXPECT_EQ(r2.job_id, "j_a");
+
+  // After ACK, lifecycle dedup is released
+  auto dj = q.Dequeue(1, "w", 0, 1020, lim);
+  ASSERT_EQ(dj.size(), 1u);
+  ASSERT_EQ(q.Ack("j_a", dj[0].lease_id, true, "", 1030, lim).err, QErr::kOk);
+
+  o.job_id = "j_c";
+  auto r3 = q.Enqueue(o, 1040, lim);
+  ASSERT_EQ(r3.err, QErr::kOk);
+  EXPECT_FALSE(r3.is_duplicate);
+  EXPECT_EQ(r3.job_id, "j_c");
+
+  // Timed dedup (ttl = 500ms)
+  EnqueueOpts t;
+  t.job_id = "t1";
+  t.dedup_key = "evt-1";
+  t.dedup_ttl_ms = 500;
+  ASSERT_EQ(q.Enqueue(t, 2000, lim).err, QErr::kOk);
+  auto dt = q.Dequeue(2, "w", 0, 2010, lim);
+  for (const auto& j : dt) {
+    ASSERT_EQ(q.Ack(j.job_id, j.lease_id, true, "", 2020, lim).err, QErr::kOk);
+  }
+
+  // Still deduped before 2500 even though completed
+  t.job_id = "t2";
+  auto r4 = q.Enqueue(t, 2400, lim);
+  EXPECT_TRUE(r4.is_duplicate);
+  EXPECT_EQ(r4.job_id, "t1");
+
+  // Allowed at 2500
+  auto r5 = q.Enqueue(t, 2500, lim);
+  EXPECT_FALSE(r5.is_duplicate);
+  EXPECT_EQ(r5.job_id, "t2");
+}
+
+TEST(QueueEngineTest, DagDiamondDependenciesAndCascade) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  // Missing dependency rejected
+  EnqueueOpts bad;
+  bad.job_id = "orphan";
+  bad.depends_on = {"nonexistent"};
+  EXPECT_EQ(q.Enqueue(bad, 1000, lim).err, QErr::kDepNotFound);
+
+  // Build Diamond: A -> B, A -> C, (B, C) -> D (with 100ms delay)
+  EnqueueOpts a;
+  a.job_id = "A";
+  ASSERT_EQ(q.Enqueue(a, 1000, lim).err, QErr::kOk);
+
+  EnqueueOpts b;
+  b.job_id = "B";
+  b.depends_on = {"A"};
+  auto rb = q.Enqueue(b, 1000, lim);
+  ASSERT_EQ(rb.err, QErr::kOk);
+  EXPECT_EQ(rb.state, JobState::kPending);
+
+  EnqueueOpts c;
+  c.job_id = "C";
+  c.depends_on = {"A"};
+  ASSERT_EQ(q.Enqueue(c, 1000, lim).state, JobState::kPending);
+
+  EnqueueOpts d;
+  d.job_id = "D";
+  d.depends_on = {"B", "C"};
+  d.delay_ms = 100;
+  ASSERT_EQ(q.Enqueue(d, 1000, lim).state, JobState::kPending);
+
+  // Only A is ready
+  auto da = q.Dequeue(10, "w", 0, 1000, lim);
+  ASSERT_EQ(da.size(), 1u);
+  EXPECT_EQ(da[0].job_id, "A");
+
+  auto ack_a = q.Ack("A", da[0].lease_id, true, "resA", 1010, lim);
+  ASSERT_EQ(ack_a.err, QErr::kOk);
+  EXPECT_EQ(ack_a.unblocked_ready, 2u);
+
+  // Now B and C are ready
+  auto dbc = q.Dequeue(10, "w", 0, 1010, lim);
+  ASSERT_EQ(dbc.size(), 2u);
+
+  auto ack_b = q.Ack(dbc[0].job_id, dbc[0].lease_id, true, "resB", 1020, lim);
+  EXPECT_EQ(ack_b.unblocked_ready, 0u);
+  EXPECT_EQ(ack_b.unblocked_delayed, 0u);
+
+  auto ack_c = q.Ack(dbc[1].job_id, dbc[1].lease_id, true, "resC", 1030, lim);
+  EXPECT_EQ(ack_c.unblocked_delayed, 1u);
+
+  // D is DELAYED until 1130
+  JobSnapshot snap_d;
+  ASSERT_TRUE(q.GetJob("D", &snap_d));
+  EXPECT_EQ(snap_d.state, JobState::kDelayed);
+  EXPECT_EQ(snap_d.visible_at_ms, 1130);
+
+  auto dd = q.Dequeue(1, "w", 0, 1130, lim);
+  ASSERT_EQ(dd.size(), 1u);
+  EXPECT_EQ(dd[0].job_id, "D");
+}
+
+TEST(QueueEngineTest, DagFailureCascadeAndIgnorePolicy) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts p;
+  p.job_id = "P";
+  p.max_attempts = 1;
+  ASSERT_EQ(q.Enqueue(p, 1000, lim).err, QErr::kOk);
+
+  EnqueueOpts c_fail;
+  c_fail.job_id = "C_FAIL";
+  c_fail.depends_on = {"P"};
+  c_fail.on_dep_fail = OnDepFail::kFail;
+  ASSERT_EQ(q.Enqueue(c_fail, 1000, lim).err, QErr::kOk);
+
+  EnqueueOpts gc_fail;
+  gc_fail.job_id = "GC_FAIL";
+  gc_fail.depends_on = {"C_FAIL"};
+  ASSERT_EQ(q.Enqueue(gc_fail, 1000, lim).err, QErr::kOk);
+
+  EnqueueOpts c_ignore;
+  c_ignore.job_id = "C_IGNORE";
+  c_ignore.depends_on = {"P"};
+  c_ignore.on_dep_fail = OnDepFail::kIgnore;
+  ASSERT_EQ(q.Enqueue(c_ignore, 1000, lim).err, QErr::kOk);
+
+  auto dp = q.Dequeue(1, "w", 0, 1000, lim);
+  ASSERT_EQ(dp.size(), 1u);
+  auto nr = q.Nack("P", dp[0].lease_id, true, "boom", -1, true, 1010, lim);
+  ASSERT_EQ(nr.err, QErr::kOk);
+  EXPECT_EQ(nr.new_state, JobState::kDead);
+  EXPECT_EQ(nr.cascaded_dead, 2u);    // C_FAIL + GC_FAIL
+  EXPECT_EQ(nr.unblocked_ready, 1u);  // C_IGNORE
+
+  JobSnapshot s1, s2, s3;
+  ASSERT_TRUE(q.GetJob("C_FAIL", &s1));
+  ASSERT_TRUE(q.GetJob("GC_FAIL", &s2));
+  ASSERT_TRUE(q.GetJob("C_IGNORE", &s3));
+  EXPECT_EQ(s1.state, JobState::kDead);
+  EXPECT_EQ(s2.state, JobState::kDead);
+  EXPECT_EQ(s3.state, JobState::kReady);
+}
+
+TEST(QueueEngineTest, PauseResumeCancelAndCompletedEviction) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+  lim.max_completed = 2;
+  lim.completed_ttl_ms = 5000;
+
+  EnqueueOpts o;
+  o.job_id = "j1";
+  ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+
+  EXPECT_TRUE(q.Pause());
+  EXPECT_TRUE(q.Dequeue(1, "w", 0, 1000, lim).empty());
+  EXPECT_TRUE(q.Resume());
+
+  auto d = q.Dequeue(1, "w", 0, 1000, lim);
+  ASSERT_EQ(d.size(), 1u);
+
+  // Cancel active requires FORCE
+  EXPECT_EQ(q.Cancel("j1", false, 1010, lim).err, QErr::kInvalidState);
+  EXPECT_EQ(q.Cancel("j1", true, 1010, lim).err, QErr::kOk);
+  EXPECT_EQ(q.Counts().cancelled, 1u);
+
+  // Complete 3 jobs -> max_completed=2 evicts oldest terminals
+  for (int i = 2; i <= 4; ++i) {
+    EnqueueOpts oi;
+    oi.job_id = "j" + std::to_string(i);
+    ASSERT_EQ(q.Enqueue(oi, 1000 + i * 10, lim).err, QErr::kOk);
+    auto dj = q.Dequeue(1, "w", 0, 1000 + i * 10, lim);
+    ASSERT_EQ(dj.size(), 1u);
+    ASSERT_EQ(q.Ack(dj[0].job_id, dj[0].lease_id, true, "", 1005 + i * 10, lim).err, QErr::kOk);
+  }
+  EXPECT_LE(q.Counts().TotalTerminal(), 2u);
+}
+
+TEST(QueueEngineTest, HeapCompactionUnderHighChurn) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+  lim.max_completed = 0;
+  lim.completed_ttl_ms = 0;
+
+  for (int i = 0; i < 2000; ++i) {
+    EnqueueOpts o;
+    o.payload = "p";
+    o.keep_completed = false;
+    ASSERT_EQ(q.Enqueue(o, 1000 + i, lim).err, QErr::kOk);
+    auto d = q.Dequeue(1, "w", 0, 1000 + i, lim);
+    ASSERT_EQ(d.size(), 1u);
+    ASSERT_EQ(q.Ack(d[0].job_id, d[0].lease_id, true, "", 1000 + i, lim).err, QErr::kOk);
+  }
+  EXPECT_EQ(q.TotalJobs(), 0u);
+  EXPECT_EQ(q.ReadyHeapSize(), 0u);
+  EXPECT_EQ(q.LeaseHeapSize(), 0u);
+  EXPECT_EQ(q.DelayHeapSize(), 0u);
+}
+
+}  // namespace
+}  // namespace gemini_queue

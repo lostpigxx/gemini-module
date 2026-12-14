@@ -11,7 +11,7 @@
 ## 1. `gemini-ratelimit` — AI Gateway 级限流与配额引擎（优先）
 
 - **产物与命名**：`gemini_ratelimit.so` / 模块名 `GeminiRateLimit` / RDB 类型 `GmRLimit-` / 命令前缀 `RL.*`
-- **状态**：已立项（分支 `feat/gemini-ratelimit`）
+- **状态**：已完成（`modules/gemini-ratelimit`）
 
 ### 背景与痛点
 - 传统 `redis-cell` 仅覆盖单维度请求次数（GCRA），多年未维护且不支持 Valkey 9。
@@ -61,8 +61,8 @@
 
 ## 3. `gemini-queue` — 原生延迟 / 优先级 / DAG 任务队列
 
-- **产物与命名**：`gemini_queue.so` / 模块名 `GeminiQueue` / 命令前缀 `Q.*`
-- **状态**：规划中
+- **产物与命名**：`gemini_queue.so` / 模块名 `GeminiQueue` / RDB 类型 `GmQueue--` / 命令前缀 `Q.*`
+- **状态**：已完成（`modules/gemini-queue`）
 
 ### 背景与痛点
 - Redis 原生 `Streams` 不支持延迟投递、优先级调度、DAG 任务依赖、指数退避重试与死信队列。
@@ -85,6 +85,6 @@
 
 | 优先级 | 模块 | 定位与协同 |
 | :--- | :--- | :--- |
-| **P0（进行中）** | `gemini-ratelimit` | 与 `gemini-search`（RAG 检索）+ `gemini-graph`（Agent 记忆图谱）组成 AI 基础设施三件套 |
-| **P1** | `gemini-queue` | 替代 BullMQ/Lua 重型脚本栈，覆盖通用异步队列与 Agent DAG 编排 |
-| **P2** | `gemini-crdt` | 攻克开源多活无冲突复制空白，配套轻量 Delta Syncer 形成完整方案 |
+| **P0（已完成）** | `gemini-ratelimit` | 与 `gemini-search`（RAG 检索）+ `gemini-graph`（Agent 记忆图谱）组成 AI 基础设施三件套 |
+| **P1（已完成）** | `gemini-queue` | 替代 BullMQ/Lua 重型脚本栈，覆盖通用异步队列与 Agent DAG 编排 |
+| **P2（待开发）** | `gemini-crdt` | 攻克开源多活无冲突复制空白，配套轻量 Delta Syncer 形成完整方案 |
