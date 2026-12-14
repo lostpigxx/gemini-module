@@ -382,6 +382,45 @@ test_assert "Small-limit Tick RR phase and cleanup under backlog stay identical 
   assert_digest_match $mfd $rfd q_r5_repl "reused ID C after LIMIT 1 cleanup PSYNC"
 }
 
+test_assert "Continuous short-TTL dedup writes with odd cleanup budget stay identical across PSYNC" {
+  set t_r6 [expr {[clock milliseconds] + 600000}]
+  redis_command $mfd CONFIG SET GeminiQueue.completed-ttl-ms 100
+  redis_command $mfd Q.ENQUEUE q_r6_repl "c0" ID C0 KEEP_COMPLETED 1 NOW $t_r6
+  redis_command $mfd Q.CANCEL q_r6_repl C0 NOW $t_r6
+  redis_command $mfd Q.ENQUEUE q_r6_repl "c1" ID C1 KEEP_COMPLETED 1 NOW $t_r6
+  redis_command $mfd Q.CANCEL q_r6_repl C1 NOW $t_r6
+  redis_command $mfd Q.ENQUEUE q_r6_repl "l" ID L DEDUP_KEY life_L NOW $t_r6
+
+  # Round 0 before full PSYNC advances phase to 2
+  redis_command $mfd Q.ENQUEUE q_r6_repl "x0" ID X_0 DEDUP_KEY fresh DEDUP_TTL 50 KEEP_COMPLETED 0 NOW $t_r6
+  redis_command $mfd Q.CANCEL q_r6_repl X_0 NOW $t_r6
+  redis_command $mfd Q.ENQUEUE q_r6_repl "d" ID D_0_0 DELAY 50 NOW $t_r6
+  redis_command $mfd Q.ENQUEUE q_r6_repl "d" ID D_0_1 DELAY 50 NOW $t_r6
+  redis_command $mfd Q.TICK q_r6_repl NOW [expr {$t_r6 + 100}] LIMIT 3
+
+  # Force a fresh full PSYNC
+  redis_command $rfd REPLICAOF NO ONE
+  redis_command $rfd REPLICAOF 127.0.0.1 $mport
+  wait_for_sync $mfd $rfd
+  assert_digest_match $mfd $rfd q_r6_repl "round-6 initial full PSYNC"
+
+  for {set i 1} {$i <= 4} {incr i} {
+    set ti [expr {$t_r6 + 100 * $i}]
+    redis_command $mfd Q.ENQUEUE q_r6_repl "x$i" ID "X_$i" DEDUP_KEY fresh DEDUP_TTL 50 KEEP_COMPLETED 0 NOW $ti
+    redis_command $mfd Q.CANCEL q_r6_repl "X_$i" NOW $ti
+    redis_command $mfd Q.ENQUEUE q_r6_repl "d" ID "D_${i}_0" DELAY 50 NOW $ti
+    redis_command $mfd Q.ENQUEUE q_r6_repl "d" ID "D_${i}_1" DELAY 50 NOW $ti
+    redis_command $mfd Q.TICK q_r6_repl NOW [expr {$ti + 100}] LIMIT 3
+    assert_digest_match $mfd $rfd q_r6_repl "round-6 step $i PSYNC"
+  }
+  if {[kv_get [redis_command $rfd Q.INFO q_r6_repl] cancelled] != 0} {
+    error "replica still has cancelled terminals under continuous dedup writes"
+  }
+  redis_command $mfd Q.ENQUEUE q_r6_repl "reused0" ID C0 NOW [expr {$t_r6 + 600}]
+  redis_command $mfd Q.ENQUEUE q_r6_repl "reused1" ID C1 NOW [expr {$t_r6 + 600}]
+  assert_digest_match $mfd $rfd q_r6_repl "round-6 reused C0/C1 PSYNC"
+}
+
 close $mfd
 close $rfd
 stop_server $mpid

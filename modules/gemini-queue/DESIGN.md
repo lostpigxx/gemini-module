@@ -24,6 +24,7 @@
    - 原生维护 `ready_heap_`（优先级大顶堆 + `ready_seq` FIFO）、`delay_heap_`、`lease_heap_`、`terminal_heap_` 与 `dedup_heap_`；堆尺寸超过 `max(64, live * 4)` 时自动重建压缩，空载内存仅 **812 bytes/key**。
 2. **天然无环 DAG 与迭代式失败级联**：
    - 依赖仅允许指向入队时已存在的任务，按拓扑顺序创建天然无环；父任务 `ACK` 时 O(1) 递减子任务 `pending_deps` 并就绪；父任务进入 `DEAD`/`CANCELLED` 时通过显式栈迭代级联（支持 `ON_DEP_FAIL FAIL | IGNORE`），杜绝深链递归栈溢出。
+   - 预算与单组原子性说明：在 `Q.TICK` / 后台定时器触发的末次租约过期级联中，单个父任务及其依赖子树的级联按**单组原子**执行（保证图状态一致性、不产生半级联中间态）；若单个大扇出依赖组的迁移数超过当前剩余 `LIMIT`，该组仍会完整提交，随后立即终止本轮循环并将全部实际迁移数计入后台定时器整轮预算，评估大规模扇出 DAG 时应结合扇出度规划主线程单步开销。
 3. **零轮询阻塞消费与主节点确定性定时推进**：
    - `Q.DEQUEUE ... BLOCK <ms>` 基于 `RedisModule_BlockClientOnKeys`，`Q.ENQUEUE` / `Q.ACK` / `Q.NACK` / `Q.RESUME` / `Q.DLQ.REPLAY` / `Q.TICK` 在任务进入 `READY` 时调用 `RedisModule_SignalKeyAsReady` 精准唤醒；竞争失败的阻塞回调返回 `REDISMODULE_ERR` 继续等待，无忙等、无丢单。
    - 仅主节点运行周期定时器，通过 `RedisModule_Call(ctx, "Q.TICK", "sclcl!", ...)` 走标准命令链路以确定性 `NOW` 复制到从库与 AOF，保证主从 `PSYNC` 全库 `DEBUG DIGEST` 字节级一致。

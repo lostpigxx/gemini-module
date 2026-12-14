@@ -1143,5 +1143,62 @@ TEST(QueueEngineTest, SmallLimitTickCleansExpiredRecordsUnderContinuousDelayBack
   }
 }
 
+TEST(QueueEngineTest, OddCleanupBudgetWithContinuousDedupWritesDoesNotStarveTerminal) {
+  for (bool with_transitions : {false, true}) {
+    QueueEngine q;
+    QueueLimits lim = DefaultLimits();
+    lim.completed_ttl_ms = 100;
+    constexpr int64_t kT = 30000;
+    const uint32_t tick_limit = with_transitions ? 3u : 1u;
+
+    // Create cancelled terminal C (keep=1) and READY job L with lifecycle dedup (pins old parity odd)
+    EnqueueOpts c;
+    c.job_id = "C";
+    c.keep_completed = true;
+    ASSERT_EQ(q.Enqueue(c, kT, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Cancel("C", false, kT, lim).err, QErr::kOk);
+
+    EnqueueOpts l;
+    l.job_id = "L";
+    l.dedup_key = "life_L";
+    l.dedup_ttl_ms = 0;
+    ASSERT_EQ(q.Enqueue(l, kT, lim).err, QErr::kOk);
+
+    // Continuously inject a short-lived TTL dedup record every round (and 2 delayed jobs in with_transitions mode)
+    bool c_reused = false;
+    for (int i = 0; i < 6; ++i) {
+      int64_t t = kT + 100 * i;
+      EnqueueOpts x;
+      x.job_id = "X_" + std::to_string(i);
+      x.dedup_key = "fresh";
+      x.dedup_ttl_ms = 50;
+      x.keep_completed = false;
+      ASSERT_EQ(q.Enqueue(x, t, lim).err, QErr::kOk);
+      ASSERT_EQ(q.Cancel(x.job_id, false, t, lim).err, QErr::kOk);
+
+      if (with_transitions) {
+        for (int d = 0; d < 2; ++d) {
+          EnqueueOpts dj;
+          dj.job_id = "D_" + std::to_string(i) + "_" + std::to_string(d);
+          dj.delay_ms = 50;
+          ASSERT_EQ(q.Enqueue(dj, t, lim).err, QErr::kOk);
+        }
+      }
+
+      auto tr = q.Tick(t + 100, tick_limit, lim);
+      EXPECT_LE(tr.TotalWork(), tick_limit);
+
+      if (!c_reused && q.Counts().cancelled == 0) {
+        EnqueueOpts reuse;
+        reuse.job_id = "C";
+        reuse.payload = "reused";
+        EXPECT_EQ(q.Enqueue(reuse, t + 100, lim).err, QErr::kOk);
+        c_reused = true;
+      }
+    }
+    EXPECT_TRUE(c_reused);
+  }
+}
+
 }  // namespace
 }  // namespace gemini_queue

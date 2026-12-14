@@ -1186,7 +1186,11 @@ TickResult QueueEngine::Tick(int64_t now_ms, uint32_t batch_limit, const QueueLi
       } else if (pref == CleanupPref::kTermFirst) {
         dedup_first = false;
       } else {
-        dedup_first = (((counts_.TotalTerminal() + dedup_map_.size()) & 1u) != 0u);
+        // Use persisted tick_rr_phase_ (1 <-> 2) on odd budgets so continuous writes cannot pin parity.
+        dedup_first = (tick_rr_phase_ == 2);
+        if ((budget & 1u) != 0u) {
+          tick_rr_phase_ = dedup_first ? 1 : 2;
+        }
       }
       uint32_t first_share = (budget + 1) / 2;
       if (dedup_first) {

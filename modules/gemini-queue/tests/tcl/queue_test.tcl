@@ -909,6 +909,56 @@ test_assert "Round-5 regressions: DAG cascade budget cap and LIMIT 1/2 cleanup u
   redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 3600000
 }
 
+# 15. PR #94 Round-6 regression: odd cleanup budget under continuous short-TTL dedup writes (no transitions & with transitions)
+test_assert "Round-6 regression: odd cleanup budget cleans expired terminal under continuous dedup writes" {
+  redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 100
+  set t_r6 [expr {[clock milliseconds] + 600000}]
+
+  foreach mode {no_trans with_trans} {
+    set qk "q_r6_$mode"
+    set lim [expr {$mode eq "with_trans" ? 3 : 1}]
+    # Two cancelled terminals + READY job L with lifecycle dedup (pins old parity odd)
+    redis_command $fd Q.ENQUEUE $qk "c0" ID C0 KEEP_COMPLETED 1 NOW $t_r6
+    redis_command $fd Q.CANCEL $qk C0 NOW $t_r6
+    redis_command $fd Q.ENQUEUE $qk "c1" ID C1 KEEP_COMPLETED 1 NOW $t_r6
+    redis_command $fd Q.CANCEL $qk C1 NOW $t_r6
+    redis_command $fd Q.ENQUEUE $qk "l" ID L DEDUP_KEY life_L NOW $t_r6
+
+    # Round 0 advances persisted phase, then COPY and verify lockstep across rounds 1..4
+    redis_command $fd Q.ENQUEUE $qk "x0" ID X_0 DEDUP_KEY fresh DEDUP_TTL 50 KEEP_COMPLETED 0 NOW $t_r6
+    redis_command $fd Q.CANCEL $qk X_0 NOW $t_r6
+    if {$mode eq "with_trans"} {
+      redis_command $fd Q.ENQUEUE $qk "d" ID D_0_0 DELAY 50 NOW $t_r6
+      redis_command $fd Q.ENQUEUE $qk "d" ID D_0_1 DELAY 50 NOW $t_r6
+    }
+    redis_command $fd Q.TICK $qk NOW [expr {$t_r6 + 100}] LIMIT $lim
+    assert_eq [redis_command $fd COPY $qk "${qk}_copy"] 1 "COPY after round 0 ($mode)"
+
+    for {set i 1} {$i <= 4} {incr i} {
+      set ti [expr {$t_r6 + 100 * $i}]
+      foreach target [list $qk "${qk}_copy"] {
+        redis_command $fd Q.ENQUEUE $target "x$i" ID "X_$i" DEDUP_KEY fresh DEDUP_TTL 50 KEEP_COMPLETED 0 NOW $ti
+        redis_command $fd Q.CANCEL $target "X_$i" NOW $ti
+        if {$mode eq "with_trans"} {
+          redis_command $fd Q.ENQUEUE $target "d" ID "D_${i}_0" DELAY 50 NOW $ti
+          redis_command $fd Q.ENQUEUE $target "d" ID "D_${i}_1" DELAY 50 NOW $ti
+        }
+      }
+      set ro [redis_command $fd Q.TICK $qk NOW [expr {$ti + 100}] LIMIT $lim]
+      set rc [redis_command $fd Q.TICK "${qk}_copy" NOW [expr {$ti + 100}] LIMIT $lim]
+      assert_eq $ro $rc "round $i return matches COPY ($mode)"
+      assert_eq [redis_command $fd DEBUG DIGEST-VALUE $qk] [redis_command $fd DEBUG DIGEST-VALUE "${qk}_copy"] "round $i digest matches COPY ($mode)"
+    }
+
+    assert_eq [kv_get [redis_command $fd Q.INFO $qk] cancelled] 0 "both C0 and C1 evicted under continuous writes ($mode)"
+    set r_re0 [redis_command $fd Q.ENQUEUE $qk "re0" ID C0 NOW [expr {$t_r6 + 600}]]
+    set r_re1 [redis_command $fd Q.ENQUEUE $qk "re1" ID C1 NOW [expr {$t_r6 + 600}]]
+    assert_eq [kv_get $r_re0 id] "C0" "C0 reusable under continuous writes ($mode)"
+    assert_eq [kv_get $r_re1 id] "C1" "C1 reusable under continuous writes ($mode)"
+  }
+  redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 3600000
+}
+
 close $fd
 stop_server $pid
 file delete -force $tmpdir

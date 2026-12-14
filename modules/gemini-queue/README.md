@@ -47,7 +47,7 @@ Q.INFO jobs
 | **`Q.DLQ.LIST`** | `Q.DLQ.LIST key [OFFSET n] [COUNT n]` | Paginated inspection of `DEAD` jobs. |
 | **`Q.DLQ.REPLAY`** | `Q.DLQ.REPLAY key [ID id1 [id2 ...] \| ID id1 ID id2 ... \| COUNT n] [DELAY ms] [NOW ms]` | Reset attempts and re-enqueue dead-lettered jobs into `READY` or `DELAYED`. Repeated `ID <id>` unambiguously handles keyword-named IDs. |
 | **`Q.DLQ.PURGE`** | `Q.DLQ.PURGE key [COUNT n]` | Delete all (or up to `n`) dead-lettered jobs. |
-| **`Q.TICK`** | `Q.TICK key [NOW ms] [LIMIT n]` | Advance due delayed jobs, reclaim expired leases, and evict expired terminal/dedup entries. |
+| **`Q.TICK`** | `Q.TICK key [NOW ms] [LIMIT n]` | Advance due delayed jobs, reclaim expired leases, and evict expired terminal/dedup entries within shared budget `n`. Note: a single failing parent's DAG cascade (`FAIL` or `IGNORE`) executes atomically as one group (so a single high-fanout group may exceed the remaining `LIMIT`, after which no further groups run in that tick and the full work is charged to the background timer budget). |
 | **`Q.LOADCHUNK`** | `Q.LOADCHUNK key chunk_idx total_chunks data` | Internal 64 KB chunked AOF rewrite replay command. |
 
 ## Configuration (`CONFIG GET/SET/REWRITE`)

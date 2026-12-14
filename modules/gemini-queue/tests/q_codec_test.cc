@@ -579,5 +579,89 @@ TEST(QueueCodecTest, SmallLimitTickPhaseSurvivesCloneAndCodecReloadStepByStep) {
   RMFree(q_clone);
 }
 
+TEST(QueueCodecTest, ContinuousWriteOddCleanupPhaseMatchesAcrossCloneAndCodecReload) {
+  QueueEngine q1;
+  QueueLimits lim = TestLimits();
+  lim.completed_ttl_ms = 100;
+  constexpr int64_t kT = 60000;
+
+  // Two cancelled terminals + lifecycle dedup L so phase flips on round 0 and C1 survives until round 2
+  for (const char* cid : {"C0", "C1"}) {
+    EnqueueOpts c;
+    c.job_id = cid;
+    c.keep_completed = true;
+    ASSERT_EQ(q1.Enqueue(c, kT, lim).err, QErr::kOk);
+    ASSERT_EQ(q1.Cancel(cid, false, kT, lim).err, QErr::kOk);
+  }
+  EnqueueOpts l;
+  l.job_id = "L";
+  l.dedup_key = "life_L";
+  l.dedup_ttl_ms = 0;
+  ASSERT_EQ(q1.Enqueue(l, kT, lim).err, QErr::kOk);
+
+  auto inject_round = [&](QueueEngine& q, int i) {
+    int64_t t = kT + 100 * i;
+    EnqueueOpts x;
+    x.job_id = "X_" + std::to_string(i);
+    x.dedup_key = "fresh";
+    x.dedup_ttl_ms = 50;
+    x.keep_completed = false;
+    ASSERT_EQ(q.Enqueue(x, t, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Cancel(x.job_id, false, t, lim).err, QErr::kOk);
+    for (int d = 0; d < 2; ++d) {
+      EnqueueOpts dj;
+      dj.job_id = "D_" + std::to_string(i) + "_" + std::to_string(d);
+      dj.delay_ms = 50;
+      ASSERT_EQ(q.Enqueue(dj, t, lim).err, QErr::kOk);
+    }
+  };
+
+  // Round 0 advances tick_rr_phase_ to 2 (dedup next)
+  inject_round(q1, 0);
+  auto r0 = q1.Tick(kT + 100, 3, lim);
+  EXPECT_EQ(r0.terminals_evicted, 1u);
+  EXPECT_EQ(q1.TickRrPhase(), 2u);
+
+  QueueEngine* q_clone = q1.Clone();
+  ASSERT_NE(q_clone, nullptr);
+  std::string enc;
+  EncodeQueue(q1, &enc);
+  QueueEngine q_dec;
+  ASSERT_EQ(DecodeQueue(enc, &q_dec), QErr::kOk);
+
+  // Rounds 1..3 under continuous writes MUST stay 100% identical across orig, clone, and decoded
+  for (int i = 1; i <= 3; ++i) {
+    int64_t t = kT + 100 * i;
+    inject_round(q1, i);
+    inject_round(*q_clone, i);
+    inject_round(q_dec, i);
+
+    auto a = q1.Tick(t + 100, 3, lim);
+    auto b = q_clone->Tick(t + 100, 3, lim);
+    auto c = q_dec.Tick(t + 100, 3, lim);
+    EXPECT_EQ(a.terminals_evicted, b.terminals_evicted);
+    EXPECT_EQ(a.terminals_evicted, c.terminals_evicted);
+    EXPECT_EQ(a.dedups_expired, b.dedups_expired);
+    EXPECT_EQ(a.dedups_expired, c.dedups_expired);
+    EXPECT_EQ(a.delayed_promoted, b.delayed_promoted);
+    EXPECT_EQ(a.delayed_promoted, c.delayed_promoted);
+
+    uint8_t d1[16], d2[16], d3[16];
+    ComputeCanonicalDigest(q1, d1);
+    ComputeCanonicalDigest(*q_clone, d2);
+    ComputeCanonicalDigest(q_dec, d3);
+    EXPECT_EQ(std::memcmp(d1, d2, 16), 0);
+    EXPECT_EQ(std::memcmp(d1, d3, 16), 0);
+  }
+
+  // Both C0 and C1 were cleaned up despite continuous fresh dedup writes every round
+  EXPECT_EQ(q1.Counts().cancelled, 0u);
+  EXPECT_EQ(q_clone->Counts().cancelled, 0u);
+  EXPECT_EQ(q_dec.Counts().cancelled, 0u);
+
+  q_clone->~QueueEngine();
+  RMFree(q_clone);
+}
+
 }  // namespace
 }  // namespace gemini_queue
