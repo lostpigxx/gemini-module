@@ -973,7 +973,8 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   GetGraphMetrics().edge_supersedes.fetch_add(1, std::memory_order_relaxed);
   std::vector<std::pair<std::string_view, int64_t>> extra;
   if (!has_at_arg) extra.emplace_back("AT", at_ts);
-  if (!has_created_at) extra.emplace_back("CREATED_AT", opts.temporal.created_ms);
+  // A missing CREATED_AT marks legacy replay on downstream replicas and AOF restarts.
+  if (!has_created_at && !legacy) extra.emplace_back("CREATED_AT", opts.temporal.created_ms);
   ReplicateWithConcreteTs(ctx, "G.EDGE.SUPERSEDE", argv, argc, ts_replacements, extra);
   return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(new_eid));
 }
