@@ -145,13 +145,13 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     # Run normal GTest, ASan+UBSan GTest, and TSan GTest in parallel
     GTEST_JOBS=$(( NPROC > 2 ? NPROC / 2 : 1 ))
     launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit (normal)" \
-      bash -c "cmake --build '$BUILD_DIR' --target gemini_tests -j$GTEST_JOBS && cd '$BUILD_DIR' && ctest --output-on-failure"
+      bash -c "cmake --build '$BUILD_DIR' --target gemini_tests -j$GTEST_JOBS && cd '$BUILD_DIR' && ctest -j2 --output-on-failure"
 
     if [ "$REDIS_MAJOR" -ge 7 ]; then
       export HAS_NINJA HAS_CCACHE
       export -f cmake_configure
       launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit (ASan+UBSan)" \
-        bash -c "cmake_configure '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target gemini_tests -j$GTEST_JOBS && cd '${BUILD_DIR}_asan' && ctest --output-on-failure"
+        bash -c "cmake_configure '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON >/dev/null && cmake --build '${BUILD_DIR}_asan' --target gemini_tests -j$GTEST_JOBS && cd '${BUILD_DIR}_asan' && ctest -j2 --output-on-failure"
       # Keep the compiler override local to the separate TSan build tree.
       tsan_env=(env)
       if [ -n "${TSAN_CXX:-}" ]; then

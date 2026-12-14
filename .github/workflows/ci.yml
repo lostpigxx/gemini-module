@@ -75,7 +75,7 @@ jobs:
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target all gemini_tests -j"$(nproc)"
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build -j2 --output-on-failure
 
   # ── Linux Ubuntu 22.04: Bitmap AVX2 SIMD GTest ──────────────────────
   linux-bitmap-avx2:
@@ -105,7 +105,8 @@ jobs:
           ccache --zero-stats
           cmake -B build_avx2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_FLAGS="-mavx2"
-          cmake --build build_avx2 --target bitmap_test timeseries_test -j$(nproc)
+          cmake --build build_avx2 --target bitmap_test_binaries timeseries_test_binaries -j$(nproc)
+          ctest --test-dir build_avx2 -j2 --output-on-failure --no-tests=error -R '^(bitmap_|roaring_bitmap_|ts_)'
           ccache --show-stats
 
   # ── Linux Ubuntu 22.04 (Redis 7.2.11): Integration, Compat, Cluster & Chaos ──
@@ -321,7 +322,7 @@ jobs:
           ccache --zero-stats
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target all gemini_tests -j"$(sysctl -n hw.ncpu)"
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build -j2 --output-on-failure
           ccache --show-stats
 
   # ── macOS arm64: ASan/UBSan GTest ───────────────────────────────────
@@ -352,5 +353,5 @@ jobs:
           ccache --zero-stats
           cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build_asan --target gemini_tests -j"$(sysctl -n hw.ncpu)"
-          ctest --test-dir build_asan --output-on-failure
+          ctest --test-dir build_asan -j2 --output-on-failure
           ccache --show-stats

@@ -54,20 +54,21 @@ if(GTest_FOUND)
   target_compile_definitions(bitmap_test_lib PUBLIC REDIS_BITMAP_TESTING)
   target_compile_options(bitmap_test_lib PRIVATE -Wall -Wextra -Wpedantic)
 
-  foreach(t bitmap_container_test roaring_bitmap_test bitmap_ops_test bitmap_rdb_test bitmap_fuzz_test)
+  set(test_binaries bitmap_container_test roaring_bitmap_test bitmap_ops_test bitmap_rdb_test bitmap_fuzz_test)
+  foreach(t IN LISTS test_binaries)
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
     target_link_libraries(${t} PRIVATE bitmap_test_lib GTest::gtest_main)
     gemini_register_test(${t})
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   endforeach()
 
+  add_custom_target(bitmap_test_binaries DEPENDS ${test_binaries})
   add_custom_target(bitmap_test
     COMMAND bitmap_container_test --gtest_color=yes
     COMMAND roaring_bitmap_test --gtest_color=yes
     COMMAND bitmap_ops_test --gtest_color=yes
     COMMAND bitmap_rdb_test --gtest_color=yes
     COMMAND bitmap_fuzz_test --gtest_color=yes
-    DEPENDS bitmap_container_test roaring_bitmap_test bitmap_ops_test
-            bitmap_rdb_test bitmap_fuzz_test
+    DEPENDS ${test_binaries}
   )
 endif()

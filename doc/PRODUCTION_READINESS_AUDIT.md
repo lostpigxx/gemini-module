@@ -214,7 +214,7 @@
 | **P2-4** | `gemini-bloom` 单命令内存击穿 `maxmemory` | **已闭环** | `05dc68e` 新增 `bloom_mem_guard.h` 预分配 `maxmemory` 防护 |
 | **P2-5** | `SearchMemUsage2` 阻塞与 HNSW 墓碑不在线压缩 | **已闭环** | `c4c701d` 改为采样估算，`7254f4b` 实现 HNSW 在线墓碑压缩并补充单测 |
 | **P2-6** | 硬编码 2 线程与 `x86_64` 无条件 AVX2 | **已闭环** | `c4c701d` 开放 `GEMINI_SEARCH_THREADS` 自适应配置，`b817311` 改为运行时 CPUID AVX2/FMA 分发 |
-| **P3** | `INFO modules`、`CONFIG REWRITE`、`JSON.DEBUG` KeySpecs、CI 盲区 | **已闭环** | `05dc68e`、`387b886`、`c4c701d`、`cb71e4c` 补齐 `INFO modules`、`JSON.DEBUG` KeySpecs、P0 回归与 Linux 6 节点叠加混沌测试；Phase 80 为全线 4 模块（`GeminiBloom.*`、`GeminiJSON.*`、`GeminiBitmap.*`、`GeminiSearch.*`）接入原生 `RedisModule_Register*Config` + `CONFIG REWRITE` 持久化并纳入 `ci/config_tls_test.py` |
+| **P3** | `INFO modules`、`CONFIG REWRITE`、`JSON.DEBUG` KeySpecs、CI 盲区 | **已闭环** | `05dc68e`、`387b886`、`c4c701d`、`cb71e4c` 补齐 `INFO modules`、`JSON.DEBUG` KeySpecs、P0 回归与 Linux 6 节点叠加混沌测试；Phase 80 为全线 4 模块（`GeminiBloom.*`、`GeminiJSON.*`、`GeminiBitmap.*`、`GeminiSearch.*`）接入原生 `RedisModule_Register*Config` + `CONFIG REWRITE` 持久化并纳入 `ci/config_tls_test.py`。后续 #88 将 7 个模块的 GTest 注册到 CTest，常规、ASan/UBSan 和 AVX2 任务按用例并行执行并汇总失败项。 |
 
 ### 8.2 `v1.3.0` 更新后分模块就绪度评级
 

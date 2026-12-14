@@ -106,7 +106,7 @@ python3 ci/search_cluster_bench.py ./build/gemini_search.so
 The repository provides two tiers of soak testing:
 
 1. **Lightweight Soak (`ci/*_soak_test.py`)**: Integrated into `ci/run_tests.sh` Stage 2 and executed automatically in Docker CI (30s–300s).
-2. **Full-Stack Soak (`ci/soak_full/`)**: Loads `gemini_json.so`, `gemini_bloom.so`, `gemini_search.so`, `gemini_bitmap.so`, and `gemini_timeseries.so` together under sustained mixed workloads, fault injection, and sanitizer checks. Triggered manually or on a schedule. See [doc/soak/full-stack-soak-design.md](../doc/soak/full-stack-soak-design.md) for design details.
+2. **Full-Stack Soak (`ci/soak_full/`)**: Loads `gemini_json.so`, `gemini_bloom.so`, `gemini_search.so`, `gemini_bitmap.so`, `gemini_timeseries.so`, and `gemini_graph.so` together under sustained mixed workloads, fault injection, and sanitizer checks. Triggered manually or on a schedule. See [doc/soak/full-stack-soak-design.md](../doc/soak/full-stack-soak-design.md) for design details.
 
 ### 1. Lightweight Soak (Included in CI)
 
@@ -170,12 +170,12 @@ ci/run_full_soak.sh smoke --profile rdb-fuzz-upgrade
 
 # 2. ASan+UBSan / TSan soak runs (auto-injects DYLD_INSERT_LIBRARIES / LD_PRELOAD)
 cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON \
-  && cmake --build build_asan --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries --parallel
+  && cmake --build build_asan --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph --parallel
 BUILD_DIR=build_asan ci/run_full_soak.sh mini --profile asan-concurrency --duration 180 --steady-sec 15 --phase-sec 18
 BUILD_DIR=build_asan ci/run_full_soak.sh smoke --profile rdb-fuzz-upgrade
 
 cmake -B build_tsan -DENABLE_TSAN=ON \
-  && cmake --build build_tsan --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries --parallel
+  && cmake --build build_tsan --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph --parallel
 BUILD_DIR=build_tsan ci/run_full_soak.sh smoke --profile asan-concurrency
 
 # 3. High-density 4 GB HNSW & big-key stress run
