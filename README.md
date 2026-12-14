@@ -197,6 +197,8 @@ tclsh modules/gemini-graph/tests/tcl/graph_test.tcl ./build/gemini_graph.so
 tclsh modules/gemini-ratelimit/tests/tcl/ratelimit_test.tcl ./build/gemini_ratelimit.so
 tclsh modules/gemini-ratelimit/tests/tcl/ratelimit_repl_test.tcl ./build/gemini_ratelimit.so
 
+# For offline Redis builds, preload the dependency image as described in ci/README.md.
+# The default runner can prepare it online on first use.
 # Full Docker CI (Redis 7.2.11 & Valkey 9.0.5: Normal + ASan + TSan, GTest, TCL, compat, Cluster, chaos, soak)
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 
@@ -217,7 +219,7 @@ For the full CI script inventory, RedisBloom compatibility & migration tests, Cl
 ```text
 gemini-module/
 ├── CMakeLists.txt         # Umbrella CMake build
-├── Dockerfile.redis7      # Offline Redis 7.2.11 CI image
+├── Dockerfile.redis7      # Redis 7.2.11 CI image (offline with preloaded dependencies)
 ├── Dockerfile.valkey9     # Valkey 9 (9.0.5 / 9.1) CI image
 ├── ci/                    # CI runner, compat/Cluster tests, benchmarks & soak frameworks
 ├── deps/                  # Vendored tarballs for offline Docker builds

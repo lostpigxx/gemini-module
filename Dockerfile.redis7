@@ -1,28 +1,6 @@
-# On arm64, Jammy's GCC 11/12 TSan fails before main under Docker's default seccomp profile.
-FROM docker.m.daocloud.io/library/ubuntu:24.04
-
-ENV DEBIAN_FRONTEND=noninteractive
-ENV PATH="/opt/ci-venv/bin:${PATH}"
-
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    cmake \
-    g++-11 \
-    g++-13 \
-    libgtest-dev \
-    libssl-dev \
-    openssl \
-    python3 \
-    python3-venv \
-    tcl \
-    && python3 -m venv /opt/ci-venv \
-    && pip3 install --no-cache-dir redis \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN cd /usr/src/gtest && cmake . && make && \
-    cp lib/*.a /usr/lib/ 2>/dev/null; \
-    cp *.a /usr/lib/ 2>/dev/null; \
-    true
+# Preload this image before disconnecting. See ci/README.md.
+ARG REDIS7_DEPS_IMAGE=gemini-module:redis7-deps-v1
+FROM ${REDIS7_DEPS_IMAGE}
 
 COPY deps/ /opt/deps/
 

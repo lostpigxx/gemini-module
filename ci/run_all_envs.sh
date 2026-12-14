@@ -9,7 +9,20 @@ FAIL=0
 
 for env in ${ENVS:-redis7 valkey9}; do
   header "Building $env"
-  if ! docker build -f "Dockerfile.$env" -t "gemini-module:$env" .; then
+  set --
+  if [ "$env" = redis7 ]; then
+    deps_image="${REDIS7_DEPS_IMAGE:-gemini-module:redis7-deps-v1}"
+    if ! docker image inspect "$deps_image" >/dev/null 2>&1; then
+      if [ -n "${REDIS7_DEPS_IMAGE:-}" ] || [ "${OFFLINE:-0}" = 1 ] ||
+          ! docker build -f ci/Dockerfile.redis7-deps -t "$deps_image" .; then
+        red "Missing Redis 7 dependency image $deps_image (see ci/README.md)"
+        FAIL=1
+        continue
+      fi
+    fi
+    set -- --network=none --pull=false --build-arg "REDIS7_DEPS_IMAGE=$deps_image"
+  fi
+  if ! docker build "$@" -f "Dockerfile.$env" -t "gemini-module:$env" .; then
     red "FAIL: docker build $env"
     FAIL=1
     continue
