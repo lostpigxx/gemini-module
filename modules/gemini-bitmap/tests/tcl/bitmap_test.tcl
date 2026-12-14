@@ -158,6 +158,22 @@ proc stop_server {fd} {
 set fd [start_server {}]
 
 # 1. Basic ADD / GET / MGET / EXISTS / REM / SET / FLIP
+foreach shift {16 32} {
+  set offsets {}
+  for {set i 2048} {$i >= 1} {incr i -1} {lappend offsets [expr {$i << $shift}]}
+  assert_eq "descending add $shift" [redis_command $fd RB.ADD bulk {*}$offsets] 2048
+  assert_eq "duplicate flips $shift" [redis_command $fd RB.FLIP bulk 9 7 9 7 9] {1 1 0 0 1}
+  assert_eq "duplicate sets $shift" [redis_command $fd RB.SET bulk 9 0 7 1 9 1 7 0 9 0] 5
+  assert_eq "bulk remove $shift" [redis_command $fd RB.REM bulk {*}$offsets] 2048
+  assert_eq "empty bulk $shift" [redis_command $fd EXISTS bulk] 0
+}
+assert_eq "full shard" [redis_command $fd RB.SETRANGE bulk 0 4294967295] 4294967296
+assert_eq "flip full shard" [redis_command $fd RB.FLIPRANGE bulk 0 4294967295] 0
+redis_command $fd RB.SETRANGE bulk 0 4294967295
+assert_eq "clear interior" [redis_command $fd RB.CLEARRANGE bulk 1 4294967294] 4294967294
+assert_eq "boundary survivors" [redis_command $fd RB.CARD bulk] 2
+redis_command $fd DEL bulk
+
 assert_eq "ADD basic" [redis_command $fd RB.ADD bm1 0 10 42 42 1000000] "4"
 assert_eq "CARD basic" [redis_command $fd RB.CARD bm1] "4"
 assert_eq "GET set" [redis_command $fd RB.GET bm1 42] "1"

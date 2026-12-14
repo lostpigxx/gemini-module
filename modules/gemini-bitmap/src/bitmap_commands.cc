@@ -1,6 +1,7 @@
 #include "bitmap_commands.h"
 #include "module_key_spec.h"
 
+#include <algorithm>
 #include <charconv>
 #include <climits>
 #include <cstdio>
@@ -137,6 +138,29 @@ bool ParseOpType(RedisModuleString* s, bool allow_not, BitmapOpType* out) {
 // Point & Batch Write Commands
 // ======================================================================
 
+// Group by offset while preserving duplicate order. Record intermediate
+// replies in argument order and merge only the net changes into the bitmap.
+template <class Offset, class Next>
+uint64_t ApplyBatch(RoaringBitmap& bm, size_t count, Offset offset, Next next) {
+  std::vector<size_t> order(count);
+  for (size_t i = 0; i < count; ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return offset(a) < offset(b); });
+  std::vector<uint64_t> changes;
+  uint64_t changed = 0;
+  for (size_t i = 0; i < count;) {
+    uint64_t off = offset(order[i]);
+    bool initial = bm.Contains(off), bit = initial;
+    do {
+      bool value = next(order[i++], bit);
+      changed += value != bit;
+      bit = value;
+    } while (i < count && offset(order[i]) == off);
+    if (initial != bit) changes.push_back(off);
+  }
+  bm.FlipSorted(changes);
+  return changed;
+}
+
 // RB.ADD key v1 [v2 ...]
 int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 3) return RedisModule_WrongArity(ctx);
@@ -156,10 +180,8 @@ int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RoaringBitmap* bm = nullptr;
   if (!OpenBitmapWrite(ctx, argv[1], true, &key, &bm)) return REDISMODULE_OK;
 
-  uint64_t added = 0;
-  for (uint64_t v : vals) {
-    if (bm->Add(v)) added++;
-  }
+  uint64_t added = vals.size() == 1 ? bm->Add(vals.front()) :
+      ApplyBatch(*bm, vals.size(), [&](size_t i) { return vals[i]; }, [](size_t, bool) { return true; });
   RedisModule_CloseKey(key);
   if (added > 0) RedisModule_ReplicateVerbatim(ctx);
   ReplyU64(ctx, added);
@@ -189,10 +211,8 @@ int CmdRem(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithLongLong(ctx, 0);
   }
 
-  uint64_t removed = 0;
-  for (uint64_t v : vals) {
-    if (bm->Remove(v)) removed++;
-  }
+  uint64_t removed = vals.size() == 1 ? bm->Remove(vals.front()) :
+      ApplyBatch(*bm, vals.size(), [&](size_t i) { return vals[i]; }, [](size_t, bool) { return false; });
   if (bm->Empty()) {
     RedisModule_DeleteKey(key);
   }
@@ -245,14 +265,8 @@ int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithLongLong(ctx, prev ? 1 : 0);
   }
 
-  uint64_t changed_cnt = 0;
-  for (const auto& p : pairs) {
-    if (p.bit == 1) {
-      if (bm->Add(p.off)) changed_cnt++;
-    } else {
-      if (bm->Remove(p.off)) changed_cnt++;
-    }
-  }
+  uint64_t changed_cnt = ApplyBatch(*bm, pairs.size(), [&](size_t i) { return pairs[i].off; },
+                                    [&](size_t i, bool) { return pairs[i].bit != 0; });
   if (bm->Empty()) RedisModule_DeleteKey(key);
   RedisModule_CloseKey(key);
   if (changed_cnt > 0) RedisModule_ReplicateVerbatim(ctx);
@@ -287,11 +301,13 @@ int CmdFlip(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithLongLong(ctx, now_set ? 1 : 0);
   }
 
+  std::vector<uint8_t> replies(vals.size());
+  ApplyBatch(*bm, vals.size(), [&](size_t i) { return vals[i]; }, [&](size_t i, bool prev) {
+    replies[i] = !prev;
+    return !prev;
+  });
   RedisModule_ReplyWithArray(ctx, static_cast<long>(vals.size()));
-  for (uint64_t v : vals) {
-    bool now_set = bm->Flip(v);
-    RedisModule_ReplyWithLongLong(ctx, now_set ? 1 : 0);
-  }
+  for (auto bit : replies) RedisModule_ReplyWithLongLong(ctx, bit);
   if (bm->Empty()) RedisModule_DeleteKey(key);
   RedisModule_CloseKey(key);
   RedisModule_ReplicateVerbatim(ctx);

@@ -197,91 +197,110 @@ bool RoaringBitmap::Flip(uint64_t x) {
   return true;
 }
 
-uint64_t RoaringBitmap::AddRange(uint64_t start, uint64_t end) {
-  if (start > end) return 0;
-  uint64_t hi_start = start >> 32;
-  uint64_t hi_end = end >> 32;
-  uint64_t total_added = 0;
-
-  for (uint64_t hi = hi_start; hi <= hi_end; hi++) {
-    uint32_t lo_s = (hi == hi_start) ? static_cast<uint32_t>(start & 0xFFFFFFFFULL) : 0;
-    uint32_t lo_e = (hi == hi_end) ? static_cast<uint32_t>(end & 0xFFFFFFFFULL) : 0xFFFFFFFFU;
-    uint64_t added = 0;
-    if (hi == 0) {
-      added = low_shard_.AddRange(lo_s, lo_e);
-    } else {
-      Roaring32* s = GetOrCreateHighShard(static_cast<uint32_t>(hi));
-      added = s->AddRange(lo_s, lo_e);
+template <class Visit>
+void RoaringBitmap::MergeShards(Visit visit) {
+  RoaringBitmap out;
+  uint32_t pos = 0;
+  auto carry = [&] {
+    out.EnsureHighCap(out.high_size_ + 1);
+    out.high_shards_[out.high_size_++] = high_shards_[pos++];
+  };
+  visit([&](uint32_t hi, auto update) {
+    if (!hi) {
+      update(low_shard_);
+      return;
     }
-    total_card_ += added;
-    total_added += added;
-  }
-  return total_added;
+    while (pos < high_size_ && high_shards_[pos].high32 < hi) carry();
+    Roaring32* shard = pos < high_size_ && high_shards_[pos].high32 == hi
+                         ? high_shards_[pos++].shard : AllocRoaring32();
+    update(*shard);
+    if (shard->Empty()) {
+      FreeRoaring32(shard);
+    } else {
+      out.EnsureHighCap(out.high_size_ + 1);
+      out.high_shards_[out.high_size_++] = {hi, shard};
+    }
+  });
+  while (pos < high_size_) carry();
+  high_size_ = 0;  // Pointers are now owned by out or already freed.
+  out.low_shard_ = std::move(low_shard_);
+  out.RecomputeCardinality();
+  *this = std::move(out);
 }
 
-uint64_t RoaringBitmap::RemoveRange(uint64_t start, uint64_t end) {
-  if (start > end || total_card_ == 0) return 0;
-  uint32_t hi_start = static_cast<uint32_t>(start >> 32);
-  uint32_t hi_end = static_cast<uint32_t>(end >> 32);
-  uint64_t total_removed = 0;
-
-  if (hi_start == 0) {
-    uint32_t lo_s = static_cast<uint32_t>(start & 0xFFFFFFFFULL);
-    uint32_t lo_e = (hi_end == 0) ? static_cast<uint32_t>(end & 0xFFFFFFFFULL) : 0xFFFFFFFFU;
-    uint64_t removed = low_shard_.RemoveRange(lo_s, lo_e);
-    total_card_ -= removed;
-    total_removed += removed;
+void RoaringBitmap::FlipSorted(const std::vector<uint64_t>& offsets) {
+  if (offsets.size() < 16) {
+    for (auto off : offsets) Flip(off);
+    return;
   }
-  if (hi_end > 0 && high_size_ > 0) {
-    uint32_t idx = (hi_start == 0) ? 0 : FindHighShard(hi_start);
-    while (idx < high_size_ && high_shards_[idx].high32 <= hi_end) {
-      uint32_t hi = high_shards_[idx].high32;
-      uint32_t lo_s = (hi == hi_start) ? static_cast<uint32_t>(start & 0xFFFFFFFFULL) : 0;
-      uint32_t lo_e = (hi == hi_end) ? static_cast<uint32_t>(end & 0xFFFFFFFFULL) : 0xFFFFFFFFU;
-      uint64_t removed = high_shards_[idx].shard->RemoveRange(lo_s, lo_e);
-      total_card_ -= removed;
-      total_removed += removed;
-      if (high_shards_[idx].shard->Empty()) {
-        EraseHighShardAt(idx);
-      } else {
-        idx++;
-      }
+  MergeShards([&](auto apply) {
+    size_t pos = 0;
+    while (pos < offsets.size()) {
+      size_t first = pos;
+      uint32_t hi = offsets[pos] >> 32;
+      while (pos < offsets.size() && offsets[pos] >> 32 == hi) ++pos;
+      apply(hi, [&](Roaring32& shard) { shard.FlipSorted(offsets.data() + first, offsets.data() + pos); });
     }
+  });
+}
+
+int64_t RoaringBitmap::UpdateRange(uint64_t start, uint64_t end, bool flip) {
+  if (start > end) return 0;
+  uint64_t first = start >> 32, last = end >> 32;
+  if (first == last) {
+    uint32_t hi = static_cast<uint32_t>(first);
+    auto* shard = hi ? GetOrCreateHighShard(hi) : &low_shard_;
+    uint32_t lo = static_cast<uint32_t>(start), upper = static_cast<uint32_t>(end);
+    int64_t delta = flip ? shard->FlipRange(lo, upper) : static_cast<int64_t>(shard->AddRange(lo, upper));
+    if (hi && shard->Empty()) EraseHighShardAt(FindHighShard(hi));
+    if (delta < 0) total_card_ -= static_cast<uint64_t>(-delta);
+    else total_card_ += static_cast<uint64_t>(delta);
+    return delta;
   }
-  return total_removed;
+  int64_t delta = 0;
+  MergeShards([&](auto apply) {
+    for (uint64_t hi = first; hi <= last; ++hi) {
+      uint32_t lo = hi == first ? static_cast<uint32_t>(start) : 0;
+      uint32_t upper = hi == last ? static_cast<uint32_t>(end) : UINT32_MAX;
+      apply(static_cast<uint32_t>(hi), [&](Roaring32& shard) {
+        delta += flip ? shard.FlipRange(lo, upper) : static_cast<int64_t>(shard.AddRange(lo, upper));
+      });
+    }
+  });
+  return delta;
+}
+
+uint64_t RoaringBitmap::AddRange(uint64_t start, uint64_t end) {
+  return static_cast<uint64_t>(UpdateRange(start, end, false));
 }
 
 int64_t RoaringBitmap::FlipRange(uint64_t start, uint64_t end) {
-  if (start > end) return 0;
-  uint64_t hi_start = start >> 32;
-  uint64_t hi_end = end >> 32;
-  int64_t total_delta = 0;
+  return UpdateRange(start, end, true);
+}
 
-  for (uint64_t hi = hi_start; hi <= hi_end; hi++) {
-    uint32_t lo_s = (hi == hi_start) ? static_cast<uint32_t>(start & 0xFFFFFFFFULL) : 0;
-    uint32_t lo_e = (hi == hi_end) ? static_cast<uint32_t>(end & 0xFFFFFFFFULL) : 0xFFFFFFFFU;
-    int64_t delta = 0;
-    if (hi == 0) {
-      delta = low_shard_.FlipRange(lo_s, lo_e);
-    } else {
-      uint32_t hi32 = static_cast<uint32_t>(hi);
-      Roaring32* s = GetOrCreateHighShard(hi32);
-      delta = s->FlipRange(lo_s, lo_e);
-      if (s->Empty()) {
-        uint32_t idx = FindHighShard(hi32);
-        if (idx < high_size_ && high_shards_[idx].high32 == hi32) {
-          EraseHighShardAt(idx);
-        }
-      }
-    }
-    if (delta >= 0) {
-      total_card_ += static_cast<uint64_t>(delta);
-    } else {
-      total_card_ -= static_cast<uint64_t>(-delta);
-    }
-    total_delta += delta;
+uint64_t RoaringBitmap::RemoveRange(uint64_t start, uint64_t end) {
+  if (start > end || !total_card_) return 0;
+  uint64_t before = total_card_;
+  uint32_t first = start >> 32, last = end >> 32;
+  if (!first) total_card_ -= low_shard_.RemoveRange(static_cast<uint32_t>(start), last ? UINT32_MAX : end);
+  uint32_t read = FindHighShard(first), write = read;
+  while (read < high_size_ && high_shards_[read].high32 <= last) {
+    auto [hi, shard] = high_shards_[read++];
+    total_card_ -= shard->RemoveRange(hi == first ? static_cast<uint32_t>(start) : 0,
+                                      hi == last ? static_cast<uint32_t>(end) : UINT32_MAX);
+    if (shard->Empty()) FreeRoaring32(shard);
+    else high_shards_[write++] = {hi, shard};
   }
-  return total_delta;
+  if (read != write) {
+    std::memmove(high_shards_ + write, high_shards_ + read, sizeof(HighShard) * (high_size_ - read));
+    high_size_ -= read - write;
+    if (!high_size_) {
+      RMFree(high_shards_);
+      high_shards_ = nullptr;
+      high_cap_ = 0;
+    }
+  }
+  return before - total_card_;
 }
 
 bool RoaringBitmap::Contains(uint64_t x) const {

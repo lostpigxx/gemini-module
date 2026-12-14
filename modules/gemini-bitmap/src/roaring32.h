@@ -42,6 +42,9 @@ class Roaring32 {
   // Direct append for bulk construction (caller guarantees strictly increasing keys & non-empty c).
   void AppendContainer(uint16_t key, Container&& c);
 
+  // Sorted unique offsets belonging to this shard.
+  void FlipSorted(const uint64_t* begin, const uint64_t* end);
+
   // Mutations
   bool Add(uint32_t x);
   bool Remove(uint32_t x);
@@ -69,6 +72,9 @@ class Roaring32 {
   void Defrag(DefragAllocFn fn, void* ctx);
 
  private:
+  template <class Visit>
+  void MergeContainers(Visit visit);
+  void UpdateRange(uint32_t start, uint32_t end, bool flip);
   uint32_t FindKey(uint16_t key) const;
   void EnsureCap(uint32_t needed);
   void InsertAt(uint32_t idx, uint16_t key, Container&& c);
