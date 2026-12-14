@@ -300,6 +300,31 @@ puts "Connected.\n"
 # Test cases
 # ============================================================
 
+test_assert "Creation and header loads respect remaining maxmemory" {
+  r BF.RESERVE guardbf 0.001 4000000
+  r CF.RESERVE guardcf 5000000
+  set bf [lindex [r BF.SCANDUMP guardbf 0] 1]
+  set cf [lindex [r CF.SCANDUMP guardcf 0] 1]
+  r DEL guardbf guardcf
+  regexp {used_memory:([0-9]+)} [r INFO memory] -> used
+  r CONFIG SET maxmemory [expr {$used + 6000000}]
+  set rc [catch {
+    foreach args [list {BF.RESERVE dst 0.001 4000000} {BF.INSERT dst CAPACITY 4000000 ERROR 0.001 ITEMS a} \
+        {CF.RESERVE dst 5000000} {CF.INSERT dst CAPACITY 5000000 ITEMS a} {CF.INSERTNX dst CAPACITY 5000000 ITEMS a} \
+        {CMS.INITBYDIM dst 1000000 2} {CMS.INITBYPROB dst 0.000001 0.01} \
+        [list BF.LOADCHUNK dst 1 $bf] [list CF.LOADCHUNK dst 1 $cf] \
+        [list CMS.LOADCHUNK dst 0 [binary format iiw 1000000 2 0]]] {
+      if {![catch {r {*}$args} msg] || ![string match "OOM*" $msg] || [r EXISTS dst]} {
+        error "[lindex $args 0] expected OOM and no key, got $msg"
+      }
+    }
+    r CMS.INITBYDIM dst 500000 2
+    r DEL dst
+  } failure]
+  r CONFIG SET maxmemory 0
+  if {$rc} {error $failure}
+}
+
 puts "=== BF.RESERVE ==="
 
 test "BF.RESERVE creates a new filter" {

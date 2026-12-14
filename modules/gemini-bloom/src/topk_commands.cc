@@ -96,12 +96,12 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR key already exists");
   }
 
-  if (RejectIfExceedsMaxMemory(
-          ctx, static_cast<uint64_t>(width) * static_cast<uint64_t>(depth) * sizeof(TopkSketch::Cell))) {
-    return REDISMODULE_OK;
-  }
-  auto maybeSketch = TopkSketch::Create(static_cast<uint32_t>(k), static_cast<uint32_t>(width),
-                                         static_cast<uint32_t>(depth), decay);
+  CreationBudget budget(ctx);
+  auto maybeSketch = budget.Create([&] {
+    return TopkSketch::Create(static_cast<uint32_t>(k), static_cast<uint32_t>(width),
+                              static_cast<uint32_t>(depth), decay);
+  });
+  if (budget.Rejected()) return REDISMODULE_OK;
   if (!maybeSketch) {
     return RedisModule_ReplyWithError(ctx, "ERR invalid parameters");
   }
@@ -326,7 +326,11 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
       return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
     }
-    auto* sketch = TopkDeserializeChunk(data, dataLen);
+    CreationBudget budget(ctx);
+    auto* sketch = budget.Create([&] {
+      return TopkDeserializeChunk(data, dataLen);
+    });
+    if (budget.Rejected()) return REDISMODULE_OK;
     if (!sketch) {
       return RedisModule_ReplyWithError(ctx, "ERR corrupted payload");
     }
@@ -350,7 +354,11 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
       return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
     }
-    auto* sketch = TopkDeserializeMeta(data, dataLen);
+    CreationBudget budget(ctx);
+    auto* sketch = budget.Create([&] {
+      return TopkDeserializeMeta(data, dataLen);
+    });
+    if (budget.Rejected()) return REDISMODULE_OK;
     if (!sketch) {
       return RedisModule_ReplyWithError(ctx, "ERR corrupted meta payload");
     }

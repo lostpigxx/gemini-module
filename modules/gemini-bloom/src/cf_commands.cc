@@ -34,7 +34,8 @@ static CuckooChain* AllocFilter(uint64_t capacity, uint32_t bucketSize, uint32_t
 
 static CuckooChain* AllocDefaultFilter() {
   return AllocFilter(g_cfConfig.defaultCapacity, g_cfConfig.defaultBucketSize,
-                      g_cfConfig.defaultMaxIterations, g_cfConfig.defaultExpansion,
+                      g_cfConfig.defaultMaxIterations,
+                         g_cfConfig.defaultExpansion,
                       g_cfConfig.defaultMaxExpansions);
 }
 
@@ -47,7 +48,9 @@ static CuckooChain* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* keyName
 
   int type = RedisModule_KeyType(key);
   if (type == REDISMODULE_KEYTYPE_EMPTY) {
-    auto* filter = AllocDefaultFilter();
+    CreationBudget budget(ctx);
+    auto* filter = budget.Create(AllocDefaultFilter);
+    if (budget.Rejected()) return nullptr;
     if (!filter) {
       RedisModule_ReplyWithError(ctx, "ERR allocation failure");
       return nullptr;
@@ -156,12 +159,12 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
   }
 
-  if (RejectIfExceedsMaxMemory(ctx, static_cast<uint64_t>(capacity))) {
-    return REDISMODULE_OK;
-  }
-
-  auto* filter = AllocFilter(static_cast<uint64_t>(capacity), bucketSize, maxIterations, expansion,
-                              g_cfConfig.defaultMaxExpansions);
+  CreationBudget budget(ctx);
+  auto* filter = budget.Create([&] {
+    return AllocFilter(static_cast<uint64_t>(capacity), bucketSize, maxIterations, expansion,
+                       g_cfConfig.defaultMaxExpansions);
+  });
+  if (budget.Rejected()) return REDISMODULE_OK;
   if (!filter) {
     return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
   }
@@ -287,8 +290,12 @@ static int InsertCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc,
     if (opts.noCreate) {
       return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
     }
-    filter = AllocFilter(opts.capacity, g_cfConfig.defaultBucketSize, g_cfConfig.defaultMaxIterations,
-                          g_cfConfig.defaultExpansion, g_cfConfig.defaultMaxExpansions);
+    CreationBudget budget(ctx);
+    filter = budget.Create([&] {
+      return AllocFilter(opts.capacity, g_cfConfig.defaultBucketSize, g_cfConfig.defaultMaxIterations,
+                         g_cfConfig.defaultExpansion, g_cfConfig.defaultMaxExpansions);
+    });
+    if (budget.Rejected()) return REDISMODULE_OK;
     if (!filter) {
       return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
     }
@@ -561,7 +568,11 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
       }
       return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
     }
-    auto* filter = CfDeserializeHeader(data, dataLen);
+    CreationBudget budget(ctx);
+    auto* filter = budget.Create([&] {
+      return CfDeserializeHeader(data, dataLen);
+    });
+    if (budget.Rejected()) return REDISMODULE_OK;
     if (!filter) {
       return RedisModule_ReplyWithError(ctx, "ERR corrupted header payload");
     }
