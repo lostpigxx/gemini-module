@@ -1030,7 +1030,7 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
       arg_i++;
       if (arg_i >= argc) { err_out = "ERR SORTBY requires count"; return false; }
       long long sb_count = 0;
-      if (!ParseAggLong(argv[arg_i++], sb_count) || sb_count < 1 || arg_i + sb_count > argc) {
+      if (!ParseAggLong(argv[arg_i++], sb_count) || sb_count < 1 || sb_count > argc - arg_i) {
         err_out = "ERR SORTBY count invalid";
         return false;
       }
@@ -1067,7 +1067,7 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
       if (arg_i >= argc) { err_out = "ERR PARAMS requires count"; return false; }
       long long pcount = 0;
       if (!ParseAggLong(argv[arg_i++], pcount) || pcount < 0 || pcount % 2 != 0 ||
-          arg_i + pcount > argc) {
+          pcount > argc - arg_i) {
         err_out = "ERR invalid PARAMS specification";
         return false;
       }
