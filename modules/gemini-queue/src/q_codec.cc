@@ -12,7 +12,7 @@ inline constexpr char kMagic[4] = {'G', 'M', 'Q', 'U'};
 // Exact minimum fixed bytes per encoded JobRecord (excluding variable string contents & dep entries):
 // 6*u32(24) + u8+i32+3*u64(29) + 5*i64(40) + 2*u32+u8+2*i64(25) + 3*u64(24) + u32+3*u8+2*u32(15) = 157 bytes
 inline constexpr size_t kMinEncodedJobBytes = 24 + 29 + 40 + 25 + 24 + 15;
-inline constexpr size_t kMinEncodedDedupBytes = 4 + 8 + 8 + 4;
+inline constexpr size_t kMinEncodedDedupBytes = 4 + 8 + 8 + 1 + 4;
 
 void AppendU8(std::string* out, uint8_t v) { out->push_back(static_cast<char>(v)); }
 
@@ -178,15 +178,10 @@ void EncodeQueue(const QueueEngine& q, std::string* out) {
     AppendU8(out, j->keep_completed ? 1 : 0);
     AppendU8(out, j->has_lifecycle_dedup ? 1 : 0);
 
-    std::vector<std::string_view> sorted_deps;
-    sorted_deps.reserve(j->deps.size());
+    // Preserve exact user-specified DEPENDS_ON order across RDB/AOF/COPY/PSYNC so Q.GET deps is invariant
+    AppendU32(out, static_cast<uint32_t>(j->deps.size()));
     for (const auto& d : j->deps) {
-      sorted_deps.emplace_back(d.data(), d.size());
-    }
-    std::sort(sorted_deps.begin(), sorted_deps.end());
-    AppendU32(out, static_cast<uint32_t>(sorted_deps.size()));
-    for (std::string_view d : sorted_deps) {
-      AppendStr(out, d);
+      AppendStr(out, std::string_view(d.data(), d.size()));
     }
 
     std::vector<std::string_view> sorted_unresolved;
@@ -205,6 +200,7 @@ void EncodeQueue(const QueueEngine& q, std::string* out) {
     AppendStr(out, kv.first);
     AppendI64(out, kv.second->expire_at_ms);
     AppendU64(out, kv.second->job_create_seq);
+    AppendU8(out, static_cast<uint8_t>(q.EffectiveDedupState(*kv.second)));
     AppendStr(out, std::string_view(kv.second->job_id.data(), kv.second->job_id.size()));
   }
 }
@@ -297,12 +293,16 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
     RmString key;
     int64_t exp = 0;
     uint64_t job_create_seq = 0;
+    uint8_t last_state_u8 = 0;
     RmString jid;
-    if (!r.ReadRmStr(&key) || !r.ReadI64(&exp) || !r.ReadU64(&job_create_seq) || !r.ReadRmStr(&jid)) {
+    if (!r.ReadRmStr(&key) || !r.ReadI64(&exp) || !r.ReadU64(&job_create_seq) || !r.ReadU8(&last_state_u8) ||
+        !r.ReadRmStr(&jid)) {
       return QErr::kCorruptStream;
     }
-    if (key.empty() || jid.empty() || exp < 0) return QErr::kCorruptStream;
-    out->LoadDecodedDedup(std::move(key), exp, job_create_seq, std::move(jid));
+    if (key.empty() || jid.empty() || exp < 0 || last_state_u8 > static_cast<uint8_t>(JobState::kCancelled)) {
+      return QErr::kCorruptStream;
+    }
+    out->LoadDecodedDedup(std::move(key), exp, job_create_seq, static_cast<JobState>(last_state_u8), std::move(jid));
   }
 
   if (r.pos != r.len) return QErr::kCorruptStream;

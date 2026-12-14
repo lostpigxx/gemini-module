@@ -47,6 +47,14 @@ uint32_t QueueEngine::AllocSlot() {
 void QueueEngine::FreeSlot(uint32_t slot_id) {
   if (slot_id >= slots_.size() || !slots_[slot_id].occupied) return;
   JobSlot& slot = slots_[slot_id];
+  // Preserve true terminal state on any still-bound TTL dedup record before releasing the slot
+  if (!slot.job.dedup_key.empty()) {
+    auto dit = dedup_map_.find(slot.job.dedup_key);
+    if (dit != dedup_map_.end() && dit->second.expire_at_ms > 0 &&
+        dit->second.job_create_seq == slot.job.create_seq) {
+      dit->second.last_known_state = slot.job.state;
+    }
+  }
   DecCount(slot.job.state);
   id_to_slot_.erase(slot.job.job_id);
   slot.occupied = false;
@@ -345,7 +353,8 @@ bool QueueEngine::TryReplayDeadSlot(uint32_t slot_id, int64_t delay_ms, int64_t 
     if (HasActiveDedupConflict(std::string_view(job.dedup_key.data(), job.dedup_key.size()), now_ms)) {
       return false;
     }
-    DedupRecord rec{slot_id, slot.gen, job.create_seq, 0, job.job_id};
+    JobState replay_state = delay_ms > 0 ? JobState::kDelayed : JobState::kReady;
+    DedupRecord rec{slot_id, slot.gen, job.create_seq, 0, replay_state, job.job_id};
     dedup_map_.insert_or_assign(job.dedup_key, std::move(rec));
   }
 
@@ -621,9 +630,7 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
       if (it->second.expire_at_ms > 0) {
         if (now_ms < it->second.expire_at_ms) {
           still_valid = true;
-          if (IsValidRef(it->second.slot_id, it->second.gen)) {
-            existing_state = slots_[it->second.slot_id].job.state;
-          }
+          existing_state = EffectiveDedupState(it->second);
         }
       } else {
         if (IsValidRef(it->second.slot_id, it->second.gen)) {
@@ -780,13 +787,13 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
   if (!opts.dedup_key.empty()) {
     if (opts.dedup_ttl_ms > 0) {
       int64_t exp = SaturatingAddI64(now_ms, opts.dedup_ttl_ms);
-      DedupRecord rec{slot_id, slot.gen, job.create_seq, exp, job.job_id};
+      DedupRecord rec{slot_id, slot.gen, job.create_seq, exp, job.state, job.job_id};
       dedup_map_.insert_or_assign(ToRmString(opts.dedup_key), std::move(rec));
       dedup_heap_.push_back(DedupHeapEntry{exp, ToRmString(opts.dedup_key)});
       std::push_heap(dedup_heap_.begin(), dedup_heap_.end(), DedupMinCmp{});
       MaybeCompactDedupHeap();
     } else if (job.state != JobState::kDead) {
-      DedupRecord rec{slot_id, slot.gen, job.create_seq, 0, job.job_id};
+      DedupRecord rec{slot_id, slot.gen, job.create_seq, 0, job.state, job.job_id};
       dedup_map_.insert_or_assign(ToRmString(opts.dedup_key), std::move(rec));
     }
   }
@@ -1126,46 +1133,134 @@ TickResult QueueEngine::Tick(int64_t now_ms, uint32_t batch_limit, const QueueLi
     }
   };
 
-  // Unified earliest-due scheduler with anti-starvation cap for multi-step batches and persisted parity tie-break
-  // so single-step ticks (LIMIT 1) never starve leases or delayed jobs across repeated calls or replicas.
-  uint32_t remaining = batch_limit;
+  auto peek_due_term = [&]() -> bool {
+    while (!terminal_heap_.empty()) {
+      const TimeEntry& top = terminal_heap_.front();
+      bool is_live_term = IsValidRef(top.slot_id, top.gen) &&
+                          (slots_[top.slot_id].job.state == JobState::kCompleted ||
+                           slots_[top.slot_id].job.state == JobState::kCancelled) &&
+                          slots_[top.slot_id].job.terminal_expire_at_ms == top.at_ms;
+      if (!is_live_term) {
+        std::pop_heap(terminal_heap_.begin(), terminal_heap_.end(), TimeMinCmp{});
+        terminal_heap_.pop_back();
+        continue;
+      }
+      return (counts_.TotalTerminal() > limits.max_completed) || (top.at_ms != kNoExpirySentinel && top.at_ms <= now_ms);
+    }
+    return false;
+  };
+
+  auto peek_due_dedup = [&]() -> bool {
+    while (!dedup_heap_.empty()) {
+      const DedupHeapEntry& top = dedup_heap_.front();
+      auto it = dedup_map_.find(top.key);
+      if (it == dedup_map_.end() || it->second.expire_at_ms != top.expire_at_ms || top.expire_at_ms <= 0) {
+        std::pop_heap(dedup_heap_.begin(), dedup_heap_.end(), DedupMinCmp{});
+        dedup_heap_.pop_back();
+        continue;
+      }
+      return top.expire_at_ms <= now_ms;
+    }
+    return false;
+  };
+
+  // Share batch_limit across state transitions, terminal evictions, and dedup expirations so total work <= batch_limit.
+  // Reserve a small fair slice for due cleanup on multi-step ticks (>= 3) so continuous transitions cannot starve cleanup.
+  bool has_due_term = peek_due_term();
+  bool has_due_dedup = peek_due_dedup();
+  uint32_t cleanup_kinds = (has_due_term ? 1u : 0u) + (has_due_dedup ? 1u : 0u);
+  uint32_t cleanup_reserve = 0;
+  if (batch_limit >= 3 && cleanup_kinds > 0) {
+    uint32_t per_kind = std::max<uint32_t>(1u, batch_limit / 8u);
+    cleanup_reserve = std::min<uint32_t>(cleanup_kinds * per_kind, batch_limit - 2u);
+  }
+  uint32_t trans_budget = batch_limit - cleanup_reserve;
+
   uint32_t done_delay = 0;
   uint32_t done_lease = 0;
-  const uint32_t half_hi = (batch_limit + 1) / 2;
-  const uint32_t half_lo = batch_limit / 2;
+  auto run_transitions = [&](uint32_t step_budget) {
+    const uint32_t half_hi = (step_budget + 1) / 2;
+    const uint32_t half_lo = step_budget / 2;
+    uint32_t local_delay = 0;
+    uint32_t local_lease = 0;
+    uint32_t rem = step_budget;
+    while (rem > 0) {
+      const TimeEntry* d = peek_due_delay();
+      const TimeEntry* l = peek_due_lease();
+      if (!d && !l) break;
 
-  while (remaining > 0) {
-    const TimeEntry* d = peek_due_delay();
-    const TimeEntry* l = peek_due_lease();
-    if (!d && !l) break;
+      bool pick_lease = false;
+      if (!d) {
+        pick_lease = true;
+      } else if (!l) {
+        pick_lease = false;
+      } else if (step_budget >= 2 && local_delay >= half_hi && local_lease < half_lo) {
+        pick_lease = true;
+      } else if (step_budget >= 2 && local_lease >= half_hi && local_delay < half_lo) {
+        pick_lease = false;
+      } else if (l->at_ms != d->at_ms) {
+        pick_lease = (l->at_ms < d->at_ms);
+      } else {
+        pick_lease = (((stats_.delayed_promoted + stats_.expired_leases) & 1ULL) == 0ULL);
+      }
 
-    bool pick_lease = false;
-    if (!d) {
-      pick_lease = true;
-    } else if (!l) {
-      pick_lease = false;
-    } else if (batch_limit >= 2 && done_delay >= half_hi && done_lease < half_lo) {
-      pick_lease = true;
-    } else if (batch_limit >= 2 && done_lease >= half_hi && done_delay < half_lo) {
-      pick_lease = false;
-    } else if (l->at_ms != d->at_ms) {
-      pick_lease = (l->at_ms < d->at_ms);
-    } else {
-      pick_lease = (((stats_.delayed_promoted + stats_.expired_leases) & 1ULL) == 0ULL);
+      if (pick_lease) {
+        step_lease();
+        local_lease++;
+        done_lease++;
+      } else {
+        step_delay();
+        local_delay++;
+        done_delay++;
+      }
+      rem--;
     }
+  };
 
-    if (pick_lease) {
-      step_lease();
-      done_lease++;
-    } else {
-      step_delay();
-      done_delay++;
+  run_transitions(trans_budget);
+
+  // Split remaining budget fairly between terminal eviction and dedup expiration (using persisted parity for odd/1).
+  uint32_t used_trans = done_delay + done_lease;
+  uint32_t cleanup_budget = (used_trans < batch_limit) ? (batch_limit - used_trans) : 0u;
+  if (cleanup_budget > 0) {
+    bool term_due = peek_due_term();
+    bool dedup_due = peek_due_dedup();
+    if (term_due && dedup_due) {
+      bool dedup_first = (((counts_.TotalTerminal() + dedup_map_.size()) & 1u) != 0u);
+      uint32_t first_share = (cleanup_budget + 1) / 2;
+      if (dedup_first) {
+        ExpireDedupEntries(now_ms, first_share, &res.dedups_expired);
+        uint32_t rem_after_dedup = cleanup_budget - res.dedups_expired;
+        if (rem_after_dedup > 0) {
+          EvictTerminalsIfNeeded(now_ms, limits, rem_after_dedup, &res.terminals_evicted);
+        }
+        uint32_t leftover = cleanup_budget - res.dedups_expired - res.terminals_evicted;
+        if (leftover > 0) {
+          ExpireDedupEntries(now_ms, leftover, &res.dedups_expired);
+        }
+      } else {
+        EvictTerminalsIfNeeded(now_ms, limits, first_share, &res.terminals_evicted);
+        uint32_t rem_after_term = cleanup_budget - res.terminals_evicted;
+        if (rem_after_term > 0) {
+          ExpireDedupEntries(now_ms, rem_after_term, &res.dedups_expired);
+        }
+        uint32_t leftover = cleanup_budget - res.terminals_evicted - res.dedups_expired;
+        if (leftover > 0) {
+          EvictTerminalsIfNeeded(now_ms, limits, leftover, &res.terminals_evicted);
+        }
+      }
+    } else if (term_due) {
+      EvictTerminalsIfNeeded(now_ms, limits, cleanup_budget, &res.terminals_evicted);
+    } else if (dedup_due) {
+      ExpireDedupEntries(now_ms, cleanup_budget, &res.dedups_expired);
     }
-    remaining--;
   }
 
-  EvictTerminalsIfNeeded(now_ms, limits, batch_limit, &res.terminals_evicted);
-  ExpireDedupEntries(now_ms, batch_limit, &res.dedups_expired);
+  // Return any unused cleanup reserve back to transitions so total budget is never wasted.
+  uint32_t total_used = used_trans + res.terminals_evicted + res.dedups_expired;
+  if (total_used < batch_limit) {
+    run_transitions(batch_limit - total_used);
+  }
 
   MaybeCompactDelayHeap();
   MaybeCompactLeaseHeap();
@@ -1429,7 +1524,7 @@ QueueEngine* QueueEngine::Clone() const {
   }
   for (const auto& kv : dedup_map_) {
     copy->LoadDecodedDedup(RmString(kv.first), kv.second.expire_at_ms, kv.second.job_create_seq,
-                           RmString(kv.second.job_id));
+                           EffectiveDedupState(kv.second), RmString(kv.second.job_id));
   }
   if (copy->FinalizeDecode() != QErr::kOk) {
     copy->~QueueEngine();
@@ -1508,10 +1603,11 @@ QErr QueueEngine::LoadDecodedJob(JobRecord&& job) {
 }
 
 void QueueEngine::LoadDecodedDedup(RmString&& key, int64_t expire_at_ms, uint64_t job_create_seq,
-                                   RmString&& job_id) {
+                                   JobState last_known_state, RmString&& job_id) {
   DedupRecord rec;
   rec.job_create_seq = job_create_seq;
   rec.expire_at_ms = expire_at_ms;
+  rec.last_known_state = last_known_state;
   rec.job_id = std::move(job_id);
   if (job_create_seq != 0) {
     auto it = id_to_slot_.find(rec.job_id);

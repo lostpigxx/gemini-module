@@ -119,17 +119,18 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
       }
 
       // Invoke Q.TICK with "!" so its RedisModule_Replicate propagates to replicas and AOF
+      ResetLastTickWork();
       RedisModuleCallReply* reply =
           RedisModule_Call(ctx, "Q.TICK", "sclcl!", kstr, "NOW", static_cast<long long>(now_ms), "LIMIT",
                            static_cast<long long>(key_budget));
+      uint32_t work = ConsumeLastTickWork();
       if (reply) {
-        if (RedisModule_CallReplyType(reply) == REDISMODULE_REPLY_INTEGER) {
+        if (work == 0 && RedisModule_CallReplyType(reply) == REDISMODULE_REPLY_INTEGER) {
           long long transitions = RedisModule_CallReplyInteger(reply);
-          uint32_t spent = transitions > 0 ? static_cast<uint32_t>(transitions) : 1u;
-          budget = (spent >= budget) ? 0 : (budget - spent);
-        } else {
-          budget = (budget > 0) ? (budget - 1) : 0;
+          if (transitions > 0) work = static_cast<uint32_t>(transitions);
         }
+        uint32_t spent = work > 0 ? work : 1u;
+        budget = (spent >= budget) ? 0 : (budget - spent);
         RedisModule_FreeCallReply(reply);
       } else {
         budget = (budget > 0) ? (budget - 1) : 0;

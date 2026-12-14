@@ -296,7 +296,13 @@ struct BlockedDequeueReq {
   uint32_t count = 1;
   std::string worker;
   int64_t lease_ttl_override = 0;
+  bool has_now = false;
+  int64_t explicit_now = 0;
+  bool has_max_completed = false;
+  uint32_t max_completed_override = 0;
 };
+
+uint32_t g_last_tick_work = 0;
 
 void DequeueFreeCb(RedisModuleCtx* /*ctx*/, void* privdata) {
   if (!privdata) return;
@@ -326,8 +332,11 @@ int DequeueReplyCb(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc
     return REDISMODULE_ERR;  // stay blocked
   }
 
-  int64_t now_ms = static_cast<int64_t>(RedisModule_Milliseconds());
+  int64_t now_ms = ResolveNow(req->has_now, req->explicit_now);
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
+  if (req->has_max_completed) {
+    limits.max_completed = req->max_completed_override;
+  }
   TickResult tr;
   auto jobs = q->Dequeue(req->count, req->worker, req->lease_ttl_override, now_ms, limits, &tr);
   bool has_more_ready = !q->IsPaused() && q->ReadyCount() > 0;
@@ -729,7 +738,8 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if ((flags & REDISMODULE_CTX_FLAGS_DENY_BLOCKING) == 0) {
       void* raw = RMAlloc(sizeof(BlockedDequeueReq));
       if (!raw) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
-      auto* req = new (raw) BlockedDequeueReq{count, std::move(worker), lease_ttl_override};
+      auto* req = new (raw) BlockedDequeueReq{
+          count, std::move(worker), lease_ttl_override, has_now, explicit_now, has_max_completed, max_completed_override};
       RedisModule_BlockClientOnKeys(ctx, DequeueReplyCb, DequeueTimeoutCb, DequeueFreeCb,
                                     static_cast<long long>(block_ms), &argv[1], 1, req);
       return REDISMODULE_OK;
@@ -1557,6 +1567,7 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   GetQueueMetrics().ticks_executed.fetch_add(1, std::memory_order_relaxed);
   RecordTickMetrics(tr);
+  g_last_tick_work = tr.TotalWork();
 
   if (TickMutated(tr)) {
     RedisModule_Replicate(ctx, "Q.TICK", "sclclcl", argv[1], "NOW", static_cast<long long>(now_ms), "LIMIT",
@@ -1753,6 +1764,14 @@ void PruneStaleQueueChunkStaging(int64_t now_ms) {
       ++it;
     }
   }
+}
+
+void ResetLastTickWork() { g_last_tick_work = 0; }
+
+uint32_t ConsumeLastTickWork() {
+  uint32_t w = g_last_tick_work;
+  g_last_tick_work = 0;
+  return w;
 }
 
 int RegisterQueueCommands(RedisModuleCtx* ctx) {

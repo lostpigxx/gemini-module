@@ -734,6 +734,130 @@ test_assert "Round-3 regressions: multi-queue RR, LIMIT 1 lease priority, reused
   assert_eq [expr {[get_mod_dag_unblocked $fd] - $before_m}] 1 "ACK INFO GeminiQueue dag_unblocked +1"
 }
 
+# 13. PR #94 Round-4 regressions: TTL dedup terminal state, timer cleanup budget, Q.GET deps order, BLOCK NOW
+test_assert "Round-4 regressions: TTL dedup terminal state, timer cleanup budget, Q.GET deps order, BLOCK NOW" {
+  # P1-1: TTL dedup preserves real terminal state (CANCELLED, DEAD, COMPLETED) after slot cleanup, COPY, and RDB restart
+  redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 500
+  set t_r4 [expr {[clock milliseconds] + 600000}]
+
+  # (a) CANCEL with KEEP_COMPLETED 0
+  redis_command $fd Q.ENQUEUE q_r4_dedup v ID xc0 DEDUP_KEY dk_c0 DEDUP_TTL 60000 KEEP_COMPLETED 0 NOW $t_r4
+  redis_command $fd Q.CANCEL q_r4_dedup xc0 NOW $t_r4
+  set rc0 [redis_command $fd Q.ENQUEUE q_r4_dedup retry DEDUP_KEY dk_c0 NOW [expr {$t_r4 + 10}]]
+  assert_eq [kv_get $rc0 id] "xc0" "cancel keep=0 dedup id"
+  assert_eq [kv_get $rc0 state] "CANCELLED" "cancel keep=0 dedup state=CANCELLED"
+  assert_eq [kv_get $rc0 duplicate] 1 "cancel keep=0 duplicate=1"
+
+  # (b) CANCEL with KEEP_COMPLETED 1 before & after terminal expiry at +500ms
+  redis_command $fd Q.ENQUEUE q_r4_dedup v ID xc1 DEDUP_KEY dk_c1 DEDUP_TTL 60000 KEEP_COMPLETED 1 NOW $t_r4
+  redis_command $fd Q.CANCEL q_r4_dedup xc1 NOW $t_r4
+  set rc1_before [redis_command $fd Q.ENQUEUE q_r4_dedup retry DEDUP_KEY dk_c1 NOW [expr {$t_r4 + 499}]]
+  assert_eq [kv_get $rc1_before state] "CANCELLED" "cancel keep=1 before eviction state=CANCELLED"
+  redis_command $fd Q.TICK q_r4_dedup NOW [expr {$t_r4 + 500}]
+  assert_eq [redis_command $fd Q.GET q_r4_dedup xc1] "(nil)" "xc1 evicted at +500ms"
+  set rc1_after [redis_command $fd Q.ENQUEUE q_r4_dedup retry DEDUP_KEY dk_c1 NOW [expr {$t_r4 + 501}]]
+  assert_eq [kv_get $rc1_after state] "CANCELLED" "cancel keep=1 after eviction state=CANCELLED"
+
+  # (c) NACK DEAD + Q.DLQ.PURGE
+  redis_command $fd Q.ENQUEUE q_r4_dedup v ID xd DEDUP_KEY dk_d DEDUP_TTL 60000 MAX_ATTEMPTS 1 NOW $t_r4
+  set dqd [redis_command $fd Q.DEQUEUE q_r4_dedup COUNT 1 NOW $t_r4]
+  redis_command $fd Q.NACK q_r4_dedup xd LEASE [kv_get [lindex $dqd 0] lease_id] DEAD NOW [expr {$t_r4 + 10}]
+  set rd_before [redis_command $fd Q.ENQUEUE q_r4_dedup retry DEDUP_KEY dk_d NOW [expr {$t_r4 + 20}]]
+  assert_eq [kv_get $rd_before state] "DEAD" "dead before purge state=DEAD"
+  assert_eq [redis_command $fd Q.DLQ.PURGE q_r4_dedup] 1 "purge dead job"
+  set rd_after [redis_command $fd Q.ENQUEUE q_r4_dedup retry DEDUP_KEY dk_d NOW [expr {$t_r4 + 30}]]
+  assert_eq [kv_get $rd_after state] "DEAD" "dead after purge state=DEAD"
+
+  # (d) Normal ACK control
+  redis_command $fd Q.ENQUEUE q_r4_dedup v ID xok DEDUP_KEY dk_ok DEDUP_TTL 60000 KEEP_COMPLETED 0 NOW $t_r4
+  set dqok [redis_command $fd Q.DEQUEUE q_r4_dedup COUNT 1 NOW $t_r4]
+  redis_command $fd Q.ACK q_r4_dedup xok LEASE [kv_get [lindex $dqok 0] lease_id] NOW [expr {$t_r4 + 10}]
+  set rok [redis_command $fd Q.ENQUEUE q_r4_dedup retry DEDUP_KEY dk_ok NOW [expr {$t_r4 + 20}]]
+  assert_eq [kv_get $rok state] "COMPLETED" "acked control state=COMPLETED"
+
+  # Verify COPY preserves exact terminal dedup states
+  assert_eq [redis_command $fd COPY q_r4_dedup q_r4_dedup_copy] 1 "COPY terminal dedup queue"
+  assert_eq [kv_get [redis_command $fd Q.ENQUEUE q_r4_dedup_copy r DEDUP_KEY dk_c0 NOW [expr {$t_r4 + 600}]] state] "CANCELLED" "COPY dk_c0=CANCELLED"
+  assert_eq [kv_get [redis_command $fd Q.ENQUEUE q_r4_dedup_copy r DEDUP_KEY dk_c1 NOW [expr {$t_r4 + 600}]] state] "CANCELLED" "COPY dk_c1=CANCELLED"
+  assert_eq [kv_get [redis_command $fd Q.ENQUEUE q_r4_dedup_copy r DEDUP_KEY dk_d NOW [expr {$t_r4 + 600}]] state] "DEAD" "COPY dk_d=DEAD"
+  assert_eq [kv_get [redis_command $fd Q.ENQUEUE q_r4_dedup_copy r DEDUP_KEY dk_ok NOW [expr {$t_r4 + 600}]] state] "COMPLETED" "COPY dk_ok=COMPLETED"
+
+  # P2-3: Q.GET deps preserves input order [z b a] across COPY and RDB restart
+  redis_command $fd Q.ENQUEUE q_r4_deps p ID z
+  redis_command $fd Q.ENQUEUE q_r4_deps p ID b
+  redis_command $fd Q.ENQUEUE q_r4_deps p ID a
+  redis_command $fd Q.ENQUEUE q_r4_deps c ID child_zba DEPENDS_ON 3 z b a
+  assert_eq [kv_get [redis_command $fd Q.GET q_r4_deps child_zba] deps] [list z b a] "orig Q.GET deps preserves (z b a)"
+  assert_eq [redis_command $fd COPY q_r4_deps q_r4_deps_copy] 1 "COPY deps queue"
+  assert_eq [kv_get [redis_command $fd Q.GET q_r4_deps_copy child_zba] deps] [list z b a] "COPY Q.GET deps preserves (z b a)"
+
+  # Save RDB, restart, verify both P1-1 terminal dedup states and P2-3 deps order
+  assert_eq [redis_command $fd SAVE] "OK" "RDB save round-4 queues"
+  close $fd
+  stop_server $pid
+  set pid [start_server $bin $mod_path $port $tmpdir [list --GeminiQueue.tick-interval-ms 25]]
+  set fd [redis_connect 127.0.0.1 $port]
+  assert_eq [kv_get [redis_command $fd Q.ENQUEUE q_r4_dedup r DEDUP_KEY dk_c0 NOW [expr {$t_r4 + 700}]] state] "CANCELLED" "RDB dk_c0=CANCELLED"
+  assert_eq [kv_get [redis_command $fd Q.ENQUEUE q_r4_dedup r DEDUP_KEY dk_c1 NOW [expr {$t_r4 + 700}]] state] "CANCELLED" "RDB dk_c1=CANCELLED"
+  assert_eq [kv_get [redis_command $fd Q.ENQUEUE q_r4_dedup r DEDUP_KEY dk_d NOW [expr {$t_r4 + 700}]] state] "DEAD" "RDB dk_d=DEAD"
+  assert_eq [kv_get [redis_command $fd Q.ENQUEUE q_r4_dedup r DEDUP_KEY dk_ok NOW [expr {$t_r4 + 700}]] state] "COMPLETED" "RDB dk_ok=COMPLETED"
+  assert_eq [kv_get [redis_command $fd Q.GET q_r4_deps child_zba] deps] [list z b a] "RDB Q.GET deps preserves (z b a)"
+
+  # P2-4: Blocking Q.DEQUEUE with explicit NOW preserves explicit NOW on wakeup (matches immediate dequeue)
+  set t_blk [expr {[clock milliseconds] + 600000}]
+  redis_command $fd Q.ENQUEUE q_r4_imm p ID imm1 NOW $t_blk
+  set r_imm [redis_command $fd Q.DEQUEUE q_r4_imm LEASE_TTL 1000 NOW $t_blk]
+  assert_eq [expr {[kv_get [lindex $r_imm 0] lease_expire_at_ms] - $t_blk}] 1000 "immediate dequeue lease_expire_at_ms == T+1000"
+
+  set fd_bnow [redis_connect 127.0.0.1 $port]
+  redis_send_raw $fd_bnow Q.DEQUEUE q_r4_blk BLOCK 2000 LEASE_TTL 1000 NOW $t_blk
+  after 80
+  redis_command $fd Q.ENQUEUE q_r4_blk p ID blk1 NOW $t_blk
+  set r_blk [lindex [redis_read_reply_typed $fd_bnow] 1]
+  close $fd_bnow
+  assert_eq [llength $r_blk] 1 "blocked dequeue with NOW woken"
+  assert_eq [expr {[kv_get [lindex $r_blk 0] lease_expire_at_ms] - $t_blk}] 1000 "blocked dequeue preserves explicit NOW (lease_expire_at_ms == T+1000)"
+
+  # P2-2: Timer round budget strictly bounds combined terminal + dedup cleanup across multiple queues
+  redis_command $fd FLUSHALL
+  redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 200
+  redis_command $fd CONFIG SET GeminiQueue.tick-batch-limit 128
+  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 800
+  for {set i 0} {$i < 64} {incr i} {
+    redis_command $fd Q.ENQUEUE q_bgt_0 "p$i" ID "j$i" DEDUP_KEY "dk$i" DEDUP_TTL 200 KEEP_COMPLETED 1
+    redis_command $fd Q.CANCEL q_bgt_0 "j$i"
+  }
+  for {set q 1} {$q < 32} {incr q} {
+    redis_command $fd COPY q_bgt_0 "q_bgt_$q"
+  }
+  # Wait for items to expire and let exactly 1 timer tick run
+  set ticks_before 0
+  regexp {ticks_executed:([0-9]+)} [redis_command $fd INFO GeminiQueue] -> ticks_before
+  for {set iter 0} {$iter < 40} {incr iter} {
+    after 50
+    set ticks_now 0
+    regexp {ticks_executed:([0-9]+)} [redis_command $fd INFO GeminiQueue] -> ticks_now
+    if {$ticks_now > $ticks_before} { break }
+  }
+  # Immediately freeze timer so we inspect the exact single-round work
+  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 5000
+  set rem_terms 0
+  set rem_dedups 0
+  for {set q 0} {$q < 32} {incr q} {
+    set qi [redis_command $fd Q.INFO "q_bgt_$q"]
+    incr rem_terms [kv_get $qi cancelled]
+    incr rem_dedups [kv_get $qi dedup_entries]
+  }
+  set cleaned_terms [expr {32 * 64 - $rem_terms}]
+  set cleaned_dedups [expr {32 * 64 - $rem_dedups}]
+  set cleaned_total [expr {$cleaned_terms + $cleaned_dedups}]
+  assert_true {$cleaned_terms > 0 && $cleaned_dedups > 0} "both terminal and dedup cleanup made progress ($cleaned_terms, $cleaned_dedups)"
+  assert_true {$cleaned_total <= 128} "single timer round cleanup strictly <= tick-batch-limit=128 (got $cleaned_total = $cleaned_terms + $cleaned_dedups)"
+  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 25
+  redis_command $fd CONFIG SET GeminiQueue.tick-batch-limit 256
+  redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 3600000
+}
+
 close $fd
 stop_server $pid
 file delete -force $tmpdir

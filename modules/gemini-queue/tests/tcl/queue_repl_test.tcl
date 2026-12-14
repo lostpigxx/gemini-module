@@ -316,6 +316,44 @@ test_assert "Reused job ID TTL dedup state matches after PSYNC and replica promo
   }
 }
 
+test_assert "Q.GET deps order and CANCEL/DEAD TTL dedup states match across full PSYNC" {
+  # Re-attach replica to master to force a fresh full PSYNC
+  redis_command $mfd Q.ENQUEUE q_r4_repl_deps p ID z
+  redis_command $mfd Q.ENQUEUE q_r4_repl_deps p ID b
+  redis_command $mfd Q.ENQUEUE q_r4_repl_deps p ID a
+  redis_command $mfd Q.ENQUEUE q_r4_repl_deps c ID child_zba DEPENDS_ON 3 z b a
+
+  redis_command $mfd Q.ENQUEUE q_r4_repl_dedup v ID xc DEDUP_KEY dk_c DEDUP_TTL 60000 KEEP_COMPLETED 0
+  redis_command $mfd Q.CANCEL q_r4_repl_dedup xc
+  redis_command $mfd Q.ENQUEUE q_r4_repl_dedup v ID xd DEDUP_KEY dk_d DEDUP_TTL 60000 MAX_ATTEMPTS 1
+  set dq [redis_command $mfd Q.DEQUEUE q_r4_repl_dedup]
+  redis_command $mfd Q.NACK q_r4_repl_dedup xd LEASE [kv_get [lindex $dq 0] lease_id] DEAD
+  redis_command $mfd Q.DLQ.PURGE q_r4_repl_dedup
+
+  redis_command $rfd REPLICAOF 127.0.0.1 $mport
+  wait_for_sync $mfd $rfd
+  assert_digest_match $mfd $rfd q_r4_repl_deps "deps order full PSYNC"
+  assert_digest_match $mfd $rfd q_r4_repl_dedup "terminal dedup full PSYNC"
+
+  set m_deps [kv_get [redis_command $mfd Q.GET q_r4_repl_deps child_zba] deps]
+  set r_deps [kv_get [redis_command $rfd Q.GET q_r4_repl_deps child_zba] deps]
+  if {$m_deps ne [list z b a] || $r_deps ne [list z b a]} {
+    error "Q.GET deps mismatch across PSYNC: master=$m_deps replica=$r_deps"
+  }
+
+  redis_command $rfd REPLICAOF NO ONE
+  set m_c [redis_command $mfd Q.ENQUEUE q_r4_repl_dedup r DEDUP_KEY dk_c]
+  set r_c [redis_command $rfd Q.ENQUEUE q_r4_repl_dedup r DEDUP_KEY dk_c]
+  if {[kv_get $m_c state] ne "CANCELLED" || [kv_get $r_c state] ne "CANCELLED"} {
+    error "CANCELLED dedup mismatch after PSYNC promotion: master=$m_c replica=$r_c"
+  }
+  set m_d [redis_command $mfd Q.ENQUEUE q_r4_repl_dedup r DEDUP_KEY dk_d]
+  set r_d [redis_command $rfd Q.ENQUEUE q_r4_repl_dedup r DEDUP_KEY dk_d]
+  if {[kv_get $m_d state] ne "DEAD" || [kv_get $r_d state] ne "DEAD"} {
+    error "DEAD dedup mismatch after PSYNC promotion: master=$m_d replica=$r_d"
+  }
+}
+
 close $mfd
 close $rfd
 stop_server $mpid

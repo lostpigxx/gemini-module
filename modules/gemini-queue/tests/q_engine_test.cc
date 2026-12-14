@@ -904,5 +904,161 @@ TEST(QueueEngineTest, FailedParentUnblockingDelayedChildReportsUnblockedDelayed)
   EXPECT_EQ(q.Counts().delayed, 3u);
 }
 
+TEST(QueueEngineTest, TtlDedupPreservesRealTerminalStateAfterCleanup) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+  lim.completed_ttl_ms = 500;
+
+  // 1) CANCEL with KEEP_COMPLETED=0
+  {
+    EnqueueOpts o;
+    o.job_id = "x_c0";
+    o.dedup_key = "dk_c0";
+    o.dedup_ttl_ms = 60000;
+    o.keep_completed = false;
+    ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Cancel("x_c0", false, 1010, lim).err, QErr::kOk);
+    EXPECT_FALSE(q.GetJob("x_c0", nullptr));
+
+    EnqueueOpts retry;
+    retry.dedup_key = "dk_c0";
+    auto r = q.Enqueue(retry, 1020, lim);
+    EXPECT_EQ(r.err, QErr::kOk);
+    EXPECT_TRUE(r.is_duplicate);
+    EXPECT_EQ(r.job_id, "x_c0");
+    EXPECT_EQ(r.state, JobState::kCancelled);
+  }
+
+  // 2) CANCEL with KEEP_COMPLETED=1 -> before and after terminal eviction at +500ms
+  {
+    EnqueueOpts o;
+    o.job_id = "x_c1";
+    o.dedup_key = "dk_c1";
+    o.dedup_ttl_ms = 60000;
+    o.keep_completed = true;
+    ASSERT_EQ(q.Enqueue(o, 2000, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Cancel("x_c1", false, 2000, lim).err, QErr::kOk);
+
+    EnqueueOpts retry;
+    retry.dedup_key = "dk_c1";
+    auto r_before = q.Enqueue(retry, 2499, lim);
+    EXPECT_TRUE(r_before.is_duplicate);
+    EXPECT_EQ(r_before.state, JobState::kCancelled);
+
+    auto tr = q.Tick(2500, 10, lim);
+    EXPECT_EQ(tr.terminals_evicted, 1u);
+    EXPECT_FALSE(q.GetJob("x_c1", nullptr));
+
+    auto r_after = q.Enqueue(retry, 2501, lim);
+    EXPECT_TRUE(r_after.is_duplicate);
+    EXPECT_EQ(r_after.job_id, "x_c1");
+    EXPECT_EQ(r_after.state, JobState::kCancelled);
+  }
+
+  // 3) NACK DEAD + DLQ.PURGE -> before and after purge
+  {
+    EnqueueOpts o;
+    o.job_id = "x_dead";
+    o.dedup_key = "dk_dead";
+    o.dedup_ttl_ms = 60000;
+    o.max_attempts = 1;
+    ASSERT_EQ(q.Enqueue(o, 3000, lim).err, QErr::kOk);
+    auto dq = q.Dequeue(1, "w", 0, 3000, lim);
+    ASSERT_EQ(dq.size(), 1u);
+    ASSERT_EQ(q.Nack("x_dead", dq[0].lease_id, true, "err", -1, true, 3010, lim).err, QErr::kOk);
+
+    EnqueueOpts retry;
+    retry.dedup_key = "dk_dead";
+    auto r_before = q.Enqueue(retry, 3020, lim);
+    EXPECT_TRUE(r_before.is_duplicate);
+    EXPECT_EQ(r_before.state, JobState::kDead);
+
+    EXPECT_EQ(q.DlqPurge(1), 1u);
+    EXPECT_FALSE(q.GetJob("x_dead", nullptr));
+
+    auto r_after = q.Enqueue(retry, 3030, lim);
+    EXPECT_TRUE(r_after.is_duplicate);
+    EXPECT_EQ(r_after.job_id, "x_dead");
+    EXPECT_EQ(r_after.state, JobState::kDead);
+  }
+
+  // 4) Normal ACK with KEEP_COMPLETED=0 -> returns COMPLETED
+  {
+    EnqueueOpts o;
+    o.job_id = "x_ok";
+    o.dedup_key = "dk_ok";
+    o.dedup_ttl_ms = 60000;
+    o.keep_completed = false;
+    ASSERT_EQ(q.Enqueue(o, 4000, lim).err, QErr::kOk);
+    auto dq = q.Dequeue(1, "w", 0, 4000, lim);
+    ASSERT_EQ(dq.size(), 1u);
+    ASSERT_EQ(q.Ack("x_ok", dq[0].lease_id, true, "", 4010, lim).err, QErr::kOk);
+
+    EnqueueOpts retry;
+    retry.dedup_key = "dk_ok";
+    auto r = q.Enqueue(retry, 4020, lim);
+    EXPECT_TRUE(r.is_duplicate);
+    EXPECT_EQ(r.job_id, "x_ok");
+    EXPECT_EQ(r.state, JobState::kCompleted);
+  }
+}
+
+TEST(QueueEngineTest, TickSharesBudgetAcrossTransitionsTerminalsAndDedup) {
+  QueueLimits lim = DefaultLimits();
+  lim.completed_ttl_ms = 100;
+
+  // Case A: Expired terminals + expired dedups share budget strictly (never 2x budget)
+  {
+    QueueEngine q;
+    for (int i = 0; i < 20; ++i) {
+      EnqueueOpts o;
+      o.job_id = "c_" + std::to_string(i);
+      o.dedup_key = "dk_" + std::to_string(i);
+      o.dedup_ttl_ms = 100;
+      o.keep_completed = true;
+      ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+      ASSERT_EQ(q.Cancel(o.job_id, false, 1000, lim).err, QErr::kOk);
+    }
+
+    auto tr = q.Tick(1100, 8, lim);
+    EXPECT_EQ(tr.TotalWork(), 8u);
+    EXPECT_EQ(tr.terminals_evicted, 4u);
+    EXPECT_EQ(tr.dedups_expired, 4u);
+
+    // At LIMIT 1, terminal eviction and dedup expiry strictly alternate (zero starvation)
+    auto s1 = q.Tick(1100, 1, lim);
+    auto s2 = q.Tick(1100, 1, lim);
+    EXPECT_EQ(s1.TotalWork(), 1u);
+    EXPECT_EQ(s2.TotalWork(), 1u);
+    EXPECT_EQ(s1.terminals_evicted + s2.terminals_evicted, 1u);
+    EXPECT_EQ(s1.dedups_expired + s2.dedups_expired, 1u);
+  }
+
+  // Case B: Transitions + expired terminals + expired dedups all make progress within shared budget
+  {
+    QueueEngine q;
+    for (int i = 0; i < 20; ++i) {
+      EnqueueOpts c;
+      c.job_id = "tc_" + std::to_string(i);
+      c.dedup_key = "tdk_" + std::to_string(i);
+      c.dedup_ttl_ms = 100;
+      c.keep_completed = true;
+      ASSERT_EQ(q.Enqueue(c, 1000, lim).err, QErr::kOk);
+      ASSERT_EQ(q.Cancel(c.job_id, false, 1000, lim).err, QErr::kOk);
+
+      EnqueueOpts d;
+      d.job_id = "del_" + std::to_string(i);
+      d.delay_ms = 100;
+      ASSERT_EQ(q.Enqueue(d, 1000, lim).err, QErr::kOk);
+    }
+
+    auto tr = q.Tick(1100, 16, lim);
+    EXPECT_EQ(tr.TotalWork(), 16u);
+    EXPECT_GT(tr.delayed_promoted, 0u);
+    EXPECT_GT(tr.terminals_evicted, 0u);
+    EXPECT_GT(tr.dedups_expired, 0u);
+  }
+}
+
 }  // namespace
 }  // namespace gemini_queue

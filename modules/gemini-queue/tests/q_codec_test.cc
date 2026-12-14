@@ -441,5 +441,81 @@ TEST(QueueCodecTest, ReusedJobIdPreservesTtlDedupStateAcrossCloneAndCodecReload)
   RMFree(q_clone);
 }
 
+TEST(QueueCodecTest, TtlDedupTerminalStateAndDepsOrderSurviveCloneAndCodecReload) {
+  QueueEngine q1;
+  QueueLimits lim = TestLimits();
+
+  // Cancelled (KEEP_COMPLETED=0) with TTL dedup
+  EnqueueOpts c0;
+  c0.job_id = "xc";
+  c0.dedup_key = "dk_c";
+  c0.dedup_ttl_ms = 60000;
+  c0.keep_completed = false;
+  ASSERT_EQ(q1.Enqueue(c0, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q1.Cancel("xc", false, 1010, lim).err, QErr::kOk);
+
+  // Dead-lettered + DLQ purged with TTL dedup
+  EnqueueOpts d0;
+  d0.job_id = "xd";
+  d0.dedup_key = "dk_d";
+  d0.dedup_ttl_ms = 60000;
+  d0.max_attempts = 1;
+  ASSERT_EQ(q1.Enqueue(d0, 1020, lim).err, QErr::kOk);
+  auto dq = q1.Dequeue(1, "w", 0, 1020, lim);
+  ASSERT_EQ(dq.size(), 1u);
+  ASSERT_EQ(q1.Nack("xd", dq[0].lease_id, true, "fail", -1, true, 1030, lim).err, QErr::kOk);
+  ASSERT_EQ(q1.DlqPurge(1), 1u);
+
+  // Unsorted DEPENDS_ON order: z, b, a
+  for (const char* pid : {"z", "b", "a"}) {
+    EnqueueOpts p;
+    p.job_id = pid;
+    ASSERT_EQ(q1.Enqueue(p, 1040, lim).err, QErr::kOk);
+  }
+  EnqueueOpts child;
+  child.job_id = "child_zba";
+  child.depends_on = {"z", "b", "a"};
+  ASSERT_EQ(q1.Enqueue(child, 1050, lim).err, QErr::kOk);
+
+  QueueEngine* q_clone = q1.Clone();
+  ASSERT_NE(q_clone, nullptr);
+
+  std::string enc;
+  EncodeQueue(q1, &enc);
+  QueueEngine q_dec;
+  ASSERT_EQ(DecodeQueue(enc, &q_dec), QErr::kOk);
+
+  uint8_t d_orig[16], d_clone[16], d_dec[16];
+  ComputeCanonicalDigest(q1, d_orig);
+  ComputeCanonicalDigest(*q_clone, d_clone);
+  ComputeCanonicalDigest(q_dec, d_dec);
+  EXPECT_EQ(std::memcmp(d_orig, d_clone, 16), 0);
+  EXPECT_EQ(std::memcmp(d_orig, d_dec, 16), 0);
+
+  const std::vector<std::string> expected_deps = {"z", "b", "a"};
+  for (QueueEngine* qp : {&q1, q_clone, &q_dec}) {
+    JobSnapshot snap;
+    ASSERT_TRUE(qp->GetJob("child_zba", &snap));
+    EXPECT_EQ(snap.deps, expected_deps);
+
+    EnqueueOpts rc;
+    rc.dedup_key = "dk_c";
+    auto res_c = qp->Enqueue(rc, 1060, lim);
+    EXPECT_TRUE(res_c.is_duplicate);
+    EXPECT_EQ(res_c.job_id, "xc");
+    EXPECT_EQ(res_c.state, JobState::kCancelled);
+
+    EnqueueOpts rd;
+    rd.dedup_key = "dk_d";
+    auto res_d = qp->Enqueue(rd, 1060, lim);
+    EXPECT_TRUE(res_d.is_duplicate);
+    EXPECT_EQ(res_d.job_id, "xd");
+    EXPECT_EQ(res_d.state, JobState::kDead);
+  }
+
+  q_clone->~QueueEngine();
+  RMFree(q_clone);
+}
+
 }  // namespace
 }  // namespace gemini_queue

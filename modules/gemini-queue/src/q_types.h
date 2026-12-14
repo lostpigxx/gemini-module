@@ -216,6 +216,7 @@ struct TickResult {
     return delayed_promoted + leases_requeued_ready + leases_requeued_delayed + leases_dead_lettered + cascaded_dead +
            unblocked_ready + unblocked_delayed;
   }
+  uint32_t TotalWork() const { return TotalTransitions() + terminals_evicted + dedups_expired; }
   bool AnyBecameReady() const { return delayed_promoted > 0 || leases_requeued_ready > 0 || unblocked_ready > 0; }
 };
 

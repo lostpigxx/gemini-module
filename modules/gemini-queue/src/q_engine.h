@@ -63,6 +63,7 @@ struct DedupRecord {
   uint32_t gen = 0;
   uint64_t job_create_seq = 0;  // Original job's create_seq; 0 or mismatch => original job freed/replaced
   int64_t expire_at_ms = 0;     // 0 => bound to job's non-terminal lifecycle
+  JobState last_known_state = JobState::kCompleted;  // Preserved terminal state when original slot is freed
   RmString job_id;
 };
 
@@ -155,11 +156,16 @@ class QueueEngine {
     }
   }
 
+  JobState EffectiveDedupState(const DedupRecord& rec) const {
+    return IsValidRef(rec.slot_id, rec.gen) ? slots_[rec.slot_id].job.state : rec.last_known_state;
+  }
+
   // Used by codec decoder to reconstruct engine cleanly
   void ResetForDecode(bool paused, uint64_t next_job_seq, uint64_t next_create_seq, uint64_t next_ready_seq,
                       uint64_t next_lease_id, uint64_t next_dlq_seq, const QueueStats& stats);
   QErr LoadDecodedJob(JobRecord&& job);
-  void LoadDecodedDedup(RmString&& key, int64_t expire_at_ms, uint64_t job_create_seq, RmString&& job_id);
+  void LoadDecodedDedup(RmString&& key, int64_t expire_at_ms, uint64_t job_create_seq, JobState last_known_state,
+                        RmString&& job_id);
   QErr FinalizeDecode();
 
   // Internal heap diagnostics (for tests)
