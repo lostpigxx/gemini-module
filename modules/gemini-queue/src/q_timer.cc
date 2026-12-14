@@ -14,25 +14,19 @@ namespace gemini_queue {
 
 namespace {
 
-struct TrackedKey {
-  int db = 0;
-  std::string key;
-  bool operator==(const TrackedKey& o) const { return db == o.db && key == o.key; }
-};
-
 struct TrackedKeyHash {
-  size_t operator()(const TrackedKey& k) const {
+  size_t operator()(const TrackedQueueId& k) const {
     return std::hash<int>{}(k.db) ^ (std::hash<std::string>{}(k.key) << 1);
   }
 };
 
-std::unordered_map<TrackedKey, int64_t, TrackedKeyHash>& GetTrackedQueues() {
-  static std::unordered_map<TrackedKey, int64_t, TrackedKeyHash> registry;
+std::unordered_map<TrackedQueueId, int64_t, TrackedKeyHash>& GetTrackedQueues() {
+  static std::unordered_map<TrackedQueueId, int64_t, TrackedKeyHash> registry;
   return registry;
 }
 
 bool g_timer_armed = false;
-size_t g_rr_cursor = 0;
+TimerRoundRobin g_rr;
 
 void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/);
 
@@ -65,7 +59,7 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
     return;
   }
 
-  std::vector<TrackedKey> due_keys;
+  std::vector<TrackedQueueId> due_keys;
   for (const auto& [tk, wake_ms] : reg) {
     if (wake_ms <= now_ms) {
       due_keys.push_back(tk);
@@ -73,18 +67,19 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   }
 
   if (!due_keys.empty()) {
-    // Rotate starting offset across ticks and split budget fairly so no single busy queue starves others
+    // Sort due keys canonically and resume immediately after the last visited queue from the previous tick.
     size_t n_due = due_keys.size();
-    size_t start_idx = g_rr_cursor % n_due;
-    g_rr_cursor = (start_idx + 1) % n_due;
+    size_t start_idx = g_rr.PrepareOrder(&due_keys);
 
     int orig_db = RedisModule_GetSelectedDb(ctx);
     int cur_db = orig_db;
     uint32_t budget = GetQueueConfig().tick_batch_limit.load(std::memory_order_relaxed);
     if (budget == 0) budget = kDefaultTickBatchLimit;
 
+    size_t visited = 0;
     for (size_t step = 0; step < n_due && budget > 0; ++step) {
-      const TrackedKey& tk = due_keys[(start_idx + step) % n_due];
+      visited = step + 1;
+      const TrackedQueueId& tk = due_keys[(start_idx + step) % n_due];
       size_t remaining_keys = n_due - step;
       uint32_t key_budget = std::max<uint32_t>(1, budget / static_cast<uint32_t>(remaining_keys));
 
@@ -142,6 +137,8 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
       RedisModule_FreeString(ctx, kstr);
     }
 
+    g_rr.Advance(due_keys, start_idx, visited);
+
     if (cur_db != orig_db) {
       RedisModule_SelectDb(ctx, orig_db);
     }
@@ -154,7 +151,7 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
 
 void TrackQueueKey(int db_id, std::string_view key, int64_t next_wake_ms) {
   if (db_id < 0) return;
-  TrackedKey tk{db_id, std::string(key)};
+  TrackedQueueId tk{db_id, std::string(key)};
   auto& reg = GetTrackedQueues();
   if (next_wake_ms == std::numeric_limits<int64_t>::max()) {
     reg.erase(tk);
@@ -165,13 +162,14 @@ void TrackQueueKey(int db_id, std::string_view key, int64_t next_wake_ms) {
 
 void UntrackQueueKey(int db_id, std::string_view key) {
   if (db_id < 0) return;
-  GetTrackedQueues().erase(TrackedKey{db_id, std::string(key)});
+  GetTrackedQueues().erase(TrackedQueueId{db_id, std::string(key)});
 }
 
 void ClearTrackedQueues(int db_id) {
   auto& reg = GetTrackedQueues();
   if (db_id < 0) {
     reg.clear();
+    g_rr.Reset();
     return;
   }
   for (auto it = reg.begin(); it != reg.end();) {
@@ -185,9 +183,9 @@ void ClearTrackedQueues(int db_id) {
 
 void SwapTrackedQueues(int db1, int db2) {
   auto& reg = GetTrackedQueues();
-  std::unordered_map<TrackedKey, int64_t, TrackedKeyHash> updated;
+  std::unordered_map<TrackedQueueId, int64_t, TrackedKeyHash> updated;
   for (auto& [k, v] : reg) {
-    TrackedKey nk = k;
+    TrackedQueueId nk = k;
     if (nk.db == db1) {
       nk.db = db2;
     } else if (nk.db == db2) {

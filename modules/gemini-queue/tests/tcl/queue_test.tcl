@@ -437,9 +437,9 @@ test_assert "RDB SAVE and restart recovery with DEBUG DIGEST parity" {
 
 # 10. Pure-command multi-chunk AOF BGREWRITEAOF (Q.LOADCHUNK >64 KB, aof-use-rdb-preamble=no) + Restart
 test_assert "Pure-command multi-chunk BGREWRITEAOF (>64 KB Q.LOADCHUNK) and AOF reload parity" {
-  # Build a >64 KB queue to exercise multi-chunk Q.LOADCHUNK AOF rewrite & replay
+  # Build a >130 KB queue to exercise >=3 Q.LOADCHUNK chunks on a single key during pure-command AOF rewrite & replay
   set big_payload [string repeat "x" 1200]
-  for {set i 0} {$i < 70} {incr i} {
+  for {set i 0} {$i < 100} {incr i} {
     redis_command $fd Q.ENQUEUE q_big_aof $big_payload ID "big_$i"
   }
   set pre_digest [redis_command $fd DEBUG DIGEST-VALUE q_big_aof]
@@ -456,12 +456,27 @@ test_assert "Pure-command multi-chunk BGREWRITEAOF (>64 KB Q.LOADCHUNK) and AOF 
   close $fd
   stop_server $pid
 
+  # Inspect the rewritten pure-command AOF base file directly and assert single-key chunk count >= 2
+  set aof_files [glob -nocomplain "$tmpdir/appendonlydir/*.base.aof" "$tmpdir/appendonly.aof"]
+  assert_true {[llength $aof_files] >= 1} "rewritten base AOF file exists"
+  set big_key_chunks 0
+  foreach af $aof_files {
+    set fh [open $af r]
+    fconfigure $fh -translation binary
+    set content [read $fh]
+    close $fh
+    set matches [regexp -all -inline {Q\.LOADCHUNK\r\n\$9\r\nq_big_aof\r\n} $content]
+    incr big_key_chunks [llength $matches]
+  }
+  assert_true {$big_key_chunks >= 2} "single key q_big_aof emitted >=2 Q.LOADCHUNK commands in AOF (got $big_key_chunks)"
+
   # Delete dump.rdb so reload MUST come purely from multi-chunk Q.LOADCHUNK AOF commands
   file delete -force "$tmpdir/dump.rdb"
   set pid [start_server $bin $mod_path $port $tmpdir [list --appendonly yes --aof-use-rdb-preamble no --GeminiQueue.tick-interval-ms 25]]
   set fd [redis_connect 127.0.0.1 $port]
   assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_big_aof] $pre_digest "multi-chunk >64KB digest preserved after pure AOF reload"
   assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_persist] $pre_persist_digest "q_persist digest preserved after pure AOF reload"
+  assert_eq [kv_get [redis_command $fd Q.INFO q_big_aof] ready] 100 "all 100 jobs restored from multi-chunk AOF"
   set mod_info [redis_command $fd INFO GeminiQueue]
   assert_true {[regexp {loadchunks_executed:([0-9]+)} $mod_info -> lc] && $lc >= 2} "multi-chunk Q.LOADCHUNK executed on AOF reload"
 }
@@ -537,43 +552,186 @@ test_assert "Review regressions: DEPENDS_ON overflow, orphan key, COPY/RENAME ti
   assert_true {[catch {redis_command $fd Q.ENQUEUE q_r2 "x" DEDUP_KEY k DEDUP_TTL 1 NOW -2}]} "expire=-1 rejected"
   assert_true {[catch {redis_command $fd Q.ENQUEUE q_r2 "x" DEDUP_KEY k DEDUP_TTL 2 NOW -2}]} "expire=0 rejected"
 
-  # Cross-DB MOVE preserves timer tracking and wakes blocked consumer in DB 1
+  # Cross-DB MOVE preserves timer tracking: verify via read-only Q.INFO polling (no Q.DEQUEUE inline tick)
+  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 25
   redis_command $fd Q.ENQUEUE q_move "mv_payload" ID mv1 DELAY 120
   assert_eq [redis_command $fd MOVE q_move 1] 1 "MOVE to DB 1"
   set fd_db1 [redis_connect 127.0.0.1 $port]
   redis_command $fd_db1 SELECT 1
-  redis_send_raw $fd_db1 Q.DEQUEUE q_move BLOCK 3000 WORKER w_db1
-  set woken_mv [lindex [redis_read_reply_typed $fd_db1] 1]
-  assert_eq [llength $woken_mv] 1 "moved queue in DB 1 woken by timer"
-  assert_eq [kv_get [lindex $woken_mv 0] id] "mv1" "got mv1 in DB 1"
+  set ok_move 0
+  for {set i 0} {$i < 30} {incr i} {
+    after 40
+    if {[kv_get [redis_command $fd_db1 Q.INFO q_move] ready] == 1} {
+      set ok_move 1
+      break
+    }
+  }
+  assert_true {$ok_move} "moved queue in DB 1 promoted to READY by timer (read-only Q.INFO poll)"
+  set dq_mv [redis_command $fd_db1 Q.DEQUEUE q_move COUNT 1 WORKER w_db1]
+  assert_eq [llength $dq_mv] 1 "dequeued mv1 in DB 1"
+  assert_eq [kv_get [lindex $dq_mv 0] id] "mv1" "got mv1 in DB 1"
   close $fd_db1
 
-  # Empty-string queue key COPY (as destination) + RDB restart reload both wake blocked consumers via timer
+  # Empty-string queue key COPY (as destination) + RDB restart reload: verify via read-only Q.INFO polling
   redis_command $fd DEL ""
   redis_command $fd Q.ENQUEUE q_src_for_empty "empty_copy_payload" ID ec1 DELAY 120
   assert_eq [redis_command $fd COPY q_src_for_empty ""] 1 "COPY to empty-string key"
-  set fd_ecopy [redis_connect 127.0.0.1 $port]
-  redis_send_raw $fd_ecopy Q.DEQUEUE "" BLOCK 3000 WORKER w_ecopy
-  set woken_ecopy [lindex [redis_read_reply_typed $fd_ecopy] 1]
-  assert_eq [llength $woken_ecopy] 1 "empty-string key woken by timer after COPY"
-  assert_eq [kv_get [lindex $woken_ecopy 0] id] "ec1" "got ec1 after COPY"
-  close $fd_ecopy
+  set ok_ecopy 0
+  for {set i 0} {$i < 30} {incr i} {
+    after 40
+    if {[kv_get [redis_command $fd Q.INFO ""] ready] == 1} {
+      set ok_ecopy 1
+      break
+    }
+  }
+  assert_true {$ok_ecopy} "empty-string key promoted to READY by timer after COPY (read-only Q.INFO poll)"
 
   redis_command $fd DEL ""
   redis_command $fd Q.ENQUEUE "" "empty_rdb_payload" ID er1 DELAY 250
   assert_eq [redis_command $fd SAVE] "OK" "RDB save empty key"
-  # Restart server (RDB only) and verify empty-string key wakes blocked consumer after reload
+  # Restart server (RDB only) and verify empty-string key promotes via timer (read-only Q.INFO poll)
   close $fd
   stop_server $pid
   file delete -force "$tmpdir/appendonlydir" "$tmpdir/appendonly.aof"
   set pid [start_server $bin $mod_path $port $tmpdir [list --GeminiQueue.tick-interval-ms 25]]
   set fd [redis_connect 127.0.0.1 $port]
-  set fd_empty2 [redis_connect 127.0.0.1 $port]
-  redis_send_raw $fd_empty2 Q.DEQUEUE "" BLOCK 3000 WORKER w_empty_rdb
-  set woken_empty_rdb [lindex [redis_read_reply_typed $fd_empty2] 1]
-  assert_eq [llength $woken_empty_rdb] 1 "empty-string key woken by timer after RDB restart"
-  assert_eq [kv_get [lindex $woken_empty_rdb 0] id] "er1" "got er1 after RDB restart"
-  close $fd_empty2
+  set ok_erdb 0
+  for {set i 0} {$i < 40} {incr i} {
+    after 40
+    if {[kv_get [redis_command $fd Q.INFO ""] ready] == 1} {
+      set ok_erdb 1
+      break
+    }
+  }
+  assert_true {$ok_erdb} "empty-string key promoted to READY by timer after RDB restart (read-only Q.INFO poll)"
+}
+
+# 12. PR #94 Round-3 regressions: multi-queue RR, single-step lease priority, reused-ID dedup state, DAG delayed metrics
+test_assert "Round-3 regressions: multi-queue RR, LIMIT 1 lease priority, reused-ID dedup, failed-parent delayed metrics" {
+  # P1-1: 120 due queues with tick-batch-limit=32 and tick-interval-ms=25 must ALL get ready>=1 quickly (4 ticks ~100ms)
+  redis_command $fd CONFIG SET GeminiQueue.tick-batch-limit 32
+  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 25
+  for {set j 0} {$j < 5} {incr j} {
+    redis_command $fd Q.ENQUEUE q_rr_0 "p$j" ID "j$j" DELAY 150
+  }
+  for {set k 1} {$k < 120} {incr k} {
+    redis_command $fd COPY q_rr_0 "q_rr_$k"
+  }
+  set all_rr_ready 0
+  for {set iter 0} {$iter < 40} {incr iter} {
+    after 50
+    set ready_queues 0
+    for {set k 0} {$k < 120} {incr k} {
+      if {[kv_get [redis_command $fd Q.INFO "q_rr_$k"] ready] >= 1} {
+        incr ready_queues
+      }
+    }
+    if {$ready_queues == 120} {
+      set all_rr_ready 1
+      break
+    }
+  }
+  assert_true {$all_rr_ready} "all 120 queues promoted within 4 RR ticks (no repeated-prefix starvation)"
+  redis_command $fd CONFIG SET GeminiQueue.tick-batch-limit 256
+
+  # P1-2: Explicit-time single-step Q.TICK LIMIT 1 prioritizes earlier-expiring lease over delayed backlog
+  set t0 [expr {[clock milliseconds] + 600000}]
+  redis_command $fd Q.ENQUEUE q_r3_tick "act" ID act1 MAX_ATTEMPTS 1 NOW $t0
+  redis_command $fd Q.DEQUEUE q_r3_tick COUNT 1 LEASE_TTL 100 NOW $t0
+  for {set i 0} {$i < 10} {incr i} {
+    redis_command $fd Q.ENQUEUE q_r3_tick "del$i" ID "del_$i" DELAY 101 NOW $t0
+  }
+  redis_command $fd Q.TICK q_r3_tick NOW [expr {$t0 + 102}] LIMIT 1
+  set ti [redis_command $fd Q.INFO q_r3_tick]
+  assert_eq [kv_get $ti active] 0 "LIMIT 1 reclaimed earlier-expiring lease immediately"
+  assert_eq [kv_get $ti dead] 1 "expired max_attempts=1 lease dead-lettered"
+  assert_eq [kv_get $ti delayed] 10 "later-expiring delayed jobs still waiting"
+
+  # P1-2 same-timestamp anti-starvation with LIMIT 1: 1 lease + 20 delayed at same T+100 -> lease reclaimed within <=2 ticks
+  set t1 [expr {$t0 + 10000}]
+  redis_command $fd Q.ENQUEUE q_r3_same "act" ID act_same MAX_ATTEMPTS 1 NOW $t1
+  redis_command $fd Q.DEQUEUE q_r3_same COUNT 1 LEASE_TTL 100 NOW $t1
+  for {set i 0} {$i < 20} {incr i} {
+    redis_command $fd Q.ENQUEUE q_r3_same "d$i" ID "sd_$i" DELAY 100 NOW $t1
+  }
+  redis_command $fd Q.TICK q_r3_same NOW [expr {$t1 + 100}] LIMIT 1
+  redis_command $fd Q.TICK q_r3_same NOW [expr {$t1 + 100}] LIMIT 1
+  set ti2 [redis_command $fd Q.INFO q_r3_same]
+  assert_eq [kv_get $ti2 dead] 1 "same-timestamp lease reclaimed within <=2 LIMIT 1 ticks"
+  assert_eq [kv_get $ti2 ready] 1 "same-timestamp delay also promoted within <=2 LIMIT 1 ticks"
+
+  # P1-3: Reused job ID preserves TTL dedup state (COMPLETED) across COPY and RDB restart
+  redis_command $fd Q.ENQUEUE q_r3_dup a ID X DEDUP_KEY k DEDUP_TTL 60000 KEEP_COMPLETED 0
+  set dq_x [redis_command $fd Q.DEQUEUE q_r3_dup]
+  redis_command $fd Q.ACK q_r3_dup X LEASE [kv_get [lindex $dq_x 0] lease_id]
+  redis_command $fd Q.ENQUEUE q_r3_dup b ID X
+  assert_eq [redis_command $fd COPY q_r3_dup q_r3_dup2] 1 "COPY reused-ID queue"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_r3_dup] [redis_command $fd DEBUG DIGEST-VALUE q_r3_dup2] "digest matches after COPY"
+  set r_orig [redis_command $fd Q.ENQUEUE q_r3_dup new DEDUP_KEY k]
+  set r_copy [redis_command $fd Q.ENQUEUE q_r3_dup2 new DEDUP_KEY k]
+  assert_eq [kv_get $r_orig id] "X" "orig dedup id=X"
+  assert_eq [kv_get $r_orig state] "COMPLETED" "orig dedup state=COMPLETED"
+  assert_eq [kv_get $r_orig duplicate] 1 "orig duplicate=1"
+  assert_eq [kv_get $r_copy id] "X" "copy dedup id=X"
+  assert_eq [kv_get $r_copy state] "COMPLETED" "copy dedup state=COMPLETED"
+  assert_eq [kv_get $r_copy duplicate] 1 "copy duplicate=1"
+
+  # Also verify across RDB SAVE & restart
+  assert_eq [redis_command $fd SAVE] "OK" "RDB save reused-ID queue"
+  close $fd
+  stop_server $pid
+  set pid [start_server $bin $mod_path $port $tmpdir [list --GeminiQueue.tick-interval-ms 25]]
+  set fd [redis_connect 127.0.0.1 $port]
+  set r_rdb [redis_command $fd Q.ENQUEUE q_r3_dup new2 DEDUP_KEY k]
+  assert_eq [kv_get $r_rdb id] "X" "rdb dedup id=X"
+  assert_eq [kv_get $r_rdb state] "COMPLETED" "rdb dedup state=COMPLETED"
+  assert_eq [kv_get $r_rdb duplicate] 1 "rdb duplicate=1"
+
+  # P2-4: Module-level INFO GeminiQueue dag_unblocked counts DELAYED children on CANCEL, NACK DEAD, lease expiry, and ACK
+  proc get_mod_dag_unblocked {fd} {
+    set info [redis_command $fd INFO GeminiQueue]
+    if {[regexp {dag_unblocked:([0-9]+)} $info -> val]} { return $val }
+    error "dag_unblocked not found in INFO GeminiQueue"
+  }
+
+  set t_dag [expr {[clock milliseconds] + 600000}]
+  # 1) CANCEL
+  set before_m [get_mod_dag_unblocked $fd]
+  redis_command $fd Q.ENQUEUE q_r3_dag_c p ID p1 MAX_ATTEMPTS 1 NOW $t_dag
+  redis_command $fd Q.ENQUEUE q_r3_dag_c c ID c1 DEPENDS_ON 1 p1 ON_DEP_FAIL IGNORE DELAY 60000 NOW $t_dag
+  redis_command $fd Q.CANCEL q_r3_dag_c p1 NOW $t_dag
+  assert_eq [kv_get [redis_command $fd Q.INFO q_r3_dag_c] delayed] 1 "CANCEL unblocked child to DELAYED"
+  assert_eq [kv_get [redis_command $fd Q.INFO q_r3_dag_c] dag_unblocked] 1 "CANCEL Q.INFO dag_unblocked=1"
+  assert_eq [expr {[get_mod_dag_unblocked $fd] - $before_m}] 1 "CANCEL INFO GeminiQueue dag_unblocked +1"
+
+  # 2) NACK DEAD
+  set before_m [get_mod_dag_unblocked $fd]
+  redis_command $fd Q.ENQUEUE q_r3_dag_n p ID p1 MAX_ATTEMPTS 1 NOW $t_dag
+  redis_command $fd Q.ENQUEUE q_r3_dag_n c ID c1 DEPENDS_ON 1 p1 ON_DEP_FAIL IGNORE DELAY 60000 NOW $t_dag
+  set dn [redis_command $fd Q.DEQUEUE q_r3_dag_n COUNT 1 NOW $t_dag]
+  redis_command $fd Q.NACK q_r3_dag_n p1 LEASE [kv_get [lindex $dn 0] lease_id] DEAD NOW $t_dag
+  assert_eq [kv_get [redis_command $fd Q.INFO q_r3_dag_n] delayed] 1 "NACK DEAD unblocked child to DELAYED"
+  assert_eq [kv_get [redis_command $fd Q.INFO q_r3_dag_n] dag_unblocked] 1 "NACK DEAD Q.INFO dag_unblocked=1"
+  assert_eq [expr {[get_mod_dag_unblocked $fd] - $before_m}] 1 "NACK DEAD INFO GeminiQueue dag_unblocked +1"
+
+  # 3) Final lease expiry via Q.TICK
+  set before_m [get_mod_dag_unblocked $fd]
+  redis_command $fd Q.ENQUEUE q_r3_dag_t p ID p1 MAX_ATTEMPTS 1 NOW $t_dag
+  redis_command $fd Q.ENQUEUE q_r3_dag_t c ID c1 DEPENDS_ON 1 p1 ON_DEP_FAIL IGNORE DELAY 60000 NOW $t_dag
+  redis_command $fd Q.DEQUEUE q_r3_dag_t COUNT 1 LEASE_TTL 100 NOW $t_dag
+  redis_command $fd Q.TICK q_r3_dag_t NOW [expr {$t_dag + 200}]
+  assert_eq [kv_get [redis_command $fd Q.INFO q_r3_dag_t] delayed] 1 "lease expiry unblocked child to DELAYED"
+  assert_eq [kv_get [redis_command $fd Q.INFO q_r3_dag_t] dag_unblocked] 1 "lease expiry Q.INFO dag_unblocked=1"
+  assert_eq [expr {[get_mod_dag_unblocked $fd] - $before_m}] 1 "lease expiry INFO GeminiQueue dag_unblocked +1"
+
+  # 4) ACK control
+  set before_m [get_mod_dag_unblocked $fd]
+  redis_command $fd Q.ENQUEUE q_r3_dag_a p ID p1 MAX_ATTEMPTS 1 NOW $t_dag
+  redis_command $fd Q.ENQUEUE q_r3_dag_a c ID c1 DEPENDS_ON 1 p1 ON_DEP_FAIL IGNORE DELAY 60000 NOW $t_dag
+  set da [redis_command $fd Q.DEQUEUE q_r3_dag_a COUNT 1 NOW $t_dag]
+  redis_command $fd Q.ACK q_r3_dag_a p1 LEASE [kv_get [lindex $da 0] lease_id] NOW $t_dag
+  assert_eq [kv_get [redis_command $fd Q.INFO q_r3_dag_a] delayed] 1 "ACK unblocked child to DELAYED"
+  assert_eq [expr {[get_mod_dag_unblocked $fd] - $before_m}] 1 "ACK INFO GeminiQueue dag_unblocked +1"
 }
 
 close $fd

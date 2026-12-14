@@ -297,6 +297,25 @@ test_assert "Full DB DEBUG DIGEST matches between Master and Replica" {
   }
 }
 
+test_assert "Reused job ID TTL dedup state matches after PSYNC and replica promotion" {
+  redis_command $mfd Q.ENQUEUE q_r3_repl a ID X DEDUP_KEY k DEDUP_TTL 60000 KEEP_COMPLETED 0
+  set dq [redis_command $mfd Q.DEQUEUE q_r3_repl]
+  redis_command $mfd Q.ACK q_r3_repl X LEASE [kv_get [lindex $dq 0] lease_id]
+  redis_command $mfd Q.ENQUEUE q_r3_repl b ID X
+  assert_digest_match $mfd $rfd q_r3_repl "reused-ID dedup PSYNC"
+
+  # Promote replica and compare actual business reply fields (id, state, duplicate) on both nodes
+  redis_command $rfd REPLICAOF NO ONE
+  set m_res [redis_command $mfd Q.ENQUEUE q_r3_repl new DEDUP_KEY k]
+  set r_res [redis_command $rfd Q.ENQUEUE q_r3_repl new DEDUP_KEY k]
+  if {[kv_get $m_res id] ne "X" || [kv_get $m_res state] ne "COMPLETED" || [kv_get $m_res duplicate] != 1} {
+    error "master unexpected dedup reply: $m_res"
+  }
+  if {[kv_get $r_res id] ne "X" || [kv_get $r_res state] ne "COMPLETED" || [kv_get $r_res duplicate] != 1} {
+    error "promoted replica unexpected dedup reply: $r_res"
+  }
+}
+
 close $mfd
 close $rfd
 stop_server $mpid

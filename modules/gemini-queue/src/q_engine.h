@@ -61,7 +61,8 @@ struct JobRecord {
 struct DedupRecord {
   uint32_t slot_id = 0;
   uint32_t gen = 0;
-  int64_t expire_at_ms = 0;  // 0 => bound to job's non-terminal lifecycle
+  uint64_t job_create_seq = 0;  // Original job's create_seq; 0 or mismatch => original job freed/replaced
+  int64_t expire_at_ms = 0;     // 0 => bound to job's non-terminal lifecycle
   RmString job_id;
 };
 
@@ -158,7 +159,7 @@ class QueueEngine {
   void ResetForDecode(bool paused, uint64_t next_job_seq, uint64_t next_create_seq, uint64_t next_ready_seq,
                       uint64_t next_lease_id, uint64_t next_dlq_seq, const QueueStats& stats);
   QErr LoadDecodedJob(JobRecord&& job);
-  void LoadDecodedDedup(RmString&& key, int64_t expire_at_ms, RmString&& job_id);
+  void LoadDecodedDedup(RmString&& key, int64_t expire_at_ms, uint64_t job_create_seq, RmString&& job_id);
   QErr FinalizeDecode();
 
   // Internal heap diagnostics (for tests)
@@ -264,7 +265,7 @@ class QueueEngine {
   void HandleParentCompleted(uint32_t parent_slot, int64_t now_ms, uint32_t* unblocked_ready,
                              uint32_t* unblocked_delayed);
   void HandleParentFailed(uint32_t initial_parent_slot, int64_t now_ms, uint32_t* cascaded_dead,
-                          uint32_t* unblocked_ready);
+                          uint32_t* unblocked_ready, uint32_t* unblocked_delayed);
   int64_t ComputeRetryDelayMs(const JobRecord& job) const;
   JobSnapshot BuildSnapshot(uint32_t slot_id) const;
 

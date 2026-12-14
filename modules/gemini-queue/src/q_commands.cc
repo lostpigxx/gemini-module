@@ -223,7 +223,8 @@ void RecordTickMetrics(const TickResult& tr) {
     m.dead_lettered.fetch_add(tr.cascaded_dead, std::memory_order_relaxed);
     m.dag_cascaded_dead.fetch_add(tr.cascaded_dead, std::memory_order_relaxed);
   }
-  if (tr.unblocked_ready > 0) m.dag_unblocked.fetch_add(tr.unblocked_ready, std::memory_order_relaxed);
+  uint32_t total_unblocked = tr.unblocked_ready + tr.unblocked_delayed;
+  if (total_unblocked > 0) m.dag_unblocked.fetch_add(total_unblocked, std::memory_order_relaxed);
 }
 
 bool TickMutated(const TickResult& tr) {
@@ -938,8 +939,9 @@ int CmdNack(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     m.dead_lettered.fetch_add(1 + res.cascaded_dead, std::memory_order_relaxed);
     if (res.cascaded_dead > 0) m.dag_cascaded_dead.fetch_add(res.cascaded_dead, std::memory_order_relaxed);
   }
-  if (res.unblocked_ready > 0) {
-    m.dag_unblocked.fetch_add(res.unblocked_ready, std::memory_order_relaxed);
+  uint32_t total_unblocked = res.unblocked_ready + res.unblocked_delayed;
+  if (total_unblocked > 0) {
+    m.dag_unblocked.fetch_add(total_unblocked, std::memory_order_relaxed);
   }
 
   ScopedRepArgs rep(ctx);
@@ -1135,8 +1137,9 @@ int CmdCancel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     m.dead_lettered.fetch_add(res.cascaded_dead, std::memory_order_relaxed);
     m.dag_cascaded_dead.fetch_add(res.cascaded_dead, std::memory_order_relaxed);
   }
-  if (res.unblocked_ready > 0) {
-    m.dag_unblocked.fetch_add(res.unblocked_ready, std::memory_order_relaxed);
+  uint32_t total_unblocked = res.unblocked_ready + res.unblocked_delayed;
+  if (total_unblocked > 0) {
+    m.dag_unblocked.fetch_add(total_unblocked, std::memory_order_relaxed);
   }
 
   ScopedRepArgs rep(ctx);

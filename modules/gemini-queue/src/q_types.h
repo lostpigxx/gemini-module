@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -190,12 +191,14 @@ struct NackResult {
   int64_t next_visible_at_ms = 0;
   uint32_t cascaded_dead = 0;
   uint32_t unblocked_ready = 0;
+  uint32_t unblocked_delayed = 0;
 };
 
 struct CancelResult {
   QErr err = QErr::kOk;
   uint32_t cascaded_dead = 0;
   uint32_t unblocked_ready = 0;
+  uint32_t unblocked_delayed = 0;
 };
 
 struct TickResult {
@@ -205,12 +208,13 @@ struct TickResult {
   uint32_t leases_dead_lettered = 0;
   uint32_t cascaded_dead = 0;
   uint32_t unblocked_ready = 0;
+  uint32_t unblocked_delayed = 0;
   uint32_t terminals_evicted = 0;
   uint32_t dedups_expired = 0;
 
   uint32_t TotalTransitions() const {
     return delayed_promoted + leases_requeued_ready + leases_requeued_delayed + leases_dead_lettered + cascaded_dead +
-           unblocked_ready;
+           unblocked_ready + unblocked_delayed;
   }
   bool AnyBecameReady() const { return delayed_promoted > 0 || leases_requeued_ready > 0 || unblocked_ready > 0; }
 };
@@ -256,6 +260,47 @@ struct QueueInfoSnapshot {
   bool paused = false;
   int64_t next_wake_ms = 0;  // 0 if no delayed/active wake scheduled
   QueueStats stats;
+};
+
+struct TrackedQueueId {
+  int db = 0;
+  std::string key;
+  bool operator==(const TrackedQueueId& o) const { return db == o.db && key == o.key; }
+  bool operator<(const TrackedQueueId& o) const { return db != o.db ? db < o.db : key < o.key; }
+};
+
+class TimerRoundRobin {
+ public:
+  // Sorts due_keys in canonical (db, key) order and returns the index immediately after the last visited key.
+  size_t PrepareOrder(std::vector<TrackedQueueId>* due_keys) const {
+    if (!due_keys || due_keys->empty()) return 0;
+    std::sort(due_keys->begin(), due_keys->end());
+    if (!has_cursor_) return 0;
+    auto it = std::upper_bound(due_keys->begin(), due_keys->end(), last_visited_);
+    return (it == due_keys->end()) ? 0 : static_cast<size_t>(it - due_keys->begin());
+  }
+
+  // Advances cursor to resume right after the last visited key on the next tick.
+  void Advance(const std::vector<TrackedQueueId>& due_keys, size_t start_idx, size_t visited_count) {
+    if (due_keys.empty() || visited_count == 0) return;
+    size_t n = due_keys.size();
+    if (visited_count < n) {
+      last_visited_ = due_keys[(start_idx + visited_count - 1) % n];
+    } else {
+      // Every due key was visited this tick; rotate start by 1 for odd-budget fairness next tick.
+      last_visited_ = due_keys[start_idx % n];
+    }
+    has_cursor_ = true;
+  }
+
+  void Reset() {
+    has_cursor_ = false;
+    last_visited_ = {};
+  }
+
+ private:
+  bool has_cursor_ = false;
+  TrackedQueueId last_visited_;
 };
 
 }  // namespace gemini_queue

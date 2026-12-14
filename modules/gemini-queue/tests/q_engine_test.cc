@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -728,6 +729,179 @@ TEST(QueueEngineTest, LoweredMaxJobsRejectsWhenEvictionInsufficient) {
   EXPECT_EQ(q.Enqueue(o4, 2000, lim).err, QErr::kMaxJobsExceeded);
   EXPECT_EQ(q.TotalJobs(), 3u);
   EXPECT_EQ(q.Counts().completed, 1u);
+}
+
+TEST(QueueEngineTest, TimerRoundRobinCovers1000QueuesIn4Rounds) {
+  TimerRoundRobin rr;
+  std::vector<TrackedQueueId> due;
+  due.reserve(1000);
+  // Insert in reverse order to ensure PrepareOrder canonicalizes deterministically
+  for (int i = 999; i >= 0; --i) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "q_%04d", i);
+    due.push_back(TrackedQueueId{0, buf});
+  }
+
+  std::set<std::string> covered;
+  constexpr size_t kBudget = 256;
+  for (int round = 0; round < 4; ++round) {
+    auto batch = due;
+    size_t start = rr.PrepareOrder(&batch);
+    size_t visited = std::min(kBudget, batch.size());
+    for (size_t s = 0; s < visited; ++s) {
+      covered.insert(batch[(start + s) % batch.size()].key);
+    }
+    rr.Advance(batch, start, visited);
+    if (round < 3) {
+      EXPECT_EQ(covered.size(), static_cast<size_t>((round + 1) * kBudget));
+    }
+  }
+  EXPECT_EQ(covered.size(), 1000u);
+
+  // Also verify cursor resumes cleanly without skipping when visited queues drop out of due set
+  TimerRoundRobin rr2;
+  std::vector<TrackedQueueId> dynamic_due;
+  for (int i = 0; i < 10; ++i) {
+    dynamic_due.push_back(TrackedQueueId{0, "d_" + std::to_string(i)});
+  }
+  size_t s1 = rr2.PrepareOrder(&dynamic_due);
+  EXPECT_EQ(dynamic_due[s1].key, "d_0");
+  rr2.Advance(dynamic_due, s1, 4);  // visited d_0..d_3
+  // Remove d_0..d_3 from due set
+  std::vector<TrackedQueueId> remaining_due(dynamic_due.begin() + 4, dynamic_due.end());
+  size_t s2 = rr2.PrepareOrder(&remaining_due);
+  EXPECT_EQ(remaining_due[s2].key, "d_4");
+}
+
+TEST(QueueEngineTest, SingleStepTickDoesNotStarveEarlierOrSameExpiryLeases) {
+  QueueLimits lim = DefaultLimits();
+
+  // Case A: Lease expires strictly earlier (T+100) than 10 delayed jobs (T+101) -> LIMIT 1 at T+102 MUST reclaim lease
+  {
+    QueueEngine q;
+    constexpr int64_t kT = 10000;
+    EnqueueOpts act;
+    act.job_id = "act";
+    act.max_attempts = 1;
+    act.lease_ttl_ms = 100;
+    ASSERT_EQ(q.Enqueue(act, kT, lim).err, QErr::kOk);
+    auto dq = q.Dequeue(1, "w", 100, kT, lim);
+    ASSERT_EQ(dq.size(), 1u);
+
+    for (int i = 0; i < 10; ++i) {
+      EnqueueOpts del;
+      del.job_id = "del_" + std::to_string(i);
+      del.delay_ms = 101;
+      ASSERT_EQ(q.Enqueue(del, kT, lim).err, QErr::kOk);
+    }
+
+    auto tr = q.Tick(kT + 102, 1, lim);
+    EXPECT_EQ(tr.leases_dead_lettered, 1u);
+    EXPECT_EQ(tr.delayed_promoted, 0u);
+    EXPECT_EQ(q.Counts().active, 0u);
+    EXPECT_EQ(q.Counts().dead, 1u);
+    EXPECT_EQ(q.Counts().delayed, 10u);
+  }
+
+  // Case B: Same-timestamp expiry (1 lease + 100 delayed at T+100) with LIMIT 1 -> lease reclaimed within <= 2 ticks
+  {
+    QueueEngine q;
+    constexpr int64_t kT = 20000;
+    // Burn 1 delayed promotion first so parity starts ODD (worst-case for lease)
+    EnqueueOpts warmup;
+    warmup.job_id = "warmup";
+    warmup.delay_ms = 1;
+    ASSERT_EQ(q.Enqueue(warmup, kT - 10, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Tick(kT - 5, 1, lim).delayed_promoted, 1u);
+    ASSERT_EQ(q.Dequeue(1, "w", 50000, kT - 5, lim).size(), 1u);
+
+    EnqueueOpts act;
+    act.job_id = "act_same";
+    act.max_attempts = 1;
+    ASSERT_EQ(q.Enqueue(act, kT, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Dequeue(1, "w", 100, kT, lim).size(), 1u);
+
+    for (int i = 0; i < 100; ++i) {
+      EnqueueOpts del;
+      del.job_id = "same_del_" + std::to_string(i);
+      del.delay_ms = 100;
+      ASSERT_EQ(q.Enqueue(del, kT, lim).err, QErr::kOk);
+    }
+
+    auto t1 = q.Tick(kT + 100, 1, lim);
+    auto t2 = q.Tick(kT + 100, 1, lim);
+    EXPECT_EQ(t1.leases_dead_lettered + t2.leases_dead_lettered, 1u);
+    EXPECT_EQ(t1.delayed_promoted + t2.delayed_promoted, 1u);
+    EXPECT_EQ(q.Counts().dead, 1u);
+  }
+
+  // Case C: Reverse same-timestamp expiry (100 leases + 1 delayed at T+100) with LIMIT 1 -> delay promoted within <= 2
+  {
+    QueueEngine q;
+    constexpr int64_t kT = 30000;
+    for (int i = 0; i < 100; ++i) {
+      EnqueueOpts act;
+      act.job_id = "act_many_" + std::to_string(i);
+      act.max_attempts = 1;
+      ASSERT_EQ(q.Enqueue(act, kT, lim).err, QErr::kOk);
+    }
+    ASSERT_EQ(q.Dequeue(100, "w", 100, kT, lim).size(), 100u);
+
+    EnqueueOpts del;
+    del.job_id = "lonely_del";
+    del.delay_ms = 100;
+    ASSERT_EQ(q.Enqueue(del, kT, lim).err, QErr::kOk);
+
+    auto t1 = q.Tick(kT + 100, 1, lim);
+    auto t2 = q.Tick(kT + 100, 1, lim);
+    EXPECT_EQ(t1.delayed_promoted + t2.delayed_promoted, 1u);
+    EXPECT_EQ(t1.leases_dead_lettered + t2.leases_dead_lettered, 1u);
+  }
+}
+
+TEST(QueueEngineTest, FailedParentUnblockingDelayedChildReportsUnblockedDelayed) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  auto setup_pair = [&](const std::string& pid, const std::string& cid) {
+    EnqueueOpts p, c;
+    p.job_id = pid;
+    p.max_attempts = 1;
+    p.lease_ttl_ms = 100;
+    c.job_id = cid;
+    c.depends_on = {pid};
+    c.on_dep_fail = OnDepFail::kIgnore;
+    c.delay_ms = 60000;
+    ASSERT_EQ(q.Enqueue(p, 1000, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Enqueue(c, 1000, lim).err, QErr::kOk);
+  };
+
+  // Path 1: CANCEL
+  setup_pair("p_cancel", "c_cancel");
+  auto cr = q.Cancel("p_cancel", false, 1010, lim);
+  ASSERT_EQ(cr.err, QErr::kOk);
+  EXPECT_EQ(cr.unblocked_ready, 0u);
+  EXPECT_EQ(cr.unblocked_delayed, 1u);
+
+  // Path 2: NACK DEAD
+  setup_pair("p_nack", "c_nack");
+  auto dq1 = q.Dequeue(1, "w", 100, 1020, lim);
+  ASSERT_EQ(dq1.size(), 1u);
+  auto nr = q.Nack("p_nack", dq1[0].lease_id, true, "boom", -1, true, 1030, lim);
+  ASSERT_EQ(nr.err, QErr::kOk);
+  EXPECT_EQ(nr.unblocked_ready, 0u);
+  EXPECT_EQ(nr.unblocked_delayed, 1u);
+
+  // Path 3: Final lease expiry via Tick
+  setup_pair("p_exp", "c_exp");
+  auto dq2 = q.Dequeue(1, "w", 100, 1040, lim);
+  ASSERT_EQ(dq2.size(), 1u);
+  auto tr = q.Tick(1200, 10, lim);
+  EXPECT_EQ(tr.leases_dead_lettered, 1u);
+  EXPECT_EQ(tr.unblocked_ready, 0u);
+  EXPECT_EQ(tr.unblocked_delayed, 1u);
+  EXPECT_EQ(q.Stats().dag_unblocked, 3u);
+  EXPECT_EQ(q.Counts().delayed, 3u);
 }
 
 }  // namespace

@@ -379,5 +379,67 @@ TEST(QueueCodecTest, StaleDedupHeapNodesDoNotDivergeTickDeletionCountAcrossReloa
   EXPECT_EQ(std::memcmp(d1, d2, 16), 0);
 }
 
+TEST(QueueCodecTest, ReusedJobIdPreservesTtlDedupStateAcrossCloneAndCodecReload) {
+  QueueEngine q1;
+  QueueLimits lim = TestLimits();
+
+  // Enqueue X with TTL dedup and KEEP_COMPLETED=0 -> ACK frees X while TTL dedup remains active
+  EnqueueOpts o1;
+  o1.job_id = "X";
+  o1.payload = "a";
+  o1.dedup_key = "k";
+  o1.dedup_ttl_ms = 60000;
+  o1.keep_completed = false;
+  ASSERT_EQ(q1.Enqueue(o1, 1000, lim).err, QErr::kOk);
+
+  auto dq = q1.Dequeue(1, "w", 0, 1010, lim);
+  ASSERT_EQ(dq.size(), 1u);
+  ASSERT_EQ(q1.Ack("X", dq[0].lease_id, true, "", 1020, lim).err, QErr::kOk);
+  EXPECT_EQ(q1.TotalJobs(), 0u);
+
+  // Reuse job ID "X" with a brand new job (create_seq=2, READY)
+  EnqueueOpts o2;
+  o2.job_id = "X";
+  o2.payload = "b";
+  ASSERT_EQ(q1.Enqueue(o2, 1030, lim).err, QErr::kOk);
+
+  // Clone (COPY) and Encode/Decode (RDB/AOF/PSYNC)
+  QueueEngine* q_clone = q1.Clone();
+  ASSERT_NE(q_clone, nullptr);
+
+  std::string enc;
+  EncodeQueue(q1, &enc);
+  QueueEngine q_decoded;
+  ASSERT_EQ(DecodeQueue(enc, &q_decoded), QErr::kOk);
+
+  uint8_t d_orig[16], d_clone[16], d_dec[16];
+  ComputeCanonicalDigest(q1, d_orig);
+  ComputeCanonicalDigest(*q_clone, d_clone);
+  ComputeCanonicalDigest(q_decoded, d_dec);
+  EXPECT_EQ(std::memcmp(d_orig, d_clone, 16), 0);
+  EXPECT_EQ(std::memcmp(d_orig, d_dec, 16), 0);
+
+  // Enqueue with same dedup_key on all three: MUST all return id="X", state=COMPLETED, duplicate=true
+  EnqueueOpts dup_req;
+  dup_req.payload = "new";
+  dup_req.dedup_key = "k";
+  auto r_orig = q1.Enqueue(dup_req, 1040, lim);
+  auto r_clone = q_clone->Enqueue(dup_req, 1040, lim);
+  auto r_dec = q_decoded.Enqueue(dup_req, 1040, lim);
+
+  for (const auto& r : {r_orig, r_clone, r_dec}) {
+    EXPECT_EQ(r.err, QErr::kOk);
+    EXPECT_TRUE(r.is_duplicate);
+    EXPECT_EQ(r.job_id, "X");
+    EXPECT_EQ(r.state, JobState::kCompleted);
+  }
+  EXPECT_EQ(q1.TotalJobs(), 1u);
+  EXPECT_EQ(q_clone->TotalJobs(), 1u);
+  EXPECT_EQ(q_decoded.TotalJobs(), 1u);
+
+  q_clone->~QueueEngine();
+  RMFree(q_clone);
+}
+
 }  // namespace
 }  // namespace gemini_queue
