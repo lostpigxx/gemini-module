@@ -213,28 +213,95 @@ bool TdigestSketch::AddBatch(std::span<const double> values) {
     for (double v : values) Add(v);
     return true;
   }
-  auto staged = Clone();
-  if (!staged) return false;
-  if (staged->numBuffered_ >= BufferFlushThreshold(compression_) && !staged->Compress()) return false;
-  for (double v : values) {
-    if (!staged->Add(v)) return false;
+  const auto threshold = BufferFlushThreshold(compression_);
+  const size_t first = numBuffered_ < threshold ? threshold - numBuffered_ : 0;
+  // A single flush can commit directly after all fallible work succeeds.
+  if (values.size() == first) return FlushInto(*this, values);
+
+  // A larger batch still needs rollback. Start staging with the first rebuilt
+  // output, not a copy of the old centroids and their prefix sums.
+  TdigestSketch staged;
+  staged.compression_ = compression_;
+  staged.numCompressions_ = numCompressions_;
+  if (!FlushInto(staged, values.first(first))) return false;
+  for (double v : values.subspan(first)) {
+    if (!staged.Add(v)) return false;
   }
-  *this = std::move(*staged);
+  *this = std::move(staged);
   return true;
 }
 
-bool TdigestSketch::RebuildFromSorted(const Centroid* points, size_t count, double totalWeight) {
+bool TdigestSketch::FlushInto(TdigestSketch& dest, std::span<const double> added) {
+  const size_t n = numBuffered_ + added.size();
+  const size_t count = numCentroids_ + n;
+  auto* pending = static_cast<Centroid*>(RMAlloc(n * sizeof(Centroid)));
+  if (!pending) return false;
+  if (numBuffered_) std::memcpy(pending, buffer_, numBuffered_ * sizeof(Centroid));
+  double lo = Empty() ? kInf : min_;
+  double hi = Empty() ? -kInf : max_;
+  size_t pos = numBuffered_;
+  for (double v : added) {
+    pending[pos++] = {v, 1.0};
+    lo = std::min(lo, v);
+    hi = std::max(hi, v);
+  }
+  auto less = [](const Centroid& a, const Centroid& b) { return a.mean < b.mean; };
+  std::sort(pending, pending + n, less);
+  auto* merged = static_cast<Centroid*>(RMAlloc(count * sizeof(Centroid)));
+  if (!merged) {
+    RMFree(pending);
+    return false;
+  }
+  if (numCentroids_) std::merge(centroids_, centroids_ + numCentroids_, pending, pending + n, merged, less);
+  else std::memcpy(merged, pending, n * sizeof(Centroid));
+  RMFree(pending);
+  const bool ok = dest.RebuildFromSorted(merged, count, mergedWeight_ + unmergedWeight_ + added.size());
+  RMFree(merged);
+  if (!ok) return false;
+  dest.min_ = lo;
+  dest.max_ = hi;
+  dest.numBuffered_ = 0;
+  dest.unmergedWeight_ = 0;
+  ++dest.numCompressions_;
+  return true;
+}
+
+size_t TdigestSketch::FoldCentroids(Centroid* out, size_t outCount, size_t limit) {
+  limit = std::max<size_t>(limit, 3);
+  while (outCount > limit) {
+    size_t write = 1;
+    for (size_t read = 1; read + 1 < outCount; read += 2) {
+      const auto a = out[read];
+      if (read + 2 == outCount) {
+        out[write++] = a;
+        break;
+      }
+      const auto b = out[read + 1];
+      double weight = a.weight + b.weight;
+      out[write++] = {std::lerp(a.mean, b.mean, b.weight / weight), weight};
+    }
+    out[write++] = out[outCount - 1];
+    outCount = write;
+  }
+  return outCount;
+}
+
+bool TdigestSketch::RebuildFromSorted(Centroid* points, size_t count, double totalWeight) {
   if (count == 0) {
     numCentroids_ = 0;
     mergedWeight_ = 0.0;
     return true;
   }
 
-  auto* out = static_cast<Centroid*>(RMAlloc(sizeof(Centroid) * count));
-  if (!out) return false;
+  // Consume the caller's scratch array in sweep order. Output never overtakes input.
+  auto* out = points;
 
   bool reverseSweep = (numCompressions_ & 1ULL) != 0;
   size_t outCount = 0;
+  auto emit = [&](double mean, double weight) {
+    out[reverseSweep ? count - 1 - outCount : outCount] = {mean, weight};
+    ++outCount;
+  };
   double delta = compression_ * 2.0;
   double cumWeight = 0.0;
   double qLimit = InvScaleK1(ScaleK1(0.0, delta) + 1.0, delta);
@@ -267,7 +334,7 @@ bool TdigestSketch::RebuildFromSorted(const Centroid* points, size_t count, doub
       curMean += pt.weight * (pt.mean - curMean) / proposedWeight;
       curWeight = proposedWeight;
     } else {
-      out[outCount++] = {curMean, curWeight};
+      emit(curMean, curWeight);
       cumWeight += curWeight;
       double q = cumWeight / totalWeight;
       qLimit = InvScaleK1(ScaleK1(q, delta) + 1.0, delta);
@@ -276,36 +343,18 @@ bool TdigestSketch::RebuildFromSorted(const Centroid* points, size_t count, doub
       curWeight = pt.weight;
     }
   }
-  out[outCount++] = {curMean, curWeight};
+  emit(curMean, curWeight);
 
-  if (reverseSweep && outCount > 1) {
-    std::reverse(out, out + outCount);
-  }
+  if (reverseSweep) out += count - outCount;
 
   // At extreme compression the scale sweep can exceed the persisted
   // centroid limit. Combine adjacent interior pairs in place, keeping
   // both endpoints and all weight, with room for subsequent batches.
-  while (outCount > kTdigestMaxCentroids) {
-    size_t write = 1;
-    for (size_t read = 1; read + 1 < outCount; read += 2) {
-      const auto a = out[read];
-      if (read + 2 == outCount) {
-        out[write++] = a;
-        break;
-      }
-      const auto b = out[read + 1];
-      double weight = a.weight + b.weight;
-      out[write++] = {std::lerp(a.mean, b.mean, b.weight / weight), weight};
-    }
-    out[write++] = out[outCount - 1];
-    outCount = write;
-  }
+  outCount = FoldCentroids(out, outCount, kTdigestMaxCentroids);
   if (!EnsureCentroidCapacity(static_cast<uint32_t>(outCount))) {
-    RMFree(out);
     return false;
   }
   std::memcpy(centroids_, out, outCount * sizeof(Centroid));
-  RMFree(out);
   numCentroids_ = static_cast<uint32_t>(outCount);
   mergedWeight_ = totalWeight;
   RebuildPrefixWeights();

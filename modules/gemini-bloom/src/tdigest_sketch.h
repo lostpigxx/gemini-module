@@ -43,6 +43,10 @@ public:
     double weight = 0.0;
   };
 
+  // Internal compaction primitive. A nontrivial bound preserves both endpoints
+  // and at least one interior centroid.
+  static size_t FoldCentroids(Centroid* points, size_t count, size_t limit);
+
   TdigestSketch() = default;
   ~TdigestSketch();
 
@@ -137,7 +141,8 @@ private:
   // Groups `points` (already sorted ascending by mean) into a new sorted
   // centroid array using Dunning-Ertl's k1 (arcsin) scale function with
   // alternating sweep directions. Replaces centroids_/prefixWeights_.
-  bool RebuildFromSorted(const Centroid* points, size_t count, double totalWeight);
+  bool RebuildFromSorted(Centroid* points, size_t count, double totalWeight);
+  bool FlushInto(TdigestSketch& dest, std::span<const double> added);
 
   // Grows buffer_/centroids_ (via RMRealloc) so capacity >= needed. Returns
   // false on allocation failure (array left unmodified).
