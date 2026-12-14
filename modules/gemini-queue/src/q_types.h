@@ -165,6 +165,7 @@ struct EnqueueResult {
   JobState state = JobState::kReady;
   bool is_duplicate = false;
   bool became_ready = false;
+  uint32_t evicted_terminals = 0;
 };
 
 struct DequeuedJob {

@@ -558,5 +558,104 @@ TEST(QueueEngineTest, TimestampSaturationAndFairTickBudget) {
   EXPECT_EQ(tr.leases_requeued_ready, 1u);
 }
 
+TEST(QueueEngineTest, DlqReplayAndReFailHasNoDuplicatesAndPreservesFifo) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts a, b;
+  a.job_id = "A";
+  a.max_attempts = 1;
+  b.job_id = "B";
+  b.max_attempts = 1;
+  ASSERT_EQ(q.Enqueue(a, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Enqueue(b, 1000, lim).err, QErr::kOk);
+
+  auto d1 = q.Dequeue(2, "w", 0, 1000, lim);
+  ASSERT_EQ(d1.size(), 2u);
+  ASSERT_EQ(q.Nack("A", d1[0].lease_id, true, "e1", -1, true, 1010, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Nack("B", d1[1].lease_id, true, "e2", -1, true, 1020, lim).err, QErr::kOk);
+
+  // Replay A and fail A again -> DLQ order MUST be [B, A], NOT [A, B, A]
+  bool ready = false;
+  ASSERT_EQ(q.DlqReplayByIds({"A"}, 0, 1030, &ready), 1u);
+  auto d2 = q.Dequeue(1, "w", 0, 1030, lim);
+  ASSERT_EQ(d2.size(), 1u);
+  ASSERT_EQ(d2[0].job_id, "A");
+  ASSERT_EQ(q.Nack("A", d2[0].lease_id, true, "e3", -1, true, 1040, lim).err, QErr::kOk);
+
+  auto dlq = q.DlqList(0, 10);
+  ASSERT_EQ(dlq.size(), 2u);
+  EXPECT_EQ(dlq[0].job_id, "B");
+  EXPECT_EQ(dlq[1].job_id, "A");
+
+  // Purge 1 MUST remove B and leave A
+  EXPECT_EQ(q.DlqPurge(1), 1u);
+  auto dlq_after = q.DlqList(0, 10);
+  ASSERT_EQ(dlq_after.size(), 1u);
+  EXPECT_EQ(dlq_after[0].job_id, "A");
+}
+
+TEST(QueueEngineTest, DlqReplayRestoresLifecycleDedupAndSkipsConflict) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts o;
+  o.job_id = "job1";
+  o.dedup_key = "dk-life";
+  o.dedup_ttl_ms = 0;
+  o.max_attempts = 1;
+  ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+
+  auto d1 = q.Dequeue(1, "w", 0, 1000, lim);
+  ASSERT_EQ(q.Nack("job1", d1[0].lease_id, true, "err", -1, true, 1010, lim).err, QErr::kOk);
+
+  // Replay job1 -> restores lifecycle dedup mapping
+  bool ready = false;
+  ASSERT_EQ(q.DlqReplayByIds({"job1"}, 0, 1020, &ready), 1u);
+
+  // Enqueuing another job with same dedup_key MUST hit dedup!
+  EnqueueOpts o2;
+  o2.job_id = "job2";
+  o2.dedup_key = "dk-life";
+  auto dup = q.Enqueue(o2, 1025, lim);
+  EXPECT_EQ(dup.err, QErr::kOk);
+  EXPECT_TRUE(dup.is_duplicate);
+  EXPECT_EQ(dup.job_id, "job1");
+
+  // Fail job1 again, then enqueue active job3 with same dedup_key -> replaying job1 MUST be skipped while job3 active
+  auto d2 = q.Dequeue(1, "w", 0, 1030, lim);
+  ASSERT_EQ(q.Nack("job1", d2[0].lease_id, true, "err2", -1, true, 1040, lim).err, QErr::kOk);
+
+  EnqueueOpts o3;
+  o3.job_id = "job3";
+  o3.dedup_key = "dk-life";
+  auto r3 = q.Enqueue(o3, 1050, lim);
+  ASSERT_EQ(r3.err, QErr::kOk);
+  EXPECT_FALSE(r3.is_duplicate);
+
+  EXPECT_EQ(q.DlqReplayCount(1, 0, 1060, &ready), 0u);
+  EXPECT_EQ(q.DlqReplayByIds({"job1"}, 0, 1060, &ready), 0u);
+}
+
+TEST(QueueEngineTest, LongLivedParentCompactsCancelledChildrenDependents) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts parent;
+  parent.job_id = "long_parent";
+  parent.delay_ms = 600000;
+  ASSERT_EQ(q.Enqueue(parent, 1000, lim).err, QErr::kOk);
+
+  for (int i = 0; i < 500; ++i) {
+    EnqueueOpts child;
+    child.job_id = "c_" + std::to_string(i);
+    child.depends_on = {"long_parent"};
+    child.keep_completed = false;
+    ASSERT_EQ(q.Enqueue(child, 1000 + i, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Cancel(child.job_id, false, 1000 + i, lim).err, QErr::kOk);
+  }
+  EXPECT_LE(q.ParentDependentsVectorSize("long_parent"), 64u);
+}
+
 }  // namespace
 }  // namespace gemini_queue

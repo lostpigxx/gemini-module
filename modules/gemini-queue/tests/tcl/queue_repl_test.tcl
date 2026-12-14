@@ -166,9 +166,11 @@ set rfd [redis_connect 127.0.0.1 $rport]
 wait_for_sync $mfd $rfd
 
 test_assert "Deterministic PSYNC across ENQUEUE/DEQUEUE/ACK/NACK/RENEW/DAG/DLQ" {
-  # Configure DIFFERENT default-lease-ttl-ms and lower max-jobs-per-key on replica to verify config-drift immunity!
+  # Configure DIFFERENT default-lease-ttl-ms, max-jobs-per-key, completed-ttl-ms, and max-completed-per-key on replica!
   redis_command $rfd CONFIG SET GeminiQueue.default-lease-ttl-ms 1000
   redis_command $rfd CONFIG SET GeminiQueue.max-jobs-per-key 2
+  redis_command $rfd CONFIG SET GeminiQueue.completed-ttl-ms 0
+  redis_command $rfd CONFIG SET GeminiQueue.max-completed-per-key 0
 
   # Failed enqueue with missing dep must NOT desync next_job_seq_ or create orphan key
   catch {redis_command $mfd Q.ENQUEUE rq "bad" DEPENDS_ON 1 missing_parent}
@@ -210,6 +212,32 @@ test_assert "DLQ FIFO order preserved across RDB/PSYNC for COUNT replay and purg
   # Replay COUNT 1 must replay z_job on BOTH master and replica
   redis_command $mfd Q.DLQ.REPLAY dlq_ord COUNT 1
   assert_digest_match $mfd $rfd dlq_ord "DLQ FIFO order PSYNC"
+}
+
+test_assert "PR #94 #5 & #6: capacity eviction on ENQUEUE and terminal retention drift immunity" {
+  # Replica already has max-completed-per-key=0, completed-ttl-ms=0 while master keeps completed jobs
+  redis_command $mfd CONFIG SET GeminiQueue.max-jobs-per-key 1
+  redis_command $mfd CONFIG SET GeminiQueue.completed-ttl-ms 500
+  redis_command $mfd CONFIG SET GeminiQueue.max-completed-per-key 10
+
+  set tbase [expr {[clock milliseconds] + 600000}]
+  redis_command $mfd Q.ENQUEUE cap_q "first" ID f1 NOW $tbase
+  set d [redis_command $mfd Q.DEQUEUE cap_q NOW $tbase]
+  redis_command $mfd Q.ACK cap_q f1 LEASE [kv_get [lindex $d 0] lease_id] RESULT "done" NOW $tbase
+
+  # Enqueue f2 after f1 completed TTL expired -> master evicts f1 and replicates EVICT_TERMINALS
+  redis_command $mfd Q.ENQUEUE cap_q "second" ID f2 NOW [expr {$tbase + 1000}]
+  assert_digest_match $mfd $rfd cap_q "capacity eviction PSYNC"
+
+  # Restore master max-jobs-per-key and verify child depending on retained COMPLETED parent on replica
+  redis_command $mfd CONFIG SET GeminiQueue.max-jobs-per-key 100000
+  redis_command $mfd CONFIG SET GeminiQueue.completed-ttl-ms 3600000
+  redis_command $mfd Q.ENQUEUE ret_q "p" ID P_DONE
+  set dp [redis_command $mfd Q.DEQUEUE ret_q]
+  redis_command $mfd Q.ACK ret_q P_DONE LEASE [kv_get [lindex $dp 0] lease_id] RESULT "kept"
+  # Even though replica has max-completed-per-key=0, replicated COMPLETED_TTL/MAX_COMPLETED keeps P_DONE alive!
+  redis_command $mfd Q.ENQUEUE ret_q "c" ID C_AFTER DEPENDS_ON 1 P_DONE
+  assert_digest_match $mfd $rfd ret_q "completed retention drift PSYNC"
 }
 
 test_assert "Master background timer Q.TICK replicates deterministically to replica" {

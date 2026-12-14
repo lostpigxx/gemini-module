@@ -153,7 +153,7 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
 }  // namespace
 
 void TrackQueueKey(int db_id, std::string_view key, int64_t next_wake_ms) {
-  if (db_id < 0 || key.empty()) return;
+  if (db_id < 0) return;
   TrackedKey tk{db_id, std::string(key)};
   auto& reg = GetTrackedQueues();
   if (next_wake_ms == std::numeric_limits<int64_t>::max()) {
@@ -164,7 +164,7 @@ void TrackQueueKey(int db_id, std::string_view key, int64_t next_wake_ms) {
 }
 
 void UntrackQueueKey(int db_id, std::string_view key) {
-  if (db_id < 0 || key.empty()) return;
+  if (db_id < 0) return;
   GetTrackedQueues().erase(TrackedKey{db_id, std::string(key)});
 }
 

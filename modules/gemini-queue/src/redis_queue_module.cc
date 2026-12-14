@@ -39,7 +39,7 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int /*type*/, const char* event, RedisM
   if (!event || !key) return REDISMODULE_OK;
   size_t klen = 0;
   const char* kptr = RedisModule_StringPtrLen(key, &klen);
-  if (!kptr || klen == 0) return REDISMODULE_OK;
+  if (!kptr) return REDISMODULE_OK;
   int db = RedisModule_GetSelectedDb(ctx);
 
   if (std::strcmp(event, "del") == 0 || std::strcmp(event, "unlink") == 0 || std::strcmp(event, "expired") == 0 ||

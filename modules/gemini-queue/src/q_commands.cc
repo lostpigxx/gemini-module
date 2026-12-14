@@ -231,7 +231,7 @@ bool TickMutated(const TickResult& tr) {
 }
 
 void ReplicateDequeue(RedisModuleCtx* ctx, RedisModuleString* key_str, uint32_t count, std::string_view worker,
-                      int64_t lease_ttl_override, int64_t now_ms) {
+                      int64_t lease_ttl_override, uint32_t max_completed, int64_t now_ms) {
   ScopedRepArgs rep(ctx);
   rep.AddRef(key_str);
   rep.AddCStr("COUNT");
@@ -244,6 +244,8 @@ void ReplicateDequeue(RedisModuleCtx* ctx, RedisModuleString* key_str, uint32_t 
     rep.AddCStr("LEASE_TTL");
     rep.AddI64(lease_ttl_override);
   }
+  rep.AddCStr("MAX_COMPLETED");
+  rep.AddI64(max_completed);
   rep.AddCStr("NOW");
   rep.AddI64(now_ms);
   RedisModule_Replicate(ctx, "Q.DEQUEUE", "v", rep.args.data(), rep.args.size());
@@ -335,13 +337,14 @@ int DequeueReplyCb(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc
 
   if (jobs.empty()) {
     if (TickMutated(tr)) {
-      RedisModule_Replicate(ctx, "Q.TICK", "sclcl", key_str, "NOW", static_cast<long long>(now_ms), "LIMIT",
-                            static_cast<long long>(kInlineTickBatchLimit));
+      RedisModule_Replicate(ctx, "Q.TICK", "sclclcl", key_str, "NOW", static_cast<long long>(now_ms), "LIMIT",
+                            static_cast<long long>(kInlineTickBatchLimit), "MAX_COMPLETED",
+                            static_cast<long long>(limits.max_completed));
     }
     return REDISMODULE_ERR;  // another consumer won the job; remain blocked
   }
 
-  ReplicateDequeue(ctx, key_str, req->count, req->worker, req->lease_ttl_override, now_ms);
+  ReplicateDequeue(ctx, key_str, req->count, req->worker, req->lease_ttl_override, limits.max_completed, now_ms);
   if (tr.AnyBecameReady() && has_more_ready) {
     SignalReady(ctx, key_str);
   }
@@ -364,6 +367,8 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   opts.payload = std::string(ArgView(argv[2]));
   bool has_now = false;
   int64_t explicit_now = 0;
+  bool force_evict_terminals = false;
+  uint32_t evict_max_completed = 0;
 
   int pos = 3;
   while (pos < argc) {
@@ -468,6 +473,14 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
       opts.keep_completed = (v != 0);
       pos += 2;
+    } else if (EqIgnoreCase(kw, "EVICT_TERMINALS")) {
+      int64_t v = 0;
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 10000000) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid EVICT_TERMINALS");
+      }
+      force_evict_terminals = true;
+      evict_max_completed = static_cast<uint32_t>(v);
+      pos += 2;
     } else if (EqIgnoreCase(kw, "NOW")) {
       if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &explicit_now)) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid NOW");
@@ -484,6 +497,9 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
+  if (force_evict_terminals) {
+    limits.max_completed = evict_max_completed;
+  }
   // Resolve effective default lease TTL at enqueue time so replicas with different default-lease-ttl-ms stay identical
   if (opts.lease_ttl_ms == 0) {
     opts.lease_ttl_ms = limits.default_lease_ttl_ms;
@@ -503,7 +519,7 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR out of memory");
   }
 
-  EnqueueResult res = q->Enqueue(opts, now_ms, limits);
+  EnqueueResult res = q->Enqueue(opts, now_ms, limits, force_evict_terminals);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
     SyncTracker(ctx, argv[1], *q);
@@ -581,6 +597,10 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       rep.AddCStr("KEEP_COMPLETED");
       rep.AddI64(0);
     }
+    if (res.evicted_terminals > 0) {
+      rep.AddCStr("EVICT_TERMINALS");
+      rep.AddI64(limits.max_completed);
+    }
     rep.AddCStr("NOW");
     rep.AddI64(now_ms);
     RedisModule_Replicate(ctx, "Q.ENQUEUE", "v", rep.args.data(), rep.args.size());
@@ -606,6 +626,8 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   int64_t lease_ttl_override = 0;
   bool has_block = false;
   int64_t block_ms = 0;
+  bool has_max_completed = false;
+  uint32_t max_completed_override = 0;
   bool has_now = false;
   int64_t explicit_now = 0;
 
@@ -638,6 +660,14 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       has_block = true;
       block_ms = v;
       pos += 2;
+    } else if (EqIgnoreCase(kw, "MAX_COMPLETED")) {
+      int64_t v = 0;
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 10000000) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid MAX_COMPLETED");
+      }
+      has_max_completed = true;
+      max_completed_override = static_cast<uint32_t>(v);
+      pos += 2;
     } else if (EqIgnoreCase(kw, "NOW")) {
       if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &explicit_now)) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid NOW");
@@ -661,8 +691,11 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   std::vector<DequeuedJob> jobs;
   TickResult tr;
   bool has_more_ready = false;
+  QueueLimits limits = SnapshotEffectiveLimits(ctx);
+  if (has_max_completed) {
+    limits.max_completed = max_completed_override;
+  }
   if (q) {
-    QueueLimits limits = SnapshotEffectiveLimits(ctx);
     jobs = q->Dequeue(count, worker, lease_ttl_override, now_ms, limits, &tr);
     has_more_ready = !q->IsPaused() && q->ReadyCount() > 0;
     SyncTracker(ctx, argv[1], *q);
@@ -672,7 +705,7 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RecordTickMetrics(tr);
 
   if (!jobs.empty()) {
-    ReplicateDequeue(ctx, argv[1], count, worker, lease_ttl_override, now_ms);
+    ReplicateDequeue(ctx, argv[1], count, worker, lease_ttl_override, limits.max_completed, now_ms);
     if (tr.AnyBecameReady() && has_more_ready) {
       SignalReady(ctx, argv[1]);
     }
@@ -682,8 +715,9 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   if (TickMutated(tr)) {
-    RedisModule_Replicate(ctx, "Q.TICK", "sclcl", argv[1], "NOW", static_cast<long long>(now_ms), "LIMIT",
-                          static_cast<long long>(kInlineTickBatchLimit));
+    RedisModule_Replicate(ctx, "Q.TICK", "sclclcl", argv[1], "NOW", static_cast<long long>(now_ms), "LIMIT",
+                          static_cast<long long>(kInlineTickBatchLimit), "MAX_COMPLETED",
+                          static_cast<long long>(limits.max_completed));
     if (tr.AnyBecameReady() && has_more_ready) {
       SignalReady(ctx, argv[1]);
     }
@@ -713,6 +747,10 @@ int CmdAck(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   uint64_t lease_id = 0;
   std::string_view result_payload;
   bool has_result = false;
+  bool has_completed_ttl = false;
+  int64_t completed_ttl_override = 0;
+  bool has_max_completed = false;
+  uint32_t max_completed_override = 0;
   bool has_now = false;
   int64_t explicit_now = 0;
 
@@ -729,6 +767,22 @@ int CmdAck(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       if (pos + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR missing RESULT payload");
       result_payload = ArgView(argv[pos + 1]);
       has_result = true;
+      pos += 2;
+    } else if (EqIgnoreCase(kw, "COMPLETED_TTL")) {
+      int64_t v = 0;
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid COMPLETED_TTL");
+      }
+      has_completed_ttl = true;
+      completed_ttl_override = v;
+      pos += 2;
+    } else if (EqIgnoreCase(kw, "MAX_COMPLETED")) {
+      int64_t v = 0;
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 10000000) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid MAX_COMPLETED");
+      }
+      has_max_completed = true;
+      max_completed_override = static_cast<uint32_t>(v);
       pos += 2;
     } else if (EqIgnoreCase(kw, "NOW")) {
       if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &explicit_now)) {
@@ -755,6 +809,8 @@ int CmdAck(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
+  if (has_completed_ttl) limits.completed_ttl_ms = completed_ttl_override;
+  if (has_max_completed) limits.max_completed = max_completed_override;
   AckResult res = q->Ack(job_id, lease_id, check_lease, result_payload, now_ms, limits);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
@@ -783,6 +839,10 @@ int CmdAck(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     rep.AddCStr("RESULT");
     rep.AddStr(result_payload);
   }
+  rep.AddCStr("COMPLETED_TTL");
+  rep.AddI64(limits.completed_ttl_ms);
+  rep.AddCStr("MAX_COMPLETED");
+  rep.AddI64(limits.max_completed);
   rep.AddCStr("NOW");
   rep.AddI64(now_ms);
   RedisModule_Replicate(ctx, "Q.ACK", "v", rep.args.data(), rep.args.size());
@@ -1002,6 +1062,10 @@ int CmdCancel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   std::string_view job_id = ArgView(argv[2]);
   bool force = false;
+  bool has_completed_ttl = false;
+  int64_t completed_ttl_override = 0;
+  bool has_max_completed = false;
+  uint32_t max_completed_override = 0;
   bool has_now = false;
   int64_t explicit_now = 0;
 
@@ -1011,6 +1075,22 @@ int CmdCancel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (EqIgnoreCase(kw, "FORCE")) {
       force = true;
       pos += 1;
+    } else if (EqIgnoreCase(kw, "COMPLETED_TTL")) {
+      int64_t v = 0;
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid COMPLETED_TTL");
+      }
+      has_completed_ttl = true;
+      completed_ttl_override = v;
+      pos += 2;
+    } else if (EqIgnoreCase(kw, "MAX_COMPLETED")) {
+      int64_t v = 0;
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 10000000) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid MAX_COMPLETED");
+      }
+      has_max_completed = true;
+      max_completed_override = static_cast<uint32_t>(v);
+      pos += 2;
     } else if (EqIgnoreCase(kw, "NOW")) {
       if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &explicit_now)) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid NOW");
@@ -1036,6 +1116,8 @@ int CmdCancel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
+  if (has_completed_ttl) limits.completed_ttl_ms = completed_ttl_override;
+  if (has_max_completed) limits.max_completed = max_completed_override;
   CancelResult res = q->Cancel(job_id, force, now_ms, limits);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
@@ -1061,6 +1143,10 @@ int CmdCancel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   rep.AddRef(argv[1]);
   rep.AddRef(argv[2]);
   if (force) rep.AddCStr("FORCE");
+  rep.AddCStr("COMPLETED_TTL");
+  rep.AddI64(limits.completed_ttl_ms);
+  rep.AddCStr("MAX_COMPLETED");
+  rep.AddI64(limits.max_completed);
   rep.AddCStr("NOW");
   rep.AddI64(now_ms);
   RedisModule_Replicate(ctx, "Q.CANCEL", "v", rep.args.data(), rep.args.size());
@@ -1404,6 +1490,8 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   bool has_now = false;
   int64_t explicit_now = 0;
+  bool has_max_completed = false;
+  uint32_t max_completed_override = 0;
   uint32_t limit = GetQueueConfig().tick_batch_limit.load(std::memory_order_relaxed);
   if (limit == 0) limit = kDefaultTickBatchLimit;
 
@@ -1422,6 +1510,14 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid LIMIT");
       }
       limit = static_cast<uint32_t>(v);
+      pos += 2;
+    } else if (EqIgnoreCase(kw, "MAX_COMPLETED")) {
+      int64_t v = 0;
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 10000000) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid MAX_COMPLETED");
+      }
+      has_max_completed = true;
+      max_completed_override = static_cast<uint32_t>(v);
       pos += 2;
     } else {
       return RedisModule_ReplyWithError(ctx, "ERR syntax error in Q.TICK");
@@ -1443,6 +1539,7 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
+  if (has_max_completed) limits.max_completed = max_completed_override;
   TickResult tr = q->Tick(now_ms, limit, limits);
   bool paused = q->IsPaused();
   SyncTracker(ctx, argv[1], *q);
@@ -1452,8 +1549,9 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RecordTickMetrics(tr);
 
   if (TickMutated(tr)) {
-    RedisModule_Replicate(ctx, "Q.TICK", "sclcl", argv[1], "NOW", static_cast<long long>(now_ms), "LIMIT",
-                          static_cast<long long>(limit));
+    RedisModule_Replicate(ctx, "Q.TICK", "sclclcl", argv[1], "NOW", static_cast<long long>(now_ms), "LIMIT",
+                          static_cast<long long>(limit), "MAX_COMPLETED",
+                          static_cast<long long>(limits.max_completed));
   }
   if (tr.AnyBecameReady() && !paused) {
     SignalReady(ctx, argv[1]);

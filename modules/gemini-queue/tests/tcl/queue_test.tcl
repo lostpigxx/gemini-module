@@ -484,8 +484,19 @@ test_assert "Review regressions: DEPENDS_ON overflow, orphan key, COPY/RENAME ti
   }
   assert_true {$ok_copy && $ok_ren} "timer promoted delayed jobs after COPY and RENAME"
 
+  # PR #94 Finding #1 & #9: short 1-char ID + empty-string key timer wakeup & RDB round-trip
+  redis_command $fd Q.ENQUEUE q_short y ID x
+  assert_eq [redis_command $fd SAVE] "OK" "RDB save short job"
+  redis_command $fd Q.ENQUEUE "" "empty_key_delayed" ID e1 DELAY 100
+  set fd_empty [redis_connect 127.0.0.1 $port]
+  redis_send_raw $fd_empty Q.DEQUEUE "" BLOCK 3000 WORKER w_empty
+  set woken_empty [lindex [redis_read_reply_typed $fd_empty] 1]
+  assert_eq [llength $woken_empty] 1 "empty-string queue key woken by timer"
+  assert_eq [kv_get [lindex $woken_empty 0] id] "e1" "got e1 from empty-string key"
+  close $fd_empty
+
   # P1-1: non-blocking Q.DEQUEUE inline tick promoting >1 delayed jobs wakes blocked waiter
-  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 5000
+  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 500
   redis_command $fd Q.ENQUEUE q_wake2 "m1" ID m1 DELAY 80
   redis_command $fd Q.ENQUEUE q_wake2 "m2" ID m2 DELAY 80
   set fd_blk2 [redis_connect 127.0.0.1 $port]

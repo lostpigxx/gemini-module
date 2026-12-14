@@ -81,7 +81,7 @@ void* RdbLoadQueue(RedisModuleIO* rdb, int encver) {
     if (kname && db_id >= 0) {
       size_t klen = 0;
       const char* kptr = RedisModule_StringPtrLen(kname, &klen);
-      if (kptr && klen > 0) {
+      if (kptr) {
         g_on_queue_loaded_hook(db_id, kptr, klen, q->NextWakeMs());
       }
     }
@@ -135,7 +135,7 @@ void* CopyQueue2(RedisModuleKeyOptCtx* ctx, const void* value) {
     if (to_key && to_db >= 0) {
       size_t klen = 0;
       const char* kptr = RedisModule_StringPtrLen(to_key, &klen);
-      if (kptr && klen > 0) {
+      if (kptr) {
         g_on_queue_loaded_hook(to_db, kptr, klen, copy->NextWakeMs());
       }
     }
