@@ -319,7 +319,12 @@ test "EMPTY carries last, interpolates TWA and honours COUNT in either direction
   redis_command $fd TS.ADD gap:b 500000 5
   redis_command $fd TS.ADD gap:a 500000 5
   assert_err {redis_command $fd TS.MRANGE 0 500000 AGGREGATION sum 1 EMPTY FILTER gap=yes GROUPBY gap REDUCE sum} "1000000"
-  redis_command $fd DEL gap:a gap:b
+  foreach cmd {TS.MRANGE TS.MREVRANGE} {
+    assert_err {redis_command $fd $cmd - + COUNT 2 AGGREGATION last 1 EMPTY FILTER gap=yes GROUPBY gap REDUCE avg} "1000000"
+  }
+  redis_command $fd DEL gap:b
+  assert_err {redis_command $fd TS.MRANGE - + AGGREGATION twa 1 EMPTY FILTER gap=yes GROUPBY gap REDUCE count} "1000000"
+  redis_command $fd DEL gap:a
 }
 
 # ---- 3. Compaction Rules & LATEST ----

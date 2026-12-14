@@ -1237,7 +1237,8 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
     RangeQueryOptions series_opts = opts;
     series_opts.has_count_limit = false;
 
-    size_t remaining_expanded = 1000000;
+    GroupExpansionBudget budget;
+    series_opts.group_budget = &budget;
     std::vector<GroupReduceInput> inputs;
     std::unordered_map<std::string, std::vector<std::string>> group_sources;
 
@@ -1257,13 +1258,10 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
           GroupReduceInput inp;
           inp.group_value = *gv;
           ExecuteRangeQuery(*ts, series_opts, latest_ptr, &inp.samples);
-          if (series_opts.report_empty) {
-            if (inp.samples.size() > remaining_expanded) {
-              RedisModule_CloseKey(key);
-              RedisModule_FreeString(ctx, kstr);
-              return RedisModule_ReplyWithError(ctx, "ERR TSDB: GROUPBY EMPTY exceeds 1000000 input buckets");
-            }
-            remaining_expanded -= inp.samples.size();
+          if (budget.exceeded) {
+            RedisModule_CloseKey(key);
+            RedisModule_FreeString(ctx, kstr);
+            return RedisModule_ReplyWithError(ctx, "ERR TSDB: GROUPBY EMPTY exceeds 1000000 input buckets");
           }
           group_sources[*gv].push_back(k);
           inputs.push_back(std::move(inp));

@@ -36,6 +36,11 @@ struct BucketAccumulator {
                   const Sample* next_after_bucket = nullptr) const;
 };
 
+struct GroupExpansionBudget {
+  uint64_t remaining = 1000000;
+  bool exceeded = false;
+};
+
 struct RangeQueryOptions {
   int64_t from_ts = 0;
   int64_t to_ts = 0;
@@ -57,6 +62,7 @@ struct RangeQueryOptions {
   int64_t align_ts = 0;
   BucketTsAlign bucket_ts_align = BucketTsAlign::kStart;
   bool report_empty = false;
+  GroupExpansionBudget* group_budget = nullptr;
 };
 
 // Executes TS.RANGE / TS.REVRANGE on a TimeSeries, optionally injecting an open compaction

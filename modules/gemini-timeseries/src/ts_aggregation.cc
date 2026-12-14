@@ -232,7 +232,15 @@ void EmitBuckets(const std::vector<Bucket>& buckets, const RangeQueryOptions& op
   const auto last = static_cast<uint64_t>(buckets.back().bucket_start);
   const uint64_t steps = (last - first) / dur;
   const uint64_t limit = opts.has_count_limit ? opts.count_limit : std::numeric_limits<uint64_t>::max();
-  // Preserve the documented sparse fallback for oversized unbounded replies.
+  // Reduction requires complete input, even when COUNT limits its output.
+  if (opts.report_empty && opts.group_budget) {
+    if (steps >= opts.group_budget->remaining) {
+      opts.group_budget->exceeded = true;
+      return;
+    }
+    opts.group_budget->remaining -= steps + 1;
+  }
+  // Preserve the documented sparse fallback for oversized ungrouped replies.
   const bool expand = opts.report_empty && (steps < kMaxExpanded || limit <= kMaxExpanded);
   const auto n = std::min<uint64_t>(limit, expand ? std::min(steps, kMaxExpanded) + 1 : buckets.size());
   out->reserve(n);
