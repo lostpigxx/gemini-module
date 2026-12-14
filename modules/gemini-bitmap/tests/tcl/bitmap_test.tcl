@@ -440,6 +440,16 @@ for {set batch 0} {$batch < 5000} {incr batch 1000} {
   }
   redis_command $fd {*}$add_args
 }
+set many_runs [list RB.ADD bm_many_runs]
+for {set i 0} {$i < 8800} {incr i 4} {
+  lappend many_runs $i [expr {$i+1}] [expr {$i+2}]
+}
+redis_command $fd {*}$many_runs
+for {set pass 0} {$pass < 3} {incr pass} {
+  redis_command $fd RB.OPTIMIZE bm_many_runs
+  assert_eq "2200 runs stay bitset on pass $pass" [dict get [redis_command $fd RB.STAT bm_many_runs] containers_bitset] 1
+  assert_eq "2200 runs retain members" [redis_command $fd RB.CARD bm_many_runs] 6600
+}
 set opt_pair [redis_command $fd RB.OPTIMIZE bm_opt_shrink]
 assert_eq "OPTIMIZE shrinks contiguous Bitset to Run (after < before)" \
     [expr {[lindex $opt_pair 1] < [lindex $opt_pair 0]}] "1"
