@@ -53,6 +53,29 @@ struct Evaluation {
     return false;
   }
 
+  // KMP reports non-overlapping matches. A visitor can stop after its first
+  // result. Check the deadline during both preprocessing and the scan.
+  template <typename Visitor>
+  bool Matches(const std::string& s, const std::string& pattern, Visitor visit) {
+    if (pattern.empty() || pattern.size() > s.size()) return true;
+    std::vector<uint32_t> failure(pattern.size());
+    for (size_t i = 1, j = 0; i < pattern.size(); ++i) {
+      if ((i & 4095) == 0 && !Check()) return false;
+      while (j && pattern[i] != pattern[j]) j = failure[j - 1];
+      if (pattern[i] == pattern[j]) ++j;
+      failure[i] = static_cast<uint32_t>(j);
+    }
+    for (size_t i = 0, j = 0; i < s.size(); ++i) {
+      if ((i & 4095) == 0 && !Check()) return false;
+      while (j && s[i] != pattern[j]) j = failure[j - 1];
+      if (s[i] == pattern[j]) ++j;
+      if (j != pattern.size()) continue;
+      if (!visit(i + 1 - j)) return error.empty();
+      j = 0;
+    }
+    return true;
+  }
+
   ExprValue EvalExpr(const ExprNode& node, const ExprRow& row);
 };
 
@@ -229,7 +252,9 @@ ExprValue Evaluation::EvalExpr(const ExprNode& node, const ExprRow& row) {
     case ExprNode::Op::kFnContains: {
       auto s = EvalExpr(node.children[0], row).AsString();
       auto sub = EvalExpr(node.children[1], row).AsString();
-      return ExprValue::Num(s.find(sub) != std::string::npos ? 1.0 : 0.0);
+      bool found = sub.empty();
+      if (!Matches(s, sub, [&](size_t) { found = true; return false; })) return {};
+      return ExprValue::Num(found ? 1.0 : 0.0);
     }
     case ExprNode::Op::kFnTrim: {
       auto s = EvalExpr(node.children[0], row).AsString();
@@ -244,29 +269,15 @@ ExprValue Evaluation::EvalExpr(const ExprNode& node, const ExprRow& row) {
       auto to = EvalExpr(node.children[2], row).AsString();
       if (from.empty()) return ExprValue::Str(std::move(s));
       if (from.size() > s.size()) return ExprValue::Str(std::move(s));
-      // KMP keeps repeated partial matches linear. Reset after a full match
-      // because replacements are non-overlapping and never scan inserted text.
-      std::vector<uint32_t> failure(from.size());
-      for (size_t i = 1, j = 0; i < from.size(); ++i) {
-        if ((i & 4095) == 0 && !Check()) return {};
-        while (j && from[i] != from[j]) j = failure[j - 1];
-        if (from[i] == from[j]) ++j;
-        failure[i] = static_cast<uint32_t>(j);
-      }
       std::string result;
       size_t start = 0;
-      for (size_t i = 0, j = 0; i < s.size(); ++i) {
-        if ((i & 4095) == 0 && !Check()) return {};
-        while (j && s[i] != from[j]) j = failure[j - 1];
-        if (s[i] == from[j]) ++j;
-        if (j != from.size()) continue;
-        size_t span = i + 1 - j - start;
-        if (!Fits(span + to.size(), result.size())) return {};
-        result.append(s, start, span);
+      if (!Matches(s, from, [&](size_t pos) {
+        if (!Fits(pos - start + to.size(), result.size())) return false;
+        result.append(s, start, pos - start);
         result += to;
-        start = i + 1;
-        j = 0;
-      }
+        start = pos + from.size();
+        return true;
+      })) return {};
       if (!Fits(s.size() - start, result.size())) return {};
       result.append(s, start);
       return ExprValue::Str(std::move(result));
@@ -280,18 +291,17 @@ ExprValue Evaluation::EvalExpr(const ExprNode& node, const ExprRow& row) {
       if (sep.empty() || target_idx < 0) return ExprValue::Str("");
       int cur = 0;
       size_t start = 0;
-      while (true) {
-        if ((cur & 1023) == 0 && !Check()) return {};
-        size_t pos = s.find(sep, start);
+      size_t end = s.size();
+      if (!Matches(s, sep, [&](size_t pos) {
         if (cur == target_idx) {
-          return ExprValue::Str(pos == std::string::npos ? s.substr(start)
-                                                         : s.substr(start, pos - start));
+          end = pos;
+          return false;
         }
-        if (pos == std::string::npos) break;
         start = pos + sep.size();
-        cur++;
-      }
-      return ExprValue::Str("");
+        ++cur;
+        return true;
+      })) return {};
+      return ExprValue::Str(cur == target_idx ? s.substr(start, end - start) : "");
     }
     case ExprNode::Op::kFnYear:
     case ExprNode::Op::kFnMonthOfYear:

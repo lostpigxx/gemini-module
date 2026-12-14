@@ -29,6 +29,15 @@ static ExprValue Eval(const std::string& expr, const Row& row = {}) {
   return EvalExpr(node, row);
 }
 
+TEST(ExprLimitsTest, SharedPatternSearch) {
+  Row row{{"v", std::string(65536, 'a')}, {"sep", std::string(8192, 'a') + "b"}};
+  EXPECT_EQ(Eval("contains(@v,@sep)", row).AsNumber(), 0);
+  EXPECT_EQ(Eval("split(@v,@sep,0)", row).AsString(), row.at("v"));
+  EXPECT_EQ(Eval(R"(contains("",""))").AsNumber(), 1);
+  EXPECT_EQ(Eval(R"(split("aaaaa","aa",2))").AsString(), "a");
+  EXPECT_EQ(Eval(R"(split("ababa","aba",1))").AsString(), "ba");
+}
+
 TEST(ExprLimitsTest, StringResultsAndDeadline) {
   Row row{{"v", std::string(kMaxExprStringBytes, 'a')}};
   ExprNode expr;
