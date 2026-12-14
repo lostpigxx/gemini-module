@@ -28,20 +28,15 @@ struct DdlPeerEndpoint {
 struct ClusterDdlContext {
   RedisModuleBlockedClient* bc = nullptr;
   RpcOpCode opcode = RpcOpCode::kRpcDdlCreate;
-  std::string cmd_name;
-  std::vector<std::string> args;
-  uint64_t schema_epoch = 0;
-  int64_t timeout_ms = 5000;
+  RpcDdlRequest req;
+  std::vector<DdlPeerEndpoint> peers;
   bool reply_integer = false;
-
+  int64_t int_reply = 0;
   std::mutex mu;
   size_t pending = 0;
-  bool in_rollback = false;
   bool cancelled = false;
-  bool finished = false;
-  std::vector<DdlPeerEndpoint> succeeded_peers;
-  std::string failed_node_id;
-  std::string failed_reason;
+  std::string failure;
+  uint64_t highest_epoch = 0;
 };
 
 BlockedClientRegistry<ClusterDdlContext> g_active_ddls;
@@ -115,126 +110,126 @@ bool IsAppendOnlyAlterSpec(const IndexSpec& cur, const IndexSpec& target) {
   return true;
 }
 
-bool BuildRollbackSpec(const std::string& cmd_name, const std::vector<std::string>& args,
-                       RpcOpCode& rb_op, std::string& rb_cmd, std::vector<std::string>& rb_args) {
-  if (MatchArg(cmd_name, "FT.CREATE") && !args.empty()) {
-    rb_op = RpcOpCode::kRpcDdlDrop;
-    rb_cmd = "FT.DROPINDEX";
-    rb_args = {args[0]};  // Never pass DD on rollback
-    return true;
-  }
-  if (MatchArg(cmd_name, "FT.ALIASADD") && !args.empty()) {
-    rb_op = RpcOpCode::kRpcDdlAlias;
-    rb_cmd = "FT.ALIASDEL";
-    rb_args = {args[0]};
-    return true;
-  }
-  return false;
-}
+// Every access to the pending reservation and schema runs under the Redis
+// server lock (command callback or DetachedCtxGuard). Preparation never
+// changes the schema, consumes an epoch, or propagates a write.
+RpcDdlRequest reservation;
+uint64_t next_transaction = 0;
 
-void FireBestEffortRollback(const std::vector<DdlPeerEndpoint>& peers, RpcOpCode rb_op,
-                            const std::string& rb_cmd, const std::vector<std::string>& rb_args,
-                            uint64_t epoch, int64_t timeout_ms) {
+RpcSchemaSyncResponse ReadSchemaSnapshot() {
   auto& mgr = ClusterManager::Instance();
-  RpcDdlRequest rb_req;
-  rb_req.schema_epoch = epoch;
-  rb_req.coordinator_node_id = mgr.MyNodeId();
-  rb_req.cmd_name = rb_cmd;
-  rb_req.args = rb_args;
-  rb_req.flags = kDdlFlagRollback;
-  std::string encoded;
-  EncodeDdlRequest(rb_req, encoded);
+  RpcSchemaSyncResponse resp;
+  resp.schema_epoch = mgr.GetSchemaEpoch();
 
-  for (const auto& peer : peers) {
-    mgr.RpcClient().SendAsync(peer.node_id, peer.ip, peer.rpc_port, rb_op, encoded, timeout_ms,
-                              [](RpcResponse) {});
-  }
-}
-
-bool UnblockDdlClient(const std::shared_ptr<ClusterDdlContext>& ddl_ctx,
-                      RedisModuleBlockedClient* bc) {
-  return g_active_ddls.Unblock(ddl_ctx, bc);
-}
-
-void ApplyDdlLocallyDetached(const std::shared_ptr<ClusterDdlContext>& ddl_ctx,
-                             std::vector<DdlPeerEndpoint> succeeded_peers) {
-  GetSearchExecutor().Submit(
-      [ddl_ctx, succeeded_peers = std::move(succeeded_peers)]() mutable {
-        auto& mgr = ClusterManager::Instance();
-        DetachedCtxGuard guard(mgr);
-        if (!guard) return;
-        RedisModuleCtx* tctx = guard.get();
-        RedisModule_SelectDb(tctx, 0);
-
-        int64_t int_reply = 0;
-        std::string local_err;
-        if (!ApplyLocalDdlCommand(tctx, ddl_ctx->cmd_name, ddl_ctx->args,
-                                  /*is_cluster_mode=*/true, /*is_rollback=*/false, int_reply,
-                                  local_err)) {
-          RpcOpCode rb_op = RpcOpCode::kRpcDdlDrop;
-          std::string rb_cmd;
-          std::vector<std::string> rb_args;
-          if (!succeeded_peers.empty() &&
-              BuildRollbackSpec(ddl_ctx->cmd_name, ddl_ctx->args, rb_op, rb_cmd, rb_args)) {
-            FireBestEffortRollback(succeeded_peers, rb_op, rb_cmd, rb_args, ddl_ctx->schema_epoch,
-                                   ddl_ctx->timeout_ms);
-          }
-          return;
-        }
-        ReplicateDdlCommand(tctx, ddl_ctx->cmd_name, ddl_ctx->args);
-        SetPersistedSchemaEpoch(mgr.GetSchemaEpoch());
-        mgr.BroadcastHello(tctx, /*request_reply=*/false);
-      });
-}
-
-int ClusterDdlReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
-  auto* holder = static_cast<std::shared_ptr<ClusterDdlContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
-  if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster DDL state missing");
-  }
-  auto& ddl_ctx = **holder;
-  std::string failed_node;
-  std::string failed_reason;
-  std::vector<DdlPeerEndpoint> succeeded_peers;
   {
-    std::lock_guard<std::mutex> lk(ddl_ctx.mu);
-    failed_node = ddl_ctx.failed_node_id;
-    failed_reason = ddl_ctx.failed_reason;
-    succeeded_peers = ddl_ctx.succeeded_peers;
-  }
-
-  if (!failed_reason.empty()) {
-    std::string msg = "ERR cluster DDL failed on " +
-                      (failed_node.size() > 8 ? failed_node.substr(0, 8) : failed_node) + ": " +
-                      failed_reason;
-    return RedisModule_ReplyWithError(ctx, msg.c_str());
-  }
-
-  // All remote masters succeeded; apply locally on Coordinator main thread
-  int64_t int_reply = 0;
-  std::string local_err;
-  if (!ApplyLocalDdlCommand(ctx, ddl_ctx.cmd_name, ddl_ctx.args, /*is_cluster_mode=*/true,
-                            /*is_rollback=*/false, int_reply, local_err)) {
-    RpcOpCode rb_op = RpcOpCode::kRpcDdlDrop;
-    std::string rb_cmd;
-    std::vector<std::string> rb_args;
-    if (!succeeded_peers.empty() &&
-        BuildRollbackSpec(ddl_ctx.cmd_name, ddl_ctx.args, rb_op, rb_cmd, rb_args)) {
-      FireBestEffortRollback(succeeded_peers, rb_op, rb_cmd, rb_args, ddl_ctx.schema_epoch,
-                             ddl_ctx.timeout_ms);
+    std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    std::vector<std::string> names;
+    names.reserve(GetIndices().size());
+    for (const auto& [name, ptr] : GetIndices()) {
+      if (ptr) names.push_back(name);
     }
-    return RedisModule_ReplyWithError(ctx, local_err.c_str());
+    std::sort(names.begin(), names.end());
+    resp.indices.reserve(names.size());
+    for (const auto& name : names) {
+      const auto& entry = *GetIndices().at(name);
+      std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
+      SchemaIndexSnapshot snap;
+      snap.spec = entry.spec;
+      snap.synonyms = entry.synonyms.Dump();
+      resp.indices.push_back(std::move(snap));
+    }
   }
 
-  RedisModule_ReplicateVerbatim(ctx);
+  {
+    std::shared_lock<std::shared_mutex> alk(GetAliasesMutex());
+    for (const auto& [alias, target] : GetAliases()) {
+      resp.aliases.emplace_back(alias, target);
+    }
+  }
+  std::sort(resp.aliases.begin(), resp.aliases.end());
+
+  {
+    std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
+    for (const auto& [dname, tdict] : GetTermDicts()) {
+      resp.term_dicts.emplace_back(dname, tdict.Dump());
+    }
+  }
+  std::sort(resp.term_dicts.begin(), resp.term_dicts.end());
+  return resp;
+}
+
+uint64_t SchemaDigest(RpcSchemaSyncResponse& snapshot) {
+  const auto epoch = snapshot.schema_epoch;
+  snapshot.schema_epoch = 0;
+  std::string bytes;
+  EncodeSchemaSyncResponse(snapshot, bytes);
+  snapshot.schema_epoch = epoch;
+  uint64_t hash = 14695981039346656037ULL;
+  for (unsigned char c : bytes) hash = (hash ^ c) * 1099511628211ULL;
+  return hash ? hash : 1;
+}
+
+uint64_t CurrentSchemaDigest() {
+  auto snapshot = ReadSchemaSnapshot();
+  return SchemaDigest(snapshot);
+}
+
+bool DdlReserved() {
+  if (reservation.transaction && reservation.deadline_ms <= RedisModule_Milliseconds()) reservation = {};
+  return reservation.transaction != 0;
+}
+
+bool OwnsReservation(const RpcDdlRequest& req) {
+  return reservation.transaction == req.transaction && reservation.coordinator_node_id == req.coordinator_node_id &&
+         req.transaction && reservation.deadline_ms == req.deadline_ms && reservation.cmd_name == req.cmd_name &&
+         reservation.args == req.args && reservation.schema_digest == req.schema_digest;
+}
+
+bool ApplyDdlPhase(RedisModuleCtx* ctx, const RpcDdlRequest& req, int64_t& reply, std::string& err) {
   auto& mgr = ClusterManager::Instance();
-  SetPersistedSchemaEpoch(mgr.GetSchemaEpoch());
-  mgr.BroadcastHello(ctx, /*request_reply=*/false);
-
-  if (ddl_ctx.reply_integer) {
-    return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(int_reply));
+  if (req.flags == kDdlAbort) {
+    if (OwnsReservation(req)) reservation = {};
+    return true;
   }
+  if (!req.transaction || req.deadline_ms <= RedisModule_Milliseconds() || !mgr.IsClusterEnabled()) {
+    err = "expired or unsupported DDL request, or cluster execution disabled";
+    return false;
+  }
+  if (req.flags == kDdlPrepare) {
+    if (DdlReserved() && !OwnsReservation(req)) {
+      err = "another DDL is in progress";
+      return false;
+    }
+    if (CurrentSchemaDigest() != req.schema_digest) {
+      err = "schema mismatch during prepare";
+      return false;
+    }
+    reservation = req;
+    return true;
+  }
+  if (req.flags != kDdlCommit || !OwnsReservation(req) || req.schema_epoch <= mgr.GetSchemaEpoch()) {
+    err = "unprepared or stale DDL commit";
+    return false;
+  }
+  reservation = {};
+  if (CurrentSchemaDigest() != req.schema_digest || req.deadline_ms <= RedisModule_Milliseconds()) {
+    err = "schema changed or deadline elapsed during prepare";
+    return false;
+  }
+  if (!ApplyLocalDdlCommand(ctx, req.cmd_name, req.args, true, false, reply, err)) return false;
+  ReplicateDdlCommand(ctx, req.cmd_name, req.args);
+  mgr.SetSchemaEpoch(req.schema_epoch);
+  SetPersistedSchemaEpoch(req.schema_epoch);
+  return true;
+}
+
+int ClusterDdlReplyCallback(RedisModuleCtx* ctx, RedisModuleString**, int) {
+  auto* holder = static_cast<std::shared_ptr<ClusterDdlContext>*>(RedisModule_GetBlockedClientPrivateData(ctx));
+  if (!holder || !*holder) return RedisModule_ReplyWithError(ctx, "ERR internal cluster DDL state missing");
+  auto& ddl = **holder;
+  std::lock_guard<std::mutex> lock(ddl.mu);
+  if (!ddl.failure.empty()) return RedisModule_ReplyWithError(ctx, ddl.failure.c_str());
+  if (ddl.reply_integer) return RedisModule_ReplyWithLongLong(ctx, ddl.int_reply);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -295,16 +290,7 @@ void HandleRemoteDdlRequest(const RpcFrame& req_frame, const std::string& /*peer
           RedisModuleCtx* tctx = guard.get();
           RedisModule_SelectDb(tctx, 0);
 
-          bool is_rollback = (req.flags & kDdlFlagRollback) != 0;
-          ok = ApplyLocalDdlCommand(tctx, req.cmd_name, req.args, /*is_cluster_mode=*/true,
-                                    is_rollback, int_reply, err);
-          if (ok) {
-            ReplicateDdlCommand(tctx, req.cmd_name, req.args);
-            if (!is_rollback && req.schema_epoch > mgr.GetSchemaEpoch()) {
-              mgr.SetSchemaEpoch(req.schema_epoch);
-              SetPersistedSchemaEpoch(req.schema_epoch);
-            }
-          }
+          ok = ApplyDdlPhase(tctx, req, int_reply, err);
           cur_epoch = mgr.GetSchemaEpoch();
         }
 
@@ -330,7 +316,7 @@ void HandleSchemaSyncRequest(const RpcFrame& req_frame, const std::string& /*pee
     return;
   }
 
-  GetSearchExecutor().Submit([send_resp = std::move(send_resp)]() mutable {
+  GetSearchExecutor().Submit([req, send_resp = std::move(send_resp)]() mutable {
     auto& mgr = ClusterManager::Instance();
     if (mgr.IsShuttingDown()) {
       RpcErrorPayload err{503, "node shutting down"};
@@ -350,46 +336,11 @@ void HandleSchemaSyncRequest(const RpcFrame& req_frame, const std::string& /*pee
         send_resp(RpcOpCode::kRpcSchemaSyncResp, kRpcFlagError, std::move(out));
         return;
       }
-      resp.schema_epoch = mgr.GetSchemaEpoch();
-
-      {
-        std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
-        std::vector<std::string> names;
-        names.reserve(GetIndices().size());
-        for (const auto& [name, ptr] : GetIndices()) {
-          if (ptr) names.push_back(name);
-        }
-        std::sort(names.begin(), names.end());
-        resp.indices.reserve(names.size());
-        for (const auto& name : names) {
-          const auto& entry = *GetIndices().at(name);
-          std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-          SchemaIndexSnapshot snap;
-          snap.spec = entry.spec;
-          auto dumped = entry.synonyms.Dump();
-          snap.synonyms.reserve(dumped.size());
-          for (auto& [gid, terms] : dumped) {
-            snap.synonyms.emplace_back(std::move(gid), std::move(terms));
-          }
-          resp.indices.push_back(std::move(snap));
-        }
+      resp = ReadSchemaSnapshot();
+      if (req.local_schema_epoch == resp.schema_epoch && req.schema_digest == SchemaDigest(resp)) {
+        send_resp(RpcOpCode::kRpcSchemaSyncResp, kRpcFlagNone, {});
+        return;
       }
-
-      {
-        std::shared_lock<std::shared_mutex> alk(GetAliasesMutex());
-        for (const auto& [alias, target] : GetAliases()) {
-          resp.aliases.emplace_back(alias, target);
-        }
-      }
-      std::sort(resp.aliases.begin(), resp.aliases.end());
-
-      {
-        std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
-        for (const auto& [dname, tdict] : GetTermDicts()) {
-          resp.term_dicts.emplace_back(dname, tdict.Dump());
-        }
-      }
-      std::sort(resp.term_dicts.begin(), resp.term_dicts.end());
     }
 
     std::string encoded;
@@ -398,7 +349,7 @@ void HandleSchemaSyncRequest(const RpcFrame& req_frame, const std::string& /*pee
   });
 }
 
-void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp) {
+void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp, const std::string& source) {
   auto& mgr = ClusterManager::Instance();
   if (mgr.IsShuttingDown()) {
     g_schema_sync_in_flight.store(false, std::memory_order_release);
@@ -413,7 +364,10 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp) {
   RedisModuleCtx* tctx = guard.get();
   RedisModule_SelectDb(tctx, 0);
 
-  if (resp.schema_epoch > mgr.GetSchemaEpoch()) {
+  const auto epoch = mgr.GetSchemaEpoch();
+  const bool repair = resp.schema_epoch == epoch && source < mgr.MyNodeId() &&
+                      SchemaDigest(resp) != CurrentSchemaDigest();
+  if (mgr.IsClusterEnabled() && !DdlReserved() && (resp.schema_epoch > epoch || repair)) {
     // 1. Sync term dictionaries first (indices may reference DICT) and replicate deltas
     std::vector<std::pair<std::string, std::vector<std::string>>> dict_dels;
     std::vector<std::pair<std::string, std::vector<std::string>>> dict_adds;
@@ -2665,16 +2619,103 @@ void RegisterClusterCoordinatorHandlers() {
   mgr.RegisterRpcHandler(RpcOpCode::kRpcCursor, HandleCursorRequest);
 }
 
+namespace {
+
+void FinishDdl(const std::shared_ptr<ClusterDdlContext>& ddl) {
+  RedisModuleBlockedClient* bc;
+  {
+    std::lock_guard<std::mutex> lock(ddl->mu);
+    bc = ddl->bc;
+    ddl->bc = nullptr;
+  }
+  g_active_ddls.Unblock(ddl, bc);
+}
+
+void SendDdlPhase(const std::shared_ptr<ClusterDdlContext>& ddl);
+
+void DecideDdl(const std::shared_ptr<ClusterDdlContext>& ddl) {
+  auto& mgr = ClusterManager::Instance();
+  {
+    DetachedCtxGuard guard(mgr);
+    std::lock_guard<std::mutex> lock(ddl->mu);
+    if (!guard) ddl->failure = "ERR detached context unavailable";
+    if (ddl->cancelled) ddl->failure = "ERR client disconnected before commit";
+    if (ddl->failure.empty()) {
+      RedisModule_SelectDb(guard.get(), 0);
+      ddl->req.schema_epoch = std::max(ddl->highest_epoch, mgr.GetSchemaEpoch()) + 1;
+      ddl->req.flags = kDdlCommit;
+      std::string err;
+      if (!ApplyDdlPhase(guard.get(), ddl->req, ddl->int_reply, err)) {
+        ddl->failure = "ERR cluster DDL failed on coordinator: " + err;
+      }
+    }
+    if (!ddl->failure.empty()) {
+      ddl->req.flags = kDdlAbort;
+      if (guard && OwnsReservation(ddl->req)) reservation = {};
+    }
+  }
+  SendDdlPhase(ddl);
+}
+
+void SendDdlPhase(const std::shared_ptr<ClusterDdlContext>& ddl) {
+  auto& mgr = ClusterManager::Instance();
+  const auto phase = ddl->req.flags;
+  std::string payload;
+  EncodeDdlRequest(ddl->req, payload);
+  ddl->pending = ddl->peers.size();
+  const auto remaining = std::max<int64_t>(1, ddl->req.deadline_ms - RedisModule_Milliseconds());
+  for (const auto& peer : ddl->peers) {
+    mgr.RpcClient().SendAsync(peer.node_id, peer.ip, peer.rpc_port, ddl->opcode, payload, remaining,
+        [ddl, phase, id = peer.node_id](RpcResponse response) {
+          RpcDdlResponse ack;
+          const bool ok = response.status == RpcStatus::kOk && !(response.flags & kRpcFlagError) &&
+                          DecodeDdlResponse(response.payload, ack) && ack.ok;
+          {
+            std::lock_guard<std::mutex> lock(ddl->mu);
+            if (!ok && ddl->failure.empty()) {
+              const auto reason = ack.error_msg.empty() ? RpcStatusToString(response.status) : ack.error_msg;
+              ddl->failure = phase == kDdlCommit
+                  ? "ERR cluster DDL committed locally, acknowledgement missing from " + id + ": " + reason
+                  : "ERR cluster DDL failed on " + id + ": " + reason;
+            }
+            ddl->highest_epoch = std::max(ddl->highest_epoch, ack.applied_epoch);
+            if (--ddl->pending) return;
+          }
+          if (phase == kDdlPrepare) {
+            GetSearchExecutor().Submit([ddl] { DecideDdl(ddl); });
+          } else {
+            // After the decision a lost acknowledgement cannot safely be
+            // undone. The committed higher epoch is the recovery source.
+            if (phase == kDdlCommit) {
+              GetSearchExecutor().Submit([] {
+                auto& manager = ClusterManager::Instance();
+                DetachedCtxGuard guard(manager);
+                if (guard) manager.BroadcastHello(guard.get(), false);
+              });
+            }
+            FinishDdl(ddl);
+          }
+        });
+  }
+}
+
+}  // namespace
+
 int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& cmd_name,
                       const std::vector<std::string>& args, bool reply_integer) {
   auto& mgr = ClusterManager::Instance();
   mgr.RefreshTopology(ctx);
   auto topo = mgr.GetTopology();
 
+  if (!topo || topo->masters.empty()) {
+    return RedisModule_ReplyWithError(ctx, "ERR cluster DDL topology unavailable");
+  }
+  if (DdlReserved()) return RedisModule_ReplyWithError(ctx, "ERR cluster DDL already in progress");
   std::vector<DdlPeerEndpoint> remote_masters;
-  if (topo) {
+  {
     for (const auto& m : topo->masters) {
-      if (m.is_myself || !m.is_healthy) continue;
+      if (m.is_myself) continue;
+      if (!m.is_healthy) return RedisModule_ReplyWithError(ctx, "ERR cluster DDL primary unavailable");
       if (!m.rpc_port_discovered || m.rpc_port <= 0 || m.ip.empty()) {
         std::string msg = "ERR cluster shard RPC endpoint not ready (" +
                           (m.node_id.size() > 8 ? m.node_id.substr(0, 8) : m.node_id) + ")";
@@ -2684,7 +2725,7 @@ int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& 
     }
   }
 
-  // Fallback to local execution if no remote healthy masters exist
+  // Single-primary cluster.
   if (remote_masters.empty()) {
     int64_t int_reply = 0;
     std::string err;
@@ -2701,146 +2742,27 @@ int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& 
     return RedisModule_ReplyWithSimpleString(ctx, "OK");
   }
 
-  uint64_t epoch = mgr.AdvanceSchemaEpoch();
-  SetPersistedSchemaEpoch(epoch);
-  int64_t timeout_ms = static_cast<int64_t>(GetClusterQueryTimeoutMs());
-
-  auto ddl_ctx = std::make_shared<ClusterDdlContext>();
-  ddl_ctx->opcode = opcode;
-  ddl_ctx->cmd_name = cmd_name;
-  ddl_ctx->args = args;
-  ddl_ctx->schema_epoch = epoch;
-  ddl_ctx->timeout_ms = timeout_ms;
-  ddl_ctx->reply_integer = reply_integer;
-  ddl_ctx->pending = remote_masters.size();
-
-  // Pass timeout=0 because ClusterRpcClient::SendAsync enforces timeout_ms on every peer
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
-      ctx, ClusterDdlReplyCallback, ClusterDdlTimeoutCallback, ClusterDdlFreePrivData, 0);
-  if (!bc) {
-    return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster DDL");
-  }
-  ddl_ctx->bc = bc;
-  g_active_ddls.Register(bc, ddl_ctx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterDdlDisconnectCallback);
-  }
-
-  RpcDdlRequest req;
-  req.schema_epoch = epoch;
+  auto ddl = std::make_shared<ClusterDdlContext>();
+  ddl->opcode = opcode;
+  ddl->peers = std::move(remote_masters);
+  ddl->reply_integer = reply_integer;
+  const auto timeout_ms = static_cast<int64_t>(GetClusterQueryTimeoutMs());
+  auto& req = ddl->req;
   req.coordinator_node_id = mgr.MyNodeId();
   req.cmd_name = cmd_name;
   req.args = args;
-  req.flags = kDdlFlagNone;
-
-  std::string encoded_req;
-  EncodeDdlRequest(req, encoded_req);
-
-  for (const auto& peer : remote_masters) {
-    mgr.RpcClient().SendAsync(
-        peer.node_id, peer.ip, peer.rpc_port, opcode, encoded_req, timeout_ms,
-        [ddl_ctx, peer](RpcResponse resp) {
-          bool peer_ok = false;
-          std::string peer_err;
-          if (resp.status != RpcStatus::kOk) {
-            peer_err = std::string(RpcStatusToString(resp.status)) +
-                       (resp.error_msg.empty() ? "" : (": " + resp.error_msg));
-          } else if (resp.flags & kRpcFlagError) {
-            peer_err = resp.error_msg.empty() ? "remote RPC error" : resp.error_msg;
-          } else {
-            RpcDdlResponse ddl_resp;
-            if (!DecodeDdlResponse(resp.payload, ddl_resp)) {
-              peer_err = "malformed DDL response";
-            } else if (!ddl_resp.ok) {
-              peer_err = ddl_resp.error_msg.empty() ? "remote DDL rejected" : ddl_resp.error_msg;
-            } else {
-              peer_ok = true;
-            }
-          }
-
-          bool start_rollback = false;
-          bool apply_detached_if_disconnected = false;
-          bool already_cancelled = false;
-          std::vector<DdlPeerEndpoint> rollback_targets;
-          std::vector<DdlPeerEndpoint> succeeded_copy;
-          RedisModuleBlockedClient* to_unblock = nullptr;
-          RpcOpCode rb_op = RpcOpCode::kRpcDdlDrop;
-          std::string rb_cmd;
-          std::vector<std::string> rb_args;
-
-          {
-            std::lock_guard<std::mutex> lk(ddl_ctx->mu);
-            if (peer_ok) {
-              ddl_ctx->succeeded_peers.push_back(peer);
-            } else if (ddl_ctx->failed_reason.empty()) {
-              ddl_ctx->failed_node_id = peer.node_id;
-              ddl_ctx->failed_reason = peer_err;
-            }
-            if (ddl_ctx->pending > 0) ddl_ctx->pending--;
-            if (ddl_ctx->pending == 0 && !ddl_ctx->finished) {
-              if (!ddl_ctx->failed_reason.empty() && !ddl_ctx->succeeded_peers.empty() &&
-                  BuildRollbackSpec(ddl_ctx->cmd_name, ddl_ctx->args, rb_op, rb_cmd, rb_args)) {
-                ddl_ctx->in_rollback = true;
-                ddl_ctx->pending = ddl_ctx->succeeded_peers.size();
-                rollback_targets = ddl_ctx->succeeded_peers;
-                start_rollback = true;
-              } else {
-                ddl_ctx->finished = true;
-                if (ddl_ctx->failed_reason.empty()) {
-                  apply_detached_if_disconnected = true;
-                  succeeded_copy = ddl_ctx->succeeded_peers;
-                }
-                already_cancelled = ddl_ctx->cancelled;
-                if (!ddl_ctx->cancelled) {
-                  to_unblock = ddl_ctx->bc;
-                  ddl_ctx->bc = nullptr;
-                }
-              }
-            }
-          }
-
-          if (start_rollback) {
-            auto& cmgr = ClusterManager::Instance();
-            RpcDdlRequest rb_req;
-            rb_req.schema_epoch = ddl_ctx->schema_epoch;
-            rb_req.coordinator_node_id = cmgr.MyNodeId();
-            rb_req.cmd_name = rb_cmd;
-            rb_req.args = rb_args;
-            rb_req.flags = kDdlFlagRollback;
-            std::string rb_encoded;
-            EncodeDdlRequest(rb_req, rb_encoded);
-
-            for (const auto& rb_peer : rollback_targets) {
-              cmgr.RpcClient().SendAsync(
-                  rb_peer.node_id, rb_peer.ip, rb_peer.rpc_port, rb_op, rb_encoded,
-                  ddl_ctx->timeout_ms, [ddl_ctx](RpcResponse) {
-                    RedisModuleBlockedClient* rb_unblock = nullptr;
-                    {
-                      std::lock_guard<std::mutex> lk(ddl_ctx->mu);
-                      if (ddl_ctx->pending > 0) ddl_ctx->pending--;
-                      if (ddl_ctx->pending == 0 && !ddl_ctx->finished) {
-                        ddl_ctx->finished = true;
-                        if (!ddl_ctx->cancelled) {
-                          rb_unblock = ddl_ctx->bc;
-                          ddl_ctx->bc = nullptr;
-                        }
-                      }
-                    }
-                    UnblockDdlClient(ddl_ctx, rb_unblock);
-                  });
-            }
-            return;
-          }
-
-          bool unblocked = UnblockDdlClient(ddl_ctx, to_unblock);
-          // If all remote shards succeeded but the client disconnected before ReplyCallback could
-          // run, apply the DDL locally on DetachedCtx so the Coordinator never diverges from peers.
-          if (apply_detached_if_disconnected && (already_cancelled || !unblocked)) {
-            ApplyDdlLocallyDetached(ddl_ctx, std::move(succeeded_copy));
-          }
-        });
-  }
-
+  req.flags = kDdlPrepare;
+  req.transaction = ++next_transaction;
+  req.schema_digest = CurrentSchemaDigest();
+  req.deadline_ms = SaturatingAddMs(RedisModule_Milliseconds(), timeout_ms);
+  auto* bc = RedisModule_BlockClient(ctx, ClusterDdlReplyCallback, ClusterDdlTimeoutCallback,
+                                     ClusterDdlFreePrivData, 0);
+  if (!bc) return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster DDL");
+  reservation = req;
+  ddl->bc = bc;
+  g_active_ddls.Register(bc, ddl);
+  if (RedisModule_SetDisconnectCallback) RedisModule_SetDisconnectCallback(bc, ClusterDdlDisconnectCallback);
+  SendDdlPhase(ddl);
   return REDISMODULE_OK;
 }
 
@@ -2859,7 +2781,7 @@ void TriggerSchemaSyncIfNeeded(RedisModuleCtx* /*ctx*/) {
       break;
     }
   }
-  if (!myself_is_master) return;
+  if (!myself_is_master || !mgr.IsClusterEnabled() || DdlReserved()) return;
 
   uint64_t local_epoch = mgr.GetSchemaEpoch();
   const ShardNodeInfo* best_peer = nullptr;
@@ -2868,7 +2790,8 @@ void TriggerSchemaSyncIfNeeded(RedisModuleCtx* /*ctx*/) {
     if (n.is_myself || !n.is_healthy || !n.rpc_port_discovered || n.rpc_port <= 0 || n.ip.empty()) {
       continue;
     }
-    if (n.schema_epoch > local_epoch) {
+    // For equal clocks choose a deterministic source, never a replica.
+    if (n.schema_epoch > local_epoch || (n.schema_epoch == local_epoch && n.node_id < mgr.MyNodeId())) {
       if (!best_peer || n.schema_epoch > best_peer->schema_epoch ||
           (n.schema_epoch == best_peer->schema_epoch && n.node_id < best_peer->node_id)) {
         best_peer = &n;
@@ -2879,7 +2802,8 @@ void TriggerSchemaSyncIfNeeded(RedisModuleCtx* /*ctx*/) {
 
   int64_t now = ClusterNowMs();
   int64_t last = g_last_schema_sync_ms.load(std::memory_order_acquire);
-  if (now - last < kSchemaSyncRetryCooldownMs) return;
+  const bool equal_epoch = best_peer->schema_epoch == local_epoch;
+  if (now - last < (equal_epoch ? 5000 : kSchemaSyncRetryCooldownMs)) return;
 
   bool expected = false;
   if (!g_schema_sync_in_flight.compare_exchange_strong(expected, true,
@@ -2891,24 +2815,25 @@ void TriggerSchemaSyncIfNeeded(RedisModuleCtx* /*ctx*/) {
   RpcSchemaSyncRequest req;
   req.requester_node_id = mgr.MyNodeId();
   req.local_schema_epoch = local_epoch;
+  if (equal_epoch) req.schema_digest = CurrentSchemaDigest();
   std::string encoded;
   EncodeSchemaSyncRequest(req, encoded);
 
   int64_t timeout_ms = static_cast<int64_t>(GetClusterQueryTimeoutMs());
   mgr.RpcClient().SendAsync(
       best_peer->node_id, best_peer->ip, best_peer->rpc_port, RpcOpCode::kRpcSchemaSyncReq,
-      encoded, timeout_ms, [](RpcResponse resp) {
+      encoded, timeout_ms, [source = best_peer->node_id](RpcResponse resp) {
         if (resp.status != RpcStatus::kOk || (resp.flags & kRpcFlagError) != 0) {
           g_schema_sync_in_flight.store(false, std::memory_order_release);
           return;
         }
         RpcSchemaSyncResponse sync_resp;
-        if (!DecodeSchemaSyncResponse(resp.payload, sync_resp)) {
+        if (resp.payload.empty() || !DecodeSchemaSyncResponse(resp.payload, sync_resp)) {
           g_schema_sync_in_flight.store(false, std::memory_order_release);
           return;
         }
-        GetSearchExecutor().Submit([sync_resp = std::move(sync_resp)]() mutable {
-          ApplySchemaSyncSnapshot(std::move(sync_resp));
+        GetSearchExecutor().Submit([source, sync_resp = std::move(sync_resp)]() mutable {
+          ApplySchemaSyncSnapshot(std::move(sync_resp), source);
         });
       });
 }

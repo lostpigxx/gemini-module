@@ -30,7 +30,7 @@ modules/gemini-search/
     search_keyspace.cc       # ON HASH / ON JSON 扫描、后台增量建索引 Timer、Keyspace 事件与 FLUSHDB/LOADING
     search_rdb.h/.cc         # RDB 序列化/反序列化（encver 1..15）、aux_save2/aux_load（v1/v2/v3）、AOF Rewrite、ModuleType 回调
     cluster_topology.h/.cc   # Redis Cluster 检测、Cluster Bus Hello 自动发现、slot_to_master/owns_slots、IP 白名单与 FT._DEBUG CLUSTER
-    cluster_coordinator.h/.cc # 分布式 Coordinator 状态机（DDL 两阶段广播/回滚、SchemaSync、FT.SEARCH/HYBRID/AGGREGATE/INFO/TAGVALS/SPELLCHECK/SUG/PROFILE/CURSOR）
+    cluster_coordinator.h/.cc # 分布式 Coordinator 状态机（DDL 预备与提交、SchemaSync、FT.SEARCH/HYBRID/AGGREGATE/INFO/TAGVALS/SPELLCHECK/SUG/PROFILE/CURSOR）
     # ── 纯算法核心层（不 include redismodule.h，可独立编译运行 GTest）──
     index_spec.h/.cc         # Schema 定义（FieldSpec / IndexSpec）
     document_store.h/.cc     # 文档存储与精确内存统计（MemoryUsage）
@@ -146,7 +146,9 @@ modules/gemini-search/
    - 通过 Redis Cluster Bus 广播轻量 `ClusterBusHello`（含 `rpc_port`、`schema_epoch`、`protocol_ver`），结合 `CLUSTER NODES` / `CLUSTER SLOTS` 构建线程安全不可变快照 `ClusterTopology`（维护 `slot_to_master` 与每节点 `owns_slots`）。
    - 节点间数据面采用独立 I/O 线程的非阻塞多路复用 TCP RPC（`GMSC` 魔数、30 字节定长头 + 头/负载双 CRC32、32 MiB 单帧上限、复用长连接池），并通过 `FT._DEBUG CLUSTER [PING]` 提供全链路观测。
 2. **分布式 DDL、持久化与自愈（Phase 67）**：
-   - `FT.CREATE` / `FT.DROPINDEX` / `FT.ALTER` / `FT.ALIAS*` / `FT.SYNUPDATE` / `FT.DICT*` 采用两阶段广播 + 冲突自动补偿回滚，并携带单调递增 `schema_epoch`。
+   - `FT.CREATE` / `FT.DROPINDEX` / `FT.ALTER` / `FT.ALIAS*` / `FT.SYNUPDATE` / `FT.DICT*` 共用预备和提交协议。预备阶段校验架构摘要并临时保留事务，任何主节点拒绝或超时都会中止，所有节点都不执行命令。各主节点须保持时钟同步，超过绝对截止时间的请求不能提交。
+   - 协调节点收齐确认后先在本地提交，再把新 `schema_epoch` 和决定发给各节点。提交确认丢失时会明确返回本地已提交，禁止将错误视为已回滚。节点按版本同步架构，同版本摘要不同时以节点 ID 最小的健康主节点为准。架构同步无法重放 `DD` 删除文档等数据操作。此协议没有持久化事务日志，协调节点崩溃时仍需核对各节点。
+   - 新 DDL 帧与旧版本不兼容。滚动升级期间应暂停集群架构变更，直到所有主节点升级完毕。
    - 新加入或落后节点通过 `kRpcSchemaSyncReq/Resp` 自动拉取全量 Schema 并触发后台增量索引；多 Master 集群下明确拒绝无前缀绑定单槽位的旧版 `FT.ADD`/`FT.DEL`。
 3. **Query-Then-Fetch 与多路融合（Phases 68–69）**：
    - **远端分片零 Redis 主线程阻塞**：RPC 收到查询后直接提交至 `SearchExecutor` 线程池，仅短持 `GetIndicesMutex()` 拷贝 `std::shared_ptr<IndexEntry>`，再持 per-index `shared_lock` 执行局部检索。
@@ -168,7 +170,7 @@ modules/gemini-search/
 - **GTest 单元测试**（21 个测试二进制，覆盖核心算法、集群核心与并发安全）：覆盖 `TextIndex`、`TagIndex`/`NumericIndex`、`VectorIndex`/`HnswIndex`、`HybridFusion`、`SearchExecutor`、`QueryParser`、`ExprEngine`、`Rdb/Aux/AOF/ModuleType`、`ClusterCodec`（含字节级截断/CRC Fuzz）、`ClusterRpc`（并发多路复用、超时丢弃、重启重连、MAC 鉴权、IP 白名单、并发配额）、`ClusterMerger`（10k 文档多模式对拍、BM25 DFS 90% 倾斜、MIGRATE 双写去重）、`ClusterAggReduce`（全部 12 种 Reducer 1/3/5/8 分片对拍）及 ASan+UBSan 内存安全测试。
 - **Tcl 集成测试**（`modules/gemini-search/tests/tcl/search_test.tcl`）：覆盖全部 32 个 `FT.*` 命令、BGSAVE/BGREWRITEAOF 重启、Master-Replica `PSYNC` 复制、Keyspace 事件、`ON JSON` 与 `gemini-json` 联调、RESP3 连接。
 - **SDK 兼容测试**（`ci/sdk_compat_test.py`）：使用 `redis-py` 高层 `r.ft()` API 在 RESP2 与 RESP3 下验证端到端兼容。
-- **Redis 7 Cluster 集成测试**（`ci/cluster_test.py`，9 阶段）：覆盖多节点路由/`MOVED`/`CROSSSLOT`/6 类型 `MIGRATE`、Phase 66 拓扑/RPC/配置、Phase 67 DDL 广播/回滚/持久化重启/第 4 节点自愈、Phase 68 3,000 文档 33 查询单机黄金对拍、Phase 69 `FT.HYBRID`/90% 倾斜 BM25 DFS/辅助命令、Phase 70 `FT.AGGREGATE` 全 12 Reducer/跨节点游标/`CLUSTER_AGG_MAX_GROUPS`、Phase 71 并发 500-slot `MIGRATE` 与 6 节点（3M+3R）`SIGKILL` Failover + `CLUSTER_AUTH_TOKEN`。
+- **Redis 7 Cluster 集成测试**（`ci/cluster_test.py`，9 阶段）：覆盖多节点路由/`MOVED`/`CROSSSLOT`/6 类型 `MIGRATE`、Phase 66 拓扑/RPC/配置、Phase 67 DDL 预备/提交/中止/持久化重启/第 4 节点自愈、Phase 68 3,000 文档 33 查询单机黄金对拍、Phase 69 `FT.HYBRID`/90% 倾斜 BM25 DFS/辅助命令、Phase 70 `FT.AGGREGATE` 全 12 Reducer/跨节点游标/`CLUSTER_AGG_MAX_GROUPS`、Phase 71 并发 500-slot `MIGRATE` 与 6 节点（3M+3R）`SIGKILL` Failover + `CLUSTER_AUTH_TOKEN`。
 - **Python 长稳测试**：
   - 单机 `ci/search_soak_test.py`（RESP2 + RESP3，60s ~500k ops，内存增量 `+0.20 MB`）；
   - 集群 `ci/search_cluster_soak_test.py`（3 节点混合 `HSET`/`JSON.SET`/`DEL`/`FT.SEARCH`/`FT.HYBRID`/`FT.AGGREGATE`/跨节点 `FT.CURSOR`/在线 `MIGRATE`，20s 实测 ~60k ops，零重复、零拒帧、内存增量 `+0.12 MB`）。

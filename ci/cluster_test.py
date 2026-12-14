@@ -21,6 +21,7 @@ import math
 import os
 import random
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -419,7 +420,7 @@ def test_search_cluster_phase67(
     modules: list[str],
     workdir: str,
 ) -> None:
-    """Verify gemini-search Phase 67: DDL broadcast, rollback, aux_save2 restart recovery, and 4th-node sync."""
+    """Verify gemini-search Phase 67: DDL prepare/commit and abort, aux_save2 restart recovery, and 4th-node sync."""
     # 1. Pre-populate Hash and JSON docs across all 3 shards BEFORE FT.CREATE
     t0, _ = find_tag_in_slot_range(nodes[0], 0, 5460)
     t1, _ = find_tag_in_slot_range(nodes[0], 5461, 10922)
@@ -499,7 +500,47 @@ def test_search_cluster_phase67(
             assert "not supported in cluster mode" in str(e), f"Unexpected error: {e}"
     print("  PASS: gemini-search Phase 67 DDL broadcast (CREATE/ALTER/ALIAS/SYN/DICT) & no-bare-key isolation")
 
-    # 5. Simulate partial failure on node2 (pre-existing conflict) -> verify rollback on node0 & node1
+    # A queued prepare that arrives after timeout must never execute a write.
+    def epoch(node):
+        return int(kv_list_to_dict(node.execute_command("FT._DEBUG", "CLUSTER"))["schema_epoch"])
+
+    before = [epoch(n) for n in nodes]
+    nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "100")
+    try:
+        procs[2].send_signal(signal.SIGSTOP)
+        try:
+            nodes[0].execute_command("FT.DICTADD", "p67_dict", "late")
+            raise AssertionError("expected prepare timeout")
+        except ResponseError as e:
+            assert "cluster DDL failed" in str(e), e
+    finally:
+        procs[2].send_signal(signal.SIGCONT)
+        nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "5000")
+    time.sleep(0.25)
+    for n in nodes:
+        assert "late" not in n.execute_command("FT.DICTDUMP", "p67_dict")
+    assert [epoch(n) for n in nodes] == before
+    print("  PASS: late DDL prepare cannot change the schema or advance its epoch")
+
+    # Equal epochs can hide divergent snapshots. Reconcile from the lowest primary ID.
+    for n in nodes:
+        n.execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "0")
+    names = [n.execute_command("CLUSTER", "MYID") for n in nodes]
+    for n, name in zip(nodes, names):
+        assert n.execute_command("FT.DICTADD", "p67_diverged", name) == 1
+    assert len({epoch(n) for n in nodes}) == 1
+    for n in nodes:
+        n.execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "1")
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if all(n.execute_command("FT.DICTDUMP", "p67_diverged") == [min(names)] for n in nodes):
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("equal-epoch schema digest mismatch was not repaired")
+    print("  PASS: equal-epoch schema sync converged")
+
+    # 5. A pre-existing conflict prevents all DDL mutations in the prepare phase.
     assert nodes[2].execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "0") == "OK"
     assert nodes[2].execute_command(
         "FT.CREATE", "p67_conflict", "ON", "HASH", "PREFIX", "1", "cf:", "SCHEMA", "a", "TEXT"
@@ -514,7 +555,25 @@ def test_search_cluster_phase67(
     except ResponseError as e:
         assert "index already exists" in str(e) or "cluster DDL failed" in str(e)
 
-    # Node0 and Node1 MUST have zero dirty p67_conflict index after automatic rollback
+    for command in (
+        ("FT.ALTER", "p67_hash", "SCHEMA", "ADD", "aborted", "TAG"),
+        ("FT.ALIASDEL", "p67_alias"),
+        ("FT.ALIASUPDATE", "p67_alias", "p67_json"),
+        ("FT.SYNUPDATE", "p67_hash", "rejected", "bad"),
+        ("FT.DICTADD", "p67_dict", "bad"),
+        ("FT.DICTDEL", "p67_dict", "redis"),
+        ("FT.DROPINDEX", "p67_hash"),
+    ):
+        try:
+            nodes[0].execute_command(*command)
+            raise AssertionError(f"unexpected commit: {command}")
+        except ResponseError as e:
+            assert "cluster DDL failed" in str(e), e
+    for n in nodes:
+        assert "p67_hash" in n.execute_command("FT._LIST")
+        assert sorted(n.execute_command("FT.DICTDUMP", "p67_dict")) == ["gemini", "redis"]
+        assert kv_list_to_dict(n.execute_command("FT.SYNDUMP", "p67_alias")).get("fast") == ["g1"]
+    # Node0 and Node1 must not have created p67_conflict.
     assert "p67_conflict" not in nodes[0].execute_command("FT._LIST")
     assert "p67_conflict" not in nodes[1].execute_command("FT._LIST")
 
@@ -522,7 +581,7 @@ def test_search_cluster_phase67(
     assert nodes[2].execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "0") == "OK"
     assert nodes[2].execute_command("FT.DROPINDEX", "p67_conflict") == "OK"
     assert nodes[2].execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "1") == "OK"
-    print("  PASS: gemini-search Phase 67 two-step DDL compensation rollback on shard conflict")
+    print("  PASS: gemini-search Phase 67 two-phase DDL abort on shard conflict")
 
     # 6. Node1 SAVE + restart -> verify aux_save2 (encver 2) restores Schema, HNSW & local docs
     assert nodes[1].save() is True

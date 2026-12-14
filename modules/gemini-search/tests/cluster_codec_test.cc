@@ -383,6 +383,20 @@ TEST(ClusterCodecTest, DdlAndSchemaSyncPayloadsRoundTrip) {
   EXPECT_EQ(ddl_req_out.cmd_name, ddl_req.cmd_name);
   EXPECT_EQ(ddl_req_out.args, ddl_req.args);
   EXPECT_EQ(ddl_req_out.flags, ddl_req.flags);
+  for (auto phase : {kDdlPrepare, kDdlCommit, kDdlAbort}) {
+    ddl_req.flags = phase;
+    ddl_req.transaction = 93;
+    ddl_req.schema_digest = 12345;
+    ddl_req.deadline_ms = 123456789;
+    EncodeDdlRequest(ddl_req, ddl_req_buf);
+    ASSERT_TRUE(DecodeDdlRequest(ddl_req_buf, ddl_req_out));
+    EXPECT_EQ(ddl_req_out.flags, phase);
+    EXPECT_EQ(ddl_req_out.transaction, 93u);
+    EXPECT_EQ(ddl_req_out.schema_digest, 12345u);
+    EXPECT_EQ(ddl_req_out.deadline_ms, 123456789);
+    ddl_req_buf.pop_back();
+    EXPECT_FALSE(DecodeDdlRequest(ddl_req_buf, ddl_req_out));
+  }
 
   RpcDdlResponse ddl_resp{true, 3, 4242, ""};
   std::string ddl_resp_buf;
@@ -402,6 +416,11 @@ TEST(ClusterCodecTest, DdlAndSchemaSyncPayloadsRoundTrip) {
   ASSERT_TRUE(DecodeSchemaSyncRequest(sync_req_buf, sync_req_out));
   EXPECT_EQ(sync_req_out.requester_node_id, sync_req.requester_node_id);
   EXPECT_EQ(sync_req_out.local_schema_epoch, 10u);
+  EXPECT_EQ(sync_req_out.schema_digest, 0u);
+  sync_req.schema_digest = 9901;
+  EncodeSchemaSyncRequest(sync_req, sync_req_buf);
+  ASSERT_TRUE(DecodeSchemaSyncRequest(sync_req_buf, sync_req_out));
+  EXPECT_EQ(sync_req_out.schema_digest, 9901u);
 
   RpcSchemaSyncResponse sync_resp;
   sync_resp.schema_epoch = 99;

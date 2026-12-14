@@ -556,6 +556,11 @@ void EncodeDdlRequest(const RpcDdlRequest& req, std::string& out) {
   w.WriteString(req.cmd_name);
   w.WriteStringVec(req.args);
   w.WriteU32(req.flags);
+  if (req.flags & (kDdlPrepare | kDdlCommit | kDdlAbort)) {
+    w.WriteU64(req.transaction);
+    w.WriteU64(req.schema_digest);
+    w.WriteI64(req.deadline_ms);
+  }
   out = w.TakeBuffer();
 }
 
@@ -566,6 +571,9 @@ bool DecodeDdlRequest(std::string_view data, RpcDdlRequest& out) {
   if (!r.ReadString(out.cmd_name, kMaxDdlCmdBytes) || out.cmd_name.empty()) return false;
   if (!r.ReadStringVec(out.args, kMaxDdlArgs, kMaxRpcPayloadBytes)) return false;
   if (!r.ReadU32(out.flags)) return false;
+  if (out.flags & (kDdlPrepare | kDdlCommit | kDdlAbort)) {
+    if (!r.ReadU64(out.transaction) || !r.ReadU64(out.schema_digest) || !r.ReadI64(out.deadline_ms)) return false;
+  }
   return r.AtEnd();
 }
 
@@ -740,6 +748,7 @@ void EncodeSchemaSyncRequest(const RpcSchemaSyncRequest& req, std::string& out) 
   BinaryWriter w(64);
   w.WriteString(req.requester_node_id);
   w.WriteU64(req.local_schema_epoch);
+  if (req.schema_digest) w.WriteU64(req.schema_digest);
   out = w.TakeBuffer();
 }
 
@@ -747,6 +756,8 @@ bool DecodeSchemaSyncRequest(std::string_view data, RpcSchemaSyncRequest& out) {
   BinaryReader r(data);
   if (!r.ReadString(out.requester_node_id, kMaxNodeIdBytes)) return false;
   if (!r.ReadU64(out.local_schema_epoch)) return false;
+  out.schema_digest = 0;
+  if (!r.AtEnd() && !r.ReadU64(out.schema_digest)) return false;
   return r.AtEnd();
 }
 
