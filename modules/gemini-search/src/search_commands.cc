@@ -148,6 +148,22 @@ void OnSearchShutdownEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/,
 
 }  // namespace
 
+// Choose a single expiry writer among the primaries that actually receive
+// scatter queries. Fail closed while ownership or schema freshness is uncertain.
+static bool CanExpireTemporaryIndexes() {
+  auto& mgr = gemini_search::ClusterManager::Instance();
+  if (!mgr.IsClusterMode()) return true;
+  const auto topo = mgr.GetTopology();
+  if (!mgr.IsClusterEnabled() || !topo || !topo->has_slot_map) return false;
+  const gemini_search::ShardNodeInfo* owner = nullptr;
+  for (const auto& node : topo->masters) {
+    if (!node.owns_slots) continue;
+    if (!node.is_healthy || node.schema_epoch > mgr.GetSchemaEpoch()) return false;
+    if (!owner || node.node_id < owner->node_id) owner = &node;
+  }
+  return owner && owner->is_myself;
+}
+
 static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   int64_t now_ms = NowMs();
 
@@ -158,7 +174,7 @@ static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   const int flags = RedisModule_GetContextFlags(ctx);
   std::vector<std::string> expired;
   if ((flags & REDISMODULE_CTX_FLAGS_MASTER) && !(flags & REDISMODULE_CTX_FLAGS_LOADING) &&
-      !gemini_search::HasDdlReservation()) {
+      !gemini_search::HasDdlReservation() && CanExpireTemporaryIndexes()) {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
     for (const auto& [name, entry_ptr] : GetIndices()) {
       if (!entry_ptr) continue;
@@ -182,6 +198,9 @@ static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
       }
     }
   }
+
+  auto& mgr = gemini_search::ClusterManager::Instance();
+  if (!expired.empty() && mgr.IsClusterMode()) mgr.BroadcastHello(ctx, false);
 
   if (RedisModule_CreateTimer) {
     RedisModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);

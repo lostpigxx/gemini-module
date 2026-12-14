@@ -3728,6 +3728,16 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   r WAIT 1 2000
   set recreated [redis_command $rep_fd FT.INFO p41tmp]
   r FT.DROPINDEX p41tmp
+  r FT.CREATE promoted TEMPORARY 2 SCHEMA name TEXT
+  r WAIT 1 2000
+  for {set i 0} {$i < 12} {incr i} {
+    after 200
+    r FT.SEARCH promoted *
+  }
+  redis_command $rep_fd REPLICAOF NO ONE
+  after 1100
+  set promoted [redis_command $rep_fd FT._LIST]
+  r FT.DROPINDEX promoted
 
   catch {redis_command $rep_fd SHUTDOWN NOSAVE}
   catch {close $rep_fd}
@@ -3738,6 +3748,7 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   r FT.DROPINDEX p41hash
   r DEL p41h:1
 
+  if {"promoted" ni $promoted} { error "new primary expired an active index on promotion" }
   if {!$alive || !$expired || !$kept_doc || ![string match "*changed*" $recreated]} {
     error "TEMPORARY replication mismatch: alive=$alive expired=$expired kept=$kept_doc info=$recreated"
   }

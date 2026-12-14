@@ -1047,6 +1047,14 @@ void OnReplicationRoleChanged(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
                               uint64_t subevent, void* /*data*/) {
   if (subevent != REDISMODULE_EVENT_REPLROLECHANGED_NOW_MASTER) return;
   if (!ctx) return;
+  // Replicas do not observe reads on the old primary. Give a promoted
+  // primary a full idle period, including in standalone replication.
+  {
+    std::shared_lock<std::shared_mutex> lock(GetIndicesMutex());
+    for (const auto& [name, entry] : GetIndices()) {
+      if (entry && entry->spec.temporary_ttl > 0) TouchIndex(*entry);
+    }
+  }
   auto& mgr = gemini_search::ClusterManager::Instance();
   if (!mgr.IsClusterMode()) return;
 

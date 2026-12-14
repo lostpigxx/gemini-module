@@ -31,8 +31,10 @@ DIALECT accepts integers 1–4. SLOP accepts 0–1,000,000. SUMMARIZE accepts
 For `TEMPORARY <seconds>`, the primary checks the idle time once a second.
 Queries on the primary refresh the idle timer. Reads served by replicas do not extend
 the primary's deadline. Expiration propagates `FT.DROPINDEX` without `DD` to replicas
-and AOF, keeping the underlying document keys. In cluster mode each primary
-tracks its own shard's activity.
+and AOF, keeping the underlying document keys. In a cluster the lowest-ID slot-owning primary
+decides idle expiry. Expiration pauses during DDL reservations, uncertain slot
+ownership or unhealthy serving shards. Schema sync propagates removals, so
+visibility on peers is eventual. Promotion restarts the idle interval.
 
 | Command | Flags | Description |
 |---|---|---|

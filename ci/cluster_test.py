@@ -687,6 +687,20 @@ def test_search_cluster_phase67(
         finally:
             nodes[0].execute_command("ACL", "DELUSER", "localdrop")
 
+        # The fourth primary owns no slots and receives no scatter traffic.
+        for index in ("tmp_live", "tmp_idle"):
+            nodes[0].execute_command("FT.CREATE", index, "ON", "HASH", "PREFIX", "1", "tmp:",
+                                     "TEMPORARY", "2", "SCHEMA", "title", "TEXT")
+        participants = nodes + [node4]
+        until = time.monotonic() + 6
+        while time.monotonic() < until:
+            nodes[1].execute_command("FT.SEARCH", "tmp_live", "*", "NOCONTENT")
+            time.sleep(0.25)
+        for n in participants:
+            names = n.execute_command("FT._LIST")
+            assert "tmp_live" in names and "tmp_idle" not in names, names
+        nodes[0].execute_command("FT.DROPINDEX", "tmp_live")
+
         # 8. Broadcast FT.DROPINDEX DD across all masters (including 4th node)
         assert nodes[0].execute_command("FT.DROPINDEX", "p67_hash", "DD") == "OK"
         assert nodes[0].execute_command("FT.DROPINDEX", "p67_json") == "OK"
