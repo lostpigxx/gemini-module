@@ -717,11 +717,10 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
       if (arg_i >= argc) {
         return Error("ERR PARAMS requires count");
       }
-      char* endptr = nullptr;
-      std::string pcnt_s(ArgView(argv[arg_i]));
-      long param_count = std::strtol(pcnt_s.c_str(), &endptr, 10);
+      long long param_count = 0;
+      bool valid = RedisModule_StringToLongLong(argv[arg_i], &param_count) == REDISMODULE_OK;
       arg_i++;
-      if (*endptr != '\0' || param_count < 0 || param_count % 2 != 0) {
+      if (!valid || param_count < 0 || param_count % 2 != 0) {
         return Error("ERR PARAMS count must be a non-negative even integer");
       }
       long pairs = param_count / 2;
@@ -739,11 +738,10 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
       if (arg_i >= argc) {
         return Error("ERR RETURN requires count");
       }
-      char* endptr = nullptr;
-      std::string rcnt_s(ArgView(argv[arg_i]));
-      long ret_count = std::strtol(rcnt_s.c_str(), &endptr, 10);
+      long long ret_count = 0;
+      bool valid = RedisModule_StringToLongLong(argv[arg_i], &ret_count) == REDISMODULE_OK;
       arg_i++;
-      if (*endptr != '\0' || ret_count < 0) {
+      if (!valid || ret_count < 0) {
         return Error("ERR RETURN count must be a non-negative integer");
       }
       opts.has_return = true;
@@ -786,13 +784,9 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
       if (arg_i + 1 >= argc) {
         return Error("ERR LIMIT requires offset and count");
       }
-      char* ep1 = nullptr;
-      char* ep2 = nullptr;
-      std::string off_s(ArgView(argv[arg_i]));
-      std::string cnt_s(ArgView(argv[arg_i + 1]));
-      long long off = std::strtoll(off_s.c_str(), &ep1, 10);
-      long long cnt = std::strtoll(cnt_s.c_str(), &ep2, 10);
-      if (*ep1 != '\0' || *ep2 != '\0' || off < 0 || cnt < 0) {
+      long long off = 0, cnt = 0;
+      if (RedisModule_StringToLongLong(argv[arg_i], &off) != REDISMODULE_OK ||
+          RedisModule_StringToLongLong(argv[arg_i + 1], &cnt) != REDISMODULE_OK || off < 0 || cnt < 0) {
         return Error("ERR LIMIT offset and count must be non-negative integers");
       }
       opts.limit_offset = off;
@@ -816,11 +810,10 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
       if (arg_i >= argc) {
         return Error("ERR INFIELDS requires count");
       }
-      char* endptr = nullptr;
-      std::string inf_s(ArgView(argv[arg_i]));
-      long inf_count = std::strtol(inf_s.c_str(), &endptr, 10);
+      long long inf_count = 0;
+      bool valid = RedisModule_StringToLongLong(argv[arg_i], &inf_count) == REDISMODULE_OK;
       arg_i++;
-      if (*endptr != '\0' || inf_count < 0) {
+      if (!valid || inf_count < 0) {
         return Error("ERR INFIELDS count must be a non-negative integer");
       }
       opts.has_infields = true;
@@ -836,11 +829,10 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
       if (arg_i >= argc) {
         return Error("ERR INKEYS requires count");
       }
-      char* endptr = nullptr;
-      std::string ink_s(ArgView(argv[arg_i]));
-      long ink_count = std::strtol(ink_s.c_str(), &endptr, 10);
+      long long ink_count = 0;
+      bool valid = RedisModule_StringToLongLong(argv[arg_i], &ink_count) == REDISMODULE_OK;
       arg_i++;
-      if (*endptr != '\0' || ink_count < 0) {
+      if (!valid || ink_count < 0) {
         return Error("ERR INKEYS count must be a non-negative integer");
       }
       opts.has_inkeys = true;
@@ -880,10 +872,9 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
       if (arg_i >= argc) {
         return Error("ERR TIMEOUT requires value");
       }
-      char* endptr = nullptr;
-      std::string tms_s(ArgView(argv[arg_i]));
-      long long tms = std::strtoll(tms_s.c_str(), &endptr, 10);
-      if (*endptr != '\0' || tms < 0) {
+      long long tms = 0;
+      bool valid = RedisModule_StringToLongLong(argv[arg_i], &tms) == REDISMODULE_OK;
+      if (!valid || tms < 0) {
         return Error("ERR TIMEOUT must be a non-negative integer");
       }
       opts.timeout_ms = tms;
@@ -892,9 +883,11 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
       arg_i++;
       if (arg_i >= argc)
         return Error("ERR DIALECT requires value");
-      char* ep = nullptr;
-      opts.dialect = static_cast<int>(
-          std::strtol(std::string(ArgView(argv[arg_i])).c_str(), &ep, 10));
+      long long value = 0;
+      if (RedisModule_StringToLongLong(argv[arg_i], &value) != REDISMODULE_OK || value < 1 || value > 4) {
+        return Error("ERR DIALECT must be an integer in [1, 4]");
+      }
+      opts.dialect = static_cast<int>(value);
       opts.has_dialect = true;
       arg_i++;
     } else if (MatchArg(kw, "HIGHLIGHT")) {
@@ -903,11 +896,10 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
       if (arg_i < argc && MatchArg(ArgView(argv[arg_i]), "FIELDS")) {
         arg_i++;
         if (arg_i >= argc) return Error("ERR HIGHLIGHT FIELDS requires count");
-        char* endptr = nullptr;
-        std::string hf_s(ArgView(argv[arg_i]));
-        long hf_count = std::strtol(hf_s.c_str(), &endptr, 10);
+        long long hf_count = 0;
+        bool valid = RedisModule_StringToLongLong(argv[arg_i], &hf_count) == REDISMODULE_OK;
         arg_i++;
-        if (*endptr != '\0' || hf_count < 0)
+        if (!valid || hf_count < 0)
           return Error("ERR HIGHLIGHT FIELDS count must be non-negative");
         for (long hf = 0; hf < hf_count; hf++) {
           if (arg_i >= argc) return Error("ERR not enough HIGHLIGHT FIELDS");
@@ -930,11 +922,10 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
       if (arg_i < argc && MatchArg(ArgView(argv[arg_i]), "FIELDS")) {
         arg_i++;
         if (arg_i >= argc) return Error("ERR SUMMARIZE FIELDS requires count");
-        char* endptr = nullptr;
-        std::string sf_s(ArgView(argv[arg_i]));
-        long sf_count = std::strtol(sf_s.c_str(), &endptr, 10);
+        long long sf_count = 0;
+        bool valid = RedisModule_StringToLongLong(argv[arg_i], &sf_count) == REDISMODULE_OK;
         arg_i++;
-        if (*endptr != '\0' || sf_count < 0)
+        if (!valid || sf_count < 0)
           return Error("ERR SUMMARIZE FIELDS count must be non-negative");
         for (long sf = 0; sf < sf_count; sf++) {
           if (arg_i >= argc) return Error("ERR not enough SUMMARIZE FIELDS");
@@ -947,16 +938,20 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
         if (MatchArg(sub, "FRAGS")) {
           arg_i++;
           if (arg_i >= argc) return Error("ERR SUMMARIZE FRAGS requires value");
-          char* ep = nullptr;
-          opts.summarize_frags = static_cast<int>(
-              std::strtol(std::string(ArgView(argv[arg_i])).c_str(), &ep, 10));
+          long long value = 0;
+          if (RedisModule_StringToLongLong(argv[arg_i], &value) != REDISMODULE_OK || value < 1 || value > 1024) {
+            return Error("ERR SUMMARIZE FRAGS must be an integer in [1, 1024]");
+          }
+          opts.summarize_frags = static_cast<int>(value);
           arg_i++;
         } else if (MatchArg(sub, "LEN")) {
           arg_i++;
           if (arg_i >= argc) return Error("ERR SUMMARIZE LEN requires value");
-          char* ep = nullptr;
-          opts.summarize_len = static_cast<int>(
-              std::strtol(std::string(ArgView(argv[arg_i])).c_str(), &ep, 10));
+          long long value = 0;
+          if (RedisModule_StringToLongLong(argv[arg_i], &value) != REDISMODULE_OK || value < 1 || value > 1000000) {
+            return Error("ERR SUMMARIZE LEN must be an integer in [1, 1000000]");
+          }
+          opts.summarize_len = static_cast<int>(value);
           arg_i++;
         } else if (MatchArg(sub, "SEPARATOR")) {
           arg_i++;

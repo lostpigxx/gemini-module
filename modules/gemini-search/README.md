@@ -16,6 +16,10 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
 
 ## Commands
 
+DIALECT accepts integers 1–4. SLOP accepts 0–1,000,000. SUMMARIZE accepts
+1–1,024 fragments and lengths of 1–1,000,000 words. RANDOM_SAMPLE accepts
+1–1,000,000 items and QUANTILE accepts finite percentiles from 0 through 1.
+
 ### Index Management
 
 For `TEMPORARY <seconds>`, the primary checks the idle time once a second.

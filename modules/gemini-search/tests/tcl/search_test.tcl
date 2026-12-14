@@ -2952,6 +2952,26 @@ test_assert "DIALECT 1 vs DIALECT 2 negation scoping differs" {
   r FT.DROPINDEX p29dia
 }
 
+test_assert "Reject invalid numeric search and aggregate options" {
+  r FT.CREATE numericopts SCHEMA price NUMERIC
+  r FT.ADD numericopts item FIELDS price 4
+  foreach cmd {{FT.SEARCH numericopts *} {FT.PROFILE numericopts SEARCH QUERY *}
+               {FT.AGGREGATE numericopts *} {FT.PROFILE numericopts AGGREGATE QUERY *}} {
+    foreach opts {{DIALECT abc} {DIALECT 0} {DIALECT 5} {TIMEOUT abc} {TIMEOUT 99999999999999999999}} {
+      if {![catch {r {*}$cmd {*}$opts}]} {error "$cmd accepted $opts"}
+    }
+    r {*}$cmd DIALECT 4 TIMEOUT 0
+  }
+  foreach opts {{SLOP 4294967296} {SLOP x} {SUMMARIZE LEN -1} {SUMMARIZE FRAGS abc} {SUMMARIZE FRAGS 1025}} {
+    if {![catch {r FT.SEARCH numericopts * {*}$opts}]} {error "accepted $opts"}
+  }
+  foreach opts {{WITHCURSOR COUNT abc} {WITHCURSOR COUNT 0} {GROUPBY 0 REDUCE QUANTILE 2 @price 2 AS q}
+                {GROUPBY 0 REDUCE QUANTILE 2 @price abc AS q} {GROUPBY 0 REDUCE RANDOM_SAMPLE 2 @price abc AS s}} {
+    if {![catch {r FT.AGGREGATE numericopts * {*}$opts}]} {error "accepted $opts"}
+  }
+  r FT.DROPINDEX numericopts
+}
+
 test_assert "EXPLAIN dialect and PARAMS, PROFILE KNN and unknown options" {
   r FT.CREATE diag SCHEMA title TEXT price NUMERIC v VECTOR FLAT DIM 2 DISTANCE_METRIC L2
   foreach i {1 2 3 4 5} {
