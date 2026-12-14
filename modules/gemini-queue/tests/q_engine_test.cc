@@ -1200,5 +1200,46 @@ TEST(QueueEngineTest, OddCleanupBudgetWithContinuousDedupWritesDoesNotStarveTerm
   }
 }
 
+TEST(QueueEngineTest, MemoryUsageAccountsForTtlDedupKeyAndJobIdDynamicStrings) {
+  QueueLimits lim = DefaultLimits();
+
+  auto measure_dedup_mem = [&](size_t dedup_key_len, size_t job_id_len) -> size_t {
+    QueueEngine q;
+    std::string jid(job_id_len, 'j');
+    for (int i = 0; i < 50; ++i) {
+      std::string prefix = "k" + std::to_string(i) + "_";
+      std::string dk = prefix;
+      if (dk.size() < dedup_key_len) dk.append(dedup_key_len - dk.size(), 'd');
+
+      EnqueueOpts o;
+      o.job_id = jid;
+      o.payload = "p";
+      o.dedup_key = dk;
+      o.dedup_ttl_ms = 60000;
+      o.keep_completed = false;
+      EXPECT_EQ(q.Enqueue(o, 1000 + i, lim).err, QErr::kOk);
+      EXPECT_EQ(q.Cancel(jid, false, 1000 + i, lim).err, QErr::kOk);
+    }
+    EXPECT_EQ(q.TotalJobs(), 0u);
+    EXPECT_EQ(q.GetInfo().dedup_entries, 50u);
+    return q.MemoryUsage();
+  };
+
+  // Fixed record count (50) and short job ID (1 B): increasing dedup key length MUST increase MemoryUsage
+  size_t mem_dk8 = measure_dedup_mem(8, 1);
+  size_t mem_dk128 = measure_dedup_mem(128, 1);
+  size_t mem_dk1024 = measure_dedup_mem(1024, 1);
+  EXPECT_GT(mem_dk128, mem_dk8);
+  EXPECT_GT(mem_dk1024, mem_dk128);
+  // Both dedup_map_ key and dedup_heap_ key hold ~50 * 1024 bytes each (>= 90 KB delta over 8 B keys)
+  EXPECT_GT(mem_dk1024 - mem_dk8, 90000u);
+
+  // Fixed record count (50) and short dedup key (8 B): increasing job ID length MUST increase MemoryUsage
+  size_t mem_id1024 = measure_dedup_mem(8, 1024);
+  EXPECT_GT(mem_id1024, mem_dk8);
+  // DedupRecord::job_id holds ~50 * 1024 bytes (>= 45 KB delta over 1 B job ID)
+  EXPECT_GT(mem_id1024 - mem_dk8, 45000u);
+}
+
 }  // namespace
 }  // namespace gemini_queue

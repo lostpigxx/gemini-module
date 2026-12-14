@@ -1551,8 +1551,11 @@ uint32_t QueueEngine::DlqPurge(uint32_t count, bool purge_all, std::vector<std::
 }
 
 size_t QueueEngine::MemoryUsage() const {
-  auto heap_bytes = [](const RmString& s) -> size_t {
-    return s.capacity() > sizeof(RmString) ? s.capacity() : 0;
+  // Compare against default-constructed SSO capacity so we count only heap-allocated buffers
+  // without double-counting inline SSO storage already included in sizeof(RmString).
+  const size_t sso_cap = RmString{}.capacity();
+  auto heap_bytes = [&](const RmString& s) -> size_t {
+    return s.capacity() > sso_cap ? (s.capacity() + 1) : 0;
   };
   size_t mem = sizeof(QueueEngine);
   mem += slots_.capacity() * sizeof(JobSlot);
@@ -1562,9 +1565,18 @@ size_t QueueEngine::MemoryUsage() const {
   mem += lease_heap_.capacity() * sizeof(TimeEntry);
   mem += terminal_heap_.capacity() * sizeof(TimeEntry);
   mem += dedup_heap_.capacity() * sizeof(DedupHeapEntry);
+  for (const auto& entry : dedup_heap_) {
+    mem += heap_bytes(entry.key);
+  }
   mem += dlq_order_.capacity() * sizeof(DlqEntry);
   mem += id_to_slot_.bucket_count() * sizeof(void*) + id_to_slot_.size() * (sizeof(RmString) + sizeof(uint32_t) + 24);
+  for (const auto& kv : id_to_slot_) {
+    mem += heap_bytes(kv.first);
+  }
   mem += dedup_map_.bucket_count() * sizeof(void*) + dedup_map_.size() * (sizeof(RmString) + sizeof(DedupRecord) + 24);
+  for (const auto& kv : dedup_map_) {
+    mem += heap_bytes(kv.first) + heap_bytes(kv.second.job_id);
+  }
   for (const auto& slot : slots_) {
     if (!slot.occupied) continue;
     const auto& j = slot.job;

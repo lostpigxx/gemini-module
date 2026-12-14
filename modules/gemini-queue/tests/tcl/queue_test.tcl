@@ -959,6 +959,36 @@ test_assert "Round-6 regression: odd cleanup budget cleans expired terminal unde
   redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 3600000
 }
 
+# 16. PR #94 Round-7 regression: MEMORY USAGE accounts for TTL dedup key and job_id dynamic strings
+test_assert "Round-7 regression: MEMORY USAGE reflects TTL dedup key and job_id dynamic string lengths" {
+  proc fill_cancelled_dedup {fd qkey dk_len jid_len} {
+    redis_command $fd DEL $qkey
+    set jid [string repeat "j" $jid_len]
+    for {set i 0} {$i < 50} {incr i} {
+      set prefix "k${i}_"
+      set pad_len [expr {$dk_len - [string length $prefix]}]
+      set dk [expr {$pad_len > 0 ? "${prefix}[string repeat d $pad_len]" : $prefix}]
+      redis_command $fd Q.ENQUEUE $qkey p ID $jid DEDUP_KEY $dk DEDUP_TTL 60000 KEEP_COMPLETED 0
+      redis_command $fd Q.CANCEL $qkey $jid
+    }
+    set qi [redis_command $fd Q.INFO $qkey]
+    assert_eq [kv_get $qi cancelled] 0 "$qkey has 0 live jobs"
+    assert_eq [kv_get $qi dedup_entries] 50 "$qkey has 50 TTL dedup entries"
+    return [redis_command $fd MEMORY USAGE $qkey SAMPLES 0]
+  }
+
+  set m_dk8 [fill_cancelled_dedup $fd q_mem_dk8 8 1]
+  set m_dk128 [fill_cancelled_dedup $fd q_mem_dk128 128 1]
+  set m_dk1024 [fill_cancelled_dedup $fd q_mem_dk1024 1024 1]
+  set m_id1024 [fill_cancelled_dedup $fd q_mem_id1024 8 1024]
+
+  assert_true {$m_dk128 > $m_dk8} "MEMORY USAGE grows for 128B dedup keys ($m_dk128 > $m_dk8)"
+  assert_true {$m_dk1024 > $m_dk128} "MEMORY USAGE grows for 1024B dedup keys ($m_dk1024 > $m_dk128)"
+  assert_true {($m_dk1024 - $m_dk8) > 90000} "1024B dedup keys add >90KB to MEMORY USAGE (delta=[expr {$m_dk1024 - $m_dk8}])"
+  assert_true {$m_id1024 > $m_dk8} "MEMORY USAGE grows for 1024B job IDs ($m_id1024 > $m_dk8)"
+  assert_true {($m_id1024 - $m_dk8) > 45000} "1024B job IDs add >45KB to MEMORY USAGE (delta=[expr {$m_id1024 - $m_dk8}])"
+}
+
 close $fd
 stop_server $pid
 file delete -force $tmpdir
