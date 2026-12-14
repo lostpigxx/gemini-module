@@ -48,6 +48,12 @@ Probabilistic data structures for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x /
 | `CF.SCANDUMP key iterator` | `readonly fast` | Incrementally serialize filter chunks. |
 | `CF.LOADCHUNK key iterator data` | `write deny-oom` | Restore filter chunks produced by `CF.SCANDUMP`. |
 
+Both `CF.EXISTS` and `CF.MEXISTS` return zero per item for missing keys and keys of another type.
+
+Keep the source stable during a dump. If the final layer counts disagree with the header, the import
+fails and removes the incomplete destination. Retry from the header with a consistent dump.
+`COPY`, RDB and AOF preserve the next expected layer of an unfinished import.
+
 ### Count-Min Sketch (`CMS.*`)
 
 | Command | Flags | Description |
@@ -58,6 +64,11 @@ Probabilistic data structures for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x /
 | `CMS.QUERY key item [item ...]` | `readonly` | Query estimated counts of one or more items. |
 | `CMS.MERGE dest numkeys src [src ...] [WEIGHTS w ...]` | `write deny-oom getkeys-api` | Merge multiple sketches into `dest` (supports Redis 7 KeySpecs). |
 | `CMS.INFO key` | `readonly` | Return width, depth, and total count. |
+
+Unlike RedisBloom 2.6.25, `CMS.INCRBY` accepts negative increments if counters do not
+underflow. Items share counters. Decrementing one item can cause another item's
+estimate to fall below its true count. Use only nonnegative increments when the
+upper-bound guarantee matters.
 
 ### Top-K (`TOPK.*`)
 
@@ -75,7 +86,7 @@ Probabilistic data structures for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x /
 
 | Command | Flags | Description |
 |---|---|---|
-| `TDIGEST.CREATE key [COMPRESSION compression]` | `write deny-oom` | Create an empty T-Digest sketch. |
+| `TDIGEST.CREATE key [COMPRESSION compression]` | `write deny-oom` | Create an empty T-Digest sketch. Above 4,194,304 centroids, compression folds adjacent interior pairs to preserve all observations at reduced precision. |
 | `TDIGEST.ADD key value [value ...]` | `write deny-oom` | Add observations to the sketch. |
 | `TDIGEST.RESET key` | `write deny-oom` | Clear all observations while preserving compression. |
 | `TDIGEST.MERGE dest numkeys src [src ...] [COMPRESSION c] [OVERRIDE]` | `write deny-oom getkeys-api` | Merge multiple sketches into `dest` (supports Redis 7 KeySpecs). |
@@ -89,6 +100,9 @@ Probabilistic data structures for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x /
 | `TDIGEST.MIN key` / `TDIGEST.MAX key` | `readonly` | Return the minimum / maximum observation. |
 | `TDIGEST.INFO key` | `readonly` | Return compression, capacity, observations, and centroid stats. |
 
+Quantiles must be in `[0, 1]`, ranks must be nonnegative, and trim cuts must satisfy
+`0 <= low < high <= 1`. An invalid argument fails the entire query.
+
 ## Runtime Configuration (`CONFIG GET/SET`)
 
 All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiBloom.*`):
@@ -97,7 +111,7 @@ All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG RE
 |---|---|---|---|
 | `GeminiBloom.bf-error-rate` | `0.01` | `(0, 1)` | Default false-positive error rate for auto-created Bloom filters |
 | `GeminiBloom.bf-initial-size` | `100` | `1 .. 2^30` | Default initial capacity for auto-created Bloom filters |
-| `GeminiBloom.bf-expansion` | `2` | `1 .. 1024` | Default scaling expansion factor for Bloom filters |
+| `GeminiBloom.bf-expansion` | `2` | `1 .. 32768` | Default scaling expansion factor for Bloom filters |
 | `GeminiBloom.cf-bucket-size` | `2` | `1 .. 255` | Default bucket size for auto-created Cuckoo filters |
 | `GeminiBloom.cf-initial-size` | `1024` | `1 .. 2^30` | Default initial capacity for auto-created Cuckoo filters |
 | `GeminiBloom.cf-max-iterations` | `20` | `1 .. 65535` | Default max kick iterations before scaling a Cuckoo filter |

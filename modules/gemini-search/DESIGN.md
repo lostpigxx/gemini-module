@@ -8,7 +8,7 @@ gemini-search 是一个基于 C++20 从零实现的 Redis 全文检索、向量�
 
 - **目标 Redis 版本**：仅面向 **Redis 7**（基线 Redis 7.2.11），不考虑 Redis 5/6 兼容。
 - **Clean-room 原则**：严格仅基于公开命令文档（redis.io）和学术算法（BM25、Porter2、Double Metaphone、HNSW arXiv:1603.09320、RRF、Ray Casting、Chan 并行方差、HyperLogLog、T-Digest）独立设计与实现，禁止阅读或引用 RediSearch 源码（RSALv2/SSPL）。
-- **数据格式**：单机模式使用私有模块数据类型名 `GmSearch-`（当前 `kSearchEncVer = 15`，向下兼容 `1..15`）和 `aux_save2`/`aux_load`（`kSearchAuxEncVer = 2`，向下兼容 `1..2`）；Cluster 模式下将索引 Schema、同义词、Schema Epoch 与 HNSW 图块统一持久化在 `aux_save2` v2 中，避免在集群 DB 中产生孤立裸 key。全部写命令调用 `RedisModule_ReplicateVerbatim` / `RedisModule_Replicate` 支持 Master-Replica `PSYNC` 全量与在线复制。
+- **数据格式** 单机、主从和集群均通过 RDB AUX v3 持久化索引。旧版模块类型 `GmSearch-`（编码版本 1 到 15）用于兼容历史快照。
 
 ---
 
@@ -28,9 +28,9 @@ modules/gemini-search/
     search_agg_cmds.cc       # FT.AGGREGATE / CURSOR / 聚合管道与游标生命周期
     search_aux_cmds.cc       # FT.SUG* / DICT* / SYN* / SPELLCHECK / CONFIG / _DEBUG
     search_keyspace.cc       # ON HASH / ON JSON 扫描、后台增量建索引 Timer、Keyspace 事件与 FLUSHDB/LOADING
-    search_rdb.h/.cc         # RDB 序列化/反序列化（encver 1..15）、aux_save2/aux_load（v1/v2）、AOF Rewrite、ModuleType 回调
+    search_rdb.h/.cc         # RDB 序列化/反序列化（encver 1..15）、aux_save2/aux_load（v1/v2/v3）、AOF Rewrite、ModuleType 回调
     cluster_topology.h/.cc   # Redis Cluster 检测、Cluster Bus Hello 自动发现、slot_to_master/owns_slots、IP 白名单与 FT._DEBUG CLUSTER
-    cluster_coordinator.h/.cc # 分布式 Coordinator 状态机（DDL 两阶段广播/回滚、SchemaSync、FT.SEARCH/HYBRID/AGGREGATE/INFO/TAGVALS/SPELLCHECK/SUG/PROFILE/CURSOR）
+    cluster_coordinator.h/.cc # 分布式 Coordinator 状态机（DDL 预备与提交、SchemaSync、FT.SEARCH/HYBRID/AGGREGATE/INFO/TAGVALS/SPELLCHECK/SUG/PROFILE/CURSOR）
     # ── 纯算法核心层（不 include redismodule.h，可独立编译运行 GTest）──
     index_spec.h/.cc         # Schema 定义（FieldSpec / IndexSpec）
     document_store.h/.cc     # 文档存储与精确内存统计（MemoryUsage）
@@ -50,7 +50,7 @@ modules/gemini-search/
     expr_engine.h/.cc        # 聚合表达式解析与求值引擎（APPLY / FILTER）
     suggest_dict.h/.cc       # Trie 自动补全词典、全局词典与同义词组
     cluster_codec.h/.cc      # 二进制 RPC 帧编解码（GMSC 魔数、双 CRC32、32 MiB 上限）与全 RPC 负载序列化
-    cluster_rpc.h/.cc        # 非阻塞多路复用 TCP RPC Server/Client、64-bit keyed MAC 鉴权与并发配额限流
+    cluster_rpc.h/.cc        # 非阻塞多路复用 TCP RPC Server/Client、HMAC-SHA256（256 位标签）鉴权与并发配额限流
     cluster_merger.h/.cc     # M-way 分布式归并堆、doc_id 确定性去重、FT.HYBRID 全局融合与 BM25 DFS 统计聚合
     cluster_agg_reduce.h/.cc # FT.AGGREGATE 两阶段 Map-Reduce 全部 12 种 REDUCE 可序列化中间态与并行合并器
 ```
@@ -64,7 +64,7 @@ modules/gemini-search/
   - `TextIndex::doc_terms_` 将文档正排词表压缩为 `uint32_t` interned term ID，配合 `free_term_ids_` 空闲槽位复用，倒排链清空时自动释放并复用词表槽位，防止 UUID/订单号等高基数词项反复写入删除导致词表膨胀。
   - `TextIndex::Posting` 压缩为 **12 字节** trivially-copyable 结构（`doc_id` 4B + `tf_flags` 4B + `pos_or_idx` 4B）：单次出现直接内联位置，`NOOFFSETS` 零位置开销，同文档多次出现复用 `extra_positions_` 槽位池；`postings_` 与 `term_stats_` 直接按 `uint32_t tid` 下标数组索引，消除重复词字符串与两张大哈希表。
   - **运维内存预留口径**：20k 文档 × 40 词实测索引 `used_memory` 增量约 `+26.4 MB`（含 `DocumentStore` 字段缓存约 `12.7 MB` 与 `TextIndex` 倒排/正排约 `13.7 MB`，较优化前 `-37%`）；因 `DocumentStore` 在 `ON HASH` 场景缓存字段副本以加速读路径，生产容量规划建议按 RediSearch 索引内存的 **2.5×–3×** 预留。
-- **AOF 重写运维说明**：生产开启 `appendonly yes` 并执行 `BGREWRITEAOF` 时，需保持 Redis 7 默认配置 `aof-use-rdb-preamble yes`（以确保重写文件包含 `aux_save2` 索引元数据）；非重写场景下所有写命令均通过 `RedisModule_ReplicateVerbatim` 完整记录在增量 AOF 中。
+- **AOF 重写** 生产环境需要保留 `aof-use-rdb-preamble yes`，让重写后的文件包含索引 AUX 数据。增量日志记录显式复制的命令，包括主库过期时发出的 `FT.DROPINDEX`。节点本地配置需单独管理。
 - **周期维护定时器**：`RegisterSearchCommands` 启动 1000 ms 周期定时器 `MaintenanceTimerCallback`：
   1. 清理超出 `MAXIDLE` 的 `FT.AGGREGATE` 游标；
   2. 自动删除超出 `TEMPORARY <seconds>` 空闲 TTL 的临时索引（含关联别名与 Redis key）。
@@ -91,9 +91,9 @@ modules/gemini-search/
 
 ## 4. 持久化与 ModuleType 回调（Redis 7）
 
-### 4.1 RDB 序列化（`GmSearch-`，`kSearchEncVer = 15`）
+### 4.1 历史 RDB 数据类型（`GmSearch-`，`kSearchEncVer = 15`）
 
-- 向下兼容加载 `encver 1..15`。
+- 兼容历史 RDB 的 `encver 1..15`。整库加载完成后，`FinishLegacySearchLoad` 清理旧索引键，后续快照通过 AUX 保存索引。单键 RESTORE 无法导入全局索引。
 - `encver 13` 完整持久化：索引名、前缀、数据源类型（`HASH`/`JSON`）、全部字段定义（含 `VECTOR` 参数与 `FLOAT32`/`FLOAT64`/`FLOAT16`/`BFLOAT16`、`QUANTIZATION SQ8/BQ`、`json_path`、`sortable`/`noindex`/`index_missing`/`index_empty`/`weight`、`nostem`/`phonetic`、`tag_separator`/`case_sensitive`、`geoshape_coord`）、索引选项（自定义 stopwords、`nofreqs`/`nooffsets`/`nohl`、`temporary_ttl`、`language`、`language_field`、`custom_dict`、`filter_expr`）、每索引同义词组、全部文档及二进制 `PAYLOAD`。
 - `encver 14`（Phase 62）新增 `HnswIndex` 分层邻接表与量化向量直接持久化（活节点紧凑重编号、启动线性加载，图块缺失时安全回退到重建）。
 - `encver 15`（Phase 63）新增 BQ 两阶段精排配置（`RERANK FP16|SQ8`、`OVERSAMPLE`）与精排向量持久化。
@@ -101,20 +101,20 @@ modules/gemini-search/
 
 ### 4.2 全局非 Key 状态持久化（`aux_save2` / `aux_load`）
 
-- 在 `REDISMODULE_AUX_AFTER_RDB` 阶段持久化 `g_aliases`、`g_suggest_dicts`、`g_term_dicts`、`g_config`（版本号 `kSearchAuxEncVer = 2`，完全向下兼容 `encver 1`）。
-- 在 Cluster 模式下（`encver 2`），额外持久化集群 Schema Epoch、全部索引的 `IndexSpec`/同义词组及本地 `HnswIndex` 预构建图块；节点重启后在 `LOADING_ENDED` 阶段自动恢复全部本地分片索引，不在 Redis DB 中写入裸 `GmSearch-` key。
+- 在 `REDISMODULE_AUX_AFTER_RDB` 写入 AUX v3，保留 v1 和 v2 读取兼容性。全局部分包含别名、补全词典、术语词典和配置。
+- 单机和集群都保存 Schema Epoch、索引定义、同义词和 HNSW 图。单机和主从设置 `has_inline_docs=1`，内联文档及载荷。集群设置 `has_inline_docs=0`，在 `LOADING_ENDED` 后从本地分片键恢复文档。
 - 反序列化先读入临时容器，全部校验通过后原子提交，损坏流返回 `REDISMODULE_ERR` 且不污染已有状态。
 
 ### 4.3 AOF Rewrite
 
-- 使用 Redis 7 `RedisModule_EmitAOF(aof, cmd, "v", argv, argc)` 向量接口重写 `FT.CREATE`、`FT.SYNUPDATE` 和 `FT.ADD`，支持任意字段数与包含 NUL 字节的二进制向量值。
+- 新索引的 AOF 重写依赖 RDB 前导。历史键的 `AofRewriteSearch` 回调使用 `RedisModule_EmitAOF` 输出 `FT.CREATE`、`FT.SYNUPDATE` 和 `FT.ADD`。
 
 ### 4.4 ModuleType 回调
 
 | 回调 | 实现 | 作用 |
 |---|---|---|
 | `rdb_load` / `rdb_save` | `RdbLoadSearch` / `RdbSaveSearch` | 索引 RDB 持久化 |
-| `aux_save2` / `aux_load` | `AuxSaveSearch` / `AuxLoadSearch` | 全局别名/词典/补全/配置持久化 |
+| `aux_save2` / `aux_load` | `AuxSaveSearch` / `AuxLoadSearch` | 索引、别名、词典、补全和配置持久化 |
 | `aof_rewrite` | `AofRewriteSearch` | 无字段上限的命令式 AOF 重写 |
 | `free` | `FreeSearch` | 释放 `IndexEntry` 与 key value |
 | `mem_usage2` | `SearchMemUsage2` | 统计 `DocumentStore` 精确字节数 + 各索引结构（含 HNSW/SQ8/BQ）内存 |
@@ -146,7 +146,9 @@ modules/gemini-search/
    - 通过 Redis Cluster Bus 广播轻量 `ClusterBusHello`（含 `rpc_port`、`schema_epoch`、`protocol_ver`），结合 `CLUSTER NODES` / `CLUSTER SLOTS` 构建线程安全不可变快照 `ClusterTopology`（维护 `slot_to_master` 与每节点 `owns_slots`）。
    - 节点间数据面采用独立 I/O 线程的非阻塞多路复用 TCP RPC（`GMSC` 魔数、30 字节定长头 + 头/负载双 CRC32、32 MiB 单帧上限、复用长连接池），并通过 `FT._DEBUG CLUSTER [PING]` 提供全链路观测。
 2. **分布式 DDL、持久化与自愈（Phase 67）**：
-   - `FT.CREATE` / `FT.DROPINDEX` / `FT.ALTER` / `FT.ALIAS*` / `FT.SYNUPDATE` / `FT.DICT*` 采用两阶段广播 + 冲突自动补偿回滚，并携带单调递增 `schema_epoch`。
+   - `FT.CREATE` / `FT.DROPINDEX` / `FT.ALTER` / `FT.ALIAS*` / `FT.SYNUPDATE` / `FT.DICT*` 共用预备和提交协议。预备阶段校验架构摘要并临时保留事务，任何主节点拒绝或超时都会中止，所有节点都不执行命令。各主节点须保持时钟同步，超过绝对截止时间的请求不能提交。
+   - 协调节点收齐确认后先在本地提交，再把新 `schema_epoch` 和决定发给各节点。提交确认丢失时会明确返回本地已提交，禁止将错误视为已回滚。节点按版本同步架构，同版本摘要不同时以节点 ID 最小的健康主节点为准。架构同步无法重放 `DD` 删除文档等数据操作。此协议没有持久化事务日志，协调节点崩溃时仍需核对各节点。
+   - 新 DDL 帧与旧版本不兼容。滚动升级期间应暂停集群架构变更，直到所有主节点升级完毕。
    - 新加入或落后节点通过 `kRpcSchemaSyncReq/Resp` 自动拉取全量 Schema 并触发后台增量索引；多 Master 集群下明确拒绝无前缀绑定单槽位的旧版 `FT.ADD`/`FT.DEL`。
 3. **Query-Then-Fetch 与多路融合（Phases 68–69）**：
    - **远端分片零 Redis 主线程阻塞**：RPC 收到查询后直接提交至 `SearchExecutor` 线程池，仅短持 `GetIndicesMutex()` 拷贝 `std::shared_ptr<IndexEntry>`，再持 per-index `shared_lock` 执行局部检索。
@@ -159,7 +161,7 @@ modules/gemini-search/
 5. **弹性容错、Failover 与安全加固（Phase 71）**：
    - **在线 `MIGRATE` 一致性**：`FT.SEARCH` / `FT.HYBRID` / `FT.AGGREGATE` 在归并层对迁移双写窗口内的重复 `doc_id` 确定性去重并修正 `global_total`。
    - **主从 Failover & `ON_TIMEOUT`**：按 `owns_slots` 自动过滤掉已失去槽位的故障旧 Master；任一持槽分片异常时，`ON_TIMEOUT FAIL` 立即报错，`ON_TIMEOUT RETURN` 跳过异常分片返回部分结果并递增 `cluster_partial_results_total`；检测到 `FAIL`/`PFAIL` 立即主动断开旧连接快速熔断。
-   - **RPC 安全边界**：支持可选 `CLUSTER_AUTH_TOKEN` 64-bit keyed MAC 逐帧鉴权（常量时间校验）、动态集群节点 IP 白名单（`SetPeerValidator`）及服务端全局（默认 4096）/ 客户端单节点（默认 1024）并发配额限流。
+   - **RPC 安全边界**：配置 `CLUSTER_AUTH_TOKEN` 后使用 HMAC-SHA256（256 位标签）逐帧鉴权。启动时未配置令牌或双向 TLS 时，仅监听回环地址。另有动态集群节点 IP 白名单（`SetPeerValidator`）及服务端全局（默认 4096）/ 客户端单节点（默认 1024）并发配额限流。
 
 ---
 
@@ -168,7 +170,7 @@ modules/gemini-search/
 - **GTest 单元测试**（21 个测试二进制，覆盖核心算法、集群核心与并发安全）：覆盖 `TextIndex`、`TagIndex`/`NumericIndex`、`VectorIndex`/`HnswIndex`、`HybridFusion`、`SearchExecutor`、`QueryParser`、`ExprEngine`、`Rdb/Aux/AOF/ModuleType`、`ClusterCodec`（含字节级截断/CRC Fuzz）、`ClusterRpc`（并发多路复用、超时丢弃、重启重连、MAC 鉴权、IP 白名单、并发配额）、`ClusterMerger`（10k 文档多模式对拍、BM25 DFS 90% 倾斜、MIGRATE 双写去重）、`ClusterAggReduce`（全部 12 种 Reducer 1/3/5/8 分片对拍）及 ASan+UBSan 内存安全测试。
 - **Tcl 集成测试**（`modules/gemini-search/tests/tcl/search_test.tcl`）：覆盖全部 32 个 `FT.*` 命令、BGSAVE/BGREWRITEAOF 重启、Master-Replica `PSYNC` 复制、Keyspace 事件、`ON JSON` 与 `gemini-json` 联调、RESP3 连接。
 - **SDK 兼容测试**（`ci/sdk_compat_test.py`）：使用 `redis-py` 高层 `r.ft()` API 在 RESP2 与 RESP3 下验证端到端兼容。
-- **Redis 7 Cluster 集成测试**（`ci/cluster_test.py`，9 阶段）：覆盖多节点路由/`MOVED`/`CROSSSLOT`/6 类型 `MIGRATE`、Phase 66 拓扑/RPC/配置、Phase 67 DDL 广播/回滚/持久化重启/第 4 节点自愈、Phase 68 3,000 文档 33 查询单机黄金对拍、Phase 69 `FT.HYBRID`/90% 倾斜 BM25 DFS/辅助命令、Phase 70 `FT.AGGREGATE` 全 12 Reducer/跨节点游标/`CLUSTER_AGG_MAX_GROUPS`、Phase 71 并发 500-slot `MIGRATE` 与 6 节点（3M+3R）`SIGKILL` Failover + `CLUSTER_AUTH_TOKEN`。
+- **Redis 7 Cluster 集成测试**（`ci/cluster_test.py`，9 阶段）：覆盖多节点路由/`MOVED`/`CROSSSLOT`/6 类型 `MIGRATE`、Phase 66 拓扑/RPC/配置、Phase 67 DDL 预备/提交/中止/持久化重启/第 4 节点自愈、Phase 68 3,000 文档 33 查询单机黄金对拍、Phase 69 `FT.HYBRID`/90% 倾斜 BM25 DFS/辅助命令、Phase 70 `FT.AGGREGATE` 全 12 Reducer/跨节点游标/`CLUSTER_AGG_MAX_GROUPS`、Phase 71 并发 500-slot `MIGRATE` 与 6 节点（3M+3R）`SIGKILL` Failover + `CLUSTER_AUTH_TOKEN`。
 - **Python 长稳测试**：
   - 单机 `ci/search_soak_test.py`（RESP2 + RESP3，60s ~500k ops，内存增量 `+0.20 MB`）；
   - 集群 `ci/search_cluster_soak_test.py`（3 节点混合 `HSET`/`JSON.SET`/`DEL`/`FT.SEARCH`/`FT.HYBRID`/`FT.AGGREGATE`/跨节点 `FT.CURSOR`/在线 `MIGRATE`，20s 实测 ~60k ops，零重复、零拒帧、内存增量 `+0.12 MB`）。
@@ -178,7 +180,7 @@ modules/gemini-search/
 
 ## 8. 已知限制
 
-1. **无 RediSearch RDB 互通**：仅提供命令级与客户端 SDK 兼容（已通过 `redis-py` RESP2/RESP3 端到端验证），RDB 格式为 `GmSearch-` 私有格式。
+1. **RDB 兼容性** 使用 GeminiSearch 私有 AUX 格式。与 RediSearch 的兼容范围限于命令和客户端接口。
 2. **Cluster 模式下的旧版写入命令**：多 Master 集群模式下不允许使用无 key 槽位归属的旧版 `FT.ADD`/`FT.DEL`，需使用标准 `HSET`/`JSON.SET` 写入配合自动索引。
 3. **音似编码仅支持英文**：词干已内置英文/法文/德文/西班牙文，`phonetic.cc`（Double Metaphone）目前仅面向英文。
 

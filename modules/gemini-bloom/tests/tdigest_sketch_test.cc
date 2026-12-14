@@ -301,3 +301,41 @@ TEST(TdigestSketchTest, K1ScaleFunctionHighTailAccuracyOnHeavyTailedData) {
   CheckQ(0.999, 0.03);
   CheckQ(0.9999, 0.05);
 }
+
+TEST(TdigestSketchTest, FoldPreservesEndpointsAndWeightAcrossPasses) {
+  for (size_t n : {16u, 17u, 100u}) {
+    std::vector<TdigestSketch::Centroid> pts;
+    for (size_t i = 0; i < n; ++i) pts.push_back({double(i), double(i + 1)});
+    auto count = TdigestSketch::FoldCentroids(pts.data(), n, 5);
+    ASSERT_LE(count, 5u);
+    ASSERT_GE(count, 3u);
+    EXPECT_EQ(pts[0].mean, 0);
+    EXPECT_EQ(pts[0].weight, 1);
+    EXPECT_EQ(pts[count - 1].mean, n - 1);
+    EXPECT_EQ(pts[count - 1].weight, n);
+    double sum = 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (i) EXPECT_LT(pts[i - 1].mean, pts[i].mean);
+      sum += pts[i].weight;
+    }
+    EXPECT_EQ(sum, n * (n + 1) / 2);
+  }
+}
+
+TEST(TdigestSketchTest, BatchCommitAcrossFlushes) {
+  auto sketch = TdigestSketch::Create(100);
+  ASSERT_TRUE(sketch);
+  ASSERT_TRUE(sketch->Add(2));
+  std::vector<double> batch(999, 3);
+  batch.back() = std::nan("");
+  EXPECT_FALSE(sketch->AddBatch(batch));
+  EXPECT_EQ(sketch->TotalWeight(), 1);
+  EXPECT_EQ(sketch->NumCompressions(), 0u);
+  batch.back() = 5;
+  ASSERT_TRUE(sketch->AddBatch(batch));
+  EXPECT_EQ(sketch->TotalWeight(), 1000);
+  EXPECT_EQ(sketch->NumCompressions(), 2u);
+  ASSERT_TRUE(sketch->Compress());
+  EXPECT_EQ(sketch->NumBuffered(), 0u);
+  EXPECT_EQ(sketch->Max(), 5);
+}

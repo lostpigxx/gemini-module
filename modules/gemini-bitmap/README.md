@@ -15,6 +15,8 @@ Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Redis 7** (7.2.
 > - `RB.NEXT key val` / `RB.PREV key val` are **inclusive** (`>= val` / `<= val`); `RB.RANK key val` counts elements `<= val` (closed interval).
 > - `RB.RANGE ... LIMIT offset count [REV]` applies `offset` in the selected traversal order (descending when `REV` is specified).
 > - `RB.SCAN key cursor ...` uses the next element value (inclusive lower bound) as cursor rather than a Redis hash-table cursor; `0` ends iteration.
+> - `RB.RANGE` returns at most 100,000 values by default. Explicit counts are capped at 1,000,000. Advance the offset by the number returned to continue. `RB.SCAN` defaults to 100 values and caps `COUNT` at 100,000. Follow its cursor until zero.
+> - `DIFF` and `ANDNOT` subtract the union of the remaining inputs from the first. Replace legacy `DIFF1` calls with `DIFF` before upgrading. Only replay of old writes accepts the old alias.
 > - `RB.OP` and `RB.IMPORT` unconditionally overwrite `dest` regardless of its previous type (matching native `BITOP` / `SUNIONSTORE`).
 > - `RB.OPTIMIZE` compacts local container representations in place without changing logical content or `DEBUG DIGEST`, and is intentionally not replicated.
 
@@ -27,8 +29,8 @@ Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Redis 7** (7.2.
 | **Point & Batch Read** | `RB.GET key offset` · `RB.MGET key off1 [off2 ...]` · `RB.EXISTS key v1 [v2 ...]` |
 | **Cardinality & Order Stats** | `RB.CARD key [start end]` · `RB.MIN key` · `RB.MAX key` · `RB.RANK key val` · `RB.SELECT key rank` · `RB.NEXT key val` · `RB.PREV key val` |
 | **Pagination & Scan** | `RB.RANGE key start end [LIMIT offset count] [REV]` · `RB.SCAN key cursor [COUNT n] [MIN min] [MAX max]` |
-| **Zero-Materialization Analytics** | `RB.OPCARD <AND\|OR\|XOR\|DIFF\|SYMDIFF\|ANDOR> k1 [k2 ...]` · `RB.INTERSECTS k1 k2` · `RB.SUBSET k1 k2` · `RB.JACCARD k1 k2` |
-| **Materialized Set Algebra** | `RB.OP <AND\|OR\|XOR\|DIFF\|SYMDIFF\|ANDOR\|NOT> dest k1 [k2 ...]` (`NOT` supports `[MIN s] [MAX e]`) |
+| **Zero-Materialization Analytics** | `RB.OPCARD <AND\|OR\|XOR\|DIFF\|ANDNOT\|SYMDIFF\|ANDOR> k1 [k2 ...]` · `RB.INTERSECTS k1 k2` · `RB.SUBSET k1 k2` · `RB.JACCARD k1 k2` |
+| **Materialized Set Algebra** | `RB.OP <AND\|OR\|XOR\|DIFF\|ANDNOT\|SYMDIFF\|ANDOR\|NOT> dest k1 [k2 ...]` (`NOT` supports `[MIN s] [MAX e]`) |
 | **Admin & Wire Interop** | `RB.OPTIMIZE key` · `RB.STAT key` · `RB.EXPORT key` · `RB.IMPORT key bytes` · `RB.LOADCHUNK key chunk` |
 
 ## Runtime Configuration (`CONFIG GET/SET`)
@@ -37,7 +39,7 @@ All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG RE
 
 | Parameter | Default | Range | Description |
 |---|---|---|---|
-| `GeminiBitmap.aof-chunk-bytes` | `65536` | `4096 .. 16777216` | Target payload size in bytes per `RB.LOADCHUNK` during AOF rewrite |
+| `GeminiBitmap.aof-chunk-bytes` | `65536` | `4096 .. 16777216` | Target payload size in bytes per `RB.LOADCHUNK` during AOF rewrite. Values below 16384 use 16384 so a whole bitset record fits. |
 | `GeminiBitmap.auto-optimize-on-op` | `no` | `yes` / `no` | Automatically run container compaction after materialized `RB.OP` writes |
 
 ## Examples

@@ -185,7 +185,6 @@ class ClusterManager {
 
   mutable std::mutex allowed_ips_mu_;
   std::unordered_set<std::string> allowed_peer_ips_;
-  bool peer_ip_whitelist_ready_ = false;
 
   std::string my_node_id_;
   int my_redis_port_ = 0;

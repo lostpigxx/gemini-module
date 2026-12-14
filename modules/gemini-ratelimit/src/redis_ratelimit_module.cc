@@ -10,6 +10,12 @@ using namespace gemini_ratelimit;
 
 namespace {
 
+void OnClientChange(RedisModuleCtx*, RedisModuleEvent, uint64_t subevent, void* data) {
+  if (subevent == REDISMODULE_SUBEVENT_CLIENT_CHANGE_DISCONNECTED && data) {
+    DiscardRateLimitChunks(static_cast<RedisModuleClientInfo*>(data)->id);
+  }
+}
+
 void OnFlushDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t subevent, void* data) {
   if (subevent != REDISMODULE_SUBEVENT_FLUSHDB_START) return;
   auto* fi = static_cast<RedisModuleFlushInfo*>(data);
@@ -36,7 +42,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
 
   if (RedisModule_RegisterNumericConfig && RedisModule_LoadConfigs) {
     if (RedisModule_RegisterNumericConfig(
-            ctx, "max-rules-per-key", kDefaultMaxRulesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, 256,
+            ctx, "max-rules-per-key", kDefaultMaxRulesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, kMaxRulesPerKey,
             [](const char*, void*) -> long long {
               return static_cast<long long>(GetRateLimitConfig().max_rules_per_key.load(std::memory_order_relaxed));
             },
@@ -49,7 +55,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     }
 
     if (RedisModule_RegisterNumericConfig(
-            ctx, "max-leases-per-key", kDefaultMaxLeasesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, 1000000,
+            ctx, "max-leases-per-key", kDefaultMaxLeasesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, kMaxLeasesPerKey,
             [](const char*, void*) -> long long {
               return static_cast<long long>(GetRateLimitConfig().max_leases_per_key.load(std::memory_order_relaxed));
             },
@@ -103,6 +109,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
   }
 
   if (RedisModule_SubscribeToServerEvent) {
+    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClientChange, OnClientChange);
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
   }
@@ -126,8 +133,6 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
       RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
                                         m.loadchunks_executed.load(std::memory_order_relaxed));
       RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "rdb_saves", m.rdb_saves.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "aof_rewrites", m.aof_rewrites.load(std::memory_order_relaxed));
     });
   }
 

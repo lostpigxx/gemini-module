@@ -214,9 +214,19 @@ test "TS.CREATE / TS.ADD / TS.GET / TS.INFO" {
 test "TS.ADD ON_DUPLICATE policies and IGNORE" {
   assert_eq [redis_command $fd TS.CREATE ts:dup DUPLICATE_POLICY block IGNORE 10 0.5] "OK"
   assert_eq [redis_command $fd TS.ADD ts:dup 100 10.0] 100
-  # Ignored (dt=5<=10, dv=0.2<=0.5)
+  # BLOCK accepts distinct timestamps regardless of IGNORE.
   assert_eq [redis_command $fd TS.ADD ts:dup 105 10.2] 105
-  assert_eq [lindex [redis_command $fd TS.GET ts:dup] 0] 100
+  assert_eq [lindex [redis_command $fd TS.GET ts:dup] 0] 105
+  assert_eq [redis_command $fd TS.DEL ts:dup 105 105] 1
+  redis_command $fd TS.CREATE ts:last DUPLICATE_POLICY last IGNORE 10 0.5
+  assert_eq [redis_command $fd TS.ADD ts:last 100 10] 100
+  assert_eq [redis_command $fd TS.ADD ts:last 105 10.2] 100
+  assert_eq [redis_command $fd TS.MADD ts:last 106 10.1 ts:last 120 11] {100 120}
+  redis_command $fd TS.CREATE ig:src
+  redis_command $fd TS.CREATE ig:dst DUPLICATE_POLICY last IGNORE 5000 1
+  redis_command $fd TS.CREATERULE ig:src ig:dst AGGREGATION avg 1000
+  foreach t {1 1001 2001 3001} {redis_command $fd TS.ADD ig:src $t 10}
+  assert_eq [llength [redis_command $fd TS.RANGE ig:dst - +]] 3
   # Duplicate blocked
   assert_err {redis_command $fd TS.ADD ts:dup 100 20.0} "BLOCK"
   # Override with SUM
@@ -264,6 +274,15 @@ test "TS.RANGE / TS.REVRANGE with Filters and Aggregations" {
   assert_eq [lindex [lindex $rev 0] 0] 2900
   assert_eq [lindex [lindex $rev 1] 0] 2800
 
+  foreach {from to align} {- 2900 start 1000 + end - + - - + +} {
+    foreach cmd {TS.RANGE TS.REVRANGE} {
+      assert_err [list redis_command $fd $cmd ts:agg $from $to ALIGN $align AGGREGATION avg 1000] ALIGN
+    }
+    foreach cmd {TS.MRANGE TS.MREVRANGE} {
+      assert_err [list redis_command $fd $cmd $from $to ALIGN $align AGGREGATION avg 1000 FILTER k=x] ALIGN
+    }
+  }
+  redis_command $fd TS.RANGE ts:agg 1000 + ALIGN start AGGREGATION avg 1000
   set avg [redis_command $fd TS.RANGE ts:agg 1000 2900 AGGREGATION avg 1000]
   assert_eq [llength $avg] 2
   assert_near [lindex [lindex $avg 0] 1] 5.5
@@ -276,7 +295,129 @@ test "TS.RANGE / TS.REVRANGE with Filters and Aggregations" {
   }
 }
 
+test "EMPTY carries last, interpolates TWA and honours COUNT in either direction" {
+  foreach key {gap:a gap:b} {
+    redis_command $fd TS.CREATE $key LABELS gap yes
+    redis_command $fd TS.MADD $key 0 2 $key 3000 32
+  }
+  foreach filter {{} {FILTER_BY_VALUE 0 100}} {
+    set rows [redis_command $fd TS.REVRANGE gap:a - + {*}$filter COUNT 3 AGGREGATION last 1000 EMPTY]
+    assert_eq $rows {{3000 32} {2000 2} {1000 2}}
+  }
+  set rows [redis_command $fd TS.MRANGE - + COUNT 3 AGGREGATION twa 1000 EMPTY FILTER gap=yes]
+  assert_eq [llength $rows] 2
+  foreach row $rows {
+    assert_near [lindex $row 2 1 1] 17
+    assert_near [lindex $row 2 2 1] 27
+  }
+  redis_command $fd TS.ADD gap:a 2000000 1
+  assert_eq [redis_command $fd TS.RANGE gap:a - + COUNT 2 AGGREGATION last 1 EMPTY] {{0 2} {1 2}}
+  set rows [redis_command $fd TS.MREVRANGE - + COUNT 2 AGGREGATION last 1 EMPTY FILTER gap=yes]
+  assert_eq [lindex $rows 0 2] {{2000000 1} {1999999 32}}
+  assert_eq [lindex $rows 1 2] {{3000 32} {2999 2}}
+  assert_eq [llength [redis_command $fd TS.RANGE gap:a - + AGGREGATION last 1 EMPTY]] 3
+  redis_command $fd TS.ADD gap:b 500000 5
+  redis_command $fd TS.ADD gap:a 500000 5
+  assert_err {redis_command $fd TS.MRANGE 0 500000 AGGREGATION sum 1 EMPTY FILTER gap=yes GROUPBY gap REDUCE sum} "1000000"
+  foreach cmd {TS.MRANGE TS.MREVRANGE} {
+    assert_err {redis_command $fd $cmd - + COUNT 2 AGGREGATION last 1 EMPTY FILTER gap=yes GROUPBY gap REDUCE avg} "1000000"
+  }
+  redis_command $fd DEL gap:b
+  assert_err {redis_command $fd TS.MRANGE - + AGGREGATION twa 1 EMPTY FILTER gap=yes GROUPBY gap REDUCE count} "1000000"
+  redis_command $fd DEL gap:a
+}
+
 # ---- 3. Compaction Rules & LATEST ----
+test "Late inserts and corrections refresh closed and open compactions" {
+  redis_command $fd TS.CREATE late:src DUPLICATE_POLICY last
+  foreach agg {sum twa first last} {
+    redis_command $fd TS.CREATE late:$agg
+    redis_command $fd TS.CREATERULE late:src late:$agg AGGREGATION $agg 1000
+  }
+  foreach {t v} {100 1 1100 1 2100 1 200 10 1100 50 2050 4 2100 6} {
+    redis_command $fd TS.ADD late:src $t $v
+  }
+  foreach {agg value} {sum 10 first 4 last 6} {
+    assert_near [lindex [redis_command $fd TS.GET late:$agg LATEST] 1] $value
+  }
+  set sums [redis_command $fd TS.RANGE late:sum - +]
+  assert_near [lindex $sums 0 1] 11
+  assert_near [lindex $sums 1 1] 50
+  redis_command $fd TS.ADD late:src 3100 8
+  set expected [redis_command $fd TS.RANGE late:src - + AGGREGATION twa 1000]
+  set actual [redis_command $fd TS.RANGE late:twa - +]
+  assert_eq [llength $actual] 3
+  for {set i 0} {$i < 3} {incr i} {
+    assert_near [lindex $actual $i 1] [lindex $expected $i 1]
+  }
+}
+
+test "Compaction peers follow renames and detach on removal or database changes" {
+  foreach key {link:s link:d link:other} { redis_command $fd TS.CREATE $key }
+  redis_command $fd TS.CREATERULE link:s link:d AGGREGATION sum 1000
+  redis_command $fd TS.ADD link:s 100 5
+  redis_command $fd RENAME link:d link:d2
+  redis_command $fd RENAME link:s link:s2
+  redis_command $fd TS.CREATE link:d
+  assert_eq [dict get [redis_command $fd TS.INFO link:d2] sourceKey] link:s2
+  assert_err {redis_command $fd TS.CREATERULE link:other link:d2 AGGREGATION max 1000} "already has"
+  redis_command $fd TS.ADD link:s2 1100 9
+  assert_eq [redis_command $fd TS.RANGE link:d2 - +] {{0 5}}
+  assert_eq [redis_command $fd TS.RANGE link:d - +] {}
+  redis_command $fd UNLINK link:d2
+  assert_eq [dict get [redis_command $fd TS.INFO link:s2] rules] {}
+  redis_command $fd TS.CREATE link:d2
+  redis_command $fd TS.ADD link:s2 2100 7
+  assert_eq [redis_command $fd TS.RANGE link:d2 - +] {}
+  redis_command $fd TS.CREATERULE link:s2 link:d AGGREGATION sum 1000
+  redis_command $fd DEL link:s2
+  assert_eq [dict get [redis_command $fd TS.INFO link:d] sourceKey] "(nil)"
+  redis_command $fd TS.CREATERULE link:d link:d2 AGGREGATION sum 1000
+  assert_eq [redis_command $fd MOVE link:d 1] 1
+  assert_eq [dict get [redis_command $fd TS.INFO link:d2] sourceKey] "(nil)"
+  redis_command $fd TS.CREATERULE link:other link:d2 AGGREGATION sum 1000
+  assert_eq [redis_command $fd MOVE link:d2 1] 1
+  assert_eq [dict get [redis_command $fd TS.INFO link:other] rules] {}
+  redis_command $fd SELECT 1
+  assert_eq [dict get [redis_command $fd TS.INFO link:d2] sourceKey] "(nil)"
+  assert_eq [dict get [redis_command $fd TS.INFO link:d] rules] {}
+  redis_command $fd DEL link:d link:d2
+  redis_command $fd SELECT 0
+  foreach key {link:a link:b link:c} { redis_command $fd TS.CREATE $key }
+  redis_command $fd TS.CREATERULE link:a link:b AGGREGATION sum 1000
+  set snapshot [redis_command $fd DUMP link:a]
+  redis_command $fd RENAME link:a link:b
+  assert_eq [dict get [redis_command $fd TS.INFO link:b] rules] {}
+  redis_command $fd TS.CREATERULE link:c link:b AGGREGATION sum 1000
+  # A restored old source must not write to or detach another source's target.
+  redis_command $fd RESTORE link:a 0 $snapshot
+  redis_command $fd TS.DELETERULE link:a link:b
+  assert_eq [dict get [redis_command $fd TS.INFO link:b] sourceKey] link:c
+  redis_command $fd RESTORE link:a 0 $snapshot REPLACE
+  redis_command $fd TS.MADD link:a 100 5 link:a 1100 7
+  assert_eq [redis_command $fd TS.RANGE link:b - +] {}
+  assert_eq [dict get [redis_command $fd TS.INFO link:a] rules] {}
+}
+
+test "LOADCHUNK reconciles replacement rules before unrelated DB events" {
+  foreach key {load:s load:d load:o} { redis_command $fd TS.CREATE $key }
+  redis_command $fd TS.CREATERULE load:s load:d AGGREGATION sum 1000
+  set old [redis_command $fd DUMP load:s]
+  set header [binary format a4ccwiccwdii GMTS 1 0 0 4096 0 0 0 0.0 0 0]
+  set rule [binary format iia6cwwcc 1 6 load:d 1 1000 0 0 0]
+  redis_command $fd TS.LOADCHUNK load:s $header$rule
+  redis_command $fd SET load:event x
+  assert_eq [dict get [redis_command $fd TS.INFO load:d] sourceKey] load:s
+  redis_command $fd TS.LOADCHUNK load:s $header[binary format i 0]
+  redis_command $fd SELECT 1
+  redis_command $fd SET load:event x
+  redis_command $fd SELECT 0
+  assert_eq [dict get [redis_command $fd TS.INFO load:d] sourceKey] "(nil)"
+  redis_command $fd RESTORE load:stale 0 $old
+  assert_eq [redis_command $fd TS.CREATERULE load:o load:stale AGGREGATION avg 1000] OK
+  redis_command $fd DEL load:s load:d load:o load:stale load:event
+}
+
 test "TS.CREATERULE / TS.DELETERULE / LATEST" {
   assert_eq [redis_command $fd TS.CREATE ts:raw] "OK"
   assert_eq [redis_command $fd TS.CREATE ts:1m] "OK"
@@ -307,6 +448,27 @@ test "TS.CREATERULE / TS.DELETERULE / LATEST" {
 }
 
 # ---- 4. Label Index, MGET, MRANGE, GROUPBY REDUCE & Lifecycle Sync ----
+test "Label queries exclude unreadable keys before grouping or formatting" {
+  redis_command $fd TS.ADD own:ts 1 3 LABELS group acl
+  redis_command $fd TS.ADD other:ts 1 9 LABELS group acl
+  redis_command $fd ACL SETUSER ts_reader reset on nopass %R~own:* %W~other:* \
+    +ts.mget +ts.mrange +ts.mrevrange +ts.queryindex
+  set reader [redis_connect 127.0.0.1 $port]
+  redis_command $reader AUTH ts_reader unused
+  assert_eq [redis_command $reader TS.QUERYINDEX group=acl] own:ts
+  foreach query {{TS.MGET} {TS.MRANGE - +} {TS.MREVRANGE - +}} {
+    set reply [redis_command $reader {*}$query WITHLABELS FILTER group=acl]
+    assert_eq [llength $reply] 1
+    assert_eq [lindex $reply 0 0] own:ts
+  }
+  set grouped [redis_command $reader TS.MRANGE - + WITHLABELS FILTER group=acl GROUPBY group REDUCE sum]
+  assert_near [lindex $grouped 0 2 0 1] 3
+  assert_eq [string first "other:ts" $grouped] -1
+  close $reader
+  redis_command $fd ACL DELUSER ts_reader
+  redis_command $fd DEL own:ts other:ts
+}
+
 test "TS.QUERYINDEX / TS.MGET / TS.MRANGE / GROUPBY REDUCE" {
   redis_command $fd TS.CREATE m:us1 LABELS metric cpu region us host h1
   redis_command $fd TS.CREATE m:us2 LABELS metric cpu region us host h2
@@ -408,6 +570,7 @@ test "RESP3 TS.INFO Map, CONFIG GET/SET, INFO GeminiTimeSeries, MEMORY USAGE" {
   assert_eq [redis_command $fd CONFIG SET geminitimeseries.ignore-max-val-diff 0.5] "OK"
 
   set info_sec [redis_command $fd INFO GeminiTimeSeries]
+  assert_eq [regexp {label_index_estimated_bytes:[1-9][0-9]*} $info_sec] 1
   if {![string match "*GmTSeries*" $info_sec]} {
     error "INFO GeminiTimeSeries missing type GmTSeries: $info_sec"
   }
@@ -424,9 +587,12 @@ test "RDB persistence and LabelIndex + OpenBucket recovery" {
   redis_command $fd TS.ADD p:src 1200 7
   set orig_digest [redis_command $fd DEBUG DIGEST]
 
+  redis_command $fd TS.CREATE p:expired LABELS grp persist
+  redis_command $fd PEXPIRE p:expired 500
   assert_eq [redis_command $fd SAVE] "OK"
   close $fd
   stop_server $server_pid
+  after 550
 
   set server_pid [exec $redis_bin \
     --port $port \
@@ -441,10 +607,45 @@ test "RDB persistence and LabelIndex + OpenBucket recovery" {
 
   set fd [redis_connect 127.0.0.1 $port]
   assert_eq [redis_command $fd DEBUG DIGEST] $orig_digest
+  assert_eq [redis_command $fd EXISTS p:expired] 0
+  set dump [redis_command $fd DUMP p:src]
+  redis_command $fd RESTORE p:discarded 1 $dump ABSTTL
+  assert_eq [redis_command $fd EXISTS p:discarded] 0
   assert_eq [redis_command $fd TS.QUERYINDEX grp=persist] {p:dst p:src}
+  redis_command $fd RESTORE p:live 0 $dump
+  assert_eq [redis_command $fd TS.QUERYINDEX grp=persist] {p:dst p:live p:src}
+  redis_command $fd DEL p:live
   set lat [redis_command $fd TS.GET p:dst LATEST]
   assert_eq [lindex $lat 0] 1000
   assert_near [lindex $lat 1] 7.0
+}
+
+# Change only the writer's defaults. Exercise explicit and implicit series creation.
+proc write_custom_series {fd prefix} {
+  redis_command $fd CONFIG SET GeminiTimeSeries.retention-policy 1000 GeminiTimeSeries.duplicate-policy last \
+    GeminiTimeSeries.chunk-size-bytes 512 GeminiTimeSeries.chunk-type uncompressed \
+    GeminiTimeSeries.ignore-max-time-diff 2 GeminiTimeSeries.ignore-max-val-diff 1e-7
+  redis_command $fd TS.CREATE $prefix:create LABELS role $prefix
+  redis_command $fd TS.ADD $prefix:create 1000 1
+  redis_command $fd TS.ADD $prefix:create 1000 2
+  redis_command $fd TS.ADD $prefix:create 5000 3
+  redis_command $fd TS.ADD $prefix:add * 1 RETENTION 2000 LABELS role $prefix
+  redis_command $fd TS.INCRBY $prefix:incr 4 TIMESTAMP 123 LABELS TIMESTAMP $prefix
+  redis_command $fd TS.DECRBY $prefix:decr 5 LABELS role $prefix
+}
+
+proc check_custom_series {fd prefix} {
+  foreach suffix {create add incr decr} {
+    set info [redis_command $fd TS.INFO $prefix:$suffix]
+    assert_eq [dict get $info retentionTime] [expr {$suffix eq "add" ? 2000 : 1000}]
+    assert_eq [dict get $info duplicatePolicy] last
+    assert_eq [dict get $info chunkSize] 512
+    assert_eq [dict get $info chunkType] uncompressed
+    assert_eq [dict get $info ignoreMaxTimeDiff] 2
+    assert_near [dict get $info ignoreMaxValDiff] 1e-7 1e-15
+  }
+  assert_eq [llength [redis_command $fd TS.RANGE $prefix:create - +]] 1
+  assert_eq [redis_command $fd TS.QUERYINDEX TIMESTAMP=$prefix] $prefix:incr
 }
 
 test "AOF rewrite (TS.LOADCHUNK, no RDB preamble) and restart recovery" {
@@ -453,6 +654,7 @@ test "AOF rewrite (TS.LOADCHUNK, no RDB preamble) and restart recovery" {
   wait_aof_rewrite_done $fd
   redis_command $fd BGREWRITEAOF
   wait_aof_rewrite_done $fd
+  write_custom_series $fd aofcfg
   set orig_digest [redis_command $fd DEBUG DIGEST]
 
   close $fd
@@ -472,6 +674,7 @@ test "AOF rewrite (TS.LOADCHUNK, no RDB preamble) and restart recovery" {
   set fd [redis_connect 127.0.0.1 $port]
   assert_eq [redis_command $fd DEBUG DIGEST] $orig_digest
   assert_eq [redis_command $fd TS.QUERYINDEX grp=persist] {p:dst p:src}
+  check_custom_series $fd aofcfg
 }
 
 # ---- 7. Master-Replica PSYNC + '*' Timestamp Determinism ----
@@ -521,10 +724,12 @@ test "Master-Replica PSYNC with '*' timestamp determinism and DEBUG DIGEST" {
   after 5
   redis_command $fd TS.MADD rep:ts * 18.5
   redis_command $fd TS.INCRBY rep:cnt 4.5
+  write_custom_series $fd replcfg
   assert_eq [redis_command $fd WAIT 1 10000] 1 "WAIT for replica"
 
   assert_eq [redis_command $fd DEBUG DIGEST] [redis_command $rfd DEBUG DIGEST]
   assert_eq [redis_command $rfd TS.QUERYINDEX role=sync] {rep:ts}
+  check_custom_series $rfd replcfg
   close $rfd
   stop_server $replica_pid
 }

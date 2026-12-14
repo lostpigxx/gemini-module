@@ -9,12 +9,15 @@
 #include <vector>
 
 RedisModuleType* JsonModuleType = nullptr;
+RedisModuleType* JsonAlternateType = nullptr;
 bool JsonCompatMode = false;
 
 namespace {
 
 constexpr int kMaxRdbDepth = kMaxJsonDepth;
-constexpr uint64_t kMaxRdbCollectionLen = 10000000;
+// Native array and object lengths are uint32_t. Generic collections grow
+// incrementally and typed arrays validate the full byte string before reserving.
+constexpr uint64_t kMaxRdbCollectionLen = UINT32_MAX;
 constexpr size_t kLazyFreeEffortCutoff = 64;
 
 bool HasIoError(RedisModuleIO* rdb) {
@@ -306,7 +309,7 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
       if (HasIoError(rdb) || count > kMaxRdbCollectionLen) return nullptr;
       auto* arr = JsonValue::CreateArray();
       if (!arr) return nullptr;
-      if (count > 0 && !arr->ArrayReserve(static_cast<uint32_t>(count))) {
+      if (count > 0 && !arr->ArrayReserve(static_cast<uint32_t>(std::min<uint64_t>(count, 256)))) {
         JsonValue::Destroy(arr);
         return nullptr;
       }
@@ -326,7 +329,7 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
       if (HasIoError(rdb) || count > kMaxRdbCollectionLen) return nullptr;
       auto* obj = JsonValue::CreateObject();
       if (!obj) return nullptr;
-      if (count > 0 && !obj->ObjectReserve(static_cast<uint32_t>(count))) {
+      if (count > 0 && !obj->ObjectReserve(static_cast<uint32_t>(std::min<uint64_t>(count, 256)))) {
         JsonValue::Destroy(obj);
         return nullptr;
       }
@@ -398,6 +401,14 @@ void RdbSaveJson(RedisModuleIO* rdb, void* value) {
   } else {
     BinarySave(rdb, v);
   }
+}
+
+// Redis retains the registered type on load. Its encoding must continue
+// to match the type ID even after changing the default for new keys.
+void RdbSaveAlternateJson(RedisModuleIO* rdb, void* value) {
+  auto* v = static_cast<JsonValue*>(value);
+  if (JsonCompatMode) BinarySave(rdb, v);
+  else TextSave(rdb, v);
 }
 
 void AofRewriteJson(RedisModuleIO* aof, RedisModuleString* key, void* value) {

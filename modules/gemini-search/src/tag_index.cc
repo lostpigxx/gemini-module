@@ -61,17 +61,7 @@ std::vector<std::string> TagIndex::SplitTags(const std::string& raw,
 
 void TagIndex::Add(const std::string& tag_value, const std::string& doc_id) {
   uint32_t did = InternDoc(doc_id);
-  auto& vec = postings_[tag_value];
-  if (vec.empty() || vec.back() < did) {
-    vec.push_back(did);
-    ref_count_[did]++;
-    return;
-  }
-  auto pos = std::lower_bound(vec.begin(), vec.end(), did);
-  if (pos == vec.end() || *pos != did) {
-    vec.insert(pos, did);
-    ref_count_[did]++;
-  }
+  if (postings_[tag_value].Insert(did)) ref_count_[did]++;
 }
 
 void TagIndex::AddMulti(const std::string& raw, const std::string& doc_id,
@@ -88,9 +78,7 @@ bool TagIndex::Remove(const std::string& tag_value, const std::string& doc_id) {
   auto it = postings_.find(tag_value);
   if (it == postings_.end()) return false;
   auto& vec = it->second;
-  auto pos = std::lower_bound(vec.begin(), vec.end(), did);
-  if (pos == vec.end() || *pos != did) return false;
-  vec.erase(pos);
+  if (!vec.Remove(did)) return false;
   if (vec.empty()) postings_.erase(it);
   ReleaseDocRef(did);
   return true;
@@ -122,7 +110,8 @@ std::vector<std::string> TagIndex::LookupOr(
     std::string key = NormalizeTag(v, case_sensitive);
     auto it = postings_.find(key);
     if (it != postings_.end()) {
-      merged.insert(merged.end(), it->second.begin(), it->second.end());
+      const auto& ids = it->second;
+      merged.insert(merged.end(), ids.begin(), ids.end());
     }
   }
   if (merged.empty()) return {};

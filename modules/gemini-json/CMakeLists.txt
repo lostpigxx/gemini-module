@@ -45,6 +45,7 @@ if(GTest_FOUND)
   foreach(t json_value_test json_parse_test json_path_test json_asan_test json_rdb_test json_stress_test)
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
     target_link_libraries(${t} PRIVATE json_test_lib GTest::gtest_main)
+    gemini_register_test(${t})
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
   endforeach()
 

@@ -1799,6 +1799,32 @@ test "FT.ADD HNSW docs" {
   r FT.ADD hnswi h4 FIELDS label diagonal embedding [float_blob {1.0 1.0 0.0}]
 } {OK}
 
+foreach cmd {FT.SEARCH FT.AGGREGATE} {
+  test_error "$cmd bounds filtered KNN before execution" {
+    r $cmd hnswi {@label:{diagonal}=>[KNN 1000001 @embedding $q]} PARAMS 2 q [float_blob {1.0 0.0 0.0}]
+  } {*exceeds MAXSEARCHRESULTS*}
+}
+
+test "Filtered HNSW KNN can request more than the matching count" {
+  lindex [r FT.SEARCH hnswi {@label:{diagonal}=>[KNN 50 @embedding $q]} PARAMS 2 q [float_blob {1.0 0.0 0.0}]] 0
+} {1}
+
+test_assert "KNN legacy filters select candidates before top-k" {
+  r FT.CREATE knnopts SCHEMA price NUMERIC loc GEO vec VECTOR FLAT DIM 2 DISTANCE_METRIC L2
+  set q [float_blob {1 0}]
+  r FT.ADD knnopts near FIELDS price 1 loc 0,0 vec $q
+  r FT.ADD knnopts far FIELDS price 2 loc 1,1 vec [float_blob {0 1}]
+  foreach options {{FILTER price (1 2} {GEOFILTER loc 1 1 1 km} {FILTER price 1 2 GEOFILTER loc 1 1 1 km}} {
+    set res [r FT.SEARCH knnopts {*=>[KNN 1 @vec $q]} PARAMS 2 q $q NOCONTENT {*}$options]
+    if {$res ne "1 far"} {error "unexpected KNN result with $options: $res"}
+  }
+  foreach options {{FILTER loc 0 1} {GEOFILTER price 1 1 1 km}} {
+    if {![catch {r FT.SEARCH knnopts {*=>[KNN 1 @vec $q]} PARAMS 2 q $q {*}$options} err] ||
+        ![string match "*field is not*" $err]} {error "unvalidated filter field"}
+  }
+  r FT.DROPINDEX knnopts
+}
+
 test_assert "HNSW KNN returns nearest" {
   set query [float_blob {1.0 0.0 0.0}]
   set result [r FT.SEARCH hnswi {*=>[KNN 2 @embedding $q]} PARAMS 2 q $query]
@@ -1919,6 +1945,20 @@ test "FT.ADD aggregate test data" {
 } {OK}
 
 puts "\n--- GROUPBY + COUNT ---"
+
+test_error "REDUCE rejects an argument count greater than the remaining request" {
+  r FT.AGGREGATE aggidx * GROUPBY 0 REDUCE COUNT 3 AS count
+} {ERR REDUCE nargs exceeds remaining arguments}
+
+test_assert "SORTBY and PARAMS reject counts larger than the remaining arguments" {
+  foreach clause {SORTBY PARAMS} {
+    foreach count {4 9223372036854775806 9223372036854775807} {
+      if {![catch {r FT.AGGREGATE aggidx * $clause $count} err] || ![string match "*$clause*" $err]} {
+        error "unexpected $clause validation result: $err"
+      }
+    }
+  }
+}
 
 test_assert "FT.AGGREGATE GROUPBY category REDUCE COUNT" {
   set result [r FT.AGGREGATE aggidx * GROUPBY 1 @category REDUCE COUNT 0 AS count]
@@ -2234,6 +2274,32 @@ test "INKEYS with nonexistent key" {
 } {0}
 
 # --- TIMEOUT ---
+
+test_assert "AGGREGATE and PROFILE inherit TIMEOUT and accept explicit zero" {
+  set saved [lindex [lindex [r FT.CONFIG GET TIMEOUT] 0] 1]
+  r FT.CREATE deadlineidx SCHEMA tag TAG payload TEXT NOINDEX
+  r FT.ADD deadlineidx doc FIELDS tag ok payload [string repeat a 500000]
+  set pipeline [list APPLY {strlen(replace(@payload,"a","aa"))} AS n]
+  set saved_policy [lindex [r FT.CONFIG GET ON_TIMEOUT] 0 1]
+  r FT.CONFIG SET TIMEOUT 1
+  set code [catch {
+    foreach cmd {{FT.AGGREGATE deadlineidx *} {FT.PROFILE deadlineidx AGGREGATE QUERY *}} {
+      if {![catch {r {*}$cmd {*}$pipeline} err] || ![string match -nocase "*timeout*" $err]} {
+        error "expected timeout for $cmd, got $err"
+      }
+      r {*}$cmd {*}$pipeline TIMEOUT 0
+    }
+    r FT.CONFIG SET ON_TIMEOUT RETURN
+    foreach suffix {{} {WITHCURSOR}} {
+      set rows [r FT.AGGREGATE deadlineidx * {*}$pipeline {*}$suffix]
+      if {$rows ne "0"} {error "expected a zero result on timeout, got $rows"}
+    }
+  } err]
+  r FT.CONFIG SET ON_TIMEOUT $saved_policy
+  r FT.CONFIG SET TIMEOUT $saved
+  r FT.DROPINDEX deadlineidx
+  if {$code} {error $err}
+}
 
 test "TIMEOUT option accepted" {
   set res [r FT.SEARCH p13idx "@status:{active}" TIMEOUT 5000]
@@ -2903,6 +2969,66 @@ test_assert "DIALECT 1 vs DIALECT 2 negation scoping differs" {
   r FT.DROPINDEX p29dia
 }
 
+test_assert "FT.INFO accounts for skipped VECTOR, GEO and GEOSHAPE fields" {
+  r FT.CREATE decode ON HASH PREFIX 1 dec: SCHEMA title TEXT v VECTOR FLAT DIM 4 DISTANCE_METRIC L2 loc GEO area GEOSHAPE FLAT
+  r HSET dec:1 title valid v abcd loc invalid area invalid
+  set info [r FT.INFO decode]
+  if {[dict get $info hash_indexing_failures] != 3} {error "wrong total $info"}
+  foreach type {VECTOR GEO GEOSHAPE} {
+    if {[dict get $info field_indexing_failures $type] != 1} {error "wrong count for $type"}
+  }
+  if {[lindex [r FT.SEARCH decode valid] 0] != 1} {error "valid field lost"}
+  set blob [binary format f* {0 0 0 0}]
+  set args [list {*=>[KNN 1 @v $q]} PARAMS 2 q $blob NOCONTENT]
+  if {[lindex [r FT.SEARCH decode {*}$args] 0]} {error "bad vector indexed"}
+  r HSET dec:1 v $blob loc 1,1 area {POINT(1 1)}
+  if {[lindex [r FT.SEARCH decode {*}$args] 0] != 1} {error "valid vector missing"}
+  if {[dict get [r FT.INFO decode] hash_indexing_failures] != 3} {error "valid update counted"}
+  r FT.DROPINDEX decode DD
+}
+
+test_assert "Reject invalid numeric search and aggregate options" {
+  r FT.CREATE numericopts SCHEMA price NUMERIC
+  r FT.ADD numericopts item FIELDS price 4
+  foreach cmd {{FT.SEARCH numericopts *} {FT.PROFILE numericopts SEARCH QUERY *}
+               {FT.AGGREGATE numericopts *} {FT.PROFILE numericopts AGGREGATE QUERY *}} {
+    foreach opts {{DIALECT abc} {DIALECT 0} {DIALECT 5} {TIMEOUT abc} {TIMEOUT 99999999999999999999}} {
+      if {![catch {r {*}$cmd {*}$opts}]} {error "$cmd accepted $opts"}
+    }
+    r {*}$cmd DIALECT 4 TIMEOUT 0
+  }
+  foreach opts {{SLOP 4294967296} {SLOP x} {SUMMARIZE LEN -1} {SUMMARIZE FRAGS abc} {SUMMARIZE FRAGS 1025}} {
+    if {![catch {r FT.SEARCH numericopts * {*}$opts}]} {error "accepted $opts"}
+  }
+  foreach opts {{WITHCURSOR COUNT abc} {WITHCURSOR COUNT 0} {GROUPBY 0 REDUCE QUANTILE 2 @price 2 AS q}
+                {GROUPBY 0 REDUCE QUANTILE 2 @price abc AS q} {GROUPBY 0 REDUCE RANDOM_SAMPLE 2 @price abc AS s}} {
+    if {![catch {r FT.AGGREGATE numericopts * {*}$opts}]} {error "accepted $opts"}
+  }
+  r FT.DROPINDEX numericopts
+}
+
+test_assert "EXPLAIN dialect and PARAMS, PROFILE KNN and unknown options" {
+  r FT.CREATE diag SCHEMA title TEXT price NUMERIC v VECTOR FLAT DIM 2 DISTANCE_METRIC L2
+  foreach i {1 2 3 4 5} {
+    r FT.ADD diag d$i FIELDS title hello price $i v [binary format ff $i 0]
+  }
+  foreach cmd {FT.EXPLAIN FT.EXPLAINCLI} {
+    set one [r $cmd diag {-hello world} DIALECT 1]
+    set two [r $cmd diag {-hello world} DIALECT 2]
+    if {$one eq $two} {error "same dialect plans"}
+    r FT.CONFIG SET DEFAULT_DIALECT 1
+    set implicit [r $cmd diag {-hello world}]
+    r FT.CONFIG SET DEFAULT_DIALECT 2
+    if {$one ne $implicit} {error "ignored default dialect"}
+    if {[r $cmd diag {$term} PARAMS 2 term hello] ne [r $cmd diag hello]} {error "incorrect PARAMS"}
+  }
+  set args [list {*=>[KNN 2 @v $q]} PARAMS 2 q [binary format ff 0 0] FILTER price 2 5 NOCONTENT]
+  set ids [lrange [r FT.SEARCH diag {*}$args] 1 end]
+  if {$ids ne "d2 d3" || [lindex [r FT.PROFILE diag SEARCH QUERY {*}$args] 0] ne $ids} {error "KNN mismatch"}
+  if {![catch {r FT.PROFILE diag SEARCH QUERY * LIMT 0 1}]} {error "unknown option ignored"}
+  r FT.DROPINDEX diag
+}
+
 test_assert "FT.PROFILE supports SEARCH options and AGGREGATE pipeline" {
   r FT.CREATE p29prof SCHEMA cat TAG price NUMERIC
   r FT.ADD p29prof d1 FIELDS cat book price 10
@@ -2918,6 +3044,20 @@ test_assert "FT.PROFILE supports SEARCH options and AGGREGATE pipeline" {
   if {[lsearch $pinfo "pipeline_time_us"] < 0} { error "Missing pipeline_time_us in AGGREGATE profile: $pinfo" }
 
   r FT.DROPINDEX p29prof
+}
+
+test_assert "DROPINDEX retires cursors even after same-name recreation" {
+  r FT.CREATE curdrop SCHEMA tag TAG
+  foreach id {a b c} {r FT.ADD curdrop $id FIELDS tag x}
+  if {![catch {r FT.AGGREGATE curdrop * WITHCURSOR COUNT 1 MAXIDLE 0}]} {error "unbounded MAXIDLE"}
+  set a [lindex [r FT.AGGREGATE curdrop * WITHCURSOR COUNT 1] 1]
+  set b [lindex [r FT.AGGREGATE curdrop * WITHCURSOR COUNT 1] 1]
+  if {$a == 0 || $b == 0} {error "expected live cursors"}
+  r FT.DROPINDEX curdrop
+  if {![catch {r FT.CURSOR READ curdrop $a}]} {error "old cursor survived DROPINDEX"}
+  r FT.CREATE curdrop SCHEMA tag TAG
+  if {![catch {r FT.CURSOR READ curdrop $b}]} {error "cursor survived index recreation"}
+  r FT.DROPINDEX curdrop
 }
 
 test_assert "FT.CURSOR MAXIDLE expires idle cursors" {
@@ -3333,7 +3473,11 @@ puts "\n=== Phase 36: Plan v2 Gap Closure ==="
 test_assert "Synonyms expand automatically in FT.SEARCH" {
   r FT.CREATE p36syn SCHEMA body TEXT
   r FT.ADD p36syn d1 FIELDS body "automobile engine"
-  r FT.SYNUPDATE p36syn g1 car automobile vehicle
+  r FT.SYNUPDATE p36syn g1 SKIPINITIALSCAN car automobile vehicle
+  if {[lsearch -nocase -exact [r FT.SYNDUMP p36syn] SKIPINITIALSCAN] >= 0} {
+    error "SKIPINITIALSCAN was indexed as a term"
+  }
+  if {![catch {r FT.SYNUPDATE p36syn g1 skipinitialscan}]} {error "missing synonym term accepted"}
   set res [r FT.SEARCH p36syn "car"]
   if {[lindex $res 0] != 1} { error "Expected synonym match for car -> automobile, got $res" }
   # VERBATIM disables synonym expansion
@@ -3570,6 +3714,38 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   set r_live [redis_command $rep_fd FT.SEARCH p41rep "live" WITHPAYLOADS NOCONTENT]
   set r_hash [redis_command $rep_fd FT.SEARCH p41hash "streamed" NOCONTENT]
 
+  # Primary-only traffic must keep the replica index alive. Replica-only
+  # traffic must not keep it alive after the primary expires it.
+  r FT.CREATE p41tmp ON HASH PREFIX 1 p41h: TEMPORARY 1 SCHEMA name TEXT
+  for {set i 0} {$i < 11} {incr i} {
+    after 200
+    r FT.SEARCH p41tmp "*" NOCONTENT
+  }
+  set alive [expr {![catch {redis_command $rep_fd FT.SEARCH p41tmp "*" NOCONTENT}]}]
+  set expired 0
+  for {set i 0} {$i < 18} {incr i} {
+    after 200
+    if {[catch {redis_command $rep_fd FT.SEARCH p41tmp "*" NOCONTENT} why]} {
+      set expired [string match "*index not found*" $why]
+      break
+    }
+  }
+  set kept_doc [redis_command $rep_fd EXISTS p41h:1]
+  r FT.CREATE p41tmp SCHEMA changed TAG
+  r WAIT 1 2000
+  set recreated [redis_command $rep_fd FT.INFO p41tmp]
+  r FT.DROPINDEX p41tmp
+  r FT.CREATE promoted TEMPORARY 2 SCHEMA name TEXT
+  r WAIT 1 2000
+  for {set i 0} {$i < 12} {incr i} {
+    after 200
+    r FT.SEARCH promoted *
+  }
+  redis_command $rep_fd REPLICAOF NO ONE
+  after 1100
+  set promoted [redis_command $rep_fd FT._LIST]
+  r FT.DROPINDEX promoted
+
   catch {redis_command $rep_fd SHUTDOWN NOSAVE}
   catch {close $rep_fd}
   file delete -force "/tmp/$rep_rdb" $rep_log
@@ -3579,6 +3755,10 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   r FT.DROPINDEX p41hash
   r DEL p41h:1
 
+  if {"promoted" ni $promoted} { error "new primary expired an active index on promotion" }
+  if {!$alive || !$expired || !$kept_doc || ![string match "*changed*" $recreated]} {
+    error "TEMPORARY replication mismatch: alive=$alive expired=$expired kept=$kept_doc info=$recreated"
+  }
   if {[lindex $r_live 0] != 1 || [lindex $r_live 1] ne "d3" || [lindex $r_live 2] ne "pl3"} {
     error "Live FT.ADD replication mismatch on replica: $r_live"
   }
@@ -3611,7 +3791,14 @@ test_assert "FT.HYBRID RRF boosts doc matching both text and vector" {
   if {[lindex $res 1] ne "d2"} { error "Expected d2 ranked #1 by RRF overlap, got $res" }
 
   # LIMIT 0 0 returns total count only
-  set cnt [r FT.HYBRID p42hyb SEARCH "redis" VSIM @vec {$qv} KNN 3 PARAMS 2 qv $v_close LIMIT 0 0]
+  set base [list FT.HYBRID p42hyb SEARCH redis VSIM @vec {$qv} KNN 3 PARAMS 2 qv $v_close]
+  foreach invalid {{DIALECT abc} {DIALECT 0} {DIALECT -1} {DIALECT 5} {TIMEOUT 9223372036854775808}
+                   {LIMIT 0 9223372036854775808} {LIMIT 9223372036854775808 0}} {
+    if {![catch {r {*}$base {*}$invalid} err] || ![string match "*[lindex $invalid 0]*" $err]} {
+      error "expected rejection for $invalid, got $err"
+    }
+  }
+  set cnt [r {*}$base DIALECT 4 LIMIT 0 0]
   if {[llength $cnt] != 1 || [lindex $cnt 0] != 3} { error "Expected {3} for LIMIT 0 0, got $cnt" }
 
   # LIMIT 1 1 pagination (total=3, returned=1 doc)
@@ -3901,6 +4088,21 @@ test_assert "FT.INFO exposes num_terms, inverted_sz_mb, vector_index_sz_mb, curs
 
   r FT.CURSOR DEL p46obs $cid
   r FT.DROPINDEX p46obs
+}
+
+test_assert "FT.CONFIG numeric values stay within restart-safe native limits" {
+  foreach {key invalid} {
+    DEFAULT_DIALECT 5 TIMEOUT 3600001 MAXEXPANSIONS 1000001 MINSTEMLEN 65
+    MAXSEARCHRESULTS 100000001 ASYNC_MIN_DOCS 100000001 BG_INDEX_MIN_KEYS 100000001
+    BG_INDEX_BATCH_KEYS 100001 BG_INDEX_TICK_MS 10001 CLUSTER_RPC_PORT_OFFSET 50001
+    CLUSTER_QUERY_TIMEOUT_MS 600001 CLUSTER_MAX_SCATTER_LIMIT 10000001 CLUSTER_AGG_MAX_GROUPS 10000001
+    TIMEOUT 99999999999999999999999 MINSTEMLEN 0
+  } {
+    set before [r FT.CONFIG GET $key]
+    if {![catch {r FT.CONFIG SET $key $invalid}] || [r FT.CONFIG GET $key] ne $before} {
+      error "accepted or persisted invalid $key"
+    }
+  }
 }
 
 test_assert "FT.CONFIG MAXSEARCHRESULTS and ON_TIMEOUT governance" {
@@ -4278,10 +4480,13 @@ if {[file exists $json_so_p61]} {
     set r_txt [redis_command $jfd FT.SEARCH jarr {@titles:whale} NOCONTENT]
     set r_num1 [redis_command $jfd FT.SEARCH jarr {@prices:[45 55]} NOCONTENT]
     set r_num2 [redis_command $jfd FT.SEARCH jarr {@prices:[95 105]} NOCONTENT]
+    redis_command $jfd SET ja:1 replacement
+    set after_set [redis_command $jfd FT.SEARCH jarr "*" NOCONTENT]
 
     catch {redis_command $jfd SHUTDOWN NOSAVE}
     catch {close $jfd}
     file delete -force /tmp/search_json_p61.log
+    if {[lindex $after_set 0] != 0} { error "stale JSON document after SET" }
 
     if {[lindex $r_tag 0] != 1} {
       error "TAG custom separator array failed: r_tag=$r_tag raw=$r_raw all=$r_all tagvals=$r_tv txt=$r_txt num1=$r_num1 num2=$r_num2"
@@ -4963,6 +5168,10 @@ test_assert "P0: FT.SPELLCHECK returns candidate terms with scores and FT.SUGGET
   }
   r FT.DROPINDEX p0sp
 
+  if {![catch {r FT.SUGADD p0sug [string repeat z 1025] 1} err] ||
+      ![string match "*exceeds maximum length*" $err] || [r FT.SUGLEN p0sug] != 0} {
+    error "Expected oversized suggestions to be rejected without mutation"
+  }
   # FT.SUGGET FUZZY prefix match on longer string
   r FT.SUGADD p0sug "hello world" 1.0
   r FT.SUGADD p0sug "goodbye world" 1.0
@@ -5116,6 +5325,38 @@ test_assert "P2: Index allocations are tracked in Redis used_memory and freed on
   if {$mem2 >= $mem1} {
     error "Expected used_memory to drop after FT.DROPINDEX (before=$mem1, after=$mem2)"
   }
+}
+
+test_assert "Phase 101: interrupted async aggregates release blocked clients" {
+  r FT.CREATE p101 SCHEMA price NUMERIC
+  for {set i 0} {$i < 1500} {incr i} {
+    r FT.ADD p101 "async$i" FIELDS price $i
+  }
+  set saved_threshold [lindex [r FT.CONFIG GET ASYNC_MIN_DOCS] 0 1]
+  r FT.CONFIG SET ASYNC_MIN_DOCS 1
+  set query "FT.AGGREGATE p101 * GROUPBY 1 @price REDUCE COUNT 0 AS n SORTBY 2 @price ASC LIMIT 0 1"
+  r {*}$query
+  foreach count {8 48} {
+    for {set i 0} {$i < $count} {incr i} {
+      set reader [redis_connect 127.0.0.1 $port]
+      # The PONG confirms the pipeline was received. Close without consuming
+      # the aggregate result, as a caller cancelling its request would do.
+      puts -nonewline $reader "PING\r\n$query\r\n"
+      flush $reader
+      set pong [redis_read_reply $reader]
+      close $reader
+      if {$pong ne "PONG"} { error "missing pipeline acknowledgement" }
+    }
+    # Drain the executor and give the server time to recycle temporary clients.
+    for {set i 0} {$i < 3} {incr i} { r {*}$query }
+    after 150
+    if {$count == 8} { set baseline [get_used_mem] }
+  }
+  set growth [expr {[get_used_mem] - $baseline}]
+  r FT.CONFIG SET ASYNC_MIN_DOCS $saved_threshold
+  r FT.DROPINDEX p101
+  puts "  Async disconnect memory delta after warmup = $growth bytes"
+  if {$growth > 524288} { error "interrupted queries retained $growth bytes" }
 }
 
 test_assert "Phase 74: Stemmer -ly (quickly->quick), FT.DEL deletes key, default LIMIT 0 10, FT.INFO stats" {
@@ -5331,6 +5572,21 @@ test_error "FT.ALTER with invalid syntax returns error" {
   error $err
 } {ERR*}
 
+test_assert "Replacing a hash with other key types removes stale documents" {
+  r FT.CREATE typerepl ON HASH PREFIX 1 typerepl: SCHEMA name TEXT
+  r SADD replset member
+  r ZADD replz 1 member
+  foreach cmd {{SET typerepl:1 value} {SUNIONSTORE typerepl:1 replset} {ZUNIONSTORE typerepl:1 1 replz}} {
+    r DEL typerepl:1
+    r HSET typerepl:1 name before
+    if {[lindex [r FT.SEARCH typerepl before NOCONTENT] 0] != 1} { error "missing hash" }
+    r {*}$cmd
+    if {[lindex [r FT.SEARCH typerepl * NOCONTENT] 0] != 0} { error "stale hash after $cmd" }
+  }
+  r FT.DROPINDEX typerepl
+  r DEL typerepl:1 replset replz
+}
+
 test_assert "FT.ALIASUPDATE creates and switches alias target" {
   r FT.CREATE cov_al1 ON HASH PREFIX 1 coval1: SCHEMA name TEXT
   r FT.CREATE cov_al2 ON HASH PREFIX 1 coval2: SCHEMA name TEXT
@@ -5343,6 +5599,14 @@ test_assert "FT.ALIASUPDATE creates and switches alias target" {
   set s1 [r FT.SEARCH cov_myalias "alpha" NOCONTENT]
   if {[lindex $s1 0] != 1} { error "expected 1 hit on cov_al1, got $s1" }
 
+  foreach cmd {FT.ALIASADD FT.ALIASUPDATE} {
+    if {![catch {r $cmd cov_al1 cov_al2} err] || ![string match "*index already exists*" $err]} {
+      error "$cmd allowed shadowing an index"
+    }
+  }
+  if {![catch {r FT.CREATE cov_myalias SCHEMA name TEXT} err] || ![string match "*alias already exists*" $err]} {
+    error "FT.CREATE allowed shadowing an alias"
+  }
   # Switch existing alias to cov_al2
   set r2 [r FT.ALIASUPDATE cov_myalias cov_al2]
   if {$r2 ne "OK"} { error "expected OK updating alias, got $r2" }
@@ -5504,6 +5768,52 @@ test_assert "Phase 82: QUANTIZATION RABITQ (FLAT, HNSW, RERANK FP16) + RDB round
 
   r FT.DROPINDEX p82_rq_flat DD
   r FT.DROPINDEX p82_rq_hnsw DD
+}
+
+test_assert "FT.DEL and FT.DROPINDEX DD enforce ACLs before any mutation" {
+  r FT.CREATE acl_docs ON HASH PREFIX 1 acl: SCHEMA title TEXT
+  r FT.CREATE acl_other ON HASH PREFIX 1 acl: SCHEMA title TEXT
+  r HSET acl:own:1 title visible
+  r HSET acl:other:1 title protected
+  r ACL SETUSER search_del reset on nopass +ft.del +ft.dropindex %W~acl:own:*
+  set restricted [redis_connect localhost $port]
+  redis_command $restricted AUTH search_del unused
+  foreach cmd {{FT.DEL acl_docs acl:other:1} {FT.DROPINDEX acl_docs DD}} {
+    if {![catch {redis_command $restricted {*}$cmd} msg] || ![string match "NOPERM*" $msg]} {
+      error "Expected NOPERM for $cmd, got $msg"
+    }
+  }
+  if {[r EXISTS acl:own:1 acl:other:1] != 2 || [lindex [r FT.SEARCH acl_docs *] 0] != 2} {
+    error "Rejected operation changed documents"
+  }
+  if {[redis_command $restricted FT.DEL acl_docs acl:own:1] != 1 ||
+      [lindex [r FT.SEARCH acl_other *] 0] != 1} { error "FT.DEL did not update the other index" }
+  close $restricted
+  if {[r COMMAND GETKEYS FT.DEL acl_docs acl:own:1 DD] ne "acl:own:1"} { error "missing FT.DEL key spec" }
+  r ACL SETUSER search_del reset on nopass {(+ft.dropindex ~acl:*)}
+  set restricted [redis_connect localhost $port]
+  redis_command $restricted AUTH search_del unused
+  if {![catch {redis_command $restricted FT.DROPINDEX acl_docs DD} err] || ![string match "NOPERM*" $err]} {
+    error "dynamic delete needs a single selector"
+  }
+  close $restricted
+  r ACL DELUSER search_del
+  set db1 [redis_connect localhost $port]
+  redis_command $db1 SELECT 1
+  redis_command $db1 SET acl:other:1 untouched
+  foreach cmd {{FT.DEL acl_docs acl:other:1} {FT.DROPINDEX acl_docs DD}} {
+    if {![catch {redis_command $db1 {*}$cmd} msg] || ![string match "*database 0*" $msg]} {
+      error "Expected DB rejection for $cmd, got $msg"
+    }
+  }
+  if {[redis_command $db1 GET acl:other:1] ne "untouched"} { error "Wrong DB modified" }
+  redis_command $db1 DEL acl:other:1
+  close $db1
+  r FT.DROPINDEX acl_docs DD
+  if {[r EXISTS acl:other:1] || [lindex [r FT.SEARCH acl_other *] 0] != 0} {
+    error "DROPINDEX DD did not remove the document from both indexes"
+  }
+  r FT.DROPINDEX acl_other
 }
 
 # ============================================================

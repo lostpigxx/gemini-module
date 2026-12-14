@@ -1,5 +1,6 @@
 #pragma once
 
+#include "posting_list.h"
 #include "search_alloc.h"
 
 #include <algorithm>
@@ -14,7 +15,7 @@ class TagIndex {
   gemini_search::RmVector<uint32_t> ref_count_;
   gemini_search::RmVector<uint32_t> free_ids_;
   gemini_search::RmUnorderedMap<std::string, uint32_t> str_to_id_;
-  gemini_search::RmUnorderedMap<std::string, gemini_search::RmVector<uint32_t>> postings_;
+  gemini_search::RmUnorderedMap<std::string, gemini_search::PostingList<uint32_t>> postings_;
 
   uint32_t InternDoc(const std::string& doc_id);
   void ReleaseDocRef(uint32_t did);
@@ -54,7 +55,8 @@ class TagIndex {
       std::string key = NormalizeTag(v, case_sensitive);
       auto it = postings_.find(key);
       if (it != postings_.end()) {
-        merged.insert(merged.end(), it->second.begin(), it->second.end());
+        const auto& ids = it->second;
+        merged.insert(merged.end(), ids.begin(), ids.end());
       }
     }
     if (merged.empty()) return;

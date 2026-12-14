@@ -2,6 +2,7 @@
 
 #include "json_value.h"
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -10,6 +11,7 @@ struct SerializeOptions {
   const char* newline = nullptr;
   const char* space = nullptr;
   bool noescape = false;
+  size_t byte_limit = SIZE_MAX;  // Empty result signals overflow.
 };
 
 struct NamedMatchList {

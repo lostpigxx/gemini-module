@@ -4,10 +4,34 @@ RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Redis
 
 ## Highlights
 
-- **Compact DOM**: 16-byte `JsonValue` (matching jemalloc's 16B size class) with inline SSO strings (≤13 bytes), exact `int64_t`/`uint64_t` integers, single-allocation `ObjectData + ObjEntry[]` (24B SKO entries, ≤11B inline keys) with post-parse shrink-to-fit, and contiguous typed numeric arrays (`int64_t[]` / `double[]`, 8 B/element) with transparent lazy boxing.
+- **Compact DOM**: 16-byte `JsonValue` (matching jemalloc's 16B size class) with inline SSO strings (≤13 bytes), exact `int64_t`/`uint64_t` integers, single-allocation `ObjectData + ObjEntry[]` (24B SKO entries, ≤11B inline keys) with post-parse shrink-to-fit, and contiguous typed numeric arrays (`int64_t[]` / `double[]`, 8 B/element) with transparent lazy boxing. Read-only paths use temporary scalar views and leave typed arrays compact.
 - **SIMD Parser & Serializer**: ARM NEON, x86-64 SSE2, and SWAR fast paths with sampling pre-allocation and float `.0` type fidelity across `JSON.GET`, `COMPAT` RDB, and AOF rewrite.
 - **RFC 9535 JSONPath**: Supports both modern `$`-rooted paths and legacy `.`-rooted paths, filter expressions, and functions (`length`, `count`, `match`, `search`) with LRU path cache and precompiled regexes.
+  Each path accepts up to four regexes. Backreferences and counted group repetition are unsupported.
+  Counted repeats on simple atoms are limited to 64, with a combined pattern and count budget of 512.
+  INFO exposes the live compiled count and estimated bytes. POSIX does not expose exact allocator usage.
 - **Dual-Mode RDB & Integration**: Native binary RDB and RedisJSON `COMPAT` text mode, Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
+
+## Switching persistence modes
+
+Back up the snapshot before switching. Both modes register `GmJsonDo-` (native binary)
+and `ReJSON-RL` (COMPAT text). The mode selects the default for new keys and
+root replacements. Existing keys retain their original type across child updates,
+COPY and SAVE. A mixed snapshot requires a reader supporting both names.
+For a single-format export, pause writes, logically reinsert each document under
+the desired mode, restore its absolute expiration, and verify TYPE and contents
+before saving and testing the snapshot on the target. Switching modes alone
+does not convert old keys. Older single-type builds require the original backup.
+
+## Evaluation limits
+
+A command shares 2,000,000 evaluation steps and 500,000 matches across paths and keys.
+Filter operands, wildcard counts, deep comparisons and union members consume steps.
+Exhaustion returns an error before applying mutations. JSON.GET and JSON.MGET
+limit the combined serialized payload, including repeated matches and formatting.
+JSON.RESP and JSON.OBJKEYS preflight structured replies including protocol framing.
+All four use `GeminiJSON.max-reply-bytes` (64 MiB by default). Request smaller
+slices or raise the limit for larger documents, accounting for client buffer memory.
 
 ## Commands
 
@@ -42,6 +66,7 @@ RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Redis
 
 | Parameter | Default | Mutability | Description |
 |---|---|---|---|
+| `GeminiJSON.max-reply-bytes` | `67108864` | Runtime, 1 byte to 1 GiB | Byte budget for GET, MGET, RESP and OBJKEYS. |
 | `GeminiJSON.compat-mode` | `no` | Immutable (load-time / `redis.conf`) | Enable RedisJSON `COMPAT` RDB mode (`ReJSON-RL` text format) instead of native binary RDB; also accepted via legacy `COMPAT` module load arg. |
 
 ## Examples

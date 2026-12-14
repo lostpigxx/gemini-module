@@ -50,29 +50,6 @@ void SliceByLimit(std::vector<T>& vec, long long offset, long long count) {
   if (off > 0) vec.erase(vec.begin(), vec.begin() + static_cast<ptrdiff_t>(off));
 }
 
-// Strict weak ordering for mixed empty / numeric / non-numeric string values.
-// Ranks: 0 = empty, 1 = finite numeric (sorted numerically), 2 = non-numeric string (lexicographical).
-int CompareSortFieldValues(const std::string& va, const std::string& vb) {
-  auto Classify = [](const std::string& s, double& num) -> int {
-    if (s.empty()) return 0;
-    if (TryParseDouble(s, num) && std::isfinite(num)) return 1;
-    return 2;
-  };
-  double na = 0.0, nb = 0.0;
-  int ra = Classify(va, na);
-  int rb = Classify(vb, nb);
-  if (ra != rb) return (ra < rb) ? -1 : 1;
-  if (ra == 0) return 0;
-  if (ra == 1) {
-    if (na < nb) return -1;
-    if (na > nb) return 1;
-    return 0;
-  }
-  if (va < vb) return -1;
-  if (va > vb) return 1;
-  return 0;
-}
-
 double ParseSortableDouble(const std::string& s) {
   double v = 0.0;
   if (!TryParseDouble(s, v) || !std::isfinite(v)) return 0.0;
@@ -106,7 +83,6 @@ struct SearchOptions {
   std::vector<std::string> inkeys;
   bool has_inkeys = false;
   long long timeout_ms = 0;
-  bool has_timeout = false;
   int slop = 0;
   bool has_slop = false;
   bool inorder = false;
@@ -138,6 +114,55 @@ struct SearchOptions {
   };
   std::vector<NumericFilterOpt> numeric_filters;
 };
+
+// Integrate legacy option filters into the candidate query before local
+// top-k selection. Shards reconstruct the same tree from the RPC options.
+template <typename Options>
+static const char* AddKnnFilters(ParsedQuery& query, const IndexSpec& spec, const Options& opts) {
+  if (!query.has_knn || (opts.numeric_filters.empty() && !opts.has_geofilter)) return nullptr;
+  std::vector<QueryNode> filters;
+  for (const auto& nf : opts.numeric_filters) {
+    const auto* field = spec.FindField(nf.field);
+    if (!field || field->type != FieldType::kNumeric) return "ERR FILTER field is not a NUMERIC field";
+    auto& node = filters.emplace_back();
+    node.type = QueryNode::Type::kNumericRange;
+    node.field_name = nf.field;
+    node.range_min = nf.min;
+    node.range_max = nf.max;
+    node.min_exclusive = nf.min_exclusive;
+    node.max_exclusive = nf.max_exclusive;
+  }
+  if (opts.has_geofilter) {
+    const auto* field = spec.FindField(opts.geofilter_field);
+    if (!field || field->type != FieldType::kGeo) return "ERR GEOFILTER field is not a GEO field";
+    auto& node = filters.emplace_back();
+    node.type = QueryNode::Type::kGeoFilter;
+    node.field_name = opts.geofilter_field;
+    node.geo_lon = opts.geofilter_lon;
+    node.geo_lat = opts.geofilter_lat;
+    node.geo_radius = opts.geofilter_radius;
+    node.geo_unit = static_cast<GeoUnit>(opts.geofilter_unit);
+  }
+  if (query.root.type != QueryNode::Type::kMatchAll) filters.push_back(std::move(query.root));
+  // Pairwise reduction keeps repeated FILTER options logarithmic in depth.
+  while (filters.size() > 1) {
+    std::vector<QueryNode> next;
+    next.reserve((filters.size() + 1) / 2);
+    for (size_t i = 0; i < filters.size(); i += 2) {
+      if (i + 1 == filters.size()) {
+        next.push_back(std::move(filters[i]));
+        break;
+      }
+      auto& node = next.emplace_back();
+      node.type = QueryNode::Type::kAnd;
+      node.children.push_back(std::move(filters[i]));
+      node.children.push_back(std::move(filters[i + 1]));
+    }
+    filters = std::move(next);
+  }
+  query.root = std::move(filters.front());
+  return nullptr;
+}
 
 // Pre-extracts sort keys once (O(N)) using sort_indices or doc_store and uses
 // std::partial_sort when LIMIT bounds the needed prefix to top_k < N.
@@ -667,52 +692,42 @@ static void ReplyWithDocFields(RedisModuleCtx* ctx, const Document* doc,
 }
 
 // FT.SEARCH <index> <query> [PARAMS ...] [RETURN ...] [SORTBY ...] [LIMIT ...]
-int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
-                           int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
-
-  std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
-  auto entry_ptr = GetIndexEntryShared(idx_str);
-  if (!entry_ptr) {
-    return RedisModule_ReplyWithError(ctx, "ERR index not found");
-  }
-  auto& entry = *entry_ptr;
-
-  std::string query_str(ArgView(argv[2]));
-
-  // Parse optional blocks: PARAMS, RETURN, SORTBY, LIMIT, etc.
-  std::unordered_map<std::string, std::string> params;
-  SearchOptions opts;
+static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, int arg_i, int argc,
+                               SearchOptions& opts, std::unordered_map<std::string, std::string>& params,
+                               bool explain = false) {
+  auto Error = [&](const char* msg) {
+    RedisModule_ReplyWithError(ctx, msg);
+    return false;
+  };
+  opts.timeout_ms = GetQueryTimeoutMs(
+      gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
   opts.scorer_name = GetDefaultScorerName();
   if (opts.scorer_name == "TFIDF") opts.scorer = ScorerType::kTfIdf;
   else if (opts.scorer_name == "TFIDF.DOCNORM") opts.scorer = ScorerType::kTfIdfDocNorm;
   else if (opts.scorer_name == "DISMAX") opts.scorer = ScorerType::kDismax;
   else if (opts.scorer_name == "DOCSCORE") opts.scorer = ScorerType::kDocScore;
   else opts.scorer = ScorerType::kBm25;
-  int arg_i = 3;
+
 
   while (arg_i < argc) {
     auto kw = ArgView(argv[arg_i]);
+    if (explain && !MatchArg(kw, "PARAMS") && !MatchArg(kw, "DIALECT")) return Error("ERR unknown explain option");
 
     if (MatchArg(kw, "PARAMS")) {
       arg_i++;
       if (arg_i >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR PARAMS requires count");
+        return Error("ERR PARAMS requires count");
       }
-      char* endptr = nullptr;
-      std::string pcnt_s(ArgView(argv[arg_i]));
-      long param_count = std::strtol(pcnt_s.c_str(), &endptr, 10);
+      long long param_count = 0;
+      bool valid = RedisModule_StringToLongLong(argv[arg_i], &param_count) == REDISMODULE_OK;
       arg_i++;
-      if (*endptr != '\0' || param_count < 0 || param_count % 2 != 0) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR PARAMS count must be a non-negative even integer");
+      if (!valid || param_count < 0 || param_count % 2 != 0) {
+        return Error("ERR PARAMS count must be a non-negative even integer");
       }
       long pairs = param_count / 2;
       for (long p = 0; p < pairs; p++) {
         if (arg_i + 1 >= argc) {
-          return RedisModule_ReplyWithError(ctx,
-                                            "ERR not enough PARAMS values");
+          return Error("ERR not enough PARAMS values");
         }
         std::string pname(ArgView(argv[arg_i]));
         std::string pval = ArgStr(argv[arg_i + 1]);
@@ -722,21 +737,18 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     } else if (MatchArg(kw, "RETURN")) {
       arg_i++;
       if (arg_i >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR RETURN requires count");
+        return Error("ERR RETURN requires count");
       }
-      char* endptr = nullptr;
-      std::string rcnt_s(ArgView(argv[arg_i]));
-      long ret_count = std::strtol(rcnt_s.c_str(), &endptr, 10);
+      long long ret_count = 0;
+      bool valid = RedisModule_StringToLongLong(argv[arg_i], &ret_count) == REDISMODULE_OK;
       arg_i++;
-      if (*endptr != '\0' || ret_count < 0) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR RETURN count must be a non-negative integer");
+      if (!valid || ret_count < 0) {
+        return Error("ERR RETURN count must be a non-negative integer");
       }
       opts.has_return = true;
       for (long r = 0; r < ret_count; ) {
         if (arg_i >= argc) {
-          return RedisModule_ReplyWithError(ctx,
-                                            "ERR not enough RETURN fields");
+          return Error("ERR not enough RETURN fields");
         }
         std::string fname(ArgView(argv[arg_i]));
         arg_i++;
@@ -753,7 +765,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     } else if (MatchArg(kw, "SORTBY")) {
       arg_i++;
       if (arg_i >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR SORTBY requires field");
+        return Error("ERR SORTBY requires field");
       }
       opts.sortby_field = std::string(ArgView(argv[arg_i]));
       opts.has_sortby = true;
@@ -771,18 +783,12 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     } else if (MatchArg(kw, "LIMIT")) {
       arg_i++;
       if (arg_i + 1 >= argc) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR LIMIT requires offset and count");
+        return Error("ERR LIMIT requires offset and count");
       }
-      char* ep1 = nullptr;
-      char* ep2 = nullptr;
-      std::string off_s(ArgView(argv[arg_i]));
-      std::string cnt_s(ArgView(argv[arg_i + 1]));
-      long long off = std::strtoll(off_s.c_str(), &ep1, 10);
-      long long cnt = std::strtoll(cnt_s.c_str(), &ep2, 10);
-      if (*ep1 != '\0' || *ep2 != '\0' || off < 0 || cnt < 0) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR LIMIT offset and count must be non-negative integers");
+      long long off = 0, cnt = 0;
+      if (RedisModule_StringToLongLong(argv[arg_i], &off) != REDISMODULE_OK ||
+          RedisModule_StringToLongLong(argv[arg_i + 1], &cnt) != REDISMODULE_OK || off < 0 || cnt < 0) {
+        return Error("ERR LIMIT offset and count must be non-negative integers");
       }
       opts.limit_offset = off;
       opts.limit_count = cnt;
@@ -803,20 +809,18 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     } else if (MatchArg(kw, "INFIELDS")) {
       arg_i++;
       if (arg_i >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR INFIELDS requires count");
+        return Error("ERR INFIELDS requires count");
       }
-      char* endptr = nullptr;
-      std::string inf_s(ArgView(argv[arg_i]));
-      long inf_count = std::strtol(inf_s.c_str(), &endptr, 10);
+      long long inf_count = 0;
+      bool valid = RedisModule_StringToLongLong(argv[arg_i], &inf_count) == REDISMODULE_OK;
       arg_i++;
-      if (*endptr != '\0' || inf_count < 0) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR INFIELDS count must be a non-negative integer");
+      if (!valid || inf_count < 0) {
+        return Error("ERR INFIELDS count must be a non-negative integer");
       }
       opts.has_infields = true;
       for (long f = 0; f < inf_count; f++) {
         if (arg_i >= argc) {
-          return RedisModule_ReplyWithError(ctx, "ERR not enough INFIELDS fields");
+          return Error("ERR not enough INFIELDS fields");
         }
         opts.infields.emplace_back(ArgView(argv[arg_i]));
         arg_i++;
@@ -824,20 +828,18 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     } else if (MatchArg(kw, "INKEYS")) {
       arg_i++;
       if (arg_i >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR INKEYS requires count");
+        return Error("ERR INKEYS requires count");
       }
-      char* endptr = nullptr;
-      std::string ink_s(ArgView(argv[arg_i]));
-      long ink_count = std::strtol(ink_s.c_str(), &endptr, 10);
+      long long ink_count = 0;
+      bool valid = RedisModule_StringToLongLong(argv[arg_i], &ink_count) == REDISMODULE_OK;
       arg_i++;
-      if (*endptr != '\0' || ink_count < 0) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR INKEYS count must be a non-negative integer");
+      if (!valid || ink_count < 0) {
+        return Error("ERR INKEYS count must be a non-negative integer");
       }
       opts.has_inkeys = true;
       for (long k = 0; k < ink_count; k++) {
         if (arg_i >= argc) {
-          return RedisModule_ReplyWithError(ctx, "ERR not enough INKEYS keys");
+          return Error("ERR not enough INKEYS keys");
         }
         opts.inkeys.emplace_back(ArgView(argv[arg_i]));
         arg_i++;
@@ -845,14 +847,12 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     } else if (MatchArg(kw, "SLOP")) {
       arg_i++;
       if (arg_i >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR SLOP requires value");
+        return Error("ERR SLOP requires value");
       }
-      char* endptr = nullptr;
-      std::string slop_s(ArgView(argv[arg_i]));
-      long slop_val = std::strtol(slop_s.c_str(), &endptr, 10);
-      if (*endptr != '\0' || slop_val < 0) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR SLOP must be a non-negative integer");
+      long long slop_val = 0;
+      if (RedisModule_StringToLongLong(argv[arg_i], &slop_val) != REDISMODULE_OK ||
+          slop_val < 0 || slop_val > 1000000) {
+        return Error("ERR SLOP must be an integer in [0, 1000000]");
       }
       opts.slop = static_cast<int>(slop_val);
       opts.has_slop = true;
@@ -863,7 +863,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     } else if (MatchArg(kw, "LANGUAGE")) {
       arg_i++;
       if (arg_i >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR LANGUAGE requires value");
+        return Error("ERR LANGUAGE requires value");
       }
       opts.language = std::string(ArgView(argv[arg_i]));
       opts.has_language = true;
@@ -871,25 +871,24 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     } else if (MatchArg(kw, "TIMEOUT")) {
       arg_i++;
       if (arg_i >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR TIMEOUT requires value");
+        return Error("ERR TIMEOUT requires value");
       }
-      char* endptr = nullptr;
-      std::string tms_s(ArgView(argv[arg_i]));
-      long long tms = std::strtoll(tms_s.c_str(), &endptr, 10);
-      if (*endptr != '\0' || tms < 0) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR TIMEOUT must be a non-negative integer");
+      long long tms = 0;
+      bool valid = RedisModule_StringToLongLong(argv[arg_i], &tms) == REDISMODULE_OK;
+      if (!valid || tms < 0) {
+        return Error("ERR TIMEOUT must be a non-negative integer");
       }
       opts.timeout_ms = tms;
-      opts.has_timeout = true;
       arg_i++;
     } else if (MatchArg(kw, "DIALECT")) {
       arg_i++;
       if (arg_i >= argc)
-        return RedisModule_ReplyWithError(ctx, "ERR DIALECT requires value");
-      char* ep = nullptr;
-      opts.dialect = static_cast<int>(
-          std::strtol(std::string(ArgView(argv[arg_i])).c_str(), &ep, 10));
+        return Error("ERR DIALECT requires value");
+      long long value = 0;
+      if (RedisModule_StringToLongLong(argv[arg_i], &value) != REDISMODULE_OK || value < 1 || value > 4) {
+        return Error("ERR DIALECT must be an integer in [1, 4]");
+      }
+      opts.dialect = static_cast<int>(value);
       opts.has_dialect = true;
       arg_i++;
     } else if (MatchArg(kw, "HIGHLIGHT")) {
@@ -897,15 +896,14 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       arg_i++;
       if (arg_i < argc && MatchArg(ArgView(argv[arg_i]), "FIELDS")) {
         arg_i++;
-        if (arg_i >= argc) return RedisModule_ReplyWithError(ctx, "ERR HIGHLIGHT FIELDS requires count");
-        char* endptr = nullptr;
-        std::string hf_s(ArgView(argv[arg_i]));
-        long hf_count = std::strtol(hf_s.c_str(), &endptr, 10);
+        if (arg_i >= argc) return Error("ERR HIGHLIGHT FIELDS requires count");
+        long long hf_count = 0;
+        bool valid = RedisModule_StringToLongLong(argv[arg_i], &hf_count) == REDISMODULE_OK;
         arg_i++;
-        if (*endptr != '\0' || hf_count < 0)
-          return RedisModule_ReplyWithError(ctx, "ERR HIGHLIGHT FIELDS count must be non-negative");
+        if (!valid || hf_count < 0)
+          return Error("ERR HIGHLIGHT FIELDS count must be non-negative");
         for (long hf = 0; hf < hf_count; hf++) {
-          if (arg_i >= argc) return RedisModule_ReplyWithError(ctx, "ERR not enough HIGHLIGHT FIELDS");
+          if (arg_i >= argc) return Error("ERR not enough HIGHLIGHT FIELDS");
           opts.highlight_fields.emplace_back(ArgView(argv[arg_i]));
           arg_i++;
         }
@@ -913,7 +911,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       if (arg_i < argc && MatchArg(ArgView(argv[arg_i]), "TAGS")) {
         arg_i++;
         if (arg_i + 1 >= argc)
-          return RedisModule_ReplyWithError(ctx, "ERR HIGHLIGHT TAGS requires open and close tags");
+          return Error("ERR HIGHLIGHT TAGS requires open and close tags");
         opts.highlight_open = std::string(ArgView(argv[arg_i]));
         arg_i++;
         opts.highlight_close = std::string(ArgView(argv[arg_i]));
@@ -924,15 +922,14 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       arg_i++;
       if (arg_i < argc && MatchArg(ArgView(argv[arg_i]), "FIELDS")) {
         arg_i++;
-        if (arg_i >= argc) return RedisModule_ReplyWithError(ctx, "ERR SUMMARIZE FIELDS requires count");
-        char* endptr = nullptr;
-        std::string sf_s(ArgView(argv[arg_i]));
-        long sf_count = std::strtol(sf_s.c_str(), &endptr, 10);
+        if (arg_i >= argc) return Error("ERR SUMMARIZE FIELDS requires count");
+        long long sf_count = 0;
+        bool valid = RedisModule_StringToLongLong(argv[arg_i], &sf_count) == REDISMODULE_OK;
         arg_i++;
-        if (*endptr != '\0' || sf_count < 0)
-          return RedisModule_ReplyWithError(ctx, "ERR SUMMARIZE FIELDS count must be non-negative");
+        if (!valid || sf_count < 0)
+          return Error("ERR SUMMARIZE FIELDS count must be non-negative");
         for (long sf = 0; sf < sf_count; sf++) {
-          if (arg_i >= argc) return RedisModule_ReplyWithError(ctx, "ERR not enough SUMMARIZE FIELDS");
+          if (arg_i >= argc) return Error("ERR not enough SUMMARIZE FIELDS");
           opts.summarize_fields.emplace_back(ArgView(argv[arg_i]));
           arg_i++;
         }
@@ -941,21 +938,25 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         auto sub = ArgView(argv[arg_i]);
         if (MatchArg(sub, "FRAGS")) {
           arg_i++;
-          if (arg_i >= argc) return RedisModule_ReplyWithError(ctx, "ERR SUMMARIZE FRAGS requires value");
-          char* ep = nullptr;
-          opts.summarize_frags = static_cast<int>(
-              std::strtol(std::string(ArgView(argv[arg_i])).c_str(), &ep, 10));
+          if (arg_i >= argc) return Error("ERR SUMMARIZE FRAGS requires value");
+          long long value = 0;
+          if (RedisModule_StringToLongLong(argv[arg_i], &value) != REDISMODULE_OK || value < 1 || value > 1024) {
+            return Error("ERR SUMMARIZE FRAGS must be an integer in [1, 1024]");
+          }
+          opts.summarize_frags = static_cast<int>(value);
           arg_i++;
         } else if (MatchArg(sub, "LEN")) {
           arg_i++;
-          if (arg_i >= argc) return RedisModule_ReplyWithError(ctx, "ERR SUMMARIZE LEN requires value");
-          char* ep = nullptr;
-          opts.summarize_len = static_cast<int>(
-              std::strtol(std::string(ArgView(argv[arg_i])).c_str(), &ep, 10));
+          if (arg_i >= argc) return Error("ERR SUMMARIZE LEN requires value");
+          long long value = 0;
+          if (RedisModule_StringToLongLong(argv[arg_i], &value) != REDISMODULE_OK || value < 1 || value > 1000000) {
+            return Error("ERR SUMMARIZE LEN must be an integer in [1, 1000000]");
+          }
+          opts.summarize_len = static_cast<int>(value);
           arg_i++;
         } else if (MatchArg(sub, "SEPARATOR")) {
           arg_i++;
-          if (arg_i >= argc) return RedisModule_ReplyWithError(ctx, "ERR SUMMARIZE SEPARATOR requires value");
+          if (arg_i >= argc) return Error("ERR SUMMARIZE SEPARATOR requires value");
           opts.summarize_separator = std::string(ArgView(argv[arg_i]));
           arg_i++;
         } else {
@@ -965,8 +966,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     } else if (MatchArg(kw, "GEOFILTER")) {
       arg_i++;
       if (arg_i + 4 >= argc) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR GEOFILTER requires field lon lat radius unit");
+        return Error("ERR GEOFILTER requires field lon lat radius unit");
       }
       opts.geofilter_field = std::string(ArgView(argv[arg_i]));
       arg_i++;
@@ -988,20 +988,18 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
           opts.geofilter_lon < -180.0 || opts.geofilter_lon > 180.0 ||
           opts.geofilter_lat < -90.0 || opts.geofilter_lat > 90.0 ||
           opts.geofilter_radius < 0) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR GEOFILTER invalid numeric values");
+        return Error("ERR GEOFILTER invalid numeric values");
       }
       std::string unit_s(ArgView(argv[arg_i]));
       if (!ParseGeoUnit(unit_s, opts.geofilter_unit)) {
-        return RedisModule_ReplyWithError(
-            ctx, "ERR GEOFILTER unknown unit, expected m|km|mi|ft");
+        return Error("ERR GEOFILTER unknown unit, expected m|km|mi|ft");
       }
       opts.has_geofilter = true;
       arg_i++;
     } else if (MatchArg(kw, "FILTER")) {
       arg_i++;
       if (arg_i + 2 >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR FILTER requires field min max");
+        return Error("ERR FILTER requires field min max");
       }
       SearchOptions::NumericFilterOpt nf;
       nf.field = std::string(ArgView(argv[arg_i++]));
@@ -1019,7 +1017,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       };
       if (!ParseBound(ArgView(argv[arg_i++]), nf.min, nf.min_exclusive) ||
           !ParseBound(ArgView(argv[arg_i++]), nf.max, nf.max_exclusive)) {
-        return RedisModule_ReplyWithError(ctx, "ERR FILTER invalid numeric bounds");
+        return Error("ERR FILTER invalid numeric bounds");
       }
       opts.numeric_filters.push_back(std::move(nf));
     } else if (MatchArg(kw, "WITHSORTKEYS")) {
@@ -1034,7 +1032,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     } else if (MatchArg(kw, "SCORER")) {
       arg_i++;
       if (arg_i >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR SCORER requires a name");
+        return Error("ERR SCORER requires a name");
       }
       auto sname = ArgView(argv[arg_i]);
       if (MatchArg(sname, "BM25") || MatchArg(sname, "BM25STD")) {
@@ -1053,18 +1051,40 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         opts.scorer = ScorerType::kDocScore;
         opts.scorer_name = "DOCSCORE";
       } else {
-        return RedisModule_ReplyWithError(ctx, "ERR unknown SCORER");
+        return Error("ERR unknown SCORER");
       }
       arg_i++;
     } else {
-      return RedisModule_ReplyWithError(ctx,
-                                        "ERR unknown search option");
+      return Error("ERR unknown search option");
     }
   }
+
+  return true;
+}
+
+int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+                           int argc) {
+  if (argc < 3) return RedisModule_WrongArity(ctx);
+  RedisModule_AutoMemory(ctx);
+
+  std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
+  auto entry_ptr = GetIndexEntryShared(idx_str);
+  if (!entry_ptr) {
+    return RedisModule_ReplyWithError(ctx, "ERR index not found");
+  }
+  auto& entry = *entry_ptr;
+
+  std::string query_str(ArgView(argv[2]));
+
+  // Parse optional blocks: PARAMS, RETURN, SORTBY, LIMIT, etc.
+  std::unordered_map<std::string, std::string> params;
+  SearchOptions opts;
+  if (!ParseSearchOptions(ctx, argv, 3, argc, opts, params)) return REDISMODULE_OK;
 
   // Build query options
   TouchIndex(entry);
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   std::unordered_set<std::string> custom_dict_copy;
   bool has_custom_dict = false;
   {
@@ -1093,7 +1113,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       opts.has_highlight = false;
     }
   }
-  if (opts.has_timeout && opts.timeout_ms > 0) {
+  if (opts.timeout_ms > 0) {
     qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(opts.timeout_ms));
   }
   entry.RecordQueryUse(qopts.dialect);
@@ -1107,6 +1127,10 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   qopts.params = nullptr;
 
   // Match RediSearch default pagination: FT.SEARCH defaults to LIMIT 0 10 when omitted
+  if (parsed.has_knn) {
+    std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
+    if (auto* err = AddKnnFilters(parsed, entry.spec, opts)) return RedisModule_ReplyWithError(ctx, err);
+  }
   if (!opts.has_limit && !parsed.has_knn) {
     opts.has_limit = true;
     opts.limit_offset = 0;
@@ -1192,9 +1216,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     plan.phase1_req.params.reserve(params.size());
     for (const auto& [k, v] : params) plan.phase1_req.params.emplace_back(k, v);
 
-    int64_t eff_timeout = (opts.has_timeout && opts.timeout_ms > 0)
-                              ? static_cast<int64_t>(opts.timeout_ms)
-                              : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+    int64_t eff_timeout = static_cast<int64_t>(opts.timeout_ms);
     plan.timeout_ms = eff_timeout;
     plan.phase1_req.remaining_timeout_ms = eff_timeout;
     plan.phase1_req.limit_k = static_cast<uint64_t>(scatter_limit_k);
@@ -1204,6 +1226,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     plan.phase1_req.nostopwords = opts.nostopwords;
     plan.phase1_req.inorder = opts.inorder;
     plan.phase1_req.slop = opts.slop;
+    plan.phase1_req.has_slop = opts.has_slop;
     plan.phase1_req.dialect = qopts.dialect;
     plan.phase1_req.scorer = static_cast<uint8_t>(opts.scorer);
     plan.phase1_req.has_language = opts.has_language;
@@ -1263,12 +1286,6 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     plan.nocontent = opts.nocontent;
 
     return gemini_search::ExecuteClusterSearch(ctx, std::move(plan));
-  }
-
-  // Record start time for TIMEOUT
-  struct timespec start_time;
-  if (opts.has_timeout) {
-    clock_gettime(CLOCK_MONOTONIC, &start_time);
   }
 
   // KNN path
@@ -1486,7 +1503,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                                      parsed.knn_ef_runtime, parsed.knn_oversample);
                   }
                 }
-                if (kctx->error.empty() && qopts.deadline_ms > 0 && NowMs() > qopts.deadline_ms) {
+                if (kctx->error.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
                   kctx->error = "ERR query timeout";
                 }
                 if (kctx->error.empty()) {
@@ -1571,8 +1588,8 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       }
     }
 
-    // TIMEOUT check (covers both explicit TIMEOUT and global FT.CONFIG TIMEOUT)
-    if (qopts.deadline_ms > 0 && NowMs() > qopts.deadline_ms) {
+    // Use the same monotonic deadline as the worker path.
+    if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
       if (IsOnTimeoutReturn()) {
         RedisModule_ReplyWithArray(ctx, 1);
         RedisModule_ReplyWithLongLong(ctx, 0);
@@ -1895,7 +1912,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                         &e.vector_indices, &e.synonyms);
                   }
                 }
-                if (sctx->error.empty() && qopts.deadline_ms > 0 && NowMs() > qopts.deadline_ms) {
+                if (sctx->error.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
                   sctx->error = "ERR query timeout";
                 }
                 if (sctx->error.empty() && opts.has_inkeys) {
@@ -2182,20 +2199,13 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  // TIMEOUT check (coarse, post-evaluation)
-  if (opts.has_timeout) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    long long elapsed_ms = (now.tv_sec - start_time.tv_sec) * 1000LL +
-                           (now.tv_nsec - start_time.tv_nsec) / 1000000LL;
-    if (elapsed_ms > opts.timeout_ms) {
-      if (IsOnTimeoutReturn()) {
-        RedisModule_ReplyWithArray(ctx, 1);
-        RedisModule_ReplyWithLongLong(ctx, 0);
-        return REDISMODULE_OK;
-      }
-      return RedisModule_ReplyWithError(ctx, "ERR query timed out");
+  if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+    if (IsOnTimeoutReturn()) {
+      RedisModule_ReplyWithArray(ctx, 1);
+      RedisModule_ReplyWithLongLong(ctx, 0);
+      return REDISMODULE_OK;
     }
+    return RedisModule_ReplyWithError(ctx, "ERR query timeout");
   }
 
   // INKEYS filter
@@ -2474,7 +2484,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                          (opts.nocontent ? 0 : 1);
         RedisModule_ReplyWithMap(ctx, doc_pairs);
         RedisModule_ReplyWithSimpleString(ctx, "id");
-        RedisModule_ReplyWithCString(ctx, rid.c_str());
+        RedisModule_ReplyWithStringBuffer(ctx, rid.data(), rid.size());
         if (emit_sortkey) {
           RedisModule_ReplyWithSimpleString(ctx, "sortkey");
           std::string sk;
@@ -2510,7 +2520,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     RedisModule_ReplyWithLongLong(ctx, total_hits);
 
     for (auto& rid : result_ids) {
-      RedisModule_ReplyWithCString(ctx, rid.c_str());
+      RedisModule_ReplyWithStringBuffer(ctx, rid.data(), rid.size());
       const auto* doc = entry.doc_store.Get(rid);
       if (emit_sortkey) {
         std::string sk;
@@ -2544,78 +2554,17 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 // Phase 68: Lock-only Shard Search Phase 1 & FetchDocs helpers (zero Redis GIL)
 // ============================================================================
 
-gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
-    const gemini_search::RpcSearchPhase1Request& req) {
+static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
+    const gemini_search::RpcSearchPhase1Request& req, const IndexEntry& entry, QueryOptions& qopts,
+    ParsedQuery& parsed, std::unordered_map<std::string, std::string>& params) {
   gemini_search::RpcSearchPhase1Response resp;
-
-  auto entry_ptr = GetIndexEntryShared(req.index_name);
-  if (!entry_ptr) {
-    resp.ok = false;
-    resp.error_msg = "ERR index not found";
-    return resp;
-  }
-
-  const auto& entry = *entry_ptr;
-  TouchIndex(entry);
-  std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-
-  std::unordered_map<std::string, std::string> params;
-  params.reserve(req.params.size());
-  for (const auto& [k, v] : req.params) params[k] = v;
-
-  QueryOptions qopts;
-  qopts.nostopwords = req.nostopwords || req.verbatim;
-  qopts.infields = req.infields;
-  qopts.slop = req.slop;
-  qopts.inorder = req.inorder;
-  qopts.stem = !req.verbatim;
-  qopts.language = req.has_language ? req.language : entry.spec.language;
-  qopts.dialect = req.dialect;
-  qopts.scorer = static_cast<ScorerType>(req.scorer);
-  qopts.max_expansions = GetMaxExpansions();
-  qopts.min_stem_len = GetMinStemLen();
-
-  std::unordered_set<std::string> custom_dict_copy;
-  if (!entry.spec.custom_dict.empty()) {
-    std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
-    auto dit = GetTermDicts().find(entry.spec.custom_dict);
-    if (dit != GetTermDicts().end()) {
-      custom_dict_copy = dit->second.Terms();
-      qopts.custom_dict = &custom_dict_copy;
-    }
-  }
-  if (req.remaining_timeout_ms > 0) {
-    qopts.deadline_ms = SaturatingAddMs(NowMs(), req.remaining_timeout_ms);
-  }
-
-  std::unordered_map<std::string, GlobalBm25Stats> global_bm25_map;
-  if (!req.global_bm25_stats.empty()) {
-    for (const auto& fs : req.global_bm25_stats) {
-      GlobalBm25Stats g;
-      g.total_docs = fs.live_docs;
-      g.avg_doc_len = (fs.live_docs > 0)
-                          ? (static_cast<double>(fs.total_doc_len) / static_cast<double>(fs.live_docs))
-                          : 0.0;
-      for (const auto& [term, df] : fs.term_df) {
-        g.term_df[term] = df;
-      }
-      global_bm25_map[fs.field_name] = std::move(g);
-    }
-    qopts.global_bm25_stats = &global_bm25_map;
-  }
-
-  qopts.params = &params;
-  ParsedQuery parsed;
-  std::string parse_err;
-  if (!ParseQuery(req.query_str, parsed, parse_err, qopts)) {
-    resp.ok = false;
-    resp.error_msg = std::move(parse_err);
-    return resp;
-  }
-  qopts.params = nullptr;
-
   // ── KNN / Filtered HNSW path ──
   if (parsed.has_knn) {
+    if (auto* err = AddKnnFilters(parsed, entry.spec, req)) {
+      resp.ok = false;
+      resp.error_msg = err;
+      return resp;
+    }
     const auto* fspec = entry.spec.FindField(parsed.knn_field);
     if (!fspec) {
       resp.ok = false;
@@ -2953,6 +2902,81 @@ gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
   return resp;
 }
 
+gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
+    const gemini_search::RpcSearchPhase1Request& req) {
+  gemini_search::RpcSearchPhase1Response resp;
+
+  auto entry_ptr = GetIndexEntryShared(req.index_name);
+  if (!entry_ptr) {
+    resp.ok = false;
+    resp.error_msg = "ERR index not found";
+    return resp;
+  }
+
+  const auto& entry = *entry_ptr;
+  TouchIndex(entry);
+  std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
+
+  std::unordered_map<std::string, std::string> params;
+  params.reserve(req.params.size());
+  for (const auto& [k, v] : req.params) params[k] = v;
+
+  QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
+  qopts.nostopwords = req.nostopwords || req.verbatim;
+  qopts.infields = req.infields;
+  qopts.slop = req.slop;
+  qopts.has_slop = req.has_slop;
+  qopts.inorder = req.inorder;
+  qopts.stem = !req.verbatim;
+  qopts.language = req.has_language ? req.language : entry.spec.language;
+  qopts.dialect = req.dialect;
+  qopts.scorer = static_cast<ScorerType>(req.scorer);
+  qopts.max_expansions = GetMaxExpansions();
+  qopts.min_stem_len = GetMinStemLen();
+
+  std::unordered_set<std::string> custom_dict_copy;
+  if (!entry.spec.custom_dict.empty()) {
+    std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
+    auto dit = GetTermDicts().find(entry.spec.custom_dict);
+    if (dit != GetTermDicts().end()) {
+      custom_dict_copy = dit->second.Terms();
+      qopts.custom_dict = &custom_dict_copy;
+    }
+  }
+  if (req.remaining_timeout_ms > 0) {
+    qopts.deadline_ms = SaturatingAddMs(NowMs(), req.remaining_timeout_ms);
+  }
+
+  std::unordered_map<std::string, GlobalBm25Stats> global_bm25_map;
+  if (!req.global_bm25_stats.empty()) {
+    for (const auto& fs : req.global_bm25_stats) {
+      GlobalBm25Stats g;
+      g.total_docs = fs.live_docs;
+      g.avg_doc_len = (fs.live_docs > 0)
+                          ? (static_cast<double>(fs.total_doc_len) / static_cast<double>(fs.live_docs))
+                          : 0.0;
+      for (const auto& [term, df] : fs.term_df) {
+        g.term_df[term] = df;
+      }
+      global_bm25_map[fs.field_name] = std::move(g);
+    }
+    qopts.global_bm25_stats = &global_bm25_map;
+  }
+
+  qopts.params = &params;
+  ParsedQuery parsed;
+  std::string parse_err;
+  if (!ParseQuery(req.query_str, parsed, parse_err, qopts)) {
+    resp.ok = false;
+    resp.error_msg = std::move(parse_err);
+    return resp;
+  }
+  qopts.params = nullptr;
+
+  return ExecuteParsedSearchPhase1(req, entry, qopts, parsed, params);
+}
+
 gemini_search::RpcFetchDocsResponse ExecuteLocalFetchDocs(
     const gemini_search::RpcFetchDocsRequest& req) {
   gemini_search::RpcFetchDocsResponse resp;
@@ -3043,6 +3067,7 @@ gemini_search::RpcDfsTermStatsResponse ExecuteLocalDfsTermStats(
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   qopts.nostopwords = req.nostopwords || req.verbatim;
   qopts.infields = req.infields;
   qopts.stem = !req.verbatim;
@@ -3109,6 +3134,7 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
   for (const auto& [k, v] : req.params) params[k] = v;
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   qopts.language = entry.spec.language;
   qopts.dialect = req.dialect;
   qopts.scorer = static_cast<ScorerType>(req.scorer);
@@ -3236,16 +3262,15 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
 }
 
 // Query tree serializer for EXPLAIN
-static std::string ExplainNode(const QueryNode& node, int indent) {
+static void ExplainNode(const QueryNode& node, int indent, std::string& result) {
   std::string pad(static_cast<size_t>(indent * 2), ' ');
-  std::string result;
 
   switch (node.type) {
     case QueryNode::Type::kMatchAll:
-      result = pad + "*\n";
+      result += pad + "*\n";
       break;
     case QueryNode::Type::kTagMatch:
-      result = pad + "TAG @" + node.field_name + ":{";
+      result += pad + "TAG @" + node.field_name + ":{";
       for (size_t i = 0; i < node.tag_values.size(); i++) {
         if (i > 0) result += " | ";
         result += node.tag_values[i];
@@ -3253,14 +3278,14 @@ static std::string ExplainNode(const QueryNode& node, int indent) {
       result += "}\n";
       break;
     case QueryNode::Type::kNumericRange:
-      result = pad + "NUMERIC @" + node.field_name + ":[" +
+      result += pad + "NUMERIC @" + node.field_name + ":[" +
                (node.min_exclusive ? "(" : "") + std::to_string(node.range_min) +
                " " +
                (node.max_exclusive ? "(" : "") + std::to_string(node.range_max) +
                "]\n";
       break;
     case QueryNode::Type::kTextMatch:
-      result = pad + "TEXT";
+      result += pad + "TEXT";
       if (!node.field_name.empty()) result += " @" + node.field_name;
       if (node.is_phrase) result += " PHRASE";
       result += ":";
@@ -3270,7 +3295,7 @@ static std::string ExplainNode(const QueryNode& node, int indent) {
       result += "\n";
       break;
     case QueryNode::Type::kGeoFilter:
-      result = pad + "GEO @" + node.field_name + ":[" +
+      result += pad + "GEO @" + node.field_name + ":[" +
                std::to_string(node.geo_lon) + " " +
                std::to_string(node.geo_lat) + " " +
                std::to_string(node.geo_radius) + "]\n";
@@ -3280,38 +3305,69 @@ static std::string ExplainNode(const QueryNode& node, int indent) {
       if (node.geoshape_op == GeoShapeOp::kContains) op_name = "CONTAINS";
       else if (node.geoshape_op == GeoShapeOp::kIntersects) op_name = "INTERSECTS";
       else if (node.geoshape_op == GeoShapeOp::kDisjoint) op_name = "DISJOINT";
-      result = pad + "GEOSHAPE @" + node.field_name + ":[" +
+      result += pad + "GEOSHAPE @" + node.field_name + ":[" +
                op_name + " $" + node.geoshape_param_name + "]\n";
       break;
     }
     case QueryNode::Type::kVectorRange:
-      result = pad + "VECTOR_RANGE @" + node.field_name + ":[" +
+      result += pad + "VECTOR_RANGE @" + node.field_name + ":[" +
                std::to_string(node.vec_radius) + " $" + node.vec_param_name + "]\n";
       break;
     case QueryNode::Type::kIsMissing:
-      result = pad + "ISMISSING @" + node.field_name + "\n";
+      result += pad + "ISMISSING @" + node.field_name + "\n";
       break;
     case QueryNode::Type::kIsEmpty:
-      result = pad + "ISEMPTY @" + node.field_name + "\n";
+      result += pad + "ISEMPTY @" + node.field_name + "\n";
       break;
     case QueryNode::Type::kAnd:
-      result = pad + "AND\n";
-      for (auto& c : node.children) result += ExplainNode(c, indent + 1);
+      result += pad + "AND\n";
+      for (auto& c : node.children) ExplainNode(c, indent + 1, result);
       break;
     case QueryNode::Type::kOr:
-      result = pad + "OR\n";
-      for (auto& c : node.children) result += ExplainNode(c, indent + 1);
+      result += pad + "OR\n";
+      for (auto& c : node.children) ExplainNode(c, indent + 1, result);
       break;
     case QueryNode::Type::kNot:
-      result = pad + "NOT\n";
-      for (auto& c : node.children) result += ExplainNode(c, indent + 1);
+      result += pad + "NOT\n";
+      for (auto& c : node.children) ExplainNode(c, indent + 1, result);
       break;
     case QueryNode::Type::kOptional:
-      result = pad + "OPTIONAL\n";
-      for (auto& c : node.children) result += ExplainNode(c, indent + 1);
+      result += pad + "OPTIONAL\n";
+      for (auto& c : node.children) ExplainNode(c, indent + 1, result);
       break;
   }
-  return result;
+}
+
+static bool ParseExplain(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, ParsedQuery& parsed) {
+  auto entry = GetIndexEntryShared(ResolveAlias(std::string(ArgView(argv[1]))));
+  if (!entry) {
+    RedisModule_ReplyWithError(ctx, "ERR index not found");
+    return false;
+  }
+  SearchOptions opts;
+  std::unordered_map<std::string, std::string> params;
+  if (!ParseSearchOptions(ctx, argv, 3, argc, opts, params, true)) return false;
+  std::shared_lock<std::shared_mutex> lock(entry->Mutex());
+  QueryOptions qopts;
+  qopts.dialect = opts.has_dialect ? opts.dialect : GetDefaultDialect();
+  qopts.language = entry->spec.language;
+  qopts.max_knn_k = GetMaxSearchResults();
+  qopts.max_expansions = GetMaxExpansions();
+  qopts.min_stem_len = GetMinStemLen();
+  qopts.params = &params;
+  std::unordered_set<std::string> dict;
+  if (!entry->spec.custom_dict.empty()) {
+    std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
+    auto it = GetTermDicts().find(entry->spec.custom_dict);
+    if (it != GetTermDicts().end()) {
+      dict = it->second.Terms();
+      qopts.custom_dict = &dict;
+    }
+  }
+  std::string error;
+  if (ParseQuery(std::string(ArgView(argv[2])), parsed, error, qopts)) return true;
+  RedisModule_ReplyWithError(ctx, error.c_str());
+  return false;
 }
 
 // FT.EXPLAIN <index> <query>
@@ -3320,18 +3376,11 @@ int FtExplainCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (argc < 3) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
 
-  std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
-  if (!GetIndexEntryShared(idx_str)) {
-    return RedisModule_ReplyWithError(ctx, "ERR index not found");
-  }
-
   ParsedQuery parsed;
-  std::string parse_error;
-  if (!ParseQuery(std::string(ArgView(argv[2])), parsed, parse_error)) {
-    return RedisModule_ReplyWithError(ctx, parse_error.c_str());
-  }
+  if (!ParseExplain(ctx, argv, argc, parsed)) return REDISMODULE_OK;
 
-  std::string plan = ExplainNode(parsed.root, 0);
+  std::string plan;
+  ExplainNode(parsed.root, 0, plan);
   if (parsed.has_knn) {
     plan += "KNN k=" + std::to_string(parsed.knn_k) +
             " @" + parsed.knn_field +
@@ -3350,18 +3399,11 @@ int FtExplainCliCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (argc < 3) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
 
-  std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
-  if (!GetIndexEntryShared(idx_str)) {
-    return RedisModule_ReplyWithError(ctx, "ERR index not found");
-  }
-
   ParsedQuery parsed;
-  std::string parse_error;
-  if (!ParseQuery(std::string(ArgView(argv[2])), parsed, parse_error)) {
-    return RedisModule_ReplyWithError(ctx, parse_error.c_str());
-  }
+  if (!ParseExplain(ctx, argv, argc, parsed)) return REDISMODULE_OK;
 
-  std::string plan = ExplainNode(parsed.root, 0);
+  std::string plan;
+  ExplainNode(parsed.root, 0, plan);
   if (parsed.has_knn) {
     plan += "KNN k=" + std::to_string(parsed.knn_k) +
             " @" + parsed.knn_field +
@@ -3415,6 +3457,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   int opt_start = qidx + 1;
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   std::unordered_set<std::string> custom_dict_copy;
   {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
@@ -3434,164 +3477,23 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   std::unordered_map<std::string, std::string> params;
   SearchOptions sopts;
+  sopts.timeout_ms = GetQueryTimeoutMs(
+      gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
   std::vector<gemini_search::PipelineStage> agg_stages;
   long long agg_timeout_ms = 0;
 
   if (is_search) {
-    for (int oi = opt_start; oi < argc; ) {
-      auto kw = ArgView(argv[oi]);
-      if (MatchArg(kw, "PARAMS") && oi + 1 < argc) {
-        oi++;
-        char* ep = nullptr;
-        std::string pcnt_s(ArgView(argv[oi++]));
-        long pcnt = std::strtol(pcnt_s.c_str(), &ep, 10);
-        if (*ep != '\0' || pcnt < 0 || pcnt % 2 != 0) {
-          return RedisModule_ReplyWithError(ctx, "ERR PARAMS count must be a non-negative even integer");
-        }
-        for (long p = 0; p < pcnt / 2; p++) {
-          if (oi + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR not enough PARAMS values");
-          std::string pname(ArgView(argv[oi]));
-          std::string pval = ArgStr(argv[oi + 1]);
-          oi += 2;
-          params[std::move(pname)] = std::move(pval);
-        }
-      } else if (MatchArg(kw, "DIALECT") && oi + 1 < argc) {
-        qopts.dialect = static_cast<int>(std::strtol(std::string(ArgView(argv[oi + 1])).c_str(), nullptr, 10));
-        oi += 2;
-      } else if (MatchArg(kw, "VERBATIM")) {
-        sopts.verbatim = true;
-        qopts.stem = false;
-        qopts.nostopwords = true;
-        oi++;
-      } else if (MatchArg(kw, "NOSTOPWORDS")) {
-        sopts.nostopwords = true;
-        qopts.nostopwords = true;
-        oi++;
-      } else if (MatchArg(kw, "WITHSCORES")) {
-        sopts.withscores = true;
-        oi++;
-      } else if (MatchArg(kw, "INORDER")) {
-        sopts.inorder = true;
-        qopts.inorder = true;
-        oi++;
-      } else if (MatchArg(kw, "SLOP") && oi + 1 < argc) {
-        sopts.slop = static_cast<int>(std::strtol(std::string(ArgView(argv[oi + 1])).c_str(), nullptr, 10));
-        sopts.has_slop = true;
-        qopts.slop = sopts.slop;
-        qopts.has_slop = true;
-        oi += 2;
-      } else if (MatchArg(kw, "LANGUAGE") && oi + 1 < argc) {
-        sopts.has_language = true;
-        sopts.language = std::string(ArgView(argv[oi + 1]));
-        qopts.language = sopts.language;
-        oi += 2;
-      } else if (MatchArg(kw, "SCORER") && oi + 1 < argc) {
-        auto sname = ArgView(argv[oi + 1]);
-        if (MatchArg(sname, "BM25") || MatchArg(sname, "BM25STD")) sopts.scorer = ScorerType::kBm25;
-        else if (MatchArg(sname, "TFIDF")) sopts.scorer = ScorerType::kTfIdf;
-        else if (MatchArg(sname, "TFIDF.DOCNORM")) sopts.scorer = ScorerType::kTfIdfDocNorm;
-        else if (MatchArg(sname, "DISMAX")) sopts.scorer = ScorerType::kDismax;
-        else if (MatchArg(sname, "DOCSCORE")) sopts.scorer = ScorerType::kDocScore;
-        else return RedisModule_ReplyWithError(ctx, "ERR unknown SCORER");
-        qopts.scorer = sopts.scorer;
-        oi += 2;
-      } else if (MatchArg(kw, "INFIELDS") && oi + 1 < argc) {
-        oi++;
-        char* ep = nullptr;
-        std::string cnt_s(ArgView(argv[oi++]));
-        long cnt = std::strtol(cnt_s.c_str(), &ep, 10);
-        if (*ep != '\0' || cnt < 0) return RedisModule_ReplyWithError(ctx, "ERR INFIELDS count must be non-negative");
-        sopts.has_infields = true;
-        for (long f = 0; f < cnt; f++) {
-          if (oi >= argc) return RedisModule_ReplyWithError(ctx, "ERR not enough INFIELDS fields");
-          sopts.infields.emplace_back(ArgView(argv[oi++]));
-        }
-        qopts.infields = sopts.infields;
-      } else if (MatchArg(kw, "INKEYS") && oi + 1 < argc) {
-        oi++;
-        char* ep = nullptr;
-        std::string cnt_s(ArgView(argv[oi++]));
-        long cnt = std::strtol(cnt_s.c_str(), &ep, 10);
-        if (*ep != '\0' || cnt < 0) return RedisModule_ReplyWithError(ctx, "ERR INKEYS count must be non-negative");
-        sopts.has_inkeys = true;
-        for (long k = 0; k < cnt; k++) {
-          if (oi >= argc) return RedisModule_ReplyWithError(ctx, "ERR not enough INKEYS keys");
-          sopts.inkeys.emplace_back(ArgView(argv[oi++]));
-        }
-      } else if (MatchArg(kw, "FILTER") && oi + 3 < argc) {
-        SearchOptions::NumericFilterOpt nf;
-        nf.field = std::string(ArgView(argv[oi + 1]));
-        auto ParseBound = [](std::string_view sv, double& val, bool& excl) -> bool {
-          std::string s(sv);
-          if (!s.empty() && s[0] == '(') { excl = true; s = s.substr(1); }
-          if (s == "-inf") { val = -std::numeric_limits<double>::infinity(); return true; }
-          if (s == "+inf" || s == "inf") { val = std::numeric_limits<double>::infinity(); return true; }
-          char* ep = nullptr;
-          val = std::strtod(s.c_str(), &ep);
-          return ep != s.c_str() && *ep == '\0' && !std::isnan(val);
-        };
-        if (!ParseBound(ArgView(argv[oi + 2]), nf.min, nf.min_exclusive) ||
-            !ParseBound(ArgView(argv[oi + 3]), nf.max, nf.max_exclusive)) {
-          return RedisModule_ReplyWithError(ctx, "ERR FILTER invalid numeric bounds");
-        }
-        sopts.numeric_filters.push_back(std::move(nf));
-        oi += 4;
-      } else if (MatchArg(kw, "GEOFILTER") && oi + 5 < argc) {
-        sopts.geofilter_field = std::string(ArgView(argv[oi + 1]));
-        char* ep1 = nullptr;
-        char* ep2 = nullptr;
-        char* ep3 = nullptr;
-        std::string lon_s(ArgView(argv[oi + 2]));
-        std::string lat_s(ArgView(argv[oi + 3]));
-        std::string rad_s(ArgView(argv[oi + 4]));
-        sopts.geofilter_lon = std::strtod(lon_s.c_str(), &ep1);
-        sopts.geofilter_lat = std::strtod(lat_s.c_str(), &ep2);
-        sopts.geofilter_radius = std::strtod(rad_s.c_str(), &ep3);
-        if (*ep1 != '\0' || *ep2 != '\0' || *ep3 != '\0' ||
-            !std::isfinite(sopts.geofilter_lon) || !std::isfinite(sopts.geofilter_lat) ||
-            !std::isfinite(sopts.geofilter_radius) || sopts.geofilter_radius < 0 ||
-            !ParseGeoUnit(std::string(ArgView(argv[oi + 5])), sopts.geofilter_unit)) {
-          return RedisModule_ReplyWithError(ctx, "ERR GEOFILTER invalid arguments");
-        }
-        sopts.has_geofilter = true;
-        oi += 6;
-      } else if (MatchArg(kw, "LIMIT") && oi + 2 < argc) {
-        char* ep1 = nullptr;
-        char* ep2 = nullptr;
-        std::string off_s(ArgView(argv[oi + 1]));
-        std::string cnt_s(ArgView(argv[oi + 2]));
-        long long off = std::strtoll(off_s.c_str(), &ep1, 10);
-        long long cnt = std::strtoll(cnt_s.c_str(), &ep2, 10);
-        if (*ep1 != '\0' || *ep2 != '\0' || off < 0 || cnt < 0) {
-          return RedisModule_ReplyWithError(ctx, "ERR LIMIT offset and count must be non-negative integers");
-        }
-        sopts.limit_offset = off;
-        sopts.limit_count = cnt;
-        sopts.has_limit = true;
-        oi += 3;
-      } else if (MatchArg(kw, "SORTBY") && oi + 1 < argc) {
-        sopts.sortby_field = std::string(ArgView(argv[oi + 1]));
-        sopts.has_sortby = true;
-        oi += 2;
-        if (oi < argc && MatchArg(ArgView(argv[oi]), "DESC")) {
-          sopts.sortby_desc = true;
-          oi++;
-        } else if (oi < argc && MatchArg(ArgView(argv[oi]), "ASC")) {
-          sopts.sortby_desc = false;
-          oi++;
-        }
-      } else if (MatchArg(kw, "TIMEOUT") && oi + 1 < argc) {
-        long long tms = std::strtoll(std::string(ArgView(argv[oi + 1])).c_str(), nullptr, 10);
-        if (tms > 0) {
-          sopts.timeout_ms = tms;
-          sopts.has_timeout = true;
-          qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(tms));
-        }
-        oi += 2;
-      } else {
-        oi++;
-      }
-    }
+    if (!ParseSearchOptions(ctx, argv, opt_start, argc, sopts, params)) return REDISMODULE_OK;
+    qopts.nostopwords = sopts.nostopwords || sopts.verbatim;
+    qopts.infields = sopts.infields;
+    qopts.slop = sopts.slop;
+    qopts.has_slop = sopts.has_slop;
+    qopts.inorder = sopts.inorder;
+    qopts.stem = !sopts.verbatim;
+    if (sopts.has_language) qopts.language = sopts.language;
+    if (sopts.has_dialect) qopts.dialect = sopts.dialect;
+    qopts.scorer = sopts.scorer;
+    if (sopts.timeout_ms > 0) qopts.deadline_ms = SaturatingAddMs(NowMs(), sopts.timeout_ms);
   } else if (is_aggregate) {
     std::string agg_opt_err;
     if (!ParseAggArgsForProfile(argv, opt_start, argc, agg_stages, params,
@@ -3621,8 +3523,14 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   };
 
   // Phase 69: Cluster FT.PROFILE <idx> SEARCH path with Coordinator + per-shard breakdown
-  if (is_search && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
-    size_t max_scatter = GetClusterMaxScatterLimit();
+  std::vector<std::string> result_ids;
+  if (is_search) {
+    bool scatter = gemini_search::ClusterManager::Instance().IsClusterScatterEnabled();
+    size_t max_scatter = scatter ? GetClusterMaxScatterLimit() : SIZE_MAX;
+    if (!sopts.has_limit && !parsed.has_knn) {
+      sopts.has_limit = true;
+      sopts.limit_count = 10;
+    }
     size_t max_sr = GetMaxSearchResults();
     size_t scatter_limit_k = 0;
     bool count_only = (sopts.has_limit && sopts.limit_offset == 0 && sopts.limit_count == 0);
@@ -3647,9 +3555,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
     gemini_search::ClusterProfileSearchPlan pplan;
     pplan.parse_time_us = ElapsedUs(t_start, t_parse);
-    pplan.timeout_ms = (sopts.has_timeout && sopts.timeout_ms > 0)
-                           ? static_cast<int64_t>(sopts.timeout_ms)
-                           : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+    pplan.timeout_ms = static_cast<int64_t>(sopts.timeout_ms);
     pplan.has_limit = sopts.has_limit;
     pplan.limit_offset = sopts.has_limit ? static_cast<size_t>(sopts.limit_offset) : 0;
     pplan.limit_count = (sopts.has_limit && sopts.limit_count >= 0)
@@ -3668,6 +3574,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     p1.nostopwords = sopts.nostopwords;
     p1.inorder = sopts.inorder;
     p1.slop = sopts.slop;
+    p1.has_slop = sopts.has_slop;
     p1.dialect = qopts.dialect;
     p1.scorer = static_cast<uint8_t>(sopts.scorer);
     p1.has_language = sopts.has_language;
@@ -3689,14 +3596,22 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     p1.geofilter_radius = sopts.geofilter_radius;
     p1.geofilter_unit = static_cast<uint8_t>(sopts.geofilter_unit);
     p1.limit_k = static_cast<uint64_t>(scatter_limit_k);
-    return gemini_search::ExecuteClusterProfileSearch(ctx, std::move(pplan));
+    if (scatter) return gemini_search::ExecuteClusterProfileSearch(ctx, std::move(pplan));
+    gemini_search::ScopedQueryDeadline deadline(qopts.deadline_ms);
+    std::shared_lock<std::shared_mutex> lock(entry.Mutex());
+    auto response = ExecuteParsedSearchPhase1(p1, entry, qopts, parsed, params);
+    if (!response.ok) return RedisModule_ReplyWithError(ctx, response.error_msg.c_str());
+    if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+      return RedisModule_ReplyWithError(ctx, "ERR query timeout");
+    }
+    for (auto& hit : response.items) result_ids.push_back(std::move(hit.doc_id));
+    clock_gettime(CLOCK_MONOTONIC, &t_eval);
   }
 
   // Cluster FT.PROFILE <idx> AGGREGATE path with Coordinator + per-shard breakdown
   if (is_aggregate && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     int64_t cluster_timeout_ms =
-        (agg_timeout_ms > 0) ? static_cast<int64_t>(agg_timeout_ms)
-                             : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+        static_cast<int64_t>(agg_timeout_ms);
     auto split = gemini_search::SplitAggPipeline(agg_stages, parsed.has_knn);
 
     gemini_search::ClusterProfileAggPlan pplan;
@@ -3726,18 +3641,20 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-  std::string eval_error;
-  auto result_ids = EvaluateQuery(
-      parsed.root, entry.spec, entry.doc_store,
-      entry.tag_indices, entry.numeric_indices,
-      entry.text_indices, entry.geo_indices, eval_error,
-      qopts, &entry.geoshape_indices, &params, &entry.vector_indices, &entry.synonyms);
-  if (!eval_error.empty()) {
-    return RedisModule_ReplyWithError(ctx, eval_error.c_str());
-  }
-  clock_gettime(CLOCK_MONOTONIC, &t_eval);
-
   if (is_aggregate) {
+    std::string eval_error;
+    result_ids = EvaluateQuery(
+        parsed.root, entry.spec, entry.doc_store,
+        entry.tag_indices, entry.numeric_indices,
+        entry.text_indices, entry.geo_indices, eval_error,
+        qopts, &entry.geoshape_indices, &params, &entry.vector_indices, &entry.synonyms);
+    if (!eval_error.empty()) {
+      return RedisModule_ReplyWithError(ctx, eval_error.c_str());
+    }
+    if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+      return RedisModule_ReplyWithError(ctx, "ERR query timeout");
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t_eval);
     std::vector<std::unordered_map<std::string, std::string>> rows;
     std::string agg_error;
     if (!RunAggregateForProfile(entry, result_ids, argv, opt_start, argc,
@@ -3782,72 +3699,6 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     return REDISMODULE_OK;
   }
 
-  // Optional INKEYS / FILTER / GEOFILTER for SEARCH profile
-  if (sopts.has_inkeys) {
-    std::unordered_set<std::string> allowed(sopts.inkeys.begin(), sopts.inkeys.end());
-    result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
-                                    [&](const std::string& id) {
-                                      return allowed.find(id) == allowed.end();
-                                    }),
-                     result_ids.end());
-  }
-  for (const auto& nf : sopts.numeric_filters) {
-    const auto* nf_spec = entry.spec.FindField(nf.field);
-    if (!nf_spec || nf_spec->type != FieldType::kNumeric) {
-      return RedisModule_ReplyWithError(ctx, "ERR FILTER field is not a NUMERIC field");
-    }
-    const auto* nidx = entry.numeric_indices.Get(nf.field);
-    if (!nidx) {
-      result_ids.clear();
-      break;
-    }
-    auto hits = nidx->RangeQuery(nf.min, nf.min_exclusive, nf.max, nf.max_exclusive);
-    std::unordered_set<std::string> hit_set(hits.begin(), hits.end());
-    result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
-                                    [&](const std::string& id) {
-                                      return hit_set.find(id) == hit_set.end();
-                                    }),
-                     result_ids.end());
-  }
-  if (sopts.has_geofilter) {
-    const auto* gf_fspec = entry.spec.FindField(sopts.geofilter_field);
-    if (!gf_fspec || gf_fspec->type != FieldType::kGeo) {
-      return RedisModule_ReplyWithError(ctx, "ERR GEOFILTER field is not a GEO field");
-    }
-    if (const auto* gidx = entry.geo_indices.Get(sopts.geofilter_field)) {
-      double radius_m = sopts.geofilter_radius * GeoUnitToMeters(sopts.geofilter_unit);
-      auto geo_hits = gidx->RadiusQuery(sopts.geofilter_lon, sopts.geofilter_lat, radius_m);
-      std::unordered_set<std::string> geo_set;
-      for (const auto& gr : geo_hits) geo_set.insert(gr.doc_id);
-      result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
-                                      [&](const std::string& id) {
-                                        return geo_set.find(id) == geo_set.end();
-                                      }),
-                       result_ids.end());
-    } else {
-      result_ids.clear();
-    }
-  }
-
-  // Optional SORTBY / LIMIT for SEARCH profile (strict weak ordering + overflow-safe slice)
-  if (sopts.has_sortby && !sopts.sortby_field.empty()) {
-    std::sort(result_ids.begin(), result_ids.end(),
-              [&](const std::string& a, const std::string& b) {
-                const auto* da = entry.doc_store.Get(a);
-                const auto* db = entry.doc_store.Get(b);
-                auto fa = da ? da->fields.find(sopts.sortby_field) : FlatRmStringMap::const_iterator{};
-                auto fb = db ? db->fields.find(sopts.sortby_field) : FlatRmStringMap::const_iterator{};
-                std::string va = (da && fa != da->fields.end())
-                                     ? gemini_search::ToStdString(fa->second)
-                                     : "";
-                std::string vb = (db && fb != db->fields.end())
-                                     ? gemini_search::ToStdString(fb->second)
-                                     : "";
-                int cmp = CompareSortFieldValues(va, vb);
-                if (cmp != 0) return sopts.sortby_desc ? (cmp > 0) : (cmp < 0);
-                return a < b;
-              });
-  }
   if (sopts.has_limit) {
     SliceByLimit(result_ids, sopts.limit_offset, sopts.limit_count);
   }
@@ -3863,7 +3714,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   // Results
   RedisModule_ReplyWithArray(ctx, static_cast<long>(result_ids.size()));
   for (auto& rid : result_ids) {
-    RedisModule_ReplyWithCString(ctx, rid.c_str());
+    RedisModule_ReplyWithStringBuffer(ctx, rid.data(), rid.size());
   }
 
   // Profile info
@@ -3917,21 +3768,15 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   HybridConfig hcfg;
   SearchOptions opts;
+  opts.timeout_ms = GetQueryTimeoutMs(
+      gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
   std::unordered_map<std::string, std::string> params;
 
   auto ParseLongArg = [](RedisModuleString* arg, long long& out) -> bool {
-    std::string s(ArgView(arg));
-    if (s.empty()) return false;
-    char* ep = nullptr;
-    out = std::strtoll(s.c_str(), &ep, 10);
-    return ep != s.c_str() && *ep == '\0';
+    return RedisModule_StringToLongLong(arg, &out) == REDISMODULE_OK;
   };
   auto ParseDoubleArg = [](RedisModuleString* arg, double& out) -> bool {
-    std::string s(ArgView(arg));
-    if (s.empty()) return false;
-    char* ep = nullptr;
-    out = std::strtod(s.c_str(), &ep);
-    return ep != s.c_str() && *ep == '\0' && std::isfinite(out);
+    return RedisModule_StringToDouble(arg, &out) == REDISMODULE_OK && std::isfinite(out);
   };
 
   int i = 2;
@@ -4166,12 +4011,13 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR TIMEOUT must be a non-negative integer");
       }
       opts.timeout_ms = tms;
-      opts.has_timeout = true;
       i += 2;
     } else if (MatchArg(kw, "DIALECT")) {
       if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR DIALECT requires value");
       long long dia = 2;
-      ParseLongArg(argv[i + 1], dia);
+      if (!ParseLongArg(argv[i + 1], dia) || dia < 1 || dia > 4) {
+        return RedisModule_ReplyWithError(ctx, "ERR DIALECT must be an integer between 1 and 4");
+      }
       opts.dialect = static_cast<int>(dia);
       opts.has_dialect = true;
       i += 2;
@@ -4180,12 +4026,16 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
+  if (knn_k > GetMaxSearchResults()) {
+    return RedisModule_ReplyWithError(ctx, "ERR KNN k exceeds MAXSEARCHRESULTS");
+  }
   if (!has_search || !has_vsim) {
     return RedisModule_ReplyWithError(ctx, "ERR FT.HYBRID requires both SEARCH and VSIM clauses");
   }
 
   TouchIndex(entry);
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   std::unordered_set<std::string> custom_dict_copy;
   bool has_custom_dict = false;
   std::vector<float> qvec;
@@ -4223,7 +4073,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
     doc_count = entry.doc_store.Size();
   }
-  if (opts.has_timeout && opts.timeout_ms > 0) {
+  if (opts.timeout_ms > 0) {
     qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(opts.timeout_ms));
   }
   entry.RecordQueryUse(qopts.dialect);
@@ -4266,9 +4116,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
 
     int64_t cluster_timeout_ms =
-        (opts.has_timeout && opts.timeout_ms > 0)
-            ? static_cast<int64_t>(opts.timeout_ms)
-            : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+        static_cast<int64_t>(opts.timeout_ms);
 
     gemini_search::ClusterHybridPlan hplan;
     hplan.hcfg = hcfg;
@@ -4531,7 +4379,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                     &e.vector_indices, &e.synonyms);
                 if (!err.empty()) hctx->error = err;
               }
-              if (hctx->error.empty() && qopts.deadline_ms > 0 && NowMs() > qopts.deadline_ms) {
+              if (hctx->error.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
                 hctx->error = "ERR query timeout";
               }
               if (hctx->error.empty()) {
@@ -4615,6 +4463,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return REDISMODULE_OK;
   }
 
+  gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
   std::vector<KnnResult> vec_hits;
   if (const auto* vidx = entry.vector_indices.Get(vec_field)) {
@@ -4625,7 +4474,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
           entry.numeric_indices, entry.text_indices, entry.geo_indices,
           ferr, qopts, &entry.geoshape_indices, &params, &entry.vector_indices,
           &entry.synonyms);
-      if (!ferr.empty()) return RedisModule_ReplyWithError(ctx, ferr.c_str());
+      if (!ferr.empty()) return ReplyQueryError(ctx, ferr.c_str());
       vec_hits = vidx->KnnQueryFiltered(qvec.data(), knn_k, candidates,
                                         ef_runtime, oversample);
     } else {
@@ -4640,7 +4489,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       entry.numeric_indices, entry.text_indices, entry.geo_indices,
       terr, qopts, &entry.geoshape_indices, &params, &entry.vector_indices,
       &entry.synonyms);
-  if (!terr.empty()) return RedisModule_ReplyWithError(ctx, terr.c_str());
+  if (!terr.empty()) return ReplyQueryError(ctx, terr.c_str());
 
   if (text_limit > 0 && static_cast<long long>(text_hits.size()) > text_limit) {
     size_t tl = static_cast<size_t>(text_limit);
@@ -4652,6 +4501,10 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                         return a.doc_id < b.doc_id;
                       });
     text_hits.resize(tl);
+  }
+
+  if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+    return ReplyQueryError(ctx, "ERR query timeout");
   }
 
   // 3. Fuse results

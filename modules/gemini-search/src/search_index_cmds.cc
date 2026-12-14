@@ -1,6 +1,7 @@
 #include "cluster_coordinator.h"
 #include "cluster_topology.h"
 #include "search_internal.h"
+#include "module_key_acl.h"
 #include "expr_engine.h"
 #include "search_rdb.h"
 
@@ -483,6 +484,11 @@ bool ApplyLocalCreate(RedisModuleCtx* ctx, const std::vector<std::string>& args,
   std::shared_ptr<IndexEntry> entry_ptr;
   {
     std::unique_lock<std::shared_mutex> lk(GetIndicesMutex());
+    std::shared_lock<std::shared_mutex> alk(GetAliasesMutex());
+    if (GetAliases().count(idx_str)) {
+      err_out = "ERR alias already exists";
+      return false;
+    }
     auto [it, inserted] = GetIndices().try_emplace(idx_str, std::make_shared<IndexEntry>());
     if (!inserted) {
       err_out = "ERR index already exists";
@@ -501,6 +507,20 @@ bool ApplyLocalCreate(RedisModuleCtx* ctx, const std::vector<std::string>& args,
     StartOrRunInitialScan(ctx, *entry_ptr);
   }
   return true;
+}
+
+static bool DeleteDocumentKey(RedisModuleCtx* ctx, RedisModuleString* name) {
+  auto* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, name, REDISMODULE_WRITE));
+  if (!key) return false;
+  bool deleted = RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY &&
+                 RedisModule_DeleteKey(key) == REDISMODULE_OK;
+  RedisModule_CloseKey(key);
+  if (deleted) RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_GENERIC, "del", name);
+  return deleted;
+}
+
+static bool IsReplay(RedisModuleCtx* ctx) {
+  return RedisModule_GetContextFlags(ctx) & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING);
 }
 
 bool ApplyLocalDropIndex(RedisModuleCtx* ctx, const std::vector<std::string>& args,
@@ -529,9 +549,22 @@ bool ApplyLocalDropIndex(RedisModuleCtx* ctx, const std::vector<std::string>& ar
       return false;
     }
     if (delete_docs) {
+      std::shared_lock<std::shared_mutex> idx_lk(it->second->Mutex());
       doc_ids = it->second->doc_store.AllIds();
+      // Check the whole set before touching the index, aliases or any keys.
+      // Cluster requests were authorized by the coordinator before dispatch.
+      if (!is_cluster_mode && !IsReplay(ctx)) {
+        gemini::KeyAcl acl(ctx);
+        for (const auto& id : doc_ids) {
+          if (!acl.Allows(id, REDISMODULE_CMD_KEY_DELETE)) {
+            err_out = "NOPERM insufficient key permissions for FT.DROPINDEX DD";
+            return false;
+          }
+        }
+      }
     }
     StopBackgroundIndexing(ctx, idx_str);
+    RemoveIndexCursors(idx_str);
     GetIndices().erase(it);
     {
       std::unique_lock<std::shared_mutex> alk(GetAliasesMutex());
@@ -542,29 +575,9 @@ bool ApplyLocalDropIndex(RedisModuleCtx* ctx, const std::vector<std::string>& ar
     }
   }
 
-  // Clean up any legacy GmSearch- anchor key loaded from an older RDB without touching user keys.
-  if (SearchModuleType && !is_cluster_mode) {
-    RedisModuleString* key_rms = RedisModule_CreateString(ctx, idx_str.data(), idx_str.size());
-    auto* key = static_cast<RedisModuleKey*>(
-        RedisModule_OpenKey(ctx, key_rms, REDISMODULE_READ | REDISMODULE_WRITE));
-    if (key) {
-      if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_MODULE &&
-          RedisModule_ModuleTypeGetType(key) == SearchModuleType) {
-        RedisModule_DeleteKey(key);
-      }
-      RedisModule_CloseKey(key);
-    }
-    RedisModule_FreeString(ctx, key_rms);
-  }
-
   for (const auto& doc_id : doc_ids) {
     RedisModuleString* dk = RedisModule_CreateString(ctx, doc_id.data(), doc_id.size());
-    auto* dkey = static_cast<RedisModuleKey*>(
-        RedisModule_OpenKey(ctx, dk, REDISMODULE_WRITE));
-    if (dkey) {
-      RedisModule_DeleteKey(dkey);
-      RedisModule_CloseKey(dkey);
-    }
+    DeleteDocumentKey(ctx, dk);
     RedisModule_FreeString(ctx, dk);
   }
   return true;
@@ -588,6 +601,10 @@ int FtCreateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    std::shared_lock<std::shared_mutex> alk(GetAliasesMutex());
+    if (GetAliases().count(spec_check.name)) {
+      return RedisModule_ReplyWithError(ctx, "ERR alias already exists");
+    }
     if (GetIndices().find(spec_check.name) != GetIndices().end()) {
       return RedisModule_ReplyWithError(ctx, "ERR index already exists");
     }
@@ -628,6 +645,18 @@ int FtDropIndexCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     return RedisModule_ReplyWithError(ctx, "ERR unknown option, expected DD");
   }
 
+  if (args.size() == 2) {
+    if (RedisModule_GetSelectedDb(ctx) != 0) {
+      return RedisModule_ReplyWithError(ctx, "ERR FT.DROPINDEX DD requires database 0");
+    }
+    const bool cluster = gemini_search::ClusterManager::Instance().IsClusterMode();
+    if (!IsReplay(ctx) && !gemini::KeyAcl(ctx).AllowsDynamicDelete(cluster)) {
+      return RedisModule_ReplyWithError(ctx, cluster
+          ? "NOPERM cluster FT.DROPINDEX DD requires one selector with write access to all keys"
+          : "NOPERM FT.DROPINDEX DD requires a single ACL selector");
+    }
+  }
+
   std::string idx_str = ResolveAlias(args[0]);
   {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
@@ -663,8 +692,9 @@ void ReplyWithIndexInfo(
     RedisModuleCtx* ctx, const IndexEntry& entry, uint64_t num_docs, uint64_t num_terms,
     uint64_t inverted_bytes, uint64_t vector_bytes, bool bg_indexing, double percent_indexed,
     uint64_t cursor_idle, uint64_t cursor_created, uint64_t cursor_expired,
+    const gemini_search::FieldFailures& failures,
     const std::vector<std::tuple<std::string, uint64_t, bool, double>>* cluster_shards) {
-  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 40 +
+  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 42 +
                   (!entry.spec.custom_dict.empty() ? 2 : 0) +
                   (cluster_shards != nullptr ? 2 : 0);
   ReplyWithMapOrArray(ctx, info_len / 2);
@@ -792,8 +822,17 @@ void ReplyWithIndexInfo(
   RedisModule_ReplyWithSimpleString(ctx, "key_table_size_mb");
   RedisModule_ReplyWithCString(ctx, FormatMb(doc_mem).c_str());
 
+  const auto& [vectors, geo, shapes] = failures;
   RedisModule_ReplyWithSimpleString(ctx, "hash_indexing_failures");
-  RedisModule_ReplyWithLongLong(ctx, 0);
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(vectors + geo + shapes));
+  RedisModule_ReplyWithSimpleString(ctx, "field_indexing_failures");
+  ReplyWithMapOrArray(ctx, 3);
+  RedisModule_ReplyWithSimpleString(ctx, "VECTOR");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(vectors));
+  RedisModule_ReplyWithSimpleString(ctx, "GEO");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(geo));
+  RedisModule_ReplyWithSimpleString(ctx, "GEOSHAPE");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(shapes));
 
   RedisModule_ReplyWithSimpleString(ctx, "cleaning");
   RedisModule_ReplyWithLongLong(ctx, 0);
@@ -971,6 +1010,11 @@ gemini_search::RpcInfoStatsResponse ExecuteLocalInfoStats(
   resp.bg_scanned_keys = static_cast<uint64_t>(entry.bg_scanned_keys);
   resp.bg_total_keys = static_cast<uint64_t>(entry.bg_total_keys);
   resp.percent_indexed = entry.percent_indexed;
+  if (entry.stats) {
+    resp.failures.vector = entry.stats->vector_errors.load(std::memory_order_relaxed);
+    resp.failures.geo = entry.stats->geo_errors.load(std::memory_order_relaxed);
+    resp.failures.shape = entry.stats->shape_errors.load(std::memory_order_relaxed);
+  }
   {
     std::lock_guard<std::mutex> clk(GetCursorsMutex());
     resp.cursor_idle = static_cast<uint64_t>(GetCursors().size());
@@ -1012,7 +1056,8 @@ int FtInfoCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::shared_lock<std::shared_mutex> idx_lk(entry_ptr->Mutex());
   ReplyWithIndexInfo(ctx, *entry_ptr, stats.num_docs, stats.num_terms, stats.inverted_bytes,
                      stats.vector_bytes, stats.bg_indexing, stats.percent_indexed,
-                     stats.cursor_idle, stats.cursor_total_created, stats.cursor_total_expired);
+                     stats.cursor_idle, stats.cursor_total_created, stats.cursor_total_expired,
+                     stats.failures);
   return REDISMODULE_OK;
 }
 
@@ -1167,6 +1212,13 @@ int FtDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         ctx, "ERR FT.ADD/FT.DEL not supported in cluster mode, use HSET/JSON.SET");
   }
 
+  if (RedisModule_GetSelectedDb(ctx) != 0) {
+    return RedisModule_ReplyWithError(ctx, "ERR FT.DEL requires database 0");
+  }
+  if (!is_replay && !gemini::KeyAcl(ctx).Allows(argv[2], REDISMODULE_CMD_KEY_DELETE)) {
+    return RedisModule_ReplyWithError(ctx, "NOPERM insufficient key permissions for FT.DEL");
+  }
+
   std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
   std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
   auto it = GetIndices().find(idx_str);
@@ -1184,16 +1236,9 @@ int FtDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       deleted = true;
     }
   }
-  // Delete underlying Redis key if present (matches RediSearch FT.DEL semantics)
-  RedisModuleKey* key = static_cast<RedisModuleKey*>(
-      RedisModule_OpenKey(ctx, argv[2], REDISMODULE_WRITE));
-  if (key) {
-    if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
-      RedisModule_DeleteKey(key);
-      deleted = true;
-    }
-    RedisModule_CloseKey(key);
-  }
+  // Notification callbacks may re-enter the index table.
+  tbl_lk.unlock();
+  if (DeleteDocumentKey(ctx, argv[2])) deleted = true;
 
   if (deleted) {
     RedisModule_ReplicateVerbatim(ctx);
@@ -1307,6 +1352,10 @@ bool ApplyLocalAliasAdd(const std::vector<std::string>& args, std::string& err_o
   const std::string& alias = args[0];
   const std::string& idx = args[1];
   std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+  if (GetIndices().count(alias)) {
+    err_out = "ERR index already exists";
+    return false;
+  }
   if (GetIndices().find(idx) == GetIndices().end()) {
     err_out = "ERR index not found";
     return false;
@@ -1343,6 +1392,10 @@ bool ApplyLocalAliasUpdate(const std::vector<std::string>& args, std::string& er
   const std::string& alias = args[0];
   const std::string& idx = args[1];
   std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+  if (GetIndices().count(alias)) {
+    err_out = "ERR index already exists";
+    return false;
+  }
   if (GetIndices().find(idx) == GetIndices().end()) {
     err_out = "ERR index not found";
     return false;
@@ -1453,6 +1506,9 @@ int FtAliasAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::vector<std::string> args = {ArgStr(argv[1]), ArgStr(argv[2])};
   {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    if (GetIndices().count(args[0])) {
+      return RedisModule_ReplyWithError(ctx, "ERR index already exists");
+    }
     if (GetIndices().find(args[1]) == GetIndices().end()) {
       return RedisModule_ReplyWithError(ctx, "ERR index not found");
     }
@@ -1531,6 +1587,9 @@ int FtAliasUpdateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::vector<std::string> args = {ArgStr(argv[1]), ArgStr(argv[2])};
   {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    if (GetIndices().count(args[0])) {
+      return RedisModule_ReplyWithError(ctx, "ERR index already exists");
+    }
     if (GetIndices().find(args[1]) == GetIndices().end()) {
       return RedisModule_ReplyWithError(ctx, "ERR index not found");
     }

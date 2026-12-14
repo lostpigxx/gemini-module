@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "rl_engine.h"
 
 using namespace gemini_ratelimit;
@@ -47,6 +49,40 @@ RuleConfig MakeConcurrency(const std::string& name, int64_t limit, int64_t defau
 }
 
 }  // namespace
+
+TEST(RlEngineTest, ExtremePeriodsAndCostsSaturateWithoutWrapping) {
+  QuotaLimiter lim;
+  constexpr int64_t max = std::numeric_limits<int64_t>::max();
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tb", 1, 1, max)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeSlidingWindow("sw", max, max)), RlErr::kOk);
+  AcquireResult result;
+  LimiterLimits limits;
+  ASSERT_EQ(lim.Acquire({{"tb", max}}, "", 0, 0, false, limits, &result), RlErr::kOk);
+  EXPECT_FALSE(result.allowed);
+  EXPECT_EQ(result.retry_after_ms, max);
+  ASSERT_EQ(lim.Acquire({{"sw", max}}, "a", 100, 0, false, limits, &result), RlErr::kOk);
+  EXPECT_TRUE(result.allowed);
+  ASSERT_EQ(lim.Acquire({{"sw", max}}, "", 0, 0, false, limits, &result), RlErr::kOk);
+  EXPECT_FALSE(result.allowed);
+  EXPECT_EQ(result.retry_after_ms, max);
+}
+
+TEST(RlEngineTest, FractionalMicrosecondsPreserveBurstAndRefill) {
+  for (int64_t rate : {600000, 1500000}) {
+    QuotaLimiter lim;
+    RuleEvalResult result;
+    for (int now = 0; now < 4; ++now) {
+      int allowed = 0;
+      for (int i = 0; i < 2 * rate / 1000; ++i) {
+        ASSERT_EQ(lim.Throttle(rate, 1000, rate / 1000, 1, now, &result), RlErr::kOk);
+        allowed += result.allowed;
+      }
+      EXPECT_EQ(allowed, rate / 1000);
+      EXPECT_EQ(result.remaining, 0);
+      EXPECT_EQ(result.retry_after_ms, 1);
+    }
+  }
+}
 
 TEST(RlEngineTest, GcraBurstAndRecovery) {
   QuotaLimiter lim;
@@ -390,6 +426,58 @@ TEST(RlEngineTest, LeaseLimitsDuplicateAndExpiredReuse) {
   EXPECT_EQ(evicted, 1u);
 }
 
+TEST(RlEngineTest, RefundsTrackReservationWindowAndElapsedRecovery) {
+  for (bool release : {false, true}) {
+    QuotaLimiter lim;
+    ASSERT_EQ(lim.SetRule(MakeSlidingWindow("sw", 10, 1000)), RlErr::kOk);
+    ASSERT_EQ(lim.SetRule(MakeTokenBucket("tb", 10, 10, 1000)), RlErr::kOk);
+    ASSERT_EQ(lim.SetRule(MakeGcra("g", 10, 1000, 10)), RlErr::kOk);
+    LimiterLimits limits;
+    AcquireResult acq;
+    SettleResult res;
+    ASSERT_EQ(lim.Acquire({{"sw", 8}, {"tb", 10}, {"g", 10}}, "L", 5000, 0, false, limits, &acq), RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+    ASSERT_EQ(lim.Acquire({{"sw", 6}, {"tb", 10}, {"g", 10}}, "", 0, 1500, false, limits, &acq), RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+    if (release) {
+      ASSERT_EQ(lim.Release("L", true, 1500, &res), RlErr::kOk);
+    } else {
+      ASSERT_EQ(lim.Settle("L", SettleMode::kActual, {{"sw", 0}, {"tb", 0}, {"g", 0}}, 1500, &res), RlErr::kOk);
+    }
+    ASSERT_EQ(res.adjustments.size(), 3u);
+    for (const auto& adj : res.adjustments) {
+      EXPECT_EQ(adj.delta, adj.rule_name == "sw" ? -8 : 0);
+      EXPECT_EQ(adj.remaining, adj.rule_name == "sw" ? 4 : 0);
+    }
+    ASSERT_EQ(lim.Acquire({{"sw", 5}}, "", 0, 1500, false, limits, &acq), RlErr::kOk);
+    EXPECT_FALSE(acq.allowed);
+  }
+}
+
+TEST(RlEngineTest, OldWindowsAreIneligibleAndRecoveryIsPartial) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeSlidingWindow("sw", 10, 1000)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tb", 10, 10, 1000)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeGcra("g", 10, 1000, 10)), RlErr::kOk);
+  LimiterLimits limits;
+  AcquireResult acq;
+  SettleResult res;
+  ASSERT_EQ(lim.Acquire({{"sw", 5}}, "old", 5000, 0, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Acquire({{"sw", 6}}, "", 0, 2000, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Release("old", true, 2000, &res), RlErr::kOk);
+  ASSERT_EQ(res.adjustments.size(), 1u);
+  EXPECT_EQ(res.adjustments[0].delta, 0);
+  EXPECT_EQ(res.adjustments[0].remaining, 4);
+  ASSERT_EQ(lim.Acquire({{"tb", 10}, {"g", 10}}, "half", 5000, 2000, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Acquire({{"tb", 5}, {"g", 5}}, "", 0, 2500, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Release("half", true, 2500, &res), RlErr::kOk);
+  ASSERT_EQ(res.adjustments.size(), 2u);
+  for (const auto& adj : res.adjustments) {
+    EXPECT_EQ(adj.delta, -5);
+    EXPECT_EQ(adj.remaining, 5);
+  }
+}
+
 TEST(RlEngineTest, SettleAndReleaseAllModesAndClamping) {
   QuotaLimiter lim;
   ASSERT_EQ(lim.SetRule(MakeGcra("rpm", 60, 60000, 5)), RlErr::kOk);
@@ -417,6 +505,7 @@ TEST(RlEngineTest, SettleAndReleaseAllModesAndClamping) {
   // Over-debit TB clamped at -max_debt (-300)
   ASSERT_EQ(lim.Acquire({{"tpm", 1000}, {"conc", 1}}, "L2", 5000, 1000, false, limits, &acq), RlErr::kOk);
   ASSERT_EQ(lim.Settle("L2", SettleMode::kAdjust, {{"tpm", 5000}}, 1000, &sres), RlErr::kOk);
+  EXPECT_EQ(sres.adjustments[0].delta, 300);
   EXPECT_EQ(lim.Inspect(1000)[1].debt, 300);
 
   // Release without refund_all frees conc slot but keeps quota consumed
@@ -519,6 +608,32 @@ TEST(RlEngineTest, CompositeBlockingRuleTieBreakDryRunAndConcurrencyEdges) {
   ASSERT_EQ(lim.Acquire({{"conc", 2}}, "", 0, 6500, true, limits, &acq), RlErr::kOk);
   EXPECT_TRUE(acq.allowed);
   EXPECT_EQ(lim.ActiveLeaseCount(), 2u);  // still unmutated
+}
+
+TEST(RlEngineTest, DeadlineIndexesFollowRenewReleaseAndPartialExpiration) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("c", 7, 1000)), RlErr::kOk);
+  LimiterLimits limits;
+  AcquireResult acq;
+  ASSERT_EQ(lim.Acquire({{"c", 2}}, "a", 100, 0, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Acquire({{"c", 3}}, "b", 100, 0, false, limits, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.Acquire({{"c", 2}}, "c", 300, 0, false, limits, &acq), RlErr::kOk);
+  int64_t until;
+  ASSERT_EQ(lim.Renew("a", 200, 0, &until), RlErr::kOk);
+  EXPECT_EQ(lim.ActiveLeaseCountAt(100), 2u);
+  EXPECT_EQ(lim.Inspect(100)[0].active_slots, 4);
+  ASSERT_EQ(lim.Acquire({{"c", 4}}, "", 0, 100, true, limits, &acq), RlErr::kOk);
+  EXPECT_FALSE(acq.allowed);
+  EXPECT_EQ(acq.retry_after_ms, 100);
+  EXPECT_EQ(acq.reset_after_ms, 200);
+  EXPECT_EQ(lim.ActiveLeaseCountAt(0), 3u);
+  SettleResult res;
+  ASSERT_EQ(lim.Release("c", false, 100, &res), RlErr::kOk);
+  EXPECT_EQ(lim.ActiveLeaseCountAt(100), 1u);
+  EXPECT_EQ(lim.Inspect(100)[0].active_slots, 2);
+  EXPECT_EQ(lim.Inspect(200)[0].active_slots, 0);
+  ASSERT_EQ(lim.Reset("c", 100), RlErr::kOk);
+  EXPECT_EQ(lim.Inspect(100)[0].active_slots, 0);
 }
 
 TEST(RlEngineTest, ThrottleOverwriteNonGcraAndExpiryHeapRebuild) {

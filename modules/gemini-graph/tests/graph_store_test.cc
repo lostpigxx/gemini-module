@@ -213,14 +213,18 @@ TEST(GraphStoreTest, EmptyLabelRejectedRepeatedSupersedeAndMinHeapEdgeId) {
   ASSERT_EQ(g.AddEdge("a", "c", "R", eopts, &e1), GraphErr::kOk);
   ASSERT_EQ(g.AddEdge("a", "d", "R", eopts, &e2), GraphErr::kOk);
 
-  // Repeated supersede on e0 must clear stale superseded_from on first replacement.
+  // A rejected supersede must keep the existing links and avoid autocreation.
   EdgeId rep1 = kInvalidEdgeId, rep2 = kInvalidEdgeId;
   ASSERT_EQ(g.SupersedeEdge(e0, "a", "x", "R", 2000, eopts, &rep1), GraphErr::kOk);
   EXPECT_EQ(g.GetEdge(rep1)->superseded_from, e0);
-  ASSERT_EQ(g.SupersedeEdge(e0, "a", "y", "R", 2500, eopts, &rep2), GraphErr::kOk);
-  EXPECT_EQ(g.GetEdge(e0)->superseded_by, rep2);
-  EXPECT_EQ(g.GetEdge(rep2)->superseded_from, e0);
-  EXPECT_EQ(g.GetEdge(rep1)->superseded_from, kInvalidEdgeId);
+  ASSERT_EQ(g.SupersedeEdge(e0, "a", "y", "R", 2500, eopts, &rep2), GraphErr::kEdgeNotCurrent);
+  EXPECT_EQ(g.GetEdge(e0)->superseded_by, rep1);
+  EXPECT_EQ(g.GetEdge(rep1)->superseded_from, e0);
+  EXPECT_EQ(g.GetEdge(e0)->temporal.valid_to_ms, 2000);
+  EXPECT_FALSE(g.NodeExists("y"));
+  ASSERT_EQ(g.ExpireEdge(e2, 1750), GraphErr::kOk);
+  EXPECT_EQ(g.SupersedeEdge(e2, "a", "y", "R", 2500, eopts), GraphErr::kEdgeNotCurrent);
+  EXPECT_EQ(g.GetEdge(e2)->temporal.valid_to_ms, 1750);
 
   // Out-of-order deletions must be reused in deterministic ascending order (min-heap).
   ASSERT_TRUE(g.DelEdge(e2));

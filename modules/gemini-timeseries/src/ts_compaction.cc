@@ -14,7 +14,7 @@ bool CompactionRule::OnSample(int64_t ts, double val, CompactionFlush* out_flush
   }
 
   if (b_start < open_bucket.bucket_start) {
-    // Out-of-order sample older than current open bucket: ignored per RedisTimeSeries compaction spec.
+    // The series refreshes older buckets directly from retained samples.
     return false;
   }
 
@@ -45,7 +45,7 @@ bool CompactionRule::GetLatestSample(Sample* out) const {
   if (!has_open_bucket || open_bucket.count == 0) return false;
   if (out) {
     out->ts = open_bucket.bucket_start;
-    out->val = open_bucket.Finalize(agg_type);
+    out->val = open_bucket.Finalize(agg_type, has_prev_bucket_last ? &prev_bucket_last : nullptr);
   }
   return true;
 }

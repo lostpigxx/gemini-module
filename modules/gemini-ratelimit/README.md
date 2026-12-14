@@ -22,7 +22,15 @@
 - `RL.SETTLE key <lease_id> [NOW <ms>] [ACTUAL <rule1> <n1> ... | ADJUST <rule1> <delta1> ...]`
   - Releases concurrency slots and refunds unused estimated tokens (or debits overage up to `MAX_DEBT`). Idempotent by `lease_id`.
 - `RL.RELEASE key <lease_id> [REFUND_ALL] [NOW <ms>]`
-  - Early lease release (e.g., cancelled upstream request); optional `REFUND_ALL` refunds all pre-reserved quota costs.
+  - Early lease release (e.g., cancelled upstream request); optional `REFUND_ALL` returns eligible reserved quota.
+
+  Both settlement and release report the applied whole-unit change in each
+  adjustment's delta. Negative adjustments are limited to the reservation.
+  Sliding-window refunds apply to the original window while it is current
+  or previous. Older windows receive no refund. GCRA and token buckets deduct
+  elapsed recovery at the current rate, rounding the refundable amount down
+  to whole units. Extra charges apply at settlement time, subject to debt
+  and storage limits.
 - `RL.RENEW key <lease_id> TTL <ms> [NOW <ms>]`
   - Extends an active lease's expiration to `now_ms + ttl_ms`.
 - `RL.THROTTLE key <limit> <period_ms> <burst> [COST <n>] [NOW <ms>]`
@@ -31,7 +39,12 @@
 ### Inspection & Internal
 - `RL.PEEK key [NOW <ms>] [COST <rule1> <n1> ...]` — Read-only dry-run evaluation.
 - `RL.INFO key [NOW <ms>]` — Inspect rule configs, remaining quotas, active slots, debt, and memory usage.
-- `RL.LOADCHUNK key <idx> <total> <data>` — Internal 64 KB chunked AOF rewrite loader.
+- `RL.LOADCHUNK key <idx> <total> <data>` — Administrative command for 64 KiB AOF chunks.
+  Direct imports belong to one client and database. Staging is limited to 16 keys
+  with 64 MiB of combined payload and clears on disconnect. Normal client
+  imports and primary RESTORE operations enforce the configured key limits.
+  Replicas accept restored data under the codec limits to allow replication
+  from a primary with higher settings. This also applies to writable replicas.
 
 ## Example: AI Gateway LLM Request Lifecycle
 
@@ -54,4 +67,11 @@ RL.SETTLE rl:tenant:acme req-42 ACTUAL tpm 1200
 - `CONFIG GET/SET GeminiRateLimit.max-rules-per-key` (default `16`, range `1..256`)
 - `CONFIG GET/SET GeminiRateLimit.max-leases-per-key` (default `4096`, range `1..1000000`)
 - `CONFIG GET/SET GeminiRateLimit.default-lease-ttl-ms` (default `60000`, range `100..86400000`)
-- `INFO GeminiRateLimit` — Exposes `acquires`, `allowed`, `rejected`, `throttles`, `settles`, `releases`, `renews`, `expired_leases`, `rdb_loads`, `rdb_saves`, `aof_rewrites`.
+- `INFO GeminiRateLimit` — Exposes `acquires`, `allowed`, `rejected`, `throttles`, `settles`, `releases`, `renews`, `expired_leases`, `rdb_loads` and `loadchunks_executed`.
+  `rdb_loads` counts successfully decoded limiter values, including RESTORE.
+  `loadchunks_executed` counts accepted chunks, including intermediate chunks
+  and the last chunk of a payload that subsequently fails decoding.
+- Use `INFO persistence` for server-wide save and rewrite status. The module
+  removed `rdb_saves` and `aof_rewrites` because their per-key callbacks
+  run in child processes during background saves and rewrites. Foreground
+  serialization such as `DUMP` could also increment the old save field.

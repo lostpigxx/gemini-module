@@ -977,6 +977,7 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
   if (live_count_ == 0 || entry_point_ == kInvalidNode || k == 0 || candidates.empty()) {
     return {};
   }
+  k = std::min({k, live_count_, candidates.size()});
 
   const bool do_rerank =
       ((quantization_ == VectorQuantization::kBq ||
@@ -1052,7 +1053,7 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
 
     auto& topk = fb.filtered;
     topk.clear();
-    if (topk.capacity() < k) topk.reserve(k);
+    topk.reserve(std::min(k, nids.size()));
 
     const size_t n_nids = nids.size();
     const uint32_t* nid_ptr = nids.data();

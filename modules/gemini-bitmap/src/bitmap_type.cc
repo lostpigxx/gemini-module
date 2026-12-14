@@ -160,7 +160,7 @@ void* DefragAllocCallback(void* ctx, void* ptr) {
 void RdbSaveBitmap(RedisModuleIO* rdb, void* value) {
   GetBitmapMetrics().rdb_saves.fetch_add(1, std::memory_order_relaxed);
   const auto* bm = static_cast<const RoaringBitmap*>(value);
-  uint64_t num_shards = (bm->LowShard().Empty() ? 0 : 1) + bm->HighShardCount();
+  uint64_t num_shards = (bm->LowShard().Empty() ? 0ULL : 1ULL) + bm->HighShardCount();
   RedisModule_SaveUnsigned(rdb, num_shards);
   if (!bm->LowShard().Empty()) {
     SaveShardRdb(rdb, 0, bm->LowShard());
@@ -179,7 +179,7 @@ void* RdbLoadBitmap(RedisModuleIO* rdb, int encver) {
   }
 
   uint64_t num_shards = RedisModule_LoadUnsigned(rdb);
-  if (HasIoError(rdb) || num_shards == 0 || num_shards > 10000000ULL) return nullptr;
+  if (HasIoError(rdb) || num_shards == 0 || num_shards > (1ULL << 32)) return nullptr;
 
   void* mem = RMAlloc(sizeof(RoaringBitmap));
   auto* bm = new (mem) RoaringBitmap();
@@ -236,7 +236,6 @@ void AofRewriteBitmap(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   GetBitmapMetrics().aof_rewrites.fetch_add(1, std::memory_order_relaxed);
   const auto* bm = static_cast<const RoaringBitmap*>(value);
   size_t chunk_bytes = GetBitmapConfig().aof_chunk_bytes.load(std::memory_order_relaxed);
-  if (chunk_bytes < 4096) chunk_bytes = kMaxAofChunkBytes;
   auto chunks = EncodeBitmapChunks(*bm, chunk_bytes);
   for (const auto& chunk : chunks) {
     RedisModule_EmitAOF(aof, "RB.LOADCHUNK", "sb", key, chunk.data(), chunk.size());
@@ -254,7 +253,7 @@ size_t BitmapMemUsage2(RedisModuleKeyOptCtx* /*ctx*/, const void* value, size_t 
 
 void DigestBitmap(RedisModuleDigest* digest, void* value) {
   const auto* bm = static_cast<const RoaringBitmap*>(value);
-  uint64_t num_shards = (bm->LowShard().Empty() ? 0 : 1) + bm->HighShardCount();
+  uint64_t num_shards = (bm->LowShard().Empty() ? 0ULL : 1ULL) + bm->HighShardCount();
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(num_shards));
   if (!bm->LowShard().Empty()) {
     DigestShard(digest, 0, bm->LowShard());

@@ -1,6 +1,6 @@
 # gemini-module
 
-> **Release `v1.5.2`** · Target: **Redis 7** (7.2.11) & **Valkey 9** (9.0.5 / 9.1.1) · C++20 · [Changelog](CHANGELOG.md)
+> **Release `v1.5.2`** (six modules) · **`gemini-ratelimit` is unreleased** · Target: **Redis 7** (7.2.11) & **Valkey 9** (9.0.5 / 9.1.1) · C++20 · [Changelog](CHANGELOG.md)
 
 A collection of seven native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), and an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`). Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
 
@@ -123,7 +123,7 @@ cmake --build build_tsan --parallel
 
 </details>
 
-### Load into Redis 7 or Valkey 9
+### Load a source build into Redis 7 or Valkey 9
 
 ```bash
 # Redis 7 (load gemini_json.so before gemini_search.so when indexing JSON documents)
@@ -133,7 +133,8 @@ redis-server \
   --loadmodule ./build/gemini_search.so \
   --loadmodule ./build/gemini_bitmap.so \
   --loadmodule ./build/gemini_timeseries.so \
-  --loadmodule ./build/gemini_graph.so
+  --loadmodule ./build/gemini_graph.so \
+  --loadmodule ./build/gemini_ratelimit.so
 
 # Valkey 9 (same .so binaries load natively via ValkeyModule_OnLoad)
 valkey-server \
@@ -142,7 +143,8 @@ valkey-server \
   --loadmodule ./build/gemini_search.so \
   --loadmodule ./build/gemini_bitmap.so \
   --loadmodule ./build/gemini_timeseries.so \
-  --loadmodule ./build/gemini_graph.so
+  --loadmodule ./build/gemini_graph.so \
+  --loadmodule ./build/gemini_ratelimit.so
 ```
 
 ### Example
@@ -181,7 +183,9 @@ redis-cli G.NEIGHBORS mem:u1 alice DIR OUT AT 1500
 
 ```bash
 # Unit tests (Google Test; pass -DGTest_DIR=... to cmake if GTest is in a non-standard path)
-cmake --build build --target bloom_test json_test search_test bitmap_test timeseries_test graph_test
+cmake --build build --target gemini_tests --parallel
+(cd build && ctest --output-on-failure)
+# For a single module, use its target, e.g. cmake --build build --target ratelimit_test
 
 # Integration tests (TCL; requires redis-server in $PATH)
 tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
@@ -190,7 +194,11 @@ tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/gemini_search.so
 tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl ./build/gemini_bitmap.so
 tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl ./build/gemini_timeseries.so
 tclsh modules/gemini-graph/tests/tcl/graph_test.tcl ./build/gemini_graph.so
+tclsh modules/gemini-ratelimit/tests/tcl/ratelimit_test.tcl ./build/gemini_ratelimit.so
+tclsh modules/gemini-ratelimit/tests/tcl/ratelimit_repl_test.tcl ./build/gemini_ratelimit.so
 
+# For offline Redis builds, preload the dependency image as described in ci/README.md.
+# The default runner can prepare it online on first use.
 # Full Docker CI (Redis 7.2.11 & Valkey 9.0.5: Normal + ASan + TSan, GTest, TCL, compat, Cluster, chaos, soak)
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 
@@ -211,7 +219,7 @@ For the full CI script inventory, RedisBloom compatibility & migration tests, Cl
 ```text
 gemini-module/
 ├── CMakeLists.txt         # Umbrella CMake build
-├── Dockerfile.redis7      # Offline Redis 7.2.11 CI image
+├── Dockerfile.redis7      # Redis 7.2.11 CI image (offline with preloaded dependencies)
 ├── Dockerfile.valkey9     # Valkey 9 (9.0.5 / 9.1) CI image
 ├── ci/                    # CI runner, compat/Cluster tests, benchmarks & soak frameworks
 ├── deps/                  # Vendored tarballs for offline Docker builds
@@ -222,6 +230,7 @@ gemini-module/
     ├── gemini-bloom/      # Bloom / CF / CMS / Top-K / T-Digest
     ├── gemini-graph/      # Bi-Temporal Property Graph (G.*) for AI Agents & GraphRAG
     ├── gemini-json/       # JSON data type & JSONPath
+    ├── gemini-ratelimit/  # Composite quotas and concurrency leases (RL.*)
     ├── gemini-search/     # Full-text, Vector & Hybrid search
     └── gemini-timeseries/ # Time Series (TS.*) with Gorilla & Compaction Rules
 ```
@@ -231,8 +240,8 @@ gemini-module/
 ## Documentation
 
 - **Documentation Index**: [doc/README.md](doc/README.md) (categorized guide to active design/ops docs vs. historical plans & audits)
-- **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md) · [gemini-bitmap](modules/gemini-bitmap/README.md) · [gemini-timeseries](modules/gemini-timeseries/README.md) · [gemini-graph](modules/gemini-graph/README.md)
-- **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md) · [gemini-bitmap](modules/gemini-bitmap/DESIGN.md) · [gemini-timeseries](modules/gemini-timeseries/DESIGN.md) · [gemini-graph](modules/gemini-graph/DESIGN.md)
+- **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md) · [gemini-bitmap](modules/gemini-bitmap/README.md) · [gemini-timeseries](modules/gemini-timeseries/README.md) · [gemini-graph](modules/gemini-graph/README.md) · [gemini-ratelimit](modules/gemini-ratelimit/README.md)
+- **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md) · [gemini-bitmap](modules/gemini-bitmap/DESIGN.md) · [gemini-timeseries](modules/gemini-timeseries/DESIGN.md) · [gemini-graph](modules/gemini-graph/DESIGN.md) · [gemini-ratelimit](modules/gemini-ratelimit/DESIGN.md)
 - **Testing, Benchmarks & Soak Guide**: [ci/README.md](ci/README.md) · [GitHub Actions CI/CD](doc/github_actions.md) · [Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md) · [Full-Stack Soak Design](doc/soak/full-stack-soak-design.md)
 - **End-to-End Examples**: [Bi-Temporal AI Agent Memory & GraphRAG Demo (`gemini-search` + `gemini-graph`)](examples/agent_graphrag/README.md)
 - **Architecture & Roadmaps**: [Project Roadmap](doc/roadmap.md) · [Cluster Scatter-Gather RFC](doc/gemini-search/cluster-scatter-gather-design.md) · [Production Readiness Audit (Resolved)](doc/PRODUCTION_READINESS_AUDIT.md)

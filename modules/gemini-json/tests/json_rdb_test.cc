@@ -591,6 +591,16 @@ TEST(JsonRdbHardening, ExcessiveDepthRejected) {
   EXPECT_EQ(loaded, nullptr);
 }
 
+TEST(JsonRdbHardening, TruncatedCollectionsFailWithoutReservingAllChildren) {
+  for (uint64_t tag : {6, 7}) {
+    MockRdbStream stream;
+    RedisModule_SaveUnsigned(stream.IO(), tag);
+    RedisModule_SaveUnsigned(stream.IO(), 10000000);
+    stream.Rewind();
+    EXPECT_EQ(RdbLoadJson(stream.IO(), 2), nullptr);
+  }
+}
+
 TEST(JsonRdbHardening, ExcessiveCollectionCountRejected) {
   MockRdbStream stream;
   RedisModule_SaveUnsigned(stream.IO(), 6);  // kTagArray

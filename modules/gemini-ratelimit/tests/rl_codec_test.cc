@@ -7,6 +7,21 @@
 
 using namespace gemini_ratelimit;
 
+TEST(RlCodecTest, GcraFractionSurvivesRoundTrip) {
+  QuotaLimiter original, restored;
+  RuleEvalResult result;
+  ASSERT_EQ(original.Throttle(3, 1, 3, 1, 0, &result), RlErr::kOk);
+  ASSERT_TRUE(result.allowed);
+  std::string encoded;
+  EncodeLimiter(original, &encoded);
+  ASSERT_EQ(DecodeLimiter(encoded, &restored), RlErr::kOk);
+  ASSERT_EQ(restored.Throttle(3, 1, 3, 2, 0, &result), RlErr::kOk);
+  EXPECT_TRUE(result.allowed);
+  EXPECT_EQ(result.remaining, 0);
+  ASSERT_EQ(restored.Throttle(3, 1, 3, 1, 0, &result), RlErr::kOk);
+  EXPECT_FALSE(result.allowed);
+}
+
 TEST(RlCodecTest, RoundTripAndCanonicalDigest) {
   QuotaLimiter lim;
   RuleConfig r1;
@@ -54,6 +69,12 @@ TEST(RlCodecTest, RoundTripAndCanonicalDigest) {
 
   QuotaLimiter decoded;
   ASSERT_EQ(DecodeLimiter(encoded, &decoded), RlErr::kOk);
+  auto restricted = limits;
+  restricted.max_rules = 3;
+  EXPECT_EQ(DecodeLimiter(encoded, &decoded, &restricted), RlErr::kTooManyRules);
+  restricted.max_rules = 4;
+  restricted.max_leases = 0;
+  EXPECT_EQ(DecodeLimiter(encoded, &decoded, &restricted), RlErr::kTooManyLeases);
   EXPECT_EQ(decoded.RuleCount(), 4u);
   EXPECT_EQ(decoded.ActiveLeaseCount(), 1u);
 
@@ -180,7 +201,7 @@ TEST(RlCodecTest, RegressionRestoreStateInvariants) {
   LeaseRecord neg_cost{"bad_cost", 100, 200, 1, {{"rpm", -1, false}}};
   EXPECT_EQ(lim.RestoreState({r}, {neg_cost}, 1), RlErr::kCorruptData);
 
-  LeaseRecord huge_id{std::string(kMaxLeaseIdLen + 1, 'a'), 100, 200, 1, {}};
+  LeaseRecord huge_id{RmString(kMaxLeaseIdLen + 1, 'a'), 100, 200, 1, {}};
   EXPECT_EQ(lim.RestoreState({r}, {huge_id}, 1), RlErr::kCorruptData);
 
   // SplitIntoChunks edge cases

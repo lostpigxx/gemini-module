@@ -158,6 +158,22 @@ proc stop_server {fd} {
 set fd [start_server {}]
 
 # 1. Basic ADD / GET / MGET / EXISTS / REM / SET / FLIP
+foreach shift {16 32} {
+  set offsets {}
+  for {set i 2048} {$i >= 1} {incr i -1} {lappend offsets [expr {$i << $shift}]}
+  assert_eq "descending add $shift" [redis_command $fd RB.ADD bulk {*}$offsets] 2048
+  assert_eq "duplicate flips $shift" [redis_command $fd RB.FLIP bulk 9 7 9 7 9] {1 1 0 0 1}
+  assert_eq "duplicate sets $shift" [redis_command $fd RB.SET bulk 9 0 7 1 9 1 7 0 9 0] 5
+  assert_eq "bulk remove $shift" [redis_command $fd RB.REM bulk {*}$offsets] 2048
+  assert_eq "empty bulk $shift" [redis_command $fd EXISTS bulk] 0
+}
+assert_eq "full shard" [redis_command $fd RB.SETRANGE bulk 0 4294967295] 4294967296
+assert_eq "flip full shard" [redis_command $fd RB.FLIPRANGE bulk 0 4294967295] 0
+redis_command $fd RB.SETRANGE bulk 0 4294967295
+assert_eq "clear interior" [redis_command $fd RB.CLEARRANGE bulk 1 4294967294] 4294967294
+assert_eq "boundary survivors" [redis_command $fd RB.CARD bulk] 2
+redis_command $fd DEL bulk
+
 assert_eq "ADD basic" [redis_command $fd RB.ADD bm1 0 10 42 42 1000000] "4"
 assert_eq "CARD basic" [redis_command $fd RB.CARD bm1] "4"
 assert_eq "GET set" [redis_command $fd RB.GET bm1 42] "1"
@@ -311,6 +327,13 @@ assert_eq "Key deleted after empty IMPORT" [redis_command $fd EXISTS dst_single]
 redis_command $fd RB.SETRANGE bm_lim 0 119999
 set lim_res [redis_command $fd RB.RANGE bm_lim 0 119999]
 assert_eq "RANGE default limit caps at 100000" [llength $lim_res] "100000"
+set scan_limit [redis_command $fd RB.SCAN bm_lim 0 COUNT 100001]
+assert_eq "SCAN clamps count" [llength [lindex $scan_limit 1]] 100000
+assert_eq "SCAN resumes at first omitted value" [lindex $scan_limit 0] 100000
+foreach cmd {CARD RANK SELECT INTERSECTS STAT ADD REM SET FLIP} {
+  set flags [lindex [redis_command $fd COMMAND INFO RB.$cmd] 0 2]
+  assert_eq "$cmd omits fast flag" [expr {"fast" ni $flags && "module" in $flags}] 1
+}
 # UNLINK exercises FreeEffortBitmap2 + RoaringBitmap::FreeEffort()
 assert_eq "UNLINK bitmap key" [redis_command $fd UNLINK bm_lim] "1"
 
@@ -378,7 +401,10 @@ assert_eq "ReplyU64 == UINT64_MAX returns RESP Bulk String ($)" \
 
 # Operator aliases, case-insensitive keywords, and materialized OR/ANDOR/SYMDIFF/NOT defaults
 assert_eq "OPCARD SYMDIFF" [redis_command $fd RB.OPCARD SYMDIFF s1 s2] "99"
-assert_eq "OPCARD DIFF1 alias" [redis_command $fd RB.OPCARD DIFF1 s1 s2] "49"
+assert_err "OPCARD rejects DIFF1" {redis_command $fd RB.OPCARD DIFF1 s1 s2} "*unsupported operation*"
+assert_err "OP rejects DIFF1" {redis_command $fd RB.OP diff1 s1 s1 s2} "*unsupported operation*"
+assert_eq "failed OP preserves destination" [redis_command $fd RB.CARD s1] 100
+assert_eq "OP ANDNOT alias" [redis_command $fd RB.OP ANDNOT dst_andnot s1 s2] 49
 assert_eq "OPCARD ANDNOT alias" [redis_command $fd RB.OPCARD ANDNOT s1 s2] "49"
 assert_eq "OPCARD lowercase and" [redis_command $fd RB.OPCARD and s1 s2 s3] "21"
 assert_eq "OP OR materialized" [redis_command $fd RB.OP or dst_or s1 s2] "150"
@@ -413,6 +439,16 @@ for {set batch 0} {$batch < 5000} {incr batch 1000} {
     lappend add_args $j
   }
   redis_command $fd {*}$add_args
+}
+set many_runs [list RB.ADD bm_many_runs]
+for {set i 0} {$i < 8800} {incr i 4} {
+  lappend many_runs $i [expr {$i+1}] [expr {$i+2}]
+}
+redis_command $fd {*}$many_runs
+for {set pass 0} {$pass < 3} {incr pass} {
+  redis_command $fd RB.OPTIMIZE bm_many_runs
+  assert_eq "2200 runs stay bitset on pass $pass" [dict get [redis_command $fd RB.STAT bm_many_runs] containers_bitset] 1
+  assert_eq "2200 runs retain members" [redis_command $fd RB.CARD bm_many_runs] 6600
 }
 set opt_pair [redis_command $fd RB.OPTIMIZE bm_opt_shrink]
 assert_eq "OPTIMIZE shrinks contiguous Bitset to Run (after < before)" \
@@ -480,6 +516,20 @@ set lua_res [redis_command $fd EVAL {
   return redis.call('RB.OPCARD', 'OR', KEYS[1], KEYS[2])
 } 2 bm_lua_src bm_lua_not]
 assert_eq "Lua EVAL with RB.ADD + RB.OP NOT + RB.OPCARD" $lua_res "6"
+
+redis_command $fd ACL SETUSER rb_reader reset on >readerpass +@all %R~s* %W~dst:*
+set rd [redis_connect 127.0.0.1 $port]
+redis_command $rd AUTH rb_reader readerpass
+assert_eq "read-only source" [redis_command $rd RB.CARD s1] [redis_command $fd RB.CARD s1]
+assert_eq "separate source and destination access" [redis_command $rd RB.OP AND dst:1 s1 s2] 51
+assert_err "cannot modify read-only key" {redis_command $rd RB.ADD s1 1} "*NOPERM*"
+set specs [redis_command $fd COMMAND GETKEYSANDFLAGS RB.OP NOT dst:1 s1 MIN 1 MAX 5]
+assert_eq "NOT only reports two keys" [llength $specs] 2
+assert_eq "NOT destination overwrite" [lindex $specs 0 1 0] OW
+assert_eq "NOT source read" [lindex $specs 1 1 0] RO
+close $rd
+redis_command $fd ACL DELUSER rb_reader
+redis_command $fd DEL dst:1
 
 # ACL enforcement: readonly user & key-restricted user (including RB.OP NOT getkeys-api)
 assert_eq "ACL create ro_user" [redis_command $fd ACL SETUSER ro_user on >ropass +@read -@write ~*] "OK"

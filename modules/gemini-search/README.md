@@ -16,13 +16,34 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
 
 ## Commands
 
+FT.INFO reports skipped VECTOR, GEO and GEOSHAPE field values in
+`hash_indexing_failures` and breaks them down by type in `field_indexing_failures`.
+This includes malformed JSON values, excluding missing paths and nulls. Cluster
+coordinators sum the counters across shards. Use matching module versions on all
+shards to receive the extended statistics.
+Each failed decode during indexing or reindexing counts once. Valid fields
+remain searchable. These are local, in-memory counters for the current index
+instance. Reloads can recount bad values during an index rebuild.
+
+DIALECT accepts integers 1–4. SLOP accepts 0–1,000,000. SUMMARIZE accepts
+1–1,024 fragments and lengths of 1–1,000,000 words. RANDOM_SAMPLE accepts
+1–1,000,000 items and QUANTILE accepts finite percentiles from 0 through 1.
+
 ### Index Management
+
+For `TEMPORARY <seconds>`, the primary checks the idle time once a second.
+Queries on the primary refresh the idle timer. Reads served by replicas do not extend
+the primary's deadline. Expiration propagates `FT.DROPINDEX` without `DD` to replicas
+and AOF, keeping the underlying document keys. In a cluster the lowest-ID slot-owning primary
+decides idle expiry. Expiration pauses during DDL reservations, uncertain slot
+ownership or unhealthy serving shards. Schema sync propagates removals, so
+visibility on peers is eventual. Promotion restarts the idle interval.
 
 | Command | Flags | Description |
 |---|---|---|
 | `FT.CREATE index [ON HASH \| JSON] [PREFIX ...] [FILTER expr] SCHEMA ...` | `write deny-oom` | Create a search index and start initial/background indexing. |
 | `FT.ALTER index SCHEMA ADD field ...` | `write deny-oom` | Add new fields to an existing index schema. |
-| `FT.DROPINDEX index [DD]` | `write` | Drop an index (optionally delete indexed documents with `DD`). |
+| `FT.DROPINDEX index [DD]` | `write` | Drop an index. `DD` requires DB 0 and write access to every indexed key. Use a single ACL selector for `DD`. Cluster-wide `DD` also requires a global write grant because the coordinator cannot check remote keys individually. |
 | `FT.INFO index` | `readonly` | Return index schema, attributes, doc/term counts, memory usage (`inverted_sz_mb`, `vector_index_sz_mb`, `doc_table_size_mb`, `total_index_memory_sz_mb`), live stats (`number_of_uses`, `dialect_stats`, `total_indexing_time`), and indexing progress (`indexing`, `percent_indexed`). |
 | `FT._LIST` | `readonly` | List all active index names. |
 | `FT.ALIASADD alias index` | `write` | Create an alias pointing to an index. |
@@ -38,8 +59,8 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
 | `FT.HYBRID index ...` | `readonly` | Combine full-text BM25 and vector search via `RRF` or `LINEAR` fusion (supports 2-phase DFS in Cluster). |
 | `FT.AGGREGATE index query [LOAD ...] [GROUPBY ... REDUCE ...] [SORTBY ... MAX n] [APPLY expr AS alias] [LIMIT ...] [FILTER expr] [WITHCURSOR ...] [PARAMS ...] [DIALECT n]` | `readonly` | Run multi-stage aggregation pipelines (12 reducers, `APPLY` expressions, KNN, cursors). |
 | `FT.CURSOR READ index cursor [COUNT n]` / `FT.CURSOR DEL index cursor` | `readonly` | Iterate or delete an aggregation cursor (standalone & cross-node Cluster). |
-| `FT.EXPLAIN index query [DIALECT n]` | `readonly` | Return the parsed query execution plan as a string. |
-| `FT.EXPLAINCLI index query [DIALECT n]` | `readonly` | Return the query execution plan as an array of lines. |
+| `FT.EXPLAIN index query [PARAMS nargs name value ...] [DIALECT n]` | `readonly` | Return the parsed query execution plan as a string. |
+| `FT.EXPLAINCLI index query [PARAMS nargs name value ...] [DIALECT n]` | `readonly` | Return the query execution plan as an array of lines. |
 | `FT.PROFILE index SEARCH \| AGGREGATE [LIMITED] QUERY ...` | `readonly` | Profile query execution time and iterator statistics. |
 
 ### Legacy Document Commands
@@ -47,7 +68,7 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
 | Command | Flags | Description |
 |---|---|---|
 | `FT.ADD index doc_id score [PAYLOAD payload] FIELDS field value [...]` | `write deny-oom` | Directly index a document (legacy API). |
-| `FT.DEL index doc_id [DD]` | `write` | Remove a document from an index and delete the underlying Redis key (returns `1` if deleted, `0` otherwise). |
+| `FT.DEL index doc_id [DD]` | `write` | In DB 0, remove a document and delete its key with the caller’s write permission (returns `1` if deleted, `0` otherwise). |
 
 ### Autocomplete, Spellcheck, Dictionaries & Synonyms
 
@@ -61,7 +82,7 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
 | `FT.DICTADD dict term [term ...]` | `write deny-oom` | Add terms to a custom dictionary (also used for CJK FMM segmentation). |
 | `FT.DICTDEL dict term [term ...]` | `write` | Remove terms from a dictionary. |
 | `FT.DICTDUMP dict` | `readonly` | Dump all terms in a dictionary. |
-| `FT.SYNUPDATE index group_id [SKIPINITIALSCAN] term [term ...]` | `write` | Create or update a synonym group. |
+| `FT.SYNUPDATE index group_id [SKIPINITIALSCAN] term [term ...]` | `write` | Create or update a synonym group. SKIPINITIALSCAN is accepted and ignored because expansion happens at query time. |
 | `FT.SYNDUMP index` | `readonly` | Dump all synonym groups for an index. |
 
 ### Configuration & Diagnostics
@@ -79,7 +100,7 @@ All runtime parameters are registered as native Redis 7 / Valkey 9 module config
 |---|---|---|---|
 | `default-dialect` | `DEFAULT_DIALECT` | `2` | Default query dialect (`1..4`) |
 | `default-scorer` | `DEFAULT_SCORER` | `BM25` | Default scorer (`BM25`/`TFIDF`/`TFIDF.DOCNORM`/`DISMAX`/`DOCSCORE`) |
-| `timeout` | `TIMEOUT` | `500` | Default query timeout in ms (`0..3600000`) |
+| `timeout` | `TIMEOUT` | `500` | Local timeout in ms (`0..3600000`). Scatter queries default to `CLUSTER_QUERY_TIMEOUT_MS`. Explicit `TIMEOUT 0` disables evaluation deadlines while peer RPCs retain a transport timeout. |
 | `on-timeout` | `ON_TIMEOUT` | `FAIL` | Behavior on timeout/partial shard failure (`FAIL` / `RETURN`) |
 | `max-expansions` | `MAXEXPANSIONS` | `200` | Max prefix/fuzzy/suffix term expansions (`1..1000000`) |
 | `min-stem-len` | `MINSTEMLEN` | `3` | Minimum token length for stemming (`1..64`) |
@@ -91,6 +112,22 @@ All runtime parameters are registered as native Redis 7 / Valkey 9 module config
 | `cluster-query-timeout-ms` / `cluster-max-scatter-limit` / `cluster-agg-max-groups` | `CLUSTER_*` | `5000` / `10000` / `100000` | Cluster RPC timeout, per-shard scatter limit, and aggregate group quota |
 | `cluster-auth-token` | `CLUSTER_AUTH_TOKEN` | `""` | Sensitive HMAC-SHA256 shared secret for Cluster RPC mutual auth |
 | `cluster-tls-enabled` / `cluster-tls-cert-file` / `cluster-tls-key-file` / `cluster-tls-ca-file` / `cluster-tls-auth-clients` | `CLUSTER_TLS_*` | `no` / `""` / `""` / `""` / `yes` | Immutable OpenSSL TLS 1.2+ / mTLS settings for Cluster RPC |
+
+### Cluster RPC deployment
+
+The RPC port is separate from the Redis client port. Redis `requirepass` and command ACLs do not
+authenticate RPC. Without a shared token or mutual TLS, the listener is restricted to loopback,
+even if `CLUSTER_RPC_BIND` requests a wildcard. Only trusted local processes should share that host.
+
+For a multi-host deployment, configure the same `cluster-auth-token` on every node or enable
+TLS with client authentication and a trusted CA **before starting the nodes**. Changing the token
+does not rebind a running listener. A non-loopback listener requires mutual TLS to clear its token.
+Each TLS server certificate must include the node's advertised IP address as an IP subject
+alternative name. A matching common name alone is insufficient.
+
+The peer list starts empty and denies connections until topology discovery supplies peer IPs.
+If the advertised IP is unavailable locally, set `CLUSTER_RPC_BIND` to a local interface.
+Port fallback keeps the same bind address. The startup log reports the actual listener address.
 
 ## Examples
 

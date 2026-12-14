@@ -51,13 +51,17 @@ proc redis_read_reply_typed {fd} {
   }
 }
 
-proc redis_command {fd args} {
+proc write_command {fd args} {
   set cmd "*[llength $args]\r\n"
   foreach arg $args {
     append cmd "\$[string length $arg]\r\n$arg\r\n"
   }
   puts -nonewline $fd $cmd
   flush $fd
+}
+
+proc redis_command {fd args} {
+  write_command $fd {*}$args
   return [lindex [redis_read_reply_typed $fd] 1]
 }
 
@@ -173,6 +177,22 @@ if {![wait_for_server $port]} {
 set fd [redis_connect 127.0.0.1 $port]
 
 # 1. Node CRUD & Upsert & Label Scan
+redis_command $fd G.NODE.SET exact a PROPS 1 price 1.10 STRING_PROPS 4 zip 007 flag true huge 18446744073709551617 nil null
+set edge [redis_command $fd G.EDGE.ADD exact a b T STRING_PROPS 1 code 1e3 AUTOCREATE]
+redis_command $fd G.EDGE.SET exact $edge STRING_PROPS 1 phone +8613800000000
+set next [redis_command $fd G.EDGE.SUPERSEDE exact $edge a b T STRING_PROPS 1 price 1.10]
+redis_command $fd RESTORE recovered 0 [redis_command $fd DUMP exact]
+set props [kv_get [redis_command $fd G.NODE.GET recovered a] props]
+foreach {k v} {zip 007 flag true huge 18446744073709551617 nil null price 1.1} {
+  assert_eq [kv_get $props $k] $v "preserve node property $k"
+}
+set props [kv_get [redis_command $fd G.EDGE.GET recovered $edge] props]
+assert_eq [kv_get $props code] 1e3 "literal exponent"
+assert_eq [kv_get $props phone] +8613800000000 "phone bytes"
+set props [kv_get [redis_command $fd G.EDGE.GET recovered $next] props]
+assert_eq [kv_get $props price] 1.10 "literal price"
+redis_command $fd DEL exact recovered
+
 assert_eq [redis_command $fd G.NODE.SET g1 alice LABELS 2 Person Engineer PROPS 2 name Alice age 30] 1 "create alice"
 assert_eq [redis_command $fd G.NODE.EXISTS g1 alice] 1 "alice exists"
 assert_eq [redis_command $fd G.NODE.SET g1 alice LABELS 1 Lead PROPS 1 age 31] 0 "upsert alice"
@@ -195,9 +215,30 @@ assert_eq $e0 0 "first edge id 0"
 set e1 [redis_command $fd G.EDGE.SUPERSEDE g1 $e0 alice proj_b WORKS_ON AT 2000 WEIGHT 2.0 PROPS 1 role lead AUTOCREATE]
 assert_eq $e1 1 "superseded edge id 1"
 
+set replacement [redis_command $fd G.EDGE.GET g1 $e1]
+assert_true [expr {[kv_get $replacement created_at] > 2000}] "creation time independent from AT"
+assert_err {redis_command $fd G.EDGE.SUPERSEDE g1 $e0 alice proj_c WORKS_ON AT 3000 AUTOCREATE} "not current" "reject repeated supersede"
 set old_e [redis_command $fd G.EDGE.GET g1 $e0]
 assert_eq [kv_get $old_e valid_to] 2000 "old edge expired at 2000"
 assert_eq [kv_get $old_e superseded_by] $e1 "old edge superseded_by new"
+
+foreach cmd {NODE.GET NODE.SET EDGE.SET EDGE.EXPIRE EDGE.SUPERSEDE NEIGHBORS DEGREE INFO} {
+  set flags [lindex [redis_command $fd COMMAND INFO G.$cmd] 0 2]
+  assert_true [expr {"module" in $flags && "fast" ni $flags}] "G.$cmd omits fast flag"
+}
+set future 4102444800000
+set open_edge [redis_command $fd G.EDGE.ADD windows a b R VALID_FROM $future CREATED_AT * AUTOCREATE]
+redis_command $fd G.EDGE.ADD windows a c R VALID_TO $future AUTOCREATE
+set ending [redis_command $fd G.EDGE.ADD windows a d R AUTOCREATE]
+redis_command $fd G.EDGE.EXPIRE windows $ending AT $future
+assert_eq [kv_get [lindex [redis_command $fd G.NEIGHBORS windows a] 0] node] b "CURRENT includes future starts"
+assert_eq [redis_command $fd G.DEGREE windows a] 1 "CURRENT excludes future ends immediately"
+assert_eq [redis_command $fd G.DEGREE windows a AT [expr {$future - 1}]] 2 "AT before window boundary"
+assert_eq [redis_command $fd G.DEGREE windows a AT $future] 1 "AT uses half-open windows"
+assert_eq [kv_get [redis_command $fd G.INFO windows] expired_edge_count] 2 "INFO counts finite ends"
+redis_command $fd G.EDGE.DEL windows $open_edge
+assert_eq [redis_command $fd G.EDGE.ADD windows a e R AUTOCREATE] $open_edge "deleted edge ID reused"
+redis_command $fd DEL windows
 
 # Current neighbors: only proj_b
 set cur_nbrs [redis_command $fd G.NEIGHBORS g1 alice DIR OUT]
@@ -264,19 +305,38 @@ set fd [redis_connect 127.0.0.1 $port]
 set post_digest [redis_command $fd DEBUG DIGEST-VALUE g1]
 assert_eq $post_digest $pre_digest "digest identical after RDB reload"
 
-# 6. AOF Rewrite (G.LOADCHUNK) + Restart
+# 6. Command-based AOF rewrite and G.LOADCHUNK replay
+source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
+redis_command $fd CONFIG SET aof-use-rdb-preamble no
 assert_eq [redis_command $fd CONFIG SET appendonly yes] "OK" "enable AOF"
 wait_aof_rewrite_done $fd
 assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "BGREWRITEAOF"
 wait_aof_rewrite_done $fd
+assert_aof_chunks $tmpdir G.LOADCHUNK g1 1
 close $fd
 stop_server $pid2
 
+# Replay a pre-upgrade AOF suffix, including a second replacement of the same edge.
+set manifest [open $tmpdir/appendonlydir/appendonly.aof.manifest r]
+set entries [read $manifest]
+close $manifest
+if {![regexp -line {^file ([^ ]+\.incr\.aof) seq [0-9]+ type i} $entries -> incrname]} {
+  error "Missing incremental AOF"
+}
+set legacy [open $tmpdir/appendonlydir/$incrname ab]
+write_command $legacy SELECT 0
+write_command $legacy G.EDGE.ADD old a b R CREATED_AT 10 AUTOCREATE
+write_command $legacy G.EDGE.SUPERSEDE old 0 a c R AT 20 AUTOCREATE
+write_command $legacy G.EDGE.SUPERSEDE old 0 a d R AT 30 AUTOCREATE
+close $legacy
 file delete -force $tmpdir/dump.rdb
-set pid3 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --enable-debug-command local \
+set pid3 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --aof-use-rdb-preamble no --enable-debug-command local \
   --loadmodule $module_path --loglevel warning >& $tmpdir/redis3.log &]
 assert_true [wait_for_server $port] "restart from AOF"
 set fd [redis_connect 127.0.0.1 $port]
+assert_eq [kv_get [redis_command $fd G.EDGE.GET old 2] created_at] 30 "legacy creation time"
+assert_eq [redis_command $fd G.EDGE.ADD old a b R] 3 "legacy repeated replacements preserve IDs"
+assert_err {redis_command $fd G.EDGE.SUPERSEDE old 0 a b R AT 40} "not current" "live replace remains strict"
 set aof_digest [redis_command $fd DEBUG DIGEST-VALUE g1]
 assert_eq $aof_digest $pre_digest "digest identical after AOF reload"
 
@@ -386,13 +446,14 @@ file delete -force $rtmpdir
 wait_aof_rewrite_done $fd
 assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "multi-chunk BGREWRITEAOF"
 wait_aof_rewrite_done $fd
+assert_aof_chunks $tmpdir G.LOADCHUNK big_g 2
 assert_eq [redis_command $fd G.EDGE.SET big_g 598 WEIGHT 7.75] "OK" "post-rewrite G.EDGE.SET on EdgeId 598"
 set big_pre_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]
 close $fd
 stop_server $pid3
 
 file delete -force $tmpdir/dump.rdb
-set pid4 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --enable-debug-command local \
+set pid4 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --aof-use-rdb-preamble no --enable-debug-command local \
   --loadmodule $module_path --loglevel warning >& $tmpdir/redis4.log &]
 assert_true [wait_for_server $port] "restart from multi-chunk AOF"
 set fd [redis_connect 127.0.0.1 $port]

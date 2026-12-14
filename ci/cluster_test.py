@@ -21,6 +21,7 @@ import math
 import os
 import random
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -419,7 +420,7 @@ def test_search_cluster_phase67(
     modules: list[str],
     workdir: str,
 ) -> None:
-    """Verify gemini-search Phase 67: DDL broadcast, rollback, aux_save2 restart recovery, and 4th-node sync."""
+    """Verify gemini-search Phase 67: DDL prepare/commit and abort, aux_save2 restart recovery, and 4th-node sync."""
     # 1. Pre-populate Hash and JSON docs across all 3 shards BEFORE FT.CREATE
     t0, _ = find_tag_in_slot_range(nodes[0], 0, 5460)
     t1, _ = find_tag_in_slot_range(nodes[0], 5461, 10922)
@@ -441,6 +442,26 @@ def test_search_cluster_phase67(
     rc.execute_command("JSON.SET", f"p67j:{{{t0}}}:1", "$", '{"name":"alpha","score":11}')
     rc.execute_command("JSON.SET", f"p67j:{{{t1}}}:2", "$", '{"name":"beta","score":22}')
     rc.execute_command("JSON.SET", f"p67j:{{{t2}}}:3", "$", '{"name":"gamma","score":33}')
+
+    # Malformed fields on remote shards must be visible from every coordinator.
+    assert nodes[0].execute_command(
+        "FT.CREATE", "bad_json", "ON", "JSON", "PREFIX", "1", "badj:",
+        "SCHEMA", "$.name", "AS", "name", "TEXT",
+        "$.v", "AS", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2",
+        "$.g", "AS", "g", "GEO", "$.s", "AS", "s", "GEOSHAPE", "FLAT",
+    ) == "OK"
+    for tag, doc in [(t0, '{"name":"missing","v":null}'),
+                     (t1, '{"name":"short","v":[1,2],"g":{},"s":[]}'),
+                     (t2, '{"name":"invalid","v":["a","b","c","d"],"g":"bad"}')]:
+        rc.execute_command("JSON.SET", f"badj:{{{tag}}}", "$", doc)
+    for node in nodes:
+        info = kv_list_to_dict(node.execute_command("FT.INFO", "bad_json"))
+        counts = kv_list_to_dict(info["field_indexing_failures"])
+        assert counts == {"VECTOR": 2, "GEO": 2, "GEOSHAPE": 1}, counts
+        assert int(info["hash_indexing_failures"]) == 5, info
+    nodes[0].execute_command("FT.DROPINDEX", "bad_json")
+    for tag in [t0, t1, t2]:
+        rc.delete(f"badj:{{{tag}}}")
 
     # 2. FT.CREATE from node0 -> immediately visible & auto-indexed on ALL 3 nodes, NO bare DB key!
     assert nodes[0].execute_command(
@@ -490,7 +511,7 @@ def test_search_cluster_phase67(
     # 4. FT.ADD / FT.DEL rejected in multi-shard cluster mode
     for bad in (
         ("FT.ADD", "p67_hash", "doc:bad", "FIELDS", "title", "x"),
-        ("FT.DEL", "p67_hash", "doc:bad"),
+        ("FT.DEL", "p67_hash", f"doc:{{{t0}}}:bad"),
     ):
         try:
             nodes[0].execute_command(*bad)
@@ -499,7 +520,78 @@ def test_search_cluster_phase67(
             assert "not supported in cluster mode" in str(e), f"Unexpected error: {e}"
     print("  PASS: gemini-search Phase 67 DDL broadcast (CREATE/ALTER/ALIAS/SYN/DICT) & no-bare-key isolation")
 
-    # 5. Simulate partial failure on node2 (pre-existing conflict) -> verify rollback on node0 & node1
+    # A queued prepare that arrives after timeout must never execute a write.
+    def epoch(node):
+        return int(kv_list_to_dict(node.execute_command("FT._DEBUG", "CLUSTER"))["schema_epoch"])
+
+    before = [epoch(n) for n in nodes]
+    nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "100")
+    try:
+        procs[2].send_signal(signal.SIGSTOP)
+        try:
+            nodes[0].execute_command("FT.DICTADD", "p67_dict", "late")
+            raise AssertionError("expected prepare timeout")
+        except ResponseError as e:
+            assert "cluster DDL failed" in str(e), e
+    finally:
+        procs[2].send_signal(signal.SIGCONT)
+        nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "5000")
+    time.sleep(0.25)
+    for n in nodes:
+        assert "late" not in n.execute_command("FT.DICTDUMP", "p67_dict")
+    assert [epoch(n) for n in nodes] == before
+    print("  PASS: late DDL prepare cannot change the schema or advance its epoch")
+
+    # A slow but successful prepare must leave a full RPC budget for commit.
+    nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "1000")
+    import threading
+    resume = threading.Timer(0.75, procs[2].send_signal, args=(signal.SIGCONT,))
+    try:
+        procs[2].send_signal(signal.SIGSTOP)
+        resume.start()
+        assert nodes[0].execute_command("FT.DICTADD", "p67_delayed", "committed") == 1
+    finally:
+        procs[2].send_signal(signal.SIGCONT)
+        resume.join()
+        nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "5000")
+    assert all(n.execute_command("FT.DICTDUMP", "p67_delayed") == ["committed"] for n in nodes)
+    assert len({epoch(n) for n in nodes}) == 1
+
+    # Scatter inherits the cluster timeout even when local TIMEOUT is tiny.
+    nodes[0].execute_command("FT.CONFIG", "SET", "TIMEOUT", "1")
+    try:
+        for options in [(), ("TIMEOUT", "0")]:
+            resume = threading.Timer(0.65, procs[2].send_signal, args=(signal.SIGCONT,))
+            procs[2].send_signal(signal.SIGSTOP)
+            resume.start()
+            try:
+                result = nodes[0].execute_command("FT.SEARCH", "p67_hash", "*", "NOCONTENT", *options)
+                assert result[0] >= 3, result
+            finally:
+                procs[2].send_signal(signal.SIGCONT)
+                resume.join()
+    finally:
+        nodes[0].execute_command("FT.CONFIG", "SET", "TIMEOUT", "500")
+
+    # Equal epochs can hide divergent snapshots. Reconcile from the lowest primary ID.
+    for n in nodes:
+        n.execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "0")
+    names = [n.execute_command("CLUSTER", "MYID") for n in nodes]
+    for n, name in zip(nodes, names):
+        assert n.execute_command("FT.DICTADD", "p67_diverged", name) == 1
+    assert len({epoch(n) for n in nodes}) == 1
+    for n in nodes:
+        n.execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "1")
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if all(n.execute_command("FT.DICTDUMP", "p67_diverged") == [min(names)] for n in nodes):
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("equal-epoch schema digest mismatch was not repaired")
+    print("  PASS: equal-epoch schema sync converged")
+
+    # 5. A pre-existing conflict prevents all DDL mutations in the prepare phase.
     assert nodes[2].execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "0") == "OK"
     assert nodes[2].execute_command(
         "FT.CREATE", "p67_conflict", "ON", "HASH", "PREFIX", "1", "cf:", "SCHEMA", "a", "TEXT"
@@ -514,7 +606,25 @@ def test_search_cluster_phase67(
     except ResponseError as e:
         assert "index already exists" in str(e) or "cluster DDL failed" in str(e)
 
-    # Node0 and Node1 MUST have zero dirty p67_conflict index after automatic rollback
+    for command in (
+        ("FT.ALTER", "p67_hash", "SCHEMA", "ADD", "aborted", "TAG"),
+        ("FT.ALIASDEL", "p67_alias"),
+        ("FT.ALIASUPDATE", "p67_alias", "p67_json"),
+        ("FT.SYNUPDATE", "p67_hash", "rejected", "bad"),
+        ("FT.DICTADD", "p67_dict", "bad"),
+        ("FT.DICTDEL", "p67_dict", "redis"),
+        ("FT.DROPINDEX", "p67_hash"),
+    ):
+        try:
+            nodes[0].execute_command(*command)
+            raise AssertionError(f"unexpected commit: {command}")
+        except ResponseError as e:
+            assert "cluster DDL failed" in str(e), e
+    for n in nodes:
+        assert "p67_hash" in n.execute_command("FT._LIST")
+        assert sorted(n.execute_command("FT.DICTDUMP", "p67_dict")) == ["gemini", "redis"]
+        assert kv_list_to_dict(n.execute_command("FT.SYNDUMP", "p67_alias")).get("fast") == ["g1"]
+    # Node0 and Node1 must not have created p67_conflict.
     assert "p67_conflict" not in nodes[0].execute_command("FT._LIST")
     assert "p67_conflict" not in nodes[1].execute_command("FT._LIST")
 
@@ -522,7 +632,7 @@ def test_search_cluster_phase67(
     assert nodes[2].execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "0") == "OK"
     assert nodes[2].execute_command("FT.DROPINDEX", "p67_conflict") == "OK"
     assert nodes[2].execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "1") == "OK"
-    print("  PASS: gemini-search Phase 67 two-step DDL compensation rollback on shard conflict")
+    print("  PASS: gemini-search Phase 67 two-phase DDL abort on shard conflict")
 
     # 6. Node1 SAVE + restart -> verify aux_save2 (encver 2) restores Schema, HNSW & local docs
     assert nodes[1].save() is True
@@ -596,6 +706,36 @@ def test_search_cluster_phase67(
             time.sleep(0.1)
         assert synced, f"4th node failed to auto-sync schema; FT._LIST={node4.execute_command('FT._LIST')}"
         print("  PASS: gemini-search Phase 67 dynamic 4th-node join automatic SchemaSync self-healing")
+
+        # A restricted coordinator user cannot authorize deletes on remote shards.
+        nodes[0].execute_command("ACL", "SETUSER", "localdrop", "reset", "on", "nopass",
+                                 "+ft.dropindex", f"~p67h:{{{t0}}}:*")
+        try:
+            with redis.Redis(protocol=2, host="127.0.0.1", port=ports[0],
+                             username="localdrop", password="unused") as restricted:
+                try:
+                    restricted.execute_command("FT.DROPINDEX", "p67_hash", "DD")
+                    raise AssertionError("Restricted cluster DD was accepted")
+                except redis.exceptions.NoPermissionError as err:
+                    assert "write access to all keys" in str(err), str(err)
+            for n in nodes + [node4]:
+                assert "p67_hash" in n.execute_command("FT._LIST")
+        finally:
+            nodes[0].execute_command("ACL", "DELUSER", "localdrop")
+
+        # The fourth primary owns no slots and receives no scatter traffic.
+        for index in ("tmp_live", "tmp_idle"):
+            nodes[0].execute_command("FT.CREATE", index, "ON", "HASH", "PREFIX", "1", "tmp:",
+                                     "TEMPORARY", "2", "SCHEMA", "title", "TEXT")
+        participants = nodes + [node4]
+        until = time.monotonic() + 6
+        while time.monotonic() < until:
+            nodes[1].execute_command("FT.SEARCH", "tmp_live", "*", "NOCONTENT")
+            time.sleep(0.25)
+        for n in participants:
+            names = n.execute_command("FT._LIST")
+            assert "tmp_live" in names and "tmp_idle" not in names, names
+        nodes[0].execute_command("FT.DROPINDEX", "tmp_live")
 
         # 8. Broadcast FT.DROPINDEX DD across all masters (including 4th node)
         assert nodes[0].execute_command("FT.DROPINDEX", "p67_hash", "DD") == "OK"
@@ -825,6 +965,12 @@ def test_search_cluster_phase68_golden_parity(
         assert_exact_parity("text_summarize_hl", ["FT.SEARCH", "p68_hash", "distributed cluster", "SORTBY", "sku", "ASC", "RETURN", "1", "body", "SUMMARIZE", "FIELDS", "1", "body", "FRAGS", "1", "LEN", "6", "SEPARATOR", "...", "HIGHLIGHT", "FIELDS", "1", "body", "LIMIT", "0", "8"], 0)
         assert_exact_parity("phrase_search", ["FT.SEARCH", "p68_hash", '"low latency indexing"', "SORTBY", "sku", "ASC", "NOCONTENT", "LIMIT", "0", "20"], 1)
         assert_exact_parity("bool_and_not", ["FT.SEARCH", "p68_hash", "@cat:{electronics} -@title:compact @price:[50 400]", "SORTBY", "price", "ASC", "RETURN", "2", "title", "price", "LIMIT", "0", "15"], 2)
+        # All bodies contain "distributed redis search". Omitted SLOP and
+        # SLOP 1 accept that gap, whereas SLOP 0 must reject it on every shard.
+        for i, options in enumerate([[], ["SLOP", "0"], ["SLOP", "1"]]):
+            args = ["FT.SEARCH", "p68_hash", "distributed search", *options, "LIMIT", "0", "0"]
+            assert sa_raw.execute_command(*args)[0] == (0 if i == 1 else 2000)
+            assert_exact_parity(f"slop_{i}", args, i)
         assert_exact_parity("infields_title", ["FT.SEARCH", "p68_hash", "smart", "INFIELDS", "1", "title", "SORTBY", "sku", "ASC", "NOCONTENT", "LIMIT", "0", "15"], 0)
         assert_exact_parity("inkeys_subset", ["FT.SEARCH", "p68_hash", "*", "INKEYS", "5", "p68h:0001", "p68h:0500", "p68h:1000", "p68h:1500", "p68h:1999", "SORTBY", "sku", "ASC", "RETURN", "1", "title"], 1)
         assert_exact_parity("docscore_withscores_explain", ["FT.SEARCH", "p68_hash", "fast engine", "WITHSCORES", "EXPLAINSCORE", "SCORER", "DOCSCORE", "RETURN", "1", "title", "LIMIT", "0", "10"], 2)
@@ -843,6 +989,14 @@ def test_search_cluster_phase68_golden_parity(
         qv777 = saved_v128[777]
         qv768 = saved_v768[17]
 
+        for label, options in [
+            ("numeric", ["FILTER", "price", "(100", "500"]),
+            ("geo", ["GEOFILTER", "loc", "-122.4", "37.6", "15", "km"]),
+        ]:
+            assert_exact_parity("knn_option_" + label, [
+                "FT.SEARCH", "p68_hash", "*=>[KNN 10 @v_flat $qv]", "PARAMS", "2", "qv", qv42,
+                *options, "NOCONTENT", "DIALECT", "2",
+            ], 0)
         assert_exact_parity("knn_flat_128d", ["FT.SEARCH", "p68_hash", "*=>[KNN 10 @v_flat $qv AS dist]", "PARAMS", "2", "qv", qv42, "RETURN", "2", "title", "price", "DIALECT", "2"], 0)
         assert_exact_parity("knn_flat_limit_slice", ["FT.SEARCH", "p68_hash", "*=>[KNN 15 @v_flat $qv]", "PARAMS", "2", "qv", qv777, "NOCONTENT", "LIMIT", "3", "7", "DIALECT", "2"], 1)
         assert_exact_parity("knn_flat_limit_0_0", ["FT.SEARCH", "p68_hash", "*=>[KNN 12 @v_flat $qv]", "PARAMS", "2", "qv", qv42, "LIMIT", "0", "0", "DIALECT", "2"], 2)

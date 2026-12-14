@@ -208,6 +208,19 @@ int GetClusterRpcPortOffset() {
   return 20000;
 }
 
+long long GetQueryTimeoutMs(bool scatter) {
+  if (scatter) {
+    return static_cast<long long>(GetClusterQueryTimeoutMs());
+  }
+  std::string val;
+  if (ReadConfigValue("TIMEOUT", val)) {
+    char* end = nullptr;
+    long long ms = std::strtoll(val.c_str(), &end, 10);
+    if (end != val.c_str() && *end == '\0' && ms >= 0) return ms;
+  }
+  return 500;
+}
+
 uint64_t GetClusterQueryTimeoutMs() {
   std::string val;
   if (ReadConfigValue("CLUSTER_QUERY_TIMEOUT_MS", val)) {
@@ -254,6 +267,19 @@ bool IsOnTimeoutReturn() {
     return MatchArg(val, "RETURN");
   }
   return false;
+}
+
+int ReplyQueryError(RedisModuleCtx* ctx, const char* error) {
+  if (std::strcmp(error, "ERR query timeout") == 0 && IsOnTimeoutReturn()) {
+    RedisModule_ReplyWithArray(ctx, 1);
+    return RedisModule_ReplyWithLongLong(ctx, 0);
+  }
+  return RedisModule_ReplyWithError(ctx, error);
+}
+
+void RemoveIndexCursors(const std::string& name) {
+  std::lock_guard<std::mutex> lk(g_cursors_mutex);
+  std::erase_if(g_cursors, [&](const auto& item) { return item.second.index_name == name; });
 }
 
 void PurgeExpiredCursorsLocked(int64_t now_ms) {
@@ -513,11 +539,7 @@ bool CreateIndexFromRdb(
     entry.doc_store.Add(doc_id, fields);
     AddDocToIndicesInternal(entry, doc_id, fields, skip_ptr);
   }
-  {
-    std::unique_lock<std::shared_mutex> lk(g_indices_mutex);
-    g_indices[name] = std::make_shared<IndexEntry>(std::move(entry));
-  }
-  return true;
+  return CreateIndexEntry(name, std::move(entry));
 }
 
 bool TryParseDouble(const std::string& s, double& out) {
@@ -640,6 +662,8 @@ void AddDocToIndicesInternal(
                            fspec->vector_params.data_type, vec)) {
         auto& vidx = entry.vector_indices.GetOrCreate(fname, fspec->vector_params);
         vidx.Add(doc_id, vec.data());
+      } else if (entry.stats) {
+        entry.stats->vector_errors.fetch_add(1, std::memory_order_relaxed);
       }
     } else if (fspec->type == FieldType::kText) {
       std::string doc_lang = entry.spec.language;
@@ -666,11 +690,15 @@ void AddDocToIndicesInternal(
       GeoCoord coord;
       if (ParseGeoCoord(fval, coord)) {
         entry.geo_indices.GetOrCreate(fname).Add(doc_id, coord.lon, coord.lat);
+      } else if (entry.stats) {
+        entry.stats->geo_errors.fetch_add(1, std::memory_order_relaxed);
       }
     } else if (fspec->type == FieldType::kGeoShape) {
       GeoShape shape;
       if (ParseWkt(fval, shape)) {
         entry.geoshape_indices.GetOrCreate(fname).Add(doc_id, shape);
+      } else if (entry.stats) {
+        entry.stats->shape_errors.fetch_add(1, std::memory_order_relaxed);
       }
     }
   }

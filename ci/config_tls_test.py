@@ -193,6 +193,28 @@ def test_native_config_rewrite(
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def test_cluster_rpc_loopback(search_so: str) -> None:
+    # Use the address read back from the listener. A wildcard request must
+    # still be confined to loopback without a token or mutual TLS.
+    port = find_cluster_ports(1)[0]
+    with tempfile.TemporaryDirectory(prefix="gemini_rpc_bind_") as workdir:
+        logfile = os.path.join(workdir, "server.log")
+        proc = subprocess.Popen([
+            server_bin(), "--bind", "127.0.0.1", "--port", str(port),
+            "--dir", workdir, "--save", "", "--cluster-enabled", "yes",
+            "--logfile", logfile, "--loglevel", "notice",
+            "--loadmodule", os.path.abspath(search_so), "CLUSTER_RPC_BIND", "0.0.0.0",
+        ])
+        try:
+            with wait_ping(port) as client:
+                assert client.info("server")["process_id"] == proc.pid
+            with open(logfile, encoding="utf-8") as log:
+                assert "RPC server listening on 127.0.0.1:" in log.read()
+        finally:
+            stop_proc(proc)
+    print("  PASS: Cluster RPC without authentication stays on loopback")
+
+
 def test_cluster_rpc_mtls(search_so: str) -> None:
     print("=== [2/2] 3-Node Cluster RPC mTLS (GeminiSearch.cluster-tls-*) ===")
     if not shutil.which("openssl"):
@@ -208,6 +230,9 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
         node_key = os.path.join(workdir, "node.key")
         node_csr = os.path.join(workdir, "node.csr")
         node_crt = os.path.join(workdir, "node.crt")
+        extensions = os.path.join(workdir, "node.ext")
+        with open(extensions, "w") as out:
+            out.write("subjectAltName=IP:127.0.0.1\n")
         subprocess.check_call(
             ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
              "-keyout", ca_key, "-out", ca_crt, "-days", "1", "-subj", "/CN=GeminiTestCA"],
@@ -220,7 +245,7 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
         )
         subprocess.check_call(
             ["openssl", "x509", "-req", "-in", node_csr, "-CA", ca_crt, "-CAkey", ca_key,
-             "-CAcreateserial", "-out", node_crt, "-days", "1"],
+             "-CAcreateserial", "-extfile", extensions, "-out", node_crt, "-days", "1"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
 
@@ -331,6 +356,7 @@ def main() -> int:
             return 1
 
     test_native_config_rewrite(bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so)
+    test_cluster_rpc_loopback(search_so)
     test_cluster_rpc_mtls(search_so)
     print("\nAll native CONFIG & Cluster RPC mTLS tests PASSED!")
     return 0

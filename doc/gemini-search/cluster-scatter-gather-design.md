@@ -78,10 +78,10 @@
 
 #### 障碍 1：`GmSearch-` 持久化锚点 Key 的 Slot 归属冲突（高危）
 
-当前单机模式下，`FT.CREATE idx ...` 会在 Redis DB 中创建一个名为 `idx`、类型为 `GmSearch-` 的 key 作为 RDB 持久化锚点（`search_index_cmds.cc`）。在 Redis Cluster 下：
+历史单机快照使用 `GmSearch-` 键保存索引。若在集群中沿用这一设计，会出现以下问题。
 - `CRC16("idx") % 16384` 只属于**某一个** Master 分片。
 - 其余 $M - 1$ 个 Master 节点若用相同 key 名写入本地 DB，会产生**不属于本节点槽位的孤儿 key**，触发 `CLUSTER` 一致性异常、无法被 `DUMP`/`SCAN` 正常治理，甚至在 `MIGRATE` 该槽位时意外把整张索引元数据迁走或删除！
-- **解法**（详见 §4.3）：Cluster 模式下，各分片的索引元数据与 Phase 62/63 HNSW 图持久化**不再依赖裸 `idx` key**，改为由 `aux_save2` / `aux_load`（或本节点槽位绑定内部 key）管理，彻底解耦索引名与 Hash Slot。
+- **当前实现** 单机和集群均通过 `aux_save2` 与 `aux_load` 持久化索引，索引名无需绑定 Hash Slot。
 
 #### 障碍 2：Cluster Bus 与大数据量传输的耦合风险
 
@@ -260,8 +260,8 @@ OpCode 枚举：
 
 | 模式 | 元数据与索引持久化位置 | RDB 加载恢复机制 |
 |---|---|---|
-| **单机 / 主从模式（保持不变）** | 每个索引在 DB 中存 1 个 `GmSearch-` key（`kSearchEncVer = 15`，含 `IndexSpec`、`DocumentStore`、HNSW 图与 BQ 精排向量）+ `aux_save2` 存全局别名/词典/配置。 | 完全沿用现有 `RdbLoadSearch` + `AuxLoadSearch`，100% 向后兼容。 |
-| **Cluster 模式（新增 `kSearchAuxEncVer = 2`）** | **不在 DB 中写入裸 `idx` key**，避免跨 slot 冲突与 `MIGRATE` 误迁。改为：<br>1. `aux_save2`（`REDISMODULE_AUX_AFTER_RDB`）写出全量 `IndexSpec`、`synonyms`、Schema Epoch、以及本节点负责文档的 HNSW 预构建图快照（复用 Phase 62/63 `HnswIndex::SerializeGraph`）；<br>2. 实际文档内容由 Redis Cluster 原生 Hash/JSON key 各自持久化在其所属 slot 中。 | 节点重启加载 RDB 时：<br>1. `AuxLoadSearch`（`encver 2`）恢复全部 `IndexSpec`、同义词与 HNSW 图快照；<br>2. `REDISMODULE_EVENT_LOADING_ENDED` 触发本分片扫描本地 Hash/JSON key 补齐倒排索引（若 RDB 持久化了紧凑文档索引快照则线性加载，无需重建 HNSW 图）。 |
+| 单机与主从 | AUX v3 保存全局状态、Schema Epoch、索引定义、同义词组和 HNSW 图，`has_inline_docs=1`。 | 加载内联文档和载荷。旧快照中的 `GmSearch-` 键在整库加载完成后清理。 |
+| Cluster | AUX v3 保存相同的元数据及本分片 HNSW 图，`has_inline_docs=0`。 | 在 `LOADING_ENDED` 后从本地分片键恢复文档。 |
 
 > **审计关注点**：为什么选择 `aux_save2` 而不是“用 `ClusterCanonicalKeyNameInSlot` 找本节点某个 slot 存隐形 key”？
 > 因为如果管理员后续执行 `CLUSTER RESHARD` 把那个恰好被选中的 slot 迁走，隐形 key 会被一并迁走或删除，导致本节点重启后索引元数据丢失。而 `aux_save2` 绑定的是**节点级 RDB 文件全局段**，与任意单个 Hash Slot 完全解耦，彻底免疫 `RESHARD`/`MIGRATE`。
@@ -447,7 +447,7 @@ modules/gemini-search/
     search_index_cmds.cc        # FT.CREATE/DROPINDEX/ALTER/ALIAS* 接入 DDL Coordinator；Cluster 下禁用裸 idx key
     search_query_cmds.cc        # FT.SEARCH / FT.HYBRID 入口增加 Cluster Scatter-Gather 分发
     search_agg_cmds.cc          # FT.AGGREGATE / FT.CURSOR 接入两阶段 Map-Reduce 与 Coordinator 游标
-    search_rdb.h/.cc            # kSearchAuxEncVer 升级至 2，支持 Cluster 模式 aux_save2 持久化 IndexSpec + HNSW 图
+    search_rdb.h/.cc            # AUX v3 索引持久化，兼容读取 v1 和 v2
 
   tests/
     cluster_codec_test.cc       # 协议往返 + 逐字节截断/篡改/CRC 损坏 Fuzz 测试

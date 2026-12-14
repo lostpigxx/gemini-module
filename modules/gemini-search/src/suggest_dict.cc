@@ -7,47 +7,71 @@
 // SuggestDict
 // =============================================================
 
-void SuggestDict::Collect(const TrieNode* node, const std::string& prefix,
-                          std::vector<SuggestEntry>& out) const {
-  if (node->is_terminal) {
-    out.push_back({prefix, node->score, gemini_search::ToStdString(node->payload)});
-  }
-  for (auto& [c, child] : node->children) {
-    Collect(child, prefix + c, out);
+SuggestDict::TrieNode::~TrieNode() {
+  if (children.empty()) return;
+  std::vector<TrieNode*> pending;
+  for (auto& [_, child] : children) pending.push_back(child);
+  while (!pending.empty()) {
+    auto* node = pending.back();
+    pending.pop_back();
+    for (auto& [_, child] : node->children) pending.push_back(child);
+    node->children.clear();  // The destructor now sees a leaf.
+    delete node;
   }
 }
 
-static int LevenshteinDist(const std::string& a, const std::string& b) {
-  size_t m = a.size(), n = b.size();
-  std::vector<int> prev(n + 1), curr(n + 1);
-  for (size_t j = 0; j <= n; j++) prev[j] = static_cast<int>(j);
-  for (size_t i = 1; i <= m; i++) {
-    curr[0] = static_cast<int>(i);
-    for (size_t j = 1; j <= n; j++) {
-      int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
-      curr[j] = std::min({prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost});
+size_t SuggestDict::NodeCount() const {
+  std::vector<const TrieNode*> pending{&root_};
+  size_t count = 0;
+  while (!pending.empty()) {
+    auto* node = pending.back();
+    pending.pop_back();
+    ++count;
+    for (const auto& [_, child] : node->children) pending.push_back(child);
+  }
+  return count;
+}
+
+// A single substitution, insertion or deletion is allowed for FUZZY.
+static bool WithinOneEdit(std::string_view a, std::string_view b) {
+  if (a.size() < b.size()) std::swap(a, b);
+  if (a.size() - b.size() > 1) return false;
+  size_t i = 0;
+  while (i < b.size() && a[i] == b[i]) ++i;
+  if (i == b.size()) return true;
+  return a.substr(i + 1) == b.substr(i + (a.size() == b.size()));
+}
+
+void SuggestDict::Collect(const TrieNode* node, std::string prefix, std::vector<SuggestEntry>& out,
+                          const std::string* fuzzy_target) const {
+  struct Step {
+    const TrieNode* node;
+    size_t parent_len;
+    char edge;
+    bool matched;
+  };
+  std::vector<Step> pending{{node, prefix.size(), 0, !fuzzy_target}};
+  while (!pending.empty()) {
+    auto step = pending.back();
+    pending.pop_back();
+    prefix.resize(step.parent_len);
+    if (step.node != node) prefix.push_back(step.edge);
+    if (!step.matched) {
+      step.matched = (!prefix.empty() || fuzzy_target->empty()) && WithinOneEdit(prefix, *fuzzy_target);
+      if (!step.matched && prefix.size() > fuzzy_target->size()) continue;
     }
-    std::swap(prev, curr);
-  }
-  return prev[n];
-}
-
-void SuggestDict::CollectFuzzy(const TrieNode* node, const std::string& prefix,
-                               const std::string& target, int max_dist,
-                               std::vector<SuggestEntry>& out) const {
-  if ((!prefix.empty() || target.empty()) &&
-      LevenshteinDist(prefix, target) <= max_dist) {
-    Collect(node, prefix, out);
-    return;
-  }
-  if (prefix.size() >= target.size() + static_cast<size_t>(max_dist)) return;
-  for (auto& [c, child] : node->children) {
-    CollectFuzzy(child, prefix + c, target, max_dist, out);
+    if (step.matched && step.node->is_terminal) {
+      out.push_back({prefix, step.node->score, gemini_search::ToStdString(step.node->payload)});
+    }
+    for (const auto& [edge, child] : step.node->children) {
+      pending.push_back({child, prefix.size(), edge, step.matched});
+    }
   }
 }
 
 bool SuggestDict::Add(const std::string& str, double score,
                       bool incr, const std::string& payload) {
+  if (str.size() > kMaxSuggestionBytes) return false;
   std::string lower;
   lower.reserve(str.size());
   for (auto c : str)
@@ -72,6 +96,7 @@ bool SuggestDict::Add(const std::string& str, double score,
 }
 
 bool SuggestDict::Del(const std::string& str) {
+  if (str.size() > kMaxSuggestionBytes) return false;
   std::string lower;
   lower.reserve(str.size());
   for (auto c : str)
@@ -110,6 +135,7 @@ std::vector<SuggestEntry> SuggestDict::Get(const std::string& prefix,
                                            bool fuzzy,
                                            size_t max_results) const {
   std::string lower;
+  if (prefix.size() > kMaxSuggestionBytes + (fuzzy ? 1 : 0)) return {};
   lower.reserve(prefix.size());
   for (auto c : prefix)
     lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -117,7 +143,7 @@ std::vector<SuggestEntry> SuggestDict::Get(const std::string& prefix,
   std::vector<SuggestEntry> results;
 
   if (fuzzy) {
-    CollectFuzzy(&root_, "", lower, 1, results);
+    Collect(&root_, "", results, &lower);
   } else {
     const TrieNode* node = &root_;
     for (char c : lower) {

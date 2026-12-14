@@ -4,6 +4,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 ## [Unreleased]
 
+### gemini-search cluster RPC (Phase 86)
+- Without a shared token or mTLS, RPC now listens on loopback only. Configure authentication before
+  upgrading a multi-host cluster. TLS clients require a matching IP SAN. Peer discovery starts
+  closed and a failed address bind no longer falls back to a wildcard.
+
 ### gemini-ratelimit (`gemini_ratelimit.so`)
 - **AI Gateway Composite Rate Limiter & Quota Engine**: Added `gemini_ratelimit.so` (`GeminiRateLimit`, RDB type `GmRLimit-`) with 12 `RL.*` commands packing **GCRA** (microsecond `__int128`), **Token Bucket with `MAX_DEBT`**, **O(1) Weighted Sliding Window Counter**, and **Lease-Based Concurrency** into a single Redis key.
 - **Two-Phase Atomic Deduction & LLM Settlement**: Single-command all-or-nothing `RL.ACQUIRE` across RPM + TPM + Concurrency + RPD (zero state mutation & zero replication on reject), idempotent `RL.SETTLE` (`ACTUAL` auto-diff refund/overage & `ADJUST`), `RL.RELEASE` (`REFUND_ALL`), `RL.RENEW` with automatic expiry-heap compaction, and zero-setup `RL.THROTTLE` (`redis-cell`-style fast path).
@@ -78,7 +83,7 @@ Production-readiness & performance release resolving all P0/P1/P2/P3 findings fr
   - **Fork Deadlock Elimination**: Fixed `SearchAtForkPrepare`/`Parent` lock ordering to eliminate deterministic AB-BA deadlock between `fork()` (`BGSAVE`/`BGREWRITEAOF`/`PSYNC`) and async query / Cluster RPC worker threads.
   - **AOF Preamble Protection**: Enforced `aof-use-rdb-preamble=yes` on `OnLoad` and `CONFIG SET` so `BGREWRITEAOF` always preserves `aux_save2` index/alias/dict/synonym/suggest metadata.
   - **Full `RedisModule_Alloc` Memory Accounting**: Routed `DocumentStore` (plus vector deduplication), `SuggestDict` (plus empty `TrieNode` pruning in `SuggestDict::Del`), `TermDict`, `SynonymMap`, `GeoIndex`, `GeoShapeIndex`, and `AggCursor` through `RedisModule_Alloc`; added `deny-oom` on `FT.SYNUPDATE`/`FT.ALIAS*` and OOM guard on `WITHCURSOR`.
-  - **Security, Isolation & Lifecycle**: Marked `FT.CONFIG`/`FT._DEBUG` as `admin`, blocked `FT.CONFIG SET` on read-only replicas, validated all config parameters, rejected `FT.CREATE` on `db != 0`, subscribed to `RedisModuleEvent_SwapDB` and standalone `RedisModuleEvent_Shutdown`, and added `±30s` timestamp + SplitMix64 nonce replay protection to Cluster RPC HMAC auth while removing silent `0.0.0.0` bind fallback.
+  - **Security, Isolation & Lifecycle**: Marked `FT.CONFIG`/`FT._DEBUG` as `admin`, blocked `FT.CONFIG SET` on read-only replicas, validated all config parameters, rejected `FT.CREATE` on `db != 0`, subscribed to `RedisModuleEvent_SwapDB` and standalone `RedisModuleEvent_Shutdown`, and added `±30s` timestamp + SplitMix64 nonce replay protection to Cluster RPC HMAC auth. See Phase 86 for the bind fallback fix.
   - **Query Timeout, Memory Sampling & Configurability**: Propagated thread-local query deadline into `TextIndex` fuzzy/infix expansion, `FLAT`/`HNSW` vector search, and `SORTBY` loops; sampled `DocumentStore::MemoryUsage()` in `SearchMemUsage2`/`FT.INFO`; made `SearchExecutor` thread count adaptive/configurable via `GEMINI_SEARCH_THREADS`; registered `INFO modules` stats callback (`RedisModule_RegisterInfoFunc`).
   - **High-Cardinality Leak Fix**: Cleaned up `stem_map_` and `phonetic_map_` in `TextIndex::Remove()` via `term_stems_` reverse mapping.
 - **Native RESP3 Map Support**: Added native RESP3 Map responses (`RedisModule_ReplyWithMap`) across `FT.INFO`, `FT.SEARCH` (sync, async, and Cluster), `FT.HYBRID`, and `FT.AGGREGATE`, verified against strict `redis-py` 7/8 `protocol=3` assertions.

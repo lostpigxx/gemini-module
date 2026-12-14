@@ -156,6 +156,14 @@ set pid [start_server $server_bin $mod_path $port $tmpdir {}]
 if {[catch {
   set fd [redis_connect 127.0.0.1 $port]
 
+  assert_err {redis_command $fd RL.CREATE rl:bad TTL 9223372036854775807 RULE x GCRA LIMIT 1 PERIOD 1000} \
+    "*invalid TTL*" "absolute expiry overflow rejected"
+  assert_eq [redis_command $fd EXISTS rl:bad] 0 "invalid TTL leaves no key"
+  redis_command $fd RL.CREATE rl:long TTL 60000 RULE x GCRA LIMIT 1 PERIOD 1000
+  set ttl [redis_command $fd PTTL rl:long]
+  assert_eq [expr {$ttl > 0 && $ttl <= 60000}] 1 "valid TTL installed"
+  redis_command $fd DEL rl:long
+
   # 1. RL.CREATE with all 4 rule types
   set ok [redis_command $fd RL.CREATE rl:acme \
     RULE rpm GCRA LIMIT 60 PERIOD 60000 BURST 5 \
@@ -214,6 +222,19 @@ if {[catch {
   assert_eq $new_exp 52000 "RL.RENEW extends lease expiry"
   set rel4 [redis_command $fd RL.RELEASE rl:acme req4 REFUND_ALL NOW 32000]
   assert_eq [kv_get $rel4 settled] 1 "RL.RELEASE REFUND_ALL succeeds"
+
+  redis_command $fd RL.CREATE rl:refund RULE sw SLIDING_WINDOW LIMIT 10 PERIOD 1000 \
+    RULE tb TOKEN_BUCKET CAPACITY 100 REFILL 100 PERIOD 60000 MAX_DEBT 10
+  redis_command $fd RL.ACQUIRE rl:refund LEASE reserve TTL 5000 NOW 0 COST sw 8 tb 50
+  set st [redis_command $fd RL.SETTLE rl:refund reserve NOW 0 ACTUAL tb 1000]
+  assert_eq [kv_get [kv_get [kv_get $st adjustments] tb] delta] 60 "SETTLE returns capped debit"
+  redis_command $fd RL.ACQUIRE rl:refund LEASE older TTL 5000 NOW 0 COST sw 2
+  redis_command $fd RL.ACQUIRE rl:refund NOW 2000 COST sw 7
+  set rel [redis_command $fd RL.RELEASE rl:refund older REFUND_ALL NOW 2000]
+  set adj [kv_get [kv_get $rel adjustments] sw]
+  assert_eq [kv_get $adj delta] 0 "RELEASE reports no refund for a retired window"
+  assert_eq [kv_get $adj remaining] 3 "RELEASE preserves newer admissions"
+  redis_command $fd DEL rl:refund
 
   # 7. RL.THROTTLE fast path
   set th1 [redis_command $fd RL.THROTTLE rl:fast 10 10000 3 COST 2 NOW 1000]
@@ -297,6 +318,26 @@ if {[catch {
   redis_command $fd SET plain_str hello
   assert_err {redis_command $fd RL.INFO plain_str} "*WRONGTYPE*" "WRONGTYPE on non-RL key"
 
+  # Large IDs are separately owned by the lease table, record and expiry index.
+  redis_command $fd RL.CREATE rl:mem RULE slots CONCURRENCY LIMIT 500
+  regexp {used_memory:([0-9]+)} [redis_command $fd INFO memory] _ before
+  set prefix [string repeat m 400]
+  for {set i 0} {$i < 300} {incr i} {
+    redis_command $fd RL.ACQUIRE rl:mem LEASE $prefix$i TTL 60000 NOW 0 COST slots 1
+  }
+  regexp {used_memory:([0-9]+)} [redis_command $fd INFO memory] _ after
+  set charged [redis_command $fd MEMORY USAGE rl:mem]
+  assert_eq [expr {$charged > 300 * 400 * 3}] 1 "MEMORY USAGE includes long lease IDs"
+  assert_eq [expr {$after - $before > 300 * 400 * 2}] 1 "Redis accounts for persistent lease allocations"
+  redis_command $fd DEL rl:mem
+  # Some servers defer freeing large values.
+  for {set i 0} {$i < 50} {incr i} {
+    regexp {used_memory:([0-9]+)} [redis_command $fd INFO memory] _ freed
+    if {$after - $freed > 300 * 400 * 2} break
+    after 10
+  }
+  assert_eq [expr {$after - $freed > 300 * 400 * 2}] 1 "deleting limiter releases tracked allocations ($before -> $after -> $freed)"
+
   # 10. CONFIG GET/SET (all 3 params + range guard + enforcement) & INFO GeminiRateLimit
   set cfg [redis_command $fd CONFIG GET GeminiRateLimit.max-rules-per-key]
   assert_eq [lindex $cfg 1] 16 "Default max-rules-per-key is 16"
@@ -313,8 +354,12 @@ if {[catch {
     "CONFIG max-leases-per-key enforced"
   redis_command $fd CONFIG SET GeminiRateLimit.max-leases-per-key 4096
 
+  redis_command $fd DUMP rl:acme
   set info_mod [redis_command $fd INFO GeminiRateLimit]
-  foreach field {acquires: allowed: rejected: throttles: settles: releases: renews: expired_leases:} {
+  foreach field {rdb_saves: aof_rewrites:} {
+    assert_eq [string first $field $info_mod] -1 "INFO omits misleading per-key save counter $field"
+  }
+  foreach field {acquires: allowed: rejected: throttles: settles: releases: renews: expired_leases: rdb_loads: loadchunks_executed:} {
     assert_eq [expr {[string first $field $info_mod] >= 0}] 1 "INFO GeminiRateLimit exposes $field"
   }
 
@@ -332,6 +377,37 @@ if {[catch {
   assert_err {redis_command $fd RL.LOADCHUNK rl:swap 1 2 "bad_tail"} "*corrupt*" \
     "SWAPDB moved staging into DB 3 (reaches DecodeLimiter)"
   redis_command $fd SELECT 0
+
+  set client [redis_connect 127.0.0.1 $port]
+  redis_command $client RL.LOADCHUNK rl:owned 0 2 head
+  assert_err {redis_command $fd RL.LOADCHUNK rl:owned 1 2 tail} "*out-of-order*" "staging is client-local"
+  assert_err {redis_command $client RL.LOADCHUNK rl:owned 1 2 tail} "*corrupt*" "other client cannot erase stage"
+  for {set i 0} {$i < 16} {incr i} {
+    redis_command $client RL.LOADCHUNK rl:staged$i 0 2 head
+  }
+  assert_err {redis_command $fd RL.LOADCHUNK rl:full 0 2 head} "*too many*" "staging key cap"
+  close $client
+  after 50
+  assert_err {redis_command $fd RL.LOADCHUNK rl:full 0 1 bad} "*corrupt*" "disconnect releases staging"
+  set flags [lindex [redis_command $fd COMMAND INFO RL.LOADCHUNK] 0 2]
+  assert_eq [expr {[lsearch -exact $flags admin] >= 0}] 1 "LOADCHUNK has the admin flag"
+  redis_command $fd ACL SETUSER rl_writer on nopass ~* +@write -@admin
+  set writer [redis_connect 127.0.0.1 $port]
+  redis_command $writer AUTH rl_writer unused
+  assert_err {redis_command $writer RL.LOADCHUNK rl:key 0 1 test} "*NOPERM*" "non-admin ACL rejects LOADCHUNK"
+  close $writer
+  redis_command $fd ACL DELUSER rl_writer
+  set saved [redis_command $fd DUMP rl:acme]
+  redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 2
+  assert_err {redis_command $fd RESTORE rl:too-many 0 $saved} "*ERR*" "client restore enforces rule limit"
+  assert_eq [redis_command $fd EXISTS rl:too-many] 0 "failed restore leaves no key"
+  redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 32
+  set saved [redis_command $fd DUMP rl:cap]
+  redis_command $fd CONFIG SET GeminiRateLimit.max-leases-per-key 1
+  assert_err {redis_command $fd RESTORE rl:too-many 0 $saved} "*ERR*" "client restore enforces lease limit"
+  redis_command $fd CONFIG SET GeminiRateLimit.max-leases-per-key 4096
+  assert_eq [redis_command $fd RESTORE rl:restored 0 $saved] "OK" "restore under limit"
+  redis_command $fd DEL rl:restored
 
   # 10c. Multi-chunk key (>64KB) for multi-chunk AOF rewrite + restart verification
   redis_command $fd RL.CREATE rl:big RULE conc CONCURRENCY LIMIT 2000 DEFAULT_TTL 600000
@@ -356,18 +432,32 @@ if {[catch {
   set digest_after_rdb [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   assert_eq $digest_after_rdb $digest_before "RDB reload preserves exact canonical DEBUG DIGEST"
 
-  # 13. AOF rewrite + restart replay
+  # 13. Command-based AOF rewrite and multi-chunk RL.LOADCHUNK replay
+  source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
+  redis_command $fd CONFIG SET aof-use-rdb-preamble no
   redis_command $fd CONFIG SET appendonly yes
   for {set i 0} {$i < 50} {incr i} {
     set pinfo [redis_command $fd INFO persistence]
     if {[string first "aof_rewrite_in_progress:0" $pinfo] >= 0} break
     after 100
   }
+  assert_aof_chunks $tmpdir RL.LOADCHUNK rl:big 2
+  # Append commands after rewrite so replay goes through RL.CREATE and RL.RULE.SET.
+  redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 32
+  set rules {}
+  for {set i 0} {$i < 17} {incr i} {
+    lappend rules RULE rule$i GCRA LIMIT 10 PERIOD 1000
+  }
+  redis_command $fd RL.CREATE rl:quota {*}$rules
+  redis_command $fd RL.RULE.SET rl:quota extra GCRA LIMIT 10 PERIOD 1000
+  set quota_digest [redis_command $fd DEBUG DIGEST-VALUE rl:quota]
   close $fd
   stop_server $pid $port
 
-  set pid [start_server $server_bin $mod_path $port $tmpdir {--appendonly yes}]
+  set pid [start_server $server_bin $mod_path $port $tmpdir {--appendonly yes --aof-use-rdb-preamble no}]
   set fd [redis_connect 127.0.0.1 $port]
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:quota] $quota_digest "AOF replay preserves above-default rule count"
+  assert_err {redis_command $fd RL.CREATE rl:local {*}$rules} "*max rules*" "Local clients still use the startup limit"
   set digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   assert_eq $digest_after_aof $digest_before "AOF rewrite & replay preserves exact canonical DEBUG DIGEST"
   set big_digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:big]

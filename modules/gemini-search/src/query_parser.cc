@@ -2,6 +2,7 @@
 #include "stemmer.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -1512,6 +1513,15 @@ struct Parser {
   bool nostopwords = false;
   int dialect = 2;
   int depth = 0;
+  size_t joins = 0;
+
+  // Shared across groups and token expansion. Binary trees are also walked
+  // during evaluation, explain, copying and destruction.
+  bool AllowJoin() {
+    if (++joins <= 127) return true;
+    error_msg = "ERR query exceeds maximum of 128 terms";
+    return false;
+  }
   const std::unordered_set<std::string>* custom_dict = nullptr;
   const std::unordered_map<std::string, std::string>* params = nullptr;
 
@@ -1983,6 +1993,7 @@ struct Parser {
         rhs.field_name = field_name;
         rhs.text_terms = {std::move(terms[ti])};
         rhs.text_term_mods = {mods[ti]};
+        if (!AllowJoin()) return false;
         QueryNode combined;
         combined.type = QueryNode::Type::kAnd;
         combined.children.push_back(std::move(acc));
@@ -2112,6 +2123,7 @@ struct Parser {
         rhs.field_name = "";
         rhs.text_terms = {std::move(terms[ti])};
         rhs.text_term_mods = {mods[ti]};
+        if (!AllowJoin()) return false;
         QueryNode combined;
         combined.type = QueryNode::Type::kAnd;
         combined.children.push_back(std::move(acc));
@@ -2172,6 +2184,7 @@ struct Parser {
       QueryNode right;
       if (!ParseUnary(right)) return false;
 
+      if (!AllowJoin()) return false;
       QueryNode combined;
       combined.type = QueryNode::Type::kAnd;
       combined.children.push_back(std::move(out));
@@ -2193,6 +2206,7 @@ struct Parser {
       QueryNode right;
       if (!ParseAnd(right)) return false;
 
+      if (!AllowJoin()) return false;
       QueryNode combined;
       combined.type = QueryNode::Type::kOr;
       combined.children.push_back(std::move(out));
@@ -2233,9 +2247,10 @@ static bool ParseKnnSuffix(const std::string& knn_str, ParsedQuery& out,
     return false;
   }
 
-  char* endptr = nullptr;
-  long k_val = std::strtol(tokens[1].c_str(), &endptr, 10);
-  if (*endptr != '\0' || k_val <= 0) {
+  size_t k_val = 0;
+  const char* end = tokens[1].data() + tokens[1].size();
+  const auto [ptr, ec] = std::from_chars(tokens[1].data(), end, k_val);
+  if (ec != std::errc{} || ptr != end || k_val == 0) {
     error_msg = "ERR syntax error: KNN k must be a positive integer";
     return false;
   }
@@ -2294,7 +2309,7 @@ static bool ParseKnnSuffix(const std::string& knn_str, ParsedQuery& out,
   }
 
   out.has_knn = true;
-  out.knn_k = static_cast<size_t>(k_val);
+  out.knn_k = k_val;
   out.knn_field = std::move(knn_field);
   out.knn_param_name = std::move(knn_param);
   out.knn_ef_runtime = ef_runtime;
@@ -2331,6 +2346,11 @@ bool ParseQuery(const std::string& input, ParsedQuery& out,
     std::string knn_part = trimmed.substr(arrow + 2);
 
     if (!ParseKnnSuffix(knn_part, out, error_msg)) return false;
+
+    if (out.knn_k > qopts.max_knn_k) {
+      error_msg = "ERR KNN k exceeds MAXSEARCHRESULTS";
+      return false;
+    }
 
     // Parse filter part as query tree
     size_t fs = filter_part.find_first_not_of(" \t");

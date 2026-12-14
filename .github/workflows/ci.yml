@@ -1,10 +1,14 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,7 +26,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install build & test dependencies
         run: |
@@ -32,7 +36,7 @@ jobs:
           sudo cp lib/*.a /usr/lib/ 2>/dev/null || sudo cp *.a /usr/lib/ 2>/dev/null || true
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-ubuntu22-gtest-${{ github.sha }}
@@ -47,13 +51,13 @@ jobs:
           bash ci/run_tests.sh
           ccache --show-stats
 
-  # ── Linux Ubuntu 22.04: Bitmap AVX2 SIMD GTest ──────────────────────
-  linux-bitmap-avx2:
-    name: Linux (Ubuntu 22.04, Bitmap AVX2 SIMD GTest)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
+  # ── Linux arm64: Release GTest ──────
+  linux-arm64-gtest:
+    name: Linux (Ubuntu 22.04 arm64, Release GTest)
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install build & test dependencies
         run: |
@@ -63,7 +67,36 @@ jobs:
           sudo cp lib/*.a /usr/lib/ 2>/dev/null || sudo cp *.a /usr/lib/ 2>/dev/null || true
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-ubuntu22-arm64-gtest-${{ github.sha }}
+          restore-keys: |
+            ccache-ubuntu22-arm64-gtest-
+
+      - name: Build all seven modules and run CTest
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build --target all gemini_tests -j"$(nproc)"
+          ctest --test-dir build -j2 --output-on-failure
+
+  # ── Linux Ubuntu 22.04: Bitmap AVX2 SIMD GTest ──────────────────────
+  linux-bitmap-avx2:
+    name: Linux (Ubuntu 22.04, Bitmap AVX2 SIMD GTest)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build ccache g++ libgtest-dev libssl-dev openssl
+          cd /usr/src/gtest && sudo cmake . && sudo make -j$(nproc)
+          sudo cp lib/*.a /usr/lib/ 2>/dev/null || sudo cp *.a /usr/lib/ 2>/dev/null || true
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-ubuntu22-avx2-${{ github.sha }}
@@ -75,7 +108,8 @@ jobs:
           ccache --zero-stats
           cmake -B build_avx2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_FLAGS="-mavx2"
-          cmake --build build_avx2 --target bitmap_test timeseries_test -j$(nproc)
+          cmake --build build_avx2 --target bitmap_test_binaries timeseries_test_binaries -j$(nproc)
+          ctest --test-dir build_avx2 -j2 --output-on-failure --no-tests=error -R '^(bitmap_|roaring_bitmap_|ts_)'
           ccache --show-stats
 
   # ── Linux Ubuntu 22.04 (Redis 7.2.11): Integration, Compat, Cluster & Chaos ──
@@ -84,7 +118,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install build & test dependencies
         run: |
@@ -94,7 +128,7 @@ jobs:
 
       - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
         id: cache-deps
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: /opt/gemini-ci-deps
           key: redis7-deps-${{ runner.os }}-${{ hashFiles('deps/redis-7.2.11.tar.gz', 'deps/redisbloom-2.6.25.tar.gz') }}
@@ -118,7 +152,7 @@ jobs:
           sudo ln -sf /opt/gemini-ci-deps/lib/redisbloom.so /opt/redisbloom.so
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-ubuntu22-modules-${{ github.sha }}
@@ -139,7 +173,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install build & test dependencies
         run: |
@@ -149,7 +183,7 @@ jobs:
 
       - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
         id: cache-deps
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: /opt/gemini-ci-deps
           key: redis7-deps-${{ runner.os }}-${{ hashFiles('deps/redis-7.2.11.tar.gz', 'deps/redisbloom-2.6.25.tar.gz') }}
@@ -172,7 +206,7 @@ jobs:
           echo "/opt/gemini-ci-deps/bin" >> "$GITHUB_PATH"
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-ubuntu22-modules-${{ github.sha }}
@@ -202,7 +236,7 @@ jobs:
       image: valkey/valkey:9.0.5
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install build & test dependencies
         run: |
@@ -214,7 +248,7 @@ jobs:
           fi
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-valkey9-gtest-${{ github.sha }}
@@ -237,7 +271,7 @@ jobs:
       image: valkey/valkey:9.0.5
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install build & test dependencies
         run: |
@@ -245,7 +279,7 @@ jobs:
           apt-get install -y --no-install-recommends build-essential cmake ninja-build ccache g++ libssl-dev openssl python3 python3-redis tcl
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-valkey9-modules-${{ github.sha }}
@@ -273,13 +307,13 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install GTest, Ninja & ccache
         run: brew install googletest ninja ccache
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-macos15-normal-${{ github.sha }}
@@ -290,7 +324,8 @@ jobs:
         run: |
           ccache --zero-stats
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph bloom_test json_test search_test bitmap_test timeseries_test graph_test -j$(sysctl -n hw.ncpu)
+          cmake --build build --target all gemini_tests -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build -j2 --output-on-failure
           ccache --show-stats
 
   # ── macOS arm64: ASan/UBSan GTest ───────────────────────────────────
@@ -299,13 +334,13 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install GTest, Ninja & ccache
         run: brew install googletest ninja ccache
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-macos15-asan-${{ github.sha }}
@@ -320,5 +355,6 @@ jobs:
         run: |
           ccache --zero-stats
           cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build_asan --target bloom_test json_test search_test bitmap_test timeseries_test graph_test -j$(sysctl -n hw.ncpu)
+          cmake --build build_asan --target gemini_tests -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build_asan -j2 --output-on-failure
           ccache --show-stats

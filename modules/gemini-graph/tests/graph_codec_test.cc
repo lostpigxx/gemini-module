@@ -145,3 +145,88 @@ TEST(GraphCodecTest, RejectsDuplicateSymbolsInPayload) {
   Graph out;
   EXPECT_EQ(DecodeGraph(payload, &out), GraphErr::kCorruptData);
 }
+
+TEST(GraphCodecTest, RestoreDoesNotMaterializeMissingEdges) {
+  Graph graph;
+  graph.RestoreBegin(1, 2);
+  auto type = graph.Symbols().Intern("R");
+  ASSERT_EQ(graph.RestoreNode("a", {}, {}), GraphErr::kOk);
+  ASSERT_EQ(graph.RestoreNode("b", {}, {}), GraphErr::kOk);
+  ASSERT_EQ(graph.RestoreEdge(70000, 0, 1, type, 1, {}, kInvalidEdgeId, {}), GraphErr::kOk);
+  graph.FinalizeRestore();
+  std::string bytes;
+  EncodeGraph(graph, &bytes);
+  Graph loaded;
+  ASSERT_EQ(DecodeGraph(bytes, &loaded), GraphErr::kOk);
+  EXPECT_LT(loaded.MemoryUsage(), 65536u);
+  EXPECT_NE(loaded.GetEdge(70000), nullptr);
+  EXPECT_EQ(loaded.GetEdge(69999), nullptr);
+  EdgeId first = kInvalidEdgeId;
+  ASSERT_EQ(loaded.AddEdge("a", "b", "R", {}, &first), GraphErr::kOk);
+  EXPECT_EQ(first, 0u);
+  bytes.pop_back();
+  Graph truncated;
+  EXPECT_EQ(DecodeGraph(bytes, &truncated), GraphErr::kCorruptData);
+  EXPECT_LT(truncated.MemoryUsage(), 65536u);
+}
+
+TEST(GraphCodecTest, SparseExtentBeyondFormerLimitPreservesFreeIdOrdering) {
+  Graph g;
+  g.RestoreBegin(1, 2);
+  auto type = g.Symbols().Intern("R");
+  ASSERT_EQ(g.RestoreNode("a", {}, {}), GraphErr::kOk);
+  ASSERT_EQ(g.RestoreNode("b", {}, {}), GraphErr::kOk);
+  for (EdgeId id : {1u, 3u, 20000000u}) {
+    ASSERT_EQ(g.RestoreEdge(id, 0, 1, type, 1, {}, kInvalidEdgeId, {}), GraphErr::kOk);
+  }
+  g.FinalizeRestore();
+  std::string data;
+  EncodeGraph(g, &data);
+  Graph loaded;
+  ASSERT_EQ(DecodeGraph(data, &loaded), GraphErr::kOk);
+  EXPECT_TRUE(loaded.DelEdge(3));
+  for (EdgeId expected : {0u, 2u, 3u, 4u}) {
+    EdgeId id = kInvalidEdgeId;
+    ASSERT_EQ(loaded.AddEdge("a", "b", "R", {}, &id), GraphErr::kOk);
+    EXPECT_EQ(id, expected);
+  }
+  EXPECT_NE(loaded.GetEdge(20000000), nullptr);
+  EXPECT_LT(loaded.MemoryUsage(), 65536u);
+}
+
+TEST(GraphCodecTest, DropUnusedSymbolsAcrossReload) {
+  Graph source;
+  ASSERT_EQ(source.SetNode("keep", {}), GraphErr::kOk);
+  for (int i = 0; i < 2000; ++i) {
+    std::string label = "old" + std::to_string(i);
+    NodeSetOptions opts;
+    opts.labels = {label};
+    ASSERT_EQ(source.SetNode("temp", opts), GraphErr::kOk);
+    ASSERT_TRUE(source.DelNode("temp"));
+  }
+  NodeSetOptions node;
+  node.labels = {"live"};
+  node.props = {{"name", PropValue::String("Alice")}};
+  ASSERT_EQ(source.SetNode("alice", node), GraphErr::kOk);
+  EdgeAddOptions edge;
+  edge.props = {{"cost", PropValue::Int64(10)}};
+  EdgeId id;
+  ASSERT_EQ(source.AddEdge("alice", "keep", "LIKES", edge, &id), GraphErr::kOk);
+  std::string encoded;
+  EncodeGraph(source, &encoded);
+  EXPECT_LT(encoded.size(), 512u);
+  Graph restored;
+  ASSERT_EQ(DecodeGraph(encoded, &restored), GraphErr::kOk);
+  EXPECT_EQ(restored.Symbols().Size(), 4u);
+  EXPECT_LT(restored.MemoryUsage(), source.MemoryUsage());
+  uint8_t a[16], b[16];
+  ComputeCanonicalDigest(source, a);
+  Graph* copy = source.Clone();
+  EXPECT_EQ(copy->Symbols().Size(), 4u);
+  ComputeCanonicalDigest(*copy, b);
+  EXPECT_EQ(std::memcmp(a, b, 16), 0);
+  copy->~Graph();
+  RMFree(copy);
+  ComputeCanonicalDigest(restored, b);
+  EXPECT_EQ(std::memcmp(a, b, 16), 0);
+}

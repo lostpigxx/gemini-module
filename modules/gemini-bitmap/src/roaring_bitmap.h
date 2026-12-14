@@ -58,6 +58,7 @@ class RoaringBitmap {
   void RecomputeCardinality();
 
   // Point & range mutations
+  void FlipSorted(const std::vector<uint64_t>& offsets);
   bool Add(uint64_t x);
   bool Remove(uint64_t x);
   bool Flip(uint64_t x);
@@ -89,6 +90,9 @@ class RoaringBitmap {
   void Defrag(DefragAllocFn fn, void* ctx);
 
  private:
+  template <class Visit>
+  void MergeShards(Visit visit);
+  int64_t UpdateRange(uint64_t start, uint64_t end, bool flip);
   uint32_t FindHighShard(uint32_t high32) const;
   void EnsureHighCap(uint32_t needed);
   Roaring32* GetOrCreateHighShard(uint32_t high32);

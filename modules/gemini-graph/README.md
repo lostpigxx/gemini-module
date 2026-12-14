@@ -7,30 +7,74 @@ Clean-room C++20 **Bi-Temporal Property Graph** module (`gemini_graph.so`, `Gemi
 - **Labeled Property Graph (LPG)**: compact `uint32_t` IDs, graph-local `SymbolTable` string interning, 24-byte SSO `PropValue`, and 16-byte cache-friendly `AdjEntry` dual adjacency lists (`OUT` + `IN`) with automatic dead-entry compaction.
 - **First-Class Bi-Temporal Edges**: `VALID_FROM` / `VALID_TO` intervals, historical time-slicing (`AT <ts>` / `AT ALL` / default `CURRENT`), `G.EDGE.EXPIRE`, and atomic `G.EDGE.SUPERSEDE`.
 - **AI Agent Retrieval Primitives**: `G.NEIGHBORS`, bounded multi-seed `G.SUBGRAPH`, unweighted BFS / weighted Dijkstra `G.SHORTESTPATH`, and active-frontier `G.PPR` (Personalized PageRank with `WEIGHTED_SEEDS` to compose directly with `gemini-search` `FT.HYBRID`).
-- **Production Persistence & Ops**: `GmGraph--` binary RDB preserving `EdgeId` across reload/`COPY`/`PSYNC`, 64 KB chunked AOF rewrite (`G.LOADCHUNK`), canonical 128-bit `DEBUG DIGEST`, `mem_usage2`, `copy2`, `free_effort2`, `defrag`, `KeySpecs`, ACL categories, `CONFIG GET/SET/REWRITE`, and `INFO GeminiGraph`.
+- **Production Persistence & Ops**: `GmGraph--` binary RDB preserving `EdgeId` across reload/`COPY`/`PSYNC`, 64 KB chunked AOF rewrite (`G.LOADCHUNK`), canonical 128-bit `DEBUG DIGEST`, `mem_usage2`, `copy2`, `free_effort2`, `KeySpecs`, ACL categories, `CONFIG GET/SET/REWRITE`, and `INFO GeminiGraph`.
+
+## Time filters and edge identity
+
+The default `AT CURRENT` selects open-ended edges (no finite `VALID_TO`). It never
+reads the clock. A future `VALID_FROM` is visible immediately if the edge is
+open-ended. A future `VALID_TO` or `G.EDGE.EXPIRE ... AT <future>` excludes it
+immediately. The active and expired counts in `G.INFO` use the same rule.
+
+For validity at a particular instant, pass `AT <timestamp_ms>`. It tests
+`valid_from <= timestamp_ms < valid_to`. Supply the current Unix time in
+milliseconds for validity now. `AT ALL` ignores validity windows. On edge creation,
+`CREATED_AT` records creation time separately from valid time. It defaults to
+execution time. A timestamp written as `*` resolves to the primary's execution time.
+
+Live edge IDs survive a rebuild. Physical deletion, including cascade deletion,
+frees IDs for reuse, lowest first. Invalidate cached IDs on deletion.
+
+Traversal order is unspecified. New edges append to adjacency lists, while RDB
+reload, full sync and `COPY` rebuild them in edge ID order. After ID reuse this
+can change which neighbors fit a `LIMIT`, the contents of a truncated subgraph
+and the path chosen among equal-length BFS paths. For a stable list, fetch the
+complete set and sort it by a stable application key before taking a page.
+
+## Property types
+
+`PROPS` recognizes the exact lowercase literals `null`, `true` and `false`, then tries
+a signed 64-bit integer, a finite double and finally a string. Doubles use the
+shortest round-trip decimal representation in replies. Numeric conversion can
+change spelling or precision. Use `STRING_PROPS` to preserve the supplied bytes,
+including leading zeros, explicit signs, large identifiers and literal words.
+Both blocks can appear together on any property write.
+
+```text
+G.NODE.SET people user1 PROPS 1 age 30 STRING_PROPS 2 zip 007 phone +8613800000000
+```
 
 ## Commands (18)
 
 | Command | Flags | Description |
 |---|---|---|
-| `G.NODE.SET key id [LABELS n l...] [PROPS n k v...] [NX \| XX] [REPLACE_PROPS]` | `write deny-oom fast` | Idempotent node upsert. |
-| `G.NODE.GET key id` | `readonly fast` | Point lookup of a node's labels and properties. |
+| `G.NODE.SET key id [LABELS n l...] [PROPS n k v...] [STRING_PROPS n k v...] [NX \| XX] [REPLACE_PROPS]` | `write deny-oom` | Idempotent node upsert. |
+| `G.NODE.GET key id` | `readonly` | Return labels, properties and degrees. Computing degrees scans both adjacency lists. |
 | `G.NODE.DEL key id [id ...]` | `write` | Cascade-delete one or more nodes and their incident edges. |
 | `G.NODE.EXISTS key id` | `readonly fast` | Return `1` if node exists, `0` otherwise. |
 | `G.NODES key [CURSOR c] [COUNT n] [LABEL l]` | `readonly` | Cursor-based node scan with optional label filter. |
-| `G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Add a directed weighted bi-temporal edge; returns assigned `EdgeId`. |
+| `G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts \| *] [VALID_TO ts \| *] [CREATED_AT ts \| *] [PROPS n k v...] [STRING_PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Add a directed weighted bi-temporal edge; returns assigned `EdgeId`. |
 | `G.EDGE.GET key edge_id` | `readonly fast` | Retrieve an edge's endpoints, type, weight, temporal span, and properties. |
-| `G.EDGE.SET key edge_id [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [REPLACE_PROPS]` | `write deny-oom fast` | Update an existing edge's weight, temporal bounds, or properties. |
+| `G.EDGE.SET key edge_id [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [STRING_PROPS n k v...] [REPLACE_PROPS]` | `write deny-oom` | Update an existing edge's weight, temporal bounds, or properties. |
 | `G.EDGE.DEL key edge_id [edge_id ...]` | `write` | Physically delete one or more edges. |
-| `G.EDGE.EXPIRE key edge_id [AT ts \| *]` | `write fast` | Logically expire an edge at `ts` while preserving history. |
-| `G.EDGE.SUPERSEDE key old_edge_id src dst type [AT ts \| *] [WEIGHT w] [PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Atomically expire `old_edge_id` and create a replacement edge with `superseded_by` link. |
-| `G.NEIGHBORS key node [DIR OUT \| IN \| BOTH] [TYPES n t...] [AT ts \| CURRENT \| ALL] [LIMIT n] [WITH_PROPS]` | `readonly fast` | Filtered 1-hop neighborhood query. |
-| `G.SUBGRAPH key SEEDS n s... [DEPTH d] [DIR ...] [TYPES ...] [LABELS ...] [AT ...] [MAX_NODES n] [MAX_EDGES n]` | `readonly` | Bounded multi-seed $k$-hop BFS subgraph extraction. |
+| `G.EDGE.EXPIRE key edge_id [AT ts \| *]` | `write` | Set the end of the interval and remove the edge from CURRENT immediately. |
+| `G.EDGE.SUPERSEDE key old_edge_id src dst type [AT ts \| *] [CREATED_AT ts \| *] [WEIGHT w] [PROPS n k v...] [STRING_PROPS n k v...] [AUTOCREATE]` | `write deny-oom` | Requires an open-ended edge with no successor. Repeated calls on the same old edge fail. AT sets valid time and CREATED_AT defaults to execution time. |
+| `G.NEIGHBORS key node [DIR OUT \| IN \| BOTH] [TYPES n t...] [AT ts \| CURRENT \| ALL] [LIMIT n] [WITH_PROPS]` | `readonly` | Filtered 1-hop neighborhood query. |
+| `G.SUBGRAPH key SEEDS n s... [DEPTH d] [DIR ...] [TYPES ...] [LABELS ...] [AT ...] [MAX_NODES n] [MAX_EDGES n] [WITH_PROPS]` | `readonly` | Bounded multi-seed $k$-hop BFS subgraph extraction. |
 | `G.SHORTESTPATH key src dst [DIR ...] [TYPES ...] [AT ...] [MAX_DEPTH d] [WEIGHTED]` | `readonly` | Unweighted BFS or weighted Dijkstra shortest path. |
 | `G.PPR key SEEDS n s [w]... [WEIGHTED_SEEDS] [ALPHA a] [ITER i] [TOPK k] [DIR ...] [TYPES ...] [AT ...] [EXCLUDE_SEEDS]` | `readonly` | Active-frontier Personalized PageRank (3.3× unit-weight fast path). |
-| `G.DEGREE key node [DIR ...] [TYPES ...] [AT ...]` | `readonly fast` | Filtered node degree. |
-| `G.INFO key` | `readonly fast` | Graph statistics (nodes, active/expired edges, memory, dead adjacency ratio). |
+| `G.DEGREE key node [DIR ...] [TYPES ...] [AT ...]` | `readonly` | Filtered node degree. |
+| `G.INFO key` | `readonly` | Graph statistics (nodes, active/expired edges, memory, dead adjacency ratio). |
 | `G.LOADCHUNK key seq total payload` | `write deny-oom` | Internal chunked binary restore command emitted by AOF rewrite. |
+
+The registered defrag callback leaves graph values in place. Active defragmentation
+does not move graph allocations. `MAX_NODES` and `MAX_EDGES` override the subgraph
+defaults and accept values through 4,294,967,295. Choose bounds appropriate for
+the workload. The configured depth cap still applies.
+
+Interactive chunk transfers share a 256 MiB staging budget. AOF and replication replay can restore
+larger graphs. Plan for the encoded graph and the decoded graph to coexist in memory during recovery.
+Sparse edge IDs retain their values across restarts without allocating records for unused IDs.
 
 ## Runtime Configuration (`CONFIG GET/SET`)
 

@@ -421,7 +421,8 @@ bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, const std::vector<Pipel
             error_out = "ERR query timeout";
             return false;
           }
-          auto val = EvalExpr(expr, rows[i]);
+          ExprValue val;
+          if (!TryEvalExpr(expr, rows[i], deadline_ms, val, error_out)) return false;
           rows[i][stage.apply_alias] = val.AsString();
         }
         break;
@@ -436,7 +437,9 @@ bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, const std::vector<Pipel
             error_out = "ERR query timeout";
             return false;
           }
-          if (EvalExpr(expr, rows[i]).Truthy()) {
+          ExprValue val;
+          if (!TryEvalExpr(expr, rows[i], deadline_ms, val, error_out)) return false;
+          if (val.Truthy()) {
             kept.push_back(std::move(rows[i]));
           }
         }

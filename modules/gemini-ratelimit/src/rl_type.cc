@@ -21,11 +21,14 @@ RateLimitModuleMetrics& GetRateLimitMetrics() {
   return metrics;
 }
 
-LimiterLimits SnapshotLimiterLimits() {
+LimiterLimits SnapshotLimiterLimits(RedisModuleCtx* ctx) {
   const auto& cfg = GetRateLimitConfig();
   LimiterLimits lim;
-  lim.max_rules = cfg.max_rules_per_key.load(std::memory_order_relaxed);
-  lim.max_leases = cfg.max_leases_per_key.load(std::memory_order_relaxed);
+  // Replay writes admitted by the original primary, retaining the module's hard bounds.
+  const int flags = RedisModule_GetContextFlags(ctx);
+  const bool replay = flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING);
+  lim.max_rules = replay ? kMaxRulesPerKey : cfg.max_rules_per_key.load(std::memory_order_relaxed);
+  lim.max_leases = replay ? kMaxLeasesPerKey : cfg.max_leases_per_key.load(std::memory_order_relaxed);
   lim.default_lease_ttl_ms = cfg.default_lease_ttl_ms.load(std::memory_order_relaxed);
   return lim;
 }
@@ -37,7 +40,6 @@ bool HasIoError(RedisModuleIO* rdb) { return RedisModule_IsIOError && RedisModul
 }  // namespace
 
 void RdbSaveRateLimit(RedisModuleIO* rdb, void* value) {
-  GetRateLimitMetrics().rdb_saves.fetch_add(1, std::memory_order_relaxed);
   const auto* lim = static_cast<const QuotaLimiter*>(value);
   std::string encoded;
   EncodeLimiter(*lim, &encoded);
@@ -59,7 +61,19 @@ void* RdbLoadRateLimit(RedisModuleIO* rdb, int encver) {
     return nullptr;
   }
   auto* lim = new (raw) QuotaLimiter();
-  RlErr err = DecodeLimiter(std::string_view(buf, len), lim);
+  const LimiterLimits* client_limits = nullptr;
+#ifndef REDIS_RATELIMIT_TESTING
+  // RDB callbacks have no calling client. Replica RESTOREs arrive here
+  // without REPLICATED, so use the server role when replaying a primary.
+  const auto flags = RedisModule_GetContextFlags(nullptr);
+  LimiterLimits limits;
+  if (!(flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_ASYNC_LOADING |
+                 REDISMODULE_CTX_FLAGS_SLAVE))) {
+    limits = SnapshotLimiterLimits(nullptr);
+    client_limits = &limits;
+  }
+#endif
+  RlErr err = DecodeLimiter(std::string_view(buf, len), lim, client_limits);
   RedisModule_Free(buf);
 
   if (err != RlErr::kOk) {
@@ -73,7 +87,6 @@ void* RdbLoadRateLimit(RedisModuleIO* rdb, int encver) {
 }
 
 void AofRewriteRateLimit(RedisModuleIO* aof, RedisModuleString* key, void* value) {
-  GetRateLimitMetrics().aof_rewrites.fetch_add(1, std::memory_order_relaxed);
   const auto* lim = static_cast<const QuotaLimiter*>(value);
   std::string encoded;
   EncodeLimiter(*lim, &encoded);

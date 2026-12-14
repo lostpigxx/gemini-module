@@ -228,7 +228,10 @@ bool DecodeClusterBusHello(const uint8_t* data, size_t len, ClusterBusHello& out
 
 // DDL RPC flags
 constexpr uint32_t kDdlFlagNone = 0;
-constexpr uint32_t kDdlFlagRollback = 1u << 0;
+constexpr uint32_t kDdlFlagRollback = 1u << 0;  // legacy wire value
+constexpr uint32_t kDdlPrepare = 1u << 1;
+constexpr uint32_t kDdlCommit = 1u << 2;
+constexpr uint32_t kDdlAbort = 1u << 3;
 
 struct RpcDdlRequest {
   uint64_t schema_epoch = 0;
@@ -236,6 +239,9 @@ struct RpcDdlRequest {
   std::string cmd_name;
   std::vector<std::string> args;
   uint32_t flags = kDdlFlagNone;
+  uint64_t transaction = 0;
+  uint64_t schema_digest = 0;
+  int64_t deadline_ms = 0;
 };
 
 struct RpcDdlResponse {
@@ -264,6 +270,7 @@ bool DecodeSchemaIndexSnapshot(std::string_view data, SchemaIndexSnapshot& out);
 struct RpcSchemaSyncRequest {
   std::string requester_node_id;
   uint64_t local_schema_epoch = 0;
+  uint64_t schema_digest = 0;
 };
 
 struct RpcSchemaSyncResponse {
@@ -307,6 +314,7 @@ struct RpcSearchPhase1Request {
   bool nostopwords = false;
   bool inorder = false;
   int32_t slop = 0;
+  bool has_slop = false;
   int32_t dialect = 2;
   uint8_t scorer = 0;
   bool has_language = false;
@@ -447,6 +455,12 @@ struct RpcInfoStatsRequest {
   std::string index_name;
 };
 
+struct FieldFailures {
+  uint64_t vector = 0;
+  uint64_t geo = 0;
+  uint64_t shape = 0;
+};
+
 struct RpcInfoStatsResponse {
   bool ok = false;
   std::string error_msg;
@@ -461,6 +475,7 @@ struct RpcInfoStatsResponse {
   uint64_t cursor_idle = 0;
   uint64_t cursor_total_created = 0;
   uint64_t cursor_total_expired = 0;
+  FieldFailures failures{};
 };
 
 void EncodeInfoStatsRequest(const RpcInfoStatsRequest& req, std::string& out);

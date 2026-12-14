@@ -168,3 +168,16 @@ TEST(TagIndexPhase48Test, SlotReuseAndRefCountChurn) {
   EXPECT_EQ(idx.Lookup("reused").size(), 150u);
   EXPECT_EQ(idx.LookupOr({"a", "reused"}).size(), 300u);
 }
+
+TEST(TagIndexTest, SharedTagBlocksAndIdReuse) {
+  TagIndex index;
+  for (int i = 0; i < 4096; ++i) index.Add("shared", std::to_string(i));
+  EXPECT_EQ(index.Lookup("shared").size(), 4096u);
+  for (int i = 0; i < 4096; i += 2) ASSERT_TRUE(index.Remove("shared", std::to_string(i)));
+  for (int i = 0; i < 2048; ++i) index.Add("other", std::to_string(i + 5000));
+  auto ids = index.Lookup("shared");
+  ASSERT_EQ(ids.size(), 2048u);
+  for (auto& id : ids) EXPECT_EQ(std::stoi(id) % 2, 1);
+  for (int i = 1; i < 4096; i += 2) ASSERT_TRUE(index.Remove("shared", std::to_string(i)));
+  EXPECT_TRUE(index.Lookup("shared").empty());
+}

@@ -105,8 +105,19 @@ void DbLabelIndex::ErasePosting(std::vector<uint64_t>* list, uint64_t id) {
   }
 }
 
+// Track logical payload incrementally so INFO never scans all labels.
+// Count two postings per label, excluding hash overhead and spare capacity.
+static size_t LabelBytes(const Label& l) {
+  return sizeof(Label) + l.key.size() + l.value.size() + 2 * sizeof(uint64_t);
+}
+
+static size_t KeyBytes(const std::string& key) {
+  return 2 * (sizeof(std::string) + key.size() + sizeof(uint64_t)) + sizeof(std::vector<Label>) + sizeof(uint64_t);
+}
+
 void DbLabelIndex::RemovePostingsForId(uint64_t id, const std::vector<Label>& labels) {
   for (const auto& l : labels) {
+    estimated_bytes_ -= LabelBytes(l);
     auto pit = postings_.find(l.key);
     if (pit != postings_.end()) {
       auto vit = pit->second.find(l.value);
@@ -126,6 +137,7 @@ void DbLabelIndex::RemovePostingsForId(uint64_t id, const std::vector<Label>& la
 
 void DbLabelIndex::AddPostingsForId(uint64_t id, const std::vector<Label>& labels) {
   for (const auto& l : labels) {
+    estimated_bytes_ += LabelBytes(l);
     InsertPosting(&postings_[l.key][l.value], id);
     InsertPosting(&label_exists_[l.key], id);
   }
@@ -146,6 +158,7 @@ void DbLabelIndex::Upsert(const std::string& key, const std::vector<Label>& labe
     return;
   }
 
+  estimated_bytes_ += KeyBytes(key);
   uint64_t id = next_id_++;
   key_to_id_.emplace(key, id);
   id_to_key_.emplace(id, key);
@@ -162,6 +175,7 @@ void DbLabelIndex::Remove(const std::string& key) {
     RemovePostingsForId(id, lit->second);
     id_to_labels_.erase(lit);
   }
+  estimated_bytes_ -= KeyBytes(key);
   id_to_key_.erase(id);
   key_to_id_.erase(it);
 }
@@ -173,12 +187,15 @@ void DbLabelIndex::Rename(const std::string& old_key, const std::string& new_key
   uint64_t id = it->second;
   // If new_key already existed, remove it first.
   Remove(new_key);
+  estimated_bytes_ -= KeyBytes(old_key);
+  estimated_bytes_ += KeyBytes(new_key);
   key_to_id_.erase(old_key);
   key_to_id_.emplace(new_key, id);
   id_to_key_[id] = new_key;
 }
 
 void DbLabelIndex::Clear() {
+  estimated_bytes_ = 0;
   key_to_id_.clear();
   id_to_key_.clear();
   id_to_labels_.clear();
@@ -316,6 +333,12 @@ void LabelIndexManager::SwapDb(int db1, int db2) {
 }
 
 void LabelIndexManager::ClearAll() { dbs_.clear(); }
+
+size_t LabelIndexManager::EstimatedBytes() const {
+  size_t total = 0;
+  for (const auto& kv : dbs_) total += kv.second.EstimatedBytes();
+  return total;
+}
 
 size_t LabelIndexManager::TotalSeries() const {
   size_t total = 0;

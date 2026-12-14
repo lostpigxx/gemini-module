@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rm_alloc.h"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -12,6 +14,8 @@ inline constexpr int64_t kMaxTokenBucketValue = 9000000000000LL;  // <= INT64_MA
 inline constexpr int64_t kMaxGcraPeriodMs = 9000000000000000LL;   // <= INT64_MAX / 1000
 inline constexpr size_t kMaxRuleNameLen = 128;
 inline constexpr size_t kMaxLeaseIdLen = 512;
+inline constexpr uint32_t kMaxRulesPerKey = 256;
+inline constexpr uint32_t kMaxLeasesPerKey = 1000000;
 inline constexpr uint32_t kDefaultMaxRulesPerKey = 16;
 inline constexpr uint32_t kDefaultMaxLeasesPerKey = 4096;
 inline constexpr int64_t kDefaultLeaseTtlMs = 60000;
@@ -84,7 +88,7 @@ inline const char* RlErrToMessage(RlErr err) {
 }
 
 struct RuleConfig {
-  std::string name;
+  RmString name;
   RuleType type = RuleType::kGcra;
   // GCRA: limit = count per period, period_ms = period, burst = max burst capacity (>= 1)
   // TOKEN_BUCKET: limit = capacity, refill_rate = refill per period, period_ms = period, max_debt = max negative tokens
@@ -100,7 +104,9 @@ struct RuleConfig {
 
 struct RuleState {
   // GCRA
+  // Exact theoretical arrival time = tat_us - tat_credit / config.limit.
   int64_t tat_us = 0;
+  int64_t tat_credit = 0;
   // TOKEN_BUCKET
   int64_t tokens_scaled = 0;
   int64_t last_refill_ms = 0;
@@ -125,17 +131,17 @@ struct RuleCost {
 };
 
 struct LeaseRuleEntry {
-  std::string rule_name;
+  RmString rule_name;
   int64_t reserved_cost = 0;
   bool is_concurrency = false;
 };
 
 struct LeaseRecord {
-  std::string lease_id;
+  RmString lease_id;
   int64_t acquired_ms = 0;
   int64_t expire_ms = 0;
   uint64_t seq = 0;
-  std::vector<LeaseRuleEntry> entries;
+  RmVector<LeaseRuleEntry> entries;
 };
 
 struct RuleEvalResult {
@@ -168,7 +174,7 @@ struct SettleItem {
 };
 
 struct SettleRuleDelta {
-  std::string rule_name;
+  RmString rule_name;
   int64_t delta = 0;  // negative = refunded, positive = extra debited
   int64_t remaining = 0;
 };

@@ -52,12 +52,14 @@ if(GTest_FOUND)
   foreach(t rl_engine_test rl_codec_test rl_fuzz_test)
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
     target_link_libraries(${t} PRIVATE ratelimit_core_test_lib GTest::gtest_main)
+    gemini_register_test(${t})
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   endforeach()
 
   # Scope rl_type.cc and redis_module_api strictly to rl_rdb_test (cross-platform GNU ld hygiene)
   add_executable(rl_rdb_test EXCLUDE_FROM_ALL tests/rl_rdb_test.cc src/rl_type.cc)
   target_link_libraries(rl_rdb_test PRIVATE ratelimit_core_test_lib redis_module_api GTest::gtest_main)
+  gemini_register_test(rl_rdb_test)
   target_compile_options(rl_rdb_test PRIVATE -Wall -Wextra -Wpedantic)
 
   add_custom_target(ratelimit_test

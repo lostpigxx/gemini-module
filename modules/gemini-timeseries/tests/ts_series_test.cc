@@ -31,9 +31,27 @@ TEST(TsSeriesTest, DuplicatePolicies) {
   test_policy(DuplicatePolicy::kSum, 10.0, 25.0, AddStatus::kOk, 35.0);
 }
 
+TEST(TsSeriesTest, IgnoreRequiresLastAndNonCompactedSeries) {
+  for (auto policy : {DuplicatePolicy::kBlock, DuplicatePolicy::kFirst, DuplicatePolicy::kSum,
+                      DuplicatePolicy::kMin, DuplicatePolicy::kMax, DuplicatePolicy::kLast}) {
+    TimeSeriesOptions opts;
+    opts.duplicate_policy = policy;
+    opts.ignore_max_time_diff = 100;
+    auto* ts = TimeSeries::Create(opts);
+    ASSERT_EQ(ts->AddSample(1, 3, DuplicatePolicy::kDefault), AddStatus::kOk);
+    EXPECT_EQ(ts->AddSample(2, 3, DuplicatePolicy::kDefault),
+              policy == DuplicatePolicy::kLast ? AddStatus::kIgnored : AddStatus::kOk);
+    EXPECT_EQ(ts->AddSample(3, 3, DuplicatePolicy::kSum), AddStatus::kOk);
+    ts->SetSourceKey("src");
+    EXPECT_EQ(ts->AddSample(4, 3, DuplicatePolicy::kLast), AddStatus::kOk);
+    TimeSeries::Destroy(ts);
+  }
+}
+
 TEST(TsSeriesTest, RetentionAndIgnore) {
   TimeSeriesOptions opts;
   opts.retention_ms = 100;
+  opts.duplicate_policy = DuplicatePolicy::kLast;
   opts.chunk_size_bytes = 64;  // Force multiple chunks
   opts.ignore_max_time_diff = 10;
   opts.ignore_max_val_diff = 0.5;

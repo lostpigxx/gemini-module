@@ -6,16 +6,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
+
+struct IndexEntry;
 
 namespace gemini_search {
 
 // Registers Phase 67+ RPC handlers (DDL, Schema Sync, Search Phase 1, Fetch Docs) on ClusterManager.
 void RegisterClusterCoordinatorHandlers();
+// Called under the server lock, like prepare/commit and schema sync.
+bool HasDdlReservation();
 
 // Executes a DDL command across all healthy remote master shards + local Coordinator
-// using the two-step broadcast protocol with compensation rollback on partial failure.
+// using prepare followed by a commit or abort decision.
 // Caller must have already pre-validated arguments on the main thread.
 int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& cmd_name,
                       const std::vector<std::string>& args, bool reply_integer);
@@ -116,6 +121,7 @@ int ExecuteClusterProfileAggregate(RedisModuleCtx* ctx, ClusterProfileAggPlan pl
 
 // Phase 70: Distributed FT.AGGREGATE Map-Reduce + Coordinator-hosted cursors
 struct ClusterAggPlan {
+  std::weak_ptr<IndexEntry> cursor_owner;
   RpcAggMapRequest map_req;
   std::vector<PipelineStage> reduce_stages;
   bool is_knn = false;

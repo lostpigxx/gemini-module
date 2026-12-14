@@ -142,6 +142,7 @@ class BufReader {
     return true;
   }
 
+  size_t Remaining() const { return len_ - pos_; }
   bool AtEnd() const { return pos_ == len_; }
 
  private:
@@ -257,8 +258,9 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
     opts.duplicate_policy = static_cast<DuplicatePolicy>(dup_u8);
 
     uint32_t n_labels = 0;
-    if (!br.ReadU32(&n_labels) || n_labels > 100000) return false;
-    opts.labels.reserve(n_labels);
+    // Each label has two length prefixes. Each rule has at least a string
+    // prefix, an aggregation byte, two int64 fields and two presence flags.
+    if (!br.ReadU32(&n_labels) || n_labels > br.Remaining() / 8) return false;
     for (uint32_t i = 0; i < n_labels; i++) {
       Label l;
       if (!br.ReadString(&l.key) || !br.ReadString(&l.value)) return false;
@@ -266,9 +268,8 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
     }
 
     uint32_t n_rules = 0;
-    if (!br.ReadU32(&n_rules) || n_rules > 10000) return false;
+    if (!br.ReadU32(&n_rules) || n_rules > br.Remaining() / 23) return false;
     std::vector<CompactionRule> rules;
-    rules.reserve(n_rules);
     for (uint32_t i = 0; i < n_rules; i++) {
       CompactionRule r;
       uint8_t agg_u8 = 0, has_open = 0;

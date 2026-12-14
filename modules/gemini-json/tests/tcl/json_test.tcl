@@ -145,7 +145,7 @@ set test_dir "/tmp/json_tcl_test_[pid]"
 file delete -force $test_dir
 file mkdir $test_dir
 
-proc start_redis {module_path port} {
+proc start_redis {module_path port args} {
   global test_dir
   catch {
     exec redis-server \
@@ -153,9 +153,10 @@ proc start_redis {module_path port} {
       --daemonize yes \
       --loglevel warning \
       --logfile $test_dir/json_tcl_test.log \
+      --enable-debug-command local \
       --dbfilename json_tcl_test.rdb \
       --dir $test_dir \
-      --loadmodule $module_path
+      --loadmodule $module_path {*}$args
   }
   for {set i 0} {$i < 100} {incr i} {
     if {![catch {socket localhost $port} fd]} {
@@ -213,7 +214,93 @@ puts "Connected.\n"
 # Test cases
 # ============================================================
 
+test_assert "Numeric array reads preserve compact storage" {
+  foreach scalar {7 7.5} {
+    r JSON.SET compact $ [format {{"v":[%s%s]}} [string repeat "$scalar," 99999] $scalar]
+    set before [list [r MEMORY USAGE compact] [r JSON.DEBUG MEMORY compact]]
+    if {[r JSON.GET compact {$.v[0]}] ne [format {[%s]} $scalar]} {error "bad index view"}
+    if {[r JSON.GET compact {$.v[?(@>8)]}] ne {[]}} {error "bad filter"}
+    if {[string length [r JSON.GET compact {$.v[*]}]] < 200000} {error "bad wildcard"}
+    r JSON.GET compact {$.v[1,2]} {$.v[1:20]}
+    r JSON.MGET compact {$.v[0]}
+    r JSON.TYPE compact {$.v[1]}
+    r JSON.RESP compact {$.v[0]}
+    r JSON.DEBUG MEMORY compact {$.v[0]}
+    if {$before ne [list [r MEMORY USAGE compact] [r JSON.DEBUG MEMORY compact]]} {
+      error "numeric read changed resident memory"
+    }
+    r JSON.SET compact {$.v[1]} 42
+    if {[r JSON.GET compact {$.v[1]}] ne {[42]}} {error "write did not persist"}
+    r DEL compact
+  }
+}
+
+test_assert "Filter and match limits reject partial writes" {
+  r JSON.SET budget $ [format {[%s"x"]} [string repeat {"x",} 500000]]
+  foreach cmd {{JSON.SET budget $[*] 1} {JSON.DEL budget $[*]} {JSON.GET budget $[*]}
+               {JSON.MSET other $ 1 budget $[*] 1} {JSON.GET budget {$[?(count($[*]) == 0)]}}} {
+    if {![catch {r {*}$cmd} err] || ![string match "*evaluation limit*" $err]} {error "$cmd -> $err"}
+  }
+  if {[r EXISTS other] || [r JSON.ARRLEN budget $] != 500001 || [r JSON.GET budget {$[0]}] ne {["x"]}} {
+    error "partial mutation"
+  }
+  r DEL budget
+}
+
+test_assert "GET and MGET reject oversized aggregate replies" {
+  r JSON.SET wide $ [format {[["%s"]]} [string repeat x 1024]]
+  set part [join [lrepeat 200 0] ,]
+  set path [format {$[%s][%s]} $part $part]
+  foreach cmd [list [list JSON.GET wide $path $path] [list JSON.MGET wide wide $path]] {
+    if {![catch {r {*}$cmd} err] || ![string match "*byte limit*" $err]} {error "expected reply limit"}
+  }
+  r DEL wide
+}
+
+test_assert "Structured replies preflight repeated keys and values before writing" {
+  set limit GeminiJSON.max-reply-bytes
+  set original [lindex [r CONFIG GET $limit] 1]
+  r JSON.SET limits $ {[{"long-key-name":"a long string"}]}
+  set rc [catch {
+    r CONFIG SET $limit 32
+    foreach cmd {{JSON.RESP limits} {JSON.OBJKEYS limits {$[0,0]}} {JSON.GET limits $ $}
+                 {JSON.MGET limits limits $}} {
+      if {![catch {r {*}$cmd} err] || ![string match "*byte limit*" $err]} {error "expected limit for $cmd"}
+      if {[r PING] ne "PONG"} {error "partial response"}
+    }
+    r CONFIG SET $limit 128mb
+    if {[llength [r JSON.OBJKEYS limits {$[0,0]}]] != 2} {error "raise limit"}
+    r JSON.RESP limits
+  } msg]
+  r CONFIG SET $limit $original
+  r DEL limits
+  if {$rc} {error $msg}
+}
+
 puts "=== JSON.SET / JSON.GET ==="
+
+test_assert "JSON key specs and read-only ACL" {
+  global port
+  r JSON.SET perm:a $ 1
+  r JSON.SET perm:b $ 2
+  r ACL SETUSER json_reader reset on >readerpass +@all %R~perm:*
+  set reader [redis_connect localhost $port]
+  redis_command $reader AUTH json_reader readerpass
+  set got [redis_command $reader JSON.MGET perm:a perm:b .]
+  set denied [catch {redis_command $reader JSON.MSET perm:a $ 3 perm:b $ 4} err]
+  close $reader
+  r ACL DELUSER json_reader
+  if {$got ne "1 2" || !$denied || ![string match "*NOPERM*" $err]} {error "unexpected JSON ACL result"}
+  foreach {cmd access} {
+    {JSON.MGET perm:a perm:b .} RO
+    {JSON.MSET perm:a $ 3 perm:b $ 4} RW
+  } {
+    set keys [r COMMAND GETKEYSANDFLAGS {*}$cmd]
+    if {[llength $keys] != 2 || [lindex $keys 1 0] ne "perm:b" ||
+        [lsearch -exact [lindex $keys 1 1] $access] < 0} {error "invalid key specs: $keys"}
+  }
+  r DEL perm:a perm:b
+}
 
 test "JSON.SET root object" {
   r JSON.SET doc1 $ {{"name":"Alice","age":30}}
@@ -522,6 +609,31 @@ puts "\n=== JSON.MSET ==="
 test "JSON.MSET multiple keys" {
   r JSON.MSET mset1 $ {{"a":1}} mset2 $ {{"b":2}}
 } {OK}
+
+test_assert "JSON.MSET can replace an existing root repeatedly in one command" {
+  r JSON.SET mset_repeat $ {{"old":1}}
+  r JSON.MSET mset_repeat $ {{"x":1}} mset_repeat .x 2 mset_repeat $ {{"final":3}}
+  if {[r JSON.GET mset_repeat .] ne {{"final":3}}} { error "unexpected root after repeated replacement" }
+}
+
+test_assert "JSON.MSET rejects an uncreatable path atomically and preserves child-update TTL" {
+  r JSON.SET atomic_path $ {{"a":1}}
+  r PEXPIRE atomic_path 60000
+  if {![catch {r JSON.MSET atomic_path .a 2 atomic_path .missing.x 3} err]} { error "accepted missing parent" }
+  if {[r JSON.GET atomic_path .a] != 1} { error "partial MSET" }
+  r JSON.MSET atomic_path .a 2 atomic_path .b 4
+  if {[r PTTL atomic_path] <= 0 || [r JSON.GET atomic_path .b] != 4} { error "missing TTL or value" }
+}
+
+test_assert "JSONPath reply wrappers preserve depth-128 leaves and parser errors have ERR prefix" {
+  set nested "[string repeat {[} 128]7[string repeat {]} 128]"
+  r JSON.SET depth_reply $ $nested
+  if {[r JSON.GET depth_reply $] ne "\[$nested\]"} { error "truncated deep leaf" }
+  if {[string first $nested [r JSON.GET depth_reply $ {$.missing}]] == -1} { error "truncated multi-path reply" }
+  foreach cmd {{JSON.GET depth_reply {a b}} {JSON.SET depth_reply {$..} 1} {JSON.GET depth_reply $ {$..}}} {
+    if {![catch {r {*}$cmd} err] || ![string match "ERR *" $err]} { error "missing ERR prefix: $err" }
+  }
+}
 
 test_assert "JSON.MSET values correct" {
   set v1 [r JSON.GET mset1 .a]
@@ -949,6 +1061,13 @@ test "JSONPath filter negation !" {
   r JSON.GET p4doc {$.items[?(!(@.cat == 'a'))].name}
 } {["Gamma"]}
 
+test "JSONPath wildcard existence and rejected comparison writes" {
+  r JSON.SET wc $ {[{"a":1},{"":5},{},[null],[]]}
+  if {![catch {r JSON.DEL wc {$[?(@.* == 5)]}}]} {error "wildcard comparison accepted"}
+  if {[r JSON.DEL wc {$[?(@[*])]}] != 3} {error "wrong wildcard deletion count"}
+  r JSON.GET wc
+} {[{},[]]}
+
 test "JSONPath filter regex =~ case-insensitive" {
   r JSON.GET p4doc {$.items[?(@.name =~ /^alp/i)].name}
 } {["Alpha"]}
@@ -1116,6 +1235,23 @@ test_error "JSON.SET rejects combined depth > 128" {
   set p "\$[string repeat {.a} 80]"
   r JSON.SET depth_guard $p $graft
 } {ERR*depth*}
+
+test_assert "JSON.MSET rejects excessive combined depth before committing repeated keys" {
+  set doc "[string repeat {[} 80]1[string repeat {]} 80]"
+  set path "\$[string repeat {[0]} 80]"
+  set graft "[string repeat {[} 49]2[string repeat {]} 49]"
+  r JSON.SET mset_guard $ $doc
+  r JSON.SET mset_other $ 7
+  foreach cmd [list [list JSON.MSET mset_other $ 8 mset_guard $path $graft] \
+                    [list JSON.MSET mset_other $ $doc mset_other $path $graft]] {
+    if {![catch {r {*}$cmd} err] || ![string match "ERR *depth*" $err]} { error "depth not rejected: $err" }
+  }
+  r DEBUG RELOAD
+  if {[r JSON.GET mset_other .] ne "7" || [r JSON.GET mset_guard .] ne $doc} { error "partial MSET" }
+  r JSON.MSET mset_guard $path "[string repeat {[} 48]2[string repeat {]} 48]"
+  r DEBUG RELOAD
+  if {[string first 2 [r JSON.GET mset_guard .]] < 0} { error "legal boundary did not survive reload" }
+}
 
 test "JSONPath grouped OR without outer parens and bare filter" {
   r JSON.SET grp_flt $ {[{"a":1,"b":0},{"a":0,"b":2},{"a":0,"b":0}]}
@@ -1331,6 +1467,27 @@ test_assert "JSON.SET TryCreateAtLeafKey recursive path on nested CompactObj (no
 }
 
 # ============================================================
+test_assert "Restart native to COMPAT to native with a mixed snapshot" {
+  r JSON.SET native $ {{"n":1}}
+  r PEXPIRE native 90000
+  foreach mode {COMPAT {} COMPAT} {
+    r SAVE
+    catch {r SHUTDOWN NOSAVE}
+    catch {close $redis_fd}
+    after 200
+    start_redis $module_path $port {*}$mode
+    set redis_fd [redis_connect localhost $port]
+    if {[r TYPE native] ne "GmJsonDo-" || [r PTTL native] <= 0} {error "native type or TTL lost"}
+    if {![r EXISTS compat]} {
+      if {[r JSON.GET native] ne {{"n":1}}} {error "bad native import"}
+      r JSON.MSET native $.n 2 compat $ {{"n":3}}
+    } elseif {[r JSON.GET compat] ne {{"n":3}} || [r JSON.GET native] ne {{"n":2}}} {
+      error "bad mixed snapshot"
+    }
+    if {[r TYPE compat] ne "ReJSON-RL"} {error "compat type lost"}
+  }
+}
+
 # Cleanup & Summary
 # ============================================================
 

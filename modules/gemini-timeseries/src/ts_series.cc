@@ -224,6 +224,72 @@ void TimeSeries::EvictExpiredChunks() {
   }
 }
 
+namespace {
+
+// Rebuild in timestamp order. A late sample can change either endpoint
+// used to interpolate a neighbouring TWA bucket.
+struct RuleSlice {
+  BucketAccumulator bucket;
+  std::optional<Sample> before;
+  std::optional<Sample> after;
+};
+
+RuleSlice ReadRuleSlice(const TimeSeries& series, const CompactionRule& rule, int64_t ts) {
+  RuleSlice slice;
+  const auto start = ComputeBucketStart(ts, rule.align_ts, rule.bucket_duration);
+  slice.bucket.Reset(start, ComputeBucketEnd(start, rule.bucket_duration));
+  const auto min_ts = series.MinValidTimestamp();
+  size_t i = series.FindFirstChunkCovering(start);
+  if (i > 0) {
+    const auto& prior = series.ChunkAt(i - 1)->Summary();
+    if (prior.last_ts >= min_ts) slice.before = Sample{prior.last_ts, prior.last_val};
+  }
+  for (; i < series.ChunkCount() && !slice.after; ++i) {
+    series.ChunkAt(i)->ForEachSample([&](int64_t t, double v) {
+      if (t < min_ts) return true;
+      if (t < start) {
+        slice.before = Sample{t, v};
+      } else if (ComputeBucketStart(t, rule.align_ts, rule.bucket_duration) == start) {
+        slice.bucket.AddSample(t, v);
+      } else {
+        slice.after = Sample{t, v};
+        return false;
+      }
+      return true;
+    });
+  }
+  return slice;
+}
+
+void RefreshRule(const TimeSeries& series, CompactionRule& rule, int64_t ts,
+                 std::vector<CompactionFlush>* flushes) {
+  const auto open = ComputeBucketStart(series.LastTimestamp(), rule.align_ts, rule.bucket_duration);
+  auto apply = [&](const RuleSlice& slice) {
+    const auto& bucket = slice.bucket;
+    if (!bucket.count) return;
+    if (bucket.bucket_start == open) {
+      rule.open_bucket = bucket;
+      rule.has_open_bucket = true;
+      rule.has_prev_bucket_last = slice.before.has_value();
+      if (slice.before) rule.prev_bucket_last = *slice.before;
+    } else if (flushes) {
+      double value = bucket.Finalize(rule.agg_type, slice.before ? &*slice.before : nullptr,
+                                    slice.after ? &*slice.after : nullptr);
+      flushes->push_back({rule.dest_key, bucket.bucket_start, value});
+    }
+  };
+  const auto changed = ReadRuleSlice(series, rule, ts);
+  if (rule.agg_type == AggType::kTwa && changed.before && ts == changed.bucket.first_ts) {
+    apply(ReadRuleSlice(series, rule, changed.before->ts));
+  }
+  apply(changed);
+  if (rule.agg_type == AggType::kTwa && changed.after && ts == changed.bucket.last_ts) {
+    apply(ReadRuleSlice(series, rule, changed.after->ts));
+  }
+}
+
+}  // namespace
+
 AddStatus TimeSeries::AddSample(int64_t ts, double val, DuplicatePolicy override_policy,
                                 std::vector<CompactionFlush>* out_flushes) {
   if (!Empty()) {
@@ -232,8 +298,11 @@ AddStatus TimeSeries::AddSample(int64_t ts, double val, DuplicatePolicy override
       return AddStatus::kOlderThanRetention;
     }
 
-    // 2. Check IGNORE policy (only active if at least one threshold > 0)
-    if ((ignore_max_time_diff_ > 0 || ignore_max_val_diff_ > 0.0) && ts >= last_ts_) {
+    // IGNORE is specific to LAST series. Never suppress compaction buckets
+    // or an explicit non-LAST duplicate operation.
+    if (duplicate_policy_ == DuplicatePolicy::kLast && source_key_.empty() &&
+        (override_policy == DuplicatePolicy::kDefault || override_policy == DuplicatePolicy::kLast) &&
+        (ignore_max_time_diff_ > 0 || ignore_max_val_diff_ > 0.0) && ts >= last_ts_) {
       uint64_t dt = static_cast<uint64_t>(ts) - static_cast<uint64_t>(last_ts_);
       double dv = std::fabs(val - last_val_);
       bool val_within = (val == last_val_) || (!std::isnan(dv) && dv <= ignore_max_val_diff_);
@@ -365,14 +434,7 @@ AddStatus TimeSeries::AddSample(int64_t ts, double val, DuplicatePolicy override
     if (ts == last_ts_) {
       last_val_ = effective_val;
     }
-    if (inserted_new) {
-      for (auto& rule : rules_) {
-        CompactionFlush fl;
-        if (rule.OnSample(ts, val, &fl) && out_flushes) {
-          out_flushes->push_back(std::move(fl));
-        }
-      }
-    }
+    for (auto& rule : rules_) RefreshRule(*this, rule, ts, out_flushes);
   }
 
   return AddStatus::kOk;

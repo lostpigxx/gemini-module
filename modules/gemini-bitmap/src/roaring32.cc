@@ -170,96 +170,123 @@ bool Roaring32::Flip(uint32_t x) {
   return true;
 }
 
-uint64_t Roaring32::AddRange(uint32_t start, uint32_t end) {
-  if (start > end) return 0;
-  uint32_t hi_start = start >> 16;
-  uint32_t hi_end = end >> 16;
-  uint64_t total_added = 0;
-
-  for (uint32_t hi = hi_start; hi <= hi_end; hi++) {
-    uint16_t lo_s = (hi == hi_start) ? static_cast<uint16_t>(start & 0xFFFFU) : 0;
-    uint16_t lo_e = (hi == hi_end) ? static_cast<uint16_t>(end & 0xFFFFU) : 65535;
-    uint16_t key = static_cast<uint16_t>(hi);
-    uint32_t idx = FindKey(key);
-    if (idx < size_ && keys_[idx] == key) {
-      uint32_t added = containers_[idx].AddRange(lo_s, lo_e);
-      card_ += added;
-      total_added += added;
-    } else {
-      Container c = Container::MakeRange(lo_s, lo_e);
-      uint32_t added = c.Cardinality();
-      InsertAt(idx, key, std::move(c));
-      total_added += added;
-    }
-  }
-  return total_added;
+// Visit touched keys in increasing order. Move each untouched container once.
+template <class Visit>
+void Roaring32::MergeContainers(Visit visit) {
+  Roaring32 out;
+  uint32_t pos = 0;
+  auto carry = [&] {
+    out.AppendContainer(keys_[pos], std::move(containers_[pos]));
+    ++pos;
+  };
+  visit([&](uint16_t key, auto update) {
+    while (pos < size_ && keys_[pos] < key) carry();
+    Container c;
+    if (pos < size_ && keys_[pos] == key) c = std::move(containers_[pos++]);
+    update(c);
+    out.AppendContainer(key, std::move(c));
+  });
+  while (pos < size_) carry();
+  *this = std::move(out);
 }
 
-uint64_t Roaring32::RemoveRange(uint32_t start, uint32_t end) {
-  if (start > end || size_ == 0) return 0;
-  uint16_t hi_start = static_cast<uint16_t>(start >> 16);
-  uint16_t hi_end = static_cast<uint16_t>(end >> 16);
-  uint64_t total_removed = 0;
-
-  uint32_t idx = FindKey(hi_start);
-  while (idx < size_ && keys_[idx] <= hi_end) {
-    uint16_t key = keys_[idx];
-    uint16_t lo_s = (key == hi_start) ? static_cast<uint16_t>(start & 0xFFFFU) : 0;
-    uint16_t lo_e = (key == hi_end) ? static_cast<uint16_t>(end & 0xFFFFU) : 65535;
-    uint32_t removed = containers_[idx].RemoveRange(lo_s, lo_e);
-    card_ -= removed;
-    total_removed += removed;
-    if (containers_[idx].Empty()) {
-      for (uint32_t i = idx; i + 1 < size_; i++) {
-        keys_[i] = keys_[i + 1];
-        containers_[i] = std::move(containers_[i + 1]);
-      }
-      containers_[size_ - 1].~Container();
-      size_--;
-    } else {
-      idx++;
+void Roaring32::FlipSorted(const uint64_t* begin, const uint64_t* end) {
+  MergeContainers([&](auto apply) {
+    while (begin != end) {
+      uint64_t group = *begin >> 16;
+      apply(static_cast<uint16_t>(group), [&](Container& c) {
+        do {
+          c.Flip(static_cast<uint16_t>(*begin++));
+        } while (begin != end && (*begin >> 16) == group);
+      });
     }
+  });
+}
+
+void Roaring32::UpdateRange(uint32_t start, uint32_t end, bool flip) {
+  if (start > end) return;
+  if (flip && start == 0 && end == UINT32_MAX && card_ == (1ULL << 32)) {
+    Clear();
+    return;
   }
-  if (size_ == 0) Clear();
-  return total_removed;
+  const uint32_t first = start >> 16, last = end >> 16;
+  if (first == last) {
+    uint32_t idx = FindKey(first);
+    uint16_t lo = static_cast<uint16_t>(start), upper = static_cast<uint16_t>(end);
+    if (idx == size_ || keys_[idx] != first) {
+      InsertAt(idx, first, Container::MakeRange(lo, upper));
+      return;
+    }
+    auto& c = containers_[idx];
+    if (!flip) {
+      card_ += c.AddRange(lo, upper);
+      return;
+    }
+    if (c.Cardinality() == static_cast<uint32_t>(upper - lo) + 1 &&
+        c.RangeCardinality(lo, upper) == c.Cardinality()) {
+      RemoveRange(start, end);
+      return;
+    }
+    card_ = static_cast<uint64_t>(static_cast<int64_t>(card_) + c.FlipRange(lo, upper));
+    return;
+  }
+  MergeContainers([&](auto apply) {
+    for (uint32_t hi = first; hi <= last; ++hi) {
+      uint16_t lo = hi == first ? static_cast<uint16_t>(start) : 0;
+      uint16_t upper = hi == last ? static_cast<uint16_t>(end) : UINT16_MAX;
+      apply(static_cast<uint16_t>(hi), [&](Container& c) {
+        if (c.Empty()) c = Container::MakeRange(lo, upper);
+        else if (!flip) c.AddRange(lo, upper);
+        else if (lo == 0 && upper == UINT16_MAX && c.Cardinality() == 65536) c.Destroy();
+        else c.FlipRange(lo, upper);
+      });
+    }
+  });
+}
+
+uint64_t Roaring32::AddRange(uint32_t start, uint32_t end) {
+  uint64_t before = card_;
+  UpdateRange(start, end, false);
+  return card_ - before;
 }
 
 int64_t Roaring32::FlipRange(uint32_t start, uint32_t end) {
-  if (start > end) return 0;
-  uint32_t hi_start = start >> 16;
-  uint32_t hi_end = end >> 16;
-  int64_t total_delta = 0;
+  int64_t before = static_cast<int64_t>(card_);
+  UpdateRange(start, end, true);
+  return static_cast<int64_t>(card_) - before;
+}
 
-  for (uint32_t hi = hi_start; hi <= hi_end; hi++) {
-    uint16_t lo_s = (hi == hi_start) ? static_cast<uint16_t>(start & 0xFFFFU) : 0;
-    uint16_t lo_e = (hi == hi_end) ? static_cast<uint16_t>(end & 0xFFFFU) : 65535;
-    uint16_t key = static_cast<uint16_t>(hi);
-    uint32_t idx = FindKey(key);
-    if (idx < size_ && keys_[idx] == key) {
-      int64_t delta = containers_[idx].FlipRange(lo_s, lo_e);
-      if (delta >= 0) {
-        card_ += static_cast<uint64_t>(delta);
-      } else {
-        card_ -= static_cast<uint64_t>(-delta);
-      }
-      total_delta += delta;
-      if (containers_[idx].Empty()) {
-        for (uint32_t i = idx; i + 1 < size_; i++) {
-          keys_[i] = keys_[i + 1];
-          containers_[i] = std::move(containers_[i + 1]);
-        }
-        containers_[size_ - 1].~Container();
-        size_--;
-      }
-    } else {
-      Container c = Container::MakeRange(lo_s, lo_e);
-      uint32_t added = c.Cardinality();
-      InsertAt(idx, key, std::move(c));
-      total_delta += static_cast<int64_t>(added);
-    }
+uint64_t Roaring32::RemoveRange(uint32_t start, uint32_t end) {
+  if (start > end || !size_) return 0;
+  uint64_t before = card_;
+  if (start == 0 && end == UINT32_MAX) {
+    Clear();
+    return before;
   }
-  if (size_ == 0) Clear();
-  return total_delta;
+  uint32_t read = FindKey(start >> 16), write = read;
+  while (read < size_ && keys_[read] <= (end >> 16)) {
+    uint16_t key = keys_[read];
+    auto& c = containers_[read];
+    card_ -= c.RemoveRange(key == (start >> 16) ? static_cast<uint16_t>(start) : 0,
+                           key == (end >> 16) ? static_cast<uint16_t>(end) : UINT16_MAX);
+    if (!c.Empty()) {
+      if (read != write) {
+        keys_[write] = key;
+        containers_[write] = std::move(c);
+      }
+      ++write;
+    }
+    ++read;
+  }
+  if (read != write) {
+    while (read < size_) {
+      keys_[write] = keys_[read];
+      containers_[write++] = std::move(containers_[read++]);
+    }
+    while (size_ > write) containers_[--size_].~Container();
+    if (!size_) Clear();
+  }
+  return before - card_;
 }
 
 bool Roaring32::Contains(uint32_t x) const {

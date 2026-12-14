@@ -7,11 +7,52 @@
 
 using Row = std::unordered_map<std::string, std::string>;
 
+TEST(ExprLimitsTest, NestedCallsUnaryAndFlatArithmetic) {
+  std::string calls = "@v";
+  std::string sum = "1";
+  for (int i = 0; i < 150; ++i) {
+    calls = "abs(" + calls + ")";
+    sum += "+1";
+  }
+  for (const auto& input : {calls, std::string(80, '-') + "@v", sum}) {
+    ExprNode node;
+    std::string err;
+    EXPECT_FALSE(ParseExpr(input, node, err));
+    EXPECT_FALSE(err.empty());
+  }
+}
+
 static ExprValue Eval(const std::string& expr, const Row& row = {}) {
   ExprNode node;
   std::string err;
   EXPECT_TRUE(ParseExpr(expr, node, err)) << err;
   return EvalExpr(node, row);
+}
+
+TEST(ExprLimitsTest, SharedPatternSearch) {
+  Row row{{"v", std::string(65536, 'a')}, {"sep", std::string(8192, 'a') + "b"}};
+  EXPECT_EQ(Eval("contains(@v,@sep)", row).AsNumber(), 0);
+  EXPECT_EQ(Eval("split(@v,@sep,0)", row).AsString(), row.at("v"));
+  EXPECT_EQ(Eval(R"(contains("",""))").AsNumber(), 1);
+  EXPECT_EQ(Eval(R"(split("aaaaa","aa",2))").AsString(), "a");
+  EXPECT_EQ(Eval(R"(split("ababa","aba",1))").AsString(), "ba");
+}
+
+TEST(ExprLimitsTest, StringResultsAndDeadline) {
+  Row row{{"v", std::string(kMaxExprStringBytes, 'a')}};
+  ExprNode expr;
+  ExprValue value;
+  std::string err;
+  ASSERT_TRUE(ParseExpr(R"(replace(@v,"a","aa"))", expr, err));
+  EXPECT_FALSE(TryEvalExpr(expr, row, 0, value, err));
+  EXPECT_NE(err.find("1 MiB"), std::string::npos);
+  EXPECT_FALSE(TryEvalExpr(expr, row, 1, value, err));
+  EXPECT_EQ(err, "ERR query timeout");
+  ExprNode format;
+  ASSERT_TRUE(ParseExpr(R"(format("%sx",@v))", format, err));
+  EXPECT_FALSE(TryEvalExpr(format, row, 0, value, err));
+  EXPECT_EQ(Eval(R"(replace("aaaaa","aa","aaa"))").AsString(), "aaaaaaa");
+  EXPECT_EQ(Eval(R"(replace("aababa","aba",""))").AsString(), "aba");
 }
 
 static bool ParseFails(const std::string& expr) {

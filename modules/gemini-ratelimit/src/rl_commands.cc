@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <string>
 #include <string_view>
@@ -19,28 +20,33 @@ namespace {
 
 struct ChunkStageKey {
   int db = 0;
-  std::string key;
-  bool operator==(const ChunkStageKey& o) const { return db == o.db && key == o.key; }
+  uint64_t client = 0;
+  RmString key;
+  bool operator==(const ChunkStageKey& o) const { return client == o.client && db == o.db && key == o.key; }
 };
 
 struct ChunkStageKeyHash {
   size_t operator()(const ChunkStageKey& k) const {
-    return std::hash<int>{}(k.db) ^ (std::hash<std::string>{}(k.key) << 1);
+    return std::hash<int>{}(k.db) ^ (std::hash<std::string_view>{}(k.key) << 1) ^ k.client;
   }
 };
 
 struct ChunkStage {
   int64_t total = 0;
   int64_t next_idx = 0;
-  std::string buffer;
+  RmString buffer;
 };
 
-inline constexpr size_t kMaxStagedKeys = 1024;
+inline constexpr size_t kMaxStagedKeys = 16;
 inline constexpr int64_t kMaxLoadChunkTotal = 4096;
 inline constexpr size_t kMaxStagedPayloadBytes = 64 * 1024 * 1024;
 
-std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash>& GetChunkStaging() {
-  static std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> staging;
+using StagingMap = std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash,
+                                      std::equal_to<ChunkStageKey>,
+                                      RmAllocator<std::pair<const ChunkStageKey, ChunkStage>>>;
+
+StagingMap& GetChunkStaging() {
+  static StagingMap staging;
   return staging;
 }
 
@@ -351,15 +357,19 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 5) return RedisModule_WrongArity(ctx);
 
   int pos = 2;
-  int64_t key_ttl_ms = 0;
+  int64_t expire_at_ms = 0;
   if (pos < argc && EqIgnoreCase(ArgView(argv[pos]), "TTL")) {
-    if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &key_ttl_ms) || key_ttl_ms <= 0) {
+    int64_t key_ttl_ms = 0;
+    const int64_t now_ms = RedisModule_Milliseconds();
+    if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &key_ttl_ms) || key_ttl_ms <= 0 ||
+        key_ttl_ms > std::numeric_limits<int64_t>::max() - now_ms) {
       return RedisModule_ReplyWithError(ctx, "ERR invalid TTL");
     }
+    expire_at_ms = now_ms + key_ttl_ms;
     pos += 2;
   }
 
-  LimiterLimits limits = SnapshotLimiterLimits();
+  LimiterLimits limits = SnapshotLimiterLimits(ctx);
   std::vector<RuleConfig> parsed_rules;
   while (pos < argc) {
     if (!EqIgnoreCase(ArgView(argv[pos]), "RULE")) {
@@ -411,11 +421,10 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModule_ModuleTypeSetValue(key, RateLimitModuleType, lim);
-  int64_t expire_at_ms = 0;
-  if (key_ttl_ms > 0) {
-    int64_t now_ms = RedisModule_Milliseconds();
-    expire_at_ms = now_ms + key_ttl_ms;
-    RedisModule_SetExpire(key, static_cast<mstime_t>(key_ttl_ms));
+  if (expire_at_ms > 0 && RedisModule_SetAbsExpire(key, expire_at_ms) != REDISMODULE_OK) {
+    RedisModule_DeleteKey(key);
+    RedisModule_CloseKey(key);
+    return RedisModule_ReplyWithError(ctx, "ERR invalid TTL");
   }
   RedisModule_CloseKey(key);
 
@@ -431,7 +440,7 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   RedisModule_Replicate(ctx, "RL.CREATE", "v", rep_args.data(), rep_args.size());
   for (auto* s : owned) RedisModule_FreeString(ctx, s);
-  if (key_ttl_ms > 0) {
+  if (expire_at_ms > 0) {
     RedisModule_Replicate(ctx, "PEXPIREAT", "sl", argv[1], static_cast<long long>(expire_at_ms));
   }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
@@ -441,7 +450,7 @@ int CmdCreate(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 int CmdRuleSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 5) return RedisModule_WrongArity(ctx);
 
-  LimiterLimits limits = SnapshotLimiterLimits();
+  LimiterLimits limits = SnapshotLimiterLimits(ctx);
   int pos = 2;
   RuleConfig cfg;
   std::string err_msg;
@@ -631,10 +640,10 @@ int CmdAcquire(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   AcquireResult res;
-  RlErr err = lim->Acquire(costs, lease_id, lease_ttl_ms, now_ms, false, SnapshotLimiterLimits(), &res);
+  RlErr err = lim->Acquire(costs, lease_id, lease_ttl_ms, now_ms, false, SnapshotLimiterLimits(ctx), &res);
   int64_t effective_ttl_ms = lease_ttl_ms;
   if (err == RlErr::kOk && res.allowed && !lease_id.empty()) {
-    auto lit = lim->Leases().find(std::string(lease_id));
+    auto lit = lim->Leases().find(lease_id);
     if (lit != lim->Leases().end()) {
       effective_ttl_ms = std::max<int64_t>(1, lit->second.expire_ms - now_ms);
     }
@@ -950,7 +959,7 @@ int CmdThrottle(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RuleEvalResult ev;
-  RlErr err = lim->Throttle(limit, period_ms, burst, cost, now_ms, &ev, SnapshotLimiterLimits().max_rules);
+  RlErr err = lim->Throttle(limit, period_ms, burst, cost, now_ms, &ev, SnapshotLimiterLimits(ctx).max_rules);
   if (err != RlErr::kOk) {
     if (created) {
       lim->~QuotaLimiter();
@@ -1036,7 +1045,7 @@ int CmdPeek(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (costs.empty()) {
     for (const auto& r : lim->Rules()) {
-      costs.push_back(RuleCost{r.config.name, 0});
+      costs.push_back(RuleCost{std::string(r.config.name), 0});
     }
   }
   if (costs.empty()) {
@@ -1047,7 +1056,7 @@ int CmdPeek(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   AcquireResult res;
-  RlErr err = lim->Acquire(costs, "", 0, now_ms, true, SnapshotLimiterLimits(), &res);
+  RlErr err = lim->Acquire(costs, "", 0, now_ms, true, SnapshotLimiterLimits(ctx), &res);
   RedisModule_CloseKey(key);
   if (err != RlErr::kOk) {
     return RedisModule_ReplyWithError(ctx, RlErrToMessage(err));
@@ -1081,10 +1090,7 @@ int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   auto infos = lim->Inspect(now_ms);
-  size_t active_leases = 0;
-  for (const auto& [id, rec] : lim->Leases()) {
-    if (rec.expire_ms > now_ms) ++active_leases;
-  }
+  const size_t active_leases = lim->ActiveLeaseCountAt(now_ms);
   size_t mem_bytes = lim->MemoryUsage();
   RedisModule_CloseKey(key);
 
@@ -1130,10 +1136,25 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   int db = RedisModule_GetSelectedDb(ctx);
 
   auto& staging = GetChunkStaging();
-  ChunkStageKey sk{db, std::string(key_sv)};
+  const auto flags = RedisModule_GetContextFlags(ctx);
+  const bool replay = flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED);
+  const uint64_t client = replay ? 0 : RedisModule_GetClientId(ctx);
+  if (!replay && !client) return RedisModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK requires a client");
+  ChunkStageKey sk{db, client, RmString(key_sv)};
+  if (!replay) {
+    // Reserve a separate replay path so client buffers never block AOF or PSYNC.
+    size_t staged = chunk.size();
+    for (const auto& [key, value] : staging) {
+      if (key.client && !(idx == 0 && sk == key)) staged += value.buffer.size();
+    }
+    if (staged > kMaxStagedPayloadBytes) {
+      staging.erase(sk);
+      return RedisModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK staging budget exceeded");
+    }
+  }
 
   if (idx == 0) {
-    if (staging.find(sk) == staging.end() && staging.size() >= kMaxStagedKeys) {
+    if (!replay && staging.find(sk) == staging.end() && staging.size() >= kMaxStagedKeys) {
       return RedisModule_ReplyWithError(ctx, "ERR too many concurrent RL.LOADCHUNK staging keys");
     }
     ChunkStage st;
@@ -1162,13 +1183,14 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   auto it = staging.find(sk);
-  std::string full_payload = std::move(it->second.buffer);
+  RmString full_payload = std::move(it->second.buffer);
   staging.erase(it);
 
   void* raw = RMAlloc(sizeof(QuotaLimiter));
   if (!raw) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
   auto* lim = new (raw) QuotaLimiter();
-  RlErr err = DecodeLimiter(full_payload, lim);
+  const auto limits = SnapshotLimiterLimits(ctx);
+  RlErr err = DecodeLimiter(full_payload, lim, replay ? nullptr : &limits);
   if (err != RlErr::kOk) {
     lim->~QuotaLimiter();
     RMFree(lim);
@@ -1223,6 +1245,14 @@ int RegisterSingleKeyCmd(RedisModuleCtx* ctx, const char* name, RedisModuleCmdFu
 
 }  // namespace
 
+void DiscardRateLimitChunks(uint64_t client) {
+  auto& staging = GetChunkStaging();
+  for (auto it = staging.begin(); it != staging.end();) {
+    if (it->first.client == client) it = staging.erase(it);
+    else ++it;
+  }
+}
+
 void ClearRateLimitChunkStaging(int dbnum) {
   auto& staging = GetChunkStaging();
   if (dbnum < 0) {
@@ -1240,7 +1270,7 @@ void ClearRateLimitChunkStaging(int dbnum) {
 
 void SwapRateLimitChunkStaging(int db1, int db2) {
   auto& staging = GetChunkStaging();
-  std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> updated;
+  StagingMap updated;
   for (auto& [k, v] : staging) {
     ChunkStageKey nk = k;
     if (nk.db == db1) {
@@ -1287,8 +1317,12 @@ int RegisterRateLimitCommands(RedisModuleCtx* ctx) {
   if (RegisterSingleKeyCmd(ctx, "RL.INFO", CmdInfo, "readonly", -2, false, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.LOADCHUNK", CmdLoadChunk, "write deny-oom", 5, true, true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.LOADCHUNK", CmdLoadChunk, "write deny-oom admin", 5, true, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
+  }
+  if (RedisModule_SetCommandACLCategories && RedisModule_GetCommand) {
+    auto* cmd = RedisModule_GetCommand(ctx, "RL.LOADCHUNK");
+    if (!cmd || RedisModule_SetCommandACLCategories(cmd, "admin") != REDISMODULE_OK) return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;
 }

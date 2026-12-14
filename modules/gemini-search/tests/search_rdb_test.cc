@@ -73,10 +73,13 @@ static void Mock_EmitAOF(RedisModuleIO* /*io*/, const char* cmdname,
   g_emitted_aof.emplace_back(cmdname, std::move(args));
 }
 
+static int mock_context_flags = REDISMODULE_CTX_FLAGS_LOADING;
+
 class SearchRdbTestEnv : public ::testing::Environment {
  public:
   void SetUp() override {
     InstallMockRedisModuleIO();
+    RedisModule_GetContextFlags = [](RedisModuleCtx*) { return mock_context_flags; };
     RedisModule_CreateString = Mock_CreateString;
     RedisModule_FreeString = Mock_FreeString;
     RedisModule_StringPtrLen = Mock_StringPtrLen;
@@ -90,6 +93,7 @@ static auto* const gEnv [[maybe_unused]] =
 class SearchRdbTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    mock_context_flags = REDISMODULE_CTX_FLAGS_LOADING;
     ClearAllGlobalState();
     g_emitted_aof.clear();
   }
@@ -108,6 +112,34 @@ static void SaveIndex(MockRdbStream& stream, const std::string& name) {
 // =============================================================
 // Round-trip tests
 // =============================================================
+
+TEST_F(SearchRdbTest, LegacyAnchorRequiresServerLoadAndCannotReplaceAnIndex) {
+  IndexSpec spec;
+  spec.name = "legacy";
+  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {}));
+  auto original = GetIndexEntryShared(spec.name);
+  MockRdbStream stream;
+  SaveIndex(stream, spec.name);
+  stream.Rewind();
+  EXPECT_EQ(RdbLoadSearch(stream.IO(), kSearchEncVer), nullptr);
+  EXPECT_EQ(GetIndexEntryShared(spec.name), original);
+
+  EraseIndexEntry(spec.name);
+  mock_context_flags = 0;
+  stream.Rewind();
+  EXPECT_EQ(RdbLoadSearch(stream.IO(), kSearchEncVer), nullptr);
+  EXPECT_FALSE(GetIndexEntryShared(spec.name));
+
+  mock_context_flags = REDISMODULE_CTX_FLAGS_LOADING;
+  stream.Rewind();
+  void* anchor = RdbLoadSearch(stream.IO(), kSearchEncVer);
+  ASSERT_NE(anchor, nullptr);
+  EraseIndexEntry(spec.name);
+  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {}));
+  auto replacement = GetIndexEntryShared(spec.name);
+  FreeSearch(anchor);
+  EXPECT_EQ(GetIndexEntryShared(spec.name), replacement);
+}
 
 TEST_F(SearchRdbTest, RoundTripTagAndNumeric) {
   IndexSpec spec;
@@ -451,6 +483,7 @@ TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
 
   GetConfig()["DEFAULT_DIALECT"] = "1";
   GetConfig()["TIMEOUT"] = "1500";
+  GetConfig()["MINSTEMLEN"] = "65";  // Invalid legacy value.
 
   MockRdbStream stream;
   AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
@@ -483,6 +516,7 @@ TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
 
   EXPECT_EQ(GetConfig()["DEFAULT_DIALECT"], "1");
   EXPECT_EQ(GetConfig()["TIMEOUT"], "1500");
+  EXPECT_EQ(GetConfig()["MINSTEMLEN"], "3");
 }
 
 TEST_F(SearchRdbTest, AuxCorruptedStreamIsAtomicAndReturnsErr) {
@@ -559,6 +593,7 @@ TEST_F(SearchRdbTest, AuxV2ClusterMetadataAndHnswRoundTrip) {
   };
   ASSERT_TRUE(CreateIndexFromRdb("cluster_hnsw_idx", spec, docs));
   GetIndexEntry("cluster_hnsw_idx")->synonyms.Update("g1", {"alpha", "first"});
+  GetAliases()["cluster_hnsw_idx"] = "other_index";  // Legacy collision.
   GetAliases()["ch_alias"] = "cluster_hnsw_idx";
 
   MockRdbStream stream;
@@ -571,6 +606,7 @@ TEST_F(SearchRdbTest, AuxV2ClusterMetadataAndHnswRoundTrip) {
 
   ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
   EXPECT_EQ(GetPersistedSchemaEpoch(), 7777u);
+  EXPECT_EQ(GetAliases().count("cluster_hnsw_idx"), 0u);
   EXPECT_EQ(GetAliases()["ch_alias"], "cluster_hnsw_idx");
   ASSERT_EQ(GetPendingClusterRecoveries().size(), 1u);
   EXPECT_EQ(GetPendingClusterRecoveries()[0], "cluster_hnsw_idx");

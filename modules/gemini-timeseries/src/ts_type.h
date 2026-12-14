@@ -15,6 +15,8 @@ extern "C" {
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "ts_types.h"
 
@@ -55,6 +57,18 @@ size_t TimeSeriesMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t 
 void DigestTimeSeries(RedisModuleDigest* digest, void* value);
 void* CopyTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
 size_t FreeEffortTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
+// unlink2 runs on the main thread before the keyspace event, with no RedisModuleCtx.
+// Keep names only: the value may already be gone by the time we can open peers.
+struct RemovedSeries {
+  int db;
+  std::string name;
+  std::string source;
+  std::vector<std::string> destinations;
+};
+extern std::vector<RemovedSeries> removed_series;
+class TimeSeries;
+void ReconcileReload(RedisModuleCtx* ctx, const std::string& name, const TimeSeries& restored);
+
 void UnlinkTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
 int DefragTimeSeries(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
 

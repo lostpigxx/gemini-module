@@ -100,11 +100,11 @@ static int CmdInitbydim(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     return RedisModule_ReplyWithError(ctx, "ERR key already exists");
   }
 
-  if (RejectIfExceedsMaxMemory(
-          ctx, static_cast<uint64_t>(width) * static_cast<uint64_t>(depth) * sizeof(uint64_t))) {
-    return REDISMODULE_OK;
-  }
-  auto maybeSketch = CmsSketch::Create(static_cast<uint32_t>(width), static_cast<uint32_t>(depth));
+  CreationBudget budget(ctx);
+  auto maybeSketch = budget.Create([&] {
+    return CmsSketch::Create(static_cast<uint32_t>(width), static_cast<uint32_t>(depth));
+  });
+  if (budget.Rejected()) return REDISMODULE_OK;
   if (!SetKeyValue(ctx, key, std::move(maybeSketch))) return REDISMODULE_OK;
 
   RedisModule_ReplicateVerbatim(ctx);
@@ -130,7 +130,11 @@ static int CmdInitbyprob(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
     return RedisModule_ReplyWithError(ctx, "ERR key already exists");
   }
 
-  auto maybeSketch = CmsSketch::CreateByProb(error, probability);
+  CreationBudget budget(ctx);
+  auto maybeSketch = budget.Create([&] {
+    return CmsSketch::CreateByProb(error, probability);
+  });
+  if (budget.Rejected()) return REDISMODULE_OK;
   if (!maybeSketch) {
     return RedisModule_ReplyWithError(ctx, "ERR invalid error/probability values");
   }
@@ -344,7 +348,11 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
       return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
     }
-    auto* sketch = CmsDeserializeChunk(data, dataLen);
+    CreationBudget budget(ctx);
+    auto* sketch = budget.Create([&] {
+      return CmsDeserializeChunk(data, dataLen);
+    });
+    if (budget.Rejected()) return REDISMODULE_OK;
     if (!sketch) {
       return RedisModule_ReplyWithError(ctx, "ERR corrupted payload");
     }
@@ -368,7 +376,11 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
       return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
     }
-    auto* sketch = CmsDeserializeHeaderOnly(data, dataLen);
+    CreationBudget budget(ctx);
+    auto* sketch = budget.Create([&] {
+      return CmsDeserializeHeaderOnly(data, dataLen);
+    });
+    if (budget.Rejected()) return REDISMODULE_OK;
     if (!sketch) {
       return RedisModule_ReplyWithError(ctx, "ERR corrupted header payload");
     }

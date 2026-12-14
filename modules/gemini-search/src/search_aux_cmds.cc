@@ -1,6 +1,7 @@
 #include "cluster_coordinator.h"
 #include "cluster_topology.h"
 #include "search_internal.h"
+#include "search_config.h"
 #include "suggest_dict.h"
 
 #include <algorithm>
@@ -25,6 +26,10 @@ bool ApplyLocalSuggestCommand(const std::string& cmd_name,
   if (MatchArg(cmd_name, "FT.SUGADD")) {
     if (args.size() < 3) {
       resp.error_msg = "ERR wrong number of arguments for 'FT.SUGADD' command";
+      return false;
+    }
+    if (args[1].size() > SuggestDict::kMaxSuggestionBytes) {
+      resp.error_msg = "ERR suggestion exceeds maximum length";
       return false;
     }
     char* ep = nullptr;
@@ -119,6 +124,9 @@ int FtSugAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   RedisModule_AutoMemory(ctx);
 
   std::string dict_name(ArgView(argv[1]));
+  if (ArgView(argv[2]).size() > SuggestDict::kMaxSuggestionBytes) {
+    return RedisModule_ReplyWithError(ctx, "ERR suggestion exceeds maximum length");
+  }
   std::string score_str(ArgView(argv[3]));
   char* ep = nullptr;
   double score_check = std::strtod(score_str.c_str(), &ep);
@@ -294,7 +302,13 @@ bool ApplyLocalSynUpdate(const std::vector<std::string>& args, std::string& err_
     return false;
   }
   std::unique_lock<std::shared_mutex> idx_lk(it->second->Mutex());
-  std::vector<std::string> terms(args.begin() + 2, args.end());
+  // Synonyms expand at query time, so no initial scan is required.
+  const size_t first = MatchArg(args[2], "SKIPINITIALSCAN") ? 3 : 2;
+  if (first == args.size()) {
+    err_out = "ERR FT.SYNUPDATE requires at least one term";
+    return false;
+  }
+  std::vector<std::string> terms(args.begin() + first, args.end());
   it->second->synonyms.Update(args[1], terms);
   return true;
 }
@@ -389,10 +403,12 @@ int FtDictDumpCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   return REDISMODULE_OK;
 }
 
-// FT.SYNUPDATE <index> <group_id> <term> [term ...]
+// FT.SYNUPDATE <index> <group_id> [SKIPINITIALSCAN] <term> [term ...]
 int FtSynUpdateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                int argc) {
-  if (argc < 4) return RedisModule_WrongArity(ctx);
+  if (argc < 4 || (argc == 4 && MatchArg(ArgView(argv[3]), "SKIPINITIALSCAN"))) {
+    return RedisModule_WrongArity(ctx);
+  }
   RedisModule_AutoMemory(ctx);
 
   std::vector<std::string> args;
@@ -743,38 +759,12 @@ int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
             ctx, "ERR DEFAULT_SCORER must be BM25, TFIDF, TFIDF.DOCNORM, DISMAX, or DOCSCORE");
       }
       val = up;
-    } else if (param == "DEFAULT_DIALECT") {
-      char* ep = nullptr;
-      long long v = std::strtoll(val.c_str(), &ep, 10);
-      if (val.empty() || *ep != '\0' || v < 1 || v > 4) {
-        return RedisModule_ReplyWithError(ctx, "ERR DEFAULT_DIALECT must be an integer in [1, 4]");
-      }
     } else if (param == "ON_TIMEOUT") {
       if (MatchArg(val, "FAIL")) val = "FAIL";
       else if (MatchArg(val, "RETURN")) val = "RETURN";
       else return RedisModule_ReplyWithError(ctx, "ERR ON_TIMEOUT must be FAIL or RETURN");
-    } else if (param == "TIMEOUT" || param == "MAXSEARCHRESULTS" ||
-               param == "ASYNC_MIN_DOCS" || param == "BG_INDEX_MIN_KEYS" ||
-               param == "BG_INDEX_TICK_MS") {
-      char* ep = nullptr;
-      long long v = std::strtoll(val.c_str(), &ep, 10);
-      if (val.empty() || *ep != '\0' || v < 0) {
-        return RedisModule_ReplyWithError(ctx, "ERR parameter must be a non-negative integer");
-      }
-    } else if (param == "MAXEXPANSIONS" || param == "MINSTEMLEN" ||
-               param == "BG_INDEX_BATCH_KEYS" || param == "CLUSTER_QUERY_TIMEOUT_MS" ||
-               param == "CLUSTER_MAX_SCATTER_LIMIT" || param == "CLUSTER_AGG_MAX_GROUPS") {
-      char* ep = nullptr;
-      long long v = std::strtoll(val.c_str(), &ep, 10);
-      if (val.empty() || *ep != '\0' || v <= 0) {
-        return RedisModule_ReplyWithError(ctx, "ERR parameter must be a positive integer");
-      }
-    } else if (param == "CLUSTER_RPC_PORT_OFFSET") {
-      char* ep = nullptr;
-      long long v = std::strtoll(val.c_str(), &ep, 10);
-      if (val.empty() || *ep != '\0' || v < 0 || v > 50000) {
-        return RedisModule_ReplyWithError(ctx, "ERR CLUSTER_RPC_PORT_OFFSET must be in [0, 50000]");
-      }
+    } else if (!SearchNumericValueInRange(param, val)) {
+      return RedisModule_ReplyWithError(ctx, "ERR numeric config parameter out of range");
     } else if (param == "CLUSTER_ENABLED" || param == "CLUSTER_BM25_DFS") {
       if (val == "1" || MatchArg(val, "TRUE") || MatchArg(val, "YES")) {
         val = "1";

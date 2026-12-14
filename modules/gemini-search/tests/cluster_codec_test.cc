@@ -383,6 +383,20 @@ TEST(ClusterCodecTest, DdlAndSchemaSyncPayloadsRoundTrip) {
   EXPECT_EQ(ddl_req_out.cmd_name, ddl_req.cmd_name);
   EXPECT_EQ(ddl_req_out.args, ddl_req.args);
   EXPECT_EQ(ddl_req_out.flags, ddl_req.flags);
+  for (auto phase : {kDdlPrepare, kDdlCommit, kDdlAbort}) {
+    ddl_req.flags = phase;
+    ddl_req.transaction = 93;
+    ddl_req.schema_digest = 12345;
+    ddl_req.deadline_ms = 123456789;
+    EncodeDdlRequest(ddl_req, ddl_req_buf);
+    ASSERT_TRUE(DecodeDdlRequest(ddl_req_buf, ddl_req_out));
+    EXPECT_EQ(ddl_req_out.flags, phase);
+    EXPECT_EQ(ddl_req_out.transaction, 93u);
+    EXPECT_EQ(ddl_req_out.schema_digest, 12345u);
+    EXPECT_EQ(ddl_req_out.deadline_ms, 123456789);
+    ddl_req_buf.pop_back();
+    EXPECT_FALSE(DecodeDdlRequest(ddl_req_buf, ddl_req_out));
+  }
 
   RpcDdlResponse ddl_resp{true, 3, 4242, ""};
   std::string ddl_resp_buf;
@@ -402,6 +416,11 @@ TEST(ClusterCodecTest, DdlAndSchemaSyncPayloadsRoundTrip) {
   ASSERT_TRUE(DecodeSchemaSyncRequest(sync_req_buf, sync_req_out));
   EXPECT_EQ(sync_req_out.requester_node_id, sync_req.requester_node_id);
   EXPECT_EQ(sync_req_out.local_schema_epoch, 10u);
+  EXPECT_EQ(sync_req_out.schema_digest, 0u);
+  sync_req.schema_digest = 9901;
+  EncodeSchemaSyncRequest(sync_req, sync_req_buf);
+  ASSERT_TRUE(DecodeSchemaSyncRequest(sync_req_buf, sync_req_out));
+  EXPECT_EQ(sync_req_out.schema_digest, 9901u);
 
   RpcSchemaSyncResponse sync_resp;
   sync_resp.schema_epoch = 99;
@@ -514,6 +533,7 @@ TEST(ClusterCodecTest, SearchPhase1AndFetchDocsRoundTripAndFuzz) {
   p1_req.verbatim = false;
   p1_req.nostopwords = true;
   p1_req.inorder = true;
+  p1_req.has_slop = true;
   p1_req.slop = 2;
   p1_req.dialect = 2;
   p1_req.scorer = 1;
@@ -548,6 +568,19 @@ TEST(ClusterCodecTest, SearchPhase1AndFetchDocsRoundTripAndFuzz) {
   EXPECT_TRUE(std::isinf(p1_req_out.numeric_filters[0].min));
   EXPECT_TRUE(p1_req_out.has_geofilter);
   EXPECT_DOUBLE_EQ(p1_req_out.geofilter_radius, 10.5);
+  EXPECT_TRUE(p1_req_out.has_slop);
+  EXPECT_EQ(p1_req_out.slop, 2);
+  for (bool enabled : {true, false}) {
+    auto zero = p1_req;
+    zero.has_slop = enabled;
+    zero.slop = 0;
+    std::string encoded;
+    EncodeSearchPhase1Request(zero, encoded);
+    RpcSearchPhase1Request decoded;
+    ASSERT_TRUE(DecodeSearchPhase1Request(encoded, decoded));
+    EXPECT_EQ(decoded.has_slop, enabled);
+    EXPECT_EQ(decoded.slop, 0);
+  }
 
   RpcSearchPhase1Response p1_resp;
   p1_resp.ok = true;
@@ -723,6 +756,17 @@ TEST(ClusterCodecTest, Phase69PayloadsAndClusterHashSlotRoundTrip) {
   EXPECT_EQ(info_resp_out.num_docs, 500u);
   EXPECT_TRUE(info_resp_out.bg_indexing);
   EXPECT_DOUBLE_EQ(info_resp_out.percent_indexed, 0.50);
+  EXPECT_EQ(info_resp_out.failures.vector, 0u);
+  info_resp.failures = {255, 3, 5};
+  std::string extended;
+  EncodeInfoStatsResponse(info_resp, extended);
+  ASSERT_TRUE(DecodeInfoStatsResponse(extended, info_resp_out));
+  EXPECT_EQ(info_resp_out.failures.vector, 255u);
+  EXPECT_EQ(info_resp_out.failures.geo, 3u);
+  EXPECT_EQ(info_resp_out.failures.shape, 5u);
+  for (size_t n = info_resp_buf.size() + 1; n < extended.size(); ++n) {
+    EXPECT_FALSE(DecodeInfoStatsResponse(extended.substr(0, n), info_resp_out));
+  }
 
   // TagVals
   RpcTagValsRequest tv_req{"idx_tv", "tags"};

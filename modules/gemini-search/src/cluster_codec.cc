@@ -556,6 +556,11 @@ void EncodeDdlRequest(const RpcDdlRequest& req, std::string& out) {
   w.WriteString(req.cmd_name);
   w.WriteStringVec(req.args);
   w.WriteU32(req.flags);
+  if (req.flags & (kDdlPrepare | kDdlCommit | kDdlAbort)) {
+    w.WriteU64(req.transaction);
+    w.WriteU64(req.schema_digest);
+    w.WriteI64(req.deadline_ms);
+  }
   out = w.TakeBuffer();
 }
 
@@ -566,6 +571,9 @@ bool DecodeDdlRequest(std::string_view data, RpcDdlRequest& out) {
   if (!r.ReadString(out.cmd_name, kMaxDdlCmdBytes) || out.cmd_name.empty()) return false;
   if (!r.ReadStringVec(out.args, kMaxDdlArgs, kMaxRpcPayloadBytes)) return false;
   if (!r.ReadU32(out.flags)) return false;
+  if (out.flags & (kDdlPrepare | kDdlCommit | kDdlAbort)) {
+    if (!r.ReadU64(out.transaction) || !r.ReadU64(out.schema_digest) || !r.ReadI64(out.deadline_ms)) return false;
+  }
   return r.AtEnd();
 }
 
@@ -740,6 +748,7 @@ void EncodeSchemaSyncRequest(const RpcSchemaSyncRequest& req, std::string& out) 
   BinaryWriter w(64);
   w.WriteString(req.requester_node_id);
   w.WriteU64(req.local_schema_epoch);
+  if (req.schema_digest) w.WriteU64(req.schema_digest);
   out = w.TakeBuffer();
 }
 
@@ -747,6 +756,8 @@ bool DecodeSchemaSyncRequest(std::string_view data, RpcSchemaSyncRequest& out) {
   BinaryReader r(data);
   if (!r.ReadString(out.requester_node_id, kMaxNodeIdBytes)) return false;
   if (!r.ReadU64(out.local_schema_epoch)) return false;
+  out.schema_digest = 0;
+  if (!r.AtEnd() && !r.ReadU64(out.schema_digest)) return false;
   return r.AtEnd();
 }
 
@@ -873,7 +884,9 @@ void EncodeSearchPhase1Request(const RpcSearchPhase1Request& req, std::string& o
   w.WriteBool(req.verbatim);
   w.WriteBool(req.nostopwords);
   w.WriteBool(req.inorder);
-  w.WriteVarInt(static_cast<int64_t>(req.slop));
+  // Preserve the legacy wire encoding for omitted and positive SLOP.
+  // An explicit zero uses the previously invalid value -1.
+  w.WriteVarInt(req.has_slop && req.slop == 0 ? -1 : static_cast<int64_t>(req.slop));
   w.WriteVarInt(static_cast<int64_t>(req.dialect));
   w.WriteU8(req.scorer);
   w.WriteBool(req.has_language);
@@ -930,9 +943,10 @@ bool DecodeSearchPhase1Request(std::string_view data, RpcSearchPhase1Request& ou
       !r.ReadBool(out.nostopwords) || !r.ReadBool(out.inorder)) {
     return false;
   }
-  if (!r.ReadVarInt(slop) || slop < 0 || slop > 1000000) return false;
+  if (!r.ReadVarInt(slop) || slop < -1 || slop > 1000000) return false;
   if (!r.ReadVarInt(dialect) || dialect < 0 || dialect > 100) return false;
-  out.slop = static_cast<int32_t>(slop);
+  out.has_slop = slop != 0;
+  out.slop = slop == -1 ? 0 : static_cast<int32_t>(slop);
   out.dialect = static_cast<int32_t>(dialect);
   if (!r.ReadU8(out.scorer)) return false;
   if (!r.ReadBool(out.has_language)) return false;
@@ -1312,6 +1326,12 @@ void EncodeInfoStatsResponse(const RpcInfoStatsResponse& resp, std::string& out)
   w.WriteVarUint(resp.cursor_idle);
   w.WriteVarUint(resp.cursor_total_created);
   w.WriteVarUint(resp.cursor_total_expired);
+  // Keep the original encoding when there are no field errors.
+  if (resp.failures.vector || resp.failures.geo || resp.failures.shape) {
+    w.WriteVarUint(resp.failures.vector);
+    w.WriteVarUint(resp.failures.geo);
+    w.WriteVarUint(resp.failures.shape);
+  }
   out = w.TakeBuffer();
 }
 
@@ -1328,7 +1348,9 @@ bool DecodeInfoStatsResponse(std::string_view data, RpcInfoStatsResponse& out) {
       !r.ReadVarUint(out.cursor_total_expired)) {
     return false;
   }
-  return r.AtEnd();
+  if (r.AtEnd()) return true;  // Legacy shard or no failures.
+  return r.ReadVarUint(out.failures.vector) && r.ReadVarUint(out.failures.geo) &&
+         r.ReadVarUint(out.failures.shape) && r.AtEnd();
 }
 
 void EncodeTagValsRequest(const RpcTagValsRequest& req, std::string& out) {

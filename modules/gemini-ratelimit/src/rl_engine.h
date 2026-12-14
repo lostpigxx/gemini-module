@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <queue>
 #include <string>
 #include <string_view>
@@ -10,6 +11,14 @@
 #include "rl_types.h"
 
 namespace gemini_ratelimit {
+
+struct LeaseHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view id) const noexcept { return std::hash<std::string_view>{}(id); }
+};
+
+using LeaseMap = std::unordered_map<RmString, LeaseRecord, LeaseHash, std::equal_to<>,
+                                    RmAllocator<std::pair<const RmString, LeaseRecord>>>;
 
 class QuotaLimiter {
  public:
@@ -40,7 +49,7 @@ class QuotaLimiter {
   RlErr Settle(std::string_view lease_id, SettleMode mode, const std::vector<SettleItem>& items, int64_t now_ms,
                SettleResult* out);
 
-  // Early release of an active lease; if refund_all is true, refunds all reserved non-concurrency costs.
+  // Release an active lease and optionally refund outstanding non-concurrency costs.
   RlErr Release(std::string_view lease_id, bool refund_all, int64_t now_ms, SettleResult* out);
 
   // Extend an active lease's TTL to now_ms + new_ttl_ms.
@@ -54,11 +63,12 @@ class QuotaLimiter {
   std::vector<RuleInfo> Inspect(int64_t now_ms) const;
 
   // Accessors for codec / testing / module callbacks.
-  const std::vector<Rule>& Rules() const { return rules_; }
-  const std::unordered_map<std::string, LeaseRecord>& Leases() const { return leases_; }
+  const RmVector<Rule>& Rules() const { return rules_; }
+  const LeaseMap& Leases() const { return leases_; }
   uint64_t NextLeaseSeq() const { return next_lease_seq_; }
   size_t RuleCount() const { return rules_.size(); }
   size_t ActiveLeaseCount() const { return leases_.size(); }
+  size_t ActiveLeaseCountAt(int64_t now_ms) const;
   size_t MemoryUsage() const;
 
   // Used by codec decoder to restore exact persisted state.
@@ -71,7 +81,7 @@ class QuotaLimiter {
   struct ExpiryEntry {
     int64_t expire_ms = 0;
     uint64_t seq = 0;
-    std::string lease_id;
+    RmString lease_id;
 
     bool operator>(const ExpiryEntry& other) const {
       if (expire_ms != other.expire_ms) return expire_ms > other.expire_ms;
@@ -81,16 +91,29 @@ class QuotaLimiter {
 
   int FindRuleIndex(std::string_view name) const;
   void RebuildExpiryHeap();
-  int64_t EarliestConcurrencyExpiry(std::string_view rule_name, int64_t now_ms) const;
-  int64_t LatestConcurrencyExpiry(std::string_view rule_name, int64_t now_ms) const;
+  void IndexLease(const LeaseRecord& lease, int direction);
+  void RebuildLeaseIndexes();
+  void ReadConcurrency(Rule& rule, int64_t now_ms, int64_t& earliest, int64_t& latest) const;
 
   static void EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, int64_t earliest_conc_exp,
                            int64_t latest_conc_exp, RuleEvalResult* eval_out, RuleState* next_state);
-  static int64_t ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t* remaining_out);
+  static int64_t ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t acquired_ms,
+                                 int64_t reserved, int64_t* remaining_out);
 
-  std::vector<Rule> rules_;
-  std::unordered_map<std::string, LeaseRecord> leases_;
-  std::priority_queue<ExpiryEntry, std::vector<ExpiryEntry>, std::greater<ExpiryEntry>> expiry_heap_;
+  struct ExpiryHeap : std::priority_queue<ExpiryEntry, RmVector<ExpiryEntry>, std::greater<ExpiryEntry>> {
+    size_t id_bytes = 0;
+    void Push(ExpiryEntry entry);
+    void Pop();
+    size_t Bytes() const { return c.capacity() * sizeof(ExpiryEntry) + id_bytes; }
+  };
+  using Expiries = std::map<int64_t, __int128, std::less<>, RmAllocator<std::pair<const int64_t, __int128>>>;
+  using SlotExpiries = std::map<RmString, Expiries, std::less<>, RmAllocator<std::pair<const RmString, Expiries>>>;
+  Expiries lease_expiries_;
+  SlotExpiries slot_expiries_;
+  size_t lease_bytes_ = 0;
+  RmVector<Rule> rules_;
+  LeaseMap leases_;
+  ExpiryHeap expiry_heap_;
   uint64_t next_lease_seq_ = 1;
 };
 

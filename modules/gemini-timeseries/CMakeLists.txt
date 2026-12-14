@@ -54,17 +54,22 @@ if(GTest_FOUND)
   target_compile_definitions(ts_core_test_lib PUBLIC REDIS_TIMESERIES_TESTING)
   target_compile_options(ts_core_test_lib PRIVATE -Wall -Wextra -Wpedantic)
 
-  foreach(t ts_gorilla_test ts_series_test ts_aggregation_test ts_label_index_test ts_fuzz_test)
+  set(test_binaries ts_gorilla_test ts_series_test ts_aggregation_test ts_label_index_test ts_fuzz_test)
+  foreach(t IN LISTS test_binaries)
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
     target_link_libraries(${t} PRIVATE ts_core_test_lib GTest::gtest_main)
+    gemini_register_test(${t})
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   endforeach()
 
   # Scope ts_type.cc and redis_module_api strictly to ts_rdb_test (cross-platform GNU ld hygiene)
   add_executable(ts_rdb_test EXCLUDE_FROM_ALL tests/ts_rdb_test.cc src/ts_type.cc)
   target_link_libraries(ts_rdb_test PRIVATE ts_core_test_lib redis_module_api GTest::gtest_main)
+  gemini_register_test(ts_rdb_test)
+  list(APPEND test_binaries ts_rdb_test)
   target_compile_options(ts_rdb_test PRIVATE -Wall -Wextra -Wpedantic)
 
+  add_custom_target(timeseries_test_binaries DEPENDS ${test_binaries})
   add_custom_target(timeseries_test
     COMMAND ts_gorilla_test --gtest_color=yes
     COMMAND ts_series_test --gtest_color=yes
@@ -72,7 +77,6 @@ if(GTest_FOUND)
     COMMAND ts_label_index_test --gtest_color=yes
     COMMAND ts_rdb_test --gtest_color=yes
     COMMAND ts_fuzz_test --gtest_color=yes
-    DEPENDS ts_gorilla_test ts_series_test ts_aggregation_test
-            ts_label_index_test ts_rdb_test ts_fuzz_test
+    DEPENDS ${test_binaries}
   )
 endif()

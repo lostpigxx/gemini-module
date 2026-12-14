@@ -1,3 +1,4 @@
+#include "cluster_coordinator.h"
 #include "cluster_topology.h"
 #include "search_internal.h"
 #include "search_rdb.h"
@@ -147,15 +148,33 @@ void OnSearchShutdownEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/,
 
 }  // namespace
 
+// Choose a single expiry writer among the primaries that actually receive
+// scatter queries. Fail closed while ownership or schema freshness is uncertain.
+static bool CanExpireTemporaryIndexes() {
+  auto& mgr = gemini_search::ClusterManager::Instance();
+  if (!mgr.IsClusterMode()) return true;
+  const auto topo = mgr.GetTopology();
+  if (!mgr.IsClusterEnabled() || !topo || !topo->has_slot_map) return false;
+  const gemini_search::ShardNodeInfo* owner = nullptr;
+  for (const auto& node : topo->masters) {
+    if (!node.owns_slots) continue;
+    if (!node.is_healthy || node.schema_epoch > mgr.GetSchemaEpoch()) return false;
+    if (!owner || node.node_id < owner->node_id) owner = &node;
+  }
+  return owner && owner->is_myself;
+}
+
 static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   int64_t now_ms = NowMs();
 
   // 1. Purge idle aggregation cursors
   PurgeExpiredCursors(now_ms);
 
-  // 2. Drop expired TEMPORARY indices
+  // Replica reads must not independently extend or expire an index.
+  const int flags = RedisModule_GetContextFlags(ctx);
   std::vector<std::string> expired;
-  {
+  if ((flags & REDISMODULE_CTX_FLAGS_MASTER) && !(flags & REDISMODULE_CTX_FLAGS_LOADING) &&
+      !gemini_search::HasDdlReservation() && CanExpireTemporaryIndexes()) {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
     for (const auto& [name, entry_ptr] : GetIndices()) {
       if (!entry_ptr) continue;
@@ -169,33 +188,19 @@ static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
     }
   }
   for (const auto& name : expired) {
-    StopBackgroundIndexing(ctx, name);
-    {
-      std::unique_lock<std::shared_mutex> lk(GetIndicesMutex());
-      GetIndices().erase(name);
-    }
-    {
-      std::unique_lock<std::shared_mutex> alk(GetAliasesMutex());
-      auto& aliases = GetAliases();
-      for (auto ait = aliases.begin(); ait != aliases.end(); ) {
-        if (ait->second == name) ait = aliases.erase(ait);
-        else ++ait;
+    std::string err;
+    const bool cluster = gemini_search::ClusterManager::Instance().IsClusterMode();
+    if (ApplyLocalDropIndex(ctx, {name}, cluster, false, err)) {
+      // No DD: expiration only removes the index, aliases and cursors.
+      ReplicateDdlCommand(ctx, "FT.DROPINDEX", {name});
+      if (cluster) {
+        SetPersistedSchemaEpoch(gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
       }
-    }
-    if (SearchModuleType && !gemini_search::ClusterManager::Instance().IsClusterMode()) {
-      RedisModuleString* kstr = RedisModule_CreateString(ctx, name.data(), name.size());
-      auto* key = static_cast<RedisModuleKey*>(
-          RedisModule_OpenKey(ctx, kstr, REDISMODULE_READ | REDISMODULE_WRITE));
-      if (key) {
-        if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_MODULE &&
-            RedisModule_ModuleTypeGetType(key) == SearchModuleType) {
-          RedisModule_DeleteKey(key);
-        }
-        RedisModule_CloseKey(key);
-      }
-      RedisModule_FreeString(ctx, kstr);
     }
   }
+
+  auto& mgr = gemini_search::ClusterManager::Instance();
+  if (!expired.empty() && mgr.IsClusterMode()) mgr.BroadcastHello(ctx, false);
 
   if (RedisModule_CreateTimer) {
     RedisModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
@@ -249,11 +254,23 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
     }
   }
 
+  // Bind the fixed document key and command permission to the same ACL selector.
+  RedisModuleCommandKeySpec specs[2] = {};
+  specs[0].flags = REDISMODULE_CMD_KEY_RM | REDISMODULE_CMD_KEY_DELETE;
+  specs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
+  specs[0].bs.index.pos = 2;
+  specs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
+  specs[0].fk.range.keystep = 1;
+  RedisModuleCommandInfo info = {};
+  info.version = REDISMODULE_COMMAND_INFO_VERSION;
+  info.arity = -3;
+  info.key_specs = specs;
+  auto* del = RedisModule_GetCommand(ctx, "FT.DEL");
+  if (!del || RedisModule_SetCommandInfo(del, &info) != REDISMODULE_OK) return REDISMODULE_ERR;
+
   if (RedisModule_SubscribeToKeyspaceEvents(
           ctx,
-          REDISMODULE_NOTIFY_HASH | REDISMODULE_NOTIFY_GENERIC |
-          REDISMODULE_NOTIFY_MODULE | REDISMODULE_NOTIFY_EXPIRED |
-          REDISMODULE_NOTIFY_EVICTED,
+          REDISMODULE_NOTIFY_ALL,
           OnKeyspaceEvent) == REDISMODULE_ERR) {
     RedisModule_Log(ctx, "warning", "Failed to subscribe to keyspace events");
   }

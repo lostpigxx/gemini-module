@@ -1,5 +1,6 @@
 #include "cluster_topology.h"
 #include "search_internal.h"
+#include "search_rdb.h"
 
 #include <algorithm>
 #include <cstring>
@@ -312,6 +313,7 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
                                  bool schedule_on_moved = true) {
   std::unordered_map<std::string, std::string> doc_fields;
 
+  gemini_search::FieldFailures malformed;
   for (auto& fspec : entry.spec.fields) {
     const std::string& path =
         fspec.json_path.empty() ? fspec.name : fspec.json_path;
@@ -362,7 +364,9 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
     const char* data = RedisModule_CallReplyStringPtr(reply, &len);
     std::string raw = (data && len > 0) ? std::string(data, len) : std::string();
     RedisModule_FreeCallReply(reply);
-    if (raw.empty()) continue;
+    // JSONPath wraps matches in an array. [] is absent, [[]] is a present empty array.
+    const bool wrapped = !path.empty() && path.front() == '$';
+    if (raw.empty() || raw == "null" || (wrapped && (raw == "[]" || raw == "[null]"))) continue;
 
     if (fspec.type == FieldType::kTag) {
       auto vals = ExtractJsonArray(raw);
@@ -404,13 +408,24 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
       std::string blob = ExtractJsonVectorBlob(
           raw, fspec.vector_params.dim, fspec.vector_params.data_type);
       if (!blob.empty()) doc_fields[fspec.name] = std::move(blob);
+      else if (!fspec.noindex) ++malformed.vector;
     } else {
-      std::string scalar = ExtractJsonScalar(raw);
+      const bool nested = wrapped ? raw.starts_with("[[") : raw.front() == '[';
+      std::string scalar = nested ? std::string{} : ExtractJsonScalar(raw);
       if (!scalar.empty()) doc_fields[fspec.name] = std::move(scalar);
+      else if (!fspec.noindex && fspec.type == FieldType::kGeo) ++malformed.geo;
+      else if (!fspec.noindex && fspec.type == FieldType::kGeoShape) ++malformed.shape;
     }
   }
 
-  if (doc_fields.empty() || !PassesIndexFilter(entry.spec, doc_fields)) {
+  const bool accepted = PassesIndexFilter(entry.spec, doc_fields);
+  // Only extraction failures need counting here. Parsed values are validated downstream.
+  if (accepted && entry.stats) {
+    if (malformed.vector) entry.stats->vector_errors.fetch_add(malformed.vector, std::memory_order_relaxed);
+    if (malformed.geo) entry.stats->geo_errors.fetch_add(malformed.geo, std::memory_order_relaxed);
+    if (malformed.shape) entry.stats->shape_errors.fetch_add(malformed.shape, std::memory_order_relaxed);
+  }
+  if (doc_fields.empty() || !accepted) {
     RemoveIndexedKey(entry, key_name);
     return true;
   }
@@ -666,7 +681,6 @@ void StartOrRunInitialScan(RedisModuleCtx* ctx, IndexEntry& entry) {
 
 int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
                     RedisModuleString* key) {
-  (void)type;
   if (g_is_loading) return REDISMODULE_OK;
   // Search indices only track DB 0; ignore keyspace events originating from other DBs.
   if (RedisModule_GetSelectedDb(ctx) != 0) return REDISMODULE_OK;
@@ -705,13 +719,35 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
   bool fetched_expire = false;
   int64_t key_abs_expire_ms = 0;
 
-  for (auto& [idx_name, entry_ptr] : GetIndices()) {
-    if (!entry_ptr) continue;
+  // Pin matching entries, then release the table lock before calling Redis.
+  std::vector<std::shared_ptr<IndexEntry>> matches;
+  {
+    std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    for (const auto& [name, entry] : GetIndices()) {
+      if (entry && entry->spec.HasPrefixes() && entry->spec.MatchesPrefix(key_str)) {
+        matches.push_back(entry);
+      }
+    }
+  }
+  // SET and destination writes such as SUNIONSTORE can replace an indexed
+  // key without emitting a separate deletion event. Check the destination
+  // once, outside all index locks, even when multiple prefixes match.
+  constexpr int other_types = REDISMODULE_NOTIFY_STRING | REDISMODULE_NOTIFY_LIST |
+                              REDISMODULE_NOTIFY_SET | REDISMODULE_NOTIFY_ZSET |
+                              REDISMODULE_NOTIFY_STREAM;
+  if ((type & other_types) && !matches.empty()) {
+    auto* current = RedisModule_OpenKey(ctx, key, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOTOUCH);
+    int current_type = current ? RedisModule_KeyType(current) : REDISMODULE_KEYTYPE_EMPTY;
+    if (current) RedisModule_CloseKey(current);
+    if (current_type != REDISMODULE_KEYTYPE_HASH && current_type != REDISMODULE_KEYTYPE_MODULE) {
+      is_del = true;
+    }
+  }
+  for (const auto& entry_ptr : matches) {
     auto& entry = *entry_ptr;
-    if (!entry.spec.HasPrefixes()) continue;
-    if (!entry.spec.MatchesPrefix(key_str)) continue;
 
-    if (is_del) {
+    if (is_del || (is_hash_write && entry.spec.source_type == IndexSourceType::kJson) ||
+        (is_json_write && entry.spec.source_type != IndexSourceType::kJson)) {
       RemoveIndexedKey(entry, key_str);
       if (g_is_aof_loading && entry.spec.source_type == IndexSourceType::kJson) {
         g_aof_dirty_json_keys.erase(key_str);
@@ -910,6 +946,7 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
     g_aof_dirty_json_keys.clear();
     if (ctx) StopAllBackgroundIndexing(ctx);
   } else if (subevent == REDISMODULE_SUBEVENT_LOADING_ENDED) {
+    FinishLegacySearchLoad(ctx);
     g_is_loading = false;
     g_is_aof_loading = false;
     std::unordered_set<std::string> dirty_json;
@@ -1011,6 +1048,7 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
       }
     }
   } else if (subevent == REDISMODULE_SUBEVENT_LOADING_FAILED) {
+    FinishLegacySearchLoad(nullptr);
     g_is_loading = false;
     g_is_aof_loading = false;
     g_aof_dirty_json_keys.clear();
@@ -1023,6 +1061,14 @@ void OnReplicationRoleChanged(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
                               uint64_t subevent, void* /*data*/) {
   if (subevent != REDISMODULE_EVENT_REPLROLECHANGED_NOW_MASTER) return;
   if (!ctx) return;
+  // Replicas do not observe reads on the old primary. Give a promoted
+  // primary a full idle period, including in standalone replication.
+  {
+    std::shared_lock<std::shared_mutex> lock(GetIndicesMutex());
+    for (const auto& [name, entry] : GetIndices()) {
+      if (entry && entry->spec.temporary_ttl > 0) TouchIndex(*entry);
+    }
+  }
   auto& mgr = gemini_search::ClusterManager::Instance();
   if (!mgr.IsClusterMode()) return;
 

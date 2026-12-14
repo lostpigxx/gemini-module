@@ -1,5 +1,7 @@
 #include "bitmap_commands.h"
+#include "module_key_spec.h"
 
+#include <algorithm>
 #include <charconv>
 #include <climits>
 #include <cstdio>
@@ -122,7 +124,7 @@ bool ParseOpType(RedisModuleString* s, bool allow_not, BitmapOpType* out) {
   if (MatchCI(sv, "AND")) { *out = BitmapOpType::kAnd; return true; }
   if (MatchCI(sv, "OR")) { *out = BitmapOpType::kOr; return true; }
   if (MatchCI(sv, "XOR")) { *out = BitmapOpType::kXor; return true; }
-  if (MatchCI(sv, "DIFF") || MatchCI(sv, "DIFF1") || MatchCI(sv, "ANDNOT")) {
+  if (MatchCI(sv, "DIFF") || MatchCI(sv, "ANDNOT")) {
     *out = BitmapOpType::kDiff;
     return true;
   }
@@ -135,6 +137,29 @@ bool ParseOpType(RedisModuleString* s, bool allow_not, BitmapOpType* out) {
 // ======================================================================
 // Point & Batch Write Commands
 // ======================================================================
+
+// Group by offset while preserving duplicate order. Record intermediate
+// replies in argument order and merge only the net changes into the bitmap.
+template <class Offset, class Next>
+uint64_t ApplyBatch(RoaringBitmap& bm, size_t count, Offset offset, Next next) {
+  std::vector<size_t> order(count);
+  for (size_t i = 0; i < count; ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return offset(a) < offset(b); });
+  std::vector<uint64_t> changes;
+  uint64_t changed = 0;
+  for (size_t i = 0; i < count;) {
+    uint64_t off = offset(order[i]);
+    bool initial = bm.Contains(off), bit = initial;
+    do {
+      bool value = next(order[i++], bit);
+      changed += value != bit;
+      bit = value;
+    } while (i < count && offset(order[i]) == off);
+    if (initial != bit) changes.push_back(off);
+  }
+  bm.FlipSorted(changes);
+  return changed;
+}
 
 // RB.ADD key v1 [v2 ...]
 int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
@@ -155,10 +180,8 @@ int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RoaringBitmap* bm = nullptr;
   if (!OpenBitmapWrite(ctx, argv[1], true, &key, &bm)) return REDISMODULE_OK;
 
-  uint64_t added = 0;
-  for (uint64_t v : vals) {
-    if (bm->Add(v)) added++;
-  }
+  uint64_t added = vals.size() == 1 ? bm->Add(vals.front()) :
+      ApplyBatch(*bm, vals.size(), [&](size_t i) { return vals[i]; }, [](size_t, bool) { return true; });
   RedisModule_CloseKey(key);
   if (added > 0) RedisModule_ReplicateVerbatim(ctx);
   ReplyU64(ctx, added);
@@ -188,10 +211,8 @@ int CmdRem(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithLongLong(ctx, 0);
   }
 
-  uint64_t removed = 0;
-  for (uint64_t v : vals) {
-    if (bm->Remove(v)) removed++;
-  }
+  uint64_t removed = vals.size() == 1 ? bm->Remove(vals.front()) :
+      ApplyBatch(*bm, vals.size(), [&](size_t i) { return vals[i]; }, [](size_t, bool) { return false; });
   if (bm->Empty()) {
     RedisModule_DeleteKey(key);
   }
@@ -244,14 +265,8 @@ int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithLongLong(ctx, prev ? 1 : 0);
   }
 
-  uint64_t changed_cnt = 0;
-  for (const auto& p : pairs) {
-    if (p.bit == 1) {
-      if (bm->Add(p.off)) changed_cnt++;
-    } else {
-      if (bm->Remove(p.off)) changed_cnt++;
-    }
-  }
+  uint64_t changed_cnt = ApplyBatch(*bm, pairs.size(), [&](size_t i) { return pairs[i].off; },
+                                    [&](size_t i, bool) { return pairs[i].bit != 0; });
   if (bm->Empty()) RedisModule_DeleteKey(key);
   RedisModule_CloseKey(key);
   if (changed_cnt > 0) RedisModule_ReplicateVerbatim(ctx);
@@ -286,11 +301,13 @@ int CmdFlip(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithLongLong(ctx, now_set ? 1 : 0);
   }
 
+  std::vector<uint8_t> replies(vals.size());
+  ApplyBatch(*bm, vals.size(), [&](size_t i) { return vals[i]; }, [&](size_t i, bool prev) {
+    replies[i] = !prev;
+    return !prev;
+  });
   RedisModule_ReplyWithArray(ctx, static_cast<long>(vals.size()));
-  for (uint64_t v : vals) {
-    bool now_set = bm->Flip(v);
-    RedisModule_ReplyWithLongLong(ctx, now_set ? 1 : 0);
-  }
+  for (auto bit : replies) RedisModule_ReplyWithLongLong(ctx, bit);
   if (bm->Empty()) RedisModule_DeleteKey(key);
   RedisModule_CloseKey(key);
   RedisModule_ReplicateVerbatim(ctx);
@@ -653,14 +670,14 @@ int CmdScan(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // Zero-Materialization Set Analytics
 // ======================================================================
 
-// RB.OPCARD <AND|OR|XOR|DIFF|SYMDIFF|ANDOR> k1 [k2 ...]
+// RB.OPCARD <AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR> k1 [k2 ...]
 int CmdOpCard(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 3) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
 
   BitmapOpType op;
   if (!ParseOpType(argv[1], false, &op)) {
-    return RedisModule_ReplyWithError(ctx, "ERR unsupported operation (use AND|OR|XOR|DIFF|SYMDIFF|ANDOR)");
+    return RedisModule_ReplyWithError(ctx, "ERR unsupported operation (use AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR)");
   }
 
   std::vector<const RoaringBitmap*> inputs;
@@ -725,17 +742,22 @@ int CmdJaccard(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // Materialized Set Operations
 // ======================================================================
 
-// RB.OP <AND|OR|XOR|DIFF|SYMDIFF|ANDOR|NOT> dest k1 [k2 ...]
+// RB.OP <AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR|NOT> dest k1 [k2 ...]
 // For NOT: RB.OP NOT dest k1 [MIN start] [MAX end]
 int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (RedisModule_IsKeysPositionRequest && RedisModule_IsKeysPositionRequest(ctx)) {
     if (argc >= 4) {
-      RedisModule_KeyAtPos(ctx, 2);
+      auto report = [ctx](int pos, int flags) {
+        if (RedisModule_KeyAtPosWithFlags) RedisModule_KeyAtPosWithFlags(ctx, pos, flags);
+        else RedisModule_KeyAtPos(ctx, pos);
+      };
+      report(2, REDISMODULE_CMD_KEY_OW | REDISMODULE_CMD_KEY_UPDATE);
+      const int read_flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
       BitmapOpType op;
       if (ParseOpType(argv[1], true, &op) && op == BitmapOpType::kNot) {
-        RedisModule_KeyAtPos(ctx, 3);
+        report(3, read_flags);
       } else {
-        for (int i = 3; i < argc; i++) RedisModule_KeyAtPos(ctx, i);
+        for (int i = 3; i < argc; i++) report(i, read_flags);
       }
     }
     return REDISMODULE_OK;
@@ -745,8 +767,12 @@ int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_AutoMemory(ctx);
 
   BitmapOpType op;
-  if (!ParseOpType(argv[1], true, &op)) {
-    return RedisModule_ReplyWithError(ctx, "ERR unsupported operation (use AND|OR|XOR|DIFF|SYMDIFF|ANDOR|NOT)");
+  // Older versions propagated this undocumented alias verbatim.
+  if (MatchCI(StrView(argv[1]), "DIFF1") &&
+      (RedisModule_GetContextFlags(ctx) & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED))) {
+    op = BitmapOpType::kDiff;
+  } else if (!ParseOpType(argv[1], true, &op)) {
+    return RedisModule_ReplyWithError(ctx, "ERR unsupported operation (use AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR|NOT)");
   }
 
   uint64_t not_start = 0;
@@ -967,26 +993,8 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 }
 
 // Helper to register Redis 7 / Valkey 9 KeySpecs for multi-key commands.
-int RegisterMultiKeySpecs(RedisModuleCtx* ctx) {
+int RegisterOpInfo(RedisModuleCtx* ctx) {
   if (!RedisModule_GetCommand || !RedisModule_SetCommandInfo) return REDISMODULE_OK;
-
-  // RB.OPCARD <op> k1 [k2 ...]
-  if (RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, "RB.OPCARD")) {
-    static RedisModuleCommandKeySpec kSpecs[2] = {};
-    kSpecs[0].flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
-    kSpecs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-    kSpecs[0].bs.index.pos = 2;
-    kSpecs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
-    kSpecs[0].fk.range.lastkey = -1;
-    kSpecs[0].fk.range.keystep = 1;
-    kSpecs[0].fk.range.limit = 0;
-
-    RedisModuleCommandInfo info = {};
-    info.version = REDISMODULE_COMMAND_INFO_VERSION;
-    info.arity = -3;
-    info.key_specs = kSpecs;
-    if (RedisModule_SetCommandInfo(cmd, &info) == REDISMODULE_ERR) return REDISMODULE_ERR;
-  }
 
   // RB.OP <op> dest k1 [k2 ...]
   // NOTE: Do NOT attach a static FK_RANGE(pos=3..-1) key_spec here, because
@@ -1016,32 +1024,32 @@ int RegisterBitmapCommands(RedisModuleCtx* ctx) {
   };
 
   const CmdDef defs[] = {
-      {"RB.ADD",        CmdAdd,        "write deny-oom fast",         1, 1, 1},
-      {"RB.REM",        CmdRem,        "write fast",                  1, 1, 1},
-      {"RB.SET",        CmdSet,        "write deny-oom fast",         1, 1, 1},
-      {"RB.FLIP",       CmdFlip,       "write deny-oom fast",         1, 1, 1},
+      {"RB.ADD",        CmdAdd,        "write deny-oom",              1, 1, 1},
+      {"RB.REM",        CmdRem,        "write",                       1, 1, 1},
+      {"RB.SET",        CmdSet,        "write deny-oom",              1, 1, 1},
+      {"RB.FLIP",       CmdFlip,       "write deny-oom",              1, 1, 1},
       {"RB.SETRANGE",   CmdSetRange,   "write deny-oom",              1, 1, 1},
       {"RB.CLEARRANGE", CmdClearRange, "write",                       1, 1, 1},
       {"RB.FLIPRANGE",  CmdFlipRange,  "write deny-oom",              1, 1, 1},
       {"RB.GET",        CmdGet,        "readonly fast",               1, 1, 1},
       {"RB.MGET",       CmdMGet,       "readonly fast",               1, 1, 1},
       {"RB.EXISTS",     CmdMGet,       "readonly fast",               1, 1, 1},
-      {"RB.CARD",       CmdCard,       "readonly fast",               1, 1, 1},
+      {"RB.CARD",       CmdCard,       "readonly",                    1, 1, 1},
       {"RB.MIN",        CmdMin,        "readonly fast",               1, 1, 1},
       {"RB.MAX",        CmdMax,        "readonly fast",               1, 1, 1},
-      {"RB.RANK",       CmdRank,       "readonly fast",               1, 1, 1},
-      {"RB.SELECT",     CmdSelect,     "readonly fast",               1, 1, 1},
+      {"RB.RANK",       CmdRank,       "readonly",                    1, 1, 1},
+      {"RB.SELECT",     CmdSelect,     "readonly",                    1, 1, 1},
       {"RB.NEXT",       CmdNext,       "readonly fast",               1, 1, 1},
       {"RB.PREV",       CmdPrev,       "readonly fast",               1, 1, 1},
       {"RB.RANGE",      CmdRange,      "readonly",                    1, 1, 1},
       {"RB.SCAN",       CmdScan,       "readonly",                    1, 1, 1},
       {"RB.OPCARD",     CmdOpCard,     "readonly",                    2, -1, 1},
-      {"RB.INTERSECTS", CmdIntersects, "readonly fast",               1, 2, 1},
+      {"RB.INTERSECTS", CmdIntersects, "readonly",                    1, 2, 1},
       {"RB.SUBSET",     CmdSubset,     "readonly",                    1, 2, 1},
       {"RB.JACCARD",    CmdJaccard,    "readonly",                    1, 2, 1},
       {"RB.OP",         CmdOp,         "write deny-oom getkeys-api",  0, 0, 0},
       {"RB.OPTIMIZE",   CmdOptimize,   "write",                       1, 1, 1},
-      {"RB.STAT",       CmdStat,       "readonly fast",               1, 1, 1},
+      {"RB.STAT",       CmdStat,       "readonly",                    1, 1, 1},
       {"RB.EXPORT",     CmdExport,     "readonly",                    1, 1, 1},
       {"RB.IMPORT",     CmdImport,     "write deny-oom",              1, 1, 1},
       {"RB.LOADCHUNK",  CmdLoadChunk,  "write deny-oom",              1, 1, 1},
@@ -1050,6 +1058,17 @@ int RegisterBitmapCommands(RedisModuleCtx* ctx) {
   for (const auto& d : defs) {
     if (RedisModule_CreateCommand(ctx, d.name, d.fn, d.flags, d.firstkey, d.lastkey, d.keystep) == REDISMODULE_ERR) {
       return REDISMODULE_ERR;
+    }
+    if (d.fn != CmdOp) {
+      uint64_t flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
+      if (std::strstr(d.flags, "write")) {
+        flags = (d.fn == CmdImport ? REDISMODULE_CMD_KEY_OW : REDISMODULE_CMD_KEY_RW) |
+                REDISMODULE_CMD_KEY_UPDATE;
+      }
+      if (gemini::SetRangeKeySpec(ctx, d.name, d.firstkey, d.lastkey, d.keystep, flags,
+                                  d.fn == CmdOpCard ? -3 : 0) != REDISMODULE_OK) {
+        return REDISMODULE_ERR;
+      }
     }
     if (RedisModule_GetCommand && RedisModule_SetCommandACLCategories) {
       if (RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, d.name)) {
@@ -1061,7 +1080,7 @@ int RegisterBitmapCommands(RedisModuleCtx* ctx) {
       }
     }
   }
-  return RegisterMultiKeySpecs(ctx);
+  return RegisterOpInfo(ctx);
 }
 
 }  // namespace gemini_bitmap

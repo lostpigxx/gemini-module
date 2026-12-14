@@ -248,7 +248,81 @@ uint32_t SelectInWord(uint64_t w, uint32_t k) {
   return Ctz64(w);
 }
 
-// Convert a bitset word buffer with known cardinality into an Array or Bitset Container.
+// Compare logical sizes in either direction. Allocator size classes belong
+// only in accounting and would make repeated optimization change its answer.
+bool PreferRuns(uint32_t n_runs, uint32_t card) {
+  if (n_runs > kRunMaxBeforeNormalize) return false;
+  const size_t bytes = sizeof(RunContainer) + n_runs * sizeof(Run16);
+  return bytes < sizeof(BitsetContainer) &&
+         (card > kArrayMaxSize || bytes < sizeof(ArrayContainer) + card * sizeof(uint16_t));
+}
+
+RunContainer* RunsFromWords(const uint64_t* words, uint32_t card, uint32_t n_runs) {
+  auto* rc = AllocRun(static_cast<uint16_t>(n_runs));
+  uint16_t idx = 0;
+  uint32_t i = 0;
+  while (i < kBitsetWords) {
+    uint64_t w = words[i];
+    if (w == 0) {
+      i++;
+      continue;
+    }
+    uint32_t bit = Ctz64(w);
+    uint32_t start = (i << 6) + bit;
+    // Advance through contiguous 1s
+    w |= (1ULL << bit) - 1;  // fill lower bits with 1
+    uint32_t end = start;
+    while (w == ~0ULL) {
+      i++;
+      if (i == kBitsetWords) {
+        end = 65535;
+        break;
+      }
+      w = words[i];
+    }
+    if (i < kBitsetWords) {
+      uint32_t zero_bit = Ctz64(~w);
+      end = (i << 6) + zero_bit - 1;
+      // Clear processed bits in current word by advancing from zero_bit
+      // Handle remaining 1s in the same word using a sub-loop
+      rc->runs[idx++] = Run16{static_cast<uint16_t>(start), static_cast<uint16_t>(end - start)};
+      uint64_t rem = words[i] & (~0ULL << zero_bit);
+      while (rem != 0) {
+        uint32_t b2 = Ctz64(rem);
+        uint32_t s2 = (i << 6) + b2;
+        uint64_t filled = rem | ((1ULL << b2) - 1);
+        if (filled != ~0ULL) {
+          uint32_t z2 = Ctz64(~filled);
+          uint32_t e2 = (i << 6) + z2 - 1;
+          rc->runs[idx++] = Run16{static_cast<uint16_t>(s2), static_cast<uint16_t>(e2 - s2)};
+          rem = words[i] & (~0ULL << z2);
+        } else {
+          // Extends into next words
+          i++;
+          while (i < kBitsetWords && words[i] == ~0ULL) i++;
+          uint32_t e2 = 65535;
+          if (i < kBitsetWords) {
+            uint32_t z2 = Ctz64(~words[i]);
+            e2 = (i << 6) + z2 - 1;
+            rc->runs[idx++] = Run16{static_cast<uint16_t>(s2), static_cast<uint16_t>(e2 - s2)};
+            rem = words[i] & (~0ULL << z2);
+          } else {
+            rc->runs[idx++] = Run16{static_cast<uint16_t>(s2), static_cast<uint16_t>(e2 - s2)};
+            rem = 0;
+          }
+        }
+      }
+      if (i < kBitsetWords) i++;
+    } else {
+      rc->runs[idx++] = Run16{static_cast<uint16_t>(start), static_cast<uint16_t>(end - start)};
+    }
+  }
+  rc->n_runs = idx;
+  rc->card = card;
+  return rc;
+}
+
+// Prefer runs when the result contains long contiguous spans.
 Container ContainerFromBitsetWords(const uint64_t* words, uint32_t card) {
   if (card == 0) return Container();
   if (card <= kArrayMaxSize) {
@@ -269,6 +343,8 @@ Container ContainerFromBitsetWords(const uint64_t* words, uint32_t card) {
     Run16 full{0, 65535};
     return Container::MakeRunFromRuns(&full, 1, kContainerMaxCard);
   }
+  const auto runs = CountRunsInBitset(words);
+  if (PreferRuns(runs, card)) return Container(ContainerType::kRun, RunsFromWords(words, card, runs));
   return Container::MakeBitsetFromWords(words, card);
 }
 
@@ -451,68 +527,7 @@ void Container::ConvertToRun() {
       Destroy();
       return;
     }
-    uint32_t n_runs = CountRunsInBitset(bc->words);
-    auto* rc = AllocRun(static_cast<uint16_t>(n_runs));
-    uint16_t idx = 0;
-    uint32_t i = 0;
-    while (i < kBitsetWords) {
-      uint64_t w = bc->words[i];
-      if (w == 0) {
-        i++;
-        continue;
-      }
-      uint32_t bit = Ctz64(w);
-      uint32_t start = (i << 6) + bit;
-      // Advance through contiguous 1s
-      w |= (1ULL << bit) - 1;  // fill lower bits with 1
-      uint32_t end = start;
-      while (w == ~0ULL) {
-        i++;
-        if (i == kBitsetWords) {
-          end = 65535;
-          break;
-        }
-        w = bc->words[i];
-      }
-      if (i < kBitsetWords) {
-        uint32_t zero_bit = Ctz64(~w);
-        end = (i << 6) + zero_bit - 1;
-        // Clear processed bits in current word by advancing from zero_bit
-        // Handle remaining 1s in the same word using a sub-loop
-        rc->runs[idx++] = Run16{static_cast<uint16_t>(start), static_cast<uint16_t>(end - start)};
-        uint64_t rem = bc->words[i] & (~0ULL << zero_bit);
-        while (rem != 0) {
-          uint32_t b2 = Ctz64(rem);
-          uint32_t s2 = (i << 6) + b2;
-          uint64_t filled = rem | ((1ULL << b2) - 1);
-          if (filled != ~0ULL) {
-            uint32_t z2 = Ctz64(~filled);
-            uint32_t e2 = (i << 6) + z2 - 1;
-            rc->runs[idx++] = Run16{static_cast<uint16_t>(s2), static_cast<uint16_t>(e2 - s2)};
-            rem = bc->words[i] & (~0ULL << z2);
-          } else {
-            // Extends into next words
-            i++;
-            while (i < kBitsetWords && bc->words[i] == ~0ULL) i++;
-            uint32_t e2 = 65535;
-            if (i < kBitsetWords) {
-              uint32_t z2 = Ctz64(~bc->words[i]);
-              e2 = (i << 6) + z2 - 1;
-              rc->runs[idx++] = Run16{static_cast<uint16_t>(s2), static_cast<uint16_t>(e2 - s2)};
-              rem = bc->words[i] & (~0ULL << z2);
-            } else {
-              rc->runs[idx++] = Run16{static_cast<uint16_t>(s2), static_cast<uint16_t>(e2 - s2)};
-              rem = 0;
-            }
-          }
-        }
-        if (i < kBitsetWords) i++;
-      } else {
-        rc->runs[idx++] = Run16{static_cast<uint16_t>(start), static_cast<uint16_t>(end - start)};
-      }
-    }
-    rc->n_runs = idx;
-    rc->card = bc->card;
+    auto* rc = RunsFromWords(bc->words, bc->card, CountRunsInBitset(bc->words));
     FreeBitset(AsBitset());
     type = ContainerType::kRun;
     ptr = rc;
@@ -546,11 +561,7 @@ void Container::Optimize() {
     n_runs = AsRun()->n_runs;
   }
 
-  uint32_t run_bytes = n_runs * 4;
-  uint32_t arr_bytes = (card <= kArrayMaxSize) ? (card * 2) : 0xFFFFFFFFU;
-  uint32_t bit_bytes = 8192;
-
-  if (run_bytes < arr_bytes && run_bytes < bit_bytes) {
+  if (PreferRuns(n_runs, card)) {
     ConvertToRun();
     auto* rc = AsRun();
     if (rc->capacity > rc->n_runs) {
@@ -575,6 +586,9 @@ size_t Container::MemoryUsage() const {
     case ContainerType::kArray:
       return sizeof(ArrayContainer) + sizeof(uint16_t) * AsArray()->capacity;
     case ContainerType::kBitset:
+#ifndef REDIS_BITMAP_TESTING
+      if (RedisModule_MallocSize) return RedisModule_MallocSize(ptr);
+#endif
       return sizeof(BitsetContainer);
     case ContainerType::kRun:
       return sizeof(RunContainer) + sizeof(Run16) * AsRun()->capacity;
@@ -895,6 +909,8 @@ int64_t Container::FlipRange(uint16_t start, uint16_t end) {
       Destroy();
       Run16 full{0, 65535};
       *this = MakeRunFromRuns(&full, 1, kContainerMaxCard);
+    } else {
+      Optimize();
     }
     return delta;
   }

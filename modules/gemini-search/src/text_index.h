@@ -1,5 +1,6 @@
 #pragma once
 
+#include "posting_list.h"
 #include "search_alloc.h"
 
 #include <atomic>
@@ -110,7 +111,7 @@ class TextIndex {
       packed.store(Pack(max_tf, min_dl, dirty), std::memory_order_relaxed);
     }
   };
-  gemini_search::RmVector<gemini_search::RmVector<Posting>> postings_;
+  gemini_search::RmVector<gemini_search::PostingList<Posting>> postings_;
   gemini_search::RmVector<TermStats> term_stats_;
   // Flat contiguous pool for multi-position postings: [count, pos0, pos1, ...].
   // Eliminates per-posting RmVector header (24B) + heap allocation overhead.
@@ -132,7 +133,7 @@ class TextIndex {
   void CompactExtraPosPool();
   void CompactDocTerms();
 
-  const gemini_search::RmVector<Posting>* FindPostings(const std::string& term) const {
+  const gemini_search::PostingList<Posting>* FindPostings(const std::string& term) const {
     auto it = term_str_to_id_.find(term);
     if (it == term_str_to_id_.end()) return nullptr;
     return &postings_[it->second];

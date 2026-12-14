@@ -8,27 +8,28 @@
 
 | Workflow 文件 | 名称 | 触发条件 | 并发策略 | 作用 |
 | --- | --- | --- | --- | --- |
-| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main` | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | 6 模块多平台并行编译（Ninja + `ccache`）、单元测试（Normal/ASan/UBSan/TSan/AVX2）、集成/兼容/Cluster/Chaos/Soak 全量回归 |
-| `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`） | 默认并行 | 版本号校验、三平台 6 模块 Release 打包、生成 `SHA256SUMS.txt` 并自动发布 GitHub Release |
+| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | 7 模块多平台并行编译（Ninja + `ccache`）、单元测试（Normal/ASan/UBSan/TSan/AVX2）、集成/兼容/Cluster/Chaos/Soak 全量回归 |
+| `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`）或手动演练 | 默认并行 | 版本号校验、三平台 7 模块 Release 打包、生成 `SHA256SUMS.txt` 并仅推送标签时自动发布 GitHub Release |
 
-> 注：`ci.yml` 故意不监听 `tags: ["v*"]`，避免推送 `main` 与打版本标签时对同一个 commit 重复跑两次 CI。
+> Release 通过 `workflow_call` 对标签指向的提交重新执行完整 CI。CI 通过后才会构建发布包。只有 `publish-release` 可写入仓库内容，其他任务使用只读权限。外部 Action 均固定到提交 SHA。
 
 ---
 
 ## 2. CI 流水线详解（`.github/workflows/ci.yml`）
 
-`CI` 共拆分为 **8 个并行 Job**，统一开启 Ninja + `ccache`（500 MB 缓存上限）以缩短端到端反馈时间：
+`CI` 共拆分为 **9 个并行 Job**，统一开启 Ninja + `ccache`（500 MB 缓存上限）以缩短端到端反馈时间：
 
 | Job ID | Runner / 容器 | `CI_MODE` / 目标 | 超时 | 覆盖内容 |
 | --- | --- | --- | --- | --- |
-| `linux-redis7-gtest` | `ubuntu-22.04` (x86_64) | `CI_MODE=gtest` | 15 min | 全 6 模块 Normal GTest、ASan+UBSan GTest、以及 `gemini-search` TSan 并发单测 |
-| `linux-bitmap-avx2` | `ubuntu-22.04` (x86_64) | `-mavx2` 编译 | 10 min | `bitmap_test` 与 `timeseries_test` 的 x86-64 AVX2 SIMD 路径 GTest |
-| `linux-redis7-integration` | `ubuntu-22.04` + Redis 7.2.11 + RedisBloom 2.6.25 | `CI_MODE=integration` | 15 min | 11 组 Tcl（含 Search+Graph E2E）、4 组 RedisBloom 兼容/RDB 迁移、11 组 Python 集成/Cluster/Chaos/Config&mTLS/P0 回归 |
-| `linux-redis7-soak` | `ubuntu-22.04` + Redis 7.2.11 | `CI_MODE=soak` | 15 min | 全 6 模块 + Search Cluster 共 11 组并行轻量 Soak（各 20s–30s） |
-| `linux-valkey9-gtest` | `valkey/valkey:9.0.5` (Debian 13 / GCC 14) | `CI_MODE=gtest` | 15 min | GCC 14 下全 6 模块 Normal / ASan+UBSan / TSan GTest |
+| `linux-redis7-gtest` | `ubuntu-22.04` (x86_64) | `CI_MODE=gtest` | 15 min | 全 7 模块 Normal GTest、ASan+UBSan GTest、以及 `gemini-search` TSan 并发单测 |
+| `linux-arm64-gtest` | `ubuntu-22.04-arm` | Release + CTest | 15 min | 构建 7 个模块并运行全部 GTest |
+| `linux-bitmap-avx2` | `ubuntu-22.04` (x86_64) | `-mavx2` 编译 | 10 min | 通过 CTest 并行运行 Bitmap 与 TimeSeries 的 x86-64 AVX2 SIMD 路径 GTest |
+| `linux-redis7-integration` | `ubuntu-22.04` + Redis 7.2.11 + RedisBloom 2.6.25 | `CI_MODE=integration` | 15 min | 13 组 Tcl（含 Search+Graph E2E）、4 组 RedisBloom 兼容/RDB 迁移、12 组 Python 集成/Cluster/Chaos/Config&mTLS/P0 回归 |
+| `linux-redis7-soak` | `ubuntu-22.04` + Redis 7.2.11 | `CI_MODE=soak` | 15 min | 全 7 模块 + Search Cluster 共 12 组并行轻量 Soak（各 20s–30s） |
+| `linux-valkey9-gtest` | `valkey/valkey:9.0.5` (Debian 13 / GCC 14) | `CI_MODE=gtest` | 15 min | GCC 14 下全 7 模块 Normal / ASan+UBSan / TSan GTest |
 | `linux-valkey9-runtime` | `valkey/valkey:9.0.5` (Debian 13 / GCC 14) | `CI_MODE=integration-and-soak` | 15 min | Valkey 9 原生双入口集成、Cluster、Chaos、Config&mTLS 与并行 Soak（自动跳过 `/opt/redisbloom.so` 对照组） |
-| `macos-arm64-normal` | `macos-15` (Apple Silicon) | Release + Normal GTest | 15 min | 构建 6 个 `.so` 并运行全 6 模块 Normal GTest |
-| `macos-arm64-asan` | `macos-15` (Apple Silicon) | ASan + UBSan GTest | 15 min | `ASAN_OPTIONS=detect_container_overflow=0` 下运行全 6 模块 ASan+UBSan GTest |
+| `macos-arm64-normal` | `macos-15` (Apple Silicon) | Release + Normal GTest | 15 min | 构建 7 个 `.so` 并运行全 7 模块 Normal GTest |
+| `macos-arm64-asan` | `macos-15` (Apple Silicon) | ASan + UBSan GTest | 15 min | `ASAN_OPTIONS=detect_container_overflow=0` 下运行全 7 模块 ASan+UBSan GTest |
 
 ### 本地等价运行方式
 
@@ -44,12 +45,12 @@ docker run --rm -e SOAK_DURATION_SEC=30 gemini-module:valkey91
 
 # 3. 本地 macOS Release + Normal / ASan GTest
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph \
-  bloom_test json_test search_test bitmap_test timeseries_test graph_test -j$(sysctl -n hw.ncpu)
+cmake --build build --target all gemini_tests -j"$(sysctl -n hw.ncpu)"
+ctest --test-dir build -j2 --output-on-failure
 
 cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON
-ASAN_OPTIONS=detect_container_overflow=0 cmake --build build_asan \
-  --target bloom_test json_test search_test bitmap_test timeseries_test graph_test -j$(sysctl -n hw.ncpu)
+cmake --build build_asan --target gemini_tests -j"$(sysctl -n hw.ncpu)"
+ASAN_OPTIONS=detect_container_overflow=0 ctest --test-dir build_asan -j2 --output-on-failure
 ```
 
 ---
@@ -61,23 +62,25 @@ ASAN_OPTIONS=detect_container_overflow=0 cmake --build build_asan \
   git tag -a v1.5.0 -m "Release v1.5.0: ..."
   git push origin v1.5.0
   ```
-- **前置校验**：`Verify CMakeLists.txt version matches release tag` 会强制检查 `CMakeLists.txt` 版本号与 tag（去掉前缀 `v` 与 prerelease 后缀）完全一致，不一致直接失败。
-- **Job 1 — `build-artifacts`**（3 平台矩阵并行，`fail-fast: false`，macOS 静态链接 OpenSSL）：
+- **手动演练** 在 Actions → Release → Run workflow 选择分支。流程使用 `v<项目版本>-dry-run` 打包，运行只读的 `dry-run` 任务下载并检查三个归档和 SHA256 校验和。演练不会创建标签或发布 Release。
+- **preflight** 只校验一次版本号，去掉标签的 `v` 前缀与预发布后缀后须与 CMake 版本相同。校验失败会跳过全部 CI 和打包。
+- **ci** 复用同一提交的 `ci.yml`，失败或取消时跳过构建和发布。
+- **build-artifacts**（3 平台矩阵并行，`fail-fast: false`，macOS 静态链接 OpenSSL）：
 
 | Runner | 产物名 | 打包内容 |
 | --- | --- | --- |
-| `ubuntu-22.04` | `gemini-module-<tag>-linux-x86_64.tar.gz` | `gemini_bloom.so`、`gemini_json.so`、`gemini_search.so`、`gemini_bitmap.so`、`gemini_timeseries.so`、`gemini_graph.so`、`LICENSE`、`README.md`、`CHANGELOG.md` |
+| `ubuntu-22.04` | `gemini-module-<tag>-linux-x86_64.tar.gz` | `gemini_bloom.so`、`gemini_json.so`、`gemini_search.so`、`gemini_bitmap.so`、`gemini_timeseries.so`、`gemini_graph.so`、`gemini_ratelimit.so`、`LICENSE`、`README.md`、`CHANGELOG.md` |
 | `ubuntu-22.04-arm` | `gemini-module-<tag>-linux-arm64.tar.gz` | 同上 |
 | `macos-15` | `gemini-module-<tag>-darwin-arm64.tar.gz` | 同上 |
 
-- **Job 2 — `publish-release`**：等待三平台全部构建成功后，下载产物生成 `SHA256SUMS.txt`，通过 `softprops/action-gh-release@v2` 自动创建/更新对应标签的 GitHub Release。
+- **标签推送专用的 `publish-release`**：等待三平台全部构建成功后，下载产物生成 `SHA256SUMS.txt`，通过 `softprops/action-gh-release@v3.0.6` 自动创建/更新对应标签的 GitHub Release。
 
 ---
 
 ## 4. 不在 Actions 自动运行范围的本地脚本
 
 以下重负载或按需脚本需在本地手动触发，不纳入每次 push 的 Actions CI：
-- `ci/run_full_soak.sh`：全栈 5 模块长稳压测（6 档规模 / 8 种故障画像）。
+- `ci/run_full_soak.sh`：全栈 6 模块长稳压测（6 档规模 / 8 种故障画像）。
 - `ci/bitmap_heavy_soak_test.py`：2 GB / 30 分钟 `gemini-bitmap` 重载专项压测。
 - `ci/cross_engine_migrate_test.py`：跨引擎 `Redis 7.2.11 → Valkey 9` RDB 升级与实时 `PSYNC` 专项验证。
 - `ci/head_to_head_bench.py` & `ci/gen_bench_charts.py`：与 Valkey Bundle / RedisBloom / Redis Native / Redis Stack 的容器对标基准与图表生成。

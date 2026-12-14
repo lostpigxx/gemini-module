@@ -47,7 +47,9 @@ static ScalingBloomFilter* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* 
 
   int type = RedisModule_KeyType(key);
   if (type == REDISMODULE_KEYTYPE_EMPTY) {
-    auto* filter = AllocDefaultFilter();
+    CreationBudget budget(ctx);
+    auto* filter = budget.Create(AllocDefaultFilter);
+    if (budget.Rejected()) return nullptr;
     if (!filter) {
       RedisModule_ReplyWithError(ctx, "ERR allocation failure");
       return nullptr;
@@ -165,15 +167,11 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
   }
 
-  {
-    constexpr double kLn2Sq = 0.4804530139182014;
-    double estBits = -static_cast<double>(cap) * std::log(rate) / kLn2Sq;
-    if (estBits > 0.0 && RejectIfExceedsMaxMemory(ctx, static_cast<uint64_t>(estBits / 8.0))) {
-      return REDISMODULE_OK;
-    }
-  }
-
-  auto* filter = AllocFilter(static_cast<uint64_t>(cap), rate, expansion, fixed);
+  CreationBudget budget(ctx);
+  auto* filter = budget.Create([&] {
+    return AllocFilter(static_cast<uint64_t>(cap), rate, expansion, fixed);
+  });
+  if (budget.Rejected()) return REDISMODULE_OK;
   if (!filter) {
     return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
   }
@@ -373,7 +371,11 @@ static int CmdInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (opts.noCreate) {
       return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
     }
-    filter = AllocFilter(opts.capacity, opts.errorRate, opts.expansion, opts.fixedSize);
+    CreationBudget budget(ctx);
+    filter = budget.Create([&] {
+      return AllocFilter(opts.capacity, opts.errorRate, opts.expansion, opts.fixedSize);
+    });
+    if (budget.Rejected()) return REDISMODULE_OK;
     if (!filter) {
       return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
     }
@@ -645,7 +647,11 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
       }
       return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
     }
-    auto* filter = DeserializeHeader(data, dataLen);
+    CreationBudget budget(ctx);
+    auto* filter = budget.Create([&] {
+      return DeserializeHeader(data, dataLen);
+    });
+    if (budget.Rejected()) return REDISMODULE_OK;
     if (!filter) {
       return RedisModule_ReplyWithError(ctx, "ERR corrupted header payload");
     }

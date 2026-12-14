@@ -210,11 +210,11 @@
 | **P1-7** | 单机模式未订阅 `Shutdown` 事件 | **已闭环** | `c4c701d` 在单机模式下订阅 `RedisModuleEvent_Shutdown` 优雅停止线程池 |
 | **P2-1** | 默认构建为 `-O0` | **已闭环** | `95604cf` 将根 `CMakeLists.txt` 与 `Dockerfile.redis7` 默认构建切换为 `Release` |
 | **P2-2** | T-Digest 重尾 `p9999` 误差 96.7% | **已闭环** | `05dc68e` 升级为 `delta=2*compression` + 端点单点 + Dunning-Ertl `k2/k3` 尾权界，Pareto `p9999` 误差降至 **0.08%** |
-| **P2-3** | Cluster RPC 重放风险、TLS/mTLS 与 `0.0.0.0` 回退 | **已闭环** | `c4c701d` 补齐 `±30s` 时间戳 + SplitMix64 nonce 防重放窗口并移除 `0.0.0.0` 静默回退；Phase 80 新增基于 OpenSSL 的可选 Cluster RPC **TLS 1.2+/mTLS**（`GeminiSearch.cluster-tls-*`），覆盖单测与 3 节点 mTLS 集群端到端回归（`ci/config_tls_test.py`） |
+| **P2-3** | Cluster RPC 重放风险、TLS/mTLS 与 `0.0.0.0` 回退 | **已闭环** | `c4c701d` 补齐 `±30s` 时间戳 + SplitMix64 nonce 防重放窗口；Phase 80 新增基于 OpenSSL 的可选 Cluster RPC **TLS 1.2+/mTLS**（`GeminiSearch.cluster-tls-*`），覆盖单测与 3 节点 mTLS 集群端到端回归（`ci/config_tls_test.py`）。Phase 86 移除通配地址回退，未配置令牌或双向 TLS 时仅监听回环地址，拓扑发现前拒绝连接，TLS 客户端校验证书 IP SAN。 |
 | **P2-4** | `gemini-bloom` 单命令内存击穿 `maxmemory` | **已闭环** | `05dc68e` 新增 `bloom_mem_guard.h` 预分配 `maxmemory` 防护 |
 | **P2-5** | `SearchMemUsage2` 阻塞与 HNSW 墓碑不在线压缩 | **已闭环** | `c4c701d` 改为采样估算，`7254f4b` 实现 HNSW 在线墓碑压缩并补充单测 |
 | **P2-6** | 硬编码 2 线程与 `x86_64` 无条件 AVX2 | **已闭环** | `c4c701d` 开放 `GEMINI_SEARCH_THREADS` 自适应配置，`b817311` 改为运行时 CPUID AVX2/FMA 分发 |
-| **P3** | `INFO modules`、`CONFIG REWRITE`、`JSON.DEBUG` KeySpecs、CI 盲区 | **已闭环** | `05dc68e`、`387b886`、`c4c701d`、`cb71e4c` 补齐 `INFO modules`、`JSON.DEBUG` KeySpecs、P0 回归与 Linux 6 节点叠加混沌测试；Phase 80 为全线 4 模块（`GeminiBloom.*`、`GeminiJSON.*`、`GeminiBitmap.*`、`GeminiSearch.*`）接入原生 `RedisModule_Register*Config` + `CONFIG REWRITE` 持久化并纳入 `ci/config_tls_test.py` |
+| **P3** | `INFO modules`、`CONFIG REWRITE`、`JSON.DEBUG` KeySpecs、CI 盲区 | **已闭环** | `05dc68e`、`387b886`、`c4c701d`、`cb71e4c` 补齐 `INFO modules`、`JSON.DEBUG` KeySpecs、P0 回归与 Linux 6 节点叠加混沌测试；Phase 80 为全线 4 模块（`GeminiBloom.*`、`GeminiJSON.*`、`GeminiBitmap.*`、`GeminiSearch.*`）接入原生 `RedisModule_Register*Config` + `CONFIG REWRITE` 持久化并纳入 `ci/config_tls_test.py`。后续 #88 将 7 个模块的 GTest 注册到 CTest，常规、ASan/UBSan 和 AVX2 任务按用例并行执行并汇总失败项。 |
 
 ### 8.2 `v1.3.0` 更新后分模块就绪度评级
 

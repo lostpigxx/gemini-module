@@ -72,7 +72,7 @@ struct Reader {
     return true;
   }
 
-  bool ReadStr(std::string* out, size_t max_len = 1024 * 1024) {
+  bool ReadStr(RmString* out, size_t max_len = 1024 * 1024) {
     uint32_t n = 0;
     if (!ReadU32(&n)) return false;
     if (n > max_len || pos + n > len) return false;
@@ -154,7 +154,9 @@ void EncodeLimiter(const QuotaLimiter& limiter, std::string* out) {
 
     AppendU8(out, r->state.initialized ? 1 : 0);
     AppendI64(out, r->state.tat_us);
-    AppendI64(out, r->state.tokens_scaled);
+    // GCRA has no token balance. Older encoders wrote zero to this slot,
+    // and older readers use the conservative rounded-up tat_us.
+    AppendI64(out, r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
     AppendI64(out, r->state.last_refill_ms);
     AppendI64(out, r->state.window_start_ms);
     AppendI64(out, r->state.prev_count);
@@ -184,7 +186,7 @@ void EncodeLimiter(const QuotaLimiter& limiter, std::string* out) {
   }
 }
 
-RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
+RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out, const LimiterLimits* limits) {
   if (!out || data.size() < 6) return RlErr::kCorruptData;
   if (std::memcmp(data.data(), kMagic, 4) != 0) return RlErr::kCorruptData;
 
@@ -201,6 +203,7 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
   constexpr size_t kMinRuleBytes = 4 + 1 + 1 + 6 * 8 + 1 + 7 * 8;
   if (num_rules > 10000 || num_rules > (rd.len - rd.pos) / kMinRuleBytes) return RlErr::kCorruptData;
 
+  if (limits && num_rules > limits->max_rules) return RlErr::kTooManyRules;
   std::vector<Rule> rules;
   rules.reserve(num_rules);
   for (uint32_t i = 0; i < num_rules; ++i) {
@@ -221,6 +224,11 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
         !rd.ReadI64(&r.state.prev_count) || !rd.ReadI64(&r.state.curr_count) || !rd.ReadI64(&r.state.active_slots)) {
       return RlErr::kCorruptData;
     }
+    if (r.config.type == RuleType::kGcra) {
+      r.state.tat_credit = r.state.tokens_scaled;
+      r.state.tokens_scaled = 0;
+      if (r.state.tat_credit < 0 || r.state.tat_credit >= r.config.limit) return RlErr::kCorruptData;
+    }
     r.state.initialized = (init_raw != 0);
     rules.push_back(std::move(r));
   }
@@ -230,6 +238,7 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
   constexpr size_t kMinLeaseBytes = 4 + 1 + 3 * 8 + 4;
   if (num_leases > 1000000 || num_leases > (rd.len - rd.pos) / kMinLeaseBytes) return RlErr::kCorruptData;
 
+  if (limits && num_leases > limits->max_leases) return RlErr::kTooManyLeases;
   std::vector<LeaseRecord> leases;
   leases.reserve(num_leases);
   for (uint32_t i = 0; i < num_leases; ++i) {
@@ -240,7 +249,7 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out) {
       return RlErr::kCorruptData;
     }
     constexpr size_t kMinEntryBytes = 4 + 1 + 8 + 1;
-    if (num_entries > 10000 || num_entries > (rd.len - rd.pos) / kMinEntryBytes) {
+    if (num_entries > num_rules || num_entries > (rd.len - rd.pos) / kMinEntryBytes) {
       return RlErr::kCorruptData;
     }
     rec.entries.reserve(num_entries);
@@ -296,7 +305,7 @@ void ComputeCanonicalDigest(const QuotaLimiter& limiter, uint8_t out_digest[16])
     h.UpdateI64(r->config.default_ttl_ms);
     h.UpdateU8(r->state.initialized ? 1 : 0);
     h.UpdateI64(r->state.tat_us);
-    h.UpdateI64(r->state.tokens_scaled);
+    h.UpdateI64(r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
     h.UpdateI64(r->state.last_refill_ms);
     h.UpdateI64(r->state.window_start_ms);
     h.UpdateI64(r->state.prev_count);

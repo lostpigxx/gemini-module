@@ -1,6 +1,7 @@
 #include "json_serialize.h"
 #include "json_simd.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -40,26 +41,38 @@ struct Writer {
         space_len(op.space ? std::strlen(op.space) : 0),
         compact(indent_len == 0 && newline_len == 0 && space_len == 0) {}
 
+  bool overflow = false;
+
+  void Append(const char* data, size_t length) {
+    if (overflow || length > opts.byte_limit - out.size()) {
+      overflow = true;
+      return;
+    }
+    out.append(data, length);
+  }
+
+  void Push(char c) { Append(&c, 1); }
+
   inline void WriteIndent() {
-    if (newline_len > 0) out.append(opts.newline, newline_len);
+    if (newline_len > 0) Append(opts.newline, newline_len);
     if (indent_len > 0) {
-      for (int i = 0; i < depth; i++) out.append(opts.indent, indent_len);
+      for (int i = 0; i < depth; i++) Append(opts.indent, indent_len);
     }
   }
 
   inline void WriteColon() {
-    out.push_back(':');
-    if (space_len > 0) out.append(opts.space, space_len);
+    Push(':');
+    if (space_len > 0) Append(opts.space, space_len);
   }
 
   void WriteString(const char* data, uint32_t len) {
-    out.push_back('"');
+    Push('"');
     const char* cur = data;
     const char* end = data + len;
-    while (cur < end) {
+    while (cur < end && !overflow) {
       const char* special = json_simd::FindNextEscapeInSerialize(cur, end);
       if (special > cur) {
-        out.append(cur, static_cast<size_t>(special - cur));
+        Append(cur, static_cast<size_t>(special - cur));
       }
       if (special >= end) break;
 
@@ -67,37 +80,38 @@ struct Writer {
       uint8_t esc = kEscapeTable[c];
       if (esc == 1) {
         char buf[6] = {'\\', 'u', '0', '0', kHexChars[c >> 4], kHexChars[c & 0x0F]};
-        out.append(buf, 6);
+        Append(buf, 6);
       } else {
         char buf[2] = {'\\', static_cast<char>(esc)};
-        out.append(buf, 2);
+        Append(buf, 2);
       }
       cur = special + 1;
     }
-    out.push_back('"');
+    Push('"');
   }
 
-  void WriteValue(const JsonValue* v) {
-    if (!v || depth > kMaxJsonDepth) { out.append("null", 4); return; }
+  void WriteValue(const JsonValue* v, int document_depth = 0) {
+    // Reply wrappers affect indentation only.
+    if (!v || document_depth > kMaxJsonDepth) { Append("null", 4); return; }
 
     switch (v->Type()) {
       case JsonType::kNull:
-        out.append("null", 4);
+        Append("null", 4);
         break;
 
       case JsonType::kBool:
-        if (v->GetBool()) out.append("true", 4);
-        else out.append("false", 5);
+        if (v->GetBool()) Append("true", 4);
+        else Append("false", 5);
         break;
 
       case JsonType::kInteger: {
         char buf[32];
         if (v->IsUnsigned()) {
           auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v->GetUnsigned());
-          out.append(buf, static_cast<size_t>(ptr - buf));
+          Append(buf, static_cast<size_t>(ptr - buf));
         } else {
           auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v->GetInteger());
-          out.append(buf, static_cast<size_t>(ptr - buf));
+          Append(buf, static_cast<size_t>(ptr - buf));
         }
         break;
       }
@@ -105,7 +119,7 @@ struct Writer {
       case JsonType::kNumber: {
         char buf[64];
         size_t len = FormatJsonDouble(v->GetNumber(), buf, sizeof(buf));
-        out.append(buf, len);
+        Append(buf, len);
         break;
       }
 
@@ -117,83 +131,83 @@ struct Writer {
 
       case JsonType::kArray: {
         uint32_t len = v->ArrayLen();
-        if (len == 0) { out.append("[]", 2); break; }
-        out.push_back('[');
+        if (len == 0) { Append("[]", 2); break; }
+        Push('[');
         depth++;
         if (v->IsIntArray()) {
           const int64_t* data = v->IntArrayData();
           char buf[32];
-          for (uint32_t i = 0; i < len; i++) {
-            if (i > 0) out.push_back(',');
+          for (uint32_t i = 0; i < len && !overflow; i++) {
+            if (i > 0) Push(',');
             if (!compact) WriteIndent();
             auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), data[i]);
-            out.append(buf, static_cast<size_t>(ptr - buf));
+            Append(buf, static_cast<size_t>(ptr - buf));
           }
         } else if (v->IsDoubleArray()) {
           const double* data = v->DoubleArrayData();
           char buf[64];
-          for (uint32_t i = 0; i < len; i++) {
-            if (i > 0) out.push_back(',');
+          for (uint32_t i = 0; i < len && !overflow; i++) {
+            if (i > 0) Push(',');
             if (!compact) WriteIndent();
             size_t n = FormatJsonDouble(data[i], buf, sizeof(buf));
-            out.append(buf, n);
+            Append(buf, n);
           }
         } else {
-          for (uint32_t i = 0; i < len; i++) {
-            if (i > 0) out.push_back(',');
+          for (uint32_t i = 0; i < len && !overflow; i++) {
+            if (i > 0) Push(',');
             if (!compact) WriteIndent();
-            WriteValue(v->ArrayGet(i));
+            WriteValue(v->ArrayGet(i), document_depth + 1);
           }
         }
         depth--;
         if (!compact) WriteIndent();
-        out.push_back(']');
+        Push(']');
         break;
       }
 
       case JsonType::kObject: {
         uint32_t len = v->ObjectLen();
-        if (len == 0) { out.append("{}", 2); break; }
-        out.push_back('{');
+        if (len == 0) { Append("{}", 2); break; }
+        Push('{');
         depth++;
         if (compact) {
-          for (uint32_t i = 0; i < len; i++) {
-            if (i > 0) out.push_back(',');
+          for (uint32_t i = 0; i < len && !overflow; i++) {
+            if (i > 0) Push(',');
             std::string_view key = v->ObjectKeyAt(i);
             WriteString(key.data(), key.size());
-            out.push_back(':');
-            WriteValue(v->ObjectValueAt(i));
+            Push(':');
+            WriteValue(v->ObjectValueAt(i), document_depth + 1);
           }
         } else {
-          for (uint32_t i = 0; i < len; i++) {
-            if (i > 0) out.push_back(',');
+          for (uint32_t i = 0; i < len && !overflow; i++) {
+            if (i > 0) Push(',');
             WriteIndent();
             std::string_view key = v->ObjectKeyAt(i);
             WriteString(key.data(), key.size());
             WriteColon();
-            WriteValue(v->ObjectValueAt(i));
+            WriteValue(v->ObjectValueAt(i), document_depth + 1);
           }
         }
         depth--;
         if (!compact) WriteIndent();
-        out.push_back('}');
+        Push('}');
         break;
       }
     }
   }
 
   void WriteArraySlice(const JsonValue* const* items, size_t count) {
-    if (count == 0) { out.append("[]", 2); return; }
-    out.push_back('[');
+    if (count == 0) { Append("[]", 2); return; }
+    Push('[');
     depth++;
-    for (size_t i = 0; i < count; i++) {
-      if (i > 0) out.push_back(',');
+    for (size_t i = 0; i < count && !overflow; i++) {
+      if (i > 0) Push(',');
       if (!compact) WriteIndent();
       WriteValue(items[i]);
     }
     depth--;
     if (!compact) WriteIndent();
-    out.push_back(']');
+    Push(']');
   }
 };
 
@@ -269,9 +283,10 @@ size_t FormatJsonDouble(double d, char* buf, size_t cap) {
 
 std::string JsonSerialize(const JsonValue* value, const SerializeOptions& opts) {
   std::string result;
-  result.reserve(EstimateReserve(value));
+  result.reserve(std::min(EstimateReserve(value), opts.byte_limit));
   Writer w{result, opts};
   w.WriteValue(value);
+  if (w.overflow) result.clear();
   return result;
 }
 
@@ -281,25 +296,27 @@ std::string JsonSerializeArray(const JsonValue* const* items, size_t count,
   size_t est = 2;
   for (size_t i = 0; i < count && i < 16; i++) est += EstimateReserve(items[i]);
   if (count > 16) est = (est / 16) * count;
-  result.reserve(est);
+  result.reserve(std::min(est, opts.byte_limit));
   Writer w{result, opts};
   w.WriteArraySlice(items, count);
+  if (w.overflow) result.clear();
   return result;
 }
 
 std::string JsonSerializeObjectOfArrays(const NamedMatchList* lists, size_t count,
                                         const SerializeOptions& opts) {
   std::string result;
-  result.reserve(count * 64 + 16);
+  result.reserve(std::min(count * 64 + 16, opts.byte_limit));
   Writer w{result, opts};
   if (count == 0) {
-    result.append("{}", 2);
+    w.Append("{}", 2);
+    if (w.overflow) result.clear();
     return result;
   }
-  result.push_back('{');
+  w.Push('{');
   w.depth++;
-  for (size_t i = 0; i < count; i++) {
-    if (i > 0) result.push_back(',');
+  for (size_t i = 0; i < count && !w.overflow; i++) {
+    if (i > 0) w.Push(',');
     w.WriteIndent();
     w.WriteString(lists[i].name.data(), static_cast<uint32_t>(lists[i].name.size()));
     w.WriteColon();
@@ -307,6 +324,7 @@ std::string JsonSerializeObjectOfArrays(const NamedMatchList* lists, size_t coun
   }
   w.depth--;
   w.WriteIndent();
-  result.push_back('}');
+  w.Push('}');
+  if (w.overflow) result.clear();
   return result;
 }

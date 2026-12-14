@@ -7,6 +7,23 @@
 
 using namespace gemini_ts;
 
+TEST(TsLabelIndexTest, EstimatedPayloadFollowsMutations) {
+  DbLabelIndex idx;
+  idx.Upsert("a", {{"foo", "bar"}});
+  const size_t baseline = idx.EstimatedBytes();
+  ASSERT_GT(baseline, 0u);
+  idx.Upsert("a", {{"foo", "longer"}});
+  EXPECT_EQ(idx.EstimatedBytes(), baseline + 3);
+  idx.Upsert("other", {});
+  idx.Rename("a", "other");
+  EXPECT_EQ(idx.EstimatedBytes(), baseline + 3 + 4 * 2);
+  idx.Remove("other");
+  EXPECT_EQ(idx.EstimatedBytes(), 0u);
+  idx.Upsert("k", {});
+  idx.Clear();
+  EXPECT_EQ(idx.EstimatedBytes(), 0u);
+}
+
 TEST(TsLabelIndexTest, ParseAndQueryAllSixOperators) {
   DbLabelIndex idx;
   idx.Upsert("ts:1", {{"env", "prod"}, {"region", "us"}, {"tier", "web"}});

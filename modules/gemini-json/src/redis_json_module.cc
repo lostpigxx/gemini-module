@@ -5,6 +5,7 @@ extern "C" {
 #include "gemini_version.h"
 #include "json_commands.h"
 #include "json_type.h"
+#include "json_path.h"
 
 #include <cstring>
 
@@ -33,6 +34,14 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
             nullptr, nullptr) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
+    if (RedisModule_RegisterNumericConfig(
+            ctx, "max-reply-bytes", kDefaultJsonReplyLimit, REDISMODULE_CONFIG_MEMORY, 1, 1LL << 30,
+            [](const char*, void*) -> long long { return JsonReplyLimit; },
+            [](const char*, long long value, void*, RedisModuleString**) -> int {
+              JsonReplyLimit = value;
+              return REDISMODULE_OK;
+            },
+            nullptr, nullptr) != REDISMODULE_OK) return REDISMODULE_ERR;
     if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
@@ -72,6 +81,15 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     return REDISMODULE_ERR;
   }
 
+  tm.rdb_save = RdbSaveAlternateJson;
+  const char* alternate = JsonCompatMode ? kTypeNameNative : kTypeNameCompat;
+  JsonAlternateType = RedisModule_CreateDataType(ctx, alternate,
+                                                JsonCompatMode ? kJsonEncVerBinary : kJsonEncVerCompat, &tm);
+  if (!JsonAlternateType) {
+    RedisModule_Log(ctx, "warning", "Failed to register alternate JSON data type '%s'", alternate);
+    return REDISMODULE_ERR;
+  }
+
   if (RegisterJsonCommands(ctx) != REDISMODULE_OK) {
     RedisModule_Log(ctx, "warning", "Failed to register JSON commands");
     return REDISMODULE_ERR;
@@ -79,6 +97,9 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
 
   if (RedisModule_RegisterInfoFunc) {
     RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
+      RedisModule_InfoAddSection(ictx, "jsonpath");
+      RedisModule_InfoAddFieldLongLong(ictx, "compiled_regex_count", JsonRegexCount());
+      RedisModule_InfoAddFieldLongLong(ictx, "compiled_regex_bytes_estimate", JsonRegexBytesEstimate());
       RedisModule_InfoAddSection(ictx, "config");
       RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
       RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
@@ -90,7 +111,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   if (JsonCompatMode) {
     RedisModule_Log(ctx, "notice",
       "GeminiJSON v%s loaded in COMPAT mode (type=%s, RDB=text) — "
-      "RDB files are cross-compatible with RedisJSON", GEMINI_MODULE_VERSION_STRING, type_name);
+      "existing native keys retain their original type", GEMINI_MODULE_VERSION_STRING, type_name);
   } else {
     RedisModule_Log(ctx, "notice",
       "GeminiJSON v%s loaded in native mode (type=%s, RDB=binary)", GEMINI_MODULE_VERSION_STRING, type_name);

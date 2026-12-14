@@ -628,6 +628,40 @@ TEST(PathEvalTest, FilterSelfScalarAndNestedIndexAndRootRef) {
   JsonValue::Destroy(doc);
 }
 
+TEST(PathEvalTest, WildcardExistenceRequiresANonemptyNodeList) {
+  auto* doc = Parse(R"([{"a":1},{"":5},{},[null],[],[{"k":false}],0])");
+  for (auto path : {"$[?(@.*)]", "$[?(@[*])]", "$[?(count(@.*) > 0)]"}) {
+    auto parsed = ParsePath(path);
+    ASSERT_EQ(parsed.error, nullptr);
+    EXPECT_EQ(EvaluatePath(parsed.path, doc).size(), 4u);
+  }
+  EXPECT_EQ(EvaluatePath(ParsePath("$[?(@[*].k)]").path, doc).size(), 1u);
+  EXPECT_EQ(EvaluatePath(ParsePath("$[?(@[''] == 5)]").path, doc).size(), 1u);
+  for (auto path : {"$[?(@.* == 5)]", "$[?(5 == @[*])]", "$[?(@[*] =~ /x/)]", "$[?(length(@.*) == 1)]"}) {
+    EXPECT_NE(ParsePath(path).error, nullptr);
+  }
+  JsonValue::Destroy(doc);
+}
+
+TEST(PathEvalTest, RegexAdmissionAndAccounting) {
+  size_t count = JsonRegexCount();
+  size_t bytes = JsonRegexBytesEstimate();
+  EXPECT_NE(ParsePath(R"($[?(@.name =~ /(abc)\1/)])").error, nullptr);
+  EXPECT_NE(ParsePath("$[?(match(@.name,'(a{2}){2}'))]").error, nullptr);
+  EXPECT_NE(ParsePath("$[?(search(@.name,'a{65}'))]").error, nullptr);
+  std::string path = "$[?(@.name =~ /[a-z]{2,4}/)]";
+  for (int i = 0; i < 3; ++i) path += "[?(search(@.name,'abc'))]";
+  EXPECT_NE(ParsePath(path + "[?(match(@.name,'abc'))]").error, nullptr);
+  {
+    auto ok = ParsePath(path);
+    ASSERT_EQ(ok.error, nullptr);
+    EXPECT_EQ(JsonRegexCount(), count + 4);
+    EXPECT_GT(JsonRegexBytesEstimate(), bytes);
+  }
+  EXPECT_EQ(JsonRegexCount(), count);
+  EXPECT_EQ(JsonRegexBytesEstimate(), bytes);
+}
+
 TEST(PathEvalTest, FilterRegexAndLargeIntPrecision) {
   auto* doc = MakeTestDoc();
   auto r1 = ParsePath("$.store.book[?(@.author =~ /^tolk/i)]");

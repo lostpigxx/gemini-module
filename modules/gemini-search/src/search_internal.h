@@ -33,9 +33,10 @@ std::shared_mutex& GetTermDictsMutex();
 std::shared_mutex& GetSuggestDictsMutex();
 std::mutex& GetCursorsMutex();
 
-// Race-free synchronization between worker/IO-thread RedisModule_UnblockClient and
-// Redis main-thread DisconnectCallback: holds `mu` across RedisModule_UnblockClient so
-// Redis cannot free `bc` in DisconnectCallback while UnblockClient is executing.
+// Thread-blocked handles require exactly one UnblockClient even after a
+// disconnect. Removing the registration transfers that duty to the winner.
+// A late worker may still hold the old address after Redis reuses it, so
+// completion must match both the handle and its original context.
 template <typename CtxT>
 struct BlockedClientRegistry {
   std::mutex mu;
@@ -51,7 +52,7 @@ struct BlockedClientRegistry {
     if (!bc) return false;
     std::lock_guard<std::mutex> lk(mu);
     auto it = active.find(bc);
-    if (it == active.end()) {
+    if (it == active.end() || it->second != ctx) {
       return false;
     }
     active.erase(it);
@@ -71,9 +72,14 @@ struct BlockedClientRegistry {
       }
     }
     if (ctx) {
-      std::lock_guard<std::mutex> lk(ctx->mu);
-      ctx->cancelled = true;
-      ctx->bc = nullptr;
+      {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->cancelled = true;
+        ctx->bc = nullptr;
+      }
+      // Disconnect owns the registration. Workers retain their shared
+      // contexts and need no reply holder for the disconnected client.
+      RedisModule_UnblockClient(bc, nullptr);
     }
   }
 };
@@ -132,15 +138,18 @@ size_t GetBgIndexBatchKeys();
 uint64_t GetBgIndexTickMs();
 bool GetClusterEnabledConfig();
 int GetClusterRpcPortOffset();
+long long GetQueryTimeoutMs(bool scatter);
 uint64_t GetClusterQueryTimeoutMs();
 size_t GetClusterMaxScatterLimit();
 bool GetClusterBm25Dfs();
 size_t GetClusterAggMaxGroups();
 uint64_t NextIndexGeneration();
 bool IsOnTimeoutReturn();
+int ReplyQueryError(RedisModuleCtx* ctx, const char* error);
 uint64_t GetTotalCursorsCreated();
 uint64_t GetTotalCursorsExpired();
 void PurgeExpiredCursors(int64_t now_ms);
+void RemoveIndexCursors(const std::string& name);
 void PurgeExpiredCursorsLocked(int64_t now_ms);
 
 // Shared argument & indexing helpers (defined in search_state.cc)
@@ -259,6 +268,7 @@ void ReplyWithIndexInfo(
     RedisModuleCtx* ctx, const IndexEntry& entry, uint64_t num_docs, uint64_t num_terms,
     uint64_t inverted_bytes, uint64_t vector_bytes, bool bg_indexing, double percent_indexed,
     uint64_t cursor_idle, uint64_t cursor_created, uint64_t cursor_expired,
+    const gemini_search::FieldFailures& failures,
     const std::vector<std::tuple<std::string, uint64_t, bool, double>>* cluster_shards = nullptr);
 
 // Aggregation & cursor commands (search_agg_cmds.cc)

@@ -7,6 +7,7 @@ extern "C" {
 #include "search_alloc.h"
 #include "search_commands.h"
 #include "search_internal.h"
+#include "search_config.h"
 #include "search_rdb.h"
 
 #include <cstdlib>
@@ -75,28 +76,13 @@ int RegisterSearchModuleConfigs(RedisModuleCtx* ctx) {
     return REDISMODULE_OK;
   }
 
-  auto reg_num = [&](const char* name, const char* cfg_key, long long def_val,
-                     long long min_v, long long max_v, unsigned int flags = REDISMODULE_CONFIG_DEFAULT) -> bool {
-    return RedisModule_RegisterNumericConfig(
-               ctx, name, def_val, flags, min_v, max_v, GetSearchNumericCfg, SetSearchNumericCfg,
-               nullptr, const_cast<char*>(cfg_key)) == REDISMODULE_OK;
-  };
-
-  if (!reg_num("default-dialect", "DEFAULT_DIALECT", 2, 1, 4) ||
-      !reg_num("timeout", "TIMEOUT", 500, 0, 3600000) ||
-      !reg_num("max-expansions", "MAXEXPANSIONS", 200, 1, 1000000) ||
-      !reg_num("min-stem-len", "MINSTEMLEN", 3, 1, 64) ||
-      !reg_num("max-search-results", "MAXSEARCHRESULTS", 1000000, 0, 100000000) ||
-      !reg_num("async-min-docs", "ASYNC_MIN_DOCS", 5000, 0, 100000000) ||
-      !reg_num("bg-index-min-keys", "BG_INDEX_MIN_KEYS", 1000, 0, 100000000) ||
-      !reg_num("bg-index-batch-keys", "BG_INDEX_BATCH_KEYS", 128, 1, 100000) ||
-      !reg_num("bg-index-tick-ms", "BG_INDEX_TICK_MS", 1, 0, 10000) ||
-      !reg_num("cluster-rpc-port-offset", "CLUSTER_RPC_PORT_OFFSET", 20000, 0, 50000,
-               REDISMODULE_CONFIG_IMMUTABLE) ||
-      !reg_num("cluster-query-timeout-ms", "CLUSTER_QUERY_TIMEOUT_MS", 5000, 1, 600000) ||
-      !reg_num("cluster-max-scatter-limit", "CLUSTER_MAX_SCATTER_LIMIT", 10000, 1, 10000000) ||
-      !reg_num("cluster-agg-max-groups", "CLUSTER_AGG_MAX_GROUPS", 100000, 1, 10000000)) {
-    return REDISMODULE_ERR;
+  for (const auto& opt : kSearchNumericOptions) {
+    unsigned int flags = opt.immutable ? REDISMODULE_CONFIG_IMMUTABLE : REDISMODULE_CONFIG_DEFAULT;
+    if (RedisModule_RegisterNumericConfig(ctx, opt.native, opt.default_value, flags, opt.min, opt.max,
+                                          GetSearchNumericCfg, SetSearchNumericCfg, nullptr,
+                                          const_cast<char*>(opt.key)) != REDISMODULE_OK) {
+      return REDISMODULE_ERR;
+    }
   }
 
   if (RedisModule_RegisterBoolConfig(ctx, "cluster-enabled", 1, REDISMODULE_CONFIG_DEFAULT,
@@ -157,7 +143,13 @@ int RegisterSearchModuleConfigs(RedisModuleCtx* ctx) {
             size_t len = 0;
             const char* p = RedisModule_StringPtrLen(val, &len);
             std::string s(p, len);
-            gemini_search::ClusterManager::Instance().SetAuthToken(s);
+            auto& mgr = gemini_search::ClusterManager::Instance();
+            if (s.empty() && mgr.RpcServer().IsRunning() &&
+                !(mgr.IsTlsEnabled() && mgr.GetTlsConfig().auth_clients)) {
+              const auto addr = mgr.RpcServer().BoundAddress();
+              if (addr != "127.0.0.1" && addr != "::1") return REDISMODULE_ERR;
+            }
+            mgr.SetAuthToken(s);
             (void)g_cached_auth_token.Get(s);
             return REDISMODULE_OK;
           },

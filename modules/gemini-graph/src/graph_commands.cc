@@ -87,6 +87,20 @@ PropValue ParsePropValue(std::string_view sv) {
   return PropValue::String(sv);
 }
 
+template <class Properties>
+bool ParseProps(RedisModuleString** argv, int argc, int& i, bool strings, Properties& props) {
+  uint32_t count = 0;
+  if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &count) ||
+      !HasRemainingArgs(i + 2, argc, count, 2)) return false;
+  i += 2;
+  for (uint32_t j = 0; j < count; ++j) {
+    auto key = StrView(argv[i++]);
+    auto value = StrView(argv[i++]);
+    props.emplace_back(key, strings ? PropValue::String(value) : ParsePropValue(value));
+  }
+  return true;
+}
+
 bool ParseDirection(std::string_view sv, Direction* out) {
   if (EqIgnoreCase(sv, "OUT")) {
     *out = Direction::kOut;
@@ -132,6 +146,8 @@ int ReplyGraphErr(RedisModuleCtx* ctx, GraphErr err) {
       return RedisModule_ReplyWithError(ctx, "ERR edge not found");
     case GraphErr::kInvalidArgument:
       return RedisModule_ReplyWithError(ctx, "ERR invalid argument");
+    case GraphErr::kEdgeNotCurrent:
+      return RedisModule_ReplyWithError(ctx, "ERR edge is not current or already superseded");
     case GraphErr::kInvalidTemporalWindow:
       return RedisModule_ReplyWithError(ctx, "ERR invalid temporal window (valid_from must be < valid_to)");
     case GraphErr::kInvalidWeight:
@@ -160,7 +176,10 @@ void ReplyPropValue(RedisModuleCtx* ctx, const PropValue& v) {
       RedisModule_ReplyWithLongLong(ctx, v.AsInt64());
       break;
     case PropType::kDouble:
-      ReplyDoubleString(ctx, v.AsDouble());
+      {
+        auto text = v.ToDisplayString();
+        RedisModule_ReplyWithStringBuffer(ctx, text.data(), text.size());
+      }
       break;
     case PropType::kString: {
       auto sv = v.AsString();
@@ -330,8 +349,9 @@ bool ResolveLabelFilter(const Graph& g, const std::vector<std::string_view>& nam
 
 // Replicate command with any "*" timestamp arguments replaced by concrete ms strings.
 void ReplicateWithConcreteTs(RedisModuleCtx* ctx, const char* cmd, RedisModuleString** argv, int argc,
-                             const std::vector<std::pair<int, int64_t>>& replacements) {
-  if (replacements.empty()) {
+                             const std::vector<std::pair<int, int64_t>>& replacements,
+                             const std::vector<std::pair<std::string_view, int64_t>>& extra = {}) {
+  if (replacements.empty() && extra.empty()) {
     RedisModule_ReplicateVerbatim(ctx);
     return;
   }
@@ -348,6 +368,14 @@ void ReplicateWithConcreteTs(RedisModuleCtx* ctx, const char* cmd, RedisModuleSt
       }
     }
     args.push_back(s);
+  }
+  for (const auto& [name, value] : extra) {
+    auto* kw = RedisModule_CreateString(ctx, name.data(), name.size());
+    auto* ts = RedisModule_CreateStringFromLongLong(ctx, value);
+    args.push_back(kw);
+    args.push_back(ts);
+    created.push_back(kw);
+    created.push_back(ts);
   }
   RedisModule_Replicate(ctx, cmd, "v", args.data(), static_cast<size_t>(args.size()));
   for (auto* s : created) {
@@ -375,17 +403,9 @@ int CmdNodeSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
       i += 2;
       for (uint32_t j = 0; j < cnt; ++j) opts.labels.push_back(StrView(argv[i++]));
-    } else if (EqIgnoreCase(tok, "PROPS")) {
-      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: PROPS requires pair count");
-      uint32_t cnt = 0;
-      if (!ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 2)) {
+    } else if (EqIgnoreCase(tok, "PROPS") || EqIgnoreCase(tok, "STRING_PROPS")) {
+      if (!ParseProps(argv, argc, i, EqIgnoreCase(tok, "STRING_PROPS"), opts.props)) {
         return RedisModule_ReplyWithError(ctx, "ERR syntax error: invalid PROPS count");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) {
-        std::string_view k = StrView(argv[i++]);
-        PropValue v = ParsePropValue(StrView(argv[i++]));
-        opts.props.emplace_back(k, std::move(v));
       }
     } else if (EqIgnoreCase(tok, "NX")) {
       opts.nx = true;
@@ -564,7 +584,7 @@ int CmdNodes(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts|*] [VALID_TO ts] [CREATED_AT ts]
+// 6. G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts|*] [VALID_TO ts|*] [CREATED_AT ts|*]
 //    [PROPS n k v ...] [AUTOCREATE]
 // ---------------------------------------------------------------------------
 int CmdEdgeAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
@@ -619,17 +639,9 @@ int CmdEdgeAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid CREATED_AT");
       }
       i += 2;
-    } else if (EqIgnoreCase(tok, "PROPS")) {
-      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: PROPS requires pair count");
-      uint32_t cnt = 0;
-      if (!ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 2)) {
+    } else if (EqIgnoreCase(tok, "PROPS") || EqIgnoreCase(tok, "STRING_PROPS")) {
+      if (!ParseProps(argv, argc, i, EqIgnoreCase(tok, "STRING_PROPS"), opts.props)) {
         return RedisModule_ReplyWithError(ctx, "ERR syntax error: invalid PROPS count");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) {
-        std::string_view k = StrView(argv[i++]);
-        PropValue val = ParsePropValue(StrView(argv[i++]));
-        opts.props.emplace_back(k, std::move(val));
       }
     } else if (EqIgnoreCase(tok, "AUTOCREATE")) {
       opts.autocreate = true;
@@ -756,17 +768,9 @@ int CmdEdgeSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
       opts.valid_to_ms = ts;
       i += 2;
-    } else if (EqIgnoreCase(tok, "PROPS")) {
-      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: PROPS requires pair count");
-      uint32_t cnt = 0;
-      if (!ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 2)) {
+    } else if (EqIgnoreCase(tok, "PROPS") || EqIgnoreCase(tok, "STRING_PROPS")) {
+      if (!ParseProps(argv, argc, i, EqIgnoreCase(tok, "STRING_PROPS"), opts.props)) {
         return RedisModule_ReplyWithError(ctx, "ERR syntax error: invalid PROPS count");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) {
-        std::string_view k = StrView(argv[i++]);
-        PropValue val = ParsePropValue(StrView(argv[i++]));
-        opts.props.emplace_back(k, std::move(val));
       }
     } else if (EqIgnoreCase(tok, "REPLACE_PROPS")) {
       opts.replace_props = true;
@@ -900,8 +904,10 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   const int64_t now_ms = RedisModule_Milliseconds();
   int64_t at_ts = now_ms;
   bool has_at_arg = false;
+  bool has_created_at = false;
   std::vector<std::pair<int, int64_t>> ts_replacements;
   EdgeAddOptions opts;
+  opts.temporal.created_ms = now_ms;
 
   int i = 6;
   while (i < argc) {
@@ -917,22 +923,25 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid AT timestamp");
       }
       i += 2;
+    } else if (EqIgnoreCase(tok, "CREATED_AT")) {
+      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: CREATED_AT requires value");
+      has_created_at = true;
+      std::string_view v = StrView(argv[i + 1]);
+      if (v == "*") {
+        opts.temporal.created_ms = now_ms;
+        ts_replacements.emplace_back(i + 1, now_ms);
+      } else if (!ParseInt64(v, &opts.temporal.created_ms)) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid CREATED_AT");
+      }
+      i += 2;
     } else if (EqIgnoreCase(tok, "WEIGHT")) {
       if (i + 1 >= argc || !ParseDouble(StrView(argv[i + 1]), &opts.weight)) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid WEIGHT");
       }
       i += 2;
-    } else if (EqIgnoreCase(tok, "PROPS")) {
-      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: PROPS requires pair count");
-      uint32_t cnt = 0;
-      if (!ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 2)) {
+    } else if (EqIgnoreCase(tok, "PROPS") || EqIgnoreCase(tok, "STRING_PROPS")) {
+      if (!ParseProps(argv, argc, i, EqIgnoreCase(tok, "STRING_PROPS"), opts.props)) {
         return RedisModule_ReplyWithError(ctx, "ERR syntax error: invalid PROPS count");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) {
-        std::string_view k = StrView(argv[i++]);
-        PropValue val = ParsePropValue(StrView(argv[i++]));
-        opts.props.emplace_back(k, std::move(val));
       }
     } else if (EqIgnoreCase(tok, "AUTOCREATE")) {
       opts.autocreate = true;
@@ -952,28 +961,21 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EdgeId new_eid = kInvalidEdgeId;
-  GraphErr err = g->SupersedeEdge(old_eid, new_src, new_dst, new_type, at_ts, opts, &new_eid);
+  // Pre-upgrade AOF/replication used AT as creation time and allowed
+  // multiple replacements. Preserve its edge IDs while replaying that format.
+  const int flags = RedisModule_GetContextFlags(ctx);
+  const bool legacy = !has_created_at && (flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED));
+  if (legacy) opts.temporal.created_ms = at_ts;
+  GraphErr err = g->SupersedeEdge(old_eid, new_src, new_dst, new_type, at_ts, opts, &new_eid, legacy);
   RedisModule_CloseKey(key);
   if (err != GraphErr::kOk) return ReplyGraphErr(ctx, err);
 
   GetGraphMetrics().edge_supersedes.fetch_add(1, std::memory_order_relaxed);
-  if (!ts_replacements.empty()) {
-    ReplicateWithConcreteTs(ctx, "G.EDGE.SUPERSEDE", argv, argc, ts_replacements);
-  } else if (!has_at_arg) {
-    // Append explicit AT <at_ts> for deterministic master-replica replay.
-    std::vector<RedisModuleString*> args;
-    args.reserve(static_cast<size_t>(argc + 1));
-    for (int k = 1; k < argc; ++k) args.push_back(argv[k]);
-    RedisModuleString* at_kw = RedisModule_CreateString(ctx, "AT", 2);
-    RedisModuleString* at_val = RedisModule_CreateStringFromLongLong(ctx, at_ts);
-    args.push_back(at_kw);
-    args.push_back(at_val);
-    RedisModule_Replicate(ctx, "G.EDGE.SUPERSEDE", "v", args.data(), static_cast<size_t>(args.size()));
-    RedisModule_FreeString(ctx, at_kw);
-    RedisModule_FreeString(ctx, at_val);
-  } else {
-    RedisModule_ReplicateVerbatim(ctx);
-  }
+  std::vector<std::pair<std::string_view, int64_t>> extra;
+  if (!has_at_arg) extra.emplace_back("AT", at_ts);
+  // A missing CREATED_AT marks legacy replay on downstream replicas and AOF restarts.
+  if (!has_created_at && !legacy) extra.emplace_back("CREATED_AT", opts.temporal.created_ms);
+  ReplicateWithConcreteTs(ctx, "G.EDGE.SUPERSEDE", argv, argc, ts_replacements, extra);
   return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(new_eid));
 }
 
@@ -1628,7 +1630,16 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto ksv = StrView(argv[1]);
   std::string skey = std::to_string(dbid) + ":" + std::string(ksv.data(), ksv.size());
   auto& st_state = GetChunkStagingState();
-  EvictExpiredChunkStaging(&st_state, now_ms);
+  // AOF rewrite emits a contiguous sequence of 64 KiB records, including
+  // for graphs larger than the interactive transfer budget. Do not expire
+  // or apply the client quota to an already admitted persistence stream.
+  const int flags = RedisModule_GetContextFlags(ctx);
+  const bool replay = flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED);
+  if (!replay) EvictExpiredChunkStaging(&st_state, now_ms);
+  const auto exceeds_budget = [&](size_t staged) {
+    return !replay && (payload.size() > kMaxChunkStagingTotalBytes ||
+                       staged > kMaxChunkStagingTotalBytes - payload.size());
+  };
 
   auto erase_staging = [&](const std::string& k) {
     auto it = st_state.entries.find(k);
@@ -1653,6 +1664,8 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RedisModule_ModuleTypeSetValue(key, GraphModuleType, g);
     RedisModule_CloseKey(key);
 
+    if (flags & REDISMODULE_CTX_FLAGS_LOADING) return RedisModule_ReplyWithSimpleString(ctx, "OK");
+
     // Atomic replication: emit all chunks only after decode succeeds so failed transfers never leak.
     auto chunks = SplitIntoChunks(full_payload, kDefaultAofChunkSize);
     uint64_t nchunks = chunks.size();
@@ -1666,13 +1679,15 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (total_chunks == 1 && chunk_idx == 0) {
     erase_staging(skey);
+    if (exceeds_budget(0)) {
+      return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
+    }
     return finalize_decode(payload);
   }
 
   if (chunk_idx == 0) {
     erase_staging(skey);
-    if (payload.size() > kMaxChunkStagingTotalBytes ||
-        st_state.total_bytes > kMaxChunkStagingTotalBytes - payload.size()) {
+    if (exceeds_budget(st_state.total_bytes)) {
       return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
     }
     ChunkStaging st;
@@ -1691,8 +1706,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR out-of-order G.LOADCHUNK");
   }
 
-  if (payload.size() > kMaxChunkStagingTotalBytes ||
-      st_state.total_bytes > kMaxChunkStagingTotalBytes - payload.size()) {
+  if (exceeds_budget(st_state.total_bytes)) {
     erase_staging(skey);
     return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
   }
@@ -1792,23 +1806,23 @@ int RegisterGraphCommands(RedisModuleCtx* ctx) {
   };
 
   static const CmdDef kCmds[] = {
-      {"G.NODE.SET", CmdNodeSet, "write deny-oom fast", "write fast", -3, true},
-      {"G.NODE.GET", CmdNodeGet, "readonly fast", "read fast", 3, false},
+      {"G.NODE.SET", CmdNodeSet, "write deny-oom", "write slow", -3, true},
+      {"G.NODE.GET", CmdNodeGet, "readonly", "read slow", 3, false},
       {"G.NODE.DEL", CmdNodeDel, "write", "write", -3, true},
       {"G.NODE.EXISTS", CmdNodeExists, "readonly fast", "read fast", 3, false},
       {"G.NODES", CmdNodes, "readonly", "read", -2, false},
       {"G.EDGE.ADD", CmdEdgeAdd, "write deny-oom fast", "write fast", -5, true},
       {"G.EDGE.GET", CmdEdgeGet, "readonly fast", "read fast", 3, false},
-      {"G.EDGE.SET", CmdEdgeSet, "write deny-oom fast", "write fast", -3, true},
+      {"G.EDGE.SET", CmdEdgeSet, "write deny-oom", "write slow", -3, true},
       {"G.EDGE.DEL", CmdEdgeDel, "write", "write", -3, true},
-      {"G.EDGE.EXPIRE", CmdEdgeExpire, "write fast", "write fast", -3, true},
-      {"G.EDGE.SUPERSEDE", CmdEdgeSupersede, "write deny-oom fast", "write fast", -6, true},
-      {"G.NEIGHBORS", CmdNeighbors, "readonly fast", "read fast", -3, false},
+      {"G.EDGE.EXPIRE", CmdEdgeExpire, "write", "write slow", -3, true},
+      {"G.EDGE.SUPERSEDE", CmdEdgeSupersede, "write deny-oom", "write slow", -6, true},
+      {"G.NEIGHBORS", CmdNeighbors, "readonly", "read slow", -3, false},
       {"G.SUBGRAPH", CmdSubgraph, "readonly", "read slow", -4, false},
       {"G.SHORTESTPATH", CmdShortestPath, "readonly", "read slow", -4, false},
       {"G.PPR", CmdPpr, "readonly", "read slow", -4, false},
-      {"G.DEGREE", CmdDegree, "readonly fast", "read fast", -3, false},
-      {"G.INFO", CmdInfo, "readonly fast", "read fast", 2, false},
+      {"G.DEGREE", CmdDegree, "readonly", "read slow", -3, false},
+      {"G.INFO", CmdInfo, "readonly", "read slow", 2, false},
       {"G.LOADCHUNK", CmdLoadChunk, "write deny-oom", "write admin", 5, true},
   };
 

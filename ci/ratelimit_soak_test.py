@@ -3,12 +3,13 @@
 Short soak & concurrency stress test for gemini-ratelimit (Redis 7 & Valkey 9).
 Drives concurrent RL.CREATE / RL.RULE.SET / RL.ACQUIRE / RL.SETTLE / RL.RELEASE /
 RL.RENEW / RL.THROTTLE / RL.PEEK / RL.INFO / RL.RESET / COPY / UNLINK / BGREWRITEAOF
-workloads and verifies zero crashes, concurrency invariants, and clean AOF reload.
+workloads and verifies zero crashes, concurrency invariants, and command-based RL.LOADCHUNK replay.
 
 Usage:
   SOAK_DURATION_SEC=10 python3 ci/ratelimit_soak_test.py [./build/gemini_ratelimit.so]
 """
 
+from pathlib import Path
 import os
 import random
 import shutil
@@ -126,6 +127,7 @@ def start_server(bin_path, mod_path, port, workdir, appendonly=False):
         "--dir", workdir,
         "--save", "",
         "--appendonly", "yes" if appendonly else "no",
+        "--aof-use-rdb-preamble", "no",
         "--enable-debug-command", "yes",
         "--loadmodule", os.path.abspath(mod_path),
     ]
@@ -269,6 +271,13 @@ def main():
             if "aof_rewrite_in_progress:0" in bg_c.cmd("INFO", "persistence"):
                 break
             time.sleep(0.1)
+        else:
+            raise RuntimeError("AOF rewrite timed out")
+        aof_dir = Path(workdir) / "appendonlydir"
+        manifest = (aof_dir / "appendonly.aof.manifest").read_text().splitlines()
+        bases = [line.split()[1] for line in manifest if line.endswith(" type b")]
+        assert len(bases) == 1 and bases[0].endswith(".base.aof"), manifest
+        assert b"\r\nRL.LOADCHUNK\r\n" in (aof_dir / bases[0]).read_bytes(), "Missing RL.LOADCHUNK"
         digests_before = {k: bg_c.cmd("DEBUG", "DIGEST-VALUE", k) for k in keys}
         bg_c.close()
 

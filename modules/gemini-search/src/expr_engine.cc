@@ -32,15 +32,65 @@ bool ExprValue::Truthy() const {
 // Evaluator
 // =============================================================
 
-ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
+namespace {
+struct Evaluation {
+  int64_t deadline_ms;
+  std::string& error;
+
+  bool Check() {
+    if (!error.empty()) return false;
+    if (deadline_ms <= 0) return true;
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL < deadline_ms) return true;
+    error = "ERR query timeout";
+    return false;
+  }
+
+  bool Fits(size_t len, size_t used = 0) {
+    if (len <= kMaxExprStringBytes - used) return true;
+    error = "ERR expression string exceeds 1 MiB";
+    return false;
+  }
+
+  // KMP reports non-overlapping matches. A visitor can stop after its first
+  // result. Check the deadline during both preprocessing and the scan.
+  template <typename Visitor>
+  bool Matches(const std::string& s, const std::string& pattern, Visitor visit) {
+    if (pattern.empty() || pattern.size() > s.size()) return true;
+    std::vector<uint32_t> failure(pattern.size());
+    for (size_t i = 1, j = 0; i < pattern.size(); ++i) {
+      if ((i & 4095) == 0 && !Check()) return false;
+      while (j && pattern[i] != pattern[j]) j = failure[j - 1];
+      if (pattern[i] == pattern[j]) ++j;
+      failure[i] = static_cast<uint32_t>(j);
+    }
+    for (size_t i = 0, j = 0; i < s.size(); ++i) {
+      if ((i & 4095) == 0 && !Check()) return false;
+      while (j && s[i] != pattern[j]) j = failure[j - 1];
+      if (s[i] == pattern[j]) ++j;
+      if (j != pattern.size()) continue;
+      if (!visit(i + 1 - j)) return error.empty();
+      j = 0;
+    }
+    return true;
+  }
+
+  ExprValue EvalExpr(const ExprNode& node, const ExprRow& row);
+};
+
+ExprValue Evaluation::EvalExpr(const ExprNode& node, const ExprRow& row) {
+  if (!Check()) return {};
   switch (node.op) {
     case ExprNode::Op::kLitNum:
       return ExprValue::Num(node.num_val);
     case ExprNode::Op::kLitStr:
+      if (!Fits(node.str_val.size())) return {};
       return ExprValue::Str(node.str_val);
     case ExprNode::Op::kFieldRef: {
       auto it = row.find(node.str_val);
       if (it == row.end()) return ExprValue::Str("");
+      if (!Fits(it->second.size())) return {};
       return ExprValue::Str(it->second);
     }
 
@@ -136,12 +186,18 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
 
     case ExprNode::Op::kFnLower: {
       auto s = EvalExpr(node.children[0], row).AsString();
-      for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      for (size_t i = 0; i < s.size(); ++i) {
+        if ((i & 4095) == 0 && !Check()) return {};
+        s[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+      }
       return ExprValue::Str(std::move(s));
     }
     case ExprNode::Op::kFnUpper: {
       auto s = EvalExpr(node.children[0], row).AsString();
-      for (auto& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      for (size_t i = 0; i < s.size(); ++i) {
+        if ((i & 4095) == 0 && !Check()) return {};
+        s[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[i])));
+      }
       return ExprValue::Str(std::move(s));
     }
     case ExprNode::Op::kFnStrlen:
@@ -160,13 +216,17 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
       std::string result;
       size_t ci = 1;
       for (size_t fi = 0; fi < fmt.size(); fi++) {
+        if ((fi & 4095) == 0 && !Check()) return {};
         if (fmt[fi] == '%' && fi + 1 < fmt.size() && fmt[fi + 1] == 's') {
           if (ci < node.children.size()) {
-            result += EvalExpr(node.children[ci], row).AsString();
+            auto part = EvalExpr(node.children[ci], row).AsString();
+            if (!Fits(part.size(), result.size())) return {};
+            result += part;
             ci++;
           }
           fi++;
         } else {
+          if (!Fits(1, result.size())) return {};
           result += fmt[fi];
         }
       }
@@ -192,7 +252,9 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
     case ExprNode::Op::kFnContains: {
       auto s = EvalExpr(node.children[0], row).AsString();
       auto sub = EvalExpr(node.children[1], row).AsString();
-      return ExprValue::Num(s.find(sub) != std::string::npos ? 1.0 : 0.0);
+      bool found = sub.empty();
+      if (!Matches(s, sub, [&](size_t) { found = true; return false; })) return {};
+      return ExprValue::Num(found ? 1.0 : 0.0);
     }
     case ExprNode::Op::kFnTrim: {
       auto s = EvalExpr(node.children[0], row).AsString();
@@ -206,12 +268,19 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
       auto from = EvalExpr(node.children[1], row).AsString();
       auto to = EvalExpr(node.children[2], row).AsString();
       if (from.empty()) return ExprValue::Str(std::move(s));
-      size_t p = 0;
-      while ((p = s.find(from, p)) != std::string::npos) {
-        s.replace(p, from.size(), to);
-        p += to.size();
-      }
-      return ExprValue::Str(std::move(s));
+      if (from.size() > s.size()) return ExprValue::Str(std::move(s));
+      std::string result;
+      size_t start = 0;
+      if (!Matches(s, from, [&](size_t pos) {
+        if (!Fits(pos - start + to.size(), result.size())) return false;
+        result.append(s, start, pos - start);
+        result += to;
+        start = pos + from.size();
+        return true;
+      })) return {};
+      if (!Fits(s.size() - start, result.size())) return {};
+      result.append(s, start);
+      return ExprValue::Str(std::move(result));
     }
     case ExprNode::Op::kFnSplit: {
       auto s = EvalExpr(node.children[0], row).AsString();
@@ -222,17 +291,17 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
       if (sep.empty() || target_idx < 0) return ExprValue::Str("");
       int cur = 0;
       size_t start = 0;
-      while (true) {
-        size_t pos = s.find(sep, start);
+      size_t end = s.size();
+      if (!Matches(s, sep, [&](size_t pos) {
         if (cur == target_idx) {
-          return ExprValue::Str(pos == std::string::npos ? s.substr(start)
-                                                         : s.substr(start, pos - start));
+          end = pos;
+          return false;
         }
-        if (pos == std::string::npos) break;
         start = pos + sep.size();
-        cur++;
-      }
-      return ExprValue::Str("");
+        ++cur;
+        return true;
+      })) return {};
+      return ExprValue::Str(cur == target_idx ? s.substr(start, end - start) : "");
     }
     case ExprNode::Op::kFnYear:
     case ExprNode::Op::kFnMonthOfYear:
@@ -301,6 +370,23 @@ ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
   return ExprValue::Num(0.0);
 }
 
+}  // namespace
+
+bool TryEvalExpr(const ExprNode& node, const ExprRow& row, int64_t deadline_ms,
+                 ExprValue& value, std::string& error) {
+  error.clear();
+  Evaluation eval{deadline_ms, error};
+  value = eval.EvalExpr(node, row);
+  return eval.Check();
+}
+
+ExprValue EvalExpr(const ExprNode& node, const ExprRow& row) {
+  ExprValue value;
+  std::string error;
+  if (!TryEvalExpr(node, row, 0, value, error)) return {};
+  return value;
+}
+
 // =============================================================
 // Recursive descent expression parser
 // =============================================================
@@ -311,6 +397,7 @@ struct ExprParser {
   size_t pos = 0;
   std::string& error;
   int depth = 0;
+  size_t primaries = 0;
 
   ExprParser(const std::string& s, std::string& err) : input(s), error(err) {}
 
@@ -337,16 +424,26 @@ struct ExprParser {
       error = "ERR expr: exceeds maximum nesting depth";
       return false;
     }
+    // Count leaves too: a left-associated operator chain does not recurse
+    // during parsing but still recurses during evaluation and destruction.
+    if (++primaries > 128) {
+      error = "ERR expr: too many terms";
+      return false;
+    }
+    ++depth;
+    bool ok = ParsePrimaryBody(out);
+    --depth;
+    return ok;
+  }
+
+  bool ParsePrimaryBody(ExprNode& out) {
     SkipSpaces();
     char c = Peek();
 
     if (c == '!') {
       pos++;
       ExprNode child;
-      depth++;
-      bool ok = ParsePrimary(child);
-      depth--;
-      if (!ok) return false;
+      if (!ParsePrimary(child)) return false;
       out.op = ExprNode::Op::kNot;
       out.children.push_back(std::move(child));
       return true;
@@ -354,10 +451,7 @@ struct ExprParser {
 
     if (c == '(') {
       pos++;
-      depth++;
-      bool ok = ParseOr(out);
-      depth--;
-      if (!ok) return false;
+      if (!ParseOr(out)) return false;
       SkipSpaces();
       if (Peek() != ')') {
         error = "ERR expr: expected )";

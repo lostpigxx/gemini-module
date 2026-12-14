@@ -9,6 +9,8 @@
 #include <vector>
 
 struct CompiledRegex;
+size_t JsonRegexBytesEstimate();
+size_t JsonRegexCount();
 
 enum class PathSegType : uint8_t {
   kRoot,
@@ -146,4 +148,8 @@ PathParseResult ParsePath(std::string_view input);
 // Returns pointer to cached JsonPath on success, or nullptr with *error set.
 const JsonPath* ParsePathCached(std::string_view input, const char** error);
 
-std::vector<PathMatch> EvaluatePath(const JsonPath& path, JsonValue* root);
+std::vector<PathMatch> EvaluatePath(const JsonPath& path, JsonValue* root, EvalBudget& budget);
+inline std::vector<PathMatch> EvaluatePath(const JsonPath& path, JsonValue* root) {
+  EvalBudget budget;
+  return EvaluatePath(path, root, budget);
+}

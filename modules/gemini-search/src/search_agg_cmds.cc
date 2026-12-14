@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <set>
@@ -26,27 +27,18 @@ using gemini_search::ReduceOp;
 namespace {
 
 bool ParseAggLong(RedisModuleString* arg, long long& out) {
-  std::string s(ArgView(arg));
-  if (s.empty()) return false;
-  char* ep = nullptr;
-  out = std::strtoll(s.c_str(), &ep, 10);
-  return ep != s.c_str() && *ep == '\0';
+  return RedisModule_StringToLongLong(arg, &out) == REDISMODULE_OK;
 }
 
 bool ParseAggU64(RedisModuleString* arg, uint64_t& out) {
-  std::string s(ArgView(arg));
-  if (s.empty() || s[0] == '-') return false;
-  char* ep = nullptr;
-  out = static_cast<uint64_t>(std::strtoull(s.c_str(), &ep, 10));
-  return ep != s.c_str() && *ep == '\0';
+  auto s = ArgView(arg);
+  if (s.empty()) return false;
+  auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
+  return ec == std::errc{} && end == s.data() + s.size();
 }
 
 bool ParseAggDouble(RedisModuleString* arg, double& out) {
-  std::string s(ArgView(arg));
-  if (s.empty()) return false;
-  char* ep = nullptr;
-  out = std::strtod(s.c_str(), &ep);
-  return ep != s.c_str() && *ep == '\0' && std::isfinite(out);
+  return RedisModule_StringToDouble(arg, &out) == REDISMODULE_OK && std::isfinite(out);
 }
 
 constexpr const char* kInternalDocIdKey = "\x01__doc_id";
@@ -548,10 +540,11 @@ int FtCursorCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   req.cursor_id = cid;
   if (is_read && argc >= 6 && MatchArg(ArgView(argv[4]), "COUNT")) {
     long long cnt = 0;
-    if (ParseAggLong(argv[5], cnt) && cnt > 0) {
-      req.has_count = true;
-      req.count = static_cast<uint64_t>(cnt);
+    if (!ParseAggLong(argv[5], cnt) || cnt <= 0) {
+      return RedisModule_ReplyWithError(ctx, "ERR COUNT must be a positive integer");
     }
+    req.has_count = true;
+    req.count = static_cast<uint64_t>(cnt);
   }
 
   // First try local cursor map (handles standalone and same-node cluster cursors)
@@ -615,6 +608,7 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
   for (const auto& [k, v] : req.params) params[k] = v;
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   qopts.language = entry.spec.language;
   qopts.dialect = req.dialect;
   qopts.max_expansions = GetMaxExpansions();
@@ -816,7 +810,8 @@ struct ParsedAggOptions {
   std::vector<PipelineStage> stages;
   std::unordered_map<std::string, std::string> params;
   int dialect = 2;
-  long long timeout_ms = 0;
+  long long timeout_ms = GetQueryTimeoutMs(
+      gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
   bool with_cursor = false;
   size_t cursor_count = 1000;
   int64_t cursor_max_idle_ms = 300000;
@@ -955,6 +950,15 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
         return false;
       }
 
+      if (nargs > argc - arg_i) {
+        err_out = "ERR REDUCE nargs exceeds remaining arguments";
+        return false;
+      }
+      if ((rop.func == ReduceFunc::kQuantile || rop.func == ReduceFunc::kRandomSample) && nargs != 2) {
+        err_out = "ERR reducer requires a field and a numeric argument";
+        return false;
+      }
+      const int args_end = arg_i + static_cast<int>(nargs);
       long long consumed = 0;
       if (needs_field && nargs >= 1) {
         if (arg_i >= argc) { err_out = "ERR REDUCE missing field argument"; return false; }
@@ -969,7 +973,10 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
 
       if (rop.func == ReduceFunc::kQuantile && consumed < nargs) {
         if (arg_i >= argc) { err_out = "ERR QUANTILE requires percentile"; return false; }
-        ParseAggDouble(argv[arg_i++], rop.quantile_pct);
+        if (!ParseAggDouble(argv[arg_i++], rop.quantile_pct) || rop.quantile_pct < 0 || rop.quantile_pct > 1) {
+          err_out = "ERR QUANTILE percentile must be in [0, 1]";
+          return false;
+        }
         consumed++;
       }
       if (rop.func == ReduceFunc::kFirstValue && consumed < nargs) {
@@ -991,14 +998,15 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
       if (rop.func == ReduceFunc::kRandomSample && consumed < nargs) {
         if (arg_i >= argc) { err_out = "ERR RANDOM_SAMPLE requires count"; return false; }
         long long rsc = 0;
-        ParseAggLong(argv[arg_i++], rsc);
+        if (!ParseAggLong(argv[arg_i++], rsc) || rsc <= 0 || rsc > 1000000) {
+          err_out = "ERR RANDOM_SAMPLE count must be in [1, 1000000]";
+          return false;
+        }
         rop.random_sample_count = static_cast<long>(rsc);
         consumed++;
       }
 
-      for (long long skip = consumed; skip < nargs; skip++) {
-        if (arg_i < argc) arg_i++;
-      }
+      arg_i = args_end;
 
       if (arg_i >= argc || !MatchArg(ArgView(argv[arg_i]), "AS")) {
         err_out = "ERR REDUCE requires AS alias";
@@ -1023,7 +1031,7 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
       arg_i++;
       if (arg_i >= argc) { err_out = "ERR SORTBY requires count"; return false; }
       long long sb_count = 0;
-      if (!ParseAggLong(argv[arg_i++], sb_count) || sb_count < 1 || arg_i + sb_count > argc) {
+      if (!ParseAggLong(argv[arg_i++], sb_count) || sb_count < 1 || sb_count > argc - arg_i) {
         err_out = "ERR SORTBY count invalid";
         return false;
       }
@@ -1060,7 +1068,7 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
       if (arg_i >= argc) { err_out = "ERR PARAMS requires count"; return false; }
       long long pcount = 0;
       if (!ParseAggLong(argv[arg_i++], pcount) || pcount < 0 || pcount % 2 != 0 ||
-          arg_i + pcount > argc) {
+          pcount > argc - arg_i) {
         err_out = "ERR invalid PARAMS specification";
         return false;
       }
@@ -1095,15 +1103,19 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
       arg_i++;
       if (arg_i >= argc) { err_out = "ERR COUNT requires a value"; return false; }
       long long cv = 0;
-      if (ParseAggLong(argv[arg_i], cv) && cv > 0) out.cursor_count = static_cast<size_t>(cv);
+      if (!ParseAggLong(argv[arg_i], cv) || cv <= 0) {
+        err_out = "ERR COUNT must be a positive integer";
+        return false;
+      }
+      out.cursor_count = static_cast<size_t>(cv);
       arg_i++;
     } else if (MatchArg(kw, "MAXIDLE")) {
       pending_groupby = nullptr;
       arg_i++;
       if (arg_i >= argc) { err_out = "ERR MAXIDLE requires a value"; return false; }
       long long mv = 0;
-      if (!ParseAggLong(argv[arg_i], mv) || mv < 0) {
-        err_out = "ERR MAXIDLE must be a non-negative integer";
+      if (!ParseAggLong(argv[arg_i], mv) || mv <= 0) {
+        err_out = "ERR MAXIDLE must be a positive integer";
         return false;
       }
       out.cursor_max_idle_ms = static_cast<int64_t>(mv);
@@ -1113,14 +1125,22 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
       arg_i++;
       if (arg_i >= argc) { err_out = "ERR option requires a value"; return false; }
       long long d = 0;
-      if (ParseAggLong(argv[arg_i], d) && d >= 1) out.dialect = static_cast<int>(d);
+      if (!ParseAggLong(argv[arg_i], d) || d < 1 || d > 4) {
+        err_out = "ERR DIALECT must be an integer in [1, 4]";
+        return false;
+      }
+      out.dialect = static_cast<int>(d);
       arg_i++;
     } else if (MatchArg(kw, "TIMEOUT")) {
       pending_groupby = nullptr;
       arg_i++;
       if (arg_i >= argc) { err_out = "ERR option requires a value"; return false; }
       long long tms = 0;
-      if (ParseAggLong(argv[arg_i], tms) && tms > 0) out.timeout_ms = tms;
+      if (!ParseAggLong(argv[arg_i], tms) || tms < 0) {
+        err_out = "ERR TIMEOUT must be a non-negative integer";
+        return false;
+      }
+      out.timeout_ms = tms;
       arg_i++;
     } else if (MatchArg(kw, "SCORER")) {
       pending_groupby = nullptr;
@@ -1292,6 +1312,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   }
 
   QueryOptions qopts;
+  qopts.max_knn_k = GetMaxSearchResults();
   std::unordered_set<std::string> custom_dict_copy;
   {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
@@ -1348,8 +1369,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   // Phase 70: Cluster Two-Phase Map-Reduce FT.AGGREGATE & Coordinator-hosted cursors
   if (gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     int64_t cluster_timeout_ms =
-        (timeout_ms > 0) ? static_cast<int64_t>(timeout_ms)
-                         : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+        static_cast<int64_t>(timeout_ms);
 
     auto split = gemini_search::SplitAggPipeline(stages, parsed.has_knn);
 
@@ -1357,6 +1377,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     aplan.is_knn = parsed.has_knn;
     aplan.knn_k = parsed.knn_k;
     aplan.with_cursor = with_cursor;
+    aplan.cursor_owner = entry_ptr;
     aplan.cursor_count = cursor_count;
     aplan.cursor_max_idle_ms = cursor_max_idle_ms;
     aplan.timeout_ms = cluster_timeout_ms;
@@ -1503,6 +1524,9 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
           {
             std::lock_guard<std::mutex> lk(actx->mu);
             if (!actx->cancelled) {
+              if (err.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+                err = "ERR query timeout";
+              }
               actx->error = std::move(err);
               actx->rows = std::move(out_rows);
               to_unblock = actx->bc;
@@ -1526,7 +1550,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     did_direct_streaming = true;
   }
   if (stream_timed_out) {
-    return RedisModule_ReplyWithError(ctx, "ERR query timeout");
+    return ReplyQueryError(ctx, "ERR query timeout");
   }
 
   if (!did_direct_streaming) {
@@ -1542,7 +1566,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                      entry.text_indices, entry.geo_indices, ferr,
                                      qopts, &entry.geoshape_indices, &params,
                                      &entry.vector_indices, &entry.synonyms);
-          if (!ferr.empty()) return RedisModule_ReplyWithError(ctx, ferr.c_str());
+          if (!ferr.empty()) return ReplyQueryError(ctx, ferr.c_str());
           knn_hits = vidx->KnnQueryFiltered(qvec.data(), parsed.knn_k, cands,
                                             parsed.knn_ef_runtime, parsed.knn_oversample);
         } else {
@@ -1563,7 +1587,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                  qopts, &entry.geoshape_indices, &params,
                                  &entry.vector_indices, &entry.synonyms);
       if (!eval_error.empty()) {
-        return RedisModule_ReplyWithError(ctx, eval_error.c_str());
+        return ReplyQueryError(ctx, eval_error.c_str());
       }
     }
 
@@ -1591,7 +1615,11 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                         stages.end());
   if (!rem_stages.empty() &&
       !ExecuteAggPipeline(rows, rem_stages, qopts.deadline_ms, pipe_err)) {
-    return RedisModule_ReplyWithError(ctx, pipe_err.c_str());
+    return ReplyQueryError(ctx, pipe_err.c_str());
+  }
+
+  if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
+    return ReplyQueryError(ctx, "ERR query timeout");
   }
 
   // Reply
@@ -1604,6 +1632,11 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     int64_t now_ms = NowMs();
     uint64_t cid = 0;
     {
+      std::shared_lock<std::shared_mutex> table_lk(GetIndicesMutex());
+      auto owner = GetIndices().find(idx_str);
+      if (owner == GetIndices().end() || owner->second != entry_ptr) {
+        return RedisModule_ReplyWithError(ctx, "ERR index changed during aggregation");
+      }
       std::lock_guard<std::mutex> clk(GetCursorsMutex());
       PurgeExpiredCursorsLocked(now_ms);
       size_t idx_cursors = 0;
