@@ -518,6 +518,29 @@ def test_ratelimit_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> Non
     assert "GmRLimit-" in info_text or "gmrlimit-" in info_text.lower()
 
 
+def test_queue_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
+    k = "sdk:q:1"
+    r1 = _as_map(r.execute_command("Q.ENQUEUE", k, "step_root", "ID", "root", "PRIORITY", 10, "LEASE_TTL", 30000), protocol)
+    assert r1["id"] == "root" and r1["state"] == "READY"
+    r2 = _as_map(r.execute_command("Q.ENQUEUE", k, "step_child", "ID", "child", "DEPENDS_ON", 1, "root"), protocol)
+    assert r2["id"] == "child" and r2["state"] == "PENDING"
+
+    dq = r.execute_command("Q.DEQUEUE", k, "WORKER", "sdk-w")
+    assert len(dq) == 1
+    j0 = _as_map(dq[0], protocol)
+    assert j0["id"] == "root"
+
+    ack = _as_map(r.execute_command("Q.ACK", k, "root", "LEASE", j0["lease_id"], "RESULT", "ok"), protocol)
+    assert int(ack["ok"]) == 1 and int(ack["unblocked_ready"]) == 1
+
+    qinfo = _as_map(r.execute_command("Q.INFO", k), protocol)
+    assert int(qinfo["completed"]) == 1 and int(qinfo["ready"]) == 1
+
+    info_raw = r_raw.execute_command("INFO", "GeminiQueue")
+    info_text = info_raw.decode("utf-8", errors="replace") if isinstance(info_raw, (bytes, bytearray)) else str(info_raw)
+    assert "GmQueue--" in info_text or "gmqueue--" in info_text.lower()
+
+
 def run_protocol(port: int, protocol: int) -> None:
     print(f"\n--- Running redis-py {redis.__version__} SDK compat (RESP{protocol}) ---")
     r = redis.Redis(
@@ -549,6 +572,8 @@ def run_protocol(port: int, protocol: int) -> None:
         print(f"  PASS: gemini-graph SDK (G.* Bi-Temporal / Subgraph / PPR / RESP3 Map) [RESP{protocol}]")
         test_ratelimit_sdk(r, r_raw, protocol)
         print(f"  PASS: gemini-ratelimit SDK (RL.* Composite / Settle / Throttle / RESP3 Map) [RESP{protocol}]")
+        test_queue_sdk(r, r_raw, protocol)
+        print(f"  PASS: gemini-queue SDK (Q.* Priority / DAG / Lease / RESP3 Map) [RESP{protocol}]")
     finally:
         r_raw.close()
         r.close()
@@ -578,8 +603,13 @@ def main() -> int:
         if len(sys.argv) > 7
         else os.path.join(os.path.dirname(search_so) or "./build", "gemini_ratelimit.so")
     )
+    queue_so = (
+        sys.argv[8]
+        if len(sys.argv) > 8
+        else os.path.join(os.path.dirname(search_so) or "./build", "gemini_queue.so")
+    )
 
-    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so):
+    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, queue_so):
         if not os.path.exists(p):
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
@@ -588,7 +618,7 @@ def main() -> int:
     workdir = tempfile.mkdtemp(prefix="gemini_sdk_compat_")
     proc = None
     try:
-        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so], workdir)
+        proc = start_redis(port, [bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, queue_so], workdir)
         run_protocol(port, 2)
         run_protocol(port, 3)
         print("\nAll redis-py SDK compatibility tests PASSED (RESP2 & RESP3)!")

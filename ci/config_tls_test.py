@@ -83,9 +83,9 @@ def stop_proc(proc: subprocess.Popen | None) -> None:
 
 
 def test_native_config_rewrite(
-    bloom_so: str, json_so: str, search_so: str, bitmap_so: str, ts_so: str, graph_so: str, rl_so: str
+    bloom_so: str, json_so: str, search_so: str, bitmap_so: str, ts_so: str, graph_so: str, rl_so: str, queue_so: str
 ) -> None:
-    print("=== [1/2] Native CONFIG GET / SET / CONFIG REWRITE across all 7 modules ===")
+    print("=== [1/2] Native CONFIG GET / SET / CONFIG REWRITE across all 8 modules ===")
     workdir = tempfile.mkdtemp(prefix="gemini_cfg_rewrite_")
     conf_path = os.path.join(workdir, "redis.conf")
     port = find_free_port()
@@ -104,6 +104,7 @@ def test_native_config_rewrite(
             f"loadmodule {os.path.abspath(ts_so)}\n"
             f"loadmodule {os.path.abspath(graph_so)}\n"
             f"loadmodule {os.path.abspath(rl_so)}\n"
+            f"loadmodule {os.path.abspath(queue_so)}\n"
         )
 
     srv = server_bin()
@@ -120,6 +121,7 @@ def test_native_config_rewrite(
         ts_cfg = r.config_get("GeminiTimeSeries.*")
         gr_cfg = r.config_get("GeminiGraph.*")
         rl_cfg = r.config_get("GeminiRateLimit.*")
+        q_cfg = r.config_get("GeminiQueue.*")
         assert "GeminiBloom.bf-initial-size" in bf_cfg, bf_cfg
         assert "GeminiJSON.compat-mode" in js_cfg, js_cfg
         assert "GeminiBitmap.aof-chunk-bytes" in bm_cfg, bm_cfg
@@ -131,6 +133,8 @@ def test_native_config_rewrite(
         assert "GeminiGraph.ppr-max-iters" in gr_cfg, gr_cfg
         assert "GeminiRateLimit.max-rules-per-key" in rl_cfg, rl_cfg
         assert "GeminiRateLimit.default-lease-ttl-ms" in rl_cfg, rl_cfg
+        assert "GeminiQueue.max-jobs-per-key" in q_cfg, q_cfg
+        assert "GeminiQueue.tick-interval-ms" in q_cfg, q_cfg
 
         # Mutate configs via native CONFIG SET
         r.config_set("GeminiBloom.bf-initial-size", "512")
@@ -148,6 +152,8 @@ def test_native_config_rewrite(
         r.config_set("GeminiGraph.ppr-max-iters", "80")
         r.config_set("GeminiRateLimit.max-rules-per-key", "32")
         r.config_set("GeminiRateLimit.default-lease-ttl-ms", "45000")
+        r.config_set("GeminiQueue.max-jobs-per-key", "50000")
+        r.config_set("GeminiQueue.tick-interval-ms", "100")
 
         # Verify FT.CONFIG reflects CONFIG SET immediately
         ft_to = r.execute_command("FT.CONFIG", "GET", "TIMEOUT")
@@ -186,8 +192,10 @@ def test_native_config_rewrite(
         assert r.config_get("GeminiGraph.ppr-max-iters")["GeminiGraph.ppr-max-iters"] == "80"
         assert r.config_get("GeminiRateLimit.max-rules-per-key")["GeminiRateLimit.max-rules-per-key"] == "32"
         assert r.config_get("GeminiRateLimit.default-lease-ttl-ms")["GeminiRateLimit.default-lease-ttl-ms"] == "45000"
+        assert r.config_get("GeminiQueue.max-jobs-per-key")["GeminiQueue.max-jobs-per-key"] == "50000"
+        assert r.config_get("GeminiQueue.tick-interval-ms")["GeminiQueue.tick-interval-ms"] == "100"
         r.close()
-        print("  PASS: Native CONFIG GET/SET/REWRITE verified across all 7 modules")
+        print("  PASS: Native CONFIG GET/SET/REWRITE verified across all 8 modules")
     finally:
         stop_proc(proc)
         shutil.rmtree(workdir, ignore_errors=True)
@@ -349,13 +357,14 @@ def main() -> int:
     ts_so = sys.argv[5] if len(sys.argv) > 5 else "./build/gemini_timeseries.so"
     graph_so = sys.argv[6] if len(sys.argv) > 6 else "./build/gemini_graph.so"
     rl_so = sys.argv[7] if len(sys.argv) > 7 else "./build/gemini_ratelimit.so"
+    queue_so = sys.argv[8] if len(sys.argv) > 8 else "./build/gemini_queue.so"
 
-    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so):
+    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, queue_so):
         if not os.path.exists(p):
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
 
-    test_native_config_rewrite(bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so)
+    test_native_config_rewrite(bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, queue_so)
     test_cluster_rpc_loopback(search_so)
     test_cluster_rpc_mtls(search_so)
     print("\nAll native CONFIG & Cluster RPC mTLS tests PASSED!")

@@ -2,7 +2,7 @@
 
 > **Release `v1.5.2`** (six modules) · **`gemini-ratelimit` is unreleased** · Target: **Redis 7** (7.2.11) & **Valkey 9** (9.0.5 / 9.1.1) · C++20 · [Changelog](CHANGELOG.md)
 
-A collection of seven native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), and an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`). Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
+A collection of eight native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`), and a Native Delayed / Priority / DAG Task Queue (`gemini-queue`). Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
 
 ## Modules
 
@@ -15,6 +15,7 @@ A collection of seven native **Redis 7 & Valkey 9** modules built from scratch i
 | **gemini-timeseries** | `gemini_timeseries.so` | Clean-room Time Series (`TS.*`) with Gorilla Compression, Compaction Rules & Label Index | [Commands](modules/gemini-timeseries/README.md) · [Design](modules/gemini-timeseries/DESIGN.md) |
 | **gemini-graph** | `gemini_graph.so` | Clean-room Bi-Temporal Property Graph (`G.*`) with Subgraph, ShortestPath & PPR for AI Agents | [Commands](modules/gemini-graph/README.md) · [Design](modules/gemini-graph/DESIGN.md) |
 | **gemini-ratelimit** | `gemini_ratelimit.so` | AI Gateway Composite Rate Limiter & Quota Engine (`RL.*`) with GCRA, Token Bucket (Debt), Sliding Window & Concurrency Leases | [Commands](modules/gemini-ratelimit/README.md) · [Design](modules/gemini-ratelimit/DESIGN.md) |
+| **gemini-queue** | `gemini_queue.so` | Native Delayed, Priority & DAG Task Queue (`Q.*`) with Visibility Leases, Exp Backoff, Dedup, DLQ & Zero-Polling Blocking Dequeue | [Commands](modules/gemini-queue/README.md) · [Design](modules/gemini-queue/DESIGN.md) |
 
 ### gemini-bloom — Probabilistic Data Structures
 
@@ -72,6 +73,14 @@ Clean-room C++20 composite rate limiter & quota engine (`RL.*` command suite) in
 - **Four Native Rule Engines in One Key**: microsecond `__int128` **GCRA**, **Token Bucket** with controllable `MAX_DEBT` overage, O(1) two-bucket **Sliding Window Counter**, and TTL-leased **Concurrency** slot pools with automatic expiry-heap compaction (~696 B/key idle).
 - **Atomic Multi-Dimensional Deduction & Two-Phase LLM Settlement**: single-command all-or-nothing `RL.ACQUIRE` (RPM + TPM + Concurrency + RPD), idempotent `RL.SETTLE` (`ACTUAL` refund/overage & `ADJUST`), `RL.RELEASE` (`REFUND_ALL`), `RL.RENEW`, read-only `RL.PEEK`, and zero-setup `RL.THROTTLE` (`redis-cell`-style fast path, 21.2M ops/sec).
 - **Persistence & Operations**: `GmRLimit-` binary RDB (`GMRL` v1), 64 KB chunked AOF rewrite (`RL.LOADCHUNK`) with `FLUSHDB`/`SWAPDB` hooks, representation-independent 128-bit `DEBUG DIGEST`, deterministic `NOW` + canonical rule + `PEXPIREAT` `PSYNC` replication, native `CONFIG GET/SET/REWRITE` (`GeminiRateLimit.*`), `KeySpecs`, and `INFO GeminiRateLimit`.
+
+### gemini-queue — Native Delayed, Priority & DAG Task Queue
+
+Clean-room C++20 native task queue engine (`Q.*` command suite) in `gemini_queue.so`, built to replace Lua-heavy client queues (BullMQ/Celery/Asynq) and power AI Agent DAG orchestration:
+
+- **Single-Key Native State Machine & Bounded Heaps**: `PENDING -> DELAYED -> READY -> ACTIVE(lease) -> COMPLETED / DEAD(DLQ) / CANCELLED` backed by a dense generation-tagged slot arena and five auto-compacting native heaps (4.68M `ENQUEUE+DEQUEUE+ACK` cycles/sec, ~812 B/key idle).
+- **DAG Orchestration & Zero-Polling Consumption**: `DEPENDS_ON` with O(1) parent-`ACK` fan-out (349k 1→10 workflows/sec), iterative `ON_DEP_FAIL` (`FAIL`/`IGNORE`) cascade, `Q.ACK ... RESULT` output passing, lifecycle/TTL deduplication, exponential/fixed retry backoff, DLQ inspection/replay/purge, and `RedisModule_BlockClientOnKeys` zero-polling `Q.DEQUEUE ... BLOCK`.
+- **Persistence & Operations**: `GmQueue--` binary RDB (`GMQU` v1), 64 KB chunked AOF rewrite (`Q.LOADCHUNK`), representation-independent 128-bit `DEBUG DIGEST`, master-only periodic timer replicating deterministic `Q.TICK` for byte-exact `PSYNC`, native Cluster `MIGRATE` preservation, `CONFIG GET/SET/REWRITE` (`GeminiQueue.*`), `KeySpecs`, and `INFO GeminiQueue`.
 
 ---
 
