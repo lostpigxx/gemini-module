@@ -38,7 +38,7 @@ tracks its own shard's activity.
 |---|---|---|
 | `FT.CREATE index [ON HASH \| JSON] [PREFIX ...] [FILTER expr] SCHEMA ...` | `write deny-oom` | Create a search index and start initial/background indexing. |
 | `FT.ALTER index SCHEMA ADD field ...` | `write deny-oom` | Add new fields to an existing index schema. |
-| `FT.DROPINDEX index [DD]` | `write` | Drop an index. `DD` requires DB 0 and write access to every indexed key. Cluster-wide `DD` requires a global write grant in the root ACL selector. |
+| `FT.DROPINDEX index [DD]` | `write` | Drop an index. `DD` requires DB 0 and write access to every indexed key. Use a single ACL selector for `DD`. Cluster-wide `DD` also requires a global write grant because the coordinator cannot check remote keys individually. |
 | `FT.INFO index` | `readonly` | Return index schema, attributes, doc/term counts, memory usage (`inverted_sz_mb`, `vector_index_sz_mb`, `doc_table_size_mb`, `total_index_memory_sz_mb`), live stats (`number_of_uses`, `dialect_stats`, `total_indexing_time`), and indexing progress (`indexing`, `percent_indexed`). |
 | `FT._LIST` | `readonly` | List all active index names. |
 | `FT.ALIASADD alias index` | `write` | Create an alias pointing to an index. |

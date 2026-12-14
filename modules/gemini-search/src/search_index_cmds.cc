@@ -649,9 +649,11 @@ int FtDropIndexCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (RedisModule_GetSelectedDb(ctx) != 0) {
       return RedisModule_ReplyWithError(ctx, "ERR FT.DROPINDEX DD requires database 0");
     }
-    if (gemini_search::ClusterManager::Instance().IsClusterMode() && !IsReplay(ctx) &&
-        !gemini::KeyAcl(ctx).CanWriteAllKeys()) {
-      return RedisModule_ReplyWithError(ctx, "NOPERM cluster FT.DROPINDEX DD requires write access to all keys");
+    const bool cluster = gemini_search::ClusterManager::Instance().IsClusterMode();
+    if (!IsReplay(ctx) && !gemini::KeyAcl(ctx).AllowsDynamicDelete(cluster)) {
+      return RedisModule_ReplyWithError(ctx, cluster
+          ? "NOPERM cluster FT.DROPINDEX DD requires one selector with write access to all keys"
+          : "NOPERM FT.DROPINDEX DD requires a single ACL selector");
     }
   }
 

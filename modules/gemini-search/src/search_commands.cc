@@ -233,6 +233,20 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
     }
   }
 
+  // Bind the fixed document key and command permission to the same ACL selector.
+  RedisModuleCommandKeySpec specs[2] = {};
+  specs[0].flags = REDISMODULE_CMD_KEY_RM | REDISMODULE_CMD_KEY_DELETE;
+  specs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
+  specs[0].bs.index.pos = 2;
+  specs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
+  specs[0].fk.range.keystep = 1;
+  RedisModuleCommandInfo info = {};
+  info.version = REDISMODULE_COMMAND_INFO_VERSION;
+  info.arity = -3;
+  info.key_specs = specs;
+  auto* del = RedisModule_GetCommand(ctx, "FT.DEL");
+  if (!del || RedisModule_SetCommandInfo(del, &info) != REDISMODULE_OK) return REDISMODULE_ERR;
+
   if (RedisModule_SubscribeToKeyspaceEvents(
           ctx,
           REDISMODULE_NOTIFY_ALL,

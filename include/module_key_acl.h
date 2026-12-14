@@ -33,23 +33,26 @@ class KeyAcl {
     return allowed;
   }
 
-  // Cluster DDL does not carry client credentials to the other shards. Only
-  // accept an explicit global write grant in the user's root selector.
-  bool CanWriteAllKeys() const {
+  // Dynamic deletes have no native key positions. A separate key check cannot
+  // establish which selector granted the command, so require a single selector.
+  // Remote shards additionally require an unconditional write grant.
+  bool AllowsDynamicDelete(bool cluster) const {
     if (!user_) return false;
     auto* acl = RedisModule_GetModuleUserACLString(user_);
     if (!acl) return false;
     size_t len = 0;
     const char* data = RedisModule_StringPtrLen(acl, &len);
     std::string_view rules(data, len);
-    bool allowed = false;
+    bool allowed = !cluster;
     while (!rules.empty()) {
       auto end = rules.find(' ');
       auto token = rules.substr(0, end);
-      if (token.starts_with('(')) break;
+      if (token.starts_with('(')) {
+        allowed = false;
+        break;
+      }
       if (token == "~*" || token == "%W~*" || token == "%RW~*") {
         allowed = true;
-        break;
       }
       if (end == std::string_view::npos) break;
       rules.remove_prefix(end + 1);

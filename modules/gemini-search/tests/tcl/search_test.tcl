@@ -5771,6 +5771,14 @@ test_assert "FT.DEL and FT.DROPINDEX DD enforce ACLs before any mutation" {
   if {[redis_command $restricted FT.DEL acl_docs acl:own:1] != 1 ||
       [lindex [r FT.SEARCH acl_other *] 0] != 1} { error "FT.DEL did not update the other index" }
   close $restricted
+  if {[r COMMAND GETKEYS FT.DEL acl_docs acl:own:1 DD] ne "acl:own:1"} { error "missing FT.DEL key spec" }
+  r ACL SETUSER search_del reset on nopass {(+ft.dropindex ~acl:*)}
+  set restricted [redis_connect localhost $port]
+  redis_command $restricted AUTH search_del unused
+  if {![catch {redis_command $restricted FT.DROPINDEX acl_docs DD} err] || ![string match "NOPERM*" $err]} {
+    error "dynamic delete needs a single selector"
+  }
+  close $restricted
   r ACL DELUSER search_del
   set db1 [redis_connect localhost $port]
   redis_command $db1 SELECT 1
