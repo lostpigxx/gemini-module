@@ -44,6 +44,22 @@ void BuildSampleAgentGraph(Graph* g) {
 
 }  // namespace
 
+TEST(GraphTraversalTest, SparsePprMatchesDenseFrontier) {
+  Graph g;
+  BuildSampleAgentGraph(&g);
+  PprQuery q;
+  q.seeds = {{g.FindNodeId("alice"), 1.0}};
+  auto expected = ComputePPR(g, q);
+  ASSERT_FALSE(expected.empty());
+  for (int i = 0; i < 20000; ++i) ASSERT_EQ(g.SetNode(std::to_string(i), {}), GraphErr::kOk);
+  auto actual = ComputePPR(g, q);
+  ASSERT_EQ(actual.size(), expected.size());
+  for (size_t i = 0; i < actual.size(); ++i) {
+    EXPECT_EQ(actual[i].node_id, expected[i].node_id);
+    EXPECT_DOUBLE_EQ(actual[i].score, expected[i].score);
+  }
+}
+
 TEST(GraphTraversalTest, SubgraphAndTemporalSlicing) {
   Graph g;
   BuildSampleAgentGraph(&g);

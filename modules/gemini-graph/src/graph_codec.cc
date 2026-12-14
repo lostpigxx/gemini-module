@@ -230,27 +230,15 @@ void EncodeGraph(const Graph& g, std::string* out) {
 
   // Build dense remap for alive nodes; preserve original EdgeIds so incremental AOF / PSYNC / COPY stay aligned.
   RmVector<NodeId> node_remap(nodes.size(), kInvalidNodeId);
-  RmVector<SymId> symbols(syms.Size(), kInvalidSymId);
+  uint32_t live_symbols = 0;
+  const auto symbols = g.LiveSymbolMap(live_symbols);
   uint32_t alive_nodes = 0;
   for (NodeId i = 0; i < nodes.size(); ++i) {
-    if (!nodes[i].alive) continue;
-    node_remap[i] = alive_nodes++;
-    for (auto label : nodes[i].labels) symbols[label] = 0;
-    for (const auto& prop : nodes[i].props) symbols[prop.key] = 0;
+    if (nodes[i].alive) node_remap[i] = alive_nodes++;
   }
-
   uint32_t alive_edges = static_cast<uint32_t>(g.EdgeCount());
   uint32_t edge_slot_count = 0;
-  g.ForEachEdge([&](EdgeId id, const EdgeRecord& edge) {
-    edge_slot_count = id + 1;
-    symbols[edge.type_id] = 0;
-    for (const auto& prop : edge.props) symbols[prop.key] = 0;
-  });
-  // Preserve symbol order so sorted labels and properties remain sorted.
-  SymId live_symbols = 0;
-  for (auto& id : symbols) {
-    if (id != kInvalidSymId) id = live_symbols++;
-  }
+  g.ForEachEdge([&](EdgeId id, const EdgeRecord&) { edge_slot_count = id + 1; });
 
   AppendU32(out, kGraphCodecMagic);
   AppendU32(out, kGraphCodecVersion);

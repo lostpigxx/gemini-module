@@ -695,25 +695,51 @@ GraphStats Graph::GetStats() const noexcept {
   return s;
 }
 
+RmVector<SymId> Graph::LiveSymbolMap(uint32_t& live_count) const {
+  RmVector<SymId> map(symbols_.Size(), kInvalidSymId);
+  for (const auto& node : nodes_) {
+    if (!node.alive) continue;
+    for (auto id : node.labels) map[id] = 0;
+    for (const auto& prop : node.props) map[prop.key] = 0;
+  }
+  ForEachEdge([&](EdgeId, const EdgeRecord& edge) {
+    map[edge.type_id] = 0;
+    for (const auto& prop : edge.props) map[prop.key] = 0;
+  });
+  live_count = 0;
+  for (auto& id : map) {
+    if (id != kInvalidSymId) id = live_count++;
+  }
+  return map;
+}
+
 Graph* Graph::Clone() const {
   void* raw = RMAlloc(sizeof(Graph));
   if (!raw) std::abort();
   auto* copy = new (raw) Graph();
 
-  copy->RestoreBegin(symbols_.Size(), static_cast<uint32_t>(node_count_));
+  uint32_t live_count;
+  const auto map = LiveSymbolMap(live_count);
+  auto remap_props = [&](RmVector<PropEntry> props) {
+    for (auto& prop : props) prop.key = map[prop.key];
+    return props;
+  };
+  copy->RestoreBegin(live_count, static_cast<uint32_t>(node_count_));
   for (uint32_t i = 0; i < symbols_.Size(); ++i) {
-    copy->symbols_.Intern(symbols_.Resolve(i));
+    if (map[i] != kInvalidSymId) copy->symbols_.Intern(symbols_.Resolve(i));
   }
   std::vector<NodeId> node_remap(nodes_.size(), kInvalidNodeId);
   for (NodeId i = 0; i < nodes_.size(); ++i) {
     if (!nodes_[i].alive) continue;
     NodeId new_nid = kInvalidNodeId;
-    copy->RestoreNode(nodes_[i].ext_id, nodes_[i].labels, nodes_[i].props, &new_nid);
+    auto labels = nodes_[i].labels;
+    for (auto& id : labels) id = map[id];
+    copy->RestoreNode(nodes_[i].ext_id, labels, remap_props(nodes_[i].props), &new_nid);
     node_remap[i] = new_nid;
   }
   ForEachEdge([&](EdgeId i, const EdgeRecord& er) {
-    copy->RestoreEdge(i, node_remap[er.src], node_remap[er.dst], er.type_id, er.weight, er.temporal,
-                      er.superseded_by, er.props);
+    copy->RestoreEdge(i, node_remap[er.src], node_remap[er.dst], map[er.type_id], er.weight, er.temporal,
+                      er.superseded_by, remap_props(er.props));
   });
   copy->FinalizeRestore();
   return copy;

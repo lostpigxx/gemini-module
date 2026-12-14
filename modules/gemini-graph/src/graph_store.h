@@ -134,6 +134,7 @@ class Graph {
   bool AllUnitWeight() const noexcept { return non_unit_weight_edges_ == 0; }
   GraphStats GetStats() const noexcept;
   size_t MemoryUsage() const noexcept;
+  RmVector<SymId> LiveSymbolMap(uint32_t& live_count) const;
   Graph* Clone() const;
 
  private:

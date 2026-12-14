@@ -221,6 +221,12 @@ TEST(GraphCodecTest, DropUnusedSymbolsAcrossReload) {
   EXPECT_LT(restored.MemoryUsage(), source.MemoryUsage());
   uint8_t a[16], b[16];
   ComputeCanonicalDigest(source, a);
+  Graph* copy = source.Clone();
+  EXPECT_EQ(copy->Symbols().Size(), 4u);
+  ComputeCanonicalDigest(*copy, b);
+  EXPECT_EQ(std::memcmp(a, b, 16), 0);
+  copy->~Graph();
+  RMFree(copy);
   ComputeCanonicalDigest(restored, b);
   EXPECT_EQ(std::memcmp(a, b, 16), 0);
 }
