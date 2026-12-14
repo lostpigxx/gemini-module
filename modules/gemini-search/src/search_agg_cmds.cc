@@ -1368,8 +1368,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   // Phase 70: Cluster Two-Phase Map-Reduce FT.AGGREGATE & Coordinator-hosted cursors
   if (gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     int64_t cluster_timeout_ms =
-        (timeout_ms > 0) ? static_cast<int64_t>(timeout_ms)
-                         : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+        static_cast<int64_t>(timeout_ms);
 
     auto split = gemini_search::SplitAggPipeline(stages, parsed.has_knn);
 
@@ -1550,7 +1549,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     did_direct_streaming = true;
   }
   if (stream_timed_out) {
-    return RedisModule_ReplyWithError(ctx, "ERR query timeout");
+    return ReplyQueryError(ctx, "ERR query timeout");
   }
 
   if (!did_direct_streaming) {
@@ -1566,7 +1565,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                      entry.text_indices, entry.geo_indices, ferr,
                                      qopts, &entry.geoshape_indices, &params,
                                      &entry.vector_indices, &entry.synonyms);
-          if (!ferr.empty()) return RedisModule_ReplyWithError(ctx, ferr.c_str());
+          if (!ferr.empty()) return ReplyQueryError(ctx, ferr.c_str());
           knn_hits = vidx->KnnQueryFiltered(qvec.data(), parsed.knn_k, cands,
                                             parsed.knn_ef_runtime, parsed.knn_oversample);
         } else {
@@ -1587,7 +1586,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                  qopts, &entry.geoshape_indices, &params,
                                  &entry.vector_indices, &entry.synonyms);
       if (!eval_error.empty()) {
-        return RedisModule_ReplyWithError(ctx, eval_error.c_str());
+        return ReplyQueryError(ctx, eval_error.c_str());
       }
     }
 
@@ -1615,11 +1614,11 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                         stages.end());
   if (!rem_stages.empty() &&
       !ExecuteAggPipeline(rows, rem_stages, qopts.deadline_ms, pipe_err)) {
-    return RedisModule_ReplyWithError(ctx, pipe_err.c_str());
+    return ReplyQueryError(ctx, pipe_err.c_str());
   }
 
   if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
-    return RedisModule_ReplyWithError(ctx, "ERR query timeout");
+    return ReplyQueryError(ctx, "ERR query timeout");
   }
 
   // Reply

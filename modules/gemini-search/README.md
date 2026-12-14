@@ -97,7 +97,7 @@ All runtime parameters are registered as native Redis 7 / Valkey 9 module config
 |---|---|---|---|
 | `default-dialect` | `DEFAULT_DIALECT` | `2` | Default query dialect (`1..4`) |
 | `default-scorer` | `DEFAULT_SCORER` | `BM25` | Default scorer (`BM25`/`TFIDF`/`TFIDF.DOCNORM`/`DISMAX`/`DOCSCORE`) |
-| `timeout` | `TIMEOUT` | `500` | Default query timeout in ms (`0..3600000`) |
+| `timeout` | `TIMEOUT` | `500` | Local timeout in ms (`0..3600000`). Scatter queries default to `CLUSTER_QUERY_TIMEOUT_MS`. Explicit `TIMEOUT 0` disables evaluation deadlines while peer RPCs retain a transport timeout. |
 | `on-timeout` | `ON_TIMEOUT` | `FAIL` | Behavior on timeout/partial shard failure (`FAIL` / `RETURN`) |
 | `max-expansions` | `MAXEXPANSIONS` | `200` | Max prefix/fuzzy/suffix term expansions (`1..1000000`) |
 | `min-stem-len` | `MINSTEMLEN` | `3` | Minimum token length for stemming (`1..64`) |

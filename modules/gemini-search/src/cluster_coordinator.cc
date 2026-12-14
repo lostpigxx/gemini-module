@@ -45,6 +45,12 @@ std::atomic<bool> g_schema_sync_in_flight{false};
 std::atomic<int64_t> g_last_schema_sync_ms{0};
 constexpr int64_t kSchemaSyncRetryCooldownMs = 500;
 
+// TIMEOUT 0 disables query evaluation deadlines. Keep a finite transport
+// timeout so an unreachable peer cannot retain a blocked client indefinitely.
+int64_t RpcBudget(int64_t query_ms) {
+  return query_ms > 0 ? query_ms : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+}
+
 bool ContainsTimeoutPhrase(const std::string& msg) {
   std::string lower;
   lower.reserve(msg.size());
@@ -975,7 +981,7 @@ void DispatchSearchPhase2(const std::shared_ptr<ClusterSearchContext>& sctx,
                           std::unordered_map<uint32_t, std::vector<size_t>> fetch_plan) {
   auto& mgr = ClusterManager::Instance();
   int64_t elapsed = ClusterNowMs() - sctx->start_ms;
-  int64_t rem_timeout = std::max<int64_t>(200, sctx->plan.timeout_ms - elapsed);
+  int64_t rem_timeout = std::max<int64_t>(200, RpcBudget(sctx->plan.timeout_ms) - elapsed);
 
   for (auto& [sidx, winner_indices] : fetch_plan) {
     if (sidx >= sctx->shards.size()) {
@@ -1170,9 +1176,9 @@ void DispatchSearchPhase1(const std::shared_ptr<ClusterSearchContext>& sctx) {
     std::lock_guard<std::mutex> lk(sctx->mu);
     if (sctx->finished || sctx->cancelled) return;
     int64_t elapsed = ClusterNowMs() - sctx->start_ms;
-    rem_timeout = std::max<int64_t>(200, (sctx->plan.timeout_ms > 0 ? sctx->plan.timeout_ms : 5000) -
+    rem_timeout = std::max<int64_t>(200, (RpcBudget(sctx->plan.timeout_ms)) -
                                              elapsed);
-    sctx->plan.phase1_req.remaining_timeout_ms = rem_timeout;
+    sctx->plan.phase1_req.remaining_timeout_ms = sctx->plan.timeout_ms > 0 ? rem_timeout : 0;
     sctx->phase1_pending = sctx->shards.size();
     EncodeSearchPhase1Request(sctx->plan.phase1_req, encoded_p1);
   }
@@ -1680,7 +1686,7 @@ void DispatchHybridPhase2(const std::shared_ptr<ClusterHybridContext>& hctx,
                           std::unordered_map<uint32_t, std::vector<size_t>> fetch_plan) {
   auto& mgr = ClusterManager::Instance();
   int64_t elapsed = ClusterNowMs() - hctx->start_ms;
-  int64_t rem_timeout = std::max<int64_t>(200, hctx->plan.timeout_ms - elapsed);
+  int64_t rem_timeout = std::max<int64_t>(200, RpcBudget(hctx->plan.timeout_ms) - elapsed);
 
   for (auto& [sidx, winner_indices] : fetch_plan) {
     if (sidx >= hctx->shards.size()) {
@@ -1851,9 +1857,9 @@ void DispatchHybridPhase1(const std::shared_ptr<ClusterHybridContext>& hctx) {
     std::lock_guard<std::mutex> lk(hctx->mu);
     if (hctx->finished || hctx->cancelled) return;
     int64_t elapsed = ClusterNowMs() - hctx->start_ms;
-    rem_timeout = std::max<int64_t>(200, (hctx->plan.timeout_ms > 0 ? hctx->plan.timeout_ms : 5000) -
+    rem_timeout = std::max<int64_t>(200, (RpcBudget(hctx->plan.timeout_ms)) -
                                              elapsed);
-    hctx->plan.phase1_req.remaining_timeout_ms = rem_timeout;
+    hctx->plan.phase1_req.remaining_timeout_ms = hctx->plan.timeout_ms > 0 ? rem_timeout : 0;
     hctx->phase1_pending = hctx->shards.size();
     EncodeHybridPhase1Request(hctx->plan.phase1_req, encoded_p1);
   }
@@ -2905,7 +2911,7 @@ int ExecuteClusterSearch(RedisModuleCtx* ctx, ClusterSearchPlan plan) {
     sctx->dfs_shard_stats.reserve(sctx->shards.size());
     std::string encoded_dfs;
     EncodeDfsTermStatsRequest(dfs_req, encoded_dfs);
-    int64_t timeout_ms = sctx->plan.timeout_ms > 0 ? sctx->plan.timeout_ms : 5000;
+    int64_t timeout_ms = RpcBudget(sctx->plan.timeout_ms);
 
     for (const auto& ep : sctx->shards) {
       if (ep.is_myself) {
@@ -2992,7 +2998,7 @@ int ExecuteClusterHybrid(RedisModuleCtx* ctx, ClusterHybridPlan plan) {
     hctx->dfs_shard_stats.reserve(hctx->shards.size());
     std::string encoded_dfs;
     EncodeDfsTermStatsRequest(dfs_req, encoded_dfs);
-    int64_t timeout_ms = hctx->plan.timeout_ms > 0 ? hctx->plan.timeout_ms : 5000;
+    int64_t timeout_ms = RpcBudget(hctx->plan.timeout_ms);
 
     for (const auto& ep : hctx->shards) {
       if (ep.is_myself) {
@@ -3559,7 +3565,7 @@ int ExecuteClusterProfileSearch(RedisModuleCtx* ctx, ClusterProfileSearchPlan pl
 
   std::string encoded_p1;
   EncodeSearchPhase1Request(pctx->plan.phase1_req, encoded_p1);
-  int64_t timeout_ms = pctx->plan.timeout_ms > 0 ? pctx->plan.timeout_ms : 5000;
+  int64_t timeout_ms = RpcBudget(pctx->plan.timeout_ms);
 
   auto OnDone = [](const std::shared_ptr<ClusterProfileSearchContext>& c, uint32_t sidx,
                    const std::string& nid, int64_t shard_start_us, bool ok, bool is_transient,
@@ -3740,7 +3746,7 @@ int ExecuteClusterAggregate(RedisModuleCtx* ctx, ClusterAggPlan plan) {
 
   std::string encoded;
   EncodeAggMapRequest(actx->plan.map_req, encoded);
-  int64_t timeout_ms = actx->plan.timeout_ms > 0 ? actx->plan.timeout_ms : 5000;
+  int64_t timeout_ms = RpcBudget(actx->plan.timeout_ms);
 
   auto OnDone = [](const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
                    const std::string& nid, bool ok, bool is_transient, const std::string& e,
@@ -4038,7 +4044,7 @@ int ExecuteClusterProfileAggregate(RedisModuleCtx* ctx, ClusterProfileAggPlan pl
 
   std::string encoded;
   EncodeAggMapRequest(pctx->plan.map_req, encoded);
-  int64_t timeout_ms = pctx->plan.timeout_ms > 0 ? pctx->plan.timeout_ms : 5000;
+  int64_t timeout_ms = RpcBudget(pctx->plan.timeout_ms);
 
   auto OnDone = [](const std::shared_ptr<ClusterProfileAggContext>& c, uint32_t sidx,
                    const std::string& nid, int64_t shard_start_us, bool ok, bool is_transient,

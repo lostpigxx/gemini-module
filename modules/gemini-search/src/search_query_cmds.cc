@@ -1215,9 +1215,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     plan.phase1_req.params.reserve(params.size());
     for (const auto& [k, v] : params) plan.phase1_req.params.emplace_back(k, v);
 
-    int64_t eff_timeout = (opts.timeout_ms > 0)
-                              ? static_cast<int64_t>(opts.timeout_ms)
-                              : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+    int64_t eff_timeout = static_cast<int64_t>(opts.timeout_ms);
     plan.timeout_ms = eff_timeout;
     plan.phase1_req.remaining_timeout_ms = eff_timeout;
     plan.phase1_req.limit_k = static_cast<uint64_t>(scatter_limit_k);
@@ -3555,9 +3553,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
     gemini_search::ClusterProfileSearchPlan pplan;
     pplan.parse_time_us = ElapsedUs(t_start, t_parse);
-    pplan.timeout_ms = (sopts.timeout_ms > 0)
-                           ? static_cast<int64_t>(sopts.timeout_ms)
-                           : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+    pplan.timeout_ms = static_cast<int64_t>(sopts.timeout_ms);
     pplan.has_limit = sopts.has_limit;
     pplan.limit_offset = sopts.has_limit ? static_cast<size_t>(sopts.limit_offset) : 0;
     pplan.limit_count = (sopts.has_limit && sopts.limit_count >= 0)
@@ -3613,8 +3609,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   // Cluster FT.PROFILE <idx> AGGREGATE path with Coordinator + per-shard breakdown
   if (is_aggregate && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     int64_t cluster_timeout_ms =
-        (agg_timeout_ms > 0) ? static_cast<int64_t>(agg_timeout_ms)
-                             : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+        static_cast<int64_t>(agg_timeout_ms);
     auto split = gemini_search::SplitAggPipeline(agg_stages, parsed.has_knn);
 
     gemini_search::ClusterProfileAggPlan pplan;
@@ -4118,9 +4113,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
 
     int64_t cluster_timeout_ms =
-        (opts.timeout_ms > 0)
-            ? static_cast<int64_t>(opts.timeout_ms)
-            : static_cast<int64_t>(GetClusterQueryTimeoutMs());
+        static_cast<int64_t>(opts.timeout_ms);
 
     gemini_search::ClusterHybridPlan hplan;
     hplan.hcfg = hcfg;
@@ -4478,7 +4471,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
           entry.numeric_indices, entry.text_indices, entry.geo_indices,
           ferr, qopts, &entry.geoshape_indices, &params, &entry.vector_indices,
           &entry.synonyms);
-      if (!ferr.empty()) return RedisModule_ReplyWithError(ctx, ferr.c_str());
+      if (!ferr.empty()) return ReplyQueryError(ctx, ferr.c_str());
       vec_hits = vidx->KnnQueryFiltered(qvec.data(), knn_k, candidates,
                                         ef_runtime, oversample);
     } else {
@@ -4493,7 +4486,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       entry.numeric_indices, entry.text_indices, entry.geo_indices,
       terr, qopts, &entry.geoshape_indices, &params, &entry.vector_indices,
       &entry.synonyms);
-  if (!terr.empty()) return RedisModule_ReplyWithError(ctx, terr.c_str());
+  if (!terr.empty()) return ReplyQueryError(ctx, terr.c_str());
 
   if (text_limit > 0 && static_cast<long long>(text_hits.size()) > text_limit) {
     size_t tl = static_cast<size_t>(text_limit);
@@ -4508,7 +4501,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
-    return RedisModule_ReplyWithError(ctx, "ERR query timeout");
+    return ReplyQueryError(ctx, "ERR query timeout");
   }
 
   // 3. Fuse results

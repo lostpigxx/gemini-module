@@ -2280,6 +2280,7 @@ test_assert "AGGREGATE and PROFILE inherit TIMEOUT and accept explicit zero" {
   r FT.CREATE deadlineidx SCHEMA tag TAG payload TEXT NOINDEX
   r FT.ADD deadlineidx doc FIELDS tag ok payload [string repeat a 500000]
   set pipeline [list APPLY {strlen(replace(@payload,"a","aa"))} AS n]
+  set saved_policy [lindex [r FT.CONFIG GET ON_TIMEOUT] 0 1]
   r FT.CONFIG SET TIMEOUT 1
   set code [catch {
     foreach cmd {{FT.AGGREGATE deadlineidx *} {FT.PROFILE deadlineidx AGGREGATE QUERY *}} {
@@ -2288,7 +2289,13 @@ test_assert "AGGREGATE and PROFILE inherit TIMEOUT and accept explicit zero" {
       }
       r {*}$cmd {*}$pipeline TIMEOUT 0
     }
+    r FT.CONFIG SET ON_TIMEOUT RETURN
+    foreach suffix {{} {WITHCURSOR}} {
+      set rows [r FT.AGGREGATE deadlineidx * {*}$pipeline {*}$suffix]
+      if {$rows ne "0"} {error "expected a zero result on timeout, got $rows"}
+    }
   } err]
+  r FT.CONFIG SET ON_TIMEOUT $saved_policy
   r FT.CONFIG SET TIMEOUT $saved
   r FT.DROPINDEX deadlineidx
   if {$code} {error $err}

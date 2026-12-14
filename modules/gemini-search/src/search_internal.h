@@ -145,6 +145,7 @@ bool GetClusterBm25Dfs();
 size_t GetClusterAggMaxGroups();
 uint64_t NextIndexGeneration();
 bool IsOnTimeoutReturn();
+int ReplyQueryError(RedisModuleCtx* ctx, const char* error);
 uint64_t GetTotalCursorsCreated();
 uint64_t GetTotalCursorsExpired();
 void PurgeExpiredCursors(int64_t now_ms);

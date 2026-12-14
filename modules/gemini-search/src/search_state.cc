@@ -1,4 +1,5 @@
 #include "search_internal.h"
+#include "cluster_topology.h"
 #include "expr_engine.h"
 #include "hnsw_index.h"
 
@@ -209,6 +210,9 @@ int GetClusterRpcPortOffset() {
 }
 
 long long GetQueryTimeoutMs() {
+  if (gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
+    return static_cast<long long>(GetClusterQueryTimeoutMs());
+  }
   std::string val;
   if (ReadConfigValue("TIMEOUT", val)) {
     char* end = nullptr;
@@ -264,6 +268,14 @@ bool IsOnTimeoutReturn() {
     return MatchArg(val, "RETURN");
   }
   return false;
+}
+
+int ReplyQueryError(RedisModuleCtx* ctx, const char* error) {
+  if (std::strcmp(error, "ERR query timeout") == 0 && IsOnTimeoutReturn()) {
+    RedisModule_ReplyWithArray(ctx, 1);
+    return RedisModule_ReplyWithLongLong(ctx, 0);
+  }
+  return RedisModule_ReplyWithError(ctx, error);
 }
 
 void RemoveIndexCursors(const std::string& name) {

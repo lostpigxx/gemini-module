@@ -537,6 +537,22 @@ def test_search_cluster_phase67(
     assert all(n.execute_command("FT.DICTDUMP", "p67_delayed") == ["committed"] for n in nodes)
     assert len({epoch(n) for n in nodes}) == 1
 
+    # Scatter inherits the cluster timeout even when local TIMEOUT is tiny.
+    nodes[0].execute_command("FT.CONFIG", "SET", "TIMEOUT", "1")
+    try:
+        for options in [(), ("TIMEOUT", "0")]:
+            resume = threading.Timer(0.65, procs[2].send_signal, args=(signal.SIGCONT,))
+            procs[2].send_signal(signal.SIGSTOP)
+            resume.start()
+            try:
+                result = nodes[0].execute_command("FT.SEARCH", "p67_hash", "*", "NOCONTENT", *options)
+                assert result[0] >= 3, result
+            finally:
+                procs[2].send_signal(signal.SIGCONT)
+                resume.join()
+    finally:
+        nodes[0].execute_command("FT.CONFIG", "SET", "TIMEOUT", "500")
+
     # Equal epochs can hide divergent snapshots. Reconcile from the lowest primary ID.
     for n in nodes:
         n.execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "0")
