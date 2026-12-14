@@ -1807,7 +1807,7 @@ int RegisterGraphCommands(RedisModuleCtx* ctx) {
 
   static const CmdDef kCmds[] = {
       {"G.NODE.SET", CmdNodeSet, "write deny-oom", "write slow", -3, true},
-      {"G.NODE.GET", CmdNodeGet, "readonly fast", "read fast", 3, false},
+      {"G.NODE.GET", CmdNodeGet, "readonly", "read slow", 3, false},
       {"G.NODE.DEL", CmdNodeDel, "write", "write", -3, true},
       {"G.NODE.EXISTS", CmdNodeExists, "readonly fast", "read fast", 3, false},
       {"G.NODES", CmdNodes, "readonly", "read", -2, false},

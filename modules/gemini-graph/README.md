@@ -49,7 +49,7 @@ G.NODE.SET people user1 PROPS 1 age 30 STRING_PROPS 2 zip 007 phone +86138000000
 | Command | Flags | Description |
 |---|---|---|
 | `G.NODE.SET key id [LABELS n l...] [PROPS n k v...] [STRING_PROPS n k v...] [NX \| XX] [REPLACE_PROPS]` | `write deny-oom` | Idempotent node upsert. |
-| `G.NODE.GET key id` | `readonly fast` | Point lookup of a node's labels and properties. |
+| `G.NODE.GET key id` | `readonly` | Return labels, properties and degrees. Computing degrees scans both adjacency lists. |
 | `G.NODE.DEL key id [id ...]` | `write` | Cascade-delete one or more nodes and their incident edges. |
 | `G.NODE.EXISTS key id` | `readonly fast` | Return `1` if node exists, `0` otherwise. |
 | `G.NODES key [CURSOR c] [COUNT n] [LABEL l]` | `readonly` | Cursor-based node scan with optional label filter. |

@@ -222,7 +222,7 @@ set old_e [redis_command $fd G.EDGE.GET g1 $e0]
 assert_eq [kv_get $old_e valid_to] 2000 "old edge expired at 2000"
 assert_eq [kv_get $old_e superseded_by] $e1 "old edge superseded_by new"
 
-foreach cmd {NODE.SET EDGE.SET EDGE.EXPIRE EDGE.SUPERSEDE NEIGHBORS DEGREE INFO} {
+foreach cmd {NODE.GET NODE.SET EDGE.SET EDGE.EXPIRE EDGE.SUPERSEDE NEIGHBORS DEGREE INFO} {
   set flags [lindex [redis_command $fd COMMAND INFO G.$cmd] 0 2]
   assert_true [expr {"module" in $flags && "fast" ni $flags}] "G.$cmd omits fast flag"
 }
