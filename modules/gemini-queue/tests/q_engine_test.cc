@@ -1241,5 +1241,113 @@ TEST(QueueEngineTest, MemoryUsageAccountsForTtlDedupKeyAndJobIdDynamicStrings) {
   EXPECT_GT(mem_id1024 - mem_dk8, 45000u);
 }
 
+TEST(QueueEngineTest, FreeSlotReleasesDynamicBuffersAcrossAllReleasePathsAndReuse) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+  const std::string big_payload(32768, 'P');
+  const std::string big_worker(2048, 'W');
+  const std::string big_result(4096, 'R');
+  const std::string big_error(4096, 'E');
+  const std::string big_id_prefix(1024, 'I');
+
+  // 1) Normal ACK (KEEP_COMPLETED=0) with large payload, ID, worker, result, and TTL dedup
+  std::string ack_id = big_id_prefix + "_ack";
+  {
+    EnqueueOpts o;
+    o.job_id = ack_id;
+    o.payload = big_payload;
+    o.dedup_key = "dk_ack";
+    o.dedup_ttl_ms = 60000;
+    o.keep_completed = false;
+    ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+    auto dq = q.Dequeue(1, big_worker, 5000, 1010, lim);
+    ASSERT_EQ(dq.size(), 1u);
+    uint64_t old_lease = dq[0].lease_id;
+    ASSERT_EQ(q.Ack(ack_id, old_lease, true, big_result, 1020, lim).err, QErr::kOk);
+    EXPECT_EQ(q.FreeSlotRetainedHeapBytes(), 0u);
+
+    // Reuse slot with same ID and verify old lease cannot affect new job
+    EnqueueOpts o2;
+    o2.job_id = ack_id;
+    o2.payload = "small";
+    o2.keep_completed = false;
+    ASSERT_EQ(q.Enqueue(o2, 1030, lim).err, QErr::kOk);
+    auto dq2 = q.Dequeue(1, "w2", 5000, 1040, lim);
+    ASSERT_EQ(dq2.size(), 1u);
+    EXPECT_NE(dq2[0].lease_id, old_lease);
+    EXPECT_EQ(q.Ack(ack_id, old_lease, true, "", 1050, lim).err, QErr::kLeaseMismatch);
+    EXPECT_EQ(q.Ack(ack_id, dq2[0].lease_id, true, "", 1050, lim).err, QErr::kOk);
+    EXPECT_EQ(q.FreeSlotRetainedHeapBytes(), 0u);
+
+    // TTL dedup still preserves COMPLETED state
+    EnqueueOpts dup;
+    dup.dedup_key = "dk_ack";
+    auto rdup = q.Enqueue(dup, 1060, lim);
+    EXPECT_TRUE(rdup.is_duplicate);
+    EXPECT_EQ(rdup.job_id, ack_id);
+    EXPECT_EQ(rdup.state, JobState::kCompleted);
+  }
+
+  // 2) CANCEL (KEEP_COMPLETED=0) with 256 large jobs
+  std::vector<std::string> cancel_ids;
+  cancel_ids.reserve(256);
+  for (int i = 0; i < 256; ++i) {
+    std::string id = big_id_prefix + "_c_" + std::to_string(i);
+    cancel_ids.push_back(id);
+    EnqueueOpts o;
+    o.job_id = id;
+    o.payload = big_payload;
+    if (i == 0) {
+      o.dedup_key = "dk_cancel";
+      o.dedup_ttl_ms = 60000;
+    }
+    o.keep_completed = false;
+    ASSERT_EQ(q.Enqueue(o, 2000 + i, lim).err, QErr::kOk);
+  }
+  for (int i = 0; i < 256; ++i) {
+    ASSERT_EQ(q.Cancel(cancel_ids[i], false, 3000 + i, lim).err, QErr::kOk);
+  }
+  EXPECT_EQ(q.TotalJobs(), 0u);
+  EXPECT_EQ(q.FreeSlotRetainedHeapBytes(), 0u);
+
+  // 3) NACK DEAD + DLQ.PURGE with large payload, ID, worker, error, and TTL dedup
+  std::string dead_id = big_id_prefix + "_dead";
+  {
+    EnqueueOpts o;
+    o.job_id = dead_id;
+    o.payload = big_payload;
+    o.max_attempts = 1;
+    o.dedup_key = "dk_dead";
+    o.dedup_ttl_ms = 60000;
+    ASSERT_EQ(q.Enqueue(o, 4000, lim).err, QErr::kOk);
+    auto dq = q.Dequeue(1, big_worker, 5000, 4010, lim);
+    ASSERT_EQ(dq.size(), 1u);
+    uint64_t dead_lease = dq[0].lease_id;
+    ASSERT_EQ(q.Nack(dead_id, dead_lease, true, big_error, -1, true, 4020, lim).err, QErr::kOk);
+    ASSERT_EQ(q.DlqPurge(1), 1u);
+    EXPECT_EQ(q.TotalJobs(), 0u);
+    EXPECT_EQ(q.FreeSlotRetainedHeapBytes(), 0u);
+
+    // Reuse slot and verify old lease fails and TTL dedup preserves CANCELLED & DEAD states
+    EnqueueOpts r;
+    r.job_id = dead_id;
+    r.payload = "reused";
+    ASSERT_EQ(q.Enqueue(r, 4030, lim).err, QErr::kOk);
+    auto dqr = q.Dequeue(1, "w3", 5000, 4040, lim);
+    ASSERT_EQ(dqr.size(), 1u);
+    EXPECT_EQ(q.Nack(dead_id, dead_lease, true, "stale", -1, false, 4050, lim).err, QErr::kLeaseMismatch);
+
+    EnqueueOpts dup_c, dup_d;
+    dup_c.dedup_key = "dk_cancel";
+    dup_d.dedup_key = "dk_dead";
+    auto rc = q.Enqueue(dup_c, 4060, lim);
+    auto rd = q.Enqueue(dup_d, 4060, lim);
+    EXPECT_TRUE(rc.is_duplicate);
+    EXPECT_EQ(rc.state, JobState::kCancelled);
+    EXPECT_TRUE(rd.is_duplicate);
+    EXPECT_EQ(rd.state, JobState::kDead);
+  }
+}
+
 }  // namespace
 }  // namespace gemini_queue

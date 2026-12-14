@@ -989,6 +989,101 @@ test_assert "Round-7 regression: MEMORY USAGE reflects TTL dedup key and job_id 
   assert_true {($m_id1024 - $m_dk8) > 45000} "1024B job IDs add >45KB to MEMORY USAGE (delta=[expr {$m_id1024 - $m_dk8}])"
 }
 
+# 17. PR #94 Round-8 regression: FreeSlot releases JobRecord heap memory across CANCEL, ACK, DLQ.PURGE & slot reuse
+test_assert "Round-8 regression: FreeSlot reclaims payload/field heap memory across CANCEL, ACK, DLQ.PURGE and reuse" {
+  proc get_used_memory {fd} {
+    set info [redis_command $fd INFO memory]
+    if {[regexp {used_memory:([0-9]+)} $info -> val]} { return $val }
+    error "used_memory not found in INFO memory"
+  }
+
+  proc measure_empty_queue_drop {fd qkey payload_bytes} {
+    redis_command $fd DEL $qkey
+    set payload [string repeat "p" $payload_bytes]
+    for {set i 0} {$i < 256} {incr i} {
+      redis_command $fd Q.ENQUEUE $qkey $payload ID "j_$i" KEEP_COMPLETED 0
+    }
+    for {set i 0} {$i < 256} {incr i} {
+      redis_command $fd Q.CANCEL $qkey "j_$i"
+    }
+    set qi [redis_command $fd Q.INFO $qkey]
+    foreach st {pending delayed ready active completed dead cancelled} {
+      assert_eq [kv_get $qi $st] 0 "$qkey $st == 0 after cancel all"
+    }
+    set before_del [get_used_memory $fd]
+    redis_command $fd DEL $qkey
+    set after_del [get_used_memory $fd]
+    return [expr {$before_del - $after_del}]
+  }
+
+  # Compare DEL drop for 1B vs 32KiB vs 64KiB (256 jobs -> 16MiB total payload in 64KiB case)
+  set drop_1b [measure_empty_queue_drop $fd q_r8_1b 1]
+  set drop_32k [measure_empty_queue_drop $fd q_r8_32k 32768]
+  set drop_64k [measure_empty_queue_drop $fd q_r8_64k 65536]
+  # Previously libstdc++ retained ~10 MiB (32KiB) and ~20 MiB (64KiB) until DEL; delta vs 1B must now be tiny (<1 MiB)
+  assert_true {abs($drop_32k - $drop_1b) < 1048576} "32KiB empty queue DEL drop ($drop_32k) matches 1B baseline ($drop_1b)"
+  assert_true {abs($drop_64k - $drop_1b) < 1048576} "64KiB empty queue DEL drop ($drop_64k) matches 1B baseline ($drop_1b)"
+
+  # Cover ACK and NACK DEAD + DLQ.PURGE with large payload, ID, WORKER, RESULT, ERROR + slot reuse & TTL dedup
+  set big_p [string repeat "P" 32768]
+  set big_w [string repeat "W" 2048]
+  set big_r [string repeat "R" 4096]
+  set big_e [string repeat "E" 4096]
+  set big_id_pfx [string repeat "I" 1024]
+
+  redis_command $fd DEL q_r8_paths
+  # 64 ACKed jobs (KEEP_COMPLETED 0)
+  set first_ack_lease 0
+  for {set i 0} {$i < 64} {incr i} {
+    set jid "${big_id_pfx}_ack_$i"
+    if {$i == 0} {
+      redis_command $fd Q.ENQUEUE q_r8_paths $big_p ID $jid DEDUP_KEY dk_r8_ack DEDUP_TTL 60000 KEEP_COMPLETED 0
+    } else {
+      redis_command $fd Q.ENQUEUE q_r8_paths $big_p ID $jid KEEP_COMPLETED 0
+    }
+    set dq [redis_command $fd Q.DEQUEUE q_r8_paths COUNT 1 WORKER $big_w]
+    set lid [kv_get [lindex $dq 0] lease_id]
+    if {$i == 0} { set first_ack_lease $lid }
+    redis_command $fd Q.ACK q_r8_paths $jid LEASE $lid RESULT $big_r
+  }
+
+  # 64 NACK DEAD + DLQ.PURGE jobs
+  set first_dead_lease 0
+  for {set i 0} {$i < 64} {incr i} {
+    set jid "${big_id_pfx}_dead_$i"
+    if {$i == 0} {
+      redis_command $fd Q.ENQUEUE q_r8_paths $big_p ID $jid MAX_ATTEMPTS 1 DEDUP_KEY dk_r8_dead DEDUP_TTL 60000
+    } else {
+      redis_command $fd Q.ENQUEUE q_r8_paths $big_p ID $jid MAX_ATTEMPTS 1
+    }
+    set dq [redis_command $fd Q.DEQUEUE q_r8_paths COUNT 1 WORKER $big_w]
+    set lid [kv_get [lindex $dq 0] lease_id]
+    if {$i == 0} { set first_dead_lease $lid }
+    redis_command $fd Q.NACK q_r8_paths $jid LEASE $lid ERROR $big_e DEAD
+  }
+  assert_eq [redis_command $fd Q.DLQ.PURGE q_r8_paths] 64 "purged all 64 dead jobs"
+
+  # Reuse slots: verify old leases fail and TTL dedup still preserves COMPLETED and DEAD
+  set reuse_ack_id "${big_id_pfx}_ack_0"
+  redis_command $fd Q.ENQUEUE q_r8_paths "tiny" ID $reuse_ack_id KEEP_COMPLETED 0
+  set dq_reuse [redis_command $fd Q.DEQUEUE q_r8_paths COUNT 1 WORKER w_small]
+  set new_lid [kv_get [lindex $dq_reuse 0] lease_id]
+  assert_true {[catch {redis_command $fd Q.ACK q_r8_paths $reuse_ack_id LEASE $first_ack_lease}]} "stale lease rejected on reused slot"
+  redis_command $fd Q.ACK q_r8_paths $reuse_ack_id LEASE $new_lid
+
+  set r_dup_ack [redis_command $fd Q.ENQUEUE q_r8_paths "dup" DEDUP_KEY dk_r8_ack]
+  assert_eq [kv_get $r_dup_ack state] "COMPLETED" "TTL dedup preserves COMPLETED after ACK+reuse"
+  set r_dup_dead [redis_command $fd Q.ENQUEUE q_r8_paths "dup" DEDUP_KEY dk_r8_dead]
+  assert_eq [kv_get $r_dup_dead state] "DEAD" "TTL dedup preserves DEAD after DLQ.PURGE+reuse"
+
+  # DEL drop must be small (<1 MiB), proving 128 x 32KiB+ (~4+ MiB) buffers were reclaimed immediately on FreeSlot
+  set before_del_p [get_used_memory $fd]
+  redis_command $fd DEL q_r8_paths
+  set after_del_p [get_used_memory $fd]
+  set drop_paths [expr {$before_del_p - $after_del_p}]
+  assert_true {$drop_paths < 1048576} "ACK+DLQ.PURGE empty queue DEL drop is small ($drop_paths < 1MiB)"
+}
+
 close $fd
 stop_server $pid
 file delete -force $tmpdir

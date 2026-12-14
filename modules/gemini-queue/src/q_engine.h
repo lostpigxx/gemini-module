@@ -177,6 +177,7 @@ class QueueEngine {
   size_t TerminalHeapSize() const { return terminal_heap_.size(); }
   size_t DedupHeapSize() const { return dedup_heap_.size(); }
   size_t SlotCapacity() const { return slots_.capacity(); }
+  size_t FreeSlotRetainedHeapBytes() const;
   size_t ParentDependentsVectorSize(std::string_view job_id) const;
 
  private:

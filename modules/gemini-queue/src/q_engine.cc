@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <new>
+#include <type_traits>
 #include <unordered_set>
 
 namespace gemini_queue {
@@ -34,7 +36,6 @@ uint32_t QueueEngine::AllocSlot() {
     free_slots_.pop_back();
     JobSlot& slot = slots_[id];
     slot.occupied = true;
-    slot.job = JobRecord{};
     return id;
   }
   uint32_t id = static_cast<uint32_t>(slots_.size());
@@ -45,6 +46,8 @@ uint32_t QueueEngine::AllocSlot() {
 }
 
 void QueueEngine::FreeSlot(uint32_t slot_id) {
+  static_assert(std::is_nothrow_default_constructible_v<JobRecord>,
+                "JobRecord default construction must not throw for in-place reset");
   if (slot_id >= slots_.size() || !slots_[slot_id].occupied) return;
   JobSlot& slot = slots_[slot_id];
   // Preserve true terminal state on any still-bound TTL dedup record before releasing the slot
@@ -60,7 +63,9 @@ void QueueEngine::FreeSlot(uint32_t slot_id) {
   slot.occupied = false;
   slot.gen++;
   if (slot.gen == 0) slot.gen = 1;
-  slot.job = JobRecord{};
+  // Destroy and reconstruct JobRecord in-place so libstdc++ releases dynamic string/vector heap buffers immediately.
+  std::destroy_at(&slot.job);
+  std::construct_at(&slot.job);
   free_slots_.push_back(slot_id);
   MaybeShrinkSlots();
 }
@@ -1395,6 +1400,24 @@ bool QueueEngine::GetJob(std::string_view job_id, JobSnapshot* out) const {
   if (it == id_to_slot_.end()) return false;
   if (out) *out = BuildSnapshot(it->second);
   return true;
+}
+
+size_t QueueEngine::FreeSlotRetainedHeapBytes() const {
+  const size_t sso_cap = RmString{}.capacity();
+  auto heap_bytes = [&](const RmString& s) -> size_t {
+    return s.capacity() > sso_cap ? (s.capacity() + 1) : 0;
+  };
+  size_t retained = 0;
+  for (const auto& slot : slots_) {
+    if (slot.occupied) continue;
+    const auto& j = slot.job;
+    retained += heap_bytes(j.job_id) + heap_bytes(j.payload) + heap_bytes(j.result) + heap_bytes(j.last_error) +
+                heap_bytes(j.worker_id) + heap_bytes(j.dedup_key);
+    retained += j.deps.capacity() * sizeof(RmString);
+    retained += j.unresolved_deps.capacity() * sizeof(RmString);
+    retained += j.dependents.capacity() * sizeof(SlotRef);
+  }
+  return retained;
 }
 
 size_t QueueEngine::ParentDependentsVectorSize(std::string_view job_id) const {
