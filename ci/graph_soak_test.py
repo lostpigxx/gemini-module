@@ -171,10 +171,13 @@ def main():
             rng = random.Random(2000 + wid)
             c = RespClient("127.0.0.1", port)
             ts_cur = 10000
-            known_edges = {}
+            # Each worker owns its graphs. Only open edges can be superseded.
+            # Track endpoints to invalidate cascaded deletes before IDs are reused.
+            open_edges = {}
             try:
                 while not stop_evt.is_set():
                     k = f"soak:g:{wid}:{rng.randint(0, 7)}"
+                    edges = open_edges.setdefault(k, {})
                     u = f"n{rng.randint(0, 39)}"
                     v = f"n{rng.randint(0, 39)}"
                     r = rng.randint(0, 99)
@@ -194,25 +197,28 @@ def main():
                                 "VALID_FROM", str(ts_cur),
                                 "AUTOCREATE",
                             )
-                            known_edges.setdefault(k, []).append(eid)
-                            if len(known_edges[k]) > 64:
-                                known_edges[k] = known_edges[k][-64:]
-                        elif r < 58 and known_edges.get(k):
-                            old_eid = rng.choice(known_edges[k])
+                            edges[eid] = (u, v)
+                            if len(edges) > 64:
+                                del edges[next(iter(edges))]
+                        elif r < 58 and edges:
+                            old_eid = rng.choice(tuple(edges))
                             new_eid = c.cmd(
                                 "G.EDGE.SUPERSEDE", k, str(old_eid), u, v, rng.choice(etypes),
                                 "AT", str(ts_cur), "WEIGHT", "1.5", "AUTOCREATE",
                             )
-                            known_edges[k].append(new_eid)
-                        elif r < 65 and known_edges.get(k):
-                            eid = rng.choice(known_edges[k])
+                            del edges[old_eid]
+                            edges[new_eid] = (u, v)
+                        elif r < 65 and edges:
+                            eid = rng.choice(tuple(edges))
                             c.cmd("G.EDGE.SET", k, str(eid), "WEIGHT", f"{rng.uniform(0.5, 10.0):.2f}")
-                        elif r < 72 and known_edges.get(k):
-                            eid = rng.choice(known_edges[k])
+                        elif r < 72 and edges:
+                            eid = rng.choice(tuple(edges))
                             c.cmd("G.EDGE.EXPIRE", k, str(eid), "AT", str(ts_cur))
-                        elif r < 78 and known_edges.get(k):
-                            eid = rng.choice(known_edges[k])
+                            del edges[eid]
+                        elif r < 78 and edges:
+                            eid = rng.choice(tuple(edges))
                             c.cmd("G.EDGE.DEL", k, str(eid))
+                            del edges[eid]
                         elif r < 84:
                             c.cmd("G.NEIGHBORS", k, u, "DIR", "BOTH", "LIMIT", "20")
                         elif r < 89:
@@ -223,6 +229,9 @@ def main():
                             c.cmd("G.PPR", k, "SEEDS", "1", u, "1.0", "WEIGHTED_SEEDS", "ITER", "10", "TOPK", "5")
                         elif r < 99:
                             c.cmd("G.NODE.DEL", k, u)
+                            for eid, endpoints in list(edges.items()):
+                                if u in endpoints:
+                                    del edges[eid]
                         else:
                             c.cmd("COPY", k, f"{k}:copy", "REPLACE")
                             c.cmd("UNLINK", f"{k}:copy")
