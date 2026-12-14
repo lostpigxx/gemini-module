@@ -43,9 +43,10 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int /*type*/, const char* event, RedisM
   int db = RedisModule_GetSelectedDb(ctx);
 
   if (std::strcmp(event, "del") == 0 || std::strcmp(event, "unlink") == 0 || std::strcmp(event, "expired") == 0 ||
-      std::strcmp(event, "evicted") == 0 || std::strcmp(event, "rename_from") == 0) {
+      std::strcmp(event, "evicted") == 0 || std::strcmp(event, "rename_from") == 0 ||
+      std::strcmp(event, "move_from") == 0) {
     UntrackQueueKey(db, std::string_view(kptr, klen));
-  } else if (std::strcmp(event, "rename_to") == 0) {
+  } else if (std::strcmp(event, "rename_to") == 0 || std::strcmp(event, "move_to") == 0) {
     auto* rkey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, key, REDISMODULE_READ));
     if (RedisModule_KeyType(rkey) == REDISMODULE_KEYTYPE_MODULE &&
         RedisModule_ModuleTypeGetType(rkey) == QueueModuleType) {

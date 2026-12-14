@@ -119,7 +119,7 @@ class QueueEngine {
                           bool* any_became_ready);
   uint32_t DlqReplayCount(uint32_t count, int64_t delay_ms, int64_t now_ms, bool* any_became_ready,
                           std::vector<std::string>* replayed_ids = nullptr);
-  uint32_t DlqPurge(uint32_t count, std::vector<std::string>* purged_ids = nullptr);  // 0 => purge all
+  uint32_t DlqPurge(uint32_t count, bool purge_all = false, std::vector<std::string>* purged_ids = nullptr);
 
   int64_t NextWakeMs() const;
   bool NeedsTimerTick() const { return NextWakeMs() != std::numeric_limits<int64_t>::max(); }
@@ -218,7 +218,8 @@ class QueueEngine {
 
   struct DedupMinCmp {
     bool operator()(const DedupHeapEntry& a, const DedupHeapEntry& b) const noexcept {
-      return a.expire_at_ms > b.expire_at_ms;
+      if (a.expire_at_ms != b.expire_at_ms) return a.expire_at_ms > b.expire_at_ms;
+      return std::string_view(a.key.data(), a.key.size()) > std::string_view(b.key.data(), b.key.size());
     }
   };
 
@@ -256,7 +257,7 @@ class QueueEngine {
   void ClearLifecycleDedup(uint32_t slot_id);
   bool HasActiveDedupConflict(std::string_view dedup_key, int64_t now_ms) const;
   bool TryReplayDeadSlot(uint32_t slot_id, int64_t delay_ms, int64_t now_ms, bool* became_ready);
-  bool HasEvictableTerminal(int64_t now_ms, const QueueLimits& limits) const;
+  bool HasEnoughEvictableTerminals(int64_t now_ms, const QueueLimits& limits, uint32_t needed) const;
   void EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limits, uint32_t limit, uint32_t* evicted_out);
   void ExpireDedupEntries(int64_t now_ms, uint32_t limit, uint32_t* expired_out);
 

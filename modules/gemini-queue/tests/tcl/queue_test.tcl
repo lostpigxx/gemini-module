@@ -435,13 +435,20 @@ test_assert "RDB SAVE and restart recovery with DEBUG DIGEST parity" {
   assert_eq [kv_get [redis_command $fd Q.GET q_persist P1] result] "outP1" "result preserved"
 }
 
-# 10. AOF BGREWRITEAOF (Q.LOADCHUNK) + Restart
-test_assert "BGREWRITEAOF (Q.LOADCHUNK) and AOF reload parity" {
-  set pre_digest [redis_command $fd DEBUG DIGEST-VALUE q_persist]
+# 10. Pure-command multi-chunk AOF BGREWRITEAOF (Q.LOADCHUNK >64 KB, aof-use-rdb-preamble=no) + Restart
+test_assert "Pure-command multi-chunk BGREWRITEAOF (>64 KB Q.LOADCHUNK) and AOF reload parity" {
+  # Build a >64 KB queue to exercise multi-chunk Q.LOADCHUNK AOF rewrite & replay
+  set big_payload [string repeat "x" 1200]
+  for {set i 0} {$i < 70} {incr i} {
+    redis_command $fd Q.ENQUEUE q_big_aof $big_payload ID "big_$i"
+  }
+  set pre_digest [redis_command $fd DEBUG DIGEST-VALUE q_big_aof]
+  set pre_persist_digest [redis_command $fd DEBUG DIGEST-VALUE q_persist]
+  assert_eq [redis_command $fd CONFIG SET aof-use-rdb-preamble no] "OK" "disable rdb preamble"
   assert_eq [redis_command $fd CONFIG SET appendonly yes] "OK" "enable aof"
   after 200
   assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "bgrewriteaof"
-  for {set i 0} {$i < 40} {incr i} {
+  for {set i 0} {$i < 60} {incr i} {
     set pinfo [redis_command $fd INFO persistence]
     if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
     after 50
@@ -449,12 +456,14 @@ test_assert "BGREWRITEAOF (Q.LOADCHUNK) and AOF reload parity" {
   close $fd
   stop_server $pid
 
-  # Delete dump.rdb so reload MUST come from AOF
+  # Delete dump.rdb so reload MUST come purely from multi-chunk Q.LOADCHUNK AOF commands
   file delete -force "$tmpdir/dump.rdb"
-  set pid [start_server $bin $mod_path $port $tmpdir [list --appendonly yes --GeminiQueue.tick-interval-ms 25]]
+  set pid [start_server $bin $mod_path $port $tmpdir [list --appendonly yes --aof-use-rdb-preamble no --GeminiQueue.tick-interval-ms 25]]
   set fd [redis_connect 127.0.0.1 $port]
-  set post_digest [redis_command $fd DEBUG DIGEST-VALUE q_persist]
-  assert_eq $post_digest $pre_digest "digest preserved after AOF Q.LOADCHUNK reload"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_big_aof] $pre_digest "multi-chunk >64KB digest preserved after pure AOF reload"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_persist] $pre_persist_digest "q_persist digest preserved after pure AOF reload"
+  set mod_info [redis_command $fd INFO GeminiQueue]
+  assert_true {[regexp {loadchunks_executed:([0-9]+)} $mod_info -> lc] && $lc >= 2} "multi-chunk Q.LOADCHUNK executed on AOF reload"
 }
 
 # 11. P0/P1/P2 Review Regression Suite (DEPENDS_ON overflow, orphan key, COPY/RENAME timer, inline-tick wakeup, DLQ validation)
@@ -508,7 +517,63 @@ test_assert "Review regressions: DEPENDS_ON overflow, orphan key, COPY/RENAME ti
   set blk_got [lindex [redis_read_reply_typed $fd_blk2] 1]
   assert_eq [llength $blk_got] 1 "blocked waiter woken for 2nd promoted job"
   close $fd_blk2
-  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 25
+  # PR #94 Round-2 regressions: Q.DLQ.PURGE COUNT 0, non-positive DEDUP_TTL expiry, keyword ID replay, MOVE timer, empty-key COPY & RDB reload
+  redis_command $fd Q.ENQUEUE q_r2 "d1" ID count MAX_ATTEMPTS 1
+  redis_command $fd Q.ENQUEUE q_r2 "d2" ID delay MAX_ATTEMPTS 1
+  redis_command $fd Q.ENQUEUE q_r2 "d3" ID now MAX_ATTEMPTS 1
+  set r2dq [redis_command $fd Q.DEQUEUE q_r2 COUNT 3]
+  redis_command $fd Q.NACK q_r2 count DEAD
+  redis_command $fd Q.NACK q_r2 delay DEAD
+  redis_command $fd Q.NACK q_r2 now DEAD
+  # Explicit COUNT 0 must return 0 and keep all 3 dead jobs
+  assert_eq [redis_command $fd Q.DLQ.PURGE q_r2 COUNT 0] 0 "PURGE COUNT 0 returns 0"
+  assert_eq [kv_get [redis_command $fd Q.INFO q_r2] dead] 3 "PURGE COUNT 0 preserves all dead jobs"
+  # Keyword-named IDs can be replayed unambiguously
+  assert_eq [redis_command $fd Q.DLQ.REPLAY q_r2 ID count] 1 "replay job named count"
+  assert_eq [redis_command $fd Q.DLQ.REPLAY q_r2 ID delay ID now] 2 "replay jobs named delay and now"
+  assert_eq [kv_get [redis_command $fd Q.INFO q_r2] ready] 3 "all 3 keyword-named jobs ready"
+
+  # Non-positive explicit DEDUP_TTL expiry rejected
+  assert_true {[catch {redis_command $fd Q.ENQUEUE q_r2 "x" DEDUP_KEY k DEDUP_TTL 1 NOW -2}]} "expire=-1 rejected"
+  assert_true {[catch {redis_command $fd Q.ENQUEUE q_r2 "x" DEDUP_KEY k DEDUP_TTL 2 NOW -2}]} "expire=0 rejected"
+
+  # Cross-DB MOVE preserves timer tracking and wakes blocked consumer in DB 1
+  redis_command $fd Q.ENQUEUE q_move "mv_payload" ID mv1 DELAY 120
+  assert_eq [redis_command $fd MOVE q_move 1] 1 "MOVE to DB 1"
+  set fd_db1 [redis_connect 127.0.0.1 $port]
+  redis_command $fd_db1 SELECT 1
+  redis_send_raw $fd_db1 Q.DEQUEUE q_move BLOCK 3000 WORKER w_db1
+  set woken_mv [lindex [redis_read_reply_typed $fd_db1] 1]
+  assert_eq [llength $woken_mv] 1 "moved queue in DB 1 woken by timer"
+  assert_eq [kv_get [lindex $woken_mv 0] id] "mv1" "got mv1 in DB 1"
+  close $fd_db1
+
+  # Empty-string queue key COPY (as destination) + RDB restart reload both wake blocked consumers via timer
+  redis_command $fd DEL ""
+  redis_command $fd Q.ENQUEUE q_src_for_empty "empty_copy_payload" ID ec1 DELAY 120
+  assert_eq [redis_command $fd COPY q_src_for_empty ""] 1 "COPY to empty-string key"
+  set fd_ecopy [redis_connect 127.0.0.1 $port]
+  redis_send_raw $fd_ecopy Q.DEQUEUE "" BLOCK 3000 WORKER w_ecopy
+  set woken_ecopy [lindex [redis_read_reply_typed $fd_ecopy] 1]
+  assert_eq [llength $woken_ecopy] 1 "empty-string key woken by timer after COPY"
+  assert_eq [kv_get [lindex $woken_ecopy 0] id] "ec1" "got ec1 after COPY"
+  close $fd_ecopy
+
+  redis_command $fd DEL ""
+  redis_command $fd Q.ENQUEUE "" "empty_rdb_payload" ID er1 DELAY 250
+  assert_eq [redis_command $fd SAVE] "OK" "RDB save empty key"
+  # Restart server (RDB only) and verify empty-string key wakes blocked consumer after reload
+  close $fd
+  stop_server $pid
+  file delete -force "$tmpdir/appendonlydir" "$tmpdir/appendonly.aof"
+  set pid [start_server $bin $mod_path $port $tmpdir [list --GeminiQueue.tick-interval-ms 25]]
+  set fd [redis_connect 127.0.0.1 $port]
+  set fd_empty2 [redis_connect 127.0.0.1 $port]
+  redis_send_raw $fd_empty2 Q.DEQUEUE "" BLOCK 3000 WORKER w_empty_rdb
+  set woken_empty_rdb [lindex [redis_read_reply_typed $fd_empty2] 1]
+  assert_eq [llength $woken_empty_rdb] 1 "empty-string key woken by timer after RDB restart"
+  assert_eq [kv_get [lindex $woken_empty_rdb 0] id] "er1" "got er1 after RDB restart"
+  close $fd_empty2
 }
 
 close $fd

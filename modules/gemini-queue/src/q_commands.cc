@@ -1337,7 +1337,7 @@ int CmdDlqList(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   return REDISMODULE_OK;
 }
 
-// Q.DLQ.REPLAY key [ID id1 id2 ... | COUNT n] [DELAY ms] [NOW ms]
+// Q.DLQ.REPLAY key [ID id [id2 ...] | ID id1 ID id2 ... | COUNT n] [DELAY ms] [NOW ms]
 int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 2) return RedisModule_WrongArity(ctx);
 
@@ -1355,16 +1355,18 @@ int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (EqIgnoreCase(kw, "ID")) {
       if (pos + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR missing ID value");
       by_ids = true;
-      pos += 1;
+      // Always consume the token immediately after ID as a literal job ID (even if named "count"/"now"/"delay")
+      ids.emplace_back(ArgView(argv[pos + 1]));
+      pos += 2;
       while (pos < argc) {
         std::string_view next_kw = ArgView(argv[pos]);
-        if (EqIgnoreCase(next_kw, "DELAY") || EqIgnoreCase(next_kw, "NOW") || EqIgnoreCase(next_kw, "COUNT")) {
+        if (EqIgnoreCase(next_kw, "ID") || EqIgnoreCase(next_kw, "DELAY") || EqIgnoreCase(next_kw, "NOW") ||
+            EqIgnoreCase(next_kw, "COUNT")) {
           break;
         }
         ids.emplace_back(next_kw);
         pos++;
       }
-      if (ids.empty()) return RedisModule_ReplyWithError(ctx, "ERR ID requires at least one job id");
     } else if (EqIgnoreCase(kw, "COUNT")) {
       int64_t v = 0;
       if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 1 || v > 100000) {
@@ -1422,8 +1424,11 @@ int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     ScopedRepArgs rep(ctx);
     rep.AddRef(argv[1]);
     if (by_ids) {
-      rep.AddCStr("ID");
-      for (const auto& id : ids) rep.AddStr(id);
+      // Emit explicit "ID <id>" per job so replicated commands remain unambiguous even for keyword-named IDs
+      for (const auto& id : ids) {
+        rep.AddCStr("ID");
+        rep.AddStr(id);
+      }
     } else {
       rep.AddCStr("COUNT");
       rep.AddI64(count);
@@ -1448,7 +1453,8 @@ int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 int CmdDlqPurge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 2) return RedisModule_WrongArity(ctx);
 
-  uint32_t count = 0;  // 0 => all
+  bool has_count = false;
+  uint32_t count = 0;
   int pos = 2;
   while (pos < argc) {
     std::string_view kw = ArgView(argv[pos]);
@@ -1457,6 +1463,7 @@ int CmdDlqPurge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 1000000) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid COUNT");
       }
+      has_count = true;
       count = static_cast<uint32_t>(v);
       pos += 2;
     } else {
@@ -1471,12 +1478,12 @@ int CmdDlqPurge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RedisModule_CloseKey(key);
     return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
   }
-  if (!q) {
+  if (!q || (has_count && count == 0)) {
     RedisModule_CloseKey(key);
     return RedisModule_ReplyWithLongLong(ctx, 0);
   }
 
-  uint32_t purged = q->DlqPurge(count);
+  uint32_t purged = q->DlqPurge(count, !has_count);
   RedisModule_CloseKey(key);
   if (purged > 0) {
     RedisModule_ReplicateVerbatim(ctx);

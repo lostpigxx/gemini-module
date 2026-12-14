@@ -287,5 +287,97 @@ TEST(QueueCodecTest, SameExpiryDelayOrderAndDagDependentsOrderSurviveReload) {
   EXPECT_EQ(c2[0].job_id, "z_child");
 }
 
+TEST(QueueCodecTest, SameExpiryDedupTieBreakMatchesAcrossReloadInBothOrders) {
+  QueueLimits lim = TestLimits();
+  for (bool reverse : {false, true}) {
+    QueueEngine q1;
+    EnqueueOpts o1, o2;
+    o1.job_id = "j1";
+    o1.dedup_key = reverse ? "z_dk" : "a_dk";
+    o1.dedup_ttl_ms = 500;
+    o2.job_id = "j2";
+    o2.dedup_key = reverse ? "a_dk" : "z_dk";
+    o2.dedup_ttl_ms = 500;
+    ASSERT_EQ(q1.Enqueue(o1, 1000, lim).err, QErr::kOk);
+    ASSERT_EQ(q1.Enqueue(o2, 1000, lim).err, QErr::kOk);
+
+    std::string enc;
+    EncodeQueue(q1, &enc);
+    QueueEngine q2;
+    ASSERT_EQ(DecodeQueue(enc, &q2), QErr::kOk);
+
+    // Tick LIMIT 1 at expiry -> BOTH q1 and q2 must delete "a_dk" and have identical digest
+    q1.Tick(1500, 1, lim);
+    q2.Tick(1500, 1, lim);
+
+    uint8_t d1[16], d2[16];
+    ComputeCanonicalDigest(q1, d1);
+    ComputeCanonicalDigest(q2, d2);
+    EXPECT_EQ(std::memcmp(d1, d2, 16), 0);
+  }
+}
+
+TEST(QueueCodecTest, StaleDedupHeapNodesDoNotDivergeTickDeletionCountAcrossReload) {
+  QueueEngine q1;
+  QueueLimits lim = TestLimits();
+
+  // 7 lifecycle-dedup jobs -> enter DLQ
+  for (int i = 0; i < 7; ++i) {
+    EnqueueOpts o;
+    o.job_id = "dlq_" + std::to_string(i);
+    o.dedup_key = "shared_dk_" + std::to_string(i);
+    o.dedup_ttl_ms = 0;
+    o.max_attempts = 1;
+    ASSERT_EQ(q1.Enqueue(o, 1000, lim).err, QErr::kOk);
+  }
+  auto d_dlq = q1.Dequeue(7, "w", 0, 1000, lim);
+  ASSERT_EQ(d_dlq.size(), 7u);
+  for (const auto& j : d_dlq) {
+    ASSERT_EQ(q1.Nack(j.job_id, j.lease_id, true, "fail", -1, true, 1010, lim).err, QErr::kOk);
+  }
+
+  // 9 TTL-dedup jobs with strictly increasing expiry: first/last independent, middle 7 reuse shared_dk_0..6
+  EnqueueOpts first;
+  first.job_id = "ttl_first";
+  first.dedup_key = "indep_first";
+  first.dedup_ttl_ms = 100;  // exp = 1200
+  ASSERT_EQ(q1.Enqueue(first, 1100, lim).err, QErr::kOk);
+
+  for (int i = 0; i < 7; ++i) {
+    EnqueueOpts mid;
+    mid.job_id = "ttl_mid_" + std::to_string(i);
+    mid.dedup_key = "shared_dk_" + std::to_string(i);
+    mid.dedup_ttl_ms = 110 + i * 10;  // exp = 1210..1270
+    ASSERT_EQ(q1.Enqueue(mid, 1100, lim).err, QErr::kOk);
+  }
+
+  EnqueueOpts last;
+  last.job_id = "ttl_last";
+  last.dedup_key = "indep_last";
+  last.dedup_ttl_ms = 200;  // exp = 1300
+  ASSERT_EQ(q1.Enqueue(last, 1100, lim).err, QErr::kOk);
+
+  // After all expire (now=2000), replay the 7 DLQ jobs so shared_dk_0..6 overwrite dedup_map_ (leaving 7 stale heap nodes)
+  bool ready = false;
+  ASSERT_EQ(q1.DlqReplayCount(7, 0, 2000, &ready), 7u);
+
+  // Save & restore replica (which has 0 stale heap nodes)
+  std::string enc;
+  EncodeQueue(q1, &enc);
+  QueueEngine q2;
+  ASSERT_EQ(DecodeQueue(enc, &q2), QErr::kOk);
+
+  // Run Tick(..., LIMIT 2) on BOTH -> BOTH must expire indep_first AND indep_last and match digest!
+  auto tr1 = q1.Tick(2000, 2, lim);
+  auto tr2 = q2.Tick(2000, 2, lim);
+  EXPECT_EQ(tr1.dedups_expired, 2u);
+  EXPECT_EQ(tr2.dedups_expired, 2u);
+
+  uint8_t d1[16], d2[16];
+  ComputeCanonicalDigest(q1, d1);
+  ComputeCanonicalDigest(q2, d2);
+  EXPECT_EQ(std::memcmp(d1, d2, 16), 0);
+}
+
 }  // namespace
 }  // namespace gemini_queue

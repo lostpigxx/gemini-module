@@ -73,12 +73,29 @@ TEST_F(QueueRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {
   stream.Rewind();
   EXPECT_EQ(RdbLoadQueue(stream.IO(), 99), nullptr);
 
-  // Verify AofRewriteQueue emits Q.LOADCHUNK commands that decode back cleanly
+  // Verify multi-chunk (>64 KB) AofRewriteQueue emits Q.LOADCHUNK chunks that reassemble & decode with matching digest
+  for (int i = 0; i < 80; ++i) {
+    EnqueueOpts big;
+    big.job_id = "big_" + std::to_string(i);
+    big.payload = std::string(1024, static_cast<char>('a' + (i % 26)));
+    ASSERT_EQ(q->Enqueue(big, 1050 + i, lim).err, QErr::kOk);
+  }
   MockAofStream aof;
   RedisModuleString* fake_key = reinterpret_cast<RedisModuleString*>(const_cast<char*>("myq"));
   AofRewriteQueue(aof.IO(), fake_key, q);
-  ASSERT_GE(aof.commands.size(), 1u);
-  EXPECT_EQ(aof.commands[0].cmdname, "Q.LOADCHUNK");
+  ASSERT_GE(aof.commands.size(), 2u);
+  std::string reassembled;
+  for (size_t i = 0; i < aof.commands.size(); ++i) {
+    EXPECT_EQ(aof.commands[i].cmdname, "Q.LOADCHUNK");
+    ASSERT_EQ(aof.commands[i].args.size(), 4u);
+    reassembled.append(aof.commands[i].args[3]);
+  }
+  QueueEngine decoded_aof;
+  ASSERT_EQ(DecodeQueue(reassembled, &decoded_aof), QErr::kOk);
+  uint8_t da[16], db[16];
+  ComputeCanonicalDigest(*q, da);
+  ComputeCanonicalDigest(decoded_aof, db);
+  EXPECT_EQ(std::memcmp(da, db, 16), 0);
 
   FreeQueue(copied_raw);
   FreeQueue(loaded);

@@ -45,7 +45,7 @@ Q.INFO jobs
 | **`Q.PAUSE`** | `Q.PAUSE key` | Pause dequeueing on the queue (enqueue/ack/timers remain operational). |
 | **`Q.RESUME`** | `Q.RESUME key` | Resume dequeueing and wake blocked consumers if `READY` jobs exist. |
 | **`Q.DLQ.LIST`** | `Q.DLQ.LIST key [OFFSET n] [COUNT n]` | Paginated inspection of `DEAD` jobs. |
-| **`Q.DLQ.REPLAY`** | `Q.DLQ.REPLAY key [ID id1 ... \| COUNT n] [DELAY ms] [NOW ms]` | Reset attempts and re-enqueue dead-lettered jobs into `READY` or `DELAYED`. |
+| **`Q.DLQ.REPLAY`** | `Q.DLQ.REPLAY key [ID id1 [id2 ...] \| ID id1 ID id2 ... \| COUNT n] [DELAY ms] [NOW ms]` | Reset attempts and re-enqueue dead-lettered jobs into `READY` or `DELAYED`. Repeated `ID <id>` unambiguously handles keyword-named IDs. |
 | **`Q.DLQ.PURGE`** | `Q.DLQ.PURGE key [COUNT n]` | Delete all (or up to `n`) dead-lettered jobs. |
 | **`Q.TICK`** | `Q.TICK key [NOW ms] [LIMIT n]` | Advance due delayed jobs, reclaim expired leases, and evict expired terminal/dedup entries. |
 | **`Q.LOADCHUNK`** | `Q.LOADCHUNK key chunk_idx total_chunks data` | Internal 64 KB chunked AOF rewrite replay command. |

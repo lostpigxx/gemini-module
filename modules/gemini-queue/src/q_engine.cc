@@ -371,33 +371,49 @@ bool QueueEngine::TryReplayDeadSlot(uint32_t slot_id, int64_t delay_ms, int64_t 
   return true;
 }
 
-bool QueueEngine::HasEvictableTerminal(int64_t now_ms, const QueueLimits& limits) const {
-  if (counts_.TotalTerminal() == 0) return false;
-  if (counts_.TotalTerminal() > limits.max_completed) return true;
-  while (!terminal_heap_.empty()) {
-    const TimeEntry top = terminal_heap_.front();
-    bool is_live_term = IsValidRef(top.slot_id, top.gen) &&
-                        (slots_[top.slot_id].job.state == JobState::kCompleted ||
-                         slots_[top.slot_id].job.state == JobState::kCancelled) &&
-                        slots_[top.slot_id].job.terminal_expire_at_ms == top.at_ms;
-    if (!is_live_term) {
-      std::pop_heap(terminal_heap_.begin(), terminal_heap_.end(), TimeMinCmp{});
-      terminal_heap_.pop_back();
-      continue;
+bool QueueEngine::HasEnoughEvictableTerminals(int64_t now_ms, const QueueLimits& limits, uint32_t needed) const {
+  if (needed == 0) return true;
+  if (needed > kDefaultInlineEvictLimit || counts_.TotalTerminal() < needed) return false;
+  if (needed == 1) {
+    if (counts_.TotalTerminal() > limits.max_completed) return true;
+    while (!terminal_heap_.empty()) {
+      const TimeEntry top = terminal_heap_.front();
+      bool is_live_term = IsValidRef(top.slot_id, top.gen) &&
+                          (slots_[top.slot_id].job.state == JobState::kCompleted ||
+                           slots_[top.slot_id].job.state == JobState::kCancelled) &&
+                          slots_[top.slot_id].job.terminal_expire_at_ms == top.at_ms;
+      if (!is_live_term) {
+        std::pop_heap(terminal_heap_.begin(), terminal_heap_.end(), TimeMinCmp{});
+        terminal_heap_.pop_back();
+        continue;
+      }
+      return top.at_ms != kNoExpirySentinel && top.at_ms <= now_ms;
     }
-    return top.at_ms != kNoExpirySentinel && top.at_ms <= now_ms;
+    return false;
   }
-  return false;
+
+  // Rare path: max-jobs-per-key was lowered below current live count; verify eviction can actually free >= needed.
+  uint32_t expired_cnt = 0;
+  uint32_t total_term = 0;
+  for (const auto& slot : slots_) {
+    if (!slot.occupied) continue;
+    if (slot.job.state == JobState::kCompleted || slot.job.state == JobState::kCancelled) {
+      total_term++;
+      if (slot.job.terminal_expire_at_ms != kNoExpirySentinel && slot.job.terminal_expire_at_ms <= now_ms) {
+        expired_cnt++;
+      }
+    }
+  }
+  uint32_t remaining = total_term - expired_cnt;
+  uint32_t over_cap = (remaining > limits.max_completed) ? (remaining - limits.max_completed) : 0;
+  return (expired_cnt + over_cap) >= needed;
 }
 
 void QueueEngine::EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limits, uint32_t limit,
                                          uint32_t* evicted_out) {
   if (limit == 0) limit = kDefaultInlineEvictLimit;
   uint32_t evicted = 0;
-  uint32_t steps = 0;
-  uint32_t max_steps = limit * 4;
-  while (!terminal_heap_.empty() && evicted < limit && steps < max_steps) {
-    steps++;
+  while (!terminal_heap_.empty() && evicted < limit) {
     const TimeEntry top = terminal_heap_.front();
     bool is_live_term = IsValidRef(top.slot_id, top.gen) &&
                         (slots_[top.slot_id].job.state == JobState::kCompleted ||
@@ -424,10 +440,7 @@ void QueueEngine::EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limi
 void QueueEngine::ExpireDedupEntries(int64_t now_ms, uint32_t limit, uint32_t* expired_out) {
   if (limit == 0) limit = kDefaultInlineEvictLimit;
   uint32_t expired = 0;
-  uint32_t steps = 0;
-  uint32_t max_steps = limit * 4;
-  while (!dedup_heap_.empty() && expired < limit && steps < max_steps) {
-    steps++;
+  while (!dedup_heap_.empty() && expired < limit) {
     const DedupHeapEntry& top = dedup_heap_.front();
     if (top.expire_at_ms > now_ms) break;
     RmString key = top.key;
@@ -588,6 +601,13 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
     res.err = QErr::kInvalidArg;
     return res;
   }
+  // Explicit TTL dedup must resolve to a strictly positive expiry timestamp (0 is reserved for lifecycle dedup)
+  if (!opts.dedup_key.empty() && opts.dedup_ttl_ms > 0) {
+    if (SaturatingAddI64(now_ms, opts.dedup_ttl_ms) <= 0) {
+      res.err = QErr::kInvalidArg;
+      return res;
+    }
+  }
 
   // ── Phase 1: Pure read-only validation (zero state mutations on error) ──
 
@@ -676,7 +696,8 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
 
   bool need_evict = force_evict_terminals;
   if (limits.enforce_max_jobs && counts_.TotalLive() >= limits.max_jobs) {
-    if (!HasEvictableTerminal(now_ms, limits)) {
+    uint32_t needed = counts_.TotalLive() - limits.max_jobs + 1;
+    if (!HasEnoughEvictableTerminals(now_ms, limits, needed)) {
       res.err = QErr::kMaxJobsExceeded;
       return res;
     }
@@ -1311,9 +1332,9 @@ uint32_t QueueEngine::DlqReplayCount(uint32_t count, int64_t delay_ms, int64_t n
   return replayed;
 }
 
-uint32_t QueueEngine::DlqPurge(uint32_t count, std::vector<std::string>* purged_ids) {
-  if (counts_.dead == 0) return 0;
-  uint32_t limit = (count == 0) ? counts_.dead : count;
+uint32_t QueueEngine::DlqPurge(uint32_t count, bool purge_all, std::vector<std::string>* purged_ids) {
+  if (counts_.dead == 0 || (!purge_all && count == 0)) return 0;
+  uint32_t limit = purge_all ? counts_.dead : count;
   uint32_t purged = 0;
   RmVector<DlqEntry> snapshot = dlq_order_;
   for (const auto& e : snapshot) {

@@ -657,5 +657,78 @@ TEST(QueueEngineTest, LongLivedParentCompactsCancelledChildrenDependents) {
   EXPECT_LE(q.ParentDependentsVectorSize("long_parent"), 64u);
 }
 
+TEST(QueueEngineTest, DlqPurgeExplicitZeroLeavesRecordsIntact) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts a, b;
+  a.job_id = "A";
+  a.max_attempts = 1;
+  b.job_id = "B";
+  b.max_attempts = 1;
+  ASSERT_EQ(q.Enqueue(a, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Enqueue(b, 1000, lim).err, QErr::kOk);
+  auto dq = q.Dequeue(2, "w", 0, 1000, lim);
+  ASSERT_EQ(q.Nack("A", dq[0].lease_id, true, "e1", -1, true, 1010, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Nack("B", dq[1].lease_id, true, "e2", -1, true, 1020, lim).err, QErr::kOk);
+
+  // Explicit COUNT 0 (purge_all=false) must purge 0 and keep all DLQ items
+  EXPECT_EQ(q.DlqPurge(0, false), 0u);
+  EXPECT_EQ(q.Counts().dead, 2u);
+
+  // Omitted COUNT (purge_all=true) purges all
+  EXPECT_EQ(q.DlqPurge(0, true), 2u);
+  EXPECT_EQ(q.Counts().dead, 0u);
+}
+
+TEST(QueueEngineTest, ExplicitDedupTtlRejectsNonPositiveExpiry) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  // now=-2, ttl=1 -> expire=-1 (rejected)
+  EnqueueOpts o1;
+  o1.job_id = "j_neg";
+  o1.dedup_key = "dk";
+  o1.dedup_ttl_ms = 1;
+  EXPECT_EQ(q.Enqueue(o1, -2, lim).err, QErr::kInvalidArg);
+  EXPECT_EQ(q.TotalJobs(), 0u);
+
+  // now=-2, ttl=2 -> expire=0 (collides with lifecycle dedup sentinel -> rejected)
+  o1.dedup_ttl_ms = 2;
+  EXPECT_EQ(q.Enqueue(o1, -2, lim).err, QErr::kInvalidArg);
+  EXPECT_EQ(q.TotalJobs(), 0u);
+
+  // now=-2, ttl=3 -> expire=1 (valid)
+  o1.dedup_ttl_ms = 3;
+  EXPECT_EQ(q.Enqueue(o1, -2, lim).err, QErr::kOk);
+  EXPECT_EQ(q.TotalJobs(), 1u);
+}
+
+TEST(QueueEngineTest, LoweredMaxJobsRejectsWhenEvictionInsufficient) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+  lim.completed_ttl_ms = 100;
+
+  EnqueueOpts o1, o2, o3;
+  o1.job_id = "a1";
+  o2.job_id = "a2";
+  o3.job_id = "c1";
+  ASSERT_EQ(q.Enqueue(o1, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Enqueue(o2, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Enqueue(o3, 1000, lim).err, QErr::kOk);
+  auto dq = q.Dequeue(3, "w", 0, 1000, lim);
+  ASSERT_EQ(dq.size(), 3u);
+  // Complete only c1; a1 and a2 remain active
+  ASSERT_EQ(q.Ack("c1", dq[2].lease_id, true, "", 1010, lim).err, QErr::kOk);
+
+  // Lower max_jobs to 1: evicting c1 still leaves 2 active >= 1 -> MUST reject with zero mutation!
+  lim.max_jobs = 1;
+  EnqueueOpts o4;
+  o4.job_id = "j4";
+  EXPECT_EQ(q.Enqueue(o4, 2000, lim).err, QErr::kMaxJobsExceeded);
+  EXPECT_EQ(q.TotalJobs(), 3u);
+  EXPECT_EQ(q.Counts().completed, 1u);
+}
+
 }  // namespace
 }  // namespace gemini_queue

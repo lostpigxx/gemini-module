@@ -53,12 +53,14 @@ if(GTest_FOUND)
   foreach(t q_engine_test q_codec_test q_fuzz_test)
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
     target_link_libraries(${t} PRIVATE queue_core_test_lib GTest::gtest_main)
+    gemini_register_test(${t})
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   endforeach()
 
   # Scope q_type.cc and redis_module_api strictly to q_rdb_test (cross-platform GNU ld hygiene)
   add_executable(q_rdb_test EXCLUDE_FROM_ALL tests/q_rdb_test.cc src/q_type.cc)
   target_link_libraries(q_rdb_test PRIVATE queue_core_test_lib redis_module_api GTest::gtest_main)
+  gemini_register_test(q_rdb_test)
   target_compile_options(q_rdb_test PRIVATE -Wall -Wextra -Wpedantic)
 
   add_custom_target(queue_test

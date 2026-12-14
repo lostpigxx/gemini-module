@@ -238,6 +238,22 @@ test_assert "PR #94 #5 & #6: capacity eviction on ENQUEUE and terminal retention
   # Even though replica has max-completed-per-key=0, replicated COMPLETED_TTL/MAX_COMPLETED keeps P_DONE alive!
   redis_command $mfd Q.ENQUEUE ret_q "c" ID C_AFTER DEPENDS_ON 1 P_DONE
   assert_digest_match $mfd $rfd ret_q "completed retention drift PSYNC"
+
+  # Also verify Q.CANCEL retention drift immunity (master retains CANCELLED job while replica has max-completed=0)
+  redis_command $mfd Q.ENQUEUE ret_q "to_cancel" ID P_CANCEL
+  redis_command $mfd Q.CANCEL ret_q P_CANCEL
+  assert_digest_match $mfd $rfd ret_q "Q.CANCEL retention drift PSYNC"
+
+  # Verify Q.DLQ.REPLAY replication for keyword-named job IDs
+  redis_command $mfd Q.ENQUEUE kw_q "p1" ID count MAX_ATTEMPTS 1
+  redis_command $mfd Q.ENQUEUE kw_q "p2" ID delay MAX_ATTEMPTS 1
+  redis_command $mfd Q.ENQUEUE kw_q "p3" ID now MAX_ATTEMPTS 1
+  redis_command $mfd Q.DEQUEUE kw_q COUNT 3
+  redis_command $mfd Q.NACK kw_q count DEAD
+  redis_command $mfd Q.NACK kw_q delay DEAD
+  redis_command $mfd Q.NACK kw_q now DEAD
+  redis_command $mfd Q.DLQ.REPLAY kw_q ID count ID delay ID now
+  assert_digest_match $mfd $rfd kw_q "keyword-named Q.DLQ.REPLAY PSYNC"
 }
 
 test_assert "Master background timer Q.TICK replicates deterministically to replica" {
