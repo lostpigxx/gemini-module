@@ -257,6 +257,26 @@ test_assert "GET and MGET reject oversized aggregate replies" {
   r DEL wide
 }
 
+test_assert "Structured replies preflight repeated keys and values before writing" {
+  set limit GeminiJSON.max-reply-bytes
+  set original [lindex [r CONFIG GET $limit] 1]
+  r JSON.SET limits $ {[{"long-key-name":"a long string"}]}
+  set rc [catch {
+    r CONFIG SET $limit 32
+    foreach cmd {{JSON.RESP limits} {JSON.OBJKEYS limits {$[0,0]}} {JSON.GET limits $ $}
+                 {JSON.MGET limits limits $}} {
+      if {![catch {r {*}$cmd} err] || ![string match "*byte limit*" $err]} {error "expected limit for $cmd"}
+      if {[r PING] ne "PONG"} {error "partial response"}
+    }
+    r CONFIG SET $limit 128mb
+    if {[llength [r JSON.OBJKEYS limits {$[0,0]}]] != 2} {error "raise limit"}
+    r JSON.RESP limits
+  } msg]
+  r CONFIG SET $limit $original
+  r DEL limits
+  if {$rc} {error $msg}
+}
+
 puts "=== JSON.SET / JSON.GET ==="
 
 test_assert "JSON key specs and read-only ACL" {

@@ -34,6 +34,14 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
             nullptr, nullptr) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }
+    if (RedisModule_RegisterNumericConfig(
+            ctx, "max-reply-bytes", kDefaultJsonReplyLimit, REDISMODULE_CONFIG_MEMORY, 1, 1LL << 30,
+            [](const char*, void*) -> long long { return JsonReplyLimit; },
+            [](const char*, long long value, void*, RedisModuleString**) -> int {
+              JsonReplyLimit = value;
+              return REDISMODULE_OK;
+            },
+            nullptr, nullptr) != REDISMODULE_OK) return REDISMODULE_ERR;
     if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
       return REDISMODULE_ERR;
     }

@@ -28,8 +28,10 @@ does not convert old keys. Older single-type builds require the original backup.
 A command shares 2,000,000 evaluation steps and 500,000 matches across paths and keys.
 Filter operands, wildcard counts, deep comparisons and union members consume steps.
 Exhaustion returns an error before applying mutations. JSON.GET and JSON.MGET
-limit the combined serialized JSON payload to 64 MiB, including repeated matches
-and formatting. Request smaller slices to retrieve larger documents.
+limit the combined serialized payload, including repeated matches and formatting.
+JSON.RESP and JSON.OBJKEYS preflight structured replies including protocol framing.
+All four use `GeminiJSON.max-reply-bytes` (64 MiB by default). Request smaller
+slices or raise the limit for larger documents, accounting for client buffer memory.
 
 ## Commands
 
@@ -64,6 +66,7 @@ and formatting. Request smaller slices to retrieve larger documents.
 
 | Parameter | Default | Mutability | Description |
 |---|---|---|---|
+| `GeminiJSON.max-reply-bytes` | `67108864` | Runtime, 1 byte to 1 GiB | Byte budget for GET, MGET, RESP and OBJKEYS. |
 | `GeminiJSON.compat-mode` | `no` | Immutable (load-time / `redis.conf`) | Enable RedisJSON `COMPAT` RDB mode (`ReJSON-RL` text format) instead of native binary RDB; also accepted via legacy `COMPAT` module load arg. |
 
 ## Examples

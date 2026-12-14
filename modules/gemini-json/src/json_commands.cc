@@ -104,7 +104,6 @@ static bool IsRootOnlyPath(const JsonPath& path) {
 
 constexpr const char* kPathLimit = "ERR JSONPath evaluation limit exceeded";
 constexpr const char* kReplyLimit = "ERR JSON reply byte limit exceeded";
-constexpr size_t kMaxReplyBytes = 64ULL << 20;
 
 static void ReplyWithJsonValue(RedisModuleCtx* ctx, const JsonValue* val,
                                const SerializeOptions& opts = {}) {
@@ -459,7 +458,7 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   SerializeOptions opts{};
-  opts.byte_limit = kMaxReplyBytes;
+  opts.byte_limit = static_cast<size_t>(JsonReplyLimit);
   std::vector<std::string_view> path_args;
   std::string indent_store, newline_store, space_store;
 
@@ -1452,6 +1451,135 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   return RedisModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
 }
 
+// Run the same traversal twice so oversized replies fail before the first
+// array header. Charge framing as well as repeated values and object keys.
+struct RespOutput {
+  RedisModuleCtx* ctx;
+  size_t remaining;
+  bool resp3;
+  bool ok = true;
+
+  void Charge(size_t bytes) {
+    if (bytes > remaining) ok = false;
+    else remaining -= bytes;
+  }
+  static size_t Digits(long long n) {
+    char buf[32];
+    return std::to_chars(buf, buf + sizeof(buf), n).ptr - buf;
+  }
+  void Null() {
+    if (ctx) RedisModule_ReplyWithNull(ctx);
+    else Charge(resp3 ? 3 : 5);
+  }
+  void Array(size_t count) {
+    if (ctx) RedisModule_ReplyWithArray(ctx, count);
+    else Charge(3 + Digits(count));
+  }
+  void LongLong(long long value) {
+    if (ctx) RedisModule_ReplyWithLongLong(ctx, value);
+    else Charge(3 + Digits(value));
+  }
+  void SimpleString(const char* value) {
+    if (ctx) RedisModule_ReplyWithSimpleString(ctx, value);
+    else Charge(3 + std::strlen(value));
+  }
+  void StringBuffer(const char* value, size_t len) {
+    if (ctx) RedisModule_ReplyWithStringBuffer(ctx, value, len);
+    else Charge(5 + Digits(len) + len);
+  }
+};
+
+static void ReplyResp(RespOutput& out, const JsonValue* v, int depth = 0) {
+  if (!v || depth > kMaxJsonDepth) {
+    out.Null();
+    return;
+  }
+  switch (v->Type()) {
+    case JsonType::kNull:
+      out.Null();
+      break;
+    case JsonType::kBool:
+      out.SimpleString(v->GetBool() ? "true" : "false");
+      break;
+    case JsonType::kInteger:
+      if (v->IsUnsigned()) {
+        auto s = JsonSerialize(v);
+        out.StringBuffer(s.data(), s.size());
+      } else {
+        out.LongLong(v->GetInteger());
+      }
+      break;
+    case JsonType::kNumber: {
+      auto s = JsonSerialize(v);
+      out.StringBuffer(s.data(), s.size());
+      break;
+    }
+    case JsonType::kString: {
+      auto sv = v->GetString();
+      out.StringBuffer(sv.data(), sv.size());
+      break;
+    }
+    case JsonType::kArray: {
+      out.Array(v->ArrayLen() + 1);
+      out.SimpleString("[");
+      if (v->IsIntArray()) {
+        const int64_t* data = v->IntArrayData();
+        for (uint32_t i = 0; out.ok && i < v->ArrayLen(); i++) {
+          out.LongLong(data[i]);
+        }
+      } else if (v->IsDoubleArray()) {
+        const double* data = v->DoubleArrayData();
+        for (uint32_t i = 0; out.ok && i < v->ArrayLen(); i++) {
+          char buf[64];
+          size_t n = FormatJsonDouble(data[i], buf, sizeof(buf));
+          out.StringBuffer(buf, n);
+        }
+      } else {
+        for (uint32_t i = 0; out.ok && i < v->ArrayLen(); i++) {
+          ReplyResp(out, v->ArrayGet(i), depth + 1);
+        }
+      }
+      break;
+    }
+    case JsonType::kObject: {
+      out.Array(size_t(v->ObjectLen()) * 2 + 1);
+      out.SimpleString("{");
+      for (uint32_t i = 0; out.ok && i < v->ObjectLen(); i++) {
+        std::string_view key = v->ObjectKeyAt(i);
+        out.StringBuffer(key.data(), key.size());
+        ReplyResp(out, v->ObjectValueAt(i), depth + 1);
+      }
+      break;
+    }
+  }
+}
+
+static int ReplyStructured(RedisModuleCtx* ctx, const std::vector<PathMatch>& matches, bool legacy, bool keys) {
+  RespOutput out{nullptr, static_cast<size_t>(JsonReplyLimit),
+                 (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) != 0};
+  for (int pass = 0; pass < 2; ++pass) {
+    if (!legacy) out.Array(matches.size());
+    const size_t count = legacy ? 1 : matches.size();
+    for (size_t i = 0; out.ok && i < count; ++i) {
+      const auto* v = matches[i].value;
+      if (!keys) {
+        ReplyResp(out, v);
+      } else if (!v->IsObject()) {
+        out.Null();
+      } else {
+        out.Array(v->ObjectLen());
+        for (uint32_t j = 0; out.ok && j < v->ObjectLen(); ++j) {
+          auto key = v->ObjectKeyAt(j);
+          out.StringBuffer(key.data(), key.size());
+        }
+      }
+    }
+    if (!out.ok) return RedisModule_ReplyWithError(ctx, kReplyLimit);
+    out.ctx = ctx;
+  }
+  return REDISMODULE_OK;
+}
+
 // --- JSON.OBJKEYS ---
 static int CmdObjKeys(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
@@ -1473,29 +1601,8 @@ static int CmdObjKeys(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
-  if (path.is_legacy) {
-    if (matches.empty() || !matches[0].value->IsObject())
-      return RedisModule_ReplyWithNull(ctx);
-    auto* obj = matches[0].value;
-    RedisModule_ReplyWithArray(ctx, obj->ObjectLen());
-    for (uint32_t i = 0; i < obj->ObjectLen(); i++) {
-      std::string_view key = obj->ObjectKeyAt(i);
-      RedisModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
-    }
-    return REDISMODULE_OK;
-  }
-
-  RedisModule_ReplyWithArray(ctx, matches.size());
-  for (auto& m : matches) {
-    if (!m.value->IsObject()) { RedisModule_ReplyWithNull(ctx); continue; }
-    auto* obj = m.value;
-    RedisModule_ReplyWithArray(ctx, obj->ObjectLen());
-    for (uint32_t i = 0; i < obj->ObjectLen(); i++) {
-      std::string_view key = obj->ObjectKeyAt(i);
-      RedisModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
-    }
-  }
-  return REDISMODULE_OK;
+  if (path.is_legacy && matches.empty()) return RedisModule_ReplyWithNull(ctx);
+  return ReplyStructured(ctx, matches, path.is_legacy, true);
 }
 
 // --- JSON.OBJLEN ---
@@ -1646,7 +1753,7 @@ static int CmdMGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   SerializeOptions opts{};
-  opts.byte_limit = kMaxReplyBytes;
+  opts.byte_limit = static_cast<size_t>(JsonReplyLimit);
   std::vector<std::string> replies(num_keys);
   for (int i = 1; i <= num_keys; i++) {
     auto* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, argv[i], REDISMODULE_READ));
@@ -1977,71 +2084,6 @@ static int CmdDebug(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 }
 
 // --- JSON.RESP ---
-static void ReplyResp(RedisModuleCtx* ctx, const JsonValue* v, int depth = 0) {
-  if (!v || depth > kMaxJsonDepth) {
-    RedisModule_ReplyWithNull(ctx);
-    return;
-  }
-  switch (v->Type()) {
-    case JsonType::kNull:
-      RedisModule_ReplyWithNull(ctx);
-      break;
-    case JsonType::kBool:
-      RedisModule_ReplyWithSimpleString(ctx, v->GetBool() ? "true" : "false");
-      break;
-    case JsonType::kInteger:
-      if (v->IsUnsigned()) {
-        auto s = JsonSerialize(v);
-        RedisModule_ReplyWithStringBuffer(ctx, s.data(), s.size());
-      } else {
-        RedisModule_ReplyWithLongLong(ctx, v->GetInteger());
-      }
-      break;
-    case JsonType::kNumber: {
-      auto s = JsonSerialize(v);
-      RedisModule_ReplyWithStringBuffer(ctx, s.data(), s.size());
-      break;
-    }
-    case JsonType::kString: {
-      auto sv = v->GetString();
-      RedisModule_ReplyWithStringBuffer(ctx, sv.data(), sv.size());
-      break;
-    }
-    case JsonType::kArray: {
-      RedisModule_ReplyWithArray(ctx, v->ArrayLen() + 1);
-      RedisModule_ReplyWithSimpleString(ctx, "[");
-      if (v->IsIntArray()) {
-        const int64_t* data = v->IntArrayData();
-        for (uint32_t i = 0; i < v->ArrayLen(); i++) {
-          RedisModule_ReplyWithLongLong(ctx, data[i]);
-        }
-      } else if (v->IsDoubleArray()) {
-        const double* data = v->DoubleArrayData();
-        for (uint32_t i = 0; i < v->ArrayLen(); i++) {
-          char buf[64];
-          size_t n = FormatJsonDouble(data[i], buf, sizeof(buf));
-          RedisModule_ReplyWithStringBuffer(ctx, buf, n);
-        }
-      } else {
-        for (uint32_t i = 0; i < v->ArrayLen(); i++) {
-          ReplyResp(ctx, v->ArrayGet(i), depth + 1);
-        }
-      }
-      break;
-    }
-    case JsonType::kObject: {
-      RedisModule_ReplyWithArray(ctx, v->ObjectLen() * 2 + 1);
-      RedisModule_ReplyWithSimpleString(ctx, "{");
-      for (uint32_t i = 0; i < v->ObjectLen(); i++) {
-        std::string_view key = v->ObjectKeyAt(i);
-        RedisModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
-        ReplyResp(ctx, v->ObjectValueAt(i), depth + 1);
-      }
-      break;
-    }
-  }
-}
-
 static int CmdResp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
@@ -2062,17 +2104,8 @@ static int CmdResp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
-  if (path.is_legacy) {
-    if (matches.empty()) return RedisModule_ReplyWithNull(ctx);
-    ReplyResp(ctx, matches[0].value);
-    return REDISMODULE_OK;
-  }
-
-  RedisModule_ReplyWithArray(ctx, matches.size());
-  for (auto& m : matches) {
-    ReplyResp(ctx, m.value);
-  }
-  return REDISMODULE_OK;
+  if (path.is_legacy && matches.empty()) return RedisModule_ReplyWithNull(ctx);
+  return ReplyStructured(ctx, matches, path.is_legacy, false);
 }
 
 // --- Command Registration ---
