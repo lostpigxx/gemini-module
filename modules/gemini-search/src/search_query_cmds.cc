@@ -699,7 +699,8 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
     RedisModule_ReplyWithError(ctx, msg);
     return false;
   };
-  opts.timeout_ms = GetQueryTimeoutMs();
+  opts.timeout_ms = GetQueryTimeoutMs(
+      gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
   opts.scorer_name = GetDefaultScorerName();
   if (opts.scorer_name == "TFIDF") opts.scorer = ScorerType::kTfIdf;
   else if (opts.scorer_name == "TFIDF.DOCNORM") opts.scorer = ScorerType::kTfIdfDocNorm;
@@ -3476,7 +3477,8 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   std::unordered_map<std::string, std::string> params;
   SearchOptions sopts;
-  sopts.timeout_ms = GetQueryTimeoutMs();
+  sopts.timeout_ms = GetQueryTimeoutMs(
+      gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
   std::vector<gemini_search::PipelineStage> agg_stages;
   long long agg_timeout_ms = 0;
 
@@ -3766,7 +3768,8 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   HybridConfig hcfg;
   SearchOptions opts;
-  opts.timeout_ms = GetQueryTimeoutMs();
+  opts.timeout_ms = GetQueryTimeoutMs(
+      gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
   std::unordered_map<std::string, std::string> params;
 
   auto ParseLongArg = [](RedisModuleString* arg, long long& out) -> bool {

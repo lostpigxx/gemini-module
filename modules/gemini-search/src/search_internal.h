@@ -138,7 +138,7 @@ size_t GetBgIndexBatchKeys();
 uint64_t GetBgIndexTickMs();
 bool GetClusterEnabledConfig();
 int GetClusterRpcPortOffset();
-long long GetQueryTimeoutMs();
+long long GetQueryTimeoutMs(bool scatter);
 uint64_t GetClusterQueryTimeoutMs();
 size_t GetClusterMaxScatterLimit();
 bool GetClusterBm25Dfs();

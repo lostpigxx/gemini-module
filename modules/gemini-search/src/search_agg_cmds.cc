@@ -810,7 +810,8 @@ struct ParsedAggOptions {
   std::vector<PipelineStage> stages;
   std::unordered_map<std::string, std::string> params;
   int dialect = 2;
-  long long timeout_ms = GetQueryTimeoutMs();
+  long long timeout_ms = GetQueryTimeoutMs(
+      gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
   bool with_cursor = false;
   size_t cursor_count = 1000;
   int64_t cursor_max_idle_ms = 300000;

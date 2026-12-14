@@ -1,5 +1,4 @@
 #include "search_internal.h"
-#include "cluster_topology.h"
 #include "expr_engine.h"
 #include "hnsw_index.h"
 
@@ -209,8 +208,8 @@ int GetClusterRpcPortOffset() {
   return 20000;
 }
 
-long long GetQueryTimeoutMs() {
-  if (gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
+long long GetQueryTimeoutMs(bool scatter) {
+  if (scatter) {
     return static_cast<long long>(GetClusterQueryTimeoutMs());
   }
   std::string val;
