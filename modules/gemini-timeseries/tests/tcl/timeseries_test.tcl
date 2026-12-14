@@ -399,6 +399,25 @@ test "Compaction peers follow renames and detach on removal or database changes"
   assert_eq [dict get [redis_command $fd TS.INFO link:a] rules] {}
 }
 
+test "LOADCHUNK reconciles replacement rules before unrelated DB events" {
+  foreach key {load:s load:d load:o} { redis_command $fd TS.CREATE $key }
+  redis_command $fd TS.CREATERULE load:s load:d AGGREGATION sum 1000
+  set old [redis_command $fd DUMP load:s]
+  set header [binary format a4ccwiccwdii GMTS 1 0 0 4096 0 0 0 0.0 0 0]
+  set rule [binary format iia6cwwcc 1 6 load:d 1 1000 0 0 0]
+  redis_command $fd TS.LOADCHUNK load:s $header$rule
+  redis_command $fd SET load:event x
+  assert_eq [dict get [redis_command $fd TS.INFO load:d] sourceKey] load:s
+  redis_command $fd TS.LOADCHUNK load:s $header[binary format i 0]
+  redis_command $fd SELECT 1
+  redis_command $fd SET load:event x
+  redis_command $fd SELECT 0
+  assert_eq [dict get [redis_command $fd TS.INFO load:d] sourceKey] "(nil)"
+  redis_command $fd RESTORE load:stale 0 $old
+  assert_eq [redis_command $fd TS.CREATERULE load:o load:stale AGGREGATION avg 1000] OK
+  redis_command $fd DEL load:s load:d load:o load:stale load:event
+}
+
 test "TS.CREATERULE / TS.DELETERULE / LATEST" {
   assert_eq [redis_command $fd TS.CREATE ts:raw] "OK"
   assert_eq [redis_command $fd TS.CREATE ts:1m] "OK"

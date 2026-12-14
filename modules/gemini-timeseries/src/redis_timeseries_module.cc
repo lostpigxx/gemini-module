@@ -4,11 +4,14 @@ extern "C" {
 
 #include "gemini_version.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <unordered_set>
 #include <string>
+#include <string_view>
 
 #include "ts_commands.h"
 #include "ts_label_index.h"
@@ -64,15 +67,15 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event, RedisModul
   const char* kptr = RedisModule_StringPtrLen(key, &klen);
   std::string kname(kptr, klen);
 
-  for (auto& old : removed_series) {
-    if (old.db != dbid) continue;
+  std::erase_if(removed_series, [&](RemovedSeries& old) {
+    if (old.db != dbid) return false;
     if (std::strcmp(event, "rename_from") == 0 && old.name == kname) {
       renaming = std::move(old);
     } else {
       UpdatePeers(ctx, old, nullptr);
     }
-  }
-  removed_series.clear();
+    return true;
+  });
   if (std::strcmp(event, "rename_to") == 0 && renaming) {
     if (renaming->db == dbid) UpdatePeers(ctx, *renaming, &kname);
     renaming.reset();
@@ -99,9 +102,9 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event, RedisModul
 
 void OnFlushDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t subevent, void* data) {
   if (subevent != REDISMODULE_SUBEVENT_FLUSHDB_START) return;
-  removed_series.clear();
-  renaming.reset();
   auto* fi = static_cast<RedisModuleFlushInfo*>(data);
+  std::erase_if(removed_series, [&](const auto& old) { return !fi || fi->dbnum < 0 || old.db == fi->dbnum; });
+  if (renaming && (!fi || fi->dbnum < 0 || renaming->db == fi->dbnum)) renaming.reset();
   if (!fi || fi->dbnum < 0) {
     LabelIndexManager::Instance().ClearAll();
   } else {
@@ -112,6 +115,10 @@ void OnFlushDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t 
 void OnSwapDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t /*subevent*/, void* data) {
   auto* si = static_cast<RedisModuleSwapDbInfo*>(data);
   if (si) {
+    for (auto& old : removed_series) {
+      if (old.db == si->dbnum_first) old.db = si->dbnum_second;
+      else if (old.db == si->dbnum_second) old.db = si->dbnum_first;
+    }
     LabelIndexManager::Instance().SwapDb(si->dbnum_first, si->dbnum_second);
   }
 }
@@ -133,6 +140,21 @@ struct CachedTsRmString {
 CachedTsRmString g_cached_ignore_max_val_diff;
 
 }  // namespace
+
+// ModuleTypeSetValue unlinks the old series without a matching keyspace event.
+// Detach only links absent from the replacement header.
+void gemini_ts::ReconcileReload(RedisModuleCtx* ctx, const std::string& name, const TimeSeries& restored) {
+  const int db = RedisModule_GetSelectedDb(ctx);
+  std::erase_if(removed_series, [&](RemovedSeries& old) {
+    if (old.db != db || old.name != name) return false;
+    if (old.source == restored.SourceKey()) old.source.clear();
+    std::unordered_set<std::string_view> live;
+    for (const auto& rule : restored.Rules()) live.emplace(rule.dest_key);
+    std::erase_if(old.destinations, [&](const auto& dst) { return live.contains(dst); });
+    UpdatePeers(ctx, old, nullptr);
+    return true;
+  });
+}
 
 extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
   if (RedisModule_Init(ctx, "GeminiTimeSeries", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {

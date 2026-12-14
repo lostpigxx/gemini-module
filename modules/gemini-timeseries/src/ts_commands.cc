@@ -1428,6 +1428,15 @@ int TsCreateRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   ClearStaleSource(ctx, src_ts, src_name);
   ClearStaleSource(ctx, dst_ts, dst_name);
+  std::erase_if(dst_ts->MutableRules(), [&](const CompactionRule& rule) {
+    auto* str = RedisModule_CreateString(ctx, rule.dest_key.data(), rule.dest_key.size());
+    auto* peer = RedisModule_OpenKey(ctx, str, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOEFFECTS);
+    const bool live = peer && RedisModule_ModuleTypeGetType(peer) == TsModuleType &&
+                      static_cast<const TimeSeries*>(RedisModule_ModuleTypeGetValue(peer))->SourceKey() == dst_name;
+    if (peer) RedisModule_CloseKey(peer);
+    RedisModule_FreeString(ctx, str);
+    return !live;
+  });
   if (!src_ts->SourceKey().empty()) {
     RedisModule_CloseKey(dkey);
     RedisModule_CloseKey(skey);
@@ -1635,6 +1644,7 @@ int TsLoadChunkCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (ts != prev_ts) {
     RedisModule_ModuleTypeSetValue(key, TsModuleType, ts);
+    if (prev_ts) ReconcileReload(ctx, StrFromArg(argv[1]), *ts);
     int dbid = RedisModule_GetSelectedDb(ctx);
     LabelIndexManager::Instance().GetDb(dbid).Upsert(StrFromArg(argv[1]), ts->Labels());
   }

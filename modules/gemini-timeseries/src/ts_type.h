@@ -66,6 +66,8 @@ struct RemovedSeries {
   std::vector<std::string> destinations;
 };
 extern std::vector<RemovedSeries> removed_series;
+class TimeSeries;
+void ReconcileReload(RedisModuleCtx* ctx, const std::string& name, const TimeSeries& restored);
 
 void UnlinkTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
 int DefragTimeSeries(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
