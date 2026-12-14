@@ -8,6 +8,8 @@ class CreationBudget {
  public:
   explicit CreationBudget(RedisModuleCtx* ctx) : ctx_(ctx) {
     if (RedisModule_GetContextFlags(ctx) & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED)) return;
+    // Avoid constructing INFO memory for every small key on unlimited servers.
+    if (RedisModule_GetUsedMemoryRatio && RedisModule_GetUsedMemoryRatio() == 0) return;
     auto* info = RedisModule_GetServerInfo(ctx, "memory");
     if (!info) return;
     int errMax, errUsed;

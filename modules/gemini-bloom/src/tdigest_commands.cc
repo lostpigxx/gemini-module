@@ -2,6 +2,7 @@
 #include "tdigest_rdb.h"
 #include "tdigest_sketch.h"
 #include "rm_alloc.h"
+#include "bloom_mem_guard.h"
 
 #include <algorithm>
 #include <climits>
@@ -606,7 +607,9 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
   }
 
-  auto* sketch = TdigestDeserializeChunk(data, dataLen);
+  CreationBudget budget(ctx);
+  auto* sketch = budget.Create([&] { return TdigestDeserializeChunk(data, dataLen); });
+  if (budget.Rejected()) return REDISMODULE_OK;
   if (!sketch) {
     return RedisModule_ReplyWithError(ctx, "ERR corrupted payload");
   }

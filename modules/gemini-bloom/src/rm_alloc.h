@@ -49,7 +49,9 @@ inline void* RMCalloc(size_t count, size_t size) {
   if (size && count > SIZE_MAX / size) return nullptr;
   return AllocationBudget::Charge(count * size) ? RedisModule_Calloc(count, size) : nullptr;
 }
-inline void* RMRealloc(void* p, size_t n) { return RedisModule_Realloc(p, n); }
+inline void* RMRealloc(void* p, size_t n) {
+  return AllocationBudget::Charge(n) ? RedisModule_Realloc(p, n) : nullptr;
+}
 inline void RMFree(void* p) { RedisModule_Free(p); }
 
 #endif
