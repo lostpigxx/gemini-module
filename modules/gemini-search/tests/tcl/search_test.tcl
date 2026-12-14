@@ -2952,6 +2952,24 @@ test_assert "DIALECT 1 vs DIALECT 2 negation scoping differs" {
   r FT.DROPINDEX p29dia
 }
 
+test_assert "FT.INFO accounts for skipped VECTOR, GEO and GEOSHAPE fields" {
+  r FT.CREATE decode ON HASH PREFIX 1 dec: SCHEMA title TEXT v VECTOR FLAT DIM 4 DISTANCE_METRIC L2 loc GEO area GEOSHAPE FLAT
+  r HSET dec:1 title valid v abcd loc invalid area invalid
+  set info [r FT.INFO decode]
+  if {[dict get $info hash_indexing_failures] != 3} {error "wrong total $info"}
+  foreach type {VECTOR GEO GEOSHAPE} {
+    if {[dict get $info field_indexing_failures $type] != 1} {error "wrong count for $type"}
+  }
+  if {[lindex [r FT.SEARCH decode valid] 0] != 1} {error "valid field lost"}
+  set blob [binary format f* {0 0 0 0}]
+  set args [list {*=>[KNN 1 @v $q]} PARAMS 2 q $blob NOCONTENT]
+  if {[lindex [r FT.SEARCH decode {*}$args] 0]} {error "bad vector indexed"}
+  r HSET dec:1 v $blob loc 1,1 area {POINT(1 1)}
+  if {[lindex [r FT.SEARCH decode {*}$args] 0] != 1} {error "valid vector missing"}
+  if {[dict get [r FT.INFO decode] hash_indexing_failures] != 3} {error "valid update counted"}
+  r FT.DROPINDEX decode DD
+}
+
 test_assert "Reject invalid numeric search and aggregate options" {
   r FT.CREATE numericopts SCHEMA price NUMERIC
   r FT.ADD numericopts item FIELDS price 4

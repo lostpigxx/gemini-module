@@ -691,7 +691,7 @@ void ReplyWithIndexInfo(
     uint64_t inverted_bytes, uint64_t vector_bytes, bool bg_indexing, double percent_indexed,
     uint64_t cursor_idle, uint64_t cursor_created, uint64_t cursor_expired,
     const std::vector<std::tuple<std::string, uint64_t, bool, double>>* cluster_shards) {
-  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 40 +
+  long info_len = (entry.spec.HasPrefixes() ? 10 : 8) + 42 +
                   (!entry.spec.custom_dict.empty() ? 2 : 0) +
                   (cluster_shards != nullptr ? 2 : 0);
   ReplyWithMapOrArray(ctx, info_len / 2);
@@ -819,8 +819,19 @@ void ReplyWithIndexInfo(
   RedisModule_ReplyWithSimpleString(ctx, "key_table_size_mb");
   RedisModule_ReplyWithCString(ctx, FormatMb(doc_mem).c_str());
 
+  const auto vectors = entry.stats ? entry.stats->vector_errors.load(std::memory_order_relaxed) : 0;
+  const auto geo = entry.stats ? entry.stats->geo_errors.load(std::memory_order_relaxed) : 0;
+  const auto shapes = entry.stats ? entry.stats->shape_errors.load(std::memory_order_relaxed) : 0;
   RedisModule_ReplyWithSimpleString(ctx, "hash_indexing_failures");
-  RedisModule_ReplyWithLongLong(ctx, 0);
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(vectors + geo + shapes));
+  RedisModule_ReplyWithSimpleString(ctx, "field_indexing_failures");
+  ReplyWithMapOrArray(ctx, 3);
+  RedisModule_ReplyWithSimpleString(ctx, "VECTOR");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(vectors));
+  RedisModule_ReplyWithSimpleString(ctx, "GEO");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(geo));
+  RedisModule_ReplyWithSimpleString(ctx, "GEOSHAPE");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(shapes));
 
   RedisModule_ReplyWithSimpleString(ctx, "cleaning");
   RedisModule_ReplyWithLongLong(ctx, 0);

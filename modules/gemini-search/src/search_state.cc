@@ -651,6 +651,8 @@ void AddDocToIndicesInternal(
                            fspec->vector_params.data_type, vec)) {
         auto& vidx = entry.vector_indices.GetOrCreate(fname, fspec->vector_params);
         vidx.Add(doc_id, vec.data());
+      } else if (entry.stats) {
+        entry.stats->vector_errors.fetch_add(1, std::memory_order_relaxed);
       }
     } else if (fspec->type == FieldType::kText) {
       std::string doc_lang = entry.spec.language;
@@ -677,11 +679,15 @@ void AddDocToIndicesInternal(
       GeoCoord coord;
       if (ParseGeoCoord(fval, coord)) {
         entry.geo_indices.GetOrCreate(fname).Add(doc_id, coord.lon, coord.lat);
+      } else if (entry.stats) {
+        entry.stats->geo_errors.fetch_add(1, std::memory_order_relaxed);
       }
     } else if (fspec->type == FieldType::kGeoShape) {
       GeoShape shape;
       if (ParseWkt(fval, shape)) {
         entry.geoshape_indices.GetOrCreate(fname).Add(doc_id, shape);
+      } else if (entry.stats) {
+        entry.stats->shape_errors.fetch_add(1, std::memory_order_relaxed);
       }
     }
   }
