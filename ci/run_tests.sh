@@ -204,9 +204,9 @@ fi
 # SDK Compat, Eviction/OOM, HA/Multi-Module & 3-node Redis 7 Cluster
 if [ "$REDIS_MAJOR" -ge 7 ]; then
   launch_job "SDK Compat: redis-py (RESP2 & RESP3)" \
-    python3 ci/sdk_compat_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bitmap.so" "./$BUILD_DIR/gemini_timeseries.so" "./$BUILD_DIR/gemini_graph.so" "./$BUILD_DIR/gemini_ratelimit.so"
+    python3 ci/sdk_compat_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bitmap.so" "./$BUILD_DIR/gemini_timeseries.so" "./$BUILD_DIR/gemini_graph.so" "./$BUILD_DIR/gemini_ratelimit.so" "./$BUILD_DIR/gemini_queue.so"
   launch_job "Config & TLS: native CONFIG REWRITE & Cluster mTLS" \
-    python3 ci/config_tls_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bitmap.so" "./$BUILD_DIR/gemini_timeseries.so" "./$BUILD_DIR/gemini_graph.so" "./$BUILD_DIR/gemini_ratelimit.so"
+    python3 ci/config_tls_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bitmap.so" "./$BUILD_DIR/gemini_timeseries.so" "./$BUILD_DIR/gemini_graph.so" "./$BUILD_DIR/gemini_ratelimit.so" "./$BUILD_DIR/gemini_queue.so"
   launch_job "Search: maxmemory eviction & OOM" \
     python3 ci/search_eviction_oom_test.py "./$BUILD_DIR/gemini_search.so"
   launch_job "Search: HA (PSYNC/AOF) & Multi-Module" \

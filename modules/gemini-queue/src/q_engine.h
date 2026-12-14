@@ -12,6 +12,11 @@
 
 namespace gemini_queue {
 
+struct SlotRef {
+  uint32_t slot_id = 0;
+  uint32_t gen = 0;
+};
+
 struct JobRecord {
   RmString job_id;
   RmString payload;
@@ -23,6 +28,7 @@ struct JobRecord {
   JobState state = JobState::kPending;
   int32_t priority = 0;
   uint64_t ready_seq = 0;
+  uint64_t dlq_seq = 0;
 
   int64_t created_at_ms = 0;
   int64_t visible_at_ms = 0;
@@ -45,7 +51,7 @@ struct JobRecord {
   bool keep_completed = true;
 
   RmVector<RmString> deps;
-  RmVector<uint32_t> dependents;
+  RmVector<SlotRef> dependents;
 };
 
 struct DedupRecord {
@@ -90,7 +96,7 @@ class QueueEngine {
                   int64_t delay_override_ms, bool force_dead, int64_t now_ms, const QueueLimits& limits);
 
   QErr Renew(std::string_view job_id, uint64_t lease_id, int64_t ttl_override_ms, int64_t now_ms,
-             const QueueLimits& limits, int64_t* new_expire_at_ms);
+             const QueueLimits& limits, int64_t* new_expire_at_ms, int64_t* effective_ttl_ms = nullptr);
 
   CancelResult Cancel(std::string_view job_id, bool force_active, int64_t now_ms, const QueueLimits& limits);
 
@@ -106,11 +112,12 @@ class QueueEngine {
   std::vector<JobSnapshot> DlqList(uint32_t offset, uint32_t count) const;
   uint32_t DlqReplayByIds(const std::vector<std::string>& ids, int64_t delay_ms, int64_t now_ms,
                           bool* any_became_ready);
-  uint32_t DlqReplayCount(uint32_t count, int64_t delay_ms, int64_t now_ms, bool* any_became_ready);
-  uint32_t DlqPurge(uint32_t count);  // 0 => purge all
+  uint32_t DlqReplayCount(uint32_t count, int64_t delay_ms, int64_t now_ms, bool* any_became_ready,
+                          std::vector<std::string>* replayed_ids = nullptr);
+  uint32_t DlqPurge(uint32_t count, std::vector<std::string>* purged_ids = nullptr);  // 0 => purge all
 
   int64_t NextWakeMs() const;
-  bool NeedsTimerTick() const { return counts_.delayed > 0 || counts_.active > 0; }
+  bool NeedsTimerTick() const { return NextWakeMs() != std::numeric_limits<int64_t>::max(); }
   uint32_t ReadyCount() const { return counts_.ready; }
   uint32_t TotalJobs() const { return counts_.TotalLive(); }
   const StateCounts& Counts() const { return counts_; }
@@ -123,6 +130,7 @@ class QueueEngine {
   uint64_t NextJobSeq() const { return next_job_seq_; }
   uint64_t NextReadySeq() const { return next_ready_seq_; }
   uint64_t NextLeaseId() const { return next_lease_id_; }
+  uint64_t NextDlqSeq() const { return next_dlq_seq_; }
 
   template <typename Fn>
   void ForEachOccupiedJob(Fn&& fn) const {
@@ -142,7 +150,7 @@ class QueueEngine {
 
   // Used by codec decoder to reconstruct engine cleanly
   void ResetForDecode(bool paused, uint64_t next_job_seq, uint64_t next_ready_seq, uint64_t next_lease_id,
-                      const QueueStats& stats);
+                      uint64_t next_dlq_seq, const QueueStats& stats);
   QErr LoadDecodedJob(JobRecord&& job);
   void LoadDecodedDedup(RmString&& key, int64_t expire_at_ms, RmString&& job_id);
   QErr FinalizeDecode();
@@ -152,17 +160,14 @@ class QueueEngine {
   size_t DelayHeapSize() const { return delay_heap_.size(); }
   size_t LeaseHeapSize() const { return lease_heap_.size(); }
   size_t TerminalHeapSize() const { return terminal_heap_.size(); }
+  size_t DedupHeapSize() const { return dedup_heap_.size(); }
+  size_t SlotCapacity() const { return slots_.capacity(); }
 
  private:
   struct JobSlot {
     bool occupied = false;
     uint32_t gen = 1;
     JobRecord job;
-  };
-
-  struct SlotRef {
-    uint32_t slot_id = 0;
-    uint32_t gen = 0;
   };
 
   struct ReadyEntry {
@@ -209,6 +214,7 @@ class QueueEngine {
 
   uint32_t AllocSlot();
   void FreeSlot(uint32_t slot_id);
+  void MaybeShrinkSlots();
   void IncCount(JobState s);
   void DecCount(JobState s);
 
@@ -222,10 +228,12 @@ class QueueEngine {
   void MaybeCompactDelayHeap();
   void MaybeCompactLeaseHeap();
   void MaybeCompactTerminalHeap();
+  void MaybeCompactDedupHeap();
   void MaybeCompactDlqOrder();
 
   void ClearLifecycleDedup(uint32_t slot_id);
-  void EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limits, uint32_t* evicted_out);
+  bool HasEvictableTerminal(int64_t now_ms, const QueueLimits& limits) const;
+  void EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limits, uint32_t limit, uint32_t* evicted_out);
   void ExpireDedupEntries(int64_t now_ms, uint32_t limit, uint32_t* expired_out);
 
   void HandleParentCompleted(uint32_t parent_slot, int64_t now_ms, uint32_t* unblocked_ready,
@@ -241,18 +249,20 @@ class QueueEngine {
   RmStringMap<DedupRecord> dedup_map_;
 
   RmVector<ReadyEntry> ready_heap_;
-  RmVector<TimeEntry> delay_heap_;
-  RmVector<TimeEntry> lease_heap_;
-  RmVector<TimeEntry> terminal_heap_;
-  RmVector<DedupHeapEntry> dedup_heap_;
+  mutable RmVector<TimeEntry> delay_heap_;
+  mutable RmVector<TimeEntry> lease_heap_;
+  mutable RmVector<TimeEntry> terminal_heap_;
+  mutable RmVector<DedupHeapEntry> dedup_heap_;
   RmVector<SlotRef> dlq_order_;
 
   StateCounts counts_;
   QueueStats stats_;
+  uint64_t local_dedup_hits_ = 0;  // Node-local counter; excluded from RDB/Digest to keep dedup hits zero-replication
   bool paused_ = false;
   uint64_t next_job_seq_ = 0;
   uint64_t next_ready_seq_ = 0;
   uint64_t next_lease_id_ = 0;
+  uint64_t next_dlq_seq_ = 0;
 };
 
 }  // namespace gemini_queue

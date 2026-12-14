@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #ifndef REDISMODULE_API
 #define REDISMODULE_API extern
 #endif
@@ -12,5 +14,6 @@ namespace gemini_queue {
 int RegisterQueueCommands(RedisModuleCtx* ctx);
 void ClearQueueChunkStaging(int dbnum);
 void SwapQueueChunkStaging(int db1, int db2);
+void PruneStaleQueueChunkStaging(int64_t now_ms);
 
 }  // namespace gemini_queue

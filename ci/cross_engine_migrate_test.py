@@ -43,6 +43,7 @@ MODULES = (
     "gemini_timeseries.so",
     "gemini_graph.so",
     "gemini_ratelimit.so",
+    "gemini_queue.so",
 )
 
 
@@ -66,7 +67,7 @@ def ensure_linux_modules(repo_root: Path, redis_image: str, rebuild: bool) -> No
     build_cmd = (
         "cmake -B /src/build_linux -S /src -DCMAKE_BUILD_TYPE=Release && "
         "cmake --build /src/build_linux --target "
-        "gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit -j$(nproc)"
+        "gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit gemini_queue -j$(nproc)"
     )
     sh([
         "docker", "run", "--rm",
@@ -238,6 +239,12 @@ def populate_6module_dataset(r) -> dict:
         "COST", "rpm", "1", "tpm", "4000", "win", "2", "conc", "1",
     )
 
+    # 8. gemini-queue (Priority + DAG + Active lease + Delayed job)
+    r.execute_command("Q.ENQUEUE", "ce:q:1", "root_work", "ID", "root", "PRIORITY", "10", "LEASE_TTL", "600000")
+    r.execute_command("Q.ENQUEUE", "ce:q:1", "child_work", "ID", "child", "DEPENDS_ON", "1", "root")
+    r.execute_command("Q.ENQUEUE", "ce:q:1", "delayed_work", "ID", "del1", "DELAY", "600000")
+    r.execute_command("Q.DEQUEUE", "ce:q:1", "WORKER", "ce_w")
+
     # Capture ground truth digests & query outputs
     digest_keys = [
         "ce:bf", "ce:cf", "ce:cms", "ce:topk", "ce:td",
@@ -246,6 +253,7 @@ def populate_6module_dataset(r) -> dict:
         "ce:ts:raw1", "ce:ts:raw2", "ce:ts:avg",
         "ce:graph:1",
         "ce:rl:1",
+        "ce:q:1",
     ]
     digests = {k: r.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode() for k in digest_keys}
     ts_avg_latest = r.execute_command("TS.GET", "ce:ts:avg", "LATEST")

@@ -407,5 +407,156 @@ TEST(QueueEngineTest, HeapCompactionUnderHighChurn) {
   EXPECT_EQ(q.DelayHeapSize(), 0u);
 }
 
+TEST(QueueEngineTest, SlotReuseDoesNotCorruptUnrelatedDagDependents) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts p1;
+  p1.job_id = "P1";
+  ASSERT_EQ(q.Enqueue(p1, 1000, lim).err, QErr::kOk);
+
+  EnqueueOpts c1;
+  c1.job_id = "C1";
+  c1.depends_on = {"P1"};
+  c1.keep_completed = false;
+  ASSERT_EQ(q.Enqueue(c1, 1000, lim).err, QErr::kOk);
+
+  // Cancel C1 -> frees C1's slot and bumps generation
+  ASSERT_EQ(q.Cancel("C1", false, 1010, lim).err, QErr::kOk);
+
+  // Enqueue unrelated P2 and C2 (reuses C1's freed slot!)
+  EnqueueOpts p2;
+  p2.job_id = "P2";
+  ASSERT_EQ(q.Enqueue(p2, 1020, lim).err, QErr::kOk);
+
+  EnqueueOpts c2;
+  c2.job_id = "C2";
+  c2.depends_on = {"P2"};
+  ASSERT_EQ(q.Enqueue(c2, 1020, lim).err, QErr::kOk);
+
+  // Complete P1: must NOT touch C2!
+  auto dq = q.Dequeue(1, "w", 0, 1030, lim);
+  ASSERT_EQ(dq.size(), 1u);
+  ASSERT_EQ(dq[0].job_id, "P1");
+  auto ack = q.Ack("P1", dq[0].lease_id, true, "", 1040, lim);
+  ASSERT_EQ(ack.err, QErr::kOk);
+  EXPECT_EQ(ack.unblocked_ready, 0u);
+
+  JobSnapshot snap_c2;
+  ASSERT_TRUE(q.GetJob("C2", &snap_c2));
+  EXPECT_EQ(snap_c2.state, JobState::kPending);
+  EXPECT_EQ(snap_c2.pending_deps, 1u);
+}
+
+TEST(QueueEngineTest, NextWakeMsExactWhenMinHeapRootStale) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  // Build delay_heap = [A(1100), B(3601000), C(1200)]
+  EnqueueOpts a, b, c;
+  a.job_id = "A";
+  a.delay_ms = 100;
+  b.job_id = "B";
+  b.delay_ms = 3600000;
+  c.job_id = "C";
+  c.delay_ms = 200;
+  ASSERT_EQ(q.Enqueue(a, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Enqueue(b, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Enqueue(c, 1000, lim).err, QErr::kOk);
+
+  // Cancel A -> heap[0] becomes stale, heap[1]=B(3601000), heap[2]=C(1200)
+  ASSERT_EQ(q.Cancel("A", false, 1010, lim).err, QErr::kOk);
+  EXPECT_EQ(q.NextWakeMs(), 1200);
+}
+
+TEST(QueueEngineTest, FailedEnqueueHasZeroSideEffects) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts bad;
+  bad.depends_on = {"missing"};
+  EXPECT_EQ(q.Enqueue(bad, 1000, lim).err, QErr::kDepNotFound);
+  EXPECT_EQ(q.NextJobSeq(), 0u);
+
+  EnqueueOpts good;
+  auto r = q.Enqueue(good, 1000, lim);
+  ASSERT_EQ(r.err, QErr::kOk);
+  EXPECT_EQ(r.job_id, "j1");
+}
+
+TEST(QueueEngineTest, ReplayedFailedParentDoesNotDoubleDecrementDagChild) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  EnqueueOpts p1, p2, c;
+  p1.job_id = "P1";
+  p1.max_attempts = 1;
+  p2.job_id = "P2";
+  c.job_id = "C";
+  c.depends_on = {"P1", "P2"};
+  c.on_dep_fail = OnDepFail::kIgnore;
+  ASSERT_EQ(q.Enqueue(p1, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Enqueue(p2, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Enqueue(c, 1000, lim).err, QErr::kOk);
+
+  auto d1 = q.Dequeue(1, "w", 0, 1000, lim);
+  ASSERT_EQ(d1[0].job_id, "P1");
+  ASSERT_EQ(q.Nack("P1", d1[0].lease_id, true, "fail", -1, true, 1010, lim).err, QErr::kOk);
+
+  JobSnapshot sc;
+  ASSERT_TRUE(q.GetJob("C", &sc));
+  EXPECT_EQ(sc.state, JobState::kPending);
+  EXPECT_EQ(sc.pending_deps, 1u);
+
+  // Replay P1 and complete it: must NOT decrement C.pending_deps a second time!
+  bool ready = false;
+  ASSERT_EQ(q.DlqReplayByIds({"P1"}, 0, 1020, &ready), 1u);
+  auto d2 = q.Dequeue(2, "w", 0, 1020, lim);
+  for (const auto& j : d2) {
+    if (j.job_id == "P1") {
+      auto ack = q.Ack("P1", j.lease_id, true, "", 1030, lim);
+      EXPECT_EQ(ack.unblocked_ready, 0u);
+    }
+  }
+  ASSERT_TRUE(q.GetJob("C", &sc));
+  EXPECT_EQ(sc.state, JobState::kPending);
+  EXPECT_EQ(sc.pending_deps, 1u);
+}
+
+TEST(QueueEngineTest, TimestampSaturationAndFairTickBudget) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  // INT64_MAX delay and lease TTL must saturate cleanly without UB/negative wrap
+  EnqueueOpts huge;
+  huge.job_id = "huge";
+  huge.delay_ms = std::numeric_limits<int64_t>::max();
+  huge.lease_ttl_ms = std::numeric_limits<int64_t>::max();
+  ASSERT_EQ(q.Enqueue(huge, 10000, lim).err, QErr::kOk);
+  JobSnapshot sh;
+  ASSERT_TRUE(q.GetJob("huge", &sh));
+  EXPECT_GT(sh.visible_at_ms, 10000);
+  EXPECT_LT(sh.visible_at_ms, std::numeric_limits<int64_t>::max());
+
+  // Fair budget split between delayed jobs and expired leases
+  for (int i = 0; i < 4; ++i) {
+    EnqueueOpts o;
+    o.job_id = "act_" + std::to_string(i);
+    o.lease_ttl_ms = 50;
+    ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+  }
+  auto d = q.Dequeue(4, "w", 0, 1000, lim);
+  ASSERT_EQ(d.size(), 4u);
+  for (int i = 0; i < 4; ++i) {
+    EnqueueOpts o;
+    o.job_id = "del_" + std::to_string(i);
+    o.delay_ms = 50;
+    ASSERT_EQ(q.Enqueue(o, 1000, lim).err, QErr::kOk);
+  }
+  auto tr = q.Tick(1100, 2, lim);
+  EXPECT_EQ(tr.delayed_promoted, 1u);
+  EXPECT_EQ(tr.leases_requeued_ready, 1u);
+}
+
 }  // namespace
 }  // namespace gemini_queue

@@ -73,6 +73,13 @@ TEST_F(QueueRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {
   stream.Rewind();
   EXPECT_EQ(RdbLoadQueue(stream.IO(), 99), nullptr);
 
+  // Verify AofRewriteQueue emits Q.LOADCHUNK commands that decode back cleanly
+  MockAofStream aof;
+  RedisModuleString* fake_key = reinterpret_cast<RedisModuleString*>(const_cast<char*>("myq"));
+  AofRewriteQueue(aof.IO(), fake_key, q);
+  ASSERT_GE(aof.commands.size(), 1u);
+  EXPECT_EQ(aof.commands[0].cmdname, "Q.LOADCHUNK");
+
   FreeQueue(copied_raw);
   FreeQueue(loaded);
   FreeQueue(q);

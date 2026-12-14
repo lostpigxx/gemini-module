@@ -11,8 +11,20 @@ namespace {
 
 inline constexpr size_t kMinCompactThreshold = 64;
 inline constexpr uint32_t kDefaultInlineTickBatch = 256;
+inline constexpr uint32_t kDefaultInlineEvictLimit = 64;
+inline constexpr size_t kSlotShrinkCapacityThreshold = 1024;
+inline constexpr int64_t kNoExpirySentinel = std::numeric_limits<int64_t>::max();
+inline constexpr int64_t kMaxValidTimestamp = std::numeric_limits<int64_t>::max() - 1;
 
 RmString ToRmString(std::string_view sv) { return RmString(sv.data(), sv.size()); }
+
+int64_t SaturatingAddI64(int64_t a, int64_t b) {
+  constexpr int64_t kMinTs = std::numeric_limits<int64_t>::min();
+  if (b > 0 && a > kMaxValidTimestamp - b) return kMaxValidTimestamp;
+  if (b < 0 && a < kMinTs - b) return kMinTs;
+  int64_t r = a + b;
+  return r == kNoExpirySentinel ? kMaxValidTimestamp : r;
+}
 
 }  // namespace
 
@@ -42,6 +54,22 @@ void QueueEngine::FreeSlot(uint32_t slot_id) {
   if (slot.gen == 0) slot.gen = 1;
   slot.job = JobRecord{};
   free_slots_.push_back(slot_id);
+  MaybeShrinkSlots();
+}
+
+void QueueEngine::MaybeShrinkSlots() {
+  if (counts_.TotalLive() == 0 && dedup_map_.empty() && slots_.capacity() > kSlotShrinkCapacityThreshold) {
+    slots_.clear();
+    slots_.shrink_to_fit();
+    free_slots_.clear();
+    free_slots_.shrink_to_fit();
+    ready_heap_.clear();
+    delay_heap_.clear();
+    lease_heap_.clear();
+    terminal_heap_.clear();
+    dedup_heap_.clear();
+    dlq_order_.clear();
+  }
 }
 
 void QueueEngine::IncCount(JobState s) {
@@ -121,7 +149,8 @@ void QueueEngine::PushTerminal(uint32_t slot_id) {
 }
 
 void QueueEngine::PushDlq(uint32_t slot_id) {
-  const JobSlot& slot = slots_[slot_id];
+  JobSlot& slot = slots_[slot_id];
+  slot.job.dlq_seq = ++next_dlq_seq_;
   dlq_order_.push_back(SlotRef{slot_id, slot.gen});
 }
 
@@ -199,6 +228,24 @@ void QueueEngine::MaybeCompactTerminalHeap() {
   terminal_heap_.swap(fresh);
 }
 
+void QueueEngine::MaybeCompactDedupHeap() {
+  if (dedup_map_.empty()) {
+    dedup_heap_.clear();
+    return;
+  }
+  size_t threshold = std::max(kMinCompactThreshold, dedup_map_.size() * 4);
+  if (dedup_heap_.size() <= threshold) return;
+  RmVector<DedupHeapEntry> fresh;
+  fresh.reserve(dedup_map_.size());
+  for (const auto& kv : dedup_map_) {
+    if (kv.second.expire_at_ms > 0) {
+      fresh.push_back(DedupHeapEntry{kv.second.expire_at_ms, kv.first});
+    }
+  }
+  std::make_heap(fresh.begin(), fresh.end(), DedupMinCmp{});
+  dedup_heap_.swap(fresh);
+}
+
 void QueueEngine::MaybeCompactDlqOrder() {
   if (counts_.dead == 0) {
     dlq_order_.clear();
@@ -226,8 +273,9 @@ void QueueEngine::ClearLifecycleDedup(uint32_t slot_id) {
   }
 }
 
-void QueueEngine::EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limits, uint32_t* evicted_out) {
-  uint32_t evicted = 0;
+bool QueueEngine::HasEvictableTerminal(int64_t now_ms, const QueueLimits& limits) const {
+  if (counts_.TotalTerminal() == 0) return false;
+  if (counts_.TotalTerminal() > limits.max_completed) return true;
   while (!terminal_heap_.empty()) {
     const TimeEntry top = terminal_heap_.front();
     bool is_live_term = IsValidRef(top.slot_id, top.gen) &&
@@ -239,7 +287,30 @@ void QueueEngine::EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limi
       terminal_heap_.pop_back();
       continue;
     }
-    bool expired = (top.at_ms != std::numeric_limits<int64_t>::max() && top.at_ms <= now_ms);
+    return top.at_ms != kNoExpirySentinel && top.at_ms <= now_ms;
+  }
+  return false;
+}
+
+void QueueEngine::EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limits, uint32_t limit,
+                                         uint32_t* evicted_out) {
+  if (limit == 0) limit = kDefaultInlineEvictLimit;
+  uint32_t evicted = 0;
+  uint32_t steps = 0;
+  uint32_t max_steps = limit * 4;
+  while (!terminal_heap_.empty() && evicted < limit && steps < max_steps) {
+    steps++;
+    const TimeEntry top = terminal_heap_.front();
+    bool is_live_term = IsValidRef(top.slot_id, top.gen) &&
+                        (slots_[top.slot_id].job.state == JobState::kCompleted ||
+                         slots_[top.slot_id].job.state == JobState::kCancelled) &&
+                        slots_[top.slot_id].job.terminal_expire_at_ms == top.at_ms;
+    if (!is_live_term) {
+      std::pop_heap(terminal_heap_.begin(), terminal_heap_.end(), TimeMinCmp{});
+      terminal_heap_.pop_back();
+      continue;
+    }
+    bool expired = (top.at_ms != kNoExpirySentinel && top.at_ms <= now_ms);
     bool over_cap = (counts_.TotalTerminal() > limits.max_completed);
     if (!expired && !over_cap) break;
 
@@ -253,8 +324,12 @@ void QueueEngine::EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limi
 }
 
 void QueueEngine::ExpireDedupEntries(int64_t now_ms, uint32_t limit, uint32_t* expired_out) {
+  if (limit == 0) limit = kDefaultInlineEvictLimit;
   uint32_t expired = 0;
-  while (!dedup_heap_.empty() && expired < limit) {
+  uint32_t steps = 0;
+  uint32_t max_steps = limit * 4;
+  while (!dedup_heap_.empty() && expired < limit && steps < max_steps) {
+    steps++;
     const DedupHeapEntry& top = dedup_heap_.front();
     if (top.expire_at_ms > now_ms) break;
     RmString key = top.key;
@@ -268,6 +343,8 @@ void QueueEngine::ExpireDedupEntries(int64_t now_ms, uint32_t limit, uint32_t* e
       expired++;
     }
   }
+  MaybeCompactDedupHeap();
+  if (expired > 0) MaybeShrinkSlots();
   if (expired_out) *expired_out += expired;
 }
 
@@ -275,12 +352,12 @@ int64_t QueueEngine::ComputeRetryDelayMs(const JobRecord& job) const {
   if (job.backoff_type == BackoffType::kNone || job.backoff_base_ms <= 0) {
     return 0;
   }
+  int64_t max_ms = job.backoff_max_ms > 0 ? job.backoff_max_ms : kDefaultBackoffMaxMs;
   if (job.backoff_type == BackoffType::kFixed) {
-    return job.backoff_base_ms;
+    return job.backoff_base_ms > max_ms ? max_ms : job.backoff_base_ms;
   }
   // Exponential backoff: base * 2^(attempts - 1), clamped to backoff_max_ms (overflow-safe ISO C++20)
   uint32_t exp = job.attempts > 0 ? (job.attempts - 1) : 0;
-  int64_t max_ms = job.backoff_max_ms > 0 ? job.backoff_max_ms : kDefaultBackoffMaxMs;
   int64_t delay = job.backoff_base_ms;
   for (uint32_t i = 0; i < exp && delay < max_ms; ++i) {
     if (delay > max_ms / 2) {
@@ -294,27 +371,28 @@ int64_t QueueEngine::ComputeRetryDelayMs(const JobRecord& job) const {
 
 void QueueEngine::HandleParentCompleted(uint32_t parent_slot, int64_t now_ms, uint32_t* unblocked_ready,
                                         uint32_t* unblocked_delayed) {
-  RmVector<uint32_t> deps_copy = slots_[parent_slot].job.dependents;
-  for (uint32_t child_slot : deps_copy) {
-    if (child_slot >= slots_.size() || !slots_[child_slot].occupied) continue;
-    JobRecord& child = slots_[child_slot].job;
+  RmVector<SlotRef> deps_copy;
+  deps_copy.swap(slots_[parent_slot].job.dependents);
+  for (const SlotRef& ref : deps_copy) {
+    if (!IsValidRef(ref.slot_id, ref.gen)) continue;
+    JobRecord& child = slots_[ref.slot_id].job;
     if (child.state != JobState::kPending) continue;
     if (child.pending_deps > 0) child.pending_deps--;
     if (child.pending_deps == 0) {
       DecCount(JobState::kPending);
+      stats_.dag_unblocked++;
       if (child.delay_ms > 0) {
         child.state = JobState::kDelayed;
-        child.visible_at_ms = now_ms + child.delay_ms;
+        child.visible_at_ms = SaturatingAddI64(now_ms, child.delay_ms);
         IncCount(JobState::kDelayed);
-        PushDelay(child_slot);
+        PushDelay(ref.slot_id);
         if (unblocked_delayed) (*unblocked_delayed)++;
       } else {
         child.state = JobState::kReady;
         child.visible_at_ms = now_ms;
         child.ready_seq = ++next_ready_seq_;
         IncCount(JobState::kReady);
-        PushReady(child_slot);
-        stats_.dag_unblocked++;
+        PushReady(ref.slot_id);
         if (unblocked_ready) (*unblocked_ready)++;
       }
     }
@@ -331,29 +409,30 @@ void QueueEngine::HandleParentFailed(uint32_t initial_parent_slot, int64_t now_m
     stack.pop_back();
     if (pslot >= slots_.size() || !slots_[pslot].occupied) continue;
     RmString parent_id = slots_[pslot].job.job_id;
-    RmVector<uint32_t> deps_copy = slots_[pslot].job.dependents;
+    RmVector<SlotRef> deps_copy;
+    deps_copy.swap(slots_[pslot].job.dependents);
 
-    for (uint32_t child_slot : deps_copy) {
-      if (child_slot >= slots_.size() || !slots_[child_slot].occupied) continue;
-      JobRecord& child = slots_[child_slot].job;
+    for (const SlotRef& ref : deps_copy) {
+      if (!IsValidRef(ref.slot_id, ref.gen)) continue;
+      JobRecord& child = slots_[ref.slot_id].job;
       if (child.state != JobState::kPending) continue;
 
       if (child.on_dep_fail == OnDepFail::kIgnore) {
         if (child.pending_deps > 0) child.pending_deps--;
         if (child.pending_deps == 0) {
           DecCount(JobState::kPending);
+          stats_.dag_unblocked++;
           if (child.delay_ms > 0) {
             child.state = JobState::kDelayed;
-            child.visible_at_ms = now_ms + child.delay_ms;
+            child.visible_at_ms = SaturatingAddI64(now_ms, child.delay_ms);
             IncCount(JobState::kDelayed);
-            PushDelay(child_slot);
+            PushDelay(ref.slot_id);
           } else {
             child.state = JobState::kReady;
             child.visible_at_ms = now_ms;
             child.ready_seq = ++next_ready_seq_;
             IncCount(JobState::kReady);
-            PushReady(child_slot);
-            stats_.dag_unblocked++;
+            PushReady(ref.slot_id);
             if (unblocked_ready) (*unblocked_ready)++;
           }
         }
@@ -366,12 +445,12 @@ void QueueEngine::HandleParentFailed(uint32_t initial_parent_slot, int64_t now_m
         child.last_error = ToRmString("dependency failed: ");
         child.last_error.append(parent_id.data(), parent_id.size());
         IncCount(JobState::kDead);
-        PushDlq(child_slot);
-        ClearLifecycleDedup(child_slot);
+        PushDlq(ref.slot_id);
+        ClearLifecycleDedup(ref.slot_id);
         stats_.dead_lettered++;
         stats_.dag_cascaded_dead++;
         if (cascaded_dead) (*cascaded_dead)++;
-        stack.push_back(child_slot);
+        stack.push_back(ref.slot_id);
       }
     }
   }
@@ -385,7 +464,10 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
     return res;
   }
 
-  // 1. Check deduplication
+  // ── Phase 1: Pure read-only validation (zero state mutations on error) ──
+
+  // 1a. Check deduplication (read-only; stale entry erased only on commit)
+  bool has_stale_dedup = false;
   if (!opts.dedup_key.empty()) {
     auto it = dedup_map_.find(std::string_view(opts.dedup_key));
     if (it != dedup_map_.end()) {
@@ -409,7 +491,7 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
         }
       }
       if (still_valid) {
-        stats_.dedup_hits++;
+        local_dedup_hits_++;
         res.err = QErr::kOk;
         res.job_id.assign(it->second.job_id.data(), it->second.job_id.size());
         res.state = existing_state;
@@ -417,20 +499,12 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
         res.became_ready = false;
         return res;
       }
-      dedup_map_.erase(it);
+      has_stale_dedup = true;
     }
   }
 
-  // 2. Enforce max jobs limit (try evicting terminals first)
-  if (counts_.TotalLive() >= limits.max_jobs) {
-    EvictTerminalsIfNeeded(now_ms, limits, nullptr);
-    if (counts_.TotalLive() >= limits.max_jobs) {
-      res.err = QErr::kMaxJobsExceeded;
-      return res;
-    }
-  }
-
-  // 3. Validate / resolve job_id
+  // 1b. Resolve candidate job_id without mutating next_job_seq_
+  uint64_t candidate_seq = next_job_seq_;
   std::string resolved_id;
   if (!opts.job_id.empty()) {
     if (id_to_slot_.find(std::string_view(opts.job_id)) != id_to_slot_.end()) {
@@ -440,11 +514,11 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
     resolved_id = opts.job_id;
   } else {
     do {
-      resolved_id = "j" + std::to_string(++next_job_seq_);
+      resolved_id = "j" + std::to_string(++candidate_seq);
     } while (id_to_slot_.find(std::string_view(resolved_id)) != id_to_slot_.end());
   }
 
-  // 4. Validate DAG dependencies before mutating any state
+  // 1c. Validate DAG dependencies before any state mutation
   std::vector<std::string> unique_deps;
   std::vector<uint32_t> active_parent_slots;
   std::string failed_dep_id;
@@ -478,7 +552,26 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
     }
   }
 
-  // 5. Commit slot & job record
+  // 1d. Enforce max jobs limit (check evictability BEFORE mutating so error leaves zero side effects)
+  bool need_evict = false;
+  if (limits.enforce_max_jobs && counts_.TotalLive() >= limits.max_jobs) {
+    if (!HasEvictableTerminal(now_ms, limits)) {
+      res.err = QErr::kMaxJobsExceeded;
+      return res;
+    }
+    need_evict = true;
+  }
+
+  // ── Phase 2: Commit (guaranteed to succeed) ──
+  if (need_evict) {
+    EvictTerminalsIfNeeded(now_ms, limits, kDefaultInlineEvictLimit, nullptr);
+  }
+  if (has_stale_dedup) {
+    auto dit = dedup_map_.find(std::string_view(opts.dedup_key));
+    if (dit != dedup_map_.end()) dedup_map_.erase(dit);
+  }
+  next_job_seq_ = candidate_seq;
+
   uint32_t slot_id = AllocSlot();
   JobSlot& slot = slots_[slot_id];
   JobRecord& job = slot.job;
@@ -489,11 +582,16 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
   job.delay_ms = opts.delay_ms;
   job.max_attempts = opts.max_attempts;
   job.backoff_type = opts.backoff_type;
-  job.backoff_base_ms = opts.backoff_base_ms;
-  job.backoff_max_ms = opts.backoff_max_ms;
+  if (opts.backoff_type == BackoffType::kNone) {
+    job.backoff_base_ms = 0;
+    job.backoff_max_ms = kDefaultBackoffMaxMs;
+  } else {
+    job.backoff_base_ms = opts.backoff_base_ms;
+    job.backoff_max_ms = opts.backoff_max_ms;
+  }
   job.lease_ttl_ms = opts.lease_ttl_ms;
   job.dedup_key = ToRmString(opts.dedup_key);
-  job.on_dep_fail = opts.on_dep_fail;
+  job.on_dep_fail = unique_deps.empty() ? OnDepFail::kFail : opts.on_dep_fail;
   job.keep_completed = opts.keep_completed;
   for (const auto& dep_id : unique_deps) {
     job.deps.push_back(ToRmString(dep_id));
@@ -513,12 +611,13 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
     job.state = JobState::kPending;
     job.pending_deps = static_cast<uint32_t>(active_parent_slots.size());
     IncCount(JobState::kPending);
+    SlotRef child_ref{slot_id, slot.gen};
     for (uint32_t pslot : active_parent_slots) {
-      slots_[pslot].job.dependents.push_back(slot_id);
+      slots_[pslot].job.dependents.push_back(child_ref);
     }
   } else if (opts.delay_ms > 0) {
     job.state = JobState::kDelayed;
-    job.visible_at_ms = now_ms + opts.delay_ms;
+    job.visible_at_ms = SaturatingAddI64(now_ms, opts.delay_ms);
     IncCount(JobState::kDelayed);
     PushDelay(slot_id);
   } else {
@@ -533,15 +632,21 @@ EnqueueResult QueueEngine::Enqueue(const EnqueueOpts& opts, int64_t now_ms, cons
   // Register dedup entry
   if (!opts.dedup_key.empty()) {
     if (opts.dedup_ttl_ms > 0) {
-      int64_t exp = now_ms + opts.dedup_ttl_ms;
+      int64_t exp = SaturatingAddI64(now_ms, opts.dedup_ttl_ms);
       DedupRecord rec{slot_id, slot.gen, exp, job.job_id};
       dedup_map_.insert_or_assign(ToRmString(opts.dedup_key), std::move(rec));
       dedup_heap_.push_back(DedupHeapEntry{exp, ToRmString(opts.dedup_key)});
       std::push_heap(dedup_heap_.begin(), dedup_heap_.end(), DedupMinCmp{});
+      MaybeCompactDedupHeap();
     } else if (job.state != JobState::kDead) {
       DedupRecord rec{slot_id, slot.gen, 0, job.job_id};
       dedup_map_.insert_or_assign(ToRmString(opts.dedup_key), std::move(rec));
     }
+  }
+
+  // Opportunistically expire a small bounded batch of due dedup entries
+  if (!dedup_heap_.empty() && dedup_heap_.front().expire_at_ms <= now_ms) {
+    ExpireDedupEntries(now_ms, 8, nullptr);
   }
 
   stats_.enqueued++;
@@ -580,7 +685,7 @@ std::vector<DequeuedJob> QueueEngine::Dequeue(uint32_t count, std::string_view w
     int64_t ttl = lease_ttl_override_ms > 0
                       ? lease_ttl_override_ms
                       : (job.lease_ttl_ms > 0 ? job.lease_ttl_ms : limits.default_lease_ttl_ms);
-    job.lease_expire_at_ms = now_ms + ttl;
+    job.lease_expire_at_ms = SaturatingAddI64(now_ms, ttl);
     job.worker_id = ToRmString(worker_id);
     IncCount(JobState::kActive);
     PushLease(top.slot_id);
@@ -632,17 +737,16 @@ AckResult QueueEngine::Ack(std::string_view job_id, uint64_t lease_id, bool chec
   HandleParentCompleted(slot_id, now_ms, &res.unblocked_ready, &res.unblocked_delayed);
 
   if (!job.keep_completed || (limits.completed_ttl_ms == 0 && limits.max_completed == 0)) {
-    // Re-increment before FreeSlot so DecCount balances cleanly
     job.state = JobState::kCompleted;
     IncCount(JobState::kCompleted);
     FreeSlot(slot_id);
   } else {
     job.state = JobState::kCompleted;
     job.terminal_expire_at_ms =
-        limits.completed_ttl_ms > 0 ? (now_ms + limits.completed_ttl_ms) : std::numeric_limits<int64_t>::max();
+        limits.completed_ttl_ms > 0 ? SaturatingAddI64(now_ms, limits.completed_ttl_ms) : kNoExpirySentinel;
     IncCount(JobState::kCompleted);
     PushTerminal(slot_id);
-    EvictTerminalsIfNeeded(now_ms, limits, nullptr);
+    EvictTerminalsIfNeeded(now_ms, limits, kDefaultInlineEvictLimit, nullptr);
   }
 
   MaybeCompactLeaseHeap();
@@ -692,7 +796,7 @@ NackResult QueueEngine::Nack(std::string_view job_id, uint64_t lease_id, bool ch
     int64_t retry_delay = delay_override_ms >= 0 ? delay_override_ms : ComputeRetryDelayMs(job);
     if (retry_delay > 0) {
       job.state = JobState::kDelayed;
-      job.visible_at_ms = now_ms + retry_delay;
+      job.visible_at_ms = SaturatingAddI64(now_ms, retry_delay);
       IncCount(JobState::kDelayed);
       PushDelay(slot_id);
       res.new_state = JobState::kDelayed;
@@ -714,7 +818,7 @@ NackResult QueueEngine::Nack(std::string_view job_id, uint64_t lease_id, bool ch
 }
 
 QErr QueueEngine::Renew(std::string_view job_id, uint64_t lease_id, int64_t ttl_override_ms, int64_t now_ms,
-                        const QueueLimits& limits, int64_t* new_expire_at_ms) {
+                        const QueueLimits& limits, int64_t* new_expire_at_ms, int64_t* effective_ttl_ms) {
   if (ttl_override_ms < 0) return QErr::kInvalidArg;
   auto it = id_to_slot_.find(job_id);
   if (it == id_to_slot_.end()) return QErr::kJobNotFound;
@@ -726,10 +830,11 @@ QErr QueueEngine::Renew(std::string_view job_id, uint64_t lease_id, int64_t ttl_
 
   int64_t ttl = ttl_override_ms > 0 ? ttl_override_ms
                                     : (job.lease_ttl_ms > 0 ? job.lease_ttl_ms : limits.default_lease_ttl_ms);
-  job.lease_expire_at_ms = now_ms + ttl;
+  job.lease_expire_at_ms = SaturatingAddI64(now_ms, ttl);
   PushLease(slot_id);
   MaybeCompactLeaseHeap();
   if (new_expire_at_ms) *new_expire_at_ms = job.lease_expire_at_ms;
+  if (effective_ttl_ms) *effective_ttl_ms = ttl;
   return QErr::kOk;
 }
 
@@ -768,10 +873,10 @@ CancelResult QueueEngine::Cancel(std::string_view job_id, bool force_active, int
   } else {
     job.state = JobState::kCancelled;
     job.terminal_expire_at_ms =
-        limits.completed_ttl_ms > 0 ? (now_ms + limits.completed_ttl_ms) : std::numeric_limits<int64_t>::max();
+        limits.completed_ttl_ms > 0 ? SaturatingAddI64(now_ms, limits.completed_ttl_ms) : kNoExpirySentinel;
     IncCount(JobState::kCancelled);
     PushTerminal(slot_id);
-    EvictTerminalsIfNeeded(now_ms, limits, nullptr);
+    EvictTerminalsIfNeeded(now_ms, limits, kDefaultInlineEvictLimit, nullptr);
   }
 
   if (old_state == JobState::kReady) MaybeCompactReadyHeap();
@@ -785,88 +890,101 @@ CancelResult QueueEngine::Cancel(std::string_view job_id, bool force_active, int
 TickResult QueueEngine::Tick(int64_t now_ms, uint32_t batch_limit, const QueueLimits& limits) {
   TickResult res;
   if (batch_limit == 0) batch_limit = kDefaultTickBatchLimit;
-  uint32_t budget = batch_limit;
 
-  // 1. Promote due DELAYED jobs -> READY
-  while (!delay_heap_.empty() && budget > 0) {
-    const TimeEntry top = delay_heap_.front();
-    if (!IsValidRef(top.slot_id, top.gen) || slots_[top.slot_id].job.state != JobState::kDelayed ||
-        slots_[top.slot_id].job.visible_at_ms != top.at_ms) {
+  // Fair budget split between delayed promotion and lease reclamation (unused budget rolls over)
+  uint32_t delay_budget = (batch_limit + 1) / 2;
+  uint32_t lease_budget = batch_limit - delay_budget;
+
+  auto run_delay_pass = [&](uint32_t& budget) {
+    while (!delay_heap_.empty() && budget > 0) {
+      const TimeEntry top = delay_heap_.front();
+      if (!IsValidRef(top.slot_id, top.gen) || slots_[top.slot_id].job.state != JobState::kDelayed ||
+          slots_[top.slot_id].job.visible_at_ms != top.at_ms) {
+        std::pop_heap(delay_heap_.begin(), delay_heap_.end(), TimeMinCmp{});
+        delay_heap_.pop_back();
+        continue;
+      }
+      if (top.at_ms > now_ms) break;
+
       std::pop_heap(delay_heap_.begin(), delay_heap_.end(), TimeMinCmp{});
       delay_heap_.pop_back();
-      continue;
+
+      JobRecord& job = slots_[top.slot_id].job;
+      DecCount(JobState::kDelayed);
+      job.state = JobState::kReady;
+      job.ready_seq = ++next_ready_seq_;
+      IncCount(JobState::kReady);
+      PushReady(top.slot_id);
+      res.delayed_promoted++;
+      stats_.delayed_promoted++;
+      budget--;
     }
-    if (top.at_ms > now_ms) break;
+  };
 
-    std::pop_heap(delay_heap_.begin(), delay_heap_.end(), TimeMinCmp{});
-    delay_heap_.pop_back();
+  auto run_lease_pass = [&](uint32_t& budget) {
+    while (!lease_heap_.empty() && budget > 0) {
+      const TimeEntry top = lease_heap_.front();
+      if (!IsValidRef(top.slot_id, top.gen) || slots_[top.slot_id].job.state != JobState::kActive ||
+          slots_[top.slot_id].job.lease_expire_at_ms != top.at_ms) {
+        std::pop_heap(lease_heap_.begin(), lease_heap_.end(), TimeMinCmp{});
+        lease_heap_.pop_back();
+        continue;
+      }
+      if (top.at_ms > now_ms) break;
 
-    JobRecord& job = slots_[top.slot_id].job;
-    DecCount(JobState::kDelayed);
-    job.state = JobState::kReady;
-    job.ready_seq = ++next_ready_seq_;
-    IncCount(JobState::kReady);
-    PushReady(top.slot_id);
-    res.delayed_promoted++;
-    stats_.delayed_promoted++;
-    budget--;
-  }
-
-  // 2. Reclaim expired ACTIVE leases
-  while (!lease_heap_.empty() && budget > 0) {
-    const TimeEntry top = lease_heap_.front();
-    if (!IsValidRef(top.slot_id, top.gen) || slots_[top.slot_id].job.state != JobState::kActive ||
-        slots_[top.slot_id].job.lease_expire_at_ms != top.at_ms) {
       std::pop_heap(lease_heap_.begin(), lease_heap_.end(), TimeMinCmp{});
       lease_heap_.pop_back();
-      continue;
-    }
-    if (top.at_ms > now_ms) break;
 
-    std::pop_heap(lease_heap_.begin(), lease_heap_.end(), TimeMinCmp{});
-    lease_heap_.pop_back();
+      JobRecord& job = slots_[top.slot_id].job;
+      DecCount(JobState::kActive);
+      job.lease_id = 0;
+      job.lease_expire_at_ms = 0;
+      job.worker_id.clear();
+      job.last_error = ToRmString("lease expired");
+      stats_.expired_leases++;
+      budget--;
 
-    JobRecord& job = slots_[top.slot_id].job;
-    DecCount(JobState::kActive);
-    job.lease_id = 0;
-    job.lease_expire_at_ms = 0;
-    job.worker_id.clear();
-    job.last_error = ToRmString("lease expired");
-    stats_.expired_leases++;
-    budget--;
-
-    if (job.attempts >= job.max_attempts) {
-      job.state = JobState::kDead;
-      job.completed_at_ms = now_ms;
-      IncCount(JobState::kDead);
-      PushDlq(top.slot_id);
-      ClearLifecycleDedup(top.slot_id);
-      stats_.dead_lettered++;
-      res.leases_dead_lettered++;
-      HandleParentFailed(top.slot_id, now_ms, &res.cascaded_dead, &res.unblocked_ready);
-    } else {
-      int64_t retry_delay = ComputeRetryDelayMs(job);
-      if (retry_delay > 0) {
-        job.state = JobState::kDelayed;
-        job.visible_at_ms = now_ms + retry_delay;
-        IncCount(JobState::kDelayed);
-        PushDelay(top.slot_id);
-        res.leases_requeued_delayed++;
+      if (job.attempts >= job.max_attempts) {
+        job.state = JobState::kDead;
+        job.completed_at_ms = now_ms;
+        IncCount(JobState::kDead);
+        PushDlq(top.slot_id);
+        ClearLifecycleDedup(top.slot_id);
+        stats_.dead_lettered++;
+        res.leases_dead_lettered++;
+        HandleParentFailed(top.slot_id, now_ms, &res.cascaded_dead, &res.unblocked_ready);
       } else {
-        job.state = JobState::kReady;
-        job.visible_at_ms = now_ms;
-        job.ready_seq = ++next_ready_seq_;
-        IncCount(JobState::kReady);
-        PushReady(top.slot_id);
-        res.leases_requeued_ready++;
+        int64_t retry_delay = ComputeRetryDelayMs(job);
+        if (retry_delay > 0) {
+          job.state = JobState::kDelayed;
+          job.visible_at_ms = SaturatingAddI64(now_ms, retry_delay);
+          IncCount(JobState::kDelayed);
+          PushDelay(top.slot_id);
+          res.leases_requeued_delayed++;
+        } else {
+          job.state = JobState::kReady;
+          job.visible_at_ms = now_ms;
+          job.ready_seq = ++next_ready_seq_;
+          IncCount(JobState::kReady);
+          PushReady(top.slot_id);
+          res.leases_requeued_ready++;
+        }
       }
     }
+  };
+
+  run_delay_pass(delay_budget);
+  lease_budget += delay_budget;
+  delay_budget = 0;
+  run_lease_pass(lease_budget);
+  if (lease_budget > 0) {
+    run_delay_pass(lease_budget);
   }
 
-  // 3. Evict expired/overflow COMPLETED & CANCELLED jobs
-  EvictTerminalsIfNeeded(now_ms, limits, &res.terminals_evicted);
+  // 3. Evict expired/overflow COMPLETED & CANCELLED jobs (bounded by batch_limit)
+  EvictTerminalsIfNeeded(now_ms, limits, batch_limit, &res.terminals_evicted);
 
-  // 4. Expire TTL dedup entries
+  // 4. Expire TTL dedup entries (bounded by batch_limit)
   ExpireDedupEntries(now_ms, batch_limit, &res.dedups_expired);
 
   MaybeCompactDelayHeap();
@@ -918,9 +1036,9 @@ JobSnapshot QueueEngine::BuildSnapshot(uint32_t slot_id) const {
     s.deps.emplace_back(d.data(), d.size());
   }
   s.dependents.reserve(job.dependents.size());
-  for (uint32_t cslot : job.dependents) {
-    if (cslot < slots_.size() && slots_[cslot].occupied) {
-      const auto& cid = slots_[cslot].job.job_id;
+  for (const SlotRef& ref : job.dependents) {
+    if (IsValidRef(ref.slot_id, ref.gen)) {
+      const auto& cid = slots_[ref.slot_id].job.job_id;
       s.dependents.emplace_back(cid.data(), cid.size());
     }
   }
@@ -935,37 +1053,56 @@ bool QueueEngine::GetJob(std::string_view job_id, JobSnapshot* out) const {
 }
 
 int64_t QueueEngine::NextWakeMs() const {
-  int64_t best = std::numeric_limits<int64_t>::max();
-  for (const auto& e : delay_heap_) {
-    if (IsValidRef(e.slot_id, e.gen) && slots_[e.slot_id].job.state == JobState::kDelayed &&
-        slots_[e.slot_id].job.visible_at_ms == e.at_ms) {
-      if (e.at_ms < best) best = e.at_ms;
+  int64_t best = kNoExpirySentinel;
+
+  // Prune stale roots from each min-heap so heap.front() is guaranteed to be the exact minimum.
+  while (!delay_heap_.empty()) {
+    const TimeEntry& top = delay_heap_.front();
+    if (IsValidRef(top.slot_id, top.gen) && slots_[top.slot_id].job.state == JobState::kDelayed &&
+        slots_[top.slot_id].job.visible_at_ms == top.at_ms) {
+      if (top.at_ms < best) best = top.at_ms;
       break;
     }
+    std::pop_heap(delay_heap_.begin(), delay_heap_.end(), TimeMinCmp{});
+    delay_heap_.pop_back();
   }
-  if (best == std::numeric_limits<int64_t>::max() && counts_.delayed > 0) {
-    for (const auto& slot : slots_) {
-      if (slot.occupied && slot.job.state == JobState::kDelayed && slot.job.visible_at_ms < best) {
-        best = slot.job.visible_at_ms;
-      }
-    }
-  }
-  bool found_lease = false;
-  for (const auto& e : lease_heap_) {
-    if (IsValidRef(e.slot_id, e.gen) && slots_[e.slot_id].job.state == JobState::kActive &&
-        slots_[e.slot_id].job.lease_expire_at_ms == e.at_ms) {
-      if (e.at_ms < best) best = e.at_ms;
-      found_lease = true;
+
+  while (!lease_heap_.empty()) {
+    const TimeEntry& top = lease_heap_.front();
+    if (IsValidRef(top.slot_id, top.gen) && slots_[top.slot_id].job.state == JobState::kActive &&
+        slots_[top.slot_id].job.lease_expire_at_ms == top.at_ms) {
+      if (top.at_ms < best) best = top.at_ms;
       break;
     }
+    std::pop_heap(lease_heap_.begin(), lease_heap_.end(), TimeMinCmp{});
+    lease_heap_.pop_back();
   }
-  if (!found_lease && counts_.active > 0) {
-    for (const auto& slot : slots_) {
-      if (slot.occupied && slot.job.state == JobState::kActive && slot.job.lease_expire_at_ms < best) {
-        best = slot.job.lease_expire_at_ms;
-      }
+
+  while (!terminal_heap_.empty()) {
+    const TimeEntry& top = terminal_heap_.front();
+    bool valid = IsValidRef(top.slot_id, top.gen) &&
+                 (slots_[top.slot_id].job.state == JobState::kCompleted ||
+                  slots_[top.slot_id].job.state == JobState::kCancelled) &&
+                 slots_[top.slot_id].job.terminal_expire_at_ms == top.at_ms;
+    if (valid) {
+      if (top.at_ms != kNoExpirySentinel && top.at_ms < best) best = top.at_ms;
+      break;
     }
+    std::pop_heap(terminal_heap_.begin(), terminal_heap_.end(), TimeMinCmp{});
+    terminal_heap_.pop_back();
   }
+
+  while (!dedup_heap_.empty()) {
+    const DedupHeapEntry& top = dedup_heap_.front();
+    auto it = dedup_map_.find(top.key);
+    if (it != dedup_map_.end() && it->second.expire_at_ms == top.expire_at_ms && top.expire_at_ms > 0) {
+      if (top.expire_at_ms < best) best = top.expire_at_ms;
+      break;
+    }
+    std::pop_heap(dedup_heap_.begin(), dedup_heap_.end(), DedupMinCmp{});
+    dedup_heap_.pop_back();
+  }
+
   return best;
 }
 
@@ -981,8 +1118,9 @@ QueueInfoSnapshot QueueEngine::GetInfo() const {
   info.dedup_entries = static_cast<uint32_t>(dedup_map_.size());
   info.paused = paused_;
   int64_t nw = NextWakeMs();
-  info.next_wake_ms = (nw == std::numeric_limits<int64_t>::max()) ? 0 : nw;
+  info.next_wake_ms = (nw == kNoExpirySentinel) ? 0 : nw;
   info.stats = stats_;
+  info.stats.dedup_hits = local_dedup_hits_;
   return info;
 }
 
@@ -1016,11 +1154,12 @@ uint32_t QueueEngine::DlqReplayByIds(const std::vector<std::string>& ids, int64_
 
     DecCount(JobState::kDead);
     job.attempts = 0;
+    job.dlq_seq = 0;
     job.last_error.clear();
     job.completed_at_ms = 0;
     if (delay_ms > 0) {
       job.state = JobState::kDelayed;
-      job.visible_at_ms = now_ms + delay_ms;
+      job.visible_at_ms = SaturatingAddI64(now_ms, delay_ms);
       IncCount(JobState::kDelayed);
       PushDelay(slot_id);
     } else {
@@ -1039,7 +1178,8 @@ uint32_t QueueEngine::DlqReplayByIds(const std::vector<std::string>& ids, int64_
   return replayed;
 }
 
-uint32_t QueueEngine::DlqReplayCount(uint32_t count, int64_t delay_ms, int64_t now_ms, bool* any_became_ready) {
+uint32_t QueueEngine::DlqReplayCount(uint32_t count, int64_t delay_ms, int64_t now_ms, bool* any_became_ready,
+                                     std::vector<std::string>* replayed_ids) {
   if (count == 0 || counts_.dead == 0) {
     if (any_became_ready) *any_became_ready = false;
     return 0;
@@ -1052,13 +1192,15 @@ uint32_t QueueEngine::DlqReplayCount(uint32_t count, int64_t delay_ms, int64_t n
     if (!IsValidRef(ref.slot_id, ref.gen) || slots_[ref.slot_id].job.state != JobState::kDead) continue;
 
     JobRecord& job = slots_[ref.slot_id].job;
+    if (replayed_ids) replayed_ids->emplace_back(job.job_id.data(), job.job_id.size());
     DecCount(JobState::kDead);
     job.attempts = 0;
+    job.dlq_seq = 0;
     job.last_error.clear();
     job.completed_at_ms = 0;
     if (delay_ms > 0) {
       job.state = JobState::kDelayed;
-      job.visible_at_ms = now_ms + delay_ms;
+      job.visible_at_ms = SaturatingAddI64(now_ms, delay_ms);
       IncCount(JobState::kDelayed);
       PushDelay(ref.slot_id);
     } else {
@@ -1077,13 +1219,18 @@ uint32_t QueueEngine::DlqReplayCount(uint32_t count, int64_t delay_ms, int64_t n
   return replayed;
 }
 
-uint32_t QueueEngine::DlqPurge(uint32_t count) {
+uint32_t QueueEngine::DlqPurge(uint32_t count, std::vector<std::string>* purged_ids) {
   if (counts_.dead == 0) return 0;
   uint32_t limit = (count == 0) ? counts_.dead : count;
   uint32_t purged = 0;
-  for (const auto& ref : dlq_order_) {
+  RmVector<SlotRef> snapshot = dlq_order_;
+  for (const auto& ref : snapshot) {
     if (purged >= limit) break;
     if (!IsValidRef(ref.slot_id, ref.gen) || slots_[ref.slot_id].job.state != JobState::kDead) continue;
+    if (purged_ids) {
+      const auto& id = slots_[ref.slot_id].job.job_id;
+      purged_ids->emplace_back(id.data(), id.size());
+    }
     FreeSlot(ref.slot_id);
     purged++;
   }
@@ -1092,6 +1239,9 @@ uint32_t QueueEngine::DlqPurge(uint32_t count) {
 }
 
 size_t QueueEngine::MemoryUsage() const {
+  auto heap_bytes = [](const RmString& s) -> size_t {
+    return s.capacity() > sizeof(RmString) ? s.capacity() : 0;
+  };
   size_t mem = sizeof(QueueEngine);
   mem += slots_.capacity() * sizeof(JobSlot);
   mem += free_slots_.capacity() * sizeof(uint32_t);
@@ -1106,11 +1256,11 @@ size_t QueueEngine::MemoryUsage() const {
   for (const auto& slot : slots_) {
     if (!slot.occupied) continue;
     const auto& j = slot.job;
-    mem += j.job_id.capacity() + j.payload.capacity() + j.result.capacity() + j.last_error.capacity() +
-           j.worker_id.capacity() + j.dedup_key.capacity();
+    mem += heap_bytes(j.job_id) + heap_bytes(j.payload) + heap_bytes(j.result) + heap_bytes(j.last_error) +
+           heap_bytes(j.worker_id) + heap_bytes(j.dedup_key);
     mem += j.deps.capacity() * sizeof(RmString);
-    for (const auto& d : j.deps) mem += d.capacity();
-    mem += j.dependents.capacity() * sizeof(uint32_t);
+    for (const auto& d : j.deps) mem += heap_bytes(d);
+    mem += j.dependents.capacity() * sizeof(SlotRef);
   }
   return mem;
 }
@@ -1119,7 +1269,7 @@ QueueEngine* QueueEngine::Clone() const {
   void* raw = RMAlloc(sizeof(QueueEngine));
   if (!raw) return nullptr;
   auto* copy = new (raw) QueueEngine();
-  copy->ResetForDecode(paused_, next_job_seq_, next_ready_seq_, next_lease_id_, stats_);
+  copy->ResetForDecode(paused_, next_job_seq_, next_ready_seq_, next_lease_id_, next_dlq_seq_, stats_);
   for (const auto& slot : slots_) {
     if (!slot.occupied) continue;
     JobRecord jr = slot.job;
@@ -1134,11 +1284,12 @@ QueueEngine* QueueEngine::Clone() const {
     RMFree(copy);
     return nullptr;
   }
+  copy->local_dedup_hits_ = local_dedup_hits_;
   return copy;
 }
 
 void QueueEngine::ResetForDecode(bool paused, uint64_t next_job_seq, uint64_t next_ready_seq, uint64_t next_lease_id,
-                                 const QueueStats& stats) {
+                                 uint64_t next_dlq_seq, const QueueStats& stats) {
   slots_.clear();
   free_slots_.clear();
   id_to_slot_.clear();
@@ -1154,12 +1305,32 @@ void QueueEngine::ResetForDecode(bool paused, uint64_t next_job_seq, uint64_t ne
   next_job_seq_ = next_job_seq;
   next_ready_seq_ = next_ready_seq;
   next_lease_id_ = next_lease_id;
+  next_dlq_seq_ = next_dlq_seq;
   stats_ = stats;
+  stats_.dedup_hits = 0;
+  local_dedup_hits_ = 0;
 }
 
 QErr QueueEngine::LoadDecodedJob(JobRecord&& job) {
   if (job.job_id.empty()) return QErr::kCorruptStream;
+  if (job.delay_ms < 0 || job.backoff_base_ms < 0 || job.backoff_max_ms < 0 || job.lease_ttl_ms < 0) {
+    return QErr::kCorruptStream;
+  }
+  if (job.state == JobState::kPending && job.pending_deps == 0) return QErr::kCorruptStream;
+  if (job.state == JobState::kActive && job.lease_id == 0) return QErr::kCorruptStream;
   if (id_to_slot_.find(job.job_id) != id_to_slot_.end()) return QErr::kCorruptStream;
+
+  // Reject duplicate or self deps
+  if (!job.deps.empty()) {
+    std::unordered_set<std::string_view> seen;
+    seen.reserve(job.deps.size());
+    for (const auto& d : job.deps) {
+      if (d.empty() || d == job.job_id || !seen.insert(std::string_view(d.data(), d.size())).second) {
+        return QErr::kCorruptStream;
+      }
+    }
+  }
+
   uint32_t slot_id = AllocSlot();
   slots_[slot_id].job = std::move(job);
   slots_[slot_id].job.dependents.clear();
@@ -1185,7 +1356,9 @@ void QueueEngine::LoadDecodedDedup(RmString&& key, int64_t expire_at_ms, RmStrin
 }
 
 QErr QueueEngine::FinalizeDecode() {
-  // Rebuild heaps, DLQ order, and DAG reverse edges (dependents)
+  std::vector<uint32_t> dead_slots;
+  dead_slots.reserve(counts_.dead);
+
   for (uint32_t i = 0; i < slots_.size(); ++i) {
     if (!slots_[i].occupied) continue;
     const JobRecord& job = slots_[i].job;
@@ -1206,12 +1379,14 @@ QErr QueueEngine::FinalizeDecode() {
         terminal_heap_.push_back(TimeEntry{job.terminal_expire_at_ms, i, slots_[i].gen});
         break;
       case JobState::kDead:
-        dlq_order_.push_back(SlotRef{i, slots_[i].gen});
+        dead_slots.push_back(i);
         break;
     }
 
-    // Re-attach DAG reverse edges for PENDING jobs
+    // Re-attach DAG reverse edges for PENDING jobs and validate pending_deps
     if (job.state == JobState::kPending) {
+      uint32_t active_parents = 0;
+      SlotRef child_ref{i, slots_[i].gen};
       for (const auto& dep_id : job.deps) {
         auto dit = id_to_slot_.find(dep_id);
         if (dit != id_to_slot_.end()) {
@@ -1219,11 +1394,28 @@ QErr QueueEngine::FinalizeDecode() {
           JobState pst = slots_[pslot].job.state;
           if (pst == JobState::kPending || pst == JobState::kDelayed || pst == JobState::kReady ||
               pst == JobState::kActive) {
-            slots_[pslot].job.dependents.push_back(i);
+            slots_[pslot].job.dependents.push_back(child_ref);
+            active_parents++;
           }
         }
       }
+      if (active_parents == 0 || active_parents != job.pending_deps) {
+        return QErr::kCorruptStream;
+      }
     }
+  }
+
+  // Reconstruct DLQ FIFO order deterministically via dlq_seq
+  std::sort(dead_slots.begin(), dead_slots.end(), [&](uint32_t a, uint32_t b) {
+    const auto& ja = slots_[a].job;
+    const auto& jb = slots_[b].job;
+    if (ja.dlq_seq != jb.dlq_seq) return ja.dlq_seq < jb.dlq_seq;
+    return std::string_view(ja.job_id.data(), ja.job_id.size()) <
+           std::string_view(jb.job_id.data(), jb.job_id.size());
+  });
+  dlq_order_.reserve(dead_slots.size());
+  for (uint32_t s : dead_slots) {
+    dlq_order_.push_back(SlotRef{s, slots_[s].gen});
   }
 
   std::make_heap(ready_heap_.begin(), ready_heap_.end(), ReadyCmp{});

@@ -34,17 +34,26 @@ struct ChunkStageKeyHash {
 struct ChunkStage {
   int64_t total = 0;
   int64_t next_idx = 0;
+  int64_t last_update_ms = 0;
   std::string buffer;
 };
 
 inline constexpr size_t kMaxStagedKeys = 1024;
 inline constexpr int64_t kMaxLoadChunkTotal = 4096;
 inline constexpr size_t kMaxStagedPayloadBytes = 64 * 1024 * 1024;
+inline constexpr size_t kMaxGlobalStagedBytes = 64 * 1024 * 1024;
+inline constexpr int64_t kStageTimeoutMs = 60000;
 inline constexpr uint32_t kInlineTickBatchLimit = 256;
+inline constexpr int64_t kMaxBlockTimeoutMs = 365LL * 86400000LL;
 
-std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash>& GetChunkStaging() {
-  static std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> staging;
-  return staging;
+struct ChunkStagingState {
+  std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> entries;
+  size_t total_bytes = 0;
+};
+
+ChunkStagingState& GetChunkStaging() {
+  static ChunkStagingState state;
+  return state;
 }
 
 std::string_view ArgView(RedisModuleString* s) {
@@ -79,6 +88,15 @@ bool ParseU64(RedisModuleString* s, uint64_t* out) {
 
 int64_t ResolveNow(bool has_now, int64_t explicit_now) {
   return has_now ? explicit_now : static_cast<int64_t>(RedisModule_Milliseconds());
+}
+
+QueueLimits SnapshotEffectiveLimits(RedisModuleCtx* ctx) {
+  QueueLimits lim = SnapshotQueueLimits();
+  int flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  if ((flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING)) != 0) {
+    lim.enforce_max_jobs = false;
+  }
+  return lim;
 }
 
 struct ScopedRepArgs {
@@ -232,8 +250,9 @@ void ReplicateDequeue(RedisModuleCtx* ctx, RedisModuleString* key_str, uint32_t 
 }
 
 QueueEngine* OpenOrCreateQueue(RedisModuleCtx* ctx, RedisModuleString* key_str, RedisModuleKey** out_key,
-                               bool* out_wrong_type) {
+                               bool* out_wrong_type, bool* out_created) {
   *out_wrong_type = false;
+  if (out_created) *out_created = false;
   auto* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, key_str, REDISMODULE_READ | REDISMODULE_WRITE));
   *out_key = key;
   int ktype = RedisModule_KeyType(key);
@@ -242,6 +261,7 @@ QueueEngine* OpenOrCreateQueue(RedisModuleCtx* ctx, RedisModuleString* key_str, 
     if (!raw) return nullptr;
     auto* q = new (raw) QueueEngine();
     RedisModule_ModuleTypeSetValue(key, QueueModuleType, q);
+    if (out_created) *out_created = true;
     return q;
   }
   if (ktype != REDISMODULE_KEYTYPE_MODULE || RedisModule_ModuleTypeGetType(key) != QueueModuleType) {
@@ -304,9 +324,10 @@ int DequeueReplyCb(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc
   }
 
   int64_t now_ms = static_cast<int64_t>(RedisModule_Milliseconds());
-  QueueLimits limits = SnapshotQueueLimits();
+  QueueLimits limits = SnapshotEffectiveLimits(ctx);
   TickResult tr;
   auto jobs = q->Dequeue(req->count, req->worker, req->lease_ttl_override, now_ms, limits, &tr);
+  bool has_more_ready = !q->IsPaused() && q->ReadyCount() > 0;
   SyncTracker(ctx, key_str, *q);
   RedisModule_CloseKey(key);
 
@@ -321,6 +342,9 @@ int DequeueReplyCb(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc
   }
 
   ReplicateDequeue(ctx, key_str, req->count, req->worker, req->lease_ttl_override, now_ms);
+  if (tr.AnyBecameReady() && has_more_ready) {
+    SignalReady(ctx, key_str);
+  }
   GetQueueMetrics().dequeued.fetch_add(jobs.size(), std::memory_order_relaxed);
   GetQueueMetrics().blocked_waiters_served.fetch_add(1, std::memory_order_relaxed);
   ReplyDequeuedJobs(ctx, jobs);
@@ -331,7 +355,7 @@ int DequeueReplyCb(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc
 
 // Q.ENQUEUE key payload [ID id] [PRIORITY p] [DELAY ms] [MAX_ATTEMPTS n]
 //   [BACKOFF FIXED|EXP base_ms [MAX max_ms]] [LEASE_TTL ms]
-//   [DEDUP_KEY dk [DEDUP_TTL ms]] [DEPENDS_ON count id1 ... [ON_DEP_FAIL FAIL|IGNORE]]
+//   [DEDUP_KEY dk] [DEDUP_TTL ms] [DEPENDS_ON count id1 ... [ON_DEP_FAIL FAIL|IGNORE]]
 //   [KEEP_COMPLETED 0|1] [NOW ms]
 int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 3) return RedisModule_WrongArity(ctx);
@@ -409,17 +433,17 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       opts.dedup_key = std::string(ArgView(argv[pos + 1]));
       if (opts.dedup_key.empty()) return RedisModule_ReplyWithError(ctx, "ERR DEDUP_KEY cannot be empty");
       pos += 2;
-      if (pos < argc && EqIgnoreCase(ArgView(argv[pos]), "DEDUP_TTL")) {
-        int64_t ttl = 0;
-        if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &ttl) || ttl < 0) {
-          return RedisModule_ReplyWithError(ctx, "ERR invalid DEDUP_TTL");
-        }
-        opts.dedup_ttl_ms = ttl;
-        pos += 2;
+    } else if (EqIgnoreCase(kw, "DEDUP_TTL")) {
+      int64_t ttl = 0;
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &ttl) || ttl < 0) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid DEDUP_TTL");
       }
+      opts.dedup_ttl_ms = ttl;
+      pos += 2;
     } else if (EqIgnoreCase(kw, "DEPENDS_ON")) {
       int64_t cnt = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &cnt) || cnt < 0 || pos + 2 + cnt > argc) {
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &cnt) || cnt < 0 ||
+          cnt > static_cast<int64_t>(argc - pos - 2)) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid DEPENDS_ON count");
       }
       pos += 2;
@@ -455,10 +479,21 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
+  if (opts.dedup_ttl_ms > 0 && opts.dedup_key.empty()) {
+    return RedisModule_ReplyWithError(ctx, "ERR DEDUP_TTL requires DEDUP_KEY");
+  }
+
+  QueueLimits limits = SnapshotEffectiveLimits(ctx);
+  // Resolve effective default lease TTL at enqueue time so replicas with different default-lease-ttl-ms stay identical
+  if (opts.lease_ttl_ms == 0) {
+    opts.lease_ttl_ms = limits.default_lease_ttl_ms;
+  }
+
   int64_t now_ms = ResolveNow(has_now, explicit_now);
   RedisModuleKey* key = nullptr;
   bool wrong_type = false;
-  QueueEngine* q = OpenOrCreateQueue(ctx, argv[1], &key, &wrong_type);
+  bool created = false;
+  QueueEngine* q = OpenOrCreateQueue(ctx, argv[1], &key, &wrong_type, &created);
   if (wrong_type) {
     RedisModule_CloseKey(key);
     return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -468,11 +503,12 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR out of memory");
   }
 
-  QueueLimits limits = SnapshotQueueLimits();
   EnqueueResult res = q->Enqueue(opts, now_ms, limits);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
     SyncTracker(ctx, argv[1], *q);
+  } else if (created) {
+    RedisModule_DeleteKey(key);
   }
   RedisModule_CloseKey(key);
 
@@ -489,7 +525,7 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       GetQueueMetrics().dag_cascaded_dead.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // Replicate canonical Q.ENQUEUE with deterministic NOW (omit ID when auto-generated so next_job_seq stays synced)
+    // Replicate canonical Q.ENQUEUE with deterministic NOW & resolved LEASE_TTL (omit ID when auto-generated)
     ScopedRepArgs rep(ctx);
     rep.AddRef(argv[1]);
     rep.AddRef(argv[2]);
@@ -596,7 +632,7 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       pos += 2;
     } else if (EqIgnoreCase(kw, "BLOCK")) {
       int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0) {
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > kMaxBlockTimeoutMs) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid BLOCK timeout");
       }
       has_block = true;
@@ -624,9 +660,11 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   std::vector<DequeuedJob> jobs;
   TickResult tr;
+  bool has_more_ready = false;
   if (q) {
-    QueueLimits limits = SnapshotQueueLimits();
+    QueueLimits limits = SnapshotEffectiveLimits(ctx);
     jobs = q->Dequeue(count, worker, lease_ttl_override, now_ms, limits, &tr);
+    has_more_ready = !q->IsPaused() && q->ReadyCount() > 0;
     SyncTracker(ctx, argv[1], *q);
   }
   RedisModule_CloseKey(key);
@@ -635,6 +673,9 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (!jobs.empty()) {
     ReplicateDequeue(ctx, argv[1], count, worker, lease_ttl_override, now_ms);
+    if (tr.AnyBecameReady() && has_more_ready) {
+      SignalReady(ctx, argv[1]);
+    }
     GetQueueMetrics().dequeued.fetch_add(jobs.size(), std::memory_order_relaxed);
     ReplyDequeuedJobs(ctx, jobs);
     return REDISMODULE_OK;
@@ -643,6 +684,9 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (TickMutated(tr)) {
     RedisModule_Replicate(ctx, "Q.TICK", "sclcl", argv[1], "NOW", static_cast<long long>(now_ms), "LIMIT",
                           static_cast<long long>(kInlineTickBatchLimit));
+    if (tr.AnyBecameReady() && has_more_ready) {
+      SignalReady(ctx, argv[1]);
+    }
   }
 
   if (has_block && RedisModule_BlockClientOnKeys) {
@@ -710,7 +754,7 @@ int CmdAck(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, QErrMessage(QErr::kJobNotFound));
   }
 
-  QueueLimits limits = SnapshotQueueLimits();
+  QueueLimits limits = SnapshotEffectiveLimits(ctx);
   AckResult res = q->Ack(job_id, lease_id, check_lease, result_payload, now_ms, limits);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
@@ -723,8 +767,9 @@ int CmdAck(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   GetQueueMetrics().acked.fetch_add(1, std::memory_order_relaxed);
-  if (res.unblocked_ready > 0) {
-    GetQueueMetrics().dag_unblocked.fetch_add(res.unblocked_ready, std::memory_order_relaxed);
+  uint32_t total_unblocked = res.unblocked_ready + res.unblocked_delayed;
+  if (total_unblocked > 0) {
+    GetQueueMetrics().dag_unblocked.fetch_add(total_unblocked, std::memory_order_relaxed);
   }
 
   ScopedRepArgs rep(ctx);
@@ -815,7 +860,7 @@ int CmdNack(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, QErrMessage(QErr::kJobNotFound));
   }
 
-  QueueLimits limits = SnapshotQueueLimits();
+  QueueLimits limits = SnapshotEffectiveLimits(ctx);
   NackResult res = q->Nack(job_id, lease_id, check_lease, err_msg, delay_override, force_dead, now_ms, limits);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
@@ -923,9 +968,10 @@ int CmdRenew(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, QErrMessage(QErr::kJobNotFound));
   }
 
-  QueueLimits limits = SnapshotQueueLimits();
+  QueueLimits limits = SnapshotEffectiveLimits(ctx);
   int64_t new_exp = 0;
-  QErr err = q->Renew(job_id, lease_id, ttl_override, now_ms, limits, &new_exp);
+  int64_t effective_ttl = 0;
+  QErr err = q->Renew(job_id, lease_id, ttl_override, now_ms, limits, &new_exp, &effective_ttl);
   if (err == QErr::kOk) {
     SyncTracker(ctx, argv[1], *q);
   }
@@ -935,15 +981,14 @@ int CmdRenew(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, QErrMessage(err));
   }
 
+  // Always replicate resolved effective TTL so replicas with different default-lease-ttl-ms stay identical
   ScopedRepArgs rep(ctx);
   rep.AddRef(argv[1]);
   rep.AddRef(argv[2]);
   rep.AddCStr("LEASE");
   rep.AddI64(static_cast<int64_t>(lease_id));
-  if (ttl_override > 0) {
-    rep.AddCStr("TTL");
-    rep.AddI64(ttl_override);
-  }
+  rep.AddCStr("TTL");
+  rep.AddI64(effective_ttl);
   rep.AddCStr("NOW");
   rep.AddI64(now_ms);
   RedisModule_Replicate(ctx, "Q.RENEW", "v", rep.args.data(), rep.args.size());
@@ -990,7 +1035,7 @@ int CmdCancel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, QErrMessage(QErr::kJobNotFound));
   }
 
-  QueueLimits limits = SnapshotQueueLimits();
+  QueueLimits limits = SnapshotEffectiveLimits(ctx);
   CancelResult res = q->Cancel(job_id, force, now_ms, limits);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
@@ -1107,7 +1152,8 @@ int CmdPause(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   RedisModuleKey* key = nullptr;
   bool wrong_type = false;
-  QueueEngine* q = OpenOrCreateQueue(ctx, argv[1], &key, &wrong_type);
+  bool created = false;
+  QueueEngine* q = OpenOrCreateQueue(ctx, argv[1], &key, &wrong_type, &created);
   if (wrong_type) {
     RedisModule_CloseKey(key);
     return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -1165,7 +1211,8 @@ int CmdDlqList(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     std::string_view kw = ArgView(argv[pos]);
     if (EqIgnoreCase(kw, "OFFSET")) {
       int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0) {
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 ||
+          v > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid OFFSET");
       }
       offset = static_cast<uint32_t>(v);
@@ -1204,12 +1251,13 @@ int CmdDlqList(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   return REDISMODULE_OK;
 }
 
-// Q.DLQ.REPLAY key [ID count id1 ... | COUNT n] [DELAY ms] [NOW ms]
+// Q.DLQ.REPLAY key [ID id1 id2 ... | COUNT n] [DELAY ms] [NOW ms]
 int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 2) return RedisModule_WrongArity(ctx);
 
   std::vector<std::string> ids;
   bool by_ids = false;
+  bool has_count = false;
   uint32_t count = 1;
   int64_t delay_ms = 0;
   bool has_now = false;
@@ -1236,6 +1284,7 @@ int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 1 || v > 100000) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid COUNT");
       }
+      has_count = true;
       count = static_cast<uint32_t>(v);
       pos += 2;
     } else if (EqIgnoreCase(kw, "DELAY")) {
@@ -1254,6 +1303,10 @@ int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     } else {
       return RedisModule_ReplyWithError(ctx, "ERR syntax error in Q.DLQ.REPLAY");
     }
+  }
+
+  if (by_ids && has_count) {
+    return RedisModule_ReplyWithError(ctx, "ERR ID and COUNT are mutually exclusive");
   }
 
   int64_t now_ms = ResolveNow(has_now, explicit_now);
@@ -1389,7 +1442,7 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithLongLong(ctx, 0);
   }
 
-  QueueLimits limits = SnapshotQueueLimits();
+  QueueLimits limits = SnapshotEffectiveLimits(ctx);
   TickResult tr = q->Tick(now_ms, limit, limits);
   bool paused = q->IsPaused();
   SyncTracker(ctx, argv[1], *q);
@@ -1412,40 +1465,60 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc != 5) return RedisModule_WrongArity(ctx);
 
+  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  bool is_loading = (ctx_flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED)) != 0;
+
   int64_t idx = 0, total = 0;
-  if (!ParseI64(argv[2], &idx) || !ParseI64(argv[3], &total) || total < 1 || total > kMaxLoadChunkTotal || idx < 0 ||
-      idx >= total) {
+  if (!ParseI64(argv[2], &idx) || !ParseI64(argv[3], &total) || total < 1 ||
+      (!is_loading && total > kMaxLoadChunkTotal) || idx < 0 || idx >= total) {
     return RedisModule_ReplyWithError(ctx, "ERR invalid Q.LOADCHUNK index or total");
   }
 
+  int64_t now_ms = static_cast<int64_t>(RedisModule_Milliseconds());
   std::string_view data = ArgView(argv[4]);
   int db = RedisModule_GetSelectedDb(ctx);
   ChunkStageKey skey{db, std::string(ArgView(argv[1]))};
-  auto& staging = GetChunkStaging();
+  auto& st_state = GetChunkStaging();
+  auto& staging = st_state.entries;
 
   if (idx == 0) {
-    if (staging.find(skey) == staging.end() && staging.size() >= kMaxStagedKeys) {
-      return RedisModule_ReplyWithError(ctx, "ERR too many staged Q.LOADCHUNK keys");
+    auto existing = staging.find(skey);
+    size_t existing_sz = (existing != staging.end()) ? existing->second.buffer.size() : 0;
+    if (!is_loading) {
+      if (existing == staging.end() && staging.size() >= kMaxStagedKeys) {
+        PruneStaleQueueChunkStaging(now_ms);
+        if (staging.size() >= kMaxStagedKeys) {
+          return RedisModule_ReplyWithError(ctx, "ERR too many staged Q.LOADCHUNK keys");
+        }
+      }
+      if (data.size() > kMaxStagedPayloadBytes ||
+          (st_state.total_bytes - existing_sz + data.size()) > kMaxGlobalStagedBytes) {
+        return RedisModule_ReplyWithError(ctx, "ERR Q.LOADCHUNK payload exceeds limit");
+      }
     }
-    if (data.size() > kMaxStagedPayloadBytes) {
-      return RedisModule_ReplyWithError(ctx, "ERR Q.LOADCHUNK payload exceeds limit");
-    }
+    st_state.total_bytes -= existing_sz;
     ChunkStage st;
     st.total = total;
     st.next_idx = 1;
+    st.last_update_ms = now_ms;
     st.buffer.assign(data.data(), data.size());
+    st_state.total_bytes += st.buffer.size();
     staging[skey] = std::move(st);
   } else {
     auto it = staging.find(skey);
     if (it == staging.end() || it->second.total != total || it->second.next_idx != idx) {
       return RedisModule_ReplyWithError(ctx, "ERR out-of-order Q.LOADCHUNK");
     }
-    if (it->second.buffer.size() + data.size() > kMaxStagedPayloadBytes) {
+    if (!is_loading && (it->second.buffer.size() + data.size() > kMaxStagedPayloadBytes ||
+                        st_state.total_bytes + data.size() > kMaxGlobalStagedBytes)) {
+      st_state.total_bytes -= it->second.buffer.size();
       staging.erase(it);
       return RedisModule_ReplyWithError(ctx, "ERR Q.LOADCHUNK payload exceeds limit");
     }
     it->second.buffer.append(data.data(), data.size());
     it->second.next_idx = idx + 1;
+    it->second.last_update_ms = now_ms;
+    st_state.total_bytes += data.size();
   }
 
   if (idx + 1 < total) {
@@ -1453,8 +1526,10 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   // Final chunk: decode and commit atomically
-  std::string full_buf = std::move(staging[skey].buffer);
-  staging.erase(skey);
+  auto fin_it = staging.find(skey);
+  std::string full_buf = std::move(fin_it->second.buffer);
+  st_state.total_bytes -= full_buf.size();
+  staging.erase(fin_it);
 
   void* raw = RMAlloc(sizeof(QueueEngine));
   if (!raw) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
@@ -1527,13 +1602,16 @@ int RegisterSingleKeyCmd(RedisModuleCtx* ctx, const char* name, RedisModuleCmdFu
 }  // namespace
 
 void ClearQueueChunkStaging(int dbnum) {
-  auto& staging = GetChunkStaging();
+  auto& st_state = GetChunkStaging();
+  auto& staging = st_state.entries;
   if (dbnum < 0) {
     staging.clear();
+    st_state.total_bytes = 0;
     return;
   }
   for (auto it = staging.begin(); it != staging.end();) {
     if (it->first.db == dbnum) {
+      st_state.total_bytes -= it->second.buffer.size();
       it = staging.erase(it);
     } else {
       ++it;
@@ -1542,9 +1620,9 @@ void ClearQueueChunkStaging(int dbnum) {
 }
 
 void SwapQueueChunkStaging(int db1, int db2) {
-  auto& staging = GetChunkStaging();
+  auto& st_state = GetChunkStaging();
   std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> updated;
-  for (auto& [k, v] : staging) {
+  for (auto& [k, v] : st_state.entries) {
     ChunkStageKey nk = k;
     if (nk.db == db1) {
       nk.db = db2;
@@ -1553,7 +1631,20 @@ void SwapQueueChunkStaging(int db1, int db2) {
     }
     updated.emplace(std::move(nk), std::move(v));
   }
-  staging = std::move(updated);
+  st_state.entries = std::move(updated);
+}
+
+void PruneStaleQueueChunkStaging(int64_t now_ms) {
+  auto& st_state = GetChunkStaging();
+  auto& staging = st_state.entries;
+  for (auto it = staging.begin(); it != staging.end();) {
+    if (now_ms - it->second.last_update_ms > kStageTimeoutMs) {
+      st_state.total_bytes -= it->second.buffer.size();
+      it = staging.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 int RegisterQueueCommands(RedisModuleCtx* ctx) {

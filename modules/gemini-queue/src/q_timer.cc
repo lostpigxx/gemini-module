@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "q_commands.h"
 #include "q_engine.h"
 #include "q_type.h"
 
@@ -31,6 +32,7 @@ std::unordered_map<TrackedKey, int64_t, TrackedKeyHash>& GetTrackedQueues() {
 }
 
 bool g_timer_armed = false;
+size_t g_rr_cursor = 0;
 
 void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/);
 
@@ -46,6 +48,9 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   g_timer_armed = false;
   if (!ctx) return;
 
+  int64_t now_ms = static_cast<int64_t>(RedisModule_Milliseconds());
+  PruneStaleQueueChunkStaging(now_ms);
+
   int flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
   constexpr int kSkipFlags =
       REDISMODULE_CTX_FLAGS_SLAVE | REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_ASYNC_LOADING;
@@ -54,7 +59,6 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
     return;
   }
 
-  int64_t now_ms = static_cast<int64_t>(RedisModule_Milliseconds());
   auto& reg = GetTrackedQueues();
   if (reg.empty()) {
     ArmTimer(ctx);
@@ -69,13 +73,21 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   }
 
   if (!due_keys.empty()) {
+    // Rotate starting offset across ticks and split budget fairly so no single busy queue starves others
+    size_t n_due = due_keys.size();
+    size_t start_idx = g_rr_cursor % n_due;
+    g_rr_cursor = (start_idx + 1) % n_due;
+
     int orig_db = RedisModule_GetSelectedDb(ctx);
     int cur_db = orig_db;
     uint32_t budget = GetQueueConfig().tick_batch_limit.load(std::memory_order_relaxed);
     if (budget == 0) budget = kDefaultTickBatchLimit;
 
-    for (const auto& tk : due_keys) {
-      if (budget == 0) break;
+    for (size_t step = 0; step < n_due && budget > 0; ++step) {
+      const TrackedKey& tk = due_keys[(start_idx + step) % n_due];
+      size_t remaining_keys = n_due - step;
+      uint32_t key_budget = std::max<uint32_t>(1, budget / static_cast<uint32_t>(remaining_keys));
+
       if (tk.db != cur_db) {
         if (RedisModule_SelectDb(ctx, tk.db) != REDISMODULE_OK) {
           reg.erase(tk);
@@ -114,7 +126,7 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
       // Invoke Q.TICK with "!" so its RedisModule_Replicate propagates to replicas and AOF
       RedisModuleCallReply* reply =
           RedisModule_Call(ctx, "Q.TICK", "sclcl!", kstr, "NOW", static_cast<long long>(now_ms), "LIMIT",
-                           static_cast<long long>(budget));
+                           static_cast<long long>(key_budget));
       if (reply) {
         if (RedisModule_CallReplyType(reply) == REDISMODULE_REPLY_INTEGER) {
           long long transitions = RedisModule_CallReplyInteger(reply);

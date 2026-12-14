@@ -125,9 +125,22 @@ void DigestQueue(RedisModuleDigest* md, void* value) {
   RedisModule_DigestEndSequence(md);
 }
 
-void* CopyQueue2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
+void* CopyQueue2(RedisModuleKeyOptCtx* ctx, const void* value) {
   if (!value) return nullptr;
-  return static_cast<const QueueEngine*>(value)->Clone();
+  QueueEngine* copy = static_cast<const QueueEngine*>(value)->Clone();
+  if (copy && ctx && g_on_queue_loaded_hook && copy->NeedsTimerTick() && RedisModule_GetToKeyNameFromOptCtx &&
+      RedisModule_GetToDbIdFromOptCtx && RedisModule_StringPtrLen) {
+    const RedisModuleString* to_key = RedisModule_GetToKeyNameFromOptCtx(ctx);
+    int to_db = RedisModule_GetToDbIdFromOptCtx(ctx);
+    if (to_key && to_db >= 0) {
+      size_t klen = 0;
+      const char* kptr = RedisModule_StringPtrLen(to_key, &klen);
+      if (kptr && klen > 0) {
+        g_on_queue_loaded_hook(to_db, kptr, klen, copy->NextWakeMs());
+      }
+    }
+  }
+  return copy;
 }
 
 size_t FreeEffortQueue2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {

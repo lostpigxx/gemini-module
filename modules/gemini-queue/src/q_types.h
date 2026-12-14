@@ -124,6 +124,7 @@ struct QueueLimits {
   int64_t default_lease_ttl_ms = kDefaultLeaseTtlMs;
   int64_t completed_ttl_ms = kDefaultCompletedTtlMs;
   uint32_t max_completed = kDefaultMaxCompletedPerKey;
+  bool enforce_max_jobs = true;
 };
 
 struct QueueStats {

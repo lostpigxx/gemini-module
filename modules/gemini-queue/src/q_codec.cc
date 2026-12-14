@@ -9,6 +9,8 @@ namespace gemini_queue {
 namespace {
 
 inline constexpr char kMagic[4] = {'G', 'M', 'Q', 'U'};
+inline constexpr size_t kMinEncodedJobBytes = 148;
+inline constexpr size_t kMinEncodedDedupBytes = 16;
 
 void AppendU8(std::string* out, uint8_t v) { out->push_back(static_cast<char>(v)); }
 
@@ -106,10 +108,11 @@ void EncodeQueue(const QueueEngine& q, std::string* out) {
   AppendU64(out, q.NextJobSeq());
   AppendU64(out, q.NextReadySeq());
   AppendU64(out, q.NextLeaseId());
+  AppendU64(out, q.NextDlqSeq());
 
   const QueueStats& st = q.Stats();
   AppendU64(out, st.enqueued);
-  AppendU64(out, st.dedup_hits);
+  AppendU64(out, 0);  // dedup_hits is node-local and excluded from RDB/Digest to keep dedup hits zero-replication
   AppendU64(out, st.dequeued);
   AppendU64(out, st.acked);
   AppendU64(out, st.nacked);
@@ -149,6 +152,7 @@ void EncodeQueue(const QueueEngine& q, std::string* out) {
     AppendU8(out, static_cast<uint8_t>(j->state));
     AppendI32(out, j->priority);
     AppendU64(out, j->ready_seq);
+    AppendU64(out, j->dlq_seq);
     AppendI64(out, j->created_at_ms);
     AppendI64(out, j->visible_at_ms);
     AppendI64(out, j->delay_ms);
@@ -199,32 +203,42 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
   if (ver != kQueueCodecVersion) return QErr::kUnsupportedVersion;
   if (!r.ReadU8(&paused_u8)) return QErr::kCorruptStream;
 
-  uint64_t next_job_seq = 0, next_ready_seq = 0, next_lease_id = 0;
+  uint64_t next_job_seq = 0, next_ready_seq = 0, next_lease_id = 0, next_dlq_seq = 0;
   QueueStats st;
   if (!r.ReadU64(&next_job_seq) || !r.ReadU64(&next_ready_seq) || !r.ReadU64(&next_lease_id) ||
-      !r.ReadU64(&st.enqueued) || !r.ReadU64(&st.dedup_hits) || !r.ReadU64(&st.dequeued) || !r.ReadU64(&st.acked) ||
-      !r.ReadU64(&st.nacked) || !r.ReadU64(&st.dead_lettered) || !r.ReadU64(&st.cancelled) ||
-      !r.ReadU64(&st.replayed) || !r.ReadU64(&st.expired_leases) || !r.ReadU64(&st.delayed_promoted) ||
-      !r.ReadU64(&st.dag_unblocked) || !r.ReadU64(&st.dag_cascaded_dead)) {
+      !r.ReadU64(&next_dlq_seq) || !r.ReadU64(&st.enqueued) || !r.ReadU64(&st.dedup_hits) ||
+      !r.ReadU64(&st.dequeued) || !r.ReadU64(&st.acked) || !r.ReadU64(&st.nacked) || !r.ReadU64(&st.dead_lettered) ||
+      !r.ReadU64(&st.cancelled) || !r.ReadU64(&st.replayed) || !r.ReadU64(&st.expired_leases) ||
+      !r.ReadU64(&st.delayed_promoted) || !r.ReadU64(&st.dag_unblocked) || !r.ReadU64(&st.dag_cascaded_dead)) {
     return QErr::kCorruptStream;
   }
 
   uint32_t job_count = 0, dedup_count = 0;
   if (!r.ReadU32(&job_count) || !r.ReadU32(&dedup_count)) return QErr::kCorruptStream;
 
-  out->ResetForDecode(paused_u8 != 0, next_job_seq, next_ready_seq, next_lease_id, st);
+  // Guard against forged huge counts causing OOM/CPU DoS before allocating anything
+  size_t remaining = r.len - r.pos;
+  if (static_cast<size_t>(job_count) > remaining / kMinEncodedJobBytes) return QErr::kCorruptStream;
+  if (static_cast<size_t>(dedup_count) > remaining / kMinEncodedDedupBytes) return QErr::kCorruptStream;
+  if (static_cast<size_t>(job_count) * kMinEncodedJobBytes + static_cast<size_t>(dedup_count) * kMinEncodedDedupBytes >
+      remaining) {
+    return QErr::kCorruptStream;
+  }
+
+  out->ResetForDecode(paused_u8 != 0, next_job_seq, next_ready_seq, next_lease_id, next_dlq_seq, st);
 
   for (uint32_t i = 0; i < job_count; ++i) {
     JobRecord j;
     uint8_t st_u8 = 0, bt_u8 = 0, odf_u8 = 0, kc_u8 = 0;
     if (!r.ReadRmStr(&j.job_id) || !r.ReadRmStr(&j.payload) || !r.ReadRmStr(&j.result) ||
         !r.ReadRmStr(&j.last_error) || !r.ReadRmStr(&j.worker_id) || !r.ReadRmStr(&j.dedup_key) ||
-        !r.ReadU8(&st_u8) || !r.ReadI32(&j.priority) || !r.ReadU64(&j.ready_seq) || !r.ReadI64(&j.created_at_ms) ||
-        !r.ReadI64(&j.visible_at_ms) || !r.ReadI64(&j.delay_ms) || !r.ReadI64(&j.completed_at_ms) ||
-        !r.ReadI64(&j.terminal_expire_at_ms) || !r.ReadU32(&j.attempts) || !r.ReadU32(&j.max_attempts) ||
-        !r.ReadU8(&bt_u8) || !r.ReadI64(&j.backoff_base_ms) || !r.ReadI64(&j.backoff_max_ms) ||
-        !r.ReadU64(&j.lease_id) || !r.ReadI64(&j.lease_ttl_ms) || !r.ReadI64(&j.lease_expire_at_ms) ||
-        !r.ReadU32(&j.pending_deps) || !r.ReadU8(&odf_u8) || !r.ReadU8(&kc_u8)) {
+        !r.ReadU8(&st_u8) || !r.ReadI32(&j.priority) || !r.ReadU64(&j.ready_seq) || !r.ReadU64(&j.dlq_seq) ||
+        !r.ReadI64(&j.created_at_ms) || !r.ReadI64(&j.visible_at_ms) || !r.ReadI64(&j.delay_ms) ||
+        !r.ReadI64(&j.completed_at_ms) || !r.ReadI64(&j.terminal_expire_at_ms) || !r.ReadU32(&j.attempts) ||
+        !r.ReadU32(&j.max_attempts) || !r.ReadU8(&bt_u8) || !r.ReadI64(&j.backoff_base_ms) ||
+        !r.ReadI64(&j.backoff_max_ms) || !r.ReadU64(&j.lease_id) || !r.ReadI64(&j.lease_ttl_ms) ||
+        !r.ReadI64(&j.lease_expire_at_ms) || !r.ReadU32(&j.pending_deps) || !r.ReadU8(&odf_u8) ||
+        !r.ReadU8(&kc_u8)) {
       return QErr::kCorruptStream;
     }
     if (st_u8 > static_cast<uint8_t>(JobState::kCancelled) || bt_u8 > static_cast<uint8_t>(BackoffType::kExp) ||
@@ -238,6 +252,8 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
 
     uint32_t dep_cnt = 0;
     if (!r.ReadU32(&dep_cnt)) return QErr::kCorruptStream;
+    // Each dep string requires at least a 4-byte length prefix; validate BEFORE reserve() to prevent OOM DoS
+    if (static_cast<size_t>(dep_cnt) > (r.len - r.pos) / 4) return QErr::kCorruptStream;
     j.deps.reserve(dep_cnt);
     for (uint32_t d = 0; d < dep_cnt; ++d) {
       RmString dep_id;
@@ -256,6 +272,7 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
     if (!r.ReadRmStr(&key) || !r.ReadI64(&exp) || !r.ReadRmStr(&jid)) {
       return QErr::kCorruptStream;
     }
+    if (key.empty() || jid.empty() || exp < 0) return QErr::kCorruptStream;
     out->LoadDecodedDedup(std::move(key), exp, std::move(jid));
   }
 

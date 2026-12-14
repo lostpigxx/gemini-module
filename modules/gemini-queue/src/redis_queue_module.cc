@@ -2,8 +2,12 @@ extern "C" {
 #include "redismodule.h"
 }
 
+#include <cstring>
+#include <string_view>
+
 #include "gemini_version.h"
 #include "q_commands.h"
+#include "q_engine.h"
 #include "q_timer.h"
 #include "q_type.h"
 
@@ -29,6 +33,30 @@ void OnSwapDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t /
 
 void OnQueueRdbLoaded(int db_id, const char* key_ptr, size_t key_len, int64_t next_wake_ms) {
   TrackQueueKey(db_id, std::string_view(key_ptr, key_len), next_wake_ms);
+}
+
+int OnKeyspaceEvent(RedisModuleCtx* ctx, int /*type*/, const char* event, RedisModuleString* key) {
+  if (!event || !key) return REDISMODULE_OK;
+  size_t klen = 0;
+  const char* kptr = RedisModule_StringPtrLen(key, &klen);
+  if (!kptr || klen == 0) return REDISMODULE_OK;
+  int db = RedisModule_GetSelectedDb(ctx);
+
+  if (std::strcmp(event, "del") == 0 || std::strcmp(event, "unlink") == 0 || std::strcmp(event, "expired") == 0 ||
+      std::strcmp(event, "evicted") == 0 || std::strcmp(event, "rename_from") == 0) {
+    UntrackQueueKey(db, std::string_view(kptr, klen));
+  } else if (std::strcmp(event, "rename_to") == 0) {
+    auto* rkey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, key, REDISMODULE_READ));
+    if (RedisModule_KeyType(rkey) == REDISMODULE_KEYTYPE_MODULE &&
+        RedisModule_ModuleTypeGetType(rkey) == QueueModuleType) {
+      auto* q = static_cast<const QueueEngine*>(RedisModule_ModuleTypeGetValue(rkey));
+      if (q && q->NeedsTimerTick()) {
+        TrackQueueKey(db, std::string_view(kptr, klen), q->NextWakeMs());
+      }
+    }
+    RedisModule_CloseKey(rkey);
+  }
+  return REDISMODULE_OK;
 }
 
 }  // namespace
@@ -154,6 +182,11 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
   if (RedisModule_SubscribeToServerEvent) {
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
+  }
+
+  if (RedisModule_SubscribeToKeyspaceEvents) {
+    RedisModule_SubscribeToKeyspaceEvents(
+        ctx, REDISMODULE_NOTIFY_GENERIC | REDISMODULE_NOTIFY_EXPIRED | REDISMODULE_NOTIFY_EVICTED, OnKeyspaceEvent);
   }
 
   StartQueueTimer(ctx);

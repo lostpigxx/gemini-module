@@ -166,15 +166,24 @@ set rfd [redis_connect 127.0.0.1 $rport]
 wait_for_sync $mfd $rfd
 
 test_assert "Deterministic PSYNC across ENQUEUE/DEQUEUE/ACK/NACK/RENEW/DAG/DLQ" {
+  # Configure DIFFERENT default-lease-ttl-ms and lower max-jobs-per-key on replica to verify config-drift immunity!
+  redis_command $rfd CONFIG SET GeminiQueue.default-lease-ttl-ms 1000
+  redis_command $rfd CONFIG SET GeminiQueue.max-jobs-per-key 2
+
+  # Failed enqueue with missing dep must NOT desync next_job_seq_ or create orphan key
+  catch {redis_command $mfd Q.ENQUEUE rq "bad" DEPENDS_ON 1 missing_parent}
+
   redis_command $mfd Q.ENQUEUE rq "root_job" PRIORITY 10 DEDUP_KEY dk1 DEDUP_TTL 60000
+  # Duplicate hit must NOT diverge DEBUG DIGEST
+  redis_command $mfd Q.ENQUEUE rq "dup_root" DEDUP_KEY dk1 DEDUP_TTL 60000
   redis_command $mfd Q.ENQUEUE rq "child_job" DEPENDS_ON 1 j1
   redis_command $mfd Q.ENQUEUE rq "fail_job" ID fj1 MAX_ATTEMPTS 1
   redis_command $mfd Q.ENQUEUE rq "cascade_child" ID cc1 DEPENDS_ON 1 fj1
 
-  # Dequeue j1 (priority 10), renew, ack with result -> unblocks j2
-  set dq1 [redis_command $mfd Q.DEQUEUE rq WORKER w1 LEASE_TTL 30000]
+  # Dequeue j1 (priority 10), renew WITHOUT explicit TTL (must replicate resolved effective TTL), ack with result
+  set dq1 [redis_command $mfd Q.DEQUEUE rq WORKER w1]
   set lid1 [kv_get [lindex $dq1 0] lease_id]
-  redis_command $mfd Q.RENEW rq j1 LEASE $lid1 TTL 40000
+  redis_command $mfd Q.RENEW rq j1 LEASE $lid1
   redis_command $mfd Q.ACK rq j1 LEASE $lid1 RESULT "root_out"
 
   # Dequeue fj1 and dead-letter it -> cascades cc1
@@ -189,6 +198,18 @@ test_assert "Deterministic PSYNC across ENQUEUE/DEQUEUE/ACK/NACK/RENEW/DAG/DLQ" 
   redis_command $mfd Q.RESUME rq
 
   assert_digest_match $mfd $rfd rq "core commands PSYNC"
+}
+
+test_assert "DLQ FIFO order preserved across RDB/PSYNC for COUNT replay and purge" {
+  # Dead-letter z_job BEFORE a_job (reverse lexicographical order)
+  redis_command $mfd Q.ENQUEUE dlq_ord "z" ID z_job MAX_ATTEMPTS 1
+  redis_command $mfd Q.ENQUEUE dlq_ord "a" ID a_job MAX_ATTEMPTS 1
+  set dq [redis_command $mfd Q.DEQUEUE dlq_ord COUNT 2]
+  redis_command $mfd Q.NACK dlq_ord z_job DEAD
+  redis_command $mfd Q.NACK dlq_ord a_job DEAD
+  # Replay COUNT 1 must replay z_job on BOTH master and replica
+  redis_command $mfd Q.DLQ.REPLAY dlq_ord COUNT 1
+  assert_digest_match $mfd $rfd dlq_ord "DLQ FIFO order PSYNC"
 }
 
 test_assert "Master background timer Q.TICK replicates deterministically to replica" {

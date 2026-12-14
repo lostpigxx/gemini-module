@@ -457,6 +457,49 @@ test_assert "BGREWRITEAOF (Q.LOADCHUNK) and AOF reload parity" {
   assert_eq $post_digest $pre_digest "digest preserved after AOF Q.LOADCHUNK reload"
 }
 
+# 11. P0/P1/P2 Review Regression Suite (DEPENDS_ON overflow, orphan key, COPY/RENAME timer, inline-tick wakeup, DLQ validation)
+test_assert "Review regressions: DEPENDS_ON overflow, orphan key, COPY/RENAME timer, inline wakeup" {
+  # P0-1: signed overflow in DEPENDS_ON must return error, not SIGSEGV
+  assert_true {[catch {redis_command $fd Q.ENQUEUE q_ovf "p" DEPENDS_ON 9223372036854775807}]} "DEPENDS_ON INT64_MAX rejected"
+  # P0-5.2: failed enqueue on brand-new key must NOT leave an orphan empty key
+  assert_true {[catch {redis_command $fd Q.ENQUEUE q_orphan "p" DEPENDS_ON 1 nonexistent}]} "missing dep rejected"
+  assert_eq [redis_command $fd EXISTS q_orphan] 0 "no orphan key left after failed enqueue"
+
+  # P2-3 & P2-4 & P2-5: validation checks
+  assert_true {[catch {redis_command $fd Q.DLQ.REPLAY q_dag ID a COUNT 1}]} "ID and COUNT mutually exclusive"
+  assert_true {[catch {redis_command $fd Q.DLQ.LIST q_dag OFFSET 4294967296}]} "OFFSET > UINT32_MAX rejected"
+  assert_true {[catch {redis_command $fd Q.DEQUEUE q_dag BLOCK 9223372036854775807}]} "BLOCK > 1 year rejected"
+
+  # P1-5: COPY and RENAME preserve timer auto-promotion of delayed jobs
+  redis_command $fd Q.ENQUEUE q_ren_src "delayed_ren" ID r1 DELAY 120
+  assert_eq [redis_command $fd COPY q_ren_src q_ren_copy] 1 "COPY delayed queue"
+  assert_eq [redis_command $fd RENAME q_ren_src q_ren_dst] "OK" "RENAME delayed queue"
+  set ok_copy 0
+  set ok_ren 0
+  for {set i 0} {$i < 25} {incr i} {
+    after 40
+    if {!$ok_copy && [kv_get [redis_command $fd Q.INFO q_ren_copy] ready] == 1} { set ok_copy 1 }
+    if {!$ok_ren && [kv_get [redis_command $fd Q.INFO q_ren_dst] ready] == 1} { set ok_ren 1 }
+    if {$ok_copy && $ok_ren} { break }
+  }
+  assert_true {$ok_copy && $ok_ren} "timer promoted delayed jobs after COPY and RENAME"
+
+  # P1-1: non-blocking Q.DEQUEUE inline tick promoting >1 delayed jobs wakes blocked waiter
+  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 5000
+  redis_command $fd Q.ENQUEUE q_wake2 "m1" ID m1 DELAY 80
+  redis_command $fd Q.ENQUEUE q_wake2 "m2" ID m2 DELAY 80
+  set fd_blk2 [redis_connect 127.0.0.1 $port]
+  redis_send_raw $fd_blk2 Q.DEQUEUE q_wake2 COUNT 1 BLOCK 3000 WORKER bw_extra
+  after 120
+  # Non-blocking dequeue takes 1 job and promotes both -> must wake fd_blk2 for the 2nd!
+  set nb [redis_command $fd Q.DEQUEUE q_wake2 COUNT 1 WORKER nb_w]
+  assert_eq [llength $nb] 1 "non-blocking got 1"
+  set blk_got [lindex [redis_read_reply_typed $fd_blk2] 1]
+  assert_eq [llength $blk_got] 1 "blocked waiter woken for 2nd promoted job"
+  close $fd_blk2
+  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 25
+}
+
 close $fd
 stop_server $pid
 file delete -force $tmpdir
