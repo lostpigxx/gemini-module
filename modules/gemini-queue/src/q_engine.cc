@@ -72,10 +72,9 @@ void QueueEngine::FreeSlot(uint32_t slot_id) {
 
 void QueueEngine::MaybeShrinkSlots() {
   if (counts_.TotalLive() == 0 && dedup_map_.empty() && slots_.capacity() > kSlotShrinkCapacityThreshold) {
-    slots_.clear();
-    slots_.shrink_to_fit();
-    free_slots_.clear();
-    free_slots_.shrink_to_fit();
+    // libstdc++ can ignore shrink_to_fit() with -fno-exceptions. RmAllocator is stateless.
+    decltype(slots_){}.swap(slots_);
+    decltype(free_slots_){}.swap(free_slots_);
     ready_heap_.clear();
     delay_heap_.clear();
     lease_heap_.clear();

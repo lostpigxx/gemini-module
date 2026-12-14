@@ -48,7 +48,8 @@ if(GTest_FOUND)
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
   target_compile_definitions(queue_core_test_lib PUBLIC REDIS_QUEUE_TESTING)
-  target_compile_options(queue_core_test_lib PRIVATE -Wall -Wextra -Wpedantic)
+  # Match the module's libstdc++ container behavior, including capacity management.
+  target_compile_options(queue_core_test_lib PRIVATE -Wall -Wextra -Wpedantic -fno-exceptions)
 
   foreach(t q_engine_test q_codec_test q_fuzz_test)
     add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cc)
