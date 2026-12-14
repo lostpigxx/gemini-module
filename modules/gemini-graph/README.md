@@ -9,21 +9,34 @@ Clean-room C++20 **Bi-Temporal Property Graph** module (`gemini_graph.so`, `Gemi
 - **AI Agent Retrieval Primitives**: `G.NEIGHBORS`, bounded multi-seed `G.SUBGRAPH`, unweighted BFS / weighted Dijkstra `G.SHORTESTPATH`, and active-frontier `G.PPR` (Personalized PageRank with `WEIGHTED_SEEDS` to compose directly with `gemini-search` `FT.HYBRID`).
 - **Production Persistence & Ops**: `GmGraph--` binary RDB preserving `EdgeId` across reload/`COPY`/`PSYNC`, 64 KB chunked AOF rewrite (`G.LOADCHUNK`), canonical 128-bit `DEBUG DIGEST`, `mem_usage2`, `copy2`, `free_effort2`, `defrag`, `KeySpecs`, ACL categories, `CONFIG GET/SET/REWRITE`, and `INFO GeminiGraph`.
 
+## Property types
+
+`PROPS` recognizes the exact lowercase literals `null`, `true` and `false`, then tries
+a signed 64-bit integer, a finite double and finally a string. Doubles use the
+shortest round-trip decimal representation in replies. Numeric conversion can
+change spelling or precision. Use `STRING_PROPS` to preserve the supplied bytes,
+including leading zeros, explicit signs, large identifiers and literal words.
+Both blocks can appear together on any property write.
+
+```text
+G.NODE.SET people user1 PROPS 1 age 30 STRING_PROPS 2 zip 007 phone +8613800000000
+```
+
 ## Commands (18)
 
 | Command | Flags | Description |
 |---|---|---|
-| `G.NODE.SET key id [LABELS n l...] [PROPS n k v...] [NX \| XX] [REPLACE_PROPS]` | `write deny-oom fast` | Idempotent node upsert. |
+| `G.NODE.SET key id [LABELS n l...] [PROPS n k v...] [STRING_PROPS n k v...] [NX \| XX] [REPLACE_PROPS]` | `write deny-oom fast` | Idempotent node upsert. |
 | `G.NODE.GET key id` | `readonly fast` | Point lookup of a node's labels and properties. |
 | `G.NODE.DEL key id [id ...]` | `write` | Cascade-delete one or more nodes and their incident edges. |
 | `G.NODE.EXISTS key id` | `readonly fast` | Return `1` if node exists, `0` otherwise. |
 | `G.NODES key [CURSOR c] [COUNT n] [LABEL l]` | `readonly` | Cursor-based node scan with optional label filter. |
-| `G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Add a directed weighted bi-temporal edge; returns assigned `EdgeId`. |
+| `G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [STRING_PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Add a directed weighted bi-temporal edge; returns assigned `EdgeId`. |
 | `G.EDGE.GET key edge_id` | `readonly fast` | Retrieve an edge's endpoints, type, weight, temporal span, and properties. |
-| `G.EDGE.SET key edge_id [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [REPLACE_PROPS]` | `write deny-oom fast` | Update an existing edge's weight, temporal bounds, or properties. |
+| `G.EDGE.SET key edge_id [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [STRING_PROPS n k v...] [REPLACE_PROPS]` | `write deny-oom fast` | Update an existing edge's weight, temporal bounds, or properties. |
 | `G.EDGE.DEL key edge_id [edge_id ...]` | `write` | Physically delete one or more edges. |
 | `G.EDGE.EXPIRE key edge_id [AT ts \| *]` | `write fast` | Logically expire an edge at `ts` while preserving history. |
-| `G.EDGE.SUPERSEDE key old_edge_id src dst type [AT ts \| *] [CREATED_AT ts \| *] [WEIGHT w] [PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Requires an open-ended edge with no successor. Repeated calls on the same old edge fail. AT sets valid time and CREATED_AT defaults to execution time. |
+| `G.EDGE.SUPERSEDE key old_edge_id src dst type [AT ts \| *] [CREATED_AT ts \| *] [WEIGHT w] [PROPS n k v...] [STRING_PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Requires an open-ended edge with no successor. Repeated calls on the same old edge fail. AT sets valid time and CREATED_AT defaults to execution time. |
 | `G.NEIGHBORS key node [DIR OUT \| IN \| BOTH] [TYPES n t...] [AT ts \| CURRENT \| ALL] [LIMIT n] [WITH_PROPS]` | `readonly fast` | Filtered 1-hop neighborhood query. |
 | `G.SUBGRAPH key SEEDS n s... [DEPTH d] [DIR ...] [TYPES ...] [LABELS ...] [AT ...] [MAX_NODES n] [MAX_EDGES n]` | `readonly` | Bounded multi-seed $k$-hop BFS subgraph extraction. |
 | `G.SHORTESTPATH key src dst [DIR ...] [TYPES ...] [AT ...] [MAX_DEPTH d] [WEIGHTED]` | `readonly` | Unweighted BFS or weighted Dijkstra shortest path. |

@@ -1,5 +1,6 @@
 #include "graph_symbol.h"
 
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 
@@ -131,9 +132,10 @@ std::string PropValue::ToDisplayString() const {
     case PropType::kInt64:
       std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(data_.i64));
       return buf;
-    case PropType::kDouble:
-      std::snprintf(buf, sizeof(buf), "%.17g", data_.d);
-      return buf;
+    case PropType::kDouble: {
+      auto result = std::to_chars(buf, buf + sizeof(buf), data_.d);
+      return std::string(buf, result.ptr);
+    }
     case PropType::kString: {
       auto sv = AsString();
       return std::string(sv.data(), sv.size());

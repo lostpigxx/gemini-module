@@ -87,6 +87,20 @@ PropValue ParsePropValue(std::string_view sv) {
   return PropValue::String(sv);
 }
 
+template <class Properties>
+bool ParseProps(RedisModuleString** argv, int argc, int& i, bool strings, Properties& props) {
+  uint32_t count = 0;
+  if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &count) ||
+      !HasRemainingArgs(i + 2, argc, count, 2)) return false;
+  i += 2;
+  for (uint32_t j = 0; j < count; ++j) {
+    auto key = StrView(argv[i++]);
+    auto value = StrView(argv[i++]);
+    props.emplace_back(key, strings ? PropValue::String(value) : ParsePropValue(value));
+  }
+  return true;
+}
+
 bool ParseDirection(std::string_view sv, Direction* out) {
   if (EqIgnoreCase(sv, "OUT")) {
     *out = Direction::kOut;
@@ -162,7 +176,10 @@ void ReplyPropValue(RedisModuleCtx* ctx, const PropValue& v) {
       RedisModule_ReplyWithLongLong(ctx, v.AsInt64());
       break;
     case PropType::kDouble:
-      ReplyDoubleString(ctx, v.AsDouble());
+      {
+        auto text = v.ToDisplayString();
+        RedisModule_ReplyWithStringBuffer(ctx, text.data(), text.size());
+      }
       break;
     case PropType::kString: {
       auto sv = v.AsString();
@@ -386,17 +403,9 @@ int CmdNodeSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
       i += 2;
       for (uint32_t j = 0; j < cnt; ++j) opts.labels.push_back(StrView(argv[i++]));
-    } else if (EqIgnoreCase(tok, "PROPS")) {
-      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: PROPS requires pair count");
-      uint32_t cnt = 0;
-      if (!ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 2)) {
+    } else if (EqIgnoreCase(tok, "PROPS") || EqIgnoreCase(tok, "STRING_PROPS")) {
+      if (!ParseProps(argv, argc, i, EqIgnoreCase(tok, "STRING_PROPS"), opts.props)) {
         return RedisModule_ReplyWithError(ctx, "ERR syntax error: invalid PROPS count");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) {
-        std::string_view k = StrView(argv[i++]);
-        PropValue v = ParsePropValue(StrView(argv[i++]));
-        opts.props.emplace_back(k, std::move(v));
       }
     } else if (EqIgnoreCase(tok, "NX")) {
       opts.nx = true;
@@ -630,17 +639,9 @@ int CmdEdgeAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid CREATED_AT");
       }
       i += 2;
-    } else if (EqIgnoreCase(tok, "PROPS")) {
-      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: PROPS requires pair count");
-      uint32_t cnt = 0;
-      if (!ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 2)) {
+    } else if (EqIgnoreCase(tok, "PROPS") || EqIgnoreCase(tok, "STRING_PROPS")) {
+      if (!ParseProps(argv, argc, i, EqIgnoreCase(tok, "STRING_PROPS"), opts.props)) {
         return RedisModule_ReplyWithError(ctx, "ERR syntax error: invalid PROPS count");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) {
-        std::string_view k = StrView(argv[i++]);
-        PropValue val = ParsePropValue(StrView(argv[i++]));
-        opts.props.emplace_back(k, std::move(val));
       }
     } else if (EqIgnoreCase(tok, "AUTOCREATE")) {
       opts.autocreate = true;
@@ -767,17 +768,9 @@ int CmdEdgeSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
       opts.valid_to_ms = ts;
       i += 2;
-    } else if (EqIgnoreCase(tok, "PROPS")) {
-      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: PROPS requires pair count");
-      uint32_t cnt = 0;
-      if (!ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 2)) {
+    } else if (EqIgnoreCase(tok, "PROPS") || EqIgnoreCase(tok, "STRING_PROPS")) {
+      if (!ParseProps(argv, argc, i, EqIgnoreCase(tok, "STRING_PROPS"), opts.props)) {
         return RedisModule_ReplyWithError(ctx, "ERR syntax error: invalid PROPS count");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) {
-        std::string_view k = StrView(argv[i++]);
-        PropValue val = ParsePropValue(StrView(argv[i++]));
-        opts.props.emplace_back(k, std::move(val));
       }
     } else if (EqIgnoreCase(tok, "REPLACE_PROPS")) {
       opts.replace_props = true;
@@ -946,17 +939,9 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid WEIGHT");
       }
       i += 2;
-    } else if (EqIgnoreCase(tok, "PROPS")) {
-      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: PROPS requires pair count");
-      uint32_t cnt = 0;
-      if (!ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 2)) {
+    } else if (EqIgnoreCase(tok, "PROPS") || EqIgnoreCase(tok, "STRING_PROPS")) {
+      if (!ParseProps(argv, argc, i, EqIgnoreCase(tok, "STRING_PROPS"), opts.props)) {
         return RedisModule_ReplyWithError(ctx, "ERR syntax error: invalid PROPS count");
-      }
-      i += 2;
-      for (uint32_t j = 0; j < cnt; ++j) {
-        std::string_view k = StrView(argv[i++]);
-        PropValue val = ParsePropValue(StrView(argv[i++]));
-        opts.props.emplace_back(k, std::move(val));
       }
     } else if (EqIgnoreCase(tok, "AUTOCREATE")) {
       opts.autocreate = true;

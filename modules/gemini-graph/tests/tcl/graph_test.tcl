@@ -173,6 +173,22 @@ if {![wait_for_server $port]} {
 set fd [redis_connect 127.0.0.1 $port]
 
 # 1. Node CRUD & Upsert & Label Scan
+redis_command $fd G.NODE.SET exact a PROPS 1 price 1.10 STRING_PROPS 4 zip 007 flag true huge 18446744073709551617 nil null
+set edge [redis_command $fd G.EDGE.ADD exact a b T STRING_PROPS 1 code 1e3 AUTOCREATE]
+redis_command $fd G.EDGE.SET exact $edge STRING_PROPS 1 phone +8613800000000
+set next [redis_command $fd G.EDGE.SUPERSEDE exact $edge a b T STRING_PROPS 1 price 1.10]
+redis_command $fd RESTORE recovered 0 [redis_command $fd DUMP exact]
+set props [kv_get [redis_command $fd G.NODE.GET recovered a] props]
+foreach {k v} {zip 007 flag true huge 18446744073709551617 nil null price 1.1} {
+  assert_eq [kv_get $props $k] $v "preserve node property $k"
+}
+set props [kv_get [redis_command $fd G.EDGE.GET recovered $edge] props]
+assert_eq [kv_get $props code] 1e3 "literal exponent"
+assert_eq [kv_get $props phone] +8613800000000 "phone bytes"
+set props [kv_get [redis_command $fd G.EDGE.GET recovered $next] props]
+assert_eq [kv_get $props price] 1.10 "literal price"
+redis_command $fd DEL exact recovered
+
 assert_eq [redis_command $fd G.NODE.SET g1 alice LABELS 2 Person Engineer PROPS 2 name Alice age 30] 1 "create alice"
 assert_eq [redis_command $fd G.NODE.EXISTS g1 alice] 1 "alice exists"
 assert_eq [redis_command $fd G.NODE.SET g1 alice LABELS 1 Lead PROPS 1 age 31] 0 "upsert alice"
