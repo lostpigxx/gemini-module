@@ -1,5 +1,5 @@
 # Preload this image before disconnecting. See ci/README.md.
-ARG REDIS7_DEPS_IMAGE=gemini-module:redis7-deps-v1
+ARG REDIS7_DEPS_IMAGE=gemini-module:redis7-deps-v2
 FROM ${REDIS7_DEPS_IMAGE}
 
 COPY deps/ /opt/deps/

@@ -45,14 +45,14 @@ Copy the logs before removing a test container. UBSan findings fail instrumented
 ## Docker CI
 
 Two CI images are provided:
-- [Dockerfile.redis7](../Dockerfile.redis7) uses Ubuntu 24.04. Redis 7.2.11 and RedisBloom 2.6.25 come from `deps/`. The offline build requires a local dependency image for the target architecture. Only [dependency preparation](Dockerfile.redis7-deps) needs Ubuntu packages and the redis-py package index.
+- [Dockerfile.redis7](../Dockerfile.redis7) uses Ubuntu 24.04. Redis 7.2.11 and RedisBloom 2.6.25 come from `deps/`. The offline build requires a local dependency image for the target architecture. Only [dependency preparation](Dockerfile.redis7-deps) needs Ubuntu packages and redis-py 8.2.0. To override the mirror, pass `--build-arg BASE_IMAGE=ubuntu:24.04` to the dependency build. For repeatable offline builds, transfer the same dependency image archive. Ubuntu tags and apt packages may change between online builds.
 - [Dockerfile.valkey9](../Dockerfile.valkey9) (`Valkey 9.0.5` by default; pass `--build-arg BASE_IMAGE=valkey/valkey:9.1` for `9.1.1`): verifies full native Valkey 9 compatibility across all 7 modules.
 
 ```bash
 # Build and run the full CI suite on Redis 7.2.11
 # On a connected builder for the target architecture
-docker build -f ci/Dockerfile.redis7-deps -t gemini-module:redis7-deps-v1 .
-docker save -o redis7-deps.tar gemini-module:redis7-deps-v1
+docker build -f ci/Dockerfile.redis7-deps -t gemini-module:redis7-deps-v2 .
+docker save -o redis7-deps.tar gemini-module:redis7-deps-v2
 
 # Transfer the archive separately from the checkout. On the offline host
 docker load -i redis7-deps.tar
@@ -75,9 +75,7 @@ SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 For the Redis-only offline suite use `ENVS=redis7 OFFLINE=1 bash ci/run_all_envs.sh`.
 It fails early when the dependency image is missing. With the default settings the
 runner prepares a missing default image online. Set `REDIS7_DEPS_IMAGE` to use a
-different preloaded tag. Valkey builds still need package repositories. The
-preparation recipe uses moving package versions, so distribute the same saved
-image to reproduce a particular toolchain.
+different preloaded tag. Valkey builds still need package repositories.
 
 ### Redis 7 on Linux arm64
 

@@ -1031,7 +1031,11 @@ def orchestrate(args: argparse.Namespace) -> None:
     redis_stack_img = args.redis_stack_image
 
     if not docker_image_exists(gemini_img):
-        raise SystemExit(f"Docker image '{gemini_img}' not found. Build it with: docker build -f Dockerfile.redis7 -t {gemini_img} .")
+        raise SystemExit(
+            f"Docker image '{gemini_img}' not found. Prepare dependencies once, then build offline.\n"
+            "docker build -f ci/Dockerfile.redis7-deps -t gemini-module:redis7-deps-v2 .\n"
+            f"docker build --network=none --pull=false -f Dockerfile.redis7 -t {gemini_img} ."
+        )
 
     so_dir = "/work/build_linux"
     if not (repo_root / "build_linux" / "gemini_search.so").exists():

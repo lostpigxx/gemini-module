@@ -11,11 +11,15 @@ for env in ${ENVS:-redis7 valkey9}; do
   header "Building $env"
   set --
   if [ "$env" = redis7 ]; then
-    deps_image="${REDIS7_DEPS_IMAGE:-gemini-module:redis7-deps-v1}"
+    deps_image="${REDIS7_DEPS_IMAGE:-gemini-module:redis7-deps-v2}"
     if ! docker image inspect "$deps_image" >/dev/null 2>&1; then
-      if [ -n "${REDIS7_DEPS_IMAGE:-}" ] || [ "${OFFLINE:-0}" = 1 ] ||
-          ! docker build -f ci/Dockerfile.redis7-deps -t "$deps_image" .; then
+      if [ -n "${REDIS7_DEPS_IMAGE:-}" ] || [ "${OFFLINE:-0}" = 1 ]; then
         red "Missing Redis 7 dependency image $deps_image (see ci/README.md)"
+        FAIL=1
+        continue
+      fi
+      if ! docker build -f ci/Dockerfile.redis7-deps -t "$deps_image" .; then
+        red "Failed to build Redis 7 dependency image $deps_image (ci/Dockerfile.redis7-deps)"
         FAIL=1
         continue
       fi
