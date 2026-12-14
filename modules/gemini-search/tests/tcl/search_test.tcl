@@ -3773,7 +3773,14 @@ test_assert "FT.HYBRID RRF boosts doc matching both text and vector" {
   if {[lindex $res 1] ne "d2"} { error "Expected d2 ranked #1 by RRF overlap, got $res" }
 
   # LIMIT 0 0 returns total count only
-  set cnt [r FT.HYBRID p42hyb SEARCH "redis" VSIM @vec {$qv} KNN 3 PARAMS 2 qv $v_close LIMIT 0 0]
+  set base [list FT.HYBRID p42hyb SEARCH redis VSIM @vec {$qv} KNN 3 PARAMS 2 qv $v_close]
+  foreach invalid {{DIALECT abc} {DIALECT 0} {DIALECT -1} {DIALECT 5} {TIMEOUT 9223372036854775808}
+                   {LIMIT 0 9223372036854775808} {LIMIT 9223372036854775808 0}} {
+    if {![catch {r {*}$base {*}$invalid} err] || ![string match "*[lindex $invalid 0]*" $err]} {
+      error "expected rejection for $invalid, got $err"
+    }
+  }
+  set cnt [r {*}$base DIALECT 4 LIMIT 0 0]
   if {[llength $cnt] != 1 || [lindex $cnt 0] != 3} { error "Expected {3} for LIMIT 0 0, got $cnt" }
 
   # LIMIT 1 1 pagination (total=3, returned=1 doc)

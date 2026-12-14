@@ -3775,18 +3775,10 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   std::unordered_map<std::string, std::string> params;
 
   auto ParseLongArg = [](RedisModuleString* arg, long long& out) -> bool {
-    std::string s(ArgView(arg));
-    if (s.empty()) return false;
-    char* ep = nullptr;
-    out = std::strtoll(s.c_str(), &ep, 10);
-    return ep != s.c_str() && *ep == '\0';
+    return RedisModule_StringToLongLong(arg, &out) == REDISMODULE_OK;
   };
   auto ParseDoubleArg = [](RedisModuleString* arg, double& out) -> bool {
-    std::string s(ArgView(arg));
-    if (s.empty()) return false;
-    char* ep = nullptr;
-    out = std::strtod(s.c_str(), &ep);
-    return ep != s.c_str() && *ep == '\0' && std::isfinite(out);
+    return RedisModule_StringToDouble(arg, &out) == REDISMODULE_OK && std::isfinite(out);
   };
 
   int i = 2;
@@ -4025,7 +4017,9 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     } else if (MatchArg(kw, "DIALECT")) {
       if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR DIALECT requires value");
       long long dia = 2;
-      ParseLongArg(argv[i + 1], dia);
+      if (!ParseLongArg(argv[i + 1], dia) || dia < 1 || dia > 4) {
+        return RedisModule_ReplyWithError(ctx, "ERR DIALECT must be an integer between 1 and 4");
+      }
       opts.dialect = static_cast<int>(dia);
       opts.has_dialect = true;
       i += 2;
