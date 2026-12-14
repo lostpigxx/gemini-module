@@ -584,7 +584,7 @@ int CmdNodes(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts|*] [VALID_TO ts] [CREATED_AT ts]
+// 6. G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts|*] [VALID_TO ts|*] [CREATED_AT ts|*]
 //    [PROPS n k v ...] [AUTOCREATE]
 // ---------------------------------------------------------------------------
 int CmdEdgeAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
@@ -1805,23 +1805,23 @@ int RegisterGraphCommands(RedisModuleCtx* ctx) {
   };
 
   static const CmdDef kCmds[] = {
-      {"G.NODE.SET", CmdNodeSet, "write deny-oom fast", "write fast", -3, true},
+      {"G.NODE.SET", CmdNodeSet, "write deny-oom", "write slow", -3, true},
       {"G.NODE.GET", CmdNodeGet, "readonly fast", "read fast", 3, false},
       {"G.NODE.DEL", CmdNodeDel, "write", "write", -3, true},
       {"G.NODE.EXISTS", CmdNodeExists, "readonly fast", "read fast", 3, false},
       {"G.NODES", CmdNodes, "readonly", "read", -2, false},
       {"G.EDGE.ADD", CmdEdgeAdd, "write deny-oom fast", "write fast", -5, true},
       {"G.EDGE.GET", CmdEdgeGet, "readonly fast", "read fast", 3, false},
-      {"G.EDGE.SET", CmdEdgeSet, "write deny-oom fast", "write fast", -3, true},
+      {"G.EDGE.SET", CmdEdgeSet, "write deny-oom", "write slow", -3, true},
       {"G.EDGE.DEL", CmdEdgeDel, "write", "write", -3, true},
-      {"G.EDGE.EXPIRE", CmdEdgeExpire, "write fast", "write fast", -3, true},
-      {"G.EDGE.SUPERSEDE", CmdEdgeSupersede, "write deny-oom fast", "write fast", -6, true},
-      {"G.NEIGHBORS", CmdNeighbors, "readonly fast", "read fast", -3, false},
+      {"G.EDGE.EXPIRE", CmdEdgeExpire, "write", "write slow", -3, true},
+      {"G.EDGE.SUPERSEDE", CmdEdgeSupersede, "write deny-oom", "write slow", -6, true},
+      {"G.NEIGHBORS", CmdNeighbors, "readonly", "read slow", -3, false},
       {"G.SUBGRAPH", CmdSubgraph, "readonly", "read slow", -4, false},
       {"G.SHORTESTPATH", CmdShortestPath, "readonly", "read slow", -4, false},
       {"G.PPR", CmdPpr, "readonly", "read slow", -4, false},
-      {"G.DEGREE", CmdDegree, "readonly fast", "read fast", -3, false},
-      {"G.INFO", CmdInfo, "readonly fast", "read fast", 2, false},
+      {"G.DEGREE", CmdDegree, "readonly", "read slow", -3, false},
+      {"G.INFO", CmdInfo, "readonly", "read slow", 2, false},
       {"G.LOADCHUNK", CmdLoadChunk, "write deny-oom", "write admin", 5, true},
   };
 

@@ -15,14 +15,14 @@
 | `graph_traversal.h/.cc` | `QueryNeighbors`、多源有界 `ExtractSubgraph`、无权 BFS / 带权 Dijkstra `FindShortestPath` | 否 |
 | `graph_algo.h/.cc` | 稀疏活跃前沿 `ComputePPR`（Personalized PageRank） | 否 |
 | `graph_codec.h/.cc` | `GMGR` v1 紧凑二进制编解码器、64 KB 分块与表示无关 Canonical 128-bit Digest | 否 |
-| `graph_type.h/.cc` | `GmGraph--` RDB / AOF / `mem_usage2` / `copy2` / `free_effort2` / `defrag` / `digest` 回调 | 是 |
+| `graph_type.h/.cc` | `GmGraph--` RDB / AOF / `mem_usage2` / `copy2` / `free_effort2` / `digest` 回调。已注册的 `defrag` 直接返回，不移动图对象。 | 是 |
 | `graph_commands.h/.cc` | 18 条 `G.*` 命令、`*` 时间戳确定性复制、`KeySpecs` 与 ACL | 是 |
 | `redis_graph_module.cc` | `RedisModule_OnLoad` + `ValkeyModule_OnLoad` 双入口、`CONFIG` 与 `INFO GeminiGraph` | 是 |
 
 ## 3. 核心设计要点
 
 1. **紧凑内存与缓存友好布局**：
-   - `AdjEntry` 严格 16 字节（单条 64B Cache Line 连续装载 4 条边），内联 `neighbor`、`edge_id`、`type_id` 与 `flags`（`deleted` / `expired`）。默认 `AT CURRENT` 遍历完全无需回表 `EdgeStore`。
+   - `AdjEntry` 严格 16 字节（单条 64B Cache Line 连续装载 4 条边），内联 `neighbor`、`edge_id`、`type_id` 与 `flags`（`deleted` / `expired`）。默认 `AT CURRENT` 用内联标志判断有效期是否没有上界，不检查当前时钟。指定 `AT ts` 按左闭右开区间判断。
    - `PropValue` 严格 24 字节，支持 ≤ 15 字节内联 SSO；Label / EdgeType / Property Key 统一由 `SymbolTable` 驻留为 `uint32_t`。
    - 删边/删点采用邻接表墓碑标记 + 超过 25% 自动原地压缩，避免高频写场景内存碎片。
 2. **一等公民 Bi-Temporal 记忆模型**：
@@ -40,8 +40,10 @@
   - RDB 类型名 `GmGraph--`（`encver = 1`），使用紧凑 `GMGR` 魔数头 + 版本号，仅编码仍被引用的符号，并同步重映射标签、边类型及属性键。运行中的符号表在重载后回收旧条目。依次写入 `SymbolTable`、活跃节点表（密集重排 `NodeId`）、活跃边表（显式保留原始 `EdgeId`、端点、类型、权重、`(valid_from, valid_to, created_ms, superseded_by)` 及属性）。
   - 解码时自动重建 `OUT`/`IN` 双邻接表、`ExtIdMap`、`LabelIndex` 以及确定性最小堆 `free_edges_`，确保重载/迁移/`COPY` 后既有 `EdgeId` 引用（如 `G.EDGE.SUPERSEDE`）不失效。
 - **典型复杂度与防护上限**：
-  - 点/边 CRUD（`G.NODE.*` / `G.EDGE.*`）：均摊 $O(1)$；删点级联删除所有关联出/入边并标记墓碑。
-  - 多跳子图（`G.SUBGRAPH`）与最短路（`G.SHORTESTPATH`）：分别受 `GeminiGraph.max-depth`、`default-max-nodes`、`default-max-edges` 预算保护，防止稠密图遍历阻塞 Redis 主线程。
+  - 节点哈希查找平均为 $O(1)$，连续边槽按 ID 直接访问，稀疏边按有序表查找。删除、过期、替代边以及改变 CURRENT 状态的 `G.EDGE.SET` 可扫描源点出边表和终点入边表。仅改权重无需扫描。属性和标签的有序数组插入、删除可能移动后续元素。删点还需级联删除关联边。
+  - `G.NODE.SET` 和删点维护标签索引，每个变动标签可能移动该标签下的全部节点 ID。`G.INFO` 统计需遍历节点和边槽。`G.NEIGHBORS` 和 `G.DEGREE` 可扫描整个邻接表。
+  - `G.SUBGRAPH` 和 `G.SHORTESTPATH` 受 `GeminiGraph.max-depth` 限制。`default-max-nodes` 和 `default-max-edges` 仅为子图默认值，客户端可分别覆盖到 4294967295。高扇出查询仍可能长时间占用主线程。
+  - 新边按插入顺序追加，重载、全量同步和 `COPY` 按边 ID 重建邻接表。ID 复用后，截断结果与等长路径的选择可能改变。
   - 个性化 PageRank（`G.PPR`）：仅维护稀疏活跃前沿（active frontier），无权边走 3.3× 单位权重快路径，迭代次数受 `GeminiGraph.ppr-max-iters` 上限保护。
 - **与 `gemini-search` 的组合模式（GraphRAG）**：
   - 两者保持 0% 代码耦合：业务侧先调用 `FT.HYBRID` 召回带权重的种子实体，再通过 `G.PPR ... WEIGHTED_SEEDS` 或 `G.SUBGRAPH` 沿 Bi-Temporal 记忆图扩展多跳上下文（已由 `graph_agent_e2e_test.tcl` 端到端验证）。

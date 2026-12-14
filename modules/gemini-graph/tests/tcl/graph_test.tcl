@@ -218,6 +218,24 @@ set old_e [redis_command $fd G.EDGE.GET g1 $e0]
 assert_eq [kv_get $old_e valid_to] 2000 "old edge expired at 2000"
 assert_eq [kv_get $old_e superseded_by] $e1 "old edge superseded_by new"
 
+foreach cmd {NODE.SET EDGE.SET EDGE.EXPIRE EDGE.SUPERSEDE NEIGHBORS DEGREE INFO} {
+  set flags [lindex [redis_command $fd COMMAND INFO G.$cmd] 0 2]
+  assert_true [expr {"module" in $flags && "fast" ni $flags}] "G.$cmd omits fast flag"
+}
+set future 4102444800000
+set open_edge [redis_command $fd G.EDGE.ADD windows a b R VALID_FROM $future CREATED_AT * AUTOCREATE]
+redis_command $fd G.EDGE.ADD windows a c R VALID_TO $future AUTOCREATE
+set ending [redis_command $fd G.EDGE.ADD windows a d R AUTOCREATE]
+redis_command $fd G.EDGE.EXPIRE windows $ending AT $future
+assert_eq [kv_get [lindex [redis_command $fd G.NEIGHBORS windows a] 0] node] b "CURRENT includes future starts"
+assert_eq [redis_command $fd G.DEGREE windows a] 1 "CURRENT excludes future ends immediately"
+assert_eq [redis_command $fd G.DEGREE windows a AT [expr {$future - 1}]] 2 "AT before window boundary"
+assert_eq [redis_command $fd G.DEGREE windows a AT $future] 1 "AT uses half-open windows"
+assert_eq [kv_get [redis_command $fd G.INFO windows] expired_edge_count] 2 "INFO counts finite ends"
+redis_command $fd G.EDGE.DEL windows $open_edge
+assert_eq [redis_command $fd G.EDGE.ADD windows a e R AUTOCREATE] $open_edge "deleted edge ID reused"
+redis_command $fd DEL windows
+
 # Current neighbors: only proj_b
 set cur_nbrs [redis_command $fd G.NEIGHBORS g1 alice DIR OUT]
 assert_eq [llength $cur_nbrs] 1 "current neighbors count"
