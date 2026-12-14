@@ -148,6 +148,20 @@ static int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
+// A read must not advance the sweep direction or change persisted centroids.
+// Build at most one merged view for all arguments in this command.
+static bool PrepareReadView(RedisModuleCtx* ctx, TdigestSketch*& sketch, std::optional<TdigestSketch>& scratch) {
+  if (!sketch->NumBuffered()) return true;
+  scratch = sketch->Clone();
+  if (scratch) scratch->Compress();
+  if (!scratch || scratch->NumBuffered()) {
+    RedisModule_ReplyWithError(ctx, "ERR cannot prepare merged digest");
+    return false;
+  }
+  sketch = &*scratch;
+  return true;
+}
+
 // --- TDIGEST.QUANTILE ---
 static int CmdQuantile(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 3) return RedisModule_WrongArity(ctx);
@@ -171,6 +185,8 @@ static int CmdQuantile(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) 
     }
   }
 
+  std::optional<TdigestSketch> scratch;
+  if (!PrepareReadView(ctx, sketch, scratch)) return REDISMODULE_OK;
   RedisModule_ReplyWithArray(ctx, static_cast<long>(count));
   for (size_t i = 0; i < count; i++) {
     RedisModule_ReplyWithDouble(ctx, sketch->Quantile(qs[i]));
@@ -201,6 +217,8 @@ static int CmdCdf(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
+  std::optional<TdigestSketch> scratch;
+  if (!PrepareReadView(ctx, sketch, scratch)) return REDISMODULE_OK;
   RedisModule_ReplyWithArray(ctx, static_cast<long>(count));
   for (size_t i = 0; i < count; i++) {
     RedisModule_ReplyWithDouble(ctx, sketch->Cdf(values[i]));
@@ -231,6 +249,8 @@ static int CmdRank(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
+  std::optional<TdigestSketch> scratch;
+  if (!PrepareReadView(ctx, sketch, scratch)) return REDISMODULE_OK;
   RedisModule_ReplyWithArray(ctx, static_cast<long>(count));
   for (size_t i = 0; i < count; i++) {
     RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->Rank(values[i])));
@@ -261,6 +281,8 @@ static int CmdRevrank(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
+  std::optional<TdigestSketch> scratch;
+  if (!PrepareReadView(ctx, sketch, scratch)) return REDISMODULE_OK;
   RedisModule_ReplyWithArray(ctx, static_cast<long>(count));
   for (size_t i = 0; i < count; i++) {
     RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->RevRank(values[i])));
@@ -291,6 +313,8 @@ static int CmdByrank(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
+  std::optional<TdigestSketch> scratch;
+  if (!PrepareReadView(ctx, sketch, scratch)) return REDISMODULE_OK;
   RedisModule_ReplyWithArray(ctx, static_cast<long>(count));
   for (size_t i = 0; i < count; i++) {
     RedisModule_ReplyWithDouble(ctx, sketch->ByRank(static_cast<double>(ranks[i])));
@@ -321,6 +345,8 @@ static int CmdByrevrank(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     }
   }
 
+  std::optional<TdigestSketch> scratch;
+  if (!PrepareReadView(ctx, sketch, scratch)) return REDISMODULE_OK;
   RedisModule_ReplyWithArray(ctx, static_cast<long>(count));
   for (size_t i = 0; i < count; i++) {
     RedisModule_ReplyWithDouble(ctx, sketch->ByRevRank(static_cast<double>(ranks[i])));
@@ -350,6 +376,8 @@ static int CmdTrimmedMean(RedisModuleCtx* ctx, RedisModuleString** argv, int arg
     return RedisModule_ReplyWithError(ctx, "ERR invalid high cut quantile");
   }
 
+  std::optional<TdigestSketch> scratch;
+  if (!PrepareReadView(ctx, sketch, scratch)) return REDISMODULE_OK;
   return RedisModule_ReplyWithDouble(ctx, sketch->TrimmedMean(lowQ, highQ));
 }
 

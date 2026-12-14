@@ -539,7 +539,7 @@ test_assert "TDIGEST query commands succeed on a read-only replica" {
   file delete -force $repl_log $repl_rdb
   exec redis-server --port $repl_port --loadmodule $module_path \
     --save "" --appendonly no --dbfilename [file tail $repl_rdb] --dir /tmp \
-    --replicaof 127.0.0.1 $port --replica-read-only yes \
+    --replicaof 127.0.0.1 $port --replica-read-only yes --enable-debug-command yes \
     --logfile $repl_log --daemonize yes
 
   set rfd ""
@@ -556,6 +556,8 @@ test_assert "TDIGEST query commands succeed on a read-only replica" {
   }
   if {$rfd eq ""} { error "replica did not sync td_repl in time" }
 
+  set before [redis_command $rfd TDIGEST.INFO td_repl]
+  set digest [r DEBUG DIGEST-VALUE td_repl]
   set q50 [redis_command $rfd TDIGEST.QUANTILE td_repl 0.5]
   set cdf [redis_command $rfd TDIGEST.CDF td_repl 50]
   set rnk [redis_command $rfd TDIGEST.RANK td_repl 50]
@@ -564,7 +566,16 @@ test_assert "TDIGEST query commands succeed on a read-only replica" {
   set brr [redis_command $rfd TDIGEST.BYREVRANK td_repl 5]
   set tm [redis_command $rfd TDIGEST.TRIMMED_MEAN td_repl 0.1 0.9]
 
+  set unchanged [expr {$before eq [redis_command $rfd TDIGEST.INFO td_repl] &&
+                        $digest eq [redis_command $rfd DEBUG DIGEST-VALUE td_repl]}]
+  r TDIGEST.QUANTILE td_repl 0.25 0.5 0.75
+  set unchanged [expr {$unchanged && $digest eq [r DEBUG DIGEST-VALUE td_repl]}]
+  for {set i 0} {$i < 1000} {incr i} {lappend batch $i}
+  r TDIGEST.ADD td_repl {*}$batch
+  set synced [expr {[r WAIT 1 3000] >= 1 &&
+                    [r DEBUG DIGEST-VALUE td_repl] eq [redis_command $rfd DEBUG DIGEST-VALUE td_repl]}]
   catch {redis_command $rfd SHUTDOWN NOSAVE}
+  if {!$unchanged || !$synced} {error "read altered digest or subsequent compression"}
   catch {close $rfd}
   file delete -force $repl_log $repl_rdb
 
