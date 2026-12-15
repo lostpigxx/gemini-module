@@ -1031,6 +1031,21 @@ def test_search_cluster_phase68_golden_parity(
         finally:
             nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_MAX_SCATTER_LIMIT", "10000")
 
+        # WAND returns the full count independently of each shard's candidate cap.
+        for size in (0, 1, 5):
+            hits = nodes[0].execute_command("FT.SEARCH", "p68_hash", "@body:distributed",
+                                            "WITHSCORES", "VERBATIM", "NOCONTENT", "LIMIT", 0, size)
+            assert hits[0] == 2000 and len(hits) == 1 + size * 2, hits
+        assert nodes[0].execute_command("FT.CONFIG", "SET", "MAXSEARCHRESULTS", 2) == "OK"
+        try:
+            assert_exact_parity("deep_page_under_result_cap", [
+                "FT.SEARCH", "p68_hash", "*", "SORTBY", "sku", "NOCONTENT", "LIMIT", 10, 2])
+        finally:
+            nodes[0].execute_command("FT.CONFIG", "SET", "MAXSEARCHRESULTS", 1000000)
+        assert nodes_raw[0].execute_command(
+            "FT.SEARCH", "p68_hash", "*=>[KNN 1 @v_flat $q]", "PARAMS", 2, "q", qv42,
+            "INKEYS", 1, "p68h:0777", "NOCONTENT") == [1, b"p68h:0777"]
+
         # Cleanup Phase 68 indices
         for idx_name in ("p68_hash", "p68_json", "p68_v768"):
             assert nodes[0].execute_command("FT.DROPINDEX", idx_name) == "OK"

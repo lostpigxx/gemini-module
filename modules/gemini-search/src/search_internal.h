@@ -105,6 +105,24 @@ inline std::vector<KnnResult> KnnQueryUnfilteredLive(
   return vidx.KnnQueryEf(query, k, ef_runtime, oversample);
 }
 
+// A worker must use the entry whose schema decoded its arguments. A DROP
+// followed by CREATE can reuse the same name while a query is queued.
+inline bool IsCurrentIndex(const std::string& name, const std::shared_ptr<IndexEntry>& expected) {
+  std::shared_lock<std::shared_mutex> lock(GetIndicesMutex());
+  auto it = GetIndices().find(name);
+  return it != GetIndices().end() && it->second == expected;
+}
+
+struct ParsedQuery;
+struct QueryOptions;
+const char* DecodeKnnQuery(const IndexSpec& spec, const ParsedQuery& parsed,
+                           const std::unordered_map<std::string, std::string>& params,
+                           std::vector<float>& qvec);
+std::vector<KnnResult> RunKnnQuery(
+    const IndexEntry& entry, const ParsedQuery& parsed, const QueryOptions& qopts,
+    const std::unordered_map<std::string, std::string>& params,
+    const std::vector<float>& qvec, std::string& error, const std::vector<std::string>* inkeys = nullptr);
+
 // Reconstructs FT.CREATE / FT.ALTER field arguments from IndexSpec/FieldSpec (for SchemaSync & AOF).
 void AppendFieldSpecArgs(const FieldSpec& f, std::vector<std::string>& out);
 std::vector<std::string> BuildFtCreateArgs(const IndexSpec& spec);
@@ -213,12 +231,6 @@ bool ParseAggArgsForProfile(
     std::vector<gemini_search::PipelineStage>& stages_out,
     std::unordered_map<std::string, std::string>& params_out,
     int& dialect_inout, long long& timeout_ms_out, std::string& error_out);
-bool RunAggregateForProfile(
-    IndexEntry& entry, const std::vector<std::string>& result_ids,
-    RedisModuleString** argv, int start_arg, int argc,
-    std::vector<std::unordered_map<std::string, std::string>>& out_rows,
-    std::string& error_msg, int64_t deadline_ms = 0);
-
 // Index management commands (search_index_cmds.cc)
 int FtCreateCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc);
 int FtDropIndexCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc);

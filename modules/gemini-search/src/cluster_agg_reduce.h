@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -157,6 +158,16 @@ void ApplyAggLimit(std::vector<AggRow>& rows, long long offset, long long count)
 void ApplyAggSortby(std::vector<AggRow>& rows,
                     const std::vector<std::pair<std::string, bool>>& keys,
                     long long max_rows = -1);
+// Length-prefixed components keep arbitrary bytes (including the JSON
+// array separator) unambiguous in both local and distributed group keys.
+inline void AppendGroupKeyPart(std::string& key, std::string_view value) {
+  uint32_t len = static_cast<uint32_t>(value.size());
+  for (unsigned shift = 0; shift < 32; shift += 8) {
+    key.push_back(static_cast<char>((len >> shift) & 0xffu));
+  }
+  key.append(value);
+}
+
 void ApplyAggGroupby(std::vector<AggRow>& rows, const std::vector<std::string>& gb_fields,
                      const std::vector<ReduceOp>& reducers);
 bool ExecuteAggPipelineStages(std::vector<AggRow>& rows, const std::vector<PipelineStage>& stages,

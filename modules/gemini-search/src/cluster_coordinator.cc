@@ -2753,7 +2753,7 @@ int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& 
                               /*is_rollback=*/false, int_reply, err)) {
       return RedisModule_ReplyWithError(ctx, err.c_str());
     }
-    RedisModule_ReplicateVerbatim(ctx);
+    ReplicateDdlCommand(ctx, cmd_name, args);
     SetPersistedSchemaEpoch(mgr.AdvanceSchemaEpoch());
     mgr.BroadcastHello(ctx, /*request_reply=*/false);
     if (reply_integer) {

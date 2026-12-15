@@ -166,6 +166,8 @@ static std::vector<std::string> TokenizeImpl(
   return tokens;
 }
 
+bool TextIndex::IsStopword(const std::string& term) { return kStopWords.count(term) != 0; }
+
 std::vector<std::string> TextIndex::Tokenize(const std::string& text) {
   return TokenizeImpl(text, true);
 }

@@ -19,7 +19,7 @@ extern "C" {
 extern RedisModuleType* SearchModuleType;
 
 constexpr int kSearchEncVer = 15;
-constexpr uint64_t kSearchAuxEncVer = 3;
+constexpr uint64_t kSearchAuxEncVer = 4;
 
 void* RdbLoadSearch(RedisModuleIO* rdb, int encver);
 void RdbSaveSearch(RedisModuleIO* rdb, void* value);

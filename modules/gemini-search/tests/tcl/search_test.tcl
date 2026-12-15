@@ -5806,6 +5806,10 @@ test_assert "FT.DEL and FT.DROPINDEX DD enforce ACLs before any mutation" {
       error "Expected DB rejection for $cmd, got $msg"
     }
   }
+  if {![catch {redis_command $db1 FT.ALTER acl_docs SCHEMA ADD price NUMERIC} msg] ||
+      ![string match "*database 0*" $msg]} { error "Expected ALTER DB rejection, got $msg" }
+  # Rejection must precede any schema mutation.
+  r FT.ALTER acl_docs SCHEMA ADD price NUMERIC
   if {[redis_command $db1 GET acl:other:1] ne "untouched"} { error "Wrong DB modified" }
   redis_command $db1 DEL acl:other:1
   close $db1
@@ -5814,6 +5818,60 @@ test_assert "FT.DEL and FT.DROPINDEX DD enforce ACLs before any mutation" {
     error "DROPINDEX DD did not remove the document from both indexes"
   }
   r FT.DROPINDEX acl_other
+}
+
+test_assert "Sync and async KNN, binary replies, PARTIAL and PROFILE agree" {
+  set old_min [lindex [r FT.CONFIG GET ASYNC_MIN_DOCS] 0 1]
+  set zero [binary format f* {0 0}]
+  set id "id\x00suffix"
+  r FT.CREATE bin STOPWORDS 0 SCHEMA x TEXT n NUMERIC SORTABLE v VECTOR FLAT TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2
+  r FT.ADD bin $id PAYLOAD "p\x00q" FIELDS x before n 1 v $zero
+  r FT.ADD bin $id REPLACE PARTIAL FIELDS x "the fox\x00tail"
+  r FT.ADD bin far FIELDS x "the dog" n 2 v [binary format f* {2 0}]
+  foreach threshold {0 1} {
+    r FT.CONFIG SET ASYNC_MIN_DOCS $threshold
+    set hits [r FT.SEARCH bin {*=>[KNN 1 @v $q]} PARAMS 2 q $zero WITHPAYLOADS]
+    set attrs [lindex $hits 3]
+    if {[lindex $hits 1] ne $id || [lindex $hits 2] ne "p\x00q" ||
+        [dict get $attrs v] ne $zero || [dict get $attrs x] ne "the fox\x00tail" ||
+        [dict get $attrs n] != 1} { error "PARTIAL or binary KNN mismatch ($threshold)" }
+    if {[r FT.SEARCH bin the LIMIT 0 0] ne "2" || [r FT.SEARCH bin * SORTBY n LIMIT 0 0] ne "2"} {
+      error "STOPWORDS 0 or sorted count mismatch ($threshold)"
+    }
+    foreach query {{*=>[KNN 1 @v $q]} {@n:[1 2]=>[KNN 1 @v $q]}} {
+      set result [r FT.SEARCH bin $query INKEYS 1 far PARAMS 2 q $zero NOCONTENT]
+      if {$result ne "1 far"} { error "INKEYS after KNN ($threshold): $result" }
+    }
+    set range [r FT.SEARCH bin {@v:[VECTOR_RANGE 5 $q]=>{$YIELD_DISTANCE_AS: dist}} PARAMS 2 q $zero SORTBY n]
+    if {[dict get [lindex $range 2] dist] != 0 || [dict get [lindex $range 4] dist] != 4} {
+      error "VECTOR_RANGE distance mismatch ($threshold)"
+    }
+    set args [list {*=>[KNN 1 @v $q AS distance]} PARAMS 2 q $zero GROUPBY 0 REDUCE COUNT 0 AS count \
+                  REDUCE SUM 1 @distance AS sum]
+    set real [r FT.AGGREGATE bin {*}$args]
+    set profile [r FT.PROFILE bin AGGREGATE QUERY {*}$args]
+    foreach row [list [lindex $real 1] [lindex $profile 0 0]] {
+      if {[dict get $row count] != 1 || [dict get $row sum] != 0} { error "KNN aggregate mismatch: $row" }
+    }
+  }
+  r FT.CONFIG SET ASYNC_MIN_DOCS $old_min
+  r FT.DROPINDEX bin
+}
+
+test_assert "Custom stopwords and binary GROUPBY keys" {
+  r FT.CREATE parts STOPWORDS 1 Apple SCHEMA a TAG b TAG t TEXT
+  r FT.ADD parts p1 FIELDS a "x\x1fy" b z t "apple fox"
+  r FT.ADD parts p2 FIELDS a x b "y\x1fz" t "apple"
+  if {[r FT.SEARCH parts apple LIMIT 0 0] ne "0" || [r FT.SEARCH parts apple NOSTOPWORDS LIMIT 0 0] ne "2"} {
+    error "custom stopwords not honored"
+  }
+  foreach query {"apple fox" "fox APPLE" "@t:(apple fox)" "@t:fox @t:apple"} {
+    if {[r FT.SEARCH parts $query NOCONTENT] ne "1 p1"} { error "mixed stopword query: $query" }
+  }
+  if {[r FT.SEARCH parts "apple apple" NOCONTENT] ne "0"} { error "all-stopword query matched" }
+  set groups [r FT.AGGREGATE parts * GROUPBY 2 @a @b REDUCE COUNT 0 AS n]
+  if {[lindex $groups 0] != 2} { error "GROUPBY merged distinct tuples: $groups" }
+  r FT.DROPINDEX parts
 }
 
 # ============================================================

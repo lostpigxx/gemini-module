@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -11,7 +13,10 @@
 
 static bool g_is_loading = false;
 static bool g_is_aof_loading = false;
-static std::unordered_set<std::string> g_aof_dirty_json_keys;
+// Only replay JSON writes into indexes that existed at the time of the
+// event. A later SKIPINITIALSCAN index may reuse both name and prefix.
+using PendingJsonWrites = std::map<std::weak_ptr<IndexEntry>, std::unordered_set<std::string>, std::owner_less<>>;
+static PendingJsonWrites g_aof_dirty_json_keys;
 static std::unordered_map<std::string, int> g_pending_json_key_retries;
 static bool g_json_key_retry_timer_armed = false;
 
@@ -370,6 +375,7 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
 
     if (fspec.type == FieldType::kTag) {
       auto vals = ExtractJsonArray(raw);
+      if (vals.size() == 1 && vals.front().empty()) doc_fields.emplace(fspec.name, "");
       // On JSON, default TAG semantics treat each string as an atomic value (not split on ','),
       // so join multiple JSON array elements with ASCII Unit Separator '\x1F' unless a custom
       // non-comma SEPARATOR was explicitly configured.
@@ -385,6 +391,7 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
       }
     } else if (fspec.type == FieldType::kText) {
       auto vals = ExtractJsonArray(raw);
+      if (vals.size() == 1 && vals.front().empty()) doc_fields.emplace(fspec.name, "");
       for (auto& v : vals) {
         if (!v.empty()) {
           if (doc_fields.find(fspec.name) == doc_fields.end())
@@ -750,7 +757,8 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
         (is_json_write && entry.spec.source_type != IndexSourceType::kJson)) {
       RemoveIndexedKey(entry, key_str);
       if (g_is_aof_loading && entry.spec.source_type == IndexSourceType::kJson) {
-        g_aof_dirty_json_keys.erase(key_str);
+        auto it = g_aof_dirty_json_keys.find(entry_ptr);
+        if (it != g_aof_dirty_json_keys.end()) it->second.erase(key_str);
       }
     } else if (is_expire_set || is_persist) {
       if (!fetched_expire) {
@@ -763,7 +771,7 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
       if (is_json_write || is_generic_reindex) {
         if (g_is_aof_loading) {
           // Defer JSON.GET until LOADING_ENDED so server.loading does not reject RM_Call.
-          g_aof_dirty_json_keys.insert(key_str);
+          g_aof_dirty_json_keys[entry_ptr].insert(key_str);
         } else {
           IndexJsonKey(ctx, entry, key_str);
         }
@@ -949,7 +957,7 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
     FinishLegacySearchLoad(ctx);
     g_is_loading = false;
     g_is_aof_loading = false;
-    std::unordered_set<std::string> dirty_json;
+    PendingJsonWrites dirty_json;
     dirty_json.swap(g_aof_dirty_json_keys);
     auto& mgr = gemini_search::ClusterManager::Instance();
     mgr.SetClusterEnabled(GetClusterEnabledConfig());
@@ -1003,18 +1011,16 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
             break;
           }
         }
-        if (has_flat_vector) {
-          // Prefix-backed indices omit raw VECTOR blobs from DocumentStore; rebuild
-          // FLAT vector indices from keyspace while preserving deserialized HNSW graphs.
+        if (entry_ptr->bg_indexing) {
+          // An AUX snapshot may be partial, or incremental AOF may have
+          // scheduled a new scan. Finish exactly once against the final DB.
+          StopBackgroundIndexing(ctx, entry_ptr->spec.name);
           ScanExistingKeysPreservingHnsw(ctx, *entry_ptr);
+          has_flat_vector = false;
         }
-        if (!dirty_json.empty() &&
-            entry_ptr->spec.source_type == IndexSourceType::kJson) {
-          for (const auto& k : dirty_json) {
-            if (entry_ptr->spec.MatchesPrefix(k)) {
-              IndexJsonKey(ctx, *entry_ptr, k);
-            }
-          }
+        auto pending = dirty_json.find(entry_ptr);
+        if (pending != dirty_json.end()) {
+          for (const auto& k : pending->second) IndexJsonKey(ctx, *entry_ptr, k);
         }
         std::vector<std::string> ids;
         {
@@ -1025,6 +1031,16 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
         std::vector<std::string> missing;
         for (const auto& id : ids) {
           if (!entry_ptr->spec.MatchesPrefix(id)) continue;
+          // FLAT vectors are omitted from inline documents. Only rehydrate
+          // known members so SKIPINITIALSCAN stays effective after restart.
+          if (has_flat_vector && (pending == dirty_json.end() || !pending->second.count(id))) {
+            if (entry_ptr->spec.source_type == IndexSourceType::kJson) {
+              IndexJsonKeyInternal(ctx, *entry_ptr, id, true);
+            } else {
+              IndexHashKeyInternal(ctx, *entry_ptr, id, true);
+            }
+            continue;
+          }
           bool exists = false;
           int64_t abs_ms = GetKeyAbsExpireMs(ctx, id, &exists);
           if (!exists) {

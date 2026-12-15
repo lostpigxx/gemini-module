@@ -41,8 +41,8 @@ visibility on peers is eventual. Promotion restarts the idle interval.
 
 | Command | Flags | Description |
 |---|---|---|
-| `FT.CREATE index [ON HASH \| JSON] [PREFIX ...] [FILTER expr] SCHEMA ...` | `write deny-oom` | Create a search index and start initial/background indexing. |
-| `FT.ALTER index SCHEMA ADD field ...` | `write deny-oom` | Add new fields to an existing index schema. |
+| `FT.CREATE index [ON HASH \| JSON] [PREFIX ...] [FILTER expr] [STOPWORDS count ...] [SKIPINITIALSCAN] SCHEMA ...` | `write deny-oom` | Create an index in DB 0. Use `STOPWORDS 0` to disable the default stop list. |
+| `FT.ALTER index SCHEMA ADD field ...` | `write deny-oom` | Add new fields to an existing index schema in DB 0. |
 | `FT.DROPINDEX index [DD]` | `write` | Drop an index. `DD` requires DB 0 and write access to every indexed key. Use a single ACL selector for `DD`. Cluster-wide `DD` also requires a global write grant because the coordinator cannot check remote keys individually. |
 | `FT.INFO index` | `readonly` | Return index schema, attributes, doc/term counts, memory usage (`inverted_sz_mb`, `vector_index_sz_mb`, `doc_table_size_mb`, `total_index_memory_sz_mb`), live stats (`number_of_uses`, `dialect_stats`, `total_indexing_time`), and indexing progress (`indexing`, `percent_indexed`). |
 | `FT._LIST` | `readonly` | List all active index names. |
@@ -67,7 +67,7 @@ visibility on peers is eventual. Promotion restarts the idle interval.
 
 | Command | Flags | Description |
 |---|---|---|
-| `FT.ADD index doc_id score [PAYLOAD payload] FIELDS field value [...]` | `write deny-oom` | Directly index a document (legacy API). |
+| `FT.ADD index doc_id score [REPLACE [PARTIAL]] [PAYLOAD payload] FIELDS field value [...]` | `write deny-oom` | Directly index a document (legacy API). `PARTIAL` preserves omitted fields and the previous payload. For keyspace-backed vectors, use HSET or JSON.SET because FT.ADD cannot merge an omitted vector stored only in the source key and vector index. |
 | `FT.DEL index doc_id [DD]` | `write` | In DB 0, remove a document and delete its key with the caller’s write permission (returns `1` if deleted, `0` otherwise). |
 
 ### Autocomplete, Spellcheck, Dictionaries & Synonyms
@@ -172,6 +172,16 @@ redis-cli FT.CREATE emb_rq_fp16 ON HASH PREFIX 1 doc: SCHEMA \
 ```
 
 ## Operational Notes
+
+### Recovery and upgrades
+
+- `FT.DROPINDEX ... DD` propagates the actual key deletions and a separate index drop to replicas and AOF. This keeps replay independent of background scan progress. Older AOF records containing only the original DD command lack the exact key list. If upgrading a live primary with such a log, verify the current keys and complete an AOF rewrite before restarting.
+- Standalone snapshots taken during an initial scan use Search AUX v4. Recovery finishes the scan against the restored keyspace. Readers limited to AUX v3 cannot load these snapshots. For a downgrade, wait for all initial scans to finish and create a fresh snapshot. Completed standalone snapshots and cluster snapshots continue to use v3.
+- For completed standalone indexes, FLAT vector recovery reads existing index members so previously skipped keys stay excluded. Older snapshots have no scan progress marker. If a snapshot predates this change and was taken mid-scan, verify the document count and rebuild affected indexes from their source keys.
+
+### Query and runtime behavior
+
+- For KNN queries, `INKEYS` restricts the candidate set before ranking. The `LIMIT` window applies after ranking. `MAXSEARCHRESULTS` caps the page size, and cluster requests must also fit the configured scatter limit.
 
 - **Memory Accounting & Eviction**: All core index structures are allocated via `RedisModule_Alloc` and tracked in Redis `used_memory` / `maxmemory`. Index metadata is persisted via `aux_save2` (no bare Redis DB keys), so `allkeys-lru` / `volatile-lru` evictions cleanly remove evicted documents via keyspace callbacks without evicting index metadata, and `noeviction` safely rejects writes via `deny-oom`.
 - **AOF Rewrite (`BGREWRITEAOF`)**: Keep Redis 7's default `aof-use-rdb-preamble yes` when using `BGREWRITEAOF` so the rewritten AOF preserves `aux_save2` index metadata and HNSW graphs.

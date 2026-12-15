@@ -95,14 +95,7 @@ std::string MakeGroupKey(const AggRow& row, const std::vector<std::string>& gb_f
   for (const auto& gf : gb_fields) {
     auto fit = row.find(gf);
     std::string_view val = (fit != row.end()) ? std::string_view(fit->second) : std::string_view{};
-    uint32_t len = static_cast<uint32_t>(val.size());
-    char len_buf[4];
-    len_buf[0] = static_cast<char>(len & 0xFFu);
-    len_buf[1] = static_cast<char>((len >> 8) & 0xFFu);
-    len_buf[2] = static_cast<char>((len >> 16) & 0xFFu);
-    len_buf[3] = static_cast<char>((len >> 24) & 0xFFu);
-    key.append(len_buf, 4);
-    key.append(val.data(), val.size());
+    AppendGroupKeyPart(key, val);
   }
   return key;
 }

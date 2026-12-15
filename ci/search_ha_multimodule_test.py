@@ -17,6 +17,7 @@ Verifies:
        -> 100% parity between live DB keys and FT.SEARCH / FT.INFO.
 """
 
+from contextlib import contextmanager
 import json
 import os
 import shutil
@@ -570,6 +571,97 @@ def test_multimodule_load_order_and_concurrent_bgsave(json_so: str, search_so: s
             stop_redis(proc)
 
 
+@contextmanager
+def isolated_search(modules, directory, *options):
+    port = find_free_port()
+    proc = start_redis(port, modules, directory, list(options))
+    try:
+        client = RespClient("127.0.0.1", port)
+        try:
+            yield client.cmd
+        finally:
+            client.close()
+    finally:
+        stop_redis(proc)
+
+
+def test_drop_dd_replay(search_so: str, workdir: str) -> None:
+    # Redis does not run initial-scan timers between AOF commands. A replica
+    # replaying DD from its own partially built index would retain these keys.
+    opts = ([search_so], os.path.join(workdir, "drop_dd"), "--appendonly", "yes")
+    with isolated_search(*opts) as cmd:
+        for i in range(1100):
+            cmd("HSET", f"dd:{i}", "n", i)
+        cmd("FT.CREATE", "dd", "ON", "HASH", "PREFIX", 1, "dd:",
+            "FILTER", "@n >= 100", "SCHEMA", "n", "NUMERIC")
+        deadline = time.monotonic() + 10
+        while kv_to_dict(cmd("FT.INFO", "dd"))["indexing"]:
+            assert time.monotonic() < deadline, "initial scan did not finish"
+            time.sleep(0.01)
+        assert cmd("FT.SEARCH", "dd", "*", "LIMIT", 0, 0) == [1000]
+        assert cmd("FT.DROPINDEX", "dd", "DD") == "OK"
+        assert cmd("DBSIZE") == 100
+    with isolated_search(*opts) as cmd:
+        assert cmd("DBSIZE") == 100
+        assert cmd("EXISTS", "dd:99") == 1 and cmd("EXISTS", "dd:100") == 0
+        assert cmd("FT._LIST") == []
+    print("  PASS: AOF replay preserves exact filtered DD deletions")
+
+
+def test_aof_json_index_lifetime(json_so: str, search_so: str, workdir: str) -> None:
+    opts = ([json_so, search_so], os.path.join(workdir, "json_lifetime"), "--appendonly", "yes")
+    schema = ["ON", "JSON", "PREFIX", 1, "j:", "SKIPINITIALSCAN", "SCHEMA", "$.t", "AS", "t", "TEXT"]
+    with isolated_search(*opts) as cmd:
+        cmd("FT.CREATE", "first", *schema)
+        cmd("FT.CREATE", "second", *schema)
+        cmd("JSON.SET", "j:old", "$", '{"t":"alpha"}')
+        cmd("FT.CREATE", "scanned", "ON", "JSON", "PREFIX", 1, "j:", "SCHEMA", "$.t", "AS", "t", "TEXT")
+        cmd("FT.DROPINDEX", "second")
+        cmd("FT.CREATE", "second", *schema)
+        cmd("JSON.SET", "j:new", "$", '{"t":"beta"}')
+    with isolated_search(*opts) as cmd:
+        assert cmd("FT.SEARCH", "first", "*", "LIMIT", 0, 0) == [2]
+        assert cmd("FT.SEARCH", "scanned", "alpha", "NOCONTENT") == [1, "j:old"]
+        assert cmd("FT.SEARCH", "second", "*", "NOCONTENT") == [1, "j:new"]
+    print("  PASS: deferred JSON writes respect index lifetime during replay")
+
+
+def test_snapshot_membership(json_so: str, search_so: str, workdir: str) -> None:
+    opts = ([json_so, search_so], os.path.join(workdir, "partial_snapshot"))
+    vec = struct.pack("ff", 1, 0)
+    with isolated_search(*opts) as cmd:
+        cmd("FT.DICTADD", "words", "向量数据库")
+        cmd("FT.CREATE", "cn", "LANGUAGE", "chinese", "DICT", "words", "SCHEMA", "body", "TEXT")
+        cmd("FT.ADD", "cn", "c", "FIELDS", "body", "高性能向量数据库")
+        cmd("HSET", "flat:old", "v", vec)
+        cmd("FT.CREATE", "flat", "ON", "HASH", "PREFIX", 1, "flat:", "SKIPINITIALSCAN", "SCHEMA",
+            "v", "VECTOR", "FLAT", "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2", "INDEXMISSING",
+            "label", "TAG")
+        cmd("HSET", "flat:new", "v", vec, "label", "test")
+        cmd("FT.CREATE", "strings", "ON", "JSON", "PREFIX", 1, "json:", "SCHEMA",
+            "$.a", "AS", "a", "TAG", "INDEXEMPTY", "INDEXMISSING", "$.b", "AS", "b", "TEXT")
+        for i, raw in enumerate(['{"a":"","b":"x"}', '{"b":"x"}', '{"a":null,"b":"x"}']):
+            cmd("JSON.SET", f"json:{i}", "$", raw)
+        cmd("FT.CONFIG", "SET", "BG_INDEX_MIN_KEYS", 1)
+        cmd("FT.CONFIG", "SET", "BG_INDEX_TICK_MS", 10000)
+        for i in range(20):
+            cmd("HSET", f"bg:{i}", "x", "apple")
+        cmd("FT.CREATE", "bg", "ON", "HASH", "PREFIX", 1, "bg:", "SCHEMA", "x", "TEXT")
+        assert kv_to_dict(cmd("FT.INFO", "bg"))["indexing"] == 1
+        cmd("SAVE")
+    with isolated_search(*opts) as cmd:
+        assert cmd("FT.SEARCH", "cn", "向量数据库", "NOCONTENT") == [1, "c"]
+        assert cmd("FT.SEARCH", "bg", "apple", "LIMIT", 0, 0) == [20]
+        assert kv_to_dict(cmd("FT.INFO", "bg"))["indexing"] == 0
+        assert cmd("FT.SEARCH", "strings", "isempty(@a)", "NOCONTENT") == [1, "json:0"]
+        assert cmd("FT.SEARCH", "strings", "ismissing(@a)", "NOCONTENT") == [2, "json:1", "json:2"]
+        assert cmd("FT.SEARCH", "flat", "*=>[KNN 2 @v $q]", "PARAMS", 2, "q", vec, "NOCONTENT") == [1, "flat:new"]
+        assert cmd("FT.SEARCH", "flat", "ismissing(@v)", "NOCONTENT") == [0]
+        cmd("HDEL", "flat:new", "v")
+        assert cmd("FT.SEARCH", "flat", "ismissing(@v)", "NOCONTENT") == [1, "flat:new"]
+    print("  PASS: partial RDB scan, dictionary, JSON and skipped FLAT membership")
+
+
 def main() -> int:
     json_so = sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_json.so"
     search_so = sys.argv[2] if len(sys.argv) > 2 else "./build/gemini_search.so"
@@ -580,6 +672,9 @@ def main() -> int:
 
     workdir = tempfile.mkdtemp(prefix="gemini_ha_mm_")
     try:
+        test_drop_dd_replay(search_so, workdir)
+        test_aof_json_index_lifetime(json_so, search_so, workdir)
+        test_snapshot_membership(json_so, search_so, workdir)
         test_psync_and_live_replication(json_so, search_so, workdir)
         test_aof_rewrite_and_replay(json_so, search_so, workdir)
         test_multimodule_load_order_and_concurrent_bgsave(json_so, search_so, workdir)

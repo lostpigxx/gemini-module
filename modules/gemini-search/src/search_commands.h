@@ -105,7 +105,8 @@ bool CreateIndexFromRdb(
 void AddDocToIndicesInternal(
     IndexEntry& entry, const std::string& doc_id,
     const std::unordered_map<std::string, std::string>& fields,
-    const std::unordered_set<std::string>* skip_vector_fields = nullptr);
+    const std::unordered_set<std::string>* skip_vector_fields = nullptr,
+    const std::unordered_set<std::string>* snapshot_dict = nullptr);
 
 std::unordered_map<std::string, std::string>& GetAliases();
 std::unordered_map<std::string, SuggestDict>& GetSuggestDicts();
