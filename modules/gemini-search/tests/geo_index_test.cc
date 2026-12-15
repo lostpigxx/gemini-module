@@ -121,6 +121,14 @@ TEST(GeoIndexTest, AddAndRadiusQuery) {
   EXPECT_EQ(results[1].doc_id, "oakland");
 }
 
+TEST(GeoIndexTest, SphericalLongitudeBoundAtHighLatitude) {
+  GeoIndex idx;
+  idx.Add("east", 19.1, 61.38);
+  idx.Add("west", -19.1, 61.38);
+  EXPECT_EQ(idx.RadiusQuery(0, 60, 1050000).size(), 2u);
+  EXPECT_TRUE(idx.RadiusQuery(0, 60, 1040000).empty());
+}
+
 TEST(GeoIndexTest, EmptyIndexReturnsEmpty) {
   GeoIndex idx;
   auto results = idx.RadiusQuery(0, 0, 1000);

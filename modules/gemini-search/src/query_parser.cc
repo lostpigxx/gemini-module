@@ -2,6 +2,7 @@
 #include "stemmer.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -12,6 +13,16 @@
 #include <limits>
 #include <set>
 #include <unordered_set>
+
+void QueryOptions::SetStopwords(const IndexSpec& spec) {
+  stopwords.reset();
+  if (!spec.has_custom_stopwords) return;
+  stopwords.emplace();
+  for (auto word : spec.custom_stopwords) {
+    for (char& c : word) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    stopwords->insert(std::move(word));
+  }
+}
 
 static int64_t QueryMonotonicMs() {
   struct timespec ts;
@@ -287,6 +298,12 @@ static std::vector<std::string> EvaluateQueryImpl(
       auto hits = vidx->RangeQuery(qvec.data(), static_cast<float>(node.vec_radius));
       std::vector<std::string> ids;
       ids.reserve(hits.size());
+      auto* distances = qopts.range_distances;
+      if (distances && distances->alias.empty() && !node.vec_score_alias.empty()) {
+        distances->alias = node.vec_score_alias;
+        distances->values.reserve(hits.size());
+        for (const auto& hit : hits) distances->values.emplace(hit.doc_id, hit.score);
+      }
       for (const auto& h : hits) ids.push_back(h.doc_id);
       std::sort(ids.begin(), ids.end());
       return ids;
@@ -299,10 +316,14 @@ static std::vector<std::string> EvaluateQueryImpl(
         error_msg = "ERR field is not indexed with INDEXMISSING";
         return {};
       }
+      // Keyspace documents omit raw vectors. Their index is authoritative
+      // for valid values and is maintained on replacement, expiry and load.
+      const auto* vectors = fspec->type == FieldType::kVector && vector_indices
+                                ? vector_indices->Get(node.field_name) : nullptr;
       std::vector<std::string> ids;
       for (const auto& doc_id : doc_store.AllIds()) {
         const auto* doc = doc_store.Get(doc_id);
-        if (doc && doc->fields.find(node.field_name) == doc->fields.end()) {
+        if (doc && !doc->fields.count(node.field_name) && !(vectors && vectors->Contains(doc_id))) {
           ids.push_back(doc_id);
         }
       }
@@ -1524,17 +1545,16 @@ struct Parser {
   }
   const std::unordered_set<std::string>* custom_dict = nullptr;
   const std::unordered_map<std::string, std::string>* params = nullptr;
+  const std::unordered_set<std::string>* stopwords = nullptr;
 
-  Parser(const std::string& s, std::string& err, bool nostop = false,
-         int dia = 2,
-         const std::unordered_set<std::string>* cdict = nullptr,
-         const std::unordered_map<std::string, std::string>* pmap = nullptr)
+  Parser(const std::string& s, std::string& err, const QueryOptions& opts)
       : input(s),
         error_msg(err),
-        nostopwords(nostop),
-        dialect(dia),
-        custom_dict(cdict),
-        params(pmap) {}
+        nostopwords(opts.nostopwords),
+        dialect(opts.dialect),
+        custom_dict(opts.custom_dict),
+        params(opts.params),
+        stopwords(opts.stopwords ? &*opts.stopwords : nullptr) {}
 
   bool ResolveParam(const std::string& tok, std::string& resolved) {
     if (tok.size() >= 2 && tok[0] == '$') {
@@ -1620,11 +1640,12 @@ struct Parser {
 
   // Parse a text body (possibly multi-word) into terms with modifiers.
   // Used for @field:(term1 %term2% hel*) and bare terms.
-  void ParseTextTermsWithModifiers(const std::string& body,
+  bool ParseTextTermsWithModifiers(const std::string& body,
                                     std::vector<std::string>& terms,
                                     std::vector<TextTermModifier>& mods) {
     terms.clear();
     mods.clear();
+    bool removed_stopword = false;
     size_t i = 0;
     while (i < body.size()) {
       while (i < body.size() && (body[i] == ' ' || body[i] == '\t')) i++;
@@ -1639,11 +1660,13 @@ struct Parser {
           !mod.fuzzy_dist && !mod.is_optional) {
         // Plain term: apply stop word filter unless nostopwords
         auto filtered = (custom_dict && !custom_dict->empty())
-                            ? TextIndex::TokenizeWithDict(base, *custom_dict,
-                                                          !nostopwords)
-                            : (nostopwords ? TextIndex::TokenizeRaw(base)
-                                           : TextIndex::Tokenize(base));
+                            ? TextIndex::TokenizeWithDict(base, *custom_dict, false)
+                            : TextIndex::TokenizeRaw(base);
         for (auto& t : filtered) {
+          if (!nostopwords && (stopwords ? stopwords->count(t) : TextIndex::IsStopword(t))) {
+            removed_stopword = true;
+            continue;
+          }
           terms.push_back(std::move(t));
           mods.push_back(mod);
         }
@@ -1653,6 +1676,7 @@ struct Parser {
         mods.push_back(mod);
       }
     }
+    return removed_stopword && terms.empty();
   }
 
   // Parse a @field:{...} or @field:[...] leaf, starting at '@'
@@ -1974,7 +1998,7 @@ struct Parser {
       if (!ResolveParam(raw, raw)) return false;
       std::vector<std::string> terms;
       std::vector<TextTermModifier> mods;
-      ParseTextTermsWithModifiers(raw, terms, mods);
+      out.stopword_only = ParseTextTermsWithModifiers(raw, terms, mods);
       if (terms.size() <= 1) {
         out.type = QueryNode::Type::kTextMatch;
         out.field_name = std::move(field_name);
@@ -2103,7 +2127,7 @@ struct Parser {
       if (!ResolveParam(raw, raw)) return false;
       std::vector<std::string> terms;
       std::vector<TextTermModifier> mods;
-      ParseTextTermsWithModifiers(raw, terms, mods);
+      out.stopword_only = ParseTextTermsWithModifiers(raw, terms, mods);
       if (terms.size() <= 1) {
         out.type = QueryNode::Type::kTextMatch;
         out.field_name = "";
@@ -2184,6 +2208,13 @@ struct Parser {
       QueryNode right;
       if (!ParseUnary(right)) return false;
 
+      // A filtered term contributes no constraint. Keep one empty leaf
+      // when the entire clause consists of stopwords, so it matches nothing.
+      if (right.stopword_only) continue;
+      if (out.stopword_only) {
+        out = std::move(right);
+        continue;
+      }
       if (!AllowJoin()) return false;
       QueryNode combined;
       combined.type = QueryNode::Type::kAnd;
@@ -2361,8 +2392,7 @@ bool ParseQuery(const std::string& input, ParsedQuery& out,
     size_t fe = filter_part.find_last_not_of(" \t");
     filter_part = filter_part.substr(fs, fe - fs + 1);
 
-    Parser parser(filter_part, error_msg, qopts.nostopwords, qopts.dialect,
-                  qopts.custom_dict, qopts.params);
+    Parser parser(filter_part, error_msg, qopts);
     if (!parser.ParseOr(out.root)) return false;
     parser.SkipSpaces();
     if (parser.pos != filter_part.size()) {
@@ -2373,8 +2403,7 @@ bool ParseQuery(const std::string& input, ParsedQuery& out,
   }
 
   // No KNN — parse as regular query tree
-  Parser parser(trimmed, error_msg, qopts.nostopwords, qopts.dialect,
-                qopts.custom_dict, qopts.params);
+  Parser parser(trimmed, error_msg, qopts);
   if (!parser.ParseOr(out.root)) return false;
   parser.SkipSpaces();
   if (parser.pos != trimmed.size()) {

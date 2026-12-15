@@ -117,7 +117,6 @@ bool TryStreamingGroupBy(const IndexEntry& entry,
 
     key_buf.clear();
     for (size_t i = 0; i < n_gb; i++) {
-      if (i > 0) key_buf.push_back('\x1F');
       std::string val;
       if (gb_sort[i] && !gb_is_num[i]) {
         const auto& smap = gb_sort[i]->StringDictMap();
@@ -130,7 +129,7 @@ bool TryStreamingGroupBy(const IndexEntry& entry,
         }
       }
       cur_keys[i] = val;
-      key_buf.append(val);
+      gemini_search::AppendGroupKeyPart(key_buf, val);
     }
 
     auto git = group_map.find(key_buf);
@@ -609,6 +608,7 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
 
   QueryOptions qopts;
   qopts.max_knn_k = GetMaxSearchResults();
+  qopts.SetStopwords(entry.spec);
   qopts.language = entry.spec.language;
   qopts.dialect = req.dialect;
   qopts.max_expansions = GetMaxExpansions();
@@ -645,49 +645,21 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
       parsed.knn_score_alias.empty() ? "__vec_score" : parsed.knn_score_alias;
 
   if (parsed.has_knn) {
-    const auto* fspec = entry.spec.FindField(parsed.knn_field);
-    if (!fspec || fspec->type != FieldType::kVector) {
-      resp.ok = false;
-      resp.error_msg = "ERR KNN field is not a VECTOR field";
-      return resp;
-    }
-    auto pit = params.find(parsed.knn_param_name);
-    if (pit == params.end()) {
-      resp.ok = false;
-      resp.error_msg = "ERR KNN param not found in PARAMS";
-      return resp;
-    }
     std::vector<float> qvec;
-    if (!DecodeVectorBlob(pit->second, fspec->vector_params.dim, fspec->vector_params.data_type,
-                          qvec)) {
+    if (const auto* err = DecodeKnnQuery(entry.spec, parsed, params, qvec)) {
       resp.ok = false;
-      resp.error_msg = "ERR query vector dimension mismatch";
+      resp.error_msg = err;
       return resp;
     }
-    if (const auto* vidx = entry.vector_indices.Get(parsed.knn_field)) {
-      std::vector<KnnResult> knn_hits;
-      if (parsed.root.type != QueryNode::Type::kMatchAll) {
-        std::string ferr;
-        auto cands = EvaluateQuery(parsed.root, entry.spec, entry.doc_store, entry.tag_indices,
-                                   entry.numeric_indices, entry.text_indices, entry.geo_indices,
-                                   ferr, qopts, &entry.geoshape_indices, &params,
-                                   &entry.vector_indices, &entry.synonyms);
-        if (!ferr.empty()) {
-          resp.ok = false;
-          resp.error_msg = std::move(ferr);
-          return resp;
-        }
-        knn_hits = vidx->KnnQueryFiltered(qvec.data(), parsed.knn_k, cands, parsed.knn_ef_runtime,
-                                          parsed.knn_oversample);
-      } else {
-        knn_hits = KnnQueryUnfilteredLive(*vidx, entry.doc_store, qvec.data(), parsed.knn_k,
-                                          parsed.knn_ef_runtime, parsed.knn_oversample);
-      }
-      result_ids.reserve(knn_hits.size());
-      for (const auto& h : knn_hits) {
-        result_ids.push_back(h.doc_id);
-        knn_dists[h.doc_id] = static_cast<double>(h.score);
-      }
+    auto hits = RunKnnQuery(entry, parsed, qopts, params, qvec, resp.error_msg);
+    if (!resp.error_msg.empty()) {
+      resp.ok = false;
+      return resp;
+    }
+    result_ids.reserve(hits.size());
+    for (const auto& h : hits) {
+      result_ids.push_back(h.doc_id);
+      knn_dists[h.doc_id] = static_cast<double>(h.score);
     }
   } else {
     std::string eval_err;
@@ -1316,6 +1288,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::unordered_set<std::string> custom_dict_copy;
   {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
+    qopts.SetStopwords(entry.spec);
     qopts.language = entry.spec.language;
     qopts.dialect = parsed_opts.dialect;
     if (!entry.spec.custom_dict.empty()) {
@@ -1352,17 +1325,8 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                     : parsed.knn_score_alias;
   if (parsed.has_knn) {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-    const auto* fspec = entry.spec.FindField(parsed.knn_field);
-    if (!fspec || fspec->type != FieldType::kVector) {
-      return RedisModule_ReplyWithError(ctx, "ERR KNN field is not a VECTOR field");
-    }
-    auto pit = params.find(parsed.knn_param_name);
-    if (pit == params.end()) {
-      return RedisModule_ReplyWithError(ctx, "ERR KNN param not found in PARAMS");
-    }
-    if (!DecodeVectorBlob(pit->second, fspec->vector_params.dim,
-                          fspec->vector_params.data_type, qvec)) {
-      return RedisModule_ReplyWithError(ctx, "ERR query vector dimension mismatch");
+    if (const auto* err = DecodeKnnQuery(entry.spec, parsed, params, qvec)) {
+      return RedisModule_ReplyWithError(ctx, err);
     }
   }
 
@@ -1424,7 +1388,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
 
     GetSearchExecutor().Submit(
-        [actx, idx_str, parsed = std::move(parsed), qvec = std::move(qvec),
+        [actx, idx_str, entry_ptr, parsed = std::move(parsed), qvec = std::move(qvec),
          knn_score_field = std::move(knn_score_field),
          stages = std::move(stages), params = std::move(params),
          qopts = std::move(qopts), custom_dict_copy = std::move(custom_dict_copy)]() mutable {
@@ -1432,41 +1396,19 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
           std::string err;
           std::vector<AggRow> out_rows;
           {
-            auto eptr = GetIndexEntryShared(idx_str);
-            if (!eptr) {
-              err = "ERR index not found";
+            if (!IsCurrentIndex(idx_str, entry_ptr)) {
+              err = "ERR index changed during query";
             } else {
-              const auto& e = *eptr;
+              const auto& e = *entry_ptr;
               std::shared_lock<std::shared_mutex> idx_lk(e.Mutex());
               std::vector<std::string> result_ids;
               std::unordered_map<std::string, std::string> knn_scores;
               if (parsed.has_knn) {
-                if (const auto* vi = e.vector_indices.Get(parsed.knn_field)) {
-                  std::vector<KnnResult> knn_hits;
-                  if (parsed.root.type != QueryNode::Type::kMatchAll) {
-                    std::string ferr;
-                    auto cands = EvaluateQuery(
-                        parsed.root, e.spec, e.doc_store, e.tag_indices,
-                        e.numeric_indices, e.text_indices, e.geo_indices, ferr,
-                        qopts, &e.geoshape_indices, &params, &e.vector_indices,
-                        &e.synonyms);
-                    if (!ferr.empty()) {
-                      err = ferr;
-                    } else {
-                      knn_hits = vi->KnnQueryFiltered(qvec.data(), parsed.knn_k, cands,
-                                                      parsed.knn_ef_runtime, parsed.knn_oversample);
-                    }
-                  } else {
-                    knn_hits = KnnQueryUnfilteredLive(*vi, e.doc_store, qvec.data(), parsed.knn_k,
-                                                      parsed.knn_ef_runtime, parsed.knn_oversample);
-                  }
-                  if (err.empty()) {
-                    result_ids.reserve(knn_hits.size());
-                    for (const auto& h : knn_hits) {
-                      result_ids.push_back(h.doc_id);
-                      knn_scores[h.doc_id] = std::to_string(h.score);
-                    }
-                  }
+                auto hits = RunKnnQuery(e, parsed, qopts, params, qvec, err);
+                result_ids.reserve(hits.size());
+                for (const auto& h : hits) {
+                  result_ids.push_back(h.doc_id);
+                  knn_scores[h.doc_id] = std::to_string(h.score);
                 }
               } else {
                 bool stream_timed_out = false;
@@ -1557,27 +1499,13 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     std::vector<std::string> result_ids;
     std::unordered_map<std::string, std::string> knn_scores;
     if (parsed.has_knn) {
-      if (const auto* vidx = entry.vector_indices.Get(parsed.knn_field)) {
-        std::vector<KnnResult> knn_hits;
-        if (parsed.root.type != QueryNode::Type::kMatchAll) {
-          std::string ferr;
-          auto cands = EvaluateQuery(parsed.root, entry.spec, entry.doc_store,
-                                     entry.tag_indices, entry.numeric_indices,
-                                     entry.text_indices, entry.geo_indices, ferr,
-                                     qopts, &entry.geoshape_indices, &params,
-                                     &entry.vector_indices, &entry.synonyms);
-          if (!ferr.empty()) return ReplyQueryError(ctx, ferr.c_str());
-          knn_hits = vidx->KnnQueryFiltered(qvec.data(), parsed.knn_k, cands,
-                                            parsed.knn_ef_runtime, parsed.knn_oversample);
-        } else {
-          knn_hits = KnnQueryUnfilteredLive(*vidx, entry.doc_store, qvec.data(), parsed.knn_k,
-                                            parsed.knn_ef_runtime, parsed.knn_oversample);
-        }
-        result_ids.reserve(knn_hits.size());
-        for (const auto& h : knn_hits) {
-          result_ids.push_back(h.doc_id);
-          knn_scores[h.doc_id] = std::to_string(h.score);
-        }
+      std::string err;
+      auto hits = RunKnnQuery(entry, parsed, qopts, params, qvec, err);
+      if (!err.empty()) return ReplyQueryError(ctx, err.c_str());
+      result_ids.reserve(hits.size());
+      for (const auto& h : hits) {
+        result_ids.push_back(h.doc_id);
+        knn_scores[h.doc_id] = std::to_string(h.score);
       }
     } else {
       std::string eval_error;
@@ -1713,7 +1641,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
         RedisModule_ReplyWithMap(ctx, static_cast<long>(keys.size()));
         for (auto& k : keys) {
-          RedisModule_ReplyWithCString(ctx, k.c_str());
+          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
           ReplyAggFieldValue(ctx, row.at(k));
         }
       }
@@ -1726,7 +1654,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         auto keys = OrderAggRowKeys(row, preferred_order);
         RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
         for (auto& k : keys) {
-          RedisModule_ReplyWithCString(ctx, k.c_str());
+          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
           ReplyAggFieldValue(ctx, row.at(k));
         }
       }
@@ -1734,25 +1662,4 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   }
 
   return REDISMODULE_OK;
-}
-
-bool RunAggregateForProfile(
-    IndexEntry& entry, const std::vector<std::string>& result_ids,
-    RedisModuleString** argv, int start_arg, int argc,
-    std::vector<std::unordered_map<std::string, std::string>>& out_rows,
-    std::string& error_msg, int64_t deadline_ms) {
-  ParsedAggOptions opts;
-  if (!ParseAggPipelineAndOptions(argv, start_arg, argc, opts, error_msg)) {
-    return false;
-  }
-
-  out_rows.clear();
-  out_rows.reserve(result_ids.size());
-  for (const auto& doc_id : result_ids) {
-    if (const auto* doc = entry.doc_store.Get(doc_id)) {
-      out_rows.push_back(doc->FieldsCopy());
-    }
-  }
-
-  return ExecuteAggPipeline(out_rows, opts.stages, deadline_ms, error_msg);
 }

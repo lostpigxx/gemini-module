@@ -839,7 +839,19 @@ void AuxSaveSearch(RedisModuleIO* rdb, int when) {
   if (when != REDISMODULE_AUX_AFTER_RDB) return;
   const bool in_child = IsInForkedChild();
 
-  RedisModule_SaveUnsigned(rdb, kSearchAuxEncVer);
+  // Retain the v3 layout unless the snapshot actually needs a scan marker.
+  uint64_t aux_ver = 3;
+  if (!IsClusterRdbMode()) {
+    std::shared_lock<std::shared_mutex> lk(GetIndicesMutex(), std::defer_lock);
+    if (!in_child) lk.lock();
+    for (const auto& [name, entry] : GetIndices()) {
+      if (entry && entry->bg_indexing) {
+        aux_ver = kSearchAuxEncVer;
+        break;
+      }
+    }
+  }
+  RedisModule_SaveUnsigned(rdb, aux_ver);
 
   // 1. Aliases (sorted by alias name)
   {
@@ -968,6 +980,8 @@ void AuxSaveSearch(RedisModuleIO* rdb, int when) {
     const uint64_t has_inline_docs = cluster_mode ? 0 : 1;
     RedisModule_SaveUnsigned(rdb, has_inline_docs);
     if (has_inline_docs) {
+      // AUX v4: partial snapshots must finish their scan after the keyspace loads.
+      if (aux_ver >= 4) RedisModule_SaveUnsigned(rdb, entry.bg_indexing ? 1 : 0);
       auto all_ids = entry.doc_store.AllIds();
       std::sort(all_ids.begin(), all_ids.end());
       RedisModule_SaveUnsigned(rdb, all_ids.size());
@@ -1136,6 +1150,19 @@ int AuxLoadSearch(RedisModuleIO* rdb, int encver, int when) {
           return REDISMODULE_ERR;
         }
         if (has_inline_docs == 1) {
+          if (aux_ver >= 4) {
+            uint64_t incomplete = 0;
+            if (!SafeLoadUnsigned(rdb, incomplete) || incomplete > 1) return REDISMODULE_ERR;
+            entry->bg_indexing = incomplete != 0;
+            if (entry->bg_indexing) entry->percent_indexed = 0.0;
+          }
+          // Keep the snapshot isolated until the complete AUX stream validates.
+          // Even a missing dictionary must not fall back to a previous global one.
+          std::unordered_set<std::string> snapshot_dict;
+          if (!entry->spec.custom_dict.empty()) {
+            auto dict = loaded_terms.find(entry->spec.custom_dict);
+            if (dict != loaded_terms.end()) snapshot_dict = dict->second.Terms();
+          }
           uint64_t doc_count = 0;
           if (!SafeLoadUnsigned(rdb, doc_count) || doc_count > kMaxRdbDocs) {
             return REDISMODULE_ERR;
@@ -1170,7 +1197,7 @@ int AuxLoadSearch(RedisModuleIO* rdb, int encver, int when) {
             if (has_pl == 1) {
               entry->doc_store.SetPayload(doc_id, std::move(pl));
             }
-            AddDocToIndicesInternal(*entry, doc_id, doc_fields, skip_ptr);
+            AddDocToIndicesInternal(*entry, doc_id, doc_fields, skip_ptr, &snapshot_dict);
           }
         }
       }

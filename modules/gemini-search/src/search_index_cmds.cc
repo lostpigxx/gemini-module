@@ -577,7 +577,11 @@ bool ApplyLocalDropIndex(RedisModuleCtx* ctx, const std::vector<std::string>& ar
 
   for (const auto& doc_id : doc_ids) {
     RedisModuleString* dk = RedisModule_CreateString(ctx, doc_id.data(), doc_id.size());
-    DeleteDocumentKey(ctx, dk);
+    // Replay the exact mutations. Replicas and AOF replay can have different
+    // initial scan progress, so they must never recompute the DD set.
+    if (DeleteDocumentKey(ctx, dk) && !IsReplay(ctx)) {
+      RedisModule_Replicate(ctx, "DEL", "s", dk);
+    }
     RedisModule_FreeString(ctx, dk);
   }
   return true;
@@ -680,7 +684,7 @@ int FtDropIndexCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (!ApplyLocalDropIndex(ctx, args, mgr.IsClusterMode(), /*idempotent_missing=*/false, err)) {
     return RedisModule_ReplyWithError(ctx, err.c_str());
   }
-  RedisModule_ReplicateVerbatim(ctx);
+  ReplicateDdlCommand(ctx, "FT.DROPINDEX", args);
   if (mgr.IsClusterMode() && !is_replica_or_replay) {
     SetPersistedSchemaEpoch(mgr.AdvanceSchemaEpoch());
   }
@@ -1124,13 +1128,17 @@ int FtAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   }
   std::string payload;
   bool has_payload = false;
+  bool partial = false;
   while (arg_i < argc && !MatchArg(ArgView(argv[arg_i]), "FIELDS")) {
     auto kw = ArgView(argv[arg_i]);
     if (MatchArg(kw, "PAYLOAD") && arg_i + 1 < argc) {
       payload = ArgStr(argv[arg_i + 1]);
       has_payload = true;
       arg_i += 2;
-    } else if (MatchArg(kw, "REPLACE") || MatchArg(kw, "NOSAVE") || MatchArg(kw, "PARTIAL")) {
+    } else if (MatchArg(kw, "PARTIAL")) {
+      partial = true;
+      arg_i++;
+    } else if (MatchArg(kw, "REPLACE") || MatchArg(kw, "NOSAVE")) {
       arg_i++;
     } else if (MatchArg(kw, "LANGUAGE") && arg_i + 1 < argc) {
       arg_i += 2;
@@ -1186,6 +1194,27 @@ int FtAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   {
     std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
     std::unique_lock<std::shared_mutex> idx_lk(entry.Mutex());
+    if (partial) {
+      if (const auto* previous = entry.doc_store.Get(doc_id_str)) {
+        for (const auto& [field, value] : previous->fields) {
+          doc_fields.try_emplace(gemini_search::ToStdString(field), gemini_search::ToStdString(value));
+        }
+        if (!has_payload && previous->has_payload) {
+          payload = gemini_search::ToStdString(previous->payload);
+          has_payload = true;
+        }
+        // Keyspace-backed vectors have no raw copy in DocumentStore.
+        if (entry.spec.HasPrefixes()) {
+          for (const auto& field : entry.spec.fields) {
+            if (field.type != FieldType::kVector || doc_fields.count(field.name)) continue;
+            const auto* index = entry.vector_indices.Get(field.name);
+            if (index && index->Contains(doc_id_str)) {
+              return RedisModule_ReplyWithError(ctx, "ERR PARTIAL requires the original keyspace vector");
+            }
+          }
+        }
+      }
+    }
     RemoveDocFromIndices(entry, doc_id_str);
     entry.doc_store.Add(doc_id_str, doc_fields, std::move(payload), has_payload);
     AddDocToIndices(entry, doc_id_str, doc_fields);
@@ -1317,6 +1346,10 @@ bool ParseAlterFields(const IndexSpec& spec, const std::vector<std::string>& arg
 
 bool ApplyLocalAlter(RedisModuleCtx* ctx, const std::vector<std::string>& args,
                      std::string& err_out) {
+  if (RedisModule_GetSelectedDb(ctx) != 0) {
+    err_out = "ERR FT.ALTER requires database 0";
+    return false;
+  }
   if (args.size() < 5) {
     err_out = "ERR wrong number of arguments for 'FT.ALTER' command";
     return false;
@@ -1443,6 +1476,11 @@ bool ApplyLocalDdlCommand(RedisModuleCtx* ctx, const std::string& cmd_name,
 void ReplicateDdlCommand(RedisModuleCtx* ctx, const std::string& cmd_name,
                          const std::vector<std::string>& args) {
   if (!ctx || !RedisModule_Replicate) return;
+  if (MatchArg(cmd_name, "FT.DROPINDEX") && args.size() == 2) {
+    // ApplyLocalDropIndex already propagated each key that was deleted.
+    RedisModule_Replicate(ctx, "FT.DROPINDEX", "b", args[0].data(), args[0].size());
+    return;
+  }
   std::vector<RedisModuleString*> rms;
   rms.reserve(args.size());
   for (const auto& a : args) {

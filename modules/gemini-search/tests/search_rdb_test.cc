@@ -16,6 +16,7 @@ extern "C" {
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -540,6 +541,32 @@ TEST_F(SearchRdbTest, AuxWrongVersionRejected) {
   bad.Rewind();
   EXPECT_EQ(AuxLoadSearch(bad.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB),
             REDISMODULE_ERR);
+}
+
+TEST_F(SearchRdbTest, QueuedQueryRejectsReplacementFromSnapshot) {
+  IndexSpec spec;
+  spec.name = "queued";
+  auto& field = spec.fields.emplace_back();
+  field.name = "t";
+  field.type = FieldType::kText;
+  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {}));
+  auto original = GetIndexEntryShared(spec.name);
+  ASSERT_TRUE(IsCurrentIndex(spec.name, original));
+
+  MockRdbStream stream;
+  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  stream.Rewind();
+  SearchExecutor worker(1);
+  std::promise<void> resume;
+  auto barrier = resume.get_future().share();
+  worker.Submit([barrier, original, name = spec.name]() {
+    barrier.wait();
+    EXPECT_FALSE(IsCurrentIndex(name, original));
+  });
+  EXPECT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  resume.set_value();
+  worker.Shutdown();
+  EXPECT_TRUE(IsCurrentIndex(spec.name, GetIndexEntryShared(spec.name)));
 }
 
 TEST_F(SearchRdbTest, AuxV1BackwardCompatibility) {

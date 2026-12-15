@@ -110,7 +110,10 @@ std::vector<GeoResult> GeoIndex::RadiusQuery(double lon, double lat,
     if (cos_lat < 0.05) {
       use_grid = false;
     } else {
-      dlon_deg = dlat_deg / cos_lat + 0.01;
+      // A spherical cap can extend farther east/west than a local
+      // tangent-plane estimate. Polar caps already take the full scan.
+      double ratio = std::sin(radius_meters / kEarthRadiusMeters) / cos_lat;
+      dlon_deg = std::asin(std::min(1.0, ratio)) / kDegToRad + 0.01;
       if (dlon_deg > 20.0) use_grid = false;
     }
   }

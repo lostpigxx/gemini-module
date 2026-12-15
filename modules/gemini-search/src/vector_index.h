@@ -105,6 +105,7 @@ class VectorIndexBase {
  public:
   virtual ~VectorIndexBase() = default;
   virtual void Add(const std::string& doc_id, const float* data) = 0;
+  virtual bool Contains(const std::string& doc_id) const = 0;
   virtual bool Remove(const std::string& doc_id) = 0;
   virtual std::vector<KnnResult> KnnQuery(const float* query, size_t k) const = 0;
   virtual std::vector<KnnResult> KnnQueryEf(const float* query, size_t k,
@@ -151,6 +152,7 @@ class FlatVectorIndex : public VectorIndexBase {
                   VectorRerankType rerank = VectorRerankType::kNone,
                   size_t bq_oversample = 4);
   void Add(const std::string& doc_id, const float* data) override;
+  bool Contains(const std::string& doc_id) const override { return id_to_idx_.count(doc_id) != 0; }
   bool Remove(const std::string& doc_id) override;
   std::vector<KnnResult> KnnQuery(const float* query, size_t k) const override;
   std::vector<KnnResult> KnnQueryEf(const float* query, size_t k,

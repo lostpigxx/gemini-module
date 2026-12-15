@@ -11,7 +11,10 @@
 #include "vector_index.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct TextTermModifier {
@@ -46,6 +49,7 @@ struct QueryNode {
   std::vector<std::string> text_terms;
   std::vector<TextTermModifier> text_term_mods;
   bool is_phrase = false;
+  bool stopword_only = false;
 
   double range_min = 0;
   double range_max = 0;
@@ -80,6 +84,11 @@ struct ParsedQuery {
 
 enum class ScorerType { kBm25, kTfIdf, kTfIdfDocNorm, kDismax, kDocScore };
 
+struct RangeDistances {
+  std::string alias;
+  std::unordered_map<std::string, float> values;
+};
+
 struct QueryOptions {
   bool nostopwords = false;
   std::vector<std::string> infields;
@@ -99,6 +108,10 @@ struct QueryOptions {
   // Optional PARAMS map for $param substitution in TEXT/NUMERIC/TAG/GEO/KNN queries
   const std::unordered_map<std::string, std::string>* params = nullptr;
   size_t max_knn_k = 1000000;
+  RangeDistances* range_distances = nullptr;
+  std::optional<std::unordered_set<std::string>> stopwords;
+
+  void SetStopwords(const IndexSpec& spec);
 };
 
 struct LocalFieldBm25Stats {

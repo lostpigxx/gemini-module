@@ -277,6 +277,7 @@ class TextIndex {
   size_t PhoneticMapSize() const { return phonetic_map_.size(); }
   void Clear();
 
+  static bool IsStopword(const std::string& term);
   static std::vector<std::string> Tokenize(const std::string& text);
   static std::vector<std::string> Tokenize(const std::string& text,
                                             const std::vector<std::string>& stopwords);

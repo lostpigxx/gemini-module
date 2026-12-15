@@ -1,7 +1,9 @@
 #include "search_internal.h"
 #include "expr_engine.h"
 #include "hnsw_index.h"
+#include "query_parser.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -401,6 +403,55 @@ void ClearAllGlobalState() {
   }
 }
 
+const char* DecodeKnnQuery(const IndexSpec& spec, const ParsedQuery& parsed,
+                           const std::unordered_map<std::string, std::string>& params,
+                           std::vector<float>& qvec) {
+  const auto* field = spec.FindField(parsed.knn_field);
+  if (!field) return "ERR KNN field not in schema";
+  if (field->type != FieldType::kVector) return "ERR KNN field is not a VECTOR field";
+  auto pit = params.find(parsed.knn_param_name);
+  if (pit == params.end()) return "ERR KNN param not found in PARAMS";
+  if (!DecodeVectorBlob(pit->second, field->vector_params.dim, field->vector_params.data_type, qvec)) {
+    return "ERR query vector dimension mismatch";
+  }
+  return nullptr;
+}
+
+// Caller holds the index read lock. All restrictions must be applied before
+// selecting the nearest neighbors, including when the filter is just INKEYS.
+std::vector<KnnResult> RunKnnQuery(
+    const IndexEntry& entry, const ParsedQuery& parsed, const QueryOptions& qopts,
+    const std::unordered_map<std::string, std::string>& params,
+    const std::vector<float>& qvec, std::string& error, const std::vector<std::string>* inkeys) {
+  const auto* index = entry.vector_indices.Get(parsed.knn_field);
+  if (!index) return {};
+  std::vector<std::string> candidates;
+  if (parsed.root.type != QueryNode::Type::kMatchAll) {
+    candidates = EvaluateQuery(parsed.root, entry.spec, entry.doc_store, entry.tag_indices,
+                               entry.numeric_indices, entry.text_indices, entry.geo_indices, error,
+                               qopts, &entry.geoshape_indices, &params, &entry.vector_indices, &entry.synonyms);
+    if (!error.empty()) return {};
+    if (inkeys) {
+      std::unordered_set<std::string> allowed(inkeys->begin(), inkeys->end());
+      std::erase_if(candidates, [&](const auto& id) { return !allowed.count(id); });
+    }
+  } else if (inkeys) {
+    const auto now = DocumentStore::CurrentEpochMs();
+    std::unordered_set<std::string> seen;
+    for (const auto& id : *inkeys) {
+      if (entry.doc_store.Contains(id) && !entry.doc_store.IsExpired(id, now) && seen.insert(id).second) {
+        candidates.push_back(id);
+      }
+    }
+  } else {
+    return KnnQueryUnfilteredLive(*index, entry.doc_store, qvec.data(), parsed.knn_k,
+                                  parsed.knn_ef_runtime, parsed.knn_oversample);
+  }
+  if (candidates.empty()) return {};
+  return index->KnnQueryFiltered(qvec.data(), parsed.knn_k, candidates,
+                                 parsed.knn_ef_runtime, parsed.knn_oversample);
+}
+
 void AppendFieldSpecArgs(const FieldSpec& f, std::vector<std::string>& out) {
   if (!f.json_path.empty()) {
     out.push_back(f.json_path);
@@ -627,7 +678,8 @@ void RemoveDocFromIndices(IndexEntry& entry,
 void AddDocToIndicesInternal(
     IndexEntry& entry, const std::string& doc_id,
     const std::unordered_map<std::string, std::string>& fields,
-    const std::unordered_set<std::string>* skip_vector_fields) {
+    const std::unordered_set<std::string>* skip_vector_fields,
+    const std::unordered_set<std::string>* snapshot_dict) {
   auto t0 = std::chrono::steady_clock::now();
   for (auto& [fname, fval] : fields) {
     const auto* fspec = entry.spec.FindField(fname);
@@ -674,8 +726,8 @@ void AddDocToIndicesInternal(
         }
       }
       std::unordered_set<std::string> cdict_copy;
-      const std::unordered_set<std::string>* cdict = nullptr;
-      if (!entry.spec.custom_dict.empty()) {
+      const auto* cdict = snapshot_dict;
+      if (!cdict && !entry.spec.custom_dict.empty()) {
         std::shared_lock<std::shared_mutex> dlk(g_term_dicts_mutex);
         auto dit = g_term_dicts.find(entry.spec.custom_dict);
         if (dit != g_term_dicts.end()) {
