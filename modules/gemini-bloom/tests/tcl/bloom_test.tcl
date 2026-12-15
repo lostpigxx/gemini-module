@@ -332,6 +332,39 @@ test_assert "Creation and header loads respect remaining maxmemory" {
   r DEL dst
   r TOPK.LOADCHUNK dst 0 $tk
   r DEL dst
+
+  # P2-9: TDIGEST.MERGE must also enforce remaining maxmemory on new key and OVERRIDE
+  r DEL td_budget_src td_budget_new td_budget_ov
+  r TDIGEST.CREATE td_budget_src COMPRESSION 20000
+  set batch {}
+  for {set i 1} {$i <= 30000} {incr i} {
+    lappend batch $i
+    if {[llength $batch] == 1000} {
+      r TDIGEST.ADD td_budget_src {*}$batch
+      set batch {}
+    }
+  }
+  r TDIGEST.CREATE td_budget_ov COMPRESSION 10
+  r TDIGEST.ADD td_budget_ov 42
+  regexp {used_memory:([0-9]+)} [r INFO memory] -> used2
+  r CONFIG SET maxmemory [expr {$used2 + 300000}]
+  set rc2 [catch {
+    if {![catch {r TDIGEST.MERGE td_budget_new 1 td_budget_src} msg1] ||
+        ![string match "OOM*" $msg1] || [r EXISTS td_budget_new]} {
+      error "TDIGEST.MERGE new key expected OOM and no key, got $msg1"
+    }
+    if {![catch {r TDIGEST.MERGE td_budget_ov 1 td_budget_src OVERRIDE} msg2] ||
+        ![string match "OOM*" $msg2]} {
+      error "TDIGEST.MERGE OVERRIDE expected OOM, got $msg2"
+    }
+    if {abs(double([r TDIGEST.MIN td_budget_ov]) - 42.0) > 1e-9 ||
+        abs(double([r TDIGEST.MAX td_budget_ov]) - 42.0) > 1e-9} {
+      error "TDIGEST.MERGE OVERRIDE mutated existing key on OOM"
+    }
+  } failure2]
+  r CONFIG SET maxmemory 0
+  r DEL td_budget_src td_budget_new td_budget_ov
+  if {$rc2} {error $failure2}
 }
 
 puts "=== BF.RESERVE ==="
@@ -2243,6 +2276,79 @@ test_assert "BF error rate round-trips across CONFIG REWRITE and restart (P1-4)"
     file delete -force $cfg_dir
     if {$failed} { return -options $opts $err }
   }
+}
+
+test_assert "Native CONFIG REWRITE takes precedence over legacy loadmodule args (P2-10)" {
+  global module_path
+
+  # Case 1: Only legacy args -> legacy values apply
+  # Case 2: Native CONFIG SET + CONFIG REWRITE -> native overrides legacy on restart
+  # Case 3: Restoring to built-in default (100) + CONFIG REWRITE -> stays 100 on restart
+  set cfg_dir [file join $::test_dir cfg_p2_10]
+  file delete -force $cfg_dir
+  file mkdir $cfg_dir
+  set conf [file join $cfg_dir redis.conf]
+  set f [open $conf w]
+  puts $f "loadmodule $module_path INITIAL_SIZE 42 CF_MAX_EXPANSIONS 15"
+  puts $f "save \"\""
+  close $f
+
+  set fd1 ""
+  set fd2 ""
+  set fd3 ""
+  set failed [catch {
+    # Boot 1: only legacy args
+    set p1 [find_free_port]
+    set fd1 [start_redis_with_conf $conf $p1 $cfg_dir]
+    set bf1 [lindex [redis_command $fd1 CONFIG GET GeminiBloom.bf-initial-size] 1]
+    set cf1 [lindex [redis_command $fd1 CONFIG GET GeminiBloom.cf-max-expansions] 1]
+    if {$bf1 != 42 || $cf1 != 15} {
+      error "Legacy-only boot mismatch: bf=$bf1 cf=$cf1"
+    }
+    # Override via native CONFIG SET and CONFIG REWRITE
+    redis_command $fd1 CONFIG SET GeminiBloom.bf-initial-size 87
+    redis_command $fd1 CONFIG SET GeminiBloom.cf-max-expansions 25
+    redis_command $fd1 CONFIG REWRITE
+    catch {redis_command $fd1 SHUTDOWN NOSAVE}
+    close $fd1
+    set fd1 ""
+    after 200
+
+    # Boot 2: both legacy args and rewritten native configs present -> native must win
+    set p2 [find_free_port]
+    set fd2 [start_redis_with_conf $conf $p2 $cfg_dir]
+    set bf2 [lindex [redis_command $fd2 CONFIG GET GeminiBloom.bf-initial-size] 1]
+    set cf2 [lindex [redis_command $fd2 CONFIG GET GeminiBloom.cf-max-expansions] 1]
+    if {$bf2 != 87 || $cf2 != 25} {
+      error "Native-over-legacy boot mismatch: bf=$bf2 (exp 87) cf=$cf2 (exp 25)"
+    }
+    # Restore to built-in default (100 / 32) and rewrite -> must NOT revert to legacy (42 / 15)
+    redis_command $fd2 CONFIG SET GeminiBloom.bf-initial-size 100
+    redis_command $fd2 CONFIG SET GeminiBloom.cf-max-expansions 32
+    redis_command $fd2 CONFIG REWRITE
+    catch {redis_command $fd2 SHUTDOWN NOSAVE}
+    close $fd2
+    set fd2 ""
+    after 200
+
+    # Boot 3: restored built-in defaults must persist over legacy args
+    set p3 [find_free_port]
+    set fd3 [start_redis_with_conf $conf $p3 $cfg_dir]
+    set bf3 [lindex [redis_command $fd3 CONFIG GET GeminiBloom.bf-initial-size] 1]
+    set cf3 [lindex [redis_command $fd3 CONFIG GET GeminiBloom.cf-max-expansions] 1]
+    if {$bf3 != 100 || $cf3 != 32} {
+      error "Restored built-in default mismatch: bf=$bf3 (exp 100) cf=$cf3 (exp 32)"
+    }
+    catch {redis_command $fd3 SHUTDOWN NOSAVE}
+    close $fd3
+    set fd3 ""
+  } err opts]
+  catch {if {$fd1 ne ""} { redis_command $fd1 SHUTDOWN NOSAVE; close $fd1 }}
+  catch {if {$fd2 ne ""} { redis_command $fd2 SHUTDOWN NOSAVE; close $fd2 }}
+  catch {if {$fd3 ne ""} { redis_command $fd3 SHUTDOWN NOSAVE; close $fd3 }}
+  after 150
+  file delete -force $cfg_dir
+  if {$failed} { return -options $opts $err }
 }
 
 # ============================================================

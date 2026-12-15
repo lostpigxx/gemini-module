@@ -145,56 +145,18 @@ proc find_free_port {} {
   return $port
 }
 
-proc start_redis {module_path port} {
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile /tmp/cms_tcl_test.log \
-      --dbfilename cms_tcl_test.rdb \
-      --dir /tmp \
-      --enable-debug-command yes \
-      --repl-diskless-sync-delay 0 \
-      --loadmodule $module_path
-  }
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      return
-    }
-    after 100
-  }
-  catch {
-    set f [open /tmp/cms_tcl_test.log r]
-    puts "Redis log:\n[read $f]"
-    close $f
-  }
-  error "redis-server failed to start on port $port"
-}
+set test_dir "/tmp/cms_tcl_test_[pid]"
+file delete -force $test_dir
+file mkdir $test_dir
 
-proc wait_redis_ready {host port} {
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {
-      set fd [redis_connect $host $port]
-      set pong [redis_command $fd PING]
-      close $fd
-      set pong
-    } result] && $result eq "PONG"} {
-      return
-    }
-    catch {close $fd}
-    after 100
-  }
-  error "redis-server did not become ready on port $port"
-}
+source [file join [file dirname [info script]] server_helpers.tcl]
 
 proc stop_redis {fd} {
+  global test_dir
   catch {redis_command $fd SHUTDOWN NOSAVE}
   catch {close $fd}
   after 200
-  file delete -force /tmp/cms_tcl_test.rdb
-  file delete -force /tmp/cms_tcl_test.log
+  catch {file delete -force $test_dir}
 }
 
 # ============================================================
@@ -222,9 +184,7 @@ puts "Module: $module_path"
 
 set port [find_free_port]
 puts "Starting redis-server on port $port..."
-start_redis $module_path $port
-wait_redis_ready localhost $port
-set redis_fd [redis_connect localhost $port]
+set redis_fd [start_redis $port $::test_dir cms_tcl_test.rdb]
 puts "Connected.\n"
 
 # ============================================================
@@ -524,48 +484,37 @@ test_error "CMS.LOADCHUNK cursor > 0 out of bounds slice" {
 
 test_assert "CMS AOF rewrite and reload via CMS.LOADCHUNK (single & multi chunk)" {
   set aof_port [find_free_port]
-  set aof_dir "/tmp/cms_aof_${aof_port}"
+  set aof_dir [file join $::test_dir "aof_${aof_port}"]
   file delete -force $aof_dir
   file mkdir $aof_dir
-  exec redis-server --port $aof_port --loadmodule $module_path \
-    --save "" --appendonly yes --aof-use-rdb-preamble no --dir $aof_dir \
-    --enable-debug-command yes \
-    --logfile "$aof_dir/redis.log" --daemonize yes
+  set afd [start_redis $aof_port $aof_dir aof.rdb \
+    --save "" --appendonly yes --aof-use-rdb-preamble no]
+  set failed [catch {
+    # Small sketch -> single-chunk CMS.LOADCHUNK (argc==3)
+    redis_command $afd CMS.INITBYDIM cms_small 100 3
+    redis_command $afd CMS.INCRBY cms_small alpha 7 beta 13
+    # Large sketch (width*depth*4 > 1MB) -> multi-chunk CMS.LOADCHUNK (argc==4)
+    redis_command $afd CMS.INITBYDIM cms_large 65536 5
+    redis_command $afd CMS.INCRBY cms_large bigkey 99
 
-  set afd ""
-  for {set i 0} {$i < 50} {incr i} {
-    after 100
-    if {![catch {set afd [redis_connect 127.0.0.1 $aof_port]}]} {
-      if {![catch {set pong [redis_command $afd PING]}] && $pong eq "PONG"} { break }
-      close $afd
-      set afd ""
+    redis_command $afd BGREWRITEAOF
+    for {set i 0} {$i < 100} {incr i} {
+      after 50
+      set pinfo [redis_command $afd INFO persistence]
+      if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
     }
-  }
-  if {$afd eq ""} { error "failed to start AOF test server" }
 
-  # Small sketch -> single-chunk CMS.LOADCHUNK (argc==3)
-  redis_command $afd CMS.INITBYDIM cms_small 100 3
-  redis_command $afd CMS.INCRBY cms_small alpha 7 beta 13
-  # Large sketch (width*depth*4 > 1MB) -> multi-chunk CMS.LOADCHUNK (argc==4)
-  redis_command $afd CMS.INITBYDIM cms_large 65536 5
-  redis_command $afd CMS.INCRBY cms_large bigkey 99
-
-  redis_command $afd BGREWRITEAOF
-  for {set i 0} {$i < 100} {incr i} {
-    after 50
-    set pinfo [redis_command $afd INFO persistence]
-    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
-  }
-
-  redis_command $afd DEBUG LOADAOF
-  set q1 [redis_command $afd CMS.QUERY cms_small alpha]
-  set q2 [redis_command $afd CMS.QUERY cms_small beta]
-  set q3 [redis_command $afd CMS.QUERY cms_large bigkey]
-  set minfo [redis_command $afd INFO modules]
-
+    redis_command $afd DEBUG LOADAOF
+    set q1 [redis_command $afd CMS.QUERY cms_small alpha]
+    set q2 [redis_command $afd CMS.QUERY cms_small beta]
+    set q3 [redis_command $afd CMS.QUERY cms_large bigkey]
+    set minfo [redis_command $afd INFO modules]
+  } err opts]
   catch {redis_command $afd SHUTDOWN NOSAVE}
   catch {close $afd}
+  after 150
   file delete -force $aof_dir
+  if {$failed} { return -options $opts $err }
 
   if {$q1 != 7 || $q2 != 13 || $q3 != 99} {
     error "AOF reload mismatch: q1=$q1 q2=$q2 q3=$q3"
@@ -592,6 +541,5 @@ if {$test_failed > 0} {
 }
 
 stop_redis $redis_fd
-file delete -force /tmp/cms_tcl_test.rdb
 
 exit [expr {$test_failed != 0}]

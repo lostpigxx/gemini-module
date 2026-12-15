@@ -150,7 +150,8 @@ bool TdigestSketch::EnsureBufferCapacity(uint32_t needed) {
   uint32_t newCap = bufferCapacity_ == 0 ? 64 : bufferCapacity_;
   while (newCap < needed && newCap <= (kTdigestMaxCentroids >> 1)) newCap *= 2;
   if (newCap < needed) newCap = needed;
-  auto* newBuf = static_cast<Centroid*>(RMRealloc(buffer_, sizeof(Centroid) * newCap));
+  auto* newBuf = static_cast<Centroid*>(
+      RMReallocSized(buffer_, sizeof(Centroid) * bufferCapacity_, sizeof(Centroid) * newCap));
   if (!newBuf) return false;
   buffer_ = newBuf;
   bufferCapacity_ = newCap;
@@ -164,10 +165,12 @@ bool TdigestSketch::EnsureCentroidCapacity(uint32_t needed) {
   uint32_t newCap = centroidCapacity_ == 0 ? 64 : centroidCapacity_;
   while (newCap < needed && newCap <= (kTdigestMaxCentroids >> 1)) newCap *= 2;
   if (newCap < needed) newCap = needed;
-  auto* newArr = static_cast<Centroid*>(RMRealloc(centroids_, sizeof(Centroid) * newCap));
+  auto* newArr = static_cast<Centroid*>(
+      RMReallocSized(centroids_, sizeof(Centroid) * centroidCapacity_, sizeof(Centroid) * newCap));
   if (!newArr) return false;
   centroids_ = newArr;
-  auto* newPrefix = static_cast<double*>(RMRealloc(prefixWeights_, sizeof(double) * newCap));
+  auto* newPrefix = static_cast<double*>(
+      RMReallocSized(prefixWeights_, sizeof(double) * centroidCapacity_, sizeof(double) * newCap));
   if (!newPrefix) return false;
   prefixWeights_ = newPrefix;
   centroidCapacity_ = newCap;
@@ -263,14 +266,14 @@ bool TdigestSketch::FlushInto(TdigestSketch& dest, std::span<const double> added
   std::sort(pending, pending + n, less);
   auto* merged = static_cast<Centroid*>(RMAlloc(count * sizeof(Centroid)));
   if (!merged) {
-    RMFree(pending);
+    RMFreeSized(pending, n * sizeof(Centroid));
     return false;
   }
   if (numCentroids_) std::merge(centroids_, centroids_ + numCentroids_, pending, pending + n, merged, less);
   else std::memcpy(merged, pending, n * sizeof(Centroid));
-  RMFree(pending);
+  RMFreeSized(pending, n * sizeof(Centroid));
   const bool ok = dest.RebuildFromSorted(merged, count, mergedWeight_ + unmergedWeight_ + added.size());
-  RMFree(merged);
+  RMFreeSized(merged, count * sizeof(Centroid));
   if (!ok) return false;
   dest.min_ = lo;
   dest.max_ = hi;
@@ -406,7 +409,7 @@ bool TdigestSketch::Compress() {
              [](const Centroid& a, const Centroid& b) { return a.mean < b.mean; });
 
   bool ok = RebuildFromSorted(merged, totalCount, totalWeight);
-  RMFree(merged);
+  RMFreeSized(merged, sizeof(Centroid) * totalCount);
   if (!ok) return false;
 
   numBuffered_ = 0;
@@ -467,7 +470,7 @@ bool TdigestSketch::Merge(std::span<const TdigestSketch* const> sources) {
   }
 
   if (!std::isfinite(totalWeight)) {
-    RMFree(points);
+    RMFreeSized(points, sizeof(Centroid) * total);
     return false;
   }
 
@@ -475,7 +478,7 @@ bool TdigestSketch::Merge(std::span<const TdigestSketch* const> sources) {
             [](const Centroid& a, const Centroid& b) { return a.mean < b.mean; });
 
   bool ok = RebuildFromSorted(points, pos, totalWeight);
-  RMFree(points);
+  RMFreeSized(points, sizeof(Centroid) * total);
   if (!ok) return false;
 
   numBuffered_ = 0;

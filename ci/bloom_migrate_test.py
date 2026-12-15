@@ -49,7 +49,7 @@ def detect_protocol(port):
 
 
 def start_redis(module_path, port, rdb_dir, dbfilename="migrate.rdb"):
-    logfile = f"/tmp/redis_migrate_{port}.log"
+    logfile = os.path.join(rdb_dir, f"redis_migrate_{port}.log")
     log_fh = open(logfile, "w")
     proc = subprocess.Popen(
         [
@@ -68,17 +68,32 @@ def start_redis(module_path, port, rdb_dir, dbfilename="migrate.rdb"):
     )
     log_fh.close()
     for _ in range(200):
-        time.sleep(0.1)
+        if proc.poll() is not None:
+            with open(logfile) as f:
+                print(f.read(), file=sys.stderr)
+            return None, logfile
         try:
-            s = socket.create_connection(("127.0.0.1", port), timeout=1)
-            s.close()
-            return proc, logfile
-        except OSError:
-            if proc.poll() is not None:
-                with open(logfile) as f:
-                    print(f.read(), file=sys.stderr)
+            r = redis.Redis(host="127.0.0.1", port=port, decode_responses=True,
+                            socket_connect_timeout=1, socket_timeout=1)
+            if r.ping():
+                info = r.info("server")
+                r.close()
+                if info.get("process_id") == proc.pid:
+                    return proc, logfile
+                print(f"  ERROR: port {port} owned by PID {info.get('process_id')}, "
+                      f"expected {proc.pid}", file=sys.stderr)
+                proc.kill()
+                proc.wait()
                 return None, logfile
+            r.close()
+        except (redis.RedisError, OSError):
+            pass
+        time.sleep(0.1)
     proc.kill()
+    proc.wait()
+    if os.path.exists(logfile):
+        with open(logfile) as f:
+            print(f.read(), file=sys.stderr)
     return None, logfile
 
 
@@ -208,6 +223,12 @@ def snapshot_results(r, corpus):
     return results
 
 
+# BF.INFO fields that are allowed to differ across implementations because they
+# include implementation-specific struct/allocator overhead rather than logical
+# filter state. Every other field must match identically after RDB migration.
+ALLOWED_INFO_DIFF_FIELDS = frozenset({"Size"})
+
+
 def compare_results(src_results, dst_results, direction):
     total = 0
     mismatch_exists = 0
@@ -233,9 +254,14 @@ def compare_results(src_results, dst_results, direction):
                     print(f"  MISMATCH {key} {query[:60]}: "
                           f"src={src_val} dst={dst_val}")
 
-        if src_entry["info"] and dst_entry["info"]:
-            for field in ["Capacity", "Number of filters",
-                          "Number of items inserted", "Expansion rate"]:
+        if not src_entry["info"] or not dst_entry["info"]:
+            mismatch_info += 1
+            print(f"  INFO MISSING {key}: src={src_entry['info']} dst={dst_entry['info']}")
+        else:
+            all_fields = set(src_entry["info"].keys()) | set(dst_entry["info"].keys())
+            for field in sorted(all_fields):
+                if field in ALLOWED_INFO_DIFF_FIELDS:
+                    continue
                 sv = src_entry["info"].get(field)
                 dv = dst_entry["info"].get(field)
                 if sv != dv:
@@ -243,7 +269,7 @@ def compare_results(src_results, dst_results, direction):
                     print(f"  INFO MISMATCH {key} {field}: "
                           f"src={sv} dst={dv}")
 
-    ok = mismatch_exists == 0 and false_negatives == 0
+    ok = mismatch_exists == 0 and false_negatives == 0 and mismatch_info == 0
     status = "PASS" if ok else "FAIL"
     print(f"  [{status}] {direction}: {total} comparisons, "
           f"{mismatch_exists} exists mismatches "
@@ -260,8 +286,8 @@ def run_direction(src_module, dst_module, src_name, dst_name,
     port_src = find_free_port()
     proc_src, log_src = start_redis(src_module, port_src, rdb_dir)
     if not proc_src:
-        print(f"  SKIP: {src_name} failed to start (check {log_src})")
-        return None
+        print(f"  FAIL: {src_name} failed to start (check {log_src})")
+        return False
 
     try:
         r_src = redis.Redis(host="127.0.0.1", port=port_src,
@@ -287,13 +313,12 @@ def run_direction(src_module, dst_module, src_name, dst_name,
     port_dst = find_free_port()
     proc_dst, log_dst = start_redis(dst_module, port_dst, rdb_dir)
     if not proc_dst:
-        print(f"  SKIP: {dst_name} failed to load RDB (expected for "
-              f"encver incompatibility)")
+        print(f"  FAIL: {dst_name} failed to load RDB (check {log_dst})")
         try:
             os.unlink(os.path.join(rdb_dir, "migrate.rdb"))
         except OSError:
             pass
-        return None
+        return False
 
     try:
         r_dst = redis.Redis(host="127.0.0.1", port=port_dst,
@@ -317,7 +342,7 @@ def populate_and_snapshot(module_path, mod_name, corpus, rdb_dir, proto):
     port = find_free_port()
     proc, logfile = start_redis(module_path, port, rdb_dir)
     if not proc:
-        print(f"  SKIP: {mod_name} failed to start (check {logfile})")
+        print(f"  FAIL: {mod_name} failed to start (check {logfile})")
         return None
     try:
         r = redis.Redis(host="127.0.0.1", port=port,
@@ -340,7 +365,7 @@ def migrate_hop(module_path, mod_name, rdb_dir, corpus, proto,
     port = find_free_port()
     proc, logfile = start_redis(module_path, port, rdb_dir)
     if not proc:
-        print(f"  SKIP: {mod_name} failed to load RDB (check {logfile})")
+        print(f"  FAIL: {mod_name} failed to load RDB (check {logfile})")
         return None
     try:
         r = redis.Redis(host="127.0.0.1", port=port,
@@ -366,7 +391,8 @@ def run_chain(chain, corpus, proto):
         ground_truth = populate_and_snapshot(src_mod, src_name, corpus,
                                             rdb_dir, proto)
         if ground_truth is None:
-            return None
+            print(f"  [FAIL] Chain: {chain_label}")
+            return False
 
         all_hops_ok = True
         prev_results = ground_truth
@@ -381,7 +407,8 @@ def run_chain(chain, corpus, proto):
                                       corpus, proto,
                                       do_bgsave=not is_last)
             if hop_results is None:
-                return None
+                print(f"  [FAIL] Chain: {chain_label}")
+                return False
 
             hop_ok = compare_results(
                 prev_results, hop_results,
@@ -427,13 +454,16 @@ def main():
     else:
         port_tmp = find_free_port()
         tmp_dir = tempfile.mkdtemp()
-        proc_tmp, _ = start_redis(gemini_path, port_tmp, tmp_dir)
-        if proc_tmp:
+        proc_tmp, log_tmp = start_redis(gemini_path, port_tmp, tmp_dir)
+        try:
+            if not proc_tmp:
+                print(f"Failed to start gemini-bloom for protocol detection (check {log_tmp})",
+                      file=sys.stderr)
+                sys.exit(1)
             proto = detect_protocol(port_tmp)
+        finally:
             stop_redis(proc_tmp)
-        else:
-            proto = 2
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     print(f"Protocol: RESP{proto}")
 
     directions = [
@@ -478,12 +508,13 @@ def main():
         else:
             failed += 1
 
+    expected_total = len(directions) + len(chains)
     print(f"\n{'=' * 50}")
-    print(f"Migration results: {passed} passed, {failed} failed, "
+    print(f"Migration results: {passed}/{expected_total} passed, {failed} failed, "
           f"{skipped} skipped")
     print(f"{'=' * 50}")
 
-    if failed > 0:
+    if failed > 0 or skipped > 0 or passed != expected_total:
         print("\nMIGRATION TEST FAILED")
         sys.exit(1)
     else:

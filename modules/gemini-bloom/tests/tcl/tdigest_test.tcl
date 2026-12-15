@@ -146,56 +146,18 @@ proc find_free_port {} {
   return $port
 }
 
-proc start_redis {module_path port} {
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile /tmp/tdigest_tcl_test.log \
-      --dbfilename tdigest_tcl_test.rdb \
-      --dir /tmp \
-      --enable-debug-command yes \
-      --repl-diskless-sync-delay 0 \
-      --loadmodule $module_path
-  }
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      return
-    }
-    after 100
-  }
-  catch {
-    set f [open /tmp/tdigest_tcl_test.log r]
-    puts "Redis log:\n[read $f]"
-    close $f
-  }
-  error "redis-server failed to start on port $port"
-}
+set test_dir "/tmp/tdigest_tcl_test_[pid]"
+file delete -force $test_dir
+file mkdir $test_dir
 
-proc wait_redis_ready {host port} {
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {
-      set fd [redis_connect $host $port]
-      set pong [redis_command $fd PING]
-      close $fd
-      set pong
-    } result] && $result eq "PONG"} {
-      return
-    }
-    catch {close $fd}
-    after 100
-  }
-  error "redis-server did not become ready on port $port"
-}
+source [file join [file dirname [info script]] server_helpers.tcl]
 
 proc stop_redis {fd} {
+  global test_dir
   catch {redis_command $fd SHUTDOWN NOSAVE}
   catch {close $fd}
   after 200
-  file delete -force /tmp/tdigest_tcl_test.rdb
-  file delete -force /tmp/tdigest_tcl_test.log
+  catch {file delete -force $test_dir}
 }
 
 # ============================================================
@@ -223,9 +185,7 @@ puts "Module: $module_path"
 
 set port [find_free_port]
 puts "Starting redis-server on port $port..."
-start_redis $module_path $port
-wait_redis_ready localhost $port
-set redis_fd [redis_connect localhost $port]
+set redis_fd [start_redis $port $::test_dir tdigest_tcl_test.rdb]
 puts "Connected.\n"
 
 # ============================================================
@@ -542,50 +502,44 @@ test_assert "TDIGEST query commands succeed on a read-only replica" {
   r TDIGEST.ADD td_repl 10 20 30 40 50 60 70 80 90 100
 
   set repl_port [find_free_port]
-  set repl_log "/tmp/tdigest_repl_${repl_port}.log"
-  set repl_rdb "/tmp/tdigest_repl_${repl_port}.rdb"
-  file delete -force $repl_log $repl_rdb
-  exec redis-server --port $repl_port --loadmodule $module_path \
-    --save "" --appendonly no --dbfilename [file tail $repl_rdb] --dir /tmp \
-    --replicaof 127.0.0.1 $port --replica-read-only yes --enable-debug-command yes \
-    --logfile $repl_log --daemonize yes
-
-  set rfd ""
-  for {set i 0} {$i < 100} {incr i} {
-    after 100
-    if {![catch {set rfd [redis_connect 127.0.0.1 $repl_port]}]} {
-      if {![catch {set pong [redis_command $rfd PING]}] && $pong eq "PONG"} {
-        set exists [redis_command $rfd EXISTS td_repl]
-        if {$exists == 1} { break }
-      }
-      close $rfd
-      set rfd ""
+  set repl_dir [file join $::test_dir "repl_${repl_port}"]
+  file delete -force $repl_dir
+  file mkdir $repl_dir
+  set rfd [start_redis $repl_port $repl_dir replica.rdb \
+    --save "" --appendonly no --replicaof 127.0.0.1 $port --replica-read-only yes]
+  set failed [catch {
+    wait_replica_link $rfd
+    for {set i 0} {$i < 100} {incr i} {
+      if {[redis_command $rfd EXISTS td_repl] == 1} { break }
+      after 50
     }
-  }
-  if {$rfd eq ""} { error "replica did not sync td_repl in time" }
+    if {[redis_command $rfd EXISTS td_repl] != 1} { error "replica did not sync td_repl in time" }
 
-  set before [redis_command $rfd TDIGEST.INFO td_repl]
-  set digest [r DEBUG DIGEST-VALUE td_repl]
-  set q50 [redis_command $rfd TDIGEST.QUANTILE td_repl 0.5]
-  set cdf [redis_command $rfd TDIGEST.CDF td_repl 50]
-  set rnk [redis_command $rfd TDIGEST.RANK td_repl 50]
-  set rrnk [redis_command $rfd TDIGEST.REVRANK td_repl 50]
-  set br [redis_command $rfd TDIGEST.BYRANK td_repl 5]
-  set brr [redis_command $rfd TDIGEST.BYREVRANK td_repl 5]
-  set tm [redis_command $rfd TDIGEST.TRIMMED_MEAN td_repl 0.1 0.9]
+    set before [redis_command $rfd TDIGEST.INFO td_repl]
+    set digest [r DEBUG DIGEST-VALUE td_repl]
+    set q50 [redis_command $rfd TDIGEST.QUANTILE td_repl 0.5]
+    set cdf [redis_command $rfd TDIGEST.CDF td_repl 50]
+    set rnk [redis_command $rfd TDIGEST.RANK td_repl 50]
+    set rrnk [redis_command $rfd TDIGEST.REVRANK td_repl 50]
+    set br [redis_command $rfd TDIGEST.BYRANK td_repl 5]
+    set brr [redis_command $rfd TDIGEST.BYREVRANK td_repl 5]
+    set tm [redis_command $rfd TDIGEST.TRIMMED_MEAN td_repl 0.1 0.9]
 
-  set unchanged [expr {$before eq [redis_command $rfd TDIGEST.INFO td_repl] &&
-                        $digest eq [redis_command $rfd DEBUG DIGEST-VALUE td_repl]}]
-  r TDIGEST.QUANTILE td_repl 0.25 0.5 0.75
-  set unchanged [expr {$unchanged && $digest eq [r DEBUG DIGEST-VALUE td_repl]}]
-  for {set i 0} {$i < 1000} {incr i} {lappend batch $i}
-  r TDIGEST.ADD td_repl {*}$batch
-  set synced [expr {[r WAIT 1 3000] >= 1 &&
-                    [r DEBUG DIGEST-VALUE td_repl] eq [redis_command $rfd DEBUG DIGEST-VALUE td_repl]}]
+    set unchanged [expr {$before eq [redis_command $rfd TDIGEST.INFO td_repl] &&
+                          $digest eq [redis_command $rfd DEBUG DIGEST-VALUE td_repl]}]
+    r TDIGEST.QUANTILE td_repl 0.25 0.5 0.75
+    set unchanged [expr {$unchanged && $digest eq [r DEBUG DIGEST-VALUE td_repl]}]
+    for {set i 0} {$i < 1000} {incr i} {lappend batch $i}
+    r TDIGEST.ADD td_repl {*}$batch
+    set synced [expr {[r WAIT 1 3000] >= 1 &&
+                      [r DEBUG DIGEST-VALUE td_repl] eq [redis_command $rfd DEBUG DIGEST-VALUE td_repl]}]
+  } err opts]
   catch {redis_command $rfd SHUTDOWN NOSAVE}
-  if {!$unchanged || !$synced} {error "read altered digest or subsequent compression"}
   catch {close $rfd}
-  file delete -force $repl_log $repl_rdb
+  after 150
+  file delete -force $repl_dir
+  if {$failed} { return -options $opts $err }
+  if {!$unchanged || !$synced} {error "read altered digest or subsequent compression"}
 
   if {[llength $q50] != 1 || [llength $cdf] != 1 || [llength $rnk] != 1 ||
       [llength $rrnk] != 1 || [llength $br] != 1 || [llength $brr] != 1 || $tm eq ""} {
@@ -611,41 +565,30 @@ test_error "TDIGEST.LOADCHUNK on existing key returns WRONGTYPE" {
 
 test_assert "TDIGEST AOF rewrite and reload via TDIGEST.LOADCHUNK" {
   set aof_port [find_free_port]
-  set aof_dir "/tmp/tdigest_aof_${aof_port}"
+  set aof_dir [file join $::test_dir "aof_${aof_port}"]
   file delete -force $aof_dir
   file mkdir $aof_dir
-  exec redis-server --port $aof_port --loadmodule $module_path \
-    --save "" --appendonly yes --aof-use-rdb-preamble no --dir $aof_dir \
-    --enable-debug-command yes \
-    --logfile "$aof_dir/redis.log" --daemonize yes
-
-  set afd ""
-  for {set i 0} {$i < 50} {incr i} {
-    after 100
-    if {![catch {set afd [redis_connect 127.0.0.1 $aof_port]}]} {
-      if {![catch {set pong [redis_command $afd PING]}] && $pong eq "PONG"} { break }
-      close $afd
-      set afd ""
+  set afd [start_redis $aof_port $aof_dir aof.rdb \
+    --save "" --appendonly yes --aof-use-rdb-preamble no]
+  set failed [catch {
+    redis_command $afd TDIGEST.CREATE td_aof COMPRESSION 150
+    redis_command $afd TDIGEST.ADD td_aof 10 20 30 40 50 60 70 80 90 100
+    redis_command $afd BGREWRITEAOF
+    for {set i 0} {$i < 100} {incr i} {
+      after 50
+      set pinfo [redis_command $afd INFO persistence]
+      if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
     }
-  }
-  if {$afd eq ""} { error "failed to start AOF test server" }
 
-  redis_command $afd TDIGEST.CREATE td_aof COMPRESSION 150
-  redis_command $afd TDIGEST.ADD td_aof 10 20 30 40 50 60 70 80 90 100
-  redis_command $afd BGREWRITEAOF
-  for {set i 0} {$i < 100} {incr i} {
-    after 50
-    set pinfo [redis_command $afd INFO persistence]
-    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
-  }
-
-  redis_command $afd DEBUG LOADAOF
-  set lo [redis_command $afd TDIGEST.MIN td_aof]
-  set hi [redis_command $afd TDIGEST.MAX td_aof]
-
+    redis_command $afd DEBUG LOADAOF
+    set lo [redis_command $afd TDIGEST.MIN td_aof]
+    set hi [redis_command $afd TDIGEST.MAX td_aof]
+  } err opts]
   catch {redis_command $afd SHUTDOWN NOSAVE}
   catch {close $afd}
+  after 150
   file delete -force $aof_dir
+  if {$failed} { return -options $opts $err }
 
   if {abs($lo - 10.0) > 0.0001 || abs($hi - 100.0) > 0.0001} {
     error "AOF reload mismatch: min=$lo max=$hi"
@@ -734,6 +677,5 @@ if {$test_failed > 0} {
 }
 
 stop_redis $redis_fd
-file delete -force /tmp/tdigest_tcl_test.rdb
 
 exit [expr {$test_failed != 0}]

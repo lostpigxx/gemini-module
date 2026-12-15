@@ -8,7 +8,9 @@
 inline void* RMAlloc(size_t n) { return malloc(n); }
 inline void* RMCalloc(size_t count, size_t size) { return calloc(count, size); }
 inline void* RMRealloc(void* p, size_t n) { return realloc(p, n); }
+inline void* RMReallocSized(void* p, size_t /*oldSize*/, size_t newSize) { return realloc(p, newSize); }
 inline void RMFree(void* p) { free(p); }
+inline void RMFreeSized(void* p, size_t /*n*/) { free(p); }
 
 #else
 
@@ -37,21 +39,55 @@ struct AllocationBudget {
       active->rejected = true;
       return false;
     }
-    active->remaining -= bytes;
+    if (active->remaining != SIZE_MAX) {
+      active->remaining -= bytes;
+    }
     return true;
+  }
+
+  static void Release(size_t bytes) {
+    if (!active || active->remaining == SIZE_MAX) return;
+    active->remaining =
+        (bytes > SIZE_MAX - active->remaining) ? SIZE_MAX : active->remaining + bytes;
   }
 };
 
 inline void* RMAlloc(size_t n) {
-  return AllocationBudget::Charge(n) ? RedisModule_Alloc(n) : nullptr;
+  if (!AllocationBudget::Charge(n)) return nullptr;
+  void* p = RedisModule_Alloc(n);
+  if (!p) AllocationBudget::Release(n);
+  return p;
 }
 inline void* RMCalloc(size_t count, size_t size) {
   if (size && count > SIZE_MAX / size) return nullptr;
-  return AllocationBudget::Charge(count * size) ? RedisModule_Calloc(count, size) : nullptr;
+  size_t bytes = count * size;
+  if (!AllocationBudget::Charge(bytes)) return nullptr;
+  void* p = RedisModule_Calloc(count, size);
+  if (!p) AllocationBudget::Release(bytes);
+  return p;
 }
 inline void* RMRealloc(void* p, size_t n) {
-  return AllocationBudget::Charge(n) ? RedisModule_Realloc(p, n) : nullptr;
+  if (!AllocationBudget::Charge(n)) return nullptr;
+  void* next = RedisModule_Realloc(p, n);
+  if (!next) AllocationBudget::Release(n);
+  return next;
+}
+inline void* RMReallocSized(void* p, size_t oldSize, size_t newSize) {
+  if (!AllocationBudget::Charge(newSize)) return nullptr;
+  void* next = RedisModule_Realloc(p, newSize);
+  if (!next) {
+    AllocationBudget::Release(newSize);
+    return nullptr;
+  }
+  if (p) AllocationBudget::Release(oldSize);
+  return next;
 }
 inline void RMFree(void* p) { RedisModule_Free(p); }
+inline void RMFreeSized(void* p, size_t n) {
+  if (p) {
+    AllocationBudget::Release(n);
+    RedisModule_Free(p);
+  }
+}
 
 #endif

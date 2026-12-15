@@ -518,23 +518,39 @@ static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (!destExists) {
     double compression = haveCompression ? explicitCompression : maxSourceCompression;
-    auto maybeSketch = TdigestSketch::Create(compression);
-    if (!maybeSketch) return RedisModule_ReplyWithError(ctx, "ERR invalid compression");
-    if (!maybeSketch->Merge({sources.data(), static_cast<size_t>(numKeys)})) {
-      return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
+    if (!std::isfinite(compression) || compression < kTdigestMinCompression ||
+        compression > kTdigestMaxCompression) {
+      return RedisModule_ReplyWithError(ctx, "ERR invalid compression");
     }
+    CreationBudget budget(ctx);
+    auto maybeSketch = budget.Create([&]() -> std::optional<TdigestSketch> {
+      auto s = TdigestSketch::Create(compression);
+      if (!s) return std::nullopt;
+      if (!s->Merge({sources.data(), static_cast<size_t>(numKeys)})) return std::nullopt;
+      return s;
+    });
+    if (budget.Rejected()) return REDISMODULE_OK;
+    if (!maybeSketch) return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
     if (!SetKeyValue(ctx, destKey, std::move(maybeSketch))) return REDISMODULE_OK;
   } else if (override) {
     auto* dest = GetSketch(destKey);
     if (!dest) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
     double compression = haveCompression ? explicitCompression : maxSourceCompression;
-    // Build into a fresh sketch so self-aliasing (dest also listed in sources)
-    // does not wipe dest before reading its centroids/buffer.
-    auto maybeFresh = TdigestSketch::Create(compression);
-    if (!maybeFresh) return RedisModule_ReplyWithError(ctx, "ERR invalid compression");
-    if (!maybeFresh->Merge({sources.data(), static_cast<size_t>(numKeys)})) {
-      return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
+    if (!std::isfinite(compression) || compression < kTdigestMinCompression ||
+        compression > kTdigestMaxCompression) {
+      return RedisModule_ReplyWithError(ctx, "ERR invalid compression");
     }
+    // Build into a fresh sketch under CreationBudget so self-aliasing (dest
+    // also listed in sources) and OOM failures leave dest completely untouched.
+    CreationBudget budget(ctx);
+    auto maybeFresh = budget.Create([&]() -> std::optional<TdigestSketch> {
+      auto s = TdigestSketch::Create(compression);
+      if (!s) return std::nullopt;
+      if (!s->Merge({sources.data(), static_cast<size_t>(numKeys)})) return std::nullopt;
+      return s;
+    });
+    if (budget.Rejected()) return REDISMODULE_OK;
+    if (!maybeFresh) return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
     *dest = std::move(*maybeFresh);
   } else {
     auto* dest = GetSketch(destKey);
@@ -543,7 +559,15 @@ static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (haveCompression && !dest->SetCompression(explicitCompression)) {
       return RedisModule_ReplyWithError(ctx, "ERR invalid compression");
     }
-    if (!dest->Merge({sources.data(), static_cast<size_t>(numKeys)})) {
+    CreationBudget budget(ctx);
+    bool merged = budget.Create([&] {
+      return dest->Merge({sources.data(), static_cast<size_t>(numKeys)});
+    });
+    if (budget.Rejected()) {
+      (void)dest->SetCompression(savedCompression);
+      return REDISMODULE_OK;
+    }
+    if (!merged) {
       (void)dest->SetCompression(savedCompression);
       return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
     }
