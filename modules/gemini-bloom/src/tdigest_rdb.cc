@@ -337,7 +337,22 @@ size_t TdigestMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sam
 void DigestTdigest(RedisModuleDigest* digest, void* value) {
   auto* sketch = static_cast<TdigestSketch*>(value);
 
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Compression() * 1000.0));
+  auto addDouble = [&](double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    RedisModule_DigestAddLongLong(digest, static_cast<long long>(bits));
+  };
+
+  addDouble(sketch->Compression());
+  addDouble(sketch->MergedWeight());
+  addDouble(sketch->UnmergedWeight());
+  if (!sketch->Empty()) {
+    addDouble(sketch->Min());
+    addDouble(sketch->Max());
+  }
+  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumCompressions()));
+  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumCentroids()));
+  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumBuffered()));
   RedisModule_DigestAddStringBuffer(digest,
     reinterpret_cast<const char*>(sketch->GetCentroidArray()),
     static_cast<size_t>(sketch->NumCentroids()) * sizeof(TdigestSketch::Centroid));

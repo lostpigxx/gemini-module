@@ -292,9 +292,21 @@ static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     sources[static_cast<size_t>(i)] = src;
   }
 
-  if (!dest->Merge({sources.data(), static_cast<size_t>(numKeys)},
-                   {weights.data(), static_cast<size_t>(numKeys)})) {
-    return RedisModule_ReplyWithError(ctx, "ERR width/depth mismatch");
+  auto status = dest->MergeWithStatus({sources.data(), static_cast<size_t>(numKeys)},
+                                      {weights.data(), static_cast<size_t>(numKeys)});
+  if (status != CmsSketch::MergeStatus::Ok) {
+    switch (status) {
+      case CmsSketch::MergeStatus::DimensionMismatch:
+        return RedisModule_ReplyWithError(ctx, "ERR width/depth mismatch");
+      case CmsSketch::MergeStatus::InvalidWeight:
+        return RedisModule_ReplyWithError(ctx, "ERR invalid weight");
+      case CmsSketch::MergeStatus::Overflow:
+        return RedisModule_ReplyWithError(ctx, "ERR overflow error");
+      case CmsSketch::MergeStatus::AllocFailure:
+        return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
+      case CmsSketch::MergeStatus::Ok:
+        break;
+    }
   }
 
   RedisModule_ReplicateVerbatim(ctx);

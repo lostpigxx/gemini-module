@@ -465,13 +465,13 @@ TEST(CfRdb, RejectsExcessiveNumLayers) {
   MockRdbStream stream;
   auto* io = stream.IO();
 
-  Mock_SaveUnsigned(io, 0);      // totalItems
-  Mock_SaveUnsigned(io, 0);      // totalDeleted
-  Mock_SaveUnsigned(io, 9999);   // numLayers (way over the 1024 cap)
-  Mock_SaveUnsigned(io, 2);      // bucketSize
-  Mock_SaveUnsigned(io, 20);     // maxIterations
-  Mock_SaveUnsigned(io, 2);      // expansion
-  Mock_SaveUnsigned(io, 32);     // maxExpansions
+  Mock_SaveUnsigned(io, 0);                 // totalItems
+  Mock_SaveUnsigned(io, 0);                 // totalDeleted
+  Mock_SaveUnsigned(io, kCfMaxLayers + 1);  // numLayers (exceeds kCfMaxLayers)
+  Mock_SaveUnsigned(io, 2);                 // bucketSize
+  Mock_SaveUnsigned(io, 20);                // maxIterations
+  Mock_SaveUnsigned(io, 2);                 // expansion
+  Mock_SaveUnsigned(io, 32);                // maxExpansions
   Mock_SaveUnsigned(io, 0);      // loading
   Mock_SaveUnsigned(io, 0);      // chunksLoaded
 
@@ -663,4 +663,61 @@ TEST(CfRdb, ChainWithDeletedItemRoundTrips) {
 
   DestroyChain(chain);
   DestroyChain(loaded);
+}
+
+TEST(CfRdb, Over1024AndMaxLayersRoundTripRdbAndWire) {
+  for (uint32_t targetLayers : {1025u, kCfMaxLayers}) {
+    auto* chain = CreateChain(1, 1, 20, 1, targetLayers);
+    auto item = std::string("x");
+    for (uint32_t i = 0; i < targetLayers; i++) {
+      ASSERT_TRUE(chain->Add(ToSpan(item)).has_value());
+    }
+    EXPECT_FALSE(chain->Add(ToSpan(item)).has_value());
+    EXPECT_EQ(chain->NumLayers(), targetLayers);
+    EXPECT_EQ(chain->TotalItems(), targetLayers);
+
+    // RDB round-trip
+    auto* loaded = CfRdbRoundTrip(chain, kCfEncVerCurrent);
+    ASSERT_NE(loaded, nullptr) << "RDB round-trip failed for targetLayers=" << targetLayers;
+    EXPECT_EQ(loaded->NumLayers(), targetLayers);
+    EXPECT_EQ(loaded->TotalItems(), targetLayers);
+    EXPECT_EQ(loaded->MaxExpansions(), targetLayers);
+    EXPECT_EQ(loaded->Count(ToSpan(item)), targetLayers);
+    DestroyChain(loaded);
+
+    // Wire header (SCANDUMP/LOADCHUNK) round-trip
+    size_t hdrSize = CfComputeHeaderSize(*chain);
+    std::vector<char> hdrBuf(hdrSize);
+    ASSERT_EQ(CfSerializeHeader(*chain, hdrBuf.data()), hdrSize);
+    auto* wireLoaded = CfDeserializeHeader(hdrBuf.data(), hdrBuf.size());
+    ASSERT_NE(wireLoaded, nullptr) << "Wire header round-trip failed for targetLayers=" << targetLayers;
+    EXPECT_EQ(wireLoaded->NumLayers(), targetLayers);
+    EXPECT_EQ(wireLoaded->MaxExpansions(), targetLayers);
+    for (size_t i = 0; i < chain->NumLayers(); i++) {
+      std::memcpy(wireLoaded->Layers()[i].cuckoo.GetBucketArray(),
+                  chain->Layers()[i].cuckoo.GetBucketArray(),
+                  chain->Layers()[i].cuckoo.GetDataSize());
+      wireLoaded->Layers()[i].cuckoo.RecountItems();
+    }
+    EXPECT_TRUE(wireLoaded->HasConsistentItemCount());
+    EXPECT_EQ(wireLoaded->Count(ToSpan(item)), targetLayers);
+    DestroyChain(wireLoaded);
+
+    DestroyChain(chain);
+  }
+}
+
+TEST(CfRdb, DigestCuckooCoversMaxExpansions) {
+  auto* c1 = CreateChain(64, 2, 20, 1, 16);
+  auto* c2 = CreateChain(64, 2, 20, 1, 32);
+  c1->Add(ToSpan(std::string("same")));
+  c2->Add(ToSpan(std::string("same")));
+
+  MockDigest d1, d2;
+  DigestCuckoo(d1.Handle(), c1);
+  DigestCuckoo(d2.Handle(), c2);
+  EXPECT_NE(d1.bytes, d2.bytes) << "Digest must distinguish different maxExpansions";
+
+  DestroyChain(c1);
+  DestroyChain(c2);
 }

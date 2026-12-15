@@ -356,6 +356,16 @@ TEST(ScalingBloomTest, LoadingFlagNotInSupportedFlags) {
   EXPECT_FALSE(ValidateFlags(ToUnderlying(BloomFlags::Loading)));
 }
 
+TEST(ScalingBloomTest, FixedSizeNormalizesExpansionFactorToZero) {
+  auto flg = DefaultFlags() | BloomFlags::FixedSize;
+  ScalingBloomFilter f2(100, 0.01, flg, 2);
+  ScalingBloomFilter f5(100, 0.01, flg, 5);
+  ASSERT_TRUE(f2.IsValid());
+  ASSERT_TRUE(f5.IsValid());
+  EXPECT_EQ(f2.ExpansionFactor(), 0u);
+  EXPECT_EQ(f5.ExpansionFactor(), 0u);
+}
+
 // SerializeDeserializeHeader test is covered by TCL integration tests
 // (SCANDUMP/LOADCHUNK round-trip) since the serialization code depends
 // on the Redis Module API.

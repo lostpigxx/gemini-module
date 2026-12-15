@@ -145,56 +145,18 @@ proc find_free_port {} {
   return $port
 }
 
-proc start_redis {module_path port} {
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile /tmp/cms_tcl_test.log \
-      --dbfilename cms_tcl_test.rdb \
-      --dir /tmp \
-      --enable-debug-command yes \
-      --repl-diskless-sync-delay 0 \
-      --loadmodule $module_path
-  }
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      return
-    }
-    after 100
-  }
-  catch {
-    set f [open /tmp/cms_tcl_test.log r]
-    puts "Redis log:\n[read $f]"
-    close $f
-  }
-  error "redis-server failed to start on port $port"
-}
+set test_dir "/tmp/cms_tcl_test_[pid]"
+file delete -force $test_dir
+file mkdir $test_dir
 
-proc wait_redis_ready {host port} {
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {
-      set fd [redis_connect $host $port]
-      set pong [redis_command $fd PING]
-      close $fd
-      set pong
-    } result] && $result eq "PONG"} {
-      return
-    }
-    catch {close $fd}
-    after 100
-  }
-  error "redis-server did not become ready on port $port"
-}
+source [file join [file dirname [info script]] server_helpers.tcl]
 
 proc stop_redis {fd} {
+  global test_dir
   catch {redis_command $fd SHUTDOWN NOSAVE}
   catch {close $fd}
   after 200
-  file delete -force /tmp/cms_tcl_test.rdb
-  file delete -force /tmp/cms_tcl_test.log
+  catch {file delete -force $test_dir}
 }
 
 # ============================================================
@@ -222,9 +184,7 @@ puts "Module: $module_path"
 
 set port [find_free_port]
 puts "Starting redis-server on port $port..."
-start_redis $module_path $port
-wait_redis_ready localhost $port
-set redis_fd [redis_connect localhost $port]
+set redis_fd [start_redis $port $::test_dir cms_tcl_test.rdb]
 puts "Connected.\n"
 
 # ============================================================
@@ -428,6 +388,87 @@ test_assert "CMS.MERGE rejects NaN and negative weights" {
   if {!$failed1 || !$failed2} { error "expected NaN and negative weights to fail" }
 }
 
+test_assert "CMS.MERGE fractional weights accumulate before truncating (P2-7)" {
+  r DEL cms_frac_dst cms_frac_a cms_frac_b
+  r CMS.INITBYDIM cms_frac_dst 100 4
+  r CMS.INITBYDIM cms_frac_a 100 4
+  r CMS.INITBYDIM cms_frac_b 100 4
+  r CMS.INCRBY cms_frac_a elem 1
+  r CMS.INCRBY cms_frac_b elem 1
+  r CMS.MERGE cms_frac_dst 2 cms_frac_a cms_frac_b WEIGHTS 0.5 0.5
+  set q [lindex [r CMS.QUERY cms_frac_dst elem] 0]
+  set info [r CMS.INFO cms_frac_dst]
+  set cnt [lindex $info 5]
+  if {$q != 1 || $cnt != 1} { error "expected query=1 count=1, got q=$q cnt=$cnt" }
+
+  # Same source repeated and destination aliased as source
+  r CMS.MERGE cms_frac_dst 2 cms_frac_dst cms_frac_dst WEIGHTS 0.5 0.5
+  set q2 [lindex [r CMS.QUERY cms_frac_dst elem] 0]
+  set cnt2 [lindex [r CMS.INFO cms_frac_dst] 5]
+  if {$q2 != 1 || $cnt2 != 1} { error "self-alias fractional merge mismatch: q=$q2 cnt=$cnt2" }
+
+  # Order-independence across weight permutations and 10 x 0.1
+  r CMS.MERGE cms_frac_dst 3 cms_frac_a cms_frac_a cms_frac_a WEIGHTS 0.7 0.2 0.1
+  set c_desc [lindex [r CMS.INFO cms_frac_dst] 5]
+  set q_desc [lindex [r CMS.QUERY cms_frac_dst elem] 0]
+  r CMS.MERGE cms_frac_dst 3 cms_frac_a cms_frac_a cms_frac_a WEIGHTS 0.1 0.2 0.7
+  set c_asc [lindex [r CMS.INFO cms_frac_dst] 5]
+  set q_asc [lindex [r CMS.QUERY cms_frac_dst elem] 0]
+  if {$c_desc != 1 || $q_desc != 1 || $c_asc != 1 || $q_asc != 1} {
+    error "weight permutation mismatch: desc=($q_desc,$c_desc) asc=($q_asc,$c_asc)"
+  }
+
+  r CMS.MERGE cms_frac_dst 10 {*}[lrepeat 10 cms_frac_a] WEIGHTS {*}[lrepeat 10 0.1]
+  set c_ten [lindex [r CMS.INFO cms_frac_dst] 5]
+  set q_ten [lindex [r CMS.QUERY cms_frac_dst elem] 0]
+  if {$c_ten != 1 || $q_ten != 1} {
+    error "10 x 0.1 mismatch: q=$q_ten cnt=$c_ten"
+  }
+
+  # Sub-integer sum must stay 0
+  r CMS.MERGE cms_frac_dst 1 cms_frac_a WEIGHTS 0.999999
+  if {[lindex [r CMS.QUERY cms_frac_dst elem] 0] != 0 || [lindex [r CMS.INFO cms_frac_dst] 5] != 0} {
+    error "expected 0 for sub-integer weight 0.999999"
+  }
+}
+
+test_assert "CMS.MERGE rejects total count overflow without mutating destination (P2-8)" {
+  r DEL cms_ovf_dst cms_ovf_src cms_bad_total cms_max_total
+  r CMS.INITBYDIM cms_ovf_dst 100 4
+  r CMS.INITBYDIM cms_ovf_src 100 4
+  r CMS.INCRBY cms_ovf_dst keep 9
+  r CMS.INCRBY cms_ovf_src big 4294967295
+  set failed [catch {r CMS.MERGE cms_ovf_dst 1 cms_ovf_src WEIGHTS 4294967295}]
+  if {!$failed} { error "expected overflow error for 4294967295 * 4294967295" }
+  set q [lindex [r CMS.QUERY cms_ovf_dst keep] 0]
+  set cnt [lindex [r CMS.INFO cms_ovf_dst] 5]
+  if {$q != 9 || $cnt != 9} { error "destination mutated after rejected overflow: q=$q cnt=$cnt" }
+
+  # Corrupted LOADCHUNK payload with totalCount > INT64_MAX must be rejected
+  set bad_payload [binary format iiw 4 1 -8589934591]
+  append bad_payload [string repeat "\x00" 16]
+  if {![catch {r CMS.LOADCHUNK cms_bad_total $bad_payload}]} {
+    error "expected CMS.LOADCHUNK with totalCount > INT64_MAX to be rejected"
+  }
+  if {[r EXISTS cms_bad_total] != 0} {
+    error "rejected CMS.LOADCHUNK must not create key"
+  }
+
+  # Exact INT64_MAX loads cleanly and rejects further positive INCRBY without mutating
+  set max_payload [binary format iiw 4 1 9223372036854775807]
+  append max_payload [string repeat "\x00" 16]
+  r CMS.LOADCHUNK cms_max_total $max_payload
+  if {[lindex [r CMS.INFO cms_max_total] 5] != 9223372036854775807} {
+    error "expected INT64_MAX count after LOADCHUNK"
+  }
+  if {![catch {r CMS.INCRBY cms_max_total z 1}]} {
+    error "expected positive INCRBY at INT64_MAX to fail"
+  }
+  if {[lindex [r CMS.QUERY cms_max_total z] 0] != 0} {
+    error "rejected INCRBY mutated counter"
+  }
+}
+
 test_assert "CMS.INCRBY multi-item overflow rolls back atomically" {
   r CMS.INITBYDIM cms_atom 100 3
   r CMS.INCRBY cms_atom item1 10
@@ -491,48 +532,37 @@ test_error "CMS.LOADCHUNK cursor > 0 out of bounds slice" {
 
 test_assert "CMS AOF rewrite and reload via CMS.LOADCHUNK (single & multi chunk)" {
   set aof_port [find_free_port]
-  set aof_dir "/tmp/cms_aof_${aof_port}"
+  set aof_dir [file join $::test_dir "aof_${aof_port}"]
   file delete -force $aof_dir
   file mkdir $aof_dir
-  exec redis-server --port $aof_port --loadmodule $module_path \
-    --save "" --appendonly yes --aof-use-rdb-preamble no --dir $aof_dir \
-    --enable-debug-command yes \
-    --logfile "$aof_dir/redis.log" --daemonize yes
+  set afd [start_redis $aof_port $aof_dir aof.rdb \
+    --save "" --appendonly yes --aof-use-rdb-preamble no]
+  set failed [catch {
+    # Small sketch -> single-chunk CMS.LOADCHUNK (argc==3)
+    redis_command $afd CMS.INITBYDIM cms_small 100 3
+    redis_command $afd CMS.INCRBY cms_small alpha 7 beta 13
+    # Large sketch (width*depth*4 > 1MB) -> multi-chunk CMS.LOADCHUNK (argc==4)
+    redis_command $afd CMS.INITBYDIM cms_large 65536 5
+    redis_command $afd CMS.INCRBY cms_large bigkey 99
 
-  set afd ""
-  for {set i 0} {$i < 50} {incr i} {
-    after 100
-    if {![catch {set afd [redis_connect 127.0.0.1 $aof_port]}]} {
-      if {![catch {set pong [redis_command $afd PING]}] && $pong eq "PONG"} { break }
-      close $afd
-      set afd ""
+    redis_command $afd BGREWRITEAOF
+    for {set i 0} {$i < 100} {incr i} {
+      after 50
+      set pinfo [redis_command $afd INFO persistence]
+      if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
     }
-  }
-  if {$afd eq ""} { error "failed to start AOF test server" }
 
-  # Small sketch -> single-chunk CMS.LOADCHUNK (argc==3)
-  redis_command $afd CMS.INITBYDIM cms_small 100 3
-  redis_command $afd CMS.INCRBY cms_small alpha 7 beta 13
-  # Large sketch (width*depth*4 > 1MB) -> multi-chunk CMS.LOADCHUNK (argc==4)
-  redis_command $afd CMS.INITBYDIM cms_large 65536 5
-  redis_command $afd CMS.INCRBY cms_large bigkey 99
-
-  redis_command $afd BGREWRITEAOF
-  for {set i 0} {$i < 100} {incr i} {
-    after 50
-    set pinfo [redis_command $afd INFO persistence]
-    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
-  }
-
-  redis_command $afd DEBUG LOADAOF
-  set q1 [redis_command $afd CMS.QUERY cms_small alpha]
-  set q2 [redis_command $afd CMS.QUERY cms_small beta]
-  set q3 [redis_command $afd CMS.QUERY cms_large bigkey]
-  set minfo [redis_command $afd INFO modules]
-
+    redis_command $afd DEBUG LOADAOF
+    set q1 [redis_command $afd CMS.QUERY cms_small alpha]
+    set q2 [redis_command $afd CMS.QUERY cms_small beta]
+    set q3 [redis_command $afd CMS.QUERY cms_large bigkey]
+    set minfo [redis_command $afd INFO modules]
+  } err opts]
   catch {redis_command $afd SHUTDOWN NOSAVE}
   catch {close $afd}
+  after 150
   file delete -force $aof_dir
+  if {$failed} { return -options $opts $err }
 
   if {$q1 != 7 || $q2 != 13 || $q3 != 99} {
     error "AOF reload mismatch: q1=$q1 q2=$q2 q3=$q3"
@@ -559,6 +589,5 @@ if {$test_failed > 0} {
 }
 
 stop_redis $redis_fd
-file delete -force /tmp/cms_tcl_test.rdb
 
 exit [expr {$test_failed != 0}]

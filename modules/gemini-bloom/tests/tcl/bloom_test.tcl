@@ -161,6 +161,7 @@ proc raw_command_reply {fd args} {
 
 set test_passed 0
 set test_failed 0
+set test_skipped 0
 set test_errors {}
 
 proc test {name body expected} {
@@ -332,6 +333,67 @@ test_assert "Creation and header loads respect remaining maxmemory" {
   r DEL dst
   r TOPK.LOADCHUNK dst 0 $tk
   r DEL dst
+
+  # P2-9: TDIGEST.MERGE must also enforce remaining maxmemory on new key and OVERRIDE
+  r DEL td_budget_src td_budget_new td_budget_ov
+  r TDIGEST.CREATE td_budget_src COMPRESSION 20000
+  set batch {}
+  for {set i 1} {$i <= 30000} {incr i} {
+    lappend batch $i
+    if {[llength $batch] == 1000} {
+      r TDIGEST.ADD td_budget_src {*}$batch
+      set batch {}
+    }
+  }
+  r TDIGEST.CREATE td_budget_ov COMPRESSION 10
+  r TDIGEST.ADD td_budget_ov 42
+  regexp {used_memory:([0-9]+)} [r INFO memory] -> used2
+  r CONFIG SET maxmemory [expr {$used2 + 300000}]
+  set rc2 [catch {
+    if {![catch {r TDIGEST.MERGE td_budget_new 1 td_budget_src} msg1] ||
+        ![string match "OOM*" $msg1] || [r EXISTS td_budget_new]} {
+      error "TDIGEST.MERGE new key expected OOM and no key, got $msg1"
+    }
+    if {![catch {r TDIGEST.MERGE td_budget_ov 1 td_budget_src OVERRIDE} msg2] ||
+        ![string match "OOM*" $msg2]} {
+      error "TDIGEST.MERGE OVERRIDE expected OOM, got $msg2"
+    }
+    if {abs(double([r TDIGEST.MIN td_budget_ov]) - 42.0) > 1e-9 ||
+        abs(double([r TDIGEST.MAX td_budget_ov]) - 42.0) > 1e-9} {
+      error "TDIGEST.MERGE OVERRIDE mutated existing key on OOM"
+    }
+  } failure2]
+  r CONFIG SET maxmemory 0
+
+  # P2-9 follow-up: in-place TDIGEST.MERGE failing on second array alloc (prefixWeights_)
+  # must release the first array (centroids_) immediately so used_memory does not leak.
+  r DEL td_inplace_dst
+  r TDIGEST.CREATE td_inplace_dst COMPRESSION 100
+  r TDIGEST.ADD td_inplace_dst 4 5 6
+  set dump_before [r DUMP td_inplace_dst]
+  set mem_before [r MEMORY USAGE td_inplace_dst]
+  regexp {used_memory:([0-9]+)} [r INFO memory] -> used3_before
+  r CONFIG SET maxmemory [expr {$used3_before + 1100000}]
+  set rc3 [catch {
+    if {![catch {r TDIGEST.MERGE td_inplace_dst 1 td_budget_src COMPRESSION 20000} msg3] ||
+        ![string match "OOM*" $msg3]} {
+      error "TDIGEST.MERGE in-place expected OOM, got $msg3"
+    }
+    if {[r DUMP td_inplace_dst] ne $dump_before} {
+      error "TDIGEST.MERGE in-place mutated target DUMP on OOM"
+    }
+    if {[r MEMORY USAGE td_inplace_dst] != $mem_before} {
+      error "TDIGEST.MERGE in-place changed MEMORY USAGE on OOM"
+    }
+    regexp {used_memory:([0-9]+)} [r INFO memory] -> used3_after
+    if {$used3_after - $used3_before > 65536} {
+      error "TDIGEST.MERGE in-place leaked memory on OOM: before=$used3_before after=$used3_after"
+    }
+  } failure3]
+  r CONFIG SET maxmemory 0
+  r DEL td_budget_src td_budget_new td_budget_ov td_inplace_dst
+  if {$rc2} {error $failure2}
+  if {$rc3} {error $failure3}
 }
 
 puts "=== BF.RESERVE ==="
@@ -514,14 +576,19 @@ test_assert "BF.INFO NONSCALING filter shows null expansion" {
   if {$val ne "(nil)"} { error "Expected nil but got: $val" }
 }
 
-test_assert "RESP3 BF.INFO single Capacity returns array with integer" {
+test_assert "RESP3 BF.INFO full returns 5-field map and single Capacity returns array with integer" {
   global port
   r DEL resp3_info_capacity
   r BF.RESERVE resp3_info_capacity 0.01 100
   set fd [redis_connect localhost $port]
   raw_command_reply $fd HELLO 3
+  set full [raw_command_reply $fd BF.INFO resp3_info_capacity]
   set reply [raw_command_reply $fd BF.INFO resp3_info_capacity CAPACITY]
   close $fd
+
+  if {[lindex $full 0] ne "%" || [llength [lindex $full 1]] != 10} {
+    error "expected RESP3 5-entry map for full BF.INFO, got $full"
+  }
   set type [lindex $reply 0]
   if {$type ne "*"} {
     error "expected RESP3 array, got type=$type reply=$reply"
@@ -1991,45 +2058,47 @@ test_assert "RANDOMKEY can return a bloom key" {
 
 puts "\n=== Keyspace notifications ==="
 
-test_assert "Keyspace notifications fire for bloom writes" {
-  # Enable keyspace events for generic + string + module commands
-  r CONFIG SET notify-keyspace-events KEg
-  # Subscribe on a separate connection
-  global port
-  set sub_fd [redis_connect localhost $port]
-  redis_command $sub_fd SUBSCRIBE "__keyevent@0__:bf.add"
-  # Give subscribe time to register
-  after 100
+# Explicitly distinguish PASS, FAIL (missing expected event), and SKIP (unsupported server class).
+if {[catch {r CONFIG SET notify-keyspace-events KEd} cfg_err]} {
+  incr test_skipped
+  puts "  SKIP: Keyspace notifications (module event class 'd' unsupported: $cfg_err)"
+} else {
+  test_assert "Keyspace notifications fire for bloom writes (event and key name)" {
+    global port
+    set sub_fd [redis_connect localhost $port]
+    set failed [catch {
+      redis_command $sub_fd SUBSCRIBE "__keyevent@0__:bf.add" "__keyspace@0__:notif_test"
+      # Consume second subscribe ack (first was consumed by redis_command above)
+      redis_read_reply $sub_fd
 
-  r DEL notif_test
-  r BF.RESERVE notif_test 0.01 100
-  r BF.ADD notif_test item1
+      r DEL notif_test
+      r BF.RESERVE notif_test 0.01 100
+      r BF.ADD notif_test item1
 
-  # Read subscription message (non-blocking with timeout)
-  # The subscribe reply itself is the first message
-  # We already consumed it with redis_command above
-  # Now try to read event notification
-  fconfigure $sub_fd -blocking 0
-  after 200
-  set got_event 0
-  for {set i 0} {$i < 5} {incr i} {
-    if {[gets $sub_fd line] > 0} {
-      if {[string match "*notif_test*" $line]} {
-        set got_event 1
-        break
+      set got_keyevent 0
+      set got_keyspace 0
+      # Read published notifications (expect bf.reserve on keyspace + bf.add on both channels)
+      for {set i 0} {$i < 10} {incr i} {
+        set msg [redis_read_reply $sub_fd]
+        if {[lindex $msg 0] eq "message"} {
+          set chan [lindex $msg 1]
+          set payload [lindex $msg 2]
+          if {$chan eq "__keyevent@0__:bf.add" && $payload eq "notif_test"} {
+            set got_keyevent 1
+          }
+          if {$chan eq "__keyspace@0__:notif_test" && $payload eq "bf.add"} {
+            set got_keyspace 1
+          }
+          if {$got_keyevent && $got_keyspace} break
+        }
       }
-    }
-    after 100
-  }
-  catch {close $sub_fd}
-  r CONFIG SET notify-keyspace-events ""
-
-  # Keyspace notifications for module commands may not fire on all versions
-  # so we do not fail, just report
-  if {$got_event} {
-    puts "    (keyspace notification received)"
-  } else {
-    puts "    (keyspace notification not received — expected on some Redis versions)"
+      if {!$got_keyevent || !$got_keyspace} {
+        error "Missing keyspace notification: keyevent=$got_keyevent keyspace=$got_keyspace"
+      }
+    } err opts]
+    catch {close $sub_fd}
+    catch {r CONFIG SET notify-keyspace-events ""}
+    if {$failed} { return -options $opts $err }
   }
 }
 
@@ -2097,12 +2166,246 @@ test_assert "Bloom data replicates to a replica" {
   }
 }
 
+test_assert "BF creation parameters replicate and survive AOF replay after config changes (P1-1)" {
+  global port module_path
+
+  set rep_port [find_free_port]
+  set rep_dir [file join $::test_dir rep_p1]
+  file mkdir $rep_dir
+  set rep_fd [start_redis $rep_port $rep_dir replica_p1.rdb \
+    --replicaof 127.0.0.1 $port]
+  set failed [catch {
+    wait_replica_link $rep_fd
+    # Change master defaults ONLY after sync completes
+    r CONFIG SET GeminiBloom.bf-initial-size 5
+    r CONFIG SET GeminiBloom.bf-expansion 3
+    r CONFIG SET GeminiBloom.bf-error-rate 0.05
+
+    r DEL p1_bf_add p1_bf_madd p1_bf_ins p1_bf_res p1_bf_fixed p1_bf_fi
+    r BF.ADD p1_bf_add item0
+    r BF.MADD p1_bf_madd m0 m1
+    r BF.INSERT p1_bf_ins ITEMS i0 i1
+    r BF.RESERVE p1_bf_res 0.02 7
+    # NONSCALING keys must have identical DUMP and digest even when master/replica bf-expansion differ
+    r CONFIG SET GeminiBloom.bf-expansion 5
+    r BF.RESERVE p1_bf_fixed 0.01 10 NONSCALING
+    r BF.INSERT p1_bf_fi NONSCALING ITEMS x
+
+    # Change master defaults again and update existing keys
+    r CONFIG SET GeminiBloom.bf-initial-size 50
+    r CONFIG SET GeminiBloom.bf-expansion 4
+    for {set i 1} {$i <= 6} {incr i} {
+      r BF.ADD p1_bf_add "item$i"
+    }
+
+    if {[r WAIT 1 5000] < 1} { error "Replica did not acknowledge writes" }
+
+    foreach k {p1_bf_add p1_bf_madd p1_bf_ins p1_bf_res p1_bf_fixed p1_bf_fi} {
+      set m_info [r BF.INFO $k]
+      set r_info [redis_command $rep_fd BF.INFO $k]
+      if {$m_info ne $r_info} {
+        error "Replica BF.INFO mismatch for $k: master=$m_info replica=$r_info"
+      }
+      if {[r DEBUG DIGEST-VALUE $k] ne [redis_command $rep_fd DEBUG DIGEST-VALUE $k]} {
+        error "Replica digest mismatch for $k"
+      }
+      if {[r DUMP $k] ne [redis_command $rep_fd DUMP $k]} {
+        error "Replica DUMP mismatch for $k"
+      }
+    }
+    if {[lindex [redis_command $rep_fd BF.INFO p1_bf_add Capacity] 0] != 20} {
+      error "Expected scaled capacity 5 + 5*3 = 20 on replica, got [redis_command $rep_fd BF.INFO p1_bf_add Capacity]"
+    }
+    if {[lindex [redis_command $rep_fd BF.INFO p1_bf_res Expansion] 0] != 3} {
+      error "Expected reserved expansion 3 on replica, got [redis_command $rep_fd BF.INFO p1_bf_res Expansion]"
+    }
+  } err opts]
+  catch {r CONFIG SET GeminiBloom.bf-initial-size 100}
+  catch {r CONFIG SET GeminiBloom.bf-expansion 2}
+  catch {r CONFIG SET GeminiBloom.bf-error-rate 0.01}
+  catch {redis_command $rep_fd SHUTDOWN NOSAVE}
+  catch {close $rep_fd}
+  after 200
+  file delete -force $rep_dir
+  if {$failed} { return -options $opts $err }
+
+  # AOF replay with both aof-use-rdb-preamble yes and no
+  foreach preamble {yes no} {
+    set aof_dir [file join $::test_dir "aof_p1_$preamble"]
+    file delete -force $aof_dir
+    file mkdir $aof_dir
+    set conf [file join $aof_dir redis.conf]
+    set f [open $conf w]
+    puts $f "loadmodule $module_path"
+    puts $f "appendonly yes"
+    puts $f "aof-use-rdb-preamble $preamble"
+    puts $f "save \"\""
+    close $f
+
+    set p1 [find_free_port]
+    set fd1 [start_redis_with_conf $conf $p1 $aof_dir]
+    set aof_failed [catch {
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-initial-size 5
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-expansion 5
+      redis_command $fd1 BF.ADD bf_aof_k a1
+      redis_command $fd1 BF.INSERT bf_aof_fi NONSCALING ITEMS x
+      set fi_digest_before [redis_command $fd1 DEBUG DIGEST-VALUE bf_aof_fi]
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-initial-size 20
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-expansion 2
+      redis_command $fd1 CONFIG REWRITE
+      catch {redis_command $fd1 SHUTDOWN NOSAVE}
+      close $fd1
+      set fd1 ""
+      after 200
+
+      set p2 [find_free_port]
+      set fd2 [start_redis_with_conf $conf $p2 $aof_dir]
+      set cap [lindex [redis_command $fd2 BF.INFO bf_aof_k Capacity] 0]
+      set exp [lindex [redis_command $fd2 BF.INFO bf_aof_k Expansion] 0]
+      set ex [redis_command $fd2 BF.EXISTS bf_aof_k a1]
+      set fi_digest_after [redis_command $fd2 DEBUG DIGEST-VALUE bf_aof_fi]
+      catch {redis_command $fd2 SHUTDOWN NOSAVE}
+      close $fd2
+      set fd2 ""
+      if {$cap != 5 || $exp != 5 || $ex != 1} {
+        error "AOF preamble=$preamble replay mismatch: cap=$cap exp=$exp exists=$ex"
+      }
+      if {$fi_digest_before ne $fi_digest_after} {
+        error "AOF preamble=$preamble NONSCALING digest mismatch: $fi_digest_before vs $fi_digest_after"
+      }
+    } err2 opts2]
+    catch {if {$fd1 ne ""} { redis_command $fd1 SHUTDOWN NOSAVE; close $fd1 }}
+    catch {if {[info exists fd2] && $fd2 ne ""} { redis_command $fd2 SHUTDOWN NOSAVE; close $fd2 }}
+    after 150
+    file delete -force $aof_dir
+    if {$aof_failed} { return -options $opts2 $err2 }
+  }
+}
+
+test_assert "BF error rate round-trips across CONFIG REWRITE and restart (P1-4)" {
+  global module_path
+  foreach rate {0.99999999999 0.9999999999999999 1e-12 0.012345678901234} {
+    set cfg_dir [file join $::test_dir "cfg_p1_4_[string map {. _ - _} $rate]"]
+    file delete -force $cfg_dir
+    file mkdir $cfg_dir
+    set conf [file join $cfg_dir redis.conf]
+    set f [open $conf w]
+    puts $f "loadmodule $module_path"
+    puts $f "save \"\""
+    close $f
+
+    set p1 [find_free_port]
+    set fd1 [start_redis_with_conf $conf $p1 $cfg_dir]
+    set fd2 ""
+    set failed [catch {
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-error-rate $rate
+      set got1 [lindex [redis_command $fd1 CONFIG GET GeminiBloom.bf-error-rate] 1]
+      if {double($got1) != double($rate) || double($got1) >= 1.0} {
+        error "CONFIG GET mismatch for $rate: got $got1"
+      }
+      redis_command $fd1 CONFIG REWRITE
+      catch {redis_command $fd1 SHUTDOWN NOSAVE}
+      close $fd1
+      set fd1 ""
+      after 200
+
+      set p2 [find_free_port]
+      set fd2 [start_redis_with_conf $conf $p2 $cfg_dir]
+      set got2 [lindex [redis_command $fd2 CONFIG GET GeminiBloom.bf-error-rate] 1]
+      if {double($got2) != double($rate) || $got2 ne $got1} {
+        error "Restart CONFIG GET mismatch for $rate: before=$got1 after=$got2"
+      }
+      catch {redis_command $fd2 SHUTDOWN NOSAVE}
+      close $fd2
+      set fd2 ""
+    } err opts]
+    catch {if {$fd1 ne ""} { redis_command $fd1 SHUTDOWN NOSAVE; close $fd1 }}
+    catch {if {$fd2 ne ""} { redis_command $fd2 SHUTDOWN NOSAVE; close $fd2 }}
+    after 150
+    file delete -force $cfg_dir
+    if {$failed} { return -options $opts $err }
+  }
+}
+
+test_assert "Native CONFIG REWRITE takes precedence over legacy loadmodule args (P2-10)" {
+  global module_path
+
+  # Case 1: Only legacy args -> legacy values apply
+  # Case 2: Native CONFIG SET + CONFIG REWRITE -> native overrides legacy on restart
+  # Case 3: Restoring to built-in default (100) + CONFIG REWRITE -> stays 100 on restart
+  set cfg_dir [file join $::test_dir cfg_p2_10]
+  file delete -force $cfg_dir
+  file mkdir $cfg_dir
+  set conf [file join $cfg_dir redis.conf]
+  set f [open $conf w]
+  puts $f "loadmodule $module_path INITIAL_SIZE 42 CF_MAX_EXPANSIONS 15"
+  puts $f "save \"\""
+  close $f
+
+  set fd1 ""
+  set fd2 ""
+  set fd3 ""
+  set failed [catch {
+    # Boot 1: only legacy args
+    set p1 [find_free_port]
+    set fd1 [start_redis_with_conf $conf $p1 $cfg_dir]
+    set bf1 [lindex [redis_command $fd1 CONFIG GET GeminiBloom.bf-initial-size] 1]
+    set cf1 [lindex [redis_command $fd1 CONFIG GET GeminiBloom.cf-max-expansions] 1]
+    if {$bf1 != 42 || $cf1 != 15} {
+      error "Legacy-only boot mismatch: bf=$bf1 cf=$cf1"
+    }
+    # Override via native CONFIG SET and CONFIG REWRITE
+    redis_command $fd1 CONFIG SET GeminiBloom.bf-initial-size 87
+    redis_command $fd1 CONFIG SET GeminiBloom.cf-max-expansions 25
+    redis_command $fd1 CONFIG REWRITE
+    catch {redis_command $fd1 SHUTDOWN NOSAVE}
+    close $fd1
+    set fd1 ""
+    after 200
+
+    # Boot 2: both legacy args and rewritten native configs present -> native must win
+    set p2 [find_free_port]
+    set fd2 [start_redis_with_conf $conf $p2 $cfg_dir]
+    set bf2 [lindex [redis_command $fd2 CONFIG GET GeminiBloom.bf-initial-size] 1]
+    set cf2 [lindex [redis_command $fd2 CONFIG GET GeminiBloom.cf-max-expansions] 1]
+    if {$bf2 != 87 || $cf2 != 25} {
+      error "Native-over-legacy boot mismatch: bf=$bf2 (exp 87) cf=$cf2 (exp 25)"
+    }
+    # Restore to built-in default (100 / 32) and rewrite -> must NOT revert to legacy (42 / 15)
+    redis_command $fd2 CONFIG SET GeminiBloom.bf-initial-size 100
+    redis_command $fd2 CONFIG SET GeminiBloom.cf-max-expansions 32
+    redis_command $fd2 CONFIG REWRITE
+    catch {redis_command $fd2 SHUTDOWN NOSAVE}
+    close $fd2
+    set fd2 ""
+    after 200
+
+    # Boot 3: restored built-in defaults must persist over legacy args
+    set p3 [find_free_port]
+    set fd3 [start_redis_with_conf $conf $p3 $cfg_dir]
+    set bf3 [lindex [redis_command $fd3 CONFIG GET GeminiBloom.bf-initial-size] 1]
+    set cf3 [lindex [redis_command $fd3 CONFIG GET GeminiBloom.cf-max-expansions] 1]
+    if {$bf3 != 100 || $cf3 != 32} {
+      error "Restored built-in default mismatch: bf=$bf3 (exp 100) cf=$cf3 (exp 32)"
+    }
+    catch {redis_command $fd3 SHUTDOWN NOSAVE}
+    close $fd3
+    set fd3 ""
+  } err opts]
+  catch {if {$fd1 ne ""} { redis_command $fd1 SHUTDOWN NOSAVE; close $fd1 }}
+  catch {if {$fd2 ne ""} { redis_command $fd2 SHUTDOWN NOSAVE; close $fd2 }}
+  catch {if {$fd3 ne ""} { redis_command $fd3 SHUTDOWN NOSAVE; close $fd3 }}
+  after 150
+  file delete -force $cfg_dir
+  if {$failed} { return -options $opts $err }
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================
 
 puts "\n=========================================="
-puts "Results: $test_passed passed, $test_failed failed"
+puts "Results: $test_passed passed, $test_failed failed, $test_skipped skipped"
 puts "==========================================\n"
 
 if {$test_failed > 0} {

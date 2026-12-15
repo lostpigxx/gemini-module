@@ -339,3 +339,135 @@ TEST(TdigestSketchTest, BatchCommitAcrossFlushes) {
   EXPECT_EQ(sketch->NumBuffered(), 0u);
   EXPECT_EQ(sketch->Max(), 5);
 }
+
+TEST(TdigestSketchTest, ExtremeFiniteValuesDoNotOverflowOnMergeOrQuery) {
+  auto src = TdigestSketch::Create(1.0);
+  ASSERT_TRUE(src);
+  ASSERT_TRUE(src->Add(-1.5e308));
+  ASSERT_TRUE(src->Add(-1.0e308));
+  ASSERT_TRUE(src->Add(1.0e308));
+  ASSERT_TRUE(src->Add(1.5e308));
+
+  auto dst = TdigestSketch::Create(1.0);
+  ASSERT_TRUE(dst);
+  const TdigestSketch* list[] = {&(*src)};
+  ASSERT_TRUE(dst->Merge(list));
+
+  ASSERT_GT(dst->NumCentroids(), 0u);
+  for (uint32_t i = 0; i < dst->NumCentroids(); i++) {
+    const auto& c = dst->GetCentroidArray()[i];
+    EXPECT_TRUE(std::isfinite(c.mean));
+    EXPECT_GE(c.mean, -1.5e308);
+    EXPECT_LE(c.mean, 1.5e308);
+    if (i > 0) EXPECT_GE(c.mean, dst->GetCentroidArray()[i - 1].mean);
+  }
+  double p50 = dst->Quantile(0.5);
+  double p75 = dst->Quantile(0.75);
+  EXPECT_TRUE(std::isfinite(p50));
+  EXPECT_TRUE(std::isfinite(p75));
+  EXPECT_GE(p50, -1.5e308);
+  EXPECT_LE(p50, 1.5e308);
+  EXPECT_GE(p75, -1.5e308);
+  EXPECT_LE(p75, 1.5e308);
+
+  // Opposite-sign interpolation median must be finite (0.0), not inf.
+  auto pair = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(pair);
+  ASSERT_TRUE(pair->Add(-1.0e308));
+  ASSERT_TRUE(pair->Add(1.0e308));
+  double med = pair->Quantile(0.5);
+  EXPECT_TRUE(std::isfinite(med));
+  EXPECT_DOUBLE_EQ(med, 0.0);
+
+  // TrimmedMean over large same-sign values must not overflow to inf.
+  auto big = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(big);
+  ASSERT_TRUE(big->Add(1.0e308));
+  ASSERT_TRUE(big->Add(1.0e308));
+  double tm = big->TrimmedMean(0.0, 1.0);
+  EXPECT_TRUE(std::isfinite(tm));
+  EXPECT_DOUBLE_EQ(tm, 1.0e308);
+}
+
+TEST(TdigestSketchTest, DuplicateHeavyDistributionsPreserveQuantileAccuracy) {
+  // 99 zeros + 1 outlier 100 at default compression 100 (Issue #101 P2-5)
+  auto zeroDom = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(zeroDom);
+  for (int i = 0; i < 99; i++) ASSERT_TRUE(zeroDom->Add(0.0));
+  ASSERT_TRUE(zeroDom->Add(100.0));
+  EXPECT_DOUBLE_EQ(zeroDom->Quantile(0.50), 0.0);
+  EXPECT_DOUBLE_EQ(zeroDom->Quantile(0.90), 0.0);
+  EXPECT_DOUBLE_EQ(zeroDom->Quantile(0.95), 0.0);
+  EXPECT_DOUBLE_EQ(zeroDom->Quantile(0.98), 0.0);
+
+  // Larger scale: 99,000 zeros + 1,000 outliers 100
+  auto largeZeroDom = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(largeZeroDom);
+  for (int i = 0; i < 99000; i++) ASSERT_TRUE(largeZeroDom->Add(0.0));
+  for (int i = 0; i < 1000; i++) ASSERT_TRUE(largeZeroDom->Add(100.0));
+  EXPECT_DOUBLE_EQ(largeZeroDom->Quantile(0.50), 0.0);
+  EXPECT_DOUBLE_EQ(largeZeroDom->Quantile(0.90), 0.0);
+  EXPECT_DOUBLE_EQ(largeZeroDom->Quantile(0.95), 0.0);
+  EXPECT_DOUBLE_EQ(largeZeroDom->Quantile(0.98), 0.0);
+
+  // All identical values
+  auto allSame = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(allSame);
+  for (int i = 0; i < 5000; i++) ASSERT_TRUE(allSame->Add(42.0));
+  EXPECT_DOUBLE_EQ(allSame->Quantile(0.0), 42.0);
+  EXPECT_DOUBLE_EQ(allSame->Quantile(0.5), 42.0);
+  EXPECT_DOUBLE_EQ(allSame->Quantile(0.99), 42.0);
+  EXPECT_DOUBLE_EQ(allSame->Quantile(1.0), 42.0);
+
+  // Bimodal: 5000 zeros + 5000 hundreds
+  auto bimodal = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(bimodal);
+  for (int i = 0; i < 5000; i++) ASSERT_TRUE(bimodal->Add(0.0));
+  for (int i = 0; i < 5000; i++) ASSERT_TRUE(bimodal->Add(100.0));
+  EXPECT_DOUBLE_EQ(bimodal->Quantile(0.25), 0.0);
+  EXPECT_DOUBLE_EQ(bimodal->Quantile(0.45), 0.0);
+  EXPECT_DOUBLE_EQ(bimodal->Quantile(0.55), 100.0);
+  EXPECT_DOUBLE_EQ(bimodal->Quantile(0.75), 100.0);
+
+  // Batch merge: 99 zeros compressed separately, merged with 1 outlier 100
+  auto sZeros = TdigestSketch::Create(100.0);
+  auto sOutlier = TdigestSketch::Create(100.0);
+  auto merged = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(sZeros && sOutlier && merged);
+  for (int i = 0; i < 99; i++) ASSERT_TRUE(sZeros->Add(0.0));
+  ASSERT_TRUE(sZeros->Compress());
+  ASSERT_TRUE(sOutlier->Add(100.0));
+  ASSERT_TRUE(sOutlier->Compress());
+  const TdigestSketch* srcs[] = {&*sZeros, &*sOutlier};
+  ASSERT_TRUE(merged->Merge(srcs));
+  EXPECT_DOUBLE_EQ(merged->Quantile(0.50), 0.0);
+  EXPECT_DOUBLE_EQ(merged->Quantile(0.90), 0.0);
+  EXPECT_DOUBLE_EQ(merged->Quantile(0.95), 0.0);
+}
+
+TEST(TdigestSketchTest, ByRankAndByRevRankAgreeAtAllPositions) {
+  // Exact 3-element check (Issue #101 P2-6)
+  auto small = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(small);
+  ASSERT_TRUE(small->Add(10.0));
+  ASSERT_TRUE(small->Add(20.0));
+  ASSERT_TRUE(small->Add(30.0));
+  EXPECT_DOUBLE_EQ(small->ByRank(0), 10.0);
+  EXPECT_DOUBLE_EQ(small->ByRank(1), 20.0);
+  EXPECT_DOUBLE_EQ(small->ByRank(2), 30.0);
+  EXPECT_DOUBLE_EQ(small->ByRevRank(0), 30.0);
+  EXPECT_DOUBLE_EQ(small->ByRevRank(1), 20.0);
+  EXPECT_DOUBLE_EQ(small->ByRevRank(2), 10.0);
+  EXPECT_DOUBLE_EQ(small->Quantile(0.5), 20.0);
+
+  // Full symmetry across all valid indices on larger sketch
+  auto sketch = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(sketch);
+  constexpr int kN = 100;
+  for (int i = 1; i <= kN; i++) ASSERT_TRUE(sketch->Add(static_cast<double>(i)));
+  for (int i = 0; i < kN; i++) {
+    EXPECT_DOUBLE_EQ(sketch->ByRank(i), sketch->ByRevRank(kN - 1 - i)) << "index i=" << i;
+  }
+  EXPECT_TRUE(std::isinf(sketch->ByRank(kN)) && sketch->ByRank(kN) > 0.0);
+  EXPECT_TRUE(std::isinf(sketch->ByRevRank(kN)) && sketch->ByRevRank(kN) < 0.0);
+}

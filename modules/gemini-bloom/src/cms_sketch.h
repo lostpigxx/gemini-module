@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 
@@ -27,6 +28,8 @@ constexpr uint32_t kCmsMaxWidth = 1u << 26;
 constexpr uint32_t kCmsMaxDepth = 256;
 // Bounds total allocation (counters_ array) to 1 GiB (4 bytes/counter).
 constexpr uint64_t kCmsMaxCounters = 1ULL << 28;
+// Maximum totalCount representable in Redis/Valkey signed 64-bit integer replies.
+constexpr uint64_t kCmsMaxTotalCount = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
 
 class CmsSketch {
 public:
@@ -63,11 +66,21 @@ public:
                    std::span<uint64_t> outResults);
   uint64_t Query(std::span<const std::byte> item) const;
 
+  enum class MergeStatus {
+    Ok,
+    DimensionMismatch,
+    InvalidWeight,
+    Overflow,
+    AllocFailure,
+  };
+
   // Merges `sources` (each weighted by the corresponding entry in
   // `weights`) into *this*, replacing this sketch's current counters and
   // totalCount with the weighted sum. All sources must share this sketch's
-  // width/depth. Returns false (leaving *this* unmodified) on a dimension
-  // mismatch.
+  // width/depth, and the merged totalCount must fit in int64_t. Leaves *this*
+  // unmodified on any error.
+  MergeStatus MergeWithStatus(std::span<const CmsSketch* const> sources,
+                              std::span<const double> weights);
   bool Merge(std::span<const CmsSketch* const> sources, std::span<const double> weights);
 
   std::optional<CmsSketch> Clone() const;
@@ -79,8 +92,8 @@ public:
   uint32_t Width() const { return width_; }
   uint32_t Depth() const { return depth_; }
   uint64_t TotalCount() const { return totalCount_; }
-  // For RDB load: populate totalCount_ after the counters array has been
-  // filled in directly (bypassing IncrBy).
+  // For RDB/wire load: populate totalCount_ after the counters array has been
+  // filled in directly (bypassing IncrBy). Callers must validate v <= kCmsMaxTotalCount.
   void SetTotalCount(uint64_t v) { totalCount_ = v; }
 
   const uint32_t* GetCounterArray() const { return counters_; }

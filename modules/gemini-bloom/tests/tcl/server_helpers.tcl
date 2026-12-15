@@ -27,6 +27,32 @@ proc start_redis {port dir dbfile args} {
   error "redis-server PID $child did not become ready on port $port"
 }
 
+proc start_redis_with_conf {conf_path port dir args} {
+  set log [file join $dir redis.log]
+  set child [exec redis-server $conf_path --bind 127.0.0.1 --port $port --daemonize no \
+    --loglevel warning --logfile $log --dir $dir \
+    --enable-debug-command yes --repl-diskless-sync-delay 0 \
+    {*}$args > /dev/null 2>@1 &]
+  for {set i 0} {$i < 100} {incr i} {
+    if {![catch {redis_connect 127.0.0.1 $port} fd]} {
+      if {![catch {redis_command $fd INFO server} info] &&
+          [regexp -line {^process_id:([0-9]+)\r?$} $info _ actual]} {
+        if {$actual == $child} { return $fd }
+        close $fd
+        error "Port $port belongs to PID $actual, expected $child"
+      }
+      catch {close $fd}
+    }
+    after 100
+  }
+  if {[file exists $log]} {
+    set f [open $log r]
+    puts "Redis log:\n[read $f]"
+    close $f
+  }
+  error "redis-server PID $child (conf $conf_path) did not become ready on port $port"
+}
+
 # No TCP port or client commands. Inspect only the foreground child's output
 # and exit status, distinguishing module rejection from an unrelated failure.
 proc module_load_should_fail {name args} {

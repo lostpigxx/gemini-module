@@ -1148,6 +1148,186 @@ test_assert "Command-based AOF rewrite preserves an incomplete Cuckoo import and
   finish_partial_cf
 }
 
+test_assert "CF creation parameters and max-expansions replicate and survive AOF replay (P1-1)" {
+  global port module_path
+
+  set rep_port [find_free_port]
+  set rep_dir [file join $::test_dir rep_cf_p1]
+  file mkdir $rep_dir
+  set rep_fd [start_redis $rep_port $rep_dir replica_cf_p1.rdb \
+    --replicaof 127.0.0.1 $port]
+  set failed [catch {
+    wait_replica_link $rep_fd
+    r CONFIG SET GeminiBloom.cf-max-expansions 1025
+    r CONFIG SET GeminiBloom.cf-bucket-size 1
+    r CONFIG SET GeminiBloom.cf-initial-size 1
+    r CONFIG SET GeminiBloom.cf-expansion 1
+
+    r DEL cf_p1_res cf_p1_add cf_p1_ins cf_p1_ins1025
+    r CF.RESERVE cf_p1_res 1 BUCKETSIZE 1 EXPANSION 1
+    set items33 [lrepeat 33 same_elem]
+    set res33 [r CF.INSERT cf_p1_res ITEMS {*}$items33]
+    foreach v $res33 {
+      if {$v != 1} { error "Expected all 33 inserts to succeed, got $res33" }
+    }
+    r CF.ADD cf_p1_add auto1
+    r CF.INSERT cf_p1_ins ITEMS batch1 batch2
+    set items1025 [lrepeat 1025 x]
+    set res1025 [r CF.INSERT cf_p1_ins1025 CAPACITY 1 ITEMS {*}$items1025]
+    foreach v $res1025 {
+      if {$v != 1} { error "Expected all 1025 inserts to succeed" }
+    }
+
+    if {[r WAIT 1 5000] < 1} { error "Replica did not acknowledge writes" }
+
+    if {[redis_command $rep_fd CF.COUNT cf_p1_res same_elem] != 33} {
+      error "Replica CF.COUNT=[redis_command $rep_fd CF.COUNT cf_p1_res same_elem], expected 33"
+    }
+    if {[redis_command $rep_fd CF.COUNT cf_p1_ins1025 x] != 1025} {
+      error "Replica CF.COUNT(cf_p1_ins1025)=[redis_command $rep_fd CF.COUNT cf_p1_ins1025 x], expected 1025"
+    }
+    foreach k {cf_p1_res cf_p1_add cf_p1_ins cf_p1_ins1025} {
+      if {[r CF.INFO $k] ne [redis_command $rep_fd CF.INFO $k]} {
+        error "Replica CF.INFO mismatch for $k"
+      }
+      if {[r DUMP $k] ne [redis_command $rep_fd DUMP $k]} {
+        error "Replica DUMP mismatch for $k"
+      }
+      if {[r DEBUG DIGEST-VALUE $k] ne [redis_command $rep_fd DEBUG DIGEST-VALUE $k]} {
+        error "Replica digest mismatch for $k"
+      }
+    }
+  } err opts]
+  catch {r CONFIG SET GeminiBloom.cf-max-expansions 32}
+  catch {r CONFIG SET GeminiBloom.cf-bucket-size 2}
+  catch {r CONFIG SET GeminiBloom.cf-initial-size 1024}
+  catch {r CONFIG SET GeminiBloom.cf-expansion 1}
+  catch {redis_command $rep_fd SHUTDOWN NOSAVE}
+  catch {close $rep_fd}
+  after 200
+  file delete -force $rep_dir
+  if {$failed} { return -options $opts $err }
+
+  foreach preamble {yes no} {
+    set aof_dir [file join $::test_dir "cf_aof_p1_$preamble"]
+    file delete -force $aof_dir
+    file mkdir $aof_dir
+    set conf [file join $aof_dir redis.conf]
+    set f [open $conf w]
+    puts $f "loadmodule $module_path"
+    puts $f "appendonly yes"
+    puts $f "aof-use-rdb-preamble $preamble"
+    puts $f "save \"\""
+    close $f
+
+    set p1 [find_free_port]
+    set fd1 [start_redis_with_conf $conf $p1 $aof_dir]
+    set fd2 ""
+    set aof_failed [catch {
+      redis_command $fd1 CF.RESERVE cf_aof_k 1 BUCKETSIZE 1 EXPANSION 1
+      redis_command $fd1 CF.ADD cf_aof_k dup
+      redis_command $fd1 CF.ADD cf_aof_k dup
+      redis_command $fd1 CONFIG SET GeminiBloom.cf-max-expansions 1
+      redis_command $fd1 CONFIG REWRITE
+      catch {redis_command $fd1 SHUTDOWN NOSAVE}
+      close $fd1
+      set fd1 ""
+      after 200
+
+      set p2 [find_free_port]
+      set fd2 [start_redis_with_conf $conf $p2 $aof_dir]
+      set cnt [redis_command $fd2 CF.COUNT cf_aof_k dup]
+      # Key must retain original maxExpansions=32 and still allow a 3rd expansion
+      set add3 [redis_command $fd2 CF.ADD cf_aof_k dup]
+      catch {redis_command $fd2 SHUTDOWN NOSAVE}
+      close $fd2
+      set fd2 ""
+      if {$cnt != 2 || $add3 != 1} {
+        error "CF AOF preamble=$preamble replay mismatch: count=$cnt add3=$add3"
+      }
+    } err2 opts2]
+    catch {if {$fd1 ne ""} { redis_command $fd1 SHUTDOWN NOSAVE; close $fd1 }}
+    catch {if {$fd2 ne ""} { redis_command $fd2 SHUTDOWN NOSAVE; close $fd2 }}
+    after 150
+    file delete -force $aof_dir
+    if {$aof_failed} { return -options $opts2 $err2 }
+  }
+}
+
+test_assert "CF over 1024 layers survives DUMP/RESTORE, SCANDUMP/LOADCHUNK, and RDB restart (P1-2)" {
+  global module_path
+  set p2_dir [file join $::test_dir cf_1025]
+  file delete -force $p2_dir
+  file mkdir $p2_dir
+  set p1 [find_free_port]
+  set fd1 [start_redis $p1 $p2_dir cf1025.rdb]
+  set fd2 ""
+  set failed [catch {
+    # Config must reject 65536
+    if {![catch {redis_command $fd1 CONFIG SET GeminiBloom.cf-max-expansions 65536}]} {
+      error "Expected cf-max-expansions 65536 to be rejected"
+    }
+    if {![catch {redis_command $fd1 CF.RESERVE cf_bad_me 1 MAXEXPANSIONS 65536}]} {
+      error "Expected CF.RESERVE MAXEXPANSIONS 65536 to be rejected"
+    }
+
+    redis_command $fd1 CONFIG SET GeminiBloom.cf-max-expansions 1025
+    redis_command $fd1 CF.RESERVE cf1025 1 BUCKETSIZE 1 EXPANSION 1
+    set items [lrepeat 1025 x]
+    set res [redis_command $fd1 CF.INSERT cf1025 ITEMS {*}$items]
+    foreach v $res {
+      if {$v != 1} { error "Expected all 1025 inserts to succeed" }
+    }
+    if {![catch {redis_command $fd1 CF.ADD cf1025 x}]} {
+      error "Expected 1026th insert to fail"
+    }
+    if {[redis_command $fd1 CF.COUNT cf1025 x] != 1025} {
+      error "Expected count 1025 after rejected 1026th insert"
+    }
+
+    # DUMP / RESTORE
+    set raw [redis_command $fd1 DUMP cf1025]
+    redis_command $fd1 RESTORE cf1025_restored 0 $raw
+    if {[redis_command $fd1 CF.COUNT cf1025_restored x] != 1025} {
+      error "RESTORE count mismatch"
+    }
+
+    # SCANDUMP / LOADCHUNK
+    set iter 0
+    while {1} {
+      set pair [redis_command $fd1 CF.SCANDUMP cf1025 $iter]
+      set iter [lindex $pair 0]
+      set chunk [lindex $pair 1]
+      if {$iter == 0} break
+      redis_command $fd1 CF.LOADCHUNK cf1025_chunk $iter $chunk
+    }
+    if {[redis_command $fd1 CF.COUNT cf1025_chunk x] != 1025} {
+      error "LOADCHUNK count mismatch"
+    }
+
+    # SAVE + full restart
+    redis_command $fd1 SAVE
+    catch {redis_command $fd1 SHUTDOWN NOSAVE}
+    close $fd1
+    set fd1 ""
+    after 200
+
+    set p2 [find_free_port]
+    set fd2 [start_redis $p2 $p2_dir cf1025.rdb]
+    if {[redis_command $fd2 CF.COUNT cf1025 x] != 1025} {
+      error "Restarted CF count mismatch"
+    }
+    catch {redis_command $fd2 SHUTDOWN NOSAVE}
+    close $fd2
+    set fd2 ""
+  } err opts]
+  catch {if {$fd1 ne ""} { redis_command $fd1 SHUTDOWN NOSAVE; close $fd1 }}
+  catch {if {$fd2 ne ""} { redis_command $fd2 SHUTDOWN NOSAVE; close $fd2 }}
+  after 150
+  file delete -force $p2_dir
+  if {$failed} { return -options $opts $err }
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

@@ -11,6 +11,16 @@ namespace {
 constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
 constexpr double kInf = std::numeric_limits<double>::infinity();
 
+// Overflow-safe linear interpolation for finite endpoints and t in [0, 1].
+// Avoids intermediate (b - a) overflow when a and b have opposite signs near DBL_MAX.
+inline double SafeLerp(double a, double b, double t) {
+  if (a == b) return a;
+  if (t <= 0.0) return a;
+  if (t >= 1.0) return b;
+  double v = std::lerp(a, b, t);
+  return std::clamp(v, std::min(a, b), std::max(a, b));
+}
+
 // Dunning-Ertl k1 (arcsin) scale function parameterized so `compression`
 // corresponds to ~compression centroids across [0, 1]:
 //   k1(q) = (delta / pi) * asin(2q - 1)   in [-delta/2, +delta/2]
@@ -140,7 +150,8 @@ bool TdigestSketch::EnsureBufferCapacity(uint32_t needed) {
   uint32_t newCap = bufferCapacity_ == 0 ? 64 : bufferCapacity_;
   while (newCap < needed && newCap <= (kTdigestMaxCentroids >> 1)) newCap *= 2;
   if (newCap < needed) newCap = needed;
-  auto* newBuf = static_cast<Centroid*>(RMRealloc(buffer_, sizeof(Centroid) * newCap));
+  auto* newBuf = static_cast<Centroid*>(
+      RMReallocSized(buffer_, sizeof(Centroid) * bufferCapacity_, sizeof(Centroid) * newCap));
   if (!newBuf) return false;
   buffer_ = newBuf;
   bufferCapacity_ = newCap;
@@ -154,11 +165,24 @@ bool TdigestSketch::EnsureCentroidCapacity(uint32_t needed) {
   uint32_t newCap = centroidCapacity_ == 0 ? 64 : centroidCapacity_;
   while (newCap < needed && newCap <= (kTdigestMaxCentroids >> 1)) newCap *= 2;
   if (newCap < needed) newCap = needed;
-  auto* newArr = static_cast<Centroid*>(RMRealloc(centroids_, sizeof(Centroid) * newCap));
+  // Allocate both arrays before mutating *this* so an OOM on the second
+  // allocation releases the first immediately and leaves *this* unchanged.
+  const size_t newArrBytes = sizeof(Centroid) * newCap;
+  const size_t newPrefixBytes = sizeof(double) * newCap;
+  auto* newArr = static_cast<Centroid*>(RMAlloc(newArrBytes));
   if (!newArr) return false;
+  auto* newPrefix = static_cast<double*>(RMAlloc(newPrefixBytes));
+  if (!newPrefix) {
+    RMFreeSized(newArr, newArrBytes);
+    return false;
+  }
+  if (numCentroids_ > 0) {
+    std::memcpy(newArr, centroids_, sizeof(Centroid) * numCentroids_);
+    std::memcpy(newPrefix, prefixWeights_, sizeof(double) * numCentroids_);
+  }
+  if (centroids_) RMFreeSized(centroids_, sizeof(Centroid) * centroidCapacity_);
+  if (prefixWeights_) RMFreeSized(prefixWeights_, sizeof(double) * centroidCapacity_);
   centroids_ = newArr;
-  auto* newPrefix = static_cast<double*>(RMRealloc(prefixWeights_, sizeof(double) * newCap));
-  if (!newPrefix) return false;
   prefixWeights_ = newPrefix;
   centroidCapacity_ = newCap;
   return true;
@@ -184,6 +208,10 @@ bool TdigestSketch::SetCompression(double compression) {
 
 bool TdigestSketch::Add(double value, double weight) {
   if (!std::isfinite(value) || !std::isfinite(weight) || weight <= 0.0) return false;
+  if (!std::isfinite(unmergedWeight_ + weight) ||
+      !std::isfinite(mergedWeight_ + unmergedWeight_ + weight)) {
+    return false;
+  }
   if (!EnsureBufferCapacity(numBuffered_ + 1)) return false;
 
   if (Empty()) {
@@ -249,14 +277,14 @@ bool TdigestSketch::FlushInto(TdigestSketch& dest, std::span<const double> added
   std::sort(pending, pending + n, less);
   auto* merged = static_cast<Centroid*>(RMAlloc(count * sizeof(Centroid)));
   if (!merged) {
-    RMFree(pending);
+    RMFreeSized(pending, n * sizeof(Centroid));
     return false;
   }
   if (numCentroids_) std::merge(centroids_, centroids_ + numCentroids_, pending, pending + n, merged, less);
   else std::memcpy(merged, pending, n * sizeof(Centroid));
-  RMFree(pending);
+  RMFreeSized(pending, n * sizeof(Centroid));
   const bool ok = dest.RebuildFromSorted(merged, count, mergedWeight_ + unmergedWeight_ + added.size());
-  RMFree(merged);
+  RMFreeSized(merged, count * sizeof(Centroid));
   if (!ok) return false;
   dest.min_ = lo;
   dest.max_ = hi;
@@ -278,7 +306,7 @@ size_t TdigestSketch::FoldCentroids(Centroid* out, size_t outCount, size_t limit
       }
       const auto b = out[read + 1];
       double weight = a.weight + b.weight;
-      out[write++] = {std::lerp(a.mean, b.mean, b.weight / weight), weight};
+      out[write++] = {SafeLerp(a.mean, b.mean, b.weight / weight), weight};
     }
     out[write++] = out[outCount - 1];
     outCount = write;
@@ -292,6 +320,10 @@ bool TdigestSketch::RebuildFromSorted(Centroid* points, size_t count, double tot
     mergedWeight_ = 0.0;
     return true;
   }
+  if (!std::isfinite(totalWeight) || totalWeight <= 0.0) return false;
+  const double minInput = points[0].mean;
+  const double maxInput = points[count - 1].mean;
+  if (!std::isfinite(minInput) || !std::isfinite(maxInput)) return false;
 
   // Consume the caller's scratch array in sweep order. Output never overtakes input.
   auto* out = points;
@@ -327,11 +359,10 @@ bool TdigestSketch::RebuildFromSorted(Centroid* points, size_t count, double tot
     // centroid count in the middle of the distribution.
     double qMid = (cumWeight + proposedWeight * 0.5) / totalWeight;
     double tailMaxWeight = std::max(1.0, 4.0 * totalWeight * qMid * (1.0 - qMid) / delta);
-    if (!preserveEndpoint &&
-        ((cumWeight + proposedWeight <= weightLimit && proposedWeight <= tailMaxWeight) ||
-         pt.mean == curMean)) {
-      // Numerically stable incremental weighted mean update.
-      curMean += pt.weight * (pt.mean - curMean) / proposedWeight;
+    if (!preserveEndpoint && std::isfinite(proposedWeight) &&
+        cumWeight + proposedWeight <= weightLimit && proposedWeight <= tailMaxWeight) {
+      // Overflow-safe incremental weighted mean update.
+      curMean = SafeLerp(curMean, pt.mean, pt.weight / proposedWeight);
       curWeight = proposedWeight;
     } else {
       emit(curMean, curWeight);
@@ -351,6 +382,15 @@ bool TdigestSketch::RebuildFromSorted(Centroid* points, size_t count, double tot
   // centroid limit. Combine adjacent interior pairs in place, keeping
   // both endpoints and all weight, with room for subsequent batches.
   outCount = FoldCentroids(out, outCount, kTdigestMaxCentroids);
+  for (size_t i = 0; i < outCount; i++) {
+    if (!std::isfinite(out[i].mean) || !std::isfinite(out[i].weight) || out[i].weight <= 0.0 ||
+        out[i].mean < minInput || out[i].mean > maxInput) {
+      return false;
+    }
+    if (i > 0 && out[i].mean < out[i - 1].mean) {
+      return false;
+    }
+  }
   if (!EnsureCentroidCapacity(static_cast<uint32_t>(outCount))) {
     return false;
   }
@@ -380,7 +420,7 @@ bool TdigestSketch::Compress() {
              [](const Centroid& a, const Centroid& b) { return a.mean < b.mean; });
 
   bool ok = RebuildFromSorted(merged, totalCount, totalWeight);
-  RMFree(merged);
+  RMFreeSized(merged, sizeof(Centroid) * totalCount);
   if (!ok) return false;
 
   numBuffered_ = 0;
@@ -440,11 +480,16 @@ bool TdigestSketch::Merge(std::span<const TdigestSketch* const> sources) {
     }
   }
 
+  if (!std::isfinite(totalWeight)) {
+    RMFreeSized(points, sizeof(Centroid) * total);
+    return false;
+  }
+
   std::sort(points, points + pos,
             [](const Centroid& a, const Centroid& b) { return a.mean < b.mean; });
 
   bool ok = RebuildFromSorted(points, pos, totalWeight);
-  RMFree(points);
+  RMFreeSized(points, sizeof(Centroid) * total);
   if (!ok) return false;
 
   numBuffered_ = 0;
@@ -465,7 +510,7 @@ double TdigestSketch::ValueAtRank(double rank) const {
   if (rank < prefixWeights_[0]) {
     if (centroids_[0].weight <= 1.0 || prefixWeights_[0] <= 0.0) return min_;
     double t = rank / prefixWeights_[0];
-    return min_ + t * (centroids_[0].mean - min_);
+    return SafeLerp(min_, centroids_[0].mean, t);
   }
 
   // Interpolate between last centroid midpoint and (mergedWeight_, max_) when in right tail.
@@ -475,7 +520,7 @@ double TdigestSketch::ValueAtRank(double rank) const {
     double denom = mergedWeight_ - prefixWeights_[last];
     if (denom <= 0.0) return max_;
     double t = (rank - prefixWeights_[last]) / denom;
-    return centroids_[last].mean + t * (max_ - centroids_[last].mean);
+    return SafeLerp(centroids_[last].mean, max_, t);
   }
 
   const double* it = std::lower_bound(prefixWeights_, prefixWeights_ + numCentroids_, rank);
@@ -490,7 +535,7 @@ double TdigestSketch::ValueAtRank(double rank) const {
   double denom = bRank - aRank;
   if (denom <= 0.0) return aVal;
   double t = (rank - aRank) / denom;
-  return aVal + t * (bVal - aVal);
+  return SafeLerp(aVal, bVal, t);
 }
 
 double TdigestSketch::RankReal(double value) const {
@@ -565,7 +610,7 @@ double TdigestSketch::ByRank(double rank) {
   if (rank >= n) return kInf;
   if (rank >= n - 1.0) return max_;
 
-  return ValueAtRank(rank);
+  return ValueAtRank(rank + 0.5);
 }
 
 double TdigestSketch::ByRevRank(double revRank) {
@@ -575,7 +620,7 @@ double TdigestSketch::ByRevRank(double revRank) {
   if (revRank >= n) return -kInf;
   if (revRank >= n - 1.0) return min_;
 
-  return ValueAtRank(n - revRank);
+  return ValueAtRank(n - revRank - 0.5);
 }
 
 double TdigestSketch::TrimmedMean(double lowQ, double highQ) {
@@ -587,20 +632,23 @@ double TdigestSketch::TrimmedMean(double lowQ, double highQ) {
   double n = TotalWeight();
   double lo = lowQ * n;
   double hi = highQ * n;
-  double sumW = 0.0, sumWMean = 0.0;
+  double sumW = 0.0;
+  double mean = 0.0;
   double cum = 0.0;
   for (uint32_t i = 0; i < numCentroids_; i++) {
     double w = centroids_[i].weight;
     double segLo = cum, segHi = cum + w;
     double overlap = std::min(segHi, hi) - std::max(segLo, lo);
     if (overlap > 0.0) {
-      sumW += overlap;
-      sumWMean += overlap * centroids_[i].mean;
+      double nextW = sumW + overlap;
+      mean = (sumW == 0.0) ? centroids_[i].mean
+                           : SafeLerp(mean, centroids_[i].mean, overlap / nextW);
+      sumW = nextW;
     }
     cum += w;
   }
   if (sumW <= 0.0) return kNan;
-  return sumWMean / sumW;
+  return mean;
 }
 
 double TdigestSketch::Min() const { return Empty() ? kNan : min_; }

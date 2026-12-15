@@ -479,3 +479,55 @@ TEST(TdigestModuleType, DefragTdigestRelocatesBuffersAndPreservesData) {
 
   DestroySketch(relocated);
 }
+
+TEST(TdigestRdb, ExtremeMergedSketchRoundTripsRdbAndChunk) {
+  auto* src = CreateSketch(1.0);
+  ASSERT_TRUE(src->Add(-1.5e308));
+  ASSERT_TRUE(src->Add(-1.0e308));
+  ASSERT_TRUE(src->Add(1.0e308));
+  ASSERT_TRUE(src->Add(1.5e308));
+
+  auto* dst = CreateSketch(1.0);
+  const TdigestSketch* list[] = {src};
+  ASSERT_TRUE(dst->Merge(list));
+
+  // RDB round-trip
+  auto* loaded = TdigestRdbRoundTrip(dst, kTdigestEncVerCurrent);
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_DOUBLE_EQ(loaded->Min(), -1.5e308);
+  EXPECT_DOUBLE_EQ(loaded->Max(), 1.5e308);
+  EXPECT_TRUE(std::isfinite(loaded->Quantile(0.5)));
+  EXPECT_TRUE(std::isfinite(loaded->Quantile(0.75)));
+  DestroySketch(loaded);
+
+  // LOADCHUNK round-trip
+  size_t sz = TdigestComputeChunkSize(*dst);
+  std::vector<char> buf(sz);
+  ASSERT_EQ(TdigestSerializeChunk(*dst, buf.data()), sz);
+  auto* chunkLoaded = TdigestDeserializeChunk(buf.data(), buf.size());
+  ASSERT_NE(chunkLoaded, nullptr);
+  EXPECT_TRUE(std::isfinite(chunkLoaded->Quantile(0.5)));
+  DestroySketch(chunkLoaded);
+
+  DestroySketch(src);
+  DestroySketch(dst);
+}
+
+TEST(TdigestModuleType, DigestTdigestCoversNumCompressionsAndBounds) {
+  auto* s1 = CreateSketch(100.0);
+  auto* s2 = CreateSketch(100.0);
+  ASSERT_TRUE(s1->AllocateForLoad(1, 0));
+  ASSERT_TRUE(s2->AllocateForLoad(1, 0));
+  s1->AppendCentroidForLoad(10.0, 1.0);
+  s2->AppendCentroidForLoad(10.0, 1.0);
+  s1->SetBookkeepingForLoad(1.0, 0.0, 10.0, 10.0, 1);
+  s2->SetBookkeepingForLoad(1.0, 0.0, 10.0, 10.0, 2);
+
+  MockDigest d1, d2;
+  DigestTdigest(d1.Handle(), s1);
+  DigestTdigest(d2.Handle(), s2);
+  EXPECT_NE(d1.bytes, d2.bytes) << "Digest must distinguish different numCompressions";
+
+  DestroySketch(s1);
+  DestroySketch(s2);
+}

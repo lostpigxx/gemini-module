@@ -1,5 +1,5 @@
 // RDB and wire-format serialization round-trip tests for the gemini-bloom
-// Top-K data type. Verifies RDB encver 1, LOADCHUNK wire format, field
+// Top-K data type. Verifies the current RDB encoding, LOADCHUNK wire format, field
 // validation, and module type callbacks.
 
 #define REDISMODULE_API
@@ -121,19 +121,39 @@ TEST(TopkRdb, CellArrayExactMatch) {
 }
 
 // ==================================================================
-// RDB: rejected unknown encver
+// RDB: encoding and required fields
 // ==================================================================
 
-TEST(TopkRdb, RejectsUnknownEncver) {
+TEST(TopkRdb, RejectsUnsupportedEncodings) {
   MockRdbStream stream;
   auto* sketch = CreateSketch(5, 32, 4, 0.9);
+  ASSERT_NE(sketch, nullptr);
   RdbSaveTopk(stream.IO(), sketch);
-  stream.Rewind();
-
-  auto* loaded = static_cast<TopkSketch*>(RdbLoadTopk(stream.IO(), 99));
-  EXPECT_EQ(loaded, nullptr);
-
   DestroySketch(sketch);
+
+  for (int encver : {1, 99}) {
+    stream.Rewind();
+    auto* loaded = static_cast<TopkSketch*>(RdbLoadTopk(stream.IO(), encver));
+    EXPECT_EQ(loaded, nullptr) << "encver=" << encver;
+    DestroySketch(loaded);
+  }
+}
+
+TEST(TopkRdb, RejectsMissingRngState) {
+  MockRdbStream stream;
+  auto* sketch = CreateSketch(5, 32, 4, 0.9);
+  ASSERT_NE(sketch, nullptr);
+  sketch->Add(ToSpan("item"));
+  RdbSaveTopk(stream.IO(), sketch);
+  DestroySketch(sketch);
+
+  // The mock stream stores the trailing RNG state as a fixed-width uint64_t.
+  ASSERT_GE(stream.buf.size(), sizeof(uint64_t));
+  stream.buf.resize(stream.buf.size() - sizeof(uint64_t));
+  stream.Rewind();
+  auto* loaded = static_cast<TopkSketch*>(RdbLoadTopk(stream.IO(), kTopkEncVerCurrent));
+  EXPECT_EQ(loaded, nullptr);
+  DestroySketch(loaded);
 }
 
 // ==================================================================
@@ -418,6 +438,25 @@ TEST(TopkModuleType, DigestTopkDeterministicAndContentSensitive) {
   EXPECT_NE(d1.bytes, d3.bytes);
 
   DestroySketch(sketch);
+}
+
+TEST(TopkModuleType, DigestTopkCoversDecayAndRngState) {
+  auto* s1 = CreateSketch(5, 32, 4, 0.9);
+  auto* s2 = CreateSketch(5, 32, 4, 0.8);
+  MockDigest d1, d2;
+  DigestTopk(d1.Handle(), s1);
+  DigestTopk(d2.Handle(), s2);
+  EXPECT_NE(d1.bytes, d2.bytes) << "Digest must distinguish different decay values";
+
+  auto* s3 = CreateSketch(5, 32, 4, 0.9);
+  s3->SetRngState(s1->RngState() ^ 0x123456789abcdefULL);
+  MockDigest d3;
+  DigestTopk(d3.Handle(), s3);
+  EXPECT_NE(d1.bytes, d3.bytes) << "Digest must distinguish different RNG states";
+
+  DestroySketch(s1);
+  DestroySketch(s2);
+  DestroySketch(s3);
 }
 
 TEST(TopkModuleType, FreeEffortTopk2ScalesWithActiveEntries) {

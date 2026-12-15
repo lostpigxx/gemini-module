@@ -2,9 +2,11 @@
 #include "murmur2.h"
 #include "rm_alloc.h"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numbers>
 
 namespace {
@@ -22,6 +24,44 @@ inline uint32_t FastMod32(uint32_t a, uint64_t M, uint32_t d) {
   __extension__ using u128 = unsigned __int128;
   uint64_t lowbits = M * a;
   return static_cast<uint32_t>((static_cast<u128>(lowbits) * d) >> 64);
+}
+
+// Order-independent compensated sum: sorts non-negative terms ascending and
+// applies Neumaier summation so any permutation of the same contributions
+// yields the exact same IEEE-754 result.
+double OrderIndependentSum(double* terms, size_t n) {
+  if (n == 0) return 0.0;
+  if (n == 1) return terms[0];
+  std::sort(terms, terms + n);
+  double sum = 0.0;
+  double comp = 0.0;
+  for (size_t i = 0; i < n; i++) {
+    double x = terms[i];
+    if (!std::isfinite(x)) return x;
+    double t = sum + x;
+    if (!std::isfinite(t)) return t;
+    if (std::fabs(sum) >= std::fabs(x)) {
+      comp += (sum - t) + x;
+    } else {
+      comp += (x - t) + sum;
+    }
+    sum = t;
+  }
+  return sum + comp;
+}
+
+// Floor rule for non-negative fractional sums: snaps sums that fall within
+// numTerms * DBL_EPSILON * max(1, sum) below an exact integer (e.g. 0.7+0.2+0.1)
+// while preserving floor truncation for genuinely sub-integer sums (e.g. 0.999999).
+double SnapNearIntegerForFloor(double sum, size_t numTerms) {
+  if (!std::isfinite(sum) || sum <= 0.0) return sum;
+  double tol = static_cast<double>(std::max<size_t>(numTerms, 1)) *
+               std::numeric_limits<double>::epsilon() * std::max(1.0, sum);
+  double nearest = std::round(sum);
+  if (nearest > sum && (nearest - sum) <= tol) {
+    return nearest;
+  }
+  return sum;
 }
 }  // namespace
 
@@ -82,6 +122,7 @@ std::optional<CmsSketch> CmsSketch::FromLoadedBuffer(uint32_t width, uint32_t de
   if (width == 0 || width > kCmsMaxWidth) return std::nullopt;
   if (depth == 0 || depth > kCmsMaxDepth) return std::nullopt;
   if (static_cast<uint64_t>(width) * depth > kCmsMaxCounters) return std::nullopt;
+  if (totalCount > kCmsMaxTotalCount) return std::nullopt;
 
   CmsSketch sketch;
   sketch.width_ = width;
@@ -126,6 +167,12 @@ std::optional<uint64_t> CmsSketch::IncrBy(std::span<const std::byte> item, int64
     } else {
       uint64_t dec = static_cast<uint64_t>(-(delta + 1)) + 1ULL;
       if (dec > cur) return std::nullopt;
+    }
+  }
+  if (delta > 0) {
+    uint64_t inc = static_cast<uint64_t>(delta);
+    if (totalCount_ >= kCmsMaxTotalCount || inc > kCmsMaxTotalCount - totalCount_) {
+      return std::nullopt;
     }
   }
 
@@ -194,37 +241,85 @@ uint64_t CmsSketch::Query(std::span<const std::byte> item) const {
   return minCount;
 }
 
-bool CmsSketch::Merge(std::span<const CmsSketch* const> sources, std::span<const double> weights) {
-  if (sources.size() != weights.size()) return false;
+CmsSketch::MergeStatus CmsSketch::MergeWithStatus(std::span<const CmsSketch* const> sources,
+                                                  std::span<const double> weights) {
+  if (sources.size() != weights.size()) return MergeStatus::InvalidWeight;
   bool selfAliased = false;
+  bool allExactInt = true;
   for (size_t i = 0; i < sources.size(); i++) {
     const auto* src = sources[i];
-    if (!src || src->width_ != width_ || src->depth_ != depth_) return false;
-    if (!std::isfinite(weights[i]) || weights[i] < 0.0) return false;
+    if (!src || src->width_ != width_ || src->depth_ != depth_) {
+      return MergeStatus::DimensionMismatch;
+    }
+    double w = weights[i];
+    if (!std::isfinite(w) || w < 0.0) return MergeStatus::InvalidWeight;
+    if (w > static_cast<double>(UINT32_MAX) ||
+        static_cast<double>(static_cast<uint32_t>(w)) != w) {
+      allExactInt = false;
+    }
     if (src == this) selfAliased = true;
+  }
+
+  // Validate and compute the merged total count before mutating destination.
+  // CMS.INFO replies with a signed 64-bit integer, so reject totals > INT64_MAX.
+  constexpr double kMaxSignedTotalDouble = 9223372036854775808.0;  // 2^63 (exact in double)
+  uint64_t newTotal = 0;
+
+  double stackTerms[32];
+  double* terms = stackTerms;
+  double* heapTerms = nullptr;
+  auto releaseHeapTerms = [&]() {
+    if (heapTerms) {
+      RMFree(heapTerms);
+      heapTerms = nullptr;
+    }
+  };
+  if (!allExactInt && sources.size() > 32) {
+    if (sources.size() > SIZE_MAX / sizeof(double)) return MergeStatus::AllocFailure;
+    heapTerms = static_cast<double*>(RMAlloc(sources.size() * sizeof(double)));
+    if (!heapTerms) return MergeStatus::AllocFailure;
+    terms = heapTerms;
+  }
+
+  if (allExactInt) {
+    for (size_t i = 0; i < sources.size(); i++) {
+      uint64_t wInt = static_cast<uint64_t>(weights[i]);
+      uint64_t srcTotal = sources[i]->totalCount_;
+      if (wInt == 0 || srcTotal == 0) continue;
+      if (srcTotal > kCmsMaxTotalCount / wInt) return MergeStatus::Overflow;
+      uint64_t add = srcTotal * wInt;
+      if (add > kCmsMaxTotalCount - newTotal) return MergeStatus::Overflow;
+      newTotal += add;
+    }
+  } else {
+    for (size_t i = 0; i < sources.size(); i++) {
+      terms[i] = static_cast<double>(sources[i]->totalCount_) * weights[i];
+    }
+    double totalSum = SnapNearIntegerForFloor(OrderIndependentSum(terms, sources.size()),
+                                              sources.size());
+    if (!std::isfinite(totalSum) || totalSum < 0.0 || totalSum >= kMaxSignedTotalDouble) {
+      releaseHeapTerms();
+      return MergeStatus::Overflow;
+    }
+    newTotal = static_cast<uint64_t>(std::floor(totalSum));
   }
 
   uint64_t numCounters = static_cast<uint64_t>(width_) * depth_;
   uint32_t* target = counters_;
   if (selfAliased) {
     target = static_cast<uint32_t*>(RMCalloc(static_cast<size_t>(numCounters), sizeof(uint32_t)));
-    if (!target) return false;
-  } else {
+    if (!target) {
+      releaseHeapTerms();
+      return MergeStatus::AllocFailure;
+    }
+  } else if (allExactInt) {
     std::memset(target, 0, numCounters * sizeof(uint32_t));
   }
 
-  uint64_t newTotal = 0;
-  constexpr double kMaxU32 = static_cast<double>(UINT32_MAX);
-  constexpr double kMaxU64 = 18446744073709551616.0;  // 2^64 (exact in double)
-
-  for (size_t i = 0; i < sources.size(); i++) {
-    const auto* src = sources[i];
-    const uint32_t* srcArr = src->counters_;
-    double weight = weights[i];
-    bool isExactInt = (weight <= static_cast<double>(UINT32_MAX)) &&
-                      (static_cast<double>(static_cast<uint32_t>(weight)) == weight);
-    if (isExactInt) {
-      uint64_t wInt = static_cast<uint64_t>(weight);
+  if (allExactInt) {
+    for (size_t i = 0; i < sources.size(); i++) {
+      const uint32_t* srcArr = sources[i]->counters_;
+      uint64_t wInt = static_cast<uint64_t>(weights[i]);
       if (wInt == 1) {
         for (uint64_t idx = 0; idx < numCounters; idx++) {
           uint64_t s = static_cast<uint64_t>(target[idx]) + srcArr[idx];
@@ -236,33 +331,26 @@ bool CmsSketch::Merge(std::span<const CmsSketch* const> sources, std::span<const
           target[idx] = (s > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(s);
         }
       }
-      if (wInt > 0 && src->totalCount_ > 0) {
-        if (src->totalCount_ > UINT64_MAX / wInt) {
-          newTotal = UINT64_MAX;
-        } else {
-          uint64_t add = src->totalCount_ * wInt;
-          newTotal = (add > UINT64_MAX - newTotal) ? UINT64_MAX : newTotal + add;
-        }
+    }
+  } else {
+    // Accumulate all weighted source contributions per counter using the exact
+    // same order-independent compensated sum + floor rule as totalCount.
+    constexpr double kMaxU32 = static_cast<double>(UINT32_MAX);
+    const size_t numSources = sources.size();
+    for (uint64_t idx = 0; idx < numCounters; idx++) {
+      for (size_t i = 0; i < numSources; i++) {
+        terms[i] = static_cast<double>(sources[i]->counters_[idx]) * weights[i];
       }
-    } else {
-      for (uint64_t idx = 0; idx < numCounters; idx++) {
-        double sum = static_cast<double>(target[idx]) + static_cast<double>(srcArr[idx]) * weight;
-        if (!std::isfinite(sum) || sum >= kMaxU32) {
-          target[idx] = UINT32_MAX;
-        } else if (sum <= 0.0) {
-          target[idx] = 0;
-        } else {
-          target[idx] = static_cast<uint32_t>(sum);
-        }
-      }
-      double weightedTotal = static_cast<double>(src->totalCount_) * weight;
-      if (!std::isfinite(weightedTotal) || weightedTotal >= kMaxU64) {
-        newTotal = UINT64_MAX;
-      } else if (weightedTotal > 0.0) {
-        uint64_t add = static_cast<uint64_t>(weightedTotal);
-        newTotal = (add > UINT64_MAX - newTotal) ? UINT64_MAX : newTotal + add;
+      double sum = SnapNearIntegerForFloor(OrderIndependentSum(terms, numSources), numSources);
+      if (!std::isfinite(sum) || sum >= kMaxU32) {
+        target[idx] = UINT32_MAX;
+      } else if (sum <= 0.0) {
+        target[idx] = 0;
+      } else {
+        target[idx] = static_cast<uint32_t>(std::floor(sum));
       }
     }
+    releaseHeapTerms();
   }
 
   if (selfAliased) {
@@ -270,7 +358,11 @@ bool CmsSketch::Merge(std::span<const CmsSketch* const> sources, std::span<const
     counters_ = target;
   }
   totalCount_ = newTotal;
-  return true;
+  return MergeStatus::Ok;
+}
+
+bool CmsSketch::Merge(std::span<const CmsSketch* const> sources, std::span<const double> weights) {
+  return MergeWithStatus(sources, weights) == MergeStatus::Ok;
 }
 
 std::optional<CmsSketch> CmsSketch::Clone() const {

@@ -32,7 +32,7 @@ gemini-bloom 是 Gemini 产品线的 Bloom Filter 组件，不是 RedisBloom 的
 | RDB-preamble AOF | 兼容 | Redis 6/7 默认模式，AOF 文件包含 RDB 数据，双向通过 |
 | BF.SCANDUMP / BF.LOADCHUNK | 不兼容 | gemini 使用私有 layer-index cursor 协议，与 RedisBloom 不互通（详见 §5.4） |
 | command-AOF rewrite | 不兼容 | 依赖私有 LOADCHUNK 协议（详见 §5.3） |
-| RESP3 | 支持 | 全部通过 `RedisModule_ReplyWith*` 回复，RESP2/RESP3 由 Redis 自动编码；CI 在 Redis 6/7 上以 RESP3 + RESP2 双协议运行 compat / soak / 迁移测试。回复形状与 RedisBloom 一致（如 `BF.INFO` 在 RESP3 下仍为 array，非 map） |
+| RESP3 | 支持 | 全部通过 `RedisModule_ReplyWith*` 回复，RESP2/RESP3 由 Redis 自动编码；CI 在 Redis 7 / Valkey 9 上以 RESP3 + RESP2 双协议运行 compat / soak / 迁移测试。完整 `BF.INFO` 在 RESP3 下返回 5 字段 map（与 RedisBloom 2.6.25 一致），单字段 `BF.INFO key <field>` 返回单元素 array |
 | BF.DEBUG | 不支持 | RedisBloom 诊断命令，不在实现范围 |
 
 **支持的迁移方式（对客户承诺）：**
@@ -548,7 +548,7 @@ LOADCHUNK key N+1 <layerN_bits>
 - Loading 状态的 key：所有读写命令（BF.EXISTS/ADD/MADD/INSERT/INFO/CARD/SCANDUMP）返回 `ERR filter is being loaded`
 - 已完成的 key：LOADCHUNK cursor>1 返回 `ERR received bad data`，不可被覆写
 - 导入未完成时，RDB 在 flags 中保留 Loading 位，并在 expansion 后写入已接收的数据层数。重启、全量同步、DUMP/RESTORE 和 COPY 后均可从下一层继续。纯命令 AOF 重写只输出头部和已收到的层。
-- 已完成的过滤器沿用原有 RDB 格式。未完成的过滤器使用 Gemini 扩展，请在降级或迁移到 RedisBloom 前完成导入。旧版已保存的不完整快照缺少进度信息，需要从源数据重新导入。
+- 导入进度使用 Gemini 私有扩展保存。迁移到 RedisBloom 前，请先完成过滤器导入。
 
 这保证了已插入数据的 Bloom Filter 不会被 LOADCHUNK 覆写破坏（避免 false negative）。
 
@@ -742,7 +742,7 @@ tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
 
 ### 10.1 Cuckoo Filter（`CF.*` / `MBcuckoo-`）
 - **结构**：可扩展链 `CuckooChain` 管理多层 2 的幂桶数组 `CuckooFilter`，每槽 1 字节非零指纹（0 表示空槽），支持 `CF.DEL` 与 `CF.COUNT`。
-- **内存与扩容保护**：单层上限 `1 GiB`（`kCfMaxLayerDataSize`）、总上限 `2 GiB`（`kCfMaxTotalDataSize`）；非 2 的幂 `EXPANSION` 通过 `std::bit_ceil` 对齐保证扩容必成功。
+- **内存与扩容保护**：单层上限 `1 GiB`（`kCfMaxLayerDataSize`）、总上限 `2 GiB`（`kCfMaxTotalDataSize`）、最大层数上限统一为 `kCfMaxLayers = 65535`（构造、扩容、配置、RDB 及 `SCANDUMP`/`LOADCHUNK` 共用同一常量）；非 2 的幂 `EXPANSION` 通过 `std::bit_ceil` 对齐保证扩容必成功。
 - **性能优化**：链级单次哈希（`CfHashItem`）+ 倒序查层；`CfAltIndex` 编译期 256 项 `constexpr` LUT 消除单字节哈希；64 槽栈上踢出历史消除踢出循环热路径堆分配；无借位 64-bit SWAR 并行桶匹配与计数。
 
 ### 10.2 Count-Min Sketch（`CMS.*` / `MBcms----`）
@@ -752,12 +752,13 @@ tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
 - **大对象 AOF 分片**：超过 32 MiB 时 `AofRewriteCms` 自动以 `CMS.LOADCHUNK key 0 <header>` + 32 MiB 切片流式写出，规避 `proto-max-bulk-len` 限制与 1 GiB 临时缓冲。
 
 ### 10.3 Top-K（`TOPK.*` / `MBtopk---`，HeavyKeeper）
+- **持久化**：Top-K 仅读取当前私有 RDB 编码（`encver 2`）。加载时必须恢复随机数生成器状态，以保证后续相同写入产生一致的衰减结果。
 - **结构**：`width × depth` 的 `{fingerprint, count}` 单元表 + 有序 `Entry[k]` + 开放寻址 $O(1)$ 哈希索引（后向移位无墓碑删除）。
 - **性能优化**：预计算 256 项 `decay^c` 查找表与下溢截断（消除热路径 `std::pow`）；`IncrBy` 真批处理（单次哈希、批量累加/饱和、单次更新 Top-K）；`TOPK.LIST` 零拷贝流式回复；`DefragTopk` 覆盖全部分配（含每条 entry 字符串）且 `FreeEffortTopk2` 随 `NumActive()` 线性缩放。
 - **大对象 AOF 分片**：超过 32 MiB 时 `AofRewriteTopk` 以 `TOPK.LOADCHUNK key 0 <meta+entries>` + 32 MiB cell 切片流式写出；RDB/Wire 加载校验条目唯一性与非递增顺序。
 
 ### 10.4 T-Digest（`TDIGEST.*` / `MBtdigest`）
 - **算法**：标准 Dunning-Ertl $k_1$（arcsin）缩放函数 + 奇偶交替合并扫描，配合仅排序新缓冲再有序归并，在长尾分布（Exp(1)）上将 p99 / p99.9 相对误差分别降至 ~0.02% / ~0.85%。
-- **查询与只读副本**：维护 `prefixWeights_` 累计中点权重前缀和，使 `Quantile` / `Cdf` / `Rank` / `RevRank` / `ByRank` / `ByRevRank` 均为 $O(\log C)$ 零堆分配二分查找；7 个查询命令以 `"readonly"` 注册，完整支持 Redis 7 只读副本（`REPLICAOF`）直接查询。
+- **查询与只读副本**：维护 `prefixWeights_` 累计中点权重前缀和，缓冲区为空（$B = 0$）时 `Quantile` / `Cdf` / `Rank` / `RevRank` / `ByRank` / `ByRevRank` 均为 $O(\log C)$ 零堆分配二分查找；当存在未合并缓冲观测（$B > 0$）时，只读命令先克隆摘要、排序缓冲并合并到临时视图，单次命令准备成本为 $O(C + B \log B)$、临时空间为 $O(C + B)$（同命令内多参数查询共享同一视图），不修改持久化状态，完整支持 Redis 7 / Valkey 9 只读副本（`REPLICAOF`）直接查询。
 - **安全与 KeySpecs**：`TDIGEST.ADD` 全量预检 `std::isfinite` 保证原子性；`TDIGEST.MERGE ... OVERRIDE` 支持自别名合并并注册 Redis 7 动态 KeySpecs；RDB/Wire 加载严格校验 centroids 有序性与权重和一致性。
 

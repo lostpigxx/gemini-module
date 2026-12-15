@@ -8,8 +8,10 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <strings.h>
 #include <string_view>
+#include <vector>
 
 // --- Helpers ---
 
@@ -33,13 +35,40 @@ static ScalingBloomFilter* AllocFilter(uint64_t cap, double rate,
   return mem;
 }
 
-static ScalingBloomFilter* AllocDefaultFilter() {
-  return AllocFilter(g_bloomConfig.defaultCapacity, g_bloomConfig.defaultErrorRate,
-                      g_bloomConfig.defaultExpansion, false);
+struct BloomCreateParams {
+  uint64_t capacity = 0;
+  double errorRate = 0.0;
+  unsigned expansion = 0;
+  bool fixed = false;
+};
+
+static void ReplicateBloomInsert(RedisModuleCtx* ctx, RedisModuleString* key,
+                                 const BloomCreateParams& params,
+                                 RedisModuleString** items, int count) {
+  std::string rateStr = FormatDoubleRoundTrip(params.errorRate);
+  std::vector<RedisModuleString*> args;
+  args.reserve(static_cast<size_t>(count) + 8);
+  args.push_back(key);
+  args.push_back(RedisModule_CreateString(ctx, "ERROR", 5));
+  args.push_back(RedisModule_CreateString(ctx, rateStr.data(), rateStr.size()));
+  args.push_back(RedisModule_CreateString(ctx, "CAPACITY", 8));
+  args.push_back(RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(params.capacity)));
+  if (params.fixed) {
+    args.push_back(RedisModule_CreateString(ctx, "NONSCALING", 10));
+  } else {
+    args.push_back(RedisModule_CreateString(ctx, "EXPANSION", 9));
+    args.push_back(RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(params.expansion)));
+  }
+  args.push_back(RedisModule_CreateString(ctx, "ITEMS", 5));
+  for (int i = 0; i < count; i++) {
+    args.push_back(items[i]);
+  }
+  RedisModule_Replicate(ctx, "BF.INSERT", "v", args.data(), args.size());
 }
 
 static ScalingBloomFilter* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* keyName,
-                                         RedisModuleKey** outKey, bool* created) {
+                                         RedisModuleKey** outKey, bool* created,
+                                         BloomCreateParams* outParams) {
   *created = false;
   auto* key = static_cast<RedisModuleKey*>(
     RedisModule_OpenKey(ctx, keyName, REDISMODULE_READ | REDISMODULE_WRITE));
@@ -47,8 +76,16 @@ static ScalingBloomFilter* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* 
 
   int type = RedisModule_KeyType(key);
   if (type == REDISMODULE_KEYTYPE_EMPTY) {
+    BloomCreateParams params{
+      g_bloomConfig.defaultCapacity,
+      g_bloomConfig.defaultErrorRate,
+      g_bloomConfig.defaultExpansion,
+      false,
+    };
     CreationBudget budget(ctx);
-    auto* filter = budget.Create(AllocDefaultFilter);
+    auto* filter = budget.Create([&] {
+      return AllocFilter(params.capacity, params.errorRate, params.expansion, params.fixed);
+    });
     if (budget.Rejected()) return nullptr;
     if (!filter) {
       RedisModule_ReplyWithError(ctx, "ERR allocation failure");
@@ -61,6 +98,7 @@ static ScalingBloomFilter* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* 
       return nullptr;
     }
     *created = true;
+    if (outParams) *outParams = params;
     return filter;
   }
 
@@ -90,6 +128,12 @@ static const char* FilterFullError(const ScalingBloomFilter* filter) {
   return HasFlag(filter->Flags(), BloomFlags::FixedSize)
     ? "ERR non scaling filter is full"
     : "ERR filter expansion failed";
+}
+
+static void NotifyBloomEvent(RedisModuleCtx* ctx, const char* event, RedisModuleString* key) {
+  if (RedisModule_NotifyKeyspaceEvent) {
+    RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_MODULE, event, key);
+  }
 }
 
 static bool RejectIfLoading(RedisModuleCtx* ctx, const ScalingBloomFilter* filter) {
@@ -181,7 +225,13 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RMFree(filter);
     return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
   }
-  RedisModule_ReplicateVerbatim(ctx);
+  if (fixed) {
+    RedisModule_Replicate(ctx, "BF.RESERVE", "sssc", argv[1], argv[2], argv[3], "NONSCALING");
+  } else {
+    RedisModule_Replicate(ctx, "BF.RESERVE", "ssscl", argv[1], argv[2], argv[3], "EXPANSION",
+                          static_cast<long long>(expansion));
+  }
+  NotifyBloomEvent(ctx, "bf.reserve", argv[1]);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -192,7 +242,8 @@ static int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   RedisModuleKey* key;
   bool created;
-  auto* filter = OpenOrCreate(ctx, argv[1], &key, &created);
+  BloomCreateParams createdParams;
+  auto* filter = OpenOrCreate(ctx, argv[1], &key, &created, &createdParams);
   if (!filter) return REDISMODULE_OK;
 
   size_t len;
@@ -200,10 +251,18 @@ static int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto result = filter->Put(AsBytes(item, len));
 
   if (!result.has_value()) {
-    return RedisModule_ReplyWithError(ctx, FilterFullError(filter));
+    const char* err = FilterFullError(filter);
+    if (created) RedisModule_DeleteKey(key);
+    return RedisModule_ReplyWithError(ctx, err);
   }
 
-  if (*result || created) RedisModule_ReplicateVerbatim(ctx);
+  if (created) {
+    ReplicateBloomInsert(ctx, argv[1], createdParams, argv + 2, 1);
+    NotifyBloomEvent(ctx, "bf.add", argv[1]);
+  } else if (*result) {
+    RedisModule_ReplicateVerbatim(ctx);
+    NotifyBloomEvent(ctx, "bf.add", argv[1]);
+  }
   return RedisModule_ReplyWithLongLong(ctx, *result ? 1 : 0);
 }
 
@@ -214,7 +273,8 @@ static int CmdMadd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   RedisModuleKey* key;
   bool created;
-  auto* filter = OpenOrCreate(ctx, argv[1], &key, &created);
+  BloomCreateParams createdParams;
+  auto* filter = OpenOrCreate(ctx, argv[1], &key, &created, &createdParams);
   if (!filter) return REDISMODULE_OK;
 
   int count = argc - 2;
@@ -237,7 +297,13 @@ static int CmdMadd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   RedisModule_ReplySetArrayLength(ctx, replied);
 
-  if (changed) RedisModule_ReplicateVerbatim(ctx);
+  if (created) {
+    ReplicateBloomInsert(ctx, argv[1], createdParams, argv + 2, count);
+    NotifyBloomEvent(ctx, "bf.madd", argv[1]);
+  } else if (changed) {
+    RedisModule_ReplicateVerbatim(ctx);
+    NotifyBloomEvent(ctx, "bf.madd", argv[1]);
+  }
   return REDISMODULE_OK;
 }
 
@@ -411,7 +477,14 @@ static int CmdInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   RedisModule_ReplySetArrayLength(ctx, replied);
 
-  if (changed) RedisModule_ReplicateVerbatim(ctx);
+  if (keyType == REDISMODULE_KEYTYPE_EMPTY) {
+    BloomCreateParams createdParams{opts.capacity, opts.errorRate, opts.expansion, opts.fixedSize};
+    ReplicateBloomInsert(ctx, argv[1], createdParams, argv + opts.itemsStart, count);
+    NotifyBloomEvent(ctx, "bf.insert", argv[1]);
+  } else if (changed) {
+    RedisModule_ReplicateVerbatim(ctx);
+    NotifyBloomEvent(ctx, "bf.insert", argv[1]);
+  }
   return REDISMODULE_OK;
 }
 
@@ -696,6 +769,7 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   }
 
   RedisModule_ReplicateVerbatim(ctx);
+  NotifyBloomEvent(ctx, "bf.loadchunk", argv[1]);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
