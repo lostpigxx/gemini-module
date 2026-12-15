@@ -631,7 +631,8 @@ static void ReplyWithDocFields(RedisModuleCtx* ctx, const Document* doc,
                                const SearchOptions& opts,
                                const std::string* score_val,
                                const std::unordered_set<std::string>& query_terms,
-                               const char* score_name = "__vec_score") {
+                               const std::string& score_name = "__vec_score",
+                               bool is_hybrid = false) {
   if (!doc) {
     RedisModule_ReplyWithEmptyArray(ctx);
     return;
@@ -648,13 +649,23 @@ static void ReplyWithDocFields(RedisModuleCtx* ctx, const Document* doc,
     std::sort(keys.begin(), keys.end());
   }
 
+  std::string projected;
+  if (score_val) {
+    projected = is_hybrid ? score_name : DistanceOutputName(opts, score_name);
+    if (projected.empty()) score_val = nullptr;
+    else std::erase_if(keys, [&](const auto& key) {
+      auto it = opts.return_aliases.find(key);
+      const auto& output = it == opts.return_aliases.end() ? key : it->second;
+      return output == projected || (opts.explainscore && output == "__score_explanation");
+    });
+  }
   long count = static_cast<long>(keys.size()) * 2;
   if (score_val) count += 2;
   if (score_val && opts.explainscore) count += 2;
 
   ReplyWithMapOrArray(ctx, count / 2);
   if (score_val) {
-    RedisModule_ReplyWithCString(ctx, score_name);
+    RedisModule_ReplyWithStringBuffer(ctx, projected.data(), projected.size());
     RedisModule_ReplyWithCString(ctx, score_val->c_str());
     if (opts.explainscore) {
       std::string expl = opts.scorer_name + "(score=" + *score_val + ")";
@@ -1095,7 +1106,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     qopts.has_slop = opts.has_slop;
     qopts.inorder = opts.inorder;
     qopts.stem = !opts.verbatim;
-    qopts.SetStopwords(entry.spec);
+    qopts.schema = entry.query_schema;
     qopts.language = opts.has_language ? opts.language : entry.spec.language;
     qopts.dialect = opts.has_dialect ? opts.dialect : GetDefaultDialect();
     qopts.scorer = opts.scorer;
@@ -1296,7 +1307,6 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         async_min > 0 && doc_count >= async_min && has_vidx) {
       struct AsyncKnnRow {
         std::string doc_id;
-        std::string score_str;
         bool has_payload = false;
         std::string payload;
         std::vector<std::pair<std::string, std::string>> fields;
@@ -1366,9 +1376,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
             }
             if (!r.opts.nocontent) {
               RedisModule_ReplyWithSimpleString(c, "extra_attributes");
-              RedisModule_ReplyWithMap(c, static_cast<long>(row.fields.size()) + 1);
-              RedisModule_ReplyWithStringBuffer(c, r.score_field.data(), r.score_field.size());
-              RedisModule_ReplyWithCString(c, row.score_str.c_str());
+              RedisModule_ReplyWithMap(c, static_cast<long>(row.fields.size()));
               for (const auto& [k, v] : row.fields) {
                 RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
                 RedisModule_ReplyWithStringBuffer(c, v.data(), v.size());
@@ -1392,9 +1400,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
             }
           }
           if (!r.opts.nocontent) {
-            RedisModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2 + 2);
-            RedisModule_ReplyWithStringBuffer(c, r.score_field.data(), r.score_field.size());
-            RedisModule_ReplyWithCString(c, row.score_str.c_str());
+            RedisModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2);
             for (const auto& [k, v] : row.fields) {
               RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
               RedisModule_ReplyWithStringBuffer(c, v.data(), v.size());
@@ -1426,9 +1432,8 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       auto kctx = std::make_shared<AsyncKnnContext>();
       kctx->bc = bc;
       kctx->opts = opts;
-      kctx->score_field = parsed.knn_score_alias.empty()
-                              ? "__vec_score"
-                              : parsed.knn_score_alias;
+      kctx->score_field = DistanceOutputName(opts, parsed.knn_score_alias.empty()
+                                                      ? "__vec_score" : parsed.knn_score_alias);
       s_knn_reg.Register(bc, kctx);
       if (RedisModule_SetDisconnectCallback) {
         RedisModule_SetDisconnectCallback(bc, DiscCb);
@@ -1470,7 +1475,6 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                     for (const auto& kr : knn_res) {
                       AsyncKnnRow row;
                       row.doc_id = kr.doc_id;
-                      row.score_str = std::to_string(kr.score);
                       const auto* doc = e.doc_store.Get(kr.doc_id);
                       if (doc) {
                         row.has_payload = doc->has_payload;
@@ -1493,6 +1497,10 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                 out_k, (fit != doc->fields.end()) ? gemini_search::ToStdString(fit->second) : "");
                           }
                         }
+                      }
+                      if (!opts.nocontent) {
+                        ProjectDistance(row.fields, kctx->score_field, kr.score,
+                                        opts.explainscore, opts.scorer_name);
                       }
                       kctx->rows.push_back(std::move(row));
                     }
@@ -1544,9 +1552,9 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
 
     long returned = static_cast<long>(knn_results.size());
-    const char* score_field = parsed.knn_score_alias.empty()
+    const std::string score_field = parsed.knn_score_alias.empty()
                                   ? "__vec_score"
-                                  : parsed.knn_score_alias.c_str();
+                                  : parsed.knn_score_alias;
     if (IsResp3Client(ctx)) {
       RedisModule_ReplyWithMap(ctx, 3);
       RedisModule_ReplyWithSimpleString(ctx, "total_results");
@@ -1617,7 +1625,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         async_min > 0 && doc_count >= async_min && !is_trivial_single_term) {
       struct AsyncSearchRow {
         std::string doc_id;
-        std::string score_str;
+        double score = 0;
         std::string sort_key;
         bool has_sort_key = false;
         bool has_payload = false;
@@ -1682,7 +1690,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
             RedisModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
             if (r.opts.withscores) {
               RedisModule_ReplyWithSimpleString(c, "score");
-              RedisModule_ReplyWithCString(c, row.score_str.c_str());
+              RedisModule_ReplyWithDouble(c, row.score);
             }
             if (emit_sk) {
               RedisModule_ReplyWithSimpleString(c, "sortkey");
@@ -1717,14 +1725,15 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         for (const auto& row : r.rows) {
           RedisModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
           if (r.opts.withscores) {
+            auto score_str = std::to_string(row.score);
             if (r.opts.explainscore) {
               RedisModule_ReplyWithArray(c, 2);
-              RedisModule_ReplyWithCString(c, row.score_str.c_str());
-              std::string expl = r.opts.scorer_name + "(score=" + row.score_str + ")";
+              RedisModule_ReplyWithCString(c, score_str.c_str());
+              std::string expl = r.opts.scorer_name + "(score=" + score_str + ")";
               RedisModule_ReplyWithArray(c, 1);
               RedisModule_ReplyWithCString(c, expl.c_str());
             } else {
-              RedisModule_ReplyWithCString(c, row.score_str.c_str());
+              RedisModule_ReplyWithCString(c, score_str.c_str());
             }
           }
           if (!r.opts.withscores && r.opts.withsortkeys && r.opts.has_sortby) {
@@ -1800,7 +1809,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                 size_t slice_fast_total = 0;
                 bool used_slice_fast = false;
                 RangeDistances distances;
-                if (!opts.withscores && !opts.nocontent) qopts.range_distances = &distances;
+                if (!opts.nocontent) qopts.range_distances = &distances;
                 if (opts.withscores) {
                   used_wand = TryEvaluateWandTopK(parsed.root, e, opts, qopts, scored_results,
                                                   &wand_total);
@@ -1918,9 +1927,6 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                   row.has_payload = doc->has_payload;
                   if (opts.withpayloads && doc->has_payload) row.payload = doc->payload;
                   if (opts.nocontent) return;
-                  if (auto it = distances.values.find(row.doc_id); it != distances.values.end()) {
-                    row.fields.emplace_back(distances.alias, std::to_string(it->second));
-                  }
                   std::vector<std::string> keys;
                   if (opts.has_return) {
                     keys = opts.return_fields;
@@ -1956,6 +1962,10 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                       }
                     }
                     row.fields.emplace_back(out_k, std::move(val));
+                  }
+                  if (auto it = distances.values.find(row.doc_id); it != distances.values.end()) {
+                    ProjectDistance(row.fields, DistanceOutputName(opts, distances.alias), it->second,
+                                    opts.explainscore, opts.scorer_name);
                   }
                 };
 
@@ -2013,7 +2023,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                       for (const auto& sr : scored_results) {
                         AsyncSearchRow row;
                         row.doc_id = sr.doc_id;
-                        row.score_str = std::to_string(sr.score);
+                        row.score = sr.score;
                         FillRowFields(e.doc_store.Get(sr.doc_id), row);
                         sctx->rows.push_back(std::move(row));
                       }
@@ -2066,7 +2076,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::string eval_error;
 
   RangeDistances distances;
-  if (!opts.withscores && !opts.nocontent) qopts.range_distances = &distances;
+  if (!opts.nocontent) qopts.range_distances = &distances;
   // Use scored evaluation when WITHSCORES is requested
   std::vector<ScoredResult> scored_results;
   std::vector<std::string> result_ids;
@@ -2207,6 +2217,15 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
+  auto ReplyFields = [&](const Document* doc, const std::string& id) {
+    auto it = distances.values.find(id);
+    if (it == distances.values.end()) {
+      ReplyWithDocFields(ctx, doc, opts, nullptr, query_terms);
+    } else {
+      auto distance = std::to_string(it->second);
+      ReplyWithDocFields(ctx, doc, opts, &distance, query_terms, distances.alias);
+    }
+  };
   if (opts.withscores) {
     // Fast-path LIMIT 0 0: total count only without sorting or field loading
     if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
@@ -2289,7 +2308,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         }
         if (!opts.nocontent) {
           RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
-          ReplyWithDocFields(ctx, doc, opts, nullptr, query_terms);
+          ReplyFields(doc, sr.doc_id);
         }
       }
       RedisModule_ReplyWithSimpleString(ctx, "warning");
@@ -2321,7 +2340,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         }
       }
       if (!opts.nocontent) {
-        ReplyWithDocFields(ctx, doc, opts, nullptr, query_terms);
+        ReplyFields(doc, sr.doc_id);
       }
     }
   } else {
@@ -2359,16 +2378,6 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (opts.has_limit && !used_slice_fast) {
       SliceByLimit(result_ids, opts.limit_offset, opts.limit_count);
     }
-
-    auto ReplyFields = [&](const Document* doc, const std::string& id) {
-      auto it = distances.values.find(id);
-      if (it == distances.values.end()) {
-        ReplyWithDocFields(ctx, doc, opts, nullptr, query_terms);
-      } else {
-        auto distance = std::to_string(it->second);
-        ReplyWithDocFields(ctx, doc, opts, &distance, query_terms, distances.alias.c_str());
-      }
-    };
 
     // Enforce MAXSEARCHRESULTS cap
     size_t max_sr = GetMaxSearchResults();
@@ -2501,7 +2510,7 @@ static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
   std::vector<std::string> result_ids;
 
   RangeDistances distances;
-  if (!req.withscores && !req.count_only) qopts.range_distances = &distances;
+  if (!req.count_only) qopts.range_distances = &distances;
   bool used_wand = false;
   size_t wand_total = 0;
   if (req.withscores) {
@@ -2677,6 +2686,10 @@ static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
       gemini_search::RpcSearchPhase1Item item;
       item.doc_id = std::move(sr.doc_id);
       item.score = sr.score;
+      if (auto it = distances.values.find(item.doc_id); it != distances.values.end()) {
+        item.has_yield_dist = true;
+        item.yield_dist = it->second;
+      }
       FillSortKey(item.doc_id, item);
       items.push_back(std::move(item));
     }
@@ -2688,6 +2701,7 @@ static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
       auto dit = distances.values.find(item.doc_id);
       if (dit != distances.values.end()) {
         item.score = dit->second;
+        item.yield_dist = dit->second;
         item.has_yield_dist = true;
       }
       FillSortKey(item.doc_id, item);
@@ -2762,7 +2776,7 @@ gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
   qopts.has_slop = req.has_slop;
   qopts.inorder = req.inorder;
   qopts.stem = !req.verbatim;
-  qopts.SetStopwords(entry.spec);
+  qopts.schema = entry.query_schema;
   qopts.language = req.has_language ? req.language : entry.spec.language;
   qopts.dialect = req.dialect;
   qopts.scorer = static_cast<ScorerType>(req.scorer);
@@ -2905,7 +2919,7 @@ gemini_search::RpcDfsTermStatsResponse ExecuteLocalDfsTermStats(
   qopts.nostopwords = req.nostopwords || req.verbatim;
   qopts.infields = req.infields;
   qopts.stem = !req.verbatim;
-  qopts.SetStopwords(entry.spec);
+  qopts.schema = entry.query_schema;
   qopts.language = req.has_language ? req.language : entry.spec.language;
   qopts.dialect = req.dialect;
   qopts.max_expansions = GetMaxExpansions();
@@ -2970,7 +2984,7 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
 
   QueryOptions qopts;
   qopts.max_knn_k = GetMaxSearchResults();
-  qopts.SetStopwords(entry.spec);
+  qopts.schema = entry.query_schema;
   qopts.language = entry.spec.language;
   qopts.dialect = req.dialect;
   qopts.scorer = static_cast<ScorerType>(req.scorer);
@@ -3186,7 +3200,7 @@ static bool ParseExplain(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
   std::shared_lock<std::shared_mutex> lock(entry->Mutex());
   QueryOptions qopts;
   qopts.dialect = opts.has_dialect ? opts.dialect : GetDefaultDialect();
-  qopts.SetStopwords(entry->spec);
+  qopts.schema = entry->query_schema;
   qopts.language = entry->spec.language;
   qopts.max_knn_k = GetMaxSearchResults();
   qopts.max_expansions = GetMaxExpansions();
@@ -3298,7 +3312,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::unordered_set<std::string> custom_dict_copy;
   {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-    qopts.SetStopwords(entry.spec);
+    qopts.schema = entry.query_schema;
     qopts.language = entry.spec.language;
     qopts.dialect = GetDefaultDialect();
     qopts.max_expansions = GetMaxExpansions();
@@ -3335,9 +3349,10 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   } else if (is_aggregate) {
     std::string agg_opt_err;
     if (!ParseAggArgsForProfile(argv, opt_start, argc, agg_stages, params,
-                                qopts.dialect, agg_timeout_ms, agg_opt_err)) {
+                                qopts.dialect, agg_timeout_ms, qopts.nostopwords, agg_opt_err)) {
       return RedisModule_ReplyWithError(ctx, agg_opt_err.c_str());
     }
+    qopts.stem = !qopts.nostopwords;
     if (agg_timeout_ms > 0) {
       qopts.deadline_ms = SaturatingAddMs(NowMs(), static_cast<int64_t>(agg_timeout_ms));
     }
@@ -3392,6 +3407,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
 
     gemini_search::ClusterProfileSearchPlan pplan;
+    pplan.knn_k = parsed.has_knn ? parsed.knn_k : 0;
     pplan.parse_time_us = ElapsedUs(t_start, t_parse);
     pplan.timeout_ms = static_cast<int64_t>(sopts.timeout_ms);
     pplan.has_limit = sopts.has_limit;
@@ -3455,6 +3471,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     gemini_search::ClusterProfileAggPlan pplan;
     pplan.parse_time_us = ElapsedUs(t_start, t_parse);
     pplan.timeout_ms = cluster_timeout_ms;
+    pplan.list_fields = gemini_search::ListOutputFields(agg_stages);
     pplan.is_knn = parsed.has_knn;
     pplan.knn_k = parsed.knn_k;
     pplan.reduce_stages = std::move(split.reduce_stages);
@@ -3465,6 +3482,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     mreq.params.reserve(params.size());
     for (const auto& [k, v] : params) mreq.params.emplace_back(k, v);
     mreq.dialect = qopts.dialect;
+    mreq.verbatim = qopts.nostopwords;
     mreq.remaining_timeout_ms = cluster_timeout_ms;
     mreq.mode = (split.mode == gemini_search::ClusterAggPlanSplit::Mode::kMapReduceGroupby) ? 1 : 0;
     mreq.map_stages = std::move(split.map_stages);
@@ -3525,6 +3543,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
     RedisModule_ReplyWithArray(ctx, 2);
     RedisModule_ReplyWithArray(ctx, static_cast<long>(rows.size()));
+    auto list_fields = gemini_search::ListOutputFields(agg_stages);
     for (const auto& row : rows) {
       std::vector<std::string> keys;
       keys.reserve(row.size());
@@ -3533,7 +3552,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
       for (const auto& k : keys) {
         RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-        RedisModule_ReplyWithStringBuffer(ctx, row.at(k).data(), row.at(k).size());
+        ReplyAggFieldValue(ctx, row.at(k), list_fields.count(k));
       }
     }
 
@@ -3896,7 +3915,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   size_t doc_count = 0;
   {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-    qopts.SetStopwords(entry.spec);
+    qopts.schema = entry.query_schema;
     qopts.language = entry.spec.language;
     qopts.dialect = opts.has_dialect ? opts.dialect : GetDefaultDialect();
     qopts.scorer = opts.scorer;
@@ -4461,7 +4480,8 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
           }
         } else if (opts.withscores) {
           std::string score_str = std::to_string(h.score);
-          ReplyWithDocFields(ctx, doc, opts, &score_str, empty_terms, "__hybrid_score");
+          ReplyWithDocFields(ctx, doc, opts, &score_str, empty_terms, "__hybrid_score",
+                             /*is_hybrid=*/true);
         } else {
           ReplyWithDocFields(ctx, doc, opts, nullptr, empty_terms);
         }
@@ -4530,7 +4550,8 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
             }
           }
         } else {
-          ReplyWithDocFields(ctx, doc, opts, &score_str, empty_terms, "__hybrid_score");
+          ReplyWithDocFields(ctx, doc, opts, &score_str, empty_terms, "__hybrid_score",
+                             /*is_hybrid=*/true);
         }
       } else {
         ReplyWithDocFields(ctx, doc, opts, nullptr, empty_terms);

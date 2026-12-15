@@ -585,6 +585,45 @@ def isolated_search(modules, directory, *options):
         stop_redis(proc)
 
 
+def test_partial_replay(search_so: str, workdir: str) -> None:
+    # Both old writers used the identical PARTIAL record. Replay an
+    # actual sequence without first rewriting it through the new module.
+    records = [
+        "FT.CREATE ix ON HASH PREFIX 1 z: SCHEMA t TEXT",
+        "SELECT 1", "FT.ALTER ix SCHEMA ADD n NUMERIC", "SET otherdb yes",
+        "SELECT 0", "HSET z:1 t hello n 2",
+        "FT.CREATE p SCHEMA t TEXT n NUMERIC",
+        "FT.ADD p id PAYLOAD xyz FIELDS t hello",
+        "FT.ADD p id REPLACE PARTIAL FIELDS n 2",
+    ]
+    for merge in (False, True):
+        directory = os.path.join(workdir, f"partial-{merge}")
+        os.makedirs(directory)
+        with open(os.path.join(directory, "appendonly.aof"), "wb") as log:
+            for record in records:
+                tokens = record.split()
+                log.write(f"*{len(tokens)}\r\n".encode())
+                for token in tokens:
+                    log.write(f"${len(token)}\r\n{token}\r\n".encode())
+        extra = ["--geminisearch.aof-partial-merge", "yes"] if merge else []
+        with isolated_search([search_so], directory, "--appendonly", "yes", *extra) as cmd:
+            assert cmd("FT.SEARCH", "ix", "@n:[2 2]", "NOCONTENT") == [1, "z:1"]
+            assert cmd("GET", "otherdb") is None
+            cmd("SELECT", 1)
+            assert cmd("GET", "otherdb") == "yes"
+            cmd("SELECT", 0)
+            result = cmd("FT.SEARCH", "p", "*", "WITHPAYLOADS")
+            assert result[2] == ("xyz" if merge else None), result
+            assert kv_to_dict(result[3]) == ({"n": "2", "t": "hello"} if merge else {"n": "2"})
+            cmd("FT.ADD", "p", "fresh", "PAYLOAD", "a\x00b", "FIELDS", "t", "orange")
+            cmd("FT.ADD", "p", "fresh", "REPLACE", "PARTIAL", "FIELDS", "n", 3)
+        with isolated_search([search_so], directory, "--appendonly", "yes", *extra) as cmd:
+            result = cmd("FT.SEARCH", "p", "orange", "WITHPAYLOADS")
+            assert result[:3] == [1, "fresh", "a\x00b"], result
+            assert kv_to_dict(result[3]) == {"t": "orange", "n": "3"}
+    print("  PASS: legacy ALTER, both PARTIAL policies and materialized binary payloads")
+
+
 def test_drop_dd_replay(search_so: str, workdir: str) -> None:
     # Redis does not run initial-scan timers between AOF commands. A replica
     # replaying DD from its own partially built index would retain these keys.
@@ -640,7 +679,8 @@ def test_snapshot_membership(json_so: str, search_so: str, workdir: str) -> None
         cmd("HSET", "flat:new", "v", vec, "label", "test")
         cmd("FT.CREATE", "strings", "ON", "JSON", "PREFIX", 1, "json:", "SCHEMA",
             "$.a", "AS", "a", "TAG", "INDEXEMPTY", "INDEXMISSING", "$.b", "AS", "b", "TEXT")
-        for i, raw in enumerate(['{"a":"","b":"x"}', '{"b":"x"}', '{"a":null,"b":"x"}']):
+        for i, raw in enumerate(['{"a":"","b":"x"}', '{"b":"x"}', '{"a":null,"b":"x"}',
+                                 '{"a":["",""],"b":"x"}']):
             cmd("JSON.SET", f"json:{i}", "$", raw)
         cmd("FT.CONFIG", "SET", "BG_INDEX_MIN_KEYS", 1)
         cmd("FT.CONFIG", "SET", "BG_INDEX_TICK_MS", 10000)
@@ -653,7 +693,7 @@ def test_snapshot_membership(json_so: str, search_so: str, workdir: str) -> None
         assert cmd("FT.SEARCH", "cn", "向量数据库", "NOCONTENT") == [1, "c"]
         assert cmd("FT.SEARCH", "bg", "apple", "LIMIT", 0, 0) == [20]
         assert kv_to_dict(cmd("FT.INFO", "bg"))["indexing"] == 0
-        assert cmd("FT.SEARCH", "strings", "isempty(@a)", "NOCONTENT") == [1, "json:0"]
+        assert cmd("FT.SEARCH", "strings", "isempty(@a)", "NOCONTENT") == [2, "json:0", "json:3"]
         assert cmd("FT.SEARCH", "strings", "ismissing(@a)", "NOCONTENT") == [2, "json:1", "json:2"]
         assert cmd("FT.SEARCH", "flat", "*=>[KNN 2 @v $q]", "PARAMS", 2, "q", vec, "NOCONTENT") == [1, "flat:new"]
         assert cmd("FT.SEARCH", "flat", "ismissing(@v)", "NOCONTENT") == [0]
@@ -672,6 +712,7 @@ def main() -> int:
 
     workdir = tempfile.mkdtemp(prefix="gemini_ha_mm_")
     try:
+        test_partial_replay(search_so, workdir)
         test_drop_dd_replay(search_so, workdir)
         test_aof_json_index_lifetime(json_so, search_so, workdir)
         test_snapshot_membership(json_so, search_so, workdir)

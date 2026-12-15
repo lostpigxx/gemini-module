@@ -3,6 +3,10 @@
 #include <charconv>
 #include <string_view>
 
+// Startup-only migration policy. Never persist it in AUX or inherit it
+// from a primary: it describes the local AOF's writer, not the index.
+inline int g_search_aof_partial_merge = 0;
+
 struct SearchNumericOption {
   const char* native;
   const char* key;

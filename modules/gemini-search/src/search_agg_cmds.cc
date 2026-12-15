@@ -420,6 +420,7 @@ gemini_search::RpcCursorResponse ExecuteLocalCursorOp(
   }
 
   AggCursor& cursor = it->second;
+  resp.list_fields = cursor.list_fields;
   cursor.last_access_ms = now_ms;
   if (req.has_count && req.count > 0) {
     cursor.batch_size = static_cast<size_t>(req.count);
@@ -455,30 +456,18 @@ gemini_search::RpcCursorResponse ExecuteLocalCursorOp(
   return resp;
 }
 
-static void ReplyAggFieldValue(RedisModuleCtx* ctx, const std::string& val) {
-  if (!val.empty() && val[0] == '\x1E') {
-    if (val.size() == 1) {
-      RedisModule_ReplyWithArray(ctx, 0);
-      return;
-    }
-    std::vector<std::string_view> elems;
-    size_t start = 1;
-    while (start <= val.size()) {
-      size_t sep = val.find('\x1F', start);
-      if (sep == std::string::npos) {
-        elems.emplace_back(val.data() + start, val.size() - start);
-        break;
-      }
-      elems.emplace_back(val.data() + start, sep - start);
-      start = sep + 1;
-    }
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(elems.size()));
-    for (auto sv : elems) {
-      RedisModule_ReplyWithStringBuffer(ctx, sv.data(), sv.size());
-    }
+void ReplyAggFieldValue(RedisModuleCtx* ctx, std::string_view value, bool is_list) {
+  if (!is_list) {
+    RedisModule_ReplyWithStringBuffer(ctx, value.data(), value.size());
     return;
   }
-  RedisModule_ReplyWithStringBuffer(ctx, val.data(), val.size());
+  std::vector<std::string_view> elems;
+  if (!gemini_search::DecodeAggList(value, elems)) {
+    RedisModule_ReplyWithError(ctx, "ERR invalid aggregate list");
+    return;
+  }
+  RedisModule_ReplyWithArray(ctx, static_cast<long>(elems.size()));
+  for (auto elem : elems) RedisModule_ReplyWithStringBuffer(ctx, elem.data(), elem.size());
 }
 
 void ReplyCursorBatch(RedisModuleCtx* ctx, uint64_t cursor_id,
@@ -501,7 +490,8 @@ void ReplyCursorBatch(RedisModuleCtx* ctx, uint64_t cursor_id,
     for (auto& k : keys) {
       RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
       auto fit = row.find(k);
-      ReplyAggFieldValue(ctx, fit != row.end() ? gemini_search::ToStdString(fit->second) : "");
+      ReplyAggFieldValue(ctx, fit != row.end() ? gemini_search::ToStdString(fit->second) : "",
+                         cursor.list_fields.count(k));
     }
   }
 
@@ -559,7 +549,7 @@ int FtCursorCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
       for (const auto& [k, v] : row) {
         RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-        ReplyAggFieldValue(ctx, v);
+        ReplyAggFieldValue(ctx, v, local_resp.list_fields.count(k));
       }
     }
     RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(local_resp.next_cursor_id));
@@ -608,9 +598,11 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
 
   QueryOptions qopts;
   qopts.max_knn_k = GetMaxSearchResults();
-  qopts.SetStopwords(entry.spec);
+  qopts.schema = entry.query_schema;
   qopts.language = entry.spec.language;
   qopts.dialect = req.dialect;
+  qopts.nostopwords = req.verbatim;
+  qopts.stem = !req.verbatim;
   qopts.max_expansions = GetMaxExpansions();
   qopts.min_stem_len = GetMinStemLen();
 
@@ -779,6 +771,7 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
 namespace {
 
 struct ParsedAggOptions {
+  bool verbatim = false;
   std::vector<PipelineStage> stages;
   std::unordered_map<std::string, std::string> params;
   int dialect = 2;
@@ -1120,6 +1113,7 @@ bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int arg
       if (arg_i >= argc) { err_out = "ERR option requires a value"; return false; }
       arg_i++;
     } else if (MatchArg(kw, "VERBATIM") || MatchArg(kw, "ADDSCORES")) {
+      if (MatchArg(kw, "VERBATIM")) out.verbatim = true;
       pending_groupby = nullptr;
       arg_i++;
     } else {
@@ -1169,6 +1163,7 @@ static std::vector<std::string> OrderAggRowKeys(
 }
 
 struct AsyncAggContext {
+  gemini_search::AggListFields list_fields;
   RedisModuleBlockedClient* bc = nullptr;
   std::mutex mu;
   bool cancelled = false;
@@ -1210,7 +1205,7 @@ int AsyncAggReplyCb(RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) {
       RedisModule_ReplyWithMap(c, static_cast<long>(keys.size()));
       for (const auto& k : keys) {
         RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
-        ReplyAggFieldValue(c, row.at(k));
+        ReplyAggFieldValue(c, row.at(k), r.list_fields.count(k));
       }
     }
     RedisModule_ReplyWithSimpleString(c, "warning");
@@ -1224,7 +1219,7 @@ int AsyncAggReplyCb(RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) {
     RedisModule_ReplyWithArray(c, static_cast<long>(keys.size()) * 2);
     for (const auto& k : keys) {
       RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
-      ReplyAggFieldValue(c, row.at(k));
+      ReplyAggFieldValue(c, row.at(k), r.list_fields.count(k));
     }
   }
   return REDISMODULE_OK;
@@ -1249,7 +1244,7 @@ bool ParseAggArgsForProfile(
     RedisModuleString** argv, int start_arg, int argc,
     std::vector<gemini_search::PipelineStage>& stages_out,
     std::unordered_map<std::string, std::string>& params_out,
-    int& dialect_inout, long long& timeout_ms_out, std::string& error_out) {
+    int& dialect_inout, long long& timeout_ms_out, bool& verbatim, std::string& error_out) {
   ParsedAggOptions opts;
   opts.dialect = dialect_inout;
   if (!ParseAggPipelineAndOptions(argv, start_arg, argc, opts, error_out)) {
@@ -1259,6 +1254,7 @@ bool ParseAggArgsForProfile(
   params_out = std::move(opts.params);
   dialect_inout = opts.dialect;
   timeout_ms_out = opts.timeout_ms;
+  verbatim = opts.verbatim;
   return true;
 }
 
@@ -1288,9 +1284,11 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::unordered_set<std::string> custom_dict_copy;
   {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-    qopts.SetStopwords(entry.spec);
+    qopts.schema = entry.query_schema;
     qopts.language = entry.spec.language;
     qopts.dialect = parsed_opts.dialect;
+    qopts.nostopwords = parsed_opts.verbatim;
+    qopts.stem = !parsed_opts.verbatim;
     if (!entry.spec.custom_dict.empty()) {
       std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
       auto dit = GetTermDicts().find(entry.spec.custom_dict);
@@ -1307,6 +1305,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   entry.RecordQueryUse(qopts.dialect);
   auto& params = parsed_opts.params;
   auto& stages = parsed_opts.stages;
+  auto list_fields = gemini_search::ListOutputFields(stages);
   bool with_cursor = parsed_opts.with_cursor;
   size_t cursor_count = parsed_opts.cursor_count;
   int64_t cursor_max_idle_ms = parsed_opts.cursor_max_idle_ms;
@@ -1338,6 +1337,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     auto split = gemini_search::SplitAggPipeline(stages, parsed.has_knn);
 
     gemini_search::ClusterAggPlan aplan;
+    aplan.list_fields = std::move(list_fields);
     aplan.is_knn = parsed.has_knn;
     aplan.knn_k = parsed.knn_k;
     aplan.with_cursor = with_cursor;
@@ -1353,6 +1353,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     mreq.params.reserve(params.size());
     for (const auto& [k, v] : params) mreq.params.emplace_back(k, v);
     mreq.dialect = qopts.dialect;
+    mreq.verbatim = qopts.nostopwords;
     mreq.remaining_timeout_ms = cluster_timeout_ms;
     mreq.mode = (split.mode == gemini_search::ClusterAggPlanSplit::Mode::kMapReduceGroupby) ? 1 : 0;
     mreq.map_stages = std::move(split.map_stages);
@@ -1376,6 +1377,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (!with_cursor && RedisModule_BlockClient && RedisModule_UnblockClient &&
       async_min > 0 && doc_count >= async_min) {
     auto actx = std::make_shared<AsyncAggContext>();
+    actx->list_fields = std::move(list_fields);
     actx->preferred_order = BuildAggFieldOrder(stages);
     // Pass timeout=0 because worker enforces qopts.deadline_ms and unblocks via BlockedClientRegistry
     RedisModuleBlockedClient* bc =
@@ -1577,6 +1579,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       cid = NextCursorId();
       AggCursor cursor;
       cursor.index_name = idx_str;
+      cursor.list_fields = std::move(list_fields);
       cursor.rows.reserve(rows.size());
       for (const auto& r : rows) {
         gemini_search::RmStringMap<gemini_search::RmString> rm_row;
@@ -1610,7 +1613,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         RedisModule_ReplyWithMap(ctx, static_cast<long>(row.size()));
         for (const auto& [k, v] : row) {
           RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ReplyAggFieldValue(ctx, v);
+          ReplyAggFieldValue(ctx, v, bresp.list_fields.count(k));
         }
       }
       RedisModule_ReplyWithSimpleString(ctx, "warning");
@@ -1622,7 +1625,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
         for (const auto& [k, v] : row) {
           RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ReplyAggFieldValue(ctx, v);
+          ReplyAggFieldValue(ctx, v, bresp.list_fields.count(k));
         }
       }
     }
@@ -1642,7 +1645,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         RedisModule_ReplyWithMap(ctx, static_cast<long>(keys.size()));
         for (auto& k : keys) {
           RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ReplyAggFieldValue(ctx, row.at(k));
+          ReplyAggFieldValue(ctx, row.at(k), list_fields.count(k));
         }
       }
       RedisModule_ReplyWithSimpleString(ctx, "warning");
@@ -1655,7 +1658,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
         for (auto& k : keys) {
           RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ReplyAggFieldValue(ctx, row.at(k));
+          ReplyAggFieldValue(ctx, row.at(k), list_fields.count(k));
         }
       }
     }

@@ -635,6 +635,21 @@ def test_search_cluster_phase67(
     print("  PASS: gemini-search Phase 67 two-phase DDL abort on shard conflict")
 
     # 6. Node1 SAVE + restart -> verify aux_save2 (encver 2) restores Schema, HNSW & local docs
+    # Use the node being restarted. Rebuilding from all keys would
+    # silently make :old eligible for DROPINDEX DD.
+    skip_prefix = f"skip:{{{t1}}}:"
+    for source in ("HASH", "JSON"):
+        prefix = skip_prefix + source
+        def write_key(suffix):
+            if source == "HASH":
+                nodes[1].hset(prefix + suffix, "t", "apple")
+            else:
+                nodes[1].execute_command("JSON.SET", prefix + suffix, "$", '{"t":"apple"}')
+        write_key(":old")
+        schema = ["t", "TEXT"] if source == "HASH" else ["$.t", "AS", "t", "TEXT"]
+        nodes[0].execute_command("FT.CREATE", "skip_" + source, "ON", source, "PREFIX", 1, prefix,
+                                 "SKIPINITIALSCAN", "STOPWORDS", 1, "apple", "SCHEMA", *schema)
+        write_key(":new")
     assert nodes[1].save() is True
     nodes[1].close()
     procs[1].terminate()
@@ -653,6 +668,22 @@ def test_search_cluster_phase67(
             if len(nes) == 3 and all(int(ne.get("discovered", 0)) == 1 for ne in nes):
                 break
         time.sleep(0.05)
+
+    for source in ("HASH", "JSON"):
+        idx = "skip_" + source
+        prefix = skip_prefix + source
+        deadline = time.monotonic() + 5
+        while True:
+            hits = nodes[1].execute_command("FT.SEARCH", idx, "*", "NOCONTENT")
+            if hits[0] or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        assert hits == [1, prefix + ":new"], hits
+        assert nodes[0].execute_command("FT.AGGREGATE", idx, "apple", "VERBATIM")[0] == 1
+        nodes[1].execute_command("FT.DROPINDEX", idx, "DD")
+        assert nodes[1].exists(prefix + ":old") and not nodes[1].exists(prefix + ":new")
+        nodes[1].delete(prefix + ":old")
+    print("  PASS: cluster SKIPINITIALSCAN membership and DD after restart")
 
     assert sorted(nodes[1].execute_command("FT._LIST")) == ["p67_hash", "p67_json"]
     n1_id = nodes[1].execute_command("CLUSTER", "MYID")
@@ -678,6 +709,18 @@ def test_search_cluster_phase67(
         knn = n1_raw.execute_command(
             "FT.SEARCH", "p67_hash", "*=>[KNN 1 @vec $qv]", "PARAMS", "2", "qv", v1, "NOCONTENT", "DIALECT", "2"
         )
+        args = ["*=>[KNN 1 @vec $qv]", "PARAMS", 2, "qv", v1, "NOCONTENT"]
+        profile = n1_raw.execute_command("FT.PROFILE", "p67_hash", "SEARCH", "QUERY", *args)
+        assert profile[0] == knn[1:], profile
+        page = n1_raw.execute_command("FT.PROFILE", "p67_hash", "SEARCH", "QUERY", *args, "LIMIT", 1, 1)
+        assert page[0] == [], page
+        scored = n1_raw.execute_command(
+            "FT.SEARCH", "p67_hash", "@vec:[VECTOR_RANGE 5 $qv]=>{$YIELD_DISTANCE_AS: dist}",
+            "PARAMS", 2, "qv", v1, "WITHSCORES", "RETURN", 3, "dist", "AS", "distance")
+        assert scored[0] == 3, scored
+        for i in range(1, len(scored), 3):
+            assert len(scored[i + 2]) == 2 and scored[i + 2][0] == b"distance", scored
+            assert float(scored[i + 2][1]) == (0 if scored[i] == knn[1] else 2), scored
         assert knn[0] == 1 and knn[1] == f"p67h:{{{t1}}}:2".encode(), f"Unexpected KNN after restart: {knn}"
     finally:
         n1_raw.close()
@@ -894,6 +937,22 @@ def test_search_cluster_phase68_golden_parity(
                 sa_pipe.execute()
                 sa_pipe = sa_raw.pipeline(transaction=False)
         sa_pipe.execute()
+
+        # Check the wire type, including the async VECTOR_RANGE result path.
+        sa3 = redis.Redis(protocol=3, host="127.0.0.1", port=sa_port, decode_responses=False)
+        threshold = sa.execute_command("FT.CONFIG", "GET", "ASYNC_MIN_DOCS")[0][1]
+        try:
+            for minimum in (9999, 1):
+                sa.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", minimum)
+                reply = sa3.execute_command(
+                    "FT.SEARCH", "p68_hash", "@v_flat:[VECTOR_RANGE 0.01 $v]=>{$YIELD_DISTANCE_AS: d}",
+                    "PARAMS", 2, "v", saved_v128[0], "WITHSCORES", "RETURN", 3, "d", "AS", "distance")
+                hit = reply[b"results"][0]
+                assert isinstance(hit[b"score"], float), hit
+                assert float(hit[b"extra_attributes"][b"distance"]) == 0, hit
+        finally:
+            sa.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", threshold)
+            sa3.close()
 
         sa_jpipe = sa.pipeline(transaction=False)
         for i in range(1000):
@@ -1586,6 +1645,7 @@ def test_search_cluster_phase70(
             "FT.AGGREGATE", "p70_agg", "*",
             "GROUPBY", "1", "@cat",
             "REDUCE", "COUNT", "0", "AS", "cnt",
+            "REDUCE", "TOLIST", "1", "@sku", "AS", "skus",
             "SORTBY", "2", "@cat", "ASC",
             "WITHCURSOR", "COUNT", "2", "MAXIDLE", "5000",
         ]
@@ -1603,6 +1663,7 @@ def test_search_cluster_phase70(
         collected.extend(rows_to_dicts(b3))
         assert [r["cat"] for r in collected] == sorted(cats)
         assert all(int(r["cnt"]) == 200 for r in collected)
+        assert all(isinstance(r["skus"], list) and r["skus"] for r in collected)
 
         # Cross-node FT.CURSOR DEL
         _, del_cid = nodes[0].execute_command(*cur_cmd)

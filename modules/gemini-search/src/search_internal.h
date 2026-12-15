@@ -4,6 +4,7 @@
 #include "search_commands.h"
 #include "search_executor.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
@@ -13,7 +14,35 @@
 #include <unordered_map>
 #include <vector>
 
+void ReplyAggFieldValue(RedisModuleCtx* ctx, std::string_view value, bool is_list);
+
+// A computed distance participates in RETURN and AS just like a stored
+// field. It replaces the missing-field placeholder produced by a fetch.
+template <class Options>
+inline std::string DistanceOutputName(const Options& opts, const std::string& name) {
+  if (!opts.has_return) return name;
+  if (std::find(opts.return_fields.begin(), opts.return_fields.end(), name) ==
+      opts.return_fields.end()) return {};
+  for (const auto& [field, alias] : opts.return_aliases) {
+    if (field == name) return alias;
+  }
+  return name;
+}
+
+inline void ProjectDistance(std::vector<std::pair<std::string, std::string>>& fields,
+                            const std::string& name, float distance,
+                            bool explain, const std::string& scorer) {
+  if (name.empty()) return;
+  std::erase_if(fields, [&](const auto& kv) {
+    return kv.first == name || (explain && kv.first == "__score_explanation");
+  });
+  auto value = std::to_string(distance);
+  if (explain) fields.insert(fields.begin(), {"__score_explanation", scorer + "(score=" + value + ")"});
+  fields.insert(fields.begin(), {name, std::move(value)});
+}
+
 struct AggCursor {
+  gemini_search::AggListFields list_fields;
   std::string index_name;
   gemini_search::RmVector<gemini_search::RmStringMap<gemini_search::RmString>> rows;
   size_t pos = 0;
@@ -217,6 +246,7 @@ void StartOrRunInitialScan(RedisModuleCtx* ctx, IndexEntry& entry);
 void StopBackgroundIndexing(RedisModuleCtx* ctx, const std::string& index_name);
 void StopAllBackgroundIndexing(RedisModuleCtx* ctx);
 void IndexHashKey(RedisModuleCtx* ctx, IndexEntry& entry, const std::string& key_name);
+void RefreshIndexMembers(RedisModuleCtx* ctx, IndexEntry& entry);
 void IndexJsonKey(RedisModuleCtx* ctx, IndexEntry& entry, const std::string& key_name);
 int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event, RedisModuleString* key);
 void OnFlushDbEvent(RedisModuleCtx* ctx, RedisModuleEvent eid, uint64_t subevent, void* data);
@@ -230,7 +260,7 @@ bool ParseAggArgsForProfile(
     RedisModuleString** argv, int start_arg, int argc,
     std::vector<gemini_search::PipelineStage>& stages_out,
     std::unordered_map<std::string, std::string>& params_out,
-    int& dialect_inout, long long& timeout_ms_out, std::string& error_out);
+    int& dialect_inout, long long& timeout_ms_out, bool& verbatim, std::string& error_out);
 // Index management commands (search_index_cmds.cc)
 int FtCreateCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc);
 int FtDropIndexCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc);

@@ -566,6 +566,7 @@ bool CreateIndexFromRdb(
     const std::unordered_map<std::string, std::string>* prebuilt_hnsw) {
   IndexEntry entry;
   entry.spec = std::move(spec);
+  entry.RefreshQuerySchema();
   entry.SetLastAccessMs(NowMs());
 
   std::unordered_set<std::string> skip_vector_fields;

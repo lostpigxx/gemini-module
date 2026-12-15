@@ -48,6 +48,20 @@ struct IndexStats {
 
 struct IndexEntry {
   IndexSpec spec;
+  std::shared_ptr<const QuerySchema> query_schema;
+
+  void RefreshQuerySchema() {
+    auto schema = std::make_shared<QuerySchema>();
+    for (const auto& field : spec.fields) schema->fields.emplace(field.name, field.type);
+    schema->custom = spec.has_custom_stopwords;
+    schema->stopwords.reserve(spec.custom_stopwords.size());
+    for (auto word : spec.custom_stopwords) {
+      for (char& c : word) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      schema->stopwords.insert(std::move(word));
+    }
+    query_schema = std::move(schema);
+  }
+
   DocumentStore doc_store;
   TagFieldIndices tag_indices;
   NumericFieldIndices numeric_indices;
@@ -61,6 +75,9 @@ struct IndexEntry {
       std::make_unique<std::atomic<int64_t>>(0);
   std::unique_ptr<IndexStats> stats = std::make_unique<IndexStats>();
   uint64_t generation = 0;
+  // Cluster SKIPINITIALSCAN membership waiting for a readable source
+  // (notably JSON on a replica before promotion). Never expose it to DD.
+  std::unordered_set<std::string> pending_members;
   bool bg_indexing = false;
   uint64_t bg_scanned_keys = 0;
   uint64_t bg_total_keys = 0;

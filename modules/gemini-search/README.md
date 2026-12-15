@@ -67,7 +67,7 @@ visibility on peers is eventual. Promotion restarts the idle interval.
 
 | Command | Flags | Description |
 |---|---|---|
-| `FT.ADD index doc_id score [REPLACE [PARTIAL]] [PAYLOAD payload] FIELDS field value [...]` | `write deny-oom` | Directly index a document (legacy API). `PARTIAL` preserves omitted fields and the previous payload. For keyspace-backed vectors, use HSET or JSON.SET because FT.ADD cannot merge an omitted vector stored only in the source key and vector index. |
+| `FT.ADD index doc_id score [REPLACE [PARTIAL]] [PAYLOAD payload] FIELDS field value [...]` | `write deny-oom` | `PARTIAL` preserves omitted fields and payload for manually indexed documents. In standalone mode, IDs matching an index source prefix must be updated with `HSET` or `JSON.SET`. Cluster mode only supports source keys. |
 | `FT.DEL index doc_id [DD]` | `write` | In DB 0, remove a document and delete its key with the caller’s write permission (returns `1` if deleted, `0` otherwise). |
 
 ### Autocomplete, Spellcheck, Dictionaries & Synonyms
@@ -94,7 +94,7 @@ visibility on peers is eventual. Promotion restarts the idle interval.
 
 ## Runtime Configuration (`CONFIG GET/SET` & `FT.CONFIG`)
 
-All runtime parameters are registered as native Redis 7 / Valkey 9 module configs (`GeminiSearch.*`, supporting `CONFIG REWRITE`) and stay synchronized with `FT.CONFIG GET/SET`:
+The following runtime parameters use native Redis 7 / Valkey 9 module configs (`GeminiSearch.*`, supporting `CONFIG REWRITE`) and stay synchronized with `FT.CONFIG GET/SET`. The startup-only `GeminiSearch.aof-partial-merge` option is described under [Recovery and upgrades](#recovery-and-upgrades).
 
 | Parameter (`GeminiSearch.*`) | `FT.CONFIG` Alias | Default | Description |
 |---|---|---|---|
@@ -176,11 +176,14 @@ redis-cli FT.CREATE emb_rq_fp16 ON HASH PREFIX 1 doc: SCHEMA \
 ### Recovery and upgrades
 
 - `FT.DROPINDEX ... DD` propagates the actual key deletions and a separate index drop to replicas and AOF. This keeps replay independent of background scan progress. Older AOF records containing only the original DD command lack the exact key list. If upgrading a live primary with such a log, verify the current keys and complete an AOF rewrite before restarting.
-- Standalone snapshots taken during an initial scan use Search AUX v4. Recovery finishes the scan against the restored keyspace. Readers limited to AUX v3 cannot load these snapshots. For a downgrade, wait for all initial scans to finish and create a fresh snapshot. Completed standalone snapshots and cluster snapshots continue to use v3.
-- For completed standalone indexes, FLAT vector recovery reads existing index members so previously skipped keys stay excluded. Older snapshots have no scan progress marker. If a snapshot predates this change and was taken mid-scan, verify the document count and rebuild affected indexes from their source keys.
+- New `FT.ADD ... PARTIAL` updates replicate and persist the complete merged document and payload. Historical AOF commands lack a version marker. The default `GeminiSearch.aof-partial-merge no` replays them as replacements, matching versions before PR #99. For logs whose unversioned partial updates all came from PR #99, start Redis with `--geminisearch.aof-partial-merge yes` to merge them. This option only affects loading. For mixed or unknown histories, verify the live documents and payloads on the original server, run `BGREWRITEAOF` with `aof-use-rdb-preamble yes`, wait for successful completion and test the rewritten log on a separate instance before upgrading. Neither option can infer the writer for individual old commands.
+- Standalone snapshots use Search AUX v4 during initial scans and v3 once complete. Readers limited to v3 cannot load v4. Wait for scans to finish before creating a downgrade snapshot. A v3 snapshot has no scan progress marker, so ordinary prefix indexes with FLAT vectors rescan their source keys on load. Standalone `SKIPINITIALSCAN` indexes refresh only known members.
+- Clusters with `SKIPINITIALSCAN` indexes use AUX v5 to store each shard's member IDs. Older modules cannot load v5. Other cluster snapshots remain on v3. Before upgrading, save a verified list of intended members for each skipped index. Older cluster snapshots lack these IDs, so recovery logs a warning and leaves membership empty until writes arrive. Reapply the known keys with `HSET` or `JSON.SET` and verify membership before using `FT.DROPINDEX ... DD`. Matching the prefix alone does not establish membership.
+- Use the same module version across the cluster, including replicas. The new snapshot format and RPC extensions for aggregate `VERBATIM`, list cursors and separate vector distances require compatible readers.
 
 ### Query and runtime behavior
 
+- `WITHSCORES` and vector distance fields are independent. When using `RETURN`, include the requested distance field explicitly, for example `RETURN 3 dist AS distance` for a query using `AS dist`.
 - For KNN queries, `INKEYS` restricts the candidate set before ranking. The `LIMIT` window applies after ranking. `MAXSEARCHRESULTS` caps the page size, and cluster requests must also fit the configured scatter limit.
 
 - **Memory Accounting & Eviction**: All core index structures are allocated via `RedisModule_Alloc` and tracked in Redis `used_memory` / `maxmemory`. Index metadata is persisted via `aux_save2` (no bare Redis DB keys), so `allkeys-lru` / `volatile-lru` evictions cleanly remove evicted documents via keyspace callbacks without evicting index metadata, and `noeviction` safely rejects writes via `deny-oom`.

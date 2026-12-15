@@ -59,6 +59,7 @@ static int64_t GetKeyAbsExpireMs(RedisModuleCtx* ctx, const std::string& key_nam
 
 static void RemoveIndexedKey(IndexEntry& entry, const std::string& key_name) {
   std::unique_lock<std::shared_mutex> idx_lk(entry.Mutex());
+  entry.pending_members.erase(key_name);
   if (!entry.doc_store.Contains(key_name)) return;
   RemoveDocFromIndices(entry, key_name);
   entry.doc_store.Remove(key_name);
@@ -318,6 +319,13 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
                                  bool schedule_on_moved = true) {
   std::unordered_map<std::string, std::string> doc_fields;
 
+  // Record deferred JSON writes against this entry, not every index
+  // that happens to match the same prefix at retry time.
+  auto defer = [&]() {
+    if (entry.spec.skip_initial_scan) entry.pending_members.insert(key_name);
+    if (schedule_on_moved) ScheduleJsonKeyRetry(ctx, key_name);
+    return false;
+  };
   gemini_search::FieldFailures malformed;
   for (auto& fspec : entry.spec.fields) {
     const std::string& path =
@@ -334,8 +342,7 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
 
     if (!reply) {
       if (schedule_on_moved && gemini_search::ClusterManager::Instance().IsClusterMode()) {
-        ScheduleJsonKeyRetry(ctx, key_name);
-        return false;
+        return defer();
       }
       continue;
     }
@@ -353,10 +360,7 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
       if (transient_cluster_err) {
         // Slot is IMPORTING during live MIGRATE or cluster is briefly down;
         // defer JSON indexing until slot ownership / cluster_state:ok settles.
-        if (schedule_on_moved) {
-          ScheduleJsonKeyRetry(ctx, key_name);
-        }
-        return false;
+        return defer();
       }
       continue;
     }
@@ -375,7 +379,9 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
 
     if (fspec.type == FieldType::kTag) {
       auto vals = ExtractJsonArray(raw);
-      if (vals.size() == 1 && vals.front().empty()) doc_fields.emplace(fspec.name, "");
+      if (!vals.empty() && std::all_of(vals.begin(), vals.end(), [](const auto& v) { return v.empty(); })) {
+        doc_fields.emplace(fspec.name, "");
+      }
       // On JSON, default TAG semantics treat each string as an atomic value (not split on ','),
       // so join multiple JSON array elements with ASCII Unit Separator '\x1F' unless a custom
       // non-comma SEPARATOR was explicitly configured.
@@ -391,7 +397,9 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
       }
     } else if (fspec.type == FieldType::kText) {
       auto vals = ExtractJsonArray(raw);
-      if (vals.size() == 1 && vals.front().empty()) doc_fields.emplace(fspec.name, "");
+      if (!vals.empty() && std::all_of(vals.begin(), vals.end(), [](const auto& v) { return v.empty(); })) {
+        doc_fields.emplace(fspec.name, "");
+      }
       for (auto& v : vals) {
         if (!v.empty()) {
           if (doc_fields.find(fspec.name) == doc_fields.end())
@@ -425,6 +433,7 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
     }
   }
 
+  entry.pending_members.erase(key_name);
   const bool accepted = PassesIndexFilter(entry.spec, doc_fields);
   // Only extraction failures need counting here. Parsed values are validated downstream.
   if (accepted && entry.stats) {
@@ -480,11 +489,11 @@ static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
     bool still_deferred = false;
     for (const auto& entry_ptr : json_indices) {
       if (!entry_ptr->spec.MatchesPrefix(key_name)) continue;
+      if (entry_ptr->spec.skip_initial_scan && !entry_ptr->pending_members.count(key_name)) continue;
       if (!IndexJsonKeyInternal(ctx, *entry_ptr, key_name,
                                 /*preserve_existing_hnsw=*/false,
                                 /*schedule_on_moved=*/false)) {
         still_deferred = true;
-        break;
       }
     }
     if (still_deferred && attempts < 50) {
@@ -512,6 +521,20 @@ static void ScheduleJsonKeyRetry(RedisModuleCtx* ctx, const std::string& key_nam
 void IndexJsonKey(RedisModuleCtx* ctx, IndexEntry& entry,
                   const std::string& key_name) {
   IndexJsonKeyInternal(ctx, entry, key_name, /*preserve_existing_hnsw=*/false);
+}
+
+void RefreshIndexMembers(RedisModuleCtx* ctx, IndexEntry& entry) {
+  auto ids = entry.doc_store.AllIds();
+  ids.insert(ids.end(), entry.pending_members.begin(), entry.pending_members.end());
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  for (const auto& id : ids) {
+    if (!entry.spec.MatchesPrefix(id)) continue;
+    if (entry.spec.source_type == IndexSourceType::kJson) IndexJsonKey(ctx, entry, id);
+    else IndexHashKey(ctx, entry, id);
+    // Unreadable JSON members remain pending until promotion or retry.
+    if (entry.spec.source_type == IndexSourceType::kHash) entry.pending_members.erase(id);
+  }
 }
 
 struct ScanPrivdata {
@@ -824,6 +847,7 @@ void OnFlushDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
       for (auto& [name, entry_ptr] : GetIndices()) {
         if (!entry_ptr) continue;
         std::unique_lock<std::shared_mutex> idx_lk(entry_ptr->Mutex());
+        entry_ptr->pending_members.clear();
         entry_ptr->doc_store.Clear();
         entry_ptr->tag_indices.Clear();
         entry_ptr->numeric_indices.Clear();
@@ -857,6 +881,7 @@ void OnSwapDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
       if (!entry_ptr) continue;
       {
         std::unique_lock<std::shared_mutex> idx_lk(entry_ptr->Mutex());
+        entry_ptr->pending_members.clear();
         entry_ptr->doc_store.Clear();
         entry_ptr->tag_indices.Clear();
         entry_ptr->numeric_indices.Clear();
@@ -878,7 +903,7 @@ void OnSwapDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
       RedisModule_SelectDb(ctx, 0);
     }
     for (auto& entry_ptr : to_rescan) {
-      StartOrRunInitialScan(ctx, *entry_ptr);
+      if (!entry_ptr->spec.skip_initial_scan) StartOrRunInitialScan(ctx, *entry_ptr);
     }
     if (prev_db != 0 && RedisModule_SelectDb) {
       RedisModule_SelectDb(ctx, prev_db);
@@ -920,10 +945,9 @@ static void ClusterJsonRecoveryTimerCallback(RedisModuleCtx* ctx, void* /*data*/
   RedisModule_SelectDb(ctx, 0);
   for (const auto& idx_name : pending) {
     auto entry_ptr = GetIndexEntryShared(idx_name);
-    // Always rebuild recovered cluster indices regardless of skip_initial_scan:
-    // documents written after FT.CREATE live in Redis keys and must be re-indexed on restart.
     if (entry_ptr && entry_ptr->spec.HasPrefixes()) {
-      ScanExistingKeysPreservingHnsw(ctx, *entry_ptr);
+      if (entry_ptr->spec.skip_initial_scan) RefreshIndexMembers(ctx, *entry_ptr);
+      else ScanExistingKeysPreservingHnsw(ctx, *entry_ptr);
     }
   }
 }
@@ -962,6 +986,13 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
     auto& mgr = gemini_search::ClusterManager::Instance();
     mgr.SetClusterEnabled(GetClusterEnabledConfig());
     if (mgr.IsClusterMode()) {
+      // AOF writes after the RDB preamble may target a new index.
+      for (auto& [owner, keys] : dirty_json) {
+        if (auto entry = owner.lock()) {
+          if (entry->spec.skip_initial_scan) entry->pending_members.insert(keys.begin(), keys.end());
+          ScheduleClusterJsonRecovery(ctx, entry->spec.name);
+        }
+      }
       uint64_t persisted_epoch = GetPersistedSchemaEpoch();
       if (persisted_epoch > mgr.GetSchemaEpoch()) {
         mgr.SetSchemaEpoch(persisted_epoch);
@@ -973,7 +1004,6 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
         bool cluster_ok = IsClusterStateOk(ctx);
         for (const auto& idx_name : pending) {
           auto entry_ptr = GetIndexEntryShared(idx_name);
-          // Rebuild recovered indices regardless of skip_initial_scan
           if (!entry_ptr || !entry_ptr->spec.HasPrefixes()) {
             continue;
           }
@@ -981,6 +1011,8 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
           // until clusterUpdateState() marks cluster_state:ok after startup.
           if (entry_ptr->spec.source_type == IndexSourceType::kJson && !cluster_ok) {
             ScheduleClusterJsonRecovery(ctx, idx_name);
+          } else if (entry_ptr->spec.skip_initial_scan) {
+            RefreshIndexMembers(ctx, *entry_ptr);
           } else {
             ScanExistingKeysPreservingHnsw(ctx, *entry_ptr);
           }
@@ -1011,6 +1043,7 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
             break;
           }
         }
+        if (!entry_ptr->pending_members.empty()) RefreshIndexMembers(ctx, *entry_ptr);
         if (entry_ptr->bg_indexing) {
           // An AUX snapshot may be partial, or incremental AOF may have
           // scheduled a new scan. Finish exactly once against the final DB.
