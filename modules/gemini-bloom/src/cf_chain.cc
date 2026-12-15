@@ -26,7 +26,8 @@ CuckooChain::CuckooChain(uint64_t initialCapacity, uint32_t bucketSize, uint32_t
     : bucketSize_(bucketSize), maxIterations_(maxIterations), expansion_(expansion),
       maxExpansions_(maxExpansions) {
   uint64_t numBuckets = BucketsForCapacity(initialCapacity, bucketSize);
-  if (numBuckets > kCfMaxBuckets || !AppendLayer(numBuckets)) {
+  if (maxExpansions == 0 || maxExpansions > kCfMaxLayers || numBuckets > kCfMaxBuckets ||
+      !AppendLayer(numBuckets)) {
     if (layers_) RMFree(layers_);
     layers_ = nullptr;
     numLayers_ = 0;
@@ -84,6 +85,7 @@ CuckooChain& CuckooChain::operator=(CuckooChain&& other) noexcept {
 // --- Internal helpers ---
 
 bool CuckooChain::AppendLayer(uint64_t numBuckets) {
+  if (numLayers_ >= kCfMaxLayers) return false;
   if (numLayers_ >= layerCapacity_) {
     size_t newCap = std::max(layerCapacity_ * 2, size_t{4});
     if (newCap > SIZE_MAX / sizeof(CfFilterLayer)) return false;
@@ -122,7 +124,9 @@ std::optional<bool> CuckooChain::Add(std::span<const std::byte> item) {
     return true;
   }
 
-  if (expansion_ == 0 || numLayers_ >= maxExpansions_) return std::nullopt;
+  if (expansion_ == 0 || numLayers_ >= maxExpansions_ || numLayers_ >= kCfMaxLayers) {
+    return std::nullopt;
+  }
 
   uint64_t prevBuckets = layers_[numLayers_ - 1].cuckoo.NumBuckets();
   uint64_t nextBuckets = prevBuckets;

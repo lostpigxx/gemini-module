@@ -2097,6 +2097,154 @@ test_assert "Bloom data replicates to a replica" {
   }
 }
 
+test_assert "BF creation parameters replicate and survive AOF replay after config changes (P1-1)" {
+  global port module_path
+
+  set rep_port [find_free_port]
+  set rep_dir [file join $::test_dir rep_p1]
+  file mkdir $rep_dir
+  set rep_fd [start_redis $rep_port $rep_dir replica_p1.rdb \
+    --replicaof 127.0.0.1 $port]
+  set failed [catch {
+    wait_replica_link $rep_fd
+    # Change master defaults ONLY after sync completes
+    r CONFIG SET GeminiBloom.bf-initial-size 5
+    r CONFIG SET GeminiBloom.bf-expansion 3
+    r CONFIG SET GeminiBloom.bf-error-rate 0.05
+
+    r DEL p1_bf_add p1_bf_madd p1_bf_ins p1_bf_res
+    r BF.ADD p1_bf_add item0
+    r BF.MADD p1_bf_madd m0 m1
+    r BF.INSERT p1_bf_ins ITEMS i0 i1
+    r BF.RESERVE p1_bf_res 0.02 7
+
+    # Change master defaults again and update existing keys
+    r CONFIG SET GeminiBloom.bf-initial-size 50
+    r CONFIG SET GeminiBloom.bf-expansion 4
+    for {set i 1} {$i <= 6} {incr i} {
+      r BF.ADD p1_bf_add "item$i"
+    }
+
+    if {[r WAIT 1 5000] < 1} { error "Replica did not acknowledge writes" }
+
+    foreach k {p1_bf_add p1_bf_madd p1_bf_ins p1_bf_res} {
+      set m_info [r BF.INFO $k]
+      set r_info [redis_command $rep_fd BF.INFO $k]
+      if {$m_info ne $r_info} {
+        error "Replica BF.INFO mismatch for $k: master=$m_info replica=$r_info"
+      }
+      if {[r DEBUG DIGEST-VALUE $k] ne [redis_command $rep_fd DEBUG DIGEST-VALUE $k]} {
+        error "Replica digest mismatch for $k"
+      }
+    }
+    if {[lindex [redis_command $rep_fd BF.INFO p1_bf_add Capacity] 0] != 20} {
+      error "Expected scaled capacity 5 + 5*3 = 20 on replica, got [redis_command $rep_fd BF.INFO p1_bf_add Capacity]"
+    }
+    if {[lindex [redis_command $rep_fd BF.INFO p1_bf_res Expansion] 0] != 3} {
+      error "Expected reserved expansion 3 on replica, got [redis_command $rep_fd BF.INFO p1_bf_res Expansion]"
+    }
+  } err opts]
+  catch {r CONFIG SET GeminiBloom.bf-initial-size 100}
+  catch {r CONFIG SET GeminiBloom.bf-expansion 2}
+  catch {r CONFIG SET GeminiBloom.bf-error-rate 0.01}
+  catch {redis_command $rep_fd SHUTDOWN NOSAVE}
+  catch {close $rep_fd}
+  after 200
+  file delete -force $rep_dir
+  if {$failed} { return -options $opts $err }
+
+  # AOF replay with both aof-use-rdb-preamble yes and no
+  foreach preamble {yes no} {
+    set aof_dir [file join $::test_dir "aof_p1_$preamble"]
+    file delete -force $aof_dir
+    file mkdir $aof_dir
+    set conf [file join $aof_dir redis.conf]
+    set f [open $conf w]
+    puts $f "loadmodule $module_path"
+    puts $f "appendonly yes"
+    puts $f "aof-use-rdb-preamble $preamble"
+    puts $f "save \"\""
+    close $f
+
+    set p1 [find_free_port]
+    set fd1 [start_redis_with_conf $conf $p1 $aof_dir]
+    set aof_failed [catch {
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-initial-size 5
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-expansion 3
+      redis_command $fd1 BF.ADD bf_aof_k a1
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-initial-size 20
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-expansion 2
+      redis_command $fd1 CONFIG REWRITE
+      catch {redis_command $fd1 SHUTDOWN NOSAVE}
+      close $fd1
+      set fd1 ""
+      after 200
+
+      set p2 [find_free_port]
+      set fd2 [start_redis_with_conf $conf $p2 $aof_dir]
+      set cap [lindex [redis_command $fd2 BF.INFO bf_aof_k Capacity] 0]
+      set exp [lindex [redis_command $fd2 BF.INFO bf_aof_k Expansion] 0]
+      set ex [redis_command $fd2 BF.EXISTS bf_aof_k a1]
+      catch {redis_command $fd2 SHUTDOWN NOSAVE}
+      close $fd2
+      set fd2 ""
+      if {$cap != 5 || $exp != 3 || $ex != 1} {
+        error "AOF preamble=$preamble replay mismatch: cap=$cap exp=$exp exists=$ex"
+      }
+    } err2 opts2]
+    catch {if {$fd1 ne ""} { redis_command $fd1 SHUTDOWN NOSAVE; close $fd1 }}
+    catch {if {[info exists fd2] && $fd2 ne ""} { redis_command $fd2 SHUTDOWN NOSAVE; close $fd2 }}
+    after 150
+    file delete -force $aof_dir
+    if {$aof_failed} { return -options $opts2 $err2 }
+  }
+}
+
+test_assert "BF error rate round-trips across CONFIG REWRITE and restart (P1-4)" {
+  global module_path
+  foreach rate {0.99999999999 0.9999999999999999 1e-12 0.012345678901234} {
+    set cfg_dir [file join $::test_dir "cfg_p1_4_[string map {. _ - _} $rate]"]
+    file delete -force $cfg_dir
+    file mkdir $cfg_dir
+    set conf [file join $cfg_dir redis.conf]
+    set f [open $conf w]
+    puts $f "loadmodule $module_path"
+    puts $f "save \"\""
+    close $f
+
+    set p1 [find_free_port]
+    set fd1 [start_redis_with_conf $conf $p1 $cfg_dir]
+    set fd2 ""
+    set failed [catch {
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-error-rate $rate
+      set got1 [lindex [redis_command $fd1 CONFIG GET GeminiBloom.bf-error-rate] 1]
+      if {double($got1) != double($rate) || double($got1) >= 1.0} {
+        error "CONFIG GET mismatch for $rate: got $got1"
+      }
+      redis_command $fd1 CONFIG REWRITE
+      catch {redis_command $fd1 SHUTDOWN NOSAVE}
+      close $fd1
+      set fd1 ""
+      after 200
+
+      set p2 [find_free_port]
+      set fd2 [start_redis_with_conf $conf $p2 $cfg_dir]
+      set got2 [lindex [redis_command $fd2 CONFIG GET GeminiBloom.bf-error-rate] 1]
+      if {double($got2) != double($rate) || $got2 ne $got1} {
+        error "Restart CONFIG GET mismatch for $rate: before=$got1 after=$got2"
+      }
+      catch {redis_command $fd2 SHUTDOWN NOSAVE}
+      close $fd2
+      set fd2 ""
+    } err opts]
+    catch {if {$fd1 ne ""} { redis_command $fd1 SHUTDOWN NOSAVE; close $fd1 }}
+    catch {if {$fd2 ne ""} { redis_command $fd2 SHUTDOWN NOSAVE; close $fd2 }}
+    after 150
+    file delete -force $cfg_dir
+    if {$failed} { return -options $opts $err }
+  }
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

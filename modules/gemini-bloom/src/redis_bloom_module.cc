@@ -16,6 +16,7 @@ extern "C" {
 #include "cf_commands.h"
 #include "cf_rdb.h"
 #include "cf_config.h"
+#include "cuckoo_filter.h"
 #include "cms_commands.h"
 #include "cms_rdb.h"
 #include "topk_commands.h"
@@ -48,9 +49,7 @@ int RegisterBloomModuleConfigs(RedisModuleCtx* ctx) {
   }
 
   auto get_err_rate = [](const char*, void*) -> RedisModuleString* {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.10g", g_bloomConfig.defaultErrorRate);
-    return g_cached_bf_err_rate.Get(std::string(buf));
+    return g_cached_bf_err_rate.Get(FormatDoubleRoundTrip(g_bloomConfig.defaultErrorRate));
   };
   auto set_err_rate = [](const char*, RedisModuleString* val, void*,
                          RedisModuleString** err) -> int {
@@ -61,9 +60,7 @@ int RegisterBloomModuleConfigs(RedisModuleCtx* ctx) {
       return REDISMODULE_ERR;
     }
     g_bloomConfig.defaultErrorRate = v;
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.10g", v);
-    (void)g_cached_bf_err_rate.Get(std::string(buf));
+    (void)g_cached_bf_err_rate.Get(FormatDoubleRoundTrip(v));
     return REDISMODULE_OK;
   };
   if (RedisModule_RegisterStringConfig(ctx, "bf-error-rate", "0.01", REDISMODULE_CONFIG_DEFAULT,
@@ -140,7 +137,8 @@ int RegisterBloomModuleConfigs(RedisModuleCtx* ctx) {
   }
 
   if (RedisModule_RegisterNumericConfig(
-          ctx, "cf-max-expansions", 32, REDISMODULE_CONFIG_DEFAULT, 1, 65535,
+          ctx, "cf-max-expansions", 32, REDISMODULE_CONFIG_DEFAULT, 1,
+          static_cast<long long>(kCfMaxLayers),
           [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultMaxExpansions); },
           [](const char*, long long val, void*, RedisModuleString**) -> int {
             g_cfConfig.defaultMaxExpansions = static_cast<uint32_t>(val);

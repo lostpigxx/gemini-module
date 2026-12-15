@@ -1,6 +1,9 @@
 #pragma once
 
+#include <charconv>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 #ifndef REDISMODULE_API
 #define REDISMODULE_API extern
@@ -23,5 +26,13 @@ struct BloomConfig {
 };
 
 extern BloomConfig g_bloomConfig;
+
+inline std::string FormatDoubleRoundTrip(double v) {
+  char buf[64];
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+  if (ec == std::errc{}) return std::string(buf, static_cast<size_t>(ptr - buf));
+  int n = std::snprintf(buf, sizeof(buf), "%.17g", v);
+  return n > 0 ? std::string(buf, static_cast<size_t>(n)) : std::string("0");
+}
 
 int BloomConfigLoad(RedisModuleCtx* ctx, RedisModuleString** argv, int argc);

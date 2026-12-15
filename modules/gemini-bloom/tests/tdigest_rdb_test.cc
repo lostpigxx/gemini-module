@@ -479,3 +479,36 @@ TEST(TdigestModuleType, DefragTdigestRelocatesBuffersAndPreservesData) {
 
   DestroySketch(relocated);
 }
+
+TEST(TdigestRdb, ExtremeMergedSketchRoundTripsRdbAndChunk) {
+  auto* src = CreateSketch(1.0);
+  ASSERT_TRUE(src->Add(-1.5e308));
+  ASSERT_TRUE(src->Add(-1.0e308));
+  ASSERT_TRUE(src->Add(1.0e308));
+  ASSERT_TRUE(src->Add(1.5e308));
+
+  auto* dst = CreateSketch(1.0);
+  const TdigestSketch* list[] = {src};
+  ASSERT_TRUE(dst->Merge(list));
+
+  // RDB round-trip
+  auto* loaded = TdigestRdbRoundTrip(dst, kTdigestEncVerCurrent);
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_DOUBLE_EQ(loaded->Min(), -1.5e308);
+  EXPECT_DOUBLE_EQ(loaded->Max(), 1.5e308);
+  EXPECT_TRUE(std::isfinite(loaded->Quantile(0.5)));
+  EXPECT_TRUE(std::isfinite(loaded->Quantile(0.75)));
+  DestroySketch(loaded);
+
+  // LOADCHUNK round-trip
+  size_t sz = TdigestComputeChunkSize(*dst);
+  std::vector<char> buf(sz);
+  ASSERT_EQ(TdigestSerializeChunk(*dst, buf.data()), sz);
+  auto* chunkLoaded = TdigestDeserializeChunk(buf.data(), buf.size());
+  ASSERT_NE(chunkLoaded, nullptr);
+  EXPECT_TRUE(std::isfinite(chunkLoaded->Quantile(0.5)));
+  DestroySketch(chunkLoaded);
+
+  DestroySketch(src);
+  DestroySketch(dst);
+}

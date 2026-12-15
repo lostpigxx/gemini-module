@@ -652,6 +652,49 @@ test_assert "TDIGEST AOF rewrite and reload via TDIGEST.LOADCHUNK" {
   }
 }
 
+test_assert "TDIGEST extreme finite values survive merge, query, DUMP/RESTORE, and RDB/AOF reload (P1-3)" {
+  r DEL td_ext_src td_ext_dst td_ext_restored td_ext_pair td_ext_big
+  r TDIGEST.CREATE td_ext_src COMPRESSION 1
+  r TDIGEST.ADD td_ext_src -1.5e308 -1e308 1e308 1.5e308
+  r TDIGEST.MERGE td_ext_dst 1 td_ext_src COMPRESSION 1
+
+  set qs [r TDIGEST.QUANTILE td_ext_dst 0.5 0.75]
+  foreach q $qs {
+    if {[string match -nocase "*inf*" $q] || [string match -nocase "*nan*" $q]} {
+      error "Expected finite quantile for merged extreme digest, got $qs"
+    }
+    if {double($q) < -1.5e308 || double($q) > 1.5e308} {
+      error "Quantile $q out of [-1.5e308, 1.5e308]"
+    }
+  }
+
+  # DUMP / RESTORE must succeed on merged extreme digest
+  set raw [r DUMP td_ext_dst]
+  r RESTORE td_ext_restored 0 $raw
+  set qs2 [r TDIGEST.QUANTILE td_ext_restored 0.5 0.75]
+  if {$qs2 ne $qs} { error "Restored extreme digest mismatch: $qs2 vs $qs" }
+
+  # Read-only median and trimmed mean on extreme values
+  r TDIGEST.CREATE td_ext_pair COMPRESSION 100
+  r TDIGEST.ADD td_ext_pair -1e308 1e308
+  set med [lindex [r TDIGEST.QUANTILE td_ext_pair 0.5] 0]
+  if {[string match -nocase "*inf*" $med] || abs(double($med)) > 1.0} {
+    error "Expected finite median 0 for [-1e308, 1e308], got $med"
+  }
+
+  r TDIGEST.CREATE td_ext_big COMPRESSION 100
+  r TDIGEST.ADD td_ext_big 1e308 1e308
+  set tm [r TDIGEST.TRIMMED_MEAN td_ext_big 0 1]
+  if {[string match -nocase "*inf*" $tm] || abs(double($tm) - 1e308) > 1e295} {
+    error "Expected trimmed mean 1e308, got $tm"
+  }
+
+  # DEBUG RELOAD (RDB save + load) must succeed with merged extreme digest present
+  r DEBUG RELOAD
+  set qs3 [r TDIGEST.QUANTILE td_ext_dst 0.5 0.75]
+  if {$qs3 ne $qs} { error "Post-reload extreme digest mismatch: $qs3 vs $qs" }
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

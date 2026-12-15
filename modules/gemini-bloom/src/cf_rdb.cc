@@ -6,8 +6,6 @@
 
 #include <cstring>
 
-constexpr uint32_t kCfMaxLayers = 1024;
-
 // --- Field validation ---
 // Rejects states that would cause UB (divide-by-zero, shift overflow) or
 // silent corruption, whether coming from RDB load or SCANDUMP/LOADCHUNK.
@@ -22,10 +20,11 @@ static bool ValidateCfLayerFields(uint64_t numBuckets, uint32_t bucketSize, uint
 }
 
 static bool ValidateCfChainFields(uint32_t numLayers, uint32_t bucketSize, uint32_t maxIterations,
-                                   uint32_t expansion) {
+                                   uint32_t expansion, uint32_t maxExpansions) {
   if (numLayers == 0 || numLayers > kCfMaxLayers) return false;
   if (bucketSize == 0 || bucketSize > kCfMaxBucketSize) return false;
   if (maxIterations == 0 || maxIterations > kCfMaxIterations) return false;
+  if (maxExpansions > kCfMaxLayers) return false;
   (void)expansion;  // 0 is valid (fixed-size, no auto-expansion)
   return true;
 }
@@ -85,7 +84,7 @@ static CuckooChain* ReadCfChain(RdbReader& r) {
   shell.maxExpansions = static_cast<uint32_t>(rawMaxExpansions);
 
   if (!ValidateCfChainFields(shell.numLayers, shell.bucketSize, shell.maxIterations,
-                              shell.expansion)) {
+                              shell.expansion, shell.maxExpansions)) {
     return nullptr;
   }
 
@@ -182,7 +181,8 @@ CuckooChain* CfDeserializeHeader(const void* data, size_t length) {
 
   CfWireHeader hdr{};
   std::memcpy(&hdr, data, sizeof(hdr));
-  if (!ValidateCfChainFields(hdr.numLayers, hdr.bucketSize, hdr.maxIterations, hdr.expansion)) {
+  if (!ValidateCfChainFields(hdr.numLayers, hdr.bucketSize, hdr.maxIterations, hdr.expansion,
+                              hdr.maxExpansions)) {
     return nullptr;
   }
   if (hdr.totalDeleted > hdr.totalItems) return nullptr;

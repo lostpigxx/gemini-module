@@ -11,6 +11,7 @@
 #include <cstring>
 #include <strings.h>
 #include <string_view>
+#include <vector>
 
 // --- Helpers ---
 
@@ -32,15 +33,27 @@ static CuckooChain* AllocFilter(uint64_t capacity, uint32_t bucketSize, uint32_t
   return mem;
 }
 
-static CuckooChain* AllocDefaultFilter() {
-  return AllocFilter(g_cfConfig.defaultCapacity, g_cfConfig.defaultBucketSize,
-                      g_cfConfig.defaultMaxIterations,
-                         g_cfConfig.defaultExpansion,
-                      g_cfConfig.defaultMaxExpansions);
+struct CfCreateParams {
+  uint64_t capacity = 0;
+  uint32_t bucketSize = 0;
+  uint32_t maxIterations = 0;
+  uint32_t expansion = 0;
+  uint32_t maxExpansions = 0;
+};
+
+static void ReplicateCfReserve(RedisModuleCtx* ctx, RedisModuleString* key,
+                               const CfCreateParams& params) {
+  RedisModule_Replicate(ctx, "CF.RESERVE", "slclclclcl",
+                        key, static_cast<long long>(params.capacity),
+                        "BUCKETSIZE", static_cast<long long>(params.bucketSize),
+                        "MAXITERATIONS", static_cast<long long>(params.maxIterations),
+                        "EXPANSION", static_cast<long long>(params.expansion),
+                        "MAXEXPANSIONS", static_cast<long long>(params.maxExpansions));
 }
 
 static CuckooChain* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* keyName,
-                                  RedisModuleKey** outKey, bool* created) {
+                                  RedisModuleKey** outKey, bool* created,
+                                  CfCreateParams* outParams) {
   *created = false;
   auto* key = static_cast<RedisModuleKey*>(
     RedisModule_OpenKey(ctx, keyName, REDISMODULE_READ | REDISMODULE_WRITE));
@@ -48,8 +61,18 @@ static CuckooChain* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* keyName
 
   int type = RedisModule_KeyType(key);
   if (type == REDISMODULE_KEYTYPE_EMPTY) {
+    CfCreateParams params{
+      g_cfConfig.defaultCapacity,
+      g_cfConfig.defaultBucketSize,
+      g_cfConfig.defaultMaxIterations,
+      g_cfConfig.defaultExpansion,
+      g_cfConfig.defaultMaxExpansions,
+    };
     CreationBudget budget(ctx);
-    auto* filter = budget.Create(AllocDefaultFilter);
+    auto* filter = budget.Create([&] {
+      return AllocFilter(params.capacity, params.bucketSize, params.maxIterations,
+                         params.expansion, params.maxExpansions);
+    });
     if (budget.Rejected()) return nullptr;
     if (!filter) {
       RedisModule_ReplyWithError(ctx, "ERR allocation failure");
@@ -62,6 +85,7 @@ static CuckooChain* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* keyName
       return nullptr;
     }
     *created = true;
+    if (outParams) *outParams = params;
     return filter;
   }
 
@@ -109,7 +133,9 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   uint32_t bucketSize = g_cfConfig.defaultBucketSize;
   uint32_t maxIterations = g_cfConfig.defaultMaxIterations;
   uint32_t expansion = g_cfConfig.defaultExpansion;
+  uint32_t maxExpansions = g_cfConfig.defaultMaxExpansions;
   bool bucketSizeSet = false, maxIterationsSet = false, expansionSet = false;
+  bool maxExpansionsSet = false;
 
   for (int i = 3; i < argc; i++) {
     size_t len;
@@ -145,6 +171,16 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR bad expansion");
       }
       expansion = static_cast<uint32_t>(val);
+    } else if (MatchArg(sv, "MAXEXPANSIONS")) {
+      if (maxExpansionsSet) return RedisModule_ReplyWithError(ctx, "ERR duplicate MAXEXPANSIONS option");
+      maxExpansionsSet = true;
+      if (++i >= argc) return RedisModule_ReplyWithError(ctx, "ERR MAXEXPANSIONS expects a numeric argument");
+      long long val;
+      if (RedisModule_StringToLongLong(argv[i], &val) != REDISMODULE_OK || val <= 0 ||
+          static_cast<uint64_t>(val) > kCfMaxLayers) {
+        return RedisModule_ReplyWithError(ctx, "ERR bad max expansions");
+      }
+      maxExpansions = static_cast<uint32_t>(val);
     } else {
       return RedisModule_ReplyWithError(ctx, "ERR unrecognized option");
     }
@@ -159,10 +195,14 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
   }
 
+  CfCreateParams createdParams{
+    static_cast<uint64_t>(capacity), bucketSize, maxIterations, expansion, maxExpansions,
+  };
   CreationBudget budget(ctx);
   auto* filter = budget.Create([&] {
-    return AllocFilter(static_cast<uint64_t>(capacity), bucketSize, maxIterations, expansion,
-                       g_cfConfig.defaultMaxExpansions);
+    return AllocFilter(createdParams.capacity, createdParams.bucketSize,
+                       createdParams.maxIterations, createdParams.expansion,
+                       createdParams.maxExpansions);
   });
   if (budget.Rejected()) return REDISMODULE_OK;
   if (!filter) {
@@ -174,7 +214,7 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RMFree(filter);
     return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
   }
-  RedisModule_ReplicateVerbatim(ctx);
+  ReplicateCfReserve(ctx, argv[1], createdParams);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -187,7 +227,8 @@ static int AddCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, bo
 
   RedisModuleKey* key;
   bool created;
-  auto* filter = OpenOrCreate(ctx, argv[1], &key, &created);
+  CfCreateParams createdParams;
+  auto* filter = OpenOrCreate(ctx, argv[1], &key, &created, &createdParams);
   if (!filter) return REDISMODULE_OK;
 
   size_t len;
@@ -200,10 +241,16 @@ static int AddCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, bo
 
   auto result = filter->Add(itemSpan);
   if (!result.has_value()) {
+    if (created) RedisModule_DeleteKey(key);
     return RedisModule_ReplyWithError(ctx, FilterFullError());
   }
 
-  RedisModule_ReplicateVerbatim(ctx);
+  if (created) {
+    ReplicateCfReserve(ctx, argv[1], createdParams);
+    RedisModule_Replicate(ctx, nx ? "CF.ADDNX" : "CF.ADD", "ss", argv[1], argv[2]);
+  } else {
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   return RedisModule_ReplyWithLongLong(ctx, 1);
 }
 
@@ -285,15 +332,24 @@ static int InsertCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc,
 
   CuckooChain* filter = nullptr;
   int keyType = RedisModule_KeyType(key);
+  CfCreateParams createdParams{};
 
   if (keyType == REDISMODULE_KEYTYPE_EMPTY) {
     if (opts.noCreate) {
       return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
     }
+    createdParams = {
+      opts.capacity,
+      g_cfConfig.defaultBucketSize,
+      g_cfConfig.defaultMaxIterations,
+      g_cfConfig.defaultExpansion,
+      g_cfConfig.defaultMaxExpansions,
+    };
     CreationBudget budget(ctx);
     filter = budget.Create([&] {
-      return AllocFilter(opts.capacity, g_cfConfig.defaultBucketSize, g_cfConfig.defaultMaxIterations,
-                         g_cfConfig.defaultExpansion, g_cfConfig.defaultMaxExpansions);
+      return AllocFilter(createdParams.capacity, createdParams.bucketSize,
+                         createdParams.maxIterations, createdParams.expansion,
+                         createdParams.maxExpansions);
     });
     if (budget.Rejected()) return REDISMODULE_OK;
     if (!filter) {
@@ -314,7 +370,7 @@ static int InsertCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc,
 
   RedisModule_ReplyWithArray(ctx, count);
 
-  bool changed = false;
+  bool changed = (keyType == REDISMODULE_KEYTYPE_EMPTY);
   for (int i = 0; i < count; i++) {
     size_t len;
     const char* item = RedisModule_StringPtrLen(argv[opts.itemsStart + i], &len);
@@ -337,7 +393,20 @@ static int InsertCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc,
     changed = true;
   }
 
-  if (changed) RedisModule_ReplicateVerbatim(ctx);
+  if (keyType == REDISMODULE_KEYTYPE_EMPTY) {
+    ReplicateCfReserve(ctx, argv[1], createdParams);
+    std::vector<RedisModuleString*> args;
+    args.reserve(static_cast<size_t>(count) + 3);
+    args.push_back(argv[1]);
+    args.push_back(RedisModule_CreateString(ctx, "NOCREATE", 8));
+    args.push_back(RedisModule_CreateString(ctx, "ITEMS", 5));
+    for (int i = 0; i < count; i++) {
+      args.push_back(argv[opts.itemsStart + i]);
+    }
+    RedisModule_Replicate(ctx, nx ? "CF.INSERTNX" : "CF.INSERT", "v", args.data(), args.size());
+  } else if (changed) {
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   return REDISMODULE_OK;
 }
 

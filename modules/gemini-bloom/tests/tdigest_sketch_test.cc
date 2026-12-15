@@ -339,3 +339,52 @@ TEST(TdigestSketchTest, BatchCommitAcrossFlushes) {
   EXPECT_EQ(sketch->NumBuffered(), 0u);
   EXPECT_EQ(sketch->Max(), 5);
 }
+
+TEST(TdigestSketchTest, ExtremeFiniteValuesDoNotOverflowOnMergeOrQuery) {
+  auto src = TdigestSketch::Create(1.0);
+  ASSERT_TRUE(src);
+  ASSERT_TRUE(src->Add(-1.5e308));
+  ASSERT_TRUE(src->Add(-1.0e308));
+  ASSERT_TRUE(src->Add(1.0e308));
+  ASSERT_TRUE(src->Add(1.5e308));
+
+  auto dst = TdigestSketch::Create(1.0);
+  ASSERT_TRUE(dst);
+  const TdigestSketch* list[] = {&(*src)};
+  ASSERT_TRUE(dst->Merge(list));
+
+  ASSERT_GT(dst->NumCentroids(), 0u);
+  for (uint32_t i = 0; i < dst->NumCentroids(); i++) {
+    const auto& c = dst->GetCentroidArray()[i];
+    EXPECT_TRUE(std::isfinite(c.mean));
+    EXPECT_GE(c.mean, -1.5e308);
+    EXPECT_LE(c.mean, 1.5e308);
+    if (i > 0) EXPECT_GE(c.mean, dst->GetCentroidArray()[i - 1].mean);
+  }
+  double p50 = dst->Quantile(0.5);
+  double p75 = dst->Quantile(0.75);
+  EXPECT_TRUE(std::isfinite(p50));
+  EXPECT_TRUE(std::isfinite(p75));
+  EXPECT_GE(p50, -1.5e308);
+  EXPECT_LE(p50, 1.5e308);
+  EXPECT_GE(p75, -1.5e308);
+  EXPECT_LE(p75, 1.5e308);
+
+  // Opposite-sign interpolation median must be finite (0.0), not inf.
+  auto pair = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(pair);
+  ASSERT_TRUE(pair->Add(-1.0e308));
+  ASSERT_TRUE(pair->Add(1.0e308));
+  double med = pair->Quantile(0.5);
+  EXPECT_TRUE(std::isfinite(med));
+  EXPECT_DOUBLE_EQ(med, 0.0);
+
+  // TrimmedMean over large same-sign values must not overflow to inf.
+  auto big = TdigestSketch::Create(100.0);
+  ASSERT_TRUE(big);
+  ASSERT_TRUE(big->Add(1.0e308));
+  ASSERT_TRUE(big->Add(1.0e308));
+  double tm = big->TrimmedMean(0.0, 1.0);
+  EXPECT_TRUE(std::isfinite(tm));
+  EXPECT_DOUBLE_EQ(tm, 1.0e308);
+}

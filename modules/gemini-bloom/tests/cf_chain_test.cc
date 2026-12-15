@@ -343,3 +343,28 @@ TEST(CuckooChainTest, RejectsLayerExceedingMemoryCap) {
   auto tooBig = CuckooFilter::Create(1ULL << 26, 32, 20);  // 2 GiB > 1 GiB
   EXPECT_FALSE(tooBig.has_value());
 }
+
+TEST(CuckooChainTest, RejectsInvalidMaxExpansions) {
+  CuckooChain zeroMax(4, 1, 10, 1, 0);
+  EXPECT_FALSE(zeroMax.IsValid());
+
+  CuckooChain overMax(4, 1, 10, 1, kCfMaxLayers + 1);
+  EXPECT_FALSE(overMax.IsValid());
+}
+
+TEST(CuckooChainTest, ExpandsToMaxLayersAndRejectsNextWithoutMutation) {
+  CuckooChain chain(1, 1, 20, 1, kCfMaxLayers);
+  ASSERT_TRUE(chain.IsValid());
+  auto item = std::string("same");
+  for (uint32_t i = 0; i < kCfMaxLayers; i++) {
+    ASSERT_TRUE(chain.Add(ToSpan(item)).has_value()) << "failed at layer " << i;
+  }
+  EXPECT_EQ(chain.NumLayers(), kCfMaxLayers);
+  EXPECT_EQ(chain.TotalItems(), kCfMaxLayers);
+
+  // Next insert exceeds kCfMaxLayers and must leave chain state unmodified.
+  EXPECT_FALSE(chain.Add(ToSpan(item)).has_value());
+  EXPECT_EQ(chain.NumLayers(), kCfMaxLayers);
+  EXPECT_EQ(chain.TotalItems(), kCfMaxLayers);
+  EXPECT_EQ(chain.Count(ToSpan(item)), kCfMaxLayers);
+}

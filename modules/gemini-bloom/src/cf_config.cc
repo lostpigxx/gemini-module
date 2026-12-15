@@ -78,7 +78,7 @@ int CfConfigLoad(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
       long long val;
       if (RedisModule_StringToLongLong(argv[i], &val) != REDISMODULE_OK ||
-          val <= 0 || val > 65535) {
+          val <= 0 || static_cast<uint64_t>(val) > kCfMaxLayers) {
         RedisModule_Log(ctx, "warning", "Invalid CF_MAX_EXPANSIONS");
         return REDISMODULE_ERR;
       }
