@@ -938,12 +938,38 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
     if {$live_n != 15 || $live_len != 2 || $live_ok ne "true"} {
       error "Live replication mismatch: n=$live_n len=$live_len ok=$live_ok ($progress)"
     }
+
+    # Issue #102 #1: unmet NX on compact int array must not cause primary/replica divergence
+    r JSON.SET rep_cnt $ {[9007199254740992]}
+    set ack1 [r WAIT 1 5000]
+    if {$ack1 != 1} { error "WAIT after initial SET returned $ack1" }
+    set mem_before [r JSON.DEBUG MEMORY rep_cnt]
+    set nx_res [r JSON.SET rep_cnt {$[0]} 7 NX]
+    if {$nx_res ne "(nil)"} { error "Expected (nil) for unmet NX, got $nx_res" }
+    set mem_after [r JSON.DEBUG MEMORY rep_cnt]
+    if {$mem_after != $mem_before} {
+      error "Unmet NX altered memory layout: before=$mem_before after=$mem_after"
+    }
+    r JSON.ARRAPPEND rep_cnt $ 0.5
+    r JSON.NUMINCRBY rep_cnt {$[0]} 1
+    set ack2 [r WAIT 1 5000]
+    if {$ack2 != 1} { error "WAIT after ARRAPPEND/NUMINCRBY returned $ack2" }
+    set p_val [r JSON.GET rep_cnt]
+    set r_val [redis_command $rep_fd JSON.GET rep_cnt]
+    set p_types [r JSON.TYPE rep_cnt {$[*]}]
+    set r_types [redis_command $rep_fd JSON.TYPE rep_cnt {$[*]}]
+    if {$p_val ne {[9007199254740993,0.5]} || $r_val ne $p_val} {
+      error "Primary/replica divergence: primary=$p_val replica=$r_val"
+    }
+    if {$p_types ne {integer number} || $r_types ne $p_types} {
+      error "Primary/replica type divergence: primary=$p_types replica=$r_types"
+    }
   } failure]
 
   catch {redis_command $rep_fd SHUTDOWN NOSAVE}
   catch {close $rep_fd}
   file delete -force "/tmp/$rep_rdb" $rep_log
-  r DEL rep_pre rep_live
+  r DEL rep_pre rep_live rep_cnt
 
   if {$failed} { error $failure }
 }
@@ -1508,6 +1534,202 @@ test_assert "Restart native to COMPAT to native with a mixed snapshot" {
     }
     if {[r TYPE compat] ne "ReJSON-RL"} {error "compat type lost"}
   }
+}
+
+# ============================================================
+puts "\n=== Issue #102 Batch A: Numeric Representation & Precision ==="
+
+test_assert "Issue #102 #2: Mixed array element types survive COPY, MSET, RDB, and pure AOF rewrite" {
+  r JSON.SET mixobj $ {{"a":[9007199254740992,2],"b":0}}
+  r JSON.SET mixobj {$.a[1]} 0.5
+  if {[r JSON.GET mixobj {$.a}] ne {[[9007199254740992,0.5]]}} {
+    error "Unexpected initial mixed array: [r JSON.GET mixobj {$.a}]"
+  }
+  r COPY mixobj mixcopy
+  if {[r JSON.GET mixcopy] ne {{"a":[9007199254740992,0.5],"b":0}}} {
+    error "COPY altered element types: [r JSON.GET mixcopy]"
+  }
+  if {[r JSON.TYPE mixcopy {$.a[*]}] ne {integer number}} {
+    error "COPY altered JSON.TYPE: [r JSON.TYPE mixcopy {$.a[*]}]"
+  }
+  r JSON.MSET mixobj {$.b} 1
+  if {[r JSON.GET mixobj] ne {{"a":[9007199254740992,0.5],"b":1}}} {
+    error "Unrelated MSET altered element types: [r JSON.GET mixobj]"
+  }
+  if {[r JSON.TYPE mixobj {$.a[*]}] ne {integer number}} {
+    error "Unrelated MSET altered JSON.TYPE: [r JSON.TYPE mixobj {$.a[*]}]"
+  }
+
+  # Native RDB + COMPAT RDB restart round-trip
+  foreach mode {{} COMPAT} {
+    r SAVE
+    catch {r SHUTDOWN NOSAVE}
+    catch {close $redis_fd}
+    after 200
+    start_redis $module_path $port {*}$mode
+    set redis_fd [redis_connect localhost $port]
+    if {[r JSON.GET mixobj {$.a}] ne {[[9007199254740992,0.5]]}} {
+      error "RDB ($mode) altered mixobj: [r JSON.GET mixobj {$.a}]"
+    }
+    if {[r JSON.TYPE mixobj {$.a[*]}] ne {integer number}} {
+      error "RDB ($mode) altered types: [r JSON.TYPE mixobj {$.a[*]}]"
+    }
+  }
+
+  # Verify post-restore arithmetic preserves exact integer increment
+  set inc [r JSON.NUMINCRBY mixcopy {$.a[0]} 1]
+  if {$inc ne {[9007199254740993]}} {
+    error "Post-restore NUMINCRBY lost precision: $inc"
+  }
+
+  # Pure command AOF rewrite + incremental AOF restart on isolated instance
+  set aof_port [expr {$port + 3}]
+  set aof_dir "/tmp/gemini_json_aof_test_$aof_port"
+  file delete -force $aof_dir
+  file mkdir $aof_dir
+  set aof_log "$aof_dir/redis.log"
+  set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
+      --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
+      --loadmodule $module_path --logfile $aof_log &]
+  after 400
+  set aof_fd [redis_connect localhost $aof_port]
+  set err_msg ""
+  if {[catch {
+    # Incremental AOF with unmet NX + ARRAPPEND + NUMINCRBY (#1)
+    redis_command $aof_fd JSON.SET aof_cnt $ {[9007199254740992]}
+    redis_command $aof_fd JSON.SET aof_cnt {$[0]} 7 NX
+    redis_command $aof_fd JSON.ARRAPPEND aof_cnt $ 0.5
+    redis_command $aof_fd JSON.NUMINCRBY aof_cnt {$[0]} 1
+    # Mixed array for pure-command AOF rewrite (#2)
+    redis_command $aof_fd JSON.SET aof_mix $ {[9007199254740992,2]}
+    redis_command $aof_fd JSON.SET aof_mix {$[1]} 0.5
+    # Restart without rewrite first (incremental AOF replay)
+    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
+    catch {close $aof_fd}
+    after 300
+    set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
+        --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
+        --loadmodule $module_path --logfile $aof_log &]
+    after 400
+    set aof_fd [redis_connect localhost $aof_port]
+    set got_cnt [redis_command $aof_fd JSON.GET aof_cnt]
+    if {$got_cnt ne {[9007199254740993,0.5]}} {
+      error "Incremental AOF replay mismatch: $got_cnt"
+    }
+    set got_mix [redis_command $aof_fd JSON.GET aof_mix]
+    if {$got_mix ne {[9007199254740992,0.5]}} {
+      error "Incremental AOF mix mismatch: $got_mix"
+    }
+    # Now BGREWRITEAOF with aof-use-rdb-preamble no and restart again
+    redis_command $aof_fd BGREWRITEAOF
+    for {set w 0} {$w < 40} {incr w} {
+      set pinfo [redis_command $aof_fd INFO persistence]
+      if {[string first "aof_rewrite_in_progress:0" $pinfo] >= 0 &&
+          [string first "aof_last_bgrewrite_status:ok" $pinfo] >= 0} {
+        break
+      }
+      after 100
+    }
+    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
+    catch {close $aof_fd}
+    after 300
+    set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
+        --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
+        --loadmodule $module_path --logfile $aof_log &]
+    after 400
+    set aof_fd [redis_connect localhost $aof_port]
+    set rw_mix [redis_command $aof_fd JSON.GET aof_mix]
+    set rw_types [redis_command $aof_fd JSON.TYPE aof_mix {$[*]}]
+    set rw_inc [redis_command $aof_fd JSON.NUMINCRBY aof_mix {$[0]} 1]
+    if {$rw_mix ne {[9007199254740992,0.5]} || $rw_types ne {integer number} || $rw_inc ne {[9007199254740993]}} {
+      error "Pure AOF rewrite mismatch: val=$rw_mix types=$rw_types inc=$rw_inc"
+    }
+  } err_msg]} {
+    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
+    catch {close $aof_fd}
+    file delete -force $aof_dir
+    error $err_msg
+  }
+  catch {redis_command $aof_fd SHUTDOWN NOSAVE}
+  catch {close $aof_fd}
+  file delete -force $aof_dir
+  r DEL mixobj mixcopy
+}
+
+test_assert "Issue #102 #3: JSONPath uint64 filter and JSON.DEL do not delete adjacent IDs" {
+  r JSON.SET ids $ {[9223372036854775808,9223372036854775809,18446744073709551614,18446744073709551615]}
+  set f1 [r JSON.GET ids {$[?(@ == 9223372036854775809)]}]
+  if {$f1 ne {[9223372036854775809]}} { error "Expected only 2^63+1, got $f1" }
+  set d1 [r JSON.DEL ids {$[?(@ == 9223372036854775809)]}]
+  if {$d1 != 1} { error "Expected 1 deleted, got $d1" }
+  set d2 [r JSON.DEL ids {$[?(@ == 18446744073709551615)]}]
+  if {$d2 != 1} { error "Expected 1 deleted for UINT64_MAX, got $d2" }
+  set rem [r JSON.GET ids]
+  if {$rem ne {[9223372036854775808,18446744073709551614]}} {
+    error "Unexpected remaining IDs: $rem"
+  }
+  r DEL ids
+}
+
+test_assert "Issue #102 #4: Unsigned integer NUMINCRBY and NUMMULTBY preserve exact values and types" {
+  r JSON.SET u1 $ 9223372036854775809
+  set r1 [r JSON.NUMINCRBY u1 $ 0]
+  if {$r1 ne {[9223372036854775809]} || [r JSON.TYPE u1 $] ne {integer}} {
+    error "NUMINCRBY +0 broke uint64: reply=$r1 type=[r JSON.TYPE u1 $]"
+  }
+  set r2 [r JSON.NUMINCRBY u1 $ -2]
+  if {$r2 ne {[9223372036854775807]} || [r JSON.TYPE u1 $] ne {integer}} {
+    error "NUMINCRBY across INT64_MAX downward failed: reply=$r2 type=[r JSON.TYPE u1 $]"
+  }
+  set r3 [r JSON.NUMINCRBY u1 $ 2]
+  if {$r3 ne {[9223372036854775809]} || [r JSON.TYPE u1 $] ne {integer}} {
+    error "NUMINCRBY across INT64_MAX upward failed: reply=$r3 type=[r JSON.TYPE u1 $]"
+  }
+
+  r JSON.SET u2 $ 18446744073709551615
+  set m1 [r JSON.NUMMULTBY u2 $ 1]
+  if {$m1 ne {[18446744073709551615]} || [r JSON.TYPE u2 $] ne {integer}} {
+    error "NUMMULTBY *1 broke UINT64_MAX: reply=$m1 type=[r JSON.TYPE u2 $]"
+  }
+  set m2 [r JSON.NUMMULTBY u2 $ 0]
+  if {$m2 ne {[0]} || [r JSON.TYPE u2 $] ne {integer}} {
+    error "NUMMULTBY *0 failed: reply=$m2 type=[r JSON.TYPE u2 $]"
+  }
+
+  # Multi-target with mixed signed/unsigned
+  r JSON.SET u3 $ {[9223372036854775807,9223372036854775809]}
+  set mt [r JSON.NUMINCRBY u3 {$[*]} 1]
+  if {$mt ne {[9223372036854775808,9223372036854775810]}} {
+    error "Multi-target NUMINCRBY failed: $mt"
+  }
+  if {[r JSON.TYPE u3 {$[*]}] ne {integer integer}} {
+    error "Multi-target NUMINCRBY types: [r JSON.TYPE u3 {$[*]}]"
+  }
+  r DEL u1 u2 u3
+}
+
+test_assert "Issue #102 #9: JSON.ARRINDEX exact integer comparison matches on compact and boxed double arrays" {
+  r JSON.SET arridx_d $ {[9007199254740992.0]}
+  set c_miss [r JSON.ARRINDEX arridx_d $ 9007199254740993]
+  set c_hit [r JSON.ARRINDEX arridx_d $ 9007199254740992]
+  if {$c_miss ne {-1} || $c_hit ne {0}} {
+    error "Compact double array ARRINDEX mismatch: miss=$c_miss hit=$c_hit"
+  }
+  # Force boxed representation by setting index 0 to the same double value
+  r JSON.SET arridx_d {$[0]} 9007199254740992.0
+  set b_miss [r JSON.ARRINDEX arridx_d $ 9007199254740993]
+  set b_hit [r JSON.ARRINDEX arridx_d $ 9007199254740992]
+  if {$b_miss ne $c_miss || $b_hit ne $c_hit} {
+    error "Boxed vs compact ARRINDEX mismatch: compact=($c_miss,$c_hit) boxed=($b_miss,$b_hit)"
+  }
+  # Unsigned integer > 2^63 against double array
+  r JSON.SET arridx_u $ {[9223372036854775808.0]}
+  set u_miss [r JSON.ARRINDEX arridx_u $ 9223372036854775809]
+  set u_hit [r JSON.ARRINDEX arridx_u $ 9223372036854775808]
+  if {$u_miss ne {-1} || $u_hit ne {0}} {
+    error "Unsigned ARRINDEX on compact double array failed: miss=$u_miss hit=$u_hit"
+  }
+  r DEL arridx_d arridx_u
 }
 
 # Cleanup & Summary

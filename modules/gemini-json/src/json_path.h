@@ -43,10 +43,11 @@ enum class FilterOp : uint8_t {
 };
 
 struct FilterValue {
-  enum class Kind : uint8_t { kNull, kBool, kInteger, kNumber, kString };
+  enum class Kind : uint8_t { kNull, kBool, kInteger, kUnsigned, kNumber, kString };
   Kind kind = Kind::kNull;
   bool bool_val = false;
   int64_t int_val = 0;
+  uint64_t uint_val = 0;
   double num_val = 0.0;
   std::string str_val;
 };

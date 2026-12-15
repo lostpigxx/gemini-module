@@ -827,3 +827,58 @@ TEST(PathEvalTest, MatchDepthTrackingSimpleAndRecursive) {
 
   JsonValue::Destroy(doc);
 }
+
+TEST(PathEvalTest, ExactUint64FilterComparisons) {
+  auto* doc = Parse(
+      R"([{"id":9223372036854775807,"other":9223372036854775808},)"
+      R"({"id":9223372036854775808,"other":9223372036854775808},)"
+      R"({"id":9223372036854775809,"other":9223372036854775808},)"
+      R"({"id":18446744073709551614,"other":18446744073709551615},)"
+      R"({"id":18446744073709551615,"other":18446744073709551615}])");
+  ASSERT_NE(doc, nullptr);
+
+  // Exact equality on adjacent uint64 values near 2^63 and 2^64-1
+  auto r_eq1 = ParsePath("$[?(@.id == 9223372036854775809)]");
+  ASSERT_EQ(r_eq1.error, nullptr);
+  auto m_eq1 = EvaluatePath(r_eq1.path, doc);
+  ASSERT_EQ(m_eq1.size(), 1u);
+  EXPECT_EQ(m_eq1[0].value->ObjectGet("id")->GetUnsigned(), 9223372036854775809ULL);
+
+  auto r_eq2 = ParsePath("$[?(@.id == 18446744073709551615)]");
+  ASSERT_EQ(r_eq2.error, nullptr);
+  auto m_eq2 = EvaluatePath(r_eq2.path, doc);
+  ASSERT_EQ(m_eq2.size(), 1u);
+  EXPECT_EQ(m_eq2[0].value->ObjectGet("id")->GetUnsigned(), 18446744073709551615ULL);
+
+  // Ordering across signed INT64_MAX and unsigned 2^63 / 2^63+1
+  auto r_gt = ParsePath("$[?(@.id > 9223372036854775808)]");
+  ASSERT_EQ(r_gt.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_gt.path, doc).size(), 3u);
+
+  auto r_lt = ParsePath("$[?(@.id < 9223372036854775809)]");
+  ASSERT_EQ(r_lt.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_lt.path, doc).size(), 2u);
+
+  // Field-to-field exact uint64 equality
+  auto r_f2f = ParsePath("$[?(@.id == @.other)]");
+  ASSERT_EQ(r_f2f.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_f2f.path, doc).size(), 2u);
+
+  // Unsigned vs exact double 2^63 (9223372036854775808.0): only 2^63 matches, not 2^63+1
+  auto r_dbl = ParsePath("$[?(@.id == 9223372036854775808.0)]");
+  ASSERT_EQ(r_dbl.error, nullptr);
+  auto m_dbl = EvaluatePath(r_dbl.path, doc);
+  ASSERT_EQ(m_dbl.size(), 1u);
+  EXPECT_EQ(m_dbl[0].value->ObjectGet("id")->GetUnsigned(), 9223372036854775808ULL);
+
+  // Unsigned vs negative / out-of-range double
+  auto r_neg = ParsePath("$[?(@.id > -1.5)]");
+  ASSERT_EQ(r_neg.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_neg.path, doc).size(), 5u);
+
+  auto r_big_d = ParsePath("$[?(@.id < 18446744073709551616.0)]");
+  ASSERT_EQ(r_big_d.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_big_d.path, doc).size(), 5u);
+
+  JsonValue::Destroy(doc);
+}

@@ -152,67 +152,82 @@ static bool DeleteAtMatch(PathMatch& m) {
   return false;
 }
 
-// Deduplicate matches, prune descendants of already-matched containers (which
-// prevents Use-After-Free when mutating/deleting overlapping recursive paths
-// such as $..*), and sort with a valid strict weak ordering so that array
-// mutations within the same parent proceed from highest index to lowest.
+struct MatchLocKey {
+  const JsonValue* parent;
+  bool has_object_key;
+  int32_t array_index;
+  std::string object_key;
+  bool operator==(const MatchLocKey& o) const {
+    return parent == o.parent && has_object_key == o.has_object_key &&
+           array_index == o.array_index && object_key == o.object_key;
+  }
+};
+
+struct MatchLocHash {
+  size_t operator()(const MatchLocKey& k) const {
+    size_t h = std::hash<const void*>{}(k.parent);
+    h ^= std::hash<bool>{}(k.has_object_key) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= std::hash<int32_t>{}(k.array_index) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    if (k.has_object_key) {
+      h ^= std::hash<std::string>{}(k.object_key) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }
+    return h;
+  }
+};
+
+// Deduplicate matches by document location, prune descendants of already-matched
+// containers (which prevents Use-After-Free when mutating/deleting overlapping
+// recursive paths such as $..*, without unboxing typed numeric arrays), and sort
+// with a valid strict weak ordering so that array mutations within the same parent
+// proceed from highest index to lowest.
 static void PruneAndSortMatchesForMutation(std::vector<PathMatch>& matches) {
   if (matches.size() <= 1) return;
 
-  // Step 1: Collect matched container values and mark all their descendants.
-  std::unordered_set<const JsonValue*> descendants;
-  bool any_container = false;
+  // Step 1: Collect matched containers and all their descendant containers.
+  // Any match whose parent is in `pruned_parents` is a strict descendant of a
+  // matched container. Typed arrays hold only scalars and are never unboxed.
+  std::unordered_set<const JsonValue*> pruned_parents;
+  std::vector<const JsonValue*> stack;
   for (const auto& m : matches) {
-    if (m.value && (m.value->IsArray() || m.value->IsObject())) {
-      any_container = true;
-      break;
+    const JsonValue* v = m.value;
+    if (v && (v->IsArray() || v->IsObject()) && pruned_parents.insert(v).second) {
+      stack.push_back(v);
     }
   }
+  const bool any_container = !pruned_parents.empty();
 
-  if (any_container) {
-    std::vector<const JsonValue*> stack;
-    for (const auto& m : matches) {
-      const JsonValue* v = m.value;
-      if (!v || (!v->IsArray() && !v->IsObject())) continue;
-      if (descendants.count(v)) continue;
-
-      // Push direct children of v (not v itself)
-      if (v->IsArray()) {
-        for (uint32_t i = 0; i < v->ArrayLen(); i++) {
-          if (v->ArrayGet(i)) stack.push_back(v->ArrayGet(i));
-        }
-      } else {
-        for (uint32_t i = 0; i < v->ObjectLen(); i++) {
-          if (v->ObjectValueAt(i)) stack.push_back(v->ObjectValueAt(i));
+  while (!stack.empty()) {
+    const JsonValue* cur = stack.back();
+    stack.pop_back();
+    if (cur->IsArray()) {
+      if (cur->IsTypedArray()) continue;
+      for (uint32_t i = 0; i < cur->ArrayLen(); i++) {
+        const JsonValue* c = cur->ArrayGet(i);
+        if (c && (c->IsArray() || c->IsObject()) && pruned_parents.insert(c).second) {
+          stack.push_back(c);
         }
       }
-
-      while (!stack.empty()) {
-        const JsonValue* cur = stack.back();
-        stack.pop_back();
-        if (!descendants.insert(cur).second) continue;
-        if (cur->IsArray()) {
-          for (uint32_t i = 0; i < cur->ArrayLen(); i++) {
-            if (cur->ArrayGet(i)) stack.push_back(cur->ArrayGet(i));
-          }
-        } else if (cur->IsObject()) {
-          for (uint32_t i = 0; i < cur->ObjectLen(); i++) {
-            if (cur->ObjectValueAt(i)) stack.push_back(cur->ObjectValueAt(i));
-          }
+    } else if (cur->IsObject()) {
+      for (uint32_t i = 0; i < cur->ObjectLen(); i++) {
+        const JsonValue* c = cur->ObjectValueAt(i);
+        if (c && (c->IsArray() || c->IsObject()) && pruned_parents.insert(c).second) {
+          stack.push_back(c);
         }
       }
     }
   }
 
-  // Step 2: Filter out descendants and exact duplicate value pointers.
-  std::unordered_set<const JsonValue*> seen;
+  // Step 2: Filter out descendants and duplicate document locations.
+  std::unordered_set<MatchLocKey, MatchLocHash> seen;
   seen.reserve(matches.size());
   std::vector<PathMatch> filtered;
   filtered.reserve(matches.size());
   for (auto& m : matches) {
     if (!m.value) continue;
-    if (any_container && descendants.count(m.value)) continue;
-    if (!seen.insert(m.value).second) continue;
+    if (any_container && m.parent && pruned_parents.count(m.parent)) continue;
+    MatchLocKey loc{m.parent, m.has_object_key, m.array_index,
+                    m.has_object_key ? m.object_key : std::string()};
+    if (!seen.insert(std::move(loc)).second) continue;
     filtered.push_back(std::move(m));
   }
   matches.swap(filtered);
@@ -381,6 +396,7 @@ static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
 
     EvalBudget budget;
+    budget.read_only = true;
     auto matches = EvaluatePath(path, existing, budget);
     if (budget.exhausted) {
       JsonValue::Destroy(new_val);
@@ -561,6 +577,7 @@ static int CmdDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
   if (matches.empty()) return RedisModule_ReplyWithLongLong(ctx, 0);
@@ -643,6 +660,7 @@ static int CmdArrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     for (auto* v : values) JsonValue::Destroy(v);
@@ -791,6 +809,20 @@ static int CmdArrIndex(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) 
         return -1;
       }
       const double* data = arr_val->DoubleArrayData();
+      if (search_val->Type() == JsonType::kInteger) {
+        if (search_val->IsUnsigned()) {
+          uint64_t target = search_val->GetUnsigned();
+          for (int64_t i = s; i < e; i++) {
+            if (JsonValue::UintEqualsDouble(target, data[i])) return static_cast<long long>(i);
+          }
+        } else {
+          int64_t target = search_val->GetInteger();
+          for (int64_t i = s; i < e; i++) {
+            if (JsonValue::IntEqualsDouble(target, data[i])) return static_cast<long long>(i);
+          }
+        }
+        return -1;
+      }
       double target = search_val->GetNumber();
       for (int64_t i = s; i < e; i++) {
         if (data[i] == target) return static_cast<long long>(i);
@@ -862,6 +894,7 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     for (auto* v : values) JsonValue::Destroy(v);
@@ -1028,6 +1061,7 @@ static int CmdArrPop(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   };
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
@@ -1099,6 +1133,7 @@ static int CmdArrTrim(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR invalid index");
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
@@ -1187,6 +1222,7 @@ static int CmdStrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   auto append_sv = append_val->GetString();
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     JsonValue::Destroy(append_val);
@@ -1264,6 +1300,77 @@ static int CmdStrLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   return REDISMODULE_OK;
 }
 
+__extension__ using JsonInt128 = __int128;
+__extension__ using JsonUint128 = unsigned __int128;
+
+static JsonValue* AddJsonNumbers(const JsonValue* lhs, const JsonValue* rhs, bool& overflow) {
+  overflow = false;
+  if (lhs->IsInteger() && rhs->IsInteger()) {
+    JsonInt128 a = lhs->IsUnsigned() ? static_cast<JsonInt128>(lhs->GetUnsigned())
+                                     : static_cast<JsonInt128>(lhs->GetInteger());
+    JsonInt128 b = rhs->IsUnsigned() ? static_cast<JsonInt128>(rhs->GetUnsigned())
+                                     : static_cast<JsonInt128>(rhs->GetInteger());
+    JsonInt128 sum = a + b;
+    if (sum >= static_cast<JsonInt128>(INT64_MIN) && sum <= static_cast<JsonInt128>(INT64_MAX)) {
+      return JsonValue::CreateInteger(static_cast<int64_t>(sum));
+    }
+    if (sum > static_cast<JsonInt128>(INT64_MAX) && sum <= static_cast<JsonInt128>(UINT64_MAX)) {
+      return JsonValue::CreateUnsigned(static_cast<uint64_t>(sum));
+    }
+    double res = static_cast<double>(sum);
+    if (!std::isfinite(res)) { overflow = true; return nullptr; }
+    return JsonValue::CreateNumber(res);
+  }
+  double res = lhs->GetNumber() + rhs->GetNumber();
+  if (!std::isfinite(res)) { overflow = true; return nullptr; }
+  return JsonValue::CreateNumber(res);
+}
+
+static JsonValue* MultJsonNumbers(const JsonValue* lhs, const JsonValue* rhs, bool& overflow) {
+  overflow = false;
+  if (lhs->IsInteger() && rhs->IsInteger()) {
+    auto SplitSignMag = [](const JsonValue* v, bool& neg) -> uint64_t {
+      if (v->IsUnsigned()) {
+        neg = false;
+        return v->GetUnsigned();
+      }
+      int64_t iv = v->GetInteger();
+      neg = (iv < 0);
+      return neg ? (0ULL - static_cast<uint64_t>(iv)) : static_cast<uint64_t>(iv);
+    };
+    bool neg_a = false, neg_b = false;
+    uint64_t ua = SplitSignMag(lhs, neg_a);
+    uint64_t ub = SplitSignMag(rhs, neg_b);
+    JsonUint128 uprod =
+        static_cast<JsonUint128>(ua) * static_cast<JsonUint128>(ub);
+    if (uprod == 0) return JsonValue::CreateInteger(0);
+    bool neg = neg_a ^ neg_b;
+    if (!neg) {
+      if (uprod <= static_cast<uint64_t>(INT64_MAX)) {
+        return JsonValue::CreateInteger(static_cast<int64_t>(uprod));
+      }
+      if (uprod <= UINT64_MAX) {
+        return JsonValue::CreateUnsigned(static_cast<uint64_t>(uprod));
+      }
+      double res = static_cast<double>(uprod);
+      if (!std::isfinite(res)) { overflow = true; return nullptr; }
+      return JsonValue::CreateNumber(res);
+    }
+    if (uprod <= static_cast<uint64_t>(INT64_MAX)) {
+      return JsonValue::CreateInteger(-static_cast<int64_t>(uprod));
+    }
+    if (uprod == static_cast<uint64_t>(INT64_MAX) + 1ULL) {
+      return JsonValue::CreateInteger(INT64_MIN);
+    }
+    double res = -static_cast<double>(uprod);
+    if (!std::isfinite(res)) { overflow = true; return nullptr; }
+    return JsonValue::CreateNumber(res);
+  }
+  double res = lhs->GetNumber() * rhs->GetNumber();
+  if (!std::isfinite(res)) { overflow = true; return nullptr; }
+  return JsonValue::CreateNumber(res);
+}
+
 // --- JSON.NUMINCRBY ---
 static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc != 4) return RedisModule_WrongArity(ctx);
@@ -1279,36 +1386,20 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   JsonPath path;
   if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
 
-  auto* incr_val = ParseJsonArg(ctx, argv[3]);
+  std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)> incr_val(
+      ParseJsonArg(ctx, argv[3]), JsonValue::Destroy);
   if (!incr_val) return REDISMODULE_OK;
   if (!incr_val->IsNumber()) {
-    JsonValue::Destroy(incr_val);
     return RedisModule_ReplyWithError(ctx, "ERR value must be a number");
   }
-  double incr = incr_val->GetNumber();
-  bool incr_is_int = incr_val->IsInteger() && !incr_val->IsUnsigned();
-  int64_t incr_int = incr_is_int ? incr_val->GetInteger() : 0;
-  JsonValue::Destroy(incr_val);
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
   auto IncrementValue = [&](JsonValue* v, bool& overflow) -> JsonValue* {
-    overflow = false;
-    if (v->IsInteger() && !v->IsUnsigned() && incr_is_int) {
-      int64_t old_val = v->GetInteger();
-      if ((incr_int > 0 && old_val > INT64_MAX - incr_int) ||
-          (incr_int < 0 && old_val < INT64_MIN - incr_int)) {
-        double res = static_cast<double>(old_val) + incr;
-        if (!std::isfinite(res)) { overflow = true; return nullptr; }
-        return JsonValue::CreateNumber(res);
-      }
-      return JsonValue::CreateInteger(old_val + incr_int);
-    }
-    double res = v->GetNumber() + incr;
-    if (!std::isfinite(res)) { overflow = true; return nullptr; }
-    return JsonValue::CreateNumber(res);
+    return AddJsonNumbers(v, incr_val.get(), overflow);
   };
 
   if (path.is_legacy) {
@@ -1377,32 +1468,20 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   JsonPath path;
   if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
 
-  auto* mult_val = ParseJsonArg(ctx, argv[3]);
+  std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)> mult_val(
+      ParseJsonArg(ctx, argv[3]), JsonValue::Destroy);
   if (!mult_val) return REDISMODULE_OK;
   if (!mult_val->IsNumber()) {
-    JsonValue::Destroy(mult_val);
     return RedisModule_ReplyWithError(ctx, "ERR value must be a number");
   }
-  double mult = mult_val->GetNumber();
-  bool mult_is_int = mult_val->IsInteger() && !mult_val->IsUnsigned();
-  int64_t mult_int = mult_is_int ? mult_val->GetInteger() : 0;
-  JsonValue::Destroy(mult_val);
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
   auto MultiplyValue = [&](JsonValue* v, bool& overflow) -> JsonValue* {
-    overflow = false;
-    if (v->IsInteger() && !v->IsUnsigned() && mult_is_int) {
-      int64_t prod = 0;
-      if (!__builtin_mul_overflow(v->GetInteger(), mult_int, &prod)) {
-        return JsonValue::CreateInteger(prod);
-      }
-    }
-    double res = v->GetNumber() * mult;
-    if (!std::isfinite(res)) { overflow = true; return nullptr; }
-    return JsonValue::CreateNumber(res);
+    return MultJsonNumbers(v, mult_val.get(), overflow);
   };
 
   if (path.is_legacy) {
@@ -1661,11 +1740,21 @@ static int CmdClear(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
   PruneAndSortMatchesForMutation(matches);
   int cleared = 0;
   for (auto& m : matches) {
+    if (m.parent && m.parent->IsTypedArray() && m.array_index >= 0) {
+      auto idx = static_cast<uint32_t>(m.array_index);
+      if (idx < m.parent->ArrayLen()) {
+        if (m.parent->IsIntArray()) m.parent->IntArrayDataMut()[idx] = 0;
+        else m.parent->DoubleArrayDataMut()[idx] = 0.0;
+        cleared++;
+      }
+      continue;
+    }
     auto* v = m.value;
     if (v->IsArray() || v->IsObject() || v->IsNumber()) {
       v->Clear();
@@ -1700,6 +1789,7 @@ static int CmdToggle(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
@@ -1798,6 +1888,7 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   };
   std::unordered_map<std::string_view, size_t> index;
   EvalBudget budget;
+  budget.read_only = true;
   std::vector<Document> docs;
   for (int i = 1; i < argc; i += 3) {
     JsonPath path;
@@ -1962,6 +2053,7 @@ static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EvalBudget budget;
+  budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     JsonValue::Destroy(patch);

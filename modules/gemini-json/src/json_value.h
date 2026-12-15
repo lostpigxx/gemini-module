@@ -221,6 +221,8 @@ public:
   size_t MemoryUsage() const;
 
   bool DeepEqual(const JsonValue* other, EvalBudget* budget = nullptr) const;
+  static bool IntEqualsDouble(int64_t i, double d);
+  static bool UintEqualsDouble(uint64_t u, double d);
 
   // Relocate all heap allocations owned by this tree via `defrag_fn`.
   // Returns the (possibly relocated) root pointer.

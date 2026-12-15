@@ -122,33 +122,38 @@ struct PathParser {
     }
 
     if (!is_float) {
-      size_t dc = static_cast<size_t>(digits_end - digits_start);
-      if (dc <= 18) {
-        uint64_t acc = 0;
-        for (const char* d = digits_start; d < digits_end; d++) {
-          acc = acc * 10 + static_cast<uint64_t>(*d - '0');
+      uint64_t acc = 0;
+      bool overflow = false;
+      for (const char* d = digits_start; d < digits_end; d++) {
+        uint64_t digit = static_cast<uint64_t>(*d - '0');
+        if (acc > (UINT64_MAX - digit) / 10) {
+          overflow = true;
+          break;
         }
-        out.kind = FilterValue::Kind::kInteger;
-        out.int_val = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
-        pos = p;
-        return true;
+        acc = acc * 10 + digit;
       }
-      if (dc == 19) {
-        uint64_t acc = 0;
-        for (const char* d = digits_start; d < digits_end; d++) {
-          acc = acc * 10 + static_cast<uint64_t>(*d - '0');
-        }
-        if (!neg && acc <= static_cast<uint64_t>(INT64_MAX)) {
-          out.kind = FilterValue::Kind::kInteger;
-          out.int_val = static_cast<int64_t>(acc);
-          pos = p;
-          return true;
-        }
-        if (neg && acc <= static_cast<uint64_t>(INT64_MAX) + 1ULL) {
-          out.kind = FilterValue::Kind::kInteger;
-          out.int_val = (acc == static_cast<uint64_t>(INT64_MAX) + 1ULL)
-                            ? INT64_MIN
-                            : -static_cast<int64_t>(acc);
+      if (!overflow) {
+        if (neg) {
+          if (acc <= static_cast<uint64_t>(INT64_MAX)) {
+            out.kind = FilterValue::Kind::kInteger;
+            out.int_val = -static_cast<int64_t>(acc);
+            pos = p;
+            return true;
+          }
+          if (acc == static_cast<uint64_t>(INT64_MAX) + 1ULL) {
+            out.kind = FilterValue::Kind::kInteger;
+            out.int_val = INT64_MIN;
+            pos = p;
+            return true;
+          }
+        } else {
+          if (acc <= static_cast<uint64_t>(INT64_MAX)) {
+            out.kind = FilterValue::Kind::kInteger;
+            out.int_val = static_cast<int64_t>(acc);
+          } else {
+            out.kind = FilterValue::Kind::kUnsigned;
+            out.uint_val = acc;
+          }
           pos = p;
           return true;
         }
@@ -1035,10 +1040,11 @@ static void ResolveSlice(const SliceParams& sp, uint32_t len,
 }
 
 struct EvalValue {
-  enum class Kind : uint8_t { kMissing, kNull, kBool, kInteger, kNumber, kString, kContainer };
+  enum class Kind : uint8_t { kMissing, kNull, kBool, kInteger, kUnsigned, kNumber, kString, kContainer };
   Kind kind = Kind::kMissing;
   bool bool_val = false;
   int64_t int_val = 0;
+  uint64_t uint_val = 0;
   double num_val = 0.0;
   std::string_view str_val;
   const JsonValue* json_ptr = nullptr;
@@ -1089,11 +1095,12 @@ static EvalValue ResolveOperand(EvalBudget& budget, const FilterOperand& op, Jso
   if (!budget.Charge()) return out;
   if (op.kind == FilterOperand::Kind::kLiteral) {
     switch (op.literal.kind) {
-      case FilterValue::Kind::kNull:    out.kind = EvalValue::Kind::kNull; break;
-      case FilterValue::Kind::kBool:    out.kind = EvalValue::Kind::kBool; out.bool_val = op.literal.bool_val; break;
-      case FilterValue::Kind::kInteger: out.kind = EvalValue::Kind::kInteger; out.int_val = op.literal.int_val; break;
-      case FilterValue::Kind::kNumber:  out.kind = EvalValue::Kind::kNumber; out.num_val = op.literal.num_val; break;
-      case FilterValue::Kind::kString:  out.kind = EvalValue::Kind::kString; out.str_val = op.literal.str_val; break;
+      case FilterValue::Kind::kNull:     out.kind = EvalValue::Kind::kNull; break;
+      case FilterValue::Kind::kBool:     out.kind = EvalValue::Kind::kBool; out.bool_val = op.literal.bool_val; break;
+      case FilterValue::Kind::kInteger:  out.kind = EvalValue::Kind::kInteger; out.int_val = op.literal.int_val; break;
+      case FilterValue::Kind::kUnsigned: out.kind = EvalValue::Kind::kUnsigned; out.uint_val = op.literal.uint_val; break;
+      case FilterValue::Kind::kNumber:   out.kind = EvalValue::Kind::kNumber; out.num_val = op.literal.num_val; break;
+      case FilterValue::Kind::kString:   out.kind = EvalValue::Kind::kString; out.str_val = op.literal.str_val; break;
     }
     return out;
   }
@@ -1161,8 +1168,8 @@ static EvalValue ResolveOperand(EvalBudget& budget, const FilterOperand& op, Jso
     case JsonType::kBool:    out.kind = EvalValue::Kind::kBool; out.bool_val = cur->GetBool(); break;
     case JsonType::kInteger:
       if (cur->IsUnsigned()) {
-        out.kind = EvalValue::Kind::kNumber;
-        out.num_val = cur->GetNumber();
+        out.kind = EvalValue::Kind::kUnsigned;
+        out.uint_val = cur->GetUnsigned();
       } else {
         out.kind = EvalValue::Kind::kInteger;
         out.int_val = cur->GetInteger();
@@ -1175,8 +1182,13 @@ static EvalValue ResolveOperand(EvalBudget& budget, const FilterOperand& op, Jso
   return out;
 }
 
+static int CompareIntUint(int64_t i, uint64_t u) {
+  if (i < 0) return -1;
+  uint64_t iu = static_cast<uint64_t>(i);
+  return (iu < u) ? -1 : (iu > u ? 1 : 0);
+}
+
 static int CompareIntDouble(int64_t i, double d) {
-  if (std::isnan(d)) return 0;
   constexpr double kMinInt64D = -9223372036854775808.0;
   constexpr double kMaxInt64ExclusiveD = 9223372036854775808.0;
   if (d < kMinInt64D) return 1;
@@ -1185,6 +1197,18 @@ static int CompareIntDouble(int64_t i, double d) {
   int64_t di = static_cast<int64_t>(fl);
   if (i < di) return -1;
   if (i > di) return 1;
+  if (d > fl) return -1;
+  return 0;
+}
+
+static int CompareUintDouble(uint64_t u, double d) {
+  constexpr double kMaxUint64ExclusiveD = 18446744073709551616.0;
+  if (d < 0.0) return 1;
+  if (d >= kMaxUint64ExclusiveD) return -1;
+  double fl = std::floor(d);
+  uint64_t du = static_cast<uint64_t>(fl);
+  if (u < du) return -1;
+  if (u > du) return 1;
   if (d > fl) return -1;
   return 0;
 }
@@ -1204,19 +1228,36 @@ static bool CompareEvalValues(EvalBudget& budget, const EvalValue& lhs, FilterOp
     return compiled_re->Match(lhs.str_val);
   }
 
-  bool lhs_num = (lhs.kind == EvalValue::Kind::kInteger || lhs.kind == EvalValue::Kind::kNumber);
-  bool rhs_num = (rhs.kind == EvalValue::Kind::kInteger || rhs.kind == EvalValue::Kind::kNumber);
+  auto IsNumeric = [](EvalValue::Kind k) {
+    return k == EvalValue::Kind::kInteger || k == EvalValue::Kind::kUnsigned ||
+           k == EvalValue::Kind::kNumber;
+  };
+  bool lhs_num = IsNumeric(lhs.kind);
+  bool rhs_num = IsNumeric(rhs.kind);
 
   if (lhs_num && rhs_num) {
+    if ((lhs.kind == EvalValue::Kind::kNumber && std::isnan(lhs.num_val)) ||
+        (rhs.kind == EvalValue::Kind::kNumber && std::isnan(rhs.num_val))) {
+      return op == FilterOp::kNe;
+    }
     int cmp = 0;
     if (lhs.kind == EvalValue::Kind::kInteger && rhs.kind == EvalValue::Kind::kInteger) {
       cmp = (lhs.int_val < rhs.int_val) ? -1 : (lhs.int_val > rhs.int_val ? 1 : 0);
+    } else if (lhs.kind == EvalValue::Kind::kUnsigned && rhs.kind == EvalValue::Kind::kUnsigned) {
+      cmp = (lhs.uint_val < rhs.uint_val) ? -1 : (lhs.uint_val > rhs.uint_val ? 1 : 0);
+    } else if (lhs.kind == EvalValue::Kind::kInteger && rhs.kind == EvalValue::Kind::kUnsigned) {
+      cmp = CompareIntUint(lhs.int_val, rhs.uint_val);
+    } else if (lhs.kind == EvalValue::Kind::kUnsigned && rhs.kind == EvalValue::Kind::kInteger) {
+      cmp = -CompareIntUint(rhs.int_val, lhs.uint_val);
     } else if (lhs.kind == EvalValue::Kind::kInteger) {
       cmp = CompareIntDouble(lhs.int_val, rhs.num_val);
     } else if (rhs.kind == EvalValue::Kind::kInteger) {
       cmp = -CompareIntDouble(rhs.int_val, lhs.num_val);
+    } else if (lhs.kind == EvalValue::Kind::kUnsigned) {
+      cmp = CompareUintDouble(lhs.uint_val, rhs.num_val);
+    } else if (rhs.kind == EvalValue::Kind::kUnsigned) {
+      cmp = -CompareUintDouble(rhs.uint_val, lhs.num_val);
     } else {
-      if (std::isnan(lhs.num_val) || std::isnan(rhs.num_val)) return op == FilterOp::kNe;
       cmp = (lhs.num_val < rhs.num_val) ? -1 : (lhs.num_val > rhs.num_val ? 1 : 0);
     }
     switch (op) {
