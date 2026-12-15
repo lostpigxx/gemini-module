@@ -695,6 +695,28 @@ test_assert "TDIGEST extreme finite values survive merge, query, DUMP/RESTORE, a
   if {$qs3 ne $qs} { error "Post-reload extreme digest mismatch: $qs3 vs $qs" }
 }
 
+test_assert "TDIGEST duplicate-heavy quantiles and symmetric BYRANK/BYREVRANK (P2-5, P2-6)" {
+  r DEL td_dup td_rank3
+  r TDIGEST.CREATE td_dup COMPRESSION 100
+  set zeros [lrepeat 99 0]
+  r TDIGEST.ADD td_dup {*}$zeros 100
+  set qs [r TDIGEST.QUANTILE td_dup 0.5 0.9 0.95]
+  foreach q $qs {
+    if {abs(double($q)) > 1e-9} {
+      error "Expected 0 for P50/P90/P95 on 99 zeros + 1 hundred, got $qs"
+    }
+  }
+
+  r TDIGEST.CREATE td_rank3 COMPRESSION 100
+  r TDIGEST.ADD td_rank3 10 20 30
+  set br1 [lindex [r TDIGEST.BYRANK td_rank3 1] 0]
+  set brr1 [lindex [r TDIGEST.BYREVRANK td_rank3 1] 0]
+  set q50 [lindex [r TDIGEST.QUANTILE td_rank3 0.5] 0]
+  if {abs(double($br1) - 20.0) > 1e-9 || abs(double($brr1) - 20.0) > 1e-9 || abs(double($q50) - 20.0) > 1e-9} {
+    error "Expected BYRANK(1)=BYREVRANK(1)=Q(0.5)=20, got $br1 / $brr1 / $q50"
+  }
+}
+
 # ============================================================
 # Cleanup & Summary
 # ============================================================

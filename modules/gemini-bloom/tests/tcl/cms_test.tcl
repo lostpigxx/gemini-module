@@ -428,6 +428,39 @@ test_assert "CMS.MERGE rejects NaN and negative weights" {
   if {!$failed1 || !$failed2} { error "expected NaN and negative weights to fail" }
 }
 
+test_assert "CMS.MERGE fractional weights accumulate before truncating (P2-7)" {
+  r DEL cms_frac_dst cms_frac_a cms_frac_b
+  r CMS.INITBYDIM cms_frac_dst 100 4
+  r CMS.INITBYDIM cms_frac_a 100 4
+  r CMS.INITBYDIM cms_frac_b 100 4
+  r CMS.INCRBY cms_frac_a elem 1
+  r CMS.INCRBY cms_frac_b elem 1
+  r CMS.MERGE cms_frac_dst 2 cms_frac_a cms_frac_b WEIGHTS 0.5 0.5
+  set q [lindex [r CMS.QUERY cms_frac_dst elem] 0]
+  set info [r CMS.INFO cms_frac_dst]
+  set cnt [lindex $info 5]
+  if {$q != 1 || $cnt != 1} { error "expected query=1 count=1, got q=$q cnt=$cnt" }
+
+  # Same source repeated and destination aliased as source
+  r CMS.MERGE cms_frac_dst 2 cms_frac_dst cms_frac_dst WEIGHTS 0.5 0.5
+  set q2 [lindex [r CMS.QUERY cms_frac_dst elem] 0]
+  set cnt2 [lindex [r CMS.INFO cms_frac_dst] 5]
+  if {$q2 != 1 || $cnt2 != 1} { error "self-alias fractional merge mismatch: q=$q2 cnt=$cnt2" }
+}
+
+test_assert "CMS.MERGE rejects total count overflow without mutating destination (P2-8)" {
+  r DEL cms_ovf_dst cms_ovf_src
+  r CMS.INITBYDIM cms_ovf_dst 100 4
+  r CMS.INITBYDIM cms_ovf_src 100 4
+  r CMS.INCRBY cms_ovf_dst keep 9
+  r CMS.INCRBY cms_ovf_src big 4294967295
+  set failed [catch {r CMS.MERGE cms_ovf_dst 1 cms_ovf_src WEIGHTS 4294967295}]
+  if {!$failed} { error "expected overflow error for 4294967295 * 4294967295" }
+  set q [lindex [r CMS.QUERY cms_ovf_dst keep] 0]
+  set cnt [lindex [r CMS.INFO cms_ovf_dst] 5]
+  if {$q != 9 || $cnt != 9} { error "destination mutated after rejected overflow: q=$q cnt=$cnt" }
+}
+
 test_assert "CMS.INCRBY multi-item overflow rolls back atomically" {
   r CMS.INITBYDIM cms_atom 100 3
   r CMS.INCRBY cms_atom item1 10

@@ -346,8 +346,7 @@ bool TdigestSketch::RebuildFromSorted(Centroid* points, size_t count, double tot
     double qMid = (cumWeight + proposedWeight * 0.5) / totalWeight;
     double tailMaxWeight = std::max(1.0, 4.0 * totalWeight * qMid * (1.0 - qMid) / delta);
     if (!preserveEndpoint && std::isfinite(proposedWeight) &&
-        ((cumWeight + proposedWeight <= weightLimit && proposedWeight <= tailMaxWeight) ||
-         pt.mean == curMean)) {
+        cumWeight + proposedWeight <= weightLimit && proposedWeight <= tailMaxWeight) {
       // Overflow-safe incremental weighted mean update.
       curMean = SafeLerp(curMean, pt.mean, pt.weight / proposedWeight);
       curWeight = proposedWeight;
@@ -597,7 +596,7 @@ double TdigestSketch::ByRank(double rank) {
   if (rank >= n) return kInf;
   if (rank >= n - 1.0) return max_;
 
-  return ValueAtRank(rank);
+  return ValueAtRank(rank + 0.5);
 }
 
 double TdigestSketch::ByRevRank(double revRank) {
@@ -607,7 +606,7 @@ double TdigestSketch::ByRevRank(double revRank) {
   if (revRank >= n) return -kInf;
   if (revRank >= n - 1.0) return min_;
 
-  return ValueAtRank(n - revRank);
+  return ValueAtRank(n - revRank - 0.5);
 }
 
 double TdigestSketch::TrimmedMean(double lowQ, double highQ) {

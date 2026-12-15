@@ -263,3 +263,53 @@ TEST(CmsSketchTest, MergeIntegerFastPathMatchesFloatWeights) {
     EXPECT_GE(dstFlt->Query(ToSpan(k)), dstInt->Query(ToSpan(k)));
   }
 }
+
+TEST(CmsSketchTest, MergeFractionalWeightsAccumulateBeforeTruncating) {
+  auto dst = CmsSketch::Create(100, 4);
+  auto s1 = CmsSketch::Create(100, 4);
+  auto s2 = CmsSketch::Create(100, 4);
+  ASSERT_TRUE(dst && s1 && s2);
+  std::string item = "half";
+  ASSERT_TRUE(s1->IncrBy(ToSpan(item), 1).has_value());
+  ASSERT_TRUE(s2->IncrBy(ToSpan(item), 1).has_value());
+
+  // Distinct sources with 0.5 + 0.5 = 1
+  const CmsSketch* srcs[] = {&*s1, &*s2};
+  double w[] = {0.5, 0.5};
+  ASSERT_TRUE(dst->Merge(srcs, w));
+  EXPECT_EQ(dst->Query(ToSpan(item)), 1u);
+  EXPECT_EQ(dst->TotalCount(), 1u);
+
+  // Same source repeated twice with 0.5 + 0.5 = 1
+  const CmsSketch* dupSrcs[] = {&*s1, &*s1};
+  ASSERT_TRUE(dst->Merge(dupSrcs, w));
+  EXPECT_EQ(dst->Query(ToSpan(item)), 1u);
+  EXPECT_EQ(dst->TotalCount(), 1u);
+
+  // Destination aliased as source with 0.5 + 0.5 = 1
+  const CmsSketch* selfSrcs[] = {&*dst, &*dst};
+  ASSERT_TRUE(dst->Merge(selfSrcs, w));
+  EXPECT_EQ(dst->Query(ToSpan(item)), 1u);
+  EXPECT_EQ(dst->TotalCount(), 1u);
+}
+
+TEST(CmsSketchTest, MergeRejectsTotalCountExceedingInt64MaxWithoutMutation) {
+  auto dst = CmsSketch::Create(100, 4);
+  auto src = CmsSketch::Create(100, 4);
+  ASSERT_TRUE(dst && src);
+  std::string orig = "orig";
+  std::string big = "big";
+  ASSERT_TRUE(dst->IncrBy(ToSpan(orig), 7).has_value());
+  ASSERT_TRUE(src->IncrBy(ToSpan(big), static_cast<int64_t>(UINT32_MAX)).has_value());
+
+  const CmsSketch* srcs[] = {&*src};
+  double wHugeInt[] = {static_cast<double>(UINT32_MAX)};
+  EXPECT_EQ(dst->MergeWithStatus(srcs, wHugeInt), CmsSketch::MergeStatus::Overflow);
+  EXPECT_EQ(dst->Query(ToSpan(orig)), 7u);
+  EXPECT_EQ(dst->TotalCount(), 7u);
+
+  double wHugeFlt[] = {1e15};
+  EXPECT_EQ(dst->MergeWithStatus(srcs, wHugeFlt), CmsSketch::MergeStatus::Overflow);
+  EXPECT_EQ(dst->Query(ToSpan(orig)), 7u);
+  EXPECT_EQ(dst->TotalCount(), 7u);
+}

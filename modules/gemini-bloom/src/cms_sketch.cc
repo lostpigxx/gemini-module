@@ -128,6 +128,10 @@ std::optional<uint64_t> CmsSketch::IncrBy(std::span<const std::byte> item, int64
       if (dec > cur) return std::nullopt;
     }
   }
+  if (delta > 0) {
+    uint64_t inc = static_cast<uint64_t>(delta);
+    if (inc > static_cast<uint64_t>(INT64_MAX) - totalCount_) return std::nullopt;
+  }
 
   uint64_t minCount = UINT64_MAX;
   for (uint32_t row = 0; row < depth_; row++) {
@@ -194,37 +198,64 @@ uint64_t CmsSketch::Query(std::span<const std::byte> item) const {
   return minCount;
 }
 
-bool CmsSketch::Merge(std::span<const CmsSketch* const> sources, std::span<const double> weights) {
-  if (sources.size() != weights.size()) return false;
+CmsSketch::MergeStatus CmsSketch::MergeWithStatus(std::span<const CmsSketch* const> sources,
+                                                  std::span<const double> weights) {
+  if (sources.size() != weights.size()) return MergeStatus::InvalidWeight;
   bool selfAliased = false;
+  bool allExactInt = true;
   for (size_t i = 0; i < sources.size(); i++) {
     const auto* src = sources[i];
-    if (!src || src->width_ != width_ || src->depth_ != depth_) return false;
-    if (!std::isfinite(weights[i]) || weights[i] < 0.0) return false;
+    if (!src || src->width_ != width_ || src->depth_ != depth_) {
+      return MergeStatus::DimensionMismatch;
+    }
+    double w = weights[i];
+    if (!std::isfinite(w) || w < 0.0) return MergeStatus::InvalidWeight;
+    if (w > static_cast<double>(UINT32_MAX) ||
+        static_cast<double>(static_cast<uint32_t>(w)) != w) {
+      allExactInt = false;
+    }
     if (src == this) selfAliased = true;
+  }
+
+  // Validate and compute the merged total count before mutating destination.
+  // CMS.INFO replies with a signed 64-bit integer, so reject totals > INT64_MAX.
+  constexpr uint64_t kMaxSignedTotal = static_cast<uint64_t>(INT64_MAX);
+  constexpr double kMaxSignedTotalDouble = 9223372036854775808.0;  // 2^63 (exact in double)
+  uint64_t newTotal = 0;
+  if (allExactInt) {
+    for (size_t i = 0; i < sources.size(); i++) {
+      uint64_t wInt = static_cast<uint64_t>(weights[i]);
+      uint64_t srcTotal = sources[i]->totalCount_;
+      if (wInt == 0 || srcTotal == 0) continue;
+      if (srcTotal > kMaxSignedTotal / wInt) return MergeStatus::Overflow;
+      uint64_t add = srcTotal * wInt;
+      if (add > kMaxSignedTotal - newTotal) return MergeStatus::Overflow;
+      newTotal += add;
+    }
+  } else {
+    double totalSum = 0.0;
+    for (size_t i = 0; i < sources.size(); i++) {
+      totalSum += static_cast<double>(sources[i]->totalCount_) * weights[i];
+    }
+    if (!std::isfinite(totalSum) || totalSum < 0.0 || totalSum >= kMaxSignedTotalDouble) {
+      return MergeStatus::Overflow;
+    }
+    newTotal = static_cast<uint64_t>(totalSum);
   }
 
   uint64_t numCounters = static_cast<uint64_t>(width_) * depth_;
   uint32_t* target = counters_;
   if (selfAliased) {
     target = static_cast<uint32_t*>(RMCalloc(static_cast<size_t>(numCounters), sizeof(uint32_t)));
-    if (!target) return false;
-  } else {
+    if (!target) return MergeStatus::AllocFailure;
+  } else if (allExactInt) {
     std::memset(target, 0, numCounters * sizeof(uint32_t));
   }
 
-  uint64_t newTotal = 0;
-  constexpr double kMaxU32 = static_cast<double>(UINT32_MAX);
-  constexpr double kMaxU64 = 18446744073709551616.0;  // 2^64 (exact in double)
-
-  for (size_t i = 0; i < sources.size(); i++) {
-    const auto* src = sources[i];
-    const uint32_t* srcArr = src->counters_;
-    double weight = weights[i];
-    bool isExactInt = (weight <= static_cast<double>(UINT32_MAX)) &&
-                      (static_cast<double>(static_cast<uint32_t>(weight)) == weight);
-    if (isExactInt) {
-      uint64_t wInt = static_cast<uint64_t>(weight);
+  if (allExactInt) {
+    for (size_t i = 0; i < sources.size(); i++) {
+      const uint32_t* srcArr = sources[i]->counters_;
+      uint64_t wInt = static_cast<uint64_t>(weights[i]);
       if (wInt == 1) {
         for (uint64_t idx = 0; idx < numCounters; idx++) {
           uint64_t s = static_cast<uint64_t>(target[idx]) + srcArr[idx];
@@ -236,31 +267,22 @@ bool CmsSketch::Merge(std::span<const CmsSketch* const> sources, std::span<const
           target[idx] = (s > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(s);
         }
       }
-      if (wInt > 0 && src->totalCount_ > 0) {
-        if (src->totalCount_ > UINT64_MAX / wInt) {
-          newTotal = UINT64_MAX;
-        } else {
-          uint64_t add = src->totalCount_ * wInt;
-          newTotal = (add > UINT64_MAX - newTotal) ? UINT64_MAX : newTotal + add;
-        }
+    }
+  } else {
+    // Accumulate all weighted source contributions per counter in floating point
+    // before truncating once to uint32_t, so fractional weights combine accurately.
+    constexpr double kMaxU32 = static_cast<double>(UINT32_MAX);
+    for (uint64_t idx = 0; idx < numCounters; idx++) {
+      double sum = 0.0;
+      for (size_t i = 0; i < sources.size(); i++) {
+        sum += static_cast<double>(sources[i]->counters_[idx]) * weights[i];
       }
-    } else {
-      for (uint64_t idx = 0; idx < numCounters; idx++) {
-        double sum = static_cast<double>(target[idx]) + static_cast<double>(srcArr[idx]) * weight;
-        if (!std::isfinite(sum) || sum >= kMaxU32) {
-          target[idx] = UINT32_MAX;
-        } else if (sum <= 0.0) {
-          target[idx] = 0;
-        } else {
-          target[idx] = static_cast<uint32_t>(sum);
-        }
-      }
-      double weightedTotal = static_cast<double>(src->totalCount_) * weight;
-      if (!std::isfinite(weightedTotal) || weightedTotal >= kMaxU64) {
-        newTotal = UINT64_MAX;
-      } else if (weightedTotal > 0.0) {
-        uint64_t add = static_cast<uint64_t>(weightedTotal);
-        newTotal = (add > UINT64_MAX - newTotal) ? UINT64_MAX : newTotal + add;
+      if (!std::isfinite(sum) || sum >= kMaxU32) {
+        target[idx] = UINT32_MAX;
+      } else if (sum <= 0.0) {
+        target[idx] = 0;
+      } else {
+        target[idx] = static_cast<uint32_t>(sum);
       }
     }
   }
@@ -270,7 +292,11 @@ bool CmsSketch::Merge(std::span<const CmsSketch* const> sources, std::span<const
     counters_ = target;
   }
   totalCount_ = newTotal;
-  return true;
+  return MergeStatus::Ok;
+}
+
+bool CmsSketch::Merge(std::span<const CmsSketch* const> sources, std::span<const double> weights) {
+  return MergeWithStatus(sources, weights) == MergeStatus::Ok;
 }
 
 std::optional<CmsSketch> CmsSketch::Clone() const {

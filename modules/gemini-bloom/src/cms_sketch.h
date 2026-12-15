@@ -63,11 +63,21 @@ public:
                    std::span<uint64_t> outResults);
   uint64_t Query(std::span<const std::byte> item) const;
 
+  enum class MergeStatus {
+    Ok,
+    DimensionMismatch,
+    InvalidWeight,
+    Overflow,
+    AllocFailure,
+  };
+
   // Merges `sources` (each weighted by the corresponding entry in
   // `weights`) into *this*, replacing this sketch's current counters and
   // totalCount with the weighted sum. All sources must share this sketch's
-  // width/depth. Returns false (leaving *this* unmodified) on a dimension
-  // mismatch.
+  // width/depth, and the merged totalCount must fit in int64_t. Leaves *this*
+  // unmodified on any error.
+  MergeStatus MergeWithStatus(std::span<const CmsSketch* const> sources,
+                              std::span<const double> weights);
   bool Merge(std::span<const CmsSketch* const> sources, std::span<const double> weights);
 
   std::optional<CmsSketch> Clone() const;
