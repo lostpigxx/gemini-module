@@ -1158,12 +1158,12 @@ test_assert "CF creation parameters and max-expansions replicate and survive AOF
     --replicaof 127.0.0.1 $port]
   set failed [catch {
     wait_replica_link $rep_fd
-    r CONFIG SET GeminiBloom.cf-max-expansions 33
+    r CONFIG SET GeminiBloom.cf-max-expansions 1025
     r CONFIG SET GeminiBloom.cf-bucket-size 1
     r CONFIG SET GeminiBloom.cf-initial-size 1
     r CONFIG SET GeminiBloom.cf-expansion 1
 
-    r DEL cf_p1_res cf_p1_add cf_p1_ins
+    r DEL cf_p1_res cf_p1_add cf_p1_ins cf_p1_ins1025
     r CF.RESERVE cf_p1_res 1 BUCKETSIZE 1 EXPANSION 1
     set items33 [lrepeat 33 same_elem]
     set res33 [r CF.INSERT cf_p1_res ITEMS {*}$items33]
@@ -1172,13 +1172,21 @@ test_assert "CF creation parameters and max-expansions replicate and survive AOF
     }
     r CF.ADD cf_p1_add auto1
     r CF.INSERT cf_p1_ins ITEMS batch1 batch2
+    set items1025 [lrepeat 1025 x]
+    set res1025 [r CF.INSERT cf_p1_ins1025 CAPACITY 1 ITEMS {*}$items1025]
+    foreach v $res1025 {
+      if {$v != 1} { error "Expected all 1025 inserts to succeed" }
+    }
 
     if {[r WAIT 1 5000] < 1} { error "Replica did not acknowledge writes" }
 
     if {[redis_command $rep_fd CF.COUNT cf_p1_res same_elem] != 33} {
       error "Replica CF.COUNT=[redis_command $rep_fd CF.COUNT cf_p1_res same_elem], expected 33"
     }
-    foreach k {cf_p1_res cf_p1_add cf_p1_ins} {
+    if {[redis_command $rep_fd CF.COUNT cf_p1_ins1025 x] != 1025} {
+      error "Replica CF.COUNT(cf_p1_ins1025)=[redis_command $rep_fd CF.COUNT cf_p1_ins1025 x], expected 1025"
+    }
+    foreach k {cf_p1_res cf_p1_add cf_p1_ins cf_p1_ins1025} {
       set m_info [r CF.INFO $k]
       set r_info [redis_command $rep_fd CF.INFO $k]
       foreach field {"Number of buckets" "Number of filters" "Number of items inserted" \

@@ -42,6 +42,7 @@ struct CfCreateParams {
 };
 
 static constexpr uint64_t kCfReplicateChunkMaxBytes = 32ULL * 1024 * 1024;
+static constexpr uint32_t kCfLegacyMaxLayers = 1024;
 
 static void ReplicateCfReserve(RedisModuleCtx* ctx, RedisModuleString* key,
                                const CfCreateParams& params) {
@@ -53,13 +54,16 @@ static void ReplicateCfReserve(RedisModuleCtx* ctx, RedisModuleString* key,
                         "MAXEXPANSIONS", static_cast<long long>(params.maxExpansions));
 }
 
-// Replicate a newly created CuckooFilter via CF.LOADCHUNK when every layer fits
-// within 32 MiB. CF.LOADCHUNK deterministically encodes all 5 parameters
-// (including maxExpansions) and any items already inserted during the creating
-// command, AND is backward-compatible with pre-1.5.3 replicas and AOF loaders
-// that do not accept MAXEXPANSIONS on CF.RESERVE.
+// Replicate a newly created CuckooFilter via CF.LOADCHUNK when layer count fits
+// within the pre-1.5.3 header limit (1024) and every layer fits within 32 MiB.
+// CF.LOADCHUNK deterministically encodes all 5 parameters (including
+// maxExpansions) and is backward-compatible with pre-1.5.3 replicas and
+// incremental AOF loaders that do not accept MAXEXPANSIONS on CF.RESERVE.
 static bool ReplicateCreatedCuckooChunks(RedisModuleCtx* ctx, RedisModuleString* key,
                                          const CuckooChain& chain) {
+  if (chain.NumLayers() == 0 || chain.NumLayers() > kCfLegacyMaxLayers) {
+    return false;
+  }
   for (const auto& layer : chain.Layers()) {
     if (layer.cuckoo.GetDataSize() > kCfReplicateChunkMaxBytes) {
       return false;
@@ -395,6 +399,15 @@ static int InsertCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc,
       RMFree(filter);
       return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
     }
+    // Replicate the empty 1-layer initial shell before inserting items so that
+    // single-command multi-layer inserts (including > 1024 layers) emit only a
+    // 1-layer CF.LOADCHUNK shell + CF.INSERT[NX] NOCREATE. This keeps online
+    // replication and incremental AOF compatible with pre-1.5.3 nodes (whose
+    // CF.LOADCHUNK header caps numLayers at 1024) while avoiding sending up to
+    // 65,535 layer chunks for one creating insert.
+    if (!ReplicateCreatedCuckooChunks(ctx, argv[1], *filter)) {
+      ReplicateCfReserve(ctx, argv[1], createdParams);
+    }
   } else if (keyType == REDISMODULE_KEYTYPE_MODULE) {
     filter = GetFilter(key);
     if (!filter) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -429,18 +442,15 @@ static int InsertCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc,
   }
 
   if (keyType == REDISMODULE_KEYTYPE_EMPTY) {
-    if (!ReplicateCreatedCuckooChunks(ctx, argv[1], *filter)) {
-      ReplicateCfReserve(ctx, argv[1], createdParams);
-      std::vector<RedisModuleString*> args;
-      args.reserve(static_cast<size_t>(count) + 3);
-      args.push_back(argv[1]);
-      args.push_back(RedisModule_CreateString(ctx, "NOCREATE", 8));
-      args.push_back(RedisModule_CreateString(ctx, "ITEMS", 5));
-      for (int i = 0; i < count; i++) {
-        args.push_back(argv[opts.itemsStart + i]);
-      }
-      RedisModule_Replicate(ctx, nx ? "CF.INSERTNX" : "CF.INSERT", "v", args.data(), args.size());
+    std::vector<RedisModuleString*> args;
+    args.reserve(static_cast<size_t>(count) + 3);
+    args.push_back(argv[1]);
+    args.push_back(RedisModule_CreateString(ctx, "NOCREATE", 8));
+    args.push_back(RedisModule_CreateString(ctx, "ITEMS", 5));
+    for (int i = 0; i < count; i++) {
+      args.push_back(argv[opts.itemsStart + i]);
     }
+    RedisModule_Replicate(ctx, nx ? "CF.INSERTNX" : "CF.INSERT", "v", args.data(), args.size());
   } else if (changed) {
     RedisModule_ReplicateVerbatim(ctx);
   }
