@@ -706,3 +706,18 @@ TEST(CfRdb, Over1024AndMaxLayersRoundTripRdbAndWire) {
     DestroyChain(chain);
   }
 }
+
+TEST(CfRdb, DigestCuckooCoversMaxExpansions) {
+  auto* c1 = CreateChain(64, 2, 20, 1, 16);
+  auto* c2 = CreateChain(64, 2, 20, 1, 32);
+  c1->Add(ToSpan(std::string("same")));
+  c2->Add(ToSpan(std::string("same")));
+
+  MockDigest d1, d2;
+  DigestCuckoo(d1.Handle(), c1);
+  DigestCuckoo(d2.Handle(), c2);
+  EXPECT_NE(d1.bytes, d2.bytes) << "Digest must distinguish different maxExpansions";
+
+  DestroyChain(c1);
+  DestroyChain(c2);
+}

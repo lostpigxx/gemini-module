@@ -130,6 +130,12 @@ static const char* FilterFullError(const ScalingBloomFilter* filter) {
     : "ERR filter expansion failed";
 }
 
+static void NotifyBloomEvent(RedisModuleCtx* ctx, const char* event, RedisModuleString* key) {
+  if (RedisModule_NotifyKeyspaceEvent) {
+    RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_MODULE, event, key);
+  }
+}
+
 static bool RejectIfLoading(RedisModuleCtx* ctx, const ScalingBloomFilter* filter) {
   if (filter->IsLoading()) {
     RedisModule_ReplyWithError(ctx, "ERR filter is being loaded");
@@ -225,6 +231,7 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RedisModule_Replicate(ctx, "BF.RESERVE", "ssscl", argv[1], argv[2], argv[3], "EXPANSION",
                           static_cast<long long>(expansion));
   }
+  NotifyBloomEvent(ctx, "bf.reserve", argv[1]);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -251,8 +258,10 @@ static int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (created) {
     ReplicateBloomInsert(ctx, argv[1], createdParams, argv + 2, 1);
+    NotifyBloomEvent(ctx, "bf.add", argv[1]);
   } else if (*result) {
     RedisModule_ReplicateVerbatim(ctx);
+    NotifyBloomEvent(ctx, "bf.add", argv[1]);
   }
   return RedisModule_ReplyWithLongLong(ctx, *result ? 1 : 0);
 }
@@ -290,8 +299,10 @@ static int CmdMadd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (created) {
     ReplicateBloomInsert(ctx, argv[1], createdParams, argv + 2, count);
+    NotifyBloomEvent(ctx, "bf.madd", argv[1]);
   } else if (changed) {
     RedisModule_ReplicateVerbatim(ctx);
+    NotifyBloomEvent(ctx, "bf.madd", argv[1]);
   }
   return REDISMODULE_OK;
 }
@@ -469,8 +480,10 @@ static int CmdInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (keyType == REDISMODULE_KEYTYPE_EMPTY) {
     BloomCreateParams createdParams{opts.capacity, opts.errorRate, opts.expansion, opts.fixedSize};
     ReplicateBloomInsert(ctx, argv[1], createdParams, argv + opts.itemsStart, count);
+    NotifyBloomEvent(ctx, "bf.insert", argv[1]);
   } else if (changed) {
     RedisModule_ReplicateVerbatim(ctx);
+    NotifyBloomEvent(ctx, "bf.insert", argv[1]);
   }
   return REDISMODULE_OK;
 }
@@ -756,6 +769,7 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   }
 
   RedisModule_ReplicateVerbatim(ctx);
+  NotifyBloomEvent(ctx, "bf.loadchunk", argv[1]);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 

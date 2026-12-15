@@ -296,6 +296,8 @@ void DigestCuckoo(RedisModuleDigest* digest, void* value) {
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->BucketSize()));
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->Expansion()));
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->MaxIterations()));
+  RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->MaxExpansions()));
+  RedisModule_DigestAddLongLong(digest, chain->IsLoading() ? 1 : 0);
 
   if (chain->IsLoading()) {
     RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->ChunksLoaded()));

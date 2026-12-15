@@ -161,6 +161,7 @@ proc raw_command_reply {fd args} {
 
 set test_passed 0
 set test_failed 0
+set test_skipped 0
 set test_errors {}
 
 proc test {name body expected} {
@@ -547,14 +548,19 @@ test_assert "BF.INFO NONSCALING filter shows null expansion" {
   if {$val ne "(nil)"} { error "Expected nil but got: $val" }
 }
 
-test_assert "RESP3 BF.INFO single Capacity returns array with integer" {
+test_assert "RESP3 BF.INFO full returns 5-field map and single Capacity returns array with integer" {
   global port
   r DEL resp3_info_capacity
   r BF.RESERVE resp3_info_capacity 0.01 100
   set fd [redis_connect localhost $port]
   raw_command_reply $fd HELLO 3
+  set full [raw_command_reply $fd BF.INFO resp3_info_capacity]
   set reply [raw_command_reply $fd BF.INFO resp3_info_capacity CAPACITY]
   close $fd
+
+  if {[lindex $full 0] ne "%" || [llength [lindex $full 1]] != 10} {
+    error "expected RESP3 5-entry map for full BF.INFO, got $full"
+  }
   set type [lindex $reply 0]
   if {$type ne "*"} {
     error "expected RESP3 array, got type=$type reply=$reply"
@@ -2024,45 +2030,47 @@ test_assert "RANDOMKEY can return a bloom key" {
 
 puts "\n=== Keyspace notifications ==="
 
-test_assert "Keyspace notifications fire for bloom writes" {
-  # Enable keyspace events for generic + string + module commands
-  r CONFIG SET notify-keyspace-events KEg
-  # Subscribe on a separate connection
-  global port
-  set sub_fd [redis_connect localhost $port]
-  redis_command $sub_fd SUBSCRIBE "__keyevent@0__:bf.add"
-  # Give subscribe time to register
-  after 100
+# Explicitly distinguish PASS, FAIL (missing expected event), and SKIP (unsupported server class).
+if {[catch {r CONFIG SET notify-keyspace-events KEd} cfg_err]} {
+  incr test_skipped
+  puts "  SKIP: Keyspace notifications (module event class 'd' unsupported: $cfg_err)"
+} else {
+  test_assert "Keyspace notifications fire for bloom writes (event and key name)" {
+    global port
+    set sub_fd [redis_connect localhost $port]
+    set failed [catch {
+      redis_command $sub_fd SUBSCRIBE "__keyevent@0__:bf.add" "__keyspace@0__:notif_test"
+      # Consume second subscribe ack (first was consumed by redis_command above)
+      redis_read_reply $sub_fd
 
-  r DEL notif_test
-  r BF.RESERVE notif_test 0.01 100
-  r BF.ADD notif_test item1
+      r DEL notif_test
+      r BF.RESERVE notif_test 0.01 100
+      r BF.ADD notif_test item1
 
-  # Read subscription message (non-blocking with timeout)
-  # The subscribe reply itself is the first message
-  # We already consumed it with redis_command above
-  # Now try to read event notification
-  fconfigure $sub_fd -blocking 0
-  after 200
-  set got_event 0
-  for {set i 0} {$i < 5} {incr i} {
-    if {[gets $sub_fd line] > 0} {
-      if {[string match "*notif_test*" $line]} {
-        set got_event 1
-        break
+      set got_keyevent 0
+      set got_keyspace 0
+      # Read published notifications (expect bf.reserve on keyspace + bf.add on both channels)
+      for {set i 0} {$i < 10} {incr i} {
+        set msg [redis_read_reply $sub_fd]
+        if {[lindex $msg 0] eq "message"} {
+          set chan [lindex $msg 1]
+          set payload [lindex $msg 2]
+          if {$chan eq "__keyevent@0__:bf.add" && $payload eq "notif_test"} {
+            set got_keyevent 1
+          }
+          if {$chan eq "__keyspace@0__:notif_test" && $payload eq "bf.add"} {
+            set got_keyspace 1
+          }
+          if {$got_keyevent && $got_keyspace} break
+        }
       }
-    }
-    after 100
-  }
-  catch {close $sub_fd}
-  r CONFIG SET notify-keyspace-events ""
-
-  # Keyspace notifications for module commands may not fire on all versions
-  # so we do not fail, just report
-  if {$got_event} {
-    puts "    (keyspace notification received)"
-  } else {
-    puts "    (keyspace notification not received — expected on some Redis versions)"
+      if {!$got_keyevent || !$got_keyspace} {
+        error "Missing keyspace notification: keyevent=$got_keyevent keyspace=$got_keyspace"
+      }
+    } err opts]
+    catch {close $sub_fd}
+    catch {r CONFIG SET notify-keyspace-events ""}
+    if {$failed} { return -options $opts $err }
   }
 }
 
@@ -2356,7 +2364,7 @@ test_assert "Native CONFIG REWRITE takes precedence over legacy loadmodule args 
 # ============================================================
 
 puts "\n=========================================="
-puts "Results: $test_passed passed, $test_failed failed"
+puts "Results: $test_passed passed, $test_failed failed, $test_skipped skipped"
 puts "==========================================\n"
 
 if {$test_failed > 0} {

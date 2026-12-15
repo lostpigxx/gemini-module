@@ -35,7 +35,7 @@ Probabilistic data structures for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x /
 
 | Command | Flags | Description |
 |---|---|---|
-| `CF.RESERVE key capacity [BUCKETSIZE b] [MAXITERATIONS m] [EXPANSION e]` | `write deny-oom` | Create an empty Cuckoo filter. |
+| `CF.RESERVE key capacity [BUCKETSIZE b] [MAXITERATIONS m] [EXPANSION e] [MAXEXPANSIONS me]` | `write deny-oom` | Create an empty Cuckoo filter (`MAXEXPANSIONS` is a GeminiBloom extension, `1..65535`). |
 | `CF.ADD key item` | `write deny-oom` | Add an item (allows duplicates). |
 | `CF.ADDNX key item` | `write deny-oom` | Add an item only if it does not already exist. |
 | `CF.INSERT key [CAPACITY cap] [NOCREATE] ITEMS item [...]` | `write deny-oom` | Insert multiple items. |
@@ -49,6 +49,9 @@ Probabilistic data structures for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x /
 | `CF.LOADCHUNK key iterator data` | `write deny-oom` | Restore filter chunks produced by `CF.SCANDUMP`. |
 
 Both `CF.EXISTS` and `CF.MEXISTS` return zero per item for missing keys and keys of another type.
+
+`CF.INFO` reports `Number of items inserted` as a **cumulative** counter (it does not decrease on
+`CF.DEL`, unlike RedisBloom 2.6.25 which reports remaining live items).
 
 Keep the source stable during a dump. If the final layer counts disagree with the header, the import
 fails and removes the incomplete destination. Retry from the header with a consistent dump.
@@ -69,6 +72,10 @@ Unlike RedisBloom 2.6.25, `CMS.INCRBY` accepts negative increments if counters d
 underflow. Items share counters. Decrementing one item can cause another item's
 estimate to fall below its true count. Use only nonnegative increments when the
 upper-bound guarantee matters.
+
+Additional `CMS.*` differences from RedisBloom 2.6.25:
+- `CMS.INITBYPROB` uses the textbook Cormode-Muthukrishnan sizing formulas `width = ceil(e / error)` and `depth = ceil(ln(1 / probability))` (e.g., `(0.01, 0.01)` yields `width=272, depth=5` vs. RedisBloom's `200, 7`).
+- `CMS.MERGE` accepts non-negative floating-point `WEIGHTS` (all source contributions are accumulated in floating point per counter before truncating once to `uint32_t`, and the same rule applies to `CMS.INFO count`; RedisBloom 2.6.25 rejects non-integer weights). Merges whose resulting total count would exceed `INT64_MAX` are rejected atomically before mutating the destination.
 
 ### Top-K (`TOPK.*`)
 
@@ -101,11 +108,23 @@ upper-bound guarantee matters.
 | `TDIGEST.INFO key` | `readonly` | Return compression, capacity, observations, and centroid stats. |
 
 Quantiles must be in `[0, 1]`, ranks must be nonnegative, and trim cuts must satisfy
-`0 <= low < high <= 1`. An invalid argument fails the entire query.
+`0 <= low < high <= 1`. An invalid argument fails the entire query. `TDIGEST.CREATE` and
+`TDIGEST.MERGE` accept floating-point `COMPRESSION` values in `[1, 1000000]` (while `TDIGEST.INFO`
+reports integer-truncated `Compression`, unlike RedisBloom 2.6.25 which rejects non-integer
+compression).
+
+### Memory Budget Scope (`maxmemory`)
+
+On servers with `maxmemory` configured, `gemini-bloom` checks remaining `maxmemory` before publishing
+initial key creations (`BF.RESERVE`/`ADD`/`MADD`/`INSERT`, `CF.RESERVE`/`ADD`/`INSERT`,
+`CMS.INITBYDIM`/`INITBYPROB`, `TOPK.RESERVE`, `TDIGEST.CREATE`), `*.LOADCHUNK` header/payload loads,
+and `TDIGEST.MERGE` (new key, `OVERRIDE`, and in-place merges, including temporary merge buffers).
+Subsequent incremental growth of existing keys (e.g. BF/CF auto-scaling layers and Top-K new entry
+name strings) is governed by Redis's normal `deny-oom` command flag rather than the creation budget.
 
 ## Runtime Configuration (`CONFIG GET/SET`)
 
-All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiBloom.*`):
+All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiBloom.*`). Legacy `loadmodule` arguments (`ERROR_RATE`, `INITIAL_SIZE`, `EXPANSION`, `CF_*`) act as initial defaults and are overridden by native `GeminiBloom.*` settings in `redis.conf` / `CONFIG REWRITE`. `BF.*` and `CF.*` creation commands freeze their effective parameters into the replication stream and AOF so replicas and restarts stay consistent even after runtime config changes:
 
 | Parameter | Default | Range | Description |
 |---|---|---|---|

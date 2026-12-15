@@ -307,8 +307,33 @@ void BenchTdigest() {
   }
   t1 = Clock::now();
   double qMs = ElapsedMs(t0, t1);
-  std::printf("  Quantile 100k          : %7.2f ms (%6.2f M ops/s) [sink=%.2f]\n",
+  std::printf("  Quantile 100k (empty buf) : %7.2f ms (%6.2f M ops/s) [sink=%.2f]\n",
               qMs, 0.1 / (qMs / 1e3), qSink);
+
+  // Buffered read-only view benchmarks: single unmerged write + repeated single vs batched queries
+  auto tdBuffered = *td.Clone();
+  (void)tdBuffered.Add(1.2345);
+  t0 = Clock::now();
+  double bufSingleSink = 0.0;
+  for (int i = 0; i < 1'000; i++) {
+    auto view = *tdBuffered.Clone();
+    bufSingleSink += view.Quantile(qs[i % 5]);
+  }
+  t1 = Clock::now();
+  double bufSingleMs = ElapsedMs(t0, t1);
+  std::printf("  Quantile 1k (buf=1, 1q/cmd): %6.2f ms (%6.2f k ops/s) [sink=%.2f]\n",
+              bufSingleMs, 1.0 / (bufSingleMs / 1e3), bufSingleSink);
+
+  t0 = Clock::now();
+  double bufBatchSink = 0.0;
+  for (int i = 0; i < 1'000; i++) {
+    auto view = *tdBuffered.Clone();
+    for (double q : qs) bufBatchSink += view.Quantile(q);
+  }
+  t1 = Clock::now();
+  double bufBatchMs = ElapsedMs(t0, t1);
+  std::printf("  Quantile 5k (buf=1, 5q/cmd): %6.2f ms (%6.2f k ops/s) [sink=%.2f]\n",
+              bufBatchMs, 5.0 / (bufBatchMs / 1e3), bufBatchSink);
 
   t0 = Clock::now();
   double cdfSink = 0.0;

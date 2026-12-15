@@ -512,3 +512,22 @@ TEST(TdigestRdb, ExtremeMergedSketchRoundTripsRdbAndChunk) {
   DestroySketch(src);
   DestroySketch(dst);
 }
+
+TEST(TdigestModuleType, DigestTdigestCoversNumCompressionsAndBounds) {
+  auto* s1 = CreateSketch(100.0);
+  auto* s2 = CreateSketch(100.0);
+  ASSERT_TRUE(s1->AllocateForLoad(1, 0));
+  ASSERT_TRUE(s2->AllocateForLoad(1, 0));
+  s1->AppendCentroidForLoad(10.0, 1.0);
+  s2->AppendCentroidForLoad(10.0, 1.0);
+  s1->SetBookkeepingForLoad(1.0, 0.0, 10.0, 10.0, 1);
+  s2->SetBookkeepingForLoad(1.0, 0.0, 10.0, 10.0, 2);
+
+  MockDigest d1, d2;
+  DigestTdigest(d1.Handle(), s1);
+  DigestTdigest(d2.Handle(), s2);
+  EXPECT_NE(d1.bytes, d2.bytes) << "Digest must distinguish different numCompressions";
+
+  DestroySketch(s1);
+  DestroySketch(s2);
+}

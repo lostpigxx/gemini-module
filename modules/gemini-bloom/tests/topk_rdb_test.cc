@@ -420,6 +420,25 @@ TEST(TopkModuleType, DigestTopkDeterministicAndContentSensitive) {
   DestroySketch(sketch);
 }
 
+TEST(TopkModuleType, DigestTopkCoversDecayAndRngState) {
+  auto* s1 = CreateSketch(5, 32, 4, 0.9);
+  auto* s2 = CreateSketch(5, 32, 4, 0.8);
+  MockDigest d1, d2;
+  DigestTopk(d1.Handle(), s1);
+  DigestTopk(d2.Handle(), s2);
+  EXPECT_NE(d1.bytes, d2.bytes) << "Digest must distinguish different decay values";
+
+  auto* s3 = CreateSketch(5, 32, 4, 0.9);
+  s3->SetRngState(s1->RngState() ^ 0x123456789abcdefULL);
+  MockDigest d3;
+  DigestTopk(d3.Handle(), s3);
+  EXPECT_NE(d1.bytes, d3.bytes) << "Digest must distinguish different RNG states";
+
+  DestroySketch(s1);
+  DestroySketch(s2);
+  DestroySketch(s3);
+}
+
 TEST(TopkModuleType, FreeEffortTopk2ScalesWithActiveEntries) {
   auto* sketch = CreateSketch(5, 32, 4, 0.9);
   EXPECT_EQ(FreeEffortTopk2(nullptr, sketch), 4u);

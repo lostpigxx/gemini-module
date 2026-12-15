@@ -401,6 +401,12 @@ void DigestTopk(RedisModuleDigest* digest, void* value) {
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->K()));
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Width()));
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Depth()));
+  double decay = sketch->Decay();
+  uint64_t decayBits = 0;
+  std::memcpy(&decayBits, &decay, sizeof(decayBits));
+  RedisModule_DigestAddLongLong(digest, static_cast<long long>(decayBits));
+  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->RngState()));
+  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumActive()));
   RedisModule_DigestAddStringBuffer(digest,
     reinterpret_cast<const char*>(sketch->GetCellArray()), sketch->GetCellDataSize());
 
