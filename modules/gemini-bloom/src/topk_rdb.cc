@@ -25,11 +25,8 @@ static bool ValidateTopkFields(uint64_t k, uint64_t width, uint64_t depth, doubl
 }
 
 // --- TopkSketch RDB serialization ---
-// Field order: k, width, depth, decay, numActive, cells blob, then
-// numActive (count, name-blob) pairs in descending-count order. This is
-// this module's own RDB wire-format protocol (command-level compatibility
-// only; no byte format compatibility with any external Top-K sketch is
-// required).
+// Field order: k, width, depth, decay, numActive, cells blob,
+// numActive (count, name-blob) pairs in descending-count order, then rngState.
 
 static void WriteTopkSketch(const TopkSketch& sketch, RdbWriter& w) {
   w.PutUint(sketch.K());
@@ -47,7 +44,7 @@ static void WriteTopkSketch(const TopkSketch& sketch, RdbWriter& w) {
   w.PutUint(sketch.RngState());
 }
 
-static TopkSketch* ReadTopkSketch(RdbReader& r, int encver) {
+static TopkSketch* ReadTopkSketch(RdbReader& r) {
   uint64_t rawK = r.GetUint();
   uint64_t rawWidth = r.GetUint();
   uint64_t rawDepth = r.GetUint();
@@ -99,11 +96,9 @@ static TopkSketch* ReadTopkSketch(RdbReader& r, int encver) {
     if (!ok) return nullptr;
   }
 
-  if (encver >= kTopkEncVerCurrent) {
-    uint64_t rngState = r.GetUint();
-    if (!r.Ok()) return nullptr;
-    maybeSketch->SetRngState(rngState);
-  }
+  uint64_t rngState = r.GetUint();
+  if (!r.Ok()) return nullptr;
+  maybeSketch->SetRngState(rngState);
 
   auto* sketch = static_cast<TopkSketch*>(RMAlloc(sizeof(TopkSketch)));
   if (!sketch) return nullptr;
@@ -321,9 +316,9 @@ bool TopkApplyCellSlice(TopkSketch& sketch, size_t byteOffset, const void* data,
 RedisModuleType* TopkType = nullptr;
 
 void* RdbLoadTopk(RedisModuleIO* rdb, int encver) {
-  if (encver != kTopkEncVerV1 && encver != kTopkEncVerCurrent) return nullptr;
+  if (encver != kTopkEncVerCurrent) return nullptr;
   RdbReader reader(rdb);
-  return ReadTopkSketch(reader, encver);
+  return ReadTopkSketch(reader);
 }
 
 void RdbSaveTopk(RedisModuleIO* rdb, void* value) {

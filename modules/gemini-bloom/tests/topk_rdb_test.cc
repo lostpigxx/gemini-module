@@ -1,5 +1,5 @@
 // RDB and wire-format serialization round-trip tests for the gemini-bloom
-// Top-K data type. Verifies RDB encver 1, LOADCHUNK wire format, field
+// Top-K data type. Verifies the current RDB encoding, LOADCHUNK wire format, field
 // validation, and module type callbacks.
 
 #define REDISMODULE_API
@@ -121,19 +121,39 @@ TEST(TopkRdb, CellArrayExactMatch) {
 }
 
 // ==================================================================
-// RDB: rejected unknown encver
+// RDB: encoding and required fields
 // ==================================================================
 
-TEST(TopkRdb, RejectsUnknownEncver) {
+TEST(TopkRdb, RejectsUnsupportedEncodings) {
   MockRdbStream stream;
   auto* sketch = CreateSketch(5, 32, 4, 0.9);
+  ASSERT_NE(sketch, nullptr);
   RdbSaveTopk(stream.IO(), sketch);
-  stream.Rewind();
-
-  auto* loaded = static_cast<TopkSketch*>(RdbLoadTopk(stream.IO(), 99));
-  EXPECT_EQ(loaded, nullptr);
-
   DestroySketch(sketch);
+
+  for (int encver : {1, 99}) {
+    stream.Rewind();
+    auto* loaded = static_cast<TopkSketch*>(RdbLoadTopk(stream.IO(), encver));
+    EXPECT_EQ(loaded, nullptr) << "encver=" << encver;
+    DestroySketch(loaded);
+  }
+}
+
+TEST(TopkRdb, RejectsMissingRngState) {
+  MockRdbStream stream;
+  auto* sketch = CreateSketch(5, 32, 4, 0.9);
+  ASSERT_NE(sketch, nullptr);
+  sketch->Add(ToSpan("item"));
+  RdbSaveTopk(stream.IO(), sketch);
+  DestroySketch(sketch);
+
+  // The mock stream stores the trailing RNG state as a fixed-width uint64_t.
+  ASSERT_GE(stream.buf.size(), sizeof(uint64_t));
+  stream.buf.resize(stream.buf.size() - sizeof(uint64_t));
+  stream.Rewind();
+  auto* loaded = static_cast<TopkSketch*>(RdbLoadTopk(stream.IO(), kTopkEncVerCurrent));
+  EXPECT_EQ(loaded, nullptr);
+  DestroySketch(loaded);
 }
 
 // ==================================================================

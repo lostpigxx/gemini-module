@@ -548,7 +548,7 @@ LOADCHUNK key N+1 <layerN_bits>
 - Loading 状态的 key：所有读写命令（BF.EXISTS/ADD/MADD/INSERT/INFO/CARD/SCANDUMP）返回 `ERR filter is being loaded`
 - 已完成的 key：LOADCHUNK cursor>1 返回 `ERR received bad data`，不可被覆写
 - 导入未完成时，RDB 在 flags 中保留 Loading 位，并在 expansion 后写入已接收的数据层数。重启、全量同步、DUMP/RESTORE 和 COPY 后均可从下一层继续。纯命令 AOF 重写只输出头部和已收到的层。
-- 已完成的过滤器沿用原有 RDB 格式。未完成的过滤器使用 Gemini 扩展，请在降级或迁移到 RedisBloom 前完成导入。旧版已保存的不完整快照缺少进度信息，需要从源数据重新导入。
+- 导入进度使用 Gemini 私有扩展保存。迁移到 RedisBloom 前，请先完成过滤器导入。
 
 这保证了已插入数据的 Bloom Filter 不会被 LOADCHUNK 覆写破坏（避免 false negative）。
 
@@ -752,6 +752,7 @@ tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
 - **大对象 AOF 分片**：超过 32 MiB 时 `AofRewriteCms` 自动以 `CMS.LOADCHUNK key 0 <header>` + 32 MiB 切片流式写出，规避 `proto-max-bulk-len` 限制与 1 GiB 临时缓冲。
 
 ### 10.3 Top-K（`TOPK.*` / `MBtopk---`，HeavyKeeper）
+- **持久化**：Top-K 仅读取当前私有 RDB 编码（`encver 2`）。加载时必须恢复随机数生成器状态，以保证后续相同写入产生一致的衰减结果。
 - **结构**：`width × depth` 的 `{fingerprint, count}` 单元表 + 有序 `Entry[k]` + 开放寻址 $O(1)$ 哈希索引（后向移位无墓碑删除）。
 - **性能优化**：预计算 256 项 `decay^c` 查找表与下溢截断（消除热路径 `std::pow`）；`IncrBy` 真批处理（单次哈希、批量累加/饱和、单次更新 Top-K）；`TOPK.LIST` 零拷贝流式回复；`DefragTopk` 覆盖全部分配（含每条 entry 字符串）且 `FreeEffortTopk2` 随 `NumActive()` 线性缩放。
 - **大对象 AOF 分片**：超过 32 MiB 时 `AofRewriteTopk` 以 `TOPK.LOADCHUNK key 0 <meta+entries>` + 32 MiB cell 切片流式写出；RDB/Wire 加载校验条目唯一性与非递增顺序。
