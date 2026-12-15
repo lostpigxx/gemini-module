@@ -1,9 +1,9 @@
 #include "json_path.h"
 
-#include <regex.h>
-
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -12,8 +12,10 @@
 #include <list>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 constexpr size_t kMaxRegexInputLen = 65536;
+constexpr size_t kMaxNfaStates = 4096;
 
 static std::atomic<size_t> regex_bytes{0};
 static std::atomic<size_t> regex_count{0};
@@ -21,9 +23,161 @@ static std::atomic<size_t> regex_count{0};
 size_t JsonRegexBytesEstimate() { return regex_bytes.load(std::memory_order_relaxed); }
 size_t JsonRegexCount() { return regex_count.load(std::memory_order_relaxed); }
 
+namespace {
+
+uint32_t DecodeUtf8(std::string_view s, size_t& pos) {
+  unsigned char b0 = static_cast<unsigned char>(s[pos]);
+  if (b0 < 0x80) {
+    pos += 1;
+    return b0;
+  }
+  if ((b0 & 0xE0) == 0xC0 && pos + 1 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    if ((b1 & 0xC0) == 0x80) {
+      uint32_t cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu);
+      if (cp >= 0x80) {
+        pos += 2;
+        return cp;
+      }
+    }
+  } else if ((b0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+    if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+      uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                    (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+                    static_cast<uint32_t>(b2 & 0x3Fu);
+      if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+        pos += 3;
+        return cp;
+      }
+    }
+  } else if ((b0 & 0xF8) == 0xF0 && pos + 3 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+    unsigned char b3 = static_cast<unsigned char>(s[pos + 3]);
+    if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+      uint32_t cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                    (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
+                    (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
+                    static_cast<uint32_t>(b3 & 0x3Fu);
+      if (cp >= 0x10000 && cp <= 0x10FFFF) {
+        pos += 4;
+        return cp;
+      }
+    }
+  }
+  pos += 1;
+  return 0x110000u + b0;
+}
+
+inline uint32_t FoldAscii(uint32_t cp, bool icase) {
+  if (icase && cp >= 'A' && cp <= 'Z') return cp + ('a' - 'A');
+  return cp;
+}
+
+struct RegexCharClass {
+  std::array<uint64_t, 4> ascii = {0, 0, 0, 0};
+  std::vector<std::pair<uint32_t, uint32_t>> ranges;
+  bool negated = false;
+
+  void SetAscii(uint32_t cp) {
+    ascii[cp >> 6] |= (1ULL << (cp & 63));
+  }
+
+  void AddChar(uint32_t cp, bool icase) {
+    if (cp < 256) {
+      SetAscii(cp);
+      if (icase) {
+        if (cp >= 'A' && cp <= 'Z') SetAscii(cp + ('a' - 'A'));
+        else if (cp >= 'a' && cp <= 'z') SetAscii(cp - ('a' - 'A'));
+      }
+    } else {
+      ranges.emplace_back(cp, cp);
+    }
+  }
+
+  void AddRange(uint32_t lo, uint32_t hi, bool icase) {
+    if (lo > hi) return;
+    if (hi < 256) {
+      for (uint32_t c = lo; c <= hi; ++c) AddChar(c, icase);
+    } else if (lo < 256) {
+      for (uint32_t c = lo; c < 256; ++c) AddChar(c, icase);
+      ranges.emplace_back(256u, hi);
+    } else {
+      ranges.emplace_back(lo, hi);
+    }
+  }
+
+  bool AddPosix(std::string_view name, bool icase) {
+    auto add_pred = [&](auto pred) {
+      for (uint32_t c = 0; c < 128; ++c) {
+        if (pred(static_cast<unsigned char>(c))) AddChar(c, icase);
+      }
+    };
+    if (name == "digit") { add_pred([](unsigned char c) { return std::isdigit(c) != 0; }); return true; }
+    if (name == "alpha") { add_pred([](unsigned char c) { return std::isalpha(c) != 0; }); return true; }
+    if (name == "alnum") { add_pred([](unsigned char c) { return std::isalnum(c) != 0; }); return true; }
+    if (name == "space") { add_pred([](unsigned char c) { return std::isspace(c) != 0; }); return true; }
+    if (name == "blank") { AddChar(' ', false); AddChar('\t', false); return true; }
+    if (name == "lower") { add_pred([](unsigned char c) { return std::islower(c) != 0; }); return true; }
+    if (name == "upper") { add_pred([](unsigned char c) { return std::isupper(c) != 0; }); return true; }
+    if (name == "xdigit") { add_pred([](unsigned char c) { return std::isxdigit(c) != 0; }); return true; }
+    if (name == "punct") { add_pred([](unsigned char c) { return std::ispunct(c) != 0; }); return true; }
+    if (name == "print") { add_pred([](unsigned char c) { return std::isprint(c) != 0; }); return true; }
+    if (name == "graph") { add_pred([](unsigned char c) { return std::isgraph(c) != 0; }); return true; }
+    if (name == "cntrl") { add_pred([](unsigned char c) { return std::iscntrl(c) != 0; }); return true; }
+    return false;
+  }
+
+  void AddShorthand(char c) {
+    switch (c) {
+      case 'd': AddRange('0', '9', false); break;
+      case 'w':
+        AddRange('0', '9', false);
+        AddRange('A', 'Z', false);
+        AddRange('a', 'z', false);
+        AddChar('_', false);
+        break;
+      case 's':
+        AddChar(' ', false); AddChar('\t', false); AddChar('\n', false);
+        AddChar('\r', false); AddChar('\f', false); AddChar('\v', false);
+        break;
+      default: break;
+    }
+  }
+
+  bool Matches(uint32_t cp) const {
+    bool hit = false;
+    if (cp < 256) {
+      hit = (ascii[cp >> 6] & (1ULL << (cp & 63))) != 0;
+    } else {
+      for (const auto& [lo, hi] : ranges) {
+        if (cp >= lo && cp <= hi) { hit = true; break; }
+      }
+    }
+    return negated ? !hit : hit;
+  }
+};
+
+struct NfaState {
+  enum class Op : uint8_t { kChar, kAny, kClass, kSplit, kAnchorStart, kAnchorEnd, kMatch };
+  Op op = Op::kSplit;
+  uint32_t ch = 0;
+  int out1 = -1;
+  int out2 = -1;
+  int class_idx = -1;
+};
+
+}  // namespace
+
 struct CompiledRegex {
   size_t bytes = 0;
-  regex_t re;
+  std::vector<NfaState> states;
+  std::vector<RegexCharClass> classes;
+  int start = -1;
+  bool anchor_full = false;
+  bool icase = false;
   bool valid = false;
 
   CompiledRegex() = default;
@@ -31,22 +185,110 @@ struct CompiledRegex {
   CompiledRegex& operator=(const CompiledRegex&) = delete;
   ~CompiledRegex() {
     if (valid) {
-      regfree(&re);
       regex_bytes.fetch_sub(bytes, std::memory_order_relaxed);
       regex_count.fetch_sub(1, std::memory_order_relaxed);
     }
   }
 
   bool Match(std::string_view sv) const {
-    if (!valid || sv.size() > kMaxRegexInputLen) return false;
-    char stack_buf[256];
-    if (sv.size() < sizeof(stack_buf)) {
-      std::memcpy(stack_buf, sv.data(), sv.size());
-      stack_buf[sv.size()] = '\0';
-      return regexec(&re, stack_buf, 0, nullptr, 0) == 0;
+    if (!valid || start < 0 || sv.size() > kMaxRegexInputLen) return false;
+    const size_t nstates = states.size();
+    if (nstates == 0) return false;
+
+    std::array<int, 512> cur_stack{}, next_stack{}, estack_buf{};
+    std::array<uint32_t, 512> seen_stack{};
+    std::vector<int> cur_heap, next_heap, estack_heap;
+    std::vector<uint32_t> seen_heap;
+
+    int* cur = cur_stack.data();
+    int* next = next_stack.data();
+    int* estack = estack_buf.data();
+    uint32_t* seen = seen_stack.data();
+    if (nstates > cur_stack.size()) {
+      cur_heap.resize(nstates);
+      next_heap.resize(nstates);
+      estack_heap.resize(nstates);
+      seen_heap.assign(nstates, 0);
+      cur = cur_heap.data();
+      next = next_heap.data();
+      estack = estack_heap.data();
+      seen = seen_heap.data();
     }
-    std::string tmp(sv);
-    return regexec(&re, tmp.c_str(), 0, nullptr, 0) == 0;
+
+    const size_t len = sv.size();
+    uint32_t gen = 1;
+    size_t cur_len = 0;
+    size_t next_len = 0;
+
+    auto add_state = [&](int s, size_t pos, int* dst, size_t& dst_len, uint32_t g) {
+      if (s < 0) return;
+      size_t sp = 0;
+      estack[sp++] = s;
+      while (sp > 0) {
+        int id = estack[--sp];
+        if (id < 0 || seen[id] == g) continue;
+        seen[id] = g;
+        const NfaState& st = states[id];
+        switch (st.op) {
+          case NfaState::Op::kSplit:
+            if (st.out2 >= 0) estack[sp++] = st.out2;
+            if (st.out1 >= 0) estack[sp++] = st.out1;
+            break;
+          case NfaState::Op::kAnchorStart:
+            if (pos == 0 && st.out1 >= 0) estack[sp++] = st.out1;
+            break;
+          case NfaState::Op::kAnchorEnd:
+            if (pos == len && st.out1 >= 0) estack[sp++] = st.out1;
+            break;
+          default:
+            dst[dst_len++] = id;
+            break;
+        }
+      }
+    };
+
+    if (anchor_full) {
+      add_state(start, 0, cur, cur_len, gen);
+    }
+
+    size_t pos = 0;
+    while (true) {
+      if (!anchor_full) {
+        add_state(start, pos, cur, cur_len, gen);
+      }
+      for (size_t i = 0; i < cur_len; ++i) {
+        if (states[cur[i]].op == NfaState::Op::kMatch) {
+          if (!anchor_full || pos == len) return true;
+        }
+      }
+      if (pos >= len) break;
+
+      uint32_t cp = DecodeUtf8(sv, pos);
+      uint32_t folded = FoldAscii(cp, icase);
+      if (++gen == 0) {
+        std::memset(seen, 0, nstates * sizeof(uint32_t));
+        gen = 1;
+      }
+      next_len = 0;
+      for (size_t i = 0; i < cur_len; ++i) {
+        const NfaState& st = states[cur[i]];
+        bool matched = false;
+        if (st.op == NfaState::Op::kChar) {
+          matched = (folded == st.ch);
+        } else if (st.op == NfaState::Op::kAny) {
+          matched = true;
+        } else if (st.op == NfaState::Op::kClass) {
+          matched = classes[st.class_idx].Matches(cp);
+        }
+        if (matched) {
+          add_state(st.out1, pos, next, next_len, gen);
+        }
+      }
+      std::swap(cur, next);
+      cur_len = next_len;
+      if (anchor_full && cur_len == 0) return false;
+    }
+    return false;
   }
 };
 
@@ -363,15 +605,12 @@ static bool ParseFilterPathOperand(PathParser& p, FilterOperand& out) {
   return true;
 }
 
-// Validate the bytes actually passed to libc. Only permit counted repeats
-// on simple atoms, with a shared expansion budget. Rejecting ambiguous
-// syntax is preferable to trying to reproduce platform-specific ERE parsing.
+// Validate regex bounds and reject backreferences / nested counted group repeats.
 static bool CheckRegex(std::string_view pat, size_t& units) {
   units = pat.size();
   for (size_t i = 0; i < pat.size(); ++i) {
-    if (pat[i] == '\0') return false;
     if (pat[i] == '\\') {
-      if (++i == pat.size() || pat[i] == '\0' || (pat[i] >= '0' && pat[i] <= '9')) return false;
+      if (++i == pat.size() || (pat[i] >= '0' && pat[i] <= '9')) return false;
       continue;
     }
     if (pat[i] != '{') continue;
@@ -401,6 +640,362 @@ static bool CheckRegex(std::string_view pat, size_t& units) {
   return true;
 }
 
+namespace {
+
+struct NfaPatch {
+  int state;
+  bool second;
+};
+
+struct NfaFrag {
+  int start = -1;
+  std::vector<NfaPatch> outs;
+};
+
+struct NfaCompiler {
+  std::string_view pat;
+  size_t pos = 0;
+  bool icase = false;
+  int paren_depth = 0;
+  CompiledRegex* out = nullptr;
+  bool ok = true;
+
+  int AddState(NfaState st) {
+    if (out->states.size() >= kMaxNfaStates) {
+      ok = false;
+      return -1;
+    }
+    int id = static_cast<int>(out->states.size());
+    out->states.push_back(st);
+    return id;
+  }
+
+  void PatchList(const std::vector<NfaPatch>& outs, int target) {
+    for (const auto& p : outs) {
+      if (p.second) out->states[p.state].out2 = target;
+      else out->states[p.state].out1 = target;
+    }
+  }
+
+  NfaFrag MakeEmpty() {
+    NfaState st;
+    st.op = NfaState::Op::kSplit;
+    int id = AddState(st);
+    if (!ok) return {};
+    return {id, {{id, false}}};
+  }
+
+  NfaFrag Concat(NfaFrag a, NfaFrag b) {
+    if (!ok) return {};
+    if (a.start < 0) return b;
+    if (b.start < 0) return a;
+    PatchList(a.outs, b.start);
+    return {a.start, std::move(b.outs)};
+  }
+
+  NfaFrag WrapOptional(NfaFrag a) {
+    if (!ok) return {};
+    NfaState st;
+    st.op = NfaState::Op::kSplit;
+    st.out1 = a.start;
+    int id = AddState(st);
+    if (!ok) return {};
+    std::vector<NfaPatch> outs = std::move(a.outs);
+    outs.push_back({id, true});
+    return {id, std::move(outs)};
+  }
+
+  NfaFrag WrapStar(NfaFrag a) {
+    if (!ok) return {};
+    NfaState st;
+    st.op = NfaState::Op::kSplit;
+    st.out1 = a.start;
+    int id = AddState(st);
+    if (!ok) return {};
+    PatchList(a.outs, id);
+    return {id, {{id, true}}};
+  }
+
+  NfaFrag WrapPlus(NfaFrag a) {
+    if (!ok) return {};
+    NfaState st;
+    st.op = NfaState::Op::kSplit;
+    st.out1 = a.start;
+    int id = AddState(st);
+    if (!ok) return {};
+    PatchList(a.outs, id);
+    return {a.start, {{id, true}}};
+  }
+
+  uint32_t ParseClassChar() {
+    if (pos >= pat.size()) { ok = false; return 0; }
+    if (pat[pos] == '\\') {
+      ++pos;
+      if (pos >= pat.size()) { ok = false; return 0; }
+      char esc = pat[pos++];
+      if (esc == 'n') return '\n';
+      if (esc == 'r') return '\r';
+      if (esc == 't') return '\t';
+      return static_cast<unsigned char>(esc);
+    }
+    return DecodeUtf8(pat, pos);
+  }
+
+  NfaFrag ParseCharClass() {
+    ++pos;  // skip '['
+    RegexCharClass cc;
+    if (pos < pat.size() && pat[pos] == '^') {
+      cc.negated = true;
+      ++pos;
+    }
+    bool first = true;
+    while (pos < pat.size()) {
+      if (!first && pat[pos] == ']') {
+        ++pos;
+        int cidx = static_cast<int>(out->classes.size());
+        out->classes.push_back(std::move(cc));
+        NfaState st;
+        st.op = NfaState::Op::kClass;
+        st.class_idx = cidx;
+        int id = AddState(st);
+        if (!ok) return {};
+        return {id, {{id, false}}};
+      }
+      first = false;
+
+      // POSIX [:class:]
+      if (pat[pos] == '[' && pos + 1 < pat.size() && pat[pos + 1] == ':') {
+        size_t close = pat.find(":]", pos + 2);
+        if (close == std::string_view::npos) { ok = false; return {}; }
+        std::string_view cname = pat.substr(pos + 2, close - (pos + 2));
+        if (!cc.AddPosix(cname, icase)) { ok = false; return {}; }
+        pos = close + 2;
+        continue;
+      }
+
+      // Shorthand \d \w \s inside [...]
+      if (pat[pos] == '\\' && pos + 1 < pat.size()) {
+        char sc = pat[pos + 1];
+        if (sc == 'd' || sc == 'w' || sc == 's') {
+          cc.AddShorthand(sc);
+          pos += 2;
+          continue;
+        }
+      }
+
+      uint32_t c1 = ParseClassChar();
+      if (!ok) return {};
+      if (pos + 1 < pat.size() && pat[pos] == '-' && pat[pos + 1] != ']') {
+        ++pos;  // skip '-'
+        uint32_t c2 = ParseClassChar();
+        if (!ok || c1 > c2) { ok = false; return {}; }
+        cc.AddRange(c1, c2, icase);
+      } else {
+        cc.AddChar(c1, icase);
+      }
+    }
+    ok = false;  // unclosed '['
+    return {};
+  }
+
+  NfaFrag ParseAtom() {
+    if (pos >= pat.size()) { ok = false; return {}; }
+    char c = pat[pos];
+    if (c == '(') {
+      if (++paren_depth > 32) { ok = false; return {}; }
+      ++pos;
+      NfaFrag inner = ParseAlt();
+      if (!ok || pos >= pat.size() || pat[pos] != ')') { ok = false; return {}; }
+      ++pos;
+      --paren_depth;
+      return inner;
+    }
+    if (c == '[') return ParseCharClass();
+    if (c == '.') {
+      ++pos;
+      NfaState st;
+      st.op = NfaState::Op::kAny;
+      int id = AddState(st);
+      if (!ok) return {};
+      return {id, {{id, false}}};
+    }
+    if (c == '^') {
+      ++pos;
+      NfaState st;
+      st.op = NfaState::Op::kAnchorStart;
+      int id = AddState(st);
+      if (!ok) return {};
+      return {id, {{id, false}}};
+    }
+    if (c == '$') {
+      ++pos;
+      NfaState st;
+      st.op = NfaState::Op::kAnchorEnd;
+      int id = AddState(st);
+      if (!ok) return {};
+      return {id, {{id, false}}};
+    }
+    if (c == '*' || c == '+' || c == '?' || c == '{') {
+      ok = false;
+      return {};
+    }
+    if (c == '\\') {
+      ++pos;
+      if (pos >= pat.size()) { ok = false; return {}; }
+      char esc = pat[pos++];
+      if (esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S') {
+        RegexCharClass cc;
+        cc.AddShorthand(static_cast<char>(std::tolower(static_cast<unsigned char>(esc))));
+        cc.negated = (esc == 'D' || esc == 'W' || esc == 'S');
+        int cidx = static_cast<int>(out->classes.size());
+        out->classes.push_back(std::move(cc));
+        NfaState st;
+        st.op = NfaState::Op::kClass;
+        st.class_idx = cidx;
+        int id = AddState(st);
+        if (!ok) return {};
+        return {id, {{id, false}}};
+      }
+      uint32_t cp = static_cast<unsigned char>(esc);
+      if (esc == 'n') cp = '\n';
+      else if (esc == 'r') cp = '\r';
+      else if (esc == 't') cp = '\t';
+      NfaState st;
+      st.op = NfaState::Op::kChar;
+      st.ch = FoldAscii(cp, icase);
+      int id = AddState(st);
+      if (!ok) return {};
+      return {id, {{id, false}}};
+    }
+    uint32_t cp = DecodeUtf8(pat, pos);
+    NfaState st;
+    st.op = NfaState::Op::kChar;
+    st.ch = FoldAscii(cp, icase);
+    int id = AddState(st);
+    if (!ok) return {};
+    return {id, {{id, false}}};
+  }
+
+  NfaFrag ParseQuantified() {
+    size_t atom_begin = pos;
+    NfaFrag atom = ParseAtom();
+    if (!ok || pos >= pat.size()) return atom;
+
+    char q = pat[pos];
+    NfaFrag result = atom;
+    if (q == '*') {
+      ++pos;
+      result = WrapStar(std::move(atom));
+    } else if (q == '+') {
+      ++pos;
+      result = WrapPlus(std::move(atom));
+    } else if (q == '?') {
+      ++pos;
+      result = WrapOptional(std::move(atom));
+    } else if (q == '{') {
+      ++pos;
+      size_t min_rep = 0, max_rep = 0;
+      bool has_max = true;
+      auto parse_num = [&](size_t& v) {
+        size_t s = pos;
+        v = 0;
+        while (pos < pat.size() && pat[pos] >= '0' && pat[pos] <= '9') {
+          v = v * 10 + static_cast<size_t>(pat[pos++] - '0');
+          if (v > 64) { ok = false; return false; }
+        }
+        if (pos == s) { ok = false; return false; }
+        return true;
+      };
+      if (!parse_num(min_rep)) return {};
+      if (pos < pat.size() && pat[pos] == ',') {
+        ++pos;
+        if (pos < pat.size() && pat[pos] == '}') {
+          has_max = false;
+        } else {
+          if (!parse_num(max_rep)) return {};
+        }
+      } else {
+        max_rep = min_rep;
+      }
+      if (pos >= pat.size() || pat[pos] != '}') { ok = false; return {}; }
+      ++pos;
+      if (has_max && min_rep > max_rep) { ok = false; return {}; }
+
+      size_t after_quant = pos;
+      auto clone_atom = [&]() -> NfaFrag {
+        pos = atom_begin;
+        NfaFrag copy = ParseAtom();
+        pos = after_quant;
+        return copy;
+      };
+
+      if (min_rep == 0 && has_max && max_rep == 0) {
+        result = MakeEmpty();
+      } else {
+        bool used_initial = false;
+        auto take_atom = [&]() -> NfaFrag {
+          if (!used_initial) {
+            used_initial = true;
+            return std::move(atom);
+          }
+          return clone_atom();
+        };
+        NfaFrag acc;
+        for (size_t i = 0; i < min_rep && ok; ++i) {
+          acc = Concat(std::move(acc), take_atom());
+        }
+        if (!has_max) {
+          acc = Concat(std::move(acc), WrapStar(take_atom()));
+        } else {
+          for (size_t i = min_rep; i < max_rep && ok; ++i) {
+            acc = Concat(std::move(acc), WrapOptional(take_atom()));
+          }
+        }
+        result = std::move(acc);
+      }
+    }
+
+    if (ok && pos < pat.size() &&
+        (pat[pos] == '*' || pat[pos] == '+' || pat[pos] == '?' || pat[pos] == '{')) {
+      ok = false;
+      return {};
+    }
+    return result;
+  }
+
+  NfaFrag ParseBranch() {
+    NfaFrag acc;
+    while (pos < pat.size() && pat[pos] != '|' && pat[pos] != ')') {
+      NfaFrag item = ParseQuantified();
+      if (!ok) return {};
+      acc = Concat(std::move(acc), std::move(item));
+    }
+    if (acc.start < 0) return MakeEmpty();
+    return acc;
+  }
+
+  NfaFrag ParseAlt() {
+    NfaFrag left = ParseBranch();
+    while (ok && pos < pat.size() && pat[pos] == '|') {
+      ++pos;
+      NfaFrag right = ParseBranch();
+      if (!ok) return {};
+      NfaState st;
+      st.op = NfaState::Op::kSplit;
+      st.out1 = left.start;
+      st.out2 = right.start;
+      int id = AddState(st);
+      if (!ok) return {};
+      std::vector<NfaPatch> outs = std::move(left.outs);
+      outs.insert(outs.end(), right.outs.begin(), right.outs.end());
+      left = {id, std::move(outs)};
+    }
+    return left;
+  }
+};
+
+}  // namespace
+
 static bool CompileRegexFromString(PathParser& p, std::string pat, bool anchor_full, bool icase,
                                    std::shared_ptr<const CompiledRegex>& out_re) {
   if (++p.regexes > 4) {
@@ -416,16 +1011,38 @@ static bool CompileRegexFromString(PathParser& p, std::string pat, bool anchor_f
     p.error = "unsupported or oversized regex pattern";
     return false;
   }
-  std::string final_pat = anchor_full ? ("^(" + pat + ")$") : pat;
   auto compiled = std::make_shared<CompiledRegex>();
-  int flags = REG_EXTENDED | REG_NOSUB | (icase ? REG_ICASE : 0);
-  if (regcomp(&compiled->re, final_pat.c_str(), flags) != 0) {
+  compiled->anchor_full = anchor_full;
+  compiled->icase = icase;
+
+  NfaCompiler compiler;
+  compiler.pat = pat;
+  compiler.icase = icase;
+  compiler.out = compiled.get();
+  NfaFrag frag = compiler.ParseAlt();
+  if (!compiler.ok || compiler.pos != pat.size()) {
     p.error = "invalid regex pattern";
     return false;
   }
-  // POSIX has no API for the size of the private automaton. Report an
-  // estimate (wrapper, pattern and per-position state) separately from RSS.
-  compiled->bytes = sizeof(CompiledRegex) + final_pat.size() + 1 + units * 128;
+  NfaState match_st;
+  match_st.op = NfaState::Op::kMatch;
+  int match_id = compiler.AddState(match_st);
+  if (!compiler.ok) {
+    p.error = "unsupported or oversized regex pattern";
+    return false;
+  }
+  compiler.PatchList(frag.outs, match_id);
+  compiled->start = frag.start;
+  compiled->states.shrink_to_fit();
+  compiled->classes.shrink_to_fit();
+
+  size_t est_bytes = sizeof(CompiledRegex) +
+                     compiled->states.capacity() * sizeof(NfaState) +
+                     compiled->classes.capacity() * sizeof(RegexCharClass);
+  for (const auto& cc : compiled->classes) {
+    est_bytes += cc.ranges.capacity() * sizeof(std::pair<uint32_t, uint32_t>);
+  }
+  compiled->bytes = est_bytes;
   regex_bytes.fetch_add(compiled->bytes, std::memory_order_relaxed);
   regex_count.fetch_add(1, std::memory_order_relaxed);
   compiled->valid = true;

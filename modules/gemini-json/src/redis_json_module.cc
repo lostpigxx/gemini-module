@@ -57,7 +57,9 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   }
 
   if (RedisModule_SetModuleOptions) {
-    RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+    RedisModule_SetModuleOptions(
+        ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS |
+                 REDISMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
   }
 
   const char* type_name = JsonCompatMode ? kTypeNameCompat : kTypeNameNative;

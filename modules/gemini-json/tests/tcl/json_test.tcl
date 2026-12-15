@@ -1732,6 +1732,134 @@ test_assert "Issue #102 #9: JSON.ARRINDEX exact integer comparison matches on co
   r DEL arridx_d arridx_u
 }
 
+# ============================================================
+puts "\n=== Issue #102 Batch B: TTL, Regex NUL, MERGE Null, WATCH ==="
+
+test_assert "Issue #102 #5: Root scalar NUMINCRBY, NUMMULTBY, and TOGGLE preserve absolute expiration" {
+  foreach path_syntax {{$} {.}} {
+    r JSON.SET ttl_n $ 3
+    r PEXPIRE ttl_n 60000
+    set exp0 [r PEXPIRETIME ttl_n]
+    if {$exp0 <= 0} { error "Expected positive PEXPIRETIME, got $exp0" }
+    r JSON.NUMINCRBY ttl_n $path_syntax 1
+    set exp1 [r PEXPIRETIME ttl_n]
+    if {$exp1 != $exp0} { error "NUMINCRBY ($path_syntax) changed PEXPIRETIME: $exp0 -> $exp1" }
+    r JSON.NUMMULTBY ttl_n $path_syntax 5
+    set exp2 [r PEXPIRETIME ttl_n]
+    if {$exp2 != $exp0} { error "NUMMULTBY ($path_syntax) changed PEXPIRETIME: $exp0 -> $exp2" }
+    if {[r JSON.GET ttl_n] ne "20"} { error "Unexpected root scalar value: [r JSON.GET ttl_n]" }
+
+    r JSON.SET ttl_b $ true
+    r PEXPIRE ttl_b 60000
+    set bexp0 [r PEXPIRETIME ttl_b]
+    r JSON.TOGGLE ttl_b $path_syntax
+    set bexp1 [r PEXPIRETIME ttl_b]
+    if {$bexp1 != $bexp0} { error "TOGGLE ($path_syntax) changed PEXPIRETIME: $bexp0 -> $bexp1" }
+    if {[r JSON.GET ttl_b] ne "false"} { error "Unexpected toggled root bool: [r JSON.GET ttl_b]" }
+  }
+  # Subpath sanity check
+  r JSON.SET ttl_sub $ {{"n":3,"b":true}}
+  r PEXPIRE ttl_sub 60000
+  set sexp0 [r PEXPIRETIME ttl_sub]
+  r JSON.NUMINCRBY ttl_sub {$.n} 2
+  r JSON.NUMMULTBY ttl_sub {$.n} 3
+  r JSON.TOGGLE ttl_sub {$.b}
+  set sexp1 [r PEXPIRETIME ttl_sub]
+  if {$sexp1 != $sexp0} { error "Subpath ops changed PEXPIRETIME: $sexp0 -> $sexp1" }
+  r DEL ttl_n ttl_b ttl_sub
+}
+
+test_assert "Issue #102 #6: Regex filter handles embedded U+0000 without mis-selecting write targets" {
+  r JSON.SET re_nul $ {["a","a\u0000b","b"]}
+  set m [r JSON.GET re_nul {$[?(match(@,"a"))]}]
+  if {$m ne {["a"]}} { error "match(@,\"a\") mis-selected: $m" }
+  set s [r JSON.GET re_nul {$[?(search(@,"b"))]}]
+  if {$s ne {["a\u0000b","b"]}} { error "search(@,\"b\") missed embedded NUL: $s" }
+  set op [r JSON.GET re_nul {$[?(@ =~ /a$/)]}]
+  if {$op ne {["a"]}} { error "=~ /a$/ mis-selected: $op" }
+  set deln [r JSON.DEL re_nul {$[?(match(@,"a"))]}]
+  if {$deln != 1} { error "Expected 1 deleted, got $deln" }
+  set rem [r JSON.GET re_nul]
+  if {$rem ne {["a\u0000b","b"]}} { error "Unexpected remaining elements after DEL: $rem" }
+  r DEL re_nul
+}
+
+test_assert "Issue #102 #7: JSON.MERGE strips nested nulls on new sub-objects while preserving array nulls" {
+  r JSON.SET m7 $ {{}}
+  r JSON.MERGE m7 $ {{"new":{"drop":null,"nested":{"gone":null,"keep":2},"arr":[1,null,{"k":null}],"v":1}}}
+  set got [r JSON.GET m7]
+  set expect {{"new":{"nested":{"keep":2},"arr":[1,null,{"k":null}],"v":1}}}
+  if {$got ne $expect} { error "Expected $expect, got $got" }
+
+  # Multi-target: one has sub-object, one does not; shared patch must not be mutated
+  r JSON.SET m7m $ {{"t1":{"sub":{"old":1,"drop":9}},"t2":{}}}
+  r JSON.MERGE m7m {$.*} {{"sub":{"drop":null,"v":2}}}
+  set gotm [r JSON.GET m7m]
+  set expectm {{"t1":{"sub":{"old":1,"v":2}},"t2":{"sub":{"v":2}}}}
+  if {$gotm ne $expectm} { error "Multi-target MERGE mismatch: got $gotm" }
+  r DEL m7 m7m
+}
+
+test_assert "Issue #102 #10: No-op write commands do not invalidate WATCH, real mutations do" {
+  r JSON.SET watched $ {{"a":1}}
+  set wfd [redis_connect localhost $port]
+  set err_caught [catch {
+    # Unmet NX must not invalidate WATCH
+    redis_command $wfd WATCH watched
+    set nxr [r JSON.SET watched {$.a} 2 NX]
+    if {$nxr ne "(nil)"} { error "Expected (nil) for unmet NX, got $nxr" }
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec1 [redis_command $wfd EXEC]
+    if {$exec1 ne {{{"a":1}}}} { error "Unmet NX invalidated WATCH: exec=$exec1" }
+
+    # Unmatched DEL must not invalidate WATCH
+    redis_command $wfd WATCH watched
+    set del0 [r JSON.DEL watched {$.missing}]
+    if {$del0 != 0} { error "Expected 0 for unmatched DEL, got $del0" }
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec2 [redis_command $wfd EXEC]
+    if {$exec2 ne {{{"a":1}}}} { error "Unmatched DEL invalidated WATCH: exec=$exec2" }
+
+    # Unmatched NUMINCRBY / TOGGLE must not invalidate WATCH
+    redis_command $wfd WATCH watched
+    r JSON.NUMINCRBY watched {$.missing} 1
+    r JSON.TOGGLE watched {$.a}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec3 [redis_command $wfd EXEC]
+    if {$exec3 ne {{{"a":1}}}} { error "No-op NUMINCRBY/TOGGLE invalidated WATCH: exec=$exec3" }
+
+    # Real JSON.SET MUST invalidate WATCH
+    redis_command $wfd WATCH watched
+    r JSON.SET watched {$.a} 2
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec4 [redis_command $wfd EXEC]
+    if {$exec4 ne "(nil)"} { error "Real JSON.SET failed to invalidate WATCH: exec=$exec4" }
+
+    # Real JSON.MSET MUST invalidate WATCH
+    redis_command $wfd WATCH watched
+    r JSON.MSET watched {$.a} 3
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec5 [redis_command $wfd EXEC]
+    if {$exec5 ne "(nil)"} { error "Real JSON.MSET failed to invalidate WATCH: exec=$exec5" }
+
+    # Real JSON.DEL MUST invalidate WATCH
+    redis_command $wfd WATCH watched
+    r JSON.DEL watched {$.a}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec6 [redis_command $wfd EXEC]
+    if {$exec6 ne "(nil)"} { error "Real JSON.DEL failed to invalidate WATCH: exec=$exec6" }
+  } err_msg]
+  catch {close $wfd}
+  r DEL watched
+  if {$err_caught} { error $err_msg }
+}
+
 # Cleanup & Summary
 # ============================================================
 

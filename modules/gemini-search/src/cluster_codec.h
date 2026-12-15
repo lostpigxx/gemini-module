@@ -460,6 +460,7 @@ struct FieldFailures {
   uint64_t vector = 0;
   uint64_t geo = 0;
   uint64_t shape = 0;
+  uint64_t json = 0;
 };
 
 struct RpcInfoStatsResponse {

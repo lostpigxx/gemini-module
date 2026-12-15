@@ -882,3 +882,59 @@ TEST(PathEvalTest, ExactUint64FilterComparisons) {
 
   JsonValue::Destroy(doc);
 }
+
+TEST(PathEvalTest, RegexHandlesEmbeddedNullShortAndLongStrings) {
+  auto* arr = JsonValue::CreateArray();
+  std::string s_a("a");
+  std::string s_nul("a\0b", 3);
+  std::string s_b("b");
+  std::string s_long_prefix(300, 'x');
+  std::string s_long = s_long_prefix + std::string("\0needle", 7);
+
+  arr->ArrayAppend(JsonValue::CreateString(s_a.data(), static_cast<uint32_t>(s_a.size())));
+  arr->ArrayAppend(JsonValue::CreateString(s_nul.data(), static_cast<uint32_t>(s_nul.size())));
+  arr->ArrayAppend(JsonValue::CreateString(s_b.data(), static_cast<uint32_t>(s_b.size())));
+  arr->ArrayAppend(JsonValue::CreateString(s_long.data(), static_cast<uint32_t>(s_long.size())));
+
+  // match(@, "a") must match only "a", NOT "a\0b"
+  auto r_m = ParsePath("$[?(match(@, 'a'))]");
+  ASSERT_EQ(r_m.error, nullptr);
+  auto m_m = EvaluatePath(r_m.path, arr);
+  ASSERT_EQ(m_m.size(), 1u);
+  EXPECT_EQ(m_m[0].value->GetString(), "a");
+
+  // search(@, "b") must match both "a\0b" and "b"
+  auto r_s = ParsePath("$[?(search(@, 'b'))]");
+  ASSERT_EQ(r_s.error, nullptr);
+  auto m_s = EvaluatePath(r_s.path, arr);
+  ASSERT_EQ(m_s.size(), 2u);
+  EXPECT_EQ(m_s[0].value->GetString(), s_nul);
+  EXPECT_EQ(m_s[1].value->GetString(), "b");
+
+  // =~ /a$/ must match only "a", NOT "a\0b"
+  auto r_end = ParsePath("$[?(@ =~ /a$/)]");
+  ASSERT_EQ(r_end.error, nullptr);
+  auto m_end = EvaluatePath(r_end.path, arr);
+  ASSERT_EQ(m_end.size(), 1u);
+  EXPECT_EQ(m_end[0].value->GetString(), "a");
+
+  // match(@, "a.b") matches "a\0b" ('.' matches U+0000)
+  auto r_dot = ParsePath("$[?(match(@, 'a.b'))]");
+  ASSERT_EQ(r_dot.error, nullptr);
+  auto m_dot = EvaluatePath(r_dot.path, arr);
+  ASSERT_EQ(m_dot.size(), 1u);
+  EXPECT_EQ(m_dot[0].value->GetString(), s_nul);
+
+  // Long string (> 256 bytes) with embedded NUL before "needle"
+  auto r_long = ParsePath("$[?(search(@, 'needle'))]");
+  ASSERT_EQ(r_long.error, nullptr);
+  auto m_long = EvaluatePath(r_long.path, arr);
+  ASSERT_EQ(m_long.size(), 1u);
+  EXPECT_EQ(m_long[0].value->GetString(), s_long);
+
+  auto r_long_re = ParsePath("$[?(@ =~ /^x+.*needle$/)]");
+  ASSERT_EQ(r_long_re.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_long_re.path, arr).size(), 1u);
+
+  JsonValue::Destroy(arr);
+}

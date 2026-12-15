@@ -5226,6 +5226,92 @@ if {[file exists $json_so_p61]} {
     file delete -force /tmp/search_json_p0tag.log
     if {$err_caught} { error $err_msg }
   }
+
+  test_assert "Issue #102 #8: ON JSON preserves index on JSON.GET reply limit and re-indexes on recovery" {
+    set jport [find_free_port]
+    catch {
+      exec redis-server \
+        --port $jport \
+        --daemonize yes \
+        --loglevel warning \
+        --logfile /tmp/search_json_limit102.log \
+        --dbfilename search_json_limit102.rdb \
+        --save "" \
+        --loadmodule $json_so_p61 \
+        --loadmodule $module_path
+    }
+    for {set i 0} {$i < 50} {incr i} {
+      if {![catch {socket localhost $jport} fd]} {
+        close $fd
+        break
+      }
+      after 100
+    }
+    set jfd [redis_connect localhost $jport]
+    set err_caught [catch {
+      # Single-field and multi-field indices
+      redis_command $jfd FT.CREATE limidx ON JSON PREFIX 1 doc: SCHEMA {$.title} AS title TEXT {$.body} AS body TEXT
+      redis_command $jfd JSON.SET doc:1 \$ {{"title":"summer","body":"sunshine","v":1}}
+      set r1 [redis_command $jfd FT.SEARCH limidx summer NOCONTENT]
+      if {[lindex $r1 0] != 1} { error "Initial search failed: $r1" }
+
+      # Lower reply byte limit so JSON.GET for title/body fails on update of unrelated field v
+      redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 8
+      redis_command $jfd JSON.SET doc:1 {$.v} 2
+      set r2 [redis_command $jfd FT.SEARCH limidx summer NOCONTENT]
+      if {[lindex $r2 0] != 1} { error "Reply-limit error deleted existing index entry: $r2" }
+      set r2b [redis_command $jfd FT.SEARCH limidx sunshine NOCONTENT]
+      if {[lindex $r2b 0] != 1} { error "Reply-limit error corrupted multi-field index entry: $r2b" }
+
+      # Failure counter must be visible in FT.INFO
+      set info1 [redis_command $jfd FT.INFO limidx]
+      if {[dict get $info1 field_indexing_failures JSON] < 1 || [dict get $info1 hash_indexing_failures] < 1} {
+        error "Expected JSON indexing failure counter >= 1, got $info1"
+      }
+
+      # Also update title while still over limit; index retains stale entry until recovery
+      redis_command $jfd JSON.SET doc:1 {$.title} {"autumn"}
+      set r_stale [redis_command $jfd FT.SEARCH limidx summer NOCONTENT]
+      if {[lindex $r_stale 0] != 1} { error "Expected stale index preserved while over limit: $r_stale" }
+
+      # Restore reply byte limit; background retry must re-index the updated document
+      redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 67108864
+      set recovered 0
+      for {set w 0} {$w < 30} {incr w} {
+        set r_new [redis_command $jfd FT.SEARCH limidx autumn NOCONTENT]
+        set r_old [redis_command $jfd FT.SEARCH limidx summer NOCONTENT]
+        set r_body [redis_command $jfd FT.SEARCH limidx sunshine NOCONTENT]
+        if {[lindex $r_new 0] == 1 && [lindex $r_old 0] == 0 && [lindex $r_body 0] == 1} {
+          set recovered 1
+          break
+        }
+        after 50
+      }
+      if {!$recovered} {
+        error "Document was not re-indexed after restoring max-reply-bytes"
+      }
+
+      # Genuine field deletion and key deletion still remove from index
+      redis_command $jfd JSON.DEL doc:1 {$.title}
+      redis_command $jfd JSON.DEL doc:1 {$.body}
+      set r_del_fields [redis_command $jfd FT.SEARCH limidx "*" NOCONTENT]
+      if {[lindex $r_del_fields 0] != 0} {
+        error "Deleting all indexed fields should remove doc from index: $r_del_fields"
+      }
+      redis_command $jfd JSON.SET doc:2 \$ {{"title":"winter","body":"snow"}}
+      if {[lindex [redis_command $jfd FT.SEARCH limidx winter NOCONTENT] 0] != 1} {
+        error "doc:2 not indexed"
+      }
+      redis_command $jfd DEL doc:2
+      if {[lindex [redis_command $jfd FT.SEARCH limidx winter NOCONTENT] 0] != 0} {
+        error "DEL doc:2 did not remove from index"
+      }
+    } err_msg]
+    catch {redis_command $jfd SHUTDOWN NOSAVE}
+    catch {close $jfd}
+    file delete -force /tmp/search_json_limit102.log
+    if {$err_caught} { error $err_msg }
+  }
 }
 
 # ============================================================

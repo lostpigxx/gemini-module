@@ -340,9 +340,31 @@ static bool TryCreateAtLeafKey(const JsonPath& path, JsonValue* root,
 // --- JSON.SET ---
 static void NotifyJsonEvent(RedisModuleCtx* ctx, const char* event,
                             RedisModuleString* key) {
+  if (RedisModule_SignalModifiedKey) {
+    RedisModule_SignalModifiedKey(ctx, key);
+  }
   if (RedisModule_NotifyKeyspaceEvent) {
     RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_MODULE, event, key);
   }
+}
+
+// Replace an existing JSON key's root value while preserving its original
+// module type (GmJsonDo- vs ReJSON-RL) and absolute expiration time.
+static bool ReplaceRootKeepingTTL(RedisModuleKey* key, JsonValue* new_val) {
+  if (!new_val) return false;
+  auto* mt = RedisModule_ModuleTypeGetType(key);
+  if (!mt) mt = JsonModuleType;
+  if (RedisModule_ModuleTypeReplaceValue) {
+    void* old = nullptr;
+    if (RedisModule_ModuleTypeReplaceValue(key, mt, new_val, &old) == REDISMODULE_OK) {
+      JsonValue::Destroy(static_cast<JsonValue*>(old));
+      return true;
+    }
+    JsonValue::Destroy(new_val);
+    return false;
+  }
+  RedisModule_ModuleTypeSetValue(key, mt, new_val);
+  return true;
 }
 
 static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
@@ -1411,8 +1433,11 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     if (overflow || !new_val)
       return RedisModule_ReplyWithError(ctx, "ERR result is not a finite number");
     auto result = JsonSerialize(new_val);
-    if (matches[0].parent) SetAtMatch(matches[0], new_val);
-    else RedisModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
+    if (matches[0].parent) {
+      SetAtMatch(matches[0], new_val);
+    } else if (!ReplaceRootKeepingTTL(key, new_val)) {
+      return RedisModule_ReplyWithError(ctx, "ERR failed to update root value");
+    }
 
     NotifyJsonEvent(ctx, "json.numincrby", argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
@@ -1441,8 +1466,12 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
       continue;
     }
     reply += JsonSerialize(computed[i]);
-    if (matches[i].parent) SetAtMatch(matches[i], computed[i]);
-    else RedisModule_ModuleTypeSetValue(key, JsonModuleType, computed[i]);
+    if (matches[i].parent) {
+      SetAtMatch(matches[i], computed[i]);
+    } else if (!ReplaceRootKeepingTTL(key, computed[i])) {
+      for (size_t j = i + 1; j < computed.size(); j++) JsonValue::Destroy(computed[j]);
+      return RedisModule_ReplyWithError(ctx, "ERR failed to update root value");
+    }
     changed = true;
   }
   reply += "]";
@@ -1493,8 +1522,11 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     if (overflow || !new_val)
       return RedisModule_ReplyWithError(ctx, "ERR result is not a finite number");
     auto reply = JsonSerialize(new_val);
-    if (matches[0].parent) SetAtMatch(matches[0], new_val);
-    else RedisModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
+    if (matches[0].parent) {
+      SetAtMatch(matches[0], new_val);
+    } else if (!ReplaceRootKeepingTTL(key, new_val)) {
+      return RedisModule_ReplyWithError(ctx, "ERR failed to update root value");
+    }
     NotifyJsonEvent(ctx, "json.nummultby", argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
     return RedisModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
@@ -1518,8 +1550,12 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     if (i > 0) reply += ",";
     if (!computed[i]) { reply += "null"; continue; }
     reply += JsonSerialize(computed[i]);
-    if (matches[i].parent) SetAtMatch(matches[i], computed[i]);
-    else RedisModule_ModuleTypeSetValue(key, JsonModuleType, computed[i]);
+    if (matches[i].parent) {
+      SetAtMatch(matches[i], computed[i]);
+    } else if (!ReplaceRootKeepingTTL(key, computed[i])) {
+      for (size_t j = i + 1; j < computed.size(); j++) JsonValue::Destroy(computed[j]);
+      return RedisModule_ReplyWithError(ctx, "ERR failed to update root value");
+    }
     changed = true;
   }
   reply += "]";
@@ -1798,8 +1834,11 @@ static int CmdToggle(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not a boolean");
     bool old_val = matches[0].value->GetBool();
     auto* new_val = JsonValue::CreateBool(!old_val);
-    if (matches[0].parent) SetAtMatch(matches[0], new_val);
-    else RedisModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
+    if (matches[0].parent) {
+      SetAtMatch(matches[0], new_val);
+    } else if (!ReplaceRootKeepingTTL(key, new_val)) {
+      return RedisModule_ReplyWithError(ctx, "ERR failed to update root value");
+    }
     NotifyJsonEvent(ctx, "json.toggle", argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
     return RedisModule_ReplyWithSimpleString(ctx, !old_val ? "true" : "false");
@@ -1819,8 +1858,12 @@ static int CmdToggle(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (target_vals[i] < 0) { RedisModule_ReplyWithNull(ctx); continue; }
     bool toggled = (target_vals[i] == 1);
     auto* new_val = JsonValue::CreateBool(toggled);
-    if (matches[i].parent) SetAtMatch(matches[i], new_val);
-    else RedisModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
+    if (matches[i].parent) {
+      SetAtMatch(matches[i], new_val);
+    } else if (!ReplaceRootKeepingTTL(key, new_val)) {
+      RedisModule_ReplyWithNull(ctx);
+      continue;
+    }
     RedisModule_ReplyWithLongLong(ctx, toggled ? 1 : 0);
     changed = true;
   }
@@ -2008,7 +2051,11 @@ static void MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*
         child_match.has_object_key = true;
         MergePatch(existing, pv, target, child_match, key);
       } else {
-        target->ObjectSet(pk.data(), static_cast<uint32_t>(pk.size()), pv->Clone());
+        auto* cloned = pv->Clone();
+        if (cloned) {
+          StripNullKeys(cloned);
+          target->ObjectSet(pk.data(), static_cast<uint32_t>(pk.size()), cloned);
+        }
       }
     }
   }

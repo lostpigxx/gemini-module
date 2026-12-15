@@ -828,17 +828,19 @@ void ReplyWithIndexInfo(
   RedisModule_ReplyWithSimpleString(ctx, "key_table_size_mb");
   RedisModule_ReplyWithCString(ctx, FormatMb(doc_mem).c_str());
 
-  const auto& [vectors, geo, shapes] = failures;
+  const auto& [vectors, geo, shapes, json_errs] = failures;
   RedisModule_ReplyWithSimpleString(ctx, "hash_indexing_failures");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(vectors + geo + shapes));
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(vectors + geo + shapes + json_errs));
   RedisModule_ReplyWithSimpleString(ctx, "field_indexing_failures");
-  ReplyWithMapOrArray(ctx, 3);
+  ReplyWithMapOrArray(ctx, 4);
   RedisModule_ReplyWithSimpleString(ctx, "VECTOR");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(vectors));
   RedisModule_ReplyWithSimpleString(ctx, "GEO");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(geo));
   RedisModule_ReplyWithSimpleString(ctx, "GEOSHAPE");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(shapes));
+  RedisModule_ReplyWithSimpleString(ctx, "JSON");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(json_errs));
 
   RedisModule_ReplyWithSimpleString(ctx, "cleaning");
   RedisModule_ReplyWithLongLong(ctx, 0);
@@ -1020,6 +1022,7 @@ gemini_search::RpcInfoStatsResponse ExecuteLocalInfoStats(
     resp.failures.vector = entry.stats->vector_errors.load(std::memory_order_relaxed);
     resp.failures.geo = entry.stats->geo_errors.load(std::memory_order_relaxed);
     resp.failures.shape = entry.stats->shape_errors.load(std::memory_order_relaxed);
+    resp.failures.json = entry.stats->json_errors.load(std::memory_order_relaxed);
   }
   {
     std::lock_guard<std::mutex> clk(GetCursorsMutex());

@@ -38,6 +38,7 @@ struct IndexStats {
   std::atomic<uint64_t> vector_errors{0};
   std::atomic<uint64_t> geo_errors{0};
   std::atomic<uint64_t> shape_errors{0};
+  std::atomic<uint64_t> json_errors{0};
   std::atomic<uint64_t> number_of_uses{0};
   std::atomic<uint64_t> dialect_1{0};
   std::atomic<uint64_t> dialect_2{0};
