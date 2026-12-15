@@ -1187,15 +1187,8 @@ test_assert "CF creation parameters and max-expansions replicate and survive AOF
       error "Replica CF.COUNT(cf_p1_ins1025)=[redis_command $rep_fd CF.COUNT cf_p1_ins1025 x], expected 1025"
     }
     foreach k {cf_p1_res cf_p1_add cf_p1_ins cf_p1_ins1025} {
-      set m_info [r CF.INFO $k]
-      set r_info [redis_command $rep_fd CF.INFO $k]
-      foreach field {"Number of buckets" "Number of filters" "Number of items inserted" \
-                     "Number of items deleted" "Bucket size" "Expansion rate" "Max iterations"} {
-        set mi [lsearch -exact $m_info $field]
-        set ri [lsearch -exact $r_info $field]
-        if {$mi < 0 || $ri < 0 || [lindex $m_info [expr {$mi + 1}]] ne [lindex $r_info [expr {$ri + 1}]]} {
-          error "Replica CF.INFO mismatch for $k ($field): master=$m_info replica=$r_info"
-        }
+      if {[r CF.INFO $k] ne [redis_command $rep_fd CF.INFO $k]} {
+        error "Replica CF.INFO mismatch for $k"
       }
       if {[r DUMP $k] ne [redis_command $rep_fd DUMP $k]} {
         error "Replica DUMP mismatch for $k"

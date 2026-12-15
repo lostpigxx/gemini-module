@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -94,10 +93,8 @@ public:
   uint32_t Depth() const { return depth_; }
   uint64_t TotalCount() const { return totalCount_; }
   // For RDB/wire load: populate totalCount_ after the counters array has been
-  // filled in directly (bypassing IncrBy). Clamps legacy snapshots that wrote
-  // values > INT64_MAX so CMS.INFO never returns negative counts and subsequent
-  // positive IncrBy calls reject overflow cleanly.
-  void SetTotalCount(uint64_t v) { totalCount_ = std::min(v, kCmsMaxTotalCount); }
+  // filled in directly (bypassing IncrBy). Callers must validate v <= kCmsMaxTotalCount.
+  void SetTotalCount(uint64_t v) { totalCount_ = v; }
 
   const uint32_t* GetCounterArray() const { return counters_; }
   uint32_t* GetCounterArray() { return counters_; }

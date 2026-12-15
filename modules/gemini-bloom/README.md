@@ -75,7 +75,7 @@ upper-bound guarantee matters.
 
 Additional `CMS.*` differences from RedisBloom 2.6.25:
 - `CMS.INITBYPROB` uses the textbook Cormode-Muthukrishnan sizing formulas `width = ceil(e / error)` and `depth = ceil(ln(1 / probability))` (e.g., `(0.01, 0.01)` yields `width=272, depth=5` vs. RedisBloom's `200, 7`).
-- `CMS.MERGE` accepts non-negative floating-point `WEIGHTS`: all source contributions are summed per counter (and for `CMS.INFO count`) using order-independent compensated summation before applying a single floor step (snapping IEEE-754 representation error within `num_sources * DBL_EPSILON * max(1, sum)` below an integer while keeping genuinely sub-integer sums like `0.999999` truncated; RedisBloom 2.6.25 rejects non-integer weights). Merges whose resulting total count would exceed `INT64_MAX` are rejected atomically before mutating the destination. Legacy RDB/`CMS.LOADCHUNK` snapshots saved by pre-fix versions with `totalCount > INT64_MAX` are accepted on load with `totalCount` clamped to `INT64_MAX`, so `CMS.INFO` never reports negative counts and subsequent positive `CMS.INCRBY` calls reject overflow cleanly.
+- `CMS.MERGE` accepts non-negative floating-point `WEIGHTS`: all source contributions are summed per counter (and for `CMS.INFO count`) using order-independent compensated summation before applying a single floor step (snapping IEEE-754 representation error within `num_sources * DBL_EPSILON * max(1, sum)` below an integer while keeping genuinely sub-integer sums like `0.999999` truncated; RedisBloom 2.6.25 rejects non-integer weights). Merges whose resulting total count would exceed `INT64_MAX` are rejected atomically before mutating the destination, and RDB/`CMS.LOADCHUNK` payloads with `totalCount > INT64_MAX` are rejected on load.
 
 ### Top-K (`TOPK.*`)
 
@@ -124,7 +124,7 @@ name strings) is governed by Redis's normal `deny-oom` command flag rather than 
 
 ## Runtime Configuration (`CONFIG GET/SET`)
 
-All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiBloom.*`). Legacy `loadmodule` arguments (`ERROR_RATE`, `INITIAL_SIZE`, `EXPANSION`, `CF_*`) act as initial defaults and are overridden by native `GeminiBloom.*` settings in `redis.conf` / `CONFIG REWRITE`. `BF.*` and `CF.*` creation commands freeze their effective parameters into the replication stream and AOF so replicas and restarts stay consistent even after runtime config changes (`NONSCALING` Bloom filters always store canonical expansion `0`; newly created Cuckoo filters with initial layer size `<= 32 MiB` replicate an empty or 1-layer `CF.LOADCHUNK` shell — followed by `CF.INSERT`/`CF.INSERTNX ... NOCREATE` for multi-item inserts — falling back to `CF.RESERVE ... MAXEXPANSIONS` only when initial layer size exceeds `32 MiB`; see [Mixed-Version Replication, Upgrade Order, and Rollback](#mixed-version-replication-upgrade-order-and-rollback-152--153) below):
+All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiBloom.*`). Legacy `loadmodule` arguments (`ERROR_RATE`, `INITIAL_SIZE`, `EXPANSION`, `CF_*`) act as initial defaults and are overridden by native `GeminiBloom.*` settings in `redis.conf` / `CONFIG REWRITE`. `BF.*` and `CF.*` creation commands freeze their effective parameters into the replication stream and AOF (`NONSCALING` Bloom filters always store canonical expansion `0`; Cuckoo filter creation replicates `CF.RESERVE` with explicit `BUCKETSIZE`, `MAXITERATIONS`, `EXPANSION`, and `MAXEXPANSIONS`) so replicas and restarts stay consistent even after runtime config changes:
 
 | Parameter | Default | Range | Description |
 |---|---|---|---|
@@ -136,35 +136,6 @@ All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG RE
 | `GeminiBloom.cf-max-iterations` | `20` | `1 .. 65535` | Default max kick iterations before scaling a Cuckoo filter |
 | `GeminiBloom.cf-expansion` | `1` | `0 .. 32768` | Default expansion factor for Cuckoo filters (`0` = non-scaling) |
 | `GeminiBloom.cf-max-expansions` | `32` | `1 .. 65535` | Default maximum number of filter expansions for Cuckoo filters |
-
-### Mixed-Version Replication, Upgrade Order, and Rollback (`1.5.2` ↔ `1.5.3+`)
-
-Because `1.5.2` (`9670937`) does not recognize `CF.RESERVE ... MAXEXPANSIONS` and hardcodes `kCfMaxLayers = 1024` in RDB / `CF.LOADCHUNK` deserialization, mixed-version compatibility is bounded as follows:
-
-| Scenario | Old master (`1.5.2`) → New replica | New master → Old replica (`1.5.2`) | New AOF / RDB → Old rollback (`1.5.2`) |
-|---|---|---|---|
-| `BF.*`, `CMS.*`, `TOPK.*`, `TDIGEST.*` | Supported | Supported | Supported (legacy `1.5.2` CMS RDBs with `totalCount > INT64_MAX` load on new versions clamped to `INT64_MAX`) |
-| `CF.*` with initial layer `<= 32 MiB` (rounded to power-of-two buckets × `bucketSize`, e.g. `<= 33,554,432` with `BUCKETSIZE 1`) and `<= 1,024` layers | Supported | Supported | Supported (incremental AOF, `BGREWRITEAOF` with `aof-use-rdb-preamble yes/no`, and RDB) |
-| `CF.*` with initial layer `<= 32 MiB` and `> 1,024` layers (including single-command `CF.INSERT` creating `1,025+` layers) | Supported | Supported for online replication (replicates 1-layer `CF.LOADCHUNK` shell + `CF.INSERT NOCREATE`) | **Incremental AOF (before `BGREWRITEAOF`)**: Supported.<br>**RDB, full sync, and `BGREWRITEAOF` (`preamble yes/no`)**: **Not supported** (`1.5.2` rejects `numLayers > 1024` with `ERR corrupted header payload` / RDB load failure) |
-| `CF.*` with initial layer `> 32 MiB` (e.g. `CF.RESERVE k 33554433 BUCKETSIZE 1` → `64 MiB` after power-of-two bucket rounding) | Supported | **Not supported** (replicates `CF.RESERVE ... MAXEXPANSIONS`, which `1.5.2` rejects with `ERR unrecognized option`, silently dropping the key even though `WAIT` returns `1`) | **Incremental AOF**: **Not supported** (`1.5.2` rejects `MAXEXPANSIONS`).<br>**RDB and `BGREWRITEAOF` (`preamble yes/no`)**: Supported for `<= 1,024` layers and per-layer size `<= 512 MiB` (default `proto-max-bulk-len`) |
-
-**Recommended rolling upgrade order**
-1. **Upgrade replicas first, then promote/upgrade the master.** `old master (1.5.2) → new replica` is fully supported with no layer-count or layer-size restrictions.
-2. **Avoid running a new master with `1.5.2` replicas** if workloads may create Cuckoo filters with initial layer `> 32 MiB` or trigger a full sync / RDB load with `> 1,024`-layer Cuckoo filters.
-
-**Pre-flight check before mixed-version failover or rollback to `1.5.2`**
-
-Run [`ci/bloom_compat_precheck.py`](../../ci/bloom_compat_precheck.py) (zero external dependencies) against the live instance and/or AOF directory before promoting a new master over `1.5.2` replicas or rolling back to `1.5.2`:
-
-```bash
-# Check live keyspace (CF.SCANDUMP headers + config) and AOF files before rollback
-python3 ci/bloom_compat_precheck.py --host 127.0.0.1 --port 6379 --aof /path/to/appendonlydir
-
-# Run built-in precheck unit tests
-python3 ci/bloom_compat_precheck.py --self-test
-```
-
-The tool exits `0` when safe and `2` with a per-key / per-AOF report if any CF key exceeds `1,024` layers, has an initial layer `> 32 MiB`, or if any AOF file contains `CF.RESERVE ... MAXEXPANSIONS` or a `> 1,024`-layer `CF.LOADCHUNK` header.
 
 ## Examples
 

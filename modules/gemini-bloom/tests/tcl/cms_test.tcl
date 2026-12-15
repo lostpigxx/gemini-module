@@ -433,7 +433,7 @@ test_assert "CMS.MERGE fractional weights accumulate before truncating (P2-7)" {
 }
 
 test_assert "CMS.MERGE rejects total count overflow without mutating destination (P2-8)" {
-  r DEL cms_ovf_dst cms_ovf_src cms_legacy_ovf
+  r DEL cms_ovf_dst cms_ovf_src cms_bad_total cms_max_total
   r CMS.INITBYDIM cms_ovf_dst 100 4
   r CMS.INITBYDIM cms_ovf_src 100 4
   r CMS.INCRBY cms_ovf_dst keep 9
@@ -444,17 +444,28 @@ test_assert "CMS.MERGE rejects total count overflow without mutating destination
   set cnt [lindex [r CMS.INFO cms_ovf_dst] 5]
   if {$q != 9 || $cnt != 9} { error "destination mutated after rejected overflow: q=$q cnt=$cnt" }
 
-  # Legacy snapshot with totalCount > INT64_MAX clamps to INT64_MAX and rejects further positive INCRBY
-  # 4294967295 * 4294967295 = 0xfffffffe00000001 (signed -8589934591 in 64-bit)
-  set legacy_payload [binary format iiw 4 1 -8589934591]
-  append legacy_payload [string repeat "\x00" 16]
-  r CMS.LOADCHUNK cms_legacy_ovf $legacy_payload
-  set clamped [lindex [r CMS.INFO cms_legacy_ovf] 5]
-  if {$clamped != 9223372036854775807} {
-    error "expected clamped INT64_MAX, got $clamped"
+  # Corrupted LOADCHUNK payload with totalCount > INT64_MAX must be rejected
+  set bad_payload [binary format iiw 4 1 -8589934591]
+  append bad_payload [string repeat "\x00" 16]
+  if {![catch {r CMS.LOADCHUNK cms_bad_total $bad_payload}]} {
+    error "expected CMS.LOADCHUNK with totalCount > INT64_MAX to be rejected"
   }
-  if {![catch {r CMS.INCRBY cms_legacy_ovf z 1}]} {
-    error "expected positive INCRBY on clamped INT64_MAX sketch to fail"
+  if {[r EXISTS cms_bad_total] != 0} {
+    error "rejected CMS.LOADCHUNK must not create key"
+  }
+
+  # Exact INT64_MAX loads cleanly and rejects further positive INCRBY without mutating
+  set max_payload [binary format iiw 4 1 9223372036854775807]
+  append max_payload [string repeat "\x00" 16]
+  r CMS.LOADCHUNK cms_max_total $max_payload
+  if {[lindex [r CMS.INFO cms_max_total] 5] != 9223372036854775807} {
+    error "expected INT64_MAX count after LOADCHUNK"
+  }
+  if {![catch {r CMS.INCRBY cms_max_total z 1}]} {
+    error "expected positive INCRBY at INT64_MAX to fail"
+  }
+  if {[lindex [r CMS.QUERY cms_max_total z] 0] != 0} {
+    error "rejected INCRBY mutated counter"
   }
 }
 

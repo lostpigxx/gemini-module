@@ -407,39 +407,35 @@ TEST(CmsWire, MultiChunkHeaderAndSliceRoundTrip) {
   DestroySketch(dst);
 }
 
-TEST(CmsRdb, LegacyOverInt64MaxTotalCountClampsAndRejectsPositiveIncrBy) {
-  constexpr uint64_t kLegacyOverflowTotal = 18446744065119617025ULL;  // 4294967295^2
+TEST(CmsRdb, RejectsTotalCountExceedingInt64Max) {
+  constexpr uint64_t kOverInt64Max = kCmsMaxTotalCount + 1ULL;
 
-  // 1. Legacy RDB stream with totalCount > INT64_MAX
+  // 1. RDB stream with totalCount > INT64_MAX must be rejected
   CustomCmsFields f;
   f.width = 16;
   f.depth = 2;
-  f.totalCount = kLegacyOverflowTotal;
-  auto* loaded = LoadCustomRdb(f, 16 * 2 * sizeof(uint32_t));
-  ASSERT_NE(loaded, nullptr);
-  EXPECT_EQ(loaded->TotalCount(), kCmsMaxTotalCount);
-  EXPECT_FALSE(loaded->IncrBy(ToSpan("z"), 1).has_value());
-  EXPECT_EQ(loaded->TotalCount(), kCmsMaxTotalCount);
-  DestroySketch(loaded);
+  f.totalCount = kOverInt64Max;
+  EXPECT_EQ(LoadCustomRdb(f, 16 * 2 * sizeof(uint32_t)), nullptr);
 
-  // 2. Legacy single-chunk and header-only LOADCHUNK with totalCount > INT64_MAX
+  // 2. Single-chunk and header-only LOADCHUNK with totalCount > INT64_MAX must be rejected
   struct __attribute__((packed)) RawHdr {
     uint32_t width;
     uint32_t depth;
     uint64_t totalCount;
   };
-  RawHdr hdr{16, 2, kLegacyOverflowTotal};
+  RawHdr badHdr{16, 2, kOverInt64Max};
   std::vector<char> fullChunk(sizeof(RawHdr) + 16 * 2 * sizeof(uint32_t), 0);
-  std::memcpy(fullChunk.data(), &hdr, sizeof(hdr));
-  auto* fromChunk = CmsDeserializeChunk(fullChunk.data(), fullChunk.size());
-  ASSERT_NE(fromChunk, nullptr);
-  EXPECT_EQ(fromChunk->TotalCount(), kCmsMaxTotalCount);
-  EXPECT_FALSE(fromChunk->IncrBy(ToSpan("z"), 1).has_value());
-  DestroySketch(fromChunk);
+  std::memcpy(fullChunk.data(), &badHdr, sizeof(badHdr));
+  EXPECT_EQ(CmsDeserializeChunk(fullChunk.data(), fullChunk.size()), nullptr);
+  EXPECT_EQ(CmsDeserializeHeaderOnly(&badHdr, sizeof(badHdr)), nullptr);
 
-  auto* fromHdr = CmsDeserializeHeaderOnly(&hdr, sizeof(hdr));
-  ASSERT_NE(fromHdr, nullptr);
-  EXPECT_EQ(fromHdr->TotalCount(), kCmsMaxTotalCount);
-  EXPECT_FALSE(fromHdr->IncrBy(ToSpan("z"), 1).has_value());
-  DestroySketch(fromHdr);
+  // 3. Exact INT64_MAX is accepted, and subsequent positive IncrBy rejects overflow atomically
+  RawHdr maxHdr{16, 2, kCmsMaxTotalCount};
+  std::memcpy(fullChunk.data(), &maxHdr, sizeof(maxHdr));
+  auto* atMax = CmsDeserializeChunk(fullChunk.data(), fullChunk.size());
+  ASSERT_NE(atMax, nullptr);
+  EXPECT_EQ(atMax->TotalCount(), kCmsMaxTotalCount);
+  EXPECT_FALSE(atMax->IncrBy(ToSpan("z"), 1).has_value());
+  EXPECT_EQ(atMax->TotalCount(), kCmsMaxTotalCount);
+  DestroySketch(atMax);
 }

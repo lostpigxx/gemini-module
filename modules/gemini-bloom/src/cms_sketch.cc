@@ -122,13 +122,14 @@ std::optional<CmsSketch> CmsSketch::FromLoadedBuffer(uint32_t width, uint32_t de
   if (width == 0 || width > kCmsMaxWidth) return std::nullopt;
   if (depth == 0 || depth > kCmsMaxDepth) return std::nullopt;
   if (static_cast<uint64_t>(width) * depth > kCmsMaxCounters) return std::nullopt;
+  if (totalCount > kCmsMaxTotalCount) return std::nullopt;
 
   CmsSketch sketch;
   sketch.width_ = width;
   sketch.depth_ = depth;
   sketch.widthFastModM_ = ComputeFastMod32M(width);
   sketch.counters_ = adoptedBuf;
-  sketch.totalCount_ = std::min(totalCount, kCmsMaxTotalCount);
+  sketch.totalCount_ = totalCount;
   return sketch;
 }
 

@@ -41,9 +41,6 @@ struct CfCreateParams {
   uint32_t maxExpansions = 0;
 };
 
-static constexpr uint64_t kCfReplicateChunkMaxBytes = 32ULL * 1024 * 1024;
-static constexpr uint32_t kCfLegacyMaxLayers = 1024;
-
 static void ReplicateCfReserve(RedisModuleCtx* ctx, RedisModuleString* key,
                                const CfCreateParams& params) {
   RedisModule_Replicate(ctx, "CF.RESERVE", "slclclclcl",
@@ -52,38 +49,6 @@ static void ReplicateCfReserve(RedisModuleCtx* ctx, RedisModuleString* key,
                         "MAXITERATIONS", static_cast<long long>(params.maxIterations),
                         "EXPANSION", static_cast<long long>(params.expansion),
                         "MAXEXPANSIONS", static_cast<long long>(params.maxExpansions));
-}
-
-// Replicate a newly created CuckooFilter via CF.LOADCHUNK when layer count fits
-// within the pre-1.5.3 header limit (1024) and every layer fits within 32 MiB.
-// CF.LOADCHUNK deterministically encodes all 5 parameters (including
-// maxExpansions) and is backward-compatible with pre-1.5.3 replicas and
-// incremental AOF loaders that do not accept MAXEXPANSIONS on CF.RESERVE.
-static bool ReplicateCreatedCuckooChunks(RedisModuleCtx* ctx, RedisModuleString* key,
-                                         const CuckooChain& chain) {
-  if (chain.NumLayers() == 0 || chain.NumLayers() > kCfLegacyMaxLayers) {
-    return false;
-  }
-  for (const auto& layer : chain.Layers()) {
-    if (layer.cuckoo.GetDataSize() > kCfReplicateChunkMaxBytes) {
-      return false;
-    }
-  }
-  size_t hdrBytes = CfComputeHeaderSize(chain);
-  auto* hdrBuf = static_cast<char*>(RMAlloc(hdrBytes));
-  if (!hdrBuf) return false;
-
-  CfSerializeHeader(chain, hdrBuf);
-  RedisModule_Replicate(ctx, "CF.LOADCHUNK", "slb", key, (long long)1, hdrBuf, hdrBytes);
-  RMFree(hdrBuf);
-
-  long long cursor = 2;
-  for (const auto& layer : chain.Layers()) {
-    RedisModule_Replicate(ctx, "CF.LOADCHUNK", "slb", key, cursor++,
-                          reinterpret_cast<const char*>(layer.cuckoo.GetBucketArray()),
-                          layer.cuckoo.GetDataSize());
-  }
-  return true;
 }
 
 static CuckooChain* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* keyName,
@@ -249,9 +214,7 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RMFree(filter);
     return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
   }
-  if (!ReplicateCreatedCuckooChunks(ctx, argv[1], *filter)) {
-    ReplicateCfReserve(ctx, argv[1], createdParams);
-  }
+  ReplicateCfReserve(ctx, argv[1], createdParams);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -283,10 +246,8 @@ static int AddCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, bo
   }
 
   if (created) {
-    if (!ReplicateCreatedCuckooChunks(ctx, argv[1], *filter)) {
-      ReplicateCfReserve(ctx, argv[1], createdParams);
-      RedisModule_Replicate(ctx, nx ? "CF.ADDNX" : "CF.ADD", "ss", argv[1], argv[2]);
-    }
+    ReplicateCfReserve(ctx, argv[1], createdParams);
+    RedisModule_Replicate(ctx, nx ? "CF.ADDNX" : "CF.ADD", "ss", argv[1], argv[2]);
   } else {
     RedisModule_ReplicateVerbatim(ctx);
   }
@@ -399,15 +360,6 @@ static int InsertCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc,
       RMFree(filter);
       return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
     }
-    // Replicate the empty 1-layer initial shell before inserting items so that
-    // single-command multi-layer inserts (including > 1024 layers) emit only a
-    // 1-layer CF.LOADCHUNK shell + CF.INSERT[NX] NOCREATE. This keeps online
-    // replication and incremental AOF compatible with pre-1.5.3 nodes (whose
-    // CF.LOADCHUNK header caps numLayers at 1024) while avoiding sending up to
-    // 65,535 layer chunks for one creating insert.
-    if (!ReplicateCreatedCuckooChunks(ctx, argv[1], *filter)) {
-      ReplicateCfReserve(ctx, argv[1], createdParams);
-    }
   } else if (keyType == REDISMODULE_KEYTYPE_MODULE) {
     filter = GetFilter(key);
     if (!filter) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -442,6 +394,7 @@ static int InsertCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc,
   }
 
   if (keyType == REDISMODULE_KEYTYPE_EMPTY) {
+    ReplicateCfReserve(ctx, argv[1], createdParams);
     std::vector<RedisModuleString*> args;
     args.reserve(static_cast<size_t>(count) + 3);
     args.push_back(argv[1]);

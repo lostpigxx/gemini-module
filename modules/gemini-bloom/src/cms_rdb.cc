@@ -36,7 +36,9 @@ static CmsSketch* ReadCmsSketch(RdbReader& r) {
   uint64_t totalCount = r.GetUint();
 
   if (!r.Ok()) return nullptr;
-  if (rawWidth > UINT32_MAX || rawDepth > UINT32_MAX) return nullptr;
+  if (rawWidth > UINT32_MAX || rawDepth > UINT32_MAX || totalCount > kCmsMaxTotalCount) {
+    return nullptr;
+  }
 
   auto [buf, bufLen] = r.GetBlob();
   if (!r.Ok() || !buf) {
@@ -98,6 +100,7 @@ CmsSketch* CmsDeserializeChunk(const void* data, size_t length) {
   CmsWireHeader hdr{};
   std::memcpy(&hdr, data, sizeof(hdr));
   uint64_t dataSize = length - sizeof(CmsWireHeader);
+  if (hdr.totalCount > kCmsMaxTotalCount) return nullptr;
   if (!ValidateCmsFields(hdr.width, hdr.depth, dataSize)) return nullptr;
 
   auto maybeSketch = CmsSketch::Create(hdr.width, hdr.depth);
@@ -128,6 +131,7 @@ CmsSketch* CmsDeserializeHeaderOnly(const void* data, size_t length) {
   if (length != sizeof(CmsWireHeader)) return nullptr;
   CmsWireHeader hdr{};
   std::memcpy(&hdr, data, sizeof(hdr));
+  if (hdr.totalCount > kCmsMaxTotalCount) return nullptr;
   uint64_t expectedData = static_cast<uint64_t>(hdr.width) * hdr.depth * sizeof(uint32_t);
   if (!ValidateCmsFields(hdr.width, hdr.depth, expectedData)) return nullptr;
   auto maybeSketch = CmsSketch::Create(hdr.width, hdr.depth);
