@@ -17,21 +17,10 @@ using namespace gemini_search;
 
 namespace {
 
-std::vector<std::string> SplitCsvSorted(const std::string& s) {
-  std::vector<std::string> out;
-  if (s.empty()) return out;
-  char delim = ',';
-  std::string body = s;
-  if (s[0] == '\x1E') {
-    delim = '\x1F';
-    body = s.substr(1);
-    if (body.empty()) return out;
-  }
-  std::stringstream ss(body);
-  std::string item;
-  while (std::getline(ss, item, delim)) {
-    out.push_back(item);
-  }
+std::vector<std::string> SortedList(const std::string& s) {
+  std::vector<std::string_view> items;
+  EXPECT_TRUE(DecodeAggList(s, items));
+  std::vector<std::string> out(items.begin(), items.end());
   std::sort(out.begin(), out.end());
   return out;
 }
@@ -207,14 +196,14 @@ TEST(ClusterAggReduceTest, All12ReducersRandomShardSplitParityAcross1_3_5_8Shard
       double exact_cd = std::stod(ref.at("cd_u"));
       double hll_cd = std::stod(r.at("cdi_u"));
       EXPECT_NEAR(hll_cd, exact_cd, std::max(5.0, exact_cd * 0.04));
-      EXPECT_EQ(SplitCsvSorted(r.at("skus")), SplitCsvSorted(ref.at("skus")));
+      EXPECT_EQ(SortedList(r.at("skus")), SortedList(ref.at("skus")));
       EXPECT_EQ(r.at("top_sku"), ref.at("top_sku"));
       EXPECT_EQ(r.at("bot_sku"), ref.at("bot_sku"));
       EXPECT_NEAR(std::stod(r.at("p90")), std::stod(ref.at("p90")), 1e-6);
 
       // RANDOM_SAMPLE returns exactly 7 valid SKUs from this category
-      auto sampled = SplitCsvSorted(r.at("samp"));
-      auto all_skus_vec = SplitCsvSorted(ref.at("skus"));
+      auto sampled = SortedList(r.at("samp"));
+      auto all_skus_vec = SortedList(ref.at("skus"));
       std::unordered_set<std::string> sku_set(all_skus_vec.begin(), all_skus_vec.end());
       EXPECT_EQ(sampled.size(), 7u);
       for (const auto& sv : sampled) {

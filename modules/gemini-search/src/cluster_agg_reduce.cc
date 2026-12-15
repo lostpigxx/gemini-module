@@ -926,13 +926,50 @@ static std::string FormatAggDouble(double v) {
   return std::string(buf);
 }
 
-static std::string EncodeAggListValue(const std::vector<std::string>& elems) {
-  std::string out(1, '\x1E');
-  for (size_t i = 0; i < elems.size(); i++) {
-    if (i > 0) out.push_back('\x1F');
-    out += elems[i];
+// Types come from the pipeline, never from a byte in user data.
+AggListFields ListOutputFields(const std::vector<PipelineStage>& stages) {
+  AggListFields lists;
+  for (const auto& stage : stages) {
+    if (stage.type == PipelineStageType::kApply) lists.erase(stage.apply_alias);
+    if (stage.type != PipelineStageType::kGroupby ||
+        (stage.groupby_fields.empty() && stage.reducers.empty())) continue;
+    AggListFields next;
+    for (const auto& key : stage.groupby_fields) {
+      if (lists.count(key)) next.insert(key);
+    }
+    for (const auto& op : stage.reducers) {
+      if (op.func == ReduceFunc::kTolist || op.func == ReduceFunc::kRandomSample ||
+          (op.func == ReduceFunc::kFirstValue && lists.count(op.field))) {
+        next.insert(op.alias);
+      } else {
+        next.erase(op.alias);
+      }
+    }
+    lists.swap(next);
   }
+  return lists;
+}
+
+static std::string EncodeAggListValue(const std::vector<std::string>& elems) {
+  std::string out;
+  for (const auto& elem : elems) AppendGroupKeyPart(out, elem);
   return out;
+}
+
+bool DecodeAggList(std::string_view data, std::vector<std::string_view>& out) {
+  out.clear();
+  while (!data.empty()) {
+    if (data.size() < 4 || out.size() >= kMaxPartialListPerGroup) return false;
+    uint32_t len = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+      len |= static_cast<uint32_t>(static_cast<unsigned char>(data[i])) << (8 * i);
+    }
+    data.remove_prefix(4);
+    if (len > data.size()) return false;
+    out.push_back(data.substr(0, len));
+    data.remove_prefix(len);
+  }
+  return true;
 }
 
 std::string FinalizeReducerState(PartialReducerState& st, const ReduceOp& op) {

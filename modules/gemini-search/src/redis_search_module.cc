@@ -85,7 +85,13 @@ int RegisterSearchModuleConfigs(RedisModuleCtx* ctx) {
     }
   }
 
-  if (RedisModule_RegisterBoolConfig(ctx, "cluster-enabled", 1, REDISMODULE_CONFIG_DEFAULT,
+  if (RedisModule_RegisterBoolConfig(ctx, "aof-partial-merge", 0, REDISMODULE_CONFIG_IMMUTABLE,
+                                     [](const char*, void*) { return g_search_aof_partial_merge; },
+                                     [](const char*, int value, void*, RedisModuleString**) {
+                                       g_search_aof_partial_merge = value;
+                                       return REDISMODULE_OK;
+                                     }, nullptr, nullptr) != REDISMODULE_OK ||
+      RedisModule_RegisterBoolConfig(ctx, "cluster-enabled", 1, REDISMODULE_CONFIG_DEFAULT,
                                      GetSearchBoolCfg, SetSearchBoolCfg, nullptr,
                                      const_cast<char*>("CLUSTER_ENABLED")) != REDISMODULE_OK ||
       RedisModule_RegisterBoolConfig(ctx, "cluster-bm25-dfs", 0, REDISMODULE_CONFIG_DEFAULT,

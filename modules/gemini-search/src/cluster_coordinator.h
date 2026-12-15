@@ -97,6 +97,7 @@ int ExecuteClusterSuggest(RedisModuleCtx* ctx, ClusterSuggestPlan plan);
 
 // Phase 69: Cluster FT.PROFILE <idx> SEARCH ... with Coordinator + per-shard timing breakdown
 struct ClusterProfileSearchPlan {
+  size_t knn_k = 0;
   RpcSearchPhase1Request phase1_req;
   bool has_limit = false;
   size_t limit_offset = 0;
@@ -110,6 +111,7 @@ int ExecuteClusterProfileSearch(RedisModuleCtx* ctx, ClusterProfileSearchPlan pl
 // Cluster FT.PROFILE <idx> AGGREGATE ... with Coordinator + per-shard timing breakdown
 struct ClusterProfileAggPlan {
   RpcAggMapRequest map_req;
+  AggListFields list_fields;
   std::vector<PipelineStage> reduce_stages;
   bool is_knn = false;
   size_t knn_k = 0;
@@ -123,6 +125,7 @@ int ExecuteClusterProfileAggregate(RedisModuleCtx* ctx, ClusterProfileAggPlan pl
 struct ClusterAggPlan {
   std::weak_ptr<IndexEntry> cursor_owner;
   RpcAggMapRequest map_req;
+  AggListFields list_fields;
   std::vector<PipelineStage> reduce_stages;
   bool is_knn = false;
   size_t knn_k = 0;

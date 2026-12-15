@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -65,6 +66,10 @@ struct PipelineStage {
   long long limit_offset = 0;
   long long limit_count = 0;
 };
+
+using AggListFields = std::unordered_set<std::string>;
+AggListFields ListOutputFields(const std::vector<PipelineStage>& stages);
+bool DecodeAggList(std::string_view data, std::vector<std::string_view>& out);
 
 using AggRow = std::unordered_map<std::string, std::string>;
 

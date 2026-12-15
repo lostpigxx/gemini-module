@@ -342,6 +342,7 @@ struct RpcSearchPhase1Item {
   double sort_num = 0.0;
   std::string sort_str;
   bool has_yield_dist = false;
+  double yield_dist = 0;
 };
 
 struct RpcSearchPhase1Response {
@@ -559,6 +560,7 @@ struct RpcAggRawRow {
 };
 
 struct RpcAggMapRequest {
+  bool verbatim = false;
   std::string index_name;
   std::string query_str;
   std::vector<std::pair<std::string, std::string>> params;
@@ -600,6 +602,7 @@ struct RpcCursorRequest {
 };
 
 struct RpcCursorResponse {
+  AggListFields list_fields;
   bool ok = false;
   std::string error_msg;
   uint64_t next_cursor_id = 0;

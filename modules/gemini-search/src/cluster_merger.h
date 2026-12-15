@@ -28,6 +28,7 @@ struct MergeCandidate {
   double sort_num = 0.0;  // Numeric sort key (when sorting numerically)
   std::string sort_str;   // Raw sort key string (used for string sort and WITHSORTKEYS)
   bool has_yield_dist = false;
+  double yield_dist = 0;
 };
 
 struct ShardPhase1Slice {

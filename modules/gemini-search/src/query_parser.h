@@ -109,9 +109,7 @@ struct QueryOptions {
   const std::unordered_map<std::string, std::string>* params = nullptr;
   size_t max_knn_k = 1000000;
   RangeDistances* range_distances = nullptr;
-  std::optional<std::unordered_set<std::string>> stopwords;
-
-  void SetStopwords(const IndexSpec& spec);
+  std::shared_ptr<const QuerySchema> schema;
 };
 
 struct LocalFieldBm25Stats {

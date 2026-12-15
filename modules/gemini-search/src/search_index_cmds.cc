@@ -3,6 +3,7 @@
 #include "search_internal.h"
 #include "module_key_acl.h"
 #include "expr_engine.h"
+#include "search_config.h"
 #include "search_rdb.h"
 
 #include <algorithm>
@@ -497,6 +498,7 @@ bool ApplyLocalCreate(RedisModuleCtx* ctx, const std::vector<std::string>& args,
     entry_ptr = it->second;
     entry_ptr->generation = NextIndexGeneration();
     entry_ptr->spec = std::move(spec);
+    entry_ptr->RefreshQuerySchema();
     TouchIndex(*entry_ptr);
   }
 
@@ -1190,6 +1192,16 @@ int FtAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   }
 
   std::string doc_id_str(doc_id);
+  // Direct writes cannot outlive a refresh from the source key. Allow
+  // manual documents outside the tracked prefixes, as before.
+  if (!is_replay && entry.spec.MatchesPrefix(doc_id_str)) {
+    return RedisModule_ReplyWithError(ctx, "ERR use HSET or JSON.SET for keyspace-backed documents");
+  }
+  // Unversioned pre-#99 AOF records used replacement semantics even
+  // with PARTIAL. #99 logs can opt into merging explicitly at startup.
+  if (partial && (ctx_flags & REDISMODULE_CTX_FLAGS_LOADING)) {
+    partial = g_search_aof_partial_merge != 0;
+  }
 
   {
     std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
@@ -1216,11 +1228,26 @@ int FtAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       }
     }
     RemoveDocFromIndices(entry, doc_id_str);
-    entry.doc_store.Add(doc_id_str, doc_fields, std::move(payload), has_payload);
+    entry.doc_store.Add(doc_id_str, doc_fields, payload, has_payload);
     AddDocToIndices(entry, doc_id_str, doc_fields);
   }
 
-  RedisModule_ReplicateVerbatim(ctx);
+  if (partial && !is_replay) {
+    // Replicate the materialized document, independent of replay version.
+    std::vector<std::string> args{idx_str, doc_id_str, "REPLACE"};
+    if (has_payload) {
+      args.emplace_back("PAYLOAD");
+      args.push_back(std::move(payload));
+    }
+    args.emplace_back("FIELDS");
+    for (auto& [field, value] : doc_fields) {
+      args.push_back(field);
+      args.push_back(std::move(value));
+    }
+    ReplicateDdlCommand(ctx, "FT.ADD", args);
+  } else if (!is_replay) {
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -1369,10 +1396,12 @@ bool ApplyLocalAlter(RedisModuleCtx* ctx, const std::vector<std::string>& args,
     for (auto& nf : new_fields) {
       entry.spec.fields.push_back(std::move(nf));
     }
+    entry.RefreshQuerySchema();
     needs_scan = entry.spec.HasPrefixes();
   }
   if (needs_scan) {
-    ScanExistingKeys(ctx, entry);
+    if (entry.spec.skip_initial_scan) RefreshIndexMembers(ctx, entry);
+    else ScanExistingKeys(ctx, entry);
   }
   return true;
 }
@@ -1525,7 +1554,16 @@ int FtAlterCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         ctx, gemini_search::RpcOpCode::kRpcDdlAlter, "FT.ALTER", args, /*reply_integer=*/false);
   }
 
-  if (!ApplyLocalAlter(ctx, args, err)) {
+  // Older AOFs can contain successful ALTERs issued outside DB 0.
+  // Restore their schema against DB 0 without changing the next command's DB.
+  int db = RedisModule_GetSelectedDb(ctx);
+  bool migrate = db != 0 && IsReplay(ctx);
+  if (migrate && RedisModule_SelectDb(ctx, 0) != REDISMODULE_OK) {
+    return RedisModule_ReplyWithError(ctx, "ERR cannot select database 0");
+  }
+  bool applied = ApplyLocalAlter(ctx, args, err);
+  if (migrate) RedisModule_SelectDb(ctx, db);
+  if (!applied) {
     return RedisModule_ReplyWithError(ctx, err.c_str());
   }
   RedisModule_ReplicateVerbatim(ctx);

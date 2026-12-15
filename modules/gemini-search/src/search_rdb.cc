@@ -839,16 +839,17 @@ void AuxSaveSearch(RedisModuleIO* rdb, int when) {
   if (when != REDISMODULE_AUX_AFTER_RDB) return;
   const bool in_child = IsInForkedChild();
 
-  // Retain the v3 layout unless the snapshot actually needs a scan marker.
+  // v4 marks an interrupted standalone scan. v5 stores member IDs for
+  // cluster indexes which cannot safely be rebuilt by a prefix scan.
+  const bool cluster_mode = IsClusterRdbMode();
   uint64_t aux_ver = 3;
-  if (!IsClusterRdbMode()) {
+  {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex(), std::defer_lock);
     if (!in_child) lk.lock();
     for (const auto& [name, entry] : GetIndices()) {
-      if (entry && entry->bg_indexing) {
-        aux_ver = kSearchAuxEncVer;
-        break;
-      }
+      if (!entry) continue;
+      if (cluster_mode && entry->spec.skip_initial_scan) aux_ver = 5;
+      if (!cluster_mode && entry->bg_indexing) aux_ver = 4;
     }
   }
   RedisModule_SaveUnsigned(rdb, aux_ver);
@@ -929,11 +930,9 @@ void AuxSaveSearch(RedisModuleIO* rdb, int when) {
     }
   }
 
-  // 5. Index definitions, synonyms, prebuilt HNSW graphs, and (in standalone mode) inline docs
-  // (kSearchAuxEncVer >= 3). Cluster mode writes has_inline_docs=0 and rebuilds documents from
-  // local shard keys on OnLoadingEvent; standalone mode writes has_inline_docs=1 so FT.ADD docs
-  // and keyspace-backed docs both restore directly without keyspace anchor keys.
-  const bool cluster_mode = IsClusterRdbMode();
+  // 5. Index definitions, synonyms, HNSW graphs and recovery data.
+  // Ordinary cluster indexes rebuild from shard keys. Skip-scan indexes
+  // persist their exact membership. Standalone snapshots embed documents.
   RedisModule_SaveUnsigned(rdb, cluster_mode ? GetPersistedSchemaEpoch() : 0);
 
   std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex(), std::defer_lock);
@@ -960,6 +959,7 @@ void AuxSaveSearch(RedisModuleIO* rdb, int when) {
 
     std::vector<std::pair<std::string, const HnswIndex*>> hnsw_fields;
     for (const auto& f : entry.spec.fields) {
+      if (cluster_mode && entry.spec.skip_initial_scan) break;
       if (f.type == FieldType::kVector &&
           f.vector_params.algorithm == VectorAlgorithm::kHnsw) {
         if (const auto* vidx = entry.vector_indices.Get(f.name)) {
@@ -976,11 +976,19 @@ void AuxSaveSearch(RedisModuleIO* rdb, int when) {
       RedisModule_SaveStringBuffer(rdb, blob.data(), blob.size());
     }
 
-    // kSearchAuxEncVer >= 3: inline docs flag (0 = rebuild from keyspace, 1 = inline docs)
-    const uint64_t has_inline_docs = cluster_mode ? 0 : 1;
-    RedisModule_SaveUnsigned(rdb, has_inline_docs);
-    if (has_inline_docs) {
-      // AUX v4: partial snapshots must finish their scan after the keyspace loads.
+    // 0 = ordinary cluster scan, 1 = inline documents, 2 = member IDs only.
+    if (cluster_mode && entry.spec.skip_initial_scan) {
+      RedisModule_SaveUnsigned(rdb, 2);
+      auto ids = entry.doc_store.AllIds();
+      ids.insert(ids.end(), entry.pending_members.begin(), entry.pending_members.end());
+      std::sort(ids.begin(), ids.end());
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+      RedisModule_SaveUnsigned(rdb, ids.size());
+      for (const auto& id : ids) RedisModule_SaveStringBuffer(rdb, id.data(), id.size());
+      continue;
+    }
+    RedisModule_SaveUnsigned(rdb, cluster_mode ? 0 : 1);
+    if (!cluster_mode) {
       if (aux_ver >= 4) RedisModule_SaveUnsigned(rdb, entry.bg_indexing ? 1 : 0);
       auto all_ids = entry.doc_store.AllIds();
       std::sort(all_ids.begin(), all_ids.end());
@@ -1116,6 +1124,7 @@ int AuxLoadSearch(RedisModuleIO* rdb, int encver, int when) {
 
       auto entry = std::make_shared<IndexEntry>();
       entry->spec = std::move(snap.spec);
+      entry->RefreshQuerySchema();
       entry->SetLastAccessMs(NowMs());
       for (const auto& [gid, terms] : snap.synonyms) {
         entry->synonyms.Update(gid, terms);
@@ -1144,17 +1153,34 @@ int AuxLoadSearch(RedisModuleIO* rdb, int encver, int when) {
         skip_vector_fields.insert(fname);
       }
 
-      uint64_t has_inline_docs = 0;
+      uint64_t doc_mode = 0;
       if (aux_ver >= 3) {
-        if (!SafeLoadUnsigned(rdb, has_inline_docs) || has_inline_docs > 1) {
+        if (!SafeLoadUnsigned(rdb, doc_mode) || doc_mode > (aux_ver >= 5 ? 2u : 1u)) {
           return REDISMODULE_ERR;
         }
-        if (has_inline_docs == 1) {
+        if (doc_mode == 2) {
+          uint64_t count = 0;
+          if (!entry->spec.skip_initial_scan || !SafeLoadUnsigned(rdb, count) ||
+              count > kMaxRdbDocs || hnsw_count) return REDISMODULE_ERR;
+          for (uint64_t d = 0; d < count; ++d) {
+            std::string id;
+            if (!SafeLoadString(rdb, id) || !entry->spec.MatchesPrefix(id) ||
+                !entry->pending_members.insert(std::move(id)).second) return REDISMODULE_ERR;
+          }
+        } else if (doc_mode == 1) {
           if (aux_ver >= 4) {
             uint64_t incomplete = 0;
             if (!SafeLoadUnsigned(rdb, incomplete) || incomplete > 1) return REDISMODULE_ERR;
             entry->bg_indexing = incomplete != 0;
             if (entry->bg_indexing) entry->percent_indexed = 0.0;
+          }
+          // v3 has no scan marker. Retain its historical full FLAT
+          // rebuild for ordinary indexes, but respect explicit skip lists.
+          if (aux_ver == 3 && !entry->spec.skip_initial_scan && entry->spec.HasPrefixes()) {
+            for (const auto& f : entry->spec.fields) {
+              if (f.type == FieldType::kVector && !f.noindex &&
+                  f.vector_params.algorithm == VectorAlgorithm::kFlat) entry->bg_indexing = true;
+            }
           }
           // Keep the snapshot isolated until the complete AUX stream validates.
           // Even a missing dictionary must not fall back to a previous global one.
@@ -1201,8 +1227,19 @@ int AuxLoadSearch(RedisModuleIO* rdb, int encver, int when) {
           }
         }
       }
+      bool recover_members = entry->spec.skip_initial_scan && doc_mode != 1;
+      if (recover_members && !doc_mode) {
+        // An older cluster snapshot has no trustworthy member list. Do
+        // not make every matching key eligible for a later DROPINDEX DD.
+        entry->vector_indices.Clear();
+        if (RedisModule_LogIOError) {
+          RedisModule_LogIOError(rdb, "warning",
+              "Legacy SKIPINITIALSCAN index %s needs explicit reindexing of known keys",
+              entry->spec.name.c_str());
+        }
+      }
       loaded_aux_indices.push_back(
-          LoadedAuxIndex{std::move(entry), has_inline_docs == 0});
+          LoadedAuxIndex{std::move(entry), doc_mode == 0 || recover_members});
     }
   }
 

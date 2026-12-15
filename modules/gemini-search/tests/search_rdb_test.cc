@@ -653,6 +653,53 @@ TEST_F(SearchRdbTest, AuxV2ClusterMetadataAndHnswRoundTrip) {
   EXPECT_EQ(knn[0].doc_id, "vec:1");
 }
 
+TEST_F(SearchRdbTest, ClusterSkipSnapshotPersistsOnlyKnownMembers) {
+  SetClusterRdbMode(true);
+  IndexSpec spec;
+  spec.name = "limited";
+  spec.skip_initial_scan = true;
+  spec.prefixes = {"d:"};
+  spec.fields = {{"t", FieldType::kText, {}}};
+  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {{"d:new", {{"t", "apple"}}}}));
+  GetIndexEntry(spec.name)->pending_members.insert("d:pending");
+  MockRdbStream stream;
+  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  ClearAllGlobalState();
+  stream.Rewind();
+  EXPECT_EQ(RedisModule_LoadUnsigned(stream.IO()), 5u);
+  stream.Rewind();
+  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  auto* entry = GetIndexEntry(spec.name);
+  ASSERT_NE(entry, nullptr);
+  EXPECT_EQ(entry->pending_members, (std::unordered_set<std::string>{"d:new", "d:pending"}));
+  EXPECT_EQ(entry->doc_store.Size(), 0u);
+  EXPECT_EQ(GetPendingClusterRecoveries(), std::vector<std::string>{"limited"});
+}
+
+TEST_F(SearchRdbTest, LegacyV3FlatRebuildRespectsSkipInitialScan) {
+  SetClusterRdbMode(false);
+  IndexSpec spec;
+  spec.prefixes = {"d:"};
+  VectorFieldParams vp;
+  vp.algorithm = VectorAlgorithm::kFlat;
+  vp.dim = 2;
+  spec.fields = {{"v", FieldType::kVector, vp}};
+  spec.name = "full";
+  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {}));
+  spec.name = "limited";
+  spec.skip_initial_scan = true;
+  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {}));
+  MockRdbStream stream;
+  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  ClearAllGlobalState();
+  stream.Rewind();
+  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  ASSERT_NE(GetIndexEntry("full"), nullptr);
+  ASSERT_NE(GetIndexEntry("limited"), nullptr);
+  EXPECT_TRUE(GetIndexEntry("full")->bg_indexing);
+  EXPECT_FALSE(GetIndexEntry("limited")->bg_indexing);
+}
+
 TEST_F(SearchRdbTest, AuxV3StandaloneInlineDocsAndHnswRoundTrip) {
   SetClusterRdbMode(false);
 

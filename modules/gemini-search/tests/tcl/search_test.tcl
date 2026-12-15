@@ -5875,6 +5875,78 @@ test_assert "Custom stopwords and binary GROUPBY keys" {
 }
 
 # ============================================================
+# Recovery, query option and projection regressions
+
+test_assert "FT.ADD rejects source-key writes before changing indexed fields" {
+  r FT.CREATE mixed ON HASH PREFIX 1 mix: SCHEMA n NUMERIC
+  r HSET mix:1 n 1
+  foreach args {{REPLACE PARTIAL} {REPLACE}} {
+    if {![catch {r FT.ADD mixed mix:1 {*}$args FIELDS n 2} msg] ||
+        ![string match "*HSET*" $msg]} { error "accepted a non-durable write: $msg" }
+  }
+  if {[r FT.SEARCH mixed {@n:[1 1]} NOCONTENT] ne "1 mix:1"} { error "source index changed" }
+  r FT.DROPINDEX mixed
+}
+
+test_assert "Stopword simplification validates field scopes and respects VERBATIM" {
+  r FT.CREATE sw STOPWORDS 1 Apple SCHEMA title TEXT n NUMERIC
+  r FT.ADD sw d FIELDS title "apple fox" n 1
+  foreach query {"@bogus:apple fox" "fox @bogus:apple" "@n:apple fox" "fox @n:apple"} {
+    if {![catch {r FT.SEARCH sw $query}]} { error "ignored invalid field in $query" }
+  }
+  if {[lindex [r FT.AGGREGATE sw apple] 0] != 0 ||
+      [lindex [r FT.AGGREGATE sw apple VERBATIM] 0] != 1 ||
+      [llength [lindex [r FT.PROFILE sw AGGREGATE QUERY apple VERBATIM] 0]] != 1} {
+    error "aggregate stopword policy mismatch"
+  }
+  r FT.ALTER sw SCHEMA ADD note TEXT
+  if {[r FT.SEARCH sw "fox @note:apple" NOCONTENT] ne "1 d"} { error "stale query schema" }
+  r FT.DROPINDEX sw
+}
+
+test_assert "Binary group keys and list elements survive profile, async and cursor output" {
+  set saved [lindex [r FT.CONFIG GET ASYNC_MIN_DOCS] 0 1]
+  r FT.CREATE aggbin SCHEMA k TAG v TAG
+  set raw [binary format H* 1e4142431f5a00]
+  r FT.ADD aggbin a FIELDS k $raw v $raw
+  r FT.ADD aggbin b FIELDS k other v $raw
+  set pipeline {GROUPBY 1 @k REDUCE TOLIST 1 @v AS vals SORTBY 2 @k ASC}
+  foreach threshold {0 1} {
+    r FT.CONFIG SET ASYNC_MIN_DOCS $threshold
+    set rows [r FT.AGGREGATE aggbin * {*}$pipeline]
+    set profile [r FT.PROFILE aggbin AGGREGATE QUERY * {*}$pipeline]
+    foreach row [list [lindex $rows 1] [lindex $profile 0 0]] {
+      if {[dict get $row k] ne $raw || [dict get $row vals] ne [list $raw]} { error "bad scalar or list: $row" }
+    }
+  }
+  set first [r FT.AGGREGATE aggbin * {*}$pipeline WITHCURSOR COUNT 1]
+  set next [r FT.CURSOR READ aggbin [lindex $first 1]]
+  foreach batch [list $first $next] {
+    if {[dict get [lindex $batch 0 1] vals] ne [list $raw]} { error "bad cursor: $batch" }
+  }
+  r FT.CONFIG SET ASYNC_MIN_DOCS $saved
+  r FT.DROPINDEX aggbin
+}
+
+test_assert "Distance projection emits one alias and preserves range scores" {
+  set saved [lindex [r FT.CONFIG GET ASYNC_MIN_DOCS] 0 1]
+  r FT.CREATE projected SCHEMA v VECTOR FLAT TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2
+  r FT.ADD projected d FIELDS v [binary format ff 2 0]
+  set zero [binary format ff 0 0]
+  set range {@v:[VECTOR_RANGE 5 $p]=>{$YIELD_DISTANCE_AS: dist}}
+  foreach threshold {0 1} {
+    r FT.CONFIG SET ASYNC_MIN_DOCS $threshold
+    foreach query [list $range {*=>[KNN 1 @v $p AS dist]}] {
+      set fields [lindex [r FT.SEARCH projected $query PARAMS 2 p $zero RETURN 3 dist AS d] 2]
+      if {[llength $fields] != 2 || [dict get $fields d] != 4} { error "bad distance: $fields" }
+    }
+    set res [r FT.SEARCH projected $range PARAMS 2 p $zero WITHSCORES RETURN 1 dist]
+    if {[lindex $res 2] != 1 || [dict get [lindex $res 3] dist] != 4} { error "bad scores: $res" }
+  }
+  r FT.CONFIG SET ASYNC_MIN_DOCS $saved
+  r FT.DROPINDEX projected
+}
+
 # Cleanup & Summary
 # ============================================================
 

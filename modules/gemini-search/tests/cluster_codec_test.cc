@@ -589,7 +589,7 @@ TEST(ClusterCodecTest, SearchPhase1AndFetchDocsRoundTripAndFuzz) {
   p1_resp.is_knn = true;
   p1_resp.score_alias = "dist";
   p1_resp.items = {
-      {"doc:1", 0.125, 10.0, "10", true},
+      {"doc:1", 0.125, 10.0, "10", true, 4.5},
       {"doc:2", 0.25, 20.0, "20", false},
   };
   std::string p1_resp_buf;
@@ -602,6 +602,7 @@ TEST(ClusterCodecTest, SearchPhase1AndFetchDocsRoundTripAndFuzz) {
   ASSERT_EQ(p1_resp_out.items.size(), 2u);
   EXPECT_EQ(p1_resp_out.items[0].doc_id, "doc:1");
   EXPECT_TRUE(p1_resp_out.items[0].has_yield_dist);
+  EXPECT_DOUBLE_EQ(p1_resp_out.items[0].yield_dist, 4.5);
 
   RpcFetchDocsRequest f_req;
   f_req.index_name = "idx_prod";
@@ -855,6 +856,7 @@ TEST(ClusterCodecTest, Phase70AggMapAndCursorCodecsAndFuzz) {
 
   // RpcAggMapRequest with pre-stages + GROUPBY + all reducer params
   RpcAggMapRequest areq;
+  areq.verbatim = true;
   areq.index_name = "agg_idx";
   areq.query_str = "@cat:{tech}";
   areq.params = {{"qv", std::string("\x00\x01\x02\x03", 4)}};
@@ -887,6 +889,7 @@ TEST(ClusterCodecTest, Phase70AggMapAndCursorCodecsAndFuzz) {
   EncodeAggMapRequest(areq, areq_buf);
   RpcAggMapRequest areq_out;
   ASSERT_TRUE(DecodeAggMapRequest(areq_buf, areq_out));
+  EXPECT_TRUE(areq_out.verbatim);
   EXPECT_EQ(areq_out.index_name, areq.index_name);
   EXPECT_EQ(areq_out.mode, 1u);
   EXPECT_EQ(areq_out.map_stages.size(), 1u);
@@ -964,11 +967,13 @@ TEST(ClusterCodecTest, Phase70AggMapAndCursorCodecsAndFuzz) {
   cresp.ok = true;
   cresp.next_cursor_id = c0;
   cresp.rows = {{{"cat", "tech"}, {"cnt", "10"}}, {{"cat", "books"}, {"cnt", "5"}}};
+  cresp.list_fields.insert("cat");
   std::string cresp_buf;
   EncodeCursorResponse(cresp, cresp_buf);
   RpcCursorResponse cresp_out;
   ASSERT_TRUE(DecodeCursorResponse(cresp_buf, cresp_out));
   EXPECT_TRUE(cresp_out.ok);
+  EXPECT_EQ(cresp_out.list_fields, cresp.list_fields);
   EXPECT_EQ(cresp_out.next_cursor_id, c0);
   ASSERT_EQ(cresp_out.rows.size(), 2u);
 

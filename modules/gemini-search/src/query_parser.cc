@@ -14,16 +14,6 @@
 #include <set>
 #include <unordered_set>
 
-void QueryOptions::SetStopwords(const IndexSpec& spec) {
-  stopwords.reset();
-  if (!spec.has_custom_stopwords) return;
-  stopwords.emplace();
-  for (auto word : spec.custom_stopwords) {
-    for (char& c : word) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    stopwords->insert(std::move(word));
-  }
-}
-
 static int64_t QueryMonotonicMs() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1545,7 +1535,7 @@ struct Parser {
   }
   const std::unordered_set<std::string>* custom_dict = nullptr;
   const std::unordered_map<std::string, std::string>* params = nullptr;
-  const std::unordered_set<std::string>* stopwords = nullptr;
+  const QuerySchema* schema;
 
   Parser(const std::string& s, std::string& err, const QueryOptions& opts)
       : input(s),
@@ -1554,7 +1544,7 @@ struct Parser {
         dialect(opts.dialect),
         custom_dict(opts.custom_dict),
         params(opts.params),
-        stopwords(opts.stopwords ? &*opts.stopwords : nullptr) {}
+        schema(opts.schema.get()) {}
 
   bool ResolveParam(const std::string& tok, std::string& resolved) {
     if (tok.size() >= 2 && tok[0] == '$') {
@@ -1663,7 +1653,7 @@ struct Parser {
                             ? TextIndex::TokenizeWithDict(base, *custom_dict, false)
                             : TextIndex::TokenizeRaw(base);
         for (auto& t : filtered) {
-          if (!nostopwords && (stopwords ? stopwords->count(t) : TextIndex::IsStopword(t))) {
+          if (!nostopwords && (schema && schema->custom ? schema->stopwords.count(t) : TextIndex::IsStopword(t))) {
             removed_stopword = true;
             continue;
           }
@@ -2210,6 +2200,16 @@ struct Parser {
 
       // A filtered term contributes no constraint. Keep one empty leaf
       // when the entire clause consists of stopwords, so it matches nothing.
+      // The evaluator will never see a discarded field-scoped term.
+      const auto& removed = right.stopword_only ? right : out;
+      if (removed.stopword_only && schema && !removed.field_name.empty()) {
+        auto field = schema->fields.find(removed.field_name);
+        if (field == schema->fields.end() || field->second != FieldType::kText) {
+          error_msg = field == schema->fields.end() ? "ERR query field not in schema"
+                                                    : "ERR field is not a TEXT field";
+          return false;
+        }
+      }
       if (right.stopword_only) continue;
       if (out.stopword_only) {
         out = std::move(right);

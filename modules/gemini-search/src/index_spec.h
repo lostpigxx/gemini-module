@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cctype>
 #include <cstddef>
+#include <memory>
+#include <unordered_set>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -117,6 +120,13 @@ struct FieldSpec {
   GeoShapeCoord geoshape_coord = GeoShapeCoord::kSpherical;
   bool index_missing = false;
   bool index_empty = false;
+};
+
+// Immutable parser inputs, shared by readers even if ALTER extends the schema.
+struct QuerySchema {
+  std::unordered_map<std::string, FieldType> fields;
+  std::unordered_set<std::string> stopwords;
+  bool custom = false;
 };
 
 struct IndexSpec {
