@@ -49,7 +49,7 @@ static void WriteCfChain(const CuckooChain& chain, RdbWriter& w) {
   // that cross-check and keep treating the reloaded chain as loading,
   // instead of rejecting it as corrupted.
   w.PutUint(chain.IsLoading() ? 1 : 0);
-  w.PutUint(chain.ChunksLoaded());
+  w.PutUint(chain.IsLoading() ? chain.ChunksLoaded() : 0);
 
   for (const auto& layer : chain.Layers()) {
     w.PutUint(layer.cuckoo.NumBuckets());

@@ -165,13 +165,24 @@ bool TdigestSketch::EnsureCentroidCapacity(uint32_t needed) {
   uint32_t newCap = centroidCapacity_ == 0 ? 64 : centroidCapacity_;
   while (newCap < needed && newCap <= (kTdigestMaxCentroids >> 1)) newCap *= 2;
   if (newCap < needed) newCap = needed;
-  auto* newArr = static_cast<Centroid*>(
-      RMReallocSized(centroids_, sizeof(Centroid) * centroidCapacity_, sizeof(Centroid) * newCap));
+  // Allocate both arrays before mutating *this* so an OOM on the second
+  // allocation releases the first immediately and leaves *this* unchanged.
+  const size_t newArrBytes = sizeof(Centroid) * newCap;
+  const size_t newPrefixBytes = sizeof(double) * newCap;
+  auto* newArr = static_cast<Centroid*>(RMAlloc(newArrBytes));
   if (!newArr) return false;
+  auto* newPrefix = static_cast<double*>(RMAlloc(newPrefixBytes));
+  if (!newPrefix) {
+    RMFreeSized(newArr, newArrBytes);
+    return false;
+  }
+  if (numCentroids_ > 0) {
+    std::memcpy(newArr, centroids_, sizeof(Centroid) * numCentroids_);
+    std::memcpy(newPrefix, prefixWeights_, sizeof(double) * numCentroids_);
+  }
+  if (centroids_) RMFreeSized(centroids_, sizeof(Centroid) * centroidCapacity_);
+  if (prefixWeights_) RMFreeSized(prefixWeights_, sizeof(double) * centroidCapacity_);
   centroids_ = newArr;
-  auto* newPrefix = static_cast<double*>(
-      RMReallocSized(prefixWeights_, sizeof(double) * centroidCapacity_, sizeof(double) * newCap));
-  if (!newPrefix) return false;
   prefixWeights_ = newPrefix;
   centroidCapacity_ = newCap;
   return true;

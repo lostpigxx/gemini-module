@@ -406,10 +406,34 @@ test_assert "CMS.MERGE fractional weights accumulate before truncating (P2-7)" {
   set q2 [lindex [r CMS.QUERY cms_frac_dst elem] 0]
   set cnt2 [lindex [r CMS.INFO cms_frac_dst] 5]
   if {$q2 != 1 || $cnt2 != 1} { error "self-alias fractional merge mismatch: q=$q2 cnt=$cnt2" }
+
+  # Order-independence across weight permutations and 10 x 0.1
+  r CMS.MERGE cms_frac_dst 3 cms_frac_a cms_frac_a cms_frac_a WEIGHTS 0.7 0.2 0.1
+  set c_desc [lindex [r CMS.INFO cms_frac_dst] 5]
+  set q_desc [lindex [r CMS.QUERY cms_frac_dst elem] 0]
+  r CMS.MERGE cms_frac_dst 3 cms_frac_a cms_frac_a cms_frac_a WEIGHTS 0.1 0.2 0.7
+  set c_asc [lindex [r CMS.INFO cms_frac_dst] 5]
+  set q_asc [lindex [r CMS.QUERY cms_frac_dst elem] 0]
+  if {$c_desc != 1 || $q_desc != 1 || $c_asc != 1 || $q_asc != 1} {
+    error "weight permutation mismatch: desc=($q_desc,$c_desc) asc=($q_asc,$c_asc)"
+  }
+
+  r CMS.MERGE cms_frac_dst 10 {*}[lrepeat 10 cms_frac_a] WEIGHTS {*}[lrepeat 10 0.1]
+  set c_ten [lindex [r CMS.INFO cms_frac_dst] 5]
+  set q_ten [lindex [r CMS.QUERY cms_frac_dst elem] 0]
+  if {$c_ten != 1 || $q_ten != 1} {
+    error "10 x 0.1 mismatch: q=$q_ten cnt=$c_ten"
+  }
+
+  # Sub-integer sum must stay 0
+  r CMS.MERGE cms_frac_dst 1 cms_frac_a WEIGHTS 0.999999
+  if {[lindex [r CMS.QUERY cms_frac_dst elem] 0] != 0 || [lindex [r CMS.INFO cms_frac_dst] 5] != 0} {
+    error "expected 0 for sub-integer weight 0.999999"
+  }
 }
 
 test_assert "CMS.MERGE rejects total count overflow without mutating destination (P2-8)" {
-  r DEL cms_ovf_dst cms_ovf_src
+  r DEL cms_ovf_dst cms_ovf_src cms_legacy_ovf
   r CMS.INITBYDIM cms_ovf_dst 100 4
   r CMS.INITBYDIM cms_ovf_src 100 4
   r CMS.INCRBY cms_ovf_dst keep 9
@@ -419,6 +443,19 @@ test_assert "CMS.MERGE rejects total count overflow without mutating destination
   set q [lindex [r CMS.QUERY cms_ovf_dst keep] 0]
   set cnt [lindex [r CMS.INFO cms_ovf_dst] 5]
   if {$q != 9 || $cnt != 9} { error "destination mutated after rejected overflow: q=$q cnt=$cnt" }
+
+  # Legacy snapshot with totalCount > INT64_MAX clamps to INT64_MAX and rejects further positive INCRBY
+  # 4294967295 * 4294967295 = 0xfffffffe00000001 (signed -8589934591 in 64-bit)
+  set legacy_payload [binary format iiw 4 1 -8589934591]
+  append legacy_payload [string repeat "\x00" 16]
+  r CMS.LOADCHUNK cms_legacy_ovf $legacy_payload
+  set clamped [lindex [r CMS.INFO cms_legacy_ovf] 5]
+  if {$clamped != 9223372036854775807} {
+    error "expected clamped INT64_MAX, got $clamped"
+  }
+  if {![catch {r CMS.INCRBY cms_legacy_ovf z 1}]} {
+    error "expected positive INCRBY on clamped INT64_MAX sketch to fail"
+  }
 }
 
 test_assert "CMS.INCRBY multi-item overflow rolls back atomically" {

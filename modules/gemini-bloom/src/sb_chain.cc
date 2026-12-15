@@ -9,7 +9,8 @@
 
 ScalingBloomFilter::ScalingBloomFilter(uint64_t initialCapacity, double errorRate,
                                         BloomFlags flg, unsigned expansion)
-    : flags_(flg), expansionFactor_(expansion) {
+    : flags_(flg),
+      expansionFactor_(HasFlag(flg, BloomFlags::FixedSize) ? 0u : expansion) {
   double firstRate = HasFlag(flg, BloomFlags::FixedSize)
     ? errorRate
     : errorRate * kTighteningRatio;

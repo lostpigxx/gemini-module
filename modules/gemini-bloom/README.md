@@ -75,7 +75,7 @@ upper-bound guarantee matters.
 
 Additional `CMS.*` differences from RedisBloom 2.6.25:
 - `CMS.INITBYPROB` uses the textbook Cormode-Muthukrishnan sizing formulas `width = ceil(e / error)` and `depth = ceil(ln(1 / probability))` (e.g., `(0.01, 0.01)` yields `width=272, depth=5` vs. RedisBloom's `200, 7`).
-- `CMS.MERGE` accepts non-negative floating-point `WEIGHTS` (all source contributions are accumulated in floating point per counter before truncating once to `uint32_t`, and the same rule applies to `CMS.INFO count`; RedisBloom 2.6.25 rejects non-integer weights). Merges whose resulting total count would exceed `INT64_MAX` are rejected atomically before mutating the destination.
+- `CMS.MERGE` accepts non-negative floating-point `WEIGHTS`: all source contributions are summed per counter (and for `CMS.INFO count`) using order-independent compensated summation before applying a single floor step (snapping IEEE-754 representation error within `num_sources * DBL_EPSILON * max(1, sum)` below an integer while keeping genuinely sub-integer sums like `0.999999` truncated; RedisBloom 2.6.25 rejects non-integer weights). Merges whose resulting total count would exceed `INT64_MAX` are rejected atomically before mutating the destination. Legacy RDB/`CMS.LOADCHUNK` snapshots saved by pre-fix versions with `totalCount > INT64_MAX` are accepted on load with `totalCount` clamped to `INT64_MAX`, so `CMS.INFO` never reports negative counts and subsequent positive `CMS.INCRBY` calls reject overflow cleanly.
 
 ### Top-K (`TOPK.*`)
 
@@ -124,7 +124,7 @@ name strings) is governed by Redis's normal `deny-oom` command flag rather than 
 
 ## Runtime Configuration (`CONFIG GET/SET`)
 
-All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiBloom.*`). Legacy `loadmodule` arguments (`ERROR_RATE`, `INITIAL_SIZE`, `EXPANSION`, `CF_*`) act as initial defaults and are overridden by native `GeminiBloom.*` settings in `redis.conf` / `CONFIG REWRITE`. `BF.*` and `CF.*` creation commands freeze their effective parameters into the replication stream and AOF so replicas and restarts stay consistent even after runtime config changes:
+All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiBloom.*`). Legacy `loadmodule` arguments (`ERROR_RATE`, `INITIAL_SIZE`, `EXPANSION`, `CF_*`) act as initial defaults and are overridden by native `GeminiBloom.*` settings in `redis.conf` / `CONFIG REWRITE`. `BF.*` and `CF.*` creation commands freeze their effective parameters into the replication stream and AOF so replicas and restarts stay consistent even after runtime config changes (`NONSCALING` Bloom filters always store canonical expansion `0`; newly created Cuckoo filters with per-layer size `<= 32 MiB` replicate via `CF.LOADCHUNK` for full backward compatibility with pre-1.5.3 replicas and AOF rollbacks, falling back to `CF.RESERVE ... MAXEXPANSIONS` only for single layers `> 32 MiB`):
 
 | Parameter | Default | Range | Description |
 |---|---|---|---|

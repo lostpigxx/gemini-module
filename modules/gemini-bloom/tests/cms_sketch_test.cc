@@ -291,6 +291,40 @@ TEST(CmsSketchTest, MergeFractionalWeightsAccumulateBeforeTruncating) {
   ASSERT_TRUE(dst->Merge(selfSrcs, w));
   EXPECT_EQ(dst->Query(ToSpan(item)), 1u);
   EXPECT_EQ(dst->TotalCount(), 1u);
+
+  // Order-independence: 0.7 + 0.2 + 0.1 == 0.1 + 0.2 + 0.7 == 1
+  const CmsSketch* triSrcs[] = {&*s1, &*s1, &*s1};
+  double wDesc[] = {0.7, 0.2, 0.1};
+  double wAsc[] = {0.1, 0.2, 0.7};
+  ASSERT_TRUE(dst->Merge(triSrcs, wDesc));
+  EXPECT_EQ(dst->Query(ToSpan(item)), 1u);
+  EXPECT_EQ(dst->TotalCount(), 1u);
+  ASSERT_TRUE(dst->Merge(triSrcs, wAsc));
+  EXPECT_EQ(dst->Query(ToSpan(item)), 1u);
+  EXPECT_EQ(dst->TotalCount(), 1u);
+
+  // 10 * 0.1 == 1
+  const CmsSketch* tenSrcs[10];
+  double tenW[10];
+  for (int i = 0; i < 10; i++) {
+    tenSrcs[i] = &*s1;
+    tenW[i] = 0.1;
+  }
+  ASSERT_TRUE(dst->Merge(tenSrcs, tenW));
+  EXPECT_EQ(dst->Query(ToSpan(item)), 1u);
+  EXPECT_EQ(dst->TotalCount(), 1u);
+
+  // Genuinely sub-integer inputs stay floored to 0
+  double wSub1[] = {0.999999};
+  const CmsSketch* singleSrc[] = {&*s1};
+  ASSERT_TRUE(dst->Merge(singleSrc, wSub1));
+  EXPECT_EQ(dst->Query(ToSpan(item)), 0u);
+  EXPECT_EQ(dst->TotalCount(), 0u);
+
+  double wSub3[] = {0.4, 0.4, 0.199999999};
+  ASSERT_TRUE(dst->Merge(triSrcs, wSub3));
+  EXPECT_EQ(dst->Query(ToSpan(item)), 0u);
+  EXPECT_EQ(dst->TotalCount(), 0u);
 }
 
 TEST(CmsSketchTest, MergeRejectsTotalCountExceedingInt64MaxWithoutMutation) {

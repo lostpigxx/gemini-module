@@ -249,6 +249,7 @@ TEST(CuckooChainTest, LoadingStateLifecycle) {
   EXPECT_EQ(mem->ChunksLoaded(), 2u);
   mem->ClearLoading();
   EXPECT_FALSE(mem->IsLoading());
+  EXPECT_EQ(mem->ChunksLoaded(), 0u);
 
   mem->~CuckooChain();
   free(mem);

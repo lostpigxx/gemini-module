@@ -82,7 +82,10 @@ public:
   // arrived via CF.LOADCHUNK.
   bool IsLoading() const { return loading_; }
   void SetLoading() { loading_ = true; chunksLoaded_ = 0; }
-  void ClearLoading() { loading_ = false; }
+  void ClearLoading() {
+    loading_ = false;
+    chunksLoaded_ = 0;
+  }
   size_t ChunksLoaded() const { return chunksLoaded_; }
   void IncrementChunksLoaded() { ++chunksLoaded_; }
   // Restores loading/chunksLoaded_ read back from RDB (see cf_rdb.cc's

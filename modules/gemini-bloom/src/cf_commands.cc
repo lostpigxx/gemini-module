@@ -41,6 +41,8 @@ struct CfCreateParams {
   uint32_t maxExpansions = 0;
 };
 
+static constexpr uint64_t kCfReplicateChunkMaxBytes = 32ULL * 1024 * 1024;
+
 static void ReplicateCfReserve(RedisModuleCtx* ctx, RedisModuleString* key,
                                const CfCreateParams& params) {
   RedisModule_Replicate(ctx, "CF.RESERVE", "slclclclcl",
@@ -49,6 +51,35 @@ static void ReplicateCfReserve(RedisModuleCtx* ctx, RedisModuleString* key,
                         "MAXITERATIONS", static_cast<long long>(params.maxIterations),
                         "EXPANSION", static_cast<long long>(params.expansion),
                         "MAXEXPANSIONS", static_cast<long long>(params.maxExpansions));
+}
+
+// Replicate a newly created CuckooFilter via CF.LOADCHUNK when every layer fits
+// within 32 MiB. CF.LOADCHUNK deterministically encodes all 5 parameters
+// (including maxExpansions) and any items already inserted during the creating
+// command, AND is backward-compatible with pre-1.5.3 replicas and AOF loaders
+// that do not accept MAXEXPANSIONS on CF.RESERVE.
+static bool ReplicateCreatedCuckooChunks(RedisModuleCtx* ctx, RedisModuleString* key,
+                                         const CuckooChain& chain) {
+  for (const auto& layer : chain.Layers()) {
+    if (layer.cuckoo.GetDataSize() > kCfReplicateChunkMaxBytes) {
+      return false;
+    }
+  }
+  size_t hdrBytes = CfComputeHeaderSize(chain);
+  auto* hdrBuf = static_cast<char*>(RMAlloc(hdrBytes));
+  if (!hdrBuf) return false;
+
+  CfSerializeHeader(chain, hdrBuf);
+  RedisModule_Replicate(ctx, "CF.LOADCHUNK", "slb", key, (long long)1, hdrBuf, hdrBytes);
+  RMFree(hdrBuf);
+
+  long long cursor = 2;
+  for (const auto& layer : chain.Layers()) {
+    RedisModule_Replicate(ctx, "CF.LOADCHUNK", "slb", key, cursor++,
+                          reinterpret_cast<const char*>(layer.cuckoo.GetBucketArray()),
+                          layer.cuckoo.GetDataSize());
+  }
+  return true;
 }
 
 static CuckooChain* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* keyName,
@@ -214,7 +245,9 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RMFree(filter);
     return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
   }
-  ReplicateCfReserve(ctx, argv[1], createdParams);
+  if (!ReplicateCreatedCuckooChunks(ctx, argv[1], *filter)) {
+    ReplicateCfReserve(ctx, argv[1], createdParams);
+  }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -246,8 +279,10 @@ static int AddCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, bo
   }
 
   if (created) {
-    ReplicateCfReserve(ctx, argv[1], createdParams);
-    RedisModule_Replicate(ctx, nx ? "CF.ADDNX" : "CF.ADD", "ss", argv[1], argv[2]);
+    if (!ReplicateCreatedCuckooChunks(ctx, argv[1], *filter)) {
+      ReplicateCfReserve(ctx, argv[1], createdParams);
+      RedisModule_Replicate(ctx, nx ? "CF.ADDNX" : "CF.ADD", "ss", argv[1], argv[2]);
+    }
   } else {
     RedisModule_ReplicateVerbatim(ctx);
   }
@@ -394,16 +429,18 @@ static int InsertCommon(RedisModuleCtx* ctx, RedisModuleString** argv, int argc,
   }
 
   if (keyType == REDISMODULE_KEYTYPE_EMPTY) {
-    ReplicateCfReserve(ctx, argv[1], createdParams);
-    std::vector<RedisModuleString*> args;
-    args.reserve(static_cast<size_t>(count) + 3);
-    args.push_back(argv[1]);
-    args.push_back(RedisModule_CreateString(ctx, "NOCREATE", 8));
-    args.push_back(RedisModule_CreateString(ctx, "ITEMS", 5));
-    for (int i = 0; i < count; i++) {
-      args.push_back(argv[opts.itemsStart + i]);
+    if (!ReplicateCreatedCuckooChunks(ctx, argv[1], *filter)) {
+      ReplicateCfReserve(ctx, argv[1], createdParams);
+      std::vector<RedisModuleString*> args;
+      args.reserve(static_cast<size_t>(count) + 3);
+      args.push_back(argv[1]);
+      args.push_back(RedisModule_CreateString(ctx, "NOCREATE", 8));
+      args.push_back(RedisModule_CreateString(ctx, "ITEMS", 5));
+      for (int i = 0; i < count; i++) {
+        args.push_back(argv[opts.itemsStart + i]);
+      }
+      RedisModule_Replicate(ctx, nx ? "CF.INSERTNX" : "CF.INSERT", "v", args.data(), args.size());
     }
-    RedisModule_Replicate(ctx, nx ? "CF.INSERTNX" : "CF.INSERT", "v", args.data(), args.size());
   } else if (changed) {
     RedisModule_ReplicateVerbatim(ctx);
   }

@@ -28,7 +28,10 @@ import sys
 import tempfile
 import time
 
-import redis
+try:
+    import redis
+except ImportError:
+    redis = None
 
 
 def find_free_port():
@@ -258,16 +261,31 @@ def compare_results(src_results, dst_results, direction):
             mismatch_info += 1
             print(f"  INFO MISSING {key}: src={src_entry['info']} dst={dst_entry['info']}")
         else:
-            all_fields = set(src_entry["info"].keys()) | set(dst_entry["info"].keys())
-            for field in sorted(all_fields):
-                if field in ALLOWED_INFO_DIFF_FIELDS:
-                    continue
-                sv = src_entry["info"].get(field)
-                dv = dst_entry["info"].get(field)
+            src_info = {
+                k: v for k, v in src_entry["info"].items()
+                if k not in ALLOWED_INFO_DIFF_FIELDS
+            }
+            dst_info = {
+                k: v for k, v in dst_entry["info"].items()
+                if k not in ALLOWED_INFO_DIFF_FIELDS
+            }
+            src_keys = set(src_info.keys())
+            dst_keys = set(dst_info.keys())
+            for field in sorted(src_keys - dst_keys):
+                mismatch_info += 1
+                print(f"  INFO FIELD MISSING IN DST {key} {field}: "
+                      f"src={src_info[field]!r}")
+            for field in sorted(dst_keys - src_keys):
+                mismatch_info += 1
+                print(f"  INFO FIELD EXTRA IN DST {key} {field}: "
+                      f"dst={dst_info[field]!r}")
+            for field in sorted(src_keys & dst_keys):
+                sv = src_info[field]
+                dv = dst_info[field]
                 if sv != dv:
                     mismatch_info += 1
                     print(f"  INFO MISMATCH {key} {field}: "
-                          f"src={sv} dst={dv}")
+                          f"src={sv!r} dst={dv!r}")
 
     ok = mismatch_exists == 0 and false_negatives == 0 and mismatch_info == 0
     status = "PASS" if ok else "FAIL"
@@ -432,7 +450,43 @@ def run_chain(chain, corpus, proto):
         shutil.rmtree(rdb_dir, ignore_errors=True)
 
 
+def run_self_test():
+    """Verify compare_results catches missing None-valued fields and extra fields."""
+    base_info = {
+        "Capacity": 100,
+        "Size": 256,
+        "Number of filters": 1,
+        "Number of items inserted": 1,
+        "Expansion rate": None,
+    }
+    src = {"k": {"exists": {"x": 1}, "info": dict(base_info)}}
+
+    # Allowed Size difference passes
+    dst_size_diff = {"k": {"exists": {"x": 1}, "info": {**base_info, "Size": 512}}}
+    assert compare_results(src, dst_size_diff, "self-test size diff") is True
+
+    # Missing None-valued field in dst must FAIL (not match via .get() returning None)
+    missing_exp = dict(base_info)
+    del missing_exp["Expansion rate"]
+    dst_missing_none = {"k": {"exists": {"x": 1}, "info": missing_exp}}
+    assert compare_results(src, dst_missing_none, "self-test missing None field") is False
+
+    # Extra None-valued field in dst must FAIL
+    dst_extra_none = {"k": {"exists": {"x": 1}, "info": {**base_info, "Extra": None}}}
+    assert compare_results(src, dst_extra_none, "self-test extra None field") is False
+
+    print("SELF-TEST PASSED")
+
+
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        run_self_test()
+        return
+
+    if redis is None:
+        print("Python 'redis' package is required for migration tests.", file=sys.stderr)
+        sys.exit(1)
+
     if len(sys.argv) < 3:
         print(f"Usage: {sys.argv[0]} <gemini_bloom.so> <redisbloom.so>",
               file=sys.stderr)

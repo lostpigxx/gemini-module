@@ -364,8 +364,36 @@ test_assert "Creation and header loads respect remaining maxmemory" {
     }
   } failure2]
   r CONFIG SET maxmemory 0
-  r DEL td_budget_src td_budget_new td_budget_ov
+
+  # P2-9 follow-up: in-place TDIGEST.MERGE failing on second array alloc (prefixWeights_)
+  # must release the first array (centroids_) immediately so used_memory does not leak.
+  r DEL td_inplace_dst
+  r TDIGEST.CREATE td_inplace_dst COMPRESSION 100
+  r TDIGEST.ADD td_inplace_dst 4 5 6
+  set dump_before [r DUMP td_inplace_dst]
+  set mem_before [r MEMORY USAGE td_inplace_dst]
+  regexp {used_memory:([0-9]+)} [r INFO memory] -> used3_before
+  r CONFIG SET maxmemory [expr {$used3_before + 1100000}]
+  set rc3 [catch {
+    if {![catch {r TDIGEST.MERGE td_inplace_dst 1 td_budget_src COMPRESSION 20000} msg3] ||
+        ![string match "OOM*" $msg3]} {
+      error "TDIGEST.MERGE in-place expected OOM, got $msg3"
+    }
+    if {[r DUMP td_inplace_dst] ne $dump_before} {
+      error "TDIGEST.MERGE in-place mutated target DUMP on OOM"
+    }
+    if {[r MEMORY USAGE td_inplace_dst] != $mem_before} {
+      error "TDIGEST.MERGE in-place changed MEMORY USAGE on OOM"
+    }
+    regexp {used_memory:([0-9]+)} [r INFO memory] -> used3_after
+    if {$used3_after - $used3_before > 65536} {
+      error "TDIGEST.MERGE in-place leaked memory on OOM: before=$used3_before after=$used3_after"
+    }
+  } failure3]
+  r CONFIG SET maxmemory 0
+  r DEL td_budget_src td_budget_new td_budget_ov td_inplace_dst
   if {$rc2} {error $failure2}
+  if {$rc3} {error $failure3}
 }
 
 puts "=== BF.RESERVE ==="
@@ -2153,11 +2181,15 @@ test_assert "BF creation parameters replicate and survive AOF replay after confi
     r CONFIG SET GeminiBloom.bf-expansion 3
     r CONFIG SET GeminiBloom.bf-error-rate 0.05
 
-    r DEL p1_bf_add p1_bf_madd p1_bf_ins p1_bf_res
+    r DEL p1_bf_add p1_bf_madd p1_bf_ins p1_bf_res p1_bf_fixed p1_bf_fi
     r BF.ADD p1_bf_add item0
     r BF.MADD p1_bf_madd m0 m1
     r BF.INSERT p1_bf_ins ITEMS i0 i1
     r BF.RESERVE p1_bf_res 0.02 7
+    # NONSCALING keys must have identical DUMP and digest even when master/replica bf-expansion differ
+    r CONFIG SET GeminiBloom.bf-expansion 5
+    r BF.RESERVE p1_bf_fixed 0.01 10 NONSCALING
+    r BF.INSERT p1_bf_fi NONSCALING ITEMS x
 
     # Change master defaults again and update existing keys
     r CONFIG SET GeminiBloom.bf-initial-size 50
@@ -2168,7 +2200,7 @@ test_assert "BF creation parameters replicate and survive AOF replay after confi
 
     if {[r WAIT 1 5000] < 1} { error "Replica did not acknowledge writes" }
 
-    foreach k {p1_bf_add p1_bf_madd p1_bf_ins p1_bf_res} {
+    foreach k {p1_bf_add p1_bf_madd p1_bf_ins p1_bf_res p1_bf_fixed p1_bf_fi} {
       set m_info [r BF.INFO $k]
       set r_info [redis_command $rep_fd BF.INFO $k]
       if {$m_info ne $r_info} {
@@ -2176,6 +2208,9 @@ test_assert "BF creation parameters replicate and survive AOF replay after confi
       }
       if {[r DEBUG DIGEST-VALUE $k] ne [redis_command $rep_fd DEBUG DIGEST-VALUE $k]} {
         error "Replica digest mismatch for $k"
+      }
+      if {[r DUMP $k] ne [redis_command $rep_fd DUMP $k]} {
+        error "Replica DUMP mismatch for $k"
       }
     }
     if {[lindex [redis_command $rep_fd BF.INFO p1_bf_add Capacity] 0] != 20} {
@@ -2211,8 +2246,10 @@ test_assert "BF creation parameters replicate and survive AOF replay after confi
     set fd1 [start_redis_with_conf $conf $p1 $aof_dir]
     set aof_failed [catch {
       redis_command $fd1 CONFIG SET GeminiBloom.bf-initial-size 5
-      redis_command $fd1 CONFIG SET GeminiBloom.bf-expansion 3
+      redis_command $fd1 CONFIG SET GeminiBloom.bf-expansion 5
       redis_command $fd1 BF.ADD bf_aof_k a1
+      redis_command $fd1 BF.INSERT bf_aof_fi NONSCALING ITEMS x
+      set fi_digest_before [redis_command $fd1 DEBUG DIGEST-VALUE bf_aof_fi]
       redis_command $fd1 CONFIG SET GeminiBloom.bf-initial-size 20
       redis_command $fd1 CONFIG SET GeminiBloom.bf-expansion 2
       redis_command $fd1 CONFIG REWRITE
@@ -2226,11 +2263,15 @@ test_assert "BF creation parameters replicate and survive AOF replay after confi
       set cap [lindex [redis_command $fd2 BF.INFO bf_aof_k Capacity] 0]
       set exp [lindex [redis_command $fd2 BF.INFO bf_aof_k Expansion] 0]
       set ex [redis_command $fd2 BF.EXISTS bf_aof_k a1]
+      set fi_digest_after [redis_command $fd2 DEBUG DIGEST-VALUE bf_aof_fi]
       catch {redis_command $fd2 SHUTDOWN NOSAVE}
       close $fd2
       set fd2 ""
-      if {$cap != 5 || $exp != 3 || $ex != 1} {
+      if {$cap != 5 || $exp != 5 || $ex != 1} {
         error "AOF preamble=$preamble replay mismatch: cap=$cap exp=$exp exists=$ex"
+      }
+      if {$fi_digest_before ne $fi_digest_after} {
+        error "AOF preamble=$preamble NONSCALING digest mismatch: $fi_digest_before vs $fi_digest_after"
       }
     } err2 opts2]
     catch {if {$fd1 ne ""} { redis_command $fd1 SHUTDOWN NOSAVE; close $fd1 }}

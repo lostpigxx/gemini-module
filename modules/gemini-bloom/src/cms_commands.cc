@@ -338,7 +338,8 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_ReplyWithSimpleString(ctx, "depth");
   RedisModule_ReplyWithLongLong(ctx, sketch->Depth());
   RedisModule_ReplyWithSimpleString(ctx, "count");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->TotalCount()));
+  RedisModule_ReplyWithLongLong(
+      ctx, static_cast<long long>(std::min(sketch->TotalCount(), kCmsMaxTotalCount)));
   return REDISMODULE_OK;
 }
 

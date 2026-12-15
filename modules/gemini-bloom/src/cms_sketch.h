@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 
@@ -27,6 +29,8 @@ constexpr uint32_t kCmsMaxWidth = 1u << 26;
 constexpr uint32_t kCmsMaxDepth = 256;
 // Bounds total allocation (counters_ array) to 1 GiB (4 bytes/counter).
 constexpr uint64_t kCmsMaxCounters = 1ULL << 28;
+// Maximum totalCount representable in Redis/Valkey signed 64-bit integer replies.
+constexpr uint64_t kCmsMaxTotalCount = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
 
 class CmsSketch {
 public:
@@ -89,9 +93,11 @@ public:
   uint32_t Width() const { return width_; }
   uint32_t Depth() const { return depth_; }
   uint64_t TotalCount() const { return totalCount_; }
-  // For RDB load: populate totalCount_ after the counters array has been
-  // filled in directly (bypassing IncrBy).
-  void SetTotalCount(uint64_t v) { totalCount_ = v; }
+  // For RDB/wire load: populate totalCount_ after the counters array has been
+  // filled in directly (bypassing IncrBy). Clamps legacy snapshots that wrote
+  // values > INT64_MAX so CMS.INFO never returns negative counts and subsequent
+  // positive IncrBy calls reject overflow cleanly.
+  void SetTotalCount(uint64_t v) { totalCount_ = std::min(v, kCmsMaxTotalCount); }
 
   const uint32_t* GetCounterArray() const { return counters_; }
   uint32_t* GetCounterArray() { return counters_; }
