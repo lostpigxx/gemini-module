@@ -1860,6 +1860,126 @@ test_assert "Issue #102 #10: No-op write commands do not invalidate WATCH, real 
   if {$err_caught} { error $err_msg }
 }
 
+# ============================================================
+puts "\n=== Issue #102 Batch C: Lazyfree, RFC 9535, Legacy Multi-Path, Depth 128 ==="
+
+test_assert "Issue #102 #11: UNLINK of large JSON document actually triggers background lazyfree" {
+  set items {}
+  for {set i 0} {$i < 2000} {incr i} {
+    lappend items "{\"id\":$i,\"v\":\"item_$i\"}"
+  }
+  r JSON.SET big_lf $ "\[[join $items ,]\]"
+  set info_before [r INFO memory]
+  set lf_before 0
+  if {[regexp {lazyfreed_objects:(\d+)} $info_before -> cnt]} {
+    set lf_before $cnt
+  }
+  r UNLINK big_lf
+  set lf_after $lf_before
+  for {set w 0} {$w < 30} {incr w} {
+    set info_after [r INFO memory]
+    if {[regexp {lazyfreed_objects:(\d+)} $info_after -> cnt]} {
+      set lf_after $cnt
+    }
+    if {$lf_after > $lf_before} break
+    after 50
+  }
+  if {$lf_after <= $lf_before} {
+    error "Expected lazyfreed_objects to grow after UNLINK of 2000-object doc: before=$lf_before after=$lf_after"
+  }
+}
+
+test_assert "Issue #102 #13: RFC 9535 missing-value and non-numeric <=/>= comparisons" {
+  r JSON.SET rfc_cmp $ {[{},{"a":1},{"a":null},{"a":4}]}
+  set c_ne [r JSON.GET rfc_cmp {$[?(@.a != 1)]}]
+  if {$c_ne ne {[{},{"a":null},{"a":4}]}} {
+    error "Expected missing included for != 1, got $c_ne"
+  }
+  set c_eq [r JSON.GET rfc_cmp {$[?(@.a == @.b)]}]
+  if {$c_eq ne {[{}]}} {
+    error "Expected Nothing == Nothing to match {}, got $c_eq"
+  }
+  r JSON.SET rfc_prim $ {[true,false,null,[1],{"k":2}]}
+  set c_le [r JSON.GET rfc_prim {$[?(@ <= @)]}]
+  set c_ge [r JSON.GET rfc_prim {$[?(@ >= @)]}]
+  if {$c_le ne {[true,false,null,[1],{"k":2}]} || $c_ge ne $c_le} {
+    error "Expected reflexive <= and >= on bool/null/containers, got le=$c_le ge=$c_ge"
+  }
+  r DEL rfc_cmp rfc_prim
+}
+
+test_assert "Issue #102 #14: Multiple recursive descent preserves read multiplicity and deduplicates writes" {
+  r JSON.SET rec_dup $ {{"a":{"a":{"b":1},"b":2}}}
+  set r_get [r JSON.GET rec_dup {$..a..b}]
+  if {$r_get ne {[2,1,1]}} { error "Expected [2,1,1] for $..a..b, got $r_get" }
+  set r_inc [r JSON.NUMINCRBY rec_dup {$..a..b} 10]
+  if {$r_inc ne {[12,11,11]}} { error "Expected [12,11,11] reply, got $r_inc" }
+  set after_inc [r JSON.GET rec_dup]
+  if {$after_inc ne {{"a":{"a":{"b":11},"b":12}}}} {
+    error "Each target should increment once, got $after_inc"
+  }
+
+  r JSON.SET dup_str $ {["ab"]}
+  r JSON.STRAPPEND dup_str {$[0,0]} {"x"}
+  if {[r JSON.GET dup_str] ne {["abx"]}} {
+    error "Duplicate target STRAPPEND should mutate once: [r JSON.GET dup_str]"
+  }
+  r JSON.SET dup_arr $ {{"a":{"a":{"b":[1]}}}}
+  r JSON.ARRAPPEND dup_arr {$..a..b} 2
+  if {[r JSON.GET dup_arr {$.a.a.b}] ne {[[1,2]]}} {
+    error "Duplicate target ARRAPPEND should mutate once: [r JSON.GET dup_arr]"
+  }
+  r DEL rec_dup dup_str dup_arr
+}
+
+test_assert "Issue #102 #15: All-legacy multi-path JSON.GET omits array wrappers while mixed keeps arrays and byte limit" {
+  r JSON.SET mp15 $ {{"a":1,"b":2,"s":"hello world"}}
+  set leg [r JSON.GET mp15 .a .b]
+  if {$leg ne {{".a":1,".b":2}}} {
+    error "Expected {\".a\":1,\".b\":2}, got $leg"
+  }
+  set mix [r JSON.GET mp15 {$.a} .b]
+  if {$mix ne {{"$.a":[1],".b":[2]}}} {
+    error "Expected {\"$.a\":[1],\".b\":[2]} for mixed paths, got $mix"
+  }
+  set jp [r JSON.GET mp15 {$.a} {$.b}]
+  if {$jp ne {{"$.a":[1],"$.b":[2]}}} {
+    error "Expected {\"$.a\":[1],\"$.b\":[2]} for JSONPath, got $jp"
+  }
+  if {![catch {r JSON.GET mp15 .a .missing} err] || ![string match "ERR*" $err]} {
+    error "Expected error for missing legacy multi-path, got $err"
+  }
+  # Reply byte limit enforced for all-legacy multi-path GET
+  r CONFIG SET GeminiJSON.max-reply-bytes 10
+  set lim_err ""
+  set caught [catch {r JSON.GET mp15 .a .s} lim_err]
+  r CONFIG SET GeminiJSON.max-reply-bytes 67108864
+  if {!$caught || ![string match "ERR*limit*" $lim_err]} {
+    error "Expected reply byte limit error on all-legacy multi-path GET, got $lim_err"
+  }
+  r DEL mp15
+}
+
+test_assert "Issue #102 #16: Depth-128 array leaf is addressable via 128 index segments, 129 rejected" {
+  foreach d {127 128} {
+    set doc "[string repeat {[} $d]1[string repeat {]} $d]"
+    set p "\$[string repeat {[0]} $d]"
+    r JSON.SET d128 $ $doc
+    if {[r JSON.DEBUG DEPTH d128 .] != $d} {
+      error "Expected depth $d, got [r JSON.DEBUG DEPTH d128 .]"
+    }
+    set leaf [r JSON.GET d128 $p]
+    if {$leaf ne {[1]}} {
+      error "Failed to address depth-$d leaf: got $leaf"
+    }
+  }
+  set p129 "\$[string repeat {[0]} 129]"
+  if {![catch {r JSON.GET d128 $p129} err] || ![string match "*too many segments*" $err]} {
+    error "Expected too many segments error for 129 selectors, got $err"
+  }
+  r DEL d128
+}
+
 # Cleanup & Summary
 # ============================================================
 

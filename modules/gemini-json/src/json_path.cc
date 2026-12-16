@@ -1830,13 +1830,105 @@ static int CompareUintDouble(uint64_t u, double d) {
   return 0;
 }
 
+static bool EvalValuesEqual(EvalBudget& budget, const EvalValue& lhs, const EvalValue& rhs) {
+  // RFC 9535 Section 2.3.5.2.2: Nothing == Nothing is true; Nothing != JSON null.
+  if (lhs.kind == EvalValue::Kind::kMissing || rhs.kind == EvalValue::Kind::kMissing) {
+    return lhs.kind == EvalValue::Kind::kMissing && rhs.kind == EvalValue::Kind::kMissing;
+  }
+
+  auto IsNumeric = [](EvalValue::Kind k) {
+    return k == EvalValue::Kind::kInteger || k == EvalValue::Kind::kUnsigned ||
+           k == EvalValue::Kind::kNumber;
+  };
+  if (IsNumeric(lhs.kind) && IsNumeric(rhs.kind)) {
+    if ((lhs.kind == EvalValue::Kind::kNumber && std::isnan(lhs.num_val)) ||
+        (rhs.kind == EvalValue::Kind::kNumber && std::isnan(rhs.num_val))) {
+      return false;
+    }
+    if (lhs.kind == EvalValue::Kind::kInteger && rhs.kind == EvalValue::Kind::kInteger) {
+      return lhs.int_val == rhs.int_val;
+    }
+    if (lhs.kind == EvalValue::Kind::kUnsigned && rhs.kind == EvalValue::Kind::kUnsigned) {
+      return lhs.uint_val == rhs.uint_val;
+    }
+    if (lhs.kind == EvalValue::Kind::kInteger && rhs.kind == EvalValue::Kind::kUnsigned) {
+      return CompareIntUint(lhs.int_val, rhs.uint_val) == 0;
+    }
+    if (lhs.kind == EvalValue::Kind::kUnsigned && rhs.kind == EvalValue::Kind::kInteger) {
+      return CompareIntUint(rhs.int_val, lhs.uint_val) == 0;
+    }
+    if (lhs.kind == EvalValue::Kind::kInteger) {
+      return CompareIntDouble(lhs.int_val, rhs.num_val) == 0;
+    }
+    if (rhs.kind == EvalValue::Kind::kInteger) {
+      return CompareIntDouble(rhs.int_val, lhs.num_val) == 0;
+    }
+    if (lhs.kind == EvalValue::Kind::kUnsigned) {
+      return CompareUintDouble(lhs.uint_val, rhs.num_val) == 0;
+    }
+    if (rhs.kind == EvalValue::Kind::kUnsigned) {
+      return CompareUintDouble(rhs.uint_val, lhs.num_val) == 0;
+    }
+    return lhs.num_val == rhs.num_val;
+  }
+
+  if (lhs.kind != rhs.kind) return false;
+  switch (lhs.kind) {
+    case EvalValue::Kind::kNull: return true;
+    case EvalValue::Kind::kBool: return lhs.bool_val == rhs.bool_val;
+    case EvalValue::Kind::kString: return lhs.str_val == rhs.str_val;
+    case EvalValue::Kind::kContainer:
+      return lhs.json_ptr && rhs.json_ptr && lhs.json_ptr->DeepEqual(rhs.json_ptr, &budget);
+    default: return false;
+  }
+}
+
+static bool EvalValuesLess(const EvalValue& lhs, const EvalValue& rhs) {
+  auto IsNumeric = [](EvalValue::Kind k) {
+    return k == EvalValue::Kind::kInteger || k == EvalValue::Kind::kUnsigned ||
+           k == EvalValue::Kind::kNumber;
+  };
+  if (IsNumeric(lhs.kind) && IsNumeric(rhs.kind)) {
+    if ((lhs.kind == EvalValue::Kind::kNumber && std::isnan(lhs.num_val)) ||
+        (rhs.kind == EvalValue::Kind::kNumber && std::isnan(rhs.num_val))) {
+      return false;
+    }
+    if (lhs.kind == EvalValue::Kind::kInteger && rhs.kind == EvalValue::Kind::kInteger) {
+      return lhs.int_val < rhs.int_val;
+    }
+    if (lhs.kind == EvalValue::Kind::kUnsigned && rhs.kind == EvalValue::Kind::kUnsigned) {
+      return lhs.uint_val < rhs.uint_val;
+    }
+    if (lhs.kind == EvalValue::Kind::kInteger && rhs.kind == EvalValue::Kind::kUnsigned) {
+      return CompareIntUint(lhs.int_val, rhs.uint_val) < 0;
+    }
+    if (lhs.kind == EvalValue::Kind::kUnsigned && rhs.kind == EvalValue::Kind::kInteger) {
+      return CompareIntUint(rhs.int_val, lhs.uint_val) > 0;
+    }
+    if (lhs.kind == EvalValue::Kind::kInteger) {
+      return CompareIntDouble(lhs.int_val, rhs.num_val) < 0;
+    }
+    if (rhs.kind == EvalValue::Kind::kInteger) {
+      return CompareIntDouble(rhs.int_val, lhs.num_val) > 0;
+    }
+    if (lhs.kind == EvalValue::Kind::kUnsigned) {
+      return CompareUintDouble(lhs.uint_val, rhs.num_val) < 0;
+    }
+    if (rhs.kind == EvalValue::Kind::kUnsigned) {
+      return CompareUintDouble(rhs.uint_val, lhs.num_val) > 0;
+    }
+    return lhs.num_val < rhs.num_val;
+  }
+  if (lhs.kind == EvalValue::Kind::kString && rhs.kind == EvalValue::Kind::kString) {
+    return lhs.str_val < rhs.str_val;
+  }
+  return false;
+}
+
 static bool CompareEvalValues(EvalBudget& budget, const EvalValue& lhs, FilterOp op,
                               const EvalValue& rhs,
                               const std::shared_ptr<const CompiledRegex>& compiled_re) {
   if (!budget.Charge((lhs.str_val.size() + rhs.str_val.size()) / 64)) return false;
-  if (lhs.kind == EvalValue::Kind::kMissing || rhs.kind == EvalValue::Kind::kMissing) {
-    return false;
-  }
 
   if (op == FilterOp::kRegex) {
     if (lhs.kind != EvalValue::Kind::kString || !compiled_re) {
@@ -1845,78 +1937,33 @@ static bool CompareEvalValues(EvalBudget& budget, const EvalValue& lhs, FilterOp
     return compiled_re->Match(lhs.str_val);
   }
 
-  auto IsNumeric = [](EvalValue::Kind k) {
-    return k == EvalValue::Kind::kInteger || k == EvalValue::Kind::kUnsigned ||
-           k == EvalValue::Kind::kNumber;
-  };
-  bool lhs_num = IsNumeric(lhs.kind);
-  bool rhs_num = IsNumeric(rhs.kind);
-
-  if (lhs_num && rhs_num) {
-    if ((lhs.kind == EvalValue::Kind::kNumber && std::isnan(lhs.num_val)) ||
-        (rhs.kind == EvalValue::Kind::kNumber && std::isnan(rhs.num_val))) {
-      return op == FilterOp::kNe;
+  // RFC 9535 Section 2.3.5.2.2: derive all 6 comparisons from == and <.
+  switch (op) {
+    case FilterOp::kEq: {
+      bool eq = EvalValuesEqual(budget, lhs, rhs);
+      return !budget.exhausted && eq;
     }
-    int cmp = 0;
-    if (lhs.kind == EvalValue::Kind::kInteger && rhs.kind == EvalValue::Kind::kInteger) {
-      cmp = (lhs.int_val < rhs.int_val) ? -1 : (lhs.int_val > rhs.int_val ? 1 : 0);
-    } else if (lhs.kind == EvalValue::Kind::kUnsigned && rhs.kind == EvalValue::Kind::kUnsigned) {
-      cmp = (lhs.uint_val < rhs.uint_val) ? -1 : (lhs.uint_val > rhs.uint_val ? 1 : 0);
-    } else if (lhs.kind == EvalValue::Kind::kInteger && rhs.kind == EvalValue::Kind::kUnsigned) {
-      cmp = CompareIntUint(lhs.int_val, rhs.uint_val);
-    } else if (lhs.kind == EvalValue::Kind::kUnsigned && rhs.kind == EvalValue::Kind::kInteger) {
-      cmp = -CompareIntUint(rhs.int_val, lhs.uint_val);
-    } else if (lhs.kind == EvalValue::Kind::kInteger) {
-      cmp = CompareIntDouble(lhs.int_val, rhs.num_val);
-    } else if (rhs.kind == EvalValue::Kind::kInteger) {
-      cmp = -CompareIntDouble(rhs.int_val, lhs.num_val);
-    } else if (lhs.kind == EvalValue::Kind::kUnsigned) {
-      cmp = CompareUintDouble(lhs.uint_val, rhs.num_val);
-    } else if (rhs.kind == EvalValue::Kind::kUnsigned) {
-      cmp = -CompareUintDouble(rhs.uint_val, lhs.num_val);
-    } else {
-      cmp = (lhs.num_val < rhs.num_val) ? -1 : (lhs.num_val > rhs.num_val ? 1 : 0);
+    case FilterOp::kNe: {
+      bool eq = EvalValuesEqual(budget, lhs, rhs);
+      return !budget.exhausted && !eq;
     }
-    switch (op) {
-      case FilterOp::kEq: return cmp == 0;
-      case FilterOp::kNe: return cmp != 0;
-      case FilterOp::kGt: return cmp > 0;
-      case FilterOp::kGe: return cmp >= 0;
-      case FilterOp::kLt: return cmp < 0;
-      case FilterOp::kLe: return cmp <= 0;
-      default: return false;
+    case FilterOp::kLt:
+      return EvalValuesLess(lhs, rhs);
+    case FilterOp::kLe: {
+      if (EvalValuesLess(lhs, rhs)) return true;
+      bool eq = EvalValuesEqual(budget, lhs, rhs);
+      return !budget.exhausted && eq;
     }
+    case FilterOp::kGt:
+      return EvalValuesLess(rhs, lhs);
+    case FilterOp::kGe: {
+      if (EvalValuesLess(rhs, lhs)) return true;
+      bool eq = EvalValuesEqual(budget, lhs, rhs);
+      return !budget.exhausted && eq;
+    }
+    default:
+      return false;
   }
-
-  if (lhs.kind == EvalValue::Kind::kString && rhs.kind == EvalValue::Kind::kString) {
-    int cmp = lhs.str_val.compare(rhs.str_val);
-    switch (op) {
-      case FilterOp::kEq: return cmp == 0;
-      case FilterOp::kNe: return cmp != 0;
-      case FilterOp::kGt: return cmp > 0;
-      case FilterOp::kGe: return cmp >= 0;
-      case FilterOp::kLt: return cmp < 0;
-      case FilterOp::kLe: return cmp <= 0;
-      default: return false;
-    }
-  }
-
-  if (op == FilterOp::kEq || op == FilterOp::kNe) {
-    bool eq = false;
-    if (lhs.kind == rhs.kind) {
-      switch (lhs.kind) {
-        case EvalValue::Kind::kNull: eq = true; break;
-        case EvalValue::Kind::kBool: eq = (lhs.bool_val == rhs.bool_val); break;
-        case EvalValue::Kind::kContainer:
-          eq = (lhs.json_ptr && rhs.json_ptr && lhs.json_ptr->DeepEqual(rhs.json_ptr, &budget));
-          break;
-        default: break;
-      }
-    }
-    return op == FilterOp::kEq ? eq : !eq;
-  }
-
-  return false;
 }
 
 static bool EvalFilterNode(EvalBudget& budget, const FilterCondition& cond, int32_t node_idx,
@@ -1951,8 +1998,6 @@ struct EvalState {
   const JsonPath& path;
   JsonValue* root;
   MatchVec& results;
-  // Used only when path.has_multi_recursive is true to prevent duplicate visits
-  std::unordered_set<uint64_t> visited_rec;
   EvalBudget& budget;
 };
 
@@ -1966,11 +2011,6 @@ static void EvalRecursive(EvalState& st, size_t seg_idx,
                           int32_t arr_idx, std::string_view obj_key,
                           bool has_obj_key, int depth) {
   if (depth > kMaxJsonDepth || !st.budget.Charge()) return;
-  if (st.path.has_multi_recursive) {
-    uint64_t key = (reinterpret_cast<uintptr_t>(current) * 0x9e3779b97f4a7c15ULL) ^
-                   (static_cast<uint64_t>(seg_idx) * 0xbf58476d1ce4e5b9ULL);
-    if (!st.visited_rec.insert(key).second) return;
-  }
 
   Evaluate(st, seg_idx, current, parent, arr_idx, obj_key, has_obj_key, depth);
 
@@ -2242,8 +2282,14 @@ PathParseResult ParsePath(std::string_view input) {
     }
   }
 
+  // Do not count the synthetic kRoot segment against kMaxPathSegments so that
+  // leaves at depth kMaxJsonDepth (128) are addressable via $ + 128 selectors.
+  auto exceeds_segment_limit = [&]() {
+    return result.path.segments.size() > kMaxPathSegments + 1;
+  };
+
   while (p.HasMore()) {
-    if (result.path.segments.size() >= kMaxPathSegments) {
+    if (result.path.segments.size() >= kMaxPathSegments + 1) {
       result.error = "path has too many segments";
       return result;
     }
@@ -2255,11 +2301,19 @@ PathParseResult ParsePath(std::string_view input) {
         p.Advance();
         result.path.segments.push_back(MakeSeg(PathSegType::kRecursive));
         if (p.HasMore() && p.Peek() == '[') {
+          if (exceeds_segment_limit()) {
+            result.error = "path has too many segments";
+            return result;
+          }
           continue;
         }
         if (p.HasMore() && p.Peek() == '*') {
           p.Advance();
           result.path.segments.push_back(MakeSeg(PathSegType::kWildcard));
+          if (exceeds_segment_limit()) {
+            result.error = "path has too many segments";
+            return result;
+          }
           continue;
         }
         std::string key;
@@ -2299,6 +2353,10 @@ PathParseResult ParsePath(std::string_view input) {
       result.error = "unexpected character in path";
       return result;
     }
+    if (exceeds_segment_limit()) {
+      result.error = "path has too many segments";
+      return result;
+    }
   }
 
   FinalizePathFlags(result.path);
@@ -2324,6 +2382,7 @@ std::vector<PathMatch> EvaluatePath(const JsonPath& path, JsonValue* root, EvalB
 
     int depth = 0;
     for (const auto& seg : path.segments) {
+      if (!budget.Charge()) return results;
       if (seg.type == PathSegType::kRoot) {
         parent = nullptr;
         arr_idx = -1;
@@ -2357,7 +2416,7 @@ std::vector<PathMatch> EvaluatePath(const JsonPath& path, JsonValue* root, EvalB
     return results;
   }
 
-  EvalState st{path, root, results, {}, budget};
+  EvalState st{path, root, results, budget};
   Evaluate(st, 0, root, nullptr, -1, {}, false, 0);
   if (budget.exhausted) results.clear();
   return results;

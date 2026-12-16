@@ -18,7 +18,9 @@ constexpr int kMaxRdbDepth = kMaxJsonDepth;
 // Native array and object lengths are uint32_t. Generic collections grow
 // incrementally and typed arrays validate the full byte string before reserving.
 constexpr uint64_t kMaxRdbCollectionLen = UINT32_MAX;
-constexpr size_t kLazyFreeEffortCutoff = 64;
+// Redis lazyfree.c offloads deletion only when free_effort > LAZYFREE_THRESHOLD (64).
+// Cap traversal at 65 so large documents cross the threshold with O(1) work.
+constexpr size_t kLazyFreeEffortCutoff = 65;
 
 bool HasIoError(RedisModuleIO* rdb) {
   return RedisModule_IsIOError && RedisModule_IsIOError(rdb) != 0;

@@ -687,12 +687,15 @@ TEST(PathEvalTest, FilterRegexAndLargeIntPrecision) {
   JsonValue::Destroy(bigs);
 }
 
-TEST(PathEvalTest, MultiRecursiveDedupAndLruCache) {
+TEST(PathEvalTest, MultiRecursiveMultiplicityAndLruCache) {
   auto* doc = Parse(R"({"a":{"a":{"b":1},"b":2}})");
   auto r = ParsePath("$..a..b");
   ASSERT_EQ(r.error, nullptr);
   auto m = EvaluatePath(r.path, doc);
-  EXPECT_EQ(m.size(), 2u);
+  ASSERT_EQ(m.size(), 3u);
+  EXPECT_EQ(m[0].value->GetInteger(), 2);
+  EXPECT_EQ(m[1].value->GetInteger(), 1);
+  EXPECT_EQ(m[2].value->GetInteger(), 1);
   JsonValue::Destroy(doc);
 
   // Exercise LRU cache beyond 128 entries
@@ -798,9 +801,10 @@ TEST(PathEvalTest, FilterGroupedOrBareAndUnterminatedRegex) {
   ASSERT_EQ(r3.error, nullptr);
   EXPECT_EQ(EvaluatePath(r3.path, doc).size(), 1u);
 
+  // RFC 9535: Nothing != 1 is true (because Nothing == 1 is false)
   auto r4 = ParsePath("$[?(@.missing != 1)]");
   ASSERT_EQ(r4.error, nullptr);
-  EXPECT_EQ(EvaluatePath(r4.path, doc).size(), 0u);
+  EXPECT_EQ(EvaluatePath(r4.path, doc).size(), 3u);
 
   // Unterminated regex literal must be rejected
   auto rbad = ParsePath("$[?(@.a =~ /unterminated)]");
@@ -937,4 +941,145 @@ TEST(PathEvalTest, RegexHandlesEmbeddedNullShortAndLongStrings) {
   EXPECT_EQ(EvaluatePath(r_long_re.path, arr).size(), 1u);
 
   JsonValue::Destroy(arr);
+}
+
+TEST(PathEvalTest, SimplePathChargesEvalBudget) {
+  auto* doc = Parse(R"({"a":{"b":{"x":1}}})");
+  ASSERT_NE(doc, nullptr);
+
+  auto p_hit = ParsePath("$.a.b.x");
+  auto p_miss = ParsePath("$.a.b.none");
+  auto p_wild = ParsePath("$.a.b.*");
+  ASSERT_EQ(p_hit.error, nullptr);
+  ASSERT_EQ(p_miss.error, nullptr);
+  ASSERT_EQ(p_wild.error, nullptr);
+
+  // Small budget (steps=1) must exhaust on both hit and miss simple paths
+  {
+    EvalBudget b;
+    b.steps = 1;
+    b.read_only = true;
+    auto m = EvaluatePath(p_hit.path, doc, b);
+    EXPECT_TRUE(m.empty());
+    EXPECT_TRUE(b.exhausted);
+    EXPECT_EQ(b.steps, 0u);
+  }
+  {
+    EvalBudget b;
+    b.steps = 1;
+    b.read_only = true;
+    auto m = EvaluatePath(p_miss.path, doc, b);
+    EXPECT_TRUE(m.empty());
+    EXPECT_TRUE(b.exhausted);
+    EXPECT_EQ(b.steps, 0u);
+  }
+  {
+    EvalBudget b;
+    b.steps = 1;
+    b.read_only = true;
+    auto m = EvaluatePath(p_wild.path, doc, b);
+    EXPECT_TRUE(m.empty());
+    EXPECT_TRUE(b.exhausted);
+    EXPECT_EQ(b.steps, 0u);
+  }
+
+  // Cumulative budget across multiple simple path evaluations
+  {
+    EvalBudget b;
+    b.steps = 10;
+    b.read_only = true;
+    auto m1 = EvaluatePath(p_hit.path, doc, b);  // 4 segments: $, a, b, x
+    EXPECT_EQ(m1.size(), 1u);
+    EXPECT_FALSE(b.exhausted);
+    EXPECT_EQ(b.steps, 6u);
+
+    auto m2 = EvaluatePath(p_miss.path, doc, b);  // 4 segments: $, a, b, none
+    EXPECT_TRUE(m2.empty());
+    EXPECT_FALSE(b.exhausted);
+    EXPECT_EQ(b.steps, 2u);
+
+    auto m3 = EvaluatePath(p_hit.path, doc, b);  // needs 4 steps, only 2 left
+    EXPECT_TRUE(m3.empty());
+    EXPECT_TRUE(b.exhausted);
+  }
+
+  JsonValue::Destroy(doc);
+}
+
+TEST(PathEvalTest, Rfc9535MissingAndNonNumericComparisons) {
+  auto* objs = Parse(R"([{},{"a":1},{"a":null},{"a":4}])");
+  ASSERT_NE(objs, nullptr);
+
+  auto r_ne = ParsePath("$[?(@.a != 1)]");
+  ASSERT_EQ(r_ne.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_ne.path, objs).size(), 3u);  // {}, {"a":null}, {"a":4}
+
+  auto r_mm = ParsePath("$[?(@.a == @.b)]");
+  ASSERT_EQ(r_mm.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_mm.path, objs).size(), 1u);  // {} only (Nothing == Nothing, null != Nothing)
+
+  auto r_mn = ParsePath("$[?(@.a == null)]");
+  ASSERT_EQ(r_mn.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_mn.path, objs).size(), 1u);  // {"a":null} only
+
+  auto r_le_mm = ParsePath("$[?(@.a <= @.b)]");
+  ASSERT_EQ(r_le_mm.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_le_mm.path, objs).size(), 1u);  // {} via Nothing == Nothing
+
+  JsonValue::Destroy(objs);
+
+  auto* prims = Parse(R"([true,false,null,[1,2],{"k":"v"}])");
+  ASSERT_NE(prims, nullptr);
+
+  auto r_le = ParsePath("$[?(@ <= @)]");
+  ASSERT_EQ(r_le.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_le.path, prims).size(), 5u);
+
+  auto r_ge = ParsePath("$[?(@ >= @)]");
+  ASSERT_EQ(r_ge.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_ge.path, prims).size(), 5u);
+
+  auto r_lt = ParsePath("$[?(@ < @)]");
+  ASSERT_EQ(r_lt.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_lt.path, prims).size(), 0u);
+
+  auto r_tf = ParsePath("$[?(true <= false)]");
+  ASSERT_EQ(r_tf.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_tf.path, prims).size(), 0u);
+
+  JsonValue::Destroy(prims);
+}
+
+TEST(PathEvalTest, Depth128LeafAddressableAnd129Rejected) {
+  auto make_nested = [](int depth) {
+    std::string s(static_cast<size_t>(depth), '[');
+    s += "1";
+    s.append(static_cast<size_t>(depth), ']');
+    return s;
+  };
+  auto make_path = [](int depth) {
+    std::string p = "$";
+    for (int i = 0; i < depth; i++) p += "[0]";
+    return p;
+  };
+
+  for (int d : {127, 128}) {
+    auto* doc = Parse(make_nested(d).c_str());
+    ASSERT_NE(doc, nullptr);
+    auto r = ParsePath(make_path(d));
+    ASSERT_EQ(r.error, nullptr) << "depth=" << d;
+    auto m = EvaluatePath(r.path, doc);
+    ASSERT_EQ(m.size(), 1u) << "depth=" << d;
+    EXPECT_EQ(m[0].value->GetInteger(), 1);
+    EXPECT_EQ(m[0].depth, d);
+    JsonValue::Destroy(doc);
+  }
+
+  auto r129 = ParsePath(make_path(129));
+  EXPECT_NE(r129.error, nullptr);
+
+  // Double-segment '..a' must not bypass the 128-selector cap either
+  std::string rec_over = "$";
+  for (int i = 0; i < 65; i++) rec_over += "..a";  // 130 non-root segments
+  EXPECT_NE(ParsePath(rec_over).error, nullptr);
 }

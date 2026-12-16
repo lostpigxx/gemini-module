@@ -175,6 +175,11 @@ struct MatchLocHash {
   }
 };
 
+static MatchLocKey MakeMatchLoc(const PathMatch& m) {
+  return MatchLocKey{m.parent, m.has_object_key, m.array_index,
+                     m.has_object_key ? m.object_key : std::string()};
+}
+
 // Deduplicate matches by document location, prune descendants of already-matched
 // containers (which prevents Use-After-Free when mutating/deleting overlapping
 // recursive paths such as $..*, without unboxing typed numeric arrays), and sort
@@ -545,22 +550,40 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return REDISMODULE_OK;
   }
 
-  // Multiple paths: zero-copy streaming { path: [results] }
+  // Multiple paths:
+  // - All legacy paths: { path: value, ... } (or error if a requested path is missing)
+  // - All JSONPath or mixed: { path: [matches...], ... }
   std::vector<std::vector<const JsonValue*>> all_ptrs(path_args.size());
   std::vector<NamedMatchList> lists(path_args.size());
+  bool all_legacy = true;
   for (size_t idx = 0; idx < path_args.size(); idx++) {
     const char* err = nullptr;
     const JsonPath* path = ParsePathCached(path_args[idx], &err);
     if (!path) {
       return ReplyPathError(ctx, err);
     }
+    if (!path->is_legacy) all_legacy = false;
     auto matches = EvaluatePath(*path, root, budget);
     if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
     all_ptrs[idx].reserve(matches.size());
     for (const auto& m : matches) all_ptrs[idx].push_back(m.value);
     lists[idx] = {path_args[idx], all_ptrs[idx].data(), all_ptrs[idx].size()};
   }
-  auto json = JsonSerializeObjectOfArrays(lists.data(), lists.size(), opts);
+  std::string json;
+  if (all_legacy) {
+    std::vector<NamedValue> values;
+    values.reserve(path_args.size());
+    for (size_t idx = 0; idx < path_args.size(); idx++) {
+      if (all_ptrs[idx].empty()) {
+        std::string msg = "ERR Path '" + std::string(path_args[idx]) + "' does not exist";
+        return RedisModule_ReplyWithError(ctx, msg.c_str());
+      }
+      values.push_back({path_args[idx], all_ptrs[idx][0]});
+    }
+    json = JsonSerializeObjectOfValues(values.data(), values.size(), opts);
+  } else {
+    json = JsonSerializeObjectOfArrays(lists.data(), lists.size(), opts);
+  }
   if (json.empty()) return RedisModule_ReplyWithError(ctx, kReplyLimit);
   RedisModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
   return REDISMODULE_OK;
@@ -724,24 +747,22 @@ static int CmdArrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     return matches[a].depth > matches[b].depth;
   });
 
-  size_t last_arr_pos = order.size();
-  for (size_t p = 0; p < order.size(); p++) {
-    if (matches[order[p]].value->IsArray()) last_arr_pos = p;
-  }
-
   std::vector<int64_t> reply_lens(matches.size(), -1);
+  std::unordered_map<MatchLocKey, int64_t, MatchLocHash> done_locs;
   bool changed = false;
   for (size_t p = 0; p < order.size(); p++) {
     size_t idx = order[p];
     auto& m = matches[idx];
     if (!m.value->IsArray()) continue;
-    if (p == last_arr_pos) {
-      for (auto* v : values) m.value->ArrayAppend(v);
-      values.clear();
-    } else {
-      for (auto* v : values) m.value->ArrayAppend(v->Clone());
+    MatchLocKey loc = MakeMatchLoc(m);
+    if (auto it = done_locs.find(loc); it != done_locs.end()) {
+      reply_lens[idx] = it->second;
+      continue;
     }
-    reply_lens[idx] = static_cast<int64_t>(m.value->ArrayLen());
+    for (auto* v : values) m.value->ArrayAppend(v->Clone());
+    int64_t new_len = static_cast<int64_t>(m.value->ArrayLen());
+    done_locs.emplace(std::move(loc), new_len);
+    reply_lens[idx] = new_len;
     changed = true;
   }
   for (auto* v : values) JsonValue::Destroy(v);
@@ -972,16 +993,23 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     int64_t len = 0;
   };
   std::vector<InsertReply> replies(matches.size());
+  std::unordered_map<MatchLocKey, InsertReply, MatchLocHash> done_locs;
 
   bool changed = false;
   for (size_t pos : order) {
     auto& m = matches[pos];
     if (!m.value->IsArray()) continue;
+    MatchLocKey loc = MakeMatchLoc(m);
+    if (auto it = done_locs.find(loc); it != done_locs.end()) {
+      replies[pos] = it->second;
+      continue;
+    }
     auto* arr = m.value;
     int64_t len = static_cast<int64_t>(arr->ArrayLen());
     int64_t idx = index_arg < 0 ? index_arg + len : index_arg;
     if (idx < 0 || idx > len) {
       replies[pos].kind = InsertReplyKind::kErr;
+      done_locs.emplace(std::move(loc), replies[pos]);
       continue;
     }
     for (size_t i = 0; i < values.size(); i++) {
@@ -991,6 +1019,7 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     }
     replies[pos].kind = InsertReplyKind::kLen;
     replies[pos].len = static_cast<int64_t>(arr->ArrayLen());
+    done_locs.emplace(std::move(loc), replies[pos]);
     changed = true;
   }
   for (auto* v : values) JsonValue::Destroy(v);
@@ -1110,14 +1139,29 @@ static int CmdArrPop(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   std::vector<std::string> replies(matches.size());
   std::vector<bool> has_reply(matches.size(), false);
+  std::unordered_map<MatchLocKey, std::pair<bool, std::string>, MatchLocHash> done_locs;
   bool changed = false;
   for (size_t idx : order) {
     auto& m = matches[idx];
-    if (!m.value->IsArray() || m.value->ArrayLen() == 0) continue;
+    if (!m.value->IsArray()) continue;
+    MatchLocKey loc = MakeMatchLoc(m);
+    if (auto it = done_locs.find(loc); it != done_locs.end()) {
+      has_reply[idx] = it->second.first;
+      replies[idx] = it->second.second;
+      continue;
+    }
+    if (m.value->ArrayLen() == 0) {
+      done_locs.emplace(std::move(loc), std::make_pair(false, std::string()));
+      continue;
+    }
     auto* popped = PopResolved(m.value);
-    if (!popped) continue;
+    if (!popped) {
+      done_locs.emplace(std::move(loc), std::make_pair(false, std::string()));
+      continue;
+    }
     replies[idx] = JsonSerialize(popped);
     has_reply[idx] = true;
+    done_locs.emplace(std::move(loc), std::make_pair(true, replies[idx]));
     JsonValue::Destroy(popped);
     changed = true;
   }
@@ -1190,12 +1234,20 @@ static int CmdArrTrim(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   });
 
   std::vector<long long> new_lens(matches.size(), -1);
+  std::unordered_map<MatchLocKey, long long, MatchLocHash> done_locs;
   bool changed = false;
   for (size_t idx : order) {
     auto& m = matches[idx];
     if (!m.value->IsArray()) continue;
+    MatchLocKey loc = MakeMatchLoc(m);
+    if (auto it = done_locs.find(loc); it != done_locs.end()) {
+      new_lens[idx] = it->second;
+      continue;
+    }
     TrimResolved(m.value);
-    new_lens[idx] = static_cast<long long>(m.value->ArrayLen());
+    long long nlen = static_cast<long long>(m.value->ArrayLen());
+    done_locs.emplace(std::move(loc), nlen);
+    new_lens[idx] = nlen;
     changed = true;
   }
 
@@ -1269,14 +1321,24 @@ static int CmdStrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   }
 
   RedisModule_ReplyWithArray(ctx, matches.size());
+  std::unordered_map<MatchLocKey, long long, MatchLocHash> done_locs;
   bool changed = false;
   for (auto& m : matches) {
     if (!m.value->IsString()) { RedisModule_ReplyWithNull(ctx); continue; }
+    MatchLocKey loc = MakeMatchLoc(m);
+    if (auto it = done_locs.find(loc); it != done_locs.end()) {
+      if (it->second < 0) RedisModule_ReplyWithNull(ctx);
+      else RedisModule_ReplyWithLongLong(ctx, it->second);
+      continue;
+    }
     if (!m.value->StringAppend(append_sv)) {
+      done_locs.emplace(std::move(loc), -1);
       RedisModule_ReplyWithNull(ctx);
       continue;
     }
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(m.value->GetString().size()));
+    long long nlen = static_cast<long long>(m.value->GetString().size());
+    done_locs.emplace(std::move(loc), nlen);
+    RedisModule_ReplyWithLongLong(ctx, nlen);
     changed = true;
   }
   JsonValue::Destroy(append_val);
@@ -1458,6 +1520,7 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   }
 
   std::string reply = "[";
+  std::unordered_set<MatchLocKey, MatchLocHash> written_locs;
   bool changed = false;
   for (size_t i = 0; i < matches.size(); i++) {
     if (i > 0) reply += ",";
@@ -1466,6 +1529,10 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
       continue;
     }
     reply += JsonSerialize(computed[i]);
+    if (!written_locs.insert(MakeMatchLoc(matches[i])).second) {
+      JsonValue::Destroy(computed[i]);
+      continue;
+    }
     if (matches[i].parent) {
       SetAtMatch(matches[i], computed[i]);
     } else if (!ReplaceRootKeepingTTL(key, computed[i])) {
@@ -1545,11 +1612,16 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   }
 
   std::string reply = "[";
+  std::unordered_set<MatchLocKey, MatchLocHash> written_locs;
   bool changed = false;
   for (size_t i = 0; i < matches.size(); i++) {
     if (i > 0) reply += ",";
     if (!computed[i]) { reply += "null"; continue; }
     reply += JsonSerialize(computed[i]);
+    if (!written_locs.insert(MakeMatchLoc(matches[i])).second) {
+      JsonValue::Destroy(computed[i]);
+      continue;
+    }
     if (matches[i].parent) {
       SetAtMatch(matches[i], computed[i]);
     } else if (!ReplaceRootKeepingTTL(key, computed[i])) {
@@ -1853,10 +1925,15 @@ static int CmdToggle(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModule_ReplyWithArray(ctx, matches.size());
+  std::unordered_set<MatchLocKey, MatchLocHash> written_locs;
   bool changed = false;
   for (size_t i = 0; i < matches.size(); i++) {
     if (target_vals[i] < 0) { RedisModule_ReplyWithNull(ctx); continue; }
     bool toggled = (target_vals[i] == 1);
+    if (!written_locs.insert(MakeMatchLoc(matches[i])).second) {
+      RedisModule_ReplyWithLongLong(ctx, toggled ? 1 : 0);
+      continue;
+    }
     auto* new_val = JsonValue::CreateBool(toggled);
     if (matches[i].parent) {
       SetAtMatch(matches[i], new_val);

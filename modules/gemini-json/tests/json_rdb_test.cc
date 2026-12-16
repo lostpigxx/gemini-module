@@ -665,8 +665,15 @@ TEST(JsonModuleTypeTest, FreeEffortBoundedCutoffAndDefragLargeTree) {
                     JsonValue::CreateInteger(i));
   }
 
-  // FreeEffort must cut off at 64 instead of traversing all ~2000 nodes
-  EXPECT_EQ(FreeEffortJson2(nullptr, root), 64u);
+  // FreeEffort must cross Redis LAZYFREE_THRESHOLD (64) and cut off at 65 instead of traversing all ~2000 nodes
+  EXPECT_GT(FreeEffortJson2(nullptr, root), 64u);
+  EXPECT_EQ(FreeEffortJson2(nullptr, root), 65u);
+
+  // Contiguous typed numeric array stays low-cost (single buffer free)
+  auto* typed = JsonValue::CreateArray();
+  for (int i = 0; i < 1000; i++) typed->ArrayAppendInt(i);
+  EXPECT_EQ(FreeEffortJson2(nullptr, typed), 1u);
+  JsonValue::Destroy(typed);
 
   auto* snapshot = root->Clone();
   void* ptr = root;

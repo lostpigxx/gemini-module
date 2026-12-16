@@ -495,6 +495,15 @@ TEST(JsonSerializeTest, ZeroCopyArrayAndObjectOfArrays) {
     {"$.c", c_items, 1},
   };
   EXPECT_EQ(JsonSerializeObjectOfArrays(lists, 2), R"({"$.a":[1],"$.c":["hi"]})");
+
+  NamedValue vals[] = {
+    {".a", doc->ObjectGet("a")},
+    {".c", doc->ObjectGet("c")},
+  };
+  EXPECT_EQ(JsonSerializeObjectOfValues(vals, 2), R"({".a":1,".c":"hi"})");
+  SerializeOptions small_limit{};
+  small_limit.byte_limit = 8;
+  EXPECT_TRUE(JsonSerializeObjectOfValues(vals, 2, small_limit).empty());
   JsonValue::Destroy(doc);
 }
 

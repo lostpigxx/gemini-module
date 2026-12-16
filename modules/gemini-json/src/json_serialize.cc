@@ -328,3 +328,29 @@ std::string JsonSerializeObjectOfArrays(const NamedMatchList* lists, size_t coun
   if (w.overflow) result.clear();
   return result;
 }
+
+std::string JsonSerializeObjectOfValues(const NamedValue* items, size_t count,
+                                        const SerializeOptions& opts) {
+  std::string result;
+  result.reserve(std::min(count * 64 + 16, opts.byte_limit));
+  Writer w{result, opts};
+  if (count == 0) {
+    w.Append("{}", 2);
+    if (w.overflow) result.clear();
+    return result;
+  }
+  w.Push('{');
+  w.depth++;
+  for (size_t i = 0; i < count && !w.overflow; i++) {
+    if (i > 0) w.Push(',');
+    w.WriteIndent();
+    w.WriteString(items[i].name.data(), static_cast<uint32_t>(items[i].name.size()));
+    w.WriteColon();
+    w.WriteValue(items[i].value);
+  }
+  w.depth--;
+  w.WriteIndent();
+  w.Push('}');
+  if (w.overflow) result.clear();
+  return result;
+}
