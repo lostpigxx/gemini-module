@@ -4,10 +4,44 @@
 
 #ifdef REDIS_BITMAP_TESTING
 
-inline void* RMAlloc(size_t n) { return std::malloc(n); }
-inline void* RMCalloc(size_t count, size_t size) { return std::calloc(count, size); }
-inline void* RMRealloc(void* p, size_t n) { return std::realloc(p, n); }
+#include <atomic>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#elif defined(__linux__)
+#include <malloc.h>
+#endif
+
+inline std::atomic<uint64_t>& RMTestAllocCalls() {
+  static std::atomic<uint64_t> count{0};
+  return count;
+}
+
+inline void* RMAlloc(size_t n) {
+  RMTestAllocCalls().fetch_add(1, std::memory_order_relaxed);
+  return std::malloc(n);
+}
+inline void* RMCalloc(size_t count, size_t size) {
+  RMTestAllocCalls().fetch_add(1, std::memory_order_relaxed);
+  return std::calloc(count, size);
+}
+inline void* RMRealloc(void* p, size_t n) {
+  RMTestAllocCalls().fetch_add(1, std::memory_order_relaxed);
+  return std::realloc(p, n);
+}
 inline void RMFree(void* p) { std::free(p); }
+
+inline size_t RMMallocSize(const void* p, size_t fallback) {
+  if (!p) return 0;
+#ifdef __APPLE__
+  size_t usable = malloc_size(p);
+  return usable > fallback ? usable : fallback;
+#elif defined(__linux__)
+  size_t usable = malloc_usable_size(const_cast<void*>(p));
+  return usable > fallback ? usable : fallback;
+#else
+  return fallback;
+#endif
+}
 
 #else
 
@@ -29,5 +63,14 @@ inline void* RMAlloc(size_t n) { return RedisModule_Alloc(n); }
 inline void* RMCalloc(size_t count, size_t size) { return RedisModule_Calloc(count, size); }
 inline void* RMRealloc(void* p, size_t n) { return RedisModule_Realloc(p, n); }
 inline void RMFree(void* p) { RedisModule_Free(p); }
+
+inline size_t RMMallocSize(const void* p, size_t fallback) {
+  if (!p) return 0;
+  if (RedisModule_MallocSize) {
+    size_t usable = RedisModule_MallocSize(const_cast<void*>(p));
+    if (usable > 0) return usable;
+  }
+  return fallback;
+}
 
 #endif

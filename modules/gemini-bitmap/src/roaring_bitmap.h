@@ -11,15 +11,23 @@ namespace gemini_bitmap {
 struct BitmapStat {
   uint64_t cardinality = 0;
   uint32_t bit_width = 32;  // 32 or 64
-  uint32_t num_shards = 0;
-  uint32_t containers_array = 0;
-  uint32_t containers_bitset = 0;
-  uint32_t containers_run = 0;
+  uint64_t num_shards = 0;
+  uint64_t containers_array = 0;
+  uint64_t containers_bitset = 0;
+  uint64_t containers_run = 0;
   size_t memory_bytes = 0;
   bool has_min_max = false;
   uint64_t min_val = 0;
   uint64_t max_val = 0;
 };
+
+// Pure unsigned half-open upper bound for reverse iteration over sorted keys.
+// Given lower_bound index `lb_idx` in [0, count] and whether `lb_idx` is an exact match,
+// returns `end` in [0, count] so reverse iteration visits `end - 1` down to `0` without signed narrowing.
+inline uint32_t ReverseRangeUpperBound(uint32_t lb_idx, uint32_t count, bool exact_match) {
+  if (exact_match && lb_idx < count) return lb_idx + 1;
+  return lb_idx < count ? lb_idx : count;
+}
 
 struct HighShard {
   uint32_t high32;
@@ -53,8 +61,9 @@ class RoaringBitmap {
   uint32_t HighShardCount() const { return high_size_; }
   const HighShard& HighShardAt(uint32_t idx) const { return high_shards_[idx]; }
 
-  // Bulk construction helper (strictly increasing high32 > 0, non-empty shard).
+  // Bulk construction helpers (strictly increasing (high32, key16), non-empty shard/container).
   void AppendHighShard(uint32_t high32, Roaring32&& shard);
+  void AppendSortedContainer(uint32_t high32, uint16_t key16, Container&& c);
   void RecomputeCardinality();
 
   // Point & range mutations
@@ -83,11 +92,14 @@ class RoaringBitmap {
             std::vector<uint64_t>* out, uint64_t* next_cursor) const;
 
   // Optimization, stats & RedisModule helpers
-  void Optimize();
-  size_t MemoryUsage() const;
+  bool Optimize();
+  size_t MemoryUsage(bool self_heap_allocated = false) const;
   size_t FreeEffort() const;
-  BitmapStat GetStat() const;
+  BitmapStat GetStat(bool self_heap_allocated = false) const;
   void Defrag(DefragAllocFn fn, void* ctx);
+  // Time-budgeted incremental defragmentation using a stateless (high32, key16) cursor.
+  // Returns true if complete (*cursor reset to 0), false if yielded early (*cursor != 0).
+  bool DefragStep(DefragAllocFn fn, DefragShouldStopFn should_stop, void* ctx, uint64_t* cursor);
 
  private:
   template <class Visit>

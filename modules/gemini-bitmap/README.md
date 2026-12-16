@@ -6,7 +6,7 @@ Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Redis 7** (7.2.
 
 - **Adaptive 64-bit Roaring Architecture**: zero-overhead inline 32-bit fast path (`high32 == 0`) with seamless on-demand 64-bit sharding (`0 .. 2^64 - 1`).
 - **3-Container Adaptive Compression**: `Array` (sparse, $\le 4096$), `Bitset` (dense, 8 KB SIMD-accelerated), and `Run` (RLE, 4 bytes per contiguous range).
-- **Zero-Materialization Analytics**: `RB.OPCARD`, `RB.INTERSECTS`, `RB.SUBSET`, `RB.JACCARD` compute set analytics directly in memory with ARM64 NEON / x86-64 runtime CPUID AVX2 fused bitset popcount — no destination key allocation or write amplification.
+- **Zero-Materialization Analytics**: `RB.OPCARD`, `RB.INTERSECTS`, `RB.SUBSET`, `RB.JACCARD` compute set analytics directly in memory with ARM64 NEON / x86-64 runtime CPUID AVX2 fused bitset popcount — 2-way queries allocate no workspace, and 3+-way `RB.OPCARD` streams shard/container merges through a reusable single-container (8 KB) scratch buffer with no intermediate bitmap materialization.
 - **Native Redis 7 & Valkey 9**: single `.so` exporting `RedisModule_OnLoad` + `ValkeyModule_OnLoad`, private binary RDB (`GmBitmap-`), chunked AOF rewrite (`RB.LOADCHUNK`), `KeySpecs`, `mem_usage2`, `copy2`, `defrag`, and canonical `DEBUG DIGEST`.
 
 > **RESP 64-bit Integer Note**: Because RESP2/RESP3 integers are signed 64-bit (`int64_t`), offsets and return values `<= 2^63 - 1` are returned as RESP Integers while values in `[2^63, 2^64 - 1]` are automatically returned as decimal Bulk Strings.
@@ -19,6 +19,7 @@ Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Redis 7** (7.2.
 > - `DIFF` and `ANDNOT` subtract the union of the remaining inputs from the first. Replace legacy `DIFF1` calls with `DIFF` before upgrading. Only replay of old writes accepts the old alias.
 > - `RB.OP` and `RB.IMPORT` unconditionally overwrite `dest` regardless of its previous type (matching native `BITOP` / `SUNIONSTORE`).
 > - `RB.OPTIMIZE` compacts local container representations in place without changing logical content or `DEBUG DIGEST`, and is intentionally not replicated.
+> - `INFO GeminiBitmap` persistence fields: `rdb_saves`, `aof_rewrites`, `rdb_last_bgsave_status`, `aof_last_bgrewrite_status`, and `aof_rewrites_consecutive_failures` mirror the server's `INFO persistence` job counters in the parent process (including background `BGSAVE`/`BGREWRITEAOF`). `rdb_keys_saved_in_process` and `aof_keys_rewritten_in_process` count per-key module serialization callbacks executed in the main process only (e.g., foreground `SAVE`, `DUMP`, `MIGRATE`); forked child updates are not propagated back to the parent.
 
 ## Commands
 

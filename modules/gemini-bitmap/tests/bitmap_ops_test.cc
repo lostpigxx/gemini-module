@@ -1,4 +1,5 @@
 #include "bitmap_ops.h"
+#include "rm_alloc.h"
 
 #include <gtest/gtest.h>
 
@@ -149,4 +150,53 @@ TEST(BitmapOpsTest, HeapMergeManyWayOrAndXorWithCancellation) {
   EXPECT_EQ(x_one->Cardinality(), owned[7].Cardinality());
   EXPECT_EQ(BitmapXorCard(*x_one, owned[7]), 0U);
   DestroyBitmap(x_one);
+}
+
+TEST(BitmapOpsTest, MultiWayOpCardAvoidsBitmapMaterialization) {
+  // Repro from Issue #103 #2: 1024 full containers in A, [4096..65535] in B,
+  // plus additional Bitset/Array/Run & 64-bit inputs, missing keys, and duplicates.
+  RoaringBitmap a, b, c, d, empty;
+  for (uint64_t k = 0; k < 1024; k++) {
+    uint64_t base = k << 16;
+    a.AddRange(base, base + 65535);
+    b.AddRange(base + 4096, base + 65535);
+    if ((k & 1) == 0) {
+      for (uint64_t j = 0; j < 200; j++) c.Add(base + j * 17);
+    } else {
+      for (uint64_t j = 0; j < 10000; j += 2) c.Add(base + j);
+    }
+    if ((k % 3) == 0) d.AddRange(base + 1000, base + 5000);
+  }
+  a.AddRange((5ULL << 32), (5ULL << 32) + 70000);
+  b.AddRange((5ULL << 32) + 1000, (5ULL << 32) + 60000);
+  c.AddRange((5ULL << 32) + 500, (5ULL << 32) + 20000);
+  d.Add((5ULL << 32) + 1500);
+  d.Add((9ULL << 32) + 42);
+
+  const std::vector<std::vector<const RoaringBitmap*>> input_sets = {
+      {&a, &b, nullptr},
+      {&a, &b, &empty},
+      {&a, &b, &a},
+      {&a, &b, &b, nullptr},
+      {&a, &b, &c},
+      {&a, &b, &c, &d},
+      {&c, &a, &b, &d, nullptr, &empty},
+      {&a, &a, &a},
+      {nullptr, &empty, nullptr},
+  };
+
+  for (const auto& inputs : input_sets) {
+    for (BitmapOpType op : {BitmapOpType::kAnd, BitmapOpType::kOr, BitmapOpType::kXor,
+                            BitmapOpType::kSymDiff, BitmapOpType::kDiff, BitmapOpType::kAndOr}) {
+      RoaringBitmap* mat = BitmapMultiOp(op, inputs);
+      uint64_t expected = mat->Cardinality();
+      DestroyBitmap(mat);
+
+      uint64_t before = RMTestAllocCalls().load(std::memory_order_relaxed);
+      uint64_t got = BitmapMultiOpCard(op, inputs);
+      uint64_t after = RMTestAllocCalls().load(std::memory_order_relaxed);
+      EXPECT_EQ(got, expected);
+      EXPECT_EQ(after - before, 0U);
+    }
+  }
 }

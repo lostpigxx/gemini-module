@@ -31,8 +31,10 @@ struct BitmapModuleMetrics {
   std::atomic<uint64_t> exports_executed{0};
   std::atomic<uint64_t> loadchunks_executed{0};
   std::atomic<uint64_t> rdb_loads{0};
-  std::atomic<uint64_t> rdb_saves{0};
-  std::atomic<uint64_t> aof_rewrites{0};
+  // Per-key serialization callbacks executed in the current process only
+  // (e.g. foreground SAVE, DUMP/MIGRATE; forked child BGSAVE/BGREWRITEAOF updates do not propagate).
+  std::atomic<uint64_t> rdb_keys_saved_in_process{0};
+  std::atomic<uint64_t> aof_keys_rewritten_in_process{0};
 };
 
 struct BitmapModuleConfig {

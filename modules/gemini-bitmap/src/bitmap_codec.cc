@@ -186,12 +186,52 @@ size_t EstimateContainerEncodedBytes(const Container& c) {
 
 }  // namespace
 
+bool EncodeBitmapHeader(std::string* out, uint64_t num_shards) {
+  if (!out || num_shards > kMaxBitmapShards) return false;
+  PutU32(out, kBitmapWireMagic);
+  if (num_shards <= UINT32_MAX) {
+    PutU8(out, kBitmapWireVersion);
+    PutU32(out, static_cast<uint32_t>(num_shards));
+  } else {
+    PutU8(out, kBitmapWireVersionV2);
+    PutU64(out, num_shards);
+  }
+  return true;
+}
+
+bool DecodeBitmapHeader(const char* data, size_t len, uint8_t* out_ver,
+                        uint64_t* out_num_shards, size_t* out_header_bytes) {
+  Reader r(data, len);
+  uint32_t magic = 0;
+  uint8_t ver = 0;
+  if (!r.GetU32(&magic) || magic != kBitmapWireMagic) return false;
+  if (!r.GetU8(&ver)) return false;
+
+  uint64_t num_shards = 0;
+  size_t header_bytes = 0;
+  if (ver == kBitmapWireVersion) {
+    uint32_t ns32 = 0;
+    if (!r.GetU32(&ns32)) return false;
+    num_shards = ns32;
+    header_bytes = 9;
+  } else if (ver == kBitmapWireVersionV2) {
+    if (!r.GetU64(&num_shards)) return false;
+    if (num_shards > kMaxBitmapShards) return false;
+    header_bytes = 13;
+  } else {
+    return false;
+  }
+
+  if (out_ver) *out_ver = ver;
+  if (out_num_shards) *out_num_shards = num_shards;
+  if (out_header_bytes) *out_header_bytes = header_bytes;
+  return true;
+}
+
 std::string EncodeBitmap(const RoaringBitmap& bm) {
   std::string out;
-  PutU32(&out, kBitmapWireMagic);
-  PutU8(&out, kBitmapWireVersion);
-  uint32_t num_shards = (bm.LowShard().Empty() ? 0 : 1) + bm.HighShardCount();
-  PutU32(&out, num_shards);
+  uint64_t num_shards = ComputeTotalShardCount(!bm.LowShard().Empty(), bm.HighShardCount());
+  EncodeBitmapHeader(&out, num_shards);
   if (!bm.LowShard().Empty()) {
     EncodeShard(&out, 0, bm.LowShard());
   }
@@ -202,13 +242,12 @@ std::string EncodeBitmap(const RoaringBitmap& bm) {
 }
 
 RoaringBitmap* DecodeBitmap(const char* data, size_t len) {
-  Reader r(data, len);
-  uint32_t magic = 0;
   uint8_t ver = 0;
-  uint32_t num_shards = 0;
-  if (!r.GetU32(&magic) || magic != kBitmapWireMagic) return nullptr;
-  if (!r.GetU8(&ver) || ver != kBitmapWireVersion) return nullptr;
-  if (!r.GetU32(&num_shards)) return nullptr;
+  uint64_t num_shards = 0;
+  size_t header_bytes = 0;
+  if (!DecodeBitmapHeader(data, len, &ver, &num_shards, &header_bytes)) return nullptr;
+
+  Reader r(data + header_bytes, len - header_bytes);
   // Minimum valid encoded shard: high32(4) + n_containers(4) + key16(2) +
   // tag(1) + cnt_m1(2) + 1*uint16(2) = 15 bytes.
   constexpr size_t kMinEncodedShardBytes = 15;
@@ -219,7 +258,7 @@ RoaringBitmap* DecodeBitmap(const char* data, size_t len) {
   auto* bm = new (mem) RoaringBitmap();
 
   uint32_t prev_high = 0;
-  for (uint32_t s = 0; s < num_shards; s++) {
+  for (uint64_t s = 0; s < num_shards; s++) {
     uint32_t high32 = 0;
     uint32_t n_containers = 0;
     if (!r.GetU32(&high32) || !r.GetU32(&n_containers)) {
@@ -270,28 +309,31 @@ RoaringBitmap* DecodeBitmap(const char* data, size_t len) {
   return bm;
 }
 
-std::vector<std::string> EncodeBitmapChunks(const RoaringBitmap& bm, size_t max_chunk_bytes) {
-  std::vector<std::string> chunks;
+void EncodeBitmapChunksStream(const RoaringBitmap& bm, size_t max_chunk_bytes,
+                              ChunkEmitFn emit_fn, void* user_data) {
+  if (!emit_fn) return;
   if (max_chunk_bytes < 16384) max_chunk_bytes = 16384;
 
-  auto start_chunk = [&](bool reset) -> std::string {
-    std::string buf;
-    PutU32(&buf, kBitmapWireMagic);
-    PutU8(&buf, kBitmapWireVersion);
-    PutU8(&buf, reset ? kChunkFlagReset : 0);
-    return buf;
+  std::string cur;
+  auto reset_chunk = [&](bool reset_flag) {
+    cur.clear();
+    PutU32(&cur, kBitmapWireMagic);
+    PutU8(&cur, kBitmapWireVersion);
+    PutU8(&cur, reset_flag ? kChunkFlagReset : 0);
   };
 
-  std::string cur = start_chunk(true);
+  reset_chunk(true);
   bool has_records = false;
+  bool emitted_any = false;
 
   auto emit_shard = [&](uint32_t high32, const Roaring32& shard) {
     for (uint32_t i = 0; i < shard.NumContainers(); i++) {
       const Container& c = shard.ContainerAt(i);
       size_t rec_size = 6 + EstimateContainerEncodedBytes(c);
       if (has_records && cur.size() + rec_size > max_chunk_bytes) {
-        chunks.push_back(std::move(cur));
-        cur = start_chunk(false);
+        emit_fn(cur.data(), cur.size(), user_data);
+        emitted_any = true;
+        reset_chunk(false);
         has_records = false;
       }
       PutU32(&cur, high32);
@@ -305,13 +347,26 @@ std::vector<std::string> EncodeBitmapChunks(const RoaringBitmap& bm, size_t max_
   for (uint32_t s = 0; s < bm.HighShardCount(); s++) {
     emit_shard(bm.HighShardAt(s).high32, *bm.HighShardAt(s).shard);
   }
-  if (has_records || chunks.empty()) {
-    chunks.push_back(std::move(cur));
+  if (has_records || !emitted_any) {
+    emit_fn(cur.data(), cur.size(), user_data);
   }
+}
+
+std::vector<std::string> EncodeBitmapChunks(const RoaringBitmap& bm, size_t max_chunk_bytes) {
+  std::vector<std::string> chunks;
+  EncodeBitmapChunksStream(
+      bm, max_chunk_bytes,
+      [](const char* data, size_t len, void* ud) {
+        static_cast<std::vector<std::string>*>(ud)->emplace_back(data, len);
+      },
+      &chunks);
   return chunks;
 }
 
-bool ApplyBitmapChunk(RoaringBitmap* bm, const char* data, size_t len) {
+bool DecodeBitmapChunk(const char* data, size_t len, DecodedBitmapChunk* out) {
+  out->reset = false;
+  out->records.clear();
+
   Reader r(data, len);
   uint32_t magic = 0;
   uint8_t ver = 0;
@@ -321,30 +376,28 @@ bool ApplyBitmapChunk(RoaringBitmap* bm, const char* data, size_t len) {
   if (!r.GetU8(&flags)) return false;
   if ((flags & ~kChunkFlagReset) != 0) return false;
 
-  // Stage and validate all records before mutating `bm` so malformed chunks
-  // never partially overwrite or wipe an existing key.
-  struct ChunkRecord {
-    uint32_t high32;
-    uint16_t key16;
-    Container container;
-  };
-  std::vector<ChunkRecord> records;
-
+  std::vector<DecodedBitmapChunkRecord> records;
   while (!r.AtEnd()) {
     uint32_t high32 = 0;
     uint16_t key16 = 0;
     if (!r.GetU32(&high32) || !r.GetU16(&key16)) return false;
     Container c;
     if (!DecodeContainer(&r, &c)) return false;
-    records.push_back(ChunkRecord{high32, key16, std::move(c)});
+    records.push_back(DecodedBitmapChunkRecord{high32, key16, std::move(c)});
   }
 
-  if (flags & kChunkFlagReset) {
+  out->reset = (flags & kChunkFlagReset) != 0;
+  out->records = std::move(records);
+  return true;
+}
+
+void ApplyDecodedBitmapChunk(RoaringBitmap* bm, DecodedBitmapChunk* chunk) {
+  auto& records = chunk->records;
+  if (chunk->reset) {
     bm->Clear();
   }
   if (records.empty()) {
-    bm->RecomputeCardinality();
-    return true;
+    return;
   }
 
   const bool bm_has_data = !bm->LowShard().Empty() || bm->HighShardCount() > 0;
@@ -371,36 +424,26 @@ bool ApplyBitmapChunk(RoaringBitmap* bm, const char* data, size_t len) {
     }
   }
 
-  auto append_sorted_unique = [](RoaringBitmap* target, std::vector<ChunkRecord>* recs) {
+  auto append_sorted_unique = [](RoaringBitmap* target, std::vector<DecodedBitmapChunkRecord>* recs) {
     for (auto& rec : *recs) {
-      if (rec.high32 == 0) {
-        target->LowShard().AppendContainer(rec.key16, std::move(rec.container));
-      } else if (target->HighShardCount() > 0 &&
-                 target->HighShardAt(target->HighShardCount() - 1).high32 == rec.high32) {
-        target->HighShardAt(target->HighShardCount() - 1).shard->AppendContainer(
-            rec.key16, std::move(rec.container));
-      } else {
-        Roaring32 shard;
-        shard.AppendContainer(rec.key16, std::move(rec.container));
-        target->AppendHighShard(rec.high32, std::move(shard));
-      }
+      target->AppendSortedContainer(rec.high32, rec.key16, std::move(rec.container));
     }
   };
 
   if (fast_append) {
     append_sorted_unique(bm, &records);
-    bm->RecomputeCardinality();
-    return true;
+    return;
   }
 
   // Out-of-order or overlapping chunk: sort by (high32, key16), coalesce
   // duplicate keys, build a sorted bitmap in O(n), and merge once in O(n log n).
-  std::sort(records.begin(), records.end(), [](const ChunkRecord& a, const ChunkRecord& b) {
-    if (a.high32 != b.high32) return a.high32 < b.high32;
-    return a.key16 < b.key16;
-  });
+  std::sort(records.begin(), records.end(),
+            [](const DecodedBitmapChunkRecord& a, const DecodedBitmapChunkRecord& b) {
+              if (a.high32 != b.high32) return a.high32 < b.high32;
+              return a.key16 < b.key16;
+            });
 
-  std::vector<ChunkRecord> merged_recs;
+  std::vector<DecodedBitmapChunkRecord> merged_recs;
   merged_recs.reserve(records.size());
   for (auto& rec : records) {
     if (!merged_recs.empty() && merged_recs.back().high32 == rec.high32 &&
@@ -415,16 +458,20 @@ bool ApplyBitmapChunk(RoaringBitmap* bm, const char* data, size_t len) {
 
   RoaringBitmap chunk_bm;
   append_sorted_unique(&chunk_bm, &merged_recs);
-  chunk_bm.RecomputeCardinality();
 
   if (!bm_has_data) {
     *bm = std::move(chunk_bm);
   } else {
-    bm->RecomputeCardinality();
     RoaringBitmap* merged = BitmapOr(*bm, chunk_bm);
     *bm = std::move(*merged);
     DestroyBitmap(merged);
   }
+}
+
+bool ApplyBitmapChunk(RoaringBitmap* bm, const char* data, size_t len) {
+  DecodedBitmapChunk chunk;
+  if (!DecodeBitmapChunk(data, len, &chunk)) return false;
+  ApplyDecodedBitmapChunk(bm, &chunk);
   return true;
 }
 

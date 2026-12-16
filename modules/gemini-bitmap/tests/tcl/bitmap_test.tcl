@@ -580,8 +580,68 @@ assert_eq "Large multi-bitset card" [redis_command $fd RB.CARD bm_large] "49200"
 set large_export [redis_command $fd RB.EXPORT bm_large]
 assert_eq "Large multi-bitset export > 96KB" [expr {[string length $large_export] > 98304}] "1"
 
+# 5e. Issue #103 regressions:
+# - #3: Contiguous 4096-bit complement chooses Run directly (no Array expansion)
+redis_command $fd RB.SETRANGE bm_gap4096 4096 65535
+assert_eq "NOT 4096 contiguous card" [redis_command $fd RB.OP NOT bm_not4096 bm_gap4096 MAX 65535] "4096"
+set st4096 [redis_command $fd RB.STAT bm_not4096]
+assert_eq "NOT 4096 uses Run container" [dict get $st4096 containers_run] "1"
+assert_eq "NOT 4096 uses 0 Array containers" [dict get $st4096 containers_array] "0"
+assert_eq "NOT 4096 memory is compact (< 256B)" [expr {[dict get $st4096 memory_bytes] < 256}] "1"
+redis_command $fd RB.OPTIMIZE bm_not4096
+set opt4096 [redis_command $fd RB.OPTIMIZE bm_not4096]
+assert_eq "NOT 4096 repeated OPTIMIZE is idempotent" [lindex $opt4096 0] [lindex $opt4096 1]
+
+# - #6: No-op & error writes must not abort WATCH, while real writes & representation-changing OPTIMIZE do
+set fd_watch [redis_connect 127.0.0.1 $port]
+redis_command $fd RB.ADD bm_watch 1 2 3
+redis_command $fd_watch WATCH bm_watch
+assert_eq "WATCH no-op RB.ADD" [redis_command $fd RB.ADD bm_watch 1] "0"
+assert_eq "WATCH no-op RB.REM" [redis_command $fd RB.REM bm_watch 99] "0"
+assert_eq "WATCH no-op RB.SET" [redis_command $fd RB.SET bm_watch 1 1] "1"
+assert_eq "WATCH no-op RB.FLIP self-cancel" [redis_command $fd RB.FLIP bm_watch 50 50] {1 0}
+assert_err "WATCH bad RB.LOADCHUNK errors" {redis_command $fd RB.LOADCHUNK bm_watch badchunk} "*invalid bitmap chunk*"
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH survives no-ops & invalid LOADCHUNK" [redis_command $fd_watch EXEC] "PONG"
+
+# Representation-changing OPTIMIZE invalidates WATCH; subsequent idempotent OPTIMIZE does not
+redis_command $fd_watch WATCH bm_watch
+redis_command $fd RB.OPTIMIZE bm_watch
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH invalidated by changing OPTIMIZE" [redis_command $fd_watch EXEC] "(nil)"
+
+redis_command $fd_watch WATCH bm_watch
+redis_command $fd RB.OPTIMIZE bm_watch
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH survives idempotent OPTIMIZE" [redis_command $fd_watch EXEC] "PONG"
+
+# Real write invalidates WATCH
+redis_command $fd_watch WATCH bm_watch
+assert_eq "WATCH real RB.ADD" [redis_command $fd RB.ADD bm_watch 4] "1"
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH invalidated by real RB.ADD" [redis_command $fd_watch EXEC] "(nil)"
+close $fd_watch
+
+# - #8: RB.STAT memory_bytes closely tracks MEMORY USAGE across small Run containers
+redis_command $fd RB.SETRANGE bm_mem_runs 0 6553599
+set st_mem [redis_command $fd RB.STAT bm_mem_runs]
+set mem_usage [redis_command $fd MEMORY USAGE bm_mem_runs]
+assert_eq "MEMORY USAGE >= RB.STAT memory_bytes" [expr {$mem_usage >= [dict get $st_mem memory_bytes]}] "1"
+assert_eq "MEMORY USAGE within 256B of RB.STAT memory_bytes" \
+    [expr {$mem_usage - [dict get $st_mem memory_bytes] < 256}] "1"
+
 # 6. RDB persistence test
 assert_eq "SAVE" [redis_command $fd SAVE] "OK"
+# - #9: INFO GeminiBitmap reports parent-visible persistence job count & in-process key count
+set info_after_save [redis_command $fd INFO GeminiBitmap]
+assert_eq "INFO GeminiBitmap rdb_saves >= 1 after SAVE" \
+    [expr {[regexp {GeminiBitmap_rdb_saves:([0-9]+)} $info_after_save _ rs] && $rs >= 1}] "1"
+assert_eq "INFO GeminiBitmap rdb_keys_saved_in_process >= 1 after SAVE" \
+    [expr {[regexp {GeminiBitmap_rdb_keys_saved_in_process:([0-9]+)} $info_after_save _ rk] && $rk >= 1}] "1"
 set digest_bm64 [redis_command $fd DEBUG DIGEST-VALUE bm64]
 set digest_bmr  [redis_command $fd DEBUG DIGEST-VALUE bmr]
 set digest_large [redis_command $fd DEBUG DIGEST-VALUE bm_large]
@@ -603,6 +663,9 @@ for {set i 0} {$i < 50} {incr i} {
   set info [redis_command $fd INFO persistence]
   if {[string first "aof_rewrite_in_progress:0" $info] >= 0} break
 }
+set info_after_aof [redis_command $fd INFO GeminiBitmap]
+assert_eq "INFO GeminiBitmap aof_rewrites >= 1 after BGREWRITEAOF" \
+    [expr {[regexp {GeminiBitmap_aof_rewrites:([0-9]+)} $info_after_aof _ ar] && $ar >= 1}] "1"
 stop_server $fd
 
 file delete -force "$tmpdir/dump.rdb"

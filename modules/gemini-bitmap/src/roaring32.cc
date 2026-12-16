@@ -176,7 +176,9 @@ void Roaring32::MergeContainers(Visit visit) {
   Roaring32 out;
   uint32_t pos = 0;
   auto carry = [&] {
-    out.AppendContainer(keys_[pos], std::move(containers_[pos]));
+    if (!containers_[pos].Empty()) {
+      out.AppendContainer(keys_[pos], std::move(containers_[pos]));
+    }
     ++pos;
   };
   visit([&](uint16_t key, auto update) {
@@ -191,16 +193,116 @@ void Roaring32::MergeContainers(Visit visit) {
 }
 
 void Roaring32::FlipSorted(const uint64_t* begin, const uint64_t* end) {
-  MergeContainers([&](auto apply) {
-    while (begin != end) {
-      uint64_t group = *begin >> 16;
-      apply(static_cast<uint16_t>(group), [&](Container& c) {
-        do {
-          c.Flip(static_cast<uint16_t>(*begin++));
-        } while (begin != end && (*begin >> 16) == group);
-      });
+  if (begin == end) return;
+
+  auto make_new_container = [](const uint64_t* g_begin, const uint64_t* g_end) -> Container {
+    const uint32_t cnt = static_cast<uint32_t>(g_end - g_begin);
+    if (cnt == kContainerMaxCard) return Container::MakeRange(0, 65535);
+    if (cnt <= kArrayMaxSize) {
+      uint16_t buf[kArrayMaxSize];
+      for (uint32_t i = 0; i < cnt; i++) buf[i] = static_cast<uint16_t>(g_begin[i]);
+      return Container::MakeArrayFromSorted(buf, cnt);
     }
-  });
+    uint64_t words[kBitsetWords] = {};
+    for (const uint64_t* p = g_begin; p != g_end; ++p) {
+      uint16_t lo = static_cast<uint16_t>(*p);
+      words[lo >> 6] |= (1ULL << (lo & 63));
+    }
+    return Container::MakeBitsetFromWords(words, cnt);
+  };
+
+  auto gallop_key = [&](uint32_t start_pos, uint16_t target) -> uint32_t {
+    if (start_pos >= size_ || keys_[start_pos] >= target) return start_pos;
+    uint32_t step = 1;
+    uint32_t lo = start_pos;
+    uint32_t hi = start_pos + step;
+    while (hi < size_ && keys_[hi] < target) {
+      lo = hi;
+      step <<= 1;
+      hi = (step > size_ - start_pos) ? size_ : (start_pos + step);
+    }
+    if (hi > size_) hi = size_;
+    while (lo < hi) {
+      uint32_t mid = lo + ((hi - lo) >> 1);
+      if (keys_[mid] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+
+  uint32_t pos = 0;
+  bool any_emptied = false;
+  uint32_t first_empty = UINT32_MAX;
+  const uint64_t* cur = begin;
+
+  while (cur != end) {
+    uint64_t group = *cur >> 16;
+    uint16_t key = static_cast<uint16_t>(group);
+    const uint64_t* g_end = cur + 1;
+    while (g_end != end && (*g_end >> 16) == group) ++g_end;
+
+    if (size_ == 0 || key > keys_[size_ - 1]) {
+      AppendContainer(key, make_new_container(cur, g_end));
+      pos = size_;
+      cur = g_end;
+      continue;
+    }
+
+    uint32_t idx = gallop_key(pos, key);
+    if (idx < size_ && keys_[idx] == key) {
+      Container& c = containers_[idx];
+      uint32_t before = c.Cardinality();
+      for (const uint64_t* p = cur; p != g_end; ++p) {
+        c.Flip(static_cast<uint16_t>(*p));
+      }
+      uint32_t after = c.Cardinality();
+      card_ = card_ - before + after;
+      if (c.Empty()) {
+        if (!any_emptied) {
+          any_emptied = true;
+          first_empty = idx;
+        }
+      }
+      pos = idx + 1;
+      cur = g_end;
+      continue;
+    }
+
+    // Middle insertion: merge remaining groups in a single O(N + k) pass.
+    MergeContainers([&](auto apply) {
+      while (cur != end) {
+        uint64_t grp = *cur >> 16;
+        const uint64_t* next_end = cur + 1;
+        while (next_end != end && (*next_end >> 16) == grp) ++next_end;
+        apply(static_cast<uint16_t>(grp), [&](Container& c) {
+          if (c.Empty()) {
+            c = make_new_container(cur, next_end);
+          } else {
+            for (const uint64_t* p = cur; p != next_end; ++p) {
+              c.Flip(static_cast<uint16_t>(*p));
+            }
+          }
+        });
+        cur = next_end;
+      }
+    });
+    return;
+  }
+
+  if (any_emptied) {
+    uint32_t write = first_empty;
+    for (uint32_t read = first_empty; read < size_; read++) {
+      if (!containers_[read].Empty()) {
+        if (write != read) {
+          keys_[write] = keys_[read];
+          containers_[write] = std::move(containers_[read]);
+        }
+        write++;
+      }
+    }
+    while (size_ > write) containers_[--size_].~Container();
+    if (size_ == 0) Clear();
+  }
 }
 
 void Roaring32::UpdateRange(uint32_t start, uint32_t end, bool flip) {
@@ -404,8 +506,10 @@ void Roaring32::CollectRange(uint32_t start, uint32_t end, uint64_t high_base, b
     }
   } else {
     uint32_t idx = FindKey(hi_end);
-    int i = (idx < size_ && keys_[idx] == hi_end) ? static_cast<int>(idx) : (static_cast<int>(idx) - 1);
-    for (; i >= 0 && keys_[i] >= hi_start && out->size() < limit; i--) {
+    uint32_t end_pos = (idx < size_ && keys_[idx] == hi_end) ? (idx + 1) : idx;
+    while (end_pos > 0 && out->size() < limit) {
+      uint32_t i = --end_pos;
+      if (keys_[i] < hi_start) break;
       uint16_t key = keys_[i];
       uint16_t lo_s = (key == hi_start) ? static_cast<uint16_t>(start & 0xFFFFU) : 0;
       uint16_t lo_e = (key == hi_end) ? static_cast<uint16_t>(end & 0xFFFFU) : 65535;
@@ -415,13 +519,17 @@ void Roaring32::CollectRange(uint32_t start, uint32_t end, uint64_t high_base, b
   }
 }
 
-void Roaring32::Optimize() {
+bool Roaring32::Optimize() {
+  bool changed = false;
   for (uint32_t i = 0; i < size_; i++) {
-    containers_[i].Optimize();
+    if (containers_[i].Optimize()) changed = true;
   }
   if (size_ == 0) {
-    Clear();
-    return;
+    if (capacity_ > 0) {
+      Clear();
+      changed = true;
+    }
+    return changed;
   }
   if (capacity_ > size_) {
     auto* new_keys = static_cast<uint16_t*>(RMAlloc(sizeof(uint16_t) * size_));
@@ -436,19 +544,23 @@ void Roaring32::Optimize() {
     keys_ = new_keys;
     containers_ = new_containers;
     capacity_ = size_;
+    changed = true;
   }
+  return changed;
 }
 
-size_t Roaring32::MemoryUsage() const {
-  size_t mem = sizeof(Roaring32);
-  if (capacity_ > 0) {
-    mem += sizeof(uint16_t) * capacity_;
-    mem += sizeof(Container) * capacity_;
-  }
+size_t Roaring32::ChildMemoryUsage() const {
+  size_t mem = 0;
+  if (keys_) mem += RMMallocSize(keys_, sizeof(uint16_t) * capacity_);
+  if (containers_) mem += RMMallocSize(containers_, sizeof(Container) * capacity_);
   for (uint32_t i = 0; i < size_; i++) {
     mem += containers_[i].MemoryUsage();
   }
   return mem;
+}
+
+size_t Roaring32::MemoryUsage() const {
+  return sizeof(Roaring32) + ChildMemoryUsage();
 }
 
 void Roaring32::AccumulateStats(Roaring32Stats* stats) const {
@@ -461,40 +573,60 @@ void Roaring32::AccumulateStats(Roaring32Stats* stats) const {
   }
 }
 
-void Roaring32::Defrag(DefragAllocFn fn, void* ctx) {
-  if (!fn) return;
-  if (keys_) {
-    if (void* np = fn(ctx, keys_)) keys_ = static_cast<uint16_t*>(np);
-  }
-  if (containers_) {
-    if (void* np = fn(ctx, containers_)) containers_ = static_cast<Container*>(np);
-  }
-  for (uint32_t i = 0; i < size_; i++) {
-    Container& c = containers_[i];
-    if (c.Empty()) continue;
-    switch (c.type) {
-      case ContainerType::kArray: {
-        auto* ac = c.AsArray();
-        if (ac->data) {
-          if (void* np = fn(ctx, ac->data)) ac->data = static_cast<uint16_t*>(np);
-        }
-        if (void* np = fn(ctx, ac)) c.ptr = np;
-        break;
-      }
-      case ContainerType::kBitset: {
-        if (void* np = fn(ctx, c.ptr)) c.ptr = np;
-        break;
-      }
-      case ContainerType::kRun: {
-        auto* rc = c.AsRun();
-        if (rc->runs) {
-          if (void* np = fn(ctx, rc->runs)) rc->runs = static_cast<Run16*>(np);
-        }
-        if (void* np = fn(ctx, rc)) c.ptr = np;
-        break;
-      }
+bool Roaring32::DefragStep(DefragAllocFn fn, DefragShouldStopFn should_stop, void* ctx, bool defrag_headers,
+                           uint16_t start_key, uint16_t* next_key, uint32_t* work_count) {
+  if (!fn) return true;
+  if (defrag_headers) {
+    if (keys_) {
+      if (void* np = fn(ctx, keys_)) keys_ = static_cast<uint16_t*>(np);
+    }
+    if (containers_) {
+      if (void* np = fn(ctx, containers_)) containers_ = static_cast<Container*>(np);
     }
   }
+  uint32_t idx = (start_key == 0) ? 0 : FindKey(start_key);
+  for (; idx < size_; idx++) {
+    Container& c = containers_[idx];
+    if (!c.Empty()) {
+      switch (c.type) {
+        case ContainerType::kArray: {
+          auto* ac = c.AsArray();
+          if (ac->data) {
+            if (void* np = fn(ctx, ac->data)) ac->data = static_cast<uint16_t*>(np);
+          }
+          if (void* np = fn(ctx, ac)) c.ptr = np;
+          break;
+        }
+        case ContainerType::kBitset: {
+          if (void* np = fn(ctx, c.ptr)) c.ptr = np;
+          break;
+        }
+        case ContainerType::kRun: {
+          auto* rc = c.AsRun();
+          if (rc->runs) {
+            if (void* np = fn(ctx, rc->runs)) rc->runs = static_cast<Run16*>(np);
+          }
+          if (void* np = fn(ctx, rc)) c.ptr = np;
+          break;
+        }
+      }
+    }
+    (*work_count)++;
+    if (should_stop && ((*work_count & 15U) == 0) && should_stop(ctx)) {
+      uint16_t cur_key = keys_[idx];
+      if (idx + 1 < size_ && cur_key < 65535) {
+        if (next_key) *next_key = static_cast<uint16_t>(cur_key + 1);
+        return false;
+      }
+      return true;
+    }
+  }
+  return true;
+}
+
+void Roaring32::Defrag(DefragAllocFn fn, void* ctx) {
+  uint32_t work = 0;
+  DefragStep(fn, nullptr, ctx, true, 0, nullptr, &work);
 }
 
 // ======================================================================

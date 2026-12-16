@@ -446,3 +446,81 @@ TEST(BitmapComplement, DenseResultsUseRunsWhenSmaller) {
     EXPECT_LT(c->MemoryUsage(), 128u);
   }
 }
+
+TEST(BitmapComplement, LowCardinalityContiguousAndDiscreteBoundaries) {
+  auto full = Container::MakeRange(0, 65535);
+
+  // Contiguous results of size 4095, 4096, 4097 must all choose Run directly.
+  for (uint32_t card : {4095U, 4096U, 4097U}) {
+    auto gap = Container::MakeRange(static_cast<uint16_t>(card), 65535);
+    auto diff = ContainerAndNot(full, gap);
+    auto xored = ContainerXor(full, gap);
+
+    Container flipped_bs = gap.Clone();
+    flipped_bs.ConvertToBitset();
+    flipped_bs.FlipRange(0, 65535);
+
+    Container flipped_run = gap.Clone();
+    flipped_run.FlipRange(0, 65535);
+
+    std::vector<uint16_t> expected(card);
+    for (uint32_t i = 0; i < card; i++) expected[i] = static_cast<uint16_t>(i);
+
+    for (Container* c : {&diff, &xored, &flipped_bs, &flipped_run}) {
+      EXPECT_EQ(c->type, ContainerType::kRun);
+      EXPECT_EQ(c->Cardinality(), card);
+      EXPECT_EQ(ExtractAll(*c), expected);
+      size_t mem_before = c->MemoryUsage();
+      EXPECT_LT(mem_before, 128U);
+      c->Optimize();
+      EXPECT_EQ(c->type, ContainerType::kRun);
+      EXPECT_EQ(c->MemoryUsage(), mem_before);
+      c->Optimize();
+      EXPECT_EQ(c->type, ContainerType::kRun);
+      EXPECT_EQ(c->MemoryUsage(), mem_before);
+    }
+
+    if (card <= kArrayMaxSize) {
+      Container rem_bs = full.Clone();
+      rem_bs.ConvertToBitset();
+      rem_bs.RemoveRange(static_cast<uint16_t>(card), 65535);
+      EXPECT_EQ(rem_bs.type, ContainerType::kRun);
+      EXPECT_EQ(rem_bs.Cardinality(), card);
+      EXPECT_EQ(ExtractAll(rem_bs), expected);
+    }
+  }
+
+  // Discrete results (every 2nd bit): 4095 & 4096 -> Array, 4097 -> Bitset.
+  for (uint32_t card : {4095U, 4096U, 4097U}) {
+    Container discrete;
+    std::vector<uint16_t> expected;
+    expected.reserve(card);
+    for (uint32_t i = 0; i < card; i++) {
+      uint16_t v = static_cast<uint16_t>(i * 2);
+      discrete.Add(v);
+      expected.push_back(v);
+    }
+    Container complement = ContainerAndNot(full, discrete);
+    complement.ConvertToBitset();
+
+    auto diff = ContainerAndNot(full, complement);
+    auto xored = ContainerXor(full, complement);
+    Container flipped = complement.Clone();
+    flipped.FlipRange(0, 65535);
+
+    const ContainerType expected_type =
+        (card <= kArrayMaxSize) ? ContainerType::kArray : ContainerType::kBitset;
+    for (Container* c : {&diff, &xored, &flipped}) {
+      EXPECT_EQ(c->type, expected_type);
+      EXPECT_EQ(c->Cardinality(), card);
+      EXPECT_EQ(ExtractAll(*c), expected);
+      size_t mem_before = c->MemoryUsage();
+      c->Optimize();
+      EXPECT_EQ(c->type, expected_type);
+      EXPECT_EQ(c->MemoryUsage(), mem_before);
+      c->Optimize();
+      EXPECT_EQ(c->type, expected_type);
+      EXPECT_EQ(c->MemoryUsage(), mem_before);
+    }
+  }
+}

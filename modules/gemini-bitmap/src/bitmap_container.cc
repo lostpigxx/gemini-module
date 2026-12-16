@@ -322,9 +322,15 @@ RunContainer* RunsFromWords(const uint64_t* words, uint32_t card, uint32_t n_run
   return rc;
 }
 
-// Prefer runs when the result contains long contiguous spans.
+// Choose the most compact representation (Run vs Array vs Bitset) directly from bitset words.
 Container ContainerFromBitsetWords(const uint64_t* words, uint32_t card) {
   if (card == 0) return Container();
+  if (card == kContainerMaxCard) {
+    Run16 full{0, 65535};
+    return Container::MakeRunFromRuns(&full, 1, kContainerMaxCard);
+  }
+  const uint32_t runs = CountRunsInBitset(words);
+  if (PreferRuns(runs, card)) return Container(ContainerType::kRun, RunsFromWords(words, card, runs));
   if (card <= kArrayMaxSize) {
     auto* ac = AllocArray(static_cast<uint16_t>(card));
     uint16_t pos = 0;
@@ -339,12 +345,6 @@ Container ContainerFromBitsetWords(const uint64_t* words, uint32_t card) {
     ac->size = pos;
     return Container(ContainerType::kArray, ac);
   }
-  if (card == kContainerMaxCard) {
-    Run16 full{0, 65535};
-    return Container::MakeRunFromRuns(&full, 1, kContainerMaxCard);
-  }
-  const auto runs = CountRunsInBitset(words);
-  if (PreferRuns(runs, card)) return Container(ContainerType::kRun, RunsFromWords(words, card, runs));
   return Container::MakeBitsetFromWords(words, card);
 }
 
@@ -545,12 +545,12 @@ void Container::Normalize() {
   }
 }
 
-void Container::Optimize() {
-  if (!ptr) return;
+bool Container::Optimize() {
+  if (!ptr) return false;
   uint32_t card = Cardinality();
   if (card == 0) {
     Destroy();
-    return;
+    return true;
   }
   uint32_t n_runs = 0;
   if (type == ContainerType::kArray) {
@@ -561,37 +561,53 @@ void Container::Optimize() {
     n_runs = AsRun()->n_runs;
   }
 
+  bool changed = false;
   if (PreferRuns(n_runs, card)) {
-    ConvertToRun();
+    if (type != ContainerType::kRun) {
+      ConvertToRun();
+      changed = true;
+    }
     auto* rc = AsRun();
     if (rc->capacity > rc->n_runs) {
       rc->runs = static_cast<Run16*>(RMRealloc(rc->runs, sizeof(Run16) * rc->n_runs));
       rc->capacity = rc->n_runs;
+      changed = true;
     }
   } else if (card <= kArrayMaxSize) {
-    ConvertToArray();
+    if (type != ContainerType::kArray) {
+      ConvertToArray();
+      changed = true;
+    }
     auto* ac = AsArray();
     if (ac->capacity > ac->size) {
       ac->data = static_cast<uint16_t*>(RMRealloc(ac->data, sizeof(uint16_t) * ac->size));
       ac->capacity = ac->size;
+      changed = true;
     }
   } else {
-    ConvertToBitset();
+    if (type != ContainerType::kBitset) {
+      ConvertToBitset();
+      changed = true;
+    }
   }
+  return changed;
 }
 
 size_t Container::MemoryUsage() const {
   if (!ptr) return 0;
   switch (type) {
-    case ContainerType::kArray:
-      return sizeof(ArrayContainer) + sizeof(uint16_t) * AsArray()->capacity;
+    case ContainerType::kArray: {
+      const auto* ac = AsArray();
+      return RMMallocSize(ac, sizeof(ArrayContainer)) +
+             RMMallocSize(ac->data, sizeof(uint16_t) * ac->capacity);
+    }
     case ContainerType::kBitset:
-#ifndef REDIS_BITMAP_TESTING
-      if (RedisModule_MallocSize) return RedisModule_MallocSize(ptr);
-#endif
-      return sizeof(BitsetContainer);
-    case ContainerType::kRun:
-      return sizeof(RunContainer) + sizeof(Run16) * AsRun()->capacity;
+      return RMMallocSize(ptr, sizeof(BitsetContainer));
+    case ContainerType::kRun: {
+      const auto* rc = AsRun();
+      return RMMallocSize(rc, sizeof(RunContainer)) +
+             RMMallocSize(rc->runs, sizeof(Run16) * rc->capacity);
+    }
   }
   return 0;
 }
@@ -853,7 +869,15 @@ uint32_t Container::RemoveRange(uint16_t start, uint16_t end) {
       if (bc->card == 0) {
         Destroy();
       } else if (bc->card <= kArrayMaxSize) {
-        ConvertToArray();
+        uint32_t runs = CountRunsInBitset(bc->words);
+        if (PreferRuns(runs, bc->card)) {
+          auto* rc = RunsFromWords(bc->words, bc->card, runs);
+          FreeBitset(bc);
+          type = ContainerType::kRun;
+          ptr = rc;
+        } else {
+          ConvertToArray();
+        }
       }
       return removed;
     }
@@ -903,14 +927,20 @@ int64_t Container::FlipRange(uint16_t start, uint16_t end) {
     bc->card = static_cast<uint32_t>(static_cast<int64_t>(bc->card) + delta);
     if (bc->card == 0) {
       Destroy();
-    } else if (bc->card <= kArrayMaxSize) {
-      ConvertToArray();
     } else if (bc->card == kContainerMaxCard) {
       Destroy();
       Run16 full{0, 65535};
       *this = MakeRunFromRuns(&full, 1, kContainerMaxCard);
     } else {
-      Optimize();
+      uint32_t runs = CountRunsInBitset(bc->words);
+      if (PreferRuns(runs, bc->card)) {
+        auto* rc = RunsFromWords(bc->words, bc->card, runs);
+        FreeBitset(bc);
+        type = ContainerType::kRun;
+        ptr = rc;
+      } else if (bc->card <= kArrayMaxSize) {
+        ConvertToArray();
+      }
     }
     return delta;
   }
@@ -1337,6 +1367,138 @@ void ContainerOrIntoBitset(const Container& c, uint64_t* words) {
       return;
     }
   }
+}
+
+void ContainerXorIntoBitset(const Container& c, uint64_t* words) {
+  if (c.Empty()) return;
+  switch (c.type) {
+    case ContainerType::kArray: {
+      const auto* ac = c.AsArray();
+      for (uint16_t i = 0; i < ac->size; i++) {
+        words[ac->data[i] >> 6] ^= (1ULL << (ac->data[i] & 63));
+      }
+      return;
+    }
+    case ContainerType::kBitset: {
+      const auto* bc = c.AsBitset();
+      for (size_t i = 0; i < kBitsetWords; i++) {
+        words[i] ^= bc->words[i];
+      }
+      return;
+    }
+    case ContainerType::kRun: {
+      const auto* rc = c.AsRun();
+      for (uint16_t i = 0; i < rc->n_runs; i++) {
+        BitsetFlipRangeWords(words, rc->runs[i].start, static_cast<uint16_t>(rc->runs[i].End()));
+      }
+      return;
+    }
+  }
+}
+
+void ContainerAndIntoBitset(const Container& c, uint64_t* words) {
+  if (c.Empty()) {
+    std::memset(words, 0, kBitsetWords * sizeof(uint64_t));
+    return;
+  }
+  switch (c.type) {
+    case ContainerType::kArray: {
+      const auto* ac = c.AsArray();
+      uint16_t kept[kArrayMaxSize];
+      uint16_t n = 0;
+      for (uint16_t i = 0; i < ac->size; i++) {
+        uint16_t v = ac->data[i];
+        if ((words[v >> 6] & (1ULL << (v & 63))) != 0) kept[n++] = v;
+      }
+      std::memset(words, 0, kBitsetWords * sizeof(uint64_t));
+      for (uint16_t i = 0; i < n; i++) {
+        words[kept[i] >> 6] |= (1ULL << (kept[i] & 63));
+      }
+      return;
+    }
+    case ContainerType::kBitset: {
+      const auto* bc = c.AsBitset();
+      for (size_t i = 0; i < kBitsetWords; i++) {
+        words[i] &= bc->words[i];
+      }
+      return;
+    }
+    case ContainerType::kRun: {
+      const auto* rc = c.AsRun();
+      if (rc->n_runs == 0) {
+        std::memset(words, 0, kBitsetWords * sizeof(uint64_t));
+        return;
+      }
+      if (rc->runs[0].start > 0) {
+        BitsetClearRangeWords(words, 0, static_cast<uint16_t>(rc->runs[0].start - 1));
+      }
+      for (uint16_t i = 0; i + 1 < rc->n_runs; i++) {
+        uint32_t gap_s = rc->runs[i].End() + 1;
+        uint32_t gap_e = static_cast<uint32_t>(rc->runs[i + 1].start) - 1;
+        if (gap_s <= gap_e) {
+          BitsetClearRangeWords(words, static_cast<uint16_t>(gap_s), static_cast<uint16_t>(gap_e));
+        }
+      }
+      uint32_t last_end = rc->runs[rc->n_runs - 1].End();
+      if (last_end < 65535) {
+        BitsetClearRangeWords(words, static_cast<uint16_t>(last_end + 1), 65535);
+      }
+      return;
+    }
+  }
+}
+
+void ContainerAndNotIntoBitset(const Container& c, uint64_t* words) {
+  if (c.Empty()) return;
+  switch (c.type) {
+    case ContainerType::kArray: {
+      const auto* ac = c.AsArray();
+      for (uint16_t i = 0; i < ac->size; i++) {
+        words[ac->data[i] >> 6] &= ~(1ULL << (ac->data[i] & 63));
+      }
+      return;
+    }
+    case ContainerType::kBitset: {
+      const auto* bc = c.AsBitset();
+      for (size_t i = 0; i < kBitsetWords; i++) {
+        words[i] &= ~bc->words[i];
+      }
+      return;
+    }
+    case ContainerType::kRun: {
+      const auto* rc = c.AsRun();
+      for (uint16_t i = 0; i < rc->n_runs; i++) {
+        BitsetClearRangeWords(words, rc->runs[i].start, static_cast<uint16_t>(rc->runs[i].End()));
+      }
+      return;
+    }
+  }
+}
+
+uint32_t ContainerAndBitsetCard(const Container& c, const uint64_t* words) {
+  if (c.Empty()) return 0;
+  switch (c.type) {
+    case ContainerType::kArray: {
+      const auto* ac = c.AsArray();
+      uint32_t count = 0;
+      for (uint16_t i = 0; i < ac->size; i++) {
+        uint16_t v = ac->data[i];
+        count += static_cast<uint32_t>((words[v >> 6] >> (v & 63)) & 1ULL);
+      }
+      return count;
+    }
+    case ContainerType::kBitset:
+      return BitsetAndPopcnt(c.AsBitset()->words, words);
+    case ContainerType::kRun: {
+      const auto* rc = c.AsRun();
+      uint32_t count = 0;
+      for (uint16_t i = 0; i < rc->n_runs; i++) {
+        count += BitsetRangePopcntWords(words, rc->runs[i].start, static_cast<uint16_t>(rc->runs[i].End()));
+      }
+      return count;
+    }
+  }
+  return 0;
 }
 
 // ======================================================================

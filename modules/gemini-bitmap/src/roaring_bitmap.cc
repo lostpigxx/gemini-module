@@ -142,6 +142,23 @@ void RoaringBitmap::AppendHighShard(uint32_t high32, Roaring32&& shard) {
   total_card_ += sc;
 }
 
+void RoaringBitmap::AppendSortedContainer(uint32_t high32, uint16_t key16, Container&& c) {
+  if (c.Empty()) return;
+  uint32_t cc = c.Cardinality();
+  if (cc == 0) return;
+  if (high32 == 0) {
+    low_shard_.AppendContainer(key16, std::move(c));
+    total_card_ += cc;
+  } else if (high_size_ > 0 && high_shards_[high_size_ - 1].high32 == high32) {
+    high_shards_[high_size_ - 1].shard->AppendContainer(key16, std::move(c));
+    total_card_ += cc;
+  } else {
+    Roaring32 shard;
+    shard.AppendContainer(key16, std::move(c));
+    AppendHighShard(high32, std::move(shard));
+  }
+}
+
 void RoaringBitmap::RecomputeCardinality() {
   uint64_t c = low_shard_.Cardinality();
   for (uint32_t i = 0; i < high_size_; i++) {
@@ -200,20 +217,31 @@ bool RoaringBitmap::Flip(uint64_t x) {
 template <class Visit>
 void RoaringBitmap::MergeShards(Visit visit) {
   RoaringBitmap out;
+  out.total_card_ = total_card_;
   uint32_t pos = 0;
   auto carry = [&] {
-    out.EnsureHighCap(out.high_size_ + 1);
-    out.high_shards_[out.high_size_++] = high_shards_[pos++];
+    if (high_shards_[pos].shard) {
+      out.EnsureHighCap(out.high_size_ + 1);
+      out.high_shards_[out.high_size_++] = high_shards_[pos];
+    }
+    ++pos;
   };
   visit([&](uint32_t hi, auto update) {
     if (!hi) {
+      uint64_t before = low_shard_.Cardinality();
       update(low_shard_);
+      out.total_card_ = out.total_card_ - before + low_shard_.Cardinality();
       return;
     }
     while (pos < high_size_ && high_shards_[pos].high32 < hi) carry();
-    Roaring32* shard = pos < high_size_ && high_shards_[pos].high32 == hi
-                         ? high_shards_[pos++].shard : AllocRoaring32();
+    Roaring32* shard = nullptr;
+    if (pos < high_size_ && high_shards_[pos].high32 == hi) {
+      shard = high_shards_[pos++].shard;
+    }
+    if (!shard) shard = AllocRoaring32();
+    uint64_t before = shard->Cardinality();
     update(*shard);
+    out.total_card_ = out.total_card_ - before + shard->Cardinality();
     if (shard->Empty()) {
       FreeRoaring32(shard);
     } else {
@@ -224,24 +252,106 @@ void RoaringBitmap::MergeShards(Visit visit) {
   while (pos < high_size_) carry();
   high_size_ = 0;  // Pointers are now owned by out or already freed.
   out.low_shard_ = std::move(low_shard_);
-  out.RecomputeCardinality();
   *this = std::move(out);
 }
 
 void RoaringBitmap::FlipSorted(const std::vector<uint64_t>& offsets) {
-  if (offsets.size() < 16) {
-    for (auto off : offsets) Flip(off);
+  if (offsets.empty()) return;
+
+  size_t pos = 0;
+  // Handle low 32-bit shard directly without ever touching high_shards_.
+  if ((offsets[0] >> 32) == 0) {
+    while (pos < offsets.size() && (offsets[pos] >> 32) == 0) ++pos;
+    uint64_t before = low_shard_.Cardinality();
+    low_shard_.FlipSorted(offsets.data(), offsets.data() + pos);
+    total_card_ = total_card_ - before + low_shard_.Cardinality();
+    if (pos == offsets.size()) return;
+  }
+
+  auto gallop_shard = [&](uint32_t start_pos, uint32_t target) -> uint32_t {
+    if (start_pos >= high_size_ || high_shards_[start_pos].high32 >= target) return start_pos;
+    uint32_t step = 1;
+    uint32_t lo = start_pos;
+    uint32_t hi = start_pos + step;
+    while (hi < high_size_ && high_shards_[hi].high32 < target) {
+      lo = hi;
+      step <<= 1;
+      hi = (step > high_size_ - start_pos) ? high_size_ : (start_pos + step);
+    }
+    if (hi > high_size_) hi = high_size_;
+    while (lo < hi) {
+      uint32_t mid = lo + ((hi - lo) >> 1);
+      if (high_shards_[mid].high32 < target) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+
+  uint32_t shard_pos = 0;
+  bool any_emptied = false;
+  uint32_t first_empty = UINT32_MAX;
+
+  while (pos < offsets.size()) {
+    size_t first = pos;
+    uint32_t hi = static_cast<uint32_t>(offsets[pos] >> 32);
+    while (pos < offsets.size() && (offsets[pos] >> 32) == hi) ++pos;
+
+    if (high_size_ == 0 || hi > high_shards_[high_size_ - 1].high32) {
+      Roaring32 shard;
+      shard.FlipSorted(offsets.data() + first, offsets.data() + pos);
+      AppendHighShard(hi, std::move(shard));
+      shard_pos = high_size_;
+      continue;
+    }
+
+    uint32_t idx = gallop_shard(shard_pos, hi);
+    if (idx < high_size_ && high_shards_[idx].high32 == hi) {
+      Roaring32* shard = high_shards_[idx].shard;
+      uint64_t before = shard->Cardinality();
+      shard->FlipSorted(offsets.data() + first, offsets.data() + pos);
+      total_card_ = total_card_ - before + shard->Cardinality();
+      if (shard->Empty()) {
+        FreeRoaring32(shard);
+        high_shards_[idx].shard = nullptr;
+        if (!any_emptied) {
+          any_emptied = true;
+          first_empty = idx;
+        }
+      }
+      shard_pos = idx + 1;
+      continue;
+    }
+
+    // Middle/reverse shard insertion: merge remaining groups in a single pass.
+    size_t merge_pos = first;
+    MergeShards([&](auto apply) {
+      while (merge_pos < offsets.size()) {
+        size_t g_first = merge_pos;
+        uint32_t g_hi = static_cast<uint32_t>(offsets[merge_pos] >> 32);
+        while (merge_pos < offsets.size() && (offsets[merge_pos] >> 32) == g_hi) ++merge_pos;
+        apply(g_hi, [&](Roaring32& shard) {
+          shard.FlipSorted(offsets.data() + g_first, offsets.data() + merge_pos);
+        });
+      }
+    });
     return;
   }
-  MergeShards([&](auto apply) {
-    size_t pos = 0;
-    while (pos < offsets.size()) {
-      size_t first = pos;
-      uint32_t hi = offsets[pos] >> 32;
-      while (pos < offsets.size() && offsets[pos] >> 32 == hi) ++pos;
-      apply(hi, [&](Roaring32& shard) { shard.FlipSorted(offsets.data() + first, offsets.data() + pos); });
+
+  if (any_emptied) {
+    uint32_t write = first_empty;
+    for (uint32_t read = first_empty; read < high_size_; read++) {
+      if (high_shards_[read].shard) {
+        if (write != read) high_shards_[write] = high_shards_[read];
+        write++;
+      }
     }
-  });
+    high_size_ = write;
+    if (high_size_ == 0) {
+      RMFree(high_shards_);
+      high_shards_ = nullptr;
+      high_cap_ = 0;
+    }
+  }
 }
 
 int64_t RoaringBitmap::UpdateRange(uint64_t start, uint64_t end, bool flip) {
@@ -481,10 +591,11 @@ void RoaringBitmap::Range(uint64_t start, uint64_t end, uint64_t offset, uint64_
   } else {
     if (hi_end > 0 && high_size_ > 0) {
       uint32_t idx = FindHighShard(hi_end);
-      int i = (idx < high_size_ && high_shards_[idx].high32 == hi_end)
-                  ? static_cast<int>(idx)
-                  : (static_cast<int>(idx) - 1);
-      for (; i >= 0 && high_shards_[i].high32 >= hi_start && out->size() < limit; i--) {
+      bool exact = (idx < high_size_ && high_shards_[idx].high32 == hi_end);
+      uint32_t end_pos = ReverseRangeUpperBound(idx, high_size_, exact);
+      while (end_pos > 0 && out->size() < limit) {
+        uint32_t i = --end_pos;
+        if (high_shards_[i].high32 < hi_start) break;
         uint32_t hi = high_shards_[i].high32;
         uint32_t lo_s = (hi == hi_start) ? static_cast<uint32_t>(start & 0xFFFFFFFFULL) : 0;
         uint32_t lo_e = (hi == hi_end) ? static_cast<uint32_t>(end & 0xFFFFFFFFULL) : 0xFFFFFFFFU;
@@ -524,24 +635,28 @@ void RoaringBitmap::Scan(uint64_t cursor, uint64_t count, uint64_t min_val, uint
   }
 }
 
-void RoaringBitmap::Optimize() {
-  low_shard_.Optimize();
+bool RoaringBitmap::Optimize() {
+  bool changed = low_shard_.Optimize();
   for (uint32_t i = 0; i < high_size_; i++) {
-    high_shards_[i].shard->Optimize();
+    if (high_shards_[i].shard->Optimize()) changed = true;
   }
   if (high_size_ > 0 && high_cap_ > high_size_) {
     high_shards_ = static_cast<HighShard*>(RMRealloc(high_shards_, sizeof(HighShard) * high_size_));
     high_cap_ = high_size_;
+    changed = true;
   }
+  return changed;
 }
 
-size_t RoaringBitmap::MemoryUsage() const {
-  size_t mem = sizeof(RoaringBitmap) - sizeof(Roaring32) + low_shard_.MemoryUsage();
-  if (high_cap_ > 0) {
-    mem += sizeof(HighShard) * high_cap_;
+size_t RoaringBitmap::MemoryUsage(bool self_heap_allocated) const {
+  size_t mem = self_heap_allocated ? RMMallocSize(this, sizeof(RoaringBitmap)) : sizeof(RoaringBitmap);
+  mem += low_shard_.ChildMemoryUsage();
+  if (high_shards_) {
+    mem += RMMallocSize(high_shards_, sizeof(HighShard) * high_cap_);
   }
   for (uint32_t i = 0; i < high_size_; i++) {
-    mem += high_shards_[i].shard->MemoryUsage();
+    mem += RMMallocSize(high_shards_[i].shard, sizeof(Roaring32)) +
+           high_shards_[i].shard->ChildMemoryUsage();
   }
   return mem;
 }
@@ -554,11 +669,11 @@ size_t RoaringBitmap::FreeEffort() const {
   return effort > 0 ? effort : 1;
 }
 
-BitmapStat RoaringBitmap::GetStat() const {
+BitmapStat RoaringBitmap::GetStat(bool self_heap_allocated) const {
   BitmapStat st;
   st.cardinality = total_card_;
   st.bit_width = Is64Bit() ? 64 : 32;
-  st.num_shards = (low_shard_.Empty() ? 0 : 1) + high_size_;
+  st.num_shards = (low_shard_.Empty() ? 0ULL : 1ULL) + static_cast<uint64_t>(high_size_);
   Roaring32Stats r32;
   low_shard_.AccumulateStats(&r32);
   for (uint32_t i = 0; i < high_size_; i++) {
@@ -567,7 +682,7 @@ BitmapStat RoaringBitmap::GetStat() const {
   st.containers_array = r32.n_array;
   st.containers_bitset = r32.n_bitset;
   st.containers_run = r32.n_run;
-  st.memory_bytes = MemoryUsage();
+  st.memory_bytes = MemoryUsage(self_heap_allocated);
   if (total_card_ > 0) {
     st.has_min_max = true;
     Min(&st.min_val);
@@ -576,18 +691,87 @@ BitmapStat RoaringBitmap::GetStat() const {
   return st;
 }
 
-void RoaringBitmap::Defrag(DefragAllocFn fn, void* ctx) {
-  if (!fn) return;
-  low_shard_.Defrag(fn, ctx);
-  if (high_shards_) {
-    if (void* np = fn(ctx, high_shards_)) high_shards_ = static_cast<HighShard*>(np);
-    for (uint32_t i = 0; i < high_size_; i++) {
-      high_shards_[i].shard->Defrag(fn, ctx);
-      if (void* np = fn(ctx, high_shards_[i].shard)) {
-        high_shards_[i].shard = static_cast<Roaring32*>(np);
+namespace {
+
+constexpr uint64_t kDefragCursorValid = 1ULL << 48;
+constexpr uint64_t kDefragCursorInShard = 1ULL << 49;
+
+uint64_t EncodeDefragCursor(uint32_t high32, uint16_t key16, bool in_shard) {
+  return kDefragCursorValid | (in_shard ? kDefragCursorInShard : 0ULL) |
+         (static_cast<uint64_t>(high32) << 16) | static_cast<uint64_t>(key16);
+}
+
+}  // namespace
+
+bool RoaringBitmap::DefragStep(DefragAllocFn fn, DefragShouldStopFn should_stop, void* ctx, uint64_t* cursor) {
+  if (!fn || !cursor) return true;
+
+  uint32_t resume_hi = 0;
+  uint16_t resume_key = 0;
+  bool resume_in_shard = false;
+  if (*cursor == 0) {
+    if (high_shards_) {
+      if (void* np = fn(ctx, high_shards_)) high_shards_ = static_cast<HighShard*>(np);
+    }
+  } else {
+    resume_hi = static_cast<uint32_t>((*cursor >> 16) & 0xFFFFFFFFULL);
+    resume_key = static_cast<uint16_t>(*cursor & 0xFFFFULL);
+    resume_in_shard = ((*cursor & kDefragCursorInShard) != 0);
+  }
+
+  uint32_t work = 0;
+  if (resume_hi == 0) {
+    if (!low_shard_.Empty()) {
+      uint16_t next_key = 0;
+      if (!low_shard_.DefragStep(fn, should_stop, ctx, !resume_in_shard, resume_key, &next_key, &work)) {
+        *cursor = EncodeDefragCursor(0, next_key, true);
+        return false;
+      }
+    }
+    if (high_size_ == 0) {
+      *cursor = 0;
+      return true;
+    }
+    if (should_stop && work > 0 && ((work & 15U) == 0) && should_stop(ctx)) {
+      *cursor = EncodeDefragCursor(high_shards_[0].high32, 0, false);
+      return false;
+    }
+    resume_hi = 1;
+    resume_key = 0;
+    resume_in_shard = false;
+  }
+
+  if (high_shards_ && high_size_ > 0) {
+    uint32_t idx = FindHighShard(resume_hi);
+    for (; idx < high_size_; idx++) {
+      uint32_t hi = high_shards_[idx].high32;
+      bool same_shard = (hi == resume_hi && resume_in_shard);
+      uint16_t start_key = same_shard ? resume_key : 0;
+      if (!same_shard) {
+        if (void* np = fn(ctx, high_shards_[idx].shard)) {
+          high_shards_[idx].shard = static_cast<Roaring32*>(np);
+        }
+      }
+      uint16_t next_key = 0;
+      if (!high_shards_[idx].shard->DefragStep(fn, should_stop, ctx, !same_shard, start_key, &next_key, &work)) {
+        *cursor = EncodeDefragCursor(hi, next_key, true);
+        return false;
+      }
+      resume_in_shard = false;
+      if (idx + 1 < high_size_ && should_stop && ((work & 15U) == 0) && should_stop(ctx)) {
+        *cursor = EncodeDefragCursor(high_shards_[idx + 1].high32, 0, false);
+        return false;
       }
     }
   }
+
+  *cursor = 0;
+  return true;
+}
+
+void RoaringBitmap::Defrag(DefragAllocFn fn, void* ctx) {
+  uint64_t cursor = 0;
+  DefragStep(fn, nullptr, ctx, &cursor);
 }
 
 }  // namespace gemini_bitmap

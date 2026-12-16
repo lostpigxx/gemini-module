@@ -2,11 +2,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
 #include "bitmap_codec.h"
 #include "bitmap_ops.h"
+#include "rm_alloc.h"
 
 using namespace gemini_bitmap;
 
@@ -489,4 +491,282 @@ TEST(RoaringBitmapTest, DecodeBitmapAndChunkMalformedPayloadsRejected) {
   }
   EXPECT_EQ(target.Cardinality(), 1U);
   EXPECT_TRUE(target.Contains(123));
+}
+
+TEST(RoaringBitmapTest, FlipSortedAvoidsRebuildOnExistingAndAppendAndHandlesReverse) {
+  RoaringBitmap bm;
+  // Populate 10,000 existing high shards (even high32 = 2, 4, ..., 20000) + low shard.
+  bm.Add(0);
+  bm.Add(100000);
+  for (uint64_t i = 1; i <= 10000; i++) {
+    bm.Add((i * 2ULL) << 32);
+  }
+  const uint64_t base_card = bm.Cardinality();
+  ASSERT_EQ(base_card, 10002U);
+
+  // 1. Modifying 15, 16, 17 existing shards in-place must allocate 0 new tables/shards.
+  for (size_t n : {size_t{15}, size_t{16}, size_t{17}}) {
+    std::vector<uint64_t> batch;
+    batch.reserve(n);
+    for (size_t i = 1; i <= n; i++) {
+      batch.push_back(((i * 2ULL) << 32) + 1);
+    }
+    uint64_t alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
+    bm.FlipSorted(batch);  // Sets bit +1 in existing array containers (cap >= 4)
+    uint64_t alloc_after = RMTestAllocCalls().load(std::memory_order_relaxed);
+    EXPECT_EQ(alloc_after - alloc_before, 0U);
+    EXPECT_EQ(bm.Cardinality(), base_card + n);
+
+    alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
+    bm.FlipSorted(batch);  // Unsets bit +1 back
+    alloc_after = RMTestAllocCalls().load(std::memory_order_relaxed);
+    EXPECT_EQ(alloc_after - alloc_before, 0U);
+    EXPECT_EQ(bm.Cardinality(), base_card);
+  }
+
+  // 2. Modifying 20 points solely in low_shard_ never touches high_shards_.
+  {
+    std::vector<uint64_t> low_batch;
+    for (uint64_t i = 1; i <= 20; i++) low_batch.push_back(i);
+    bm.FlipSorted(low_batch);
+    EXPECT_EQ(bm.Cardinality(), base_card + 20);
+    bm.FlipSorted(low_batch);
+    EXPECT_EQ(bm.Cardinality(), base_card);
+  }
+
+  // 3. Ordered append of 16, 17, 500 new high shards directly appends without full rebuild.
+  {
+    std::vector<uint64_t> append_batch;
+    for (uint64_t i = 10001; i <= 10500; i++) {
+      append_batch.push_back((i * 2ULL) << 32);
+    }
+    bm.FlipSorted(append_batch);
+    EXPECT_EQ(bm.Cardinality(), base_card + 500);
+    EXPECT_EQ(bm.HighShardCount(), 10500U);
+    for (uint64_t v : append_batch) EXPECT_TRUE(bm.Contains(v));
+  }
+
+  // 4. Reverse / middle bulk insertion (odd high32 shards + emptying some existing shards in same call).
+  {
+    std::vector<uint64_t> mixed_batch;
+    // Empty existing even shards 2, 4, 6 AND insert odd shards 1, 3, 5, ..., 999
+    for (uint64_t i = 1; i <= 500; i++) {
+      mixed_batch.push_back(((i * 2ULL - 1) << 32) + 5);
+      if (i <= 3) mixed_batch.push_back((i * 2ULL) << 32);
+    }
+    std::sort(mixed_batch.begin(), mixed_batch.end());
+    bm.FlipSorted(mixed_batch);
+    EXPECT_EQ(bm.Cardinality(), base_card + 500 + 500 - 3);
+    EXPECT_EQ(bm.HighShardCount(), 10500U + 500U - 3U);
+    EXPECT_FALSE(bm.Contains(2ULL << 32));
+    EXPECT_FALSE(bm.Contains(4ULL << 32));
+    EXPECT_FALSE(bm.Contains(6ULL << 32));
+    EXPECT_TRUE(bm.Contains((1ULL << 32) + 5));
+    EXPECT_TRUE(bm.Contains((999ULL << 32) + 5));
+  }
+
+  // 5. Emptying existing shards without any middle insertion compacts in-place cleanly.
+  {
+    std::vector<uint64_t> clear_batch;
+    for (uint64_t i = 1; i <= 20; i++) {
+      clear_batch.push_back(((i * 2ULL - 1) << 32) + 5);
+    }
+    uint64_t before = bm.Cardinality();
+    uint32_t shards_before = bm.HighShardCount();
+    bm.FlipSorted(clear_batch);
+    EXPECT_EQ(bm.Cardinality(), before - 20);
+    EXPECT_EQ(bm.HighShardCount(), shards_before - 20);
+    for (uint64_t v : clear_batch) EXPECT_FALSE(bm.Contains(v));
+  }
+}
+
+TEST(RoaringBitmapTest, StreamingChunkEncodeAndIncrementalCardinalityReplay) {
+  // Build a bitmap with:
+  // - Multiple dense containers in low_shard_ (spanning multiple 16 KiB chunks)
+  // - Multiple dense containers in a single high shard (high32 = 3, split across chunks)
+  // - Many distinct high shards (high32 = 10..2000) to exercise multi-shard chunk streaming
+  RoaringBitmap src;
+  for (uint64_t c = 0; c < 6; c++) {
+    uint64_t base = c << 16;
+    for (uint64_t i = 0; i < 10000; i += 2) src.Add(base + i);  // 5000 bits (Bitset ~8KB each)
+  }
+  for (uint64_t c = 0; c < 6; c++) {
+    uint64_t base = (3ULL << 32) | (c << 16);
+    for (uint64_t i = 0; i < 10000; i += 2) src.Add(base + i);
+  }
+  for (uint64_t h = 10; h <= 2000; h++) {
+    src.Add((h << 32) + (h & 0xFFFFU));
+    src.Add((h << 32) + (1ULL << 16) + 7);
+  }
+
+  // Stream chunks with 16 KiB limit and replay immediately into a bitmap that has stale data.
+  RoaringBitmap dst;
+  dst.Add(999999);
+  dst.Add((7777ULL << 32) + 1);
+
+  size_t chunk_count = 0;
+  size_t max_seen_chunk = 0;
+  struct StreamReplayCtx {
+    RoaringBitmap* dst;
+    size_t* chunk_count;
+    size_t* max_seen_chunk;
+  } ctx{&dst, &chunk_count, &max_seen_chunk};
+
+  EncodeBitmapChunksStream(
+      src, 16384,
+      [](const char* data, size_t len, void* ud) {
+        auto* c = static_cast<StreamReplayCtx*>(ud);
+        (*c->chunk_count)++;
+        if (len > *c->max_seen_chunk) *c->max_seen_chunk = len;
+        ASSERT_TRUE(ApplyBitmapChunk(c->dst, data, len));
+        // Incremental cardinality must always match a full recomputation after every chunk!
+        uint64_t incremental = c->dst->Cardinality();
+        c->dst->RecomputeCardinality();
+        EXPECT_EQ(incremental, c->dst->Cardinality());
+      },
+      &ctx);
+
+  EXPECT_GT(chunk_count, 5U);
+  EXPECT_LE(max_seen_chunk, 24576U);
+  EXPECT_EQ(dst.Cardinality(), src.Cardinality());
+  EXPECT_EQ(BitmapXorCard(dst, src), 0U);
+  EXPECT_FALSE(dst.Contains(999999));
+  EXPECT_FALSE(dst.Contains((7777ULL << 32) + 1));
+
+  // Verify corrupted chunk leaves dst untouched.
+  std::string bad(12, '\x55');
+  EXPECT_FALSE(ApplyBitmapChunk(&dst, bad.data(), bad.size()));
+  EXPECT_EQ(dst.Cardinality(), src.Cardinality());
+  EXPECT_EQ(BitmapXorCard(dst, src), 0U);
+
+  // Verify reverse-order replay produces identical bitmap & cardinality.
+  auto chunks = EncodeBitmapChunks(src, 16384);
+  ASSERT_EQ(chunks.size(), chunk_count);
+  RoaringBitmap rev_dst;
+  // Apply chunk 0 (reset) first, then remaining chunks in reverse order.
+  ASSERT_TRUE(ApplyBitmapChunk(&rev_dst, chunks[0].data(), chunks[0].size()));
+  for (size_t i = chunks.size(); i > 1; i--) {
+    ASSERT_TRUE(ApplyBitmapChunk(&rev_dst, chunks[i - 1].data(), chunks[i - 1].size()));
+  }
+  EXPECT_EQ(rev_dst.Cardinality(), src.Cardinality());
+  EXPECT_EQ(BitmapXorCard(rev_dst, src), 0U);
+}
+
+TEST(RoaringBitmapTest, MemoryUsageAccountsForAllocatorRoundingWithoutDoubleCounting) {
+  void* mem = RMAlloc(sizeof(RoaringBitmap));
+  auto* bm = new (mem) RoaringBitmap();
+
+  // Empty bitmap: only self allocation (inline low_shard_ not double-counted).
+  EXPECT_EQ(bm->MemoryUsage(true), RMMallocSize(bm, sizeof(RoaringBitmap)));
+  EXPECT_EQ(bm->MemoryUsage(false), sizeof(RoaringBitmap));
+
+  // Create 256 single-run containers (small Run16[1] allocations where allocator rounds up).
+  bm->AddRange(0, (256ULL << 16) - 1);
+  // Add an Array container and a Bitset container and a high shard.
+  bm->Add(300ULL << 16);
+  for (uint64_t i = 0; i < 5000; i++) bm->Add((301ULL << 16) + i * 2);
+  bm->Add((7ULL << 32) + 42);
+
+  size_t reported = bm->MemoryUsage(true);
+  // Must be >= logical minimum and include allocator rounding on all small allocations.
+  size_t logical_min =
+      sizeof(RoaringBitmap) +
+      bm->LowShard().NumContainers() * (sizeof(uint16_t) + sizeof(Container)) +
+      256 * (sizeof(RunContainer) + sizeof(Run16)) +
+      sizeof(ArrayContainer) + sizeof(uint16_t) +
+      sizeof(BitsetContainer) +
+      sizeof(HighShard) + sizeof(Roaring32);
+  EXPECT_GE(reported, logical_min);
+  EXPECT_EQ(bm->GetStat(true).memory_bytes, reported);
+
+  // Specifically verify a single-run container reports actual allocator sizes for both blocks.
+  const Container& run_c = bm->LowShard().ContainerAt(0);
+  ASSERT_EQ(run_c.type, ContainerType::kRun);
+  EXPECT_EQ(run_c.MemoryUsage(),
+            RMMallocSize(run_c.AsRun(), sizeof(RunContainer)) +
+                RMMallocSize(run_c.AsRun()->runs, sizeof(Run16) * run_c.AsRun()->capacity));
+
+  DestroyBitmap(bm);
+}
+
+TEST(RoaringBitmapTest, LargeShardIntegerBoundariesReverseAndWireHeader) {
+  // 1. ReverseRangeUpperBound must handle indices > INT_MAX and up to UINT32_MAX cleanly.
+  constexpr uint32_t kIntMax = 0x7FFFFFFFU;
+  constexpr uint32_t kAboveIntMax = 0x80000000U;
+  constexpr uint32_t kU32Max = 0xFFFFFFFFU;
+
+  EXPECT_EQ(ReverseRangeUpperBound(0, 10, false), 0U);
+  EXPECT_EQ(ReverseRangeUpperBound(0, 10, true), 1U);
+  EXPECT_EQ(ReverseRangeUpperBound(kIntMax, kU32Max, false), kIntMax);
+  EXPECT_EQ(ReverseRangeUpperBound(kIntMax, kU32Max, true), kAboveIntMax);
+  EXPECT_EQ(ReverseRangeUpperBound(kAboveIntMax, kU32Max, false), kAboveIntMax);
+  EXPECT_EQ(ReverseRangeUpperBound(kAboveIntMax, kU32Max, true), kAboveIntMax + 1U);
+  EXPECT_EQ(ReverseRangeUpperBound(kU32Max - 1U, kU32Max, true), kU32Max);
+  EXPECT_EQ(ReverseRangeUpperBound(kU32Max, kU32Max, false), kU32Max);
+
+  // 2. Total shard count must not wrap around at 2^32 (low shard + all 2^32 - 1 high shards).
+  EXPECT_EQ(ComputeTotalShardCount(false, 0), 0ULL);
+  EXPECT_EQ(ComputeTotalShardCount(true, 0), 1ULL);
+  EXPECT_EQ(ComputeTotalShardCount(false, kU32Max), static_cast<uint64_t>(kU32Max));
+  EXPECT_EQ(ComputeTotalShardCount(true, kU32Max), kMaxBitmapShards);
+  EXPECT_EQ(ComputeTotalShardCount(true, kU32Max), (1ULL << 32));
+
+  // 3. Wire header round-trip: v1 for <= UINT32_MAX, v2 for 2^32, reject > 2^32.
+  {
+    std::string h;
+    ASSERT_TRUE(EncodeBitmapHeader(&h, kU32Max));
+    EXPECT_EQ(h.size(), 9U);
+    uint8_t ver = 0;
+    uint64_t ns = 0;
+    size_t hb = 0;
+    ASSERT_TRUE(DecodeBitmapHeader(h.data(), h.size(), &ver, &ns, &hb));
+    EXPECT_EQ(ver, kBitmapWireVersion);
+    EXPECT_EQ(ns, static_cast<uint64_t>(kU32Max));
+    EXPECT_EQ(hb, 9U);
+  }
+  {
+    std::string h;
+    ASSERT_TRUE(EncodeBitmapHeader(&h, kMaxBitmapShards));
+    EXPECT_EQ(h.size(), 13U);
+    uint8_t ver = 0;
+    uint64_t ns = 0;
+    size_t hb = 0;
+    ASSERT_TRUE(DecodeBitmapHeader(h.data(), h.size(), &ver, &ns, &hb));
+    EXPECT_EQ(ver, kBitmapWireVersionV2);
+    EXPECT_EQ(ns, kMaxBitmapShards);
+    EXPECT_EQ(hb, 13U);
+    // Truncated v2 header rejected
+    EXPECT_FALSE(DecodeBitmapHeader(h.data(), 12, &ver, &ns, &hb));
+    // Full DecodeBitmap with v2 header claiming 2^32 shards but no body must reject cleanly
+    EXPECT_EQ(DecodeBitmap(h.data(), h.size()), nullptr);
+  }
+  {
+    std::string h;
+    EXPECT_FALSE(EncodeBitmapHeader(&h, kMaxBitmapShards + 1));
+    // Manually craft v2 header with 2^32 + 1 shards -> must be rejected by DecodeBitmapHeader
+    std::string bad;
+    bad.push_back('G');
+    bad.push_back('M');
+    bad.push_back('B');
+    bad.push_back('M');
+    bad.push_back(static_cast<char>(kBitmapWireVersionV2));
+    uint64_t over = kMaxBitmapShards + 1;
+    for (int i = 0; i < 8; i++) bad.push_back(static_cast<char>((over >> (i * 8)) & 0xFF));
+    EXPECT_FALSE(DecodeBitmapHeader(bad.data(), bad.size(), nullptr, nullptr, nullptr));
+    EXPECT_EQ(DecodeBitmap(bad.data(), bad.size()), nullptr);
+  }
+  // Empty v2 payload (0 shards) decodes cleanly to an empty bitmap.
+  {
+    std::string empty_v2;
+    empty_v2.push_back('G');
+    empty_v2.push_back('M');
+    empty_v2.push_back('B');
+    empty_v2.push_back('M');
+    empty_v2.push_back(static_cast<char>(kBitmapWireVersionV2));
+    empty_v2.append(8, '\0');
+    RoaringBitmap* bm = DecodeBitmap(empty_v2.data(), empty_v2.size());
+    ASSERT_NE(bm, nullptr);
+    EXPECT_TRUE(bm->Empty());
+    DestroyBitmap(bm);
+  }
 }
