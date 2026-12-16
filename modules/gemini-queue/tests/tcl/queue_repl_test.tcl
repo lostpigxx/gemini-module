@@ -49,15 +49,6 @@ proc redis_read_reply_typed {fd} {
   }
 }
 
-proc redis_send_raw {fd args} {
-  set cmd "*[llength $args]\r\n"
-  foreach arg $args {
-    append cmd "\$[string length $arg]\r\n$arg\r\n"
-  }
-  puts -nonewline $fd $cmd
-  flush $fd
-}
-
 proc redis_command {fd args} {
   redis_send_raw $fd {*}$args
   return [lindex [redis_read_reply_typed $fd] 1]
@@ -393,8 +384,9 @@ test_assert "Continuous short-TTL dedup writes with odd cleanup budget stay iden
   assert_digest_match $mfd $rfd q_r6_repl "round-6 reused C0/C1 PSYNC"
 }
 
-close $mfd
-close $rfd
+# A timed-out replication command retires its socket.
+catch {close $mfd}
+catch {close $rfd}
 StopReplicaTestNodes $::failed
 file delete -force $tmpdir
 

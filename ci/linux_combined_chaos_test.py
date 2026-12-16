@@ -17,6 +17,7 @@ Combined Multi-Module Chaos Stress Test (Linux jemalloc + glibc):
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -30,6 +31,25 @@ from cluster_helpers import cluster_ports, wait_for_seed
 import redis
 from redis.cluster import RedisCluster
 from redis.crc import key_slot
+
+
+def expected_failover_error(exc, shard_ids, writer):
+    # Only the writer talks directly to the node killed by the test. The
+    # readers stay on the surviving coordinator and can see its RPC failures.
+    if isinstance(exc, redis.exceptions.ClusterDownError):
+        return True
+    if writer:
+        return type(exc) in (redis.ConnectionError, redis.TimeoutError) or isinstance(
+            exc, (redis.exceptions.TryAgainError, redis.exceptions.MovedError, redis.exceptions.ReadOnlyError))
+    if not isinstance(exc, redis.ResponseError):
+        return False
+    match = re.fullmatch(
+        r"cluster shard (?:unavailable|RPC endpoint not ready) \(([0-9a-f]{8})\)", str(exc))
+    if match is None:
+        match = re.fullmatch(
+            r"cluster shard (?:query|fetch|DFS stats) failed \(([0-9a-f]{8})\): "
+            r"(?:CONNECT_FAILED|DISCONNECTED|TIMEOUT): .+", str(exc))
+    return bool(match and match[1] in shard_ids)
 
 
 def slot_owners(client):
@@ -232,48 +252,48 @@ def main() -> int:
         print(f"  Pre-chaos Cluster RESP3 FT.SEARCH verified: total_results={r3_pre['total_results']}")
 
         check_json_index([(port, c) for _, port, c in masters], acked_json, "seed")
+        kill_idx, kill_port, victim = masters[1]
+        promoted = next(c for _, _, c in replicas if c.info("replication")["master_port"] == kill_port)
+        shard_ids = {c.cluster("MYID")[:8] for c in (victim, promoted)}
+        failing_over = threading.Event()
         worker_errors = []
         stats = {"reads": 0, "writes": 0, "transient_errs": 0}
         lock = threading.Lock()
 
-        def reader_worker():
-            c = redis.Redis(host="127.0.0.1", port=masters[0][1], decode_responses=True, protocol=3, socket_timeout=3.0)
-            while not stop_ev.is_set():
-                try:
-                    res = c.execute_command("FT.SEARCH", "ch_hash", "chaosdoc", "LIMIT", "0", "5")
-                    assert isinstance(res, dict) and "total_results" in res
-                    with lock:
-                        stats["reads"] += 1
-                except redis.RedisError:
-                    with lock:
-                        stats["transient_errs"] += 1
-                    time.sleep(0.05)
-                except Exception as exc:
-                    worker_errors.append(exc)
-                    break
-            c.close()
-
-        def writer_worker():
+        def run_traffic(c, writer):
             i = 1000
             while not stop_ev.is_set():
                 try:
-                    k = f"ch:{{w{i % 20}}}:{i}"
-                    rc.hset(k, mapping={"title": f"chaosdoc live{i}", "cat": "live", "v": str(i)})
+                    if writer:
+                        k = f"ch:{{w{i % 20}}}:{i}"
+                        c.hset(k, mapping={"title": f"chaosdoc live{i}", "cat": "live", "v": str(i)})
+                        i += 1
+                    else:
+                        res = c.execute_command("FT.SEARCH", "ch_hash", "chaosdoc", "LIMIT", "0", "5")
+                        assert isinstance(res, dict) and "total_results" in res
                     with lock:
-                        stats["writes"] += 1
-                    i += 1
-                except redis.RedisError:
+                        stats["writes" if writer else "reads"] += 1
+                except Exception as exc:
+                    if not failing_over.is_set() or not expected_failover_error(exc, shard_ids, writer):
+                        raise
                     with lock:
                         stats["transient_errs"] += 1
                     time.sleep(0.05)
-                except Exception as exc:
-                    worker_errors.append(exc)
-                    return
 
-        threads = (
-            [threading.Thread(target=reader_worker, daemon=True) for _ in range(3)]
-            + [threading.Thread(target=writer_worker, daemon=True)]
-        )
+        def worker(writer):
+            try:
+                if writer:
+                    run_traffic(rc, True)
+                else:
+                    with redis.Redis(host="127.0.0.1", port=masters[0][1], decode_responses=True,
+                                     protocol=3, socket_timeout=3.0) as reader:
+                        run_traffic(reader, False)
+            except Exception as exc:
+                worker_errors.append(exc)
+                stop_ev.set()
+
+        threads = [threading.Thread(target=worker, args=(writer,), daemon=True)
+                   for writer in (False, False, False, True)]
         for t in threads:
             t.start()
 
@@ -308,7 +328,7 @@ def main() -> int:
         print(f"  [Chaos 2] Live migrated {migrated} slots during active traffic + BGSAVE")
 
         # CHAOS 3: SIGKILL master[1] to force replica promotion
-        kill_idx, kill_port, _ = masters[1]
+        failing_over.set()
         procs[kill_idx].send_signal(signal.SIGKILL)
         procs[kill_idx].wait()
         print(f"  [Chaos 3] SIGKILLed master on port {kill_port}; waiting for automatic failover...")
@@ -342,7 +362,9 @@ def main() -> int:
             t.join(timeout=5.0)
         print(f"  Chaos traffic summary: {stats}")
 
-        assert not worker_errors and not any(t.is_alive() for t in threads), worker_errors
+        if worker_errors:
+            raise RuntimeError(f"Unexpected Chaos worker error: {worker_errors[0]}") from worker_errors[0]
+        assert not any(t.is_alive() for t in threads), "Stuck Chaos worker"
         assert stats["reads"] > 0 and stats["writes"] > 0, stats
         live_json_keys = check_json_keys(survivors, acked_json, original_slots)
         assert moved_json <= set(masters[0][2].keys("cj:*")), moved_json

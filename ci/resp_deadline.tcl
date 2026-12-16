@@ -1,0 +1,79 @@
+proc redis_send_raw {fd args} {
+  set cmd "*[llength $args]\r\n"
+  foreach arg $args {
+    append cmd "\$[string length $arg]\r\n$arg\r\n"
+  }
+  puts -nonewline $fd $cmd
+  flush $fd
+}
+
+proc InfoField {info key} {
+  foreach line [split $info "\n"] {
+    if {[string first "$key:" $line] == 0} {
+      return [string trim [string range $line [expr {[string length $key] + 1}] end]]
+    }
+  }
+  return ""
+}
+
+# INFO and WAIT are serialized on RESP2 connections. Read only complete bulk
+# strings and integers, with the same deadline for headers, bodies and ACKs.
+proc ReadSyncReply {fd deadline} {
+  set reply ""
+  while {1} {
+    set remaining [expr {$deadline - [clock milliseconds]}]
+    if {$remaining <= 0} { error "timeout waiting for reply" }
+    set timer [after $remaining [list set ::syncReadable($fd) 0]]
+    fileevent $fd readable [list set ::syncReadable($fd) 1]
+    vwait ::syncReadable($fd)
+    fileevent $fd readable {}
+    after cancel $timer
+    set ready $::syncReadable($fd)
+    unset ::syncReadable($fd)
+    if {!$ready} { error "timeout waiting for reply" }
+    append reply [read $fd]
+    if {[eof $fd]} { error "EOF reading $fd" }
+    set end [string first "\r\n" $reply]
+    if {$end < 0} { continue }
+    set data [string range $reply 1 [expr {$end - 1}]]
+    switch -- [string index $reply 0] {
+      - { error $data }
+      : {
+        if {![string is integer -strict $data] || [string length $reply] != $end + 2} {
+          error "Invalid WAIT response: $data"
+        }
+        return $data
+      }
+      $ {
+        if {![string is integer -strict $data] || $data < 0} { error "Invalid INFO length: $data" }
+        if {[string length $reply] < $end + 4 + $data} { continue }
+        if {[string length $reply] != $end + 4 + $data || [string range $reply end-1 end] ne "\r\n"} {
+          error "Invalid INFO response"
+        }
+        return [string range $reply [expr {$end + 2}] end-2]
+      }
+      default {
+        binary scan [string range $reply 0 63] H* prefix
+        error "Unexpected RESP header (first bytes in hex): $prefix"
+      }
+    }
+  }
+}
+
+proc SyncCommand {fd deadline args} {
+  set remaining [expr {$deadline - [clock milliseconds]}]
+  if {$remaining <= 0} { error "timeout before $args" }
+  if {[lindex $args 0] eq "WAIT"} { lappend args $remaining }
+  fconfigure $fd -blocking 0
+  if {[catch {
+    redis_send_raw $fd {*}$args
+    set reply [ReadSyncReply $fd $deadline]
+  } err]} {
+    # A late reply must never be consumed by the next command on this socket.
+    catch {close $fd}
+    error "$args: $err"
+  }
+  fconfigure $fd -blocking 1
+  if {[clock milliseconds] >= $deadline} { error "timeout after $args" }
+  return $reply
+}

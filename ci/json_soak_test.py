@@ -129,6 +129,24 @@ def get_used_memory(cli):
     return 0
 
 
+def negotiate_protocol(cli, protocol):
+    # HELLO is per connection. A fresh socket after RDB reload starts in RESP2.
+    if protocol not in ("auto", "2", "3"):
+        raise ValueError(f"Unknown RESP_PROTOCOL={protocol}")
+    requested = "3" if protocol == "auto" else protocol
+    try:
+        hello = cli.cmd("HELLO", requested)
+    except RuntimeError as exc:
+        if protocol != "auto" or "NOPROTO" not in str(exc):
+            raise
+        return negotiate_protocol(cli, "2")
+    if isinstance(hello, list):
+        hello = dict(zip(hello[::2], hello[1::2]))
+    if hello["proto"] != int(requested):
+        raise RuntimeError(f"Expected RESP{requested}, got {hello!r}")
+    return requested
+
+
 def start_redis(port, tmpdir, module_path, compat):
     cmd = [
         "redis-server",
@@ -181,15 +199,8 @@ def main():
 
     proc, cli = start_redis(port, tmpdir, module_path, compat)
     try:
-        proto_label = "RESP2"
-        if resp_proto != "2":
-            try:
-                assert cli.cmd("HELLO", "3")["proto"] == 3
-                proto_label = "RESP3"
-            except Exception:
-                if resp_proto == "3":
-                    raise
-                proto_label = "RESP2"
+        resp_proto = negotiate_protocol(cli, resp_proto)
+        proto_label = f"RESP{resp_proto}"
 
         # Enable activedefrag if supported by this Redis build
         defrag_enabled = False
@@ -394,6 +405,8 @@ def main():
         proc.wait(timeout=5)
 
         proc, cli = start_redis(port, tmpdir, module_path, compat)
+        negotiate_protocol(cli, resp_proto)
+        print(f"RDB restart negotiated RESP{resp_proto}")
         for key, exp in expected.items():
             raw = cli.cmd("JSON.GET", key, "$")
             got = json.loads(raw)[0]

@@ -1,0 +1,61 @@
+# No database required. Exercise incomplete frames on real loopback sockets.
+source [file join [file dirname [info script]] replication.tcl]
+
+proc AcceptPeer {fd host port} {
+  fconfigure $fd -translation binary -buffering none
+  set ::peer $fd
+}
+
+set listener [socket -server AcceptPeer -myaddr 127.0.0.1 0]
+set port [lindex [fconfigure $listener -sockname] 2]
+foreach fragment [list "" "\$80\r\npartial" ":1\r"] {
+  set client [socket 127.0.0.1 $port]
+  fconfigure $client -translation binary
+  vwait ::peer
+  puts -nonewline $peer $fragment
+  set command [expr {$fragment eq ":1\r" ? "WAIT 1" : "INFO replication"}]
+  if {![catch {SyncCommand $client [expr {[clock milliseconds] + 50}] {*}$command} err] ||
+      ![string match "*timeout*" $err]} {
+    error "Stalled $command was not bounded: $err"
+  }
+  if {[lsearch -exact [file channels] $client] >= 0} { error "Timed-out socket still open" }
+  close $peer
+}
+close $listener
+
+source [file join [file dirname [info script]] restart.tcl]
+
+# A successful TCP connection is not proof of readiness or process identity.
+proc redis_connect {host port} {
+  set fd [socket $host $port]
+  fconfigure $fd -translation binary
+  return $fd
+}
+proc SendStatus {fd host port} {
+  fconfigure $fd -translation binary -buffering none
+  lappend ::peers $fd
+  set data "process_id:42\r\nloading:[expr {[llength $::peers] == 1}]\r\n"
+  puts -nonewline $fd "\$[string length $data]\r\n$data\r\n"
+}
+set listener [socket -server SendStatus -myaddr 127.0.0.1 0]
+set port [lindex [fconfigure $listener -sockname] 2]
+WaitForServer $port 42 1000
+if {[llength $peers] != 2} { error "Accepted loading server" }
+if {![catch {WaitForServer $port 43 1000} err] || ![string match "*pid 42, expected 43*" $err]} {
+  error "Accepted wrong server or lacked diagnostics: $err"
+}
+foreach fd $peers { close $fd }
+close $listener
+
+# A valid reply delivered to the caller after its deadline must still fail.
+rename SyncCommand RealSyncCommand
+proc SyncCommand {fd deadline args} {
+  if {[lindex $args 0] eq "WAIT"} { return 1 }
+  if {$fd eq "primary"} { return "master_replid:id\r\nmaster_repl_offset:12\r\n" }
+  after [expr {max(0, $deadline - [clock milliseconds] + 5)}]
+  return "master_link_status:up\r\nmaster_replid:id\r\nslave_repl_offset:12\r\n"
+}
+if {![catch {AssertReplicaCaughtUp primary replica 50} err] ||
+    ![string match "*timeout*master_repl_offset:12*slave_repl_offset:12*" $err]} {
+  error "Late catch-up was accepted or lacked diagnostics: $err"
+}

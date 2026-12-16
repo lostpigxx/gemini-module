@@ -47,7 +47,13 @@ class RespClient:
         self.sock = socket.create_connection((host, port), timeout=15)
         self.buf = bytearray()
         if proto == 3:
-            assert self.cmd("HELLO", "3")["proto"] == 3
+            try:
+                hello = self.cmd("HELLO", "3")
+                if hello["proto"] != 3:
+                    raise RuntimeError(f"Expected RESP3, got {hello!r}")
+            except Exception:
+                self.close()
+                raise
 
     def close(self):
         try:
@@ -210,6 +216,26 @@ def pick_offset(rng):
     return UINT64_MAX - rng.randrange(0, 32)
 
 
+def run_worker(tid, port, proto, workload, errors, stop_event):
+    cli = None
+    try:
+        cli = RespClient("127.0.0.1", port, proto=proto)
+        workload(tid, cli)
+    except Exception as exc:
+        errors.append(f"worker-{tid}: {exc!r}")
+        stop_event.set()
+    finally:
+        if cli is not None:
+            cli.close()
+
+
+def check_workers(errors, op_counts):
+    if errors:
+        raise RuntimeError("Soak errors:\n" + "\n".join(errors))
+    if not op_counts or not all(op_counts):
+        raise RuntimeError(f"Missing Bitmap worker activity: {op_counts}")
+
+
 def main():
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} <path/to/gemini_bitmap.so>", file=sys.stderr)
@@ -276,82 +302,78 @@ def main():
         errors = []
         op_counts = [0] * num_workers
 
-        def worker(tid):
+        def workload(tid, cli):
             rng = random.Random(0xB17A0000 + tid)
-            cli = RespClient("127.0.0.1", master_port, proto=proto)
-            try:
-                while not stop_event.is_set():
-                    k1 = key_pool[rng.randrange(len(key_pool))]
-                    k2 = key_pool[rng.randrange(len(key_pool))]
-                    k3 = key_pool[rng.randrange(len(key_pool))]
-                    op = rng.randrange(16)
+            while not stop_event.is_set():
+                k1 = key_pool[rng.randrange(len(key_pool))]
+                k2 = key_pool[rng.randrange(len(key_pool))]
+                k3 = key_pool[rng.randrange(len(key_pool))]
+                op = rng.randrange(16)
 
-                    if op < 3:
-                        offs = [pick_offset(rng) for _ in range(rng.randint(1, 8))]
-                        cli.cmd("RB.ADD", k1, *offs)
-                    elif op == 3:
-                        offs = [pick_offset(rng) for _ in range(rng.randint(1, 6))]
-                        cli.cmd("RB.REM", k1, *offs)
-                    elif op == 4:
-                        cli.cmd("RB.SET", k1, pick_offset(rng), rng.randrange(2),
-                                pick_offset(rng), rng.randrange(2))
-                    elif op == 5:
-                        cli.cmd("RB.FLIP", k1, pick_offset(rng), pick_offset(rng))
-                    elif op == 6:
-                        s = pick_offset(rng)
-                        e = min(UINT64_MAX, s + rng.randrange(1, 2000))
-                        cli.cmd("RB.SETRANGE", k1, s, e)
-                    elif op == 7:
-                        s = pick_offset(rng)
-                        e = min(UINT64_MAX, s + rng.randrange(1, 2000))
-                        cli.cmd("RB.CLEARRANGE", k1, s, e)
-                    elif op == 8:
-                        s = pick_offset(rng)
-                        e = min(UINT64_MAX, s + rng.randrange(1, 1000))
-                        cli.cmd("RB.FLIPRANGE", k1, s, e)
-                    elif op == 9:
-                        cli.cmd("RB.GET", k1, pick_offset(rng))
-                        cli.cmd("RB.MGET", k1, pick_offset(rng), pick_offset(rng))
-                        cli.cmd("RB.CARD", k1)
-                        cli.cmd("RB.MIN", k1)
-                        cli.cmd("RB.MAX", k1)
-                    elif op == 10:
-                        cli.cmd("RB.RANK", k1, pick_offset(rng))
-                        cli.cmd("RB.SELECT", k1, rng.randrange(0, 500))
-                        cli.cmd("RB.NEXT", k1, pick_offset(rng))
-                        cli.cmd("RB.PREV", k1, pick_offset(rng))
-                    elif op == 11:
-                        cli.cmd("RB.RANGE", k1, 0, UINT64_MAX, "LIMIT", rng.randrange(0, 50), 20)
-                        cli.cmd("RB.RANGE", k1, 0, UINT64_MAX, "LIMIT", 0, 20, "REV")
-                        cli.cmd("RB.SCAN", k1, 0, "COUNT", 25)
-                    elif op == 12:
-                        op_name = rng.choice(["AND", "OR", "XOR", "DIFF", "ANDOR"])
-                        cli.cmd("RB.OPCARD", op_name, k1, k2, k3)
-                        cli.cmd("RB.INTERSECTS", k1, k2)
-                        cli.cmd("RB.SUBSET", k1, k2)
-                        cli.cmd("RB.JACCARD", k1, k2)
-                    elif op == 13:
-                        dst = f"soak:dst:{tid}"
-                        op_name = rng.choice(["AND", "OR", "XOR", "DIFF", "ANDOR"])
-                        cli.cmd("RB.OP", op_name, dst, k1, k2)
-                        cli.cmd("RB.OP", "NOT", dst, k1, "MIN", 0, "MAX", 5000)
-                    elif op == 14:
-                        cli.cmd("RB.OPTIMIZE", k1)
-                        cli.cmd("RB.STAT", k1)
-                        cli.cmd("COPY", k1, f"soak:copy:{tid}", "REPLACE")
-                    else:
-                        raw = cli.cmd("RB.EXPORT", k1, raw_bytes=True)
-                        if raw is not None:
-                            cli.cmd("RB.IMPORT", f"soak:imp:{tid}", raw)
+                if op < 3:
+                    offs = [pick_offset(rng) for _ in range(rng.randint(1, 8))]
+                    cli.cmd("RB.ADD", k1, *offs)
+                elif op == 3:
+                    offs = [pick_offset(rng) for _ in range(rng.randint(1, 6))]
+                    cli.cmd("RB.REM", k1, *offs)
+                elif op == 4:
+                    cli.cmd("RB.SET", k1, pick_offset(rng), rng.randrange(2),
+                            pick_offset(rng), rng.randrange(2))
+                elif op == 5:
+                    cli.cmd("RB.FLIP", k1, pick_offset(rng), pick_offset(rng))
+                elif op == 6:
+                    s = pick_offset(rng)
+                    e = min(UINT64_MAX, s + rng.randrange(1, 2000))
+                    cli.cmd("RB.SETRANGE", k1, s, e)
+                elif op == 7:
+                    s = pick_offset(rng)
+                    e = min(UINT64_MAX, s + rng.randrange(1, 2000))
+                    cli.cmd("RB.CLEARRANGE", k1, s, e)
+                elif op == 8:
+                    s = pick_offset(rng)
+                    e = min(UINT64_MAX, s + rng.randrange(1, 1000))
+                    cli.cmd("RB.FLIPRANGE", k1, s, e)
+                elif op == 9:
+                    cli.cmd("RB.GET", k1, pick_offset(rng))
+                    cli.cmd("RB.MGET", k1, pick_offset(rng), pick_offset(rng))
+                    cli.cmd("RB.CARD", k1)
+                    cli.cmd("RB.MIN", k1)
+                    cli.cmd("RB.MAX", k1)
+                elif op == 10:
+                    cli.cmd("RB.RANK", k1, pick_offset(rng))
+                    cli.cmd("RB.SELECT", k1, rng.randrange(0, 500))
+                    cli.cmd("RB.NEXT", k1, pick_offset(rng))
+                    cli.cmd("RB.PREV", k1, pick_offset(rng))
+                elif op == 11:
+                    cli.cmd("RB.RANGE", k1, 0, UINT64_MAX, "LIMIT", rng.randrange(0, 50), 20)
+                    cli.cmd("RB.RANGE", k1, 0, UINT64_MAX, "LIMIT", 0, 20, "REV")
+                    cli.cmd("RB.SCAN", k1, 0, "COUNT", 25)
+                elif op == 12:
+                    op_name = rng.choice(["AND", "OR", "XOR", "DIFF", "ANDOR"])
+                    cli.cmd("RB.OPCARD", op_name, k1, k2, k3)
+                    cli.cmd("RB.INTERSECTS", k1, k2)
+                    cli.cmd("RB.SUBSET", k1, k2)
+                    cli.cmd("RB.JACCARD", k1, k2)
+                elif op == 13:
+                    dst = f"soak:dst:{tid}"
+                    op_name = rng.choice(["AND", "OR", "XOR", "DIFF", "ANDOR"])
+                    cli.cmd("RB.OP", op_name, dst, k1, k2)
+                    cli.cmd("RB.OP", "NOT", dst, k1, "MIN", 0, "MAX", 5000)
+                elif op == 14:
+                    cli.cmd("RB.OPTIMIZE", k1)
+                    cli.cmd("RB.STAT", k1)
+                    cli.cmd("COPY", k1, f"soak:copy:{tid}", "REPLACE")
+                else:
+                    raw = cli.cmd("RB.EXPORT", k1, raw_bytes=True)
+                    if raw is not None:
+                        cli.cmd("RB.IMPORT", f"soak:imp:{tid}", raw)
 
-                    op_counts[tid] += 1
-            except Exception as exc:
-                errors.append(f"worker-{tid}: {exc}")
-                stop_event.set()
-            finally:
-                cli.close()
+                op_counts[tid] += 1
 
-        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(num_workers)]
+        threads = [
+            threading.Thread(target=run_worker, args=(i, master_port, proto, workload, errors, stop_event), daemon=True)
+            for i in range(num_workers)
+        ]
         for t in threads:
             t.start()
 
@@ -382,8 +404,7 @@ def main():
             t.join(timeout=10)
             assert not t.is_alive(), f"Stuck worker: {t.name}"
 
-        if errors:
-            raise RuntimeError("Soak errors:\n" + "\n".join(errors))
+        check_workers(errors, op_counts)
 
         # Wait for replica sync and compare canonical DEBUG DIGEST (even after local RB.OPTIMIZE!)
         wait_persistence(admin, "rdb", 15)

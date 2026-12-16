@@ -146,6 +146,56 @@ Linux 两组 TSan 通过，AVX2 选集 74/74。后续报告提交的独立运行
 这减少一次节点申请，仍受 GitHub 容量影响。核对时 main 没有按名称指定的必需检查。
 最终工作流展开为 9 项，按两组 CTest 各自的用例计数复核，后续结果见 PR。
 
+[提交 5c431a5 的第 116 次 CI](https://github.com/lostpigxx/gemini-module/actions/runs/49769871923)
+9/9 通过，覆盖合并后的 macOS 作业。下列复审仍在该版本验证出可以绕过检查的故障。
+
+## PR #112 独立复审后的修复
+
+[复审记录和原始定位](https://github.com/lostpigxx/gemini-module/pull/112#issuecomment-7769865432)
+以 `5c431a5` 为基线。本轮改动限于测试、运行器自检和文档。前文的产品修复沿用原有实现。
+
+| 等级 | 旧版行为与复现 | 修复与反向验证 |
+| --- | --- | --- |
+| P1 | Bitmap 四个工作线程握手出错，主线程仍报告 0 次操作并通过 | 从连接创建开始捕获异常，检查每个线程的操作数。仅给工作线程返回错误协议，四个错误均带线程编号传回，进程退出 1 |
+| P1 | Chaos 在三次读取成功后吞掉 225 次非暂态错误 | 只在注入故障至选举结束的流量窗口按读写角色识别预期异常。读请求的分片 RPC 错误还要匹配受影响节点。相同注入在第一个异常即停止流量，保留原始异常，退出 1 |
+| P1 | Search 两个重写用例在移走整个 AOF 目录后仍能从独立 RDB 启动并通过 | 校验活动清单、非空且已更新的基文件及增量标记。关闭时禁用保存，隔离独立 RDB，显式启用 AOF。移走 AOF 后两例均报告缺失标记。宽文档确认 Search 强制使用 RDB 前导 |
+| P2 | Queue 的 5 秒追平检查曾接受耗时 5062 ms 的有效偏移 | Queue、RateLimit 的 INFO、WAIT、半帧接收及成功判断共享截止时间。真实套接字停在不完整批量回复时，6 秒全同步检查在 6005 ms 报错。替身迟到的有效偏移在 5068 ms 被拒绝并输出双端状态 |
+| P2 | JSON 大文档在自动重写未结束时再次触发重写 | 分别核对自动和显式重写的运行、排队及退出状态。400 个背景键、每键保存延迟 3000 微秒时，快照、两次重写及重启共 5399 ms。显式使用命令式 AOF，逐字比较恢复后的完整文档 |
+| P2 | JSON Soak 指定 RESP3，RDB 重启后又使用 RESP2 | 初次连接及重启后都执行 HELLO 并校验结果。30 秒真实测试在两次首次 JSON.GET 前读取 CLIENT INFO，均为 resp=3。仅自动选择协议时允许对 NOPROTO 降级 |
+
+### 重启与快照验证
+
+- P1，Search 八处及 JSON 一处在 BGSAVE 后执行 SHUTDOWN SAVE，第二次快照可能覆盖待测文件。
+  现在等待后台保存成功，删除内存中的当次标记，再用 NOSAVE 关闭。重启后必须找回标记及原业务数据。
+  单独保留两模块 SHUTDOWN SAVE 覆盖。隔离 669 字节的 Search RDB 后，测试报告缺失 BGSAVE 标记。
+  JSON 的万条记录用例原先只等待就删键，现在重启后完整比对。两千条记录用例补齐过滤及快照检查。
+- P2，初次四并发验证中 Redis 7 的 Search 在 AOF 重启后收到 LOADING，后续检查连续失败。
+  改为在原有 10 秒启动窗口内核对实际子进程 PID 和 INFO 的 loading 字段。
+  Redis 7 慢加载试验设置 400 个背景键、`key-load-delay=4000`、`loading-process-events-interval-bytes=1024`，
+  记录到 7 次 loading=1，完成后业务断言通过。运行器自检覆盖错误 PID、未加载完毕和半帧超时。
+- 在改进探针的中间版本上，Valkey 9.0 的一次 Search 重启读取到异常 RESP 头，旧诊断只保留了载荷
+  `2`。在 PID 校验加入前后各做 100 次保存、重启、读回，未复现该响应，来源未确定。
+  目前遇到异常帧仍直接失败，并记录探针地址、预期 PID、前 64 字节的十六进制值和服务日志。
+  在 Valkey 9.0 容器用回环套接字注入意外的 RESP 数组，确认报错中包含地址、预期 PID 和原始帧。
+
+### 本轮验证范围
+
+- 三个离线容器使用各自引擎及重新构建的八个模块。每个引擎的 Search Tcl 438/438、
+  JSON Tcl 185/185、运行器自检 7/7。六项复审的注入实验在 Redis 7.2.11 上完成。
+- 另在真实六节点选举窗口内，仅在 SIGKILL 发出后向后台读取注入一次 WRONGTYPE。
+  此时已完成 465 次读、197 次写。脚本报告原始错误、暂态计数为 0，以状态 1 退出。
+- 复审修复期间进行两组额外并发压力测试。每组每种引擎限制到两个核心，连续三轮同时执行两份
+  Chaos、两份 Queue 和一份 RateLimit。合计 Chaos 36/36，JSON 均为 300/300，Queue 36/36，
+  RateLimit 18/18。未延长复制时限，未对失败用例自动重跑。两次中间版本的启动失败单独记录在上节。
+- 最终脚本每种引擎固定四个 CPU 核心，分别运行四并发和六并发。逐项比对两轮任务名，
+  均为 130/130，无重复、跳过或泄漏。Redis 两轮强制提升均捕获 0/170、indexing=1，恢复后 ID 完整。
+
+| 引擎 | 四并发 | 六并发 | Queue 第四次全量同步完成时间（毫秒） |
+| --- | --- | --- | --- |
+| Redis 7.2.11 | 46/46，192 秒 | 46/46，132 秒 | 51、54 |
+| Valkey 9.0.5 | 42/42，179 秒 | 42/42，129 秒 | 1036、1036 |
+| Valkey 9.1.1 | 42/42，179 秒 | 42/42，135 秒 | 992、1034 |
+
 ### 复现方式
 
 在对应引擎的独立 Linux 测试容器中，从仓库根目录执行。Redis 集成另设置
@@ -157,6 +207,9 @@ export SOAK_DURATION_SEC=30 JSON_SOAK_DURATION_SEC=30 SEARCH_SOAK_DURATION_SEC=3
 export BITMAP_SOAK_DURATION_SEC=20 TS_SOAK_DURATION_SEC=20 GRAPH_SOAK_DURATION_SEC=20
 MAX_PARALLEL_JOBS=4 CI_MODE=integration-and-soak bash ci/run_tests.sh
 MAX_PARALLEL_JOBS=6 CI_MODE=integration-and-soak bash ci/run_tests.sh
+python3 ci/runner_test.py -v
+tclsh modules/gemini-search/tests/tcl/search_test.tcl build/gemini_search.so
+tclsh modules/gemini-json/tests/tcl/json_test.tcl build/gemini_json.so
 python3 ci/linux_combined_chaos_test.py build/gemini_{bloom,json,search}.so
 tclsh modules/gemini-queue/tests/tcl/queue_repl_test.tcl build/gemini_queue.so
 python3 ci/persistence_limits_test.py

@@ -1,12 +1,5 @@
 # Shared by the Queue and RateLimit PSYNC suites. Each suite supplies its RESP client.
-proc InfoField {info key} {
-  foreach line [split $info "\n"] {
-    if {[string first "$key:" $line] == 0} {
-      return [string trim [string range $line [expr {[string length $key] + 1}] end]]
-    }
-  }
-  return ""
-}
+source [file join [file dirname [info script]] resp_deadline.tcl]
 
 proc StartReplicaTestNode {bin module port dir options} {
   file mkdir $dir
@@ -15,16 +8,15 @@ proc StartReplicaTestNode {bin module port dir options} {
       --repl-diskless-sync yes --repl-diskless-sync-delay 0 --loadmodule $module --daemonize no]
   set pid [exec {*}$cmd {*}$options >& "$dir/server.log" &]
   lappend ::nodes [list $pid $dir]
-  for {set i 0} {$i < 50} {incr i} {
+  set deadline [expr {[clock milliseconds] + 5000}]
+  while {[clock milliseconds] < $deadline} {
     if {![catch {redis_connect 127.0.0.1 $port} fd]} {
-      if {![catch {redis_command $fd INFO server} info]} {
-        if {[InfoField $info process_id] ne $pid} {
-          close $fd
-          error "Port $port belongs to another process (expected pid $pid)"
-        }
-        return $fd
+      set info [SyncCommand $fd $deadline INFO server]
+      if {[InfoField $info process_id] ne $pid} {
+        close $fd
+        error "Port $port belongs to another process (expected pid $pid)"
       }
-      close $fd
+      return $fd
     }
     after 100
   }
@@ -47,11 +39,19 @@ proc StopReplicaTestNodes {failed} {
 
 proc WaitForFullSync {mfd rfd expected timeout} {
   set start [clock milliseconds]
+  set deadline [expr {$start + $timeout}]
   set last ""
+  set m "not received"
+  set r "not received"
   while {1} {
-    set m [redis_command $mfd INFO replication]
-    set r [redis_command $rfd INFO replication]
-    set full [InfoField [redis_command $mfd INFO stats] sync_full]
+    if {[catch {
+      set m [SyncCommand $mfd $deadline INFO replication]
+      set r [SyncCommand $rfd $deadline INFO replication]
+      set full [InfoField [SyncCommand $mfd $deadline INFO stats] sync_full]
+    } err]} {
+      set elapsed [expr {[clock milliseconds] - $start}]
+      error "PSYNC #$expected +${elapsed}ms: $err\nprimary: $m\nreplica: $r"
+    }
     set online [expr {[string first "state=online" $m] >= 0}]
     set link [InfoField $r master_link_status]
     set loading [InfoField $r master_sync_in_progress]
@@ -70,26 +70,35 @@ proc WaitForFullSync {mfd rfd expected timeout} {
       if {$full ne $expected} { error "Expected full PSYNC #$expected, got $full\n$m\n$r" }
       return
     }
-    after 50
+    after [expr {min(50, $timeout - $elapsed)}]
   }
 }
 
-proc AssertReplicaCaughtUp {mfd rfd} {
+proc AssertReplicaCaughtUp {mfd rfd {timeout 5000}} {
   # WAIT covers this client. Timer jobs and blocked clients can write on other connections.
-  set primary [redis_command $mfd INFO replication]
-  set target [InfoField $primary master_repl_offset]
   set start [clock milliseconds]
-  if {[redis_command $mfd WAIT 1 5000] != 1} { error "Missing replication ACK for offset $target" }
-  while {1} {
-    set replica [redis_command $rfd INFO replication]
-    set applied [InfoField $replica slave_repl_offset]
-    if {[InfoField $replica master_link_status] eq "up" &&
-        [InfoField $replica master_replid] eq [InfoField $primary master_replid] &&
-        [string is wideinteger -strict $applied] && [string is wideinteger -strict $target] &&
-        $applied >= $target} { return }
-    if {[clock milliseconds] - $start >= 5000} {
-      error "Replica did not apply offset $target\nprimary: $primary\nreplica: $replica"
+  set deadline [expr {$start + $timeout}]
+  set primary "not received"
+  set replica "not received"
+  if {[catch {
+    set primary [SyncCommand $mfd $deadline INFO replication]
+    set target [InfoField $primary master_repl_offset]
+    set history [InfoField $primary master_replid]
+    if {$history eq "" || ![string is wideinteger -strict $target]} { error "Missing primary history or offset" }
+    if {[SyncCommand $mfd $deadline WAIT 1] != 1} { error "Missing replication ACK for offset $target" }
+    while {1} {
+      set replica [SyncCommand $rfd $deadline INFO replication]
+      set applied [InfoField $replica slave_repl_offset]
+      set remaining [expr {$deadline - [clock milliseconds]}]
+      if {$remaining <= 0} { error "timeout waiting for offset $target" }
+      if {[InfoField $replica master_link_status] eq "up" &&
+          [InfoField $replica master_replid] eq $history &&
+          [string is wideinteger -strict $applied] && $applied >= $target} { break }
+      after [expr {min(10, $remaining)}]
     }
-    after 10
+  } err]} {
+    set elapsed [expr {[clock milliseconds] - $start}]
+    error "Replica catch-up +${elapsed}ms: $err\nprimary: $primary\nreplica: $replica"
   }
+  return 1
 }

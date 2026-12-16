@@ -48,12 +48,7 @@ proc redis_read_reply_typed {fd} {
 }
 
 proc redis_command {fd args} {
-  set cmd "*[llength $args]\r\n"
-  foreach arg $args {
-    append cmd "\$[string length $arg]\r\n$arg\r\n"
-  }
-  puts -nonewline $fd $cmd
-  flush $fd
+  redis_send_raw $fd {*}$args
   return [lindex [redis_read_reply_typed $fd] 1]
 }
 
@@ -148,7 +143,7 @@ if {[catch {
   redis_command $mfd RL.SETTLE rl:gw l_short NOW 5000
 
   # Wait for replication sync
-  assert_eq [redis_command $mfd WAIT 1 5000] 1 "replica acknowledged all writes"
+  assert_eq [AssertReplicaCaughtUp $mfd $rfd] 1 "replica acknowledged all writes"
   assert_eq [redis_command $rfd DEBUG DIGEST-VALUE rl:quota] [redis_command $mfd DEBUG DIGEST-VALUE rl:quota] \
     "Replica replays RL.RULE.SET and RL.ACQUIRE above local quotas"
 

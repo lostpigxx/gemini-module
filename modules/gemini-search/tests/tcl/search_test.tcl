@@ -6,6 +6,7 @@
 # Usage: tclsh search_test.tcl [path/to/gemini_search.so]
 
 package require Tcl 8.5
+source [file join [file dirname [info script]] .. .. .. .. ci restart.tcl]
 
 # ============================================================
 # Minimal Redis client over TCP (no external dependencies)
@@ -18,12 +19,7 @@ proc redis_connect {host port} {
 }
 
 proc redis_command {fd args} {
-  set cmd "*[llength $args]\r\n"
-  foreach arg $args {
-    append cmd "\$[string length $arg]\r\n$arg\r\n"
-  }
-  puts -nonewline $fd $cmd
-  flush $fd
+  redis_send_raw $fd {*}$args
   return [redis_read_reply $fd]
 }
 
@@ -145,32 +141,9 @@ set test_dir "/tmp/search_tcl_test_[pid]"
 file delete -force $test_dir
 file mkdir $test_dir
 
-proc start_redis {module_path port} {
+proc start_redis {module_path port args} {
   global test_dir
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $test_dir/search_tcl_test.log \
-      --dbfilename search_tcl_test.rdb \
-      --dir $test_dir \
-      --enable-debug-command local \
-      --loadmodule $module_path
-  }
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      return
-    }
-    after 100
-  }
-  catch {
-    set f [open $test_dir/search_tcl_test.log r]
-    puts "Redis log:\n[read $f]"
-    close $f
-  }
-  error "redis-server failed to start on port $port"
+  StartTestServer search $module_path $port $test_dir {*}$args
 }
 
 proc stop_redis {fd} {
@@ -1007,16 +980,7 @@ test "FT.ADD docs for persistence" {
 } {OK}
 
 test_assert "Data survives BGSAVE + restart" {
-  r BGSAVE
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set info [r FT.INFO persistidx]
   set num_docs_label [lindex $info 2]
@@ -1297,16 +1261,7 @@ test_assert "LIMIT on auto-indexed docs" {
 puts "\n--- ON HASH persistence ---"
 
 test_assert "ON HASH index survives BGSAVE + restart" {
-  r BGSAVE
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set info [r FT.INFO autoidx]
   set found_def 0
@@ -1589,16 +1544,7 @@ test "FT.ADD TEXT persistence docs" {
 } {OK}
 
 test_assert "TEXT index survives BGSAVE + restart" {
-  r BGSAVE
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set result [r FT.SEARCH persisttext "@name:hello"]
   set total [lindex $result 0]
@@ -1727,20 +1673,7 @@ test "FT.ADD docs for AOF" {
 } {OK}
 
 test_assert "Data survives BGREWRITEAOF + restart (appendonly)" {
-  # Enable appendonly — this triggers an initial AOF write
-  r CONFIG SET appendonly yes
-  after 2000
-  # Trigger a rewrite and verify recovery from the AOF base snapshot
-  catch { r BGREWRITEAOF }
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRewrittenAof .rdb
 
   set info [r FT.INFO aofidx]
   set num_docs_label [lindex $info 2]
@@ -1891,16 +1824,7 @@ test "FT.ADD HNSW persistence docs" {
 } {OK}
 
 test_assert "HNSW survives BGSAVE + restart" {
-  r BGSAVE
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set info [r FT.INFO hnswpersist]
   set fields [lindex $info 7]
@@ -2848,15 +2772,7 @@ test_assert "NOSTEM, LANGUAGE, and synonyms survive BGSAVE + restart" {
   r FT.ADD p27rdb d1 FIELDS exact running name Jon
   r FT.SYNUPDATE p27rdb g1 fast quick
 
-  r BGSAVE
-  after 500
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   # Verify NOSTEM preserved (run does NOT stem-match running)
   set res [r FT.SEARCH p27rdb "@exact:run"]
@@ -2873,23 +2789,15 @@ test_assert "NOSTEM, LANGUAGE, and synonyms survive BGSAVE + restart" {
   r FT.DROPINDEX p27rdb
 }
 
-test_assert "Wide document (>10 fields) survives command-AOF rewrite + restart" {
+test_assert "Wide document (>10 fields) survives AOF rewrite with enforced RDB preamble" {
   r FT.CREATE p27wide SCHEMA f1 TAG f2 TAG f3 TAG f4 TAG f5 TAG f6 TAG f7 TAG f8 TAG f9 TAG f10 TAG f11 TAG f12 TAG
   r FT.ADD p27wide w1 FIELDS f1 v1 f2 v2 f3 v3 f4 v4 f5 v5 f6 v6 f7 v7 f8 v8 f9 v9 f10 v10 f11 v11 f12 v12
 
   r CONFIG SET aof-use-rdb-preamble no
-  r CONFIG SET appendonly yes
-  after 1000
-  catch { r BGREWRITEAOF }
-  after 1500
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  if {[lindex [r CONFIG GET aof-use-rdb-preamble] 1] ne "yes"} {
+    error "Search must preserve index metadata via the RDB preamble"
+  }
+  RestartFromRewrittenAof .rdb
 
   set res [r FT.SEARCH p27wide {@f12:{v12}}]
   if {[lindex $res 0] != 1} { error "Expected 1 match for f12:v12 after AOF rewrite, got $res" }
@@ -2903,15 +2811,7 @@ test_assert "Redis 7 aux RDB persists aliases, suggest dicts, term dicts, and co
   r FT.DICTADD p27dict alpha beta
   r FT.CONFIG SET TIMEOUT 1234
 
-  r BGSAVE
-  after 500
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set sug [r FT.SUGGET p27sug "red" WITHPAYLOADS]
   if {[lindex $sug 0] ne "redis" || [lindex $sug 1] ne "db"} {
@@ -3305,14 +3205,7 @@ test_assert "VECTOR FLOAT64 type supports KNN and survives BGSAVE + restart" {
   if {[lsearch [lindex $res 2] "my_dist"] < 0} { error "Expected custom AS alias 'my_dist', got $res" }
 
   # Verify FLOAT64 survives RDB restart
-  r BGSAVE
-  after 500
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set res2 [r FT.SEARCH p32f64 {*=>[KNN 1 @emb $q]} PARAMS 2 q $d1]
   if {[lindex $res2 0] != 1 || [lindex $res2 1] ne "a1"} { error "Expected a1 after restart, got $res2" }
@@ -4400,15 +4293,7 @@ test_assert "Phase 59: QUANTIZATION BQ + DICT + LANGUAGE_FIELD survive BGSAVE + 
     error "Expected custom_dict in FT.INFO, got $info0"
   }
 
-  r BGSAVE
-  after 500
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set info1 [r FT.INFO p59idx]
   if {[lsearch $info1 "custom_dict"] < 0} {
@@ -5958,12 +5843,7 @@ test_assert "Phase 82: QUANTIZATION RABITQ (FLAT, HNSW, RERANK FP16) + RDB round
   }
 
   # Verify RDB persistence survives SHUTDOWN SAVE + restart
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb SAVE
 
   set res_h_after [r FT.SEARCH p82_rq_hnsw "*=>\[KNN 3 @vec \$q EF_RUNTIME 32\]" PARAMS 2 q $target_blob NOCONTENT]
   if {[lindex $res_h_after 0] != 3 || [lindex $res_h_after 1] ne "p82h:7"} {

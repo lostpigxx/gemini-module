@@ -6,6 +6,7 @@
 # Usage: tclsh json_test.tcl [path/to/gemini_json.so]
 
 package require Tcl 8.5
+source [file join [file dirname [info script]] .. .. .. .. ci restart.tcl]
 
 # ============================================================
 # Minimal Redis client over TCP (no external dependencies)
@@ -18,12 +19,7 @@ proc redis_connect {host port} {
 }
 
 proc redis_command {fd args} {
-  set cmd "*[llength $args]\r\n"
-  foreach arg $args {
-    append cmd "\$[string length $arg]\r\n$arg\r\n"
-  }
-  puts -nonewline $fd $cmd
-  flush $fd
+  redis_send_raw $fd {*}$args
   return [redis_read_reply $fd]
 }
 
@@ -147,30 +143,7 @@ file mkdir $test_dir
 
 proc start_redis {module_path port args} {
   global test_dir
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $test_dir/json_tcl_test.log \
-      --enable-debug-command local \
-      --dbfilename json_tcl_test.rdb \
-      --dir $test_dir \
-      --loadmodule $module_path {*}$args
-  }
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      return
-    }
-    after 100
-  }
-  catch {
-    set f [open $test_dir/json_tcl_test.log r]
-    puts "Redis log:\n[read $f]"
-    close $f
-  }
-  error "redis-server failed to start on port $port"
+  StartTestServer json $module_path $port $test_dir {*}$args
 }
 
 proc stop_redis {fd} {
@@ -809,16 +782,7 @@ test_assert "Data survives BGSAVE + restart" {
   r DEL persist_test
   r JSON.SET persist_test $ {{"name":"Alice","scores":[10,20,30]}}
 
-  r BGSAVE
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set name [r JSON.GET persist_test .name]
   set scores [r JSON.ARRLEN persist_test .scores]
@@ -827,6 +791,13 @@ test_assert "Data survives BGSAVE + restart" {
     error "Name mismatch after restart: $name"
   }
   if {$scores != 3} { error "Scores length=$scores after restart, expected 3" }
+}
+
+test_assert "JSON changes survive SHUTDOWN SAVE" {
+  r JSON.SET shutdown_doc $ {{"value":42}}
+  RestartFromRdb SAVE
+  if {[r JSON.GET shutdown_doc .value] ne "42"} { error "Missing shutdown_doc after SHUTDOWN SAVE" }
+  r DEL shutdown_doc
 }
 
 puts "\n=== Redis 7 ModuleType & Master-Replica PSYNC ==="
@@ -1180,12 +1151,15 @@ test_assert "Large document (~300KB) SET/GET/Filter/BGSAVE/BGREWRITEAOF" {
   set depth [r JSON.DEBUG DEPTH largedoc .]
   if {$depth != 3} { error "Expected depth 3, got $depth" }
 
-  # Trigger AOF rewrite (exercises AofRewriteJson on large doc)
-  r CONFIG SET appendonly yes
-  after 500
-  r BGREWRITEAOF
-  after 1000
-  r CONFIG SET appendonly no
+  set filtered [r JSON.GET largedoc {$.records[?(@.id >= 1998)].id}]
+  if {$filtered ne {[1998,1999]}} { error "Unexpected filtered: $filtered" }
+  SaveSnapshot
+
+  # The first rewrite uses the default preamble. Exercise AofRewriteJson
+  # explicitly in the second rewrite, then reload the entire command stream.
+  set before [r JSON.GET largedoc .]
+  RestartFromRewrittenAof .aof
+  if {[r JSON.GET largedoc .] ne $before} { error "Large JSON changed during AOF replay" }
   r DEL largedoc
 }
 
@@ -1375,8 +1349,9 @@ test_assert "1.5MB document SET/GET/Filter/BGSAVE + restart recovery" {
   if {[r JSON.ARRLEN megadoc .records] != 10000} { error "Expected 10000 records" }
   set filtered [r JSON.GET megadoc {$.records[?(@.id >= 9995 && length(@.tags) == 2)].id}]
   if {$filtered ne {[9995,9996,9997,9998,9999]}} { error "Unexpected filtered: $filtered" }
-  r BGSAVE
-  after 1500
+  set before [r JSON.GET megadoc .]
+  RestartFromRdb BGSAVE
+  if {[r JSON.GET megadoc .] ne $before} { error "Large JSON changed during RDB replay" }
   r DEL megadoc
 }
 
