@@ -194,6 +194,12 @@ void Roaring32::MergeContainers(Visit visit) {
 
 void Roaring32::FlipSorted(const uint64_t* begin, const uint64_t* end) {
   if (begin == end) return;
+  if (end - begin < 16) {
+    for (const uint64_t* p = begin; p != end; ++p) {
+      Flip(static_cast<uint32_t>(*p));
+    }
+    return;
+  }
 
   auto make_new_container = [](const uint64_t* g_begin, const uint64_t* g_end) -> Container {
     const uint32_t cnt = static_cast<uint32_t>(g_end - g_begin);

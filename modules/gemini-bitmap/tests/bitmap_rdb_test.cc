@@ -239,10 +239,10 @@ TEST_F(BitmapRdbTest, MalformedRdbContentValidationAndTypeCallbacks) {
   EXPECT_EQ(FreeEffortBitmap2(nullptr, nullptr), 1U);
   EXPECT_GE(FreeEffortBitmap2(nullptr, &bm), 2U);
   EXPECT_EQ(BitmapMemUsage2(nullptr, nullptr, 0), 0U);
-  EXPECT_GT(BitmapMemUsage2(nullptr, &bm, 0), 0U);
   EXPECT_EQ(CopyBitmap2(nullptr, nullptr), nullptr);
   void* cp = CopyBitmap2(nullptr, &bm);
   ASSERT_NE(cp, nullptr);
+  EXPECT_GT(BitmapMemUsage2(nullptr, cp, 0), 0U);
   EXPECT_EQ(static_cast<RoaringBitmap*>(cp)->Cardinality(), 2U);
   FreeBitmap(cp);
 }

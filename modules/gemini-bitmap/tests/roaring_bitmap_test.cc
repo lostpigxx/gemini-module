@@ -578,6 +578,42 @@ TEST(RoaringBitmapTest, FlipSortedAvoidsRebuildOnExistingAndAppendAndHandlesReve
     EXPECT_EQ(bm.HighShardCount(), shards_before - 20);
     for (uint64_t v : clear_batch) EXPECT_FALSE(bm.Contains(v));
   }
+
+  // 6. Small-batch (< 16) insertion right before the last element must NOT rebuild the full table
+  //    at either the container layer (s=16) or the high-shard layer (s=32).
+  {
+    // Container layer: 10,000 containers (1..9999 and 10002), capacity is 16384 -> spare room.
+    RoaringBitmap cont_bm;
+    for (uint64_t i = 1; i <= 9999; i++) cont_bm.Add(i << 16);
+    cont_bm.Add(10002ULL << 16);
+    const void* keys_before = &cont_bm.LowShard().ContainerAt(0);
+    std::vector<uint64_t> ins2 = {10000ULL << 16, 10001ULL << 16};
+    uint64_t alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
+    cont_bm.FlipSorted(ins2);
+    uint64_t alloc_after = RMTestAllocCalls().load(std::memory_order_relaxed);
+    // Only 2 ArrayContainer structs + 2 data buffers (4 allocs); no full table rebuild!
+    EXPECT_LE(alloc_after - alloc_before, 4U);
+    EXPECT_EQ(&cont_bm.LowShard().ContainerAt(0), keys_before);
+    EXPECT_EQ(cont_bm.Cardinality(), 10002U);
+    EXPECT_TRUE(cont_bm.Contains(10000ULL << 16));
+    EXPECT_TRUE(cont_bm.Contains(10001ULL << 16));
+
+    // High-shard layer: 10,000 high shards (1..9999 and 10002), capacity is 16384 -> spare room.
+    RoaringBitmap shard_bm;
+    for (uint64_t i = 1; i <= 9999; i++) shard_bm.Add(i << 32);
+    shard_bm.Add(10002ULL << 32);
+    const void* hs_before = &shard_bm.HighShardAt(0);
+    std::vector<uint64_t> shard_ins2 = {10000ULL << 32, 10001ULL << 32};
+    alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
+    shard_bm.FlipSorted(shard_ins2);
+    alloc_after = RMTestAllocCalls().load(std::memory_order_relaxed);
+    // Only 2 Roaring32 shards + tiny keys/containers/Array buffers (<= 10 allocs); high_shards_ untouched!
+    EXPECT_LE(alloc_after - alloc_before, 10U);
+    EXPECT_EQ(&shard_bm.HighShardAt(0), hs_before);
+    EXPECT_EQ(shard_bm.HighShardCount(), 10002U);
+    EXPECT_TRUE(shard_bm.Contains(10000ULL << 32));
+    EXPECT_TRUE(shard_bm.Contains(10001ULL << 32));
+  }
 }
 
 TEST(RoaringBitmapTest, StreamingChunkEncodeAndIncrementalCardinalityReplay) {

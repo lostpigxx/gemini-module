@@ -544,10 +544,17 @@ uint64_t Roaring32MultiAndOrCard(const Roaring32& lhs, const std::vector<const R
 
   while (!pq.empty() && lhs_pos < lhs_n && total < lhs_card) {
     uint16_t target = pq.top().key;
-    lhs_pos = GallopLowerBoundIndex(lhs_pos, lhs_n, target,
-                                    [&](uint32_t i) { return lhs.KeyAt(i); });
+    lhs_pos = GallopLowerBoundIndex(lhs_pos, lhs_n, target, [&](uint32_t i) {
+#ifdef REDIS_BITMAP_TESTING
+      g_last_opcard_visits.lhs_container_key_reads++;
+#endif
+      return lhs.KeyAt(i);
+    });
     if (lhs_pos >= lhs_n) break;
 
+#ifdef REDIS_BITMAP_TESTING
+    g_last_opcard_visits.lhs_container_key_reads++;
+#endif
     uint16_t lk = lhs.KeyAt(lhs_pos);
     if (lk > target) {
       while (!pq.empty() && pq.top().key < lk) {
@@ -793,10 +800,17 @@ uint64_t BitmapMultiOpCard(BitmapOpType op, const std::vector<const RoaringBitma
 
       while (!pq.empty() && lhs_pos < lhs_n && and_or_total < lhs_card) {
         uint32_t target = pq.top().high32;
-        lhs_pos = GallopLowerBoundIndex(lhs_pos, lhs_n, target,
-                                        [&](uint32_t i) { return lhs->HighShardAt(i).high32; });
+        lhs_pos = GallopLowerBoundIndex(lhs_pos, lhs_n, target, [&](uint32_t i) {
+#ifdef REDIS_BITMAP_TESTING
+          g_last_opcard_visits.lhs_shard_key_reads++;
+#endif
+          return lhs->HighShardAt(i).high32;
+        });
         if (lhs_pos >= lhs_n) break;
 
+#ifdef REDIS_BITMAP_TESTING
+        g_last_opcard_visits.lhs_shard_key_reads++;
+#endif
         uint32_t lhi = lhs->HighShardAt(lhs_pos).high32;
         if (lhi > target) {
           while (!pq.empty() && pq.top().high32 < lhi) {

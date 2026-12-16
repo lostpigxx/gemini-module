@@ -48,6 +48,8 @@ void DestroyBitmap(RoaringBitmap* bm);
 struct BitmapOpCardVisitStats {
   uint64_t lhs_shard_visits = 0;
   uint64_t lhs_container_visits = 0;
+  uint64_t lhs_shard_key_reads = 0;
+  uint64_t lhs_container_key_reads = 0;
 };
 BitmapOpCardVisitStats GetLastOpCardVisitStats();
 #endif

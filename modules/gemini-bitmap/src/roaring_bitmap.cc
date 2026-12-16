@@ -257,6 +257,10 @@ void RoaringBitmap::MergeShards(Visit visit) {
 
 void RoaringBitmap::FlipSorted(const std::vector<uint64_t>& offsets) {
   if (offsets.empty()) return;
+  if (offsets.size() < 16) {
+    for (uint64_t off : offsets) Flip(off);
+    return;
+  }
 
   size_t pos = 0;
   // Handle low 32-bit shard directly without ever touching high_shards_.

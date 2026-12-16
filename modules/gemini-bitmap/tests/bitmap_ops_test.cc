@@ -211,7 +211,8 @@ TEST(BitmapOpsTest, SparseAndOrAndDiffJumpAndStopWhenRhsExhausted) {
   ASSERT_EQ(lhs_card, 24000U);
 
   auto run_case = [&](const std::vector<RoaringBitmap>& rhs_owned, uint64_t expected_andor,
-                      uint64_t max_shard_visits, uint64_t max_cont_visits) {
+                      uint64_t max_shard_visits, uint64_t max_cont_visits,
+                      uint64_t max_shard_reads, uint64_t max_cont_reads) {
     std::vector<const RoaringBitmap*> inputs;
     inputs.reserve(1 + rhs_owned.size());
     inputs.push_back(&lhs);
@@ -227,6 +228,8 @@ TEST(BitmapOpsTest, SparseAndOrAndDiffJumpAndStopWhenRhsExhausted) {
       EXPECT_EQ(alloc_after - alloc_before, 0U);
       EXPECT_LE(visits.lhs_shard_visits, max_shard_visits);
       EXPECT_LE(visits.lhs_container_visits, max_cont_visits);
+      EXPECT_LE(visits.lhs_shard_key_reads, max_shard_reads);
+      EXPECT_LE(visits.lhs_container_key_reads, max_cont_reads);
     }
   };
 
@@ -237,27 +240,29 @@ TEST(BitmapOpsTest, SparseAndOrAndDiffJumpAndStopWhenRhsExhausted) {
       rhs[i].Add(((static_cast<uint64_t>(i) + 1) << 32) + 5);
       rhs[i].Add((static_cast<uint64_t>(i) << 16) + 5);
     }
-    run_case(rhs, 32, 16, 16);
+    run_case(rhs, 32, 16, 16, 64, 64);
   }
 
   // 2. Tail hit (K = 16): RHS touches only last 16 high shards (19985..20000) & containers (3984..3999).
+  //    Galloping jumps logarithmically (~30 reads + 16 hits << linear 20,000 / 4,000 reads).
   {
     std::vector<RoaringBitmap> rhs(16);
     for (size_t i = 0; i < 16; i++) {
       rhs[i].Add(((19985ULL + i) << 32) + 5);
       rhs[i].Add(((3984ULL + i) << 16) + 5);
     }
-    run_case(rhs, 32, 16, 16);
+    run_case(rhs, 32, 16, 16, 200, 150);
   }
 
-  // 3. Disjoint above max: RHS high shards > 20000 and containers > 3999 -> 0 LHS visits!
+  // 3. Disjoint above max: RHS high shards > 20000 and containers > 3999 -> 0 LHS visits,
+  //    logarithmic key reads (~30 reads << linear 20,000 / 4,000 reads).
   {
     std::vector<RoaringBitmap> rhs(16);
     for (size_t i = 0; i < 16; i++) {
       rhs[i].Add(((30000ULL + i) << 32) + 5);
       rhs[i].Add(((5000ULL + i) << 16) + 5);
     }
-    run_case(rhs, 0, 0, 0);
+    run_case(rhs, 0, 0, 0, 80, 60);
   }
 
   // 4. Disjoint below min / gaps: LHS only has even high shards in [10000..30000], RHS has shards 1..16 -> 0 visits!
@@ -273,8 +278,12 @@ TEST(BitmapOpsTest, SparseAndOrAndDiffJumpAndStopWhenRhsExhausted) {
     uint64_t alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
     EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAndOr, inputs), 0U);
     EXPECT_EQ(RMTestAllocCalls().load(std::memory_order_relaxed) - alloc_before, 0U);
-    EXPECT_EQ(GetLastOpCardVisitStats().lhs_shard_visits, 0U);
+    auto v1 = GetLastOpCardVisitStats();
+    EXPECT_EQ(v1.lhs_shard_visits, 0U);
+    EXPECT_LE(v1.lhs_shard_key_reads, 16U);
     EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kDiff, inputs), shifted_lhs.Cardinality());
-    EXPECT_EQ(GetLastOpCardVisitStats().lhs_shard_visits, 0U);
+    auto v2 = GetLastOpCardVisitStats();
+    EXPECT_EQ(v2.lhs_shard_visits, 0U);
+    EXPECT_LE(v2.lhs_shard_key_reads, 16U);
   }
 }
