@@ -1980,6 +1980,134 @@ test_assert "Issue #102 #16: Depth-128 array leaf is addressable via 128 index s
   r DEL d128
 }
 
+# ============================================================
+puts "\n=== Issue #102 Comment Design Decisions (Duplicate Writes, RedisJSON v8.12.0 Array Bounds, Atomic ARRINSERT) ==="
+
+test_assert "Issue #102 Decision 1: Reads preserve duplicate matches, writes mutate each location once" {
+  r JSON.SET d1_num $ {[5]}
+  if {[r JSON.GET d1_num {$[0,0]}] ne {[5,5]}} { error "GET $[0,0] did not preserve duplicates" }
+  r JSON.NUMINCRBY d1_num {$[0,0]} 1
+  if {[r JSON.GET d1_num] ne {[6]}} { error "NUMINCRBY $[0,0] mutated more than once: [r JSON.GET d1_num]" }
+
+  r JSON.SET d1_two $ {[5,5]}
+  r JSON.NUMINCRBY d1_two {$[0,1]} 1
+  if {[r JSON.GET d1_two] ne {[6,6]}} { error "Distinct equal elements should both mutate: [r JSON.GET d1_two]" }
+
+  r JSON.SET d1_str $ {["ab"]}
+  r JSON.STRAPPEND d1_str {$[0,0]} {"x"}
+  if {[r JSON.GET d1_str] ne {["abx"]}} { error "STRAPPEND $[0,0] mutated more than once: [r JSON.GET d1_str]" }
+
+  r JSON.SET d1_bool $ {[true]}
+  r JSON.TOGGLE d1_bool {$[0,0]}
+  if {[r JSON.GET d1_bool] ne {[false]}} { error "TOGGLE $[0,0] mutated more than once: [r JSON.GET d1_bool]" }
+
+  r JSON.SET d1_pop $ {[[1,2]]}
+  r JSON.ARRPOP d1_pop {$[0,0]}
+  if {[r JSON.GET d1_pop] ne {[[1]]}} { error "ARRPOP $[0,0] popped more than once: [r JSON.GET d1_pop]" }
+
+  r JSON.SET d1_trim $ {[[1,2,3,4]]}
+  r JSON.ARRTRIM d1_trim {$[0,0]} 1 2
+  if {[r JSON.GET d1_trim] ne {[[2,3]]}} { error "ARRTRIM $[0,0] trimmed more than once: [r JSON.GET d1_trim]" }
+
+  r JSON.SET d1_ins $ {[[1,2]]}
+  r JSON.ARRINSERT d1_ins {$[0,0]} 0 9
+  if {[r JSON.GET d1_ins] ne {[[9,1,2]]}} { error "ARRINSERT $[0,0] inserted more than once: [r JSON.GET d1_ins]" }
+
+  r DEL d1_num d1_two d1_str d1_bool d1_pop d1_trim d1_ins
+}
+
+test_assert "Issue #102 Decision 2: Array bounds match Redis 8.12.2 / RedisJSON v8.12.0 baseline" {
+  # ARRINDEX: stop=0 (omitted or explicit) searches to end of array
+  r JSON.SET d2_arr $ {[1,2,3]}
+  if {[r JSON.ARRINDEX d2_arr $ 3] ne {2}} { error "omitted stop failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 3 0] ne {2}} { error "start=0 omitted stop failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 3 0 0] ne {2}} { error "explicit 0 0 failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 1 0 0] ne {0}} { error "explicit 0 0 first elem failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 3 1 0] ne {2}} { error "start=1 stop=0 failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 1 1 0] ne {-1}} { error "start=1 stop=0 miss failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 3 -1 0] ne {2}} { error "start=-1 stop=0 failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 1 -10 0] ne {0}} { error "start=-10 stop=0 failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 2 0 -1] ne {1}} { error "start=0 stop=-1 failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 3 0 -1] ne {-1}} { error "start=0 stop=-1 exclusive failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 1 0 -3] ne {-1}} { error "start=0 stop=-len failed" }
+  if {[r JSON.ARRINDEX d2_arr . 3 0 0] != 2} { error "legacy explicit 0 0 failed" }
+  if {[r JSON.ARRINDEX d2_arr . 3 1 0] != 2} { error "legacy start=1 stop=0 failed" }
+
+  # JSON.SET array out-of-range and negative index clamping (RedisJSON v8.12.0)
+  r JSON.SET d2_set $ {[1,2]}
+  if {![catch {r JSON.SET d2_set {$[5]} 9} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range for \$[5], got $err"
+  }
+  if {![catch {r JSON.SET d2_set {.[5]} 9} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range for .[5], got $err"
+  }
+  if {![catch {r JSON.SET d2_set {$[5]} 9 NX} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range for \$[5] NX, got $err"
+  }
+  if {[r JSON.SET d2_set {$[5]} 9 XX] ne "(nil)"} {
+    error "Expected (nil) for \$[5] XX"
+  }
+  if {[r JSON.SET d2_set {$[-5]} 9] ne "OK" || [r JSON.GET d2_set] ne {[9,2]}} {
+    error "Expected negative index clamp to [9,2], got [r JSON.GET d2_set]"
+  }
+  if {[r JSON.SET d2_set {$[-5]} 8 NX] ne "(nil)"} {
+    error "Expected (nil) for \$[-5] NX on non-empty array"
+  }
+  if {[r JSON.SET d2_set {$[-5]} 8 XX] ne "OK" || [r JSON.GET d2_set] ne {[8,2]}} {
+    error "Expected OK for \$[-5] XX on non-empty array"
+  }
+
+  r JSON.SET d2_empty $ {[]}
+  if {![catch {r JSON.SET d2_empty {$[0]} 9} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range on empty array \$[0], got $err"
+  }
+  if {![catch {r JSON.SET d2_empty {$[-5]} 9} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range on empty array \$[-5], got $err"
+  }
+
+  r JSON.SET d2_wild $ {{"a":[1,2],"b":[1,2]}}
+  if {![catch {r JSON.SET d2_wild {$.*[5]} 9} err] || $err ne "ERR wrong static path"} {
+    error "Expected ERR wrong static path for unmatched non-static index path, got $err"
+  }
+  if {![catch {r JSON.MSET d2_set {$[5]} 9} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range for JSON.MSET \$[5], got $err"
+  }
+  r DEL d2_arr d2_set d2_empty d2_wild
+}
+
+test_assert "Issue #102 Decision 3: Multi-target JSON.ARRINSERT is atomic all-or-nothing" {
+  # Out-of-bounds on one target fails entire command without mutating any array
+  foreach doc [list {{"a":[1,2,3],"b":[1]}} {{"b":[1],"a":[1,2,3]}}] {
+    r JSON.SET d3_ins $ $doc
+    for {set attempt 0} {$attempt < 2} {incr attempt} {
+      if {![catch {r JSON.ARRINSERT d3_ins {$.*} 2 99} err] || ![string match "*index out of range*" $err]} {
+        error "Expected ERR index out of range on attempt $attempt, got $err"
+      }
+      if {[r JSON.GET d3_ins] ne $doc} {
+        error "Partial mutation occurred on failed ARRINSERT: expected $doc, got [r JSON.GET d3_ins]"
+      }
+    }
+    # Negative out-of-bounds on one target also fails atomically
+    if {![catch {r JSON.ARRINSERT d3_ins {$.*} -3 99} err] || ![string match "*index out of range*" $err]} {
+      error "Expected ERR index out of range for -3, got $err"
+    }
+    if {[r JSON.GET d3_ins] ne $doc} {
+      error "Partial mutation on negative out-of-range ARRINSERT: [r JSON.GET d3_ins]"
+    }
+  }
+
+  # When all target indices are valid, every target array receives one insertion
+  r JSON.SET d3_ok $ {{"a":[1,2,3],"b":[1,2],"c":"ignore"}}
+  set res [r JSON.ARRINSERT d3_ok {$.*} 2 99]
+  if {$res ne [list 4 3 (nil)]} {
+    error "Unexpected multi-target ARRINSERT reply: $res"
+  }
+  if {[r JSON.GET d3_ok] ne {{"a":[1,2,99,3],"b":[1,2,99],"c":"ignore"}}} {
+    error "Unexpected multi-target ARRINSERT doc: [r JSON.GET d3_ok]"
+  }
+  r DEL d3_ins d3_ok
+}
+
 # Cleanup & Summary
 # ============================================================
 

@@ -1628,7 +1628,11 @@ static bool ParseBracketContent(PathParser& p, std::vector<PathSegment>& segment
 
 static inline int64_t ResolveIndex64(int32_t idx, uint32_t len) {
   int64_t r = idx;
-  if (r < 0) r += static_cast<int64_t>(len);
+  if (r < 0) {
+    if (len == 0) return -1;
+    r += static_cast<int64_t>(len);
+    if (r < 0) r = 0;
+  }
   return r;
 }
 

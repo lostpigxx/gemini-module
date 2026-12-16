@@ -465,6 +465,10 @@ static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         if (depth_exceeded) {
           return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
         }
+        if (path.segments.size() >= 2 && path.segments.back().type == PathSegType::kIndex) {
+          return RedisModule_ReplyWithError(
+              ctx, path.is_simple ? "ERR array index out of range" : "ERR wrong static path");
+        }
         return RedisModule_ReplyWithNull(ctx);
       }
     }
@@ -820,7 +824,8 @@ static int CmdArrIndex(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) 
   auto FindIndex = [&](JsonValue* arr_val) -> long long {
     int64_t len = static_cast<int64_t>(arr_val->ArrayLen());
     int64_t s = start_arg < 0 ? start_arg + len : start_arg;
-    int64_t e = stop_set ? (stop_arg < 0 ? stop_arg + len : stop_arg) : len;
+    // RedisJSON v8.12.0: stop == 0 (omitted or explicit) means end of array.
+    int64_t e = (!stop_set || stop_arg == 0) ? len : (stop_arg < 0 ? stop_arg + len : stop_arg);
     if (s < 0) s = 0;
     if (e > len) e = len;
     if (arr_val->IsIntArray()) {
@@ -972,10 +977,19 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     return RedisModule_ReplyWithLongLong(ctx, arr->ArrayLen());
   }
 
+  // Pre-validate depth and insertion index for ALL matched arrays before
+  // mutating any target (all-or-nothing atomicity).
   for (const auto& m : matches) {
-    if (m.value->IsArray() && m.depth + 1 + max_val_depth > kMaxJsonDepth) {
+    if (!m.value->IsArray()) continue;
+    if (m.depth + 1 + max_val_depth > kMaxJsonDepth) {
       for (auto* v : values) JsonValue::Destroy(v);
       return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+    }
+    int64_t len = static_cast<int64_t>(m.value->ArrayLen());
+    int64_t idx = index_arg < 0 ? index_arg + len : index_arg;
+    if (idx < 0 || idx > len) {
+      for (auto* v : values) JsonValue::Destroy(v);
+      return RedisModule_ReplyWithError(ctx, "ERR index out of range");
     }
   }
 
@@ -987,13 +1001,8 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     return matches[a].depth > matches[b].depth;
   });
 
-  enum class InsertReplyKind : uint8_t { kNull, kErr, kLen };
-  struct InsertReply {
-    InsertReplyKind kind = InsertReplyKind::kNull;
-    int64_t len = 0;
-  };
-  std::vector<InsertReply> replies(matches.size());
-  std::unordered_map<MatchLocKey, InsertReply, MatchLocHash> done_locs;
+  std::vector<int64_t> reply_lens(matches.size(), -1);
+  std::unordered_map<MatchLocKey, int64_t, MatchLocHash> done_locs;
 
   bool changed = false;
   for (size_t pos : order) {
@@ -1001,38 +1010,28 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     if (!m.value->IsArray()) continue;
     MatchLocKey loc = MakeMatchLoc(m);
     if (auto it = done_locs.find(loc); it != done_locs.end()) {
-      replies[pos] = it->second;
+      reply_lens[pos] = it->second;
       continue;
     }
     auto* arr = m.value;
     int64_t len = static_cast<int64_t>(arr->ArrayLen());
     int64_t idx = index_arg < 0 ? index_arg + len : index_arg;
-    if (idx < 0 || idx > len) {
-      replies[pos].kind = InsertReplyKind::kErr;
-      done_locs.emplace(std::move(loc), replies[pos]);
-      continue;
-    }
     for (size_t i = 0; i < values.size(); i++) {
       auto* cloned = values[i]->Clone();
       if (!cloned) break;
       arr->ArrayInsert(static_cast<uint32_t>(idx + static_cast<int64_t>(i)), cloned);
     }
-    replies[pos].kind = InsertReplyKind::kLen;
-    replies[pos].len = static_cast<int64_t>(arr->ArrayLen());
-    done_locs.emplace(std::move(loc), replies[pos]);
+    int64_t new_len = static_cast<int64_t>(arr->ArrayLen());
+    done_locs.emplace(std::move(loc), new_len);
+    reply_lens[pos] = new_len;
     changed = true;
   }
   for (auto* v : values) JsonValue::Destroy(v);
 
   RedisModule_ReplyWithArray(ctx, matches.size());
-  for (const auto& rep : replies) {
-    if (rep.kind == InsertReplyKind::kNull) {
-      RedisModule_ReplyWithNull(ctx);
-    } else if (rep.kind == InsertReplyKind::kErr) {
-      RedisModule_ReplyWithError(ctx, "ERR index out of range");
-    } else {
-      RedisModule_ReplyWithLongLong(ctx, rep.len);
-    }
+  for (int64_t rlen : reply_lens) {
+    if (rlen < 0) RedisModule_ReplyWithNull(ctx);
+    else RedisModule_ReplyWithLongLong(ctx, rlen);
   }
   if (changed) {
     NotifyJsonEvent(ctx, "json.arrinsert", argv[1]);
@@ -2042,8 +2041,12 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       bool exceeded = false;
       if (!TryCreateAtLeafKey(path, doc.root.get(), value.get(), budget, &exceeded)) {
         if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
-        return RedisModule_ReplyWithError(ctx, exceeded ? "ERR maximum nesting depth exceeded" :
-                                                        "ERR path does not exist or cannot be created");
+        if (exceeded) return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+        if (path.segments.size() >= 2 && path.segments.back().type == PathSegType::kIndex) {
+          return RedisModule_ReplyWithError(
+              ctx, path.is_simple ? "ERR array index out of range" : "ERR wrong static path");
+        }
+        return RedisModule_ReplyWithError(ctx, "ERR path does not exist or cannot be created");
       }
       value.release();
       continue;
