@@ -316,23 +316,28 @@ jobs:
           bash ci/run_tests.sh
           ccache --show-stats
 
-  # ── macOS arm64: Release Modules + Normal GTest ─────────────────────
-  macos-arm64-normal:
-    name: macOS (arm64, Release + Normal GTest)
+  # Acquire one hosted arm64 runner. Keep separate build trees and report both test steps.
+  macos-arm64-gtest:
+    name: macOS (arm64, Release + Normal GTest + ASan/UBSan)
+    env:
+      CCACHE_MAXSIZE: 1G
     runs-on: macos-15
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install GTest, Ninja & ccache
+        id: dependencies
         run: brew install googletest ninja ccache
 
       - name: Restore ccache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-macos15-normal-${{ github.sha }}
+          key: ccache-macos15-gtest-${{ github.sha }}
           restore-keys: |
+            ccache-macos15-gtest-
+            ccache-macos15-asan-
             ccache-macos15-normal-
 
       - name: Build Release modules & run Normal GTest
@@ -343,26 +348,9 @@ jobs:
           bash ci/run_ctest.sh build
           ccache --show-stats
 
-  # ── macOS arm64: ASan/UBSan GTest ───────────────────────────────────
-  macos-arm64-asan:
-    name: macOS (arm64, ASan + UBSan GTest)
-    runs-on: macos-15
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install GTest, Ninja & ccache
-        run: brew install googletest ninja ccache
-
-      - name: Restore ccache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-macos15-asan-${{ github.sha }}
-          restore-keys: |
-            ccache-macos15-asan-
-
       - name: Build & run ASan/UBSan GTest
+        # A failed Release build or test must not suppress the sanitizer results.
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
           # Homebrew libgtest.a is built without ASan instrumentation, causing
           # libc++ container-overflow false positives inside GTestIsInitialized().

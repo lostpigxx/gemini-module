@@ -77,8 +77,8 @@ Redis Cluster 上副本通过模块调用读取 JSON 时可能受槽归属限制
 ## 工作流与隔离
 
 - `ci.yml` 在 main push、目标为 main 的 PR 及发版复用时运行。相同工作流和 ref 取消过期运行。
-  共 10 项，包括 Linux x86 普通与 sanitizer、Linux arm64、AVX2、Redis 集成和 Soak、
-  GCC 14 测试、Valkey 双版本运行时以及 macOS 两组。矩阵关闭 fail-fast，保留两个版本的失败证据。
+  最终共 9 项，包括 Linux x86 普通与 sanitizer、Linux arm64、AVX2、Redis 集成和 Soak、
+  GCC 14 测试、Valkey 双版本运行时以及 macOS 一个作业中的两组测试。矩阵关闭 fail-fast，保留两个版本的失败证据。
 - Redis 任务使用仓库内 7.2.11 和 RedisBloom 2.6.25，Actions 固定 redis-py 8.1.0。
   测试明确选择协议。Valkey 使用发行版客户端。各版本隔离 ccache，Redis 两任务共用的模块
   ccache 曾报占位冲突，现由集成任务写、Soak 只读。冷启动时依赖缓存仍可能重复构建。
@@ -111,7 +111,7 @@ Redis Cluster 上副本通过模块调用读取 JSON 时可能受槽归属限制
 | Redis 大对象 | JSON 1000 万以上元素、Bitmap 1000 万以上值、TimeSeries 大量标签与规则、Graph 大 AOF 均通过 DUMP/RESTORE、RDB、PSYNC 和 AOF 回放 |
 | 反向验证 | 临时将聚批延时设为 7 秒，第 6000 ms 正确失败并输出两端状态。禁用 Python 断言、无匹配 CTest、错误版本、缺依赖、非法并发与超时均失败 |
 | 任务隔离 | 两进程共 54 个端口无重叠。泄漏独立会话子进程导致失败并回收。强制超时返回 124，取消主运行器返回 143，容器中无测试进程残留 |
-| 工作流 | 两份 YAML 可解析，内嵌 shell 和 ci/*.sh 语法通过。用实际 macOS 八个模块执行打包步骤，归档含八个 .so 并通过 SHA256 |
+| 工作流 | 两份 YAML 可解析，内嵌 shell 和 ci/*.sh 语法通过。macOS 和 Linux arm64 分别用八个实际模块执行打包步骤，两份归档各含八个 .so 并通过 SHA256 |
 
 ### GitHub Actions 首轮
 
@@ -128,6 +128,23 @@ Redis Cluster 上副本通过模块调用读取 JSON 时可能受槽归属限制
 Linux x86 两套普通及 ASan+UBSan、Linux arm64 Release、macOS arm64 普通及 ASan+UBSan 各 1228 项通过。
 Linux 两组 TSan 通过，AVX2 选集 74/74。后续报告提交的独立运行结果见
 [PR #112 讨论](https://github.com/lostpigxx/gemini-module/pull/112)，按提交分别核对。
+
+### 第二轮与 macOS 调度
+
+[报告提交 f0d7157 的第 115 次 CI](https://github.com/lostpigxx/gemini-module/actions/runs/49768484137)
+再次 10/10 通过。运行时 130/130，Redis 仍观察到强制提升 0/170、indexing=1。
+两个 Valkey 版本第四次同步均在 +101 ms 观察到主库 online、副本仍在同步，分别在 +1009 和 +1011 ms 观察到完成。
+
+第二轮 macOS 普通构建排队数分钟。回查
+[main 的 Release 作业](https://github.com/lostpigxx/gemini-module/actions/runs/49758814557/job/153288298082)
+和[早先的 sanitizer 作业](https://github.com/lostpigxx/gemini-module/actions/runs/49278259586/job/151614038982)，
+两次均在 15 分 1 秒后取消，runner 名称为空。GitHub 检查注释明确报告 macOS arm64 容量受限，托管节点未接单。
+第 114 次 CI 两个 macOS 作业实际占用约 80 和 132 秒。
+
+因此将两个 macOS 作业合并到一个 `macos-15` 节点，保留 15 分钟上限、两个构建目录、两次完整 CTest
+和总计 1 GB 的缓存预算。普通构建或测试失败后仍执行 sanitizer，失败不会被覆盖。
+这减少一次节点申请，仍受 GitHub 容量影响。核对时 main 没有按名称指定的必需检查。
+最终工作流展开为 9 项，按两组 CTest 各自的用例计数复核，后续结果见 PR。
 
 ### 复现方式
 

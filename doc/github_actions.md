@@ -17,7 +17,7 @@
 
 ## 2. CI 流水线详解（`.github/workflows/ci.yml`）
 
-`CI` 共拆分为 **10 个并行 Job**（9 个定义，Valkey 运行时矩阵展开为 2 个），统一开启 Ninja + `ccache`（Linux 两个同时编译三种配置的 GTest 任务各限 2 GB，其余各限 500 MB）以缩短端到端反馈时间：
+`CI` 共拆分为 **9 个并行 Job**（8 个定义，Valkey 运行时矩阵展开为 2 个），统一开启 Ninja + `ccache`（Linux 两个同时编译三种配置的 GTest 任务各限 2 GB，macOS 限 1 GB，其余各限 500 MB）以缩短端到端反馈时间：
 
 | Job ID | Runner / 容器 | `CI_MODE` / 目标 | 超时 | 覆盖内容 |
 | --- | --- | --- | --- | --- |
@@ -28,13 +28,14 @@
 | `linux-redis7-soak` | `ubuntu-22.04` + Redis 7.2.11 | `CI_MODE=soak` | 15 min | 全 8 模块 + Search Cluster 共 13 组并行轻量 Soak（各 20s–30s） |
 | `linux-valkey9-gtest` | `valkey/valkey:9.0.5` (Debian 13 / GCC 14) | `CI_MODE=gtest` | 15 min | GCC 14 下全 8 模块 Normal / ASan+UBSan / TSan GTest |
 | `linux-valkey9-runtime` | `valkey/valkey:9.0.5` 和 `valkey/valkey:9.1.1` | `CI_MODE=integration-and-soak` | 15 min | Valkey 9 原生双入口集成、Cluster、Chaos、Config&mTLS 与并行 Soak（每个版本 42 组，RedisBloom 对照由 Redis 集成任务负责） |
-| `macos-arm64-normal` | `macos-15` (Apple Silicon) | Release + Normal GTest | 15 min | 构建 8 个 `.so` 并运行全 8 模块 Normal GTest |
-| `macos-arm64-asan` | `macos-15` (Apple Silicon) | ASan + UBSan GTest | 15 min | `ASAN_OPTIONS=detect_container_overflow=0` 下运行全 8 模块 ASan+UBSan GTest |
+| `macos-arm64-gtest` | `macos-15` (Apple Silicon) | Release + Normal GTest，ASan+UBSan GTest | 15 min | 同一台机器上独立构建八模块与两套测试。仅 sanitizer 步骤设置 `ASAN_OPTIONS=detect_container_overflow=0` |
 
 常规 Release 构建保留默认优化。CI 中的 ASan/UBSan 和 TSan 测试使用 `-O1 -DNDEBUG`，并保留调试信息与全部检测选项。`ci/run_ctest.sh` 根据 CPU 数和可用内存上限选择 1 至 4 个并行进程，每 2 GiB 内存分配一个进程，至少一个。
 
 ### 测试有效性与失败定位
 
+- macOS 两套测试共享一次节点申请，分别使用 `build` 和 `build_asan`。依赖安装成功且任务未取消时，
+  即使普通构建或测试失败，也会继续运行 sanitizer 并保留原失败状态。
 - Redis 运行时固定 redis-py 8.1.0，Valkey 使用镜像发行版的 python3-redis。两条协议路径分别指定版本。
 - 运行时核验服务端版本。集成任务要求 OpenSSL，Redis 集成还要求 RedisBloom。Python 断言关闭、CTest 选集为空、
   非正并发数或超时均报错。`SKIP_BUILD=1` 只适用于 `integration`、`soak`、`integration-and-soak`。
