@@ -313,30 +313,20 @@ wait_aof_rewrite_done $fd
 assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "BGREWRITEAOF"
 wait_aof_rewrite_done $fd
 assert_aof_chunks $tmpdir G.LOADCHUNK g1 1
+# Recover the current incremental command after the rewritten base.
+redis_command $fd G.EDGE.ADD chain a b R CREATED_AT 10 AUTOCREATE
+redis_command $fd G.EDGE.SUPERSEDE chain 0 a c R AT 20 AUTOCREATE
+set created [kv_get [redis_command $fd G.EDGE.GET chain 1] created_at]
 close $fd
 stop_server $pid2
 
-# Replay a pre-upgrade AOF suffix, including a second replacement of the same edge.
-set manifest [open $tmpdir/appendonlydir/appendonly.aof.manifest r]
-set entries [read $manifest]
-close $manifest
-if {![regexp -line {^file ([^ ]+\.incr\.aof) seq [0-9]+ type i} $entries -> incrname]} {
-  error "Missing incremental AOF"
-}
-set legacy [open $tmpdir/appendonlydir/$incrname ab]
-write_command $legacy SELECT 0
-write_command $legacy G.EDGE.ADD old a b R CREATED_AT 10 AUTOCREATE
-write_command $legacy G.EDGE.SUPERSEDE old 0 a c R AT 20 AUTOCREATE
-write_command $legacy G.EDGE.SUPERSEDE old 0 a d R AT 30 AUTOCREATE
-close $legacy
 file delete -force $tmpdir/dump.rdb
 set pid3 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --aof-use-rdb-preamble no --enable-debug-command local \
   --loadmodule $module_path --loglevel warning >& $tmpdir/redis3.log &]
 assert_true [wait_for_server $port] "restart from AOF"
 set fd [redis_connect 127.0.0.1 $port]
-assert_eq [kv_get [redis_command $fd G.EDGE.GET old 2] created_at] 30 "legacy creation time"
-assert_eq [redis_command $fd G.EDGE.ADD old a b R] 3 "legacy repeated replacements preserve IDs"
-assert_err {redis_command $fd G.EDGE.SUPERSEDE old 0 a b R AT 40} "not current" "live replace remains strict"
+assert_eq [kv_get [redis_command $fd G.EDGE.GET chain 1] created_at] $created "AOF preserves creation time"
+assert_err {redis_command $fd G.EDGE.SUPERSEDE chain 0 a d R AT 30} "not current" "replacement remains strict"
 set aof_digest [redis_command $fd DEBUG DIGEST-VALUE g1]
 assert_eq $aof_digest $pre_digest "digest identical after AOF reload"
 

@@ -161,128 +161,123 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     return REDISMODULE_ERR;
   }
 
-  if (RedisModule_SetModuleOptions) {
-    RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "retention-policy", 0, REDISMODULE_CONFIG_DEFAULT, 0, 3153600000000LL,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetTsConfig().retention_policy.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetTsConfig().retention_policy.store(static_cast<uint64_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig && RedisModule_RegisterStringConfig &&
-      RedisModule_RegisterEnumConfig && RedisModule_LoadConfigs) {
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "retention-policy", 0, REDISMODULE_CONFIG_DEFAULT, 0, 3153600000000LL,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetTsConfig().retention_policy.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetTsConfig().retention_policy.store(static_cast<uint64_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "chunk-size-bytes", kDefaultChunkSizeBytes,
+          REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_MEMORY, kMinChunkSizeBytes, kMaxChunkSizeBytes,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetTsConfig().chunk_size_bytes.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            if (val % 8 != 0) return REDISMODULE_ERR;
+            GetTsConfig().chunk_size_bytes.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "chunk-size-bytes", kDefaultChunkSizeBytes,
-            REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_MEMORY, kMinChunkSizeBytes, kMaxChunkSizeBytes,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetTsConfig().chunk_size_bytes.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              if (val % 8 != 0) return REDISMODULE_ERR;
-              GetTsConfig().chunk_size_bytes.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  static const char* kChunkTypeNames[] = {"compressed", "uncompressed"};
+  static const int kChunkTypeVals[] = {static_cast<int>(ChunkEncoding::kCompressed),
+                                       static_cast<int>(ChunkEncoding::kUncompressed)};
+  if (RedisModule_RegisterEnumConfig(
+          ctx, "chunk-type", static_cast<int>(ChunkEncoding::kCompressed), REDISMODULE_CONFIG_DEFAULT,
+          kChunkTypeNames, kChunkTypeVals, 2,
+          [](const char*, void*) -> int {
+            return static_cast<int>(GetTsConfig().chunk_type.load(std::memory_order_relaxed));
+          },
+          [](const char*, int val, void*, RedisModuleString**) -> int {
+            GetTsConfig().chunk_type.store(static_cast<uint8_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    static const char* kChunkTypeNames[] = {"compressed", "uncompressed"};
-    static const int kChunkTypeVals[] = {static_cast<int>(ChunkEncoding::kCompressed),
-                                         static_cast<int>(ChunkEncoding::kUncompressed)};
-    if (RedisModule_RegisterEnumConfig(
-            ctx, "chunk-type", static_cast<int>(ChunkEncoding::kCompressed), REDISMODULE_CONFIG_DEFAULT,
-            kChunkTypeNames, kChunkTypeVals, 2,
-            [](const char*, void*) -> int {
-              return static_cast<int>(GetTsConfig().chunk_type.load(std::memory_order_relaxed));
-            },
-            [](const char*, int val, void*, RedisModuleString**) -> int {
-              GetTsConfig().chunk_type.store(static_cast<uint8_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  static const char* kDupPolicyNames[] = {"block", "first", "last", "min", "max", "sum"};
+  static const int kDupPolicyVals[] = {
+      static_cast<int>(DuplicatePolicy::kBlock), static_cast<int>(DuplicatePolicy::kFirst),
+      static_cast<int>(DuplicatePolicy::kLast),  static_cast<int>(DuplicatePolicy::kMin),
+      static_cast<int>(DuplicatePolicy::kMax),   static_cast<int>(DuplicatePolicy::kSum),
+  };
+  if (RedisModule_RegisterEnumConfig(
+          ctx, "duplicate-policy", static_cast<int>(DuplicatePolicy::kBlock), REDISMODULE_CONFIG_DEFAULT,
+          kDupPolicyNames, kDupPolicyVals, 6,
+          [](const char*, void*) -> int {
+            return static_cast<int>(GetTsConfig().duplicate_policy.load(std::memory_order_relaxed));
+          },
+          [](const char*, int val, void*, RedisModuleString**) -> int {
+            GetTsConfig().duplicate_policy.store(static_cast<uint8_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    static const char* kDupPolicyNames[] = {"block", "first", "last", "min", "max", "sum"};
-    static const int kDupPolicyVals[] = {
-        static_cast<int>(DuplicatePolicy::kBlock), static_cast<int>(DuplicatePolicy::kFirst),
-        static_cast<int>(DuplicatePolicy::kLast),  static_cast<int>(DuplicatePolicy::kMin),
-        static_cast<int>(DuplicatePolicy::kMax),   static_cast<int>(DuplicatePolicy::kSum),
-    };
-    if (RedisModule_RegisterEnumConfig(
-            ctx, "duplicate-policy", static_cast<int>(DuplicatePolicy::kBlock), REDISMODULE_CONFIG_DEFAULT,
-            kDupPolicyNames, kDupPolicyVals, 6,
-            [](const char*, void*) -> int {
-              return static_cast<int>(GetTsConfig().duplicate_policy.load(std::memory_order_relaxed));
-            },
-            [](const char*, int val, void*, RedisModuleString**) -> int {
-              GetTsConfig().duplicate_policy.store(static_cast<uint8_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "ignore-max-time-diff", 0, REDISMODULE_CONFIG_DEFAULT, 0, 3153600000000LL,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetTsConfig().ignore_max_time_diff.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetTsConfig().ignore_max_time_diff.store(static_cast<uint64_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "ignore-max-time-diff", 0, REDISMODULE_CONFIG_DEFAULT, 0, 3153600000000LL,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetTsConfig().ignore_max_time_diff.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetTsConfig().ignore_max_time_diff.store(static_cast<uint64_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterStringConfig(
+          ctx, "ignore-max-val-diff", "0", REDISMODULE_CONFIG_DEFAULT,
+          [](const char*, void*) -> RedisModuleString* {
+            double v = GetTsConfig().ignore_max_val_diff.load(std::memory_order_relaxed);
+            char buf[64];
+            int n = std::snprintf(buf, sizeof(buf), "%.17g", v);
+            std::string s = (n > 0) ? std::string(buf, static_cast<size_t>(n)) : "0";
+            return g_cached_ignore_max_val_diff.Get(s);
+          },
+          [](const char*, RedisModuleString* val, void*, RedisModuleString**) -> int {
+            double v = 0.0;
+            if (RedisModule_StringToDouble(val, &v) != REDISMODULE_OK || v < 0.0 || v != v) {
+              return REDISMODULE_ERR;
+            }
+            GetTsConfig().ignore_max_val_diff.store(v, std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterStringConfig(
-            ctx, "ignore-max-val-diff", "0", REDISMODULE_CONFIG_DEFAULT,
-            [](const char*, void*) -> RedisModuleString* {
-              double v = GetTsConfig().ignore_max_val_diff.load(std::memory_order_relaxed);
-              char buf[64];
-              int n = std::snprintf(buf, sizeof(buf), "%.17g", v);
-              std::string s = (n > 0) ? std::string(buf, static_cast<size_t>(n)) : "0";
-              return g_cached_ignore_max_val_diff.Get(s);
-            },
-            [](const char*, RedisModuleString* val, void*, RedisModuleString**) -> int {
-              double v = 0.0;
-              if (RedisModule_StringToDouble(val, &v) != REDISMODULE_OK || v < 0.0 || v != v) {
-                return REDISMODULE_ERR;
-              }
-              GetTsConfig().ignore_max_val_diff.store(v, std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "aof-chunk-bytes", kDefaultAofChunkBytes,
+          REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_MEMORY, 4096, 16 * 1024 * 1024,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetTsConfig().aof_chunk_bytes.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetTsConfig().aof_chunk_bytes.store(static_cast<size_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "aof-chunk-bytes", kDefaultAofChunkBytes,
-            REDISMODULE_CONFIG_DEFAULT | REDISMODULE_CONFIG_MEMORY, 4096, 16 * 1024 * 1024,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetTsConfig().aof_chunk_bytes.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetTsConfig().aof_chunk_bytes.store(static_cast<size_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
-
-    if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
   }
 
   RedisModuleTypeMethods tm = {};
@@ -309,40 +304,34 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     return REDISMODULE_ERR;
   }
 
-  if (RedisModule_SubscribeToKeyspaceEvents) {
-    RedisModule_SubscribeToKeyspaceEvents(ctx, REDISMODULE_NOTIFY_ALL | REDISMODULE_NOTIFY_LOADED,
-                                         OnKeyspaceEvent);
-  }
-  if (RedisModule_SubscribeToServerEvent) {
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
-  }
+  RedisModule_SubscribeToKeyspaceEvents(ctx, REDISMODULE_NOTIFY_ALL | REDISMODULE_NOTIFY_LOADED,
+                                       OnKeyspaceEvent);
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
 
-  if (RedisModule_RegisterInfoFunc) {
-    RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
-      const auto& m = GetTsMetrics();
-      RedisModule_InfoAddSection(ictx, "info");
-      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
-      RedisModule_InfoAddFieldCString(ictx, "type", kTsTypeName);
-      RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kTsRdbEncVer);
-      RedisModule_InfoAddFieldCString(ictx, "simd_backend", TsSimdBackendName());
-      RedisModule_InfoAddFieldULongLong(ictx, "label_index_estimated_bytes",
-                                       LabelIndexManager::Instance().EstimatedBytes());
-      RedisModule_InfoAddFieldULongLong(ictx, "indexed_series", LabelIndexManager::Instance().TotalSeries());
-      RedisModule_InfoAddFieldULongLong(ictx, "adds_executed", m.adds_executed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "madds_executed", m.madds_executed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "ranges_executed", m.ranges_executed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "mranges_executed", m.mranges_executed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "compactions_flushed",
-                                        m.compactions_flushed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
-                                        m.loadchunks_executed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "rdb_saves", m.rdb_saves.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "aof_rewrites", m.aof_rewrites.load(std::memory_order_relaxed));
-    });
-  }
+  RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
+    const auto& m = GetTsMetrics();
+    RedisModule_InfoAddSection(ictx, "info");
+    RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+    RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    RedisModule_InfoAddFieldCString(ictx, "type", kTsTypeName);
+    RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kTsRdbEncVer);
+    RedisModule_InfoAddFieldCString(ictx, "simd_backend", TsSimdBackendName());
+    RedisModule_InfoAddFieldULongLong(ictx, "label_index_estimated_bytes",
+                                     LabelIndexManager::Instance().EstimatedBytes());
+    RedisModule_InfoAddFieldULongLong(ictx, "indexed_series", LabelIndexManager::Instance().TotalSeries());
+    RedisModule_InfoAddFieldULongLong(ictx, "adds_executed", m.adds_executed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "madds_executed", m.madds_executed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "ranges_executed", m.ranges_executed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "mranges_executed", m.mranges_executed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "compactions_flushed",
+                                      m.compactions_flushed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
+                                      m.loadchunks_executed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "rdb_saves", m.rdb_saves.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "aof_rewrites", m.aof_rewrites.load(std::memory_order_relaxed));
+  });
 
   RedisModule_Log(ctx, "notice", "GeminiTimeSeries v%s loaded (type=%s, RDB=v%d, Gorilla DoD/XOR, simd=%s)",
                   GEMINI_MODULE_VERSION_STRING, kTsTypeName, kTsRdbEncVer, TsSimdBackendName());

@@ -1264,7 +1264,7 @@ test_error "BF.INSERT duplicate NONSCALING rejected" {
 
 puts "\n=== Module config tests (TEST-07) ==="
 
-# Module config is tested via module load args.
+# Verify native startup settings and the defaults used for new filters.
 # We can't reload the module mid-test, but we can verify the module
 # loaded successfully with default config and that the defaults work.
 
@@ -1280,13 +1280,13 @@ test_assert "Default config creates filter with expected defaults" {
   if {$exp != 2} { error "Default expansion should be 2, got $exp" }
 }
 
-test_assert "Module load args override default ERROR_RATE INITIAL_SIZE and EXPANSION" {
+test_assert "Native BF config overrides filter defaults" {
   global module_path
   set cfg_port [find_free_port]
   set cfg_dir [file join $::test_dir cfg]
   file mkdir $cfg_dir
   set cfg_fd [start_redis $cfg_port $cfg_dir dump.rdb \
-    ERROR_RATE 0.02 INITIAL_SIZE 123 EXPANSION 3]
+    --geminibloom.bf-error-rate 0.02 --geminibloom.bf-initial-size 123 --geminibloom.bf-expansion 3]
 
   set old_fd $::redis_fd
   set cfg_err ""
@@ -1323,32 +1323,14 @@ test_assert "Original server still responds after a port collision" {
   if {[r PING] ne "PONG"} { error "Original server is unavailable" }
 }
 
-test_assert "Module load rejects ERROR_RATE missing value" {
-  module_load_should_fail "missing ERROR_RATE" ERROR_RATE
+test_assert "Module rejects positional BF arguments" {
+  module_load_should_fail "positional BF argument" INITIAL_SIZE 42
 }
 
-test_assert "Module load rejects ERROR_RATE out of range" {
-  module_load_should_fail "bad ERROR_RATE" ERROR_RATE 1.0
-}
-
-test_assert "Module load rejects INITIAL_SIZE missing value" {
-  module_load_should_fail "missing INITIAL_SIZE" INITIAL_SIZE
-}
-
-test_assert "Module load rejects INITIAL_SIZE zero" {
-  module_load_should_fail "bad INITIAL_SIZE" INITIAL_SIZE 0
-}
-
-test_assert "Module load rejects EXPANSION missing value" {
-  module_load_should_fail "missing EXPANSION" EXPANSION
-}
-
-test_assert "Module load rejects EXPANSION zero" {
-  module_load_should_fail "bad EXPANSION" EXPANSION 0
-}
-
-test_assert "Module load rejects unknown config argument" {
-  module_load_should_fail "unknown config" UNKNOWN 1
+test_assert "Invalid native BF defaults prevent startup" {
+  module_load_should_fail "invalid error rate" --geminibloom.bf-error-rate 1.0
+  module_load_should_fail "zero capacity" --geminibloom.bf-initial-size 0
+  module_load_should_fail "zero expansion" --geminibloom.bf-expansion 0
 }
 
 puts "\n=== LOADCHUNK half-restore safety (DESIGN-02) ==="
@@ -1496,18 +1478,8 @@ test "COMMAND GETKEYS BF.INFO returns the filter key" {
   r COMMAND GETKEYS BF.INFO cmd_key
 } {cmd_key}
 
-test_assert "ACL DRYRUN accepts bloom commands when supported" {
-  if {[catch {r ACL DRYRUN default BF.ADD acl_key item} err]} {
-    if {[string match -nocase "*unknown subcommand*" $err] ||
-        [string match -nocase "*unknown command*" $err] ||
-        [string match -nocase "*syntax*" $err]} {
-      set unsupported 1
-    } else {
-      error $err
-    }
-  } else {
-    set unsupported 0
-  }
+test_assert "ACL DRYRUN accepts bloom commands" {
+  if {[r ACL DRYRUN default BF.ADD acl_key item] ne "OK"} { error "BF.ADD denied" }
 }
 
 puts "\n=== LOADCHUNK existing key rejection (SAFE-07) ==="
@@ -1577,48 +1549,33 @@ test "RENAMENX fails when target exists" {
 
 puts "\n=== COPY bloom key ==="
 
-# Probe whether COPY is available and the module supports it on bloom keys.
-set copy_supported 1
-r DEL copy_probe_src copy_probe_dst
-r BF.RESERVE copy_probe_src 0.01 10
-r BF.ADD copy_probe_src probe_item
-if {[catch {r COPY copy_probe_src copy_probe_dst} err]} {
-  if {[string match "*unknown command*" $err] || [string match "*not supported*" $err]} {
-    set copy_supported 0
-    puts "  (COPY not supported — skipping COPY tests)"
+test_assert "COPY bloom key preserves data" {
+  r DEL copy_src copy_dst
+  r BF.RESERVE copy_src 0.01 200
+  for {set i 0} {$i < 50} {incr i} {
+    r BF.ADD copy_src "copy_item_$i"
+  }
+  r COPY copy_src copy_dst REPLACE
+  set src_card [r BF.CARD copy_src]
+  set dst_card [r BF.CARD copy_dst]
+  if {$src_card != $dst_card} { error "CARD mismatch: src=$src_card dst=$dst_card" }
+  for {set i 0} {$i < 50} {incr i} {
+    set e [r BF.EXISTS copy_dst "copy_item_$i"]
+    if {$e != 1} { error "False negative after COPY for copy_item_$i" }
   }
 }
-r DEL copy_probe_src copy_probe_dst
 
-if {$copy_supported} {
-  test_assert "COPY bloom key preserves data" {
-    r DEL copy_src copy_dst
-    r BF.RESERVE copy_src 0.01 200
-    for {set i 0} {$i < 50} {incr i} {
-      r BF.ADD copy_src "copy_item_$i"
-    }
-    r COPY copy_src copy_dst REPLACE
-    set src_card [r BF.CARD copy_src]
-    set dst_card [r BF.CARD copy_dst]
-    if {$src_card != $dst_card} { error "CARD mismatch: src=$src_card dst=$dst_card" }
-    for {set i 0} {$i < 50} {incr i} {
-      set e [r BF.EXISTS copy_dst "copy_item_$i"]
-      if {$e != 1} { error "False negative after COPY for copy_item_$i" }
-    }
+test_assert "COPY bloom key: source remains intact" {
+  for {set i 0} {$i < 50} {incr i} {
+    set e [r BF.EXISTS copy_src "copy_item_$i"]
+    if {$e != 1} { error "Source false negative after COPY for copy_item_$i" }
   }
+}
 
-  test_assert "COPY bloom key: source remains intact" {
-    for {set i 0} {$i < 50} {incr i} {
-      set e [r BF.EXISTS copy_src "copy_item_$i"]
-      if {$e != 1} { error "Source false negative after COPY for copy_item_$i" }
-    }
-  }
-
-  test_assert "COPY bloom key: dest is independent of source" {
-    r BF.ADD copy_src "after_copy"
-    set e [r BF.EXISTS copy_dst "after_copy"]
-    # dst should NOT see items added to src after COPY (FP possible but acceptable)
-  }
+test_assert "COPY bloom key: dest is independent of source" {
+  r BF.ADD copy_src "after_copy"
+  set e [r BF.EXISTS copy_dst "after_copy"]
+  # dst should NOT see items added to src after COPY (FP possible but acceptable)
 }
 
 puts "\n=== DUMP/RESTORE bloom key ==="
@@ -2011,10 +1968,6 @@ test_assert "MOVE bloom key to another database" {
 }
 
 test_assert "SWAPDB preserves bloom keys" {
-  if {[catch {r SWAPDB 0 1} err] && [string match "*unknown command*" $err]} {
-    # SWAPDB not available (Redis < 4.0), skip
-    return
-  }
   r SELECT 0
   r DEL swap_test
   r BF.RESERVE swap_test 0.01 100
@@ -2030,9 +1983,7 @@ test_assert "SWAPDB preserves bloom keys" {
   # Swap back to restore state
   r SELECT 0
   r SWAPDB 0 1
-  r SELECT 1
   r DEL swap_test
-  r SELECT 0
   if {$exists_here != 0} { error "Key should have moved away from db0 after SWAPDB" }
   if {$exists_there != 1} { error "Key should be in db1 after SWAPDB" }
   if {$e != 1} { error "Item missing after SWAPDB" }
@@ -2327,18 +2278,17 @@ test_assert "BF error rate round-trips across CONFIG REWRITE and restart (P1-4)"
   }
 }
 
-test_assert "Native CONFIG REWRITE takes precedence over legacy loadmodule args (P2-10)" {
+test_assert "Native CONFIG REWRITE persists overrides and restored defaults" {
   global module_path
 
-  # Case 1: Only legacy args -> legacy values apply
-  # Case 2: Native CONFIG SET + CONFIG REWRITE -> native overrides legacy on restart
-  # Case 3: Restoring to built-in default (100) + CONFIG REWRITE -> stays 100 on restart
   set cfg_dir [file join $::test_dir cfg_p2_10]
   file delete -force $cfg_dir
   file mkdir $cfg_dir
   set conf [file join $cfg_dir redis.conf]
   set f [open $conf w]
-  puts $f "loadmodule $module_path INITIAL_SIZE 42 CF_MAX_EXPANSIONS 15"
+  puts $f "loadmodule $module_path"
+  puts $f "geminibloom.bf-initial-size 42"
+  puts $f "geminibloom.cf-max-expansions 15"
   puts $f "save \"\""
   close $f
 
@@ -2346,13 +2296,13 @@ test_assert "Native CONFIG REWRITE takes precedence over legacy loadmodule args 
   set fd2 ""
   set fd3 ""
   set failed [catch {
-    # Boot 1: only legacy args
+    # Boot 1: read the config file
     set p1 [find_free_port]
     set fd1 [start_redis_with_conf $conf $p1 $cfg_dir]
     set bf1 [lindex [redis_command $fd1 CONFIG GET GeminiBloom.bf-initial-size] 1]
     set cf1 [lindex [redis_command $fd1 CONFIG GET GeminiBloom.cf-max-expansions] 1]
     if {$bf1 != 42 || $cf1 != 15} {
-      error "Legacy-only boot mismatch: bf=$bf1 cf=$cf1"
+      error "Initial boot mismatch: bf=$bf1 cf=$cf1"
     }
     # Override via native CONFIG SET and CONFIG REWRITE
     redis_command $fd1 CONFIG SET GeminiBloom.bf-initial-size 87
@@ -2363,15 +2313,15 @@ test_assert "Native CONFIG REWRITE takes precedence over legacy loadmodule args 
     set fd1 ""
     after 200
 
-    # Boot 2: both legacy args and rewritten native configs present -> native must win
+    # Boot 2: read the rewritten config
     set p2 [find_free_port]
     set fd2 [start_redis_with_conf $conf $p2 $cfg_dir]
     set bf2 [lindex [redis_command $fd2 CONFIG GET GeminiBloom.bf-initial-size] 1]
     set cf2 [lindex [redis_command $fd2 CONFIG GET GeminiBloom.cf-max-expansions] 1]
     if {$bf2 != 87 || $cf2 != 25} {
-      error "Native-over-legacy boot mismatch: bf=$bf2 (exp 87) cf=$cf2 (exp 25)"
+      error "Rewritten config mismatch: bf=$bf2 (exp 87) cf=$cf2 (exp 25)"
     }
-    # Restore to built-in default (100 / 32) and rewrite -> must NOT revert to legacy (42 / 15)
+    # Restore to built-in default (100 / 32) and rewrite
     redis_command $fd2 CONFIG SET GeminiBloom.bf-initial-size 100
     redis_command $fd2 CONFIG SET GeminiBloom.cf-max-expansions 32
     redis_command $fd2 CONFIG REWRITE
@@ -2380,7 +2330,7 @@ test_assert "Native CONFIG REWRITE takes precedence over legacy loadmodule args 
     set fd2 ""
     after 200
 
-    # Boot 3: restored built-in defaults must persist over legacy args
+    # Boot 3: restored built-in defaults must persist
     set p3 [find_free_port]
     set fd3 [start_redis_with_conf $conf $p3 $cfg_dir]
     set bf3 [lindex [redis_command $fd3 CONFIG GET GeminiBloom.bf-initial-size] 1]

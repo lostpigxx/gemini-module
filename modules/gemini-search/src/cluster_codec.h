@@ -13,7 +13,7 @@
 namespace gemini_search {
 
 constexpr char kRpcMagic[4] = {'G', 'M', 'S', 'C'};
-constexpr uint16_t kRpcProtocolVersion = 1;
+constexpr uint16_t kRpcProtocolVersion = 2;
 constexpr size_t kRpcHeaderBytes = 30;
 constexpr uint32_t kMaxRpcPayloadBytes = 32u * 1024u * 1024u;  // 32 MiB
 constexpr size_t kMaxRpcVecItems = 1000000;
@@ -228,7 +228,6 @@ bool DecodeClusterBusHello(const uint8_t* data, size_t len, ClusterBusHello& out
 
 // DDL RPC flags
 constexpr uint32_t kDdlFlagNone = 0;
-constexpr uint32_t kDdlFlagRollback = 1u << 0;  // legacy wire value
 constexpr uint32_t kDdlPrepare = 1u << 1;
 constexpr uint32_t kDdlCommit = 1u << 2;
 constexpr uint32_t kDdlAbort = 1u << 3;

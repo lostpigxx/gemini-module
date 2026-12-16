@@ -4,6 +4,12 @@ All notable changes to `gemini-module` are documented in this file.
 
 ## [Unreleased]
 
+### Breaking changes for fresh deployments
+
+- Search requires AUX v6, HNSW graph v2 and cluster RPC v2. Historical index keys, older snapshots and the `aof-partial-merge` setting are unsupported. Use the same build on every node.
+- JSON supports native binary v2 and RedisJSON-compatible text v3. Configure `GeminiJSON.compat-mode` and `GeminiBloom.*` through native settings. Both modules reject positional load arguments.
+- Graph and Bitmap replay use current command semantics. Historical repeated edge replacements and the `DIFF1` alias are unsupported.
+
 ### gemini-search cluster RPC (Phase 86)
 - Without a shared token or mTLS, RPC now listens on loopback only. Configure authentication before
   upgrading a multi-host cluster. TLS clients require a matching IP SAN. Peer discovery starts

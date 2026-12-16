@@ -2343,8 +2343,7 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
   }
 
   if (actx.plan.with_cursor) {
-    if (RedisModule_GetContextFlags &&
-        (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_OOM)) {
+    if (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_OOM) {
       return RedisModule_ReplyWithError(
           ctx, "OOM command not allowed when used memory > 'maxmemory'.");
     }
@@ -2679,7 +2678,7 @@ int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& 
   reservation_until = req.deadline_ms;
   ddl->bc = bc;
   g_active_ddls.Register(bc, ddl);
-  if (RedisModule_SetDisconnectCallback) RedisModule_SetDisconnectCallback(bc, ClusterDdlDisconnectCallback);
+  RedisModule_SetDisconnectCallback(bc, ClusterDdlDisconnectCallback);
   SendDdlPhase(ddl);
   return REDISMODULE_OK;
 }
@@ -2787,9 +2786,7 @@ int ExecuteClusterSearch(RedisModuleCtx* ctx, ClusterSearchPlan plan) {
   }
   sctx->bc = bc;
   g_active_searches.Register(bc, sctx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterSearchDisconnectCallback);
-  }
+  RedisModule_SetDisconnectCallback(bc, ClusterSearchDisconnectCallback);
 
   // Phase 69: Optional 2-Phase BM25 DFS exact global IDF stats collection
   bool use_dfs = !sctx->plan.is_knn && !sctx->plan.phase1_req.count_only &&
@@ -2882,9 +2879,7 @@ int ExecuteClusterHybrid(RedisModuleCtx* ctx, ClusterHybridPlan plan) {
   }
   hctx->bc = bc;
   g_active_hybrids.Register(bc, hctx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterHybridDisconnectCallback);
-  }
+  RedisModule_SetDisconnectCallback(bc, ClusterHybridDisconnectCallback);
 
   bool use_dfs = GetClusterBm25Dfs() &&
                  (hctx->plan.phase1_req.scorer == static_cast<uint8_t>(ScorerType::kBm25));
@@ -2966,9 +2961,7 @@ int ExecuteClusterInfo(RedisModuleCtx* ctx, const std::string& index_name) {
   }
   ictx->bc = bc;
   g_active_infos.Register(bc, ictx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterInfoDisconnectCallback);
-  }
+  RedisModule_SetDisconnectCallback(bc, ClusterInfoDisconnectCallback);
 
   RpcInfoStatsRequest req{index_name};
   std::string encoded;
@@ -3066,9 +3059,7 @@ int ExecuteClusterTagVals(RedisModuleCtx* ctx, const std::string& index_name,
   }
   tctx->bc = bc;
   g_active_tagvals.Register(bc, tctx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterTagValsDisconnectCallback);
-  }
+  RedisModule_SetDisconnectCallback(bc, ClusterTagValsDisconnectCallback);
 
   RpcTagValsRequest req{index_name, field_name};
   std::string encoded;
@@ -3166,9 +3157,7 @@ int ExecuteClusterSpellCheck(RedisModuleCtx* ctx, RpcSpellCheckRequest req) {
   }
   sctx->bc = bc;
   g_active_spellchecks.Register(bc, sctx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterSpellCheckDisconnectCallback);
-  }
+  RedisModule_SetDisconnectCallback(bc, ClusterSpellCheckDisconnectCallback);
 
   std::string encoded;
   EncodeSpellCheckRequest(sctx->req, encoded);
@@ -3389,9 +3378,7 @@ int ExecuteClusterSuggest(RedisModuleCtx* ctx, ClusterSuggestPlan plan) {
   }
   sctx->bc = bc;
   g_active_suggests.Register(bc, sctx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterSuggestDisconnectCallback);
-  }
+  RedisModule_SetDisconnectCallback(bc, ClusterSuggestDisconnectCallback);
 
   RpcSuggestRequest req;
   req.cmd_name = sctx->plan.cmd_name;
@@ -3459,9 +3446,7 @@ int ExecuteClusterProfileSearch(RedisModuleCtx* ctx, ClusterProfileSearchPlan pl
   }
   pctx->bc = bc;
   g_active_profiles.Register(bc, pctx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterProfileDisconnectCallback);
-  }
+  RedisModule_SetDisconnectCallback(bc, ClusterProfileDisconnectCallback);
 
   std::string encoded_p1;
   EncodeSearchPhase1Request(pctx->plan.phase1_req, encoded_p1);
@@ -3640,9 +3625,7 @@ int ExecuteClusterAggregate(RedisModuleCtx* ctx, ClusterAggPlan plan) {
   }
   actx->bc = bc;
   g_active_aggs.Register(bc, actx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterAggDisconnectCallback);
-  }
+  RedisModule_SetDisconnectCallback(bc, ClusterAggDisconnectCallback);
 
   std::string encoded;
   EncodeAggMapRequest(actx->plan.map_req, encoded);
@@ -3937,9 +3920,7 @@ int ExecuteClusterProfileAggregate(RedisModuleCtx* ctx, ClusterProfileAggPlan pl
   }
   pctx->bc = bc;
   g_active_profile_aggs.Register(bc, pctx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterProfileAggDisconnectCallback);
-  }
+  RedisModule_SetDisconnectCallback(bc, ClusterProfileAggDisconnectCallback);
 
   std::string encoded;
   EncodeAggMapRequest(pctx->plan.map_req, encoded);
@@ -4145,9 +4126,7 @@ int ExecuteClusterCursor(RedisModuleCtx* ctx, RpcCursorRequest req) {
   }
   cctx->bc = bc;
   g_active_cursors.Register(bc, cctx);
-  if (RedisModule_SetDisconnectCallback) {
-    RedisModule_SetDisconnectCallback(bc, ClusterCursorDisconnectCallback);
-  }
+  RedisModule_SetDisconnectCallback(bc, ClusterCursorDisconnectCallback);
 
   std::string encoded;
   EncodeCursorRequest(req, encoded);

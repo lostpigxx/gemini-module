@@ -4,13 +4,11 @@ set(BLOOM_SOURCES
   src/sb_chain.cc
   src/bloom_commands.cc
   src/bloom_rdb.cc
-  src/bloom_config.cc
   src/murmur2.cc
   src/cuckoo_filter.cc
   src/cf_chain.cc
   src/cf_commands.cc
   src/cf_rdb.cc
-  src/cf_config.cc
   src/cms_sketch.cc
   src/cms_rdb.cc
   src/cms_commands.cc

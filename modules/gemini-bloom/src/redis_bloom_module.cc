@@ -24,6 +24,9 @@ extern "C" {
 #include "tdigest_commands.h"
 #include "tdigest_rdb.h"
 
+BloomConfig g_bloomConfig;
+CfConfig g_cfConfig;
+
 namespace {
 
 struct CachedRmString {
@@ -43,11 +46,6 @@ struct CachedRmString {
 CachedRmString g_cached_bf_err_rate;
 
 int RegisterBloomModuleConfigs(RedisModuleCtx* ctx) {
-  if (!RedisModule_RegisterNumericConfig || !RedisModule_RegisterStringConfig ||
-      !RedisModule_LoadConfigs) {
-    return REDISMODULE_OK;
-  }
-
   auto get_err_rate = [](const char*, void*) -> RedisModuleString* {
     return g_cached_bf_err_rate.Get(FormatDoubleRoundTrip(g_bloomConfig.defaultErrorRate));
   };
@@ -160,22 +158,13 @@ int RegisterBloomModuleConfigs(RedisModuleCtx* ctx) {
 }  // namespace
 
 extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
-                                   RedisModuleString** argv, int argc) {
+                                   RedisModuleString** /*argv*/, int argc) {
   if (RedisModule_Init(ctx, "GeminiBloom", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
 
-  // Parse legacy loadmodule args first so they serve as defaults for native
-  // GeminiBloom.* configs; RedisModule_LoadConfigs then applies redis.conf /
-  // CONFIG REWRITE overrides with higher precedence.
-  g_bloomConfig = BloomConfig{};
-  g_cfConfig = CfConfig{};
-
-  if (BloomConfigLoad(ctx, argv, argc) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
-  }
-
-  if (CfConfigLoad(ctx, argv, argc) != REDISMODULE_OK) {
+  if (argc != 0) {
+    RedisModule_Log(ctx, "warning", "Use GeminiBloom.* configuration instead of module arguments");
     return REDISMODULE_ERR;
   }
 
@@ -317,25 +306,23 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     return REDISMODULE_ERR;
   }
 
-  if (RedisModule_RegisterInfoFunc) {
-    RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
-      RedisModule_InfoAddSection(ictx, "config");
-      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
-      RedisModule_InfoAddFieldDouble(ictx, "bf_default_error_rate", g_bloomConfig.defaultErrorRate);
-      RedisModule_InfoAddFieldULongLong(ictx, "bf_default_capacity", g_bloomConfig.defaultCapacity);
-      RedisModule_InfoAddFieldULongLong(ictx, "bf_default_expansion", g_bloomConfig.defaultExpansion);
-      RedisModule_InfoAddFieldULongLong(ictx, "cf_default_bucket_size", g_cfConfig.defaultBucketSize);
-      RedisModule_InfoAddFieldULongLong(ictx, "cf_default_max_iterations", g_cfConfig.defaultMaxIterations);
-      RedisModule_InfoAddFieldULongLong(ictx, "cf_default_expansion", g_cfConfig.defaultExpansion);
-    });
-  }
+  RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
+    RedisModule_InfoAddSection(ictx, "config");
+    RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+    RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    RedisModule_InfoAddFieldDouble(ictx, "bf_default_error_rate", g_bloomConfig.defaultErrorRate);
+    RedisModule_InfoAddFieldULongLong(ictx, "bf_default_capacity", g_bloomConfig.defaultCapacity);
+    RedisModule_InfoAddFieldULongLong(ictx, "bf_default_expansion", g_bloomConfig.defaultExpansion);
+    RedisModule_InfoAddFieldULongLong(ictx, "cf_default_bucket_size", g_cfConfig.defaultBucketSize);
+    RedisModule_InfoAddFieldULongLong(ictx, "cf_default_max_iterations", g_cfConfig.defaultMaxIterations);
+    RedisModule_InfoAddFieldULongLong(ictx, "cf_default_expansion", g_cfConfig.defaultExpansion);
+  });
 
   RedisModule_Log(ctx, "notice", "GeminiBloom v%s module loaded", GEMINI_MODULE_VERSION_STRING);
   return REDISMODULE_OK;
 }
 
-// Native Valkey 8/9 entrypoint (eliminates "Legacy Redis Module" notice).
+// Native Valkey 9 entrypoint.
 // ValkeyModuleCtx/ValkeyModuleString are ABI-identical to RedisModule types.
 extern "C" int ValkeyModule_OnLoad(RedisModuleCtx* ctx,
                                     RedisModuleString** argv, int argc) {

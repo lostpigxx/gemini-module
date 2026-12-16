@@ -1374,8 +1374,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
     doc_count = entry.doc_store.Size();
   }
-  if (!with_cursor && RedisModule_BlockClient && RedisModule_UnblockClient &&
-      async_min > 0 && doc_count >= async_min) {
+  if (!with_cursor && async_min > 0 && doc_count >= async_min) {
     auto actx = std::make_shared<AsyncAggContext>();
     actx->list_fields = std::move(list_fields);
     actx->preferred_order = BuildAggFieldOrder(stages);
@@ -1385,9 +1384,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (!bc) return RedisModule_ReplyWithError(ctx, "ERR failed to block client for async aggregate");
     actx->bc = bc;
     g_active_async_aggs.Register(bc, actx);
-    if (RedisModule_SetDisconnectCallback) {
-      RedisModule_SetDisconnectCallback(bc, AsyncAggDisconnectCb);
-    }
+    RedisModule_SetDisconnectCallback(bc, AsyncAggDisconnectCb);
 
     GetSearchExecutor().Submit(
         [actx, idx_str, entry_ptr, parsed = std::move(parsed), qvec = std::move(qvec),
@@ -1554,8 +1551,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   // Reply
   if (with_cursor) {
-    if (RedisModule_GetContextFlags &&
-        (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_OOM)) {
+    if (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_OOM) {
       return RedisModule_ReplyWithError(
           ctx, "OOM command not allowed when used memory > 'maxmemory'.");
     }

@@ -36,53 +36,49 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     return REDISMODULE_ERR;
   }
 
-  if (RedisModule_SetModuleOptions) {
-    RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "max-rules-per-key", kDefaultMaxRulesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, kMaxRulesPerKey,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetRateLimitConfig().max_rules_per_key.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetRateLimitConfig().max_rules_per_key.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig && RedisModule_LoadConfigs) {
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "max-rules-per-key", kDefaultMaxRulesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, kMaxRulesPerKey,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetRateLimitConfig().max_rules_per_key.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetRateLimitConfig().max_rules_per_key.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "max-leases-per-key", kDefaultMaxLeasesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, kMaxLeasesPerKey,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetRateLimitConfig().max_leases_per_key.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetRateLimitConfig().max_leases_per_key.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "max-leases-per-key", kDefaultMaxLeasesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, kMaxLeasesPerKey,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetRateLimitConfig().max_leases_per_key.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetRateLimitConfig().max_leases_per_key.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "default-lease-ttl-ms", kDefaultLeaseTtlMs, REDISMODULE_CONFIG_DEFAULT, 100, 86400000,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetRateLimitConfig().default_lease_ttl_ms.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetRateLimitConfig().default_lease_ttl_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "default-lease-ttl-ms", kDefaultLeaseTtlMs, REDISMODULE_CONFIG_DEFAULT, 100, 86400000,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetRateLimitConfig().default_lease_ttl_ms.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetRateLimitConfig().default_lease_ttl_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
-
-    if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
   }
 
   RedisModuleTypeMethods tm = {};
@@ -108,33 +104,29 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     return REDISMODULE_ERR;
   }
 
-  if (RedisModule_SubscribeToServerEvent) {
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClientChange, OnClientChange);
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
-  }
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ClientChange, OnClientChange);
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
 
-  if (RedisModule_RegisterInfoFunc) {
-    RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
-      const auto& m = GetRateLimitMetrics();
-      RedisModule_InfoAddSection(ictx, "info");
-      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
-      RedisModule_InfoAddFieldCString(ictx, "type", kRateLimitTypeName);
-      RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kRateLimitRdbEncVer);
-      RedisModule_InfoAddFieldULongLong(ictx, "acquires", m.acquires.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "allowed", m.allowed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "rejected", m.rejected.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "throttles", m.throttles.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "settles", m.settles.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "releases", m.releases.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "renews", m.renews.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "expired_leases", m.expired_leases.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
-                                        m.loadchunks_executed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
-    });
-  }
+  RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
+    const auto& m = GetRateLimitMetrics();
+    RedisModule_InfoAddSection(ictx, "info");
+    RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+    RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    RedisModule_InfoAddFieldCString(ictx, "type", kRateLimitTypeName);
+    RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kRateLimitRdbEncVer);
+    RedisModule_InfoAddFieldULongLong(ictx, "acquires", m.acquires.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "allowed", m.allowed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "rejected", m.rejected.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "throttles", m.throttles.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "settles", m.settles.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "releases", m.releases.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "renews", m.renews.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "expired_leases", m.expired_leases.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
+                                      m.loadchunks_executed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
+  });
 
   RedisModule_Log(ctx, "notice",
                   "GeminiRateLimit v%s loaded (type=%s, RDB=v%d, Composite AI Gateway Rate Limiter & Quota Engine)",

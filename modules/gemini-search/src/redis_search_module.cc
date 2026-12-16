@@ -70,12 +70,6 @@ CachedSearchRmString g_cached_tls_key;
 CachedSearchRmString g_cached_tls_ca;
 
 int RegisterSearchModuleConfigs(RedisModuleCtx* ctx) {
-  if (!RedisModule_RegisterNumericConfig || !RedisModule_RegisterBoolConfig ||
-      !RedisModule_RegisterStringConfig || !RedisModule_RegisterEnumConfig ||
-      !RedisModule_LoadConfigs) {
-    return REDISMODULE_OK;
-  }
-
   for (const auto& opt : kSearchNumericOptions) {
     unsigned int flags = opt.immutable ? REDISMODULE_CONFIG_IMMUTABLE : REDISMODULE_CONFIG_DEFAULT;
     if (RedisModule_RegisterNumericConfig(ctx, opt.native, opt.default_value, flags, opt.min, opt.max,
@@ -85,13 +79,7 @@ int RegisterSearchModuleConfigs(RedisModuleCtx* ctx) {
     }
   }
 
-  if (RedisModule_RegisterBoolConfig(ctx, "aof-partial-merge", 0, REDISMODULE_CONFIG_IMMUTABLE,
-                                     [](const char*, void*) { return g_search_aof_partial_merge; },
-                                     [](const char*, int value, void*, RedisModuleString**) {
-                                       g_search_aof_partial_merge = value;
-                                       return REDISMODULE_OK;
-                                     }, nullptr, nullptr) != REDISMODULE_OK ||
-      RedisModule_RegisterBoolConfig(ctx, "cluster-enabled", 1, REDISMODULE_CONFIG_DEFAULT,
+  if (RedisModule_RegisterBoolConfig(ctx, "cluster-enabled", 1, REDISMODULE_CONFIG_DEFAULT,
                                      GetSearchBoolCfg, SetSearchBoolCfg, nullptr,
                                      const_cast<char*>("CLUSTER_ENABLED")) != REDISMODULE_OK ||
       RedisModule_RegisterBoolConfig(ctx, "cluster-bm25-dfs", 0, REDISMODULE_CONFIG_DEFAULT,
@@ -257,22 +245,13 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
 
   RedisModuleTypeMethods tm = {};
   tm.version = REDISMODULE_TYPE_METHOD_VERSION;
-  tm.rdb_load = RdbLoadSearch;
-  tm.rdb_save = RdbSaveSearch;
-  tm.aof_rewrite = AofRewriteSearch;
-  tm.free = FreeSearch;
-  tm.mem_usage2 = SearchMemUsage2;
-  tm.digest = DigestSearch;
-  tm.copy2 = CopySearch2;
-  tm.free_effort2 = FreeEffortSearch2;
-  tm.defrag = DefragSearch;
+  // This type owns AUX metadata only. Reject per-key loads, including RESTORE.
+  tm.rdb_load = [](RedisModuleIO*, int) -> void* { return nullptr; };
   tm.aux_save2 = AuxSaveSearch;
   tm.aux_load = AuxLoadSearch;
   tm.aux_save_triggers = REDISMODULE_AUX_AFTER_RDB;
 
-  SearchModuleType =
-      RedisModule_CreateDataType(ctx, "GmSearch-", kSearchEncVer, &tm);
-  if (!SearchModuleType) {
+  if (!RedisModule_CreateDataType(ctx, "GmSearch-", kSearchEncVer, &tm)) {
     RedisModule_Log(ctx, "warning", "Failed to register search data type");
     return REDISMODULE_ERR;
   }
@@ -292,54 +271,52 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     return REDISMODULE_ERR;
   }
 
-  if (RedisModule_RegisterInfoFunc) {
-    RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int for_crash_report) {
-      RedisModule_InfoAddSection(ictx, "stats");
-      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
-      if (!for_crash_report) {
-        size_t n_idx = 0, n_alias = 0, n_sug = 0, n_dict = 0, n_cur = 0;
-        {
-          std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
-          n_idx = GetIndices().size();
-        }
-        {
-          std::shared_lock<std::shared_mutex> lk(GetAliasesMutex());
-          n_alias = GetAliases().size();
-        }
-        {
-          std::shared_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
-          n_sug = GetSuggestDicts().size();
-        }
-        {
-          std::shared_lock<std::shared_mutex> lk(GetTermDictsMutex());
-          n_dict = GetTermDicts().size();
-        }
-        {
-          std::lock_guard<std::mutex> lk(GetCursorsMutex());
-          n_cur = GetCursors().size();
-        }
-        RedisModule_InfoAddFieldULongLong(ictx, "num_indices", n_idx);
-        RedisModule_InfoAddFieldULongLong(ictx, "num_aliases", n_alias);
-        RedisModule_InfoAddFieldULongLong(ictx, "num_suggest_dicts", n_sug);
-        RedisModule_InfoAddFieldULongLong(ictx, "num_term_dicts", n_dict);
-        RedisModule_InfoAddFieldULongLong(ictx, "active_cursors", n_cur);
+  RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int for_crash_report) {
+    RedisModule_InfoAddSection(ictx, "stats");
+    RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+    RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    if (!for_crash_report) {
+      size_t n_idx = 0, n_alias = 0, n_sug = 0, n_dict = 0, n_cur = 0;
+      {
+        std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+        n_idx = GetIndices().size();
       }
-      RedisModule_InfoAddFieldULongLong(ictx, "cursors_created", GetTotalCursorsCreated());
-      RedisModule_InfoAddFieldULongLong(ictx, "cursors_expired", GetTotalCursorsExpired());
-      RedisModule_InfoAddFieldULongLong(ictx, "executor_threads", GetSearchExecutor().NumThreads());
-      auto& cm = gemini_search::ClusterManager::Instance();
-      RedisModule_InfoAddFieldLongLong(ictx, "cluster_mode", cm.IsClusterMode() ? 1 : 0);
-      RedisModule_InfoAddFieldLongLong(ictx, "cluster_rpc_port", cm.MyRpcPort());
-      RedisModule_InfoAddFieldLongLong(ictx, "cluster_rpc_tls", cm.IsTlsEnabled() ? 1 : 0);
-    });
-  }
+      {
+        std::shared_lock<std::shared_mutex> lk(GetAliasesMutex());
+        n_alias = GetAliases().size();
+      }
+      {
+        std::shared_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
+        n_sug = GetSuggestDicts().size();
+      }
+      {
+        std::shared_lock<std::shared_mutex> lk(GetTermDictsMutex());
+        n_dict = GetTermDicts().size();
+      }
+      {
+        std::lock_guard<std::mutex> lk(GetCursorsMutex());
+        n_cur = GetCursors().size();
+      }
+      RedisModule_InfoAddFieldULongLong(ictx, "num_indices", n_idx);
+      RedisModule_InfoAddFieldULongLong(ictx, "num_aliases", n_alias);
+      RedisModule_InfoAddFieldULongLong(ictx, "num_suggest_dicts", n_sug);
+      RedisModule_InfoAddFieldULongLong(ictx, "num_term_dicts", n_dict);
+      RedisModule_InfoAddFieldULongLong(ictx, "active_cursors", n_cur);
+    }
+    RedisModule_InfoAddFieldULongLong(ictx, "cursors_created", GetTotalCursorsCreated());
+    RedisModule_InfoAddFieldULongLong(ictx, "cursors_expired", GetTotalCursorsExpired());
+    RedisModule_InfoAddFieldULongLong(ictx, "executor_threads", GetSearchExecutor().NumThreads());
+    auto& cm = gemini_search::ClusterManager::Instance();
+    RedisModule_InfoAddFieldLongLong(ictx, "cluster_mode", cm.IsClusterMode() ? 1 : 0);
+    RedisModule_InfoAddFieldLongLong(ictx, "cluster_rpc_port", cm.MyRpcPort());
+    RedisModule_InfoAddFieldLongLong(ictx, "cluster_rpc_tls", cm.IsTlsEnabled() ? 1 : 0);
+  });
 
   RedisModule_Log(ctx, "notice", "GeminiSearch v%s module loaded", GEMINI_MODULE_VERSION_STRING);
   return REDISMODULE_OK;
 }
 
-// Native Valkey 8/9 entrypoint (eliminates "Legacy Redis Module" notice).
+// Native Valkey 9 entrypoint.
 // ValkeyModuleCtx/ValkeyModuleString are ABI-identical to RedisModule types.
 extern "C" int ValkeyModule_OnLoad(RedisModuleCtx* ctx,
                                     RedisModuleString** argv, int argc) {

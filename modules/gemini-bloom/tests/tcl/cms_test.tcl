@@ -479,11 +479,8 @@ test_assert "CMS.INCRBY multi-item overflow rolls back atomically" {
 }
 
 test_assert "CMS.MERGE Redis 7 COMMAND GETKEYS returns dest and sources" {
-  set srv [r INFO server]
-  if {[regexp {redis_version:([0-9]+)\.} $srv -> major] && $major >= 7} {
-    set keys [r COMMAND GETKEYS CMS.MERGE dst 2 s1 s2 WEIGHTS 1 2]
-    if {$keys ne "dst s1 s2"} { error "expected 'dst s1 s2', got '$keys'" }
-  }
+  set keys [r COMMAND GETKEYS CMS.MERGE dst 2 s1 s2 WEIGHTS 1 2]
+  if {$keys ne "dst s1 s2"} { error "expected 'dst s1 s2', got '$keys'" }
 }
 
 puts "\n=== CMS.LOADCHUNK & AOF Rewrite ==="

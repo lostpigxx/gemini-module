@@ -634,7 +634,23 @@ def test_search_cluster_phase67(
     assert nodes[2].execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "1") == "OK"
     print("  PASS: gemini-search Phase 67 two-phase DDL abort on shard conflict")
 
-    # 6. Node1 SAVE + restart -> verify aux_save2 (encver 2) restores Schema, HNSW & local docs
+    # A finite FLOAT32 vector can produce an infinite inner product. The remote
+    # coordinator must return the same distance as the node owning the key.
+    nodes[0].execute_command("FT.CREATE", "p67_ip", "ON", "HASH", "PREFIX", 1, "p67ip:",
+                             "SCHEMA", "v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32",
+                             "DIM", 2, "DISTANCE_METRIC", "IP")
+    ip_key = f"p67ip:{{{t1}}}:1"
+    ip_vec = struct.pack("<ff", 1e20, 0.0)
+    nodes[1].hset(ip_key, "v", ip_vec)
+    for coordinator in (nodes[1], nodes[0]):
+        result = coordinator.execute_command(
+            "FT.SEARCH", "p67_ip", "@v:[VECTOR_RANGE 1 $v]=>{$YIELD_DISTANCE_AS: d}",
+            "PARAMS", 2, "v", ip_vec, "RETURN", 1, "d", "DIALECT", 2)
+        assert result[:2] == [1, ip_key] and float(result[2][1]) == float("-inf"), result
+    nodes[0].execute_command("FT.DROPINDEX", "p67_ip", "DD")
+    print("  PASS: local and remote VECTOR_RANGE preserve infinite IP distance")
+
+    # 6. Node1 SAVE + restart -> verify AUX v6 restores Schema, HNSW & local docs
     # Use the node being restarted. Rebuilding from all keys would
     # silently make :old eligible for DROPINDEX DD.
     skip_prefix = f"skip:{{{t1}}}:"
@@ -724,7 +740,7 @@ def test_search_cluster_phase67(
         assert knn[0] == 1 and knn[1] == f"p67h:{{{t1}}}:2".encode(), f"Unexpected KNN after restart: {knn}"
     finally:
         n1_raw.close()
-    print("  PASS: gemini-search Phase 67 node1 SAVE + restart aux_save2 (encver 2) + HNSW recovery")
+    print("  PASS: gemini-search Phase 67 node1 SAVE + restart AUX v6 + HNSW recovery")
 
     # 7. Dynamic 4th node join -> automatic kRpcSchemaSyncReq/Resp self-healing
     port4 = find_free_ports(1)[0]
@@ -1897,7 +1913,7 @@ def test_search_cluster_phase71(
         # Send a raw unauthenticated kRpcPing frame to Master 0's RPC port -> must be rejected!
         rpc_port0 = int(dbg0["my_rpc_port"])
         # Header layout (30B): magic(4) ver(2) op(2) flags(2) req_id(8) payload_len(4) hcrc(4) pcrc(4)
-        hdr22 = b"GMSC" + struct.pack("<HHHQI", 1, 1, 0, 999, 0)
+        hdr22 = b"GMSC" + struct.pack("<HHHQI", 2, 1, 0, 999, 0)
         hcrc = zlib.crc32(hdr22) & 0xFFFFFFFF
         raw_frame = hdr22 + struct.pack("<II", hcrc, 0)
         raw_sock = socket.create_connection(("127.0.0.1", rpc_port0), timeout=3.0)

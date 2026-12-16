@@ -14,7 +14,7 @@ namespace {
 
 // BGSAVE fork safety: lock all global & per-index shared_mutexes exclusively across fork()
 // so no SearchExecutor or ClusterRpc reader thread can leave an internal shared_mutex lock
-// permanently wedged in the forked child process when AuxSaveSearch / RdbSaveSearch runs.
+// permanently wedged in the forked child process when AuxSaveSearch runs.
 //
 // Canonical global lock order (MUST be respected everywhere to prevent AB-BA deadlocks):
 //   1. GetIndicesMutex()
@@ -75,13 +75,13 @@ void SearchAtForkChild() {
 }
 
 // Search metadata (indices, aliases, suggest dicts, term dicts, synonyms, config) is persisted
-// via RDB aux_save2 rather than keyspace anchor keys. In Redis 7, BGREWRITEAOF only invokes
+// via RDB aux_save2. In Redis 7, BGREWRITEAOF only invokes
 // aux_save2 when aof-use-rdb-preamble is enabled; with aof-use-rdb-preamble=no, BGREWRITEAOF
 // would silently drop all search metadata. Enforce aof-use-rdb-preamble=yes at load time and
 // whenever CONFIG SET attempts to disable it.
 void EnsureAofRdbPreamble(RedisModuleCtx* ctx, const char* trigger) {
   static bool in_fixup = false;
-  if (in_fixup || !ctx || !RedisModule_Call) return;
+  if (in_fixup || !ctx) return;
   in_fixup = true;
 
   bool is_disabled = false;
@@ -202,9 +202,7 @@ static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   auto& mgr = gemini_search::ClusterManager::Instance();
   if (!expired.empty() && mgr.IsClusterMode()) mgr.BroadcastHello(ctx, false);
 
-  if (RedisModule_CreateTimer) {
-    RedisModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
-  }
+  RedisModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
 }
 
 int RegisterSearchCommands(RedisModuleCtx* ctx) {
@@ -275,15 +273,13 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
     RedisModule_Log(ctx, "warning", "Failed to subscribe to keyspace events");
   }
 
-  if (RedisModule_SubscribeToServerEvent) {
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, OnLoadingEvent);
-    RedisModule_SubscribeToServerEvent(
-        ctx, RedisModuleEvent_ReplicationRoleChanged, OnReplicationRoleChanged);
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Config, OnConfigChangeEvent);
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Shutdown, OnSearchShutdownEvent);
-  }
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, OnLoadingEvent);
+  RedisModule_SubscribeToServerEvent(
+      ctx, RedisModuleEvent_ReplicationRoleChanged, OnReplicationRoleChanged);
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Config, OnConfigChangeEvent);
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Shutdown, OnSearchShutdownEvent);
 
   EnsureAofRdbPreamble(ctx, "OnLoad");
 
@@ -292,9 +288,7 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
     pthread_atfork(SearchAtForkPrepare, SearchAtForkParent, SearchAtForkChild);
   });
 
-  if (RedisModule_CreateTimer) {
-    RedisModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
-  }
+  RedisModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
 
   return REDISMODULE_OK;
 }

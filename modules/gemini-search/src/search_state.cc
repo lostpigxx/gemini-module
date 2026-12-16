@@ -556,44 +556,6 @@ std::vector<std::string> BuildFtCreateArgs(const IndexSpec& spec) {
   return args;
 }
 
-// Internal helper declared in search_commands.h, defined below
-
-bool CreateIndexFromRdb(
-    const std::string& name, IndexSpec spec,
-    const std::vector<
-        std::pair<std::string, std::unordered_map<std::string, std::string>>>&
-        docs,
-    const std::unordered_map<std::string, std::string>* prebuilt_hnsw) {
-  IndexEntry entry;
-  entry.spec = std::move(spec);
-  entry.RefreshQuerySchema();
-  entry.SetLastAccessMs(NowMs());
-
-  std::unordered_set<std::string> skip_vector_fields;
-  if (prebuilt_hnsw && !prebuilt_hnsw->empty()) {
-    for (const auto& [fname, blob] : *prebuilt_hnsw) {
-      const auto* fspec = entry.spec.FindField(fname);
-      if (!fspec || fspec->type != FieldType::kVector ||
-          fspec->vector_params.algorithm != VectorAlgorithm::kHnsw) {
-        return false;
-      }
-      auto& vidx = entry.vector_indices.GetOrCreate(fname, fspec->vector_params);
-      auto* hnsw = dynamic_cast<HnswIndex*>(&vidx);
-      if (!hnsw || !hnsw->DeserializeGraph(blob.data(), blob.size())) {
-        return false;
-      }
-      skip_vector_fields.insert(fname);
-    }
-  }
-
-  const auto* skip_ptr = skip_vector_fields.empty() ? nullptr : &skip_vector_fields;
-  for (auto& [doc_id, fields] : docs) {
-    entry.doc_store.Add(doc_id, fields);
-    AddDocToIndicesInternal(entry, doc_id, fields, skip_ptr);
-  }
-  return CreateIndexEntry(name, std::move(entry));
-}
-
 bool TryParseDouble(const std::string& s, double& out) {
   char* endptr = nullptr;
   out = std::strtod(s.c_str(), &endptr);

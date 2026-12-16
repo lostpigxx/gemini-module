@@ -474,7 +474,7 @@ bool ParseCreateSpec(const std::vector<std::string>& args, IndexSpec& out_spec,
 bool ApplyLocalCreate(RedisModuleCtx* ctx, const std::vector<std::string>& args,
                       bool is_cluster_mode, std::string& err_out) {
   (void)is_cluster_mode;
-  if (ctx && RedisModule_GetSelectedDb && RedisModule_GetSelectedDb(ctx) != 0) {
+  if (ctx && RedisModule_GetSelectedDb(ctx) != 0) {
     err_out = "ERR Cannot create index on db != 0";
     return false;
   }
@@ -616,7 +616,7 @@ int FtCreateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                             REDISMODULE_CTX_FLAGS_SLAVE |
@@ -671,7 +671,7 @@ int FtDropIndexCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                             REDISMODULE_CTX_FLAGS_SLAVE |
@@ -1105,7 +1105,7 @@ int FtAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (argc < 6) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                  REDISMODULE_CTX_FLAGS_LOADING)) != 0;
   if (!is_replay && gemini_search::ClusterManager::Instance().IsClusterMode()) {
@@ -1200,11 +1200,6 @@ int FtAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (!is_replay && entry.spec.MatchesPrefix(doc_id_str)) {
     return RedisModule_ReplyWithError(ctx, "ERR use HSET or JSON.SET for keyspace-backed documents");
   }
-  // Unversioned pre-#99 AOF records used replacement semantics even
-  // with PARTIAL. #99 logs can opt into merging explicitly at startup.
-  if (partial && (ctx_flags & REDISMODULE_CTX_FLAGS_LOADING)) {
-    partial = g_search_aof_partial_merge != 0;
-  }
 
   {
     std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
@@ -1236,7 +1231,7 @@ int FtAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   }
 
   if (partial && !is_replay) {
-    // Replicate the materialized document, independent of replay version.
+    // Propagate the complete document so replay requires no merge.
     std::vector<std::string> args{idx_str, doc_id_str, "REPLACE"};
     if (has_payload) {
       args.emplace_back("PAYLOAD");
@@ -1263,7 +1258,7 @@ int FtDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   }
   RedisModule_AutoMemory(ctx);
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                  REDISMODULE_CTX_FLAGS_LOADING)) != 0;
   if (!is_replay && gemini_search::ClusterManager::Instance().IsClusterMode()) {
@@ -1546,7 +1541,7 @@ int FtAlterCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                             REDISMODULE_CTX_FLAGS_SLAVE |
@@ -1557,16 +1552,7 @@ int FtAlterCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         ctx, gemini_search::RpcOpCode::kRpcDdlAlter, "FT.ALTER", args, /*reply_integer=*/false);
   }
 
-  // Older AOFs can contain successful ALTERs issued outside DB 0.
-  // Restore their schema against DB 0 without changing the next command's DB.
-  int db = RedisModule_GetSelectedDb(ctx);
-  bool migrate = db != 0 && IsReplay(ctx);
-  if (migrate && RedisModule_SelectDb(ctx, 0) != REDISMODULE_OK) {
-    return RedisModule_ReplyWithError(ctx, "ERR cannot select database 0");
-  }
-  bool applied = ApplyLocalAlter(ctx, args, err);
-  if (migrate) RedisModule_SelectDb(ctx, db);
-  if (!applied) {
+  if (!ApplyLocalAlter(ctx, args, err)) {
     return RedisModule_ReplyWithError(ctx, err.c_str());
   }
   RedisModule_ReplicateVerbatim(ctx);
@@ -1599,7 +1585,7 @@ int FtAliasAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                             REDISMODULE_CTX_FLAGS_SLAVE |
@@ -1635,7 +1621,7 @@ int FtAliasDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                             REDISMODULE_CTX_FLAGS_SLAVE |
@@ -1674,7 +1660,7 @@ int FtAliasUpdateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                             REDISMODULE_CTX_FLAGS_SLAVE |

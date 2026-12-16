@@ -1413,21 +1413,6 @@ static bool ParseFilterExpression(PathParser& p, FilterCondition& cond) {
   p.SkipSpaces();
   cond.root = root;
 
-  // Populate legacy summary fields for single-node filters (backward compat)
-  const FilterNode& rn = cond.nodes[static_cast<size_t>(root)];
-  if ((rn.kind == FilterNode::Kind::kExists || rn.kind == FilterNode::Kind::kCompare) &&
-      rn.lhs.kind == FilterOperand::Kind::kCurrentPath) {
-    cond.field_path.clear();
-    for (const auto& st : rn.lhs.steps) {
-      if (!st.is_index && !st.is_wildcard) cond.field_path.push_back(st.key);
-    }
-    cond.op = rn.op;
-    if (rn.kind == FilterNode::Kind::kCompare &&
-        rn.rhs.kind == FilterOperand::Kind::kLiteral) {
-      cond.value = rn.rhs.literal;
-    }
-  }
-
   return true;
 }
 
@@ -1474,7 +1459,6 @@ static bool ParseUnionContent(PathParser& p, UnionParams& params) {
       if (!ParseQuotedKey(p, key)) { p.error = "invalid key in union"; return false; }
       UnionMember m;
       m.kind = UnionMember::Kind::kKey;
-      m.is_index = false;
       m.key = std::move(key);
       params.members.push_back(std::move(m));
     } else {
@@ -1488,7 +1472,6 @@ static bool ParseUnionContent(PathParser& p, UnionParams& params) {
         if (!ParseSliceSpec(p, sp)) return false;
         UnionMember m;
         m.kind = UnionMember::Kind::kSlice;
-        m.is_index = false;
         m.slice = sp;
         params.members.push_back(std::move(m));
       } else {
@@ -1496,7 +1479,6 @@ static bool ParseUnionContent(PathParser& p, UnionParams& params) {
         if (!p.ParseInt(idx)) { p.error = "invalid index in union"; return false; }
         UnionMember m;
         m.kind = UnionMember::Kind::kIndex;
-        m.is_index = true;
         m.index = idx;
         params.members.push_back(std::move(m));
       }

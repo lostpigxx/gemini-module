@@ -220,7 +220,7 @@ TEST(ClusterCodecTest, FrameValidationAndStreaming) {
 
   // Unsupported version (with valid header CRC)
   std::string bad_ver = encoded;
-  bad_ver[4] = 99;
+  bad_ver[4] = kRpcProtocolVersion - 1;
   bad_ver[5] = 0;
   uint32_t new_hcrc = ComputeCrc32(reinterpret_cast<const uint8_t*>(bad_ver.data()), 22);
   bad_ver[22] = static_cast<char>(new_hcrc & 0xFF);
@@ -291,6 +291,11 @@ TEST(ClusterCodecTest, ControlPayloadsRoundTrip) {
   EXPECT_EQ(hello_out.schema_epoch, 9999ULL);
   EXPECT_EQ(hello_out.protocol_ver, kRpcProtocolVersion);
   EXPECT_EQ(hello_out.flags, 1u);
+  hello_in.protocol_ver = kRpcProtocolVersion - 1;
+  std::string incompatible;
+  EncodeClusterBusHello(hello_in, incompatible);
+  EXPECT_FALSE(DecodeClusterBusHello(reinterpret_cast<const uint8_t*>(incompatible.data()),
+                                     incompatible.size(), hello_out));
 
   // Corrupt ClusterBusHello CRC
   hello_buf[10] ^= 0x04;
@@ -372,7 +377,8 @@ TEST(ClusterCodecTest, DdlAndSchemaSyncPayloadsRoundTrip) {
   ddl_req.coordinator_node_id = "0123456789abcdef0123456789abcdef01234567";
   ddl_req.cmd_name = "FT.CREATE";
   ddl_req.args = {"idx1", "ON", "HASH", "PREFIX", "1", "doc:", "SCHEMA", "title", "TEXT"};
-  ddl_req.flags = kDdlFlagRollback;
+  ddl_req.flags = kDdlPrepare;
+  ddl_req.transaction = 93;
 
   std::string ddl_req_buf;
   EncodeDdlRequest(ddl_req, ddl_req_buf);
@@ -383,6 +389,9 @@ TEST(ClusterCodecTest, DdlAndSchemaSyncPayloadsRoundTrip) {
   EXPECT_EQ(ddl_req_out.cmd_name, ddl_req.cmd_name);
   EXPECT_EQ(ddl_req_out.args, ddl_req.args);
   EXPECT_EQ(ddl_req_out.flags, ddl_req.flags);
+  ddl_req.flags = kDdlFlagNone;
+  EncodeDdlRequest(ddl_req, ddl_req_buf);
+  EXPECT_FALSE(DecodeDdlRequest(ddl_req_buf, ddl_req_out));
   for (auto phase : {kDdlPrepare, kDdlCommit, kDdlAbort}) {
     ddl_req.flags = phase;
     ddl_req.transaction = 93;
@@ -417,6 +426,8 @@ TEST(ClusterCodecTest, DdlAndSchemaSyncPayloadsRoundTrip) {
   EXPECT_EQ(sync_req_out.requester_node_id, sync_req.requester_node_id);
   EXPECT_EQ(sync_req_out.local_schema_epoch, 10u);
   EXPECT_EQ(sync_req_out.schema_digest, 0u);
+  sync_req_buf.resize(sync_req_buf.size() - sizeof(uint64_t));
+  EXPECT_FALSE(DecodeSchemaSyncRequest(sync_req_buf, sync_req_out));
   sync_req.schema_digest = 9901;
   EncodeSchemaSyncRequest(sync_req, sync_req_buf);
   ASSERT_TRUE(DecodeSchemaSyncRequest(sync_req_buf, sync_req_out));
@@ -519,6 +530,26 @@ TEST(ClusterCodecTest, DdlAndSchemaSyncPayloadsRoundTrip) {
     RpcSchemaSyncResponse tmp;
     EXPECT_FALSE(DecodeSchemaSyncResponse(std::string_view(sync_resp_buf.data(), cut), tmp));
   }
+}
+
+TEST(ClusterCodecTest, YieldDistanceAllowsInfinityAndRejectsNaN) {
+  RpcSearchPhase1Response response;
+  response.ok = true;
+  response.total_hits = 1;
+  response.items = {{"doc", 0, 0, "", true, 0}};
+  std::string wire;
+  RpcSearchPhase1Response decoded;
+  const double inf = std::numeric_limits<double>::infinity();
+  for (double distance : {inf, -inf}) {
+    response.items[0].yield_dist = distance;
+    EncodeSearchPhase1Response(response, wire);
+    ASSERT_TRUE(DecodeSearchPhase1Response(wire, decoded));
+    ASSERT_EQ(decoded.items.size(), 1u);
+    EXPECT_EQ(decoded.items[0].yield_dist, distance);
+  }
+  response.items[0].yield_dist = std::numeric_limits<double>::quiet_NaN();
+  EncodeSearchPhase1Response(response, wire);
+  EXPECT_FALSE(DecodeSearchPhase1Response(wire, decoded));
 }
 
 TEST(ClusterCodecTest, SearchPhase1AndFetchDocsRoundTripAndFuzz) {
@@ -765,7 +796,7 @@ TEST(ClusterCodecTest, Phase69PayloadsAndClusterHashSlotRoundTrip) {
   EXPECT_EQ(info_resp_out.failures.vector, 255u);
   EXPECT_EQ(info_resp_out.failures.geo, 3u);
   EXPECT_EQ(info_resp_out.failures.shape, 5u);
-  for (size_t n = info_resp_buf.size() + 1; n < extended.size(); ++n) {
+  for (size_t n = 0; n < extended.size(); ++n) {
     EXPECT_FALSE(DecodeInfoStatsResponse(extended.substr(0, n), info_resp_out));
   }
   info_resp.failures = {1, 2, 3, 7};

@@ -321,13 +321,13 @@ modules/gemini-bloom/
     redis_bloom_module.cc   # 模块入口：RedisModule_OnLoad，注册全部 5 种 data type 与命令
     bloom_commands.cc/h     # BF.* 命令处理函数，Redis Module API 交互
     bloom_rdb.cc/h          # RDB/wire 序列化反序列化，Module type callbacks
-    bloom_config.cc/h       # module load args 解析（BF 参数；CF_* 参数交给 cf_config）
+    bloom_config.h          # BF 默认参数与运行时配置
     bloom_filter.cc/h       # 单层 BloomLayer：创建、insert、test、参数计算
     sb_chain.cc/h           # ScalingBloomFilter：多层管理、自动扩容
     murmur2.cc/h            # MurmurHash2 / MurmurHash64A
     rm_alloc.h              # 内存分配抽象（RedisModule_Alloc 或 malloc）
     # 以下为其他数据类型（不在本文档范围内），每种类型同样分为 core / rdb / commands 三层
-    cuckoo_filter.cc/h  cf_chain.cc/h  cf_rdb.cc/h  cf_commands.cc/h  cf_config.cc/h   # CF.*
+    cuckoo_filter.cc/h  cf_chain.cc/h  cf_rdb.cc/h  cf_commands.cc/h  cf_config.h   # CF.*
     cms_sketch.cc/h     cms_rdb.cc/h   cms_commands.cc/h                                 # CMS.*
     topk_sketch.cc/h    topk_rdb.cc/h  topk_commands.cc/h                                # TOPK.*
     tdigest_sketch.cc/h tdigest_rdb.cc/h tdigest_commands.cc/h                           # TDIGEST.*
@@ -351,7 +351,7 @@ modules/gemini-bloom/
 ┌─────────────────────────────────────────────────────┐
 │  Redis Module API Layer                             │
 │  redis_bloom_module.cc  bloom_commands.cc            │
-│  bloom_config.cc                                     │
+│  bloom_config.h  cf_config.h                        │
 ├─────────────────────────────────────────────────────┤
 │  Serialization Layer                                │
 │  bloom_rdb.cc                                        │
@@ -435,7 +435,7 @@ Encoding version history:
 Filter level:
   uint64  totalItems
   uint64  numLayers
-  uint64  flags          (encver >= 2, otherwise default Use64Bit|NoRound)
+  uint64  flags          (encver 2 and 4)
   uint64  expansionFactor (encver >= 4, otherwise default 2)
 
 Per layer (repeated numLayers times):
@@ -693,25 +693,17 @@ tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
 
 ## 8. 配置
 
-### 8.1 Module Load Args
+### 8.1 原生模块配置
 
-通过 `--loadmodule gemini_bloom.so [args]` 传递：
-
-| 参数 | 默认值 | 有效范围 | 说明 |
-|---|---|---|---|
-| `ERROR_RATE` | 0.01 | (0.0, 1.0) | 默认误判率 |
-| `INITIAL_SIZE` | 100 | 1 .. 2^30 | 默认初始容量 |
-| `EXPANSION` | 2 | 1 .. 32768 | 默认扩展因子 |
-
-参数名大小写不敏感。未知参数会导致模块加载失败。`CF_BUCKET_SIZE`、`CF_INITIAL_SIZE`、`CF_MAX_ITERATIONS`、`CF_EXPANSION`、`CF_MAX_EXPANSIONS` 由 Cuckoo Filter 的 `cf_config.cc` 解析，BF 配置解析会跳过这些参数。
+`redis_bloom_module.cc` 注册 `GeminiBloom.*` 配置。启动时可使用 `--geminibloom.bf-initial-size 500` 等选项，也可在 `redis.conf` 中设置。模块拒绝位置参数。运行时通过 `CONFIG GET`、`CONFIG SET` 和 `CONFIG REWRITE` 管理默认值。各项范围见 [BF 和 CF 配置表](README.md#runtime-configuration-config-getset)。
 
 ### 8.2 与 RedisBloom 配置差异
 
 | 差异 | gemini | RedisBloom v2.4.20 |
 |---|---|---|
-| `EXPANSION` 配置 | 支持（gemini 扩展） | 不支持（module load 失败） |
-| 配置接口 | 仅 loadmodule args | loadmodule args（v2.4.x），后续版本有 RedisModule_RegisterConfig |
-| `EXPANSION 0` 在配置中 | 拒绝 | N/A |
+| `bf-expansion` 配置 | 支持（gemini 扩展） | 不支持（module load 失败） |
+| 配置接口 | 原生 `GeminiBloom.*` | loadmodule args（v2.4.x），后续版本有 RedisModule_RegisterConfig |
+| `bf-expansion 0` 在配置中 | 拒绝 | N/A |
 | `EXPANSION 0` 在命令中 | `BF.RESERVE` / `BF.INSERT` 均拒绝 | `BF.RESERVE` 接受，`BF.INSERT` 拒绝（RedisBloom 2.6 均拒绝） |
 
 ---
