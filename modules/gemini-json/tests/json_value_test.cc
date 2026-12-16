@@ -542,17 +542,37 @@ TEST(JsonValueTest, TypedNumericArraysMemoryAndTransitions) {
   EXPECT_TRUE(iclone->IsIntArray());
   EXPECT_EQ(iclone->ArrayLen(), 10u);
 
-  // 2. Promoting int array -> double array when a float is appended
+  // 2. Appending a float into an int array demotes to boxed and preserves element types
   ASSERT_TRUE(iclone->ArrayAppendDouble(3.5));
-  EXPECT_TRUE(iclone->IsDoubleArray());
-  EXPECT_DOUBLE_EQ(iclone->DoubleArrayData()[0], -1.0);
-  EXPECT_DOUBLE_EQ(iclone->DoubleArrayData()[10], 3.5);
-
-  // 3. Precision guard: appending > 2^53 int into double array demotes to boxed
-  constexpr int64_t kBigInt = (1LL << 54) + 3;
-  ASSERT_TRUE(iclone->ArrayAppendInt(kBigInt));
   EXPECT_FALSE(iclone->IsTypedArray());
-  EXPECT_EQ(iclone->ArrayGet(11)->GetInteger(), kBigInt);
+  EXPECT_EQ(iclone->ArrayGet(0)->Type(), JsonType::kInteger);
+  EXPECT_EQ(iclone->ArrayGet(0)->GetInteger(), -1);
+  EXPECT_EQ(iclone->ArrayGet(10)->Type(), JsonType::kNumber);
+  EXPECT_DOUBLE_EQ(iclone->ArrayGet(10)->GetNumber(), 3.5);
+
+  // 3. Pure double array stays compact, and appending an int (even exact in double)
+  // demotes to boxed while preserving both element types
+  auto* darr = JsonValue::CreateArray();
+  ASSERT_TRUE(darr->ArrayAppendDouble(0.5));
+  ASSERT_TRUE(darr->ArrayAppendDouble(9007199254740992.0));
+  EXPECT_TRUE(darr->IsDoubleArray());
+  ASSERT_TRUE(darr->ArrayAppendInt(9007199254740992LL));
+  EXPECT_FALSE(darr->IsTypedArray());
+  EXPECT_EQ(darr->ArrayGet(0)->Type(), JsonType::kNumber);
+  EXPECT_EQ(darr->ArrayGet(1)->Type(), JsonType::kNumber);
+  EXPECT_EQ(darr->ArrayGet(2)->Type(), JsonType::kInteger);
+  EXPECT_EQ(darr->ArrayGet(2)->GetInteger(), 9007199254740992LL);
+
+  // Clone preserves mixed integer/number element types
+  auto* dclone = darr->Clone();
+  ASSERT_NE(dclone, nullptr);
+  EXPECT_FALSE(dclone->IsTypedArray());
+  EXPECT_EQ(dclone->ArrayGet(0)->Type(), JsonType::kNumber);
+  EXPECT_EQ(dclone->ArrayGet(1)->Type(), JsonType::kNumber);
+  EXPECT_EQ(dclone->ArrayGet(2)->Type(), JsonType::kInteger);
+  EXPECT_EQ(dclone->ArrayGet(2)->GetInteger(), 9007199254740992LL);
+  JsonValue::Destroy(dclone);
+  JsonValue::Destroy(darr);
 
   // 4. Appending a string into an int array demotes to boxed cleanly
   auto* mixed = JsonValue::CreateArray();

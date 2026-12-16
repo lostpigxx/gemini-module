@@ -1338,10 +1338,13 @@ void EncodeInfoStatsResponse(const RpcInfoStatsResponse& resp, std::string& out)
   w.WriteVarUint(resp.cursor_total_created);
   w.WriteVarUint(resp.cursor_total_expired);
   // Keep the original encoding when there are no field errors.
-  if (resp.failures.vector || resp.failures.geo || resp.failures.shape) {
+  if (resp.failures.vector || resp.failures.geo || resp.failures.shape || resp.failures.json) {
     w.WriteVarUint(resp.failures.vector);
     w.WriteVarUint(resp.failures.geo);
     w.WriteVarUint(resp.failures.shape);
+    if (resp.failures.json) {
+      w.WriteVarUint(resp.failures.json);
+    }
   }
   out = w.TakeBuffer();
 }
@@ -1360,8 +1363,12 @@ bool DecodeInfoStatsResponse(std::string_view data, RpcInfoStatsResponse& out) {
     return false;
   }
   if (r.AtEnd()) return true;  // Legacy shard or no failures.
-  return r.ReadVarUint(out.failures.vector) && r.ReadVarUint(out.failures.geo) &&
-         r.ReadVarUint(out.failures.shape) && r.AtEnd();
+  if (!r.ReadVarUint(out.failures.vector) || !r.ReadVarUint(out.failures.geo) ||
+      !r.ReadVarUint(out.failures.shape)) {
+    return false;
+  }
+  if (r.AtEnd()) return true;
+  return r.ReadVarUint(out.failures.json) && r.AtEnd();
 }
 
 void EncodeTagValsRequest(const RpcTagValsRequest& req, std::string& out) {

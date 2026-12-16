@@ -251,7 +251,8 @@ test_assert "GET and MGET reject oversized aggregate replies" {
   r JSON.SET wide $ [format {[["%s"]]} [string repeat x 1024]]
   set part [join [lrepeat 200 0] ,]
   set path [format {$[%s][%s]} $part $part]
-  foreach cmd [list [list JSON.GET wide $path $path] [list JSON.MGET wide wide $path]] {
+  set path2 [format {$[ %s][%s]} $part $part]
+  foreach cmd [list [list JSON.GET wide $path $path2] [list JSON.MGET wide wide $path]] {
     if {![catch {r {*}$cmd} err] || ![string match "*byte limit*" $err]} {error "expected reply limit"}
   }
   r DEL wide
@@ -619,7 +620,8 @@ test_assert "JSON.MSET can replace an existing root repeatedly in one command" {
 test_assert "JSON.MSET rejects an uncreatable path atomically and preserves child-update TTL" {
   r JSON.SET atomic_path $ {{"a":1}}
   r PEXPIRE atomic_path 60000
-  if {![catch {r JSON.MSET atomic_path .a 2 atomic_path .missing.x 3} err]} { error "accepted missing parent" }
+  set mres [r JSON.MSET atomic_path .a 2 atomic_path .missing.x 3]
+  if {$mres ne "(nil)"} { error "expected (nil) for missing intermediate parent, got $mres" }
   if {[r JSON.GET atomic_path .a] != 1} { error "partial MSET" }
   r JSON.MSET atomic_path .a 2 atomic_path .b 4
   if {[r PTTL atomic_path] <= 0 || [r JSON.GET atomic_path .b] != 4} { error "missing TTL or value" }
@@ -938,12 +940,38 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
     if {$live_n != 15 || $live_len != 2 || $live_ok ne "true"} {
       error "Live replication mismatch: n=$live_n len=$live_len ok=$live_ok ($progress)"
     }
+
+    # Issue #102 #1: unmet NX on compact int array must not cause primary/replica divergence
+    r JSON.SET rep_cnt $ {[9007199254740992]}
+    set ack1 [r WAIT 1 5000]
+    if {$ack1 != 1} { error "WAIT after initial SET returned $ack1" }
+    set mem_before [r JSON.DEBUG MEMORY rep_cnt]
+    set nx_res [r JSON.SET rep_cnt {$[0]} 7 NX]
+    if {$nx_res ne "(nil)"} { error "Expected (nil) for unmet NX, got $nx_res" }
+    set mem_after [r JSON.DEBUG MEMORY rep_cnt]
+    if {$mem_after != $mem_before} {
+      error "Unmet NX altered memory layout: before=$mem_before after=$mem_after"
+    }
+    r JSON.ARRAPPEND rep_cnt $ 0.5
+    r JSON.NUMINCRBY rep_cnt {$[0]} 1
+    set ack2 [r WAIT 1 5000]
+    if {$ack2 != 1} { error "WAIT after ARRAPPEND/NUMINCRBY returned $ack2" }
+    set p_val [r JSON.GET rep_cnt]
+    set r_val [redis_command $rep_fd JSON.GET rep_cnt]
+    set p_types [r JSON.TYPE rep_cnt {$[*]}]
+    set r_types [redis_command $rep_fd JSON.TYPE rep_cnt {$[*]}]
+    if {$p_val ne {[9007199254740993,0.5]} || $r_val ne $p_val} {
+      error "Primary/replica divergence: primary=$p_val replica=$r_val"
+    }
+    if {$p_types ne {integer number} || $r_types ne $p_types} {
+      error "Primary/replica type divergence: primary=$p_types replica=$r_types"
+    }
   } failure]
 
   catch {redis_command $rep_fd SHUTDOWN NOSAVE}
   catch {close $rep_fd}
   file delete -force "/tmp/$rep_rdb" $rep_log
-  r DEL rep_pre rep_live
+  r DEL rep_pre rep_live rep_cnt
 
   if {$failed} { error $failure }
 }
@@ -954,9 +982,10 @@ test_assert "JSON.DEL overlapping recursive path does not crash" {
   r JSON.SET ovdoc $ {{"a":{"b":{"c":1}},"d":[10,20,30]}}
   set n [r JSON.DEL ovdoc {$..*}]
   if {$n < 2} { error "Expected >= 2 deleted top-level items, got $n" }
+  # RedisJSON v8.12.0: deleting all root object members deletes the key itself.
+  if {[r EXISTS ovdoc] != 0} { error "Expected ovdoc to be deleted when root object becomes empty" }
   set res [r JSON.GET ovdoc $]
-  if {$res ne {[{}]}} { error "Expected \[{}], got $res" }
-  r DEL ovdoc
+  if {$res ne "(nil)"} { error "Expected (nil), got $res" }
 }
 
 test_assert "JSON.DEL across multiple arrays deletes correct indices" {
@@ -1508,6 +1537,928 @@ test_assert "Restart native to COMPAT to native with a mixed snapshot" {
     }
     if {[r TYPE compat] ne "ReJSON-RL"} {error "compat type lost"}
   }
+}
+
+# ============================================================
+puts "\n=== Issue #102 Batch A: Numeric Representation & Precision ==="
+
+test_assert "Issue #102 #2: Mixed array element types survive COPY, MSET, RDB (native & COMPAT), and pure AOF rewrite" {
+  # Previous test ended in COMPAT mode; create a COMPAT-encoded key first and assert its TYPE.
+  r JSON.SET mixobj_compat $ {{"a":[9007199254740992,2],"b":0}}
+  r JSON.SET mixobj_compat {$.a[1]} 0.5
+  if {[r TYPE mixobj_compat] ne "ReJSON-RL"} {
+    error "Expected ReJSON-RL encoding for mixobj_compat, got [r TYPE mixobj_compat]"
+  }
+  if {[r JSON.GET mixobj_compat {$.a}] ne {[[9007199254740992,0.5]]}} {
+    error "Unexpected initial mixed array: [r JSON.GET mixobj_compat {$.a}]"
+  }
+  r COPY mixobj_compat mixcopy
+  if {[r JSON.GET mixcopy] ne {{"a":[9007199254740992,0.5],"b":0}}} {
+    error "COPY altered element types: [r JSON.GET mixcopy]"
+  }
+  if {[r JSON.TYPE mixcopy {$.a[*]}] ne {integer number}} {
+    error "COPY altered JSON.TYPE: [r JSON.TYPE mixcopy {$.a[*]}]"
+  }
+  r JSON.MSET mixobj_compat {$.b} 1
+  if {[r JSON.GET mixobj_compat] ne {{"a":[9007199254740992,0.5],"b":1}}} {
+    error "Unrelated MSET altered element types: [r JSON.GET mixobj_compat]"
+  }
+  if {[r JSON.TYPE mixobj_compat {$.a[*]}] ne {integer number}} {
+    error "Unrelated MSET altered JSON.TYPE: [r JSON.TYPE mixobj_compat {$.a[*]}]"
+  }
+
+  # Restart in native mode, create a native GmJsonDo- key, and round-trip BOTH encodings through RDB
+  r SAVE
+  catch {r SHUTDOWN NOSAVE}
+  catch {close $redis_fd}
+  after 200
+  start_redis $module_path $port
+  set redis_fd [redis_connect localhost $port]
+  r JSON.SET mixobj_native $ {{"a":[9007199254740992,2],"b":0}}
+  r JSON.SET mixobj_native {$.a[1]} 0.5
+  if {[r TYPE mixobj_native] ne "GmJsonDo-"} {
+    error "Expected GmJsonDo- encoding for mixobj_native, got [r TYPE mixobj_native]"
+  }
+  if {[r TYPE mixobj_compat] ne "ReJSON-RL"} {
+    error "Expected ReJSON-RL encoding preserved for mixobj_compat, got [r TYPE mixobj_compat]"
+  }
+
+  foreach mode {{} COMPAT} {
+    r SAVE
+    catch {r SHUTDOWN NOSAVE}
+    catch {close $redis_fd}
+    after 200
+    start_redis $module_path $port {*}$mode
+    set redis_fd [redis_connect localhost $port]
+    if {[r TYPE mixobj_native] ne "GmJsonDo-" || [r TYPE mixobj_compat] ne "ReJSON-RL"} {
+      error "Encoding changed across RDB ($mode): native=[r TYPE mixobj_native] compat=[r TYPE mixobj_compat]"
+    }
+    foreach k {mixobj_native mixobj_compat} {
+      if {[r JSON.GET $k {$.a}] ne {[[9007199254740992,0.5]]}} {
+        error "RDB ($mode) altered $k: [r JSON.GET $k {$.a}]"
+      }
+      if {[r JSON.TYPE $k {$.a[*]}] ne {integer number}} {
+        error "RDB ($mode) altered types on $k: [r JSON.TYPE $k {$.a[*]}]"
+      }
+    }
+  }
+
+  # Verify post-restore arithmetic preserves exact integer increment on both encodings
+  foreach k {mixobj_native mixobj_compat} {
+    set inc [r JSON.NUMINCRBY $k {$.a[0]} 1]
+    if {$inc ne {[9007199254740993]}} {
+      error "Post-restore NUMINCRBY on $k lost precision: $inc"
+    }
+  }
+
+  # Pure command AOF rewrite + incremental AOF restart on isolated instance
+  set aof_port [expr {$port + 3}]
+  set aof_dir "/tmp/gemini_json_aof_test_$aof_port"
+  file delete -force $aof_dir
+  file mkdir $aof_dir
+  set aof_log "$aof_dir/redis.log"
+  set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
+      --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
+      --loadmodule $module_path --logfile $aof_log &]
+  after 400
+  set aof_fd [redis_connect localhost $aof_port]
+  set err_msg ""
+  if {[catch {
+    # Incremental AOF with unmet NX + ARRAPPEND + NUMINCRBY (#1)
+    redis_command $aof_fd JSON.SET aof_cnt $ {[9007199254740992]}
+    redis_command $aof_fd JSON.SET aof_cnt {$[0]} 7 NX
+    redis_command $aof_fd JSON.ARRAPPEND aof_cnt $ 0.5
+    redis_command $aof_fd JSON.NUMINCRBY aof_cnt {$[0]} 1
+    # Mixed array for pure-command AOF rewrite (#2)
+    redis_command $aof_fd JSON.SET aof_mix $ {[9007199254740992,2]}
+    redis_command $aof_fd JSON.SET aof_mix {$[1]} 0.5
+    # Restart without rewrite first (incremental AOF replay)
+    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
+    catch {close $aof_fd}
+    after 300
+    set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
+        --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
+        --loadmodule $module_path --logfile $aof_log &]
+    after 400
+    set aof_fd [redis_connect localhost $aof_port]
+    set got_cnt [redis_command $aof_fd JSON.GET aof_cnt]
+    if {$got_cnt ne {[9007199254740993,0.5]}} {
+      error "Incremental AOF replay mismatch: $got_cnt"
+    }
+    set got_mix [redis_command $aof_fd JSON.GET aof_mix]
+    if {$got_mix ne {[9007199254740992,0.5]}} {
+      error "Incremental AOF mix mismatch: $got_mix"
+    }
+    # Now BGREWRITEAOF with aof-use-rdb-preamble no, verify rewrite actually completed, and restart
+    set pbefore [redis_command $aof_fd INFO persistence]
+    set rw_before 0
+    regexp {aof_rewrites:(\d+)} $pbefore -> rw_before
+    redis_command $aof_fd BGREWRITEAOF
+    set rw_done 0
+    for {set w 0} {$w < 60} {incr w} {
+      set pinfo [redis_command $aof_fd INFO persistence]
+      set rw_now 0
+      regexp {aof_rewrites:(\d+)} $pinfo -> rw_now
+      if {$rw_now > $rw_before &&
+          [string first "aof_rewrite_in_progress:0" $pinfo] >= 0 &&
+          [string first "aof_last_bgrewrite_status:ok" $pinfo] >= 0} {
+        set rw_done 1
+        break
+      }
+      after 100
+    }
+    if {!$rw_done} {
+      error "BGREWRITEAOF did not complete within timeout: $pinfo"
+    }
+    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
+    catch {close $aof_fd}
+    after 300
+    set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
+        --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
+        --loadmodule $module_path --logfile $aof_log &]
+    after 400
+    set aof_fd [redis_connect localhost $aof_port]
+    set rw_mix [redis_command $aof_fd JSON.GET aof_mix]
+    set rw_types [redis_command $aof_fd JSON.TYPE aof_mix {$[*]}]
+    set rw_inc [redis_command $aof_fd JSON.NUMINCRBY aof_mix {$[0]} 1]
+    if {$rw_mix ne {[9007199254740992,0.5]} || $rw_types ne {integer number} || $rw_inc ne {[9007199254740993]}} {
+      error "Pure AOF rewrite mismatch: val=$rw_mix types=$rw_types inc=$rw_inc"
+    }
+  } err_msg]} {
+    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
+    catch {close $aof_fd}
+    file delete -force $aof_dir
+    error $err_msg
+  }
+  catch {redis_command $aof_fd SHUTDOWN NOSAVE}
+  catch {close $aof_fd}
+  file delete -force $aof_dir
+  r DEL mixobj_compat mixobj_native mixcopy
+}
+
+test_assert "Issue #102 #3: JSONPath uint64 filter and JSON.DEL do not delete adjacent IDs" {
+  r JSON.SET ids $ {[9223372036854775808,9223372036854775809,18446744073709551614,18446744073709551615]}
+  set f1 [r JSON.GET ids {$[?(@ == 9223372036854775809)]}]
+  if {$f1 ne {[9223372036854775809]}} { error "Expected only 2^63+1, got $f1" }
+  set d1 [r JSON.DEL ids {$[?(@ == 9223372036854775809)]}]
+  if {$d1 != 1} { error "Expected 1 deleted, got $d1" }
+  set d2 [r JSON.DEL ids {$[?(@ == 18446744073709551615)]}]
+  if {$d2 != 1} { error "Expected 1 deleted for UINT64_MAX, got $d2" }
+  set rem [r JSON.GET ids]
+  if {$rem ne {[9223372036854775808,18446744073709551614]}} {
+    error "Unexpected remaining IDs: $rem"
+  }
+  r DEL ids
+}
+
+test_assert "Issue #102 #4: Unsigned integer NUMINCRBY and NUMMULTBY preserve exact values and types" {
+  r JSON.SET u1 $ 9223372036854775809
+  set r1 [r JSON.NUMINCRBY u1 $ 0]
+  if {$r1 ne {[9223372036854775809]} || [r JSON.TYPE u1 $] ne {integer}} {
+    error "NUMINCRBY +0 broke uint64: reply=$r1 type=[r JSON.TYPE u1 $]"
+  }
+  set r2 [r JSON.NUMINCRBY u1 $ -2]
+  if {$r2 ne {[9223372036854775807]} || [r JSON.TYPE u1 $] ne {integer}} {
+    error "NUMINCRBY across INT64_MAX downward failed: reply=$r2 type=[r JSON.TYPE u1 $]"
+  }
+  set r3 [r JSON.NUMINCRBY u1 $ 2]
+  if {$r3 ne {[9223372036854775809]} || [r JSON.TYPE u1 $] ne {integer}} {
+    error "NUMINCRBY across INT64_MAX upward failed: reply=$r3 type=[r JSON.TYPE u1 $]"
+  }
+
+  r JSON.SET u2 $ 18446744073709551615
+  set m1 [r JSON.NUMMULTBY u2 $ 1]
+  if {$m1 ne {[18446744073709551615]} || [r JSON.TYPE u2 $] ne {integer}} {
+    error "NUMMULTBY *1 broke UINT64_MAX: reply=$m1 type=[r JSON.TYPE u2 $]"
+  }
+  set m2 [r JSON.NUMMULTBY u2 $ 0]
+  if {$m2 ne {[0]} || [r JSON.TYPE u2 $] ne {integer}} {
+    error "NUMMULTBY *0 failed: reply=$m2 type=[r JSON.TYPE u2 $]"
+  }
+
+  # Multi-target with mixed signed/unsigned
+  r JSON.SET u3 $ {[9223372036854775807,9223372036854775809]}
+  set mt [r JSON.NUMINCRBY u3 {$[*]} 1]
+  if {$mt ne {[9223372036854775808,9223372036854775810]}} {
+    error "Multi-target NUMINCRBY failed: $mt"
+  }
+  if {[r JSON.TYPE u3 {$[*]}] ne {integer integer}} {
+    error "Multi-target NUMINCRBY types: [r JSON.TYPE u3 {$[*]}]"
+  }
+  r DEL u1 u2 u3
+}
+
+test_assert "Issue #102 #9: JSON.ARRINDEX exact integer comparison matches on compact and boxed double arrays" {
+  r JSON.SET arridx_d $ {[9007199254740992.0]}
+  set c_miss [r JSON.ARRINDEX arridx_d $ 9007199254740993]
+  set c_hit [r JSON.ARRINDEX arridx_d $ 9007199254740992]
+  if {$c_miss ne {-1} || $c_hit ne {0}} {
+    error "Compact double array ARRINDEX mismatch: miss=$c_miss hit=$c_hit"
+  }
+  # Force boxed representation by setting index 0 to the same double value
+  r JSON.SET arridx_d {$[0]} 9007199254740992.0
+  set b_miss [r JSON.ARRINDEX arridx_d $ 9007199254740993]
+  set b_hit [r JSON.ARRINDEX arridx_d $ 9007199254740992]
+  if {$b_miss ne $c_miss || $b_hit ne $c_hit} {
+    error "Boxed vs compact ARRINDEX mismatch: compact=($c_miss,$c_hit) boxed=($b_miss,$b_hit)"
+  }
+  # Unsigned integer > 2^63 against double array
+  r JSON.SET arridx_u $ {[9223372036854775808.0]}
+  set u_miss [r JSON.ARRINDEX arridx_u $ 9223372036854775809]
+  set u_hit [r JSON.ARRINDEX arridx_u $ 9223372036854775808]
+  if {$u_miss ne {-1} || $u_hit ne {0}} {
+    error "Unsigned ARRINDEX on compact double array failed: miss=$u_miss hit=$u_hit"
+  }
+  r DEL arridx_d arridx_u
+}
+
+# ============================================================
+puts "\n=== Issue #102 Batch B: TTL, Regex NUL, MERGE Null, WATCH ==="
+
+test_assert "Issue #102 #5: Root scalar NUMINCRBY, NUMMULTBY, and TOGGLE preserve absolute expiration" {
+  foreach path_syntax {{$} {.}} {
+    r JSON.SET ttl_n $ 3
+    r PEXPIRE ttl_n 60000
+    set exp0 [r PEXPIRETIME ttl_n]
+    if {$exp0 <= 0} { error "Expected positive PEXPIRETIME, got $exp0" }
+    r JSON.NUMINCRBY ttl_n $path_syntax 1
+    set exp1 [r PEXPIRETIME ttl_n]
+    if {$exp1 != $exp0} { error "NUMINCRBY ($path_syntax) changed PEXPIRETIME: $exp0 -> $exp1" }
+    r JSON.NUMMULTBY ttl_n $path_syntax 5
+    set exp2 [r PEXPIRETIME ttl_n]
+    if {$exp2 != $exp0} { error "NUMMULTBY ($path_syntax) changed PEXPIRETIME: $exp0 -> $exp2" }
+    if {[r JSON.GET ttl_n] ne "20"} { error "Unexpected root scalar value: [r JSON.GET ttl_n]" }
+
+    r JSON.SET ttl_b $ true
+    r PEXPIRE ttl_b 60000
+    set bexp0 [r PEXPIRETIME ttl_b]
+    r JSON.TOGGLE ttl_b $path_syntax
+    set bexp1 [r PEXPIRETIME ttl_b]
+    if {$bexp1 != $bexp0} { error "TOGGLE ($path_syntax) changed PEXPIRETIME: $bexp0 -> $bexp1" }
+    if {[r JSON.GET ttl_b] ne "false"} { error "Unexpected toggled root bool: [r JSON.GET ttl_b]" }
+  }
+  # Subpath sanity check
+  r JSON.SET ttl_sub $ {{"n":3,"b":true}}
+  r PEXPIRE ttl_sub 60000
+  set sexp0 [r PEXPIRETIME ttl_sub]
+  r JSON.NUMINCRBY ttl_sub {$.n} 2
+  r JSON.NUMMULTBY ttl_sub {$.n} 3
+  r JSON.TOGGLE ttl_sub {$.b}
+  set sexp1 [r PEXPIRETIME ttl_sub]
+  if {$sexp1 != $sexp0} { error "Subpath ops changed PEXPIRETIME: $sexp0 -> $sexp1" }
+  r DEL ttl_n ttl_b ttl_sub
+}
+
+test_assert "Issue #102 #6: Regex filter handles embedded U+0000 without mis-selecting write targets" {
+  r JSON.SET re_nul $ {["a","a\u0000b","b"]}
+  set m [r JSON.GET re_nul {$[?(match(@,"a"))]}]
+  if {$m ne {["a"]}} { error "match(@,\"a\") mis-selected: $m" }
+  set s [r JSON.GET re_nul {$[?(search(@,"b"))]}]
+  if {$s ne {["a\u0000b","b"]}} { error "search(@,\"b\") missed embedded NUL: $s" }
+  set op [r JSON.GET re_nul {$[?(@ =~ /a$/)]}]
+  if {$op ne {["a"]}} { error "=~ /a$/ mis-selected: $op" }
+  set deln [r JSON.DEL re_nul {$[?(match(@,"a"))]}]
+  if {$deln != 1} { error "Expected 1 deleted, got $deln" }
+  set rem [r JSON.GET re_nul]
+  if {$rem ne {["a\u0000b","b"]}} { error "Unexpected remaining elements after DEL: $rem" }
+  r DEL re_nul
+}
+
+test_assert "Issue #102 #7: JSON.MERGE strips nested nulls on new sub-objects while preserving array nulls" {
+  r JSON.SET m7 $ {{}}
+  r JSON.MERGE m7 $ {{"new":{"drop":null,"nested":{"gone":null,"keep":2},"arr":[1,null,{"k":null}],"v":1}}}
+  set got [r JSON.GET m7]
+  set expect {{"new":{"nested":{"keep":2},"arr":[1,null,{"k":null}],"v":1}}}
+  if {$got ne $expect} { error "Expected $expect, got $got" }
+
+  # Multi-target: one has sub-object, one does not; shared patch must not be mutated
+  r JSON.SET m7m $ {{"t1":{"sub":{"old":1,"drop":9}},"t2":{}}}
+  r JSON.MERGE m7m {$.*} {{"sub":{"drop":null,"v":2}}}
+  set gotm [r JSON.GET m7m]
+  set expectm {{"t1":{"sub":{"old":1,"v":2}},"t2":{"sub":{"v":2}}}}
+  if {$gotm ne $expectm} { error "Multi-target MERGE mismatch: got $gotm" }
+  r DEL m7 m7m
+}
+
+test_assert "Issue #102 #10: No-op write commands do not invalidate WATCH, real mutations do" {
+  r JSON.SET watched $ {{"a":1}}
+  set wfd [redis_connect localhost $port]
+  set err_caught [catch {
+    # Unmet NX must not invalidate WATCH
+    redis_command $wfd WATCH watched
+    set nxr [r JSON.SET watched {$.a} 2 NX]
+    if {$nxr ne "(nil)"} { error "Expected (nil) for unmet NX, got $nxr" }
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec1 [redis_command $wfd EXEC]
+    if {$exec1 ne {{{"a":1}}}} { error "Unmet NX invalidated WATCH: exec=$exec1" }
+
+    # Unmatched DEL must not invalidate WATCH
+    redis_command $wfd WATCH watched
+    set del0 [r JSON.DEL watched {$.missing}]
+    if {$del0 != 0} { error "Expected 0 for unmatched DEL, got $del0" }
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec2 [redis_command $wfd EXEC]
+    if {$exec2 ne {{{"a":1}}}} { error "Unmatched DEL invalidated WATCH: exec=$exec2" }
+
+    # Unmatched NUMINCRBY / TOGGLE must not invalidate WATCH
+    redis_command $wfd WATCH watched
+    r JSON.NUMINCRBY watched {$.missing} 1
+    r JSON.TOGGLE watched {$.a}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec3 [redis_command $wfd EXEC]
+    if {$exec3 ne {{{"a":1}}}} { error "No-op NUMINCRBY/TOGGLE invalidated WATCH: exec=$exec3" }
+
+    # Real JSON.SET MUST invalidate WATCH
+    redis_command $wfd WATCH watched
+    r JSON.SET watched {$.a} 2
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec4 [redis_command $wfd EXEC]
+    if {$exec4 ne "(nil)"} { error "Real JSON.SET failed to invalidate WATCH: exec=$exec4" }
+
+    # Real JSON.MSET MUST invalidate WATCH
+    redis_command $wfd WATCH watched
+    r JSON.MSET watched {$.a} 3
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec5 [redis_command $wfd EXEC]
+    if {$exec5 ne "(nil)"} { error "Real JSON.MSET failed to invalidate WATCH: exec=$exec5" }
+
+    # Real JSON.DEL MUST invalidate WATCH
+    redis_command $wfd WATCH watched
+    r JSON.DEL watched {$.a}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET watched
+    set exec6 [redis_command $wfd EXEC]
+    if {$exec6 ne "(nil)"} { error "Real JSON.DEL failed to invalidate WATCH: exec=$exec6" }
+  } err_msg]
+  catch {close $wfd}
+  r DEL watched
+  if {$err_caught} { error $err_msg }
+}
+
+# ============================================================
+puts "\n=== Issue #102 Batch C: Lazyfree, RFC 9535, Legacy Multi-Path, Depth 128 ==="
+
+test_assert "Issue #102 #11: UNLINK of large JSON document actually triggers background lazyfree" {
+  set items {}
+  for {set i 0} {$i < 2000} {incr i} {
+    lappend items "{\"id\":$i,\"v\":\"item_$i\"}"
+  }
+  r JSON.SET big_lf $ "\[[join $items ,]\]"
+  set info_before [r INFO memory]
+  set lf_before 0
+  if {[regexp {lazyfreed_objects:(\d+)} $info_before -> cnt]} {
+    set lf_before $cnt
+  }
+  r UNLINK big_lf
+  set lf_after $lf_before
+  for {set w 0} {$w < 30} {incr w} {
+    set info_after [r INFO memory]
+    if {[regexp {lazyfreed_objects:(\d+)} $info_after -> cnt]} {
+      set lf_after $cnt
+    }
+    if {$lf_after > $lf_before} break
+    after 50
+  }
+  if {$lf_after <= $lf_before} {
+    error "Expected lazyfreed_objects to grow after UNLINK of 2000-object doc: before=$lf_before after=$lf_after"
+  }
+}
+
+test_assert "Issue #102 #13: RFC 9535 missing-value and non-numeric <=/>= comparisons" {
+  r JSON.SET rfc_cmp $ {[{},{"a":1},{"a":null},{"a":4}]}
+  set c_ne [r JSON.GET rfc_cmp {$[?(@.a != 1)]}]
+  if {$c_ne ne {[{},{"a":null},{"a":4}]}} {
+    error "Expected missing included for != 1, got $c_ne"
+  }
+  set c_eq [r JSON.GET rfc_cmp {$[?(@.a == @.b)]}]
+  if {$c_eq ne {[{}]}} {
+    error "Expected Nothing == Nothing to match {}, got $c_eq"
+  }
+  r JSON.SET rfc_prim $ {[true,false,null,[1],{"k":2}]}
+  set c_le [r JSON.GET rfc_prim {$[?(@ <= @)]}]
+  set c_ge [r JSON.GET rfc_prim {$[?(@ >= @)]}]
+  if {$c_le ne {[true,false,null,[1],{"k":2}]} || $c_ge ne $c_le} {
+    error "Expected reflexive <= and >= on bool/null/containers, got le=$c_le ge=$c_ge"
+  }
+  r DEL rfc_cmp rfc_prim
+}
+
+test_assert "Issue #102 #14: Multiple recursive descent preserves read multiplicity and deduplicates writes" {
+  r JSON.SET rec_dup $ {{"a":{"a":{"b":1},"b":2}}}
+  set r_get [r JSON.GET rec_dup {$..a..b}]
+  if {$r_get ne {[2,1,1]}} { error "Expected [2,1,1] for $..a..b, got $r_get" }
+  set r_inc [r JSON.NUMINCRBY rec_dup {$..a..b} 10]
+  if {$r_inc ne {[12,11,11]}} { error "Expected [12,11,11] reply, got $r_inc" }
+  set after_inc [r JSON.GET rec_dup]
+  if {$after_inc ne {{"a":{"a":{"b":11},"b":12}}}} {
+    error "Each target should increment once, got $after_inc"
+  }
+
+  r JSON.SET dup_str $ {["ab"]}
+  r JSON.STRAPPEND dup_str {$[0,0]} {"x"}
+  if {[r JSON.GET dup_str] ne {["abx"]}} {
+    error "Duplicate target STRAPPEND should mutate once: [r JSON.GET dup_str]"
+  }
+  r JSON.SET dup_arr $ {{"a":{"a":{"b":[1]}}}}
+  r JSON.ARRAPPEND dup_arr {$..a..b} 2
+  if {[r JSON.GET dup_arr {$.a.a.b}] ne {[[1,2]]}} {
+    error "Duplicate target ARRAPPEND should mutate once: [r JSON.GET dup_arr]"
+  }
+  r DEL rec_dup dup_str dup_arr
+}
+
+test_assert "Issue #102 #15: All-legacy multi-path JSON.GET omits array wrappers while mixed keeps arrays and byte limit" {
+  r JSON.SET mp15 $ {{"a":1,"b":2,"s":"hello world"}}
+  set leg [r JSON.GET mp15 .a .b]
+  if {$leg ne {{".a":1,".b":2}}} {
+    error "Expected {\".a\":1,\".b\":2}, got $leg"
+  }
+  set mix [r JSON.GET mp15 {$.a} .b]
+  if {$mix ne {{"$.a":[1],".b":[2]}}} {
+    error "Expected {\"$.a\":[1],\".b\":[2]} for mixed paths, got $mix"
+  }
+  set jp [r JSON.GET mp15 {$.a} {$.b}]
+  if {$jp ne {{"$.a":[1],"$.b":[2]}}} {
+    error "Expected {\"$.a\":[1],\"$.b\":[2]} for JSONPath, got $jp"
+  }
+  if {![catch {r JSON.GET mp15 .a .missing} err] || ![string match "ERR*" $err]} {
+    error "Expected error for missing legacy multi-path, got $err"
+  }
+  # Reply byte limit enforced for all-legacy multi-path GET
+  r CONFIG SET GeminiJSON.max-reply-bytes 10
+  set lim_err ""
+  set caught [catch {r JSON.GET mp15 .a .s} lim_err]
+  r CONFIG SET GeminiJSON.max-reply-bytes 67108864
+  if {!$caught || ![string match "ERR*limit*" $lim_err]} {
+    error "Expected reply byte limit error on all-legacy multi-path GET, got $lim_err"
+  }
+  r DEL mp15
+}
+
+test_assert "Issue #102 #16: Depth-128 array leaf is addressable via 128 index segments, 129 rejected" {
+  foreach d {127 128} {
+    set doc "[string repeat {[} $d]1[string repeat {]} $d]"
+    set p "\$[string repeat {[0]} $d]"
+    r JSON.SET d128 $ $doc
+    if {[r JSON.DEBUG DEPTH d128 .] != $d} {
+      error "Expected depth $d, got [r JSON.DEBUG DEPTH d128 .]"
+    }
+    set leaf [r JSON.GET d128 $p]
+    if {$leaf ne {[1]}} {
+      error "Failed to address depth-$d leaf: got $leaf"
+    }
+  }
+  set p129 "\$[string repeat {[0]} 129]"
+  if {![catch {r JSON.GET d128 $p129} err] || ![string match "*too many segments*" $err]} {
+    error "Expected too many segments error for 129 selectors, got $err"
+  }
+  r DEL d128
+}
+
+# ============================================================
+puts "\n=== Issue #102 Comment Design Decisions (Duplicate Writes, RedisJSON v8.12.0 Array Bounds, Atomic ARRINSERT) ==="
+
+test_assert "Issue #102 Decision 1: Reads preserve duplicate matches, writes mutate each location once" {
+  r JSON.SET d1_num $ {[5]}
+  if {[r JSON.GET d1_num {$[0,0]}] ne {[5,5]}} { error "GET $[0,0] did not preserve duplicates" }
+  r JSON.NUMINCRBY d1_num {$[0,0]} 1
+  if {[r JSON.GET d1_num] ne {[6]}} { error "NUMINCRBY $[0,0] mutated more than once: [r JSON.GET d1_num]" }
+
+  r JSON.SET d1_two $ {[5,5]}
+  r JSON.NUMINCRBY d1_two {$[0,1]} 1
+  if {[r JSON.GET d1_two] ne {[6,6]}} { error "Distinct equal elements should both mutate: [r JSON.GET d1_two]" }
+
+  r JSON.SET d1_str $ {["ab"]}
+  r JSON.STRAPPEND d1_str {$[0,0]} {"x"}
+  if {[r JSON.GET d1_str] ne {["abx"]}} { error "STRAPPEND $[0,0] mutated more than once: [r JSON.GET d1_str]" }
+
+  r JSON.SET d1_bool $ {[true]}
+  r JSON.TOGGLE d1_bool {$[0,0]}
+  if {[r JSON.GET d1_bool] ne {[false]}} { error "TOGGLE $[0,0] mutated more than once: [r JSON.GET d1_bool]" }
+
+  r JSON.SET d1_pop $ {[[1,2]]}
+  r JSON.ARRPOP d1_pop {$[0,0]}
+  if {[r JSON.GET d1_pop] ne {[[1]]}} { error "ARRPOP $[0,0] popped more than once: [r JSON.GET d1_pop]" }
+
+  r JSON.SET d1_trim $ {[[1,2,3,4]]}
+  r JSON.ARRTRIM d1_trim {$[0,0]} 1 2
+  if {[r JSON.GET d1_trim] ne {[[2,3]]}} { error "ARRTRIM $[0,0] trimmed more than once: [r JSON.GET d1_trim]" }
+
+  r JSON.SET d1_ins $ {[[1,2]]}
+  r JSON.ARRINSERT d1_ins {$[0,0]} 0 9
+  if {[r JSON.GET d1_ins] ne {[[9,1,2]]}} { error "ARRINSERT $[0,0] inserted more than once: [r JSON.GET d1_ins]" }
+
+  r DEL d1_num d1_two d1_str d1_bool d1_pop d1_trim d1_ins
+}
+
+test_assert "Issue #102 Decision 2: Array bounds match Redis 8.12.2 / RedisJSON v8.12.0 baseline" {
+  # ARRINDEX: stop=0 (omitted or explicit) searches to end of array
+  r JSON.SET d2_arr $ {[1,2,3]}
+  if {[r JSON.ARRINDEX d2_arr $ 3] ne {2}} { error "omitted stop failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 3 0] ne {2}} { error "start=0 omitted stop failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 3 0 0] ne {2}} { error "explicit 0 0 failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 1 0 0] ne {0}} { error "explicit 0 0 first elem failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 3 1 0] ne {2}} { error "start=1 stop=0 failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 1 1 0] ne {-1}} { error "start=1 stop=0 miss failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 3 -1 0] ne {2}} { error "start=-1 stop=0 failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 1 -10 0] ne {0}} { error "start=-10 stop=0 failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 2 0 -1] ne {1}} { error "start=0 stop=-1 failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 3 0 -1] ne {-1}} { error "start=0 stop=-1 exclusive failed" }
+  if {[r JSON.ARRINDEX d2_arr $ 1 0 -3] ne {-1}} { error "start=0 stop=-len failed" }
+  if {[r JSON.ARRINDEX d2_arr . 3 0 0] != 2} { error "legacy explicit 0 0 failed" }
+  if {[r JSON.ARRINDEX d2_arr . 3 1 0] != 2} { error "legacy start=1 stop=0 failed" }
+
+  # JSON.SET array out-of-range and negative index clamping (RedisJSON v8.12.0)
+  r JSON.SET d2_set $ {[1,2]}
+  if {![catch {r JSON.SET d2_set {$[5]} 9} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range for \$[5], got $err"
+  }
+  if {![catch {r JSON.SET d2_set {.[5]} 9} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range for .[5], got $err"
+  }
+  if {![catch {r JSON.SET d2_set {$[5]} 9 NX} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range for \$[5] NX, got $err"
+  }
+  if {[r JSON.SET d2_set {$[5]} 9 XX] ne "(nil)"} {
+    error "Expected (nil) for \$[5] XX"
+  }
+  if {[r JSON.SET d2_set {$[-5]} 9] ne "OK" || [r JSON.GET d2_set] ne {[9,2]}} {
+    error "Expected negative index clamp to [9,2], got [r JSON.GET d2_set]"
+  }
+  if {[r JSON.SET d2_set {$[-5]} 8 NX] ne "(nil)"} {
+    error "Expected (nil) for \$[-5] NX on non-empty array"
+  }
+  if {[r JSON.SET d2_set {$[-5]} 8 XX] ne "OK" || [r JSON.GET d2_set] ne {[8,2]}} {
+    error "Expected OK for \$[-5] XX on non-empty array"
+  }
+
+  r JSON.SET d2_empty $ {[]}
+  if {![catch {r JSON.SET d2_empty {$[0]} 9} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range on empty array \$[0], got $err"
+  }
+  if {![catch {r JSON.SET d2_empty {$[-5]} 9} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range on empty array \$[-5], got $err"
+  }
+
+  r JSON.SET d2_wild $ {{"a":[1,2],"b":[1,2]}}
+  if {![catch {r JSON.SET d2_wild {$.*[5]} 9} err] || $err ne "ERR wrong static path"} {
+    error "Expected ERR wrong static path for unmatched non-static index path, got $err"
+  }
+  if {![catch {r JSON.MSET d2_set {$[5]} 9} err] || $err ne "ERR array index out of range"} {
+    error "Expected ERR array index out of range for JSON.MSET \$[5], got $err"
+  }
+  r DEL d2_arr d2_set d2_empty d2_wild
+}
+
+test_assert "Issue #102 Decision 3: Multi-target JSON.ARRINSERT is atomic all-or-nothing" {
+  # Out-of-bounds on one target fails entire command without mutating any array
+  foreach doc [list {{"a":[1,2,3],"b":[1]}} {{"b":[1],"a":[1,2,3]}}] {
+    r JSON.SET d3_ins $ $doc
+    for {set attempt 0} {$attempt < 2} {incr attempt} {
+      if {![catch {r JSON.ARRINSERT d3_ins {$.*} 2 99} err] || ![string match "*index out of range*" $err]} {
+        error "Expected ERR index out of range on attempt $attempt, got $err"
+      }
+      if {[r JSON.GET d3_ins] ne $doc} {
+        error "Partial mutation occurred on failed ARRINSERT: expected $doc, got [r JSON.GET d3_ins]"
+      }
+    }
+    # Negative out-of-bounds on one target also fails atomically
+    if {![catch {r JSON.ARRINSERT d3_ins {$.*} -3 99} err] || ![string match "*index out of range*" $err]} {
+      error "Expected ERR index out of range for -3, got $err"
+    }
+    if {[r JSON.GET d3_ins] ne $doc} {
+      error "Partial mutation on negative out-of-range ARRINSERT: [r JSON.GET d3_ins]"
+    }
+  }
+
+  # When all target indices are valid, every target array receives one insertion
+  r JSON.SET d3_ok $ {{"a":[1,2,3],"b":[1,2],"c":"ignore"}}
+  set res [r JSON.ARRINSERT d3_ok {$.*} 2 99]
+  if {$res ne [list 4 3 (nil)]} {
+    error "Unexpected multi-target ARRINSERT reply: $res"
+  }
+  if {[r JSON.GET d3_ok] ne {{"a":[1,2,99,3],"b":[1,2,99],"c":"ignore"}}} {
+    error "Unexpected multi-target ARRINSERT doc: [r JSON.GET d3_ok]"
+  }
+  r DEL d3_ins d3_ok
+}
+
+# ============================================================
+puts "\n=== Issue #102 Round 2 Review Fixes ==="
+
+test_assert "Round 2 P1 #2: I-Regexp match()/search() treat $/^ literally and exclude CR/LF from '.'" {
+  r JSON.SET r2_re $ {["book","$5","USD","^top"]}
+  if {[r JSON.GET r2_re {$[?(search(@,"$"))]}] ne {["$5"]}} {
+    error "search(@,\"$\") did not treat $ literally: [r JSON.GET r2_re {$[?(search(@,"$"))]}]"
+  }
+  if {[r JSON.DEL r2_re {$[?(search(@,"$"))]}] != 1} {
+    error "DEL with search(@,\"$\") deleted wrong count"
+  }
+  if {[r JSON.GET r2_re] ne {["book","USD","^top"]}} {
+    error "Unexpected remaining docs after search(@,\"$\") DEL: [r JSON.GET r2_re]"
+  }
+  if {[r JSON.GET r2_re {$[?(search(@,"^"))]}] ne {["^top"]}} {
+    error "search(@,\"^\") did not treat ^ literally"
+  }
+  r JSON.SET r2_dots $ {["axb","a\u0000b","a\nb","a\rb"]}
+  set mdot [r JSON.GET r2_dots {$[?(match(@,"a.b"))]}]
+  if {$mdot ne {["axb","a\u0000b"]}} {
+    error "I-Regexp '.' must exclude CR/LF while matching U+0000: got $mdot"
+  }
+  r DEL r2_re r2_dots
+}
+
+test_assert "Round 2 P1 #3: JSON.MERGE patches nested recursive object targets deepest-first" {
+  r JSON.SET r2_m1 $ {{"a":{"a":{"id":2},"id":1}}}
+  r JSON.MERGE r2_m1 {$..a} {{"id":null}}
+  if {[r JSON.GET r2_m1] ne {{"a":{"a":{}}}}} {
+    error "Nested MERGE skipped inner object: [r JSON.GET r2_m1]"
+  }
+  r JSON.MERGE r2_m1 {$..a} {{"ok":true}}
+  if {[r JSON.GET r2_m1] ne {{"a":{"a":{"ok":true},"ok":true}}}} {
+    error "Nested MERGE failed to add field to both levels: [r JSON.GET r2_m1]"
+  }
+
+  # Multi-recursive duplicate match ($..*..a hits outer once and inner twice)
+  r JSON.SET r2_m2 $ {{"one":{"a":{"a":{"id":2},"id":1}}}}
+  r JSON.MERGE r2_m2 {$..*..a} {{"ok":true}}
+  if {[r JSON.GET r2_m2] ne {{"one":{"a":{"a":{"id":2,"ok":true},"id":1,"ok":true}}}}} {
+    error "Multi-recursive MERGE mismatch: [r JSON.GET r2_m2]"
+  }
+
+  # Ancestor patch deleting/replacing child subtree wins deterministically after deeper patch
+  r JSON.SET r2_m3 $ {{"a":{"a":{"id":2},"id":1}}}
+  r JSON.MERGE r2_m3 {$..a} {{"a":null}}
+  if {[r JSON.GET r2_m3] ne {{"a":{"id":1}}}} {
+    error "Ancestor delete in nested MERGE failed: [r JSON.GET r2_m3]"
+  }
+  r JSON.SET r2_m4 $ {{"a":{"a":{"id":2},"id":1}}}
+  r JSON.MERGE r2_m4 {$..a} {{"a":99}}
+  if {[r JSON.GET r2_m4] ne {{"a":{"a":99,"id":1}}}} {
+    error "Ancestor replace in nested MERGE failed: [r JSON.GET r2_m4]"
+  }
+  r DEL r2_m1 r2_m2 r2_m3 r2_m4
+}
+
+test_assert "Round 2 P2 #5: JSON.ARRINDEX clamps start >= len on non-empty arrays" {
+  r JSON.SET r2_ai $ {[1,2,3]}
+  if {[r JSON.ARRINDEX r2_ai $ 3 3 0] ne {2}} { error "start==len stop==0 failed" }
+  if {[r JSON.ARRINDEX r2_ai $ 3 3] ne {2}} { error "start==len omitted stop failed" }
+  if {[r JSON.ARRINDEX r2_ai $ 3 99 0] ne {2}} { error "start>len stop==0 failed" }
+  if {[r JSON.ARRINDEX r2_ai . 3 3 0] != 2} { error "legacy start==len stop==0 failed" }
+  if {[r JSON.ARRINDEX r2_ai $ 3 3 2] ne {-1}} { error "start==len stop<start should miss" }
+  if {[r JSON.ARRINDEX r2_ai $ 3 3 -1] ne {-1}} { error "start==len stop==-1 should miss" }
+  r JSON.SET r2_ai1 $ {[7]}
+  if {[r JSON.ARRINDEX r2_ai1 $ 7 1 0] ne {0}} { error "single-elem start==len failed" }
+  if {[r JSON.ARRINDEX r2_ai1 $ 7 5 1] ne {0}} { error "single-elem start>len stop==1 failed" }
+  r JSON.SET r2_ai0 $ {[]}
+  if {[r JSON.ARRINDEX r2_ai0 $ 7 0 0] ne {-1}} { error "empty array should miss" }
+  if {[r JSON.ARRINDEX r2_ai0 $ 7 1 0] ne {-1}} { error "empty array start>0 should miss" }
+  r DEL r2_ai r2_ai1 r2_ai0
+}
+
+test_assert "Round 2 P2 #6: Unified JSON.SET and JSON.MSET static/non-static path classification and rollback" {
+  r JSON.SET r2_s1 $ {[[1],[2,3]]}
+  if {![catch {r JSON.SET r2_s1 {$[*][1]} 9 NX} err] || $err ne "ERR wrong static path"} {
+    error "Expected ERR wrong static path for non-static NX, got $err"
+  }
+  if {[r JSON.SET r2_s1 {$[*][1]} 9 XX] ne "OK" || [r JSON.GET r2_s1] ne {[[1],[2,9]]}} {
+    error "Expected XX to update matched element, got [r JSON.GET r2_s1]"
+  }
+  r JSON.SET r2_s2 $ {[1,2]}
+  if {![catch {r JSON.SET r2_s2 {$[5,6]} 9} err] || $err ne "ERR wrong static path"} {
+    error "Expected ERR wrong static path for SET $[5,6], got $err"
+  }
+  if {[r JSON.SET r2_s2 {$[5,6]} 9 XX] ne "(nil)"} {
+    error "Expected (nil) for SET $[5,6] XX"
+  }
+  if {![catch {r JSON.MSET r2_other $ 1 r2_s2 {$[5,6]} 9} err] || $err ne "ERR wrong static path"} {
+    error "Expected ERR wrong static path for MSET $[5,6], got $err"
+  }
+  if {[r EXISTS r2_other] != 0} { error "MSET did not roll back r2_other on wrong static path" }
+
+  r JSON.SET r2_s3 $ {[{"a":1}]}
+  set m_nil [r JSON.MSET r2_other $ 1 r2_s3 {$[5].a} 9]
+  if {$m_nil ne "(nil)"} { error "Expected (nil) for MSET $[5].a, got $m_nil" }
+  if {[r EXISTS r2_other] != 0 || [r JSON.GET r2_s3] ne {[{"a":1}]}} {
+    error "MSET did not roll back atomically on missing intermediate node"
+  }
+  r DEL r2_s1 r2_s2 r2_s3 r2_other
+}
+
+test_assert "Round 2 P2 #7: No-op ARRTRIM and MERGE do not invalidate WATCH" {
+  r JSON.SET r2_warr $ {[1,2]}
+  r JSON.SET r2_wobj $ {{"v":1}}
+  set wfd [redis_connect localhost $port]
+  set err_caught [catch {
+    # No-op ARRTRIM keeping entire array
+    redis_command $wfd WATCH r2_warr
+    set tl [r JSON.ARRTRIM r2_warr $ 0 -1]
+    if {$tl ne {2}} { error "Unexpected ARRTRIM reply: $tl" }
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r2_warr
+    if {[redis_command $wfd EXEC] ne {{[1,2]}}} { error "No-op ARRTRIM invalidated WATCH" }
+
+    # No-op MERGE deleting missing key
+    redis_command $wfd WATCH r2_wobj
+    r JSON.MERGE r2_wobj $ {{"missing":null}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r2_wobj
+    if {[redis_command $wfd EXEC] ne {{{"v":1}}}} { error "No-op MERGE missing:null invalidated WATCH" }
+
+    # No-op MERGE with empty patch {}
+    redis_command $wfd WATCH r2_wobj
+    r JSON.MERGE r2_wobj $ {{}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r2_wobj
+    if {[redis_command $wfd EXEC] ne {{{"v":1}}}} { error "No-op MERGE {} invalidated WATCH" }
+
+    # Real ARRTRIM MUST invalidate WATCH
+    redis_command $wfd WATCH r2_warr
+    r JSON.ARRTRIM r2_warr $ 0 0
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r2_warr
+    if {[redis_command $wfd EXEC] ne "(nil)"} { error "Real ARRTRIM failed to invalidate WATCH" }
+
+    # Real MERGE MUST invalidate WATCH
+    redis_command $wfd WATCH r2_wobj
+    r JSON.MERGE r2_wobj $ {{"v":2}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r2_wobj
+    if {[redis_command $wfd EXEC] ne "(nil)"} { error "Real MERGE failed to invalidate WATCH" }
+  } err_msg]
+  catch {close $wfd}
+  r DEL r2_warr r2_wobj
+  if {$err_caught} { error $err_msg }
+}
+
+test_assert "Round 2 Compat: Multi-path JSON.GET deduplicates repeated path keys" {
+  r JSON.SET r2_mp $ {{"a":1,"b":2}}
+  if {[r JSON.GET r2_mp .a .a] ne {{".a":1}}} {
+    error "Legacy multi-path GET emitted duplicate keys: [r JSON.GET r2_mp .a .a]"
+  }
+  if {[r JSON.GET r2_mp .a .b .a] ne {{".a":1,".b":2}}} {
+    error "Legacy multi-path GET order/dedup failed: [r JSON.GET r2_mp .a .b .a]"
+  }
+  if {[r JSON.GET r2_mp {$.a} {$.a}] ne {{"$.a":[1]}}} {
+    error "JSONPath multi-path GET emitted duplicate keys: [r JSON.GET r2_mp {$.a} {$.a}]"
+  }
+  r DEL r2_mp
+}
+
+test_assert "Round 3 P2 #2: Same-value JSON.MERGE does not invalidate WATCH but type changes do" {
+  r JSON.SET r3_m1 $ {{"v":1,"a":[1,2],"f":0.0,"o":[{"x":1,"y":2}]}}
+  r PEXPIRE r3_m1 60000
+  set ttl_before [r PEXPIRETIME r3_m1]
+  set wfd [redis_connect localhost $port]
+  set err_caught [catch {
+    # Same integer value
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"v":1}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.v}
+    if {[redis_command $wfd EXEC] ne {{[1]}}} { error "Same-value int MERGE invalidated WATCH" }
+
+    # Same compact int array
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"a":[1,2]}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.a}
+    if {[redis_command $wfd EXEC] ne {{[[1,2]]}}} { error "Same-value array MERGE invalidated WATCH" }
+
+    # Same nested array-of-objects
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"o":[{"x":1,"y":2}]}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.v}
+    if {[redis_command $wfd EXEC] ne {{[1]}}} { error "Same-value nested array-of-objects MERGE invalidated WATCH" }
+
+    if {[r PEXPIRETIME r3_m1] != $ttl_before} { error "No-op MERGE altered TTL" }
+
+    # Integer 1 -> Float 1.0 MUST replace and invalidate WATCH
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"v":1.0}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.v}
+    if {[redis_command $wfd EXEC] ne "(nil)"} { error "1 -> 1.0 MERGE failed to invalidate WATCH" }
+    if {[r JSON.TYPE r3_m1 {$.v}] ne {number}} { error "Expected number after 1 -> 1.0 MERGE, got [r JSON.TYPE r3_m1 {$.v}]" }
+
+    # Compact int array [1,2] -> mixed [1.0,2] MUST replace and invalidate WATCH
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"a":[1.0,2]}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.a}
+    if {[redis_command $wfd EXEC] ne "(nil)"} { error "[1,2] -> [1.0,2] MERGE failed to invalidate WATCH" }
+
+    # 0.0 -> -0.0 MUST replace and invalidate WATCH
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"f":-0.0}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.f}
+    if {[redis_command $wfd EXEC] ne "(nil)"} { error "0.0 -> -0.0 MERGE failed to invalidate WATCH" }
+
+    # Same root scalar MERGE preserves WATCH and TTL
+    r JSON.SET r3_mroot $ 42
+    r PEXPIRE r3_mroot 60000
+    set root_ttl [r PEXPIRETIME r3_mroot]
+    redis_command $wfd WATCH r3_mroot
+    r JSON.MERGE r3_mroot $ 42
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_mroot
+    if {[redis_command $wfd EXEC] ne {42}} { error "Same-value root scalar MERGE invalidated WATCH" }
+    if {[r PEXPIRETIME r3_mroot] != $root_ttl} { error "No-op root scalar MERGE altered TTL" }
+  } err_msg]
+  catch {close $wfd}
+  r DEL r3_m1 r3_mroot
+  if {$err_caught} { error $err_msg }
+}
+
+test_assert "Round 3 Compat: JSON.DEL/FORGET emptying root array/object deletes key (RedisJSON v8.12.0)" {
+  set wfd [redis_connect localhost $port]
+  set err_caught [catch {
+    # Root array emptied via $[0] -> key deleted, NX succeeds, WATCH invalidated
+    r JSON.SET r3_da1 $ {[1]}
+    r PEXPIRE r3_da1 60000
+    redis_command $wfd WATCH r3_da1
+    if {[r JSON.DEL r3_da1 {$[0]}] != 1} { error "Expected DEL $[0] == 1" }
+    if {[r EXISTS r3_da1] != 0 || [r PTTL r3_da1] != -2} { error "Expected r3_da1 deleted" }
+    redis_command $wfd MULTI
+    redis_command $wfd EXISTS r3_da1
+    if {[redis_command $wfd EXEC] ne "(nil)"} { error "Root-emptying DEL did not invalidate WATCH" }
+    if {[r JSON.SET r3_da1 $ {[4]} NX] ne "OK"} { error "Expected NX to succeed after root-emptying DEL" }
+
+    # Root array emptied via $[*]
+    r JSON.SET r3_da2 $ {[1,2,3]}
+    if {[r JSON.DEL r3_da2 {$[*]}] != 3} { error "Expected DEL $[*] == 3" }
+    if {[r EXISTS r3_da2] != 0} { error "Expected r3_da2 deleted after $[*]" }
+
+    # Root object emptied via $.a and $.*
+    r JSON.SET r3_do1 $ {{"a":1}}
+    if {[r JSON.DEL r3_do1 {$.a}] != 1 || [r EXISTS r3_do1] != 0} {
+      error "Expected r3_do1 deleted after $.a"
+    }
+    if {[r JSON.SET r3_do1 $ {{"b":2}} NX] ne "OK"} {
+      error "Expected NX to succeed after root object emptied"
+    }
+    r JSON.SET r3_do2 $ {{"a":1,"b":2}}
+    if {[r JSON.DEL r3_do2 {$.*}] != 2 || [r EXISTS r3_do2] != 0} {
+      error "Expected r3_do2 deleted after $.*"
+    }
+
+    # JSON.FORGET shares identical root-emptying behavior
+    r JSON.SET r3_f1 $ {[1]}
+    if {[r JSON.FORGET r3_f1 {$[0]}] != 1 || [r EXISTS r3_f1] != 0} {
+      error "Expected JSON.FORGET $[0] to delete key"
+    }
+    r JSON.SET r3_f2 $ {{"a":1}}
+    if {[r JSON.FORGET r3_f2 {$.a}] != 1 || [r EXISTS r3_f2] != 0} {
+      error "Expected JSON.FORGET $.a to delete key"
+    }
+
+    # Nested container emptied does NOT delete key and preserves TTL
+    r JSON.SET r3_dn $ {{"a":[1],"b":{"c":2}}}
+    r PEXPIRE r3_dn 60000
+    set dn_ttl [r PEXPIRETIME r3_dn]
+    if {[r JSON.DEL r3_dn {$.a[0]}] != 1 || [r EXISTS r3_dn] != 1} {
+      error "Nested array DEL should not delete key"
+    }
+    if {[r JSON.DEL r3_dn {$.b.c}] != 1 || [r EXISTS r3_dn] != 1} {
+      error "Nested object DEL should not delete key"
+    }
+    if {[r JSON.GET r3_dn] ne {{"a":[],"b":{}}}} {
+      error "Unexpected nested state: [r JSON.GET r3_dn]"
+    }
+    if {[r PEXPIRETIME r3_dn] != $dn_ttl} { error "Nested DEL altered TTL" }
+
+    # Already-empty root [] / {} with 0 deletions keeps key, TTL, and WATCH
+    r JSON.SET r3_ea $ {[]}
+    r JSON.SET r3_eo $ {{}}
+    r PEXPIRE r3_ea 60000
+    r PEXPIRE r3_eo 60000
+    set ea_ttl [r PEXPIRETIME r3_ea]
+    set eo_ttl [r PEXPIRETIME r3_eo]
+    redis_command $wfd WATCH r3_ea r3_eo
+    if {[r JSON.DEL r3_ea {$[*]}] != 0 || [r EXISTS r3_ea] != 1} {
+      error "DEL $[*] on empty [] should return 0 and keep key"
+    }
+    if {[r JSON.DEL r3_eo {$.a}] != 0 || [r EXISTS r3_eo] != 1} {
+      error "DEL $.a on empty {} should return 0 and keep key"
+    }
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_ea
+    if {[redis_command $wfd EXEC] ne {{[]}}} { error "0-deletion DEL on empty root invalidated WATCH" }
+    if {[r PEXPIRETIME r3_ea] != $ea_ttl || [r PEXPIRETIME r3_eo] != $eo_ttl} {
+      error "0-deletion DEL altered TTL"
+    }
+  } err_msg]
+  catch {close $wfd}
+  r DEL r3_da1 r3_da2 r3_do1 r3_do2 r3_f1 r3_f2 r3_dn r3_ea r3_eo
+  if {$err_caught} { error $err_msg }
 }
 
 # Cleanup & Summary

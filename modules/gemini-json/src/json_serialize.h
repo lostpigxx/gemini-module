@@ -20,6 +20,11 @@ struct NamedMatchList {
   size_t count = 0;
 };
 
+struct NamedValue {
+  std::string_view name;
+  const JsonValue* value = nullptr;
+};
+
 std::string JsonSerialize(const JsonValue* value, const SerializeOptions& opts = {});
 
 // Format a JSON floating-point number into buf (requires cap >= 64), appending
@@ -34,4 +39,8 @@ std::string JsonSerializeArray(const JsonValue* const* items, size_t count,
 
 // Zero-copy streaming serialization of { path: [matches...], ... } for multi-path JSON.GET.
 std::string JsonSerializeObjectOfArrays(const NamedMatchList* lists, size_t count,
+                                        const SerializeOptions& opts = {});
+
+// Zero-copy streaming serialization of { path: value, ... } for all-legacy multi-path JSON.GET.
+std::string JsonSerializeObjectOfValues(const NamedValue* items, size_t count,
                                         const SerializeOptions& opts = {});

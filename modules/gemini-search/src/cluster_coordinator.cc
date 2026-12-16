@@ -1989,6 +1989,7 @@ int ClusterInfoReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, 
     failures.vector += st.failures.vector;
     failures.geo += st.failures.geo;
     failures.shape += st.failures.shape;
+    failures.json += st.failures.json;
     if (st.bg_indexing) any_indexing = true;
 
     if (st.bg_indexing && st.bg_total_keys > 0) {

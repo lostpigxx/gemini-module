@@ -457,7 +457,7 @@ def test_search_cluster_phase67(
     for node in nodes:
         info = kv_list_to_dict(node.execute_command("FT.INFO", "bad_json"))
         counts = kv_list_to_dict(info["field_indexing_failures"])
-        assert counts == {"VECTOR": 2, "GEO": 2, "GEOSHAPE": 1}, counts
+        assert counts == {"VECTOR": 2, "GEO": 2, "GEOSHAPE": 1, "JSON": 0}, counts
         assert int(info["hash_indexing_failures"]) == 5, info
     nodes[0].execute_command("FT.DROPINDEX", "bad_json")
     for tag in [t0, t1, t2]:

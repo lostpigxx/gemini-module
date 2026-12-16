@@ -5226,6 +5226,208 @@ if {[file exists $json_so_p61]} {
     file delete -force /tmp/search_json_p0tag.log
     if {$err_caught} { error $err_msg }
   }
+
+  test_assert "Issue #102 #8: ON JSON preserves index on JSON.GET reply limit and re-indexes on recovery" {
+    set jport [find_free_port]
+    catch {
+      exec redis-server \
+        --port $jport \
+        --daemonize yes \
+        --loglevel warning \
+        --logfile /tmp/search_json_limit102.log \
+        --dbfilename search_json_limit102.rdb \
+        --save "" \
+        --loadmodule $json_so_p61 \
+        --loadmodule $module_path
+    }
+    for {set i 0} {$i < 50} {incr i} {
+      if {![catch {socket localhost $jport} fd]} {
+        close $fd
+        break
+      }
+      after 100
+    }
+    set jfd [redis_connect localhost $jport]
+    set err_caught [catch {
+      # Single-field and multi-field indices
+      redis_command $jfd FT.CREATE limidx ON JSON PREFIX 1 doc: SCHEMA {$.title} AS title TEXT {$.body} AS body TEXT
+      redis_command $jfd JSON.SET doc:1 \$ {{"title":"summer","body":"sunshine","v":1}}
+      set r1 [redis_command $jfd FT.SEARCH limidx summer NOCONTENT]
+      if {[lindex $r1 0] != 1} { error "Initial search failed: $r1" }
+
+      # Lower reply byte limit so JSON.GET for title/body fails on update of unrelated field v
+      redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 8
+      redis_command $jfd JSON.SET doc:1 {$.v} 2
+      set r2 [redis_command $jfd FT.SEARCH limidx summer NOCONTENT]
+      if {[lindex $r2 0] != 1} { error "Reply-limit error deleted existing index entry: $r2" }
+      set r2b [redis_command $jfd FT.SEARCH limidx sunshine NOCONTENT]
+      if {[lindex $r2b 0] != 1} { error "Reply-limit error corrupted multi-field index entry: $r2b" }
+
+      # Failure counter must be visible in FT.INFO
+      set info1 [redis_command $jfd FT.INFO limidx]
+      if {[dict get $info1 field_indexing_failures JSON] < 1 || [dict get $info1 hash_indexing_failures] < 1} {
+        error "Expected JSON indexing failure counter >= 1, got $info1"
+      }
+
+      # Also update title while still over limit; index retains stale entry until recovery.
+      # Wait past the initial fast-retry window (>30 JSON.GET retries) to verify sustained
+      # indefinite backoff retry without dropping the pending key.
+      redis_command $jfd JSON.SET doc:1 {$.title} {"autumn"}
+      set r_stale [redis_command $jfd FT.SEARCH limidx summer NOCONTENT]
+      if {[lindex $r_stale 0] != 1} { error "Expected stale index preserved while over limit: $r_stale" }
+
+      set saw_sustained 0
+      for {set w 0} {$w < 40} {incr w} {
+        set lim_cmdstats [redis_command $jfd INFO commandstats]
+        if {[regexp -nocase {cmdstat_json\.get:calls=(\d+)} $lim_cmdstats -> gcalls] && $gcalls >= 30} {
+          set saw_sustained 1
+          break
+        }
+        after 100
+      }
+      if {!$saw_sustained} {
+        error "Expected sustained retry attempts (>=30 JSON.GET calls) while over limit"
+      }
+
+      # Restore reply byte limit with NO additional write; background retry must re-index automatically
+      redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 67108864
+      set recovered 0
+      for {set w 0} {$w < 40} {incr w} {
+        set r_new [redis_command $jfd FT.SEARCH limidx autumn NOCONTENT]
+        set r_old [redis_command $jfd FT.SEARCH limidx summer NOCONTENT]
+        set r_body [redis_command $jfd FT.SEARCH limidx sunshine NOCONTENT]
+        if {[lindex $r_new 0] == 1 && [lindex $r_old 0] == 0 && [lindex $r_body 0] == 1} {
+          set recovered 1
+          break
+        }
+        after 100
+      }
+      if {!$recovered} {
+        error "Document was not re-indexed after restoring max-reply-bytes"
+      }
+
+      # Genuine field deletion and key deletion still remove from index
+      redis_command $jfd JSON.DEL doc:1 {$.title}
+      redis_command $jfd JSON.DEL doc:1 {$.body}
+      set r_del_fields [redis_command $jfd FT.SEARCH limidx "*" NOCONTENT]
+      if {[lindex $r_del_fields 0] != 0} {
+        error "Deleting all indexed fields should remove doc from index: $r_del_fields"
+      }
+      redis_command $jfd JSON.SET doc:2 \$ {{"title":"winter","body":"snow"}}
+      if {[lindex [redis_command $jfd FT.SEARCH limidx winter NOCONTENT] 0] != 1} {
+        error "doc:2 not indexed"
+      }
+      redis_command $jfd DEL doc:2
+      if {[lindex [redis_command $jfd FT.SEARCH limidx winter NOCONTENT] 0] != 0} {
+        error "DEL doc:2 did not remove from index"
+      }
+    } err_msg]
+    catch {redis_command $jfd SHUTDOWN NOSAVE}
+    catch {close $jfd}
+    file delete -force /tmp/search_json_limit102.log
+    if {$err_caught} { error $err_msg }
+  }
+
+  test_assert "Round 3 P2 #1: ON JSON >64-key retry backoff throttles without spinning and FLUSHDB clears queue" {
+    set jport [find_free_port]
+    catch {
+      exec redis-server \
+        --port $jport \
+        --daemonize yes \
+        --loglevel warning \
+        --logfile /tmp/search_json_b65.log \
+        --dbfilename search_json_b65.rdb \
+        --save "" \
+        --loadmodule $json_so_p61 \
+        --loadmodule $module_path
+    }
+    for {set i 0} {$i < 50} {incr i} {
+      if {![catch {socket localhost $jport} fd]} {
+        close $fd
+        break
+      }
+      after 100
+    }
+    set jfd [redis_connect localhost $jport]
+    set err_caught [catch {
+      redis_command $jfd FT.CREATE b65idx ON JSON PREFIX 1 b65: SCHEMA {$.title} AS title TEXT
+      for {set i 1} {$i <= 65} {incr i} {
+        redis_command $jfd JSON.SET "b65:$i" \$ {{"title":"summer"}}
+      }
+      set r_init [redis_command $jfd FT.SEARCH b65idx summer NOCONTENT LIMIT 0 0]
+      if {[lindex $r_init 0] != 65} { error "Expected 65 initial docs, got $r_init" }
+
+      # Trigger 65 failing keys (> kMaxJsonRetryBatch=64)
+      redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 8
+      for {set i 1} {$i <= 65} {incr i} {
+        redis_command $jfd JSON.SET "b65:$i" {$.title} {"autumn"}
+      }
+      # All 65 stale entries must still be preserved
+      set r_stale [redis_command $jfd FT.SEARCH b65idx summer NOCONTENT LIMIT 0 0]
+      if {[lindex $r_stale 0] != 65} { error "Expected 65 stale docs preserved, got $r_stale" }
+
+      # Warm up past the 25-attempt fast-retry tier (~500-700ms) into >=100ms backoff
+      after 1400
+      set stats1 [redis_command $jfd INFO commandstats]
+      set c1 0
+      regexp -nocase {cmdstat_json\.get:calls=(\d+)} $stats1 -> c1
+      after 1000
+      set stats2 [redis_command $jfd INFO commandstats]
+      set c2 0
+      regexp -nocase {cmdstat_json\.get:calls=(\d+)} $stats2 -> c2
+      set delta [expr {$c2 - $c1}]
+      # Buggy 20ms spin on 65 keys generated ~3200 calls/sec; backed-off rate is ~130-650 calls/sec.
+      if {$delta <= 0 || $delta > 1400} {
+        error "Expected backed-off JSON.GET rate in (0, 1400] calls/s for 65 keys, got $delta"
+      }
+
+      # Restore limit -> all 65 keys must re-index automatically
+      redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 67108864
+      set all_recovered 0
+      for {set w 0} {$w < 50} {incr w} {
+        set ra [redis_command $jfd FT.SEARCH b65idx autumn NOCONTENT LIMIT 0 0]
+        set rs [redis_command $jfd FT.SEARCH b65idx summer NOCONTENT LIMIT 0 0]
+        if {[lindex $ra 0] == 65 && [lindex $rs 0] == 0} {
+          set all_recovered 1
+          break
+        }
+        after 100
+      }
+      if {!$all_recovered} {
+        error "Not all 65 docs re-indexed after restoring max-reply-bytes"
+      }
+
+      # Root-emptying JSON.DEL deletes the key and removes it from Search index
+      redis_command $jfd JSON.DEL b65:1 {$.title}
+      if {[redis_command $jfd EXISTS b65:1] != 0} {
+        error "Expected b65:1 deleted on root-emptying JSON.DEL"
+      }
+      set r_after_del [redis_command $jfd FT.SEARCH b65idx autumn NOCONTENT LIMIT 0 0]
+      if {[lindex $r_after_del 0] != 64} {
+        error "Expected 64 docs after root-emptying JSON.DEL, got $r_after_del"
+      }
+
+      # FLUSHDB must clear both retry map and FIFO deque and stop timer
+      redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 8
+      for {set i 101} {$i <= 170} {incr i} {
+        redis_command $jfd JSON.SET "b65:$i" \$ {{"title":"winter"}}
+      }
+      after 80
+      redis_command $jfd FLUSHDB
+      redis_command $jfd CONFIG RESETSTAT
+      after 300
+      set stats_flush [redis_command $jfd INFO commandstats]
+      set cf 0
+      regexp -nocase {cmdstat_json\.get:calls=(\d+)} $stats_flush -> cf
+      if {$cf != 0} {
+        error "Expected 0 JSON.GET retry calls after FLUSHDB, got $cf"
+      }
+    } err_msg]
+    catch {redis_command $jfd SHUTDOWN NOSAVE}
+    catch {close $jfd}
+    file delete -force /tmp/search_json_b65.log
+    if {$err_caught} { error $err_msg }
+  }
 }
 
 # ============================================================

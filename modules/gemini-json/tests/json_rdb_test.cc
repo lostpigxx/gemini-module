@@ -665,8 +665,15 @@ TEST(JsonModuleTypeTest, FreeEffortBoundedCutoffAndDefragLargeTree) {
                     JsonValue::CreateInteger(i));
   }
 
-  // FreeEffort must cut off at 64 instead of traversing all ~2000 nodes
-  EXPECT_EQ(FreeEffortJson2(nullptr, root), 64u);
+  // FreeEffort must cross Redis LAZYFREE_THRESHOLD (64) and cut off at 65 instead of traversing all ~2000 nodes
+  EXPECT_GT(FreeEffortJson2(nullptr, root), 64u);
+  EXPECT_EQ(FreeEffortJson2(nullptr, root), 65u);
+
+  // Contiguous typed numeric array stays low-cost (single buffer free)
+  auto* typed = JsonValue::CreateArray();
+  for (int i = 0; i < 1000; i++) typed->ArrayAppendInt(i);
+  EXPECT_EQ(FreeEffortJson2(nullptr, typed), 1u);
+  JsonValue::Destroy(typed);
 
   auto* snapshot = root->Clone();
   void* ptr = root;
@@ -733,4 +740,37 @@ TEST(JsonRdbBinary, EmbeddedNullAndHeapKeysDefragRoundTrip) {
   JsonValue::Destroy(obj);
   JsonValue::Destroy(loaded_bin);
   JsonValue::Destroy(loaded_txt);
+}
+
+TEST(JsonRdbPrecision, MixedNumericArrayPreservesElementTypes) {
+  auto* arr = JsonValue::CreateArray();
+  ASSERT_TRUE(arr->ArrayAppendInt(9007199254740992LL));
+  ASSERT_TRUE(arr->ArrayAppendDouble(0.5));
+  ASSERT_TRUE(arr->ArrayAppendInt(1));
+  ASSERT_TRUE(arr->ArrayAppendDouble(2.0));
+
+  auto check = [](const JsonValue* v) {
+    ASSERT_NE(v, nullptr);
+    ASSERT_EQ(v->ArrayLen(), 4u);
+    EXPECT_EQ(v->ArrayGet(0)->Type(), JsonType::kInteger);
+    EXPECT_EQ(v->ArrayGet(0)->GetInteger(), 9007199254740992LL);
+    EXPECT_EQ(v->ArrayGet(1)->Type(), JsonType::kNumber);
+    EXPECT_DOUBLE_EQ(v->ArrayGet(1)->GetNumber(), 0.5);
+    EXPECT_EQ(v->ArrayGet(2)->Type(), JsonType::kInteger);
+    EXPECT_EQ(v->ArrayGet(2)->GetInteger(), 1);
+    EXPECT_EQ(v->ArrayGet(3)->Type(), JsonType::kNumber);
+    EXPECT_DOUBLE_EQ(v->ArrayGet(3)->GetNumber(), 2.0);
+  };
+
+  auto* cloned = arr->Clone();
+  auto* bin = BinaryRoundTrip(arr);
+  auto* txt = TextRoundTrip(arr);
+  check(cloned);
+  check(bin);
+  check(txt);
+
+  JsonValue::Destroy(arr);
+  JsonValue::Destroy(cloned);
+  JsonValue::Destroy(bin);
+  JsonValue::Destroy(txt);
 }

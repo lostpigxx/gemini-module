@@ -768,6 +768,11 @@ TEST(ClusterCodecTest, Phase69PayloadsAndClusterHashSlotRoundTrip) {
   for (size_t n = info_resp_buf.size() + 1; n < extended.size(); ++n) {
     EXPECT_FALSE(DecodeInfoStatsResponse(extended.substr(0, n), info_resp_out));
   }
+  info_resp.failures = {1, 2, 3, 7};
+  std::string extended_json;
+  EncodeInfoStatsResponse(info_resp, extended_json);
+  ASSERT_TRUE(DecodeInfoStatsResponse(extended_json, info_resp_out));
+  EXPECT_EQ(info_resp_out.failures.json, 7u);
 
   // TagVals
   RpcTagValsRequest tv_req{"idx_tv", "tags"};

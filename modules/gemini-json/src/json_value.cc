@@ -579,11 +579,6 @@ void JsonValue::ArrayShrinkIfNeeded() {
   }
 }
 
-static inline bool IntFitsExactDouble(int64_t v) {
-  constexpr int64_t kMaxExact = 1LL << 53;
-  return v >= -kMaxExact && v <= kMaxExact;
-}
-
 bool JsonValue::EnsureBoxedArray() const {
   if (!IsTypedArray() && !IsInlineArray()) return true;
   auto* self = const_cast<JsonValue*>(this);
@@ -727,7 +722,7 @@ bool JsonValue::ArrayReplace(uint32_t index, JsonValue* new_val) {
 }
 
 bool JsonValue::ArrayAppendInt(int64_t val) {
-  if (ArrayLen() == 0 && !IsTypedArray()) {
+  if (ArrayLen() == 0 && !IsInlineArray()) {
     gen_.tag = MakeTag(JsonType::kArray, kFlagIntArray);
   }
   if (IsIntArray()) {
@@ -736,15 +731,7 @@ bool JsonValue::ArrayAppendInt(int64_t val) {
     arr->Ints()[arr->len++] = val;
     return true;
   }
-  if (IsDoubleArray()) {
-    if (IntFitsExactDouble(val)) {
-      if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
-      ArrayHeader* arr = gen_.payload.arr;
-      arr->Doubles()[arr->len++] = static_cast<double>(val);
-      return true;
-    }
-    if (!EnsureBoxedArray()) return false;
-  }
+  if (IsDoubleArray() && !EnsureBoxedArray()) return false;
   auto* node = CreateInteger(val);
   if (!node) return false;
   if (!ArrayAppend(node)) {
@@ -755,7 +742,7 @@ bool JsonValue::ArrayAppendInt(int64_t val) {
 }
 
 bool JsonValue::ArrayAppendDouble(double val) {
-  if (ArrayLen() == 0 && !IsTypedArray()) {
+  if (ArrayLen() == 0 && !IsInlineArray()) {
     gen_.tag = MakeTag(JsonType::kArray, kFlagDoubleArray);
   }
   if (IsDoubleArray()) {
@@ -764,32 +751,7 @@ bool JsonValue::ArrayAppendDouble(double val) {
     arr->Doubles()[arr->len++] = val;
     return true;
   }
-  if (IsIntArray()) {
-    // Promote int64[] -> double[] in place if all existing ints are exact in IEEE-754 double
-    ArrayHeader* arr = gen_.payload.arr;
-    uint32_t cur_len = arr ? arr->len : 0;
-    const int64_t* src = arr ? arr->Ints() : nullptr;
-    bool all_exact = true;
-    for (uint32_t i = 0; i < cur_len; i++) {
-      if (!IntFitsExactDouble(src[i])) {
-        all_exact = false;
-        break;
-      }
-    }
-    if (all_exact) {
-      if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
-      arr = gen_.payload.arr;
-      int64_t* isrc = arr->Ints();
-      double* ddst = arr->Doubles();
-      for (uint32_t i = 0; i < arr->len; i++) {
-        ddst[i] = static_cast<double>(isrc[i]);
-      }
-      gen_.tag = MakeTag(JsonType::kArray, kFlagDoubleArray);
-      ddst[arr->len++] = val;
-      return true;
-    }
-    if (!EnsureBoxedArray()) return false;
-  }
+  if (IsIntArray() && !EnsureBoxedArray()) return false;
   auto* node = CreateNumber(val);
   if (!node) return false;
   if (!ArrayAppend(node)) {
@@ -802,7 +764,8 @@ bool JsonValue::ArrayAppendDouble(double val) {
 bool JsonValue::ArrayAppend(JsonValue* child) {
   if (IsInlineArray() && !EnsureBoxedArray()) return false;
   if (child && (ArrayLen() == 0 || IsTypedArray())) {
-    if (child->Type() == JsonType::kInteger && !child->IsUnsigned()) {
+    if (child->Type() == JsonType::kInteger && !child->IsUnsigned() &&
+        (ArrayLen() == 0 || IsIntArray())) {
       int64_t v = child->GetInteger();
       if (ArrayAppendInt(v)) {
         Destroy(child);
@@ -810,7 +773,8 @@ bool JsonValue::ArrayAppend(JsonValue* child) {
       }
       return false;
     }
-    if (child->Type() == JsonType::kNumber) {
+    if (child->Type() == JsonType::kNumber &&
+        (ArrayLen() == 0 || IsDoubleArray())) {
       double d = child->GetNumber();
       if (ArrayAppendDouble(d)) {
         Destroy(child);
@@ -819,6 +783,8 @@ bool JsonValue::ArrayAppend(JsonValue* child) {
       return false;
     }
     if (IsTypedArray() && !EnsureBoxedArray()) return false;
+  } else if (IsTypedArray() && !EnsureBoxedArray()) {
+    return false;
   }
   if (ArrayLen() == ArrayCap() && !ArrayGrow()) return false;
   ArrayHeader* arr = gen_.payload.arr;
@@ -1618,7 +1584,7 @@ static bool NumbersEqual(double a, double b) {
   return a == b;
 }
 
-static bool IntEqualsDouble(int64_t i, double d) {
+bool JsonValue::IntEqualsDouble(int64_t i, double d) {
   if (!std::isfinite(d)) return false;
   if (std::trunc(d) != d) return false;
   constexpr double kMinInt64D = -9223372036854775808.0;
@@ -1627,7 +1593,7 @@ static bool IntEqualsDouble(int64_t i, double d) {
   return static_cast<int64_t>(d) == i;
 }
 
-static bool UintEqualsDouble(uint64_t u, double d) {
+bool JsonValue::UintEqualsDouble(uint64_t u, double d) {
   if (!std::isfinite(d)) return false;
   if (std::trunc(d) != d) return false;
   constexpr double kMaxUint64ExclusiveD = 18446744073709551616.0;
@@ -1646,12 +1612,12 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth, Ev
                            : (a->GetInteger() == b->GetInteger());
   }
   if (a->Type() == JsonType::kInteger && b->Type() == JsonType::kNumber) {
-    return a->IsUnsigned() ? UintEqualsDouble(a->GetUnsigned(), b->GetNumber())
-                           : IntEqualsDouble(a->GetInteger(), b->GetNumber());
+    return a->IsUnsigned() ? JsonValue::UintEqualsDouble(a->GetUnsigned(), b->GetNumber())
+                           : JsonValue::IntEqualsDouble(a->GetInteger(), b->GetNumber());
   }
   if (a->Type() == JsonType::kNumber && b->Type() == JsonType::kInteger) {
-    return b->IsUnsigned() ? UintEqualsDouble(b->GetUnsigned(), a->GetNumber())
-                           : IntEqualsDouble(b->GetInteger(), a->GetNumber());
+    return b->IsUnsigned() ? JsonValue::UintEqualsDouble(b->GetUnsigned(), a->GetNumber())
+                           : JsonValue::IntEqualsDouble(b->GetInteger(), a->GetNumber());
   }
 
   if (a->Type() != b->Type()) return false;
@@ -1691,16 +1657,16 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth, Ev
           bool b_int = b->IsIntArray();
           bool b_dbl = b->IsDoubleArray();
           if (a_int && b_dbl) {
-            if (!IntEqualsDouble(a->IntArrayData()[i], b->DoubleArrayData()[i])) return false;
+            if (!JsonValue::IntEqualsDouble(a->IntArrayData()[i], b->DoubleArrayData()[i])) return false;
           } else if (a_dbl && b_int) {
-            if (!IntEqualsDouble(b->IntArrayData()[i], a->DoubleArrayData()[i])) return false;
+            if (!JsonValue::IntEqualsDouble(b->IntArrayData()[i], a->DoubleArrayData()[i])) return false;
           } else if (a_int) {
             const JsonValue* bv = b->ArrayGet(i);
             if (!bv) return false;
             if (bv->Type() == JsonType::kInteger) {
               if (bv->IsUnsigned() || a->IntArrayData()[i] != bv->GetInteger()) return false;
             } else if (bv->Type() == JsonType::kNumber) {
-              if (!IntEqualsDouble(a->IntArrayData()[i], bv->GetNumber())) return false;
+              if (!JsonValue::IntEqualsDouble(a->IntArrayData()[i], bv->GetNumber())) return false;
             } else {
               return false;
             }
@@ -1711,8 +1677,8 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth, Ev
               if (!NumbersEqual(a->DoubleArrayData()[i], bv->GetNumber())) return false;
             } else if (bv->Type() == JsonType::kInteger) {
               bool eq = bv->IsUnsigned()
-                            ? UintEqualsDouble(bv->GetUnsigned(), a->DoubleArrayData()[i])
-                            : IntEqualsDouble(bv->GetInteger(), a->DoubleArrayData()[i]);
+                            ? JsonValue::UintEqualsDouble(bv->GetUnsigned(), a->DoubleArrayData()[i])
+                            : JsonValue::IntEqualsDouble(bv->GetInteger(), a->DoubleArrayData()[i]);
               if (!eq) return false;
             } else {
               return false;
@@ -1723,7 +1689,7 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth, Ev
             if (av->Type() == JsonType::kInteger) {
               if (av->IsUnsigned() || av->GetInteger() != b->IntArrayData()[i]) return false;
             } else if (av->Type() == JsonType::kNumber) {
-              if (!IntEqualsDouble(b->IntArrayData()[i], av->GetNumber())) return false;
+              if (!JsonValue::IntEqualsDouble(b->IntArrayData()[i], av->GetNumber())) return false;
             } else {
               return false;
             }
@@ -1734,8 +1700,8 @@ static bool DeepEqualDepth(const JsonValue* a, const JsonValue* b, int depth, Ev
               if (!NumbersEqual(av->GetNumber(), b->DoubleArrayData()[i])) return false;
             } else if (av->Type() == JsonType::kInteger) {
               bool eq = av->IsUnsigned()
-                            ? UintEqualsDouble(av->GetUnsigned(), b->DoubleArrayData()[i])
-                            : IntEqualsDouble(av->GetInteger(), b->DoubleArrayData()[i]);
+                            ? JsonValue::UintEqualsDouble(av->GetUnsigned(), b->DoubleArrayData()[i])
+                            : JsonValue::IntEqualsDouble(av->GetInteger(), b->DoubleArrayData()[i]);
               if (!eq) return false;
             } else {
               return false;

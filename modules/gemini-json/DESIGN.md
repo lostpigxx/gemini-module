@@ -40,7 +40,7 @@
 - **`JsonValue`（16 字节，直接命中 jemalloc 16B size class）**：
   - 区分 `kNull`、`kBool`、`kInteger`（`int64_t` 与 `kFlagUnsigned` 标记的 `uint64_t` 精确大整数，零额外内存）、`kNumber`（`double`，序列化保真补 `.0`）、`kString`、`kArray`、`kObject`。
   - **短字符串内联（SSO）**：`<= 13` 字节的字符串直接内联在 16B 节点中，零额外堆分配；堆字符串（`HeapStrData`）与数组（`ArrayHeader`）采用 8B 头 + 数据单次连续分配，空容器零额外分配。
-  - **紧凑数值数组（Typed Numeric Array）**：纯整数数组（`kFlagIntArray`）与纯浮点/数值数组（`kFlagDoubleArray`）直接以连续 `int64_t[]` / `double[]`（8 字节/元素）存储，零子节点堆分配；支持无损 `int -> double` 自动提升（`|v| <= 2^53`）、遇到超精度整数或非数值元素时透明按需退化（`EnsureBoxedArray`），并在 Parser、Serializer、Clone、Destroy、Defrag、Digest、RDB 二进制持久化（`kTagIntArray`/`kTagDoubleArray`/`kTagUnsigned`）、`JSON.ARR*`/`JSON.RESP` 全路径走零装箱快路径。
+  - **紧凑数值数组（Typed Numeric Array）**：纯有符号整数数组（`kFlagIntArray`）与纯浮点数组（`kFlagDoubleArray`）直接以连续 `int64_t[]` / `double[]`（8 字节/元素）存储，零子节点堆分配；混合整数与浮点或遇到无符号整数/非数值元素时透明按需退化（`EnsureBoxedArray`）以严格保留逐元素类型，并在 Parser、Serializer、Clone、Destroy、Defrag、Digest、RDB 二进制持久化（`kTagIntArray`/`kTagDoubleArray`/`kTagUnsigned`）、`JSON.ARR*`/`JSON.RESP` 全路径走零装箱快路径。
 - **`ObjectData`（24B 头 + 内联 `ObjEntry[]`）与有序哈希对象**：
   - `ObjectData` 与 `ObjEntry[]`（24B/槽，含 `<= 11B` 短键内联 SKO）合并为**单次连续分配**，彻底省去每对象独立分配 `ObjectData` 的开销；解析结束时自动调用 `ObjectShrinkToFit()` / `ArrayShrinkToFit()` 消除 2× 几何扩容残留空槽。
   - 对象在字段数 `> 16`（`kObjHashThreshold = 16`）时按 `0.75` 最大负载因子建立 2 的幂开放寻址哈希索引 `hash_idx`，小对象零哈希表开销，大对象保持按插入顺序遍历与均摊 $O(1)$ 查找/更新/删除（墓碑标记 + 阈值压缩）。
@@ -52,7 +52,7 @@
 
 ### 2.4 JSONPath 与 RFC 9535 过滤引擎
 - **路径缓存**：所有 `JSON.*` 命令统一通过 `ParsePathCached` 复用解析后的 `JsonPath` AST，热路径解析开销接近零。
-- **正则预编译**：Filter 中的正则模式在解析阶段一次性 `regcomp` 为 RAII `CompiledRegex`（`std::shared_ptr`），求值期直接 `regexec`。
+- **正则预编译（Thompson NFA）**：Filter 中的正则模式在解析阶段一次性编译为二进制安全、UTF-8 感知、线性时间（防 ReDoS）的 RAII Thompson NFA（`CompiledRegex` / `std::shared_ptr`），正确处理内嵌 `U+0000` 字符。标准函数 `match()` / `search()` 按 RFC 9485 I-Regexp 解析（`^` 与 `$` 为普通字面字符，`.` 排除 `\n` 与 `\r`，`match()` 隐式全串匹配、`search()` 子串匹配）；扩展运算符 `=~` 保留 ERE 锚点（`^`/`$`）与任意字符 `.` 语义。
 - **RFC 9535 函数**：支持 `length()`、`count()`、`match()`、`search()`，可与比较运算及 `&&`/`||`/`!` 任意组合。
 - **DoS 求值预算**：对递归下降（`..`）、通配符展开与 Filter 求值步数设置上限，防止畸形路径打挂主线程。
 

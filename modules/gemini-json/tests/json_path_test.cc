@@ -687,12 +687,15 @@ TEST(PathEvalTest, FilterRegexAndLargeIntPrecision) {
   JsonValue::Destroy(bigs);
 }
 
-TEST(PathEvalTest, MultiRecursiveDedupAndLruCache) {
+TEST(PathEvalTest, MultiRecursiveMultiplicityAndLruCache) {
   auto* doc = Parse(R"({"a":{"a":{"b":1},"b":2}})");
   auto r = ParsePath("$..a..b");
   ASSERT_EQ(r.error, nullptr);
   auto m = EvaluatePath(r.path, doc);
-  EXPECT_EQ(m.size(), 2u);
+  ASSERT_EQ(m.size(), 3u);
+  EXPECT_EQ(m[0].value->GetInteger(), 2);
+  EXPECT_EQ(m[1].value->GetInteger(), 1);
+  EXPECT_EQ(m[2].value->GetInteger(), 1);
   JsonValue::Destroy(doc);
 
   // Exercise LRU cache beyond 128 entries
@@ -798,9 +801,10 @@ TEST(PathEvalTest, FilterGroupedOrBareAndUnterminatedRegex) {
   ASSERT_EQ(r3.error, nullptr);
   EXPECT_EQ(EvaluatePath(r3.path, doc).size(), 1u);
 
+  // RFC 9535: Nothing != 1 is true (because Nothing == 1 is false)
   auto r4 = ParsePath("$[?(@.missing != 1)]");
   ASSERT_EQ(r4.error, nullptr);
-  EXPECT_EQ(EvaluatePath(r4.path, doc).size(), 0u);
+  EXPECT_EQ(EvaluatePath(r4.path, doc).size(), 3u);
 
   // Unterminated regex literal must be rejected
   auto rbad = ParsePath("$[?(@.a =~ /unterminated)]");
@@ -826,4 +830,305 @@ TEST(PathEvalTest, MatchDepthTrackingSimpleAndRecursive) {
   EXPECT_EQ(mr[0].depth, 4);
 
   JsonValue::Destroy(doc);
+}
+
+TEST(PathEvalTest, ExactUint64FilterComparisons) {
+  auto* doc = Parse(
+      R"([{"id":9223372036854775807,"other":9223372036854775808},)"
+      R"({"id":9223372036854775808,"other":9223372036854775808},)"
+      R"({"id":9223372036854775809,"other":9223372036854775808},)"
+      R"({"id":18446744073709551614,"other":18446744073709551615},)"
+      R"({"id":18446744073709551615,"other":18446744073709551615}])");
+  ASSERT_NE(doc, nullptr);
+
+  // Exact equality on adjacent uint64 values near 2^63 and 2^64-1
+  auto r_eq1 = ParsePath("$[?(@.id == 9223372036854775809)]");
+  ASSERT_EQ(r_eq1.error, nullptr);
+  auto m_eq1 = EvaluatePath(r_eq1.path, doc);
+  ASSERT_EQ(m_eq1.size(), 1u);
+  EXPECT_EQ(m_eq1[0].value->ObjectGet("id")->GetUnsigned(), 9223372036854775809ULL);
+
+  auto r_eq2 = ParsePath("$[?(@.id == 18446744073709551615)]");
+  ASSERT_EQ(r_eq2.error, nullptr);
+  auto m_eq2 = EvaluatePath(r_eq2.path, doc);
+  ASSERT_EQ(m_eq2.size(), 1u);
+  EXPECT_EQ(m_eq2[0].value->ObjectGet("id")->GetUnsigned(), 18446744073709551615ULL);
+
+  // Ordering across signed INT64_MAX and unsigned 2^63 / 2^63+1
+  auto r_gt = ParsePath("$[?(@.id > 9223372036854775808)]");
+  ASSERT_EQ(r_gt.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_gt.path, doc).size(), 3u);
+
+  auto r_lt = ParsePath("$[?(@.id < 9223372036854775809)]");
+  ASSERT_EQ(r_lt.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_lt.path, doc).size(), 2u);
+
+  // Field-to-field exact uint64 equality
+  auto r_f2f = ParsePath("$[?(@.id == @.other)]");
+  ASSERT_EQ(r_f2f.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_f2f.path, doc).size(), 2u);
+
+  // Unsigned vs exact double 2^63 (9223372036854775808.0): only 2^63 matches, not 2^63+1
+  auto r_dbl = ParsePath("$[?(@.id == 9223372036854775808.0)]");
+  ASSERT_EQ(r_dbl.error, nullptr);
+  auto m_dbl = EvaluatePath(r_dbl.path, doc);
+  ASSERT_EQ(m_dbl.size(), 1u);
+  EXPECT_EQ(m_dbl[0].value->ObjectGet("id")->GetUnsigned(), 9223372036854775808ULL);
+
+  // Unsigned vs negative / out-of-range double
+  auto r_neg = ParsePath("$[?(@.id > -1.5)]");
+  ASSERT_EQ(r_neg.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_neg.path, doc).size(), 5u);
+
+  auto r_big_d = ParsePath("$[?(@.id < 18446744073709551616.0)]");
+  ASSERT_EQ(r_big_d.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_big_d.path, doc).size(), 5u);
+
+  JsonValue::Destroy(doc);
+}
+
+TEST(PathEvalTest, RegexHandlesEmbeddedNullShortAndLongStrings) {
+  auto* arr = JsonValue::CreateArray();
+  std::string s_a("a");
+  std::string s_nul("a\0b", 3);
+  std::string s_b("b");
+  std::string s_long_prefix(300, 'x');
+  std::string s_long = s_long_prefix + std::string("\0needle", 7);
+
+  arr->ArrayAppend(JsonValue::CreateString(s_a.data(), static_cast<uint32_t>(s_a.size())));
+  arr->ArrayAppend(JsonValue::CreateString(s_nul.data(), static_cast<uint32_t>(s_nul.size())));
+  arr->ArrayAppend(JsonValue::CreateString(s_b.data(), static_cast<uint32_t>(s_b.size())));
+  arr->ArrayAppend(JsonValue::CreateString(s_long.data(), static_cast<uint32_t>(s_long.size())));
+
+  // match(@, "a") must match only "a", NOT "a\0b"
+  auto r_m = ParsePath("$[?(match(@, 'a'))]");
+  ASSERT_EQ(r_m.error, nullptr);
+  auto m_m = EvaluatePath(r_m.path, arr);
+  ASSERT_EQ(m_m.size(), 1u);
+  EXPECT_EQ(m_m[0].value->GetString(), "a");
+
+  // search(@, "b") must match both "a\0b" and "b"
+  auto r_s = ParsePath("$[?(search(@, 'b'))]");
+  ASSERT_EQ(r_s.error, nullptr);
+  auto m_s = EvaluatePath(r_s.path, arr);
+  ASSERT_EQ(m_s.size(), 2u);
+  EXPECT_EQ(m_s[0].value->GetString(), s_nul);
+  EXPECT_EQ(m_s[1].value->GetString(), "b");
+
+  // =~ /a$/ must match only "a", NOT "a\0b"
+  auto r_end = ParsePath("$[?(@ =~ /a$/)]");
+  ASSERT_EQ(r_end.error, nullptr);
+  auto m_end = EvaluatePath(r_end.path, arr);
+  ASSERT_EQ(m_end.size(), 1u);
+  EXPECT_EQ(m_end[0].value->GetString(), "a");
+
+  // match(@, "a.b") matches "a\0b" ('.' matches U+0000)
+  auto r_dot = ParsePath("$[?(match(@, 'a.b'))]");
+  ASSERT_EQ(r_dot.error, nullptr);
+  auto m_dot = EvaluatePath(r_dot.path, arr);
+  ASSERT_EQ(m_dot.size(), 1u);
+  EXPECT_EQ(m_dot[0].value->GetString(), s_nul);
+
+  // Long string (> 256 bytes) with embedded NUL before "needle"
+  auto r_long = ParsePath("$[?(search(@, 'needle'))]");
+  ASSERT_EQ(r_long.error, nullptr);
+  auto m_long = EvaluatePath(r_long.path, arr);
+  ASSERT_EQ(m_long.size(), 1u);
+  EXPECT_EQ(m_long[0].value->GetString(), s_long);
+
+  auto r_long_re = ParsePath("$[?(@ =~ /^x+.*needle$/)]");
+  ASSERT_EQ(r_long_re.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_long_re.path, arr).size(), 1u);
+
+  JsonValue::Destroy(arr);
+}
+
+TEST(PathEvalTest, SimplePathChargesEvalBudget) {
+  auto* doc = Parse(R"({"a":{"b":{"x":1}}})");
+  ASSERT_NE(doc, nullptr);
+
+  auto p_hit = ParsePath("$.a.b.x");
+  auto p_miss = ParsePath("$.a.b.none");
+  auto p_wild = ParsePath("$.a.b.*");
+  ASSERT_EQ(p_hit.error, nullptr);
+  ASSERT_EQ(p_miss.error, nullptr);
+  ASSERT_EQ(p_wild.error, nullptr);
+
+  // Small budget (steps=1) must exhaust on both hit and miss simple paths
+  {
+    EvalBudget b;
+    b.steps = 1;
+    b.read_only = true;
+    auto m = EvaluatePath(p_hit.path, doc, b);
+    EXPECT_TRUE(m.empty());
+    EXPECT_TRUE(b.exhausted);
+    EXPECT_EQ(b.steps, 0u);
+  }
+  {
+    EvalBudget b;
+    b.steps = 1;
+    b.read_only = true;
+    auto m = EvaluatePath(p_miss.path, doc, b);
+    EXPECT_TRUE(m.empty());
+    EXPECT_TRUE(b.exhausted);
+    EXPECT_EQ(b.steps, 0u);
+  }
+  {
+    EvalBudget b;
+    b.steps = 1;
+    b.read_only = true;
+    auto m = EvaluatePath(p_wild.path, doc, b);
+    EXPECT_TRUE(m.empty());
+    EXPECT_TRUE(b.exhausted);
+    EXPECT_EQ(b.steps, 0u);
+  }
+
+  // Cumulative budget across multiple simple path evaluations
+  {
+    EvalBudget b;
+    b.steps = 10;
+    b.read_only = true;
+    auto m1 = EvaluatePath(p_hit.path, doc, b);  // 4 segments: $, a, b, x
+    EXPECT_EQ(m1.size(), 1u);
+    EXPECT_FALSE(b.exhausted);
+    EXPECT_EQ(b.steps, 6u);
+
+    auto m2 = EvaluatePath(p_miss.path, doc, b);  // 4 segments: $, a, b, none
+    EXPECT_TRUE(m2.empty());
+    EXPECT_FALSE(b.exhausted);
+    EXPECT_EQ(b.steps, 2u);
+
+    auto m3 = EvaluatePath(p_hit.path, doc, b);  // needs 4 steps, only 2 left
+    EXPECT_TRUE(m3.empty());
+    EXPECT_TRUE(b.exhausted);
+  }
+
+  JsonValue::Destroy(doc);
+}
+
+TEST(PathEvalTest, Rfc9535MissingAndNonNumericComparisons) {
+  auto* objs = Parse(R"([{},{"a":1},{"a":null},{"a":4}])");
+  ASSERT_NE(objs, nullptr);
+
+  auto r_ne = ParsePath("$[?(@.a != 1)]");
+  ASSERT_EQ(r_ne.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_ne.path, objs).size(), 3u);  // {}, {"a":null}, {"a":4}
+
+  auto r_mm = ParsePath("$[?(@.a == @.b)]");
+  ASSERT_EQ(r_mm.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_mm.path, objs).size(), 1u);  // {} only (Nothing == Nothing, null != Nothing)
+
+  auto r_mn = ParsePath("$[?(@.a == null)]");
+  ASSERT_EQ(r_mn.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_mn.path, objs).size(), 1u);  // {"a":null} only
+
+  auto r_le_mm = ParsePath("$[?(@.a <= @.b)]");
+  ASSERT_EQ(r_le_mm.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_le_mm.path, objs).size(), 1u);  // {} via Nothing == Nothing
+
+  JsonValue::Destroy(objs);
+
+  auto* prims = Parse(R"([true,false,null,[1,2],{"k":"v"}])");
+  ASSERT_NE(prims, nullptr);
+
+  auto r_le = ParsePath("$[?(@ <= @)]");
+  ASSERT_EQ(r_le.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_le.path, prims).size(), 5u);
+
+  auto r_ge = ParsePath("$[?(@ >= @)]");
+  ASSERT_EQ(r_ge.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_ge.path, prims).size(), 5u);
+
+  auto r_lt = ParsePath("$[?(@ < @)]");
+  ASSERT_EQ(r_lt.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_lt.path, prims).size(), 0u);
+
+  auto r_tf = ParsePath("$[?(true <= false)]");
+  ASSERT_EQ(r_tf.error, nullptr);
+  EXPECT_EQ(EvaluatePath(r_tf.path, prims).size(), 0u);
+
+  JsonValue::Destroy(prims);
+}
+
+TEST(PathEvalTest, Depth128LeafAddressableAnd129Rejected) {
+  auto make_nested = [](int depth) {
+    std::string s(static_cast<size_t>(depth), '[');
+    s += "1";
+    s.append(static_cast<size_t>(depth), ']');
+    return s;
+  };
+  auto make_path = [](int depth) {
+    std::string p = "$";
+    for (int i = 0; i < depth; i++) p += "[0]";
+    return p;
+  };
+
+  for (int d : {127, 128}) {
+    auto* doc = Parse(make_nested(d).c_str());
+    ASSERT_NE(doc, nullptr);
+    auto r = ParsePath(make_path(d));
+    ASSERT_EQ(r.error, nullptr) << "depth=" << d;
+    auto m = EvaluatePath(r.path, doc);
+    ASSERT_EQ(m.size(), 1u) << "depth=" << d;
+    EXPECT_EQ(m[0].value->GetInteger(), 1);
+    EXPECT_EQ(m[0].depth, d);
+    JsonValue::Destroy(doc);
+  }
+
+  auto r129 = ParsePath(make_path(129));
+  EXPECT_NE(r129.error, nullptr);
+
+  // Double-segment '..a' must not bypass the 128-selector cap either
+  std::string rec_over = "$";
+  for (int i = 0; i < 65; i++) rec_over += "..a";  // 130 non-root segments
+  EXPECT_NE(ParsePath(rec_over).error, nullptr);
+}
+
+TEST(PathEvalTest, StandardFunctionsFollowIRegexpWhileTildeKeepsAnchors) {
+  auto* arr = Parse(R"(["book","$5","USD","^caret"])");
+  ASSERT_NE(arr, nullptr);
+
+  // RFC 9485 I-Regexp: '$' and '^' are ordinary literal characters in search()/match()
+  auto r_dollar = ParsePath(R"($[?(search(@, "$"))])");
+  ASSERT_EQ(r_dollar.error, nullptr);
+  auto m_dollar = EvaluatePath(r_dollar.path, arr);
+  ASSERT_EQ(m_dollar.size(), 1u);
+  EXPECT_EQ(m_dollar[0].value->GetString(), "$5");
+
+  auto r_caret = ParsePath(R"($[?(search(@, "^"))])");
+  ASSERT_EQ(r_caret.error, nullptr);
+  auto m_caret = EvaluatePath(r_caret.path, arr);
+  ASSERT_EQ(m_caret.size(), 1u);
+  EXPECT_EQ(m_caret[0].value->GetString(), "^caret");
+
+  // Extended =~ keeps ERE anchors (^ / $)
+  auto r_tilde_end = ParsePath(R"($[?(@ =~ /5$/)])");
+  ASSERT_EQ(r_tilde_end.error, nullptr);
+  auto m_tilde_end = EvaluatePath(r_tilde_end.path, arr);
+  ASSERT_EQ(m_tilde_end.size(), 1u);
+  EXPECT_EQ(m_tilde_end[0].value->GetString(), "$5");
+
+  auto r_tilde_start = ParsePath(R"($[?(@ =~ /^USD$/)])");
+  ASSERT_EQ(r_tilde_start.error, nullptr);
+  auto m_tilde_start = EvaluatePath(r_tilde_start.path, arr);
+  ASSERT_EQ(m_tilde_start.size(), 1u);
+  EXPECT_EQ(m_tilde_start[0].value->GetString(), "USD");
+
+  JsonValue::Destroy(arr);
+
+  // RFC 9485 Section 5.3: I-Regexp '.' excludes LF (\n) and CR (\r), still matches U+0000
+  auto* dots = JsonValue::CreateArray();
+  dots->ArrayAppend(JsonValue::CreateString("axb", 3));
+  dots->ArrayAppend(JsonValue::CreateString("a\0b", 3));
+  dots->ArrayAppend(JsonValue::CreateString("a\nb", 3));
+  dots->ArrayAppend(JsonValue::CreateString("a\rb", 3));
+
+  auto r_dot = ParsePath(R"($[?(match(@, "a.b"))])");
+  ASSERT_EQ(r_dot.error, nullptr);
+  auto m_dot = EvaluatePath(r_dot.path, dots);
+  ASSERT_EQ(m_dot.size(), 2u);
+  EXPECT_EQ(m_dot[0].value->GetString(), "axb");
+  EXPECT_EQ(m_dot[1].value->GetString(), std::string("a\0b", 3));
+
+  JsonValue::Destroy(dots);
 }
