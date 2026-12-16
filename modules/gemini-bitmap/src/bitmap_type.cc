@@ -155,10 +155,15 @@ void* DefragAllocCallback(void* ctx, void* ptr) {
   return RedisModule_DefragAlloc(static_cast<RedisModuleDefragCtx*>(ctx), ptr);
 }
 
+bool DefragShouldStopCallback(void* ctx) {
+  if (!RedisModule_DefragShouldStop || !ctx) return false;
+  return RedisModule_DefragShouldStop(static_cast<RedisModuleDefragCtx*>(ctx)) != 0;
+}
+
 }  // namespace
 
 void RdbSaveBitmap(RedisModuleIO* rdb, void* value) {
-  GetBitmapMetrics().rdb_saves.fetch_add(1, std::memory_order_relaxed);
+  GetBitmapMetrics().rdb_keys_saved_in_process.fetch_add(1, std::memory_order_relaxed);
   const auto* bm = static_cast<const RoaringBitmap*>(value);
   uint64_t num_shards = (bm->LowShard().Empty() ? 0ULL : 1ULL) + bm->HighShardCount();
   RedisModule_SaveUnsigned(rdb, num_shards);
@@ -233,13 +238,20 @@ void* RdbLoadBitmap(RedisModuleIO* rdb, int encver) {
 }
 
 void AofRewriteBitmap(RedisModuleIO* aof, RedisModuleString* key, void* value) {
-  GetBitmapMetrics().aof_rewrites.fetch_add(1, std::memory_order_relaxed);
+  GetBitmapMetrics().aof_keys_rewritten_in_process.fetch_add(1, std::memory_order_relaxed);
   const auto* bm = static_cast<const RoaringBitmap*>(value);
   size_t chunk_bytes = GetBitmapConfig().aof_chunk_bytes.load(std::memory_order_relaxed);
-  auto chunks = EncodeBitmapChunks(*bm, chunk_bytes);
-  for (const auto& chunk : chunks) {
-    RedisModule_EmitAOF(aof, "RB.LOADCHUNK", "sb", key, chunk.data(), chunk.size());
-  }
+  struct AofEmitCtx {
+    RedisModuleIO* aof;
+    RedisModuleString* key;
+  } emit_ctx{aof, key};
+  EncodeBitmapChunksStream(
+      *bm, chunk_bytes,
+      [](const char* data, size_t len, void* ud) {
+        auto* c = static_cast<AofEmitCtx*>(ud);
+        RedisModule_EmitAOF(c->aof, "RB.LOADCHUNK", "sb", c->key, data, len);
+      },
+      &emit_ctx);
 }
 
 void FreeBitmap(void* value) {
@@ -248,7 +260,7 @@ void FreeBitmap(void* value) {
 
 size_t BitmapMemUsage2(RedisModuleKeyOptCtx* /*ctx*/, const void* value, size_t /*sample_size*/) {
   if (!value) return 0;
-  return static_cast<const RoaringBitmap*>(value)->MemoryUsage();
+  return static_cast<const RoaringBitmap*>(value)->MemoryUsage(true);
 }
 
 void DigestBitmap(RedisModuleDigest* digest, void* value) {
@@ -277,11 +289,32 @@ size_t FreeEffortBitmap2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
 int DefragBitmap(RedisModuleDefragCtx* ctx, RedisModuleString* /*key*/, void** value) {
   if (!value || !*value) return 0;
   auto* bm = static_cast<RoaringBitmap*>(*value);
-  bm->Defrag(&DefragAllocCallback, ctx);
-  if (RedisModule_DefragAlloc) {
+
+  uint64_t cursor = 0;
+  const bool can_yield = (ctx != nullptr && sizeof(unsigned long) >= 8 &&
+                          RedisModule_DefragShouldStop && RedisModule_DefragCursorGet &&
+                          RedisModule_DefragCursorSet);
+  if (can_yield) {
+    unsigned long raw_cursor = 0;
+    if (RedisModule_DefragCursorGet(ctx, &raw_cursor) == REDISMODULE_OK) {
+      cursor = static_cast<uint64_t>(raw_cursor);
+    }
+  }
+
+  if (cursor == 0 && RedisModule_DefragAlloc) {
     if (void* np = RedisModule_DefragAlloc(ctx, bm)) {
       *value = np;
+      bm = static_cast<RoaringBitmap*>(np);
     }
+  }
+
+  bool done = bm->DefragStep(&DefragAllocCallback, can_yield ? &DefragShouldStopCallback : nullptr, ctx, &cursor);
+  if (!done) {
+    if (can_yield && RedisModule_DefragCursorSet(ctx, static_cast<unsigned long>(cursor)) == REDISMODULE_OK) {
+      return 1;  // Yielded within time budget; Redis will resume with saved cursor.
+    }
+    // Non-cursor mode: finish remaining work synchronously.
+    bm->DefragStep(&DefragAllocCallback, nullptr, ctx, &cursor);
   }
   return 0;
 }

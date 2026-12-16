@@ -1,4 +1,5 @@
 #include "bitmap_ops.h"
+#include "rm_alloc.h"
 
 #include <gtest/gtest.h>
 
@@ -149,4 +150,140 @@ TEST(BitmapOpsTest, HeapMergeManyWayOrAndXorWithCancellation) {
   EXPECT_EQ(x_one->Cardinality(), owned[7].Cardinality());
   EXPECT_EQ(BitmapXorCard(*x_one, owned[7]), 0U);
   DestroyBitmap(x_one);
+}
+
+TEST(BitmapOpsTest, MultiWayOpCardAvoidsBitmapMaterialization) {
+  // Repro from Issue #103 #2: 1024 full containers in A, [4096..65535] in B,
+  // plus additional Bitset/Array/Run & 64-bit inputs, missing keys, and duplicates.
+  RoaringBitmap a, b, c, d, empty;
+  for (uint64_t k = 0; k < 1024; k++) {
+    uint64_t base = k << 16;
+    a.AddRange(base, base + 65535);
+    b.AddRange(base + 4096, base + 65535);
+    if ((k & 1) == 0) {
+      for (uint64_t j = 0; j < 200; j++) c.Add(base + j * 17);
+    } else {
+      for (uint64_t j = 0; j < 10000; j += 2) c.Add(base + j);
+    }
+    if ((k % 3) == 0) d.AddRange(base + 1000, base + 5000);
+  }
+  a.AddRange((5ULL << 32), (5ULL << 32) + 70000);
+  b.AddRange((5ULL << 32) + 1000, (5ULL << 32) + 60000);
+  c.AddRange((5ULL << 32) + 500, (5ULL << 32) + 20000);
+  d.Add((5ULL << 32) + 1500);
+  d.Add((9ULL << 32) + 42);
+
+  const std::vector<std::vector<const RoaringBitmap*>> input_sets = {
+      {&a, &b, nullptr},
+      {&a, &b, &empty},
+      {&a, &b, &a},
+      {&a, &b, &b, nullptr},
+      {&a, &b, &c},
+      {&a, &b, &c, &d},
+      {&c, &a, &b, &d, nullptr, &empty},
+      {&a, &a, &a},
+      {nullptr, &empty, nullptr},
+  };
+
+  for (const auto& inputs : input_sets) {
+    for (BitmapOpType op : {BitmapOpType::kAnd, BitmapOpType::kOr, BitmapOpType::kXor,
+                            BitmapOpType::kSymDiff, BitmapOpType::kDiff, BitmapOpType::kAndOr}) {
+      RoaringBitmap* mat = BitmapMultiOp(op, inputs);
+      uint64_t expected = mat->Cardinality();
+      DestroyBitmap(mat);
+
+      uint64_t before = RMTestAllocCalls().load(std::memory_order_relaxed);
+      uint64_t got = BitmapMultiOpCard(op, inputs);
+      uint64_t after = RMTestAllocCalls().load(std::memory_order_relaxed);
+      EXPECT_EQ(got, expected);
+      EXPECT_EQ(after - before, 0U);
+    }
+  }
+}
+
+TEST(BitmapOpsTest, SparseAndOrAndDiffJumpAndStopWhenRhsExhausted) {
+  // Build LHS with 20,000 high shards (1..20,000) and 4,000 low containers (0..3,999).
+  RoaringBitmap lhs;
+  for (uint64_t c = 0; c < 4000; c++) lhs.Add((c << 16) + 5);
+  for (uint64_t h = 1; h <= 20000; h++) lhs.Add((h << 32) + 5);
+
+  const uint64_t lhs_card = lhs.Cardinality();
+  ASSERT_EQ(lhs_card, 24000U);
+
+  auto run_case = [&](const std::vector<RoaringBitmap>& rhs_owned, uint64_t expected_andor,
+                      uint64_t max_shard_visits, uint64_t max_cont_visits,
+                      uint64_t max_shard_reads, uint64_t max_cont_reads) {
+    std::vector<const RoaringBitmap*> inputs;
+    inputs.reserve(1 + rhs_owned.size());
+    inputs.push_back(&lhs);
+    for (const auto& r : rhs_owned) inputs.push_back(&r);
+
+    for (BitmapOpType op : {BitmapOpType::kAndOr, BitmapOpType::kDiff}) {
+      uint64_t alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
+      uint64_t got = BitmapMultiOpCard(op, inputs);
+      uint64_t alloc_after = RMTestAllocCalls().load(std::memory_order_relaxed);
+      auto visits = GetLastOpCardVisitStats();
+      uint64_t expected = (op == BitmapOpType::kAndOr) ? expected_andor : (lhs_card - expected_andor);
+      EXPECT_EQ(got, expected);
+      EXPECT_EQ(alloc_after - alloc_before, 0U);
+      EXPECT_LE(visits.lhs_shard_visits, max_shard_visits);
+      EXPECT_LE(visits.lhs_container_visits, max_cont_visits);
+      EXPECT_LE(visits.lhs_shard_key_reads, max_shard_reads);
+      EXPECT_LE(visits.lhs_container_key_reads, max_cont_reads);
+    }
+  };
+
+  // 1. Prefix hit (K = 16): RHS touches only shards 1..16 and containers 0..15.
+  {
+    std::vector<RoaringBitmap> rhs(16);
+    for (size_t i = 0; i < 16; i++) {
+      rhs[i].Add(((static_cast<uint64_t>(i) + 1) << 32) + 5);
+      rhs[i].Add((static_cast<uint64_t>(i) << 16) + 5);
+    }
+    run_case(rhs, 32, 16, 16, 64, 64);
+  }
+
+  // 2. Tail hit (K = 16): RHS touches only last 16 high shards (19985..20000) & containers (3984..3999).
+  //    Galloping jumps logarithmically (~30 reads + 16 hits << linear 20,000 / 4,000 reads).
+  {
+    std::vector<RoaringBitmap> rhs(16);
+    for (size_t i = 0; i < 16; i++) {
+      rhs[i].Add(((19985ULL + i) << 32) + 5);
+      rhs[i].Add(((3984ULL + i) << 16) + 5);
+    }
+    run_case(rhs, 32, 16, 16, 200, 150);
+  }
+
+  // 3. Disjoint above max: RHS high shards > 20000 and containers > 3999 -> 0 LHS visits,
+  //    logarithmic key reads (~30 reads << linear 20,000 / 4,000 reads).
+  {
+    std::vector<RoaringBitmap> rhs(16);
+    for (size_t i = 0; i < 16; i++) {
+      rhs[i].Add(((30000ULL + i) << 32) + 5);
+      rhs[i].Add(((5000ULL + i) << 16) + 5);
+    }
+    run_case(rhs, 0, 0, 0, 80, 60);
+  }
+
+  // 4. Disjoint below min / gaps: LHS only has even high shards in [10000..30000], RHS has shards 1..16 -> 0 visits!
+  {
+    RoaringBitmap shifted_lhs;
+    for (uint64_t h = 10000; h <= 30000; h += 2) shifted_lhs.Add((h << 32) + 5);
+    std::vector<RoaringBitmap> rhs(16);
+    std::vector<const RoaringBitmap*> inputs = {&shifted_lhs};
+    for (size_t i = 0; i < 16; i++) {
+      rhs[i].Add(((static_cast<uint64_t>(i) + 1) << 32) + 5);
+      inputs.push_back(&rhs[i]);
+    }
+    uint64_t alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
+    EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAndOr, inputs), 0U);
+    EXPECT_EQ(RMTestAllocCalls().load(std::memory_order_relaxed) - alloc_before, 0U);
+    auto v1 = GetLastOpCardVisitStats();
+    EXPECT_EQ(v1.lhs_shard_visits, 0U);
+    EXPECT_LE(v1.lhs_shard_key_reads, 16U);
+    EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kDiff, inputs), shifted_lhs.Cardinality());
+    auto v2 = GetLastOpCardVisitStats();
+    EXPECT_EQ(v2.lhs_shard_visits, 0U);
+    EXPECT_LE(v2.lhs_shard_key_reads, 16U);
+  }
 }

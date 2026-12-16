@@ -446,3 +446,124 @@ TEST(BitmapComplement, DenseResultsUseRunsWhenSmaller) {
     EXPECT_LT(c->MemoryUsage(), 128u);
   }
 }
+
+TEST(BitmapComplement, LowCardinalityContiguousAndDiscreteBoundaries) {
+  auto full = Container::MakeRange(0, 65535);
+
+  // Contiguous results of size 4095, 4096, 4097 must all choose Run directly.
+  for (uint32_t card : {4095U, 4096U, 4097U}) {
+    auto gap = Container::MakeRange(static_cast<uint16_t>(card), 65535);
+    auto diff = ContainerAndNot(full, gap);
+    auto xored = ContainerXor(full, gap);
+
+    Container flipped_bs = gap.Clone();
+    flipped_bs.ConvertToBitset();
+    flipped_bs.FlipRange(0, 65535);
+
+    Container flipped_run = gap.Clone();
+    flipped_run.FlipRange(0, 65535);
+
+    std::vector<uint16_t> expected(card);
+    for (uint32_t i = 0; i < card; i++) expected[i] = static_cast<uint16_t>(i);
+
+    for (Container* c : {&diff, &xored, &flipped_bs, &flipped_run}) {
+      EXPECT_EQ(c->type, ContainerType::kRun);
+      EXPECT_EQ(c->Cardinality(), card);
+      EXPECT_EQ(ExtractAll(*c), expected);
+      size_t mem_before = c->MemoryUsage();
+      EXPECT_LT(mem_before, 128U);
+      c->Optimize();
+      EXPECT_EQ(c->type, ContainerType::kRun);
+      EXPECT_EQ(c->MemoryUsage(), mem_before);
+      c->Optimize();
+      EXPECT_EQ(c->type, ContainerType::kRun);
+      EXPECT_EQ(c->MemoryUsage(), mem_before);
+    }
+
+    if (card <= kArrayMaxSize) {
+      Container rem_bs = full.Clone();
+      rem_bs.ConvertToBitset();
+      rem_bs.RemoveRange(static_cast<uint16_t>(card), 65535);
+      EXPECT_EQ(rem_bs.type, ContainerType::kRun);
+      EXPECT_EQ(rem_bs.Cardinality(), card);
+      EXPECT_EQ(ExtractAll(rem_bs), expected);
+    }
+  }
+
+  // Discrete results (every 2nd bit): 4095 & 4096 -> Array, 4097 -> Bitset.
+  for (uint32_t card : {4095U, 4096U, 4097U}) {
+    Container discrete;
+    std::vector<uint16_t> expected;
+    expected.reserve(card);
+    for (uint32_t i = 0; i < card; i++) {
+      uint16_t v = static_cast<uint16_t>(i * 2);
+      discrete.Add(v);
+      expected.push_back(v);
+    }
+    Container complement = ContainerAndNot(full, discrete);
+    complement.ConvertToBitset();
+
+    auto diff = ContainerAndNot(full, complement);
+    auto xored = ContainerXor(full, complement);
+    Container flipped = complement.Clone();
+    flipped.FlipRange(0, 65535);
+
+    const ContainerType expected_type =
+        (card <= kArrayMaxSize) ? ContainerType::kArray : ContainerType::kBitset;
+    for (Container* c : {&diff, &xored, &flipped}) {
+      EXPECT_EQ(c->type, expected_type);
+      EXPECT_EQ(c->Cardinality(), card);
+      EXPECT_EQ(ExtractAll(*c), expected);
+      size_t mem_before = c->MemoryUsage();
+      c->Optimize();
+      EXPECT_EQ(c->type, expected_type);
+      EXPECT_EQ(c->MemoryUsage(), mem_before);
+      c->Optimize();
+      EXPECT_EQ(c->type, expected_type);
+      EXPECT_EQ(c->MemoryUsage(), mem_before);
+    }
+  }
+}
+
+TEST(BitmapContainerTest, AddRangeAndRemoveRangeNoOpPreserveRepresentationAndCapacity) {
+  // 1. Full Bitset [0..65535]: AddRange(0, 65535) adds 0 bits and preserves Bitset representation.
+  Container full_bs;
+  for (uint32_t i = 0; i < 65536; i++) full_bs.Add(static_cast<uint16_t>(i));
+  ASSERT_EQ(full_bs.type, ContainerType::kBitset);
+  ASSERT_EQ(full_bs.Cardinality(), kContainerMaxCard);
+  size_t bs_mem = full_bs.MemoryUsage();
+  EXPECT_EQ(full_bs.AddRange(0, 65535), 0U);
+  EXPECT_EQ(full_bs.type, ContainerType::kBitset);
+  EXPECT_EQ(full_bs.MemoryUsage(), bs_mem);
+  EXPECT_EQ(full_bs.AddRange(100, 50000), 0U);
+  EXPECT_EQ(full_bs.type, ContainerType::kBitset);
+  EXPECT_EQ(full_bs.MemoryUsage(), bs_mem);
+
+  // 2. Almost-full Bitset [0..65534]: first AddRange(0, 65535) adds 1 bit and converts to Run;
+  //    repeated AddRange(0, 65535) adds 0 bits and preserves Run & memory.
+  Container almost_bs;
+  for (uint32_t i = 0; i < 65535; i++) almost_bs.Add(static_cast<uint16_t>(i));
+  ASSERT_EQ(almost_bs.type, ContainerType::kBitset);
+  EXPECT_EQ(almost_bs.AddRange(0, 65535), 1U);
+  EXPECT_EQ(almost_bs.type, ContainerType::kRun);
+  EXPECT_EQ(almost_bs.Cardinality(), kContainerMaxCard);
+  size_t run_mem = almost_bs.MemoryUsage();
+  EXPECT_EQ(almost_bs.AddRange(0, 65535), 0U);
+  EXPECT_EQ(almost_bs.type, ContainerType::kRun);
+  EXPECT_EQ(almost_bs.MemoryUsage(), run_mem);
+
+  // 3. Over-allocated RunContainer: covered AddRange & disjoint RemoveRange preserve capacity.
+  Container rc;
+  rc.AddRange(100, 500);
+  rc.Add(700);
+  rc.Add(900);
+  ASSERT_EQ(rc.type, ContainerType::kRun);
+  uint16_t cap_before = rc.AsRun()->capacity;
+  size_t mem_before = rc.MemoryUsage();
+  EXPECT_EQ(rc.AddRange(150, 450), 0U);
+  EXPECT_EQ(rc.AsRun()->capacity, cap_before);
+  EXPECT_EQ(rc.MemoryUsage(), mem_before);
+  EXPECT_EQ(rc.RemoveRange(550, 650), 0U);
+  EXPECT_EQ(rc.AsRun()->capacity, cap_before);
+  EXPECT_EQ(rc.MemoryUsage(), mem_before);
+}

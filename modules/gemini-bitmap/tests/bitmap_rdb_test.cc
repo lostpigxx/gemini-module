@@ -239,10 +239,10 @@ TEST_F(BitmapRdbTest, MalformedRdbContentValidationAndTypeCallbacks) {
   EXPECT_EQ(FreeEffortBitmap2(nullptr, nullptr), 1U);
   EXPECT_GE(FreeEffortBitmap2(nullptr, &bm), 2U);
   EXPECT_EQ(BitmapMemUsage2(nullptr, nullptr, 0), 0U);
-  EXPECT_GT(BitmapMemUsage2(nullptr, &bm, 0), 0U);
   EXPECT_EQ(CopyBitmap2(nullptr, nullptr), nullptr);
   void* cp = CopyBitmap2(nullptr, &bm);
   ASSERT_NE(cp, nullptr);
+  EXPECT_GT(BitmapMemUsage2(nullptr, cp, 0), 0U);
   EXPECT_EQ(static_cast<RoaringBitmap*>(cp)->Cardinality(), 2U);
   FreeBitmap(cp);
 }
@@ -496,4 +496,131 @@ TEST_F(BitmapRdbTest, OutOfOrderAndDuplicateChunkMergeIsFastAndExact) {
   ASSERT_TRUE(ApplyBitmapChunk(&bm, chunk.data(), chunk.size()));
   EXPECT_EQ(bm.Cardinality(), expected.Cardinality());
   EXPECT_EQ(BitmapXorCard(bm, expected), 0U);
+}
+
+TEST_F(BitmapRdbTest, IncrementalDefragRespectsBudgetResumesAndHandlesMutations) {
+  struct MockBudgetDefragCtx {
+    unsigned long cursor = 0;
+    int checks_before_stop = 2;
+    int checks_in_slice = 0;
+    int alloc_calls = 0;
+  };
+
+  auto prev_alloc = RedisModule_DefragAlloc;
+  auto prev_stop = RedisModule_DefragShouldStop;
+  auto prev_get = RedisModule_DefragCursorGet;
+  auto prev_set = RedisModule_DefragCursorSet;
+
+  RedisModule_DefragAlloc = [](RedisModuleDefragCtx* ctx, void* ptr) -> void* {
+    if (ctx) reinterpret_cast<MockBudgetDefragCtx*>(ctx)->alloc_calls++;
+    return Mock_DefragAlloc(ctx, ptr);
+  };
+  RedisModule_DefragShouldStop = [](RedisModuleDefragCtx* ctx) -> int {
+    auto* c = reinterpret_cast<MockBudgetDefragCtx*>(ctx);
+    c->checks_in_slice++;
+    return (c->checks_in_slice >= c->checks_before_stop) ? 1 : 0;
+  };
+  RedisModule_DefragCursorGet = [](RedisModuleDefragCtx* ctx, unsigned long* out) -> int {
+    auto* c = reinterpret_cast<MockBudgetDefragCtx*>(ctx);
+    if (c->cursor == 0) return REDISMODULE_ERR;
+    *out = c->cursor;
+    return REDISMODULE_OK;
+  };
+  RedisModule_DefragCursorSet = [](RedisModuleDefragCtx* ctx, unsigned long cur) -> int {
+    auto* c = reinterpret_cast<MockBudgetDefragCtx*>(ctx);
+    c->cursor = cur;
+    return REDISMODULE_OK;
+  };
+
+  // Build bitmap with 80 low containers (mixed Array/Bitset/Run) + 200 high shards.
+  void* mem = RMAlloc(sizeof(RoaringBitmap));
+  auto* bm = new (mem) RoaringBitmap();
+  for (uint64_t k = 0; k < 80; k++) {
+    uint64_t base = k << 16;
+    if (k % 3 == 0) {
+      bm->Add(base + 1);
+      bm->Add(base + 10);
+    } else if (k % 3 == 1) {
+      for (uint64_t j = 0; j < 9000; j += 2) bm->Add(base + j);
+    } else {
+      bm->AddRange(base + 100, base + 5000);
+    }
+  }
+  for (uint64_t s = 1; s <= 200; s++) {
+    bm->Add((s << 32) + 5);
+    bm->AddRange((s << 32) + 70000, (s << 32) + 70500);
+  }
+
+  // Case 1: Time budget expires repeatedly -> yields, saves cursor, resumes to completion,
+  // and canonical digest matches before and after.
+  MockDigest digest_before, digest_after;
+  DigestBitmap(digest_before.Handle(), bm);
+  RoaringBitmap* expected = bm->Clone();
+
+  MockBudgetDefragCtx dctx;
+  dctx.checks_before_stop = 2;  // Yield every 32 containers
+  void* ptr = bm;
+  int slices = 0;
+  while (true) {
+    dctx.checks_in_slice = 0;
+    int rc = DefragBitmap(reinterpret_cast<RedisModuleDefragCtx*>(&dctx), nullptr, &ptr);
+    slices++;
+    ASSERT_LT(slices, 100);
+    if (rc == 0) break;
+    EXPECT_NE(dctx.cursor, 0UL);
+  }
+  EXPECT_GT(slices, 5);
+  bm = static_cast<RoaringBitmap*>(ptr);
+  EXPECT_EQ(bm->Cardinality(), expected->Cardinality());
+  EXPECT_EQ(BitmapXorCard(*bm, *expected), 0U);
+  DigestBitmap(digest_after.Handle(), bm);
+  EXPECT_EQ(digest_before.bytes, digest_after.bytes);
+  FreeBitmap(expected);
+
+  // Case 2: Delete shards & containers between defrag slices (including around cursor).
+  MockBudgetDefragCtx dctx2;
+  dctx2.checks_before_stop = 1;  // Yield every 16 containers
+  ptr = bm;
+  slices = 0;
+  bool mutated_low = false;
+  bool mutated_high = false;
+  while (true) {
+    dctx2.checks_in_slice = 0;
+    int rc = DefragBitmap(reinterpret_cast<RedisModuleDefragCtx*>(&dctx2), nullptr, &ptr);
+    bm = static_cast<RoaringBitmap*>(ptr);
+    slices++;
+    ASSERT_LT(slices, 200);
+    if (rc == 0) break;
+
+    if (!mutated_low && slices == 2) {
+      // Remove several low containers around where cursor is resuming.
+      bm->RemoveRange(20ULL << 16, (50ULL << 16) - 1);
+      mutated_low = true;
+    }
+    if (!mutated_high && slices == 5) {
+      // Delete a swath of high shards right across the cursor position and add a new high shard.
+      bm->RemoveRange(10ULL << 32, (150ULL << 32) - 1);
+      bm->Add((500ULL << 32) + 42);
+      mutated_high = true;
+    }
+  }
+  EXPECT_TRUE(mutated_low);
+  EXPECT_TRUE(mutated_high);
+  EXPECT_TRUE(bm->Contains((500ULL << 32) + 42));
+  EXPECT_FALSE(bm->Contains((50ULL << 32) + 5));
+  EXPECT_TRUE(bm->Contains((180ULL << 32) + 5));
+
+  // Verify final bitmap digest matches a clean clone.
+  RoaringBitmap* clone = bm->Clone();
+  MockDigest d_final, d_clone;
+  DigestBitmap(d_final.Handle(), bm);
+  DigestBitmap(d_clone.Handle(), clone);
+  EXPECT_EQ(d_final.bytes, d_clone.bytes);
+  FreeBitmap(clone);
+  FreeBitmap(bm);
+
+  RedisModule_DefragAlloc = prev_alloc;
+  RedisModule_DefragShouldStop = prev_stop;
+  RedisModule_DefragCursorGet = prev_get;
+  RedisModule_DefragCursorSet = prev_set;
 }

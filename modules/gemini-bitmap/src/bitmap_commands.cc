@@ -119,6 +119,68 @@ bool OpenBitmapWrite(RedisModuleCtx* ctx, RedisModuleString* key_name, bool crea
   return true;
 }
 
+void NotifyKeyDel(RedisModuleCtx* ctx, RedisModuleString* key_name) {
+  if (RedisModule_NotifyKeyspaceEvent) {
+    RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_GENERIC, "del", key_name);
+  }
+}
+
+void SignalModified(RedisModuleCtx* ctx, RedisModuleString* key_name) {
+  if (RedisModule_SignalModifiedKey) {
+    RedisModule_SignalModifiedKey(ctx, key_name);
+  }
+}
+
+// Unified overwrite/delete path for RB.OP and RB.IMPORT.
+// Takes ownership of `res` (destroys it if empty or on error).
+// When an existing key is removed (either deleted because the new result is empty,
+// or overwritten with a new bitmap), the old key handle is closed and a generic
+// "del" keyspace notification is emitted BEFORE installing the new bitmap so
+// listeners (such as Search and TimeSeries) never observe the new type on delete.
+bool StoreOrDeleteBitmapKey(RedisModuleCtx* ctx, RedisModuleString* key_name, RoaringBitmap* res,
+                            const char* err_msg, bool* out_changed = nullptr) {
+  const bool has_value = (res != nullptr && !res->Empty());
+  if (!has_value && res != nullptr) {
+    DestroyBitmap(res);
+    res = nullptr;
+  }
+
+  auto* key = static_cast<RedisModuleKey*>(
+      RedisModule_OpenKey(ctx, key_name, REDISMODULE_READ | REDISMODULE_WRITE));
+  const bool existed = (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY);
+  if (existed) {
+    RedisModule_DeleteKey(key);
+  }
+
+  if (!has_value) {
+    RedisModule_CloseKey(key);
+    if (existed) {
+      NotifyKeyDel(ctx, key_name);
+      SignalModified(ctx, key_name);
+    }
+    if (out_changed) *out_changed = existed;
+    return true;
+  }
+
+  if (existed) {
+    RedisModule_CloseKey(key);
+    NotifyKeyDel(ctx, key_name);
+    key = static_cast<RedisModuleKey*>(
+        RedisModule_OpenKey(ctx, key_name, REDISMODULE_READ | REDISMODULE_WRITE));
+  }
+  if (RedisModule_ModuleTypeSetValue(key, BitmapModuleType, res) != REDISMODULE_OK) {
+    DestroyBitmap(res);
+    RedisModule_CloseKey(key);
+    if (existed) SignalModified(ctx, key_name);
+    RedisModule_ReplyWithError(ctx, err_msg);
+    return false;
+  }
+  RedisModule_CloseKey(key);
+  SignalModified(ctx, key_name);
+  if (out_changed) *out_changed = true;
+  return true;
+}
+
 bool ParseOpType(RedisModuleString* s, bool allow_not, BitmapOpType* out) {
   auto sv = StrView(s);
   if (MatchCI(sv, "AND")) { *out = BitmapOpType::kAnd; return true; }
@@ -141,7 +203,8 @@ bool ParseOpType(RedisModuleString* s, bool allow_not, BitmapOpType* out) {
 // Group by offset while preserving duplicate order. Record intermediate
 // replies in argument order and merge only the net changes into the bitmap.
 template <class Offset, class Next>
-uint64_t ApplyBatch(RoaringBitmap& bm, size_t count, Offset offset, Next next) {
+uint64_t ApplyBatch(RoaringBitmap& bm, size_t count, Offset offset, Next next,
+                    bool* out_net_changed = nullptr) {
   std::vector<size_t> order(count);
   for (size_t i = 0; i < count; ++i) order[i] = i;
   std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return offset(a) < offset(b); });
@@ -157,6 +220,7 @@ uint64_t ApplyBatch(RoaringBitmap& bm, size_t count, Offset offset, Next next) {
     } while (i < count && offset(order[i]) == off);
     if (initial != bit) changes.push_back(off);
   }
+  if (out_net_changed) *out_net_changed = !changes.empty();
   bm.FlipSorted(changes);
   return changed;
 }
@@ -183,7 +247,10 @@ int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   uint64_t added = vals.size() == 1 ? bm->Add(vals.front()) :
       ApplyBatch(*bm, vals.size(), [&](size_t i) { return vals[i]; }, [](size_t, bool) { return true; });
   RedisModule_CloseKey(key);
-  if (added > 0) RedisModule_ReplicateVerbatim(ctx);
+  if (added > 0) {
+    SignalModified(ctx, argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   ReplyU64(ctx, added);
   return REDISMODULE_OK;
 }
@@ -213,11 +280,17 @@ int CmdRem(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   uint64_t removed = vals.size() == 1 ? bm->Remove(vals.front()) :
       ApplyBatch(*bm, vals.size(), [&](size_t i) { return vals[i]; }, [](size_t, bool) { return false; });
-  if (bm->Empty()) {
+  bool deleted = false;
+  if (removed > 0 && bm->Empty()) {
     RedisModule_DeleteKey(key);
+    deleted = true;
   }
   RedisModule_CloseKey(key);
-  if (removed > 0) RedisModule_ReplicateVerbatim(ctx);
+  if (deleted) NotifyKeyDel(ctx, argv[1]);
+  if (removed > 0) {
+    SignalModified(ctx, argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   ReplyU64(ctx, removed);
   return REDISMODULE_OK;
 }
@@ -248,28 +321,83 @@ int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   RedisModuleKey* key = nullptr;
   RoaringBitmap* bm = nullptr;
-  if (!OpenBitmapWrite(ctx, argv[1], any_one, &key, &bm)) return REDISMODULE_OK;
-  if (!bm) {
+  if (!OpenBitmapWrite(ctx, argv[1], false, &key, &bm)) return REDISMODULE_OK;
+  if (!bm && !any_one) {
     RedisModule_CloseKey(key);
     return RedisModule_ReplyWithLongLong(ctx, 0);
   }
 
   if (pairs.size() == 1) {
+    if (!bm) {
+      // pairs[0].bit == 1 because !any_one returned above.
+      void* mem = RMAlloc(sizeof(RoaringBitmap));
+      auto* created = new (mem) RoaringBitmap();
+      created->Add(pairs[0].off);
+      if (RedisModule_ModuleTypeSetValue(key, BitmapModuleType, created) != REDISMODULE_OK) {
+        DestroyBitmap(created);
+        RedisModule_CloseKey(key);
+        return RedisModule_ReplyWithError(ctx, "ERR failed to create bitmap key");
+      }
+      RedisModule_CloseKey(key);
+      SignalModified(ctx, argv[1]);
+      RedisModule_ReplicateVerbatim(ctx);
+      return RedisModule_ReplyWithLongLong(ctx, 0);
+    }
     bool prev = bm->Contains(pairs[0].off);
     bool changed = false;
     if (pairs[0].bit == 1) changed = bm->Add(pairs[0].off);
     else changed = bm->Remove(pairs[0].off);
-    if (bm->Empty()) RedisModule_DeleteKey(key);
+    bool deleted = false;
+    if (changed && bm->Empty()) {
+      RedisModule_DeleteKey(key);
+      deleted = true;
+    }
     RedisModule_CloseKey(key);
-    if (changed) RedisModule_ReplicateVerbatim(ctx);
+    if (deleted) NotifyKeyDel(ctx, argv[1]);
+    if (changed) {
+      SignalModified(ctx, argv[1]);
+      RedisModule_ReplicateVerbatim(ctx);
+    }
     return RedisModule_ReplyWithLongLong(ctx, prev ? 1 : 0);
   }
 
+  bool net_changed = false;
+  if (!bm) {
+    void* mem = RMAlloc(sizeof(RoaringBitmap));
+    auto* created = new (mem) RoaringBitmap();
+    uint64_t changed_cnt = ApplyBatch(*created, pairs.size(), [&](size_t i) { return pairs[i].off; },
+                                      [&](size_t i, bool) { return pairs[i].bit != 0; }, &net_changed);
+    if (!net_changed || created->Empty()) {
+      DestroyBitmap(created);
+      RedisModule_CloseKey(key);
+      ReplyU64(ctx, changed_cnt);
+      return REDISMODULE_OK;
+    }
+    if (RedisModule_ModuleTypeSetValue(key, BitmapModuleType, created) != REDISMODULE_OK) {
+      DestroyBitmap(created);
+      RedisModule_CloseKey(key);
+      return RedisModule_ReplyWithError(ctx, "ERR failed to create bitmap key");
+    }
+    RedisModule_CloseKey(key);
+    SignalModified(ctx, argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+    ReplyU64(ctx, changed_cnt);
+    return REDISMODULE_OK;
+  }
+
   uint64_t changed_cnt = ApplyBatch(*bm, pairs.size(), [&](size_t i) { return pairs[i].off; },
-                                    [&](size_t i, bool) { return pairs[i].bit != 0; });
-  if (bm->Empty()) RedisModule_DeleteKey(key);
+                                    [&](size_t i, bool) { return pairs[i].bit != 0; }, &net_changed);
+  bool deleted = false;
+  if (net_changed && bm->Empty()) {
+    RedisModule_DeleteKey(key);
+    deleted = true;
+  }
   RedisModule_CloseKey(key);
-  if (changed_cnt > 0) RedisModule_ReplicateVerbatim(ctx);
+  if (deleted) NotifyKeyDel(ctx, argv[1]);
+  if (net_changed) {
+    SignalModified(ctx, argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   ReplyU64(ctx, changed_cnt);
   return REDISMODULE_OK;
 }
@@ -291,26 +419,84 @@ int CmdFlip(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   RedisModuleKey* key = nullptr;
   RoaringBitmap* bm = nullptr;
-  if (!OpenBitmapWrite(ctx, argv[1], true, &key, &bm)) return REDISMODULE_OK;
+  if (!OpenBitmapWrite(ctx, argv[1], false, &key, &bm)) return REDISMODULE_OK;
 
   if (vals.size() == 1) {
+    if (!bm) {
+      void* mem = RMAlloc(sizeof(RoaringBitmap));
+      auto* created = new (mem) RoaringBitmap();
+      created->Add(vals[0]);
+      if (RedisModule_ModuleTypeSetValue(key, BitmapModuleType, created) != REDISMODULE_OK) {
+        DestroyBitmap(created);
+        RedisModule_CloseKey(key);
+        return RedisModule_ReplyWithError(ctx, "ERR failed to create bitmap key");
+      }
+      RedisModule_CloseKey(key);
+      SignalModified(ctx, argv[1]);
+      RedisModule_ReplicateVerbatim(ctx);
+      return RedisModule_ReplyWithLongLong(ctx, 1);
+    }
     bool now_set = bm->Flip(vals[0]);
-    if (bm->Empty()) RedisModule_DeleteKey(key);
+    bool deleted = false;
+    if (bm->Empty()) {
+      RedisModule_DeleteKey(key);
+      deleted = true;
+    }
     RedisModule_CloseKey(key);
+    if (deleted) NotifyKeyDel(ctx, argv[1]);
+    SignalModified(ctx, argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
     return RedisModule_ReplyWithLongLong(ctx, now_set ? 1 : 0);
   }
 
   std::vector<uint8_t> replies(vals.size());
-  ApplyBatch(*bm, vals.size(), [&](size_t i) { return vals[i]; }, [&](size_t i, bool prev) {
-    replies[i] = !prev;
-    return !prev;
-  });
+  bool net_changed = false;
+  if (!bm) {
+    void* mem = RMAlloc(sizeof(RoaringBitmap));
+    auto* created = new (mem) RoaringBitmap();
+    ApplyBatch(*created, vals.size(), [&](size_t i) { return vals[i]; },
+               [&](size_t i, bool prev) {
+                 replies[i] = !prev;
+                 return !prev;
+               },
+               &net_changed);
+    if (!net_changed || created->Empty()) {
+      DestroyBitmap(created);
+      RedisModule_CloseKey(key);
+    } else {
+      if (RedisModule_ModuleTypeSetValue(key, BitmapModuleType, created) != REDISMODULE_OK) {
+        DestroyBitmap(created);
+        RedisModule_CloseKey(key);
+        return RedisModule_ReplyWithError(ctx, "ERR failed to create bitmap key");
+      }
+      RedisModule_CloseKey(key);
+      SignalModified(ctx, argv[1]);
+      RedisModule_ReplicateVerbatim(ctx);
+    }
+    RedisModule_ReplyWithArray(ctx, static_cast<long>(vals.size()));
+    for (auto bit : replies) RedisModule_ReplyWithLongLong(ctx, bit);
+    return REDISMODULE_OK;
+  }
+
+  ApplyBatch(*bm, vals.size(), [&](size_t i) { return vals[i]; },
+             [&](size_t i, bool prev) {
+               replies[i] = !prev;
+               return !prev;
+             },
+             &net_changed);
+  bool deleted = false;
+  if (net_changed && bm->Empty()) {
+    RedisModule_DeleteKey(key);
+    deleted = true;
+  }
+  RedisModule_CloseKey(key);
+  if (deleted) NotifyKeyDel(ctx, argv[1]);
+  if (net_changed) {
+    SignalModified(ctx, argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   RedisModule_ReplyWithArray(ctx, static_cast<long>(vals.size()));
   for (auto bit : replies) RedisModule_ReplyWithLongLong(ctx, bit);
-  if (bm->Empty()) RedisModule_DeleteKey(key);
-  RedisModule_CloseKey(key);
-  RedisModule_ReplicateVerbatim(ctx);
   return REDISMODULE_OK;
 }
 
@@ -340,7 +526,10 @@ int CmdSetRange(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   uint64_t added = bm->AddRange(start, end);
   RedisModule_CloseKey(key);
-  if (added > 0) RedisModule_ReplicateVerbatim(ctx);
+  if (added > 0) {
+    SignalModified(ctx, argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   ReplyU64(ctx, added);
   return REDISMODULE_OK;
 }
@@ -367,9 +556,17 @@ int CmdClearRange(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   uint64_t removed = bm->RemoveRange(start, end);
-  if (bm->Empty()) RedisModule_DeleteKey(key);
+  bool deleted = false;
+  if (removed > 0 && bm->Empty()) {
+    RedisModule_DeleteKey(key);
+    deleted = true;
+  }
   RedisModule_CloseKey(key);
-  if (removed > 0) RedisModule_ReplicateVerbatim(ctx);
+  if (deleted) NotifyKeyDel(ctx, argv[1]);
+  if (removed > 0) {
+    SignalModified(ctx, argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   ReplyU64(ctx, removed);
   return REDISMODULE_OK;
 }
@@ -396,8 +593,14 @@ int CmdFlipRange(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   bm->FlipRange(start, end);
   uint64_t new_card = bm->Cardinality();
-  if (bm->Empty()) RedisModule_DeleteKey(key);
+  bool deleted = false;
+  if (bm->Empty()) {
+    RedisModule_DeleteKey(key);
+    deleted = true;
+  }
   RedisModule_CloseKey(key);
+  if (deleted) NotifyKeyDel(ctx, argv[1]);
+  SignalModified(ctx, argv[1]);
   RedisModule_ReplicateVerbatim(ctx);
   ReplyU64(ctx, new_card);
   return REDISMODULE_OK;
@@ -815,29 +1018,16 @@ int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   RoaringBitmap* res = BitmapMultiOp(op, inputs, not_start, not_end);
   uint64_t card = res->Cardinality();
-
-  auto* dst_key = static_cast<RedisModuleKey*>(
-      RedisModule_OpenKey(ctx, argv[2], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (card == 0) {
-    DestroyBitmap(res);
-    RedisModule_DeleteKey(dst_key);
-    RedisModule_CloseKey(dst_key);
-  } else {
-    if (GetBitmapConfig().auto_optimize_on_op.load(std::memory_order_relaxed)) {
-      res->Optimize();
-    }
-    if (RedisModule_KeyType(dst_key) != REDISMODULE_KEYTYPE_EMPTY) {
-      RedisModule_DeleteKey(dst_key);
-    }
-    if (RedisModule_ModuleTypeSetValue(dst_key, BitmapModuleType, res) != REDISMODULE_OK) {
-      DestroyBitmap(res);
-      RedisModule_CloseKey(dst_key);
-      return RedisModule_ReplyWithError(ctx, "ERR failed to store destination bitmap");
-    }
-    RedisModule_CloseKey(dst_key);
+  if (card > 0 && GetBitmapConfig().auto_optimize_on_op.load(std::memory_order_relaxed)) {
+    res->Optimize();
   }
 
-  RedisModule_ReplicateVerbatim(ctx);
+  bool changed = false;
+  if (!StoreOrDeleteBitmapKey(ctx, argv[2], res, "ERR failed to store destination bitmap", &changed)) {
+    return REDISMODULE_OK;
+  }
+
+  if (changed) RedisModule_ReplicateVerbatim(ctx);
   GetBitmapMetrics().ops_executed.fetch_add(1, std::memory_order_relaxed);
   ReplyU64(ctx, card);
   return REDISMODULE_OK;
@@ -863,10 +1053,11 @@ int CmdOptimize(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return REDISMODULE_OK;
   }
 
-  size_t before = bm->MemoryUsage();
-  bm->Optimize();
-  size_t after = bm->MemoryUsage();
+  size_t before = bm->MemoryUsage(true);
+  bool changed = bm->Optimize();
+  size_t after = bm->MemoryUsage(true);
   RedisModule_CloseKey(key);
+  if (changed) SignalModified(ctx, argv[1]);
   GetBitmapMetrics().optimizes_executed.fetch_add(1, std::memory_order_relaxed);
 
   RedisModule_ReplyWithArray(ctx, 2);
@@ -884,7 +1075,7 @@ int CmdStat(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!OpenBitmapRead(ctx, argv[1], &bm)) return REDISMODULE_OK;
   if (!bm) return RedisModule_ReplyWithNull(ctx);
 
-  BitmapStat st = bm->GetStat();
+  BitmapStat st = bm->GetStat(true);
   long pairs = st.has_min_max ? 9 : 7;
   RedisModule_ReplyWithMap(ctx, pairs);
   RedisModule_ReplyWithSimpleString(ctx, "cardinality");
@@ -892,15 +1083,15 @@ int CmdStat(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_ReplyWithSimpleString(ctx, "bit_width");
   RedisModule_ReplyWithLongLong(ctx, st.bit_width);
   RedisModule_ReplyWithSimpleString(ctx, "num_shards");
-  RedisModule_ReplyWithLongLong(ctx, st.num_shards);
+  ReplyU64(ctx, st.num_shards);
   RedisModule_ReplyWithSimpleString(ctx, "containers_array");
-  RedisModule_ReplyWithLongLong(ctx, st.containers_array);
+  ReplyU64(ctx, st.containers_array);
   RedisModule_ReplyWithSimpleString(ctx, "containers_bitset");
-  RedisModule_ReplyWithLongLong(ctx, st.containers_bitset);
+  ReplyU64(ctx, st.containers_bitset);
   RedisModule_ReplyWithSimpleString(ctx, "containers_run");
-  RedisModule_ReplyWithLongLong(ctx, st.containers_run);
+  ReplyU64(ctx, st.containers_run);
   RedisModule_ReplyWithSimpleString(ctx, "memory_bytes");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(st.memory_bytes));
+  ReplyU64(ctx, static_cast<uint64_t>(st.memory_bytes));
   if (st.has_min_max) {
     RedisModule_ReplyWithSimpleString(ctx, "min");
     ReplyU64(ctx, st.min_val);
@@ -935,25 +1126,12 @@ int CmdImport(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR invalid or corrupted bitmap payload");
   }
 
-  auto* key = static_cast<RedisModuleKey*>(
-      RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (bm->Empty()) {
-    DestroyBitmap(bm);
-    RedisModule_DeleteKey(key);
-    RedisModule_CloseKey(key);
-  } else {
-    if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
-      RedisModule_DeleteKey(key);
-    }
-    if (RedisModule_ModuleTypeSetValue(key, BitmapModuleType, bm) != REDISMODULE_OK) {
-      DestroyBitmap(bm);
-      RedisModule_CloseKey(key);
-      return RedisModule_ReplyWithError(ctx, "ERR failed to import bitmap");
-    }
-    RedisModule_CloseKey(key);
+  bool changed = false;
+  if (!StoreOrDeleteBitmapKey(ctx, argv[1], bm, "ERR failed to import bitmap", &changed)) {
+    return REDISMODULE_OK;
   }
 
-  RedisModule_ReplicateVerbatim(ctx);
+  if (changed) RedisModule_ReplicateVerbatim(ctx);
   GetBitmapMetrics().imports_executed.fetch_add(1, std::memory_order_relaxed);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
@@ -963,19 +1141,48 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc != 3) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
 
-  RedisModuleKey* key = nullptr;
-  RoaringBitmap* bm = nullptr;
-  if (!OpenBitmapWrite(ctx, argv[1], true, &key, &bm)) return REDISMODULE_OK;
-
   auto sv = StrView(argv[2]);
-  if (!ApplyBitmapChunk(bm, sv.data(), sv.size())) {
-    if (bm->Empty()) RedisModule_DeleteKey(key);
-    RedisModule_CloseKey(key);
+  DecodedBitmapChunk chunk;
+  if (!DecodeBitmapChunk(sv.data(), sv.size(), &chunk)) {
     return RedisModule_ReplyWithError(ctx, "ERR invalid bitmap chunk");
   }
-  if (bm->Empty()) RedisModule_DeleteKey(key);
+
+  RedisModuleKey* key = nullptr;
+  RoaringBitmap* bm = nullptr;
+  if (!OpenBitmapWrite(ctx, argv[1], false, &key, &bm)) return REDISMODULE_OK;
+
+  bool modified = false;
+  bool deleted = false;
+  if (!bm) {
+    if (!chunk.records.empty()) {
+      void* mem = RMAlloc(sizeof(RoaringBitmap));
+      auto* created = new (mem) RoaringBitmap();
+      ApplyDecodedBitmapChunk(created, &chunk);
+      if (created->Empty()) {
+        DestroyBitmap(created);
+      } else {
+        if (RedisModule_ModuleTypeSetValue(key, BitmapModuleType, created) != REDISMODULE_OK) {
+          DestroyBitmap(created);
+          RedisModule_CloseKey(key);
+          return RedisModule_ReplyWithError(ctx, "ERR failed to create bitmap key");
+        }
+        modified = true;
+      }
+    }
+  } else if (chunk.reset || !chunk.records.empty()) {
+    modified = ApplyDecodedBitmapChunk(bm, &chunk);
+    if (modified && bm->Empty()) {
+      RedisModule_DeleteKey(key);
+      deleted = true;
+    }
+  }
+
   RedisModule_CloseKey(key);
-  RedisModule_ReplicateVerbatim(ctx);
+  if (deleted) NotifyKeyDel(ctx, argv[1]);
+  if (modified) {
+    SignalModified(ctx, argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   GetBitmapMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }

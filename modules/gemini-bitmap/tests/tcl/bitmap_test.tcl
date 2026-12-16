@@ -48,6 +48,14 @@ proc redis_read_reply_typed {fd} {
       }
       return [list "*" $result]
     }
+    ">" {
+      set count $data
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [lindex [redis_read_reply_typed $fd] 1]
+      }
+      return [list ">" $result]
+    }
     "%" {
       set count [expr {$data * 2}]
       set result {}
@@ -580,8 +588,200 @@ assert_eq "Large multi-bitset card" [redis_command $fd RB.CARD bm_large] "49200"
 set large_export [redis_command $fd RB.EXPORT bm_large]
 assert_eq "Large multi-bitset export > 96KB" [expr {[string length $large_export] > 98304}] "1"
 
+# 5e. Issue #103 regressions:
+# - #3: Contiguous 4096-bit complement chooses Run directly (no Array expansion)
+redis_command $fd RB.SETRANGE bm_gap4096 4096 65535
+assert_eq "NOT 4096 contiguous card" [redis_command $fd RB.OP NOT bm_not4096 bm_gap4096 MAX 65535] "4096"
+set st4096 [redis_command $fd RB.STAT bm_not4096]
+assert_eq "NOT 4096 uses Run container" [dict get $st4096 containers_run] "1"
+assert_eq "NOT 4096 uses 0 Array containers" [dict get $st4096 containers_array] "0"
+assert_eq "NOT 4096 memory is compact (< 256B)" [expr {[dict get $st4096 memory_bytes] < 256}] "1"
+redis_command $fd RB.OPTIMIZE bm_not4096
+set opt4096 [redis_command $fd RB.OPTIMIZE bm_not4096]
+assert_eq "NOT 4096 repeated OPTIMIZE is idempotent" [lindex $opt4096 0] [lindex $opt4096 1]
+
+# - #6: No-op & error writes must not abort WATCH, while real writes & representation-changing OPTIMIZE do
+set fd_watch [redis_connect 127.0.0.1 $port]
+redis_command $fd RB.ADD bm_watch 1 2 3
+redis_command $fd_watch WATCH bm_watch
+assert_eq "WATCH no-op RB.ADD" [redis_command $fd RB.ADD bm_watch 1] "0"
+assert_eq "WATCH no-op RB.REM" [redis_command $fd RB.REM bm_watch 99] "0"
+assert_eq "WATCH no-op RB.SET" [redis_command $fd RB.SET bm_watch 1 1] "1"
+assert_eq "WATCH no-op RB.FLIP self-cancel" [redis_command $fd RB.FLIP bm_watch 50 50] {1 0}
+assert_err "WATCH bad RB.LOADCHUNK errors" {redis_command $fd RB.LOADCHUNK bm_watch badchunk} "*invalid bitmap chunk*"
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH survives no-ops & invalid LOADCHUNK" [redis_command $fd_watch EXEC] "PONG"
+
+# Representation-changing OPTIMIZE invalidates WATCH; subsequent idempotent OPTIMIZE does not
+redis_command $fd_watch WATCH bm_watch
+redis_command $fd RB.OPTIMIZE bm_watch
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH invalidated by changing OPTIMIZE" [redis_command $fd_watch EXEC] "(nil)"
+
+redis_command $fd_watch WATCH bm_watch
+redis_command $fd RB.OPTIMIZE bm_watch
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH survives idempotent OPTIMIZE" [redis_command $fd_watch EXEC] "PONG"
+
+# Real write invalidates WATCH
+redis_command $fd_watch WATCH bm_watch
+assert_eq "WATCH real RB.ADD" [redis_command $fd RB.ADD bm_watch 4] "1"
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH invalidated by real RB.ADD" [redis_command $fd_watch EXEC] "(nil)"
+
+# - Round-2 P2 #1: RB.SETRANGE on full Bitset preserves representation & WATCH / CLIENT TRACKING;
+#   first conversion (0..65534 -> 0..65535) notifies WATCH & CLIENT TRACKING; repeated call is a no-op.
+set fd_track [redis_connect 127.0.0.1 $port]
+redis_command $fd_track HELLO 3
+redis_command $fd_track CLIENT TRACKING ON
+
+proc check_tracking_invalidated {fd_t expected_key} {
+  # Send PING; if an invalidation push arrived before PING, read push(es) then PONG.
+  set cmd "*1\r\n\$4\r\nPING\r\n"
+  puts -nonewline $fd_t $cmd
+  flush $fd_t
+  set got_inval 0
+  while {1} {
+    set rep [redis_read_reply_typed $fd_t]
+    set t [lindex $rep 0]
+    set v [lindex $rep 1]
+    if {$t eq ">"} {
+      if {[lindex $v 0] eq "invalidate" && [lsearch -exact [lindex $v 1] $expected_key] >= 0} {
+        set got_inval 1
+      }
+    } elseif {$t eq "+" && $v eq "PONG"} {
+      break
+    }
+  }
+  return $got_inval
+}
+
+# Build full Bitset [0..65535] via RB.ADD
+for {set base 0} {$base < 65535} {incr base 4096} {
+  set batch [list RB.ADD bm_full_bs]
+  set hi [expr {min($base + 4096, 65535)}]
+  for {set v $base} {$v < $hi} {incr v} { lappend batch $v }
+  redis_command $fd {*}$batch
+}
+redis_command $fd RB.ADD bm_full_bs 65535
+set exp_full_before [redis_command $fd_track RB.EXPORT bm_full_bs]
+set st_full_before [redis_command $fd_track RB.STAT bm_full_bs]
+assert_eq "full_bs starts as Bitset" [dict get $st_full_before containers_bitset] "1"
+redis_command $fd_watch WATCH bm_full_bs
+assert_eq "SETRANGE full Bitset returns 0" [redis_command $fd RB.SETRANGE bm_full_bs 0 65535] "0"
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH survives no-op SETRANGE on full Bitset" [redis_command $fd_watch EXEC] "PONG"
+assert_eq "CLIENT TRACKING no invalidation on no-op SETRANGE full Bitset" \
+    [check_tracking_invalidated $fd_track bm_full_bs] "0"
+assert_eq "full_bs export unchanged after no-op SETRANGE" \
+    [string length [redis_command $fd RB.EXPORT bm_full_bs]] [string length $exp_full_before]
+assert_eq "full_bs remains Bitset after no-op SETRANGE" \
+    [dict get [redis_command $fd RB.STAT bm_full_bs] containers_bitset] "1"
+
+# Almost-full Bitset [0..65534]: first SETRANGE 0 65535 converts to Run & notifies WATCH + TRACKING;
+# second SETRANGE 0 65535 is a no-op and does NOT notify.
+for {set base 0} {$base < 65535} {incr base 4096} {
+  set batch [list RB.ADD bm_almost_bs]
+  set hi [expr {min($base + 4096, 65535)}]
+  for {set v $base} {$v < $hi} {incr v} { lappend batch $v }
+  redis_command $fd {*}$batch
+}
+redis_command $fd_track RB.EXPORT bm_almost_bs
+redis_command $fd_watch WATCH bm_almost_bs
+assert_eq "SETRANGE almost-full Bitset adds 1" [redis_command $fd RB.SETRANGE bm_almost_bs 0 65535] "1"
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH aborted by converting SETRANGE" [redis_command $fd_watch EXEC] "(nil)"
+assert_eq "CLIENT TRACKING invalidated by converting SETRANGE" \
+    [check_tracking_invalidated $fd_track bm_almost_bs] "1"
+assert_eq "almost_bs converted to Run" [dict get [redis_command $fd RB.STAT bm_almost_bs] containers_run] "1"
+
+# Repeat SETRANGE on already-full Run: must NOT notify WATCH or TRACKING
+redis_command $fd_track RB.EXPORT bm_almost_bs
+redis_command $fd_watch WATCH bm_almost_bs
+assert_eq "Repeated SETRANGE on full Run returns 0" [redis_command $fd RB.SETRANGE bm_almost_bs 0 65535] "0"
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH survives repeated SETRANGE on full Run" [redis_command $fd_watch EXEC] "PONG"
+assert_eq "CLIENT TRACKING no invalidation on repeated SETRANGE" \
+    [check_tracking_invalidated $fd_track bm_almost_bs] "0"
+
+# - Round-2 P2 #3: RB.LOADCHUNK duplicate append vs partial add vs reset vs delete-empty
+redis_command $fd RB.ADD bm_chunk_w 7
+redis_command $fd EXPIRE bm_chunk_w 500
+set ttl_before [redis_command $fd PEXPIRETIME bm_chunk_w]
+set chunk_dup_7 [binary format H* "474d424d01000000000000000000000700"]
+set chunk_part_7_8 [binary format H* "474d424d010000000000000000010007000800"]
+set chunk_reset_9 [binary format H* "474d424d01010000000000000000000900"]
+set chunk_reset_empty [binary format H* "474d424d0101"]
+
+# 1) Duplicate append (non-reset subset) must NOT abort WATCH or invalidate tracking, and keeps TTL
+for {set r 0} {$r < 2} {incr r} {
+  redis_command $fd_track RB.EXPORT bm_chunk_w
+  redis_command $fd_watch WATCH bm_chunk_w
+  assert_eq "LOADCHUNK duplicate append OK ($r)" [redis_command $fd RB.LOADCHUNK bm_chunk_w $chunk_dup_7] "OK"
+  redis_command $fd_watch MULTI
+  redis_command $fd_watch PING
+  assert_eq "WATCH survives duplicate LOADCHUNK ($r)" [redis_command $fd_watch EXEC] "PONG"
+  assert_eq "TRACKING no invalidation on duplicate LOADCHUNK ($r)" \
+      [check_tracking_invalidated $fd_track bm_chunk_w] "0"
+}
+assert_eq "Duplicate LOADCHUNK preserves PEXPIRETIME" [redis_command $fd PEXPIRETIME bm_chunk_w] $ttl_before
+
+# 2) Partial new append (7 + 8) MUST abort WATCH and invalidate tracking
+redis_command $fd_track RB.EXPORT bm_chunk_w
+redis_command $fd_watch WATCH bm_chunk_w
+assert_eq "LOADCHUNK partial add OK" [redis_command $fd RB.LOADCHUNK bm_chunk_w $chunk_part_7_8] "OK"
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH aborted by partial LOADCHUNK" [redis_command $fd_watch EXEC] "(nil)"
+assert_eq "TRACKING invalidated by partial LOADCHUNK" [check_tracking_invalidated $fd_track bm_chunk_w] "1"
+assert_eq "LOADCHUNK partial add card" [redis_command $fd RB.CARD bm_chunk_w] "2"
+
+# 3) Reset chunk MUST abort WATCH and invalidate tracking
+redis_command $fd_track RB.EXPORT bm_chunk_w
+redis_command $fd_watch WATCH bm_chunk_w
+assert_eq "LOADCHUNK reset OK" [redis_command $fd RB.LOADCHUNK bm_chunk_w $chunk_reset_9] "OK"
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH aborted by reset LOADCHUNK" [redis_command $fd_watch EXEC] "(nil)"
+assert_eq "TRACKING invalidated by reset LOADCHUNK" [check_tracking_invalidated $fd_track bm_chunk_w] "1"
+assert_eq "LOADCHUNK reset card" [redis_command $fd RB.CARD bm_chunk_w] "1"
+
+# 4) Reset-empty chunk MUST delete key, abort WATCH, and invalidate tracking
+redis_command $fd_track RB.EXPORT bm_chunk_w
+redis_command $fd_watch WATCH bm_chunk_w
+assert_eq "LOADCHUNK reset-empty OK" [redis_command $fd RB.LOADCHUNK bm_chunk_w $chunk_reset_empty] "OK"
+redis_command $fd_watch MULTI
+redis_command $fd_watch PING
+assert_eq "WATCH aborted by reset-empty LOADCHUNK" [redis_command $fd_watch EXEC] "(nil)"
+assert_eq "TRACKING invalidated by reset-empty LOADCHUNK" [check_tracking_invalidated $fd_track bm_chunk_w] "1"
+assert_eq "LOADCHUNK reset-empty deletes key" [redis_command $fd EXISTS bm_chunk_w] "0"
+
+close $fd_track
+close $fd_watch
+
+# - #8: RB.STAT memory_bytes closely tracks MEMORY USAGE across small Run containers
+redis_command $fd RB.SETRANGE bm_mem_runs 0 6553599
+set st_mem [redis_command $fd RB.STAT bm_mem_runs]
+set mem_usage [redis_command $fd MEMORY USAGE bm_mem_runs]
+assert_eq "MEMORY USAGE >= RB.STAT memory_bytes" [expr {$mem_usage >= [dict get $st_mem memory_bytes]}] "1"
+assert_eq "MEMORY USAGE within 256B of RB.STAT memory_bytes" \
+    [expr {$mem_usage - [dict get $st_mem memory_bytes] < 256}] "1"
+
 # 6. RDB persistence test
 assert_eq "SAVE" [redis_command $fd SAVE] "OK"
+# - #9: INFO GeminiBitmap reports parent-visible persistence job count & in-process key count
+set info_after_save [redis_command $fd INFO GeminiBitmap]
+assert_eq "INFO GeminiBitmap rdb_saves >= 1 after SAVE" \
+    [expr {[regexp {GeminiBitmap_rdb_saves:([0-9]+)} $info_after_save _ rs] && $rs >= 1}] "1"
+assert_eq "INFO GeminiBitmap rdb_keys_saved_in_process >= 1 after SAVE" \
+    [expr {[regexp {GeminiBitmap_rdb_keys_saved_in_process:([0-9]+)} $info_after_save _ rk] && $rk >= 1}] "1"
 set digest_bm64 [redis_command $fd DEBUG DIGEST-VALUE bm64]
 set digest_bmr  [redis_command $fd DEBUG DIGEST-VALUE bmr]
 set digest_large [redis_command $fd DEBUG DIGEST-VALUE bm_large]
@@ -603,6 +803,9 @@ for {set i 0} {$i < 50} {incr i} {
   set info [redis_command $fd INFO persistence]
   if {[string first "aof_rewrite_in_progress:0" $info] >= 0} break
 }
+set info_after_aof [redis_command $fd INFO GeminiBitmap]
+assert_eq "INFO GeminiBitmap aof_rewrites >= 1 after BGREWRITEAOF" \
+    [expr {[regexp {GeminiBitmap_aof_rewrites:([0-9]+)} $info_after_aof _ ar] && $ar >= 1}] "1"
 stop_server $fd
 
 file delete -force "$tmpdir/dump.rdb"
@@ -615,6 +818,65 @@ assert_eq "AOF multi-chunk restore bm_large card" [redis_command $fd RB.CARD bm_
 assert_eq "AOF multi-chunk restore bm_large digest" [redis_command $fd DEBUG DIGEST-VALUE bm_large] $digest_large
 
 stop_server $fd
+
+# 8. Cross-module P1 #103 overwrite regression (Search Hash/JSON + FT.DROPINDEX DD & TimeSeries sourceKey)
+set mod_dir [file dirname $module_path]
+set search_so "$mod_dir/gemini_search.so"
+set json_so "$mod_dir/gemini_json.so"
+set ts_so "$mod_dir/gemini_timeseries.so"
+set extra_mods {}
+if {[file exists $json_so]} { lappend extra_mods --loadmodule $json_so }
+if {[file exists $search_so]} { lappend extra_mods --loadmodule $search_so }
+if {[file exists $ts_so]} { lappend extra_mods --loadmodule $ts_so }
+if {[llength $extra_mods] > 0} {
+  file delete -force "$tmpdir/dump.rdb" "$tmpdir/appendonlydir"
+  set fd [start_server $extra_mods]
+  redis_command $fd RB.ADD bm_src 7
+  set bm_src_exp [redis_command $fd RB.EXPORT bm_src]
+
+  if {[file exists $search_so]} {
+    redis_command $fd FT.CREATE ix_bm_h ON HASH PREFIX 1 bmdoc: SCHEMA t TEXT
+    redis_command $fd HSET bmdoc:1 t hello
+    redis_command $fd HSET bmdoc:2 t hello
+    redis_command $fd HSET bmdoc:3 t hello
+    assert_eq "Cross-module Hash indexed before overwrite" [lindex [redis_command $fd FT.SEARCH ix_bm_h hello] 0] "3"
+    assert_eq "Cross-module RB.OP OR overwrites Hash" [redis_command $fd RB.OP OR bmdoc:1 bm_src] "1"
+    assert_eq "Cross-module RB.IMPORT overwrites Hash" [redis_command $fd RB.IMPORT bmdoc:2 $bm_src_exp] "OK"
+    assert_eq "Cross-module RB.OP XOR deletes Hash" [redis_command $fd RB.OP XOR bmdoc:3 bm_src bm_src] "0"
+    assert_eq "Cross-module Hash search drops overwritten docs" [lindex [redis_command $fd FT.SEARCH ix_bm_h hello] 0] "0"
+    assert_eq "Cross-module FT.DROPINDEX DD OK (Hash)" [redis_command $fd FT.DROPINDEX ix_bm_h DD] "OK"
+    assert_eq "Cross-module DD retains RB.OP bitmap (Hash)" [redis_command $fd EXISTS bmdoc:1] "1"
+    assert_eq "Cross-module DD retains RB.IMPORT bitmap (Hash)" [redis_command $fd EXISTS bmdoc:2] "1"
+    assert_eq "Cross-module deleted key stays absent (Hash)" [redis_command $fd EXISTS bmdoc:3] "0"
+
+    if {[file exists $json_so]} {
+      redis_command $fd FT.CREATE ix_bm_j ON JSON PREFIX 1 bmjdoc: SCHEMA {$.t} AS t TEXT
+      redis_command $fd JSON.SET bmjdoc:1 {$} {{"t":"world"}}
+      redis_command $fd JSON.SET bmjdoc:2 {$} {{"t":"world"}}
+      assert_eq "Cross-module JSON indexed before overwrite" [lindex [redis_command $fd FT.SEARCH ix_bm_j world] 0] "2"
+      assert_eq "Cross-module RB.OP OR overwrites JSON" [redis_command $fd RB.OP OR bmjdoc:1 bm_src] "1"
+      assert_eq "Cross-module RB.IMPORT overwrites JSON" [redis_command $fd RB.IMPORT bmjdoc:2 $bm_src_exp] "OK"
+      assert_eq "Cross-module JSON search drops overwritten docs" [lindex [redis_command $fd FT.SEARCH ix_bm_j world] 0] "0"
+      assert_eq "Cross-module FT.DROPINDEX DD OK (JSON)" [redis_command $fd FT.DROPINDEX ix_bm_j DD] "OK"
+      assert_eq "Cross-module DD retains RB.OP bitmap (JSON)" [redis_command $fd EXISTS bmjdoc:1] "1"
+      assert_eq "Cross-module DD retains RB.IMPORT bitmap (JSON)" [redis_command $fd EXISTS bmjdoc:2] "1"
+    }
+  }
+
+  if {[file exists $ts_so]} {
+    redis_command $fd TS.CREATE bm_ts:src
+    redis_command $fd TS.CREATE bm_ts:dst
+    redis_command $fd TS.CREATERULE bm_ts:src bm_ts:dst AGGREGATION avg 1000
+    assert_eq "Cross-module TS sourceKey set before overwrite" \
+        [dict get [redis_command $fd TS.INFO bm_ts:dst] sourceKey] "bm_ts:src"
+    assert_eq "Cross-module RB.OP OR overwrites TS source" [redis_command $fd RB.OP OR bm_ts:src bm_src] "1"
+    assert_eq "Cross-module TS sourceKey cleared after overwrite" \
+        [dict get [redis_command $fd TS.INFO bm_ts:dst] sourceKey] "(nil)"
+  }
+
+  stop_server $fd
+}
+
 file delete -force $tmpdir
 
 puts "=== gemini-bitmap TCL tests: $passed passed, $failed failed ==="

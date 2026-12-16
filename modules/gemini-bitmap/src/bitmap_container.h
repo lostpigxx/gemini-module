@@ -112,7 +112,8 @@ struct Container {
                     uint64_t* skip, uint64_t limit, std::vector<uint64_t>* out) const;
 
   // Optimize representation (Array <-> Bitset <-> Run) & shrink capacity.
-  void Optimize();
+  // Returns true if representation or allocated capacity changed.
+  bool Optimize();
   // Enforce canonical container invariants after decoding (e.g. Run <= 2048 runs, Bitset > 4096 card).
   void Normalize();
   size_t MemoryUsage() const;
@@ -140,7 +141,11 @@ bool ContainerIsSubset(const Container& a, const Container& b);
 // Helper: extract all elements of container into a sorted uint16_t buffer (must hold Cardinality()).
 void ContainerToSortedArray(const Container& c, uint16_t* out);
 
-// Helper: populate a 1024-word bitset (must be zero-initialized) with container's bits.
+// Helpers: combine a container into or query against a 1024-word bitset workspace.
 void ContainerOrIntoBitset(const Container& c, uint64_t* words);
+void ContainerXorIntoBitset(const Container& c, uint64_t* words);
+void ContainerAndIntoBitset(const Container& c, uint64_t* words);
+void ContainerAndNotIntoBitset(const Container& c, uint64_t* words);
+uint32_t ContainerAndBitsetCard(const Container& c, const uint64_t* words);
 
 }  // namespace gemini_bitmap

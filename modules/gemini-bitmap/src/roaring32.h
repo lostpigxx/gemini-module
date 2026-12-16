@@ -9,11 +9,34 @@
 namespace gemini_bitmap {
 
 using DefragAllocFn = void* (*)(void* ctx, void* ptr);
+using DefragShouldStopFn = bool (*)(void* ctx);
+
+// Galloping lower_bound over sorted index range [start, count) using a 64-bit step
+// so step doubling never wraps around when count > 2^31.
+template <class KeyAtFn, class KeyT>
+inline uint32_t GallopLowerBoundIndex(uint32_t start, uint32_t count, KeyT target, KeyAtFn key_at) {
+  if (start >= count || key_at(start) >= target) return start;
+  uint64_t lo = start;
+  uint64_t step = 1;
+  uint64_t hi = lo + step;
+  while (hi < count && key_at(static_cast<uint32_t>(hi)) < target) {
+    lo = hi;
+    step <<= 1;
+    hi = (step > static_cast<uint64_t>(count) - lo) ? static_cast<uint64_t>(count) : (lo + step);
+  }
+  if (hi > count) hi = count;
+  while (lo < hi) {
+    uint64_t mid = lo + ((hi - lo) >> 1);
+    if (key_at(static_cast<uint32_t>(mid)) < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return static_cast<uint32_t>(lo);
+}
 
 struct Roaring32Stats {
-  uint32_t n_array = 0;
-  uint32_t n_bitset = 0;
-  uint32_t n_run = 0;
+  uint64_t n_array = 0;
+  uint64_t n_bitset = 0;
+  uint64_t n_run = 0;
 };
 
 // 32-bit Roaring Bitmap: sorted (uint16_t high16 -> Container) table.
@@ -66,10 +89,15 @@ class Roaring32 {
   void CollectRange(uint32_t start, uint32_t end, uint64_t high_base, bool rev,
                     uint64_t* skip, uint64_t limit, std::vector<uint64_t>* out) const;
 
-  void Optimize();
+  bool Optimize();
+  size_t ChildMemoryUsage() const;
   size_t MemoryUsage() const;
   void AccumulateStats(Roaring32Stats* stats) const;
   void Defrag(DefragAllocFn fn, void* ctx);
+  // Incremental defragmentation starting at container key >= start_key.
+  // Returns true if this shard completed, false if yielded early (*next_key set to resume key).
+  bool DefragStep(DefragAllocFn fn, DefragShouldStopFn should_stop, void* ctx, bool defrag_headers,
+                  uint16_t start_key, uint16_t* next_key, uint32_t* work_count);
 
  private:
   template <class Visit>
