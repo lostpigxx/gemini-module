@@ -131,9 +131,7 @@ static const char* FilterFullError(const ScalingBloomFilter* filter) {
 }
 
 static void NotifyBloomEvent(RedisModuleCtx* ctx, const char* event, RedisModuleString* key) {
-  if (RedisModule_NotifyKeyspaceEvent) {
-    RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_MODULE, event, key);
-  }
+  RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_MODULE, event, key);
 }
 
 static bool RejectIfLoading(RedisModuleCtx* ctx, const ScalingBloomFilter* filter) {
@@ -598,8 +596,7 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR unknown subcommand for BF.INFO");
   }
 
-  if (RedisModule_GetContextFlags && RedisModule_ReplyWithMap &&
-      (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3)) {
+  if (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) {
     RedisModule_ReplyWithMap(ctx, 5);
   } else {
     RedisModule_ReplyWithArray(ctx, 10);

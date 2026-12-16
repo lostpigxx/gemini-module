@@ -102,7 +102,7 @@ class ChaosEngine(
             "P_qsearch_hybrid_churn": self._p_qsearch_hybrid_churn,
             "P_rdb_restore_fuzz": self._p_rdb_restore_fuzz,
             "P_rdb_file_fuzz": self._p_rdb_file_fuzz,
-            "P_rdb_upgrade_ps9": self._p_rdb_upgrade_ps9,
+            "P_rdb_restart_ps9": self._p_rdb_restart_ps9,
         }
         fn = handlers.get(phase)
         if fn is None:
@@ -358,7 +358,7 @@ class ChaosEngine(
                 try:
                     self.topo.wait_no_fork_in_progress()
                     mc.execute_command("DEBUG", "RELOAD")
-                    # Verify search index survived DEBUG RELOAD via AUX v3
+                    # Verify search index survived DEBUG RELOAD via AUX v6
                     if not mc.execute_command("FT.INFO", "idx_h"):
                         raise AssertionError("PS3 idx_h missing after DEBUG RELOAD")
                     rc = self.topo.replica.connect(decode_responses=True, timeout=15.0)

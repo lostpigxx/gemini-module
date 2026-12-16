@@ -31,7 +31,7 @@ TimerRoundRobin g_rr;
 void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/);
 
 void ArmTimer(RedisModuleCtx* ctx) {
-  if (!ctx || !RedisModule_CreateTimer) return;
+  if (!ctx) return;
   int64_t interval = GetQueueConfig().tick_interval_ms.load(std::memory_order_relaxed);
   if (interval < 10) interval = 10;
   RedisModule_CreateTimer(ctx, static_cast<mstime_t>(interval), QueueTimerCallback, nullptr);
@@ -45,7 +45,7 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   int64_t now_ms = static_cast<int64_t>(RedisModule_Milliseconds());
   PruneStaleQueueChunkStaging(now_ms);
 
-  int flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int flags = RedisModule_GetContextFlags(ctx);
   constexpr int kSkipFlags =
       REDISMODULE_CTX_FLAGS_SLAVE | REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_ASYNC_LOADING;
   if ((flags & kSkipFlags) != 0) {

@@ -152,7 +152,7 @@ Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (str
 | `extreme-hnsw` | 1 Primary + 1 Replica | High-churn HNSW insert/delete with `recall@10` & memory checks (`dim=128` outside `smoke`), 256 MB Bloom + 4 MB JSON big-key latency spikes, 128-level deep JSON nesting & numeric boundaries, Zipf hot-key traffic (Top-K / `volatile-lfu`), and high-frequency DDL concurrent with writes. |
 | `tx-script-edge` | 1 Primary + 1 Replica | Multi-DB isolation (DB 1 `FLUSHDB ASYNC`, `MOVE`/`RENAME`/`RESTORE ABSTTL`), `MULTI/EXEC` atomic batches across modules + `PEXPIRE 1` + `WATCH` aborts, Lua `EVAL` & Redis 7 `FUNCTION` (`FCALL`) replication, `MODULE UNLOAD` guard, and `COMMAND INFO` flags audit. |
 | `quantized-search` | 1 Primary + 1 Replica | `SQ8` & 1-bit `BQ` vectors + two-stage `RERANK SQ8` + `OVERSAMPLE` + `BGSAVE`/replica parity, Adaptive Filtered HNSW (low/mid/high selectivity) + `VECTOR_RANGE`, `GEOSHAPE` (`FLAT`/`SPHERICAL`), CJK custom dictionary + `ismissing()` + `FILTER` index, `FT.HYBRID` (`RRF`/`LINEAR`) + 5-reducer `FT.AGGREGATE`. |
-| `rdb-fuzz-upgrade` | 1 Primary + 1 Replica (ASan recommended) | Malformed/truncated `DUMP`/`RESTORE` fuzzing across all 6 module data types, multi-offset truncated `dump.rdb` cold-start resilience, and cross-version RDB upgrade checks (`--prev-build-dir`). |
+| `rdb-fuzz-restart` | 1 Primary + 1 Replica (ASan recommended) | Malformed/truncated `DUMP`/`RESTORE` fuzzing across all 6 module data types, multi-offset truncated `dump.rdb` cold-start resilience, and RDB integrity checks after a cold restart. |
 
 #### Examples
 
@@ -171,13 +171,13 @@ ci/run_full_soak.sh smoke --profile asan-concurrency
 ci/run_full_soak.sh smoke --profile extreme-hnsw
 ci/run_full_soak.sh smoke --profile tx-script-edge
 ci/run_full_soak.sh smoke --profile quantized-search
-ci/run_full_soak.sh smoke --profile rdb-fuzz-upgrade
+ci/run_full_soak.sh smoke --profile rdb-fuzz-restart
 
 # 2. ASan+UBSan / TSan soak runs (auto-injects DYLD_INSERT_LIBRARIES / LD_PRELOAD)
 cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON \
   && cmake --build build_asan --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph --parallel
 BUILD_DIR=build_asan ci/run_full_soak.sh mini --profile asan-concurrency --duration 180 --steady-sec 15 --phase-sec 18
-BUILD_DIR=build_asan ci/run_full_soak.sh smoke --profile rdb-fuzz-upgrade
+BUILD_DIR=build_asan ci/run_full_soak.sh smoke --profile rdb-fuzz-restart
 
 cmake -B build_tsan -DENABLE_TSAN=ON \
   && cmake --build build_tsan --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph --parallel
@@ -196,7 +196,7 @@ python3 -m ci.soak_full.orchestrator --mode smoke --profile extreme-hnsw --build
 
 #### Common Flags & Reports
 
-- **Flags**: `--seed <int>` (reproducible RNG), `--duration <sec>`, `--steady-sec <sec>`, `--phase-sec <sec>`, `--maxmemory-mb <mb>`, `--workers <n>`, `--replica-readers <n>`, `--phases <list>`, `--sanitizer <auto|none|asan|tsan>`, `--prev-build-dir <dir>` (for PS9 cross-version RDB upgrade checks), `--keep-on-fail` (preserve Redis workdir & logs on failure).
+- **Flags**: `--seed <int>` (reproducible RNG), `--duration <sec>`, `--steady-sec <sec>`, `--phase-sec <sec>`, `--maxmemory-mb <mb>`, `--workers <n>`, `--replica-readers <n>`, `--phases <list>`, `--sanitizer <auto|none|asan|tsan>`, `--keep-on-fail` (preserve Redis workdir & logs on failure).
 - **Artifacts**: Written to `soak_reports/<mode>_<profile>_<timestamp>/` containing `report.md`, `metrics.csv`, and `metrics.sqlite` (plus `op_journal_tail.log`, `failure_info_snapshot.json`, and node log tails on failure).
 
 ### Large persistence regression tests

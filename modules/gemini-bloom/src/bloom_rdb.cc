@@ -172,10 +172,7 @@ ScalingBloomFilter* ScalingBloomFilter::ReadFrom(RdbReader& r, int encver) {
   shell.totalItems = r.GetUint();
   shell.numLayers = static_cast<size_t>(r.GetUint());
 
-  uint64_t rawFlags = (encver >= kEncVerWithFlags)
-    ? r.GetUint()
-    : ToUnderlying(BloomFlags::Use64Bit | BloomFlags::NoRound);
-
+  uint64_t rawFlags = r.GetUint();
   const bool loading = (rawFlags & ToUnderlying(BloomFlags::Loading)) != 0;
   if (loading) {
     if (encver != kCurrentEncVer) return nullptr;

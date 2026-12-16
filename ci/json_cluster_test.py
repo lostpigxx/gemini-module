@@ -167,7 +167,7 @@ def main():
                     "--cluster-config-file", f"nodes-{port}.conf",
                     "--cluster-node-timeout", "2000",
                     "--loglevel", "warning",
-                    "--loadmodule", module_path, "COMPAT",
+                    "--loadmodule", module_path, "--geminijson.compat-mode", "yes",
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,

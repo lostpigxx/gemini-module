@@ -549,6 +549,13 @@ TEST(HnswIndexTest, DeserializeGraphCorruptionAndFuzz) {
   std::string valid = src.SerializeGraph();
   HnswIndex dst(DIM, DistanceMetric::kL2, 8, 40, VectorQuantization::kSq8);
 
+  // A graph with no rerank and oversample fields is not a current snapshot.
+  std::string old_graph = valid;
+  uint32_t old_version = 1;
+  std::memcpy(old_graph.data() + sizeof(uint32_t), &old_version, sizeof(old_version));
+  old_graph.erase(3 * sizeof(uint32_t) + 2, 1 + sizeof(uint32_t));
+  EXPECT_FALSE(dst.DeserializeGraph(old_graph.data(), old_graph.size()));
+
   // Mismatched dim / metric / quantization must fail
   HnswIndex wrong_dim(DIM + 1, DistanceMetric::kL2, 8, 40, VectorQuantization::kSq8);
   EXPECT_FALSE(wrong_dim.DeserializeGraph(valid.data(), valid.size()));

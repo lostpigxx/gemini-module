@@ -211,7 +211,7 @@ bool FetchLatestCompactionSample(RedisModuleCtx* ctx, const TimeSeries* dst_ts, 
 }
 
 bool IsResp3(RedisModuleCtx* ctx) {
-  return RedisModule_GetContextFlags && (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) != 0;
+  return (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) != 0;
 }
 
 void ReplyWithSample(RedisModuleCtx* ctx, const Sample& s) {
@@ -1661,28 +1661,25 @@ int TsLoadChunkCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 bool RegisterTsCmd(RedisModuleCtx* ctx, const char* name, RedisModuleCmdFunc fn, const char* flags, int arity,
                    int firstkey, int lastkey, int keystep, bool is_write, const char* acl_cats) {
   if (RedisModule_CreateCommand(ctx, name, fn, flags, firstkey, lastkey, keystep) != REDISMODULE_OK) return false;
-  if (!RedisModule_GetCommand) return true;
   RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, name);
   if (!cmd) return true;
 
-  if (RedisModule_SetCommandInfo) {
-    RedisModuleCommandKeySpec kspecs[2] = {};
-    RedisModuleCommandInfo info = {};
-    info.version = REDISMODULE_COMMAND_INFO_VERSION;
-    info.arity = arity;
-    if (firstkey > 0) {
-      kspecs[0].flags = is_write ? (REDISMODULE_CMD_KEY_RW | REDISMODULE_CMD_KEY_UPDATE)
-                                 : (REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS);
-      kspecs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-      kspecs[0].bs.index.pos = firstkey;
-      kspecs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
-      kspecs[0].fk.range.lastkey = (lastkey < 0) ? lastkey : (lastkey - firstkey);
-      kspecs[0].fk.range.keystep = keystep;
-      kspecs[0].fk.range.limit = 0;
-      info.key_specs = kspecs;
-    }
-    RedisModule_SetCommandInfo(cmd, &info);
+  RedisModuleCommandKeySpec kspecs[2] = {};
+  RedisModuleCommandInfo info = {};
+  info.version = REDISMODULE_COMMAND_INFO_VERSION;
+  info.arity = arity;
+  if (firstkey > 0) {
+    kspecs[0].flags = is_write ? (REDISMODULE_CMD_KEY_RW | REDISMODULE_CMD_KEY_UPDATE)
+                               : (REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS);
+    kspecs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
+    kspecs[0].bs.index.pos = firstkey;
+    kspecs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
+    kspecs[0].fk.range.lastkey = (lastkey < 0) ? lastkey : (lastkey - firstkey);
+    kspecs[0].fk.range.keystep = keystep;
+    kspecs[0].fk.range.limit = 0;
+    info.key_specs = kspecs;
   }
+  RedisModule_SetCommandInfo(cmd, &info);
   if (RedisModule_SetCommandACLCategories && acl_cats) {
     RedisModule_SetCommandACLCategories(cmd, acl_cats);
   }

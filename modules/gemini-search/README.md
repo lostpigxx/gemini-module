@@ -12,7 +12,7 @@ Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `Gem
   - `GEO` (0.5° spatial grid) and `GEOSHAPE` (`FLAT`/`SPHERICAL`).
 - **Query Engine**: `DIALECT 1/2`, boolean expressions, prefix/suffix/infix/fuzzy/optional terms, synonyms, exact phrase with `SLOP`/`INORDER`, `ismissing(@f)` / `isempty(@f)`, numeric ranges, `GEOFILTER`, KNN (`EF_RUNTIME`, `OVERSAMPLE`, `AS`), `VECTOR_RANGE`, **`FT.HYBRID`** (BM25 + Vector `RRF`/`LINEAR` fusion), `HIGHLIGHT` / `SUMMARIZE`, `SORTBY`, `RETURN AS`, `WITHPAYLOADS`, `WITHSORTKEYS`, `EXPLAINSCORE`.
 - **Concurrency & Replication**: per-index `shared_mutex` with non-blocking async query offload (`RedisModule_BlockClient`), timer-driven background incremental indexing on `FT.CREATE`, and full Master-Replica `PSYNC` replication.
-- **Redis Cluster**: automatic Cluster Bus topology discovery, binary TCP RPC with optional `CLUSTER_AUTH_TOKEN` HMAC-SHA256 mutual auth and inflight quotas, two-step DDL broadcast/rollback + `aux_save2` persistence & SchemaSync self-healing, distributed `FT.SEARCH` (Query-Then-Fetch + M-way merge), `FT.HYBRID` (global fusion + optional 2-phase BM25 DFS), two-phase Map-Reduce `FT.AGGREGATE` (all 12 reducers + cross-node `FT.CURSOR`), live `MIGRATE` deduplication, and failover handling.
+- **Redis Cluster**: automatic Cluster Bus topology discovery, binary TCP RPC with optional `CLUSTER_AUTH_TOKEN` HMAC-SHA256 mutual auth and inflight quotas, DDL prepare, commit and abort + `aux_save2` persistence & SchemaSync self-healing, distributed `FT.SEARCH` (Query-Then-Fetch + M-way merge), `FT.HYBRID` (global fusion + optional 2-phase BM25 DFS), two-phase Map-Reduce `FT.AGGREGATE` (all 12 reducers + cross-node `FT.CURSOR`), live `MIGRATE` deduplication, and failover handling.
 
 ## Commands
 
@@ -94,7 +94,7 @@ visibility on peers is eventual. Promotion restarts the idle interval.
 
 ## Runtime Configuration (`CONFIG GET/SET` & `FT.CONFIG`)
 
-The following runtime parameters use native Redis 7 / Valkey 9 module configs (`GeminiSearch.*`, supporting `CONFIG REWRITE`) and stay synchronized with `FT.CONFIG GET/SET`. The startup-only `GeminiSearch.aof-partial-merge` option is described under [Recovery and upgrades](#recovery-and-upgrades).
+The following runtime parameters use native Redis 7 / Valkey 9 module configs (`GeminiSearch.*`, supporting `CONFIG REWRITE`) and stay synchronized with `FT.CONFIG GET/SET`.
 
 | Parameter (`GeminiSearch.*`) | `FT.CONFIG` Alias | Default | Description |
 |---|---|---|---|
@@ -173,13 +173,12 @@ redis-cli FT.CREATE emb_rq_fp16 ON HASH PREFIX 1 doc: SCHEMA \
 
 ## Operational Notes
 
-### Recovery and upgrades
+### Recovery and replication
 
-- `FT.DROPINDEX ... DD` propagates the actual key deletions and a separate index drop to replicas and AOF. This keeps replay independent of background scan progress. Older AOF records containing only the original DD command lack the exact key list. If upgrading a live primary with such a log, verify the current keys and complete an AOF rewrite before restarting.
-- New `FT.ADD ... PARTIAL` updates replicate and persist the complete merged document and payload. Historical AOF commands lack a version marker. The default `GeminiSearch.aof-partial-merge no` replays them as replacements, matching versions before PR #99. For logs whose unversioned partial updates all came from PR #99, start Redis with `--geminisearch.aof-partial-merge yes` to merge them. This option only affects loading. For mixed or unknown histories, verify the live documents and payloads on the original server, run `BGREWRITEAOF` with `aof-use-rdb-preamble yes`, wait for successful completion and test the rewritten log on a separate instance before upgrading. Neither option can infer the writer for individual old commands.
-- Standalone snapshots use Search AUX v4 during initial scans and v3 once complete. Readers limited to v3 cannot load v4. Wait for scans to finish before creating a downgrade snapshot. A v3 snapshot has no scan progress marker, so ordinary prefix indexes with FLAT vectors rescan their source keys on load. Standalone `SKIPINITIALSCAN` indexes refresh only known members.
-- Clusters with `SKIPINITIALSCAN` indexes use AUX v5 to store each shard's member IDs. Older modules cannot load v5. Other cluster snapshots remain on v3. Before upgrading, save a verified list of intended members for each skipped index. Older cluster snapshots lack these IDs, so recovery logs a warning and leaves membership empty until writes arrive. Reapply the known keys with `HSET` or `JSON.SET` and verify membership before using `FT.DROPINDEX ... DD`. Matching the prefix alone does not establish membership.
-- Use the same module version across the cluster, including replicas. The new snapshot format and RPC extensions for aggregate `VERBATIM`, list cursors and separate vector distances require compatible readers.
+- Standalone and cluster snapshots use Search AUX v6. Index definitions, synonyms, dictionaries, aliases and configuration live outside the keyspace. Single-key `RESTORE` cannot import an index. HNSW graphs use format v2.
+- Standalone snapshots store documents, payloads, pending JSON keys and an indicator for unfinished scans. Recovery retries pending JSON writes against the final keyspace, including for `SKIPINITIALSCAN` indexes. Cluster shards rebuild ordinary indexes from local keys. For `SKIPINITIALSCAN`, each shard saves the exact member IDs and refreshes only those keys.
+- `FT.DROPINDEX ... DD` propagates the actual key deletions and a separate index drop so replay is independent of scan progress. `FT.ADD ... PARTIAL` propagates the complete merged document and payload. Run `FT.ALTER` in DB 0.
+- All cluster nodes, including replicas, must use the same module build. Search RPC requires protocol v2.
 
 ### Query and runtime behavior
 

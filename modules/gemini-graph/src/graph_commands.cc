@@ -1,4 +1,5 @@
 #include "graph_commands.h"
+#include "module_key_spec.h"
 
 #include <charconv>
 #include <cmath>
@@ -961,20 +962,14 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   EdgeId new_eid = kInvalidEdgeId;
-  // Pre-upgrade AOF/replication used AT as creation time and allowed
-  // multiple replacements. Preserve its edge IDs while replaying that format.
-  const int flags = RedisModule_GetContextFlags(ctx);
-  const bool legacy = !has_created_at && (flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED));
-  if (legacy) opts.temporal.created_ms = at_ts;
-  GraphErr err = g->SupersedeEdge(old_eid, new_src, new_dst, new_type, at_ts, opts, &new_eid, legacy);
+  GraphErr err = g->SupersedeEdge(old_eid, new_src, new_dst, new_type, at_ts, opts, &new_eid);
   RedisModule_CloseKey(key);
   if (err != GraphErr::kOk) return ReplyGraphErr(ctx, err);
 
   GetGraphMetrics().edge_supersedes.fetch_add(1, std::memory_order_relaxed);
   std::vector<std::pair<std::string_view, int64_t>> extra;
   if (!has_at_arg) extra.emplace_back("AT", at_ts);
-  // A missing CREATED_AT marks legacy replay on downstream replicas and AOF restarts.
-  if (!has_created_at && !legacy) extra.emplace_back("CREATED_AT", opts.temporal.created_ms);
+  if (!has_created_at) extra.emplace_back("CREATED_AT", opts.temporal.created_ms);
   ReplicateWithConcreteTs(ctx, "G.EDGE.SUPERSEDE", argv, argc, ts_replacements, extra);
   return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(new_eid));
 }
@@ -1729,30 +1724,11 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // Helper to register a single-key command with Redis 7 / Valkey 9 KeySpecs.
 int RegisterSingleKeyCmd(RedisModuleCtx* ctx, const char* name, RedisModuleCmdFunc fn, const char* flags,
                          const char* acl_cats, int min_arity, bool is_write) {
-  if (RedisModule_CreateCommand(ctx, name, fn, flags, 1, 1, 1) == REDISMODULE_ERR) {
+  if (gemini::RegisterSingleKeyCmd(ctx, name, fn, flags, min_arity, is_write) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RedisModule_GetCommand && RedisModule_SetCommandACLCategories) {
-    RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, name);
-    if (cmd && acl_cats) {
-      RedisModule_SetCommandACLCategories(cmd, acl_cats);
-    }
-    if (cmd && RedisModule_SetCommandInfo) {
-      RedisModuleCommandInfo info = {};
-      info.version = REDISMODULE_COMMAND_INFO_VERSION;
-      info.arity = min_arity;
-      RedisModuleCommandKeySpec kspecs[2] = {};
-      kspecs[0].flags = is_write ? (REDISMODULE_CMD_KEY_RW | REDISMODULE_CMD_KEY_UPDATE)
-                                 : (REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS);
-      kspecs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-      kspecs[0].bs.index.pos = 1;
-      kspecs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
-      kspecs[0].fk.range.lastkey = 0;
-      kspecs[0].fk.range.keystep = 1;
-      kspecs[0].fk.range.limit = 0;
-      info.key_specs = kspecs;
-      RedisModule_SetCommandInfo(cmd, &info);
-    }
+  if (RedisModule_SetCommandACLCategories && acl_cats) {
+    RedisModule_SetCommandACLCategories(RedisModule_GetCommand(ctx, name), acl_cats);
   }
   return REDISMODULE_OK;
 }

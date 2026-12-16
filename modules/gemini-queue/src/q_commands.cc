@@ -1,4 +1,5 @@
 #include "q_commands.h"
+#include "module_key_spec.h"
 
 #include <cctype>
 #include <cstring>
@@ -92,7 +93,7 @@ int64_t ResolveNow(bool has_now, int64_t explicit_now) {
 
 QueueLimits SnapshotEffectiveLimits(RedisModuleCtx* ctx) {
   QueueLimits lim = SnapshotQueueLimits();
-  int flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int flags = RedisModule_GetContextFlags(ctx);
   if ((flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING)) != 0) {
     lim.enforce_max_jobs = false;
   }
@@ -129,13 +130,6 @@ struct ScopedRepArgs {
   }
 };
 
-int ReplyMapLen(RedisModuleCtx* ctx, size_t pairs) {
-  if (RedisModule_ReplyWithMap) {
-    return RedisModule_ReplyWithMap(ctx, static_cast<long>(pairs));
-  }
-  return RedisModule_ReplyWithArray(ctx, static_cast<long>(pairs * 2));
-}
-
 void ReplyKVStr(RedisModuleCtx* ctx, const char* k, std::string_view v) {
   RedisModule_ReplyWithSimpleString(ctx, k);
   RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
@@ -152,7 +146,7 @@ void ReplyKVU64(RedisModuleCtx* ctx, const char* k, uint64_t v) {
 }
 
 void ReplyJobSnapshot(RedisModuleCtx* ctx, const JobSnapshot& j) {
-  ReplyMapLen(ctx, 24);
+  RedisModule_ReplyWithMap(ctx, 24);
   ReplyKVStr(ctx, "id", j.job_id);
   ReplyKVStr(ctx, "state", JobStateName(j.state));
   ReplyKVStr(ctx, "payload", j.payload);
@@ -192,7 +186,7 @@ void ReplyJobSnapshot(RedisModuleCtx* ctx, const JobSnapshot& j) {
 void ReplyDequeuedJobs(RedisModuleCtx* ctx, const std::vector<DequeuedJob>& jobs) {
   RedisModule_ReplyWithArray(ctx, static_cast<long>(jobs.size()));
   for (const auto& j : jobs) {
-    ReplyMapLen(ctx, 7);
+    RedisModule_ReplyWithMap(ctx, 7);
     ReplyKVStr(ctx, "id", j.job_id);
     ReplyKVStr(ctx, "payload", j.payload);
     ReplyKVU64(ctx, "lease_id", j.lease_id);
@@ -200,12 +194,6 @@ void ReplyDequeuedJobs(RedisModuleCtx* ctx, const std::vector<DequeuedJob>& jobs
     ReplyKVU64(ctx, "max_attempts", j.max_attempts);
     ReplyKVI64(ctx, "priority", j.priority);
     ReplyKVI64(ctx, "lease_expire_at_ms", j.lease_expire_at_ms);
-  }
-}
-
-void SignalReady(RedisModuleCtx* ctx, RedisModuleString* key_str) {
-  if (RedisModule_SignalKeyAsReady) {
-    RedisModule_SignalKeyAsReady(ctx, key_str);
   }
 }
 
@@ -356,7 +344,7 @@ int DequeueReplyCb(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc
 
   ReplicateDequeue(ctx, key_str, req->count, req->worker, req->lease_ttl_override, limits.max_completed, now_ms);
   if (tr.AnyBecameReady() && has_more_ready) {
-    SignalReady(ctx, key_str);
+    RedisModule_SignalKeyAsReady(ctx, key_str);
   }
   GetQueueMetrics().dequeued.fetch_add(jobs.size(), std::memory_order_relaxed);
   GetQueueMetrics().blocked_waiters_served.fetch_add(1, std::memory_order_relaxed);
@@ -616,11 +604,11 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RedisModule_Replicate(ctx, "Q.ENQUEUE", "v", rep.args.data(), rep.args.size());
 
     if (res.became_ready && !paused) {
-      SignalReady(ctx, argv[1]);
+      RedisModule_SignalKeyAsReady(ctx, argv[1]);
     }
   }
 
-  ReplyMapLen(ctx, 3);
+  RedisModule_ReplyWithMap(ctx, 3);
   ReplyKVStr(ctx, "id", res.job_id);
   ReplyKVStr(ctx, "state", JobStateName(res.state));
   ReplyKVI64(ctx, "duplicate", res.is_duplicate ? 1 : 0);
@@ -717,7 +705,7 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!jobs.empty()) {
     ReplicateDequeue(ctx, argv[1], count, worker, lease_ttl_override, limits.max_completed, now_ms);
     if (tr.AnyBecameReady() && has_more_ready) {
-      SignalReady(ctx, argv[1]);
+      RedisModule_SignalKeyAsReady(ctx, argv[1]);
     }
     GetQueueMetrics().dequeued.fetch_add(jobs.size(), std::memory_order_relaxed);
     ReplyDequeuedJobs(ctx, jobs);
@@ -729,12 +717,12 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                           static_cast<long long>(kInlineTickBatchLimit), "MAX_COMPLETED",
                           static_cast<long long>(limits.max_completed));
     if (tr.AnyBecameReady() && has_more_ready) {
-      SignalReady(ctx, argv[1]);
+      RedisModule_SignalKeyAsReady(ctx, argv[1]);
     }
   }
 
-  if (has_block && RedisModule_BlockClientOnKeys) {
-    int flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  if (has_block) {
+    int flags = RedisModule_GetContextFlags(ctx);
     if ((flags & REDISMODULE_CTX_FLAGS_DENY_BLOCKING) == 0) {
       void* raw = RMAlloc(sizeof(BlockedDequeueReq));
       if (!raw) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
@@ -859,10 +847,10 @@ int CmdAck(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_Replicate(ctx, "Q.ACK", "v", rep.args.data(), rep.args.size());
 
   if (res.unblocked_ready > 0 && !paused) {
-    SignalReady(ctx, argv[1]);
+    RedisModule_SignalKeyAsReady(ctx, argv[1]);
   }
 
-  ReplyMapLen(ctx, 3);
+  RedisModule_ReplyWithMap(ctx, 3);
   ReplyKVI64(ctx, "ok", 1);
   ReplyKVU64(ctx, "unblocked_ready", res.unblocked_ready);
   ReplyKVU64(ctx, "unblocked_delayed", res.unblocked_delayed);
@@ -977,10 +965,10 @@ int CmdNack(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_Replicate(ctx, "Q.NACK", "v", rep.args.data(), rep.args.size());
 
   if ((res.new_state == JobState::kReady || res.unblocked_ready > 0) && !paused) {
-    SignalReady(ctx, argv[1]);
+    RedisModule_SignalKeyAsReady(ctx, argv[1]);
   }
 
-  ReplyMapLen(ctx, 4);
+  RedisModule_ReplyWithMap(ctx, 4);
   ReplyKVStr(ctx, "state", JobStateName(res.new_state));
   ReplyKVI64(ctx, "next_visible_at_ms", res.next_visible_at_ms);
   ReplyKVU64(ctx, "cascaded_dead", res.cascaded_dead);
@@ -1165,10 +1153,10 @@ int CmdCancel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_Replicate(ctx, "Q.CANCEL", "v", rep.args.data(), rep.args.size());
 
   if (res.unblocked_ready > 0 && !paused) {
-    SignalReady(ctx, argv[1]);
+    RedisModule_SignalKeyAsReady(ctx, argv[1]);
   }
 
-  ReplyMapLen(ctx, 3);
+  RedisModule_ReplyWithMap(ctx, 3);
   ReplyKVI64(ctx, "ok", 1);
   ReplyKVU64(ctx, "cascaded_dead", res.cascaded_dead);
   ReplyKVU64(ctx, "unblocked_ready", res.unblocked_ready);
@@ -1219,7 +1207,7 @@ int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   QueueInfoSnapshot info = q->GetInfo();
   RedisModule_CloseKey(key);
 
-  ReplyMapLen(ctx, 22);
+  RedisModule_ReplyWithMap(ctx, 22);
   ReplyKVU64(ctx, "pending", info.pending);
   ReplyKVU64(ctx, "delayed", info.delayed);
   ReplyKVU64(ctx, "ready", info.ready);
@@ -1293,7 +1281,7 @@ int CmdResume(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (changed) {
     RedisModule_ReplicateVerbatim(ctx);
     if (has_ready) {
-      SignalReady(ctx, argv[1]);
+      RedisModule_SignalKeyAsReady(ctx, argv[1]);
     }
   }
   return RedisModule_ReplyWithLongLong(ctx, changed ? 1 : 0);
@@ -1455,7 +1443,7 @@ int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RedisModule_Replicate(ctx, "Q.DLQ.REPLAY", "v", rep.args.data(), rep.args.size());
 
     if (any_ready && !paused) {
-      SignalReady(ctx, argv[1]);
+      RedisModule_SignalKeyAsReady(ctx, argv[1]);
     }
   }
 
@@ -1575,7 +1563,7 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                           static_cast<long long>(limits.max_completed));
   }
   if (tr.AnyBecameReady() && !paused) {
-    SignalReady(ctx, argv[1]);
+    RedisModule_SignalKeyAsReady(ctx, argv[1]);
   }
   return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(tr.TotalTransitions()));
 }
@@ -1584,7 +1572,7 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc != 5) return RedisModule_WrongArity(ctx);
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_loading = (ctx_flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED)) != 0;
 
   int64_t idx = 0, total = 0;
@@ -1681,41 +1669,9 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                           static_cast<long long>(chunks.size()), chunks[i].data(), chunks[i].size());
   }
   if (has_ready) {
-    SignalReady(ctx, argv[1]);
+    RedisModule_SignalKeyAsReady(ctx, argv[1]);
   }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
-}
-
-int RegisterSingleKeyCmd(RedisModuleCtx* ctx, const char* name, RedisModuleCmdFunc fn, const char* flags, int arity,
-                         bool is_write, bool is_insert) {
-  if (RedisModule_CreateCommand(ctx, name, fn, flags, 1, 1, 1) == REDISMODULE_ERR) {
-    return REDISMODULE_ERR;
-  }
-  if (RedisModule_GetCommand && RedisModule_SetCommandInfo) {
-    RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, name);
-    if (cmd) {
-      RedisModuleCommandInfo info = {};
-      info.version = REDISMODULE_COMMAND_INFO_VERSION;
-      info.arity = arity;
-      RedisModuleCommandKeySpec spec = {};
-      if (is_write) {
-        spec.flags = REDISMODULE_CMD_KEY_RW | REDISMODULE_CMD_KEY_UPDATE;
-        if (is_insert) spec.flags |= REDISMODULE_CMD_KEY_INSERT;
-      } else {
-        spec.flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
-      }
-      spec.begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-      spec.bs.index.pos = 1;
-      spec.find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
-      spec.fk.range.lastkey = 0;
-      spec.fk.range.keystep = 1;
-      spec.fk.range.limit = 0;
-      RedisModuleCommandKeySpec specs[2] = {spec, {}};
-      info.key_specs = specs;
-      RedisModule_SetCommandInfo(cmd, &info);
-    }
-  }
-  return REDISMODULE_OK;
 }
 
 }  // namespace
@@ -1775,49 +1731,50 @@ uint32_t ConsumeLastTickWork() {
 }
 
 int RegisterQueueCommands(RedisModuleCtx* ctx) {
-  if (RegisterSingleKeyCmd(ctx, "Q.ENQUEUE", CmdEnqueue, "write deny-oom", -3, true, true) != REDISMODULE_OK) {
+  using gemini::RegisterSingleKeyCmd;
+  if (RegisterSingleKeyCmd(ctx, "Q.ENQUEUE", CmdEnqueue, "write deny-oom", -3, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.DEQUEUE", CmdDequeue, "write", -2, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.DEQUEUE", CmdDequeue, "write", -2, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.ACK", CmdAck, "write", -3, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.ACK", CmdAck, "write", -3, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.NACK", CmdNack, "write", -3, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.NACK", CmdNack, "write", -3, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.RENEW", CmdRenew, "write fast", -5, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.RENEW", CmdRenew, "write fast", -5, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.CANCEL", CmdCancel, "write", -3, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.CANCEL", CmdCancel, "write", -3, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.GET", CmdGet, "readonly fast", 3, false, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.GET", CmdGet, "readonly fast", 3, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.INFO", CmdInfo, "readonly fast", 2, false, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.INFO", CmdInfo, "readonly fast", 2, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.PAUSE", CmdPause, "write fast", 2, true, true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.PAUSE", CmdPause, "write fast", 2, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.RESUME", CmdResume, "write fast", 2, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.RESUME", CmdResume, "write fast", 2, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.DLQ.LIST", CmdDlqList, "readonly", -2, false, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.DLQ.LIST", CmdDlqList, "readonly", -2, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.DLQ.REPLAY", CmdDlqReplay, "write", -2, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.DLQ.REPLAY", CmdDlqReplay, "write", -2, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.DLQ.PURGE", CmdDlqPurge, "write", -2, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.DLQ.PURGE", CmdDlqPurge, "write", -2, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.TICK", CmdTick, "write", -2, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.TICK", CmdTick, "write", -2, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "Q.LOADCHUNK", CmdLoadChunk, "write deny-oom", 5, true, true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "Q.LOADCHUNK", CmdLoadChunk, "write deny-oom", 5, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
   return REDISMODULE_OK;

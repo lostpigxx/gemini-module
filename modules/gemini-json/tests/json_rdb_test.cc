@@ -1,5 +1,5 @@
 // RDB serialization round-trip tests for gemini-json.
-// Verifies binary format (encver 2), text format (encver 1/3),
+// Verifies binary format (encver 2), text format (encver 3),
 // cross-format compatibility, and compat-mode switching.
 
 #define REDISMODULE_API
@@ -272,7 +272,7 @@ TEST(JsonRdbBinary, MixedTypesArray) {
 }
 
 // ==================================================================
-// Text format (encver 1 & 3) round-trip
+// Text format (encver 3) round-trip
 // ==================================================================
 
 TEST(JsonRdbText, Null) {
@@ -341,15 +341,11 @@ TEST(JsonRdbText, ComplexDocument) {
   JsonValue::Destroy(loaded);
 }
 
-TEST(JsonRdbText, Encver1Load) {
-  // encver 1 uses the same text format — verify it loads correctly
-  auto* v = Parse(R"({"key": [1, 2, 3]})");
+TEST(JsonRdbText, RejectsEncver1) {
+  auto* v = Parse(R"({"key":[1,2,3]})");
   ASSERT_NE(v, nullptr);
-  auto* loaded = RoundTrip(v, /*save_compat=*/true, /*load_encver=*/1);
-  ASSERT_NE(loaded, nullptr);
-  EXPECT_TRUE(v->DeepEqual(loaded));
+  EXPECT_EQ(RoundTrip(v, true, 1), nullptr);
   JsonValue::Destroy(v);
-  JsonValue::Destroy(loaded);
 }
 
 // ==================================================================
@@ -366,9 +362,9 @@ TEST(JsonRdbCrossFormat, BinarySaveTextLoadAreIncompatible) {
   RdbSaveJson(stream.IO(), v);
 
   stream.Rewind();
-  // Try loading binary data with text path (encver 1) — should fail or
+  // Try loading binary data with text path (encver 3) — should fail or
   // produce a different/null result because binary data isn't valid JSON.
-  auto* result = static_cast<JsonValue*>(RdbLoadJson(stream.IO(), 1));
+  auto* result = static_cast<JsonValue*>(RdbLoadJson(stream.IO(), kJsonEncVerCompat));
   // Binary data is not valid JSON text, so parse should fail
   EXPECT_EQ(result, nullptr);
 

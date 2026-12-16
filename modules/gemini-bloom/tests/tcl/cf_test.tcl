@@ -829,37 +829,23 @@ test "RENAME removes old cuckoo key" {
   r CF.EXISTS cf_rename_src item1
 } {0}
 
-set copy_supported 1
-r DEL cf_copy_probe_src cf_copy_probe_dst
-r CF.RESERVE cf_copy_probe_src 10
-r CF.ADD cf_copy_probe_src probe_item
-if {[catch {r COPY cf_copy_probe_src cf_copy_probe_dst} err]} {
-  if {[string match "*unknown command*" $err] || [string match "*not supported*" $err]} {
-    set copy_supported 0
-    puts "  (COPY not supported — skipping COPY tests)"
+test_assert "COPY cuckoo key preserves data" {
+  r DEL cf_copy_src cf_copy_dst
+  r CF.RESERVE cf_copy_src 200
+  for {set i 0} {$i < 50} {incr i} {
+    r CF.ADD cf_copy_src "cfcopy_item_$i"
+  }
+  r COPY cf_copy_src cf_copy_dst REPLACE
+  for {set i 0} {$i < 50} {incr i} {
+    set e [r CF.EXISTS cf_copy_dst "cfcopy_item_$i"]
+    if {$e != 1} { error "False negative after COPY for cfcopy_item_$i" }
   }
 }
-r DEL cf_copy_probe_src cf_copy_probe_dst
 
-if {$copy_supported} {
-  test_assert "COPY cuckoo key preserves data" {
-    r DEL cf_copy_src cf_copy_dst
-    r CF.RESERVE cf_copy_src 200
-    for {set i 0} {$i < 50} {incr i} {
-      r CF.ADD cf_copy_src "cfcopy_item_$i"
-    }
-    r COPY cf_copy_src cf_copy_dst REPLACE
-    for {set i 0} {$i < 50} {incr i} {
-      set e [r CF.EXISTS cf_copy_dst "cfcopy_item_$i"]
-      if {$e != 1} { error "False negative after COPY for cfcopy_item_$i" }
-    }
-  }
-
-  test_assert "COPY cuckoo key: source remains intact" {
-    for {set i 0} {$i < 50} {incr i} {
-      set e [r CF.EXISTS cf_copy_src "cfcopy_item_$i"]
-      if {$e != 1} { error "Source false negative after COPY for cfcopy_item_$i" }
-    }
+test_assert "COPY cuckoo key: source remains intact" {
+  for {set i 0} {$i < 50} {incr i} {
+    set e [r CF.EXISTS cf_copy_src "cfcopy_item_$i"]
+    if {$e != 1} { error "Source false negative after COPY for cfcopy_item_$i" }
   }
 }
 
@@ -1004,13 +990,14 @@ test_assert "Default config creates filter with expected defaults" {
   if {$mi != 20} { error "Default max iterations should be 20, got $mi" }
 }
 
-test_assert "Module load args override CF_BUCKET_SIZE, CF_INITIAL_SIZE, CF_EXPANSION, CF_MAX_ITERATIONS" {
+test_assert "Native CF config overrides filter defaults" {
   global module_path
   set cfg_port [find_free_port]
   set cfg_dir [file join $::test_dir cfg]
   file mkdir $cfg_dir
   set cfg_fd [start_redis $cfg_port $cfg_dir dump.rdb \
-    CF_BUCKET_SIZE 4 CF_INITIAL_SIZE 256 CF_EXPANSION 3 CF_MAX_ITERATIONS 30]
+    --geminibloom.cf-bucket-size 4 --geminibloom.cf-initial-size 256 \
+    --geminibloom.cf-expansion 3 --geminibloom.cf-max-iterations 30]
 
   set old_fd $::redis_fd
   set cfg_err ""
@@ -1045,48 +1032,16 @@ test_assert "Module load args override CF_BUCKET_SIZE, CF_INITIAL_SIZE, CF_EXPAN
   if {$buckets < 64} { error "configured initial size should yield >=64 buckets, got $buckets" }
 }
 
-test_assert "Module load rejects CF_BUCKET_SIZE missing value" {
-  module_load_should_fail "missing CF_BUCKET_SIZE" CF_BUCKET_SIZE
+test_assert "Module rejects positional CF arguments" {
+  module_load_should_fail "positional CF argument" CF_BUCKET_SIZE 4
 }
 
-test_assert "Module load rejects CF_BUCKET_SIZE out of range" {
-  module_load_should_fail "bad CF_BUCKET_SIZE" CF_BUCKET_SIZE 0
-}
-
-test_assert "Module load rejects CF_INITIAL_SIZE missing value" {
-  module_load_should_fail "missing CF_INITIAL_SIZE" CF_INITIAL_SIZE
-}
-
-test_assert "Module load rejects CF_INITIAL_SIZE zero" {
-  module_load_should_fail "bad CF_INITIAL_SIZE" CF_INITIAL_SIZE 0
-}
-
-test_assert "Module load rejects CF_MAX_ITERATIONS missing value" {
-  module_load_should_fail "missing CF_MAX_ITERATIONS" CF_MAX_ITERATIONS
-}
-
-test_assert "Module load rejects CF_MAX_ITERATIONS zero" {
-  module_load_should_fail "bad CF_MAX_ITERATIONS" CF_MAX_ITERATIONS 0
-}
-
-test_assert "Module load rejects CF_EXPANSION missing value" {
-  module_load_should_fail "missing CF_EXPANSION" CF_EXPANSION
-}
-
-test_assert "Module load rejects CF_EXPANSION out of range" {
-  module_load_should_fail "bad CF_EXPANSION" CF_EXPANSION -1
-}
-
-test_assert "Module load rejects CF_MAX_EXPANSIONS missing value" {
-  module_load_should_fail "missing CF_MAX_EXPANSIONS" CF_MAX_EXPANSIONS
-}
-
-test_assert "Module load rejects CF_MAX_EXPANSIONS zero" {
-  module_load_should_fail "bad CF_MAX_EXPANSIONS" CF_MAX_EXPANSIONS 0
-}
-
-test_assert "Module load rejects unknown config argument" {
-  module_load_should_fail "unknown config" UNKNOWN_CF_ARG 1
+test_assert "Invalid native CF defaults prevent startup" {
+  module_load_should_fail "zero bucket size" --geminibloom.cf-bucket-size 0
+  module_load_should_fail "zero capacity" --geminibloom.cf-initial-size 0
+  module_load_should_fail "zero iteration limit" --geminibloom.cf-max-iterations 0
+  module_load_should_fail "negative expansion" --geminibloom.cf-expansion -1
+  module_load_should_fail "zero expansion limit" --geminibloom.cf-max-expansions 0
 }
 
 puts "\n=== Replication (master/replica) ==="

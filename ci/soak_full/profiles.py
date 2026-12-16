@@ -226,19 +226,19 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
         },
         extra_redis_conf=["aof-load-truncated yes"],
     ),
-    "rdb-fuzz-upgrade": ProfileSpec(
-        name="rdb-fuzz-upgrade",
+    "rdb-fuzz-restart": ProfileSpec(
+        name="rdb-fuzz-restart",
         description=(
-            "RDB malformed/truncated fuzz soak & cross-version upgrade (PS9): "
+            "RDB malformed/truncated fuzz soak & cold restart (PS9): "
             "mutated/truncated RESTORE fuzzing across all module data types, "
             "truncated live dump.rdb cold-start fuzzing (verifying zero SIGSEGV/ASan), "
-            "and cross-version (--prev-build-dir) RDB reload integrity across all 6 modules."
+            "and RDB integrity after a cold restart across all 6 modules."
         ),
         topology_kind="master_replica",
         default_phases=[
             "P_rdb_restore_fuzz",
             "P_rdb_file_fuzz",
-            "P_rdb_upgrade_ps9",
+            "P_rdb_restart_ps9",
         ],
         workload_weights={
             "json": 0.18,

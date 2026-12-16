@@ -138,7 +138,7 @@ int FtSugAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   args.reserve(static_cast<size_t>(argc - 1));
   for (int i = 1; i < argc; i++) args.emplace_back(ArgView(argv[i]));
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   if (!is_replicated && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     gemini_search::ClusterSuggestPlan splan;
@@ -212,7 +212,7 @@ int FtSugDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   std::string dict_name(ArgView(argv[1]));
   std::vector<std::string> args = {dict_name, ArgStr(argv[2])};
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   if (!is_replicated && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     gemini_search::ClusterSuggestPlan splan;
@@ -323,7 +323,7 @@ int FtDictAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   args.reserve(static_cast<size_t>(argc - 1));
   for (int i = 1; i < argc; i++) args.emplace_back(ArgView(argv[i]));
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                             REDISMODULE_CTX_FLAGS_SLAVE |
@@ -357,7 +357,7 @@ int FtDictDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   args.reserve(static_cast<size_t>(argc - 1));
   for (int i = 1; i < argc; i++) args.emplace_back(ArgView(argv[i]));
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                             REDISMODULE_CTX_FLAGS_SLAVE |
@@ -423,7 +423,7 @@ int FtSynUpdateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
                                             REDISMODULE_CTX_FLAGS_SLAVE |
@@ -734,13 +734,11 @@ int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   if (MatchArg(sub, "SET")) {
     if (argc < 4) return RedisModule_WrongArity(ctx);
-    if (RedisModule_GetContextFlags) {
-      int cflags = RedisModule_GetContextFlags(ctx);
-      if ((cflags & REDISMODULE_CTX_FLAGS_SLAVE) &&
-          (cflags & REDISMODULE_CTX_FLAGS_READONLY)) {
-        return RedisModule_ReplyWithError(
-            ctx, "READONLY You can't write against a read only replica.");
-      }
+    int cflags = RedisModule_GetContextFlags(ctx);
+    if ((cflags & REDISMODULE_CTX_FLAGS_SLAVE) &&
+        (cflags & REDISMODULE_CTX_FLAGS_READONLY)) {
+      return RedisModule_ReplyWithError(
+          ctx, "READONLY You can't write against a read only replica.");
     }
     std::string val(ArgView(argv[3]));
     {

@@ -535,8 +535,7 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!filter) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
   if (RejectIfLoading(ctx, filter)) return REDISMODULE_OK;
 
-  if (RedisModule_GetContextFlags && RedisModule_ReplyWithMap &&
-      (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3)) {
+  if (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) {
     RedisModule_ReplyWithMap(ctx, 8);
   } else {
     RedisModule_ReplyWithArray(ctx, 16);

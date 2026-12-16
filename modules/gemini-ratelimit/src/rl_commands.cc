@@ -1,4 +1,5 @@
 #include "rl_commands.h"
+#include "module_key_spec.h"
 
 #include <cctype>
 #include <cstring>
@@ -71,13 +72,6 @@ bool ParseI64(RedisModuleString* s, int64_t* out) {
   if (RedisModule_StringToLongLong(s, &v) != REDISMODULE_OK) return false;
   *out = static_cast<int64_t>(v);
   return true;
-}
-
-int ReplyMapLen(RedisModuleCtx* ctx, size_t pairs) {
-  if (RedisModule_ReplyWithMap) {
-    return RedisModule_ReplyWithMap(ctx, static_cast<long>(pairs));
-  }
-  return RedisModule_ReplyWithArray(ctx, static_cast<long>(pairs * 2));
 }
 
 void ReplyKVStr(RedisModuleCtx* ctx, const char* k, std::string_view v) {
@@ -271,17 +265,17 @@ QuotaLimiter* OpenExistingLimiter(RedisModuleCtx* ctx, RedisModuleString* key_st
 }
 
 void ReplyAcquireResult(RedisModuleCtx* ctx, const AcquireResult& res) {
-  ReplyMapLen(ctx, 6);
+  RedisModule_ReplyWithMap(ctx, 6);
   ReplyKVI64(ctx, "allowed", res.allowed ? 1 : 0);
   ReplyKVStr(ctx, "blocking_rule", res.blocking_rule);
   ReplyKVI64(ctx, "retry_after_ms", res.retry_after_ms);
   ReplyKVI64(ctx, "reset_after_ms", res.reset_after_ms);
   ReplyKVStr(ctx, "lease_id", res.lease_id);
   RedisModule_ReplyWithSimpleString(ctx, "rules");
-  ReplyMapLen(ctx, res.rules.size());
+  RedisModule_ReplyWithMap(ctx, static_cast<long>(res.rules.size()));
   for (const auto& r : res.rules) {
     RedisModule_ReplyWithStringBuffer(ctx, r.rule_name.data(), r.rule_name.size());
-    ReplyMapLen(ctx, 4);
+    RedisModule_ReplyWithMap(ctx, 4);
     ReplyKVI64(ctx, "remaining", r.remaining);
     ReplyKVI64(ctx, "limit", r.limit);
     ReplyKVI64(ctx, "retry_after_ms", r.retry_after_ms);
@@ -290,14 +284,14 @@ void ReplyAcquireResult(RedisModuleCtx* ctx, const AcquireResult& res) {
 }
 
 void ReplySettleResult(RedisModuleCtx* ctx, const SettleResult& res) {
-  ReplyMapLen(ctx, 3);
+  RedisModule_ReplyWithMap(ctx, 3);
   ReplyKVI64(ctx, "settled", res.settled ? 1 : 0);
   ReplyKVStr(ctx, "status", res.status);
   RedisModule_ReplyWithSimpleString(ctx, "adjustments");
-  ReplyMapLen(ctx, res.adjustments.size());
+  RedisModule_ReplyWithMap(ctx, static_cast<long>(res.adjustments.size()));
   for (const auto& adj : res.adjustments) {
     RedisModule_ReplyWithStringBuffer(ctx, adj.rule_name.data(), adj.rule_name.size());
-    ReplyMapLen(ctx, 2);
+    RedisModule_ReplyWithMap(ctx, 2);
     ReplyKVI64(ctx, "delta", adj.delta);
     ReplyKVI64(ctx, "remaining", adj.remaining);
   }
@@ -1094,15 +1088,15 @@ int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   size_t mem_bytes = lim->MemoryUsage();
   RedisModule_CloseKey(key);
 
-  ReplyMapLen(ctx, 4);
+  RedisModule_ReplyWithMap(ctx, 4);
   ReplyKVI64(ctx, "rule_count", static_cast<int64_t>(infos.size()));
   ReplyKVI64(ctx, "active_leases", static_cast<int64_t>(active_leases));
   ReplyKVI64(ctx, "memory_bytes", static_cast<int64_t>(mem_bytes));
   RedisModule_ReplyWithSimpleString(ctx, "rules");
-  ReplyMapLen(ctx, infos.size());
+  RedisModule_ReplyWithMap(ctx, static_cast<long>(infos.size()));
   for (const auto& info : infos) {
     RedisModule_ReplyWithStringBuffer(ctx, info.config.name.data(), info.config.name.size());
-    ReplyMapLen(ctx, 11);
+    RedisModule_ReplyWithMap(ctx, 11);
     ReplyKVStr(ctx, "type", RuleTypeToString(info.config.type));
     ReplyKVI64(ctx, "limit", info.config.limit);
     ReplyKVI64(ctx, "period_ms", info.config.period_ms);
@@ -1211,38 +1205,6 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
-int RegisterSingleKeyCmd(RedisModuleCtx* ctx, const char* name, RedisModuleCmdFunc fn, const char* flags, int arity,
-                         bool is_write, bool is_insert) {
-  if (RedisModule_CreateCommand(ctx, name, fn, flags, 1, 1, 1) == REDISMODULE_ERR) {
-    return REDISMODULE_ERR;
-  }
-  if (RedisModule_GetCommand && RedisModule_SetCommandInfo) {
-    RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, name);
-    if (cmd) {
-      RedisModuleCommandInfo info = {};
-      info.version = REDISMODULE_COMMAND_INFO_VERSION;
-      info.arity = arity;
-      RedisModuleCommandKeySpec spec = {};
-      if (is_write) {
-        spec.flags = REDISMODULE_CMD_KEY_RW | REDISMODULE_CMD_KEY_UPDATE;
-        if (is_insert) spec.flags |= REDISMODULE_CMD_KEY_INSERT;
-      } else {
-        spec.flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
-      }
-      spec.begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-      spec.bs.index.pos = 1;
-      spec.find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
-      spec.fk.range.lastkey = 0;
-      spec.fk.range.keystep = 1;
-      spec.fk.range.limit = 0;
-      RedisModuleCommandKeySpec specs[2] = {spec, {}};
-      info.key_specs = specs;
-      RedisModule_SetCommandInfo(cmd, &info);
-    }
-  }
-  return REDISMODULE_OK;
-}
-
 }  // namespace
 
 void DiscardRateLimitChunks(uint64_t client) {
@@ -1284,43 +1246,44 @@ void SwapRateLimitChunkStaging(int db1, int db2) {
 }
 
 int RegisterRateLimitCommands(RedisModuleCtx* ctx) {
-  if (RegisterSingleKeyCmd(ctx, "RL.CREATE", CmdCreate, "write deny-oom fast", -5, true, true) != REDISMODULE_OK) {
+  using gemini::RegisterSingleKeyCmd;
+  if (RegisterSingleKeyCmd(ctx, "RL.CREATE", CmdCreate, "write deny-oom fast", -5, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.RULE.SET", CmdRuleSet, "write deny-oom fast", -5, true, true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.RULE.SET", CmdRuleSet, "write deny-oom fast", -5, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.RULE.DEL", CmdRuleDel, "write fast", 3, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.RULE.DEL", CmdRuleDel, "write fast", 3, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.RESET", CmdReset, "write fast", -2, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.RESET", CmdReset, "write fast", -2, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.ACQUIRE", CmdAcquire, "write deny-oom", -5, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.ACQUIRE", CmdAcquire, "write deny-oom", -5, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.SETTLE", CmdSettle, "write", -3, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.SETTLE", CmdSettle, "write", -3, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.RELEASE", CmdRelease, "write", -3, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.RELEASE", CmdRelease, "write", -3, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.RENEW", CmdRenew, "write", -5, true, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.RENEW", CmdRenew, "write", -5, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.THROTTLE", CmdThrottle, "write deny-oom fast", -5, true, true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.THROTTLE", CmdThrottle, "write deny-oom fast", -5, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.PEEK", CmdPeek, "readonly", -2, false, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.PEEK", CmdPeek, "readonly", -2, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.INFO", CmdInfo, "readonly", -2, false, false) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.INFO", CmdInfo, "readonly", -2, false) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RegisterSingleKeyCmd(ctx, "RL.LOADCHUNK", CmdLoadChunk, "write deny-oom admin", 5, true, true) != REDISMODULE_OK) {
+  if (RegisterSingleKeyCmd(ctx, "RL.LOADCHUNK", CmdLoadChunk, "write deny-oom admin", 5, true) != REDISMODULE_OK) {
     return REDISMODULE_ERR;
   }
-  if (RedisModule_SetCommandACLCategories && RedisModule_GetCommand) {
+  if (RedisModule_SetCommandACLCategories) {
     auto* cmd = RedisModule_GetCommand(ctx, "RL.LOADCHUNK");
     if (!cmd || RedisModule_SetCommandACLCategories(cmd, "admin") != REDISMODULE_OK) return REDISMODULE_ERR;
   }

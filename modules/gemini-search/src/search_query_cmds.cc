@@ -1303,8 +1303,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
     // Phase 50: Non-blocking async KNN offload via BlockedClientRegistry
     size_t async_min = GetAsyncMinDocs();
-    if (RedisModule_BlockClient && RedisModule_UnblockClient &&
-        async_min > 0 && doc_count >= async_min && has_vidx) {
+    if (async_min > 0 && doc_count >= async_min && has_vidx) {
       struct AsyncKnnRow {
         std::string doc_id;
         bool has_payload = false;
@@ -1435,9 +1434,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       kctx->score_field = DistanceOutputName(opts, parsed.knn_score_alias.empty()
                                                       ? "__vec_score" : parsed.knn_score_alias);
       s_knn_reg.Register(bc, kctx);
-      if (RedisModule_SetDisconnectCallback) {
-        RedisModule_SetDisconnectCallback(bc, DiscCb);
-      }
+      RedisModule_SetDisconnectCallback(bc, DiscCb);
 
       GetSearchExecutor().Submit(
           [kctx, bc, idx_str, entry_ptr, parsed = std::move(parsed), qvec = std::move(qvec),
@@ -1621,8 +1618,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
          !parsed.root.is_phrase && parsed.root.text_terms.size() == 1 &&
          !opts.withscores && !opts.has_sortby && !opts.has_inkeys &&
          opts.numeric_filters.empty() && !opts.has_geofilter && opts.has_limit);
-    if (RedisModule_BlockClient && RedisModule_UnblockClient &&
-        async_min > 0 && doc_count >= async_min && !is_trivial_single_term) {
+    if (async_min > 0 && doc_count >= async_min && !is_trivial_single_term) {
       struct AsyncSearchRow {
         std::string doc_id;
         double score = 0;
@@ -1778,9 +1774,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       sctx->bc = bc;
       sctx->opts = opts;
       s_search_reg.Register(bc, sctx);
-      if (RedisModule_SetDisconnectCallback) {
-        RedisModule_SetDisconnectCallback(bc, DiscCb);
-      }
+      RedisModule_SetDisconnectCallback(bc, DiscCb);
 
       GetSearchExecutor().Submit(
           [sctx, bc, idx_str, entry_ptr, parsed = std::move(parsed), opts = std::move(opts),
@@ -4033,8 +4027,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   // Phase 53: Non-blocking async offload for FT.HYBRID (race-free BlockedClientRegistry)
   size_t async_min = GetAsyncMinDocs();
-  if (RedisModule_BlockClient && RedisModule_UnblockClient &&
-      async_min > 0 && doc_count >= async_min) {
+  if (async_min > 0 && doc_count >= async_min) {
     struct AsyncHybridRow {
       std::string doc_id;
       std::string score_str;
@@ -4200,9 +4193,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     hctx->bc = bc;
     hctx->opts = opts;
     s_hybrid_reg.Register(bc, hctx);
-    if (RedisModule_SetDisconnectCallback) {
-      RedisModule_SetDisconnectCallback(bc, DiscCb);
-    }
+    RedisModule_SetDisconnectCallback(bc, DiscCb);
 
     GetSearchExecutor().Submit(
         [hctx, bc, idx_str, entry_ptr, vec_field = std::move(vec_field), qvec = std::move(qvec),

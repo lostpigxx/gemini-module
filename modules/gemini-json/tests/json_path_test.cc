@@ -284,9 +284,9 @@ TEST(PathParseTest, UnionIndices) {
   auto& seg = r.path.segments.back();
   EXPECT_EQ(seg.type, PathSegType::kUnion);
   ASSERT_EQ(seg.union_params.members.size(), 2u);
-  EXPECT_TRUE(seg.union_params.members[0].is_index);
+  EXPECT_EQ(seg.union_params.members[0].kind, UnionMember::Kind::kIndex);
   EXPECT_EQ(seg.union_params.members[0].index, 0);
-  EXPECT_TRUE(seg.union_params.members[1].is_index);
+  EXPECT_EQ(seg.union_params.members[1].kind, UnionMember::Kind::kIndex);
   EXPECT_EQ(seg.union_params.members[1].index, 2);
 }
 
@@ -296,7 +296,7 @@ TEST(PathParseTest, UnionKeys) {
   auto& seg = r.path.segments.back();
   EXPECT_EQ(seg.type, PathSegType::kUnion);
   ASSERT_EQ(seg.union_params.members.size(), 2u);
-  EXPECT_FALSE(seg.union_params.members[0].is_index);
+  EXPECT_EQ(seg.union_params.members[0].kind, UnionMember::Kind::kKey);
   EXPECT_EQ(seg.union_params.members[0].key, "name");
   EXPECT_EQ(seg.union_params.members[1].key, "age");
 }
@@ -371,66 +371,80 @@ TEST(PathEvalTest, UnionInChain) {
 
 TEST(PathParseTest, FilterExistence) {
   auto r = ParsePath("$.store.book[?(@.isbn)]");
-  EXPECT_EQ(r.error, nullptr);
+  ASSERT_EQ(r.error, nullptr);
   auto& seg = r.path.segments.back();
-  EXPECT_EQ(seg.type, PathSegType::kFilter);
-  ASSERT_EQ(seg.filter.field_path.size(), 1u);
-  EXPECT_EQ(seg.filter.field_path[0], "isbn");
-  EXPECT_EQ(seg.filter.op, FilterOp::kExists);
+  ASSERT_EQ(seg.type, PathSegType::kFilter);
+  const auto& node = seg.filter.nodes.at(seg.filter.root);
+  ASSERT_EQ(node.lhs.steps.size(), 1u);
+  EXPECT_EQ(node.lhs.steps[0].key, "isbn");
+  EXPECT_EQ(node.op, FilterOp::kExists);
 }
 
 TEST(PathParseTest, FilterEquality) {
   auto r = ParsePath("$.store.book[?(@.category == 'fiction')]");
-  EXPECT_EQ(r.error, nullptr);
+  ASSERT_EQ(r.error, nullptr);
   auto& seg = r.path.segments.back();
-  EXPECT_EQ(seg.type, PathSegType::kFilter);
-  EXPECT_EQ(seg.filter.op, FilterOp::kEq);
-  EXPECT_EQ(seg.filter.value.kind, FilterValue::Kind::kString);
-  EXPECT_EQ(seg.filter.value.str_val, "fiction");
+  ASSERT_EQ(seg.type, PathSegType::kFilter);
+  const auto& node = seg.filter.nodes.at(seg.filter.root);
+  EXPECT_EQ(node.op, FilterOp::kEq);
+  EXPECT_EQ(node.rhs.literal.kind, FilterValue::Kind::kString);
+  EXPECT_EQ(node.rhs.literal.str_val, "fiction");
 }
 
 TEST(PathParseTest, FilterGreaterThan) {
   auto r = ParsePath("$.store.book[?(@.price > 10)]");
-  EXPECT_EQ(r.error, nullptr);
-  EXPECT_EQ(r.path.segments.back().filter.op, FilterOp::kGt);
-  EXPECT_EQ(r.path.segments.back().filter.value.kind, FilterValue::Kind::kInteger);
-  EXPECT_EQ(r.path.segments.back().filter.value.int_val, 10);
+  ASSERT_EQ(r.error, nullptr);
+  const auto& filter = r.path.segments.back().filter;
+  const auto& node = filter.nodes.at(filter.root);
+  EXPECT_EQ(node.op, FilterOp::kGt);
+  EXPECT_EQ(node.rhs.literal.kind, FilterValue::Kind::kInteger);
+  EXPECT_EQ(node.rhs.literal.int_val, 10);
 }
 
 TEST(PathParseTest, FilterLessThanEqual) {
   auto r = ParsePath("$.store.book[?(@.price <= 8.99)]");
-  EXPECT_EQ(r.error, nullptr);
-  EXPECT_EQ(r.path.segments.back().filter.op, FilterOp::kLe);
-  EXPECT_EQ(r.path.segments.back().filter.value.kind, FilterValue::Kind::kNumber);
-  EXPECT_DOUBLE_EQ(r.path.segments.back().filter.value.num_val, 8.99);
+  ASSERT_EQ(r.error, nullptr);
+  const auto& filter = r.path.segments.back().filter;
+  const auto& node = filter.nodes.at(filter.root);
+  EXPECT_EQ(node.op, FilterOp::kLe);
+  EXPECT_EQ(node.rhs.literal.kind, FilterValue::Kind::kNumber);
+  EXPECT_DOUBLE_EQ(node.rhs.literal.num_val, 8.99);
 }
 
 TEST(PathParseTest, FilterNotEqual) {
   auto r = ParsePath("$.arr[?(@.x != 5)]");
-  EXPECT_EQ(r.error, nullptr);
-  EXPECT_EQ(r.path.segments.back().filter.op, FilterOp::kNe);
+  ASSERT_EQ(r.error, nullptr);
+  const auto& filter = r.path.segments.back().filter;
+  const auto& node = filter.nodes.at(filter.root);
+  EXPECT_EQ(node.op, FilterOp::kNe);
 }
 
 TEST(PathParseTest, FilterNestedField) {
   auto r = ParsePath("$[?(@.a.b == 1)]");
-  EXPECT_EQ(r.error, nullptr);
-  auto& fp = r.path.segments.back().filter.field_path;
+  ASSERT_EQ(r.error, nullptr);
+  const auto& filter = r.path.segments.back().filter;
+  const auto& node = filter.nodes.at(filter.root);
+  auto& fp = node.lhs.steps;
   ASSERT_EQ(fp.size(), 2u);
-  EXPECT_EQ(fp[0], "a");
-  EXPECT_EQ(fp[1], "b");
+  EXPECT_EQ(fp[0].key, "a");
+  EXPECT_EQ(fp[1].key, "b");
 }
 
 TEST(PathParseTest, FilterBoolValue) {
   auto r = ParsePath("$[?(@.active == true)]");
-  EXPECT_EQ(r.error, nullptr);
-  EXPECT_EQ(r.path.segments.back().filter.value.kind, FilterValue::Kind::kBool);
-  EXPECT_TRUE(r.path.segments.back().filter.value.bool_val);
+  ASSERT_EQ(r.error, nullptr);
+  const auto& filter = r.path.segments.back().filter;
+  const auto& node = filter.nodes.at(filter.root);
+  EXPECT_EQ(node.rhs.literal.kind, FilterValue::Kind::kBool);
+  EXPECT_TRUE(node.rhs.literal.bool_val);
 }
 
 TEST(PathParseTest, FilterNullValue) {
   auto r = ParsePath("$[?(@.x == null)]");
-  EXPECT_EQ(r.error, nullptr);
-  EXPECT_EQ(r.path.segments.back().filter.value.kind, FilterValue::Kind::kNull);
+  ASSERT_EQ(r.error, nullptr);
+  const auto& filter = r.path.segments.back().filter;
+  const auto& node = filter.nodes.at(filter.root);
+  EXPECT_EQ(node.rhs.literal.kind, FilterValue::Kind::kNull);
 }
 
 // --- Filter Evaluation ---
@@ -513,8 +527,10 @@ TEST(PathParseTest, FilterNumberNonNullTerminatedBuffer) {
   std::string_view sv(raw.data(), 15);  // "$[?(@.x == 12)]"
   auto r = ParsePath(sv);
   ASSERT_EQ(r.error, nullptr);
-  EXPECT_EQ(r.path.segments.back().filter.value.kind, FilterValue::Kind::kInteger);
-  EXPECT_EQ(r.path.segments.back().filter.value.int_val, 12);
+  const auto& filter = r.path.segments.back().filter;
+  const auto& node = filter.nodes.at(filter.root);
+  EXPECT_EQ(node.rhs.literal.kind, FilterValue::Kind::kInteger);
+  EXPECT_EQ(node.rhs.literal.int_val, 12);
 }
 
 TEST(PathEvalTest, EmptyObjectKeyMatch) {

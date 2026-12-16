@@ -841,20 +841,15 @@ test_assert "MEMORY USAGE grows with document size" {
 }
 
 test_assert "COPY clones JSON key independently (Redis 7+)" {
-  set srv_info [r INFO server]
-  set rver 0
-  if {[regexp {redis_version:(\d+)\.} $srv_info -> maj]} { set rver $maj }
-  if {$rver >= 7} {
-    r JSON.SET copy_src $ {{"x":1,"arr":[10,20]}}
-    r COPY copy_src copy_dst
-    r JSON.NUMINCRBY copy_dst .x 99
-    set v_src [r JSON.GET copy_src .x]
-    set v_dst [r JSON.GET copy_dst .x]
-    if {$v_src != 1 || $v_dst != 100} {
-      error "COPY not independent: src=$v_src dst=$v_dst"
-    }
-    r DEL copy_src copy_dst
+  r JSON.SET copy_src $ {{"x":1,"arr":[10,20]}}
+  r COPY copy_src copy_dst
+  r JSON.NUMINCRBY copy_dst .x 99
+  set v_src [r JSON.GET copy_src .x]
+  set v_dst [r JSON.GET copy_dst .x]
+  if {$v_src != 1 || $v_dst != 100} {
+    error "COPY not independent: src=$v_src dst=$v_dst"
   }
+  r DEL copy_src copy_dst
 }
 
 proc replication_progress {rep_fd start} {
@@ -1521,12 +1516,12 @@ test_assert "JSON.SET TryCreateAtLeafKey recursive path on nested CompactObj (no
 test_assert "Restart native to COMPAT to native with a mixed snapshot" {
   r JSON.SET native $ {{"n":1}}
   r PEXPIRE native 90000
-  foreach mode {COMPAT {} COMPAT} {
+  foreach mode {yes no yes} {
     r SAVE
     catch {r SHUTDOWN NOSAVE}
     catch {close $redis_fd}
     after 200
-    start_redis $module_path $port {*}$mode
+    start_redis $module_path $port --geminijson.compat-mode $mode
     set redis_fd [redis_connect localhost $port]
     if {[r TYPE native] ne "GmJsonDo-" || [r PTTL native] <= 0} {error "native type or TTL lost"}
     if {![r EXISTS compat]} {
@@ -1583,12 +1578,12 @@ test_assert "Issue #102 #2: Mixed array element types survive COPY, MSET, RDB (n
     error "Expected ReJSON-RL encoding preserved for mixobj_compat, got [r TYPE mixobj_compat]"
   }
 
-  foreach mode {{} COMPAT} {
+  foreach mode {no yes} {
     r SAVE
     catch {r SHUTDOWN NOSAVE}
     catch {close $redis_fd}
     after 200
-    start_redis $module_path $port {*}$mode
+    start_redis $module_path $port --geminijson.compat-mode $mode
     set redis_fd [redis_connect localhost $port]
     if {[r TYPE mixobj_native] ne "GmJsonDo-" || [r TYPE mixobj_compat] ne "ReJSON-RL"} {
       error "Encoding changed across RDB ($mode): native=[r TYPE mixobj_native] compat=[r TYPE mixobj_compat]"

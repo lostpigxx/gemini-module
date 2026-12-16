@@ -366,7 +366,7 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
 }
 
 // ======================================================================
-// JSON text RDB format (encver 1 & 3) — compat with RedisJSON
+// JSON text RDB format (encver 3) — compat with RedisJSON
 // ======================================================================
 
 static void TextSave(RedisModuleIO* rdb, const JsonValue* v) {
@@ -391,8 +391,8 @@ static JsonValue* TextLoad(RedisModuleIO* rdb) {
 // ======================================================================
 
 void* RdbLoadJson(RedisModuleIO* rdb, int encver) {
-  if (encver == 1 || encver == 3) return TextLoad(rdb);
-  if (encver == 2) return BinaryLoad(rdb, 0);
+  if (encver == kJsonEncVerCompat) return TextLoad(rdb);
+  if (encver == kJsonEncVerBinary) return BinaryLoad(rdb, 0);
   return nullptr;
 }
 
