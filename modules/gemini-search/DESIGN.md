@@ -8,7 +8,7 @@ gemini-search 是一个基于 C++20 从零实现的 Redis 全文检索、向量�
 
 - **目标 Redis 版本**：仅面向 **Redis 7**（基线 Redis 7.2.11），不考虑 Redis 5/6 兼容。
 - **Clean-room 原则**：严格仅基于公开命令文档（redis.io）和学术算法（BM25、Porter2、Double Metaphone、HNSW arXiv:1603.09320、RRF、Ray Casting、Chan 并行方差、HyperLogLog、T-Digest）独立设计与实现，禁止阅读或引用 RediSearch 源码（RSALv2/SSPL）。
-- **数据格式** 单机、主从和集群均通过 RDB AUX v3 持久化索引。旧版模块类型 `GmSearch-`（编码版本 1 到 15）用于兼容历史快照。
+- **数据格式** 单机、主从和集群统一使用 RDB AUX v6。`GmSearch-` 的模块编码版本为 15，HNSW 图块版本为 2。
 
 ---
 
@@ -28,7 +28,7 @@ modules/gemini-search/
     search_agg_cmds.cc       # FT.AGGREGATE / CURSOR / 聚合管道与游标生命周期
     search_aux_cmds.cc       # FT.SUG* / DICT* / SYN* / SPELLCHECK / CONFIG / _DEBUG
     search_keyspace.cc       # ON HASH / ON JSON 扫描、后台增量建索引 Timer、Keyspace 事件与 FLUSHDB/LOADING
-    search_rdb.h/.cc         # RDB 序列化/反序列化（encver 1..15）、aux_save2/aux_load（v1/v2/v3）、AOF Rewrite、ModuleType 回调
+    search_rdb.h/.cc         # AUX v6 持久化与加载校验
     cluster_topology.h/.cc   # Redis Cluster 检测、Cluster Bus Hello 自动发现、slot_to_master/owns_slots、IP 白名单与 FT._DEBUG CLUSTER
     cluster_coordinator.h/.cc # 分布式 Coordinator 状态机（DDL 预备与提交、SchemaSync、FT.SEARCH/HYBRID/AGGREGATE/INFO/TAGVALS/SPELLCHECK/SUG/PROFILE/CURSOR）
     # ── 纯算法核心层（不 include redismodule.h，可独立编译运行 GTest）──
@@ -89,39 +89,27 @@ modules/gemini-search/
 
 ---
 
-## 4. 持久化与 ModuleType 回调（Redis 7）
+## 4. 持久化与恢复
 
-### 4.1 历史 RDB 数据类型（`GmSearch-`，`kSearchEncVer = 15`）
+### 4.1 全局索引
 
-- 兼容历史 RDB 的 `encver 1..15`。整库加载完成后，`FinishLegacySearchLoad` 清理旧索引键，后续快照通过 AUX 保存索引。单键 RESTORE 无法导入全局索引。
-- `encver 13` 完整持久化：索引名、前缀、数据源类型（`HASH`/`JSON`）、全部字段定义（含 `VECTOR` 参数与 `FLOAT32`/`FLOAT64`/`FLOAT16`/`BFLOAT16`、`QUANTIZATION SQ8/BQ`、`json_path`、`sortable`/`noindex`/`index_missing`/`index_empty`/`weight`、`nostem`/`phonetic`、`tag_separator`/`case_sensitive`、`geoshape_coord`）、索引选项（自定义 stopwords、`nofreqs`/`nooffsets`/`nohl`、`temporary_ttl`、`language`、`language_field`、`custom_dict`、`filter_expr`）、每索引同义词组、全部文档及二进制 `PAYLOAD`。
-- `encver 14`（Phase 62）新增 `HnswIndex` 分层邻接表与量化向量直接持久化（活节点紧凑重编号、启动线性加载，图块缺失时安全回退到重建）。
-- `encver 15`（Phase 63）新增 BQ 两阶段精排配置（`RERANK FP16|SQ8`、`OVERSAMPLE`）与精排向量持久化。
-- 开启 `REDISMODULE_OPTIONS_HANDLE_IO_ERRORS`，反序列化阶段对 IO 错误、枚举值范围、向量维度、HNSW 图边/度/节点上限、NaN/负权重及各类集合数量上限做严格校验，非法流直接返回 `nullptr`。
+`GmSearch-` 注册 `aux_save2` 和 `aux_load`，在 `REDISMODULE_AUX_AFTER_RDB` 阶段读写全局状态。模块编码版本固定为 15，AUX 内容版本固定为 6。索引不占用 Redis 键，`rdb_load` 拒绝单键导入。
 
-### 4.2 全局非 Key 状态持久化（`aux_save2` / `aux_load`）
+全局状态包含别名、补全词典、术语词典、配置和 Schema Epoch。每个索引保存字段定义、索引选项、同义词以及适用的 HNSW 图块。图块 v2 保存分层邻接表、向量及精排配置，加载时校验维度、边和节点上限。
 
-- 在 `REDISMODULE_AUX_AFTER_RDB` 写入 AUX v3，保留 v1 和 v2 读取兼容性。全局部分包含别名、补全词典、术语词典和配置。
-- 单机和集群都保存 Schema Epoch、索引定义、同义词和 HNSW 图。单机和主从设置 `has_inline_docs=1`，内联文档及载荷。集群设置 `has_inline_docs=0`，在 `LOADING_ENDED` 后从本地分片键恢复文档。
-- 反序列化先读入临时容器，全部校验通过后原子提交，损坏流返回 `REDISMODULE_ERR` 且不污染已有状态。
+### 4.2 文档恢复
 
-### 4.3 AOF Rewrite
-
-- 新索引的 AOF 重写依赖 RDB 前导。历史键的 `AofRewriteSearch` 回调使用 `RedisModule_EmitAOF` 输出 `FT.CREATE`、`FT.SYNUPDATE` 和 `FT.ADD`。
-
-### 4.4 ModuleType 回调
-
-| 回调 | 实现 | 作用 |
+| 模式 | 保存内容 | 恢复方式 |
 |---|---|---|
-| `rdb_load` / `rdb_save` | `RdbLoadSearch` / `RdbSaveSearch` | 索引 RDB 持久化 |
-| `aux_save2` / `aux_load` | `AuxSaveSearch` / `AuxLoadSearch` | 索引、别名、词典、补全和配置持久化 |
-| `aof_rewrite` | `AofRewriteSearch` | 无字段上限的命令式 AOF 重写 |
-| `free` | `FreeSearch` | 释放 `IndexEntry` 与 key value |
-| `mem_usage2` | `SearchMemUsage2` | 统计 `DocumentStore` 精确字节数 + 各索引结构（含 HNSW/SQ8/BQ）内存 |
-| `digest` | `DigestSearch` | 确定性摘要（参与 `DEBUG DIGEST-VALUE`） |
-| `copy2` | `CopySearch2` | 支持 `COPY` 深拷贝为独立索引 |
-| `free_effort2` | `FreeEffortSearch2` | 返回 `1 + doc_store.Size()` 供 Redis 判断 lazy free |
-| `defrag` | `DefragSearch` | C++ 堆分配安全 no-op（返回 0） |
+| 0 | 集群普通索引的定义和图块 | 加载结束后扫描当前分片的键 |
+| 1 | 单机和主从的文档、二进制载荷、待重试的 JSON 键名及扫描未完成标记 | 恢复内联文档，合并增量 AOF 中的 JSON 写入并重试，刷新过期时间，补齐未完成的初始扫描 |
+| 2 | 集群 `SKIPINITIALSCAN` 索引的成员 ID，含待恢复成员 | 仅从已知成员键重建索引及向量图 |
+
+加载器先在临时容器中校验完整数据，再替换索引表。空快照也会清空原有索引。版本不匹配、字段非法或数据截断时返回 `REDISMODULE_ERR`。
+
+### 4.3 AOF 与复制
+
+保留 `aof-use-rdb-preamble yes`，让 AOF 重写包含 AUX。`FT.ADD ... PARTIAL` 传播合并后的完整文档和载荷。`FT.DROPINDEX ... DD` 分开传播实际删除的键与索引删除命令，确保恢复结果不依赖扫描进度。
 
 ---
 
@@ -148,7 +136,7 @@ modules/gemini-search/
 2. **分布式 DDL、持久化与自愈（Phase 67）**：
    - `FT.CREATE` / `FT.DROPINDEX` / `FT.ALTER` / `FT.ALIAS*` / `FT.SYNUPDATE` / `FT.DICT*` 共用预备和提交协议。预备阶段校验架构摘要并临时保留事务，任何主节点拒绝或超时都会中止，所有节点都不执行命令。各主节点须保持时钟同步，超过绝对截止时间的请求不能提交。
    - 协调节点收齐确认后先在本地提交，再把新 `schema_epoch` 和决定发给各节点。提交确认丢失时会明确返回本地已提交，禁止将错误视为已回滚。节点按版本同步架构，同版本摘要不同时以节点 ID 最小的健康主节点为准。架构同步无法重放 `DD` 删除文档等数据操作。此协议没有持久化事务日志，协调节点崩溃时仍需核对各节点。
-   - 新 DDL 帧与旧版本不兼容。滚动升级期间应暂停集群架构变更，直到所有主节点升级完毕。
+   - 集群各节点统一使用 RPC v2。节点发现和数据帧解码均校验协议版本。
    - 新加入或落后节点通过 `kRpcSchemaSyncReq/Resp` 自动拉取全量 Schema 并触发后台增量索引；多 Master 集群下明确拒绝无前缀绑定单槽位的旧版 `FT.ADD`/`FT.DEL`。
 3. **Query-Then-Fetch 与多路融合（Phases 68–69）**：
    - **远端分片零 Redis 主线程阻塞**：RPC 收到查询后直接提交至 `SearchExecutor` 线程池，仅短持 `GetIndicesMutex()` 拷贝 `std::shared_ptr<IndexEntry>`，再持 per-index `shared_lock` 执行局部检索。

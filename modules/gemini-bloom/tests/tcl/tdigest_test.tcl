@@ -490,11 +490,8 @@ test_assert "TDIGEST.ADD rejects NaN atomically without partial writes" {
 }
 
 test_assert "TDIGEST.MERGE Redis 7 COMMAND GETKEYS returns dest and sources" {
-  set srv [r INFO server]
-  if {[regexp {redis_version:([0-9]+)\.} $srv -> major] && $major >= 7} {
-    set keys [r COMMAND GETKEYS TDIGEST.MERGE dst 2 s1 s2 COMPRESSION 200 OVERRIDE]
-    if {$keys ne "dst s1 s2"} { error "expected 'dst s1 s2', got '$keys'" }
-  }
+  set keys [r COMMAND GETKEYS TDIGEST.MERGE dst 2 s1 s2 COMPRESSION 200 OVERRIDE]
+  if {$keys ne "dst s1 s2"} { error "expected 'dst s1 s2', got '$keys'" }
 }
 
 test_assert "TDIGEST query commands succeed on a read-only replica" {

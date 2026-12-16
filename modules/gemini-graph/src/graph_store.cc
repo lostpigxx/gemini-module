@@ -455,12 +455,12 @@ GraphErr Graph::ExpireEdge(EdgeId id, int64_t at_ts_ms) {
 
 GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::string_view new_dst_ext,
                               std::string_view new_type, int64_t at_ts_ms, const EdgeAddOptions& opts,
-                              EdgeId* new_edge_id_out, bool legacy_replay) {
+                              EdgeId* new_edge_id_out) {
   if (!GetEdge(old_id)) {
     return GraphErr::kEdgeNotFound;
   }
   const auto& old = EdgeAt(old_id);
-  if (!legacy_replay && (!old.temporal.IsCurrent() || old.superseded_by != kInvalidEdgeId)) {
+  if (!old.temporal.IsCurrent() || old.superseded_by != kInvalidEdgeId) {
     return GraphErr::kEdgeNotCurrent;
   }
   if (new_src_ext.empty() || new_dst_ext.empty() || new_type.empty()) {
@@ -488,22 +488,13 @@ GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::
 
   // Expire old edge and link superseded_by / superseded_from.
   EdgeRecord& old_er = EdgeAt(old_id);
-  if (GetEdge(old_er.superseded_by)) {
-    EdgeRecord& prev_next = EdgeAt(old_er.superseded_by);
-    if (prev_next.alive && prev_next.superseded_from == old_id) {
-      prev_next.superseded_from = kInvalidEdgeId;
-    }
-  }
-  bool was_current = old_er.temporal.IsCurrent();
   old_er.temporal.valid_to_ms = at_ts_ms;
   old_er.superseded_by = new_id;
   EdgeAt(new_id).superseded_from = old_id;
-  if (was_current && !old_er.temporal.IsCurrent()) {
-    --active_edge_count_;
-    ++expired_edge_count_;
-    UpdateAdjExpiredFlag(&nodes_[old_er.src].out_edges, old_id, true);
-    UpdateAdjExpiredFlag(&nodes_[old_er.dst].in_edges, old_id, true);
-  }
+  --active_edge_count_;
+  ++expired_edge_count_;
+  UpdateAdjExpiredFlag(&nodes_[old_er.src].out_edges, old_id, true);
+  UpdateAdjExpiredFlag(&nodes_[old_er.dst].in_edges, old_id, true);
 
   if (new_edge_id_out) *new_edge_id_out = new_id;
   return GraphErr::kOk;

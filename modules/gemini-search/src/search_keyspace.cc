@@ -1,6 +1,5 @@
 #include "cluster_topology.h"
 #include "search_internal.h"
-#include "search_rdb.h"
 
 #include <algorithm>
 #include <cstring>
@@ -39,14 +38,12 @@ static mstime_t JsonRetryBackoffMs(int attempts) {
 }
 
 static void ArmJsonKeyRetryTimer(RedisModuleCtx* ctx, mstime_t delay_ms) {
-  if (!ctx || !RedisModule_CreateTimer) return;
+  if (!ctx) return;
   if (delay_ms < 20) delay_ms = 20;
   int64_t due_ms = DocumentStore::CurrentEpochMs() + static_cast<int64_t>(delay_ms);
   if (g_json_key_retry_timer_armed) {
     if (due_ms + 5 >= g_json_key_retry_timer_due_ms) return;
-    if (RedisModule_StopTimer) {
-      RedisModule_StopTimer(ctx, g_json_key_retry_timer_id, nullptr);
-    }
+    RedisModule_StopTimer(ctx, g_json_key_retry_timer_id, nullptr);
     g_json_key_retry_timer_armed = false;
   }
   g_json_key_retry_timer_id =
@@ -59,7 +56,7 @@ static void ClearPendingJsonRetries(RedisModuleCtx* ctx) {
   g_pending_json_key_retries.clear();
   g_pending_json_key_retry_order.clear();
   if (g_json_key_retry_timer_armed) {
-    if (ctx && RedisModule_StopTimer) {
+    if (ctx) {
       RedisModule_StopTimer(ctx, g_json_key_retry_timer_id, nullptr);
     }
     g_json_key_retry_timer_armed = false;
@@ -70,23 +67,14 @@ static void ClearPendingJsonRetries(RedisModuleCtx* ctx) {
 
 static int64_t GetOpenKeyAbsExpireMs(RedisModuleKey* rkey) {
   if (!rkey) return 0;
-  if (RedisModule_GetAbsExpire) {
-    mstime_t abs_ms = RedisModule_GetAbsExpire(rkey);
-    return (abs_ms > 0) ? static_cast<int64_t>(abs_ms) : 0;
-  }
-  if (RedisModule_GetExpire) {
-    mstime_t ttl_ms = RedisModule_GetExpire(rkey);
-    if (ttl_ms > 0) {
-      return DocumentStore::CurrentEpochMs() + static_cast<int64_t>(ttl_ms);
-    }
-  }
-  return 0;
+  mstime_t abs_ms = RedisModule_GetAbsExpire(rkey);
+  return abs_ms > 0 ? static_cast<int64_t>(abs_ms) : 0;
 }
 
 static int64_t GetKeyAbsExpireMs(RedisModuleCtx* ctx, const std::string& key_name,
                                  bool* exists_out = nullptr) {
   if (exists_out) *exists_out = false;
-  if (!ctx || !RedisModule_OpenKey) return 0;
+  if (!ctx) return 0;
   RedisModuleString* rms_key =
       RedisModule_CreateString(ctx, key_name.c_str(), key_name.size());
   auto* rkey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(
@@ -608,7 +596,7 @@ static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
 
   if (g_pending_json_key_retries.empty()) {
     g_pending_json_key_retry_order.clear();
-  } else if (RedisModule_CreateTimer) {
+  } else {
     int64_t now_after = DocumentStore::CurrentEpochMs();
     int64_t earliest_due = std::numeric_limits<int64_t>::max();
     for (const auto& [k, st] : g_pending_json_key_retries) {
@@ -622,7 +610,7 @@ static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
 }
 
 static void ScheduleJsonKeyRetry(RedisModuleCtx* ctx, const std::string& key_name) {
-  if (!ctx || !RedisModule_CreateTimer) return;
+  if (!ctx) return;
   const int64_t due_ms = DocumentStore::CurrentEpochMs() + 20;
   auto [it, inserted] =
       g_pending_json_key_retries.emplace(key_name, PendingJsonRetry{0, due_ms});
@@ -1015,14 +1003,14 @@ void OnSwapDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
   }
 
   if (!to_rescan.empty() && ctx) {
-    int prev_db = RedisModule_GetSelectedDb ? RedisModule_GetSelectedDb(ctx) : 0;
-    if (prev_db != 0 && RedisModule_SelectDb) {
+    int prev_db = RedisModule_GetSelectedDb(ctx);
+    if (prev_db != 0) {
       RedisModule_SelectDb(ctx, 0);
     }
     for (auto& entry_ptr : to_rescan) {
       if (!entry_ptr->spec.skip_initial_scan) StartOrRunInitialScan(ctx, *entry_ptr);
     }
-    if (prev_db != 0 && RedisModule_SelectDb) {
+    if (prev_db != 0) {
       RedisModule_SelectDb(ctx, prev_db);
     }
   }
@@ -1032,7 +1020,7 @@ static std::vector<std::string> g_pending_json_cluster_recoveries;
 static bool g_json_recovery_timer_armed = false;
 
 static bool IsClusterStateOk(RedisModuleCtx* ctx) {
-  if (!ctx || !RedisModule_Call) return true;
+  if (!ctx) return true;
   RedisModuleCallReply* rep = RedisModule_Call(ctx, "CLUSTER", "c", "INFO");
   if (!rep) return false;
   bool ok = false;
@@ -1051,10 +1039,8 @@ static void ClusterJsonRecoveryTimerCallback(RedisModuleCtx* ctx, void* /*data*/
   g_json_recovery_timer_armed = false;
   if (g_pending_json_cluster_recoveries.empty()) return;
   if (!IsClusterStateOk(ctx)) {
-    if (RedisModule_CreateTimer) {
-      g_json_recovery_timer_armed = true;
-      RedisModule_CreateTimer(ctx, 50, ClusterJsonRecoveryTimerCallback, nullptr);
-    }
+    g_json_recovery_timer_armed = true;
+    RedisModule_CreateTimer(ctx, 50, ClusterJsonRecoveryTimerCallback, nullptr);
     return;
   }
   std::vector<std::string> pending;
@@ -1075,7 +1061,7 @@ static void ScheduleClusterJsonRecovery(RedisModuleCtx* ctx, const std::string& 
                 idx_name) == g_pending_json_cluster_recoveries.end()) {
     g_pending_json_cluster_recoveries.push_back(idx_name);
   }
-  if (!g_json_recovery_timer_armed && ctx && RedisModule_CreateTimer) {
+  if (!g_json_recovery_timer_armed && ctx) {
     g_json_recovery_timer_armed = true;
     RedisModule_CreateTimer(ctx, 50, ClusterJsonRecoveryTimerCallback, nullptr);
   }
@@ -1095,7 +1081,6 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
     g_aof_dirty_json_keys.clear();
     if (ctx) StopAllBackgroundIndexing(ctx);
   } else if (subevent == REDISMODULE_SUBEVENT_LOADING_ENDED) {
-    FinishLegacySearchLoad(ctx);
     g_is_loading = false;
     g_is_aof_loading = false;
     PendingJsonWrites dirty_json;
@@ -1160,7 +1145,15 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
             break;
           }
         }
-        if (!entry_ptr->pending_members.empty()) RefreshIndexMembers(ctx, *entry_ptr);
+        if (!entry_ptr->pending_members.empty()) {
+          if (entry_ptr->spec.source_type == IndexSourceType::kJson) {
+            // Retry once against the final keyspace, including incremental AOF writes.
+            // IndexJsonKey will put unreadable members back into pending_members.
+            dirty_json[entry_ptr].merge(entry_ptr->pending_members);
+          } else {
+            RefreshIndexMembers(ctx, *entry_ptr);
+          }
+        }
         if (entry_ptr->bg_indexing) {
           // An AUX snapshot may be partial, or incremental AOF may have
           // scheduled a new scan. Finish exactly once against the final DB.
@@ -1214,7 +1207,6 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
       }
     }
   } else if (subevent == REDISMODULE_SUBEVENT_LOADING_FAILED) {
-    FinishLegacySearchLoad(nullptr);
     g_is_loading = false;
     g_is_aof_loading = false;
     g_aof_dirty_json_keys.clear();

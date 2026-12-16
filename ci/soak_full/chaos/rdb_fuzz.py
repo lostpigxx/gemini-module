@@ -1,17 +1,16 @@
-"""RDB malformed/truncated fuzz soak & cross-version upgrade chaos phases (rdb-fuzz-upgrade).
+"""RDB persistence checks for the rdb-fuzz-restart profile.
 
 Covers:
   - P_rdb_restore_fuzz: Mutate/truncate DUMP payloads for all 6 modules' data types
     (BF/CF/CMS/TOPK/TDigest/JSON/Bitmap/TimeSeries/Graph) and fuzz RESTORE; asserts zero crashes & zero sanitizer hits.
-  - P_rdb_file_fuzz: Copy live dump.rdb (all 6 modules + Search AUX v3 + HNSW), truncate/corrupt at
+  - P_rdb_file_fuzz: Copy live dump.rdb (all 6 modules + Search AUX v6 + HNSW), truncate/corrupt at
     multiple offsets, boot isolated temp redis-server instances, assert graceful rejection (no SIGSEGV/ASan).
-  - P_rdb_upgrade_ps9: Cross-version RDB/AOF upgrade check (--prev-build-dir -> current build_dir)
-    verifying 100% data integrity across all 6 modules (Bloom/JSON/Search/Bitmap/TimeSeries/Graph).
+  - P_rdb_restart_ps9: Cold-start a second instance from the snapshot and verify
+    data integrity across Bloom, JSON, Search, Bitmap, TimeSeries and Graph.
 """
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 import random
@@ -88,7 +87,7 @@ def _mutate_blob(blob: bytes, rng: random.Random, mode: int) -> bytes:
 
 
 class RdbFuzzChaosMixin:
-    """Mixin providing rdb-fuzz-upgrade chaos phases on ChaosEngine."""
+    """Mixin providing rdb-fuzz-restart chaos phases on ChaosEngine."""
 
     # ── 1. RESTORE + LOADCHUNK payload fuzzing across all module types ────
     def _p_rdb_restore_fuzz(self, round_idx: int) -> str:
@@ -306,21 +305,16 @@ class RdbFuzzChaosMixin:
 
         return f"tested={tested} truncated RDB cuts ({len(orig)}B), 0 crashes / 0 sanitizer hits"
 
-    # ── 3. Cross-version / Cold-restart RDB upgrade (PS9) ─────────────────
-    def _p_rdb_upgrade_ps9(self, round_idx: int) -> str:
-        prev_dir = self.cfg.prev_build_dir or self.cfg.build_dir
-        prev_cfg = copy.copy(self.cfg)
-        prev_cfg.build_dir = prev_dir
-        prev_label = "prev_build" if self.cfg.prev_build_dir else "self_roundtrip"
-
+    # 3. Cold restart from RDB (PS9)
+    def _p_rdb_restart_ps9(self, round_idx: int) -> str:
         tmp_dir = tempfile.mkdtemp(prefix=f"soak_ps9_r{round_idx}_")
         node_old: Optional[RedisNode] = None
         node_new: Optional[RedisNode] = None
         dim = 16
         try:
             port = find_free_port()
-            # Phase A: Start with prev_build_dir, populate all 3 modules + HNSW + SQ8, SHUTDOWN SAVE
-            node_old = RedisNode(f"ps9_old_r{round_idx}", port, tmp_dir, prev_cfg)
+            # Phase A: Populate six modules and persist them with SHUTDOWN SAVE.
+            node_old = RedisNode(f"ps9_old_r{round_idx}", port, tmp_dir, self.cfg)
             node_old.write_conf(replicaof=None, appendonly=False)
             node_old.start(timeout_sec=30.0)
 
@@ -366,7 +360,7 @@ class RdbFuzzChaosMixin:
             node_old.stop(save=True)
             node_old = None
 
-            # Phase B: Start with current build_dir on the exact same dump.rdb & verify 100% integrity
+            # Phase B: Verify the snapshot on a fresh instance.
             node_new = RedisNode(f"ps9_new_r{round_idx}", find_free_port(), tmp_dir, self.cfg)
             node_new.write_conf(replicaof=None, appendonly=False)
             node_new.start(timeout_sec=30.0)
@@ -415,9 +409,9 @@ class RdbFuzzChaosMixin:
 
             bugs = node_new.check_log_for_bugs()
             if bugs:
-                raise AssertionError(f"PS9: Bug/Sanitizer hit after upgrade load: {bugs[:3]}")
+                raise AssertionError(f"PS9: Bug/Sanitizer hit after restart: {bugs[:3]}")
 
-            return f"mode={prev_label} ({prev_dir} -> {self.cfg.build_dir}), all 6 modules + HNSW OK"
+            return "Cold restart OK for all 6 modules and HNSW"
         finally:
             if node_old is not None:
                 node_old.stop(save=False)

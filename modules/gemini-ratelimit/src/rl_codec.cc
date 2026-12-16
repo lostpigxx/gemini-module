@@ -154,8 +154,7 @@ void EncodeLimiter(const QuotaLimiter& limiter, std::string* out) {
 
     AppendU8(out, r->state.initialized ? 1 : 0);
     AppendI64(out, r->state.tat_us);
-    // GCRA has no token balance. Older encoders wrote zero to this slot,
-    // and older readers use the conservative rounded-up tat_us.
+    // GCRA uses the token balance slot for the fractional credit against tat_us.
     AppendI64(out, r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
     AppendI64(out, r->state.last_refill_ms);
     AppendI64(out, r->state.window_start_ms);

@@ -20,6 +20,7 @@ Verifies:
 from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 import shutil
 import socket
 import struct
@@ -585,43 +586,44 @@ def isolated_search(modules, directory, *options):
         stop_redis(proc)
 
 
+def read_aof_commands(path: Path):
+    """Read RESP commands without splitting fields or payloads on embedded bytes."""
+    with path.open("rb") as f:
+        while line := f.readline():
+            if line.startswith(b"#"):
+                continue
+            assert line.startswith(b"*"), line
+            args = []
+            for _ in range(int(line[1:])):
+                length = f.readline()
+                assert length.startswith(b"$"), length
+                args.append(f.read(int(length[1:])))
+                assert f.read(2) == b"\r\n"
+            yield args
+
+
 def test_partial_replay(search_so: str, workdir: str) -> None:
-    # Both old writers used the identical PARTIAL record. Replay an
-    # actual sequence without first rewriting it through the new module.
-    records = [
-        "FT.CREATE ix ON HASH PREFIX 1 z: SCHEMA t TEXT",
-        "SELECT 1", "FT.ALTER ix SCHEMA ADD n NUMERIC", "SET otherdb yes",
-        "SELECT 0", "HSET z:1 t hello n 2",
-        "FT.CREATE p SCHEMA t TEXT n NUMERIC",
-        "FT.ADD p id PAYLOAD xyz FIELDS t hello",
-        "FT.ADD p id REPLACE PARTIAL FIELDS n 2",
-    ]
-    for merge in (False, True):
-        directory = os.path.join(workdir, f"partial-{merge}")
-        os.makedirs(directory)
-        with open(os.path.join(directory, "appendonly.aof"), "wb") as log:
-            for record in records:
-                tokens = record.split()
-                log.write(f"*{len(tokens)}\r\n".encode())
-                for token in tokens:
-                    log.write(f"${len(token)}\r\n{token}\r\n".encode())
-        extra = ["--geminisearch.aof-partial-merge", "yes"] if merge else []
-        with isolated_search([search_so], directory, "--appendonly", "yes", *extra) as cmd:
-            assert cmd("FT.SEARCH", "ix", "@n:[2 2]", "NOCONTENT") == [1, "z:1"]
-            assert cmd("GET", "otherdb") is None
-            cmd("SELECT", 1)
-            assert cmd("GET", "otherdb") == "yes"
-            cmd("SELECT", 0)
-            result = cmd("FT.SEARCH", "p", "*", "WITHPAYLOADS")
-            assert result[2] == ("xyz" if merge else None), result
-            assert kv_to_dict(result[3]) == ({"n": "2", "t": "hello"} if merge else {"n": "2"})
-            cmd("FT.ADD", "p", "fresh", "PAYLOAD", "a\x00b", "FIELDS", "t", "orange")
-            cmd("FT.ADD", "p", "fresh", "REPLACE", "PARTIAL", "FIELDS", "n", 3)
-        with isolated_search([search_so], directory, "--appendonly", "yes", *extra) as cmd:
-            result = cmd("FT.SEARCH", "p", "orange", "WITHPAYLOADS")
-            assert result[:3] == [1, "fresh", "a\x00b"], result
-            assert kv_to_dict(result[3]) == {"t": "orange", "n": "3"}
-    print("  PASS: legacy ALTER, both PARTIAL policies and materialized binary payloads")
+    directory = os.path.join(workdir, "partial")
+    os.makedirs(directory)
+    opts = ([search_so], directory, "--appendonly", "yes")
+    with isolated_search(*opts) as cmd:
+        cmd("FT.CREATE", "p", "SCHEMA", "t", "TEXT")
+        cmd("FT.ALTER", "p", "SCHEMA", "ADD", "n", "NUMERIC")
+        cmd("FT.ADD", "p", "fresh", "PAYLOAD", "a\x00b", "FIELDS", "t", "orange")
+        cmd("FT.ADD", "p", "fresh", "REPLACE", "PARTIAL", "FIELDS", "n", 3)
+    # Replaying PARTIAL against the original document would also appear to work.
+    # Check the actual command that a replica or an AOF reader receives.
+    (incr,) = (Path(directory) / "appendonlydir").glob("*.incr.aof")
+    adds = [args for args in read_aof_commands(incr) if args[0].upper() == b"FT.ADD"]
+    assert len(adds) == 2, adds
+    replace = adds[-1]
+    assert replace[1:7] == [b"p", b"fresh", b"REPLACE", b"PAYLOAD", b"a\x00b", b"FIELDS"], replace
+    assert len(replace) == 11 and kv_to_dict(replace[7:]) == {b"t": b"orange", b"n": b"3"}, replace
+    with isolated_search(*opts) as cmd:
+        result = cmd("FT.SEARCH", "p", "@n:[3 3] orange", "WITHPAYLOADS")
+        assert result[:3] == [1, "fresh", "a\x00b"], result
+        assert kv_to_dict(result[3]) == {"t": "orange", "n": "3"}
+    print("  PASS: ALTER and PARTIAL replay preserves fields and binary payloads")
 
 
 def test_drop_dd_replay(search_so: str, workdir: str) -> None:
@@ -702,6 +704,35 @@ def test_snapshot_membership(json_so: str, search_so: str, workdir: str) -> None
     print("  PASS: partial RDB scan, dictionary, JSON and skipped FLAT membership")
 
 
+def test_deferred_json_snapshot(json_so: str, search_so: str, workdir: str) -> None:
+    opts = ([json_so, search_so], os.path.join(workdir, "pending_json"))
+    schema = ["SCHEMA", "$.v", "AS", "v", "VECTOR", "FLAT",
+              "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2"]
+    with isolated_search(*opts) as cmd:
+        cmd("JSON.SET", "j:old", "$", '{"v":[3,4]}')
+        cmd("FT.CREATE", "full", "ON", "JSON", "PREFIX", 1, "j:", *schema)
+        cmd("FT.CREATE", "skip", "ON", "JSON", "PREFIX", 1, "j:", "SKIPINITIALSCAN", *schema)
+        cmd("CONFIG", "SET", "GeminiJSON.max-reply-bytes", 1)
+        cmd("JSON.SET", "j:new", "$", '{"v":[1,2]}')
+        assert kv_to_dict(cmd("FT.INFO", "full"))["indexing"] == 0
+        assert cmd("FT.SEARCH", "full", "*", "NOCONTENT") == [1, "j:old"]
+        assert cmd("FT.SEARCH", "skip", "*", "NOCONTENT") == [0]
+        cmd("SAVE")
+    # The first recovery can still fail to extract the field. Save that state again.
+    with isolated_search(*opts, "--GeminiJSON.max-reply-bytes", "1") as cmd:
+        assert cmd("FT.SEARCH", "skip", "*", "NOCONTENT") == [0]
+        cmd("SAVE")
+    with isolated_search(*opts) as cmd:
+        result = cmd("FT.SEARCH", "full", "*", "NOCONTENT")
+        assert result[0] == 2 and set(result[1:]) == {"j:new", "j:old"}, result
+        assert cmd("FT.SEARCH", "skip", "*", "NOCONTENT") == [1, "j:new"]
+        for name in ("full", "skip"):
+            nearest = cmd("FT.SEARCH", name, "*=>[KNN 1 @v $q]", "PARAMS", 2,
+                          "q", struct.pack("<ff", 1, 2), "NOCONTENT")
+            assert nearest == [1, "j:new"], nearest
+    print("  PASS: deferred JSON writes survive repeated SAVE and preserve SKIPINITIALSCAN")
+
+
 def main() -> int:
     json_so = sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_json.so"
     search_so = sys.argv[2] if len(sys.argv) > 2 else "./build/gemini_search.so"
@@ -716,6 +747,7 @@ def main() -> int:
         test_drop_dd_replay(search_so, workdir)
         test_aof_json_index_lifetime(json_so, search_so, workdir)
         test_snapshot_membership(json_so, search_so, workdir)
+        test_deferred_json_snapshot(json_so, search_so, workdir)
         test_psync_and_live_replication(json_so, search_so, workdir)
         test_aof_rewrite_and_replay(json_so, search_so, workdir)
         test_multimodule_load_order_and_concurrent_bgsave(json_so, search_so, workdir)

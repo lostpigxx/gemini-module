@@ -1496,13 +1496,13 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
 
   uint32_t magic = 0, version = 0, dim = 0;
   uint8_t raw_metric = 0, raw_quant = 0, raw_rerank = 0;
-  uint32_t bq_os = static_cast<uint32_t>(bq_oversample_);
+  uint32_t bq_os = 0;
   uint32_t m = 0, m_max0 = 0, ef_c = 0, ef_r = 0;
   uint32_t num_nodes = 0, entry_point = kInvalidNode;
   int32_t max_level = -1;
 
   if (!ReadPod(data, len, pos, magic) || magic != kHnswGraphMagic) return false;
-  if (!ReadPod(data, len, pos, version) || (version != 1u && version != kHnswGraphVersion)) {
+  if (!ReadPod(data, len, pos, version) || version != kHnswGraphVersion) {
     return false;
   }
   if (!ReadPod(data, len, pos, dim) || dim != dim_) return false;
@@ -1514,15 +1514,8 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
       raw_quant != static_cast<uint8_t>(quantization_)) {
     return false;
   }
-  if (version >= 2u) {
-    if (!ReadPod(data, len, pos, raw_rerank) ||
-        raw_rerank != static_cast<uint8_t>(rerank_)) {
-      return false;
-    }
-    if (!ReadPod(data, len, pos, bq_os) || bq_os == 0 || bq_os > 1024) return false;
-  } else {
-    if (rerank_ != VectorRerankType::kNone) return false;
-  }
+  if (!ReadPod(data, len, pos, raw_rerank) || raw_rerank != static_cast<uint8_t>(rerank_)) return false;
+  if (!ReadPod(data, len, pos, bq_os) || bq_os == 0 || bq_os > 1024) return false;
   if (!ReadPod(data, len, pos, m) || m == 0 || m > 1024) return false;
   if (!ReadPod(data, len, pos, m_max0) || m_max0 < m || m_max0 > 4096) return false;
   if (!ReadPod(data, len, pos, ef_c) || ef_c == 0 || ef_c > 100000) return false;

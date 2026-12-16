@@ -67,92 +67,88 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     return REDISMODULE_ERR;
   }
 
-  if (RedisModule_SetModuleOptions) {
-    RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "max-jobs-per-key", kDefaultMaxJobsPerKey, REDISMODULE_CONFIG_DEFAULT, 1, 10000000,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetQueueConfig().max_jobs_per_key.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetQueueConfig().max_jobs_per_key.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig && RedisModule_LoadConfigs) {
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "max-jobs-per-key", kDefaultMaxJobsPerKey, REDISMODULE_CONFIG_DEFAULT, 1, 10000000,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetQueueConfig().max_jobs_per_key.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetQueueConfig().max_jobs_per_key.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "default-lease-ttl-ms", kDefaultLeaseTtlMs, REDISMODULE_CONFIG_DEFAULT, 100, 86400000,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetQueueConfig().default_lease_ttl_ms.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetQueueConfig().default_lease_ttl_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "default-lease-ttl-ms", kDefaultLeaseTtlMs, REDISMODULE_CONFIG_DEFAULT, 100, 86400000,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetQueueConfig().default_lease_ttl_ms.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetQueueConfig().default_lease_ttl_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "completed-ttl-ms", kDefaultCompletedTtlMs, REDISMODULE_CONFIG_DEFAULT, 0, 604800000,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetQueueConfig().completed_ttl_ms.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetQueueConfig().completed_ttl_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "completed-ttl-ms", kDefaultCompletedTtlMs, REDISMODULE_CONFIG_DEFAULT, 0, 604800000,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetQueueConfig().completed_ttl_ms.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetQueueConfig().completed_ttl_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "max-completed-per-key", kDefaultMaxCompletedPerKey, REDISMODULE_CONFIG_DEFAULT, 0, 1000000,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetQueueConfig().max_completed_per_key.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetQueueConfig().max_completed_per_key.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "max-completed-per-key", kDefaultMaxCompletedPerKey, REDISMODULE_CONFIG_DEFAULT, 0, 1000000,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetQueueConfig().max_completed_per_key.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetQueueConfig().max_completed_per_key.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "tick-interval-ms", kDefaultTickIntervalMs, REDISMODULE_CONFIG_DEFAULT, 10, 10000,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetQueueConfig().tick_interval_ms.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetQueueConfig().tick_interval_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "tick-interval-ms", kDefaultTickIntervalMs, REDISMODULE_CONFIG_DEFAULT, 10, 10000,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetQueueConfig().tick_interval_ms.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetQueueConfig().tick_interval_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "tick-batch-limit", kDefaultTickBatchLimit, REDISMODULE_CONFIG_DEFAULT, 1, 10000,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetQueueConfig().tick_batch_limit.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetQueueConfig().tick_batch_limit.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
 
-    if (RedisModule_RegisterNumericConfig(
-            ctx, "tick-batch-limit", kDefaultTickBatchLimit, REDISMODULE_CONFIG_DEFAULT, 1, 10000,
-            [](const char*, void*) -> long long {
-              return static_cast<long long>(GetQueueConfig().tick_batch_limit.load(std::memory_order_relaxed));
-            },
-            [](const char*, long long val, void*, RedisModuleString**) -> int {
-              GetQueueConfig().tick_batch_limit.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
-              return REDISMODULE_OK;
-            },
-            nullptr, nullptr) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
-
-    if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
-    }
+  if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
   }
 
   SetOnQueueLoadedHook(OnQueueRdbLoaded);
@@ -180,49 +176,43 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     return REDISMODULE_ERR;
   }
 
-  if (RedisModule_SubscribeToServerEvent) {
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
-  }
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
 
-  if (RedisModule_SubscribeToKeyspaceEvents) {
-    RedisModule_SubscribeToKeyspaceEvents(
-        ctx, REDISMODULE_NOTIFY_GENERIC | REDISMODULE_NOTIFY_EXPIRED | REDISMODULE_NOTIFY_EVICTED, OnKeyspaceEvent);
-  }
+  RedisModule_SubscribeToKeyspaceEvents(
+      ctx, REDISMODULE_NOTIFY_GENERIC | REDISMODULE_NOTIFY_EXPIRED | REDISMODULE_NOTIFY_EVICTED, OnKeyspaceEvent);
 
   StartQueueTimer(ctx);
 
-  if (RedisModule_RegisterInfoFunc) {
-    RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
-      const auto& m = GetQueueMetrics();
-      RedisModule_InfoAddSection(ictx, "info");
-      RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-      RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
-      RedisModule_InfoAddFieldCString(ictx, "type", kQueueTypeName);
-      RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kQueueRdbEncVer);
-      RedisModule_InfoAddFieldULongLong(ictx, "enqueued", m.enqueued.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "dedup_hits", m.dedup_hits.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "dequeued", m.dequeued.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "acked", m.acked.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "nacked", m.nacked.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "dead_lettered", m.dead_lettered.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "cancelled", m.cancelled.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "replayed", m.replayed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "expired_leases", m.expired_leases.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "delayed_promoted", m.delayed_promoted.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "dag_unblocked", m.dag_unblocked.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "dag_cascaded_dead",
-                                        m.dag_cascaded_dead.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "blocked_waiters_served",
-                                        m.blocked_waiters_served.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "ticks_executed", m.ticks_executed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
-                                        m.loadchunks_executed.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "rdb_saves", m.rdb_saves.load(std::memory_order_relaxed));
-      RedisModule_InfoAddFieldULongLong(ictx, "aof_rewrites", m.aof_rewrites.load(std::memory_order_relaxed));
-    });
-  }
+  RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
+    const auto& m = GetQueueMetrics();
+    RedisModule_InfoAddSection(ictx, "info");
+    RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+    RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    RedisModule_InfoAddFieldCString(ictx, "type", kQueueTypeName);
+    RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kQueueRdbEncVer);
+    RedisModule_InfoAddFieldULongLong(ictx, "enqueued", m.enqueued.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "dedup_hits", m.dedup_hits.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "dequeued", m.dequeued.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "acked", m.acked.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "nacked", m.nacked.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "dead_lettered", m.dead_lettered.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "cancelled", m.cancelled.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "replayed", m.replayed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "expired_leases", m.expired_leases.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "delayed_promoted", m.delayed_promoted.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "dag_unblocked", m.dag_unblocked.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "dag_cascaded_dead",
+                                      m.dag_cascaded_dead.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "blocked_waiters_served",
+                                      m.blocked_waiters_served.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "ticks_executed", m.ticks_executed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
+                                      m.loadchunks_executed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "rdb_saves", m.rdb_saves.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldULongLong(ictx, "aof_rewrites", m.aof_rewrites.load(std::memory_order_relaxed));
+  });
 
   RedisModule_Log(ctx, "notice",
                   "GeminiQueue v%s loaded (type=%s, RDB=v%d, Native Delayed / Priority / DAG Task Queue)",

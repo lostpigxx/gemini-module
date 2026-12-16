@@ -162,8 +162,7 @@ std::string ResolveAlias(const std::string& name);
 int64_t NowMs();
 
 inline bool IsResp3Client(RedisModuleCtx* ctx) {
-  return ctx && RedisModule_GetContextFlags && RedisModule_ReplyWithMap &&
-         (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) != 0;
+  return ctx && (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) != 0;
 }
 
 inline void ReplyWithMapOrArray(RedisModuleCtx* ctx, long num_pairs) {

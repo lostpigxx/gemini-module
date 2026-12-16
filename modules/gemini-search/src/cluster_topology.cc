@@ -21,10 +21,8 @@ void ClusterDiscoveryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   auto& mgr = ClusterManager::Instance();
   if (!mgr.IsClusterMode()) return;
   mgr.OnClusterTick(ctx);
-  if (RedisModule_CreateTimer) {
-    mstime_t next_ms = mgr.HasUndiscoveredPeers() ? kFastDiscoveryTickMs : kSteadyDiscoveryTickMs;
-    RedisModule_CreateTimer(ctx, next_ms, ClusterDiscoveryTimerCallback, nullptr);
-  }
+  mstime_t next_ms = mgr.HasUndiscoveredPeers() ? kFastDiscoveryTickMs : kSteadyDiscoveryTickMs;
+  RedisModule_CreateTimer(ctx, next_ms, ClusterDiscoveryTimerCallback, nullptr);
 }
 
 struct ClusterPingResult {
@@ -266,7 +264,7 @@ int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
   ParseModuleArgs(argv, argc);
   cluster_enabled_.store(GetClusterEnabledConfig(), std::memory_order_release);
 
-  int ctx_flags = RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0;
+  int ctx_flags = RedisModule_GetContextFlags(ctx);
   if ((ctx_flags & REDISMODULE_CTX_FLAGS_CLUSTER) == 0) {
     // Standalone mode: zero overhead — no listening socket, no threads, no bus registration
     cluster_mode_.store(false, std::memory_order_release);
@@ -382,17 +380,13 @@ int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
     RedisModule_RegisterClusterMessageReceiver(ctx, kClusterMsgHello, OnClusterBusHelloCallback);
   }
 
-  if (RedisModule_SubscribeToServerEvent) {
-    RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Shutdown, OnClusterShutdownEvent);
-  }
+  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Shutdown, OnClusterShutdownEvent);
 
   RegisterClusterCoordinatorHandlers();
   RefreshTopology(ctx);
   BroadcastHello(ctx, /*request_reply=*/true);
 
-  if (RedisModule_CreateTimer) {
-    RedisModule_CreateTimer(ctx, kFastDiscoveryTickMs, ClusterDiscoveryTimerCallback, nullptr);
-  }
+  RedisModule_CreateTimer(ctx, kFastDiscoveryTickMs, ClusterDiscoveryTimerCallback, nullptr);
   return REDISMODULE_OK;
 }
 
@@ -615,7 +609,7 @@ void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
   std::sort(topo->masters.begin(), topo->masters.end(), by_id);
 
   // Populate slot_to_master table from CLUSTER SLOTS (used for FT.SUG* single-shard routing)
-  if (RedisModule_Call && !topo->masters.empty()) {
+  if (!topo->masters.empty()) {
     std::unordered_map<std::string, int16_t> id_to_midx;
     id_to_midx.reserve(topo->masters.size());
     for (size_t mi = 0; mi < topo->masters.size(); mi++) {
@@ -866,9 +860,7 @@ int HandleDebugClusterCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int
     }
     ping_ctx->bc = bc;
     g_active_pings.Register(bc, ping_ctx);
-    if (RedisModule_SetDisconnectCallback) {
-      RedisModule_SetDisconnectCallback(bc, ClusterPingDisconnectCallback);
-    }
+    RedisModule_SetDisconnectCallback(bc, ClusterPingDisconnectCallback);
 
     RpcPingPayload ping_payload;
     ping_payload.sender_node_id = mgr.MyNodeId();

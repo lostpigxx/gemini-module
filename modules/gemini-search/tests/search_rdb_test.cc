@@ -14,132 +14,45 @@ extern "C" {
 #include "search_rdb.h"
 
 #include <cmath>
-#include <cstdarg>
-#include <cstring>
 #include <future>
 #include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-// =============================================================
-// Minimal local mocks for RedisModuleString + EmitAOF ("v") + CopySearch2
-// =============================================================
-
-struct MockRmString {
-  std::string data;
-};
-
-static std::vector<std::pair<std::string, std::vector<std::string>>> g_emitted_aof;
-static MockRmString g_mock_to_key;
-
-static RedisModuleString* Mock_CreateString(RedisModuleCtx* /*ctx*/,
-                                            const char* ptr, size_t len) {
-  auto* s = new MockRmString{std::string(ptr, len)};
-  return reinterpret_cast<RedisModuleString*>(s);
-}
-
-static void Mock_FreeString(RedisModuleCtx* /*ctx*/, RedisModuleString* str) {
-  delete reinterpret_cast<MockRmString*>(str);
-}
-
-static const char* Mock_StringPtrLen(const RedisModuleString* str, size_t* len) {
-  const auto* s = reinterpret_cast<const MockRmString*>(str);
-  if (len) *len = s->data.size();
-  return s->data.c_str();
-}
-
-static const RedisModuleString* Mock_GetToKeyNameFromOptCtx(
-    RedisModuleKeyOptCtx* /*ctx*/) {
-  return reinterpret_cast<const RedisModuleString*>(&g_mock_to_key);
-}
-
-static void Mock_EmitAOF(RedisModuleIO* /*io*/, const char* cmdname,
-                         const char* fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  std::vector<std::string> args;
-  for (const char* p = fmt; *p != '\0'; p++) {
-    if (*p == 'v') {
-      auto** vec = va_arg(ap, RedisModuleString**);
-      size_t len = va_arg(ap, size_t);
-      for (size_t i = 0; i < len; i++) {
-        size_t slen = 0;
-        const char* sp = Mock_StringPtrLen(vec[i], &slen);
-        args.emplace_back(sp, slen);
-      }
-    }
-  }
-  va_end(ap);
-  g_emitted_aof.emplace_back(cmdname, std::move(args));
-}
-
-static int mock_context_flags = REDISMODULE_CTX_FLAGS_LOADING;
-
-class SearchRdbTestEnv : public ::testing::Environment {
- public:
-  void SetUp() override {
-    InstallMockRedisModuleIO();
-    RedisModule_GetContextFlags = [](RedisModuleCtx*) { return mock_context_flags; };
-    RedisModule_CreateString = Mock_CreateString;
-    RedisModule_FreeString = Mock_FreeString;
-    RedisModule_StringPtrLen = Mock_StringPtrLen;
-    RedisModule_GetToKeyNameFromOptCtx = Mock_GetToKeyNameFromOptCtx;
-    RedisModule_EmitAOF = Mock_EmitAOF;
-  }
-};
-static auto* const gEnv [[maybe_unused]] =
-    ::testing::AddGlobalTestEnvironment(new SearchRdbTestEnv);
-
 class SearchRdbTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    mock_context_flags = REDISMODULE_CTX_FLAGS_LOADING;
+    InstallMockRedisModuleIO();
     ClearAllGlobalState();
-    g_emitted_aof.clear();
   }
-  void TearDown() override {
-    ClearAllGlobalState();
-    g_emitted_aof.clear();
-  }
+
+  void TearDown() override { ClearAllGlobalState(); }
 };
 
-static void SaveIndex(MockRdbStream& stream, const std::string& name) {
-  auto* name_ptr = new std::string(name);
-  RdbSaveSearch(stream.IO(), name_ptr);
-  delete name_ptr;
+static bool CreateTestIndex(
+    const std::string& name, IndexSpec spec,
+    const std::vector<std::pair<std::string, std::unordered_map<std::string, std::string>>>& docs) {
+  IndexEntry entry;
+  entry.spec = std::move(spec);
+  entry.RefreshQuerySchema();
+  entry.SetLastAccessMs(NowMs());
+  for (const auto& [id, fields] : docs) {
+    entry.doc_store.Add(id, fields);
+    AddDocToIndicesInternal(entry, id, fields);
+  }
+  return CreateIndexEntry(name, std::move(entry));
 }
 
-// =============================================================
-// Round-trip tests
-// =============================================================
-
-TEST_F(SearchRdbTest, LegacyAnchorRequiresServerLoadAndCannotReplaceAnIndex) {
-  IndexSpec spec;
-  spec.name = "legacy";
-  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {}));
-  auto original = GetIndexEntryShared(spec.name);
+static void RoundTripAux() {
   MockRdbStream stream;
-  SaveIndex(stream, spec.name);
+  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  ClearAllGlobalState();
   stream.Rewind();
-  EXPECT_EQ(RdbLoadSearch(stream.IO(), kSearchEncVer), nullptr);
-  EXPECT_EQ(GetIndexEntryShared(spec.name), original);
-
-  EraseIndexEntry(spec.name);
-  mock_context_flags = 0;
+  ASSERT_EQ(RedisModule_LoadUnsigned(stream.IO()), kSearchAuxEncVer);
   stream.Rewind();
-  EXPECT_EQ(RdbLoadSearch(stream.IO(), kSearchEncVer), nullptr);
-  EXPECT_FALSE(GetIndexEntryShared(spec.name));
-
-  mock_context_flags = REDISMODULE_CTX_FLAGS_LOADING;
-  stream.Rewind();
-  void* anchor = RdbLoadSearch(stream.IO(), kSearchEncVer);
-  ASSERT_NE(anchor, nullptr);
-  EraseIndexEntry(spec.name);
-  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {}));
-  auto replacement = GetIndexEntryShared(spec.name);
-  FreeSearch(anchor);
-  EXPECT_EQ(GetIndexEntryShared(spec.name), replacement);
+  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  EXPECT_EQ(stream.read_pos, stream.buf.size());
 }
 
 TEST_F(SearchRdbTest, RoundTripTagAndNumeric) {
@@ -157,19 +70,9 @@ TEST_F(SearchRdbTest, RoundTripTagAndNumeric) {
           {"doc3", {{"name", "shoes"}, {"price", "200"}}},
       };
 
-  CreateIndexFromRdb("testidx", spec, docs);
+  CreateTestIndex("testidx", spec, docs);
 
-  MockRdbStream stream;
-  SaveIndex(stream, "testidx");
-  stream.Rewind();
-
-  EraseIndexEntry("testidx");
-  EXPECT_EQ(GetIndexEntry("testidx"), nullptr);
-
-  auto* loaded_name = static_cast<std::string*>(
-      RdbLoadSearch(stream.IO(), kSearchEncVer));
-  ASSERT_NE(loaded_name, nullptr);
-  EXPECT_EQ(*loaded_name, "testidx");
+  RoundTripAux();
 
   auto* loaded = GetIndexEntry("testidx");
   ASSERT_NE(loaded, nullptr);
@@ -189,8 +92,6 @@ TEST_F(SearchRdbTest, RoundTripTagAndNumeric) {
   auto* num_idx = loaded->numeric_indices.Get("price");
   ASSERT_NE(num_idx, nullptr);
   EXPECT_EQ(num_idx->RangeQuery(0, false, 150, false).size(), 2u);
-
-  delete loaded_name;
 }
 
 TEST_F(SearchRdbTest, RoundTripVector) {
@@ -216,16 +117,9 @@ TEST_F(SearchRdbTest, RoundTripVector) {
           {"d2", {{"label", "y"}, {"embedding", blob2}}},
       };
 
-  CreateIndexFromRdb("vecidx", spec, docs);
+  CreateTestIndex("vecidx", spec, docs);
 
-  MockRdbStream stream;
-  SaveIndex(stream, "vecidx");
-  stream.Rewind();
-  EraseIndexEntry("vecidx");
-
-  auto* loaded_name = static_cast<std::string*>(
-      RdbLoadSearch(stream.IO(), kSearchEncVer));
-  ASSERT_NE(loaded_name, nullptr);
+  RoundTripAux();
 
   auto* loaded = GetIndexEntry("vecidx");
   ASSERT_NE(loaded, nullptr);
@@ -240,34 +134,23 @@ TEST_F(SearchRdbTest, RoundTripVector) {
   auto results = vidx->KnnQuery(query, 1);
   ASSERT_EQ(results.size(), 1u);
   EXPECT_EQ(results[0].doc_id, "d1");
-
-  delete loaded_name;
 }
 
 TEST_F(SearchRdbTest, RoundTripEmptyIndex) {
   IndexSpec spec;
   spec.name = "emptyidx";
   spec.fields = {{"tag", FieldType::kTag, {}}};
-  CreateIndexFromRdb("emptyidx", spec, {});
+  CreateTestIndex("emptyidx", spec, {});
 
-  MockRdbStream stream;
-  SaveIndex(stream, "emptyidx");
-  stream.Rewind();
-  EraseIndexEntry("emptyidx");
-
-  auto* loaded_name = static_cast<std::string*>(
-      RdbLoadSearch(stream.IO(), kSearchEncVer));
-  ASSERT_NE(loaded_name, nullptr);
+  RoundTripAux();
 
   auto* loaded = GetIndexEntry("emptyidx");
   ASSERT_NE(loaded, nullptr);
   EXPECT_EQ(loaded->doc_store.Size(), 0u);
   EXPECT_EQ(loaded->spec.fields.size(), 1u);
-
-  delete loaded_name;
 }
 
-TEST_F(SearchRdbTest, RoundTripEncver7AllOptionsAndSynonyms) {
+TEST_F(SearchRdbTest, RoundTripAllOptionsAndSynonyms) {
   IndexSpec spec;
   spec.name = "fullidx";
   spec.prefixes = {"item:", "prod:"};
@@ -309,7 +192,7 @@ TEST_F(SearchRdbTest, RoundTripEncver7AllOptionsAndSynonyms) {
 
   spec.fields = {f1, f2, f3};
 
-  CreateIndexFromRdb("fullidx", spec, {
+  CreateTestIndex("fullidx", spec, {
       {"item:1", {{"title", "Jon Smith"}, {"notes", "internal"}}},
   });
   auto* entry = GetIndexEntry("fullidx");
@@ -317,15 +200,7 @@ TEST_F(SearchRdbTest, RoundTripEncver7AllOptionsAndSynonyms) {
   entry->synonyms.Update("g1", {"fast", "quick", "rapid"});
   entry->synonyms.Update("g2", {"car", "auto"});
 
-  MockRdbStream stream;
-  SaveIndex(stream, "fullidx");
-  stream.Rewind();
-  EraseIndexEntry("fullidx");
-
-  auto* loaded_name = static_cast<std::string*>(
-      RdbLoadSearch(stream.IO(), kSearchEncVer));
-  ASSERT_NE(loaded_name, nullptr);
-  EXPECT_EQ(*loaded_name, "fullidx");
+  RoundTripAux();
 
   auto* loaded = GetIndexEntry("fullidx");
   ASSERT_NE(loaded, nullptr);
@@ -361,117 +236,7 @@ TEST_F(SearchRdbTest, RoundTripEncver7AllOptionsAndSynonyms) {
   EXPECT_EQ(syn_dump[0].first, "g1");
   EXPECT_EQ(syn_dump[1].first, "g2");
   EXPECT_EQ(loaded->synonyms.Expand("fast").size(), 2u);
-
-  delete loaded_name;
 }
-
-// =============================================================
-// Malformed / corrupted RDB rejection tests
-// =============================================================
-
-TEST_F(SearchRdbTest, WrongEncverReturnsNull) {
-  MockRdbStream stream;
-  EXPECT_EQ(RdbLoadSearch(stream.IO(), 0), nullptr);
-  EXPECT_EQ(RdbLoadSearch(stream.IO(), 999), nullptr);
-}
-
-TEST_F(SearchRdbTest, TruncatedStreamRejected) {
-  IndexSpec spec;
-  spec.name = "trunc";
-  spec.fields = {{"a", FieldType::kTag, {}}};
-  CreateIndexFromRdb("trunc", spec, {{"d1", {{"a", "v1"}}}});
-
-  MockRdbStream full;
-  SaveIndex(full, "trunc");
-  EraseIndexEntry("trunc");
-
-  // Truncate at multiple byte boundaries; every truncated buffer must return nullptr
-  for (size_t cut : {size_t{0}, size_t{4}, full.buf.size() / 4,
-                     full.buf.size() / 2, full.buf.size() - 1}) {
-    MockRdbStream partial;
-    partial.buf.assign(full.buf.begin(), full.buf.begin() + static_cast<ptrdiff_t>(cut));
-    partial.Rewind();
-    EXPECT_EQ(RdbLoadSearch(partial.IO(), kSearchEncVer), nullptr)
-        << "Expected nullptr at cut=" << cut;
-  }
-}
-
-TEST_F(SearchRdbTest, EmptyIndexNameRejected) {
-  MockRdbStream stream;
-  RedisModule_SaveStringBuffer(stream.IO(), "", 0);
-  stream.Rewind();
-  EXPECT_EQ(RdbLoadSearch(stream.IO(), kSearchEncVer), nullptr);
-}
-
-TEST_F(SearchRdbTest, InvalidEnumValuesRejected) {
-  // Invalid source_type = 99
-  {
-    MockRdbStream s;
-    RedisModule_SaveStringBuffer(s.IO(), "badsrc", 6);
-    RedisModule_SaveUnsigned(s.IO(), 0);   // prefixes
-    RedisModule_SaveUnsigned(s.IO(), 99);  // invalid source_type
-    s.Rewind();
-    EXPECT_EQ(RdbLoadSearch(s.IO(), kSearchEncVer), nullptr);
-  }
-  // Invalid FieldType = 42
-  {
-    MockRdbStream s;
-    RedisModule_SaveStringBuffer(s.IO(), "badft", 5);
-    RedisModule_SaveUnsigned(s.IO(), 0);   // prefixes
-    RedisModule_SaveUnsigned(s.IO(), 0);   // source_type
-    RedisModule_SaveUnsigned(s.IO(), 1);   // 1 field
-    RedisModule_SaveStringBuffer(s.IO(), "f1", 2);
-    RedisModule_SaveUnsigned(s.IO(), 42);  // invalid FieldType
-    s.Rewind();
-    EXPECT_EQ(RdbLoadSearch(s.IO(), kSearchEncVer), nullptr);
-  }
-  // Invalid vector dim = 0
-  {
-    MockRdbStream s;
-    RedisModule_SaveStringBuffer(s.IO(), "baddim", 6);
-    RedisModule_SaveUnsigned(s.IO(), 0);  // prefixes
-    RedisModule_SaveUnsigned(s.IO(), 0);  // source_type
-    RedisModule_SaveUnsigned(s.IO(), 1);  // 1 field
-    RedisModule_SaveStringBuffer(s.IO(), "v", 1);
-    RedisModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(FieldType::kVector));
-    RedisModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(VectorAlgorithm::kFlat));
-    RedisModule_SaveUnsigned(s.IO(), 0);  // dim = 0 invalid
-    RedisModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(DistanceMetric::kL2));
-    s.Rewind();
-    EXPECT_EQ(RdbLoadSearch(s.IO(), kSearchEncVer), nullptr);
-  }
-}
-
-TEST_F(SearchRdbTest, NegativeOrNaNWeightRejected) {
-  for (double bad_w : {-1.0, std::numeric_limits<double>::quiet_NaN(),
-                       std::numeric_limits<double>::infinity()}) {
-    MockRdbStream s;
-    RedisModule_SaveStringBuffer(s.IO(), "badw", 4);
-    RedisModule_SaveUnsigned(s.IO(), 0);  // prefixes
-    RedisModule_SaveUnsigned(s.IO(), 0);  // source_type
-    RedisModule_SaveUnsigned(s.IO(), 1);  // 1 field
-    RedisModule_SaveStringBuffer(s.IO(), "t", 1);
-    RedisModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(FieldType::kText));
-    RedisModule_SaveStringBuffer(s.IO(), "", 0);  // json_path
-    RedisModule_SaveUnsigned(s.IO(), 0);          // sortable
-    RedisModule_SaveUnsigned(s.IO(), 0);          // noindex
-    RedisModule_SaveDouble(s.IO(), bad_w);
-    s.Rewind();
-    EXPECT_EQ(RdbLoadSearch(s.IO(), kSearchEncVer), nullptr);
-  }
-}
-
-TEST_F(SearchRdbTest, ExcessivePrefixCountRejected) {
-  MockRdbStream s;
-  RedisModule_SaveStringBuffer(s.IO(), "bigpref", 7);
-  RedisModule_SaveUnsigned(s.IO(), 999999);  // exceeds kMaxRdbPrefixes
-  s.Rewind();
-  EXPECT_EQ(RdbLoadSearch(s.IO(), kSearchEncVer), nullptr);
-}
-
-// =============================================================
-// Aux RDB (global state) tests
-// =============================================================
 
 TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
   GetAliases()["prod_alias"] = "idx_prod";
@@ -484,7 +249,7 @@ TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
 
   GetConfig()["DEFAULT_DIALECT"] = "1";
   GetConfig()["TIMEOUT"] = "1500";
-  GetConfig()["MINSTEMLEN"] = "65";  // Invalid legacy value.
+  GetConfig()["MINSTEMLEN"] = "65";  // Invalid value.
 
   MockRdbStream stream;
   AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
@@ -535,12 +300,44 @@ TEST_F(SearchRdbTest, AuxCorruptedStreamIsAtomicAndReturnsErr) {
   EXPECT_EQ(GetAliases()["keep_me"], "idx1");
 }
 
-TEST_F(SearchRdbTest, AuxWrongVersionRejected) {
-  MockRdbStream bad;
-  RedisModule_SaveUnsigned(bad.IO(), 999);
-  bad.Rewind();
-  EXPECT_EQ(AuxLoadSearch(bad.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB),
-            REDISMODULE_ERR);
+TEST_F(SearchRdbTest, AuxRejectsUnsupportedVersionsWithoutReplacingState) {
+  MockRdbStream stream;
+  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  GetAliases()["keep"] = "idx";
+  stream.Rewind();
+  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer - 1, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  for (uint64_t version : {0, 1, 2, 3, 4, 5, 7, 999}) {
+    MockRdbStream bad;
+    RedisModule_SaveUnsigned(bad.IO(), version);
+    bad.buf.insert(bad.buf.end(), stream.buf.begin() + bad.buf.size(), stream.buf.end());
+    bad.Rewind();
+    EXPECT_EQ(AuxLoadSearch(bad.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+    EXPECT_EQ(GetAliases().at("keep"), "idx");
+  }
+}
+
+TEST_F(SearchRdbTest, AuxRejectsInvalidSchema) {
+  IndexSpec spec;
+  spec.name = "bad";
+  spec.fields = {{"title", FieldType::kText, {}}};
+  auto reject = [](const IndexSpec& invalid) {
+    ClearAllGlobalState();
+    ASSERT_TRUE(CreateTestIndex(invalid.name, invalid, {}));
+    MockRdbStream stream;
+    AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+    stream.Rewind();
+    EXPECT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  };
+  spec.fields[0].weight = -1;
+  reject(spec);
+  spec.fields[0].weight = std::numeric_limits<double>::quiet_NaN();
+  reject(spec);
+  spec.fields[0].weight = 1;
+  spec.fields[0].type = static_cast<FieldType>(255);
+  reject(spec);
+  spec.fields[0].type = FieldType::kVector;
+  spec.fields[0].vector_params.dim = 0;
+  reject(spec);
 }
 
 TEST_F(SearchRdbTest, QueuedQueryRejectsReplacementFromSnapshot) {
@@ -549,7 +346,7 @@ TEST_F(SearchRdbTest, QueuedQueryRejectsReplacementFromSnapshot) {
   auto& field = spec.fields.emplace_back();
   field.name = "t";
   field.type = FieldType::kText;
-  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {}));
+  ASSERT_TRUE(CreateTestIndex(spec.name, spec, {}));
   auto original = GetIndexEntryShared(spec.name);
   ASSERT_TRUE(IsCurrentIndex(spec.name, original));
 
@@ -569,29 +366,7 @@ TEST_F(SearchRdbTest, QueuedQueryRejectsReplacementFromSnapshot) {
   EXPECT_TRUE(IsCurrentIndex(spec.name, GetIndexEntryShared(spec.name)));
 }
 
-TEST_F(SearchRdbTest, AuxV1BackwardCompatibility) {
-  MockRdbStream v1;
-  RedisModule_SaveUnsigned(v1.IO(), 1);  // Legacy kSearchAuxEncVer = 1
-  RedisModule_SaveUnsigned(v1.IO(), 1);  // 1 alias
-  RedisModule_SaveStringBuffer(v1.IO(), "legacy_alias", 12);
-  RedisModule_SaveStringBuffer(v1.IO(), "legacy_idx", 10);
-  RedisModule_SaveUnsigned(v1.IO(), 0);  // 0 suggest dicts
-  RedisModule_SaveUnsigned(v1.IO(), 1);  // 1 term dict
-  RedisModule_SaveStringBuffer(v1.IO(), "d1", 2);
-  RedisModule_SaveUnsigned(v1.IO(), 1);
-  RedisModule_SaveStringBuffer(v1.IO(), "term1", 5);
-  RedisModule_SaveUnsigned(v1.IO(), 1);  // 1 config
-  RedisModule_SaveStringBuffer(v1.IO(), "TIMEOUT", 7);
-  RedisModule_SaveStringBuffer(v1.IO(), "999", 3);
-  v1.Rewind();
-
-  ASSERT_EQ(AuxLoadSearch(v1.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
-  EXPECT_EQ(GetAliases()["legacy_alias"], "legacy_idx");
-  EXPECT_TRUE(GetTermDicts()["d1"].Contains("term1"));
-  EXPECT_EQ(GetConfig()["TIMEOUT"], "999");
-}
-
-TEST_F(SearchRdbTest, AuxV2ClusterMetadataAndHnswRoundTrip) {
+TEST_F(SearchRdbTest, AuxClusterMetadataAndHnswRoundTrip) {
   SetClusterRdbMode(true);
   SetPersistedSchemaEpoch(7777);
 
@@ -618,9 +393,9 @@ TEST_F(SearchRdbTest, AuxV2ClusterMetadataAndHnswRoundTrip) {
       {"vec:1", {{"title", "alpha"}, {"emb", MakeVec(1.0f, 0.0f, 0.0f, 0.0f)}}},
       {"vec:2", {{"title", "beta"}, {"emb", MakeVec(0.0f, 1.0f, 0.0f, 0.0f)}}},
   };
-  ASSERT_TRUE(CreateIndexFromRdb("cluster_hnsw_idx", spec, docs));
+  ASSERT_TRUE(CreateTestIndex("cluster_hnsw_idx", spec, docs));
   GetIndexEntry("cluster_hnsw_idx")->synonyms.Update("g1", {"alpha", "first"});
-  GetAliases()["cluster_hnsw_idx"] = "other_index";  // Legacy collision.
+  GetAliases()["cluster_hnsw_idx"] = "other_index";  // Conflicting alias.
   GetAliases()["ch_alias"] = "cluster_hnsw_idx";
 
   MockRdbStream stream;
@@ -660,13 +435,13 @@ TEST_F(SearchRdbTest, ClusterSkipSnapshotPersistsOnlyKnownMembers) {
   spec.skip_initial_scan = true;
   spec.prefixes = {"d:"};
   spec.fields = {{"t", FieldType::kText, {}}};
-  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {{"d:new", {{"t", "apple"}}}}));
+  ASSERT_TRUE(CreateTestIndex(spec.name, spec, {{"d:new", {{"t", "apple"}}}}));
   GetIndexEntry(spec.name)->pending_members.insert("d:pending");
   MockRdbStream stream;
   AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
   ClearAllGlobalState();
   stream.Rewind();
-  EXPECT_EQ(RedisModule_LoadUnsigned(stream.IO()), 5u);
+  EXPECT_EQ(RedisModule_LoadUnsigned(stream.IO()), kSearchAuxEncVer);
   stream.Rewind();
   ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
   auto* entry = GetIndexEntry(spec.name);
@@ -676,7 +451,36 @@ TEST_F(SearchRdbTest, ClusterSkipSnapshotPersistsOnlyKnownMembers) {
   EXPECT_EQ(GetPendingClusterRecoveries(), std::vector<std::string>{"limited"});
 }
 
-TEST_F(SearchRdbTest, LegacyV3FlatRebuildRespectsSkipInitialScan) {
+TEST_F(SearchRdbTest, StandalonePreservesDeferredJsonInsertsAndUpdates) {
+  SetClusterRdbMode(false);
+  IndexSpec spec;
+  spec.name = "deferred";
+  spec.prefixes = {"j:"};
+  spec.source_type = IndexSourceType::kJson;
+  spec.fields = {{"t", FieldType::kText, {}}};
+  spec.fields[0].json_path = "$.t";
+  ASSERT_TRUE(CreateTestIndex(spec.name, spec, {{"j:existing", {{"t", "before"}}}}));
+  GetIndexEntry(spec.name)->pending_members = {"j:new", "j:existing"};
+  RoundTripAux();
+
+  auto* entry = GetIndexEntry(spec.name);
+  ASSERT_NE(entry, nullptr);
+  EXPECT_EQ(entry->pending_members, (std::unordered_set<std::string>{"j:new", "j:existing"}));
+  EXPECT_FALSE(entry->bg_indexing);
+  EXPECT_TRUE(GetPendingClusterRecoveries().empty());
+  ASSERT_NE(entry->doc_store.Get("j:existing"), nullptr);
+  EXPECT_EQ(entry->doc_store.Get("j:existing")->fields.at("t"), "before");
+  EXPECT_FALSE(entry->doc_store.Contains("j:new"));
+
+  entry->pending_members.insert("outside:prefix");
+  MockRdbStream bad;
+  AuxSaveSearch(bad.IO(), REDISMODULE_AUX_AFTER_RDB);
+  bad.Rewind();
+  EXPECT_EQ(AuxLoadSearch(bad.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  EXPECT_EQ(GetIndexEntry(spec.name), entry);
+}
+
+TEST_F(SearchRdbTest, FlatScanResumesOnlyWhenIncomplete) {
   SetClusterRdbMode(false);
   IndexSpec spec;
   spec.prefixes = {"d:"};
@@ -685,10 +489,13 @@ TEST_F(SearchRdbTest, LegacyV3FlatRebuildRespectsSkipInitialScan) {
   vp.dim = 2;
   spec.fields = {{"v", FieldType::kVector, vp}};
   spec.name = "full";
-  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {}));
+  ASSERT_TRUE(CreateTestIndex(spec.name, spec, {}));
+  GetIndexEntry("full")->bg_indexing = true;
+  spec.name = "complete";
+  ASSERT_TRUE(CreateTestIndex(spec.name, spec, {}));
   spec.name = "limited";
   spec.skip_initial_scan = true;
-  ASSERT_TRUE(CreateIndexFromRdb(spec.name, spec, {}));
+  ASSERT_TRUE(CreateTestIndex(spec.name, spec, {}));
   MockRdbStream stream;
   AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
   ClearAllGlobalState();
@@ -697,10 +504,12 @@ TEST_F(SearchRdbTest, LegacyV3FlatRebuildRespectsSkipInitialScan) {
   ASSERT_NE(GetIndexEntry("full"), nullptr);
   ASSERT_NE(GetIndexEntry("limited"), nullptr);
   EXPECT_TRUE(GetIndexEntry("full")->bg_indexing);
+  ASSERT_NE(GetIndexEntry("complete"), nullptr);
+  EXPECT_FALSE(GetIndexEntry("complete")->bg_indexing);
   EXPECT_FALSE(GetIndexEntry("limited")->bg_indexing);
 }
 
-TEST_F(SearchRdbTest, AuxV3StandaloneInlineDocsAndHnswRoundTrip) {
+TEST_F(SearchRdbTest, AuxStandaloneInlineDocsAndHnswRoundTrip) {
   SetClusterRdbMode(false);
 
   IndexSpec spec;
@@ -726,7 +535,7 @@ TEST_F(SearchRdbTest, AuxV3StandaloneInlineDocsAndHnswRoundTrip) {
       {"d1", {{"tag", "red"}, {"title", "fast engine"}, {"emb", MakeVec(1.0f, 0.0f, 0.0f, 0.0f)}}},
       {"d2", {{"tag", "blue"}, {"title", "vector search"}, {"emb", MakeVec(0.0f, 1.0f, 0.0f, 0.0f)}}},
   };
-  ASSERT_TRUE(CreateIndexFromRdb("standalone_aux_idx", spec, docs));
+  ASSERT_TRUE(CreateTestIndex("standalone_aux_idx", spec, docs));
   GetIndexEntry("standalone_aux_idx")->doc_store.SetPayload("d1", "pl_one");
   GetIndexEntry("standalone_aux_idx")->synonyms.Update("g1", {"fast", "quick"});
 
@@ -734,11 +543,11 @@ TEST_F(SearchRdbTest, AuxV3StandaloneInlineDocsAndHnswRoundTrip) {
   AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
   stream.Rewind();
 
-  // Add a stale index that should be replaced by authoritative aux_ver 3 load.
+  // Add a stale index that should be replaced by the authoritative snapshot.
   IndexSpec stale_spec;
   stale_spec.name = "stale_idx";
   stale_spec.fields = {{"t", FieldType::kTag, {}}};
-  ASSERT_TRUE(CreateIndexFromRdb("stale_idx", stale_spec, {}));
+  ASSERT_TRUE(CreateTestIndex("stale_idx", stale_spec, {}));
 
   ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
   EXPECT_EQ(GetIndexEntry("stale_idx"), nullptr);
@@ -766,7 +575,7 @@ TEST_F(SearchRdbTest, AuxV3StandaloneInlineDocsAndHnswRoundTrip) {
   EXPECT_EQ(knn[0].doc_id, "d1");
 }
 
-TEST_F(SearchRdbTest, AuxV3StandaloneEmptySnapshotClearsStaleIndices) {
+TEST_F(SearchRdbTest, AuxStandaloneEmptySnapshotClearsStaleIndices) {
   SetClusterRdbMode(false);
   MockRdbStream empty_stream;
   AuxSaveSearch(empty_stream.IO(), REDISMODULE_AUX_AFTER_RDB);
@@ -775,7 +584,7 @@ TEST_F(SearchRdbTest, AuxV3StandaloneEmptySnapshotClearsStaleIndices) {
   IndexSpec spec;
   spec.name = "to_be_cleared";
   spec.fields = {{"t", FieldType::kTag, {}}};
-  ASSERT_TRUE(CreateIndexFromRdb("to_be_cleared", spec, {}));
+  ASSERT_TRUE(CreateTestIndex("to_be_cleared", spec, {}));
   ASSERT_NE(GetIndexEntry("to_be_cleared"), nullptr);
 
   ASSERT_EQ(AuxLoadSearch(empty_stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB),
@@ -783,11 +592,7 @@ TEST_F(SearchRdbTest, AuxV3StandaloneEmptySnapshotClearsStaleIndices) {
   EXPECT_EQ(GetIndexEntry("to_be_cleared"), nullptr);
 }
 
-// =============================================================
-// AOF rewrite tests (unlimited fields + binary values + synonyms)
-// =============================================================
-
-TEST_F(SearchRdbTest, AofRewriteHandlesMoreThanTenFieldsAndBinaryVectors) {
+TEST_F(SearchRdbTest, AuxHandlesMoreThanTenFieldsAndBinaryVectors) {
   IndexSpec spec;
   spec.name = "wideidx";
   spec.language = "english";
@@ -809,117 +614,19 @@ TEST_F(SearchRdbTest, AofRewriteHandlesMoreThanTenFieldsAndBinaryVectors) {
   std::string vblob(reinterpret_cast<const char*>(v), sizeof(v));
   doc_fields["vec"] = vblob;
 
-  CreateIndexFromRdb("wideidx", spec, {{"doc_wide", doc_fields}});
+  CreateTestIndex("wideidx", spec, {{"doc_wide", doc_fields}});
   GetIndexEntry("wideidx")->synonyms.Update("syn1", {"big", "large"});
 
-  MockRmString key{"wideidx"};
-  std::string val("wideidx");
-  MockRdbStream dummy_aof;
-  AofRewriteSearch(dummy_aof.IO(),
-                   reinterpret_cast<RedisModuleString*>(&key), &val);
-
-  // Expect FT.CREATE + FT.SYNUPDATE + FT.ADD
-  ASSERT_EQ(g_emitted_aof.size(), 3u);
-  EXPECT_EQ(g_emitted_aof[0].first, "FT.CREATE");
-  EXPECT_EQ(g_emitted_aof[1].first, "FT.SYNUPDATE");
-  EXPECT_EQ(g_emitted_aof[2].first, "FT.ADD");
-
-  // FT.ADD args: [wideidx, doc_wide, FIELDS, 15 * (k, v)] = 3 + 30 = 33 args
-  const auto& add_args = g_emitted_aof[2].second;
-  EXPECT_EQ(add_args.size(), 33u);
-  EXPECT_EQ(add_args[0], "wideidx");
-  EXPECT_EQ(add_args[1], "doc_wide");
-  EXPECT_EQ(add_args[2], "FIELDS");
-
-  // Verify binary vector value preserved intact (including NUL bytes)
-  bool found_vec = false;
-  for (size_t i = 3; i + 1 < add_args.size(); i += 2) {
-    if (add_args[i] == "vec") {
-      found_vec = true;
-      EXPECT_EQ(add_args[i + 1].size(), sizeof(v));
-      EXPECT_EQ(add_args[i + 1], vblob);
-    }
-  }
-  EXPECT_TRUE(found_vec);
+  RoundTripAux();
+  auto* entry = GetIndexEntry("wideidx");
+  ASSERT_NE(entry, nullptr);
+  auto* doc = entry->doc_store.Get("doc_wide");
+  ASSERT_NE(doc, nullptr);
+  EXPECT_EQ(doc->FieldsCopy(), doc_fields);
+  EXPECT_EQ(entry->synonyms.Dump().size(), 1u);
 }
 
-// =============================================================
-// ModuleType callback tests (digest, copy2, free_effort2, defrag, mem_usage)
-// =============================================================
-
-TEST_F(SearchRdbTest, DigestDeterministicAndContentSensitive) {
-  IndexSpec spec;
-  spec.name = "digidx";
-  spec.fields = {{"a", FieldType::kTag, {}}};
-  CreateIndexFromRdb("digidx", spec, {{"d1", {{"a", "x"}}}});
-
-  std::string key("digidx");
-  MockDigest d1, d2, d3;
-  DigestSearch(d1.Handle(), &key);
-  DigestSearch(d2.Handle(), &key);
-  EXPECT_TRUE(d1.ended);
-  EXPECT_EQ(d1.bytes, d2.bytes);
-
-  // Mutate doc and verify digest changes
-  GetIndexEntry("digidx")->doc_store.Add("d2", {{"a", "y"}});
-  DigestSearch(d3.Handle(), &key);
-  EXPECT_NE(d1.bytes, d3.bytes);
-}
-
-TEST_F(SearchRdbTest, CopySearch2ClonesIndependently) {
-  IndexSpec spec;
-  spec.name = "src_idx";
-  spec.fields = {{"tag", FieldType::kTag, {}}, {"num", FieldType::kNumeric, {}}};
-  CreateIndexFromRdb("src_idx", spec, {{"d1", {{"tag", "red"}, {"num", "10"}}}});
-  GetIndexEntry("src_idx")->synonyms.Update("g1", {"red", "crimson"});
-
-  g_mock_to_key.data = "dst_idx";
-  std::string src_val("src_idx");
-  auto* dst_val = static_cast<std::string*>(
-      CopySearch2(reinterpret_cast<RedisModuleKeyOptCtx*>(1), &src_val));
-  ASSERT_NE(dst_val, nullptr);
-  EXPECT_EQ(*dst_val, "dst_idx");
-
-  auto* dst = GetIndexEntry("dst_idx");
-  ASSERT_NE(dst, nullptr);
-  EXPECT_EQ(dst->spec.name, "dst_idx");
-  EXPECT_EQ(dst->doc_store.Size(), 1u);
-  EXPECT_EQ(dst->tag_indices.Get("tag")->Lookup("red").size(), 1u);
-  EXPECT_EQ(dst->synonyms.Expand("red").size(), 1u);
-
-  // Mutating src does not affect dst
-  EraseIndexEntry("src_idx");
-  EXPECT_EQ(GetIndexEntry("dst_idx")->doc_store.Size(), 1u);
-
-  delete dst_val;
-}
-
-TEST_F(SearchRdbTest, FreeEffortDefragAndMemUsage) {
-  IndexSpec spec;
-  spec.name = "memidx";
-  spec.fields = {{"body", FieldType::kText, {}}};
-  CreateIndexFromRdb("memidx", spec, {});
-
-  std::string key("memidx");
-  size_t empty_mem = SearchMemUsage(&key);
-  EXPECT_GT(empty_mem, 0u);
-  EXPECT_EQ(FreeEffortSearch2(nullptr, &key), 1u);
-
-  void* val_ptr = &key;
-  EXPECT_EQ(DefragSearch(nullptr, nullptr, &val_ptr), 0);
-
-  // Add documents with sizable payload and confirm mem_usage + free_effort grow
-  std::string big_text(4096, 'a');
-  auto* entry = GetIndexEntry("memidx");
-  entry->doc_store.Add("d1", {{"body", big_text}});
-  entry->doc_store.Add("d2", {{"body", big_text}});
-
-  EXPECT_GT(SearchMemUsage(&key), empty_mem + 8192u);
-  EXPECT_EQ(SearchMemUsage2(nullptr, &key, 0), SearchMemUsage(&key));
-  EXPECT_EQ(FreeEffortSearch2(nullptr, &key), 3u);
-}
-
-TEST_F(SearchRdbTest, RoundTripVectorBqAndCustomDictEncver13) {
+TEST_F(SearchRdbTest, RoundTripVectorBqAndCustomDict) {
   IndexSpec spec;
   spec.name = "bqidx";
   spec.language = "english";
@@ -943,37 +650,12 @@ TEST_F(SearchRdbTest, RoundTripVectorBqAndCustomDictEncver13) {
   std::string b1(reinterpret_cast<const char*>(v1.data()), v1.size() * sizeof(float));
   std::string b2(reinterpret_cast<const char*>(v2.data()), v2.size() * sizeof(float));
 
-  CreateIndexFromRdb("bqidx", spec, {
+  CreateTestIndex("bqidx", spec, {
       {"d1", {{"title", "positive"}, {"vec", b1}}},
       {"d2", {{"title", "negative"}, {"vec", b2}}},
   });
 
-  // Verify AOF rewrite includes DICT, LANGUAGE_FIELD, and QUANTIZATION BQ
-  MockRmString key{"bqidx"};
-  std::string val("bqidx");
-  MockRdbStream dummy_aof;
-  AofRewriteSearch(dummy_aof.IO(), reinterpret_cast<RedisModuleString*>(&key), &val);
-  ASSERT_GE(g_emitted_aof.size(), 1u);
-  const auto& create_args = g_emitted_aof[0].second;
-  auto has_pair = [&](const std::string& k, const std::string& v) {
-    for (size_t i = 0; i + 1 < create_args.size(); i++) {
-      if (create_args[i] == k && create_args[i + 1] == v) return true;
-    }
-    return false;
-  };
-  EXPECT_TRUE(has_pair("DICT", "my_dict"));
-  EXPECT_TRUE(has_pair("LANGUAGE_FIELD", "lang"));
-  EXPECT_TRUE(has_pair("QUANTIZATION", "BQ"));
-
-  // Save and reload via RDB encver 13
-  MockRdbStream stream;
-  SaveIndex(stream, "bqidx");
-  stream.Rewind();
-  EraseIndexEntry("bqidx");
-
-  auto* loaded_name = static_cast<std::string*>(RdbLoadSearch(stream.IO(), kSearchEncVer));
-  ASSERT_NE(loaded_name, nullptr);
-  EXPECT_EQ(*loaded_name, "bqidx");
+  RoundTripAux();
 
   auto* loaded = GetIndexEntry("bqidx");
   ASSERT_NE(loaded, nullptr);
@@ -986,21 +668,6 @@ TEST_F(SearchRdbTest, RoundTripVectorBqAndCustomDictEncver13) {
   auto res = vidx->KnnQuery(v1.data(), 1);
   ASSERT_EQ(res.size(), 1u);
   EXPECT_EQ(res[0].doc_id, "d1");
-
-  // MemUsage2 for BQ should be strictly smaller than an equivalent FP32 index
-  size_t bq_mem = SearchMemUsage2(nullptr, loaded_name, 0);
-  EXPECT_GT(bq_mem, 0u);
-  delete loaded_name;
-
-  spec.name = "fp32idx";
-  spec.fields[1].vector_params.quantization = VectorQuantization::kNone;
-  CreateIndexFromRdb("fp32idx", spec, {
-      {"d1", {{"title", "positive"}, {"vec", b1}}},
-      {"d2", {{"title", "negative"}, {"vec", b2}}},
-  });
-  std::string fp32_key("fp32idx");
-  size_t fp32_mem = SearchMemUsage2(nullptr, &fp32_key, 0);
-  EXPECT_LT(bq_mem, fp32_mem);
 }
 
 TEST_F(SearchRdbTest, RdbByteByByteTruncationAndBitFlipFuzz) {
@@ -1028,28 +695,23 @@ TEST_F(SearchRdbTest, RdbByteByByteTruncationAndBitFlipFuzz) {
 
   float v[8] = {1, -1, 2, -2, 3, -3, 4, -4};
   std::string vblob(reinterpret_cast<const char*>(v), sizeof(v));
-  CreateIndexFromRdb("fuzzidx", spec, {
+  CreateTestIndex("fuzzidx", spec, {
       {"f:1", {{"title", "hello world"}, {"tag", "a,b"}, {"price", "42.5"}, {"vec", vblob}}},
   });
   GetIndexEntry("fuzzidx")->doc_store.SetPayload("f:1", "payload_bytes");
   GetIndexEntry("fuzzidx")->synonyms.Update("g1", {"hello", "hi"});
 
   MockRdbStream full;
-  SaveIndex(full, "fuzzidx");
+  AuxSaveSearch(full.IO(), REDISMODULE_AUX_AFTER_RDB);
   EraseIndexEntry("fuzzidx");
 
-  // Every single byte truncation offset must fail cleanly with nullptr
   for (size_t cut = 0; cut < full.buf.size(); cut++) {
     MockRdbStream partial;
     partial.buf.assign(full.buf.begin(), full.buf.begin() + static_cast<ptrdiff_t>(cut));
     partial.Rewind();
-    void* res = RdbLoadSearch(partial.IO(), kSearchEncVer);
-    if (res) {
-      auto* s = static_cast<std::string*>(res);
-      EraseIndexEntry(*s);
-      delete s;
-      FAIL() << "Expected nullptr for truncated stream at cut=" << cut;
-    }
+    ASSERT_EQ(AuxLoadSearch(partial.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR)
+        << "cut=" << cut;
+    EXPECT_EQ(GetIndexEntry("fuzzidx"), nullptr);
   }
 
   // Deterministic single-byte bit-flip fuzzing across the buffer
@@ -1058,12 +720,9 @@ TEST_F(SearchRdbTest, RdbByteByByteTruncationAndBitFlipFuzz) {
     corrupted.buf = full.buf;
     corrupted.buf[pos] ^= 0xFF;
     corrupted.Rewind();
-    void* res = RdbLoadSearch(corrupted.IO(), kSearchEncVer);
-    if (res) {
-      auto* s = static_cast<std::string*>(res);
-      EraseIndexEntry(*s);
-      delete s;
-    }
+    ClearAllGlobalState();
+    int rc = AuxLoadSearch(corrupted.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB);
+    if (rc == REDISMODULE_ERR) EXPECT_EQ(GetIndexEntry("fuzzidx"), nullptr);
   }
 }
 
@@ -1076,7 +735,7 @@ TEST_F(SearchRdbTest, MultiValueNumericIndexingAndRdbRoundTrip) {
   f.sortable = true;
   spec.fields = {f};
 
-  CreateIndexFromRdb("mvnum", spec, {
+  CreateTestIndex("mvnum", spec, {
       {"d1", {{"prices", "10,50,100"}}},
       {"d2", {{"prices", "25"}}},
   });
@@ -1091,13 +750,7 @@ TEST_F(SearchRdbTest, MultiValueNumericIndexingAndRdbRoundTrip) {
   EXPECT_EQ(nidx->RangeQuery(0, false, 200, false), (std::vector<std::string>{"d1", "d2"}));
 
   // RDB round-trip preserves all multi-value numeric entries
-  MockRdbStream stream;
-  SaveIndex(stream, "mvnum");
-  stream.Rewind();
-  EraseIndexEntry("mvnum");
-
-  auto* loaded_name = static_cast<std::string*>(RdbLoadSearch(stream.IO(), kSearchEncVer));
-  ASSERT_NE(loaded_name, nullptr);
+  RoundTripAux();
   auto* loaded = GetIndexEntry("mvnum");
   ASSERT_NE(loaded, nullptr);
   auto* nidx2 = loaded->numeric_indices.Get("prices");
@@ -1111,16 +764,14 @@ TEST_F(SearchRdbTest, MultiValueNumericIndexingAndRdbRoundTrip) {
   EXPECT_TRUE(nidx2->RangeQuery(49, false, 51, false).empty());
   EXPECT_TRUE(nidx2->RangeQuery(99, false, 101, false).empty());
   EXPECT_EQ(nidx2->RangeQuery(0, false, 200, false), (std::vector<std::string>{"d2"}));
-
-  delete loaded_name;
 }
 
-TEST_F(SearchRdbTest, RoundTripEncver14HnswDirectPersistence) {
+TEST_F(SearchRdbTest, RoundTripHnswDirectPersistence) {
   constexpr size_t kDim = 16;
   constexpr size_t kDocs = 60;
 
   IndexSpec spec;
-  spec.name = "hnsw14";
+  spec.name = "hnsw";
   spec.prefixes = {"h:"};
 
   VectorFieldParams vp_fp32;
@@ -1160,8 +811,8 @@ TEST_F(SearchRdbTest, RoundTripEncver14HnswDirectPersistence) {
                      {"v_bq", blob}}});
   }
 
-  ASSERT_TRUE(CreateIndexFromRdb("hnsw14", spec, docs));
-  auto* orig = GetIndexEntry("hnsw14");
+  ASSERT_TRUE(CreateTestIndex("hnsw", spec, docs));
+  auto* orig = GetIndexEntry("hnsw");
   ASSERT_NE(orig, nullptr);
 
   // Remove a few docs before save to test tombstone compaction
@@ -1179,16 +830,9 @@ TEST_F(SearchRdbTest, RoundTripEncver14HnswDirectPersistence) {
   auto orig_bq = orig->vector_indices.Get("v_bq")->KnnQueryEf(query.data(), 10, 32);
   ASSERT_EQ(orig_fp32.size(), 10u);
 
-  MockRdbStream stream;
-  SaveIndex(stream, "hnsw14");
-  stream.Rewind();
-  EraseIndexEntry("hnsw14");
+  RoundTripAux();
 
-  auto* loaded_name = static_cast<std::string*>(RdbLoadSearch(stream.IO(), kSearchEncVer));
-  ASSERT_NE(loaded_name, nullptr);
-  EXPECT_EQ(*loaded_name, "hnsw14");
-
-  auto* loaded = GetIndexEntry("hnsw14");
+  auto* loaded = GetIndexEntry("hnsw");
   ASSERT_NE(loaded, nullptr);
   EXPECT_EQ(loaded->doc_store.Size(), kDocs - kDocs / 10);
 
@@ -1207,11 +851,9 @@ TEST_F(SearchRdbTest, RoundTripEncver14HnswDirectPersistence) {
     EXPECT_EQ(new_bq[i].doc_id, orig_bq[i].doc_id);
     EXPECT_FLOAT_EQ(new_bq[i].score, orig_bq[i].score);
   }
-
-  delete loaded_name;
 }
 
-TEST_F(SearchRdbTest, RoundTripEncver15BqRerankAndAof) {
+TEST_F(SearchRdbTest, RoundTripBqRerank) {
   constexpr size_t kDim = 16;
   IndexSpec spec;
   spec.name = "bqrr";
@@ -1242,37 +884,13 @@ TEST_F(SearchRdbTest, RoundTripEncver15BqRerankAndAof) {
     docs.push_back({"r" + std::to_string(i), {{"v_hnsw", blob}, {"v_flat", blob}}});
   }
 
-  ASSERT_TRUE(CreateIndexFromRdb("bqrr", spec, docs));
-
-  // Verify AOF rewrite emits RERANK and OVERSAMPLE
-  MockRdbStream dummy_aof;
-  MockRmString key{"bqrr"};
-  std::string val("bqrr");
-  AofRewriteSearch(dummy_aof.IO(), reinterpret_cast<RedisModuleString*>(&key), &val);
-  ASSERT_GE(g_emitted_aof.size(), 1u);
-  const auto& cargs = g_emitted_aof[0].second;
-  auto has_pair = [&](const std::string& k, const std::string& v) {
-    for (size_t i = 0; i + 1 < cargs.size(); i++) {
-      if (cargs[i] == k && cargs[i + 1] == v) return true;
-    }
-    return false;
-  };
-  EXPECT_TRUE(has_pair("RERANK", "FP16"));
-  EXPECT_TRUE(has_pair("OVERSAMPLE", "6"));
-  EXPECT_TRUE(has_pair("RERANK", "SQ8"));
-  EXPECT_TRUE(has_pair("OVERSAMPLE", "8"));
+  ASSERT_TRUE(CreateTestIndex("bqrr", spec, docs));
 
   std::vector<float> q(kDim, 0.5f);
   auto orig_h = GetIndexEntry("bqrr")->vector_indices.Get("v_hnsw")->KnnQueryEf(q.data(), 5, 32, 6);
   auto orig_f = GetIndexEntry("bqrr")->vector_indices.Get("v_flat")->KnnQueryEf(q.data(), 5, 0, 8);
 
-  MockRdbStream stream;
-  SaveIndex(stream, "bqrr");
-  stream.Rewind();
-  EraseIndexEntry("bqrr");
-
-  auto* loaded_name = static_cast<std::string*>(RdbLoadSearch(stream.IO(), kSearchEncVer));
-  ASSERT_NE(loaded_name, nullptr);
+  RoundTripAux();
   auto* loaded = GetIndexEntry("bqrr");
   ASSERT_NE(loaded, nullptr);
   EXPECT_EQ(loaded->spec.fields[0].vector_params.rerank, VectorRerankType::kFp16);
@@ -1290,7 +908,6 @@ TEST_F(SearchRdbTest, RoundTripEncver15BqRerankAndAof) {
     EXPECT_EQ(post_f[i].doc_id, orig_f[i].doc_id);
     EXPECT_FLOAT_EQ(post_f[i].score, orig_f[i].score);
   }
-  delete loaded_name;
 }
 
 TEST_F(SearchRdbTest, ClusterAuxLoadClearsStaleIndicesEvenWhenEmpty) {
@@ -1304,53 +921,12 @@ TEST_F(SearchRdbTest, ClusterAuxLoadClearsStaleIndicesEvenWhenEmpty) {
   IndexSpec stale_spec;
   stale_spec.name = "stale_idx";
   stale_spec.fields = {{"t", FieldType::kTag, {}}};
-  ASSERT_TRUE(CreateIndexFromRdb("stale_idx", stale_spec, {{"d1", {{"t", "v1"}}}}));
+  ASSERT_TRUE(CreateTestIndex("stale_idx", stale_spec, {{"d1", {{"t", "v1"}}}}));
   ASSERT_NE(GetIndexEntry("stale_idx"), nullptr);
 
   // Loading empty cluster AUX snapshot in cluster mode MUST clear stale indices
   empty_cluster_aux.Rewind();
-  ASSERT_EQ(AuxLoadSearch(empty_cluster_aux.IO(), kSearchAuxEncVer, REDISMODULE_AUX_AFTER_RDB),
+  ASSERT_EQ(AuxLoadSearch(empty_cluster_aux.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB),
             REDISMODULE_OK);
   EXPECT_EQ(GetIndexEntry("stale_idx"), nullptr);
-
-  // 3. In standalone mode, a legacy aux_ver == 2 snapshot (0 cluster indices) MUST preserve
-  //    indices loaded earlier via legacy per-index GmSearch- keys.
-  SetClusterRdbMode(false);
-  ASSERT_TRUE(CreateIndexFromRdb("standalone_idx", stale_spec, {{"d1", {{"t", "v1"}}}}));
-  MockRdbStream legacy_v2_aux;
-  RedisModule_SaveUnsigned(legacy_v2_aux.IO(), 2);  // legacy aux_ver == 2
-  RedisModule_SaveUnsigned(legacy_v2_aux.IO(), 0);  // aliases
-  RedisModule_SaveUnsigned(legacy_v2_aux.IO(), 0);  // suggest dicts
-  RedisModule_SaveUnsigned(legacy_v2_aux.IO(), 0);  // term dicts
-  RedisModule_SaveUnsigned(legacy_v2_aux.IO(), 0);  // config
-  RedisModule_SaveUnsigned(legacy_v2_aux.IO(), 0);  // schema_epoch
-  RedisModule_SaveUnsigned(legacy_v2_aux.IO(), 0);  // 0 cluster indices
-  legacy_v2_aux.Rewind();
-  ASSERT_EQ(AuxLoadSearch(legacy_v2_aux.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB),
-            REDISMODULE_OK);
-  EXPECT_NE(GetIndexEntry("standalone_idx"), nullptr);
-}
-
-TEST_F(SearchRdbTest, AofRewriteEmitsOnJsonWithoutPrefix) {
-  IndexSpec spec;
-  spec.name = "json_nopfx";
-  spec.source_type = IndexSourceType::kJson;
-  FieldSpec f;
-  f.name = "title";
-  f.type = FieldType::kText;
-  f.json_path = "$.title";
-  spec.fields = {f};
-  ASSERT_TRUE(CreateIndexFromRdb("json_nopfx", spec, {}));
-
-  MockRdbStream dummy_aof;
-  MockRmString key{"json_nopfx"};
-  std::string val("json_nopfx");
-  AofRewriteSearch(dummy_aof.IO(), reinterpret_cast<RedisModuleString*>(&key), &val);
-  ASSERT_GE(g_emitted_aof.size(), 1u);
-  const auto& cargs = g_emitted_aof[0].second;
-  bool found_on_json = false;
-  for (size_t i = 0; i + 1 < cargs.size(); i++) {
-    if (cargs[i] == "ON" && cargs[i + 1] == "JSON") found_on_json = true;
-  }
-  EXPECT_TRUE(found_on_json);
 }

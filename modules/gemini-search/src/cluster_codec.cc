@@ -9,9 +9,6 @@ namespace gemini_search {
 
 namespace {
 
-// Row counts are bounded by kMaxRpcVecItems. Reserve a high bit so a
-// truncated list metadata section cannot look like a legacy cursor reply.
-constexpr uint64_t kCursorHasListFields = uint64_t{1} << 32;
 constexpr size_t kMaxNodeIdBytes = 64;
 constexpr size_t kMaxErrorMsgBytes = 4096;
 
@@ -497,7 +494,7 @@ bool DecodeClusterBusHello(const uint8_t* data, size_t len, ClusterBusHello& out
   if (stored_crc != ComputeCrc32(data, 22)) return false;
 
   uint16_t ver = LoadLe16(data + 4);
-  if (ver != kClusterBusHelloVersion) return false;
+  if (ver != kClusterBusHelloVersion || LoadLe16(data + 18) != kRpcProtocolVersion) return false;
 
   out.version = ver;
   out.rpc_port = LoadLe32(data + 6);
@@ -559,11 +556,9 @@ void EncodeDdlRequest(const RpcDdlRequest& req, std::string& out) {
   w.WriteString(req.cmd_name);
   w.WriteStringVec(req.args);
   w.WriteU32(req.flags);
-  if (req.flags & (kDdlPrepare | kDdlCommit | kDdlAbort)) {
-    w.WriteU64(req.transaction);
-    w.WriteU64(req.schema_digest);
-    w.WriteI64(req.deadline_ms);
-  }
+  w.WriteU64(req.transaction);
+  w.WriteU64(req.schema_digest);
+  w.WriteI64(req.deadline_ms);
   out = w.TakeBuffer();
 }
 
@@ -574,9 +569,9 @@ bool DecodeDdlRequest(std::string_view data, RpcDdlRequest& out) {
   if (!r.ReadString(out.cmd_name, kMaxDdlCmdBytes) || out.cmd_name.empty()) return false;
   if (!r.ReadStringVec(out.args, kMaxDdlArgs, kMaxRpcPayloadBytes)) return false;
   if (!r.ReadU32(out.flags)) return false;
-  if (out.flags & (kDdlPrepare | kDdlCommit | kDdlAbort)) {
-    if (!r.ReadU64(out.transaction) || !r.ReadU64(out.schema_digest) || !r.ReadI64(out.deadline_ms)) return false;
-  }
+  if (out.flags != kDdlPrepare && out.flags != kDdlCommit && out.flags != kDdlAbort) return false;
+  if (!r.ReadU64(out.transaction) || !out.transaction || !r.ReadU64(out.schema_digest) ||
+      !r.ReadI64(out.deadline_ms)) return false;
   return r.AtEnd();
 }
 
@@ -751,7 +746,7 @@ void EncodeSchemaSyncRequest(const RpcSchemaSyncRequest& req, std::string& out) 
   BinaryWriter w(64);
   w.WriteString(req.requester_node_id);
   w.WriteU64(req.local_schema_epoch);
-  if (req.schema_digest) w.WriteU64(req.schema_digest);
+  w.WriteU64(req.schema_digest);
   out = w.TakeBuffer();
 }
 
@@ -759,8 +754,7 @@ bool DecodeSchemaSyncRequest(std::string_view data, RpcSchemaSyncRequest& out) {
   BinaryReader r(data);
   if (!r.ReadString(out.requester_node_id, kMaxNodeIdBytes)) return false;
   if (!r.ReadU64(out.local_schema_epoch)) return false;
-  out.schema_digest = 0;
-  if (!r.AtEnd() && !r.ReadU64(out.schema_digest)) return false;
+  if (!r.ReadU64(out.schema_digest)) return false;
   return r.AtEnd();
 }
 
@@ -887,9 +881,8 @@ void EncodeSearchPhase1Request(const RpcSearchPhase1Request& req, std::string& o
   w.WriteBool(req.verbatim);
   w.WriteBool(req.nostopwords);
   w.WriteBool(req.inorder);
-  // Preserve the legacy wire encoding for omitted and positive SLOP.
-  // An explicit zero uses the previously invalid value -1.
-  w.WriteVarInt(req.has_slop && req.slop == 0 ? -1 : static_cast<int64_t>(req.slop));
+  w.WriteBool(req.has_slop);
+  if (req.has_slop) w.WriteVarInt(req.slop);
   w.WriteVarInt(static_cast<int64_t>(req.dialect));
   w.WriteU8(req.scorer);
   w.WriteBool(req.has_language);
@@ -946,10 +939,10 @@ bool DecodeSearchPhase1Request(std::string_view data, RpcSearchPhase1Request& ou
       !r.ReadBool(out.nostopwords) || !r.ReadBool(out.inorder)) {
     return false;
   }
-  if (!r.ReadVarInt(slop) || slop < -1 || slop > 1000000) return false;
+  if (!r.ReadBool(out.has_slop)) return false;
+  if (out.has_slop && (!r.ReadVarInt(slop) || slop < 0 || slop > 1000000)) return false;
   if (!r.ReadVarInt(dialect) || dialect < 0 || dialect > 100) return false;
-  out.has_slop = slop != 0;
-  out.slop = slop == -1 ? 0 : static_cast<int32_t>(slop);
+  out.slop = static_cast<int32_t>(slop);
   out.dialect = static_cast<int32_t>(dialect);
   if (!r.ReadU8(out.scorer)) return false;
   if (!r.ReadBool(out.has_language)) return false;
@@ -1003,11 +996,8 @@ void EncodeSearchPhase1Response(const RpcSearchPhase1Response& resp, std::string
     w.WriteDouble(item.score);
     w.WriteDouble(item.sort_num);
     w.WriteString(item.sort_str);
-    // Tags 0/1 retain the original boolean encoding. With WITHSCORES,
-    // distance and relevance can differ and must travel independently.
-    uint8_t tag = !item.has_yield_dist ? 0 : (item.score == item.yield_dist ? 1 : 2);
-    w.WriteU8(tag);
-    if (tag == 2) w.WriteDouble(item.yield_dist);
+    w.WriteBool(item.has_yield_dist);
+    if (item.has_yield_dist) w.WriteDouble(item.yield_dist);
   }
   out = w.TakeBuffer();
 }
@@ -1035,11 +1025,12 @@ bool DecodeSearchPhase1Response(std::string_view data, RpcSearchPhase1Response& 
       return false;
     }
     if (!r.ReadString(item.sort_str, kMaxRpcPayloadBytes)) return false;
-    uint8_t tag = 0;
-    if (!r.ReadU8(tag) || tag > 2) return false;
-    item.has_yield_dist = tag != 0;
-    if (tag == 1) item.yield_dist = item.score;
-    if (tag == 2 && !r.ReadDouble(item.yield_dist)) return false;
+    if (!r.ReadBool(item.has_yield_dist)) return false;
+    // Finite FLOAT32 inputs can overflow the inner product to infinity.
+    if (item.has_yield_dist &&
+        (!r.ReadDouble(item.yield_dist, /*allow_non_finite=*/true) || std::isnan(item.yield_dist))) {
+      return false;
+    }
     out.items.push_back(std::move(item));
   }
   return r.AtEnd();
@@ -1337,15 +1328,10 @@ void EncodeInfoStatsResponse(const RpcInfoStatsResponse& resp, std::string& out)
   w.WriteVarUint(resp.cursor_idle);
   w.WriteVarUint(resp.cursor_total_created);
   w.WriteVarUint(resp.cursor_total_expired);
-  // Keep the original encoding when there are no field errors.
-  if (resp.failures.vector || resp.failures.geo || resp.failures.shape || resp.failures.json) {
-    w.WriteVarUint(resp.failures.vector);
-    w.WriteVarUint(resp.failures.geo);
-    w.WriteVarUint(resp.failures.shape);
-    if (resp.failures.json) {
-      w.WriteVarUint(resp.failures.json);
-    }
-  }
+  w.WriteVarUint(resp.failures.vector);
+  w.WriteVarUint(resp.failures.geo);
+  w.WriteVarUint(resp.failures.shape);
+  w.WriteVarUint(resp.failures.json);
   out = w.TakeBuffer();
 }
 
@@ -1362,13 +1348,8 @@ bool DecodeInfoStatsResponse(std::string_view data, RpcInfoStatsResponse& out) {
       !r.ReadVarUint(out.cursor_total_expired)) {
     return false;
   }
-  if (r.AtEnd()) return true;  // Legacy shard or no failures.
-  if (!r.ReadVarUint(out.failures.vector) || !r.ReadVarUint(out.failures.geo) ||
-      !r.ReadVarUint(out.failures.shape)) {
-    return false;
-  }
-  if (r.AtEnd()) return true;
-  return r.ReadVarUint(out.failures.json) && r.AtEnd();
+  return r.ReadVarUint(out.failures.vector) && r.ReadVarUint(out.failures.geo) &&
+         r.ReadVarUint(out.failures.shape) && r.ReadVarUint(out.failures.json) && r.AtEnd();
 }
 
 void EncodeTagValsRequest(const RpcTagValsRequest& req, std::string& out) {
@@ -1830,7 +1811,7 @@ void EncodeAggMapRequest(const RpcAggMapRequest& req, std::string& out) {
       w.WriteBool(desc);
     }
   }
-  if (req.raw_zero_limit) w.WriteBool(true);
+  w.WriteBool(req.raw_zero_limit);
   out = w.TakeBuffer();
 }
 
@@ -1887,10 +1868,7 @@ bool DecodeAggMapRequest(std::string_view data, RpcAggMapRequest& out) {
       out.raw_sortby_keys.emplace_back(std::move(f), desc);
     }
   }
-  if (!r.AtEnd()) {
-    if (!r.ReadBool(out.raw_zero_limit)) return false;
-  }
-  return r.AtEnd();
+  return r.ReadBool(out.raw_zero_limit) && r.AtEnd();
 }
 
 void EncodeAggMapResponse(const RpcAggMapResponse& resp, std::string& out) {
@@ -2011,8 +1989,7 @@ void EncodeCursorResponse(const RpcCursorResponse& resp, std::string& out) {
   w.WriteBool(resp.ok);
   w.WriteString(resp.error_msg);
   w.WriteU64(resp.next_cursor_id);
-  w.WriteVarUint(static_cast<uint64_t>(resp.rows.size()) |
-                 (resp.list_fields.empty() ? 0 : kCursorHasListFields));
+  w.WriteVarUint(resp.rows.size());
   for (const auto& row : resp.rows) {
     w.WriteVarUint(static_cast<uint64_t>(row.size()));
     for (const auto& [k, v] : row) {
@@ -2020,10 +1997,8 @@ void EncodeCursorResponse(const RpcCursorResponse& resp, std::string& out) {
       w.WriteString(v);
     }
   }
-  if (!resp.list_fields.empty()) {
-    w.WriteVarUint(resp.list_fields.size());
-    for (const auto& field : resp.list_fields) w.WriteString(field);
-  }
+  w.WriteVarUint(resp.list_fields.size());
+  for (const auto& field : resp.list_fields) w.WriteString(field);
   out = w.TakeBuffer();
 }
 
@@ -2035,8 +2010,6 @@ bool DecodeCursorResponse(std::string_view data, RpcCursorResponse& out) {
   if (!r.ReadU64(out.next_cursor_id)) return false;
   uint64_t rcount = 0;
   if (!r.ReadVarUint(rcount)) return false;
-  const bool has_lists = (rcount & kCursorHasListFields) != 0;
-  rcount &= ~kCursorHasListFields;
   if (rcount > kMaxRpcVecItems || rcount > r.Remaining()) return false;
   out.rows.reserve(static_cast<size_t>(rcount));
   for (uint64_t i = 0; i < rcount; i++) {
@@ -2053,11 +2026,9 @@ bool DecodeCursorResponse(std::string_view data, RpcCursorResponse& out) {
     }
     out.rows.push_back(std::move(row));
   }
-  if (has_lists) {
-    std::vector<std::string> names;
-    if (!r.ReadStringVec(names, 65536, kMaxErrorMsgBytes) || names.empty()) return false;
-    out.list_fields.insert(names.begin(), names.end());
-  }
+  std::vector<std::string> names;
+  if (!r.ReadStringVec(names, 65536, kMaxErrorMsgBytes)) return false;
+  out.list_fields.insert(names.begin(), names.end());
   return r.AtEnd();
 }
 

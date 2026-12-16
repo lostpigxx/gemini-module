@@ -1730,7 +1730,7 @@ test_assert "Data survives BGREWRITEAOF + restart (appendonly)" {
   # Enable appendonly — this triggers an initial AOF write
   r CONFIG SET appendonly yes
   after 2000
-  # Now trigger an explicit rewrite to exercise our AofRewriteSearch callback
+  # Trigger a rewrite and verify recovery from the AOF base snapshot
   catch { r BGREWRITEAOF }
   after 2000
 
@@ -2843,13 +2843,6 @@ test_assert "Index is isolated from DEL, SET, EXPIRE, and allkeys-lru eviction" 
   r DEL p27iso
 }
 
-# Detect Redis major version for Redis 7+ callbacks (aux_save2)
-set info_srv [r INFO server]
-set redis_major 0
-if {[regexp {redis_version:([0-9]+)\.} $info_srv -> rmaj]} {
-  set redis_major $rmaj
-}
-
 test_assert "NOSTEM, LANGUAGE, and synonyms survive BGSAVE + restart" {
   r FT.CREATE p27rdb LANGUAGE english SCHEMA exact TEXT NOSTEM name TEXT PHONETIC dm:en
   r FT.ADD p27rdb d1 FIELDS exact running name Jon
@@ -2903,39 +2896,36 @@ test_assert "Wide document (>10 fields) survives command-AOF rewrite + restart" 
   r FT.DROPINDEX p27wide
 }
 
-# Redis 7+ aux_save2 persistence check (aliases, suggest dicts, term dicts, config)
-if {$redis_major >= 7} {
-  test_assert "Redis 7 aux RDB persists aliases, suggest dicts, term dicts, and config" {
-    r FT.CREATE p27aux SCHEMA tag TAG
-    r FT.ALIASADD p27alias p27aux
-    r FT.SUGADD p27sug "redis" 5.0 PAYLOAD "db"
-    r FT.DICTADD p27dict alpha beta
-    r FT.CONFIG SET TIMEOUT 1234
+test_assert "Redis 7 aux RDB persists aliases, suggest dicts, term dicts, and config" {
+  r FT.CREATE p27aux SCHEMA tag TAG
+  r FT.ALIASADD p27alias p27aux
+  r FT.SUGADD p27sug "redis" 5.0 PAYLOAD "db"
+  r FT.DICTADD p27dict alpha beta
+  r FT.CONFIG SET TIMEOUT 1234
 
-    r BGSAVE
-    after 500
-    global redis_fd port module_path
-    catch {redis_command $redis_fd SHUTDOWN SAVE}
-    catch {close $redis_fd}
-    after 500
+  r BGSAVE
+  after 500
+  global redis_fd port module_path
+  catch {redis_command $redis_fd SHUTDOWN SAVE}
+  catch {close $redis_fd}
+  after 500
 
-    start_redis $module_path $port
-    set redis_fd [redis_connect localhost $port]
+  start_redis $module_path $port
+  set redis_fd [redis_connect localhost $port]
 
-    set sug [r FT.SUGGET p27sug "red" WITHPAYLOADS]
-    if {[lindex $sug 0] ne "redis" || [lindex $sug 1] ne "db"} {
-      error "Suggest dict not persisted across restart: $sug"
-    }
-    set dict [r FT.DICTDUMP p27dict]
-    if {[llength $dict] != 2} { error "Term dict not persisted: $dict" }
-    set info_via_alias [r FT.INFO p27alias]
-    if {[llength $info_via_alias] < 2} { error "Alias not persisted: $info_via_alias" }
-    set cfg [r FT.CONFIG GET TIMEOUT]
-    if {[lindex [lindex $cfg 0] 1] ne "1234"} { error "Config not persisted: $cfg" }
-
-    r FT.ALIASDEL p27alias
-    r FT.DROPINDEX p27aux
+  set sug [r FT.SUGGET p27sug "red" WITHPAYLOADS]
+  if {[lindex $sug 0] ne "redis" || [lindex $sug 1] ne "db"} {
+    error "Suggest dict not persisted across restart: $sug"
   }
+  set dict [r FT.DICTDUMP p27dict]
+  if {[llength $dict] != 2} { error "Term dict not persisted: $dict" }
+  set info_via_alias [r FT.INFO p27alias]
+  if {[llength $info_via_alias] < 2} { error "Alias not persisted: $info_via_alias" }
+  set cfg [r FT.CONFIG GET TIMEOUT]
+  if {[lindex [lindex $cfg 0] 1] ne "1234"} { error "Config not persisted: $cfg" }
+
+  r FT.ALIASDEL p27alias
+  r FT.DROPINDEX p27aux
 }
 
 # ============================================================
@@ -3631,7 +3621,7 @@ test_assert "INDEXMISSING and INDEXEMPTY predicates work and validate schema" {
 }
 
 test_assert "Master-Replica PSYNC full sync and live command replication" {
-  global port module_path redis_major
+  global port module_path
 
   # Create pre-existing state on master before replica connects (tests full PSYNC RDB + aux)
   r FT.CREATE p41rep SCHEMA title TEXT INDEXMISSING
@@ -3686,8 +3676,8 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
     error "Replica did not complete PSYNC within timeout"
   }
 
-  # Verify full PSYNC RDB (+ aux on Redis 7+) state on replica
-  set rep_idx [expr {$redis_major >= 7 ? "p41alias" : "p41rep"}]
+  # Verify the alias, payload and suggestions from the full PSYNC snapshot.
+  set rep_idx p41alias
   set r_full [redis_command $rep_fd FT.SEARCH $rep_idx "hello" WITHPAYLOADS NOCONTENT]
   if {[lindex $r_full 0] != 1 || [lindex $r_full 1] ne "d1" || [lindex $r_full 2] ne "pl1"} {
     catch {redis_command $rep_fd SHUTDOWN NOSAVE}
@@ -3695,14 +3685,12 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
     file delete -force "/tmp/$rep_rdb" $rep_log
     error "Full PSYNC search/payload/alias mismatch on replica: $r_full"
   }
-  if {$redis_major >= 7} {
-    set r_sug [redis_command $rep_fd FT.SUGGET p41sug "red" WITHPAYLOADS]
-    if {[lindex $r_sug 0] ne "redis" || [lindex $r_sug 1] ne "db"} {
-      catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-      catch {close $rep_fd}
-      file delete -force "/tmp/$rep_rdb" $rep_log
-      error "Full PSYNC suggest dict mismatch on replica: $r_sug"
-    }
+  set r_sug [redis_command $rep_fd FT.SUGGET p41sug "red" WITHPAYLOADS]
+  if {[lindex $r_sug 0] ne "redis" || [lindex $r_sug 1] ne "db"} {
+    catch {redis_command $rep_fd SHUTDOWN NOSAVE}
+    catch {close $rep_fd}
+    file delete -force "/tmp/$rep_rdb" $rep_log
+    error "Full PSYNC suggest dict mismatch on replica: $r_sug"
   }
 
   # Live command replication after PSYNC
@@ -4394,7 +4382,7 @@ test_assert "FT.SEARCH async non-KNN (BM25 WITHSCORES, SORTBY, HIGHLIGHT, SUMMAR
 }
 
 # ============================================================
-# Phases 59-61: BQ RDB encver 13, WAND Top-K, ON JSON Arrays
+# Phases 59-61: BQ AUX v6, WAND Top-K, ON JSON Arrays
 # ============================================================
 puts "\n=== Phases 59-61: BQ RDB, WAND Top-K, ON JSON Arrays ==="
 
@@ -4499,10 +4487,10 @@ if {[file exists $json_so_p61]} {
 }
 
 # ============================================================
-# Phase 62: HNSW Direct RDB Persistence (encver 14) + Restart
+# Phase 62: HNSW Direct RDB Persistence (AUX v6) + Restart
 # ============================================================
 
-puts "\n=== Phase 62: HNSW Direct RDB Persistence (encver 14) ==="
+puts "\n=== Phase 62: HNSW Direct RDB Persistence (AUX v6) ==="
 
 test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN across restart" {
   set p62_port [find_free_port]

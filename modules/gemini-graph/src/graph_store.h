@@ -92,7 +92,7 @@ class Graph {
   GraphErr ExpireEdge(EdgeId id, int64_t at_ts_ms);
   GraphErr SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::string_view new_dst_ext,
                          std::string_view new_type, int64_t at_ts_ms, const EdgeAddOptions& opts,
-                         EdgeId* new_edge_id_out = nullptr, bool legacy_replay = false);
+                         EdgeId* new_edge_id_out = nullptr);
 
   // Filtered degree query
   uint64_t Degree(NodeId id, Direction dir, const std::vector<SymId>& type_filter, const TimeFilter& tf) const noexcept;

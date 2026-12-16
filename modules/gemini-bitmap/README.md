@@ -16,7 +16,7 @@ Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Redis 7** (7.2.
 > - `RB.RANGE ... LIMIT offset count [REV]` applies `offset` in the selected traversal order (descending when `REV` is specified).
 > - `RB.SCAN key cursor ...` uses the next element value (inclusive lower bound) as cursor rather than a Redis hash-table cursor; `0` ends iteration.
 > - `RB.RANGE` returns at most 100,000 values by default. Explicit counts are capped at 1,000,000. Advance the offset by the number returned to continue. `RB.SCAN` defaults to 100 values and caps `COUNT` at 100,000. Follow its cursor until zero.
-> - `DIFF` and `ANDNOT` subtract the union of the remaining inputs from the first. Replace legacy `DIFF1` calls with `DIFF` before upgrading. Only replay of old writes accepts the old alias.
+> - `DIFF` and `ANDNOT` subtract the union of the remaining inputs from the first.
 > - `RB.OP` and `RB.IMPORT` unconditionally overwrite `dest` regardless of its previous type (matching native `BITOP` / `SUNIONSTORE`).
 > - `RB.OPTIMIZE` compacts local container representations in place without changing logical content or `DEBUG DIGEST`, and is intentionally not replicated.
 > - `INFO GeminiBitmap` persistence fields: `rdb_saves`, `aof_rewrites`, `rdb_last_bgsave_status`, `aof_last_bgrewrite_status`, and `aof_rewrites_consecutive_failures` mirror the server's `INFO persistence` job counters in the parent process (including background `BGSAVE`/`BGREWRITEAOF`). `rdb_keys_saved_in_process` and `aof_keys_rewritten_in_process` count per-key module serialization callbacks executed in the main process only (e.g., foreground `SAVE`, `DUMP`, `MIGRATE`); forked child updates are not propagated back to the parent.

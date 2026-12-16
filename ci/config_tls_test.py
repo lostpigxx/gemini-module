@@ -82,6 +82,16 @@ def stop_proc(proc: subprocess.Popen | None) -> None:
         proc.wait(timeout=5)
 
 
+def test_json_rejects_positional_mode(json_so: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="gemini_json_config_") as directory:
+        result = subprocess.run(
+            [server_bin(), "--port", "0", "--unixsocket", os.path.join(directory, "test.sock"),
+             "--dir", directory, "--loadmodule", os.path.abspath(json_so), "COMPAT"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5, check=False,
+        )
+        assert result.returncode != 0 and "GeminiJSON.compat-mode" in result.stdout, result.stdout
+
+
 def test_native_config_rewrite(
     bloom_so: str, json_so: str, search_so: str, bitmap_so: str, ts_so: str, graph_so: str, rl_so: str, queue_so: str
 ) -> None:
@@ -113,7 +123,7 @@ def test_native_config_rewrite(
         proc = subprocess.Popen([srv, conf_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         r = wait_ping(port)
 
-        # Verify all 6 module namespaces are exposed via native CONFIG GET
+        # Verify all 8 module namespaces are exposed via native CONFIG GET
         bf_cfg = r.config_get("GeminiBloom.*")
         js_cfg = r.config_get("GeminiJSON.*")
         bm_cfg = r.config_get("GeminiBitmap.*")
@@ -126,6 +136,7 @@ def test_native_config_rewrite(
         assert "GeminiJSON.compat-mode" in js_cfg, js_cfg
         assert "GeminiBitmap.aof-chunk-bytes" in bm_cfg, bm_cfg
         assert "GeminiSearch.timeout" in ft_cfg, ft_cfg
+        assert "GeminiSearch.aof-partial-merge" not in ft_cfg, ft_cfg
         assert "GeminiSearch.cluster-tls-enabled" in ft_cfg, ft_cfg
         assert "GeminiTimeSeries.chunk-type" in ts_cfg, ts_cfg
         assert "GeminiTimeSeries.duplicate-policy" in ts_cfg, ts_cfg
@@ -364,6 +375,7 @@ def main() -> int:
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
 
+    test_json_rejects_positional_mode(json_so)
     test_native_config_rewrite(bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, queue_so)
     test_cluster_rpc_loopback(search_so)
     test_cluster_rpc_mtls(search_so)

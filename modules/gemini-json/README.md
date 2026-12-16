@@ -13,25 +13,20 @@ RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Redis
   INFO exposes the live compiled count and NFA memory bytes.
 - **Dual-Mode RDB & Integration**: Native binary RDB and RedisJSON `COMPAT` text mode, Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
 
-## Upgrading from older AOF files
+## Array indices and deletion
 
-Negative array indices smaller than `-len` on non-empty arrays now clamp to index `0`, and `JSON.DEL` / `JSON.FORGET` deleting the last remaining element or member of a root array or object now deletes the key itself, matching RedisJSON v8.12.0 (Redis 8.12.2). Earlier builds treated indices smaller than `-len` as out of bounds and kept empty `[]`/`{}` root keys after deletion. Replaying a historical incremental AOF that contains raw commands relying on those older behaviors (for example `JSON.DEL k $[-4,1]`, `JSON.SET k $[-4,1] 44`, `JSON.NUMINCRBY k $[*][-2] 10`, or `JSON.DEL k $[0]` followed by `JSON.ARRAPPEND`/`JSON.SET ... NX`) under the new module can produce different results.
-
-Before upgrading an instance with an existing AOF:
-1. Back up the current RDB/AOF files.
-2. Pause writes on the old module build, run `BGREWRITEAOF`, and confirm the rewrite completes cleanly (`aof_last_bgrewrite_status:ok` with no pending incremental AOF tail).
-3. Verify recovery from the rewritten snapshot/AOF, then upgrade to the new module build.
+Negative indices below `-len` on non-empty arrays clamp to index `0`. Deleting the last element or member of a root array or object with `JSON.DEL` or `JSON.FORGET` deletes the key.
 
 ## Switching persistence modes
 
-Back up the snapshot before switching. Both modes register `GmJsonDo-` (native binary)
+Set `--geminijson.compat-mode yes` at startup for text encoding. Both modes register `GmJsonDo-` (native binary)
 and `ReJSON-RL` (COMPAT text). The mode selects the default for new keys and
 root replacements. Existing keys retain their original type across child updates,
 COPY and SAVE. A mixed snapshot requires a reader supporting both names.
 For a single-format export, pause writes, logically reinsert each document under
 the desired mode, restore its absolute expiration, and verify TYPE and contents
 before saving and testing the snapshot on the target. Switching modes alone
-does not convert old keys. Older single-type builds require the original backup.
+does not convert existing keys.
 
 ## Evaluation limits
 
@@ -77,7 +72,7 @@ slices or raise the limit for larger documents, accounting for client buffer mem
 | Parameter | Default | Mutability | Description |
 |---|---|---|---|
 | `GeminiJSON.max-reply-bytes` | `67108864` | Runtime, 1 byte to 1 GiB | Byte budget for GET, MGET, RESP and OBJKEYS. |
-| `GeminiJSON.compat-mode` | `no` | Immutable (load-time / `redis.conf`) | Enable RedisJSON `COMPAT` RDB mode (`ReJSON-RL` text format) instead of native binary RDB; also accepted via legacy `COMPAT` module load arg. |
+| `GeminiJSON.compat-mode` | `no` | Immutable (load-time / `redis.conf`) | Enable RedisJSON `COMPAT` RDB mode (`ReJSON-RL` text format) instead of native binary RDB. |
 
 ## Examples
 

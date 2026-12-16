@@ -76,8 +76,8 @@ struct IndexEntry {
       std::make_unique<std::atomic<int64_t>>(0);
   std::unique_ptr<IndexStats> stats = std::make_unique<IndexStats>();
   uint64_t generation = 0;
-  // Cluster SKIPINITIALSCAN membership waiting for a readable source
-  // (notably JSON on a replica before promotion). Never expose it to DD.
+  // Deferred JSON writes and cluster SKIPINITIALSCAN members awaiting recovery.
+  // Pending IDs alone do not make a key eligible for DROPINDEX DD.
   std::unordered_set<std::string> pending_members;
   bool bg_indexing = false;
   uint64_t bg_scanned_keys = 0;
@@ -114,12 +114,6 @@ IndexEntry* GetIndexEntry(const std::string& name);
 std::shared_ptr<IndexEntry> GetIndexEntryShared(const std::string& name);
 bool CreateIndexEntry(const std::string& name, IndexEntry entry);
 void EraseIndexEntry(const std::string& name);
-bool CreateIndexFromRdb(
-    const std::string& name, IndexSpec spec,
-    const std::vector<
-        std::pair<std::string, std::unordered_map<std::string, std::string>>>&
-        docs,
-    const std::unordered_map<std::string, std::string>* prebuilt_hnsw = nullptr);
 void AddDocToIndicesInternal(
     IndexEntry& entry, const std::string& doc_id,
     const std::unordered_map<std::string, std::string>& fields,

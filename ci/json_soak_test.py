@@ -138,7 +138,7 @@ def start_redis(port, tmpdir, module_path, compat):
         "--loadmodule", module_path,
     ]
     if compat:
-        cmd.append("COMPAT")
+        cmd.extend(["--geminijson.compat-mode", "yes"])
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     cli = None
     for _ in range(80):

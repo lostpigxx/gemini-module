@@ -111,16 +111,14 @@ def stop_redis(proc):
 
 
 def wait_for_bgsave(r, timeout=30):
-    before = r.execute_command("LASTSAVE")
-    r.execute_command("BGSAVE")
+    # LASTSAVE has second precision. A fast migration may save twice in one second.
+    r.bgsave()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if r.execute_command("LASTSAVE") != before:
-            return
-        info = r.execute_command("INFO", "persistence")
-        if isinstance(info, bytes):
-            info = info.decode("utf-8", errors="replace")
-        if "rdb_bgsave_in_progress:0" in info:
+        info = r.info("persistence")
+        if not info["rdb_bgsave_in_progress"]:
+            if info["rdb_last_bgsave_status"] != "ok":
+                raise RuntimeError("BGSAVE failed")
             return
         time.sleep(0.05)
     raise RuntimeError("BGSAVE did not complete within timeout")

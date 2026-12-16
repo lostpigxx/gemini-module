@@ -424,12 +424,8 @@ static bool TryCreateAtLeafKey(const JsonPath& path, JsonValue* root,
 // --- JSON.SET ---
 static void NotifyJsonEvent(RedisModuleCtx* ctx, const char* event,
                             RedisModuleString* key) {
-  if (RedisModule_SignalModifiedKey) {
-    RedisModule_SignalModifiedKey(ctx, key);
-  }
-  if (RedisModule_NotifyKeyspaceEvent) {
-    RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_MODULE, event, key);
-  }
+  RedisModule_SignalModifiedKey(ctx, key);
+  RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_MODULE, event, key);
 }
 
 // Replace an existing JSON key's root value while preserving its original
@@ -438,16 +434,12 @@ static bool ReplaceRootKeepingTTL(RedisModuleKey* key, JsonValue* new_val) {
   if (!new_val) return false;
   auto* mt = RedisModule_ModuleTypeGetType(key);
   if (!mt) mt = JsonModuleType;
-  if (RedisModule_ModuleTypeReplaceValue) {
-    void* old = nullptr;
-    if (RedisModule_ModuleTypeReplaceValue(key, mt, new_val, &old) == REDISMODULE_OK) {
-      JsonValue::Destroy(static_cast<JsonValue*>(old));
-      return true;
-    }
+  void* old = nullptr;
+  if (RedisModule_ModuleTypeReplaceValue(key, mt, new_val, &old) != REDISMODULE_OK) {
     JsonValue::Destroy(new_val);
     return false;
   }
-  RedisModule_ModuleTypeSetValue(key, mt, new_val);
+  JsonValue::Destroy(static_cast<JsonValue*>(old));
   return true;
 }
 

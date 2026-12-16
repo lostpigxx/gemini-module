@@ -90,11 +90,6 @@ struct FilterNode {
 };
 
 struct FilterCondition {
-  // Legacy summary fields (populated for simple single-condition filters)
-  std::vector<std::string> field_path;
-  FilterOp op = FilterOp::kExists;
-  FilterValue value;
-
   // Full boolean/comparison/regex AST arena
   std::vector<FilterNode> nodes;
   int32_t root = -1;
@@ -103,7 +98,6 @@ struct FilterCondition {
 struct UnionMember {
   enum class Kind : uint8_t { kIndex, kKey, kSlice };
   Kind kind = Kind::kIndex;
-  bool is_index = false;  // kept for backward compatibility
   int32_t index = 0;
   std::string key;
   SliceParams slice;

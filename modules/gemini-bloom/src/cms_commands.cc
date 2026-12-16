@@ -327,8 +327,7 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto* sketch = GetSketch(key);
   if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
 
-  if (RedisModule_GetContextFlags && RedisModule_ReplyWithMap &&
-      (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3)) {
+  if (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) {
     RedisModule_ReplyWithMap(ctx, 3);
   } else {
     RedisModule_ReplyWithArray(ctx, 6);
@@ -443,33 +442,31 @@ int RegisterCmsCommands(RedisModuleCtx* ctx) {
 
   // Redis 7 dynamic KeySpecs for CMS.MERGE:
   //   CMS.MERGE dest numKeys src1 [src2 ...] [WEIGHTS w1 [w2 ...]]
-  if (RedisModule_GetCommand && RedisModule_SetCommandInfo) {
-    RedisModuleCommand* mergeCmd = RedisModule_GetCommand(ctx, "CMS.MERGE");
-    if (mergeCmd) {
-      static RedisModuleCommandKeySpec kMergeKeySpecs[3] = {};
-      kMergeKeySpecs[0].flags = REDISMODULE_CMD_KEY_RW | REDISMODULE_CMD_KEY_UPDATE;
-      kMergeKeySpecs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-      kMergeKeySpecs[0].bs.index.pos = 1;
-      kMergeKeySpecs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
-      kMergeKeySpecs[0].fk.range.lastkey = 0;
-      kMergeKeySpecs[0].fk.range.keystep = 1;
-      kMergeKeySpecs[0].fk.range.limit = 0;
+  RedisModuleCommand* mergeCmd = RedisModule_GetCommand(ctx, "CMS.MERGE");
+  if (mergeCmd) {
+    static RedisModuleCommandKeySpec kMergeKeySpecs[3] = {};
+    kMergeKeySpecs[0].flags = REDISMODULE_CMD_KEY_RW | REDISMODULE_CMD_KEY_UPDATE;
+    kMergeKeySpecs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
+    kMergeKeySpecs[0].bs.index.pos = 1;
+    kMergeKeySpecs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
+    kMergeKeySpecs[0].fk.range.lastkey = 0;
+    kMergeKeySpecs[0].fk.range.keystep = 1;
+    kMergeKeySpecs[0].fk.range.limit = 0;
 
-      kMergeKeySpecs[1].flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
-      kMergeKeySpecs[1].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-      kMergeKeySpecs[1].bs.index.pos = 2;
-      kMergeKeySpecs[1].find_keys_type = REDISMODULE_KSPEC_FK_KEYNUM;
-      kMergeKeySpecs[1].fk.keynum.keynumidx = 0;
-      kMergeKeySpecs[1].fk.keynum.firstkey = 1;
-      kMergeKeySpecs[1].fk.keynum.keystep = 1;
+    kMergeKeySpecs[1].flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
+    kMergeKeySpecs[1].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
+    kMergeKeySpecs[1].bs.index.pos = 2;
+    kMergeKeySpecs[1].find_keys_type = REDISMODULE_KSPEC_FK_KEYNUM;
+    kMergeKeySpecs[1].fk.keynum.keynumidx = 0;
+    kMergeKeySpecs[1].fk.keynum.firstkey = 1;
+    kMergeKeySpecs[1].fk.keynum.keystep = 1;
 
-      RedisModuleCommandInfo info = {};
-      info.version = REDISMODULE_COMMAND_INFO_VERSION;
-      info.arity = -4;
-      info.key_specs = kMergeKeySpecs;
-      if (RedisModule_SetCommandInfo(mergeCmd, &info) == REDISMODULE_ERR) {
-        return REDISMODULE_ERR;
-      }
+    RedisModuleCommandInfo info = {};
+    info.version = REDISMODULE_COMMAND_INFO_VERSION;
+    info.arity = -4;
+    info.key_specs = kMergeKeySpecs;
+    if (RedisModule_SetCommandInfo(mergeCmd, &info) == REDISMODULE_ERR) {
+      return REDISMODULE_ERR;
     }
   }
   return REDISMODULE_OK;

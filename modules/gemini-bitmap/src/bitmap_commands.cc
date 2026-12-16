@@ -948,19 +948,15 @@ int CmdJaccard(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // RB.OP <AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR|NOT> dest k1 [k2 ...]
 // For NOT: RB.OP NOT dest k1 [MIN start] [MAX end]
 int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (RedisModule_IsKeysPositionRequest && RedisModule_IsKeysPositionRequest(ctx)) {
+  if (RedisModule_IsKeysPositionRequest(ctx)) {
     if (argc >= 4) {
-      auto report = [ctx](int pos, int flags) {
-        if (RedisModule_KeyAtPosWithFlags) RedisModule_KeyAtPosWithFlags(ctx, pos, flags);
-        else RedisModule_KeyAtPos(ctx, pos);
-      };
-      report(2, REDISMODULE_CMD_KEY_OW | REDISMODULE_CMD_KEY_UPDATE);
+      RedisModule_KeyAtPosWithFlags(ctx, 2, REDISMODULE_CMD_KEY_OW | REDISMODULE_CMD_KEY_UPDATE);
       const int read_flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
       BitmapOpType op;
       if (ParseOpType(argv[1], true, &op) && op == BitmapOpType::kNot) {
-        report(3, read_flags);
+        RedisModule_KeyAtPosWithFlags(ctx, 3, read_flags);
       } else {
-        for (int i = 3; i < argc; i++) report(i, read_flags);
+        for (int i = 3; i < argc; i++) RedisModule_KeyAtPosWithFlags(ctx, i, read_flags);
       }
     }
     return REDISMODULE_OK;
@@ -970,11 +966,7 @@ int CmdOp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_AutoMemory(ctx);
 
   BitmapOpType op;
-  // Older versions propagated this undocumented alias verbatim.
-  if (MatchCI(StrView(argv[1]), "DIFF1") &&
-      (RedisModule_GetContextFlags(ctx) & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED))) {
-    op = BitmapOpType::kDiff;
-  } else if (!ParseOpType(argv[1], true, &op)) {
+  if (!ParseOpType(argv[1], true, &op)) {
     return RedisModule_ReplyWithError(ctx, "ERR unsupported operation (use AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR|NOT)");
   }
 
@@ -1085,11 +1077,7 @@ int CmdStat(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   BitmapStat st = bm->GetStat(true);
   long pairs = st.has_min_max ? 9 : 7;
-  if (RedisModule_ReplyWithMap) {
-    RedisModule_ReplyWithMap(ctx, pairs);
-  } else {
-    RedisModule_ReplyWithArray(ctx, pairs * 2);
-  }
+  RedisModule_ReplyWithMap(ctx, pairs);
   RedisModule_ReplyWithSimpleString(ctx, "cardinality");
   ReplyU64(ctx, st.cardinality);
   RedisModule_ReplyWithSimpleString(ctx, "bit_width");
@@ -1202,7 +1190,6 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
 // Helper to register Redis 7 / Valkey 9 KeySpecs for multi-key commands.
 int RegisterOpInfo(RedisModuleCtx* ctx) {
-  if (!RedisModule_GetCommand || !RedisModule_SetCommandInfo) return REDISMODULE_OK;
 
   // RB.OP <op> dest k1 [k2 ...]
   // NOTE: Do NOT attach a static FK_RANGE(pos=3..-1) key_spec here, because
@@ -1278,7 +1265,7 @@ int RegisterBitmapCommands(RedisModuleCtx* ctx) {
         return REDISMODULE_ERR;
       }
     }
-    if (RedisModule_GetCommand && RedisModule_SetCommandACLCategories) {
+    if (RedisModule_SetCommandACLCategories) {
       if (RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, d.name)) {
         bool is_write = (std::strstr(d.flags, "write") != nullptr);
         bool is_fast = (std::strstr(d.flags, "fast") != nullptr);
