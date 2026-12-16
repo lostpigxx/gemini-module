@@ -104,12 +104,30 @@ Redis Cluster 上副本通过模块调用读取 JSON 时可能受槽归属限制
 | 6 路并发，集成及轻量 Soak | Redis 46/46（135 秒），Valkey 9.0.5 为 42/42（131 秒），9.1.1 为 42/42（136 秒）。每种引擎限制 4 个逻辑 CPU，使用 Actions 的 20–30 秒 Soak 配置 |
 | 持久化错误处理收紧后另跑的 Soak | 3 种引擎各 13/13，共 39/39。最后一次修改只影响 Soak 脚本 |
 | 六节点专项 | 三引擎各 3 轮，共 9/9。Redis 强制提升三次均捕获 0/170 且 indexing=1，两个 Valkey 初值均为 170/170 且仍报告恢复。全部完成后 ID 一致 |
+| 同机资源竞争 | 每引擎限制 4 个逻辑 CPU，同时运行 3 组六节点 Chaos 和 1 组 Queue PSYNC。9/9 个集群、3/3 组复制通过。Valkey 9.1.1 一次已命中 300 条时仍有分片在恢复，21 ms 后观察到空闲 |
+| Redis 两核压力 | 每轮同时运行 4 组六节点 Chaos，连续 3 轮共 12/12 通过。12 次强制提升均捕获 0/170 且 indexing=1，自动选主后均为 300/300 |
 | 并发复制 | 每引擎每轮启动 3 组 Queue 和 1 组 RateLimit，4 轮。Queue 36/36、RateLimit 12/12 |
 | 跨引擎 | Redis 7.2.11 到 Valkey 9.0.5 和 9.1.1 的八模块原地 RDB 升级、DEBUG DIGEST、全量及增量复制均通过 |
 | Redis 大对象 | JSON 1000 万以上元素、Bitmap 1000 万以上值、TimeSeries 大量标签与规则、Graph 大 AOF 均通过 DUMP/RESTORE、RDB、PSYNC 和 AOF 回放 |
 | 反向验证 | 临时将聚批延时设为 7 秒，第 6000 ms 正确失败并输出两端状态。禁用 Python 断言、无匹配 CTest、错误版本、缺依赖、非法并发与超时均失败 |
 | 任务隔离 | 两进程共 54 个端口无重叠。泄漏独立会话子进程导致失败并回收。强制超时返回 124，取消主运行器返回 143，容器中无测试进程残留 |
 | 工作流 | 两份 YAML 可解析，内嵌 shell 和 ci/*.sh 语法通过。用实际 macOS 八个模块执行打包步骤，归档含八个 .so 并通过 SHA256 |
+
+### GitHub Actions 首轮
+
+[提交 950f20c 的第 114 次 CI](https://github.com/lostpigxx/gemini-module/actions/runs/49767319715)
+10/10 通过。回读四个运行时作业的子任务输出，共 130/130，三种引擎都实际执行了集群 mTLS。
+
+| 作业 | 日志证据 |
+| --- | --- |
+| [Redis 集成](https://github.com/lostpigxx/gemini-module/actions/runs/49767319715/job/153316921525) | 33/33。迁移 31 个槽后自动切换，三分片实键与文档均为 170、60、70，汇总与命中各 300。强制提升捕获 0/170、indexing=1，随后 ID 完整 |
+| [Redis Soak](https://github.com/lostpigxx/gemini-module/actions/runs/49767319715/job/153316922237) | 13/13。与集成任务并行，本次未再出现共享模块缓存写入冲突 |
+| [Valkey 9.0.5](https://github.com/lostpigxx/gemini-module/actions/runs/49767319715/job/153316922306) | 42/42。Queue 第 4 次全量同步 +101 ms 时主库 online，副本 link=down、syncing=1、收到 3825 字节，+1010 ms 才观察到 link=up、syncing=0 |
+| [Valkey 9.1.1](https://github.com/lostpigxx/gemini-module/actions/runs/49767319715/job/153316922437) | 42/42。同一阶段 +102 ms 时主库 online，副本仍在同步，+1011 ms 观察到完成 |
+
+Linux x86 两套普通及 ASan+UBSan、Linux arm64 Release、macOS arm64 普通及 ASan+UBSan 各 1228 项通过。
+Linux 两组 TSan 通过，AVX2 选集 74/74。后续报告提交的独立运行结果见
+[PR #112 讨论](https://github.com/lostpigxx/gemini-module/pull/112)，按提交分别核对。
 
 ### 复现方式
 
