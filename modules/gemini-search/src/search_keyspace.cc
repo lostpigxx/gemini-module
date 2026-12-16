@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -18,11 +19,54 @@ static bool g_is_aof_loading = false;
 // event. A later SKIPINITIALSCAN index may reuse both name and prefix.
 using PendingJsonWrites = std::map<std::weak_ptr<IndexEntry>, std::unordered_set<std::string>, std::owner_less<>>;
 static PendingJsonWrites g_aof_dirty_json_keys;
-static std::unordered_map<std::string, int> g_pending_json_key_retries;
+struct PendingJsonRetry {
+  int attempts = 0;
+  int64_t next_retry_ms = 0;
+};
+static std::unordered_map<std::string, PendingJsonRetry> g_pending_json_key_retries;
 static std::deque<std::string> g_pending_json_key_retry_order;
 static bool g_json_key_retry_timer_armed = false;
+static RedisModuleTimerID g_json_key_retry_timer_id = 0;
+static int64_t g_json_key_retry_timer_due_ms = 0;
 
 static void ScheduleJsonKeyRetry(RedisModuleCtx* ctx, const std::string& key_name);
+static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* data);
+
+static mstime_t JsonRetryBackoffMs(int attempts) {
+  if (attempts < 25) return 20;
+  if (attempts < 75) return 100;
+  return 500;
+}
+
+static void ArmJsonKeyRetryTimer(RedisModuleCtx* ctx, mstime_t delay_ms) {
+  if (!ctx || !RedisModule_CreateTimer) return;
+  if (delay_ms < 20) delay_ms = 20;
+  int64_t due_ms = DocumentStore::CurrentEpochMs() + static_cast<int64_t>(delay_ms);
+  if (g_json_key_retry_timer_armed) {
+    if (due_ms + 5 >= g_json_key_retry_timer_due_ms) return;
+    if (RedisModule_StopTimer) {
+      RedisModule_StopTimer(ctx, g_json_key_retry_timer_id, nullptr);
+    }
+    g_json_key_retry_timer_armed = false;
+  }
+  g_json_key_retry_timer_id =
+      RedisModule_CreateTimer(ctx, delay_ms, JsonKeyRetryTimerCallback, nullptr);
+  g_json_key_retry_timer_armed = true;
+  g_json_key_retry_timer_due_ms = due_ms;
+}
+
+static void ClearPendingJsonRetries(RedisModuleCtx* ctx) {
+  g_pending_json_key_retries.clear();
+  g_pending_json_key_retry_order.clear();
+  if (g_json_key_retry_timer_armed) {
+    if (ctx && RedisModule_StopTimer) {
+      RedisModule_StopTimer(ctx, g_json_key_retry_timer_id, nullptr);
+    }
+    g_json_key_retry_timer_armed = false;
+    g_json_key_retry_timer_id = 0;
+    g_json_key_retry_timer_due_ms = 0;
+  }
+}
 
 static int64_t GetOpenKeyAbsExpireMs(RedisModuleKey* rkey) {
   if (!rkey) return 0;
@@ -480,96 +524,115 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
 
 static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   g_json_key_retry_timer_armed = false;
-  if (g_pending_json_key_retries.empty() || !ctx) return;
+  g_json_key_retry_timer_id = 0;
+  g_json_key_retry_timer_due_ms = 0;
+  if (g_pending_json_key_retries.empty() || !ctx) {
+    g_pending_json_key_retry_order.clear();
+    return;
+  }
 
-  // Process up to kMaxJsonRetryBatch keys per tick in FIFO round-robin order so
-  // large backlogs stay bounded on the main thread without starving any key, and
-  // keep deferred keys scheduled indefinitely with capped backoff until deleted,
-  // overwritten, or readable again.
+  // Process up to kMaxJsonRetryBatch due keys per tick in FIFO round-robin order
+  // so large backlogs stay bounded on the main thread while each key respects its
+  // own backoff deadline (preventing >64-key backlogs from spinning at 20ms).
   constexpr size_t kMaxJsonRetryBatch = 64;
+  const int64_t now_ms = DocumentStore::CurrentEpochMs();
   std::vector<std::pair<std::string, int>> slice;
   slice.reserve(std::min(g_pending_json_key_retries.size(), kMaxJsonRetryBatch));
-  while (!g_pending_json_key_retry_order.empty() && slice.size() < kMaxJsonRetryBatch) {
+  size_t scanned = 0;
+  const size_t initial_queue_len = g_pending_json_key_retry_order.size();
+  while (scanned < initial_queue_len && !g_pending_json_key_retry_order.empty() &&
+         slice.size() < kMaxJsonRetryBatch) {
     std::string key = std::move(g_pending_json_key_retry_order.front());
     g_pending_json_key_retry_order.pop_front();
+    ++scanned;
     auto it = g_pending_json_key_retries.find(key);
     if (it == g_pending_json_key_retries.end()) continue;
-    slice.emplace_back(std::move(key), it->second);
-    g_pending_json_key_retries.erase(it);
-  }
-  const bool has_remaining_backlog = !g_pending_json_key_retries.empty();
-
-  RedisModule_SelectDb(ctx, 0);
-  std::vector<std::shared_ptr<IndexEntry>> json_indices;
-  {
-    std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
-    for (const auto& [name, entry_ptr] : GetIndices()) {
-      if (entry_ptr && entry_ptr->spec.HasPrefixes() &&
-          entry_ptr->spec.source_type == IndexSourceType::kJson) {
-        json_indices.push_back(entry_ptr);
-      }
-    }
-  }
-
-  for (const auto& [key_name, attempts] : slice) {
-    bool exists = false;
-    GetKeyAbsExpireMs(ctx, key_name, &exists);
-    if (!exists) {
-      for (const auto& entry_ptr : json_indices) {
-        if (!entry_ptr->spec.MatchesPrefix(key_name)) continue;
-        entry_ptr->pending_members.erase(key_name);
-        RemoveIndexedKey(*entry_ptr, key_name);
-      }
+    if (it->second.next_retry_ms > now_ms) {
+      g_pending_json_key_retry_order.push_back(std::move(key));
       continue;
     }
+    slice.emplace_back(std::move(key), it->second.attempts);
+    g_pending_json_key_retries.erase(it);
+  }
 
-    bool still_deferred = false;
-    for (const auto& entry_ptr : json_indices) {
-      if (!entry_ptr->spec.MatchesPrefix(key_name)) continue;
-      if (entry_ptr->spec.skip_initial_scan && !entry_ptr->pending_members.count(key_name)) continue;
-      if (!IndexJsonKeyInternal(ctx, *entry_ptr, key_name,
-                                /*preserve_existing_hnsw=*/false,
-                                /*schedule_on_moved=*/false)) {
-        still_deferred = true;
+  if (!slice.empty()) {
+    RedisModule_SelectDb(ctx, 0);
+    std::vector<std::shared_ptr<IndexEntry>> json_indices;
+    {
+      std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
+      for (const auto& [name, entry_ptr] : GetIndices()) {
+        if (entry_ptr && entry_ptr->spec.HasPrefixes() &&
+            entry_ptr->spec.source_type == IndexSourceType::kJson) {
+          json_indices.push_back(entry_ptr);
+        }
       }
     }
-    if (still_deferred) {
-      int next_attempts = (attempts < 1000) ? (attempts + 1) : 1000;
-      auto [it, inserted] = g_pending_json_key_retries.emplace(key_name, next_attempts);
-      if (inserted) {
-        g_pending_json_key_retry_order.push_back(key_name);
-      } else {
-        it->second = next_attempts;
+
+    for (const auto& [key_name, attempts] : slice) {
+      bool exists = false;
+      GetKeyAbsExpireMs(ctx, key_name, &exists);
+      if (!exists) {
+        for (const auto& entry_ptr : json_indices) {
+          if (!entry_ptr->spec.MatchesPrefix(key_name)) continue;
+          entry_ptr->pending_members.erase(key_name);
+          RemoveIndexedKey(*entry_ptr, key_name);
+        }
+        continue;
+      }
+
+      bool still_deferred = false;
+      for (const auto& entry_ptr : json_indices) {
+        if (!entry_ptr->spec.MatchesPrefix(key_name)) continue;
+        if (entry_ptr->spec.skip_initial_scan && !entry_ptr->pending_members.count(key_name)) continue;
+        if (!IndexJsonKeyInternal(ctx, *entry_ptr, key_name,
+                                  /*preserve_existing_hnsw=*/false,
+                                  /*schedule_on_moved=*/false)) {
+          still_deferred = true;
+        }
+      }
+      if (still_deferred) {
+        int next_attempts = (attempts < 1000) ? (attempts + 1) : 1000;
+        int64_t next_due_ms =
+            DocumentStore::CurrentEpochMs() + static_cast<int64_t>(JsonRetryBackoffMs(next_attempts));
+        auto [it, inserted] = g_pending_json_key_retries.emplace(
+            key_name, PendingJsonRetry{next_attempts, next_due_ms});
+        if (inserted) {
+          g_pending_json_key_retry_order.push_back(key_name);
+        } else {
+          it->second.attempts = next_attempts;
+          it->second.next_retry_ms = next_due_ms;
+        }
       }
     }
   }
 
-  if (!g_pending_json_key_retries.empty() && RedisModule_CreateTimer) {
-    int min_attempts = 1000;
-    for (const auto& [k, a] : g_pending_json_key_retries) {
-      if (a < min_attempts) min_attempts = a;
+  if (g_pending_json_key_retries.empty()) {
+    g_pending_json_key_retry_order.clear();
+  } else if (RedisModule_CreateTimer) {
+    int64_t now_after = DocumentStore::CurrentEpochMs();
+    int64_t earliest_due = std::numeric_limits<int64_t>::max();
+    for (const auto& [k, st] : g_pending_json_key_retries) {
+      if (st.next_retry_ms < earliest_due) earliest_due = st.next_retry_ms;
     }
-    mstime_t delay = has_remaining_backlog
-                         ? 20
-                         : ((min_attempts < 25) ? 20
-                                                : ((min_attempts < 75) ? 100 : 500));
-    g_json_key_retry_timer_armed = true;
-    RedisModule_CreateTimer(ctx, delay, JsonKeyRetryTimerCallback, nullptr);
+    int64_t wait_ms = (earliest_due <= now_after) ? 20 : (earliest_due - now_after);
+    if (wait_ms < 20) wait_ms = 20;
+    if (wait_ms > 500) wait_ms = 500;
+    ArmJsonKeyRetryTimer(ctx, static_cast<mstime_t>(wait_ms));
   }
 }
 
 static void ScheduleJsonKeyRetry(RedisModuleCtx* ctx, const std::string& key_name) {
   if (!ctx || !RedisModule_CreateTimer) return;
-  auto [it, inserted] = g_pending_json_key_retries.emplace(key_name, 0);
+  const int64_t due_ms = DocumentStore::CurrentEpochMs() + 20;
+  auto [it, inserted] =
+      g_pending_json_key_retries.emplace(key_name, PendingJsonRetry{0, due_ms});
   if (inserted) {
     g_pending_json_key_retry_order.push_back(key_name);
   } else {
-    it->second = 0;
+    it->second.attempts = 0;
+    it->second.next_retry_ms = due_ms;
   }
-  if (!g_json_key_retry_timer_armed) {
-    g_json_key_retry_timer_armed = true;
-    RedisModule_CreateTimer(ctx, 20, JsonKeyRetryTimerCallback, nullptr);
-  }
+  ArmJsonKeyRetryTimer(ctx, 20);
 }
 
 void IndexJsonKey(RedisModuleCtx* ctx, IndexEntry& entry,
@@ -869,10 +932,10 @@ void OnFlushDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
     return;
   }
   if (subevent == REDISMODULE_SUBEVENT_FLUSHDB_START) {
-    g_pending_json_key_retries.clear();
+    ClearPendingJsonRetries(ctx);
     StopAllBackgroundIndexing(ctx);
   } else if (subevent == REDISMODULE_SUBEVENT_FLUSHDB_END) {
-    g_pending_json_key_retries.clear();
+    ClearPendingJsonRetries(ctx);
     StopAllBackgroundIndexing(ctx);
     {
       std::lock_guard<std::mutex> lk(GetCursorsMutex());
@@ -921,7 +984,7 @@ void OnSwapDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
   if (!si || (si->dbnum_first != 0 && si->dbnum_second != 0)) {
     return;
   }
-  g_pending_json_key_retries.clear();
+  ClearPendingJsonRetries(ctx);
   StopAllBackgroundIndexing(ctx);
   {
     std::lock_guard<std::mutex> lk(GetCursorsMutex());

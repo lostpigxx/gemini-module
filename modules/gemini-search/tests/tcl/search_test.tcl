@@ -5327,6 +5327,107 @@ if {[file exists $json_so_p61]} {
     file delete -force /tmp/search_json_limit102.log
     if {$err_caught} { error $err_msg }
   }
+
+  test_assert "Round 3 P2 #1: ON JSON >64-key retry backoff throttles without spinning and FLUSHDB clears queue" {
+    set jport [find_free_port]
+    catch {
+      exec redis-server \
+        --port $jport \
+        --daemonize yes \
+        --loglevel warning \
+        --logfile /tmp/search_json_b65.log \
+        --dbfilename search_json_b65.rdb \
+        --save "" \
+        --loadmodule $json_so_p61 \
+        --loadmodule $module_path
+    }
+    for {set i 0} {$i < 50} {incr i} {
+      if {![catch {socket localhost $jport} fd]} {
+        close $fd
+        break
+      }
+      after 100
+    }
+    set jfd [redis_connect localhost $jport]
+    set err_caught [catch {
+      redis_command $jfd FT.CREATE b65idx ON JSON PREFIX 1 b65: SCHEMA {$.title} AS title TEXT
+      for {set i 1} {$i <= 65} {incr i} {
+        redis_command $jfd JSON.SET "b65:$i" \$ {{"title":"summer"}}
+      }
+      set r_init [redis_command $jfd FT.SEARCH b65idx summer NOCONTENT LIMIT 0 0]
+      if {[lindex $r_init 0] != 65} { error "Expected 65 initial docs, got $r_init" }
+
+      # Trigger 65 failing keys (> kMaxJsonRetryBatch=64)
+      redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 8
+      for {set i 1} {$i <= 65} {incr i} {
+        redis_command $jfd JSON.SET "b65:$i" {$.title} {"autumn"}
+      }
+      # All 65 stale entries must still be preserved
+      set r_stale [redis_command $jfd FT.SEARCH b65idx summer NOCONTENT LIMIT 0 0]
+      if {[lindex $r_stale 0] != 65} { error "Expected 65 stale docs preserved, got $r_stale" }
+
+      # Warm up past the 25-attempt fast-retry tier (~500-700ms) into >=100ms backoff
+      after 1400
+      set stats1 [redis_command $jfd INFO commandstats]
+      set c1 0
+      regexp -nocase {cmdstat_json\.get:calls=(\d+)} $stats1 -> c1
+      after 1000
+      set stats2 [redis_command $jfd INFO commandstats]
+      set c2 0
+      regexp -nocase {cmdstat_json\.get:calls=(\d+)} $stats2 -> c2
+      set delta [expr {$c2 - $c1}]
+      # Buggy 20ms spin on 65 keys generated ~3200 calls/sec; backed-off rate is ~130-650 calls/sec.
+      if {$delta <= 0 || $delta > 1400} {
+        error "Expected backed-off JSON.GET rate in (0, 1400] calls/s for 65 keys, got $delta"
+      }
+
+      # Restore limit -> all 65 keys must re-index automatically
+      redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 67108864
+      set all_recovered 0
+      for {set w 0} {$w < 50} {incr w} {
+        set ra [redis_command $jfd FT.SEARCH b65idx autumn NOCONTENT LIMIT 0 0]
+        set rs [redis_command $jfd FT.SEARCH b65idx summer NOCONTENT LIMIT 0 0]
+        if {[lindex $ra 0] == 65 && [lindex $rs 0] == 0} {
+          set all_recovered 1
+          break
+        }
+        after 100
+      }
+      if {!$all_recovered} {
+        error "Not all 65 docs re-indexed after restoring max-reply-bytes"
+      }
+
+      # Root-emptying JSON.DEL deletes the key and removes it from Search index
+      redis_command $jfd JSON.DEL b65:1 {$.title}
+      if {[redis_command $jfd EXISTS b65:1] != 0} {
+        error "Expected b65:1 deleted on root-emptying JSON.DEL"
+      }
+      set r_after_del [redis_command $jfd FT.SEARCH b65idx autumn NOCONTENT LIMIT 0 0]
+      if {[lindex $r_after_del 0] != 64} {
+        error "Expected 64 docs after root-emptying JSON.DEL, got $r_after_del"
+      }
+
+      # FLUSHDB must clear both retry map and FIFO deque and stop timer
+      redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 8
+      for {set i 101} {$i <= 170} {incr i} {
+        redis_command $jfd JSON.SET "b65:$i" \$ {{"title":"winter"}}
+      }
+      after 80
+      redis_command $jfd FLUSHDB
+      redis_command $jfd CONFIG RESETSTAT
+      after 300
+      set stats_flush [redis_command $jfd INFO commandstats]
+      set cf 0
+      regexp -nocase {cmdstat_json\.get:calls=(\d+)} $stats_flush -> cf
+      if {$cf != 0} {
+        error "Expected 0 JSON.GET retry calls after FLUSHDB, got $cf"
+      }
+    } err_msg]
+    catch {redis_command $jfd SHUTDOWN NOSAVE}
+    catch {close $jfd}
+    file delete -force /tmp/search_json_b65.log
+    if {$err_caught} { error $err_msg }
+  }
 }
 
 # ============================================================

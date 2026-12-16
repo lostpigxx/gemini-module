@@ -982,9 +982,10 @@ test_assert "JSON.DEL overlapping recursive path does not crash" {
   r JSON.SET ovdoc $ {{"a":{"b":{"c":1}},"d":[10,20,30]}}
   set n [r JSON.DEL ovdoc {$..*}]
   if {$n < 2} { error "Expected >= 2 deleted top-level items, got $n" }
+  # RedisJSON v8.12.0: deleting all root object members deletes the key itself.
+  if {[r EXISTS ovdoc] != 0} { error "Expected ovdoc to be deleted when root object becomes empty" }
   set res [r JSON.GET ovdoc $]
-  if {$res ne {[{}]}} { error "Expected \[{}], got $res" }
-  r DEL ovdoc
+  if {$res ne "(nil)"} { error "Expected (nil), got $res" }
 }
 
 test_assert "JSON.DEL across multiple arrays deletes correct indices" {
@@ -2308,6 +2309,156 @@ test_assert "Round 2 Compat: Multi-path JSON.GET deduplicates repeated path keys
     error "JSONPath multi-path GET emitted duplicate keys: [r JSON.GET r2_mp {$.a} {$.a}]"
   }
   r DEL r2_mp
+}
+
+test_assert "Round 3 P2 #2: Same-value JSON.MERGE does not invalidate WATCH but type changes do" {
+  r JSON.SET r3_m1 $ {{"v":1,"a":[1,2],"f":0.0,"o":[{"x":1,"y":2}]}}
+  r PEXPIRE r3_m1 60000
+  set ttl_before [r PEXPIRETIME r3_m1]
+  set wfd [redis_connect localhost $port]
+  set err_caught [catch {
+    # Same integer value
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"v":1}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.v}
+    if {[redis_command $wfd EXEC] ne {{[1]}}} { error "Same-value int MERGE invalidated WATCH" }
+
+    # Same compact int array
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"a":[1,2]}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.a}
+    if {[redis_command $wfd EXEC] ne {{[[1,2]]}}} { error "Same-value array MERGE invalidated WATCH" }
+
+    # Same nested array-of-objects
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"o":[{"x":1,"y":2}]}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.v}
+    if {[redis_command $wfd EXEC] ne {{[1]}}} { error "Same-value nested array-of-objects MERGE invalidated WATCH" }
+
+    if {[r PEXPIRETIME r3_m1] != $ttl_before} { error "No-op MERGE altered TTL" }
+
+    # Integer 1 -> Float 1.0 MUST replace and invalidate WATCH
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"v":1.0}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.v}
+    if {[redis_command $wfd EXEC] ne "(nil)"} { error "1 -> 1.0 MERGE failed to invalidate WATCH" }
+    if {[r JSON.TYPE r3_m1 {$.v}] ne {number}} { error "Expected number after 1 -> 1.0 MERGE, got [r JSON.TYPE r3_m1 {$.v}]" }
+
+    # Compact int array [1,2] -> mixed [1.0,2] MUST replace and invalidate WATCH
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"a":[1.0,2]}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.a}
+    if {[redis_command $wfd EXEC] ne "(nil)"} { error "[1,2] -> [1.0,2] MERGE failed to invalidate WATCH" }
+
+    # 0.0 -> -0.0 MUST replace and invalidate WATCH
+    redis_command $wfd WATCH r3_m1
+    r JSON.MERGE r3_m1 $ {{"f":-0.0}}
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_m1 {$.f}
+    if {[redis_command $wfd EXEC] ne "(nil)"} { error "0.0 -> -0.0 MERGE failed to invalidate WATCH" }
+
+    # Same root scalar MERGE preserves WATCH and TTL
+    r JSON.SET r3_mroot $ 42
+    r PEXPIRE r3_mroot 60000
+    set root_ttl [r PEXPIRETIME r3_mroot]
+    redis_command $wfd WATCH r3_mroot
+    r JSON.MERGE r3_mroot $ 42
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_mroot
+    if {[redis_command $wfd EXEC] ne {42}} { error "Same-value root scalar MERGE invalidated WATCH" }
+    if {[r PEXPIRETIME r3_mroot] != $root_ttl} { error "No-op root scalar MERGE altered TTL" }
+  } err_msg]
+  catch {close $wfd}
+  r DEL r3_m1 r3_mroot
+  if {$err_caught} { error $err_msg }
+}
+
+test_assert "Round 3 Compat: JSON.DEL/FORGET emptying root array/object deletes key (RedisJSON v8.12.0)" {
+  set wfd [redis_connect localhost $port]
+  set err_caught [catch {
+    # Root array emptied via $[0] -> key deleted, NX succeeds, WATCH invalidated
+    r JSON.SET r3_da1 $ {[1]}
+    r PEXPIRE r3_da1 60000
+    redis_command $wfd WATCH r3_da1
+    if {[r JSON.DEL r3_da1 {$[0]}] != 1} { error "Expected DEL $[0] == 1" }
+    if {[r EXISTS r3_da1] != 0 || [r PTTL r3_da1] != -2} { error "Expected r3_da1 deleted" }
+    redis_command $wfd MULTI
+    redis_command $wfd EXISTS r3_da1
+    if {[redis_command $wfd EXEC] ne "(nil)"} { error "Root-emptying DEL did not invalidate WATCH" }
+    if {[r JSON.SET r3_da1 $ {[4]} NX] ne "OK"} { error "Expected NX to succeed after root-emptying DEL" }
+
+    # Root array emptied via $[*]
+    r JSON.SET r3_da2 $ {[1,2,3]}
+    if {[r JSON.DEL r3_da2 {$[*]}] != 3} { error "Expected DEL $[*] == 3" }
+    if {[r EXISTS r3_da2] != 0} { error "Expected r3_da2 deleted after $[*]" }
+
+    # Root object emptied via $.a and $.*
+    r JSON.SET r3_do1 $ {{"a":1}}
+    if {[r JSON.DEL r3_do1 {$.a}] != 1 || [r EXISTS r3_do1] != 0} {
+      error "Expected r3_do1 deleted after $.a"
+    }
+    if {[r JSON.SET r3_do1 $ {{"b":2}} NX] ne "OK"} {
+      error "Expected NX to succeed after root object emptied"
+    }
+    r JSON.SET r3_do2 $ {{"a":1,"b":2}}
+    if {[r JSON.DEL r3_do2 {$.*}] != 2 || [r EXISTS r3_do2] != 0} {
+      error "Expected r3_do2 deleted after $.*"
+    }
+
+    # JSON.FORGET shares identical root-emptying behavior
+    r JSON.SET r3_f1 $ {[1]}
+    if {[r JSON.FORGET r3_f1 {$[0]}] != 1 || [r EXISTS r3_f1] != 0} {
+      error "Expected JSON.FORGET $[0] to delete key"
+    }
+    r JSON.SET r3_f2 $ {{"a":1}}
+    if {[r JSON.FORGET r3_f2 {$.a}] != 1 || [r EXISTS r3_f2] != 0} {
+      error "Expected JSON.FORGET $.a to delete key"
+    }
+
+    # Nested container emptied does NOT delete key and preserves TTL
+    r JSON.SET r3_dn $ {{"a":[1],"b":{"c":2}}}
+    r PEXPIRE r3_dn 60000
+    set dn_ttl [r PEXPIRETIME r3_dn]
+    if {[r JSON.DEL r3_dn {$.a[0]}] != 1 || [r EXISTS r3_dn] != 1} {
+      error "Nested array DEL should not delete key"
+    }
+    if {[r JSON.DEL r3_dn {$.b.c}] != 1 || [r EXISTS r3_dn] != 1} {
+      error "Nested object DEL should not delete key"
+    }
+    if {[r JSON.GET r3_dn] ne {{"a":[],"b":{}}}} {
+      error "Unexpected nested state: [r JSON.GET r3_dn]"
+    }
+    if {[r PEXPIRETIME r3_dn] != $dn_ttl} { error "Nested DEL altered TTL" }
+
+    # Already-empty root [] / {} with 0 deletions keeps key, TTL, and WATCH
+    r JSON.SET r3_ea $ {[]}
+    r JSON.SET r3_eo $ {{}}
+    r PEXPIRE r3_ea 60000
+    r PEXPIRE r3_eo 60000
+    set ea_ttl [r PEXPIRETIME r3_ea]
+    set eo_ttl [r PEXPIRETIME r3_eo]
+    redis_command $wfd WATCH r3_ea r3_eo
+    if {[r JSON.DEL r3_ea {$[*]}] != 0 || [r EXISTS r3_ea] != 1} {
+      error "DEL $[*] on empty [] should return 0 and keep key"
+    }
+    if {[r JSON.DEL r3_eo {$.a}] != 0 || [r EXISTS r3_eo] != 1} {
+      error "DEL $.a on empty {} should return 0 and keep key"
+    }
+    redis_command $wfd MULTI
+    redis_command $wfd JSON.GET r3_ea
+    if {[redis_command $wfd EXEC] ne {{[]}}} { error "0-deletion DEL on empty root invalidated WATCH" }
+    if {[r PEXPIRETIME r3_ea] != $ea_ttl || [r PEXPIRETIME r3_eo] != $eo_ttl} {
+      error "0-deletion DEL altered TTL"
+    }
+  } err_msg]
+  catch {close $wfd}
+  r DEL r3_da1 r3_da2 r3_do1 r3_do2 r3_f1 r3_f2 r3_dn r3_ea r3_eo
+  if {$err_caught} { error $err_msg }
 }
 
 # Cleanup & Summary

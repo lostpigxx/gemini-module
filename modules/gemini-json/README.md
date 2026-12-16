@@ -9,13 +9,13 @@ RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Redis
 - **RFC 9535 JSONPath**: Supports both modern `$`-rooted paths and legacy `.`-rooted paths, filter expressions, and functions (`length`, `count`, `match`, `search`) with LRU path cache and precompiled regexes.
   Each path accepts up to four regexes. Backreferences and counted group repetition are unsupported.
   Counted repeats on simple atoms are limited to 64, with a combined pattern and count budget of 512.
-  Standard `match()`/`search()` follow RFC 9485 I-Regexp (`^` and `$` are literal characters; `.` excludes CR and LF), while the extended `=~` operator supports `^`/`$` anchors.
+  Standard `match()`/`search()` implement the core RFC 9485 I-Regexp subset (`^` and `$` are literal characters, `.` excludes CR and LF, binary-safe `U+0000`; Unicode character property escapes `\p{...}` / `\P{...}` are not yet supported), while the extended `=~` operator supports `^`/`$` anchors.
   INFO exposes the live compiled count and NFA memory bytes.
 - **Dual-Mode RDB & Integration**: Native binary RDB and RedisJSON `COMPAT` text mode, Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
 
 ## Upgrading from older AOF files
 
-Negative array indices smaller than `-len` on non-empty arrays now clamp to index `0` to match RedisJSON v8.12.0 (Redis 8.12.2). Earlier builds treated those indices as out of bounds. Replaying a historical incremental AOF that contains raw commands with negative indices smaller than `-len` (for example `JSON.DEL k $[-4,1]`, `JSON.SET k $[-4,1] 44`, or `JSON.NUMINCRBY k $[*][-2] 10`) under the new module can modify or delete additional elements.
+Negative array indices smaller than `-len` on non-empty arrays now clamp to index `0`, and `JSON.DEL` / `JSON.FORGET` deleting the last remaining element or member of a root array or object now deletes the key itself, matching RedisJSON v8.12.0 (Redis 8.12.2). Earlier builds treated indices smaller than `-len` as out of bounds and kept empty `[]`/`{}` root keys after deletion. Replaying a historical incremental AOF that contains raw commands relying on those older behaviors (for example `JSON.DEL k $[-4,1]`, `JSON.SET k $[-4,1] 44`, `JSON.NUMINCRBY k $[*][-2] 10`, or `JSON.DEL k $[0]` followed by `JSON.ARRAPPEND`/`JSON.SET ... NX`) under the new module can produce different results.
 
 Before upgrading an instance with an existing AOF:
 1. Back up the current RDB/AOF files.

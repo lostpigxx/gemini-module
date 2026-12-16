@@ -730,9 +730,11 @@ static int CmdDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   PruneAndSortMatchesForMutation(matches);
 
   int deleted = 0;
+  bool key_deleted = false;
   for (auto& m : matches) {
     if (!m.parent) {
       RedisModule_DeleteKey(key);
+      key_deleted = true;
       deleted++;
       break;
     }
@@ -740,6 +742,13 @@ static int CmdDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   if (deleted > 0) {
+    // Follow RedisJSON v8.12.0: when JSON.DEL/JSON.FORGET deletes elements/keys
+    // and leaves the root array or object empty, delete the key itself.
+    if (!key_deleted &&
+        ((root->IsArray() && root->ArrayLen() == 0) ||
+         (root->IsObject() && root->ObjectLen() == 0))) {
+      RedisModule_DeleteKey(key);
+    }
     NotifyJsonEvent(ctx, "json.del", argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
   }
@@ -2196,9 +2205,119 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 }
 
 // --- JSON.MERGE (RFC 7396) ---
+static bool SameDoubleValue(double a, double b) {
+  return a == b && std::signbit(a) == std::signbit(b);
+}
+
+// Strict value-and-type equality used by JSON.MERGE to avoid spurious
+// replacements (and WATCH invalidations) on no-op patches while preserving
+// integer vs float (1 vs 1.0), signed vs unsigned, and -0.0 vs 0.0 semantics
+// without unboxing compact typed arrays.
+static bool SameTypedJsonValue(const JsonValue* a, const JsonValue* b, int depth = 0) {
+  if (a == b) return true;
+  if (!a || !b || depth > kMaxJsonDepth) return false;
+  if (a->Type() != b->Type()) return false;
+  switch (a->Type()) {
+    case JsonType::kNull:
+      return true;
+    case JsonType::kBool:
+      return a->GetBool() == b->GetBool();
+    case JsonType::kInteger:
+      if (a->IsUnsigned() != b->IsUnsigned()) return false;
+      return a->IsUnsigned() ? (a->GetUnsigned() == b->GetUnsigned())
+                             : (a->GetInteger() == b->GetInteger());
+    case JsonType::kNumber:
+      return SameDoubleValue(a->GetNumber(), b->GetNumber());
+    case JsonType::kString:
+      return a->GetString() == b->GetString();
+    case JsonType::kArray: {
+      const uint32_t n = a->ArrayLen();
+      if (n != b->ArrayLen()) return false;
+      if (n == 0) return true;
+      if (a->IsIntArray() && b->IsIntArray()) {
+        return std::memcmp(a->IntArrayData(), b->IntArrayData(),
+                           static_cast<size_t>(n) * sizeof(int64_t)) == 0;
+      }
+      if (a->IsDoubleArray() && b->IsDoubleArray()) {
+        const double* da = a->DoubleArrayData();
+        const double* db = b->DoubleArrayData();
+        for (uint32_t i = 0; i < n; i++) {
+          if (!SameDoubleValue(da[i], db[i])) return false;
+        }
+        return true;
+      }
+      if ((a->IsIntArray() && b->IsDoubleArray()) ||
+          (a->IsDoubleArray() && b->IsIntArray())) {
+        return false;
+      }
+      if (a->IsIntArray()) {
+        const int64_t* da = a->IntArrayData();
+        for (uint32_t i = 0; i < n; i++) {
+          const JsonValue* bv = b->ArrayGet(i);
+          if (!bv || bv->Type() != JsonType::kInteger || bv->IsUnsigned() ||
+              da[i] != bv->GetInteger()) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (b->IsIntArray()) {
+        const int64_t* db = b->IntArrayData();
+        for (uint32_t i = 0; i < n; i++) {
+          const JsonValue* av = a->ArrayGet(i);
+          if (!av || av->Type() != JsonType::kInteger || av->IsUnsigned() ||
+              av->GetInteger() != db[i]) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (a->IsDoubleArray()) {
+        const double* da = a->DoubleArrayData();
+        for (uint32_t i = 0; i < n; i++) {
+          const JsonValue* bv = b->ArrayGet(i);
+          if (!bv || bv->Type() != JsonType::kNumber ||
+              !SameDoubleValue(da[i], bv->GetNumber())) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (b->IsDoubleArray()) {
+        const double* db = b->DoubleArrayData();
+        for (uint32_t i = 0; i < n; i++) {
+          const JsonValue* av = a->ArrayGet(i);
+          if (!av || av->Type() != JsonType::kNumber ||
+              !SameDoubleValue(av->GetNumber(), db[i])) {
+            return false;
+          }
+        }
+        return true;
+      }
+      for (uint32_t i = 0; i < n; i++) {
+        if (!SameTypedJsonValue(a->ArrayGet(i), b->ArrayGet(i), depth + 1)) return false;
+      }
+      return true;
+    }
+    case JsonType::kObject: {
+      const uint32_t n = a->ObjectLen();
+      if (n != b->ObjectLen()) return false;
+      for (uint32_t i = 0; i < n; i++) {
+        if (a->ObjectKeyAt(i) != b->ObjectKeyAt(i)) return false;
+        if (!SameTypedJsonValue(a->ObjectValueAt(i), b->ObjectValueAt(i), depth + 1)) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*/,
                        PathMatch& match, RedisModuleKey* key) {
   if (!patch->IsObject()) {
+    if (SameTypedJsonValue(target, patch)) return false;
     auto* cloned = patch->Clone();
     if (!cloned) return false;
     if (match.parent) {
