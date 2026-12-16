@@ -20,6 +20,8 @@ import tempfile
 import threading
 import time
 
+from persistence import wait_persistence
+
 
 def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -254,34 +256,27 @@ def main():
         for t in threads:
             t.start()
 
-        admin = RespClient("127.0.0.1", port)
-        end_time = time.time() + duration
-        did_rewrite = False
-        while time.time() < end_time:
-            time.sleep(0.5)
-            if not did_rewrite and time.time() > end_time - duration * 0.5:
-                try:
+        try:
+            admin = RespClient("127.0.0.1", port)
+            end_time = time.time() + duration
+            did_rewrite = False
+            while time.time() < end_time:
+                time.sleep(0.5)
+                if not did_rewrite and time.time() > end_time - duration * 0.5:
                     admin.cmd("BGREWRITEAOF")
                     did_rewrite = True
-                except RespError:
-                    pass
-
-        stop_evt.set()
-        for t in threads:
-            t.join()
+        finally:
+            stop_evt.set()
+            for t in threads:
+                t.join()
 
         assert not errors, f"Soak errors: {errors[:5]}"
         assert admin.cmd("PING") == "PONG"
         info = admin.cmd("INFO", "GeminiGraph")
         assert "GmGraph--" in info, f"Missing GmGraph-- in INFO GeminiGraph: {info}"
 
-        # Wait for any in-progress AOF rewrite to settle before capturing digests.
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            pinfo = admin.cmd("INFO", "persistence")
-            if "aof_rewrite_in_progress:0" in pinfo:
-                break
-            time.sleep(0.1)
+        assert did_rewrite and all(ops_count), ops_count
+        wait_persistence(admin, "aof", 10)
 
         pre_digests = {}
         keys = admin.cmd("KEYS", "soak:g:*")

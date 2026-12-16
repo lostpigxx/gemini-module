@@ -19,6 +19,8 @@ import tempfile
 import threading
 import time
 
+from persistence import wait_persistence
+
 
 def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -238,11 +240,9 @@ def main():
                     c.cmd("Q.DLQ.PURGE", q, "COUNT", "5")
                     c.cmd("Q.INFO", q)
                     if rewrites < 2 and rng.random() < 0.2:
-                        try:
-                            c.cmd("BGREWRITEAOF")
-                            rewrites += 1
-                        except RespError:
-                            pass
+                        wait_persistence(c, "aof", 5)
+                        c.cmd("BGREWRITEAOF")
+                        rewrites += 1
                     time.sleep(0.3)
             except Exception as e:
                 errors.append(f"maintainer: {e}")
@@ -259,6 +259,8 @@ def main():
         stop_event.set()
         for t in threads:
             t.join(timeout=10)
+            assert not t.is_alive(), f"Stuck worker: {t.name}"
+        assert ops_count["enq"] and ops_count["deq"], ops_count
 
         if errors:
             raise AssertionError(f"Soak errors: {errors[:5]}")
@@ -266,19 +268,13 @@ def main():
         # Quiesce background timer & verify AOF reload parity
         c = RespClient("127.0.0.1", port)
         # Wait for any in-progress AOF rewrite
-        for _ in range(50):
-            if "aof_rewrite_in_progress:0" in c.cmd("INFO", "persistence"):
-                break
-            time.sleep(0.1)
+        wait_persistence(c, "aof", 5)
 
         # Pause all queues and let remaining active/delayed settle or flush with BGREWRITEAOF
         c.cmd("CONFIG", "SET", "GeminiQueue.tick-interval-ms", "10000")
         time.sleep(0.1)
         c.cmd("BGREWRITEAOF")
-        for _ in range(50):
-            if "aof_rewrite_in_progress:0" in c.cmd("INFO", "persistence"):
-                break
-            time.sleep(0.1)
+        wait_persistence(c, "aof", 5)
 
         digests = {q: c.cmd("DEBUG", "DIGEST-VALUE", q) for q in queues}
         info_mod = c.cmd("INFO", "GeminiQueue")

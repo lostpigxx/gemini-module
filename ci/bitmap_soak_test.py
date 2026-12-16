@@ -30,6 +30,8 @@ import tempfile
 import threading
 import time
 
+from persistence import wait_persistence
+
 
 UINT64_MAX = (1 << 64) - 1
 
@@ -45,10 +47,7 @@ class RespClient:
         self.sock = socket.create_connection((host, port), timeout=15)
         self.buf = bytearray()
         if proto == 3:
-            try:
-                self.cmd("HELLO", "3")
-            except RuntimeError:
-                pass
+            assert self.cmd("HELLO", "3")["proto"] == 3
 
     def close(self):
         try:
@@ -196,16 +195,6 @@ def parse_info_int(info_text, key):
         if line.startswith(prefix):
             return int(line.split(":", 1)[1].strip())
     return 0
-
-
-def wait_bg_idle(client, field, timeout_sec=15):
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        info = client.cmd("INFO", "persistence")
-        if parse_info_int(info, field) == 0:
-            return
-        time.sleep(0.05)
-    raise RuntimeError(f"Timed out waiting for {field} == 0")
 
 
 def pick_offset(rng):
@@ -376,8 +365,8 @@ def main():
             if stop_event.is_set():
                 break
             try:
-                wait_bg_idle(admin, "rdb_bgsave_in_progress")
-                wait_bg_idle(admin, "aof_rewrite_in_progress")
+                wait_persistence(admin, "rdb", 15)
+                wait_persistence(admin, "aof", 15)
                 if bg_cycles % 2 == 0:
                     admin.cmd("BGSAVE")
                 else:
@@ -391,17 +380,21 @@ def main():
         stop_event.set()
         for t in threads:
             t.join(timeout=10)
+            assert not t.is_alive(), f"Stuck worker: {t.name}"
 
         if errors:
             raise RuntimeError("Soak errors:\n" + "\n".join(errors))
 
         # Wait for replica sync and compare canonical DEBUG DIGEST (even after local RB.OPTIMIZE!)
-        wait_bg_idle(admin, "rdb_bgsave_in_progress")
-        wait_bg_idle(admin, "aof_rewrite_in_progress")
+        wait_persistence(admin, "rdb", 15)
+        wait_persistence(admin, "aof", 15)
         for k in key_pool[:8]:
             admin.cmd("RB.OPTIMIZE", k)
-        admin.cmd("WAIT", "1", "5000")
-        time.sleep(0.2)
+        # The workload used other connections and OPTIMIZE may not replicate.
+        # Force an ordered barrier and remove it before comparing DB digests.
+        assert admin.cmd("SET", "soak:fence", "1") == "OK"
+        assert admin.cmd("DEL", "soak:fence") == 1
+        assert admin.cmd("WAIT", "1", "5000") == 1, rep.cmd("INFO", "replication")
 
         master_digest = admin.cmd("DEBUG", "DIGEST")
         replica_digest = rep.cmd("DEBUG", "DIGEST")
@@ -413,7 +406,7 @@ def main():
         # Final RDB save & AOF rewrite for restart verification
         admin.cmd("SAVE")
         admin.cmd("BGREWRITEAOF")
-        wait_bg_idle(admin, "aof_rewrite_in_progress")
+        wait_persistence(admin, "aof", 15)
 
         admin.close()
         rep.close()

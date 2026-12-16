@@ -571,11 +571,8 @@ test_assert "TDIGEST AOF rewrite and reload via TDIGEST.LOADCHUNK" {
     redis_command $afd TDIGEST.CREATE td_aof COMPRESSION 150
     redis_command $afd TDIGEST.ADD td_aof 10 20 30 40 50 60 70 80 90 100
     redis_command $afd BGREWRITEAOF
-    for {set i 0} {$i < 100} {incr i} {
-      after 50
-      set pinfo [redis_command $afd INFO persistence]
-      if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
-    }
+    source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
+    WaitForAof $afd 5000
 
     redis_command $afd DEBUG LOADAOF
     set lo [redis_command $afd TDIGEST.MIN td_aof]

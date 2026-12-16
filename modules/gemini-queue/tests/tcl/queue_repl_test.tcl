@@ -89,43 +89,11 @@ proc find_redis_bin {} {
   error "Neither redis-server nor valkey-server found in PATH"
 }
 
-proc start_server {bin mod_path port dir extra_args} {
-  set cmd [list $bin --port $port --dir $dir --save "" --enable-debug-command yes --loadmodule $mod_path --daemonize no]
-  foreach a $extra_args { lappend cmd $a }
-  set pid [exec {*}$cmd >& "$dir/server.log" &]
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {set fd [redis_connect 127.0.0.1 $port]}]} {
-      if {![catch {redis_command $fd PING}]} {
-        close $fd
-        return $pid
-      }
-      close $fd
-    }
-    after 100
-  }
-  error "Server failed to start on port $port (see $dir/server.log)"
-}
-
-proc stop_server {pid} {
-  catch {exec kill $pid}
-  for {set i 0} {$i < 30} {incr i} {
-    if {[catch {exec kill -0 $pid}]} { break }
-    after 50
-  }
-}
-
-proc wait_for_sync {mfd rfd} {
-  for {set i 0} {$i < 60} {incr i} {
-    set minfo [redis_command $mfd INFO replication]
-    if {[string first "state=online" $minfo] >= 0} { return }
-    after 100
-  }
-  set rinfo [redis_command $rfd INFO replication]
-  error "Replica failed to sync with master (replica info: $rinfo)"
-}
+source [file join [file dirname [info script]] .. .. .. .. ci replication.tcl]
+set ::nodes {}
 
 proc assert_digest_match {mfd rfd key label} {
-  redis_command $mfd WAIT 1 5000
+  AssertReplicaCaughtUp $mfd $rfd
   set md [redis_command $mfd DEBUG DIGEST-VALUE $key]
   set rd [redis_command $rfd DEBUG DIGEST-VALUE $key]
   if {$md ne $rd} {
@@ -150,20 +118,21 @@ set mod_path [expr {[llength $argv] >= 1 ? [lindex $argv 0] : "./build/gemini_qu
 set mod_path [file normalize $mod_path]
 set bin [find_redis_bin]
 
-set mport [find_free_port]
-set rport [find_free_port]
-set mdir "/tmp/gemini_queue_repl_m_[pid]_$mport"
-set rdir "/tmp/gemini_queue_repl_r_[pid]_$rport"
-file mkdir $mdir
-file mkdir $rdir
-
+set tmpdir "/tmp/gemini_queue_repl_[pid]"
 puts "=== GeminiQueue Master-Replica PSYNC Tests ==="
-set mpid [start_server $bin $mod_path $mport $mdir [list --GeminiQueue.tick-interval-ms 25]]
-set rpid [start_server $bin $mod_path $rport $rdir [list --GeminiQueue.tick-interval-ms 25 --replicaof 127.0.0.1 $mport]]
-
-set mfd [redis_connect 127.0.0.1 $mport]
-set rfd [redis_connect 127.0.0.1 $rport]
-wait_for_sync $mfd $rfd
+if {[catch {
+  set mport [find_free_port]
+  set args [list --GeminiQueue.tick-interval-ms 25]
+  set mfd [StartReplicaTestNode $bin $mod_path $mport "$tmpdir/m" $args]
+  set rfd [StartReplicaTestNode $bin $mod_path [find_free_port] "$tmpdir/r" \
+      [concat $args [list --replicaof 127.0.0.1 $mport]]]
+  WaitForFullSync $mfd $rfd 1 6000
+} err]} {
+  puts stderr $err
+  StopReplicaTestNodes 1
+  file delete -force $tmpdir
+  exit 1
+}
 
 test_assert "Deterministic PSYNC across ENQUEUE/DEQUEUE/ACK/NACK/RENEW/DAG/DLQ" {
   # Configure DIFFERENT default-lease-ttl-ms, max-jobs-per-key, completed-ttl-ms, and max-completed-per-key on replica!
@@ -264,15 +233,18 @@ test_assert "Master background timer Q.TICK replicates deterministically to repl
     set info [redis_command $mfd Q.INFO tq]
     if {[kv_get $info ready] == 1} { break }
   }
+  if {[kv_get $info ready] != 1} { error "Q.TICK did not make d1 ready: $info" }
   assert_digest_match $mfd $rfd tq "timer delayed promotion PSYNC"
 
   # Dequeue and let lease expire via timer
-  redis_command $mfd Q.DEQUEUE tq
+  set leased [redis_command $mfd Q.DEQUEUE tq]
+  if {[kv_get [lindex $leased 0] id] ne "d1"} { error "Failed to lease d1" }
   for {set i 0} {$i < 25} {incr i} {
     after 40
     set info [redis_command $mfd Q.INFO tq]
     if {[kv_get $info ready] == 1} { break }
   }
+  if {[kv_get $info ready] != 1} { error "Q.TICK did not make d1 ready: $info" }
   assert_digest_match $mfd $rfd tq "timer lease reclaim PSYNC"
 }
 
@@ -289,7 +261,7 @@ test_assert "Blocking Q.DEQUEUE wakeup replicates deterministically to replica" 
 }
 
 test_assert "Full DB DEBUG DIGEST matches between Master and Replica" {
-  redis_command $mfd WAIT 1 5000
+  AssertReplicaCaughtUp $mfd $rfd
   set md [redis_command $mfd DEBUG DIGEST]
   set rd [redis_command $rfd DEBUG DIGEST]
   if {$md ne $rd} {
@@ -331,7 +303,7 @@ test_assert "Q.GET deps order and CANCEL/DEAD TTL dedup states match across full
   redis_command $mfd Q.DLQ.PURGE q_r4_repl_dedup
 
   redis_command $rfd REPLICAOF 127.0.0.1 $mport
-  wait_for_sync $mfd $rfd
+  WaitForFullSync $mfd $rfd 2 6000
   assert_digest_match $mfd $rfd q_r4_repl_deps "deps order full PSYNC"
   assert_digest_match $mfd $rfd q_r4_repl_dedup "terminal dedup full PSYNC"
 
@@ -366,7 +338,7 @@ test_assert "Small-limit Tick RR phase and cleanup under backlog stay identical 
   redis_command $mfd Q.TICK q_r5_repl NOW [expr {$t_r5 + 101}] LIMIT 1
 
   redis_command $rfd REPLICAOF 127.0.0.1 $mport
-  wait_for_sync $mfd $rfd
+  WaitForFullSync $mfd $rfd 3 6000
   assert_digest_match $mfd $rfd q_r5_repl "initial small-limit phase full PSYNC"
 
   for {set s 0} {$s < 5} {incr s} {
@@ -401,7 +373,7 @@ test_assert "Continuous short-TTL dedup writes with odd cleanup budget stay iden
   # Force a fresh full PSYNC
   redis_command $rfd REPLICAOF NO ONE
   redis_command $rfd REPLICAOF 127.0.0.1 $mport
-  wait_for_sync $mfd $rfd
+  WaitForFullSync $mfd $rfd 4 6000
   assert_digest_match $mfd $rfd q_r6_repl "round-6 initial full PSYNC"
 
   for {set i 1} {$i <= 4} {incr i} {
@@ -423,9 +395,8 @@ test_assert "Continuous short-TTL dedup writes with odd cleanup budget stay iden
 
 close $mfd
 close $rfd
-stop_server $mpid
-stop_server $rpid
-file delete -force $mdir $rdir
+StopReplicaTestNodes $::failed
+file delete -force $tmpdir
 
 puts "\n=== Summary: $::passed passed, $::failed failed ==="
 if {$::failed > 0} { exit 1 }

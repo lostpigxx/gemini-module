@@ -74,44 +74,12 @@ proc find_redis_bin {} {
   error "Neither redis-server nor valkey-server found in PATH"
 }
 
-proc start_server {bin mod_path port dir extra_args} {
-  set cmd [list $bin --port $port --dir $dir --save "" --enable-debug-command yes --loadmodule $mod_path --daemonize no]
-  foreach a $extra_args { lappend cmd $a }
-  set pid [exec {*}$cmd >& "$dir/server.log" &]
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {set fd [redis_connect 127.0.0.1 $port]}]} {
-      if {![catch {redis_command $fd PING}]} {
-        close $fd
-        return $pid
-      }
-      close $fd
-    }
-    after 100
-  }
-  error "Server failed to start on port $port"
-}
-
-proc stop_server {pid port} {
-  catch {
-    set fd [redis_connect 127.0.0.1 $port]
-    redis_command $fd SHUTDOWN NOSAVE
-    close $fd
-  }
-  after 200
-  catch {exec kill $pid}
-}
+source [file join [file dirname [info script]] .. .. .. .. ci replication.tcl]
+set ::nodes {}
 
 set mod_path [file normalize [expr {$argc > 0 ? [lindex $argv 0] : "./build/gemini_ratelimit.so"}]]
 set server_bin [find_redis_bin]
-set m_port [find_free_port]
-set r_port [find_free_port]
 set tmpdir "/tmp/gemini_rl_repl_[pid]"
-file mkdir "$tmpdir/m"
-file mkdir "$tmpdir/r"
-
-set m_pid [start_server $server_bin $mod_path $m_port "$tmpdir/m" {}]
-set r_pid [start_server $server_bin $mod_path $r_port "$tmpdir/r" [list --replicaof 127.0.0.1 $m_port]]
-
 set passed 0
 set failed 0
 
@@ -126,15 +94,11 @@ proc assert_eq {actual expected msg} {
 }
 
 if {[catch {
-  set mfd [redis_connect 127.0.0.1 $m_port]
-  set rfd [redis_connect 127.0.0.1 $r_port]
-
-  # Wait for replica online
-  for {set i 0} {$i < 50} {incr i} {
-    set info [redis_command $mfd INFO replication]
-    if {[string first "state=online" $info] >= 0} break
-    after 100
-  }
+  set m_port [find_free_port]
+  set mfd [StartReplicaTestNode $server_bin $mod_path $m_port "$tmpdir/m" {}]
+  set rfd [StartReplicaTestNode $server_bin $mod_path [find_free_port] "$tmpdir/r" \
+      [list --replicaof 127.0.0.1 $m_port]]
+  WaitForFullSync $mfd $rfd 1 5000
 
   # Set different default-lease-ttl-ms on replica to verify master replicates resolved effective TTL
   redis_command $rfd CONFIG SET GeminiRateLimit.default-lease-ttl-ms 1000
@@ -213,8 +177,7 @@ if {[catch {
   incr failed
 }
 
-stop_server $r_pid $r_port
-stop_server $m_pid $m_port
+StopReplicaTestNodes $failed
 file delete -force $tmpdir
 
 puts "=== gemini_ratelimit PSYNC replication tests: $passed passed, $failed failed ==="

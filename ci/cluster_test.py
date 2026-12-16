@@ -31,6 +31,8 @@ import threading
 import time
 import zlib
 
+from cluster_helpers import cluster_ports, wait_for_seed
+
 import redis
 from redis.cluster import RedisCluster
 from redis.exceptions import ClusterCrossSlotError, MovedError, ResponseError
@@ -38,40 +40,6 @@ from redis.exceptions import ClusterCrossSlotError, MovedError, ResponseError
 
 def parse_kv_list(arr: list) -> dict:
     return {arr[i]: arr[i + 1] for i in range(0, len(arr), 2)}
-
-
-def find_free_ports(count: int) -> list[int]:
-    """Find `count` free ports whose cluster bus (port + 10000) and search RPC (port + 20000) are free."""
-    ports: list[int] = []
-    sockets: list[socket.socket] = []
-    # Probe disjoint port ranges: base [20000, 29999], bus [30000, 39999], RPC [40000, 49999].
-    # Works reliably on macOS where ephemeral bind(0) always returns ports >= 49152.
-    candidates = list(range(20000, 30000))
-    random.shuffle(candidates)
-    try:
-        for p in candidates:
-            if len(ports) >= count:
-                break
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            bus = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            rpc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                s.bind(("127.0.0.1", p))
-                bus.bind(("127.0.0.1", p + 10000))
-                rpc.bind(("127.0.0.1", p + 20000))
-            except OSError:
-                rpc.close()
-                bus.close()
-                s.close()
-                continue
-            sockets.extend([s, bus, rpc])
-            ports.append(p)
-        if len(ports) < count:
-            raise RuntimeError(f"Could not find {count} free port triplets in [20000, 29999]")
-    finally:
-        for s in sockets:
-            s.close()
-    return ports
 
 
 def start_cluster_node(
@@ -713,9 +681,10 @@ def test_search_cluster_phase67(
     while time.time() < j_deadline:
         n1_jinfo = kv_list_to_dict(nodes[1].execute_command("FT.INFO", "p67_json"))
         n1_jshards = {kv_list_to_dict(s)["node_id"]: int(kv_list_to_dict(s)["num_docs"]) for s in n1_jinfo["cluster_shards"]}
-        if int(n1_jinfo["num_docs"]) == 3 and n1_jshards.get(n1_id) == 1:
+        if not n1_jinfo["indexing"]:
             break
         time.sleep(0.05)
+    assert not n1_jinfo["indexing"], n1_jinfo
     assert int(n1_jinfo["num_docs"]) == 3 and n1_jshards.get(n1_id) == 1, f"Restarted node1 lost json doc: {n1_jinfo}"
     assert sorted(nodes[1].execute_command("FT.DICTDUMP", "p67_dict")) == ["gemini", "redis"]
     assert "fast" in nodes[1].execute_command("FT.SYNDUMP", "p67_alias")
@@ -743,7 +712,7 @@ def test_search_cluster_phase67(
     print("  PASS: gemini-search Phase 67 node1 SAVE + restart AUX v6 + HNSW recovery")
 
     # 7. Dynamic 4th node join -> automatic kRpcSchemaSyncReq/Resp self-healing
-    port4 = find_free_ports(1)[0]
+    port4 = cluster_ports(1)[0]
     proc4 = start_cluster_node(port4, modules, os.path.join(workdir, "node3"))
     node4 = redis.Redis(protocol=2, host="127.0.0.1", port=port4, decode_responses=True)
     node4_id = node4.execute_command("CLUSTER", "MYID")
@@ -863,7 +832,7 @@ def test_search_cluster_phase68_golden_parity(
     workdir: str,
 ) -> None:
     """Phase 68 golden parity: 3,000 identical Hash+JSON+128d/768d vector docs on Standalone vs 3-node Cluster."""
-    sa_port = find_free_ports(1)[0]
+    sa_port = cluster_ports(1)[0]
     sa_proc = start_standalone_node(sa_port, modules, os.path.join(workdir, "standalone_p68"))
     sa = redis.Redis(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=True)
     sa_raw = redis.Redis(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=False)
@@ -1153,7 +1122,7 @@ def test_search_cluster_phase69(
     FT.INFO (+ background indexing progress), FT.TAGVALS, FT.SPELLCHECK, FT.SUG*, FT.PROFILE."""
     print("[7/7] Testing gemini-search Phase 69 (FT.HYBRID, BM25 DFS, INFO/TAGVALS/SPELLCHECK/SUG/PROFILE)...")
 
-    sa_port = find_free_ports(1)[0]
+    sa_port = cluster_ports(1)[0]
     sa_dir = os.path.join(workdir, "standalone_p69")
     sa_proc = start_standalone_node(sa_port, modules, sa_dir)
     sa = redis.Redis(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=True)
@@ -1500,7 +1469,7 @@ def test_search_cluster_phase70(
     + 2-level GROUPBY + KNN aggregate), cross-node FT.CURSOR READ/DEL & MAXIDLE, CLUSTER_AGG_MAX_GROUPS."""
     print("[8/8] Testing gemini-search Phase 70 (FT.AGGREGATE 12-reducer Map-Reduce & Cluster FT.CURSOR)...")
 
-    sa_port = find_free_ports(1)[0]
+    sa_port = cluster_ports(1)[0]
     sa_dir = os.path.join(workdir, "standalone_p70")
     sa_proc = start_standalone_node(sa_port, modules, sa_dir)
     sa = redis.Redis(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=True)
@@ -1846,7 +1815,7 @@ def test_search_cluster_phase71(
         rc_raw.close()
 
     # ── Part B: 6-Node (3M + 3R) Failover + ON_TIMEOUT FAIL/RETURN + CLUSTER_AUTH_TOKEN ──
-    ha_ports = find_free_ports(6)
+    ha_ports = cluster_ports(6)
     ha_dir = os.path.join(workdir, "ha_6node")
     ha_procs: list[subprocess.Popen] = []
     ha_nodes: list[redis.Redis] = []
@@ -1938,8 +1907,11 @@ def test_search_cluster_phase71(
         ha_rc = RedisCluster(protocol=2, host="127.0.0.1", port=ha_ports[0], decode_responses=True)
         for i in range(300):
             ha_rc.hset(f"p71ha:{i:03d}", mapping={"cat": f"g{i % 6}", "price": str(100 + i)})
+        # WAIT on these admin connections alone does not cover ha_rc's writes.
         for m in ha_nodes[:3]:
             assert m.execute_command("WAIT", 1, 3000) >= 1
+        group = [(i, port, ha_nodes[i]) for i, port in enumerate(ha_ports)]
+        wait_for_seed(group[:3], group[3:])
 
         assert ha_nodes[0].execute_command("FT.SEARCH", "p71_ha", "*", "LIMIT", "0", "0") == [300]
         assert int(parse_kv_list(ha_nodes[0].execute_command("FT.INFO", "p71_ha"))["num_docs"]) == 300
@@ -2031,7 +2003,7 @@ def main() -> int:
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
 
-    ports = find_free_ports(3)
+    ports = cluster_ports(3)
     workdir = tempfile.mkdtemp(prefix="gemini_cluster_test_")
     procs: list[subprocess.Popen] = []
     nodes: list[redis.Redis] = []

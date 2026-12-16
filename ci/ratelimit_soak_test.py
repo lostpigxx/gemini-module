@@ -20,6 +20,8 @@ import tempfile
 import threading
 import time
 
+from persistence import wait_persistence
+
 
 def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -252,27 +254,23 @@ def main():
         for t in threads:
             t.start()
 
-        t_end = time.time() + duration_sec
-        bg_c = RespClient("127.0.0.1", port)
-        while time.time() < t_end and not errors:
-            time.sleep(min(2.0, max(0.1, t_end - time.time())))
-            try:
+        try:
+            t_end = time.time() + duration_sec
+            bg_c = RespClient("127.0.0.1", port)
+            while time.time() < t_end and not errors:
+                time.sleep(min(2.0, max(0.1, t_end - time.time())))
+                wait_persistence(bg_c, "aof", 5)
                 bg_c.cmd("BGREWRITEAOF")
-            except RespError:
-                pass
-        stop_evt.set()
-        for t in threads:
-            t.join()
+        finally:
+            stop_evt.set()
+            for t in threads:
+                t.join()
 
         assert not errors, f"Soak worker errors: {errors}"
 
         # Wait for any in-flight AOF rewrite, record digests, restart with AOF and verify exact match
-        for _ in range(50):
-            if "aof_rewrite_in_progress:0" in bg_c.cmd("INFO", "persistence"):
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError("AOF rewrite timed out")
+        assert ops_total[0] > 0
+        wait_persistence(bg_c, "aof", 5)
         aof_dir = Path(workdir) / "appendonlydir"
         manifest = (aof_dir / "appendonly.aof.manifest").read_text().splitlines()
         bases = [line.split()[1] for line in manifest if line.endswith(" type b")]

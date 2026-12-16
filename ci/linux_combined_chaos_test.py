@@ -8,53 +8,28 @@ Combined Multi-Module Chaos Stress Test (Linux jemalloc + glibc):
   - Concurrent RESP3 Cluster FT.SEARCH readers + live writers
   - Simultaneously injects:
       1. BGSAVE on all 3 masters
-      2. Live slot MIGRATE (30 slots)
+      2. Live MIGRATE (30 consecutive slots plus a populated slot)
       3. Master SIGKILL automatic replica failover
+  - After parity checks, force a second promotion and inspect local FT.INFO.
   - Verifies 100% post-chaos parity across HASH index, JSON index, Bloom, and Cluster RESP3.
 """
 
 import json
 import os
+from pathlib import Path
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
+from cluster_helpers import cluster_ports, wait_for_seed
+
 import redis
 from redis.cluster import RedisCluster
 from redis.crc import key_slot
-
-
-def wait_for_seed(masters, replicas):
-    # The cluster client writes on different connections. WAIT on the admin
-    # connections would only cover their own last writes, not the seed data.
-    targets = {port: c.info("replication") for _, port, c in masters}
-    start = time.monotonic()
-    while True:
-        caught_up = set()
-        progress = {}
-        for _, port, c in replicas:
-            info = c.info("replication")
-            primary = info.get("master_port")
-            target = targets.get(primary, {})
-            applied = info.get("slave_repl_offset", -1)
-            offset = target.get("master_repl_offset")
-            link = info.get("master_link_status")
-            same_history = primary in targets and info["master_replid"] == target["master_replid"]
-            progress[port] = (primary, link, same_history, applied, offset)
-            if link == "up" and same_history and offset is not None and applied >= offset:
-                caught_up.add(primary)
-        elapsed = time.monotonic() - start
-        if caught_up == targets.keys():
-            print(f"  Seed replicated in {elapsed:.3f}s (primary, link, same history, applied, target): {progress}")
-            return
-        if elapsed >= 10:
-            raise AssertionError(f"Seed replication timeout after {elapsed:.3f}s: {progress}")
-        time.sleep(0.05)
 
 
 def slot_owners(client):
@@ -90,29 +65,73 @@ def check_json_keys(masters, acked, original_slots):
         time.sleep(0.2)
 
 
-def free_ports(n: int):
-    import random
-    chosen = []
-    base = random.randint(18000, 32000)
-    for offset in range(1000):
-        p = base + offset
-        if p in chosen:
-            continue
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, \
-                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2, \
-                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s3:
-                for s in (s1, s2, s3):
-                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s1.bind(("127.0.0.1", p))
-                s2.bind(("127.0.0.1", p + 10000))
-                s3.bind(("127.0.0.1", p + 20000))
-                chosen.append(p)
-                if len(chosen) == n:
-                    return chosen
-        except OSError:
-            continue
-    raise RuntimeError("Could not allocate free cluster port triples")
+def fields(reply):
+    return reply if isinstance(reply, dict) else dict(zip(reply[::2], reply[1::2]))
+
+
+def check_json_index(masters, acked, phase):
+    coordinator = masters[0][1]
+    expected = {c.cluster("MYID"): (port, len(c.keys("cj:*"))) for port, c in masters}
+    assert len(expected) == 3 and sum(n for _, n in expected.values()) == len(acked), expected
+    started = time.monotonic()
+    previous = None
+    while True:
+        info = fields(coordinator.execute_command("FT.INFO", "ch_json"))
+        shards = [fields(row) for row in info["cluster_shards"]]
+        by_id = {row["node_id"]: row for row in shards}
+        assert len(shards) == 3 and by_id.keys() == expected.keys(), (expected, shards)
+        counts = {port: (n, by_id[node]["num_docs"], by_id[node]["indexing"])
+                  for node, (port, n) in expected.items()}
+        elapsed = time.monotonic() - started
+        busy = any(row["indexing"] for row in shards)
+        assert busy == bool(info["indexing"]), info
+        assert sum(row["num_docs"] for row in shards) == info["num_docs"], info
+        if not busy or counts != previous or elapsed >= 2:
+            hits = coordinator.execute_command("FT.SEARCH", "ch_json", "*", "LIMIT", 0, 0)
+            print(f"  {phase} +{elapsed:.3f}s JSON (keys, docs, indexing)={counts} "
+                  f"FT.INFO={info['num_docs']} FT.SEARCH={hits['total_results']}", flush=True)
+            previous = counts
+        # Only a reported, in-flight recovery may defer the assertion. Never poll for 300.
+        if not busy:
+            assert all(n == docs for n, docs, _ in counts.values()), counts
+            assert float(info["percent_indexed"]) == 1.0, info
+            assert hits["total_results"] == len(acked), hits
+            break
+        assert float(info["percent_indexed"]) < 1.0 and elapsed < 2, info
+        time.sleep(0.02)
+
+    # A duplicate and a missing document can cancel each other out in total_results.
+    result = coordinator.execute_command("FT.SEARCH", "ch_json", "chaosjson", "NOCONTENT", "LIMIT", 0, len(acked))
+    ids = [doc["id"] for doc in result["results"]]
+    assert result["total_results"] == len(ids) == len(acked) and set(ids) == acked.keys(), (
+        result["total_results"], len(ids), acked.keys() - set(ids), set(ids) - acked.keys()
+    )
+
+
+def check_promotion_progress(master, replicas):
+    # Read the first local FT.INFO in the same pipeline as promotion, before
+    # the recovery timer normally fires. Keep the original SIGKILL case independent.
+    _, port, primary = master
+    replica = next(node for node in replicas if node[2].info("replication").get("master_port") == port)
+    expected = set(primary.keys("cj:*"))
+    wait_for_seed([master], [replica])
+    client = replica[2]
+    with client.pipeline(transaction=False) as pipe:
+        pipe.execute_command("CLUSTER", "FAILOVER", "TAKEOVER")
+        pipe.execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "0")
+        pipe.execute_command("FT.INFO", "ch_json")
+        _, _, response = pipe.execute()
+    info = fields(response)
+    print(f"  TAKEOVER local JSON docs={info['num_docs']}/{len(expected)} indexing={info['indexing']}")
+    deadline = time.monotonic() + 2
+    while info["indexing"]:
+        assert float(info["percent_indexed"]) < 1.0 and time.monotonic() < deadline, info
+        time.sleep(0.01)
+        info = fields(client.execute_command("FT.INFO", "ch_json"))
+    assert info["num_docs"] == len(expected) and float(info["percent_indexed"]) == 1.0, info
+    assert set(client.keys("cj:*")) == expected
+    result = client.execute_command("FT.SEARCH", "ch_json", "*", "NOCONTENT", "LIMIT", 0, len(expected))
+    assert result["total_results"] == len(expected) and {doc["id"] for doc in result["results"]} == expected
 
 
 def main() -> int:
@@ -121,9 +140,13 @@ def main() -> int:
         return 2
     bloom_so, json_so, search_so = [os.path.abspath(p) for p in sys.argv[1:4]]
 
+    ports = cluster_ports(6)
     workdir = tempfile.mkdtemp(prefix="gemini_linux_chaos_")
-    ports = free_ports(6)
     procs = []
+    nodes = []
+    stop_ev = threading.Event()
+    threads = []
+    rc = rc2 = None
     try:
         for i, p in enumerate(ports):
             nd = os.path.join(workdir, f"n{i}")
@@ -141,44 +164,40 @@ def main() -> int:
             ]
             procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
 
-        nodes = []
-        for p in ports:
+        for p, proc in zip(ports, procs):
             for _ in range(80):
                 try:
                     c = redis.Redis(host="127.0.0.1", port=p, decode_responses=True, protocol=3, socket_timeout=5.0)
                     if c.ping():
+                        assert c.info("server")["process_id"] == proc.pid, p
                         nodes.append(c)
                         break
-                except Exception:
+                except redis.ConnectionError:
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"Node on {p} exited with {proc.returncode}")
                     time.sleep(0.05)
+            else:
+                raise RuntimeError(f"Node on {p} failed to start")
 
         subprocess.check_call(
             ["redis-cli", "--cluster", "create", *[f"127.0.0.1:{p}" for p in ports],
              "--cluster-replicas", "1", "--cluster-yes"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30,
         )
-        time.sleep(2.0)
-
-        masters = []
-        replicas = []
-        for idx, c in enumerate(nodes):
-            role = c.role()[0]
-            if role == "master":
-                masters.append((idx, ports[idx], c))
-                c.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", "1")
-            else:
-                replicas.append((idx, ports[idx], c))
-        assert len(masters) == 3 and len(replicas) == 3
-
-        # Wait for all 3 replicas to finish initial PSYNC before seeding & chaos
-        for _, rp, rc_rep in replicas:
-            dl = time.time() + 15.0
-            while time.time() < dl:
-                if rc_rep.info("replication").get("master_link_status") == "up":
-                    break
-                time.sleep(0.1)
-            else:
-                raise AssertionError(f"Replica {rp} failed to sync with master before chaos")
+        deadline = time.monotonic() + 15
+        while True:
+            masters, replicas = [], []
+            for idx, c in enumerate(nodes):
+                group = masters if c.role()[0] == "master" else replicas
+                group.append((idx, ports[idx], c))
+            if (len(masters) == 3 and all(c.cluster("INFO")["cluster_state"] == "ok" for c in nodes)
+                    and all(c.info("replication")["master_link_status"] == "up" for _, _, c in replicas)):
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Cluster not ready: {[c.info('replication') for c in nodes]}")
+            time.sleep(0.1)
+        for _, _, c in masters:
+            c.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", "1")
 
         rc = RedisCluster(host="127.0.0.1", port=masters[0][1], decode_responses=True, protocol=3)
 
@@ -212,7 +231,8 @@ def main() -> int:
         assert isinstance(r3_pre, dict) and r3_pre["total_results"] == 300, f"Expected RESP3 dict(300), got {r3_pre}"
         print(f"  Pre-chaos Cluster RESP3 FT.SEARCH verified: total_results={r3_pre['total_results']}")
 
-        stop_ev = threading.Event()
+        check_json_index([(port, c) for _, port, c in masters], acked_json, "seed")
+        worker_errors = []
         stats = {"reads": 0, "writes": 0, "transient_errs": 0}
         lock = threading.Lock()
 
@@ -224,10 +244,13 @@ def main() -> int:
                     assert isinstance(res, dict) and "total_results" in res
                     with lock:
                         stats["reads"] += 1
-                except Exception:
+                except redis.RedisError:
                     with lock:
                         stats["transient_errs"] += 1
                     time.sleep(0.05)
+                except Exception as exc:
+                    worker_errors.append(exc)
+                    break
             c.close()
 
         def writer_worker():
@@ -239,10 +262,13 @@ def main() -> int:
                     with lock:
                         stats["writes"] += 1
                     i += 1
-                except Exception:
+                except redis.RedisError:
                     with lock:
                         stats["transient_errs"] += 1
                     time.sleep(0.05)
+                except Exception as exc:
+                    worker_errors.append(exc)
+                    return
 
         threads = (
             [threading.Thread(target=reader_worker, daemon=True) for _ in range(3)]
@@ -262,20 +288,23 @@ def main() -> int:
         src_slots = [s for s in masters[2][2].cluster("SLOTS") if s[2][1] == masters[2][1]]
         s_start = src_slots[0][0]
         migrated = 0
-        for slot in range(s_start, s_start + 30):
+        slots = set(range(s_start, s_start + 30))
+        # The original 30 slots may all be empty. Exercise RESTORE and source deletion too.
+        slots.add(next(slot for slot in acked_json.values() if s_start <= slot <= src_slots[0][1]))
+        moved_json = set()
+        for slot in sorted(slots):
             masters[0][2].cluster("SETSLOT", slot, "IMPORTING", src_id)
             masters[2][2].cluster("SETSLOT", slot, "MIGRATING", dst_id)
             while True:
                 keys = masters[2][2].cluster("GETKEYSINSLOT", slot, 100)
                 if not keys:
                     break
+                moved_json.update(acked_json.keys() & set(keys))
                 masters[2][2].execute_command("MIGRATE", "127.0.0.1", masters[0][1], "", 0, 5000, "KEYS", *keys)
             for _, _, mc in masters:
-                try:
-                    mc.cluster("SETSLOT", slot, "NODE", dst_id)
-                except Exception:
-                    pass
+                mc.cluster("SETSLOT", slot, "NODE", dst_id)
             migrated += 1
+        assert migrated >= 30 and moved_json, (slots, moved_json)
         print(f"  [Chaos 2] Live migrated {migrated} slots during active traffic + BGSAVE")
 
         # CHAOS 3: SIGKILL master[1] to force replica promotion
@@ -284,10 +313,10 @@ def main() -> int:
         procs[kill_idx].wait()
         print(f"  [Chaos 3] SIGKILLed master on port {kill_port}; waiting for automatic failover...")
 
-        deadline = time.time() + 25.0
+        deadline = time.monotonic() + 25.0
         last_ci = None
         last_roles = None
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             try:
                 last_ci = masters[0][2].cluster("INFO")
                 last_roles = [
@@ -311,9 +340,13 @@ def main() -> int:
         stop_ev.set()
         for t in threads:
             t.join(timeout=5.0)
-        print(f"  Chaos traffic summary: reads={stats['reads']}, writes={stats['writes']}, transient_errs={stats['transient_errs']}")
+        print(f"  Chaos traffic summary: {stats}")
 
+        assert not worker_errors and not any(t.is_alive() for t in threads), worker_errors
+        assert stats["reads"] > 0 and stats["writes"] > 0, stats
         live_json_keys = check_json_keys(survivors, acked_json, original_slots)
+        assert moved_json <= set(masters[0][2].keys("cj:*")), moved_json
+        check_json_index(survivors, acked_json, "failover")
         live_masters = [c for _, c in survivors]
         live_hash_keys = sum(len(lm.keys("ch:*")) for lm in live_masters)
 
@@ -334,6 +367,8 @@ def main() -> int:
         bf_hits = sum(rc2.execute_command("BF.EXISTS", bk, elem) for bk, elem in acked_bf)
         assert bf_hits == len(acked_bf), f"Bloom lost items: {bf_hits}/{len(acked_bf)}"
 
+        check_promotion_progress(masters[0], replicas)
+
         print(
             f"  PASS: Post-chaos 100% parity! HASH={live_hash_keys} (FT={r3_hash['total_results']}), "
             f"JSON={live_json_keys} (FT={r3_json['total_results']}), Bloom={bf_hits}/{len(acked_bf)}, "
@@ -341,13 +376,23 @@ def main() -> int:
         )
         return 0
     finally:
+        stop_ev.set()
+        if sys.exc_info()[0] is not None:
+            for log in sorted(Path(workdir).glob("*/redis.log")):
+                print(log, log.read_text(errors="replace")[-3500:], file=sys.stderr)
         for p in procs:
             if p.poll() is None:
                 p.terminate()
                 try:
                     p.wait(timeout=3)
-                except Exception:
+                except subprocess.TimeoutExpired:
                     p.kill()
+                    p.wait()
+        for thread in threads:
+            thread.join(timeout=5)
+        for client in [*nodes, rc, rc2]:
+            if client is not None:
+                client.close()
         shutil.rmtree(workdir, ignore_errors=True)
 
 

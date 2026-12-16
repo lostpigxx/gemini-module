@@ -13,7 +13,6 @@ Usage:
 """
 
 import os
-import random
 import shutil
 import socket
 import subprocess
@@ -21,31 +20,10 @@ import sys
 import tempfile
 import time
 
+from cluster_helpers import cluster_ports
+
 
 UINT64_MAX = "18446744073709551615"
-
-
-def find_free_cluster_ports(count=3):
-    # Redis Cluster uses port + 10000 for the cluster bus.
-    chosen = []
-    base = random.randint(22000, 42000)
-    for offset in range(500):
-        port = base + offset
-        if port in chosen:
-            continue
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, \
-                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-                s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s1.bind(("127.0.0.1", port))
-                s2.bind(("127.0.0.1", port + 10000))
-                chosen.append(port)
-                if len(chosen) == count:
-                    return chosen
-        except OSError:
-            continue
-    raise RuntimeError("Could not find free cluster port pairs")
 
 
 class RespError(Exception):
@@ -148,7 +126,7 @@ def main():
 
     module_path = os.path.abspath(sys.argv[1])
     tmpdir = tempfile.mkdtemp(prefix="gemini_bitmap_cluster_")
-    ports = find_free_cluster_ports(3)
+    ports = cluster_ports(3)
     slot_ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
     procs = []
     clients = []

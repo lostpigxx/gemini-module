@@ -436,11 +436,7 @@ if {[catch {
   source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
   redis_command $fd CONFIG SET aof-use-rdb-preamble no
   redis_command $fd CONFIG SET appendonly yes
-  for {set i 0} {$i < 50} {incr i} {
-    set pinfo [redis_command $fd INFO persistence]
-    if {[string first "aof_rewrite_in_progress:0" $pinfo] >= 0} break
-    after 100
-  }
+  WaitForAof $fd 5000
   assert_aof_chunks $tmpdir RL.LOADCHUNK rl:big 2
   # Append commands after rewrite so replay goes through RL.CREATE and RL.RULE.SET.
   redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 32

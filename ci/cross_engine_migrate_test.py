@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cross-Engine Migration & Replication Test: Redis 7.2.11 -> Valkey 9.0.5.
 
-Verifies all 6 gemini-module shared libraries (single .so exporting both
+Verifies all 8 gemini-module shared libraries (single .so exporting both
 RedisModule_OnLoad and ValkeyModule_OnLoad):
   - gemini_bloom.so      (BF / CF / CMS / Top-K / T-Digest)
   - gemini_json.so       (JSON.*)
@@ -9,13 +9,15 @@ RedisModule_OnLoad and ValkeyModule_OnLoad):
   - gemini_bitmap.so     (RB.* 32/64-bit Array/Bitset/Run, SIMD analytics, RDB/AOF)
   - gemini_timeseries.so (TS.* Gorilla compression, Compaction Rules, Label Index, OpenBucket RDB)
   - gemini_graph.so      (G.* Bi-Temporal Property Graph, SUPERSEDE/EXPIRE, Subgraph, ShortestPath, PPR)
+  - gemini_ratelimit.so  (rules, leases and settlement)
+  - gemini_queue.so      (leases, delayed jobs and dependencies)
 
 Stages:
-  1. In-place RDB Upgrade: write rich 6-module dataset on Redis 7.2.11, SAVE,
+  1. In-place RDB Upgrade: write rich 8-module dataset on Redis 7.2.11, SAVE,
      mount the exact same dump.rdb + .so binaries into Valkey 9.0.5, and assert
      100% logical + DEBUG DIGEST parity.
   2. Live Cross-Engine PSYNC: Redis 7.2.11 Master -> Valkey 9.0.5 Replica
-     (full RDB sync + incremental streaming mutations across all 6 modules)
+     (full RDB sync + incremental streaming mutations across all 8 modules)
      and assert 100% live parity.
 
 Usage:
@@ -118,7 +120,7 @@ def wait_ready(port: int, timeout_s: float = 15.0):
     raise RuntimeError(f"Server on port {port} not ready: {last_err}")
 
 
-def populate_6module_dataset(r) -> dict:
+def populate_dataset(r) -> dict:
     import struct
 
     # 1. gemini-bloom (all 5 structures)
@@ -297,10 +299,10 @@ def ft_search_total_and_ids(res) -> tuple[int, list[bytes]]:
     return int(res[0]), [x.encode() if isinstance(x, str) else x for x in res[1:]]
 
 
-def verify_6module_dataset(r, expected: dict, label: str) -> None:
+def verify_dataset(r, expected: dict, label: str) -> None:
     import struct
 
-    # Verify DEBUG DIGEST-VALUE parity across all 6 module key types
+    # Verify DEBUG DIGEST-VALUE parity across all 8 module key types
     for k, exp_d in expected["digests"].items():
         got_d = r.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode()
         assert got_d == exp_d, f"[{label}] DEBUG DIGEST mismatch on {k}: got={got_d} expected={exp_d}"
@@ -378,7 +380,7 @@ def verify_6module_dataset(r, expected: dict, label: str) -> None:
 
 def worker_populate_and_save(port: int) -> None:
     r = wait_ready(port)
-    meta = populate_6module_dataset(r)
+    meta = populate_dataset(r)
     r.save()
     print(json.dumps(meta))
 
@@ -387,7 +389,7 @@ def worker_verify_rdb(port: int, meta_json: str) -> None:
     r = wait_ready(port)
     info = r.info("server")
     assert "valkey_version" in info or b"valkey_version" in info, f"Expected Valkey server, got {info}"
-    verify_6module_dataset(r, json.loads(meta_json), label="RDB-Upgrade-Valkey9")
+    verify_dataset(r, json.loads(meta_json), label="RDB-Upgrade-Valkey9")
     print("RDB_UPGRADE_OK")
 
 
@@ -396,7 +398,7 @@ def worker_psync(master_port: int, replica_port: int) -> None:
     rep = wait_ready(replica_port)
 
     # 1. Populate initial data on Redis 7 Master
-    meta = populate_6module_dataset(m)
+    meta = populate_dataset(m)
 
     # 2. Attach Valkey 9 Replica (triggers full RDB PSYNC)
     rep.execute_command("REPLICAOF", "127.0.0.1", str(master_port))
@@ -409,10 +411,10 @@ def worker_psync(master_port: int, replica_port: int) -> None:
     else:
         raise RuntimeError(f"Replica failed to sync: {rep.info('replication')}")
 
-    m.execute_command("WAIT", "1", "10000")
-    verify_6module_dataset(rep, meta, label="PSYNC-Full-Valkey9")
+    assert m.execute_command("WAIT", "1", "10000") == 1, rep.info("replication")
+    verify_dataset(rep, meta, label="PSYNC-Full-Valkey9")
 
-    # 3. Stream incremental mutations across all 6 modules
+    # 3. Stream incremental mutations across all 8 modules
     m.execute_command("RB.ADD", "ce:rb:sparse64", "999999", str((1 << 63) + 77))
     m.execute_command("RB.REM", "ce:rb:sparse64", "7")
     m.execute_command("RB.CLEARRANGE", "ce:rb:run", "150000", "199999")
@@ -440,9 +442,10 @@ def worker_psync(master_port: int, replica_port: int) -> None:
     # RateLimit incremental: settle active lease + acquire new lease + throttle
     m.execute_command("RL.SETTLE", "ce:rl:1", "ce_l1", "NOW", "12000", "ACTUAL", "tpm", "1500")
     m.execute_command("RL.ACQUIRE", "ce:rl:1", "LEASE", "ce_l2", "TTL", "60000", "COST", "rpm", "1", "tpm", "2000", "conc", "1")
+    m.execute_command("Q.ENQUEUE", "ce:q:1", "streamed", "ID", "delta", "DEPENDS_ON", "1", "root")
     m.execute_command("RL.THROTTLE", "ce:rl:fast", "100", "60000", "10", "COST", "2")
 
-    m.execute_command("WAIT", "1", "10000")
+    assert m.execute_command("WAIT", "1", "10000") == 1, rep.info("replication")
 
     # Verify incremental parity on Valkey 9 Replica
     for k in (
@@ -450,7 +453,7 @@ def worker_psync(master_port: int, replica_port: int) -> None:
         "ce:bf", "ce:json:1",
         "ce:ts:raw1", "ce:ts:raw2", "ce:ts:avg",
         "ce:graph:1",
-        "ce:rl:1", "ce:rl:fast",
+        "ce:rl:1", "ce:rl:fast", "ce:q:1",
     ):
         dm = m.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode()
         dr = rep.execute_command("DEBUG", "DIGEST-VALUE", k)[0].decode()
@@ -464,6 +467,7 @@ def worker_psync(master_port: int, replica_port: int) -> None:
     assert rep.execute_command("TS.QUERYINDEX", "live=yes") == [b"ce:ts:raw2"]
     assert rep.execute_command("G.NODE.EXISTS", "ce:graph:1", "carol") == 1
     assert rep.execute_command("G.EDGE.GET", "ce:graph:1", str(e_live)) is not None
+    assert rep.execute_command("Q.GET", "ce:q:1", "delta")
     print("PSYNC_OK")
 
 
@@ -545,7 +549,7 @@ def main() -> int:
             "--worker", "verify_rdb", "--port1", "6379",
         ], capture=True)
         assert "RDB_UPGRADE_OK" in res.stdout, res.stdout + res.stderr
-        print("  PASS: In-place RDB upgrade (all 6 modules + DEBUG DIGEST parity)")
+        print("  PASS: In-place RDB upgrade (all 8 modules + DEBUG DIGEST parity)")
         docker_rm_f(v9_name)
 
         # ── Stage 2: Live Cross-Engine PSYNC (Redis 7 Master -> Valkey 9 Replica) ──
@@ -573,7 +577,7 @@ def main() -> int:
         ], capture=True)
         out = run_worker_in_net(repo_root, args.redis_image, r7_name, "psync", 6379, 6380)
         assert "PSYNC_OK" in out, out
-        print("  PASS: Live cross-engine PSYNC (full + incremental streaming across all 6 modules)")
+        print("  PASS: Live cross-engine PSYNC (full + incremental streaming across all 8 modules)")
         print("\nAll cross-engine Redis 7 -> Valkey 9 migration & replication tests PASSED!")
         return 0
     finally:

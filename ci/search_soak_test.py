@@ -23,6 +23,8 @@ import sys
 import tempfile
 import time
 
+from persistence import wait_persistence
+
 
 def search_total(res):
     if isinstance(res, dict):
@@ -163,7 +165,7 @@ def connect_with_proto(port):
     forced = os.environ.get("RESP_PROTOCOL")
     proto = 2
     if forced == "3":
-        cli.cmd("HELLO", "3")
+        assert cli.cmd("HELLO", "3")["proto"] == 3
         proto = 3
     elif forced != "2":
         try:
@@ -185,16 +187,6 @@ def wait_ready(cli, timeout=60.0):
                 raise
         time.sleep(0.1)
     raise RuntimeError("Redis did not finish LOADING within timeout")
-
-
-def wait_bgsave(cli, timeout=60.0):
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        pers = cli.info_dict("persistence")
-        if int(pers.get("rdb_bgsave_in_progress", "0")) == 0:
-            return
-        time.sleep(0.05)
-    raise RuntimeError("BGSAVE timed out")
 
 
 def vec_bytes(vals):
@@ -334,11 +326,10 @@ def main():
                 )
                 next_report = now + 60.0
             if do_bgsave and now >= next_bgsave:
-                try:
-                    cli.cmd("BGSAVE")
-                    bgsaves += 1
-                except RespError:
-                    pass  # already in progress
+                # Check the previous child's result before a new save can overwrite it.
+                wait_persistence(cli, "rdb", 60)
+                cli.cmd("BGSAVE")
+                bgsaves += 1
                 next_bgsave = now + max(10.0, min(300.0, duration / 3.0))
 
             action = rng.random()
@@ -475,7 +466,7 @@ def main():
             ops += 1
 
         if do_bgsave:
-            wait_bgsave(cli)
+            wait_persistence(cli, "rdb", 60)
 
         # Final ground-truth check before restart
         total_res = cli.cmd("FT.SEARCH", "soak_hash", "*", "LIMIT", "0", "0")

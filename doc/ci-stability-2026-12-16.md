@@ -1,0 +1,140 @@
+# GitHub Actions 稳定性审查与修复 · 2026-12-16
+
+基线为 [main 3843bbc](https://github.com/lostpigxx/gemini-module/commit/3843bbcb870e746ff6a7f9bf0bef9e1506870eb7)，
+工作分支为 `codex/ci-stability`。范围包括两个工作流、公共运行器、八个模块的自动测试、三种引擎及跨引擎迁移。
+提交后的 Actions 结果按 SHA 记录在 PR 讨论中。发版、合并均需单独操作。
+
+## 结论与优先级
+
+| 等级 | 问题与类别 | 证据及处理 |
+| --- | --- | --- |
+| P1 | Search 在集群提升后过早报告索引完成，产品缺陷 | Redis 强制提升 3 次均出现 0/70 且进度 100%。让 FT.INFO 覆盖排队和执行中的 JSON 恢复，核对每个分片及完整 ID 集合 |
+| P1 | Queue 全量复制等待条件有误，测试缺陷 | 5 秒批处理延迟占用 6 秒预算，主库 online 可早于副本完成。单副本取消聚批，校验两端状态、复制历史、全同步次数和已应用偏移 |
+| P1 | AOF 重写竞争及假成功，测试缺陷 | 开启 AOF 隐式重写与手动重写冲突。核对运行、排队与最终状态，验证活动文件、重启及摘要 |
+| P1 | 测试未执行仍可能绿色，环境及运行器缺陷 | 旧 9.1 镜像实际跳过 mTLS。补齐依赖、强制执行，空 CTest、关闭 Python 断言、错误引擎或缺对照模块均失败 |
+| P2 | 槽迁移未覆盖有效数据、后台异常被忽略 | 保留原 30 槽并增加带数据的槽，验证目标持有迁移键。检查负载实际执行、线程结束与持久化状态 |
+| P2 | 端口竞态、孤儿进程、缓存争写 | 进程级端口锁、Linux 子进程回收和取消传播，Redis 模块缓存仅保留一个写入者 |
+| P2 | Valkey 9.1 未纳入日常矩阵，发布构建并发无上限 | 新增 9.1.1 独立作业，保留 9.0.5。按 CPU 数编译，检查八个非空模块与三份归档 |
+
+不能从历史日志推断永久丢失了 33 个文档，也不能据此判定 Queue 存在数据损坏。
+两项历史失败都有可重现的机制及独立回归，原始执行的精确时序仍不可还原。
+
+## 历史样本
+
+按最近 12 个主线合并点及各自 PR 末次提交取 24 条 Actions 运行记录，另从近期非合并提交中找到
+16 条 PR 运行（8 失败、2 取消、6 成功）。两组有交集，仅按 run ID 对照，不累加计算失败率。
+作业列表可能只反映最近一次 attempt。单独检查了以下作业日志和既有讨论。
+
+| 现象 | 样本与判断 |
+| --- | --- |
+| JSON 实键 300，索引命中不足 | [#97 的 230](https://github.com/lostpigxx/gemini-module/actions/runs/49274175334/job/151599883103)、[后续再现 230](https://github.com/lostpigxx/gemini-module/actions/runs/49524019938/job/152470740986)、[#111 的 267](https://github.com/lostpigxx/gemini-module/actions/runs/49753734841/job/153271263336)。既往偏移检查已合入，仍有失败 |
+| Valkey 9.0.5 Queue PSYNC | [9670937](https://github.com/lostpigxx/gemini-module/actions/runs/49494801728/job/152370005185)、[06ab9a7](https://github.com/lostpigxx/gemini-module/actions/runs/49506926207/job/152411338734)、[#111](https://github.com/lostpigxx/gemini-module/actions/runs/49753734841/job/153271263226)。小批量 Tick 与短 TTL 去重在全量同步期间超时 |
+| Queue AOF | [affb9fa](https://github.com/lostpigxx/gemini-module/actions/runs/49520400556/job/152458080362) 报重写已在运行。固定等待 200 ms 缺乏完成依据 |
+| 确定性回归 | [Bitmap sanitizer](https://github.com/lostpigxx/gemini-module/actions/runs/49744563291/job/153240963979) 涉及栈地址的分配大小查询，[JSON 统计](https://github.com/lostpigxx/gemini-module/actions/runs/49691705292/job/153066799251) 涉及缺少 JSON 失败计数。分别已由 b40ba2b 和 997ca7a 处理，保留原检查 |
+| 其他历史失败 | [旧 ASan 编译超时](https://github.com/lostpigxx/gemini-module/actions/runs/49225804246/job/151443600681) 已有构建优化。[CF 复制 EOF](https://github.com/lostpigxx/gemini-module/actions/runs/48542397242/job/149137596679) 日志不足以判定根因，现版有进程身份与 ACK 检查 |
+| 取消与环境 | [main 3843bbc](https://github.com/lostpigxx/gemini-module/actions/runs/49758814557) 的 Redis 和 Valkey 运行时均通过，8 项成功，macOS Release 取消且无可用测试日志。[另一轮](https://github.com/lostpigxx/gemini-module/actions/runs/49278259586) macOS ASan 取消。不能据此归因于代码或确定 runner 短缺 |
+
+## 故障切换与索引恢复
+
+原脚本切换前只断言 HASH 300 条。30 个哈希标签对应的 JSON 键在三主分布为 160、70、70。
+缺 70 与整个分片相符，缺 33 不能用同一解释直接推出。原始 SIGKILL 场景在本机未稳定复现缺失。
+
+Redis Cluster 上副本通过模块调用读取 JSON 时可能受槽归属限制。角色变更事件可能早于槽归属生效。
+现有逻辑延迟 50 ms 检查集群状态并重扫，期间单键处理也可能推进。旧 FT.INFO 只查看初始后台扫描。
+在一次管线内执行 TAKEOVER、关闭该节点的分布式查询、读取本地 FT.INFO 和 FT.SEARCH，
+旧版三次初值均为 0/70、indexing=0、percent_indexed=1.00。间隔采样曾见 60、58、63，
+随后各自恢复到 70。这个实验隔离了本地索引状态，不依赖跨节点汇总。
+
+- `search_keyspace.cc` 用弱引用关联实际索引对象，避免删除并重建同名索引继承旧定时器。
+  在索引锁下更新恢复标记和扫描进度，完成或加载失败时清理。`search_index_cmds.cc` 通过原有
+  FT.INFO 统计返回恢复状态，未更改持久化格式、查询路径或 RPC 编码。
+- 标记仅覆盖集群恢复扫描。首版把独立实例的所有待处理键也视为扫描，三个引擎的
+  `test_deferred_json_snapshot` 均发现语义退化。已收窄范围并补充 65 键回归，保留原断言。
+- `linux_combined_chaos_test.py` 核对初始数据已复制到相同历史的副本。原 30 槽在此数据集上为空，
+  再迁移一个非空槽，目标节点为 170 键。保留三主 BGSAVE、并发读写、SIGKILL、自动选主、
+  HASH/JSON/Bloom 校验，追加独立强制提升。按节点 ID 对照槽、实键、局部文档、汇总与搜索结果。
+- 只有明确报告 indexing=1 时才等待状态转换，上限 2 秒。首次空闲若不一致立即失败。
+  同时检查通配查询、文本查询和全部文档 ID，防止缺失与重复互相抵消。
+  恢复中 FT.SEARCH 仍可能读到部分结果，要求完整性的调用者应检查 FT.INFO。
+
+## 主从同步和持久化
+
+旧 Queue 脚本只检查主库 online，60 次间隔 100 ms。Valkey 9.0.5 默认无盘复制为聚批等待 5 秒。
+本机旧脚本隔离 4/4 通过，一次请求在 09:09:14.139 到达，19.144 才启动快照，19.246 主库报上线。
+另一次在第 4.4 秒暂停副本约 1.9 秒，旧断言通过，但从请求到副本完成超过 6 秒。
+历史日志中副本 link=down、syncing=1，已收到 3537 和 3822 字节。无法从这些字段确认当时的调度压力。
+
+- Queue、RateLimit 共用 `replication.tcl`。单副本显式启用无盘同步并将聚批延时设为 0。
+  保留 6000/5000 ms 上限，要求主库 online、副本 link=up、同步结束、复制 ID 一致。
+  Queue 四次全量同步逐次断言 sync_full，记录已读字节和阶段耗时，出错打印两端日志。
+- 复测出现 +51 ms 主库已 online、副本仍在同步，约 +930 ms 才完成。比较摘要前检查 WAIT 的 ACK；
+  Queue 还检查定时器与阻塞客户端写入的实际应用偏移，断言租约获得、到期及重新就绪。
+  Search 过期删除后写入复制标记，检查副本收到标记。跨引擎测试增加 Queue 增量写入。
+- `assert_aof.tcl` 和 `persistence.py` 核实重写已退出、未排队且最后状态成功，RDB 检查最后保存状态。
+  Queue 先等待自动重写结束再发起显式重写，保留活动 manifest、分块数量、无旧 dump 重放和摘要比较。
+  JSON、Search 的 BGSAVE 失败会中断测试。Graph、TimeSeries 不再吞掉重写错误。Search HA 将服务日志落盘，避免未读取的管道阻塞。
+
+## 工作流与隔离
+
+- `ci.yml` 在 main push、目标为 main 的 PR 及发版复用时运行。相同工作流和 ref 取消过期运行。
+  共 10 项，包括 Linux x86 普通与 sanitizer、Linux arm64、AVX2、Redis 集成和 Soak、
+  GCC 14 测试、Valkey 双版本运行时以及 macOS 两组。矩阵关闭 fail-fast，保留两个版本的失败证据。
+- Redis 任务使用仓库内 7.2.11 和 RedisBloom 2.6.25，Actions 固定 redis-py 8.1.0。
+  测试明确选择协议。Valkey 使用发行版客户端。各版本隔离 ccache，Redis 两任务共用的模块
+  ccache 曾报占位冲突，现由集成任务写、Soak 只读。冷启动时依赖缓存仍可能重复构建。
+- 子任务上限仍为 720 秒，Ubuntu x86 GTest 为 1200 秒。CTest 依可用内存及 CPU 限制在 1–4 路。
+  运行时默认最多 6 路，集成完成后再执行 Soak。Actions 独立分配编译和运行时作业。
+  本机 all 模式可能重叠编译与运行时，资源紧张时可分别使用 gtest 和 integration-and-soak。
+- `cluster_helpers.py` 对客户端、总线与 RPC 端口成组探测，按进程持有文件区间锁。
+  只协调使用该工具的同用户脚本。外部进程及普通单机临时端口仍有探测至绑定的窗口。
+  `run_isolated.py` 在 Linux 以子进程收割器接管脱离会话的后代。取消时逐层传递信号，
+  只处理本任务派生的进程。泄漏会使任务失败。失败日志输出到 Actions 并保留本地目录。
+- `release.yml` 保留 tag 版本校验、完整 CI、三平台打包及仅标签可发布的权限边界。
+  约束编译并发、检查每个模块非空，缺归档报错。发布与演练都要求三个可读归档并核验 SHA256。
+
+## 验证记录
+
+以下为 Apple Silicon 本机与隔离的 Linux arm64 容器结果。各套件分别计数，定向循环与全套运行分开统计。
+
+| 验证 | 结果 |
+| --- | --- |
+| macOS arm64 普通、ASan+UBSan | 各 1228/1228。沿用 Homebrew GTest 的 detect_container_overflow=0 |
+| Linux arm64 两套编译环境 | 各自普通、ASan+UBSan 均 1228/1228，Search executor、cluster_rpc 的 TSan 均通过 |
+| 4 路并发，集成及轻量 Soak | Redis 46/46（204 秒），Valkey 9.0.5 为 42/42（182 秒），9.1.1 为 42/42（186 秒） |
+| 6 路并发，集成及轻量 Soak | Redis 46/46（135 秒），Valkey 9.0.5 为 42/42（131 秒），9.1.1 为 42/42（136 秒）。每种引擎限制 4 个逻辑 CPU，使用 Actions 的 20–30 秒 Soak 配置 |
+| 持久化错误处理收紧后另跑的 Soak | 3 种引擎各 13/13，共 39/39。最后一次修改只影响 Soak 脚本 |
+| 六节点专项 | 三引擎各 3 轮，共 9/9。Redis 强制提升三次均捕获 0/170 且 indexing=1，两个 Valkey 初值均为 170/170 且仍报告恢复。全部完成后 ID 一致 |
+| 并发复制 | 每引擎每轮启动 3 组 Queue 和 1 组 RateLimit，4 轮。Queue 36/36、RateLimit 12/12 |
+| 跨引擎 | Redis 7.2.11 到 Valkey 9.0.5 和 9.1.1 的八模块原地 RDB 升级、DEBUG DIGEST、全量及增量复制均通过 |
+| Redis 大对象 | JSON 1000 万以上元素、Bitmap 1000 万以上值、TimeSeries 大量标签与规则、Graph 大 AOF 均通过 DUMP/RESTORE、RDB、PSYNC 和 AOF 回放 |
+| 反向验证 | 临时将聚批延时设为 7 秒，第 6000 ms 正确失败并输出两端状态。禁用 Python 断言、无匹配 CTest、错误版本、缺依赖、非法并发与超时均失败 |
+| 任务隔离 | 两进程共 54 个端口无重叠。泄漏独立会话子进程导致失败并回收。强制超时返回 124，取消主运行器返回 143，容器中无测试进程残留 |
+| 工作流 | 两份 YAML 可解析，内嵌 shell 和 ci/*.sh 语法通过。用实际 macOS 八个模块执行打包步骤，归档含八个 .so 并通过 SHA256 |
+
+### 复现方式
+
+在对应引擎的独立 Linux 测试容器中，从仓库根目录执行。Redis 集成另设置
+`REQUIRE_REDISBLOOM=1`。每轮另存标准输出和错误，任一失败都保留原始结果。
+
+```bash
+CI_MODE=gtest bash ci/run_tests.sh
+export SOAK_DURATION_SEC=30 JSON_SOAK_DURATION_SEC=30 SEARCH_SOAK_DURATION_SEC=30 CLUSTER_SOAK_DURATION_SEC=30
+export BITMAP_SOAK_DURATION_SEC=20 TS_SOAK_DURATION_SEC=20 GRAPH_SOAK_DURATION_SEC=20
+MAX_PARALLEL_JOBS=4 CI_MODE=integration-and-soak bash ci/run_tests.sh
+MAX_PARALLEL_JOBS=6 CI_MODE=integration-and-soak bash ci/run_tests.sh
+python3 ci/linux_combined_chaos_test.py build/gemini_{bloom,json,search}.so
+tclsh modules/gemini-queue/tests/tcl/queue_repl_test.tcl build/gemini_queue.so
+python3 ci/persistence_limits_test.py
+```
+
+## 边界和后续观察
+
+- 本机 Redis 的 redis-py 为 8.2.0，Valkey 为 6.1.0。本机 Ubuntu 的 TSan 使用 GCC 13。
+  x86、AVX2、Actions 的精确镜像和托管调度以远端检查为准。
+- 本机原有 9.1 镜像缺 OpenSSL CLI、配置和开发头文件，首次结果存在 mTLS 跳过，补齐期间的失败保留。
+  从已有 Valkey 9.0 容器离线补齐，重编并核对 TLS 开启，三种引擎分别验证 mTLS 的 PING、DDL、搜索和聚合。
+  只有实际执行 mTLS 的通过轮才计入完整结果。
+- 没有推送标签、执行发布或完整长时基准。多轮短测无法量化长期失败率。独立的
+  [Queue 产品审查](https://github.com/lostpigxx/gemini-module/issues/108) 仍需单独跟踪。
+- 若复现空闲状态下的缺失，保留各节点角色、复制历史、槽映射、键与 ID 差集、索引进度和首次失败时间。
+  分片完整但汇总缺失时检查 RPC 和协调器。若副本仍卡在全量同步，按双端日志区分快照生成、传输和装载。

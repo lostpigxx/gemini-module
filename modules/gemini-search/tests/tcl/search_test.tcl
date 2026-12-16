@@ -3145,7 +3145,8 @@ if {[file exists $json_so]} {
         --port $jport \
         --daemonize yes \
         --loglevel warning \
-        --logfile /tmp/search_json_tcl.log \
+        --logfile $test_dir/search_json_tcl.log \
+        --dir $test_dir \
         --dbfilename search_json_tcl.rdb \
         --save "" \
         --loadmodule $json_so \
@@ -3186,7 +3187,7 @@ if {[file exists $json_so]} {
     set jr4 [redis_command $jfd FT.SEARCH jidx {@name:{widget}}]
     catch {redis_command $jfd SHUTDOWN NOSAVE}
     catch {close $jfd}
-    file delete -force /tmp/search_json_tcl.log
+    file delete -force $test_dir/search_json_tcl.log
     if {[lindex $jr4 0] != 0} { error "Expected 0 matches after UNLINK, got $jr4" }
   }
 }
@@ -3633,7 +3634,7 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
 
   set rep_port [find_free_port]
   set rep_rdb "search_tcl_replica_${rep_port}.rdb"
-  set rep_log "/tmp/search_tcl_replica_${rep_port}.log"
+  set rep_log "$test_dir/search_tcl_replica_${rep_port}.log"
   catch { r CONFIG SET repl-diskless-sync-delay 0 }
   catch {
     exec redis-server \
@@ -3642,7 +3643,7 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
       --loglevel warning \
       --logfile $rep_log \
       --dbfilename $rep_rdb \
-      --dir /tmp \
+      --dir $test_dir \
       --loadmodule $module_path \
       --replicaof 127.0.0.1 $port
   }
@@ -3672,7 +3673,7 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   if {!$synced} {
     catch {redis_command $rep_fd SHUTDOWN NOSAVE}
     catch {close $rep_fd}
-    file delete -force "/tmp/$rep_rdb" $rep_log
+    file delete -force "$test_dir/$rep_rdb" $rep_log
     error "Replica did not complete PSYNC within timeout"
   }
 
@@ -3682,14 +3683,14 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   if {[lindex $r_full 0] != 1 || [lindex $r_full 1] ne "d1" || [lindex $r_full 2] ne "pl1"} {
     catch {redis_command $rep_fd SHUTDOWN NOSAVE}
     catch {close $rep_fd}
-    file delete -force "/tmp/$rep_rdb" $rep_log
+    file delete -force "$test_dir/$rep_rdb" $rep_log
     error "Full PSYNC search/payload/alias mismatch on replica: $r_full"
   }
   set r_sug [redis_command $rep_fd FT.SUGGET p41sug "red" WITHPAYLOADS]
   if {[lindex $r_sug 0] ne "redis" || [lindex $r_sug 1] ne "db"} {
     catch {redis_command $rep_fd SHUTDOWN NOSAVE}
     catch {close $rep_fd}
-    file delete -force "/tmp/$rep_rdb" $rep_log
+    file delete -force "$test_dir/$rep_rdb" $rep_log
     error "Full PSYNC suggest dict mismatch on replica: $r_sug"
   }
 
@@ -3736,7 +3737,7 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
 
   catch {redis_command $rep_fd SHUTDOWN NOSAVE}
   catch {close $rep_fd}
-  file delete -force "/tmp/$rep_rdb" $rep_log
+  file delete -force "$test_dir/$rep_rdb" $rep_log
 
   r FT.ALIASDEL p41alias
   r FT.DROPINDEX p41rep
@@ -4444,7 +4445,8 @@ if {[file exists $json_so_p61]} {
         --port $jport \
         --daemonize yes \
         --loglevel warning \
-        --logfile /tmp/search_json_p61.log \
+        --logfile $test_dir/search_json_p61.log \
+        --dir $test_dir \
         --dbfilename search_json_p61.rdb \
         --save "" \
         --loadmodule $json_so_p61 \
@@ -4473,7 +4475,7 @@ if {[file exists $json_so_p61]} {
 
     catch {redis_command $jfd SHUTDOWN NOSAVE}
     catch {close $jfd}
-    file delete -force /tmp/search_json_p61.log
+    file delete -force $test_dir/search_json_p61.log
     if {[lindex $after_set 0] != 0} { error "stale JSON document after SET" }
 
     if {[lindex $r_tag 0] != 1} {
@@ -4495,14 +4497,14 @@ puts "\n=== Phase 62: HNSW Direct RDB Persistence (AUX v6) ==="
 test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN across restart" {
   set p62_port [find_free_port]
   set p62_rdb "search_p62_hnsw.rdb"
-  file delete -force /tmp/$p62_rdb /tmp/search_p62.log
+  file delete -force $test_dir/$p62_rdb $test_dir/search_p62.log
 
   exec redis-server \
     --port $p62_port \
     --daemonize yes \
     --loglevel warning \
-    --logfile /tmp/search_p62.log \
-    --dir /tmp \
+    --logfile $test_dir/search_p62.log \
+    --dir $test_dir \
     --dbfilename $p62_rdb \
     --save "" \
     --loadmodule $module_path
@@ -4543,8 +4545,8 @@ test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN acros
     --port $p62_port \
     --daemonize yes \
     --loglevel warning \
-    --logfile /tmp/search_p62.log \
-    --dir /tmp \
+    --logfile $test_dir/search_p62.log \
+    --dir $test_dir \
     --dbfilename $p62_rdb \
     --save "" \
     --loadmodule $module_path
@@ -4568,7 +4570,7 @@ test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN acros
 
   catch {redis_command $fd2 SHUTDOWN NOSAVE}
   catch {close $fd2}
-  file delete -force /tmp/$p62_rdb /tmp/search_p62.log
+  file delete -force $test_dir/$p62_rdb $test_dir/search_p62.log
 
   if {$after_f ne $before_f} {
     error "HNSW FP32 KNN mismatch after RDB reload: before=$before_f after=$after_f"
@@ -4851,7 +4853,7 @@ test_assert "Logically expired keys (active expire disabled) filtered in FT.SEAR
 test_assert "Replica filters logically expired docs before Master DEL propagates" {
   global port module_path
   set rep_port [find_free_port]
-  set rep_log "/tmp/search_exp_rep_${rep_port}.log"
+  set rep_log "$test_dir/search_exp_rep_${rep_port}.log"
   set rep_rdb "search_exp_rep_${rep_port}.rdb"
   catch { r CONFIG SET repl-diskless-sync-delay 0 }
   catch {
@@ -4861,7 +4863,7 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
       --loglevel warning \
       --logfile $rep_log \
       --dbfilename $rep_rdb \
-      --dir /tmp \
+      --dir $test_dir \
       --replicaof 127.0.0.1 $port \
       --loadmodule $module_path
   }
@@ -4927,7 +4929,7 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
   catch { redis_command $rep_fd SHUTDOWN NOSAVE }
   catch { close $rep_fd }
   after 100
-  file delete -force $rep_log "/tmp/$rep_rdb"
+  file delete -force $rep_log "$test_dir/$rep_rdb"
   if {$err_caught} { error $err_msg }
 }
 
@@ -4940,7 +4942,8 @@ if {[file exists $json_so_vec]} {
         --port $jport \
         --daemonize yes \
         --loglevel warning \
-        --logfile /tmp/search_json_vec.log \
+        --logfile $test_dir/search_json_vec.log \
+        --dir $test_dir \
         --dbfilename search_json_vec.rdb \
         --save "" \
         --loadmodule $json_so_vec \
@@ -5008,7 +5011,7 @@ if {[file exists $json_so_vec]} {
 
     catch {redis_command $jfd SHUTDOWN NOSAVE}
     catch {close $jfd}
-    file delete -force /tmp/search_json_vec.log
+    file delete -force $test_dir/search_json_vec.log
     if {$err_caught} { error $err_msg }
   }
 }
@@ -5181,7 +5184,8 @@ if {[file exists $json_so_p61]} {
         --port $jport \
         --daemonize yes \
         --loglevel warning \
-        --logfile /tmp/search_json_p0tag.log \
+        --logfile $test_dir/search_json_p0tag.log \
+        --dir $test_dir \
         --dbfilename search_json_p0tag.rdb \
         --save "" \
         --loadmodule $json_so_p61 \
@@ -5211,7 +5215,7 @@ if {[file exists $json_so_p61]} {
     } err_msg]
     catch {redis_command $jfd SHUTDOWN NOSAVE}
     catch {close $jfd}
-    file delete -force /tmp/search_json_p0tag.log
+    file delete -force $test_dir/search_json_p0tag.log
     if {$err_caught} { error $err_msg }
   }
 
@@ -5222,7 +5226,8 @@ if {[file exists $json_so_p61]} {
         --port $jport \
         --daemonize yes \
         --loglevel warning \
-        --logfile /tmp/search_json_limit102.log \
+        --logfile $test_dir/search_json_limit102.log \
+        --dir $test_dir \
         --dbfilename search_json_limit102.rdb \
         --save "" \
         --loadmodule $json_so_p61 \
@@ -5312,7 +5317,7 @@ if {[file exists $json_so_p61]} {
     } err_msg]
     catch {redis_command $jfd SHUTDOWN NOSAVE}
     catch {close $jfd}
-    file delete -force /tmp/search_json_limit102.log
+    file delete -force $test_dir/search_json_limit102.log
     if {$err_caught} { error $err_msg }
   }
 
@@ -5323,7 +5328,8 @@ if {[file exists $json_so_p61]} {
         --port $jport \
         --daemonize yes \
         --loglevel warning \
-        --logfile /tmp/search_json_b65.log \
+        --logfile $test_dir/search_json_b65.log \
+        --dir $test_dir \
         --dbfilename search_json_b65.rdb \
         --save "" \
         --loadmodule $json_so_p61 \
@@ -5369,6 +5375,10 @@ if {[file exists $json_so_p61]} {
         error "Expected backed-off JSON.GET rate in (0, 1400] calls/s for 65 keys, got $delta"
       }
 
+      set progress [redis_command $jfd FT.INFO b65idx]
+      if {[dict get $progress indexing] || [dict get $progress percent_indexed] != 1} {
+        error "Per-key extraction errors must not start a standalone background scan: $progress"
+      }
       # Restore limit -> all 65 keys must re-index automatically
       redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 67108864
       set all_recovered 0
@@ -5385,6 +5395,10 @@ if {[file exists $json_so_p61]} {
         error "Not all 65 docs re-indexed after restoring max-reply-bytes"
       }
 
+      set progress [redis_command $jfd FT.INFO b65idx]
+      if {[dict get $progress indexing] || [dict get $progress percent_indexed] != 1} {
+        error "FT.INFO did not finish after the final JSON retry: $progress"
+      }
       # Root-emptying JSON.DEL deletes the key and removes it from Search index
       redis_command $jfd JSON.DEL b65:1 {$.title}
       if {[redis_command $jfd EXISTS b65:1] != 0} {
@@ -5413,7 +5427,7 @@ if {[file exists $json_so_p61]} {
     } err_msg]
     catch {redis_command $jfd SHUTDOWN NOSAVE}
     catch {close $jfd}
-    file delete -force /tmp/search_json_b65.log
+    file delete -force $test_dir/search_json_b65.log
     if {$err_caught} { error $err_msg }
   }
 }

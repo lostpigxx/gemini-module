@@ -28,4 +28,4 @@ fi
 
 echo "CTest: $dir, workers=$jobs"
 cd "$dir"
-exec ctest -j "$jobs" --output-on-failure "$@"
+exec ctest -j "$jobs" --no-tests=error --output-on-failure "$@"

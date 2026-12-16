@@ -78,7 +78,7 @@ jobs:
           restore-keys: |
             ccache-ubuntu22-arm64-gtest-
 
-      - name: Build all seven modules and run CTest
+      - name: Build all eight modules and run CTest
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target all gemini_tests -j"$(nproc)"
@@ -113,7 +113,7 @@ jobs:
           cmake -B build_avx2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_FLAGS="-mavx2"
           cmake --build build_avx2 --target bitmap_test_binaries timeseries_test_binaries -j$(nproc)
-          bash ci/run_ctest.sh build_avx2 --no-tests=error -R '^(bitmap_|roaring_bitmap_|ts_)'
+          bash ci/run_ctest.sh build_avx2 -R '^(bitmap_|roaring_bitmap_|ts_)'
           ccache --show-stats
 
   # ── Linux Ubuntu 22.04 (Redis 7.2.11): Integration, Compat, Cluster & Chaos ──
@@ -128,7 +128,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build ccache g++ libssl-dev openssl python3 python3-pip tcl
-          python3 -m pip install --no-cache-dir redis
+          python3 -m pip install --no-cache-dir redis==8.1.0
 
       - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
         id: cache-deps
@@ -166,6 +166,8 @@ jobs:
       - name: Run Integration, Compat, Migrate, Cluster & Chaos suite
         env:
           CI_MODE: integration
+          EXPECTED_SERVER: Redis server v=7.2.11
+          REQUIRE_REDISBLOOM: "1"
         run: |
           ccache --zero-stats
           bash ci/run_tests.sh
@@ -183,7 +185,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build ccache g++ libssl-dev openssl python3 python3-pip
-          python3 -m pip install --no-cache-dir redis
+          python3 -m pip install --no-cache-dir redis==8.1.0
 
       - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
         id: cache-deps
@@ -209,8 +211,9 @@ jobs:
         run: |
           echo "/opt/gemini-ci-deps/bin" >> "$GITHUB_PATH"
 
+      # The integration job saves this same module build. Only one writer per key.
       - name: Restore ccache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-ubuntu22-modules-${{ github.sha }}
@@ -220,6 +223,7 @@ jobs:
       - name: Run Parallel Soak suite
         env:
           CI_MODE: soak
+          EXPECTED_SERVER: Redis server v=7.2.11
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
           BITMAP_SOAK_DURATION_SEC: "20"
@@ -269,12 +273,16 @@ jobs:
           bash ci/run_tests.sh
           ccache --show-stats
 
-  # ── Linux Valkey 9.0.5: Integration, Cluster, Chaos & Soak ──────────
+  # ── Linux Valkey 9.0.5 / 9.1.1: Integration, Cluster, Chaos & Soak ──────────
   linux-valkey9-runtime:
-    name: Linux (Valkey 9.0.5, Integration / Cluster / Chaos / Soak)
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["9.0.5", "9.1.1"]
+    name: Linux (Valkey ${{ matrix.version }}, Integration / Cluster / Chaos / Soak)
     runs-on: ubuntu-22.04
     container:
-      image: valkey/valkey:9.0.5
+      image: valkey/valkey:${{ matrix.version }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -288,13 +296,14 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-valkey9-modules-${{ github.sha }}
+          key: ccache-valkey-${{ matrix.version }}-modules-${{ github.sha }}
           restore-keys: |
-            ccache-valkey9-modules-
+            ccache-valkey-${{ matrix.version }}-modules-
 
       - name: Run Integration, Cluster, Chaos & Soak on Valkey 9
         env:
           CI_MODE: integration-and-soak
+          EXPECTED_SERVER: Valkey server v=${{ matrix.version }}
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
           BITMAP_SOAK_DURATION_SEC: "20"

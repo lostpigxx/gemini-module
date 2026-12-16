@@ -432,11 +432,8 @@ test_assert "TOPK AOF rewrite and reload via TOPK.LOADCHUNK (single & multi chun
     redis_command $afd TOPK.INCRBY topk_large heavy 50
 
     redis_command $afd BGREWRITEAOF
-    for {set i 0} {$i < 100} {incr i} {
-      after 50
-      set pinfo [redis_command $afd INFO persistence]
-      if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
-    }
+    source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
+    WaitForAof $afd 5000
 
     redis_command $afd DEBUG LOADAOF
     set q1 [redis_command $afd TOPK.QUERY topk_small itemA]

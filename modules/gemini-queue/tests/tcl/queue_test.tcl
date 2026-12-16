@@ -446,29 +446,13 @@ test_assert "Pure-command multi-chunk BGREWRITEAOF (>64 KB Q.LOADCHUNK) and AOF 
   set pre_persist_digest [redis_command $fd DEBUG DIGEST-VALUE q_persist]
   assert_eq [redis_command $fd CONFIG SET aof-use-rdb-preamble no] "OK" "disable rdb preamble"
   assert_eq [redis_command $fd CONFIG SET appendonly yes] "OK" "enable aof"
-  after 200
+  source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
+  WaitForAof $fd 3000
   assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "bgrewriteaof"
-  for {set i 0} {$i < 60} {incr i} {
-    set pinfo [redis_command $fd INFO persistence]
-    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
-    after 50
-  }
+  WaitForAof $fd 3000
   close $fd
   stop_server $pid
-
-  # Inspect the rewritten pure-command AOF base file directly and assert single-key chunk count >= 2
-  set aof_files [glob -nocomplain "$tmpdir/appendonlydir/*.base.aof" "$tmpdir/appendonly.aof"]
-  assert_true {[llength $aof_files] >= 1} "rewritten base AOF file exists"
-  set big_key_chunks 0
-  foreach af $aof_files {
-    set fh [open $af r]
-    fconfigure $fh -translation binary
-    set content [read $fh]
-    close $fh
-    set matches [regexp -all -inline {Q\.LOADCHUNK\r\n\$9\r\nq_big_aof\r\n} $content]
-    incr big_key_chunks [llength $matches]
-  }
-  assert_true {$big_key_chunks >= 2} "single key q_big_aof emitted >=2 Q.LOADCHUNK commands in AOF (got $big_key_chunks)"
+  assert_aof_chunks $tmpdir Q.LOADCHUNK q_big_aof 2
 
   # Delete dump.rdb so reload MUST come purely from multi-chunk Q.LOADCHUNK AOF commands
   file delete -force "$tmpdir/dump.rdb"

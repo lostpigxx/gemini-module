@@ -13,7 +13,6 @@ Usage:
 """
 
 import os
-import random
 import shutil
 import socket
 import subprocess
@@ -21,27 +20,7 @@ import sys
 import tempfile
 import time
 
-
-def find_free_cluster_ports(count=3):
-    chosen = []
-    base = random.randint(22000, 42000)
-    for offset in range(600):
-        port = base + offset
-        if port in chosen:
-            continue
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, \
-                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-                s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s1.bind(("127.0.0.1", port))
-                s2.bind(("127.0.0.1", port + 10000))
-                chosen.append(port)
-                if len(chosen) == count:
-                    return chosen
-        except OSError:
-            continue
-    raise RuntimeError("Could not find free cluster port pairs")
+from cluster_helpers import cluster_ports
 
 
 class RespError(Exception):
@@ -172,7 +151,7 @@ def main():
         sys.exit(1)
 
     bin_path = find_redis_bin()
-    ports = find_free_cluster_ports(3)
+    ports = cluster_ports(3)
     workdir = tempfile.mkdtemp(prefix="gemini_rl_cluster_")
     procs = []
     log_files = []

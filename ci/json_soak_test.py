@@ -27,6 +27,8 @@ import sys
 import tempfile
 import time
 
+from persistence import wait_persistence
+
 
 def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -152,15 +154,6 @@ def start_redis(port, tmpdir, module_path, compat):
     raise RuntimeError("redis-server failed to start")
 
 
-def wait_bgsave_done(cli):
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        info = cli.cmd("INFO", "persistence")
-        if "rdb_bgsave_in_progress:0" in info:
-            return
-        time.sleep(0.05)
-
-
 def make_doc(k, rng):
     return {
         "id": k,
@@ -191,9 +184,11 @@ def main():
         proto_label = "RESP2"
         if resp_proto != "2":
             try:
-                cli.cmd("HELLO", "3")
+                assert cli.cmd("HELLO", "3")["proto"] == 3
                 proto_label = "RESP3"
             except Exception:
+                if resp_proto == "3":
+                    raise
                 proto_label = "RESP2"
 
         # Enable activedefrag if supported by this Redis build
@@ -246,11 +241,8 @@ def main():
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_bgsave:
-                try:
-                    cli.cmd("BGSAVE")
-                    wait_bgsave_done(cli)
-                except Exception:
-                    pass
+                cli.cmd("BGSAVE")
+                wait_persistence(cli, "rdb", 15)
                 next_bgsave = now + max(8.0, duration / 3.0)
 
             k = rng.randrange(keyspace)

@@ -30,6 +30,8 @@ import tempfile
 import threading
 import time
 
+from persistence import wait_persistence
+
 
 class RespError(Exception):
     pass
@@ -153,7 +155,8 @@ def start_redis(
         cmd.extend(["--loadmodule", os.path.abspath(m)])
     if extra_args:
         cmd.extend(extra_args)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with open(os.path.join(workdir, "server.log"), "ab") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     deadline = time.time() + 15.0
     while time.time() < deadline:
         try:
@@ -163,8 +166,9 @@ def start_redis(
                 return proc
         except Exception:
             time.sleep(0.05)
-    proc.terminate()
-    raise RuntimeError(f"redis-server on port {port} failed to start")
+    stop_redis(proc)
+    tail = (Path(workdir) / "server.log").read_text(errors="replace")[-2000:]
+    raise RuntimeError(f"redis-server on port {port} failed to start: {tail}")
 
 
 def stop_redis(proc: subprocess.Popen | None) -> None:
@@ -179,30 +183,15 @@ def stop_redis(proc: subprocess.Popen | None) -> None:
 
 
 def wait_bgsave_done(c: RespClient, prev_lastsave: int, timeout: float = 15.0) -> int:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        info = parse_info(c.cmd("INFO", "persistence"))
-        ls = int(c.cmd("LASTSAVE"))
-        if info.get("rdb_bgsave_in_progress", "0") == "0" and ls >= prev_lastsave:
-            return ls
-        time.sleep(0.05)
-    raise RuntimeError("BGSAVE did not finish in time")
-
-
-def wait_aof_rewrite_done(c: RespClient, timeout: float = 15.0) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        info = parse_info(c.cmd("INFO", "persistence"))
-        if info.get("aof_rewrite_in_progress", "0") == "0":
-            return
-        time.sleep(0.05)
-    raise RuntimeError("BGREWRITEAOF did not finish in time")
+    wait_persistence(c, "rdb", timeout)
+    saved = int(c.cmd("LASTSAVE"))
+    assert saved >= prev_lastsave
+    return saved
 
 
 def test_psync_and_live_replication(json_so: str, search_so: str, workdir: str) -> None:
     print("[1/3] Testing Master->Replica PSYNC + live replication (HASH + JSON + FT.DEL + PEXPIRE)...")
     m_port = find_free_port()
-    r_port = find_free_port()
     m_proc = r_proc = None
     mc = rc = None
     try:
@@ -247,6 +236,7 @@ def test_psync_and_live_replication(json_so: str, search_so: str, workdir: str) 
 
         # Start Replica with REPLICAOF -> triggers full PSYNC (RDB + aux_save2)
         mc.cmd("CONFIG", "SET", "repl-diskless-sync-delay", "0")
+        r_port = find_free_port()
         r_proc = start_redis(
             r_port, mods, os.path.join(workdir, "repl_replica"),
             extra_args=["--replicaof", "127.0.0.1", str(m_port)],
@@ -309,8 +299,10 @@ def test_psync_and_live_replication(json_so: str, search_so: str, workdir: str) 
         assert mc.cmd("EXISTS", "h:3") == 0
         assert mc.cmd("EXISTS", "j:2") == 0
 
+        # WAIT alone may miss server-generated expiry deletes. Fence those on the same connection.
+        assert mc.cmd("SET", "expiry-fence", "done") == "OK"
         assert mc.cmd("WAIT", "1", "5000") >= 1
-        time.sleep(0.1)
+        assert rc.cmd("GET", "expiry-fence") == "done"
 
         # Verify FT.DEL deleted underlying keys on BOTH Master and Replica
         for k in ("h:0", "h:1", "h:2", "h:3", "j:0", "j:1", "j:2"):
@@ -370,7 +362,7 @@ def test_aof_rewrite_and_replay(json_so: str, search_so: str, workdir: str) -> N
 
         # Trigger BGREWRITEAOF (writes RDB preamble including aux_save2)
         c.cmd("BGREWRITEAOF")
-        wait_aof_rewrite_done(c)
+        wait_persistence(c, "aof", 15)
 
         # Post-rewrite incremental AOF mutations: FT.DEL (deletes underlying key) + updates + new docs
         for i in range(10):
@@ -526,6 +518,7 @@ def test_multimodule_load_order_and_concurrent_bgsave(json_so: str, search_so: s
 
             for t in threads:
                 t.join(timeout=20.0)
+                assert not t.is_alive(), f"Stuck writer: {t.name}"
             stop_ev.set()
             assert not errors, f"[{label}] concurrent writer errors: {errors}"
 

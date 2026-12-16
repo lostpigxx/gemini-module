@@ -870,7 +870,7 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
 
   set rep_port [find_free_port]
   set rep_rdb "json_tcl_replica_${rep_port}.rdb"
-  set rep_log "/tmp/json_tcl_replica_${rep_port}.log"
+  set rep_log "$test_dir/json_tcl_replica_${rep_port}.log"
   catch { r CONFIG SET repl-diskless-sync-delay 0 }
   catch {
     exec redis-server \
@@ -879,7 +879,7 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
       --loglevel warning \
       --logfile $rep_log \
       --dbfilename $rep_rdb \
-      --dir /tmp \
+      --dir $test_dir \
       --loadmodule $module_path \
       --replicaof 127.0.0.1 $port
   }
@@ -906,7 +906,7 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
   if {!$synced} {
     catch {redis_command $rep_fd SHUTDOWN NOSAVE}
     catch {close $rep_fd}
-    file delete -force "/tmp/$rep_rdb" $rep_log
+    file delete -force "$test_dir/$rep_rdb" $rep_log
     error "Replica did not complete PSYNC within timeout"
   }
 
@@ -965,7 +965,7 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
 
   catch {redis_command $rep_fd SHUTDOWN NOSAVE}
   catch {close $rep_fd}
-  file delete -force "/tmp/$rep_rdb" $rep_log
+  file delete -force "$test_dir/$rep_rdb" $rep_log
   r DEL rep_pre rep_live rep_cnt
 
   if {$failed} { error $failure }
@@ -1608,7 +1608,7 @@ test_assert "Issue #102 #2: Mixed array element types survive COPY, MSET, RDB (n
 
   # Pure command AOF rewrite + incremental AOF restart on isolated instance
   set aof_port [expr {$port + 3}]
-  set aof_dir "/tmp/gemini_json_aof_test_$aof_port"
+  set aof_dir "$test_dir/gemini_json_aof_test_$aof_port"
   file delete -force $aof_dir
   file mkdir $aof_dir
   set aof_log "$aof_dir/redis.log"
