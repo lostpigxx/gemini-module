@@ -524,3 +524,46 @@ TEST(BitmapComplement, LowCardinalityContiguousAndDiscreteBoundaries) {
     }
   }
 }
+
+TEST(BitmapContainerTest, AddRangeAndRemoveRangeNoOpPreserveRepresentationAndCapacity) {
+  // 1. Full Bitset [0..65535]: AddRange(0, 65535) adds 0 bits and preserves Bitset representation.
+  Container full_bs;
+  for (uint32_t i = 0; i < 65536; i++) full_bs.Add(static_cast<uint16_t>(i));
+  ASSERT_EQ(full_bs.type, ContainerType::kBitset);
+  ASSERT_EQ(full_bs.Cardinality(), kContainerMaxCard);
+  size_t bs_mem = full_bs.MemoryUsage();
+  EXPECT_EQ(full_bs.AddRange(0, 65535), 0U);
+  EXPECT_EQ(full_bs.type, ContainerType::kBitset);
+  EXPECT_EQ(full_bs.MemoryUsage(), bs_mem);
+  EXPECT_EQ(full_bs.AddRange(100, 50000), 0U);
+  EXPECT_EQ(full_bs.type, ContainerType::kBitset);
+  EXPECT_EQ(full_bs.MemoryUsage(), bs_mem);
+
+  // 2. Almost-full Bitset [0..65534]: first AddRange(0, 65535) adds 1 bit and converts to Run;
+  //    repeated AddRange(0, 65535) adds 0 bits and preserves Run & memory.
+  Container almost_bs;
+  for (uint32_t i = 0; i < 65535; i++) almost_bs.Add(static_cast<uint16_t>(i));
+  ASSERT_EQ(almost_bs.type, ContainerType::kBitset);
+  EXPECT_EQ(almost_bs.AddRange(0, 65535), 1U);
+  EXPECT_EQ(almost_bs.type, ContainerType::kRun);
+  EXPECT_EQ(almost_bs.Cardinality(), kContainerMaxCard);
+  size_t run_mem = almost_bs.MemoryUsage();
+  EXPECT_EQ(almost_bs.AddRange(0, 65535), 0U);
+  EXPECT_EQ(almost_bs.type, ContainerType::kRun);
+  EXPECT_EQ(almost_bs.MemoryUsage(), run_mem);
+
+  // 3. Over-allocated RunContainer: covered AddRange & disjoint RemoveRange preserve capacity.
+  Container rc;
+  rc.AddRange(100, 500);
+  rc.Add(700);
+  rc.Add(900);
+  ASSERT_EQ(rc.type, ContainerType::kRun);
+  uint16_t cap_before = rc.AsRun()->capacity;
+  size_t mem_before = rc.MemoryUsage();
+  EXPECT_EQ(rc.AddRange(150, 450), 0U);
+  EXPECT_EQ(rc.AsRun()->capacity, cap_before);
+  EXPECT_EQ(rc.MemoryUsage(), mem_before);
+  EXPECT_EQ(rc.RemoveRange(550, 650), 0U);
+  EXPECT_EQ(rc.AsRun()->capacity, cap_before);
+  EXPECT_EQ(rc.MemoryUsage(), mem_before);
+}

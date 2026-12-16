@@ -280,9 +280,30 @@ uint64_t BitmapAndCard(const RoaringBitmap& a, const RoaringBitmap& b) {
   if (!a.LowShard().Empty() && !b.LowShard().Empty()) {
     total += Roaring32AndCard(a.LowShard(), b.LowShard());
   }
+  const uint32_t na = a.HighShardCount();
+  const uint32_t nb = b.HighShardCount();
+  if (na == 0 || nb == 0) return total;
+
+  if (na > nb * 16ULL || nb > na * 16ULL) {
+    const RoaringBitmap& small = (na <= nb) ? a : b;
+    const RoaringBitmap& big = (na <= nb) ? b : a;
+    const uint32_t ns = small.HighShardCount();
+    const uint32_t nb_cnt = big.HighShardCount();
+    uint32_t j = 0;
+    for (uint32_t i = 0; i < ns && j < nb_cnt; i++) {
+      uint32_t hs = small.HighShardAt(i).high32;
+      j = GallopLowerBoundIndex(j, nb_cnt, hs, [&](uint32_t idx) { return big.HighShardAt(idx).high32; });
+      if (j < nb_cnt && big.HighShardAt(j).high32 == hs) {
+        total += Roaring32AndCard(*small.HighShardAt(i).shard, *big.HighShardAt(j).shard);
+        j++;
+      }
+    }
+    return total;
+  }
+
   uint32_t i = 0;
   uint32_t j = 0;
-  while (i < a.HighShardCount() && j < b.HighShardCount()) {
+  while (i < na && j < nb) {
     uint32_t ha = a.HighShardAt(i).high32;
     uint32_t hb = b.HighShardAt(j).high32;
     if (ha < hb) i++;
@@ -312,53 +333,23 @@ uint64_t BitmapAndNotCard(const RoaringBitmap& a, const RoaringBitmap& b) {
 
 namespace {
 
+#ifdef REDIS_BITMAP_TESTING
+BitmapOpCardVisitStats g_last_opcard_visits;
+#endif
+
 bool AdvanceHighShardCursor(const RoaringBitmap& bm, uint32_t* pos, uint32_t target_hi) {
   const uint32_t n = bm.HighShardCount();
-  uint32_t p = *pos;
-  if (p >= n) return false;
-  if (bm.HighShardAt(p).high32 < target_hi) {
-    uint32_t step = 1;
-    uint32_t lo = p;
-    uint32_t hi = p + step;
-    while (hi < n && bm.HighShardAt(hi).high32 < target_hi) {
-      lo = hi;
-      step <<= 1;
-      hi = (step > n - p) ? n : (p + step);
-    }
-    if (hi > n) hi = n;
-    while (lo < hi) {
-      uint32_t mid = lo + ((hi - lo) >> 1);
-      if (bm.HighShardAt(mid).high32 < target_hi) lo = mid + 1;
-      else hi = mid;
-    }
-    p = lo;
-    *pos = p;
-  }
+  uint32_t p = GallopLowerBoundIndex(*pos, n, target_hi,
+                                     [&](uint32_t idx) { return bm.HighShardAt(idx).high32; });
+  *pos = p;
   return p < n && bm.HighShardAt(p).high32 == target_hi;
 }
 
 bool AdvanceContainerCursor(const Roaring32& shard, uint32_t* pos, uint16_t target_key) {
   const uint32_t n = shard.NumContainers();
-  uint32_t p = *pos;
-  if (p >= n) return false;
-  if (shard.KeyAt(p) < target_key) {
-    uint32_t step = 1;
-    uint32_t lo = p;
-    uint32_t hi = p + step;
-    while (hi < n && shard.KeyAt(hi) < target_key) {
-      lo = hi;
-      step <<= 1;
-      hi = (step > n - p) ? n : (p + step);
-    }
-    if (hi > n) hi = n;
-    while (lo < hi) {
-      uint32_t mid = lo + ((hi - lo) >> 1);
-      if (shard.KeyAt(mid) < target_key) lo = mid + 1;
-      else hi = mid;
-    }
-    p = lo;
-    *pos = p;
-  }
+  uint32_t p = GallopLowerBoundIndex(*pos, n, target_key,
+                                     [&](uint32_t idx) { return shard.KeyAt(idx); });
+  *pos = p;
   return p < n && shard.KeyAt(p) == target_key;
 }
 
@@ -412,34 +403,6 @@ uint32_t ContainerMultiXorCard(const std::vector<const Container*>& conts, uint6
   std::memset(words, 0, kBitsetWords * sizeof(uint64_t));
   for (const auto* c : conts) {
     ContainerXorIntoBitset(*c, words);
-  }
-  return BitsetPopcnt(words);
-}
-
-uint32_t ContainerMultiDiffCard(const Container& lhs, const std::vector<const Container*>& rhs, uint64_t* words) {
-  for (const auto* r : rhs) {
-    if (r->Cardinality() == kContainerMaxCard) return 0;
-  }
-  if (lhs.type == ContainerType::kArray && rhs.size() <= 8) {
-    const auto* ac = lhs.AsArray();
-    uint32_t count = 0;
-    for (uint16_t i = 0; i < ac->size; i++) {
-      uint16_t v = ac->data[i];
-      bool excluded = false;
-      for (const auto* r : rhs) {
-        if (r->Contains(v)) {
-          excluded = true;
-          break;
-        }
-      }
-      if (!excluded) count++;
-    }
-    return count;
-  }
-  std::memset(words, 0, kBitsetWords * sizeof(uint64_t));
-  ContainerOrIntoBitset(lhs, words);
-  for (const auto* r : rhs) {
-    ContainerAndNotIntoBitset(*r, words);
   }
   return BitsetPopcnt(words);
 }
@@ -554,43 +517,86 @@ uint64_t Roaring32MultiOrXorCard(const std::vector<const Roaring32*>& shards, bo
   return total;
 }
 
-uint64_t Roaring32MultiDiffOrAndOrCard(const Roaring32& lhs, const std::vector<const Roaring32*>& rhs,
-                                       bool is_and_or, uint64_t* words) {
-  if (lhs.Empty()) return 0;
-  if (rhs.empty()) return is_and_or ? 0 : lhs.Cardinality();
-  if (rhs.size() == 1) {
-    return is_and_or ? Roaring32AndCard(lhs, *rhs[0]) : Roaring32AndNotCard(lhs, *rhs[0]);
+uint64_t Roaring32MultiAndOrCard(const Roaring32& lhs, const std::vector<const Roaring32*>& rhs,
+                                 uint64_t* words) {
+  if (lhs.Empty() || rhs.empty()) return 0;
+  if (rhs.size() == 1) return Roaring32AndCard(lhs, *rhs[0]);
+
+  struct ContHeapItem {
+    uint16_t key;
+    size_t rhs_idx;
+    uint32_t pos;
+    bool operator>(const ContHeapItem& o) const { return key > o.key; }
+  };
+  std::priority_queue<ContHeapItem, std::vector<ContHeapItem>, std::greater<ContHeapItem>> pq;
+  for (size_t k = 0; k < rhs.size(); k++) {
+    if (rhs[k]->NumContainers() > 0) {
+      pq.push(ContHeapItem{rhs[k]->KeyAt(0), k, 0});
+    }
   }
 
-  std::vector<uint32_t> pos(rhs.size(), 0);
   std::vector<const Container*> matching;
   matching.reserve(rhs.size());
+  const uint32_t lhs_n = lhs.NumContainers();
+  const uint64_t lhs_card = lhs.Cardinality();
+  uint32_t lhs_pos = 0;
   uint64_t total = 0;
-  for (uint32_t i = 0; i < lhs.NumContainers(); i++) {
-    uint16_t key = lhs.KeyAt(i);
-    const Container& lc = lhs.ContainerAt(i);
+
+  while (!pq.empty() && lhs_pos < lhs_n && total < lhs_card) {
+    uint16_t target = pq.top().key;
+    lhs_pos = GallopLowerBoundIndex(lhs_pos, lhs_n, target,
+                                    [&](uint32_t i) { return lhs.KeyAt(i); });
+    if (lhs_pos >= lhs_n) break;
+
+    uint16_t lk = lhs.KeyAt(lhs_pos);
+    if (lk > target) {
+      while (!pq.empty() && pq.top().key < lk) {
+        ContHeapItem it = pq.top();
+        pq.pop();
+        const Roaring32& rs = *rhs[it.rhs_idx];
+        uint32_t next_p = GallopLowerBoundIndex(it.pos + 1, rs.NumContainers(), lk,
+                                                [&](uint32_t i) { return rs.KeyAt(i); });
+        if (next_p < rs.NumContainers()) {
+          pq.push(ContHeapItem{rs.KeyAt(next_p), it.rhs_idx, next_p});
+        }
+      }
+      continue;
+    }
+
     matching.clear();
-    for (size_t k = 0; k < rhs.size(); k++) {
-      if (AdvanceContainerCursor(*rhs[k], &pos[k], key)) {
-        matching.push_back(&rhs[k]->ContainerAt(pos[k]));
-        pos[k]++;
+    while (!pq.empty() && pq.top().key == lk) {
+      ContHeapItem it = pq.top();
+      pq.pop();
+      const Roaring32& rs = *rhs[it.rhs_idx];
+      matching.push_back(&rs.ContainerAt(it.pos));
+      if (it.pos + 1 < rs.NumContainers()) {
+        pq.push(ContHeapItem{rs.KeyAt(it.pos + 1), it.rhs_idx, it.pos + 1});
       }
     }
-    if (matching.empty()) {
-      if (!is_and_or) total += lc.Cardinality();
-    } else if (matching.size() == 1) {
-      total += is_and_or ? ContainerAndCard(lc, *matching[0]) : ContainerAndNotCard(lc, *matching[0]);
+#ifdef REDIS_BITMAP_TESTING
+    g_last_opcard_visits.lhs_container_visits++;
+#endif
+    const Container& lc = lhs.ContainerAt(lhs_pos);
+    if (matching.size() == 1) {
+      total += ContainerAndCard(lc, *matching[0]);
     } else {
-      total += is_and_or ? ContainerMultiAndOrCard(lc, matching, words)
-                         : ContainerMultiDiffCard(lc, matching, words);
+      total += ContainerMultiAndOrCard(lc, matching, words);
     }
+    lhs_pos++;
   }
   return total;
 }
 
 }  // namespace
 
+#ifdef REDIS_BITMAP_TESTING
+BitmapOpCardVisitStats GetLastOpCardVisitStats() { return g_last_opcard_visits; }
+#endif
+
 uint64_t BitmapMultiOpCard(BitmapOpType op, const std::vector<const RoaringBitmap*>& inputs) {
+#ifdef REDIS_BITMAP_TESTING
+  g_last_opcard_visits = {};
+#endif
   if (inputs.empty() || op == BitmapOpType::kNot) return 0;
 
   if (op == BitmapOpType::kAnd) {
@@ -752,7 +758,8 @@ uint64_t BitmapMultiOpCard(BitmapOpType op, const std::vector<const RoaringBitma
     }
 
     auto words = std::make_unique<uint64_t[]>(kBitsetWords);
-    uint64_t total = 0;
+    uint64_t and_or_total = 0;
+    const uint64_t lhs_card = lhs->Cardinality();
 
     if (!lhs->LowShard().Empty()) {
       std::vector<const Roaring32*> rhs_low;
@@ -760,27 +767,75 @@ uint64_t BitmapMultiOpCard(BitmapOpType op, const std::vector<const RoaringBitma
       for (const auto* bm : rhs) {
         if (!bm->LowShard().Empty()) rhs_low.push_back(&bm->LowShard());
       }
-      total += Roaring32MultiDiffOrAndOrCard(lhs->LowShard(), rhs_low, is_and_or, words.get());
-    }
-
-    if (lhs->HighShardCount() > 0) {
-      std::vector<uint32_t> pos(rhs.size(), 0);
-      std::vector<const Roaring32*> matching;
-      matching.reserve(rhs.size());
-      for (uint32_t i = 0; i < lhs->HighShardCount(); i++) {
-        uint32_t hi = lhs->HighShardAt(i).high32;
-        const Roaring32& ls = *lhs->HighShardAt(i).shard;
-        matching.clear();
-        for (size_t k = 0; k < rhs.size(); k++) {
-          if (AdvanceHighShardCursor(*rhs[k], &pos[k], hi)) {
-            matching.push_back(rhs[k]->HighShardAt(pos[k]).shard);
-            pos[k]++;
-          }
-        }
-        total += Roaring32MultiDiffOrAndOrCard(ls, matching, is_and_or, words.get());
+      if (!rhs_low.empty()) {
+        and_or_total += Roaring32MultiAndOrCard(lhs->LowShard(), rhs_low, words.get());
       }
     }
-    return total;
+
+    if (lhs->HighShardCount() > 0 && and_or_total < lhs_card) {
+      struct HighHeapItem {
+        uint32_t high32;
+        size_t rhs_idx;
+        uint32_t pos;
+        bool operator>(const HighHeapItem& o) const { return high32 > o.high32; }
+      };
+      std::priority_queue<HighHeapItem, std::vector<HighHeapItem>, std::greater<HighHeapItem>> pq;
+      for (size_t k = 0; k < rhs.size(); k++) {
+        if (rhs[k]->HighShardCount() > 0) {
+          pq.push(HighHeapItem{rhs[k]->HighShardAt(0).high32, k, 0});
+        }
+      }
+
+      std::vector<const Roaring32*> matching;
+      matching.reserve(rhs.size());
+      const uint32_t lhs_n = lhs->HighShardCount();
+      uint32_t lhs_pos = 0;
+
+      while (!pq.empty() && lhs_pos < lhs_n && and_or_total < lhs_card) {
+        uint32_t target = pq.top().high32;
+        lhs_pos = GallopLowerBoundIndex(lhs_pos, lhs_n, target,
+                                        [&](uint32_t i) { return lhs->HighShardAt(i).high32; });
+        if (lhs_pos >= lhs_n) break;
+
+        uint32_t lhi = lhs->HighShardAt(lhs_pos).high32;
+        if (lhi > target) {
+          while (!pq.empty() && pq.top().high32 < lhi) {
+            HighHeapItem it = pq.top();
+            pq.pop();
+            const RoaringBitmap& rb = *rhs[it.rhs_idx];
+            uint32_t next_p = GallopLowerBoundIndex(
+                it.pos + 1, rb.HighShardCount(), lhi,
+                [&](uint32_t i) { return rb.HighShardAt(i).high32; });
+            if (next_p < rb.HighShardCount()) {
+              pq.push(HighHeapItem{rb.HighShardAt(next_p).high32, it.rhs_idx, next_p});
+            }
+          }
+          continue;
+        }
+
+        matching.clear();
+        while (!pq.empty() && pq.top().high32 == lhi) {
+          HighHeapItem it = pq.top();
+          pq.pop();
+          const RoaringBitmap& rb = *rhs[it.rhs_idx];
+          matching.push_back(rb.HighShardAt(it.pos).shard);
+          if (it.pos + 1 < rb.HighShardCount()) {
+            pq.push(HighHeapItem{rb.HighShardAt(it.pos + 1).high32, it.rhs_idx, it.pos + 1});
+          }
+        }
+#ifdef REDIS_BITMAP_TESTING
+        g_last_opcard_visits.lhs_shard_visits++;
+#endif
+        const Roaring32& ls = *lhs->HighShardAt(lhs_pos).shard;
+        if (matching.size() == 1) {
+          and_or_total += Roaring32AndCard(ls, *matching[0]);
+        } else {
+          and_or_total += Roaring32MultiAndOrCard(ls, matching, words.get());
+        }
+        lhs_pos++;
+      }
+    }
+    return is_and_or ? and_or_total : (lhs_card - and_or_total);
   }
 
   return 0;

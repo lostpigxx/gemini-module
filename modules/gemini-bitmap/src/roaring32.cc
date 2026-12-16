@@ -212,22 +212,7 @@ void Roaring32::FlipSorted(const uint64_t* begin, const uint64_t* end) {
   };
 
   auto gallop_key = [&](uint32_t start_pos, uint16_t target) -> uint32_t {
-    if (start_pos >= size_ || keys_[start_pos] >= target) return start_pos;
-    uint32_t step = 1;
-    uint32_t lo = start_pos;
-    uint32_t hi = start_pos + step;
-    while (hi < size_ && keys_[hi] < target) {
-      lo = hi;
-      step <<= 1;
-      hi = (step > size_ - start_pos) ? size_ : (start_pos + step);
-    }
-    if (hi > size_) hi = size_;
-    while (lo < hi) {
-      uint32_t mid = lo + ((hi - lo) >> 1);
-      if (keys_[mid] < target) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo;
+    return GallopLowerBoundIndex(start_pos, size_, target, [&](uint32_t i) { return keys_[i]; });
   };
 
   uint32_t pos = 0;
@@ -330,6 +315,9 @@ void Roaring32::UpdateRange(uint32_t start, uint32_t end, bool flip) {
       return;
     }
     card_ = static_cast<uint64_t>(static_cast<int64_t>(card_) + c.FlipRange(lo, upper));
+    return;
+  }
+  if (!flip && RangeCardinality(start, end) == (static_cast<uint64_t>(end) - start) + 1ULL) {
     return;
   }
   MergeContainers([&](auto apply) {

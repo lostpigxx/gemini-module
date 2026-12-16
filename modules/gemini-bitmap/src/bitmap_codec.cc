@@ -391,13 +391,14 @@ bool DecodeBitmapChunk(const char* data, size_t len, DecodedBitmapChunk* out) {
   return true;
 }
 
-void ApplyDecodedBitmapChunk(RoaringBitmap* bm, DecodedBitmapChunk* chunk) {
+bool ApplyDecodedBitmapChunk(RoaringBitmap* bm, DecodedBitmapChunk* chunk) {
   auto& records = chunk->records;
+  const bool had_data = !bm->LowShard().Empty() || bm->HighShardCount() > 0;
   if (chunk->reset) {
     bm->Clear();
   }
   if (records.empty()) {
-    return;
+    return chunk->reset && had_data;
   }
 
   const bool bm_has_data = !bm->LowShard().Empty() || bm->HighShardCount() > 0;
@@ -432,7 +433,7 @@ void ApplyDecodedBitmapChunk(RoaringBitmap* bm, DecodedBitmapChunk* chunk) {
 
   if (fast_append) {
     append_sorted_unique(bm, &records);
-    return;
+    return true;
   }
 
   // Out-of-order or overlapping chunk: sort by (high32, key16), coalesce
@@ -461,11 +462,15 @@ void ApplyDecodedBitmapChunk(RoaringBitmap* bm, DecodedBitmapChunk* chunk) {
 
   if (!bm_has_data) {
     *bm = std::move(chunk_bm);
-  } else {
-    RoaringBitmap* merged = BitmapOr(*bm, chunk_bm);
-    *bm = std::move(*merged);
-    DestroyBitmap(merged);
+    return !bm->Empty() || (chunk->reset && had_data);
   }
+  if (!chunk->reset && BitmapIsSubset(chunk_bm, *bm)) {
+    return false;
+  }
+  RoaringBitmap* merged = BitmapOr(*bm, chunk_bm);
+  *bm = std::move(*merged);
+  DestroyBitmap(merged);
+  return true;
 }
 
 bool ApplyBitmapChunk(RoaringBitmap* bm, const char* data, size_t len) {

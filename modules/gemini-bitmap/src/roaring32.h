@@ -11,6 +11,28 @@ namespace gemini_bitmap {
 using DefragAllocFn = void* (*)(void* ctx, void* ptr);
 using DefragShouldStopFn = bool (*)(void* ctx);
 
+// Galloping lower_bound over sorted index range [start, count) using a 64-bit step
+// so step doubling never wraps around when count > 2^31.
+template <class KeyAtFn, class KeyT>
+inline uint32_t GallopLowerBoundIndex(uint32_t start, uint32_t count, KeyT target, KeyAtFn key_at) {
+  if (start >= count || key_at(start) >= target) return start;
+  uint64_t lo = start;
+  uint64_t step = 1;
+  uint64_t hi = lo + step;
+  while (hi < count && key_at(static_cast<uint32_t>(hi)) < target) {
+    lo = hi;
+    step <<= 1;
+    hi = (step > static_cast<uint64_t>(count) - lo) ? static_cast<uint64_t>(count) : (lo + step);
+  }
+  if (hi > count) hi = count;
+  while (lo < hi) {
+    uint64_t mid = lo + ((hi - lo) >> 1);
+    if (key_at(static_cast<uint32_t>(mid)) < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return static_cast<uint32_t>(lo);
+}
+
 struct Roaring32Stats {
   uint64_t n_array = 0;
   uint64_t n_bitset = 0;

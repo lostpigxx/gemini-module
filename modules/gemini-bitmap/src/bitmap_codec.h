@@ -55,7 +55,8 @@ struct DecodedBitmapChunk {
 bool DecodeBitmapChunk(const char* data, size_t len, DecodedBitmapChunk* out);
 
 // Apply a previously validated chunk onto `bm`.
-void ApplyDecodedBitmapChunk(RoaringBitmap* bm, DecodedBitmapChunk* chunk);
+// Returns true if `bm` was modified (false for no-op or already-contained append chunks).
+bool ApplyDecodedBitmapChunk(RoaringBitmap* bm, DecodedBitmapChunk* chunk);
 
 // Apply a single chunk produced by EncodeBitmapChunks onto `bm`.
 // Returns false on malformed/corrupted input.

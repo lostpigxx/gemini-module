@@ -200,3 +200,81 @@ TEST(BitmapOpsTest, MultiWayOpCardAvoidsBitmapMaterialization) {
     }
   }
 }
+
+TEST(BitmapOpsTest, SparseAndOrAndDiffJumpAndStopWhenRhsExhausted) {
+  // Build LHS with 20,000 high shards (1..20,000) and 4,000 low containers (0..3,999).
+  RoaringBitmap lhs;
+  for (uint64_t c = 0; c < 4000; c++) lhs.Add((c << 16) + 5);
+  for (uint64_t h = 1; h <= 20000; h++) lhs.Add((h << 32) + 5);
+
+  const uint64_t lhs_card = lhs.Cardinality();
+  ASSERT_EQ(lhs_card, 24000U);
+
+  auto run_case = [&](const std::vector<RoaringBitmap>& rhs_owned, uint64_t expected_andor,
+                      uint64_t max_shard_visits, uint64_t max_cont_visits) {
+    std::vector<const RoaringBitmap*> inputs;
+    inputs.reserve(1 + rhs_owned.size());
+    inputs.push_back(&lhs);
+    for (const auto& r : rhs_owned) inputs.push_back(&r);
+
+    for (BitmapOpType op : {BitmapOpType::kAndOr, BitmapOpType::kDiff}) {
+      uint64_t alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
+      uint64_t got = BitmapMultiOpCard(op, inputs);
+      uint64_t alloc_after = RMTestAllocCalls().load(std::memory_order_relaxed);
+      auto visits = GetLastOpCardVisitStats();
+      uint64_t expected = (op == BitmapOpType::kAndOr) ? expected_andor : (lhs_card - expected_andor);
+      EXPECT_EQ(got, expected);
+      EXPECT_EQ(alloc_after - alloc_before, 0U);
+      EXPECT_LE(visits.lhs_shard_visits, max_shard_visits);
+      EXPECT_LE(visits.lhs_container_visits, max_cont_visits);
+    }
+  };
+
+  // 1. Prefix hit (K = 16): RHS touches only shards 1..16 and containers 0..15.
+  {
+    std::vector<RoaringBitmap> rhs(16);
+    for (size_t i = 0; i < 16; i++) {
+      rhs[i].Add(((static_cast<uint64_t>(i) + 1) << 32) + 5);
+      rhs[i].Add((static_cast<uint64_t>(i) << 16) + 5);
+    }
+    run_case(rhs, 32, 16, 16);
+  }
+
+  // 2. Tail hit (K = 16): RHS touches only last 16 high shards (19985..20000) & containers (3984..3999).
+  {
+    std::vector<RoaringBitmap> rhs(16);
+    for (size_t i = 0; i < 16; i++) {
+      rhs[i].Add(((19985ULL + i) << 32) + 5);
+      rhs[i].Add(((3984ULL + i) << 16) + 5);
+    }
+    run_case(rhs, 32, 16, 16);
+  }
+
+  // 3. Disjoint above max: RHS high shards > 20000 and containers > 3999 -> 0 LHS visits!
+  {
+    std::vector<RoaringBitmap> rhs(16);
+    for (size_t i = 0; i < 16; i++) {
+      rhs[i].Add(((30000ULL + i) << 32) + 5);
+      rhs[i].Add(((5000ULL + i) << 16) + 5);
+    }
+    run_case(rhs, 0, 0, 0);
+  }
+
+  // 4. Disjoint below min / gaps: LHS only has even high shards in [10000..30000], RHS has shards 1..16 -> 0 visits!
+  {
+    RoaringBitmap shifted_lhs;
+    for (uint64_t h = 10000; h <= 30000; h += 2) shifted_lhs.Add((h << 32) + 5);
+    std::vector<RoaringBitmap> rhs(16);
+    std::vector<const RoaringBitmap*> inputs = {&shifted_lhs};
+    for (size_t i = 0; i < 16; i++) {
+      rhs[i].Add(((static_cast<uint64_t>(i) + 1) << 32) + 5);
+      inputs.push_back(&rhs[i]);
+    }
+    uint64_t alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
+    EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kAndOr, inputs), 0U);
+    EXPECT_EQ(RMTestAllocCalls().load(std::memory_order_relaxed) - alloc_before, 0U);
+    EXPECT_EQ(GetLastOpCardVisitStats().lhs_shard_visits, 0U);
+    EXPECT_EQ(BitmapMultiOpCard(BitmapOpType::kDiff, inputs), shifted_lhs.Cardinality());
+    EXPECT_EQ(GetLastOpCardVisitStats().lhs_shard_visits, 0U);
+  }
+}

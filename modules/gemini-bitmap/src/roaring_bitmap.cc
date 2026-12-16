@@ -269,22 +269,8 @@ void RoaringBitmap::FlipSorted(const std::vector<uint64_t>& offsets) {
   }
 
   auto gallop_shard = [&](uint32_t start_pos, uint32_t target) -> uint32_t {
-    if (start_pos >= high_size_ || high_shards_[start_pos].high32 >= target) return start_pos;
-    uint32_t step = 1;
-    uint32_t lo = start_pos;
-    uint32_t hi = start_pos + step;
-    while (hi < high_size_ && high_shards_[hi].high32 < target) {
-      lo = hi;
-      step <<= 1;
-      hi = (step > high_size_ - start_pos) ? high_size_ : (start_pos + step);
-    }
-    if (hi > high_size_) hi = high_size_;
-    while (lo < hi) {
-      uint32_t mid = lo + ((hi - lo) >> 1);
-      if (high_shards_[mid].high32 < target) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo;
+    return GallopLowerBoundIndex(start_pos, high_size_, target,
+                                 [&](uint32_t i) { return high_shards_[i].high32; });
   };
 
   uint32_t shard_pos = 0;
@@ -366,6 +352,9 @@ int64_t RoaringBitmap::UpdateRange(uint64_t start, uint64_t end, bool flip) {
     if (delta < 0) total_card_ -= static_cast<uint64_t>(-delta);
     else total_card_ += static_cast<uint64_t>(delta);
     return delta;
+  }
+  if (!flip && (end - start) < UINT64_MAX && RangeCardinality(start, end) == (end - start) + 1ULL) {
+    return 0;
   }
   int64_t delta = 0;
   MergeShards([&](auto apply) {

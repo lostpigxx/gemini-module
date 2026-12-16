@@ -770,6 +770,7 @@ uint32_t Container::AddRange(uint16_t start, uint16_t end) {
   }
   if (start == 0 && end == 65535) {
     uint32_t old_card = Cardinality();
+    if (old_card == kContainerMaxCard) return 0;
     Destroy();
     Run16 full{0, 65535};
     *this = MakeRunFromRuns(&full, 1, kContainerMaxCard);
@@ -778,6 +779,7 @@ uint32_t Container::AddRange(uint16_t start, uint16_t end) {
   if (type == ContainerType::kBitset) {
     auto* bc = AsBitset();
     uint32_t added = BitsetSetRangeWords(bc->words, start, end);
+    if (added == 0) return 0;
     bc->card += added;
     if (bc->card == kContainerMaxCard) {
       Destroy();
@@ -788,6 +790,10 @@ uint32_t Container::AddRange(uint16_t start, uint16_t end) {
   }
   if (type == ContainerType::kRun) {
     auto* rc = AsRun();
+    uint16_t cover_idx = RunLowerBoundEnd(rc, start);
+    if (cover_idx < rc->n_runs && rc->runs[cover_idx].start <= start && rc->runs[cover_idx].End() >= end) {
+      return 0;
+    }
     uint32_t old_card = rc->card;
     std::vector<Run16> merged;
     merged.reserve(rc->n_runs + 1);
@@ -865,6 +871,7 @@ uint32_t Container::RemoveRange(uint16_t start, uint16_t end) {
     case ContainerType::kBitset: {
       auto* bc = AsBitset();
       uint32_t removed = BitsetClearRangeWords(bc->words, start, end);
+      if (removed == 0) return 0;
       bc->card -= removed;
       if (bc->card == 0) {
         Destroy();
@@ -902,6 +909,7 @@ uint32_t Container::RemoveRange(uint16_t start, uint16_t end) {
       }
       uint32_t new_card = 0;
       for (const auto& r : out) new_card += r.Card();
+      if (new_card == old_card) return 0;
       if (new_card == 0) {
         Destroy();
       } else {

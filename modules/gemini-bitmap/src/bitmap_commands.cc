@@ -1170,12 +1170,11 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
     }
   } else if (chunk.reset || !chunk.records.empty()) {
-    ApplyDecodedBitmapChunk(bm, &chunk);
-    if (bm->Empty()) {
+    modified = ApplyDecodedBitmapChunk(bm, &chunk);
+    if (modified && bm->Empty()) {
       RedisModule_DeleteKey(key);
       deleted = true;
     }
-    modified = true;
   }
 
   RedisModule_CloseKey(key);

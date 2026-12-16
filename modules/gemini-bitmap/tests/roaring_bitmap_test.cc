@@ -770,3 +770,99 @@ TEST(RoaringBitmapTest, LargeShardIntegerBoundariesReverseAndWireHeader) {
     DestroyBitmap(bm);
   }
 }
+
+TEST(RoaringBitmapTest, GallopLowerBoundIndexHandlesAbove2Pow31WithoutStepOverflow) {
+  constexpr uint32_t kTwoPow31Plus1 = (1U << 31) + 1U;
+  constexpr uint32_t kTwoPow31Plus2 = (1U << 31) + 2U;
+  constexpr uint32_t kU32Max = 0xFFFFFFFFU;
+
+  for (uint32_t n : {kTwoPow31Plus1, kTwoPow31Plus2, kU32Max}) {
+    uint64_t probes = 0;
+    auto key_at = [&](uint32_t idx) -> uint32_t {
+      probes++;
+      return idx + 1U;
+    };
+
+    // Search for the very last element (value == n, at index n - 1).
+    uint32_t found = GallopLowerBoundIndex(0, n, n, key_at);
+    EXPECT_EQ(found, n - 1U);
+    EXPECT_LE(probes, 80U);
+
+    // Search past end (using uint64_t target > max value).
+    probes = 0;
+    uint32_t past = GallopLowerBoundIndex(0, n, static_cast<uint64_t>(n) + 1ULL,
+                                          [&](uint32_t idx) -> uint64_t {
+                                            probes++;
+                                            return static_cast<uint64_t>(idx) + 1ULL;
+                                          });
+    EXPECT_EQ(past, n);
+    EXPECT_LE(probes, 80U);
+  }
+}
+
+TEST(RoaringBitmapTest, ApplyDecodedBitmapChunkReportsModifiedAccurately) {
+  RoaringBitmap bm;
+  bm.Add(7);
+  bm.Add((3ULL << 32) + 11);
+
+  // Build non-reset chunk containing only already-present bit 7.
+  auto make_chunk = [](const RoaringBitmap& src, bool reset) {
+    auto chunks = EncodeBitmapChunks(src, 65536);
+    EXPECT_EQ(chunks.size(), 1U);
+    std::string c = chunks[0];
+    c[5] = reset ? 0x01 : 0x00;
+    return c;
+  };
+
+  // 1. Duplicate append (subset of existing): must return false and preserve object untouched.
+  {
+    RoaringBitmap sub;
+    sub.Add(7);
+    std::string raw = make_chunk(sub, false);
+    DecodedBitmapChunk chunk;
+    ASSERT_TRUE(DecodeBitmapChunk(raw.data(), raw.size(), &chunk));
+    size_t mem_before = bm.MemoryUsage();
+    EXPECT_FALSE(ApplyDecodedBitmapChunk(&bm, &chunk));
+    EXPECT_EQ(bm.Cardinality(), 2U);
+    EXPECT_EQ(bm.MemoryUsage(), mem_before);
+  }
+
+  // 2. Partial new append (7 already present, 8 new): must return true and merge bit 8.
+  {
+    RoaringBitmap part;
+    part.Add(7);
+    part.Add(8);
+    std::string raw = make_chunk(part, false);
+    DecodedBitmapChunk chunk;
+    ASSERT_TRUE(DecodeBitmapChunk(raw.data(), raw.size(), &chunk));
+    EXPECT_TRUE(ApplyDecodedBitmapChunk(&bm, &chunk));
+    EXPECT_EQ(bm.Cardinality(), 3U);
+    EXPECT_TRUE(bm.Contains(8));
+  }
+
+  // 3. Reset non-empty chunk: must return true and replace content.
+  {
+    RoaringBitmap repl;
+    repl.Add(42);
+    std::string raw = make_chunk(repl, true);
+    DecodedBitmapChunk chunk;
+    ASSERT_TRUE(DecodeBitmapChunk(raw.data(), raw.size(), &chunk));
+    EXPECT_TRUE(ApplyDecodedBitmapChunk(&bm, &chunk));
+    EXPECT_EQ(bm.Cardinality(), 1U);
+    EXPECT_TRUE(bm.Contains(42));
+    EXPECT_FALSE(bm.Contains(7));
+  }
+
+  // 4. Reset empty chunk on existing bitmap: returns true and empties bitmap;
+  //    applying again on empty bitmap returns false.
+  {
+    RoaringBitmap empty;
+    std::string raw = make_chunk(empty, true);
+    DecodedBitmapChunk c1, c2;
+    ASSERT_TRUE(DecodeBitmapChunk(raw.data(), raw.size(), &c1));
+    ASSERT_TRUE(DecodeBitmapChunk(raw.data(), raw.size(), &c2));
+    EXPECT_TRUE(ApplyDecodedBitmapChunk(&bm, &c1));
+    EXPECT_TRUE(bm.Empty());
+    EXPECT_FALSE(ApplyDecodedBitmapChunk(&bm, &c2));
+  }
+}
