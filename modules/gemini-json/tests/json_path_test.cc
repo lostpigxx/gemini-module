@@ -1083,3 +1083,52 @@ TEST(PathEvalTest, Depth128LeafAddressableAnd129Rejected) {
   for (int i = 0; i < 65; i++) rec_over += "..a";  // 130 non-root segments
   EXPECT_NE(ParsePath(rec_over).error, nullptr);
 }
+
+TEST(PathEvalTest, StandardFunctionsFollowIRegexpWhileTildeKeepsAnchors) {
+  auto* arr = Parse(R"(["book","$5","USD","^caret"])");
+  ASSERT_NE(arr, nullptr);
+
+  // RFC 9485 I-Regexp: '$' and '^' are ordinary literal characters in search()/match()
+  auto r_dollar = ParsePath(R"($[?(search(@, "$"))])");
+  ASSERT_EQ(r_dollar.error, nullptr);
+  auto m_dollar = EvaluatePath(r_dollar.path, arr);
+  ASSERT_EQ(m_dollar.size(), 1u);
+  EXPECT_EQ(m_dollar[0].value->GetString(), "$5");
+
+  auto r_caret = ParsePath(R"($[?(search(@, "^"))])");
+  ASSERT_EQ(r_caret.error, nullptr);
+  auto m_caret = EvaluatePath(r_caret.path, arr);
+  ASSERT_EQ(m_caret.size(), 1u);
+  EXPECT_EQ(m_caret[0].value->GetString(), "^caret");
+
+  // Extended =~ keeps ERE anchors (^ / $)
+  auto r_tilde_end = ParsePath(R"($[?(@ =~ /5$/)])");
+  ASSERT_EQ(r_tilde_end.error, nullptr);
+  auto m_tilde_end = EvaluatePath(r_tilde_end.path, arr);
+  ASSERT_EQ(m_tilde_end.size(), 1u);
+  EXPECT_EQ(m_tilde_end[0].value->GetString(), "$5");
+
+  auto r_tilde_start = ParsePath(R"($[?(@ =~ /^USD$/)])");
+  ASSERT_EQ(r_tilde_start.error, nullptr);
+  auto m_tilde_start = EvaluatePath(r_tilde_start.path, arr);
+  ASSERT_EQ(m_tilde_start.size(), 1u);
+  EXPECT_EQ(m_tilde_start[0].value->GetString(), "USD");
+
+  JsonValue::Destroy(arr);
+
+  // RFC 9485 Section 5.3: I-Regexp '.' excludes LF (\n) and CR (\r), still matches U+0000
+  auto* dots = JsonValue::CreateArray();
+  dots->ArrayAppend(JsonValue::CreateString("axb", 3));
+  dots->ArrayAppend(JsonValue::CreateString("a\0b", 3));
+  dots->ArrayAppend(JsonValue::CreateString("a\nb", 3));
+  dots->ArrayAppend(JsonValue::CreateString("a\rb", 3));
+
+  auto r_dot = ParsePath(R"($[?(match(@, "a.b"))])");
+  ASSERT_EQ(r_dot.error, nullptr);
+  auto m_dot = EvaluatePath(r_dot.path, dots);
+  ASSERT_EQ(m_dot.size(), 2u);
+  EXPECT_EQ(m_dot[0].value->GetString(), "axb");
+  EXPECT_EQ(m_dot[1].value->GetString(), std::string("a\0b", 3));
+
+  JsonValue::Destroy(dots);
+}

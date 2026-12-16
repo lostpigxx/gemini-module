@@ -5269,15 +5269,30 @@ if {[file exists $json_so_p61]} {
         error "Expected JSON indexing failure counter >= 1, got $info1"
       }
 
-      # Also update title while still over limit; index retains stale entry until recovery
+      # Also update title while still over limit; index retains stale entry until recovery.
+      # Wait past the initial fast-retry window (>30 JSON.GET retries) to verify sustained
+      # indefinite backoff retry without dropping the pending key.
       redis_command $jfd JSON.SET doc:1 {$.title} {"autumn"}
       set r_stale [redis_command $jfd FT.SEARCH limidx summer NOCONTENT]
       if {[lindex $r_stale 0] != 1} { error "Expected stale index preserved while over limit: $r_stale" }
 
-      # Restore reply byte limit; background retry must re-index the updated document
+      set saw_sustained 0
+      for {set w 0} {$w < 40} {incr w} {
+        set lim_cmdstats [redis_command $jfd INFO commandstats]
+        if {[regexp -nocase {cmdstat_json\.get:calls=(\d+)} $lim_cmdstats -> gcalls] && $gcalls >= 30} {
+          set saw_sustained 1
+          break
+        }
+        after 100
+      }
+      if {!$saw_sustained} {
+        error "Expected sustained retry attempts (>=30 JSON.GET calls) while over limit"
+      }
+
+      # Restore reply byte limit with NO additional write; background retry must re-index automatically
       redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 67108864
       set recovered 0
-      for {set w 0} {$w < 30} {incr w} {
+      for {set w 0} {$w < 40} {incr w} {
         set r_new [redis_command $jfd FT.SEARCH limidx autumn NOCONTENT]
         set r_old [redis_command $jfd FT.SEARCH limidx summer NOCONTENT]
         set r_body [redis_command $jfd FT.SEARCH limidx sunshine NOCONTENT]
@@ -5285,7 +5300,7 @@ if {[file exists $json_so_p61]} {
           set recovered 1
           break
         }
-        after 50
+        after 100
       }
       if {!$recovered} {
         error "Document was not re-indexed after restoring max-reply-bytes"

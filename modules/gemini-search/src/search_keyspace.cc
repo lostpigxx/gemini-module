@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -18,6 +19,7 @@ static bool g_is_aof_loading = false;
 using PendingJsonWrites = std::map<std::weak_ptr<IndexEntry>, std::unordered_set<std::string>, std::owner_less<>>;
 static PendingJsonWrites g_aof_dirty_json_keys;
 static std::unordered_map<std::string, int> g_pending_json_key_retries;
+static std::deque<std::string> g_pending_json_key_retry_order;
 static bool g_json_key_retry_timer_armed = false;
 
 static void ScheduleJsonKeyRetry(RedisModuleCtx* ctx, const std::string& key_name);
@@ -480,8 +482,22 @@ static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   g_json_key_retry_timer_armed = false;
   if (g_pending_json_key_retries.empty() || !ctx) return;
 
-  std::unordered_map<std::string, int> batch;
-  batch.swap(g_pending_json_key_retries);
+  // Process up to kMaxJsonRetryBatch keys per tick in FIFO round-robin order so
+  // large backlogs stay bounded on the main thread without starving any key, and
+  // keep deferred keys scheduled indefinitely with capped backoff until deleted,
+  // overwritten, or readable again.
+  constexpr size_t kMaxJsonRetryBatch = 64;
+  std::vector<std::pair<std::string, int>> slice;
+  slice.reserve(std::min(g_pending_json_key_retries.size(), kMaxJsonRetryBatch));
+  while (!g_pending_json_key_retry_order.empty() && slice.size() < kMaxJsonRetryBatch) {
+    std::string key = std::move(g_pending_json_key_retry_order.front());
+    g_pending_json_key_retry_order.pop_front();
+    auto it = g_pending_json_key_retries.find(key);
+    if (it == g_pending_json_key_retries.end()) continue;
+    slice.emplace_back(std::move(key), it->second);
+    g_pending_json_key_retries.erase(it);
+  }
+  const bool has_remaining_backlog = !g_pending_json_key_retries.empty();
 
   RedisModule_SelectDb(ctx, 0);
   std::vector<std::shared_ptr<IndexEntry>> json_indices;
@@ -495,8 +511,7 @@ static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
     }
   }
 
-  int min_attempts = 300;
-  for (const auto& [key_name, attempts] : batch) {
+  for (const auto& [key_name, attempts] : slice) {
     bool exists = false;
     GetKeyAbsExpireMs(ctx, key_name, &exists);
     if (!exists) {
@@ -518,15 +533,26 @@ static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
         still_deferred = true;
       }
     }
-    if (still_deferred && attempts < 300) {
-      int next_attempts = attempts + 1;
-      g_pending_json_key_retries[key_name] = next_attempts;
-      if (next_attempts < min_attempts) min_attempts = next_attempts;
+    if (still_deferred) {
+      int next_attempts = (attempts < 1000) ? (attempts + 1) : 1000;
+      auto [it, inserted] = g_pending_json_key_retries.emplace(key_name, next_attempts);
+      if (inserted) {
+        g_pending_json_key_retry_order.push_back(key_name);
+      } else {
+        it->second = next_attempts;
+      }
     }
   }
 
   if (!g_pending_json_key_retries.empty() && RedisModule_CreateTimer) {
-    mstime_t delay = (min_attempts < 25) ? 20 : ((min_attempts < 75) ? 100 : 500);
+    int min_attempts = 1000;
+    for (const auto& [k, a] : g_pending_json_key_retries) {
+      if (a < min_attempts) min_attempts = a;
+    }
+    mstime_t delay = has_remaining_backlog
+                         ? 20
+                         : ((min_attempts < 25) ? 20
+                                                : ((min_attempts < 75) ? 100 : 500));
     g_json_key_retry_timer_armed = true;
     RedisModule_CreateTimer(ctx, delay, JsonKeyRetryTimerCallback, nullptr);
   }
@@ -534,7 +560,12 @@ static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
 
 static void ScheduleJsonKeyRetry(RedisModuleCtx* ctx, const std::string& key_name) {
   if (!ctx || !RedisModule_CreateTimer) return;
-  g_pending_json_key_retries[key_name] = 0;
+  auto [it, inserted] = g_pending_json_key_retries.emplace(key_name, 0);
+  if (inserted) {
+    g_pending_json_key_retry_order.push_back(key_name);
+  } else {
+    it->second = 0;
+  }
   if (!g_json_key_retry_timer_armed) {
     g_json_key_retry_timer_armed = true;
     RedisModule_CreateTimer(ctx, 20, JsonKeyRetryTimerCallback, nullptr);

@@ -161,7 +161,7 @@ struct RegexCharClass {
 };
 
 struct NfaState {
-  enum class Op : uint8_t { kChar, kAny, kClass, kSplit, kAnchorStart, kAnchorEnd, kMatch };
+  enum class Op : uint8_t { kChar, kAny, kAnyNoCrLf, kClass, kSplit, kAnchorStart, kAnchorEnd, kMatch };
   Op op = Op::kSplit;
   uint32_t ch = 0;
   int out1 = -1;
@@ -277,6 +277,9 @@ struct CompiledRegex {
           matched = (folded == st.ch);
         } else if (st.op == NfaState::Op::kAny) {
           matched = true;
+        } else if (st.op == NfaState::Op::kAnyNoCrLf) {
+          // RFC 9485 Section 5.3: I-Regexp '.' matches any char except LF (U+000A) and CR (U+000D).
+          matched = (cp != '\n' && cp != '\r');
         } else if (st.op == NfaState::Op::kClass) {
           matched = classes[st.class_idx].Matches(cp);
         }
@@ -656,6 +659,7 @@ struct NfaCompiler {
   std::string_view pat;
   size_t pos = 0;
   bool icase = false;
+  bool i_regexp = false;
   int paren_depth = 0;
   CompiledRegex* out = nullptr;
   bool ok = true;
@@ -814,12 +818,12 @@ struct NfaCompiler {
     if (c == '.') {
       ++pos;
       NfaState st;
-      st.op = NfaState::Op::kAny;
+      st.op = i_regexp ? NfaState::Op::kAnyNoCrLf : NfaState::Op::kAny;
       int id = AddState(st);
       if (!ok) return {};
       return {id, {{id, false}}};
     }
-    if (c == '^') {
+    if (!i_regexp && c == '^') {
       ++pos;
       NfaState st;
       st.op = NfaState::Op::kAnchorStart;
@@ -827,7 +831,7 @@ struct NfaCompiler {
       if (!ok) return {};
       return {id, {{id, false}}};
     }
-    if (c == '$') {
+    if (!i_regexp && c == '$') {
       ++pos;
       NfaState st;
       st.op = NfaState::Op::kAnchorEnd;
@@ -997,7 +1001,7 @@ struct NfaCompiler {
 }  // namespace
 
 static bool CompileRegexFromString(PathParser& p, std::string pat, bool anchor_full, bool icase,
-                                   std::shared_ptr<const CompiledRegex>& out_re) {
+                                   bool i_regexp, std::shared_ptr<const CompiledRegex>& out_re) {
   if (++p.regexes > 4) {
     p.error = "too many regexes in JSONPath";
     return false;
@@ -1018,6 +1022,7 @@ static bool CompileRegexFromString(PathParser& p, std::string pat, bool anchor_f
   NfaCompiler compiler;
   compiler.pat = pat;
   compiler.icase = icase;
+  compiler.i_regexp = i_regexp;
   compiler.out = compiled.get();
   NfaFrag frag = compiler.ParseAlt();
   if (!compiler.ok || compiler.pos != pat.size()) {
@@ -1112,7 +1117,7 @@ static bool ParseFilterFuncCall(PathParser& p, std::string_view fname, FilterOpe
       return false;
     }
     if (!CompileRegexFromString(p, pat_arg.literal.str_val, fk == FilterFuncKind::kMatch,
-                                false, out.compiled_regex)) {
+                                false, /*i_regexp=*/true, out.compiled_regex)) {
       return false;
     }
   }
@@ -1227,7 +1232,7 @@ static bool ParseRegexPattern(PathParser& p, std::string& pattern, bool& icase,
     return false;
   }
 
-  return CompileRegexFromString(p, pattern, false, icase, out_re);
+  return CompileRegexFromString(p, pattern, false, icase, /*i_regexp=*/false, out_re);
 }
 
 static int32_t ParseFilterOr(PathParser& p, std::vector<FilterNode>& nodes, int depth);

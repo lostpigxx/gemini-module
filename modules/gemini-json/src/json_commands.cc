@@ -249,6 +249,85 @@ static void PruneAndSortMatchesForMutation(std::vector<PathMatch>& matches) {
   });
 }
 
+// Same as PruneAndSortMatchesForMutation, except when `patch_is_object` is true
+// matched objects are patched in place rather than replaced wholesale, so only
+// descendants of matched non-object containers (arrays) are pruned while nested
+// matched objects are preserved and processed deepest-first.
+static void PruneAndSortMatchesForMerge(std::vector<PathMatch>& matches, bool patch_is_object) {
+  if (!patch_is_object) {
+    PruneAndSortMatchesForMutation(matches);
+    return;
+  }
+  if (matches.size() <= 1) return;
+
+  std::unordered_set<const JsonValue*> pruned_parents;
+  std::vector<const JsonValue*> stack;
+  for (const auto& m : matches) {
+    const JsonValue* v = m.value;
+    if (v && v->IsArray() && pruned_parents.insert(v).second) {
+      stack.push_back(v);
+    }
+  }
+  const bool any_replaced_container = !pruned_parents.empty();
+
+  while (!stack.empty()) {
+    const JsonValue* cur = stack.back();
+    stack.pop_back();
+    if (cur->IsArray()) {
+      if (cur->IsTypedArray()) continue;
+      for (uint32_t i = 0; i < cur->ArrayLen(); i++) {
+        const JsonValue* c = cur->ArrayGet(i);
+        if (c && (c->IsArray() || c->IsObject()) && pruned_parents.insert(c).second) {
+          stack.push_back(c);
+        }
+      }
+    } else if (cur->IsObject()) {
+      for (uint32_t i = 0; i < cur->ObjectLen(); i++) {
+        const JsonValue* c = cur->ObjectValueAt(i);
+        if (c && (c->IsArray() || c->IsObject()) && pruned_parents.insert(c).second) {
+          stack.push_back(c);
+        }
+      }
+    }
+  }
+
+  std::unordered_set<MatchLocKey, MatchLocHash> seen;
+  seen.reserve(matches.size());
+  std::vector<PathMatch> filtered;
+  filtered.reserve(matches.size());
+  for (auto& m : matches) {
+    if (!m.value) continue;
+    if (any_replaced_container && m.parent && pruned_parents.count(m.parent)) continue;
+    if (!seen.insert(MakeMatchLoc(m)).second) continue;
+    filtered.push_back(std::move(m));
+  }
+  matches.swap(filtered);
+
+  std::sort(matches.begin(), matches.end(), [](const PathMatch& a, const PathMatch& b) {
+    if (a.depth != b.depth) return a.depth > b.depth;
+    if (a.parent != b.parent) return a.parent < b.parent;
+    if (a.parent && a.parent->IsArray()) return a.array_index > b.array_index;
+    if (a.has_object_key != b.has_object_key) return a.has_object_key < b.has_object_key;
+    return a.object_key < b.object_key;
+  });
+}
+
+enum class UnmatchedSetOutcome : uint8_t {
+  kReturnNull,
+  kErrArrayOutOfRange,
+  kErrWrongStaticPath,
+};
+
+// Shared RedisJSON v8.12.0 path classification when JSON.SET / JSON.MSET
+// finds no matching target and cannot create a leaf key.
+static UnmatchedSetOutcome ClassifyUnmatchedSetPath(const JsonPath& path) {
+  if (!path.is_simple) return UnmatchedSetOutcome::kErrWrongStaticPath;
+  if (path.segments.size() >= 2 && path.segments.back().type == PathSegType::kIndex) {
+    return UnmatchedSetOutcome::kErrArrayOutOfRange;
+  }
+  return UnmatchedSetOutcome::kReturnNull;
+}
+
 static size_t CalcDepth(const JsonValue* v, int depth = 0) {
   if (!v || depth > kMaxJsonDepth) return 0;
   size_t max_child = 0;
@@ -422,6 +501,11 @@ static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       return RedisModule_ReplyWithSimpleString(ctx, "OK");
     }
 
+    if (nx && !path.is_simple) {
+      JsonValue::Destroy(new_val);
+      return RedisModule_ReplyWithError(ctx, "ERR wrong static path");
+    }
+
     EvalBudget budget;
     budget.read_only = true;
     auto matches = EvaluatePath(path, existing, budget);
@@ -465,11 +549,14 @@ static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         if (depth_exceeded) {
           return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
         }
-        if (path.segments.size() >= 2 && path.segments.back().type == PathSegType::kIndex) {
-          return RedisModule_ReplyWithError(
-              ctx, path.is_simple ? "ERR array index out of range" : "ERR wrong static path");
+        switch (ClassifyUnmatchedSetPath(path)) {
+          case UnmatchedSetOutcome::kErrWrongStaticPath:
+            return RedisModule_ReplyWithError(ctx, "ERR wrong static path");
+          case UnmatchedSetOutcome::kErrArrayOutOfRange:
+            return RedisModule_ReplyWithError(ctx, "ERR array index out of range");
+          case UnmatchedSetOutcome::kReturnNull:
+            return RedisModule_ReplyWithNull(ctx);
         }
-        return RedisModule_ReplyWithNull(ctx);
       }
     }
 
@@ -555,14 +642,23 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   // Multiple paths:
+  // Deduplicate repeated path arguments (preserving first-seen order) so the
+  // resulting JSON object never emits duplicate keys (e.g. JSON.GET k .a .a).
   // - All legacy paths: { path: value, ... } (or error if a requested path is missing)
   // - All JSONPath or mixed: { path: [matches...], ... }
-  std::vector<std::vector<const JsonValue*>> all_ptrs(path_args.size());
-  std::vector<NamedMatchList> lists(path_args.size());
+  std::vector<std::string_view> unique_paths;
+  unique_paths.reserve(path_args.size());
+  std::unordered_set<std::string_view> seen_paths;
+  seen_paths.reserve(path_args.size());
+  for (std::string_view p : path_args) {
+    if (seen_paths.insert(p).second) unique_paths.push_back(p);
+  }
+  std::vector<std::vector<const JsonValue*>> all_ptrs(unique_paths.size());
+  std::vector<NamedMatchList> lists(unique_paths.size());
   bool all_legacy = true;
-  for (size_t idx = 0; idx < path_args.size(); idx++) {
+  for (size_t idx = 0; idx < unique_paths.size(); idx++) {
     const char* err = nullptr;
-    const JsonPath* path = ParsePathCached(path_args[idx], &err);
+    const JsonPath* path = ParsePathCached(unique_paths[idx], &err);
     if (!path) {
       return ReplyPathError(ctx, err);
     }
@@ -571,18 +667,18 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
     all_ptrs[idx].reserve(matches.size());
     for (const auto& m : matches) all_ptrs[idx].push_back(m.value);
-    lists[idx] = {path_args[idx], all_ptrs[idx].data(), all_ptrs[idx].size()};
+    lists[idx] = {unique_paths[idx], all_ptrs[idx].data(), all_ptrs[idx].size()};
   }
   std::string json;
   if (all_legacy) {
     std::vector<NamedValue> values;
-    values.reserve(path_args.size());
-    for (size_t idx = 0; idx < path_args.size(); idx++) {
+    values.reserve(unique_paths.size());
+    for (size_t idx = 0; idx < unique_paths.size(); idx++) {
       if (all_ptrs[idx].empty()) {
-        std::string msg = "ERR Path '" + std::string(path_args[idx]) + "' does not exist";
+        std::string msg = "ERR Path '" + std::string(unique_paths[idx]) + "' does not exist";
         return RedisModule_ReplyWithError(ctx, msg.c_str());
       }
-      values.push_back({path_args[idx], all_ptrs[idx][0]});
+      values.push_back({unique_paths[idx], all_ptrs[idx][0]});
     }
     json = JsonSerializeObjectOfValues(values.data(), values.size(), opts);
   } else {
@@ -823,10 +919,14 @@ static int CmdArrIndex(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) 
 
   auto FindIndex = [&](JsonValue* arr_val) -> long long {
     int64_t len = static_cast<int64_t>(arr_val->ArrayLen());
+    if (len == 0) return -1;
+    // RedisJSON v8.12.0: clamp start to [0, len - 1] on non-empty arrays;
+    // stop == 0 (omitted or explicit) means end of array (len).
     int64_t s = start_arg < 0 ? start_arg + len : start_arg;
-    // RedisJSON v8.12.0: stop == 0 (omitted or explicit) means end of array.
-    int64_t e = (!stop_set || stop_arg == 0) ? len : (stop_arg < 0 ? stop_arg + len : stop_arg);
     if (s < 0) s = 0;
+    if (s >= len) s = len - 1;
+    int64_t e = (!stop_set || stop_arg == 0) ? len : (stop_arg < 0 ? stop_arg + len : stop_arg);
+    if (e < 0) e = 0;
     if (e > len) e = len;
     if (arr_val->IsIntArray()) {
       if (search_val->Type() != JsonType::kInteger && search_val->Type() != JsonType::kNumber) {
@@ -1202,26 +1302,30 @@ static int CmdArrTrim(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
 
-  auto TrimResolved = [&](JsonValue* arr) {
+  auto TrimResolved = [&](JsonValue* arr) -> bool {
     int64_t len = static_cast<int64_t>(arr->ArrayLen());
+    if (len == 0) return false;
     int64_t s = start_arg < 0 ? start_arg + len : start_arg;
     int64_t e = stop_arg < 0 ? stop_arg + len : stop_arg;
     if (s < 0) s = 0;
     if (e < 0 || s >= len || s > e) {
       arr->Clear();
-    } else {
-      if (e >= len) e = len - 1;
-      arr->ArrayTrim(static_cast<uint32_t>(s), static_cast<uint32_t>(e));
+      return true;
     }
+    if (e >= len) e = len - 1;
+    if (s == 0 && e == len - 1) return false;
+    arr->ArrayTrim(static_cast<uint32_t>(s), static_cast<uint32_t>(e));
+    return true;
   };
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsArray())
       return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
     auto* arr = matches[0].value;
-    TrimResolved(arr);
-    NotifyJsonEvent(ctx, "json.arrtrim", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    if (TrimResolved(arr)) {
+      NotifyJsonEvent(ctx, "json.arrtrim", argv[1]);
+      RedisModule_ReplicateVerbatim(ctx);
+    }
     return RedisModule_ReplyWithLongLong(ctx, arr->ArrayLen());
   }
 
@@ -1243,11 +1347,10 @@ static int CmdArrTrim(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       new_lens[idx] = it->second;
       continue;
     }
-    TrimResolved(m.value);
+    if (TrimResolved(m.value)) changed = true;
     long long nlen = static_cast<long long>(m.value->ArrayLen());
     done_locs.emplace(std::move(loc), nlen);
     new_lens[idx] = nlen;
-    changed = true;
   }
 
   RedisModule_ReplyWithArray(ctx, matches.size());
@@ -2042,11 +2145,15 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       if (!TryCreateAtLeafKey(path, doc.root.get(), value.get(), budget, &exceeded)) {
         if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
         if (exceeded) return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
-        if (path.segments.size() >= 2 && path.segments.back().type == PathSegType::kIndex) {
-          return RedisModule_ReplyWithError(
-              ctx, path.is_simple ? "ERR array index out of range" : "ERR wrong static path");
+        switch (ClassifyUnmatchedSetPath(path)) {
+          case UnmatchedSetOutcome::kErrWrongStaticPath:
+            return RedisModule_ReplyWithError(ctx, "ERR wrong static path");
+          case UnmatchedSetOutcome::kErrArrayOutOfRange:
+            return RedisModule_ReplyWithError(ctx, "ERR array index out of range");
+          case UnmatchedSetOutcome::kReturnNull:
+            // Roll back all staged documents atomically without committing.
+            return RedisModule_ReplyWithNull(ctx);
         }
-        return RedisModule_ReplyWithError(ctx, "ERR path does not exist or cannot be created");
       }
       value.release();
       continue;
@@ -2089,19 +2196,21 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 }
 
 // --- JSON.MERGE (RFC 7396) ---
-static void MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*/,
+static bool MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*/,
                        PathMatch& match, RedisModuleKey* key) {
   if (!patch->IsObject()) {
     auto* cloned = patch->Clone();
+    if (!cloned) return false;
     if (match.parent) {
       match.value = SetAtMatch(match, cloned);
     } else {
       RedisModule_ModuleTypeSetValue(key, JsonModuleType, cloned);
       match.value = cloned;
     }
-    return;
+    return true;
   }
 
+  bool modified = false;
   if (!target->IsObject()) {
     auto* new_obj = JsonValue::CreateObject();
     if (match.parent) {
@@ -2112,7 +2221,8 @@ static void MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*
       match.value = new_obj;
     }
     target = new_obj;
-    if (!target) return;
+    if (!target) return false;
+    modified = true;
   }
 
   for (uint32_t i = 0; i < patch->ObjectLen(); i++) {
@@ -2120,7 +2230,7 @@ static void MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*
     auto* pv = patch->ObjectValueAt(i);
 
     if (pv->IsNull()) {
-      target->ObjectDelete(pk);
+      if (target->ObjectDelete(pk)) modified = true;
     } else {
       auto* existing = target->ObjectGet(pk);
       if (existing) {
@@ -2129,16 +2239,21 @@ static void MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*
         child_match.parent = target;
         child_match.object_key = std::string(pk);
         child_match.has_object_key = true;
-        MergePatch(existing, pv, target, child_match, key);
+        if (MergePatch(existing, pv, target, child_match, key)) modified = true;
       } else {
         auto* cloned = pv->Clone();
         if (cloned) {
           StripNullKeys(cloned);
-          target->ObjectSet(pk.data(), static_cast<uint32_t>(pk.size()), cloned);
+          if (target->ObjectSet(pk.data(), static_cast<uint32_t>(pk.size()), cloned)) {
+            modified = true;
+          } else {
+            JsonValue::Destroy(cloned);
+          }
         }
       }
     }
   }
+  return modified;
 }
 
 static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
@@ -2206,7 +2321,7 @@ static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR path does not exist");
   }
 
-  PruneAndSortMatchesForMutation(matches);
+  PruneAndSortMatchesForMerge(matches, patch->IsObject());
   int patch_depth = static_cast<int>(CalcDepth(patch));
   for (const auto& m : matches) {
     if (m.depth + patch_depth > kMaxJsonDepth) {
@@ -2214,13 +2329,16 @@ static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
     }
   }
+  bool changed = false;
   for (auto& m : matches) {
-    MergePatch(m.value, patch, m.parent, m, key);
+    if (MergePatch(m.value, patch, m.parent, m, key)) changed = true;
   }
 
   JsonValue::Destroy(patch);
-  NotifyJsonEvent(ctx, "json.merge", argv[1]);
-  RedisModule_ReplicateVerbatim(ctx);
+  if (changed) {
+    NotifyJsonEvent(ctx, "json.merge", argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 

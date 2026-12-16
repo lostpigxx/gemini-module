@@ -52,7 +52,7 @@
 
 ### 2.4 JSONPath 与 RFC 9535 过滤引擎
 - **路径缓存**：所有 `JSON.*` 命令统一通过 `ParsePathCached` 复用解析后的 `JsonPath` AST，热路径解析开销接近零。
-- **正则预编译**：Filter 中的正则模式在解析阶段一次性 `regcomp` 为 RAII `CompiledRegex`（`std::shared_ptr`），求值期直接 `regexec`。
+- **正则预编译（Thompson NFA）**：Filter 中的正则模式在解析阶段一次性编译为二进制安全、UTF-8 感知、线性时间（防 ReDoS）的 RAII Thompson NFA（`CompiledRegex` / `std::shared_ptr`），正确处理内嵌 `U+0000` 字符。标准函数 `match()` / `search()` 按 RFC 9485 I-Regexp 解析（`^` 与 `$` 为普通字面字符，`.` 排除 `\n` 与 `\r`，`match()` 隐式全串匹配、`search()` 子串匹配）；扩展运算符 `=~` 保留 ERE 锚点（`^`/`$`）与任意字符 `.` 语义。
 - **RFC 9535 函数**：支持 `length()`、`count()`、`match()`、`search()`，可与比较运算及 `&&`/`||`/`!` 任意组合。
 - **DoS 求值预算**：对递归下降（`..`）、通配符展开与 Filter 求值步数设置上限，防止畸形路径打挂主线程。
 
