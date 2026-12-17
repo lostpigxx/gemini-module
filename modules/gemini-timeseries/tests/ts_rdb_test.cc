@@ -240,3 +240,290 @@ TEST_F(TsRdbTest, MetadataBeyondLegacyReadLimitsSurvivesRdbAndAof) {
   }
   TimeSeries::Destroy(ts);
 }
+
+TEST_F(TsRdbTest, EmptySourceKeyAndOpenBucketDigestAndStreamingAofBounds) {
+  // 1. Empty string source key vs no source key round-trips cleanly in RDB v2 & AOF v2
+  TimeSeriesOptions o1;
+  TimeSeries* s_none = TimeSeries::Create(o1);
+  TimeSeries* s_empty = TimeSeries::Create(o1);
+  s_empty->SetSourceKey("");
+
+  MockDigest dn, de;
+  DigestTimeSeries(dn.Handle(), s_none);
+  DigestTimeSeries(de.Handle(), s_empty);
+  EXPECT_NE(dn.bytes, de.bytes);
+
+  MockRdbStream stream;
+  RdbSaveTimeSeries(stream.IO(), s_empty);
+  stream.Rewind();
+  auto* rdb_empty = static_cast<TimeSeries*>(RdbLoadTimeSeries(stream.IO(), kTsRdbEncVer));
+  ASSERT_NE(rdb_empty, nullptr);
+  EXPECT_TRUE(rdb_empty->HasSourceKey());
+  EXPECT_EQ(rdb_empty->SourceKey(), "");
+
+  TimeSeries* aof_empty = nullptr;
+  for (const auto& pkt : EncodeTimeSeriesAofChunks(*s_empty, 4096)) {
+    ASSERT_TRUE(ApplyTimeSeriesAofChunk(reinterpret_cast<const uint8_t*>(pkt.data()), pkt.size(), &aof_empty));
+  }
+  ASSERT_NE(aof_empty, nullptr);
+  EXPECT_TRUE(aof_empty->HasSourceKey());
+  EXPECT_EQ(aof_empty->SourceKey(), "");
+
+  TimeSeries::Destroy(aof_empty);
+  TimeSeries::Destroy(rdb_empty);
+  TimeSeries::Destroy(s_empty);
+  TimeSeries::Destroy(s_none);
+
+  // 2. Digest covers open bucket max/min/first/last/m2/twa (Issue #106 #16)
+  TimeSeriesOptions o_max;
+  o_max.retention_ms = 5;
+  o_max.chunk_size_bytes = 48;
+  o_max.encoding = ChunkEncoding::kUncompressed;
+  TimeSeries* t1 = TimeSeries::Create(o_max);
+  TimeSeries* t2 = TimeSeries::Create(o_max);
+  ASSERT_TRUE(t1->AddRule("d", AggType::kMax, 100, 0));
+  ASSERT_TRUE(t2->AddRule("d", AggType::kMax, 100, 0));
+  for (auto [ts_v, v1, v2] : std::vector<std::tuple<int64_t, double, double>>{
+           {1, 7.0, 4.0}, {2, 1.0, 4.0}, {3, 1.0, 1.0}, {11, 1.0, 1.0}}) {
+    ASSERT_EQ(t1->AddSample(ts_v, v1, DuplicatePolicy::kDefault), AddStatus::kOk);
+    ASSERT_EQ(t2->AddSample(ts_v, v2, DuplicatePolicy::kDefault), AddStatus::kOk);
+  }
+  MockDigest dm1, dm2;
+  DigestTimeSeries(dm1.Handle(), t1);
+  DigestTimeSeries(dm2.Handle(), t2);
+  EXPECT_NE(dm1.bytes, dm2.bytes);
+  TimeSeries::Destroy(t1);
+  TimeSeries::Destroy(t2);
+
+  // 3. Streaming AOF splits oversized uncompressed/compressed chunks to <= aof_chunk_bytes (Issue #106 #15)
+  for (ChunkEncoding enc : {ChunkEncoding::kUncompressed, ChunkEncoding::kCompressed}) {
+    TimeSeriesOptions o_big;
+    o_big.chunk_size_bytes = 16384;
+    o_big.encoding = enc;
+    TimeSeries* big = TimeSeries::Create(o_big);
+    for (int i = 0; i < 1025; i++) {
+      ASSERT_EQ(big->AddSample(1000 + i, static_cast<double>(i) * 1.37 + std::sin(i * 0.7), DuplicatePolicy::kDefault),
+                AddStatus::kOk);
+    }
+    size_t max_pkt = 0;
+    size_t pkt_count = 0;
+    TimeSeries* rebuilt = nullptr;
+    StreamTimeSeriesAofChunks(*big, 4096, [&](const char* data, size_t len) {
+      max_pkt = std::max(max_pkt, len);
+      pkt_count++;
+      ASSERT_TRUE(ApplyTimeSeriesAofChunk(reinterpret_cast<const uint8_t*>(data), len, &rebuilt));
+    });
+    ASSERT_NE(rebuilt, nullptr);
+    EXPECT_LE(max_pkt, 4096U);
+    EXPECT_GE(pkt_count, 2U);
+    EXPECT_EQ(rebuilt->TotalSamples(), 1025U);
+    EXPECT_EQ(rebuilt->ChunkCount(), big->ChunkCount());
+
+    // Digest must match AND subsequent appends must succeed
+    MockDigest db1, db2;
+    DigestTimeSeries(db1.Handle(), big);
+    DigestTimeSeries(db2.Handle(), rebuilt);
+    EXPECT_EQ(db1.bytes, db2.bytes);
+    ASSERT_EQ(rebuilt->AddSample(5000, 42.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+    EXPECT_EQ(rebuilt->TotalSamples(), 1026U);
+
+    TimeSeries::Destroy(rebuilt);
+    TimeSeries::Destroy(big);
+  }
+}
+
+TEST_F(TsRdbTest, ManyChunksAndCorruptHugeChunkCountHandledSafely) {
+  // > 10,000 chunks round-trips cleanly without arbitrary cap (Issue #106 #5)
+  TimeSeriesOptions opts;
+  opts.encoding = ChunkEncoding::kUncompressed;
+  opts.chunk_size_bytes = 48;  // 3 samples per chunk
+  TimeSeries* ts = TimeSeries::Create(opts);
+  for (int i = 0; i < 30003; i++) {
+    ASSERT_EQ(ts->AddSample(i, static_cast<double>(i), DuplicatePolicy::kDefault), AddStatus::kOk);
+  }
+  ASSERT_EQ(ts->ChunkCount(), 10001U);
+
+  MockRdbStream stream;
+  RdbSaveTimeSeries(stream.IO(), ts);
+  stream.Rewind();
+  auto* loaded = static_cast<TimeSeries*>(RdbLoadTimeSeries(stream.IO(), kTsRdbEncVer));
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_EQ(loaded->ChunkCount(), 10001U);
+  EXPECT_EQ(loaded->TotalSamples(), 30003U);
+  TimeSeries::Destroy(loaded);
+  TimeSeries::Destroy(ts);
+
+  // Truncated RDB claiming 20,000,000 chunks must fail cleanly without pre-allocating
+  MockRdbStream bad;
+  RedisModule_SaveUnsigned(bad.IO(), 0);      // retention
+  RedisModule_SaveUnsigned(bad.IO(), 48);     // chunk_size
+  RedisModule_SaveUnsigned(bad.IO(), 1);      // uncompressed
+  RedisModule_SaveUnsigned(bad.IO(), 0);      // block
+  RedisModule_SaveUnsigned(bad.IO(), 0);      // ignore_time
+  RedisModule_SaveDouble(bad.IO(), 0.0);      // ignore_val
+  RedisModule_SaveUnsigned(bad.IO(), 0);      // has_source_key = 0
+  RedisModule_SaveUnsigned(bad.IO(), 0);      // n_labels
+  RedisModule_SaveUnsigned(bad.IO(), 0);      // n_rules
+  RedisModule_SaveUnsigned(bad.IO(), 20000000ULL);  // n_chunks (truncated right after!)
+  bad.Rewind();
+  EXPECT_EQ(RdbLoadTimeSeries(bad.IO(), kTsRdbEncVer), nullptr);
+}
+
+TEST_F(TsRdbTest, RdbV1BackwardCompatAndCorruptM2ScaleAndMetaAppendComplete) {
+  // 1. RDB v1 backward compatibility (twa_area integral -> mean conversion, empty source_key = no source)
+  MockRdbStream v1;
+  RedisModule_SaveUnsigned(v1.IO(), 0);       // retention
+  RedisModule_SaveUnsigned(v1.IO(), 4096);    // chunk_size
+  RedisModule_SaveUnsigned(v1.IO(), 0);       // compressed
+  RedisModule_SaveUnsigned(v1.IO(), 0);       // block
+  RedisModule_SaveUnsigned(v1.IO(), 0);       // ignore_time
+  RedisModule_SaveDouble(v1.IO(), 0.0);       // ignore_val
+  RedisModule_SaveStringBuffer(v1.IO(), "", 0);  // v1 empty source_key -> no source
+  RedisModule_SaveUnsigned(v1.IO(), 0);       // n_labels
+  RedisModule_SaveUnsigned(v1.IO(), 1);       // n_rules
+  RedisModule_SaveStringBuffer(v1.IO(), "dst", 3);
+  RedisModule_SaveUnsigned(v1.IO(), static_cast<uint64_t>(AggType::kTwa));
+  RedisModule_SaveSigned(v1.IO(), 100);
+  RedisModule_SaveSigned(v1.IO(), 0);
+  RedisModule_SaveUnsigned(v1.IO(), 1);       // has_open_bucket
+  // BucketAccumulator v1 layout (no m2_scale, twa_area = integral = 15.0 * 10 = 150.0)
+  RedisModule_SaveSigned(v1.IO(), 0);         // bucket_start
+  RedisModule_SaveSigned(v1.IO(), 100);       // bucket_end
+  RedisModule_SaveSigned(v1.IO(), 10);        // first_ts
+  RedisModule_SaveSigned(v1.IO(), 20);        // last_ts
+  RedisModule_SaveDouble(v1.IO(), 10.0);      // first_val
+  RedisModule_SaveDouble(v1.IO(), 20.0);      // last_val
+  RedisModule_SaveDouble(v1.IO(), 10.0);      // min_val
+  RedisModule_SaveDouble(v1.IO(), 20.0);      // max_val
+  RedisModule_SaveDouble(v1.IO(), 30.0);      // sum
+  RedisModule_SaveDouble(v1.IO(), 15.0);      // mean
+  RedisModule_SaveDouble(v1.IO(), 50.0);      // m2
+  RedisModule_SaveDouble(v1.IO(), 150.0);     // v1 twa_area (integral over dt=10 -> mean 15.0)
+  RedisModule_SaveSigned(v1.IO(), 10);        // twa_start_ts
+  RedisModule_SaveSigned(v1.IO(), 20);        // twa_end_ts
+  RedisModule_SaveUnsigned(v1.IO(), 2);       // count
+  RedisModule_SaveUnsigned(v1.IO(), 0);       // has_nan
+  RedisModule_SaveUnsigned(v1.IO(), 0);       // has_prev_bucket_last
+  RedisModule_SaveUnsigned(v1.IO(), 0);       // n_chunks
+  v1.Rewind();
+
+  auto* loaded_v1 = static_cast<TimeSeries*>(RdbLoadTimeSeries(v1.IO(), kTsRdbEncVerV1));
+  ASSERT_NE(loaded_v1, nullptr);
+  EXPECT_FALSE(loaded_v1->HasSourceKey());
+  ASSERT_EQ(loaded_v1->Rules().size(), 1U);
+  Sample lat{};
+  ASSERT_TRUE(loaded_v1->Rules()[0].GetLatestSample(&lat));
+  EXPECT_DOUBLE_EQ(lat.val, 15.0);
+  EXPECT_DOUBLE_EQ(loaded_v1->Rules()[0].open_bucket.m2_scale, 1.0);
+  TimeSeries::Destroy(loaded_v1);
+
+  // 2. Corrupt m2_scale values (0, -1, subnormal, NaN, Inf) must be rejected in RDB v2
+  for (double bad_scale : {0.0, -1.0, std::numeric_limits<double>::denorm_min(),
+                           std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()}) {
+    MockRdbStream s;
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 4096);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveDouble(s.IO(), 0.0);
+    RedisModule_SaveUnsigned(s.IO(), 0);  // has_source_key
+    RedisModule_SaveUnsigned(s.IO(), 0);  // n_labels
+    RedisModule_SaveUnsigned(s.IO(), 1);  // n_rules
+    RedisModule_SaveStringBuffer(s.IO(), "dst", 3);
+    RedisModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(AggType::kAvg));
+    RedisModule_SaveSigned(s.IO(), 100);
+    RedisModule_SaveSigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveSigned(s.IO(), 0);
+    RedisModule_SaveSigned(s.IO(), 100);
+    RedisModule_SaveSigned(s.IO(), 10);
+    RedisModule_SaveSigned(s.IO(), 10);
+    RedisModule_SaveDouble(s.IO(), 1.0);
+    RedisModule_SaveDouble(s.IO(), 1.0);
+    RedisModule_SaveDouble(s.IO(), 1.0);
+    RedisModule_SaveDouble(s.IO(), 1.0);
+    RedisModule_SaveDouble(s.IO(), 1.0);
+    RedisModule_SaveDouble(s.IO(), 1.0);
+    RedisModule_SaveDouble(s.IO(), 0.0);
+    RedisModule_SaveDouble(s.IO(), bad_scale);  // corrupt m2_scale
+    RedisModule_SaveDouble(s.IO(), 0.0);
+    RedisModule_SaveSigned(s.IO(), 10);
+    RedisModule_SaveSigned(s.IO(), 10);
+    RedisModule_SaveUnsigned(s.IO(), 1);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    RedisModule_SaveUnsigned(s.IO(), 0);
+    s.Rewind();
+    EXPECT_EQ(RdbLoadTimeSeries(s.IO(), kTsRdbEncVer), nullptr);
+  }
+
+  // 3. Large labels forcing rule spill into kKindMetaAppend tracks out_meta_complete accurately
+  TimeSeriesOptions o_meta;
+  for (int i = 0; i < 300; i++) {
+    o_meta.labels.push_back({"label_key_" + std::to_string(i), "label_val_" + std::to_string(i)});
+  }
+  TimeSeries* ts_meta = TimeSeries::Create(o_meta);
+  ASSERT_TRUE(ts_meta->AddRule("spill:dst", AggType::kSum, 100, 0));
+  auto pkts = EncodeTimeSeriesAofChunks(*ts_meta, 4096);
+  ASSERT_GE(pkts.size(), 2U);
+
+  TimeSeries* rebuilt = nullptr;
+  std::vector<bool> complete_flags;
+  for (const auto& p : pkts) {
+    bool complete = false;
+    ASSERT_TRUE(ApplyTimeSeriesAofChunk(reinterpret_cast<const uint8_t*>(p.data()), p.size(), &rebuilt, true, &complete));
+    complete_flags.push_back(complete);
+  }
+  ASSERT_NE(rebuilt, nullptr);
+  EXPECT_FALSE(complete_flags.front());  // Header had rules pending in kKindMetaAppend
+  EXPECT_TRUE(complete_flags.back());    // Final meta chunk completed metadata
+  EXPECT_EQ(rebuilt->Labels().size(), 300U);
+  ASSERT_EQ(rebuilt->Rules().size(), 1U);
+  EXPECT_EQ(rebuilt->Rules()[0].dest_key, "spill:dst");
+
+  // Re-applying last meta chunk must not duplicate rule
+  ASSERT_TRUE(ApplyTimeSeriesAofChunk(reinterpret_cast<const uint8_t*>(pkts.back().data()), pkts.back().size(), &rebuilt));
+  EXPECT_EQ(rebuilt->Rules().size(), 1U);
+
+  TimeSeries::Destroy(rebuilt);
+  TimeSeries::Destroy(ts_meta);
+}
+
+TEST_F(TsRdbTest, FragmentedAofPreservesReductionOrderAndRejectsDiscontinuousData) {
+  TimeSeriesOptions opts;
+  opts.encoding = ChunkEncoding::kUncompressed;
+  opts.chunk_size_bytes = 16384;
+  auto* ts = TimeSeries::Create(opts);
+  for (int i = 0; i < 256; ++i) {
+    // A split after sample 253 changes (1e16 - 1e16) + 1 into 1e16 + (-1e16 + 1).
+    const double v = i == 0 ? 1e16 : i == 254 ? -1e16 : i == 255 ? 1.0 : 0.0;
+    ASSERT_EQ(ts->AddSample(i, v, DuplicatePolicy::kDefault), AddStatus::kOk);
+  }
+  auto packets = EncodeTimeSeriesAofChunks(*ts, 4096);
+  ASSERT_EQ(packets.size(), 3U);
+  TimeSeries* restored = nullptr;
+  auto apply = [&](const std::string& pkt) {
+    return ApplyTimeSeriesAofChunk(reinterpret_cast<const uint8_t*>(pkt.data()), pkt.size(), &restored);
+  };
+  ASSERT_TRUE(apply(packets[0]));
+  EXPECT_FALSE(apply(packets[2]));
+  ASSERT_TRUE(apply(packets[1]));
+  EXPECT_FALSE(apply(packets[1]));
+  EXPECT_FALSE(apply(packets[2].substr(0, 14)));
+  EXPECT_TRUE(restored->Empty());
+  ASSERT_TRUE(apply(packets[2]));
+  EXPECT_EQ(restored->ChunkCount(), 1U);
+  EXPECT_EQ(restored->TotalSamples(), 256U);
+  RangeQueryOptions q;
+  q.to_ts = 256;
+  q.bucket_duration = 1000;
+  q.agg_type = AggType::kSum;
+  std::vector<Sample> result;
+  ExecuteRangeQuery(*restored, q, nullptr, &result);
+  ASSERT_EQ(result.size(), 1U);
+  EXPECT_EQ(result[0].val, 1.0);
+  TimeSeries::Destroy(restored);
+  TimeSeries::Destroy(ts);
+}

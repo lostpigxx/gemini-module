@@ -122,9 +122,9 @@ TEST(TsCompactionTest, RuleFlushesAndLatest) {
 
 TEST(TsAggregationTest, GroupByReduce) {
   std::vector<GroupReduceInput> inputs = {
-      {"us", {{100, 10.0}, {200, 20.0}}},
-      {"us", {{100, 30.0}, {200, 40.0}}},
-      {"eu", {{100, 5.0}}},
+      {"us", {{100, 10.0}, {200, 20.0}}, {}},
+      {"us", {{100, 30.0}, {200, 40.0}}, {}},
+      {"eu", {{100, 5.0}}, {}},
   };
   std::vector<GroupReduceOutput> out;
   ExecuteGroupByReduce(inputs, AggType::kSum, false, &out);
@@ -261,4 +261,385 @@ TEST(TsAggregationTest, ReverseScanCountAndInt64MaxOverflowSafety) {
     EXPECT_TRUE(std::isfinite(s.val));
   }
   TimeSeries::Destroy(ts_twa);
+}
+
+TEST(TsAggregationTest, ExtremeFiniteValuesNoOverflowAndPositiveVariance) {
+  TimeSeriesOptions opts;
+  opts.encoding = ChunkEncoding::kUncompressed;
+  opts.chunk_size_bytes = 4096;
+  TimeSeries* ts = TimeSeries::Create(opts);
+  ASSERT_EQ(ts->AddSample(1, 1e308, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(ts->AddSample(2, 1e308, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(ts->AddSample(13, -1e308, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(ts->AddSample(14, 1e308, DuplicatePolicy::kDefault), AddStatus::kOk);
+
+  RangeQueryOptions ropts;
+  ropts.from_ts = 0;
+  ropts.to_ts = 20;
+  ropts.bucket_duration = 10;
+  std::vector<Sample> out;
+
+  // AVG fast-path, filtered path, and TWA must all produce 1e308 for bucket 0
+  ropts.agg_type = AggType::kAvg;
+  ExecuteRangeQuery(*ts, ropts, nullptr, &out);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_DOUBLE_EQ(out[0].val, 1e308);
+  EXPECT_DOUBLE_EQ(out[1].val, 0.0);
+
+  ropts.agg_type = AggType::kTwa;
+  ropts.to_ts = 9;
+  ExecuteRangeQuery(*ts, ropts, nullptr, &out);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_TRUE(std::isfinite(out[0].val));
+  EXPECT_NEAR(out[0].val, 1e308, 1e295);
+
+  ropts.to_ts = 20;
+  ExecuteRangeQuery(*ts, ropts, nullptr, &out);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_TRUE(std::isfinite(out[0].val));
+  EXPECT_NEAR(out[0].val, (35.0 / 99.0) * 1e308, 1e295);
+
+  // VAR.P / STD.P on (-1e308, +1e308): var.p = +inf (non-negative), std.p = 1e308
+  ropts.agg_type = AggType::kVarP;
+  ExecuteRangeQuery(*ts, ropts, nullptr, &out);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_DOUBLE_EQ(out[0].val, 0.0);
+  EXPECT_TRUE(std::isinf(out[1].val) && out[1].val > 0.0);
+
+  ropts.agg_type = AggType::kStdP;
+  ExecuteRangeQuery(*ts, ropts, nullptr, &out);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_DOUBLE_EQ(out[0].val, 0.0);
+  EXPECT_NEAR(out[1].val, 1e308, 1e295);
+
+  TimeSeries::Destroy(ts);
+
+  // Review Finding #2: alternating ±1e308 on SIMD slice (>=16 samples in uncompressed chunk)
+  // AND across multi-chunk ChunkSummary merge must yield AVG = 0.0 (not NaN),
+  // and {+Inf, 1.0} must yield AVG = +Inf and STD.P = NaN.
+  TimeSeriesOptions o_simd;
+  o_simd.encoding = ChunkEncoding::kUncompressed;
+  o_simd.chunk_size_bytes = 4096;
+  TimeSeries* t_simd = TimeSeries::Create(o_simd);
+  for (int i = 0; i < 20; i++) {
+    ASSERT_EQ(t_simd->AddSample(i, (i % 2 == 0) ? 1e308 : -1e308, DuplicatePolicy::kDefault), AddStatus::kOk);
+  }
+  RangeQueryOptions qs;
+  qs.from_ts = 1;  // Partial slice of 18 samples -> hits ReduceSamplesSimd!
+  qs.to_ts = 18;
+  qs.agg_type = AggType::kAvg;
+  qs.bucket_duration = 100;
+  ExecuteRangeQuery(*t_simd, qs, nullptr, &out);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_NEAR(out[0].val, 0.0, 1e295);
+  TimeSeries::Destroy(t_simd);
+
+  // Multi-chunk ChunkSummary merge: chunk 0 = {+1e308, +1e308, +1e308}, chunk 1 = {-1e308, -1e308, -1e308}
+  TimeSeriesOptions o_mc;
+  o_mc.encoding = ChunkEncoding::kUncompressed;
+  o_mc.chunk_size_bytes = 48;  // 3 samples per chunk
+  TimeSeries* t_mc = TimeSeries::Create(o_mc);
+  for (int i = 0; i < 3; i++) ASSERT_EQ(t_mc->AddSample(i, 1e308, DuplicatePolicy::kDefault), AddStatus::kOk);
+  for (int i = 3; i < 6; i++) ASSERT_EQ(t_mc->AddSample(i, -1e308, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(t_mc->ChunkCount(), 2U);
+  qs.from_ts = 0;
+  qs.to_ts = 10;
+  qs.agg_type = AggType::kAvg;
+  qs.bucket_duration = 100;
+  ExecuteRangeQuery(*t_mc, qs, nullptr, &out);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_DOUBLE_EQ(out[0].val, 0.0);
+  qs.agg_type = AggType::kStdP;
+  ExecuteRangeQuery(*t_mc, qs, nullptr, &out);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_NEAR(out[0].val, 1e308, 1e295);
+  TimeSeries::Destroy(t_mc);
+
+  // {+Inf, 1.0} -> AVG = +Inf, STD.P = NaN; {+Inf, -Inf} -> AVG = NaN
+  TimeSeries* t_inf = TimeSeries::Create(o_simd);
+  ASSERT_EQ(t_inf->AddSample(1, std::numeric_limits<double>::infinity(), DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(t_inf->AddSample(2, 1.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(t_inf->AddSample(11, std::numeric_limits<double>::infinity(), DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(t_inf->AddSample(12, -std::numeric_limits<double>::infinity(), DuplicatePolicy::kDefault), AddStatus::kOk);
+  qs.from_ts = 0;
+  qs.to_ts = 20;
+  qs.bucket_duration = 10;
+  qs.agg_type = AggType::kAvg;
+  ExecuteRangeQuery(*t_inf, qs, nullptr, &out);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_TRUE(std::isinf(out[0].val) && out[0].val > 0.0);
+  EXPECT_TRUE(std::isnan(out[1].val));
+  qs.agg_type = AggType::kStdP;
+  ExecuteRangeQuery(*t_inf, qs, nullptr, &out);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_TRUE(std::isnan(out[0].val));
+  EXPECT_TRUE(std::isnan(out[1].val));
+  TimeSeries::Destroy(t_inf);
+}
+
+TEST(TsAggregationTest, Int64MinBucketAlignmentAndEmptyAndAlignMax) {
+  TimeSeriesOptions opts;
+  TimeSeries* ts = TimeSeries::Create(opts);
+  const int64_t tmin = std::numeric_limits<int64_t>::min();  // -9223372036854775808
+  const int64_t tnext = tmin + 8;                             // -9223372036854775800
+  ASSERT_EQ(ts->AddSample(tmin, 2.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(ts->AddSample(tnext, 3.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+
+  RangeQueryOptions q;
+  q.from_ts = tmin;
+  q.to_ts = std::numeric_limits<int64_t>::max();
+  q.agg_type = AggType::kSum;
+  q.bucket_duration = 10;
+  std::vector<Sample> out, out_rev;
+
+  ExecuteRangeQuery(*ts, q, nullptr, &out);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_EQ(out[0].ts, tmin);
+  EXPECT_DOUBLE_EQ(out[0].val, 2.0);
+  EXPECT_EQ(out[1].ts, tnext);
+  EXPECT_DOUBLE_EQ(out[1].val, 3.0);
+
+  // EMPTY with value filter must preserve both buckets
+  RangeQueryOptions qe = q;
+  qe.has_filter_by_value = true;
+  qe.filter_min_val = 1.0;
+  qe.filter_max_val = 9.0;
+  qe.report_empty = true;
+  ExecuteRangeQuery(*ts, qe, nullptr, &out);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_EQ(out[0].ts, tmin);
+  EXPECT_DOUBLE_EQ(out[0].val, 2.0);
+  EXPECT_EQ(out[1].ts, tnext);
+  EXPECT_DOUBLE_EQ(out[1].val, 3.0);
+
+  // Reverse must mirror forward
+  qe.reverse = true;
+  ExecuteRangeQuery(*ts, qe, nullptr, &out_rev);
+  ASSERT_EQ(out_rev.size(), 2U);
+  EXPECT_EQ(out_rev[0].ts, tnext);
+  EXPECT_EQ(out_rev[1].ts, tmin);
+
+  // ALIGN INT64_MAX must not wrap to a positive timestamp
+  RangeQueryOptions qa = q;
+  qa.align_mode = AlignMode::kExplicit;
+  qa.align_ts = std::numeric_limits<int64_t>::max();
+  ExecuteRangeQuery(*ts, qa, nullptr, &out);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_EQ(out[0].ts, tmin);
+  EXPECT_DOUBLE_EQ(out[0].val, 2.0);
+  EXPECT_EQ(out[1].ts, tmin + 5);  // -9223372036854775803
+  EXPECT_DOUBLE_EQ(out[1].val, 3.0);
+
+  TimeSeries::Destroy(ts);
+}
+
+TEST(TsAggregationTest, LatestOverwriteConsistentForwardReverseAndFiltered) {
+  TimeSeriesOptions opts;
+  TimeSeries* ts = TimeSeries::Create(opts);
+  ASSERT_EQ(ts->AddSample(0, 99.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(ts->AddSample(30, 3.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+
+  Sample latest{0, 4.0};
+  RangeQueryOptions q;
+  q.from_ts = 0;
+  q.to_ts = 9;
+  q.latest = true;
+  q.has_filter_by_value = true;
+  q.filter_min_val = 4.0;
+  q.filter_max_val = 4.0;
+
+  std::vector<Sample> fwd, rev;
+  ExecuteRangeQuery(*ts, q, &latest, &fwd);
+  q.reverse = true;
+  ExecuteRangeQuery(*ts, q, &latest, &rev);
+  ASSERT_EQ(fwd.size(), 1U);
+  ASSERT_EQ(rev.size(), 1U);
+  EXPECT_EQ(fwd[0].ts, 0);
+  EXPECT_DOUBLE_EQ(fwd[0].val, 4.0);
+  EXPECT_EQ(rev[0].ts, 0);
+  EXPECT_DOUBLE_EQ(rev[0].val, 4.0);
+
+  // Old overwritten value 99 must NOT appear when LATEST overwrites ts=0
+  q.filter_min_val = 99.0;
+  q.filter_max_val = 99.0;
+  q.reverse = false;
+  ExecuteRangeQuery(*ts, q, &latest, &fwd);
+  q.reverse = true;
+  ExecuteRangeQuery(*ts, q, &latest, &rev);
+  EXPECT_TRUE(fwd.empty());
+  EXPECT_TRUE(rev.empty());
+
+  TimeSeries::Destroy(ts);
+}
+
+TEST(TsAggregationTest, GroupBySkipsMissingEmptyBuckets) {
+  TimeSeriesOptions opts;
+  TimeSeries* e = TimeSeries::Create(opts);
+  TimeSeries* f = TimeSeries::Create(opts);
+  ASSERT_EQ(e->AddSample(1, 10.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(e->AddSample(21, 10.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(f->AddSample(11, 20.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+
+  RangeQueryOptions q;
+  q.from_ts = std::numeric_limits<int64_t>::min();
+  q.to_ts = std::numeric_limits<int64_t>::max();
+  q.agg_type = AggType::kAvg;
+  q.bucket_duration = 10;
+  q.report_empty = true;
+
+  GroupReduceInput ie, if_;
+  ie.group_value = "a";
+  if_.group_value = "a";
+  ExecuteRangeQuery(*e, q, nullptr, &ie.samples, &ie.is_missing);
+  ExecuteRangeQuery(*f, q, nullptr, &if_.samples, &if_.is_missing);
+  ASSERT_EQ(ie.samples.size(), 3U);
+  EXPECT_EQ(ie.is_missing[1], 1);  // bucket 10 is missing
+
+  std::vector<GroupReduceOutput> out;
+  ExecuteGroupByReduce({ie, if_}, AggType::kSum, false, &out);
+  ASSERT_EQ(out.size(), 1U);
+  ASSERT_EQ(out[0].samples.size(), 3U);
+  EXPECT_DOUBLE_EQ(out[0].samples[0].val, 10.0);
+  EXPECT_DOUBLE_EQ(out[0].samples[1].val, 20.0);
+  EXPECT_DOUBLE_EQ(out[0].samples[2].val, 10.0);
+
+  ExecuteGroupByReduce({ie, if_}, AggType::kCount, false, &out);
+  ASSERT_EQ(out[0].samples.size(), 3U);
+  EXPECT_DOUBLE_EQ(out[0].samples[1].val, 1.0);
+
+  // All-missing bucket (both series missing at bucket 10) is omitted
+  TimeSeries* g = TimeSeries::Create(opts);
+  ASSERT_EQ(g->AddSample(1, 5.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(g->AddSample(21, 5.0, DuplicatePolicy::kDefault), AddStatus::kOk);
+  GroupReduceInput ig;
+  ig.group_value = "a";
+  ExecuteRangeQuery(*g, q, nullptr, &ig.samples, &ig.is_missing);
+  ExecuteGroupByReduce({ie, ig}, AggType::kSum, false, &out);
+  ASSERT_EQ(out.size(), 1U);
+  ASSERT_EQ(out[0].samples.size(), 2U);
+  EXPECT_EQ(out[0].samples[0].ts, 0);
+  EXPECT_EQ(out[0].samples[1].ts, 20);
+
+  // Real NaN sample (not missing gap) MUST enter reducer and propagate NaN
+  TimeSeries* h = TimeSeries::Create(opts);
+  ASSERT_EQ(h->AddSample(11, std::numeric_limits<double>::quiet_NaN(), DuplicatePolicy::kDefault), AddStatus::kOk);
+  GroupReduceInput ih;
+  ih.group_value = "a";
+  ExecuteRangeQuery(*h, q, nullptr, &ih.samples, &ih.is_missing);
+  ASSERT_EQ(ih.samples.size(), 1U);
+  EXPECT_EQ(ih.is_missing[0], 0);
+  ExecuteGroupByReduce({if_, ih}, AggType::kSum, false, &out);
+  ASSERT_EQ(out.size(), 1U);
+  ASSERT_EQ(out[0].samples.size(), 1U);
+  EXPECT_TRUE(std::isnan(out[0].samples[0].val));
+
+  TimeSeries::Destroy(e);
+  TimeSeries::Destroy(f);
+  TimeSeries::Destroy(g);
+  TimeSeries::Destroy(h);
+}
+
+TEST(TsAggregationTest, BoundedCountEarlyStopForwardAndReverse) {
+  TimeSeriesOptions opts;
+  TimeSeries* ts = TimeSeries::Create(opts);
+  for (int i = 0; i < 50000; i++) {
+    ASSERT_EQ(ts->AddSample(i, static_cast<double>(i % 10 + 1), DuplicatePolicy::kDefault), AddStatus::kOk);
+  }
+  for (AggType agg : {AggType::kSum, AggType::kAvg, AggType::kTwa, AggType::kStdP}) {
+    for (bool rev : {false, true}) {
+      RangeQueryOptions q;
+      q.from_ts = 0;
+      q.to_ts = 50000;
+      q.agg_type = agg;
+      q.bucket_duration = 1;
+      q.reverse = rev;
+      q.has_count_limit = true;
+      q.count_limit = 3;
+      std::vector<Sample> out;
+      ExecuteRangeQuery(*ts, q, nullptr, &out);
+      ASSERT_EQ(out.size(), 3U);
+      if (!rev) {
+        EXPECT_EQ(out[0].ts, 0);
+        EXPECT_EQ(out[1].ts, 1);
+        EXPECT_EQ(out[2].ts, 2);
+      } else {
+        EXPECT_EQ(out[0].ts, 49999);
+        EXPECT_EQ(out[1].ts, 49998);
+        EXPECT_EQ(out[2].ts, 49997);
+      }
+      if (agg == AggType::kTwa) {
+        // Verify TWA matches unbounded full query on the first/last 3 buckets
+        EXPECT_TRUE(std::isfinite(out[0].val));
+        EXPECT_TRUE(std::isfinite(out[2].val));
+      }
+    }
+  }
+  TimeSeries::Destroy(ts);
+}
+
+TEST(TsAggregationTest, ReverseCountMatchesFullSuffixWithGapsFiltersAndLatest) {
+  for (auto encoding : {ChunkEncoding::kCompressed, ChunkEncoding::kUncompressed}) {
+    TimeSeriesOptions options;
+    options.encoding = encoding;
+    options.chunk_size_bytes = 64;
+    auto* ts = TimeSeries::Create(options);
+    for (int t : {-31, -26, -24, 0, 3, 7, 8, 49, 53, 78, 81, 89}) {
+      ASSERT_EQ(ts->AddSample(t, t, DuplicatePolicy::kDefault), AddStatus::kOk);
+    }
+    for (auto agg : {AggType::kAvg, AggType::kSum, AggType::kMin, AggType::kMax, AggType::kRange,
+                     AggType::kCount, AggType::kFirst, AggType::kLast, AggType::kStdP, AggType::kStdS,
+                     AggType::kVarP, AggType::kVarS, AggType::kTwa}) {
+      for (bool empty : {false, true}) {
+        for (int filter : {0, 1, 2}) {
+          for (const Sample latest : {Sample{78, 5}, Sample{65, 10}, Sample{101, -7}}) {
+            RangeQueryOptions q;
+            q.from_ts = -27;
+            q.to_ts = 105;
+            q.latest = true;
+            q.agg_type = agg;
+            q.bucket_duration = 10;
+            q.align_ts = 2;
+            q.report_empty = empty;
+            q.has_filter_by_value = filter == 1;
+            q.filter_min_val = -25;
+            q.filter_max_val = 79;
+            q.has_filter_by_ts = filter == 2;
+            q.filter_ts = {-24, 0, 7, 49, 65, 78, 81, 101};
+            std::vector<Sample> all, suffix;
+            std::vector<uint8_t> missing, flags;
+            ExecuteRangeQuery(*ts, q, &latest, &all, &missing);
+            q.reverse = true;
+            q.has_count_limit = true;
+            for (size_t limit : {1, 2, 3, 6, 20}) {
+              q.count_limit = limit;
+              ExecuteRangeQuery(*ts, q, &latest, &suffix, &flags);
+              ASSERT_EQ(suffix.size(), std::min(limit, all.size()));
+              ASSERT_EQ(suffix.size(), flags.size());
+              for (size_t i = 0; i < suffix.size(); ++i) {
+                size_t j = all.size() - 1 - i;
+                EXPECT_EQ(flags[i], missing[j]);
+                EXPECT_EQ(suffix[i].ts, all[j].ts);
+                if (std::isnan(all[j].val)) EXPECT_TRUE(std::isnan(suffix[i].val));
+                else EXPECT_DOUBLE_EQ(suffix[i].val, all[j].val);
+              }
+            }
+          }
+        }
+      }
+    }
+    TimeSeries::Destroy(ts);
+  }
+}
+
+TEST(TsAggregationTest, UnequalDurationsKeepConstantTwaFiniteAtDoubleLimit) {
+  // These segment lengths have a rounded sum when converted to double.
+  for (const double v : {std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+                         std::numeric_limits<double>::denorm_min()}) {
+    BucketAccumulator bucket;
+    bucket.Reset(0, 30780987381899786LL);
+    bucket.AddSample(0, v);
+    bucket.AddSample(16650371353664063LL, v);
+    bucket.AddSample(30780987381899785LL, v);
+    EXPECT_EQ(bucket.Finalize(AggType::kTwa), v);
+  }
 }

@@ -1,6 +1,8 @@
 #include "ts_type.h"
 
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -44,6 +46,16 @@ void SaveStdString(RedisModuleIO* rdb, const std::string& s) {
   RedisModule_SaveStringBuffer(rdb, s.data(), s.size());
 }
 
+void DigestDouble(RedisModuleDigest* digest, double v) {
+  uint64_t bits = 0;
+  if (std::isnan(v)) {
+    bits = 0x7ff8000000000000ULL;
+  } else {
+    std::memcpy(&bits, &v, sizeof(bits));
+  }
+  RedisModule_DigestAddLongLong(digest, static_cast<long long>(bits));
+}
+
 void SaveBucketAccumulator(RedisModuleIO* rdb, const BucketAccumulator& b) {
   RedisModule_SaveSigned(rdb, b.bucket_start);
   RedisModule_SaveSigned(rdb, b.bucket_end);
@@ -56,6 +68,7 @@ void SaveBucketAccumulator(RedisModuleIO* rdb, const BucketAccumulator& b) {
   RedisModule_SaveDouble(rdb, b.sum);
   RedisModule_SaveDouble(rdb, b.mean);
   RedisModule_SaveDouble(rdb, b.m2);
+  RedisModule_SaveDouble(rdb, b.m2_scale);
   RedisModule_SaveDouble(rdb, b.twa_area);
   RedisModule_SaveSigned(rdb, b.twa_start_ts);
   RedisModule_SaveSigned(rdb, b.twa_end_ts);
@@ -63,7 +76,7 @@ void SaveBucketAccumulator(RedisModuleIO* rdb, const BucketAccumulator& b) {
   RedisModule_SaveUnsigned(rdb, b.has_nan ? 1 : 0);
 }
 
-bool LoadBucketAccumulator(RedisModuleIO* rdb, BucketAccumulator* b) {
+bool LoadBucketAccumulator(RedisModuleIO* rdb, int encver, BucketAccumulator* b) {
   b->bucket_start = RedisModule_LoadSigned(rdb);
   b->bucket_end = RedisModule_LoadSigned(rdb);
   b->first_ts = RedisModule_LoadSigned(rdb);
@@ -75,12 +88,23 @@ bool LoadBucketAccumulator(RedisModuleIO* rdb, BucketAccumulator* b) {
   b->sum = RedisModule_LoadDouble(rdb);
   b->mean = RedisModule_LoadDouble(rdb);
   b->m2 = RedisModule_LoadDouble(rdb);
+  if (encver >= kTsRdbEncVer) {
+    b->m2_scale = RedisModule_LoadDouble(rdb);
+    if (HasIoError(rdb) || !(b->m2_scale >= 1.0) || !std::isfinite(b->m2_scale)) return false;
+  } else {
+    b->m2_scale = 1.0;
+  }
   b->twa_area = RedisModule_LoadDouble(rdb);
   b->twa_start_ts = RedisModule_LoadSigned(rdb);
   b->twa_end_ts = RedisModule_LoadSigned(rdb);
   b->count = RedisModule_LoadUnsigned(rdb);
   b->has_nan = (RedisModule_LoadUnsigned(rdb) != 0);
-  return !HasIoError(rdb);
+  if (HasIoError(rdb)) return false;
+  if (encver < kTsRdbEncVer && b->twa_end_ts > b->twa_start_ts) {
+    double dt = static_cast<double>(static_cast<uint64_t>(b->twa_end_ts) - static_cast<uint64_t>(b->twa_start_ts));
+    b->twa_area = b->twa_area / dt;
+  }
+  return true;
 }
 
 #ifndef REDIS_TIMESERIES_TESTING
@@ -93,17 +117,20 @@ void* DefragAllocCallback(void* ctx, void* ptr) {
 }  // namespace
 
 void RdbSaveTimeSeries(RedisModuleIO* rdb, void* value) {
-  GetTsMetrics().rdb_saves.fetch_add(1, std::memory_order_relaxed);
+  GetTsMetrics().rdb_keys_saved_in_process.fetch_add(1, std::memory_order_relaxed);
   const auto* ts = static_cast<const TimeSeries*>(value);
 
-  // Metadata
+  // Metadata (encver = 2)
   RedisModule_SaveUnsigned(rdb, ts->RetentionMs());
   RedisModule_SaveUnsigned(rdb, ts->ChunkSizeBytes());
   RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(ts->Encoding()));
   RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(ts->GetDuplicatePolicy()));
   RedisModule_SaveUnsigned(rdb, ts->IgnoreMaxTimeDiff());
   RedisModule_SaveDouble(rdb, ts->IgnoreMaxValDiff());
-  SaveStdString(rdb, ts->SourceKey());
+  RedisModule_SaveUnsigned(rdb, ts->HasSourceKey() ? 1 : 0);
+  if (ts->HasSourceKey()) {
+    SaveStdString(rdb, ts->SourceKey());
+  }
 
   // Labels
   const auto& labels = ts->Labels();
@@ -152,7 +179,7 @@ void RdbSaveTimeSeries(RedisModuleIO* rdb, void* value) {
 }
 
 void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver) {
-  if (encver != kTsRdbEncVer) {
+  if (encver != kTsRdbEncVer && encver != kTsRdbEncVerV1) {
 #ifndef REDIS_TIMESERIES_TESTING
     if (RedisModule_LogIOError) {
       RedisModule_LogIOError(rdb, "warning", "Unsupported GeminiTimeSeries RDB version %d", encver);
@@ -168,8 +195,19 @@ void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver) {
   uint64_t dup_u = RedisModule_LoadUnsigned(rdb);
   opts.ignore_max_time_diff = RedisModule_LoadUnsigned(rdb);
   opts.ignore_max_val_diff = RedisModule_LoadDouble(rdb);
+  if (HasIoError(rdb)) return nullptr;
+
+  bool has_source_key = false;
   std::string source_key;
-  if (HasIoError(rdb) || !LoadStdString(rdb, &source_key)) return nullptr;
+  if (encver >= kTsRdbEncVer) {
+    uint64_t has_src = RedisModule_LoadUnsigned(rdb);
+    if (HasIoError(rdb) || has_src > 1) return nullptr;
+    has_source_key = (has_src != 0);
+    if (has_source_key && !LoadStdString(rdb, &source_key)) return nullptr;
+  } else {
+    if (!LoadStdString(rdb, &source_key)) return nullptr;
+    has_source_key = !source_key.empty();
+  }
 
   if (chunk_sz < kMinChunkSizeBytes || chunk_sz > kMaxChunkSizeBytes ||
       enc_u > static_cast<uint64_t>(ChunkEncoding::kUncompressed) ||
@@ -207,7 +245,7 @@ void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver) {
     }
     r.agg_type = static_cast<AggType>(agg_u);
     r.has_open_bucket = (has_open != 0);
-    if (r.has_open_bucket && !LoadBucketAccumulator(rdb, &r.open_bucket)) {
+    if (r.has_open_bucket && !LoadBucketAccumulator(rdb, encver, &r.open_bucket)) {
       return nullptr;
     }
     uint64_t has_prev = RedisModule_LoadUnsigned(rdb);
@@ -223,12 +261,12 @@ void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver) {
 
   TimeSeries* ts = TimeSeries::Create(opts);
   if (!ts) return nullptr;
-  if (!source_key.empty()) ts->SetSourceKey(source_key);
+  if (has_source_key) ts->SetSourceKey(source_key);
   ts->MutableRules() = std::move(rules);
 
-  // Chunks
+  // Chunks: grow incrementally as valid chunks arrive, matching the write-side kMaxSeriesChunks bound.
   uint64_t n_chunks = RedisModule_LoadUnsigned(rdb);
-  if (HasIoError(rdb) || n_chunks > 10000000ULL) {
+  if (HasIoError(rdb) || n_chunks > kMaxSeriesChunks) {
     TimeSeries::Destroy(ts);
     return nullptr;
   }
@@ -289,14 +327,13 @@ void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver) {
 }
 
 void AofRewriteTimeSeries(RedisModuleIO* aof, RedisModuleString* key, void* value) {
-  GetTsMetrics().aof_rewrites.fetch_add(1, std::memory_order_relaxed);
+  GetTsMetrics().aof_keys_rewritten_in_process.fetch_add(1, std::memory_order_relaxed);
   const auto* ts = static_cast<const TimeSeries*>(value);
   size_t chunk_bytes = GetTsConfig().aof_chunk_bytes.load(std::memory_order_relaxed);
   if (chunk_bytes < 4096) chunk_bytes = kDefaultAofChunkBytes;
-  auto chunks = EncodeTimeSeriesAofChunks(*ts, chunk_bytes);
-  for (const auto& chunk : chunks) {
-    RedisModule_EmitAOF(aof, "TS.LOADCHUNK", "sb", key, chunk.data(), chunk.size());
-  }
+  StreamTimeSeriesAofChunks(*ts, chunk_bytes, [&](const char* data, size_t len) {
+    RedisModule_EmitAOF(aof, "TS.LOADCHUNK", "sb", key, data, len);
+  });
 }
 
 void FreeTimeSeries(void* value) {
@@ -314,11 +351,11 @@ void DigestTimeSeries(RedisModuleDigest* digest, void* value) {
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(ts->RetentionMs()));
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(ts->GetDuplicatePolicy()));
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(ts->IgnoreMaxTimeDiff()));
-  uint64_t ign_val_bits = 0;
-  double ign_v = ts->IgnoreMaxValDiff();
-  std::memcpy(&ign_val_bits, &ign_v, sizeof(ign_val_bits));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(ign_val_bits));
-  RedisModule_DigestAddStringBuffer(digest, ts->SourceKey().data(), ts->SourceKey().size());
+  DigestDouble(digest, ts->IgnoreMaxValDiff());
+  RedisModule_DigestAddLongLong(digest, ts->HasSourceKey() ? 1 : 0);
+  if (ts->HasSourceKey()) {
+    RedisModule_DigestAddStringBuffer(digest, ts->SourceKey().data(), ts->SourceKey().size());
+  }
 
   // Labels (already sorted by key)
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(ts->Labels().size()));
@@ -327,7 +364,7 @@ void DigestTimeSeries(RedisModuleDigest* digest, void* value) {
     RedisModule_DigestAddStringBuffer(digest, l.value.data(), l.value.size());
   }
 
-  // Rules (including open bucket state)
+  // Rules (including full open bucket state that affects future results)
   RedisModule_DigestAddLongLong(digest, static_cast<long long>(ts->Rules().size()));
   for (const auto& r : ts->Rules()) {
     RedisModule_DigestAddStringBuffer(digest, r.dest_key.data(), r.dest_key.size());
@@ -336,38 +373,51 @@ void DigestTimeSeries(RedisModuleDigest* digest, void* value) {
     RedisModule_DigestAddLongLong(digest, static_cast<long long>(r.align_ts));
     RedisModule_DigestAddLongLong(digest, r.has_open_bucket ? 1 : 0);
     if (r.has_open_bucket) {
-      RedisModule_DigestAddLongLong(digest, static_cast<long long>(r.open_bucket.bucket_start));
-      RedisModule_DigestAddLongLong(digest, static_cast<long long>(r.open_bucket.count));
-      uint64_t ob_bits = 0;
-      std::memcpy(&ob_bits, &r.open_bucket.sum, sizeof(ob_bits));
-      RedisModule_DigestAddLongLong(digest, static_cast<long long>(ob_bits));
+      const auto& ob = r.open_bucket;
+      RedisModule_DigestAddLongLong(digest, static_cast<long long>(ob.bucket_start));
+      RedisModule_DigestAddLongLong(digest, static_cast<long long>(ob.bucket_end));
+      RedisModule_DigestAddLongLong(digest, static_cast<long long>(ob.first_ts));
+      RedisModule_DigestAddLongLong(digest, static_cast<long long>(ob.last_ts));
+      DigestDouble(digest, ob.first_val);
+      DigestDouble(digest, ob.last_val);
+      DigestDouble(digest, ob.min_val);
+      DigestDouble(digest, ob.max_val);
+      DigestDouble(digest, ob.sum);
+      DigestDouble(digest, ob.mean);
+      DigestDouble(digest, ob.m2);
+      DigestDouble(digest, ob.m2_scale);
+      DigestDouble(digest, ob.twa_area);
+      RedisModule_DigestAddLongLong(digest, static_cast<long long>(ob.twa_start_ts));
+      RedisModule_DigestAddLongLong(digest, static_cast<long long>(ob.twa_end_ts));
+      RedisModule_DigestAddLongLong(digest, static_cast<long long>(ob.count));
+      RedisModule_DigestAddLongLong(digest, ob.has_nan ? 1 : 0);
     }
     RedisModule_DigestAddLongLong(digest, r.has_prev_bucket_last ? 1 : 0);
     if (r.has_prev_bucket_last) {
       RedisModule_DigestAddLongLong(digest, static_cast<long long>(r.prev_bucket_last.ts));
-      uint64_t pv_bits = 0;
-      std::memcpy(&pv_bits, &r.prev_bucket_last.val, sizeof(pv_bits));
-      RedisModule_DigestAddLongLong(digest, static_cast<long long>(pv_bits));
+      DigestDouble(digest, r.prev_bucket_last.val);
     }
   }
 
-  // Canonical logical sample stream (independent of compressed/uncompressed or chunk boundaries)
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(ts->TotalSamples()));
+  // Canonical logical visible sample stream (independent of compressed/uncompressed or chunk boundaries)
+  const int64_t min_valid = ts->MinValidTimestamp();
+  const bool check_ret = (ts->RetentionMs() > 0);
+  RedisModule_DigestAddLongLong(digest, static_cast<long long>(ts->VisibleSamples()));
   std::vector<Sample> buf;
   for (size_t i = 0; i < ts->ChunkCount(); i++) {
     const TsChunk* c = ts->ChunkAt(i);
+    if (check_ret && c->LastTs() < min_valid) continue;
     const Sample* raw = c->UncompressedData();
     size_t n = c->Count();
     if (!raw) {
-      c->Decode(&buf);
+      if (!c->Decode(&buf)) continue;
       raw = buf.data();
       n = buf.size();
     }
     for (size_t j = 0; j < n; j++) {
+      if (check_ret && raw[j].ts < min_valid) continue;
       RedisModule_DigestAddLongLong(digest, static_cast<long long>(raw[j].ts));
-      uint64_t vbits = 0;
-      std::memcpy(&vbits, &raw[j].val, sizeof(vbits));
-      RedisModule_DigestAddLongLong(digest, static_cast<long long>(vbits));
+      DigestDouble(digest, raw[j].val);
     }
   }
   RedisModule_DigestEndSequence(digest);
@@ -410,8 +460,8 @@ void UnlinkTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value) {
       std::string name(kptr, klen);
       LabelIndexManager::Instance().GetDb(dbid).Remove(name);
       const auto* ts = static_cast<const TimeSeries*>(value);
-      if (ts && (!ts->SourceKey().empty() || !ts->Rules().empty())) {
-        removed_series.push_back({dbid, name, ts->SourceKey(), {}});
+      if (ts && (ts->HasSourceKey() || !ts->Rules().empty())) {
+        removed_series.push_back({dbid, name, ts->SourceKeyOpt(), {}});
         for (const auto& rule : ts->Rules()) removed_series.back().destinations.push_back(rule.dest_key);
       }
     }

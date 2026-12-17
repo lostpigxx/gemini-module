@@ -15,6 +15,7 @@ extern "C" {
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,11 +38,17 @@ struct TsModuleMetrics {
   std::atomic<uint64_t> madds_executed{0};
   std::atomic<uint64_t> ranges_executed{0};
   std::atomic<uint64_t> mranges_executed{0};
+  std::atomic<uint64_t> compactions_attempted{0};
   std::atomic<uint64_t> compactions_flushed{0};
+  std::atomic<uint64_t> compactions_skipped_retention{0};
+  std::atomic<uint64_t> compactions_deleted{0};
   std::atomic<uint64_t> loadchunks_executed{0};
   std::atomic<uint64_t> rdb_loads{0};
-  std::atomic<uint64_t> rdb_saves{0};
-  std::atomic<uint64_t> aof_rewrites{0};
+  std::atomic<uint64_t> rdb_saves_completed{0};
+  std::atomic<uint64_t> aof_rewrites_completed{0};
+  std::atomic<uint64_t> persistence_failures{0};
+  std::atomic<uint64_t> rdb_keys_saved_in_process{0};
+  std::atomic<uint64_t> aof_keys_rewritten_in_process{0};
 };
 
 extern RedisModuleType* TsModuleType;
@@ -62,7 +69,7 @@ size_t FreeEffortTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
 struct RemovedSeries {
   int db;
   std::string name;
-  std::string source;
+  std::optional<std::string> source;
   std::vector<std::string> destinations;
 };
 extern std::vector<RemovedSeries> removed_series;

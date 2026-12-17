@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -13,6 +15,15 @@ struct CompactionFlush {
   std::string dest_key;
   int64_t bucket_ts = 0;
   double value = 0.0;
+  bool is_delete = false;
+  int64_t delete_end_ts = 0;
+
+  // For a range deletion, only remove bucket starts that actually had
+  // source samples. The sorted timestamps are shared by all destinations.
+  std::shared_ptr<const std::vector<int64_t>> deleted_timestamps = nullptr;
+  int64_t delete_duration = 0;
+  int64_t delete_align = 0;
+  bool MatchesDeletedBucket(int64_t ts, size_t* cursor) const;
 };
 
 struct CompactionRule {

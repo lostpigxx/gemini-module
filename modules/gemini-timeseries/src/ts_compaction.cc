@@ -2,12 +2,22 @@
 
 namespace gemini_ts {
 
+bool CompactionFlush::MatchesDeletedBucket(int64_t ts, size_t* cursor) const {
+  if (!deleted_timestamps) return true;
+  const auto& removed = *deleted_timestamps;
+  // Both streams are ordered. The first removed timestamp >= ts is enough
+  // to decide whether ts is one of the affected bucket starts.
+  while (*cursor < removed.size() && removed[*cursor] < ts) ++*cursor;
+  return *cursor < removed.size() && ComputeBucketStart(removed[*cursor], delete_align, delete_duration) == ts;
+}
+
 bool CompactionRule::OnSample(int64_t ts, double val, CompactionFlush* out_flush) {
   if (bucket_duration <= 0) return false;
   int64_t b_start = ComputeBucketStart(ts, align_ts, bucket_duration);
+  int64_t b_end = ComputeBucketEnd(ts, align_ts, bucket_duration);
 
   if (!has_open_bucket) {
-    open_bucket.Reset(b_start, ComputeBucketEnd(b_start, bucket_duration));
+    open_bucket.Reset(b_start, b_end);
     open_bucket.AddSample(ts, val);
     has_open_bucket = true;
     return false;
@@ -28,15 +38,13 @@ bool CompactionRule::OnSample(int64_t ts, double val, CompactionFlush* out_flush
   const Sample* prev_s = has_prev_bucket_last ? &prev_bucket_last : nullptr;
   double flushed_val = open_bucket.Finalize(agg_type, prev_s, &next_s);
   if (out_flush) {
-    out_flush->dest_key = dest_key;
-    out_flush->bucket_ts = open_bucket.bucket_start;
-    out_flush->value = flushed_val;
+    *out_flush = {dest_key, open_bucket.bucket_start, flushed_val};
   }
 
   has_prev_bucket_last = true;
   prev_bucket_last = Sample{open_bucket.last_ts, open_bucket.last_val};
 
-  open_bucket.Reset(b_start, ComputeBucketEnd(b_start, bucket_duration));
+  open_bucket.Reset(b_start, b_end);
   open_bucket.AddSample(ts, val);
   return true;
 }

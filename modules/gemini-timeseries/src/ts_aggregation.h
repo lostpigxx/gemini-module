@@ -23,7 +23,8 @@ struct BucketAccumulator {
   double sum = 0.0;
   double mean = 0.0;
   double m2 = 0.0;
-  double twa_area = 0.0;
+  double m2_scale = 1.0;
+  double twa_area = 0.0;  // Stores overflow-safe time-weighted mean over [twa_start_ts, twa_end_ts]
   int64_t twa_start_ts = 0;
   int64_t twa_end_ts = 0;
   uint64_t count = 0;
@@ -67,14 +68,26 @@ struct RangeQueryOptions {
 
 // Executes TS.RANGE / TS.REVRANGE on a TimeSeries, optionally injecting an open compaction
 // bucket sample (`latest_sample`) when `opts.latest` is true.
+// When `out_is_missing` is non-null, records 1 for empty buckets that have no defined fill value
+// (e.g. NaN gaps from avg/min/max/std/var/range/first with EMPTY), and 0 for valid observations/fills.
 void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, const Sample* latest_sample,
-                       std::vector<Sample>* out);
+                       std::vector<Sample>* out, std::vector<uint8_t>* out_is_missing = nullptr);
+
+// Checks and deducts GROUPBY EMPTY expansion budget for one series in O(log B) without materializing buckets.
+// Returns false and sets opts.group_budget->exceeded if the budget is exceeded.
+bool CheckGroupExpansionBudget(const TimeSeries& ts, const RangeQueryOptions& opts, const Sample* latest_sample);
+
+// Returns true if EMPTY buckets for `agg` carry a missing/undefined value (rather than a concrete fill like 0/last/twa).
+inline bool AggEmptyBucketIsMissing(AggType agg) {
+  return agg != AggType::kCount && agg != AggType::kSum && agg != AggType::kLast && agg != AggType::kTwa;
+}
 
 // Executes GROUPBY ... REDUCE across multiple series' sample lists (each sorted ascending or descending
 // according to `reverse`). Outputs grouped series sorted by group label value.
 struct GroupReduceInput {
   std::string group_value;
   std::vector<Sample> samples;
+  std::vector<uint8_t> is_missing;  // Optional: parallel to `samples`; 1 = missing empty bucket (ignored in reduction)
 };
 
 struct GroupReduceOutput {

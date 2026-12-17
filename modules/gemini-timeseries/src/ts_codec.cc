@@ -1,5 +1,6 @@
 #include "ts_codec.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace gemini_ts {
@@ -7,9 +8,13 @@ namespace gemini_ts {
 namespace {
 
 static constexpr uint8_t kCodecMagic[4] = {'G', 'M', 'T', 'S'};
-static constexpr uint8_t kCodecVersion = 1;
+static constexpr uint8_t kCodecVersionV1 = 1;
+static constexpr uint8_t kCodecVersion = 2;
 static constexpr uint8_t kKindHeader = 0;
 static constexpr uint8_t kKindData = 1;
+static constexpr uint8_t kKindMetaAppend = 2;
+static constexpr uint8_t kKindFragment = 3;
+static constexpr size_t kFragmentHeaderBytes = 6 + 4 + 4;  // prefix, total, offset
 
 void WriteU8(std::string* out, uint8_t v) { out->push_back(static_cast<char>(v)); }
 
@@ -60,11 +65,45 @@ void SerializeBucketAccumulator(std::string* out, const BucketAccumulator& b) {
   WriteDouble(out, b.sum);
   WriteDouble(out, b.mean);
   WriteDouble(out, b.m2);
+  WriteDouble(out, b.m2_scale);
   WriteDouble(out, b.twa_area);
   WriteI64(out, b.twa_start_ts);
   WriteI64(out, b.twa_end_ts);
   WriteU64(out, b.count);
   WriteU8(out, b.has_nan ? 1 : 0);
+}
+
+void SerializeRule(std::string* out, const CompactionRule& r) {
+  WriteString(out, r.dest_key);
+  WriteU8(out, static_cast<uint8_t>(r.agg_type));
+  WriteI64(out, r.bucket_duration);
+  WriteI64(out, r.align_ts);
+  WriteU8(out, r.has_open_bucket ? 1 : 0);
+  if (r.has_open_bucket) {
+    SerializeBucketAccumulator(out, r.open_bucket);
+  }
+  WriteU8(out, r.has_prev_bucket_last ? 1 : 0);
+  if (r.has_prev_bucket_last) {
+    WriteI64(out, r.prev_bucket_last.ts);
+    WriteDouble(out, r.prev_bucket_last.val);
+  }
+}
+
+size_t SerializedLabelBytes(const Label& l) { return 4 + l.key.size() + 4 + l.value.size(); }
+
+size_t SerializedRuleBytes(const CompactionRule& r) {
+  size_t sz = 4 + r.dest_key.size() + 1 + 8 + 8 + 1;
+  if (r.has_open_bucket) sz += 129;  // 4*8 (ts) + 9*8 (doubles incl. m2_scale) + 2*8 (twa ts) + 8 (cnt) + 1 (has_nan)
+  sz += 1;
+  if (r.has_prev_bucket_last) sz += 16;
+  return sz;
+}
+
+size_t SerializedChunkBytes(const TsChunk* c) {
+  if (c->Encoding() == ChunkEncoding::kCompressed) {
+    return 1 + 4 + 4 + 4 + 4 + c->GorillaState().UsedBytes();
+  }
+  return 1 + 4 + 4 + 4 + static_cast<size_t>(c->Count()) * sizeof(Sample);
 }
 
 void SerializeSingleChunk(std::string* out, const TsChunk* c) {
@@ -151,105 +190,330 @@ class BufReader {
   size_t pos_ = 0;
 };
 
-bool DeserializeBucketAccumulator(BufReader* br, BucketAccumulator* b) {
+bool DeserializeBucketAccumulator(BufReader* br, uint8_t ver, BucketAccumulator* b) {
   uint8_t has_nan = 0;
   if (!br->ReadI64(&b->bucket_start) || !br->ReadI64(&b->bucket_end) || !br->ReadI64(&b->first_ts) ||
       !br->ReadI64(&b->last_ts) || !br->ReadDouble(&b->first_val) || !br->ReadDouble(&b->last_val) ||
       !br->ReadDouble(&b->min_val) || !br->ReadDouble(&b->max_val) || !br->ReadDouble(&b->sum) ||
-      !br->ReadDouble(&b->mean) || !br->ReadDouble(&b->m2) || !br->ReadDouble(&b->twa_area) ||
-      !br->ReadI64(&b->twa_start_ts) || !br->ReadI64(&b->twa_end_ts) || !br->ReadU64(&b->count) ||
-      !br->ReadU8(&has_nan)) {
+      !br->ReadDouble(&b->mean) || !br->ReadDouble(&b->m2)) {
     return false;
+  }
+  if (ver >= kCodecVersion) {
+    if (!br->ReadDouble(&b->m2_scale) || !(b->m2_scale >= 1.0) || !std::isfinite(b->m2_scale)) return false;
+  } else {
+    b->m2_scale = 1.0;
+  }
+  if (!br->ReadDouble(&b->twa_area) || !br->ReadI64(&b->twa_start_ts) || !br->ReadI64(&b->twa_end_ts) ||
+      !br->ReadU64(&b->count) || !br->ReadU8(&has_nan)) {
+    return false;
+  }
+  if (ver < kCodecVersion && b->twa_end_ts > b->twa_start_ts) {
+    double dt = static_cast<double>(static_cast<uint64_t>(b->twa_end_ts) - static_cast<uint64_t>(b->twa_start_ts));
+    b->twa_area = b->twa_area / dt;
   }
   b->has_nan = (has_nan != 0);
   return true;
 }
 
+bool DeserializeRule(BufReader* br, uint8_t ver, CompactionRule* r) {
+  uint8_t agg_u8 = 0, has_open = 0;
+  if (!br->ReadString(&r->dest_key) || !br->ReadU8(&agg_u8) || !br->ReadI64(&r->bucket_duration) ||
+      !br->ReadI64(&r->align_ts) || !br->ReadU8(&has_open)) {
+    return false;
+  }
+  if (agg_u8 == 0 || agg_u8 > static_cast<uint8_t>(AggType::kTwa) || r->bucket_duration <= 0) {
+    return false;
+  }
+  r->agg_type = static_cast<AggType>(agg_u8);
+  r->has_open_bucket = (has_open != 0);
+  if (r->has_open_bucket && !DeserializeBucketAccumulator(br, ver, &r->open_bucket)) {
+    return false;
+  }
+  uint8_t has_prev = 0;
+  if (!br->ReadU8(&has_prev)) return false;
+  r->has_prev_bucket_last = (has_prev != 0);
+  if (r->has_prev_bucket_last) {
+    if (!br->ReadI64(&r->prev_bucket_last.ts) || !br->ReadDouble(&r->prev_bucket_last.val)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ApplyData(BufReader br, uint32_t n_chunks, TimeSeries* ts) {
+  // Each chunk needs at least 1 (enc) + 4 (max) + 4 (cnt) + 4 (len) bytes.
+  if (n_chunks > br.Remaining() / 13 || n_chunks > kMaxSeriesChunks - ts->ChunkCount()) return false;
+  std::vector<TsChunk*> staged;
+  staged.reserve(n_chunks);
+  auto cleanup = [&]() {
+    for (TsChunk* c : staged) TsChunk::Destroy(c);
+    staged.clear();
+  };
+
+  bool has_prev = !ts->Empty();
+  int64_t prev_last_ts = has_prev ? ts->LastTimestamp() : 0;
+
+  for (uint32_t i = 0; i < n_chunks; i++) {
+    uint8_t enc_u8 = 0;
+    uint32_t max_bytes = 0, count = 0;
+    if (!br.ReadU8(&enc_u8) || !br.ReadU32(&max_bytes) || !br.ReadU32(&count) || count == 0 ||
+        max_bytes < kMinChunkSizeBytes || max_bytes > kMaxChunkSizeBytes) {
+      cleanup();
+      return false;
+    }
+    TsChunk* chunk = nullptr;
+    if (enc_u8 == static_cast<uint8_t>(ChunkEncoding::kCompressed)) {
+      uint32_t bit_pos = 0, byte_len = 0;
+      const uint8_t* ptr = nullptr;
+      if (!br.ReadU32(&bit_pos) || !br.ReadU32(&byte_len) || byte_len > kMaxChunkSizeBytes * 2 ||
+          static_cast<uint64_t>(bit_pos) > static_cast<uint64_t>(byte_len) * 8ULL ||
+          !br.ReadBytes(byte_len, &ptr)) {
+        cleanup();
+        return false;
+      }
+      chunk = TsChunk::RestoreCompressed(max_bytes, ptr, byte_len, bit_pos, count);
+    } else if (enc_u8 == static_cast<uint8_t>(ChunkEncoding::kUncompressed)) {
+      uint32_t byte_len = 0;
+      const uint8_t* ptr = nullptr;
+      if (!br.ReadU32(&byte_len) ||
+          static_cast<uint64_t>(byte_len) != static_cast<uint64_t>(count) * sizeof(Sample) ||
+          byte_len > kMaxChunkSizeBytes * 2 || !br.ReadBytes(byte_len, &ptr)) {
+        cleanup();
+        return false;
+      }
+      std::vector<Sample> tmp(count);
+      std::memcpy(tmp.data(), ptr, byte_len);
+      chunk = TsChunk::RestoreUncompressed(max_bytes, tmp.data(), count);
+    } else {
+      cleanup();
+      return false;
+    }
+    if (!chunk || chunk->Empty() || (has_prev && chunk->FirstTs() <= prev_last_ts)) {
+      TsChunk::Destroy(chunk);
+      cleanup();
+      return false;
+    }
+    prev_last_ts = chunk->LastTs();
+    has_prev = true;
+    staged.push_back(chunk);
+  }
+
+  if (!br.AtEnd()) {
+    cleanup();
+    return false;
+  }
+
+  for (size_t i = 0; i < staged.size(); i++) {
+    if (!ts->AppendRestoredChunk(staged[i])) {
+      for (size_t j = i; j < staged.size(); j++) TsChunk::Destroy(staged[j]);
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
-std::vector<std::string> EncodeTimeSeriesAofChunks(const TimeSeries& ts, size_t max_chunk_bytes) {
+void StreamTimeSeriesAofChunks(const TimeSeries& ts, size_t max_chunk_bytes, const AofChunkEmitFn& emit) {
   if (max_chunk_bytes < 4096) max_chunk_bytes = 4096;
-  std::vector<std::string> result;
 
-  // Chunk 0: Metadata + Labels + Rules + SourceKey
-  std::string hdr;
-  WriteHeaderPrefix(&hdr, kKindHeader);
-  WriteU64(&hdr, ts.RetentionMs());
-  WriteU32(&hdr, ts.ChunkSizeBytes());
-  WriteU8(&hdr, static_cast<uint8_t>(ts.Encoding()));
-  WriteU8(&hdr, static_cast<uint8_t>(ts.GetDuplicatePolicy()));
-  WriteU64(&hdr, ts.IgnoreMaxTimeDiff());
-  WriteDouble(&hdr, ts.IgnoreMaxValDiff());
-  WriteString(&hdr, ts.SourceKey());
+  std::string pkt;
+  pkt.reserve(std::min<size_t>(max_chunk_bytes, 65536));
+
+  // Chunk 0: Metadata + SourceKey + as many Labels & Rules as fit within max_chunk_bytes.
+  WriteHeaderPrefix(&pkt, kKindHeader);
+  WriteU64(&pkt, ts.RetentionMs());
+  WriteU32(&pkt, ts.ChunkSizeBytes());
+  WriteU8(&pkt, static_cast<uint8_t>(ts.Encoding()));
+  WriteU8(&pkt, static_cast<uint8_t>(ts.GetDuplicatePolicy()));
+  WriteU64(&pkt, ts.IgnoreMaxTimeDiff());
+  WriteDouble(&pkt, ts.IgnoreMaxValDiff());
+  WriteU8(&pkt, ts.HasSourceKey() ? 1 : 0);
+  if (ts.HasSourceKey()) {
+    WriteString(&pkt, ts.SourceKey());
+  }
 
   const auto& labels = ts.Labels();
-  WriteU32(&hdr, static_cast<uint32_t>(labels.size()));
-  for (const auto& l : labels) {
-    WriteString(&hdr, l.key);
-    WriteString(&hdr, l.value);
-  }
-
   const auto& rules = ts.Rules();
-  WriteU32(&hdr, static_cast<uint32_t>(rules.size()));
-  for (const auto& r : rules) {
-    WriteString(&hdr, r.dest_key);
-    WriteU8(&hdr, static_cast<uint8_t>(r.agg_type));
-    WriteI64(&hdr, r.bucket_duration);
-    WriteI64(&hdr, r.align_ts);
-    WriteU8(&hdr, r.has_open_bucket ? 1 : 0);
-    if (r.has_open_bucket) {
-      SerializeBucketAccumulator(&hdr, r.open_bucket);
-    }
-    WriteU8(&hdr, r.has_prev_bucket_last ? 1 : 0);
-    if (r.has_prev_bucket_last) {
-      WriteI64(&hdr, r.prev_bucket_last.ts);
-      WriteDouble(&hdr, r.prev_bucket_last.val);
+  size_t label_idx = 0;
+  size_t rule_idx = 0;
+
+  // Reserve 9 bytes for has_more_meta (1) + n_labels (4) + n_rules (4)
+  size_t hdr_budget = (pkt.size() + 9 <= max_chunk_bytes) ? (max_chunk_bytes - pkt.size() - 9) : 0;
+  size_t hdr_labels = 0;
+  size_t used = 0;
+  while (label_idx < labels.size()) {
+    size_t need = SerializedLabelBytes(labels[label_idx]);
+    if (used + need > hdr_budget) break;
+    used += need;
+    hdr_labels++;
+    label_idx++;
+  }
+  size_t hdr_rules = 0;
+  if (label_idx == labels.size()) {
+    while (rule_idx < rules.size()) {
+      size_t need = SerializedRuleBytes(rules[rule_idx]);
+      if (used + need > hdr_budget) break;
+      used += need;
+      hdr_rules++;
+      rule_idx++;
     }
   }
-  result.push_back(std::move(hdr));
 
-  // Data chunks: pack TsChunks up to max_chunk_bytes
-  size_t i = 0;
-  while (i < ts.ChunkCount()) {
-    std::string body;
-    uint32_t packed = 0;
-    while (i < ts.ChunkCount()) {
-      std::string one;
-      SerializeSingleChunk(&one, ts.ChunkAt(i));
-      if (packed > 0 && body.size() + one.size() + 10 > max_chunk_bytes) {
-        break;
+  const bool hdr_has_more_meta = (label_idx < labels.size() || rule_idx < rules.size());
+  WriteU8(&pkt, hdr_has_more_meta ? 1 : 0);
+  WriteU32(&pkt, static_cast<uint32_t>(hdr_labels));
+  for (size_t j = 0; j < hdr_labels; j++) {
+    WriteString(&pkt, labels[j].key);
+    WriteString(&pkt, labels[j].value);
+  }
+  WriteU32(&pkt, static_cast<uint32_t>(hdr_rules));
+  for (size_t j = 0; j < hdr_rules; j++) {
+    SerializeRule(&pkt, rules[j]);
+  }
+  emit(pkt.data(), pkt.size());
+
+  // Emit any remaining labels/rules via kKindMetaAppend packets bounded by max_chunk_bytes.
+  while (label_idx < labels.size() || rule_idx < rules.size()) {
+    pkt.clear();
+    WriteHeaderPrefix(&pkt, kKindMetaAppend);
+    // Overhead: 6 (prefix) + 1 (has_more_meta) + 4 (n_labels) + 4 (n_rules) = 15
+    size_t avail = max_chunk_bytes > 15 ? (max_chunk_bytes - 15) : 0;
+    size_t batch_labels = 0;
+    size_t batch_rules = 0;
+    size_t batch_bytes = 0;
+
+    size_t li = label_idx;
+    while (li < labels.size()) {
+      size_t need = SerializedLabelBytes(labels[li]);
+      if ((batch_labels > 0 || batch_rules > 0) && batch_bytes + need > avail) break;
+      batch_bytes += need;
+      batch_labels++;
+      li++;
+      if (batch_bytes >= avail) break;
+    }
+    size_t ri = rule_idx;
+    if (li == labels.size()) {
+      while (ri < rules.size()) {
+        size_t need = SerializedRuleBytes(rules[ri]);
+        if ((batch_labels > 0 || batch_rules > 0) && batch_bytes + need > avail) break;
+        batch_bytes += need;
+        batch_rules++;
+        ri++;
+        if (batch_bytes >= avail) break;
       }
-      body.append(one);
-      packed++;
-      i++;
     }
-    std::string pkt;
-    pkt.reserve(10 + body.size());
-    WriteHeaderPrefix(&pkt, kKindData);
-    WriteU32(&pkt, packed);
-    pkt.append(body);
-    result.push_back(std::move(pkt));
+
+    const bool more_meta = (li < labels.size() || ri < rules.size());
+    WriteU8(&pkt, more_meta ? 1 : 0);
+    WriteU32(&pkt, static_cast<uint32_t>(batch_labels));
+    for (size_t j = 0; j < batch_labels; j++) {
+      WriteString(&pkt, labels[label_idx + j].key);
+      WriteString(&pkt, labels[label_idx + j].value);
+    }
+    WriteU32(&pkt, static_cast<uint32_t>(batch_rules));
+    for (size_t j = 0; j < batch_rules; j++) {
+      SerializeRule(&pkt, rules[rule_idx + j]);
+    }
+    label_idx = li;
+    rule_idx = ri;
+    emit(pkt.data(), pkt.size());
   }
 
+  // Stream data chunks: pack TsChunks up to max_chunk_bytes, splitting oversized chunks so
+  // every data packet stays <= max_chunk_bytes.
+  pkt.clear();
+  uint32_t packed = 0;
+  auto flush_data_pkt = [&]() {
+    if (packed == 0) return;
+    // Patch packed count at byte offset 6 (right after 6-byte header prefix).
+    std::memcpy(&pkt[6], &packed, sizeof(packed));
+    emit(pkt.data(), pkt.size());
+    pkt.clear();
+    packed = 0;
+  };
+  auto begin_data_pkt = [&]() {
+    pkt.clear();
+    WriteHeaderPrefix(&pkt, kKindData);
+    WriteU32(&pkt, 0);  // placeholder for packed count
+    packed = 0;
+  };
+
+  constexpr size_t kDataPktHeader = 10;  // 6 prefix + 4 count
+  std::string serialized;
+
+  for (size_t i = 0; i < ts.ChunkCount(); i++) {
+    const TsChunk* c = ts.ChunkAt(i);
+    const size_t c_bytes = SerializedChunkBytes(c);
+
+    if (kDataPktHeader + c_bytes <= max_chunk_bytes) {
+      if (packed > 0 && pkt.size() + c_bytes > max_chunk_bytes) {
+        flush_data_pkt();
+      }
+      if (packed == 0) begin_data_pkt();
+      SerializeSingleChunk(&pkt, c);
+      packed++;
+      continue;
+    }
+
+    // Split the wire representation only. Changing physical chunk boundaries
+    // changes floating-point reduction order and eviction after an AOF restart.
+    flush_data_pkt();
+    serialized.clear();
+    SerializeSingleChunk(&serialized, c);
+    for (size_t pos = 0; pos < serialized.size();) {
+      const size_t take = std::min(max_chunk_bytes - kFragmentHeaderBytes, serialized.size() - pos);
+      pkt.clear();
+      WriteHeaderPrefix(&pkt, kKindFragment);
+      WriteU32(&pkt, static_cast<uint32_t>(serialized.size()));
+      WriteU32(&pkt, static_cast<uint32_t>(pos));
+      pkt.append(serialized, pos, take);
+      emit(pkt.data(), pkt.size());
+      pos += take;
+    }
+  }
+  flush_data_pkt();
+}
+
+std::vector<std::string> EncodeTimeSeriesAofChunks(const TimeSeries& ts, size_t max_chunk_bytes) {
+  std::vector<std::string> result;
+  StreamTimeSeriesAofChunks(ts, max_chunk_bytes,
+                            [&](const char* data, size_t len) { result.emplace_back(data, len); });
   return result;
 }
 
-bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_ptr, bool destroy_existing) {
+bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_ptr, bool destroy_existing,
+                             bool* out_meta_complete) {
+  if (out_meta_complete) *out_meta_complete = true;
   if (!data || len < 6 || !ts_ptr) return false;
   if (std::memcmp(data, kCodecMagic, 4) != 0) return false;
 
   BufReader br(data + 4, len - 4);
   uint8_t ver = 0, kind = 0;
-  if (!br.ReadU8(&ver) || !br.ReadU8(&kind) || ver != kCodecVersion) return false;
+  if (!br.ReadU8(&ver) || !br.ReadU8(&kind) || (ver != kCodecVersionV1 && ver != kCodecVersion)) return false;
 
   if (kind == kKindHeader) {
     TimeSeriesOptions opts;
     uint8_t enc_u8 = 0, dup_u8 = 0;
+    bool has_source_key = false;
+    bool has_more_meta = false;
     std::string source_key;
     if (!br.ReadU64(&opts.retention_ms) || !br.ReadU32(&opts.chunk_size_bytes) ||
         !br.ReadU8(&enc_u8) || !br.ReadU8(&dup_u8) || !br.ReadU64(&opts.ignore_max_time_diff) ||
-        !br.ReadDouble(&opts.ignore_max_val_diff) || !br.ReadString(&source_key)) {
+        !br.ReadDouble(&opts.ignore_max_val_diff)) {
       return false;
+    }
+    if (ver >= kCodecVersion) {
+      uint8_t has_src = 0;
+      if (!br.ReadU8(&has_src) || has_src > 1) return false;
+      has_source_key = (has_src != 0);
+      if (has_source_key && !br.ReadString(&source_key)) return false;
+      uint8_t more = 0;
+      if (!br.ReadU8(&more) || more > 1) return false;
+      has_more_meta = (more != 0);
+    } else {
+      if (!br.ReadString(&source_key)) return false;
+      has_source_key = !source_key.empty();
     }
     if (opts.chunk_size_bytes < kMinChunkSizeBytes || opts.chunk_size_bytes > kMaxChunkSizeBytes) return false;
     if (enc_u8 > static_cast<uint8_t>(ChunkEncoding::kUncompressed)) return false;
@@ -258,8 +522,6 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
     opts.duplicate_policy = static_cast<DuplicatePolicy>(dup_u8);
 
     uint32_t n_labels = 0;
-    // Each label has two length prefixes. Each rule has at least a string
-    // prefix, an aggregation byte, two int64 fields and two presence flags.
     if (!br.ReadU32(&n_labels) || n_labels > br.Remaining() / 8) return false;
     for (uint32_t i = 0; i < n_labels; i++) {
       Label l;
@@ -272,113 +534,97 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
     std::vector<CompactionRule> rules;
     for (uint32_t i = 0; i < n_rules; i++) {
       CompactionRule r;
-      uint8_t agg_u8 = 0, has_open = 0;
-      if (!br.ReadString(&r.dest_key) || !br.ReadU8(&agg_u8) || !br.ReadI64(&r.bucket_duration) ||
-          !br.ReadI64(&r.align_ts) || !br.ReadU8(&has_open)) {
-        return false;
-      }
-      if (agg_u8 == 0 || agg_u8 > static_cast<uint8_t>(AggType::kTwa) || r.bucket_duration <= 0) {
-        return false;
-      }
-      r.agg_type = static_cast<AggType>(agg_u8);
-      r.has_open_bucket = (has_open != 0);
-      if (r.has_open_bucket && !DeserializeBucketAccumulator(&br, &r.open_bucket)) {
-        return false;
-      }
-      uint8_t has_prev = 0;
-      if (!br.ReadU8(&has_prev)) return false;
-      r.has_prev_bucket_last = (has_prev != 0);
-      if (r.has_prev_bucket_last) {
-        if (!br.ReadI64(&r.prev_bucket_last.ts) || !br.ReadDouble(&r.prev_bucket_last.val)) {
-          return false;
-        }
-      }
+      if (!DeserializeRule(&br, ver, &r)) return false;
       rules.push_back(std::move(r));
     }
     if (!br.AtEnd()) return false;
 
     TimeSeries* ts = TimeSeries::Create(opts);
     if (!ts) return false;
-    if (!source_key.empty()) ts->SetSourceKey(source_key);
+    if (has_source_key) ts->SetSourceKey(source_key);
     ts->MutableRules() = std::move(rules);
 
     if (destroy_existing && *ts_ptr) TimeSeries::Destroy(*ts_ptr);
     *ts_ptr = ts;
+    if (out_meta_complete) *out_meta_complete = !has_more_meta;
     return true;
   }
 
-  if (kind == kKindData) {
-    if (!*ts_ptr) return false;
-    uint32_t n_chunks = 0;
-    if (!br.ReadU32(&n_chunks) || n_chunks > 1000000) return false;
-
-    // Stage and validate all chunks before mutating `*ts_ptr` (atomic on error).
-    std::vector<TsChunk*> staged;
-    staged.reserve(n_chunks);
-    auto cleanup = [&]() {
-      for (TsChunk* c : staged) TsChunk::Destroy(c);
-      staged.clear();
-    };
-
-    bool has_prev = !(*ts_ptr)->Empty();
-    int64_t prev_last_ts = has_prev ? (*ts_ptr)->LastTimestamp() : 0;
-
-    for (uint32_t i = 0; i < n_chunks; i++) {
-      uint8_t enc_u8 = 0;
-      uint32_t max_bytes = 0, count = 0;
-      if (!br.ReadU8(&enc_u8) || !br.ReadU32(&max_bytes) || !br.ReadU32(&count) || count == 0 ||
-          max_bytes < kMinChunkSizeBytes || max_bytes > kMaxChunkSizeBytes) {
-        cleanup();
-        return false;
-      }
-      TsChunk* chunk = nullptr;
-      if (enc_u8 == static_cast<uint8_t>(ChunkEncoding::kCompressed)) {
-        uint32_t bit_pos = 0, byte_len = 0;
-        const uint8_t* ptr = nullptr;
-        if (!br.ReadU32(&bit_pos) || !br.ReadU32(&byte_len) || byte_len > kMaxChunkSizeBytes * 2 ||
-            static_cast<uint64_t>(bit_pos) > static_cast<uint64_t>(byte_len) * 8ULL ||
-            !br.ReadBytes(byte_len, &ptr)) {
-          cleanup();
-          return false;
-        }
-        chunk = TsChunk::RestoreCompressed(max_bytes, ptr, byte_len, bit_pos, count);
-      } else if (enc_u8 == static_cast<uint8_t>(ChunkEncoding::kUncompressed)) {
-        uint32_t byte_len = 0;
-        const uint8_t* ptr = nullptr;
-        if (!br.ReadU32(&byte_len) ||
-            static_cast<uint64_t>(byte_len) != static_cast<uint64_t>(count) * sizeof(Sample) ||
-            byte_len > kMaxChunkSizeBytes * 2 || !br.ReadBytes(byte_len, &ptr)) {
-          cleanup();
-          return false;
-        }
-        std::vector<Sample> tmp(count);
-        std::memcpy(tmp.data(), ptr, byte_len);
-        chunk = TsChunk::RestoreUncompressed(max_bytes, tmp.data(), count);
-      } else {
-        cleanup();
-        return false;
-      }
-      if (!chunk || chunk->Empty() || (has_prev && chunk->FirstTs() <= prev_last_ts)) {
-        TsChunk::Destroy(chunk);
-        cleanup();
-        return false;
-      }
-      prev_last_ts = chunk->LastTs();
-      has_prev = true;
-      staged.push_back(chunk);
+  if (kind == kKindMetaAppend) {
+    if (ver < kCodecVersion || !*ts_ptr || (*ts_ptr)->pending_chunk_) return false;
+    uint8_t more = 0;
+    if (!br.ReadU8(&more) || more > 1) return false;
+    uint32_t n_labels = 0;
+    if (!br.ReadU32(&n_labels) || n_labels > br.Remaining() / 8) return false;
+    std::vector<Label> extra_labels;
+    for (uint32_t i = 0; i < n_labels; i++) {
+      Label l;
+      if (!br.ReadString(&l.key) || !br.ReadString(&l.value)) return false;
+      extra_labels.push_back(std::move(l));
     }
 
-    if (!br.AtEnd()) {
-      cleanup();
+    uint32_t n_rules = 0;
+    if (!br.ReadU32(&n_rules) || n_rules > br.Remaining() / 23) return false;
+    std::vector<CompactionRule> extra_rules;
+    for (uint32_t i = 0; i < n_rules; i++) {
+      CompactionRule r;
+      if (!DeserializeRule(&br, ver, &r)) return false;
+      extra_rules.push_back(std::move(r));
+    }
+    if (!br.AtEnd()) return false;
+
+    if (!extra_labels.empty()) {
+      // Rewrite emits labels in key order. Append disjoint sorted runs without
+      // copying and sorting all earlier packets on each replay command.
+      auto& labels = (*ts_ptr)->labels_;
+      const bool ordered = (labels.empty() || labels.back().key < extra_labels.front().key) &&
+          std::adjacent_find(extra_labels.begin(), extra_labels.end(), [](const Label& a, const Label& b) {
+            return a.key >= b.key;
+          }) == extra_labels.end();
+      labels.insert(labels.end(), std::make_move_iterator(extra_labels.begin()),
+                    std::make_move_iterator(extra_labels.end()));
+      if (!ordered) (*ts_ptr)->SetLabels(labels);
+    }
+    if (!extra_rules.empty()) {
+      auto& dst_rules = (*ts_ptr)->MutableRules();
+      for (auto& r : extra_rules) {
+        if (!(*ts_ptr)->HasRuleTo(r.dest_key)) {
+          dst_rules.push_back(std::move(r));
+        }
+      }
+    }
+    if (out_meta_complete) *out_meta_complete = (more == 0);
+    return true;
+  }
+
+  if (!*ts_ptr) return false;
+  auto& pending = (*ts_ptr)->pending_chunk_;
+  if (kind == kKindData) {
+    uint32_t n_chunks = 0;
+    return !pending && br.ReadU32(&n_chunks) && ApplyData(br, n_chunks, *ts_ptr);
+  }
+  if (kind == kKindFragment && ver == kCodecVersion) {
+    uint32_t total = 0, offset = 0;
+    if (!br.ReadU32(&total) || !br.ReadU32(&offset) || total < 13 || total > kMaxChunkSizeBytes * 2 + 17 ||
+        offset >= total || br.Remaining() == 0 || br.Remaining() > total - offset) return false;
+    if (pending ? (pending->total != total || pending->bytes.size() != offset) : offset != 0) return false;
+    const size_t count = br.Remaining();
+    const uint8_t* bytes = nullptr;
+    if (!br.ReadBytes(count, &bytes)) return false;
+    if (!pending) {
+      if (count == total) return ApplyData(BufReader(bytes, count), 1, *ts_ptr);
+      pending = std::make_unique<TimeSeries::PendingChunk>();
+      pending->total = total;
+    }
+    pending->bytes.append(reinterpret_cast<const char*>(bytes), count);
+    if (pending->bytes.size() < total) return true;
+
+    BufReader complete(reinterpret_cast<const uint8_t*>(pending->bytes.data()), total);
+    if (!ApplyData(complete, 1, *ts_ptr)) {
+      pending->bytes.resize(offset);
       return false;
     }
-
-    for (size_t i = 0; i < staged.size(); i++) {
-      if (!(*ts_ptr)->AppendRestoredChunk(staged[i])) {
-        for (size_t j = i; j < staged.size(); j++) TsChunk::Destroy(staged[j]);
-        return false;
-      }
-    }
+    pending.reset();
     return true;
   }
 

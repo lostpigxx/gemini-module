@@ -739,6 +739,342 @@ test "TS.CREATERULE rejects reverse-order chaining (B->C then A->B) and config e
   assert_near [lindex [redis_command $fd CONFIG GET GeminiTimeSeries.ignore-max-val-diff] 1] 1e-7 1e-12
 }
 
+# ---- 8. Issue #106 Audit Regression Suite ----
+test "Issue #106 P1 #1: TS.DEL recomputes compaction buckets, clears empty buckets, and persists across restart" {
+  redis_command $fd FLUSHALL
+  redis_command $fd TS.CREATE delc:s
+  redis_command $fd TS.CREATE delc:d
+  redis_command $fd TS.CREATERULE delc:s delc:d AGGREGATION sum 10
+  redis_command $fd TS.MADD delc:s 1 2 delc:s 2 3 delc:s 11 4
+  assert_eq [redis_command $fd TS.DEL delc:s 2 11] 2
+  assert_eq [redis_command $fd TS.RANGE delc:s - +] {{1 2}}
+  assert_eq [redis_command $fd TS.RANGE delc:d - +] {}
+  assert_eq [redis_command $fd TS.RANGE delc:d - + LATEST] {{0 2}}
+  # Persist & reload between TS.DEL and next cross-bucket write
+  assert_eq [redis_command $fd SAVE] OK
+  redis_command $fd TS.ADD delc:s 21 8
+  assert_eq [redis_command $fd TS.RANGE delc:d - +] {{0 2}}
+  assert_eq [redis_command $fd TS.RANGE delc:d - + LATEST] {{0 2} {20 8}}
+}
+
+test "Issue #106 P1 #3: RESTORE REPLACE preserves live compaction links and detaches removed ones" {
+  redis_command $fd FLUSHALL
+  redis_command $fd TS.CREATE rr:s
+  redis_command $fd TS.CREATE rr:d
+  redis_command $fd TS.CREATERULE rr:s rr:d AGGREGATION sum 10
+  redis_command $fd TS.ADD rr:s 1 8
+
+  # In-place RESTORE REPLACE of source preserves dest's sourceKey and subsequent compaction
+  set dump_s [redis_command $fd DUMP rr:s]
+  assert_eq [redis_command $fd RESTORE rr:s 0 $dump_s REPLACE] OK
+  assert_eq [dict get [redis_command $fd TS.INFO rr:d] sourceKey] rr:s
+  redis_command $fd TS.ADD rr:s 11 9
+  assert_eq [redis_command $fd TS.RANGE rr:d - +] {{0 8}}
+  assert_eq [redis_command $fd TS.RANGE rr:d - + LATEST] {{0 8} {10 9}}
+
+  # In-place RESTORE REPLACE of destination preserves source's rules and subsequent compaction
+  set dump_d [redis_command $fd DUMP rr:d]
+  assert_eq [redis_command $fd RESTORE rr:d 0 $dump_d REPLACE] OK
+  assert_eq [llength [dict get [redis_command $fd TS.INFO rr:s] rules]] 1
+  redis_command $fd TS.ADD rr:s 21 5
+  assert_eq [redis_command $fd TS.RANGE rr:d - +] {{0 8} {10 9}}
+  assert_eq [redis_command $fd TS.RANGE rr:d - + LATEST] {{0 8} {10 9} {20 5}}
+
+  # Replacing source with unrelated series detaches destination's sourceKey
+  redis_command $fd TS.CREATE rr:plain
+  set dump_plain [redis_command $fd DUMP rr:plain]
+  assert_eq [redis_command $fd RESTORE rr:s 0 $dump_plain REPLACE] OK
+  assert_eq [dict get [redis_command $fd TS.INFO rr:d] sourceKey] "(nil)"
+}
+
+test "Issue #106 P1 #4: Empty-string source key does not contaminate recreated independent destination" {
+  redis_command $fd FLUSHALL
+  redis_command $fd TS.CREATE ""
+  redis_command $fd TS.CREATE em:d
+  assert_eq [redis_command $fd TS.CREATERULE "" em:d AGGREGATION sum 10] OK
+  redis_command $fd TS.ADD "" 1 12
+  # sourceKey must be empty string "", NOT nil, and LATEST must work
+  assert_eq [dict get [redis_command $fd TS.INFO em:d] sourceKey] ""
+  assert_eq [redis_command $fd TS.GET em:d LATEST] {0 12}
+
+  redis_command $fd DEL em:d
+  assert_eq [dict get [redis_command $fd TS.INFO ""] rules] {}
+  redis_command $fd TS.ADD em:d 0 77
+  redis_command $fd TS.ADD "" 11 13
+  assert_eq [redis_command $fd TS.GET em:d] {0 77}
+}
+
+test "Issue #106 P2 #6/#7/#8/#9/#10/#11: GROUPBY EMPTY, retention totalSamples, QUERYINDEX TTL, LATEST, extreme math, INT64_MIN" {
+  redis_command $fd FLUSHALL
+
+  # #6 GROUPBY skips missing EMPTY buckets while preserving real/filled observations
+  redis_command $fd TS.ADD gb:e 1 10 LABELS metric temp group a
+  redis_command $fd TS.ADD gb:e 21 10
+  redis_command $fd TS.ADD gb:f 11 20 LABELS metric temp group a
+  set r_sum [redis_command $fd TS.MRANGE - + AGGREGATION avg 10 EMPTY FILTER metric=temp GROUPBY group REDUCE sum]
+  assert_eq [lindex $r_sum 0 2] {{0 10} {10 20} {20 10}}
+  set r_cnt [redis_command $fd TS.MRANGE - + AGGREGATION avg 10 EMPTY FILTER metric=temp GROUPBY group REDUCE count]
+  assert_eq [lindex $r_cnt 0 2] {{0 1} {10 1} {20 1}}
+  set r_last [redis_command $fd TS.MRANGE - + AGGREGATION last 10 EMPTY FILTER metric=temp GROUPBY group REDUCE sum]
+  assert_eq [lindex $r_last 0 2] {{0 10} {10 30} {20 10}}
+
+  # #7 Retention totalSamples equals visible count and tail TS.DEL never resurrects expired samples
+  foreach enc {compressed uncompressed} {
+    foreach csz {48 4096} {
+      set k "ret:${enc}:${csz}"
+      redis_command $fd TS.CREATE $k RETENTION 5 ENCODING $enc CHUNK_SIZE $csz
+      redis_command $fd TS.MADD $k 1 11 $k 2 12 $k 3 13 $k 20 20
+      assert_eq [dict get [redis_command $fd TS.INFO $k] totalSamples] 1 "$k pre-del totalSamples"
+      assert_eq [redis_command $fd TS.DEL $k 20 20] 1 "$k del tail"
+      assert_eq [redis_command $fd TS.RANGE $k - +] {} "$k post-del empty"
+      redis_command $fd TS.MADD $k 1 11 $k 2 12 $k 3 13 $k 20 20
+      redis_command $fd TS.ALTER $k RETENTION 100
+      assert_eq [dict get [redis_command $fd TS.INFO $k DEBUG] storedSamples] 1
+      redis_command $fd TS.ALTER $k RETENTION 0
+      assert_eq [redis_command $fd TS.RANGE $k - +] {{20 20}} "$k expired prefix after ALTER"
+    }
+  }
+
+  # #8 QUERYINDEX excludes overdue keys even before active expire runs
+  redis_command $fd DEBUG SET-ACTIVE-EXPIRE 0
+  redis_command $fd TS.CREATE ttl:lazy LABELS k ttl
+  redis_command $fd PEXPIRE ttl:lazy 2
+  after 25
+  set qres [redis_command $fd TS.QUERYINDEX k=ttl]
+  redis_command $fd DEBUG SET-ACTIVE-EXPIRE 1
+  assert_eq $qres {} "TS.QUERYINDEX must not return expired key"
+
+  # #9 Unified LATEST overwrite semantics across GET/RANGE/REVRANGE
+  redis_command $fd TS.CREATE lat:p
+  redis_command $fd TS.CREATE lat:q
+  redis_command $fd TS.CREATERULE lat:p lat:q AGGREGATION sum 10
+  redis_command $fd TS.ADD lat:p 1 4
+  redis_command $fd TS.ADD lat:q 0 99
+  assert_eq [redis_command $fd TS.GET lat:q LATEST] {0 4}
+  assert_eq [redis_command $fd TS.RANGE lat:q - + LATEST] {{0 4}}
+  assert_eq [redis_command $fd TS.REVRANGE lat:q - + LATEST] {{0 4}}
+  redis_command $fd TS.ADD lat:q 30 3
+  assert_eq [redis_command $fd TS.RANGE lat:q 0 9 LATEST FILTER_BY_VALUE 4 4] {{0 4}}
+  assert_eq [redis_command $fd TS.REVRANGE lat:q 0 9 LATEST FILTER_BY_VALUE 4 4] {{0 4}}
+  assert_eq [redis_command $fd TS.RANGE lat:q 0 9 LATEST FILTER_BY_VALUE 99 99] {}
+  assert_eq [redis_command $fd TS.REVRANGE lat:q 0 9 LATEST FILTER_BY_VALUE 99 99] {}
+
+  # #10 Extreme finite values: AVG, TWA, VAR.P, STD.P
+  redis_command $fd TS.CREATE big:v ENCODING uncompressed
+  redis_command $fd TS.MADD big:v 1 1e308 big:v 2 1e308 big:v 13 -1e308 big:v 14 1e308
+  assert_near [lindex [redis_command $fd TS.RANGE big:v 0 9 AGGREGATION avg 10] 0 1] 1e308 1e295
+  assert_near [lindex [redis_command $fd TS.RANGE big:v 0 9 AGGREGATION twa 10] 0 1] 1e308 1e295
+  assert_eq [lindex [redis_command $fd TS.RANGE big:v 10 19 AGGREGATION var.p 10] 0 1] "inf"
+  assert_near [lindex [redis_command $fd TS.RANGE big:v 10 19 AGGREGATION std.p 10] 0 1] 1e308 1e295
+
+  # #11 INT64_MIN bucket alignment, EMPTY, and ALIGN INT64_MAX
+  redis_command $fd TS.CREATE min:t
+  redis_command $fd TS.MADD min:t -9223372036854775808 2 min:t -9223372036854775800 3
+  assert_eq [redis_command $fd TS.RANGE min:t - + AGGREGATION sum 10] {{-9223372036854775808 2} {-9223372036854775800 3}}
+  assert_eq [redis_command $fd TS.RANGE min:t - + FILTER_BY_VALUE 1 9 AGGREGATION sum 10 EMPTY] {{-9223372036854775808 2} {-9223372036854775800 3}}
+  assert_eq [redis_command $fd TS.RANGE min:t - + ALIGN 9223372036854775807 AGGREGATION sum 10] {{-9223372036854775808 2} {-9223372036854775803 3}}
+}
+
+test "Issue #106 P2 #12: WATCH notices peer rule changes and ignores no-op writes" {
+  redis_command $fd FLUSHALL
+  set fdb [redis_connect 127.0.0.1 $port]
+
+  redis_command $fd TS.CREATE w:s
+  redis_command $fd TS.CREATE w:d
+  redis_command $fd TS.CREATERULE w:s w:d AGGREGATION sum 10
+
+  # A failed command cannot replicate a repair of a one-sided RESTORE link.
+  redis_command $fd RESTORE w:orphan 0 [redis_command $fd DUMP w:d]
+  assert_eq [dict get [redis_command $fd TS.INFO w:orphan] sourceKey] w:s
+  redis_command $fd WATCH w:orphan
+  assert_eq [catch {redis_command $fdb TS.CREATERULE w:orphan w:d AGGREGATION sum 10} err] 1
+  assert_eq [string match "*already has a src rule*" $err] 1
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] {PONG}
+  assert_eq [dict get [redis_command $fd TS.INFO w:orphan] sourceKey] w:s
+  redis_command $fd TS.CREATE w:fresh
+  assert_eq [redis_command $fd TS.CREATERULE w:orphan w:fresh AGGREGATION sum 10] OK
+  assert_eq [dict get [redis_command $fd TS.INFO w:orphan] sourceKey] "(nil)"
+
+  # Watch dest, rename source -> EXEC must abort (nil)
+  redis_command $fd WATCH w:d
+  redis_command $fdb RENAME w:s w:s2
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] "(nil)" "WATCH dest must abort on source RENAME"
+
+  # Watch source, delete dest -> EXEC must abort (nil)
+  redis_command $fd WATCH w:s2
+  redis_command $fdb DEL w:d
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] "(nil)" "WATCH source must abort on dest DEL"
+
+  # Watch normal key, BLOCK dup / 0-hit DEL / FIRST dup -> EXEC must succeed
+  redis_command $fd TS.CREATE w:k DUPLICATE_POLICY block
+  redis_command $fd TS.ADD w:k 10 1
+
+  redis_command $fd WATCH w:k
+  catch {redis_command $fdb TS.ADD w:k 10 2}
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] {PONG} "WATCH must not abort on BLOCK duplicate"
+
+  redis_command $fd WATCH w:k
+  assert_eq [redis_command $fdb TS.DEL w:k 100 200] 0
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] {PONG} "WATCH must not abort on 0-hit TS.DEL"
+
+  redis_command $fd WATCH w:k
+  assert_eq [redis_command $fdb TS.ADD w:k 10 99 ON_DUPLICATE first] 10
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] {PONG} "WATCH must not abort on FIRST duplicate no-op"
+
+  close $fdb
+}
+
+test "Issue #106 P2 #14 & P3 #16/#17/#18: RESP3 MRANGE metadata, open-bucket digest, INFO stats, option validation" {
+  redis_command $fd FLUSHALL
+
+  # #14 RESP3 MRANGE aggregators & GROUPBY 4-tuple (including comma in key name)
+  redis_command $fd TS.ADD "k,1" 1 10 LABELS metric temp group a
+  redis_command $fd TS.ADD "k,2" 11 20 LABELS metric temp group a
+  set fd3 [redis_connect 127.0.0.1 $port]
+  redis_command $fd3 HELLO 3
+
+  set agg3 [redis_command $fd3 TS.MRANGE - + WITHLABELS AGGREGATION sum 10 FILTER metric=temp]
+  # Map: "k,1" -> [labels_map, {aggregators [sum]}, samples]
+  set e1 [dict get $agg3 "k,1"]
+  assert_eq [llength $e1] 3
+  assert_eq [dict get [lindex $e1 1] aggregators] {sum}
+
+  set grp3 [redis_command $fd3 TS.MRANGE - + WITHLABELS AGGREGATION sum 10 FILTER metric=temp GROUPBY group REDUCE sum]
+  set g1 [dict get $grp3 "group=a"]
+  assert_eq [llength $g1] 4 "RESP3 GROUPBY entry must have 4 elements"
+  assert_eq [lindex $g1 0] {group a} "RESP3 GROUPBY labels must not contain __reducer__/__source__"
+  assert_eq [dict get [lindex $g1 1] reducers] {sum}
+  assert_eq [dict get [lindex $g1 2] sources] [list "k,1" "k,2"]
+  close $fd3
+
+  # #16 DEBUG DIGEST-VALUE distinguishes open-bucket max states
+  redis_command $fd TS.CREATE dg:s1 RETENTION 5 CHUNK_SIZE 48 ENCODING uncompressed
+  redis_command $fd TS.CREATE dg:d1
+  redis_command $fd TS.CREATERULE dg:s1 dg:d1 AGGREGATION max 100
+  redis_command $fd TS.MADD dg:s1 1 7 dg:s1 2 1 dg:s1 3 1 dg:s1 11 1
+  set d1 [redis_command $fd DEBUG DIGEST-VALUE dg:s1]
+
+  redis_command $fd TS.CREATE dg:s2 RETENTION 5 CHUNK_SIZE 48 ENCODING uncompressed
+  redis_command $fd TS.CREATE dg:d2
+  redis_command $fd TS.CREATERULE dg:s2 dg:d2 AGGREGATION max 100
+  redis_command $fd TS.MADD dg:s2 1 4 dg:s2 2 4 dg:s2 3 1 dg:s2 11 1
+  set d2 [redis_command $fd DEBUG DIGEST-VALUE dg:s2]
+  if {$d1 eq $d2} { error "Expected different DEBUG DIGEST-VALUE for open-bucket max 7 vs 4" }
+
+  # #17 INFO GeminiTimeSeries chunk stats & compaction skipped_retention counter
+  redis_command $fd TS.CREATE met:s
+  redis_command $fd TS.CREATE met:d RETENTION 5
+  redis_command $fd TS.CREATERULE met:s met:d AGGREGATION sum 10
+  redis_command $fd TS.MADD met:s 1 10 met:s 11 20 met:s 21 30
+  set info_before [redis_command $fd INFO GeminiTimeSeries]
+  regexp {compactions_flushed:([0-9]+)} $info_before -> fl_before
+  regexp {compactions_skipped_retention:([0-9]+)} $info_before -> sk_before
+  redis_command $fd TS.ADD met:s 2 5
+  set info_after [redis_command $fd INFO GeminiTimeSeries]
+  regexp {compactions_flushed:([0-9]+)} $info_after -> fl_after
+  regexp {compactions_skipped_retention:([0-9]+)} $info_after -> sk_after
+  assert_eq $fl_after $fl_before "Retention-rejected compaction must not increment compactions_flushed"
+  assert_eq $sk_after [expr {$sk_before + 1}] "Retention-rejected compaction must increment compactions_skipped_retention"
+  assert_eq [regexp {compressed_chunks:[0-9]+} $info_after] 1
+  assert_eq [regexp {uncompressed_chunks:[0-9]+} $info_after] 1
+
+  # #18 Invalid/missing query options must return errors
+  assert_err {redis_command $fd TS.RANGE "k,1" - + FILTER_BY_TS} "FILTER_BY_TS"
+  assert_err {redis_command $fd TS.REVRANGE "k,1" - + FILTER_BY_TS} "FILTER_BY_TS"
+  assert_err {redis_command $fd TS.MGET SELECTED_LABELS FILTER metric=temp} "SELECTED_LABELS"
+  assert_err {redis_command $fd TS.MRANGE - + SELECTED_LABELS FILTER metric=temp} "SELECTED_LABELS"
+  assert_err {redis_command $fd TS.MREVRANGE - + SELECTED_LABELS FILTER metric=temp} "SELECTED_LABELS"
+  assert_err {redis_command $fd TS.RANGE "k,1" 0 100 ALIGN 10} "ALIGN"
+  assert_err {redis_command $fd TS.REVRANGE "k,1" 0 100 ALIGN 10} "ALIGN"
+  assert_err {redis_command $fd TS.MRANGE 0 100 ALIGN 10 FILTER metric=temp} "ALIGN"
+  assert_err {redis_command $fd TS.MREVRANGE 0 100 ALIGN 10 FILTER metric=temp} "ALIGN"
+}
+
+test "Review follow-ups: LOADCHUNK MetaAppend reload, WATCH MIN/MAX/IGNORE/RULES, RESP3 dedup SELECTED_LABELS" {
+  redis_command $fd FLUSHALL
+
+  # 1. TS.LOADCHUNK v2 header (has_more_meta=1, 0 rules) + MetaAppend (has_more_meta=0, rule->dst)
+  #    must preserve dst's sourceKey on replace!
+  redis_command $fd TS.CREATE ma:s
+  redis_command $fd TS.CREATE ma:d
+  redis_command $fd TS.CREATERULE ma:s ma:d AGGREGATION sum 1000
+  # v2 header: GMTS + ver=2 + kind=0 + ret(u64) + csz(u32) + enc(u8) + dup(u8) + ign_t(u64) + ign_v(d64)
+  #            + has_src(u8=0) + has_more_meta(u8=1) + n_labels(u32=0) + n_rules(u32=0)
+  set v2_hdr [binary format a4ccwiccwdccii GMTS 2 0 0 4096 0 0 0 0.0 0 1 0 0]
+  # v2 meta_append: GMTS + ver=2 + kind=2 + has_more_meta(u8=0) + n_labels(u32=0) + n_rules(u32=1)
+  #                 + rule(dest="ma:d", agg=sum(2), dur=1000, align=0, has_open=0, has_prev=0)
+  set v2_meta [binary format a4ccciiia4cwwcc GMTS 2 2 0 0 1 4 ma:d 2 1000 0 0 0]
+  assert_eq [redis_command $fd TS.LOADCHUNK ma:s $v2_hdr] OK
+  assert_eq [redis_command $fd TS.LOADCHUNK ma:s $v2_meta] OK
+  assert_eq [dict get [redis_command $fd TS.INFO ma:d] sourceKey] ma:s
+  redis_command $fd TS.MADD ma:s 100 5 ma:s 1100 7
+  assert_eq [redis_command $fd TS.RANGE ma:d - +] {{0 5}}
+
+  # 2. WATCH non-updating MIN/MAX/IGNORE no-ops and CREATERULE/DELETERULE peer signaling
+  set fdb [redis_connect 127.0.0.1 $port]
+  redis_command $fd TS.CREATE w2:k DUPLICATE_POLICY last IGNORE 10 0.5
+  redis_command $fd TS.ADD w2:k 100 10.0
+
+  # IGNORE no-op -> WATCH succeeds
+  redis_command $fd WATCH w2:k
+  assert_eq [redis_command $fdb TS.ADD w2:k 105 10.2] 100
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] {PONG}
+
+  # Non-updating MIN (new 20 > old 10) -> WATCH succeeds
+  redis_command $fd WATCH w2:k
+  assert_eq [redis_command $fdb TS.ADD w2:k 100 20.0 ON_DUPLICATE min] 100
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] {PONG}
+
+  # Updating MIN (new 5 < old 10) -> WATCH aborts
+  redis_command $fd WATCH w2:k
+  assert_eq [redis_command $fdb TS.ADD w2:k 100 5.0 ON_DUPLICATE min] 100
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] "(nil)"
+
+  # CREATERULE / DELETERULE signal destination key
+  redis_command $fd TS.CREATE w2:dst
+  redis_command $fd WATCH w2:dst
+  assert_eq [redis_command $fdb TS.CREATERULE w2:k w2:dst AGGREGATION sum 10] OK
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] "(nil)"
+
+  redis_command $fd WATCH w2:dst
+  assert_eq [redis_command $fdb TS.DELETERULE w2:k w2:dst] OK
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] "(nil)"
+  close $fdb
+
+  # 3. RESP3 SELECTED_LABELS deduplicates repeated label names in map reply
+  redis_command $fd TS.ADD sel:1 10 1 LABELS a 1 b 2
+  set fd3 [redis_connect 127.0.0.1 $port]
+  redis_command $fd3 HELLO 3
+  set r3 [redis_command $fd3 TS.MRANGE - + SELECTED_LABELS a a b FILTER a=1]
+  set lbls [lindex [dict get $r3 sel:1] 0]
+  assert_eq [llength $lbls] 4 "RESP3 map must deduplicate repeated SELECTED_LABELS (2 pairs = 4 items)"
+  assert_eq [dict get $lbls a] 1
+  assert_eq [dict get $lbls b] 2
+  close $fd3
+}
+
 close $fd
 catch {exec kill $server_pid}
 after 200
