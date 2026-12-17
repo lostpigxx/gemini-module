@@ -88,14 +88,10 @@ void* RdbLoadRateLimit(RedisModuleIO* rdb, int encver) {
 
 void AofRewriteRateLimit(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   const auto* lim = static_cast<const QuotaLimiter*>(value);
-  std::string encoded;
-  EncodeLimiter(*lim, &encoded);
-  auto chunks = SplitIntoChunks(encoded, kDefaultAofChunkSize);
-  uint64_t total = chunks.size();
-  for (uint64_t idx = 0; idx < total; ++idx) {
+  EncodeLimiterChunks(*lim, [&](size_t idx, size_t total, std::string_view chunk) {
     RedisModule_EmitAOF(aof, "RL.LOADCHUNK", "sllb", key, static_cast<long long>(idx), static_cast<long long>(total),
-                        chunks[static_cast<size_t>(idx)].data(), chunks[static_cast<size_t>(idx)].size());
-  }
+                        chunk.data(), chunk.size());
+  });
 }
 
 void FreeRateLimit(void* value) {

@@ -517,6 +517,28 @@ def test_ratelimit_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> Non
     info_text = info_raw.decode("utf-8", errors="replace") if isinstance(info_raw, (bytes, bytearray)) else str(info_raw)
     assert "GmRLimit-" in info_text or "gmrlimit-" in info_text.lower()
 
+    # A v1 limiter with its last rule deleted. Verify the fixture on a new
+    # key, then try to finish an import after a hash acquired the name.
+    payload = struct.pack("<4sHQII", b"GMRL", 1, 1, 0, 0)
+    index = r.ft("sdk:rl:index")
+    index.create_index((TextField("title"),),
+                       definition=IndexDefinition(prefix=["sdk:rl:doc:"], index_type=IndexType.HASH))
+    limiter, doc = "sdk:rl:doc:1", "sdk:rl:doc:2"
+    assert r.execute_command("RL.LOADCHUNK", limiter, 0, 1, payload) == "OK"
+    with r.client() as client:
+        assert client.execute_command("RL.LOADCHUNK", doc, 0, 2, payload[:8]) == "OK"
+        client.hset(doc, "title", "pending")
+        try:
+            client.execute_command("RL.LOADCHUNK", doc, 1, 2, payload[8:])
+        except redis.ResponseError as exc:
+            assert "WRONGTYPE" in str(exc), exc
+        else:
+            raise AssertionError("RL.LOADCHUNK replaced an indexed hash")
+    assert r.hget(doc, "title") == "pending"
+    assert search_total_and_ids(index.search(Query("pending"))) == (1, [doc])
+    index.dropindex(delete_documents=True)
+    assert not r.exists(doc) and r.type(limiter) == "GmRLimit-"
+
 
 def test_queue_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
     k = "sdk:q:1"

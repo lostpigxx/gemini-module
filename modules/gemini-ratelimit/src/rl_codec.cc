@@ -34,15 +34,21 @@ struct Reader {
   const uint8_t* ptr = nullptr;
   size_t len = 0;
   size_t pos = 0;
+  bool incomplete = false;
+
+  bool Available(size_t n) {
+    if (n > len - pos) incomplete = true;
+    return !incomplete;
+  }
 
   bool ReadU8(uint8_t* out) {
-    if (pos + 1 > len) return false;
+    if (!Available(1)) return false;
     *out = ptr[pos++];
     return true;
   }
 
   bool ReadU16(uint16_t* out) {
-    if (pos + 2 > len) return false;
+    if (!Available(2)) return false;
     uint16_t v = 0;
     for (int i = 0; i < 2; ++i) v |= static_cast<uint16_t>(ptr[pos++]) << (i * 8);
     *out = v;
@@ -50,7 +56,7 @@ struct Reader {
   }
 
   bool ReadU32(uint32_t* out) {
-    if (pos + 4 > len) return false;
+    if (!Available(4)) return false;
     uint32_t v = 0;
     for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(ptr[pos++]) << (i * 8);
     *out = v;
@@ -58,7 +64,7 @@ struct Reader {
   }
 
   bool ReadU64(uint64_t* out) {
-    if (pos + 8 > len) return false;
+    if (!Available(8)) return false;
     uint64_t v = 0;
     for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(ptr[pos++]) << (i * 8);
     *out = v;
@@ -75,7 +81,7 @@ struct Reader {
   bool ReadStr(RmString* out, size_t max_len = 1024 * 1024) {
     uint32_t n = 0;
     if (!ReadU32(&n)) return false;
-    if (n > max_len || pos + n > len) return false;
+    if (n > max_len || !Available(n)) return false;
     out->assign(reinterpret_cast<const char*>(ptr + pos), n);
     pos += n;
     return true;
@@ -126,10 +132,24 @@ struct Hash128 {
   }
 };
 
-}  // namespace
-
-void EncodeLimiter(const QuotaLimiter& limiter, std::string* out) {
+void EncodeRecords(const QuotaLimiter& limiter, std::string* out, const ChunkSink& emit) {
   out->clear();
+  size_t index = 0, total = 0;
+  if (emit) {
+    uint64_t size = kHeaderBytes;
+    for (const auto& rule : limiter.Rules()) size += kRuleBytes + rule.config.name.size();
+    for (const auto& [id, rec] : limiter.Leases()) {
+      size += kLeaseBytes + id.size();
+      for (const auto& entry : rec.entries) size += kEntryBytes + entry.rule_name.size();
+    }
+    total = (size + kDefaultAofChunkSize - 1) / kDefaultAofChunkSize;
+  }
+  auto flush = [&] {
+    if (emit && out->size() >= kDefaultAofChunkSize) {
+      emit(index++, total, std::string_view(*out).substr(0, kDefaultAofChunkSize));
+      out->erase(0, kDefaultAofChunkSize);
+    }
+  };
   out->append(kMagic, 4);
   AppendU16(out, kRlCodecVersion);
   AppendU64(out, limiter.NextLeaseSeq());
@@ -153,7 +173,8 @@ void EncodeLimiter(const QuotaLimiter& limiter, std::string* out) {
     AppendI64(out, r->config.default_ttl_ms);
 
     AppendU8(out, r->state.initialized ? 1 : 0);
-    AppendI64(out, r->state.tat_us);
+    // In v1 the TAT slot of a token bucket was always zero.
+    AppendI64(out, r->config.type == RuleType::kTokenBucket ? r->state.refill_remainder : r->state.tat_us);
     // GCRA uses the token balance slot for the fractional credit against tat_us.
     AppendI64(out, r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
     AppendI64(out, r->state.last_refill_ms);
@@ -161,6 +182,7 @@ void EncodeLimiter(const QuotaLimiter& limiter, std::string* out) {
     AppendI64(out, r->state.prev_count);
     AppendI64(out, r->state.curr_count);
     AppendI64(out, r->state.active_slots);
+    flush();
   }
 
   // Leases (sorted by lease_id for deterministic output)
@@ -182,90 +204,132 @@ void EncodeLimiter(const QuotaLimiter& limiter, std::string* out) {
       AppendI64(out, e.reserved_cost);
       AppendU8(out, e.is_concurrency ? 1 : 0);
     }
+    flush();
   }
+  if (emit && !out->empty()) emit(index, total, *out);
+}
+
+bool ReadRule(Reader& rd, Rule& r) {
+  uint8_t type = 0, init = 0;
+  if (!rd.ReadStr(&r.config.name, kMaxRuleNameLen) || !rd.ReadU8(&type) || type > 3 ||
+      !rd.ReadI64(&r.config.limit) || !rd.ReadI64(&r.config.period_ms) || !rd.ReadI64(&r.config.burst) ||
+      !rd.ReadI64(&r.config.refill_rate) || !rd.ReadI64(&r.config.max_debt) ||
+      !rd.ReadI64(&r.config.default_ttl_ms) || !rd.ReadU8(&init) || init > 1 ||
+      !rd.ReadI64(&r.state.tat_us) || !rd.ReadI64(&r.state.tokens_scaled) ||
+      !rd.ReadI64(&r.state.last_refill_ms) || !rd.ReadI64(&r.state.window_start_ms) ||
+      !rd.ReadI64(&r.state.prev_count) || !rd.ReadI64(&r.state.curr_count) || !rd.ReadI64(&r.state.active_slots)) {
+    return false;
+  }
+  r.config.type = static_cast<RuleType>(type);
+  r.state.initialized = init != 0;
+  if (r.config.type == RuleType::kGcra) {
+    r.state.tat_credit = r.state.tokens_scaled;
+    r.state.tokens_scaled = 0;
+    if (r.state.tat_credit < 0 || r.state.tat_credit >= r.config.limit) return false;
+  } else if (r.config.type == RuleType::kTokenBucket) {
+    r.state.refill_remainder = r.state.tat_us;
+    r.state.tat_us = 0;
+    if (r.state.refill_remainder < 0 || r.state.refill_remainder >= r.config.period_ms) return false;
+  }
+  return QuotaLimiter::ValidateRuleConfig(r.config) == RlErr::kOk;
+}
+
+bool ReadLease(Reader& rd, LeaseRecord& rec, uint32_t num_rules) {
+  uint32_t entries = 0;
+  if (!rd.ReadStr(&rec.lease_id, kMaxLeaseIdLen) || !rd.ReadI64(&rec.acquired_ms) || !rd.ReadI64(&rec.expire_ms) ||
+      !rd.ReadU64(&rec.seq) || !rd.ReadU32(&entries) || entries > num_rules) return false;
+  rec.entries.reserve(entries);
+  for (uint32_t j = 0; j < entries; ++j) {
+    LeaseRuleEntry e;
+    uint8_t conc = 0;
+    if (!rd.ReadStr(&e.rule_name, kMaxRuleNameLen) || !rd.ReadI64(&e.reserved_cost) ||
+        !rd.ReadU8(&conc) || conc > 1) return false;
+    e.is_concurrency = conc != 0;
+    rec.entries.push_back(std::move(e));
+  }
+  return true;
+}
+
+}  // namespace
+
+void EncodeLimiter(const QuotaLimiter& limiter, std::string* out) {
+  EncodeRecords(limiter, out, {});
+}
+
+void EncodeLimiterChunks(const QuotaLimiter& limiter, const ChunkSink& emit) {
+  std::string buffer;
+  EncodeRecords(limiter, &buffer, emit);
+}
+
+RlErr LimiterDecoder::Feed(std::string_view data, const LimiterLimits* limits) {
+  while (!data.empty()) {
+    const auto n = std::min(data.size(), kDefaultAofChunkSize);
+    pending_.append(data.data(), n);
+    data.remove_prefix(n);
+    Reader rd{reinterpret_cast<const uint8_t*>(pending_.data()), pending_.size()};
+    size_t consumed = 0;
+    while (rd.pos < rd.len && !rd.incomplete) {
+      switch (phase_) {
+        case Phase::kHeader: {
+          uint16_t version = 0;
+          if (!rd.Available(4)) break;
+          if (std::memcmp(rd.ptr, kMagic, 4) != 0) return RlErr::kCorruptData;
+          rd.pos += 4;
+          if (!rd.ReadU16(&version)) break;
+          if (version != kRlCodecVersion) return RlErr::kUnsupportedVersion;
+          if (!rd.ReadU64(&next_seq_) || !rd.ReadU32(&num_rules_)) break;
+          if (num_rules_ > kMaxRulesPerKey) return RlErr::kCorruptData;
+          if (limits && num_rules_ > limits->max_rules) return RlErr::kTooManyRules;
+          phase_ = num_rules_ ? Phase::kRules : Phase::kLeaseCount;
+          break;
+        }
+        case Phase::kRules: {
+          Rule rule;
+          if (!ReadRule(rd, rule)) {
+            if (rd.incomplete) break;
+            return RlErr::kCorruptData;
+          }
+          rules_.push_back(std::move(rule));
+          if (rules_.size() == num_rules_) phase_ = Phase::kLeaseCount;
+          break;
+        }
+        case Phase::kLeaseCount:
+          if (!rd.ReadU32(&num_leases_)) break;
+          if (num_leases_ > kMaxLeasesPerKey) return RlErr::kCorruptData;
+          if (limits && num_leases_ > limits->max_leases) return RlErr::kTooManyLeases;
+          phase_ = num_leases_ ? Phase::kLeases : Phase::kDone;
+          break;
+        case Phase::kLeases: {
+          LeaseRecord lease;
+          if (!ReadLease(rd, lease, num_rules_)) {
+            if (rd.incomplete) break;
+            return RlErr::kCorruptData;
+          }
+          // Grow only as records arrive. A short header cannot reserve a million leases.
+          leases_.push_back(std::move(lease));
+          if (leases_.size() == num_leases_) phase_ = Phase::kDone;
+          break;
+        }
+        case Phase::kDone:
+          return RlErr::kCorruptData;
+      }
+      if (!rd.incomplete) consumed = rd.pos;
+    }
+    pending_.erase(0, consumed);
+    if (pending_.size() > kMaxLeaseBytes) return RlErr::kCorruptData;
+  }
+  return RlErr::kOk;
+}
+
+RlErr LimiterDecoder::Finish(QuotaLimiter* out) {
+  if (!out || phase_ != Phase::kDone || !pending_.empty()) return RlErr::kCorruptData;
+  return out->RestoreState(std::move(rules_), std::move(leases_), next_seq_);
 }
 
 RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out, const LimiterLimits* limits) {
-  if (!out || data.size() < 6) return RlErr::kCorruptData;
-  if (std::memcmp(data.data(), kMagic, 4) != 0) return RlErr::kCorruptData;
-
-  Reader rd{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 4};
-  uint16_t ver = 0;
-  if (!rd.ReadU16(&ver)) return RlErr::kCorruptData;
-  if (ver != kRlCodecVersion) return RlErr::kUnsupportedVersion;
-
-  uint64_t next_seq = 1;
-  if (!rd.ReadU64(&next_seq)) return RlErr::kCorruptData;
-
-  uint32_t num_rules = 0;
-  if (!rd.ReadU32(&num_rules)) return RlErr::kCorruptData;
-  constexpr size_t kMinRuleBytes = 4 + 1 + 1 + 6 * 8 + 1 + 7 * 8;
-  if (num_rules > 10000 || num_rules > (rd.len - rd.pos) / kMinRuleBytes) return RlErr::kCorruptData;
-
-  if (limits && num_rules > limits->max_rules) return RlErr::kTooManyRules;
-  std::vector<Rule> rules;
-  rules.reserve(num_rules);
-  for (uint32_t i = 0; i < num_rules; ++i) {
-    Rule r;
-    uint8_t type_raw = 0;
-    uint8_t init_raw = 0;
-    if (!rd.ReadStr(&r.config.name, 256) || !rd.ReadU8(&type_raw) || type_raw > 3) {
-      return RlErr::kCorruptData;
-    }
-    r.config.type = static_cast<RuleType>(type_raw);
-    if (!rd.ReadI64(&r.config.limit) || !rd.ReadI64(&r.config.period_ms) || !rd.ReadI64(&r.config.burst) ||
-        !rd.ReadI64(&r.config.refill_rate) || !rd.ReadI64(&r.config.max_debt) ||
-        !rd.ReadI64(&r.config.default_ttl_ms)) {
-      return RlErr::kCorruptData;
-    }
-    if (!rd.ReadU8(&init_raw) || init_raw > 1 || !rd.ReadI64(&r.state.tat_us) || !rd.ReadI64(&r.state.tokens_scaled) ||
-        !rd.ReadI64(&r.state.last_refill_ms) || !rd.ReadI64(&r.state.window_start_ms) ||
-        !rd.ReadI64(&r.state.prev_count) || !rd.ReadI64(&r.state.curr_count) || !rd.ReadI64(&r.state.active_slots)) {
-      return RlErr::kCorruptData;
-    }
-    if (r.config.type == RuleType::kGcra) {
-      r.state.tat_credit = r.state.tokens_scaled;
-      r.state.tokens_scaled = 0;
-      if (r.state.tat_credit < 0 || r.state.tat_credit >= r.config.limit) return RlErr::kCorruptData;
-    }
-    r.state.initialized = (init_raw != 0);
-    rules.push_back(std::move(r));
-  }
-
-  uint32_t num_leases = 0;
-  if (!rd.ReadU32(&num_leases)) return RlErr::kCorruptData;
-  constexpr size_t kMinLeaseBytes = 4 + 1 + 3 * 8 + 4;
-  if (num_leases > 1000000 || num_leases > (rd.len - rd.pos) / kMinLeaseBytes) return RlErr::kCorruptData;
-
-  if (limits && num_leases > limits->max_leases) return RlErr::kTooManyLeases;
-  std::vector<LeaseRecord> leases;
-  leases.reserve(num_leases);
-  for (uint32_t i = 0; i < num_leases; ++i) {
-    LeaseRecord rec;
-    uint32_t num_entries = 0;
-    if (!rd.ReadStr(&rec.lease_id, kMaxLeaseIdLen) || !rd.ReadI64(&rec.acquired_ms) || !rd.ReadI64(&rec.expire_ms) ||
-        !rd.ReadU64(&rec.seq) || !rd.ReadU32(&num_entries)) {
-      return RlErr::kCorruptData;
-    }
-    constexpr size_t kMinEntryBytes = 4 + 1 + 8 + 1;
-    if (num_entries > num_rules || num_entries > (rd.len - rd.pos) / kMinEntryBytes) {
-      return RlErr::kCorruptData;
-    }
-    rec.entries.reserve(num_entries);
-    for (uint32_t j = 0; j < num_entries; ++j) {
-      LeaseRuleEntry e;
-      uint8_t conc_raw = 0;
-      if (!rd.ReadStr(&e.rule_name, 256) || !rd.ReadI64(&e.reserved_cost) || !rd.ReadU8(&conc_raw) || conc_raw > 1) {
-        return RlErr::kCorruptData;
-      }
-      e.is_concurrency = (conc_raw != 0);
-      rec.entries.push_back(std::move(e));
-    }
-    leases.push_back(std::move(rec));
-  }
-
-  if (rd.pos != rd.len) return RlErr::kCorruptData;
-  return out->RestoreState(std::move(rules), std::move(leases), next_seq);
+  LimiterDecoder decoder;
+  const auto result = decoder.Feed(data, limits);
+  return result == RlErr::kOk ? decoder.Finish(out) : result;
 }
 
 std::vector<std::string> SplitIntoChunks(std::string_view payload, size_t chunk_size) {
@@ -303,7 +367,7 @@ void ComputeCanonicalDigest(const QuotaLimiter& limiter, uint8_t out_digest[16])
     h.UpdateI64(r->config.max_debt);
     h.UpdateI64(r->config.default_ttl_ms);
     h.UpdateU8(r->state.initialized ? 1 : 0);
-    h.UpdateI64(r->state.tat_us);
+    h.UpdateI64(r->config.type == RuleType::kTokenBucket ? r->state.refill_remainder : r->state.tat_us);
     h.UpdateI64(r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
     h.UpdateI64(r->state.last_refill_ms);
     h.UpdateI64(r->state.window_start_ms);

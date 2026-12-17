@@ -49,6 +49,8 @@ enum class RlErr : uint8_t {
   kDuplicateRule,
   kTooManyRules,
   kTooManyLeases,
+  kActiveReservation,
+  kUnreservedRule,
   kLeaseRequired,
   kDuplicateLease,
   kLeaseNotFound,
@@ -71,6 +73,10 @@ inline const char* RlErrToMessage(RlErr err) {
       return "ERR max rules per key exceeded";
     case RlErr::kTooManyLeases:
       return "ERR max active leases per key exceeded";
+    case RlErr::kActiveReservation:
+      return "ERR rule has outstanding reservations or window counts";
+    case RlErr::kUnreservedRule:
+      return "ERR rule is not reserved by this lease";
     case RlErr::kLeaseRequired:
       return "ERR LEASE <id> is required when acquiring a CONCURRENCY rule";
     case RlErr::kDuplicateLease:
@@ -88,6 +94,7 @@ inline const char* RlErrToMessage(RlErr err) {
 }
 
 struct RuleConfig {
+  bool operator==(const RuleConfig&) const = default;
   RmString name;
   RuleType type = RuleType::kGcra;
   // GCRA: limit = count per period, period_ms = period, burst = max burst capacity (>= 1)
@@ -103,6 +110,7 @@ struct RuleConfig {
 };
 
 struct RuleState {
+  bool operator==(const RuleState&) const = default;
   // GCRA
   // Exact theoretical arrival time = tat_us - tat_credit / config.limit.
   int64_t tat_us = 0;
@@ -110,6 +118,7 @@ struct RuleState {
   // TOKEN_BUCKET
   int64_t tokens_scaled = 0;
   int64_t last_refill_ms = 0;
+  int64_t refill_remainder = 0;  // numerator, denominator = period_ms
   // SLIDING_WINDOW
   int64_t window_start_ms = 0;
   int64_t prev_count = 0;
@@ -154,6 +163,7 @@ struct RuleEvalResult {
 };
 
 struct AcquireResult {
+  bool changed = false;
   bool allowed = true;
   std::string blocking_rule;
   int64_t retry_after_ms = 0;

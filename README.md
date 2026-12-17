@@ -71,7 +71,7 @@ Clean-room C++20 Bi-Temporal Property Graph engine (`G.*` command suite) in `gem
 Clean-room C++20 composite rate limiter & quota engine (`RL.*` command suite) in `gemini_ratelimit.so`, built for LLM Gateways and multi-tenant APIs:
 
 - **Four Native Rule Engines in One Key**: microsecond `__int128` **GCRA**, **Token Bucket** with controllable `MAX_DEBT` overage, O(1) two-bucket **Sliding Window Counter**, and TTL-leased **Concurrency** slot pools with automatic expiry-heap compaction (~696 B/key idle).
-- **Atomic Multi-Dimensional Deduction & Two-Phase LLM Settlement**: single-command all-or-nothing `RL.ACQUIRE` (RPM + TPM + Concurrency + RPD), idempotent `RL.SETTLE` (`ACTUAL` refund/overage & `ADJUST`), `RL.RELEASE` (`REFUND_ALL`), `RL.RENEW`, read-only `RL.PEEK`, and zero-setup `RL.THROTTLE` (`redis-cell`-style fast path, 21.2M ops/sec).
+- **Atomic Multi-Dimensional Deduction & Two-Phase LLM Settlement** — `RL.ACQUIRE` applies RPM, TPM, concurrency and RPD together. Reserve every rule you plan to settle, using a cost of zero for later charges. Use a fresh lease ID per request so retries of `RL.SETTLE`, `RL.RELEASE` and `RL.RENEW` cannot affect another request. The module also supports read-only `RL.PEEK` and zero-setup `RL.THROTTLE`.
 - **Persistence & Operations**: `GmRLimit-` binary RDB (`GMRL` v1), 64 KB chunked AOF rewrite (`RL.LOADCHUNK`) with `FLUSHDB`/`SWAPDB` hooks, representation-independent 128-bit `DEBUG DIGEST`, deterministic `NOW` + canonical rule + `PEXPIREAT` `PSYNC` replication, native `CONFIG GET/SET/REWRITE` (`GeminiRateLimit.*`), `KeySpecs`, and `INFO GeminiRateLimit`.
 
 ### gemini-queue — Native Delayed, Priority & DAG Task Queue

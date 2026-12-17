@@ -142,11 +142,25 @@ if {[catch {
   # Eviction-only RL.SETTLE on expired lease replicates eviction deterministically
   redis_command $mfd RL.SETTLE rl:gw l_short NOW 5000
 
+  # Explicit logical time and a primary-resolved wall clock both survive rate changes.
+  redis_command $mfd RL.CREATE rl:rates RULE g GCRA LIMIT 10 PERIOD 1000 BURST 10 \
+      RULE b TOKEN_BUCKET CAPACITY 10 REFILL 1 PERIOD 60000
+  redis_command $mfd RL.ACQUIRE rl:rates NOW 0 COST g 10 b 10
+  redis_command $mfd RL.RULE.SET rl:rates g GCRA LIMIT 1 PERIOD 1000 BURST 10 NOW 250
+  redis_command $mfd RL.RULE.SET rl:rates b TOKEN_BUCKET CAPACITY 10 REFILL 2 PERIOD 60000 NOW 20000
+  redis_command $mfd RL.CREATE rl:wall RULE b TOKEN_BUCKET CAPACITY 10 REFILL 1 PERIOD 60000
+  redis_command $mfd RL.ACQUIRE rl:wall COST b 10
+  redis_command $mfd RL.RULE.SET rl:wall b TOKEN_BUCKET CAPACITY 10 REFILL 2 PERIOD 60000
+
   # Wait for replication sync
   assert_eq [AssertReplicaCaughtUp $mfd $rfd] 1 "replica acknowledged all writes"
   assert_eq [redis_command $rfd DEBUG DIGEST-VALUE rl:quota] [redis_command $mfd DEBUG DIGEST-VALUE rl:quota] \
     "Replica replays RL.RULE.SET and RL.ACQUIRE above local quotas"
 
+  foreach key {rl:rates rl:wall} {
+    assert_eq [redis_command $rfd DEBUG DIGEST-VALUE $key] [redis_command $mfd DEBUG DIGEST-VALUE $key] \
+      "replicated rate change uses primary timestamp for $key"
+  }
   set md1 [redis_command $mfd DEBUG DIGEST-VALUE rl:gw]
   set rd1 [redis_command $rfd DEBUG DIGEST-VALUE rl:gw]
   assert_eq $rd1 $md1 "Master and Replica DEBUG DIGEST match for composite rl:gw (incl. SLIDING_WINDOW, ADJUST, eviction-only SETTLE, failing RENEW)"

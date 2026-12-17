@@ -61,11 +61,24 @@ struct GcraClock {
   }
 };
 
-void RescaleCredit(Rule& rule, int64_t limit) {
-  if (rule.config.limit != limit) {
-    rule.state.tat_credit = static_cast<int64_t>(static_cast<__int128>(rule.state.tat_credit) * limit /
-                                                 rule.config.limit);
-  }
+bool FitsMicros(int64_t ms) {
+  return ms >= std::numeric_limits<int64_t>::min() / 1000 && ms <= std::numeric_limits<int64_t>::max() / 1000;
+}
+
+// Preserve outstanding cost, including fractional units, at the instant of
+// a rate change. Divide before multiplying to avoid a third 64-bit factor.
+RlErr RepriceGcra(Rule* rule, const RuleConfig& cfg, int64_t now_ms) {
+  if (!FitsMicros(now_ms)) return RlErr::kInvalidArg;
+  const GcraClock old(*rule, now_ms);
+  const GcraClock next(Rule{cfg, {}}, now_ms);
+  const auto outstanding = old.base - old.now;
+  const auto units = outstanding / old.interval;
+  const auto fraction = (outstanding % old.interval) * next.interval;
+  const auto tail = fraction / old.interval + (fraction % old.interval != 0);
+  const auto room = static_cast<__int128>(std::numeric_limits<int64_t>::max()) * cfg.limit - next.now;
+  if (tail > room || units > (room - tail) / next.interval) return RlErr::kInvalidArg;
+  next.Store(next.now + units * next.interval + tail, &rule->state);
+  return RlErr::kOk;
 }
 
 int64_t SaturatingAddI64(int64_t a, int64_t b) {
@@ -102,40 +115,25 @@ int64_t AlignWindow(int64_t now_ms, int64_t period_ms) {
   return ClampI64(q * p);
 }
 
-__int128 RefillTokenBucket(const RuleConfig& cfg, const RuleState& st, int64_t now_ms, int64_t* new_last_refill_ms) {
-  __int128 cap_scaled = static_cast<__int128>(cfg.limit) * kTokenScale;
-  if (!st.initialized) {
-    *new_last_refill_ms = now_ms;
-    return cap_scaled;
+void RefillTokenBucket(const RuleConfig& cfg, RuleState* state, int64_t now_ms) {
+  const int64_t cap = cfg.limit * kTokenScale;
+  if (!state->initialized) {
+    state->initialized = true;
+    state->tokens_scaled = cap;
+    state->last_refill_ms = now_ms;
+    state->refill_remainder = 0;
+    return;
   }
-  __int128 cur = st.tokens_scaled;
-  int64_t last_ms = st.last_refill_ms;
-  if (now_ms > last_ms) {
-    __int128 elapsed = static_cast<__int128>(now_ms) - static_cast<__int128>(last_ms);
-    // Guard against __int128 overflow on huge elapsed * refill_rate * kTokenScale:
-    // if elapsed >= period_ms and refill_rate >= (cap + max_debt), bucket is guaranteed full.
-    __int128 max_needed = cap_scaled - cur;
-    if (max_needed <= 0) {
-      cur = cap_scaled;
-      last_ms = now_ms;
-    } else {
-      __int128 rate_scaled = static_cast<__int128>(cfg.refill_rate) * kTokenScale;
-      __int128 max_i128 = (static_cast<__int128>(1) << 126);
-      __int128 added = 0;
-      if (rate_scaled > 0 && elapsed > max_i128 / rate_scaled) {
-        added = max_needed;
-      } else {
-        added = (elapsed * rate_scaled) / cfg.period_ms;
-      }
-      if (added > 0) {
-        cur += added;
-        if (cur > cap_scaled) cur = cap_scaled;
-        last_ms = now_ms;
-      }
-    }
-  }
-  *new_last_refill_ms = last_ms;
-  return cur;
+  if (now_ms <= state->last_refill_ms) return;
+
+  // elapsed <= 2^64-1 and scaled rate <= 9e18. Their product plus
+  // one period of carry fits in signed 128 bits even across time zero.
+  const auto elapsed = static_cast<__int128>(now_ms) - state->last_refill_ms;
+  const auto numerator = elapsed * cfg.refill_rate * kTokenScale + state->refill_remainder;
+  const auto balance = state->tokens_scaled + numerator / cfg.period_ms;
+  state->tokens_scaled = static_cast<int64_t>(std::min<__int128>(cap, balance));
+  state->refill_remainder = balance >= cap ? 0 : static_cast<int64_t>(numerator % cfg.period_ms);
+  state->last_refill_ms = now_ms;
 }
 
 void AdvanceSlidingWindow(const RuleConfig& cfg, const RuleState& st, int64_t now_ms, int64_t* win_start,
@@ -206,64 +204,110 @@ int QuotaLimiter::FindRuleIndex(std::string_view name) const {
   return -1;
 }
 
-RlErr QuotaLimiter::SetRule(const RuleConfig& cfg, uint32_t max_rules) {
+RlErr QuotaLimiter::PrepareUpdate(Rule* rule, const RuleConfig& cfg, std::optional<int64_t> now_ms) const {
+  const auto& old = rule->config;
+  auto& state = rule->state;
+  if (old.type != cfg.type) {
+    state = {};
+  } else if (state.initialized) {
+    const bool new_window = cfg.type == RuleType::kSlidingWindow && old.period_ms != cfg.period_ms;
+    const bool new_rate = (cfg.type == RuleType::kTokenBucket &&
+                           (cfg.refill_rate != old.refill_rate || cfg.period_ms != old.period_ms)) ||
+                          (cfg.type == RuleType::kGcra && (cfg.limit != old.limit || cfg.period_ms != old.period_ms));
+    if (now_ms && (new_rate || new_window)) {
+      for (const auto& [id, lease] : leases_) {
+        if (lease.expire_ms <= *now_ms) continue;
+        for (const auto& entry : lease.entries) {
+          if (entry.rule_name == cfg.name && entry.reserved_cost > 0) return RlErr::kActiveReservation;
+        }
+      }
+      if (new_window) {
+        int64_t start, prev, curr;
+        AdvanceSlidingWindow(old, state, *now_ms, &start, &prev, &curr);
+        if (prev || curr) return RlErr::kActiveReservation;
+        state = {};
+      } else if (cfg.type == RuleType::kGcra) {
+        auto err = RepriceGcra(rule, cfg, *now_ms);
+        if (err != RlErr::kOk) return err;
+      }
+    }
+    if (cfg.type == RuleType::kTokenBucket) {
+      if (now_ms) RefillTokenBucket(old, &state, *now_ms);
+      state.refill_remainder = static_cast<int64_t>(static_cast<__int128>(state.refill_remainder) *
+                                                    cfg.period_ms / old.period_ms);
+      const auto cap = cfg.limit * kTokenScale;
+      const auto floor = -cfg.max_debt * kTokenScale;
+      if (state.tokens_scaled >= cap || state.tokens_scaled < floor) state.refill_remainder = 0;
+      state.tokens_scaled = std::clamp(state.tokens_scaled, floor, cap);
+    } else if (!now_ms && cfg.type == RuleType::kGcra) {
+      // Older command AOFs had no update timestamp. Replay their original TAT scaling.
+      state.tat_credit = static_cast<int64_t>(static_cast<__int128>(state.tat_credit) * cfg.limit / old.limit);
+    }
+  }
+  rule->config = cfg;
+  return RlErr::kOk;
+}
+
+RlErr QuotaLimiter::SetRule(const RuleConfig& cfg, uint32_t max_rules, std::optional<int64_t> now_ms,
+                            bool* changed, uint64_t* evicted_out) {
+  if (evicted_out) *evicted_out = 0;
+  if (changed) *changed = false;
   RlErr err = ValidateRuleConfig(cfg);
   if (err != RlErr::kOk) return err;
 
   int idx = FindRuleIndex(cfg.name);
   if (idx >= 0) {
     Rule& existing = rules_[static_cast<size_t>(idx)];
-    bool same_type = (existing.config.type == cfg.type);
-    if (same_type && cfg.type == RuleType::kGcra) RescaleCredit(existing, cfg.limit);
-    existing.config = cfg;
-    if (!same_type) {
-      existing.state = RuleState{};
-      for (auto& [id, rec] : leases_) {
-        auto& entries = rec.entries;
-        entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                     [&cfg](const LeaseRuleEntry& e) { return e.rule_name == cfg.name; }),
-                      entries.end());
-      }
-      RebuildLeaseIndexes();
-    } else if (cfg.type == RuleType::kTokenBucket && existing.state.initialized) {
-      __int128 cap_scaled = static_cast<__int128>(cfg.limit) * kTokenScale;
-      __int128 min_scaled = -static_cast<__int128>(cfg.max_debt) * kTokenScale;
-      if (existing.state.tokens_scaled > cap_scaled) {
-        existing.state.tokens_scaled = ClampI64(cap_scaled);
-      } else if (existing.state.tokens_scaled < min_scaled) {
-        existing.state.tokens_scaled = ClampI64(min_scaled);
+    if (existing.config == cfg) return RlErr::kOk;
+    Rule updated = existing;
+    err = PrepareUpdate(&updated, cfg, now_ms);
+    if (err != RlErr::kOk) return err;
+    if (now_ms) {
+      const auto evicted = EvictExpiredLeases(*now_ms);
+      if (evicted_out) *evicted_out = evicted;
+      if (existing.config.type == RuleType::kConcurrency && cfg.type == RuleType::kConcurrency) {
+        updated.state.active_slots = existing.state.active_slots;
       }
     }
-    return RlErr::kOk;
+    if (existing.config.type != cfg.type) RemoveReservations(cfg.name);
+    existing = std::move(updated);
+  } else {
+    if (rules_.size() >= max_rules) return RlErr::kTooManyRules;
+    rules_.push_back(Rule{cfg, {}});
   }
-
-  if (rules_.size() >= max_rules) return RlErr::kTooManyRules;
-
-  Rule rule;
-  rule.config = cfg;
-  rule.state = RuleState{};
-  rules_.push_back(std::move(rule));
+  if (changed) *changed = true;
   return RlErr::kOk;
+}
+
+bool QuotaLimiter::RemoveReservations(std::string_view name) {
+  bool removed = false;
+  for (auto it = leases_.begin(); it != leases_.end();) {
+    auto& entries = it->second.entries;
+    if (std::erase_if(entries, [name](const LeaseRuleEntry& e) { return e.rule_name == name; })) removed = true;
+    if (entries.empty()) it = leases_.erase(it);
+    else ++it;
+  }
+  if (removed) {
+    RebuildLeaseIndexes();
+    RebuildExpiryHeap();
+  }
+  return removed;
 }
 
 RlErr QuotaLimiter::DeleteRule(std::string_view name) {
   int idx = FindRuleIndex(name);
   if (idx < 0) return RlErr::kRuleNotFound;
-
+  RemoveReservations(name);
   rules_.erase(rules_.begin() + idx);
-  for (auto& [id, rec] : leases_) {
-    auto& entries = rec.entries;
-    entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                 [name](const LeaseRuleEntry& e) { return e.rule_name == name; }),
-                  entries.end());
-  }
-  RebuildLeaseIndexes();
   return RlErr::kOk;
 }
 
-RlErr QuotaLimiter::Reset(std::string_view rule_name, int64_t /*now_ms*/) {
+RlErr QuotaLimiter::Reset(std::string_view rule_name, int64_t /*now_ms*/, bool* changed) {
+  if (changed) *changed = false;
   if (rule_name.empty()) {
+    if (changed) *changed = !leases_.empty();
     for (auto& r : rules_) {
+      if (changed && r.state != RuleState{}) *changed = true;
       r.state = RuleState{};
     }
     leases_.clear();
@@ -274,14 +318,10 @@ RlErr QuotaLimiter::Reset(std::string_view rule_name, int64_t /*now_ms*/) {
 
   int idx = FindRuleIndex(rule_name);
   if (idx < 0) return RlErr::kRuleNotFound;
-  rules_[static_cast<size_t>(idx)].state = RuleState{};
-  for (auto& [id, rec] : leases_) {
-    auto& entries = rec.entries;
-    entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                 [rule_name](const LeaseRuleEntry& e) { return e.rule_name == rule_name; }),
-                  entries.end());
-  }
-  RebuildLeaseIndexes();
+  auto& state = rules_[static_cast<size_t>(idx)].state;
+  if (changed) *changed = state != RuleState{};
+  state = {};
+  if (RemoveReservations(rule_name) && changed) *changed = true;
   return RlErr::kOk;
 }
 
@@ -359,8 +399,8 @@ size_t QuotaLimiter::ActiveLeaseCountAt(int64_t now_ms) const {
   return active;
 }
 
-void QuotaLimiter::ReadConcurrency(Rule& rule, int64_t now_ms, int64_t& earliest, int64_t& latest) const {
-  earliest = latest = now_ms;
+void QuotaLimiter::ReadConcurrency(Rule& rule, int64_t now_ms, int64_t cost, int64_t& ready, int64_t& latest) const {
+  ready = latest = now_ms;
   if (rule.config.type != RuleType::kConcurrency) return;
   auto index = slot_expiries_.find(rule.config.name);
   if (index == slot_expiries_.end()) return;
@@ -370,14 +410,19 @@ void QuotaLimiter::ReadConcurrency(Rule& rule, int64_t now_ms, int64_t& earliest
     rule.state.active_slots = 0;
     return;
   }
-  earliest = first->first;
   latest = slots.rbegin()->first;
   for (auto it = slots.begin(); it != first; ++it) {
     rule.state.active_slots = std::max<int64_t>(0, ClampI64(rule.state.active_slots - it->second));
   }
+  // When a limit was lowered, include the excess slots already in use.
+  auto missing = static_cast<__int128>(rule.state.active_slots) + cost - rule.config.limit;
+  for (auto it = first; missing > 0 && it != slots.end(); ++it) {
+    ready = it->first;
+    missing -= it->second;
+  }
 }
 
-void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, int64_t earliest_conc_exp,
+RlErr QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, int64_t ready_conc_exp,
                                 int64_t latest_conc_exp, RuleEvalResult* eval_out, RuleState* next_state) {
   const RuleConfig& cfg = rule.config;
   *next_state = rule.state;
@@ -397,13 +442,20 @@ void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, 
       eval_out->remaining = tat >= clock.deadline ? 0 : static_cast<int64_t>((clock.deadline - tat) / clock.interval);
       eval_out->retry_after_ms = clock.Delay(next, clock.deadline);
       eval_out->reset_after_ms = clock.Delay(tat, clock.now);
-      if (eval_out->allowed) clock.Store(next, next_state);
-      return;
+      if (eval_out->allowed) {
+        if (cost > 0 && (!FitsMicros(now_ms) ||
+                         next > static_cast<__int128>(std::numeric_limits<int64_t>::max()) * clock.limit)) {
+          return RlErr::kInvalidArg;
+        }
+        clock.Store(next, next_state);
+      }
+      return RlErr::kOk;
     }
 
     case RuleType::kTokenBucket: {
-      int64_t new_last_ms = now_ms;
-      __int128 cur_scaled = RefillTokenBucket(cfg, rule.state, now_ms, &new_last_ms);
+      RefillTokenBucket(cfg, next_state, now_ms);
+      const __int128 cur_scaled = next_state->tokens_scaled;
+      const auto carry = next_state->refill_remainder;
       __int128 cap_scaled = static_cast<__int128>(cfg.limit) * kTokenScale;
       __int128 cost_scaled = static_cast<__int128>(cost) * kTokenScale;
 
@@ -412,11 +464,9 @@ void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, 
         eval_out->allowed = true;
         eval_out->remaining = rem_scaled <= 0 ? 0 : static_cast<int64_t>(rem_scaled / kTokenScale);
         eval_out->retry_after_ms = 0;
-        eval_out->reset_after_ms = CeilDiv128((cap_scaled - rem_scaled) * cfg.period_ms,
+        eval_out->reset_after_ms = CeilDiv128((cap_scaled - rem_scaled) * cfg.period_ms - carry,
                                               static_cast<__int128>(cfg.refill_rate) * kTokenScale);
         next_state->tokens_scaled = ClampI64(rem_scaled);
-        next_state->last_refill_ms = new_last_ms;
-        next_state->initialized = true;
       } else {
         eval_out->allowed = false;
         eval_out->remaining = cur_scaled <= 0 ? 0 : static_cast<int64_t>(cur_scaled / kTokenScale);
@@ -425,12 +475,12 @@ void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, 
         // delay before multiplying by the period, even in 128-bit arithmetic.
         const __int128 rate = static_cast<__int128>(cfg.refill_rate) * kTokenScale;
         constexpr int64_t max_delay = std::numeric_limits<int64_t>::max();
-        eval_out->retry_after_ms = deficit > rate * max_delay / cfg.period_ms
-                                       ? max_delay : CeilDiv128(deficit * cfg.period_ms, rate);
-        eval_out->reset_after_ms = CeilDiv128((cap_scaled - cur_scaled) * cfg.period_ms,
+        eval_out->retry_after_ms = deficit > (rate * max_delay + carry) / cfg.period_ms
+                                       ? max_delay : CeilDiv128(deficit * cfg.period_ms - carry, rate);
+        eval_out->reset_after_ms = CeilDiv128((cap_scaled - cur_scaled) * cfg.period_ms - carry,
                                               static_cast<__int128>(cfg.refill_rate) * kTokenScale);
       }
-      return;
+      return RlErr::kOk;
     }
 
     case RuleType::kSlidingWindow: {
@@ -477,7 +527,7 @@ void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, 
         }
         eval_out->reset_after_ms = cfg.period_ms - elapsed;
       }
-      return;
+      return RlErr::kOk;
     }
 
     case RuleType::kConcurrency: {
@@ -494,13 +544,14 @@ void QuotaLimiter::EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, 
         eval_out->allowed = false;
         eval_out->remaining = std::max<int64_t>(0, cfg.limit - active);
         eval_out->retry_after_ms =
-            ClampI64(std::max<__int128>(1, static_cast<__int128>(earliest_conc_exp) - now_ms));
+            ClampI64(std::max<__int128>(1, static_cast<__int128>(ready_conc_exp) - now_ms));
         eval_out->reset_after_ms =
             ClampI64(std::max<__int128>(0, static_cast<__int128>(latest_conc_exp) - now_ms));
       }
-      return;
+      return RlErr::kOk;
     }
   }
+  return RlErr::kInvalidArg;
 }
 
 RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view lease_id, int64_t lease_ttl_ms,
@@ -535,7 +586,10 @@ RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view
     return RlErr::kInvalidArg;
   }
 
+  const int64_t ttl = lease_ttl_ms > 0 ? lease_ttl_ms :
+                      (conc_default_ttl > 0 ? conc_default_ttl : limits.default_lease_ttl_ms);
   if (!dry_run && !lease_id.empty()) {
+    if (ttl <= 0 || now_ms > std::numeric_limits<int64_t>::max() - ttl) return RlErr::kInvalidArg;
     auto it = leases_.find(lease_id);
     if (it != leases_.end() && it->second.expire_ms > now_ms) return RlErr::kDuplicateLease;
     if (leases_.size() >= limits.max_leases && ActiveLeaseCountAt(now_ms) >= limits.max_leases) {
@@ -551,9 +605,10 @@ RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view
 
   for (size_t i = 0; i < costs.size(); ++i) {
     Rule temp_rule = rules_[static_cast<size_t>(indices[i])];
-    int64_t earliest_exp, latest_exp;
-    ReadConcurrency(temp_rule, now_ms, earliest_exp, latest_exp);
-    EvaluateRule(temp_rule, costs[i].cost, now_ms, earliest_exp, latest_exp, &out->rules[i], &next_states[i]);
+    int64_t ready_exp, latest_exp;
+    ReadConcurrency(temp_rule, now_ms, costs[i].cost, ready_exp, latest_exp);
+    auto err = EvaluateRule(temp_rule, costs[i].cost, now_ms, ready_exp, latest_exp, &out->rules[i], &next_states[i]);
+    if (err != RlErr::kOk) return err;
     if (!out->rules[i].allowed) {
       if (out->allowed) {
         out->allowed = false;
@@ -566,23 +621,41 @@ RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view
     out->reset_after_ms = std::max(out->reset_after_ms, out->rules[i].reset_after_ms);
   }
 
-  if (!out->allowed || dry_run) {
+  if (!out->allowed) {
+    // Report actual balances after atomic rejection, retaining individual
+    // admission and retry decisions.
+    out->reset_after_ms = 0;
+    for (size_t i = 0; i < costs.size(); ++i) {
+      auto& result = out->rules[i];
+      if (costs[i].cost > 0) {
+        Rule current = rules_[static_cast<size_t>(indices[i])];
+        int64_t ready, latest;
+        ReadConcurrency(current, now_ms, 0, ready, latest);
+        RuleEvalResult info;
+        RuleState ignored;
+        EvaluateRule(current, 0, now_ms, ready, latest, &info, &ignored);
+        result.remaining = info.remaining;
+        result.reset_after_ms = info.reset_after_ms;
+      }
+      out->reset_after_ms = std::max(out->reset_after_ms, result.reset_after_ms);
+    }
     return RlErr::kOk;
   }
+  if (dry_run) return RlErr::kOk;
 
   out->expired_leases_evicted = EvictExpiredLeases(now_ms);
-
+  out->changed = !lease_id.empty() || out->expired_leases_evicted > 0;
   for (size_t i = 0; i < costs.size(); ++i) {
-    rules_[static_cast<size_t>(indices[i])].state = next_states[i];
+    auto& state = rules_[static_cast<size_t>(indices[i])].state;
+    if (state != next_states[i]) out->changed = true;
+    state = next_states[i];
   }
 
   if (!lease_id.empty()) {
-    int64_t ttl =
-        lease_ttl_ms > 0 ? lease_ttl_ms : (conc_default_ttl > 0 ? conc_default_ttl : limits.default_lease_ttl_ms);
     LeaseRecord rec;
     rec.lease_id = lease_id;
     rec.acquired_ms = now_ms;
-    rec.expire_ms = SaturatingAddI64(now_ms, ttl);
+    rec.expire_ms = now_ms + ttl;
     rec.seq = next_lease_seq_++;
     rec.entries.reserve(costs.size());
     for (size_t i = 0; i < costs.size(); ++i) {
@@ -595,7 +668,7 @@ RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view
     out->lease_id = std::string(lease_id);
 
     for (size_t i = 0; i < costs.size(); ++i) {
-      if (rules_[static_cast<size_t>(indices[i])].config.type == RuleType::kConcurrency) {
+      if (costs[i].cost > 0 && rules_[static_cast<size_t>(indices[i])].config.type == RuleType::kConcurrency) {
         out->rules[i].reset_after_ms = std::max(out->rules[i].reset_after_ms, ttl);
         out->reset_after_ms = std::max(out->reset_after_ms, out->rules[i].reset_after_ms);
       }
@@ -606,7 +679,9 @@ RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view
 }
 
 RlErr QuotaLimiter::Throttle(int64_t limit, int64_t period_ms, int64_t burst, int64_t cost, int64_t now_ms,
-                             RuleEvalResult* out, uint32_t max_rules) {
+                             RuleEvalResult* out, uint32_t max_rules, bool* changed, uint64_t* evicted_out) {
+  if (evicted_out) *evicted_out = 0;
+  if (changed) *changed = false;
   if (!out || limit <= 0 || period_ms <= 0 || period_ms > kMaxGcraPeriodMs || burst <= 0 || cost < 0) {
     return RlErr::kInvalidArg;
   }
@@ -623,36 +698,32 @@ RlErr QuotaLimiter::Throttle(int64_t limit, int64_t period_ms, int64_t burst, in
     return RlErr::kTooManyRules;
   }
 
-  Rule temp_rule;
-  bool overwriting_other_type = false;
-  if (idx >= 0 && rules_[static_cast<size_t>(idx)].config.type == RuleType::kGcra) {
+  Rule temp_rule{cfg, {}};
+  bool updating = false;
+  if (idx >= 0) {
     temp_rule = rules_[static_cast<size_t>(idx)];
-    RescaleCredit(temp_rule, limit);
-    temp_rule.config = cfg;
-  } else {
-    temp_rule.config = cfg;
-    if (idx >= 0) overwriting_other_type = true;
+    updating = temp_rule.config != cfg;
+    if (updating) {
+      auto err = PrepareUpdate(&temp_rule, cfg, now_ms);
+      if (err != RlErr::kOk) return err;
+    }
   }
 
   RuleState next_state;
-  EvaluateRule(temp_rule, cost, now_ms, now_ms, now_ms, out, &next_state);
-  if (out->allowed) {
-    if (idx < 0) {
-      temp_rule.state = next_state;
-      rules_.push_back(std::move(temp_rule));
-    } else {
-      if (overwriting_other_type) {
-        for (auto& [id, rec] : leases_) {
-          auto& entries = rec.entries;
-          entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                       [](const LeaseRuleEntry& e) { return e.rule_name == "default"; }),
-                        entries.end());
-        }
-        RebuildLeaseIndexes();
-      }
-      rules_[static_cast<size_t>(idx)].config = cfg;
-      rules_[static_cast<size_t>(idx)].state = next_state;
+  auto err = EvaluateRule(temp_rule, cost, now_ms, now_ms, now_ms, out, &next_state);
+  if (err != RlErr::kOk || !out->allowed) return err;
+  if (changed) *changed = idx < 0 || updating || temp_rule.state != next_state;
+  temp_rule.state = next_state;
+  if (idx < 0) {
+    rules_.push_back(std::move(temp_rule));
+  } else {
+    Rule& existing = rules_[static_cast<size_t>(idx)];
+    if (updating) {
+      const auto evicted = EvictExpiredLeases(now_ms);
+      if (evicted_out) *evicted_out = evicted;
+      if (existing.config.type != cfg.type) RemoveReservations(cfg.name);
     }
+    existing = std::move(temp_rule);
   }
   return RlErr::kOk;
 }
@@ -683,16 +754,15 @@ int64_t QuotaLimiter::ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms,
     }
 
     case RuleType::kTokenBucket: {
-      int64_t new_last_ms = now_ms;
-      __int128 cur_scaled = RefillTokenBucket(cfg, rule->state, now_ms, &new_last_ms);
+      RefillTokenBucket(cfg, &rule->state, now_ms);
+      const __int128 cur_scaled = rule->state.tokens_scaled;
       __int128 cap_scaled = static_cast<__int128>(cfg.limit) * kTokenScale;
       __int128 min_scaled = -static_cast<__int128>(cfg.max_debt) * kTokenScale;
       delta = std::clamp(delta, ClampI64((cur_scaled - cap_scaled) / kTokenScale),
                          ClampI64((cur_scaled - min_scaled) / kTokenScale));
       const auto target = cur_scaled - static_cast<__int128>(delta) * kTokenScale;
       rule->state.tokens_scaled = ClampI64(target);
-      rule->state.last_refill_ms = std::max(new_last_ms, now_ms);
-      rule->state.initialized = true;
+      if (target == cap_scaled) rule->state.refill_remainder = 0;
       *remaining_out = target <= 0 ? 0 : static_cast<int64_t>(target / kTokenScale);
       return delta;
     }
@@ -735,7 +805,7 @@ int64_t QuotaLimiter::ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms,
 }
 
 RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std::vector<SettleItem>& items,
-                           int64_t now_ms, SettleResult* out) {
+                           int64_t now_ms, SettleResult* out, bool replay) {
   if (!out || lease_id.empty()) return RlErr::kInvalidArg;
   *out = SettleResult{};
 
@@ -751,36 +821,39 @@ RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std
     item_indices.push_back(idx);
   }
 
-  bool existed_before = false;
-  bool expired_now = false;
-  {
-    auto it = leases_.find(lease_id);
-    if (it != leases_.end()) {
-      existed_before = true;
-      expired_now = (it->second.expire_ms <= now_ms);
+  auto it = leases_.find(lease_id);
+  if (it == leases_.end() || it->second.expire_ms <= now_ms) {
+    out->status = it == leases_.end() ? "not_found" : "expired";
+    out->expired_leases_evicted = EvictExpiredLeases(now_ms);
+    return RlErr::kOk;
+  }
+
+  // Validate all adjustments before freeing slots, including reuse of a
+  // deleted or reset rule name and GCRA charges beyond the TAT horizon.
+  const auto& entries = it->second.entries;
+  std::vector<int64_t> reservations;
+  reservations.reserve(items.size());
+  for (size_t i = 0; i < items.size(); ++i) {
+    const Rule& rule = rules_[static_cast<size_t>(item_indices[i])];
+    auto entry = std::find_if(entries.begin(), entries.end(), [&](const LeaseRuleEntry& e) {
+      return e.rule_name == rule.config.name;
+    });
+    // Pre-upgrade incremental AOFs could charge an unreserved rule.
+    // New primary writes must have a surviving reservation, even if it is zero.
+    if (entry == entries.end() && !replay) return RlErr::kUnreservedRule;
+    const int64_t reserved = entry == entries.end() ? 0 : entry->reserved_cost;
+    reservations.push_back(reserved);
+    const auto delta = mode == SettleMode::kActual ? items[i].value - reserved : items[i].value;
+    if (rule.config.type == RuleType::kGcra && delta > 0) {
+      const GcraClock clock(rule, now_ms);
+      if (!FitsMicros(now_ms) ||
+          clock.base + delta * clock.interval > static_cast<__int128>(std::numeric_limits<int64_t>::max()) * clock.limit) {
+        return RlErr::kInvalidArg;
+      }
     }
   }
 
   out->expired_leases_evicted = EvictExpiredLeases(now_ms);
-
-  if (!existed_before) {
-    out->settled = false;
-    out->status = "not_found";
-    return RlErr::kOk;
-  }
-  if (expired_now) {
-    out->settled = false;
-    out->status = "expired";
-    return RlErr::kOk;
-  }
-
-  auto it = leases_.find(lease_id);
-  if (it == leases_.end()) {
-    out->settled = false;
-    out->status = "expired";
-    return RlErr::kOk;
-  }
-
   IndexLease(it->second, -1);
   LeaseRecord rec = std::move(it->second);
   leases_.erase(it);
@@ -804,13 +877,7 @@ RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std
     Rule& r = rules_[static_cast<size_t>(item_indices[i])];
     if (r.config.type == RuleType::kConcurrency) continue;
 
-    int64_t reserved = 0;
-    for (const auto& e : rec.entries) {
-      if (e.rule_name == std::string_view(item.rule_name)) {
-        reserved = e.reserved_cost;
-        break;
-      }
-    }
+    const auto reserved = reservations[i];
     const auto requested = mode == SettleMode::kActual ? item.value - reserved : item.value;
     int64_t remaining = 0;
     const auto delta = ApplyQuotaDelta(&r, requested, now_ms, rec.acquired_ms, reserved, &remaining);
@@ -885,9 +952,11 @@ RlErr QuotaLimiter::Release(std::string_view lease_id, bool refund_all, int64_t 
 }
 
 RlErr QuotaLimiter::Renew(std::string_view lease_id, int64_t new_ttl_ms, int64_t now_ms, int64_t* new_expire_ms,
-                          uint64_t* evicted_out) {
+                          uint64_t* evicted_out, bool* changed) {
+  if (changed) *changed = false;
   if (lease_id.empty() || new_ttl_ms <= 0 || !new_expire_ms) return RlErr::kInvalidArg;
   if (evicted_out) *evicted_out = 0;
+  if (now_ms > std::numeric_limits<int64_t>::max() - new_ttl_ms) return RlErr::kInvalidArg;
 
   // Validate lease existence & expiry BEFORE mutating state so failing RL.RENEW is side-effect-free for replication.
   auto check_it = leases_.find(lease_id);
@@ -899,9 +968,14 @@ RlErr QuotaLimiter::Renew(std::string_view lease_id, int64_t new_ttl_ms, int64_t
 
   auto it = leases_.find(lease_id);
   if (it == leases_.end()) return RlErr::kLeaseExpired;
-
+  if (it->second.expire_ms == now_ms + new_ttl_ms) {
+    *new_expire_ms = it->second.expire_ms;
+    if (changed) *changed = evicted > 0;
+    return RlErr::kOk;
+  }
+  if (changed) *changed = true;
   IndexLease(it->second, -1);
-  it->second.expire_ms = SaturatingAddI64(now_ms, new_ttl_ms);
+  it->second.expire_ms = now_ms + new_ttl_ms;
   IndexLease(it->second, 1);
   it->second.seq = next_lease_seq_++;
   expiry_heap_.Push(ExpiryEntry{it->second.expire_ms, it->second.seq, it->second.lease_id});
@@ -918,7 +992,7 @@ std::vector<RuleInfo> QuotaLimiter::Inspect(int64_t now_ms) const {
   for (const auto& r : rules_) {
     Rule temp = r;
     int64_t earliest_exp, latest_exp;
-    ReadConcurrency(temp, now_ms, earliest_exp, latest_exp);
+    ReadConcurrency(temp, now_ms, 0, earliest_exp, latest_exp);
     RuleEvalResult ev;
     RuleState dummy;
     EvaluateRule(temp, 0, now_ms, earliest_exp, latest_exp, &ev, &dummy);
@@ -929,8 +1003,7 @@ std::vector<RuleInfo> QuotaLimiter::Inspect(int64_t now_ms) const {
     info.reset_after_ms = ev.reset_after_ms;
     info.active_slots = (temp.config.type == RuleType::kConcurrency) ? temp.state.active_slots : 0;
     if (temp.config.type == RuleType::kTokenBucket && temp.state.initialized) {
-      int64_t dummy_ms = now_ms;
-      __int128 cur_scaled = RefillTokenBucket(temp.config, temp.state, now_ms, &dummy_ms);
+      const __int128 cur_scaled = dummy.tokens_scaled;
       info.debt = cur_scaled < 0 ? static_cast<int64_t>((-cur_scaled + kTokenScale - 1) / kTokenScale) : 0;
     }
     out.push_back(std::move(info));
@@ -977,6 +1050,7 @@ RlErr QuotaLimiter::RestoreState(std::vector<Rule> rules, std::vector<LeaseRecor
   Clear();
   rules_.assign(std::make_move_iterator(rules.begin()), std::make_move_iterator(rules.end()));
   for (auto& rec : leases) {
+    if (rec.entries.empty()) continue;  // Retire orphaned leases from older snapshots.
     RmString id = rec.lease_id;
     leases_.emplace(std::move(id), std::move(rec));
   }

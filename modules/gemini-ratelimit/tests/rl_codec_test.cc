@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <random>
 #include <string>
 
 #include "rl_codec.h"
@@ -211,4 +212,110 @@ TEST(RlCodecTest, RegressionRestoreStateInvariants) {
   auto zero_size_chunks = SplitIntoChunks("abc", 0);
   ASSERT_EQ(zero_size_chunks.size(), 1u);
   EXPECT_EQ(zero_size_chunks[0], "abc");
+}
+
+TEST(RlCodecTest, TokenRemainderSurvivesSegmentedRefillSettlementAndReload) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule({"b", RuleType::kTokenBucket, 3, 60000, 0, 1}), RlErr::kOk);
+  AcquireResult result;
+  for (int64_t t : {0, 20000, 40000, 60000}) {
+    ASSERT_EQ(lim.Acquire({{"b", 1}}, "", 0, t, false, {}, &result), RlErr::kOk);
+    ASSERT_TRUE(result.allowed);
+    std::string data;
+    EncodeLimiter(lim, &data);
+    ASSERT_EQ(DecodeLimiter(data, &lim), RlErr::kOk);
+  }
+  EXPECT_EQ(lim.Rules()[0].state.refill_remainder, 0);
+
+  constexpr int64_t day = 86400000;
+  QuotaLimiter segmented;
+  ASSERT_EQ(segmented.SetRule({"long", RuleType::kTokenBucket, 1, day, 0, 1}), RlErr::kOk);
+  ASSERT_EQ(segmented.Acquire({{"long", 1}}, "", 0, 0, false, {}, &result), RlErr::kOk);
+  auto batch = segmented;
+  std::mt19937 rng(105);
+  int64_t now = 0;
+  for (int i = 0; i < 1000; ++i) {
+    now += 1 + rng() % 200;
+    ASSERT_EQ(segmented.Acquire({{"long", 0}}, "L", 100, now, false, {}, &result), RlErr::kOk);
+    ASSERT_TRUE(result.allowed);
+    SettleResult settled;
+    ++now;
+    ASSERT_EQ(segmented.Settle("L", SettleMode::kActual, {{"long", 0}}, now, &settled), RlErr::kOk);
+    if (i % 11 == 0) {
+      std::string bytes;
+      EncodeLimiter(segmented, &bytes);
+      ASSERT_EQ(DecodeLimiter(bytes, &segmented), RlErr::kOk);
+    }
+    AcquireResult reference;
+    ASSERT_EQ(segmented.Acquire({{"long", 1}}, "", 0, now, true, {}, &result), RlErr::kOk);
+    ASSERT_EQ(batch.Acquire({{"long", 1}}, "", 0, now, true, {}, &reference), RlErr::kOk);
+    EXPECT_EQ(result.retry_after_ms, day - now);
+    EXPECT_EQ(result.retry_after_ms, reference.retry_after_ms);
+    EXPECT_EQ(result.reset_after_ms, reference.reset_after_ms);
+    EXPECT_EQ(result.rules[0].remaining, reference.rules[0].remaining);
+  }
+  ASSERT_EQ(segmented.Acquire({{"long", 1}}, "", 0, day + 1, false, {}, &result), RlErr::kOk);
+  EXPECT_TRUE(result.allowed);
+  EXPECT_EQ(result.reset_after_ms, day);
+  EXPECT_EQ(segmented.Rules()[0].state.refill_remainder, 0);
+}
+
+TEST(RlCodecTest, V1RecordBoundariesAndAtomicDecode) {
+  static_assert(kMaxReplayChunks > 4096);
+  QuotaLimiter source;
+  std::vector<RuleCost> costs;
+  for (uint32_t i = 0; i < kMaxRulesPerKey; ++i) {
+    std::string name = std::to_string(i);
+    name.resize(kMaxRuleNameLen, 'x');
+    ASSERT_EQ(source.SetRule({RmString(name), RuleType::kSlidingWindow, 4, 1000}, kMaxRulesPerKey), RlErr::kOk);
+    costs.push_back({name, 1});
+  }
+  AcquireResult acq;
+  for (char c : {'a', 'b', 'c', 'd'}) {
+    ASSERT_EQ(source.Acquire(costs, std::string(kMaxLeaseIdLen, c), 5000, 0, false, {}, &acq), RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+  }
+  std::string payload, rewritten;
+  EncodeLimiter(source, &payload);
+  ASSERT_EQ(payload.size(), kHeaderBytes + kMaxRulesPerKey * (kRuleBytes + kMaxRuleNameLen) + 4 * kMaxLeaseBytes);
+  EncodeLimiterChunks(source, [&](size_t idx, size_t total, std::string_view chunk) {
+    EXPECT_EQ(idx * kDefaultAofChunkSize, rewritten.size());
+    EXPECT_EQ(total, (payload.size() + kDefaultAofChunkSize - 1) / kDefaultAofChunkSize);
+    EXPECT_LE(chunk.size(), kDefaultAofChunkSize);
+    rewritten.append(chunk);
+  });
+  EXPECT_EQ(rewritten, payload);
+  for (size_t step : {4095, 65535, 65536}) {
+    LimiterDecoder decoder;
+    for (size_t i = 0; i < rewritten.size(); i += step) {
+      ASSERT_EQ(decoder.Feed(std::string_view(rewritten).substr(i, step)), RlErr::kOk);
+    }
+    QuotaLimiter loaded;
+    ASSERT_EQ(decoder.Finish(&loaded), RlErr::kOk);
+    std::string bytes;
+    EncodeLimiter(loaded, &bytes);
+    EXPECT_EQ(bytes, payload);
+  }
+  LimiterDecoder incomplete;
+  ASSERT_EQ(incomplete.Feed(std::string_view(payload).substr(0, payload.size() - 1)), RlErr::kOk);
+  EXPECT_EQ(incomplete.Finish(&source), RlErr::kCorruptData);
+  EXPECT_EQ(source.ActiveLeaseCount(), 4u);
+  EXPECT_EQ(incomplete.Feed("xx"), RlErr::kCorruptData);
+}
+
+TEST(RlCodecTest, SingleByteChunksAndLegacyOrphanRetirement) {
+  QuotaLimiter source;
+  ASSERT_EQ(source.SetRule({"c", RuleType::kConcurrency, 1}), RlErr::kOk);
+  AcquireResult acq;
+  ASSERT_EQ(source.Acquire({{"c", 1}}, "lease", 100, 0, false, {}, &acq), RlErr::kOk);
+  std::string bytes;
+  EncodeLimiter(source, &bytes);
+  LimiterDecoder decoder;
+  for (const char& byte : bytes) ASSERT_EQ(decoder.Feed({&byte, 1}), RlErr::kOk);
+  QuotaLimiter decoded;
+  ASSERT_EQ(decoder.Finish(&decoded), RlErr::kOk);
+  EXPECT_EQ(decoded.ActiveLeaseCount(), 1u);
+  ASSERT_EQ(decoded.RestoreState({}, {LeaseRecord{"orphan", 0, 100, 1, {}}}, 2), RlErr::kOk);
+  EXPECT_EQ(decoded.ActiveLeaseCount(), 0u);
+  EXPECT_EQ(decoded.NextLeaseSeq(), 2u);
 }
