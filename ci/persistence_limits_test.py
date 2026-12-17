@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in large persistence regressions. Run inside a disposable CI container with redis-py.
-Usage: python3 ci/persistence_limits_test.py [json|bitmap|timeseries|graph ...]
-The bitmap case needs several GiB of RAM. All servers use temporary directories.
+Usage: python3 ci/persistence_limits_test.py [json|bitmap|timeseries|graph|ratelimit ...]
+The largest cases need several GiB of RAM. All servers use temporary directories.
 """
 import os
 from pathlib import Path
@@ -13,6 +13,12 @@ import time
 from contextlib import contextmanager
 
 import redis
+
+
+# 120 long rule names per lease put the GMRL payload past both historical
+# replay limits (64 MiB and 4,096 chunks of 64 KiB).
+RL_NAMES = [f"r{i:03d}".ljust(128, "x") for i in range(120)]
+RL_LEASES = 16_384
 
 
 @contextmanager
@@ -55,6 +61,16 @@ def server(directory, module, *extra):
                     proc.wait()
 
 
+def acquire_leases(c, key, names, ttl):
+    costs = [a for name in names for a in (name, 1)]
+    with c.pipeline(transaction=False) as pipe:
+        for i in range(RL_LEASES):
+            pipe.execute_command("RL.ACQUIRE", key, "LEASE", i, "TTL", ttl(i), "NOW", 0, "COST", *costs)
+            if (i + 1) % 32 == 0 or i + 1 == RL_LEASES:
+                replies = pipe.execute()
+                assert all(field(reply, b"allowed") == 1 for reply in replies)
+
+
 def populate(c, module):
     cmd = c.execute_command
     if module == "json":
@@ -85,6 +101,14 @@ def populate(c, module):
         c.delete("sparse_copy")
         for i in range(257):
             cmd("G.NODE.SET", "big", f"n{i}", "PROPS", 1, "blob", b"x" * (1 << 20))
+    elif module == "ratelimit":
+        c.config_set("GeminiRateLimit.max-rules-per-key", len(RL_NAMES))
+        c.config_set("GeminiRateLimit.max-leases-per-key", RL_LEASES)
+        sample_ratelimit_latency(c)
+        specs = [a for name in RL_NAMES for a in
+                 ("RULE", name, "SLIDING_WINDOW", "LIMIT", RL_LEASES, "PERIOD", 60000)]
+        cmd("RL.CREATE", "big", *specs)
+        acquire_leases(c, "big", RL_NAMES, lambda _: 60000)
     else:
         raise ValueError(module)
     c.set("marker", "ok")
@@ -94,7 +118,38 @@ def field(reply, key):
     return reply[key] if isinstance(reply, dict) else reply[reply.index(key) + 1]
 
 
-def check(c, module):
+def sample_ratelimit_latency(c):
+    """Report command time without enforcing machine-specific thresholds."""
+    n = RL_LEASES
+    key = "slots"
+    names = ("c", "d", "e", "default")
+    specs = [a for name in names for a in ("RULE", name, "CONCURRENCY", "LIMIT", n)]
+    c.execute_command("RL.CREATE", key, *specs)
+    acquire_leases(c, key, names, lambda i: i + 1)
+
+    def measure(cmd, *args):
+        def elapsed():
+            stats = c.info("commandstats")
+            return sum(item["usec"] for name, item in stats.items() if name.lower() == "cmdstat_" + cmd.lower())
+
+        start = elapsed()
+        result = c.execute_command(cmd, key, *args)
+        print(cmd, *args, elapsed() - start, "us", flush=True)
+        return result
+
+    measure("RL.PEEK", "NOW", 0, "COST", "c", 1)
+    probe = measure("RL.PEEK", "NOW", n - 1, "COST", "c", n)
+    assert field(probe, b"retry_after_ms") == 1
+    measure("RL.RULE.SET", "e", "SLIDING_WINDOW", "LIMIT", n, "PERIOD", 60000, "NOW", 0)
+    measure("RL.THROTTLE", 1, 1000, 1, "NOW", 0)
+    measure("RL.RESET", "RULE", "c", "NOW", 0)
+    assert field(c.execute_command("RL.INFO", key, "NOW", 0), b"active_leases") == n
+    measure("RL.RULE.DEL", "d")
+    assert field(c.execute_command("RL.INFO", key, "NOW", 0), b"active_leases") == 0
+    c.delete(key)
+
+
+def check(c, module, *, settled=0):
     cmd = c.execute_command
     assert c.get("marker") == b"ok"
     if module == "json":
@@ -112,6 +167,13 @@ def check(c, module):
         assert field(info, b"node_count") == 257
         assert cmd("G.EDGE.GET", "sparse", 69999)
         assert not cmd("G.EDGE.GET", "sparse", 69998)
+    elif module == "ratelimit":
+        info = cmd("RL.INFO", "big", "NOW", 0)
+        assert field(info, b"rule_count") == len(RL_NAMES)
+        assert field(info, b"active_leases") == RL_LEASES - settled
+        rules = field(info, b"rules")
+        for i, name in enumerate(RL_NAMES):
+            assert field(field(rules, name.encode()), b"remaining") == (settled if i == 0 else 0)
 
 
 def exercise(module):
@@ -128,25 +190,45 @@ def exercise(module):
         print(module, "DUMP/RESTORE passed, restarting from RDB", flush=True)
         with server(directory, module) as (c, port):
             check(c, module)
+            if module == "ratelimit":
+                assert c.execute_command("DEBUG", "DIGEST-VALUE", "big") == [original]
             with tempfile.TemporaryDirectory() as replica_dir:
                 with server(replica_dir, module, "--replicaof", "127.0.0.1", str(port)) as (replica, _):
                     c.set("sync", "done")
                     assert c.wait(1, 240000) == 1
                     check(replica, module)
+                    if module == "ratelimit":
+                        assert replica.execute_command("DEBUG", "DIGEST-VALUE", "big") == [original]
             print(module, "full sync passed, rewriting AOF", flush=True)
             c.config_set("aof-use-rdb-preamble", "no")
             c.config_set("appendonly", "yes")
             deadline = time.monotonic() + 240
-            while c.info("persistence")["aof_rewrite_in_progress"]:
+            while True:
+                status = c.info("persistence")
+                if not status["aof_rewrite_in_progress"] and not status["aof_rewrite_scheduled"]:
+                    break
                 if time.monotonic() > deadline:
                     raise TimeoutError("AOF rewrite")
                 time.sleep(0.2)
-            assert c.info("persistence")["aof_last_bgrewrite_status"] == "ok"
+            assert status["aof_last_bgrewrite_status"] == "ok"
             if module == "graph":
                 assert max(p.stat().st_size for p in Path(directory, "appendonlydir").glob("*.base.aof")) > 256 << 20
                 c.execute_command("G.EDGE.SET", "sparse", 69999, "WEIGHT", 7)
+            if module == "ratelimit":
+                bases = list(Path(directory, "appendonlydir").glob("*.base.aof"))
+                assert len(bases) == 1 and bases[0].stat().st_size > 256 << 20
+                # Force the incremental AOF to depend on the restored base.
+                result = c.execute_command("RL.SETTLE", "big", 0, "NOW", 0, "ACTUAL", RL_NAMES[0], 0)
+                assert field(result, b"settled") == 1
+                check(c, module, settled=1)
+                updated = c.execute_command("DEBUG", "DIGEST-VALUE", "big")
         with server(directory, module, "--appendonly", "yes", "--aof-use-rdb-preamble", "no") as (c, _):
-            check(c, module)
+            check(c, module, settled=1 if module == "ratelimit" else 0)
+            if module == "ratelimit":
+                assert c.execute_command("DEBUG", "DIGEST-VALUE", "big") == updated
+                result = c.execute_command("RL.SETTLE", "big", RL_LEASES - 1, "NOW", 0, "ACTUAL", RL_NAMES[0], 0)
+                assert field(result, b"settled") == 1
+                check(c, module, settled=2)
             if module == "graph":
                 edge = c.execute_command("G.EDGE.GET", "sparse", 69999)
                 assert float(field(edge, b"weight")) == 7
@@ -154,5 +236,5 @@ def exercise(module):
 
 
 if __name__ == "__main__":
-    for name in sys.argv[1:] or ("json", "timeseries", "graph", "bitmap"):
+    for name in sys.argv[1:] or ("json", "timeseries", "graph", "ratelimit", "bitmap"):
         exercise(name)

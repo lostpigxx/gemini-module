@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <queue>
 #include <string>
 #include <string_view>
@@ -32,9 +33,10 @@ class QuotaLimiter {
 
   static RlErr ValidateRuleConfig(const RuleConfig& cfg);
 
-  RlErr SetRule(const RuleConfig& cfg, uint32_t max_rules = kDefaultMaxRulesPerKey);
+  RlErr SetRule(const RuleConfig& cfg, uint32_t max_rules = kDefaultMaxRulesPerKey,
+                std::optional<int64_t> now_ms = 0, bool* changed = nullptr, uint64_t* evicted_out = nullptr);
   RlErr DeleteRule(std::string_view name);
-  RlErr Reset(std::string_view rule_name, int64_t now_ms);
+  RlErr Reset(std::string_view rule_name, int64_t now_ms, bool* changed = nullptr);
 
   // Two-phase atomic acquire across one or more rules.
   // If dry_run is true (RL.PEEK), evaluates without mutating state.
@@ -43,18 +45,18 @@ class QuotaLimiter {
 
   // Single-rule GCRA fast path (RL.THROTTLE). Auto-configures rule "default".
   RlErr Throttle(int64_t limit, int64_t period_ms, int64_t burst, int64_t cost, int64_t now_ms, RuleEvalResult* out,
-                 uint32_t max_rules = kDefaultMaxRulesPerKey);
+                 uint32_t max_rules = kDefaultMaxRulesPerKey, bool* changed = nullptr, uint64_t* evicted_out = nullptr);
 
   // Two-phase settlement: releases lease and adjusts rule quotas by ACTUAL or ADJUST.
   RlErr Settle(std::string_view lease_id, SettleMode mode, const std::vector<SettleItem>& items, int64_t now_ms,
-               SettleResult* out);
+               SettleResult* out, bool replay = false);
 
   // Release an active lease and optionally refund outstanding non-concurrency costs.
   RlErr Release(std::string_view lease_id, bool refund_all, int64_t now_ms, SettleResult* out);
 
   // Extend an active lease's TTL to now_ms + new_ttl_ms.
   RlErr Renew(std::string_view lease_id, int64_t new_ttl_ms, int64_t now_ms, int64_t* new_expire_ms,
-              uint64_t* evicted_out = nullptr);
+              uint64_t* evicted_out = nullptr, bool* changed = nullptr);
 
   // Evict all leases with expire_ms <= now_ms. Returns number of evicted leases.
   uint64_t EvictExpiredLeases(int64_t now_ms);
@@ -91,11 +93,13 @@ class QuotaLimiter {
 
   int FindRuleIndex(std::string_view name) const;
   void RebuildExpiryHeap();
+  bool RemoveReservations(std::string_view name);
+  RlErr PrepareUpdate(Rule* rule, const RuleConfig& cfg, std::optional<int64_t> now_ms) const;
   void IndexLease(const LeaseRecord& lease, int direction);
   void RebuildLeaseIndexes();
-  void ReadConcurrency(Rule& rule, int64_t now_ms, int64_t& earliest, int64_t& latest) const;
+  void ReadConcurrency(Rule& rule, int64_t now_ms, int64_t cost, int64_t& ready, int64_t& latest) const;
 
-  static void EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, int64_t earliest_conc_exp,
+  static RlErr EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, int64_t ready_conc_exp,
                            int64_t latest_conc_exp, RuleEvalResult* eval_out, RuleState* next_state);
   static int64_t ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t acquired_ms,
                                  int64_t reserved, int64_t* remaining_out);

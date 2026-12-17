@@ -70,6 +70,32 @@ proc kv_get {flat key} {
   error "Key '$key' not found in: $flat"
 }
 
+# Preserve the sub-tick credit between the two period changes in PR #114.
+proc create_period_credit {fd key} {
+  redis_command $fd RL.THROTTLE $key 1 86400000 2 COST 2 NOW 0
+  redis_command $fd RL.RULE.SET $key b TOKEN_BUCKET CAPACITY 2 REFILL 1 PERIOD 86400000 NOW 0
+  redis_command $fd RL.ACQUIRE $key NOW 0 COST b 2
+  redis_command $fd RL.THROTTLE $key 1 1 2 COST 0 NOW 80000
+  redis_command $fd RL.RULE.SET $key b TOKEN_BUCKET CAPACITY 2 REFILL 1 PERIOD 1 NOW 80000
+  return [redis_command $fd DEBUG DIGEST-VALUE $key]
+}
+
+proc check_period_credit {fd key digest source} {
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE $key] $digest "$source preserves period credit"
+  redis_command $fd COPY $key rl:period_probe
+  redis_command $fd RL.THROTTLE rl:period_probe 1 86400000 2 COST 0 NOW 80001
+  redis_command $fd RL.RULE.SET rl:period_probe b TOKEN_BUCKET CAPACITY 2 REFILL 1 PERIOD 86400000 NOW 80001
+  set early [redis_command $fd RL.PEEK rl:period_probe NOW 86400000 COST default 2 b 2]
+  foreach name {default b} {
+    assert_eq [dict get $early rules $name retry_after_ms] 1 "$source $name needs exactly one more millisecond"
+  }
+  set g [redis_command $fd RL.THROTTLE rl:period_probe 1 86400000 2 COST 2 NOW 86400001]
+  set b [redis_command $fd RL.ACQUIRE rl:period_probe NOW 86400001 COST b 2]
+  assert_eq [lindex $g 0] 1 "$source GCRA admits exactly on time"
+  assert_eq [dict get $b allowed] 1 "$source token bucket admits exactly on time"
+  redis_command $fd DEL rl:period_probe
+}
+
 proc find_free_port {} {
   set s [socket -server {} 0]
   set port [lindex [fconfigure $s -sockname] 2]
@@ -163,6 +189,102 @@ if {[catch {
   set ttl [redis_command $fd PTTL rl:long]
   assert_eq [expr {$ttl > 0 && $ttl <= 60000}] 1 "valid TTL installed"
   redis_command $fd DEL rl:long
+
+  # Issue #105. Validate metadata and queue-time arity checks for all commands.
+  foreach {name arity} {
+    CREATE -7 RULE.SET -6 RULE.DEL 3 RESET -2 ACQUIRE -5 SETTLE -3
+    RELEASE -3 RENEW -5 THROTTLE -5 PEEK -2 INFO -2 LOADCHUNK 5
+  } {
+    set cmd RL.$name
+    set spec [lindex [redis_command $fd COMMAND INFO $cmd] 0]
+    assert_eq [lindex $spec 1] $arity "$cmd arity"
+    assert_eq [lrange $spec 3 5] {1 1 1} "$cmd key positions"
+    set expected [expr {$name in {PEEK INFO} ? "RO access" : "RW update"}]
+    assert_eq [lsort [kv_get [lindex $spec 8 0] flags]] [lsort $expected] "$cmd key flags"
+    assert_eq [lsearch -exact [lindex $spec 2] fast] -1 "$cmd avoids fast for unbounded work"
+    redis_command $fd MULTI
+    redis_command $fd SET rl:marker changed
+    set short {}
+    if {abs($arity) > 2} { set short [lrepeat [expr {abs($arity) - 2}] arg] }
+    assert_err {redis_command $fd $cmd {*}$short} "*wrong number*" "$cmd rejects short call before EXEC"
+    assert_err {redis_command $fd EXEC} "*EXECABORT*" "$cmd aborts transaction on arity error"
+    assert_eq [redis_command $fd EXISTS rl:marker] 0 "$cmd aborted transaction keeps marker absent"
+  }
+  set log [open "$tmpdir/server.log" r]
+  assert_eq [string match "*mutually exclusive*" [read $log]] 0 "command registration has no key flag conflicts"
+  close $log
+
+  redis_command $fd RL.CREATE rl:guard RULE c CONCURRENCY LIMIT 1 RULE b TOKEN_BUCKET CAPACITY 10 REFILL 1 PERIOD 1000
+  redis_command $fd RL.ACQUIRE rl:guard LEASE x TTL 500 NOW 0 COST c 1 b 8
+  set before [redis_command $fd DEBUG DIGEST-VALUE rl:guard]
+  set watch [redis_connect 127.0.0.1 $port]
+  redis_command $watch WATCH rl:guard
+  foreach call {
+    {RL.RESET rl:guard RULE {} NOW 0}
+    {RL.RESET rl:guard RULE b RULE c}
+    {RL.RESET rl:guard NOW 1 NOW 2}
+    {RL.RESET rl:guard RULE missing}
+    {RL.ACQUIRE rl:guard LEASE {} TTL 10 NOW 0 COST b 1}
+    {RL.ACQUIRE rl:guard LEASE x LEASE y NOW 0 COST b 1}
+    {RL.SETTLE rl:guard x NOW 0 ACTUAL}
+    {RL.SETTLE rl:guard x ADJUST NOW 0}
+    {RL.RENEW rl:guard missing TTL 10 NOW 0}
+    {RL.RENEW rl:guard x TTL 9223372036854775807 NOW 1}
+    {RL.RULE.SET rl:guard b TOKEN_BUCKET CAPACITY 10 REFILL 3 PERIOD 1000 NOW 0}
+  } {
+    assert_err {redis_command $fd {*}$call} "*ERR*" "reject $call"
+    assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:guard] $before "atomic failure of $call"
+  }
+  set rejected [redis_command $fd RL.ACQUIRE rl:guard LEASE y NOW 0 COST c 1 b 2]
+  set current [redis_command $fd RL.INFO rl:guard NOW 0]
+  assert_eq [kv_get $rejected allowed] 0 "composite rejection"
+  foreach name {b c} {
+    foreach field {remaining reset_after_ms} {
+      assert_eq [dict get $rejected rules $name $field] [dict get $current rules $name $field] "rejected $name $field"
+    }
+  }
+  assert_eq [kv_get $rejected reset_after_ms] 8000 "no hypothetical balance in reset delay"
+  redis_command $fd RL.PEEK rl:guard NOW 0 COST c 1
+  redis_command $fd RL.RULE.SET rl:guard c CONCURRENCY LIMIT 1 NOW 0
+  redis_command $fd RL.RULE.DEL rl:guard missing
+  redis_command $fd RL.RENEW rl:guard x TTL 500 NOW 0
+  redis_command $fd RL.RELEASE rl:guard missing NOW 0
+  redis_command $fd RL.SETTLE rl:guard missing NOW 0
+  redis_command $watch MULTI
+  redis_command $watch PING
+  assert_eq [redis_command $watch EXEC] PONG "WATCH survives no-op, rejected and failed writes"
+  set settled [redis_command $fd RL.SETTLE rl:guard x NOW 0 ACTUAL b 2]
+  assert_eq [dict get $settled adjustments b delta] -6 "well-formed settlement still refunds"
+  foreach call {
+    {RL.ACQUIRE rl:guard LEASE first TTL 10 NOW 0 COST b 1 c 1}
+    {RL.RELEASE rl:guard missing NOW 10}
+    {RL.ACQUIRE rl:guard LEASE second TTL 10 NOW 10 COST b 1 c 1}
+    {RL.RESET rl:guard RULE c NOW 10}
+    {RL.SETTLE rl:guard second NOW 10}
+    {RL.RESET rl:guard NOW 10}
+  } {
+    redis_command $watch WATCH rl:guard
+    redis_command $fd {*}$call
+    redis_command $watch MULTI
+    redis_command $watch PING
+    assert_eq [redis_command $watch EXEC] "(nil)" "WATCH detects mutation by $call"
+  }
+  close $watch
+  set info [redis_command $fd RL.INFO rl:guard NOW 10]
+  assert_eq [dict get $info rules b remaining] 10 "full reset restores balance"
+  assert_eq [dict get $info active_leases] 0 "full reset removes leases"
+  assert_err {redis_command $fd RL.THROTTLE rl:huge 1 1000000000000 10000 COST 10000 NOW 0} "*invalid*" \
+    "unrepresentable GCRA charge rejected"
+  assert_eq [redis_command $fd EXISTS rl:huge] 0 "failed GCRA charge creates no key"
+  assert_err {redis_command $fd RL.LOADCHUNK rl:chunk 0 4097 part} "*invalid*" "interactive chunk limit"
+
+  # Persist a fractional balance and a protected reservation through both reload paths.
+  redis_command $fd RL.CREATE rl:carry RULE b TOKEN_BUCKET CAPACITY 3 REFILL 1 PERIOD 60000 \
+      RULE w SLIDING_WINDOW LIMIT 10 PERIOD 1000
+  redis_command $fd RL.ACQUIRE rl:carry NOW 0 COST b 1
+  redis_command $fd RL.ACQUIRE rl:carry LEASE old TTL 100000 NOW 1500 COST w 10
+  redis_command $fd RL.ACQUIRE rl:carry NOW 20000 COST b 1
+  set carry_digest [redis_command $fd DEBUG DIGEST-VALUE rl:carry]
 
   # 1. RL.CREATE with all 4 rule types
   set ok [redis_command $fd RL.CREATE rl:acme \
@@ -422,6 +544,7 @@ if {[catch {
   assert_eq [kv_get $r3_resp rule_count] 4 "RESP3 RL.INFO works"
 
   # 12. RDB persistence (BGSAVE + restart)
+  set period_digest [create_period_credit $fd rl:period]
   set digest_before [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   redis_command $fd SAVE
   close $fd
@@ -429,6 +552,16 @@ if {[catch {
 
   set pid [start_server $server_bin $mod_path $port $tmpdir {}]
   set fd [redis_connect 127.0.0.1 $port]
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:carry] $carry_digest "RDB preserves carry and lease"
+  redis_command $fd COPY rl:carry rl:probe
+  assert_err {redis_command $fd RL.RULE.SET rl:probe w SLIDING_WINDOW LIMIT 10 PERIOD 1500 NOW 1500} \
+    "*outstanding*" "RDB protects old window"
+  set rel [redis_command $fd RL.RELEASE rl:probe old REFUND_ALL NOW 1500]
+  assert_eq [dict get $rel adjustments w delta] -10 "RDB refunds original reservation"
+  redis_command $fd RL.ACQUIRE rl:probe NOW 40000 COST b 1
+  assert_eq [dict get [redis_command $fd RL.ACQUIRE rl:probe NOW 60000 COST b 1] allowed] 1 "RDB exact refill"
+  redis_command $fd DEL rl:probe
+  check_period_credit $fd rl:period $period_digest RDB
   set digest_after_rdb [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   assert_eq $digest_after_rdb $digest_before "RDB reload preserves exact canonical DEBUG DIGEST"
 
@@ -446,6 +579,9 @@ if {[catch {
   }
   redis_command $fd RL.CREATE rl:quota {*}$rules
   redis_command $fd RL.RULE.SET rl:quota extra GCRA LIMIT 10 PERIOD 1000
+  redis_command $fd RL.RULE.SET rl:carry b TOKEN_BUCKET CAPACITY 3 REFILL 3 PERIOD 60000 NOW 30000
+  set carry_digest [redis_command $fd DEBUG DIGEST-VALUE rl:carry]
+  set incremental_digest [create_period_credit $fd rl:period_incr]
   set quota_digest [redis_command $fd DEBUG DIGEST-VALUE rl:quota]
   close $fd
   stop_server $pid $port
@@ -454,6 +590,17 @@ if {[catch {
   set fd [redis_connect 127.0.0.1 $port]
   assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:quota] $quota_digest "AOF replay preserves above-default rule count"
   assert_err {redis_command $fd RL.CREATE rl:local {*}$rules} "*max rules*" "Local clients still use the startup limit"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:carry] $carry_digest "AOF preserves carry and lease"
+  redis_command $fd COPY rl:carry rl:probe
+  assert_err {redis_command $fd RL.RULE.SET rl:probe w SLIDING_WINDOW LIMIT 10 PERIOD 1500 NOW 1500} \
+    "*outstanding*" "AOF protects old window"
+  set rel [redis_command $fd RL.RELEASE rl:probe old REFUND_ALL NOW 1500]
+  assert_eq [dict get $rel adjustments w delta] -10 "AOF refunds original reservation"
+  redis_command $fd RL.ACQUIRE rl:probe NOW 40000 COST b 1
+  assert_eq [dict get [redis_command $fd RL.ACQUIRE rl:probe NOW 60000 COST b 1] allowed] 1 "AOF exact refill"
+  redis_command $fd DEL rl:probe
+  check_period_credit $fd rl:period $period_digest "rewritten AOF"
+  check_period_credit $fd rl:period_incr $incremental_digest "incremental AOF"
   set digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   assert_eq $digest_after_aof $digest_before "AOF rewrite & replay preserves exact canonical DEBUG DIGEST"
   set big_digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:big]

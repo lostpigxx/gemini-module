@@ -36,7 +36,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     return REDISMODULE_ERR;
   }
 
-  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | REDISMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
 
   if (RedisModule_RegisterNumericConfig(
           ctx, "max-rules-per-key", kDefaultMaxRulesPerKey, REDISMODULE_CONFIG_DEFAULT, 1, kMaxRulesPerKey,

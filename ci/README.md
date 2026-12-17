@@ -246,9 +246,14 @@ python3 -m ci.soak_full.orchestrator --mode smoke --profile extreme-hnsw --build
 
 Run `python3 ci/persistence_limits_test.py` in an isolated test container after building the modules.
 The script uses redis-py, starts its own servers on loopback and runs one module at a time.
-Pass one or more of `json`, `timeseries`, `graph`, and `bitmap` to select cases.
-Allow several GiB of RAM and disk for the bitmap and graph cases.
+Pass one or more of `json`, `timeseries`, `graph`, `ratelimit`, and `bitmap` to select cases.
+Allow several GiB of RAM and disk for the bitmap, graph and rate limiter cases.
 
 These tests exercise writes, DUMP/RESTORE, an RDB restart, a full replica sync and a command-based
 AOF rewrite and restart. Cases include 10,000,001 array elements or bitmap shards, a series with
 100,001 labels and 10,001 rules, sparse graph edge IDs, and a graph exceeding 256 MiB.
+The rate limiter case writes 16,384 leases covering 120 rules each. It checks the digest
+and settlement on both sides of a restart with over 4,096 AOF chunks.
+It also prints single-command timings from `INFO commandstats` for live and partially
+expired leases, rule type changes, default rule replacement, reset and deletion.
+These timings are diagnostic samples and have no pass threshold.
