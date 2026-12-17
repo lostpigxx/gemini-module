@@ -78,7 +78,9 @@ class RespClient:
         line = self.f.readline()
         if not line:
             raise EOFError("Connection closed")
-        line = line.rstrip(b"\r\n")
+        if not line.endswith(b"\r\n"):
+            raise EOFError("Incomplete RESP header")
+        line = line[:-2]
         prefix = line[:1]
         body = line[1:]
         if prefix == b"+":
@@ -95,10 +97,15 @@ class RespClient:
             return body == b"t"
         if prefix in (b"$", b"="):
             n = int(body)
-            if n < 0:
+            if n == -1 and prefix == b"$":
                 return None
+            if n < 0:
+                raise RespError(f"Invalid bulk length {n}")
             data = self.f.read(n)
-            self.f.read(2)
+            if len(data) != n:
+                raise EOFError(f"Incomplete RESP body: expected {n} bytes, received {len(data)}")
+            if self.f.read(2) != b"\r\n":
+                raise RespError("Missing RESP bulk terminator")
             s = data.decode("utf-8", "replace")
             return s[4:] if prefix == b"=" and len(s) >= 4 and s[3] == ":" else s
         if prefix == b"*":

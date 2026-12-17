@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import bitmap_soak_test as bitmap
 import json_soak_test as json_soak
 import redis
+import search_soak_test as search
 from cluster_helpers import cluster_ports, paused_node
 from linux_combined_chaos_test import expected_read_error, verify_write_recovery, write_live_hash
 from persistence import wait_persistence
@@ -65,7 +66,7 @@ class RunnerTest(unittest.TestCase):
         # ch:{w6}:1226 maps to slot 1883, ch:{w0}:1000 to 10141.
         def write(i, port):
             client.get_node_from_key.return_value.port = port
-            return write_live_hash(client, i, election, range(5461, 10923), {10001, 10004})
+            return write_live_hash(client, i, election, range(5461, 10923), {10001, 10004}, {})
 
         for error in (redis.TimeoutError(), redis.ConnectionError(), redis.exceptions.ReadOnlyError()):
             client.hset.side_effect = error
@@ -91,10 +92,29 @@ class RunnerTest(unittest.TestCase):
         client.hget.return_value = "chaosdoc recovered 10001"
         owner.hget.return_value = None
         with self.assertRaises(AssertionError):
-            verify_write_recovery(client, [(10001, owner)], {"cj:{w6}:0": 1883})
+            verify_write_recovery(client, [(10001, owner)], {"cj:{w6}:0": 1883}, {})
         client.hset.assert_called_once()
         client.hget.assert_called_once()
         owner.hget.assert_called_once()
+
+    def test_chaos_checks_every_transient_slot_after_promotion(self):
+        client, owner, election = Mock(), Mock(), threading.Event()
+        election.set()
+        failed = {}
+        client.get_node_from_key.return_value.port = 10001
+        client.hset.side_effect = redis.exceptions.ReadOnlyError()
+        for i in (1007, 1007, 1010):
+            self.assertFalse(write_live_hash(client, i, election, range(5461, 10923), {10001, 10004}, failed))
+        self.assertEqual(failed, {6010: "ch:{w7}:1007", 7535: "ch:{w10}:1010"})
+        owner.cluster.return_value = [(5461, 10922, ("127.0.0.1", 10004))]
+        client.hget.return_value = owner.hget.return_value = "chaosdoc recovered 10004"
+        client.hset.reset_mock()
+        client.hset.side_effect = [3, 3, redis.TimeoutError("still unavailable")]
+        with self.assertRaisesRegex(RuntimeError, "slot=7535 owner=10004.*still unavailable"):
+            verify_write_recovery(client, [(10004, owner)], {"cj:{w0}:1": 10141}, failed)
+        self.assertEqual([call.args[0] for call in client.hset.call_args_list],
+                         ["ch:recovered:cj:{w0}:1", "ch:recovered:ch:{w7}:1007", "ch:recovered:ch:{w10}:1010"])
+        self.assertEqual(owner.hget.call_count, 2)
 
     def test_json_protocol_must_survive_restart(self):
         first, second = Mock(), Mock()
@@ -172,6 +192,26 @@ class RunnerTest(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 wait_persistence(client, "aof", 0.1)
             self.assertLess(time.monotonic() - start, 2)
+
+    def test_buffered_persistence_requires_complete_resp(self):
+        body = b"rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n"
+        header = f"${len(body)}\r\n".encode()
+        for frame, error in [(b"$99", EOFError), (b"$999\r\n" + body, EOFError),
+                             (header + body + b"\r", search.RespError), (header + body + b"!!", search.RespError),
+                             (header + body + b"\r\n", None)]:
+            sock, peer = socket.socketpair()
+            with self.subTest(frame=frame), sock, peer, patch.object(socket, "create_connection", return_value=sock):
+                client = search.RespClient("127.0.0.1", 1234)
+                try:
+                    peer.sendall(frame)
+                    peer.shutdown(socket.SHUT_WR)
+                    if error:
+                        with self.assertRaises(error):
+                            wait_persistence(client, "rdb", 1)
+                    else:
+                        wait_persistence(client, "rdb", 1)
+                finally:
+                    client.close()
 
     def test_detached_child_is_reaped_and_fails_job(self):
         result = subprocess.run([

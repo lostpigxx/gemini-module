@@ -39,6 +39,7 @@ proc test {name body expected} {
 proc test_assert {name body} {
   global test_passed test_failed test_errors
   if {[catch {uplevel 1 $body} err]} {
+    CleanupTestServers
     incr test_failed
     lappend test_errors "$name\n    $err"
     puts "  FAIL: $name"
@@ -780,27 +781,8 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
   r JSON.SET rep_pre $ {{"name":"before","n":10,"tags":["a"]}}
 
   set rep_port [find_free_port]
-  set rep_rdb "json_tcl_replica_${rep_port}.rdb"
-  set rep_log "$test_dir/json_tcl_replica_${rep_port}.log"
   catch { r CONFIG SET repl-diskless-sync-delay 0 }
-  catch {
-    exec redis-server \
-      --port $rep_port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $rep_log \
-      --dbfilename $rep_rdb \
-      --dir $test_dir \
-      --loadmodule $module_path \
-      --replicaof 127.0.0.1 $port
-  }
-
-  set rep_fd ""
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {set rep_fd [redis_connect localhost $rep_port]}]} { break }
-    after 100
-  }
-  if {$rep_fd eq ""} { error "Replica failed to start on port $rep_port" }
+  set rep_fd [StartTestServer json_replica $module_path $rep_port $test_dir --replicaof 127.0.0.1 $port]
 
   set synced 0
   for {set i 0} {$i < 80} {incr i} {
@@ -815,9 +797,7 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
     after 100
   }
   if {!$synced} {
-    catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-    catch {close $rep_fd}
-    file delete -force "$test_dir/$rep_rdb" $rep_log
+    ShutdownTestServer NOSAVE $rep_port
     error "Replica did not complete PSYNC within timeout"
   }
 
@@ -874,9 +854,7 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
     }
   } failure]
 
-  catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-  catch {close $rep_fd}
-  file delete -force "$test_dir/$rep_rdb" $rep_log
+  ShutdownTestServer NOSAVE $rep_port
   r DEL rep_pre rep_live rep_cnt
 
   if {$failed} { error $failure }
@@ -1513,86 +1491,41 @@ test_assert "Issue #102 #2: Mixed array element types survive COPY, MSET, RDB (n
   }
 
   # Pure command AOF rewrite + incremental AOF restart on isolated instance
-  set aof_port [expr {$port + 3}]
+  set aof_port [find_free_port]
   set aof_dir "$test_dir/gemini_json_aof_test_$aof_port"
-  file delete -force $aof_dir
   file mkdir $aof_dir
-  set aof_log "$aof_dir/redis.log"
-  set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
-      --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
-      --loadmodule $module_path --logfile $aof_log &]
-  after 400
-  set aof_fd [redis_connect localhost $aof_port]
-  set err_msg ""
-  if {[catch {
-    # Incremental AOF with unmet NX + ARRAPPEND + NUMINCRBY (#1)
-    redis_command $aof_fd JSON.SET aof_cnt $ {[9007199254740992]}
-    redis_command $aof_fd JSON.SET aof_cnt {$[0]} 7 NX
-    redis_command $aof_fd JSON.ARRAPPEND aof_cnt $ 0.5
-    redis_command $aof_fd JSON.NUMINCRBY aof_cnt {$[0]} 1
-    # Mixed array for pure-command AOF rewrite (#2)
-    redis_command $aof_fd JSON.SET aof_mix $ {[9007199254740992,2]}
-    redis_command $aof_fd JSON.SET aof_mix {$[1]} 0.5
-    # Restart without rewrite first (incremental AOF replay)
-    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
-    catch {close $aof_fd}
-    after 300
-    set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
-        --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
-        --loadmodule $module_path --logfile $aof_log &]
-    after 400
-    set aof_fd [redis_connect localhost $aof_port]
-    set got_cnt [redis_command $aof_fd JSON.GET aof_cnt]
-    if {$got_cnt ne {[9007199254740993,0.5]}} {
-      error "Incremental AOF replay mismatch: $got_cnt"
-    }
-    set got_mix [redis_command $aof_fd JSON.GET aof_mix]
-    if {$got_mix ne {[9007199254740992,0.5]}} {
-      error "Incremental AOF mix mismatch: $got_mix"
-    }
-    # Now BGREWRITEAOF with aof-use-rdb-preamble no, verify rewrite actually completed, and restart
-    set pbefore [redis_command $aof_fd INFO persistence]
-    set rw_before 0
-    regexp {aof_rewrites:(\d+)} $pbefore -> rw_before
-    redis_command $aof_fd BGREWRITEAOF
-    set rw_done 0
-    for {set w 0} {$w < 60} {incr w} {
-      set pinfo [redis_command $aof_fd INFO persistence]
-      set rw_now 0
-      regexp {aof_rewrites:(\d+)} $pinfo -> rw_now
-      if {$rw_now > $rw_before &&
-          [string first "aof_rewrite_in_progress:0" $pinfo] >= 0 &&
-          [string first "aof_last_bgrewrite_status:ok" $pinfo] >= 0} {
-        set rw_done 1
-        break
-      }
-      after 100
-    }
-    if {!$rw_done} {
-      error "BGREWRITEAOF did not complete within timeout: $pinfo"
-    }
-    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
-    catch {close $aof_fd}
-    after 300
-    set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
-        --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
-        --loadmodule $module_path --logfile $aof_log &]
-    after 400
-    set aof_fd [redis_connect localhost $aof_port]
-    set rw_mix [redis_command $aof_fd JSON.GET aof_mix]
-    set rw_types [redis_command $aof_fd JSON.TYPE aof_mix {$[*]}]
-    set rw_inc [redis_command $aof_fd JSON.NUMINCRBY aof_mix {$[0]} 1]
-    if {$rw_mix ne {[9007199254740992,0.5]} || $rw_types ne {integer number} || $rw_inc ne {[9007199254740993]}} {
-      error "Pure AOF rewrite mismatch: val=$rw_mix types=$rw_types inc=$rw_inc"
-    }
-  } err_msg]} {
-    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
-    catch {close $aof_fd}
-    file delete -force $aof_dir
-    error $err_msg
+  set aof_fd [StartTestServer json_aof $module_path $aof_port $aof_dir --save "" \
+    --appendonly yes --appendfsync always --aof-use-rdb-preamble no]
+  # Incremental AOF with unmet NX + ARRAPPEND + NUMINCRBY (#1)
+  redis_command $aof_fd JSON.SET aof_cnt $ {[9007199254740992]}
+  redis_command $aof_fd JSON.SET aof_cnt {$[0]} 7 NX
+  redis_command $aof_fd JSON.ARRAPPEND aof_cnt $ 0.5
+  redis_command $aof_fd JSON.NUMINCRBY aof_cnt {$[0]} 1
+  # Mixed array for pure-command AOF rewrite (#2)
+  redis_command $aof_fd JSON.SET aof_mix $ {[9007199254740992,2]}
+  redis_command $aof_fd JSON.SET aof_mix {$[1]} 0.5
+  # Restart without rewrite first (incremental AOF replay)
+  set aof_fd [RestartTestServer $aof_port]
+  set got_cnt [redis_command $aof_fd JSON.GET aof_cnt]
+  if {$got_cnt ne {[9007199254740993,0.5]}} {
+    error "Incremental AOF replay mismatch: $got_cnt"
   }
-  catch {redis_command $aof_fd SHUTDOWN NOSAVE}
-  catch {close $aof_fd}
+  set got_mix [redis_command $aof_fd JSON.GET aof_mix]
+  if {$got_mix ne {[9007199254740992,0.5]}} {
+    error "Incremental AOF mix mismatch: $got_mix"
+  }
+  # Now BGREWRITEAOF with aof-use-rdb-preamble no, verify rewrite actually completed, and restart
+  RewriteAof $aof_fd 6000
+  set base [ActiveAofBase $aof_dir]
+  if {[file extension $base] ne ".aof"} { error "Expected a command-based AOF, got $base" }
+  set aof_fd [RestartTestServer $aof_port]
+  set rw_mix [redis_command $aof_fd JSON.GET aof_mix]
+  set rw_types [redis_command $aof_fd JSON.TYPE aof_mix {$[*]}]
+  set rw_inc [redis_command $aof_fd JSON.NUMINCRBY aof_mix {$[0]} 1]
+  if {$rw_mix ne {[9007199254740992,0.5]} || $rw_types ne {integer number} || $rw_inc ne {[9007199254740993]}} {
+    error "Pure AOF rewrite mismatch: val=$rw_mix types=$rw_types inc=$rw_inc"
+  }
+  ShutdownTestServer NOSAVE $aof_port
   file delete -force $aof_dir
   r DEL mixobj_compat mixobj_native mixcopy
 }
@@ -2378,6 +2311,10 @@ if {$test_failed > 0} {
 }
 
 ShutdownTestServer NOSAVE
-file delete -force $test_dir
+if {$test_failed} {
+  puts stderr "Server logs retained in $test_dir"
+} else {
+  file delete -force $test_dir
+}
 
 exit [expr {$test_failed != 0}]

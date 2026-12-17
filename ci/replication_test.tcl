@@ -47,11 +47,31 @@ close $listener
 # A valid reply delivered to the caller after its deadline must still fail.
 rename SyncCommand RealSyncCommand
 proc SyncCommand {fd deadline args} {
+  if {$fd eq "rewrite"} {
+    lappend ::rewrites [list $deadline $args]
+    if {[lindex $args 0] eq "BGREWRITEAOF"} { return "Background append only file rewriting started" }
+    set count 4
+    if {[llength $::rewrites] == 3} {
+      set count $::new_count
+      if {$::late} { after [expr {max(0, $deadline - [clock milliseconds] + 5)}] }
+    }
+    return "aof_rewrites:$count\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok"
+  }
   if {[lindex $args 0] eq "WAIT"} { return 1 }
   if {$fd eq "primary"} { return "master_replid:id\r\nmaster_repl_offset:12\r\n" }
   after [expr {max(0, $deadline - [clock milliseconds] + 5)}]
   if {$fd eq "aof"} { return "aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok" }
   return "master_link_status:up\r\nmaster_replid:id\r\nslave_repl_offset:12\r\n"
+}
+foreach {new_count late expected} {4 0 *did*not*advance* 5 1 *timeout* 5 0 ok} {
+  set rewrites {}
+  set failed [catch {RewriteAof rewrite 50} err]
+  set deadline [lindex $rewrites 0 0]
+  set info [list $deadline {INFO persistence}]
+  if {$rewrites ne [list $info [list $deadline BGREWRITEAOF] $info]} { error "Wrong rewrite sequence: $rewrites" }
+  if {$expected eq "ok" ? $failed : (!$failed || ![string match $expected $err])} {
+    error "Unexpected rewrite result ($new_count, $late): $err"
+  }
 }
 if {![catch {WaitForAof aof 50} err] || ![string match "*timeout*" $err]} {
   error "Late AOF completion was accepted: $err"

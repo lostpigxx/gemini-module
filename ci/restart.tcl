@@ -71,47 +71,98 @@ proc WaitForServer {port pid timeout} {
   error "Server pid $pid on port $port did not finish loading: $state"
 }
 
-proc TestServerClient {port} {
-  return [WaitForServer $port [pid $::test_server] 10000]
+# Keep the process handle and the exact verified connection for each instance.
+proc TestServerPid {port} {
+  return [pid [dict get $::test_servers($port) child]]
 }
 
-# The blocking pipe owns the foreground child. Closing it waits for the
-# process and reports both nonzero exit status and signal termination.
-proc FinishTestServer {abort} {
-  set child $::test_server
-  unset ::test_server
-  set server_pid [pid $child]
-  if {$abort} { catch {exec kill -KILL $server_pid} }
-  if {[catch {close $child} err opts]} {
-    error "Server pid $server_pid exited abnormally ([dict get $opts -errorcode]): $err"
+proc TestServerClient {port} {
+  return [WaitForServer $port [TestServerPid $port] 10000]
+}
+
+# A blocking pipeline close reports CHILDSTATUS and CHILDKILLED, but has no
+# timeout. Only close after the owned child is waitable or has been killed.
+proc WaitForTestServerExit {server_pid deadline} {
+  while {[clock milliseconds] < $deadline} {
+    if {$::tcl_platform(os) eq "Linux"} {
+      set f [open /proc/$server_pid/stat r]
+      set exited [regexp {^\d+ \(.*\) [ZX] } [read $f]]
+      close $f
+    } else {
+      set exited [string match Z* [string trim [exec ps -p $server_pid -o stat=]]]
+    }
+    if {$exited} { return }
+    after [expr {min(10, max(0, $deadline - [clock milliseconds]))}]
   }
+  error "timeout waiting for child exit"
+}
+
+# A failed test can leave the verified socket closed or out of sync. Reap
+# the child through its handle without issuing further commands on that socket.
+proc AbortTestServer {child} {
+  catch {exec kill -KILL [pid $child]}
+  catch {close $child} status
+  return $status
 }
 
 proc StartTestServer {name module port dir args} {
-  if {[info exists ::test_server]} { error "Previous server still active" }
+  if {[info exists ::test_servers($port)]} { error "Server already active on port $port" }
   set log [file join $dir ${name}_tcl_test.log]
-  set ::test_server [open [list | redis-server --bind 127.0.0.1 --port $port --daemonize no --loglevel warning \
+  set child [open [list | redis-server --bind 127.0.0.1 --port $port --daemonize no --loglevel warning \
       --dbfilename ${name}_tcl_test.rdb --dir $dir --enable-debug-command local \
       --loadmodule $module {*}$args >>& $log] w]
-  if {[catch {TestServerClient $port} fd]} {
-    catch {FinishTestServer 1} status
+  set server_pid [pid $child]
+  if {[catch {WaitForServer $port $server_pid 10000} fd]} {
+    set status [AbortTestServer $child]
     set f [open $log r]
     puts stderr "Redis log:\n[read $f]"
     close $f
-    error "redis-server failed to start on port $port: $fd, $status"
+    error "redis-server pid $server_pid failed to start on port $port: $fd, $status"
   }
+  set ::test_servers($port) [dict create child $child fd $fd log $log start [list $name $module $port $dir {*}$args]]
   return $fd
 }
 
-proc ShutdownTestServer {mode} {
-  global redis_fd
-  set failed [catch {SyncCommand $redis_fd [expr {[clock milliseconds] + 10000}] SHUTDOWN $mode} err]
-  catch {close $redis_fd}
-  if {$failed} {
-    catch {FinishTestServer 1} status
-    error "SHUTDOWN $mode failed: $err, $status"
+proc ShutdownTestServer {mode {port ""} {timeout_ms 10000}} {
+  if {$port eq ""} { set port $::port }
+  set server_pid [TestServerPid $port]
+  set server $::test_servers($port)
+  unset ::test_servers($port)
+  set fd [dict get $server fd]
+  set child [dict get $server child]
+  set deadline [expr {[clock milliseconds] + $timeout_ms}]
+  set failed [catch {
+    SyncCommand $fd $deadline SHUTDOWN $mode
+    WaitForTestServerExit $server_pid $deadline
+  } err]
+  catch {close $fd}
+  set context "Server pid $server_pid port $port log [dict get $server log]"
+  if {$failed} { error "$context SHUTDOWN $mode failed: $err, [AbortTestServer $child]" }
+  if {[catch {close $child} status opts]} {
+    error "$context exited abnormally ([dict get $opts -errorcode]): $status"
   }
-  FinishTestServer 0
+  if {[clock milliseconds] >= $deadline} { error "$context SHUTDOWN $mode timeout" }
+}
+
+proc RestartTestServer {port {timeout_ms 10000}} {
+  set old [TestServerPid $port]
+  set start [dict get $::test_servers($port) start]
+  ShutdownTestServer NOSAVE $port $timeout_ms
+  set fd [StartTestServer {*}$start]
+  if {[TestServerPid $port] eq $old} { error "Server pid $old unchanged after restart on port $port" }
+  return $fd
+}
+
+# A failed assertion may bypass normal cleanup of an auxiliary instance.
+proc CleanupTestServers {} {
+  foreach port [array names ::test_servers] {
+    if {$port ne $::port} {
+      set server $::test_servers($port)
+      unset ::test_servers($port)
+      catch {close [dict get $server fd]}
+      AbortTestServer [dict get $server child]
+    }
+  }
 }
 
 proc SaveSnapshot {} {
@@ -157,8 +208,7 @@ proc RestartFromRewrittenAof {extension} {
   WaitForAof $redis_fd 3000
   set previous [ActiveAofBase $test_dir]
   if {$extension eq ".aof"} { r CONFIG SET aof-use-rdb-preamble no }
-  r BGREWRITEAOF
-  WaitForAof $redis_fd 3000
+  RewriteAof $redis_fd 3000
   set base [ActiveAofBase $test_dir]
   if {$base eq $previous || [file extension $base] ne $extension} {
     error "Expected a new $extension base, got $previous -> $base"

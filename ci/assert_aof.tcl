@@ -32,7 +32,19 @@ proc assert_aof_chunks {dir command key minimum} {
 # Enabling AOF starts an implicit rewrite. Wait for both scheduled and running work,
 # and check the child exit status before inspecting the active base or restarting.
 proc WaitForAof {fd timeout_ms} {
+  WaitForAofUntil $fd [expr {[clock milliseconds] + $timeout_ms}]
+}
+
+# The counter probe, command and completion poll share one wall-clock budget.
+proc RewriteAof {fd timeout_ms} {
   set deadline [expr {[clock milliseconds] + $timeout_ms}]
+  set before [InfoField [SyncCommand $fd $deadline INFO persistence] aof_rewrites]
+  if {![string is wideinteger -strict $before]} { error "Missing AOF rewrite counter" }
+  SyncCommand $fd $deadline BGREWRITEAOF
+  WaitForAofUntil $fd $deadline $before
+}
+
+proc WaitForAofUntil {fd deadline {before ""}} {
   set info "not received"
   while {1} {
     if {[catch {SyncCommand $fd $deadline INFO persistence} reply]} {
@@ -45,6 +57,13 @@ proc WaitForAof {fd timeout_ms} {
       if {[InfoField $info aof_last_bgrewrite_status] ne "ok"} {
         error "AOF rewrite failed: $info"
       }
+      if {$before ne ""} {
+        set count [InfoField $info aof_rewrites]
+        if {![string is wideinteger -strict $count] || $count <= $before} {
+          error "AOF rewrite count did not advance from $before: $info"
+        }
+      }
+      if {[clock milliseconds] >= $deadline} { error "AOF rewrite timeout: $info" }
       return
     }
     after [expr {min(50, $remaining)}]

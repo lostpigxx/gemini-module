@@ -48,7 +48,7 @@ def expected_read_error(exc, shard_ids):
     return bool(match and match[1] in shard_ids)
 
 
-def write_live_hash(client, i, failing_over, victim_slots, affected_ports):
+def write_live_hash(client, i, failing_over, victim_slots, affected_ports, failed_slots):
     key = f"ch:{{w{i % 20}}}:{i}"
     # Snapshot the initial route before redis-py can refresh it on an error.
     target = client.get_node_from_key(key).port
@@ -62,21 +62,34 @@ def write_live_hash(client, i, failing_over, victim_slots, affected_ports):
             expected = exc.slot_id == slot and exc.port in affected_ports
         if not (failing_over.is_set() and slot in victim_slots and target in affected_ports and expected):
             raise RuntimeError(f"HSET {key} slot={slot} target={target}: {exc}") from exc
+        failed_slots.setdefault(slot, key)
         return False
     return True
 
 
-def verify_write_recovery(client, survivors, acked_json):
+def verify_write_recovery(client, survivors, acked_json, failed_slots):
     # Use the original cluster client. A new connection would hide stale routing.
     owners = slot_owners(survivors[0][1])
-    for port, node in survivors:
-        seed = next(key for key, slot in acked_json.items()
-                    if any(lo <= slot <= hi and owner == port for lo, hi, owner in owners))
-        key = f"ch:recovered:{seed}"  # preserve the seed's hash tag
+    nodes = dict(survivors)
+    probes = []
+    for port in nodes:
+        probes.append(next((slot, key) for key, slot in acked_json.items()
+                           if any(lo <= slot <= hi and owner == port for lo, hi, owner in owners)))
+    # Keep the per-primary probes even when the writer saw no transient errors.
+    # Test every affected slot with a fresh key carrying the actual writer's tag.
+    probes.extend(failed_slots.items())
+    for slot, seed in probes:
+        port = next(owner for lo, hi, owner in owners if lo <= slot <= hi)
+        key = f"ch:recovered:{seed}"
+        assert key_slot(key.encode()) == slot, (key, slot)
         value = f"chaosdoc recovered {port}"
-        assert client.hset(key, mapping={"title": value, "cat": "live", "v": "1"}) == 3, key
-        assert client.hget(key, "title") == node.hget(key, "title") == value, (key, port)
-        print(f"  Verified post-election HSET/HGET slot={key_slot(key.encode())} owner={port}")
+        context = f"slot={slot} owner={port} key={key}"
+        try:
+            assert client.hset(key, mapping={"title": value, "cat": "live", "v": "1"}) == 3, context
+            assert client.hget(key, "title") == nodes[port].hget(key, "title") == value, context
+        except redis.RedisError as exc:
+            raise RuntimeError(f"Post-election HSET/HGET {context}: {exc}") from exc
+        print(f"  Verified post-election HSET/HGET {context}")
 
 
 def slot_owners(client):
@@ -287,6 +300,7 @@ def main() -> int:
         affected_ports = {kill_port, promoted_port}
         failing_over = threading.Event()
         worker_errors = []
+        failed_slots = {}  # Written by the single writer, consumed only after join.
         stats = {"reads": 0, "writes": 0, "transient_errs": 0}
         lock = threading.Lock()
 
@@ -294,7 +308,7 @@ def main() -> int:
             i = 1000
             while not stop_ev.is_set():
                 if writer:
-                    success = write_live_hash(c, i, failing_over, victim_slots, affected_ports)
+                    success = write_live_hash(c, i, failing_over, victim_slots, affected_ports, failed_slots)
                     i += int(success)
                 else:
                     try:
@@ -414,7 +428,7 @@ def main() -> int:
         assert live_json_keys == 300, f"Expected 300 JSON docs, got {live_json_keys}"
 
         # Do not delay the original post-failover parity checks with new writes.
-        verify_write_recovery(rc, survivors, acked_json)
+        verify_write_recovery(rc, survivors, acked_json, failed_slots)
         rc2 = RedisCluster(
             host="127.0.0.1",
             port=live_masters[0].connection_pool.connection_kwargs["port"],

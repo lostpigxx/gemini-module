@@ -39,6 +39,7 @@ proc test {name body expected} {
 proc test_assert {name body} {
   global test_passed test_failed test_errors
   if {[catch {uplevel 1 $body} err]} {
+    CleanupTestServers
     incr test_failed
     lappend test_errors "$name\n    $err"
     puts "  FAIL: $name"
@@ -2980,54 +2981,29 @@ set json_so [file join [file dirname $module_path] "gemini_json.so"]
 if {[file exists $json_so]} {
   test_assert "ON JSON end-to-end with gemini-json (SET, MERGE, RENAME, UNLINK)" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile $test_dir/search_json_tcl.log \
-        --dir $test_dir \
-        --dbfilename search_json_tcl.rdb \
-        --save "" \
-        --loadmodule $json_so \
-        --loadmodule $module_path
-    }
-    set jfd ""
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_json $json_so $jport $test_dir --save "" --loadmodule $module_path]
     redis_command $jfd FT.CREATE jidx ON JSON PREFIX 1 jdoc: SCHEMA \$.name AS name TAG \$.price AS price NUMERIC
     redis_command $jfd JSON.SET jdoc:1 \$ {{"name":"widget","price":25}}
     set jr1 [redis_command $jfd FT.SEARCH jidx {@name:{widget} @price:[20 30]}]
     if {[lindex $jr1 0] != 1} {
-      catch {redis_command $jfd SHUTDOWN NOSAVE}
-      catch {close $jfd}
+      ShutdownTestServer NOSAVE $jport
       error "Expected 1 match after JSON.SET, got $jr1"
     }
     redis_command $jfd JSON.MERGE jdoc:1 \$ {{"price":99}}
     set jr2 [redis_command $jfd FT.SEARCH jidx {@price:[90 100]}]
     if {[lindex $jr2 0] != 1} {
-      catch {redis_command $jfd SHUTDOWN NOSAVE}
-      catch {close $jfd}
+      ShutdownTestServer NOSAVE $jport
       error "Expected 1 match after JSON.MERGE, got $jr2"
     }
     redis_command $jfd RENAME jdoc:1 jdoc:2
     set jr3 [redis_command $jfd FT.SEARCH jidx {@name:{widget}} NOCONTENT]
     if {[lindex $jr3 0] != 1 || [lindex $jr3 1] ne "jdoc:2"} {
-      catch {redis_command $jfd SHUTDOWN NOSAVE}
-      catch {close $jfd}
+      ShutdownTestServer NOSAVE $jport
       error "Expected jdoc:2 after RENAME, got $jr3"
     }
     redis_command $jfd UNLINK jdoc:2
     set jr4 [redis_command $jfd FT.SEARCH jidx {@name:{widget}}]
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force $test_dir/search_json_tcl.log
+    ShutdownTestServer NOSAVE $jport
     if {[lindex $jr4 0] != 0} { error "Expected 0 matches after UNLINK, got $jr4" }
   }
 }
@@ -3466,29 +3442,8 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   r FT.DICTADD p41dict alpha beta
 
   set rep_port [find_free_port]
-  set rep_rdb "search_tcl_replica_${rep_port}.rdb"
-  set rep_log "$test_dir/search_tcl_replica_${rep_port}.log"
   catch { r CONFIG SET repl-diskless-sync-delay 0 }
-  catch {
-    exec redis-server \
-      --port $rep_port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $rep_log \
-      --dbfilename $rep_rdb \
-      --dir $test_dir \
-      --loadmodule $module_path \
-      --replicaof 127.0.0.1 $port
-  }
-
-  set rep_fd ""
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {set rep_fd [redis_connect localhost $rep_port]}]} {
-      break
-    }
-    after 100
-  }
-  if {$rep_fd eq ""} { error "Replica failed to start on port $rep_port" }
+  set rep_fd [StartTestServer search_replica $module_path $rep_port $test_dir --replicaof 127.0.0.1 $port]
 
   # Wait for replica to complete full PSYNC
   set synced 0
@@ -3504,9 +3459,7 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
     after 100
   }
   if {!$synced} {
-    catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-    catch {close $rep_fd}
-    file delete -force "$test_dir/$rep_rdb" $rep_log
+    ShutdownTestServer NOSAVE $rep_port
     error "Replica did not complete PSYNC within timeout"
   }
 
@@ -3514,16 +3467,12 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   set rep_idx p41alias
   set r_full [redis_command $rep_fd FT.SEARCH $rep_idx "hello" WITHPAYLOADS NOCONTENT]
   if {[lindex $r_full 0] != 1 || [lindex $r_full 1] ne "d1" || [lindex $r_full 2] ne "pl1"} {
-    catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-    catch {close $rep_fd}
-    file delete -force "$test_dir/$rep_rdb" $rep_log
+    ShutdownTestServer NOSAVE $rep_port
     error "Full PSYNC search/payload/alias mismatch on replica: $r_full"
   }
   set r_sug [redis_command $rep_fd FT.SUGGET p41sug "red" WITHPAYLOADS]
   if {[lindex $r_sug 0] ne "redis" || [lindex $r_sug 1] ne "db"} {
-    catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-    catch {close $rep_fd}
-    file delete -force "$test_dir/$rep_rdb" $rep_log
+    ShutdownTestServer NOSAVE $rep_port
     error "Full PSYNC suggest dict mismatch on replica: $r_sug"
   }
 
@@ -3568,9 +3517,7 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   set promoted [redis_command $rep_fd FT._LIST]
   r FT.DROPINDEX promoted
 
-  catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-  catch {close $rep_fd}
-  file delete -force "$test_dir/$rep_rdb" $rep_log
+  ShutdownTestServer NOSAVE $rep_port
 
   r FT.ALIASDEL p41alias
   r FT.DROPINDEX p41rep
@@ -4265,26 +4212,7 @@ set json_so_p61 [file join [file dirname $module_path] "gemini_json.so"]
 if {[file exists $json_so_p61]} {
   test_assert "Phase 61: ON JSON multi-value array wildcards (TAG custom sep, TEXT, NUMERIC)" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile $test_dir/search_json_p61.log \
-        --dir $test_dir \
-        --dbfilename search_json_p61.rdb \
-        --save "" \
-        --loadmodule $json_so_p61 \
-        --loadmodule $module_path
-    }
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_p61 $json_so_p61 $jport $test_dir --save "" --loadmodule $module_path]
     redis_command $jfd FT.CREATE jarr ON JSON PREFIX 1 ja: SCHEMA {$.tags[*]} AS tags TAG SEPARATOR ";" {$.items[*].title} AS titles TEXT {$.prices[*]} AS prices NUMERIC
     redis_command $jfd JSON.SET ja:1 \$ {{"tags":["a,1","b"],"items":[{"title":"red fox"},{"title":"blue whale"}],"prices":[10,50,100]}}
 
@@ -4298,9 +4226,7 @@ if {[file exists $json_so_p61]} {
     redis_command $jfd SET ja:1 replacement
     set after_set [redis_command $jfd FT.SEARCH jarr "*" NOCONTENT]
 
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force $test_dir/search_json_p61.log
+    ShutdownTestServer NOSAVE $jport
     if {[lindex $after_set 0] != 0} { error "stale JSON document after SET" }
 
     if {[lindex $r_tag 0] != 1} {
@@ -4321,26 +4247,9 @@ puts "\n=== Phase 62: HNSW Direct RDB Persistence (AUX v6) ==="
 
 test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN across restart" {
   set p62_port [find_free_port]
-  set p62_rdb "search_p62_hnsw.rdb"
-  file delete -force $test_dir/$p62_rdb $test_dir/search_p62.log
-
-  exec redis-server \
-    --port $p62_port \
-    --daemonize yes \
-    --loglevel warning \
-    --logfile $test_dir/search_p62.log \
-    --dir $test_dir \
-    --dbfilename $p62_rdb \
-    --save "" \
-    --loadmodule $module_path
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {socket localhost $p62_port} fd]} {
-      close $fd
-      break
-    }
-    after 100
-  }
-  set fd1 [redis_connect localhost $p62_port]
+  set p62_dir [file join $test_dir search_p62]
+  file mkdir $p62_dir
+  set fd1 [StartTestServer hnsw $module_path $p62_port $p62_dir --save "" --appendonly no]
 
   redis_command $fd1 FT.CREATE p62_hnsw SCHEMA \
     vf VECTOR HNSW TYPE FLOAT32 DIM 4 DISTANCE_METRIC L2 \
@@ -4362,27 +4271,7 @@ test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN acros
   set before_s [redis_command $fd1 FT.SEARCH p62_hnsw "*=>\[KNN 3 @vs \$qv\]" PARAMS 2 qv $b1 NOCONTENT DIALECT 2]
   set before_q [redis_command $fd1 FT.SEARCH p62_hnsw "*=>\[KNN 3 @vq \$qv\]" PARAMS 2 qv $b1 NOCONTENT DIALECT 2]
   redis_command $fd1 SAVE
-  catch {redis_command $fd1 SHUTDOWN NOSAVE}
-  catch {close $fd1}
-  after 200
-
-  exec redis-server \
-    --port $p62_port \
-    --daemonize yes \
-    --loglevel warning \
-    --logfile $test_dir/search_p62.log \
-    --dir $test_dir \
-    --dbfilename $p62_rdb \
-    --save "" \
-    --loadmodule $module_path
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {socket localhost $p62_port} fd]} {
-      close $fd
-      break
-    }
-    after 100
-  }
-  set fd2 [redis_connect localhost $p62_port]
+  set fd2 [RestartTestServer $p62_port]
 
   set after_f [redis_command $fd2 FT.SEARCH p62_hnsw "*=>\[KNN 3 @vf \$qv\]" PARAMS 2 qv $b1 NOCONTENT DIALECT 2]
   set after_s [redis_command $fd2 FT.SEARCH p62_hnsw "*=>\[KNN 3 @vs \$qv\]" PARAMS 2 qv $b1 NOCONTENT DIALECT 2]
@@ -4393,9 +4282,8 @@ test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN acros
   redis_command $fd2 FT.ADD p62_hnsw d5 FIELDS vf $b5 vs $b5 vq $b5
   set after_add [redis_command $fd2 FT.SEARCH p62_hnsw "*=>\[KNN 2 @vf \$qv\]" PARAMS 2 qv $b1 NOCONTENT DIALECT 2]
 
-  catch {redis_command $fd2 SHUTDOWN NOSAVE}
-  catch {close $fd2}
-  file delete -force $test_dir/$p62_rdb $test_dir/search_p62.log
+  ShutdownTestServer NOSAVE $p62_port
+  file delete -force $p62_dir
 
   if {$after_f ne $before_f} {
     error "HNSW FP32 KNN mismatch after RDB reload: before=$before_f after=$after_f"
@@ -4678,28 +4566,8 @@ test_assert "Logically expired keys (active expire disabled) filtered in FT.SEAR
 test_assert "Replica filters logically expired docs before Master DEL propagates" {
   global port module_path
   set rep_port [find_free_port]
-  set rep_log "$test_dir/search_exp_rep_${rep_port}.log"
-  set rep_rdb "search_exp_rep_${rep_port}.rdb"
   catch { r CONFIG SET repl-diskless-sync-delay 0 }
-  catch {
-    exec redis-server \
-      --port $rep_port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $rep_log \
-      --dbfilename $rep_rdb \
-      --dir $test_dir \
-      --replicaof 127.0.0.1 $port \
-      --loadmodule $module_path
-  }
-  set rep_fd ""
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {set rep_fd [redis_connect localhost $rep_port]}]} {
-      break
-    }
-    after 100
-  }
-  if {$rep_fd eq ""} { error "Failed to start replica for expiration test" }
+  set rep_fd [StartTestServer search_exp_replica $module_path $rep_port $test_dir --replicaof 127.0.0.1 $port]
 
   # Wait for replication link up
   for {set i 0} {$i < 50} {incr i} {
@@ -4751,10 +4619,7 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
 
   r DEBUG SET-ACTIVE-EXPIRE 1
   catch { r FT.DROPINDEX rexp_idx DD }
-  catch { redis_command $rep_fd SHUTDOWN NOSAVE }
-  catch { close $rep_fd }
-  after 100
-  file delete -force $rep_log "$test_dir/$rep_rdb"
+  ShutdownTestServer NOSAVE $rep_port
   if {$err_caught} { error $err_msg }
 }
 
@@ -4762,26 +4627,7 @@ set json_so_vec [file join [file dirname $module_path] "gemini_json.so"]
 if {[file exists $json_so_vec]} {
   test_assert "ON JSON VECTOR indexing (FLAT + HNSW, FLOAT32/FLOAT64/FLOAT16, update/delete/invalid)" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile $test_dir/search_json_vec.log \
-        --dir $test_dir \
-        --dbfilename search_json_vec.rdb \
-        --save "" \
-        --loadmodule $json_so_vec \
-        --loadmodule $module_path
-    }
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_vec $json_so_vec $jport $test_dir --save "" --loadmodule $module_path]
     set err_caught [catch {
       redis_command $jfd FT.CREATE jvec ON JSON PREFIX 1 jv: SCHEMA \
         {$.tag} AS tag TAG \
@@ -4834,9 +4680,7 @@ if {[file exists $json_so_vec]} {
       }
     } err_msg]
 
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force $test_dir/search_json_vec.log
+    ShutdownTestServer NOSAVE $jport
     if {$err_caught} { error $err_msg }
   }
 }
@@ -5004,26 +4848,7 @@ test_assert "P0: FT.SPELLCHECK returns candidate terms with scores and FT.SUGGET
 if {[file exists $json_so_p61]} {
   test_assert "P0: ON JSON TAG treats string 'a,b' as atomic value without splitting on comma" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile $test_dir/search_json_p0tag.log \
-        --dir $test_dir \
-        --dbfilename search_json_p0tag.rdb \
-        --save "" \
-        --loadmodule $json_so_p61 \
-        --loadmodule $module_path
-    }
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_p0tag $json_so_p61 $jport $test_dir --save "" --loadmodule $module_path]
     set err_caught [catch {
       redis_command $jfd FT.CREATE jtag ON JSON PREFIX 1 jt: SCHEMA {$.tag} AS tag TAG
       redis_command $jfd JSON.SET jt:1 \$ {{"tag":"a"}}
@@ -5038,34 +4863,13 @@ if {[file exists $json_so_p61]} {
         error "Expected only jt:2 for @tag:{a,b} on JSON, got $r_ab"
       }
     } err_msg]
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force $test_dir/search_json_p0tag.log
+    ShutdownTestServer NOSAVE $jport
     if {$err_caught} { error $err_msg }
   }
 
   test_assert "Issue #102 #8: ON JSON preserves index on JSON.GET reply limit and re-indexes on recovery" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile $test_dir/search_json_limit102.log \
-        --dir $test_dir \
-        --dbfilename search_json_limit102.rdb \
-        --save "" \
-        --loadmodule $json_so_p61 \
-        --loadmodule $module_path
-    }
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_limit102 $json_so_p61 $jport $test_dir --save "" --loadmodule $module_path]
     set err_caught [catch {
       # Single-field and multi-field indices
       redis_command $jfd FT.CREATE limidx ON JSON PREFIX 1 doc: SCHEMA {$.title} AS title TEXT {$.body} AS body TEXT
@@ -5140,34 +4944,13 @@ if {[file exists $json_so_p61]} {
         error "DEL doc:2 did not remove from index"
       }
     } err_msg]
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force $test_dir/search_json_limit102.log
+    ShutdownTestServer NOSAVE $jport
     if {$err_caught} { error $err_msg }
   }
 
   test_assert "Round 3 P2 #1: ON JSON >64-key retry backoff throttles without spinning and FLUSHDB clears queue" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile $test_dir/search_json_b65.log \
-        --dir $test_dir \
-        --dbfilename search_json_b65.rdb \
-        --save "" \
-        --loadmodule $json_so_p61 \
-        --loadmodule $module_path
-    }
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_b65 $json_so_p61 $jport $test_dir --save "" --loadmodule $module_path]
     set err_caught [catch {
       redis_command $jfd FT.CREATE b65idx ON JSON PREFIX 1 b65: SCHEMA {$.title} AS title TEXT
       for {set i 1} {$i <= 65} {incr i} {
@@ -5250,9 +5033,7 @@ if {[file exists $json_so_p61]} {
         error "Expected 0 JSON.GET retry calls after FLUSHDB, got $cf"
       }
     } err_msg]
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force $test_dir/search_json_b65.log
+    ShutdownTestServer NOSAVE $jport
     if {$err_caught} { error $err_msg }
   }
 }
@@ -5987,6 +5768,10 @@ if {$test_failed > 0} {
 }
 
 ShutdownTestServer NOSAVE
-file delete -force $test_dir
+if {$test_failed} {
+  puts stderr "Server logs retained in $test_dir"
+} else {
+  file delete -force $test_dir
+}
 
 exit [expr {$test_failed != 0}]

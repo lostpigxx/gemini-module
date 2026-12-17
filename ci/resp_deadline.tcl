@@ -16,9 +16,8 @@ proc InfoField {info key} {
   return ""
 }
 
-# INFO and WAIT are serialized on RESP2 connections. Read only complete bulk
-# strings and integers, with the same deadline for headers, bodies and ACKs.
-proc ReadSyncReply {fd deadline {shutdown 0}} {
+# Only accept the expected RESP2 type, with one deadline for the entire reply.
+proc ReadSyncReply {fd deadline command} {
   set reply ""
   while {1} {
     set remaining [expr {$deadline - [clock milliseconds]}]
@@ -33,7 +32,7 @@ proc ReadSyncReply {fd deadline {shutdown 0}} {
     if {!$ready} { error "timeout waiting for reply" }
     append reply [read $fd]
     if {[eof $fd]} {
-      if {$shutdown && $reply eq ""} { return }
+      if {$command eq "SHUTDOWN" && $reply eq ""} { return }
       error "EOF reading $fd"
     }
     set end [string first "\r\n" $reply]
@@ -41,13 +40,20 @@ proc ReadSyncReply {fd deadline {shutdown 0}} {
     set data [string range $reply 1 [expr {$end - 1}]]
     switch -- [string index $reply 0] {
       - { error $data }
+      + {
+        if {$command ne "BGREWRITEAOF" || $data eq "" || [string length $reply] != $end + 2} {
+          error "Unexpected status for $command: $data"
+        }
+        return $data
+      }
       : {
-        if {![string is integer -strict $data] || [string length $reply] != $end + 2} {
+        if {$command ne "WAIT" || ![string is integer -strict $data] || [string length $reply] != $end + 2} {
           error "Invalid WAIT response: $data"
         }
         return $data
       }
       $ {
+        if {$command ne "INFO"} { error "Unexpected bulk reply for $command" }
         if {![string is integer -strict $data] || $data < 0} { error "Invalid INFO length: $data" }
         if {[string length $reply] < $end + 4 + $data} { continue }
         if {[string length $reply] != $end + 4 + $data || [string range $reply end-1 end] ne "\r\n"} {
@@ -70,15 +76,13 @@ proc SyncCommand {fd deadline args} {
   fconfigure $fd -blocking 0
   if {[catch {
     redis_send_raw $fd {*}$args
-    set shutdown [expr {[lindex $args 0] eq "SHUTDOWN"}]
-    set reply [ReadSyncReply $fd $deadline $shutdown]
-    if {$shutdown && ![eof $fd]} { error "Expected EOF from SHUTDOWN, got $reply" }
+    set reply [ReadSyncReply $fd $deadline [lindex $args 0]]
+    if {[clock milliseconds] >= $deadline} { error "timeout after $args" }
   } err]} {
     # A late reply must never be consumed by the next command on this socket.
     catch {close $fd}
     error "$args: $err"
   }
   fconfigure $fd -blocking 1
-  if {[clock milliseconds] >= $deadline} { error "timeout after $args" }
   return $reply
 }
