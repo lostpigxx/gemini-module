@@ -317,6 +317,7 @@ TEST_F(TsRdbTest, EmptySourceKeyAndOpenBucketDigestAndStreamingAofBounds) {
     EXPECT_LE(max_pkt, 4096U);
     EXPECT_GE(pkt_count, 2U);
     EXPECT_EQ(rebuilt->TotalSamples(), 1025U);
+    EXPECT_EQ(rebuilt->ChunkCount(), big->ChunkCount());
 
     // Digest must match AND subsequent appends must succeed
     MockDigest db1, db2;
@@ -488,4 +489,41 @@ TEST_F(TsRdbTest, RdbV1BackwardCompatAndCorruptM2ScaleAndMetaAppendComplete) {
 
   TimeSeries::Destroy(rebuilt);
   TimeSeries::Destroy(ts_meta);
+}
+
+TEST_F(TsRdbTest, FragmentedAofPreservesReductionOrderAndRejectsDiscontinuousData) {
+  TimeSeriesOptions opts;
+  opts.encoding = ChunkEncoding::kUncompressed;
+  opts.chunk_size_bytes = 16384;
+  auto* ts = TimeSeries::Create(opts);
+  for (int i = 0; i < 256; ++i) {
+    // A split after sample 253 changes (1e16 - 1e16) + 1 into 1e16 + (-1e16 + 1).
+    const double v = i == 0 ? 1e16 : i == 254 ? -1e16 : i == 255 ? 1.0 : 0.0;
+    ASSERT_EQ(ts->AddSample(i, v, DuplicatePolicy::kDefault), AddStatus::kOk);
+  }
+  auto packets = EncodeTimeSeriesAofChunks(*ts, 4096);
+  ASSERT_EQ(packets.size(), 3U);
+  TimeSeries* restored = nullptr;
+  auto apply = [&](const std::string& pkt) {
+    return ApplyTimeSeriesAofChunk(reinterpret_cast<const uint8_t*>(pkt.data()), pkt.size(), &restored);
+  };
+  ASSERT_TRUE(apply(packets[0]));
+  EXPECT_FALSE(apply(packets[2]));
+  ASSERT_TRUE(apply(packets[1]));
+  EXPECT_FALSE(apply(packets[1]));
+  EXPECT_FALSE(apply(packets[2].substr(0, 14)));
+  EXPECT_TRUE(restored->Empty());
+  ASSERT_TRUE(apply(packets[2]));
+  EXPECT_EQ(restored->ChunkCount(), 1U);
+  EXPECT_EQ(restored->TotalSamples(), 256U);
+  RangeQueryOptions q;
+  q.to_ts = 256;
+  q.bucket_duration = 1000;
+  q.agg_type = AggType::kSum;
+  std::vector<Sample> result;
+  ExecuteRangeQuery(*restored, q, nullptr, &result);
+  ASSERT_EQ(result.size(), 1U);
+  EXPECT_EQ(result[0].val, 1.0);
+  TimeSeries::Destroy(restored);
+  TimeSeries::Destroy(ts);
 }

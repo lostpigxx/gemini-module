@@ -316,6 +316,12 @@ void RefreshRule(const TimeSeries& series, CompactionRule& rule, int64_t ts,
     }
   };
   const auto changed = ReadRuleSlice(series, rule, ts);
+  // A rule created on an existing series may receive a late correction
+  // before any append. Once it emits closed buckets it also needs a live
+  // open bucket so a later deletion can move its tail backwards.
+  if (!rule.has_open_bucket && changed.bucket.bucket_start != open) {
+    apply(ReadRuleSlice(series, rule, series.LastTimestamp()));
+  }
   if (rule.agg_type == AggType::kTwa && changed.before && ts == changed.bucket.first_ts) {
     apply(ReadRuleSlice(series, rule, changed.before->ts));
   }
@@ -326,20 +332,26 @@ void RefreshRule(const TimeSeries& series, CompactionRule& rule, int64_t ts,
 }
 
 void RefreshRuleAfterDelete(const TimeSeries& series, CompactionRule& rule, int64_t min_del_ts, int64_t max_del_ts,
+                            const std::shared_ptr<const std::vector<int64_t>>& deleted_timestamps,
                             std::vector<CompactionFlush>* flushes) {
-  const bool old_has_open = rule.has_open_bucket;
+  // Deleting historical samples alone must not activate a newly created rule.
+  if (!rule.has_open_bucket) return;
   const int64_t old_open_ts = rule.open_bucket.bucket_start;
   const int64_t b_min = ComputeBucketStart(min_del_ts, rule.align_ts, rule.bucket_duration);
   const int64_t b_max = ComputeBucketStart(max_del_ts, rule.align_ts, rule.bucket_duration);
 
   auto emit_delete = [&](int64_t lo, int64_t hi) {
-    if (!flushes || lo > hi) return;
+    // The old open bucket never flushed. Any stored point there belongs
+    // to the destination, even when LATEST shadows it.
+    if (!flushes || lo > hi || lo >= old_open_ts) return;
     CompactionFlush fl;
     fl.dest_key = rule.dest_key;
     fl.bucket_ts = lo;
-    fl.value = 0.0;
     fl.is_delete = true;
-    fl.delete_end_ts = hi;
+    fl.delete_end_ts = std::min(hi, old_open_ts - 1);
+    fl.deleted_timestamps = deleted_timestamps;
+    fl.delete_duration = rule.bucket_duration;
+    fl.delete_align = rule.align_ts;
     flushes->push_back(std::move(fl));
   };
 
@@ -347,13 +359,7 @@ void RefreshRuleAfterDelete(const TimeSeries& series, CompactionRule& rule, int6
     if (!flushes || slice.bucket.count == 0) return;
     double value = slice.bucket.Finalize(rule.agg_type, slice.before ? &*slice.before : nullptr,
                                          slice.after ? &*slice.after : nullptr);
-    CompactionFlush fl;
-    fl.dest_key = rule.dest_key;
-    fl.bucket_ts = slice.bucket.bucket_start;
-    fl.value = value;
-    fl.is_delete = false;
-    fl.delete_end_ts = 0;
-    flushes->push_back(std::move(fl));
+    flushes->push_back({rule.dest_key, slice.bucket.bucket_start, value});
   };
 
   if (series.Empty()) {
@@ -361,28 +367,23 @@ void RefreshRuleAfterDelete(const TimeSeries& series, CompactionRule& rule, int6
     rule.open_bucket.Reset();
     rule.has_prev_bucket_last = false;
     emit_delete(b_min, b_max);
-    if (old_has_open && (old_open_ts < b_min || old_open_ts > b_max)) {
-      emit_delete(old_open_ts, old_open_ts);
-    }
     return;
   }
 
   const int64_t new_open = ComputeBucketStart(series.LastTimestamp(), rule.align_ts, rule.bucket_duration);
-  const auto open_slice = ReadRuleSlice(series, rule, series.LastTimestamp());
-  if (open_slice.bucket.count > 0) {
-    rule.open_bucket = open_slice.bucket;
-    rule.has_open_bucket = true;
-    rule.has_prev_bucket_last = open_slice.before.has_value();
-    if (open_slice.before) rule.prev_bucket_last = *open_slice.before;
-  } else {
-    rule.has_open_bucket = false;
-    rule.open_bucket.Reset();
-    rule.has_prev_bucket_last = false;
-  }
-
   const auto slice_min = ReadRuleSlice(series, rule, b_min);
   const bool same_bucket = (b_min == b_max);
-  const RuleSlice slice_max = same_bucket ? slice_min : ReadRuleSlice(series, rule, b_max);
+  const auto slice_max = same_bucket ? slice_min : ReadRuleSlice(series, rule, b_max);
+
+  const bool prev_removed = rule.has_prev_bucket_last && rule.prev_bucket_last.ts >= min_del_ts &&
+                            rule.prev_bucket_last.ts <= max_del_ts;
+  if (old_open_ts != new_open || b_max == new_open || prev_removed) {
+    const auto open_slice = new_open == b_max ? slice_max : new_open == b_min ? slice_min
+                                                                             : ReadRuleSlice(series, rule, new_open);
+    rule.open_bucket = open_slice.bucket;
+    rule.has_prev_bucket_last = open_slice.before.has_value();
+    if (open_slice.before) rule.prev_bucket_last = *open_slice.before;
+  }
 
   const bool keep_closed_min = (slice_min.bucket.count > 0 && b_min != new_open);
   const bool keep_closed_max = (!same_bucket && slice_max.bucket.count > 0 && b_max != new_open);
@@ -390,36 +391,29 @@ void RefreshRuleAfterDelete(const TimeSeries& series, CompactionRule& rule, int6
   if (same_bucket) {
     if (!keep_closed_min) emit_delete(b_min, b_min);
   } else {
-    int64_t del_lo = keep_closed_min ? (b_min < std::numeric_limits<int64_t>::max() ? b_min + 1 : b_min) : b_min;
-    int64_t del_hi = keep_closed_max ? (b_max > std::numeric_limits<int64_t>::min() ? b_max - 1 : b_max) : b_max;
-    bool skip_del = (keep_closed_min && b_min == std::numeric_limits<int64_t>::max()) ||
-                    (keep_closed_max && b_max == std::numeric_limits<int64_t>::min());
-    if (!skip_del && del_lo <= del_hi) {
-      emit_delete(del_lo, del_hi);
-    }
+    // b_min < b_max, so both adjustments are representable.
+    emit_delete(keep_closed_min ? b_min + 1 : b_min, keep_closed_max ? b_max - 1 : b_max);
   }
 
   // If the new open bucket used to be closed (tail moved backward), remove its closed copy from destination.
-  if ((!old_has_open || old_open_ts != new_open) && (new_open < b_min || new_open > b_max)) {
-    emit_delete(new_open, new_open);
-  }
-  if (old_has_open && old_open_ts != new_open && (old_open_ts < b_min || old_open_ts > b_max)) {
-    emit_delete(old_open_ts, old_open_ts);
+  if (flushes && new_open < b_min) {
+    flushes->push_back({rule.dest_key, new_open, 0.0, true, new_open});
   }
 
   if (keep_closed_min) emit_upsert(slice_min);
   if (keep_closed_max) emit_upsert(slice_max);
 
   if (rule.agg_type == AggType::kTwa) {
-    if (slice_min.before) {
+    // Refresh neighbours only when their interpolation endpoint changed.
+    // A gratuitous rebuild could discard samples now outside retention.
+    if (slice_min.before && (!slice_min.bucket.count || min_del_ts < slice_min.bucket.first_ts)) {
       const auto prev_slice = ReadRuleSlice(series, rule, slice_min.before->ts);
       if (prev_slice.bucket.count > 0 && prev_slice.bucket.bucket_start != new_open) {
         emit_upsert(prev_slice);
       }
     }
-    const auto& after_ref = same_bucket ? slice_min.after : slice_max.after;
-    if (after_ref) {
-      const auto next_slice = ReadRuleSlice(series, rule, after_ref->ts);
+    if (slice_max.after && (!slice_max.bucket.count || max_del_ts > slice_max.bucket.last_ts)) {
+      const auto next_slice = ReadRuleSlice(series, rule, slice_max.after->ts);
       if (next_slice.bucket.count > 0 && next_slice.bucket.bucket_start != new_open) {
         emit_upsert(next_slice);
       }
@@ -583,7 +577,8 @@ AddStatus TimeSeries::AddSample(int64_t ts, double val, DuplicatePolicy override
   return AddStatus::kOk;
 }
 
-uint64_t TimeSeries::DeleteRange(int64_t from_ts, int64_t to_ts, std::vector<CompactionFlush>* out_flushes) {
+uint64_t TimeSeries::DeleteRange(int64_t from_ts, int64_t to_ts, std::vector<CompactionFlush>* out_flushes,
+                                 const CompactionFlush* filter) {
   if (Empty() || from_ts > to_ts) return 0;
 
   const bool has_retention = (retention_ms_ > 0);
@@ -598,6 +593,9 @@ uint64_t TimeSeries::DeleteRange(int64_t from_ts, int64_t to_ts, std::vector<Com
   bool any_deleted = false;
   int64_t min_del_ts = 0;
   int64_t max_del_ts = 0;
+  size_t filter_cursor = 0;
+  std::shared_ptr<std::vector<int64_t>> deleted_timestamps;
+  if (out_flushes && !rules_.empty()) deleted_timestamps = std::make_shared<std::vector<int64_t>>();
 
   size_t start = FindFirstChunkCovering(eff_from);
   size_t write = start;
@@ -609,13 +607,19 @@ uint64_t TimeSeries::DeleteRange(int64_t from_ts, int64_t to_ts, std::vector<Com
     TsChunk* c = chunks_[i];
     if (c->FirstTs() > to_ts) break;
 
-    if (c->FirstTs() >= eff_from && c->LastTs() <= to_ts) {
+    if ((!filter || !filter->deleted_timestamps) && c->FirstTs() >= eff_from && c->LastTs() <= to_ts) {
       // Whole chunk falls inside [eff_from, to_ts]
       if (!any_deleted) {
         min_del_ts = c->FirstTs();
         any_deleted = true;
       }
       max_del_ts = c->LastTs();
+      if (deleted_timestamps) {
+        c->ForEachSample([&](int64_t t, double) {
+          deleted_timestamps->push_back(t);
+          return true;
+        });
+      }
       uint32_t cnt = c->Count();
       deleted += cnt;
       total_samples_ -= cnt;
@@ -628,7 +632,7 @@ uint64_t TimeSeries::DeleteRange(int64_t from_ts, int64_t to_ts, std::vector<Com
       kept.clear();
       kept.reserve(buf.size());
       for (const auto& s : buf) {
-        if (s.ts < eff_from || s.ts > to_ts) {
+        if (s.ts < eff_from || s.ts > to_ts || (filter && !filter->MatchesDeletedBucket(s.ts, &filter_cursor))) {
           kept.push_back(s);
         } else {
           if (!any_deleted) {
@@ -636,6 +640,7 @@ uint64_t TimeSeries::DeleteRange(int64_t from_ts, int64_t to_ts, std::vector<Com
             any_deleted = true;
           }
           max_del_ts = s.ts;
+          if (deleted_timestamps) deleted_timestamps->push_back(s.ts);
         }
       }
       if (kept.size() != buf.size()) {
@@ -667,53 +672,12 @@ uint64_t TimeSeries::DeleteRange(int64_t from_ts, int64_t to_ts, std::vector<Com
   }
 
   if (deleted > 0) {
-    // Prune already-expired samples (< old_min_valid) so deleting tail samples cannot
-    // resurrect expired samples differently depending on chunk boundaries/encoding.
-    if (has_retention && chunk_count_ > 0) {
-      size_t pw = 0;
-      size_t pi = 0;
-      for (; pi < chunk_count_; pi++) {
-        TsChunk* c = chunks_[pi];
-        if (c->FirstTs() >= old_min_valid) break;
-        if (c->LastTs() < old_min_valid) {
-          total_samples_ -= c->Count();
-          TsChunk::Destroy(c);
-          continue;
-        }
-        if (c->Decode(&buf)) {
-          kept.clear();
-          kept.reserve(buf.size());
-          for (const auto& s : buf) {
-            if (s.ts >= old_min_valid) kept.push_back(s);
-          }
-          if (kept.empty()) {
-            total_samples_ -= c->Count();
-            TsChunk::Destroy(c);
-            continue;
-          }
-          if (kept.size() != buf.size()) {
-            uint32_t old_cnt = c->Count();
-            if (c->RebuildFromSamples(kept.data(), kept.size())) {
-              total_samples_ -= (old_cnt - c->Count());
-            }
-          }
-        }
-        chunks_[pw++] = c;
-      }
-      if (pw != pi) {
-        size_t tail = chunk_count_ - pi;
-        if (tail > 0) {
-          std::memmove(chunks_ + pw, chunks_ + pi, tail * sizeof(TsChunk*));
-        }
-        chunk_count_ = pw + tail;
-      }
-    }
-
+    if (has_retention) PruneExpiredPrefix(old_min_valid);
     RefreshLastSample();
 
     if (any_deleted && !rules_.empty()) {
       for (auto& rule : rules_) {
-        RefreshRuleAfterDelete(*this, rule, min_del_ts, max_del_ts, out_flushes);
+        RefreshRuleAfterDelete(*this, rule, min_del_ts, max_del_ts, deleted_timestamps, out_flushes);
       }
     }
   }
@@ -729,8 +693,26 @@ bool TimeSeries::GetLastSample(Sample* out) const {
   return true;
 }
 
+// Moving the retention boundary backwards must never expose the expired
+// prefix of a partially retained chunk. Fully expired chunks may already
+// have been evicted, so retaining that prefix would depend on the encoding.
+void TimeSeries::PruneExpiredPrefix(int64_t cutoff) {
+  RemoveChunkRange(0, FindFirstChunkCovering(cutoff));
+  if (chunk_count_ == 0 || chunks_[0]->FirstTs() >= cutoff) return;
+  TsChunk* c = chunks_[0];
+  std::vector<Sample> buf;
+  if (!c->Decode(&buf)) return;
+  auto it = std::lower_bound(buf.begin(), buf.end(), cutoff, [](const Sample& s, int64_t t) { return s.ts < t; });
+  if (it != buf.end() && c->RebuildFromSamples(&*it, buf.end() - it)) {
+    total_samples_ -= it - buf.begin();
+  }
+}
+
 void TimeSeries::Alter(const TimeSeriesAlterOptions& opts) {
   if (opts.retention_ms.has_value()) {
+    if (retention_ms_ && (!*opts.retention_ms || *opts.retention_ms > retention_ms_)) {
+      PruneExpiredPrefix(MinValidTimestamp());
+    }
     retention_ms_ = *opts.retention_ms;
     EvictExpiredChunks();
   }
@@ -814,6 +796,7 @@ bool TimeSeries::AppendRestoredChunk(TsChunk* chunk) {
 
 size_t TimeSeries::MemoryUsage() const {
   size_t total = sizeof(TimeSeries);
+  if (pending_chunk_) total += sizeof(PendingChunk) + pending_chunk_->bytes.capacity();
   total += chunk_cap_ * sizeof(TsChunk*);
   for (size_t i = 0; i < chunk_count_; i++) {
     total += chunks_[i]->MemoryUsage();

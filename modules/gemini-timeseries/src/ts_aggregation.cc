@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <numeric>
 
 #include "ts_chunk.h"
 #include "ts_series.h"
@@ -22,6 +23,7 @@ inline double DiffTsToDouble(int64_t hi, int64_t lo) {
 inline double LinearInterp(int64_t t0, double v0, int64_t t1, double v1, int64_t t) {
   if (t1 <= t0) return v0;
   double ratio = DiffTsToDouble(t, t0) / DiffTsToDouble(t1, t0);
+  if (std::isfinite(v0) && std::isfinite(v1)) return std::lerp(v0, v1, ratio);
   return v0 * (1.0 - ratio) + v1 * ratio;
 }
 
@@ -32,6 +34,10 @@ inline double CombineWeightedMean(double mean1, double w1, double mean2, double 
   if (w2 <= 0.0) return mean1;
   if (!std::isfinite(mean1) || !std::isfinite(mean2)) {
     return MergeNonFiniteMean(mean1, mean2);
+  }
+  // Same-sign weighted terms can round up to infinity at DBL_MAX.
+  if (std::signbit(mean1) == std::signbit(mean2)) {
+    return w1 >= w2 ? std::lerp(mean1, mean2, w2 / total) : std::lerp(mean2, mean1, w1 / total);
   }
   return mean1 * (w1 / total) + mean2 * (w2 / total);
 }
@@ -107,7 +113,7 @@ inline void SimpleAddSample(SimpleBucket* b, int64_t ts, double val) {
       if (!std::isfinite(val) || !std::isfinite(b->acc2)) {
         b->acc2 = MergeNonFiniteMean(b->acc2, val);
       } else if (std::fabs(val) > 1e100 || std::fabs(b->acc2) > 1e100) {
-        b->acc2 = b->acc2 * (static_cast<double>(b->count) / n) + val / n;
+        b->acc2 = CombineWeightedMean(b->acc2, static_cast<double>(b->count), val, 1.0);
       } else {
         b->acc2 += (val - b->acc2) / n;
       }
@@ -356,44 +362,37 @@ bool FindFirstMatchingSample(const TimeSeries& ts, const RangeQueryOptions& opts
   return check_latest();
 }
 
-// Finds the latest sample in [eff_from, upper_ts] matching filters with unified LATEST overwrite.
-bool FindLastMatchingSample(const TimeSeries& ts, const RangeQueryOptions& opts, int64_t eff_from, int64_t upper_ts,
-                            const Sample* latest_sample, Sample* out) {
-  if (eff_from > upper_ts) return false;
-  const bool has_latest =
-      opts.latest && latest_sample && latest_sample->ts >= eff_from && latest_sample->ts <= upper_ts;
-  bool latest_checked = false;
-
-  auto check_latest = [&]() -> bool {
-    if (!has_latest || latest_checked) return false;
-    latest_checked = true;
-    if (PassesTsFilter(latest_sample->ts, opts) && PassesValueFilter(latest_sample->val, opts)) {
-      *out = *latest_sample;
-      return true;
-    }
-    return false;
-  };
-
+// Visit each chunk at most once, merging LATEST before applying the caller's
+// filters. Returning false from the visitor stops at the requested boundary.
+template <typename Visitor>
+void VisitReverse(const TimeSeries& ts, const RangeQueryOptions& opts, int64_t eff_from,
+                  const Sample* latest_sample, Visitor emit_raw) {
+  bool latest_consumed = !opts.latest || !latest_sample || latest_sample->ts < eff_from ||
+                         latest_sample->ts > opts.to_ts;
+  std::vector<Sample> buf;
   if (ts.ChunkCount() == 0) {
-    return check_latest();
+    if (!latest_consumed) emit_raw(latest_sample->ts, latest_sample->val);
+    return;
   }
-
-  size_t end_idx = ts.FindFirstChunkCovering(upper_ts);
+  size_t end_idx = ts.FindFirstChunkCovering(opts.to_ts);
   if (end_idx >= ts.ChunkCount()) {
     end_idx = ts.ChunkCount() - 1;
-  } else if (ts.ChunkAt(end_idx)->FirstTs() > upper_ts) {
-    if (end_idx == 0) return check_latest();
+  } else if (ts.ChunkAt(end_idx)->FirstTs() > opts.to_ts) {
+    if (end_idx == 0) {
+      if (!latest_consumed) emit_raw(latest_sample->ts, latest_sample->val);
+      return;
+    }
     end_idx--;
   }
 
-  std::vector<Sample> buf;
   for (size_t idx = end_idx + 1; idx > 0; idx--) {
     const TsChunk* c = ts.ChunkAt(idx - 1);
     if (c->LastTs() < eff_from) break;
-    if (c->FirstTs() > upper_ts) continue;
+    if (c->FirstTs() > opts.to_ts) continue;
 
-    if (has_latest && !latest_checked && latest_sample->ts > c->LastTs()) {
-      if (check_latest()) return true;
+    if (!latest_consumed && latest_sample->ts > c->LastTs()) {
+      latest_consumed = true;
+      if (!emit_raw(latest_sample->ts, latest_sample->val)) return;
     }
 
     const Sample* raw = c->UncompressedData();
@@ -403,25 +402,54 @@ bool FindLastMatchingSample(const TimeSeries& ts, const RangeQueryOptions& opts,
       raw = buf.data();
       n = buf.size();
     }
-    auto hi = std::upper_bound(raw, raw + n, upper_ts, [](int64_t t, const Sample& s) { return t < s.ts; });
+    auto hi = std::upper_bound(raw, raw + n, opts.to_ts, [](int64_t t, const Sample& s) { return t < s.ts; });
     while (hi != raw) {
       --hi;
       if (hi->ts < eff_from) break;
-      if (has_latest && !latest_checked && hi->ts < latest_sample->ts) {
-        if (check_latest()) return true;
+      if (!latest_consumed && hi->ts < latest_sample->ts) {
+        latest_consumed = true;
+        if (!emit_raw(latest_sample->ts, latest_sample->val)) return;
       }
       double val = hi->val;
-      if (has_latest && !latest_checked && hi->ts == latest_sample->ts) {
+      if (!latest_consumed && hi->ts == latest_sample->ts) {
         val = latest_sample->val;
-        latest_checked = true;
+        latest_consumed = true;
       }
-      if (PassesTsFilter(hi->ts, opts) && PassesValueFilter(val, opts)) {
-        *out = Sample{hi->ts, val};
-        return true;
-      }
+      if (!emit_raw(hi->ts, val)) return;
     }
   }
-  return check_latest();
+  if (!latest_consumed) emit_raw(latest_sample->ts, latest_sample->val);
+  return;
+}
+
+// Locate the suffix to feed through the normal forward accumulators. Reopening
+// a compressed chunk for every bucket makes dense reverse queries quadratic.
+bool RestrictReverseWindow(const TimeSeries& ts, const RangeQueryOptions& opts, int64_t align_ts,
+                           const Sample* latest_sample, int64_t* from) {
+  uint64_t seen = 0;
+  __int128 last = 0, current = 0;
+  const int64_t lower = *from;
+  VisitReverse(ts, opts, lower, latest_sample, [&](int64_t t, double val) {
+    if (!PassesTsFilter(t, opts) || !PassesValueFilter(val, opts)) return true;
+    const __int128 bucket = ComputeExactBucketStart(t, align_ts, opts.bucket_duration);
+    if (seen && bucket == current) return true;
+    if (!seen) last = bucket;
+    current = bucket;
+    const __int128 offset = opts.report_empty ? (last - bucket) / opts.bucket_duration : seen;
+    ++seen;
+    if (offset >= opts.count_limit) {
+      // One earlier sample supplies both the left interpolation endpoint for
+      // TWA and the previous value for EMPTY LAST in a gap.
+      *from = t;
+      return false;
+    }
+    if (offset + 1 == opts.count_limit && opts.agg_type != AggType::kTwa) {
+      *from = std::max(lower, ClampToInt64(bucket));
+      return false;
+    }
+    return true;
+  });
+  return seen != 0;
 }
 
 // Walk only the requested window using exact 128-bit bucket coordinates.
@@ -480,178 +508,6 @@ void EmitBuckets(const std::vector<Bucket>& buckets, const RangeQueryOptions& op
     out->push_back({ComputeBucketTimestamp(cur_exact, opts.bucket_duration, opts.bucket_ts_align), v});
     if (out_is_missing) out_is_missing->push_back(is_missing ? 1 : 0);
   }
-}
-
-void AccumulateSingleBucket(const TimeSeries& ts, const RangeQueryOptions& opts, int64_t eff_from,
-                            __int128 b_exact, const Sample* latest_sample, BucketAccumulator* acc) {
-  const int64_t dur = opts.bucket_duration;
-  const int64_t b_start = ClampToInt64(b_exact);
-  const __int128 exact_end = b_exact + static_cast<__int128>(dur);
-  const int64_t b_end = ClampToInt64(exact_end);
-  const int64_t lo_ts = std::max(eff_from, b_start);
-  const int64_t hi_ts = std::min(opts.to_ts, ClampToInt64(exact_end - 1));
-  acc->Reset(b_start, b_end);
-  if (lo_ts > hi_ts) return;
-
-  const bool has_latest =
-      opts.latest && latest_sample && latest_sample->ts >= lo_ts && latest_sample->ts <= hi_ts;
-  bool latest_done = false;
-  const bool can_use_summary =
-      !opts.has_filter_by_ts && !opts.has_filter_by_value && opts.agg_type != AggType::kTwa;
-
-  auto feed_latest = [&]() {
-    if (!has_latest || latest_done) return;
-    latest_done = true;
-    if (PassesTsFilter(latest_sample->ts, opts) && PassesValueFilter(latest_sample->val, opts)) {
-      acc->AddSample(latest_sample->ts, latest_sample->val);
-    }
-  };
-
-  std::vector<Sample> buf;
-  size_t start_idx = ts.FindFirstChunkCovering(lo_ts);
-  for (size_t i = start_idx; i < ts.ChunkCount(); i++) {
-    const TsChunk* c = ts.ChunkAt(i);
-    if (c->FirstTs() > hi_ts) break;
-    if (c->LastTs() < lo_ts) continue;
-
-    if (has_latest && !latest_done && latest_sample->ts < c->FirstTs()) {
-      feed_latest();
-    }
-
-    const bool chunk_contains_latest =
-        has_latest && !latest_done && c->FirstTs() <= latest_sample->ts && latest_sample->ts <= c->LastTs();
-
-    if (can_use_summary && !chunk_contains_latest && c->FirstTs() >= lo_ts && c->LastTs() <= hi_ts) {
-      acc->MergeSummary(c->Summary());
-      continue;
-    }
-
-    const Sample* raw = c->UncompressedData();
-    if (raw) {
-      size_t n = c->Count();
-      auto lo = (c->FirstTs() >= lo_ts)
-                    ? raw
-                    : std::lower_bound(raw, raw + n, lo_ts, [](const Sample& s, int64_t t) { return s.ts < t; });
-      auto hi = (c->LastTs() <= hi_ts)
-                    ? (raw + n)
-                    : std::upper_bound(lo, raw + n, hi_ts, [](int64_t t, const Sample& s) { return t < s.ts; });
-      for (auto it = lo; it != hi; ++it) {
-        if (has_latest && !latest_done && it->ts > latest_sample->ts) feed_latest();
-        double val = it->val;
-        if (has_latest && !latest_done && it->ts == latest_sample->ts) {
-          val = latest_sample->val;
-          latest_done = true;
-        }
-        if (PassesTsFilter(it->ts, opts) && PassesValueFilter(val, opts)) {
-          acc->AddSample(it->ts, val);
-        }
-      }
-    } else {
-      c->ForEachSample([&](int64_t s_ts, double val) -> bool {
-        if (s_ts < lo_ts) return true;
-        if (s_ts > hi_ts) return false;
-        if (has_latest && !latest_done && s_ts > latest_sample->ts) feed_latest();
-        if (has_latest && !latest_done && s_ts == latest_sample->ts) {
-          val = latest_sample->val;
-          latest_done = true;
-        }
-        if (PassesTsFilter(s_ts, opts) && PassesValueFilter(val, opts)) {
-          acc->AddSample(s_ts, val);
-        }
-        return true;
-      });
-    }
-  }
-  feed_latest();
-}
-
-void ExecuteBoundedReverseAgg(const TimeSeries& ts, const RangeQueryOptions& opts, int64_t eff_from, int64_t align_ts,
-                              const Sample* latest_sample, std::vector<Sample>* out,
-                              std::vector<uint8_t>* out_is_missing) {
-  const int64_t dur = opts.bucket_duration;
-  const uint64_t limit = opts.count_limit;
-  const bool need_prev =
-      (opts.agg_type == AggType::kTwa) || (opts.report_empty && opts.agg_type == AggType::kLast);
-
-  std::vector<BucketAccumulator> rev_buckets;
-  rev_buckets.reserve(std::min<uint64_t>(limit + 2, 1024));
-
-  int64_t cursor_hi = opts.to_ts;
-  bool have_last = false;
-  __int128 last_exact = 0;
-
-  while (cursor_hi >= eff_from) {
-    Sample s{};
-    if (!FindLastMatchingSample(ts, opts, eff_from, cursor_hi, latest_sample, &s)) break;
-
-    const __int128 b_exact = ComputeExactBucketStart(s.ts, align_ts, dur);
-    const int64_t b_start = ClampToInt64(b_exact);
-    const int64_t b_end = ClampToInt64(b_exact + static_cast<__int128>(dur));
-    if (!have_last) {
-      have_last = true;
-      last_exact = b_exact;
-    }
-
-    bool past_window = false;
-    if (!opts.report_empty) {
-      past_window = (rev_buckets.size() >= limit);
-    } else {
-      const __int128 span_steps = (last_exact - b_exact) / static_cast<__int128>(dur);
-      past_window = (span_steps >= static_cast<__int128>(limit));
-    }
-
-    if (past_window) {
-      // Only the latest sample in this preceding bucket is needed (for TWA/LAST prev and EMPTY span).
-      BucketAccumulator prev_acc;
-      prev_acc.Reset(b_start, b_end);
-      prev_acc.AddSample(s.ts, s.val);
-      rev_buckets.push_back(prev_acc);
-      break;
-    }
-
-    BucketAccumulator acc;
-    AccumulateSingleBucket(ts, opts, eff_from, b_exact, latest_sample, &acc);
-    if (acc.count > 0) {
-      rev_buckets.push_back(acc);
-    }
-
-    if (!opts.report_empty && !need_prev && rev_buckets.size() >= limit) {
-      break;
-    }
-    if (b_start <= eff_from || b_start == std::numeric_limits<int64_t>::min()) {
-      break;
-    }
-    cursor_hi = b_start - 1;
-  }
-
-  std::reverse(rev_buckets.begin(), rev_buckets.end());
-
-  EmitBuckets(rev_buckets, opts, align_ts, out, out_is_missing,
-              [&](__int128 cur_exact, int64_t start, const BucketAccumulator* cur, const BucketAccumulator* prev,
-                  const BucketAccumulator* next, bool* is_missing) {
-                if (!cur) {
-                  if (opts.agg_type == AggType::kLast && prev) {
-                    *is_missing = false;
-                    return prev->last_val;
-                  }
-                  if (opts.agg_type == AggType::kTwa && prev && next) {
-                    *is_missing = false;
-                    auto interpolate = [&](int64_t t) {
-                      return LinearInterp(prev->last_ts, prev->last_val, next->first_ts, next->first_val, t);
-                    };
-                    return 0.5 * interpolate(start) +
-                           0.5 * interpolate(ClampToInt64(cur_exact + static_cast<__int128>(dur)));
-                  }
-                  *is_missing = AggEmptyBucketIsMissing(opts.agg_type);
-                  return EmptyBucketValue(opts.agg_type);
-                }
-                *is_missing = false;
-                if (opts.agg_type != AggType::kTwa) return cur->Finalize(opts.agg_type);
-                Sample before{}, after{};
-                if (prev) before = {prev->last_ts, prev->last_val};
-                if (next) after = {next->first_ts, next->first_val};
-                return cur->Finalize(opts.agg_type, prev ? &before : nullptr, next ? &after : nullptr);
-              });
 }
 
 template <AggType Agg>
@@ -919,7 +775,7 @@ void BucketAccumulator::AddSample(int64_t ts, double val) {
   if (ts > last_ts) {
     double prev_dt = DiffTsToDouble(twa_end_ts, twa_start_ts);
     double seg_dt = DiffTsToDouble(ts, last_ts);
-    double seg_mid = 0.5 * last_val + 0.5 * val;
+    double seg_mid = std::midpoint(last_val, val);
     twa_area = CombineWeightedMean(twa_area, prev_dt, seg_mid, seg_dt);
     twa_end_ts = ts;
     last_ts = ts;
@@ -1024,7 +880,7 @@ double BucketAccumulator::Finalize(AggType agg, const Sample* prev_before_bucket
         double v_start =
             LinearInterp(prev_before_bucket->ts, prev_before_bucket->val, first_ts, first_val, bucket_start);
         double seg_dt = DiffTsToDouble(first_ts, bucket_start);
-        double seg_mid = 0.5 * v_start + 0.5 * first_val;
+        double seg_mid = std::midpoint(v_start, first_val);
         cur_mean = CombineWeightedMean(cur_mean, cur_dt, seg_mid, seg_dt);
         cur_dt += seg_dt;
         span_start = bucket_start;
@@ -1032,7 +888,7 @@ double BucketAccumulator::Finalize(AggType agg, const Sample* prev_before_bucket
       if (next_after_bucket && next_after_bucket->ts >= bucket_end && last_ts < bucket_end) {
         double v_end = LinearInterp(last_ts, last_val, next_after_bucket->ts, next_after_bucket->val, bucket_end);
         double seg_dt = DiffTsToDouble(bucket_end, last_ts);
-        double seg_mid = 0.5 * last_val + 0.5 * v_end;
+        double seg_mid = std::midpoint(last_val, v_end);
         cur_mean = CombineWeightedMean(cur_mean, cur_dt, seg_mid, seg_dt);
         cur_dt += seg_dt;
         span_end = bucket_end;
@@ -1056,7 +912,11 @@ bool CheckGroupExpansionBudget(const TimeSeries& ts, const RangeQueryOptions& op
 
   Sample first_s{}, last_s{};
   if (!FindFirstMatchingSample(ts, opts, eff_from, opts.to_ts, latest_sample, &first_s)) return true;
-  if (!FindLastMatchingSample(ts, opts, eff_from, opts.to_ts, latest_sample, &last_s)) return true;
+  VisitReverse(ts, opts, eff_from, latest_sample, [&](int64_t t, double val) {
+    if (!PassesTsFilter(t, opts) || !PassesValueFilter(val, opts)) return true;
+    last_s = {t, val};
+    return false;
+  });
 
   const int64_t align_ts = ResolveAlignTs(opts);
   const __int128 first_exact = ComputeExactBucketStart(first_s.ts, align_ts, opts.bucket_duration);
@@ -1104,56 +964,7 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
     };
 
     if (opts.reverse) {
-      std::vector<Sample> buf;
-      if (ts.ChunkCount() == 0) {
-        if (!latest_consumed) emit_raw(latest_sample->ts, latest_sample->val);
-        return;
-      }
-      size_t end_idx = ts.FindFirstChunkCovering(opts.to_ts);
-      if (end_idx >= ts.ChunkCount()) {
-        end_idx = ts.ChunkCount() - 1;
-      } else if (ts.ChunkAt(end_idx)->FirstTs() > opts.to_ts) {
-        if (end_idx == 0) {
-          if (!latest_consumed) emit_raw(latest_sample->ts, latest_sample->val);
-          return;
-        }
-        end_idx--;
-      }
-
-      for (size_t idx = end_idx + 1; idx > 0; idx--) {
-        const TsChunk* c = ts.ChunkAt(idx - 1);
-        if (c->LastTs() < eff_from) break;
-        if (c->FirstTs() > opts.to_ts) continue;
-
-        if (!latest_consumed && latest_sample->ts > c->LastTs()) {
-          latest_consumed = true;
-          if (!emit_raw(latest_sample->ts, latest_sample->val)) return;
-        }
-
-        const Sample* raw = c->UncompressedData();
-        size_t n = c->Count();
-        if (!raw) {
-          if (!c->Decode(&buf)) continue;
-          raw = buf.data();
-          n = buf.size();
-        }
-        auto hi = std::upper_bound(raw, raw + n, opts.to_ts, [](int64_t t, const Sample& s) { return t < s.ts; });
-        while (hi != raw) {
-          --hi;
-          if (hi->ts < eff_from) break;
-          if (!latest_consumed && hi->ts < latest_sample->ts) {
-            latest_consumed = true;
-            if (!emit_raw(latest_sample->ts, latest_sample->val)) return;
-          }
-          double val = hi->val;
-          if (!latest_consumed && hi->ts == latest_sample->ts) {
-            val = latest_sample->val;
-            latest_consumed = true;
-          }
-          if (!emit_raw(hi->ts, val)) return;
-        }
-      }
-      if (!latest_consumed) emit_raw(latest_sample->ts, latest_sample->val);
+      VisitReverse(ts, opts, eff_from, latest_sample, emit_raw);
       return;
     }
 
@@ -1218,9 +1029,9 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
   const int64_t dur = opts.bucket_duration;
 
   // Bounded reverse scan: starts from the last relevant chunk and allocates O(COUNT) memory.
-  if (opts.reverse && opts.has_count_limit && !opts.group_budget && opts.count_limit <= kMaxExpandedBuckets) {
-    ExecuteBoundedReverseAgg(ts, opts, eff_from, align_ts, latest_sample, out, out_is_missing);
-    return;
+  if (opts.reverse && opts.has_count_limit && !opts.group_budget &&
+      (!opts.report_empty || opts.count_limit <= kMaxExpandedBuckets)) {
+    if (!RestrictReverseWindow(ts, opts, align_ts, latest_sample, &eff_from)) return;
   }
 
   const bool can_use_summary =
@@ -1397,8 +1208,7 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
                     auto interpolate = [&](int64_t t) {
                       return LinearInterp(prev->last_ts, prev->last_val, next->first_ts, next->first_val, t);
                     };
-                    return 0.5 * interpolate(start) +
-                           0.5 * interpolate(ClampToInt64(cur_exact + static_cast<__int128>(dur)));
+                    return std::midpoint(interpolate(start), interpolate(ClampToInt64(cur_exact + dur)));
                   }
                   *is_missing = AggEmptyBucketIsMissing(opts.agg_type);
                   return EmptyBucketValue(opts.agg_type);

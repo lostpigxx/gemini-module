@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -43,7 +44,8 @@ class TimeSeries {
   // Sample operations
   AddStatus AddSample(int64_t ts, double val, DuplicatePolicy override_policy,
                       std::vector<CompactionFlush>* out_flushes = nullptr, bool* out_modified = nullptr);
-  uint64_t DeleteRange(int64_t from_ts, int64_t to_ts, std::vector<CompactionFlush>* out_flushes = nullptr);
+  uint64_t DeleteRange(int64_t from_ts, int64_t to_ts, std::vector<CompactionFlush>* out_flushes = nullptr,
+                       const CompactionFlush* filter = nullptr);
   bool GetLastSample(Sample* out) const;
   void EvictExpiredChunks();
 
@@ -106,6 +108,15 @@ class TimeSeries {
   bool InsertChunkAt(size_t idx, TsChunk* chunk);
   void RemoveChunkRange(size_t start_idx, size_t count);
   void RefreshLastSample();
+  void PruneExpiredPrefix(int64_t cutoff);
+
+  // Only allocated while replaying a large physical chunk from multiple AOF records.
+  friend bool ApplyTimeSeriesAofChunk(const uint8_t*, size_t, TimeSeries**, bool, bool*);
+  struct PendingChunk {
+    uint32_t total;
+    std::string bytes;
+  };
+  std::unique_ptr<PendingChunk> pending_chunk_;
 
   uint64_t retention_ms_ = 0;
   uint32_t chunk_size_bytes_ = kDefaultChunkSizeBytes;

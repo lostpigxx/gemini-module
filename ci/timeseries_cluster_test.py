@@ -8,6 +8,7 @@ Covers:
      labels, compaction rules, and LabelIndex synchronization (verified via DEBUG DIGEST-VALUE)
   4. Same-batch, split-batch (src->dst, dst->src), multi-destination, MIGRATE COPY,
      MULTI/EXEC MIGRATE, and delete+recreate isolation for compaction rules (#106 #2)
+  5. Replication and incremental AOF recovery between split MIGRATE batches
 
 Usage:
   python3 ci/timeseries_cluster_test.py [./build/gemini_timeseries.so]
@@ -112,6 +113,84 @@ def route_cmd(clients_by_port, start_port, *args):
     raise RuntimeError(f"Too many redirections for {args}")
 
 
+def check_migration_replay(redis_bin, so_path):
+    """A MIGRATE appears as DEL in the native command stream. Compare both sides mid-transfer."""
+    primary_port, replica_port, target_port = cluster_ports(3)
+    servers = []
+    with tempfile.TemporaryDirectory(prefix="gemini_ts_migration_") as workdir:
+        def start(port, *options):
+            directory = os.path.join(workdir, str(port))
+            os.makedirs(directory, exist_ok=True)
+            command = [redis_bin, "--port", str(port), "--dir", directory, "--save", "",
+                       "--loadmodule", so_path, *options]
+            server = SoakServer(command, port, directory, RespClient, 10, shutdown=True)
+            servers.append(server)
+            return server
+
+        def links(client):
+            result = []
+            for key in ("d", "ss", "ordinary"):
+                info = client.cmd("TS.INFO", key)
+                result.append((info[info.index("sourceKey") + 1], info[info.index("rules") + 1]))
+            return result
+
+        try:
+            aof = ["--appendonly", "yes", "--aof-use-rdb-preamble", "no", "--repl-diskless-sync-delay", "0"]
+            primary = start(primary_port, *aof)
+            replica = start(replica_port, *aof, "--replicaof", "127.0.0.1", str(primary_port))
+            target = start(target_port)
+            cmd = primary.client.cmd
+            deadline = time.monotonic() + 15
+            while ("master_link_status:up" not in replica.client.cmd("INFO", "replication")
+                   or "aof_rewrite_in_progress:0" not in replica.client.cmd("INFO", "persistence")):
+                assert time.monotonic() < deadline, "Replica failed to sync"
+                time.sleep(0.05)
+
+            for src, dst in (("", "d"), ("ss", "dd"), ("ordinary", "gone")):
+                assert cmd("TS.CREATE", src) == "OK"
+                assert cmd("TS.CREATE", dst) == "OK"
+                assert cmd("TS.CREATERULE", src, dst, "AGGREGATION", "sum", 10) == "OK"
+                assert cmd("TS.ADD", src, 1, 4) == 1
+
+            try:
+                cmd("TS._MIGRATEOUT", "ss")
+                raise AssertionError("Migration replay must reject client commands")
+            except RespError as error:
+                assert "internal migration replay only" in str(error), error
+
+            # The queued DEL must detach its peer even though MIGRATE mentions the same name.
+            def delete_and_migrate(*args):
+                assert cmd("MULTI") == "OK"
+                # A nested call runs the command filter again during EXEC.
+                assert cmd("EVAL", "return redis.call('PING')", 0) == "QUEUED"
+                assert cmd("DEL", "gone") == "QUEUED"
+                assert cmd(*args) == "QUEUED"
+                assert cmd("EXEC") == ["PONG", 1, "OK"]
+                return "OK"
+
+            migrate(delete_and_migrate, target_port, target.proc, "", "KEYS", "gone", "")
+            migrate(cmd, target_port, target.proc, "dd")
+            assert cmd("WAIT", 1, 5000) == 1
+            expected = [("", []), (None, [["dd", 10, "SUM", 0]]), (None, [])]
+            assert links(primary.client) == expected, links(primary.client)
+            assert links(replica.client) == expected, links(replica.client)
+
+            replica.stop()
+            primary.stop()
+            recovered = start(primary_port, *aof)
+            assert links(recovered.client) == expected, links(recovered.client)
+            replica_recovered = start(replica_port, *aof)
+            assert links(replica_recovered.client) == expected, links(replica_recovered.client)
+            for key in ("d", "ss"):
+                migrate(recovered.client.cmd, target_port, target.proc, key)
+            for src, dst in (("", "d"), ("ss", "dd")):
+                assert target.client.cmd("TS.ADD", src, 11, 8) == 11
+                rows = target.client.cmd("TS.RANGE", dst, "-", "+", "LATEST")
+                assert [(t, float(v)) for t, v in rows] == [(0, 4.0), (10, 8.0)], rows
+        finally:
+            stop_servers(servers)
+
+
 def main():
     so_path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_timeseries.so")
     if not os.path.exists(so_path):
@@ -119,6 +198,7 @@ def main():
         return 1
 
     redis_bin = os.environ.get("REDIS_SERVER_BIN", "redis-server")
+    check_migration_replay(redis_bin, so_path)
     ports = cluster_ports(3)
     workdir = tempfile.mkdtemp(prefix="gemini_ts_cluster_")
     servers = []

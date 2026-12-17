@@ -193,7 +193,7 @@ void ApplyCompactionFlushes(RedisModuleCtx* ctx, RedisModuleString* source,
                     ? static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(dkey)) : nullptr;
     if (dst && dst != src && dst->HasSourceKey() && dst->SourceKey() == src_name) {
       if (fl.is_delete) {
-        uint64_t del_n = dst->DeleteRange(fl.bucket_ts, fl.delete_end_ts, nullptr);
+        uint64_t del_n = dst->DeleteRange(fl.bucket_ts, fl.delete_end_ts, nullptr, &fl);
         if (del_n > 0) {
           GetTsMetrics().compactions_deleted.fetch_add(del_n, std::memory_order_relaxed);
           SignalKeyModified(ctx, dkey_str);
@@ -1528,20 +1528,16 @@ int TsQueryIndexCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // ============================================================================
 // Older snapshots can contain one-sided references. Check both endpoints
 // before enforcing the restriction against chained compactions.
-bool ClearStaleSource(RedisModuleCtx* ctx, TimeSeries* ts, const std::string& name) {
+bool HasLiveSource(RedisModuleCtx* ctx, const TimeSeries* ts, const std::string& name) {
   if (!ts->HasSourceKey()) return false;
   auto* str = RedisModule_CreateString(ctx, ts->SourceKey().data(), ts->SourceKey().size());
-  auto* key = RedisModule_OpenKey(ctx, str, REDISMODULE_READ);
+  auto* key = RedisModule_OpenKey(ctx, str, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOEFFECTS);
   const auto* src = key && RedisModule_ModuleTypeGetType(key) == TsModuleType
                         ? static_cast<const TimeSeries*>(RedisModule_ModuleTypeGetValue(key)) : nullptr;
-  bool cleared = false;
-  if (!src || !src->HasRuleTo(name)) {
-    ts->ClearSourceKey();
-    cleared = true;
-  }
+  const bool live = src && src->HasRuleTo(name);
   if (key) RedisModule_CloseKey(key);
   RedisModule_FreeString(ctx, str);
-  return cleared;
+  return live;
 }
 
 int TsCreateRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
@@ -1582,10 +1578,17 @@ int TsCreateRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return REDISMODULE_OK;
   }
 
-  bool src_mutated = ClearStaleSource(ctx, src_ts, src_name);
-  bool dst_mutated = ClearStaleSource(ctx, dst_ts, dst_name);
-  const size_t dst_rules_before = dst_ts->Rules().size();
-  std::erase_if(dst_ts->MutableRules(), [&](const CompactionRule& rule) {
+  // Failed commands are not replicated. Validate both endpoints before repairing
+  // any one-sided links, including links left by a partial slot migration.
+  auto fail_rule = [&](const char* msg) {
+    RedisModule_CloseKey(dkey);
+    RedisModule_CloseKey(skey);
+    return RedisModule_ReplyWithError(ctx, msg);
+  };
+  if (HasLiveSource(ctx, src_ts, src_name)) {
+    return fail_rule("ERR TSDB: source key cannot be a compaction destination");
+  }
+  for (const auto& rule : dst_ts->Rules()) {
     auto* str = RedisModule_CreateString(ctx, rule.dest_key.data(), rule.dest_key.size());
     auto* peer = RedisModule_OpenKey(ctx, str, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOEFFECTS);
     const auto* peer_ts = peer && RedisModule_ModuleTypeGetType(peer) == TsModuleType
@@ -1594,29 +1597,15 @@ int TsCreateRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     const bool live = peer_ts && peer_ts->HasSourceKey() && peer_ts->SourceKey() == dst_name;
     if (peer) RedisModule_CloseKey(peer);
     RedisModule_FreeString(ctx, str);
-    return !live;
-  });
-  if (dst_ts->Rules().size() != dst_rules_before) dst_mutated = true;
-
-  // Clean a stale one-sided rule on `src` pointing to `dst` (e.g. if old `dst` was migrated away
-  // and a fresh independent `dst` was recreated).
-  if (src_ts->HasRuleTo(dst_name) && !(dst_ts->HasSourceKey() && dst_ts->SourceKey() == src_name)) {
-    if (src_ts->DeleteRule(dst_name)) src_mutated = true;
+    if (live) return fail_rule("ERR TSDB: destination key cannot be a compaction source");
+  }
+  if (HasLiveSource(ctx, dst_ts, dst_name)) {
+    return fail_rule("ERR TSDB: the destination key already has a src rule");
   }
 
-  auto fail_rule = [&](const char* msg) {
-    RedisModule_CloseKey(dkey);
-    RedisModule_CloseKey(skey);
-    if (src_mutated) SignalKeyModified(ctx, argv[1]);
-    if (dst_mutated) SignalKeyModified(ctx, argv[2]);
-    return RedisModule_ReplyWithError(ctx, msg);
-  };
-
-  if (src_ts->HasSourceKey()) return fail_rule("ERR TSDB: source key cannot be a compaction destination");
-  if (!dst_ts->Rules().empty()) return fail_rule("ERR TSDB: destination key cannot be a compaction source");
-  if (dst_ts->HasSourceKey()) return fail_rule("ERR TSDB: the destination key already has a src rule");
-  if (src_ts->HasRuleTo(dst_name)) return fail_rule("ERR TSDB: compaction rule already exists");
-
+  src_ts->ClearSourceKey();
+  dst_ts->MutableRules().clear();
+  src_ts->DeleteRule(dst_name);
   src_ts->AddRule(dst_name, agg, static_cast<int64_t>(bucket_dur), static_cast<int64_t>(align_ts));
   dst_ts->SetSourceKey(src_name);
 
@@ -1812,23 +1801,20 @@ int TsLoadChunkCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR TSDB: invalid LOADCHUNK payload");
   }
 
-  const std::string kname = StrFromArg(argv[1]);
-  if (ts) {
-    // Strip any accidental self-loop rule or self-source from replayed chunks.
+  const bool header = ts != prev_ts;
+  const bool meta_append = len >= 6 && static_cast<uint8_t>(ptr[5]) == 2;
+  if (header || meta_append) {
+    const std::string kname = StrFromArg(argv[1]);
+    // Data fragments do not change the rule graph or the label index.
     ts->DeleteRule(kname);
     if (ts->HasSourceKey() && ts->SourceKey() == kname) ts->ClearSourceKey();
-  }
-  if (ts != prev_ts) {
-    RedisModule_ModuleTypeSetValue(key, TsModuleType, ts);
+    if (header) RedisModule_ModuleTypeSetValue(key, TsModuleType, ts);
     if (prev_ts && meta_complete) ReconcileReload(ctx, kname, *ts);
-    int dbid = RedisModule_GetSelectedDb(ctx);
-    LabelIndexManager::Instance().GetDb(dbid).Upsert(kname, ts->Labels());
-  } else if (ts) {
-    if (len >= 6 && static_cast<uint8_t>(ptr[5]) == 2) {
-      int dbid = RedisModule_GetSelectedDb(ctx);
-      LabelIndexManager::Instance().GetDb(dbid).Upsert(kname, ts->Labels());
+    // AOF replay cannot serve queries between metadata packets. Build the
+    // index once, but preserve immediate visibility for live LOADCHUNK calls.
+    if (meta_complete || !(RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_LOADING)) {
+      LabelIndexManager::Instance().GetDb(RedisModule_GetSelectedDb(ctx)).Upsert(kname, ts->Labels());
     }
-    if (meta_complete) ReconcileReload(ctx, kname, *ts);
   }
   RedisModule_CloseKey(key);
   SignalKeyModified(ctx, argv[1]);

@@ -123,14 +123,19 @@ def snapshot_db_state(client):
         info = ts_info_dict(client.cmd("TS.INFO", k))
         labels = sorted((pair[0], pair[1]) for pair in info["labels"])
         samples = [(s[0], float(s[1])) for s in client.cmd("TS.RANGE", k, "-", "+")]
-        snapshot[k] = (labels, samples)
+        assert info["totalSamples"] == len(samples), f"Visible sample count mismatch on {k}"
+        snapshot[k] = (labels, samples, info["chunkCount"])
         for lk, lv in labels:
             by_label[(lk, lv)].add(k)
     return snapshot, by_label
 
 
 def verify_label_index(client, by_label, context):
-    for (lk, lv), expected_keys in sorted(by_label.items()):
+    # Include labels which lost their last posting during ALTER or UNLINK.
+    expected_labels = {("worker", value) for value in ("shared", "0", "1", "2", "3")}
+    expected_labels.update(("grp", f"g{i}") for i in range(4))
+    for lk, lv in sorted(expected_labels.union(by_label)):
+        expected_keys = by_label.get((lk, lv), set())
         actual = sorted(client.cmd("TS.QUERYINDEX", f"{lk}={lv}"))
         exp = sorted(expected_keys)
         assert actual == exp, f"[{context}] LabelIndex mismatch for {lk}={lv}: expected {exp}, got {actual}"
@@ -254,12 +259,16 @@ def main():
                         elif r < 96:
                             op = "COPY"
                             dst = f"soak:copy:{wid}:{rng.randint(0, 3)}"
-                            c.cmd("COPY", k, dst, "REPLACE")
-                            record_ok(op)
+                            if c.cmd("COPY", k, dst, "REPLACE"):
+                                record_ok(op)
+                            else:
+                                record_rej(op)
                         else:
                             op = "UNLINK"
-                            c.cmd("UNLINK", k)
-                            record_ok(op)
+                            if c.cmd("UNLINK", k):
+                                record_ok(op)
+                            else:
+                                record_rej(op)
                     except RespError as e:
                         msg = str(e)
                         if any(ok in msg for ok in (
@@ -351,8 +360,9 @@ def main():
         assert set(post_snapshot.keys()) == set(pre_snapshot.keys()), (
             f"Key mismatch after AOF restart: pre={len(pre_snapshot)} post={len(post_snapshot)}"
         )
-        for k, (pre_lbls, pre_samples) in pre_snapshot.items():
-            post_lbls, post_samples = post_snapshot[k]
+        for k, (pre_lbls, pre_samples, pre_chunks) in pre_snapshot.items():
+            post_lbls, post_samples, post_chunks = post_snapshot[k]
+            assert pre_chunks == post_chunks, f"Physical chunk count mismatch on {k}"
             assert post_lbls == pre_lbls, f"Label mismatch on {k}: {pre_lbls} vs {post_lbls}"
             assert len(post_samples) == len(pre_samples), f"Sample count mismatch on {k}"
             for (t1, v1), (t2, v2) in zip(pre_samples, post_samples):

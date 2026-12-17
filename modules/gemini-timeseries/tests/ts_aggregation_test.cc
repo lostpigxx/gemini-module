@@ -576,3 +576,70 @@ TEST(TsAggregationTest, BoundedCountEarlyStopForwardAndReverse) {
   }
   TimeSeries::Destroy(ts);
 }
+
+TEST(TsAggregationTest, ReverseCountMatchesFullSuffixWithGapsFiltersAndLatest) {
+  for (auto encoding : {ChunkEncoding::kCompressed, ChunkEncoding::kUncompressed}) {
+    TimeSeriesOptions options;
+    options.encoding = encoding;
+    options.chunk_size_bytes = 64;
+    auto* ts = TimeSeries::Create(options);
+    for (int t : {-31, -26, -24, 0, 3, 7, 8, 49, 53, 78, 81, 89}) {
+      ASSERT_EQ(ts->AddSample(t, t, DuplicatePolicy::kDefault), AddStatus::kOk);
+    }
+    for (auto agg : {AggType::kAvg, AggType::kSum, AggType::kMin, AggType::kMax, AggType::kRange,
+                     AggType::kCount, AggType::kFirst, AggType::kLast, AggType::kStdP, AggType::kStdS,
+                     AggType::kVarP, AggType::kVarS, AggType::kTwa}) {
+      for (bool empty : {false, true}) {
+        for (int filter : {0, 1, 2}) {
+          for (const Sample latest : {Sample{78, 5}, Sample{65, 10}, Sample{101, -7}}) {
+            RangeQueryOptions q;
+            q.from_ts = -27;
+            q.to_ts = 105;
+            q.latest = true;
+            q.agg_type = agg;
+            q.bucket_duration = 10;
+            q.align_ts = 2;
+            q.report_empty = empty;
+            q.has_filter_by_value = filter == 1;
+            q.filter_min_val = -25;
+            q.filter_max_val = 79;
+            q.has_filter_by_ts = filter == 2;
+            q.filter_ts = {-24, 0, 7, 49, 65, 78, 81, 101};
+            std::vector<Sample> all, suffix;
+            std::vector<uint8_t> missing, flags;
+            ExecuteRangeQuery(*ts, q, &latest, &all, &missing);
+            q.reverse = true;
+            q.has_count_limit = true;
+            for (size_t limit : {1, 2, 3, 6, 20}) {
+              q.count_limit = limit;
+              ExecuteRangeQuery(*ts, q, &latest, &suffix, &flags);
+              ASSERT_EQ(suffix.size(), std::min(limit, all.size()));
+              ASSERT_EQ(suffix.size(), flags.size());
+              for (size_t i = 0; i < suffix.size(); ++i) {
+                size_t j = all.size() - 1 - i;
+                EXPECT_EQ(flags[i], missing[j]);
+                EXPECT_EQ(suffix[i].ts, all[j].ts);
+                if (std::isnan(all[j].val)) EXPECT_TRUE(std::isnan(suffix[i].val));
+                else EXPECT_DOUBLE_EQ(suffix[i].val, all[j].val);
+              }
+            }
+          }
+        }
+      }
+    }
+    TimeSeries::Destroy(ts);
+  }
+}
+
+TEST(TsAggregationTest, UnequalDurationsKeepConstantTwaFiniteAtDoubleLimit) {
+  // These segment lengths have a rounded sum when converted to double.
+  for (const double v : {std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+                         std::numeric_limits<double>::denorm_min()}) {
+    BucketAccumulator bucket;
+    bucket.Reset(0, 30780987381899786LL);
+    bucket.AddSample(0, v);
+    bucket.AddSample(16650371353664063LL, v);
+    bucket.AddSample(30780987381899785LL, v);
+    EXPECT_EQ(bucket.Finalize(AggType::kTwa), v);
+  }
+}

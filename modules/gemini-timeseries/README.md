@@ -23,7 +23,7 @@ redis-cli TS.RANGE sensor:1 - + AGGREGATION avg 1000
 redis-cli TS.MRANGE - + WITHLABELS FILTER metric=temp GROUPBY region REDUCE avg
 ```
 
-## Supported Commands (18)
+## Supported Commands
 
 | Category | Commands |
 |---|---|
@@ -32,7 +32,7 @@ redis-cli TS.MRANGE - + WITHLABELS FILTER metric=temp GROUPBY region REDUCE avg
 | Single-Series Queries | `TS.GET [LATEST]`, `TS.RANGE`, `TS.REVRANGE` |
 | Multi-Series Queries | `TS.QUERYINDEX`, `TS.MGET [LATEST]`, `TS.MRANGE`, `TS.MREVRANGE` (`GROUPBY ... REDUCE ...`) |
 | Compaction Rules | `TS.CREATERULE`, `TS.DELETERULE` |
-| Internal AOF Replay | `TS.LOADCHUNK` |
+| Internal replay | `TS.LOADCHUNK` (AOF), `TS._MIGRATEOUT` (replication and AOF) |
 
 Late inserts, duplicate updates, and `TS.DEL` deletions rebuild affected compaction buckets
 from retained source samples (removing buckets that become empty and rebuilding the open
@@ -40,8 +40,31 @@ bucket when the tail moves). TWA also refreshes neighbouring buckets when interp
 endpoints change. Samples already evicted by retention cannot be reconstructed during a refresh.
 
 `TS.INFO` reports `totalSamples` as the visible sample count within retention (and `storedSamples`
-in `TS.INFO DEBUG` for physical chunk count). Under retention, `TS.DEL` prunes any already-expired
-prefix so deleting the tail never resurrects expired samples across chunk boundaries.
+in `TS.INFO DEBUG` for the physical sample count). `chunkCount` counts physical chunks.
+Deleting the tail or increasing/removing retention prunes the expired prefix first.
+Deleting a source range removes the corresponding closed buckets. Direct writes in
+gaps, at non-bucket timestamps or in the current open bucket are preserved.
+A manual overwrite at the timestamp of a closed bucket is still treated as
+the rule's output when that bucket is refreshed or deleted.
+
+### Persistence and upgrades
+
+This version reads v1 and v2 snapshots and AOF records. It writes v2 to distinguish
+an empty source key from an absent source and to preserve open aggregation state.
+AOF rewrite can split a large physical chunk across several `TS.LOADCHUNK` records.
+The reader reassembles its original bytes before appending it, preserving chunk
+boundaries and floating-point reduction order.
+
+Migrate the source and all destinations together when possible. For a split
+transfer, pause writes to the group until the last endpoint arrives. A source
+cannot flush a closed bucket to a destination on a different shard.
+
+During a split `MIGRATE`, the server propagates a deletion on the source shard.
+The module emits `TS._MIGRATEOUT` before that deletion so replicas and AOF replay
+preserve the remaining peer's links. Only replication and loading can run it.
+Upgrade replicas and migration targets before primaries. Older modules cannot
+read the new format or replay the migration command. Keep a pre-upgrade backup
+for rollback.
 
 Label queries omit keys the caller cannot read. This also applies to `TS.QUERYINDEX` and to source series before `GROUPBY` reduction.
 
@@ -66,7 +89,7 @@ on a compaction destination's `LATEST` value should `WATCH` both the destination
 | `geminitimeseries.duplicate-policy` | `block` | Default duplicate policy (`block`/`first`/`last`/`min`/`max`/`sum`) |
 | `geminitimeseries.ignore-max-time-diff` | `0` | Default `IGNORE` max timestamp difference (ms) |
 | `geminitimeseries.ignore-max-val-diff` | `0` | Default `IGNORE` max value difference |
-| `geminitimeseries.aof-chunk-bytes` | `65536` | Target maximum payload size per `TS.LOADCHUNK` during streaming AOF rewrite (chunks and metadata lists split to stay within this bound; only a single atomic metadata entry larger than this limit can exceed it) |
+| `geminitimeseries.aof-chunk-bytes` | `65536` | Target maximum payload size per `TS.LOADCHUNK` during streaming AOF rewrite (chunks and metadata lists are split to fit. One indivisible metadata entry plus its header may exceed the target) |
 
 ## Sparse series and memory
 

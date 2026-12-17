@@ -9,6 +9,7 @@ extern "C" {
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -30,9 +31,17 @@ namespace {
 // RENAME unlinks the overwritten target first, then the original key. Only
 // the latter keeps its bindings. MOVE never carries rules across databases.
 std::optional<RemovedSeries> renaming;
-std::unordered_set<std::string> g_migrating_keys;
-std::unordered_set<uint64_t> g_multi_clients;
-std::unordered_map<uint64_t, std::unordered_set<std::string>> g_multi_migrate_keys;
+// MIGRATE sends "del" notifications with the original key arguments. Match
+// the argument object, not its name: a transaction may DEL a key and then
+// issue MIGRATE for the same name. Hold arguments until execution/discard
+// so their addresses cannot be recycled by intervening commands.
+struct ReleaseArgument {
+  void operator()(RedisModuleString* arg) const { RedisModule_FreeString(nullptr, arg); }
+};
+using MigrationKeys =
+    std::unordered_map<RedisModuleString*, std::unique_ptr<RedisModuleString, ReleaseArgument>>;
+MigrationKeys g_migrating_keys;
+std::unordered_map<uint64_t, MigrationKeys> g_multi_migrate_keys;
 
 RedisModuleCtx* g_info_query_ctx = nullptr;
 
@@ -108,40 +117,30 @@ bool EqCaseMem(const char* p, size_t len, const char* lit) {
 
 void OnCommandFilter(RedisModuleCommandFilterCtx* fctx) {
   int argc = RedisModule_CommandFilterArgsCount(fctx);
-  if (argc <= 0) {
-    if (!g_migrating_keys.empty()) g_migrating_keys.clear();
-    return;
-  }
+  if (argc <= 0) return;
   RedisModuleString* cmd_arg = RedisModule_CommandFilterArgGet(fctx, 0);
-  if (!cmd_arg) {
-    if (!g_migrating_keys.empty()) g_migrating_keys.clear();
-    return;
-  }
+  if (!cmd_arg) return;
   size_t len = 0;
   const char* p = RedisModule_StringPtrLen(cmd_arg, &len);
   const uint64_t cid =
       RedisModule_CommandFilterGetClientId ? static_cast<uint64_t>(RedisModule_CommandFilterGetClientId(fctx)) : 0;
 
   if (len == 4 && EqCaseMem(p, len, "EXEC")) {
-    g_migrating_keys.clear();
-    g_multi_clients.erase(cid);
     auto it = g_multi_migrate_keys.find(cid);
     if (it != g_multi_migrate_keys.end()) {
-      g_migrating_keys = std::move(it->second);
+      g_migrating_keys.merge(it->second);
       g_multi_migrate_keys.erase(it);
     }
     return;
   }
 
-  if (!g_migrating_keys.empty()) g_migrating_keys.clear();
-
+  // Filters run on nested calls as well (e.g. EVAL before MIGRATE in
+  // EXEC). Leave unused arguments for the end-of-event-loop cleanup.
   if (len == 5 && EqCaseMem(p, len, "MULTI")) {
-    g_multi_clients.insert(cid);
-    g_multi_migrate_keys.erase(cid);
+    g_multi_migrate_keys.try_emplace(cid);
     return;
   }
-  if (len == 7 && EqCaseMem(p, len, "DISCARD")) {
-    g_multi_clients.erase(cid);
+  if (EqCaseMem(p, len, "DISCARD") || EqCaseMem(p, len, "RESET")) {
     g_multi_migrate_keys.erase(cid);
     return;
   }
@@ -168,23 +167,13 @@ void OnCommandFilter(RedisModuleCommandFilterCtx* fctx) {
   }
   if (is_copy) return;
 
-  auto& target = g_multi_clients.contains(cid) ? g_multi_migrate_keys[cid] : g_migrating_keys;
-  RedisModuleString* key_arg = RedisModule_CommandFilterArgGet(fctx, 3);
-  if (key_arg) {
-    size_t klen = 0;
-    const char* kp = RedisModule_StringPtrLen(key_arg, &klen);
-    if (klen > 0) {
-      target.emplace(kp, klen);
-    }
-  }
-  if (keys_idx >= 0) {
-    for (int j = keys_idx; j < argc; j++) {
-      RedisModuleString* ka = RedisModule_CommandFilterArgGet(fctx, j);
-      if (!ka) continue;
-      size_t klen = 0;
-      const char* kp = RedisModule_StringPtrLen(ka, &klen);
-      target.emplace(kp, klen);
-    }
+  auto it = g_multi_migrate_keys.find(cid);
+  auto& target = (it != g_multi_migrate_keys.end()) ? it->second : g_migrating_keys;
+  const int start = keys_idx >= 0 ? keys_idx : 3;
+  const int end = keys_idx >= 0 ? argc : 4;
+  for (int j = start; j < end; ++j) {
+    auto* arg = RedisModule_CommandFilterArgGet(fctx, j);
+    if (arg && !target.contains(arg)) target[arg].reset(RedisModule_HoldString(nullptr, arg));
   }
 }
 
@@ -192,7 +181,6 @@ void OnClientChangeEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint
   if (subevent != REDISMODULE_SUBEVENT_CLIENT_CHANGE_DISCONNECTED || !data) return;
   auto* ci = static_cast<RedisModuleClientInfo*>(data);
   const uint64_t cid = static_cast<uint64_t>(ci->id);
-  g_multi_clients.erase(cid);
   g_multi_migrate_keys.erase(cid);
 }
 
@@ -202,12 +190,27 @@ void OnEventLoopEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_
   }
 }
 
-bool IsCurrentCommandMigrate(RedisModuleCtx* ctx, const std::string& kname) {
-  if (g_migrating_keys.erase(kname) > 0) return true;
-  if (!RedisModule_GetCurrentCommandName) return false;
-  const char* cmd = RedisModule_GetCurrentCommandName(ctx);
-  if (!cmd) return false;
-  return EqCaseMem(cmd, std::strlen(cmd), "MIGRATE");
+// The server propagates a successful MIGRATE as DEL. On replay, forget
+// links only on the departing endpoint immediately before that DEL, so its
+// unlink callback leaves peers intact just as it did on the primary.
+constexpr char kMigrateOut[] = "TS._MIGRATEOUT";
+
+int ReplayMigrateOut(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+  if (argc != 2) return RedisModule_WrongArity(ctx);
+  const int flags = RedisModule_GetContextFlags(ctx);
+  if (!(flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING))) {
+    return RedisModule_ReplyWithError(ctx, "ERR TSDB: internal migration replay only");
+  }
+  auto* key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_WRITE | REDISMODULE_OPEN_KEY_NOEFFECTS);
+  if (key && RedisModule_ModuleTypeGetType(key) == TsModuleType) {
+    auto* ts = static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(key));
+    ts->ClearSourceKey();
+    ts->MutableRules().clear();
+  }
+  if (key) RedisModule_CloseKey(key);
+  // A replica also needs the marker in its own incremental AOF.
+  if (!(flags & REDISMODULE_CTX_FLAGS_LOADING)) RedisModule_ReplicateVerbatim(ctx);
+  return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 void SignalKeyModified(RedisModuleCtx* ctx, RedisModuleString* key_str) {
@@ -280,7 +283,7 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event, RedisModul
   const bool is_rename_from = (std::strcmp(event, "rename_from") == 0);
   const bool is_rename_to = (std::strcmp(event, "rename_to") == 0);
   const bool is_restore = (std::strcmp(event, "restore") == 0);
-  const bool is_migrate_del = (std::strcmp(event, "del") == 0) && IsCurrentCommandMigrate(ctx, kname);
+  const bool is_migrate_del = (std::strcmp(event, "del") == 0) && g_migrating_keys.erase(key) > 0;
 
   std::erase_if(removed_series, [&](RemovedSeries& old) {
     if (old.db != dbid) return false;
@@ -289,6 +292,7 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event, RedisModul
     } else if (is_migrate_del && old.name == kname) {
       // Split-batch slot MIGRATE deletes keys on the source shard one batch at a time;
       // preserve peer metadata on remaining keys so subsequent batches carry intact links.
+      RedisModule_Replicate(ctx, kMigrateOut, "s", key);
     } else if (is_restore && old.name == kname) {
       bool reconciled = false;
       WithSeries(ctx, kname, [&](TimeSeries& restored) {
@@ -567,7 +571,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     return REDISMODULE_ERR;
   }
 
-  if (RegisterTsCommands(ctx) != REDISMODULE_OK) {
+  if (RegisterTsCommands(ctx) != REDISMODULE_OK ||
+      RedisModule_CreateCommand(ctx, kMigrateOut, ReplayMigrateOut, "write deny-script", 1, 1, 1) != REDISMODULE_OK) {
     RedisModule_Log(ctx, "warning", "Failed to register TimeSeries commands");
     return REDISMODULE_ERR;
   }

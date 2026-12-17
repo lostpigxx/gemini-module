@@ -162,7 +162,7 @@ TEST(TsSeriesTest, DeleteRangeRefreshesCompactionClosedOpenAndTwaNeighbors) {
     for (const auto& fl : ups) {
       TimeSeries* dst = (fl.dest_key == "d_sum") ? dst_sum : dst_twa;
       if (fl.is_delete) {
-        dst->DeleteRange(fl.bucket_ts, fl.delete_end_ts);
+        dst->DeleteRange(fl.bucket_ts, fl.delete_end_ts, nullptr, &fl);
       } else {
         dst->AddSample(fl.bucket_ts, fl.value, DuplicatePolicy::kLast);
       }
@@ -223,6 +223,76 @@ TEST(TsSeriesTest, DeleteRangeRefreshesCompactionClosedOpenAndTwaNeighbors) {
   TimeSeries::Destroy(src);
   TimeSeries::Destroy(dst_sum);
   TimeSeries::Destroy(dst_twa);
+}
+
+TEST(TsSeriesTest, DeleteOnlyRemovesPreviouslyClosedBucketsWithSourceSamples) {
+  for (auto enc : {ChunkEncoding::kUncompressed, ChunkEncoding::kCompressed}) {
+    TimeSeriesOptions opts;
+    opts.encoding = enc;
+    opts.chunk_size_bytes = 48;
+    auto* src = TimeSeries::Create(opts);
+    auto* dst = TimeSeries::Create(opts);
+    dst->SetSourceKey("s");
+    ASSERT_TRUE(src->AddRule("d", AggType::kSum, 10, 0));
+    ASSERT_TRUE(src->AddRule("d2", AggType::kMax, 10, 0));
+    std::vector<CompactionFlush> updates;
+    for (int t : {1, 2, 21, 22, 31, 41, 51}) {
+      ASSERT_EQ(src->AddSample(t, 1, DuplicatePolicy::kDefault, &updates), AddStatus::kOk);
+    }
+    for (const auto& fl : updates) {
+      if (fl.dest_key == "d") ASSERT_EQ(dst->AddSample(fl.bucket_ts, fl.value, DuplicatePolicy::kLast), AddStatus::kOk);
+    }
+    // Direct writes in gaps, at non-aligned timestamps, and at the still-open bucket.
+    for (int t : {5, 10, 25, 35, 50}) {
+      ASSERT_EQ(dst->AddSample(t, 99, DuplicatePolicy::kDefault), AddStatus::kOk);
+    }
+    updates.clear();
+    ASSERT_EQ(src->DeleteRange(1, 51, &updates), 7U);
+    ASSERT_EQ(updates.size(), 2U);
+    EXPECT_EQ(updates[0].deleted_timestamps, updates[1].deleted_timestamps);
+    const auto& fl = updates[0];
+    ASSERT_TRUE(fl.is_delete);
+    EXPECT_EQ(dst->DeleteRange(fl.bucket_ts, fl.delete_end_ts, nullptr, &fl), 4U);
+    EXPECT_EQ(dst->TotalSamples(), 5U);
+    for (int t : {5, 10, 25, 35, 50}) EXPECT_EQ(dst->DeleteRange(t, t), 1U);
+    TimeSeries::Destroy(dst);
+    TimeSeries::Destroy(src);
+  }
+}
+
+TEST(TsSeriesTest, DeletingHistoricalDataDoesNotStartDormantRule) {
+  auto* src = TimeSeries::Create({});
+  ASSERT_EQ(src->AddSample(1, 2, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_EQ(src->AddSample(11, 3, DuplicatePolicy::kDefault), AddStatus::kOk);
+  ASSERT_TRUE(src->AddRule("d", AggType::kSum, 10, 0));
+  std::vector<CompactionFlush> updates;
+  ASSERT_EQ(src->DeleteRange(1, 1, &updates), 1U);
+  EXPECT_TRUE(updates.empty());
+  EXPECT_FALSE(src->FindRuleTo("d")->has_open_bucket);
+  TimeSeries::Destroy(src);
+}
+
+TEST(TsSeriesTest, TwaDeletionLeavesUnaffectedInterpolationEndpointsIntact) {
+  TimeSeriesOptions opts;
+  opts.retention_ms = 25;
+  auto* src = TimeSeries::Create(opts);
+  ASSERT_TRUE(src->AddRule("d", AggType::kTwa, 10, 0));
+  std::vector<CompactionFlush> updates;
+  for (int t : {1, 6, 11, 15, 19, 25, 31}) {
+    ASSERT_EQ(src->AddSample(t, t, DuplicatePolicy::kDefault, &updates), AddStatus::kOk);
+  }
+  // Rebuilding bucket 0 would lose the now expired t=1 sample.
+  updates.clear();
+  ASSERT_EQ(src->DeleteRange(15, 15, &updates), 1U);
+  ASSERT_EQ(updates.size(), 1U);
+  EXPECT_EQ(updates[0].bucket_ts, 10);
+  EXPECT_FALSE(updates[0].is_delete);
+  updates.clear();
+  ASSERT_EQ(src->DeleteRange(11, 11, &updates), 1U);
+  ASSERT_EQ(updates.size(), 2U);
+  EXPECT_EQ(updates[1].bucket_ts, 0);
+  EXPECT_FALSE(updates[1].is_delete);
+  TimeSeries::Destroy(src);
 }
 
 TEST(TsSeriesTest, RetentionVisibleSamplesAndNoResurrectionAcrossEncodings) {

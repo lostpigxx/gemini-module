@@ -827,6 +827,11 @@ test "Issue #106 P2 #6/#7/#8/#9/#10/#11: GROUPBY EMPTY, retention totalSamples, 
       assert_eq [dict get [redis_command $fd TS.INFO $k] totalSamples] 1 "$k pre-del totalSamples"
       assert_eq [redis_command $fd TS.DEL $k 20 20] 1 "$k del tail"
       assert_eq [redis_command $fd TS.RANGE $k - +] {} "$k post-del empty"
+      redis_command $fd TS.MADD $k 1 11 $k 2 12 $k 3 13 $k 20 20
+      redis_command $fd TS.ALTER $k RETENTION 100
+      assert_eq [dict get [redis_command $fd TS.INFO $k DEBUG] storedSamples] 1
+      redis_command $fd TS.ALTER $k RETENTION 0
+      assert_eq [redis_command $fd TS.RANGE $k - +] {{20 20}} "$k expired prefix after ALTER"
     }
   }
 
@@ -877,6 +882,20 @@ test "Issue #106 P2 #12: WATCH notices peer rule changes and ignores no-op write
   redis_command $fd TS.CREATE w:s
   redis_command $fd TS.CREATE w:d
   redis_command $fd TS.CREATERULE w:s w:d AGGREGATION sum 10
+
+  # A failed command cannot replicate a repair of a one-sided RESTORE link.
+  redis_command $fd RESTORE w:orphan 0 [redis_command $fd DUMP w:d]
+  assert_eq [dict get [redis_command $fd TS.INFO w:orphan] sourceKey] w:s
+  redis_command $fd WATCH w:orphan
+  assert_eq [catch {redis_command $fdb TS.CREATERULE w:orphan w:d AGGREGATION sum 10} err] 1
+  assert_eq [string match "*already has a src rule*" $err] 1
+  redis_command $fd MULTI
+  redis_command $fd PING
+  assert_eq [redis_command $fd EXEC] {PONG}
+  assert_eq [dict get [redis_command $fd TS.INFO w:orphan] sourceKey] w:s
+  redis_command $fd TS.CREATE w:fresh
+  assert_eq [redis_command $fd TS.CREATERULE w:orphan w:fresh AGGREGATION sum 10] OK
+  assert_eq [dict get [redis_command $fd TS.INFO w:orphan] sourceKey] "(nil)"
 
   # Watch dest, rename source -> EXEC must abort (nil)
   redis_command $fd WATCH w:d
