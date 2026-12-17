@@ -1,8 +1,31 @@
 """Own a foreground Redis/Valkey child and the exact connection verified at startup."""
+from contextlib import contextmanager
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
+
+
+@contextmanager
+def startup_deadline(port, seconds):
+    """Startup runs on the main thread. Interrupt even a partial HELLO or INFO."""
+    deadline = time.monotonic() + seconds
+
+    def expired(*_):
+        raise TimeoutError(f"Server on port {port} exceeded {seconds}s startup deadline")
+
+    if signal.getitimer(signal.ITIMER_REAL)[0]:
+        raise RuntimeError("Cannot replace an active startup timer")
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield deadline
+        if time.monotonic() >= deadline:
+            expired()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 class SoakServer:
@@ -30,18 +53,23 @@ class SoakServer:
 
     def connect(self, timeout=0):
         """Only startup may wait for bind/loading. Each worker verifies its own socket."""
-        deadline = time.monotonic() + timeout
+        if not timeout:
+            return self._connect(None)
+        with startup_deadline(self.port, timeout) as deadline:
+            return self._connect(deadline)
+
+    def _connect(self, deadline):
         while True:
             self.require_running()
             try:
                 client = self.factory("127.0.0.1", self.port)
             except ConnectionRefusedError:
-                if not timeout:
+                if deadline is None:
                     raise
             else:
                 try:
                     previous = client.sock.gettimeout()
-                    if timeout:
+                    if deadline is not None:
                         client.sock.settimeout(max(0.001, deadline - time.monotonic()))
                     info = client.cmd("INFO", "server", "persistence")
                     fields = dict(line.split(":", 1) for line in info.splitlines() if ":" in line)
@@ -52,11 +80,11 @@ class SoakServer:
                         if client.cmd("PING") != "PONG":
                             raise RuntimeError(f"Server {self.proc.pid} did not answer PING")
                         self.require_running()
-                        if timeout and time.monotonic() >= deadline:
+                        if deadline is not None and time.monotonic() >= deadline:
                             raise TimeoutError(f"Late readiness reply from pid {self.proc.pid}")
                         client.sock.settimeout(previous)
                         return client
-                    if fields.get("loading") != "1" or not timeout:
+                    if fields.get("loading") != "1" or deadline is None:
                         raise RuntimeError(f"Unexpected loading state from pid {actual}: {fields.get('loading')}")
                 except BaseException:
                     client.close()
@@ -109,3 +137,15 @@ class SoakServer:
             raise
         self.client.close()
         self.client = None
+
+
+def stop_servers(servers):
+    """Stop every owned process even if an earlier one crashed."""
+    failures = []
+    for server in servers:
+        try:
+            server.stop()
+        except Exception as exc:
+            failures.append(f"pid={server.proc.pid}: {exc!r}")
+    if failures:
+        raise RuntimeError(f"Cluster shutdown failures: {failures}")

@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-from persistence import wait_persistence
+from persistence import rewrite_aof, wait_persistence
 from soak_server import SoakServer
 from soak_resp import read_bulk, resp_length, split_header
 
@@ -145,6 +145,7 @@ def main():
 
     errors = []
     ops_total = [0]
+    renewals = [0] * num_workers
     ops_lock = threading.Lock()
     stop_evt = threading.Event()
     keys = [f"soak:rl:{i}" for i in range(12)]
@@ -172,28 +173,32 @@ def main():
                 while not stop_evt.is_set():
                     k = rng.choice(keys)
                     op = rng.randint(0, 19)
+                    expires_at = None
                     try:
                         if op < 8:
                             seq += 1
                             lid = f"w{wid}_{seq}"
+                            ttl = rng.randint(200, 3000)
+                            issued = time.time_ns() // 1000000
                             res = c.cmd(
-                                "RL.ACQUIRE", k, "LEASE", lid, "TTL", str(rng.randint(200, 3000)),
+                                "RL.ACQUIRE", k, "LEASE", lid, "TTL", str(ttl),
                                 "COST", "rpm", "1", "tpm", str(rng.randint(100, 4000)), "win", "1", "conc", "1",
                             )
                             if kv_get(res, "allowed") == 1:
-                                local_leases.append((k, lid))
+                                local_leases.append((k, lid, issued + ttl))
                         elif op < 13 and local_leases:
-                            lk, lid = local_leases.pop(rng.randrange(len(local_leases)))
+                            lk, lid, expires_at = local_leases.pop(rng.randrange(len(local_leases)))
                             if rng.random() < 0.7:
                                 c.cmd("RL.SETTLE", lk, lid, "ACTUAL", "tpm", str(rng.randint(0, 5000)))
                             else:
                                 c.cmd("RL.RELEASE", lk, lid, *(["REFUND_ALL"] if rng.random() < 0.5 else []))
                         elif op < 15 and local_leases:
-                            lk, lid = rng.choice(local_leases)
-                            try:
-                                c.cmd("RL.RENEW", lk, lid, "TTL", "2000")
-                            except RespError:
-                                pass
+                            idx = rng.randrange(len(local_leases))
+                            lk, lid, expires_at = local_leases[idx]
+                            expires = c.cmd("RL.RENEW", lk, lid, "TTL", "2000")
+                            assert isinstance(expires, int) and expires > 0, expires
+                            local_leases[idx] = (lk, lid, expires)
+                            renewals[wid] += 1
                         elif op < 17:
                             c.cmd("RL.PEEK", k, "COST", "rpm", "1", "conc", "1")
                         elif op == 17:
@@ -206,10 +211,11 @@ def main():
                             c.cmd("COPY", k, f"soak:copy:{wid}", "REPLACE")
                             c.cmd("UNLINK", f"soak:copy:{wid}")
                     except RespError as e:
-                        # Expected transient errors under heavy concurrency (e.g. lease expired/not found)
-                        msg = str(e)
-                        if "not found" not in msg and "expired" not in msg and "already active" not in msg:
+                        # An allowed lease cannot disappear before even the earliest possible expiry.
+                        if (expires_at is None or time.time_ns() // 1000000 < expires_at or
+                                str(e) not in ("ERR lease id not found", "ERR lease already expired")):
                             raise
+                        continue
                     local_ops += 1
             except Exception as e:
                 errors.append(f"worker {wid}: {e!r}")
@@ -228,8 +234,7 @@ def main():
             bg_c = server.client
             while time.time() < t_end and not errors:
                 time.sleep(min(2.0, max(0.1, t_end - time.time())))
-                wait_persistence(bg_c, "aof", 5)
-                bg_c.cmd("BGREWRITEAOF")
+                rewrite_aof(bg_c, 5)
         finally:
             stop_evt.set()
             for t in threads:
@@ -239,6 +244,7 @@ def main():
 
         # Wait for any in-flight AOF rewrite, record digests, restart with AOF and verify exact match
         assert ops_total[0] > 0
+        assert sum(renewals) > 0, "No successful RL.RENEW"
         wait_persistence(bg_c, "aof", 5)
         aof_dir = Path(workdir) / "appendonlydir"
         manifest = (aof_dir / "appendonly.aof.manifest").read_text().splitlines()

@@ -21,7 +21,7 @@ import redis
 import search_soak_test as search
 from cluster_helpers import cluster_ports, paused_node
 from linux_combined_chaos_test import expected_read_error, verify_write_recovery, write_live_hash
-from persistence import wait_persistence
+from persistence import rewrite_aof, wait_persistence
 from soak_server import SoakServer
 
 
@@ -50,14 +50,69 @@ class RunnerTest(unittest.TestCase):
                 if args == ("CONFIG", "GET", setting):
                     return config
                 if args == ("INFO", "persistence"):
-                    return ("rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n"
-                            "aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok")
+                    return self.idle_info(events.count(("BGREWRITEAOF",)))
+                if args == ("BGREWRITEAOF",):
+                    return "Background append only file rewriting started"
+                return "OK"
 
             admin.cmd.side_effect = command
             bitmap.start_maintenance(admin, "BGREWRITEAOF", final_snapshot=True)
-            self.assertEqual(events, [("CONFIG", "GET", setting), ("CONFIG", "SET", setting, 0),
-                                      ("INFO", "persistence"), ("INFO", "persistence"), ("SAVE",),
-                                      ("BGREWRITEAOF",), ("CONFIG", "SET", setting, "75")])
+            info = ("INFO", "persistence")
+            self.assertEqual(events, [info, ("CONFIG", "GET", setting), ("CONFIG", "SET", setting, 0),
+                                      info, ("SAVE",), ("BGREWRITEAOF",), info, ("CONFIG", "SET", setting, "75")])
+
+    @staticmethod
+    def idle_info(count):
+        return ("rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n"
+                "aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\n"
+                f"aof_last_bgrewrite_status:ok\r\naof_rewrites:{count}\r\n")
+
+    def test_rewrite_requires_new_successful_child(self):
+        started = "Background append only file rewriting started"
+        for reply, final, reason in (
+            ("PONG", self.idle_info(5), "did not start"),
+            (started, self.idle_info(4), "Expected one"),
+            (started, self.idle_info(6), "Expected one"),
+            (started, self.idle_info("+5"), "Bad aof_rewrites"),
+            (started, self.idle_info(5).replace("rewrite_status:ok", "rewrite_status:err"), "status failed"),
+        ):
+            with self.subTest(reply=reply, final=final):
+                client = Mock()
+                client.cmd.side_effect = [["auto-aof-rewrite-percentage", "75"], "OK", self.idle_info(4), reply, final]
+                with self.assertRaisesRegex(AssertionError, reason):
+                    rewrite_aof(client, 1)
+
+    def test_startup_deadline_covers_partial_info_and_hello(self):
+        previous = signal.getsignal(signal.SIGALRM)
+        for module in (json_soak, search, bitmap):
+            sock, peer = socket.socketpair()
+            with self.subTest(module=module.__name__), sock, peer, tempfile.TemporaryDirectory() as directory, \
+                    patch("soak_server.subprocess.Popen") as spawn, patch.object(socket, "create_connection",
+                                                                              return_value=sock):
+                spawn.return_value.poll.return_value = None
+                sock.settimeout(2)
+                peer.sendall(b"$123\r\nx")
+                stop = threading.Event()
+
+                def drip():
+                    while not stop.wait(0.02):
+                        try:
+                            peer.sendall(b"x")
+                        except OSError:
+                            break
+
+                thread = threading.Thread(target=drip)
+                thread.start()
+                try:
+                    with self.assertRaisesRegex(TimeoutError, "startup deadline"):
+                        SoakServer(["redis-server"], 1234, directory, module.RespClient, 0.15)
+                finally:
+                    stop.set()
+                    thread.join()
+                self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+                spawn.return_value.kill.assert_called_once()
+                spawn.return_value.wait.assert_called_once()
 
     def test_unexpected_chaos_errors_fail_even_during_election(self):
         shards = {"01234567"}

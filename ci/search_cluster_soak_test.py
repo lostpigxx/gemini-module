@@ -27,7 +27,7 @@ import time
 from cluster_helpers import cluster_ports
 
 import redis
-from redis.cluster import RedisCluster
+from cluster_servers import cluster_client, node_clients, start_node, stop_nodes
 from redis.exceptions import ResponseError
 
 
@@ -51,23 +51,11 @@ def start_cluster_node(port: int, modules: list[str], node_dir: str) -> subproce
     ]
     for m in modules:
         cmd.extend(["--loadmodule", os.path.abspath(m)])
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    deadline = time.time() + 10.0
-    while time.time() < deadline:
-        try:
-            c = redis.Redis(host="127.0.0.1", port=port)
-            if c.ping():
-                c.close()
-                return proc
-        except Exception:
-            time.sleep(0.1)
-    proc.terminate()
-    out, err = proc.communicate(timeout=5)
-    raise RuntimeError(f"Cluster node on {port} failed:\n{out.decode()}\n{err.decode()}")
+    return start_node(cmd, port, node_dir)
 
 
 def setup_3node_cluster(ports: list[int]) -> list[redis.Redis]:
-    clients = [redis.Redis(host="127.0.0.1", port=p, decode_responses=True, protocol=2) for p in ports]
+    clients = node_clients(ports, decode_responses=True, protocol=2)
     ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
     for c, (lo, hi) in zip(clients, ranges):
         c.execute_command("CLUSTER", "ADDSLOTS", *range(lo, hi + 1))
@@ -153,9 +141,9 @@ def main() -> int:
         for i, p in enumerate(ports):
             procs.append(start_cluster_node(p, modules, os.path.join(workdir, f"n{i}")))
         nodes = setup_3node_cluster(ports)
-        nodes_raw = [redis.Redis(host="127.0.0.1", port=p, decode_responses=False, protocol=2) for p in ports]
-        rc = RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
-        rc_raw = RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=False, protocol=2)
+        nodes_raw = node_clients(ports, decode_responses=False, protocol=2)
+        rc = cluster_client(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
+        rc_raw = cluster_client(host="127.0.0.1", port=ports[0], decode_responses=False, protocol=2)
         node_ids = [n.execute_command("CLUSTER", "MYID") for n in nodes]
 
         print(f"gemini-search cluster soak test: 3 nodes, ports={ports}, duration={duration}s")
@@ -372,31 +360,24 @@ def main() -> int:
         mem_final = total_cluster_memory_bytes(nodes)
         mem_delta_mb = (mem_final - (mem_baseline or mem_final)) / (1024.0 * 1024.0)
         assert mem_delta_mb < 25.0, f"Excessive cluster memory growth during soak: +{mem_delta_mb:.2f} MB"
-
-        total_ops = sum(ops.values())
-        print(
-            f"PASS: gemini-search cluster soak ({duration}s, {total_ops} ops, "
-            f"ops={ops}, live_hash={len(live_hash)}, live_json={len(live_json)}, "
-            f"mem_delta={mem_delta_mb:+.2f} MB)"
-        )
-        return 0
     finally:
-        if rc_raw:
-            rc_raw.close()
-        if rc:
-            rc.close()
-        for nr in nodes_raw:
-            nr.close()
-        for n in nodes:
-            n.close()
-        for p in procs:
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            stop_nodes(procs)
+        finally:
+            if rc_raw:
+                rc_raw.close()
+            if rc:
+                rc.close()
+            for c in nodes_raw + nodes:
+                c.close()
+            shutil.rmtree(workdir, ignore_errors=True)
+    total_ops = sum(ops.values())
+    print(
+        f"PASS: gemini-search cluster soak ({duration}s, {total_ops} ops, "
+        f"ops={ops}, live_hash={len(live_hash)}, live_json={len(live_json)}, "
+        f"mem_delta={mem_delta_mb:+.2f} MB)"
+    )
+    return 0
 
 
 if __name__ == "__main__":

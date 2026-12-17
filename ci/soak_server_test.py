@@ -1,4 +1,4 @@
-"""Real negative controls for the Python RDB restart tests, with disposable servers only."""
+"""Real negative controls for soak and cluster tests, with disposable servers only."""
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -11,7 +11,13 @@ from unittest.mock import patch
 
 import bloom_soak_test as bloom
 import json_soak_test as json_soak
+import queue_soak_test as queue
+import ratelimit_soak_test as ratelimit
+import search_cluster_soak_test as cluster
 import search_soak_test as search
+from cluster_helpers import cluster_ports
+from cluster_servers import cluster_client, node_client, start_node, stop_nodes
+from soak_server import SoakServer
 
 
 class SoakServerTest(unittest.TestCase):
@@ -44,6 +50,69 @@ class SoakServerTest(unittest.TestCase):
             finally:
                 if owner.client is not None:
                     owner.abort()
+
+    def test_cluster_collision_does_not_assign_slots(self):
+        ports = cluster_ports(3)
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            port = ports[0]
+            owner = SoakServer(["redis-server", "--port", str(port), "--dir", directory, "--save", "",
+                                "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf",
+                                "--loadmodule", self.json_path, "--loadmodule", self.search_path],
+                               port, directory, search.RespClient, 10)
+            stack.callback(owner.stop)
+            with patch.object(cluster, "cluster_ports", return_value=ports), \
+                    patch.object(sys, "argv", ["cluster", self.json_path, self.search_path]):
+                with self.assertRaisesRegex(RuntimeError, "exited at startup|belongs to pid|No live test process"):
+                    cluster.main()
+            self.assertIsNone(owner.proc.poll())
+            self.assertEqual(owner.client.cmd("DBSIZE"), 0)
+            info = owner.client.cmd("CLUSTER", "INFO").splitlines()
+            self.assertIn("cluster_slots_assigned:0", info)
+            self.assertIn("cluster_known_nodes:1", info)
+
+    def test_cluster_pool_rechecks_pid_and_reports_dead_node(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            port, other = cluster_ports(2)
+            procs = []
+            stack.callback(stop_nodes, procs)
+            for p in (port, other):
+                node_dir = Path(directory) / str(p)
+                node_dir.mkdir()
+                procs.append(cluster.start_cluster_node(p, [], str(node_dir)))
+            client = node_client(host="127.0.0.1", port=port, protocol=2)
+            stack.callback(client.close)
+            client.execute_command("CLUSTER", "ADDSLOTS", *range(16384))
+            routed = cluster_client(host="127.0.0.1", port=port, protocol=2)
+            stack.callback(routed.close)
+            primary = routed.get_node_from_key("sentinel")
+            self.assertEqual(primary.port, port)
+            procs[0].kill()
+            self.assertEqual(procs[0].wait(timeout=5), -signal.SIGKILL)
+            replacement = search.start_redis(self.search_path, port, directory)
+            stack.callback(replacement.stop)
+            client.connection_pool.disconnect()
+            with self.assertRaisesRegex(RuntimeError, "No live test process"):
+                client.set("sentinel", "unexpected")
+            primary.redis_connection.connection_pool.disconnect()
+            with self.assertRaisesRegex(RuntimeError, "No live test process"):
+                routed.set("sentinel", "unexpected")
+            self.assertEqual(replacement.client.cmd("DBSIZE"), 0)
+            with self.assertRaisesRegex(RuntimeError, "exited unexpectedly: -9"):
+                stop_nodes(procs)
+            self.assertEqual(procs[1].returncode, 0)
+
+    def test_unknown_lease_commands_fail_soak(self):
+        for module, name, target in ((queue, "queue", "Q.ACK"), (ratelimit, "ratelimit", "RL.RENEW")):
+            command = module.RespClient.cmd
+
+            def inject(client, op, *args):
+                return command(client, "INVALID_FOR_SOAK_TEST" if op == target else op, *args)
+
+            path = str(self.build / f"gemini_{name}.so")
+            with self.subTest(command=target), patch.dict(os.environ, SOAK_DURATION_SEC="1"), \
+                    patch.object(sys, "argv", ["soak", path]), patch.object(module.RespClient, "cmd", inject):
+                with self.assertRaisesRegex(AssertionError, "unknown command"):
+                    module.main()
 
     def test_bloom_cannot_reconnect_to_replacement(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:

@@ -429,7 +429,8 @@ test_assert "TOPK AOF rewrite and reload via TOPK.LOADCHUNK (single & multi chun
     BloomAof::assert_aof_chunks $aof_dir TOPK.LOADCHUNK topk_small 1 3
     BloomAof::assert_aof_chunks $aof_dir TOPK.LOADCHUNK topk_large 3 4
 
-    redis_command $afd DEBUG LOADAOF
+    if {[redis_command $afd DEBUG LOADAOF] ne "OK"} { error "DEBUG LOADAOF failed" }
+    set afd [BloomAof::RestartTestServer $aof_port]
     set q1 [redis_command $afd TOPK.QUERY topk_small itemA]
     set q2 [redis_command $afd TOPK.QUERY topk_large heavy]
   }

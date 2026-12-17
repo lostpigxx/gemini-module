@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 
-from persistence import wait_persistence
+from persistence import rewrite_aof, wait_persistence
 from soak_server import SoakServer
 from soak_resp import read_bulk, resp_length, split_header
 
@@ -137,7 +137,7 @@ def main():
     server = None
     errors = []
     stop_event = threading.Event()
-    ops_count = {"enq": 0, "deq": 0, "ack": 0, "nack": 0, "dags": 0}
+    ops_count = {"enq": 0, "deq": 0, "ack": 0, "nack": 0, "renew": 0, "dags": 0}
     lock = threading.Lock()
     queues = [f"soak_q:{i}" for i in range(4)]
 
@@ -168,8 +168,9 @@ def main():
                                   "ON_DEP_FAIL", rng.choice(["FAIL", "IGNORE"]), "LEASE_TTL", "200")
                             with lock:
                                 ops_count["dags"] += 1
-                        except RespError:
-                            pass
+                        except RespError as exc:
+                            if str(exc) != "ERR dependency job not found":
+                                raise
             except Exception as e:
                 errors.append(f"producer-{tid}: {e}")
             finally:
@@ -193,24 +194,34 @@ def main():
                         r = rng.random()
                         try:
                             if r < 0.72:
-                                c.cmd("Q.ACK", q, j["id"], "LEASE", j["lease_id"], "RESULT", "ok")
+                                reply = c.cmd("Q.ACK", q, j["id"], "LEASE", j["lease_id"], "RESULT", "ok")
+                                assert kv_to_dict(reply)["ok"] == 1, reply
                                 with lock:
                                     ops_count["ack"] += 1
                             elif r < 0.86:
-                                c.cmd("Q.NACK", q, j["id"], "LEASE", j["lease_id"], "ERROR", "flaky")
+                                reply = c.cmd("Q.NACK", q, j["id"], "LEASE", j["lease_id"], "ERROR", "flaky")
+                                assert kv_to_dict(reply)["state"] in ("READY", "DELAYED", "DEAD"), reply
                                 with lock:
                                     ops_count["nack"] += 1
                             elif r < 0.93:
-                                c.cmd("Q.RENEW", q, j["id"], "LEASE", j["lease_id"], "TTL", "120")
-                                c.cmd("Q.ACK", q, j["id"], "LEASE", j["lease_id"])
+                                expires = c.cmd("Q.RENEW", q, j["id"], "LEASE", j["lease_id"], "TTL", "120")
+                                assert isinstance(expires, int) and expires > 0, expires
+                                j["lease_expire_at_ms"] = expires
+                                with lock:
+                                    ops_count["renew"] += 1
+                                reply = c.cmd("Q.ACK", q, j["id"], "LEASE", j["lease_id"])
+                                assert kv_to_dict(reply)["ok"] == 1, reply
                                 with lock:
                                     ops_count["ack"] += 1
                             else:
                                 # Let lease expire naturally to stress timer reclaim
                                 pass
-                        except RespError:
-                            # Lease may have expired under heavy load; expected
-                            pass
+                        except RespError as exc:
+                            # The foreground server shares this host's wall clock.
+                            stale = ("ERR job not found", "ERR invalid job state for operation",
+                                     "ERR lease id mismatch")
+                            if str(exc) not in stale or time.time_ns() // 1000000 < j["lease_expire_at_ms"]:
+                                raise
             except Exception as e:
                 errors.append(f"consumer-{tid}: {e}")
             finally:
@@ -229,8 +240,7 @@ def main():
                     c.cmd("Q.DLQ.PURGE", q, "COUNT", "5")
                     c.cmd("Q.INFO", q)
                     if rewrites < 2 and rng.random() < 0.2:
-                        wait_persistence(c, "aof", 5)
-                        c.cmd("BGREWRITEAOF")
+                        rewrite_aof(c, 5)
                         rewrites += 1
                     time.sleep(0.3)
             except Exception as e:
@@ -250,10 +260,10 @@ def main():
         for t in threads:
             t.join(timeout=10)
             assert not t.is_alive(), f"Stuck worker: {t.name}"
-        assert ops_count["enq"] and ops_count["deq"], ops_count
 
         if errors:
             raise AssertionError(f"Soak errors: {errors[:5]}")
+        assert all(ops_count.values()), ops_count
 
         # Quiesce background timer & verify AOF reload parity
         c = server.client
@@ -263,8 +273,7 @@ def main():
         # Pause all queues and let remaining active/delayed settle or flush with BGREWRITEAOF
         c.cmd("CONFIG", "SET", "GeminiQueue.tick-interval-ms", "10000")
         time.sleep(0.1)
-        c.cmd("BGREWRITEAOF")
-        wait_persistence(c, "aof", 5)
+        rewrite_aof(c, 5)
 
         digests = {q: c.cmd("DEBUG", "DIGEST-VALUE", q) for q in queues}
         info_mod = c.cmd("INFO", "GeminiQueue")

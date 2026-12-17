@@ -14,12 +14,12 @@ Usage:
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 
 from cluster_helpers import cluster_ports
+from soak_server import SoakServer, stop_servers
 
 
 class RespError(Exception):
@@ -94,20 +94,6 @@ class RespClient:
         return self._read_reply()
 
 
-def wait_ping(port, timeout=10.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return
-            c.close()
-        except Exception:
-            time.sleep(0.05)
-    raise RuntimeError(f"Node on port {port} did not respond to PING")
-
-
 def route_cmd(clients_by_port, start_port, *args):
     port = start_port
     for _ in range(5):
@@ -132,34 +118,26 @@ def main():
     redis_bin = os.environ.get("REDIS_SERVER_BIN", "redis-server")
     ports = cluster_ports(3)
     workdir = tempfile.mkdtemp(prefix="gemini_ts_cluster_")
-    procs = []
-    clients = {}
+    servers = []
 
     try:
         for idx, p in enumerate(ports):
             ndir = os.path.join(workdir, f"node{idx}")
             os.makedirs(ndir, exist_ok=True)
-            proc = subprocess.Popen(
-                [
-                    redis_bin,
-                    "--port", str(p),
-                    "--dir", ndir,
-                    "--cluster-enabled", "yes",
-                    "--cluster-config-file", f"nodes-{p}.conf",
-                    "--cluster-node-timeout", "3000",
-                    "--save", "",
-                    "--appendonly", "no",
-                    "--enable-debug-command", "yes",
-                    "--loadmodule", so_path,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            procs.append(proc)
-
-        for p in ports:
-            wait_ping(p)
-            clients[p] = RespClient("127.0.0.1", p)
+            cmd = [
+                redis_bin,
+                "--port", str(p),
+                "--dir", ndir,
+                "--cluster-enabled", "yes",
+                "--cluster-config-file", f"nodes-{p}.conf",
+                "--cluster-node-timeout", "3000",
+                "--save", "",
+                "--appendonly", "no",
+                "--enable-debug-command", "yes",
+                "--loadmodule", so_path,
+            ]
+            servers.append(SoakServer(cmd, p, ndir, RespClient, 10, stop_timeout=3))
+        clients = {server.port: server.client for server in servers}
 
         # Assign slots across 3 nodes
         ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
@@ -227,20 +205,13 @@ def main():
         # Verify LabelIndex updated on both src (removed) and dst (indexed via RESTORE)
         assert clients[src_port].cmd("TS.QUERYINDEX", "mig=yes") == []
         assert clients[dst_port].cmd("TS.QUERYINDEX", "mig=yes") == [mig_key]
-
-        print("PASS: gemini-timeseries 3-node Cluster test (routing, CROSSSLOT, rules, live MIGRATE)")
-        return 0
     finally:
-        for c in clients.values():
-            c.close()
-        for proc in procs:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        shutil.rmtree(workdir, ignore_errors=True)
-
+        try:
+            stop_servers(servers)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+    print("PASS: gemini-timeseries 3-node Cluster test (routing, CROSSSLOT, rules, live MIGRATE)")
+    return 0
 
 if __name__ == "__main__":
     sys.exit(main())

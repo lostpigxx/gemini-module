@@ -567,7 +567,8 @@ test_assert "TDIGEST AOF rewrite and reload via TDIGEST.LOADCHUNK" {
     BloomAof::RewriteAof $afd 5000
     BloomAof::assert_aof_chunks $aof_dir TDIGEST.LOADCHUNK td_aof 1 3
 
-    redis_command $afd DEBUG LOADAOF
+    if {[redis_command $afd DEBUG LOADAOF] ne "OK"} { error "DEBUG LOADAOF failed" }
+    set afd [BloomAof::RestartTestServer $aof_port]
     set lo [redis_command $afd TDIGEST.MIN td_aof]
     set hi [redis_command $afd TDIGEST.MAX td_aof]
   }

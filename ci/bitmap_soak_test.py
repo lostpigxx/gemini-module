@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 
-from persistence import wait_persistence
+from persistence import rewrite_aof, wait_persistence
 from soak_server import SoakServer
 from soak_resp import read_bulk, resp_length, split_header
 
@@ -194,8 +194,11 @@ def check_workers(errors, op_counts):
 
 
 def start_maintenance(admin, command, *, final_snapshot=False):
+    if command == "BGREWRITEAOF":
+        wait_persistence(admin, "rdb", 15)
+        return rewrite_aof(admin, 15, snapshot=final_snapshot)
     # A size-triggered rewrite can start between the last idle INFO and
-    # BGREWRITEAOF (especially while SAVE and digest checks are running).
+    # BGSAVE. The rewrite path above reserves its own handoff through SAVE.
     # Reserve only the handoff to the explicit child, not the workload.
     setting = "auto-aof-rewrite-percentage"
     config = admin.cmd("CONFIG", "GET", setting)
@@ -203,8 +206,6 @@ def start_maintenance(admin, command, *, final_snapshot=False):
     admin.cmd("CONFIG", "SET", setting, 0)
     wait_persistence(admin, "rdb", 15)
     wait_persistence(admin, "aof", 15)
-    if final_snapshot:
-        admin.cmd("SAVE")
     admin.cmd(command)
     # On failure the test tears down the instance, including a timed-out socket.
     admin.cmd("CONFIG", "SET", setting, previous)

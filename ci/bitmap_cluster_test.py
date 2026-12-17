@@ -15,12 +15,12 @@ Usage:
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 
 from cluster_helpers import cluster_ports
+from soak_server import SoakServer, stop_servers
 
 
 UINT64_MAX = "18446744073709551615"
@@ -128,46 +128,28 @@ def main():
     tmpdir = tempfile.mkdtemp(prefix="gemini_bitmap_cluster_")
     ports = cluster_ports(3)
     slot_ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
-    procs = []
-    clients = []
+    servers = []
 
     try:
         for i, port in enumerate(ports):
             node_dir = os.path.join(tmpdir, f"node{i}")
             os.makedirs(node_dir, exist_ok=True)
-            p = subprocess.Popen(
-                [
-                    "redis-server",
-                    "--port", str(port),
-                    "--bind", "127.0.0.1",
-                    "--dir", node_dir,
-                    "--dbfilename", f"dump-{port}.rdb",
-                    "--save", "",
-                    "--cluster-enabled", "yes",
-                    "--cluster-config-file", f"nodes-{port}.conf",
-                    "--cluster-node-timeout", "5000",
-                    "--loglevel", "warning",
-                    "--enable-debug-command", "yes",
-                    "--loadmodule", module_path,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            procs.append(p)
-
-        for port in ports:
-            deadline = time.time() + 10.0
-            cli = None
-            while time.time() < deadline:
-                try:
-                    cli = RespClient("127.0.0.1", port)
-                    if cli.cmd("PING") == "PONG":
-                        break
-                except Exception:
-                    time.sleep(0.1)
-            if cli is None:
-                raise RuntimeError(f"Redis node on port {port} failed to start")
-            clients.append(cli)
+            cmd = [
+                "redis-server",
+                "--port", str(port),
+                "--bind", "127.0.0.1",
+                "--dir", node_dir,
+                "--dbfilename", f"dump-{port}.rdb",
+                "--save", "",
+                "--cluster-enabled", "yes",
+                "--cluster-config-file", f"nodes-{port}.conf",
+                "--cluster-node-timeout", "5000",
+                "--loglevel", "warning",
+                "--enable-debug-command", "yes",
+                "--loadmodule", module_path,
+            ]
+            servers.append(SoakServer(cmd, port, node_dir, RespClient, 10, stop_timeout=3))
+        clients = [server.client for server in servers]
 
         node_ids = [c.cmd("CLUSTER", "MYID") for c in clients]
         for i, (lo, hi) in enumerate(slot_ranges):
@@ -274,19 +256,12 @@ def main():
         assert clients[dst].cmd("DEBUG", "DIGEST-VALUE", k2) == digest_k2
         assert clients[dst].cmd("RB.OPCARD", "AND", k1, k2) == 5003
         print("  PASS: Live slot MIGRATE preserves all container types & 64-bit digest")
-
-        print("\n=== ALL BITMAP CLUSTER TESTS PASSED (3/3) ===")
     finally:
-        for c in clients:
-            c.close()
-        for p in procs:
-            p.terminate()
-            try:
-                p.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                p.kill()
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
+        try:
+            stop_servers(servers)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    print("\n=== ALL BITMAP CLUSTER TESTS PASSED (3/3) ===")
 
 if __name__ == "__main__":
     main()

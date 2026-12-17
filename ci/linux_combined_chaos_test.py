@@ -30,7 +30,7 @@ import time
 from cluster_helpers import cluster_ports, wait_for_seed
 
 import redis
-from redis.cluster import RedisCluster
+from cluster_servers import cluster_client, node_client, node_clients, start_node, stop_node, stop_nodes
 from redis.crc import key_slot
 
 
@@ -253,23 +253,9 @@ def main() -> int:
                 "--loadmodule", search_so,
                 "CLUSTER_AUTH_TOKEN", "chaos-secret-token-2026",
             ]
-            procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            procs.append(start_node(cmd, p, nd, timeout=4))
 
-        for p, proc in zip(ports, procs):
-            for _ in range(80):
-                try:
-                    c = redis.Redis(host="127.0.0.1", port=p, decode_responses=True, protocol=3, socket_timeout=5.0)
-                    if c.ping():
-                        assert c.info("server")["process_id"] == proc.pid, p
-                        nodes.append(c)
-                        break
-                except redis.ConnectionError:
-                    if proc.poll() is not None:
-                        raise RuntimeError(f"Node on {p} exited with {proc.returncode}")
-                    time.sleep(0.05)
-            else:
-                raise RuntimeError(f"Node on {p} failed to start")
-
+        nodes = node_clients(ports, decode_responses=True, protocol=3, socket_timeout=5.0)
         subprocess.check_call(
             ["redis-cli", "--cluster", "create", *[f"127.0.0.1:{p}" for p in ports],
              "--cluster-replicas", "1", "--cluster-yes"],
@@ -290,7 +276,7 @@ def main() -> int:
         for _, _, c in masters:
             c.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", "1")
 
-        rc = RedisCluster(host="127.0.0.1", port=masters[0][1], decode_responses=True, protocol=3)
+        rc = cluster_client(host="127.0.0.1", port=masters[0][1], decode_responses=True, protocol=3)
 
         assert masters[0][2].execute_command(
             "FT.CREATE", "ch_hash", "ON", "HASH", "PREFIX", "1", "ch:",
@@ -363,7 +349,7 @@ def main() -> int:
                 if writer:
                     run_traffic(rc, True)
                 else:
-                    with redis.Redis(host="127.0.0.1", port=masters[0][1], decode_responses=True,
+                    with node_client(host="127.0.0.1", port=masters[0][1], decode_responses=True,
                                      protocol=3, socket_timeout=3.0) as reader:
                         run_traffic(reader, False)
             except Exception as exc:
@@ -407,8 +393,7 @@ def main() -> int:
 
         # CHAOS 3: SIGKILL master[1] to force replica promotion
         failing_over.set()
-        procs[kill_idx].send_signal(signal.SIGKILL)
-        procs[kill_idx].wait()
+        stop_node(procs[kill_idx], crash=True)
         print(f"  [Chaos 3] SIGKILLed master on port {kill_port}; waiting for automatic failover...")
 
         deadline = time.monotonic() + 25.0
@@ -460,7 +445,7 @@ def main() -> int:
 
         # Do not delay the original post-failover parity checks with new writes.
         verify_write_recovery(rc, survivors, acked_json, failed_slots)
-        rc2 = RedisCluster(
+        rc2 = cluster_client(
             host="127.0.0.1",
             port=live_masters[0].connection_pool.connection_kwargs["port"],
             decode_responses=True,
@@ -470,32 +455,26 @@ def main() -> int:
         assert bf_hits == len(acked_bf), f"Bloom lost items: {bf_hits}/{len(acked_bf)}"
 
         check_promotion_progress(masters[0], replicas)
-
-        print(
-            f"  PASS: Post-chaos 100% parity! HASH={live_hash_keys} (FT={r3_hash['total_results']}), "
-            f"JSON={live_json_keys} (FT={r3_json['total_results']}), Bloom={bf_hits}/{len(acked_bf)}, "
-            f"Cluster RESP3 + HMAC-Replay OK!"
-        )
-        return 0
     finally:
         stop_ev.set()
         if sys.exc_info()[0] is not None:
             for log in sorted(Path(workdir).glob("*/redis.log")):
                 print(log, log.read_text(errors="replace")[-3500:], file=sys.stderr)
-        for p in procs:
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait()
-        for thread in threads:
-            thread.join(timeout=5)
-        for client in [*nodes, rc, rc2]:
-            if client is not None:
-                client.close()
-        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            stop_nodes(procs, timeout=3)
+        finally:
+            for thread in threads:
+                thread.join(timeout=5)
+            for client in [*nodes, rc, rc2]:
+                if client is not None:
+                    client.close()
+            shutil.rmtree(workdir, ignore_errors=True)
+    print(
+        f"  PASS: Post-chaos 100% parity! HASH={live_hash_keys} (FT={r3_hash['total_results']}), "
+        f"JSON={live_json_keys} (FT={r3_json['total_results']}), Bloom={bf_hits}/{len(acked_bf)}, "
+        f"Cluster RESP3 + HMAC-Replay OK!"
+    )
+    return 0
 
 
 if __name__ == "__main__":

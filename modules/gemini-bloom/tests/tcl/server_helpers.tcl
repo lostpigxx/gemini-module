@@ -3,26 +3,33 @@
 proc start_redis {port dir dbfile args} {
   global module_path
   set log [file join $dir redis.log]
-  set child [exec redis-server --bind 127.0.0.1 --port $port --daemonize no \
+  set child [open [list | redis-server --bind 127.0.0.1 --port $port --daemonize no \
     --loglevel warning --logfile $log --dir $dir --dbfilename $dbfile \
     --enable-debug-command yes --repl-diskless-sync-delay 0 \
-    --loadmodule $module_path {*}$args > /dev/null 2>@1 &]
+    --loadmodule $module_path {*}$args >>& $log] w]
   return [wait_bloom_server $port $child $log]
 }
 
 proc start_redis_with_conf {conf_path port dir args} {
   set log [file join $dir redis.log]
-  set child [exec redis-server $conf_path --bind 127.0.0.1 --port $port --daemonize no \
+  set child [open [list | redis-server $conf_path --bind 127.0.0.1 --port $port --daemonize no \
     --loglevel warning --logfile $log --dir $dir \
     --enable-debug-command yes --repl-diskless-sync-delay 0 \
-    {*}$args > /dev/null 2>@1 &]
+    {*}$args >>& $log] w]
   return [wait_bloom_server $port $child $log]
 }
 
 # INFO server is available while RDB or AOF replay still rejects data commands.
 # Keep the original ten-second budget and return only the socket verified at idle.
 proc wait_bloom_server {port child log} {
-  if {![catch {BloomAof::WaitForServer $port $child 10000} fd opts]} { return $fd }
+  if {![catch {BloomAof::WaitForServer $port [pid $child] 10000} fd opts]} {
+    # Ordinary suites take over shutdown via the verified socket. Detach only
+    # after startup, so even a failed probe has a handle for kill and wait.
+    fconfigure $child -blocking 0
+    close $child
+    return $fd
+  }
+  BloomAof::AbortTestServer $child
   if {[file exists $log]} {
     set f [open $log r]
     puts stderr "Redis log:\n[read $f]"
@@ -70,14 +77,18 @@ namespace eval BloomAof {
   source [file join [file dirname [info script]] .. .. .. .. ci restart.tcl]
 }
 
-proc WithBloomAofServer {body} {
-  upvar 1 afd fd aof_dir dir
+proc WithBloomAofServer {body {preamble no}} {
+  upvar 1 afd fd aof_dir dir aof_port port
   set port [find_free_port]
-  set dir [file join $::test_dir "aof_$port"]
+  set dir [file join $::test_dir "aof_${port}_[clock clicks]"]
   file mkdir $dir
   set fd [BloomAof::StartTestServer bloom $::module_path $port $dir \
-    --save "" --appendonly yes --aof-use-rdb-preamble no]
-  if {[catch {uplevel 1 $body} err opts]} {
+    --save "" --appendonly yes --aof-use-rdb-preamble $preamble]
+  set original [BloomAof::TestServerPid $port]
+  if {[catch {
+    uplevel 1 $body
+    if {[BloomAof::TestServerPid $port] eq $original} { error "AOF test did not restart pid $original" }
+  } err opts]} {
     BloomAof::CleanupTestServers
     return -options $opts $err
   }

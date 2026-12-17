@@ -540,7 +540,8 @@ test_assert "CMS AOF rewrite and reload via CMS.LOADCHUNK (single & multi chunk)
     BloomAof::assert_aof_chunks $aof_dir CMS.LOADCHUNK cms_small 1 3
     BloomAof::assert_aof_chunks $aof_dir CMS.LOADCHUNK cms_large 3 4
 
-    redis_command $afd DEBUG LOADAOF
+    if {[redis_command $afd DEBUG LOADAOF] ne "OK"} { error "DEBUG LOADAOF failed" }
+    set afd [BloomAof::RestartTestServer $aof_port]
     set q1 [redis_command $afd CMS.QUERY cms_small alpha]
     set q2 [redis_command $afd CMS.QUERY cms_small beta]
     set q3 [redis_command $afd CMS.QUERY cms_large bigkey]

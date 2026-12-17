@@ -54,7 +54,7 @@ proc ReadSyncReply {fd deadline command} {
       }
       $ {
         if {$command ne "INFO"} { error "Unexpected bulk reply for $command" }
-        if {![string is integer -strict $data] || $data < 0} { error "Invalid INFO length: $data" }
+        if {![regexp {^(0|[1-9][0-9]*)$} $data]} { error "Invalid INFO length: $data" }
         if {[string length $reply] < $end + 4 + $data} { continue }
         if {[string length $reply] != $end + 4 + $data || [string range $reply end-1 end] ne "\r\n"} {
           error "Invalid INFO response"

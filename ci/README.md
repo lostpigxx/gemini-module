@@ -23,10 +23,16 @@ missing OpenSSL for integration fail the run. Actions checks `EXPECTED_SERVER` a
 for Redis integration. Linux runtime jobs run under `run_isolated.py` to catch leaked daemons.
 `runner_test.py` checks cleanup, port reservations, worker failures, restart negotiation, failover routing,
 node suspension and deadlines for replication and persistence.
-Cluster fixtures use `cluster_helpers.py` for client, bus and RPC ports. The PSYNC suites use `replication.tcl`
+Cluster fixtures use `cluster_helpers.py` for client, bus and RPC ports. Port locks cover cooperating scripts only.
+The three-node tests check process identity and loading state on the sockets used to assign slots.
+`cluster_servers.py` verifies redis-py connections on first use and reconnect, including the six-node chaos test.
+An unexpected child exit fails the suite even if the other nodes answer requests. The PSYNC suites use `replication.tcl`
 to check both ends of each full sync. `resp_deadline.tcl` bounds partial RESP2 replies. Explicit AOF rewrites
 share one deadline across the initial counter, BGREWRITEAOF and confirmation that the counter advanced.
-Bloom CMS, Top-K and T-Digest verify LOADCHUNK records in the active base before reloading it.
+Queue, RateLimit, Bitmap, Graph and TimeSeries require a started reply, exactly one completed rewrite and
+a successful child status. Queue and RateLimit require successful lease operations and reject unexpected errors.
+Bloom BF tests both preambles on isolated instances. CMS, Top-K and T-Digest check LOADCHUNK records
+in the active base, run DEBUG LOADAOF, restart on a new PID and check the recovered data.
 CMS and Top-K also exceed the 32 MiB chunk boundary and check the sequence of byte offsets.
 Search and JSON use `restart.tcl` for primary, replica and auxiliary servers. Each process owns a verified
 IPv4 socket. Shutdown and process exit share a deadline, and restarts require a new PID. Run
@@ -41,7 +47,9 @@ The seven standalone socket-based soak clients use `soak_server.py` to verify ea
 PID and loading state, and require a clean exit before a restart or success. Bloom also rejects automatic
 redis-py reconnections after verifying its original connection. `soak_resp.py` checks lengths, bulk
 terminators and RESP3 verbatim prefixes. Run `python3 ci/soak_server_test.py build` to exercise an occupied port,
-port reuse, a crash after SAVE, abnormal shutdown and a stopped child using disposable instances. See the
+pool reconnection to a replaced instance, lease command errors, a crash after SAVE, abnormal shutdown and a
+stopped child using disposable instances. Run `python3 ci/runner_test.py` on Linux for negative controls
+including fragmented INFO and HELLO, invalid RESP lengths and stale AOF counters. See the
 [investigation and validation report](../doc/ci-stability-2026-12-16.md).
 
 ## Script Reference

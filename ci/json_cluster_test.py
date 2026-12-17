@@ -14,12 +14,12 @@ Usage:
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 
 from cluster_helpers import cluster_ports
+from soak_server import SoakServer, stop_servers
 
 
 class RespError(Exception):
@@ -125,8 +125,7 @@ def main():
         sys.exit(2)
 
     tmpdir = tempfile.mkdtemp(prefix="json_cluster_")
-    procs = []
-    clients = []
+    servers = []
     ports = cluster_ports(3)
     slot_ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
 
@@ -134,37 +133,20 @@ def main():
         for i, port in enumerate(ports):
             ndir = os.path.join(tmpdir, f"node{i}")
             os.makedirs(ndir, exist_ok=True)
-            p = subprocess.Popen(
-                [
-                    "redis-server",
-                    "--port", str(port),
-                    "--dir", ndir,
-                    "--dbfilename", f"dump-{port}.rdb",
-                    "--save", "",
-                    "--cluster-enabled", "yes",
-                    "--cluster-config-file", f"nodes-{port}.conf",
-                    "--cluster-node-timeout", "2000",
-                    "--loglevel", "warning",
-                    "--loadmodule", module_path, "--geminijson.compat-mode", "yes",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            procs.append(p)
-
-        for port in ports:
-            deadline = time.time() + 10.0
-            cli = None
-            while time.time() < deadline:
-                try:
-                    cli = RespClient("127.0.0.1", port)
-                    if cli.cmd("PING") == "PONG":
-                        break
-                except Exception:
-                    time.sleep(0.1)
-            if cli is None:
-                raise RuntimeError(f"Redis node on port {port} failed to start")
-            clients.append(cli)
+            cmd = [
+                "redis-server",
+                "--port", str(port),
+                "--dir", ndir,
+                "--dbfilename", f"dump-{port}.rdb",
+                "--save", "",
+                "--cluster-enabled", "yes",
+                "--cluster-config-file", f"nodes-{port}.conf",
+                "--cluster-node-timeout", "2000",
+                "--loglevel", "warning",
+                "--loadmodule", module_path, "--geminijson.compat-mode", "yes",
+            ]
+            servers.append(SoakServer(cmd, port, ndir, RespClient, 10, stop_timeout=3))
+        clients = [server.client for server in servers]
 
         # Assign slots and form cluster
         node_ids = [c.cmd("CLUSTER", "MYID") for c in clients]
@@ -251,19 +233,12 @@ def main():
         assert clients[dst].cmd("JSON.TYPE", k1, "$.umax") == ["integer"]
         assert clients[dst].cmd("JSON.GET", k2, "$.f") == "[2.0]"
         print("  PASS: Live slot MIGRATE preserves float 1.0 & uint64_t integer fidelity")
-
-        print("\n=== ALL JSON CLUSTER TESTS PASSED (3/3) ===")
     finally:
-        for c in clients:
-            c.close()
-        for p in procs:
-            p.terminate()
-            try:
-                p.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                p.kill()
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
+        try:
+            stop_servers(servers)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    print("\n=== ALL JSON CLUSTER TESTS PASSED (3/3) ===")
 
 if __name__ == "__main__":
     main()

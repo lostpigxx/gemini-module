@@ -15,12 +15,12 @@ Usage:
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 
 from cluster_helpers import cluster_ports
+from soak_server import SoakServer, stop_servers
 
 
 class RespError(Exception):
@@ -133,21 +133,6 @@ def find_key_for_slot_range(prefix: str, lo: int, hi: int) -> tuple[str, int]:
     raise RuntimeError(f"Could not find key in slot range [{lo}, {hi}]")
 
 
-def wait_ping(port, timeout=10.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return True
-            c.close()
-        except OSError:
-            pass
-        time.sleep(0.05)
-    return False
-
-
 def main():
     mod_path = os.path.abspath(sys.argv[1] if len(sys.argv) >= 2 else "./build/gemini_graph.so")
     server_bin = os.environ.get("REDIS_SERVER") or shutil.which("redis-server") or shutil.which("valkey-server")
@@ -157,37 +142,28 @@ def main():
 
     ports = cluster_ports(3)
     tmpdir = tempfile.mkdtemp(prefix="gemini_graph_cluster_")
-    procs = []
-    clients = []
+    servers = []
 
     try:
         for idx, port in enumerate(ports):
             ndir = os.path.join(tmpdir, f"node{idx}")
             os.makedirs(ndir, exist_ok=True)
-            logf = open(os.path.join(ndir, "server.log"), "wb")
-            p = subprocess.Popen(
-                [
-                    server_bin,
-                    "--port", str(port),
-                    "--dir", ndir,
-                    "--cluster-enabled", "yes",
-                    "--cluster-config-file", f"nodes-{port}.conf",
-                    "--cluster-node-timeout", "3000",
-                    "--save", "",
-                    "--appendonly", "no",
-                    "--enable-debug-command", "local",
-                    "--loadmodule", mod_path,
-                    "--loglevel", "warning",
-                ],
-                stdout=logf,
-                stderr=logf,
-            )
-            procs.append((p, logf))
+            cmd = [
+                server_bin,
+                "--port", str(port),
+                "--dir", ndir,
+                "--cluster-enabled", "yes",
+                "--cluster-config-file", f"nodes-{port}.conf",
+                "--cluster-node-timeout", "3000",
+                "--save", "",
+                "--appendonly", "no",
+                "--enable-debug-command", "local",
+                "--loadmodule", mod_path,
+                "--loglevel", "warning",
+            ]
+            servers.append(SoakServer(cmd, port, ndir, RespClient, 10, stop_timeout=3))
+        clients = [server.client for server in servers]
 
-        for port in ports:
-            assert wait_ping(port), f"Node {port} failed to start"
-
-        clients = [RespClient("127.0.0.1", p) for p in ports]
         slot_ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
         for i, (lo, hi) in enumerate(slot_ranges):
             clients[i].cmd("CLUSTER", "ADDSLOTSRANGE", lo, hi)
@@ -261,23 +237,12 @@ def main():
             assert "MOVED" in str(e) and str(ports[1]) in str(e), f"Expected MOVED to {ports[1]}, got: {e}"
             moved_after = True
         assert moved_after, "Expected -MOVED from old shard 0 after MIGRATE"
-
-        print(f"=== gemini-graph 3-Node Cluster & MIGRATE Test PASSED ({os.path.basename(server_bin)}) ===")
     finally:
-        for c in clients:
-            c.close()
-        for p, logf in procs:
-            try:
-                p.terminate()
-                p.wait(timeout=3)
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-            logf.close()
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
+        try:
+            stop_servers(servers)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    print(f"=== gemini-graph 3-Node Cluster & MIGRATE Test PASSED ({os.path.basename(server_bin)}) ===")
 
 if __name__ == "__main__":
     main()

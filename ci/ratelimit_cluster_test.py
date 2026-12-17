@@ -15,12 +15,12 @@ Usage:
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 
 from cluster_helpers import cluster_ports
+from soak_server import SoakServer, stop_servers
 
 
 class RespError(Exception):
@@ -117,8 +117,6 @@ def find_redis_bin():
 def start_cluster_node(bin_path, mod_path, port, workdir):
     node_dir = os.path.join(workdir, f"node_{port}")
     os.makedirs(node_dir, exist_ok=True)
-    log_path = os.path.join(node_dir, "server.log")
-    log_f = open(log_path, "wb")
     cmd = [
         bin_path,
         "--port", str(port),
@@ -131,17 +129,7 @@ def start_cluster_node(bin_path, mod_path, port, workdir):
         "--enable-debug-command", "yes",
         "--loadmodule", os.path.abspath(mod_path),
     ]
-    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-    for _ in range(60):
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return proc, log_f
-            c.close()
-        except Exception:
-            time.sleep(0.1)
-    raise RuntimeError(f"Cluster node on port {port} failed to start")
+    return SoakServer(cmd, port, node_dir, RespClient, 6, stop_timeout=3)
 
 
 def main():
@@ -153,17 +141,12 @@ def main():
     bin_path = find_redis_bin()
     ports = cluster_ports(3)
     workdir = tempfile.mkdtemp(prefix="gemini_rl_cluster_")
-    procs = []
-    log_files = []
-    clients = []
+    servers = []
 
     try:
         for p in ports:
-            proc, lf = start_cluster_node(bin_path, mod_path, p, workdir)
-            procs.append(proc)
-            log_files.append(lf)
-
-        clients = [RespClient("127.0.0.1", p) for p in ports]
+            servers.append(start_cluster_node(bin_path, mod_path, p, workdir))
+        clients = [server.client for server in servers]
         # Meet all nodes & assign slots evenly: [0..5460], [5461..10922], [10923..16383]
         for i in range(1, 3):
             clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", str(ports[i]))
@@ -244,24 +227,12 @@ def main():
         # Verify RL.THROTTLE on Cluster
         th, _ = cluster_cmd(2, "RL.THROTTLE", "rl:cluster:fast", "10", "1000", "5", "COST", "2", "NOW", "1000")
         assert th[0] == 1 and th[2] == 3, th
-
-        print("PASS: gemini-ratelimit 3-node Cluster (routing, composite ops, live slot MIGRATE + active lease settle)")
     finally:
-        for c in clients:
-            c.close()
-        for p in procs:
-            try:
-                p.terminate()
-                p.wait(timeout=3)
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-        for lf in log_files:
-            lf.close()
-        shutil.rmtree(workdir, ignore_errors=True)
-
+        try:
+            stop_servers(servers)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+    print("PASS: gemini-ratelimit 3-node Cluster (routing, composite ops, live slot MIGRATE + active lease settle)")
 
 if __name__ == "__main__":
     main()

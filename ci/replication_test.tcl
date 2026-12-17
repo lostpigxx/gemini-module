@@ -21,6 +21,22 @@ foreach fragment [list "" "\$80\r\npartial" ":1\r"] {
   if {[lsearch -exact [file channels] $client] >= 0} { error "Timed-out socket still open" }
   close $peer
 }
+# Tcl integer parsing accepts signs, whitespace, hex and octal. RESP
+# bulk lengths for INFO must be unambiguous ASCII decimal.
+foreach length {3 +3 { 3} 0x3 03 3_0 -1} {
+  set client [socket 127.0.0.1 $port]
+  fconfigure $client -translation binary
+  vwait ::peer
+  puts -nonewline $peer "\$$length\r\nabc\r\n"
+  set failed [catch {SyncCommand $client [expr {[clock milliseconds]+1000}] INFO persistence} err]
+  if {$length eq "3"} {
+    if {$failed || $err ne "abc"} { error "Rejected valid INFO: $err" }
+    close $client
+  } elseif {!$failed || ![string match "*Invalid INFO length*" $err]} {
+    error "Expected an invalid INFO length for '$length', got $err"
+  }
+  close $peer
+}
 close $listener
 
 source [file join [file dirname [info script]] restart.tcl]

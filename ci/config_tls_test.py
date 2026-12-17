@@ -18,6 +18,7 @@ import tempfile
 import time
 
 from cluster_helpers import cluster_ports
+from cluster_servers import cluster_client, node_clients, start_node, stop_nodes
 
 import redis
 
@@ -219,6 +220,7 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
 
     workdir = tempfile.mkdtemp(prefix="gemini_cluster_mtls_")
     procs: list[subprocess.Popen] = []
+    clients, rc = [], None
     try:
         # Generate CA + node cert/key
         ca_key = os.path.join(workdir, "ca.key")
@@ -268,9 +270,9 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
                 "--GeminiSearch.cluster-tls-ca-file", ca_crt,
                 "--GeminiSearch.cluster-tls-auth-clients", "yes",
             ]
-            procs.append(subprocess.Popen(cmd))
+            procs.append(start_node(cmd, p, ndir))
 
-        clients = [wait_ping(p, proc) for p, proc in zip(ports, procs)]
+        clients = node_clients(ports, decode_responses=True, protocol=2)
         # Verify INFO GeminiSearch reports cluster_rpc_tls:1 on all 3 nodes
         for idx, c in enumerate(clients):
             info_res = c.execute_command("INFO", "GeminiSearch")
@@ -313,7 +315,7 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
             "FT.CREATE", "tlsidx", "ON", "HASH", "PREFIX", "1", "tdoc:",
             "SCHEMA", "title", "TEXT", "score", "NUMERIC", "SORTABLE",
         )
-        rc = redis.RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
+        rc = cluster_client(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
         for i in range(30):
             rc.hset(f"tdoc:{i}", mapping={"title": f"mtls cluster item {i}", "score": str(i * 10)})
 
@@ -327,14 +329,16 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
         agg_cnt = len(agg["results"]) if isinstance(agg, dict) else int(agg[0])
         assert agg_cnt == 1 and "30" in str(agg), f"Expected count=30 over mTLS FT.AGGREGATE, got: {agg}"
 
-        rc.close()
-        for c in clients:
-            c.close()
-        print("  PASS: 3-Node Cluster RPC mTLS (PING + DDL + FT.SEARCH + FT.AGGREGATE)")
     finally:
-        for proc in procs:
-            stop_proc(proc)
-        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            stop_nodes(procs)
+        finally:
+            if rc:
+                rc.close()
+            for c in clients:
+                c.close()
+            shutil.rmtree(workdir, ignore_errors=True)
+    print("  PASS: 3-Node Cluster RPC mTLS (PING + DDL + FT.SEARCH + FT.AGGREGATE)")
 
 
 def main() -> int:

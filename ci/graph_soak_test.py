@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-from persistence import wait_persistence
+from persistence import rewrite_aof, wait_persistence
 from soak_server import SoakServer
 from soak_resp import read_bulk, resp_length, split_header
 
@@ -241,7 +241,7 @@ def main():
             while time.time() < end_time:
                 time.sleep(0.5)
                 if not did_rewrite and time.time() > end_time - duration * 0.5:
-                    admin.cmd("BGREWRITEAOF")
+                    rewrite_aof(admin, 10)
                     did_rewrite = True
         finally:
             stop_evt.set()
