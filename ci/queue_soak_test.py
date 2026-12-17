@@ -13,13 +13,14 @@ import os
 import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 
 from persistence import wait_persistence
+from soak_server import SoakServer
+from soak_resp import read_bulk, resp_length, split_header
 
 
 def find_free_port():
@@ -67,27 +68,22 @@ class RespClient:
 
     def _read_reply(self):
         line = self._read_line()
-        prefix = line[:1]
-        payload = line[1:]
+        prefix, payload = split_header(line)
         if prefix == b"+":
             return payload.decode("utf-8", errors="replace")
         if prefix == b"-":
             raise RespError(payload.decode("utf-8", errors="replace"))
         if prefix == b":":
             return int(payload)
-        if prefix == b"$":
-            n = int(payload)
-            if n < 0:
-                return None
-            raw = self._read_exact(n + 2)
-            return raw[:-2].decode("utf-8", errors="replace")
+        if prefix in (b"$", b"="):
+            return read_bulk(prefix, payload, self._read_exact)
         if prefix == b"*":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             if n < 0:
                 return None
             return [self._read_reply() for _ in range(n)]
         if prefix == b"%":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             return [self._read_reply() for _ in range(n * 2)]
         if prefix == b"_":
             return None
@@ -117,7 +113,6 @@ def find_server_bin():
 
 
 def start_server(server_bin, mod_path, port, workdir, extra_args=()):
-    log_f = open(os.path.join(workdir, f"server_{port}.log"), "wb")
     cmd = [
         server_bin,
         "--port", str(port),
@@ -129,17 +124,7 @@ def start_server(server_bin, mod_path, port, workdir, extra_args=()):
         "--GeminiQueue.max-completed-per-key", "500",
         "--GeminiQueue.completed-ttl-ms", "15000",
     ] + list(extra_args)
-    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-    for _ in range(60):
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return proc, log_f
-            c.close()
-        except Exception:
-            time.sleep(0.1)
-    raise RuntimeError(f"Server failed to start on port {port}")
+    return SoakServer(cmd, port, workdir, RespClient, 6)
 
 
 def main():
@@ -149,8 +134,7 @@ def main():
     port = find_free_port()
     workdir = tempfile.mkdtemp(prefix="gemini_queue_soak_")
 
-    proc = None
-    log_f = None
+    server = None
     errors = []
     stop_event = threading.Event()
     ops_count = {"enq": 0, "deq": 0, "ack": 0, "nack": 0, "dags": 0}
@@ -159,12 +143,13 @@ def main():
 
     try:
         print(f"=== GeminiQueue Soak Test ({duration}s, port={port}) ===")
-        proc, log_f = start_server(server_bin, mod_path, port, workdir, ["--appendonly", "yes"])
+        server = start_server(server_bin, mod_path, port, workdir, ["--appendonly", "yes"])
 
         def producer(tid):
             rng = random.Random(1000 + tid)
-            c = RespClient("127.0.0.1", port)
+            c = None
             try:
+                c = server.connect()
                 while not stop_event.is_set():
                     q = rng.choice(queues)
                     args = ["Q.ENQUEUE", q, f"p_{tid}_{rng.randint(0, 99999)}", "PRIORITY", rng.randint(-5, 10)]
@@ -188,12 +173,14 @@ def main():
             except Exception as e:
                 errors.append(f"producer-{tid}: {e}")
             finally:
-                c.close()
+                if c is not None:
+                    c.close()
 
         def consumer(tid):
             rng = random.Random(2000 + tid)
-            c = RespClient("127.0.0.1", port)
+            c = None
             try:
+                c = server.connect()
                 while not stop_event.is_set():
                     q = rng.choice(queues)
                     jobs = c.cmd("Q.DEQUEUE", q, "COUNT", rng.randint(1, 3), "WORKER", f"w_{tid}", "BLOCK", "100")
@@ -227,12 +214,14 @@ def main():
             except Exception as e:
                 errors.append(f"consumer-{tid}: {e}")
             finally:
-                c.close()
+                if c is not None:
+                    c.close()
 
         def maintainer():
             rng = random.Random(3000)
-            c = RespClient("127.0.0.1", port)
+            c = None
             try:
+                c = server.connect()
                 rewrites = 0
                 while not stop_event.is_set():
                     q = rng.choice(queues)
@@ -247,7 +236,8 @@ def main():
             except Exception as e:
                 errors.append(f"maintainer: {e}")
             finally:
-                c.close()
+                if c is not None:
+                    c.close()
 
         threads = [threading.Thread(target=producer, args=(i,)) for i in range(3)]
         threads += [threading.Thread(target=consumer, args=(i,)) for i in range(4)]
@@ -266,7 +256,7 @@ def main():
             raise AssertionError(f"Soak errors: {errors[:5]}")
 
         # Quiesce background timer & verify AOF reload parity
-        c = RespClient("127.0.0.1", port)
+        c = server.client
         # Wait for any in-progress AOF rewrite
         wait_persistence(c, "aof", 5)
 
@@ -279,40 +269,28 @@ def main():
         digests = {q: c.cmd("DEBUG", "DIGEST-VALUE", q) for q in queues}
         info_mod = c.cmd("INFO", "GeminiQueue")
         assert "enqueued:" in info_mod and "ticks_executed:" in info_mod
-        c.close()
 
         # Restart from AOF only and verify DEBUG DIGEST parity
-        proc.terminate()
-        proc.wait(timeout=5)
-        log_f.close()
+        server.stop()
         rdb_path = os.path.join(workdir, "dump.rdb")
         if os.path.exists(rdb_path):
             os.remove(rdb_path)
 
-        proc, log_f = start_server(
+        server = start_server(
             server_bin, mod_path, port, workdir,
             ["--appendonly", "yes", "--GeminiQueue.tick-interval-ms", "10000"],
         )
-        c = RespClient("127.0.0.1", port)
+        c = server.client
         for q, expected_d in digests.items():
             actual_d = c.cmd("DEBUG", "DIGEST-VALUE", q)
             assert actual_d == expected_d, f"AOF reload digest mismatch for {q}: {actual_d} != {expected_d}"
-        c.close()
 
+        server.stop()
         print(f"  [PASS] Soak ops={ops_count}, zero errors, AOF reload DEBUG DIGEST parity verified")
         print("=== GeminiQueue Soak Test PASSED ===")
     finally:
-        if proc:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        if log_f and not log_f.closed:
-            log_f.close()
+        if server is not None and server.client is not None:
+            server.abort()
         shutil.rmtree(workdir, ignore_errors=True)
 
 

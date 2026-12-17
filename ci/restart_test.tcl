@@ -82,20 +82,46 @@ set lost [StartTestServer lost $module_path $aux $test_dir]
 set old [TestServerPid $aux]
 set control [TestServerClient $aux]
 set lost_id [redis_command $lost CLIENT ID]
+# Complete the injection before entering the deadline. Wait for real EOF using
+# the normal command budget, then expire the same budget at the child wait.
+if {[redis_command $control CLIENT KILL ID $lost_id] != 1} { error "Failed to disconnect test client" }
+close $control
 rename redis_send_raw Send
 proc redis_send_raw {fd args} {
-  if {$fd eq $::lost && $args eq "SHUTDOWN NOSAVE"} {
-    if {[redis_command $::control CLIENT KILL ID $::lost_id] != 1} { error "Failed to disconnect test client" }
-    return
+  if {$fd ne $::lost || $args ne "SHUTDOWN NOSAVE"} { error "Unexpected command: $args" }
+}
+rename SyncCommand RealSync
+proc SyncCommand {fd deadline args} {
+  set ::shutdown_deadline $deadline
+  RealSync $fd $deadline {*}$args
+}
+rename WaitForTestServerExit RealWait
+proc WaitForTestServerExit {server_pid deadline} {
+  if {$deadline != $::shutdown_deadline || $server_pid ne $::old} { error "Wrong child or fresh deadline" }
+  # Inspect the actual live child once, then reach the deadline on the
+  # next clock tick. The socket read above used the real clock.
+  set ::ticks 0
+  rename clock RealClock
+  proc clock {subcommand args} {
+    if {$subcommand eq "milliseconds"} {
+      return [expr {$::shutdown_deadline - ([incr ::ticks] == 1)}]
+    }
+    RealClock $subcommand {*}$args
   }
-  Send $fd {*}$args
+  set failed [catch {RealWait $server_pid $deadline} err opts]
+  rename clock {}
+  rename RealClock clock
+  if {$failed} { return -options $opts $err }
 }
 set start [clock milliseconds]
-set failed [catch {RestartTestServer $aux 150} err]
+set failed [catch {RestartTestServer $aux} err]
+rename WaitForTestServerExit {}
+rename RealWait WaitForTestServerExit
+rename SyncCommand {}
+rename RealSync SyncCommand
 rename redis_send_raw {}
 rename Send redis_send_raw
-close $control
-if {!$failed || ![string match "*pid $old *timeout waiting for child exit*" $err] ||
+if {!$failed || ![string match "*pid $old *timeout waiting for child exit*" $err] || $ticks < 2 ||
     [clock milliseconds] - $start > 2000 || [info exists ::test_servers($aux)] || ![catch {exec kill -0 $old}]} {
   error "Lost SHUTDOWN connection: $err"
 }

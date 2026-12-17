@@ -642,8 +642,7 @@ test "AOF rewrite (TS.LOADCHUNK, no RDB preamble) and restart recovery" {
   redis_command $fd CONFIG SET aof-use-rdb-preamble no
   redis_command $fd CONFIG SET appendonly yes
   WaitForAof $fd 10000
-  redis_command $fd BGREWRITEAOF
-  WaitForAof $fd 10000
+  RewriteAof $fd 10000
   write_custom_series $fd aofcfg
   set orig_digest [redis_command $fd DEBUG DIGEST]
 

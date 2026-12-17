@@ -14,6 +14,7 @@ Combined Multi-Module Chaos Stress Test (Linux jemalloc + glibc):
   - Verifies 100% post-chaos parity across HASH index, JSON index, Bloom, and Cluster RESP3.
 """
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -129,36 +130,63 @@ def fields(reply):
     return reply if isinstance(reply, dict) else dict(zip(reply[::2], reply[1::2]))
 
 
+@contextmanager
+def index_deadline(phase, timeout=2.0):
+    # Only the main thread observes recovery. Bound the whole operation, including
+    # redis-py reads/retries. A socket timeout alone resets on each partial read.
+    started = time.monotonic()
+    deadline = started + timeout
+
+    def expired(*_):
+        elapsed = time.monotonic() - started
+        raise AssertionError(f"{phase}: JSON indexing exceeded {timeout}s after {elapsed:.3f}s")
+
+    if signal.getitimer(signal.ITIMER_REAL)[0]:
+        raise RuntimeError("Unexpected active alarm during JSON recovery")
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+        yield deadline
+        # A delayed signal or a client returning just after the deadline cannot pass.
+        if time.monotonic() >= deadline:
+            expired()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def check_json_index(masters, acked, phase):
     coordinator = masters[0][1]
     expected = {c.cluster("MYID"): (port, len(c.keys("cj:*"))) for port, c in masters}
     assert len(expected) == 3 and sum(n for _, n in expected.values()) == len(acked), expected
-    started = time.monotonic()
-    previous = None
-    while True:
-        info = fields(coordinator.execute_command("FT.INFO", "ch_json"))
-        shards = [fields(row) for row in info["cluster_shards"]]
-        by_id = {row["node_id"]: row for row in shards}
-        assert len(shards) == 3 and by_id.keys() == expected.keys(), (expected, shards)
-        counts = {port: (n, by_id[node]["num_docs"], by_id[node]["indexing"])
-                  for node, (port, n) in expected.items()}
-        elapsed = time.monotonic() - started
-        busy = any(row["indexing"] for row in shards)
-        assert busy == bool(info["indexing"]), info
-        assert sum(row["num_docs"] for row in shards) == info["num_docs"], info
-        if not busy or counts != previous or elapsed >= 2:
-            hits = coordinator.execute_command("FT.SEARCH", "ch_json", "*", "LIMIT", 0, 0)
-            print(f"  {phase} +{elapsed:.3f}s JSON (keys, docs, indexing)={counts} "
-                  f"FT.INFO={info['num_docs']} FT.SEARCH={hits['total_results']}", flush=True)
-            previous = counts
-        # Only a reported, in-flight recovery may defer the assertion. Never poll for 300.
-        if not busy:
-            assert all(n == docs for n, docs, _ in counts.values()), counts
-            assert float(info["percent_indexed"]) == 1.0, info
-            assert hits["total_results"] == len(acked), hits
-            break
-        assert float(info["percent_indexed"]) < 1.0 and elapsed < 2, info
-        time.sleep(0.02)
+    with index_deadline(phase) as deadline:
+        started = time.monotonic()
+        previous = None
+        while True:
+            info = fields(coordinator.execute_command("FT.INFO", "ch_json"))
+            assert time.monotonic() < deadline, (phase, "late FT.INFO", info)
+            shards = [fields(row) for row in info["cluster_shards"]]
+            by_id = {row["node_id"]: row for row in shards}
+            assert len(shards) == 3 and by_id.keys() == expected.keys(), (expected, shards)
+            counts = {port: (n, by_id[node]["num_docs"], by_id[node]["indexing"])
+                      for node, (port, n) in expected.items()}
+            elapsed = time.monotonic() - started
+            busy = any(row["indexing"] for row in shards)
+            assert busy == bool(info["indexing"]), info
+            assert sum(row["num_docs"] for row in shards) == info["num_docs"], info
+            if not busy or counts != previous:
+                hits = coordinator.execute_command("FT.SEARCH", "ch_json", "*", "LIMIT", 0, 0)
+                print(f"  {phase} +{elapsed:.3f}s JSON (keys, docs, indexing)={counts} "
+                      f"FT.INFO={info['num_docs']} FT.SEARCH={hits['total_results']}", flush=True)
+                previous = counts
+            # Only a reported, in-flight recovery may defer the assertion. Never poll for 300.
+            if not busy:
+                assert all(n == docs for n, docs, _ in counts.values()), counts
+                assert float(info["percent_indexed"]) == 1.0, info
+                assert hits["total_results"] == len(acked), hits
+                break
+            assert float(info["percent_indexed"]) < 1.0, info
+            time.sleep(0.02)
 
     # A duplicate and a missing document can cancel each other out in total_results.
     result = coordinator.execute_command("FT.SEARCH", "ch_json", "chaosjson", "NOCONTENT", "LIMIT", 0, len(acked))
@@ -176,18 +204,21 @@ def check_promotion_progress(master, replicas):
     expected = set(primary.keys("cj:*"))
     wait_for_seed([master], [replica])
     client = replica[2]
-    with client.pipeline(transaction=False) as pipe:
-        pipe.execute_command("CLUSTER", "FAILOVER", "TAKEOVER")
-        pipe.execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "0")
-        pipe.execute_command("FT.INFO", "ch_json")
-        _, _, response = pipe.execute()
-    info = fields(response)
-    print(f"  TAKEOVER local JSON docs={info['num_docs']}/{len(expected)} indexing={info['indexing']}")
-    deadline = time.monotonic() + 2
-    while info["indexing"]:
-        assert float(info["percent_indexed"]) < 1.0 and time.monotonic() < deadline, info
-        time.sleep(0.01)
-        info = fields(client.execute_command("FT.INFO", "ch_json"))
+    with index_deadline("TAKEOVER") as deadline:
+        with client.pipeline(transaction=False) as pipe:
+            pipe.execute_command("CLUSTER", "FAILOVER", "TAKEOVER")
+            pipe.execute_command("FT.CONFIG", "SET", "CLUSTER_ENABLED", "0")
+            pipe.execute_command("FT.INFO", "ch_json")
+            _, _, response = pipe.execute()
+        info = fields(response)
+        print(f"  TAKEOVER local JSON docs={info['num_docs']}/{len(expected)} indexing={info['indexing']}")
+        while True:
+            assert time.monotonic() < deadline, ("TAKEOVER late FT.INFO", info)
+            if not info["indexing"]:
+                break
+            assert float(info["percent_indexed"]) < 1.0, info
+            time.sleep(0.01)
+            info = fields(client.execute_command("FT.INFO", "ch_json"))
     assert info["num_docs"] == len(expected) and float(info["percent_indexed"]) == 1.0, info
     assert set(client.keys("cj:*")) == expected
     result = client.execute_command("FT.SEARCH", "ch_json", "*", "NOCONTENT", "LIMIT", 0, len(expected))

@@ -448,8 +448,7 @@ test_assert "Pure-command multi-chunk BGREWRITEAOF (>64 KB Q.LOADCHUNK) and AOF 
   assert_eq [redis_command $fd CONFIG SET appendonly yes] "OK" "enable aof"
   source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
   WaitForAof $fd 3000
-  assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "bgrewriteaof"
-  WaitForAof $fd 3000
+  assert_eq [RewriteAof $fd 3000] "Background append only file rewriting started" "bgrewriteaof"
   close $fd
   stop_server $pid
   assert_aof_chunks $tmpdir Q.LOADCHUNK q_big_aof 2

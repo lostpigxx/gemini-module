@@ -7,24 +7,7 @@ proc start_redis {port dir dbfile args} {
     --loglevel warning --logfile $log --dir $dir --dbfilename $dbfile \
     --enable-debug-command yes --repl-diskless-sync-delay 0 \
     --loadmodule $module_path {*}$args > /dev/null 2>@1 &]
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {redis_connect 127.0.0.1 $port} fd]} {
-      if {![catch {redis_command $fd INFO server} info] &&
-          [regexp -line {^process_id:([0-9]+)\r?$} $info _ actual]} {
-        if {$actual == $child} { return $fd }
-        close $fd
-        error "Port $port belongs to PID $actual, expected $child"
-      }
-      catch {close $fd}
-    }
-    after 100
-  }
-  if {[file exists $log]} {
-    set f [open $log r]
-    puts "Redis log:\n[read $f]"
-    close $f
-  }
-  error "redis-server PID $child did not become ready on port $port"
+  return [wait_bloom_server $port $child $log]
 }
 
 proc start_redis_with_conf {conf_path port dir args} {
@@ -33,24 +16,19 @@ proc start_redis_with_conf {conf_path port dir args} {
     --loglevel warning --logfile $log --dir $dir \
     --enable-debug-command yes --repl-diskless-sync-delay 0 \
     {*}$args > /dev/null 2>@1 &]
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {redis_connect 127.0.0.1 $port} fd]} {
-      if {![catch {redis_command $fd INFO server} info] &&
-          [regexp -line {^process_id:([0-9]+)\r?$} $info _ actual]} {
-        if {$actual == $child} { return $fd }
-        close $fd
-        error "Port $port belongs to PID $actual, expected $child"
-      }
-      catch {close $fd}
-    }
-    after 100
-  }
+  return [wait_bloom_server $port $child $log]
+}
+
+# INFO server is available while RDB or AOF replay still rejects data commands.
+# Keep the original ten-second budget and return only the socket verified at idle.
+proc wait_bloom_server {port child log} {
+  if {![catch {BloomAof::WaitForServer $port $child 10000} fd opts]} { return $fd }
   if {[file exists $log]} {
     set f [open $log r]
-    puts "Redis log:\n[read $f]"
+    puts stderr "Redis log:\n[read $f]"
     close $f
   }
-  error "redis-server PID $child (conf $conf_path) did not become ready on port $port"
+  return -options $opts $fd
 }
 
 # No TCP port or client commands. Inspect only the foreground child's output
@@ -84,4 +62,25 @@ proc wait_replica_link {fd} {
     after 100
   }
   error "Replica link did not come up"
+}
+
+# Keep these suites' independent RESP clients. The isolated AOF instance
+# also needs a child handle, since a deadline failure closes its socket.
+namespace eval BloomAof {
+  source [file join [file dirname [info script]] .. .. .. .. ci restart.tcl]
+}
+
+proc WithBloomAofServer {body} {
+  upvar 1 afd fd aof_dir dir
+  set port [find_free_port]
+  set dir [file join $::test_dir "aof_$port"]
+  file mkdir $dir
+  set fd [BloomAof::StartTestServer bloom $::module_path $port $dir \
+    --save "" --appendonly yes --aof-use-rdb-preamble no]
+  if {[catch {uplevel 1 $body} err opts]} {
+    BloomAof::CleanupTestServers
+    return -options $opts $err
+  }
+  BloomAof::ShutdownTestServer NOSAVE $port
+  file delete -force $dir
 }

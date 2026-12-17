@@ -24,10 +24,10 @@
 | `linux-redis7-gtest` | `ubuntu-22.04` (x86_64) | `CI_MODE=gtest` | 25 min | 每组配置、编译和测试合计限时 1,200 秒。全 8 模块 Normal GTest、ASan+UBSan GTest、以及 `gemini-search` TSan 并发单测 |
 | `linux-arm64-gtest` | `ubuntu-22.04-arm` | Release + CTest | 15 min | 构建 8 个模块并运行全部 GTest |
 | `linux-bitmap-avx2` | `ubuntu-22.04` (x86_64) | `-mavx2` 编译 | 10 min | 通过 CTest 并行运行 Bitmap 与 TimeSeries 的 x86-64 AVX2 SIMD 路径 GTest |
-| `linux-redis7-integration` | `ubuntu-22.04` + Redis 7.2.11 + RedisBloom 2.6.25 | `CI_MODE=integration` | 15 min | 运行器自检、15 组 Tcl（含 Search+Graph E2E）、4 组 RedisBloom 兼容/RDB 迁移、13 组 Python 集成/Cluster/Chaos/Config&mTLS/P0 回归 |
+| `linux-redis7-integration` | `ubuntu-22.04` + Redis 7.2.11 + RedisBloom 2.6.25 | `CI_MODE=integration` | 15 min | 运行器自检、Soak 进程故障注入、16 组 Tcl（含重启与 Search+Graph E2E）、4 组 RedisBloom 兼容/RDB 迁移、13 组 Python 集成/Cluster/Chaos/Config&mTLS/P0 回归 |
 | `linux-redis7-soak` | `ubuntu-22.04` + Redis 7.2.11 | `CI_MODE=soak` | 15 min | 全 8 模块 + Search Cluster 共 13 组并行轻量 Soak（各 20s–30s） |
 | `linux-valkey9-gtest` | `valkey/valkey:9.0.5` (Debian 13 / GCC 14) | `CI_MODE=gtest` | 15 min | GCC 14 下全 8 模块 Normal / ASan+UBSan / TSan GTest |
-| `linux-valkey9-runtime` | `valkey/valkey:9.0.5` 和 `valkey/valkey:9.1.1` | `CI_MODE=integration-and-soak` | 15 min | Valkey 9 原生双入口集成、Cluster、Chaos、Config&mTLS 与并行 Soak（每个版本 42 组，RedisBloom 对照由 Redis 集成任务负责） |
+| `linux-valkey9-runtime` | `valkey/valkey:9.0.5` 和 `valkey/valkey:9.1.1` | `CI_MODE=integration-and-soak` | 15 min | Valkey 9 原生双入口集成、Cluster、Chaos、Config&mTLS 与并行 Soak（每个版本 44 组，RedisBloom 对照由 Redis 集成任务负责） |
 | `macos-arm64-gtest` | `macos-15` (Apple Silicon) | Release + Normal GTest，ASan+UBSan GTest | 15 min | 同一台机器上独立构建八模块与两套测试。仅 sanitizer 步骤设置 `ASAN_OPTIONS=detect_container_overflow=0` |
 
 常规 Release 构建保留默认优化。CI 中的 ASan/UBSan 和 TSan 测试使用 `-O1 -DNDEBUG`，并保留调试信息与全部检测选项。`ci/run_ctest.sh` 根据 CPU 数和可用内存上限选择 1 至 4 个并行进程，每 2 GiB 内存分配一个进程，至少一个。

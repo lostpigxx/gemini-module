@@ -1048,6 +1048,41 @@ test "BF.EXISTS binary item with null bytes" {
 
 puts "\n=== RDB persistence ==="
 
+test_assert "Both Bloom launchers wait for RDB loading before the first data command" {
+  set dir [file join $test_dir loading]
+  file mkdir $dir
+  set seed_port [find_free_port]
+  set seed [BloomAof::StartTestServer load $module_path $seed_port $dir --save ""]
+  for {set i 0} {$i < 500} {incr i} {
+    redis_command $seed SET k$i "fixture-$i-abcdefghijklmnopqrstuvwxyz"
+  }
+  redis_command $seed BF.ADD target hello
+  redis_command $seed SAVE
+  BloomAof::ShutdownTestServer NOSAVE $seed_port
+  set conf [file join $dir redis.conf]
+  set f [open $conf w]
+  puts $f "dbfilename load_tcl_test.rdb\nloadmodule $module_path"
+  close $f
+  # Serve INFO while the snapshot is still being read. Assert on the first
+  # data command, without waiting or retrying it in the test.
+  set delay {--key-load-delay 1000 --loading-process-events-interval-bytes 1024}
+  foreach mode {direct conf} {
+    set probe [find_free_port]
+    if {$mode eq "direct"} {
+      set fd [start_redis $probe $dir load_tcl_test.rdb {*}$delay]
+    } else {
+      set fd [start_redis_with_conf $conf $probe $dir {*}$delay]
+    }
+    set failed [catch {
+      if {[redis_command $fd BF.EXISTS target hello] != 1 ||
+          [redis_command $fd DBSIZE] != 501} { error "Incomplete dataset after $mode startup" }
+    } err opts]
+    catch {redis_command $fd SHUTDOWN NOSAVE}
+    close $fd
+    if {$failed} { return -options $opts $err }
+  }
+}
+
 test_assert "Data survives BGSAVE + restart" {
   r DEL persist_test
   r BF.RESERVE persist_test 0.01 1000
@@ -1136,9 +1171,11 @@ foreach preamble {yes no} {
 
     begin_bloom_import aof_src aof_dst 1
     r CONFIG SET aof-use-rdb-preamble $preamble
-    r BGREWRITEAOF
-    wait_persistence_idle aof_rewrite_in_progress
-    if {![string match "*aof_last_bgrewrite_status:ok*" [r INFO persistence]]} { error "AOF rewrite failed" }
+    BloomAof::RewriteAof $redis_fd 15000
+    set base [BloomAof::ActiveAofBase $test_dir]
+    if {[file extension $base] ne [expr {$preamble eq "yes" ? ".rdb" : ".aof"}]} {
+      error "Unexpected base for preamble $preamble: $base"
+    }
 
     # Restart
     catch {redis_command $redis_fd SHUTDOWN NOSAVE}
@@ -1317,7 +1354,7 @@ test_assert "Native BF config overrides filter defaults" {
 
 test_error "Startup rejects an occupied port without shutting down its owner" {
   start_redis $port $test_dir collision.rdb
-} "Port $port belongs to PID *"
+} "Port $port belongs to pid *"
 
 test_assert "Original server still responds after a port collision" {
   if {[r PING] ne "PONG"} { error "Original server is unavailable" }

@@ -299,8 +299,7 @@ assert_eq $post_digest $pre_digest "digest identical after RDB reload"
 redis_command $fd CONFIG SET aof-use-rdb-preamble no
 assert_eq [redis_command $fd CONFIG SET appendonly yes] "OK" "enable AOF"
 WaitForAof $fd 15000
-assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "BGREWRITEAOF"
-WaitForAof $fd 15000
+assert_eq [RewriteAof $fd 15000] "Background append only file rewriting started" "BGREWRITEAOF"
 assert_aof_chunks $tmpdir G.LOADCHUNK g1 1
 # Recover the current incremental command after the rewritten base.
 redis_command $fd G.EDGE.ADD chain a b R CREATED_AT 10 AUTOCREATE
@@ -423,8 +422,7 @@ file delete -force $rtmpdir
 
 # Trigger multi-chunk BGREWRITEAOF on big_g, then issue incremental G.EDGE.SET on EdgeId 598, and restart from AOF
 WaitForAof $fd 15000
-assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "multi-chunk BGREWRITEAOF"
-WaitForAof $fd 15000
+assert_eq [RewriteAof $fd 15000] "Background append only file rewriting started" "multi-chunk BGREWRITEAOF"
 assert_aof_chunks $tmpdir G.LOADCHUNK big_g 2
 assert_eq [redis_command $fd G.EDGE.SET big_g 598 WEIGHT 7.75] "OK" "post-rewrite G.EDGE.SET on EdgeId 598"
 set big_pre_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]

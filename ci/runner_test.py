@@ -4,18 +4,25 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import bitmap_soak_test as bitmap
+import graph_soak_test as graph
 import json_soak_test as json_soak
+import linux_combined_chaos_test as chaos
+import queue_soak_test as queue
+import ratelimit_soak_test as ratelimit
+import timeseries_soak_test as timeseries
 import redis
 import search_soak_test as search
 from cluster_helpers import cluster_ports, paused_node
 from linux_combined_chaos_test import expected_read_error, verify_write_recovery, write_live_hash
 from persistence import wait_persistence
+from soak_server import SoakServer
 
 
 class RunnerTest(unittest.TestCase):
@@ -23,7 +30,7 @@ class RunnerTest(unittest.TestCase):
         errors, stop, work = [], threading.Event(), Mock()
         with patch.object(bitmap.socket, "create_connection") as open_socket, \
                 patch.object(bitmap.RespClient, "cmd", return_value={"proto": 2}):
-            bitmap.run_worker(0, 1234, 3, work, errors, stop)
+            bitmap.run_worker(0, lambda: bitmap.RespClient("127.0.0.1", 1234, proto=3), work, errors, stop)
             open_socket.return_value.close.assert_called_once()
         work.assert_not_called()
         self.assertTrue(stop.is_set())
@@ -115,6 +122,65 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual([call.args[0] for call in client.hset.call_args_list],
                          ["ch:recovered:cj:{w0}:1", "ch:recovered:ch:{w7}:1007", "ch:recovered:ch:{w10}:1010"])
         self.assertEqual(owner.hget.call_count, 2)
+
+    def test_index_deadline_interrupts_blocked_read(self):
+        previous = signal.getsignal(signal.SIGALRM)
+        sock, peer = socket.socketpair()
+        with sock, peer:
+            sock.settimeout(2)
+            with self.assertRaisesRegex(AssertionError, "JSON indexing exceeded"):
+                with chaos.index_deadline("blocked", 0.05):
+                    sock.recv(1)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0, 0))
+
+    def test_late_idle_index_is_rejected(self):
+        masters = [(10000 + i, Mock()) for i in range(3)]
+        for i, (_, client) in enumerate(masters):
+            client.cluster.return_value = str(i)
+            client.keys.return_value = [f"k{i}"]
+
+        def info(busy):
+            return dict(indexing=busy, percent_indexed=1 - busy, num_docs=3 - busy, cluster_shards=[
+                dict(node_id=str(i), num_docs=1 - (busy if not i else 0), indexing=busy if not i else 0)
+                for i in range(3)])
+
+        hits = dict(total_results=3, results=[dict(id=f"k{i}") for i in range(3)])
+        masters[0][1].execute_command.side_effect = [info(1), hits, info(0), hits, hits]
+        with patch.object(chaos, "time") as clock:
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = lambda _: setattr(clock.monotonic, "return_value", 2.1)
+            with self.assertRaisesRegex(AssertionError, "late FT.INFO"):
+                chaos.check_json_index(masters, {f"k{i}": i for i in range(3)}, "delayed")
+
+        replica = MagicMock()
+        replica.info.return_value = {"master_port": 10000}
+        replica.keys.return_value = ["k0"]
+        pipe = replica.pipeline.return_value.__enter__.return_value
+        pipe.execute.return_value = ("OK", "OK", dict(indexing=1, percent_indexed=0, num_docs=0))
+        replica.execute_command.side_effect = [dict(indexing=0, percent_indexed=1, num_docs=1),
+                                               dict(total_results=1, results=[dict(id="k0")])]
+        with patch.object(chaos, "time") as clock, patch.object(chaos, "wait_for_seed"):
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = lambda _: setattr(clock.monotonic, "return_value", 2.1)
+            with self.assertRaisesRegex(AssertionError, "TAKEOVER late FT.INFO"):
+                chaos.check_promotion_progress((0, *masters[0]), [(3, 10003, replica)])
+
+    def test_verified_server_rejects_replaced_worker_endpoint(self):
+        with tempfile.TemporaryDirectory() as directory, patch("soak_server.subprocess.Popen") as spawn:
+            proc = spawn.return_value
+            proc.pid, proc.poll.return_value, proc.wait.return_value = 123, None, 0
+            primary, stranger = Mock(), Mock()
+            primary.cmd.side_effect = ["process_id:123\r\nloading:0\r\n", "PONG"]
+            stranger.cmd.return_value = "process_id:321\r\nloading:0\r\n"
+            server = SoakServer(["redis-server"], 1234, directory, Mock(side_effect=[primary, stranger]), 1)
+            self.assertIs(server.client, primary)
+            with self.assertRaisesRegex(RuntimeError, "belongs to pid 321, expected 123"):
+                server.connect()
+            stranger.cmd.assert_called_once_with("INFO", "server", "persistence")
+            stranger.close.assert_called_once()
+            server.stop()
+            proc.terminate.assert_called_once()
 
     def test_json_protocol_must_survive_restart(self):
         first, second = Mock(), Mock()
@@ -212,6 +278,33 @@ class RunnerTest(unittest.TestCase):
                         wait_persistence(client, "rdb", 1)
                 finally:
                     client.close()
+
+    def test_all_soak_clients_reject_malformed_info(self):
+        body = b"rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n"
+        self.assertEqual(len(body), 53)
+        for module in (search, json_soak, bitmap, graph, timeseries, queue, ratelimit):
+            for header, data, end, valid in [
+                    (b"$53", body, b"\r\n", True), (b"=57", b"txt:" + body, b"\r\n", True),
+                    (b"$53", body, b"!!", False), (b"$ 53", body, b"\r\n", False),
+                    (b"$5_3", body, b"\r\n", False), (b"$53\r", body, b"\r\n", False),
+                    (b"+rdb_bgsave_in_progress:0\rrdb_last_bgsave_status:ok", b"", b"", False),
+                    (b"$+53", body, b"\r\n", False), (b"=53", body, b"\r\n", False),
+                    (b"=57", b"txt!" + body, b"\r\n", False)]:
+                sock, peer = socket.socketpair()
+                options = {"proto": 2} if module is bitmap else {}
+                with self.subTest(module=module.__name__, header=header, end=end), sock, peer, \
+                        patch.object(socket, "create_connection", return_value=sock):
+                    client = module.RespClient("127.0.0.1", 1234, **options)
+                    try:
+                        peer.sendall(header + b"\r\n" + data + end)
+                        peer.shutdown(socket.SHUT_WR)
+                        if valid:
+                            wait_persistence(client, "rdb", 1)
+                        else:
+                            with self.assertRaises(search.RespError):
+                                wait_persistence(client, "rdb", 1)
+                    finally:
+                        client.close()
 
     def test_detached_child_is_reaped_and_fails_job(self):
         result = subprocess.run([

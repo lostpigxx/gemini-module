@@ -561,28 +561,16 @@ test_error "TDIGEST.LOADCHUNK on existing key returns WRONGTYPE" {
 } {WRONGTYPE*}
 
 test_assert "TDIGEST AOF rewrite and reload via TDIGEST.LOADCHUNK" {
-  set aof_port [find_free_port]
-  set aof_dir [file join $::test_dir "aof_${aof_port}"]
-  file delete -force $aof_dir
-  file mkdir $aof_dir
-  set afd [start_redis $aof_port $aof_dir aof.rdb \
-    --save "" --appendonly yes --aof-use-rdb-preamble no]
-  set failed [catch {
+  WithBloomAofServer {
     redis_command $afd TDIGEST.CREATE td_aof COMPRESSION 150
     redis_command $afd TDIGEST.ADD td_aof 10 20 30 40 50 60 70 80 90 100
-    redis_command $afd BGREWRITEAOF
-    source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
-    WaitForAof $afd 5000
+    BloomAof::RewriteAof $afd 5000
+    BloomAof::assert_aof_chunks $aof_dir TDIGEST.LOADCHUNK td_aof 1 3
 
     redis_command $afd DEBUG LOADAOF
     set lo [redis_command $afd TDIGEST.MIN td_aof]
     set hi [redis_command $afd TDIGEST.MAX td_aof]
-  } err opts]
-  catch {redis_command $afd SHUTDOWN NOSAVE}
-  catch {close $afd}
-  after 150
-  file delete -force $aof_dir
-  if {$failed} { return -options $opts $err }
+  }
 
   if {abs($lo - 10.0) > 0.0001 || abs($hi - 100.0) > 0.0001} {
     error "AOF reload mismatch: min=$lo max=$hi"

@@ -226,6 +226,7 @@ launch_job "Tcl: gemini-bloom (Top-K)"   tclsh modules/gemini-bloom/tests/tcl/to
 launch_job "Tcl: gemini-bloom (T-Digest)" tclsh modules/gemini-bloom/tests/tcl/tdigest_test.tcl "./$BUILD_DIR/gemini_bloom.so"
 launch_job "Tcl: gemini-json"            tclsh modules/gemini-json/tests/tcl/json_test.tcl "./$BUILD_DIR/gemini_json.so"
 launch_job "Tcl: server lifecycle and AOF deadlines" tclsh ci/restart_test.tcl "./$BUILD_DIR/gemini_json.so"
+launch_job "Soak server ownership and abnormal exit" python3 ci/soak_server_test.py "./$BUILD_DIR"
 launch_job "Tcl: gemini-bitmap"          tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl "./$BUILD_DIR/gemini_bitmap.so"
 launch_job "Tcl: gemini-timeseries"      tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl "./$BUILD_DIR/gemini_timeseries.so"
 launch_job "Tcl: gemini-graph"           tclsh modules/gemini-graph/tests/tcl/graph_test.tcl "./$BUILD_DIR/gemini_graph.so"

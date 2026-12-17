@@ -24,13 +24,14 @@ import os
 import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 
 from persistence import wait_persistence
+from soak_server import SoakServer
+from soak_resp import read_bulk, resp_length, split_header
 
 
 UINT64_MAX = (1 << 64) - 1
@@ -85,8 +86,7 @@ class RespClient:
 
     def _read_reply(self, raw_bytes=False):
         line = self._read_line()
-        prefix = line[:1]
-        payload = line[1:]
+        prefix, payload = split_header(line)
         if prefix == b"+":
             return payload.decode("utf-8", errors="replace")
         if prefix == b"-":
@@ -94,17 +94,7 @@ class RespClient:
         if prefix == b":":
             return int(payload)
         if prefix in (b"$", b"="):
-            n = int(payload)
-            if n < 0:
-                return None
-            data = self._read_exact(n)
-            self._read_exact(2)
-            if raw_bytes:
-                return data
-            s = data.decode("utf-8", errors="replace")
-            if prefix == b"=" and len(s) >= 4 and s[3] == ":":
-                return s[4:]
-            return s
+            return read_bulk(prefix, payload, self._read_exact, raw_bytes)
         if prefix == b"_":
             return None
         if prefix == b"#":
@@ -112,12 +102,12 @@ class RespClient:
         if prefix == b",":
             return float(payload)
         if prefix in (b"*", b"~"):
-            n = int(payload)
+            n = resp_length(prefix, payload)
             if n < 0:
                 return None
             return [self._read_reply(raw_bytes=raw_bytes) for _ in range(n)]
         if prefix == b"%":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             out = {}
             for _ in range(n):
                 k = self._read_reply()
@@ -142,7 +132,7 @@ class RespClient:
         return self._read_reply(raw_bytes=raw_bytes)
 
 
-def start_server(port, workdir, module_path, extra_args=None):
+def start_server(port, workdir, module_path, proto, extra_args=None):
     cmd = [
         "redis-server",
         "--port", str(port),
@@ -155,44 +145,11 @@ def start_server(port, workdir, module_path, extra_args=None):
     ]
     if extra_args:
         cmd.extend(extra_args)
-    log_path = os.path.join(workdir, f"server_{port}.log")
-    log_f = open(log_path, "wb")
-    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-    for _ in range(200):
-        time.sleep(0.05)
-        c = None
-        try:
-            c = RespClient("127.0.0.1", port, proto=2)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return proc, log_f
-            c.close()
-        except OSError:
-            if c is not None:
-                c.close()
-        except RuntimeError as exc:
-            if c is not None:
-                c.close()
-            if "LOADING" not in str(exc):
-                raise
-    proc.kill()
-    log_f.close()
-    raise RuntimeError(f"redis-server failed to start on port {port} (see {log_path})")
 
+    def client(host, port):
+        return RespClient(host, port, proto=proto)
 
-def stop_server(proc, port, log_f):
-    try:
-        c = RespClient("127.0.0.1", port, proto=2)
-        c.cmd("SHUTDOWN", "NOSAVE")
-        c.close()
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-    log_f.close()
+    return SoakServer(cmd, port, workdir, client, 10, shutdown=True, stop_timeout=3)
 
 
 def parse_info_int(info_text, key):
@@ -216,10 +173,10 @@ def pick_offset(rng):
     return UINT64_MAX - rng.randrange(0, 32)
 
 
-def run_worker(tid, port, proto, workload, errors, stop_event):
+def run_worker(tid, connect, workload, errors, stop_event):
     cli = None
     try:
-        cli = RespClient("127.0.0.1", port, proto=proto)
+        cli = connect()
         workload(tid, cli)
     except Exception as exc:
         errors.append(f"worker-{tid}: {exc!r}")
@@ -270,24 +227,15 @@ def main():
     os.makedirs(replica_dir, exist_ok=True)
 
     master_port = find_free_port()
-    replica_port = find_free_port()
-    master_proc = replica_proc = None
-    master_log = replica_log = None
-
+    master = replica = None
     try:
-        master_proc, master_log = start_server(
-            master_port, master_dir, module_path,
-            extra_args=["--repl-diskless-sync-delay", "0"],
-        )
-        replica_proc, replica_log = start_server(
-            replica_port,
-            replica_dir,
-            module_path,
-            extra_args=["--replicaof", "127.0.0.1", str(master_port)],
-        )
-
-        admin = RespClient("127.0.0.1", master_port, proto=proto)
-        rep = RespClient("127.0.0.1", replica_port, proto=proto)
+        master = start_server(master_port, master_dir, module_path, proto,
+                              extra_args=["--repl-diskless-sync-delay", "0"])
+        replica_port = find_free_port()
+        replica = start_server(replica_port, replica_dir, module_path, proto,
+                               extra_args=["--replicaof", "127.0.0.1", str(master_port)])
+        admin = master.client
+        rep = replica.client
 
         # Wait for initial replication link
         synced = False
@@ -388,7 +336,7 @@ def main():
                 op_counts[tid] += 1
 
         threads = [
-            threading.Thread(target=run_worker, args=(i, master_port, proto, workload, errors, stop_event), daemon=True)
+            threading.Thread(target=run_worker, args=(i, master.connect, workload, errors, stop_event), daemon=True)
             for i in range(num_workers)
         ]
         for t in threads:
@@ -440,41 +388,22 @@ def main():
         start_maintenance(admin, "BGREWRITEAOF", final_snapshot=True)
         wait_persistence(admin, "aof", 15)
 
-        admin.close()
-        rep.close()
-        stop_server(replica_proc, replica_port, replica_log)
-        replica_proc = None
-        stop_server(master_proc, master_port, master_log)
-        master_proc = None
+        replica.stop()
+        master.stop()
 
-        # 1) Verify RDB restart recovery
-        rdb_port = find_free_port()
-        rdb_proc, rdb_log = start_server(rdb_port, master_dir, module_path, extra_args=["--appendonly", "no"])
-        try:
-            c = RespClient("127.0.0.1", rdb_port, proto=proto)
-            rdb_digest = c.cmd("DEBUG", "DIGEST")
-            assert c.cmd("RB.CARD", "soak:large_bitset") == 49200
-            c.close()
-            if rdb_digest != master_digest:
-                raise RuntimeError(f"RDB restart digest mismatch: {rdb_digest} != {master_digest}")
-        finally:
-            stop_server(rdb_proc, rdb_port, rdb_log)
-
-        # 2) Verify AOF-only multi-chunk restart recovery
-        rdb_file = os.path.join(master_dir, "dump.rdb")
-        if os.path.exists(rdb_file):
-            os.remove(rdb_file)
-        aof_port = find_free_port()
-        aof_proc, aof_log = start_server(aof_port, master_dir, module_path, extra_args=["--appendonly", "yes"])
-        try:
-            c = RespClient("127.0.0.1", aof_port, proto=proto)
-            aof_digest = c.cmd("DEBUG", "DIGEST")
-            assert c.cmd("RB.CARD", "soak:large_bitset") == 49200
-            c.close()
-            if aof_digest != master_digest:
-                raise RuntimeError(f"AOF restart digest mismatch: {aof_digest} != {master_digest}")
-        finally:
-            stop_server(aof_proc, aof_port, aof_log)
+        # Verify RDB and AOF separately, including process identity on each new connection.
+        for kind in ("RDB", "AOF"):
+            if kind == "AOF":
+                rdb_file = os.path.join(master_dir, "dump.rdb")
+                if os.path.exists(rdb_file):
+                    os.remove(rdb_file)
+            master = start_server(find_free_port(), master_dir, module_path, proto,
+                                  extra_args=["--appendonly", "yes" if kind == "AOF" else "no"])
+            digest = master.client.cmd("DEBUG", "DIGEST")
+            assert master.client.cmd("RB.CARD", "soak:large_bitset") == 49200
+            if digest != master_digest:
+                raise RuntimeError(f"{kind} restart digest mismatch: {digest} != {master_digest}")
+            master.stop()
 
         total_ops = sum(op_counts)
         print(
@@ -483,10 +412,9 @@ def main():
             f"master==replica==RDB==AOF digest {master_digest[:12]}... ==="
         )
     finally:
-        if replica_proc is not None:
-            stop_server(replica_proc, replica_port, replica_log)
-        if master_proc is not None:
-            stop_server(master_proc, master_port, master_log)
+        for server in (replica, master):
+            if server is not None and server.client is not None:
+                server.abort()
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 

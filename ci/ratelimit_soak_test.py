@@ -14,13 +14,14 @@ import os
 import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 
 from persistence import wait_persistence
+from soak_server import SoakServer
+from soak_resp import read_bulk, resp_length, split_header
 
 
 def find_free_port():
@@ -68,27 +69,22 @@ class RespClient:
 
     def _read_reply(self):
         line = self._read_line()
-        prefix = line[:1]
-        payload = line[1:]
+        prefix, payload = split_header(line)
         if prefix == b"+":
             return payload.decode("utf-8", errors="replace")
         if prefix == b"-":
             raise RespError(payload.decode("utf-8", errors="replace"))
         if prefix == b":":
             return int(payload)
-        if prefix == b"$":
-            n = int(payload)
-            if n < 0:
-                return None
-            raw = self._read_exact(n + 2)
-            return raw[:-2].decode("utf-8", errors="replace")
+        if prefix in (b"$", b"="):
+            return read_bulk(prefix, payload, self._read_exact)
         if prefix == b"*":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             if n < 0:
                 return None
             return [self._read_reply() for _ in range(n)]
         if prefix == b"%":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             return [self._read_reply() for _ in range(n * 2)]
         if prefix == b"_":
             return None
@@ -121,8 +117,6 @@ def find_redis_bin():
 
 
 def start_server(bin_path, mod_path, port, workdir, appendonly=False):
-    log_path = os.path.join(workdir, f"server_{port}.log")
-    log_f = open(log_path, "wb")
     cmd = [
         bin_path,
         "--port", str(port),
@@ -133,34 +127,7 @@ def start_server(bin_path, mod_path, port, workdir, appendonly=False):
         "--enable-debug-command", "yes",
         "--loadmodule", os.path.abspath(mod_path),
     ]
-    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-    for _ in range(60):
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return proc, log_f
-            c.close()
-        except Exception:
-            time.sleep(0.1)
-    raise RuntimeError(f"Server failed to start on port {port}")
-
-
-def stop_server(proc, port, log_f):
-    try:
-        c = RespClient("127.0.0.1", port)
-        c.cmd("SHUTDOWN", "NOSAVE")
-        c.close()
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=3)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    log_f.close()
+    return SoakServer(cmd, port, workdir, RespClient, 6, shutdown=True, stop_timeout=3)
 
 
 def main():
@@ -174,7 +141,7 @@ def main():
     bin_path = find_redis_bin()
     port = find_free_port()
     workdir = tempfile.mkdtemp(prefix="gemini_rl_soak_")
-    proc, log_f = start_server(bin_path, mod_path, port, workdir, appendonly=True)
+    server = None
 
     errors = []
     ops_total = [0]
@@ -183,7 +150,8 @@ def main():
     keys = [f"soak:rl:{i}" for i in range(12)]
 
     try:
-        setup = RespClient("127.0.0.1", port)
+        server = start_server(bin_path, mod_path, port, workdir, appendonly=True)
+        setup = server.client
         for k in keys:
             setup.cmd(
                 "RL.CREATE", k,
@@ -192,15 +160,15 @@ def main():
                 "RULE", "win", "SLIDING_WINDOW", "LIMIT", "500", "PERIOD", "10000",
                 "RULE", "conc", "CONCURRENCY", "LIMIT", "16", "DEFAULT_TTL", "2000",
             )
-        setup.close()
 
         def worker(wid):
             rng = random.Random(20261210 + wid)
-            c = RespClient("127.0.0.1", port)
+            c = None
             local_leases = []
             local_ops = 0
             seq = 0
             try:
+                c = server.connect()
                 while not stop_evt.is_set():
                     k = rng.choice(keys)
                     op = rng.randint(0, 19)
@@ -246,7 +214,8 @@ def main():
             except Exception as e:
                 errors.append(f"worker {wid}: {e!r}")
             finally:
-                c.close()
+                if c is not None:
+                    c.close()
                 with ops_lock:
                     ops_total[0] += local_ops
 
@@ -256,7 +225,7 @@ def main():
 
         try:
             t_end = time.time() + duration_sec
-            bg_c = RespClient("127.0.0.1", port)
+            bg_c = server.client
             while time.time() < t_end and not errors:
                 time.sleep(min(2.0, max(0.1, t_end - time.time())))
                 wait_persistence(bg_c, "aof", 5)
@@ -277,19 +246,19 @@ def main():
         assert len(bases) == 1 and bases[0].endswith(".base.aof"), manifest
         assert b"\r\nRL.LOADCHUNK\r\n" in (aof_dir / bases[0]).read_bytes(), "Missing RL.LOADCHUNK"
         digests_before = {k: bg_c.cmd("DEBUG", "DIGEST-VALUE", k) for k in keys}
-        bg_c.close()
 
-        stop_server(proc, port, log_f)
-        proc, log_f = start_server(bin_path, mod_path, port, workdir, appendonly=True)
-        chk = RespClient("127.0.0.1", port)
+        server.stop()
+        server = start_server(bin_path, mod_path, port, workdir, appendonly=True)
+        chk = server.client
         for k, d in digests_before.items():
             d2 = chk.cmd("DEBUG", "DIGEST-VALUE", k)
             assert d2 == d, f"AOF reload digest mismatch for {k}: {d} != {d2}"
-        chk.close()
+        server.stop()
 
         print(f"PASS: gemini-ratelimit soak ({duration_sec}s, {num_workers} workers, {ops_total[0]} ops, AOF reload verified)")
     finally:
-        stop_server(proc, port, log_f)
+        if server is not None and server.client is not None:
+            server.abort()
         shutil.rmtree(workdir, ignore_errors=True)
 
 

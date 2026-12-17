@@ -1,4 +1,4 @@
-# Shared by Search and JSON standalone persistence tests.
+# Shared by the standalone persistence tests for Search, JSON and Bloom.
 source [file join [file dirname [info script]] assert_aof.tcl]
 
 proc redis_connect {host port} {

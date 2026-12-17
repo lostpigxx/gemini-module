@@ -13,13 +13,14 @@ import os
 import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 
 from persistence import wait_persistence
+from soak_server import SoakServer
+from soak_resp import read_bulk, resp_length, split_header
 
 
 def find_free_port():
@@ -67,23 +68,17 @@ class RespClient:
 
     def _read_reply(self):
         line = self._read_line()
-        prefix = line[:1]
-        payload = line[1:]
+        prefix, payload = split_header(line)
         if prefix == b"+":
             return payload.decode("utf-8", errors="replace")
         if prefix == b"-":
             raise RespError(payload.decode("utf-8", errors="replace"))
         if prefix == b":":
             return int(payload)
-        if prefix == b"$":
-            n = int(payload)
-            if n < 0:
-                return None
-            data = self._read_exact(n)
-            self._read_exact(2)
-            return data.decode("utf-8", errors="replace")
+        if prefix in (b"$", b"="):
+            return read_bulk(prefix, payload, self._read_exact)
         if prefix == b"*":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             if n < 0:
                 return None
             return [self._read_reply() for _ in range(n)]
@@ -111,41 +106,28 @@ def main():
     port = find_free_port()
     workdir = tempfile.mkdtemp(prefix="gemini_ts_soak_")
 
-    proc = subprocess.Popen(
-        [
-            redis_bin,
-            "--port", str(port),
-            "--dir", workdir,
-            "--save", "",
-            "--appendonly", "yes",
-            "--aof-use-rdb-preamble", "no",
-            "--loadmodule", so_path,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
+    command = [
+        redis_bin,
+        "--port", str(port),
+        "--dir", workdir,
+        "--save", "",
+        "--appendonly", "yes",
+        "--aof-use-rdb-preamble", "no",
+        "--loadmodule", so_path,
+    ]
+    server = None
     try:
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            try:
-                c = RespClient("127.0.0.1", port)
-                if c.cmd("PING") == "PONG":
-                    c.close()
-                    break
-                c.close()
-            except Exception:
-                time.sleep(0.05)
-
+        server = SoakServer(command, port, workdir, RespClient, 10)
         stop_evt = threading.Event()
         errors = []
         ops_count = [0] * 4
 
         def worker(wid):
             rng = random.Random(1000 + wid)
-            c = RespClient("127.0.0.1", port)
+            c = None
             ts_cur = 100000
             try:
+                c = server.connect()
                 while not stop_evt.is_set():
                     k = f"soak:ts:{wid}:{rng.randint(0, 15)}"
                     r = rng.randint(0, 99)
@@ -175,7 +157,8 @@ def main():
             except Exception as e:
                 errors.append(f"w{wid} fatal: {e}")
             finally:
-                c.close()
+                if c is not None:
+                    c.close()
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
         for t in threads:
@@ -183,7 +166,7 @@ def main():
 
         # Trigger background AOF rewrite & BGSAVE mid-soak
         try:
-            admin = RespClient("127.0.0.1", port)
+            admin = server.client
             end_time = time.time() + duration
             did_rewrite = False
             while time.time() < end_time:
@@ -204,16 +187,13 @@ def main():
         assert admin.cmd("PING") == "PONG"
         info = admin.cmd("INFO", "GeminiTimeSeries")
         assert "GmTSeries" in info
-        admin.close()
 
+        server.stop()
         print(f"PASS: gemini-timeseries soak ({duration:.0f}s, 4 workers, {sum(ops_count)} ops, 0 errors)")
         return 0
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        if server is not None and server.client is not None:
+            server.abort()
         shutil.rmtree(workdir, ignore_errors=True)
 
 

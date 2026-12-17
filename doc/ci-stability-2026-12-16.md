@@ -286,6 +286,64 @@ Linux 两组 TSan 通过，AVX2 选集 74/74。后续报告提交的独立运行
 | Valkey 9.0.5 | 43/43，182 秒 | 43/43，127 秒 | 1032、1029 | 6142、6010 |
 | Valkey 9.1.1 | 43/43，184 秒 | 43/43，127 秒 | 987、1032 | 7271、6010 |
 
+## 2026-12-17 第四次独立复审后的修复
+
+[复审记录](https://github.com/lostpigxx/gemini-module/pull/112#issuecomment-7792599344)对应 `e25dbb9`。
+六项都涉及测试的隔离、判定或时序。本轮修改测试和运行器，未改模块的 C++ 实现。
+
+| 等级 | 原因和影响 | 修改与回归 |
+| --- | --- | --- |
+| P1 | 选端口后另一进程可先绑定。TCP 或 PING 成功会把别的服务当成新实例，导致误写、误关机或虚假的恢复成功。 | 七个自建客户端共用 `SoakServer`，在主连接、工作线程及重启连接核对进程存活、PID、加载状态和 PING，复用该连接。Bloom 在 redis-py 的单连接上检查 PID 和就绪状态，并禁止透明重连。 |
+| P2 | SAVE 成功后丢弃进程退出码，SIGKILL 也能进入重载验证。 | 启动下一代实例和报告成功前检查进程存活及正常退出。SHUTDOWN 要求空 EOF，超时或异常时回收自有进程并输出诊断。 |
+| P2 | 两处 Chaos 只在忙碌分支检查耗时，迟到的空闲结果仍能通过。 | 强制提升和集群汇总分别执行两秒上限，覆盖首个请求和阻塞读取。每次 FT.INFO 返回及离开检查前核对单调时钟，保留空闲时的精确计数和 ID 校验。 |
+| P2 | Bloom 在命令返回后才开始计时，增量 AOF 足以让回放通过。原有 CMS 和 Top-K 大对象也未越过 32 MiB。 | 共用 `RewriteAof`，计数、命令、完成状态共用原预算。按 manifest 解析活动基文件中的真实 RESP 记录，跳过二进制正文。三个用例均验证单块，CMS 和 Top-K 使用约 34 MB 的对象，另验元数据与至少两个数据块及连续偏移，然后执行原回放断言。 |
+| P3 | 断连注入和 EOF 读取争用 150 ms，调度延迟会改变失败阶段。 | 先断开真实连接并读实际 EOF。仅在等待退出时控制时钟，核对 PID、同一截止时间、实际超时阶段和进程清理，保留两秒外层检查。 |
+| P3 | Python 的整数转换接受空白、符号和下划线，部分解析器未核对尾部或 RESP3 格式标记。 | 七个客户端共用长度和正文校验。用 socketpair 向每个客户端各发送两种正常帧及八种非法帧，检查持久化等待的最终判定。 |
+
+### 故障注入和正常对照
+
+- 三引擎分别通过运行器 19/19、真实进程回归 5/5。JSON、Search 均在端口被抢占时拒绝继续，
+  原进程存活且仅有未经改写的哨兵键。对 SAVE 成功的进程注入 SIGKILL，确认退出码为 -9 且没有启动第二个实例。
+  另在关机阶段注入异常退出和 SIGSTOP，核对异常及回收。macOS Redis 7.2.11 也通过五项进程回归。
+- 补充的端口替换实验发现，redis-py 6.1.0 和 8.2.0 的单连接配置仍会重建套接字。
+  旧进程正常退出后在同一端口启动自有替代实例，三个引擎都收到了原客户端的写入。
+  加入重连回调，在发送业务命令前断开并报错。复测三个替代实例均保持空库，常规 RESP2、RESP3 写入仍通过。
+- 六节点强制提升后对新主、自动切换后对协调节点分别执行 `CLIENT PAUSE 2100 ALL`。
+  三个引擎各两条路径，连续两轮共 12 次均因超时退出，耗时 2.000 至 2.005 秒。另用可控时钟验证先忙后闲的迟到回复，
+  验证阻塞读取能被中断。暂停影响回复时间，不能据此推断真实建索引耗时。
+- 每个引擎对 CMS、Top-K、T-Digest 的临时测试副本分别用 PING 替换重写、改错预期 LOADCHUNK 名称，
+  再在 CMS 重写前执行 `CLIENT PAUSE 5400 ALL`。首次超时暴露出连接关闭后遗留进程，改为持有并回收子进程。
+  最终 21/21 在目标断言处失败，外层未再发现泄漏。正常对照在三引擎和 macOS 分别通过 43/43、38/38、60/60。
+- 在断连与 EOF 读取之间分别插入 0、100、175、300 毫秒延迟。三引擎共 12/12 均命中等待退出阶段，
+  原主服务可用，故障实例已回收。macOS 也通过 Tcl 生命周期测试。
+
+### 六并发额外发现的 Bloom 启动竞争（P2）
+
+在上述修复的中间版本，四并发通过后，六并发的 Redis 7.2.11 BF 用例出现 190 通过、1 失败。
+启用 RDB 前导的 AOF 重启后，检查未完成导入的命令收到了 `LOADING Redis is loading the dataset in memory`。
+当时两个启动入口只核对 `INFO server` 中的进程号，而服务在加载期间已可以回复 INFO。
+
+向独立快照写入 500 个普通键和一个 Bloom 键，使用 `--key-load-delay 1000` 和
+`--loading-process-events-interval-bytes 1024` 在装载过程中处理请求。命令行与配置文件两种方式在三个引擎上
+共六次都提前返回，第一次 BF.EXISTS 均报 LOADING，等到空闲后均返回 1。两个入口现共用
+`WaitForServer`，沿用十秒预算，核对同一进程和 `loading=0`。六次注入的首次读取均成功。
+新增回归直接断言第一次 BF.EXISTS 及 DBSIZE=501，BF 的显式 AOF 重写还核对计数和实际基文件格式。
+三个引擎的 BF 独立套件各连续两次通过 192/192，macOS 通过 192/192。
+
+### 三引擎验证
+
+本机 Linux arm64 从源码编译八个模块，普通和 ASan+UBSan 各引擎均为 1228/1228，
+Search 两组 TSan 测试均通过。Valkey 9.1 临时容器内离线补齐 OpenSSL 3.5.10 后验证 mTLS。
+每个引擎固定四核，按 CI 时长分别运行四并发和六并发。两轮逐项对照上一版 133 个任务，
+每个引擎新增一项进程回归，每轮 136/136，含 39 项 Soak。无跳过、重复任务或遗留进程。
+六次切换均通过 JSON 300/300、三主写入及双路读回。两组数字依次对应四并发和六并发。
+
+| 引擎 | 四并发 | 六并发 | Queue 第四次全量同步完成时间（毫秒） | 额外验证的写入槽 |
+| --- | --- | --- | --- | --- |
+| Redis 7.2.11 | 48/48，195 秒 | 48/48，135 秒 | 51、51 | 无、无 |
+| Valkey 9.0.5 | 44/44，178 秒 | 44/44，129 秒 | 983、980 | 7535、7271 |
+| Valkey 9.1.1 | 44/44，179 秒 | 44/44，130 秒 | 1037、1031 | 6010、6142 |
+
 ## 复现方式
 
 在对应引擎的独立 Linux 测试容器中，从仓库根目录执行。Redis 集成另设置
@@ -298,6 +356,10 @@ export BITMAP_SOAK_DURATION_SEC=20 TS_SOAK_DURATION_SEC=20 GRAPH_SOAK_DURATION_S
 MAX_PARALLEL_JOBS=4 CI_MODE=integration-and-soak bash ci/run_tests.sh
 MAX_PARALLEL_JOBS=6 CI_MODE=integration-and-soak bash ci/run_tests.sh
 python3 ci/runner_test.py -v
+python3 ci/soak_server_test.py build
+for suite in bloom cms topk tdigest; do
+  tclsh "modules/gemini-bloom/tests/tcl/${suite}_test.tcl" build/gemini_bloom.so || exit 1
+done
 tclsh ci/restart_test.tcl build/gemini_json.so
 tclsh modules/gemini-search/tests/tcl/search_test.tcl build/gemini_search.so
 tclsh modules/gemini-json/tests/tcl/json_test.tcl build/gemini_json.so

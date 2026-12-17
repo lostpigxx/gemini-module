@@ -18,12 +18,13 @@ import random
 import shutil
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import time
 
 from persistence import wait_persistence
+from soak_server import SoakServer
+from soak_resp import RespError, read_bulk, resp_length, split_header
 
 
 def search_total(res):
@@ -43,10 +44,6 @@ def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
-
-
-class RespError(Exception):
-    pass
 
 
 class RespClient:
@@ -81,8 +78,7 @@ class RespClient:
         if not line.endswith(b"\r\n"):
             raise EOFError("Incomplete RESP header")
         line = line[:-2]
-        prefix = line[:1]
-        body = line[1:]
+        prefix, body = split_header(line)
         if prefix == b"+":
             return body.decode("utf-8", "replace")
         if prefix == b"-":
@@ -96,25 +92,14 @@ class RespClient:
         if prefix == b"#":
             return body == b"t"
         if prefix in (b"$", b"="):
-            n = int(body)
-            if n == -1 and prefix == b"$":
-                return None
-            if n < 0:
-                raise RespError(f"Invalid bulk length {n}")
-            data = self.f.read(n)
-            if len(data) != n:
-                raise EOFError(f"Incomplete RESP body: expected {n} bytes, received {len(data)}")
-            if self.f.read(2) != b"\r\n":
-                raise RespError("Missing RESP bulk terminator")
-            s = data.decode("utf-8", "replace")
-            return s[4:] if prefix == b"=" and len(s) >= 4 and s[3] == ":" else s
+            return read_bulk(prefix, body, self.f.read)
         if prefix == b"*":
-            n = int(body)
+            n = resp_length(prefix, body)
             if n < 0:
                 return None
             return [self.read_resp() for _ in range(n)]
         if prefix == b"%":
-            n = int(body)
+            n = resp_length(prefix, body)
             d = {}
             for _ in range(n):
                 k = self.read_resp()
@@ -122,7 +107,7 @@ class RespClient:
                 d[k] = v
             return d
         if prefix == b"~":
-            n = int(body)
+            n = resp_length(prefix, body)
             return [self.read_resp() for _ in range(n)]
         raise RuntimeError(f"Unsupported RESP prefix: {prefix!r} ({line!r})")
 
@@ -156,44 +141,23 @@ def start_redis(module_path, port, workdir):
         "--loglevel", "warning",
         "--loadmodule", os.path.abspath(module_path),
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    for _ in range(600):
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                return proc
-        except OSError:
-            time.sleep(0.1)
-    proc.kill()
-    raise RuntimeError(f"redis-server failed to start on port {port}")
+    return SoakServer(cmd, port, workdir, RespClient, 60, stop_timeout=10)
 
 
-def connect_with_proto(port):
-    cli = RespClient("127.0.0.1", port)
-    forced = os.environ.get("RESP_PROTOCOL")
-    proto = 2
-    if forced == "3":
-        assert cli.cmd("HELLO", "3")["proto"] == 3
-        proto = 3
-    elif forced != "2":
-        try:
-            cli.cmd("HELLO", "3")
-            proto = 3
-        except Exception:
-            proto = 2
-    return cli, proto
-
-
-def wait_ready(cli, timeout=60.0):
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        try:
-            if cli.cmd("PING") == "PONG":
-                return
-        except RespError as e:
-            if "LOADING" not in str(e):
-                raise
-        time.sleep(0.1)
-    raise RuntimeError("Redis did not finish LOADING within timeout")
+def negotiate_protocol(cli, requested):
+    if requested not in ("auto", "2", "3"):
+        raise ValueError(f"Unknown RESP_PROTOCOL={requested}")
+    if requested == "2":
+        return 2
+    try:
+        reply = cli.cmd("HELLO", "3")
+    except RespError as exc:
+        if requested != "auto" or "NOPROTO" not in str(exc):
+            raise
+        return 2
+    if reply["proto"] != 3:
+        raise RuntimeError(f"Expected RESP3, got {reply!r}")
+    return 3
 
 
 def vec_bytes(vals):
@@ -218,12 +182,12 @@ def main():
     words_per_doc = 16 if init_docs >= 5000 else 4
     workdir = tempfile.mkdtemp(prefix="search_soak_")
     port = find_free_port()
-    proc = None
-    cli = None
+    server = None
 
     try:
-        proc = start_redis(module_path, port, workdir)
-        cli, proto = connect_with_proto(port)
+        server = start_redis(module_path, port, workdir)
+        cli = server.client
+        proto = negotiate_protocol(cli, os.environ.get("RESP_PROTOCOL", "auto"))
         print(
             f"gemini-search soak test: duration={duration}s, init_docs={init_docs}, "
             f"vec_docs={vec_docs}, bgsave={do_bgsave}, protocol=RESP{proto}"
@@ -504,14 +468,11 @@ def main():
         restart_s = 0.0
         if do_bgsave:
             cli.cmd("SAVE")
-            cli.close()
-            cli = None
-            proc.terminate()
-            proc.wait(timeout=10)
+            server.stop()
             t_rst = time.monotonic()
-            proc = start_redis(module_path, port, workdir)
-            cli, _ = connect_with_proto(port)
-            wait_ready(cli, timeout=120.0)
+            server = start_redis(module_path, port, workdir)
+            cli = server.client
+            negotiate_protocol(cli, str(proto))
             restart_s = time.monotonic() - t_rst
             post_total = cli.cmd("FT.SEARCH", "soak_hash", "*", "LIMIT", "0", "0")
             if search_total(post_total) != len(expected_cats):
@@ -527,6 +488,13 @@ def main():
                 if search_total(vk) == 0:
                     raise AssertionError("Post-restart HNSW KNN returned 0")
 
+        max_growth = max(16.0, init_docs * 0.002)
+        if mem_growth_mb > max_growth:
+            raise AssertionError(
+                f"Excessive memory growth during soak: {mem_growth_mb:.2f} MB > {max_growth:.2f} MB"
+            )
+
+        server.stop()
         print(
             f"PASS: soak completed — ops={ops}, checks={checks}, bgsaves={bgsaves}, "
             f"live_docs={len(expected_cats)}, vec_docs={len(vec_keys)}, "
@@ -534,22 +502,9 @@ def main():
             f"mem_delta={mem_growth_mb:+.2f} MB (end={mem_end/1048576:.2f} MB), "
             f"rss_delta={rss_growth_mb:+.2f} MB (end={rss_end/1048576:.2f} MB)"
         )
-        max_growth = max(16.0, init_docs * 0.002)
-        if mem_growth_mb > max_growth:
-            raise AssertionError(
-                f"Excessive memory growth during soak: {mem_growth_mb:.2f} MB > {max_growth:.2f} MB"
-            )
-
-        cli.close()
     finally:
-        if cli is not None:
-            cli.close()
-        if proc is not None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        if server is not None and server.client is not None:
+            server.abort()
         shutil.rmtree(workdir, ignore_errors=True)
 
 
