@@ -10,8 +10,21 @@
 
 namespace gemini_ts {
 
+namespace {
+std::atomic<uint64_t> g_live_compressed_chunks{0};
+std::atomic<uint64_t> g_live_uncompressed_chunks{0};
+}  // namespace
+
+uint64_t TsChunk::LiveCompressedChunks() { return g_live_compressed_chunks.load(std::memory_order_relaxed); }
+uint64_t TsChunk::LiveUncompressedChunks() { return g_live_uncompressed_chunks.load(std::memory_order_relaxed); }
+
 TsChunk::TsChunk(ChunkEncoding enc, uint32_t max_bytes, bool alloc_initial)
     : encoding_(enc), max_bytes_(max_bytes) {
+  if (encoding_ == ChunkEncoding::kCompressed) {
+    g_live_compressed_chunks.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    g_live_uncompressed_chunks.fetch_add(1, std::memory_order_relaxed);
+  }
   if (alloc_initial && encoding_ == ChunkEncoding::kCompressed) {
     uint32_t init_cap = std::min<uint32_t>(max_bytes, 64);
     if (init_cap < 32) init_cap = 32;
@@ -21,10 +34,14 @@ TsChunk::TsChunk(ChunkEncoding enc, uint32_t max_bytes, bool alloc_initial)
 
 TsChunk::~TsChunk() {
   if (encoding_ == ChunkEncoding::kCompressed) {
+    g_live_compressed_chunks.fetch_sub(1, std::memory_order_relaxed);
     GorillaDestroy(&gorilla_);
-  } else if (uncomp_data_) {
-    RMFree(uncomp_data_);
-    uncomp_data_ = nullptr;
+  } else {
+    g_live_uncompressed_chunks.fetch_sub(1, std::memory_order_relaxed);
+    if (uncomp_data_) {
+      RMFree(uncomp_data_);
+      uncomp_data_ = nullptr;
+    }
   }
 }
 

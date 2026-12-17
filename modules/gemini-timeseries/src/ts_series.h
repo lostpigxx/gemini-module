@@ -42,8 +42,8 @@ class TimeSeries {
 
   // Sample operations
   AddStatus AddSample(int64_t ts, double val, DuplicatePolicy override_policy,
-                      std::vector<CompactionFlush>* out_flushes = nullptr);
-  uint64_t DeleteRange(int64_t from_ts, int64_t to_ts);
+                      std::vector<CompactionFlush>* out_flushes = nullptr, bool* out_modified = nullptr);
+  uint64_t DeleteRange(int64_t from_ts, int64_t to_ts, std::vector<CompactionFlush>* out_flushes = nullptr);
   bool GetLastSample(Sample* out) const;
   void EvictExpiredChunks();
 
@@ -59,9 +59,14 @@ class TimeSeries {
   const std::vector<CompactionRule>& Rules() const { return rules_; }
   std::vector<CompactionRule>& MutableRules() { return rules_; }
 
-  const std::string& SourceKey() const { return source_key_; }
+  bool HasSourceKey() const { return source_key_.has_value(); }
+  const std::optional<std::string>& SourceKeyOpt() const { return source_key_; }
+  const std::string& SourceKey() const {
+    static const std::string kEmpty;
+    return source_key_ ? *source_key_ : kEmpty;
+  }
   void SetSourceKey(const std::string& src) { source_key_ = src; }
-  void ClearSourceKey() { source_key_.clear(); }
+  void ClearSourceKey() { source_key_.reset(); }
 
   // Labels
   const std::vector<Label>& Labels() const { return labels_; }
@@ -76,6 +81,7 @@ class TimeSeries {
 
   // Stats & getters
   uint64_t TotalSamples() const { return total_samples_; }
+  uint64_t VisibleSamples() const;
   bool Empty() const { return chunk_count_ == 0 || total_samples_ == 0; }
   int64_t FirstTimestamp() const;
   int64_t LastTimestamp() const { return Empty() ? 0 : last_ts_; }
@@ -118,7 +124,7 @@ class TimeSeries {
 
   std::vector<Label> labels_;
   std::vector<CompactionRule> rules_;
-  std::string source_key_;
+  std::optional<std::string> source_key_;
 };
 
 }  // namespace gemini_ts

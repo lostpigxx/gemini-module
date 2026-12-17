@@ -34,11 +34,19 @@ redis-cli TS.MRANGE - + WITHLABELS FILTER metric=temp GROUPBY region REDUCE avg
 | Compaction Rules | `TS.CREATERULE`, `TS.DELETERULE` |
 | Internal AOF Replay | `TS.LOADCHUNK` |
 
-Late inserts and duplicate updates rebuild the affected compaction bucket from retained
-source samples. TWA also refreshes neighbouring buckets when interpolation endpoints
-change. Samples outside the retention window cannot be recovered during a refresh.
+Late inserts, duplicate updates, and `TS.DEL` deletions rebuild affected compaction buckets
+from retained source samples (removing buckets that become empty and rebuilding the open
+bucket when the tail moves). TWA also refreshes neighbouring buckets when interpolation
+endpoints change. Samples already evicted by retention cannot be reconstructed during a refresh.
+
+`TS.INFO` reports `totalSamples` as the visible sample count within retention (and `storedSamples`
+in `TS.INFO DEBUG` for physical chunk count). Under retention, `TS.DEL` prunes any already-expired
+prefix so deleting the tail never resurrects expired samples across chunk boundaries.
 
 Label queries omit keys the caller cannot read. This also applies to `TS.QUERYINDEX` and to source series before `GROUPBY` reduction.
+
+Because `LATEST` reads the source series' open bucket, `WATCH`/`MULTI` transactions that depend
+on a compaction destination's `LATEST` value should `WATCH` both the destination and source keys.
 
 ### Aggregators (13)
 
@@ -58,7 +66,7 @@ Label queries omit keys the caller cannot read. This also applies to `TS.QUERYIN
 | `geminitimeseries.duplicate-policy` | `block` | Default duplicate policy (`block`/`first`/`last`/`min`/`max`/`sum`) |
 | `geminitimeseries.ignore-max-time-diff` | `0` | Default `IGNORE` max timestamp difference (ms) |
 | `geminitimeseries.ignore-max-val-diff` | `0` | Default `IGNORE` max value difference |
-| `geminitimeseries.aof-chunk-bytes` | `65536` | Target payload size per `TS.LOADCHUNK` during AOF rewrite |
+| `geminitimeseries.aof-chunk-bytes` | `65536` | Target maximum payload size per `TS.LOADCHUNK` during streaming AOF rewrite (chunks and metadata lists split to stay within this bound; only a single atomic metadata entry larger than this limit can exceed it) |
 
 ## Sparse series and memory
 
@@ -70,7 +78,9 @@ return only populated buckets. Use a smaller `COUNT` or a wider bucket
 to keep gap filling enabled.
 
 Ungrouped multi-series queries emit one series at a time. `GROUPBY` applies
-`COUNT` after reduction. With `EMPTY`, it rejects more than 1,000,000
+`COUNT` after reduction and skips missing `EMPTY` gap buckets (`avg`/`min`/`max`/`range`/`first`/`std.*`/`var.*`)
+so only real observations (and defined `sum`/`count`/`last`/`twa` fills) enter reducers; timestamps where
+every series in a group is missing are omitted. With `EMPTY`, `GROUPBY` rejects more than 1,000,000
 input buckets across the group query before sending results.
 
 `INFO GeminiTimeSeries` reports `label_index_estimated_bytes` for the logical

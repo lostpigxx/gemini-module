@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -13,6 +14,9 @@ class TsChunk {
  public:
   static TsChunk* Create(ChunkEncoding enc, uint32_t max_bytes);
   static void Destroy(TsChunk* chunk);
+
+  static uint64_t LiveCompressedChunks();
+  static uint64_t LiveUncompressedChunks();
 
   TsChunk* Clone() const;
   void Defrag(DefragAllocFn fn, void* ctx);

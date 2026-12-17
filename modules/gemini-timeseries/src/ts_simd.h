@@ -22,9 +22,35 @@ struct SimdReduceResult {
   double min_val = std::numeric_limits<double>::infinity();
   double max_val = -std::numeric_limits<double>::infinity();
   double sum = 0.0;
+  double mean = 0.0;
   uint32_t count = 0;
   bool has_nan = false;
 };
+
+inline double ComputeOverflowSafeMean(const Sample* samples, size_t n) {
+  if (n == 0) return 0.0;
+  double max_abs = 0.0;
+  bool has_nonfinite = false;
+  double nf_acc = 0.0;
+  for (size_t i = 0; i < n; i++) {
+    double v = samples[i].val;
+    if (!std::isfinite(v)) {
+      nf_acc = has_nonfinite ? MergeNonFiniteMean(nf_acc, v) : v;
+      has_nonfinite = true;
+    } else {
+      double a = std::fabs(v);
+      if (a > max_abs) max_abs = a;
+    }
+  }
+  if (has_nonfinite) return nf_acc;
+  if (max_abs == 0.0) return 0.0;
+  double scale = std::ldexp(1.0, std::ilogb(max_abs));
+  double scaled_sum = 0.0;
+  for (size_t i = 0; i < n; i++) {
+    scaled_sum += samples[i].val / scale;
+  }
+  return (scaled_sum / static_cast<double>(n)) * scale;
+}
 
 #if defined(GEMINI_TS_X86_64)
 inline bool CpuSupportsAvx2() {
@@ -173,15 +199,24 @@ inline SimdReduceResult ReduceSamplesScalar(const Sample* samples, size_t n) {
 }
 
 inline SimdReduceResult ReduceSamplesSimd(const Sample* samples, size_t n) {
+  SimdReduceResult res;
 #if defined(GEMINI_TS_ARM64)
-  if (n >= 8) return ReduceSamplesNeon(samples, n);
-  return ReduceSamplesScalar(samples, n);
+  if (n >= 8) res = ReduceSamplesNeon(samples, n);
+  else res = ReduceSamplesScalar(samples, n);
 #elif defined(GEMINI_TS_X86_64)
-  if (n >= 16 && CpuSupportsAvx2()) return ReduceSamplesAvx2(samples, n);
-  return ReduceSamplesScalar(samples, n);
+  if (n >= 16 && CpuSupportsAvx2()) res = ReduceSamplesAvx2(samples, n);
+  else res = ReduceSamplesScalar(samples, n);
 #else
-  return ReduceSamplesScalar(samples, n);
+  res = ReduceSamplesScalar(samples, n);
 #endif
+  if (n > 0 && !res.has_nan) {
+    if (!std::isfinite(res.sum)) {
+      res.mean = ComputeOverflowSafeMean(samples, n);
+    } else {
+      res.mean = res.sum / static_cast<double>(n);
+    }
+  }
+  return res;
 }
 
 inline const char* TsSimdBackendName() {

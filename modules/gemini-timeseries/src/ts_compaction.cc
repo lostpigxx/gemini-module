@@ -5,9 +5,10 @@ namespace gemini_ts {
 bool CompactionRule::OnSample(int64_t ts, double val, CompactionFlush* out_flush) {
   if (bucket_duration <= 0) return false;
   int64_t b_start = ComputeBucketStart(ts, align_ts, bucket_duration);
+  int64_t b_end = ComputeBucketEnd(ts, align_ts, bucket_duration);
 
   if (!has_open_bucket) {
-    open_bucket.Reset(b_start, ComputeBucketEnd(b_start, bucket_duration));
+    open_bucket.Reset(b_start, b_end);
     open_bucket.AddSample(ts, val);
     has_open_bucket = true;
     return false;
@@ -31,12 +32,14 @@ bool CompactionRule::OnSample(int64_t ts, double val, CompactionFlush* out_flush
     out_flush->dest_key = dest_key;
     out_flush->bucket_ts = open_bucket.bucket_start;
     out_flush->value = flushed_val;
+    out_flush->is_delete = false;
+    out_flush->delete_end_ts = 0;
   }
 
   has_prev_bucket_last = true;
   prev_bucket_last = Sample{open_bucket.last_ts, open_bucket.last_val};
 
-  open_bucket.Reset(b_start, ComputeBucketEnd(b_start, bucket_duration));
+  open_bucket.Reset(b_start, b_end);
   open_bucket.AddSample(ts, val);
   return true;
 }

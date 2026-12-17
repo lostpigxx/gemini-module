@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "ts_aggregation.h"
@@ -164,35 +165,64 @@ TimeSeries* OpenExistingTs(RedisModuleCtx* ctx, RedisModuleString* key_str, int 
   return static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(key));
 }
 
-// Applies flushed compaction samples to destination keys in the same DB.
+void SignalKeyModified(RedisModuleCtx* ctx, RedisModuleString* key_str) {
+  if (RedisModule_SignalModifiedKey && key_str) {
+    RedisModule_SignalModifiedKey(ctx, key_str);
+  }
+}
+
+std::string LowerAggName(AggType agg) {
+  std::string s = AggTypeName(agg);
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+// Applies flushed compaction samples (and delete ranges from TS.DEL) to destination keys in the same DB.
 void ApplyCompactionFlushes(RedisModuleCtx* ctx, RedisModuleString* source,
                             const std::vector<CompactionFlush>& flushes) {
   const auto src_name = StrFromArg(source);
   auto* skey = RedisModule_OpenKey(ctx, source, REDISMODULE_WRITE);
   auto* src = RedisModule_ModuleTypeGetType(skey) == TsModuleType
                   ? static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(skey)) : nullptr;
+  bool src_mutated = false;
   for (const auto& fl : flushes) {
     if (!src) break;
     RedisModuleString* dkey_str = RedisModule_CreateString(ctx, fl.dest_key.data(), fl.dest_key.size());
     RedisModuleKey* dkey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, dkey_str, REDISMODULE_WRITE));
     auto* dst = RedisModule_ModuleTypeGetType(dkey) == TsModuleType
                     ? static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(dkey)) : nullptr;
-    if (dst && dst != src && dst->SourceKey() == src_name) {
-      dst->AddSample(fl.bucket_ts, fl.value, DuplicatePolicy::kLast, nullptr);
-      GetTsMetrics().compactions_flushed.fetch_add(1, std::memory_order_relaxed);
+    if (dst && dst != src && dst->HasSourceKey() && dst->SourceKey() == src_name) {
+      if (fl.is_delete) {
+        uint64_t del_n = dst->DeleteRange(fl.bucket_ts, fl.delete_end_ts, nullptr);
+        if (del_n > 0) {
+          GetTsMetrics().compactions_deleted.fetch_add(del_n, std::memory_order_relaxed);
+          SignalKeyModified(ctx, dkey_str);
+        }
+      } else {
+        GetTsMetrics().compactions_attempted.fetch_add(1, std::memory_order_relaxed);
+        bool dst_mod = false;
+        AddStatus dst_st = dst->AddSample(fl.bucket_ts, fl.value, DuplicatePolicy::kLast, nullptr, &dst_mod);
+        if (dst_st == AddStatus::kOk) {
+          GetTsMetrics().compactions_flushed.fetch_add(1, std::memory_order_relaxed);
+          if (dst_mod) SignalKeyModified(ctx, dkey_str);
+        } else if (dst_st == AddStatus::kOlderThanRetention) {
+          GetTsMetrics().compactions_skipped_retention.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
     } else {
-      src->DeleteRule(fl.dest_key);
+      if (src->DeleteRule(fl.dest_key)) src_mutated = true;
     }
     RedisModule_CloseKey(dkey);
     RedisModule_FreeString(ctx, dkey_str);
   }
   RedisModule_CloseKey(skey);
+  if (src_mutated) SignalKeyModified(ctx, source);
 }
 
 // Fetches the open compaction bucket sample for `dest_key` if it has a `source_key` and `latest` is requested.
 bool FetchLatestCompactionSample(RedisModuleCtx* ctx, const TimeSeries* dst_ts, const std::string& dest_key,
                                  Sample* out) {
-  if (!dst_ts || dst_ts->SourceKey().empty()) return false;
+  if (!dst_ts || !dst_ts->HasSourceKey()) return false;
   RedisModuleString* skey_str =
       RedisModule_CreateString(ctx, dst_ts->SourceKey().data(), dst_ts->SourceKey().size());
   RedisModuleKey* skey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, skey_str, REDISMODULE_READ));
@@ -257,10 +287,16 @@ void ReplyWithLabels(RedisModuleCtx* ctx, const std::vector<Label>& labels, bool
     }
   };
   if (is_resp3) {
-    RedisModule_ReplyWithMap(ctx, static_cast<long>(selected_labels.size()));
+    std::vector<std::string_view> unique_labels;
+    unique_labels.reserve(selected_labels.size());
+    std::unordered_set<std::string_view> seen;
     for (const auto& sk : selected_labels) {
+      if (seen.insert(sk).second) unique_labels.push_back(sk);
+    }
+    RedisModule_ReplyWithMap(ctx, static_cast<long>(unique_labels.size()));
+    for (const auto& sk : unique_labels) {
       RedisModule_ReplyWithStringBuffer(ctx, sk.data(), sk.size());
-      reply_selected_val(sk);
+      reply_selected_val(std::string(sk));
     }
   } else {
     RedisModule_ReplyWithArray(ctx, static_cast<long>(selected_labels.size()));
@@ -459,6 +495,7 @@ int TsCreateCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   RedisModule_ModuleTypeSetValue(key, TsModuleType, ts);
   RedisModule_CloseKey(key);
+  SignalKeyModified(ctx, argv[1]);
 
   int dbid = RedisModule_GetSelectedDb(ctx);
   LabelIndexManager::Instance().GetDb(dbid).Upsert(StrFromArg(argv[1]), ts->Labels());
@@ -489,6 +526,7 @@ int TsAlterCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     LabelIndexManager::Instance().GetDb(dbid).Upsert(StrFromArg(argv[1]), ts->Labels());
   }
   RedisModule_CloseKey(key);
+  SignalKeyModified(ctx, argv[1]);
 
   RedisModule_ReplicateVerbatim(ctx);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
@@ -523,7 +561,8 @@ int TsAddCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!ts) return REDISMODULE_OK;
 
   std::vector<CompactionFlush> flushes;
-  AddStatus st = ts->AddSample(ts_val, val, parsed.on_duplicate, &flushes);
+  bool modified = false;
+  AddStatus st = ts->AddSample(ts_val, val, parsed.on_duplicate, &flushes, &modified);
   if (st == AddStatus::kIgnored) ts_val = ts->LastTimestamp();
   if (created && st != AddStatus::kOk && st != AddStatus::kIgnored) {
     RedisModule_DeleteKey(key);
@@ -534,6 +573,9 @@ int TsAddCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       LabelIndexManager::Instance().GetDb(dbid).Upsert(StrFromArg(argv[1]), ts->Labels());
     }
     RedisModule_CloseKey(key);
+    if (created || modified) {
+      SignalKeyModified(ctx, argv[1]);
+    }
   }
 
   if (st == AddStatus::kDuplicateBlocked) {
@@ -622,13 +664,17 @@ int TsMaddCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
     auto* ts = static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(key));
     std::vector<CompactionFlush> flushes;
-    AddStatus st = ts->AddSample(ts_val, val, DuplicatePolicy::kDefault, &flushes);
+    bool modified = false;
+    AddStatus st = ts->AddSample(ts_val, val, DuplicatePolicy::kDefault, &flushes, &modified);
     if (st == AddStatus::kIgnored) {
       RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(ts->LastTimestamp()));
       RedisModule_CloseKey(key);
       continue;
     }
     RedisModule_CloseKey(key);
+    if (modified) {
+      SignalKeyModified(ctx, key_arg);
+    }
 
     if (st == AddStatus::kDuplicateBlocked) {
       RedisModule_ReplyWithError(
@@ -708,7 +754,8 @@ int TsIncrDecrCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, bool 
 
   double new_val = (ts->Empty() ? 0.0 : ts->LastValue()) + delta;
   std::vector<CompactionFlush> flushes;
-  AddStatus st = ts->AddSample(ts_val, new_val, DuplicatePolicy::kLast, &flushes);
+  bool modified = false;
+  AddStatus st = ts->AddSample(ts_val, new_val, DuplicatePolicy::kLast, &flushes, &modified);
   if (st == AddStatus::kIgnored) ts_val = ts->LastTimestamp();
   if (st != AddStatus::kOk && st != AddStatus::kIgnored) {
     if (created) RedisModule_DeleteKey(key);
@@ -723,6 +770,9 @@ int TsIncrDecrCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, bool 
     LabelIndexManager::Instance().GetDb(dbid).Upsert(StrFromArg(argv[1]), ts->Labels());
   }
   RedisModule_CloseKey(key);
+  if (created || modified) {
+    SignalKeyModified(ctx, argv[1]);
+  }
 
   if (!flushes.empty()) ApplyCompactionFlushes(ctx, argv[1], flushes);
 
@@ -783,10 +833,15 @@ int TsDelCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   TimeSeries* ts = OpenExistingTs(ctx, argv[1], REDISMODULE_WRITE, &key);
   if (!ts) return REDISMODULE_OK;
 
-  uint64_t deleted = ts->DeleteRange(from_ts, to_ts);
+  std::vector<CompactionFlush> flushes;
+  uint64_t deleted = ts->DeleteRange(from_ts, to_ts, &flushes);
   RedisModule_CloseKey(key);
 
   if (deleted > 0) {
+    SignalKeyModified(ctx, argv[1]);
+    if (!flushes.empty()) {
+      ApplyCompactionFlushes(ctx, argv[1], flushes);
+    }
     RedisModule_ReplicateVerbatim(ctx);
   }
   return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(deleted));
@@ -841,6 +896,7 @@ int TsMgetCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   bool latest = false;
   bool with_labels = false;
+  bool has_selected_labels = false;
   std::vector<std::string> selected_labels;
   std::vector<LabelFilter> filters;
 
@@ -851,7 +907,7 @@ int TsMgetCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       latest = true;
       idx++;
     } else if (EqCase(argv[idx], "WITHLABELS")) {
-      if (!selected_labels.empty()) {
+      if (has_selected_labels) {
         return RedisModule_ReplyWithError(ctx, "ERR TSDB: WITHLABELS and SELECTED_LABELS are mutually exclusive");
       }
       with_labels = true;
@@ -860,11 +916,17 @@ int TsMgetCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       if (with_labels) {
         return RedisModule_ReplyWithError(ctx, "ERR TSDB: WITHLABELS and SELECTED_LABELS are mutually exclusive");
       }
+      has_selected_labels = true;
       idx++;
+      size_t added = 0;
       while (idx < argc && !EqCase(argv[idx], "FILTER") && !EqCase(argv[idx], "LATEST") &&
-             !EqCase(argv[idx], "WITHLABELS")) {
+             !EqCase(argv[idx], "WITHLABELS") && !EqCase(argv[idx], "SELECTED_LABELS")) {
         selected_labels.push_back(StrFromArg(argv[idx]));
         idx++;
+        added++;
+      }
+      if (added == 0) {
+        return RedisModule_ReplyWithError(ctx, "ERR TSDB: missing SELECTED_LABELS arguments");
       }
     } else if (EqCase(argv[idx], "FILTER")) {
       saw_filter = true;
@@ -973,6 +1035,8 @@ bool ParseRangeOptions(RedisModuleString** argv, int argc, int idx, RangeQueryOp
                        std::string* err) {
   const bool is_multi = (multi != nullptr);
   bool saw_filter = false;
+  bool has_align = false;
+  bool has_selected_labels = false;
   while (idx < argc) {
     if (EqCase(argv[idx], "LATEST")) {
       opts->latest = true;
@@ -980,11 +1044,17 @@ bool ParseRangeOptions(RedisModuleString** argv, int argc, int idx, RangeQueryOp
     } else if (EqCase(argv[idx], "FILTER_BY_TS")) {
       idx++;
       opts->has_filter_by_ts = true;
+      size_t added = 0;
       while (idx < argc) {
         long long t = 0;
         if (RedisModule_StringToLongLong(argv[idx], &t) != REDISMODULE_OK) break;
         opts->filter_ts.push_back(static_cast<int64_t>(t));
         idx++;
+        added++;
+      }
+      if (added == 0) {
+        *err = "ERR TSDB: missing FILTER_BY_TS arguments";
+        return false;
       }
       std::sort(opts->filter_ts.begin(), opts->filter_ts.end());
     } else if (EqCase(argv[idx], "FILTER_BY_VALUE")) {
@@ -1000,7 +1070,7 @@ bool ParseRangeOptions(RedisModuleString** argv, int argc, int idx, RangeQueryOp
       opts->has_filter_by_value = true;
       idx += 3;
     } else if (is_multi && EqCase(argv[idx], "WITHLABELS")) {
-      if (!multi->selected_labels.empty()) {
+      if (has_selected_labels) {
         *err = "ERR TSDB: WITHLABELS and SELECTED_LABELS are mutually exclusive";
         return false;
       }
@@ -1011,14 +1081,21 @@ bool ParseRangeOptions(RedisModuleString** argv, int argc, int idx, RangeQueryOp
         *err = "ERR TSDB: WITHLABELS and SELECTED_LABELS are mutually exclusive";
         return false;
       }
+      has_selected_labels = true;
       idx++;
+      size_t added = 0;
       while (idx < argc && !EqCase(argv[idx], "FILTER") && !EqCase(argv[idx], "COUNT") &&
              !EqCase(argv[idx], "ALIGN") && !EqCase(argv[idx], "AGGREGATION") &&
              !EqCase(argv[idx], "GROUPBY") && !EqCase(argv[idx], "LATEST") &&
-             !EqCase(argv[idx], "WITHLABELS") && !EqCase(argv[idx], "FILTER_BY_TS") &&
-             !EqCase(argv[idx], "FILTER_BY_VALUE")) {
+             !EqCase(argv[idx], "WITHLABELS") && !EqCase(argv[idx], "SELECTED_LABELS") &&
+             !EqCase(argv[idx], "FILTER_BY_TS") && !EqCase(argv[idx], "FILTER_BY_VALUE")) {
         multi->selected_labels.push_back(StrFromArg(argv[idx]));
         idx++;
+        added++;
+      }
+      if (added == 0) {
+        *err = "ERR TSDB: missing SELECTED_LABELS arguments";
+        return false;
       }
     } else if (EqCase(argv[idx], "COUNT")) {
       if (idx + 1 >= argc) {
@@ -1038,6 +1115,7 @@ bool ParseRangeOptions(RedisModuleString** argv, int argc, int idx, RangeQueryOp
         *err = "ERR TSDB: missing ALIGN value";
         return false;
       }
+      has_align = true;
       if (EqCase(argv[idx + 1], "-") || EqCase(argv[idx + 1], "start")) {
         opts->align_mode = AlignMode::kStart;
       } else if (EqCase(argv[idx + 1], "+") || EqCase(argv[idx + 1], "end")) {
@@ -1123,6 +1201,10 @@ bool ParseRangeOptions(RedisModuleString** argv, int argc, int idx, RangeQueryOp
     }
   }
 
+  if (has_align && opts->agg_type == AggType::kNone) {
+    *err = "ERR TSDB: ALIGN cannot be specified without AGGREGATION";
+    return false;
+  }
   const int bound = is_multi ? 1 : 2;
   if ((opts->align_mode == AlignMode::kStart && EqCase(argv[bound], "-")) ||
       (opts->align_mode == AlignMode::kEnd && EqCase(argv[bound + 1], "+"))) {
@@ -1138,12 +1220,20 @@ bool ParseRangeOptions(RedisModuleString** argv, int argc, int idx, RangeQueryOp
 
 void ReplyMrangeEntry(RedisModuleCtx* ctx, const std::string& key, const std::vector<Label>& labels,
                       const std::vector<Sample>& samples, bool with_labels,
-                      const std::vector<std::string>& selected_labels, bool is_resp3) {
+                      const std::vector<std::string>& selected_labels, AggType agg_type, bool is_resp3) {
   if (is_resp3) {
     RedisModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
     RedisModule_ReplyWithArray(ctx, 3);
     ReplyWithLabels(ctx, labels, with_labels, selected_labels, true);
-    RedisModule_ReplyWithMap(ctx, 0);  // metadata map (empty)
+    if (agg_type != AggType::kNone) {
+      std::string agg_lower = LowerAggName(agg_type);
+      RedisModule_ReplyWithMap(ctx, 1);
+      RedisModule_ReplyWithSimpleString(ctx, "aggregators");
+      RedisModule_ReplyWithArray(ctx, 1);
+      RedisModule_ReplyWithStringBuffer(ctx, agg_lower.data(), agg_lower.size());
+    } else {
+      RedisModule_ReplyWithMap(ctx, 0);
+    }
     RedisModule_ReplyWithArray(ctx, static_cast<long>(samples.size()));
     for (const auto& s : samples) ReplyWithSample(ctx, s);
   } else {
@@ -1153,6 +1243,27 @@ void ReplyMrangeEntry(RedisModuleCtx* ctx, const std::string& key, const std::ve
     RedisModule_ReplyWithArray(ctx, static_cast<long>(samples.size()));
     for (const auto& s : samples) ReplyWithSample(ctx, s);
   }
+}
+
+void ReplyMrangeGroupEntryResp3(RedisModuleCtx* ctx, const std::string& gkey, const std::vector<Label>& labels,
+                                const std::string& reducer_lower, const std::vector<std::string>& sources,
+                                const std::vector<Sample>& samples, bool with_labels,
+                                const std::vector<std::string>& selected_labels) {
+  RedisModule_ReplyWithStringBuffer(ctx, gkey.data(), gkey.size());
+  RedisModule_ReplyWithArray(ctx, 4);
+  ReplyWithLabels(ctx, labels, with_labels, selected_labels, true);
+  RedisModule_ReplyWithMap(ctx, 1);
+  RedisModule_ReplyWithSimpleString(ctx, "reducers");
+  RedisModule_ReplyWithArray(ctx, 1);
+  RedisModule_ReplyWithStringBuffer(ctx, reducer_lower.data(), reducer_lower.size());
+  RedisModule_ReplyWithMap(ctx, 1);
+  RedisModule_ReplyWithSimpleString(ctx, "sources");
+  RedisModule_ReplyWithArray(ctx, static_cast<long>(sources.size()));
+  for (const auto& src : sources) {
+    RedisModule_ReplyWithStringBuffer(ctx, src.data(), src.size());
+  }
+  RedisModule_ReplyWithArray(ctx, static_cast<long>(samples.size()));
+  for (const auto& s : samples) ReplyWithSample(ctx, s);
 }
 
 // ============================================================================
@@ -1233,12 +1344,30 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
   const bool is_resp3 = IsResp3(ctx);
 
   if (multi.has_groupby) {
-    // For GROUPBY REDUCE, apply COUNT after reduction, not per-series.
-    RangeQueryOptions series_opts = opts;
-    series_opts.has_count_limit = false;
-
     GroupExpansionBudget budget;
-    series_opts.group_budget = &budget;
+    RangeQueryOptions budget_opts = opts;
+    budget_opts.has_count_limit = false;
+    budget_opts.group_budget = &budget;
+
+    // For GROUPBY REDUCE:
+    // 1. Validate the #61 EMPTY expansion budget in O(log B) per series before materializing buckets.
+    // 2. Skip missing (NaN) empty buckets so they never pollute reductions.
+    // 3. Since every non-missing series bucket enters the group's timestamp union, the K-th union
+    //    timestamp can never lie past any single series' K-th non-missing bucket, so per-series COUNT K
+    //    is mathematically exact while bounding memory to O(COUNT).
+    RangeQueryOptions series_opts = opts;
+    series_opts.group_budget = nullptr;
+    if (series_opts.report_empty && AggEmptyBucketIsMissing(series_opts.agg_type)) {
+      series_opts.report_empty = false;
+    }
+    // Under BUCKETTIMESTAMP + at INT64_MAX, two consecutive buckets can clamp to INT64_MAX;
+    // allow +1 per series so both buckets reach the reducer before post-reduction COUNT truncation.
+    if (series_opts.has_count_limit && series_opts.bucket_ts_align == BucketTsAlign::kEnd &&
+        series_opts.to_ts == std::numeric_limits<int64_t>::max() &&
+        series_opts.count_limit < std::numeric_limits<uint64_t>::max()) {
+      series_opts.count_limit += 1;
+    }
+
     std::vector<GroupReduceInput> inputs;
     std::unordered_map<std::string, std::vector<std::string>> group_sources;
 
@@ -1255,14 +1384,14 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
           if (series_opts.latest && FetchLatestCompactionSample(ctx, ts, k, &latest_comp)) {
             latest_ptr = &latest_comp;
           }
-          GroupReduceInput inp;
-          inp.group_value = *gv;
-          ExecuteRangeQuery(*ts, series_opts, latest_ptr, &inp.samples);
-          if (budget.exceeded) {
+          if (!CheckGroupExpansionBudget(*ts, budget_opts, latest_ptr)) {
             RedisModule_CloseKey(key);
             RedisModule_FreeString(ctx, kstr);
             return RedisModule_ReplyWithError(ctx, "ERR TSDB: GROUPBY EMPTY exceeds 1000000 input buckets");
           }
+          GroupReduceInput inp;
+          inp.group_value = *gv;
+          ExecuteRangeQuery(*ts, series_opts, latest_ptr, &inp.samples, &inp.is_missing);
           group_sources[*gv].push_back(k);
           inputs.push_back(std::move(inp));
         }
@@ -1274,8 +1403,7 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
     std::vector<GroupReduceOutput> groups;
     ExecuteGroupByReduce(inputs, multi.reducer, reverse, &groups);
 
-    std::string red_lower = AggTypeName(multi.reducer);
-    for (char& c : red_lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string red_lower = LowerAggName(multi.reducer);
 
     if (is_resp3) {
       RedisModule_ReplyWithMap(ctx, static_cast<long>(groups.size()));
@@ -1287,21 +1415,31 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
         g.samples.resize(opts.count_limit);
       }
       std::string gkey = multi.groupby_label + "=" + g.group_value;
-      std::vector<Label> glabels;
-      if (want_labels) {
-        glabels.push_back(Label{multi.groupby_label, g.group_value});
-        glabels.push_back(Label{"__reducer__", red_lower});
-        std::string srcs;
-        const auto& skeys = group_sources[g.group_value];
-        for (size_t i = 0; i < skeys.size(); i++) {
-          if (i > 0) srcs.push_back(',');
-          srcs.append(skeys[i]);
+      const auto& skeys = group_sources[g.group_value];
+      if (is_resp3) {
+        std::vector<Label> glabels;
+        if (want_labels) {
+          glabels.push_back(Label{multi.groupby_label, g.group_value});
         }
-        glabels.push_back(Label{"__source__", srcs});
-        std::sort(glabels.begin(), glabels.end(),
-                  [](const Label& a, const Label& b) { return a.key < b.key; });
+        ReplyMrangeGroupEntryResp3(ctx, gkey, glabels, red_lower, skeys, g.samples, multi.with_labels,
+                                   multi.selected_labels);
+      } else {
+        std::vector<Label> glabels;
+        if (want_labels) {
+          glabels.push_back(Label{multi.groupby_label, g.group_value});
+          glabels.push_back(Label{"__reducer__", red_lower});
+          std::string srcs;
+          for (size_t i = 0; i < skeys.size(); i++) {
+            if (i > 0) srcs.push_back(',');
+            srcs.append(skeys[i]);
+          }
+          glabels.push_back(Label{"__source__", srcs});
+          std::sort(glabels.begin(), glabels.end(),
+                    [](const Label& a, const Label& b) { return a.key < b.key; });
+        }
+        ReplyMrangeEntry(ctx, gkey, glabels, g.samples, multi.with_labels, multi.selected_labels, AggType::kNone,
+                         false);
       }
-      ReplyMrangeEntry(ctx, gkey, glabels, g.samples, multi.with_labels, multi.selected_labels, is_resp3);
     }
     return REDISMODULE_OK;
   }
@@ -1322,7 +1460,8 @@ int TsMrangeCommonCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, b
         latest_ptr = &latest_comp;
       }
       ExecuteRangeQuery(*ts, opts, latest_ptr, &samples);
-      ReplyMrangeEntry(ctx, k, ts->Labels(), samples, multi.with_labels, multi.selected_labels, is_resp3);
+      ReplyMrangeEntry(ctx, k, ts->Labels(), samples, multi.with_labels, multi.selected_labels, opts.agg_type,
+                       is_resp3);
       ++replied;
     }
     RedisModule_CloseKey(key);
@@ -1365,6 +1504,18 @@ int TsQueryIndexCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   KeepReadableSeries(ctx, keys);
 
+  // Verify candidate keys are live (triggers lazy expiration of overdue keys) and still GmTSeries.
+  std::erase_if(keys, [&](const std::string& k) {
+    RedisModuleString* kstr = RedisModule_CreateString(ctx, k.data(), k.size());
+    RedisModuleKey* key = static_cast<RedisModuleKey*>(
+        RedisModule_OpenKey(ctx, kstr, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOTOUCH | REDISMODULE_OPEN_KEY_NOSTATS));
+    bool live = (key && RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY &&
+                 RedisModule_ModuleTypeGetType(key) == TsModuleType);
+    if (key) RedisModule_CloseKey(key);
+    RedisModule_FreeString(ctx, kstr);
+    return !live;
+  });
+
   RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()));
   for (const auto& k : keys) {
     RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
@@ -1377,15 +1528,20 @@ int TsQueryIndexCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // ============================================================================
 // Older snapshots can contain one-sided references. Check both endpoints
 // before enforcing the restriction against chained compactions.
-void ClearStaleSource(RedisModuleCtx* ctx, TimeSeries* ts, const std::string& name) {
-  if (ts->SourceKey().empty()) return;
+bool ClearStaleSource(RedisModuleCtx* ctx, TimeSeries* ts, const std::string& name) {
+  if (!ts->HasSourceKey()) return false;
   auto* str = RedisModule_CreateString(ctx, ts->SourceKey().data(), ts->SourceKey().size());
   auto* key = RedisModule_OpenKey(ctx, str, REDISMODULE_READ);
   const auto* src = key && RedisModule_ModuleTypeGetType(key) == TsModuleType
                         ? static_cast<const TimeSeries*>(RedisModule_ModuleTypeGetValue(key)) : nullptr;
-  if (!src || !src->HasRuleTo(name)) ts->ClearSourceKey();
+  bool cleared = false;
+  if (!src || !src->HasRuleTo(name)) {
+    ts->ClearSourceKey();
+    cleared = true;
+  }
   if (key) RedisModule_CloseKey(key);
   RedisModule_FreeString(ctx, str);
+  return cleared;
 }
 
 int TsCreateRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
@@ -1426,43 +1582,48 @@ int TsCreateRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return REDISMODULE_OK;
   }
 
-  ClearStaleSource(ctx, src_ts, src_name);
-  ClearStaleSource(ctx, dst_ts, dst_name);
+  bool src_mutated = ClearStaleSource(ctx, src_ts, src_name);
+  bool dst_mutated = ClearStaleSource(ctx, dst_ts, dst_name);
+  const size_t dst_rules_before = dst_ts->Rules().size();
   std::erase_if(dst_ts->MutableRules(), [&](const CompactionRule& rule) {
     auto* str = RedisModule_CreateString(ctx, rule.dest_key.data(), rule.dest_key.size());
     auto* peer = RedisModule_OpenKey(ctx, str, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOEFFECTS);
-    const bool live = peer && RedisModule_ModuleTypeGetType(peer) == TsModuleType &&
-                      static_cast<const TimeSeries*>(RedisModule_ModuleTypeGetValue(peer))->SourceKey() == dst_name;
+    const auto* peer_ts = peer && RedisModule_ModuleTypeGetType(peer) == TsModuleType
+                              ? static_cast<const TimeSeries*>(RedisModule_ModuleTypeGetValue(peer))
+                              : nullptr;
+    const bool live = peer_ts && peer_ts->HasSourceKey() && peer_ts->SourceKey() == dst_name;
     if (peer) RedisModule_CloseKey(peer);
     RedisModule_FreeString(ctx, str);
     return !live;
   });
-  if (!src_ts->SourceKey().empty()) {
+  if (dst_ts->Rules().size() != dst_rules_before) dst_mutated = true;
+
+  // Clean a stale one-sided rule on `src` pointing to `dst` (e.g. if old `dst` was migrated away
+  // and a fresh independent `dst` was recreated).
+  if (src_ts->HasRuleTo(dst_name) && !(dst_ts->HasSourceKey() && dst_ts->SourceKey() == src_name)) {
+    if (src_ts->DeleteRule(dst_name)) src_mutated = true;
+  }
+
+  auto fail_rule = [&](const char* msg) {
     RedisModule_CloseKey(dkey);
     RedisModule_CloseKey(skey);
-    return RedisModule_ReplyWithError(ctx, "ERR TSDB: source key cannot be a compaction destination");
-  }
-  if (!dst_ts->Rules().empty()) {
-    RedisModule_CloseKey(dkey);
-    RedisModule_CloseKey(skey);
-    return RedisModule_ReplyWithError(ctx, "ERR TSDB: destination key cannot be a compaction source");
-  }
-  if (!dst_ts->SourceKey().empty()) {
-    RedisModule_CloseKey(dkey);
-    RedisModule_CloseKey(skey);
-    return RedisModule_ReplyWithError(ctx, "ERR TSDB: the destination key already has a src rule");
-  }
-  if (src_ts->HasRuleTo(dst_name)) {
-    RedisModule_CloseKey(dkey);
-    RedisModule_CloseKey(skey);
-    return RedisModule_ReplyWithError(ctx, "ERR TSDB: compaction rule already exists");
-  }
+    if (src_mutated) SignalKeyModified(ctx, argv[1]);
+    if (dst_mutated) SignalKeyModified(ctx, argv[2]);
+    return RedisModule_ReplyWithError(ctx, msg);
+  };
+
+  if (src_ts->HasSourceKey()) return fail_rule("ERR TSDB: source key cannot be a compaction destination");
+  if (!dst_ts->Rules().empty()) return fail_rule("ERR TSDB: destination key cannot be a compaction source");
+  if (dst_ts->HasSourceKey()) return fail_rule("ERR TSDB: the destination key already has a src rule");
+  if (src_ts->HasRuleTo(dst_name)) return fail_rule("ERR TSDB: compaction rule already exists");
 
   src_ts->AddRule(dst_name, agg, static_cast<int64_t>(bucket_dur), static_cast<int64_t>(align_ts));
   dst_ts->SetSourceKey(src_name);
 
   RedisModule_CloseKey(dkey);
   RedisModule_CloseKey(skey);
+  SignalKeyModified(ctx, argv[1]);
+  SignalKeyModified(ctx, argv[2]);
 
   RedisModule_ReplicateVerbatim(ctx);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
@@ -1481,14 +1642,20 @@ int TsDeleteRuleCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR TSDB: compaction rule does not exist");
   }
 
+  bool dst_modified = false;
   RedisModuleKey* dkey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, argv[2], REDISMODULE_WRITE));
   if (RedisModule_KeyType(dkey) != REDISMODULE_KEYTYPE_EMPTY &&
       RedisModule_ModuleTypeGetType(dkey) == TsModuleType) {
     auto* dst_ts = static_cast<TimeSeries*>(RedisModule_ModuleTypeGetValue(dkey));
-    if (dst_ts->SourceKey() == StrFromArg(argv[1])) dst_ts->ClearSourceKey();
+    if (dst_ts->HasSourceKey() && dst_ts->SourceKey() == StrFromArg(argv[1])) {
+      dst_ts->ClearSourceKey();
+      dst_modified = true;
+    }
   }
   RedisModule_CloseKey(dkey);
   RedisModule_CloseKey(skey);
+  SignalKeyModified(ctx, argv[1]);
+  if (dst_modified) SignalKeyModified(ctx, argv[2]);
 
   RedisModule_ReplicateVerbatim(ctx);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
@@ -1509,11 +1676,11 @@ int TsInfoCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   TimeSeries* ts = OpenExistingTs(ctx, argv[1], REDISMODULE_READ, &key);
   if (!ts) return REDISMODULE_OK;
 
-  long fields = debug ? 15 : 14;
+  long fields = debug ? 16 : 14;
   RedisModule_ReplyWithMap(ctx, fields);
 
   RedisModule_ReplyWithSimpleString(ctx, "totalSamples");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(ts->TotalSamples()));
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(ts->VisibleSamples()));
 
   RedisModule_ReplyWithSimpleString(ctx, "memoryUsage");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(ts->MemoryUsage()));
@@ -1563,7 +1730,7 @@ int TsInfoCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   RedisModule_ReplyWithSimpleString(ctx, "sourceKey");
-  if (ts->SourceKey().empty()) {
+  if (!ts->HasSourceKey()) {
     RedisModule_ReplyWithNull(ctx);
   } else {
     RedisModule_ReplyWithStringBuffer(ctx, ts->SourceKey().data(), ts->SourceKey().size());
@@ -1591,6 +1758,8 @@ int TsInfoCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   if (debug) {
+    RedisModule_ReplyWithSimpleString(ctx, "storedSamples");
+    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(ts->TotalSamples()));
     RedisModule_ReplyWithSimpleString(ctx, "Chunks");
     RedisModule_ReplyWithArray(ctx, static_cast<long>(ts->ChunkCount()));
     for (size_t i = 0; i < ts->ChunkCount(); i++) {
@@ -1636,19 +1805,33 @@ int TsLoadChunkCmd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   TimeSeries* prev_ts = ts;
+  bool meta_complete = true;
   // Pass destroy_existing=false: RedisModule_ModuleTypeSetValue owns destroying prev_ts on replace!
-  if (!ApplyTimeSeriesAofChunk(reinterpret_cast<const uint8_t*>(ptr), len, &ts, false)) {
+  if (!ApplyTimeSeriesAofChunk(reinterpret_cast<const uint8_t*>(ptr), len, &ts, false, &meta_complete)) {
     RedisModule_CloseKey(key);
     return RedisModule_ReplyWithError(ctx, "ERR TSDB: invalid LOADCHUNK payload");
   }
 
+  const std::string kname = StrFromArg(argv[1]);
+  if (ts) {
+    // Strip any accidental self-loop rule or self-source from replayed chunks.
+    ts->DeleteRule(kname);
+    if (ts->HasSourceKey() && ts->SourceKey() == kname) ts->ClearSourceKey();
+  }
   if (ts != prev_ts) {
     RedisModule_ModuleTypeSetValue(key, TsModuleType, ts);
-    if (prev_ts) ReconcileReload(ctx, StrFromArg(argv[1]), *ts);
+    if (prev_ts && meta_complete) ReconcileReload(ctx, kname, *ts);
     int dbid = RedisModule_GetSelectedDb(ctx);
-    LabelIndexManager::Instance().GetDb(dbid).Upsert(StrFromArg(argv[1]), ts->Labels());
+    LabelIndexManager::Instance().GetDb(dbid).Upsert(kname, ts->Labels());
+  } else if (ts) {
+    if (len >= 6 && static_cast<uint8_t>(ptr[5]) == 2) {
+      int dbid = RedisModule_GetSelectedDb(ctx);
+      LabelIndexManager::Instance().GetDb(dbid).Upsert(kname, ts->Labels());
+    }
+    if (meta_complete) ReconcileReload(ctx, kname, *ts);
   }
   RedisModule_CloseKey(key);
+  SignalKeyModified(ctx, argv[1]);
 
   GetTsMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
   RedisModule_ReplicateVerbatim(ctx);

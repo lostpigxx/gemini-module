@@ -13,6 +13,8 @@ struct CompactionFlush {
   std::string dest_key;
   int64_t bucket_ts = 0;
   double value = 0.0;
+  bool is_delete = false;
+  int64_t delete_end_ts = 0;
 };
 
 struct CompactionRule {
