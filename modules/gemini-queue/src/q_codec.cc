@@ -9,7 +9,7 @@ namespace gemini_queue {
 namespace {
 
 inline constexpr char kMagic[4] = {'G', 'M', 'Q', 'U'};
-// Exact minimum fixed bytes per encoded JobRecord (excluding variable string contents & dep entries):
+// v1 fixed bytes per encoded JobRecord (v2 also stores the active lease duration):
 // 6*u32(24) + u8+i32+3*u64(29) + 5*i64(40) + 2*u32+u8+2*i64(25) + 3*u64(24) + u32+3*u8+2*u32(15) = 157 bytes
 inline constexpr size_t kMinEncodedJobBytes = 24 + 29 + 40 + 25 + 24 + 15;
 inline constexpr size_t kMinEncodedDedupBytes = 4 + 8 + 8 + 1 + 4;
@@ -172,6 +172,7 @@ void EncodeQueue(const QueueEngine& q, std::string* out) {
 
     AppendU64(out, j->lease_id);
     AppendI64(out, j->lease_ttl_ms);
+    AppendI64(out, j->active_ttl_ms);
     AppendI64(out, j->lease_expire_at_ms);
 
     AppendU32(out, j->pending_deps);
@@ -215,7 +216,7 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
   uint8_t paused_u8 = 0;
   uint8_t tick_rr_phase = 0;
   if (!r.ReadU8(&ver)) return QErr::kCorruptStream;
-  if (ver != kQueueCodecVersion) return QErr::kUnsupportedVersion;
+  if (ver != 1 && ver != kQueueCodecVersion) return QErr::kUnsupportedVersion;
   if (!r.ReadU8(&paused_u8) || !r.ReadU8(&tick_rr_phase) || tick_rr_phase >= 3) return QErr::kCorruptStream;
 
   uint64_t next_job_seq = 0, next_create_seq = 0, next_ready_seq = 0, next_lease_id = 0, next_dlq_seq = 0;
@@ -234,9 +235,10 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
 
   // Guard against forged huge counts causing OOM/CPU DoS before allocating anything
   size_t remaining = r.len - r.pos;
-  if (static_cast<size_t>(job_count) > remaining / kMinEncodedJobBytes) return QErr::kCorruptStream;
+  size_t min_job = kMinEncodedJobBytes + (ver >= 2 ? 8 : 0);
+  if (static_cast<size_t>(job_count) > remaining / min_job) return QErr::kCorruptStream;
   if (static_cast<size_t>(dedup_count) > remaining / kMinEncodedDedupBytes) return QErr::kCorruptStream;
-  if (static_cast<size_t>(job_count) * kMinEncodedJobBytes + static_cast<size_t>(dedup_count) * kMinEncodedDedupBytes >
+  if (static_cast<size_t>(job_count) * min_job + static_cast<size_t>(dedup_count) * kMinEncodedDedupBytes >
       remaining) {
     return QErr::kCorruptStream;
   }
@@ -254,6 +256,7 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
         !r.ReadI64(&j.delay_ms) || !r.ReadI64(&j.completed_at_ms) || !r.ReadI64(&j.terminal_expire_at_ms) ||
         !r.ReadU32(&j.attempts) || !r.ReadU32(&j.max_attempts) || !r.ReadU8(&bt_u8) || !r.ReadI64(&j.backoff_base_ms) ||
         !r.ReadI64(&j.backoff_max_ms) || !r.ReadU64(&j.lease_id) || !r.ReadI64(&j.lease_ttl_ms) ||
+        (ver >= 2 && (!r.ReadI64(&j.active_ttl_ms) || j.active_ttl_ms < 0)) ||
         !r.ReadI64(&j.lease_expire_at_ms) || !r.ReadU32(&j.pending_deps) || !r.ReadU8(&odf_u8) ||
         !r.ReadU8(&kc_u8) || !r.ReadU8(&ld_u8)) {
       return QErr::kCorruptStream;
@@ -285,7 +288,7 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
     for (uint32_t d = 0; d < unres_cnt; ++d) {
       RmString dep_id;
       if (!r.ReadRmStr(&dep_id)) return QErr::kCorruptStream;
-      j.unresolved_deps.push_back(std::move(dep_id));
+      if (!j.unresolved_deps.insert(std::move(dep_id)).second) return QErr::kCorruptStream;
     }
 
     QErr err = out->LoadDecodedJob(std::move(j));

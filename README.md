@@ -78,9 +78,9 @@ Clean-room C++20 composite rate limiter & quota engine (`RL.*` command suite) in
 
 Clean-room C++20 native task queue engine (`Q.*` command suite) in `gemini_queue.so`, built to replace Lua-heavy client queues (BullMQ/Celery/Asynq) and power AI Agent DAG orchestration:
 
-- **Single-Key Native State Machine & Bounded Heaps**: `PENDING -> DELAYED -> READY -> ACTIVE(lease) -> COMPLETED / DEAD(DLQ) / CANCELLED` backed by a dense generation-tagged slot arena and five auto-compacting native heaps (4.68M `ENQUEUE+DEQUEUE+ACK` cycles/sec, ~812 B/key idle).
-- **DAG Orchestration & Zero-Polling Consumption**: `DEPENDS_ON` with O(1) parent-`ACK` fan-out (349k 1→10 workflows/sec), iterative `ON_DEP_FAIL` (`FAIL`/`IGNORE`) cascade, `Q.ACK ... RESULT` output passing, lifecycle/TTL deduplication, exponential/fixed retry backoff, DLQ inspection/replay/purge, and `RedisModule_BlockClientOnKeys` zero-polling `Q.DEQUEUE ... BLOCK`.
-- **Persistence & Operations**: `GmQueue--` binary RDB (`GMQU` v1), 64 KB chunked AOF rewrite (`Q.LOADCHUNK`), representation-independent 128-bit `DEBUG DIGEST`, master-only periodic timer replicating deterministic `Q.TICK` for byte-exact `PSYNC`, native Cluster `MIGRATE` preservation, `CONFIG GET/SET/REWRITE` (`GeminiQueue.*`), `KeySpecs`, and `INFO GeminiQueue`.
+- **Single-key state machine** maintains five auto-compacting heaps. Priority applies to ready jobs after bounded promotion. Consumers can block on `Q.DEQUEUE` and use the returned lease ID to acknowledge or renew a delivery before expiry.
+- **DAG orchestration** uses a hash set of unresolved dependencies and propagates `ON_DEP_FAIL` policies iteratively. Dead-letter replay restores unfinished dependencies by default and checks current deduplication ownership.
+- **Persistence and operations** include `GmQueue--` RDB snapshots (`GMQU` v2 with v1 reads), internal chunked AOF rewrite, deterministic replication, Cluster migration, `CONFIG`, and `INFO GeminiQueue`. [Upgrade replicas first](modules/gemini-queue/README.md#persistence-and-upgrades).
 
 ---
 

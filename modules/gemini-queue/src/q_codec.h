@@ -10,7 +10,7 @@
 
 namespace gemini_queue {
 
-inline constexpr uint8_t kQueueCodecVersion = 1;
+inline constexpr uint8_t kQueueCodecVersion = 2;
 
 void EncodeQueue(const QueueEngine& q, std::string* out);
 QErr DecodeQueue(std::string_view data, QueueEngine* out);

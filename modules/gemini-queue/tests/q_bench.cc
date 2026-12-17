@@ -1,10 +1,51 @@
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "q_engine.h"
 
 using namespace gemini_queue;
+
+namespace {
+
+bool BenchmarkDagAck(uint32_t parents, uint32_t children) {
+  using Clock = std::chrono::steady_clock;
+  std::array<double, 3> samples{};
+  for (auto& elapsed : samples) {
+    QueueEngine q;
+    QueueLimits limits;
+    limits.max_jobs = parents + children;
+    EnqueueOpts parent, child;
+    parent.keep_completed = false;
+    child.depends_on.reserve(parents);
+    for (uint32_t i = 0; i < parents; ++i) {
+      auto r = q.Enqueue(parent, 1000, limits);
+      if (r.err != QErr::kOk) return false;
+      child.depends_on.push_back(r.job_id);
+    }
+    for (uint32_t i = 0; i < children; ++i) {
+      if (q.Enqueue(child, 1000, limits).err != QErr::kOk) return false;
+    }
+    auto active = q.Dequeue(parents, "worker", 0, 1000, limits);
+    if (active.size() != parents || q.Counts().pending != children) return false;
+    auto start = Clock::now();
+    for (const auto& job : active) {
+      if (q.Ack(job.job_id, job.lease_id, true, "", 1001, limits).err != QErr::kOk) return false;
+    }
+    elapsed = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
+    if (q.ReadyCount() != children || q.TotalJobs() != children) return false;
+  }
+  std::sort(samples.begin(), samples.end());
+  std::printf("DAG %u->%u ACK median: %.3f ms", parents, children, samples[1] / 1e6);
+  if (children) std::printf(" (%.1f ns/edge)", samples[1] / (parents * children));
+  std::puts("");
+  return true;
+}
+
+}  // namespace
 
 int main() {
   using Clock = std::chrono::steady_clock;
@@ -102,5 +143,12 @@ int main() {
                 (kDags / 1e3) / sec, (total_jobs / 1e6) / sec);
   }
 
+  // Only time ACK. Compare the no-edge baseline, high fan-in and high fan-out.
+  for (uint32_t n : {4000u, 8000u, 16000u}) {
+    if (!BenchmarkDagAck(n, 0) || !BenchmarkDagAck(n, 1) || !BenchmarkDagAck(1, n)) {
+      std::fprintf(stderr, "Unexpected queue state in DAG ACK benchmark (n=%u)\n", n);
+      return 1;
+    }
+  }
   return 0;
 }

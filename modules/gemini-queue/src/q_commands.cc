@@ -39,18 +39,11 @@ struct ChunkStage {
   std::string buffer;
 };
 
-inline constexpr size_t kMaxStagedKeys = 1024;
-inline constexpr int64_t kMaxLoadChunkTotal = 4096;
-inline constexpr size_t kMaxStagedPayloadBytes = 64 * 1024 * 1024;
-inline constexpr size_t kMaxGlobalStagedBytes = 64 * 1024 * 1024;
 inline constexpr int64_t kStageTimeoutMs = 60000;
 inline constexpr uint32_t kInlineTickBatchLimit = 256;
 inline constexpr int64_t kMaxBlockTimeoutMs = 365LL * 86400000LL;
 
-struct ChunkStagingState {
-  std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> entries;
-  size_t total_bytes = 0;
-};
+using ChunkStagingState = std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash>;
 
 ChunkStagingState& GetChunkStaging() {
   static ChunkStagingState state;
@@ -91,11 +84,15 @@ int64_t ResolveNow(bool has_now, int64_t explicit_now) {
   return has_now ? explicit_now : static_cast<int64_t>(RedisModule_Milliseconds());
 }
 
+bool IsReplaying(RedisModuleCtx* ctx) {
+  return (RedisModule_GetContextFlags(ctx) & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING)) != 0;
+}
+
 QueueLimits SnapshotEffectiveLimits(RedisModuleCtx* ctx) {
   QueueLimits lim = SnapshotQueueLimits();
-  int flags = RedisModule_GetContextFlags(ctx);
-  if ((flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING)) != 0) {
+  if (IsReplaying(ctx)) {
     lim.enforce_max_jobs = false;
+    lim.enforce_lease_deadline = false;  // Older primaries accepted late results until TICK ran.
   }
   return lim;
 }
@@ -198,7 +195,7 @@ void ReplyDequeuedJobs(RedisModuleCtx* ctx, const std::vector<DequeuedJob>& jobs
 }
 
 void SyncTracker(RedisModuleCtx* ctx, RedisModuleString* key_str, const QueueEngine& q) {
-  TrackQueueKey(RedisModule_GetSelectedDb(ctx), ArgView(key_str), q.NextWakeMs());
+  TrackQueueKey(RedisModule_GetSelectedDb(ctx), ArgView(key_str), q.NextWakeMs(), q.Counts().TotalTerminal());
 }
 
 void RecordTickMetrics(const TickResult& tr) {
@@ -219,12 +216,28 @@ bool TickMutated(const TickResult& tr) {
   return tr.TotalTransitions() > 0 || tr.terminals_evicted > 0 || tr.dedups_expired > 0;
 }
 
+// Randomize the start of each queue's monotonic sequence. Reserve at least
+// 2^52 further deliveries before the limit for exact Lua/JS integers.
+constexpr uint64_t kMaxLeaseSeed = (1ULL << 52) - 1;
+
+uint64_t LeaseSeed(RedisModuleCtx* ctx, const QueueEngine& q, uint64_t replay_seed = 0) {
+  if (q.NextLeaseId() != 0) return 0;
+  if (IsReplaying(ctx)) return replay_seed;  // Zero for pre-seed command AOF streams.
+  uint64_t seed;
+  RedisModule_GetRandomBytes(reinterpret_cast<unsigned char*>(&seed), sizeof(seed));
+  return (seed % kMaxLeaseSeed) + 1;
+}
+
 void ReplicateDequeue(RedisModuleCtx* ctx, RedisModuleString* key_str, uint32_t count, std::string_view worker,
-                      int64_t lease_ttl_override, uint32_t max_completed, int64_t now_ms) {
+                      int64_t lease_ttl_override, uint32_t max_completed, int64_t now_ms, uint64_t lease_seed) {
   ScopedRepArgs rep(ctx);
   rep.AddRef(key_str);
   rep.AddCStr("COUNT");
   rep.AddI64(count);
+  if (lease_seed != 0) {
+    rep.AddCStr("LEASE_SEED");
+    rep.AddI64(static_cast<int64_t>(lease_seed));
+  }
   if (!worker.empty()) {
     rep.AddCStr("WORKER");
     rep.AddStr(worker);
@@ -237,6 +250,7 @@ void ReplicateDequeue(RedisModuleCtx* ctx, RedisModuleString* key_str, uint32_t 
   rep.AddI64(max_completed);
   rep.AddCStr("NOW");
   rep.AddI64(now_ms);
+  RedisModule_SignalModifiedKey(ctx, key_str);
   RedisModule_Replicate(ctx, "Q.DEQUEUE", "v", rep.args.data(), rep.args.size());
 }
 
@@ -326,7 +340,8 @@ int DequeueReplyCb(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc
     limits.max_completed = req->max_completed_override;
   }
   TickResult tr;
-  auto jobs = q->Dequeue(req->count, req->worker, req->lease_ttl_override, now_ms, limits, &tr);
+  uint64_t seed = LeaseSeed(ctx, *q);
+  auto jobs = q->Dequeue(req->count, req->worker, req->lease_ttl_override, now_ms, limits, &tr, seed);
   bool has_more_ready = !q->IsPaused() && q->ReadyCount() > 0;
   SyncTracker(ctx, key_str, *q);
   RedisModule_CloseKey(key);
@@ -335,6 +350,7 @@ int DequeueReplyCb(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc
 
   if (jobs.empty()) {
     if (TickMutated(tr)) {
+      RedisModule_SignalModifiedKey(ctx, key_str);
       RedisModule_Replicate(ctx, "Q.TICK", "sclclcl", key_str, "NOW", static_cast<long long>(now_ms), "LIMIT",
                             static_cast<long long>(kInlineTickBatchLimit), "MAX_COMPLETED",
                             static_cast<long long>(limits.max_completed));
@@ -342,7 +358,7 @@ int DequeueReplyCb(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc
     return REDISMODULE_ERR;  // another consumer won the job; remain blocked
   }
 
-  ReplicateDequeue(ctx, key_str, req->count, req->worker, req->lease_ttl_override, limits.max_completed, now_ms);
+  ReplicateDequeue(ctx, key_str, req->count, req->worker, req->lease_ttl_override, limits.max_completed, now_ms, seed);
   if (tr.AnyBecameReady() && has_more_ready) {
     RedisModule_SignalKeyAsReady(ctx, key_str);
   }
@@ -601,6 +617,7 @@ int CmdEnqueue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
     rep.AddCStr("NOW");
     rep.AddI64(now_ms);
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
     RedisModule_Replicate(ctx, "Q.ENQUEUE", "v", rep.args.data(), rep.args.size());
 
     if (res.became_ready && !paused) {
@@ -621,6 +638,7 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   uint32_t count = 1;
   std::string worker;
+  uint64_t seed = 0;
   int64_t lease_ttl_override = 0;
   bool has_block = false;
   int64_t block_ms = 0;
@@ -638,6 +656,11 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR invalid COUNT");
       }
       count = static_cast<uint32_t>(v);
+      pos += 2;
+    } else if (EqIgnoreCase(kw, "LEASE_SEED") && IsReplaying(ctx)) {
+      if (pos + 1 >= argc || !ParseU64(argv[pos + 1], &seed) || seed > kMaxLeaseSeed) {
+        return RedisModule_ReplyWithError(ctx, "ERR invalid LEASE_SEED");
+      }
       pos += 2;
     } else if (EqIgnoreCase(kw, "WORKER")) {
       if (pos + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR missing WORKER value");
@@ -694,7 +717,8 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     limits.max_completed = max_completed_override;
   }
   if (q) {
-    jobs = q->Dequeue(count, worker, lease_ttl_override, now_ms, limits, &tr);
+    seed = LeaseSeed(ctx, *q, seed);
+    jobs = q->Dequeue(count, worker, lease_ttl_override, now_ms, limits, &tr, seed);
     has_more_ready = !q->IsPaused() && q->ReadyCount() > 0;
     SyncTracker(ctx, argv[1], *q);
   }
@@ -703,7 +727,7 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RecordTickMetrics(tr);
 
   if (!jobs.empty()) {
-    ReplicateDequeue(ctx, argv[1], count, worker, lease_ttl_override, limits.max_completed, now_ms);
+    ReplicateDequeue(ctx, argv[1], count, worker, lease_ttl_override, limits.max_completed, now_ms, seed);
     if (tr.AnyBecameReady() && has_more_ready) {
       RedisModule_SignalKeyAsReady(ctx, argv[1]);
     }
@@ -713,6 +737,7 @@ int CmdDequeue(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   if (TickMutated(tr)) {
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
     RedisModule_Replicate(ctx, "Q.TICK", "sclclcl", argv[1], "NOW", static_cast<long long>(now_ms), "LIMIT",
                           static_cast<long long>(kInlineTickBatchLimit), "MAX_COMPLETED",
                           static_cast<long long>(limits.max_completed));
@@ -844,6 +869,7 @@ int CmdAck(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   rep.AddI64(limits.max_completed);
   rep.AddCStr("NOW");
   rep.AddI64(now_ms);
+  RedisModule_SignalModifiedKey(ctx, argv[1]);
   RedisModule_Replicate(ctx, "Q.ACK", "v", rep.args.data(), rep.args.size());
 
   if (res.unblocked_ready > 0 && !paused) {
@@ -962,6 +988,7 @@ int CmdNack(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   rep.AddCStr("NOW");
   rep.AddI64(now_ms);
+  RedisModule_SignalModifiedKey(ctx, argv[1]);
   RedisModule_Replicate(ctx, "Q.NACK", "v", rep.args.data(), rep.args.size());
 
   if ((res.new_state == JobState::kReady || res.unblocked_ready > 0) && !paused) {
@@ -1031,7 +1058,8 @@ int CmdRenew(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
   int64_t new_exp = 0;
   int64_t effective_ttl = 0;
-  QErr err = q->Renew(job_id, lease_id, ttl_override, now_ms, limits, &new_exp, &effective_ttl);
+  bool changed = false;
+  QErr err = q->Renew(job_id, lease_id, ttl_override, now_ms, limits, &new_exp, &effective_ttl, &changed);
   if (err == QErr::kOk) {
     SyncTracker(ctx, argv[1], *q);
   }
@@ -1042,6 +1070,8 @@ int CmdRenew(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   // Always replicate resolved effective TTL so replicas with different default-lease-ttl-ms stay identical
+  if (!changed) return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(new_exp));
+  RedisModule_SignalModifiedKey(ctx, argv[1]);
   ScopedRepArgs rep(ctx);
   rep.AddRef(argv[1]);
   rep.AddRef(argv[2]);
@@ -1150,6 +1180,7 @@ int CmdCancel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   rep.AddI64(limits.max_completed);
   rep.AddCStr("NOW");
   rep.AddI64(now_ms);
+  RedisModule_SignalModifiedKey(ctx, argv[1]);
   RedisModule_Replicate(ctx, "Q.CANCEL", "v", rep.args.data(), rep.args.size());
 
   if (res.unblocked_ready > 0 && !paused) {
@@ -1253,6 +1284,7 @@ int CmdPause(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   bool changed = q->Pause();
   RedisModule_CloseKey(key);
   if (changed) {
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
   }
   return RedisModule_ReplyWithLongLong(ctx, changed ? 1 : 0);
@@ -1279,6 +1311,7 @@ int CmdResume(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_CloseKey(key);
 
   if (changed) {
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
     if (has_ready) {
       RedisModule_SignalKeyAsReady(ctx, argv[1]);
@@ -1342,6 +1375,8 @@ int CmdDlqList(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 2) return RedisModule_WrongArity(ctx);
 
+  // Old AOF entries had no policy marker. FORCE must precede an ID list so "ID a force" still names two jobs.
+  ReplayPolicy policy = IsReplaying(ctx) ? ReplayPolicy::kLegacy : ReplayPolicy::kRespectDeps;
   std::vector<std::string> ids;
   bool by_ids = false;
   bool has_count = false;
@@ -1353,7 +1388,13 @@ int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   int pos = 2;
   while (pos < argc) {
     std::string_view kw = ArgView(argv[pos]);
-    if (EqIgnoreCase(kw, "ID")) {
+    if (EqIgnoreCase(kw, "FORCE")) {
+      policy = ReplayPolicy::kForce;
+      ++pos;
+    } else if (EqIgnoreCase(kw, "CHECK_DEPS") && IsReplaying(ctx)) {
+      policy = ReplayPolicy::kRespectDeps;
+      ++pos;
+    } else if (EqIgnoreCase(kw, "ID")) {
       if (pos + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR missing ID value");
       by_ids = true;
       // Always consume the token immediately after ID as a literal job ID (even if named "count"/"now"/"delay")
@@ -1412,8 +1453,8 @@ int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   bool any_ready = false;
-  uint32_t replayed = by_ids ? q->DlqReplayByIds(ids, delay_ms, now_ms, &any_ready)
-                             : q->DlqReplayCount(count, delay_ms, now_ms, &any_ready);
+  uint32_t replayed = by_ids ? q->DlqReplayByIds(ids, delay_ms, now_ms, &any_ready, policy)
+                             : q->DlqReplayCount(count, delay_ms, now_ms, &any_ready, nullptr, policy);
   bool paused = q->IsPaused();
   if (replayed > 0) {
     SyncTracker(ctx, argv[1], *q);
@@ -1424,6 +1465,8 @@ int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     GetQueueMetrics().replayed.fetch_add(replayed, std::memory_order_relaxed);
     ScopedRepArgs rep(ctx);
     rep.AddRef(argv[1]);
+    if (policy == ReplayPolicy::kRespectDeps) rep.AddCStr("CHECK_DEPS");
+    if (policy == ReplayPolicy::kForce) rep.AddCStr("FORCE");
     if (by_ids) {
       // Emit explicit "ID <id>" per job so replicated commands remain unambiguous even for keyword-named IDs
       for (const auto& id : ids) {
@@ -1440,6 +1483,7 @@ int CmdDlqReplay(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
     rep.AddCStr("NOW");
     rep.AddI64(now_ms);
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
     RedisModule_Replicate(ctx, "Q.DLQ.REPLAY", "v", rep.args.data(), rep.args.size());
 
     if (any_ready && !paused) {
@@ -1487,6 +1531,7 @@ int CmdDlqPurge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   uint32_t purged = q->DlqPurge(count, !has_count);
   RedisModule_CloseKey(key);
   if (purged > 0) {
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
   }
   return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(purged));
@@ -1558,6 +1603,7 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   g_last_tick_work = tr.TotalWork();
 
   if (TickMutated(tr)) {
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
     RedisModule_Replicate(ctx, "Q.TICK", "sclclcl", argv[1], "NOW", static_cast<long long>(now_ms), "LIMIT",
                           static_cast<long long>(limit), "MAX_COMPLETED",
                           static_cast<long long>(limits.max_completed));
@@ -1572,12 +1618,15 @@ int CmdTick(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc != 5) return RedisModule_WrongArity(ctx);
 
-  int ctx_flags = RedisModule_GetContextFlags(ctx);
-  bool is_loading = (ctx_flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED)) != 0;
+  // Internal replay is serialized by the server. Interactive uploads cannot
+  // safely share a (db,key) buffer and have no whole-stream integrity check.
+  if (!IsReplaying(ctx)) {
+    return RedisModule_ReplyWithError(ctx, "ERR Q.LOADCHUNK is reserved for AOF and replication");
+  }
 
   int64_t idx = 0, total = 0;
   if (!ParseI64(argv[2], &idx) || !ParseI64(argv[3], &total) || total < 1 ||
-      (!is_loading && total > kMaxLoadChunkTotal) || idx < 0 || idx >= total) {
+      idx < 0 || idx >= total) {
     return RedisModule_ReplyWithError(ctx, "ERR invalid Q.LOADCHUNK index or total");
   }
 
@@ -1585,47 +1634,23 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   std::string_view data = ArgView(argv[4]);
   int db = RedisModule_GetSelectedDb(ctx);
   ChunkStageKey skey{db, std::string(ArgView(argv[1]))};
-  auto& st_state = GetChunkStaging();
-  auto& staging = st_state.entries;
+  auto& staging = GetChunkStaging();
 
   if (idx == 0) {
-    auto existing = staging.find(skey);
-    size_t existing_sz = (existing != staging.end()) ? existing->second.buffer.size() : 0;
-    if (!is_loading) {
-      if (existing == staging.end() && staging.size() >= kMaxStagedKeys) {
-        PruneStaleQueueChunkStaging(now_ms);
-        if (staging.size() >= kMaxStagedKeys) {
-          return RedisModule_ReplyWithError(ctx, "ERR too many staged Q.LOADCHUNK keys");
-        }
-      }
-      if (data.size() > kMaxStagedPayloadBytes ||
-          (st_state.total_bytes - existing_sz + data.size()) > kMaxGlobalStagedBytes) {
-        return RedisModule_ReplyWithError(ctx, "ERR Q.LOADCHUNK payload exceeds limit");
-      }
-    }
-    st_state.total_bytes -= existing_sz;
     ChunkStage st;
     st.total = total;
     st.next_idx = 1;
     st.last_update_ms = now_ms;
     st.buffer.assign(data.data(), data.size());
-    st_state.total_bytes += st.buffer.size();
     staging[skey] = std::move(st);
   } else {
     auto it = staging.find(skey);
     if (it == staging.end() || it->second.total != total || it->second.next_idx != idx) {
       return RedisModule_ReplyWithError(ctx, "ERR out-of-order Q.LOADCHUNK");
     }
-    if (!is_loading && (it->second.buffer.size() + data.size() > kMaxStagedPayloadBytes ||
-                        st_state.total_bytes + data.size() > kMaxGlobalStagedBytes)) {
-      st_state.total_bytes -= it->second.buffer.size();
-      staging.erase(it);
-      return RedisModule_ReplyWithError(ctx, "ERR Q.LOADCHUNK payload exceeds limit");
-    }
     it->second.buffer.append(data.data(), data.size());
     it->second.next_idx = idx + 1;
     it->second.last_update_ms = now_ms;
-    st_state.total_bytes += data.size();
   }
 
   if (idx + 1 < total) {
@@ -1635,7 +1660,6 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   // Final chunk: decode and commit atomically
   auto fin_it = staging.find(skey);
   std::string full_buf = std::move(fin_it->second.buffer);
-  st_state.total_bytes -= full_buf.size();
   staging.erase(fin_it);
 
   void* raw = RMAlloc(sizeof(QueueEngine));
@@ -1658,6 +1682,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
   }
   RedisModule_ModuleTypeSetValue(key, QueueModuleType, q);
+  RedisModule_SignalModifiedKey(ctx, argv[1]);
   SyncTracker(ctx, argv[1], *q);
   bool has_ready = !q->IsPaused() && q->ReadyCount() > 0;
   RedisModule_CloseKey(key);
@@ -1677,16 +1702,13 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 }  // namespace
 
 void ClearQueueChunkStaging(int dbnum) {
-  auto& st_state = GetChunkStaging();
-  auto& staging = st_state.entries;
+  auto& staging = GetChunkStaging();
   if (dbnum < 0) {
     staging.clear();
-    st_state.total_bytes = 0;
     return;
   }
   for (auto it = staging.begin(); it != staging.end();) {
     if (it->first.db == dbnum) {
-      st_state.total_bytes -= it->second.buffer.size();
       it = staging.erase(it);
     } else {
       ++it;
@@ -1697,7 +1719,7 @@ void ClearQueueChunkStaging(int dbnum) {
 void SwapQueueChunkStaging(int db1, int db2) {
   auto& st_state = GetChunkStaging();
   std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> updated;
-  for (auto& [k, v] : st_state.entries) {
+  for (auto& [k, v] : st_state) {
     ChunkStageKey nk = k;
     if (nk.db == db1) {
       nk.db = db2;
@@ -1706,15 +1728,13 @@ void SwapQueueChunkStaging(int db1, int db2) {
     }
     updated.emplace(std::move(nk), std::move(v));
   }
-  st_state.entries = std::move(updated);
+  st_state = std::move(updated);
 }
 
 void PruneStaleQueueChunkStaging(int64_t now_ms) {
-  auto& st_state = GetChunkStaging();
-  auto& staging = st_state.entries;
+  auto& staging = GetChunkStaging();
   for (auto it = staging.begin(); it != staging.end();) {
     if (now_ms - it->second.last_update_ms > kStageTimeoutMs) {
-      st_state.total_bytes -= it->second.buffer.size();
       it = staging.erase(it);
     } else {
       ++it;

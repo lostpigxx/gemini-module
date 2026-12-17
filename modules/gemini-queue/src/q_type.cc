@@ -43,7 +43,6 @@ QueueLimits SnapshotQueueLimits() {
 void SetOnQueueLoadedHook(OnQueueLoadedHook hook) { g_on_queue_loaded_hook = hook; }
 
 void RdbSaveQueue(RedisModuleIO* rdb, void* value) {
-  GetQueueMetrics().rdb_saves.fetch_add(1, std::memory_order_relaxed);
   const auto* q = static_cast<const QueueEngine*>(value);
   std::string encoded;
   EncodeQueue(*q, &encoded);
@@ -74,7 +73,7 @@ void* RdbLoadQueue(RedisModuleIO* rdb, int encver) {
     return nullptr;
   }
 
-  if (g_on_queue_loaded_hook && q->NeedsTimerTick() && RedisModule_GetKeyNameFromIO && RedisModule_GetDbIdFromIO &&
+  if (g_on_queue_loaded_hook && RedisModule_GetKeyNameFromIO && RedisModule_GetDbIdFromIO &&
       RedisModule_StringPtrLen) {
     const RedisModuleString* kname = RedisModule_GetKeyNameFromIO(rdb);
     int db_id = RedisModule_GetDbIdFromIO(rdb);
@@ -82,7 +81,7 @@ void* RdbLoadQueue(RedisModuleIO* rdb, int encver) {
       size_t klen = 0;
       const char* kptr = RedisModule_StringPtrLen(kname, &klen);
       if (kptr) {
-        g_on_queue_loaded_hook(db_id, kptr, klen, q->NextWakeMs());
+        g_on_queue_loaded_hook(db_id, kptr, klen, q->NextWakeMs(), q->Counts().TotalTerminal());
       }
     }
   }
@@ -92,7 +91,6 @@ void* RdbLoadQueue(RedisModuleIO* rdb, int encver) {
 }
 
 void AofRewriteQueue(RedisModuleIO* aof, RedisModuleString* key, void* value) {
-  GetQueueMetrics().aof_rewrites.fetch_add(1, std::memory_order_relaxed);
   const auto* q = static_cast<const QueueEngine*>(value);
   std::string encoded;
   EncodeQueue(*q, &encoded);
@@ -128,7 +126,7 @@ void DigestQueue(RedisModuleDigest* md, void* value) {
 void* CopyQueue2(RedisModuleKeyOptCtx* ctx, const void* value) {
   if (!value) return nullptr;
   QueueEngine* copy = static_cast<const QueueEngine*>(value)->Clone();
-  if (copy && ctx && g_on_queue_loaded_hook && copy->NeedsTimerTick() && RedisModule_GetToKeyNameFromOptCtx &&
+  if (copy && ctx && g_on_queue_loaded_hook && RedisModule_GetToKeyNameFromOptCtx &&
       RedisModule_GetToDbIdFromOptCtx && RedisModule_StringPtrLen) {
     const RedisModuleString* to_key = RedisModule_GetToKeyNameFromOptCtx(ctx);
     int to_db = RedisModule_GetToDbIdFromOptCtx(ctx);
@@ -136,7 +134,7 @@ void* CopyQueue2(RedisModuleKeyOptCtx* ctx, const void* value) {
       size_t klen = 0;
       const char* kptr = RedisModule_StringPtrLen(to_key, &klen);
       if (kptr) {
-        g_on_queue_loaded_hook(to_db, kptr, klen, copy->NextWakeMs());
+        g_on_queue_loaded_hook(to_db, kptr, klen, copy->NextWakeMs(), copy->Counts().TotalTerminal());
       }
     }
   }

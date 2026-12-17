@@ -45,16 +45,14 @@ struct QueueModuleMetrics {
   std::atomic<uint64_t> ticks_executed{0};
   std::atomic<uint64_t> loadchunks_executed{0};
   std::atomic<uint64_t> rdb_loads{0};
-  std::atomic<uint64_t> rdb_saves{0};
-  std::atomic<uint64_t> aof_rewrites{0};
 };
 
 QueueModuleConfig& GetQueueConfig();
 QueueModuleMetrics& GetQueueMetrics();
 QueueLimits SnapshotQueueLimits();
 
-// Optional hook invoked on RdbLoad when a queue has delayed/active jobs so the timer registry can track it.
-using OnQueueLoadedHook = void (*)(int db_id, const char* key_ptr, size_t key_len, int64_t next_wake_ms);
+// RDB load and COPY must also track queues with retained terminals and no deadlines.
+using OnQueueLoadedHook = void (*)(int db_id, const char* key_ptr, size_t key_len, int64_t next_wake_ms, uint32_t terminals);
 void SetOnQueueLoadedHook(OnQueueLoadedHook hook);
 
 void* RdbLoadQueue(RedisModuleIO* rdb, int encver);

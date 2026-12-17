@@ -384,6 +384,58 @@ test_assert "Continuous short-TTL dedup writes with odd cleanup budget stay iden
   assert_digest_match $mfd $rfd q_r6_repl "round-6 reused C0/C1 PSYNC"
 }
 
+test_assert "Issue #108 deterministic delivery seed, DAG replay policy and dormant retention" {
+  set t 4000000000000
+  redis_command $mfd Q.ENQUEUE q_dag108 p ID A NOW $t
+  redis_command $mfd Q.ENQUEUE q_dag108 p ID B DELAY 10000 NOW $t
+  redis_command $mfd Q.ENQUEUE q_dag108 c ID C DEPENDS_ON 2 A B PRIORITY 99 NOW $t
+  set d [lindex [redis_command $mfd Q.DEQUEUE q_dag108 LEASE_TTL 50000 NOW $t] 0]
+  set lid [kv_get $d lease_id]
+  redis_command $mfd Q.RENEW q_dag108 A LEASE $lid NOW [expr {$t+1}]
+  assert_digest_match $mfd $rfd q_dag108 "seed and implicit renewal"
+  redis_command $mfd Q.NACK q_dag108 A LEASE $lid DEAD NOW [expr {$t+2}]
+  redis_command $mfd Q.DLQ.REPLAY q_dag108 COUNT 2 NOW [expr {$t+3}]
+  assert_digest_match $mfd $rfd q_dag108 "replayed dependency edges"
+  if {[kv_get [redis_command $rfd Q.GET q_dag108 C] pending_deps] != 2} {error "DAG bypassed"}
+  redis_command $mfd Q.CANCEL q_dag108 A NOW [expr {$t+4}]
+  redis_command $mfd Q.DLQ.REPLAY q_dag108 FORCE ID C NOW [expr {$t+5}]
+  assert_digest_match $mfd $rfd q_dag108 "forced child replay"
+
+  # Reattach in reverse order. A full restore and the original queue must agree on child FIFO.
+  redis_command $mfd Q.ENQUEUE q_fifo108 p ID P NOW $t
+  foreach id {z a} {
+    redis_command $mfd Q.ENQUEUE q_fifo108 c ID $id DEPENDS_ON 1 P NOW $t
+  }
+  redis_command $mfd Q.DEQUEUE q_fifo108 NOW $t
+  redis_command $mfd Q.NACK q_fifo108 P DEAD NOW $t
+  redis_command $mfd Q.DLQ.REPLAY q_fifo108 ID P ID a ID z NOW $t
+  redis_command $rfd REPLICAOF NO ONE
+  redis_command $rfd REPLICAOF 127.0.0.1 $mport
+  WaitForFullSync $mfd $rfd 5 6000
+  assert_digest_match $mfd $rfd q_fifo108 "reattached children full PSYNC"
+  redis_command $mfd Q.DEQUEUE q_fifo108 NOW $t
+  redis_command $mfd Q.ACK q_fifo108 P NOW $t
+  set fifo [redis_command $mfd Q.DEQUEUE q_fifo108 COUNT 2 NOW $t]
+  if {[kv_get [lindex $fifo 0] id] ne "z" || [kv_get [lindex $fifo 1] id] ne "a"} {error "child FIFO mismatch"}
+  assert_digest_match $mfd $rfd q_fifo108 "child FIFO after PSYNC"
+
+  redis_command $mfd CONFIG SET GeminiQueue.completed-ttl-ms 0
+  redis_command $mfd CONFIG SET GeminiQueue.max-completed-per-key 200
+  redis_command $mfd CONFIG SET GeminiQueue.tick-batch-limit 10
+  for {set i 0} {$i < 80} {incr i} {
+    redis_command $mfd Q.ENQUEUE q_cap108 p ID $i
+    redis_command $mfd Q.CANCEL q_cap108 $i
+  }
+  assert_digest_match $mfd $rfd q_cap108 "retained dormant terminals"
+  redis_command $mfd CONFIG SET GeminiQueue.max-completed-per-key 1
+  for {set retry 0} {$retry < 150} {incr retry} {
+    if {[kv_get [redis_command $mfd Q.INFO q_cap108] cancelled] == 1} break
+    after 20
+  }
+  if {$retry == 150} {error "master did not reach lowered terminal cap"}
+  assert_digest_match $mfd $rfd q_cap108 "timer cleanup with different replica cap"
+}
+
 # A timed-out replication command retires its socket.
 catch {close $mfd}
 catch {close $rfd}
