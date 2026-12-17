@@ -9,7 +9,24 @@ def rewrite_aof(client, timeout, *, snapshot=False):
     return wait_persistence(client, "aof", timeout, rewrite=True, snapshot=snapshot)
 
 
-def wait_persistence(client, kind, timeout, *, rewrite=False, snapshot=False):
+def bgsave(client, timeout, *, defer=False, previous=None):
+    """Start an explicit child with automatic saves disabled.
+
+    For concurrent workloads return the expected counter and check it at
+    the next bgsave(previous=...) or wait_persistence(expected_saves=...).
+    """
+    return wait_persistence(client, "rdb", timeout, save=True, defer=defer, expected_saves=previous)
+
+
+def _counter(info, name):
+    value = info[name]
+    if not (value.isascii() and value.isdecimal()):
+        raise AssertionError(f"Bad {name} counter: {value!r}")
+    return int(value)
+
+
+def wait_persistence(client, kind, timeout, *, rewrite=False, snapshot=False, save=False, defer=False,
+                     expected_saves=None):
     running, status = {
         "aof": ("aof_rewrite_in_progress", "aof_last_bgrewrite_status"),
         "rdb": ("rdb_bgsave_in_progress", "rdb_last_bgsave_status"),
@@ -49,12 +66,22 @@ def wait_persistence(client, kind, timeout, *, rewrite=False, snapshot=False):
             if info[running] == "0" and (kind != "aof" or info["aof_rewrite_scheduled"] == "0"):
                 if info[status] != "ok":
                     raise AssertionError(f"{status} failed: {info}")
+                if expected_saves is not None and _counter(info, "rdb_saves") != expected_saves:
+                    raise AssertionError(f"Expected rdb_saves={expected_saves}: {info}")
+                if save:
+                    expected_saves = _counter(info, "rdb_saves") + 1
+                    if time.monotonic() >= deadline:
+                        break
+                    reply = client.cmd("BGSAVE")
+                    if reply != "Background saving started":
+                        raise AssertionError(f"BGSAVE did not start: {reply!r}")
+                    if defer:
+                        break
+                    save = False
+                    continue
                 if not rewrite:
                     break
-                value = info["aof_rewrites"]
-                if not (value.isascii() and value.isdecimal()):
-                    raise AssertionError(f"Bad aof_rewrites counter: {value!r}")
-                count = int(value)
+                count = _counter(info, "aof_rewrites")
                 if before is not None:
                     if count != before + 1:
                         raise AssertionError(f"Expected one AOF rewrite after {before}, got {count}: {info}")
@@ -83,3 +110,5 @@ def wait_persistence(client, kind, timeout, *, rewrite=False, snapshot=False):
         timer.join()
     if time.monotonic() >= deadline:
         raise TimeoutError(f"{kind} did not finish in {timeout}s: {info}")
+    if defer:
+        return expected_saves

@@ -18,11 +18,13 @@ import queue_soak_test as queue
 import ratelimit_soak_test as ratelimit
 import timeseries_soak_test as timeseries
 import redis
+import search_cluster_soak_test as cluster
 import search_soak_test as search
-from cluster_helpers import cluster_ports, paused_node
+from cluster_helpers import bus_port, cluster_ports, paused_node
 from linux_combined_chaos_test import expected_read_error, verify_write_recovery, write_live_hash
-from persistence import rewrite_aof, wait_persistence
-from soak_server import SoakServer
+from persistence import bgsave, rewrite_aof, wait_persistence
+from soak_resp import renew_lease
+from soak_server import SoakServer, startup_deadline
 
 
 class RunnerTest(unittest.TestCase):
@@ -81,6 +83,94 @@ class RunnerTest(unittest.TestCase):
                 client.cmd.side_effect = [["auto-aof-rewrite-percentage", "75"], "OK", self.idle_info(4), reply, final]
                 with self.assertRaisesRegex(AssertionError, reason):
                     rewrite_aof(client, 1)
+
+    def test_bgsave_requires_one_successful_child(self):
+        def idle(count):
+            return self.idle_info(5) + f"rdb_saves:{count}\r\n"
+
+        started = "Background saving started"
+        for reply, final, reason in (
+            ("PONG", idle(5), "did not start"),
+            (started, idle(4), "Expected rdb_saves=5"),
+            (started, idle(6), "Expected rdb_saves=5"),
+            (started, idle("+5"), "Bad rdb_saves"),
+            (started, idle(5).replace("bgsave_status:ok", "bgsave_status:err"), "status failed"),
+        ):
+            with self.subTest(reply=reply, final=final):
+                client = Mock()
+                client.cmd.side_effect = [idle(4), reply, final]
+                with self.assertRaisesRegex(AssertionError, reason):
+                    bgsave(client, 1)
+        client = Mock()
+        client.cmd.side_effect = [idle(4), started, idle(5), started, idle(5), idle(5)]
+        first = bgsave(client, 1, defer=True)
+        second = bgsave(client, 1, defer=True, previous=first)
+        self.assertEqual((first, second), (5, 6))
+        with self.assertRaisesRegex(AssertionError, "Expected rdb_saves=6"):
+            bgsave(client, 1, defer=True, previous=second)
+        with self.assertRaisesRegex(AssertionError, "Expected rdb_saves=6"):
+            wait_persistence(client, "rdb", 1, expected_saves=second)
+
+    def test_renew_requires_absolute_expiry_in_command_window(self):
+        for cmd, ttl in (("Q.RENEW", 120), ("RL.RENEW", 2000)):
+            for value in (1, True, ttl, ttl + 999, ttl + 1000, ttl + 1001, ttl + 1002):
+                client = Mock()
+                client.cmd.return_value = value
+                with self.subTest(command=cmd, value=value), \
+                        patch("soak_resp.time.time_ns", side_effect=[1_000_000_000, 1_001_000_000]):
+                    if value in (ttl + 1000, ttl + 1001):
+                        self.assertEqual(renew_lease(client, cmd, "key", ttl_ms=ttl), value)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "expiry"):
+                            renew_lease(client, cmd, "key", ttl_ms=ttl)
+                client.cmd.assert_called_once_with(cmd, "key", "TTL", str(ttl))
+
+    def test_dag_and_settlement_require_effective_success(self):
+        child = ["id", "child", "duplicate", 0, "state", "PENDING"]
+        queue.check_dag_child(child, "parent")
+        for reply in ("PONG", 1, ["id", "parent", *child[2:]], [*child[:3], 1, *child[4:]], [*child[:-1], "INVALID"]):
+            with self.subTest(reply=reply), self.assertRaisesRegex(AssertionError, "Invalid DAG"):
+                queue.check_dag_child(reply, "parent")
+
+        success = ["settled", 1, "status", "settled", "adjustments", []]
+        with patch("ratelimit_soak_test.time.time_ns", return_value=1_000_000_000):
+            for cmd in ("RL.SETTLE", "RL.RELEASE"):
+                self.assertTrue(ratelimit.check_settlement(cmd, success, 1100))
+                for status in ("not_found", "expired"):
+                    stale = ["settled", 0, "status", status, "adjustments", []]
+                    self.assertFalse(ratelimit.check_settlement(cmd, stale, 1000))
+                    with self.assertRaises(AssertionError):
+                        ratelimit.check_settlement(cmd, stale, 1100)
+                for reply in ("PONG", 1, ["settled", 0, *success[2:]]):
+                    with self.subTest(reply=reply), self.assertRaises(AssertionError):
+                        ratelimit.check_settlement(cmd, reply, 1100)
+
+    def test_cursor_delete_requires_success_then_absence_on_owner(self):
+        peer, owner = Mock(), Mock()
+        peer.execute_command.side_effect = redis.ResponseError("delete failed")
+        with self.assertRaisesRegex(redis.ResponseError, "delete failed"):
+            cluster.delete_cursor(peer, owner, 7)
+        peer.execute_command.side_effect = None
+        peer.execute_command.return_value = "PONG"
+        with self.assertRaisesRegex(AssertionError, "DEL reply"):
+            cluster.delete_cursor(peer, owner, 7)
+        owner.execute_command.assert_not_called()
+        peer.execute_command.return_value = "OK"
+        with self.assertRaisesRegex(AssertionError, "still readable"):
+            cluster.delete_cursor(peer, owner, 7)
+        owner.execute_command.side_effect = redis.ResponseError("read failed")
+        with self.assertRaisesRegex(redis.ResponseError, "read failed"):
+            cluster.delete_cursor(peer, owner, 7)
+        owner.execute_command.side_effect = redis.ResponseError("cursor not found")
+        cluster.delete_cursor(peer, owner, 7)
+        owner.execute_command.assert_called_with("FT.CURSOR", "READ", "csoak_h", "7")
+
+    def test_startup_alarm_bypasses_transport_retry(self):
+        with self.assertRaisesRegex(TimeoutError, "startup deadline"), startup_deadline(1234, 0.1):
+            try:
+                time.sleep(1)
+            except OSError:
+                self.fail("transport could retry after the startup alarm")
 
     def test_startup_deadline_covers_partial_info_and_hello(self):
         previous = signal.getsignal(signal.SIGALRM)
@@ -258,6 +348,7 @@ class RunnerTest(unittest.TestCase):
         ], cwd=Path(__file__).parent, text=True)
         ports = reserved + list(map(int, other.split()))
         self.assertEqual(len({p + offset for p in ports for offset in (0, 10000, 20000)}), 54)
+        self.assertEqual(len({n for p in ports for n in (p, p + 10000, bus_port(p), p + 20000)}), 72)
 
     def test_rpc_waits_for_stop_and_resumes_on_error(self):
         with subprocess.Popen(["sleep", "10"]) as proc:

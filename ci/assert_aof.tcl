@@ -1,7 +1,7 @@
 source [file join [file dirname [info script]] resp_deadline.tcl]
 
 # Check the active base, not stale files left by an earlier rewrite.
-proc ActiveAofBase {dir} {
+proc AofBasePath {dir} {
   set aofdir [file join $dir appendonlydir]
   set manifest [open [file join $aofdir appendonly.aof.manifest] r]
   set contents [read $manifest]
@@ -9,7 +9,11 @@ proc ActiveAofBase {dir} {
   if {![regexp -line {^file ([^ ]+\.base\.(?:aof|rdb)) seq [0-9]+ type b} $contents -> name]} {
     error "Missing active base in manifest: $contents"
   }
-  set path [file join $aofdir $name]
+  return [file join $aofdir $name]
+}
+
+proc ActiveAofBase {dir} {
+  set path [AofBasePath $dir]
   if {[file size $path] == 0} { error "Empty AOF base: $path" }
   return $path
 }

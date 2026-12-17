@@ -26,7 +26,7 @@ import sys
 import tempfile
 import time
 
-from persistence import wait_persistence
+from persistence import bgsave
 from soak_server import SoakServer
 from soak_resp import read_bulk, resp_length, split_header
 
@@ -236,8 +236,7 @@ def main():
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_bgsave:
-                cli.cmd("BGSAVE")
-                wait_persistence(cli, "rdb", 15)
+                bgsave(cli, 15)
                 next_bgsave = now + max(8.0, duration / 3.0)
 
             k = rng.randrange(keyspace)

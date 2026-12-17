@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 
-from persistence import rewrite_aof, wait_persistence
+from persistence import bgsave, rewrite_aof, wait_persistence
 from soak_server import SoakServer
 from soak_resp import read_bulk, resp_length, split_header
 
@@ -182,8 +182,7 @@ def main():
         assert not errors, f"Soak errors: {errors[:5]}"
         assert did_rewrite and all(ops_count), ops_count
         wait_persistence(admin, "aof", 10)
-        admin.cmd("BGSAVE")
-        wait_persistence(admin, "rdb", 10)
+        bgsave(admin, 10)
         assert admin.cmd("PING") == "PONG"
         info = admin.cmd("INFO", "GeminiTimeSeries")
         assert "GmTSeries" in info

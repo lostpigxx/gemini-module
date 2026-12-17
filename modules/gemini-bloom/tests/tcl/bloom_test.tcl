@@ -1213,8 +1213,11 @@ foreach preamble {yes no} {
       }
 
       begin_bloom_import aof_src aof_dst 1 $afd
+      # The initial empty RDB + incremental log could also survive a restart.
+      set previous [BloomAof::AofBasePath $aof_dir]
       BloomAof::RewriteAof $afd 15000
       set base [BloomAof::ActiveAofBase $aof_dir]
+      if {$base eq $previous} { error "AOF base did not change: $base" }
       if {[file extension $base] ne [expr {$preamble eq "yes" ? ".rdb" : ".aof"}]} {
         error "Unexpected base for preamble $preamble: $base"
       }

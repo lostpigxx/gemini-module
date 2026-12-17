@@ -6,6 +6,7 @@ import time
 import redis
 from redis.cluster import RedisCluster
 
+from cluster_migration import migrate
 from soak_server import startup_deadline
 
 
@@ -76,6 +77,10 @@ def node_clients(ports, **kwargs):
         for client in clients:
             client.close()
         raise
+
+
+def migrate_keys(source, port, keys):
+    return migrate(source.execute_command, port, _owners.get(port), "", "KEYS", *keys)
 
 
 def start_node(command, port, directory, timeout=10):

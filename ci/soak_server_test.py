@@ -1,22 +1,25 @@
 """Real negative controls for soak and cluster tests, with disposable servers only."""
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import os
 from pathlib import Path
 import signal
 import socket
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 import bloom_soak_test as bloom
 import json_soak_test as json_soak
+import linux_combined_chaos_test as chaos
 import queue_soak_test as queue
 import ratelimit_soak_test as ratelimit
 import search_cluster_soak_test as cluster
 import search_soak_test as search
-from cluster_helpers import cluster_ports
-from cluster_servers import cluster_client, node_client, start_node, stop_nodes
+from cluster_helpers import bus_port, cluster_ports
+from cluster_servers import cluster_client, migrate_keys, node_client, node_clients, start_node, stop_nodes
+from redis.exceptions import ResponseError
 from soak_server import SoakServer
 
 
@@ -69,6 +72,91 @@ class SoakServerTest(unittest.TestCase):
             info = owner.client.cmd("CLUSTER", "INFO").splitlines()
             self.assertIn("cluster_slots_assigned:0", info)
             self.assertIn("cluster_known_nodes:1", info)
+
+    def test_cluster_create_rejects_replacement_before_first_write_or_meet(self):
+        for index in (0, 1):
+            with self.subTest(node=index), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                ports = cluster_ports(6)
+                procs, replacements = [], []
+                stack.callback(stop_nodes, procs)
+                for port in ports:
+                    procs.append(cluster.start_cluster_node(port, [], str(Path(directory) / str(port))))
+                nodes = node_clients(ports, decode_responses=True, protocol=3)
+                for node in nodes:
+                    stack.callback(node.close)
+
+                def replace():
+                    procs[index].kill()
+                    self.assertEqual(procs[index].wait(timeout=5), -signal.SIGKILL)
+                    nodes[index].connection_pool.disconnect()
+                    port = ports[index]
+                    # At MEET the cluster creation timer is already armed.
+                    command = ["redis-server", "--port", str(port), "--dir", directory,
+                               "--save", "", "--cluster-enabled", "yes"]
+                    with patch("soak_server.startup_deadline", return_value=nullcontext(time.monotonic() + 10)):
+                        replacement = SoakServer(command, port, directory, search.RespClient, 10)
+                    stack.callback(replacement.stop)
+                    replacements.append(replacement)
+
+                command = nodes[0].cluster
+
+                def intercept(op, *args):
+                    if op == "MEET" and not replacements:
+                        # A replacement listening on its default cluster bus
+                        # must not join asynchronously through another node.
+                        replace()
+                        self.assertEqual(args, ("127.0.0.1", ports[1], bus_port(ports[1])))
+                    return command(op, *args)
+
+                if index == 0:
+                    replace()
+                with patch.object(nodes[0], "cluster", intercept), \
+                        self.assertRaisesRegex(RuntimeError, "No live test process"):
+                    chaos.create_cluster(nodes, ports)
+                info = replacements[0].client.cmd("CLUSTER", "INFO").splitlines()
+                self.assertIn("cluster_slots_assigned:0", info)
+                self.assertIn("cluster_known_nodes:1", info)
+                with self.assertRaisesRegex(RuntimeError, "exited unexpectedly: -9"):
+                    stop_nodes(procs)
+
+    def test_migrate_never_follows_a_replaced_destination(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            ports = cluster_ports(2)
+            procs, replacements = [], []
+            stack.callback(stop_nodes, procs)
+            for port in ports:
+                node_dir = Path(directory) / str(port)
+                node_dir.mkdir()
+                procs.append(start_node(["redis-server", "--port", str(port), "--bind", "127.0.0.1",
+                                         "--dir", str(node_dir), "--save", ""], port, node_dir))
+            source, target = node_clients(ports, protocol=2)
+            stack.callback(source.close)
+            stack.callback(target.close)
+            source.set("control", b"\x00\xff\r\n")
+            migrate_keys(source, ports[1], ["control"])
+            self.assertIsNone(source.get("control"))
+            self.assertEqual(target.get("control"), b"\x00\xff\r\n")
+
+            # Swap *after* PID verification, just before native MIGRATE.
+            command = source.execute_command
+
+            def intercept(*args):
+                self.assertEqual(args[0], "MIGRATE")
+                procs[1].kill()
+                self.assertEqual(procs[1].wait(timeout=5), -signal.SIGKILL)
+                replacement = search.start_redis(self.search_path, ports[1], directory)
+                stack.callback(replacement.stop)
+                replacements.append(replacement)
+                return command(*args)
+
+            source.set("sentinel", b"original")
+            with patch.object(source, "execute_command", intercept), \
+                    self.assertRaises((ResponseError, ConnectionError, RuntimeError)):
+                migrate_keys(source, ports[1], ["sentinel"])
+            self.assertEqual(source.get("sentinel"), b"original")
+            self.assertEqual(replacements[0].client.cmd("DBSIZE"), 0)
+            with self.assertRaisesRegex(RuntimeError, "exited unexpectedly: -9"):
+                stop_nodes(procs)
 
     def test_cluster_pool_rechecks_pid_and_reports_dead_node(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:

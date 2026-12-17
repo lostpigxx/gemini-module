@@ -14,6 +14,12 @@ _lock = os.open(f"/tmp/gemini-cluster-{os.getuid()}.lock", os.O_CREAT | os.O_RDW
 _reserved = set()
 
 
+def bus_port(port):
+    # MEET opens a server-to-server connection. An unrelated process that
+    # later binds our client port must not join via the default port + 10000.
+    return port + 15000
+
+
 def cluster_ports(count):
     # Disjoint client/bus/RPC ranges below the usual Linux ephemeral port range.
     # Cooperating scripts cannot take a port between the probe and redis-server bind.
@@ -29,7 +35,7 @@ def cluster_ports(count):
             continue
         try:
             with ExitStack() as stack:
-                for port in (base, base + 10000, base + 20000):
+                for port in (base, base + 10000, bus_port(base), base + 20000):
                     sock = stack.enter_context(socket.socket())
                     sock.bind(("127.0.0.1", port))
         except OSError as error:
@@ -41,7 +47,7 @@ def cluster_ports(count):
         ports.append(base)
         if len(ports) == count:
             return ports
-    raise RuntimeError(f"Cannot reserve {count} client/bus/RPC port triples")
+    raise RuntimeError(f"Cannot reserve {count} client, default bus, fixture bus and RPC ports")
 
 
 @contextmanager

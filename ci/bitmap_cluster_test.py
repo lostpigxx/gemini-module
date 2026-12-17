@@ -19,7 +19,8 @@ import sys
 import tempfile
 import time
 
-from cluster_helpers import cluster_ports
+from cluster_helpers import bus_port, cluster_ports
+from cluster_migration import migrate
 from soak_server import SoakServer, stop_servers
 
 
@@ -141,6 +142,7 @@ def main():
                 "--dir", node_dir,
                 "--dbfilename", f"dump-{port}.rdb",
                 "--save", "",
+                "--cluster-port", str(bus_port(port)),
                 "--cluster-enabled", "yes",
                 "--cluster-config-file", f"nodes-{port}.conf",
                 "--cluster-node-timeout", "5000",
@@ -155,7 +157,7 @@ def main():
         for i, (lo, hi) in enumerate(slot_ranges):
             clients[i].cmd("CLUSTER", "ADDSLOTSRANGE", lo, hi)
         for i in range(1, 3):
-            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[i])
+            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[i], bus_port(ports[i]))
 
         deadline = time.time() + 15.0
         while time.time() < deadline:
@@ -246,7 +248,7 @@ def main():
         dst = (o1 + 1) % 3
         assert clients[dst].cmd("CLUSTER", "SETSLOT", sl, "IMPORTING", node_ids[o1]) == "OK"
         assert clients[o1].cmd("CLUSTER", "SETSLOT", sl, "MIGRATING", node_ids[dst]) == "OK"
-        assert clients[o1].cmd("MIGRATE", "127.0.0.1", ports[dst], "", 0, 5000, "KEYS", k1, k2, kdst, knot) == "OK"
+        migrate(clients[o1].cmd, ports[dst], servers[dst].proc, "", "KEYS", k1, k2, kdst, knot)
         for c in clients:
             assert c.cmd("CLUSTER", "SETSLOT", sl, "NODE", node_ids[dst]) == "OK"
 

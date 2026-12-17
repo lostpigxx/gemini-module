@@ -416,6 +416,15 @@ test_error "TOPK.LOADCHUNK cursor > 0 out of bounds slice" {
   r TOPK.LOADCHUNK topk_lc_oob 999999 "slice"
 } {ERR*out of bounds*}
 
+proc CheckTopKAof {afd} {
+  set q1 [redis_command $afd TOPK.QUERY topk_small itemA]
+  set q2 [redis_command $afd TOPK.QUERY topk_large heavy]
+
+  if {$q1 != 1 || $q2 != 1} {
+    error "AOF reload mismatch: q1=$q1 q2=$q2"
+  }
+}
+
 test_assert "TOPK AOF rewrite and reload via TOPK.LOADCHUNK (single & multi chunk)" {
   WithBloomAofServer {
     # Small sketch -> single-chunk TOPK.LOADCHUNK (argc==3)
@@ -430,13 +439,9 @@ test_assert "TOPK AOF rewrite and reload via TOPK.LOADCHUNK (single & multi chun
     BloomAof::assert_aof_chunks $aof_dir TOPK.LOADCHUNK topk_large 3 4
 
     if {[redis_command $afd DEBUG LOADAOF] ne "OK"} { error "DEBUG LOADAOF failed" }
+    CheckTopKAof $afd
     set afd [BloomAof::RestartTestServer $aof_port]
-    set q1 [redis_command $afd TOPK.QUERY topk_small itemA]
-    set q2 [redis_command $afd TOPK.QUERY topk_large heavy]
-  }
-
-  if {$q1 != 1 || $q2 != 1} {
-    error "AOF reload mismatch: q1=$q1 q2=$q2"
+    CheckTopKAof $afd
   }
 }
 

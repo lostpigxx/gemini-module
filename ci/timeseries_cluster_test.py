@@ -18,7 +18,8 @@ import sys
 import tempfile
 import time
 
-from cluster_helpers import cluster_ports
+from cluster_helpers import bus_port, cluster_ports
+from cluster_migration import migrate
 from soak_server import SoakServer, stop_servers
 
 
@@ -128,6 +129,7 @@ def main():
                 redis_bin,
                 "--port", str(p),
                 "--dir", ndir,
+                "--cluster-port", str(bus_port(p)),
                 "--cluster-enabled", "yes",
                 "--cluster-config-file", f"nodes-{p}.conf",
                 "--cluster-node-timeout", "3000",
@@ -144,7 +146,7 @@ def main():
         for p, (lo, hi) in zip(ports, ranges):
             clients[p].cmd("CLUSTER", "ADDSLOTSRANGE", str(lo), str(hi))
         for p in ports[1:]:
-            clients[ports[0]].cmd("CLUSTER", "MEET", "127.0.0.1", str(p))
+            clients[ports[0]].cmd("CLUSTER", "MEET", "127.0.0.1", p, bus_port(p))
 
         # Wait for cluster_state:ok
         deadline = time.time() + 15.0
@@ -196,7 +198,7 @@ def main():
 
         clients[dst_port].cmd("CLUSTER", "SETSLOT", str(slot), "IMPORTING", src_id)
         clients[src_port].cmd("CLUSTER", "SETSLOT", str(slot), "MIGRATING", dst_id)
-        assert clients[src_port].cmd("MIGRATE", "127.0.0.1", str(dst_port), mig_key, "0", "5000") == "OK"
+        migrate(clients[src_port].cmd, dst_port, servers[ports.index(dst_port)].proc, mig_key)
         for p in ports:
             clients[p].cmd("CLUSTER", "SETSLOT", str(slot), "NODE", dst_id)
 

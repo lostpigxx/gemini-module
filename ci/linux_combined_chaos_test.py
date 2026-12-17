@@ -21,17 +21,17 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-from cluster_helpers import cluster_ports, wait_for_seed
+from cluster_helpers import bus_port, cluster_ports, wait_for_seed
 
 import redis
-from cluster_servers import cluster_client, node_client, node_clients, start_node, stop_node, stop_nodes
+from cluster_servers import cluster_client, migrate_keys, node_client, node_clients, start_node, stop_node, stop_nodes
 from redis.crc import key_slot
+from soak_server import startup_deadline
 
 
 def expected_read_error(exc, shard_ids):
@@ -225,6 +225,29 @@ def check_promotion_progress(master, replicas):
     assert result["total_results"] == len(expected) and {doc["id"] for doc in result["results"]} == expected
 
 
+def create_cluster(nodes, ports):
+    # Never hand off the verified endpoints to redis-cli, which would open
+    # unverified connections. Capture every node ID before the first write.
+    with startup_deadline(ports[0], 30) as deadline:
+        ids = [node.cluster("MYID") for node in nodes]
+        assert len(set(ids)) == len(nodes) == len(ports) == 6, ids
+        for index, (lo, hi) in enumerate(((0, 5460), (5461, 10922), (10923, 16383))):
+            nodes[index].cluster("ADDSLOTS", *range(lo, hi + 1))
+        for port in ports[1:]:
+            nodes[0].cluster("MEET", "127.0.0.1", port, bus_port(port))
+
+        while time.monotonic() < deadline:
+            views = [{row.split()[0] for row in node.execute_command("CLUSTER", "NODES").splitlines()}
+                     for node in nodes]
+            if all(view == set(ids) for view in views):
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError(f"Expected cluster members {ids}, got {views}")
+        for node, master_id in zip(nodes[3:], ids[:3]):
+            node.cluster("REPLICATE", master_id)
+
+
 def main() -> int:
     if len(sys.argv) < 4:
         print(f"Usage: {sys.argv[0]} <gemini_bloom.so> <gemini_json.so> <gemini_search.so>")
@@ -244,6 +267,7 @@ def main() -> int:
             os.makedirs(nd, exist_ok=True)
             cmd = [
                 "redis-server", "--port", str(p), "--bind", "127.0.0.1",
+                "--cluster-port", str(bus_port(p)),
                 "--dir", nd, "--save", "", "--cluster-enabled", "yes",
                 "--cluster-config-file", f"nodes-{p}.conf",
                 "--cluster-node-timeout", "2000",
@@ -256,11 +280,7 @@ def main() -> int:
             procs.append(start_node(cmd, p, nd, timeout=4))
 
         nodes = node_clients(ports, decode_responses=True, protocol=3, socket_timeout=5.0)
-        subprocess.check_call(
-            ["redis-cli", "--cluster", "create", *[f"127.0.0.1:{p}" for p in ports],
-             "--cluster-replicas", "1", "--cluster-yes"],
-            timeout=30,
-        )
+        create_cluster(nodes, ports)
         deadline = time.monotonic() + 15
         while True:
             masters, replicas = [], []
@@ -384,7 +404,7 @@ def main() -> int:
                 if not keys:
                     break
                 moved_json.update(acked_json.keys() & set(keys))
-                masters[2][2].execute_command("MIGRATE", "127.0.0.1", masters[0][1], "", 0, 5000, "KEYS", *keys)
+                migrate_keys(masters[2][2], masters[0][1], keys)
             for _, _, mc in masters:
                 mc.cluster("SETSLOT", slot, "NODE", dst_id)
             migrated += 1

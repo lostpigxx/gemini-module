@@ -19,7 +19,8 @@ import sys
 import tempfile
 import time
 
-from cluster_helpers import cluster_ports
+from cluster_helpers import bus_port, cluster_ports
+from cluster_migration import migrate
 from soak_server import SoakServer, stop_servers
 
 
@@ -121,6 +122,7 @@ def start_cluster_node(bin_path, mod_path, port, workdir):
         bin_path,
         "--port", str(port),
         "--dir", node_dir,
+        "--cluster-port", str(bus_port(port)),
         "--cluster-enabled", "yes",
         "--cluster-config-file", f"nodes_{port}.conf",
         "--cluster-node-timeout", "5000",
@@ -149,7 +151,7 @@ def main():
         clients = [server.client for server in servers]
         # Meet all nodes & assign slots evenly: [0..5460], [5461..10922], [10923..16383]
         for i in range(1, 3):
-            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", str(ports[i]))
+            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[i], bus_port(ports[i]))
         slot_ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
         for idx, (lo, hi) in enumerate(slot_ranges):
             clients[idx].cmd("CLUSTER", "ADDSLOTSRANGE", str(lo), str(hi))
@@ -210,7 +212,7 @@ def main():
 
         clients[1].cmd("CLUSTER", "SETSLOT", str(slot), "IMPORTING", node_ids[0])
         clients[0].cmd("CLUSTER", "SETSLOT", str(slot), "MIGRATING", node_ids[1])
-        clients[0].cmd("MIGRATE", "127.0.0.1", str(ports[1]), mig_key, "0", "5000")
+        migrate(clients[0].cmd, ports[1], servers[1].proc, mig_key)
         for c in clients:
             c.cmd("CLUSTER", "SETSLOT", str(slot), "NODE", node_ids[1])
 

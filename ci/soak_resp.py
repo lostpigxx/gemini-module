@@ -1,4 +1,5 @@
 """Length-delimited RESP replies used by the standalone soak clients."""
+import time
 
 
 class RespError(Exception):
@@ -34,3 +35,14 @@ def read_bulk(prefix, field, read, raw_bytes=False):
             raise RespError("Missing RESP verbatim string format")
         data = data[4:]
     return data if raw_bytes else data.decode("utf-8", "replace")
+
+
+def renew_lease(client, command, *args, ttl_ms):
+    # The foreground fixture shares the worker's wall clock. The engine
+    # returns the absolute deadline, not a success flag or relative TTL.
+    issued = time.time_ns() // 1_000_000
+    expires = client.cmd(command, *args, "TTL", str(ttl_ms))
+    received = time.time_ns() // 1_000_000
+    if type(expires) is not int or not issued + ttl_ms <= expires <= received + ttl_ms:
+        raise AssertionError(f"{command} expiry {expires!r} outside [{issued + ttl_ms}, {received + ttl_ms}]")
+    return expires

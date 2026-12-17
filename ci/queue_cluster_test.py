@@ -19,7 +19,8 @@ import sys
 import tempfile
 import time
 
-from cluster_helpers import cluster_ports
+from cluster_helpers import bus_port, cluster_ports
+from cluster_migration import migrate
 from soak_server import SoakServer, stop_servers
 
 
@@ -119,6 +120,7 @@ def start_node(server_bin, mod_path, port, workdir):
         "--port", str(port),
         "--dir", ndir,
         "--save", "",
+        "--cluster-port", str(bus_port(port)),
         "--cluster-enabled", "yes",
         "--cluster-config-file", "nodes.conf",
         "--cluster-node-timeout", "3000",
@@ -148,7 +150,7 @@ def main():
         for idx, (lo, hi) in enumerate(ranges):
             clients[idx].cmd("CLUSTER", "ADDSLOTSRANGE", lo, hi)
         for idx in range(1, 3):
-            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[idx])
+            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[idx], bus_port(ports[idx]))
 
         # Wait for cluster_state:ok on all nodes
         for _ in range(100):
@@ -204,7 +206,7 @@ def main():
         # Standard Redis Cluster slot migration protocol
         dst.cmd("CLUSTER", "SETSLOT", slot, "IMPORTING", node_ids[src_idx])
         src.cmd("CLUSTER", "SETSLOT", slot, "MIGRATING", node_ids[dst_idx])
-        res = src.cmd("MIGRATE", "127.0.0.1", ports[dst_idx], mig_key, 0, 5000)
+        res = migrate(src.cmd, ports[dst_idx], servers[dst_idx].proc, mig_key)
         assert res == "OK", f"MIGRATE failed: {res}"
         for c in clients:
             c.cmd("CLUSTER", "SETSLOT", slot, "NODE", node_ids[dst_idx])

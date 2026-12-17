@@ -24,10 +24,10 @@ import sys
 import tempfile
 import time
 
-from cluster_helpers import cluster_ports
+from cluster_helpers import bus_port, cluster_ports
 
 import redis
-from cluster_servers import cluster_client, node_clients, start_node, stop_nodes
+from cluster_servers import cluster_client, migrate_keys, node_clients, start_node, stop_nodes
 from redis.exceptions import ResponseError
 
 
@@ -44,6 +44,7 @@ def start_cluster_node(port: int, modules: list[str], node_dir: str) -> subproce
         "--dir", node_dir,
         "--dbfilename", f"dump-{port}.rdb",
         "--save", "",
+        "--cluster-port", str(bus_port(port)),
         "--cluster-enabled", "yes",
         "--cluster-config-file", f"nodes-{port}.conf",
         "--cluster-node-timeout", "5000",
@@ -60,7 +61,7 @@ def setup_3node_cluster(ports: list[int]) -> list[redis.Redis]:
     for c, (lo, hi) in zip(clients, ranges):
         c.execute_command("CLUSTER", "ADDSLOTS", *range(lo, hi + 1))
     for p in ports[1:]:
-        clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p)
+        clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p, bus_port(p))
 
     deadline = time.time() + 15.0
     while time.time() < deadline:
@@ -112,11 +113,24 @@ def migrate_slot(
         keys = src.execute_command("CLUSTER", "GETKEYSINSLOT", slot, 100)
         if not keys:
             break
-        src.execute_command("MIGRATE", "127.0.0.1", ports[dst_idx], "", 0, 5000, "KEYS", *keys)
+        migrate_keys(src, ports[dst_idx], keys)
         moved += len(keys)
     for n in nodes:
         n.execute_command("CLUSTER", "SETSLOT", slot, "NODE", dst_id)
     return moved
+
+
+def delete_cursor(peer, owner, cursor_id):
+    reply = peer.execute_command("FT.CURSOR", "DEL", "csoak_h", str(cursor_id))
+    if reply != "OK":
+        raise AssertionError(f"Unexpected FT.CURSOR DEL reply for {cursor_id}: {reply!r}")
+    try:
+        owner.execute_command("FT.CURSOR", "READ", "csoak_h", str(cursor_id))
+    except ResponseError as exc:
+        if str(exc) != "cursor not found":
+            raise
+    else:
+        raise AssertionError(f"Cursor {cursor_id} still readable after DEL")
 
 
 def main() -> int:
@@ -216,7 +230,7 @@ def main() -> int:
 
         ops = {
             "hset": 0, "hdel": 0, "jset": 0, "jdel": 0,
-            "search": 0, "hybrid": 0, "agg": 0, "cursor": 0, "migrate": 0, "migrated_keys": 0,
+            "search": 0, "hybrid": 0, "agg": 0, "cursor": 0, "cursor_del": 0, "migrate": 0, "migrated_keys": 0,
         }
 
         while time.time() < end:
@@ -336,10 +350,8 @@ def main() -> int:
                     third = (coord + 2) % 3
                     _, cid2 = nodes[other].execute_command("FT.CURSOR", "READ", "csoak_h", str(cid), "COUNT", "2")
                     if cid2 > 0:
-                        try:
-                            nodes[third].execute_command("FT.CURSOR", "DEL", "csoak_h", str(cid2))
-                        except ResponseError:
-                            pass
+                        delete_cursor(nodes[third], nodes[coord], cid2)
+                        ops["cursor_del"] += 1
                 ops["cursor"] += 1
 
         # Post-soak exact consistency verification across ALL 3 nodes
@@ -356,6 +368,7 @@ def main() -> int:
         assert int(info_h["num_docs"]) == len(live_hash)
         assert int(info_j["num_docs"]) == len(live_json)
 
+        assert ops["cursor_del"] > 0, f"No cross-node cursor deletion: {ops}"
         assert ops["migrated_keys"] > 0, f"Expected populated slots to be migrated, got ops={ops}"
         mem_final = total_cluster_memory_bytes(nodes)
         mem_delta_mb = (mem_final - (mem_baseline or mem_final)) / (1024.0 * 1024.0)

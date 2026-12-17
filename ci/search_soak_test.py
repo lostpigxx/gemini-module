@@ -22,7 +22,7 @@ import sys
 import tempfile
 import time
 
-from persistence import wait_persistence
+from persistence import bgsave, wait_persistence
 from soak_server import SoakServer
 from soak_resp import RespError, read_bulk, resp_length, split_header
 
@@ -270,6 +270,7 @@ def main():
         ops = 0
         checks = 0
         bgsaves = 0
+        expected_saves = None
         query_lat_ms = []
         soak_start = time.monotonic()
         deadline = soak_start + duration
@@ -298,8 +299,7 @@ def main():
                 next_report = now + 60.0
             if do_bgsave and now >= next_bgsave:
                 # Check the previous child's result before a new save can overwrite it.
-                wait_persistence(cli, "rdb", 60)
-                cli.cmd("BGSAVE")
+                expected_saves = bgsave(cli, 60, defer=True, previous=expected_saves)
                 bgsaves += 1
                 next_bgsave = now + max(10.0, min(300.0, duration / 3.0))
 
@@ -437,7 +437,7 @@ def main():
             ops += 1
 
         if do_bgsave:
-            wait_persistence(cli, "rdb", 60)
+            wait_persistence(cli, "rdb", 60, expected_saves=expected_saves)
 
         # Final ground-truth check before restart
         total_res = cli.cmd("FT.SEARCH", "soak_hash", "*", "LIMIT", "0", "0")

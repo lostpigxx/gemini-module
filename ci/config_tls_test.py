@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-from cluster_helpers import cluster_ports
+from cluster_helpers import bus_port, cluster_ports
 from cluster_servers import cluster_client, node_clients, start_node, stop_nodes
 
 import redis
@@ -200,6 +200,7 @@ def test_cluster_rpc_loopback(search_so: str) -> None:
         logfile = os.path.join(workdir, "server.log")
         proc = subprocess.Popen([
             server_bin(), "--bind", "127.0.0.1", "--port", str(port),
+            "--cluster-port", str(bus_port(port)),
             "--dir", workdir, "--save", "", "--cluster-enabled", "yes",
             "--logfile", logfile, "--loglevel", "notice",
             "--loadmodule", os.path.abspath(search_so), "CLUSTER_RPC_BIND", "0.0.0.0",
@@ -260,6 +261,7 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
                 "--save", "",
                 "--appendonly", "no",
                 "--loglevel", "warning",
+                "--cluster-port", str(bus_port(p)),
                 "--cluster-enabled", "yes",
                 "--cluster-config-file", f"nodes_{idx}.conf",
                 "--cluster-node-timeout", "5000",
@@ -288,7 +290,7 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
         for c, (lo, hi) in zip(clients, slot_ranges):
             c.execute_command("CLUSTER", "ADDSLOTS", *range(lo, hi + 1))
         for p in ports[1:]:
-            clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p)
+            clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p, bus_port(p))
 
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:

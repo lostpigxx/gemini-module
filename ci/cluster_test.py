@@ -30,11 +30,11 @@ import threading
 import time
 import zlib
 
-from cluster_helpers import cluster_ports, paused_node, wait_for_seed
+from cluster_helpers import bus_port, cluster_ports, paused_node, wait_for_seed
 
 import redis
 from redis.cluster import RedisCluster
-from cluster_servers import cluster_client, node_client, node_clients, start_node, stop_node, stop_nodes
+from cluster_servers import cluster_client, migrate_keys, node_client, node_clients, start_node, stop_node, stop_nodes
 from redis.exceptions import ClusterCrossSlotError, MovedError, ResponseError
 
 
@@ -57,6 +57,7 @@ def start_cluster_node(
         "--dir", node_dir,
         "--dbfilename", f"dump-{port}.rdb",
         "--save", "",
+        "--cluster-port", str(bus_port(port)),
         "--cluster-enabled", "yes",
         "--cluster-config-file", f"nodes-{port}.conf",
         "--cluster-node-timeout", str(node_timeout_ms),
@@ -78,7 +79,7 @@ def setup_3node_cluster(ports: list[int]) -> list[redis.Redis]:
 
     # Meet all nodes
     for p in ports[1:]:
-        clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p)
+        clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p, bus_port(p))
 
     # Wait for cluster_state:ok on all nodes
     deadline = time.time() + 15.0
@@ -235,9 +236,7 @@ def test_live_slot_migration(rc: RedisCluster, nodes: list[redis.Redis], ports: 
     assert nodes[1].execute_command("CLUSTER", "SETSLOT", mslot, "IMPORTING", node0_id) == "OK"
     assert nodes[0].execute_command("CLUSTER", "SETSLOT", mslot, "MIGRATING", node1_id) == "OK"
 
-    res = nodes[0].execute_command(
-        "MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "KEYS", *all_keys
-    )
+    res = migrate_keys(nodes[0], ports[1], all_keys)
     assert res == "OK", f"MIGRATE failed: {res}"
 
     for n in nodes:
@@ -692,7 +691,7 @@ def test_search_cluster_phase67(
     node4 = node_client(protocol=2, host="127.0.0.1", port=port4, decode_responses=True)
     node4_id = node4.execute_command("CLUSTER", "MYID")
     try:
-        node4.execute_command("CLUSTER", "MEET", "127.0.0.1", ports[0])
+        node4.execute_command("CLUSTER", "MEET", "127.0.0.1", ports[0], bus_port(ports[0]))
         deadline = time.time() + 10.0
         synced = False
         while time.time() < deadline:
@@ -1739,7 +1738,7 @@ def test_search_cluster_phase71(
                 keys = nodes[0].execute_command("CLUSTER", "GETKEYSINSLOT", slot, 100)
                 if not keys:
                     break
-                nodes[0].execute_command("MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "KEYS", *keys)
+                migrate_keys(nodes[0], ports[1], keys)
                 migrated_keys += len(keys)
             for n in nodes:
                 n.execute_command("CLUSTER", "SETSLOT", slot, "NODE", dst_id)
@@ -1785,7 +1784,7 @@ def test_search_cluster_phase71(
 
         # Meet all 6 nodes
         for p in ha_ports[1:]:
-            ha_nodes[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p)
+            ha_nodes[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p, bus_port(p))
 
         deadline = time.time() + 15.0
         while time.time() < deadline:

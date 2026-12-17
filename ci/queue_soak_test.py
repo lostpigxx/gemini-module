@@ -20,7 +20,7 @@ import time
 
 from persistence import rewrite_aof, wait_persistence
 from soak_server import SoakServer
-from soak_resp import read_bulk, resp_length, split_header
+from soak_resp import read_bulk, renew_lease, resp_length, split_header
 
 
 def find_free_port():
@@ -102,6 +102,17 @@ def kv_to_dict(flat):
     return {flat[i]: flat[i + 1] for i in range(0, len(flat), 2)}
 
 
+def check_dag_child(reply, parent_id):
+    if not isinstance(reply, list) or len(reply) != 6:
+        raise AssertionError(f"Invalid DAG enqueue reply: {reply!r}")
+    child = kv_to_dict(reply)
+    # Between commands the parent may finish or fail. Without a requested
+    # delay the child is pending, immediately ready, or already dead.
+    if (not isinstance(child["id"], str) or not child["id"] or child["id"] == parent_id or
+            child["duplicate"] != 0 or child["state"] not in ("PENDING", "READY", "DEAD")):
+        raise AssertionError(f"Invalid DAG enqueue result for {parent_id}: {child}")
+
+
 def find_server_bin():
     if os.environ.get("REDIS_SERVER_BIN"):
         return os.environ["REDIS_SERVER_BIN"]
@@ -164,8 +175,9 @@ def main():
                     # 20% chance to attach a DAG child
                     if r["duplicate"] == 0 and rng.random() < 0.2:
                         try:
-                            c.cmd("Q.ENQUEUE", q, "dag_child", "DEPENDS_ON", "1", r["id"],
-                                  "ON_DEP_FAIL", rng.choice(["FAIL", "IGNORE"]), "LEASE_TTL", "200")
+                            reply = c.cmd("Q.ENQUEUE", q, "dag_child", "DEPENDS_ON", "1", r["id"],
+                                          "ON_DEP_FAIL", rng.choice(["FAIL", "IGNORE"]), "LEASE_TTL", "200")
+                            check_dag_child(reply, r["id"])
                             with lock:
                                 ops_count["dags"] += 1
                         except RespError as exc:
@@ -204,9 +216,8 @@ def main():
                                 with lock:
                                     ops_count["nack"] += 1
                             elif r < 0.93:
-                                expires = c.cmd("Q.RENEW", q, j["id"], "LEASE", j["lease_id"], "TTL", "120")
-                                assert isinstance(expires, int) and expires > 0, expires
-                                j["lease_expire_at_ms"] = expires
+                                j["lease_expire_at_ms"] = renew_lease(
+                                    c, "Q.RENEW", q, j["id"], "LEASE", j["lease_id"], ttl_ms=120)
                                 with lock:
                                     ops_count["renew"] += 1
                                 reply = c.cmd("Q.ACK", q, j["id"], "LEASE", j["lease_id"])

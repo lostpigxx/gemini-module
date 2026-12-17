@@ -19,7 +19,8 @@ import sys
 import tempfile
 import time
 
-from cluster_helpers import cluster_ports
+from cluster_helpers import bus_port, cluster_ports
+from cluster_migration import migrate
 from soak_server import SoakServer, stop_servers
 
 
@@ -152,6 +153,7 @@ def main():
                 server_bin,
                 "--port", str(port),
                 "--dir", ndir,
+                "--cluster-port", str(bus_port(port)),
                 "--cluster-enabled", "yes",
                 "--cluster-config-file", f"nodes-{port}.conf",
                 "--cluster-node-timeout", "3000",
@@ -168,7 +170,7 @@ def main():
         for i, (lo, hi) in enumerate(slot_ranges):
             clients[i].cmd("CLUSTER", "ADDSLOTSRANGE", lo, hi)
         for i in range(1, 3):
-            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[i])
+            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[i], bus_port(ports[i]))
 
         # Wait for cluster_state:ok on all 3 nodes
         deadline = time.time() + 15.0
@@ -212,7 +214,7 @@ def main():
         # 3. Live slot MIGRATE from shard 0 -> shard 1
         clients[1].cmd("CLUSTER", "SETSLOT", slot0, "IMPORTING", node_ids[0])
         clients[0].cmd("CLUSTER", "SETSLOT", slot0, "MIGRATING", node_ids[1])
-        mig_res = clients[0].cmd("MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "KEYS", k0)
+        mig_res = migrate(clients[0].cmd, ports[1], servers[1].proc, "", "KEYS", k0)
         assert mig_res == "OK", f"MIGRATE failed: {mig_res}"
         for c in clients:
             c.cmd("CLUSTER", "SETSLOT", slot0, "NODE", node_ids[1])

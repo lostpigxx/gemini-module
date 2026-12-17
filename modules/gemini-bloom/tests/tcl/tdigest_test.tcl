@@ -560,6 +560,15 @@ test_error "TDIGEST.LOADCHUNK on existing key returns WRONGTYPE" {
   r TDIGEST.LOADCHUNK td_lc_existing "dummy"
 } {WRONGTYPE*}
 
+proc CheckTDigestAof {afd} {
+  set lo [redis_command $afd TDIGEST.MIN td_aof]
+  set hi [redis_command $afd TDIGEST.MAX td_aof]
+
+  if {abs($lo - 10.0) > 0.0001 || abs($hi - 100.0) > 0.0001} {
+    error "AOF reload mismatch: min=$lo max=$hi"
+  }
+}
+
 test_assert "TDIGEST AOF rewrite and reload via TDIGEST.LOADCHUNK" {
   WithBloomAofServer {
     redis_command $afd TDIGEST.CREATE td_aof COMPRESSION 150
@@ -568,13 +577,9 @@ test_assert "TDIGEST AOF rewrite and reload via TDIGEST.LOADCHUNK" {
     BloomAof::assert_aof_chunks $aof_dir TDIGEST.LOADCHUNK td_aof 1 3
 
     if {[redis_command $afd DEBUG LOADAOF] ne "OK"} { error "DEBUG LOADAOF failed" }
+    CheckTDigestAof $afd
     set afd [BloomAof::RestartTestServer $aof_port]
-    set lo [redis_command $afd TDIGEST.MIN td_aof]
-    set hi [redis_command $afd TDIGEST.MAX td_aof]
-  }
-
-  if {abs($lo - 10.0) > 0.0001 || abs($hi - 100.0) > 0.0001} {
-    error "AOF reload mismatch: min=$lo max=$hi"
+    CheckTDigestAof $afd
   }
 }
 

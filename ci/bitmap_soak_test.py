@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 
-from persistence import rewrite_aof, wait_persistence
+from persistence import bgsave, rewrite_aof, wait_persistence
 from soak_server import SoakServer
 from soak_resp import read_bulk, resp_length, split_header
 
@@ -193,9 +193,9 @@ def check_workers(errors, op_counts):
         raise RuntimeError(f"Missing Bitmap worker activity: {op_counts}")
 
 
-def start_maintenance(admin, command, *, final_snapshot=False):
+def start_maintenance(admin, command, *, final_snapshot=False, expected_saves=None):
     if command == "BGREWRITEAOF":
-        wait_persistence(admin, "rdb", 15)
+        wait_persistence(admin, "rdb", 15, expected_saves=expected_saves)
         return rewrite_aof(admin, 15, snapshot=final_snapshot)
     # A size-triggered rewrite can start between the last idle INFO and
     # BGSAVE. The rewrite path above reserves its own handoff through SAVE.
@@ -203,12 +203,14 @@ def start_maintenance(admin, command, *, final_snapshot=False):
     setting = "auto-aof-rewrite-percentage"
     config = admin.cmd("CONFIG", "GET", setting)
     previous = config[setting] if isinstance(config, dict) else config[1]
-    admin.cmd("CONFIG", "SET", setting, 0)
-    wait_persistence(admin, "rdb", 15)
+    if admin.cmd("CONFIG", "SET", setting, 0) != "OK":
+        raise AssertionError(f"Failed to set {setting} to 0")
     wait_persistence(admin, "aof", 15)
-    admin.cmd(command)
+    expected_saves = bgsave(admin, 15, defer=True, previous=expected_saves)
     # On failure the test tears down the instance, including a timed-out socket.
-    admin.cmd("CONFIG", "SET", setting, previous)
+    if admin.cmd("CONFIG", "SET", setting, previous) != "OK":
+        raise AssertionError(f"Failed to set {setting} to {previous}")
+    return expected_saves
 
 
 def main():
@@ -348,12 +350,14 @@ def main():
         admin.cmd("CONFIG", "SET", "appendonly", "yes")
         t0 = time.time()
         bg_cycles = 0
+        expected_saves = None
         while time.time() - t0 < duration and not stop_event.is_set():
             time.sleep(max(1.0, min(4.0, duration / 4.0)))
             if stop_event.is_set():
                 break
             try:
-                start_maintenance(admin, "BGSAVE" if bg_cycles % 2 == 0 else "BGREWRITEAOF")
+                command = "BGSAVE" if bg_cycles % 2 == 0 else "BGREWRITEAOF"
+                expected_saves = start_maintenance(admin, command, expected_saves=expected_saves)
                 bg_cycles += 1
             except Exception as exc:
                 errors.append(f"bg-maint: {exc}")
@@ -368,7 +372,7 @@ def main():
         check_workers(errors, op_counts)
 
         # Wait for replica sync and compare canonical DEBUG DIGEST (even after local RB.OPTIMIZE!)
-        wait_persistence(admin, "rdb", 15)
+        wait_persistence(admin, "rdb", 15, expected_saves=expected_saves)
         wait_persistence(admin, "aof", 15)
         for k in key_pool[:8]:
             admin.cmd("RB.OPTIMIZE", k)

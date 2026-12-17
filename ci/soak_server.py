@@ -7,13 +7,19 @@ import sys
 import time
 
 
+# redis-py can turn socket.timeout (an alias of TimeoutError) into a retried
+# command. Keep the alarm outside that hierarchy until the probe unwinds.
+class _StartupExpired(Exception):
+    pass
+
+
 @contextmanager
 def startup_deadline(port, seconds):
     """Startup runs on the main thread. Interrupt even a partial HELLO or INFO."""
     deadline = time.monotonic() + seconds
 
     def expired(*_):
-        raise TimeoutError(f"Server on port {port} exceeded {seconds}s startup deadline")
+        raise _StartupExpired(f"Server on port {port} exceeded {seconds}s startup deadline")
 
     if signal.getitimer(signal.ITIMER_REAL)[0]:
         raise RuntimeError("Cannot replace an active startup timer")
@@ -23,6 +29,8 @@ def startup_deadline(port, seconds):
         yield deadline
         if time.monotonic() >= deadline:
             expired()
+    except _StartupExpired as exc:
+        raise TimeoutError(str(exc)) from exc
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)

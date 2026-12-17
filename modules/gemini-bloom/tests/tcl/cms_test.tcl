@@ -527,6 +527,20 @@ test_error "CMS.LOADCHUNK cursor > 0 out of bounds slice" {
   r CMS.LOADCHUNK cms_lc_oob 999999 "slice"
 } {ERR*out of bounds*}
 
+proc CheckCmsAof {afd} {
+  set q1 [redis_command $afd CMS.QUERY cms_small alpha]
+  set q2 [redis_command $afd CMS.QUERY cms_small beta]
+  set q3 [redis_command $afd CMS.QUERY cms_large bigkey]
+  set minfo [redis_command $afd INFO modules]
+
+  if {$q1 != 7 || $q2 != 13 || $q3 != 99} {
+    error "AOF reload mismatch: q1=$q1 q2=$q2 q3=$q3"
+  }
+  if {![string match "*GeminiBloom*" $minfo] && ![string match "*bloom*" $minfo]} {
+    error "expected module info section, got: $minfo"
+  }
+}
+
 test_assert "CMS AOF rewrite and reload via CMS.LOADCHUNK (single & multi chunk)" {
   WithBloomAofServer {
     # Small sketch -> single-chunk CMS.LOADCHUNK (argc==3)
@@ -541,18 +555,9 @@ test_assert "CMS AOF rewrite and reload via CMS.LOADCHUNK (single & multi chunk)
     BloomAof::assert_aof_chunks $aof_dir CMS.LOADCHUNK cms_large 3 4
 
     if {[redis_command $afd DEBUG LOADAOF] ne "OK"} { error "DEBUG LOADAOF failed" }
+    CheckCmsAof $afd
     set afd [BloomAof::RestartTestServer $aof_port]
-    set q1 [redis_command $afd CMS.QUERY cms_small alpha]
-    set q2 [redis_command $afd CMS.QUERY cms_small beta]
-    set q3 [redis_command $afd CMS.QUERY cms_large bigkey]
-    set minfo [redis_command $afd INFO modules]
-  }
-
-  if {$q1 != 7 || $q2 != 13 || $q3 != 99} {
-    error "AOF reload mismatch: q1=$q1 q2=$q2 q3=$q3"
-  }
-  if {![string match "*GeminiBloom*" $minfo] && ![string match "*bloom*" $minfo]} {
-    error "expected module info section, got: $minfo"
+    CheckCmsAof $afd
   }
 }
 

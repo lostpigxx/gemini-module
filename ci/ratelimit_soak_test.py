@@ -21,7 +21,7 @@ import time
 
 from persistence import rewrite_aof, wait_persistence
 from soak_server import SoakServer
-from soak_resp import read_bulk, resp_length, split_header
+from soak_resp import read_bulk, renew_lease, resp_length, split_header
 
 
 def find_free_port():
@@ -108,6 +108,17 @@ def kv_get(flat, key):
     raise KeyError(f"Key {key!r} not found in {flat!r}")
 
 
+def check_settlement(command, reply, expires_at):
+    if not isinstance(reply, list) or len(reply) != 6:
+        raise AssertionError(f"Invalid {command} reply: {reply!r}")
+    settled, status = kv_get(reply, "settled"), kv_get(reply, "status")
+    if settled == 1 and status == "settled":
+        return True
+    if settled == 0 and status in ("expired", "not_found") and time.time_ns() // 1_000_000 >= expires_at:
+        return False
+    raise AssertionError(f"Unexpected {command} result: {reply!r}, expires={expires_at}")
+
+
 def find_redis_bin():
     for name in ("redis-server", "valkey-server"):
         p = shutil.which(name)
@@ -145,7 +156,7 @@ def main():
 
     errors = []
     ops_total = [0]
-    renewals = [0] * num_workers
+    successes = [{op: 0 for op in ("RL.RENEW", "RL.SETTLE", "RL.RELEASE")} for _ in range(num_workers)]
     ops_lock = threading.Lock()
     stop_evt = threading.Event()
     keys = [f"soak:rl:{i}" for i in range(12)]
@@ -173,7 +184,7 @@ def main():
                 while not stop_evt.is_set():
                     k = rng.choice(keys)
                     op = rng.randint(0, 19)
-                    expires_at = None
+                    renewing_until = None
                     try:
                         if op < 8:
                             seq += 1
@@ -185,20 +196,25 @@ def main():
                                 "COST", "rpm", "1", "tpm", str(rng.randint(100, 4000)), "win", "1", "conc", "1",
                             )
                             if kv_get(res, "allowed") == 1:
+                                assert kv_get(res, "lease_id") == lid, res
                                 local_leases.append((k, lid, issued + ttl))
                         elif op < 13 and local_leases:
                             lk, lid, expires_at = local_leases.pop(rng.randrange(len(local_leases)))
                             if rng.random() < 0.7:
-                                c.cmd("RL.SETTLE", lk, lid, "ACTUAL", "tpm", str(rng.randint(0, 5000)))
+                                op_name = "RL.SETTLE"
+                                reply = c.cmd(op_name, lk, lid, "ACTUAL", "tpm", str(rng.randint(0, 5000)))
                             else:
-                                c.cmd("RL.RELEASE", lk, lid, *(["REFUND_ALL"] if rng.random() < 0.5 else []))
+                                op_name = "RL.RELEASE"
+                                reply = c.cmd(op_name, lk, lid, *(["REFUND_ALL"] if rng.random() < 0.5 else []))
+                            if not check_settlement(op_name, reply, expires_at):
+                                continue
+                            successes[wid][op_name] += 1
                         elif op < 15 and local_leases:
                             idx = rng.randrange(len(local_leases))
-                            lk, lid, expires_at = local_leases[idx]
-                            expires = c.cmd("RL.RENEW", lk, lid, "TTL", "2000")
-                            assert isinstance(expires, int) and expires > 0, expires
+                            lk, lid, renewing_until = local_leases[idx]
+                            expires = renew_lease(c, "RL.RENEW", lk, lid, ttl_ms=2000)
                             local_leases[idx] = (lk, lid, expires)
-                            renewals[wid] += 1
+                            successes[wid]["RL.RENEW"] += 1
                         elif op < 17:
                             c.cmd("RL.PEEK", k, "COST", "rpm", "1", "conc", "1")
                         elif op == 17:
@@ -212,7 +228,7 @@ def main():
                             c.cmd("UNLINK", f"soak:copy:{wid}")
                     except RespError as e:
                         # An allowed lease cannot disappear before even the earliest possible expiry.
-                        if (expires_at is None or time.time_ns() // 1000000 < expires_at or
+                        if (renewing_until is None or time.time_ns() // 1_000_000 < renewing_until or
                                 str(e) not in ("ERR lease id not found", "ERR lease already expired")):
                             raise
                         continue
@@ -244,7 +260,8 @@ def main():
 
         # Wait for any in-flight AOF rewrite, record digests, restart with AOF and verify exact match
         assert ops_total[0] > 0
-        assert sum(renewals) > 0, "No successful RL.RENEW"
+        for command in ("RL.RENEW", "RL.SETTLE", "RL.RELEASE"):
+            assert any(count[command] for count in successes), f"No successful {command}: {successes}"
         wait_persistence(bg_c, "aof", 5)
         aof_dir = Path(workdir) / "appendonlydir"
         manifest = (aof_dir / "appendonly.aof.manifest").read_text().splitlines()

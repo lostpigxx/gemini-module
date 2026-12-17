@@ -365,8 +365,8 @@ Search 两组 TSan 测试均通过。Valkey 9.1 临时容器内离线补齐 Open
 
 `ci/cluster_servers.py` 用于 Search 集群 Soak、综合集群、mTLS 三节点及六节点 Chaos 的 redis-py 连接。
 受限 ACL 用户在校验之后再认证，显式重启更换登记的子进程。其余六个模块的三节点脚本由
-`ci/soak_server.py` 保留已经校验的原连接。六节点建群仍执行原有的 `redis-cli --cluster create`，
-该命令及服务器间的 MIGRATE 不经过 Python 连接池，依赖建群前校验、回环地址和隔离环境。
+`ci/soak_server.py` 保留已经校验的原连接。第五轮六节点建群仍执行 `redis-cli --cluster create`，
+该命令及服务器间的 MIGRATE 不经过 Python 连接池。这两处间隙已在第六轮处理。
 PID 校验用于防止测试误连，不提供对恶意伪造 INFO 回复的防护。
 
 ### 故障注入与对照
@@ -413,6 +413,81 @@ Redis 本地两轮使用 redis-py 8.2.0，Valkey 使用 6.1.0。另在 Redis 初
 redis-py 8.1.0 补跑六并发全套运行时测试，138 秒 48/48，第四次同步 51 毫秒，额外验证槽 10141。
 本轮数据不能估算长期失败率，也不覆盖 #108 提到的队列键重建后旧租约误确认、交错分块导入等产品问题。
 
+## 2026-12-17 第六次独立复审后的修复
+
+对照 [6331881 的八项发现](https://github.com/lostpigxx/gemini-module/pull/112#issuecomment-7798341743)。
+本轮修改 CI 夹具、断言、回归用例和文档，未修改八个模块的产品实现。P1 影响其他实例的隔离，
+P2 可导致错误通过，P3 会拖长失败反馈。保持工作负载、启动与故障切换预算和既有数据断言。
+
+### 进程归属与集群通信
+
+1. **P1，六节点建群。** `redis-cli --cluster create` 按端口重连，绕过已验证的连接。
+   改为通过受检连接先读六个不同的 MYID，再分配全部槽、MEET、核对每个节点所见的成员集合并配置三个副本。
+   保留复制偏移、自动选主、并发写入、强制接管与索引恢复检查。
+   复测中在 MEET 前替换目标，还发现服务器会主动连接默认总线。只改管理连接时，替代节点在约 900 毫秒内
+   从 0 槽、1 个已知节点变为 5461 槽、2 个节点。现在按客户端端口 p 加锁，成组探测 p、p+10000、
+   p+15000、p+20000，节点与 MEET 显式使用 p+15000 测试总线。
+2. **P1，原生迁移。** MIGRATE 在源端自行打开到目标的连接。新增 `ci/cluster_migration.py`，
+   先在目标套接字上读取 INFO 核验子进程存活、PID 和 loading。源端仍执行原生 MIGRATE，
+   单次本机中继将引擎间的二进制流转发至该套接字。命令结束前保留监听地址，连接断开后拒绝内部重连。
+   三节点、六节点和 Search 集群 Soak 共用该路径。回归覆盖二进制迁移、验证后替换目标、
+   替代节点无写入、源键原值仍可读和清理阶段报告异常退出。
+
+### 测试结果与截止时间
+
+| 等级 | 复审项 | 修复与回归 |
+| --- | --- | --- |
+| P2 | 3. 新进程重载掩盖同进程回放错误 | CMS、Top-K、T-Digest 在 DEBUG LOADAOF 后立即核对数据，新 PID 从同一目录启动后再核对一遍。另补 BF 两种 preamble 的 manifest 活动基文件换代检查 |
+| P2 | 4. 任意正数被认作续期成功 | Queue 和 RateLimit 要求整数毫秒时间位于请求发出至收到回复的时间区间加 TTL 之内，再更新租约。覆盖布尔值、相对值、区间内外和两个端点 |
+| P2 | 5. DAG、结算和释放接受无关回复 | 核对子任务 ID、去重和状态，校验 settled 和 status。只有过了最早到期时间才允许过期或找不到租约，分别要求每种操作确有成功 |
+| P2 | 6. 旧快照状态替代本次保存结果 | JSON、Search、Bitmap、TimeSeries 核对 BGSAVE 启动回复、子进程成功和 rdb_saves 恰好增加一次。异步路径在下一次维护或最终 SAVE 前收尾，保留写入并发。覆盖计数不变、多增、非法格式和子进程失败 |
+| P2 | 7. 单次跨节点 DEL 失败被忽略 | FT.CURSOR DEL 必须返回 OK，再从原节点 READ 并确认 cursor not found。其余异常、仍可读取和零次有效删除都失败 |
+| P3 | 8. 启动超时被客户端当作传输故障重试 | 在信号处理器抛出独立异常，退出客户端调用后才转换为 TimeoutError。保留单调时钟复核和原预算，回归检查传输层无法拦截该异常 |
+
+### 故障注入与压力复测
+
+所有故障仅作用于本轮创建的临时进程、套接字和脚本副本。下列次数是独立实验，未计入完整矩阵。
+仓库内由 `ci/runner_test.py`、`ci/soak_server_test.py` 和 Bloom Tcl 套件持续检查关键路径。
+
+- 三个引擎和另一组 Redis 客户端环境分两轮验证。在取得节点连接后、发送 MEET 前分别替换节点。16/16 次替代节点保持
+  0 槽、1 个已知节点、0 键。原生 MIGRATE 发送前替换目标，8/8 次替代实例为空且源键值不变。
+  每组只把第一次 FT.CURSOR DEL 改为不存在的命令，8/8 次当场报告错误。
+- 慢握手下，redis-py 8.1.0 的 4 秒启动预算原耗时 21.704 秒。修复后两轮八次为 4.001 至 4.006 秒。
+  真节点 CLIENT PAUSE 1300 毫秒，250 毫秒预算下十六次耗时 252 至 258 毫秒。
+  四个环境最终均通过运行器自检 26/26、真实进程回归 10/10。
+- 三引擎分别在三种结构的同进程回放后和重启后装载空快照，18/18 次被检出。BF 的 preamble=yes
+  整段重写调用替换为 PING，3/3 次由活动基文件检查发现。正常五套 Bloom Tcl 每个引擎共 427 项。
+- 两种 RENEW 改用 EXISTS 返回 1，DAG 子任务入队、SETTLE 和 RELEASE 各改用 PING，15/15 次被检出。
+  四种 BGSAVE 各注入 PONG 或伪造启动成功且不执行保存，24/24 次分别因回复错误或计数未增加而失败。
+- 每个引擎固定四个逻辑 CPU，同时运行三套六节点 Chaos 和一套 Queue PSYNC。九次故障切换后
+  JSON 搜索和 Bloom 均为 300/300，三个引擎第四次全量同步分别为 52、992、990 毫秒。
+- macOS Redis 7.2.11、redis-py 7.0.1 通过 10 项真实进程回归、Tcl 复制检查、427 项 Bloom、
+  六节点 Chaos 和 10 秒 Search 集群 Soak。该次共核实 4642 次跨节点游标删除。
+
+### 完整矩阵
+
+三套独立 Linux arm64 容器从源码构建八个模块。普通与 ASan+UBSan 每引擎各 1228/1228，
+Search 两项并发 TSan 通过。Redis 使用 GCC 11 和 TSan GCC 13，Valkey 使用 GCC 14。
+本地 Valkey 9.1 镜像缺 OpenSSL CLI，从 9.0 容器离线补齐匹配的 3.5.10 工具、头文件和运行库后验证 mTLS。
+
+每个引擎固定四个逻辑 CPU，按 `6331881` 的运行时任务名逐一对照。四并发和六并发各 136/136，
+每轮均含 39 项 Soak，无重复、跳过或运行器报告的进程泄漏。每个引擎每轮都验证了故障切换后
+JSON 键、FT.INFO 与 FT.SEARCH 均为 300，三个主节点的写入和双路读回均成功。后两列按并发度顺序排列。
+
+| 引擎 | 四并发 | 六并发 | Queue 第四次全量同步（毫秒） | 额外验证的写入槽 |
+| --- | --- | --- | --- | --- |
+| Redis 7.2.11 | 48/48，194 秒 | 48/48，140 秒 | 53、52 | 7271、无 |
+| Valkey 9.0.5 | 44/44，180 秒 | 44/44，128 秒 | 990、1032 | 6010、10009 |
+| Valkey 9.1.1 | 44/44，186 秒 | 44/44，131 秒 | 1033、984 | 7271、6010 |
+
+Redis 本地两轮使用 redis-py 8.2.0，Valkey 使用 6.1.0。另以 Actions 的 redis-py 8.1.0
+对 Redis 运行六并发全套，134 秒 48/48，第四次同步 52 毫秒，额外核验槽 6142。
+
+**边界。** 端口锁只协调遵循相同协议的本机任务。显式总线防止默认配置的替代节点加入，
+无法防范同时复用指定总线或伪造身份的进程。迁移验证覆盖发送前替换，无法保证目标在确认接收后
+发生故障时的跨节点原子性。租约时间校验依赖本机共享时钟。独立长跑套件 `ci/soak_full` 未改动。
+本轮复现的是测试中的误连接和错误通过，无法据此断言最初两项 CI 故障的唯一根因或推算长期失败率。
+
 ## 复现方式
 
 在对应引擎的独立 Linux 测试容器中，从仓库根目录执行。Redis 集成另设置
@@ -422,11 +497,12 @@ redis-py 8.1.0 补跑六并发全套运行时测试，138 秒 48/48，第四次�
 CI_MODE=gtest bash ci/run_tests.sh
 export SOAK_DURATION_SEC=30 JSON_SOAK_DURATION_SEC=30 SEARCH_SOAK_DURATION_SEC=30 CLUSTER_SOAK_DURATION_SEC=30
 export BITMAP_SOAK_DURATION_SEC=20 TS_SOAK_DURATION_SEC=20 GRAPH_SOAK_DURATION_SEC=20
+export QUEUE_SOAK_DURATION_SEC=30 RL_SOAK_DURATION_SEC=30
 MAX_PARALLEL_JOBS=4 CI_MODE=integration-and-soak bash ci/run_tests.sh
 MAX_PARALLEL_JOBS=6 CI_MODE=integration-and-soak bash ci/run_tests.sh
 python3 ci/runner_test.py -v
 python3 ci/soak_server_test.py build
-for suite in bloom cms topk tdigest; do
+for suite in bloom cms topk tdigest cf; do
   tclsh "modules/gemini-bloom/tests/tcl/${suite}_test.tcl" build/gemini_bloom.so || exit 1
 done
 tclsh ci/restart_test.tcl build/gemini_json.so
