@@ -31,7 +31,7 @@ import threading
 import time
 import zlib
 
-from cluster_helpers import cluster_ports, wait_for_seed
+from cluster_helpers import cluster_ports, paused_node, wait_for_seed
 
 import redis
 from redis.cluster import RedisCluster
@@ -495,14 +495,13 @@ def test_search_cluster_phase67(
     before = [epoch(n) for n in nodes]
     nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "100")
     try:
-        procs[2].send_signal(signal.SIGSTOP)
-        try:
-            nodes[0].execute_command("FT.DICTADD", "p67_dict", "late")
-            raise AssertionError("expected prepare timeout")
-        except ResponseError as e:
-            assert "cluster DDL failed" in str(e), e
+        with paused_node(procs[2]):
+            try:
+                nodes[0].execute_command("FT.DICTADD", "p67_dict", "late")
+                raise AssertionError("expected prepare timeout")
+            except ResponseError as e:
+                assert "cluster DDL failed" in str(e), e
     finally:
-        procs[2].send_signal(signal.SIGCONT)
         nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "5000")
     time.sleep(0.25)
     for n in nodes:
@@ -512,15 +511,10 @@ def test_search_cluster_phase67(
 
     # A slow but successful prepare must leave a full RPC budget for commit.
     nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "1000")
-    import threading
-    resume = threading.Timer(0.75, procs[2].send_signal, args=(signal.SIGCONT,))
     try:
-        procs[2].send_signal(signal.SIGSTOP)
-        resume.start()
-        assert nodes[0].execute_command("FT.DICTADD", "p67_delayed", "committed") == 1
+        with paused_node(procs[2], resume_after=0.75):
+            assert nodes[0].execute_command("FT.DICTADD", "p67_delayed", "committed") == 1
     finally:
-        procs[2].send_signal(signal.SIGCONT)
-        resume.join()
         nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "5000")
     assert all(n.execute_command("FT.DICTDUMP", "p67_delayed") == ["committed"] for n in nodes)
     assert len({epoch(n) for n in nodes}) == 1
@@ -529,15 +523,9 @@ def test_search_cluster_phase67(
     nodes[0].execute_command("FT.CONFIG", "SET", "TIMEOUT", "1")
     try:
         for options in [(), ("TIMEOUT", "0")]:
-            resume = threading.Timer(0.65, procs[2].send_signal, args=(signal.SIGCONT,))
-            procs[2].send_signal(signal.SIGSTOP)
-            resume.start()
-            try:
+            with paused_node(procs[2], resume_after=0.65):
                 result = nodes[0].execute_command("FT.SEARCH", "p67_hash", "*", "NOCONTENT", *options)
                 assert result[0] >= 3, result
-            finally:
-                procs[2].send_signal(signal.SIGCONT)
-                resume.join()
     finally:
         nodes[0].execute_command("FT.CONFIG", "SET", "TIMEOUT", "500")
 

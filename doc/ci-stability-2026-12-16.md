@@ -196,7 +196,53 @@ Linux 两组 TSan 通过，AVX2 选集 74/74。后续报告提交的独立运行
 | Valkey 9.0.5 | 42/42，179 秒 | 42/42，129 秒 | 1036、1036 |
 | Valkey 9.1.1 | 42/42，179 秒 | 42/42，135 秒 | 992、1034 |
 
-### 复现方式
+## 2026-12-17 第二次独立复审后的修复
+
+[第二次复审](https://github.com/lostpigxx/gemini-module/pull/112#issuecomment-7790769078)
+针对 `af0e7ff`。该提交的 [Actions #117](https://github.com/lostpigxx/gemini-module/actions/runs/49801432908)
+九项均通过，但故障注入显示四条路径仍能误报成功。本轮修改限于测试和文档。
+
+| 等级 | 原因 | 修复和反向验证 |
+| --- | --- | --- |
+| P1 | Chaos 写入按异常类型放行，切换前有成功写入即可通过 | 记下请求前的目标端口，核对选举窗口、原槽归属、受影响节点和异常。MOVED 还需匹配槽和新端口。三个引擎分别在真实 SIGKILL 后向存活主分片的 HSET 注入超时和 READONLY，六次均在首次错误退出 1，保留键、槽、目标和异常 |
+| P2 | Search 和 JSON 核验 IPv4 后另连 localhost，可能落在同端口 IPv6 监听器上 | 初次启动、重启和辅助客户端都复用核验 PID 和 loading 的 IPv4 连接。三引擎各在初始、RDB、AOF 阶段保留同端口 IPv6 监听，九次均连接到预期 PID |
+| P2 | 仅靠连接 EOF 无法区分关机和崩溃 | 用阻塞管道持有前台子进程，SHUTDOWN 检查空 EOF，再等待退出状态。三个引擎都拒绝 SIGKILL 和退出码 13，启动失败后未残留子进程 |
+| P2 | Tcl 和 Python 持久化检查能在截止后接受成功回复 | Tcl 用同一截止时间读取完整 RESP 帧、等待和判定。Python 用单调时钟，定时中断阻塞读取，返回前回收定时线程并复核时间。真实 CLIENT PAUSE 3400 ALL 下原 3000 毫秒预算在 3409 毫秒误通过，修复后三个引擎分别在 3000、3001、3000 毫秒报超时 |
+
+原有故障切换后 HASH 和 JSON 一致性检查仍先执行。随后使用原集群客户端向三个主节点各写一条新数据，
+并分别经集群和槽所有者读回。每个引擎限制两个核心，三轮各并行两套六节点 Chaos，18/18 通过，
+每次 JSON 均为 300/300，选举后 54 次新写入均读回。注入在客户端执行，未观察到真实产品丢写。
+
+### 首轮四并发发现的另外两处竞争
+
+- P2，Redis 7 的 DDL 超时用例预期 prepare 失败，却收到本地提交后缺少确认的错误。
+  发送 SIGSTOP 后立刻发请求，不能保证目标进程已经暂停。人为延迟信号 0.3 毫秒复现了提交超时，
+  三节点字典都出现了新词。现用 waitpid 确认停止信号，再开始请求和恢复计时，异常时仍恢复进程。
+  三种引擎分别延迟 0、0.3、1、5、10、50 毫秒，保留原 100 毫秒配置，18 次均触发预期的 prepare 超时，
+  字典和 schema epoch 保持不变。受控实验可重现相同现象，首次失败时的信号投递时间未知。
+- P2，Valkey 9.1.1 Bitmap RESP2 最终 SAVE 后的 BGREWRITEAOF 与自动重写冲突。
+  在三引擎的 RESP2、RESP3 下调低自动重写的最小文件大小，六组均重现旧命令报重写已在运行。
+  现在只在等待已有任务结束及提交显式任务期间暂停按大小触发的重写，提交后立即恢复原百分比。
+  六组均完成交接并恢复配置。保留负载期间的自动重写、手动保存、重写、重启和摘要校验。
+
+### 最终三引擎验证
+
+- 离线 Linux arm64 环境重新构建八个模块。Valkey 9.1.1 在临时容器中从 9.0 环境补齐匹配的
+  OpenSSL 库、头文件、命令和配置，实际执行 mTLS。三种引擎的普通、ASan/UBSan 各 1228/1228，
+  Search 并发 TSan 均通过。最初在执行期间修改了挂载的脚本，Redis 的汇总步骤发生 shell 解析错误，
+  该轮未计入结果。固定脚本副本并核对内容后，重新运行了三个引擎的完整 GTest 阶段。
+- 每个引擎的运行器自检 13/13，包含半帧、迟到的成功回复、存活分片错误、错误读回、延迟暂停及自动重写交接。
+  新增真实子进程测试 `ci/restart_test.tcl`，也在 macOS Redis 7.2.11 下通过。
+- 每个引擎固定四个 CPU 核心，完整集成与 Soak 两轮分别通过 133/133。逐项核对两轮任务名一致，
+  各引擎含 13 个 Soak，未见跳过、重复或进程泄漏。六次选举后均核对 JSON 300/300 和三个主分片的新写入。
+
+| 引擎 | 四并发 | 六并发 | Queue 第四次全量同步完成时间（毫秒） |
+| --- | --- | --- | --- |
+| Redis 7.2.11 | 47/47，191 秒 | 47/47，136 秒 | 50、50 |
+| Valkey 9.0.5 | 43/43，184 秒 | 43/43，129 秒 | 1034、1028 |
+| Valkey 9.1.1 | 43/43，178 秒 | 43/43，134 秒 | 1036、1034 |
+
+## 复现方式
 
 在对应引擎的独立 Linux 测试容器中，从仓库根目录执行。Redis 集成另设置
 `REQUIRE_REDISBLOOM=1`。每轮另存标准输出和错误，任一失败都保留原始结果。
@@ -208,6 +254,7 @@ export BITMAP_SOAK_DURATION_SEC=20 TS_SOAK_DURATION_SEC=20 GRAPH_SOAK_DURATION_S
 MAX_PARALLEL_JOBS=4 CI_MODE=integration-and-soak bash ci/run_tests.sh
 MAX_PARALLEL_JOBS=6 CI_MODE=integration-and-soak bash ci/run_tests.sh
 python3 ci/runner_test.py -v
+tclsh ci/restart_test.tcl build/gemini_json.so
 tclsh modules/gemini-search/tests/tcl/search_test.tcl build/gemini_search.so
 tclsh modules/gemini-json/tests/tcl/json_test.tcl build/gemini_json.so
 python3 ci/linux_combined_chaos_test.py build/gemini_{bloom,json,search}.so

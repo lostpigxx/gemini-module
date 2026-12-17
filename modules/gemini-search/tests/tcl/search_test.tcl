@@ -9,57 +9,6 @@ package require Tcl 8.5
 source [file join [file dirname [info script]] .. .. .. .. ci restart.tcl]
 
 # ============================================================
-# Minimal Redis client over TCP (no external dependencies)
-# ============================================================
-
-proc redis_connect {host port} {
-  set fd [socket $host $port]
-  fconfigure $fd -translation binary -buffering full
-  return $fd
-}
-
-proc redis_command {fd args} {
-  redis_send_raw $fd {*}$args
-  return [redis_read_reply $fd]
-}
-
-proc redis_read_reply {fd} {
-  gets $fd line
-  set type [string index $line 0]
-  set data [string range $line 1 end]
-  set data [string trimright $data "\r"]
-
-  switch $type {
-    "+" { return $data }
-    "-" { error $data }
-    ":" { return [expr {int($data)}] }
-    "$" {
-      set len $data
-      if {$len == -1} { return "(nil)" }
-      set payload [read $fd [expr {$len + 2}]]
-      return [string range $payload 0 end-2]
-    }
-    "*" {
-      set count $data
-      if {$count == -1} { return "(nil)" }
-      set result {}
-      for {set i 0} {$i < $count} {incr i} {
-        lappend result [redis_read_reply $fd]
-      }
-      return $result
-    }
-    default {
-      error "Unknown reply type: $type ($line)"
-    }
-  }
-}
-
-proc r {args} {
-  global redis_fd
-  return [redis_command $redis_fd {*}$args]
-}
-
-# ============================================================
 # Test framework
 # ============================================================
 
@@ -146,14 +95,6 @@ proc start_redis {module_path port args} {
   StartTestServer search $module_path $port $test_dir {*}$args
 }
 
-proc stop_redis {fd} {
-  global test_dir
-  catch {redis_command $fd SHUTDOWN NOSAVE}
-  catch {close $fd}
-  after 200
-  catch {file delete -force $test_dir}
-}
-
 # ============================================================
 # Resolve module path
 # ============================================================
@@ -179,8 +120,7 @@ puts "Module: $module_path"
 
 set port [find_free_port]
 puts "Starting redis-server on port $port..."
-start_redis $module_path $port
-set redis_fd [redis_connect localhost $port]
+set redis_fd [start_redis $module_path $port]
 puts "Connected.\n"
 
 # ============================================================
@@ -3103,7 +3043,7 @@ test_assert "RESP3 HELLO 3 works for FT.SEARCH, FT.AGGREGATE, FT.INFO, FT.PROFIL
   r FT.ADD p31r3 d2 FIELDS cat book price 20
 
   global port
-  set r3fd [redis_connect localhost $port]
+  set r3fd [TestServerClient $port]
   # Switch connection to RESP3
   puts -nonewline $r3fd "*2\r\n\$5\r\nHELLO\r\n\$1\r\n3\r\n"
   flush $r3fd
@@ -5427,7 +5367,7 @@ test_assert "Phase 101: interrupted async aggregates release blocked clients" {
   r {*}$query
   foreach count {8 48} {
     for {set i 0} {$i < $count} {incr i} {
-      set reader [redis_connect 127.0.0.1 $port]
+      set reader [TestServerClient $port]
       # The PONG confirms the pipeline was received. Close without consuming
       # the aggregate result, as a caller cancelling its request would do.
       puts -nonewline $reader "PING\r\n$query\r\n"
@@ -5860,7 +5800,7 @@ test_assert "FT.DEL and FT.DROPINDEX DD enforce ACLs before any mutation" {
   r HSET acl:own:1 title visible
   r HSET acl:other:1 title protected
   r ACL SETUSER search_del reset on nopass +ft.del +ft.dropindex %W~acl:own:*
-  set restricted [redis_connect localhost $port]
+  set restricted [TestServerClient $port]
   redis_command $restricted AUTH search_del unused
   foreach cmd {{FT.DEL acl_docs acl:other:1} {FT.DROPINDEX acl_docs DD}} {
     if {![catch {redis_command $restricted {*}$cmd} msg] || ![string match "NOPERM*" $msg]} {
@@ -5875,14 +5815,14 @@ test_assert "FT.DEL and FT.DROPINDEX DD enforce ACLs before any mutation" {
   close $restricted
   if {[r COMMAND GETKEYS FT.DEL acl_docs acl:own:1 DD] ne "acl:own:1"} { error "missing FT.DEL key spec" }
   r ACL SETUSER search_del reset on nopass {(+ft.dropindex ~acl:*)}
-  set restricted [redis_connect localhost $port]
+  set restricted [TestServerClient $port]
   redis_command $restricted AUTH search_del unused
   if {![catch {redis_command $restricted FT.DROPINDEX acl_docs DD} err] || ![string match "NOPERM*" $err]} {
     error "dynamic delete needs a single selector"
   }
   close $restricted
   r ACL DELUSER search_del
-  set db1 [redis_connect localhost $port]
+  set db1 [TestServerClient $port]
   redis_command $db1 SELECT 1
   redis_command $db1 SET acl:other:1 untouched
   foreach cmd {{FT.DEL acl_docs acl:other:1} {FT.DROPINDEX acl_docs DD}} {
@@ -6046,6 +5986,7 @@ if {$test_failed > 0} {
   puts ""
 }
 
-stop_redis $redis_fd
+ShutdownTestServer NOSAVE
+file delete -force $test_dir
 
 exit [expr {$test_failed != 0}]

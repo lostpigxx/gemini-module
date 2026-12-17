@@ -1,3 +1,5 @@
+source [file join [file dirname [info script]] resp_deadline.tcl]
+
 # Check the active base, not stale files left by an earlier rewrite.
 proc ActiveAofBase {dir} {
   set aofdir [file join $dir appendonlydir]
@@ -30,17 +32,21 @@ proc assert_aof_chunks {dir command key minimum} {
 # Enabling AOF starts an implicit rewrite. Wait for both scheduled and running work,
 # and check the child exit status before inspecting the active base or restarting.
 proc WaitForAof {fd timeout_ms} {
-  set start [clock milliseconds]
+  set deadline [expr {[clock milliseconds] + $timeout_ms}]
+  set info "not received"
   while {1} {
-    set info [redis_command $fd INFO persistence]
-    if {[string first "aof_rewrite_in_progress:0" $info] >= 0 &&
-        [string first "aof_rewrite_scheduled:0" $info] >= 0} {
-      if {[string first "aof_last_bgrewrite_status:ok" $info] < 0} {
+    if {[catch {SyncCommand $fd $deadline INFO persistence} reply]} {
+      error "AOF rewrite: $reply, last INFO: $info"
+    }
+    set info $reply
+    set remaining [expr {$deadline - [clock milliseconds]}]
+    if {$remaining <= 0} { error "AOF rewrite timeout: $info" }
+    if {[InfoField $info aof_rewrite_in_progress] eq "0" && [InfoField $info aof_rewrite_scheduled] eq "0"} {
+      if {[InfoField $info aof_last_bgrewrite_status] ne "ok"} {
         error "AOF rewrite failed: $info"
       }
       return
     }
-    if {[clock milliseconds] - $start >= $timeout_ms} { error "AOF rewrite timeout: $info" }
-    after 50
+    after [expr {min(50, $remaining)}]
   }
 }

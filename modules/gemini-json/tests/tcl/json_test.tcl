@@ -9,57 +9,6 @@ package require Tcl 8.5
 source [file join [file dirname [info script]] .. .. .. .. ci restart.tcl]
 
 # ============================================================
-# Minimal Redis client over TCP (no external dependencies)
-# ============================================================
-
-proc redis_connect {host port} {
-  set fd [socket $host $port]
-  fconfigure $fd -translation binary -buffering full
-  return $fd
-}
-
-proc redis_command {fd args} {
-  redis_send_raw $fd {*}$args
-  return [redis_read_reply $fd]
-}
-
-proc redis_read_reply {fd} {
-  gets $fd line
-  set type [string index $line 0]
-  set data [string range $line 1 end]
-  set data [string trimright $data "\r"]
-
-  switch $type {
-    "+" { return $data }
-    "-" { error $data }
-    ":" { return [expr {int($data)}] }
-    "$" {
-      set len $data
-      if {$len == -1} { return "(nil)" }
-      set payload [read $fd [expr {$len + 2}]]
-      return [string range $payload 0 end-2]
-    }
-    "*" {
-      set count $data
-      if {$count == -1} { return "(nil)" }
-      set result {}
-      for {set i 0} {$i < $count} {incr i} {
-        lappend result [redis_read_reply $fd]
-      }
-      return $result
-    }
-    default {
-      error "Unknown reply type: $type ($line)"
-    }
-  }
-}
-
-proc r {args} {
-  global redis_fd
-  return [redis_command $redis_fd {*}$args]
-}
-
-# ============================================================
 # Test framework
 # ============================================================
 
@@ -146,14 +95,6 @@ proc start_redis {module_path port args} {
   StartTestServer json $module_path $port $test_dir {*}$args
 }
 
-proc stop_redis {fd} {
-  global test_dir
-  catch {redis_command $fd SHUTDOWN NOSAVE}
-  catch {close $fd}
-  after 200
-  catch {file delete -force $test_dir}
-}
-
 # ============================================================
 # Resolve module path
 # ============================================================
@@ -179,8 +120,7 @@ puts "Module: $module_path"
 
 set port [find_free_port]
 puts "Starting redis-server on port $port..."
-start_redis $module_path $port
-set redis_fd [redis_connect localhost $port]
+set redis_fd [start_redis $module_path $port]
 puts "Connected.\n"
 
 # ============================================================
@@ -258,7 +198,7 @@ test_assert "JSON key specs and read-only ACL" {
   r JSON.SET perm:a $ 1
   r JSON.SET perm:b $ 2
   r ACL SETUSER json_reader reset on >readerpass +@all %R~perm:*
-  set reader [redis_connect localhost $port]
+  set reader [TestServerClient $port]
   redis_command $reader AUTH json_reader readerpass
   set got [redis_command $reader JSON.MGET perm:a perm:b .]
   set denied [catch {redis_command $reader JSON.MSET perm:a $ 3 perm:b $ 4} err]
@@ -1493,11 +1433,8 @@ test_assert "Restart native to COMPAT to native with a mixed snapshot" {
   r PEXPIRE native 90000
   foreach mode {yes no yes} {
     r SAVE
-    catch {r SHUTDOWN NOSAVE}
-    catch {close $redis_fd}
-    after 200
-    start_redis $module_path $port --geminijson.compat-mode $mode
-    set redis_fd [redis_connect localhost $port]
+    ShutdownTestServer NOSAVE
+    set redis_fd [start_redis $module_path $port --geminijson.compat-mode $mode]
     if {[r TYPE native] ne "GmJsonDo-" || [r PTTL native] <= 0} {error "native type or TTL lost"}
     if {![r EXISTS compat]} {
       if {[r JSON.GET native] ne {{"n":1}}} {error "bad native import"}
@@ -1539,11 +1476,8 @@ test_assert "Issue #102 #2: Mixed array element types survive COPY, MSET, RDB (n
 
   # Restart in native mode, create a native GmJsonDo- key, and round-trip BOTH encodings through RDB
   r SAVE
-  catch {r SHUTDOWN NOSAVE}
-  catch {close $redis_fd}
-  after 200
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  ShutdownTestServer NOSAVE
+  set redis_fd [start_redis $module_path $port]
   r JSON.SET mixobj_native $ {{"a":[9007199254740992,2],"b":0}}
   r JSON.SET mixobj_native {$.a[1]} 0.5
   if {[r TYPE mixobj_native] ne "GmJsonDo-"} {
@@ -1555,11 +1489,8 @@ test_assert "Issue #102 #2: Mixed array element types survive COPY, MSET, RDB (n
 
   foreach mode {no yes} {
     r SAVE
-    catch {r SHUTDOWN NOSAVE}
-    catch {close $redis_fd}
-    after 200
-    start_redis $module_path $port --geminijson.compat-mode $mode
-    set redis_fd [redis_connect localhost $port]
+    ShutdownTestServer NOSAVE
+    set redis_fd [start_redis $module_path $port --geminijson.compat-mode $mode]
     if {[r TYPE mixobj_native] ne "GmJsonDo-" || [r TYPE mixobj_compat] ne "ReJSON-RL"} {
       error "Encoding changed across RDB ($mode): native=[r TYPE mixobj_native] compat=[r TYPE mixobj_compat]"
     }
@@ -1812,7 +1743,7 @@ test_assert "Issue #102 #7: JSON.MERGE strips nested nulls on new sub-objects wh
 
 test_assert "Issue #102 #10: No-op write commands do not invalidate WATCH, real mutations do" {
   r JSON.SET watched $ {{"a":1}}
-  set wfd [redis_connect localhost $port]
+  set wfd [TestServerClient $port]
   set err_caught [catch {
     # Unmet NX must not invalidate WATCH
     redis_command $wfd WATCH watched
@@ -2224,7 +2155,7 @@ test_assert "Round 2 P2 #6: Unified JSON.SET and JSON.MSET static/non-static pat
 test_assert "Round 2 P2 #7: No-op ARRTRIM and MERGE do not invalidate WATCH" {
   r JSON.SET r2_warr $ {[1,2]}
   r JSON.SET r2_wobj $ {{"v":1}}
-  set wfd [redis_connect localhost $port]
+  set wfd [TestServerClient $port]
   set err_caught [catch {
     # No-op ARRTRIM keeping entire array
     redis_command $wfd WATCH r2_warr
@@ -2285,7 +2216,7 @@ test_assert "Round 3 P2 #2: Same-value JSON.MERGE does not invalidate WATCH but 
   r JSON.SET r3_m1 $ {{"v":1,"a":[1,2],"f":0.0,"o":[{"x":1,"y":2}]}}
   r PEXPIRE r3_m1 60000
   set ttl_before [r PEXPIRETIME r3_m1]
-  set wfd [redis_connect localhost $port]
+  set wfd [TestServerClient $port]
   set err_caught [catch {
     # Same integer value
     redis_command $wfd WATCH r3_m1
@@ -2349,7 +2280,7 @@ test_assert "Round 3 P2 #2: Same-value JSON.MERGE does not invalidate WATCH but 
 }
 
 test_assert "Round 3 Compat: JSON.DEL/FORGET emptying root array/object deletes key (RedisJSON v8.12.0)" {
-  set wfd [redis_connect localhost $port]
+  set wfd [TestServerClient $port]
   set err_caught [catch {
     # Root array emptied via $[0] -> key deleted, NX succeeds, WATCH invalidated
     r JSON.SET r3_da1 $ {[1]}
@@ -2446,6 +2377,7 @@ if {$test_failed > 0} {
   puts ""
 }
 
-stop_redis $redis_fd
+ShutdownTestServer NOSAVE
+file delete -force $test_dir
 
 exit [expr {$test_failed != 0}]

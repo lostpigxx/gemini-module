@@ -236,6 +236,23 @@ def check_workers(errors, op_counts):
         raise RuntimeError(f"Missing Bitmap worker activity: {op_counts}")
 
 
+def start_maintenance(admin, command, *, final_snapshot=False):
+    # A size-triggered rewrite can start between the last idle INFO and
+    # BGREWRITEAOF (especially while SAVE and digest checks are running).
+    # Reserve only the handoff to the explicit child, not the workload.
+    setting = "auto-aof-rewrite-percentage"
+    config = admin.cmd("CONFIG", "GET", setting)
+    previous = config[setting] if isinstance(config, dict) else config[1]
+    admin.cmd("CONFIG", "SET", setting, 0)
+    wait_persistence(admin, "rdb", 15)
+    wait_persistence(admin, "aof", 15)
+    if final_snapshot:
+        admin.cmd("SAVE")
+    admin.cmd(command)
+    # On failure the test tears down the instance, including a timed-out socket.
+    admin.cmd("CONFIG", "SET", setting, previous)
+
+
 def main():
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} <path/to/gemini_bitmap.so>", file=sys.stderr)
@@ -387,12 +404,7 @@ def main():
             if stop_event.is_set():
                 break
             try:
-                wait_persistence(admin, "rdb", 15)
-                wait_persistence(admin, "aof", 15)
-                if bg_cycles % 2 == 0:
-                    admin.cmd("BGSAVE")
-                else:
-                    admin.cmd("BGREWRITEAOF")
+                start_maintenance(admin, "BGSAVE" if bg_cycles % 2 == 0 else "BGREWRITEAOF")
                 bg_cycles += 1
             except Exception as exc:
                 errors.append(f"bg-maint: {exc}")
@@ -425,8 +437,7 @@ def main():
         mem_end = parse_info_int(admin.cmd("INFO", "memory"), "used_memory")
 
         # Final RDB save & AOF rewrite for restart verification
-        admin.cmd("SAVE")
-        admin.cmd("BGREWRITEAOF")
+        start_maintenance(admin, "BGREWRITEAOF", final_snapshot=True)
         wait_persistence(admin, "aof", 15)
 
         admin.close()

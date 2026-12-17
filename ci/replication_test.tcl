@@ -26,11 +26,6 @@ close $listener
 source [file join [file dirname [info script]] restart.tcl]
 
 # A successful TCP connection is not proof of readiness or process identity.
-proc redis_connect {host port} {
-  set fd [socket $host $port]
-  fconfigure $fd -translation binary
-  return $fd
-}
 proc SendStatus {fd host port} {
   fconfigure $fd -translation binary -buffering none
   lappend ::peers $fd
@@ -39,8 +34,10 @@ proc SendStatus {fd host port} {
 }
 set listener [socket -server SendStatus -myaddr 127.0.0.1 0]
 set port [lindex [fconfigure $listener -sockname] 2]
-WaitForServer $port 42 1000
+set verified [WaitForServer $port 42 1000]
 if {[llength $peers] != 2} { error "Accepted loading server" }
+if {[lindex [fconfigure $verified -peername] 0] ne "127.0.0.1"} { error "Wrong server address" }
+close $verified
 if {![catch {WaitForServer $port 43 1000} err] || ![string match "*pid 42, expected 43*" $err]} {
   error "Accepted wrong server or lacked diagnostics: $err"
 }
@@ -53,7 +50,11 @@ proc SyncCommand {fd deadline args} {
   if {[lindex $args 0] eq "WAIT"} { return 1 }
   if {$fd eq "primary"} { return "master_replid:id\r\nmaster_repl_offset:12\r\n" }
   after [expr {max(0, $deadline - [clock milliseconds] + 5)}]
+  if {$fd eq "aof"} { return "aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok" }
   return "master_link_status:up\r\nmaster_replid:id\r\nslave_repl_offset:12\r\n"
+}
+if {![catch {WaitForAof aof 50} err] || ![string match "*timeout*" $err]} {
+  error "Late AOF completion was accepted: $err"
 }
 if {![catch {AssertReplicaCaughtUp primary replica 50} err] ||
     ![string match "*timeout*master_repl_offset:12*slave_repl_offset:12*" $err]} {

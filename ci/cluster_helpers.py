@@ -2,9 +2,11 @@
 import errno
 import fcntl
 import os
+import signal
 import socket
+import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 # Byte-range locks belong to the process, so retain one fd and track our own allocations.
 # A crashed test automatically releases its leases. Never unlink the shared lock file.
@@ -40,6 +42,36 @@ def cluster_ports(count):
         if len(ports) == count:
             return ports
     raise RuntimeError(f"Cannot reserve {count} client/bus/RPC port triples")
+
+
+@contextmanager
+def paused_node(proc, resume_after=None):
+    """Start the RPC test window only after the whole child has stopped."""
+    timer = None
+    proc.send_signal(signal.SIGSTOP)
+    try:
+        deadline = time.monotonic() + 1
+        while True:
+            pid, status = os.waitpid(proc.pid, os.WUNTRACED | os.WNOHANG)
+            if pid:
+                if not os.WIFSTOPPED(status):
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                    raise RuntimeError(f"Node {pid} exited before SIGSTOP: {proc.returncode}")
+                if os.WSTOPSIG(status) != signal.SIGSTOP:
+                    raise RuntimeError(f"Unexpected stop signal on node {pid}: {os.WSTOPSIG(status)}")
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Node {proc.pid} did not acknowledge SIGSTOP")
+            time.sleep(0.001)
+        if resume_after is not None:
+            timer = threading.Timer(resume_after, proc.send_signal, args=(signal.SIGCONT,))
+            timer.start()
+        yield
+    finally:
+        if timer is not None:
+            timer.cancel()
+            timer.join()
+        proc.send_signal(signal.SIGCONT)
 
 
 def wait_for_seed(masters, replicas):

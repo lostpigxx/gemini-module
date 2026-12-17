@@ -1,16 +1,19 @@
 """Regression checks for CI false positives and isolation. No live server required."""
 from pathlib import Path
+import signal
+import socket
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 import bitmap_soak_test as bitmap
 import json_soak_test as json_soak
 import redis
-from cluster_helpers import cluster_ports
-from linux_combined_chaos_test import expected_failover_error
+from cluster_helpers import cluster_ports, paused_node
+from linux_combined_chaos_test import expected_read_error, verify_write_recovery, write_live_hash
 from persistence import wait_persistence
 
 
@@ -29,16 +32,69 @@ class RunnerTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Missing Bitmap"):
                 bitmap.check_workers([], counts)
 
+    def test_bitmap_reserves_rewrite_across_final_save(self):
+        setting = "auto-aof-rewrite-percentage"
+        for config in ([setting, "75"], {setting: "75"}):
+            admin, events = Mock(), []
+
+            def command(*args):
+                events.append(args)
+                if args == ("CONFIG", "GET", setting):
+                    return config
+                if args == ("INFO", "persistence"):
+                    return ("rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n"
+                            "aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok")
+
+            admin.cmd.side_effect = command
+            bitmap.start_maintenance(admin, "BGREWRITEAOF", final_snapshot=True)
+            self.assertEqual(events, [("CONFIG", "GET", setting), ("CONFIG", "SET", setting, 0),
+                                      ("INFO", "persistence"), ("INFO", "persistence"), ("SAVE",),
+                                      ("BGREWRITEAOF",), ("CONFIG", "SET", setting, "75")])
+
     def test_unexpected_chaos_errors_fail_even_during_election(self):
         shards = {"01234567"}
-        for writer in (True, False):
-            for msg in ("ERR unexpected", "WRONGTYPE", "cluster shard unavailable (deadbeef)",
-                        "cluster shard query failed (01234567): ERR internal"):
-                self.assertFalse(expected_failover_error(redis.ResponseError(msg), shards, writer))
+        for msg in ("ERR unexpected", "WRONGTYPE", "cluster shard unavailable (deadbeef)",
+                    "cluster shard query failed (01234567): ERR internal"):
+            self.assertFalse(expected_read_error(redis.ResponseError(msg), shards))
         error = redis.ResponseError("cluster shard query failed (01234567): DISCONNECTED: socket poll error")
-        self.assertTrue(expected_failover_error(error, shards, False))
-        self.assertFalse(expected_failover_error(error, shards, True))
-        self.assertTrue(expected_failover_error(redis.ConnectionError("Connection refused"), shards, True))
+        self.assertTrue(expected_read_error(error, shards))
+
+    def test_chaos_write_errors_require_affected_slot_and_node(self):
+        client, election = Mock(), threading.Event()
+        election.set()
+        # ch:{w6}:1226 maps to slot 1883, ch:{w0}:1000 to 10141.
+        def write(i, port):
+            client.get_node_from_key.return_value.port = port
+            return write_live_hash(client, i, election, range(5461, 10923), {10001, 10004})
+
+        for error in (redis.TimeoutError(), redis.ConnectionError(), redis.exceptions.ReadOnlyError()):
+            client.hset.side_effect = error
+            with self.assertRaisesRegex(RuntimeError, "slot=1883 target=10000"):
+                write(1226, 10000)
+            with self.assertRaisesRegex(RuntimeError, "slot=1883 target=10001"):
+                write(1226, 10001)
+            with self.assertRaisesRegex(RuntimeError, "slot=10141 target=10000"):
+                write(1000, 10000)
+            self.assertFalse(write(1000, 10001))
+        client.hset.side_effect = redis.ResponseError("WRONGTYPE")
+        with self.assertRaisesRegex(RuntimeError, "WRONGTYPE"):
+            write(1000, 10001)
+        election.clear()
+        client.hset.side_effect = redis.TimeoutError()
+        with self.assertRaisesRegex(RuntimeError, "target=10001"):
+            write(1000, 10001)
+
+    def test_chaos_requires_new_write_and_owner_readback(self):
+        client, owner = Mock(), Mock()
+        owner.cluster.return_value = [(0, 16383, ("127.0.0.1", 10001))]
+        client.hset.return_value = 3
+        client.hget.return_value = "chaosdoc recovered 10001"
+        owner.hget.return_value = None
+        with self.assertRaises(AssertionError):
+            verify_write_recovery(client, [(10001, owner)], {"cj:{w6}:0": 1883})
+        client.hset.assert_called_once()
+        client.hget.assert_called_once()
+        owner.hget.assert_called_once()
 
     def test_json_protocol_must_survive_restart(self):
         first, second = Mock(), Mock()
@@ -62,6 +118,30 @@ class RunnerTest(unittest.TestCase):
         ports = reserved + list(map(int, other.split()))
         self.assertEqual(len({p + offset for p in ports for offset in (0, 10000, 20000)}), 54)
 
+    def test_rpc_waits_for_stop_and_resumes_on_error(self):
+        with subprocess.Popen(["sleep", "10"]) as proc:
+            send = proc.send_signal
+            delivery = threading.Timer(0.05, send, args=(signal.SIGSTOP,))
+
+            def delayed_send(sig):
+                if sig == signal.SIGSTOP:
+                    delivery.start()
+                else:
+                    send(sig)
+
+            try:
+                with patch.object(proc, "send_signal", delayed_send):
+                    with self.assertRaisesRegex(RuntimeError, "injected RPC failure"):
+                        with paused_node(proc):
+                            state = Path(f"/proc/{proc.pid}/status").read_text()
+                            self.assertIn("State:\tT", state)
+                            raise RuntimeError("injected RPC failure")
+                proc.terminate()
+                proc.wait(timeout=1)  # A stopped process cannot handle SIGTERM.
+            finally:
+                delivery.cancel()
+                proc.kill()
+
     def test_failed_or_scheduled_rewrite_is_not_success(self):
         client = Mock()
         idle = "aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:"
@@ -73,6 +153,25 @@ class RunnerTest(unittest.TestCase):
         client.cmd.return_value = "rdb_bgsave_in_progress:1"
         with self.assertRaises(TimeoutError):
             wait_persistence(client, "rdb", 0)
+
+    def test_persistence_rejects_late_idle_status(self):
+        client = Mock()
+        client.cmd.return_value = ("aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\n"
+                                   "aof_last_bgrewrite_status:ok")
+        with patch("persistence.time.monotonic", side_effect=[0, 0.01, 1.01]):
+            with self.assertRaises(TimeoutError):
+                wait_persistence(client, "aof", 1)
+
+    def test_persistence_interrupts_partial_frame(self):
+        sock, peer = socket.socketpair()
+        with sock, peer, patch.object(bitmap.socket, "create_connection", return_value=sock):
+            client = bitmap.RespClient("127.0.0.1", 1234, proto=2)
+            sock.settimeout(3)
+            peer.sendall(b"$80\r\npartial")
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                wait_persistence(client, "aof", 0.1)
+            self.assertLess(time.monotonic() - start, 2)
 
     def test_detached_child_is_reaped_and_fails_job(self):
         result = subprocess.run([

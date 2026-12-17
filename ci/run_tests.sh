@@ -113,7 +113,8 @@ launch_job() {
       if [[ $name == GTest:* ]]; then
         grep -E '^CTest: |tests passed|^Total Test time' "$log_file" || true
       elif [[ $name == Chaos:* || $name == *PSYNC ]]; then
-        grep -E 'JSON \(keys|Live migrated|^PSYNC |Seed replicated|TAKEOVER local' "$log_file" || true
+        grep -E 'JSON \(keys|Live migrated|^PSYNC |Seed replicated|TAKEOVER local|Verified post-election' \
+          "$log_file" || true
       fi
       printf '\033[32m  [PASS %3ds]\033[0m %s\n' "$elapsed" "$name"
     else
@@ -224,6 +225,7 @@ launch_job "Tcl: gemini-bloom (CMS)"     tclsh modules/gemini-bloom/tests/tcl/cm
 launch_job "Tcl: gemini-bloom (Top-K)"   tclsh modules/gemini-bloom/tests/tcl/topk_test.tcl "./$BUILD_DIR/gemini_bloom.so"
 launch_job "Tcl: gemini-bloom (T-Digest)" tclsh modules/gemini-bloom/tests/tcl/tdigest_test.tcl "./$BUILD_DIR/gemini_bloom.so"
 launch_job "Tcl: gemini-json"            tclsh modules/gemini-json/tests/tcl/json_test.tcl "./$BUILD_DIR/gemini_json.so"
+launch_job "Tcl: server lifecycle and AOF deadlines" tclsh ci/restart_test.tcl "./$BUILD_DIR/gemini_json.so"
 launch_job "Tcl: gemini-bitmap"          tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl "./$BUILD_DIR/gemini_bitmap.so"
 launch_job "Tcl: gemini-timeseries"      tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl "./$BUILD_DIR/gemini_timeseries.so"
 launch_job "Tcl: gemini-graph"           tclsh modules/gemini-graph/tests/tcl/graph_test.tcl "./$BUILD_DIR/gemini_graph.so"

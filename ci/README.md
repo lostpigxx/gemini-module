@@ -21,13 +21,18 @@ Use `CI_MODE=integration-and-soak SKIP_BUILD=1 bash ci/run_tests.sh` with prebui
 Only runtime modes accept `SKIP_BUILD=1`. Empty CTest selections, disabled Python assertions, invalid job limits and
 missing OpenSSL for integration fail the run. Actions checks `EXPECTED_SERVER` and sets `REQUIRE_REDISBLOOM=1`
 for Redis integration. Linux runtime jobs run under `run_isolated.py` to catch leaked daemons.
-`runner_test.py` checks cleanup, port reservations, worker failures, restart negotiation and replication deadlines.
+`runner_test.py` checks cleanup, port reservations, worker failures, restart negotiation, failover routing,
+node suspension and deadlines for replication and persistence.
 Cluster fixtures use `cluster_helpers.py` for client, bus and RPC ports. The PSYNC suites use `replication.tcl`
 to check both ends of each full sync. `resp_deadline.tcl` bounds partial RESP2 replies to INFO and WAIT.
-Search and JSON use `restart.tcl` to verify the server PID, loading state and the source of recovered data.
+Search and JSON use `restart.tcl` to keep the IPv4 socket that passed the PID and loading checks and to
+wait for the foreground server's exit status. Run `tclsh ci/restart_test.tcl build/gemini_json.so` to test
+the initial connection, RDB and AOF restarts, paused INFO, abnormal shutdown and startup cleanup.
 The BGSAVE marker is removed from memory before shutdown. The AOF marker is written after the new base is active.
 For a promoted JSON shard, wait for `FT.INFO indexing=0` before asserting search parity. A mismatch at idle fails
-immediately. See the [investigation and validation report](../doc/ci-stability-2026-12-16.md).
+immediately. The combined chaos test then writes through the original cluster client to each primary and
+checks the result through both that client and the slot owner. See the
+[investigation and validation report](../doc/ci-stability-2026-12-16.md).
 
 ## Script Reference
 

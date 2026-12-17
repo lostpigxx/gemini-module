@@ -18,7 +18,7 @@ proc InfoField {info key} {
 
 # INFO and WAIT are serialized on RESP2 connections. Read only complete bulk
 # strings and integers, with the same deadline for headers, bodies and ACKs.
-proc ReadSyncReply {fd deadline} {
+proc ReadSyncReply {fd deadline {shutdown 0}} {
   set reply ""
   while {1} {
     set remaining [expr {$deadline - [clock milliseconds]}]
@@ -32,7 +32,10 @@ proc ReadSyncReply {fd deadline} {
     unset ::syncReadable($fd)
     if {!$ready} { error "timeout waiting for reply" }
     append reply [read $fd]
-    if {[eof $fd]} { error "EOF reading $fd" }
+    if {[eof $fd]} {
+      if {$shutdown && $reply eq ""} { return }
+      error "EOF reading $fd"
+    }
     set end [string first "\r\n" $reply]
     if {$end < 0} { continue }
     set data [string range $reply 1 [expr {$end - 1}]]
@@ -67,7 +70,9 @@ proc SyncCommand {fd deadline args} {
   fconfigure $fd -blocking 0
   if {[catch {
     redis_send_raw $fd {*}$args
-    set reply [ReadSyncReply $fd $deadline]
+    set shutdown [expr {[lindex $args 0] eq "SHUTDOWN"}]
+    set reply [ReadSyncReply $fd $deadline $shutdown]
+    if {$shutdown && ![eof $fd]} { error "Expected EOF from SHUTDOWN, got $reply" }
   } err]} {
     # A late reply must never be consumed by the next command on this socket.
     catch {close $fd}
