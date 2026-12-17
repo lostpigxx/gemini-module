@@ -70,6 +70,32 @@ proc kv_get {flat key} {
   error "Key '$key' not found in: $flat"
 }
 
+# Preserve the sub-tick credit between the two period changes in PR #114.
+proc create_period_credit {fd key} {
+  redis_command $fd RL.THROTTLE $key 1 86400000 2 COST 2 NOW 0
+  redis_command $fd RL.RULE.SET $key b TOKEN_BUCKET CAPACITY 2 REFILL 1 PERIOD 86400000 NOW 0
+  redis_command $fd RL.ACQUIRE $key NOW 0 COST b 2
+  redis_command $fd RL.THROTTLE $key 1 1 2 COST 0 NOW 80000
+  redis_command $fd RL.RULE.SET $key b TOKEN_BUCKET CAPACITY 2 REFILL 1 PERIOD 1 NOW 80000
+  return [redis_command $fd DEBUG DIGEST-VALUE $key]
+}
+
+proc check_period_credit {fd key digest source} {
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE $key] $digest "$source preserves period credit"
+  redis_command $fd COPY $key rl:period_probe
+  redis_command $fd RL.THROTTLE rl:period_probe 1 86400000 2 COST 0 NOW 80001
+  redis_command $fd RL.RULE.SET rl:period_probe b TOKEN_BUCKET CAPACITY 2 REFILL 1 PERIOD 86400000 NOW 80001
+  set early [redis_command $fd RL.PEEK rl:period_probe NOW 86400000 COST default 2 b 2]
+  foreach name {default b} {
+    assert_eq [dict get $early rules $name retry_after_ms] 1 "$source $name needs exactly one more millisecond"
+  }
+  set g [redis_command $fd RL.THROTTLE rl:period_probe 1 86400000 2 COST 2 NOW 86400001]
+  set b [redis_command $fd RL.ACQUIRE rl:period_probe NOW 86400001 COST b 2]
+  assert_eq [lindex $g 0] 1 "$source GCRA admits exactly on time"
+  assert_eq [dict get $b allowed] 1 "$source token bucket admits exactly on time"
+  redis_command $fd DEL rl:period_probe
+}
+
 proc find_free_port {} {
   set s [socket -server {} 0]
   set port [lindex [fconfigure $s -sockname] 2]
@@ -518,6 +544,7 @@ if {[catch {
   assert_eq [kv_get $r3_resp rule_count] 4 "RESP3 RL.INFO works"
 
   # 12. RDB persistence (BGSAVE + restart)
+  set period_digest [create_period_credit $fd rl:period]
   set digest_before [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   redis_command $fd SAVE
   close $fd
@@ -534,6 +561,7 @@ if {[catch {
   redis_command $fd RL.ACQUIRE rl:probe NOW 40000 COST b 1
   assert_eq [dict get [redis_command $fd RL.ACQUIRE rl:probe NOW 60000 COST b 1] allowed] 1 "RDB exact refill"
   redis_command $fd DEL rl:probe
+  check_period_credit $fd rl:period $period_digest RDB
   set digest_after_rdb [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   assert_eq $digest_after_rdb $digest_before "RDB reload preserves exact canonical DEBUG DIGEST"
 
@@ -553,6 +581,7 @@ if {[catch {
   redis_command $fd RL.RULE.SET rl:quota extra GCRA LIMIT 10 PERIOD 1000
   redis_command $fd RL.RULE.SET rl:carry b TOKEN_BUCKET CAPACITY 3 REFILL 3 PERIOD 60000 NOW 30000
   set carry_digest [redis_command $fd DEBUG DIGEST-VALUE rl:carry]
+  set incremental_digest [create_period_credit $fd rl:period_incr]
   set quota_digest [redis_command $fd DEBUG DIGEST-VALUE rl:quota]
   close $fd
   stop_server $pid $port
@@ -570,6 +599,8 @@ if {[catch {
   redis_command $fd RL.ACQUIRE rl:probe NOW 40000 COST b 1
   assert_eq [dict get [redis_command $fd RL.ACQUIRE rl:probe NOW 60000 COST b 1] allowed] 1 "AOF exact refill"
   redis_command $fd DEL rl:probe
+  check_period_credit $fd rl:period $period_digest "rewritten AOF"
+  check_period_credit $fd rl:period_incr $incremental_digest "incremental AOF"
   set digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   assert_eq $digest_after_aof $digest_before "AOF rewrite & replay preserves exact canonical DEBUG DIGEST"
   set big_digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:big]

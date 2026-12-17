@@ -152,15 +152,29 @@ if {[catch {
   redis_command $mfd RL.ACQUIRE rl:wall COST b 10
   redis_command $mfd RL.RULE.SET rl:wall b TOKEN_BUCKET CAPACITY 10 REFILL 2 PERIOD 60000
 
+  redis_command $mfd RL.CREATE rl:credit RULE default GCRA LIMIT 1 PERIOD 60000 BURST 2 \
+      RULE b TOKEN_BUCKET CAPACITY 2 REFILL 1 PERIOD 60000
+  redis_command $mfd RL.ACQUIRE rl:credit NOW 0 COST default 2 b 2
+  redis_command $mfd RL.THROTTLE rl:credit 1 1000 2 COST 0 NOW 20000
+  redis_command $mfd RL.RULE.SET rl:credit b TOKEN_BUCKET CAPACITY 2 REFILL 1 PERIOD 1000 NOW 20000
+
   # Wait for replication sync
   assert_eq [AssertReplicaCaughtUp $mfd $rfd] 1 "replica acknowledged all writes"
   assert_eq [redis_command $rfd DEBUG DIGEST-VALUE rl:quota] [redis_command $mfd DEBUG DIGEST-VALUE rl:quota] \
     "Replica replays RL.RULE.SET and RL.ACQUIRE above local quotas"
 
-  foreach key {rl:rates rl:wall} {
+  foreach key {rl:rates rl:wall rl:credit} {
     assert_eq [redis_command $rfd DEBUG DIGEST-VALUE $key] [redis_command $mfd DEBUG DIGEST-VALUE $key] \
       "replicated rate change uses primary timestamp for $key"
   }
+  redis_command $mfd RL.THROTTLE rl:credit 1 60000 2 COST 0 NOW 21000
+  redis_command $mfd RL.RULE.SET rl:credit b TOKEN_BUCKET CAPACITY 2 REFILL 1 PERIOD 60000 NOW 21000
+  assert_eq [AssertReplicaCaughtUp $mfd $rfd] 1 "replica acknowledged restored periods"
+  foreach now {60999 61000} {
+    set peek [redis_command $rfd RL.PEEK rl:credit NOW $now COST default 2 b 2]
+    assert_eq [dict get $peek allowed] [expr {$now == 61000}] "replica recovery at $now"
+  }
+
   set md1 [redis_command $mfd DEBUG DIGEST-VALUE rl:gw]
   set rd1 [redis_command $rfd DEBUG DIGEST-VALUE rl:gw]
   assert_eq $rd1 $md1 "Master and Replica DEBUG DIGEST match for composite rl:gw (incl. SLIDING_WINDOW, ADJUST, eviction-only SETTLE, failing RENEW)"

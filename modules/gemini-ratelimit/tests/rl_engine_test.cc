@@ -872,3 +872,171 @@ TEST(RlEngineTest, OnlyLegacyReplayMayChargeAnUnreservedRule) {
   EXPECT_EQ(lim.ActiveLeaseCount(), 0u);
   EXPECT_EQ(lim.Inspect(1000)[1].remaining, 8);
 }
+
+TEST(RlEngineTest, RoundTripPeriodsAdmitExactlyAtTheRecoveryBoundary) {
+  struct Scenario {
+    int64_t slow, fast, switch_at;
+  };
+  for (auto [slow, fast, start] : {Scenario{86400000, 1, 80000}, Scenario{60000, 1000, 20000},
+                                   Scenario{60000, 1000, 30000}}) {
+    SCOPED_TRACE(start);
+    QuotaLimiter lim;
+    RuleEvalResult gcra;
+    AcquireResult bucket;
+    ASSERT_EQ(lim.Throttle(1, slow, 2, 2, 0, &gcra), RlErr::kOk);
+    ASSERT_TRUE(gcra.allowed);
+    ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 2, 1, slow)), RlErr::kOk);
+    ASSERT_EQ(lim.Acquire({{"b", 2}}, "", 0, 0, false, {}, &bucket), RlErr::kOk);
+    ASSERT_TRUE(bucket.allowed);
+
+    ASSERT_EQ(lim.Throttle(1, fast, 2, 0, start, &gcra), RlErr::kOk);
+    ASSERT_TRUE(gcra.allowed);
+    ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 2, 1, fast), 2, start), RlErr::kOk);
+    for (const auto& r : lim.Rules()) {
+      EXPECT_EQ(r.state.fractional_credit.numerator != 0, start != 30000);
+    }
+    ASSERT_EQ(lim.Throttle(1, slow, 2, 0, start + fast, &gcra), RlErr::kOk);
+    ASSERT_TRUE(gcra.allowed);
+    ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 2, 1, slow), 2, start + fast), RlErr::kOk);
+    const int64_t ready = slow + fast;
+    for (auto& info : lim.Inspect(start + fast)) EXPECT_EQ(info.reset_after_ms, slow - start);
+
+    ASSERT_EQ(lim.Throttle(1, slow, 2, 2, ready - 1, &gcra), RlErr::kOk);
+    ASSERT_EQ(lim.Acquire({{"b", 2}}, "", 0, ready - 1, false, {}, &bucket), RlErr::kOk);
+    EXPECT_FALSE(gcra.allowed);
+    EXPECT_FALSE(bucket.allowed);
+    EXPECT_EQ(gcra.retry_after_ms, 1);
+    EXPECT_EQ(bucket.retry_after_ms, 1);
+    ASSERT_EQ(lim.Throttle(1, slow, 2, 2, ready, &gcra), RlErr::kOk);
+    ASSERT_EQ(lim.Acquire({{"b", 2}}, "", 0, ready, false, {}, &bucket), RlErr::kOk);
+    EXPECT_TRUE(gcra.allowed);
+    EXPECT_TRUE(bucket.allowed);
+    EXPECT_EQ(gcra.remaining, 0);
+    EXPECT_EQ(bucket.rules[0].remaining, 0);
+  }
+}
+
+TEST(RlEngineTest, FractionalCreditSurvivesDebitsRefundsAndRepeatedChanges) {
+  for (bool settle : {true, false}) {
+    QuotaLimiter lim;
+    ASSERT_EQ(lim.SetRule(MakeGcra("g", 1, 60000, 5)), RlErr::kOk);
+    ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 5, 1, 60000)), RlErr::kOk);
+    AcquireResult acq;
+    ASSERT_EQ(lim.Acquire({{"g", 2}, {"b", 2}}, "", 0, 0, false, {}, &acq), RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+    for (auto period : {1000, 7, 11, 13, 1000}) {
+      ASSERT_EQ(lim.SetRule(MakeGcra("g", 1, period, 5), 2, 20000), RlErr::kOk);
+      ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 5, 1, period), 2, 20000), RlErr::kOk);
+    }
+    ASSERT_EQ(lim.Acquire({{"g", 2}, {"b", 2}}, "L", 1000, 20000, false, {}, &acq), RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+    SettleResult result;
+    if (settle) {
+      ASSERT_EQ(lim.Settle("L", SettleMode::kAdjust, {{"g", -2}, {"b", -2}}, 20000, &result), RlErr::kOk);
+    } else {
+      ASSERT_EQ(lim.Release("L", true, 20000, &result), RlErr::kOk);
+    }
+    ASSERT_EQ(result.adjustments.size(), 2u);
+    for (const auto& item : result.adjustments) EXPECT_EQ(item.delta, -2);
+    for (const auto& r : lim.Rules()) EXPECT_NE(r.state.fractional_credit.numerator, 0);
+    ASSERT_EQ(lim.SetRule(MakeGcra("g", 1, 60000, 5), 2, 21000), RlErr::kOk);
+    ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 5, 1, 60000), 2, 21000), RlErr::kOk);
+    for (const auto& r : lim.Rules()) EXPECT_EQ(r.state.fractional_credit, FractionalCredit{});
+    ASSERT_EQ(lim.Acquire({{"g", 5}, {"b", 5}}, "", 0, 61000, false, {}, &acq), RlErr::kOk);
+    EXPECT_TRUE(acq.allowed);
+  }
+}
+
+TEST(RlEngineTest, FractionalCreditClearsOnRecoveryAndBalanceClamps) {
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeGcra("g", 1, 60000, 5)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 5, 1, 60000, 3)), RlErr::kOk);
+  AcquireResult acq;
+  ASSERT_EQ(lim.Acquire({{"g", 1}, {"b", 1}}, "", 0, 0, false, {}, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeGcra("g", 1, 1000, 5), 2, 20000), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 5, 1, 1000, 3), 2, 20000), RlErr::kOk);
+  for (const auto& r : lim.Rules()) ASSERT_NE(r.state.fractional_credit.numerator, 0);
+  auto clamped = lim;
+  ASSERT_EQ(clamped.SetRule(MakeTokenBucket("b", 3, 1, 1000, 3), 2, 20000), RlErr::kOk);
+  EXPECT_EQ(clamped.Rules()[1].state.fractional_credit, FractionalCredit{});
+  EXPECT_EQ(clamped.Rules()[1].state.refill_remainder, 0);
+  auto debt = lim;
+  ASSERT_EQ(debt.Acquire({{"b", 1}}, "debt", 1000, 20000, false, {}, &acq), RlErr::kOk);
+  SettleResult result;
+  ASSERT_EQ(debt.Settle("debt", SettleMode::kAdjust, {{"b", 6}}, 20000, &result), RlErr::kOk);
+  ASSERT_NE(debt.Rules()[1].state.fractional_credit.numerator, 0);
+  ASSERT_EQ(debt.SetRule(MakeTokenBucket("b", 5, 1, 1000, 1), 2, 20000), RlErr::kOk);
+  EXPECT_EQ(debt.Rules()[1].state.fractional_credit, FractionalCredit{});
+  EXPECT_EQ(debt.Rules()[1].state.refill_remainder, 0);
+  EXPECT_EQ(debt.Inspect(20000)[1].debt, 1);
+  ASSERT_EQ(lim.Acquire({{"g", 5}, {"b", 5}}, "", 0, 20667, false, {}, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+  for (const auto& r : lim.Rules()) EXPECT_EQ(r.state.fractional_credit, FractionalCredit{});
+}
+
+TEST(RlEngineTest, RefundsRespectSubTickCreditAtWholeUnitBoundaries) {
+  Rule gcra{MakeGcra("g", 1, 1000, 3), {}};
+  Rule bucket{MakeTokenBucket("b", 3, 1, 1000), {}};
+  gcra.state.initialized = bucket.state.initialized = true;
+  gcra.state.tat_us = 1000000;
+  bucket.state.tokens_scaled = 2 * kTokenScale;
+  gcra.state.fractional_credit = bucket.state.fractional_credit = {1, 3};
+  LeaseRecord lease{"x", 0, 1000, 1, {{"g", 1, false}, {"b", 1, false}}};
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.RestoreState({gcra, bucket}, {lease}, 2), RlErr::kOk);
+  SettleResult refund;
+  ASSERT_EQ(lim.Release("x", true, 0, &refund), RlErr::kOk);
+  ASSERT_EQ(refund.adjustments.size(), 2u);
+  for (const auto& item : refund.adjustments) EXPECT_EQ(item.delta, 0);
+  for (const auto& r : lim.Rules()) EXPECT_NE(r.state.fractional_credit.numerator, 0);
+}
+
+TEST(RlEngineTest, UnrepresentablePeriodChangeLeavesPriorStateAndLeasesUntouched) {
+  constexpr int64_t a = 4000000007LL, b = 4000000009LL;
+  QuotaLimiter lim;
+  ASSERT_EQ(lim.SetRule(MakeGcra("default", 1, a, 2)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 2, 1, a)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("c", 1)), RlErr::kOk);
+  AcquireResult acq;
+  ASSERT_EQ(lim.Acquire({{"default", 2}, {"b", 2}}, "", 0, 0, false, {}, &acq), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeGcra("default", 1, b, 2), 3, 1), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 2, 1, b), 3, 1), RlErr::kOk);
+  ASSERT_EQ(lim.Acquire({{"c", 1}}, "expire", 1, 1, false, {}, &acq), RlErr::kOk);
+  const auto before = lim.Rules();
+  // After 1 ms at each rate, changing to 1 ms requires a denominator a*b.
+  EXPECT_EQ(lim.SetRule(MakeGcra("default", 1, 1, 2), 3, 2), RlErr::kInvalidArg);
+  EXPECT_EQ(lim.SetRule(MakeTokenBucket("b", 2, 1, 1), 3, 2), RlErr::kInvalidArg);
+  RuleEvalResult result;
+  EXPECT_EQ(lim.Throttle(1, 1, 2, 0, 2, &result), RlErr::kInvalidArg);
+  EXPECT_EQ(lim.ActiveLeaseCount(), 1u);
+  for (size_t i = 0; i < before.size(); ++i) {
+    EXPECT_EQ(lim.Rules()[i].config, before[i].config);
+    EXPECT_EQ(lim.Rules()[i].state, before[i].state);
+  }
+  // A change back to a cancels the large factor and must still work.
+  EXPECT_EQ(lim.SetRule(MakeGcra("default", 1, a, 2), 3, 2), RlErr::kOk);
+  EXPECT_EQ(lim.SetRule(MakeTokenBucket("b", 2, 1, a), 3, 2), RlErr::kOk);
+}
+
+TEST(RlEngineTest, NearMaximumPeriodsCancelBeforeNarrowing) {
+  for (auto cfg : {MakeGcra("q", 1, kMaxGcraPeriodMs - 1, 1),
+                   MakeTokenBucket("q", 1, 1, std::numeric_limits<int64_t>::max())}) {
+    QuotaLimiter lim;
+    ASSERT_EQ(lim.SetRule(cfg), RlErr::kOk);
+    AcquireResult result;
+    ASSERT_EQ(lim.Acquire({{"q", 1}}, "", 0, 0, false, {}, &result), RlErr::kOk);
+    ASSERT_TRUE(result.allowed);
+    const auto period = cfg.period_ms;
+    // Both products in the second conversion approach the signed 128-bit
+    // bound in aggregate. With no elapsed time their common factor cancels.
+    for (int64_t offset : {2, 3, 0}) {
+      cfg.period_ms = period - offset;
+      ASSERT_EQ(lim.SetRule(cfg, 1, 1), RlErr::kOk);
+      if (offset == 2) EXPECT_EQ(lim.Rules()[0].state.fractional_credit.denominator, period);
+    }
+    EXPECT_EQ(lim.Rules()[0].state.fractional_credit, FractionalCredit{});
+    EXPECT_EQ(lim.Inspect(1)[0].reset_after_ms, period - 1);
+    EXPECT_EQ(lim.Inspect(period - 1)[0].remaining, 0);
+    EXPECT_EQ(lim.Inspect(period)[0].remaining, 1);
+  }
+}

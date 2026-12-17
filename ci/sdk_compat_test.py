@@ -8,6 +8,7 @@ Usage:
 """
 
 import json
+import math
 import os
 import shutil
 import socket
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import time
 import typing
+from fractions import Fraction
 
 if not hasattr(typing, "Self"):
     typing.Self = typing.Any  # Python 3.10 compat for redis-py 8.x
@@ -488,7 +490,46 @@ def test_graph_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
     assert "GmGraph--" in info_text or "gmgraph--" in info_text.lower()
 
 
+def check_rate_changes(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
+    # Both rules start empty and recover one unit per period. Keep an exact
+    # reference across changes, including a restore while the fast rate is active.
+    def rules(period):
+        return (("b", "TOKEN_BUCKET", "CAPACITY", 2, "REFILL", 1, "PERIOD", period),
+                ("g", "GCRA", "LIMIT", 1, "PERIOD", period, "BURST", 2))
+
+    for slow, fast, switch, duration in (
+        (86_400_000, 1, 80_000, 1),
+        (60_000, 1_000, 20_000, 1_000),
+        (60_000, 1_000, 30_000, 1_000),
+        (997, 31, 111, 17),
+    ):
+        key = f"sdk:rl:change:{switch}:{duration}"
+        b, g = rules(slow)
+        r.execute_command("RL.CREATE", key, "RULE", *b, "RULE", *g)
+        costs = ("COST", "b", 2, "g", 2)
+        initial = r.execute_command("RL.ACQUIRE", key, "NOW", 0, *costs)
+        assert _as_map(initial, protocol)["allowed"] == 1
+        for spec in rules(fast):
+            r.execute_command("RL.RULE.SET", key, *spec, "NOW", switch)
+        restored = key + ":copy"
+        r_raw.restore(restored, 0, r_raw.dump(key))
+        end = switch + duration
+        for spec in rules(slow):
+            r.execute_command("RL.RULE.SET", restored, *spec, "NOW", end)
+        recovered = Fraction(switch, slow) + Fraction(duration, fast)
+        ready = end + math.ceil((2 - recovered) * slow)
+        for now, allowed in ((ready - 1, 0), (ready, 1)):
+            reply = _as_map(r.execute_command("RL.ACQUIRE", restored, "NOW", now, *costs), protocol)
+            assert reply["allowed"] == allowed, (restored, now, reply)
+            assert reply["retry_after_ms"] == ready - now, (restored, now, reply)
+            results = _as_map(reply["rules"], protocol)
+            assert set(results) == {"b", "g"}, results
+            for result in results.values():
+                assert _as_map(result, protocol)["retry_after_ms"] == ready - now, (restored, now, reply)
+
+
 def test_ratelimit_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
+    check_rate_changes(r, r_raw, protocol)
     k = "sdk:rl:1"
     assert r.execute_command(
         "RL.CREATE", k,

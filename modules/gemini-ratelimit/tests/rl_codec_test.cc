@@ -319,3 +319,50 @@ TEST(RlCodecTest, SingleByteChunksAndLegacyOrphanRetirement) {
   EXPECT_EQ(decoded.ActiveLeaseCount(), 0u);
   EXPECT_EQ(decoded.NextLeaseSeq(), 2u);
 }
+
+TEST(RlCodecTest, PeriodCreditPersistsAndChangesCanonicalDigest) {
+  for (const auto& original : {RuleConfig{"g", RuleType::kGcra, 1, 60000, 2},
+                               RuleConfig{"b", RuleType::kTokenBucket, 2, 60000, 0, 1}}) {
+    QuotaLimiter lim;
+    ASSERT_EQ(lim.SetRule(original), RlErr::kOk);
+    AcquireResult result;
+    const std::vector<RuleCost> costs{{std::string(original.name), 2}};
+    ASSERT_EQ(lim.Acquire(costs, "", 0, 0, false, {}, &result), RlErr::kOk);
+    auto fast = original;
+    fast.period_ms = 1000;
+    ASSERT_EQ(lim.SetRule(fast, 1, 20000), RlErr::kOk);
+    const auto& credit = lim.Rules()[0].state.fractional_credit;
+    EXPECT_EQ(credit.numerator, 1);
+    EXPECT_EQ(credit.denominator, 3);
+
+    std::string encoded;
+    EncodeLimiter(lim, &encoded);
+    QuotaLimiter restored;
+    ASSERT_EQ(DecodeLimiter(encoded, &restored), RlErr::kOk);
+    EXPECT_EQ(restored.Rules()[0].state, lim.Rules()[0].state);
+    uint8_t expected[16], digest[16];
+    ComputeCanonicalDigest(lim, expected);
+    ComputeCanonicalDigest(restored, digest);
+    EXPECT_EQ(std::memcmp(expected, digest, sizeof(digest)), 0);
+
+    // The last three v1 state words are the two window counters and active slots.
+    const auto offset = encoded.size() - 4 - 3 * 8;
+    for (auto invalid : {FractionalCredit{0, 3}, FractionalCredit{3, 3}, FractionalCredit{2, 4},
+                         FractionalCredit{1, 0}}) {
+      auto corrupted = encoded;
+      corrupted[offset] = static_cast<char>(invalid.numerator);
+      corrupted[offset + 8] = static_cast<char>(invalid.denominator);
+      EXPECT_EQ(DecodeLimiter(corrupted, &restored), RlErr::kCorruptData);
+      EXPECT_EQ(restored.Rules()[0].state, lim.Rules()[0].state);
+    }
+    encoded.replace(offset, 16, 16, '\0');
+    QuotaLimiter legacy;
+    ASSERT_EQ(DecodeLimiter(encoded, &legacy), RlErr::kOk);
+    EXPECT_EQ(legacy.Rules()[0].state.fractional_credit, FractionalCredit{});
+    ComputeCanonicalDigest(legacy, digest);
+    EXPECT_NE(std::memcmp(expected, digest, sizeof(digest)), 0);
+    ASSERT_EQ(restored.SetRule(original, 1, 21000), RlErr::kOk);
+    ASSERT_EQ(restored.Acquire(costs, "", 0, 61000, false, {}, &result), RlErr::kOk);
+    EXPECT_TRUE(result.allowed);
+  }
+}

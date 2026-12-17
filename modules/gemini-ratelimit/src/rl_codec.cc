@@ -132,6 +132,12 @@ struct Hash128 {
   }
 };
 
+// In GMRL v1 the two window counters were always zero for these algorithms.
+// Keep their wire offsets and the digest unchanged for old (zero-credit) data.
+bool UsesFractionalCredit(RuleType type) {
+  return type == RuleType::kGcra || type == RuleType::kTokenBucket;
+}
+
 void EncodeRecords(const QuotaLimiter& limiter, std::string* out, const ChunkSink& emit) {
   out->clear();
   size_t index = 0, total = 0;
@@ -179,8 +185,9 @@ void EncodeRecords(const QuotaLimiter& limiter, std::string* out, const ChunkSin
     AppendI64(out, r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
     AppendI64(out, r->state.last_refill_ms);
     AppendI64(out, r->state.window_start_ms);
-    AppendI64(out, r->state.prev_count);
-    AppendI64(out, r->state.curr_count);
+    const bool fractional = UsesFractionalCredit(r->config.type);
+    AppendI64(out, fractional ? r->state.fractional_credit.numerator : r->state.prev_count);
+    AppendI64(out, fractional ? r->state.fractional_credit.denominator : r->state.curr_count);
     AppendI64(out, r->state.active_slots);
     flush();
   }
@@ -222,6 +229,10 @@ bool ReadRule(Reader& rd, Rule& r) {
   }
   r.config.type = static_cast<RuleType>(type);
   r.state.initialized = init != 0;
+  if (UsesFractionalCredit(r.config.type)) {
+    r.state.fractional_credit = {r.state.prev_count, r.state.curr_count};
+    r.state.prev_count = r.state.curr_count = 0;
+  }
   if (r.config.type == RuleType::kGcra) {
     r.state.tat_credit = r.state.tokens_scaled;
     r.state.tokens_scaled = 0;
@@ -371,8 +382,9 @@ void ComputeCanonicalDigest(const QuotaLimiter& limiter, uint8_t out_digest[16])
     h.UpdateI64(r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
     h.UpdateI64(r->state.last_refill_ms);
     h.UpdateI64(r->state.window_start_ms);
-    h.UpdateI64(r->state.prev_count);
-    h.UpdateI64(r->state.curr_count);
+    const bool fractional = UsesFractionalCredit(r->config.type);
+    h.UpdateI64(fractional ? r->state.fractional_credit.numerator : r->state.prev_count);
+    h.UpdateI64(fractional ? r->state.fractional_credit.denominator : r->state.curr_count);
     h.UpdateI64(r->state.active_slots);
   }
 

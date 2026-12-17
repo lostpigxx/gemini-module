@@ -24,7 +24,11 @@ clock can expire leases or advance windows unexpectedly.
 
 - A token bucket first accrues at its old rate. The new capacity and debt ceiling
   then clamp the resulting balance. GCRA carries the outstanding request cost
-  into the new rate. A rate or period change for either algorithm fails while
+  into the new rate. Both algorithms preserve fractional quota across period
+  changes, including a change back to the original period. A period change
+  fails atomically if the extra fractional credit needs a reduced denominator
+  larger than `INT64_MAX`. This can happen after several unrelated periods.
+  A rate or period change for either algorithm fails while
   a live lease reserves a positive cost on that rule. Settle or release those
   leases first, or wait for expiry. This also applies to the `default` rule
   configured by `RL.THROTTLE`.
@@ -59,7 +63,6 @@ clock can expire leases or advance windows unexpectedly.
   or previous. Older windows receive no refund. GCRA and token buckets deduct
   elapsed recovery, rounding the refundable amount down to whole units.
   Token buckets carry fractional refill credit across writes until full.
-  Changing the period rounds that credit down to the new denominator.
   GCRA charges that would overflow signed 64-bit microsecond arrival times
   fail atomically, including during settlement.
 - `RL.RENEW key <lease_id> TTL <ms> [NOW <ms>]`
@@ -103,8 +106,10 @@ counts as a change even if a requested lease is missing.
 
 ## Upgrading existing data
 
-RDB and rewritten AOF values retain the GMRL v1 layout. Existing token buckets
-start with zero fractional carry. Legacy leases with no entries are retired
+RDB and rewritten AOF values retain the GMRL v1 layout. The two unused window
+counter fields in GCRA and token bucket records now hold fractional credit from
+period changes. Legacy zeroes mean no extra credit. Existing token refill
+remainders are preserved. Legacy leases with no entries are retired
 during restore. The replay path accepts older `RL.RULE.SET` commands without
 timestamps and older settlements charging a previously unreserved rule.
 
@@ -115,7 +120,7 @@ rounding, out-of-range timestamps and rate changes through `RL.THROTTLE`.
 Replaying such commands under the new rules can change their effects. Verify
 key digests and active lease counts after loading. Upgrade replicas before
 sending new `RL.RULE.SET ... NOW` writes. Older modules cannot apply the new
-syntax or account for fractional refill credit.
+syntax or account for fractional credit across period changes.
 
 ## Example: AI Gateway LLM Request Lifecycle
 

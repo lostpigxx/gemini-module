@@ -5,6 +5,7 @@
 #include <iterator>
 #include <limits>
 #include <new>
+#include <numeric>
 #include <unordered_set>
 
 #include "rm_alloc.h"
@@ -55,6 +56,9 @@ struct GcraClock {
 
   void Store(__int128 tat, RuleState* state) const {
     tat = std::clamp(tat, now, static_cast<__int128>(std::numeric_limits<int64_t>::max()) * limit);
+    // All fixed-period advances are whole ticks. The sub-tick credit
+    // survives until the previous debt has fully elapsed or been refunded.
+    if (base == now || tat == now) state->fractional_credit = {};
     state->tat_us = static_cast<int64_t>(tat / limit + (tat % limit > 0));
     state->tat_credit = static_cast<int64_t>(static_cast<__int128>(state->tat_us) * limit - tat);
     state->initialized = true;
@@ -65,19 +69,57 @@ bool FitsMicros(int64_t ms) {
   return ms >= std::numeric_limits<int64_t>::min() / 1000 && ms <= std::numeric_limits<int64_t>::max() / 1000;
 }
 
-// Preserve outstanding cost, including fractional units, at the instant of
-// a rate change. Divide before multiplying to avoid a third 64-bit factor.
+// Convert (whole + n/d) * to / from exactly, where whole < from.
+// Split the integral product before incorporating d. Each remaining
+// product uses two nonnegative int64 values, and their sum fits in int128.
+bool ConvertCredit(int64_t from, int64_t to, int64_t& whole, FractionalCredit& credit) {
+  if (from == to) return true;
+  const __int128 product = static_cast<__int128>(whole) * to;
+  const __int128 d = credit.denominator ? credit.denominator : 1;
+  const __int128 tail = product % from * d + static_cast<__int128>(credit.numerator) * to;
+  const __int128 denominator = from * d;
+  const __int128 numerator = tail % denominator;
+  FractionalCredit result;
+  if (numerator != 0) {
+    // std::gcd need not support __int128 in strict C++20 mode.
+    auto divisor = denominator;
+    auto remainder = numerator;
+    while (remainder != 0) {
+      const auto next = divisor % remainder;
+      divisor = remainder;
+      remainder = next;
+    }
+    if (denominator / divisor > std::numeric_limits<int64_t>::max()) return false;
+    result = {static_cast<int64_t>(numerator / divisor), static_cast<int64_t>(denominator / divisor)};
+  }
+  whole = static_cast<int64_t>(product / from + tail / denominator);
+  credit = result;
+  return true;
+}
+
 RlErr RepriceGcra(Rule* rule, const RuleConfig& cfg, int64_t now_ms) {
   if (!FitsMicros(now_ms)) return RlErr::kInvalidArg;
   const GcraClock old(*rule, now_ms);
   const GcraClock next(Rule{cfg, {}}, now_ms);
   const auto outstanding = old.base - old.now;
-  const auto units = outstanding / old.interval;
-  const auto fraction = (outstanding % old.interval) * next.interval;
-  const auto tail = fraction / old.interval + (fraction % old.interval != 0);
+  if (outstanding == 0) {
+    next.Store(next.now, &rule->state);
+    return RlErr::kOk;
+  }
+
+  // Split into whole requests and a final (possibly full) request.
+  // Scale the unused part of that last request, including sub-tick credit.
+  const auto units = (outstanding - 1) / old.interval;
+  int64_t unused = static_cast<int64_t>(old.interval - 1 - (outstanding - 1) % old.interval);
+  auto credit = rule->state.fractional_credit;
+  if (!ConvertCredit(static_cast<int64_t>(old.interval), static_cast<int64_t>(next.interval), unused, credit)) {
+    return RlErr::kInvalidArg;
+  }
+  const auto tail = next.interval - unused;
   const auto room = static_cast<__int128>(std::numeric_limits<int64_t>::max()) * cfg.limit - next.now;
   if (tail > room || units > (room - tail) / next.interval) return RlErr::kInvalidArg;
   next.Store(next.now + units * next.interval + tail, &rule->state);
+  rule->state.fractional_credit = credit;
   return RlErr::kOk;
 }
 
@@ -122,6 +164,7 @@ void RefillTokenBucket(const RuleConfig& cfg, RuleState* state, int64_t now_ms) 
     state->tokens_scaled = cap;
     state->last_refill_ms = now_ms;
     state->refill_remainder = 0;
+    state->fractional_credit = {};
     return;
   }
   if (now_ms <= state->last_refill_ms) return;
@@ -133,6 +176,7 @@ void RefillTokenBucket(const RuleConfig& cfg, RuleState* state, int64_t now_ms) 
   const auto balance = state->tokens_scaled + numerator / cfg.period_ms;
   state->tokens_scaled = static_cast<int64_t>(std::min<__int128>(cap, balance));
   state->refill_remainder = balance >= cap ? 0 : static_cast<int64_t>(numerator % cfg.period_ms);
+  if (balance >= cap) state->fractional_credit = {};
   state->last_refill_ms = now_ms;
 }
 
@@ -233,11 +277,14 @@ RlErr QuotaLimiter::PrepareUpdate(Rule* rule, const RuleConfig& cfg, std::option
     }
     if (cfg.type == RuleType::kTokenBucket) {
       if (now_ms) RefillTokenBucket(old, &state, *now_ms);
-      state.refill_remainder = static_cast<int64_t>(static_cast<__int128>(state.refill_remainder) *
-                                                    cfg.period_ms / old.period_ms);
       const auto cap = cfg.limit * kTokenScale;
       const auto floor = -cfg.max_debt * kTokenScale;
-      if (state.tokens_scaled >= cap || state.tokens_scaled < floor) state.refill_remainder = 0;
+      if (state.tokens_scaled >= cap || state.tokens_scaled < floor) {
+        state.refill_remainder = 0;
+        state.fractional_credit = {};
+      } else if (!ConvertCredit(old.period_ms, cfg.period_ms, state.refill_remainder, state.fractional_credit)) {
+        return RlErr::kInvalidArg;
+      }
       state.tokens_scaled = std::clamp(state.tokens_scaled, floor, cap);
     } else if (!now_ms && cfg.type == RuleType::kGcra) {
       // Older command AOFs had no update timestamp. Replay their original TAT scaling.
@@ -745,7 +792,9 @@ int64_t QuotaLimiter::ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms,
     case RuleType::kGcra: {
       const GcraClock clock(*rule, now_ms);
       const auto max_tat = static_cast<__int128>(std::numeric_limits<int64_t>::max()) * clock.limit;
-      delta = std::clamp(delta, ClampI64((clock.now - clock.base) / clock.interval),
+      auto outstanding = clock.base - clock.now;
+      if (outstanding > 0 && rule->state.fractional_credit.numerator) --outstanding;
+      delta = std::clamp(delta, ClampI64(-outstanding / clock.interval),
                          ClampI64((max_tat - clock.base) / clock.interval));
       const auto tat = clock.base + delta * clock.interval;
       clock.Store(tat, &rule->state);
@@ -758,11 +807,16 @@ int64_t QuotaLimiter::ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms,
       const __int128 cur_scaled = rule->state.tokens_scaled;
       __int128 cap_scaled = static_cast<__int128>(cfg.limit) * kTokenScale;
       __int128 min_scaled = -static_cast<__int128>(cfg.max_debt) * kTokenScale;
-      delta = std::clamp(delta, ClampI64((cur_scaled - cap_scaled) / kTokenScale),
+      auto space = cap_scaled - cur_scaled;
+      if (space > 0 && (rule->state.refill_remainder || rule->state.fractional_credit.numerator)) --space;
+      delta = std::clamp(delta, ClampI64(-space / kTokenScale),
                          ClampI64((cur_scaled - min_scaled) / kTokenScale));
       const auto target = cur_scaled - static_cast<__int128>(delta) * kTokenScale;
       rule->state.tokens_scaled = ClampI64(target);
-      if (target == cap_scaled) rule->state.refill_remainder = 0;
+      if (target == cap_scaled) {
+        rule->state.refill_remainder = 0;
+        rule->state.fractional_credit = {};
+      }
       *remaining_out = target <= 0 ? 0 : static_cast<int64_t>(target / kTokenScale);
       return delta;
     }
@@ -1032,6 +1086,13 @@ RlErr QuotaLimiter::RestoreState(std::vector<Rule> rules, std::vector<LeaseRecor
   for (const auto& r : rules) {
     if (ValidateRuleConfig(r.config) != RlErr::kOk) return RlErr::kCorruptData;
     if (!seen_rules.insert(r.config.name).second) return RlErr::kCorruptData;
+    const auto& credit = r.state.fractional_credit;
+    if (credit != FractionalCredit{} &&
+        (!r.state.initialized || (r.config.type != RuleType::kGcra && r.config.type != RuleType::kTokenBucket) ||
+         credit.numerator <= 0 || credit.numerator >= credit.denominator ||
+         std::gcd(credit.numerator, credit.denominator) != 1)) {
+      return RlErr::kCorruptData;
+    }
     if (r.state.active_slots < 0 || r.state.prev_count < 0 || r.state.curr_count < 0) {
       return RlErr::kCorruptData;
     }
