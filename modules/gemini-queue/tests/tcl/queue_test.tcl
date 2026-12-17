@@ -143,6 +143,13 @@ proc assert_true {cond {msg ""}} {
   }
 }
 
+proc check_persistence_metric {fd field} {
+  set pattern [format {%s:([0-9]+)} $field]
+  assert_true {[regexp $pattern [redis_command $fd INFO persistence] -> server_count]} "server $field exists"
+  assert_true {[regexp $pattern [redis_command $fd INFO GeminiQueue] -> module_count]} "module $field exists"
+  assert_true {$server_count > 0 && $module_count == $server_count} "$field matches the server"
+}
+
 set mod_path [expr {[llength $argv] >= 1 ? [lindex $argv 0] : "./build/gemini_queue.so"}]
 set mod_path [file normalize $mod_path]
 set bin [find_redis_bin]
@@ -374,6 +381,7 @@ test_assert "Q.DEQUEUE BLOCK timeout, ENQUEUE/ACK/Timer wakeups, and MULTI non-b
   set woken [lindex [redis_read_reply_typed $fd_wait] 1]
   assert_eq [llength $woken] 1 "woken by ENQUEUE"
   assert_eq [kv_get [lindex $woken 0] id] "blk1" "got blk1"
+  assert_true {[kv_get [lindex $woken 0] lease_id] > 1} "blocked delivery seeds the lease sequence"
 
   # Wakeup via DAG Q.ACK unblocking child
   redis_command $fd Q.ENQUEUE q_blk "child_payload" ID blk_child DEPENDS_ON 1 blk1
@@ -423,8 +431,25 @@ test_assert "RDB SAVE and restart recovery with DEBUG DIGEST parity" {
   set dp [redis_command $fd Q.DEQUEUE q_persist]
   redis_command $fd Q.ACK q_persist P1 LEASE [kv_get [lindex $dp 0] lease_id] RESULT "outP1"
 
+  # Creating z before a makes a lexicographic restore distinguishable from creation order.
+  redis_command $fd Q.ENQUEUE q_fifo p ID P
+  redis_command $fd Q.ENQUEUE q_fifo p ID T
+  foreach id {z a} {
+    redis_command $fd Q.ENQUEUE q_fifo c ID $id DEPENDS_ON 2 P T
+  }
+  redis_command $fd Q.DEQUEUE q_fifo
+  redis_command $fd Q.ACK q_fifo P
   set pre_digest [redis_command $fd DEBUG DIGEST-VALUE q_persist]
+  redis_command $fd BGSAVE
+  for {set retry 0} {$retry < 150} {incr retry} {
+    set persistence [redis_command $fd INFO persistence]
+    if {[string match "*rdb_bgsave_in_progress:0*" $persistence]} break
+    after 20
+  }
+  assert_true {$retry < 150 && [string match "*rdb_last_bgsave_status:ok*" $persistence]} "BGSAVE finished"
+  check_persistence_metric $fd rdb_saves
   assert_eq [redis_command $fd SAVE] "OK" "RDB SAVE"
+  check_persistence_metric $fd rdb_saves
   close $fd
   stop_server $pid
 
@@ -433,6 +458,11 @@ test_assert "RDB SAVE and restart recovery with DEBUG DIGEST parity" {
   set post_digest [redis_command $fd DEBUG DIGEST-VALUE q_persist]
   assert_eq $post_digest $pre_digest "digest preserved after RDB reload"
   assert_eq [kv_get [redis_command $fd Q.GET q_persist P1] result] "outP1" "result preserved"
+  redis_command $fd Q.DEQUEUE q_fifo
+  redis_command $fd Q.ACK q_fifo T
+  set children [redis_command $fd Q.DEQUEUE q_fifo COUNT 2]
+  assert_eq [kv_get [lindex $children 0] id] z "FIFO after restore"
+  assert_eq [kv_get [lindex $children 1] id] a "second child after restore"
 }
 
 # 10. Pure-command multi-chunk AOF BGREWRITEAOF (Q.LOADCHUNK >64 KB, aof-use-rdb-preamble=no) + Restart
@@ -449,6 +479,16 @@ test_assert "Pure-command multi-chunk BGREWRITEAOF (>64 KB Q.LOADCHUNK) and AOF 
   source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
   WaitForAof $fd 3000
   assert_eq [RewriteAof $fd 3000] "Background append only file rewriting started" "bgrewriteaof"
+  check_persistence_metric $fd aof_rewrites
+  # Appended commands use the propagated lease seed and dependency replay policy.
+  set base 4000000000000
+  redis_command $fd Q.ENQUEUE q_incr root ID P NOW $base
+  redis_command $fd Q.ENQUEUE q_incr child ID C DEPENDS_ON 1 P NOW $base
+  set dj [lindex [redis_command $fd Q.DEQUEUE q_incr NOW $base] 0]
+  redis_command $fd Q.NACK q_incr P LEASE [kv_get $dj lease_id] DEAD NOW $base
+  assert_eq [redis_command $fd Q.DLQ.REPLAY q_incr COUNT 2 NOW $base] 2
+  set d2 [lindex [redis_command $fd Q.DEQUEUE q_incr LEASE_TTL 60000 NOW $base] 0]
+  set incr_digest [redis_command $fd DEBUG DIGEST-VALUE q_incr]
   close $fd
   stop_server $pid
   assert_aof_chunks $tmpdir Q.LOADCHUNK q_big_aof 2
@@ -460,6 +500,9 @@ test_assert "Pure-command multi-chunk BGREWRITEAOF (>64 KB Q.LOADCHUNK) and AOF 
   assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_big_aof] $pre_digest "multi-chunk >64KB digest preserved after pure AOF reload"
   assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_persist] $pre_persist_digest "q_persist digest preserved after pure AOF reload"
   assert_eq [kv_get [redis_command $fd Q.INFO q_big_aof] ready] 100 "all 100 jobs restored from multi-chunk AOF"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE q_incr] $incr_digest "incremental AOF replay digest"
+  assert_eq [kv_get [redis_command $fd Q.GET q_incr C] pending_deps] 1 "incremental AOF restored DAG"
+  assert_eq [redis_command $fd Q.RENEW q_incr P LEASE [kv_get $d2 lease_id] NOW [expr {$base+1}]] [expr {$base+60001}]
   set mod_info [redis_command $fd INFO GeminiQueue]
   assert_true {[regexp {loadchunks_executed:([0-9]+)} $mod_info -> lc] && $lc >= 2} "multi-chunk Q.LOADCHUNK executed on AOF reload"
 }
@@ -1065,6 +1108,112 @@ test_assert "Round-8 regression: FreeSlot reclaims payload/field heap memory acr
   set after_del_p [get_used_memory $fd]
   set drop_paths [expr {$before_del_p - $after_del_p}]
   assert_true {$drop_paths < 1048576} "ACK+DLQ.PURGE empty queue DEL drop is small ($drop_paths < 1MiB)"
+}
+
+test_assert "Issue #108 command arity aborts transactions and restore arguments are internal" {
+  foreach {name arity args} {Q.ENQUEUE -3 {q_tx} Q.PAUSE 2 {q_tx extra} Q.LOADCHUNK 5 {q_tx}} {
+    set info [lindex [redis_command $fd COMMAND INFO $name] 0]
+    assert_eq [lindex $info 1] $arity "$name arity"
+    redis_command $fd MULTI
+    redis_command $fd SET q_tx_side 1
+    set rejected [catch {redis_command $fd $name {*}$args}]
+    set aborted [catch {redis_command $fd EXEC} msg]
+    assert_true {$rejected && $aborted && [string match "EXECABORT*" $msg]} "$name aborts at queue time"
+    assert_eq [redis_command $fd EXISTS q_tx_side] 0 "no side effects"
+  }
+  set other [redis_connect 127.0.0.1 $port]
+  foreach conn [list $fd $other] {
+    assert_true {[catch {redis_command $conn Q.LOADCHUNK q_tx 0 2 data} msg] && [string match "*reserved*" $msg]}
+    assert_true {[catch {redis_command $conn Q.DEQUEUE q_tx LEASE_SEED 1}]}
+    assert_true {[catch {redis_command $conn Q.DLQ.REPLAY q_tx CHECK_DEPS}]}
+  }
+  close $other
+  assert_eq [redis_command $fd EXISTS q_tx] 0
+}
+
+test_assert "Issue #108 WATCH ignores no-ops and expired leases, and observes real writes" {
+  proc watched_exec {fd} {
+    redis_command $fd MULTI
+    redis_command $fd PING
+    return [redis_command $fd EXEC]
+  }
+  set other [redis_connect 127.0.0.1 $port]
+  redis_command $fd WATCH q_watch
+  redis_command $other Q.DEQUEUE q_watch
+  redis_command $other Q.TICK q_watch
+  assert_eq [watched_exec $fd] PONG "missing queue"
+  set t 4000000000000
+  redis_command $fd Q.ENQUEUE q_watch payload ID j KEEP_COMPLETED 0 NOW $t
+  redis_command $fd WATCH q_watch
+  redis_command $other Q.RESUME q_watch
+  redis_command $other Q.DLQ.PURGE q_watch
+  redis_command $other Q.TICK q_watch NOW $t
+  assert_true {[catch {redis_command $other Q.ACK q_watch missing NOW $t}]}
+  assert_eq [watched_exec $fd] PONG "no-op on existing queue"
+  redis_command $fd WATCH q_watch
+  set j [lindex [redis_command $other Q.DEQUEUE q_watch LEASE_TTL 200 NOW $t] 0]
+  set lid [kv_get $j lease_id]
+  assert_eq [watched_exec $fd] "(nil)" "successful dequeue"
+  redis_command $fd WATCH q_watch
+  foreach cmd {Q.ACK Q.NACK Q.RENEW} {
+    assert_true {[catch {redis_command $other $cmd q_watch j LEASE $lid NOW [expr {$t + 200}]} msg] &&
+                 $msg eq "ERR lease expired"} "$cmd rejects deadline"
+  }
+  assert_eq [watched_exec $fd] PONG "rejected leases"
+  redis_command $fd WATCH q_watch
+  redis_command $other Q.ACK q_watch j LEASE $lid NOW [expr {$t + 199}]
+  assert_eq [watched_exec $fd] "(nil)" "successful ACK"
+  redis_command $fd WATCH q_watch
+  redis_command $other Q.DEQUEUE q_watch
+  assert_eq [watched_exec $fd] PONG "retained empty queue"
+  close $other
+}
+
+test_assert "Issue #108 expired queue cannot acknowledge replacement using an old lease" {
+  redis_command $fd Q.ENQUEUE q_epoch old ID same
+  set old [kv_get [lindex [redis_command $fd Q.DEQUEUE q_epoch] 0] lease_id]
+  redis_command $fd PEXPIRE q_epoch 1
+  after 10
+  redis_command $fd Q.ENQUEUE q_epoch new ID same
+  set new [kv_get [lindex [redis_command $fd Q.DEQUEUE q_epoch] 0] lease_id]
+  assert_true {$old != $new && $new > 1 && $new <= 4503599627370496} "independent seed"
+  foreach cmd {Q.ACK Q.NACK Q.RENEW} {
+    assert_true {[catch {redis_command $fd $cmd q_epoch same LEASE $old} msg] && $msg eq "ERR lease id mismatch"}
+  }
+  redis_command $fd Q.ACK q_epoch same LEASE $new
+}
+
+test_assert "Issue #108 forced DAG replay and keyword-named IDs" {
+  redis_command $fd Q.ENQUEUE q_force p ID root
+  foreach name {force child check_deps} {
+    redis_command $fd Q.ENQUEUE q_force c ID $name DEPENDS_ON 1 root
+  }
+  redis_command $fd Q.CANCEL q_force root
+  assert_eq [redis_command $fd Q.DLQ.REPLAY q_force ID force] 0
+  assert_eq [redis_command $fd Q.DLQ.REPLAY q_force FORCE ID child force check_deps] 3
+  assert_eq [kv_get [redis_command $fd Q.INFO q_force] ready] 3
+}
+
+test_assert "Issue #108 lowered retention cap drains dormant queues over bounded timer rounds" {
+  redis_command $fd FLUSHDB
+  redis_command $fd CONFIG SET GeminiQueue.completed-ttl-ms 0
+  redis_command $fd CONFIG SET GeminiQueue.max-completed-per-key 500
+  redis_command $fd CONFIG SET GeminiQueue.tick-interval-ms 20
+  redis_command $fd CONFIG SET GeminiQueue.tick-batch-limit 12
+  for {set i 0} {$i < 90} {incr i} {
+    redis_command $fd Q.ENQUEUE q_cap p ID $i
+    redis_command $fd Q.CANCEL q_cap $i
+  }
+  assert_eq [kv_get [redis_command $fd Q.INFO q_cap] cancelled] 90
+  redis_command $fd COPY q_cap q_cap2
+  redis_command $fd RENAME q_cap2 q_cap3
+  redis_command $fd CONFIG SET GeminiQueue.max-completed-per-key 1
+  for {set retry 0} {$retry < 150} {incr retry} {
+    if {[kv_get [redis_command $fd Q.INFO q_cap] cancelled] == 1 &&
+        [kv_get [redis_command $fd Q.INFO q_cap3] cancelled] == 1} break
+    after 20
+  }
+  assert_true {$retry < 150} "both queues reached cap without new writes"
 }
 
 close $fd

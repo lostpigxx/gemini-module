@@ -71,7 +71,7 @@
 ### 核心能力规划
 - **单 Key 原生状态机**：`PENDING -> DELAYED -> READY -> ACTIVE(带租约) -> COMPLETED / RETRYING / DEAD(DLQ)`。
 - **原生 C++ 索引结构**：延迟小顶堆 / 时间轮、优先级堆、租约超时堆（Visibility Timeout 自动回收僵尸任务）与紧凑载荷表。
-- **DAG 任务依赖**：`Q.ENQUEUE ... DEPENDS_ON jobA jobB`，父任务全部 `ACK` 时 O(1) 递减子任务入度并自动推进就绪，直接服务 AI Agent 多步编排与 ETL Pipeline。
+- **DAG 任务依赖** 通过 `Q.ENQUEUE ... DEPENDS_ON 2 jobA jobB` 声明。每条依赖平均以 O(1) 从未满足集合中删除，父任务全部完成后自动推进子任务。
 - **阻塞消费与死信运维**：基于 `RM_BlockClient` 实现原生 `Q.DEQUEUE ... BLOCK <ms>` 零轮询消费；支持 `Q.NACK` 指数退避重试、幂等 `DEDUP_KEY` 与 `Q.DLQ.REPLAY`。
 
 ### 关键工程点

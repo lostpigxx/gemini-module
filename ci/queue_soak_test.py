@@ -230,7 +230,7 @@ def main():
                         except RespError as exc:
                             # The foreground server shares this host's wall clock.
                             stale = ("ERR job not found", "ERR invalid job state for operation",
-                                     "ERR lease id mismatch")
+                                     "ERR lease id mismatch", "ERR lease expired")
                             if str(exc) not in stale or time.time_ns() // 1000000 < j["lease_expire_at_ms"]:
                                 raise
             except Exception as e:

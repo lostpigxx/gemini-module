@@ -1,4 +1,5 @@
 #include "q_engine.h"
+#include "q_schedule.h"
 
 #include <gtest/gtest.h>
 
@@ -52,6 +53,66 @@ TEST(QueueEngineTest, BasicEnqueueDequeueAckAndResult) {
   EXPECT_EQ(snap.result, "{\"ok\":true}");
   EXPECT_EQ(q.Counts().completed, 1u);
   EXPECT_EQ(q.Counts().active, 0u);
+}
+
+TEST(QueueEngineTest, LeaseSeedDeadlineAndDeliverySpecificRenewal) {
+  auto lim = DefaultLimits();
+  QueueEngine q;
+  EXPECT_TRUE(q.Dequeue(1, "", 0, 100, lim, nullptr, 99).empty());
+  EXPECT_EQ(q.NextLeaseId(), 0u);
+  EnqueueOpts job;
+  job.lease_ttl_ms = 200;
+  ASSERT_EQ(q.Enqueue(job, 100, lim).err, QErr::kOk);
+  auto first = q.Dequeue(1, "", 1000, 100, lim, nullptr, 1234);
+  ASSERT_EQ(first.size(), 1u);
+  EXPECT_EQ(first.front().lease_id, 1235u);
+  int64_t deadline = 0;
+  EXPECT_EQ(q.Renew("j1", 1235, 0, 101, lim, &deadline), QErr::kOk);
+  EXPECT_EQ(deadline, 1101);
+  EXPECT_EQ(q.Renew("j1", 1235, 300, 102, lim, &deadline), QErr::kOk);
+  EXPECT_EQ(deadline, 402);
+  EXPECT_EQ(q.Renew("j1", 1235, 0, 103, lim, &deadline), QErr::kOk);
+  EXPECT_EQ(deadline, 403);
+  EXPECT_EQ(q.Renew("j1", 1235, 0, 102, lim, &deadline), QErr::kOk);
+  EXPECT_EQ(deadline, 403);
+  for (int64_t now : {403, 404}) {
+    EXPECT_EQ(q.Renew("j1", 1235, 0, now, lim, &deadline), QErr::kLeaseExpired);
+    EXPECT_EQ(q.Ack("j1", 1235, true, "", now, lim).err, QErr::kLeaseExpired);
+    EXPECT_EQ(q.Nack("j1", 0, false, "", -1, true, now, lim).err, QErr::kLeaseExpired);
+    EXPECT_EQ(q.Counts().active, 1u);
+  }
+  ASSERT_EQ(q.Nack("j1", 1235, true, "", 0, false, 402, lim).err, QErr::kOk);
+  auto second = q.Dequeue(1, "", 0, 500, lim, nullptr, 7777);
+  ASSERT_EQ(second.size(), 1u);
+  EXPECT_EQ(second.front().lease_id, 1236u);
+  EXPECT_EQ(second.front().lease_expire_at_ms, 700);
+  lim.enforce_lease_deadline = false;  // Restore the original decision from old command AOF.
+  EXPECT_EQ(q.Ack("j1", 1236, true, "", 701, lim).err, QErr::kOk);
+}
+
+TEST(QueueEngineTest, PriorityAppliesToReadySetAfterBoundedPromotion) {
+  auto lim = DefaultLimits();
+  for (int n : {256, 257}) {
+    for (uint32_t count : {1u, 300u}) {
+      QueueEngine q;
+      for (int i = 1; i <= n; ++i) {
+        EnqueueOpts job;
+        job.priority = i == n ? 999 : 0;
+        job.delay_ms = 100;
+        ASSERT_EQ(q.Enqueue(job, 1000, lim).err, QErr::kOk);
+      }
+      auto first = q.Dequeue(count, "", 0, 1100, lim);
+      ASSERT_EQ(first.size(), std::min(count, 256u));
+      EXPECT_EQ(first.front().job_id, n == 256 ? "j256" : "j1");
+      if (count > 1) EXPECT_EQ(first[1].job_id, n == 256 ? "j1" : "j2");
+      if (n == 257) {
+        EXPECT_EQ(q.Counts().delayed, 1u);
+        auto second = q.Dequeue(1, "", 0, 1100, lim);
+        ASSERT_EQ(second.size(), 1u);
+        EXPECT_EQ(second.front().job_id, "j257");
+      }
+    }
+  }
 }
 
 TEST(QueueEngineTest, PriorityAndFifoOrdering) {
@@ -596,6 +657,142 @@ TEST(QueueEngineTest, DlqReplayAndReFailHasNoDuplicatesAndPreservesFifo) {
   EXPECT_EQ(dlq_after[0].job_id, "A");
 }
 
+TEST(QueueEngineTest, ReplayCascadeRestoresLiveParentsAndIgnoresStaleReverseEdges) {
+  auto lim = DefaultLimits();
+  QueueEngine q;
+  EnqueueOpts parent;
+  parent.job_id = "A";
+  ASSERT_EQ(q.Enqueue(parent, 1000, lim).err, QErr::kOk);
+  parent.job_id = "B";
+  ASSERT_EQ(q.Enqueue(parent, 1000, lim).err, QErr::kOk);
+  EnqueueOpts child;
+  child.job_id = "C";
+  child.priority = 99;
+  child.depends_on = {"A", "B"};
+  ASSERT_EQ(q.Enqueue(child, 1000, lim).err, QErr::kOk);
+  for (int i = 0; i < 80; ++i) {
+    EnqueueOpts other;
+    other.depends_on = {"B"};
+    ASSERT_EQ(q.Enqueue(other, 1000, lim).err, QErr::kOk);
+  }
+  auto first = q.Dequeue(1, "", 0, 1000, lim);
+  ASSERT_EQ(first.size(), 1u);
+  ASSERT_EQ(q.Nack("A", first[0].lease_id, true, "", -1, true, 1010, lim).err, QErr::kOk);
+  bool ready = false;
+  EXPECT_EQ(q.DlqReplayByIds({"C"}, 0, 1020, &ready), 0u);
+  EXPECT_EQ(q.DlqReplayCount(2, 0, 1020, &ready), 2u);
+  JobSnapshot snap;
+  ASSERT_TRUE(q.GetJob("B", &snap));
+  ASSERT_EQ(snap.dependents.size(), 81u);
+  EXPECT_EQ(snap.dependents.front(), "C");
+  ASSERT_TRUE(q.GetJob("C", &snap));
+  EXPECT_EQ(snap.pending_deps, 2u);
+  auto roots = q.Dequeue(2, "", 0, 1030, lim);
+  ASSERT_EQ(roots.size(), 2u);
+  EXPECT_EQ(roots[0].job_id, "B");
+  EXPECT_EQ(roots[1].job_id, "A");
+  ASSERT_EQ(q.Ack("B", roots[0].lease_id, true, "", 1040, lim).err, QErr::kOk);
+  ASSERT_TRUE(q.GetJob("C", &snap));
+  EXPECT_EQ(snap.pending_deps, 1u);
+  ASSERT_EQ(q.Ack("A", roots[1].lease_id, true, "", 1050, lim).err, QErr::kOk);
+  ASSERT_TRUE(q.GetJob("C", &snap));
+  EXPECT_EQ(snap.state, JobState::kReady);
+}
+
+TEST(QueueEngineTest, ReplayRejectsMissingOrReusedParentsUnlessForced) {
+  auto lim = DefaultLimits();
+  for (auto policy : {ReplayPolicy::kForce, ReplayPolicy::kLegacy}) {
+    QueueEngine q;
+    EnqueueOpts parent, child;
+    parent.job_id = "P";
+    parent.keep_completed = false;
+    child.depends_on = {"P"};
+    child.job_id = "C";
+    ASSERT_EQ(q.Enqueue(parent, 1000, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Enqueue(child, 1000, lim).err, QErr::kOk);
+    ASSERT_EQ(q.Cancel("P", false, 1001, lim).err, QErr::kOk);
+    EXPECT_EQ(q.DlqReplayCount(1, 0, 1002, nullptr), 0u);
+    ASSERT_EQ(q.Enqueue(parent, 1003, lim).err, QErr::kOk);
+    EXPECT_EQ(q.DlqReplayByIds({"C"}, 0, 1004, nullptr), 0u);
+    EXPECT_EQ(q.DlqReplayByIds({"C"}, 0, 1005, nullptr, policy), 1u);
+  }
+}
+
+TEST(QueueEngineTest, ReplayTtlDedupAllowsSelfAndBlocksNewerOwners) {
+  auto lim = DefaultLimits();
+  for (int64_t ttl : {0, 300}) {
+    QueueEngine q;
+    EnqueueOpts job;
+    job.job_id = "old";
+    job.dedup_key = "same";
+    job.dedup_ttl_ms = 100;
+    ASSERT_EQ(q.Enqueue(job, 1000, lim).err, QErr::kOk);
+    for (int i = 0; i < 2; ++i) {
+      auto first = q.Dequeue(1, "", 0, 1000, lim);
+      ASSERT_EQ(first.size(), 1u);
+      ASSERT_EQ(q.Nack("old", first[0].lease_id, true, "", -1, true, 1000, lim).err, QErr::kOk);
+      if (i == 0) EXPECT_EQ(q.DlqReplayCount(1, 0, 1000, nullptr), 1u);
+    }
+    job.job_id = "new";
+    job.dedup_ttl_ms = ttl;
+    ASSERT_EQ(q.Enqueue(job, 1100, lim).err, QErr::kOk);
+    EXPECT_EQ(q.DlqReplayByIds({"old"}, 0, 1101, nullptr), 0u);
+    EXPECT_EQ(q.DlqReplayCount(1, 0, 1101, nullptr), 0u);
+    EXPECT_EQ(q.DlqReplayByIds({"old"}, 0, 1101, nullptr, ReplayPolicy::kForce), 0u);
+    EXPECT_EQ(q.DlqReplayByIds({"old"}, 0, 1101, nullptr, ReplayPolicy::kLegacy), 1u);
+  }
+}
+
+TEST(QueueEngineTest, IncrementalDlqOperationsRetainFifo) {
+  QueueEngine q;
+  auto lim = DefaultLimits();
+  for (int i = 0; i < 1024; ++i) {
+    ASSERT_EQ(q.Enqueue({}, 1000, lim).err, QErr::kOk);
+    auto d = q.Dequeue(1, "", 0, 1000, lim);
+    ASSERT_EQ(d.size(), 1u);
+    ASSERT_EQ(q.Nack(d[0].job_id, d[0].lease_id, true, "", -1, true, 1000, lim).err, QErr::kOk);
+  }
+  for (int i = 1; i <= 1024; ++i) {
+    std::vector<std::string> ids;
+    if (i % 2) {
+      ASSERT_EQ(q.DlqPurge(1, false, &ids), 1u);
+    } else {
+      ASSERT_EQ(q.DlqReplayCount(1, 0, 1020, nullptr, &ids), 1u);
+    }
+    ASSERT_EQ(ids.size(), 1u);
+    EXPECT_EQ(ids[0], "j" + std::to_string(i));
+  }
+  EXPECT_EQ(q.Counts().dead, 0u);
+  EXPECT_EQ(q.Counts().ready, 512u);
+}
+
+TEST(QueueEngineTest, BlockedDlqHeadKeepsPriorityAfterIncrementalReplay) {
+  QueueEngine q;
+  auto lim = DefaultLimits();
+  EnqueueOpts first;
+  first.job_id = "first";
+  first.dedup_key = "held";
+  ASSERT_EQ(q.Enqueue(first, 1000, lim).err, QErr::kOk);
+  for (int i = 0; i < 1024; ++i) ASSERT_EQ(q.Enqueue({}, 1000, lim).err, QErr::kOk);
+  auto dead = q.Dequeue(1025, "", 0, 1000, lim);
+  ASSERT_EQ(dead.size(), 1025u);
+  for (const auto& job : dead) {
+    ASSERT_EQ(q.Nack(job.job_id, job.lease_id, true, "", -1, true, 1000, lim).err, QErr::kOk);
+  }
+  first.job_id = "owner";
+  ASSERT_EQ(q.Enqueue(first, 1010, lim).err, QErr::kOk);
+  std::vector<std::string> ids;
+  for (int i = 1; i <= 1023; ++i) {
+    ASSERT_EQ(q.DlqReplayCount(1, 0, 1020, nullptr, &ids), 1u);
+    EXPECT_EQ(ids.back(), "j" + std::to_string(i));
+  }
+  ASSERT_EQ(q.Cancel("owner", false, 1030, lim).err, QErr::kOk);
+  ASSERT_EQ(q.DlqReplayCount(1, 0, 1040, nullptr, &ids), 1u);
+  EXPECT_EQ(ids.back(), "first");
+  ASSERT_EQ(q.DlqPurge(1, false, &ids), 1u);
+  EXPECT_EQ(ids.back(), "j1024");
+}
+
 TEST(QueueEngineTest, DlqReplayRestoresLifecycleDedupAndSkipsConflict) {
   QueueEngine q;
   QueueLimits lim = DefaultLimits();
@@ -732,45 +929,61 @@ TEST(QueueEngineTest, LoweredMaxJobsRejectsWhenEvictionInsufficient) {
 }
 
 TEST(QueueEngineTest, TimerRoundRobinCovers1000QueuesIn4Rounds) {
-  TimerRoundRobin rr;
-  std::vector<TrackedQueueId> due;
-  due.reserve(1000);
-  // Insert in reverse order to ensure PrepareOrder canonicalizes deterministically
-  for (int i = 999; i >= 0; --i) {
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "q_%04d", i);
-    due.push_back(TrackedQueueId{0, buf});
-  }
-
+  QueueSchedule schedule;
+  for (int i = 999; i >= 0; --i) schedule.Track({i % 4, "q_" + std::to_string(i)}, 100, 0, 90, 10);
+  EXPECT_TRUE(schedule.Due(99, 256, 10).empty());
   std::set<std::string> covered;
-  constexpr size_t kBudget = 256;
   for (int round = 0; round < 4; ++round) {
-    auto batch = due;
-    size_t start = rr.PrepareOrder(&batch);
-    size_t visited = std::min(kBudget, batch.size());
-    for (size_t s = 0; s < visited; ++s) {
-      covered.insert(batch[(start + s) % batch.size()].key);
+    auto batch = schedule.Due(100 + round, 256, 10);
+    ASSERT_EQ(batch.size(), 256u);
+    for (const auto& key : batch) {
+      covered.insert(key.key);
+      schedule.Track(key, 50, 0, 100 + round, 10);  // Continuously overdue, still eligible next round
     }
-    rr.Advance(batch, start, visited);
-    if (round < 3) {
-      EXPECT_EQ(covered.size(), static_cast<size_t>((round + 1) * kBudget));
-    }
+    schedule.FinishRound(batch, batch.size(), 100 + round, 256);
+    if (round < 3) EXPECT_EQ(covered.size(), static_cast<size_t>((round + 1) * 256));
   }
   EXPECT_EQ(covered.size(), 1000u);
+}
 
-  // Also verify cursor resumes cleanly without skipping when visited queues drop out of due set
-  TimerRoundRobin rr2;
-  std::vector<TrackedQueueId> dynamic_due;
-  for (int i = 0; i < 10; ++i) {
-    dynamic_due.push_back(TrackedQueueId{0, "d_" + std::to_string(i)});
+TEST(QueueEngineTest, OddBudgetSharesExtraWorkAndLeavesUnvisitedKeysFirst) {
+  QueueSchedule schedule;
+  schedule.Track({0, "A"}, 100, 0, 90, 10);
+  schedule.Track({1, "B"}, 100, 0, 90, 10);
+  for (int i = 0; i < 6; ++i) {
+    auto due = schedule.Due(100 + i, 3, 10);
+    ASSERT_EQ(due.size(), 2u);
+    EXPECT_EQ(due[1].key, i % 2 == 0 ? "B" : "A");
+    schedule.FinishRound(due, due.size(), 100 + i, 3);
   }
-  size_t s1 = rr2.PrepareOrder(&dynamic_due);
-  EXPECT_EQ(dynamic_due[s1].key, "d_0");
-  rr2.Advance(dynamic_due, s1, 4);  // visited d_0..d_3
-  // Remove d_0..d_3 from due set
-  std::vector<TrackedQueueId> remaining_due(dynamic_due.begin() + 4, dynamic_due.end());
-  size_t s2 = rr2.PrepareOrder(&remaining_due);
-  EXPECT_EQ(remaining_due[s2].key, "d_4");
+  auto due = schedule.Due(110, 3, 10);
+  schedule.FinishRound(due, 1, 110, 3);  // A single large DAG cascade exhausted the round.
+  auto next = schedule.Due(111, 1, 10);
+  ASSERT_EQ(next.size(), 1u);
+  EXPECT_EQ(next[0].key, "B");
+}
+
+TEST(QueueEngineTest, ScheduleFindsDormantQueuesAfterCapChangeAndTracksSwaps) {
+  const auto never = std::numeric_limits<int64_t>::max();
+  QueueSchedule schedule;
+  schedule.Track({0, "a"}, never, 5, 100, 6);
+  schedule.Track({1, "a"}, 1000, 3, 100, 6);
+  schedule.Track({0, "b"}, 2000, 6, 100, 6);
+  EXPECT_TRUE(schedule.Due(200, 1, 6).empty());
+  schedule.Swap(0, 1);
+  auto first = schedule.Due(200, 1, 1);
+  ASSERT_EQ(first.size(), 1u);
+  EXPECT_EQ(first.front(), (TrackedQueueId{1, "b"}));
+  schedule.Track(first.front(), 2000, 1, 200, 1);
+  auto second = schedule.Due(201, 1, 1);
+  ASSERT_EQ(second.size(), 1u);
+  EXPECT_EQ(second.front(), (TrackedQueueId{1, "a"}));
+  schedule.Clear(1);
+  auto third = schedule.Due(202, 1, 1);
+  ASSERT_EQ(third.size(), 1u);
+  EXPECT_EQ(third.front(), (TrackedQueueId{0, "a"}));
+  schedule.Erase(third.front());
+  EXPECT_TRUE(schedule.Due(2500, 10, 1).empty());
 }
 
 TEST(QueueEngineTest, SingleStepTickDoesNotStarveEarlierOrSameExpiryLeases) {

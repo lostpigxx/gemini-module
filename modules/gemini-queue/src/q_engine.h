@@ -5,6 +5,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "q_types.h"
@@ -45,6 +46,7 @@ struct JobRecord {
 
   uint64_t lease_id = 0;
   int64_t lease_ttl_ms = 0;
+  int64_t active_ttl_ms = 0;  // Per delivery, independent of the next attempt's default.
   int64_t lease_expire_at_ms = 0;
 
   uint32_t pending_deps = 0;
@@ -53,7 +55,7 @@ struct JobRecord {
   bool has_lifecycle_dedup = false;
 
   RmVector<RmString> deps;
-  RmVector<RmString> unresolved_deps;
+  std::unordered_set<RmString, RmStringHash, RmStringEq, RmAllocator<RmString>> unresolved_deps;
   RmVector<SlotRef> dependents;
   uint32_t stale_dependents = 0;
 };
@@ -66,6 +68,8 @@ struct DedupRecord {
   JobState last_known_state = JobState::kCompleted;  // Preserved terminal state when original slot is freed
   RmString job_id;
 };
+
+enum class ReplayPolicy { kRespectDeps, kForce, kLegacy };
 
 struct StateCounts {
   uint32_t pending = 0;
@@ -94,7 +98,8 @@ class QueueEngine {
                         bool force_evict_terminals = false);
 
   std::vector<DequeuedJob> Dequeue(uint32_t count, std::string_view worker_id, int64_t lease_ttl_override_ms,
-                                   int64_t now_ms, const QueueLimits& limits, TickResult* tick_out = nullptr);
+                                   int64_t now_ms, const QueueLimits& limits, TickResult* tick_out = nullptr,
+                                   uint64_t lease_seed = 0);
 
   AckResult Ack(std::string_view job_id, uint64_t lease_id, bool check_lease, std::string_view result_payload,
                 int64_t now_ms, const QueueLimits& limits);
@@ -103,7 +108,8 @@ class QueueEngine {
                   int64_t delay_override_ms, bool force_dead, int64_t now_ms, const QueueLimits& limits);
 
   QErr Renew(std::string_view job_id, uint64_t lease_id, int64_t ttl_override_ms, int64_t now_ms,
-             const QueueLimits& limits, int64_t* new_expire_at_ms, int64_t* effective_ttl_ms = nullptr);
+             const QueueLimits& limits, int64_t* new_expire_at_ms, int64_t* effective_ttl_ms = nullptr,
+             bool* changed = nullptr);
 
   CancelResult Cancel(std::string_view job_id, bool force_active, int64_t now_ms, const QueueLimits& limits);
 
@@ -118,9 +124,10 @@ class QueueEngine {
 
   std::vector<JobSnapshot> DlqList(uint32_t offset, uint32_t count) const;
   uint32_t DlqReplayByIds(const std::vector<std::string>& ids, int64_t delay_ms, int64_t now_ms,
-                          bool* any_became_ready);
+                          bool* any_became_ready, ReplayPolicy policy = ReplayPolicy::kRespectDeps);
   uint32_t DlqReplayCount(uint32_t count, int64_t delay_ms, int64_t now_ms, bool* any_became_ready,
-                          std::vector<std::string>* replayed_ids = nullptr);
+                          std::vector<std::string>* replayed_ids = nullptr,
+                          ReplayPolicy policy = ReplayPolicy::kRespectDeps);
   uint32_t DlqPurge(uint32_t count, bool purge_all = false, std::vector<std::string>* purged_ids = nullptr);
 
   int64_t NextWakeMs() const;
@@ -182,9 +189,13 @@ class QueueEngine {
   size_t ParentDependentsVectorSize(std::string_view job_id) const;
 
  private:
+  static constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
   struct JobSlot {
     bool occupied = false;
     uint32_t gen = 1;
+    // DEAD jobs form a FIFO linked by slot index. Replay by ID removes a node in constant time.
+    uint32_t dlq_prev = kNoSlot;
+    uint32_t dlq_next = kNoSlot;
     JobRecord job;
   };
 
@@ -200,12 +211,6 @@ class QueueEngine {
     uint64_t order_seq = 0;  // Persisted stable tie-breaker (create_seq / lease_id), invariant across RDB/PSYNC
     uint32_t slot_id = 0;
     uint32_t gen = 0;
-  };
-
-  struct DlqEntry {
-    uint32_t slot_id = 0;
-    uint32_t gen = 0;
-    uint64_t dlq_seq = 0;
   };
 
   struct DedupHeapEntry {
@@ -238,11 +243,6 @@ class QueueEngine {
     return slot_id < slots_.size() && slots_[slot_id].occupied && slots_[slot_id].gen == gen;
   }
 
-  bool IsLiveDlqEntry(const DlqEntry& e) const {
-    return IsValidRef(e.slot_id, e.gen) && slots_[e.slot_id].job.state == JobState::kDead &&
-           slots_[e.slot_id].job.dlq_seq == e.dlq_seq;
-  }
-
   uint32_t AllocSlot();
   void FreeSlot(uint32_t slot_id);
   void MaybeShrinkSlots();
@@ -254,20 +254,22 @@ class QueueEngine {
   void PushLease(uint32_t slot_id);
   void PushTerminal(uint32_t slot_id);
   void PushDlq(uint32_t slot_id);
+  void LinkDlqTail(uint32_t slot_id);
+  void UnlinkDlq(uint32_t slot_id);
 
   void MaybeCompactReadyHeap();
   void MaybeCompactDelayHeap();
   void MaybeCompactLeaseHeap();
   void MaybeCompactTerminalHeap();
   void MaybeCompactDedupHeap();
-  void MaybeCompactDlqOrder();
   void CompactParentDependents(uint32_t parent_slot);
   void DetachCancelledChildFromParents(uint32_t child_slot, uint32_t child_gen);
   void RemoveUnresolvedDep(JobRecord& child, const RmString& parent_id);
 
   void ClearLifecycleDedup(uint32_t slot_id);
   bool HasActiveDedupConflict(std::string_view dedup_key, int64_t now_ms) const;
-  bool TryReplayDeadSlot(uint32_t slot_id, int64_t delay_ms, int64_t now_ms, bool* became_ready);
+  bool TryReplayDeadSlot(uint32_t slot_id, int64_t delay_ms, int64_t now_ms, bool* became_ready,
+                         ReplayPolicy policy);
   bool HasEnoughEvictableTerminals(int64_t now_ms, const QueueLimits& limits, uint32_t needed) const;
   void EvictTerminalsIfNeeded(int64_t now_ms, const QueueLimits& limits, uint32_t limit, uint32_t* evicted_out);
   void ExpireDedupEntries(int64_t now_ms, uint32_t limit, uint32_t* expired_out);
@@ -289,7 +291,8 @@ class QueueEngine {
   mutable RmVector<TimeEntry> lease_heap_;
   mutable RmVector<TimeEntry> terminal_heap_;
   mutable RmVector<DedupHeapEntry> dedup_heap_;
-  RmVector<DlqEntry> dlq_order_;
+  uint32_t dlq_head_ = kNoSlot;
+  uint32_t dlq_tail_ = kNoSlot;
 
   StateCounts counts_;
   QueueStats stats_;

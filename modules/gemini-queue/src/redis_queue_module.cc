@@ -15,6 +15,8 @@ using namespace gemini_queue;
 
 namespace {
 
+RedisModuleCtx* g_info_query_ctx = nullptr;
+
 void OnFlushDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t subevent, void* data) {
   if (subevent != REDISMODULE_SUBEVENT_FLUSHDB_START) return;
   auto* fi = static_cast<RedisModuleFlushInfo*>(data);
@@ -31,8 +33,8 @@ void OnSwapDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t /
   }
 }
 
-void OnQueueRdbLoaded(int db_id, const char* key_ptr, size_t key_len, int64_t next_wake_ms) {
-  TrackQueueKey(db_id, std::string_view(key_ptr, key_len), next_wake_ms);
+void OnQueueRdbLoaded(int db_id, const char* key_ptr, size_t key_len, int64_t next_wake_ms, uint32_t terminals) {
+  TrackQueueKey(db_id, std::string_view(key_ptr, key_len), next_wake_ms, terminals);
 }
 
 int OnKeyspaceEvent(RedisModuleCtx* ctx, int /*type*/, const char* event, RedisModuleString* key) {
@@ -44,16 +46,19 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int /*type*/, const char* event, RedisM
 
   if (std::strcmp(event, "del") == 0 || std::strcmp(event, "unlink") == 0 || std::strcmp(event, "expired") == 0 ||
       std::strcmp(event, "evicted") == 0 || std::strcmp(event, "rename_from") == 0 ||
-      std::strcmp(event, "move_from") == 0) {
+      std::strcmp(event, "move_from") == 0 || std::strcmp(event, "set") == 0) {
     UntrackQueueKey(db, std::string_view(kptr, klen));
-  } else if (std::strcmp(event, "rename_to") == 0 || std::strcmp(event, "move_to") == 0) {
+  } else if (std::strcmp(event, "rename_to") == 0 || std::strcmp(event, "move_to") == 0 ||
+             std::strcmp(event, "copy_to") == 0 || std::strcmp(event, "restore") == 0) {
     auto* rkey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, key, REDISMODULE_READ));
     if (RedisModule_KeyType(rkey) == REDISMODULE_KEYTYPE_MODULE &&
         RedisModule_ModuleTypeGetType(rkey) == QueueModuleType) {
       auto* q = static_cast<const QueueEngine*>(RedisModule_ModuleTypeGetValue(rkey));
-      if (q && q->NeedsTimerTick()) {
-        TrackQueueKey(db, std::string_view(kptr, klen), q->NextWakeMs());
+      if (q) {
+        TrackQueueKey(db, std::string_view(kptr, klen), q->NextWakeMs(), q->Counts().TotalTerminal());
       }
+    } else {
+      UntrackQueueKey(db, std::string_view(kptr, klen));
     }
     RedisModule_CloseKey(rkey);
   }
@@ -67,7 +72,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     return REDISMODULE_ERR;
   }
 
-  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | REDISMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
 
   if (RedisModule_RegisterNumericConfig(
           ctx, "max-jobs-per-key", kDefaultMaxJobsPerKey, REDISMODULE_CONFIG_DEFAULT, 1, 10000000,
@@ -180,11 +185,14 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
   RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
 
   RedisModule_SubscribeToKeyspaceEvents(
-      ctx, REDISMODULE_NOTIFY_GENERIC | REDISMODULE_NOTIFY_EXPIRED | REDISMODULE_NOTIFY_EVICTED, OnKeyspaceEvent);
+      ctx, REDISMODULE_NOTIFY_GENERIC | REDISMODULE_NOTIFY_EXPIRED | REDISMODULE_NOTIFY_EVICTED |
+               REDISMODULE_NOTIFY_STRING,
+      OnKeyspaceEvent);
 
   StartQueueTimer(ctx);
 
-  RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
+  g_info_query_ctx = RedisModule_GetDetachedThreadSafeContext(ctx);
+  RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int for_crash_report) {
     const auto& m = GetQueueMetrics();
     RedisModule_InfoAddSection(ictx, "info");
     RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
@@ -210,8 +218,18 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
                                       m.loadchunks_executed.load(std::memory_order_relaxed));
     RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "rdb_saves", m.rdb_saves.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "aof_rewrites", m.aof_rewrites.load(std::memory_order_relaxed));
+    // Background persistence runs in a fork. Only the server's counters are visible in the parent.
+    if (!for_crash_report && g_info_query_ctx && RedisModule_GetServerInfo && RedisModule_FreeServerInfo &&
+        RedisModule_ServerInfoGetFieldUnsigned) {
+      if (auto* info = RedisModule_GetServerInfo(g_info_query_ctx, "persistence")) {
+        for (const char* name : {"rdb_saves", "aof_rewrites"}) {
+          int err = 0;
+          auto value = RedisModule_ServerInfoGetFieldUnsigned(info, name, &err);
+          if (err == REDISMODULE_OK) RedisModule_InfoAddFieldULongLong(ictx, name, value);
+        }
+        RedisModule_FreeServerInfo(g_info_query_ctx, info);
+      }
+    }
   });
 
   RedisModule_Log(ctx, "notice",
@@ -223,3 +241,11 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
 extern "C" int ValkeyModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   return RedisModule_OnLoad(ctx, argv, argc);
 }
+
+extern "C" int RedisModule_OnUnload(RedisModuleCtx*) {
+  if (g_info_query_ctx) RedisModule_FreeThreadSafeContext(g_info_query_ctx);
+  g_info_query_ctx = nullptr;
+  return REDISMODULE_OK;
+}
+
+extern "C" int ValkeyModule_OnUnload(RedisModuleCtx* ctx) { return RedisModule_OnUnload(ctx); }
