@@ -89,17 +89,7 @@ proc wait_for_server {port {timeout_ms 10000}} {
   return 0
 }
 
-proc wait_aof_rewrite_done {fd {timeout_ms 15000}} {
-  set start [clock milliseconds]
-  while {[clock milliseconds] - $start < $timeout_ms} {
-    set pinfo [redis_command $fd INFO persistence]
-    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} {
-      return 1
-    }
-    after 50
-  }
-  error "Timed out waiting for AOF rewrite to finish"
-}
+source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
 
 proc stop_server {pid {timeout_ms 10000}} {
   catch {exec kill $pid}
@@ -306,12 +296,10 @@ set post_digest [redis_command $fd DEBUG DIGEST-VALUE g1]
 assert_eq $post_digest $pre_digest "digest identical after RDB reload"
 
 # 6. Command-based AOF rewrite and G.LOADCHUNK replay
-source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
 redis_command $fd CONFIG SET aof-use-rdb-preamble no
 assert_eq [redis_command $fd CONFIG SET appendonly yes] "OK" "enable AOF"
-wait_aof_rewrite_done $fd
-assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "BGREWRITEAOF"
-wait_aof_rewrite_done $fd
+WaitForAof $fd 15000
+assert_eq [RewriteAof $fd 15000] "Background append only file rewriting started" "BGREWRITEAOF"
 assert_aof_chunks $tmpdir G.LOADCHUNK g1 1
 # Recover the current incremental command after the rewritten base.
 redis_command $fd G.EDGE.ADD chain a b R CREATED_AT 10 AUTOCREATE
@@ -433,9 +421,8 @@ stop_server $rpid
 file delete -force $rtmpdir
 
 # Trigger multi-chunk BGREWRITEAOF on big_g, then issue incremental G.EDGE.SET on EdgeId 598, and restart from AOF
-wait_aof_rewrite_done $fd
-assert_eq [redis_command $fd BGREWRITEAOF] "Background append only file rewriting started" "multi-chunk BGREWRITEAOF"
-wait_aof_rewrite_done $fd
+WaitForAof $fd 15000
+assert_eq [RewriteAof $fd 15000] "Background append only file rewriting started" "multi-chunk BGREWRITEAOF"
 assert_aof_chunks $tmpdir G.LOADCHUNK big_g 2
 assert_eq [redis_command $fd G.EDGE.SET big_g 598 WEIGHT 7.75] "OK" "post-rewrite G.EDGE.SET on EdgeId 598"
 set big_pre_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]

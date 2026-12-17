@@ -22,10 +22,13 @@ import os
 import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
+
+from persistence import bgsave
+from soak_server import SoakServer
+from soak_resp import read_bulk, resp_length, split_header
 
 
 def find_free_port():
@@ -69,8 +72,7 @@ class RespClient:
 
     def _read_reply(self):
         line = self._read_line()
-        prefix = line[:1]
-        payload = line[1:]
+        prefix, payload = split_header(line)
         if prefix == b"+":
             return payload.decode("utf-8", errors="replace")
         if prefix == b"-":
@@ -78,15 +80,7 @@ class RespClient:
         if prefix == b":":
             return int(payload)
         if prefix in (b"$", b"="):
-            n = int(payload)
-            if n < 0:
-                return None
-            data = self._read_exact(n)
-            self._read_exact(2)
-            s = data.decode("utf-8", errors="replace")
-            if prefix == b"=" and len(s) >= 4 and s[3] == ":":
-                return s[4:]
-            return s
+            return read_bulk(prefix, payload, self._read_exact)
         if prefix == b"_":
             return None
         if prefix == b"#":
@@ -94,12 +88,12 @@ class RespClient:
         if prefix == b",":
             return float(payload)
         if prefix in (b"*", b"~"):
-            n = int(payload)
+            n = resp_length(prefix, payload)
             if n < 0:
                 return None
             return [self._read_reply() for _ in range(n)]
         if prefix == b"%":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             out = {}
             for _ in range(n):
                 k = self._read_reply()
@@ -127,6 +121,24 @@ def get_used_memory(cli):
     return 0
 
 
+def negotiate_protocol(cli, protocol):
+    # HELLO is per connection. A fresh socket after RDB reload starts in RESP2.
+    if protocol not in ("auto", "2", "3"):
+        raise ValueError(f"Unknown RESP_PROTOCOL={protocol}")
+    requested = "3" if protocol == "auto" else protocol
+    try:
+        hello = cli.cmd("HELLO", requested)
+    except RuntimeError as exc:
+        if protocol != "auto" or "NOPROTO" not in str(exc):
+            raise
+        return negotiate_protocol(cli, "2")
+    if isinstance(hello, list):
+        hello = dict(zip(hello[::2], hello[1::2]))
+    if hello["proto"] != int(requested):
+        raise RuntimeError(f"Expected RESP{requested}, got {hello!r}")
+    return requested
+
+
 def start_redis(port, tmpdir, module_path, compat):
     cmd = [
         "redis-server",
@@ -139,26 +151,7 @@ def start_redis(port, tmpdir, module_path, compat):
     ]
     if compat:
         cmd.extend(["--geminijson.compat-mode", "yes"])
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    cli = None
-    for _ in range(80):
-        try:
-            cli = RespClient("127.0.0.1", port)
-            if cli.cmd("PING") == "PONG":
-                return proc, cli
-        except Exception:
-            time.sleep(0.1)
-    proc.terminate()
-    raise RuntimeError("redis-server failed to start")
-
-
-def wait_bgsave_done(cli):
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        info = cli.cmd("INFO", "persistence")
-        if "rdb_bgsave_in_progress:0" in info:
-            return
-        time.sleep(0.05)
+    return SoakServer(cmd, port, tmpdir, RespClient, 8, shutdown=True)
 
 
 def make_doc(k, rng):
@@ -186,15 +179,12 @@ def main():
     port = find_free_port()
     tmpdir = tempfile.mkdtemp(prefix="gemini_json_soak_")
 
-    proc, cli = start_redis(port, tmpdir, module_path, compat)
+    server = None
     try:
-        proto_label = "RESP2"
-        if resp_proto != "2":
-            try:
-                cli.cmd("HELLO", "3")
-                proto_label = "RESP3"
-            except Exception:
-                proto_label = "RESP2"
+        server = start_redis(port, tmpdir, module_path, compat)
+        cli = server.client
+        resp_proto = negotiate_protocol(cli, resp_proto)
+        proto_label = f"RESP{resp_proto}"
 
         # Enable activedefrag if supported by this Redis build
         defrag_enabled = False
@@ -246,11 +236,7 @@ def main():
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_bgsave:
-                try:
-                    cli.cmd("BGSAVE")
-                    wait_bgsave_done(cli)
-                except Exception:
-                    pass
+                bgsave(cli, 15)
                 next_bgsave = now + max(8.0, duration / 3.0)
 
             k = rng.randrange(keyspace)
@@ -394,14 +380,11 @@ def main():
 
         # Save RDB, restart Redis, and verify full recovery (including float 1.0 & uint64_t)
         cli.cmd("SAVE")
-        try:
-            cli.cmd("SHUTDOWN", "NOSAVE")
-        except (ConnectionError, OSError):
-            pass
-        cli.close()
-        proc.wait(timeout=5)
-
-        proc, cli = start_redis(port, tmpdir, module_path, compat)
+        server.stop()
+        server = start_redis(port, tmpdir, module_path, compat)
+        cli = server.client
+        negotiate_protocol(cli, resp_proto)
+        print(f"RDB restart negotiated RESP{resp_proto}")
         for key, exp in expected.items():
             raw = cli.cmd("JSON.GET", key, "$")
             got = json.loads(raw)[0]
@@ -414,26 +397,17 @@ def main():
                     raise AssertionError(f"Post-restart uint64_t type lost on {key}")
             checks += 1
 
+        if mem_delta_mb > 24.0:
+            raise AssertionError(f"Excessive memory growth: {mem_delta_mb:.2f} MB > 24.0 MB")
+        server.stop()
         print(
             f"PASS: soak + RDB restart completed ({mode_label}) — ops={ops}, checks={checks}, "
             f"live_keys={len(expected)}, mem_delta={mem_delta_mb:+.2f} MB"
         )
-        if mem_delta_mb > 24.0:
-            raise AssertionError(f"Excessive memory growth: {mem_delta_mb:.2f} MB > 24.0 MB")
         return 0
     finally:
-        if cli:
-            try:
-                cli.cmd("SHUTDOWN", "NOSAVE")
-            except Exception:
-                pass
-            cli.close()
-        if proc:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        if server is not None and server.client is not None:
+            server.abort()
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 

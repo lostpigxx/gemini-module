@@ -46,8 +46,8 @@ def start_redis(port: int, search_so: str, workdir: str, extra_args=None) -> sub
     if extra_args:
         cmd.extend(extra_args)
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.time() + 10.0
-    while time.time() < deadline:
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
         try:
             r = redis.Redis(host="127.0.0.1", port=port, socket_timeout=1.0)
             if r.ping():
@@ -56,6 +56,7 @@ def start_redis(port: int, search_so: str, workdir: str, extra_args=None) -> sub
         except Exception:
             time.sleep(0.05)
     proc.kill()
+    proc.wait()
     raise RuntimeError(f"redis-server failed to start on port {port}")
 
 
@@ -112,17 +113,12 @@ def test_p0_1_fork_deadlock(search_so: str, workdir: str) -> None:
 
         # Trigger 10 consecutive BGSAVEs while async workers hammer FT.SEARCH
         for i in range(10):
-            # Wait if previous BGSAVE is still finishing
-            while True:
-                info = r.info("persistence")
-                if info.get("rdb_bgsave_in_progress", 0) == 0:
-                    break
-                time.sleep(0.02)
             r.bgsave()
-            deadline = time.time() + 5.0
-            while time.time() < deadline:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
                 info = r.info("persistence")
-                if info.get("rdb_bgsave_in_progress", 0) == 0:
+                if info["rdb_bgsave_in_progress"] == 0:
+                    assert info["rdb_last_bgsave_status"] == "ok", info
                     break
                 time.sleep(0.02)
             else:
@@ -132,6 +128,7 @@ def test_p0_1_fork_deadlock(search_so: str, workdir: str) -> None:
         for t in threads:
             t.join(timeout=5.0)
             assert not t.is_alive(), "Worker thread hung!"
+        assert query_count[0] > 0, "No concurrent queries"
         assert not errors, f"Worker errors: {errors}"
         assert r.ping() is True
         print(f"  PASS: 10 consecutive BGSAVEs completed cleanly alongside {query_count[0]} async FT.SEARCH queries")
@@ -169,9 +166,11 @@ def test_p0_2_aof_rewrite_preamble(search_so: str, workdir: str) -> None:
 
         # 4. Run BGREWRITEAOF and wait for completion
         r.bgrewriteaof()
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            if r.info("persistence").get("aof_rewrite_in_progress", 0) == 0:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            info = r.info("persistence")
+            if not info["aof_rewrite_in_progress"] and not info["aof_rewrite_scheduled"]:
+                assert info["aof_last_bgrewrite_status"] == "ok", info
                 break
             time.sleep(0.05)
         else:
@@ -288,8 +287,8 @@ def test_p1_2_ft_config_auth_and_validation(search_so: str, workdir: str) -> Non
     try:
         m = redis.Redis(host="127.0.0.1", port=m_port, decode_responses=True, socket_timeout=5.0)
         rep = redis.Redis(host="127.0.0.1", port=r_port, decode_responses=True, socket_timeout=5.0)
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
             if rep.info("replication").get("master_link_status") == "up":
                 break
             time.sleep(0.05)
@@ -351,8 +350,8 @@ def test_p1_1_topk_psync_parity(bloom_so: str, workdir: str) -> None:
             extra_args=["--save", "", "--replicaof", "127.0.0.1", str(m_port)],
         )
         rep = redis.Redis(host="127.0.0.1", port=r_port, decode_responses=True, socket_timeout=5.0)
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
             if rep.info("replication").get("master_link_status") == "up":
                 break
             time.sleep(0.05)
@@ -361,7 +360,7 @@ def test_p1_1_topk_psync_parity(bloom_so: str, workdir: str) -> None:
 
         for r_i in range(200):
             m.execute_command("TOPK.ADD", "tk", f"heavy_{r_i % 8}", f"noise_{r_i}")
-        m.execute_command("WAIT", "1", "5000")
+        assert m.execute_command("WAIT", "1", "5000") == 1, rep.info("replication")
 
         m_list = m.execute_command("TOPK.LIST", "tk", "WITHCOUNT")
         r_list = rep.execute_command("TOPK.LIST", "tk", "WITHCOUNT")

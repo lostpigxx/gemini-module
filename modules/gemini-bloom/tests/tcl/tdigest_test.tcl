@@ -560,35 +560,26 @@ test_error "TDIGEST.LOADCHUNK on existing key returns WRONGTYPE" {
   r TDIGEST.LOADCHUNK td_lc_existing "dummy"
 } {WRONGTYPE*}
 
-test_assert "TDIGEST AOF rewrite and reload via TDIGEST.LOADCHUNK" {
-  set aof_port [find_free_port]
-  set aof_dir [file join $::test_dir "aof_${aof_port}"]
-  file delete -force $aof_dir
-  file mkdir $aof_dir
-  set afd [start_redis $aof_port $aof_dir aof.rdb \
-    --save "" --appendonly yes --aof-use-rdb-preamble no]
-  set failed [catch {
-    redis_command $afd TDIGEST.CREATE td_aof COMPRESSION 150
-    redis_command $afd TDIGEST.ADD td_aof 10 20 30 40 50 60 70 80 90 100
-    redis_command $afd BGREWRITEAOF
-    for {set i 0} {$i < 100} {incr i} {
-      after 50
-      set pinfo [redis_command $afd INFO persistence]
-      if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
-    }
-
-    redis_command $afd DEBUG LOADAOF
-    set lo [redis_command $afd TDIGEST.MIN td_aof]
-    set hi [redis_command $afd TDIGEST.MAX td_aof]
-  } err opts]
-  catch {redis_command $afd SHUTDOWN NOSAVE}
-  catch {close $afd}
-  after 150
-  file delete -force $aof_dir
-  if {$failed} { return -options $opts $err }
+proc CheckTDigestAof {afd} {
+  set lo [redis_command $afd TDIGEST.MIN td_aof]
+  set hi [redis_command $afd TDIGEST.MAX td_aof]
 
   if {abs($lo - 10.0) > 0.0001 || abs($hi - 100.0) > 0.0001} {
     error "AOF reload mismatch: min=$lo max=$hi"
+  }
+}
+
+test_assert "TDIGEST AOF rewrite and reload via TDIGEST.LOADCHUNK" {
+  WithBloomAofServer {
+    redis_command $afd TDIGEST.CREATE td_aof COMPRESSION 150
+    redis_command $afd TDIGEST.ADD td_aof 10 20 30 40 50 60 70 80 90 100
+    BloomAof::RewriteAof $afd 5000
+    BloomAof::assert_aof_chunks $aof_dir TDIGEST.LOADCHUNK td_aof 1 3
+
+    if {[redis_command $afd DEBUG LOADAOF] ne "OK"} { error "DEBUG LOADAOF failed" }
+    CheckTDigestAof $afd
+    set afd [BloomAof::RestartTestServer $aof_port]
+    CheckTDigestAof $afd
   }
 }
 

@@ -6,62 +6,7 @@
 # Usage: tclsh search_test.tcl [path/to/gemini_search.so]
 
 package require Tcl 8.5
-
-# ============================================================
-# Minimal Redis client over TCP (no external dependencies)
-# ============================================================
-
-proc redis_connect {host port} {
-  set fd [socket $host $port]
-  fconfigure $fd -translation binary -buffering full
-  return $fd
-}
-
-proc redis_command {fd args} {
-  set cmd "*[llength $args]\r\n"
-  foreach arg $args {
-    append cmd "\$[string length $arg]\r\n$arg\r\n"
-  }
-  puts -nonewline $fd $cmd
-  flush $fd
-  return [redis_read_reply $fd]
-}
-
-proc redis_read_reply {fd} {
-  gets $fd line
-  set type [string index $line 0]
-  set data [string range $line 1 end]
-  set data [string trimright $data "\r"]
-
-  switch $type {
-    "+" { return $data }
-    "-" { error $data }
-    ":" { return [expr {int($data)}] }
-    "$" {
-      set len $data
-      if {$len == -1} { return "(nil)" }
-      set payload [read $fd [expr {$len + 2}]]
-      return [string range $payload 0 end-2]
-    }
-    "*" {
-      set count $data
-      if {$count == -1} { return "(nil)" }
-      set result {}
-      for {set i 0} {$i < $count} {incr i} {
-        lappend result [redis_read_reply $fd]
-      }
-      return $result
-    }
-    default {
-      error "Unknown reply type: $type ($line)"
-    }
-  }
-}
-
-proc r {args} {
-  global redis_fd
-  return [redis_command $redis_fd {*}$args]
-}
+source [file join [file dirname [info script]] .. .. .. .. ci restart.tcl]
 
 # ============================================================
 # Test framework
@@ -94,6 +39,7 @@ proc test {name body expected} {
 proc test_assert {name body} {
   global test_passed test_failed test_errors
   if {[catch {uplevel 1 $body} err]} {
+    CleanupTestServers
     incr test_failed
     lappend test_errors "$name\n    $err"
     puts "  FAIL: $name"
@@ -145,40 +91,9 @@ set test_dir "/tmp/search_tcl_test_[pid]"
 file delete -force $test_dir
 file mkdir $test_dir
 
-proc start_redis {module_path port} {
+proc start_redis {module_path port args} {
   global test_dir
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $test_dir/search_tcl_test.log \
-      --dbfilename search_tcl_test.rdb \
-      --dir $test_dir \
-      --enable-debug-command local \
-      --loadmodule $module_path
-  }
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      return
-    }
-    after 100
-  }
-  catch {
-    set f [open $test_dir/search_tcl_test.log r]
-    puts "Redis log:\n[read $f]"
-    close $f
-  }
-  error "redis-server failed to start on port $port"
-}
-
-proc stop_redis {fd} {
-  global test_dir
-  catch {redis_command $fd SHUTDOWN NOSAVE}
-  catch {close $fd}
-  after 200
-  catch {file delete -force $test_dir}
+  StartTestServer search $module_path $port $test_dir {*}$args
 }
 
 # ============================================================
@@ -206,8 +121,7 @@ puts "Module: $module_path"
 
 set port [find_free_port]
 puts "Starting redis-server on port $port..."
-start_redis $module_path $port
-set redis_fd [redis_connect localhost $port]
+set redis_fd [start_redis $module_path $port]
 puts "Connected.\n"
 
 # ============================================================
@@ -1007,16 +921,7 @@ test "FT.ADD docs for persistence" {
 } {OK}
 
 test_assert "Data survives BGSAVE + restart" {
-  r BGSAVE
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set info [r FT.INFO persistidx]
   set num_docs_label [lindex $info 2]
@@ -1297,16 +1202,7 @@ test_assert "LIMIT on auto-indexed docs" {
 puts "\n--- ON HASH persistence ---"
 
 test_assert "ON HASH index survives BGSAVE + restart" {
-  r BGSAVE
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set info [r FT.INFO autoidx]
   set found_def 0
@@ -1589,16 +1485,7 @@ test "FT.ADD TEXT persistence docs" {
 } {OK}
 
 test_assert "TEXT index survives BGSAVE + restart" {
-  r BGSAVE
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set result [r FT.SEARCH persisttext "@name:hello"]
   set total [lindex $result 0]
@@ -1727,20 +1614,7 @@ test "FT.ADD docs for AOF" {
 } {OK}
 
 test_assert "Data survives BGREWRITEAOF + restart (appendonly)" {
-  # Enable appendonly — this triggers an initial AOF write
-  r CONFIG SET appendonly yes
-  after 2000
-  # Trigger a rewrite and verify recovery from the AOF base snapshot
-  catch { r BGREWRITEAOF }
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRewrittenAof .rdb
 
   set info [r FT.INFO aofidx]
   set num_docs_label [lindex $info 2]
@@ -1891,16 +1765,7 @@ test "FT.ADD HNSW persistence docs" {
 } {OK}
 
 test_assert "HNSW survives BGSAVE + restart" {
-  r BGSAVE
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set info [r FT.INFO hnswpersist]
   set fields [lindex $info 7]
@@ -2848,15 +2713,7 @@ test_assert "NOSTEM, LANGUAGE, and synonyms survive BGSAVE + restart" {
   r FT.ADD p27rdb d1 FIELDS exact running name Jon
   r FT.SYNUPDATE p27rdb g1 fast quick
 
-  r BGSAVE
-  after 500
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   # Verify NOSTEM preserved (run does NOT stem-match running)
   set res [r FT.SEARCH p27rdb "@exact:run"]
@@ -2873,23 +2730,15 @@ test_assert "NOSTEM, LANGUAGE, and synonyms survive BGSAVE + restart" {
   r FT.DROPINDEX p27rdb
 }
 
-test_assert "Wide document (>10 fields) survives command-AOF rewrite + restart" {
+test_assert "Wide document (>10 fields) survives AOF rewrite with enforced RDB preamble" {
   r FT.CREATE p27wide SCHEMA f1 TAG f2 TAG f3 TAG f4 TAG f5 TAG f6 TAG f7 TAG f8 TAG f9 TAG f10 TAG f11 TAG f12 TAG
   r FT.ADD p27wide w1 FIELDS f1 v1 f2 v2 f3 v3 f4 v4 f5 v5 f6 v6 f7 v7 f8 v8 f9 v9 f10 v10 f11 v11 f12 v12
 
   r CONFIG SET aof-use-rdb-preamble no
-  r CONFIG SET appendonly yes
-  after 1000
-  catch { r BGREWRITEAOF }
-  after 1500
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  if {[lindex [r CONFIG GET aof-use-rdb-preamble] 1] ne "yes"} {
+    error "Search must preserve index metadata via the RDB preamble"
+  }
+  RestartFromRewrittenAof .rdb
 
   set res [r FT.SEARCH p27wide {@f12:{v12}}]
   if {[lindex $res 0] != 1} { error "Expected 1 match for f12:v12 after AOF rewrite, got $res" }
@@ -2903,15 +2752,7 @@ test_assert "Redis 7 aux RDB persists aliases, suggest dicts, term dicts, and co
   r FT.DICTADD p27dict alpha beta
   r FT.CONFIG SET TIMEOUT 1234
 
-  r BGSAVE
-  after 500
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set sug [r FT.SUGGET p27sug "red" WITHPAYLOADS]
   if {[lindex $sug 0] ne "redis" || [lindex $sug 1] ne "db"} {
@@ -3140,53 +2981,29 @@ set json_so [file join [file dirname $module_path] "gemini_json.so"]
 if {[file exists $json_so]} {
   test_assert "ON JSON end-to-end with gemini-json (SET, MERGE, RENAME, UNLINK)" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile /tmp/search_json_tcl.log \
-        --dbfilename search_json_tcl.rdb \
-        --save "" \
-        --loadmodule $json_so \
-        --loadmodule $module_path
-    }
-    set jfd ""
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_json $json_so $jport $test_dir --save "" --loadmodule $module_path]
     redis_command $jfd FT.CREATE jidx ON JSON PREFIX 1 jdoc: SCHEMA \$.name AS name TAG \$.price AS price NUMERIC
     redis_command $jfd JSON.SET jdoc:1 \$ {{"name":"widget","price":25}}
     set jr1 [redis_command $jfd FT.SEARCH jidx {@name:{widget} @price:[20 30]}]
     if {[lindex $jr1 0] != 1} {
-      catch {redis_command $jfd SHUTDOWN NOSAVE}
-      catch {close $jfd}
+      ShutdownTestServer NOSAVE $jport
       error "Expected 1 match after JSON.SET, got $jr1"
     }
     redis_command $jfd JSON.MERGE jdoc:1 \$ {{"price":99}}
     set jr2 [redis_command $jfd FT.SEARCH jidx {@price:[90 100]}]
     if {[lindex $jr2 0] != 1} {
-      catch {redis_command $jfd SHUTDOWN NOSAVE}
-      catch {close $jfd}
+      ShutdownTestServer NOSAVE $jport
       error "Expected 1 match after JSON.MERGE, got $jr2"
     }
     redis_command $jfd RENAME jdoc:1 jdoc:2
     set jr3 [redis_command $jfd FT.SEARCH jidx {@name:{widget}} NOCONTENT]
     if {[lindex $jr3 0] != 1 || [lindex $jr3 1] ne "jdoc:2"} {
-      catch {redis_command $jfd SHUTDOWN NOSAVE}
-      catch {close $jfd}
+      ShutdownTestServer NOSAVE $jport
       error "Expected jdoc:2 after RENAME, got $jr3"
     }
     redis_command $jfd UNLINK jdoc:2
     set jr4 [redis_command $jfd FT.SEARCH jidx {@name:{widget}}]
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force /tmp/search_json_tcl.log
+    ShutdownTestServer NOSAVE $jport
     if {[lindex $jr4 0] != 0} { error "Expected 0 matches after UNLINK, got $jr4" }
   }
 }
@@ -3202,7 +3019,7 @@ test_assert "RESP3 HELLO 3 works for FT.SEARCH, FT.AGGREGATE, FT.INFO, FT.PROFIL
   r FT.ADD p31r3 d2 FIELDS cat book price 20
 
   global port
-  set r3fd [redis_connect localhost $port]
+  set r3fd [TestServerClient $port]
   # Switch connection to RESP3
   puts -nonewline $r3fd "*2\r\n\$5\r\nHELLO\r\n\$1\r\n3\r\n"
   flush $r3fd
@@ -3304,14 +3121,7 @@ test_assert "VECTOR FLOAT64 type supports KNN and survives BGSAVE + restart" {
   if {[lsearch [lindex $res 2] "my_dist"] < 0} { error "Expected custom AS alias 'my_dist', got $res" }
 
   # Verify FLOAT64 survives RDB restart
-  r BGSAVE
-  after 500
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set res2 [r FT.SEARCH p32f64 {*=>[KNN 1 @emb $q]} PARAMS 2 q $d1]
   if {[lindex $res2 0] != 1 || [lindex $res2 1] ne "a1"} { error "Expected a1 after restart, got $res2" }
@@ -3632,29 +3442,8 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   r FT.DICTADD p41dict alpha beta
 
   set rep_port [find_free_port]
-  set rep_rdb "search_tcl_replica_${rep_port}.rdb"
-  set rep_log "/tmp/search_tcl_replica_${rep_port}.log"
   catch { r CONFIG SET repl-diskless-sync-delay 0 }
-  catch {
-    exec redis-server \
-      --port $rep_port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $rep_log \
-      --dbfilename $rep_rdb \
-      --dir /tmp \
-      --loadmodule $module_path \
-      --replicaof 127.0.0.1 $port
-  }
-
-  set rep_fd ""
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {set rep_fd [redis_connect localhost $rep_port]}]} {
-      break
-    }
-    after 100
-  }
-  if {$rep_fd eq ""} { error "Replica failed to start on port $rep_port" }
+  set rep_fd [StartTestServer search_replica $module_path $rep_port $test_dir --replicaof 127.0.0.1 $port]
 
   # Wait for replica to complete full PSYNC
   set synced 0
@@ -3670,9 +3459,7 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
     after 100
   }
   if {!$synced} {
-    catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-    catch {close $rep_fd}
-    file delete -force "/tmp/$rep_rdb" $rep_log
+    ShutdownTestServer NOSAVE $rep_port
     error "Replica did not complete PSYNC within timeout"
   }
 
@@ -3680,16 +3467,12 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   set rep_idx p41alias
   set r_full [redis_command $rep_fd FT.SEARCH $rep_idx "hello" WITHPAYLOADS NOCONTENT]
   if {[lindex $r_full 0] != 1 || [lindex $r_full 1] ne "d1" || [lindex $r_full 2] ne "pl1"} {
-    catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-    catch {close $rep_fd}
-    file delete -force "/tmp/$rep_rdb" $rep_log
+    ShutdownTestServer NOSAVE $rep_port
     error "Full PSYNC search/payload/alias mismatch on replica: $r_full"
   }
   set r_sug [redis_command $rep_fd FT.SUGGET p41sug "red" WITHPAYLOADS]
   if {[lindex $r_sug 0] ne "redis" || [lindex $r_sug 1] ne "db"} {
-    catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-    catch {close $rep_fd}
-    file delete -force "/tmp/$rep_rdb" $rep_log
+    ShutdownTestServer NOSAVE $rep_port
     error "Full PSYNC suggest dict mismatch on replica: $r_sug"
   }
 
@@ -3734,9 +3517,7 @@ test_assert "Master-Replica PSYNC full sync and live command replication" {
   set promoted [redis_command $rep_fd FT._LIST]
   r FT.DROPINDEX promoted
 
-  catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-  catch {close $rep_fd}
-  file delete -force "/tmp/$rep_rdb" $rep_log
+  ShutdownTestServer NOSAVE $rep_port
 
   r FT.ALIASDEL p41alias
   r FT.DROPINDEX p41rep
@@ -4399,15 +4180,7 @@ test_assert "Phase 59: QUANTIZATION BQ + DICT + LANGUAGE_FIELD survive BGSAVE + 
     error "Expected custom_dict in FT.INFO, got $info0"
   }
 
-  r BGSAVE
-  after 500
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set info1 [r FT.INFO p59idx]
   if {[lsearch $info1 "custom_dict"] < 0} {
@@ -4439,25 +4212,7 @@ set json_so_p61 [file join [file dirname $module_path] "gemini_json.so"]
 if {[file exists $json_so_p61]} {
   test_assert "Phase 61: ON JSON multi-value array wildcards (TAG custom sep, TEXT, NUMERIC)" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile /tmp/search_json_p61.log \
-        --dbfilename search_json_p61.rdb \
-        --save "" \
-        --loadmodule $json_so_p61 \
-        --loadmodule $module_path
-    }
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_p61 $json_so_p61 $jport $test_dir --save "" --loadmodule $module_path]
     redis_command $jfd FT.CREATE jarr ON JSON PREFIX 1 ja: SCHEMA {$.tags[*]} AS tags TAG SEPARATOR ";" {$.items[*].title} AS titles TEXT {$.prices[*]} AS prices NUMERIC
     redis_command $jfd JSON.SET ja:1 \$ {{"tags":["a,1","b"],"items":[{"title":"red fox"},{"title":"blue whale"}],"prices":[10,50,100]}}
 
@@ -4471,9 +4226,7 @@ if {[file exists $json_so_p61]} {
     redis_command $jfd SET ja:1 replacement
     set after_set [redis_command $jfd FT.SEARCH jarr "*" NOCONTENT]
 
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force /tmp/search_json_p61.log
+    ShutdownTestServer NOSAVE $jport
     if {[lindex $after_set 0] != 0} { error "stale JSON document after SET" }
 
     if {[lindex $r_tag 0] != 1} {
@@ -4494,26 +4247,9 @@ puts "\n=== Phase 62: HNSW Direct RDB Persistence (AUX v6) ==="
 
 test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN across restart" {
   set p62_port [find_free_port]
-  set p62_rdb "search_p62_hnsw.rdb"
-  file delete -force /tmp/$p62_rdb /tmp/search_p62.log
-
-  exec redis-server \
-    --port $p62_port \
-    --daemonize yes \
-    --loglevel warning \
-    --logfile /tmp/search_p62.log \
-    --dir /tmp \
-    --dbfilename $p62_rdb \
-    --save "" \
-    --loadmodule $module_path
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {socket localhost $p62_port} fd]} {
-      close $fd
-      break
-    }
-    after 100
-  }
-  set fd1 [redis_connect localhost $p62_port]
+  set p62_dir [file join $test_dir search_p62]
+  file mkdir $p62_dir
+  set fd1 [StartTestServer hnsw $module_path $p62_port $p62_dir --save "" --appendonly no]
 
   redis_command $fd1 FT.CREATE p62_hnsw SCHEMA \
     vf VECTOR HNSW TYPE FLOAT32 DIM 4 DISTANCE_METRIC L2 \
@@ -4535,27 +4271,7 @@ test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN acros
   set before_s [redis_command $fd1 FT.SEARCH p62_hnsw "*=>\[KNN 3 @vs \$qv\]" PARAMS 2 qv $b1 NOCONTENT DIALECT 2]
   set before_q [redis_command $fd1 FT.SEARCH p62_hnsw "*=>\[KNN 3 @vq \$qv\]" PARAMS 2 qv $b1 NOCONTENT DIALECT 2]
   redis_command $fd1 SAVE
-  catch {redis_command $fd1 SHUTDOWN NOSAVE}
-  catch {close $fd1}
-  after 200
-
-  exec redis-server \
-    --port $p62_port \
-    --daemonize yes \
-    --loglevel warning \
-    --logfile /tmp/search_p62.log \
-    --dir /tmp \
-    --dbfilename $p62_rdb \
-    --save "" \
-    --loadmodule $module_path
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {socket localhost $p62_port} fd]} {
-      close $fd
-      break
-    }
-    after 100
-  }
-  set fd2 [redis_connect localhost $p62_port]
+  set fd2 [RestartTestServer $p62_port]
 
   set after_f [redis_command $fd2 FT.SEARCH p62_hnsw "*=>\[KNN 3 @vf \$qv\]" PARAMS 2 qv $b1 NOCONTENT DIALECT 2]
   set after_s [redis_command $fd2 FT.SEARCH p62_hnsw "*=>\[KNN 3 @vs \$qv\]" PARAMS 2 qv $b1 NOCONTENT DIALECT 2]
@@ -4566,9 +4282,8 @@ test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN acros
   redis_command $fd2 FT.ADD p62_hnsw d5 FIELDS vf $b5 vs $b5 vq $b5
   set after_add [redis_command $fd2 FT.SEARCH p62_hnsw "*=>\[KNN 2 @vf \$qv\]" PARAMS 2 qv $b1 NOCONTENT DIALECT 2]
 
-  catch {redis_command $fd2 SHUTDOWN NOSAVE}
-  catch {close $fd2}
-  file delete -force /tmp/$p62_rdb /tmp/search_p62.log
+  ShutdownTestServer NOSAVE $p62_port
+  file delete -force $p62_dir
 
   if {$after_f ne $before_f} {
     error "HNSW FP32 KNN mismatch after RDB reload: before=$before_f after=$after_f"
@@ -4851,28 +4566,8 @@ test_assert "Logically expired keys (active expire disabled) filtered in FT.SEAR
 test_assert "Replica filters logically expired docs before Master DEL propagates" {
   global port module_path
   set rep_port [find_free_port]
-  set rep_log "/tmp/search_exp_rep_${rep_port}.log"
-  set rep_rdb "search_exp_rep_${rep_port}.rdb"
   catch { r CONFIG SET repl-diskless-sync-delay 0 }
-  catch {
-    exec redis-server \
-      --port $rep_port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $rep_log \
-      --dbfilename $rep_rdb \
-      --dir /tmp \
-      --replicaof 127.0.0.1 $port \
-      --loadmodule $module_path
-  }
-  set rep_fd ""
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {set rep_fd [redis_connect localhost $rep_port]}]} {
-      break
-    }
-    after 100
-  }
-  if {$rep_fd eq ""} { error "Failed to start replica for expiration test" }
+  set rep_fd [StartTestServer search_exp_replica $module_path $rep_port $test_dir --replicaof 127.0.0.1 $port]
 
   # Wait for replication link up
   for {set i 0} {$i < 50} {incr i} {
@@ -4924,10 +4619,7 @@ test_assert "Replica filters logically expired docs before Master DEL propagates
 
   r DEBUG SET-ACTIVE-EXPIRE 1
   catch { r FT.DROPINDEX rexp_idx DD }
-  catch { redis_command $rep_fd SHUTDOWN NOSAVE }
-  catch { close $rep_fd }
-  after 100
-  file delete -force $rep_log "/tmp/$rep_rdb"
+  ShutdownTestServer NOSAVE $rep_port
   if {$err_caught} { error $err_msg }
 }
 
@@ -4935,25 +4627,7 @@ set json_so_vec [file join [file dirname $module_path] "gemini_json.so"]
 if {[file exists $json_so_vec]} {
   test_assert "ON JSON VECTOR indexing (FLAT + HNSW, FLOAT32/FLOAT64/FLOAT16, update/delete/invalid)" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile /tmp/search_json_vec.log \
-        --dbfilename search_json_vec.rdb \
-        --save "" \
-        --loadmodule $json_so_vec \
-        --loadmodule $module_path
-    }
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_vec $json_so_vec $jport $test_dir --save "" --loadmodule $module_path]
     set err_caught [catch {
       redis_command $jfd FT.CREATE jvec ON JSON PREFIX 1 jv: SCHEMA \
         {$.tag} AS tag TAG \
@@ -5006,9 +4680,7 @@ if {[file exists $json_so_vec]} {
       }
     } err_msg]
 
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force /tmp/search_json_vec.log
+    ShutdownTestServer NOSAVE $jport
     if {$err_caught} { error $err_msg }
   }
 }
@@ -5176,25 +4848,7 @@ test_assert "P0: FT.SPELLCHECK returns candidate terms with scores and FT.SUGGET
 if {[file exists $json_so_p61]} {
   test_assert "P0: ON JSON TAG treats string 'a,b' as atomic value without splitting on comma" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile /tmp/search_json_p0tag.log \
-        --dbfilename search_json_p0tag.rdb \
-        --save "" \
-        --loadmodule $json_so_p61 \
-        --loadmodule $module_path
-    }
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_p0tag $json_so_p61 $jport $test_dir --save "" --loadmodule $module_path]
     set err_caught [catch {
       redis_command $jfd FT.CREATE jtag ON JSON PREFIX 1 jt: SCHEMA {$.tag} AS tag TAG
       redis_command $jfd JSON.SET jt:1 \$ {{"tag":"a"}}
@@ -5209,33 +4863,13 @@ if {[file exists $json_so_p61]} {
         error "Expected only jt:2 for @tag:{a,b} on JSON, got $r_ab"
       }
     } err_msg]
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force /tmp/search_json_p0tag.log
+    ShutdownTestServer NOSAVE $jport
     if {$err_caught} { error $err_msg }
   }
 
   test_assert "Issue #102 #8: ON JSON preserves index on JSON.GET reply limit and re-indexes on recovery" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile /tmp/search_json_limit102.log \
-        --dbfilename search_json_limit102.rdb \
-        --save "" \
-        --loadmodule $json_so_p61 \
-        --loadmodule $module_path
-    }
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_limit102 $json_so_p61 $jport $test_dir --save "" --loadmodule $module_path]
     set err_caught [catch {
       # Single-field and multi-field indices
       redis_command $jfd FT.CREATE limidx ON JSON PREFIX 1 doc: SCHEMA {$.title} AS title TEXT {$.body} AS body TEXT
@@ -5310,33 +4944,13 @@ if {[file exists $json_so_p61]} {
         error "DEL doc:2 did not remove from index"
       }
     } err_msg]
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force /tmp/search_json_limit102.log
+    ShutdownTestServer NOSAVE $jport
     if {$err_caught} { error $err_msg }
   }
 
   test_assert "Round 3 P2 #1: ON JSON >64-key retry backoff throttles without spinning and FLUSHDB clears queue" {
     set jport [find_free_port]
-    catch {
-      exec redis-server \
-        --port $jport \
-        --daemonize yes \
-        --loglevel warning \
-        --logfile /tmp/search_json_b65.log \
-        --dbfilename search_json_b65.rdb \
-        --save "" \
-        --loadmodule $json_so_p61 \
-        --loadmodule $module_path
-    }
-    for {set i 0} {$i < 50} {incr i} {
-      if {![catch {socket localhost $jport} fd]} {
-        close $fd
-        break
-      }
-      after 100
-    }
-    set jfd [redis_connect localhost $jport]
+    set jfd [StartTestServer search_b65 $json_so_p61 $jport $test_dir --save "" --loadmodule $module_path]
     set err_caught [catch {
       redis_command $jfd FT.CREATE b65idx ON JSON PREFIX 1 b65: SCHEMA {$.title} AS title TEXT
       for {set i 1} {$i <= 65} {incr i} {
@@ -5369,6 +4983,10 @@ if {[file exists $json_so_p61]} {
         error "Expected backed-off JSON.GET rate in (0, 1400] calls/s for 65 keys, got $delta"
       }
 
+      set progress [redis_command $jfd FT.INFO b65idx]
+      if {[dict get $progress indexing] || [dict get $progress percent_indexed] != 1} {
+        error "Per-key extraction errors must not start a standalone background scan: $progress"
+      }
       # Restore limit -> all 65 keys must re-index automatically
       redis_command $jfd CONFIG SET GeminiJSON.max-reply-bytes 67108864
       set all_recovered 0
@@ -5385,6 +5003,10 @@ if {[file exists $json_so_p61]} {
         error "Not all 65 docs re-indexed after restoring max-reply-bytes"
       }
 
+      set progress [redis_command $jfd FT.INFO b65idx]
+      if {[dict get $progress indexing] || [dict get $progress percent_indexed] != 1} {
+        error "FT.INFO did not finish after the final JSON retry: $progress"
+      }
       # Root-emptying JSON.DEL deletes the key and removes it from Search index
       redis_command $jfd JSON.DEL b65:1 {$.title}
       if {[redis_command $jfd EXISTS b65:1] != 0} {
@@ -5411,9 +5033,7 @@ if {[file exists $json_so_p61]} {
         error "Expected 0 JSON.GET retry calls after FLUSHDB, got $cf"
       }
     } err_msg]
-    catch {redis_command $jfd SHUTDOWN NOSAVE}
-    catch {close $jfd}
-    file delete -force /tmp/search_json_b65.log
+    ShutdownTestServer NOSAVE $jport
     if {$err_caught} { error $err_msg }
   }
 }
@@ -5528,7 +5148,7 @@ test_assert "Phase 101: interrupted async aggregates release blocked clients" {
   r {*}$query
   foreach count {8 48} {
     for {set i 0} {$i < $count} {incr i} {
-      set reader [redis_connect 127.0.0.1 $port]
+      set reader [TestServerClient $port]
       # The PONG confirms the pipeline was received. Close without consuming
       # the aggregate result, as a caller cancelling its request would do.
       puts -nonewline $reader "PING\r\n$query\r\n"
@@ -5944,12 +5564,7 @@ test_assert "Phase 82: QUANTIZATION RABITQ (FLAT, HNSW, RERANK FP16) + RDB round
   }
 
   # Verify RDB persistence survives SHUTDOWN SAVE + restart
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 500
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb SAVE
 
   set res_h_after [r FT.SEARCH p82_rq_hnsw "*=>\[KNN 3 @vec \$q EF_RUNTIME 32\]" PARAMS 2 q $target_blob NOCONTENT]
   if {[lindex $res_h_after 0] != 3 || [lindex $res_h_after 1] ne "p82h:7"} {
@@ -5966,7 +5581,7 @@ test_assert "FT.DEL and FT.DROPINDEX DD enforce ACLs before any mutation" {
   r HSET acl:own:1 title visible
   r HSET acl:other:1 title protected
   r ACL SETUSER search_del reset on nopass +ft.del +ft.dropindex %W~acl:own:*
-  set restricted [redis_connect localhost $port]
+  set restricted [TestServerClient $port]
   redis_command $restricted AUTH search_del unused
   foreach cmd {{FT.DEL acl_docs acl:other:1} {FT.DROPINDEX acl_docs DD}} {
     if {![catch {redis_command $restricted {*}$cmd} msg] || ![string match "NOPERM*" $msg]} {
@@ -5981,14 +5596,14 @@ test_assert "FT.DEL and FT.DROPINDEX DD enforce ACLs before any mutation" {
   close $restricted
   if {[r COMMAND GETKEYS FT.DEL acl_docs acl:own:1 DD] ne "acl:own:1"} { error "missing FT.DEL key spec" }
   r ACL SETUSER search_del reset on nopass {(+ft.dropindex ~acl:*)}
-  set restricted [redis_connect localhost $port]
+  set restricted [TestServerClient $port]
   redis_command $restricted AUTH search_del unused
   if {![catch {redis_command $restricted FT.DROPINDEX acl_docs DD} err] || ![string match "NOPERM*" $err]} {
     error "dynamic delete needs a single selector"
   }
   close $restricted
   r ACL DELUSER search_del
-  set db1 [redis_connect localhost $port]
+  set db1 [TestServerClient $port]
   redis_command $db1 SELECT 1
   redis_command $db1 SET acl:other:1 untouched
   foreach cmd {{FT.DEL acl_docs acl:other:1} {FT.DROPINDEX acl_docs DD}} {
@@ -6152,6 +5767,11 @@ if {$test_failed > 0} {
   puts ""
 }
 
-stop_redis $redis_fd
+ShutdownTestServer NOSAVE
+if {$test_failed} {
+  puts stderr "Server logs retained in $test_dir"
+} else {
+  file delete -force $test_dir
+}
 
 exit [expr {$test_failed != 0}]

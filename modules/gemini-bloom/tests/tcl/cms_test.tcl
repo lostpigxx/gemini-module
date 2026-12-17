@@ -527,45 +527,37 @@ test_error "CMS.LOADCHUNK cursor > 0 out of bounds slice" {
   r CMS.LOADCHUNK cms_lc_oob 999999 "slice"
 } {ERR*out of bounds*}
 
-test_assert "CMS AOF rewrite and reload via CMS.LOADCHUNK (single & multi chunk)" {
-  set aof_port [find_free_port]
-  set aof_dir [file join $::test_dir "aof_${aof_port}"]
-  file delete -force $aof_dir
-  file mkdir $aof_dir
-  set afd [start_redis $aof_port $aof_dir aof.rdb \
-    --save "" --appendonly yes --aof-use-rdb-preamble no]
-  set failed [catch {
-    # Small sketch -> single-chunk CMS.LOADCHUNK (argc==3)
-    redis_command $afd CMS.INITBYDIM cms_small 100 3
-    redis_command $afd CMS.INCRBY cms_small alpha 7 beta 13
-    # Large sketch (width*depth*4 > 1MB) -> multi-chunk CMS.LOADCHUNK (argc==4)
-    redis_command $afd CMS.INITBYDIM cms_large 65536 5
-    redis_command $afd CMS.INCRBY cms_large bigkey 99
-
-    redis_command $afd BGREWRITEAOF
-    for {set i 0} {$i < 100} {incr i} {
-      after 50
-      set pinfo [redis_command $afd INFO persistence]
-      if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} { break }
-    }
-
-    redis_command $afd DEBUG LOADAOF
-    set q1 [redis_command $afd CMS.QUERY cms_small alpha]
-    set q2 [redis_command $afd CMS.QUERY cms_small beta]
-    set q3 [redis_command $afd CMS.QUERY cms_large bigkey]
-    set minfo [redis_command $afd INFO modules]
-  } err opts]
-  catch {redis_command $afd SHUTDOWN NOSAVE}
-  catch {close $afd}
-  after 150
-  file delete -force $aof_dir
-  if {$failed} { return -options $opts $err }
+proc CheckCmsAof {afd} {
+  set q1 [redis_command $afd CMS.QUERY cms_small alpha]
+  set q2 [redis_command $afd CMS.QUERY cms_small beta]
+  set q3 [redis_command $afd CMS.QUERY cms_large bigkey]
+  set minfo [redis_command $afd INFO modules]
 
   if {$q1 != 7 || $q2 != 13 || $q3 != 99} {
     error "AOF reload mismatch: q1=$q1 q2=$q2 q3=$q3"
   }
   if {![string match "*GeminiBloom*" $minfo] && ![string match "*bloom*" $minfo]} {
     error "expected module info section, got: $minfo"
+  }
+}
+
+test_assert "CMS AOF rewrite and reload via CMS.LOADCHUNK (single & multi chunk)" {
+  WithBloomAofServer {
+    # Small sketch -> single-chunk CMS.LOADCHUNK (argc==3)
+    redis_command $afd CMS.INITBYDIM cms_small 100 3
+    redis_command $afd CMS.INCRBY cms_small alpha 7 beta 13
+    # Large sketch (width*depth*4 > 32 MiB) -> multi-chunk CMS.LOADCHUNK (argc==4)
+    redis_command $afd CMS.INITBYDIM cms_large 1700000 5
+    redis_command $afd CMS.INCRBY cms_large bigkey 99
+
+    BloomAof::RewriteAof $afd 5000
+    BloomAof::assert_aof_chunks $aof_dir CMS.LOADCHUNK cms_small 1 3
+    BloomAof::assert_aof_chunks $aof_dir CMS.LOADCHUNK cms_large 3 4
+
+    if {[redis_command $afd DEBUG LOADAOF] ne "OK"} { error "DEBUG LOADAOF failed" }
+    CheckCmsAof $afd
+    set afd [BloomAof::RestartTestServer $aof_port]
+    CheckCmsAof $afd
   }
 }
 

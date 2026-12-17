@@ -79,6 +79,8 @@ struct IndexEntry {
   // Deferred JSON writes and cluster SKIPINITIALSCAN members awaiting recovery.
   // Pending IDs alone do not make a key eligible for DROPINDEX DD.
   std::unordered_set<std::string> pending_members;
+  // Runtime-only. Promotion can enqueue a scan before the new primary owns its slots.
+  bool json_recovery_pending = false;
   bool bg_indexing = false;
   uint64_t bg_scanned_keys = 0;
   uint64_t bg_total_keys = 0;

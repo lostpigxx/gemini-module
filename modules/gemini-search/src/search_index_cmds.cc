@@ -1014,10 +1014,18 @@ gemini_search::RpcInfoStatsResponse ExecuteLocalInfoStats(
   resp.num_terms = num_terms;
   resp.inverted_bytes = inverted_bytes;
   resp.vector_bytes = vector_bytes;
-  resp.bg_indexing = entry.bg_indexing;
+  // A queued cluster rescan is indexing work. Per-key extraction failures
+  // alone are not a scan (e.g. standalone JSON reply limits).
+  const bool recovering = entry.json_recovery_pending;
+  resp.bg_indexing = entry.bg_indexing || recovering;
   resp.bg_scanned_keys = static_cast<uint64_t>(entry.bg_scanned_keys);
   resp.bg_total_keys = static_cast<uint64_t>(entry.bg_total_keys);
   resp.percent_indexed = entry.percent_indexed;
+  if (recovering) {
+    // There is no denominator for a queued rescan.
+    resp.bg_scanned_keys = resp.bg_total_keys = 0;
+    resp.percent_indexed = 0.0;
+  }
   if (entry.stats) {
     resp.failures.vector = entry.stats->vector_errors.load(std::memory_order_relaxed);
     resp.failures.geo = entry.stats->geo_errors.load(std::memory_order_relaxed);

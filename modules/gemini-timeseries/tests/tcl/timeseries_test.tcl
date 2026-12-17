@@ -97,17 +97,7 @@ proc wait_for_server {port {timeout_ms 5000}} {
   return 0
 }
 
-proc wait_aof_rewrite_done {fd {timeout_ms 10000}} {
-  set start [clock milliseconds]
-  while {[clock milliseconds] - $start < $timeout_ms} {
-    set pinfo [redis_command $fd INFO persistence]
-    if {[string match "*aof_rewrite_in_progress:0*" $pinfo]} {
-      return 1
-    }
-    after 50
-  }
-  error "Timed out waiting for AOF rewrite to finish"
-}
+source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
 
 proc stop_server {pid {timeout_ms 10000}} {
   catch {exec kill $pid}
@@ -651,9 +641,8 @@ proc check_custom_series {fd prefix} {
 test "AOF rewrite (TS.LOADCHUNK, no RDB preamble) and restart recovery" {
   redis_command $fd CONFIG SET aof-use-rdb-preamble no
   redis_command $fd CONFIG SET appendonly yes
-  wait_aof_rewrite_done $fd
-  redis_command $fd BGREWRITEAOF
-  wait_aof_rewrite_done $fd
+  WaitForAof $fd 10000
+  RewriteAof $fd 10000
   write_custom_series $fd aofcfg
   set orig_digest [redis_command $fd DEBUG DIGEST]
 

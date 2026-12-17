@@ -14,11 +14,14 @@ import os
 import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+from persistence import rewrite_aof, wait_persistence
+from soak_server import SoakServer
+from soak_resp import read_bulk, resp_length, split_header
 
 
 def find_free_port():
@@ -66,28 +69,22 @@ class RespClient:
 
     def _read_reply(self):
         line = self._read_line()
-        prefix = line[:1]
-        payload = line[1:]
+        prefix, payload = split_header(line)
         if prefix == b"+":
             return payload.decode("utf-8", errors="replace")
         if prefix == b"-":
             raise RespError(payload.decode("utf-8", errors="replace"))
         if prefix == b":":
             return int(payload)
-        if prefix == b"$":
-            n = int(payload)
-            if n < 0:
-                return None
-            data = self._read_exact(n)
-            self._read_exact(2)
-            return data.decode("utf-8", errors="replace")
+        if prefix in (b"$", b"="):
+            return read_bulk(prefix, payload, self._read_exact)
         if prefix == b"*":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             if n < 0:
                 return None
             return [self._read_reply() for _ in range(n)]
         if prefix == b"%":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             return [self._read_reply() for _ in range(n * 2)]
         if prefix == b"_":
             return None
@@ -106,20 +103,6 @@ class RespClient:
 
 def kv_to_dict(flat):
     return {flat[i]: flat[i + 1] for i in range(0, len(flat), 2)}
-
-
-def wait_ping(port, timeout=10.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return True
-            c.close()
-        except Exception:
-            time.sleep(0.05)
-    return False
 
 
 def main():
@@ -142,25 +125,20 @@ def main():
     port = find_free_port()
     workdir = tempfile.mkdtemp(prefix="gemini_graph_soak_")
 
-    proc = subprocess.Popen(
-        [
-            server_bin,
-            "--port", str(port),
-            "--dir", workdir,
-            "--save", "",
-            "--appendonly", "yes",
-            "--aof-use-rdb-preamble", "no",
-            "--enable-debug-command", "local",
-            "--loadmodule", so_path,
-            "--loglevel", "warning",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
+    command = [
+        server_bin,
+        "--port", str(port),
+        "--dir", workdir,
+        "--save", "",
+        "--appendonly", "yes",
+        "--aof-use-rdb-preamble", "no",
+        "--enable-debug-command", "local",
+        "--loadmodule", so_path,
+        "--loglevel", "warning",
+    ]
+    server = None
     try:
-        assert wait_ping(port), "Server failed to start"
-
+        server = SoakServer(command, port, workdir, RespClient, 10)
         stop_evt = threading.Event()
         errors = []
         ops_count = [0] * 4
@@ -169,12 +147,13 @@ def main():
 
         def worker(wid):
             rng = random.Random(2000 + wid)
-            c = RespClient("127.0.0.1", port)
+            c = None
             ts_cur = 10000
             # Each worker owns its graphs. Only open edges can be superseded.
             # Track endpoints to invalidate cascaded deletes before IDs are reused.
             open_edges = {}
             try:
+                c = server.connect()
                 while not stop_evt.is_set():
                     k = f"soak:g:{wid}:{rng.randint(0, 7)}"
                     edges = open_edges.setdefault(k, {})
@@ -248,40 +227,34 @@ def main():
             except Exception as e:
                 errors.append(f"w{wid} fatal: {e}")
             finally:
-                c.close()
+                if c is not None:
+                    c.close()
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
         for t in threads:
             t.start()
 
-        admin = RespClient("127.0.0.1", port)
-        end_time = time.time() + duration
-        did_rewrite = False
-        while time.time() < end_time:
-            time.sleep(0.5)
-            if not did_rewrite and time.time() > end_time - duration * 0.5:
-                try:
-                    admin.cmd("BGREWRITEAOF")
+        try:
+            admin = server.client
+            end_time = time.time() + duration
+            did_rewrite = False
+            while time.time() < end_time:
+                time.sleep(0.5)
+                if not did_rewrite and time.time() > end_time - duration * 0.5:
+                    rewrite_aof(admin, 10)
                     did_rewrite = True
-                except RespError:
-                    pass
-
-        stop_evt.set()
-        for t in threads:
-            t.join()
+        finally:
+            stop_evt.set()
+            for t in threads:
+                t.join()
 
         assert not errors, f"Soak errors: {errors[:5]}"
         assert admin.cmd("PING") == "PONG"
         info = admin.cmd("INFO", "GeminiGraph")
         assert "GmGraph--" in info, f"Missing GmGraph-- in INFO GeminiGraph: {info}"
 
-        # Wait for any in-progress AOF rewrite to settle before capturing digests.
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            pinfo = admin.cmd("INFO", "persistence")
-            if "aof_rewrite_in_progress:0" in pinfo:
-                break
-            time.sleep(0.1)
+        assert did_rewrite and all(ops_count), ops_count
+        wait_persistence(admin, "aof", 10)
 
         pre_digests = {}
         keys = admin.cmd("KEYS", "soak:g:*")
@@ -291,33 +264,15 @@ def main():
                 f"Invariant violated on {k}: {st}"
             )
             pre_digests[k] = admin.cmd("DEBUG", "DIGEST-VALUE", k)
-        admin.close()
 
         # Restart from AOF and verify every graph key reloads with identical canonical digest.
-        proc.terminate()
-        proc.wait(timeout=5)
-        proc = subprocess.Popen(
-            [
-                server_bin,
-                "--port", str(port),
-                "--dir", workdir,
-                "--save", "",
-                "--appendonly", "yes",
-                "--aof-use-rdb-preamble", "no",
-                "--enable-debug-command", "local",
-                "--loadmodule", so_path,
-                "--loglevel", "warning",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        assert wait_ping(port), "Server failed to restart from AOF after soak"
-
-        verify = RespClient("127.0.0.1", port)
+        server.stop()
+        server = SoakServer(command, port, workdir, RespClient, 10)
+        verify = server.client
         for k, expected in pre_digests.items():
             actual = verify.cmd("DEBUG", "DIGEST-VALUE", k)
             assert actual == expected, f"AOF reload digest mismatch on {k}: {actual} != {expected}"
-        verify.close()
+        server.stop()
 
         print(
             f"PASS: gemini-graph soak ({duration:.0f}s, 4 workers, {sum(ops_count)} ops, "
@@ -325,11 +280,8 @@ def main():
         )
         return 0
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        if server is not None and server.client is not None:
+            server.abort()
         shutil.rmtree(workdir, ignore_errors=True)
 
 

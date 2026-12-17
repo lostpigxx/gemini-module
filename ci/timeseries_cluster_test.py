@@ -12,35 +12,15 @@ Usage:
 """
 
 import os
-import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 
-
-def find_free_cluster_ports(count=3):
-    chosen = []
-    base = random.randint(23000, 42000)
-    for offset in range(500):
-        port = base + offset
-        if port in chosen:
-            continue
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, \
-                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-                s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s1.bind(("127.0.0.1", port))
-                s2.bind(("127.0.0.1", port + 10000))
-                chosen.append(port)
-                if len(chosen) == count:
-                    return chosen
-        except OSError:
-            continue
-    raise RuntimeError("Could not find free cluster port pairs")
+from cluster_helpers import bus_port, cluster_ports
+from cluster_migration import migrate
+from soak_server import SoakServer, stop_servers
 
 
 class RespError(Exception):
@@ -115,20 +95,6 @@ class RespClient:
         return self._read_reply()
 
 
-def wait_ping(port, timeout=10.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return
-            c.close()
-        except Exception:
-            time.sleep(0.05)
-    raise RuntimeError(f"Node on port {port} did not respond to PING")
-
-
 def route_cmd(clients_by_port, start_port, *args):
     port = start_port
     for _ in range(5):
@@ -151,43 +117,36 @@ def main():
         return 1
 
     redis_bin = os.environ.get("REDIS_SERVER_BIN", "redis-server")
-    ports = find_free_cluster_ports(3)
+    ports = cluster_ports(3)
     workdir = tempfile.mkdtemp(prefix="gemini_ts_cluster_")
-    procs = []
-    clients = {}
+    servers = []
 
     try:
         for idx, p in enumerate(ports):
             ndir = os.path.join(workdir, f"node{idx}")
             os.makedirs(ndir, exist_ok=True)
-            proc = subprocess.Popen(
-                [
-                    redis_bin,
-                    "--port", str(p),
-                    "--dir", ndir,
-                    "--cluster-enabled", "yes",
-                    "--cluster-config-file", f"nodes-{p}.conf",
-                    "--cluster-node-timeout", "3000",
-                    "--save", "",
-                    "--appendonly", "no",
-                    "--enable-debug-command", "yes",
-                    "--loadmodule", so_path,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            procs.append(proc)
-
-        for p in ports:
-            wait_ping(p)
-            clients[p] = RespClient("127.0.0.1", p)
+            cmd = [
+                redis_bin,
+                "--port", str(p),
+                "--dir", ndir,
+                "--cluster-port", str(bus_port(p)),
+                "--cluster-enabled", "yes",
+                "--cluster-config-file", f"nodes-{p}.conf",
+                "--cluster-node-timeout", "3000",
+                "--save", "",
+                "--appendonly", "no",
+                "--enable-debug-command", "yes",
+                "--loadmodule", so_path,
+            ]
+            servers.append(SoakServer(cmd, p, ndir, RespClient, 10, stop_timeout=3))
+        clients = {server.port: server.client for server in servers}
 
         # Assign slots across 3 nodes
         ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
         for p, (lo, hi) in zip(ports, ranges):
             clients[p].cmd("CLUSTER", "ADDSLOTSRANGE", str(lo), str(hi))
         for p in ports[1:]:
-            clients[ports[0]].cmd("CLUSTER", "MEET", "127.0.0.1", str(p))
+            clients[ports[0]].cmd("CLUSTER", "MEET", "127.0.0.1", p, bus_port(p))
 
         # Wait for cluster_state:ok
         deadline = time.time() + 15.0
@@ -239,7 +198,7 @@ def main():
 
         clients[dst_port].cmd("CLUSTER", "SETSLOT", str(slot), "IMPORTING", src_id)
         clients[src_port].cmd("CLUSTER", "SETSLOT", str(slot), "MIGRATING", dst_id)
-        assert clients[src_port].cmd("MIGRATE", "127.0.0.1", str(dst_port), mig_key, "0", "5000") == "OK"
+        migrate(clients[src_port].cmd, dst_port, servers[ports.index(dst_port)].proc, mig_key)
         for p in ports:
             clients[p].cmd("CLUSTER", "SETSLOT", str(slot), "NODE", dst_id)
 
@@ -248,20 +207,13 @@ def main():
         # Verify LabelIndex updated on both src (removed) and dst (indexed via RESTORE)
         assert clients[src_port].cmd("TS.QUERYINDEX", "mig=yes") == []
         assert clients[dst_port].cmd("TS.QUERYINDEX", "mig=yes") == [mig_key]
-
-        print("PASS: gemini-timeseries 3-node Cluster test (routing, CROSSSLOT, rules, live MIGRATE)")
-        return 0
     finally:
-        for c in clients.values():
-            c.close()
-        for proc in procs:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        shutil.rmtree(workdir, ignore_errors=True)
-
+        try:
+            stop_servers(servers)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+    print("PASS: gemini-timeseries 3-node Cluster test (routing, CROSSSLOT, rules, live MIGRATE)")
+    return 0
 
 if __name__ == "__main__":
     sys.exit(main())

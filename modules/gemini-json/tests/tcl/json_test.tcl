@@ -6,62 +6,7 @@
 # Usage: tclsh json_test.tcl [path/to/gemini_json.so]
 
 package require Tcl 8.5
-
-# ============================================================
-# Minimal Redis client over TCP (no external dependencies)
-# ============================================================
-
-proc redis_connect {host port} {
-  set fd [socket $host $port]
-  fconfigure $fd -translation binary -buffering full
-  return $fd
-}
-
-proc redis_command {fd args} {
-  set cmd "*[llength $args]\r\n"
-  foreach arg $args {
-    append cmd "\$[string length $arg]\r\n$arg\r\n"
-  }
-  puts -nonewline $fd $cmd
-  flush $fd
-  return [redis_read_reply $fd]
-}
-
-proc redis_read_reply {fd} {
-  gets $fd line
-  set type [string index $line 0]
-  set data [string range $line 1 end]
-  set data [string trimright $data "\r"]
-
-  switch $type {
-    "+" { return $data }
-    "-" { error $data }
-    ":" { return [expr {int($data)}] }
-    "$" {
-      set len $data
-      if {$len == -1} { return "(nil)" }
-      set payload [read $fd [expr {$len + 2}]]
-      return [string range $payload 0 end-2]
-    }
-    "*" {
-      set count $data
-      if {$count == -1} { return "(nil)" }
-      set result {}
-      for {set i 0} {$i < $count} {incr i} {
-        lappend result [redis_read_reply $fd]
-      }
-      return $result
-    }
-    default {
-      error "Unknown reply type: $type ($line)"
-    }
-  }
-}
-
-proc r {args} {
-  global redis_fd
-  return [redis_command $redis_fd {*}$args]
-}
+source [file join [file dirname [info script]] .. .. .. .. ci restart.tcl]
 
 # ============================================================
 # Test framework
@@ -94,6 +39,7 @@ proc test {name body expected} {
 proc test_assert {name body} {
   global test_passed test_failed test_errors
   if {[catch {uplevel 1 $body} err]} {
+    CleanupTestServers
     incr test_failed
     lappend test_errors "$name\n    $err"
     puts "  FAIL: $name"
@@ -147,38 +93,7 @@ file mkdir $test_dir
 
 proc start_redis {module_path port args} {
   global test_dir
-  catch {
-    exec redis-server \
-      --port $port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $test_dir/json_tcl_test.log \
-      --enable-debug-command local \
-      --dbfilename json_tcl_test.rdb \
-      --dir $test_dir \
-      --loadmodule $module_path {*}$args
-  }
-  for {set i 0} {$i < 100} {incr i} {
-    if {![catch {socket localhost $port} fd]} {
-      close $fd
-      return
-    }
-    after 100
-  }
-  catch {
-    set f [open $test_dir/json_tcl_test.log r]
-    puts "Redis log:\n[read $f]"
-    close $f
-  }
-  error "redis-server failed to start on port $port"
-}
-
-proc stop_redis {fd} {
-  global test_dir
-  catch {redis_command $fd SHUTDOWN NOSAVE}
-  catch {close $fd}
-  after 200
-  catch {file delete -force $test_dir}
+  StartTestServer json $module_path $port $test_dir {*}$args
 }
 
 # ============================================================
@@ -206,8 +121,7 @@ puts "Module: $module_path"
 
 set port [find_free_port]
 puts "Starting redis-server on port $port..."
-start_redis $module_path $port
-set redis_fd [redis_connect localhost $port]
+set redis_fd [start_redis $module_path $port]
 puts "Connected.\n"
 
 # ============================================================
@@ -285,7 +199,7 @@ test_assert "JSON key specs and read-only ACL" {
   r JSON.SET perm:a $ 1
   r JSON.SET perm:b $ 2
   r ACL SETUSER json_reader reset on >readerpass +@all %R~perm:*
-  set reader [redis_connect localhost $port]
+  set reader [TestServerClient $port]
   redis_command $reader AUTH json_reader readerpass
   set got [redis_command $reader JSON.MGET perm:a perm:b .]
   set denied [catch {redis_command $reader JSON.MSET perm:a $ 3 perm:b $ 4} err]
@@ -809,16 +723,7 @@ test_assert "Data survives BGSAVE + restart" {
   r DEL persist_test
   r JSON.SET persist_test $ {{"name":"Alice","scores":[10,20,30]}}
 
-  r BGSAVE
-  after 2000
-
-  global redis_fd port module_path
-  catch {redis_command $redis_fd SHUTDOWN SAVE}
-  catch {close $redis_fd}
-  after 1000
-
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  RestartFromRdb BGSAVE
 
   set name [r JSON.GET persist_test .name]
   set scores [r JSON.ARRLEN persist_test .scores]
@@ -827,6 +732,13 @@ test_assert "Data survives BGSAVE + restart" {
     error "Name mismatch after restart: $name"
   }
   if {$scores != 3} { error "Scores length=$scores after restart, expected 3" }
+}
+
+test_assert "JSON changes survive SHUTDOWN SAVE" {
+  r JSON.SET shutdown_doc $ {{"value":42}}
+  RestartFromRdb SAVE
+  if {[r JSON.GET shutdown_doc .value] ne "42"} { error "Missing shutdown_doc after SHUTDOWN SAVE" }
+  r DEL shutdown_doc
 }
 
 puts "\n=== Redis 7 ModuleType & Master-Replica PSYNC ==="
@@ -869,27 +781,8 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
   r JSON.SET rep_pre $ {{"name":"before","n":10,"tags":["a"]}}
 
   set rep_port [find_free_port]
-  set rep_rdb "json_tcl_replica_${rep_port}.rdb"
-  set rep_log "/tmp/json_tcl_replica_${rep_port}.log"
   catch { r CONFIG SET repl-diskless-sync-delay 0 }
-  catch {
-    exec redis-server \
-      --port $rep_port \
-      --daemonize yes \
-      --loglevel warning \
-      --logfile $rep_log \
-      --dbfilename $rep_rdb \
-      --dir /tmp \
-      --loadmodule $module_path \
-      --replicaof 127.0.0.1 $port
-  }
-
-  set rep_fd ""
-  for {set i 0} {$i < 50} {incr i} {
-    if {![catch {set rep_fd [redis_connect localhost $rep_port]}]} { break }
-    after 100
-  }
-  if {$rep_fd eq ""} { error "Replica failed to start on port $rep_port" }
+  set rep_fd [StartTestServer json_replica $module_path $rep_port $test_dir --replicaof 127.0.0.1 $port]
 
   set synced 0
   for {set i 0} {$i < 80} {incr i} {
@@ -904,9 +797,7 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
     after 100
   }
   if {!$synced} {
-    catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-    catch {close $rep_fd}
-    file delete -force "/tmp/$rep_rdb" $rep_log
+    ShutdownTestServer NOSAVE $rep_port
     error "Replica did not complete PSYNC within timeout"
   }
 
@@ -963,9 +854,7 @@ test_assert "Master-Replica PSYNC full sync and live JSON replication" {
     }
   } failure]
 
-  catch {redis_command $rep_fd SHUTDOWN NOSAVE}
-  catch {close $rep_fd}
-  file delete -force "/tmp/$rep_rdb" $rep_log
+  ShutdownTestServer NOSAVE $rep_port
   r DEL rep_pre rep_live rep_cnt
 
   if {$failed} { error $failure }
@@ -1180,12 +1069,15 @@ test_assert "Large document (~300KB) SET/GET/Filter/BGSAVE/BGREWRITEAOF" {
   set depth [r JSON.DEBUG DEPTH largedoc .]
   if {$depth != 3} { error "Expected depth 3, got $depth" }
 
-  # Trigger AOF rewrite (exercises AofRewriteJson on large doc)
-  r CONFIG SET appendonly yes
-  after 500
-  r BGREWRITEAOF
-  after 1000
-  r CONFIG SET appendonly no
+  set filtered [r JSON.GET largedoc {$.records[?(@.id >= 1998)].id}]
+  if {$filtered ne {[1998,1999]}} { error "Unexpected filtered: $filtered" }
+  SaveSnapshot
+
+  # The first rewrite uses the default preamble. Exercise AofRewriteJson
+  # explicitly in the second rewrite, then reload the entire command stream.
+  set before [r JSON.GET largedoc .]
+  RestartFromRewrittenAof .aof
+  if {[r JSON.GET largedoc .] ne $before} { error "Large JSON changed during AOF replay" }
   r DEL largedoc
 }
 
@@ -1375,8 +1267,9 @@ test_assert "1.5MB document SET/GET/Filter/BGSAVE + restart recovery" {
   if {[r JSON.ARRLEN megadoc .records] != 10000} { error "Expected 10000 records" }
   set filtered [r JSON.GET megadoc {$.records[?(@.id >= 9995 && length(@.tags) == 2)].id}]
   if {$filtered ne {[9995,9996,9997,9998,9999]}} { error "Unexpected filtered: $filtered" }
-  r BGSAVE
-  after 1500
+  set before [r JSON.GET megadoc .]
+  RestartFromRdb BGSAVE
+  if {[r JSON.GET megadoc .] ne $before} { error "Large JSON changed during RDB replay" }
   r DEL megadoc
 }
 
@@ -1518,11 +1411,8 @@ test_assert "Restart native to COMPAT to native with a mixed snapshot" {
   r PEXPIRE native 90000
   foreach mode {yes no yes} {
     r SAVE
-    catch {r SHUTDOWN NOSAVE}
-    catch {close $redis_fd}
-    after 200
-    start_redis $module_path $port --geminijson.compat-mode $mode
-    set redis_fd [redis_connect localhost $port]
+    ShutdownTestServer NOSAVE
+    set redis_fd [start_redis $module_path $port --geminijson.compat-mode $mode]
     if {[r TYPE native] ne "GmJsonDo-" || [r PTTL native] <= 0} {error "native type or TTL lost"}
     if {![r EXISTS compat]} {
       if {[r JSON.GET native] ne {{"n":1}}} {error "bad native import"}
@@ -1564,11 +1454,8 @@ test_assert "Issue #102 #2: Mixed array element types survive COPY, MSET, RDB (n
 
   # Restart in native mode, create a native GmJsonDo- key, and round-trip BOTH encodings through RDB
   r SAVE
-  catch {r SHUTDOWN NOSAVE}
-  catch {close $redis_fd}
-  after 200
-  start_redis $module_path $port
-  set redis_fd [redis_connect localhost $port]
+  ShutdownTestServer NOSAVE
+  set redis_fd [start_redis $module_path $port]
   r JSON.SET mixobj_native $ {{"a":[9007199254740992,2],"b":0}}
   r JSON.SET mixobj_native {$.a[1]} 0.5
   if {[r TYPE mixobj_native] ne "GmJsonDo-"} {
@@ -1580,11 +1467,8 @@ test_assert "Issue #102 #2: Mixed array element types survive COPY, MSET, RDB (n
 
   foreach mode {no yes} {
     r SAVE
-    catch {r SHUTDOWN NOSAVE}
-    catch {close $redis_fd}
-    after 200
-    start_redis $module_path $port --geminijson.compat-mode $mode
-    set redis_fd [redis_connect localhost $port]
+    ShutdownTestServer NOSAVE
+    set redis_fd [start_redis $module_path $port --geminijson.compat-mode $mode]
     if {[r TYPE mixobj_native] ne "GmJsonDo-" || [r TYPE mixobj_compat] ne "ReJSON-RL"} {
       error "Encoding changed across RDB ($mode): native=[r TYPE mixobj_native] compat=[r TYPE mixobj_compat]"
     }
@@ -1607,86 +1491,41 @@ test_assert "Issue #102 #2: Mixed array element types survive COPY, MSET, RDB (n
   }
 
   # Pure command AOF rewrite + incremental AOF restart on isolated instance
-  set aof_port [expr {$port + 3}]
-  set aof_dir "/tmp/gemini_json_aof_test_$aof_port"
-  file delete -force $aof_dir
+  set aof_port [find_free_port]
+  set aof_dir "$test_dir/gemini_json_aof_test_$aof_port"
   file mkdir $aof_dir
-  set aof_log "$aof_dir/redis.log"
-  set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
-      --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
-      --loadmodule $module_path --logfile $aof_log &]
-  after 400
-  set aof_fd [redis_connect localhost $aof_port]
-  set err_msg ""
-  if {[catch {
-    # Incremental AOF with unmet NX + ARRAPPEND + NUMINCRBY (#1)
-    redis_command $aof_fd JSON.SET aof_cnt $ {[9007199254740992]}
-    redis_command $aof_fd JSON.SET aof_cnt {$[0]} 7 NX
-    redis_command $aof_fd JSON.ARRAPPEND aof_cnt $ 0.5
-    redis_command $aof_fd JSON.NUMINCRBY aof_cnt {$[0]} 1
-    # Mixed array for pure-command AOF rewrite (#2)
-    redis_command $aof_fd JSON.SET aof_mix $ {[9007199254740992,2]}
-    redis_command $aof_fd JSON.SET aof_mix {$[1]} 0.5
-    # Restart without rewrite first (incremental AOF replay)
-    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
-    catch {close $aof_fd}
-    after 300
-    set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
-        --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
-        --loadmodule $module_path --logfile $aof_log &]
-    after 400
-    set aof_fd [redis_connect localhost $aof_port]
-    set got_cnt [redis_command $aof_fd JSON.GET aof_cnt]
-    if {$got_cnt ne {[9007199254740993,0.5]}} {
-      error "Incremental AOF replay mismatch: $got_cnt"
-    }
-    set got_mix [redis_command $aof_fd JSON.GET aof_mix]
-    if {$got_mix ne {[9007199254740992,0.5]}} {
-      error "Incremental AOF mix mismatch: $got_mix"
-    }
-    # Now BGREWRITEAOF with aof-use-rdb-preamble no, verify rewrite actually completed, and restart
-    set pbefore [redis_command $aof_fd INFO persistence]
-    set rw_before 0
-    regexp {aof_rewrites:(\d+)} $pbefore -> rw_before
-    redis_command $aof_fd BGREWRITEAOF
-    set rw_done 0
-    for {set w 0} {$w < 60} {incr w} {
-      set pinfo [redis_command $aof_fd INFO persistence]
-      set rw_now 0
-      regexp {aof_rewrites:(\d+)} $pinfo -> rw_now
-      if {$rw_now > $rw_before &&
-          [string first "aof_rewrite_in_progress:0" $pinfo] >= 0 &&
-          [string first "aof_last_bgrewrite_status:ok" $pinfo] >= 0} {
-        set rw_done 1
-        break
-      }
-      after 100
-    }
-    if {!$rw_done} {
-      error "BGREWRITEAOF did not complete within timeout: $pinfo"
-    }
-    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
-    catch {close $aof_fd}
-    after 300
-    set aof_pid [exec redis-server --port $aof_port --dir $aof_dir --save "" \
-        --appendonly yes --appendfsync always --aof-use-rdb-preamble no \
-        --loadmodule $module_path --logfile $aof_log &]
-    after 400
-    set aof_fd [redis_connect localhost $aof_port]
-    set rw_mix [redis_command $aof_fd JSON.GET aof_mix]
-    set rw_types [redis_command $aof_fd JSON.TYPE aof_mix {$[*]}]
-    set rw_inc [redis_command $aof_fd JSON.NUMINCRBY aof_mix {$[0]} 1]
-    if {$rw_mix ne {[9007199254740992,0.5]} || $rw_types ne {integer number} || $rw_inc ne {[9007199254740993]}} {
-      error "Pure AOF rewrite mismatch: val=$rw_mix types=$rw_types inc=$rw_inc"
-    }
-  } err_msg]} {
-    catch {redis_command $aof_fd SHUTDOWN NOSAVE}
-    catch {close $aof_fd}
-    file delete -force $aof_dir
-    error $err_msg
+  set aof_fd [StartTestServer json_aof $module_path $aof_port $aof_dir --save "" \
+    --appendonly yes --appendfsync always --aof-use-rdb-preamble no]
+  # Incremental AOF with unmet NX + ARRAPPEND + NUMINCRBY (#1)
+  redis_command $aof_fd JSON.SET aof_cnt $ {[9007199254740992]}
+  redis_command $aof_fd JSON.SET aof_cnt {$[0]} 7 NX
+  redis_command $aof_fd JSON.ARRAPPEND aof_cnt $ 0.5
+  redis_command $aof_fd JSON.NUMINCRBY aof_cnt {$[0]} 1
+  # Mixed array for pure-command AOF rewrite (#2)
+  redis_command $aof_fd JSON.SET aof_mix $ {[9007199254740992,2]}
+  redis_command $aof_fd JSON.SET aof_mix {$[1]} 0.5
+  # Restart without rewrite first (incremental AOF replay)
+  set aof_fd [RestartTestServer $aof_port]
+  set got_cnt [redis_command $aof_fd JSON.GET aof_cnt]
+  if {$got_cnt ne {[9007199254740993,0.5]}} {
+    error "Incremental AOF replay mismatch: $got_cnt"
   }
-  catch {redis_command $aof_fd SHUTDOWN NOSAVE}
-  catch {close $aof_fd}
+  set got_mix [redis_command $aof_fd JSON.GET aof_mix]
+  if {$got_mix ne {[9007199254740992,0.5]}} {
+    error "Incremental AOF mix mismatch: $got_mix"
+  }
+  # Now BGREWRITEAOF with aof-use-rdb-preamble no, verify rewrite actually completed, and restart
+  RewriteAof $aof_fd 6000
+  set base [ActiveAofBase $aof_dir]
+  if {[file extension $base] ne ".aof"} { error "Expected a command-based AOF, got $base" }
+  set aof_fd [RestartTestServer $aof_port]
+  set rw_mix [redis_command $aof_fd JSON.GET aof_mix]
+  set rw_types [redis_command $aof_fd JSON.TYPE aof_mix {$[*]}]
+  set rw_inc [redis_command $aof_fd JSON.NUMINCRBY aof_mix {$[0]} 1]
+  if {$rw_mix ne {[9007199254740992,0.5]} || $rw_types ne {integer number} || $rw_inc ne {[9007199254740993]}} {
+    error "Pure AOF rewrite mismatch: val=$rw_mix types=$rw_types inc=$rw_inc"
+  }
+  ShutdownTestServer NOSAVE $aof_port
   file delete -force $aof_dir
   r DEL mixobj_compat mixobj_native mixcopy
 }
@@ -1837,7 +1676,7 @@ test_assert "Issue #102 #7: JSON.MERGE strips nested nulls on new sub-objects wh
 
 test_assert "Issue #102 #10: No-op write commands do not invalidate WATCH, real mutations do" {
   r JSON.SET watched $ {{"a":1}}
-  set wfd [redis_connect localhost $port]
+  set wfd [TestServerClient $port]
   set err_caught [catch {
     # Unmet NX must not invalidate WATCH
     redis_command $wfd WATCH watched
@@ -2249,7 +2088,7 @@ test_assert "Round 2 P2 #6: Unified JSON.SET and JSON.MSET static/non-static pat
 test_assert "Round 2 P2 #7: No-op ARRTRIM and MERGE do not invalidate WATCH" {
   r JSON.SET r2_warr $ {[1,2]}
   r JSON.SET r2_wobj $ {{"v":1}}
-  set wfd [redis_connect localhost $port]
+  set wfd [TestServerClient $port]
   set err_caught [catch {
     # No-op ARRTRIM keeping entire array
     redis_command $wfd WATCH r2_warr
@@ -2310,7 +2149,7 @@ test_assert "Round 3 P2 #2: Same-value JSON.MERGE does not invalidate WATCH but 
   r JSON.SET r3_m1 $ {{"v":1,"a":[1,2],"f":0.0,"o":[{"x":1,"y":2}]}}
   r PEXPIRE r3_m1 60000
   set ttl_before [r PEXPIRETIME r3_m1]
-  set wfd [redis_connect localhost $port]
+  set wfd [TestServerClient $port]
   set err_caught [catch {
     # Same integer value
     redis_command $wfd WATCH r3_m1
@@ -2374,7 +2213,7 @@ test_assert "Round 3 P2 #2: Same-value JSON.MERGE does not invalidate WATCH but 
 }
 
 test_assert "Round 3 Compat: JSON.DEL/FORGET emptying root array/object deletes key (RedisJSON v8.12.0)" {
-  set wfd [redis_connect localhost $port]
+  set wfd [TestServerClient $port]
   set err_caught [catch {
     # Root array emptied via $[0] -> key deleted, NX succeeds, WATCH invalidated
     r JSON.SET r3_da1 $ {[1]}
@@ -2471,6 +2310,11 @@ if {$test_failed > 0} {
   puts ""
 }
 
-stop_redis $redis_fd
+ShutdownTestServer NOSAVE
+if {$test_failed} {
+  puts stderr "Server logs retained in $test_dir"
+} else {
+  file delete -force $test_dir
+}
 
 exit [expr {$test_failed != 0}]

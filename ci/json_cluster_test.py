@@ -14,34 +14,13 @@ Usage:
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 
-
-def find_free_cluster_ports(count=3):
-    # Redis Cluster uses port + 10000 for the cluster bus.
-    import random
-    chosen = []
-    base = random.randint(22000, 42000)
-    for offset in range(500):
-        port = base + offset
-        if port in chosen:
-            continue
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, \
-                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-                s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s1.bind(("127.0.0.1", port))
-                s2.bind(("127.0.0.1", port + 10000))
-                chosen.append(port)
-                if len(chosen) == count:
-                    return chosen
-        except OSError:
-            continue
-    raise RuntimeError("Could not find free cluster port pairs")
+from cluster_helpers import bus_port, cluster_ports
+from cluster_migration import migrate
+from soak_server import SoakServer, stop_servers
 
 
 class RespError(Exception):
@@ -147,53 +126,36 @@ def main():
         sys.exit(2)
 
     tmpdir = tempfile.mkdtemp(prefix="json_cluster_")
-    procs = []
-    clients = []
-    ports = find_free_cluster_ports(3)
+    servers = []
+    ports = cluster_ports(3)
     slot_ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
 
     try:
         for i, port in enumerate(ports):
             ndir = os.path.join(tmpdir, f"node{i}")
             os.makedirs(ndir, exist_ok=True)
-            p = subprocess.Popen(
-                [
-                    "redis-server",
-                    "--port", str(port),
-                    "--dir", ndir,
-                    "--dbfilename", f"dump-{port}.rdb",
-                    "--save", "",
-                    "--cluster-enabled", "yes",
-                    "--cluster-config-file", f"nodes-{port}.conf",
-                    "--cluster-node-timeout", "2000",
-                    "--loglevel", "warning",
-                    "--loadmodule", module_path, "--geminijson.compat-mode", "yes",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            procs.append(p)
-
-        for port in ports:
-            deadline = time.time() + 10.0
-            cli = None
-            while time.time() < deadline:
-                try:
-                    cli = RespClient("127.0.0.1", port)
-                    if cli.cmd("PING") == "PONG":
-                        break
-                except Exception:
-                    time.sleep(0.1)
-            if cli is None:
-                raise RuntimeError(f"Redis node on port {port} failed to start")
-            clients.append(cli)
+            cmd = [
+                "redis-server",
+                "--port", str(port),
+                "--dir", ndir,
+                "--dbfilename", f"dump-{port}.rdb",
+                "--save", "",
+                "--cluster-port", str(bus_port(port)),
+                "--cluster-enabled", "yes",
+                "--cluster-config-file", f"nodes-{port}.conf",
+                "--cluster-node-timeout", "2000",
+                "--loglevel", "warning",
+                "--loadmodule", module_path, "--geminijson.compat-mode", "yes",
+            ]
+            servers.append(SoakServer(cmd, port, ndir, RespClient, 10, stop_timeout=3))
+        clients = [server.client for server in servers]
 
         # Assign slots and form cluster
         node_ids = [c.cmd("CLUSTER", "MYID") for c in clients]
         for i, (lo, hi) in enumerate(slot_ranges):
             clients[i].cmd("CLUSTER", "ADDSLOTSRANGE", lo, hi)
         for i in range(1, 3):
-            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[i])
+            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[i], bus_port(ports[i]))
 
         deadline = time.time() + 15.0
         while time.time() < deadline:
@@ -260,7 +222,7 @@ def main():
         dst = (o1 + 1) % 3
         assert clients[dst].cmd("CLUSTER", "SETSLOT", sl, "IMPORTING", node_ids[o1]) == "OK"
         assert clients[o1].cmd("CLUSTER", "SETSLOT", sl, "MIGRATING", node_ids[dst]) == "OK"
-        assert clients[o1].cmd("MIGRATE", "127.0.0.1", ports[dst], "", 0, 5000, "KEYS", k1, k2) == "OK"
+        migrate(clients[o1].cmd, ports[dst], servers[dst].proc, "", "KEYS", k1, k2)
         for c in clients:
             assert c.cmd("CLUSTER", "SETSLOT", sl, "NODE", node_ids[dst]) == "OK"
 
@@ -273,19 +235,12 @@ def main():
         assert clients[dst].cmd("JSON.TYPE", k1, "$.umax") == ["integer"]
         assert clients[dst].cmd("JSON.GET", k2, "$.f") == "[2.0]"
         print("  PASS: Live slot MIGRATE preserves float 1.0 & uint64_t integer fidelity")
-
-        print("\n=== ALL JSON CLUSTER TESTS PASSED (3/3) ===")
     finally:
-        for c in clients:
-            c.close()
-        for p in procs:
-            p.terminate()
-            try:
-                p.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                p.kill()
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
+        try:
+            stop_servers(servers)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    print("\n=== ALL JSON CLUSTER TESTS PASSED (3/3) ===")
 
 if __name__ == "__main__":
     main()

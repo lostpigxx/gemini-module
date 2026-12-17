@@ -21,7 +21,6 @@ import math
 import os
 import random
 import shutil
-import signal
 import socket
 import struct
 import subprocess
@@ -31,47 +30,16 @@ import threading
 import time
 import zlib
 
+from cluster_helpers import bus_port, cluster_ports, paused_node, wait_for_seed
+
 import redis
 from redis.cluster import RedisCluster
+from cluster_servers import cluster_client, migrate_keys, node_client, node_clients, start_node, stop_node, stop_nodes
 from redis.exceptions import ClusterCrossSlotError, MovedError, ResponseError
 
 
 def parse_kv_list(arr: list) -> dict:
     return {arr[i]: arr[i + 1] for i in range(0, len(arr), 2)}
-
-
-def find_free_ports(count: int) -> list[int]:
-    """Find `count` free ports whose cluster bus (port + 10000) and search RPC (port + 20000) are free."""
-    ports: list[int] = []
-    sockets: list[socket.socket] = []
-    # Probe disjoint port ranges: base [20000, 29999], bus [30000, 39999], RPC [40000, 49999].
-    # Works reliably on macOS where ephemeral bind(0) always returns ports >= 49152.
-    candidates = list(range(20000, 30000))
-    random.shuffle(candidates)
-    try:
-        for p in candidates:
-            if len(ports) >= count:
-                break
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            bus = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            rpc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                s.bind(("127.0.0.1", p))
-                bus.bind(("127.0.0.1", p + 10000))
-                rpc.bind(("127.0.0.1", p + 20000))
-            except OSError:
-                rpc.close()
-                bus.close()
-                s.close()
-                continue
-            sockets.extend([s, bus, rpc])
-            ports.append(p)
-        if len(ports) < count:
-            raise RuntimeError(f"Could not find {count} free port triplets in [20000, 29999]")
-    finally:
-        for s in sockets:
-            s.close()
-    return ports
 
 
 def start_cluster_node(
@@ -89,6 +57,7 @@ def start_cluster_node(
         "--dir", node_dir,
         "--dbfilename", f"dump-{port}.rdb",
         "--save", "",
+        "--cluster-port", str(bus_port(port)),
         "--cluster-enabled", "yes",
         "--cluster-config-file", f"nodes-{port}.conf",
         "--cluster-node-timeout", str(node_timeout_ms),
@@ -98,23 +67,11 @@ def start_cluster_node(
         cmd.extend(["--loadmodule", os.path.abspath(m)])
         if module_args and m in module_args:
             cmd.extend(module_args[m])
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    deadline = time.time() + 10.0
-    while time.time() < deadline:
-        try:
-            c = redis.Redis(protocol=2, host="127.0.0.1", port=port)
-            if c.ping():
-                c.close()
-                return proc
-        except Exception:
-            time.sleep(0.1)
-    proc.terminate()
-    out, err = proc.communicate(timeout=5)
-    raise RuntimeError(f"Cluster node on {port} failed:\n{out.decode()}\n{err.decode()}")
+    return start_node(cmd, port, node_dir)
 
 
 def setup_3node_cluster(ports: list[int]) -> list[redis.Redis]:
-    clients = [redis.Redis(protocol=2, host="127.0.0.1", port=p, decode_responses=True) for p in ports]
+    clients = node_clients(ports, decode_responses=True, protocol=2)
     # Divide 16384 slots across 3 masters
     ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
     for c, (lo, hi) in zip(clients, ranges):
@@ -122,7 +79,7 @@ def setup_3node_cluster(ports: list[int]) -> list[redis.Redis]:
 
     # Meet all nodes
     for p in ports[1:]:
-        clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p)
+        clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p, bus_port(p))
 
     # Wait for cluster_state:ok on all nodes
     deadline = time.time() + 15.0
@@ -279,9 +236,7 @@ def test_live_slot_migration(rc: RedisCluster, nodes: list[redis.Redis], ports: 
     assert nodes[1].execute_command("CLUSTER", "SETSLOT", mslot, "IMPORTING", node0_id) == "OK"
     assert nodes[0].execute_command("CLUSTER", "SETSLOT", mslot, "MIGRATING", node1_id) == "OK"
 
-    res = nodes[0].execute_command(
-        "MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "KEYS", *all_keys
-    )
+    res = migrate_keys(nodes[0], ports[1], all_keys)
     assert res == "OK", f"MIGRATE failed: {res}"
 
     for n in nodes:
@@ -430,7 +385,7 @@ def test_search_cluster_phase67(
     v1 = struct.pack("<4f", 0.0, 1.0, 0.0, 0.0)
     v2 = struct.pack("<4f", 0.0, 0.0, 1.0, 0.0)
 
-    nodes_raw = [redis.Redis(protocol=2, host="127.0.0.1", port=p, decode_responses=False) for p in ports]
+    nodes_raw = node_clients(ports, decode_responses=False, protocol=2)
     try:
         nodes_raw[0].hset(f"p67h:{{{t0}}}:1", mapping={"title": "redis cluster", "price": "10", "cat": "db", "vec": v0})
         nodes_raw[1].hset(f"p67h:{{{t1}}}:2", mapping={"title": "vector hnsw", "price": "20", "cat": "ai", "vec": v1})
@@ -527,14 +482,13 @@ def test_search_cluster_phase67(
     before = [epoch(n) for n in nodes]
     nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "100")
     try:
-        procs[2].send_signal(signal.SIGSTOP)
-        try:
-            nodes[0].execute_command("FT.DICTADD", "p67_dict", "late")
-            raise AssertionError("expected prepare timeout")
-        except ResponseError as e:
-            assert "cluster DDL failed" in str(e), e
+        with paused_node(procs[2]):
+            try:
+                nodes[0].execute_command("FT.DICTADD", "p67_dict", "late")
+                raise AssertionError("expected prepare timeout")
+            except ResponseError as e:
+                assert "cluster DDL failed" in str(e), e
     finally:
-        procs[2].send_signal(signal.SIGCONT)
         nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "5000")
     time.sleep(0.25)
     for n in nodes:
@@ -544,15 +498,10 @@ def test_search_cluster_phase67(
 
     # A slow but successful prepare must leave a full RPC budget for commit.
     nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "1000")
-    import threading
-    resume = threading.Timer(0.75, procs[2].send_signal, args=(signal.SIGCONT,))
     try:
-        procs[2].send_signal(signal.SIGSTOP)
-        resume.start()
-        assert nodes[0].execute_command("FT.DICTADD", "p67_delayed", "committed") == 1
+        with paused_node(procs[2], resume_after=0.75):
+            assert nodes[0].execute_command("FT.DICTADD", "p67_delayed", "committed") == 1
     finally:
-        procs[2].send_signal(signal.SIGCONT)
-        resume.join()
         nodes[0].execute_command("FT.CONFIG", "SET", "CLUSTER_QUERY_TIMEOUT_MS", "5000")
     assert all(n.execute_command("FT.DICTDUMP", "p67_delayed") == ["committed"] for n in nodes)
     assert len({epoch(n) for n in nodes}) == 1
@@ -561,15 +510,9 @@ def test_search_cluster_phase67(
     nodes[0].execute_command("FT.CONFIG", "SET", "TIMEOUT", "1")
     try:
         for options in [(), ("TIMEOUT", "0")]:
-            resume = threading.Timer(0.65, procs[2].send_signal, args=(signal.SIGCONT,))
-            procs[2].send_signal(signal.SIGSTOP)
-            resume.start()
-            try:
+            with paused_node(procs[2], resume_after=0.65):
                 result = nodes[0].execute_command("FT.SEARCH", "p67_hash", "*", "NOCONTENT", *options)
                 assert result[0] >= 3, result
-            finally:
-                procs[2].send_signal(signal.SIGCONT)
-                resume.join()
     finally:
         nodes[0].execute_command("FT.CONFIG", "SET", "TIMEOUT", "500")
 
@@ -668,11 +611,10 @@ def test_search_cluster_phase67(
         write_key(":new")
     assert nodes[1].save() is True
     nodes[1].close()
-    procs[1].terminate()
-    procs[1].wait(timeout=5)
+    stop_node(procs[1])
 
     procs[1] = start_cluster_node(ports[1], modules, os.path.join(workdir, "node1"))
-    nodes[1] = redis.Redis(protocol=2, host="127.0.0.1", port=ports[1], decode_responses=True)
+    nodes[1] = node_client(protocol=2, host="127.0.0.1", port=ports[1], decode_responses=True)
 
     # Wait briefly for node1 to rejoin cluster_state:ok and rediscover peers
     deadline = time.time() + 10.0
@@ -713,14 +655,15 @@ def test_search_cluster_phase67(
     while time.time() < j_deadline:
         n1_jinfo = kv_list_to_dict(nodes[1].execute_command("FT.INFO", "p67_json"))
         n1_jshards = {kv_list_to_dict(s)["node_id"]: int(kv_list_to_dict(s)["num_docs"]) for s in n1_jinfo["cluster_shards"]}
-        if int(n1_jinfo["num_docs"]) == 3 and n1_jshards.get(n1_id) == 1:
+        if not n1_jinfo["indexing"]:
             break
         time.sleep(0.05)
+    assert not n1_jinfo["indexing"], n1_jinfo
     assert int(n1_jinfo["num_docs"]) == 3 and n1_jshards.get(n1_id) == 1, f"Restarted node1 lost json doc: {n1_jinfo}"
     assert sorted(nodes[1].execute_command("FT.DICTDUMP", "p67_dict")) == ["gemini", "redis"]
     assert "fast" in nodes[1].execute_command("FT.SYNDUMP", "p67_alias")
     # Verify HNSW KNN still works on restarted node1 (deserialized directly from aux_save2)
-    n1_raw = redis.Redis(protocol=2, host="127.0.0.1", port=ports[1], decode_responses=False)
+    n1_raw = node_client(protocol=2, host="127.0.0.1", port=ports[1], decode_responses=False)
     try:
         knn = n1_raw.execute_command(
             "FT.SEARCH", "p67_hash", "*=>[KNN 1 @vec $qv]", "PARAMS", "2", "qv", v1, "NOCONTENT", "DIALECT", "2"
@@ -743,12 +686,12 @@ def test_search_cluster_phase67(
     print("  PASS: gemini-search Phase 67 node1 SAVE + restart AUX v6 + HNSW recovery")
 
     # 7. Dynamic 4th node join -> automatic kRpcSchemaSyncReq/Resp self-healing
-    port4 = find_free_ports(1)[0]
+    port4 = cluster_ports(1)[0]
     proc4 = start_cluster_node(port4, modules, os.path.join(workdir, "node3"))
-    node4 = redis.Redis(protocol=2, host="127.0.0.1", port=port4, decode_responses=True)
+    node4 = node_client(protocol=2, host="127.0.0.1", port=port4, decode_responses=True)
     node4_id = node4.execute_command("CLUSTER", "MYID")
     try:
-        node4.execute_command("CLUSTER", "MEET", "127.0.0.1", ports[0])
+        node4.execute_command("CLUSTER", "MEET", "127.0.0.1", ports[0], bus_port(ports[0]))
         deadline = time.time() + 10.0
         synced = False
         while time.time() < deadline:
@@ -770,7 +713,7 @@ def test_search_cluster_phase67(
         nodes[0].execute_command("ACL", "SETUSER", "localdrop", "reset", "on", "nopass",
                                  "+ft.dropindex", f"~p67h:{{{t0}}}:*")
         try:
-            with redis.Redis(protocol=2, host="127.0.0.1", port=ports[0],
+            with node_client(protocol=2, host="127.0.0.1", port=ports[0],
                              username="localdrop", password="unused") as restricted:
                 try:
                     restricted.execute_command("FT.DROPINDEX", "p67_hash", "DD")
@@ -807,11 +750,7 @@ def test_search_cluster_phase67(
         print("  PASS: gemini-search Phase 67 FT.DROPINDEX DD broadcast across all shards")
     finally:
         node4.close()
-        proc4.terminate()
-        try:
-            proc4.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc4.kill()
+        stop_node(proc4)
         for n in nodes:
             try:
                 n.execute_command("CLUSTER", "FORGET", node4_id)
@@ -832,19 +771,7 @@ def start_standalone_node(port: int, modules: list[str], node_dir: str) -> subpr
     ]
     for m in modules:
         cmd.extend(["--loadmodule", os.path.abspath(m)])
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    deadline = time.time() + 10.0
-    while time.time() < deadline:
-        try:
-            c = redis.Redis(protocol=2, host="127.0.0.1", port=port)
-            if c.ping():
-                c.close()
-                return proc
-        except Exception:
-            time.sleep(0.05)
-    proc.terminate()
-    out, err = proc.communicate(timeout=5)
-    raise RuntimeError(f"Standalone node on {port} failed:\n{out.decode()}\n{err.decode()}")
+    return start_node(cmd, port, node_dir)
 
 
 def make_unit_vec(dim: int, seed: int) -> bytes:
@@ -863,12 +790,12 @@ def test_search_cluster_phase68_golden_parity(
     workdir: str,
 ) -> None:
     """Phase 68 golden parity: 3,000 identical Hash+JSON+128d/768d vector docs on Standalone vs 3-node Cluster."""
-    sa_port = find_free_ports(1)[0]
+    sa_port = cluster_ports(1)[0]
     sa_proc = start_standalone_node(sa_port, modules, os.path.join(workdir, "standalone_p68"))
-    sa = redis.Redis(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=True)
-    sa_raw = redis.Redis(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=False)
-    rc_raw = RedisCluster(protocol=2, host="127.0.0.1", port=ports[0], decode_responses=False)
-    nodes_raw = [redis.Redis(protocol=2, host="127.0.0.1", port=p, decode_responses=False) for p in ports]
+    sa = node_client(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=True)
+    sa_raw = node_client(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=False)
+    rc_raw = cluster_client(protocol=2, host="127.0.0.1", port=ports[0], decode_responses=False)
+    nodes_raw = node_clients(ports, decode_responses=False, protocol=2)
     try:
         # 1. Create identical schemas on Standalone and 3-node Cluster
         hash_schema = [
@@ -955,7 +882,7 @@ def test_search_cluster_phase68_golden_parity(
         sa_pipe.execute()
 
         # Check the wire type, including the async VECTOR_RANGE result path.
-        sa3 = redis.Redis(protocol=3, host="127.0.0.1", port=sa_port, decode_responses=False)
+        sa3 = node_client(protocol=3, host="127.0.0.1", port=sa_port, decode_responses=False)
         threshold = sa.execute_command("FT.CONFIG", "GET", "ASYNC_MIN_DOCS")[0][1]
         try:
             for minimum in (9999, 1):
@@ -1135,11 +1062,7 @@ def test_search_cluster_phase68_golden_parity(
         rc_raw.close()
         sa_raw.close()
         sa.close()
-        sa_proc.terminate()
-        try:
-            sa_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            sa_proc.kill()
+        stop_node(sa_proc)
 
 
 def test_search_cluster_phase69(
@@ -1153,13 +1076,13 @@ def test_search_cluster_phase69(
     FT.INFO (+ background indexing progress), FT.TAGVALS, FT.SPELLCHECK, FT.SUG*, FT.PROFILE."""
     print("[7/7] Testing gemini-search Phase 69 (FT.HYBRID, BM25 DFS, INFO/TAGVALS/SPELLCHECK/SUG/PROFILE)...")
 
-    sa_port = find_free_ports(1)[0]
+    sa_port = cluster_ports(1)[0]
     sa_dir = os.path.join(workdir, "standalone_p69")
     sa_proc = start_standalone_node(sa_port, modules, sa_dir)
-    sa = redis.Redis(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=True)
-    sa_raw = redis.Redis(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=False)
-    rc_raw = RedisCluster(protocol=2, host="127.0.0.1", port=ports[0], decode_responses=False)
-    nodes_raw = [redis.Redis(protocol=2, host="127.0.0.1", port=p, decode_responses=False) for p in ports]
+    sa = node_client(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=True)
+    sa_raw = node_client(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=False)
+    rc_raw = cluster_client(protocol=2, host="127.0.0.1", port=ports[0], decode_responses=False)
+    nodes_raw = node_clients(ports, decode_responses=False, protocol=2)
 
     def parse_kv_list(flat):
         return {flat[i]: flat[i + 1] for i in range(0, len(flat), 2)}
@@ -1482,11 +1405,7 @@ def test_search_cluster_phase69(
         rc_raw.close()
         sa_raw.close()
         sa.close()
-        sa_proc.terminate()
-        try:
-            sa_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            sa_proc.kill()
+        stop_node(sa_proc)
 
 
 def test_search_cluster_phase70(
@@ -1500,13 +1419,13 @@ def test_search_cluster_phase70(
     + 2-level GROUPBY + KNN aggregate), cross-node FT.CURSOR READ/DEL & MAXIDLE, CLUSTER_AGG_MAX_GROUPS."""
     print("[8/8] Testing gemini-search Phase 70 (FT.AGGREGATE 12-reducer Map-Reduce & Cluster FT.CURSOR)...")
 
-    sa_port = find_free_ports(1)[0]
+    sa_port = cluster_ports(1)[0]
     sa_dir = os.path.join(workdir, "standalone_p70")
     sa_proc = start_standalone_node(sa_port, modules, sa_dir)
-    sa = redis.Redis(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=True)
-    sa_raw = redis.Redis(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=False)
-    rc_raw = RedisCluster(protocol=2, host="127.0.0.1", port=ports[0], decode_responses=False)
-    nodes_raw = [redis.Redis(protocol=2, host="127.0.0.1", port=p, decode_responses=False) for p in ports]
+    sa = node_client(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=True)
+    sa_raw = node_client(protocol=2, host="127.0.0.1", port=sa_port, decode_responses=False)
+    rc_raw = cluster_client(protocol=2, host="127.0.0.1", port=ports[0], decode_responses=False)
+    nodes_raw = node_clients(ports, decode_responses=False, protocol=2)
 
     def rows_to_dicts(raw_rows):
         if raw_rows and isinstance(raw_rows[0], int):
@@ -1728,11 +1647,7 @@ def test_search_cluster_phase70(
         rc_raw.close()
         sa_raw.close()
         sa.close()
-        sa_proc.terminate()
-        try:
-            sa_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            sa_proc.kill()
+        stop_node(sa_proc)
 
 
 def test_search_cluster_phase71(
@@ -1749,8 +1664,8 @@ def test_search_cluster_phase71(
     print("[9/9] Testing gemini-search Phase 71 (Live 500-slot MIGRATE, 6-node Failover & RPC Auth)...")
 
     # ── Part A: Concurrent 500-slot live MIGRATE with continuous FT.SEARCH & FT.HYBRID ──
-    rc_raw = RedisCluster(protocol=2, host="127.0.0.1", port=ports[0], decode_responses=False)
-    nodes_raw = [redis.Redis(protocol=2, host="127.0.0.1", port=p, decode_responses=False) for p in ports]
+    rc_raw = cluster_client(protocol=2, host="127.0.0.1", port=ports[0], decode_responses=False)
+    nodes_raw = node_clients(ports, decode_responses=False, protocol=2)
     try:
         assert nodes[0].execute_command(
             "FT.CREATE", "p71_mig", "ON", "HASH", "PREFIX", "1", "p71m:",
@@ -1781,8 +1696,8 @@ def test_search_cluster_phase71(
         query_count = [0]
 
         def query_worker() -> None:
-            q_node = redis.Redis(protocol=2, host="127.0.0.1", port=ports[2], decode_responses=True)
-            q_node_raw = redis.Redis(protocol=2, host="127.0.0.1", port=ports[2], decode_responses=False)
+            q_node = node_client(protocol=2, host="127.0.0.1", port=ports[2], decode_responses=True)
+            q_node_raw = node_client(protocol=2, host="127.0.0.1", port=ports[2], decode_responses=False)
             try:
                 while not stop_ev.is_set():
                     res = q_node.execute_command(
@@ -1823,7 +1738,7 @@ def test_search_cluster_phase71(
                 keys = nodes[0].execute_command("CLUSTER", "GETKEYSINSLOT", slot, 100)
                 if not keys:
                     break
-                nodes[0].execute_command("MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "KEYS", *keys)
+                migrate_keys(nodes[0], ports[1], keys)
                 migrated_keys += len(keys)
             for n in nodes:
                 n.execute_command("CLUSTER", "SETSLOT", slot, "NODE", dst_id)
@@ -1846,7 +1761,7 @@ def test_search_cluster_phase71(
         rc_raw.close()
 
     # ── Part B: 6-Node (3M + 3R) Failover + ON_TIMEOUT FAIL/RETURN + CLUSTER_AUTH_TOKEN ──
-    ha_ports = find_free_ports(6)
+    ha_ports = cluster_ports(6)
     ha_dir = os.path.join(workdir, "ha_6node")
     ha_procs: list[subprocess.Popen] = []
     ha_nodes: list[redis.Redis] = []
@@ -1860,7 +1775,7 @@ def test_search_cluster_phase71(
                     node_timeout_ms=2000, module_args=mod_args,
                 )
             )
-        ha_nodes = [redis.Redis(protocol=2, host="127.0.0.1", port=p, decode_responses=True) for p in ha_ports]
+        ha_nodes = node_clients(ha_ports, decode_responses=True, protocol=2)
 
         # Assign slots to 3 masters (0, 1, 2)
         ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
@@ -1869,7 +1784,7 @@ def test_search_cluster_phase71(
 
         # Meet all 6 nodes
         for p in ha_ports[1:]:
-            ha_nodes[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p)
+            ha_nodes[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p, bus_port(p))
 
         deadline = time.time() + 15.0
         while time.time() < deadline:
@@ -1935,18 +1850,20 @@ def test_search_cluster_phase71(
             "SCHEMA", "cat", "TAG", "price", "NUMERIC", "SORTABLE",
         ) == "OK"
 
-        ha_rc = RedisCluster(protocol=2, host="127.0.0.1", port=ha_ports[0], decode_responses=True)
+        ha_rc = cluster_client(protocol=2, host="127.0.0.1", port=ha_ports[0], decode_responses=True)
         for i in range(300):
             ha_rc.hset(f"p71ha:{i:03d}", mapping={"cat": f"g{i % 6}", "price": str(100 + i)})
+        # WAIT on these admin connections alone does not cover ha_rc's writes.
         for m in ha_nodes[:3]:
             assert m.execute_command("WAIT", 1, 3000) >= 1
+        group = [(i, port, ha_nodes[i]) for i, port in enumerate(ha_ports)]
+        wait_for_seed(group[:3], group[3:])
 
         assert ha_nodes[0].execute_command("FT.SEARCH", "p71_ha", "*", "LIMIT", "0", "0") == [300]
         assert int(parse_kv_list(ha_nodes[0].execute_command("FT.INFO", "p71_ha"))["num_docs"]) == 300
 
         # 3. SIGKILL Master 1!
-        ha_procs[1].kill()
-        ha_procs[1].wait(timeout=5)
+        stop_node(ha_procs[1], crash=True)
 
         # 4. ON_TIMEOUT FAIL (default) MUST raise an error (never silent partial result)
         try:
@@ -2008,13 +1925,7 @@ def test_search_cluster_phase71(
             ha_rc.close()
         for c in ha_nodes:
             c.close()
-        for p in ha_procs:
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    p.kill()
+        stop_nodes(ha_procs)
 
 
 def main() -> int:
@@ -2031,7 +1942,7 @@ def main() -> int:
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
 
-    ports = find_free_ports(3)
+    ports = cluster_ports(3)
     workdir = tempfile.mkdtemp(prefix="gemini_cluster_test_")
     procs: list[subprocess.Popen] = []
     nodes: list[redis.Redis] = []
@@ -2041,7 +1952,7 @@ def main() -> int:
         for idx, p in enumerate(ports):
             procs.append(start_cluster_node(p, modules, os.path.join(workdir, f"node{idx}")))
         nodes = setup_3node_cluster(ports)
-        rc = RedisCluster(protocol=2, host="127.0.0.1", port=ports[0], decode_responses=True)
+        rc = cluster_client(protocol=2, host="127.0.0.1", port=ports[0], decode_responses=True)
 
         test_routing_and_keyspecs(rc, nodes)
         test_live_slot_migration(rc, nodes, ports)
@@ -2052,20 +1963,17 @@ def main() -> int:
             test_search_cluster_phase69(rc, nodes, ports, modules, workdir)
             test_search_cluster_phase70(rc, nodes, ports, modules, workdir)
             test_search_cluster_phase71(rc, nodes, ports, modules, search_so, workdir)
-        print("\nAll Redis 7 Cluster integration tests PASSED!")
-        return 0
     finally:
-        if rc:
-            rc.close()
-        for c in nodes:
-            c.close()
-        for proc in procs:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            stop_nodes()
+        finally:
+            if rc:
+                rc.close()
+            for c in nodes:
+                c.close()
+            shutil.rmtree(workdir, ignore_errors=True)
+    print("\nAll Redis 7 Cluster integration tests PASSED!")
+    return 0
 
 
 if __name__ == "__main__":

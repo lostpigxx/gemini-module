@@ -13,35 +13,15 @@ Usage:
 """
 
 import os
-import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 
-
-def find_free_cluster_ports(count=3):
-    chosen = []
-    base = random.randint(22000, 42000)
-    for offset in range(600):
-        port = base + offset
-        if port in chosen:
-            continue
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, \
-                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-                s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s1.bind(("127.0.0.1", port))
-                s2.bind(("127.0.0.1", port + 10000))
-                chosen.append(port)
-                if len(chosen) == count:
-                    return chosen
-        except OSError:
-            continue
-    raise RuntimeError("Could not find free cluster port pairs")
+from cluster_helpers import bus_port, cluster_ports
+from cluster_migration import migrate
+from soak_server import SoakServer, stop_servers
 
 
 class RespError(Exception):
@@ -154,21 +134,6 @@ def find_key_for_slot_range(prefix: str, lo: int, hi: int) -> tuple[str, int]:
     raise RuntimeError(f"Could not find key in slot range [{lo}, {hi}]")
 
 
-def wait_ping(port, timeout=10.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return True
-            c.close()
-        except OSError:
-            pass
-        time.sleep(0.05)
-    return False
-
-
 def main():
     mod_path = os.path.abspath(sys.argv[1] if len(sys.argv) >= 2 else "./build/gemini_graph.so")
     server_bin = os.environ.get("REDIS_SERVER") or shutil.which("redis-server") or shutil.which("valkey-server")
@@ -176,44 +141,36 @@ def main():
         print("FAIL: neither redis-server nor valkey-server found in PATH")
         sys.exit(1)
 
-    ports = find_free_cluster_ports(3)
+    ports = cluster_ports(3)
     tmpdir = tempfile.mkdtemp(prefix="gemini_graph_cluster_")
-    procs = []
-    clients = []
+    servers = []
 
     try:
         for idx, port in enumerate(ports):
             ndir = os.path.join(tmpdir, f"node{idx}")
             os.makedirs(ndir, exist_ok=True)
-            logf = open(os.path.join(ndir, "server.log"), "wb")
-            p = subprocess.Popen(
-                [
-                    server_bin,
-                    "--port", str(port),
-                    "--dir", ndir,
-                    "--cluster-enabled", "yes",
-                    "--cluster-config-file", f"nodes-{port}.conf",
-                    "--cluster-node-timeout", "3000",
-                    "--save", "",
-                    "--appendonly", "no",
-                    "--enable-debug-command", "local",
-                    "--loadmodule", mod_path,
-                    "--loglevel", "warning",
-                ],
-                stdout=logf,
-                stderr=logf,
-            )
-            procs.append((p, logf))
+            cmd = [
+                server_bin,
+                "--port", str(port),
+                "--dir", ndir,
+                "--cluster-port", str(bus_port(port)),
+                "--cluster-enabled", "yes",
+                "--cluster-config-file", f"nodes-{port}.conf",
+                "--cluster-node-timeout", "3000",
+                "--save", "",
+                "--appendonly", "no",
+                "--enable-debug-command", "local",
+                "--loadmodule", mod_path,
+                "--loglevel", "warning",
+            ]
+            servers.append(SoakServer(cmd, port, ndir, RespClient, 10, stop_timeout=3))
+        clients = [server.client for server in servers]
 
-        for port in ports:
-            assert wait_ping(port), f"Node {port} failed to start"
-
-        clients = [RespClient("127.0.0.1", p) for p in ports]
         slot_ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
         for i, (lo, hi) in enumerate(slot_ranges):
             clients[i].cmd("CLUSTER", "ADDSLOTSRANGE", lo, hi)
         for i in range(1, 3):
-            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[i])
+            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[i], bus_port(ports[i]))
 
         # Wait for cluster_state:ok on all 3 nodes
         deadline = time.time() + 15.0
@@ -257,7 +214,7 @@ def main():
         # 3. Live slot MIGRATE from shard 0 -> shard 1
         clients[1].cmd("CLUSTER", "SETSLOT", slot0, "IMPORTING", node_ids[0])
         clients[0].cmd("CLUSTER", "SETSLOT", slot0, "MIGRATING", node_ids[1])
-        mig_res = clients[0].cmd("MIGRATE", "127.0.0.1", ports[1], "", 0, 5000, "KEYS", k0)
+        mig_res = migrate(clients[0].cmd, ports[1], servers[1].proc, "", "KEYS", k0)
         assert mig_res == "OK", f"MIGRATE failed: {mig_res}"
         for c in clients:
             c.cmd("CLUSTER", "SETSLOT", slot0, "NODE", node_ids[1])
@@ -282,23 +239,12 @@ def main():
             assert "MOVED" in str(e) and str(ports[1]) in str(e), f"Expected MOVED to {ports[1]}, got: {e}"
             moved_after = True
         assert moved_after, "Expected -MOVED from old shard 0 after MIGRATE"
-
-        print(f"=== gemini-graph 3-Node Cluster & MIGRATE Test PASSED ({os.path.basename(server_bin)}) ===")
     finally:
-        for c in clients:
-            c.close()
-        for p, logf in procs:
-            try:
-                p.terminate()
-                p.wait(timeout=3)
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-            logf.close()
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
+        try:
+            stop_servers(servers)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    print(f"=== gemini-graph 3-Node Cluster & MIGRATE Test PASSED ({os.path.basename(server_bin)}) ===")
 
 if __name__ == "__main__":
     main()

@@ -1048,6 +1048,74 @@ test "BF.EXISTS binary item with null bytes" {
 
 puts "\n=== RDB persistence ==="
 
+test_assert "Both Bloom launchers wait for RDB loading before the first data command" {
+  set dir [file join $test_dir loading]
+  file mkdir $dir
+  set seed_port [find_free_port]
+  set seed [BloomAof::StartTestServer load $module_path $seed_port $dir --save ""]
+  for {set i 0} {$i < 500} {incr i} {
+    redis_command $seed SET k$i "fixture-$i-abcdefghijklmnopqrstuvwxyz"
+  }
+  redis_command $seed BF.ADD target hello
+  redis_command $seed SAVE
+  BloomAof::ShutdownTestServer NOSAVE $seed_port
+  set conf [file join $dir redis.conf]
+  set f [open $conf w]
+  puts $f "dbfilename load_tcl_test.rdb\nloadmodule $module_path"
+  close $f
+  # Serve INFO while the snapshot is still being read. Assert on the first
+  # data command, without waiting or retrying it in the test.
+  set delay {--key-load-delay 1000 --loading-process-events-interval-bytes 1024}
+  foreach mode {direct conf} {
+    set probe [find_free_port]
+    if {$mode eq "direct"} {
+      set fd [start_redis $probe $dir load_tcl_test.rdb {*}$delay]
+    } else {
+      set fd [start_redis_with_conf $conf $probe $dir {*}$delay]
+    }
+    set failed [catch {
+      if {[redis_command $fd BF.EXISTS target hello] != 1 ||
+          [redis_command $fd DBSIZE] != 501} { error "Incomplete dataset after $mode startup" }
+    } err opts]
+    catch {redis_command $fd SHUTDOWN NOSAVE}
+    close $fd
+    if {$failed} { return -options $opts $err }
+  }
+}
+
+test_assert "Both Bloom launchers reap the child after a failed readiness probe" {
+  set probe_dir [file join $test_dir probe]
+  file mkdir $probe_dir
+  set conf [file join $probe_dir redis.conf]
+  set f [open $conf w]
+  puts $f "loadmodule $module_path"
+  close $f
+  rename BloomAof::WaitForServer BloomAof::RealWaitForServer
+  proc BloomAof::WaitForServer {port pid timeout} {
+    set ::probe_pid $pid
+    close [RealWaitForServer $port $pid $timeout]
+    error "injected readiness failure"
+  }
+  set failed [catch {
+    foreach mode {direct conf} {
+      set probe [find_free_port]
+      set rejected [catch {
+        if {$mode eq "direct"} {
+          start_redis $probe $probe_dir probe.rdb
+        } else {
+          start_redis_with_conf $conf $probe $probe_dir
+        }
+      } msg]
+      if {!$rejected || $msg ne "injected readiness failure"} { error "Unexpected $mode result: $msg" }
+      if {![catch {exec kill -0 $probe_pid}]} { error "$mode left pid $probe_pid alive" }
+    }
+  } err opts]
+  rename BloomAof::WaitForServer {}
+  rename BloomAof::RealWaitForServer BloomAof::WaitForServer
+  if {$failed} { return -options $opts $err }
+  if {[r PING] ne "PONG"} { error "Main server lost" }
+}
+
 test_assert "Data survives BGSAVE + restart" {
   r DEL persist_test
   r BF.RESERVE persist_test 0.01 1000
@@ -1081,26 +1149,30 @@ puts "\n=== AOF persistence ==="
 
 # A header-only import exercises the zero cursor. A multi-layer import with
 # the first layer present checks that COPY and reload preserve non-zero cursors.
-proc begin_bloom_import {src dst cursor} {
-  r DEL $src $dst
-  r BF.RESERVE $src 0.001 10
-  for {set i 0} {$i < 100} {incr i} { r BF.ADD $src "persist:$i" }
+proc begin_bloom_import {src dst cursor {fd ""}} {
+  if {$fd eq ""} { set fd $::redis_fd }
+  redis_command $fd DEL $src $dst
+  redis_command $fd BF.RESERVE $src 0.001 10
+  for {set i 0} {$i < 100} {incr i} { redis_command $fd BF.ADD $src "persist:$i" }
   for {set i 0} {$i <= $cursor} {incr i} {
-    r BF.LOADCHUNK $dst {*}[r BF.SCANDUMP $src $i]
+    redis_command $fd BF.LOADCHUNK $dst {*}[redis_command $fd BF.SCANDUMP $src $i]
   }
 }
-proc finish_bloom_import {src dst cursor} {
-  if {![catch {r BF.EXISTS $dst persist:0} err] || $err ne "ERR filter is being loaded"} {
+proc finish_bloom_import {src dst cursor {fd ""}} {
+  if {$fd eq ""} { set fd $::redis_fd }
+  if {![catch {redis_command $fd BF.EXISTS $dst persist:0} err] || $err ne "ERR filter is being loaded"} {
     error "$dst did not retain the loading state: $err"
   }
   set next [expr {$cursor + 1}]
   while {1} {
-    lassign [r BF.SCANDUMP $src $next] next bytes
+    lassign [redis_command $fd BF.SCANDUMP $src $next] next bytes
     if {!$next} break
-    r BF.LOADCHUNK $dst $next $bytes
+    redis_command $fd BF.LOADCHUNK $dst $next $bytes
   }
-  if {[r DEBUG DIGEST-VALUE $src] ne [r DEBUG DIGEST-VALUE $dst]} { error "Incomplete import of $dst" }
-  if {![r BF.EXISTS $dst persist:99]} { error "Missing item in $dst" }
+  if {[redis_command $fd DEBUG DIGEST-VALUE $src] ne [redis_command $fd DEBUG DIGEST-VALUE $dst]} {
+    error "Incomplete import of $dst"
+  }
+  if {![redis_command $fd BF.EXISTS $dst persist:99]} { error "Missing item in $dst" }
 }
 
 test_assert "BF.LOADCHUNK resumes after header reload, COPY, DUMP/RESTORE and multi-layer reload" {
@@ -1113,52 +1185,52 @@ test_assert "BF.LOADCHUNK resumes after header reload, COPY, DUMP/RESTORE and mu
   foreach dst {progress_dst progress_copy progress_restore} { finish_bloom_import progress_src $dst 1 }
 }
 
+test_assert "Failed AOF probes reap only the auxiliary server and require a real restart" {
+  foreach fault {timeout no_restart} {
+    set failed [catch {
+      WithBloomAofServer {
+        set probe_pid [BloomAof::TestServerPid $aof_port]
+        if {$fault eq "timeout"} {
+          redis_command $afd CLIENT PAUSE 1000 ALL
+          BloomAof::RewriteAof $afd 100
+        }
+      }
+    } err]
+    set expected [expr {$fault eq "timeout" ? "*timeout*" : "*did not restart pid*"}]
+    if {!$failed || ![string match $expected $err]} { error "Unexpected $fault result: $err" }
+    if {![catch {exec kill -0 $probe_pid}]} { error "$fault left pid $probe_pid alive" }
+    if {[r PING] ne "PONG"} { error "Main connection lost after $fault" }
+  }
+}
+
 foreach preamble {yes no} {
   test_assert "Data and partial imports survive AOF rewrite + restart (preamble $preamble)" {
-    global redis_fd port module_path test_dir
+    WithBloomAofServer {
+      redis_command $afd DEL aof_test
+      redis_command $afd BF.RESERVE aof_test 0.01 100
+      for {set i 0} {$i < 50} {incr i} {
+        redis_command $afd BF.ADD aof_test "aof_item_$i"
+      }
 
-    # Restart server with AOF enabled
-    catch {redis_command $redis_fd SHUTDOWN NOSAVE}
-    catch {close $redis_fd}
-    wait_port_closed localhost $port
-
-    # Cleanup old AOF/RDB inside isolated test_dir
-    catch {file delete -force $test_dir/bloom_tcl_test.rdb}
-    catch {file delete -force $test_dir/appendonlydir}
-
-    set redis_fd [start_redis $port $::test_dir bloom_tcl_test.rdb --appendonly yes]
-
-    r DEL aof_test
-    r BF.RESERVE aof_test 0.01 100
-    for {set i 0} {$i < 50} {incr i} {
-      r BF.ADD aof_test "aof_item_$i"
-    }
-
-    begin_bloom_import aof_src aof_dst 1
-    r CONFIG SET aof-use-rdb-preamble $preamble
-    r BGREWRITEAOF
-    wait_persistence_idle aof_rewrite_in_progress
-    if {![string match "*aof_last_bgrewrite_status:ok*" [r INFO persistence]]} { error "AOF rewrite failed" }
-
-    # Restart
-    catch {redis_command $redis_fd SHUTDOWN NOSAVE}
-    catch {close $redis_fd}
-    wait_port_closed localhost $port
-
-    set redis_fd [start_redis $port $::test_dir bloom_tcl_test.rdb --appendonly yes]
-
-    finish_bloom_import aof_src aof_dst 1
-    set card [r BF.CARD aof_test]
-    if {$card != 50} { error "Card=$card after AOF restart, expected 50" }
-
-    for {set i 0} {$i < 50} {incr i} {
-      set exists [r BF.EXISTS aof_test "aof_item_$i"]
-      if {$exists != 1} { error "False negative for aof_item_$i after AOF restart" }
-    }
-
-    # Disable AOF and clean up for subsequent tests
-    r CONFIG SET appendonly no
-    catch {file delete -force $test_dir/appendonlydir}
+      begin_bloom_import aof_src aof_dst 1 $afd
+      # The initial empty RDB + incremental log could also survive a restart.
+      set previous [BloomAof::AofBasePath $aof_dir]
+      BloomAof::RewriteAof $afd 15000
+      set base [BloomAof::ActiveAofBase $aof_dir]
+      if {$base eq $previous} { error "AOF base did not change: $base" }
+      if {[file extension $base] ne [expr {$preamble eq "yes" ? ".rdb" : ".aof"}]} {
+        error "Unexpected base for preamble $preamble: $base"
+      }
+      set afd [BloomAof::RestartTestServer $aof_port]
+      finish_bloom_import aof_src aof_dst 1 $afd
+      set card [redis_command $afd BF.CARD aof_test]
+      if {$card != 50} { error "Card=$card after AOF restart, expected 50" }
+      for {set i 0} {$i < 50} {incr i} {
+        if {[redis_command $afd BF.EXISTS aof_test "aof_item_$i"] != 1} {
+          error "False negative for aof_item_$i after AOF restart"
+        }
+      }
+    } $preamble
   }
 }
 
@@ -1317,7 +1389,7 @@ test_assert "Native BF config overrides filter defaults" {
 
 test_error "Startup rejects an occupied port without shutting down its owner" {
   start_redis $port $test_dir collision.rdb
-} "Port $port belongs to PID *"
+} "Port $port belongs to pid *"
 
 test_assert "Original server still responds after a port collision" {
   if {[r PING] ne "PONG"} { error "Original server is unavailable" }

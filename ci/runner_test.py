@@ -1,0 +1,466 @@
+"""Regression checks for CI false positives and isolation. No live server required."""
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, Mock, patch
+
+import bitmap_soak_test as bitmap
+import graph_soak_test as graph
+import json_soak_test as json_soak
+import linux_combined_chaos_test as chaos
+import queue_soak_test as queue
+import ratelimit_soak_test as ratelimit
+import timeseries_soak_test as timeseries
+import redis
+import search_cluster_soak_test as cluster
+import search_soak_test as search
+from cluster_helpers import bus_port, cluster_ports, paused_node
+from linux_combined_chaos_test import expected_read_error, verify_write_recovery, write_live_hash
+from persistence import bgsave, rewrite_aof, wait_persistence
+from soak_resp import renew_lease
+from soak_server import SoakServer, startup_deadline
+
+
+class RunnerTest(unittest.TestCase):
+    def test_bitmap_worker_handshake_and_zero_activity_fail(self):
+        errors, stop, work = [], threading.Event(), Mock()
+        with patch.object(bitmap.socket, "create_connection") as open_socket, \
+                patch.object(bitmap.RespClient, "cmd", return_value={"proto": 2}):
+            bitmap.run_worker(0, lambda: bitmap.RespClient("127.0.0.1", 1234, proto=3), work, errors, stop)
+            open_socket.return_value.close.assert_called_once()
+        work.assert_not_called()
+        self.assertTrue(stop.is_set())
+        with self.assertRaisesRegex(RuntimeError, "Expected RESP3"):
+            bitmap.check_workers(errors, [0])
+        for counts in ([], [0, 0], [120, 0]):
+            with self.assertRaisesRegex(RuntimeError, "Missing Bitmap"):
+                bitmap.check_workers([], counts)
+
+    def test_bitmap_reserves_rewrite_across_final_save(self):
+        setting = "auto-aof-rewrite-percentage"
+        for config in ([setting, "75"], {setting: "75"}):
+            admin, events = Mock(), []
+
+            def command(*args):
+                events.append(args)
+                if args == ("CONFIG", "GET", setting):
+                    return config
+                if args == ("INFO", "persistence"):
+                    return self.idle_info(events.count(("BGREWRITEAOF",)))
+                if args == ("BGREWRITEAOF",):
+                    return "Background append only file rewriting started"
+                return "OK"
+
+            admin.cmd.side_effect = command
+            bitmap.start_maintenance(admin, "BGREWRITEAOF", final_snapshot=True)
+            info = ("INFO", "persistence")
+            self.assertEqual(events, [info, ("CONFIG", "GET", setting), ("CONFIG", "SET", setting, 0),
+                                      info, ("SAVE",), ("BGREWRITEAOF",), info, ("CONFIG", "SET", setting, "75")])
+
+    @staticmethod
+    def idle_info(count):
+        return ("rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n"
+                "aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\n"
+                f"aof_last_bgrewrite_status:ok\r\naof_rewrites:{count}\r\n")
+
+    def test_rewrite_requires_new_successful_child(self):
+        started = "Background append only file rewriting started"
+        for reply, final, reason in (
+            ("PONG", self.idle_info(5), "did not start"),
+            (started, self.idle_info(4), "Expected one"),
+            (started, self.idle_info(6), "Expected one"),
+            (started, self.idle_info("+5"), "Bad aof_rewrites"),
+            (started, self.idle_info(5).replace("rewrite_status:ok", "rewrite_status:err"), "status failed"),
+        ):
+            with self.subTest(reply=reply, final=final):
+                client = Mock()
+                client.cmd.side_effect = [["auto-aof-rewrite-percentage", "75"], "OK", self.idle_info(4), reply, final]
+                with self.assertRaisesRegex(AssertionError, reason):
+                    rewrite_aof(client, 1)
+
+    def test_bgsave_requires_one_successful_child(self):
+        def idle(count):
+            return self.idle_info(5) + f"rdb_saves:{count}\r\n"
+
+        started = "Background saving started"
+        for reply, final, reason in (
+            ("PONG", idle(5), "did not start"),
+            (started, idle(4), "Expected rdb_saves=5"),
+            (started, idle(6), "Expected rdb_saves=5"),
+            (started, idle("+5"), "Bad rdb_saves"),
+            (started, idle(5).replace("bgsave_status:ok", "bgsave_status:err"), "status failed"),
+        ):
+            with self.subTest(reply=reply, final=final):
+                client = Mock()
+                client.cmd.side_effect = [idle(4), reply, final]
+                with self.assertRaisesRegex(AssertionError, reason):
+                    bgsave(client, 1)
+        client = Mock()
+        client.cmd.side_effect = [idle(4), started, idle(5), started, idle(5), idle(5)]
+        first = bgsave(client, 1, defer=True)
+        second = bgsave(client, 1, defer=True, previous=first)
+        self.assertEqual((first, second), (5, 6))
+        with self.assertRaisesRegex(AssertionError, "Expected rdb_saves=6"):
+            bgsave(client, 1, defer=True, previous=second)
+        with self.assertRaisesRegex(AssertionError, "Expected rdb_saves=6"):
+            wait_persistence(client, "rdb", 1, expected_saves=second)
+
+    def test_renew_requires_absolute_expiry_in_command_window(self):
+        for cmd, ttl in (("Q.RENEW", 120), ("RL.RENEW", 2000)):
+            for value in (1, True, ttl, ttl + 999, ttl + 1000, ttl + 1001, ttl + 1002):
+                client = Mock()
+                client.cmd.return_value = value
+                with self.subTest(command=cmd, value=value), \
+                        patch("soak_resp.time.time_ns", side_effect=[1_000_000_000, 1_001_000_000]):
+                    if value in (ttl + 1000, ttl + 1001):
+                        self.assertEqual(renew_lease(client, cmd, "key", ttl_ms=ttl), value)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "expiry"):
+                            renew_lease(client, cmd, "key", ttl_ms=ttl)
+                client.cmd.assert_called_once_with(cmd, "key", "TTL", str(ttl))
+
+    def test_dag_and_settlement_require_effective_success(self):
+        child = ["id", "child", "duplicate", 0, "state", "PENDING"]
+        queue.check_dag_child(child, "parent")
+        for reply in ("PONG", 1, ["id", "parent", *child[2:]], [*child[:3], 1, *child[4:]], [*child[:-1], "INVALID"]):
+            with self.subTest(reply=reply), self.assertRaisesRegex(AssertionError, "Invalid DAG"):
+                queue.check_dag_child(reply, "parent")
+
+        success = ["settled", 1, "status", "settled", "adjustments", []]
+        with patch("ratelimit_soak_test.time.time_ns", return_value=1_000_000_000):
+            for cmd in ("RL.SETTLE", "RL.RELEASE"):
+                self.assertTrue(ratelimit.check_settlement(cmd, success, 1100))
+                for status in ("not_found", "expired"):
+                    stale = ["settled", 0, "status", status, "adjustments", []]
+                    self.assertFalse(ratelimit.check_settlement(cmd, stale, 1000))
+                    with self.assertRaises(AssertionError):
+                        ratelimit.check_settlement(cmd, stale, 1100)
+                for reply in ("PONG", 1, ["settled", 0, *success[2:]]):
+                    with self.subTest(reply=reply), self.assertRaises(AssertionError):
+                        ratelimit.check_settlement(cmd, reply, 1100)
+
+    def test_cursor_delete_requires_success_then_absence_on_owner(self):
+        peer, owner = Mock(), Mock()
+        peer.execute_command.side_effect = redis.ResponseError("delete failed")
+        with self.assertRaisesRegex(redis.ResponseError, "delete failed"):
+            cluster.delete_cursor(peer, owner, 7)
+        peer.execute_command.side_effect = None
+        peer.execute_command.return_value = "PONG"
+        with self.assertRaisesRegex(AssertionError, "DEL reply"):
+            cluster.delete_cursor(peer, owner, 7)
+        owner.execute_command.assert_not_called()
+        peer.execute_command.return_value = "OK"
+        with self.assertRaisesRegex(AssertionError, "still readable"):
+            cluster.delete_cursor(peer, owner, 7)
+        owner.execute_command.side_effect = redis.ResponseError("read failed")
+        with self.assertRaisesRegex(redis.ResponseError, "read failed"):
+            cluster.delete_cursor(peer, owner, 7)
+        owner.execute_command.side_effect = redis.ResponseError("cursor not found")
+        cluster.delete_cursor(peer, owner, 7)
+        owner.execute_command.assert_called_with("FT.CURSOR", "READ", "csoak_h", "7")
+
+    def test_startup_alarm_bypasses_transport_retry(self):
+        with self.assertRaisesRegex(TimeoutError, "startup deadline"), startup_deadline(1234, 0.1):
+            try:
+                time.sleep(1)
+            except OSError:
+                self.fail("transport could retry after the startup alarm")
+
+    def test_startup_deadline_covers_partial_info_and_hello(self):
+        previous = signal.getsignal(signal.SIGALRM)
+        for module in (json_soak, search, bitmap):
+            sock, peer = socket.socketpair()
+            with self.subTest(module=module.__name__), sock, peer, tempfile.TemporaryDirectory() as directory, \
+                    patch("soak_server.subprocess.Popen") as spawn, patch.object(socket, "create_connection",
+                                                                              return_value=sock):
+                spawn.return_value.poll.return_value = None
+                sock.settimeout(2)
+                peer.sendall(b"$123\r\nx")
+                stop = threading.Event()
+
+                def drip():
+                    while not stop.wait(0.02):
+                        try:
+                            peer.sendall(b"x")
+                        except OSError:
+                            break
+
+                thread = threading.Thread(target=drip)
+                thread.start()
+                try:
+                    with self.assertRaisesRegex(TimeoutError, "startup deadline"):
+                        SoakServer(["redis-server"], 1234, directory, module.RespClient, 0.15)
+                finally:
+                    stop.set()
+                    thread.join()
+                self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+                spawn.return_value.kill.assert_called_once()
+                spawn.return_value.wait.assert_called_once()
+
+    def test_unexpected_chaos_errors_fail_even_during_election(self):
+        shards = {"01234567"}
+        for msg in ("ERR unexpected", "WRONGTYPE", "cluster shard unavailable (deadbeef)",
+                    "cluster shard query failed (01234567): ERR internal"):
+            self.assertFalse(expected_read_error(redis.ResponseError(msg), shards))
+        error = redis.ResponseError("cluster shard query failed (01234567): DISCONNECTED: socket poll error")
+        self.assertTrue(expected_read_error(error, shards))
+
+    def test_chaos_write_errors_require_affected_slot_and_node(self):
+        client, election = Mock(), threading.Event()
+        election.set()
+        # ch:{w6}:1226 maps to slot 1883, ch:{w0}:1000 to 10141.
+        def write(i, port):
+            client.get_node_from_key.return_value.port = port
+            return write_live_hash(client, i, election, range(5461, 10923), {10001, 10004}, {})
+
+        for error in (redis.TimeoutError(), redis.ConnectionError(), redis.exceptions.ReadOnlyError()):
+            client.hset.side_effect = error
+            with self.assertRaisesRegex(RuntimeError, "slot=1883 target=10000"):
+                write(1226, 10000)
+            with self.assertRaisesRegex(RuntimeError, "slot=1883 target=10001"):
+                write(1226, 10001)
+            with self.assertRaisesRegex(RuntimeError, "slot=10141 target=10000"):
+                write(1000, 10000)
+            self.assertFalse(write(1000, 10001))
+        client.hset.side_effect = redis.ResponseError("WRONGTYPE")
+        with self.assertRaisesRegex(RuntimeError, "WRONGTYPE"):
+            write(1000, 10001)
+        election.clear()
+        client.hset.side_effect = redis.TimeoutError()
+        with self.assertRaisesRegex(RuntimeError, "target=10001"):
+            write(1000, 10001)
+
+    def test_chaos_requires_new_write_and_owner_readback(self):
+        client, owner = Mock(), Mock()
+        owner.cluster.return_value = [(0, 16383, ("127.0.0.1", 10001))]
+        client.hset.return_value = 3
+        client.hget.return_value = "chaosdoc recovered 10001"
+        owner.hget.return_value = None
+        with self.assertRaises(AssertionError):
+            verify_write_recovery(client, [(10001, owner)], {"cj:{w6}:0": 1883}, {})
+        client.hset.assert_called_once()
+        client.hget.assert_called_once()
+        owner.hget.assert_called_once()
+
+    def test_chaos_checks_every_transient_slot_after_promotion(self):
+        client, owner, election = Mock(), Mock(), threading.Event()
+        election.set()
+        failed = {}
+        client.get_node_from_key.return_value.port = 10001
+        client.hset.side_effect = redis.exceptions.ReadOnlyError()
+        for i in (1007, 1007, 1010):
+            self.assertFalse(write_live_hash(client, i, election, range(5461, 10923), {10001, 10004}, failed))
+        self.assertEqual(failed, {6010: "ch:{w7}:1007", 7535: "ch:{w10}:1010"})
+        owner.cluster.return_value = [(5461, 10922, ("127.0.0.1", 10004))]
+        client.hget.return_value = owner.hget.return_value = "chaosdoc recovered 10004"
+        client.hset.reset_mock()
+        client.hset.side_effect = [3, 3, redis.TimeoutError("still unavailable")]
+        with self.assertRaisesRegex(RuntimeError, "slot=7535 owner=10004.*still unavailable"):
+            verify_write_recovery(client, [(10004, owner)], {"cj:{w0}:1": 10141}, failed)
+        self.assertEqual([call.args[0] for call in client.hset.call_args_list],
+                         ["ch:recovered:cj:{w0}:1", "ch:recovered:ch:{w7}:1007", "ch:recovered:ch:{w10}:1010"])
+        self.assertEqual(owner.hget.call_count, 2)
+
+    def test_index_deadline_interrupts_blocked_read(self):
+        previous = signal.getsignal(signal.SIGALRM)
+        sock, peer = socket.socketpair()
+        with sock, peer:
+            sock.settimeout(2)
+            with self.assertRaisesRegex(AssertionError, "JSON indexing exceeded"):
+                with chaos.index_deadline("blocked", 0.05):
+                    sock.recv(1)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0, 0))
+
+    def test_late_idle_index_is_rejected(self):
+        masters = [(10000 + i, Mock()) for i in range(3)]
+        for i, (_, client) in enumerate(masters):
+            client.cluster.return_value = str(i)
+            client.keys.return_value = [f"k{i}"]
+
+        def info(busy):
+            return dict(indexing=busy, percent_indexed=1 - busy, num_docs=3 - busy, cluster_shards=[
+                dict(node_id=str(i), num_docs=1 - (busy if not i else 0), indexing=busy if not i else 0)
+                for i in range(3)])
+
+        hits = dict(total_results=3, results=[dict(id=f"k{i}") for i in range(3)])
+        masters[0][1].execute_command.side_effect = [info(1), hits, info(0), hits, hits]
+        with patch.object(chaos, "time") as clock:
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = lambda _: setattr(clock.monotonic, "return_value", 2.1)
+            with self.assertRaisesRegex(AssertionError, "late FT.INFO"):
+                chaos.check_json_index(masters, {f"k{i}": i for i in range(3)}, "delayed")
+
+        replica = MagicMock()
+        replica.info.return_value = {"master_port": 10000}
+        replica.keys.return_value = ["k0"]
+        pipe = replica.pipeline.return_value.__enter__.return_value
+        pipe.execute.return_value = ("OK", "OK", dict(indexing=1, percent_indexed=0, num_docs=0))
+        replica.execute_command.side_effect = [dict(indexing=0, percent_indexed=1, num_docs=1),
+                                               dict(total_results=1, results=[dict(id="k0")])]
+        with patch.object(chaos, "time") as clock, patch.object(chaos, "wait_for_seed"):
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = lambda _: setattr(clock.monotonic, "return_value", 2.1)
+            with self.assertRaisesRegex(AssertionError, "TAKEOVER late FT.INFO"):
+                chaos.check_promotion_progress((0, *masters[0]), [(3, 10003, replica)])
+
+    def test_verified_server_rejects_replaced_worker_endpoint(self):
+        with tempfile.TemporaryDirectory() as directory, patch("soak_server.subprocess.Popen") as spawn:
+            proc = spawn.return_value
+            proc.pid, proc.poll.return_value, proc.wait.return_value = 123, None, 0
+            primary, stranger = Mock(), Mock()
+            primary.cmd.side_effect = ["process_id:123\r\nloading:0\r\n", "PONG"]
+            stranger.cmd.return_value = "process_id:321\r\nloading:0\r\n"
+            server = SoakServer(["redis-server"], 1234, directory, Mock(side_effect=[primary, stranger]), 1)
+            self.assertIs(server.client, primary)
+            with self.assertRaisesRegex(RuntimeError, "belongs to pid 321, expected 123"):
+                server.connect()
+            stranger.cmd.assert_called_once_with("INFO", "server", "persistence")
+            stranger.close.assert_called_once()
+            server.stop()
+            proc.terminate.assert_called_once()
+
+    def test_json_protocol_must_survive_restart(self):
+        first, second = Mock(), Mock()
+        first.cmd.return_value = {"proto": 3}
+        second.cmd.return_value = ["proto", 2]
+        protocol = json_soak.negotiate_protocol(first, "3")
+        with self.assertRaisesRegex(RuntimeError, "Expected RESP3"):
+            json_soak.negotiate_protocol(second, protocol)
+        second.cmd.assert_called_once_with("HELLO", "3")
+
+    def test_replication_deadlines(self):
+        result = subprocess.run(["tclsh", str(Path(__file__).with_name("replication_test.tcl"))],
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_port_reservation_survives_probe_close(self):
+        reserved = cluster_ports(6) + cluster_ports(6)
+        other = subprocess.check_output([
+            sys.executable, "-c", "from cluster_helpers import cluster_ports; print(*cluster_ports(6))"
+        ], cwd=Path(__file__).parent, text=True)
+        ports = reserved + list(map(int, other.split()))
+        self.assertEqual(len({p + offset for p in ports for offset in (0, 10000, 20000)}), 54)
+        self.assertEqual(len({n for p in ports for n in (p, p + 10000, bus_port(p), p + 20000)}), 72)
+
+    def test_rpc_waits_for_stop_and_resumes_on_error(self):
+        with subprocess.Popen(["sleep", "10"]) as proc:
+            send = proc.send_signal
+            delivery = threading.Timer(0.05, send, args=(signal.SIGSTOP,))
+
+            def delayed_send(sig):
+                if sig == signal.SIGSTOP:
+                    delivery.start()
+                else:
+                    send(sig)
+
+            try:
+                with patch.object(proc, "send_signal", delayed_send):
+                    with self.assertRaisesRegex(RuntimeError, "injected RPC failure"):
+                        with paused_node(proc):
+                            state = Path(f"/proc/{proc.pid}/status").read_text()
+                            self.assertIn("State:\tT", state)
+                            raise RuntimeError("injected RPC failure")
+                proc.terminate()
+                proc.wait(timeout=1)  # A stopped process cannot handle SIGTERM.
+            finally:
+                delivery.cancel()
+                proc.kill()
+
+    def test_failed_or_scheduled_rewrite_is_not_success(self):
+        client = Mock()
+        idle = "aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:"
+        client.cmd.side_effect = [idle + "1\r\naof_last_bgrewrite_status:ok",
+                                  idle + "0\r\naof_last_bgrewrite_status:err"]
+        with self.assertRaisesRegex(AssertionError, "aof_last_bgrewrite_status"):
+            wait_persistence(client, "aof", 1)
+        client.cmd.side_effect = None
+        client.cmd.return_value = "rdb_bgsave_in_progress:1"
+        with self.assertRaises(TimeoutError):
+            wait_persistence(client, "rdb", 0)
+
+    def test_persistence_rejects_late_idle_status(self):
+        client = Mock()
+        client.cmd.return_value = ("aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\n"
+                                   "aof_last_bgrewrite_status:ok")
+        with patch("persistence.time.monotonic", side_effect=[0, 0.01, 1.01]):
+            with self.assertRaises(TimeoutError):
+                wait_persistence(client, "aof", 1)
+
+    def test_persistence_interrupts_partial_frame(self):
+        sock, peer = socket.socketpair()
+        with sock, peer, patch.object(bitmap.socket, "create_connection", return_value=sock):
+            client = bitmap.RespClient("127.0.0.1", 1234, proto=2)
+            sock.settimeout(3)
+            peer.sendall(b"$80\r\npartial")
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                wait_persistence(client, "aof", 0.1)
+            self.assertLess(time.monotonic() - start, 2)
+
+    def test_buffered_persistence_requires_complete_resp(self):
+        body = b"rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n"
+        header = f"${len(body)}\r\n".encode()
+        for frame, error in [(b"$99", EOFError), (b"$999\r\n" + body, EOFError),
+                             (header + body + b"\r", search.RespError), (header + body + b"!!", search.RespError),
+                             (header + body + b"\r\n", None)]:
+            sock, peer = socket.socketpair()
+            with self.subTest(frame=frame), sock, peer, patch.object(socket, "create_connection", return_value=sock):
+                client = search.RespClient("127.0.0.1", 1234)
+                try:
+                    peer.sendall(frame)
+                    peer.shutdown(socket.SHUT_WR)
+                    if error:
+                        with self.assertRaises(error):
+                            wait_persistence(client, "rdb", 1)
+                    else:
+                        wait_persistence(client, "rdb", 1)
+                finally:
+                    client.close()
+
+    def test_all_soak_clients_reject_malformed_info(self):
+        body = b"rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n"
+        self.assertEqual(len(body), 53)
+        for module in (search, json_soak, bitmap, graph, timeseries, queue, ratelimit):
+            for header, data, end, valid in [
+                    (b"$53", body, b"\r\n", True), (b"=57", b"txt:" + body, b"\r\n", True),
+                    (b"$53", body, b"!!", False), (b"$ 53", body, b"\r\n", False),
+                    (b"$5_3", body, b"\r\n", False), (b"$53\r", body, b"\r\n", False),
+                    (b"+rdb_bgsave_in_progress:0\rrdb_last_bgsave_status:ok", b"", b"", False),
+                    (b"$+53", body, b"\r\n", False), (b"=53", body, b"\r\n", False),
+                    (b"=57", b"txt!" + body, b"\r\n", False)]:
+                sock, peer = socket.socketpair()
+                options = {"proto": 2} if module is bitmap else {}
+                with self.subTest(module=module.__name__, header=header, end=end), sock, peer, \
+                        patch.object(socket, "create_connection", return_value=sock):
+                    client = module.RespClient("127.0.0.1", 1234, **options)
+                    try:
+                        peer.sendall(header + b"\r\n" + data + end)
+                        peer.shutdown(socket.SHUT_WR)
+                        if valid:
+                            wait_persistence(client, "rdb", 1)
+                        else:
+                            with self.assertRaises(search.RespError):
+                                wait_persistence(client, "rdb", 1)
+                    finally:
+                        client.close()
+
+    def test_detached_child_is_reaped_and_fails_job(self):
+        result = subprocess.run([
+            sys.executable, str(Path(__file__).with_name("run_isolated.py")), sys.executable, "-c",
+            "import subprocess; print(subprocess.Popen(['sleep', '10'], start_new_session=True).pid)"
+        ], text=True, capture_output=True, timeout=8)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Leaked test process", result.stderr)
+        self.assertFalse(Path(f"/proc/{int(result.stdout)}").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

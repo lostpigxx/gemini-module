@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 """Integration test for:
-  1. Native Redis 7 / Valkey 9 module configs (CONFIG GET / SET / REWRITE) across all 4 modules:
-     GeminiBloom.*, GeminiJSON.*, GeminiBitmap.*, GeminiSearch.*
-  2. Optional Cluster RPC TLS / mTLS on a 3-node Redis 7 / Valkey 9 Cluster.
+  1. Native Redis 7 / Valkey 9 CONFIG GET / SET / REWRITE across all eight modules.
+  2. Cluster RPC mTLS on a three-node Redis 7 / Valkey 9 Cluster.
 
 Usage:
-  python3 ci/config_tls_test.py [bloom.so] [json.so] [search.so] [bitmap.so]
+  python3 ci/config_tls_test.py  # defaults to ./build/gemini_*.so
 """
 
 from __future__ import annotations
 
 import os
-import random
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+
+from cluster_helpers import bus_port, cluster_ports
+from cluster_servers import cluster_client, node_clients, start_node, stop_nodes
 
 import redis
 
@@ -28,30 +29,6 @@ def find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def find_cluster_ports(n: int) -> list[int]:
-    """Find n ports where p, p+10000 (cluster bus), and p+20000 (RPC) are free."""
-    ports: list[int] = []
-    # Randomize starting base so parallel CI cluster jobs do not collide on adjacent PIDs.
-    p = random.Random(os.getpid() ^ int(time.time() * 1000)).randint(20000, 38000)
-    for _ in range(15000):
-        if len(ports) >= n:
-            break
-        ok = True
-        for cand in (p, p + 10000, p + 20000):
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.bind(("127.0.0.1", cand))
-            except OSError:
-                ok = False
-                break
-        if ok:
-            ports.append(p)
-        p = 20000 + ((p - 20000 + 7) % 24000)
-    if len(ports) < n:
-        raise RuntimeError("Unable to allocate free cluster ports")
-    return ports
-
-
 def server_bin() -> str:
     for cand in ("redis-server", "valkey-server"):
         if shutil.which(cand):
@@ -59,14 +36,17 @@ def server_bin() -> str:
     raise RuntimeError("Neither redis-server nor valkey-server found in PATH")
 
 
-def wait_ping(port: int, timeout: float = 10.0) -> redis.Redis:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+def wait_ping(port: int, proc: subprocess.Popen, timeout: float = 10.0) -> redis.Redis:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Server pid {proc.pid} on port {port} exited with {proc.returncode}")
         try:
             c = redis.Redis(host="127.0.0.1", port=port, decode_responses=True, protocol=2)
             if c.ping():
+                assert c.info("server")["process_id"] == proc.pid, port
                 return c
-        except Exception:
+        except redis.ConnectionError:
             time.sleep(0.1)
     raise RuntimeError(f"Server on port {port} did not respond to PING")
 
@@ -120,8 +100,8 @@ def test_native_config_rewrite(
     srv = server_bin()
     proc = None
     try:
-        proc = subprocess.Popen([srv, conf_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        r = wait_ping(port)
+        proc = subprocess.Popen([srv, conf_path])
+        r = wait_ping(port, proc)
 
         # Verify all 8 module namespaces are exposed via native CONFIG GET
         bf_cfg = r.config_get("GeminiBloom.*")
@@ -186,8 +166,8 @@ def test_native_config_rewrite(
         stop_proc(proc)
         proc = None
 
-        proc = subprocess.Popen([srv, conf_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        r = wait_ping(port)
+        proc = subprocess.Popen([srv, conf_path])
+        r = wait_ping(port, proc)
         assert r.config_get("GeminiBloom.bf-initial-size")["GeminiBloom.bf-initial-size"] == "512"
         assert r.config_get("GeminiBloom.bf-error-rate")["GeminiBloom.bf-error-rate"] == "0.005"
         assert r.config_get("GeminiBitmap.aof-chunk-bytes")["GeminiBitmap.aof-chunk-bytes"] == "131072"
@@ -215,18 +195,18 @@ def test_native_config_rewrite(
 def test_cluster_rpc_loopback(search_so: str) -> None:
     # Use the address read back from the listener. A wildcard request must
     # still be confined to loopback without a token or mutual TLS.
-    port = find_cluster_ports(1)[0]
+    port = cluster_ports(1)[0]
     with tempfile.TemporaryDirectory(prefix="gemini_rpc_bind_") as workdir:
         logfile = os.path.join(workdir, "server.log")
         proc = subprocess.Popen([
             server_bin(), "--bind", "127.0.0.1", "--port", str(port),
+            "--cluster-port", str(bus_port(port)),
             "--dir", workdir, "--save", "", "--cluster-enabled", "yes",
             "--logfile", logfile, "--loglevel", "notice",
             "--loadmodule", os.path.abspath(search_so), "CLUSTER_RPC_BIND", "0.0.0.0",
         ])
         try:
-            with wait_ping(port) as client:
-                assert client.info("server")["process_id"] == proc.pid
+            wait_ping(port, proc).close()
             with open(logfile, encoding="utf-8") as log:
                 assert "RPC server listening on 127.0.0.1:" in log.read()
         finally:
@@ -237,11 +217,11 @@ def test_cluster_rpc_loopback(search_so: str) -> None:
 def test_cluster_rpc_mtls(search_so: str) -> None:
     print("=== [2/2] 3-Node Cluster RPC mTLS (GeminiSearch.cluster-tls-*) ===")
     if not shutil.which("openssl"):
-        print("  SKIP: openssl CLI not available")
-        return
+        raise RuntimeError("Missing openssl for Cluster mTLS tests")
 
     workdir = tempfile.mkdtemp(prefix="gemini_cluster_mtls_")
     procs: list[subprocess.Popen] = []
+    clients, rc = [], None
     try:
         # Generate CA + node cert/key
         ca_key = os.path.join(workdir, "ca.key")
@@ -255,20 +235,20 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
         subprocess.check_call(
             ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
              "-keyout", ca_key, "-out", ca_crt, "-days", "1", "-subj", "/CN=GeminiTestCA"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
         )
         subprocess.check_call(
             ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
              "-keyout", node_key, "-out", node_csr, "-subj", "/CN=127.0.0.1"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
         )
         subprocess.check_call(
             ["openssl", "x509", "-req", "-in", node_csr, "-CA", ca_crt, "-CAkey", ca_key,
              "-CAcreateserial", "-extfile", extensions, "-out", node_crt, "-days", "1"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
         )
 
-        ports = find_cluster_ports(3)
+        ports = cluster_ports(3)
         srv = server_bin()
         for idx, p in enumerate(ports):
             ndir = os.path.join(workdir, f"n{idx}")
@@ -281,6 +261,7 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
                 "--save", "",
                 "--appendonly", "no",
                 "--loglevel", "warning",
+                "--cluster-port", str(bus_port(p)),
                 "--cluster-enabled", "yes",
                 "--cluster-config-file", f"nodes_{idx}.conf",
                 "--cluster-node-timeout", "5000",
@@ -291,9 +272,9 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
                 "--GeminiSearch.cluster-tls-ca-file", ca_crt,
                 "--GeminiSearch.cluster-tls-auth-clients", "yes",
             ]
-            procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            procs.append(start_node(cmd, p, ndir))
 
-        clients = [wait_ping(p) for p in ports]
+        clients = node_clients(ports, decode_responses=True, protocol=2)
         # Verify INFO GeminiSearch reports cluster_rpc_tls:1 on all 3 nodes
         for idx, c in enumerate(clients):
             info_res = c.execute_command("INFO", "GeminiSearch")
@@ -309,10 +290,10 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
         for c, (lo, hi) in zip(clients, slot_ranges):
             c.execute_command("CLUSTER", "ADDSLOTS", *range(lo, hi + 1))
         for p in ports[1:]:
-            clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p)
+            clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p, bus_port(p))
 
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
             if all("cluster_state:ok" in c.execute_command("CLUSTER", "INFO") for c in clients):
                 break
             time.sleep(0.1)
@@ -320,9 +301,9 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
             raise RuntimeError("Cluster did not reach cluster_state:ok")
 
         # Wait for Cluster Bus Hello RPC port discovery & verify mTLS RPC PING
-        deadline = time.time() + 15.0
+        deadline = time.monotonic() + 15.0
         ping_ok = False
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             res = clients[0].execute_command("FT._DEBUG", "CLUSTER", "PING", "2000")
             flat = str(res)
             if flat.count("OK") >= 2 or flat.count("ok") >= 2:
@@ -336,7 +317,7 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
             "FT.CREATE", "tlsidx", "ON", "HASH", "PREFIX", "1", "tdoc:",
             "SCHEMA", "title", "TEXT", "score", "NUMERIC", "SORTABLE",
         )
-        rc = redis.RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
+        rc = cluster_client(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
         for i in range(30):
             rc.hset(f"tdoc:{i}", mapping={"title": f"mtls cluster item {i}", "score": str(i * 10)})
 
@@ -350,14 +331,16 @@ def test_cluster_rpc_mtls(search_so: str) -> None:
         agg_cnt = len(agg["results"]) if isinstance(agg, dict) else int(agg[0])
         assert agg_cnt == 1 and "30" in str(agg), f"Expected count=30 over mTLS FT.AGGREGATE, got: {agg}"
 
-        rc.close()
-        for c in clients:
-            c.close()
-        print("  PASS: 3-Node Cluster RPC mTLS (PING + DDL + FT.SEARCH + FT.AGGREGATE)")
     finally:
-        for proc in procs:
-            stop_proc(proc)
-        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            stop_nodes(procs)
+        finally:
+            if rc:
+                rc.close()
+            for c in clients:
+                c.close()
+            shutil.rmtree(workdir, ignore_errors=True)
+    print("  PASS: 3-Node Cluster RPC mTLS (PING + DDL + FT.SEARCH + FT.AGGREGATE)")
 
 
 def main() -> int:

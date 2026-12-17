@@ -13,35 +13,15 @@ Usage:
 """
 
 import os
-import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 
-
-def find_free_cluster_ports(count=3):
-    chosen = []
-    base = random.randint(22000, 42000)
-    for offset in range(600):
-        port = base + offset
-        if port in chosen:
-            continue
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, \
-                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
-                s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s1.bind(("127.0.0.1", port))
-                s2.bind(("127.0.0.1", port + 10000))
-                chosen.append(port)
-                if len(chosen) == count:
-                    return chosen
-        except OSError:
-            continue
-    raise RuntimeError("Could not find free cluster port pairs")
+from cluster_helpers import bus_port, cluster_ports
+from cluster_migration import migrate
+from soak_server import SoakServer, stop_servers
 
 
 class RespError(Exception):
@@ -135,52 +115,34 @@ def find_server_bin():
 def start_node(server_bin, mod_path, port, workdir):
     ndir = os.path.join(workdir, f"node_{port}")
     os.makedirs(ndir, exist_ok=True)
-    log_f = open(os.path.join(ndir, "server.log"), "wb")
-    proc = subprocess.Popen(
-        [
-            server_bin,
-            "--port", str(port),
-            "--dir", ndir,
-            "--save", "",
-            "--cluster-enabled", "yes",
-            "--cluster-config-file", "nodes.conf",
-            "--cluster-node-timeout", "3000",
-            "--enable-debug-command", "yes",
-            "--loadmodule", mod_path,
-            "--GeminiQueue.tick-interval-ms", "50",
-        ],
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-    )
-    for _ in range(60):
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return proc, log_f
-            c.close()
-        except Exception:
-            time.sleep(0.1)
-    raise RuntimeError(f"Cluster node on port {port} failed to start")
+    cmd = [
+        server_bin,
+        "--port", str(port),
+        "--dir", ndir,
+        "--save", "",
+        "--cluster-port", str(bus_port(port)),
+        "--cluster-enabled", "yes",
+        "--cluster-config-file", "nodes.conf",
+        "--cluster-node-timeout", "3000",
+        "--enable-debug-command", "yes",
+        "--loadmodule", mod_path,
+        "--GeminiQueue.tick-interval-ms", "50",
+    ]
+    return SoakServer(cmd, port, ndir, RespClient, 6)
 
 
 def main():
     mod_path = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_queue.so")
     server_bin = find_server_bin()
-    ports = find_free_cluster_ports(3)
+    ports = cluster_ports(3)
     workdir = tempfile.mkdtemp(prefix="gemini_queue_cluster_")
-    procs = []
-    logs = []
-    clients = []
+    servers = []
 
     try:
         print(f"=== GeminiQueue 3-Node Cluster Test (ports={ports}) ===")
         for p in ports:
-            proc, lf = start_node(server_bin, mod_path, p, workdir)
-            procs.append(proc)
-            logs.append(lf)
-
-        clients = [RespClient("127.0.0.1", p) for p in ports]
+            servers.append(start_node(server_bin, mod_path, p, workdir))
+        clients = [server.client for server in servers]
         node_ids = [c.cmd("CLUSTER", "MYID") for c in clients]
 
         # Assign slots evenly across 3 nodes
@@ -188,7 +150,7 @@ def main():
         for idx, (lo, hi) in enumerate(ranges):
             clients[idx].cmd("CLUSTER", "ADDSLOTSRANGE", lo, hi)
         for idx in range(1, 3):
-            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[idx])
+            clients[0].cmd("CLUSTER", "MEET", "127.0.0.1", ports[idx], bus_port(ports[idx]))
 
         # Wait for cluster_state:ok on all nodes
         for _ in range(100):
@@ -244,7 +206,7 @@ def main():
         # Standard Redis Cluster slot migration protocol
         dst.cmd("CLUSTER", "SETSLOT", slot, "IMPORTING", node_ids[src_idx])
         src.cmd("CLUSTER", "SETSLOT", slot, "MIGRATING", node_ids[dst_idx])
-        res = src.cmd("MIGRATE", "127.0.0.1", ports[dst_idx], mig_key, 0, 5000)
+        res = migrate(src.cmd, ports[dst_idx], servers[dst_idx].proc, mig_key)
         assert res == "OK", f"MIGRATE failed: {res}"
         for c in clients:
             c.cmd("CLUSTER", "SETSLOT", slot, "NODE", node_ids[dst_idx])
@@ -260,24 +222,12 @@ def main():
         root_snap = kv_to_dict(dst.cmd("Q.GET", mig_key, "root"))
         assert root_snap["state"] == "COMPLETED" and root_snap["result"] == "migrated_ok"
         print("  [PASS] Live MIGRATE preserves active lease, DAG edges, delayed jobs, and canonical digest")
-
-        print("=== GeminiQueue Cluster Test PASSED ===")
     finally:
-        for c in clients:
-            c.close()
-        for p in procs:
-            try:
-                p.terminate()
-                p.wait(timeout=5)
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-        for lf in logs:
-            lf.close()
-        shutil.rmtree(workdir, ignore_errors=True)
-
+        try:
+            stop_servers(servers)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+    print("=== GeminiQueue Cluster Test PASSED ===")
 
 if __name__ == "__main__":
     main()

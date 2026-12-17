@@ -798,11 +798,8 @@ assert_eq "RDB restore bm_large digest" [redis_command $fd DEBUG DIGEST-VALUE bm
 # 7. AOF rewrite persistence test (via multi-chunk RB.LOADCHUNK, without RDB preamble)
 redis_command $fd CONFIG SET aof-use-rdb-preamble no
 redis_command $fd CONFIG SET appendonly yes
-for {set i 0} {$i < 50} {incr i} {
-  after 100
-  set info [redis_command $fd INFO persistence]
-  if {[string first "aof_rewrite_in_progress:0" $info] >= 0} break
-}
+source [file join [file dirname [info script]] .. .. .. .. ci assert_aof.tcl]
+WaitForAof $fd 5000
 set info_after_aof [redis_command $fd INFO GeminiBitmap]
 assert_eq "INFO GeminiBitmap aof_rewrites >= 1 after BGREWRITEAOF" \
     [expr {[regexp {GeminiBitmap_aof_rewrites:([0-9]+)} $info_after_aof _ ar] && $ar >= 1}] "1"

@@ -18,52 +18,21 @@ from __future__ import annotations
 import os
 import random
 import shutil
-import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 
+from cluster_helpers import bus_port, cluster_ports
+
 import redis
-from redis.cluster import RedisCluster
+from cluster_servers import cluster_client, migrate_keys, node_clients, start_node, stop_nodes
 from redis.exceptions import ResponseError
 
 
 def parse_kv_list(arr: list) -> dict:
     return {arr[i]: arr[i + 1] for i in range(0, len(arr), 2)}
-
-
-def find_free_ports(count: int) -> list[int]:
-    """Find `count` free ports whose cluster bus (port + 10000) and search RPC (port + 20000) are free."""
-    ports: list[int] = []
-    sockets: list[socket.socket] = []
-    candidates = list(range(20000, 30000))
-    random.shuffle(candidates)
-    try:
-        for p in candidates:
-            if len(ports) >= count:
-                break
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            bus = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            rpc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                s.bind(("127.0.0.1", p))
-                bus.bind(("127.0.0.1", p + 10000))
-                rpc.bind(("127.0.0.1", p + 20000))
-            except OSError:
-                rpc.close()
-                bus.close()
-                s.close()
-                continue
-            sockets.extend([s, bus, rpc])
-            ports.append(p)
-        if len(ports) < count:
-            raise RuntimeError(f"Could not find {count} free port triplets in [20000, 29999]")
-    finally:
-        for s in sockets:
-            s.close()
-    return ports
 
 
 def start_cluster_node(port: int, modules: list[str], node_dir: str) -> subprocess.Popen:
@@ -75,6 +44,7 @@ def start_cluster_node(port: int, modules: list[str], node_dir: str) -> subproce
         "--dir", node_dir,
         "--dbfilename", f"dump-{port}.rdb",
         "--save", "",
+        "--cluster-port", str(bus_port(port)),
         "--cluster-enabled", "yes",
         "--cluster-config-file", f"nodes-{port}.conf",
         "--cluster-node-timeout", "5000",
@@ -82,28 +52,16 @@ def start_cluster_node(port: int, modules: list[str], node_dir: str) -> subproce
     ]
     for m in modules:
         cmd.extend(["--loadmodule", os.path.abspath(m)])
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    deadline = time.time() + 10.0
-    while time.time() < deadline:
-        try:
-            c = redis.Redis(host="127.0.0.1", port=port)
-            if c.ping():
-                c.close()
-                return proc
-        except Exception:
-            time.sleep(0.1)
-    proc.terminate()
-    out, err = proc.communicate(timeout=5)
-    raise RuntimeError(f"Cluster node on {port} failed:\n{out.decode()}\n{err.decode()}")
+    return start_node(cmd, port, node_dir)
 
 
 def setup_3node_cluster(ports: list[int]) -> list[redis.Redis]:
-    clients = [redis.Redis(host="127.0.0.1", port=p, decode_responses=True, protocol=2) for p in ports]
+    clients = node_clients(ports, decode_responses=True, protocol=2)
     ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
     for c, (lo, hi) in zip(clients, ranges):
         c.execute_command("CLUSTER", "ADDSLOTS", *range(lo, hi + 1))
     for p in ports[1:]:
-        clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p)
+        clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p, bus_port(p))
 
     deadline = time.time() + 15.0
     while time.time() < deadline:
@@ -155,11 +113,24 @@ def migrate_slot(
         keys = src.execute_command("CLUSTER", "GETKEYSINSLOT", slot, 100)
         if not keys:
             break
-        src.execute_command("MIGRATE", "127.0.0.1", ports[dst_idx], "", 0, 5000, "KEYS", *keys)
+        migrate_keys(src, ports[dst_idx], keys)
         moved += len(keys)
     for n in nodes:
         n.execute_command("CLUSTER", "SETSLOT", slot, "NODE", dst_id)
     return moved
+
+
+def delete_cursor(peer, owner, cursor_id):
+    reply = peer.execute_command("FT.CURSOR", "DEL", "csoak_h", str(cursor_id))
+    if reply != "OK":
+        raise AssertionError(f"Unexpected FT.CURSOR DEL reply for {cursor_id}: {reply!r}")
+    try:
+        owner.execute_command("FT.CURSOR", "READ", "csoak_h", str(cursor_id))
+    except ResponseError as exc:
+        if str(exc) != "cursor not found":
+            raise
+    else:
+        raise AssertionError(f"Cursor {cursor_id} still readable after DEL")
 
 
 def main() -> int:
@@ -172,7 +143,7 @@ def main() -> int:
     duration = int(os.environ.get("SOAK_DURATION_SEC", "30"))
     modules = [json_so, search_so]
 
-    ports = find_free_ports(3)
+    ports = cluster_ports(3)
     workdir = tempfile.mkdtemp(prefix="search_cluster_soak_")
     procs: list[subprocess.Popen] = []
     nodes: list[redis.Redis] = []
@@ -184,9 +155,9 @@ def main() -> int:
         for i, p in enumerate(ports):
             procs.append(start_cluster_node(p, modules, os.path.join(workdir, f"n{i}")))
         nodes = setup_3node_cluster(ports)
-        nodes_raw = [redis.Redis(host="127.0.0.1", port=p, decode_responses=False, protocol=2) for p in ports]
-        rc = RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
-        rc_raw = RedisCluster(host="127.0.0.1", port=ports[0], decode_responses=False, protocol=2)
+        nodes_raw = node_clients(ports, decode_responses=False, protocol=2)
+        rc = cluster_client(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
+        rc_raw = cluster_client(host="127.0.0.1", port=ports[0], decode_responses=False, protocol=2)
         node_ids = [n.execute_command("CLUSTER", "MYID") for n in nodes]
 
         print(f"gemini-search cluster soak test: 3 nodes, ports={ports}, duration={duration}s")
@@ -259,7 +230,7 @@ def main() -> int:
 
         ops = {
             "hset": 0, "hdel": 0, "jset": 0, "jdel": 0,
-            "search": 0, "hybrid": 0, "agg": 0, "cursor": 0, "migrate": 0, "migrated_keys": 0,
+            "search": 0, "hybrid": 0, "agg": 0, "cursor": 0, "cursor_del": 0, "migrate": 0, "migrated_keys": 0,
         }
 
         while time.time() < end:
@@ -379,10 +350,8 @@ def main() -> int:
                     third = (coord + 2) % 3
                     _, cid2 = nodes[other].execute_command("FT.CURSOR", "READ", "csoak_h", str(cid), "COUNT", "2")
                     if cid2 > 0:
-                        try:
-                            nodes[third].execute_command("FT.CURSOR", "DEL", "csoak_h", str(cid2))
-                        except ResponseError:
-                            pass
+                        delete_cursor(nodes[third], nodes[coord], cid2)
+                        ops["cursor_del"] += 1
                 ops["cursor"] += 1
 
         # Post-soak exact consistency verification across ALL 3 nodes
@@ -399,35 +368,29 @@ def main() -> int:
         assert int(info_h["num_docs"]) == len(live_hash)
         assert int(info_j["num_docs"]) == len(live_json)
 
+        assert ops["cursor_del"] > 0, f"No cross-node cursor deletion: {ops}"
         assert ops["migrated_keys"] > 0, f"Expected populated slots to be migrated, got ops={ops}"
         mem_final = total_cluster_memory_bytes(nodes)
         mem_delta_mb = (mem_final - (mem_baseline or mem_final)) / (1024.0 * 1024.0)
         assert mem_delta_mb < 25.0, f"Excessive cluster memory growth during soak: +{mem_delta_mb:.2f} MB"
-
-        total_ops = sum(ops.values())
-        print(
-            f"PASS: gemini-search cluster soak ({duration}s, {total_ops} ops, "
-            f"ops={ops}, live_hash={len(live_hash)}, live_json={len(live_json)}, "
-            f"mem_delta={mem_delta_mb:+.2f} MB)"
-        )
-        return 0
     finally:
-        if rc_raw:
-            rc_raw.close()
-        if rc:
-            rc.close()
-        for nr in nodes_raw:
-            nr.close()
-        for n in nodes:
-            n.close()
-        for p in procs:
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            stop_nodes(procs)
+        finally:
+            if rc_raw:
+                rc_raw.close()
+            if rc:
+                rc.close()
+            for c in nodes_raw + nodes:
+                c.close()
+            shutil.rmtree(workdir, ignore_errors=True)
+    total_ops = sum(ops.values())
+    print(
+        f"PASS: gemini-search cluster soak ({duration}s, {total_ops} ops, "
+        f"ops={ops}, live_hash={len(live_hash)}, live_json={len(live_json)}, "
+        f"mem_delta={mem_delta_mb:+.2f} MB)"
+    )
+    return 0
 
 
 if __name__ == "__main__":

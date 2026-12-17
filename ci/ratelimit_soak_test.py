@@ -14,11 +14,14 @@ import os
 import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+from persistence import rewrite_aof, wait_persistence
+from soak_server import SoakServer
+from soak_resp import read_bulk, renew_lease, resp_length, split_header
 
 
 def find_free_port():
@@ -66,27 +69,22 @@ class RespClient:
 
     def _read_reply(self):
         line = self._read_line()
-        prefix = line[:1]
-        payload = line[1:]
+        prefix, payload = split_header(line)
         if prefix == b"+":
             return payload.decode("utf-8", errors="replace")
         if prefix == b"-":
             raise RespError(payload.decode("utf-8", errors="replace"))
         if prefix == b":":
             return int(payload)
-        if prefix == b"$":
-            n = int(payload)
-            if n < 0:
-                return None
-            raw = self._read_exact(n + 2)
-            return raw[:-2].decode("utf-8", errors="replace")
+        if prefix in (b"$", b"="):
+            return read_bulk(prefix, payload, self._read_exact)
         if prefix == b"*":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             if n < 0:
                 return None
             return [self._read_reply() for _ in range(n)]
         if prefix == b"%":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             return [self._read_reply() for _ in range(n * 2)]
         if prefix == b"_":
             return None
@@ -110,6 +108,17 @@ def kv_get(flat, key):
     raise KeyError(f"Key {key!r} not found in {flat!r}")
 
 
+def check_settlement(command, reply, expires_at):
+    if not isinstance(reply, list) or len(reply) != 6:
+        raise AssertionError(f"Invalid {command} reply: {reply!r}")
+    settled, status = kv_get(reply, "settled"), kv_get(reply, "status")
+    if settled == 1 and status == "settled":
+        return True
+    if settled == 0 and status in ("expired", "not_found") and time.time_ns() // 1_000_000 >= expires_at:
+        return False
+    raise AssertionError(f"Unexpected {command} result: {reply!r}, expires={expires_at}")
+
+
 def find_redis_bin():
     for name in ("redis-server", "valkey-server"):
         p = shutil.which(name)
@@ -119,8 +128,6 @@ def find_redis_bin():
 
 
 def start_server(bin_path, mod_path, port, workdir, appendonly=False):
-    log_path = os.path.join(workdir, f"server_{port}.log")
-    log_f = open(log_path, "wb")
     cmd = [
         bin_path,
         "--port", str(port),
@@ -131,34 +138,7 @@ def start_server(bin_path, mod_path, port, workdir, appendonly=False):
         "--enable-debug-command", "yes",
         "--loadmodule", os.path.abspath(mod_path),
     ]
-    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-    for _ in range(60):
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return proc, log_f
-            c.close()
-        except Exception:
-            time.sleep(0.1)
-    raise RuntimeError(f"Server failed to start on port {port}")
-
-
-def stop_server(proc, port, log_f):
-    try:
-        c = RespClient("127.0.0.1", port)
-        c.cmd("SHUTDOWN", "NOSAVE")
-        c.close()
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=3)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    log_f.close()
+    return SoakServer(cmd, port, workdir, RespClient, 6, shutdown=True, stop_timeout=3)
 
 
 def main():
@@ -172,16 +152,18 @@ def main():
     bin_path = find_redis_bin()
     port = find_free_port()
     workdir = tempfile.mkdtemp(prefix="gemini_rl_soak_")
-    proc, log_f = start_server(bin_path, mod_path, port, workdir, appendonly=True)
+    server = None
 
     errors = []
     ops_total = [0]
+    successes = [{op: 0 for op in ("RL.RENEW", "RL.SETTLE", "RL.RELEASE")} for _ in range(num_workers)]
     ops_lock = threading.Lock()
     stop_evt = threading.Event()
     keys = [f"soak:rl:{i}" for i in range(12)]
 
     try:
-        setup = RespClient("127.0.0.1", port)
+        server = start_server(bin_path, mod_path, port, workdir, appendonly=True)
+        setup = server.client
         for k in keys:
             setup.cmd(
                 "RL.CREATE", k,
@@ -190,40 +172,49 @@ def main():
                 "RULE", "win", "SLIDING_WINDOW", "LIMIT", "500", "PERIOD", "10000",
                 "RULE", "conc", "CONCURRENCY", "LIMIT", "16", "DEFAULT_TTL", "2000",
             )
-        setup.close()
 
         def worker(wid):
             rng = random.Random(20261210 + wid)
-            c = RespClient("127.0.0.1", port)
+            c = None
             local_leases = []
             local_ops = 0
             seq = 0
             try:
+                c = server.connect()
                 while not stop_evt.is_set():
                     k = rng.choice(keys)
                     op = rng.randint(0, 19)
+                    renewing_until = None
                     try:
                         if op < 8:
                             seq += 1
                             lid = f"w{wid}_{seq}"
+                            ttl = rng.randint(200, 3000)
+                            issued = time.time_ns() // 1000000
                             res = c.cmd(
-                                "RL.ACQUIRE", k, "LEASE", lid, "TTL", str(rng.randint(200, 3000)),
+                                "RL.ACQUIRE", k, "LEASE", lid, "TTL", str(ttl),
                                 "COST", "rpm", "1", "tpm", str(rng.randint(100, 4000)), "win", "1", "conc", "1",
                             )
                             if kv_get(res, "allowed") == 1:
-                                local_leases.append((k, lid))
+                                assert kv_get(res, "lease_id") == lid, res
+                                local_leases.append((k, lid, issued + ttl))
                         elif op < 13 and local_leases:
-                            lk, lid = local_leases.pop(rng.randrange(len(local_leases)))
+                            lk, lid, expires_at = local_leases.pop(rng.randrange(len(local_leases)))
                             if rng.random() < 0.7:
-                                c.cmd("RL.SETTLE", lk, lid, "ACTUAL", "tpm", str(rng.randint(0, 5000)))
+                                op_name = "RL.SETTLE"
+                                reply = c.cmd(op_name, lk, lid, "ACTUAL", "tpm", str(rng.randint(0, 5000)))
                             else:
-                                c.cmd("RL.RELEASE", lk, lid, *(["REFUND_ALL"] if rng.random() < 0.5 else []))
+                                op_name = "RL.RELEASE"
+                                reply = c.cmd(op_name, lk, lid, *(["REFUND_ALL"] if rng.random() < 0.5 else []))
+                            if not check_settlement(op_name, reply, expires_at):
+                                continue
+                            successes[wid][op_name] += 1
                         elif op < 15 and local_leases:
-                            lk, lid = rng.choice(local_leases)
-                            try:
-                                c.cmd("RL.RENEW", lk, lid, "TTL", "2000")
-                            except RespError:
-                                pass
+                            idx = rng.randrange(len(local_leases))
+                            lk, lid, renewing_until = local_leases[idx]
+                            expires = renew_lease(c, "RL.RENEW", lk, lid, ttl_ms=2000)
+                            local_leases[idx] = (lk, lid, expires)
+                            successes[wid]["RL.RENEW"] += 1
                         elif op < 17:
                             c.cmd("RL.PEEK", k, "COST", "rpm", "1", "conc", "1")
                         elif op == 17:
@@ -236,15 +227,17 @@ def main():
                             c.cmd("COPY", k, f"soak:copy:{wid}", "REPLACE")
                             c.cmd("UNLINK", f"soak:copy:{wid}")
                     except RespError as e:
-                        # Expected transient errors under heavy concurrency (e.g. lease expired/not found)
-                        msg = str(e)
-                        if "not found" not in msg and "expired" not in msg and "already active" not in msg:
+                        # An allowed lease cannot disappear before even the earliest possible expiry.
+                        if (renewing_until is None or time.time_ns() // 1_000_000 < renewing_until or
+                                str(e) not in ("ERR lease id not found", "ERR lease already expired")):
                             raise
+                        continue
                     local_ops += 1
             except Exception as e:
                 errors.append(f"worker {wid}: {e!r}")
             finally:
-                c.close()
+                if c is not None:
+                    c.close()
                 with ops_lock:
                     ops_total[0] += local_ops
 
@@ -252,46 +245,43 @@ def main():
         for t in threads:
             t.start()
 
-        t_end = time.time() + duration_sec
-        bg_c = RespClient("127.0.0.1", port)
-        while time.time() < t_end and not errors:
-            time.sleep(min(2.0, max(0.1, t_end - time.time())))
-            try:
-                bg_c.cmd("BGREWRITEAOF")
-            except RespError:
-                pass
-        stop_evt.set()
-        for t in threads:
-            t.join()
+        try:
+            t_end = time.time() + duration_sec
+            bg_c = server.client
+            while time.time() < t_end and not errors:
+                time.sleep(min(2.0, max(0.1, t_end - time.time())))
+                rewrite_aof(bg_c, 5)
+        finally:
+            stop_evt.set()
+            for t in threads:
+                t.join()
 
         assert not errors, f"Soak worker errors: {errors}"
 
         # Wait for any in-flight AOF rewrite, record digests, restart with AOF and verify exact match
-        for _ in range(50):
-            if "aof_rewrite_in_progress:0" in bg_c.cmd("INFO", "persistence"):
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError("AOF rewrite timed out")
+        assert ops_total[0] > 0
+        for command in ("RL.RENEW", "RL.SETTLE", "RL.RELEASE"):
+            assert any(count[command] for count in successes), f"No successful {command}: {successes}"
+        wait_persistence(bg_c, "aof", 5)
         aof_dir = Path(workdir) / "appendonlydir"
         manifest = (aof_dir / "appendonly.aof.manifest").read_text().splitlines()
         bases = [line.split()[1] for line in manifest if line.endswith(" type b")]
         assert len(bases) == 1 and bases[0].endswith(".base.aof"), manifest
         assert b"\r\nRL.LOADCHUNK\r\n" in (aof_dir / bases[0]).read_bytes(), "Missing RL.LOADCHUNK"
         digests_before = {k: bg_c.cmd("DEBUG", "DIGEST-VALUE", k) for k in keys}
-        bg_c.close()
 
-        stop_server(proc, port, log_f)
-        proc, log_f = start_server(bin_path, mod_path, port, workdir, appendonly=True)
-        chk = RespClient("127.0.0.1", port)
+        server.stop()
+        server = start_server(bin_path, mod_path, port, workdir, appendonly=True)
+        chk = server.client
         for k, d in digests_before.items():
             d2 = chk.cmd("DEBUG", "DIGEST-VALUE", k)
             assert d2 == d, f"AOF reload digest mismatch for {k}: {d} != {d2}"
-        chk.close()
+        server.stop()
 
         print(f"PASS: gemini-ratelimit soak ({duration_sec}s, {num_workers} workers, {ops_total[0]} ops, AOF reload verified)")
     finally:
-        stop_server(proc, port, log_f)
+        if server is not None and server.client is not None:
+            server.abort()
         shutil.rmtree(workdir, ignore_errors=True)
 
 

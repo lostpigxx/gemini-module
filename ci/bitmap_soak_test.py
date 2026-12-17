@@ -24,11 +24,14 @@ import os
 import random
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+from persistence import bgsave, rewrite_aof, wait_persistence
+from soak_server import SoakServer
+from soak_resp import read_bulk, resp_length, split_header
 
 
 UINT64_MAX = (1 << 64) - 1
@@ -46,9 +49,12 @@ class RespClient:
         self.buf = bytearray()
         if proto == 3:
             try:
-                self.cmd("HELLO", "3")
-            except RuntimeError:
-                pass
+                hello = self.cmd("HELLO", "3")
+                if hello["proto"] != 3:
+                    raise RuntimeError(f"Expected RESP3, got {hello!r}")
+            except Exception:
+                self.close()
+                raise
 
     def close(self):
         try:
@@ -80,8 +86,7 @@ class RespClient:
 
     def _read_reply(self, raw_bytes=False):
         line = self._read_line()
-        prefix = line[:1]
-        payload = line[1:]
+        prefix, payload = split_header(line)
         if prefix == b"+":
             return payload.decode("utf-8", errors="replace")
         if prefix == b"-":
@@ -89,17 +94,7 @@ class RespClient:
         if prefix == b":":
             return int(payload)
         if prefix in (b"$", b"="):
-            n = int(payload)
-            if n < 0:
-                return None
-            data = self._read_exact(n)
-            self._read_exact(2)
-            if raw_bytes:
-                return data
-            s = data.decode("utf-8", errors="replace")
-            if prefix == b"=" and len(s) >= 4 and s[3] == ":":
-                return s[4:]
-            return s
+            return read_bulk(prefix, payload, self._read_exact, raw_bytes)
         if prefix == b"_":
             return None
         if prefix == b"#":
@@ -107,12 +102,12 @@ class RespClient:
         if prefix == b",":
             return float(payload)
         if prefix in (b"*", b"~"):
-            n = int(payload)
+            n = resp_length(prefix, payload)
             if n < 0:
                 return None
             return [self._read_reply(raw_bytes=raw_bytes) for _ in range(n)]
         if prefix == b"%":
-            n = int(payload)
+            n = resp_length(prefix, payload)
             out = {}
             for _ in range(n):
                 k = self._read_reply()
@@ -137,7 +132,7 @@ class RespClient:
         return self._read_reply(raw_bytes=raw_bytes)
 
 
-def start_server(port, workdir, module_path, extra_args=None):
+def start_server(port, workdir, module_path, proto, extra_args=None):
     cmd = [
         "redis-server",
         "--port", str(port),
@@ -150,44 +145,11 @@ def start_server(port, workdir, module_path, extra_args=None):
     ]
     if extra_args:
         cmd.extend(extra_args)
-    log_path = os.path.join(workdir, f"server_{port}.log")
-    log_f = open(log_path, "wb")
-    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-    for _ in range(200):
-        time.sleep(0.05)
-        c = None
-        try:
-            c = RespClient("127.0.0.1", port, proto=2)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return proc, log_f
-            c.close()
-        except OSError:
-            if c is not None:
-                c.close()
-        except RuntimeError as exc:
-            if c is not None:
-                c.close()
-            if "LOADING" not in str(exc):
-                raise
-    proc.kill()
-    log_f.close()
-    raise RuntimeError(f"redis-server failed to start on port {port} (see {log_path})")
 
+    def client(host, port):
+        return RespClient(host, port, proto=proto)
 
-def stop_server(proc, port, log_f):
-    try:
-        c = RespClient("127.0.0.1", port, proto=2)
-        c.cmd("SHUTDOWN", "NOSAVE")
-        c.close()
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-    log_f.close()
+    return SoakServer(cmd, port, workdir, client, 10, shutdown=True, stop_timeout=3)
 
 
 def parse_info_int(info_text, key):
@@ -196,16 +158,6 @@ def parse_info_int(info_text, key):
         if line.startswith(prefix):
             return int(line.split(":", 1)[1].strip())
     return 0
-
-
-def wait_bg_idle(client, field, timeout_sec=15):
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        info = client.cmd("INFO", "persistence")
-        if parse_info_int(info, field) == 0:
-            return
-        time.sleep(0.05)
-    raise RuntimeError(f"Timed out waiting for {field} == 0")
 
 
 def pick_offset(rng):
@@ -219,6 +171,46 @@ def pick_offset(rng):
     if mode == 4:
         return (rng.randrange(1, 50) << 32) + rng.randrange(0, 2000)
     return UINT64_MAX - rng.randrange(0, 32)
+
+
+def run_worker(tid, connect, workload, errors, stop_event):
+    cli = None
+    try:
+        cli = connect()
+        workload(tid, cli)
+    except Exception as exc:
+        errors.append(f"worker-{tid}: {exc!r}")
+        stop_event.set()
+    finally:
+        if cli is not None:
+            cli.close()
+
+
+def check_workers(errors, op_counts):
+    if errors:
+        raise RuntimeError("Soak errors:\n" + "\n".join(errors))
+    if not op_counts or not all(op_counts):
+        raise RuntimeError(f"Missing Bitmap worker activity: {op_counts}")
+
+
+def start_maintenance(admin, command, *, final_snapshot=False, expected_saves=None):
+    if command == "BGREWRITEAOF":
+        wait_persistence(admin, "rdb", 15, expected_saves=expected_saves)
+        return rewrite_aof(admin, 15, snapshot=final_snapshot)
+    # A size-triggered rewrite can start between the last idle INFO and
+    # BGSAVE. The rewrite path above reserves its own handoff through SAVE.
+    # Reserve only the handoff to the explicit child, not the workload.
+    setting = "auto-aof-rewrite-percentage"
+    config = admin.cmd("CONFIG", "GET", setting)
+    previous = config[setting] if isinstance(config, dict) else config[1]
+    if admin.cmd("CONFIG", "SET", setting, 0) != "OK":
+        raise AssertionError(f"Failed to set {setting} to 0")
+    wait_persistence(admin, "aof", 15)
+    expected_saves = bgsave(admin, 15, defer=True, previous=expected_saves)
+    # On failure the test tears down the instance, including a timed-out socket.
+    if admin.cmd("CONFIG", "SET", setting, previous) != "OK":
+        raise AssertionError(f"Failed to set {setting} to {previous}")
+    return expected_saves
 
 
 def main():
@@ -238,24 +230,15 @@ def main():
     os.makedirs(replica_dir, exist_ok=True)
 
     master_port = find_free_port()
-    replica_port = find_free_port()
-    master_proc = replica_proc = None
-    master_log = replica_log = None
-
+    master = replica = None
     try:
-        master_proc, master_log = start_server(
-            master_port, master_dir, module_path,
-            extra_args=["--repl-diskless-sync-delay", "0"],
-        )
-        replica_proc, replica_log = start_server(
-            replica_port,
-            replica_dir,
-            module_path,
-            extra_args=["--replicaof", "127.0.0.1", str(master_port)],
-        )
-
-        admin = RespClient("127.0.0.1", master_port, proto=proto)
-        rep = RespClient("127.0.0.1", replica_port, proto=proto)
+        master = start_server(master_port, master_dir, module_path, proto,
+                              extra_args=["--repl-diskless-sync-delay", "0"])
+        replica_port = find_free_port()
+        replica = start_server(replica_port, replica_dir, module_path, proto,
+                               extra_args=["--replicaof", "127.0.0.1", str(master_port)])
+        admin = master.client
+        rep = replica.client
 
         # Wait for initial replication link
         synced = False
@@ -287,82 +270,78 @@ def main():
         errors = []
         op_counts = [0] * num_workers
 
-        def worker(tid):
+        def workload(tid, cli):
             rng = random.Random(0xB17A0000 + tid)
-            cli = RespClient("127.0.0.1", master_port, proto=proto)
-            try:
-                while not stop_event.is_set():
-                    k1 = key_pool[rng.randrange(len(key_pool))]
-                    k2 = key_pool[rng.randrange(len(key_pool))]
-                    k3 = key_pool[rng.randrange(len(key_pool))]
-                    op = rng.randrange(16)
+            while not stop_event.is_set():
+                k1 = key_pool[rng.randrange(len(key_pool))]
+                k2 = key_pool[rng.randrange(len(key_pool))]
+                k3 = key_pool[rng.randrange(len(key_pool))]
+                op = rng.randrange(16)
 
-                    if op < 3:
-                        offs = [pick_offset(rng) for _ in range(rng.randint(1, 8))]
-                        cli.cmd("RB.ADD", k1, *offs)
-                    elif op == 3:
-                        offs = [pick_offset(rng) for _ in range(rng.randint(1, 6))]
-                        cli.cmd("RB.REM", k1, *offs)
-                    elif op == 4:
-                        cli.cmd("RB.SET", k1, pick_offset(rng), rng.randrange(2),
-                                pick_offset(rng), rng.randrange(2))
-                    elif op == 5:
-                        cli.cmd("RB.FLIP", k1, pick_offset(rng), pick_offset(rng))
-                    elif op == 6:
-                        s = pick_offset(rng)
-                        e = min(UINT64_MAX, s + rng.randrange(1, 2000))
-                        cli.cmd("RB.SETRANGE", k1, s, e)
-                    elif op == 7:
-                        s = pick_offset(rng)
-                        e = min(UINT64_MAX, s + rng.randrange(1, 2000))
-                        cli.cmd("RB.CLEARRANGE", k1, s, e)
-                    elif op == 8:
-                        s = pick_offset(rng)
-                        e = min(UINT64_MAX, s + rng.randrange(1, 1000))
-                        cli.cmd("RB.FLIPRANGE", k1, s, e)
-                    elif op == 9:
-                        cli.cmd("RB.GET", k1, pick_offset(rng))
-                        cli.cmd("RB.MGET", k1, pick_offset(rng), pick_offset(rng))
-                        cli.cmd("RB.CARD", k1)
-                        cli.cmd("RB.MIN", k1)
-                        cli.cmd("RB.MAX", k1)
-                    elif op == 10:
-                        cli.cmd("RB.RANK", k1, pick_offset(rng))
-                        cli.cmd("RB.SELECT", k1, rng.randrange(0, 500))
-                        cli.cmd("RB.NEXT", k1, pick_offset(rng))
-                        cli.cmd("RB.PREV", k1, pick_offset(rng))
-                    elif op == 11:
-                        cli.cmd("RB.RANGE", k1, 0, UINT64_MAX, "LIMIT", rng.randrange(0, 50), 20)
-                        cli.cmd("RB.RANGE", k1, 0, UINT64_MAX, "LIMIT", 0, 20, "REV")
-                        cli.cmd("RB.SCAN", k1, 0, "COUNT", 25)
-                    elif op == 12:
-                        op_name = rng.choice(["AND", "OR", "XOR", "DIFF", "ANDOR"])
-                        cli.cmd("RB.OPCARD", op_name, k1, k2, k3)
-                        cli.cmd("RB.INTERSECTS", k1, k2)
-                        cli.cmd("RB.SUBSET", k1, k2)
-                        cli.cmd("RB.JACCARD", k1, k2)
-                    elif op == 13:
-                        dst = f"soak:dst:{tid}"
-                        op_name = rng.choice(["AND", "OR", "XOR", "DIFF", "ANDOR"])
-                        cli.cmd("RB.OP", op_name, dst, k1, k2)
-                        cli.cmd("RB.OP", "NOT", dst, k1, "MIN", 0, "MAX", 5000)
-                    elif op == 14:
-                        cli.cmd("RB.OPTIMIZE", k1)
-                        cli.cmd("RB.STAT", k1)
-                        cli.cmd("COPY", k1, f"soak:copy:{tid}", "REPLACE")
-                    else:
-                        raw = cli.cmd("RB.EXPORT", k1, raw_bytes=True)
-                        if raw is not None:
-                            cli.cmd("RB.IMPORT", f"soak:imp:{tid}", raw)
+                if op < 3:
+                    offs = [pick_offset(rng) for _ in range(rng.randint(1, 8))]
+                    cli.cmd("RB.ADD", k1, *offs)
+                elif op == 3:
+                    offs = [pick_offset(rng) for _ in range(rng.randint(1, 6))]
+                    cli.cmd("RB.REM", k1, *offs)
+                elif op == 4:
+                    cli.cmd("RB.SET", k1, pick_offset(rng), rng.randrange(2),
+                            pick_offset(rng), rng.randrange(2))
+                elif op == 5:
+                    cli.cmd("RB.FLIP", k1, pick_offset(rng), pick_offset(rng))
+                elif op == 6:
+                    s = pick_offset(rng)
+                    e = min(UINT64_MAX, s + rng.randrange(1, 2000))
+                    cli.cmd("RB.SETRANGE", k1, s, e)
+                elif op == 7:
+                    s = pick_offset(rng)
+                    e = min(UINT64_MAX, s + rng.randrange(1, 2000))
+                    cli.cmd("RB.CLEARRANGE", k1, s, e)
+                elif op == 8:
+                    s = pick_offset(rng)
+                    e = min(UINT64_MAX, s + rng.randrange(1, 1000))
+                    cli.cmd("RB.FLIPRANGE", k1, s, e)
+                elif op == 9:
+                    cli.cmd("RB.GET", k1, pick_offset(rng))
+                    cli.cmd("RB.MGET", k1, pick_offset(rng), pick_offset(rng))
+                    cli.cmd("RB.CARD", k1)
+                    cli.cmd("RB.MIN", k1)
+                    cli.cmd("RB.MAX", k1)
+                elif op == 10:
+                    cli.cmd("RB.RANK", k1, pick_offset(rng))
+                    cli.cmd("RB.SELECT", k1, rng.randrange(0, 500))
+                    cli.cmd("RB.NEXT", k1, pick_offset(rng))
+                    cli.cmd("RB.PREV", k1, pick_offset(rng))
+                elif op == 11:
+                    cli.cmd("RB.RANGE", k1, 0, UINT64_MAX, "LIMIT", rng.randrange(0, 50), 20)
+                    cli.cmd("RB.RANGE", k1, 0, UINT64_MAX, "LIMIT", 0, 20, "REV")
+                    cli.cmd("RB.SCAN", k1, 0, "COUNT", 25)
+                elif op == 12:
+                    op_name = rng.choice(["AND", "OR", "XOR", "DIFF", "ANDOR"])
+                    cli.cmd("RB.OPCARD", op_name, k1, k2, k3)
+                    cli.cmd("RB.INTERSECTS", k1, k2)
+                    cli.cmd("RB.SUBSET", k1, k2)
+                    cli.cmd("RB.JACCARD", k1, k2)
+                elif op == 13:
+                    dst = f"soak:dst:{tid}"
+                    op_name = rng.choice(["AND", "OR", "XOR", "DIFF", "ANDOR"])
+                    cli.cmd("RB.OP", op_name, dst, k1, k2)
+                    cli.cmd("RB.OP", "NOT", dst, k1, "MIN", 0, "MAX", 5000)
+                elif op == 14:
+                    cli.cmd("RB.OPTIMIZE", k1)
+                    cli.cmd("RB.STAT", k1)
+                    cli.cmd("COPY", k1, f"soak:copy:{tid}", "REPLACE")
+                else:
+                    raw = cli.cmd("RB.EXPORT", k1, raw_bytes=True)
+                    if raw is not None:
+                        cli.cmd("RB.IMPORT", f"soak:imp:{tid}", raw)
 
-                    op_counts[tid] += 1
-            except Exception as exc:
-                errors.append(f"worker-{tid}: {exc}")
-                stop_event.set()
-            finally:
-                cli.close()
+                op_counts[tid] += 1
 
-        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(num_workers)]
+        threads = [
+            threading.Thread(target=run_worker, args=(i, master.connect, workload, errors, stop_event), daemon=True)
+            for i in range(num_workers)
+        ]
         for t in threads:
             t.start()
 
@@ -371,17 +350,14 @@ def main():
         admin.cmd("CONFIG", "SET", "appendonly", "yes")
         t0 = time.time()
         bg_cycles = 0
+        expected_saves = None
         while time.time() - t0 < duration and not stop_event.is_set():
             time.sleep(max(1.0, min(4.0, duration / 4.0)))
             if stop_event.is_set():
                 break
             try:
-                wait_bg_idle(admin, "rdb_bgsave_in_progress")
-                wait_bg_idle(admin, "aof_rewrite_in_progress")
-                if bg_cycles % 2 == 0:
-                    admin.cmd("BGSAVE")
-                else:
-                    admin.cmd("BGREWRITEAOF")
+                command = "BGSAVE" if bg_cycles % 2 == 0 else "BGREWRITEAOF"
+                expected_saves = start_maintenance(admin, command, expected_saves=expected_saves)
                 bg_cycles += 1
             except Exception as exc:
                 errors.append(f"bg-maint: {exc}")
@@ -391,17 +367,20 @@ def main():
         stop_event.set()
         for t in threads:
             t.join(timeout=10)
+            assert not t.is_alive(), f"Stuck worker: {t.name}"
 
-        if errors:
-            raise RuntimeError("Soak errors:\n" + "\n".join(errors))
+        check_workers(errors, op_counts)
 
         # Wait for replica sync and compare canonical DEBUG DIGEST (even after local RB.OPTIMIZE!)
-        wait_bg_idle(admin, "rdb_bgsave_in_progress")
-        wait_bg_idle(admin, "aof_rewrite_in_progress")
+        wait_persistence(admin, "rdb", 15, expected_saves=expected_saves)
+        wait_persistence(admin, "aof", 15)
         for k in key_pool[:8]:
             admin.cmd("RB.OPTIMIZE", k)
-        admin.cmd("WAIT", "1", "5000")
-        time.sleep(0.2)
+        # The workload used other connections and OPTIMIZE may not replicate.
+        # Force an ordered barrier and remove it before comparing DB digests.
+        assert admin.cmd("SET", "soak:fence", "1") == "OK"
+        assert admin.cmd("DEL", "soak:fence") == 1
+        assert admin.cmd("WAIT", "1", "5000") == 1, rep.cmd("INFO", "replication")
 
         master_digest = admin.cmd("DEBUG", "DIGEST")
         replica_digest = rep.cmd("DEBUG", "DIGEST")
@@ -411,45 +390,25 @@ def main():
         mem_end = parse_info_int(admin.cmd("INFO", "memory"), "used_memory")
 
         # Final RDB save & AOF rewrite for restart verification
-        admin.cmd("SAVE")
-        admin.cmd("BGREWRITEAOF")
-        wait_bg_idle(admin, "aof_rewrite_in_progress")
+        start_maintenance(admin, "BGREWRITEAOF", final_snapshot=True)
+        wait_persistence(admin, "aof", 15)
 
-        admin.close()
-        rep.close()
-        stop_server(replica_proc, replica_port, replica_log)
-        replica_proc = None
-        stop_server(master_proc, master_port, master_log)
-        master_proc = None
+        replica.stop()
+        master.stop()
 
-        # 1) Verify RDB restart recovery
-        rdb_port = find_free_port()
-        rdb_proc, rdb_log = start_server(rdb_port, master_dir, module_path, extra_args=["--appendonly", "no"])
-        try:
-            c = RespClient("127.0.0.1", rdb_port, proto=proto)
-            rdb_digest = c.cmd("DEBUG", "DIGEST")
-            assert c.cmd("RB.CARD", "soak:large_bitset") == 49200
-            c.close()
-            if rdb_digest != master_digest:
-                raise RuntimeError(f"RDB restart digest mismatch: {rdb_digest} != {master_digest}")
-        finally:
-            stop_server(rdb_proc, rdb_port, rdb_log)
-
-        # 2) Verify AOF-only multi-chunk restart recovery
-        rdb_file = os.path.join(master_dir, "dump.rdb")
-        if os.path.exists(rdb_file):
-            os.remove(rdb_file)
-        aof_port = find_free_port()
-        aof_proc, aof_log = start_server(aof_port, master_dir, module_path, extra_args=["--appendonly", "yes"])
-        try:
-            c = RespClient("127.0.0.1", aof_port, proto=proto)
-            aof_digest = c.cmd("DEBUG", "DIGEST")
-            assert c.cmd("RB.CARD", "soak:large_bitset") == 49200
-            c.close()
-            if aof_digest != master_digest:
-                raise RuntimeError(f"AOF restart digest mismatch: {aof_digest} != {master_digest}")
-        finally:
-            stop_server(aof_proc, aof_port, aof_log)
+        # Verify RDB and AOF separately, including process identity on each new connection.
+        for kind in ("RDB", "AOF"):
+            if kind == "AOF":
+                rdb_file = os.path.join(master_dir, "dump.rdb")
+                if os.path.exists(rdb_file):
+                    os.remove(rdb_file)
+            master = start_server(find_free_port(), master_dir, module_path, proto,
+                                  extra_args=["--appendonly", "yes" if kind == "AOF" else "no"])
+            digest = master.client.cmd("DEBUG", "DIGEST")
+            assert master.client.cmd("RB.CARD", "soak:large_bitset") == 49200
+            if digest != master_digest:
+                raise RuntimeError(f"{kind} restart digest mismatch: {digest} != {master_digest}")
+            master.stop()
 
         total_ops = sum(op_counts)
         print(
@@ -458,10 +417,9 @@ def main():
             f"master==replica==RDB==AOF digest {master_digest[:12]}... ==="
         )
     finally:
-        if replica_proc is not None:
-            stop_server(replica_proc, replica_port, replica_log)
-        if master_proc is not None:
-            stop_server(master_proc, master_port, master_log)
+        for server in (replica, master):
+            if server is not None and server.client is not None:
+                server.abort()
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 

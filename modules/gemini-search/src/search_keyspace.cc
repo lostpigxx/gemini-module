@@ -669,6 +669,7 @@ void ScanExistingKeys(RedisModuleCtx* ctx, IndexEntry& entry) {
   ScanPrivdata pd{ctx, &entry, 0, false};
   while (RedisModule_Scan(ctx, cursor, ScanCallback, &pd)) {}
   RedisModule_ScanCursorDestroy(cursor);
+  std::unique_lock lock(entry.Mutex());
   entry.bg_indexing = false;
   entry.percent_indexed = 1.0;
 }
@@ -678,6 +679,7 @@ void ScanExistingKeysPreservingHnsw(RedisModuleCtx* ctx, IndexEntry& entry) {
   ScanPrivdata pd{ctx, &entry, 0, true};
   while (RedisModule_Scan(ctx, cursor, ScanCallback, &pd)) {}
   RedisModule_ScanCursorDestroy(cursor);
+  std::unique_lock lock(entry.Mutex());
   entry.bg_indexing = false;
   entry.percent_indexed = 1.0;
 }
@@ -726,10 +728,12 @@ void BgScanTimerCallback(RedisModuleCtx* ctx, void* data) {
     if (NowMs() - start_ms >= 2) break;
   }
 
+  std::unique_lock lock(entry.Mutex());
   entry.bg_scanned_keys += pd.keys_seen;
   if (!more) {
     entry.bg_indexing = false;
     entry.percent_indexed = 1.0;
+    lock.unlock();
     if (state.cursor) RedisModule_ScanCursorDestroy(state.cursor);
     g_bg_scans.erase(sit);
     return;
@@ -740,6 +744,7 @@ void BgScanTimerCallback(RedisModuleCtx* ctx, void* data) {
   double pct = static_cast<double>(entry.bg_scanned_keys) / denom;
   if (pct > 0.99) pct = 0.99;
   entry.percent_indexed = pct;
+  lock.unlock();
 
   auto* next_tok = new BgTimerToken{tok->index_name, tok->generation};
   state.timer_id = RedisModule_CreateTimer(
@@ -799,10 +804,13 @@ void StartOrRunInitialScan(RedisModuleCtx* ctx, IndexEntry& entry) {
 
   StopBackgroundIndexing(ctx, entry.spec.name);
   entry.generation = NextIndexGeneration();
-  entry.bg_indexing = true;
-  entry.bg_scanned_keys = 0;
-  entry.bg_total_keys = static_cast<uint64_t>(db_size);
-  entry.percent_indexed = 0.0;
+  {
+    std::unique_lock lock(entry.Mutex());
+    entry.bg_indexing = true;
+    entry.bg_scanned_keys = 0;
+    entry.bg_total_keys = static_cast<uint64_t>(db_size);
+    entry.percent_indexed = 0.0;
+  }
 
   BgScanState state;
   state.generation = entry.generation;
@@ -1016,7 +1024,8 @@ void OnSwapDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
   }
 }
 
-static std::vector<std::string> g_pending_json_cluster_recoveries;
+// A dropped and recreated index with the same name must not inherit a timer.
+static std::vector<std::weak_ptr<IndexEntry>> g_pending_json_cluster_recoveries;
 static bool g_json_recovery_timer_armed = false;
 
 static bool IsClusterStateOk(RedisModuleCtx* ctx) {
@@ -1043,25 +1052,29 @@ static void ClusterJsonRecoveryTimerCallback(RedisModuleCtx* ctx, void* /*data*/
     RedisModule_CreateTimer(ctx, 50, ClusterJsonRecoveryTimerCallback, nullptr);
     return;
   }
-  std::vector<std::string> pending;
+  std::vector<std::weak_ptr<IndexEntry>> pending;
   pending.swap(g_pending_json_cluster_recoveries);
   RedisModule_SelectDb(ctx, 0);
-  for (const auto& idx_name : pending) {
-    auto entry_ptr = GetIndexEntryShared(idx_name);
-    if (entry_ptr && entry_ptr->spec.HasPrefixes()) {
-      if (entry_ptr->spec.skip_initial_scan) RefreshIndexMembers(ctx, *entry_ptr);
-      else ScanExistingKeysPreservingHnsw(ctx, *entry_ptr);
-    }
+  for (const auto& owner : pending) {
+    auto entry = owner.lock();
+    if (!entry || GetIndexEntryShared(entry->spec.name) != entry) continue;
+    if (entry->spec.skip_initial_scan) RefreshIndexMembers(ctx, *entry);
+    else ScanExistingKeysPreservingHnsw(ctx, *entry);
+    std::unique_lock lock(entry->Mutex());
+    entry->json_recovery_pending = false;
   }
 }
 
 static void ScheduleClusterJsonRecovery(RedisModuleCtx* ctx, const std::string& idx_name) {
-  if (std::find(g_pending_json_cluster_recoveries.begin(),
-                g_pending_json_cluster_recoveries.end(),
-                idx_name) == g_pending_json_cluster_recoveries.end()) {
-    g_pending_json_cluster_recoveries.push_back(idx_name);
+  auto entry = GetIndexEntryShared(idx_name);
+  if (!entry || !ctx) return;
+  {
+    std::unique_lock lock(entry->Mutex());
+    if (entry->json_recovery_pending) return;
+    entry->json_recovery_pending = true;
   }
-  if (!g_json_recovery_timer_armed && ctx) {
+  g_pending_json_cluster_recoveries.push_back(entry);
+  if (!g_json_recovery_timer_armed) {
     g_json_recovery_timer_armed = true;
     RedisModule_CreateTimer(ctx, 50, ClusterJsonRecoveryTimerCallback, nullptr);
   }
@@ -1211,6 +1224,12 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
     g_is_aof_loading = false;
     g_aof_dirty_json_keys.clear();
     GetPendingClusterRecoveries().clear();
+    for (auto& owner : g_pending_json_cluster_recoveries) {
+      if (auto entry = owner.lock()) {
+        std::unique_lock lock(entry->Mutex());
+        entry->json_recovery_pending = false;
+      }
+    }
     g_pending_json_cluster_recoveries.clear();
   }
 }

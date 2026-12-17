@@ -20,6 +20,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 import redis
@@ -50,15 +51,26 @@ def inc(key, n=1):
     stats["total_ops"] += n
 
 
+class SoakRedis(redis.Redis):
+    def reject_reconnect(self, connection):
+        # A single redis-py Connection can silently replace its socket and replay
+        # a write on a different process. Only the original socket was verified.
+        connection.disconnect()
+        raise RuntimeError("Bloom soak lost its original connection")
+
+
 def _redis_connect(port, protocol=3):
-    kwargs = {"host": "127.0.0.1", "port": port, "decode_responses": False, "protocol": protocol}
+    kwargs = {"host": "127.0.0.1", "port": port, "decode_responses": False,
+              "protocol": protocol, "single_connection_client": True}
     try:
         from redis.maint_notifications import MaintNotificationsConfig
 
         kwargs["maint_notifications_config"] = MaintNotificationsConfig(enabled=False)
     except Exception:
         pass
-    return redis.Redis(**kwargs)
+    client = SoakRedis(**kwargs)
+    client.connection.register_connect_callback(client.reject_reconnect)
+    return client
 
 
 def detect_protocol(port):
@@ -78,14 +90,15 @@ def find_free_port():
         return s.getsockname()[1]
 
 
-def start_redis(module_path, port):
-    logfile = f"/tmp/redis_soak_{port}.log"
+def start_redis(module_path, port, directory):
+    logfile = os.path.join(directory, "server.log")
     log_fh = open(logfile, "w")
     proc = subprocess.Popen(
         [
             "redis-server",
             "--port", str(port),
             "--bind", "127.0.0.1",
+            "--dir", directory,
             "--daemonize", "no",
             "--loglevel", "warning",
             "--save", "",
@@ -100,24 +113,29 @@ def start_redis(module_path, port):
         try:
             s = socket.create_connection(("127.0.0.1", port), timeout=1)
             s.close()
-            return proc, logfile
+            return proc
         except OSError:
             if proc.poll() is not None:
                 with open(logfile) as f:
                     print(f.read(), file=sys.stderr)
                 raise RuntimeError(f"redis-server exited with code {proc.returncode}")
     proc.kill()
+    proc.wait()
     raise RuntimeError("redis-server did not start within 10s")
 
 
 def stop_redis(proc):
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+    if proc.poll() is not None:
+        raise RuntimeError(f"Bloom server pid {proc.pid} exited unexpectedly: {proc.returncode}")
+    proc.terminate()
+    try:
+        rc = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
+    if rc:
+        raise RuntimeError(f"Bloom server pid {proc.pid} exited abnormally: {rc}")
 
 
 def soak_fail(msg):
@@ -408,8 +426,6 @@ def run_submodules_cycle(r, cycle):
 
 
 def main():
-    global start_time
-
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} <path/to/gemini_bloom.so> [duration_seconds]",
               file=sys.stderr)
@@ -426,17 +442,15 @@ def main():
 
     port = find_free_port()
     print(f"Starting redis-server on port {port} with module {module_path}")
-    proc, logfile = start_redis(module_path, port)
+    with tempfile.TemporaryDirectory(prefix="bloom_soak_") as directory:
+        run_soak(start_redis(module_path, port, directory), port, duration)
 
-    def cleanup(signum=None, frame=None):
-        stop_redis(proc)
-        try:
-            os.unlink(logfile)
-        except OSError:
-            pass
 
-    signal.signal(signal.SIGTERM, lambda s, f: (cleanup(s, f), sys.exit(1)))
+def run_soak(proc, port, duration):
+    global start_time
 
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    r_conn = None
     try:
         seed = int(os.environ.get("SOAK_SEED", "2026"))
         random.seed(seed)
@@ -444,7 +458,13 @@ def main():
         proto = int(forced) if forced else detect_protocol(port)
         print(f"Protocol: RESP{proto}, seed={seed}")
         r_conn = _redis_connect(port, protocol=proto)
-        r_conn.ping()
+        # The initial TCP probe only observed a listener. Verify the redis-py
+        # connection used by all scenarios before making any writes.
+        actual = r_conn.info("server")["process_id"]
+        if actual != proc.pid or proc.poll() is not None:
+            raise RuntimeError(f"Port {port} belongs to pid {actual}, expected live pid {proc.pid}")
+        if r_conn.info("persistence")["loading"] or not r_conn.ping():
+            raise RuntimeError(f"Bloom server pid {proc.pid} not ready")
 
         initial_memory = get_used_memory(r_conn)
         start_time = time.time()
@@ -485,10 +505,15 @@ def main():
 
         check_server_alive(r_conn)
         print_stats()
+        stop_redis(proc)
         print("\nSOAK TEST PASSED")
 
     finally:
-        cleanup()
+        if r_conn is not None:
+            r_conn.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 start_time = time.time()
