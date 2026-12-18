@@ -6,8 +6,8 @@ and Multi-Module (gemini_json.so + gemini_search.so) load-order independence & c
 Verifies:
   1. Master -> Replica full PSYNC + live replication with BOTH gemini_json.so & gemini_search.so:
      - ON HASH (TEXT/TAG/NUMERIC/HNSW VECTOR) + ON JSON (TEXT/TAG/NUMERIC/VECTOR).
-     - Live HSET, JSON.SET, DEL, FT.DEL (underlying key deletion!), PEXPIRE, FT.ALTER.
-     - 100% parity between Master and Replica across FT.INFO, FT.SEARCH, HNSW KNN, EXISTS.
+     - Live HSET, JSON.SET, DEL, FT.DEL, PEXPIRE and field updates.
+     - Check document identities, index membership, field updates and KNN results.
   2. AOF rewrite (BGREWRITEAOF) + restart from AOF only (no dump.rdb):
      - Both ON HASH and ON JSON indices + FT.DEL deletions + updates survive AOF replay 100%.
   3. Multi-module load-order independence & concurrent ON JSON + BGSAVE stress:
@@ -26,86 +26,14 @@ from pathlib import Path
 import shutil
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 
 from persistence import bgsave, rewrite_aof
-
-
-class RespError(Exception):
-    pass
-
-
-class RespClient:
-    def __init__(self, host: str, port: int, timeout: float = 15.0):
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock.settimeout(timeout)
-        self.buf = bytearray()
-
-    def close(self) -> None:
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-
-    def _read_line(self) -> bytes:
-        while True:
-            idx = self.buf.find(b"\r\n")
-            if idx != -1:
-                line = bytes(self.buf[:idx])
-                del self.buf[: idx + 2]
-                return line
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise ConnectionError("EOF from redis-server")
-            self.buf.extend(chunk)
-
-    def _read_exact(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise ConnectionError("EOF from redis-server")
-            self.buf.extend(chunk)
-        out = bytes(self.buf[:n])
-        del self.buf[:n]
-        return out
-
-    def _read_reply(self):
-        line = self._read_line()
-        prefix = line[:1]
-        body = line[1:]
-        if prefix == b"+":
-            return body.decode("utf-8", errors="replace")
-        if prefix == b"-":
-            raise RespError(body.decode("utf-8", errors="replace"))
-        if prefix == b":":
-            return int(body)
-        if prefix == b"$":
-            n = int(body)
-            if n < 0:
-                return None
-            data = self._read_exact(n)
-            self._read_exact(2)
-            return data.decode("utf-8", errors="replace")
-        if prefix == b"*":
-            n = int(body)
-            if n < 0:
-                return None
-            return [self._read_reply() for _ in range(n)]
-        raise RuntimeError(f"Unexpected RESP prefix: {line!r}")
-
-    def cmd(self, *args):
-        parts = [f"*{len(args)}\r\n".encode()]
-        for a in args:
-            b = a if isinstance(a, bytes) else str(a).encode("utf-8")
-            parts.append(f"${len(b)}\r\n".encode())
-            parts.append(b)
-            parts.append(b"\r\n")
-        self.sock.sendall(b"".join(parts))
-        return self._read_reply()
+from soak_resp import RespClient
+from soak_server import SoakServer, stop_servers
 
 
 def find_free_port() -> int:
@@ -144,7 +72,7 @@ def start_redis(
     modules: list[str],
     workdir: str,
     extra_args: list[str] | None = None,
-) -> subprocess.Popen:
+) -> SoakServer:
     os.makedirs(workdir, exist_ok=True)
     cmd = [
         "redis-server",
@@ -157,42 +85,52 @@ def start_redis(
         cmd.extend(["--loadmodule", os.path.abspath(m)])
     if extra_args:
         cmd.extend(extra_args)
-    with open(os.path.join(workdir, "server.log"), "ab") as log:
-        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
-    deadline = time.time() + 15.0
-    while time.time() < deadline:
-        try:
-            c = RespClient("127.0.0.1", port, timeout=1.0)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return proc
-        except Exception:
-            time.sleep(0.05)
-    stop_redis(proc)
-    tail = (Path(workdir) / "server.log").read_text(errors="replace")[-2000:]
-    raise RuntimeError(f"redis-server on port {port} failed to start: {tail}")
+    return SoakServer(cmd, port, workdir, RespClient, 15)
 
 
-def stop_redis(proc: subprocess.Popen | None) -> None:
-    if not proc:
-        return
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+def check_live_document(client, prefix, i):
+    # Match the independently known values, including an overwrite of a
+    # pre-PSYNC key. Equal global counts do not prove that its fields changed.
+    key = f"{prefix}:{i}"
+    index = f"{prefix}_idx"
+    token = f"{prefix}new{i}"
+    price = (10 if prefix == "h" else 100) + i + (1000 if i == 42 else 0)
+    if prefix == "h":
+        actual = client.cmd("HMGET", key, "title", "cat", "price")
+        expected = [f"live hashdoc {token}", "live", str(price)]
+    else:
+        actual = json.loads(client.cmd("JSON.GET", key, "."))
+        expected = {"title": f"live jsondoc {token}", "cat": "live", "price": price,
+                    "vec": [i % 10, i // 10, 2, 0]}
+    assert actual == expected, (key, actual, expected)
+    query = f"{token} @cat:{{live}} @price:[{price} {price}]"
+    hit = client.cmd("FT.SEARCH", index, query, "NOCONTENT")
+    assert hit == [1, key], (key, query, hit)
+    if i == 42:
+        for old in (f"{prefix}tok42", f"@price:[{price - 1000} {price - 1000}]"):
+            assert client.cmd("FT.SEARCH", index, old, "NOCONTENT") == [0], (key, old)
+
+
+def check_replica_inventory(client, prefix, start):
+    expected = {f"{prefix}:{i}" for i in range(start, 130)}
+    assert scan_prefix(client, prefix + ":*") == expected, prefix
+    index = f"{prefix}_idx"
+    for query, ids in (("*", expected), ("@cat:{live}", {f"{prefix}:{i}" for i in [42, *range(100, 130)]})):
+        hits = client.cmd("FT.SEARCH", index, query, "NOCONTENT", "LIMIT", 0, len(ids))
+        assert hits[0] == len(hits) - 1 == len(ids) and set(hits[1:]) == ids, (index, query, hits)
+    assert client.cmd("FT.SEARCH", index, f"{prefix}tok0", "NOCONTENT") == [0]
+    for i in [42, *range(100, 130)]:
+        check_live_document(client, prefix, i)
 
 
 def test_psync_and_live_replication(json_so: str, search_so: str, workdir: str) -> None:
     print("[1/3] Testing Master->Replica PSYNC + live replication (HASH + JSON + FT.DEL + PEXPIRE)...")
     m_port = find_free_port()
     m_proc = r_proc = None
-    mc = rc = None
     try:
         mods = [json_so, search_so]
         m_proc = start_redis(m_port, mods, os.path.join(workdir, "repl_master"))
-        mc = RespClient("127.0.0.1", m_port)
+        mc = m_proc.client
 
         # Create ON HASH + ON JSON indices on Master BEFORE Replica joins (tests full PSYNC)
         assert mc.cmd(
@@ -236,7 +174,7 @@ def test_psync_and_live_replication(json_so: str, search_so: str, workdir: str) 
             r_port, mods, os.path.join(workdir, "repl_replica"),
             extra_args=["--replicaof", "127.0.0.1", str(m_port)],
         )
-        rc = RespClient("127.0.0.1", r_port)
+        rc = r_proc.client
 
         deadline = time.time() + 15.0
         while time.time() < deadline:
@@ -271,13 +209,16 @@ def test_psync_and_live_replication(json_so: str, search_so: str, workdir: str) 
 
         # Live replication mutations:
         # 1. Live HSET & JSON.SET additions & updates
-        for i in range(100, 130):
+        for i in [42, *range(100, 130)]:
             v = struct.pack("<4f", float(i % 10), float(i // 10), 2.0, 0.0)
-            mc.cmd("HSET", f"h:{i}", "title", f"live hashdoc htok{i}", "cat", "live", "price", str(10 + i), "emb", v)
-            mc.cmd("JSON.SET", f"j:{i}", "$", json.dumps({
-                "title": f"live jsondoc jtok{i}", "cat": "live", "price": 100 + i,
+            offset = 1000 if i == 42 else 0
+            added = mc.cmd("HSET", f"h:{i}", "title", f"live hashdoc hnew{i}", "cat", "live",
+                           "price", str(10 + i + offset), "emb", v)
+            assert added == (0 if i == 42 else 4), (i, added)
+            assert mc.cmd("JSON.SET", f"j:{i}", "$", json.dumps({
+                "title": f"live jsondoc jnew{i}", "cat": "live", "price": 100 + i + offset,
                 "vec": [float(i % 10), float(i // 10), 2.0, 0.0],
-            }))
+            })) == "OK"
 
         # 2. FT.DEL on Master MUST delete BOTH index entry AND underlying Redis key on Master & Replica!
         assert mc.cmd("FT.DEL", "h_idx", "h:0") == 1
@@ -304,26 +245,13 @@ def test_psync_and_live_replication(json_so: str, search_so: str, workdir: str) 
             assert mc.cmd("EXISTS", k) == 0, f"Master still has deleted/expired key {k}"
             assert rc.cmd("EXISTS", k) == 0, f"Replica still has deleted/expired key {k}"
 
-        # Verify exact doc counts & search results parity on Master vs Replica
-        # h_idx: 130 - 4 = 126; j_idx: 130 - 3 = 127
-        assert mc.cmd("FT.SEARCH", "h_idx", "*", "LIMIT", "0", "0") == [126]
-        assert rc.cmd("FT.SEARCH", "h_idx", "*", "LIMIT", "0", "0") == [126]
-        assert mc.cmd("FT.SEARCH", "j_idx", "*", "LIMIT", "0", "0") == [127]
-        assert rc.cmd("FT.SEARCH", "j_idx", "*", "LIMIT", "0", "0") == [127]
+        for client in (mc, rc):
+            check_replica_inventory(client, "h", 4)
+            check_replica_inventory(client, "j", 3)
 
-        assert rc.cmd("FT.SEARCH", "h_idx", "htok0", "NOCONTENT")[0] == 0
-        assert rc.cmd("FT.SEARCH", "j_idx", "jtok0", "NOCONTENT")[0] == 0
-        assert rc.cmd("FT.SEARCH", "h_idx", "@cat:{live}", "LIMIT", "0", "0") == [30]
-        assert rc.cmd("FT.SEARCH", "j_idx", "@cat:{live}", "LIMIT", "0", "0") == [30]
-
-        print("  PASS: Master->Replica full PSYNC + live HASH/JSON/FT.DEL/PEXPIRE replication 100% parity")
+        print("  PASS: Master->Replica full PSYNC + live HASH/JSON/FT.DEL/PEXPIRE replication, exact IDs and live field values")
     finally:
-        if mc:
-            mc.close()
-        if rc:
-            rc.close()
-        stop_redis(r_proc)
-        stop_redis(m_proc)
+        stop_servers(server for server in (r_proc, m_proc) if server is not None)
 
 
 def test_aof_rewrite_and_replay(json_so: str, search_so: str, workdir: str) -> None:
@@ -334,13 +262,12 @@ def test_aof_rewrite_and_replay(json_so: str, search_so: str, workdir: str) -> N
     port = find_free_port()
     aof_dir = os.path.join(workdir, "aof_rewrite")
     proc = None
-    c = None
     try:
         proc = start_redis(
             port, mods, aof_dir,
             extra_args=["--appendonly", "yes", "--aof-use-rdb-preamble", "yes"],
         )
-        c = RespClient("127.0.0.1", port)
+        c = proc.client
 
         assert c.cmd(
             "FT.CREATE", "aof_h", "ON", "HASH", "PREFIX", "1", "ah:",
@@ -368,9 +295,7 @@ def test_aof_rewrite_and_replay(json_so: str, search_so: str, workdir: str) -> N
         c.cmd("HSET", "ah:60", "title", "aofhash postrewritehash", "price", "600")
         c.cmd("JSON.SET", "aj:60", "$", json.dumps({"title": "aofjson postrewritejson", "cat": "t0"}))
 
-        c.close()
-        c = None
-        stop_redis(proc)
+        proc.stop()
         proc = None
 
         # Ensure no dump.rdb exists (restart purely from AOF files)
@@ -382,7 +307,7 @@ def test_aof_rewrite_and_replay(json_so: str, search_so: str, workdir: str) -> N
             port, mods, aof_dir,
             extra_args=["--appendonly", "yes", "--aof-use-rdb-preamble", "yes"],
         )
-        c = RespClient("127.0.0.1", port)
+        c = proc.client
 
         assert c.cmd("FT.SEARCH", "aof_h", "*", "LIMIT", "0", "0") == [51]
         assert c.cmd("FT.SEARCH", "aof_j", "*", "LIMIT", "0", "0") == [56]
@@ -393,21 +318,19 @@ def test_aof_rewrite_and_replay(json_so: str, search_so: str, workdir: str) -> N
         assert c.cmd("FT.SEARCH", "aof_h", "postrewritehash", "NOCONTENT") == [1, "ah:60"]
         assert c.cmd("FT.SEARCH", "aof_j", "postrewritejson", "NOCONTENT") == [1, "aj:60"]
     finally:
-        if c:
-            c.close()
-        stop_redis(proc)
+        if proc is not None:
+            proc.stop()
 
     # Case B: Pure RESP AOF replay (aof-use-rdb-preamble no, no rewrite)
     port2 = find_free_port()
     aof_dir2 = os.path.join(workdir, "aof_resp_only")
     proc2 = None
-    c2 = None
     try:
         proc2 = start_redis(
             port2, mods, aof_dir2,
             extra_args=["--appendonly", "yes", "--aof-use-rdb-preamble", "no"],
         )
-        c2 = RespClient("127.0.0.1", port2)
+        c2 = proc2.client
         assert c2.cmd("FT.CREATE", "raof_h", "ON", "HASH", "PREFIX", "1", "rh:", "SCHEMA", "t", "TEXT") == "OK"
         assert c2.cmd("FT.CREATE", "raof_j", "ON", "JSON", "PREFIX", "1", "rj:", "SCHEMA", "$.t", "AS", "t", "TEXT") == "OK"
         for i in range(20):
@@ -415,25 +338,22 @@ def test_aof_rewrite_and_replay(json_so: str, search_so: str, workdir: str) -> N
             c2.cmd("JSON.SET", f"rj:{i}", "$", json.dumps({"t": f"respjson rjtok{i}"}))
         assert c2.cmd("FT.DEL", "raof_h", "rh:0") == 1
         assert c2.cmd("FT.DEL", "raof_j", "rj:0") == 1
-        c2.close()
-        c2 = None
-        stop_redis(proc2)
+        proc2.stop()
         proc2 = None
 
         proc2 = start_redis(
             port2, mods, aof_dir2,
             extra_args=["--appendonly", "yes", "--aof-use-rdb-preamble", "no"],
         )
-        c2 = RespClient("127.0.0.1", port2)
+        c2 = proc2.client
         assert c2.cmd("FT.SEARCH", "raof_h", "*", "LIMIT", "0", "0") == [19]
         assert c2.cmd("FT.SEARCH", "raof_j", "*", "LIMIT", "0", "0") == [19]
         assert c2.cmd("EXISTS", "rh:0") == 0
         assert c2.cmd("EXISTS", "rj:0") == 0
         print("  PASS: BGREWRITEAOF + incremental AOF (HASH=51, JSON=56) & pure RESP AOF replay (19/19) 100% OK")
     finally:
-        if c2:
-            c2.close()
-        stop_redis(proc2)
+        if proc2 is not None:
+            proc2.stop()
 
 
 def check_multimodule_inventory(c, label):
@@ -461,10 +381,9 @@ def test_multimodule_load_order_and_concurrent_bgsave(json_so: str, search_so: s
         port = find_free_port()
         d = os.path.join(workdir, f"mm_{label}")
         proc = None
-        c = None
         try:
             proc = start_redis(port, start_mods, d)
-            c = RespClient("127.0.0.1", port)
+            c = proc.client
 
             assert c.cmd(
                 "FT.CREATE", "mm_j", "ON", "JSON", "PREFIX", "1", "mmj:",
@@ -492,7 +411,7 @@ def test_multimodule_load_order_and_concurrent_bgsave(json_so: str, search_so: s
             def writer_worker(wid: int) -> None:
                 wc = None
                 try:
-                    wc = RespClient("127.0.0.1", port, timeout=15.0)
+                    wc = proc.connect()
                     for n in range(250):
                         if n in (1, 84, 167):
                             writers.wait()
@@ -534,21 +453,18 @@ def test_multimodule_load_order_and_concurrent_bgsave(json_so: str, search_so: s
             bgsave(c, 15, previous=expected_saves)
             check_multimodule_inventory(c, f"{label} before restart")
 
-            c.close()
-            c = None
-            stop_redis(proc)
+            proc.stop()
             proc = None
 
             # Restart from mixed RDB in the REVERSE module load order!
             proc = start_redis(port, restart_mods, d)
-            c = RespClient("127.0.0.1", port)
+            c = proc.client
 
             check_multimodule_inventory(c, f"{label} after restart")
             print(f"  PASS: [{label} -> reverse restart] JSON=540, HASH=540, exact key and index sets")
         finally:
-            if c:
-                c.close()
-            stop_redis(proc)
+            if proc is not None:
+                proc.stop()
 
 
 @contextmanager
@@ -556,13 +472,9 @@ def isolated_search(modules, directory, *options):
     port = find_free_port()
     proc = start_redis(port, modules, directory, list(options))
     try:
-        client = RespClient("127.0.0.1", port)
-        try:
-            yield client.cmd
-        finally:
-            client.close()
+        yield proc.client.cmd
     finally:
-        stop_redis(proc)
+        proc.stop()
 
 
 def read_aof_commands(path: Path):

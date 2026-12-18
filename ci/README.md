@@ -56,11 +56,24 @@ A mismatch at idle fails immediately. The combined chaos test checks JSON after 
 failover. It verifies all 300 replicated seed hashes on their slot owners and in Search, then checks
 the BGSAVE result on both surviving original primaries. It writes through the original client to each primary and to
 every slot that saw a transient write error. It checks each result through both that client and the slot owner.
-The seven standalone socket-based soak clients use `soak_server.py` to verify each connection against the child
+Search HA checks live Hash and JSON values and their text, tag and numeric matches on both nodes.
+The fork regression samples executor counters while BGSAVE is active. It requires new work to finish
+during at least one of the ten saves. The volatile-LRU test verifies successful TTL assignments,
+the change in the eviction counter and the exact surviving permanent IDs.
+
+Graph workers must each write nodes and edges. The test compares all expected graph keys and their
+digests across AOF restart. Bloom requires all eight scenarios, complete batch replies and successful
+SCANDUMP round trips. Search checks text and vector result counts, unique live IDs and grouped counts
+across cursor pages. The HNSW test allows approximate ranking.
+
+Search HA, eviction tests and the standalone socket-based soak clients use `soak_server.py` to verify each connection against the child
 PID and loading state, and require a clean exit before a restart or success. Bloom also rejects automatic
-redis-py reconnections after verifying its original connection. `soak_resp.py` checks lengths, bulk
+redis-py reconnections after verifying its original connection. Search P0 uses the same PID and reconnect
+checks as the redis-py cluster clients. Six cluster suites, Search HA and eviction tests share
+the socket client in `soak_resp.py`, which checks lengths, bulk
 terminators and RESP3 verbatim prefixes. Run `python3 ci/soak_server_test.py build` to exercise an occupied port,
-node replacement during cluster creation, migration and pool reconnect, lease errors, a crash after SAVE and a
+node replacement during cluster creation, migration and pool reconnect, a divergent replica price,
+failed graph writes, lease errors, a crash after SAVE and a
 stopped child using disposable instances. Run `python3 ci/runner_test.py` on Linux for negative controls
 including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF counters. See the
 [investigation and validation report](../doc/ci-stability-2026-12-16.md).

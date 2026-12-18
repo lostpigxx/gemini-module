@@ -11,11 +11,15 @@ import unittest
 from unittest.mock import patch
 
 import bloom_soak_test as bloom
+import graph_soak_test as graph
 import json_soak_test as json_soak
 import linux_combined_chaos_test as chaos
 import queue_soak_test as queue
 import ratelimit_soak_test as ratelimit
 import search_cluster_soak_test as cluster
+import search_eviction_oom_test as eviction
+import search_ha_multimodule_test as ha
+import search_p0_regression_test as p0
 import search_soak_test as search
 from cluster_helpers import bus_port, cluster_ports
 from cluster_servers import cluster_client, migrate_keys, node_client, node_clients, start_node, stop_nodes
@@ -30,6 +34,57 @@ class SoakServerTest(unittest.TestCase):
     def setUpClass(cls):
         cls.json_path = str(cls.build / "gemini_json.so")
         cls.search_path = str(cls.build / "gemini_search.so")
+
+    def test_search_fixtures_reject_wrong_owner_and_abnormal_exit(self):
+        for module in (ha, p0, eviction):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
+                port = search.find_free_port()
+                modules = [self.search_path] if module is ha else self.search_path
+                server = module.start_redis(port, modules, directory)
+                process = server if module is p0 else server.proc
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "belongs to pid|exited|Already managing port"):
+                        module.start_redis(port, modules, directory)
+                    self.assertIsNone(process.poll())
+                    process.kill()
+                    self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+                finally:
+                    with self.assertRaisesRegex(RuntimeError, "exited unexpectedly: -9"):
+                        if module is p0:
+                            p0.stop_node(server)
+                        else:
+                            server.stop()
+
+    def test_replica_price_divergence_fails_with_unchanged_counts(self):
+        cmd = ha.RespClient.cmd
+
+        def change_price(client, *args):
+            reply = cmd(client, *args)
+            if args == ("GET", "expiry-fence"):
+                self.assertEqual(reply, "done")
+                self.assertEqual(cmd(client, "CONFIG", "SET", "replica-read-only", "no"), "OK")
+                try:
+                    self.assertEqual(cmd(client, "JSON.SET", "j:129", "$.price", "999"), "OK")
+                finally:
+                    cmd(client, "CONFIG", "SET", "replica-read-only", "yes")
+            return reply
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(ha.RespClient, "cmd", change_price):
+            with self.assertRaisesRegex(AssertionError, "j:129.*999"):
+                ha.test_psync_and_live_replication(self.json_path, self.search_path, directory)
+
+    def test_graph_write_failure_is_fatal(self):
+        cmd = graph.RespClient.cmd
+
+        def reject_writes(client, *args):
+            if args[0] in ("G.NODE.SET", "G.EDGE.ADD"):
+                raise graph.RespError("ERR node not found")
+            return cmd(client, *args)
+
+        with patch.object(graph.RespClient, "cmd", reject_writes), patch.dict(os.environ, SOAK_DURATION_SEC="1"), \
+                patch.object(sys, "argv", ["graph", str(self.build / "gemini_graph.so")]):
+            with self.assertRaisesRegex(AssertionError, "node not found"):
+                graph.main()
 
     def test_occupied_port(self):
         # The competing instance is ours too. Never point an injection at a service

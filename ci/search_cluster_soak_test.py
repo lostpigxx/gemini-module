@@ -15,6 +15,7 @@ Environment variables:
 
 from __future__ import annotations
 
+from collections import Counter
 import os
 import random
 import shutil
@@ -25,6 +26,7 @@ import tempfile
 import time
 
 from cluster_helpers import bus_port, cluster_ports
+from search_checks import check_groups, check_hits
 
 import redis
 from redis.crc import key_slot
@@ -222,27 +224,36 @@ def main() -> int:
         words = ["distributed", "cluster", "vector", "hybrid", "search", "redis", "fast", "index"]
         hash_pool = 300
         json_pool = 150
-        live_hash: set[str] = set()
-        live_json: set[str] = set()
+        hash_cats = {}
+        json_terms = {}
+        live_hash = hash_cats.keys()
+        live_json = json_terms.keys()
         qvec = struct.pack("<8f", *[0.15] * 8)
 
-        # Warm-up population
-        for i in range(hash_pool):
+        def write_hash(i):
             k = f"csh:{i:04d}"
             v = struct.pack("<8f", *[rng.uniform(-1.0, 1.0) for _ in range(8)])
-            rc_raw.hset(k, mapping={
-                b"cat": rng.choice(cats).encode(),
+            cat = rng.choice(cats)
+            added = rc_raw.hset(k, mapping={
+                b"cat": cat.encode(),
                 b"price": str(rng.randint(10, 5000)).encode(),
                 b"title": f"{rng.choice(words)} {rng.choice(words)} item{i}".encode(),
                 b"emb": v,
             })
-            live_hash.add(k)
+            assert added == (0 if k in hash_cats else 4), (k, added)
+            hash_cats[k] = cat
 
-        for i in range(json_pool):
+        def write_json(i):
             k = f"csj:{i:04d}"
-            doc = f'{{"cat":"{rng.choice(cats)}","price":{rng.randint(10, 5000)},"title":"{rng.choice(words)} doc{i}"}}'
-            rc.execute_command("JSON.SET", k, "$", doc)
-            live_json.add(k)
+            cat, price, term = rng.choice(cats), rng.randint(10, 5000), rng.choice(words)
+            doc = f'{{"cat":"{cat}","price":{price},"title":"{term} doc{i}"}}'
+            assert rc.execute_command("JSON.SET", k, "$", doc) in ("OK", True)
+            json_terms[k] = term
+
+        for i in range(hash_pool):
+            write_hash(i)
+        for i in range(json_pool):
+            write_json(i)
 
         assert nodes[2].execute_command("FT.SEARCH", "csoak_h", "*", "LIMIT", "0", "0") == [len(live_hash)]
         assert nodes[0].execute_command("FT.SEARCH", "csoak_j", "*", "LIMIT", "0", "0") == [len(live_json)]
@@ -290,64 +301,48 @@ def main() -> int:
             coord = rng.randrange(3)
 
             if pick < 0.22:
-                # HSET upsert
-                i = rng.randrange(hash_pool)
-                k = f"csh:{i:04d}"
-                v = struct.pack("<8f", *[rng.uniform(-1.0, 1.0) for _ in range(8)])
-                rc_raw.hset(k, mapping={
-                    b"cat": rng.choice(cats).encode(),
-                    b"price": str(rng.randint(10, 5000)).encode(),
-                    b"title": f"{rng.choice(words)} {rng.choice(words)} item{i}".encode(),
-                    b"emb": v,
-                })
-                live_hash.add(k)
+                write_hash(rng.randrange(hash_pool))
                 ops["hset"] += 1
             elif pick < 0.27:
                 # DEL hash key
                 i = rng.randrange(hash_pool)
                 k = f"csh:{i:04d}"
-                rc_raw.delete(k)
-                live_hash.discard(k)
+                assert rc_raw.delete(k) == int(k in hash_cats)
+                hash_cats.pop(k, None)
                 ops["hdel"] += 1
             elif pick < 0.40:
-                # JSON.SET upsert
-                i = rng.randrange(json_pool)
-                k = f"csj:{i:04d}"
-                doc = f'{{"cat":"{rng.choice(cats)}","price":{rng.randint(10, 5000)},"title":"{rng.choice(words)} doc{i}"}}'
-                rc.execute_command("JSON.SET", k, "$", doc)
-                live_json.add(k)
+                write_json(rng.randrange(json_pool))
                 ops["jset"] += 1
             elif pick < 0.44:
                 # DEL json key
                 i = rng.randrange(json_pool)
                 k = f"csj:{i:04d}"
-                rc.delete(k)
-                live_json.discard(k)
+                assert rc.delete(k) == int(k in json_terms)
+                json_terms.pop(k, None)
                 ops["jdel"] += 1
             elif pick < 0.68:
                 # Distributed FT.SEARCH (Hash or JSON, SORTBY / KNN / text)
                 sub = rng.randrange(3)
                 if sub == 0:
+                    cat = rng.choice(cats)
                     res = nodes[coord].execute_command(
-                        "FT.SEARCH", "csoak_h", f"@cat:{{{rng.choice(cats)}}}",
+                        "FT.SEARCH", "csoak_h", f"@cat:{{{cat}}}",
                         "SORTBY", "price", "ASC", "NOCONTENT", "LIMIT", "0", "25",
                     )
-                    ids = res[1:]
-                    assert len(ids) == len(set(ids)), f"Duplicate doc_ids in Hash FT.SEARCH: {ids}"
+                    check_hits(res, {k for k, v in hash_cats.items() if v == cat}, 25)
                 elif sub == 1:
                     res = nodes_raw[coord].execute_command(
                         "FT.SEARCH", "csoak_h", "*=>[KNN 10 @emb $qv]",
                         "PARAMS", "2", "qv", qvec, "NOCONTENT", "DIALECT", "2",
                     )
-                    ids = res[1:]
-                    assert len(ids) == len(set(ids)), f"Duplicate doc_ids in KNN FT.SEARCH: {ids}"
+                    check_hits(res, live_hash, 10, knn=True)
                 else:
+                    term = rng.choice(words)
                     res = nodes[coord].execute_command(
-                        "FT.SEARCH", "csoak_j", rng.choice(words),
+                        "FT.SEARCH", "csoak_j", term,
                         "SORTBY", "price", "DESC", "NOCONTENT", "LIMIT", "0", "15",
                     )
-                    ids = res[1:]
-                    assert len(ids) == len(set(ids)), f"Duplicate doc_ids in JSON FT.SEARCH: {ids}"
+                    check_hits(res, {k for k, v in json_terms.items() if v == term}, 15)
                 ops["search"] += 1
             elif pick < 0.82:
                 # Distributed FT.HYBRID RRF
@@ -357,8 +352,9 @@ def main() -> int:
                     "COMBINE", "RRF", "PARAMS", "2", "qv", qvec,
                     "NOCONTENT", "LIMIT", "0", "15", "DIALECT", "2",
                 )
-                hids = hres[1:]
-                assert len(hids) == len(set(hids)), f"Duplicate doc_ids in FT.HYBRID: {hids}"
+                hids = [key.decode() for key in hres[1:]]
+                assert len(set(hids)) == len(hids) == min(len(live_hash), 15), hids
+                assert set(hids) <= live_hash, hids
                 ops["hybrid"] += 1
             elif pick < 0.94:
                 # Distributed FT.AGGREGATE Map-Reduce
@@ -369,7 +365,7 @@ def main() -> int:
                     "REDUCE", "AVG", "1", "@price", "AS", "avg_p",
                     "SORTBY", "2", "@cat", "ASC",
                 )
-                assert isinstance(ares, list)
+                check_groups((ares, 0), Counter(hash_cats.values()))
                 ops["agg"] += 1
             else:
                 # Cross-node FT.CURSOR open -> READ on another node -> DEL on third node

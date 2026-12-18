@@ -13,86 +13,14 @@ Usage:
 
 import os
 import shutil
-import socket
 import sys
 import tempfile
 import time
 
 from cluster_helpers import bus_port, cluster_ports
 from cluster_migration import migrate
+from soak_resp import RespClient, RespError
 from soak_server import SoakServer, stop_servers
-
-
-class RespError(Exception):
-    pass
-
-
-class RespClient:
-    def __init__(self, host, port):
-        self.sock = socket.create_connection((host, port), timeout=10)
-        self.buf = bytearray()
-
-    def close(self):
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-
-    def _read_line(self):
-        while True:
-            idx = self.buf.find(b"\r\n")
-            if idx != -1:
-                line = bytes(self.buf[:idx])
-                del self.buf[: idx + 2]
-                return line
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise ConnectionError("EOF from Redis")
-            self.buf.extend(chunk)
-
-    def _read_exact(self, n):
-        while len(self.buf) < n:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise ConnectionError("EOF from Redis")
-            self.buf.extend(chunk)
-        data = bytes(self.buf[:n])
-        del self.buf[:n]
-        return data
-
-    def _read_reply(self):
-        line = self._read_line()
-        prefix = line[:1]
-        payload = line[1:]
-        if prefix == b"+":
-            return payload.decode("utf-8", errors="replace")
-        if prefix == b"-":
-            raise RespError(payload.decode("utf-8", errors="replace"))
-        if prefix == b":":
-            return int(payload)
-        if prefix == b"$":
-            n = int(payload)
-            if n < 0:
-                return None
-            data = self._read_exact(n)
-            self._read_exact(2)
-            return data.decode("utf-8", errors="replace")
-        if prefix == b"*":
-            n = int(payload)
-            if n < 0:
-                return None
-            return [self._read_reply() for _ in range(n)]
-        raise RuntimeError(f"Unknown RESP prefix: {prefix!r}")
-
-    def cmd(self, *args):
-        out = bytearray(f"*{len(args)}\r\n".encode())
-        for a in args:
-            b = a.encode("utf-8") if isinstance(a, str) else str(a).encode("utf-8")
-            out.extend(f"${len(b)}\r\n".encode())
-            out.extend(b)
-            out.extend(b"\r\n")
-        self.sock.sendall(out)
-        return self._read_reply()
 
 
 def crc16_xmodem(data: bytes) -> int:

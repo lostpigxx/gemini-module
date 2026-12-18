@@ -19,86 +19,13 @@ Verifies:
 """
 
 import os
-import shutil
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
-import time
 
-
-class RespError(Exception):
-    pass
-
-
-class RespClient:
-    def __init__(self, host: str, port: int, timeout: float = 10.0):
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock.settimeout(timeout)
-        self.buf = bytearray()
-
-    def close(self) -> None:
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-
-    def _read_line(self) -> bytes:
-        while True:
-            idx = self.buf.find(b"\r\n")
-            if idx != -1:
-                line = bytes(self.buf[:idx])
-                del self.buf[: idx + 2]
-                return line
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise ConnectionError("EOF from redis-server")
-            self.buf.extend(chunk)
-
-    def _read_exact(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise ConnectionError("EOF from redis-server")
-            self.buf.extend(chunk)
-        out = bytes(self.buf[:n])
-        del self.buf[:n]
-        return out
-
-    def _read_reply(self):
-        line = self._read_line()
-        prefix = line[:1]
-        body = line[1:]
-        if prefix == b"+":
-            return body.decode("utf-8", errors="replace")
-        if prefix == b"-":
-            raise RespError(body.decode("utf-8", errors="replace"))
-        if prefix == b":":
-            return int(body)
-        if prefix == b"$":
-            n = int(body)
-            if n < 0:
-                return None
-            data = self._read_exact(n)
-            self._read_exact(2)
-            return data.decode("utf-8", errors="replace")
-        if prefix == b"*":
-            n = int(body)
-            if n < 0:
-                return None
-            return [self._read_reply() for _ in range(n)]
-        raise RuntimeError(f"Unexpected RESP prefix: {line!r}")
-
-    def cmd(self, *args):
-        parts = [f"*{len(args)}\r\n".encode()]
-        for a in args:
-            b = a if isinstance(a, bytes) else str(a).encode("utf-8")
-            parts.append(f"${len(b)}\r\n".encode())
-            parts.append(b)
-            parts.append(b"\r\n")
-        self.sock.sendall(b"".join(parts))
-        return self._read_reply()
+from soak_resp import RespClient, RespError
+from soak_server import SoakServer
 
 
 def find_free_port() -> int:
@@ -132,32 +59,10 @@ def scan_prefix(c: RespClient, pattern: str) -> set[str]:
     return keys
 
 
-def start_redis(port: int, search_so: str, workdir: str) -> subprocess.Popen:
-    os.makedirs(workdir, exist_ok=True)
-    proc = subprocess.Popen(
-        [
-            "redis-server",
-            "--port", str(port),
-            "--dir", workdir,
-            "--save", "",
-            "--appendonly", "no",
-            "--loadmodule", os.path.abspath(search_so),
-            "--loglevel", "warning",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    deadline = time.time() + 10.0
-    while time.time() < deadline:
-        try:
-            c = RespClient("127.0.0.1", port, timeout=1.0)
-            if c.cmd("PING") == "PONG":
-                c.close()
-                return proc
-        except Exception:
-            time.sleep(0.05)
-    proc.terminate()
-    raise RuntimeError("redis-server failed to start")
+def start_redis(port: int, search_so: str, workdir: str) -> SoakServer:
+    cmd = ["redis-server", "--port", str(port), "--dir", workdir, "--save", "",
+           "--appendonly", "no", "--loadmodule", os.path.abspath(search_so), "--loglevel", "warning"]
+    return SoakServer(cmd, port, workdir, RespClient, 10)
 
 
 def test_allkeys_lru_eviction(c: RespClient) -> None:
@@ -256,6 +161,14 @@ def test_allkeys_lru_eviction(c: RespClient) -> None:
     )
 
 
+def check_volatile_evictions(live, written, evicted, perm_res):
+    permanent = {f"vol:perm:{i}" for i in range(100)}
+    assert written, "No volatile keys successfully written"
+    assert evicted > 0 and evicted == len(written - live), (evicted, len(written - live))
+    assert permanent <= live <= permanent | written, (permanent - live, live - permanent - written)
+    assert perm_res[0] == len(perm_res) - 1 == 100 and set(perm_res[1:]) == permanent, perm_res
+
+
 def test_volatile_lru_eviction(c: RespClient) -> None:
     print("[2/3] Testing volatile-lru eviction (persistent vs volatile keys)...")
     c.cmd("CONFIG", "SET", "maxmemory", "0")
@@ -270,8 +183,10 @@ def test_volatile_lru_eviction(c: RespClient) -> None:
 
     # Insert 100 persistent docs (no TTL)
     for i in range(100):
-        c.cmd("HSET", f"vol:perm:{i}", "title", f"permword ptok_{i}", "kind", "perm")
+        assert c.cmd("HSET", f"vol:perm:{i}", "title", f"permword ptok_{i}", "kind", "perm") == 2
 
+    before = int(parse_info(c.cmd("INFO", "stats"))["evicted_keys"])
+    written = set()
     # Tighten maxmemory and switch to volatile-lru
     assert c.cmd("CONFIG", "SET", "maxmemory", "5mb") == "OK"
     assert c.cmd("CONFIG", "SET", "maxmemory-policy", "volatile-lru") == "OK"
@@ -279,29 +194,32 @@ def test_volatile_lru_eviction(c: RespClient) -> None:
     pad = "v" * 2048
     oom_hits = 0
     for i in range(1500):
+        key = f"vol:tmp:{i}"
         try:
-            c.cmd("HSET", f"vol:tmp:{i}", "title", f"tmpword ttok_{i}", "kind", "tmp", "pad", pad)
-            c.cmd("EXPIRE", f"vol:tmp:{i}", "3600")
+            assert c.cmd("HSET", key, "title", f"tmpword ttok_{i}", "kind", "tmp", "pad", pad) == 3
         except RespError as e:
-            if "OOM" in str(e):
-                oom_hits += 1
-            else:
+            if not str(e).startswith("OOM"):
                 raise
+            oom_hits += 1
+            continue
+        assert c.cmd("EXPIRE", key, "3600") == 1, key
+        written.add(key)
 
     # Freeze further evictions during read-only snapshot verification
     assert c.cmd("CONFIG", "SET", "maxmemory", "0") == "OK"
 
     # All 100 persistent docs MUST survive and be searchable
     perm_res = c.cmd("FT.SEARCH", "vol_idx", "@kind:{perm}", "NOCONTENT", "LIMIT", "0", "200")
-    assert perm_res[0] == 100, f"Expected all 100 persistent docs to survive, got {perm_res[0]}"
+    evicted = int(parse_info(c.cmd("INFO", "stats"))["evicted_keys"]) - before
 
     # Total indexed docs MUST exactly match live vol:* keys
     live_keys = scan_prefix(c, "vol:*")
+    check_volatile_evictions(live_keys, written, evicted, perm_res)
     all_res = c.cmd("FT.SEARCH", "vol_idx", "*", "NOCONTENT", "LIMIT", "0", "5000")
-    assert all_res[0] == len(live_keys) and set(all_res[1:]) == live_keys, (
+    assert all_res[0] == len(all_res) - 1 == len(live_keys) and set(all_res[1:]) == live_keys, (
         f"volatile-lru parity mismatch: indexed={all_res[0]} vs live={len(live_keys)}"
     )
-    print(f"  PASS: volatile-lru persistent=100/100 survived, total_live={len(live_keys)}, oom_hits={oom_hits}")
+    print(f"  PASS: volatile-lru persistent=100/100 survived, evicted={evicted}, total_live={len(live_keys)}, oom_hits={oom_hits}")
 
 
 def test_noeviction_oom_boundary(c: RespClient) -> None:
@@ -360,27 +278,16 @@ def main() -> int:
         return 1
 
     port = find_free_port()
-    workdir = tempfile.mkdtemp(prefix="gemini_evict_oom_")
-    proc = None
-    c = None
-    try:
-        proc = start_redis(port, search_so, workdir)
-        c = RespClient("127.0.0.1", port, timeout=15.0)
-        test_allkeys_lru_eviction(c)
-        test_volatile_lru_eviction(c)
-        test_noeviction_oom_boundary(c)
-        print("\nAll maxmemory eviction & OOM boundary tests PASSED!")
-        return 0
-    finally:
-        if c:
-            c.close()
-        if proc:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        shutil.rmtree(workdir, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="gemini_evict_oom_") as workdir:
+        server = start_redis(port, search_so, workdir)
+        try:
+            test_allkeys_lru_eviction(server.client)
+            test_volatile_lru_eviction(server.client)
+            test_noeviction_oom_boundary(server.client)
+        finally:
+            server.stop()
+    print("\nAll maxmemory eviction & OOM boundary tests PASSED!")
+    return 0
 
 
 if __name__ == "__main__":

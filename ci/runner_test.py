@@ -1,4 +1,5 @@
 """Regression checks for CI false positives and isolation. No live server required."""
+import importlib
 from pathlib import Path
 import signal
 import socket
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 import bitmap_soak_test as bitmap
+import bloom_soak_test as bloom
 import graph_soak_test as graph
 import json_soak_test as json_soak
 import linux_combined_chaos_test as chaos
@@ -19,16 +21,109 @@ import ratelimit_soak_test as ratelimit
 import timeseries_soak_test as timeseries
 import redis
 import search_cluster_soak_test as cluster
+import search_eviction_oom_test as eviction
 import search_ha_multimodule_test as ha
+import search_p0_regression_test as p0
 import search_soak_test as search
 from cluster_helpers import bus_port, cluster_ports, paused_node
 from linux_combined_chaos_test import expected_read_error, verify_write_recovery, write_live_hash
 from persistence import RedisPersistence, bgsave, rewrite_aof, wait_persistence
-from soak_resp import renew_lease
+from search_checks import check_groups, check_hits
+from soak_resp import RespError, renew_lease
 from soak_server import SoakServer, startup_deadline
 
 
 class RunnerTest(unittest.TestCase):
+    def test_graph_requires_nonempty_exact_keys_across_restart(self):
+        client = Mock()
+        for expected, keys in ((set(), []), ({"g"}, []), ({"g"}, ["g", "unexpected"])):
+            client.cmd.return_value = keys
+            with self.subTest(keys=keys), self.assertRaisesRegex(AssertionError, "Graph key mismatch"):
+                graph.check_graph_keys(client, expected)
+
+    def test_bloom_first_write_must_succeed_for_every_scenario(self):
+        for scene in bloom.SCENARIOS:
+            client = Mock()
+            client.execute_command.side_effect = [b"OK", redis.ResponseError("filter expansion failed")]
+            with self.subTest(name=scene["name"]), patch.dict(bloom.stats), self.assertRaises(redis.ResponseError):
+                bloom.run_scenario(client, scene, 1)
+
+    def test_bloom_batch_requires_one_valid_reply_per_item(self):
+        for cmd in ("BF.MADD", "BF.INSERT", "BF.MEXISTS"):
+            for reply in ([], [1], [1, 2], [1, redis.ResponseError("filter expansion failed")]):
+                with self.subTest(cmd=cmd, reply=reply), self.assertRaises(AssertionError):
+                    bloom.check_batch(cmd, reply, 2)
+        bloom.check_batch("BF.MADD", [1, 0], 2)
+        with self.assertRaises(AssertionError):
+            bloom.check_batch("BF.MEXISTS", [1, 0], 2)
+
+    def test_search_rejects_missing_duplicate_and_invented_hits(self):
+        for result in ([1, "a"], [2, "a", "a"], [2, "a", "ghost"],
+                       {"total_results": 2, "results": [{"id": "a"}, {"id": "ghost"}]}):
+            with self.subTest(result=result), self.assertRaises(AssertionError):
+                check_hits(result, {"a", "b", "c"}, 2, knn=True)
+        check_hits([2, b"a", b"b"], {"a", "b", "c"}, 2, knn=True)
+        matches = {q: set() for q in search.TEXT_QUERIES}
+        search.track_title(matches, "doc", "quickly brown redis search")
+        for ids in matches.values():
+            with self.assertRaises(AssertionError):
+                check_hits([0], ids, 10)
+        search.track_title(matches, "doc", "")
+        self.assertFalse(any(matches.values()))
+
+    def test_search_cursor_must_return_all_groups_exactly_once(self):
+        expected = {"alpha": 3, "beta": 5}
+        first = [{"total_results": 1, "results": [{"extra_attributes": {"cat": "alpha", "cnt": "3"}}]}, 7]
+        last = [[1, ["cat", "beta", "cnt", "5"]], 0]
+        read = Mock(return_value=last)
+        check_groups(first, expected, read)
+        read.assert_called_once_with(7)
+        for bad in ([[0], 0], [[1, ["cat", "alpha", "cnt", "5"]], 0],
+                    [[1, ["cat", "beta", "cnt", "4"]], 0], [[0], 7]):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                check_groups(first, expected, Mock(return_value=bad))
+
+    def test_live_replication_rejects_stale_index_after_field_update(self):
+        client = Mock()
+        client.cmd.side_effect = [["live hashdoc hnew42", "live", "1052"], [1, "h:42"], [1, "h:42"]]
+        with self.assertRaisesRegex(AssertionError, "htok42"):
+            ha.check_live_document(client, "h", 42)
+
+    def test_volatile_lru_requires_written_and_evicted_keys(self):
+        permanent = {f"vol:perm:{i}" for i in range(100)}
+        hits = [100, *permanent]
+        written = {"vol:tmp:1"}
+        for live, created, delta, result in ((permanent, set(), 0, hits),
+                                              (permanent | written, written, 0, hits),
+                                              (permanent, written, 0, hits),
+                                              (permanent, written, 1, [100] + ["vol:perm:0"] * 100)):
+            with self.assertRaises(AssertionError):
+                eviction.check_volatile_evictions(live, created, delta, result)
+        eviction.check_volatile_evictions(permanent, written, 1, hits)
+
+    def test_async_progress_requires_new_work_while_child_is_active(self):
+        initial = dict(rdb_bgsave_in_progress=1, GeminiSearch_executor_submitted=4, GeminiSearch_executor_completed=3)
+        idle = dict(initial, rdb_bgsave_in_progress=0)
+        for submitted, completed, active, expected in ((4, 3, 1, False), (5, 4, 1, False),
+                                                       (5, 5, 0, False), (5, 5, 1, True)):
+            client = Mock()
+            client.execute_command.side_effect = [
+                initial, dict(rdb_bgsave_in_progress=active, GeminiSearch_executor_submitted=submitted,
+                              GeminiSearch_executor_completed=completed), idle]
+            self.assertEqual(p0.async_during_save(client), expected)
+
+    def test_integration_clients_reject_bad_frames(self):
+        for name in ("bitmap_cluster", "graph_cluster", "json_cluster", "queue_cluster",
+                     "ratelimit_cluster", "timeseries_cluster", "search_ha_multimodule", "search_eviction_oom"):
+            cls = importlib.import_module(name + "_test").RespClient
+            client = cls.__new__(cls)
+            for frame in (b"$2\r\nOK!!", b"$-2\r\n", b"*-2\r\n", b"*1\r\n$-2\r\n", b"$+2\r\nOK\r\n"):
+                with self.subTest(module=name, frame=frame), self.assertRaises(RespError):
+                    client.buf = bytearray(frame)
+                    client._read_reply()
+            client.buf = bytearray(b"*3\r\n$2\r\nOK\r\n$-1\r\n*-1\r\n")
+            self.assertEqual(client._read_reply(), ["OK", None, None])
+
     def test_redis_persistence_requires_a_new_successful_snapshot(self):
         idle = dict(rdb_bgsave_in_progress=0, rdb_last_bgsave_status="ok", rdb_saves=2)
         for reply, info, reason in (

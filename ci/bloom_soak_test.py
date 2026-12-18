@@ -173,6 +173,13 @@ def parse_bf_info(r, key):
     return info
 
 
+def check_batch(command, results, count):
+    assert isinstance(results, list) and len(results) == count, (command, count, results)
+    assert all(type(x) is int and x in (0, 1) for x in results), (command, results)
+    if command == "BF.MEXISTS":
+        assert all(results), f"False negative in {command}: {results}"
+
+
 def run_scenario(r, scenario, cycle):
     name = scenario["name"]
     error_rate = scenario["error_rate"]
@@ -194,41 +201,25 @@ def run_scenario(r, scenario, cycle):
     inc("filters_created")
 
     # Phase 2: Mixed writes — rotate BF.ADD / BF.MADD / BF.INSERT
-    idx = 0
-    while idx < target_items:
-        method = idx % 3
-        try:
-            if method == 0:
-                item = f"{key}:i:{idx}"
-                r.execute_command("BF.ADD", key, item)
-                inserted_items.append(item)
-                idx += 1
-                inc("bf_add")
-            elif method == 1:
-                end = min(idx + batch, target_items)
-                items = [f"{key}:i:{j}" for j in range(idx, end)]
-                r.execute_command("BF.MADD", key, *items)
-                inserted_items.extend(items)
-                idx = end
-                inc("bf_madd")
-            else:
-                end = min(idx + batch, target_items)
-                items = [f"{key}:i:{j}" for j in range(idx, end)]
-                r.execute_command("BF.INSERT", key, "NOCREATE", "ITEMS", *items)
-                inserted_items.extend(items)
-                idx = end
-                inc("bf_insert")
-        except redis.ResponseError as e:
-            msg = str(e)
-            if "non scaling filter is full" in msg or "filter expansion failed" in msg:
-                break
-            raise
-
+    # All scenarios fit their configured capacity or allow expansion. A full
+    # filter or an expansion error must fail even on the first item.
+    added = 0
+    step = 0
+    while len(inserted_items) < target_items:
+        idx = len(inserted_items)
+        command = ("BF.ADD", "BF.MADD", "BF.INSERT")[step % 3]
+        step += 1
+        end = min(idx + (1 if command == "BF.ADD" else batch), target_items)
+        items = [f"{key}:i:{j}" for j in range(idx, end)]
+        options = ("NOCREATE", "ITEMS") if command == "BF.INSERT" else ()
+        reply = r.execute_command(command, key, *options, *items)
+        results = [reply] if command == "BF.ADD" else reply
+        check_batch(command, results, len(items))
+        added += sum(results)
+        inserted_items.extend(items)
+        inc(command.lower().replace(".", "_"))
+    assert added > 0 and len(inserted_items) == target_items, (name, added, target_items)
     inc("items_inserted", len(inserted_items))
-
-    if not inserted_items:
-        r.delete(key)
-        return
 
     # Phase 3: BF.EXISTS + BF.MEXISTS — verify zero false negatives
     sample = random.sample(inserted_items, min(50, len(inserted_items)))
@@ -242,9 +233,7 @@ def run_scenario(r, scenario, cycle):
         chunk = inserted_items[i:i + 100]
         results = r.execute_command("BF.MEXISTS", key, *chunk)
         inc("bf_mexists")
-        for j, val in enumerate(results):
-            if val != 1:
-                soak_fail(f"FALSE NEGATIVE: BF.MEXISTS {key} {chunk[j]} returned {val}")
+        check_batch("BF.MEXISTS", results, len(chunk))
 
     # Phase 4: BF.INFO + BF.CARD consistency
     info = parse_bf_info(r, key)
@@ -257,6 +246,8 @@ def run_scenario(r, scenario, cycle):
     info_capacity = info["Capacity"]
     info_expansion = info["Expansion rate"]
 
+    # False positives can already contain a new item. Count actual additions.
+    assert card == added, (name, card, added)
     if card != info_items:
         soak_fail(f"CARD/INFO mismatch: BF.CARD={card}, INFO Items={info_items}")
     if info_filters < 1:
@@ -289,6 +280,7 @@ def run_scenario(r, scenario, cycle):
     # Phase 5: BF.SCANDUMP / BF.LOADCHUNK round-trip
     clone_key = f"{key}_clone"
     cursor = 0
+    chunks = 0
     while True:
         reply = r.execute_command("BF.SCANDUMP", key, cursor)
         inc("bf_scandump")
@@ -298,11 +290,12 @@ def run_scenario(r, scenario, cycle):
         if next_cursor == 0 and (chunk_data is None or len(chunk_data) == 0):
             break
 
-        r.execute_command("BF.LOADCHUNK", clone_key, next_cursor, chunk_data)
+        assert r.execute_command("BF.LOADCHUNK", clone_key, next_cursor, chunk_data) in (b"OK", "OK", True)
+        chunks += 1
         inc("bf_loadchunk")
         cursor = next_cursor
 
-    inc("scandump_roundtrips")
+    assert chunks > 0, f"No BF.SCANDUMP chunks for {key}"
 
     clone_card = r.execute_command("BF.CARD", clone_key)
     inc("bf_card")
@@ -320,6 +313,8 @@ def run_scenario(r, scenario, cycle):
         inc("bf_exists")
         if result != 1:
             soak_fail(f"FALSE NEGATIVE in clone: BF.EXISTS {clone_key} {item} returned {result}")
+
+    inc("scandump_roundtrips")
 
     # Phase 6: Cleanup
     r.delete(key, clone_key)
@@ -496,6 +491,7 @@ def run_soak(proc, port, duration):
                           f"ops={stats['total_ops']} mem={mem}")
 
         # Final checks
+        assert cycle >= len(SCENARIOS) and stats["scandump_roundtrips"] == cycle, stats
         final_memory = get_used_memory(r_conn)
         print(f"Final memory: {final_memory} bytes (initial: {initial_memory})")
         if initial_memory > 0:
