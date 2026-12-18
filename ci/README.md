@@ -29,13 +29,18 @@ assigns slots and replicas on verified connections and checks that all six nodes
 `cluster_servers.py` verifies redis-py connections on first use and reconnect. A startup alarm interrupts
 the handshake without entering the client's transport retry loop. For native MIGRATE, `cluster_migration.py`
 relays one transfer over the same socket used to verify the destination PID and loading state.
-The Search cluster soak also reads back each deleted cursor on its owner and requires `cursor not found`.
+The Search cluster soak checks the first query after moving 10, 65 and 4,096 JSON documents in a
+single slot. Mixed traffic moves populated Hash and JSON slots in turn and compares exact document IDs.
+The suite also reads back each deleted cursor on its owner and requires `cursor not found`.
 An unexpected child exit fails the suite even if the other nodes answer requests. The PSYNC suites use `replication.tcl`
 to check both ends of each full sync. `resp_deadline.tcl` bounds partial RESP2 replies. Explicit AOF rewrites
 share one deadline across the initial counter, BGREWRITEAOF and confirmation that the counter advanced.
 Queue, RateLimit, Bitmap, Graph and TimeSeries require a started reply, exactly one completed rewrite and
 a successful child status. JSON, Search, Bitmap and TimeSeries check the BGSAVE reply, a single increment
-of `rdb_saves` and a successful child before the next save. Queue and RateLimit check renewal timestamps
+of `rdb_saves` and a successful child before the next save. Search HA and P0 regressions also require
+a new active RDB base in the AOF manifest. The multi-module test starts a save between each batch of
+writes and verifies the 540 expected IDs per type before and after restarting in reverse module order.
+Queue and RateLimit check renewal timestamps
 against the request interval plus TTL. DAG enqueue, settlement and release need valid replies and actual successes.
 Bloom BF checks that the active base changes for both preambles on isolated instances. CMS, Top-K and T-Digest
 check LOADCHUNK records in the active base and verify data twice, after DEBUG LOADAOF and on a new PID.
@@ -47,13 +52,28 @@ client disconnects during shutdown, abnormal exits and startup cleanup.
 The BGSAVE marker is removed from memory before shutdown. The AOF marker is written after the new base is active.
 For a promoted JSON shard, wait for `FT.INFO indexing=0` before asserting search parity. Both local promotion
 and cluster checks bound blocking reads and reject late idle replies within their respective two-second budgets.
-A mismatch at idle fails immediately. The combined chaos test writes through the original client to each primary and to
+A mismatch at idle fails immediately. The combined chaos test checks JSON after migration and again after
+failover. It verifies all 300 replicated seed hashes on their slot owners and in Search, then checks
+the BGSAVE result on both surviving original primaries. It writes through the original client to each primary and to
 every slot that saw a transient write error. It checks each result through both that client and the slot owner.
-The seven standalone socket-based soak clients use `soak_server.py` to verify each connection against the child
+Search HA checks live Hash and JSON values and their text, tag and numeric matches on both nodes.
+The fork regression samples executor counters while BGSAVE is active. It requires new work to finish
+during at least one of the ten saves. The volatile-LRU test verifies successful TTL assignments,
+the change in the eviction counter and the exact surviving permanent IDs.
+
+Graph workers must each write nodes and edges. The test compares all expected graph keys and their
+digests across AOF restart. Bloom requires all eight scenarios, complete batch replies and successful
+SCANDUMP round trips. Search checks text and vector result counts, unique live IDs and grouped counts
+across cursor pages. The HNSW test allows approximate ranking.
+
+Search HA, eviction tests and the standalone socket-based soak clients use `soak_server.py` to verify each connection against the child
 PID and loading state, and require a clean exit before a restart or success. Bloom also rejects automatic
-redis-py reconnections after verifying its original connection. `soak_resp.py` checks lengths, bulk
+redis-py reconnections after verifying its original connection. Search P0 uses the same PID and reconnect
+checks as the redis-py cluster clients. Six cluster suites, Search HA and eviction tests share
+the socket client in `soak_resp.py`, which checks lengths, bulk
 terminators and RESP3 verbatim prefixes. Run `python3 ci/soak_server_test.py build` to exercise an occupied port,
-node replacement during cluster creation, migration and pool reconnect, lease errors, a crash after SAVE and a
+node replacement during cluster creation, migration and pool reconnect, a divergent replica price,
+failed graph writes, lease errors, a crash after SAVE and a
 stopped child using disposable instances. Run `python3 ci/runner_test.py` on Linux for negative controls
 including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF counters. See the
 [investigation and validation report](../doc/ci-stability-2026-12-16.md).

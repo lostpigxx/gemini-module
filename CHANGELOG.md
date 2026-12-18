@@ -10,6 +10,15 @@ All notable changes to `gemini-module` are documented in this file.
 - JSON supports native binary v2 and RedisJSON-compatible text v3. Configure `GeminiJSON.compat-mode` and `GeminiBloom.*` through native settings. Both modules reject positional load arguments.
 - Graph and Bitmap replay use current command semantics. Historical repeated edge replacements and the `DIFF1` alias are unsupported.
 
+### Search
+
+- Fixed short unfiltered HNSW KNN pages after deletes disconnected the graph. If traversal cannot find enough live vectors, Search scans live slots within the query deadline. This fallback can increase latency on heavily fragmented indexes.
+- Added submitted and completed background task counts to `INFO GeminiSearch`.
+
+### JSON search during slot migration
+
+- Fixed a window where `FT.SEARCH` could miss migrated JSON documents even after the cluster agreed on the new slot owner. Upgrade GeminiJSON and GeminiSearch together. The importing primary now indexes local JSON values during the transfer and respects the configured JSONPath and reply limits.
+
 ### gemini-search cluster RPC (Phase 86)
 - Without a shared token or mTLS, RPC now listens on loopback only. Configure authentication before
   upgrading a multi-host cluster. TLS clients require a matching IP SAN. Peer discovery starts

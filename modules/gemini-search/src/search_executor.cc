@@ -24,16 +24,18 @@ void SearchExecutor::WorkerLoop() {
       task = std::move(queue_.front());
       queue_.pop();
     }
-    if (task) task();
+    task();
+    completed_.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
 void SearchExecutor::Submit(std::function<void()> task) {
   {
     std::unique_lock<std::mutex> lk(mu_);
-    if (stopping_) return;
+    if (stopping_ || !task) return;
     EnsureStartedLocked();
     queue_.push(std::move(task));
+    submitted_.fetch_add(1, std::memory_order_relaxed);
   }
   cv_.notify_one();
 }

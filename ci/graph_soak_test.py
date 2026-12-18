@@ -20,8 +20,8 @@ import threading
 import time
 
 from persistence import rewrite_aof, wait_persistence
+from soak_resp import RespClient, RespError
 from soak_server import SoakServer
-from soak_resp import read_bulk, resp_length, split_header
 
 
 def find_free_port():
@@ -30,79 +30,14 @@ def find_free_port():
         return s.getsockname()[1]
 
 
-class RespError(Exception):
-    pass
-
-
-class RespClient:
-    def __init__(self, host, port):
-        self.sock = socket.create_connection((host, port), timeout=10)
-        self.buf = bytearray()
-
-    def close(self):
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-
-    def _read_line(self):
-        while True:
-            idx = self.buf.find(b"\r\n")
-            if idx != -1:
-                line = bytes(self.buf[:idx])
-                del self.buf[: idx + 2]
-                return line
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise ConnectionError("EOF from Redis/Valkey")
-            self.buf.extend(chunk)
-
-    def _read_exact(self, n):
-        while len(self.buf) < n:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise ConnectionError("EOF from Redis/Valkey")
-            self.buf.extend(chunk)
-        data = bytes(self.buf[:n])
-        del self.buf[:n]
-        return data
-
-    def _read_reply(self):
-        line = self._read_line()
-        prefix, payload = split_header(line)
-        if prefix == b"+":
-            return payload.decode("utf-8", errors="replace")
-        if prefix == b"-":
-            raise RespError(payload.decode("utf-8", errors="replace"))
-        if prefix == b":":
-            return int(payload)
-        if prefix in (b"$", b"="):
-            return read_bulk(prefix, payload, self._read_exact)
-        if prefix == b"*":
-            n = resp_length(prefix, payload)
-            if n < 0:
-                return None
-            return [self._read_reply() for _ in range(n)]
-        if prefix == b"%":
-            n = resp_length(prefix, payload)
-            return [self._read_reply() for _ in range(n * 2)]
-        if prefix == b"_":
-            return None
-        raise RuntimeError(f"Unsupported RESP prefix: {prefix!r}")
-
-    def cmd(self, *args):
-        out = bytearray(f"*{len(args)}\r\n".encode())
-        for a in args:
-            b = a if isinstance(a, bytes) else str(a).encode("utf-8")
-            out.extend(f"${len(b)}\r\n".encode())
-            out.extend(b)
-            out.extend(b"\r\n")
-        self.sock.sendall(out)
-        return self._read_reply()
-
-
 def kv_to_dict(flat):
     return {flat[i]: flat[i + 1] for i in range(0, len(flat), 2)}
+
+
+def check_graph_keys(client, expected):
+    keys = client.cmd("KEYS", "soak:g:*")
+    assert expected and len(keys) == len(expected) and set(keys) == expected, (
+        "Graph key mismatch", expected - set(keys), set(keys) - expected)
 
 
 def main():
@@ -142,6 +77,8 @@ def main():
         stop_evt = threading.Event()
         errors = []
         ops_count = [0] * 4
+        node_writes = [set() for _ in ops_count]
+        edge_writes = [set() for _ in ops_count]
         labels = ("Person", "Project", "Service", "Doc")
         etypes = ("WORKS_ON", "DEPENDS_ON", "MENTIONS", "USES")
 
@@ -161,71 +98,70 @@ def main():
                     v = f"n{rng.randint(0, 39)}"
                     r = rng.randint(0, 99)
                     ts_cur += rng.randint(1, 25)
-                    try:
-                        if r < 22:
-                            c.cmd(
-                                "G.NODE.SET", k, u,
-                                "LABELS", "1", rng.choice(labels),
-                                "PROPS", "2", "score", str(rng.randint(1, 100)),
-                                "bio", f"payload_for_soak_node_{u}_{ts_cur}",
-                            )
-                        elif r < 46:
-                            eid = c.cmd(
-                                "G.EDGE.ADD", k, u, v, rng.choice(etypes),
-                                "WEIGHT", f"{rng.uniform(0.5, 5.0):.2f}",
-                                "VALID_FROM", str(ts_cur),
-                                "AUTOCREATE",
-                            )
-                            edges[eid] = (u, v)
-                            if len(edges) > 64:
-                                del edges[next(iter(edges))]
-                        elif r < 58 and edges:
-                            old_eid = rng.choice(tuple(edges))
-                            new_eid = c.cmd(
-                                "G.EDGE.SUPERSEDE", k, str(old_eid), u, v, rng.choice(etypes),
-                                "AT", str(ts_cur), "WEIGHT", "1.5", "AUTOCREATE",
-                            )
-                            del edges[old_eid]
-                            edges[new_eid] = (u, v)
-                        elif r < 65 and edges:
-                            eid = rng.choice(tuple(edges))
-                            c.cmd("G.EDGE.SET", k, str(eid), "WEIGHT", f"{rng.uniform(0.5, 10.0):.2f}")
-                        elif r < 72 and edges:
-                            eid = rng.choice(tuple(edges))
-                            c.cmd("G.EDGE.EXPIRE", k, str(eid), "AT", str(ts_cur))
-                            del edges[eid]
-                        elif r < 78 and edges:
-                            eid = rng.choice(tuple(edges))
-                            c.cmd("G.EDGE.DEL", k, str(eid))
-                            del edges[eid]
-                        elif r < 84:
-                            c.cmd("G.NEIGHBORS", k, u, "DIR", "BOTH", "LIMIT", "20")
-                        elif r < 89:
-                            c.cmd("G.SUBGRAPH", k, "SEEDS", "1", u, "DEPTH", "2", "DIR", "BOTH", "MAX_NODES", "30")
-                        elif r < 93:
-                            c.cmd("G.SHORTESTPATH", k, u, v, "WEIGHTED", "MAX_DEPTH", "6")
-                        elif r < 97:
-                            c.cmd("G.PPR", k, "SEEDS", "1", u, "1.0", "WEIGHTED_SEEDS", "ITER", "10", "TOPK", "5")
-                        elif r < 99:
-                            c.cmd("G.NODE.DEL", k, u)
-                            for eid, endpoints in list(edges.items()):
-                                if u in endpoints:
-                                    del edges[eid]
-                        else:
-                            c.cmd("COPY", k, f"{k}:copy", "REPLACE")
-                            c.cmd("UNLINK", f"{k}:copy")
-                    except RespError as e:
-                        msg = str(e)
-                        if not any(ok in msg for ok in (
-                            "not found",
-                            "invalid temporal window",
-                            "does not exist",
-                            "no such key",
-                        )):
-                            errors.append(f"w{wid}: {msg}")
+                    if r < 22:
+                        created = c.cmd(
+                            "G.NODE.SET", k, u,
+                            "LABELS", "1", rng.choice(labels),
+                            "PROPS", "2", "score", str(rng.randint(1, 100)),
+                            "bio", f"payload_for_soak_node_{u}_{ts_cur}",
+                        )
+                        assert type(created) is int and created in (0, 1), (k, created)
+                        node_writes[wid].add(k)
+                    elif r < 46:
+                        eid = c.cmd(
+                            "G.EDGE.ADD", k, u, v, rng.choice(etypes),
+                            "WEIGHT", f"{rng.uniform(0.5, 5.0):.2f}",
+                            "VALID_FROM", str(ts_cur),
+                            "AUTOCREATE",
+                        )
+                        assert type(eid) is int and eid >= 0, (k, eid)
+                        edge_writes[wid].add(k)
+                        edges[eid] = (u, v)
+                        if len(edges) > 64:
+                            del edges[next(iter(edges))]
+                    elif r < 58 and edges:
+                        old_eid = rng.choice(tuple(edges))
+                        new_eid = c.cmd(
+                            "G.EDGE.SUPERSEDE", k, str(old_eid), u, v, rng.choice(etypes),
+                            "AT", str(ts_cur), "WEIGHT", "1.5", "AUTOCREATE",
+                        )
+                        assert type(new_eid) is int and new_eid >= 0, (k, new_eid)
+                        del edges[old_eid]
+                        edges[new_eid] = (u, v)
+                    elif r < 65 and edges:
+                        eid = rng.choice(tuple(edges))
+                        assert c.cmd("G.EDGE.SET", k, str(eid), "WEIGHT", f"{rng.uniform(0.5, 10.0):.2f}") == "OK"
+                    elif r < 72 and edges:
+                        eid = rng.choice(tuple(edges))
+                        assert c.cmd("G.EDGE.EXPIRE", k, str(eid), "AT", str(ts_cur)) == 1
+                        del edges[eid]
+                    elif r < 78 and edges:
+                        eid = rng.choice(tuple(edges))
+                        assert c.cmd("G.EDGE.DEL", k, str(eid)) == 1
+                        del edges[eid]
+                    elif r < 84:
+                        c.cmd("G.NEIGHBORS", k, u, "DIR", "BOTH", "LIMIT", "20")
+                    elif r < 89:
+                        c.cmd("G.SUBGRAPH", k, "SEEDS", "1", u, "DEPTH", "2", "DIR", "BOTH", "MAX_NODES", "30")
+                    elif r < 93:
+                        c.cmd("G.SHORTESTPATH", k, u, v, "WEIGHTED", "MAX_DEPTH", "6")
+                    elif r < 97:
+                        c.cmd("G.PPR", k, "SEEDS", "1", u, "1.0", "WEIGHTED_SEEDS", "ITER", "10", "TOPK", "5")
+                    elif r < 99:
+                        c.cmd("G.NODE.DEL", k, u)
+                        for eid, endpoints in list(edges.items()):
+                            if u in endpoints:
+                                del edges[eid]
+                    else:
+                        exists = int(k in node_writes[wid] or k in edge_writes[wid])
+                        assert c.cmd("COPY", k, f"{k}:copy", "REPLACE") == exists
+                        assert c.cmd("UNLINK", f"{k}:copy") == exists
                     ops_count[wid] += 1
+            except RespError as e:
+                # AUTOCREATE and worker-local active edges make missing writes unexpected.
+                errors.append(f"w{wid} server error: {e}")
             except Exception as e:
-                errors.append(f"w{wid} fatal: {e}")
+                errors.append(f"w{wid} fatal: {e!r}")
             finally:
                 if c is not None:
                     c.close()
@@ -257,7 +193,9 @@ def main():
         wait_persistence(admin, "aof", 10)
 
         pre_digests = {}
-        keys = admin.cmd("KEYS", "soak:g:*")
+        assert all(node_writes) and all(edge_writes), (node_writes, edge_writes)
+        keys = set().union(*node_writes, *edge_writes)
+        check_graph_keys(admin, keys)
         for k in keys:
             st = kv_to_dict(admin.cmd("G.INFO", k))
             assert st["edge_count"] == st["active_edge_count"] + st["expired_edge_count"], (
@@ -269,6 +207,7 @@ def main():
         server.stop()
         server = SoakServer(command, port, workdir, RespClient, 10)
         verify = server.client
+        check_graph_keys(verify, keys)
         for k, expected in pre_digests.items():
             actual = verify.cmd("DEBUG", "DIGEST-VALUE", k)
             assert actual == expected, f"AOF reload digest mismatch on {k}: {actual} != {expected}"

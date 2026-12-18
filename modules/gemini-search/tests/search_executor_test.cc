@@ -21,6 +21,10 @@ TEST(SearchExecutorTest, ExecutesAllSubmittedTasks) {
   }
   exec.Shutdown();
   EXPECT_EQ(counter.load(), kTasks);
+  EXPECT_EQ(exec.Submitted(), kTasks);
+  EXPECT_EQ(exec.Completed(), kTasks);
+  exec.Submit([] {});
+  EXPECT_EQ(exec.Submitted(), kTasks);
 }
 
 TEST(SearchExecutorTest, ConcurrentReadersAndWriterUnderSharedMutex) {

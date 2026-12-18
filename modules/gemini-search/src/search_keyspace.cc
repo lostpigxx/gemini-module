@@ -1,5 +1,6 @@
 #include "cluster_topology.h"
 #include "search_internal.h"
+#include "gemini_json_api.h"
 
 #include <algorithm>
 #include <cstring>
@@ -347,10 +348,35 @@ static std::string ExtractJsonVectorBlob(const std::string& raw, size_t dim,
   return blob;
 }
 
+// RESTORE-ASKING has already installed this key on the importing primary,
+// but the notification's module client does not inherit the ASKING flag.
+// Read only the key that raised this event. Scans, replicas and retries must
+// still use the normal routed command. Resolve lazily for either load order.
+static bool ReadImportingJsonField(RedisModuleCtx* ctx, RedisModuleString* event_key,
+                                   const std::string& path, std::string& raw) {
+  if (!event_key || !gemini_search::ClusterManager::Instance().IsClusterMode() ||
+      !(RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_MASTER)) return false;
+  auto* read = reinterpret_cast<GeminiJsonReadPath*>(RedisModule_GetSharedAPI(ctx, kGeminiJsonReadPath));
+  if (!read) return false;
+  auto* key = RedisModule_OpenKey(ctx, event_key, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOEFFECTS);
+  if (!key) return false;
+  RedisModuleString* result = nullptr;
+  int status = read(ctx, key, path.data(), path.size(), &result);
+  RedisModule_CloseKey(key);
+  if (result) {
+    size_t len = 0;
+    const char* data = RedisModule_StringPtrLen(result, &len);
+    raw.assign(data, len);
+    RedisModule_FreeString(ctx, result);
+  }
+  return status == REDISMODULE_OK;
+}
+
 static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
                                  const std::string& key_name,
                                  bool preserve_existing_hnsw,
-                                 bool schedule_on_moved = true) {
+                                 bool schedule_on_moved = true,
+                                 RedisModuleString* event_key = nullptr) {
   bool key_exists = false;
   int64_t expire_at_ms = GetKeyAbsExpireMs(ctx, key_name, &key_exists);
   if (!key_exists) {
@@ -392,6 +418,7 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
       }
       return defer();
     }
+    std::string raw;
     int rtype = RedisModule_CallReplyType(reply);
     if (rtype == REDISMODULE_REPLY_ERROR) {
       size_t elen = 0;
@@ -409,20 +436,20 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
         RemoveIndexedKey(entry, key_name);
         return true;
       }
-      if (!transient_cluster_err && schedule_on_moved && entry.stats) {
-        entry.stats->json_errors.fetch_add(1, std::memory_order_relaxed);
+      if (!transient_cluster_err || !ReadImportingJsonField(ctx, event_key, path, raw)) {
+        if (!transient_cluster_err && schedule_on_moved && entry.stats) {
+          entry.stats->json_errors.fetch_add(1, std::memory_order_relaxed);
+        }
+        return defer();
       }
-      return defer();
-    }
-    if (rtype != REDISMODULE_REPLY_STRING) {
+    } else {
+      if (rtype == REDISMODULE_REPLY_STRING) {
+        size_t len = 0;
+        const char* data = RedisModule_CallReplyStringPtr(reply, &len);
+        if (data) raw.assign(data, len);
+      }
       RedisModule_FreeCallReply(reply);
-      continue;
     }
-
-    size_t len = 0;
-    const char* data = RedisModule_CallReplyStringPtr(reply, &len);
-    std::string raw = (data && len > 0) ? std::string(data, len) : std::string();
-    RedisModule_FreeCallReply(reply);
     // JSONPath wraps matches in an array. [] is absent, [[]] is a present empty array.
     const bool wrapped = !path.empty() && path.front() == '$';
     if (raw.empty() || raw == "null" || (wrapped && (raw == "[]" || raw == "[null]"))) continue;
@@ -909,7 +936,8 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
           // Defer JSON.GET until LOADING_ENDED so server.loading does not reject RM_Call.
           g_aof_dirty_json_keys[entry_ptr].insert(key_str);
         } else {
-          IndexJsonKey(ctx, entry, key_str);
+          IndexJsonKeyInternal(ctx, entry, key_str, /*preserve_existing_hnsw=*/false,
+                               /*schedule_on_moved=*/true, key);
         }
       }
     } else if (is_hash_write || is_generic_reindex) {

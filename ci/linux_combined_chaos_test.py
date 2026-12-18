@@ -31,6 +31,7 @@ from cluster_helpers import bus_port, cluster_ports, wait_for_seed
 import redis
 from cluster_servers import cluster_client, migrate_keys, node_client, node_clients, start_node, stop_node, stop_nodes
 from redis.crc import key_slot
+from persistence import RedisPersistence, bgsave, wait_persistence
 from soak_server import startup_deadline
 
 
@@ -95,6 +96,21 @@ def verify_write_recovery(client, survivors, acked_json, failed_slots):
 
 def slot_owners(client):
     return sorted((start, end, owner[1]) for start, end, owner, *_ in client.cluster("SLOTS"))
+
+
+def check_seed_hashes(masters, expected):
+    # Continuous writers use cat=live. Only the initial 300 hashes have a
+    # replication fence and can be required to survive an abrupt promotion.
+    owners = slot_owners(masters[0][1])
+    routed = {(key, owner) for key, slot in expected.items()
+              for lo, hi, owner in owners if lo <= slot <= hi}
+    actual = {(key, port) for port, c in masters for key in c.keys("ch:{t*")}
+    assert len(routed) == len(expected) and actual == routed, (routed - actual, actual - routed)
+    result = masters[0][1].execute_command(
+        "FT.SEARCH", "ch_hash", "@cat:{g0|g1|g2|g3|g4}", "NOCONTENT", "LIMIT", 0, len(expected))
+    ids = [doc["id"] for doc in result["results"]]
+    assert result["total_results"] == len(ids) == len(expected) and set(ids) == expected.keys(), (
+        result["total_results"], expected.keys() - set(ids), set(ids) - expected.keys())
 
 
 def check_json_keys(masters, acked, original_slots):
@@ -308,11 +324,13 @@ def main() -> int:
         ) == "OK"
 
         original_slots = slot_owners(masters[0][2])
+        acked_hash = {}
         acked_json = {}
         acked_bf = set()
         for i in range(300):
             k = f"ch:{{t{i % 30}}}:{i}"
-            rc.hset(k, mapping={"title": f"chaosdoc item{i}", "cat": f"g{i % 5}", "v": str(i)})
+            assert rc.hset(k, mapping={"title": f"chaosdoc item{i}", "cat": f"g{i % 5}", "v": str(i)}) == 3, k
+            acked_hash[k] = key_slot(k.encode())
             jk = f"cj:{{t{i % 30}}}:{i}"
             reply = rc.execute_command("JSON.SET", jk, "$", json.dumps({"title": f"chaosjson item{i}", "v": i}))
             assert reply in ("OK", True), f"JSON.SET {jk} failed: {reply}"
@@ -321,7 +339,7 @@ def main() -> int:
             rc.execute_command("BF.ADD", bk, f"elem_{i}")
             acked_bf.add((bk, f"elem_{i}"))
 
-        assert len(acked_json) == 300
+        assert len(acked_hash) == len(acked_json) == 300
         wait_for_seed(masters, replicas)
 
         r3_pre = masters[0][2].execute_command("FT.SEARCH", "ch_hash", "chaosdoc", "LIMIT", "0", "5")
@@ -382,8 +400,10 @@ def main() -> int:
             t.start()
 
         # CHAOS 1: Concurrent BGSAVE on all 3 masters
-        for _, _, mc in masters:
-            mc.bgsave()
+        saves = {}
+        for idx, _, mc in masters:
+            admin = RedisPersistence(mc)
+            saves[idx] = (admin, bgsave(admin, 5, defer=True))
         print("  [Chaos 1] Triggered BGSAVE on all 3 masters under live async+Cluster traffic")
 
         # CHAOS 2: Live slot migration of 30 slots from master[2] -> master[0]
@@ -409,6 +429,7 @@ def main() -> int:
                 mc.cluster("SETSLOT", slot, "NODE", dst_id)
             migrated += 1
         assert migrated >= 30 and moved_json, (slots, moved_json)
+        check_json_index([(port, c) for _, port, c in masters], acked_json, "migration")
         print(f"  [Chaos 2] Live migrated {migrated} slots during active traffic + BGSAVE")
 
         # CHAOS 3: SIGKILL master[1] to force replica promotion
@@ -452,6 +473,12 @@ def main() -> int:
         live_json_keys = check_json_keys(survivors, acked_json, original_slots)
         assert moved_json <= set(masters[0][2].keys("cj:*")), moved_json
         check_json_index(survivors, acked_json, "failover")
+        check_seed_hashes(survivors, acked_hash)
+        # The intentionally killed primary may not have reaped its child.
+        # Check the original surviving processes, never the promoted replica.
+        for idx, (admin, target) in saves.items():
+            if idx != kill_idx:
+                wait_persistence(admin, "rdb", 5, expected_saves=target)
         live_masters = [c for _, c in survivors]
         live_hash_keys = sum(len(lm.keys("ch:*")) for lm in live_masters)
 

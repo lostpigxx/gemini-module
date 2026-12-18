@@ -113,6 +113,9 @@ The following runtime parameters use native Redis 7 / Valkey 9 module configs (`
 | `cluster-auth-token` | `CLUSTER_AUTH_TOKEN` | `""` | Sensitive HMAC-SHA256 shared secret for Cluster RPC mutual auth |
 | `cluster-tls-enabled` / `cluster-tls-cert-file` / `cluster-tls-key-file` / `cluster-tls-ca-file` / `cluster-tls-auth-clients` | `CLUSTER_TLS_*` | `no` / `""` / `""` / `""` / `yes` | Immutable OpenSSL TLS 1.2+ / mTLS settings for Cluster RPC |
 
+`INFO GeminiSearch` reports `GeminiSearch_executor_submitted` and `GeminiSearch_executor_completed`.
+These count tasks accepted and finished by the executor since module startup. A single query can generate multiple tasks.
+
 ### Cluster RPC deployment
 
 The RPC port is separate from the Redis client port. Redis `requirepass` and command ACLs do not
@@ -148,6 +151,8 @@ redis-cli FT.SEARCH items '@title:keyboard @price:[50 200]'
 redis-cli FT.AGGREGATE items '*' GROUPBY 0 REDUCE AVG 1 @price AS avg_price
 ```
 
+If deletions disconnect the HNSW graph and an unfiltered search finds fewer than the requested number of available vectors, Search scans the live vectors to fill the result. This can take longer than a graph traversal. The query timeout still applies.
+
 ### Vector Quantization (`QUANTIZATION`, Optional — Default `NONE`)
 
 `VECTOR` fields default to `QUANTIZATION NONE` (`FP32`) for full RediSearch / Valkey Search compatibility. For memory-sensitive or multi-million-vector deployments, specify `QUANTIZATION` on either `FLAT` or `HNSW` fields:
@@ -177,6 +182,7 @@ redis-cli FT.CREATE emb_rq_fp16 ON HASH PREFIX 1 doc: SCHEMA \
 
 - Standalone and cluster snapshots use Search AUX v6. Index definitions, synonyms, dictionaries, aliases and configuration live outside the keyspace. Single-key `RESTORE` cannot import an index. HNSW graphs use format v2.
 - Standalone snapshots store documents, payloads, pending JSON keys and an indicator for unfinished scans. Recovery retries pending JSON writes against the final keyspace, including for `SKIPINITIALSCAN` indexes. Cluster shards rebuild ordinary indexes from local keys. For `SKIPINITIALSCAN`, each shard saves the exact member IDs and refreshes only those keys.
+- During live slot migration the importing primary can receive a JSON key before it owns the slot. If routing rejects the indexer's `JSON.GET`, Search reads the local key from the notification through GeminiJSON's shared API. This keeps migrated documents searchable as soon as the slot changes hands. Deploy the matching JSON and Search modules together. Without the shared API, Search falls back to asynchronous retries. JSONPath and reply limits still apply.
 - `FT.DROPINDEX ... DD` propagates the actual key deletions and a separate index drop so replay is independent of scan progress. `FT.ADD ... PARTIAL` propagates the complete merged document and payload. Run `FT.ALTER` in DB 0.
 - All cluster nodes, including replicas, must use the same module build. Search RPC requires protocol v2.
 

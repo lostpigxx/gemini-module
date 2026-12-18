@@ -131,6 +131,9 @@ class HnswIndex : public VectorIndexBase {
   void PrefetchNodeVector(uint32_t node_id) const;
   float RerankDistanceTo(const float* query, uint32_t node_id) const;
 
+  std::vector<KnnResult> ScanKnn(
+      const float* query, size_t k, const std::vector<uint32_t>* allowed,
+      std::vector<std::pair<float, uint32_t>>& topk) const;
   uint32_t GreedySearchLayer(const float* query, float query_inv_norm,
                              const uint64_t* query_bq,
                              const RabitqQuery* query_rq,

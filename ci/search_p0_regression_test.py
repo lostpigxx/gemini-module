@@ -26,6 +26,9 @@ import time
 
 import redis
 
+from cluster_servers import node_client, start_node, stop_node, stop_nodes
+from persistence import RedisPersistence, bgsave, rewrite_aof, wait_persistence
+
 
 def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -45,31 +48,25 @@ def start_redis(port: int, search_so: str, workdir: str, extra_args=None) -> sub
     ]
     if extra_args:
         cmd.extend(extra_args)
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + 10.0
+    return start_node(cmd, port, workdir)
+
+
+def async_during_save(client):
+    # INFO samples both counters and the child flag on the server thread.
+    # Require a completion beyond all work pending at the first sample.
+    first_submitted = None
+    deadline = time.monotonic() + 1
     while time.monotonic() < deadline:
-        try:
-            r = redis.Redis(host="127.0.0.1", port=port, socket_timeout=1.0)
-            if r.ping():
-                r.close()
-                return proc
-        except Exception:
-            time.sleep(0.05)
-    proc.kill()
-    proc.wait()
-    raise RuntimeError(f"redis-server failed to start on port {port}")
-
-
-def stop_redis(proc: subprocess.Popen) -> None:
-    if proc is None:
-        return
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        info = client.execute_command("INFO", "persistence", "GeminiSearch")
+        if not info["rdb_bgsave_in_progress"]:
+            return False
+        if first_submitted is None:
+            first_submitted = info["GeminiSearch_executor_submitted"]
+        elif (info["GeminiSearch_executor_submitted"] > first_submitted and
+              info["GeminiSearch_executor_completed"] > first_submitted):
+            return True
+        time.sleep(0.005)
+    return False
 
 
 def test_p0_1_fork_deadlock(search_so: str, workdir: str) -> None:
@@ -78,8 +75,10 @@ def test_p0_1_fork_deadlock(search_so: str, workdir: str) -> None:
     d = os.path.join(workdir, "p0_1")
     proc = start_redis(port, search_so, d, extra_args=["--save", ""])
     try:
-        r = redis.Redis(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5.0)
+        r = node_client(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5.0)
         assert r.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", "1") == "OK"
+        threshold = r.execute_command("FT.CONFIG", "GET", "ASYNC_MIN_DOCS")
+        assert threshold == [["ASYNC_MIN_DOCS", "1"]], threshold
         assert r.execute_command("FT.DICTADD", "d1", "hello", "world") == 2
         assert r.execute_command(
             "FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "doc:",
@@ -93,7 +92,7 @@ def test_p0_1_fork_deadlock(search_so: str, workdir: str) -> None:
         query_count = [0]
 
         def worker():
-            c = redis.Redis(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5.0)
+            c = node_client(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5.0)
             try:
                 while not stop_ev.is_set():
                     res = c.execute_command("FT.SEARCH", "idx", "hello", "LIMIT", "0", "10")
@@ -112,29 +111,26 @@ def test_p0_1_fork_deadlock(search_so: str, workdir: str) -> None:
             t.start()
 
         # Trigger 10 consecutive BGSAVEs while async workers hammer FT.SEARCH
-        for i in range(10):
-            r.bgsave()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                info = r.info("persistence")
-                if info["rdb_bgsave_in_progress"] == 0:
-                    assert info["rdb_last_bgsave_status"] == "ok", info
-                    break
-                time.sleep(0.02)
-            else:
-                raise AssertionError(f"BGSAVE #{i} hung (deadlock detected!)")
-
-        stop_ev.set()
-        for t in threads:
-            t.join(timeout=5.0)
-            assert not t.is_alive(), "Worker thread hung!"
+        admin = RedisPersistence(r)
+        overlaps = 0
+        try:
+            for _ in range(10):
+                target = bgsave(admin, 5, defer=True)
+                overlaps += int(async_during_save(r))
+                wait_persistence(admin, "rdb", 5, expected_saves=target)
+        finally:
+            stop_ev.set()
+            for t in threads:
+                t.join(timeout=5.0)
+                assert not t.is_alive(), "Worker thread hung!"
         assert query_count[0] > 0, "No concurrent queries"
         assert not errors, f"Worker errors: {errors}"
+        assert overlaps > 0, "No new async task completed during any BGSAVE"
         assert r.ping() is True
-        print(f"  PASS: 10 consecutive BGSAVEs completed cleanly alongside {query_count[0]} async FT.SEARCH queries")
+        print(f"  PASS: 10 BGSAVEs, {query_count[0]} FT.SEARCH queries, async work during {overlaps} saves")
         r.close()
     finally:
-        stop_redis(proc)
+        stop_node(proc)
 
 
 def test_p0_2_aof_rewrite_preamble(search_so: str, workdir: str) -> None:
@@ -146,7 +142,7 @@ def test_p0_2_aof_rewrite_preamble(search_so: str, workdir: str) -> None:
         extra_args=["--appendonly", "yes", "--aof-use-rdb-preamble", "no", "--save", ""],
     )
     try:
-        r = redis.Redis(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5.0)
+        r = node_client(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5.0)
         # 1. OnLoad must have enforced aof-use-rdb-preamble=yes
         cfg = r.config_get("aof-use-rdb-preamble")
         assert cfg.get("aof-use-rdb-preamble") == "yes", f"Expected yes at OnLoad, got {cfg}"
@@ -165,19 +161,10 @@ def test_p0_2_aof_rewrite_preamble(search_so: str, workdir: str) -> None:
         assert cfg2.get("aof-use-rdb-preamble") == "yes", f"Expected yes after CONFIG SET, got {cfg2}"
 
         # 4. Run BGREWRITEAOF and wait for completion
-        r.bgrewriteaof()
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            info = r.info("persistence")
-            if not info["aof_rewrite_in_progress"] and not info["aof_rewrite_scheduled"]:
-                assert info["aof_last_bgrewrite_status"] == "ok", info
-                break
-            time.sleep(0.05)
-        else:
-            raise AssertionError("BGREWRITEAOF timed out")
+        rewrite_aof(RedisPersistence(r), 10, rdb_dir=d)
         r.close()
     finally:
-        stop_redis(proc)
+        stop_node(proc)
 
     # Restart with AOF-only (--save "") and verify 100% metadata survival
     proc2 = start_redis(
@@ -185,7 +172,7 @@ def test_p0_2_aof_rewrite_preamble(search_so: str, workdir: str) -> None:
         extra_args=["--appendonly", "yes", "--aof-use-rdb-preamble", "no", "--save", ""],
     )
     try:
-        r2 = redis.Redis(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5.0)
+        r2 = node_client(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5.0)
         assert "p0idx" in r2.execute_command("FT._LIST")
         res = r2.execute_command("FT.SEARCH", "p0idx", "fast", "NOCONTENT")
         if isinstance(res, dict):
@@ -198,7 +185,7 @@ def test_p0_2_aof_rewrite_preamble(search_so: str, workdir: str) -> None:
         print("  PASS: 100% of search indices, docs, aliases, suggest/term dicts & synonyms survived BGREWRITEAOF")
         r2.close()
     finally:
-        stop_redis(proc2)
+        stop_node(proc2)
 
 
 def test_p0_3_memory_tracking_and_oom(search_so: str, workdir: str) -> None:
@@ -207,7 +194,7 @@ def test_p0_3_memory_tracking_and_oom(search_so: str, workdir: str) -> None:
     d = os.path.join(workdir, "p0_3")
     proc = start_redis(port, search_so, d, extra_args=["--save", ""])
     try:
-        r = redis.Redis(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=10.0)
+        r = node_client(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=10.0)
         base_used = r.info("memory")["used_memory"]
 
         # 1. 10,000 FT.SUGADD with 200B payload each
@@ -272,7 +259,7 @@ def test_p0_3_memory_tracking_and_oom(search_so: str, workdir: str) -> None:
         print("  PASS: SuggestDict/Document/Geo memory accurately tracked & all OOM guards enforced")
         r.close()
     finally:
-        stop_redis(proc)
+        stop_node(proc)
 
 
 def test_p1_2_ft_config_auth_and_validation(search_so: str, workdir: str) -> None:
@@ -280,13 +267,14 @@ def test_p1_2_ft_config_auth_and_validation(search_so: str, workdir: str) -> Non
     m_port = find_free_port()
     r_port = find_free_port()
     m_proc = start_redis(m_port, search_so, os.path.join(workdir, "p1_2_m"), extra_args=["--save", "", "--repl-diskless-sync-delay", "0"])
-    r_proc = start_redis(
-        r_port, search_so, os.path.join(workdir, "p1_2_r"),
-        extra_args=["--save", "", "--replicaof", "127.0.0.1", str(m_port), "--replica-read-only", "yes"],
-    )
+    r_proc = None
     try:
-        m = redis.Redis(host="127.0.0.1", port=m_port, decode_responses=True, socket_timeout=5.0)
-        rep = redis.Redis(host="127.0.0.1", port=r_port, decode_responses=True, socket_timeout=5.0)
+        r_proc = start_redis(
+            r_port, search_so, os.path.join(workdir, "p1_2_r"),
+            extra_args=["--save", "", "--replicaof", "127.0.0.1", str(m_port), "--replica-read-only", "yes"],
+        )
+        m = node_client(host="127.0.0.1", port=m_port, decode_responses=True, socket_timeout=5.0)
+        rep = node_client(host="127.0.0.1", port=r_port, decode_responses=True, socket_timeout=5.0)
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if rep.info("replication").get("master_link_status") == "up":
@@ -329,8 +317,7 @@ def test_p1_2_ft_config_auth_and_validation(search_so: str, workdir: str) -> Non
         m.close()
         rep.close()
     finally:
-        stop_redis(r_proc)
-        stop_redis(m_proc)
+        stop_nodes([r_proc, m_proc])
 
 
 def test_p1_1_topk_psync_parity(bloom_so: str, workdir: str) -> None:
@@ -340,7 +327,7 @@ def test_p1_1_topk_psync_parity(bloom_so: str, workdir: str) -> None:
     m_proc = start_redis(m_port, bloom_so, os.path.join(workdir, "p1_1_m"), extra_args=["--save", "", "--repl-diskless-sync-delay", "0"])
     r_proc = None
     try:
-        m = redis.Redis(host="127.0.0.1", port=m_port, decode_responses=True, socket_timeout=5.0)
+        m = node_client(host="127.0.0.1", port=m_port, decode_responses=True, socket_timeout=5.0)
         assert m.execute_command("TOPK.RESERVE", "tk", "5", "4", "3", "0.7") == "OK"
         for i in range(100):
             m.execute_command("TOPK.ADD", "tk", f"pre_{i}")
@@ -349,7 +336,7 @@ def test_p1_1_topk_psync_parity(bloom_so: str, workdir: str) -> None:
             r_port, bloom_so, os.path.join(workdir, "p1_1_r"),
             extra_args=["--save", "", "--replicaof", "127.0.0.1", str(m_port)],
         )
-        rep = redis.Redis(host="127.0.0.1", port=r_port, decode_responses=True, socket_timeout=5.0)
+        rep = node_client(host="127.0.0.1", port=r_port, decode_responses=True, socket_timeout=5.0)
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if rep.info("replication").get("master_link_status") == "up":
@@ -369,8 +356,7 @@ def test_p1_1_topk_psync_parity(bloom_so: str, workdir: str) -> None:
         m.close()
         rep.close()
     finally:
-        stop_redis(r_proc)
-        stop_redis(m_proc)
+        stop_nodes([r_proc, m_proc])
 
 
 def test_p1_5_db_and_swapdb(search_so: str, workdir: str) -> None:
@@ -378,8 +364,8 @@ def test_p1_5_db_and_swapdb(search_so: str, workdir: str) -> None:
     port = find_free_port()
     proc = start_redis(port, search_so, os.path.join(workdir, "p1_5"), extra_args=["--save", ""])
     try:
-        r0 = redis.Redis(host="127.0.0.1", port=port, db=0, decode_responses=True, socket_timeout=5.0)
-        r1 = redis.Redis(host="127.0.0.1", port=port, db=1, decode_responses=True, socket_timeout=5.0)
+        r0 = node_client(host="127.0.0.1", port=port, db=0, decode_responses=True, socket_timeout=5.0)
+        r1 = node_client(host="127.0.0.1", port=port, db=1, decode_responses=True, socket_timeout=5.0)
 
         # 1. FT.CREATE on DB 1 must fail
         try:
@@ -409,7 +395,7 @@ def test_p1_5_db_and_swapdb(search_so: str, workdir: str) -> None:
         r0.close()
         r1.close()
     finally:
-        stop_redis(proc)
+        stop_node(proc)
 
 
 def main() -> int:

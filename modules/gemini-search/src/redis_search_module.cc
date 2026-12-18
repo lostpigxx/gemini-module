@@ -306,6 +306,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
     RedisModule_InfoAddFieldULongLong(ictx, "cursors_created", GetTotalCursorsCreated());
     RedisModule_InfoAddFieldULongLong(ictx, "cursors_expired", GetTotalCursorsExpired());
     RedisModule_InfoAddFieldULongLong(ictx, "executor_threads", GetSearchExecutor().NumThreads());
+    RedisModule_InfoAddFieldULongLong(ictx, "executor_submitted", GetSearchExecutor().Submitted());
+    RedisModule_InfoAddFieldULongLong(ictx, "executor_completed", GetSearchExecutor().Completed());
     auto& cm = gemini_search::ClusterManager::Instance();
     RedisModule_InfoAddFieldLongLong(ictx, "cluster_mode", cm.IsClusterMode() ? 1 : 0);
     RedisModule_InfoAddFieldLongLong(ictx, "cluster_rpc_port", cm.MyRpcPort());

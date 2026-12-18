@@ -23,6 +23,7 @@ import tempfile
 import time
 
 from persistence import bgsave, wait_persistence
+from search_checks import check_groups, check_hits
 from soak_server import SoakServer
 from soak_resp import RespError, read_bulk, resp_length, split_header
 
@@ -33,11 +34,22 @@ def search_total(res):
     return int(res[0])
 
 
-def search_doc_count(res, per_doc=1):
-    if isinstance(res, dict):
-        results = res.get(b"results", res.get("results", []))
-        return len(results)
-    return (len(res) - 1) // per_doc
+TEXT_QUERIES = ("quick", "qui*", "quick brown", "@title:(quick -slow)", "redis search")
+
+
+def track_title(matches, key, title):
+    # The generated vocabulary has just two words with prefix qui. The
+    # default English stemmer also matches quickly for the term quick.
+    words = set(title.split())
+    quick = bool(words & {"quick", "quickly"})
+    predicates = (quick, quick, quick and "brown" in words,
+                  quick and "slow" not in words, {"redis", "search"} <= words)
+    for query, present in zip(TEXT_QUERIES, predicates):
+        if present:
+            matches[query].add(key)
+        else:
+            matches[query].discard(key)
+    return title
 
 
 def find_free_port():
@@ -220,8 +232,13 @@ def main():
         ]
         vocab = core_words + [f"w{i}" for i in range(300)]
 
-        expected_cats = {}  # key -> cat
-        cat_counts = Counter()
+        # A permanent match for each text query makes even small runs meaningful.
+        matches = {query: set() for query in TEXT_QUERIES}
+        control = "item:control"
+        title = track_title(matches, control, "quick brown redis search")
+        assert cli.cmd("HSET", control, "cat", "alpha", "price", 1, "title", title, "loc", "0,0") == 4
+        expected_cats = {control: "alpha"}
+        cat_counts = Counter(expected_cats.values())
         vec_keys = set()
 
         # Pipelined warm-up population
@@ -237,7 +254,7 @@ def main():
                     "HSET", key,
                     "cat", cat,
                     "price", str(rng.randint(1, 10000)),
-                    "title", make_title(rng, vocab, words_per_doc),
+                    "title", track_title(matches, key, make_title(rng, vocab, words_per_doc)),
                     "loc", f"{rng.uniform(-10, 10):.4f},{rng.uniform(-10, 10):.4f}",
                 ))
                 expected_cats[key] = cat
@@ -313,7 +330,7 @@ def main():
                     "HSET", key,
                     "cat", cat,
                     "price", str(rng.randint(1, 10000)),
-                    "title", make_title(rng, vocab, words_per_doc),
+                    "title", track_title(matches, key, make_title(rng, vocab, words_per_doc)),
                     "loc", f"{rng.uniform(-10, 10):.4f},{rng.uniform(-10, 10):.4f}",
                 )
                 old_cat = expected_cats.get(key)
@@ -326,6 +343,7 @@ def main():
                 idx = rng.randint(0, keyspace_cap - 1)
                 key = f"item:{idx}"
                 if key in expected_cats:
+                    track_title(matches, key, "")
                     old_cat = expected_cats.pop(key)
                     cat_counts[old_cat] -= 1
                     if rng.random() < 0.5:
@@ -366,37 +384,26 @@ def main():
                     raise AssertionError(
                         f"TAG count mismatch for {cat}: got {search_total(res)}, expected {expected_count}"
                     )
-                if search_doc_count(res) > 10:
-                    raise AssertionError(f"LIMIT 0 10 returned >10 docs: count={search_doc_count(res)}")
+                ids = [row["id"] for row in res["results"]] if isinstance(res, dict) else res[1:]
+                assert len(set(ids)) == len(ids) == min(10, expected_count), ids
+                assert all(expected_cats[k] == cat for k in ids), (cat, ids)
                 checks += 1
             elif action < 0.78:
-                # Phase 73/74 text fast-paths: single-term, prefix, AND, field-group, SORTBY, WITHSCORES
                 sub = rng.randint(0, 5)
                 ts = time.perf_counter()
-                if sub == 0:
-                    res = cli.cmd("FT.SEARCH", "soak_hash", "quick", "NOCONTENT")
-                    if search_doc_count(res) > 10:
-                        raise AssertionError(f"Default LIMIT 0 10 violated: count={search_doc_count(res)}")
-                elif sub == 1:
-                    res = cli.cmd("FT.SEARCH", "soak_hash", "qui*", "NOCONTENT", "LIMIT", "0", "10")
-                elif sub == 2:
-                    res = cli.cmd("FT.SEARCH", "soak_hash", "quick brown", "NOCONTENT", "LIMIT", "0", "10")
-                elif sub == 3:
-                    res = cli.cmd("FT.SEARCH", "soak_hash", "@title:(quick -slow)", "NOCONTENT", "LIMIT", "0", "10")
-                elif sub == 4:
-                    res = cli.cmd(
-                        "FT.SEARCH", "soak_hash", "*", "SORTBY", "price", "ASC", "NOCONTENT", "LIMIT", "0", "10"
-                    )
-                    if search_total(res) != len(expected_cats):
-                        raise AssertionError(
-                            f"SORTBY * total mismatch: got {search_total(res)}, expected {len(expected_cats)}"
-                        )
+                if sub == 5:
+                    res = cli.cmd("FT.SEARCH", "soak_hash", "*", "SORTBY", "price", "ASC", "NOCONTENT",
+                                  "LIMIT", "0", "10")
+                    check_hits(res, expected_cats, 10)
                 else:
-                    res = cli.cmd(
-                        "FT.SEARCH", "soak_hash", "redis search", "WITHSCORES", "NOCONTENT", "LIMIT", "0", "5"
-                    )
-                    if search_doc_count(res, per_doc=2) > 5:
-                        raise AssertionError(f"WITHSCORES LIMIT 0 5 returned too many items: count={search_doc_count(res, per_doc=2)}")
+                    query = TEXT_QUERIES[sub]
+                    scored = query == "redis search"
+                    limit = 5 if scored else 10
+                    options = ["WITHSCORES"] if scored else []
+                    if sub != 0:  # Also exercise the default LIMIT.
+                        options.extend(["LIMIT", "0", str(limit)])
+                    res = cli.cmd("FT.SEARCH", "soak_hash", query, "NOCONTENT", *options)
+                    check_hits(res, matches[query], limit, withscores=scored)
                 query_lat_ms.append((time.perf_counter() - ts) * 1000.0)
                 checks += 1
             elif action < 0.86:
@@ -406,13 +413,8 @@ def main():
                     "GROUPBY", "1", "@cat", "REDUCE", "COUNT", "0", "AS", "cnt",
                     "WITHCURSOR", "COUNT", "2", "MAXIDLE", "5000",
                 )
-                batch_rows = res[0]
-                if not isinstance(batch_rows, (list, dict)) or len(batch_rows) < 1:
-                    raise AssertionError(f"Malformed cursor aggregate batch: {res}")
-                cid = int(res[1])
-                while cid != 0:
-                    res = cli.cmd("FT.CURSOR", "READ", "soak_hash", str(cid), "COUNT", "2")
-                    cid = int(res[1])
+                check_groups(res, cat_counts, lambda cid: cli.cmd(
+                    "FT.CURSOR", "READ", "soak_hash", str(cid), "COUNT", "2"))
                 checks += 1
             elif action < 0.94 and vec_keys:
                 # HNSW KNN query
@@ -423,8 +425,7 @@ def main():
                     "PARAMS", "2", "q", q, "NOCONTENT",
                 )
                 query_lat_ms.append((time.perf_counter() - ts) * 1000.0)
-                if search_total(res) == 0:
-                    raise AssertionError("Expected non-empty HNSW KNN result")
+                check_hits(res, vec_keys, 5, knn=True)
                 checks += 1
             else:
                 # FT.PROFILE + FT.INFO
@@ -479,14 +480,16 @@ def main():
                 raise AssertionError(
                     f"Post-restart doc count mismatch: got {search_total(post_total)}, expected {len(expected_cats)}"
                 )
+            for query in TEXT_QUERIES:
+                res = cli.cmd("FT.SEARCH", "soak_hash", query, "NOCONTENT")
+                check_hits(res, matches[query], 10)
             if vec_keys:
                 q = vec_bytes([0.5, 0.5, 0.5, 0.5])
                 vk = cli.cmd(
                     "FT.SEARCH", "soak_vec", "*=>[KNN 5 @emb $q]",
                     "PARAMS", "2", "q", q, "NOCONTENT",
                 )
-                if search_total(vk) == 0:
-                    raise AssertionError("Post-restart HNSW KNN returned 0")
+                check_hits(vk, vec_keys, 5, knn=True)
 
         max_growth = max(16.0, init_docs * 0.002)
         if mem_growth_mb > max_growth:
