@@ -1,4 +1,5 @@
 #include "json_commands.h"
+#include "gemini_json_api.h"
 #include "module_key_spec.h"
 #include "json_type.h"
 #include "json_value.h"
@@ -574,6 +575,43 @@ static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 }
 
 // --- JSON.GET ---
+// Both JSON.GET and the local indexer must apply the same path and reply
+// budgets. Empty output on success represents a missing legacy path.
+static const char* ReadSinglePath(JsonValue* root, std::string_view arg,
+                                  const SerializeOptions& opts, std::string& out) {
+  const char* err = nullptr;
+  const JsonPath* path = ParsePathCached(arg, &err);
+  if (!path) return err ? err : "invalid path";
+  EvalBudget budget;
+  budget.read_only = true;
+  auto matches = EvaluatePath(*path, root, budget);
+  if (budget.exhausted) return kPathLimit;
+  if (path->is_legacy) {
+    if (matches.empty()) return nullptr;
+    out = JsonSerialize(matches[0].value, opts);
+  } else {
+    std::vector<const JsonValue*> ptrs;
+    ptrs.reserve(matches.size());
+    for (const auto& m : matches) ptrs.push_back(m.value);
+    out = JsonSerializeArray(ptrs.data(), ptrs.size(), opts);
+  }
+  return out.empty() ? kReplyLimit : nullptr;
+}
+
+static int ReadLocalPath(RedisModuleCtx* ctx, RedisModuleKey* key, const char* arg,
+                         size_t len, RedisModuleString** result) {
+  *result = nullptr;
+  if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_MODULE) return REDISMODULE_ERR;
+  auto* root = GetJsonValue(key);
+  if (!root) return REDISMODULE_ERR;
+  SerializeOptions opts;
+  opts.byte_limit = static_cast<size_t>(JsonReplyLimit);
+  std::string json;
+  if (ReadSinglePath(root, {arg, len}, opts, json)) return REDISMODULE_ERR;
+  if (!json.empty()) *result = RedisModule_CreateString(ctx, json.data(), json.size());
+  return REDISMODULE_OK;
+}
+
 static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (argc < 2) return RedisModule_WrongArity(ctx);
   RedisModule_AutoMemory(ctx);
@@ -581,8 +619,6 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
   if (!root) return REDISMODULE_OK;
 
-  EvalBudget budget;
-  budget.read_only = true;
   SerializeOptions opts{};
   opts.byte_limit = static_cast<size_t>(JsonReplyLimit);
   std::vector<std::string_view> path_args;
@@ -612,25 +648,10 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   if (path_args.size() == 1) {
-    const char* err = nullptr;
-    const JsonPath* path = ParsePathCached(path_args[0], &err);
-    if (!path) return ReplyPathError(ctx, err);
-
-    auto matches = EvaluatePath(*path, root, budget);
-    if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
-
-    if (path->is_legacy) {
-      if (matches.empty()) return RedisModule_ReplyWithNull(ctx);
-      ReplyWithJsonValue(ctx, matches[0].value, opts);
-    } else {
-      std::vector<const JsonValue*> ptrs;
-      ptrs.reserve(matches.size());
-      for (const auto& m : matches) ptrs.push_back(m.value);
-      auto json = JsonSerializeArray(ptrs.data(), ptrs.size(), opts);
-      if (json.empty()) return RedisModule_ReplyWithError(ctx, kReplyLimit);
-      RedisModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
-    }
-    return REDISMODULE_OK;
+    std::string json;
+    if (const char* err = ReadSinglePath(root, path_args[0], opts, json)) return ReplyPathError(ctx, err);
+    if (json.empty()) return RedisModule_ReplyWithNull(ctx);
+    return RedisModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
   }
 
   // Multiple paths:
@@ -638,6 +659,8 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   // resulting JSON object never emits duplicate keys (e.g. JSON.GET k .a .a).
   // - All legacy paths: { path: value, ... } (or error if a requested path is missing)
   // - All JSONPath or mixed: { path: [matches...], ... }
+  EvalBudget budget;
+  budget.read_only = true;
   std::vector<std::string_view> unique_paths;
   unique_paths.reserve(path_args.size());
   std::unordered_set<std::string_view> seen_paths;
@@ -2558,6 +2581,12 @@ static int CmdResp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
 // --- Command Registration ---
 int RegisterJsonCommands(RedisModuleCtx* ctx) {
+  GeminiJsonReadPath* read_path = ReadLocalPath;
+  if (RedisModule_ExportSharedAPI(ctx, kGeminiJsonReadPath,
+                                   reinterpret_cast<void*>(read_path)) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
+
   struct CmdEntry {
     const char* name;
     RedisModuleCmdFunc handler;

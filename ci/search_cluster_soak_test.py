@@ -27,6 +27,7 @@ import time
 from cluster_helpers import bus_port, cluster_ports
 
 import redis
+from redis.crc import key_slot
 from cluster_servers import cluster_client, migrate_keys, node_clients, start_node, stop_nodes
 from redis.exceptions import ResponseError
 
@@ -101,23 +102,59 @@ def migrate_slot(
     slot: int,
     src_idx: int,
     dst_idx: int,
-) -> int:
+) -> set[str]:
     src = nodes[src_idx]
     dst = nodes[dst_idx]
     src_id = node_ids[src_idx]
     dst_id = node_ids[dst_idx]
     dst.execute_command("CLUSTER", "SETSLOT", slot, "IMPORTING", src_id)
     src.execute_command("CLUSTER", "SETSLOT", slot, "MIGRATING", dst_id)
-    moved = 0
+    moved = set()
     while True:
         keys = src.execute_command("CLUSTER", "GETKEYSINSLOT", slot, 100)
         if not keys:
             break
         migrate_keys(src, ports[dst_idx], keys)
-        moved += len(keys)
+        moved.update(keys)
     for n in nodes:
         n.execute_command("CLUSTER", "SETSLOT", slot, "NODE", dst_id)
     return moved
+
+
+def check_json_migration(nodes, ports, node_ids):
+    # A failover or even one retry tick can hide a stale index. Read from a
+    # third primary immediately after SETSLOT, without waiting for a rescan.
+    query = nodes[1].execute_command
+    slot = key_slot(b"move:{t0}:0")
+    owner = 2
+    assert query("FT.CREATE", "move_idx", "ON", "JSON", "PREFIX", 1, "move:",
+                 "SCHEMA", "$.title", "AS", "title", "TEXT",
+                 "$.price", "AS", "price", "NUMERIC") == "OK"
+    keys = set()
+    for size in (10, 65, 4096, 4096):  # Last transfer restores the original slot map.
+        for i in range(len(keys), size):
+            key = f"move:{{t0}}:{i}"
+            assert nodes[owner].execute_command(
+                "JSON.SET", key, "$", '{"title":"moving","price":42}') in ("OK", True)
+            keys.add(key)
+        assert query("FT.SEARCH", "move_idx", "*", "LIMIT", 0, 0) == [size]
+        dst = 2 - owner
+        assert migrate_slot(nodes, ports, node_ids, slot, owner, dst) == keys
+        owner = dst
+        info = parse_kv_list(query("FT.INFO", "move_idx"))
+        hits = query("FT.SEARCH", "move_idx", "moving @price:[42 42]", "NOCONTENT", "LIMIT", 0, size)
+        assert set(nodes[owner].keys("move:*")) == keys and not nodes[2 - owner].keys("move:*")
+        assert info["indexing"] == 0 and float(info["percent_indexed"]) == 1.0, info
+        assert info["num_docs"] == hits[0] == len(hits) - 1 == size and set(hits[1:]) == keys, (
+            size, info["num_docs"], hits[0], len(keys - set(hits[1:])))
+    assert query("FT.DROPINDEX", "move_idx", "DD") == "OK"
+    assert not any(n.keys("move:*") for n in nodes)
+
+
+def check_live_ids(node, index, expected):
+    hits = node.execute_command("FT.SEARCH", index, "*", "NOCONTENT", "LIMIT", 0, len(expected))
+    assert hits[0] == len(hits) - 1 == len(expected) and set(hits[1:]) == expected, (
+        index, hits[0], len(expected), expected - set(hits[1:]), set(hits[1:]) - expected)
 
 
 def delete_cursor(peer, owner, cursor_id):
@@ -155,10 +192,11 @@ def main() -> int:
         for i, p in enumerate(ports):
             procs.append(start_cluster_node(p, modules, os.path.join(workdir, f"n{i}")))
         nodes = setup_3node_cluster(ports)
+        node_ids = [n.execute_command("CLUSTER", "MYID") for n in nodes]
+        check_json_migration(nodes, ports, node_ids)
         nodes_raw = node_clients(ports, decode_responses=False, protocol=2)
         rc = cluster_client(host="127.0.0.1", port=ports[0], decode_responses=True, protocol=2)
         rc_raw = cluster_client(host="127.0.0.1", port=ports[0], decode_responses=False, protocol=2)
-        node_ids = [n.execute_command("CLUSTER", "MYID") for n in nodes]
 
         print(f"gemini-search cluster soak test: 3 nodes, ports={ports}, duration={duration}s")
 
@@ -214,23 +252,15 @@ def main() -> int:
         warmup_mark = start + max(2.0, duration * 0.2)
         mem_baseline: int | None = None
 
-        # Collect populated slots from live hash/json keys and rotate them across all 3 shards
-        mig_slots: list[int] = []
+        # Pick from the current inventory. Keys selected at startup may have
+        # been deleted by the time we move their slot.
         slot_owner: dict[int, int] = {}
-        for k in sorted(live_hash)[:40] + sorted(live_json)[:20]:
-            s = int(nodes[0].execute_command("CLUSTER", "KEYSLOT", k))
-            if s not in slot_owner:
-                owner = 0 if s <= 5460 else (1 if s <= 10922 else 2)
-                slot_owner[s] = owner
-                mig_slots.append(s)
-            if len(mig_slots) >= 20:
-                break
-        next_mig_at = start + 2.0
-        mig_cursor = 0
+        next_mig_at = start
 
         ops = {
             "hset": 0, "hdel": 0, "jset": 0, "jdel": 0,
             "search": 0, "hybrid": 0, "agg": 0, "cursor": 0, "cursor_del": 0, "migrate": 0, "migrated_keys": 0,
+            "migrated_hash": 0, "migrated_json": 0,
         }
 
         while time.time() < end:
@@ -239,16 +269,22 @@ def main() -> int:
                 mem_baseline = total_cluster_memory_bytes(nodes)
 
             # Periodic live slot migration across all 3 shards (every ~2s)
-            if now >= next_mig_at and mig_slots:
-                s = mig_slots[mig_cursor % len(mig_slots)]
-                mig_cursor += 1
-                src_i = slot_owner[s]
+            if now >= next_mig_at:
+                pool = live_json if ops["migrate"] % 2 else live_hash
+                key = rng.choice(sorted(pool))
+                s = key_slot(key.encode())
+                src_i = slot_owner.get(s, 0 if s <= 5460 else (1 if s <= 10922 else 2))
                 dst_i = (src_i + 1) % 3
                 moved = migrate_slot(nodes, ports, node_ids, s, src_i, dst_i)
+                assert key in moved, (key, s, moved)
                 slot_owner[s] = dst_i
                 ops["migrate"] += 1
-                ops["migrated_keys"] += moved
-                next_mig_at = now + 2.0
+                ops["migrated_keys"] += len(moved)
+                ops["migrated_hash"] += len(moved & live_hash)
+                ops["migrated_json"] += len(moved & live_json)
+                check_live_ids(nodes[(dst_i + 1) % 3], "csoak_j", live_json)
+                # Cover both types even in short local smoke runs.
+                next_mig_at = now if ops["migrate"] == 1 else now + 2.0
 
             pick = rng.random()
             coord = rng.randrange(3)
@@ -356,10 +392,8 @@ def main() -> int:
 
         # Post-soak exact consistency verification across ALL 3 nodes
         for idx, n in enumerate(nodes):
-            hc = n.execute_command("FT.SEARCH", "csoak_h", "*", "LIMIT", "0", "0")
-            jc = n.execute_command("FT.SEARCH", "csoak_j", "*", "LIMIT", "0", "0")
-            assert hc == [len(live_hash)], f"Node {idx} Hash count mismatch: got={hc} exp={[len(live_hash)]}"
-            assert jc == [len(live_json)], f"Node {idx} JSON count mismatch: got={jc} exp={[len(live_json)]}"
+            check_live_ids(n, "csoak_h", live_hash)
+            check_live_ids(n, "csoak_j", live_json)
             dbg = parse_kv_list(n.execute_command("FT._DEBUG", "CLUSTER"))
             assert int(dbg["rpc_server_rejected_frames"]) == 0, f"Node {idx} rejected frames: {dbg}"
 
@@ -369,7 +403,7 @@ def main() -> int:
         assert int(info_j["num_docs"]) == len(live_json)
 
         assert ops["cursor_del"] > 0, f"No cross-node cursor deletion: {ops}"
-        assert ops["migrated_keys"] > 0, f"Expected populated slots to be migrated, got ops={ops}"
+        assert ops["migrated_hash"] > 0 and ops["migrated_json"] > 0, ops
         mem_final = total_cluster_memory_bytes(nodes)
         mem_delta_mb = (mem_final - (mem_baseline or mem_final)) / (1024.0 * 1024.0)
         assert mem_delta_mb < 25.0, f"Excessive cluster memory growth during soak: +{mem_delta_mb:.2f} MB"
