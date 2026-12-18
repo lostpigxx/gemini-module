@@ -22,6 +22,10 @@ namespace gemini_graph {
 
 namespace {
 
+bool IsReplay(RedisModuleCtx* ctx) {
+  return RedisModule_GetContextFlags(ctx) & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED);
+}
+
 std::string_view StrView(RedisModuleString* s) {
   size_t len = 0;
   const char* ptr = RedisModule_StringPtrLen(s, &len);
@@ -150,7 +154,7 @@ int ReplyGraphErr(RedisModuleCtx* ctx, GraphErr err) {
     case GraphErr::kEdgeNotCurrent:
       return RedisModule_ReplyWithError(ctx, "ERR edge is not current or already superseded");
     case GraphErr::kInvalidTemporalWindow:
-      return RedisModule_ReplyWithError(ctx, "ERR invalid temporal window (valid_from must be < valid_to)");
+      return RedisModule_ReplyWithError(ctx, "ERR invalid temporal window (empty or overlapping interval)");
     case GraphErr::kInvalidWeight:
       return RedisModule_ReplyWithError(ctx, "ERR invalid weight (must be finite and >= 0)");
     case GraphErr::kCorruptData:
@@ -437,7 +441,8 @@ int CmdNodeSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   bool created = false;
-  GraphErr err = g->SetNode(ext_id, opts, &created);
+  bool modified = false;
+  GraphErr err = g->SetNode(ext_id, opts, &created, &modified);
   if (err != GraphErr::kOk) {
     if (created_key) RedisModule_DeleteKey(key);
     RedisModule_CloseKey(key);
@@ -446,7 +451,10 @@ int CmdNodeSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_CloseKey(key);
 
   GetGraphMetrics().node_sets.fetch_add(1, std::memory_order_relaxed);
-  RedisModule_ReplicateVerbatim(ctx);
+  if (modified) {
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   return RedisModule_ReplyWithLongLong(ctx, created ? 1 : 0);
 }
 
@@ -497,6 +505,7 @@ int CmdNodeDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   RedisModule_CloseKey(key);
   if (deleted > 0) {
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
   }
   return RedisModule_ReplyWithLongLong(ctx, deleted);
@@ -538,6 +547,7 @@ int CmdNodes(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (EqIgnoreCase(tok, "LABEL")) {
       if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR syntax error: LABEL requires value");
       label_filter = StrView(argv[i + 1]);
+      if (label_filter.empty()) return RedisModule_ReplyWithError(ctx, "ERR invalid LABEL");
       i += 2;
     } else if (EqIgnoreCase(tok, "CURSOR")) {
       int64_t c = 0;
@@ -671,6 +681,7 @@ int CmdEdgeAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   RedisModule_CloseKey(key);
 
+  RedisModule_SignalModifiedKey(ctx, argv[1]);
   GetGraphMetrics().edge_adds.fetch_add(1, std::memory_order_relaxed);
   if (!has_created_at) {
     // Always replicate explicit CREATED_AT <created_ms> so replicas produce identical DEBUG DIGEST.
@@ -790,11 +801,15 @@ int CmdEdgeSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithError(ctx, "ERR edge not found");
   }
 
-  GraphErr err = g->SetEdge(eid, opts);
+  bool modified = false;
+  GraphErr err = g->SetEdge(eid, opts, &modified, IsReplay(ctx));
   RedisModule_CloseKey(key);
   if (err != GraphErr::kOk) return ReplyGraphErr(ctx, err);
 
-  RedisModule_ReplicateVerbatim(ctx);
+  if (modified) {
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
+    RedisModule_ReplicateVerbatim(ctx);
+  }
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -829,6 +844,7 @@ int CmdEdgeDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   RedisModule_CloseKey(key);
   if (deleted > 0) {
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
     RedisModule_ReplicateVerbatim(ctx);
   }
   return RedisModule_ReplyWithLongLong(ctx, deleted);
@@ -870,7 +886,8 @@ int CmdEdgeExpire(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithLongLong(ctx, 0);
   }
 
-  GraphErr err = g->ExpireEdge(eid, at_ts);
+  bool modified = false;
+  GraphErr err = g->ExpireEdge(eid, at_ts, &modified, IsReplay(ctx));
   RedisModule_CloseKey(key);
   if (err == GraphErr::kEdgeNotFound) {
     return RedisModule_ReplyWithLongLong(ctx, 0);
@@ -879,6 +896,8 @@ int CmdEdgeExpire(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return ReplyGraphErr(ctx, err);
   }
 
+  if (!modified) return RedisModule_ReplyWithLongLong(ctx, 1);
+  RedisModule_SignalModifiedKey(ctx, argv[1]);
   if (need_explicit_replicate) {
     RedisModule_Replicate(ctx, "G.EDGE.EXPIRE", "slcl", argv[1], static_cast<long long>(eid), "AT",
                           static_cast<long long>(at_ts));
@@ -966,6 +985,7 @@ int CmdEdgeSupersede(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_CloseKey(key);
   if (err != GraphErr::kOk) return ReplyGraphErr(ctx, err);
 
+  RedisModule_SignalModifiedKey(ctx, argv[1]);
   GetGraphMetrics().edge_supersedes.fetch_add(1, std::memory_order_relaxed);
   std::vector<std::pair<std::string_view, int64_t>> extra;
   if (!has_at_arg) extra.emplace_back("AT", at_ts);
@@ -1290,6 +1310,10 @@ int CmdShortestPath(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
   GetGraphMetrics().shortest_path_queries.fetch_add(1, std::memory_order_relaxed);
+  if (res.weight_overflow) {
+    RedisModule_CloseKey(key);
+    return RedisModule_ReplyWithError(ctx, "ERR shortest path total weight overflow");
+  }
 
   RedisModule_ReplyWithMap(ctx, 5);
   RedisModule_ReplyWithSimpleString(ctx, "found");
@@ -1318,65 +1342,31 @@ int CmdShortestPath(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // 15. G.PPR key SEEDS n s1 [w1] ... [WEIGHTED_SEEDS] [DIR ...] [TYPES n ...]
 //     [AT ...] [ALPHA a] [ITER k] [TOPK k] [EXCLUDE_SEEDS]
 // ---------------------------------------------------------------------------
-// Validate whether trailing options starting at `pos` form valid G.PPR options containing WEIGHTED_SEEDS.
-bool HasWeightedSeedsOptionAfter(RedisModuleString** argv, int argc, int pos) {
-  bool found = false;
-  int p = pos;
-  while (p < argc) {
-    std::string_view tok = StrView(argv[p]);
-    if (EqIgnoreCase(tok, "WEIGHTED_SEEDS")) {
-      found = true;
-      ++p;
-    } else if (EqIgnoreCase(tok, "EXCLUDE_SEEDS")) {
-      ++p;
-    } else if (EqIgnoreCase(tok, "DIR") || EqIgnoreCase(tok, "AT") || EqIgnoreCase(tok, "ALPHA") ||
-               EqIgnoreCase(tok, "ITER") || EqIgnoreCase(tok, "TOPK")) {
-      if (p + 1 >= argc) return false;
-      p += 2;
-    } else if (EqIgnoreCase(tok, "TYPES")) {
-      uint32_t cnt = 0;
-      if (p + 1 >= argc || !ParseUint32(StrView(argv[p + 1]), &cnt) || !HasRemainingArgs(p + 2, argc, cnt, 1)) {
-        return false;
-      }
-      p += 2 + static_cast<int>(cnt);
-    } else if (EqIgnoreCase(tok, "SEEDS")) {
-      // Nested/repeated SEEDS after SEEDS is ambiguous; bail out conservatively.
-      return false;
-    } else {
-      return false;
-    }
-  }
-  return found;
-}
-
-int CmdPpr(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 4) return RedisModule_WrongArity(ctx);
-
-  bool weighted_seeds = false;
+struct PprArgs {
   std::vector<std::pair<std::string_view, double>> seed_specs;
-  PprQuery q;
+  PprQuery query;
   std::vector<std::string_view> type_names;
+  bool weighted = false;
+};
 
+// Validate each complete grammar independently. An option name inside a
+// counted seed or type list is always data in that interpretation.
+const char* ParsePpr(RedisModuleString** argv, int argc, bool use_weighted, PprArgs& args) {
+  auto& seed_specs = args.seed_specs;
+  auto& q = args.query;
+  auto& type_names = args.type_names;
   int i = 2;
   while (i < argc) {
     std::string_view tok = StrView(argv[i]);
     if (EqIgnoreCase(tok, "SEEDS")) {
       uint32_t cnt = 0;
       if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || cnt == 0) {
-        return RedisModule_ReplyWithError(ctx, "ERR invalid SEEDS");
+        return "ERR invalid SEEDS";
       }
-      // If WEIGHTED_SEEDS did not appear before SEEDS, check structurally if it follows the weighted payload.
-      bool use_weighted = weighted_seeds;
-      if (!use_weighted && HasRemainingArgs(i + 2, argc, cnt, 2)) {
-        int after_weighted = i + 2 + static_cast<int>(cnt * 2u);
-        if (HasWeightedSeedsOptionAfter(argv, argc, after_weighted)) {
-          use_weighted = true;
-          weighted_seeds = true;
-        }
-      }
+      if (!seed_specs.empty()) return "ERR repeated SEEDS";
       uint32_t stride = use_weighted ? 2u : 1u;
       if (!HasRemainingArgs(i + 2, argc, cnt, stride)) {
-        return RedisModule_ReplyWithError(ctx, "ERR invalid SEEDS");
+        return "ERR invalid SEEDS";
       }
       i += 2;
       for (uint32_t j = 0; j < cnt; ++j) {
@@ -1384,60 +1374,75 @@ int CmdPpr(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         double w = 1.0;
         if (use_weighted) {
           if (!ParseDouble(StrView(argv[i++]), &w) || w <= 0.0) {
-            return RedisModule_ReplyWithError(ctx, "ERR invalid seed weight");
+            return "ERR invalid seed weight";
           }
         }
         seed_specs.emplace_back(s, w);
       }
     } else if (EqIgnoreCase(tok, "WEIGHTED_SEEDS")) {
-      weighted_seeds = true;
+      args.weighted = true;
       ++i;
     } else if (EqIgnoreCase(tok, "DIR")) {
       if (i + 1 >= argc || !ParseDirection(StrView(argv[i + 1]), &q.dir)) {
-        return RedisModule_ReplyWithError(ctx, "ERR invalid DIR");
+        return "ERR invalid DIR";
       }
       i += 2;
     } else if (EqIgnoreCase(tok, "TYPES")) {
       uint32_t cnt = 0;
       if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &cnt) || !HasRemainingArgs(i + 2, argc, cnt, 1)) {
-        return RedisModule_ReplyWithError(ctx, "ERR invalid TYPES");
+        return "ERR invalid TYPES";
       }
       i += 2;
       for (uint32_t j = 0; j < cnt; ++j) type_names.push_back(StrView(argv[i++]));
     } else if (EqIgnoreCase(tok, "AT")) {
       if (i + 1 >= argc || !ParseTimeFilter(StrView(argv[i + 1]), &q.time_filter)) {
-        return RedisModule_ReplyWithError(ctx, "ERR invalid AT filter");
+        return "ERR invalid AT filter";
       }
       i += 2;
     } else if (EqIgnoreCase(tok, "ALPHA")) {
       if (i + 1 >= argc || !ParseDouble(StrView(argv[i + 1]), &q.alpha) || q.alpha <= 0.0 || q.alpha >= 1.0) {
-        return RedisModule_ReplyWithError(ctx, "ERR invalid ALPHA (must be in (0, 1))");
+        return "ERR invalid ALPHA (must be in (0, 1))";
       }
       i += 2;
     } else if (EqIgnoreCase(tok, "ITER")) {
       if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &q.iterations) || q.iterations == 0) {
-        return RedisModule_ReplyWithError(ctx, "ERR invalid ITER");
+        return "ERR invalid ITER";
       }
       i += 2;
     } else if (EqIgnoreCase(tok, "TOPK")) {
       if (i + 1 >= argc || !ParseUint32(StrView(argv[i + 1]), &q.top_k)) {
-        return RedisModule_ReplyWithError(ctx, "ERR invalid TOPK");
+        return "ERR invalid TOPK";
       }
       i += 2;
     } else if (EqIgnoreCase(tok, "EXCLUDE_SEEDS")) {
       q.exclude_seeds = true;
       ++i;
     } else {
-      return RedisModule_ReplyWithError(ctx, "ERR syntax error");
+      return "ERR syntax error";
     }
   }
 
+  if (seed_specs.empty()) return "ERR SEEDS is required";
+  if (use_weighted != args.weighted) return "ERR invalid SEEDS or missing WEIGHTED_SEEDS";
+  return nullptr;
+}
+
+int CmdPpr(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+  if (argc < 4) return RedisModule_WrongArity(ctx);
+
+  PprArgs plain, weighted;
+  const char* plain_error = ParsePpr(argv, argc, false, plain);
+  const char* weighted_error = ParsePpr(argv, argc, true, weighted);
+  if (!plain_error && !weighted_error) {
+    return RedisModule_ReplyWithError(ctx, "ERR ambiguous SEEDS, move TYPES or WEIGHTED_SEEDS before SEEDS");
+  }
+  if (plain_error && weighted_error) {
+    return RedisModule_ReplyWithError(ctx, plain.weighted || weighted.weighted ? weighted_error : plain_error);
+  }
+  auto& parsed = plain_error ? weighted : plain;
+  auto& q = parsed.query;
   uint32_t iter_cap = GetGraphConfig().default_ppr_max_iters.load(std::memory_order_relaxed);
   if (q.iterations > iter_cap) q.iterations = iter_cap;
-
-  if (seed_specs.empty()) {
-    return RedisModule_ReplyWithError(ctx, "ERR SEEDS is required");
-  }
 
   RedisModuleKey* key = nullptr;
   bool replied_err = false;
@@ -1448,11 +1453,11 @@ int CmdPpr(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithArray(ctx, 0);
   }
 
-  for (const auto& [s, w] : seed_specs) {
+  for (const auto& [s, w] : parsed.seed_specs) {
     NodeId nid = g->FindNodeId(s);
     if (nid != kInvalidNodeId) q.seeds.emplace_back(nid, w);
   }
-  bool types_ok = ResolveTypeFilter(*g, type_names, &q.type_filter);
+  bool types_ok = ResolveTypeFilter(*g, parsed.type_names, &q.type_filter);
   std::vector<PprResultItem> res;
   if (!q.seeds.empty()) {
     if (!types_ok) {
@@ -1580,6 +1585,7 @@ constexpr int64_t kChunkStagingTimeoutMs = 60LL * 1000LL;             // 60s sta
 
 struct ChunkStaging {
   int dbid = 0;
+  uint64_t owner = 0;  // Reserved for replay.
   uint32_t expected_idx = 0;
   uint32_t total = 0;
   int64_t last_update_ms = 0;
@@ -1598,7 +1604,7 @@ ChunkStagingState& GetChunkStagingState() {
 
 void EvictExpiredChunkStaging(ChunkStagingState* st_state, int64_t now_ms) {
   for (auto it = st_state->entries.begin(); it != st_state->entries.end();) {
-    if (now_ms - it->second.last_update_ms > kChunkStagingTimeoutMs) {
+    if (it->second.owner && now_ms - it->second.last_update_ms > kChunkStagingTimeoutMs) {
       st_state->total_bytes -= it->second.buffer.size();
       it = st_state->entries.erase(it);
     } else {
@@ -1628,8 +1634,11 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   // AOF rewrite emits a contiguous sequence of 64 KiB records, including
   // for graphs larger than the interactive transfer budget. Do not expire
   // or apply the client quota to an already admitted persistence stream.
-  const int flags = RedisModule_GetContextFlags(ctx);
-  const bool replay = flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_REPLICATED);
+  const bool replay = IsReplay(ctx);
+  const uint64_t owner = replay ? 0 : RedisModule_GetClientId(ctx);
+  if (!replay && (!owner || (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_LUA))) {
+    return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK requires a direct client connection");
+  }
   if (!replay) EvictExpiredChunkStaging(&st_state, now_ms);
   const auto exceeds_budget = [&](size_t staged) {
     return !replay && (payload.size() > kMaxChunkStagingTotalBytes ||
@@ -1644,6 +1653,24 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   };
 
+  auto it = st_state.entries.find(skey);
+  if (it != st_state.entries.end() && !replay) {
+    if (it->second.owner != owner) {
+      return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK transfer owned by another client");
+    }
+    if (chunk_idx == 0) {
+      // An exact retry is safe. A conflicting start makes either tail
+      // ambiguous on this connection, so invalidate both transfers.
+      auto& st = it->second;
+      if (st.expected_idx == 1 && st.total == total_chunks && st.buffer == payload) {
+        st.last_update_ms = now_ms;
+        return RedisModule_ReplyWithSimpleString(ctx, "OK");
+      }
+      erase_staging(skey);
+      return RedisModule_ReplyWithError(ctx, "ERR conflicting G.LOADCHUNK start, restart transfer");
+    }
+  }
+
   auto finalize_decode = [&](std::string_view full_payload) -> int {
     void* raw = RMAlloc(sizeof(Graph));
     if (!raw) std::abort();
@@ -1656,10 +1683,27 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
     RedisModuleKey* key =
         static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-    RedisModule_ModuleTypeSetValue(key, GraphModuleType, g);
+    const bool foreign = RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY &&
+                         RedisModule_ModuleTypeGetType(key) != GraphModuleType;
+    if (foreign && !replay) {
+      RedisModule_CloseKey(key);
+      FreeGraph(g);
+      return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    }
+    if (RedisModule_ModuleTypeSetValue(key, GraphModuleType, g) != REDISMODULE_OK) {
+      RedisModule_CloseKey(key);
+      FreeGraph(g);
+      return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK failed to replace key");
+    }
     RedisModule_CloseKey(key);
+    RedisModule_SignalModifiedKey(ctx, argv[1]);
+    // Older logs can replace a different type. Let indexes discard the
+    // previous document once the new value is installed.
+    if (foreign) RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_GENERIC, "del", argv[1]);
 
-    if (flags & REDISMODULE_CTX_FLAGS_LOADING) return RedisModule_ReplyWithSimpleString(ctx, "OK");
+    if (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_LOADING) {
+      return RedisModule_ReplyWithSimpleString(ctx, "OK");
+    }
 
     // Atomic replication: emit all chunks only after decode succeeds so failed transfers never leak.
     auto chunks = SplitIntoChunks(full_payload, kDefaultAofChunkSize);
@@ -1681,12 +1725,20 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   if (chunk_idx == 0) {
+    if (!replay) {
+      RedisModuleKey* key = nullptr;
+      bool replied_err = false;
+      OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+      if (key) RedisModule_CloseKey(key);
+      if (replied_err) return REDISMODULE_OK;
+    }
     erase_staging(skey);
     if (exceeds_budget(st_state.total_bytes)) {
       return RedisModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
     }
     ChunkStaging st;
     st.dbid = dbid;
+    st.owner = owner;
     st.expected_idx = 1;
     st.total = total_chunks;
     st.last_update_ms = now_ms;
@@ -1696,8 +1748,8 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return RedisModule_ReplyWithSimpleString(ctx, "OK");
   }
 
-  auto it = st_state.entries.find(skey);
-  if (it == st_state.entries.end() || it->second.expected_idx != chunk_idx || it->second.total != total_chunks) {
+  if (it == st_state.entries.end() || it->second.owner != owner || it->second.expected_idx != chunk_idx ||
+      it->second.total != total_chunks) {
     return RedisModule_ReplyWithError(ctx, "ERR out-of-order G.LOADCHUNK");
   }
 
@@ -1787,7 +1839,7 @@ int RegisterGraphCommands(RedisModuleCtx* ctx) {
       {"G.NODE.DEL", CmdNodeDel, "write", "write", -3, true},
       {"G.NODE.EXISTS", CmdNodeExists, "readonly fast", "read fast", 3, false},
       {"G.NODES", CmdNodes, "readonly", "read", -2, false},
-      {"G.EDGE.ADD", CmdEdgeAdd, "write deny-oom fast", "write fast", -5, true},
+      {"G.EDGE.ADD", CmdEdgeAdd, "write deny-oom", "write slow", -5, true},
       {"G.EDGE.GET", CmdEdgeGet, "readonly fast", "read fast", 3, false},
       {"G.EDGE.SET", CmdEdgeSet, "write deny-oom", "write slow", -3, true},
       {"G.EDGE.DEL", CmdEdgeDel, "write", "write", -3, true},

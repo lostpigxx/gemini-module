@@ -212,7 +212,7 @@ set old_e [redis_command $fd G.EDGE.GET g1 $e0]
 assert_eq [kv_get $old_e valid_to] 2000 "old edge expired at 2000"
 assert_eq [kv_get $old_e superseded_by] $e1 "old edge superseded_by new"
 
-foreach cmd {NODE.GET NODE.SET EDGE.SET EDGE.EXPIRE EDGE.SUPERSEDE NEIGHBORS DEGREE INFO} {
+foreach cmd {NODE.GET NODE.SET EDGE.ADD EDGE.SET EDGE.EXPIRE EDGE.SUPERSEDE NEIGHBORS DEGREE INFO} {
   set flags [lindex [redis_command $fd COMMAND INFO G.$cmd] 0 2]
   assert_true [expr {"module" in $flags && "fast" ni $flags}] "G.$cmd omits fast flag"
 }
@@ -229,6 +229,38 @@ assert_eq [kv_get [redis_command $fd G.INFO windows] expired_edge_count] 2 "INFO
 redis_command $fd G.EDGE.DEL windows $open_edge
 assert_eq [redis_command $fd G.EDGE.ADD windows a e R AUTOCREATE] $open_edge "deleted edge ID reused"
 redis_command $fd DEL windows
+
+# Report #104. A rejected update cannot change another field or invalidate WATCH.
+set peer [redis_connect 127.0.0.1 $port]
+redis_command $peer WATCH g1 absent
+assert_err {redis_command $fd G.EDGE.SET g1 $e0 VALID_TO 9223372036854775807 WEIGHT 3} "invalid temporal" "no reopen"
+assert_err {redis_command $fd G.EDGE.SET g1 $e1 VALID_FROM 1999} "invalid temporal" "no overlapping start"
+assert_err {redis_command $fd G.EDGE.EXPIRE g1 $e0 AT 2001} "invalid temporal" "no overlapping expiry"
+assert_eq [redis_command $fd G.EDGE.GET g1 $e0] $old_e "rejected write preserves edge"
+assert_err {redis_command $fd G.NODE.SET absent ""} "invalid argument" "invalid create"
+assert_err {redis_command $fd G.NODE.SET g1 alice NX} "already exists" "failed NX"
+redis_command $fd G.NODE.SET g1 alice LABELS 1 Person PROPS 2 age 32 age 31
+redis_command $fd G.NODE.DEL g1 missing
+redis_command $fd G.EDGE.DEL g1 999
+redis_command $fd G.EDGE.SET g1 $e0 WEIGHT 1 REPLACE_PROPS PROPS 1 role dev
+redis_command $fd G.EDGE.EXPIRE g1 $e0 AT 2000
+redis_command $peer MULTI
+redis_command $peer PING
+assert_eq [redis_command $peer EXEC] PONG "failed or unchanged writes preserve WATCH"
+redis_command $peer WATCH g1
+redis_command $fd G.NODE.SET g1 bob PROPS 1 name Robert
+redis_command $peer MULTI
+redis_command $peer PING
+assert_eq [redis_command $peer EXEC] "(nil)" "actual update invalidates WATCH"
+close $peer
+
+assert_err {redis_command $fd G.NODES g1 LABEL ""} "invalid LABEL" "empty label cannot scan everything"
+foreach n {x a b c} { redis_command $fd G.NODE.SET page $n LABELS 1 Entity }
+set scan [redis_command $fd G.NODES page LABEL Entity COUNT 2]
+redis_command $fd G.NODE.DEL page x
+set scan [redis_command $fd G.NODES page LABEL Entity COUNT 2 CURSOR [lindex $scan 0]]
+assert_eq [lindex $scan 1] {b c} "deleting an earlier label entry preserves surviving entries"
+redis_command $fd DEL page
 
 # Current neighbors: only proj_b
 set cur_nbrs [redis_command $fd G.NEIGHBORS g1 alice DIR OUT]
@@ -252,6 +284,19 @@ set e4 [redis_command $fd G.EDGE.ADD g1 proj_b db_pg DEPENDS_ON WEIGHT 10.0 AUTO
 set sub [redis_command $fd G.SUBGRAPH g1 SEEDS 1 alice DEPTH 2 DIR OUT]
 assert_eq [llength [kv_get $sub nodes]] 4 "2-hop current subgraph has 4 nodes"
 assert_eq [kv_get $sub truncated] 0 "not truncated"
+
+foreach cap {0 1} {
+  set sub [redis_command $fd G.SUBGRAPH g1 SEEDS 3 alice alice proj_b DIR BOTH MAX_NODES $cap WITH_PROPS]
+  assert_eq [llength [kv_get $sub nodes]] $cap "seed cap $cap"
+  assert_eq [kv_get $sub truncated] 1 "seed truncation reported"
+  assert_eq [kv_get $sub edges] {} "no edge to excluded seed"
+}
+redis_command $fd G.EDGE.ADD heavy a b R WEIGHT 1e308 AUTOCREATE
+redis_command $fd G.EDGE.ADD heavy b c R WEIGHT 1e308 AUTOCREATE
+assert_err {redis_command $fd G.SHORTESTPATH heavy a c WEIGHTED} "overflow" "unrepresentable shortest path"
+redis_command $fd DEL heavy
+assert_true [expr {[string first "persistence_counter_scope:process_local_key_callbacks" \
+    [redis_command $fd INFO GeminiGraph]] >= 0}] "INFO states persistence scope"
 
 set sp_uw [redis_command $fd G.SHORTESTPATH g1 proj_b db_pg]
 assert_eq [kv_get $sp_uw found] 1 "unweighted path found"
@@ -301,12 +346,64 @@ assert_eq [redis_command $fd CONFIG SET appendonly yes] "OK" "enable AOF"
 WaitForAof $fd 15000
 assert_eq [RewriteAof $fd 15000] "Background append only file rewriting started" "BGREWRITEAOF"
 assert_aof_chunks $tmpdir G.LOADCHUNK g1 1
+# Split within a binary string. Mixing either half of two valid graphs
+# would still decode, so verify the entire value before and after AOF replay.
+proc graph_chunks {value} {
+  set head [binary format iiiiii 0x52474D47 1 1 1 0 0]
+  append head [binary format ia*ia*iiici 1 p 1 n 0 1 0 4 [string length $value]]
+  return [list $head [string range $value 0 39999] [string range $value 40000 end]]
+}
+set data_a [string repeat "a\x00" 40000]
+set data_b [string repeat "b\xff" 40000]
+lassign [graph_chunks $data_a] header a1 a2
+lassign [graph_chunks $data_b] header b1 b2
+set peer [redis_connect 127.0.0.1 $port]
+redis_command $fd G.NODE.SET upload original
+redis_command $peer WATCH upload
+redis_command $fd G.LOADCHUNK upload 0 2 $header$a1
+assert_err {redis_command $peer G.LOADCHUNK upload 0 2 $header$b1} "another client" "reject second client"
+assert_err {redis_command $peer G.LOADCHUNK upload 1 2 $b2} "another client" "reject second client tail"
+assert_err {redis_command $peer G.LOADCHUNK upload 0 1 $header$b1$b2} "another client" "reject single chunk override"
+assert_eq [redis_command $fd G.NODE.EXISTS upload original] 1 "incomplete transfer preserves key"
+redis_command $peer MULTI
+redis_command $peer PING
+assert_eq [redis_command $peer EXEC] PONG "staging does not invalidate WATCH"
+redis_command $peer WATCH upload
+redis_command $fd G.LOADCHUNK upload 1 2 $a2
+redis_command $peer MULTI
+redis_command $peer PING
+assert_eq [redis_command $peer EXEC] "(nil)" "finished transfer invalidates WATCH"
+close $peer
+redis_command $fd G.LOADCHUNK upload 0 2 $header$a1
+assert_err {redis_command $fd G.LOADCHUNK upload 0 2 $header$b1} "conflicting" "invalidate same-client conflict"
+assert_err {redis_command $fd G.LOADCHUNK upload 1 2 $b2} "out-of-order" "conflicting tail cannot commit"
+assert_err {redis_command $fd G.LOADCHUNK upload 0 1 invalid} "corrupt" "invalid replacement"
+assert_true [expr {[kv_get [kv_get [redis_command $fd G.NODE.GET upload n] props] p] eq $data_a}] "exact upload"
+redis_command $fd G.LOADCHUNK changes_type 0 2 $header$a1
+redis_command $fd HSET changes_type text original
+assert_err {redis_command $fd G.LOADCHUNK changes_type 1 2 $a2} "WRONGTYPE" "target changed during upload"
+assert_err {redis_command $fd G.LOADCHUNK changes_type 0 2 $header$a1} "WRONGTYPE" "reject hash at start"
+assert_err {redis_command $fd G.LOADCHUNK changes_type 0 1 $header$a1$a2} "WRONGTYPE" "reject single chunk on hash"
+assert_eq [redis_command $fd HGET changes_type text] original "hash preserved"
+
 # Recover the current incremental command after the rewritten base.
 redis_command $fd G.EDGE.ADD chain a b R CREATED_AT 10 AUTOCREATE
 redis_command $fd G.EDGE.SUPERSEDE chain 0 a c R AT 20 AUTOCREATE
 set created [kv_get [redis_command $fd G.EDGE.GET chain 1] created_at]
 close $fd
 stop_server $pid2
+
+# Simulate valid commands emitted before the stricter write checks.
+set fixture [open [ActiveAofBase $tmpdir] ab]
+write_command $fixture SELECT 0
+write_command $fixture HSET legacy_hash text previous
+write_command $fixture G.LOADCHUNK legacy_hash 0 2 $header$b1
+write_command $fixture G.LOADCHUNK legacy_hash 1 2 $b2
+write_command $fixture G.EDGE.ADD legacy a b R VALID_FROM 1 CREATED_AT 2 PROPS 1 role previous AUTOCREATE
+write_command $fixture G.EDGE.SUPERSEDE legacy 0 a c R AT 20 CREATED_AT 3 PROPS 1 role current AUTOCREATE
+write_command $fixture G.EDGE.SET legacy 1 VALID_FROM 15
+write_command $fixture G.EDGE.EXPIRE legacy 0 AT 25
+close $fixture
 
 file delete -force $tmpdir/dump.rdb
 set pid3 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes --aof-use-rdb-preamble no --enable-debug-command local \
@@ -315,6 +412,21 @@ assert_true [wait_for_server $port] "restart from AOF"
 set fd [redis_connect 127.0.0.1 $port]
 assert_eq [kv_get [redis_command $fd G.EDGE.GET chain 1] created_at] $created "AOF preserves creation time"
 assert_err {redis_command $fd G.EDGE.SUPERSEDE chain 0 a d R AT 30} "not current" "replacement remains strict"
+assert_true [expr {[kv_get [kv_get [redis_command $fd G.NODE.GET upload n] props] p] eq $data_a}] "AOF exact upload"
+assert_true [expr {[kv_get [kv_get [redis_command $fd G.NODE.GET legacy_hash n] props] p] eq $data_b}] "legacy replace"
+assert_eq [redis_command $fd G.DEGREE legacy a AT 22] 2 "legacy overlapping windows recover"
+assert_err {redis_command $fd G.EDGE.EXPIRE legacy 0 AT 26} "invalid temporal" "live overlap rejected"
+set legacy_edges [list [redis_command $fd G.EDGE.GET legacy 0] [redis_command $fd G.EDGE.GET legacy 1]]
+assert_eq [kv_get [lindex $legacy_edges 0] superseded_by] 1 "legacy successor link"
+foreach id {0 1} dst {b c} role {previous current} {
+  set edge [lindex $legacy_edges $id]
+  assert_eq [kv_get $edge dst] $dst "legacy edge $id destination"
+  assert_eq [kv_get [kv_get $edge props] role] $role "legacy edge $id property"
+}
+redis_command $fd COPY legacy legacy_copy
+foreach id {0 1} {
+  assert_eq [redis_command $fd G.EDGE.GET legacy_copy $id] [lindex $legacy_edges $id] "COPY edge $id and successor"
+}
 set aof_digest [redis_command $fd DEBUG DIGEST-VALUE g1]
 assert_eq $aof_digest $pre_digest "digest identical after AOF reload"
 
@@ -354,6 +466,19 @@ set ppr_kw_res [redis_command $fd G.PPR ppr_kw SEEDS 1 weighted_seeds TYPES 1 WE
 assert_eq [llength $ppr_kw_res] 2 "PPR handles node/type literally named weighted_seeds"
 set ppr_kw_w [redis_command $fd G.PPR ppr_kw WEIGHTED_SEEDS SEEDS 1 weighted_seeds 2.0 ITER 5 TOPK 5]
 assert_eq [llength $ppr_kw_w] 2 "PPR supports WEIGHTED_SEEDS before SEEDS"
+
+redis_command $fd G.NODE.SET ppr_kw 1
+set rows [redis_command $fd G.PPR ppr_kw SEEDS 2 weighted_seeds target_n TYPES 1 WEIGHTED_SEEDS ITER 1]
+assert_eq [llength $rows] 2 "multiple unweighted seeds with keyword type"
+assert_err {redis_command $fd G.PPR ppr_kw SEEDS 2 weighted_seeds 1 TYPES 1 WEIGHTED_SEEDS ITER 1} \
+    "ambiguous" "two parses"
+set rows [redis_command $fd G.PPR ppr_kw TYPES 1 WEIGHTED_SEEDS SEEDS 2 weighted_seeds 1 ITER 1]
+assert_eq [llength $rows] 3 "literal type and numeric seed disambiguated"
+set rows [redis_command $fd G.PPR ppr_kw WEIGHTED_SEEDS SEEDS 2 weighted_seeds 1 TYPES 1 ITER 1]
+assert_eq [llength $rows] 2 "weighted marker disambiguates numeric weights"
+assert_err {redis_command $fd G.PPR ppr_kw SEEDS 2 weighted_seeds target_n WEIGHTED_SEEDS} \
+    "invalid SEEDS" "weights required"
+assert_err {redis_command $fd G.PPR ppr_kw SEEDS 1 1 SEEDS 1 1} "repeated" "reject repeated seeds"
 
 # WRONGTYPE check
 assert_eq [redis_command $fd SET str_key hello] "OK" "SET string key"
@@ -406,6 +531,16 @@ for {set attempt 0} {$attempt < 50} {incr attempt} {
 assert_true $synced "replica synced via PSYNC"
 
 set rfd [redis_connect 127.0.0.1 $rport]
+set replica_prop [kv_get [kv_get [redis_command $rfd G.NODE.GET upload n] props] p]
+assert_true [expr {$replica_prop eq $data_a}] "full sync preserves complete binary upload"
+redis_command $fd G.LOADCHUNK upload 0 2 $header$b1
+redis_command $fd G.LOADCHUNK upload 1 2 $b2
+assert_eq [redis_command $fd WAIT 1 5000] 1 "incremental upload replicated"
+set replica_prop [kv_get [kv_get [redis_command $rfd G.NODE.GET upload n] props] p]
+assert_true [expr {$replica_prop eq $data_b}] "incremental sync preserves complete binary upload"
+foreach id {0 1} {
+  assert_eq [redis_command $rfd G.EDGE.GET legacy $id] [lindex $legacy_edges $id] "PSYNC edge $id and successor"
+}
 set m_big_d [redis_command $fd DEBUG DIGEST-VALUE big_g]
 set r_big_d [redis_command $rfd DEBUG DIGEST-VALUE big_g]
 assert_eq $r_big_d $m_big_d "replica big_g digest matches master"
@@ -434,6 +569,9 @@ set pid4 [exec $server_bin --port $port --dir $tmpdir --save "" --appendonly yes
   --loadmodule $module_path --loglevel warning >& $tmpdir/redis4.log &]
 assert_true [wait_for_server $port] "restart from multi-chunk AOF"
 set fd [redis_connect 127.0.0.1 $port]
+foreach id {0 1} {
+  assert_eq [redis_command $fd G.EDGE.GET legacy $id] [lindex $legacy_edges $id] "AOF edge $id and successor"
+}
 set big_post_digest [redis_command $fd DEBUG DIGEST-VALUE big_g]
 assert_eq $big_post_digest $big_pre_digest "multi-chunk AOF reload digest matches"
 set aof_e598 [redis_command $fd G.EDGE.GET big_g 598]

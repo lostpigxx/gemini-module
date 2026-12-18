@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "graph_algo.h"
 #include "graph_store.h"
 #include "graph_traversal.h"
@@ -285,4 +287,89 @@ TEST(GraphTraversalTest, NeighborsSubgraphShortestPathAndPprEdgeCases) {
 
   pq.seeds.clear();
   EXPECT_TRUE(ComputePPR(g, pq).empty());
+}
+
+TEST(GraphTraversalTest, TruncatedSubgraphNeverRefersToAnExcludedSeed) {
+  Graph g;
+  EdgeAddOptions add;
+  add.autocreate = true;
+  ASSERT_EQ(g.AddEdge("a", "b", "T", add), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("a", "a", "T", add), GraphErr::kOk);
+  SubgraphQuery q;
+  q.seeds = {0, 0, 1};
+  q.dir = Direction::kBoth;
+  q.max_nodes = 1;
+  auto one = ExtractSubgraph(g, q);
+  EXPECT_TRUE(one.truncated);
+  EXPECT_EQ(one.nodes, std::vector<NodeId>{0});
+  EXPECT_EQ(one.edges, std::vector<EdgeId>{1});
+  q.max_nodes = 0;
+  auto none = ExtractSubgraph(g, q);
+  EXPECT_TRUE(none.truncated);
+  EXPECT_TRUE(none.nodes.empty());
+  EXPECT_TRUE(none.edges.empty());
+  q.seeds = {kInvalidNodeId};
+  EXPECT_FALSE(ExtractSubgraph(g, q).truncated);
+}
+
+TEST(GraphAlgoTest, PprExtremeFiniteWeightsPreserveScoreAndRank) {
+  for (double w : {1.0, 1e308, std::numeric_limits<double>::denorm_min()}) {
+    Graph g;
+    EdgeAddOptions add;
+    add.autocreate = true;
+    add.weight = w;
+    ASSERT_EQ(g.AddEdge("a", "b", "T", add), GraphErr::kOk);
+    ASSERT_EQ(g.AddEdge("a", "c", "T", add), GraphErr::kOk);
+    ASSERT_EQ(g.AddEdge("b", "c", "T", add), GraphErr::kOk);
+    PprQuery q;
+    q.seeds = {{0, w}, {1, w}};
+    q.iterations = 1;
+    q.alpha = 0.8;
+    auto rows = ComputePPR(g, q);
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_EQ(rows[0].node_id, 2u);
+    EXPECT_NEAR(rows[0].score, 0.6, 1e-12);
+    EXPECT_EQ(rows[1].node_id, 1u);
+    EXPECT_NEAR(rows[1].score, 0.3, 1e-12);
+    EXPECT_EQ(rows[2].node_id, 0u);
+    EXPECT_NEAR(rows[2].score, 0.1, 1e-12);
+    EXPECT_NEAR(rows[0].score + rows[1].score + rows[2].score, 1.0, 1e-12);
+
+    // A valid tiny seed can have a scaled mass of zero, but is still a seed.
+    q.exclude_seeds = true;
+    q.seeds = {{0, 1e308}, {1, 1e-300}, {1, 1e-300}};
+    rows = ComputePPR(g, q);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].node_id, 2u);
+  }
+}
+
+TEST(GraphTraversalTest, PathOverflowOnlyFailsWhenNoFinitePathCanWin) {
+  Graph g;
+  EdgeAddOptions add;
+  add.autocreate = true;
+  add.weight = 1e308;
+  ASSERT_EQ(g.AddEdge("s", "a", "R", add), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("a", "t", "R", add), GraphErr::kOk);
+  ShortestPathQuery q;
+  q.src_id = 0;
+  q.dst_id = 2;
+  EXPECT_TRUE(FindShortestPath(g, q).weight_overflow);
+  q.weighted = true;
+  auto overflow = FindShortestPath(g, q);
+  EXPECT_FALSE(overflow.found);
+  EXPECT_TRUE(overflow.weight_overflow);
+  add.weight = 5e307;
+  ASSERT_EQ(g.AddEdge("s", "b", "R", add), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("b", "c", "R", add), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("c", "t", "R", add), GraphErr::kOk);
+  auto finite = FindShortestPath(g, q);
+  EXPECT_FALSE(finite.weight_overflow);
+  EXPECT_TRUE(finite.found);
+  EXPECT_EQ(finite.length, 3u);
+  EXPECT_DOUBLE_EQ(finite.total_weight, 1.5e308);
+  q.max_depth = 2;
+  EXPECT_TRUE(FindShortestPath(g, q).weight_overflow);
+  q.max_depth = 1;
+  EXPECT_FALSE(FindShortestPath(g, q).weight_overflow);
 }

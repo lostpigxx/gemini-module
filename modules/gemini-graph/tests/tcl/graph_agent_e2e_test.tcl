@@ -172,6 +172,18 @@ set ppr [redis_command $fd G.PPR mem:graph SEEDS 1 alice 1.0 WEIGHTED_SEEDS ITER
 assert_eq [llength $ppr] 2 "PPR returns proj_new and risk_1"
 assert_eq [lindex [lindex $ppr 0] 0] "proj_new" "PPR top-1 is proj_new"
 
+# A direct graph upload cannot silently take ownership of an indexed hash.
+set empty_graph [binary format iiiiii 0x52474D47 1 0 0 0 0]
+assert_eq [catch {redis_command $fd G.LOADCHUNK ent:alice 0 1 $empty_graph} message] 1 "reject indexed hash"
+assert_eq [string match "WRONGTYPE*" $message] 1 "wrong type error"
+assert_eq [redis_command $fd HGET ent:alice entity_id] alice "original document unchanged"
+assert_eq [redis_command $fd FT.SEARCH idx:mem "@summary:Alice" NOCONTENT] {1 ent:alice} "index still matches"
+redis_command $fd DEL ent:alice
+assert_eq [redis_command $fd G.LOADCHUNK ent:alice 0 1 $empty_graph] OK "reuse explicitly deleted key"
+assert_eq [redis_command $fd FT.SEARCH idx:mem "@summary:Alice" NOCONTENT] 0 "previous document removed"
+redis_command $fd FT.DROPINDEX idx:mem DD
+assert_eq [kv_get [redis_command $fd G.INFO ent:alice] node_count] 0 "dropping index leaves graph intact"
+
 close $fd
 catch {exec kill $pid}
 after 100

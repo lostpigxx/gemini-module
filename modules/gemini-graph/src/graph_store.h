@@ -72,7 +72,8 @@ class Graph {
   Graph& operator=(Graph&&) noexcept = default;
 
   // Node CRUD
-  GraphErr SetNode(std::string_view ext_id, const NodeSetOptions& opts, bool* created_out = nullptr);
+  GraphErr SetNode(std::string_view ext_id, const NodeSetOptions& opts, bool* created_out = nullptr,
+                   bool* modified_out = nullptr);
   const NodeRecord* GetNode(std::string_view ext_id) const noexcept;
   const NodeRecord* GetNodeById(NodeId id) const noexcept;
   NodeId FindNodeId(std::string_view ext_id) const noexcept;
@@ -87,9 +88,9 @@ class Graph {
   GraphErr AddEdge(std::string_view src_ext, std::string_view dst_ext, std::string_view type,
                    const EdgeAddOptions& opts, EdgeId* edge_id_out = nullptr);
   const EdgeRecord* GetEdge(EdgeId id) const noexcept;
-  GraphErr SetEdge(EdgeId id, const EdgeUpdateOptions& opts);
+  GraphErr SetEdge(EdgeId id, const EdgeUpdateOptions& opts, bool* modified_out = nullptr, bool replay = false);
   bool DelEdge(EdgeId id);
-  GraphErr ExpireEdge(EdgeId id, int64_t at_ts_ms);
+  GraphErr ExpireEdge(EdgeId id, int64_t at_ts_ms, bool* modified_out = nullptr, bool replay = false);
   GraphErr SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::string_view new_dst_ext,
                          std::string_view new_type, int64_t at_ts_ms, const EdgeAddOptions& opts,
                          EdgeId* new_edge_id_out = nullptr);
@@ -107,8 +108,8 @@ class Graph {
 
   // Direct read access for traversal / algo / codec layers
   const RmVector<NodeRecord>& Nodes() const noexcept { return nodes_; }
-  // Dense IDs keep direct indexing. After restoring a gap, store only the
-  // surviving tail until ordinary insertions fill the gap in ascending order.
+  // A dense prefix keeps direct indexing. The sparse tail stays ordered
+  // without migrating existing records when an insertion fills a gap.
   template <typename F>
   void ForEachEdge(F visit) const {
     for (EdgeId i = 0; i < edges_.size(); ++i) {
@@ -126,7 +127,7 @@ class Graph {
                        NodeId* out_id = nullptr);
   GraphErr RestoreEdge(EdgeId edge_id, NodeId src, NodeId dst, SymId type_id, double weight,
                        const TemporalSpan& temporal, EdgeId superseded_by, RmVector<PropEntry> props);
-  void FinalizeRestore() noexcept;
+  GraphErr FinalizeRestore() noexcept;
 
   // Introspection & lifecycle
   uint64_t NodeCount() const noexcept { return node_count_; }
@@ -147,7 +148,7 @@ class Graph {
   NodeId EnsureNode(std::string_view ext_id);
   void AddLabelToIndex(SymId label, NodeId id);
   void RemoveLabelFromIndex(SymId label, NodeId id);
-  void MergeProps(RmVector<PropEntry>* target, const std::vector<std::pair<std::string_view, PropValue>>& incoming,
+  bool MergeProps(RmVector<PropEntry>* target, const std::vector<std::pair<std::string_view, PropValue>>& incoming,
                   bool replace_all);
   void MarkAdjDeleted(RmVector<AdjEntry>* adj, uint32_t* dead_count, EdgeId edge_id);
   void UpdateAdjExpiredFlag(RmVector<AdjEntry>* adj, EdgeId edge_id, bool expired);
@@ -167,6 +168,8 @@ class Graph {
   RmVector<EdgeRecord> edges_;
   std::map<EdgeId, EdgeRecord, std::less<EdgeId>, RmAllocator<std::pair<const EdgeId, EdgeRecord>>> sparse_edges_;
   RmVector<EdgeId> free_edges_;
+  // Half-open ID ranges missing on restore, smallest range last.
+  RmVector<std::pair<EdgeId, EdgeId>> free_ranges_;
   LabelMap label_index_;
   EdgeTypeCountMap edge_type_counts_;
 
