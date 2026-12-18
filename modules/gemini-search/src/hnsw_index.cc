@@ -910,6 +910,11 @@ std::vector<KnnResult> HnswIndex::KnnQueryEf(const float* query, size_t k,
   }
 
   auto candidates = SearchLayer(query, q_inv_norm, qbq.ptr, qrq, cur, ef, 0);
+  // Deletions can isolate a component. As in filtered KNN, fall back only
+  // when traversal could not fill the requested page with live vectors.
+  if (candidates.size() < std::min(k, live_count_) && !gemini_search::IsQueryTimedOut()) {
+    return ScanKnn(query, std::min(k, live_count_), nullptr, candidates);
+  }
 
   if (do_rerank) {
     std::vector<KnnResult> reranked;
@@ -967,6 +972,55 @@ std::vector<KnnResult> HnswIndex::RangeQuery(const float* query,
               if (a.score != b.score) return a.score < b.score;
               return a.doc_id < b.doc_id;
             });
+  return results;
+}
+
+std::vector<KnnResult> HnswIndex::ScanKnn(
+    const float* query, size_t k, const std::vector<uint32_t>* allowed,
+    std::vector<std::pair<float, uint32_t>>& topk) const {
+  using Pair = std::pair<float, uint32_t>;
+  auto cmp_max = [](const Pair& a, const Pair& b) { return a.first < b.first; };
+  const bool do_rerank = rerank_ != VectorRerankType::kNone;
+  const float q_inv_norm = ComputeInvNorm(query);
+  BqQueryBuf qbq;
+  RabitqQuery qrq_buf;
+  const RabitqQuery* qrq = nullptr;
+  if (!do_rerank) {
+    qbq.Init(query, dim_, bq_words_, quantization_);
+    if (quantization_ == VectorQuantization::kRabitq) {
+      PrepareRabitqQuery(query, dim_, qrq_buf);
+      qrq = &qrq_buf;
+    }
+  }
+
+  topk.clear();
+  topk.reserve(std::min(k, allowed ? allowed->size() : live_count_));
+  const size_t slots = allowed ? allowed->size() : alive_.size();
+  for (size_t i = 0; i < slots; ++i) {
+    if ((i & 255) == 0 && gemini_search::IsQueryTimedOut()) break;
+    if (allowed && i + 2 < slots) PrefetchNodeVector((*allowed)[i + 2]);
+    uint32_t nid = allowed ? (*allowed)[i] : static_cast<uint32_t>(i);
+    if (!alive_[nid]) continue;
+    float d = do_rerank ? RerankDistanceTo(query, nid)
+                        : DistanceToFast(query, q_inv_norm, qbq.ptr, qrq, nid);
+    if (topk.size() < k) {
+      topk.push_back({d, nid});
+      if (topk.size() == k) {
+        std::make_heap(topk.begin(), topk.end(), cmp_max);
+      }
+    } else if (d < topk.front().first) {
+      std::pop_heap(topk.begin(), topk.end(), cmp_max);
+      topk.back() = {d, nid};
+      std::push_heap(topk.begin(), topk.end(), cmp_max);
+    }
+  }
+  std::sort(topk.begin(), topk.end(),
+            [](const Pair& a, const Pair& b) { return a.first < b.first; });
+  std::vector<KnnResult> results;
+  results.reserve(topk.size());
+  for (const auto& [dist, nid] : topk) {
+    results.push_back({doc_ids_[nid], dist});
+  }
   return results;
 }
 
@@ -1038,51 +1092,6 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
   };
   thread_local ThreadFilteredBuf fb;
 
-  auto brute_force = [&](const std::vector<uint32_t>& nids) -> std::vector<KnnResult> {
-    if (nids.empty()) return {};
-    BqQueryBuf qbq;
-    RabitqQuery qrq_buf;
-    const RabitqQuery* qrq = nullptr;
-    if (!do_rerank) {
-      qbq.Init(query, dim_, bq_words_, quantization_);
-      if (quantization_ == VectorQuantization::kRabitq) {
-        PrepareRabitqQuery(query, dim_, qrq_buf);
-        qrq = &qrq_buf;
-      }
-    }
-
-    auto& topk = fb.filtered;
-    topk.clear();
-    topk.reserve(std::min(k, nids.size()));
-
-    const size_t n_nids = nids.size();
-    const uint32_t* nid_ptr = nids.data();
-    for (size_t i = 0; i < n_nids; ++i) {
-      if (i + 2 < n_nids) PrefetchNodeVector(nid_ptr[i + 2]);
-      uint32_t nid = nid_ptr[i];
-      float d = do_rerank ? RerankDistanceTo(query, nid)
-                          : DistanceToFast(query, q_inv_norm, qbq.ptr, qrq, nid);
-      if (topk.size() < k) {
-        topk.push_back({d, nid});
-        if (topk.size() == k) {
-          std::make_heap(topk.begin(), topk.end(), cmp_max);
-        }
-      } else if (d < topk.front().first) {
-        std::pop_heap(topk.begin(), topk.end(), cmp_max);
-        topk.back() = {d, nid};
-        std::push_heap(topk.begin(), topk.end(), cmp_max);
-      }
-    }
-    std::sort(topk.begin(), topk.end(),
-              [](const Pair& a, const Pair& b) { return a.first < b.first; });
-    std::vector<KnnResult> results;
-    results.reserve(topk.size());
-    for (const auto& [dist, nid] : topk) {
-      results.push_back({doc_ids_[nid], dist});
-    }
-    return results;
-  };
-
   // Adaptive selectivity threshold:
   // With 4-way SIMD dot product + zero-string-copy top-k heap, direct brute-force over
   // up to 768 candidates (or < 8% selectivity) is both faster and 100% exact.
@@ -1106,7 +1115,7 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
         fb.valid_nids.push_back(nid);
       }
     }
-    return brute_force(fb.valid_nids);
+    return ScanKnn(query, k, &fb.valid_nids, fb.filtered);
   }
 
   fb.PrepareAllowed(alive_.size());
@@ -1123,7 +1132,7 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
 
   double actual_sel = static_cast<double>(valid_cands) / static_cast<double>(live_count_);
   if (valid_cands <= kBruteForceMaxCands || actual_sel < kMinSelectivityForFilteredHnsw) {
-    return brute_force(fb.valid_nids);
+    return ScanKnn(query, k, &fb.valid_nids, fb.filtered);
   }
 
   // Filtered HNSW graph traversal with compact uint64_t L1-resident allowed bitset
@@ -1221,7 +1230,7 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
 
   // Fallback to exact brute-force if disconnected graph yielded fewer than min(k, valid_cands)
   if (filtered.size() < std::min(k, valid_cands)) {
-    return brute_force(fb.valid_nids);
+    return ScanKnn(query, k, &fb.valid_nids, fb.filtered);
   }
 
   std::sort(filtered.begin(), filtered.end(),

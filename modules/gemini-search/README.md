@@ -113,6 +113,9 @@ The following runtime parameters use native Redis 7 / Valkey 9 module configs (`
 | `cluster-auth-token` | `CLUSTER_AUTH_TOKEN` | `""` | Sensitive HMAC-SHA256 shared secret for Cluster RPC mutual auth |
 | `cluster-tls-enabled` / `cluster-tls-cert-file` / `cluster-tls-key-file` / `cluster-tls-ca-file` / `cluster-tls-auth-clients` | `CLUSTER_TLS_*` | `no` / `""` / `""` / `""` / `yes` | Immutable OpenSSL TLS 1.2+ / mTLS settings for Cluster RPC |
 
+`INFO GeminiSearch` reports `GeminiSearch_executor_submitted` and `GeminiSearch_executor_completed`.
+These count tasks accepted and finished by the executor since module startup. A single query can generate multiple tasks.
+
 ### Cluster RPC deployment
 
 The RPC port is separate from the Redis client port. Redis `requirepass` and command ACLs do not
@@ -147,6 +150,8 @@ redis-cli FT.SEARCH items '@title:keyboard @price:[50 200]'
 # Aggregation
 redis-cli FT.AGGREGATE items '*' GROUPBY 0 REDUCE AVG 1 @price AS avg_price
 ```
+
+If deletions disconnect the HNSW graph and an unfiltered search finds fewer than the requested number of available vectors, Search scans the live vectors to fill the result. This can take longer than a graph traversal. The query timeout still applies.
 
 ### Vector Quantization (`QUANTIZATION`, Optional — Default `NONE`)
 

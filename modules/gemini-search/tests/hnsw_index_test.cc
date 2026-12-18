@@ -298,6 +298,23 @@ TEST(HnswIndexTest, ManyInsertDelete) {
   }
 }
 
+TEST(HnswIndexTest, KnnAfterDeletingBridgeNodes) {
+  // Keep the two ends of a line, with no layer-zero links across the gap.
+  HnswIndex idx(2, DistanceMetric::kL2, 2, 32);
+  for (int i = 0; i < 32; ++i) {
+    float v[] = {static_cast<float>(i), 0};
+    idx.Add(std::to_string(i), v);
+  }
+  for (int i = 3; i < 29; ++i) ASSERT_TRUE(idx.Remove(std::to_string(i)));
+  float q[] = {0, 0};
+  auto results = idx.KnnQuery(q, 5);
+  ASSERT_EQ(results.size(), 5u);
+  EXPECT_EQ(results[0].doc_id, "0");
+  EXPECT_EQ(results[3].doc_id, "29");
+  EXPECT_EQ(results[4].doc_id, "30");
+  EXPECT_EQ(idx.KnnQuery(q, 10).size(), 6u);
+}
+
 TEST(HnswIndexTest, DeleteEntryPoint) {
   HnswIndex idx(2, DistanceMetric::kL2, 4, 50);
   float v1[] = {0, 0};
