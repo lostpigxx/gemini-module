@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 namespace gemini_graph {
 
@@ -39,21 +40,43 @@ void Graph::RemoveLabelFromIndex(SymId label, NodeId id) {
   }
 }
 
-void Graph::MergeProps(RmVector<PropEntry>* target,
+bool Graph::MergeProps(RmVector<PropEntry>* target,
                        const std::vector<std::pair<std::string_view, PropValue>>& incoming, bool replace_all) {
-  if (replace_all) {
-    target->clear();
-  }
-  for (const auto& [k, v] : incoming) {
-    SymId key_id = symbols_.Intern(k);
-    auto it = std::lower_bound(target->begin(), target->end(), key_id,
+  // Apply each key's final value once, so a repeated key that ends up
+  // unchanged does not invalidate WATCH. Keep interning in input order.
+  bool changed = false;
+  RmVector<PropEntry> replacement;
+  auto& result = replace_all ? replacement : *target;
+  auto same_value = [](const PropValue& a, const PropValue& b) {
+    return a == b && (a.Type() != PropType::kDouble || std::signbit(a.AsDouble()) == std::signbit(b.AsDouble()));
+  };
+  auto apply = [&](SymId key_id, const PropValue& v) {
+    auto it = std::lower_bound(result.begin(), result.end(), key_id,
                                [](const PropEntry& e, SymId id) { return e.key < id; });
-    if (it != target->end() && it->key == key_id) {
+    if (it != result.end() && it->key == key_id) {
+      if (same_value(it->value, v)) return;
       it->value = v;
     } else {
-      target->insert(it, PropEntry{key_id, v});
+      result.insert(it, PropEntry{key_id, v});
     }
+    changed = true;
+  };
+  if (incoming.size() == 1 || replace_all || target->empty()) {
+    for (const auto& [key, v] : incoming) apply(symbols_.Intern(key), v);
+  } else {
+    std::map<SymId, const PropValue*, std::less<SymId>,
+             RmAllocator<std::pair<const SymId, const PropValue*>>> updates;
+    for (const auto& [key, v] : incoming) updates[symbols_.Intern(key)] = &v;
+    for (const auto& [id, v] : updates) apply(id, *v);
   }
+  if (replace_all) {
+    if (std::equal(target->begin(), target->end(), result.begin(), result.end(), [&](const auto& a, const auto& b) {
+          return a.key == b.key && same_value(a.value, b.value);
+        })) return false;
+    target->swap(result);
+    return true;
+  }
+  return changed;
 }
 
 NodeId Graph::EnsureNode(std::string_view ext_id) {
@@ -78,7 +101,8 @@ NodeId Graph::EnsureNode(std::string_view ext_id) {
   return id;
 }
 
-GraphErr Graph::SetNode(std::string_view ext_id, const NodeSetOptions& opts, bool* created_out) {
+GraphErr Graph::SetNode(std::string_view ext_id, const NodeSetOptions& opts, bool* created_out, bool* modified_out) {
+  if (modified_out) *modified_out = false;
   if (ext_id.empty()) return GraphErr::kInvalidArgument;
   if (opts.nx && opts.xx) return GraphErr::kInvalidArgument;
   for (std::string_view lbl : opts.labels) {
@@ -96,6 +120,7 @@ GraphErr Graph::SetNode(std::string_view ext_id, const NodeSetOptions& opts, boo
     return GraphErr::kNodeNotFound;
   }
 
+  bool changed = !exists;
   NodeId id = exists ? it->second : EnsureNode(ext_id);
   NodeRecord& nr = nodes_[id];
 
@@ -105,14 +130,16 @@ GraphErr Graph::SetNode(std::string_view ext_id, const NodeSetOptions& opts, boo
     if (lit == nr.labels.end() || *lit != lid) {
       nr.labels.insert(lit, lid);
       AddLabelToIndex(lid, id);
+      changed = true;
     }
   }
 
   if (!opts.props.empty() || opts.replace_props) {
-    MergeProps(&nr.props, opts.props, opts.replace_props);
+    changed |= MergeProps(&nr.props, opts.props, opts.replace_props);
   }
 
   if (created_out) *created_out = !exists;
+  if (modified_out) *modified_out = changed;
   return GraphErr::kOk;
 }
 
@@ -224,38 +251,41 @@ bool Graph::DelNode(std::string_view ext_id) {
     RemoveLabelFromIndex(lbl, id);
   }
 
-  // Collect incident alive edges (handle self-loops cleanly by checking edge.alive).
-  RmVector<EdgeId> incident;
-  incident.reserve(nr.out_edges.size() + nr.in_edges.size());
-  for (const auto& e : nr.out_edges) {
-    if (!e.IsDeleted()) incident.push_back(e.edge_id);
-  }
-  for (const auto& e : nr.in_edges) {
-    if (!e.IsDeleted()) incident.push_back(e.edge_id);
-  }
-
-  for (EdgeId eid : incident) {
-    if (!GetEdge(eid)) continue;
-    EdgeRecord& er = EdgeAt(eid);
-    if (er.src != id) {
-      MarkAdjDeleted(&nodes_[er.src].out_edges, &nodes_[er.src].out_dead, eid);
+  // Each neighbor list is scanned at most once per direction, including
+  // when many parallel edges have the same endpoints.
+  auto remove_incident = [&](const RmVector<AdjEntry>& entries, bool outgoing) {
+    std::unordered_set<NodeId, std::hash<NodeId>, std::equal_to<NodeId>, RmAllocator<NodeId>> seen;
+    for (const auto& e : entries) {
+      if (e.IsDeleted() || (!outgoing && e.neighbor == id)) continue;  // Self-loops handled on the outgoing pass.
+      if (e.neighbor != id && seen.insert(e.neighbor).second) {
+        auto& neighbor = nodes_[e.neighbor];
+        auto& adj = outgoing ? neighbor.in_edges : neighbor.out_edges;
+        auto& dead = outgoing ? neighbor.in_dead : neighbor.out_dead;
+        for (auto& other : adj) {
+          if (other.neighbor == id && !other.IsDeleted()) {
+            other.flags |= kAdjFlagDeleted;
+            ++dead;
+          }
+        }
+        MaybeCompactAdj(&adj, &dead);
+      }
+      EdgeRecord& er = EdgeAt(e.edge_id);
+      if (er.temporal.IsCurrent()) {
+        --active_edge_count_;
+      } else {
+        --expired_edge_count_;
+      }
+      if (er.weight != 1.0) --non_unit_weight_edges_;
+      DecrementEdgeTypeCount(er.type_id);
+      UnlinkSupersededLinks(e.edge_id);
+      er.alive = false;
+      RmVector<PropEntry>().swap(er.props);
+      PushFreeEdge(e.edge_id);
+      --edge_count_;
     }
-    if (er.dst != id) {
-      MarkAdjDeleted(&nodes_[er.dst].in_edges, &nodes_[er.dst].in_dead, eid);
-    }
-    if (er.temporal.IsCurrent()) {
-      --active_edge_count_;
-    } else {
-      --expired_edge_count_;
-    }
-    if (er.weight != 1.0) --non_unit_weight_edges_;
-    DecrementEdgeTypeCount(er.type_id);
-    UnlinkSupersededLinks(eid);
-    er.alive = false;
-    RmVector<PropEntry>().swap(er.props);
-    PushFreeEdge(eid);
-    --edge_count_;
-  }
+  };
+  remove_incident(nr.out_edges, true);
+  remove_incident(nr.in_edges, false);
 
   // A dead slot retains only the fixed record until its ID is reused.
   NodeRecord empty;
@@ -277,15 +307,12 @@ void Graph::ScanNodes(std::string_view label_filter, uint64_t cursor, uint64_t c
     auto it = label_index_.find(lid);
     if (it == label_index_.end()) return;
     const auto& vec = it->second;
-    uint64_t i = cursor;
-    while (i < vec.size() && out_ext_ids->size() < count) {
-      NodeId nid = vec[static_cast<size_t>(i)];
-      if (nid < nodes_.size() && nodes_[nid].alive) {
-        out_ext_ids->push_back(nodes_[nid].ext_id);
-      }
-      ++i;
+    auto pos = std::lower_bound(vec.begin(), vec.end(), cursor);
+    while (pos != vec.end() && out_ext_ids->size() < count) {
+      out_ext_ids->push_back(nodes_[*pos].ext_id);
+      ++pos;
     }
-    *next_cursor = (i < vec.size()) ? i : 0;
+    if (pos != vec.end()) *next_cursor = static_cast<uint64_t>(*(pos - 1)) + 1;
     return;
   }
 
@@ -323,16 +350,25 @@ GraphErr Graph::AddEdge(std::string_view src_ext, std::string_view dst_ext, std:
   }
 
   SymId type_id = symbols_.Intern(type);
+  EdgeId gap = free_ranges_.empty() ? kInvalidEdgeId : free_ranges_.back().first;
   EdgeId eid;
-  if (!free_edges_.empty() && free_edges_.front() < edges_.size()) {
+  if (!free_edges_.empty() && free_edges_.front() < gap) {
     eid = PopFreeEdge();
     EdgeAt(eid) = EdgeRecord{};
   } else {
-    eid = static_cast<EdgeId>(edges_.size());
-    edges_.emplace_back();
-    while (!sparse_edges_.empty() && sparse_edges_.begin()->first == edges_.size()) {
-      edges_.push_back(std::move(sparse_edges_.begin()->second));
-      sparse_edges_.erase(sparse_edges_.begin());
+    if (gap != kInvalidEdgeId) {
+      eid = gap;
+      auto& range = free_ranges_.back();
+      if (++range.first == range.second) free_ranges_.pop_back();
+    } else {
+      eid = sparse_edges_.empty() ? static_cast<EdgeId>(edges_.size()) : sparse_edges_.rbegin()->first + 1;
+    }
+    // Once a sparse tail exists keep the dense prefix fixed, even when
+    // the next slot is adjacent. Filling a hole must not resize the prefix.
+    if (sparse_edges_.empty() && eid == edges_.size()) {
+      edges_.emplace_back();
+    } else {
+      sparse_edges_.try_emplace(eid);
     }
   }
 
@@ -371,7 +407,8 @@ const EdgeRecord* Graph::GetEdge(EdgeId id) const noexcept {
   return it != sparse_edges_.end() && it->second.alive ? &it->second : nullptr;
 }
 
-GraphErr Graph::SetEdge(EdgeId id, const EdgeUpdateOptions& opts) {
+GraphErr Graph::SetEdge(EdgeId id, const EdgeUpdateOptions& opts, bool* modified_out, bool replay) {
+  if (modified_out) *modified_out = false;
   if (!GetEdge(id)) return GraphErr::kEdgeNotFound;
   EdgeRecord& er = EdgeAt(id);
 
@@ -385,6 +422,17 @@ GraphErr Graph::SetEdge(EdgeId id, const EdgeUpdateOptions& opts) {
     return GraphErr::kInvalidTemporalWindow;
   }
 
+  const bool from_changed = new_from != er.temporal.valid_from_ms;
+  const bool to_changed = new_to != er.temporal.valid_to_ms;
+  // Pre-validation AOFs may contain overlapping histories. Preserve them
+  // during replay and allow unrelated edits without reopening a boundary.
+  if (!replay) {
+    if (from_changed && er.superseded_from != kInvalidEdgeId &&
+        new_from < EdgeAt(er.superseded_from).temporal.valid_to_ms) return GraphErr::kInvalidTemporalWindow;
+    if (to_changed && er.superseded_by != kInvalidEdgeId &&
+        new_to > EdgeAt(er.superseded_by).temporal.valid_from_ms) return GraphErr::kInvalidTemporalWindow;
+  }
+  bool changed = from_changed || to_changed;
   bool was_current = er.temporal.IsCurrent();
   er.temporal.valid_from_ms = new_from;
   er.temporal.valid_to_ms = new_to;
@@ -404,12 +452,14 @@ GraphErr Graph::SetEdge(EdgeId id, const EdgeUpdateOptions& opts) {
 
   if (opts.weight.has_value()) {
     if (er.weight != 1.0) --non_unit_weight_edges_;
+    changed |= er.weight != *opts.weight || std::signbit(er.weight) != std::signbit(*opts.weight);
     er.weight = *opts.weight;
     if (er.weight != 1.0) ++non_unit_weight_edges_;
   }
   if (!opts.props.empty() || opts.replace_props) {
-    MergeProps(&er.props, opts.props, opts.replace_props);
+    changed |= MergeProps(&er.props, opts.props, opts.replace_props);
   }
+  if (modified_out) *modified_out = changed;
   return GraphErr::kOk;
 }
 
@@ -436,21 +486,13 @@ bool Graph::DelEdge(EdgeId id) {
   return true;
 }
 
-GraphErr Graph::ExpireEdge(EdgeId id, int64_t at_ts_ms) {
+GraphErr Graph::ExpireEdge(EdgeId id, int64_t at_ts_ms, bool* modified_out, bool replay) {
+  if (modified_out) *modified_out = false;
   if (!GetEdge(id)) return GraphErr::kEdgeNotFound;
-  EdgeRecord& er = EdgeAt(id);
-  if (at_ts_ms == kTimePosInf || at_ts_ms <= er.temporal.valid_from_ms) {
-    return GraphErr::kInvalidTemporalWindow;
-  }
-  bool was_current = er.temporal.IsCurrent();
-  er.temporal.valid_to_ms = at_ts_ms;
-  if (was_current) {
-    --active_edge_count_;
-    ++expired_edge_count_;
-    UpdateAdjExpiredFlag(&nodes_[er.src].out_edges, id, true);
-    UpdateAdjExpiredFlag(&nodes_[er.dst].in_edges, id, true);
-  }
-  return GraphErr::kOk;
+  if (at_ts_ms == kTimePosInf) return GraphErr::kInvalidTemporalWindow;
+  EdgeUpdateOptions opts;
+  opts.valid_to_ms = at_ts_ms;
+  return SetEdge(id, opts, modified_out, replay);
 }
 
 GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::string_view new_dst_ext,
@@ -542,6 +584,7 @@ void Graph::Clear() noexcept {
   free_nodes_.clear();
   edges_.clear();
   sparse_edges_.clear();
+  free_ranges_.clear();
   free_edges_.clear();
   label_index_.clear();
   edge_type_counts_.clear();
@@ -593,6 +636,8 @@ GraphErr Graph::RestoreEdge(EdgeId edge_id, NodeId src, NodeId dst, SymId type_i
   if (!IsValidWeight(weight) || temporal.valid_from_ms >= temporal.valid_to_ms) {
     return GraphErr::kCorruptData;
   }
+  EdgeId next_id = sparse_edges_.empty() ? static_cast<EdgeId>(edges_.size()) : sparse_edges_.rbegin()->first + 1;
+  if (edge_id > next_id) free_ranges_.emplace_back(next_id, edge_id);
   EdgeRecord& er = edge_id == edges_.size() ? edges_.emplace_back() : sparse_edges_.try_emplace(edge_id).first->second;
   er.alive = true;
   er.src = src;
@@ -618,29 +663,48 @@ GraphErr Graph::RestoreEdge(EdgeId edge_id, NodeId src, NodeId dst, SymId type_i
   return GraphErr::kOk;
 }
 
-void Graph::FinalizeRestore() noexcept {
+GraphErr Graph::FinalizeRestore() noexcept {
   free_edges_.clear();
+  std::reverse(free_ranges_.begin(), free_ranges_.end());
+  bool valid = true;
   ForEachEdge([&](EdgeId eid, const EdgeRecord& edge) {
     EdgeId sup = edge.superseded_by;
     if (sup == kInvalidEdgeId) return;
-    if (sup != eid && GetEdge(sup)) {
-      EdgeAt(sup).superseded_from = eid;
-    } else {
-      EdgeAt(eid).superseded_by = kInvalidEdgeId;
+    auto* next = GetEdge(sup);
+    if (!next || sup == eid || next->superseded_from != kInvalidEdgeId) {
+      valid = false;
+      return;
+    }
+    EdgeAt(sup).superseded_from = eid;
+  });
+  if (!valid) return GraphErr::kCorruptData;
+
+  // With at most one predecessor per edge, cycles have no reachable head.
+  uint64_t reached = 0;
+  ForEachEdge([&](EdgeId, const EdgeRecord& edge) {
+    if (edge.superseded_from != kInvalidEdgeId) return;
+    for (auto* e = &edge; e; e = GetEdge(e->superseded_by)) {
+      ++reached;
+      if (e->superseded_by == kInvalidEdgeId) break;
     }
   });
+  return reached == edge_count_ ? GraphErr::kOk : GraphErr::kCorruptData;
 }
 
 size_t Graph::MemoryUsage() const noexcept {
   size_t total = sizeof(*this);
-  total += symbols_.MemoryUsage();
+  total += symbols_.MemoryUsage() - sizeof(symbols_);
+  auto heap_bytes = [](const RmString& s) {
+    return s.capacity() > RmString{}.capacity() ? s.capacity() + 1 : 0;
+  };
+  for (const auto& entry : ext_to_id_) total += heap_bytes(entry.first);
   total += ext_to_id_.bucket_count() * sizeof(void*) +
            ext_to_id_.size() * (sizeof(RmString) + sizeof(NodeId) + 16);
   total += nodes_.capacity() * sizeof(NodeRecord);
   total += free_nodes_.capacity() * sizeof(NodeId);
   for (const auto& nr : nodes_) {
     if (!nr.alive) continue;
-    total += nr.ext_id.capacity();
+    total += heap_bytes(nr.ext_id);
     total += nr.labels.capacity() * sizeof(SymId);
     total += nr.props.capacity() * sizeof(PropEntry);
     for (const auto& p : nr.props) total += p.value.HeapBytes();
@@ -649,6 +713,7 @@ size_t Graph::MemoryUsage() const noexcept {
   }
   total += edges_.capacity() * sizeof(EdgeRecord);
   total += free_edges_.capacity() * sizeof(EdgeId);
+  total += free_ranges_.capacity() * sizeof(std::pair<EdgeId, EdgeId>);
   total += sparse_edges_.size() * (sizeof(EdgeRecord) + sizeof(EdgeId) + 4 * sizeof(void*));
   ForEachEdge([&](EdgeId, const EdgeRecord& er) {
     total += er.props.capacity() * sizeof(PropEntry);

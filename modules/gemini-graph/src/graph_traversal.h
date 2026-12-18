@@ -51,6 +51,7 @@ struct ShortestPathQuery {
 
 struct ShortestPathResult {
   bool found = false;
+  bool weight_overflow = false;
   uint32_t length = 0;
   double total_weight = 0.0;
   std::vector<NodeId> nodes;

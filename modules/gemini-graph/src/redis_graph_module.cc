@@ -30,7 +30,8 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     return REDISMODULE_ERR;
   }
 
-  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS |
+                                    REDISMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
 
   if (RedisModule_RegisterNumericConfig(
           ctx, "max-depth", 10, REDISMODULE_CONFIG_DEFAULT, 1, 64,
@@ -131,6 +132,7 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     RedisModule_InfoAddFieldULongLong(ictx, "ppr_queries", m.ppr_queries.load(std::memory_order_relaxed));
     RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
                                       m.loadchunks_executed.load(std::memory_order_relaxed));
+    RedisModule_InfoAddFieldCString(ictx, "persistence_counter_scope", "process_local_key_callbacks");
     RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
     RedisModule_InfoAddFieldULongLong(ictx, "rdb_saves", m.rdb_saves.load(std::memory_order_relaxed));
     RedisModule_InfoAddFieldULongLong(ictx, "aof_rewrites", m.aof_rewrites.load(std::memory_order_relaxed));

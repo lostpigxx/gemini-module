@@ -230,3 +230,67 @@ TEST(GraphCodecTest, DropUnusedSymbolsAcrossReload) {
   ComputeCanonicalDigest(restored, b);
   EXPECT_EQ(std::memcmp(a, b, 16), 0);
 }
+
+TEST(GraphCodecTest, DigestIncludesSuccessorChainsButIgnoresStorageOrder) {
+  auto build = [](Graph& g, bool reorder, bool swap) {
+    EdgeAddOptions add;
+    add.autocreate = true;
+    ASSERT_EQ(g.AddEdge("s", reorder ? "b" : "a", "R", add), GraphErr::kOk);
+    ASSERT_EQ(g.AddEdge("s", reorder ? "a" : "b", "R", add), GraphErr::kOk);
+    ASSERT_EQ(g.SupersedeEdge(reorder ? 1 : 0, "s", swap ? "y" : "x", "R", 10, add), GraphErr::kOk);
+    ASSERT_EQ(g.SupersedeEdge(reorder ? 0 : 1, "s", swap ? "x" : "y", "R", 10, add), GraphErr::kOk);
+    ASSERT_EQ(g.SupersedeEdge(2, "s", swap ? "v" : "u", "R", 20, add), GraphErr::kOk);
+    ASSERT_EQ(g.SupersedeEdge(3, "s", swap ? "u" : "v", "R", 20, add), GraphErr::kOk);
+  };
+  Graph original, reordered, swapped;
+  build(original, false, false);
+  build(reordered, true, false);
+  build(swapped, false, true);
+  uint8_t a[16], b[16], c[16];
+  ComputeCanonicalDigest(original, a);
+  ComputeCanonicalDigest(reordered, b);
+  ComputeCanonicalDigest(swapped, c);
+  EXPECT_EQ(std::memcmp(a, b, sizeof(a)), 0);
+  EXPECT_NE(std::memcmp(a, c, sizeof(a)), 0);
+}
+
+TEST(GraphCodecTest, RestoreRequiresDisjointSuccessorChains) {
+  for (auto successors : {std::vector<EdgeId>{1, 0}, {2, 2, kInvalidEdgeId}, {1}}) {
+    Graph g;
+    g.RestoreBegin(1, 1);
+    SymId type = g.Symbols().Intern("R");
+    ASSERT_EQ(g.RestoreNode("a", {}, {}), GraphErr::kOk);
+    for (EdgeId id = 0; id < successors.size(); ++id) {
+      ASSERT_EQ(g.RestoreEdge(id, 0, 0, type, 1, {}, successors[id], {}), GraphErr::kOk);
+    }
+    EXPECT_EQ(g.FinalizeRestore(), GraphErr::kCorruptData);
+  }
+}
+
+TEST(GraphCodecTest, FillingGapDoesNotRelocateDensePrefixOrSparseTail) {
+  for (EdgeId gap : {0u, 1024u}) {
+    Graph g;
+    g.RestoreBegin(1, 1);
+    SymId type = g.Symbols().Intern("R");
+    ASSERT_EQ(g.RestoreNode("a", {}, {}), GraphErr::kOk);
+    for (EdgeId id = 0; id < 2048; ++id) {
+      if (id == gap) continue;
+      ASSERT_EQ(g.RestoreEdge(id, 0, 0, type, 1, {}, kInvalidEdgeId, {}), GraphErr::kOk);
+    }
+    ASSERT_EQ(g.FinalizeRestore(), GraphErr::kOk);
+    const auto* first = g.GetEdge(1);
+    const auto* last = g.GetEdge(2047);
+    EdgeId id;
+    ASSERT_EQ(g.AddEdge("a", "a", "R", {}, &id), GraphErr::kOk);
+    EXPECT_EQ(id, gap);
+    EXPECT_EQ(g.GetEdge(1), first);
+    EXPECT_EQ(g.GetEdge(2047), last);
+    ASSERT_EQ(g.AddEdge("a", "a", "R", {}, &id), GraphErr::kOk);
+    EXPECT_EQ(id, 2048u);
+    std::string bytes;
+    EncodeGraph(g, &bytes);
+    Graph restored;
+    ASSERT_EQ(DecodeGraph(bytes, &restored), GraphErr::kOk);
+    EXPECT_EQ(restored.EdgeCount(), 2049u);
+  }
+}

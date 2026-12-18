@@ -367,8 +367,7 @@ GraphErr DecodeGraph(std::string_view data, Graph* out) {
 
   if (num_edges > 0 && prev_eid + 1 != edge_slot_count) return GraphErr::kCorruptData;
   if (!r.AtEnd()) return GraphErr::kCorruptData;
-  out->FinalizeRestore();
-  return GraphErr::kOk;
+  return out->FinalizeRestore();
 }
 
 std::vector<std::string_view> SplitIntoChunks(std::string_view data, size_t max_chunk_bytes) {
@@ -424,66 +423,40 @@ void ComputeCanonicalDigest(const Graph& g, uint8_t out_digest[16]) {
     }
   }
 
-  // Canonical edge order: total order including superseded flag and per-edge props digest
-  // so parallel edges with identical endpoints/timestamps still hash deterministically.
-  struct EdgeSortItem {
-    EdgeId eid;
-    uint64_t props_h1;
-    uint64_t props_h2;
-  };
-  std::vector<EdgeSortItem> sorted_edges;
-  sorted_edges.reserve(g.EdgeCount());
-  g.ForEachEdge([&](EdgeId i, const EdgeRecord& edge) {
-    DigestState ps;
-    std::vector<std::pair<std::string_view, const PropValue*>> props;
-    props.reserve(edge.props.size());
-    for (const auto& p : edge.props) props.emplace_back(syms.Resolve(p.key), &p.value);
-    std::sort(props.begin(), props.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    ps.MixU64(props.size());
-    for (const auto& [k, pv] : props) {
-      ps.MixString(k);
-      ps.MixPropValue(*pv);
+  // Supersede links form disjoint directed chains. Hash each complete
+  // chain in order and sort the chain digests, so changing a successor
+  // changes the digest without depending on numeric edge or node IDs.
+  std::vector<std::pair<uint64_t, uint64_t>> chains;
+  g.ForEachEdge([&](EdgeId, const EdgeRecord& first) {
+    if (first.superseded_from != kInvalidEdgeId) return;
+    DigestState chain;
+    for (auto* e = &first; e; e = g.GetEdge(e->superseded_by)) {
+      chain.MixString(nodes[e->src].ext_id);
+      chain.MixString(nodes[e->dst].ext_id);
+      chain.MixString(syms.Resolve(e->type_id));
+      chain.MixBytes(&e->weight, sizeof(e->weight));
+      chain.MixU64(static_cast<uint64_t>(e->temporal.valid_from_ms));
+      chain.MixU64(static_cast<uint64_t>(e->temporal.valid_to_ms));
+      chain.MixU64(static_cast<uint64_t>(e->temporal.created_ms));
+      std::vector<std::pair<std::string_view, const PropValue*>> props;
+      props.reserve(e->props.size());
+      for (const auto& p : e->props) props.emplace_back(syms.Resolve(p.key), &p.value);
+      std::sort(props.begin(), props.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+      chain.MixU64(props.size());
+      for (const auto& [k, pv] : props) {
+        chain.MixString(k);
+        chain.MixPropValue(*pv);
+      }
+      if (e->superseded_by == kInvalidEdgeId) break;
     }
-    sorted_edges.push_back(EdgeSortItem{i, ps.h1, ps.h2});
-  });
-  std::sort(sorted_edges.begin(), sorted_edges.end(), [&](const EdgeSortItem& sa, const EdgeSortItem& sb) {
-    const EdgeRecord& ea = *g.GetEdge(sa.eid);
-    const EdgeRecord& eb = *g.GetEdge(sb.eid);
-    if (nodes[ea.src].ext_id != nodes[eb.src].ext_id) return nodes[ea.src].ext_id < nodes[eb.src].ext_id;
-    if (nodes[ea.dst].ext_id != nodes[eb.dst].ext_id) return nodes[ea.dst].ext_id < nodes[eb.dst].ext_id;
-    auto ta = syms.Resolve(ea.type_id);
-    auto tb = syms.Resolve(eb.type_id);
-    if (ta != tb) return ta < tb;
-    if (ea.temporal.valid_from_ms != eb.temporal.valid_from_ms) {
-      return ea.temporal.valid_from_ms < eb.temporal.valid_from_ms;
-    }
-    if (ea.temporal.valid_to_ms != eb.temporal.valid_to_ms) {
-      return ea.temporal.valid_to_ms < eb.temporal.valid_to_ms;
-    }
-    if (ea.temporal.created_ms != eb.temporal.created_ms) return ea.temporal.created_ms < eb.temporal.created_ms;
-    if (ea.weight != eb.weight) return ea.weight < eb.weight;
-    bool sup_a = (ea.superseded_by != kInvalidEdgeId);
-    bool sup_b = (eb.superseded_by != kInvalidEdgeId);
-    if (sup_a != sup_b) return sup_a < sup_b;
-    if (sa.props_h1 != sb.props_h1) return sa.props_h1 < sb.props_h1;
-    return sa.props_h2 < sb.props_h2;
+    chains.emplace_back(chain.h1, chain.h2);
   });
 
-  st.MixU64(sorted_edges.size());
-  for (const auto& item : sorted_edges) {
-    const EdgeRecord& er = *g.GetEdge(item.eid);
-    st.MixString(nodes[er.src].ext_id);
-    st.MixString(nodes[er.dst].ext_id);
-    st.MixString(syms.Resolve(er.type_id));
-    uint64_t wbits = 0;
-    std::memcpy(&wbits, &er.weight, 8);
-    st.MixU64(wbits);
-    st.MixU64(static_cast<uint64_t>(er.temporal.valid_from_ms));
-    st.MixU64(static_cast<uint64_t>(er.temporal.valid_to_ms));
-    st.MixU64(static_cast<uint64_t>(er.temporal.created_ms));
-    st.MixU64(er.superseded_by != kInvalidEdgeId ? 1ULL : 0ULL);
-    st.MixU64(item.props_h1);
-    st.MixU64(item.props_h2);
+  std::sort(chains.begin(), chains.end());
+  st.MixU64(chains.size());
+  for (const auto& [h1, h2] : chains) {
+    st.MixU64(h1);
+    st.MixU64(h2);
   }
 
   std::memcpy(out_digest, &st.h1, 8);

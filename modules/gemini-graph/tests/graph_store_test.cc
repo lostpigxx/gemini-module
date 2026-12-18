@@ -238,3 +238,77 @@ TEST(GraphStoreTest, EmptyLabelRejectedRepeatedSupersedeAndMinHeapEdgeId) {
   EXPECT_EQ(n1, 1u);
   EXPECT_EQ(n2, 2u);
 }
+
+TEST(GraphStoreTest, TemporalCorrectionsRespectBothAdjacentWindows) {
+  Graph g;
+  EdgeAddOptions add;
+  add.autocreate = true;
+  add.temporal.valid_from_ms = 10;
+  ASSERT_EQ(g.AddEdge("s", "a", "R", add), GraphErr::kOk);
+  ASSERT_EQ(g.SupersedeEdge(0, "s", "b", "R", 20, add), GraphErr::kOk);
+  ASSERT_EQ(g.SupersedeEdge(1, "s", "c", "R", 30, add), GraphErr::kOk);
+  EdgeUpdateOptions edit;
+  edit.weight = 2.0;
+  edit.valid_to_ms = kTimePosInf;
+  EXPECT_EQ(g.SetEdge(1, edit), GraphErr::kInvalidTemporalWindow);
+  edit.valid_from_ms = 19;
+  edit.valid_to_ms = 29;
+  EXPECT_EQ(g.SetEdge(1, edit), GraphErr::kInvalidTemporalWindow);
+  EXPECT_EQ(g.ExpireEdge(1, 31), GraphErr::kInvalidTemporalWindow);
+  EXPECT_TRUE(g.AllUnitWeight());
+  EXPECT_EQ(g.GetEdge(1)->temporal.valid_from_ms, 20);
+  EXPECT_EQ(g.GetEdge(1)->temporal.valid_to_ms, 30);
+  edit.valid_from_ms = 21;
+  EXPECT_EQ(g.SetEdge(1, edit), GraphErr::kOk);
+  EXPECT_EQ(g.Degree(0, Direction::kOut, {}, TimeFilter::At(20)), 0u);
+  EXPECT_EQ(g.Degree(0, Direction::kOut, {}, TimeFilter::At(21)), 1u);
+  EXPECT_EQ(g.Degree(0, Direction::kOut, {}, TimeFilter::At(29)), 0u);
+  EXPECT_EQ(g.ExpireEdge(1, 30), GraphErr::kOk);
+  EXPECT_EQ(g.GetStats().active_edge_count, 1u);
+}
+
+TEST(GraphStoreTest, ParallelCascadeClearsNeighborsAndIncidentLinksOnce) {
+  Graph g;
+  EdgeAddOptions add;
+  add.autocreate = true;
+  ASSERT_EQ(g.AddEdge("a", "b", "stay", add), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("b", "a", "stay", add), GraphErr::kOk);
+  ASSERT_EQ(g.SupersedeEdge(0, "a", "hub", "R", 20, add), GraphErr::kOk);
+  ASSERT_EQ(g.AddEdge("hub", "hub", "R", add), GraphErr::kOk);
+  ASSERT_EQ(g.SupersedeEdge(3, "a", "b", "stay", 30, add), GraphErr::kOk);
+  add.weight = 2;
+  add.temporal.valid_to_ms = 40;
+  for (int i = 0; i < 4000; ++i) {
+    ASSERT_EQ(g.AddEdge("a", "hub", "R", add), GraphErr::kOk);
+    ASSERT_EQ(g.AddEdge("hub", "a", "R", add), GraphErr::kOk);
+  }
+  ASSERT_TRUE(g.DelEdge(5));
+  ASSERT_TRUE(g.DelNode("hub"));
+  auto stats = g.GetStats();
+  EXPECT_EQ(stats.active_edge_count, 2u);
+  EXPECT_EQ(stats.expired_edge_count, 1u);
+  EXPECT_EQ(stats.edge_type_count, 1u);
+  EXPECT_EQ(stats.edge_count, 3u);
+  EXPECT_TRUE(g.AllUnitWeight());
+  EXPECT_EQ(g.GetEdge(0)->superseded_by, kInvalidEdgeId);
+  EXPECT_EQ(g.GetEdge(4)->superseded_from, kInvalidEdgeId);
+  EXPECT_EQ(g.Degree(g.FindNodeId("a"), Direction::kBoth, {}, TimeFilter::All()), 3u);
+  EXPECT_EQ(g.Degree(g.FindNodeId("a"), Direction::kBoth, {}, TimeFilter::Current()), 2u);
+  EXPECT_EQ(g.GetNode("a")->in_edges.size(), 1u);
+  EXPECT_EQ(g.GetNode("a")->out_edges.size(), 2u);
+  for (EdgeId expected : {2u, 3u, 5u, 6u}) {
+    EdgeId id;
+    ASSERT_EQ(g.AddEdge("a", "b", "R", {}, &id), GraphErr::kOk);
+    EXPECT_EQ(id, expected);
+  }
+}
+
+TEST(GraphStoreTest, MemoryIncludesNodeIdAndIndexKey) {
+  Graph g;
+  std::string name(1024 * 1024, 'x');
+  const auto empty = g.MemoryUsage();
+  ASSERT_EQ(g.SetNode(name, {}), GraphErr::kOk);
+  EXPECT_GE(g.MemoryUsage(), empty + 2 * name.size());
+  ASSERT_TRUE(g.DelNode(name));
+  EXPECT_LT(g.MemoryUsage(), empty + name.size());
+}

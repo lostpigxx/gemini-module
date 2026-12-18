@@ -18,6 +18,7 @@ struct PprCell {
   double seed = 0;
   double scores[2] = {};
   uint32_t epoch = 0;
+  bool is_seed = false;
 };
 
 struct PprScratch {
@@ -49,14 +50,23 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
   RmVector<WeightedNeighbor> scratch_nbrs;
 
   // Compact normalized personalization vector over valid seeds.
+  // Scaling by the maximum positive weight keeps the sum in [1, count]
+  // even for subnormal weights or multiple weights near DBL_MAX.
+  double max_seed = 0.0;
+  for (const auto& [nid, w] : q.seeds) {
+    if (g.GetNodeById(nid) && std::isfinite(w)) max_seed = std::max(max_seed, w);
+  }
+  if (max_seed <= 0.0) return out;
   double seed_w_sum = 0.0;
   for (const auto& [nid, w] : q.seeds) {
     if (nid >= n || !g.GetNodeById(nid) || !std::isfinite(w) || w <= 0.0) continue;
-    if (sc[nid].seed == 0.0) seed_ids.push_back(nid);
-    sc[nid].seed += w;
-    seed_w_sum += w;
+    auto& cell = sc[nid];
+    if (!cell.is_seed) seed_ids.push_back(nid);
+    cell.is_seed = true;
+    const double scaled = w / max_seed;
+    cell.seed += scaled;
+    seed_w_sum += scaled;
   }
-  if (seed_ids.empty() || seed_w_sum <= 0.0) return out;
   for (NodeId sid : seed_ids) {
     sc[sid].seed /= seed_w_sum;
     sc[sid].scores[current] = sc[sid].seed;
@@ -122,7 +132,7 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
       }
 
       scratch_nbrs.clear();
-      double w_sum = 0.0;
+      double max_weight = 0.0;
 
       if (q.dir == Direction::kOut || q.dir == Direction::kBoth) {
         for (const auto& e : nr->out_edges) {
@@ -131,7 +141,7 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
           double w = er ? er->weight : 0.0;
           if (w <= 0.0) continue;
           scratch_nbrs.push_back(WeightedNeighbor{e.neighbor, w});
-          w_sum += w;
+          max_weight = std::max(max_weight, w);
         }
       }
       if (q.dir == Direction::kIn || q.dir == Direction::kBoth) {
@@ -142,13 +152,18 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
           double w = er ? er->weight : 0.0;
           if (w <= 0.0) continue;
           scratch_nbrs.push_back(WeightedNeighbor{e.neighbor, w});
-          w_sum += w;
+          max_weight = std::max(max_weight, w);
         }
       }
 
-      if (scratch_nbrs.empty() || w_sum <= 0.0) {
+      if (scratch_nbrs.empty()) {
         dangling_mass += prob;
       } else {
+        double w_sum = 0.0;
+        for (auto& wn : scratch_nbrs) {
+          wn.weight /= max_weight;
+          w_sum += wn.weight;
+        }
         double scale = q.alpha * prob / w_sum;
         for (const auto& wn : scratch_nbrs) {
           AddNextScore(wn.dst, scale * wn.weight);
@@ -169,7 +184,7 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
   for (NodeId nid : active) {
     double s = sc[nid].scores[current];
     sc[nid].scores[current] = 0.0;
-    if (q.exclude_seeds && sc[nid].seed > 0.0) continue;
+    if (q.exclude_seeds && sc[nid].is_seed) continue;
     if (s > 0.0) {
       out.push_back(PprResultItem{nid, s});
     }

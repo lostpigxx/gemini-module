@@ -1,6 +1,7 @@
 #include "graph_traversal.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <queue>
 #include <unordered_map>
@@ -59,7 +60,7 @@ std::vector<NeighborItem> QueryNeighbors(const Graph& g, const NeighborQuery& q)
 
 SubgraphResult ExtractSubgraph(const Graph& g, const SubgraphQuery& q) {
   SubgraphResult res;
-  if (q.seeds.empty() || q.max_nodes == 0) return res;
+  if (q.seeds.empty()) return res;
 
   std::unordered_set<NodeId> visited_nodes;
   std::unordered_set<EdgeId> visited_edges;
@@ -70,14 +71,14 @@ SubgraphResult ExtractSubgraph(const Graph& g, const SubgraphQuery& q) {
   for (NodeId seed : q.seeds) {
     const NodeRecord* nr = g.GetNodeById(seed);
     if (!nr) continue;
-    if (visited_nodes.insert(seed).second) {
-      if (res.nodes.size() >= q.max_nodes) {
-        res.truncated = true;
-        break;
-      }
-      res.nodes.push_back(seed);
-      bfs.push({seed, 0});
+    if (visited_nodes.contains(seed)) continue;
+    if (res.nodes.size() >= q.max_nodes) {
+      res.truncated = true;
+      break;
     }
+    visited_nodes.insert(seed);
+    res.nodes.push_back(seed);
+    bfs.push({seed, 0});
   }
 
   while (!bfs.empty()) {
@@ -194,6 +195,11 @@ ShortestPathResult FindShortestPath(const Graph& g, const ShortestPathQuery& q) 
     std::reverse(res.nodes.begin(), res.nodes.end());
     std::reverse(res.edges.begin(), res.edges.end());
     res.length = static_cast<uint32_t>(res.edges.size());
+    if (!std::isfinite(wsum)) {
+      res = {};
+      res.weight_overflow = true;
+      return res;
+    }
     res.total_weight = wsum;
     return res;
   }
@@ -244,6 +250,12 @@ ShortestPathResult FindShortestPath(const Graph& g, const ShortestPathQuery& q) 
     min_popped_hops[cur.node] = cur.hops;
 
     if (cur.node == q.dst_id) {
+      // Infinity sorts after every representable candidate. Only error
+      // once the destination itself is reached at an overflowing cost.
+      if (!std::isfinite(cur.dist)) {
+        res.weight_overflow = true;
+        return res;
+      }
       res.found = true;
       res.total_weight = cur.dist;
       NodeId p = q.dst_id;

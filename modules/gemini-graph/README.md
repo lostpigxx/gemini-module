@@ -22,6 +22,12 @@ milliseconds for validity now. `AT ALL` ignores validity windows. On edge creati
 `CREATED_AT` records creation time separately from valid time. It defaults to
 execution time. A timestamp written as `*` resolves to the primary's execution time.
 
+`G.EDGE.SET` and `G.EDGE.EXPIRE` can correct individual windows. After
+`G.EDGE.SUPERSEDE`, a changed start must be at least the predecessor's end,
+and a changed end must be at most the successor's start. Gaps are allowed.
+Reopening an edge with a successor fails. Replay preserves historical overlaps
+written by earlier versions. Property and weight edits leave these windows intact.
+
 Live edge IDs survive a rebuild. Physical deletion, including cascade deletion,
 frees IDs for reuse, lowest first. Invalidate cached IDs on deletion.
 
@@ -53,7 +59,7 @@ G.NODE.SET people user1 PROPS 1 age 30 STRING_PROPS 2 zip 007 phone +86138000000
 | `G.NODE.DEL key id [id ...]` | `write` | Cascade-delete one or more nodes and their incident edges. |
 | `G.NODE.EXISTS key id` | `readonly fast` | Return `1` if node exists, `0` otherwise. |
 | `G.NODES key [CURSOR c] [COUNT n] [LABEL l]` | `readonly` | Cursor-based node scan with optional label filter. |
-| `G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts \| *] [VALID_TO ts \| *] [CREATED_AT ts \| *] [PROPS n k v...] [STRING_PROPS n k v...] [AUTOCREATE]` | `write deny-oom fast` | Add a directed weighted bi-temporal edge; returns assigned `EdgeId`. |
+| `G.EDGE.ADD key src dst type [WEIGHT w] [VALID_FROM ts \| *] [VALID_TO ts \| *] [CREATED_AT ts \| *] [PROPS n k v...] [STRING_PROPS n k v...] [AUTOCREATE]` | `write deny-oom` | Add a directed weighted bi-temporal edge and return the assigned `EdgeId`. |
 | `G.EDGE.GET key edge_id` | `readonly fast` | Retrieve an edge's endpoints, type, weight, temporal span, and properties. |
 | `G.EDGE.SET key edge_id [WEIGHT w] [VALID_FROM ts] [VALID_TO ts] [PROPS n k v...] [STRING_PROPS n k v...] [REPLACE_PROPS]` | `write deny-oom` | Update an existing edge's weight, temporal bounds, or properties. |
 | `G.EDGE.DEL key edge_id [edge_id ...]` | `write` | Physically delete one or more edges. |
@@ -72,9 +78,57 @@ does not move graph allocations. `MAX_NODES` and `MAX_EDGES` override the subgra
 defaults and accept values through 4,294,967,295. Choose bounds appropriate for
 the workload. The configured depth cap still applies.
 
-Interactive chunk transfers share a 256 MiB staging budget. AOF and replication replay can restore
-larger graphs. Plan for the encoded graph and the decoded graph to coexist in memory during recovery.
-Sparse edge IDs retain their values across restarts without allocating records for unused IDs.
+## Query boundaries
+
+- `G.NODES LABEL` rejects an empty label. Start at cursor 0, keep the same filter
+  and pass each returned cursor back until it is 0. Deleting earlier entries does
+  not skip surviving nodes. This is a live scan. New entries behind the cursor
+  may be missed. Restart after an upgrade, graph replacement or node ID rebuild.
+- `G.SUBGRAPH` counts each valid seed once toward `MAX_NODES`. A budget of zero
+  returns empty lists and reports truncation if any seed exists. Every returned
+  edge has both endpoints in the node list.
+- `G.PPR` accepts one `SEEDS` block. Weighted seeds require one positive finite
+  weight per ID. The parser respects counted lists, including literal keyword
+  names. If numeric IDs and type names allow both interpretations, put
+  `WEIGHTED_SEEDS` before `SEEDS` for weighted input, or put `TYPES` before
+  `SEEDS` for equal weights. Normalization scales seed and edge weights by
+  their respective maxima to keep probabilities finite.
+- `G.SHORTESTPATH WEIGHTED` still considers finite routes if another route
+  overflows. An unreachable destination returns `found=0`. A selected path
+  whose total weight exceeds the double range returns an error in either mode.
+
+## Writes, recovery and monitoring
+
+Graph writes invalidate `WATCH` on changes, including a completed graph
+replacement. Rejected commands, unchanged updates, missing deletions and
+partial uploads leave watched transactions intact. `G.EDGE.ADD` now uses
+the slow ACL category and omits the `fast` flag. Review ACLs based on
+`@fast` or `@slow` when upgrading.
+
+`G.LOADCHUNK` is an internal restore command. For interactive use, send
+consecutive chunks starting at 0 over one direct client connection. Only one
+transfer may own a database/key pair. Other connections cannot append to or
+replace it. An immediate identical first-chunk retry is idempotent. A conflicting
+start on the same connection cancels the upload and requires a restart.
+Serialize uploads on that connection. The five-argument protocol carries no
+independent transfer ID or checksum. Staging expires after 60 seconds of
+inactivity and shares a 256 MiB budget. The target must be empty or a graph.
+The final chunk rechecks its type before replacing it.
+
+AOF and replication replay can restore larger graphs and earlier cross-type
+replacements. Historical replacements notify indexes to remove the old
+document. Plan for the encoded graph and the decoded graph to coexist in memory.
+Sparse edge IDs retain their values without allocating records for unused IDs.
+Filling a gap leaves existing edge records in place.
+
+`DEBUG DIGEST` now includes entire successor chains. Collect new reference
+digests after upgrading. `G.INFO` and `MEMORY USAGE` estimate both copies of
+long external IDs. `INFO GeminiGraph` reports `persistence_counter_scope` as
+`process_local_key_callbacks`. The `rdb_saves`, `rdb_loads` and `aof_rewrites`
+counters track key callbacks in this process. For example, `SAVE` and `DUMP`
+can advance the parent counter. Child process counters for `BGSAVE` and
+`BGREWRITEAOF` remain private to those processes. Use the server's
+`INFO persistence` for background job status.
 
 ## Runtime Configuration (`CONFIG GET/SET`)
 
