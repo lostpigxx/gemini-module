@@ -26,6 +26,8 @@ import time
 
 import redis
 
+from persistence import RedisPersistence, bgsave, rewrite_aof
+
 
 def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -112,22 +114,15 @@ def test_p0_1_fork_deadlock(search_so: str, workdir: str) -> None:
             t.start()
 
         # Trigger 10 consecutive BGSAVEs while async workers hammer FT.SEARCH
-        for i in range(10):
-            r.bgsave()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                info = r.info("persistence")
-                if info["rdb_bgsave_in_progress"] == 0:
-                    assert info["rdb_last_bgsave_status"] == "ok", info
-                    break
-                time.sleep(0.02)
-            else:
-                raise AssertionError(f"BGSAVE #{i} hung (deadlock detected!)")
-
-        stop_ev.set()
-        for t in threads:
-            t.join(timeout=5.0)
-            assert not t.is_alive(), "Worker thread hung!"
+        admin = RedisPersistence(r)
+        try:
+            for _ in range(10):
+                bgsave(admin, 5)
+        finally:
+            stop_ev.set()
+            for t in threads:
+                t.join(timeout=5.0)
+                assert not t.is_alive(), "Worker thread hung!"
         assert query_count[0] > 0, "No concurrent queries"
         assert not errors, f"Worker errors: {errors}"
         assert r.ping() is True
@@ -165,16 +160,7 @@ def test_p0_2_aof_rewrite_preamble(search_so: str, workdir: str) -> None:
         assert cfg2.get("aof-use-rdb-preamble") == "yes", f"Expected yes after CONFIG SET, got {cfg2}"
 
         # 4. Run BGREWRITEAOF and wait for completion
-        r.bgrewriteaof()
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            info = r.info("persistence")
-            if not info["aof_rewrite_in_progress"] and not info["aof_rewrite_scheduled"]:
-                assert info["aof_last_bgrewrite_status"] == "ok", info
-                break
-            time.sleep(0.05)
-        else:
-            raise AssertionError("BGREWRITEAOF timed out")
+        rewrite_aof(RedisPersistence(r), 10, rdb_dir=d)
         r.close()
     finally:
         stop_redis(proc)

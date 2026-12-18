@@ -19,15 +19,68 @@ import ratelimit_soak_test as ratelimit
 import timeseries_soak_test as timeseries
 import redis
 import search_cluster_soak_test as cluster
+import search_ha_multimodule_test as ha
 import search_soak_test as search
 from cluster_helpers import bus_port, cluster_ports, paused_node
 from linux_combined_chaos_test import expected_read_error, verify_write_recovery, write_live_hash
-from persistence import bgsave, rewrite_aof, wait_persistence
+from persistence import RedisPersistence, bgsave, rewrite_aof, wait_persistence
 from soak_resp import renew_lease
 from soak_server import SoakServer, startup_deadline
 
 
 class RunnerTest(unittest.TestCase):
+    def test_redis_persistence_requires_a_new_successful_snapshot(self):
+        idle = dict(rdb_bgsave_in_progress=0, rdb_last_bgsave_status="ok", rdb_saves=2)
+        for reply, info, reason in (
+            ("PONG", idle, "did not start"),
+            ("Background saving started", idle, "Expected rdb_saves=3"),
+            ("Background saving started", dict(idle, rdb_saves=3, rdb_last_bgsave_status="err"), "status failed"),
+        ):
+            client = Mock()
+            client.execute_command.side_effect = [idle, reply, info]
+            admin = RedisPersistence(client)
+            with self.assertRaisesRegex(AssertionError, reason):
+                target = bgsave(admin, 1, defer=True)
+                wait_persistence(admin, "rdb", 1, expected_saves=target)
+
+    def test_rewrite_requires_new_active_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "appendonlydir"
+            folder.mkdir()
+            (folder / "appendonly.aof.manifest").write_text("file old.base.rdb seq 1 type b\n")
+            (folder / "old.base.rdb").write_bytes(b"old")
+            (folder / "unreferenced.base.rdb").write_bytes(b"new")
+            client = Mock()
+            client.cmd.side_effect = [["auto-aof-rewrite-percentage", "100"], "OK", self.idle_info(1),
+                                      "Background append only file rewriting started", self.idle_info(2), "OK"]
+            with self.assertRaisesRegex(AssertionError, "did not replace"):
+                rewrite_aof(client, 1, rdb_dir=tmp)
+
+    def test_chaos_requires_seed_keys_and_unique_index_ids(self):
+        client = Mock()
+        client.cluster.return_value = [(0, 16383, ("127.0.0.1", 10000))]
+        expected = {"ch:{t0}:0": 13006, "ch:{t1}:1": 8943}
+        for keys, hits in ((["ch:{t0}:0"], ["ch:{t0}:0"]),
+                           (list(expected), ["ch:{t1}:1"] * 2)):
+            client.keys.return_value = keys
+            client.execute_command.return_value = {"total_results": len(hits), "results": [{"id": k} for k in hits]}
+            with self.assertRaises(AssertionError):
+                chaos.check_seed_hashes([(10000, client)], expected)
+
+    def test_multimodule_inventory_rejects_matching_but_incomplete_sets(self):
+        keys = set()
+        for offset in (0, 250, 500):
+            for n in range(250):
+                if n and n % 7 == 0:
+                    keys.remove(f"mmj:{offset + n - 1}")
+                else:
+                    keys.add(f"mmj:{offset + n}")
+        keys.remove("mmj:0")
+        client = Mock()
+        client.cmd.return_value = [len(keys), *keys]
+        with patch.object(ha, "scan_prefix", return_value=keys), self.assertRaisesRegex(AssertionError, "mmj:0"):
+            ha.check_multimodule_inventory(client, "missing JSON")
+
     def test_bitmap_worker_handshake_and_zero_activity_fail(self):
         errors, stop, work = [], threading.Event(), Mock()
         with patch.object(bitmap.socket, "create_connection") as open_socket, \

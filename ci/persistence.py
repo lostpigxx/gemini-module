@@ -1,12 +1,41 @@
 """Assert completion and child status before comparing digests or restarting a server."""
+from pathlib import Path
 import socket
 import threading
 import time
 
 
-def rewrite_aof(client, timeout, *, snapshot=False):
+class RedisPersistence:
+    """Use raw start replies on a dedicated, decoded redis-py test client."""
+    def __init__(self, client):
+        self.client = client
+        # redis-py can convert any non-error reply (even PONG) to True.
+        for command in ("BGSAVE", "BGREWRITEAOF"):
+            client.set_response_callback(command, lambda reply, **kwargs: reply)
+
+    def cmd(self, *args):
+        return self.client.execute_command(*args)
+
+
+def active_rdb_base(directory):
+    folder = Path(directory) / "appendonlydir"
+    manifest = (folder / "appendonly.aof.manifest").read_text()
+    bases = []
+    for line in manifest.splitlines():
+        fields = line.split()
+        if len(fields) >= 6 and fields[0] == "file" and fields[4:6] == ["type", "b"]:
+            bases.append(folder / fields[1])
+    if len(bases) != 1 or bases[0].suffix != ".rdb" or not bases[0].stat().st_size:
+        raise AssertionError(f"Expected one nonempty active RDB base: {manifest}")
+    return bases[0]
+
+
+def rewrite_aof(client, timeout, *, snapshot=False, rdb_dir=None):
     """Require this request to start and finish its own rewrite within one budget."""
-    return wait_persistence(client, "aof", timeout, rewrite=True, snapshot=snapshot)
+    before = active_rdb_base(rdb_dir) if rdb_dir is not None else None
+    wait_persistence(client, "aof", timeout, rewrite=True, snapshot=snapshot)
+    if before is not None and active_rdb_base(rdb_dir) == before:
+        raise AssertionError(f"AOF rewrite did not replace {before}")
 
 
 def bgsave(client, timeout, *, defer=False, previous=None):
@@ -62,7 +91,10 @@ def wait_persistence(client, kind, timeout, *, rewrite=False, snapshot=False, sa
             require_ok("CONFIG", "SET", setting, 0)
         while time.monotonic() < deadline:
             raw = client.cmd("INFO", "persistence")
-            info = dict(line.split(":", 1) for line in raw.splitlines() if ":" in line)
+            if isinstance(raw, dict):
+                info = {name: str(value) for name, value in raw.items()}
+            else:
+                info = dict(line.split(":", 1) for line in raw.splitlines() if ":" in line)
             if info[running] == "0" and (kind != "aof" or info["aof_rewrite_scheduled"] == "0"):
                 if info[status] != "ok":
                     raise AssertionError(f"{status} failed: {info}")

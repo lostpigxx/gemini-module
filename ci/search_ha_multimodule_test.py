@@ -17,6 +17,8 @@ Verifies:
        -> 100% parity between live DB keys and FT.SEARCH / FT.INFO.
 """
 
+from __future__ import annotations
+
 from contextlib import contextmanager
 import json
 import os
@@ -30,7 +32,7 @@ import tempfile
 import threading
 import time
 
-from persistence import wait_persistence
+from persistence import bgsave, rewrite_aof
 
 
 class RespError(Exception):
@@ -180,13 +182,6 @@ def stop_redis(proc: subprocess.Popen | None) -> None:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-
-
-def wait_bgsave_done(c: RespClient, prev_lastsave: int, timeout: float = 15.0) -> int:
-    wait_persistence(c, "rdb", timeout)
-    saved = int(c.cmd("LASTSAVE"))
-    assert saved >= prev_lastsave
-    return saved
 
 
 def test_psync_and_live_replication(json_so: str, search_so: str, workdir: str) -> None:
@@ -361,8 +356,7 @@ def test_aof_rewrite_and_replay(json_so: str, search_so: str, workdir: str) -> N
             c.cmd("JSON.SET", f"aj:{i}", "$", json.dumps({"title": f"aofjson ajtok{i}", "cat": f"t{i % 4}"}))
 
         # Trigger BGREWRITEAOF (writes RDB preamble including aux_save2)
-        c.cmd("BGREWRITEAOF")
-        wait_persistence(c, "aof", 15)
+        rewrite_aof(c, 15, rdb_dir=aof_dir)
 
         # Post-rewrite incremental AOF mutations: FT.DEL (deletes underlying key) + updates + new docs
         for i in range(10):
@@ -442,6 +436,21 @@ def test_aof_rewrite_and_replay(json_so: str, search_so: str, workdir: str) -> N
         stop_redis(proc2)
 
 
+def check_multimodule_inventory(c, label):
+    # Every seventh step deletes the preceding pair instead of creating one.
+    # Derive the expected IDs independently of SCAN and the search index.
+    ids = {wid * 250 + n for wid in range(3) for n in range(250)
+           if (n == 0 or n % 7) and (n + 1) % 7}
+    assert len(ids) == 540
+    for prefix, index in (("mmj:", "mm_j"), ("mmh:", "mm_h")):
+        expected = {f"{prefix}{i}" for i in ids}
+        actual = scan_prefix(c, prefix + "*")
+        assert actual == expected, (label, index, expected - actual, actual - expected)
+        hits = c.cmd("FT.SEARCH", index, "*", "NOCONTENT", "LIMIT", 0, len(expected))
+        assert hits[0] == len(hits) - 1 == len(expected) and set(hits[1:]) == expected, (
+            label, index, hits[0], expected - set(hits[1:]), set(hits[1:]) - expected)
+
+
 def test_multimodule_load_order_and_concurrent_bgsave(json_so: str, search_so: str, workdir: str) -> None:
     print("[3/3] Testing multi-module load-order independence & concurrent ON JSON + BGSAVE...")
     orders = [
@@ -469,69 +478,61 @@ def test_multimodule_load_order_and_concurrent_bgsave(json_so: str, search_so: s
                 "SCHEMA", "title", "TEXT", "cat", "TAG",
             ) == "OK"
 
-            stop_ev = threading.Event()
             errors: list[str] = []
+            expected_saves = None
+
+            def start_snapshot():
+                nonlocal expected_saves
+                expected_saves = bgsave(c, 15, defer=True, previous=expected_saves)
+
+            # Start each child between batches. A fast writer must not finish
+            # all its work before the second and third snapshots start.
+            writers = threading.Barrier(3, action=start_snapshot, timeout=20)
 
             def writer_worker(wid: int) -> None:
-                wc = RespClient("127.0.0.1", port, timeout=15.0)
+                wc = None
                 try:
-                    n = 0
-                    while not stop_ev.is_set() and n < 250:
+                    wc = RespClient("127.0.0.1", port, timeout=15.0)
+                    for n in range(250):
+                        if n in (1, 84, 167):
+                            writers.wait()
                         k_idx = (wid * 250) + n
                         if n % 7 == 0 and n > 0:
-                            wc.cmd("JSON.DEL", f"mmj:{k_idx - 1}", "$")
-                            wc.cmd("DEL", f"mmh:{k_idx - 1}")
+                            assert wc.cmd("JSON.DEL", f"mmj:{k_idx - 1}", "$") == 1, k_idx
+                            assert wc.cmd("DEL", f"mmh:{k_idx - 1}") == 1, k_idx
                         else:
-                            wc.cmd(
+                            assert wc.cmd(
                                 "JSON.SET", f"mmj:{k_idx}", "$",
                                 json.dumps({
                                     "title": f"concurrent json doc{k_idx}",
                                     "cat": f"c{k_idx % 8}",
                                     "score": k_idx,
                                 }),
-                            )
-                            wc.cmd(
+                            ) == "OK", k_idx
+                            assert wc.cmd(
                                 "HSET", f"mmh:{k_idx}",
                                 "title", f"concurrent hash doc{k_idx}",
                                 "cat", f"c{k_idx % 8}",
-                            )
-                        n += 1
+                            ) == 2, k_idx
                 except Exception as exc:
-                    errors.append(f"writer {wid}: {exc}")
+                    errors.append(f"writer {wid}: {exc!r}")
+                    writers.abort()
                 finally:
-                    wc.close()
+                    if wc is not None:
+                        wc.close()
 
             threads = [threading.Thread(target=writer_worker, args=(w,)) for w in range(3)]
             for t in threads:
                 t.start()
 
-            # Trigger 3 BGSAVEs while writers are actively mutating ON JSON + ON HASH keys
-            for _ in range(3):
-                prev_ls = int(c.cmd("LASTSAVE"))
-                try:
-                    c.cmd("BGSAVE")
-                except RespError as e:
-                    if "already in progress" not in str(e):
-                        raise
-                wait_bgsave_done(c, prev_ls)
-                time.sleep(0.05)
-
             for t in threads:
                 t.join(timeout=20.0)
                 assert not t.is_alive(), f"Stuck writer: {t.name}"
-            stop_ev.set()
             assert not errors, f"[{label}] concurrent writer errors: {errors}"
 
-            # Final BGSAVE to snapshot final state cleanly
-            prev_ls = int(c.cmd("LASTSAVE"))
-            c.cmd("BGSAVE")
-            wait_bgsave_done(c, prev_ls)
-
-            pre_j_keys = scan_prefix(c, "mmj:*")
-            pre_h_keys = scan_prefix(c, "mmh:*")
-            assert len(pre_j_keys) > 400 and len(pre_h_keys) > 400
-            assert c.cmd("FT.SEARCH", "mm_j", "*", "LIMIT", "0", "0") == [len(pre_j_keys)]
-            assert c.cmd("FT.SEARCH", "mm_h", "*", "LIMIT", "0", "0") == [len(pre_h_keys)]
+            assert expected_saves is not None
+            bgsave(c, 15, previous=expected_saves)
+            check_multimodule_inventory(c, f"{label} before restart")
 
             c.close()
             c = None
@@ -542,23 +543,8 @@ def test_multimodule_load_order_and_concurrent_bgsave(json_so: str, search_so: s
             proc = start_redis(port, restart_mods, d)
             c = RespClient("127.0.0.1", port)
 
-            post_j_keys = scan_prefix(c, "mmj:*")
-            post_h_keys = scan_prefix(c, "mmh:*")
-            assert post_j_keys == pre_j_keys, f"[{label}] JSON key count mismatch after RDB restart"
-            assert post_h_keys == pre_h_keys, f"[{label}] HASH key count mismatch after RDB restart"
-
-            j_res = c.cmd("FT.SEARCH", "mm_j", "*", "NOCONTENT", "LIMIT", "0", "2000")
-            h_res = c.cmd("FT.SEARCH", "mm_h", "*", "NOCONTENT", "LIMIT", "0", "2000")
-            assert j_res[0] == len(post_j_keys) and set(j_res[1:]) == post_j_keys, (
-                f"[{label}] ON JSON index mismatch after reverse-order RDB restart"
-            )
-            assert h_res[0] == len(post_h_keys) and set(h_res[1:]) == post_h_keys, (
-                f"[{label}] ON HASH index mismatch after reverse-order RDB restart"
-            )
-            print(
-                f"  PASS: [{label} -> reverse restart] JSON={len(post_j_keys)}, "
-                f"HASH={len(post_h_keys)} docs 100% consistent across concurrent BGSAVE + RDB restart"
-            )
+            check_multimodule_inventory(c, f"{label} after restart")
+            print(f"  PASS: [{label} -> reverse restart] JSON=540, HASH=540, exact key and index sets")
         finally:
             if c:
                 c.close()
