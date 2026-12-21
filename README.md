@@ -2,7 +2,7 @@
 
 > **Release `v1.5.2`** (six modules) · **`gemini-ratelimit` is unreleased** · Target: **Redis 7** (7.2.11) & **Valkey 9** (9.0.5 / 9.1.1) · C++20 · [Changelog](CHANGELOG.md)
 
-A collection of eight native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`), and a Native Delayed / Priority / DAG Task Queue (`gemini-queue`). Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
+A collection of nine native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`), a Native Delayed / Priority / DAG Task Queue (`gemini-queue`), and conflict-free replicated data types for multi-active deployments (`gemini-crdt`). Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
 
 ## Modules
 
@@ -16,6 +16,7 @@ A collection of eight native **Redis 7 & Valkey 9** modules built from scratch i
 | **gemini-graph** | `gemini_graph.so` | Clean-room Bi-Temporal Property Graph (`G.*`) with Subgraph, ShortestPath & PPR for AI Agents | [Commands](modules/gemini-graph/README.md) · [Design](modules/gemini-graph/DESIGN.md) |
 | **gemini-ratelimit** | `gemini_ratelimit.so` | AI Gateway Composite Rate Limiter & Quota Engine (`RL.*`) with GCRA, Token Bucket (Debt), Sliding Window & Concurrency Leases | [Commands](modules/gemini-ratelimit/README.md) · [Design](modules/gemini-ratelimit/DESIGN.md) |
 | **gemini-queue** | `gemini_queue.so` | Native Delayed, Priority & DAG Task Queue (`Q.*`) with Visibility Leases, Exp Backoff, Dedup, DLQ & Zero-Polling Blocking Dequeue | [Commands](modules/gemini-queue/README.md) · [Design](modules/gemini-queue/DESIGN.md) |
+| **gemini-crdt** | `gemini_crdt.so` | Conflict-free replicated data types (`CRDT.*`): PN-Counter, OR-Set, LWW/MV-Register, OR-Map with delta synchronization and an example cross-site syncer | [Commands](modules/gemini-crdt/README.md) · [Design](doc/gemini-crdt/crdt-design.md) |
 
 ### gemini-bloom — Probabilistic Data Structures
 
@@ -82,6 +83,14 @@ Clean-room C++20 native task queue engine (`Q.*` command suite) in `gemini_queue
 - **DAG orchestration** uses a hash set of unresolved dependencies and propagates `ON_DEP_FAIL` policies iteratively. Dead-letter replay restores unfinished dependencies by default and checks current deduplication ownership.
 - **Persistence and operations** include `GmQueue--` RDB snapshots (`GMQU` v2 with v1 reads), internal chunked AOF rewrite, deterministic replication, Cluster migration, `CONFIG`, and `INFO GeminiQueue`. [Upgrade replicas first](modules/gemini-queue/README.md#persistence-and-upgrades).
 
+### gemini-crdt — Multi-Active Conflict-Free Replicated Data Types
+
+Delta-state CRDTs (`CRDT.*` command suite) in `gemini_crdt.so`. Every site accepts writes locally; sites converge by exchanging deltas, without changes to the server's replication protocol:
+
+- **Five Types**: PN-Counter (values beyond `int64` as RESP3 big numbers), add-wins OR-Set, LWW-Register on a hybrid logical clock, MV-Register, and OR-Map with register and counter fields; `CRDT.CLEAR` for observed removes of a whole key.
+- **Delta Synchronization**: `CRDT.CONTEXT` / `CRDT.DELTA` / `CRDT.MERGE` with per-writer dots, `CRDTSTALE` protection against deltas computed for a deleted and re-created key, key-name binding (`CRDTKEY` after `RENAME` / `COPY` / `RESTORE` under another name), causal-stability tombstone collection, and an operator floor for decommissioned sites (`CRDT.GC key FLOOR ctx`).
+- **Persistence & Operations**: `GmCRDT---` RDB (interchangeable between Redis 7.2.11 and Valkey 9), 64 KiB chunked AOF rewrite (`CRDT.LOADCHUNK`), deterministic replication of event deltas, Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`), `DEBUG DIGEST`, `KeySpecs`, `@crdt` / `@crdt-sync` ACL categories where supported, native `CONFIG` (`GeminiCRDT.*`), `INFO GeminiCRDT`, and a standard-library Python syncer (`examples/crdt_syncer`) with direct and HTTP transports and cluster routing.
+
 ---
 
 ## Benchmarks
@@ -115,7 +124,7 @@ cmake -B build
 cmake --build build --parallel
 ```
 
-Outputs: `build/gemini_bloom.so`, `build/gemini_json.so`, `build/gemini_search.so`, `build/gemini_bitmap.so`, `build/gemini_timeseries.so`, `build/gemini_graph.so`, `build/gemini_ratelimit.so`.
+Outputs: `build/gemini_bloom.so`, `build/gemini_json.so`, `build/gemini_search.so`, `build/gemini_bitmap.so`, `build/gemini_timeseries.so`, `build/gemini_graph.so`, `build/gemini_ratelimit.so`, `build/gemini_queue.so`, `build/gemini_crdt.so`.
 
 <details>
 <summary>Sanitizer builds (ASan / UBSan / TSan)</summary>

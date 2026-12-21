@@ -14,6 +14,8 @@
 | [benchmarks/head_to_head_report.md](benchmarks/head_to_head_report.md) | 选型 / 性能评估 | `gemini-module` vs Valkey Bundle 9.0.5 / RedisBloom / Redis Native 容器实测对比与 SVG 图表 |
 | [soak/full-stack-soak-design.md](soak/full-stack-soak-design.md) | QA / 稳定性测试 | 全栈多模块长稳压测框架设计（现已扩展至 6 模块，最新运行命令见 [ci/README.md](../ci/README.md)） |
 | [gemini-search/cluster-scatter-gather-design.md](gemini-search/cluster-scatter-gather-design.md) | Search 开发者 | `gemini-search` Redis Cluster 分布式 Scatter-Gather / Map-Reduce / 容错架构 RFC（Phases 66–72） |
+| [gemini-crdt/crdt-design.md](gemini-crdt/crdt-design.md) | CRDT 开发者 / 架构师 | `gemini-crdt` 多活无冲突复制数据类型模块设计 RFC（数据类型、增量同步协议、墓碑回收、编码与复制、测试计划） |
+| [gemini-crdt/crdt-writer-reclamation-rfc.md](gemini-crdt/crdt-writer-reclamation-rfc.md) | CRDT 开发者 / 架构师 | `gemini-crdt` `GMCD` v2 写入者回收设计 RFC（两阶段代际折叠协议、半格论证与编码/运维约束） |
 
 ### 各模块命令与设计文档
 
@@ -26,6 +28,7 @@
 | `gemini-timeseries` (`gemini_timeseries.so`) | [README](../modules/gemini-timeseries/README.md) | [DESIGN](../modules/gemini-timeseries/DESIGN.md) |
 | `gemini-graph` (`gemini_graph.so`) | [README](../modules/gemini-graph/README.md) | [DESIGN](../modules/gemini-graph/DESIGN.md) |
 | `gemini-ratelimit` (`gemini_ratelimit.so`) | [README](../modules/gemini-ratelimit/README.md) | [DESIGN](../modules/gemini-ratelimit/DESIGN.md) |
+| `gemini-crdt` (`gemini_crdt.so`) | [README](../modules/gemini-crdt/README.md) | [DESIGN](../modules/gemini-crdt/DESIGN.md) · [设计 RFC](gemini-crdt/crdt-design.md) |
 
 ---
 

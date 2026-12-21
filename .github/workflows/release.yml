@@ -70,7 +70,7 @@ jobs:
           cmake -B build -DCMAKE_BUILD_TYPE=Release ${extra_flags}
           workers=$(nproc || sysctl -n hw.ncpu)
           cmake --build build -j"$workers" --target gemini_bloom gemini_json gemini_search gemini_bitmap \
-            gemini_timeseries gemini_graph gemini_ratelimit gemini_queue
+            gemini_timeseries gemini_graph gemini_ratelimit gemini_queue gemini_crdt
 
       - name: Package tarball
         env:
@@ -79,7 +79,7 @@ jobs:
         run: |
           pkg="gemini-module-${TAG}-${ARTIFACT}"
           mkdir -p "dist/${pkg}"
-          for module in bloom json search bitmap timeseries graph ratelimit queue; do
+          for module in bloom json search bitmap timeseries graph ratelimit queue crdt; do
             test -s "build/gemini_${module}.so"
             cp "build/gemini_${module}.so" "dist/${pkg}/"
           done

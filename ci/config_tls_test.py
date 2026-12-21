@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Integration test for:
-  1. Native Redis 7 / Valkey 9 CONFIG GET / SET / REWRITE across all eight modules.
+  1. Native Redis 7 / Valkey 9 CONFIG GET / SET / REWRITE across all nine modules.
   2. Cluster RPC mTLS on a three-node Redis 7 / Valkey 9 Cluster.
 
 Usage:
@@ -73,9 +73,9 @@ def test_json_rejects_positional_mode(json_so: str) -> None:
 
 
 def test_native_config_rewrite(
-    bloom_so: str, json_so: str, search_so: str, bitmap_so: str, ts_so: str, graph_so: str, rl_so: str, queue_so: str
+    bloom_so: str, json_so: str, search_so: str, bitmap_so: str, ts_so: str, graph_so: str, rl_so: str, queue_so: str, crdt_so: str
 ) -> None:
-    print("=== [1/2] Native CONFIG GET / SET / CONFIG REWRITE across all 8 modules ===")
+    print("=== [1/2] Native CONFIG GET / SET / CONFIG REWRITE across all 9 modules ===")
     workdir = tempfile.mkdtemp(prefix="gemini_cfg_rewrite_")
     conf_path = os.path.join(workdir, "redis.conf")
     port = find_free_port()
@@ -95,6 +95,8 @@ def test_native_config_rewrite(
             f"loadmodule {os.path.abspath(graph_so)}\n"
             f"loadmodule {os.path.abspath(rl_so)}\n"
             f"loadmodule {os.path.abspath(queue_so)}\n"
+            f"loadmodule {os.path.abspath(crdt_so)}\n"
+            f"GeminiCRDT.site-id cfgtest\n"
         )
 
     srv = server_bin()
@@ -103,7 +105,7 @@ def test_native_config_rewrite(
         proc = subprocess.Popen([srv, conf_path])
         r = wait_ping(port, proc)
 
-        # Verify all 8 module namespaces are exposed via native CONFIG GET
+        # Verify all 9 module namespaces are exposed via native CONFIG GET
         bf_cfg = r.config_get("GeminiBloom.*")
         js_cfg = r.config_get("GeminiJSON.*")
         bm_cfg = r.config_get("GeminiBitmap.*")
@@ -112,6 +114,7 @@ def test_native_config_rewrite(
         gr_cfg = r.config_get("GeminiGraph.*")
         rl_cfg = r.config_get("GeminiRateLimit.*")
         q_cfg = r.config_get("GeminiQueue.*")
+        crdt_cfg = r.config_get("GeminiCRDT.*")
         assert "GeminiBloom.bf-initial-size" in bf_cfg, bf_cfg
         assert "GeminiJSON.compat-mode" in js_cfg, js_cfg
         assert "GeminiBitmap.aof-chunk-bytes" in bm_cfg, bm_cfg
@@ -126,6 +129,11 @@ def test_native_config_rewrite(
         assert "GeminiRateLimit.default-lease-ttl-ms" in rl_cfg, rl_cfg
         assert "GeminiQueue.max-jobs-per-key" in q_cfg, q_cfg
         assert "GeminiQueue.tick-interval-ms" in q_cfg, q_cfg
+        assert crdt_cfg.get("GeminiCRDT.site-id") == "cfgtest", crdt_cfg
+        assert "GeminiCRDT.max-clock-drift-ms" in crdt_cfg, crdt_cfg
+        assert "GeminiCRDT.auto-gc" in crdt_cfg, crdt_cfg
+        assert "GeminiCRDT.max-tombstones" in crdt_cfg, crdt_cfg
+        assert "GeminiCRDT.writer-compact-threshold" in crdt_cfg, crdt_cfg
 
         # Mutate configs via native CONFIG SET
         r.config_set("GeminiBloom.bf-initial-size", "512")
@@ -145,6 +153,10 @@ def test_native_config_rewrite(
         r.config_set("GeminiRateLimit.default-lease-ttl-ms", "45000")
         r.config_set("GeminiQueue.max-jobs-per-key", "50000")
         r.config_set("GeminiQueue.tick-interval-ms", "100")
+        r.config_set("GeminiCRDT.max-clock-drift-ms", "12000")
+        r.config_set("GeminiCRDT.auto-gc", "no")
+        r.config_set("GeminiCRDT.max-tombstones", "2048")
+        r.config_set("GeminiCRDT.writer-compact-threshold", "128")
 
         # Verify FT.CONFIG reflects CONFIG SET immediately
         ft_to = r.execute_command("FT.CONFIG", "GET", "TIMEOUT")
@@ -153,7 +165,7 @@ def test_native_config_rewrite(
         assert ft_sc == [["DEFAULT_SCORER", "TFIDF"]], f"FT.CONFIG scorer out of sync: {ft_sc}"
 
         # Verify immutable configs reject runtime CONFIG SET
-        for imm in ("GeminiJSON.compat-mode", "GeminiSearch.cluster-tls-enabled"):
+        for imm in ("GeminiJSON.compat-mode", "GeminiSearch.cluster-tls-enabled", "GeminiCRDT.site-id"):
             try:
                 r.config_set(imm, "yes")
                 raise AssertionError(f"Expected immutable config {imm} to reject CONFIG SET")
@@ -185,8 +197,13 @@ def test_native_config_rewrite(
         assert r.config_get("GeminiRateLimit.default-lease-ttl-ms")["GeminiRateLimit.default-lease-ttl-ms"] == "45000"
         assert r.config_get("GeminiQueue.max-jobs-per-key")["GeminiQueue.max-jobs-per-key"] == "50000"
         assert r.config_get("GeminiQueue.tick-interval-ms")["GeminiQueue.tick-interval-ms"] == "100"
+        assert r.config_get("GeminiCRDT.site-id")["GeminiCRDT.site-id"] == "cfgtest"
+        assert r.config_get("GeminiCRDT.max-clock-drift-ms")["GeminiCRDT.max-clock-drift-ms"] == "12000"
+        assert r.config_get("GeminiCRDT.auto-gc")["GeminiCRDT.auto-gc"] == "no"
+        assert r.config_get("GeminiCRDT.max-tombstones")["GeminiCRDT.max-tombstones"] == "2048"
+        assert r.config_get("GeminiCRDT.writer-compact-threshold")["GeminiCRDT.writer-compact-threshold"] == "128"
         r.close()
-        print("  PASS: Native CONFIG GET/SET/REWRITE verified across all 8 modules")
+        print("  PASS: Native CONFIG GET/SET/REWRITE verified across all 9 modules")
     finally:
         stop_proc(proc)
         shutil.rmtree(workdir, ignore_errors=True)
@@ -352,14 +369,15 @@ def main() -> int:
     graph_so = sys.argv[6] if len(sys.argv) > 6 else "./build/gemini_graph.so"
     rl_so = sys.argv[7] if len(sys.argv) > 7 else "./build/gemini_ratelimit.so"
     queue_so = sys.argv[8] if len(sys.argv) > 8 else "./build/gemini_queue.so"
+    crdt_so = sys.argv[9] if len(sys.argv) > 9 else "./build/gemini_crdt.so"
 
-    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, queue_so):
+    for p in (bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, queue_so, crdt_so):
         if not os.path.exists(p):
             print(f"ERROR: module not found: {p}", file=sys.stderr)
             return 1
 
     test_json_rejects_positional_mode(json_so)
-    test_native_config_rewrite(bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, queue_so)
+    test_native_config_rewrite(bloom_so, json_so, search_so, bitmap_so, ts_so, graph_so, rl_so, queue_so, crdt_so)
     test_cluster_rpc_loopback(search_so)
     test_cluster_rpc_mtls(search_so)
     print("\nAll native CONFIG & Cluster RPC mTLS tests PASSED!")

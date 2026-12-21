@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Unified benchmark runner for all 8 gemini-module modules:
-# gemini-bloom, gemini-json, gemini-search, gemini-bitmap, gemini-timeseries, gemini-graph, gemini-ratelimit, and gemini-queue.
+# Unified benchmark runner for all 9 gemini-module modules:
+# gemini-bloom, gemini-json, gemini-search, gemini-bitmap, gemini-timeseries, gemini-graph, gemini-ratelimit, gemini-queue, and gemini-crdt.
 #
 # Usage:
-#   bash ci/run_benchmarks.sh [--build-dir build_bench] [--out report.md] [bloom|json|search|bitmap|timeseries|graph|ratelimit|queue ...]
+#   bash ci/run_benchmarks.sh [--build-dir build_bench] [--out report.md] [bloom|json|search|bitmap|timeseries|graph|ratelimit|queue|crdt ...]
 set -euo pipefail
 
 BUILD_DIR="${BUILD_DIR:-build}"
@@ -20,12 +20,12 @@ while [ $# -gt 0 ]; do
       OUT_FILE="$2"
       shift 2
       ;;
-    bloom|json|search|bitmap|timeseries|graph|ratelimit|queue)
+    bloom|json|search|bitmap|timeseries|graph|ratelimit|queue|crdt)
       TARGETS+=("$1")
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--build-dir DIR] [--out FILE.md] [bloom|json|search|bitmap|timeseries|graph|ratelimit|queue ...]"
+      echo "Usage: $0 [--build-dir DIR] [--out FILE.md] [bloom|json|search|bitmap|timeseries|graph|ratelimit|queue|crdt ...]"
       exit 0
       ;;
     *)
@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ ${#TARGETS[@]} -eq 0 ]; then
-  TARGETS=(bloom json search bitmap timeseries graph ratelimit queue)
+  TARGETS=(bloom json search bitmap timeseries graph ratelimit queue crdt)
 fi
 
 NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
