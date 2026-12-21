@@ -5,7 +5,7 @@
 | 编号 | 事项 | 类别 | 状态 |
 |---|---|---|---|
 | 1 | 同步器的 Kafka 与 NATS 传输 | 功能 | 待实现 |
-| 2 | Valkey 9 在线槽迁移 | 功能 | 待实现 |
+| 2 | Valkey 9 在线槽迁移 | 功能 | 已完成 |
 | 3 | 写入者回收 | 语义改动，需先设计 | 待设计 |
 | 4 | 信任边界加固 | 安全 | 已完成 |
 | 5 | 尚未验证的部分 | 验证 | 进行中 |
@@ -26,23 +26,15 @@
 - 在测试中注入消息重复、乱序、丢失与代理重启，结论不变。
 - 未安装客户端库时，现有同步器测试全部通过。
 
-## 2. Valkey 9 在线槽迁移
+## 2. Valkey 9 在线槽迁移（已完成）
 
-**现状。** 首版不支持 `CLUSTER MIGRATESLOTS`。模块没有声明支持在线槽迁移，Valkey 9.0.x / 9.1.x 在发送任何数据之前以 `ERR The module GeminiCRDT does not support atomic slot migrations...` 拒绝迁移。Valkey 检查的是已加载的全部模块，因此加载本模块后，该节点的所有槽（包括没有 CRDT 键的槽）都不能在线迁移；基于 `MIGRATE` 的槽迁移不受影响。按 Valkey 源码（`src/cluster_migrateslots.c`），迁移快照由 AOF 重写回调生成命令流，本模块的 AOF 重写输出为 `CRDT.LOADCHUNK`，而该命令只在加载 AOF 期间接受（设计 7.2 节）。
+**已落地改动。**
 
-**需要完成的工作。**
+- 通过 `ValkeyModule_OnLoad` 加载时声明 `VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION`（`1 << 5`），并订阅 `ValkeyModuleEvent_AtomicSlotMigration`（`19`），在槽导入中止或完成时按槽范围清理分块暂存区（Redis 7 入口 `RedisModule_OnLoad` 不启用该选项与事件）。
+- `CRDT.LOADCHUNK` 仅在 AOF 加载（`REDISMODULE_CTX_FLAGS_LOADING`）、Valkey 9 槽导入客户端（`VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT`）或主从复制链路（`REDISMODULE_CTX_FLAGS_REPLICATED`）下接受；普通客户端调用仍返回 `ERR CRDT.LOADCHUNK is only accepted while loading`。在非加载态下通过 `RedisModule_ReplicateVerbatim` 传播到目标节点 AOF 与从节点。
+- 经 `CRDT.LOADCHUNK` 解码创建的对象 `own` 为空，目标节点首次本地写入自动分配新写入者；槽导入流式增量阶段因携带 `REPLICATED` 标志不会在目标端独立触发 GC。
 
-- 对照 Valkey 源码确认目标节点接收迁移快照时的执行上下文（上下文标志、服务端事件），据此设计 `CRDT.LOADCHUNK` 在槽导入期间的接受条件。普通客户端调用 `CRDT.LOADCHUNK` 仍须拒绝，不能为此放宽加载限制。
-- 保证经迁移创建的对象不带有效的本地写入者，目标节点上的第一次本地写入生成新写入者（设计 3.1 节）。
-- 处理迁移中途取消或失败：目标节点上不残留分块未完整的键，源节点数据不变。
-- 确认目标节点的从节点与 AOF 得到与目标主节点一致的状态。
-- 上述各点满足后再在模块选项中声明支持在线槽迁移。
-
-**验收方法。**
-
-- `ci/crdt_atomic_slot_migration_test.py` 走到服务端接受迁移的分支并输出 `RESULT: SUPPORTED`：迁移后目标端每个键的读取结果与 `DEBUG DIGEST-VALUE` 等于源端，键名绑定检查为 ok，写入者数不变；目标端的下一次写入使该键写入者数加一，`INFO GeminiCRDT` 的 `writers_created` 加一。
-- 测试集包含需要拆成多个 `CRDT.LOADCHUNK` 的大集合，以及迁移中途取消的场景。
-- 在 Valkey 9.0.x 与 9.1.x 上通过；普通客户端执行 `CRDT.LOADCHUNK` 仍返回 `ERR CRDT.LOADCHUNK is only accepted while loading`。
+**验收结果。** `ci/crdt_atomic_slot_migration_test.py` 在 **Valkey 9.0.5** 与 **Valkey 9.1.1** 上均输出 `RESULT: SUPPORTED`，覆盖多块大集合迁移、目标主/从节点 `DEBUG DIGEST-VALUE` 一致、普通客户端 `CRDT.LOADCHUNK` 拒绝、新写入者分配及目标节点关闭 RDB 前导下的 AOF 重启回放。
 
 ## 3. 写入者回收
 

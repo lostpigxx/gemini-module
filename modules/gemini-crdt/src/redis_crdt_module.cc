@@ -5,6 +5,8 @@ extern "C" {
 #include <atomic>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "crdt_commands.h"
 #include "crdt_type.h"
@@ -68,6 +70,45 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/, uint64_t sube
 void OnRoleChangedEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t /*subevent*/, void* /*data*/) {
   // Entering or leaving the primary role starts a new epoch: every writer of the old epoch is retired.
   GetCrdtProcessState().epoch++;
+}
+
+// Valkey 9 atomic slot migration option & server event (valkeymodule.h).
+constexpr int kValkeyOptionHandleAtomicSlotMigration = 1 << 5;
+constexpr uint64_t kValkeyEventAtomicSlotMigrationId = 19;
+constexpr uint64_t kValkeySubeventAsmImportAborted = 2;
+constexpr uint64_t kValkeySubeventAsmImportCompleted = 4;
+
+struct ValkeySlotRangeCompat {
+  int start;
+  int end;
+};
+
+struct ValkeyAtomicSlotMigrationInfoV1 {
+  uint64_t version;
+  char job_name[REDISMODULE_NODE_ID_LEN + 1];
+  ValkeySlotRangeCompat* slot_ranges;
+  uint32_t num_slot_ranges;
+};
+
+void OnAtomicSlotMigrationEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/, uint64_t subevent, void* data) {
+  if (subevent != kValkeySubeventAsmImportAborted && subevent != kValkeySubeventAsmImportCompleted) return;
+  const auto* info = static_cast<const ValkeyAtomicSlotMigrationInfoV1*>(data);
+  size_t pending = 0;
+  if (info && info->version == 1 && info->slot_ranges && info->num_slot_ranges > 0) {
+    std::vector<std::pair<int, int>> ranges;
+    ranges.reserve(info->num_slot_ranges);
+    for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
+      ranges.emplace_back(info->slot_ranges[i].start, info->slot_ranges[i].end);
+    }
+    pending = ClearCrdtChunkStagingForSlotRanges(ranges.data(), ranges.size());
+  } else {
+    pending = ClearCrdtChunkStagingForSlotRanges(nullptr, 0);
+  }
+  if (pending > 0) {
+    GetCrdtMetrics().loadchunk_incomplete_keys.fetch_add(pending, std::memory_order_relaxed);
+    RedisModule_Log(ctx, "warning", "GeminiCRDT: %zu key(s) had incomplete CRDT.LOADCHUNK sequences at slot import end",
+                    pending);
+  }
 }
 
 void InfoFunc(RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
@@ -152,14 +193,14 @@ int RegisterConfigs(RedisModuleCtx* ctx) {
   return RedisModule_LoadConfigs(ctx);
 }
 
-}  // namespace
-
-extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int InitCrdtModule(RedisModuleCtx* ctx, bool is_valkey) {
   if (RedisModule_Init(ctx, "GeminiCRDT", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
     return REDISMODULE_ERR;
   }
   if (RedisModule_SetModuleOptions) {
-    RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+    int opts = REDISMODULE_OPTIONS_HANDLE_IO_ERRORS;
+    if (is_valkey) opts |= kValkeyOptionHandleAtomicSlotMigration;
+    RedisModule_SetModuleOptions(ctx, opts);
   }
   if (RegisterConfigs(ctx) != REDISMODULE_OK) {
     RedisModule_Log(ctx, "warning", "GeminiCRDT: invalid module configuration");
@@ -192,6 +233,10 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, OnLoadingEvent);
     RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_ReplicationRoleChanged, OnRoleChangedEvent);
+    if (is_valkey) {
+      RedisModuleEvent asm_ev = {kValkeyEventAtomicSlotMigrationId, 1};
+      RedisModule_SubscribeToServerEvent(ctx, asm_ev, OnAtomicSlotMigrationEvent);
+    }
   }
   if (RedisModule_RegisterInfoFunc) RedisModule_RegisterInfoFunc(ctx, InfoFunc);
 
@@ -204,6 +249,12 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
   return REDISMODULE_OK;
 }
 
-extern "C" int ValkeyModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  return RedisModule_OnLoad(ctx, argv, argc);
+}  // namespace
+
+extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+  return InitCrdtModule(ctx, false);
+}
+
+extern "C" int ValkeyModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+  return InitCrdtModule(ctx, true);
 }

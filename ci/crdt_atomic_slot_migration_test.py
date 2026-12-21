@@ -115,15 +115,22 @@ def main():
     workdir = tempfile.mkdtemp(prefix="gemini_crdt_asm_")
     procs, logs, clients = [], [], []
     try:
-        ports = [free_port(cluster=True) for _ in range(2)]
-        for p in ports:
-            proc, lf = start_server(bin_path, mod_path, p, workdir,
-                                    ["--cluster-enabled", "yes", "--cluster-config-file", "nodes_%d.conf" % p,
-                                     "--cluster-node-timeout", "5000", "--GeminiCRDT.site-id", "dc1"])
+        ports = [free_port(cluster=True) for _ in range(3)]
+        extra_per_node = [
+            ["--cluster-enabled", "yes", "--cluster-config-file", "nodes_%d.conf" % ports[0],
+             "--cluster-node-timeout", "5000", "--GeminiCRDT.site-id", "dc1"],
+            ["--cluster-enabled", "yes", "--cluster-config-file", "nodes_%d.conf" % ports[1],
+             "--cluster-node-timeout", "5000", "--GeminiCRDT.site-id", "dc1",
+             "--appendonly", "yes", "--aof-use-rdb-preamble", "no"],
+            ["--cluster-enabled", "yes", "--cluster-config-file", "nodes_%d.conf" % ports[2],
+             "--cluster-node-timeout", "5000", "--GeminiCRDT.site-id", "dc1"],
+        ]
+        for p, extra in zip(ports, extra_per_node):
+            proc, lf = start_server(bin_path, mod_path, p, workdir, extra)
             procs.append(proc)
             logs.append(lf)
         clients.extend(RespClient("127.0.0.1", p) for p in ports)
-        a, b = clients
+        a, b, b_rep = clients
         server = a.execute("INFO", "server").decode()
         version = [line for line in server.splitlines() if line.startswith(("valkey_version:", "redis_version:"))]
         print("server: %s" % ", ".join(version))
@@ -132,17 +139,26 @@ def main():
             return
 
         a.execute("CLUSTER", "MEET", "127.0.0.1", str(ports[1]))
+        a.execute("CLUSTER", "MEET", "127.0.0.1", str(ports[2]))
         a.execute("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
         deadline = time.time() + 20
         while time.time() < deadline:
-            if all("cluster_state:ok" in c.execute("CLUSTER", "INFO").decode() for c in (a, b)) and \
-                    len(b.execute("CLUSTER", "NODES").decode().splitlines()) == 2:
+            if all("cluster_state:ok" in c.execute("CLUSTER", "INFO").decode() for c in (a, b, b_rep)) and \
+                    len(b_rep.execute("CLUSTER", "NODES").decode().splitlines()) == 3:
                 break
             time.sleep(0.1)
         else:
             raise RuntimeError("cluster did not reach cluster_state:ok")
-        time.sleep(0.5)
         a_id, b_id = text(a.execute("CLUSTER", "MYID")), text(b.execute("CLUSTER", "MYID"))
+        b_rep.execute("CLUSTER", "REPLICATE", b_id)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if "master_link_status:up" in b_rep.execute("INFO", "replication").decode():
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("target replica did not sync with node B")
+        time.sleep(0.5)
         slot = cs.key_slot(TAG.encode())
 
         # Control: a slot holding only a plain string key.
@@ -172,18 +188,7 @@ def main():
             print("reply: (error) %s" % refused)
 
         if refused is not None:
-            assert "does not support atomic slot migration" in refused and "GeminiCRDT" in refused, refused
-            time.sleep(1.0)
-            assert slot_owner(a, slot) == a_id and slot_owner(b, slot) == a_id, "slot moved despite the error"
-            assert a.execute("CLUSTER", "COUNTKEYSINSLOT", slot) == nkeys
-            assert b.execute("CLUSTER", "COUNTKEYSINSLOT", slot) == 0
-            assert snapshot(a, readers) == before, "data on the source changed after a refused migration"
-            assert a.execute("CRDT.SET.ADD", TAG + ":set", "after-refusal") == 1
-            print("CLUSTER GETSLOTMIGRATIONS on node A: %r" % (a.execute("CLUSTER", "GETSLOTMIGRATIONS"),))
-            print("PASS: atomic slot migration refused with an explicit error; slot, keys and digests "
-                  "unchanged on the source, no key on the target")
-            print("RESULT: UNSUPPORTED (refused by the server before any data was sent)")
-            return
+            raise AssertionError("atomic slot migration was refused unexpectedly: %s" % refused)
 
         # The server accepted the migration: wait for ownership and keys to arrive on node B.
         deadline = time.time() + 60
@@ -203,12 +208,51 @@ def main():
             assert text(info["binding"]) == "ok", (k, info)
             assert int(info["writers"]) == writers_before[k], (k, info)
         print("PASS: values and DEBUG DIGEST-VALUE on the target equal the source")
+
+        # Verify target's replica received the migrated keys identically.
+        assert b.execute("WAIT", "1", "10000") == 1
+        b_rep.execute("READONLY")
+        rep_after = snapshot(b_rep, readers)
+        for k in readers:
+            assert rep_after[k] == before[k], "replica %s differs after migration" % k
+        print("PASS: target replica matches source values and DEBUG DIGEST-VALUE")
+
+        # Verify normal clients still cannot invoke CRDT.LOADCHUNK directly.
+        try:
+            b.execute("CRDT.LOADCHUNK", TAG + ":fake", "0", "1", b"bad")
+            raise AssertionError("normal client CRDT.LOADCHUNK was unexpectedly accepted")
+        except RespError as e:
+            assert "only accepted while loading" in e.message, e.message
+        print("PASS: normal client CRDT.LOADCHUNK is still rejected")
+
         created = int(info_field(b, "GeminiCRDT", "GeminiCRDT_writers_created"))
         k = TAG + ":set"
         assert b.execute("CRDT.SET.ADD", k, "after-migration") == 1
         assert int(crdt_info(b, k)["writers"]) == writers_before[k] + 1
         assert int(info_field(b, "GeminiCRDT", "GeminiCRDT_writers_created")) == created + 1
         print("PASS: the first write on the target allocates a new writer")
+
+        # Restart node B from its AOF (without RDB preamble) and verify persistence parity.
+        post_write = snapshot(b, readers)
+        b.close()
+        clients.remove(b)
+        procs[1].terminate()
+        procs[1].wait(timeout=10)
+        b_proc2, b_lf2 = start_server(bin_path, mod_path, ports[1], workdir, extra_per_node[1])
+        procs[1] = b_proc2
+        logs.append(b_lf2)
+        b2 = RespClient("127.0.0.1", ports[1])
+        clients.append(b2)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if "cluster_state:ok" in b2.execute("CLUSTER", "INFO").decode():
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("restarted target node B did not reach cluster_state:ok")
+        assert snapshot(b2, readers) == post_write, "target AOF replay after migration diverged"
+        assert int(info_field(b2, "GeminiCRDT", "GeminiCRDT_loadchunk_incomplete_keys")) == 0
+        print("PASS: target AOF replay preserves migrated keys and post-migration writes")
         print("RESULT: SUPPORTED")
     finally:
         for c in clients:

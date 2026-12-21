@@ -30,7 +30,7 @@
 4. **键名绑定**。对象保存创建时的库号与键名哈希。改名、复制、跨库移动或以其他键名恢复后，读取照常，写入与同步命令返回 `CRDTKEY`。
 5. **写入者与站点上限**。单键最多 1024 个站点、65536 个写入者。本地写、合并、增量提取与加载在超限时一律拒绝且不改变状态，已写入的状态因此总能重新加载。
 6. **持久化与复制**。RDB 保存完整状态；AOF 重写按 64 KiB 切分为 `CRDT.LOADCHUNK`，只在加载 AOF 期间接受。本地写以事件增量的 `CRDT.MERGE` 形式复制，从节点应用的点与主节点相同。
-7. **集群**。全部命令为单键命令并声明 KeySpecs。经 `MIGRATE` 的槽迁移保留完整状态与摘要。Valkey 9 的在线槽迁移（`CLUSTER MIGRATESLOTS`）在首版不支持：模块未声明支持，服务端在发送数据前拒绝迁移，键留在源节点（`ci/crdt_atomic_slot_migration_test.py`）。
+7. **集群**。全部命令为单键命令并声明 KeySpecs。经 `MIGRATE` 的槽迁移与 Valkey 9 在线原子槽迁移（`CLUSTER MIGRATESLOTS`）均保留完整状态、摘要、目标从节点与 AOF 状态，目标端首次写入生成新写入者（`ci/crdt_atomic_slot_migration_test.py`）。
 
 ## 4. 测试
 

@@ -110,19 +110,12 @@ synchronization commands only to the syncer user.
 - **AOF rewrite** with `aof-use-rdb-preamble no` emits `CRDT.LOADCHUNK` commands of at most 64 KiB.
 - **Replication** sends every local write as a `CRDT.MERGE` of its event delta (and collections as
   `CRDT.GC key FLOOR ctx`), so replicas apply exactly the same dots. Replicas reject local writes and external merges with `READONLY`.
-- **Cluster.** All commands are single-key with key specs. Classic resharding with `MIGRATE` preserves the state and
-  `DEBUG DIGEST-VALUE`; the next write on the target uses a new writer.
+- **Cluster.** All commands are single-key with key specs. Both classic `MIGRATE` resharding and Valkey 9 atomic slot
+  migration (`CLUSTER MIGRATESLOTS`) preserve state, `DEBUG DIGEST-VALUE`, replicas, and AOF; the next write on the
+  target allocates a new writer (`ci/crdt_atomic_slot_migration_test.py`, verified on Valkey 9.0.5 and 9.1.1).
 
-## Not supported in this release
+## Limits
 
-- **Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`).** The module does not declare support for atomic slot
-  migration, so Valkey 9.0.5 and 9.1.0 refuse the command with
-  `ERR The module GeminiCRDT does not support atomic slot migrations...` before any data is sent; keys stay on the
-  source (see `ci/crdt_atomic_slot_migration_test.py`). Valkey checks every loaded module, so once this module is
-  loaded no slot of that node can be migrated this way, including slots without CRDT keys. In the Valkey sources (`src/cluster_migrateslots.c`) the
-  migration snapshot is produced by the AOF rewrite callbacks, while `CRDT.LOADCHUNK` is accepted only while an AOF
-  is being loaded and objects created that way must not continue an existing writer. Supporting it needs a design
-  change and is left for a later release. Use classic `MIGRATE`-based resharding.
 - At most 1024 sites and 65536 writers per key. A write, merge or load that would exceed either limit is rejected
   and leaves the key unchanged.
 - Members and map fields are limited to 64 KiB, values to 16 MiB.

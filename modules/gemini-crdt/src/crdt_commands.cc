@@ -137,10 +137,32 @@ int ReplyCrdtErr(RedisModuleCtx* ctx, CrdtErr e, CrdtType key_type) {
   return RedisModule_ReplyWithError(ctx, "ERR internal CRDT error");
 }
 
+// Valkey 9 atomic slot migration context flag (valkeymodule.h, absent from Redis 7 redismodule.h).
+constexpr int kValkeyCtxFlagSlotImportClient = 1 << 25;
+
+uint16_t KeyHashSlot(std::string_view key) {
+  size_t s = key.find('{');
+  if (s != std::string_view::npos) {
+    size_t e = key.find('}', s + 1);
+    if (e != std::string_view::npos && e > s + 1) {
+      key = key.substr(s + 1, e - s - 1);
+    }
+  }
+  uint16_t crc = 0;
+  for (unsigned char c : key) {
+    crc ^= static_cast<uint16_t>(c) << 8;
+    for (int i = 0; i < 8; ++i) {
+      crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1) ^ 0x1021u) : static_cast<uint16_t>(crc << 1);
+    }
+  }
+  return static_cast<uint16_t>(crc & 0x3FFFu);
+}
+
 int Flags(RedisModuleCtx* ctx) { return RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0; }
 bool IsReplicaNode(int flags) { return (flags & REDISMODULE_CTX_FLAGS_SLAVE) != 0; }
 bool FromPrimaryOrLoading(int flags) {
-  return (flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING)) != 0;
+  return (flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING |
+                   kValkeyCtxFlagSlotImportClient)) != 0;
 }
 // True when this command may make primary-only decisions (local events, tombstone collection).
 bool ActsAsPrimary(int flags) { return !IsReplicaNode(flags) && !FromPrimaryOrLoading(flags); }
@@ -844,7 +866,10 @@ int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_AutoMemory(ctx);
   if (argc != 5) return RedisModule_WrongArity(ctx);
-  if ((Flags(ctx) & REDISMODULE_CTX_FLAGS_LOADING) == 0) return RedisModule_ReplyWithError(ctx, kErrLoadOnly);
+  int flags = Flags(ctx);
+  bool loading = (flags & REDISMODULE_CTX_FLAGS_LOADING) != 0;
+  bool replicated_or_import = (flags & (REDISMODULE_CTX_FLAGS_REPLICATED | kValkeyCtxFlagSlotImportClient)) != 0;
+  if (!loading && !replicated_or_import) return RedisModule_ReplyWithError(ctx, kErrLoadOnly);
   int64_t idx = 0, total = 0;
   if (!ParseI64(argv[2], &idx) || !ParseI64(argv[3], &total)) return RedisModule_ReplyWithError(ctx, kErrNotInteger);
   if (total < 1 || idx < 0 || idx >= total) return RedisModule_ReplyWithError(ctx, kErrChunkIndex);
@@ -865,7 +890,10 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   it->second.buffer.append(chunk.data(), chunk.size());
   it->second.next_idx++;
   GetCrdtMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
-  if (it->second.next_idx < total) return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  if (it->second.next_idx < total) {
+    if (!loading && replicated_or_import) RedisModule_ReplicateVerbatim(ctx);
+    return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  }
 
   std::string payload = std::move(it->second.buffer);
   staging.erase(it);
@@ -885,6 +913,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return REDISMODULE_OK;
   }
   RedisModule_ModuleTypeSetValue(key.key, CrdtModuleType, obj);
+  if (!loading && replicated_or_import) RedisModule_ReplicateVerbatim(ctx);
   return RedisModule_ReplyWithSimpleString(ctx, "OK");
 }
 
@@ -956,6 +985,34 @@ void ClearCrdtChunkStaging(int dbnum) {
       ++it;
     }
   }
+}
+
+size_t ClearCrdtChunkStagingForSlotRanges(const std::pair<int, int>* ranges, size_t count) {
+  auto& staging = Staging();
+  if (staging.empty()) return 0;
+  if (!ranges || count == 0) {
+    size_t n = staging.size();
+    staging.clear();
+    return n;
+  }
+  size_t removed = 0;
+  for (auto it = staging.begin(); it != staging.end();) {
+    int slot = static_cast<int>(KeyHashSlot(it->first.second));
+    bool matched = false;
+    for (size_t i = 0; i < count; ++i) {
+      if (slot >= ranges[i].first && slot <= ranges[i].second) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) {
+      it = staging.erase(it);
+      ++removed;
+    } else {
+      ++it;
+    }
+  }
+  return removed;
 }
 
 void SwapCrdtChunkStaging(int db1, int db2) {

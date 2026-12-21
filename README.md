@@ -89,7 +89,7 @@ Delta-state CRDTs (`CRDT.*` command suite) in `gemini_crdt.so`. Every site accep
 
 - **Five Types**: PN-Counter (values beyond `int64` as RESP3 big numbers), add-wins OR-Set, LWW-Register on a hybrid logical clock, MV-Register, and OR-Map with register and counter fields; `CRDT.CLEAR` for observed removes of a whole key.
 - **Delta Synchronization**: `CRDT.CONTEXT` / `CRDT.DELTA` / `CRDT.MERGE` with per-writer dots, `CRDTSTALE` protection against deltas computed for a deleted and re-created key, key-name binding (`CRDTKEY` after `RENAME` / `COPY` / `RESTORE` under another name), causal-stability tombstone collection, and an operator floor for decommissioned sites (`CRDT.GC key FLOOR ctx`).
-- **Persistence & Operations**: `GmCRDT---` RDB (interchangeable between Redis 7.2.11 and Valkey 9), 64 KiB chunked AOF rewrite (`CRDT.LOADCHUNK`), deterministic replication of event deltas, `DEBUG DIGEST`, `KeySpecs`, `@crdt` / `@crdt-sync` ACL categories where supported, native `CONFIG` (`GeminiCRDT.*`), `INFO GeminiCRDT`, and a standard-library Python syncer (`examples/crdt_syncer`) with direct and HTTP transports and cluster routing. Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`) is not supported in this release.
+- **Persistence & Operations**: `GmCRDT---` RDB (interchangeable between Redis 7.2.11 and Valkey 9), 64 KiB chunked AOF rewrite (`CRDT.LOADCHUNK`), deterministic replication of event deltas, Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`), `DEBUG DIGEST`, `KeySpecs`, `@crdt` / `@crdt-sync` ACL categories where supported, native `CONFIG` (`GeminiCRDT.*`), `INFO GeminiCRDT`, and a standard-library Python syncer (`examples/crdt_syncer`) with direct and HTTP transports and cluster routing.
 
 ---
 
