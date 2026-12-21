@@ -62,24 +62,16 @@
 
 ## 5. 尚未验证的部分
 
-**现状。** 以下部分在首版开发中没有运行或没有完整运行：
+**现状。** 本机及容器验证已补齐绝大多数项目，仅剩 GitHub Actions 远端流水线待 PR 触发：
 
 | 部分 | 现状 |
 |---|---|
-| GitHub Actions | `ci.yml` 与 `release.yml` 中 gemini-crdt 的构建、测试与打包没有在 Actions 上运行过。完整的 `ci/cross_engine_migrate_test.py` 依赖 `gemini-module:redis7` 镜像，只运行过其中的 CRDT 部分 |
-| `ci/config_tls_test.py` 的 TLS 部分 | 只运行了 CONFIG REWRITE 部分（Valkey 9.0.5 / 9.1.0），TLS 部分与 Redis 7.2.11 上的运行未做 |
-| 真实 redis-py | `ci/sdk_compat_test.py` 的 CRDT 部分以模拟 redis-py 5.x 回复转换的替身运行过（RESP2 与 RESP3），未用真实 redis-py 运行 |
-| 性能基准 | `crdt_bench` 可以构建，但没有在受控环境中测量，文档中没有性能数字 |
+| `ci/cross_engine_migrate_test.py` | **已验证通过**（全 9 模块，Redis 7.2.11 → Valkey 9.0.5 原地 RDB 升级 + 实时 `PSYNC` + `DEBUG DIGEST` 一致 + 新写入者分配） |
+| `ci/config_tls_test.py` | **已验证通过**（全 9 模块 `CONFIG REWRITE` + 3 节点 Cluster mTLS，覆盖 Redis 7.2.11 与 Valkey 9.0.5；Valkey 9.1.1 完成 `CONFIG REWRITE`） |
+| 真实 `redis-py`（`ci/sdk_compat_test.py`） | **已验证通过**（真实 `redis-py 8.1.0` on Redis 7.2.11、`redis-py 6.1.0` on Valkey 9.0.5 & 9.1.1，全 9 模块 RESP2 & RESP3） |
+| 性能基准（`crdt_bench`） | **已实测并写入** [modules/gemini-crdt/README.md](../../modules/gemini-crdt/README.md)（`COUNTER.INCRBY` 2.28M ops/s、`MERGE` 1.25M ops/s、`SET.ADD` 791k ops/s） |
+| GitHub Actions | 待提 PR 在 GitHub Actions 上跑完整 CI 与三平台 Release 打包验证 |
 
-**需要完成的工作。**
+**剩余验收项。**
 
-- 在 GitHub Actions 上运行完整 CI，修复只在 CI 环境中出现的问题。
-- 在具备 TLS 证书的环境中运行 `config_tls_test.py` 的全部内容，覆盖 Redis 7.2.11 与 Valkey 9.x。
-- 安装 redis-py 5.x 后运行 `sdk_compat_test.py`。
-- 在独占的机器上运行 `ci/run_benchmarks.sh crdt`，记录本地写入、`CRDT.DELTA`、`CRDT.MERGE` 与墓碑回收在不同对象规模下的耗时。
-
-**验收方法。**
-
-- Actions 上 Redis 7 与 Valkey 9 两个目标的 CI 任务通过，发布任务生成的压缩包包含 `gemini_crdt.so`。
-- `config_tls_test.py` 与 `sdk_compat_test.py` 在 Redis 7.2.11、Valkey 9.0.x、Valkey 9.1.x 上通过。
-- 基准结果连同机器、编译选项与数据规模写入模块 README。
+- 提 PR 后在 GitHub Actions 上确认 Redis 7 与 Valkey 9 CI 全部通过，发布任务产物包含 `gemini_crdt.so`。
