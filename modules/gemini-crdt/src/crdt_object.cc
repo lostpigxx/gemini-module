@@ -2125,6 +2125,7 @@ CrdtErr CrdtObject::MapSet(const LocalEnv& env, const std::vector<std::pair<std:
     for (const auto& [f, v] : last) {
       auto fit = m->fields.find(f);
       if (fit == m->fields.end()) continue;
+      if (fit->second.counter.folded.Live()) return CrdtErr::kStale;
       for (const auto& [w, s] : fit->second.counter.slots) {
         if (tables.Writer(w).gen < unrec_fg && fit->second.counter.SlotLive(w, s)) return CrdtErr::kStale;
       }
@@ -2170,6 +2171,7 @@ CrdtErr CrdtObject::MapDel(const LocalEnv& env, const std::vector<std::string_vi
     for (auto f : uniq) {
       auto fit = m->fields.find(f);
       if (fit == m->fields.end()) continue;
+      if (fit->second.counter.folded.Live()) return CrdtErr::kStale;
       for (const auto& [w, s] : fit->second.counter.slots) {
         if (tables.Writer(w).gen < unrec_fg && fit->second.counter.SlotLive(w, s)) return CrdtErr::kStale;
       }
@@ -2243,6 +2245,7 @@ CrdtErr CrdtObject::Clear(const LocalEnv& env, Delta* delta, LocalResult* res) {
       unrec_fg = std::max(unrec_fg, env.min_write_gen - 1);
     }
     if (unrec_fg <= folded_gen) return false;
+    if (c.folded.Live()) return true;
     for (const auto& [w, s] : c.slots) {
       if (tables.Writer(w).gen < unrec_fg && c.SlotLive(w, s)) return true;
     }

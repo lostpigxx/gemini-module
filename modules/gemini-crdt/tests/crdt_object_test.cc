@@ -1377,6 +1377,28 @@ TEST(CrdtObjectTest, V2UnrecoveredPreFoldResetRejectedForCounterAndMap) {
   ASSERT_EQ(fresh.obj->CounterIncr(fenv, 9, 0, &d, &r), CrdtErr::kOk);
   ASSERT_EQ(fresh.obj->Clear(fenv, &d, &r), CrdtErr::kOk);
   EXPECT_EQ(fresh.obj->CounterValue(), 0);
+
+  // Restored old folded snapshot (folded_gen=1, live folded=3, slots empty) with required_folded_gen=3:
+  // Clear / MapDel / MapSet must all reject with kStale (PR #118 rev2 P1-3).
+  CrdtObject old_cnt(CrdtType::kCounter);
+  old_cnt.write_gen = 2;
+  old_cnt.folded_gen = 1;
+  old_cnt.Counter()->folded = FoldedCounter{true, 3, 0, Dot{}};
+  LocalEnv oenv = c.Env();
+  oenv.min_write_gen = 4;
+  oenv.required_folded_gen = 3;
+  EXPECT_EQ(old_cnt.Clear(oenv, &d, &r), CrdtErr::kStale);
+  EXPECT_EQ(old_cnt.CounterValue(), 3);
+
+  CrdtObject old_map(CrdtType::kMap);
+  old_map.write_gen = 2;
+  old_map.folded_gen = 1;
+  FieldState fs;
+  fs.counter.folded = FoldedCounter{true, 3, 0, Dot{}};
+  old_map.Map()->fields.emplace(RmString("cnt", 3), std::move(fs));
+  EXPECT_EQ(old_map.Clear(oenv, &d, &r), CrdtErr::kStale);
+  EXPECT_EQ(old_map.MapDel(oenv, {"cnt"}, &d, &r), CrdtErr::kStale);
+  EXPECT_EQ(old_map.MapSet(oenv, {{"cnt", "overwrite"}}, &d, &r), CrdtErr::kStale);
 }
 
 }  // namespace

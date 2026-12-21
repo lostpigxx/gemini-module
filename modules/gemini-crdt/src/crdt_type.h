@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #ifndef REDISMODULE_API
 #define REDISMODULE_API extern
@@ -39,17 +41,19 @@ struct CrdtModuleConfig {
 };
 
 // Remembered generation & peer-membership metadata for a deleted key (persisted via RDB AUX).
+// `required_peers` and `folded_gen` are strictly per-key; only `evicted_write_gen_` is elevated
+// node-wide on cache eviction so unrelated brand-new keys never inherit another key's deletion state.
 struct DeletedGenInfo {
   uint64_t write_gen = 0;
   uint64_t folded_gen = 0;
-  bool had_peers = false;
+  std::set<std::string> required_peers;
 
   void MergeFrom(const DeletedGenInfo& o) {
     if (o.write_gen > write_gen) write_gen = o.write_gen;
     if (o.folded_gen > folded_gen) folded_gen = o.folded_gen;
-    if (o.had_peers) had_peers = true;
+    required_peers.insert(o.required_peers.begin(), o.required_peers.end());
   }
-  bool Empty() const { return write_gen == 0 && folded_gen == 0 && !had_peers; }
+  bool Empty() const { return write_gen == 0 && folded_gen == 0 && required_peers.empty(); }
 };
 
 // Process-level state touched mostly from the main thread (gen cache is mutex-protected for lazyfree).
@@ -59,7 +63,7 @@ struct CrdtProcessState {
   HybridClock clock;   // node_hlc
 
   void RememberGen(uint64_t binding, const DeletedGenInfo& info) {
-    if (binding == 0 || (info.write_gen == 0 && info.folded_gen == 0)) return;
+    if (binding == 0 || info.Empty()) return;
     std::lock_guard<std::mutex> lk(wg_mu_);
     auto it = remembered_gen_.find(binding);
     if (it != remembered_gen_.end()) {
@@ -71,9 +75,10 @@ struct CrdtProcessState {
       remembered_order_.pop_front();
       auto oit = remembered_gen_.find(oldest);
       if (oit != remembered_gen_.end()) {
-        // Evicted entries raise the node-wide monotonic floor so a deleted key never regresses below
-        // its folded generation even after > 4096 unrelated key deletions.
-        evicted_gen_.MergeFrom(oit->second);
+        // Evicted entries raise ONLY the node-wide monotonic write_gen floor so a deleted key
+        // never regresses below its folded generation after > 4096 unrelated deletions, without
+        // leaking per-key folded_gen / required_peers onto unrelated brand-new keys.
+        if (oit->second.write_gen > evicted_write_gen_) evicted_write_gen_ = oit->second.write_gen;
         remembered_gen_.erase(oit);
       }
     }
@@ -82,30 +87,39 @@ struct CrdtProcessState {
   }
 
   void RememberWriteGen(uint64_t binding, uint64_t wg) {
-    RememberGen(binding, DeletedGenInfo{wg, 0, false});
+    RememberGen(binding, DeletedGenInfo{wg, 0, {}});
   }
 
-  void MergeEvictedFloor(const DeletedGenInfo& info) {
+  void MergeEvictedWriteGen(uint64_t wg) {
     std::lock_guard<std::mutex> lk(wg_mu_);
-    evicted_gen_.MergeFrom(info);
+    if (wg > evicted_write_gen_) evicted_write_gen_ = wg;
   }
 
-  DeletedGenInfo RecallGen(uint64_t binding) {
+  // Exact per-key lookup (does NOT inherit evicted_write_gen_).
+  bool RecallKeyGen(uint64_t binding, DeletedGenInfo* out) {
+    if (binding == 0) return false;
     std::lock_guard<std::mutex> lk(wg_mu_);
-    DeletedGenInfo out = evicted_gen_;
+    auto it = remembered_gen_.find(binding);
+    if (it == remembered_gen_.end()) return false;
+    if (out) *out = it->second;
+    return true;
+  }
+
+  // Write-gen floor for a newly created key (includes node-wide evicted_write_gen_).
+  uint64_t RecallWriteGen(uint64_t binding) {
+    std::lock_guard<std::mutex> lk(wg_mu_);
+    uint64_t wg = evicted_write_gen_;
     if (binding != 0) {
       auto it = remembered_gen_.find(binding);
-      if (it != remembered_gen_.end()) out.MergeFrom(it->second);
+      if (it != remembered_gen_.end() && it->second.write_gen > wg) wg = it->second.write_gen;
     }
-    return out;
+    return wg;
   }
 
-  uint64_t RecallWriteGen(uint64_t binding) { return RecallGen(binding).write_gen; }
-
-  void SnapshotRememberedGens(DeletedGenInfo* evicted_out,
+  void SnapshotRememberedGens(uint64_t* evicted_wg_out,
                               std::vector<std::pair<uint64_t, DeletedGenInfo>>* entries_out) {
     std::lock_guard<std::mutex> lk(wg_mu_);
-    *evicted_out = evicted_gen_;
+    *evicted_wg_out = evicted_write_gen_;
     entries_out->clear();
     entries_out->reserve(remembered_order_.size());
     for (uint64_t b : remembered_order_) {
@@ -116,14 +130,14 @@ struct CrdtProcessState {
 
   void ClearRememberedGens() {
     std::lock_guard<std::mutex> lk(wg_mu_);
-    evicted_gen_ = DeletedGenInfo{};
+    evicted_write_gen_ = 0;
     remembered_gen_.clear();
     remembered_order_.clear();
   }
 
  private:
   std::mutex wg_mu_;
-  DeletedGenInfo evicted_gen_;
+  uint64_t evicted_write_gen_ = 0;
   std::unordered_map<uint64_t, DeletedGenInfo> remembered_gen_;
   std::deque<uint64_t> remembered_order_;
 };

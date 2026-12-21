@@ -190,7 +190,8 @@ TEST_F(CrdtRdbTest, UnlinkRecordsWriteGenAndDestroyDoesNotPoison) {
   v1->folded_gen = 5;
   EXPECT_EQ(ps.RecallWriteGen(b_unlink), 0u);
   UnlinkCrdt2(nullptr, v1);
-  DeletedGenInfo got = ps.RecallGen(b_unlink);
+  DeletedGenInfo got;
+  ASSERT_TRUE(ps.RecallKeyGen(b_unlink, &got));
   EXPECT_EQ(got.write_gen, 7u);
   EXPECT_EQ(got.folded_gen, 5u);
   DestroyCrdtObject(v1);
@@ -209,20 +210,21 @@ TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
   auto& ps = GetCrdtProcessState();
   ps.ClearRememberedGens();
   uint64_t b_first = KeyBinding(0, "evicted_key_0");
-  ps.RememberGen(b_first, DeletedGenInfo{12, 10, true});
-  // Insert > kMaxRememberedWriteGens keys to force eviction of b_first into evicted_gen_.
+  ps.RememberGen(b_first, DeletedGenInfo{12, 10, {"dc2", "dc3"}});
+  // Insert > kMaxRememberedWriteGens keys to force eviction of b_first into evicted_write_gen_.
   for (size_t i = 1; i <= CrdtProcessState::kMaxRememberedWriteGens + 5; ++i) {
     uint64_t b = KeyBinding(0, "other_key_" + std::to_string(i));
-    ps.RememberGen(b, DeletedGenInfo{2, 1, false});
+    ps.RememberGen(b, DeletedGenInfo{2, 1, {}});
   }
-  DeletedGenInfo after_evict = ps.RecallGen(b_first);
-  EXPECT_EQ(after_evict.write_gen, 12u);
-  EXPECT_EQ(after_evict.folded_gen, 10u);
-  EXPECT_TRUE(after_evict.had_peers);
+  // Evicted key retains monotonic write_gen floor, while unrelated brand-new keys do NOT inherit
+  // per-key folded_gen or required_peers!
+  EXPECT_EQ(ps.RecallWriteGen(b_first), 12u);
+  DeletedGenInfo brand_new;
+  EXPECT_FALSE(ps.RecallKeyGen(KeyBinding(0, "brand_new_unrelated"), &brand_new));
 
   // Persist via AuxSaveCrdt2, wipe process state, reload via AuxLoadCrdt.
   uint64_t b_live = KeyBinding(0, "surviving_remembered");
-  ps.RememberGen(b_live, DeletedGenInfo{20, 18, true});
+  ps.RememberGen(b_live, DeletedGenInfo{20, 18, {"dc2", "dc3"}});
   MockRdbStream stream;
   AuxSaveCrdt2(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
   ps.ClearRememberedGens();
@@ -231,12 +233,13 @@ TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
 
   stream.Rewind();
   ASSERT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
-  EXPECT_EQ(ps.RecallGen(b_first).write_gen, 12u);
-  EXPECT_EQ(ps.RecallGen(b_first).folded_gen, 10u);
-  EXPECT_TRUE(ps.RecallGen(b_first).had_peers);
-  EXPECT_EQ(ps.RecallGen(b_live).write_gen, 20u);
-  EXPECT_EQ(ps.RecallGen(b_live).folded_gen, 18u);
-  EXPECT_TRUE(ps.RecallGen(b_live).had_peers);
+  EXPECT_EQ(ps.RecallWriteGen(b_first), 12u);
+  EXPECT_FALSE(ps.RecallKeyGen(KeyBinding(0, "brand_new_unrelated"), &brand_new));
+  DeletedGenInfo live_got;
+  ASSERT_TRUE(ps.RecallKeyGen(b_live, &live_got));
+  EXPECT_EQ(live_got.write_gen, 20u);
+  EXPECT_EQ(live_got.folded_gen, 18u);
+  EXPECT_EQ(live_got.required_peers, (std::set<std::string>{"dc2", "dc3"}));
 
   // Reject bad encver or truncated AUX payload.
   stream.Rewind();

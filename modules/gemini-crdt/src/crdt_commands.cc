@@ -240,14 +240,19 @@ void SignalModified(RedisModuleCtx* ctx, RedisModuleString* key) {
   if (RedisModule_SignalModifiedKey) RedisModule_SignalModifiedKey(ctx, key);
 }
 
-// True when a key was previously folded in a multi-site deployment, then locally deleted, and has
-// not yet recovered both its folded baseline and peer membership from peers.
+// True when a key was previously synced with peers, then locally deleted, and has not yet
+// recovered both its remembered folded_gen baseline and every previously known peer site.
 bool NeedsBaselineRecovery(const CrdtObject* obj, std::string_view site) {
   if (!obj || obj->binding == 0) return false;
-  DeletedGenInfo rec = GetCrdtProcessState().RecallGen(obj->binding);
-  if (!rec.had_peers) return false;
+  DeletedGenInfo rec;
+  if (!GetCrdtProcessState().RecallKeyGen(obj->binding, &rec)) return false;
+  if (rec.required_peers.empty()) return false;
   if (obj->folded_gen < rec.folded_gen) return true;
-  if (!site.empty() && !obj->HasOtherPeer(site)) return true;
+  for (const std::string& p : rec.required_peers) {
+    if (!site.empty() && p == site) continue;
+    int64_t ps = obj->tables.FindSite(p);
+    if (ps < 0 || obj->peers.find(static_cast<uint32_t>(ps)) == obj->peers.end()) return true;
+  }
   return false;
 }
 
@@ -300,13 +305,16 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
     created = true;
   }
 
-  DeletedGenInfo rec = ps.RecallGen(obj->binding);
+  DeletedGenInfo key_rec;
+  bool has_key_rec = ps.RecallKeyGen(obj->binding, &key_rec);
   LocalEnv env;
   env.site = site;
   env.epoch = ps.epoch;
   env.now_ms = NowMs();
-  env.min_write_gen = rec.write_gen;
-  env.required_folded_gen = rec.had_peers ? rec.folded_gen : 0;
+  // Newly created keys inherit the monotonic write_gen floor (including evicted_write_gen_);
+  // existing keys only apply exact per-key remembered floors so unrelated new keys stay at gen 0.
+  env.min_write_gen = created ? ps.RecallWriteGen(obj->binding) : (has_key_rec ? key_rec.write_gen : 0);
+  env.required_folded_gen = (has_key_rec && !key_rec.required_peers.empty()) ? key_rec.folded_gen : 0;
   env.clock = &ps.clock;
   env.random_wid = RandomWid;
 
@@ -794,11 +802,12 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto& m = GetCrdtMetrics();
   CrdtProcessState& ps = GetCrdtProcessState();
   // Reject delayed pre-fold deltas on a locally deleted multi-site key before it has recovered the
-  // remembered folded baseline, preventing partial pre-fold state resurrection.
+  // remembered folded baseline (per-key lookup only so unrelated brand-new keys are never blocked).
   if (ActsAsPrimary(flags)) {
-    DeletedGenInfo rec = ps.RecallGen(key_binding);
-    if (rec.had_peers && rec.folded_gen > 0 && (!k.obj || k.obj->folded_gen < rec.folded_gen) &&
-        delta.st.folded_gen < rec.folded_gen && delta.st.write_gen <= rec.folded_gen) {
+    DeletedGenInfo rec;
+    if (ps.RecallKeyGen(key_binding, &rec) && !rec.required_peers.empty() && rec.folded_gen > 0 &&
+        (!k.obj || k.obj->folded_gen < rec.folded_gen) && delta.st.folded_gen < rec.folded_gen &&
+        delta.st.write_gen <= rec.folded_gen) {
       m.stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
       return RedisModule_ReplyWithError(ctx, kErrStale);
     }

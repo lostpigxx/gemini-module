@@ -401,6 +401,116 @@ if {[catch {
   }
   converged $ab {s4c s4m} "Scenario 4"
 
+  # Scenario 5 (PR #118 rev2 P1-2a): synced at (0,0) peers=2; A deletes, +7, COMPACT/ADVANCE/FOLD must block!
+  rc $a CRDT.COUNTER.INCRBY s5c 10
+  rc $a CRDT.MAP.INCRBY s5m f 10
+  sync_all $ab {s5c s5m} 2
+  assert_eq [crdt_info $a s5c folded_gen] 0 "s5c unfolded"
+  assert_eq [crdt_info $a s5c write_gen] 0 "s5c gen 0"
+  rc $a DEL s5c s5m
+  rc $a CRDT.COUNTER.INCRBY s5c 7
+  rc $a CRDT.MAP.INCRBY s5m f 7
+  assert_eq [kv_get [rc $a CRDT.COMPACT s5c] folded_gen] 0 "Scenario 5a ordinary COMPACT blocked at gen 0"
+  assert_eq [kv_get [rc $a CRDT.COMPACT s5m] folded_gen] 0 "Scenario 5a map COMPACT blocked at gen 0"
+  assert_err {rc $a CRDT.COMPACT s5c ADVANCE 1} "CRDTSTALE*" "Scenario 5a explicit ADVANCE blocked before peer recovery"
+  sync_all $ab {s5c s5m} 3
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s5c] 17 "Scenario 5a counter = 17"
+    assert_eq [rc $f CRDT.MAP.GET s5m f] 17 "Scenario 5a map counter = 17"
+  }
+  converged $ab {s5c s5m} "Scenario 5a"
+
+  # Scenario 5b (PR #118 rev2 P1-2b): 3 sites at (1,0) peers=3; A & B delete, add 3 & 4, sync only A<->B,
+  # compaction must stay blocked until missing peer C reconnects!
+  rc $a CRDT.COUNTER.INCRBY s5b 10
+  sync_all $sites {s5b} 2
+  rc $a CRDT.COMPACT s5b ADVANCE 1
+  sync_all $sites {s5b} 2
+  assert_eq [crdt_info $a s5b write_gen] 1 "s5b at write_gen=1"
+  rc $a DEL s5b
+  rc $b DEL s5b
+  rc $a CRDT.COUNTER.INCRBY s5b 3
+  rc $b CRDT.COUNTER.INCRBY s5b 4
+  sync_all $ab {s5b} 2
+  assert_eq [kv_get [rc $a CRDT.COMPACT s5b] folded_gen] 0 "Scenario 5b COMPACT blocked while dc3 missing"
+  assert_err {rc $a CRDT.COMPACT s5b ADVANCE 2} "CRDTSTALE*" "Scenario 5b explicit ADVANCE blocked while dc3 missing"
+  sync_all $sites {s5b} 3
+  foreach f $sites {
+    assert_eq [rc $f CRDT.COUNTER.GET s5b] 17 "Scenario 5b 3-site counter = 17 after dc3 reconnects"
+  }
+  converged $sites {s5b} "Scenario 5b"
+
+  # Scenario 6 (PR #118 rev2 P1-3): old folded snapshot RESTORE + CLEAR / MAP.DEL / MAP.SET must return CRDTSTALE.
+  rc $a CRDT.COUNTER.INCRBY s6c 3
+  rc $a CRDT.MAP.INCRBY s6m f 3
+  sync_all $ab {s6c s6m} 2
+  fold_ab $a $b s6c
+  fold_ab $a $b s6m
+  set dump_s6c [rc $b DUMP s6c]
+  set dump_s6m [rc $b DUMP s6m]
+  rc $a CRDT.COUNTER.INCRBY s6c 7
+  rc $a CRDT.MAP.INCRBY s6m f 7
+  sync_all $ab {s6c s6m} 2
+  fold_ab $a $b s6c
+  fold_ab $a $b s6m
+  assert_eq [rc $a CRDT.COUNTER.GET s6c] 10 "s6c folded to 10 at (4,3)"
+  assert_eq [crdt_info $a s6c folded_gen] 3 "s6c folded_gen=3"
+  rc $b DEL s6c s6m
+  rc $b RESTORE s6c 0 $dump_s6c
+  rc $b RESTORE s6m 0 $dump_s6m
+  assert_eq [rc $b CRDT.COUNTER.GET s6c] 3 "restored old folded snapshot reads 3"
+  assert_err {rc $b CRDT.CLEAR s6c} "CRDTSTALE*" "Scenario 6 CLEAR on restored old folded counter rejected"
+  assert_err {rc $b CRDT.CLEAR s6m} "CRDTSTALE*" "Scenario 6 CLEAR on restored old folded map rejected"
+  assert_err {rc $b CRDT.MAP.DEL s6m f} "CRDTSTALE*" "Scenario 6 MAP.DEL on restored old folded map rejected"
+  assert_err {rc $b CRDT.MAP.SET s6m f x} "CRDTSTALE*" "Scenario 6 MAP.SET on restored old folded map rejected"
+  # Sync starting B -> A first, then A -> B; both recover 10!
+  sync_key $b $a s6c
+  sync_key $a $b s6c
+  sync_key $b $a s6m
+  sync_key $a $b s6m
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s6c] 10 "Scenario 6 counter stays 10"
+    assert_eq [rc $f CRDT.MAP.GET s6m f] 10 "Scenario 6 map counter stays 10"
+  }
+  converged $ab {s6c s6m} "Scenario 6"
+
+  # Scenario 7 (PR #118 rev2 P1-1): >4096 cache evictions keep write_gen floor for evicted key AND
+  # allow brand-new unrelated keys from B to sync cleanly (even across SAVE + restart).
+  rc $a CRDT.COUNTER.INCRBY s7k 10
+  sync_all $ab {s7k} 2
+  fold_ab $a $b s7k
+  rc $a DEL s7k
+  # Create, fold, and delete 4100 unrelated keys on A to force s7k eviction into evicted_write_gen_.
+  for {set i 0} {$i < 4100} {incr i} {
+    set tk "s7ev:$i"
+    rc $a CRDT.COUNTER.INCRBY $tk 1
+    rc $a CRDT.COMPACT $tk
+    rc $a DEL $tk
+  }
+  # 1. Evicted key s7k recreated on A still inherits write_gen >= 2 -> converges to 17.
+  assert_eq [rc $a CRDT.COUNTER.INCRBY s7k 7] 7 "s7k recreated after 4100 evictions"
+  assert_true {[crdt_info $a s7k write_gen] >= 2} "s7k inherited evicted_write_gen_ >= 2"
+  sync_all $ab {s7k} 3
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s7k] 17 "Scenario 7 evicted key = 17"
+  }
+  # 2. Brand-new unrelated key on B syncs cleanly to A on first MERGE (no false CRDTSTALE!).
+  rc $b CRDT.COUNTER.INCRBY s7new1 5
+  set d_new1 [rc $b CRDT.DELTA s7new1]
+  assert_eq [kv_get [rc $a CRDT.MERGE s7new1 $d_new1] changed] 1 "Scenario 7 brand-new key accepted on first MERGE"
+  assert_eq [rc $a CRDT.COUNTER.GET s7new1] 5 "Scenario 7 brand-new key value = 5"
+  # 3. Same after SAVE + restart on A!
+  assert_eq [rc $a SAVE] OK "Scenario 7 SAVE"
+  close $a
+  down A
+  set a [up A]
+  set ab [list $a $b]
+  set sites [list $a $b $c]
+  rc $b CRDT.COUNTER.INCRBY s7new2 9
+  set d_new2 [rc $b CRDT.DELTA s7new2]
+  assert_eq [kv_get [rc $a CRDT.MERGE s7new2 $d_new2] changed] 1 "Scenario 7 brand-new key accepted after SAVE+restart"
+  assert_eq [rc $a CRDT.COUNTER.GET s7new2] 9 "Scenario 7 brand-new key after restart = 9"
+
   foreach f $sites { close $f }
 } err]} {
   puts "FATAL ERROR: $err"
