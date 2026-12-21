@@ -47,29 +47,24 @@ void RdbSaveCrdt(RedisModuleIO* rdb, void* value) {
 
 void AuxSaveCrdt2(RedisModuleIO* rdb, int when) {
   if (when != REDISMODULE_AUX_AFTER_RDB) return;
-  uint64_t evicted_wg = 0;
-  std::vector<std::pair<uint64_t, DeletedGenInfo>> entries;
-  std::vector<std::pair<uint64_t, RecoveryObligation>> active;
-  GetCrdtProcessState().SnapshotRememberedGens(&evicted_wg, &entries, &active);
-  constexpr uint64_t kAuxVer = 3;
+  std::vector<std::pair<uint64_t, uint64_t>> single_site;
+  std::vector<std::pair<uint64_t, DeletedGenInfo>> pending;
+  GetCrdtProcessState().SnapshotRememberedGens(&single_site, &pending);
+  constexpr uint64_t kAuxVer = 4;
   RedisModule_SaveUnsigned(rdb, kAuxVer);
-  RedisModule_SaveUnsigned(rdb, evicted_wg);
-  RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(entries.size()));
-  for (const auto& [binding, info] : entries) {
+  RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(single_site.size()));
+  for (const auto& [binding, wg] : single_site) {
+    RedisModule_SaveUnsigned(rdb, binding);
+    RedisModule_SaveUnsigned(rdb, wg);
+  }
+  RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(pending.size()));
+  for (const auto& [binding, info] : pending) {
     RedisModule_SaveUnsigned(rdb, binding);
     RedisModule_SaveUnsigned(rdb, info.write_gen);
     RedisModule_SaveUnsigned(rdb, info.folded_gen);
+    RedisModule_SaveUnsigned(rdb, info.require_any_peer ? 1u : 0u);
     RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(info.required_peers.size()));
     for (const std::string& peer : info.required_peers) {
-      RedisModule_SaveStringBuffer(rdb, peer.data(), peer.size());
-    }
-  }
-  RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(active.size()));
-  for (const auto& [binding, ob] : active) {
-    RedisModule_SaveUnsigned(rdb, binding);
-    RedisModule_SaveUnsigned(rdb, ob.required_folded_gen);
-    RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(ob.required_peers.size()));
-    for (const std::string& peer : ob.required_peers) {
       RedisModule_SaveStringBuffer(rdb, peer.data(), peer.size());
     }
   }
@@ -79,38 +74,8 @@ int AuxLoadCrdt(RedisModuleIO* rdb, int encver, int when) {
   if (encver != kCrdtRdbEncVer) return REDISMODULE_ERR;
   if (when != REDISMODULE_AUX_AFTER_RDB) return REDISMODULE_OK;
   uint64_t ver = RedisModule_LoadUnsigned(rdb);
-  if (HasIoError(rdb) || ver < 1 || ver > 3) return REDISMODULE_ERR;
+  if (HasIoError(rdb) || ver < 1 || ver > 4) return REDISMODULE_ERR;
   auto& ps = GetCrdtProcessState();
-  if (ver == 1) {
-    // Compatibility loader for pre-release AUX v1 (saved evicted wg/fg/had_peers + per-key entries).
-    uint64_t ev_wg = RedisModule_LoadUnsigned(rdb);
-    uint64_t ev_fg = RedisModule_LoadUnsigned(rdb);
-    uint64_t ev_hp = RedisModule_LoadUnsigned(rdb);
-    uint64_t count = RedisModule_LoadUnsigned(rdb);
-    if (HasIoError(rdb) || ev_wg > kMaxGeneration || ev_fg > kMaxGeneration || ev_hp > 1 ||
-        count > CrdtProcessState::kMaxRememberedWriteGens) {
-      return REDISMODULE_ERR;
-    }
-    std::vector<std::pair<uint64_t, DeletedGenInfo>> entries;
-    entries.reserve(static_cast<size_t>(std::min<uint64_t>(count, 1024)));
-    for (uint64_t i = 0; i < count; ++i) {
-      uint64_t binding = RedisModule_LoadUnsigned(rdb);
-      uint64_t wg = RedisModule_LoadUnsigned(rdb);
-      uint64_t fg = RedisModule_LoadUnsigned(rdb);
-      uint64_t hp = RedisModule_LoadUnsigned(rdb);
-      if (HasIoError(rdb) || wg > kMaxGeneration || fg > kMaxGeneration || hp > 1) return REDISMODULE_ERR;
-      entries.emplace_back(binding, DeletedGenInfo{wg, fg, {}});
-    }
-    ps.MergeEvictedWriteGen(ev_wg);
-    for (const auto& [binding, info] : entries) ps.RememberGen(binding, info);
-    return REDISMODULE_OK;
-  }
-
-  uint64_t ev_wg = RedisModule_LoadUnsigned(rdb);
-  uint64_t count = RedisModule_LoadUnsigned(rdb);
-  if (HasIoError(rdb) || ev_wg > kMaxGeneration || count > CrdtProcessState::kMaxRememberedWriteGens) {
-    return REDISMODULE_ERR;
-  }
   auto read_peers = [&](uint64_t np, std::set<std::string>* out) -> bool {
     if (np > kMaxSites) return false;
     for (uint64_t j = 0; j < np; ++j) {
@@ -125,40 +90,104 @@ int AuxLoadCrdt(RedisModuleIO* rdb, int encver, int when) {
     }
     return true;
   };
-  std::vector<std::pair<uint64_t, DeletedGenInfo>> entries;
-  entries.reserve(static_cast<size_t>(std::min<uint64_t>(count, 1024)));
-  for (uint64_t i = 0; i < count; ++i) {
+  constexpr uint64_t kMaxPendingRecovery = 1000000;
+
+  if (ver == 1) {
+    // Compatibility loader for pre-release AUX v1 (preserves had_peers via require_any_peer).
+    uint64_t ev_wg = RedisModule_LoadUnsigned(rdb);
+    uint64_t ev_fg = RedisModule_LoadUnsigned(rdb);
+    uint64_t ev_hp = RedisModule_LoadUnsigned(rdb);
+    uint64_t count = RedisModule_LoadUnsigned(rdb);
+    if (HasIoError(rdb) || ev_wg > kMaxGeneration || ev_fg > kMaxGeneration || ev_hp > 1 ||
+        count > CrdtProcessState::kMaxSingleSiteRemembered) {
+      return REDISMODULE_ERR;
+    }
+    std::vector<std::pair<uint64_t, DeletedGenInfo>> entries;
+    entries.reserve(static_cast<size_t>(std::min<uint64_t>(count, 1024)));
+    for (uint64_t i = 0; i < count; ++i) {
+      uint64_t binding = RedisModule_LoadUnsigned(rdb);
+      uint64_t wg = RedisModule_LoadUnsigned(rdb);
+      uint64_t fg = RedisModule_LoadUnsigned(rdb);
+      uint64_t hp = RedisModule_LoadUnsigned(rdb);
+      if (HasIoError(rdb) || wg > kMaxGeneration || fg > kMaxGeneration || hp > 1) return REDISMODULE_ERR;
+      entries.emplace_back(binding, DeletedGenInfo{wg, fg, {}, hp != 0});
+    }
+    for (const auto& [binding, info] : entries) ps.RememberGen(binding, info);
+    return REDISMODULE_OK;
+  }
+
+  if (ver == 2 || ver == 3) {
+    uint64_t ev_wg = RedisModule_LoadUnsigned(rdb);
+    uint64_t count = RedisModule_LoadUnsigned(rdb);
+    if (HasIoError(rdb) || ev_wg > kMaxGeneration || count > CrdtProcessState::kMaxSingleSiteRemembered) {
+      return REDISMODULE_ERR;
+    }
+    std::vector<std::pair<uint64_t, DeletedGenInfo>> entries;
+    entries.reserve(static_cast<size_t>(std::min<uint64_t>(count, 1024)));
+    for (uint64_t i = 0; i < count; ++i) {
+      uint64_t binding = RedisModule_LoadUnsigned(rdb);
+      uint64_t wg = RedisModule_LoadUnsigned(rdb);
+      uint64_t fg = RedisModule_LoadUnsigned(rdb);
+      uint64_t np = RedisModule_LoadUnsigned(rdb);
+      if (HasIoError(rdb) || wg > kMaxGeneration || fg > kMaxGeneration) return REDISMODULE_ERR;
+      DeletedGenInfo info;
+      info.write_gen = wg;
+      info.folded_gen = fg;
+      if (!read_peers(np, &info.required_peers)) return REDISMODULE_ERR;
+      entries.emplace_back(binding, std::move(info));
+    }
+    std::vector<std::pair<uint64_t, RecoveryObligation>> active;
+    if (ver == 3) {
+      uint64_t acount = RedisModule_LoadUnsigned(rdb);
+      if (HasIoError(rdb) || acount > kMaxPendingRecovery) return REDISMODULE_ERR;
+      active.reserve(static_cast<size_t>(std::min<uint64_t>(acount, 1024)));
+      for (uint64_t i = 0; i < acount; ++i) {
+        uint64_t binding = RedisModule_LoadUnsigned(rdb);
+        uint64_t fg = RedisModule_LoadUnsigned(rdb);
+        uint64_t np = RedisModule_LoadUnsigned(rdb);
+        if (HasIoError(rdb) || fg > kMaxGeneration) return REDISMODULE_ERR;
+        RecoveryObligation ob;
+        ob.required_folded_gen = fg;
+        if (!read_peers(np, &ob.required_peers)) return REDISMODULE_ERR;
+        if (ob.Active()) active.emplace_back(binding, std::move(ob));
+      }
+    }
+    for (const auto& [binding, info] : entries) ps.RememberGen(binding, info);
+    for (const auto& [binding, ob] : active) ps.SetPendingRecovery(binding, 0, ob);
+    return REDISMODULE_OK;
+  }
+
+  // ver == 4
+  uint64_t scount = RedisModule_LoadUnsigned(rdb);
+  if (HasIoError(rdb) || scount > CrdtProcessState::kMaxSingleSiteRemembered) return REDISMODULE_ERR;
+  std::vector<std::pair<uint64_t, uint64_t>> single_site;
+  single_site.reserve(static_cast<size_t>(std::min<uint64_t>(scount, 1024)));
+  for (uint64_t i = 0; i < scount; ++i) {
+    uint64_t binding = RedisModule_LoadUnsigned(rdb);
+    uint64_t wg = RedisModule_LoadUnsigned(rdb);
+    if (HasIoError(rdb) || wg > kMaxGeneration) return REDISMODULE_ERR;
+    single_site.emplace_back(binding, wg);
+  }
+  uint64_t pcount = RedisModule_LoadUnsigned(rdb);
+  if (HasIoError(rdb) || pcount > kMaxPendingRecovery) return REDISMODULE_ERR;
+  std::vector<std::pair<uint64_t, DeletedGenInfo>> pending;
+  pending.reserve(static_cast<size_t>(std::min<uint64_t>(pcount, 1024)));
+  for (uint64_t i = 0; i < pcount; ++i) {
     uint64_t binding = RedisModule_LoadUnsigned(rdb);
     uint64_t wg = RedisModule_LoadUnsigned(rdb);
     uint64_t fg = RedisModule_LoadUnsigned(rdb);
+    uint64_t rap = RedisModule_LoadUnsigned(rdb);
     uint64_t np = RedisModule_LoadUnsigned(rdb);
-    if (HasIoError(rdb) || wg > kMaxGeneration || fg > kMaxGeneration) return REDISMODULE_ERR;
+    if (HasIoError(rdb) || wg > kMaxGeneration || fg > kMaxGeneration || rap > 1) return REDISMODULE_ERR;
     DeletedGenInfo info;
     info.write_gen = wg;
     info.folded_gen = fg;
+    info.require_any_peer = (rap != 0);
     if (!read_peers(np, &info.required_peers)) return REDISMODULE_ERR;
-    entries.emplace_back(binding, std::move(info));
+    pending.emplace_back(binding, std::move(info));
   }
-  std::vector<std::pair<uint64_t, RecoveryObligation>> active;
-  if (ver >= 3) {
-    constexpr uint64_t kMaxActiveRecovery = 1000000;
-    uint64_t acount = RedisModule_LoadUnsigned(rdb);
-    if (HasIoError(rdb) || acount > kMaxActiveRecovery) return REDISMODULE_ERR;
-    active.reserve(static_cast<size_t>(std::min<uint64_t>(acount, 1024)));
-    for (uint64_t i = 0; i < acount; ++i) {
-      uint64_t binding = RedisModule_LoadUnsigned(rdb);
-      uint64_t fg = RedisModule_LoadUnsigned(rdb);
-      uint64_t np = RedisModule_LoadUnsigned(rdb);
-      if (HasIoError(rdb) || fg > kMaxGeneration) return REDISMODULE_ERR;
-      RecoveryObligation ob;
-      ob.required_folded_gen = fg;
-      if (!read_peers(np, &ob.required_peers)) return REDISMODULE_ERR;
-      if (ob.Active()) active.emplace_back(binding, std::move(ob));
-    }
-  }
-  ps.MergeEvictedWriteGen(ev_wg);
-  for (const auto& [binding, info] : entries) ps.RememberGen(binding, info);
-  for (const auto& [binding, ob] : active) ps.SetActiveRecovery(binding, ob);
+  for (const auto& [binding, wg] : single_site) ps.RememberWriteGen(binding, wg);
+  for (const auto& [binding, info] : pending) ps.RememberGen(binding, info);
   return REDISMODULE_OK;
 }
 
@@ -181,19 +210,12 @@ void* RdbLoadCrdt(RedisModuleIO* rdb, int encver) {
     DestroyCrdtObject(obj);
     return nullptr;
   }
-  // If this key (e.g. RESTORE of an older DUMP snapshot) had a remembered deletion record or
-  // active recovery obligation, attach it to the live object so unrelated cache evictions cannot drop it.
+  // Attach any pending multi-site recovery obligation onto the loaded object (e.g. RESTORE of old DUMP).
   if (obj->binding != 0) {
-    auto& ps = GetCrdtProcessState();
     DeletedGenInfo rec;
-    if (ps.RecallKeyGen(obj->binding, &rec) && !rec.required_peers.empty()) {
-      obj->recovery.MergeFrom(rec.folded_gen, rec.required_peers);
+    if (GetCrdtProcessState().RecallKeyGen(obj->binding, &rec) && rec.HasRecovery()) {
+      obj->recovery.MergeFrom(rec.folded_gen, rec.required_peers, rec.require_any_peer);
     }
-    RecoveryObligation act;
-    if (ps.RecallActiveRecovery(obj->binding, &act) && act.Active()) {
-      obj->recovery.MergeFrom(act.required_folded_gen, act.required_peers);
-    }
-    if (obj->recovery.Active()) ps.SetActiveRecovery(obj->binding, obj->recovery);
   }
   GetCrdtMetrics().rdb_loads.fetch_add(1, std::memory_order_relaxed);
   return obj;
@@ -221,7 +243,6 @@ void DestroyCrdtObject(CrdtObject* obj) {
 void RememberDeletedObj(const CrdtObject* obj) {
   if (!obj || obj->binding == 0) return;
   const std::string& site = GetCrdtConfig().site_id;
-  auto& ps = GetCrdtProcessState();
   DeletedGenInfo info;
   info.write_gen = obj->write_gen;
   info.folded_gen = obj->folded_gen;
@@ -233,14 +254,10 @@ void RememberDeletedObj(const CrdtObject* obj) {
   if (obj->recovery.Active()) {
     if (obj->recovery.required_folded_gen > info.folded_gen) info.folded_gen = obj->recovery.required_folded_gen;
     info.required_peers.insert(obj->recovery.required_peers.begin(), obj->recovery.required_peers.end());
-  }
-  RecoveryObligation act;
-  if (ps.TakeActiveRecovery(obj->binding, &act) && act.Active()) {
-    if (act.required_folded_gen > info.folded_gen) info.folded_gen = act.required_folded_gen;
-    info.required_peers.insert(act.required_peers.begin(), act.required_peers.end());
+    if (obj->recovery.require_any_peer) info.require_any_peer = true;
   }
   if (info.Empty()) return;
-  ps.RememberGen(obj->binding, info);
+  GetCrdtProcessState().RememberGen(obj->binding, info);
 }
 
 void UnlinkCrdt2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {

@@ -2117,17 +2117,15 @@ CrdtErr CrdtObject::MapSet(const LocalEnv& env, const std::vector<std::pair<std:
     return CrdtErr::kOk;
   }
   const MapState* m = Map();
-  uint64_t unrec_fg = env.required_folded_gen;
-  if (env.min_write_gen > write_gen && env.min_write_gen >= 2) {
-    unrec_fg = std::max(unrec_fg, env.min_write_gen - 1);
-  }
-  if (unrec_fg > folded_gen) {
+  if (env.required_folded_gen > folded_gen) {
     for (const auto& [f, v] : last) {
       auto fit = m->fields.find(f);
       if (fit == m->fields.end()) continue;
       if (fit->second.counter.folded.Live()) return CrdtErr::kStale;
       for (const auto& [w, s] : fit->second.counter.slots) {
-        if (tables.Writer(w).gen < unrec_fg && fit->second.counter.SlotLive(w, s)) return CrdtErr::kStale;
+        if (tables.Writer(w).gen < env.required_folded_gen && fit->second.counter.SlotLive(w, s)) {
+          return CrdtErr::kStale;
+        }
       }
     }
   }
@@ -2163,17 +2161,15 @@ CrdtErr CrdtObject::MapDel(const LocalEnv& env, const std::vector<std::string_vi
   }
   std::vector<std::string_view> uniq = Unique(fields);
   const MapState* m = Map();
-  uint64_t unrec_fg = env.required_folded_gen;
-  if (env.min_write_gen > write_gen && env.min_write_gen >= 2) {
-    unrec_fg = std::max(unrec_fg, env.min_write_gen - 1);
-  }
-  if (unrec_fg > folded_gen) {
+  if (env.required_folded_gen > folded_gen) {
     for (auto f : uniq) {
       auto fit = m->fields.find(f);
       if (fit == m->fields.end()) continue;
       if (fit->second.counter.folded.Live()) return CrdtErr::kStale;
       for (const auto& [w, s] : fit->second.counter.slots) {
-        if (tables.Writer(w).gen < unrec_fg && fit->second.counter.SlotLive(w, s)) return CrdtErr::kStale;
+        if (tables.Writer(w).gen < env.required_folded_gen && fit->second.counter.SlotLive(w, s)) {
+          return CrdtErr::kStale;
+        }
       }
     }
   }
@@ -2240,14 +2236,10 @@ CrdtErr CrdtObject::MapIncr(const LocalEnv& env, std::string_view field, uint64_
 
 CrdtErr CrdtObject::Clear(const LocalEnv& env, Delta* delta, LocalResult* res) {
   auto has_unrecovered_prefold = [&](const CounterState& c) {
-    uint64_t unrec_fg = env.required_folded_gen;
-    if (env.min_write_gen > write_gen && env.min_write_gen >= 2) {
-      unrec_fg = std::max(unrec_fg, env.min_write_gen - 1);
-    }
-    if (unrec_fg <= folded_gen) return false;
+    if (env.required_folded_gen <= folded_gen) return false;
     if (c.folded.Live()) return true;
     for (const auto& [w, s] : c.slots) {
-      if (tables.Writer(w).gen < unrec_fg && c.SlotLive(w, s)) return true;
+      if (tables.Writer(w).gen < env.required_folded_gen && c.SlotLive(w, s)) return true;
     }
     return false;
   };

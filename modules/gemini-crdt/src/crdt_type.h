@@ -41,159 +41,147 @@ struct CrdtModuleConfig {
 };
 
 // Remembered generation & peer-membership metadata for a deleted key (persisted via RDB AUX).
-// `required_peers` and `folded_gen` are strictly per-key; only `evicted_write_gen_` is elevated
-// node-wide on cache eviction so unrelated brand-new keys never inherit another key's deletion state.
+// Multi-site keys with recovery obligations are stored in `pending_recovery_` and are NEVER
+// evicted by unrelated deletions; they are cleared only once the key recovers its folded_gen and
+// all required peers. Single-site deleted keys (which have no peers) stay in a bounded 4096 FIFO.
 struct DeletedGenInfo {
   uint64_t write_gen = 0;
   uint64_t folded_gen = 0;
   std::set<std::string> required_peers;
+  bool require_any_peer = false;
 
   void MergeFrom(const DeletedGenInfo& o) {
     if (o.write_gen > write_gen) write_gen = o.write_gen;
     if (o.folded_gen > folded_gen) folded_gen = o.folded_gen;
     required_peers.insert(o.required_peers.begin(), o.required_peers.end());
+    if (o.require_any_peer) require_any_peer = true;
   }
-  bool Empty() const { return write_gen == 0 && folded_gen == 0 && required_peers.empty(); }
+  bool HasRecovery() const { return !required_peers.empty() || require_any_peer; }
+  bool Empty() const { return write_gen == 0 && folded_gen == 0 && !HasRecovery(); }
 };
 
-// Process-level state touched mostly from the main thread (gen cache is mutex-protected for lazyfree).
+// Process-level state touched mostly from the main thread (recovery maps are mutex-protected for lazyfree).
 struct CrdtProcessState {
-  static constexpr size_t kMaxRememberedWriteGens = 4096;
+  static constexpr size_t kMaxSingleSiteRemembered = 4096;
   uint64_t epoch = 0;  // primary epoch: +1 on load and on every replication role change
   HybridClock clock;   // node_hlc
 
   void RememberGen(uint64_t binding, const DeletedGenInfo& info) {
     if (binding == 0 || info.Empty()) return;
     std::lock_guard<std::mutex> lk(wg_mu_);
-    auto it = remembered_gen_.find(binding);
-    if (it != remembered_gen_.end()) {
-      it->second.info.MergeFrom(info);
+    if (info.HasRecovery()) {
+      auto& dst = pending_recovery_[binding];
+      dst.MergeFrom(info);
+      // Fold any prior single-site write_gen into the non-evictable multi-site record.
+      auto sit = single_site_wg_.find(binding);
+      if (sit != single_site_wg_.end()) {
+        if (sit->second.write_gen > dst.write_gen) dst.write_gen = sit->second.write_gen;
+        single_site_order_.erase(sit->second.order_it);
+        single_site_wg_.erase(sit);
+      }
       return;
     }
-    if (remembered_gen_.size() >= kMaxRememberedWriteGens && !remembered_order_.empty()) {
-      uint64_t oldest = remembered_order_.front();
-      remembered_order_.pop_front();
-      auto oit = remembered_gen_.find(oldest);
-      if (oit != remembered_gen_.end()) {
-        // Evicted entries raise ONLY the node-wide monotonic write_gen floor so a deleted key
-        // never regresses below its folded generation after > 4096 unrelated deletions, without
-        // leaking per-key folded_gen / required_peers onto unrelated brand-new keys.
-        if (oit->second.info.write_gen > evicted_write_gen_) evicted_write_gen_ = oit->second.info.write_gen;
-        remembered_gen_.erase(oit);
-      }
+    // If a multi-site pending record already exists for this binding, merge write_gen into it.
+    auto pit = pending_recovery_.find(binding);
+    if (pit != pending_recovery_.end()) {
+      if (info.write_gen > pit->second.write_gen) pit->second.write_gen = info.write_gen;
+      return;
     }
-    remembered_order_.push_back(binding);
-    auto order_it = std::prev(remembered_order_.end());
-    remembered_gen_.emplace(binding, RememberedEntry{info, order_it});
+    if (info.write_gen == 0) return;
+    auto sit = single_site_wg_.find(binding);
+    if (sit != single_site_wg_.end()) {
+      if (info.write_gen > sit->second.write_gen) sit->second.write_gen = info.write_gen;
+      return;
+    }
+    if (single_site_wg_.size() >= kMaxSingleSiteRemembered && !single_site_order_.empty()) {
+      uint64_t oldest = single_site_order_.front();
+      single_site_order_.pop_front();
+      single_site_wg_.erase(oldest);
+    }
+    single_site_order_.push_back(binding);
+    single_site_wg_.emplace(binding, SingleSiteEntry{info.write_gen, std::prev(single_site_order_.end())});
   }
 
-  void RememberWriteGen(uint64_t binding, uint64_t wg) {
-    RememberGen(binding, DeletedGenInfo{wg, 0, {}});
-  }
+  void RememberWriteGen(uint64_t binding, uint64_t wg) { RememberGen(binding, DeletedGenInfo{wg, 0, {}, false}); }
 
-  void MergeEvictedWriteGen(uint64_t wg) {
-    std::lock_guard<std::mutex> lk(wg_mu_);
-    if (wg > evicted_write_gen_) evicted_write_gen_ = wg;
-  }
-
-  // Exact per-key lookup in deleted-key cache (does NOT inherit evicted_write_gen_).
+  // Per-key lookup across pending multi-site recovery and single-site write_gen cache.
   bool RecallKeyGen(uint64_t binding, DeletedGenInfo* out) {
     if (binding == 0) return false;
     std::lock_guard<std::mutex> lk(wg_mu_);
-    auto it = remembered_gen_.find(binding);
-    if (it == remembered_gen_.end()) return false;
-    if (out) *out = it->second.info;
-    return true;
+    auto pit = pending_recovery_.find(binding);
+    if (pit != pending_recovery_.end()) {
+      if (out) *out = pit->second;
+      return true;
+    }
+    auto sit = single_site_wg_.find(binding);
+    if (sit != single_site_wg_.end()) {
+      if (out) *out = DeletedGenInfo{sit->second.write_gen, 0, {}, false};
+      return true;
+    }
+    return false;
   }
 
-  // Active recovery obligation for a LIVE key in the keyspace (never evicted by unrelated deletions).
-  bool RecallActiveRecovery(uint64_t binding, RecoveryObligation* out) {
-    if (binding == 0) return false;
-    std::lock_guard<std::mutex> lk(wg_mu_);
-    auto it = active_recovery_.find(binding);
-    if (it == active_recovery_.end()) return false;
-    if (out) *out = it->second;
-    return true;
-  }
-
-  void SetActiveRecovery(uint64_t binding, const RecoveryObligation& ob) {
+  void SetPendingRecovery(uint64_t binding, uint64_t wg, const RecoveryObligation& ob) {
     if (binding == 0 || !ob.Active()) return;
-    std::lock_guard<std::mutex> lk(wg_mu_);
-    active_recovery_[binding].MergeFrom(ob.required_folded_gen, ob.required_peers);
+    RememberGen(binding, DeletedGenInfo{wg, ob.required_folded_gen, ob.required_peers, ob.require_any_peer});
   }
 
-  bool TakeActiveRecovery(uint64_t binding, RecoveryObligation* out) {
-    if (binding == 0) return false;
-    std::lock_guard<std::mutex> lk(wg_mu_);
-    auto it = active_recovery_.find(binding);
-    if (it == active_recovery_.end()) return false;
-    if (out) *out = std::move(it->second);
-    active_recovery_.erase(it);
-    return true;
-  }
-
-  void ClearActiveRecovery(uint64_t binding, uint64_t cur_write_gen = UINT64_MAX) {
+  // Called once a live key has recovered both folded_gen and all required peers.
+  void ClearPendingRecovery(uint64_t binding, uint64_t cur_write_gen = UINT64_MAX) {
     if (binding == 0) return;
     std::lock_guard<std::mutex> lk(wg_mu_);
-    active_recovery_.erase(binding);
-    auto it = remembered_gen_.find(binding);
-    if (it != remembered_gen_.end()) {
-      it->second.info.folded_gen = 0;
-      it->second.info.required_peers.clear();
-      if (cur_write_gen >= it->second.info.write_gen) {
-        remembered_order_.erase(it->second.order_it);
-        remembered_gen_.erase(it);
+    auto pit = pending_recovery_.find(binding);
+    if (pit == pending_recovery_.end()) return;
+    uint64_t rem_wg = pit->second.write_gen;
+    pending_recovery_.erase(pit);
+    if (cur_write_gen < rem_wg && rem_wg > 0) {
+      // Preserve higher write_gen floor in single_site_wg_ if cur_write_gen hasn't reached it yet.
+      if (single_site_wg_.size() >= kMaxSingleSiteRemembered && !single_site_order_.empty()) {
+        uint64_t oldest = single_site_order_.front();
+        single_site_order_.pop_front();
+        single_site_wg_.erase(oldest);
       }
+      single_site_order_.push_back(binding);
+      single_site_wg_.emplace(binding, SingleSiteEntry{rem_wg, std::prev(single_site_order_.end())});
     }
   }
 
-  // Write-gen floor (includes node-wide evicted_write_gen_).
+  // Strictly per-key write_gen floor (never leaks onto unrelated keys).
   uint64_t RecallWriteGen(uint64_t binding) {
-    std::lock_guard<std::mutex> lk(wg_mu_);
-    uint64_t wg = evicted_write_gen_;
-    if (binding != 0) {
-      auto it = remembered_gen_.find(binding);
-      if (it != remembered_gen_.end() && it->second.info.write_gen > wg) wg = it->second.info.write_gen;
-    }
-    return wg;
+    DeletedGenInfo info;
+    return RecallKeyGen(binding, &info) ? info.write_gen : 0;
   }
 
-  void SnapshotRememberedGens(uint64_t* evicted_wg_out,
-                              std::vector<std::pair<uint64_t, DeletedGenInfo>>* entries_out,
-                              std::vector<std::pair<uint64_t, RecoveryObligation>>* active_out = nullptr) {
+  void SnapshotRememberedGens(std::vector<std::pair<uint64_t, uint64_t>>* single_site_out,
+                              std::vector<std::pair<uint64_t, DeletedGenInfo>>* pending_out) {
     std::lock_guard<std::mutex> lk(wg_mu_);
-    *evicted_wg_out = evicted_write_gen_;
-    entries_out->clear();
-    entries_out->reserve(remembered_order_.size());
-    for (uint64_t b : remembered_order_) {
-      auto it = remembered_gen_.find(b);
-      if (it != remembered_gen_.end()) entries_out->emplace_back(b, it->second.info);
+    single_site_out->clear();
+    single_site_out->reserve(single_site_order_.size());
+    for (uint64_t b : single_site_order_) {
+      auto it = single_site_wg_.find(b);
+      if (it != single_site_wg_.end()) single_site_out->emplace_back(b, it->second.write_gen);
     }
-    if (active_out) {
-      active_out->clear();
-      active_out->reserve(active_recovery_.size());
-      for (const auto& [b, ob] : active_recovery_) active_out->emplace_back(b, ob);
-    }
+    pending_out->clear();
+    pending_out->reserve(pending_recovery_.size());
+    for (const auto& [b, info] : pending_recovery_) pending_out->emplace_back(b, info);
   }
 
   void ClearRememberedGens() {
     std::lock_guard<std::mutex> lk(wg_mu_);
-    evicted_write_gen_ = 0;
-    remembered_gen_.clear();
-    remembered_order_.clear();
-    active_recovery_.clear();
+    single_site_wg_.clear();
+    single_site_order_.clear();
+    pending_recovery_.clear();
   }
 
  private:
-  struct RememberedEntry {
-    DeletedGenInfo info;
+  struct SingleSiteEntry {
+    uint64_t write_gen = 0;
     std::list<uint64_t>::iterator order_it;
   };
   std::mutex wg_mu_;
-  uint64_t evicted_write_gen_ = 0;
-  std::unordered_map<uint64_t, RememberedEntry> remembered_gen_;
-  std::list<uint64_t> remembered_order_;
-  std::unordered_map<uint64_t, RecoveryObligation> active_recovery_;
+  std::unordered_map<uint64_t, SingleSiteEntry> single_site_wg_;
+  std::list<uint64_t> single_site_order_;
+  std::unordered_map<uint64_t, DeletedGenInfo> pending_recovery_;
 };
 
 struct CrdtModuleMetrics {

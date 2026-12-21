@@ -247,6 +247,7 @@ if {[catch {
   assert_eq [rc $d CRDT.SET.MEMBERS ro] {f} "read-only site converges"
   assert_eq [crdt_info $a ro sites] 4 "dc1 knows the progress of dc1 to dc4"
   close $d
+  down D
 
   # -------------------------------------------------------------------------
   puts "-- V2 two-phase generation folding and auto-compaction across 3 sites"
@@ -573,24 +574,124 @@ if {[catch {
     assert_eq [rc $f CRDT.COUNTER.GET s8bc] 11 "Scenario 8b counter = 11 (preserves 7 + 3 + 1)"
     assert_eq [rc $f CRDT.MAP.GET s8bm f] 11 "Scenario 8b map = 11 (preserves 7 + 3 + 1)"
   }
-  # Verify 8c: delayed old DELTA followed by +7 writes at gen >= 2 -> both sites converge to 17!
-  rc $a CRDT.MERGE s8cc $old_s8cc
-  rc $a CRDT.MERGE s8cm $old_s8cm
-  assert_eq [rc $a CRDT.COUNTER.INCRBY s8cc 7] 17 "Scenario 8c local +7 returns 17"
-  assert_eq [rc $a CRDT.MAP.INCRBY s8cm f 7] 17 "Scenario 8c map +7 returns 17"
-  assert_true {[crdt_info $a s8cc write_gen] >= 2} "Scenario 8c write_gen >= 2 after MERGE->write"
-  assert_true {[crdt_info $a s8cm write_gen] >= 2} "Scenario 8c map write_gen >= 2 after MERGE->write"
+  # Verify 8c: delayed old DELTA is STILL rejected with CRDTSTALE even after 4100 deletions!
+  assert_err {rc $a CRDT.MERGE s8cc $old_s8cc} "CRDTSTALE*" "Scenario 8c delayed gen-0 counter DELTA still rejected after 4100 deletions"
+  assert_err {rc $a CRDT.MERGE s8cm $old_s8cm} "CRDTSTALE*" "Scenario 8c delayed gen-0 map DELTA still rejected after 4100 deletions"
+  assert_eq [rc $a CRDT.COUNTER.INCRBY s8cc 7] 7 "Scenario 8c local +7 after DEL+4100 deletions"
+  assert_eq [rc $a CRDT.MAP.INCRBY s8cm f 7] 7 "Scenario 8c map +7 after DEL+4100 deletions"
+  assert_true {[crdt_info $a s8cc write_gen] >= 2} "Scenario 8c write_gen >= 2"
+  assert_true {[crdt_info $a s8cm write_gen] >= 2} "Scenario 8c map write_gen >= 2"
+  # 8a-before (PR #118 rev4 P1-1): DEL -> 4100 deletions -> INCRBY 7 -> COMPACT STILL blocked!
+  assert_eq [kv_get [rc $a CRDT.COMPACT s8cc] folded_gen] 0 "Scenario 8a-before counter COMPACT blocked when deletions precede rebuild"
+  assert_eq [kv_get [rc $a CRDT.COMPACT s8cm] folded_gen] 0 "Scenario 8a-before map COMPACT blocked when deletions precede rebuild"
   sync_all $ab {s8cc s8cm} 3
   foreach f $ab {
-    assert_eq [rc $f CRDT.COUNTER.GET s8cc] 17 "Scenario 8c counter converges to 17"
-    assert_eq [rc $f CRDT.MAP.GET s8cm f] 17 "Scenario 8c map converges to 17"
+    assert_eq [rc $f CRDT.COUNTER.GET s8cc] 17 "Scenario 8c/8a-before counter converges to 17"
+    assert_eq [rc $f CRDT.MAP.GET s8cm f] 17 "Scenario 8c/8a-before map converges to 17"
   }
-  # And a brand-new key on B still syncs to A immediately after all 8200 evictions!
+
+  # 8b-before (PR #118 rev4 P1-1): fold 3 DUMP -> fold 10 -> DEL -> 4100 deletions BEFORE RESTORE -> +1 -> CLEAR/MAP.DEL blocked!
+  rc $a CRDT.COUNTER.INCRBY s8dc 3
+  rc $a CRDT.MAP.INCRBY s8dm f 3
+  sync_all $ab {s8dc s8dm} 2
+  fold_ab $a $b s8dc
+  fold_ab $a $b s8dm
+  set dump_s8dc [rc $a DUMP s8dc]
+  set dump_s8dm [rc $a DUMP s8dm]
+  rc $b CRDT.COUNTER.INCRBY s8dc 7
+  rc $b CRDT.MAP.INCRBY s8dm f 7
+  sync_all $ab {s8dc s8dm} 2
+  fold_ab $a $b s8dc
+  fold_ab $a $b s8dm
+  rc $a DEL s8dc s8dm
+  # Also keep unrelated live (0,0) keys (Counter + Map) NEVER deleted to test P2 (5000111756)!
+  rc $a CRDT.COUNTER.INCRBY s8livec 5
+  rc $a CRDT.MAP.INCRBY s8livem f 5
+  sync_all $ab {s8livec s8livem} 2
+  for {set i 0} {$i < 4100} {incr i} {
+    set tk "s8ev2:$i"
+    rc $a CRDT.COUNTER.INCRBY $tk 1
+    rc $a CRDT.COMPACT $tk
+    rc $a DEL $tk
+  }
+  rc $a RESTORE s8dc 0 $dump_s8dc
+  rc $a RESTORE s8dm 0 $dump_s8dm
+  rc $a CRDT.COUNTER.INCRBY s8dc 1
+  rc $a CRDT.MAP.INCRBY s8dm f 1
+  assert_err {rc $a CRDT.CLEAR s8dc} "CRDTSTALE*" "Scenario 8b-before counter CLEAR blocked when deletions precede RESTORE"
+  assert_err {rc $a CRDT.CLEAR s8dm} "CRDTSTALE*" "Scenario 8b-before map CLEAR blocked when deletions precede RESTORE"
+  assert_err {rc $a CRDT.MAP.DEL s8dm f} "CRDTSTALE*" "Scenario 8b-before MAP.DEL blocked when deletions precede RESTORE"
+  sync_all $ab {s8dc s8dm} 3
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s8dc] 11 "Scenario 8b-before counter = 11"
+    assert_eq [rc $f CRDT.MAP.GET s8dm f] 11 "Scenario 8b-before map = 11"
+  }
+  # Verify P2 (5000111756): unrelated live (0,0) keys can still CLEAR / MAP.DEL / MAP.SET after 4100+ deletions!
+  assert_eq [rc $a CRDT.CLEAR s8livec] 1 "Scenario 8d unrelated live (0,0) counter CLEAR succeeds after 4100+ deletions"
+  assert_eq [rc $a CRDT.MAP.DEL s8livem f] 1 "Scenario 8d unrelated live (0,0) map MAP.DEL succeeds after 4100+ deletions"
+
+  # And a brand-new key on B still syncs to A immediately after 12300 deletions!
   rc $b CRDT.COUNTER.INCRBY s8brandnew 13
   set d_s8new [rc $b CRDT.DELTA s8brandnew]
   assert_eq [kv_get [rc $a CRDT.MERGE s8brandnew $d_s8new] changed] 1 "Scenario 8 brand-new key first MERGE succeeds"
   assert_eq [rc $a CRDT.COUNTER.GET s8brandnew] 13 "Scenario 8 brand-new key = 13"
-  converged $ab {s8ac s8am s8bc s8bm s8cc s8cm s8brandnew} "Scenario 8"
+  converged $ab {s8ac s8am s8bc s8bm s8cc s8cm s8dc s8dm s8brandnew} "Scenario 8"
+
+  # Scenario 9 (PR #118 rev4 P1-2): replica promotion & incremental AOF replay both preserve pending_recovery_!
+  # 9a: Replica R (same site-id=dc1) synced with A -> DEL + +7 + 4100 deletions -> promote R -> COMPACT blocked -> 17!
+  set args(D) [list --GeminiCRDT.site-id dc1 --replicaof 127.0.0.1 $port(A)]
+  set rep [up D]
+  wait_replica_synced $a $rep
+  rc $a CRDT.COUNTER.INCRBY s9rep 10
+  sync_all $ab {s9rep} 2
+  fold_ab $a $b s9rep
+  wait_replica_synced $a $rep
+  rc $a DEL s9rep
+  rc $a CRDT.COUNTER.INCRBY s9rep 7
+  for {set i 0} {$i < 4100} {incr i} {
+    set tk "s9ev:$i"
+    rc $a CRDT.COUNTER.INCRBY $tk 1
+    rc $a CRDT.COMPACT $tk
+    rc $a DEL $tk
+  }
+  wait_replica_synced $a $rep
+  rc $rep REPLICAOF NO ONE
+  assert_eq [kv_get [rc $rep CRDT.COMPACT s9rep] folded_gen] 0 "Scenario 9a promoted replica blocks COMPACT after 4100 deletions"
+  sync_all [list $rep $b] {s9rep} 3
+  assert_eq [rc $rep CRDT.COUNTER.GET s9rep] 17 "Scenario 9a promoted replica = 17"
+  assert_eq [rc $b CRDT.COUNTER.GET s9rep] 17 "Scenario 9a peer B = 17"
+  close $rep
+  down D
+
+  # 9b: Default AOF (aof-use-rdb-preamble yes) with BGREWRITEAOF BEFORE DEL + +7 + 4100 deletions in incremental AOF -> restart -> COMPACT blocked -> 17!
+  rc $a CONFIG SET appendonly yes
+  rc $a CONFIG SET aof-use-rdb-preamble yes
+  wait_aof_rewrite $a
+  rc $a CRDT.COUNTER.INCRBY s9aof 10
+  sync_all $ab {s9aof} 2
+  fold_ab $a $b s9aof
+  rc $a BGREWRITEAOF
+  wait_aof_rewrite $a
+  rc $a DEL s9aof
+  rc $a CRDT.COUNTER.INCRBY s9aof 7
+  for {set i 0} {$i < 4100} {incr i} {
+    set tk "s9aofev:$i"
+    rc $a CRDT.COUNTER.INCRBY $tk 1
+    rc $a CRDT.COMPACT $tk
+    rc $a DEL $tk
+  }
+  close $a
+  down A
+  set args(A) {--GeminiCRDT.site-id dc1 --appendonly yes --aof-use-rdb-preamble yes}
+  set a [up A]
+  set ab [list $a $b]
+  set sites [list $a $b $c]
+  assert_eq [kv_get [rc $a CRDT.COMPACT s9aof] folded_gen] 0 "Scenario 9b AOF incremental replay blocks COMPACT after 4100 deletions"
+  sync_all $ab {s9aof} 3
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s9aof] 17 "Scenario 9b after AOF restart = 17"
+  }
+  converged $ab {s9aof} "Scenario 9b"
 
   foreach f $sites { close $f }
 } err]} {

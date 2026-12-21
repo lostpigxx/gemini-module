@@ -240,22 +240,22 @@ void SignalModified(RedisModuleCtx* ctx, RedisModuleString* key) {
   if (RedisModule_SignalModifiedKey) RedisModule_SignalModifiedKey(ctx, key);
 }
 
-// Synchronizes a live object's RecoveryObligation with CrdtProcessState (combining any deleted-key
-// cache entry and persisted active_recovery_), promotes active obligations out of the evictable
-// deleted-key cache, and clears them once the object has recovered both folded_gen and all peers.
-bool SyncAndCheckRecovery(CrdtObject* obj, std::string_view site, bool promote = true) {
+// Synchronizes a live object's RecoveryObligation with CrdtProcessState::pending_recovery_
+// (which is never evicted by unrelated deletions), and clears it once the object has genuinely
+// recovered both folded_gen and every required peer site. Safe to call on primaries, replicas,
+// and AOF/slot-import replay alike.
+bool SyncAndCheckRecovery(CrdtObject* obj, std::string_view site, bool persist = true) {
   if (!obj || obj->binding == 0) return false;
   auto& ps = GetCrdtProcessState();
   DeletedGenInfo rec;
-  if (ps.RecallKeyGen(obj->binding, &rec) && !rec.required_peers.empty()) {
-    obj->recovery.MergeFrom(rec.folded_gen, rec.required_peers);
-  }
-  RecoveryObligation act;
-  if (ps.RecallActiveRecovery(obj->binding, &act) && act.Active()) {
-    obj->recovery.MergeFrom(act.required_folded_gen, act.required_peers);
+  if (ps.RecallKeyGen(obj->binding, &rec) && rec.HasRecovery()) {
+    obj->recovery.MergeFrom(rec.folded_gen, rec.required_peers, rec.require_any_peer);
   }
   if (!obj->recovery.Active()) return false;
   bool satisfied = obj->folded_gen >= obj->recovery.required_folded_gen;
+  if (satisfied && obj->recovery.require_any_peer) {
+    if (site.empty() ? obj->peers.empty() : !obj->HasOtherPeer(site)) satisfied = false;
+  }
   if (satisfied) {
     for (const std::string& p : obj->recovery.required_peers) {
       if (!site.empty() && p == site) continue;
@@ -268,10 +268,10 @@ bool SyncAndCheckRecovery(CrdtObject* obj, std::string_view site, bool promote =
   }
   if (satisfied) {
     obj->recovery.Clear();
-    if (promote) ps.ClearActiveRecovery(obj->binding, obj->write_gen);
+    if (persist) ps.ClearPendingRecovery(obj->binding, obj->write_gen);
     return false;
   }
-  if (promote) ps.SetActiveRecovery(obj->binding, obj->recovery);
+  if (persist) ps.SetPendingRecovery(obj->binding, obj->write_gen, obj->recovery);
   return true;
 }
 
@@ -326,15 +326,13 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
     created = true;
   }
 
-  // Promote/check any recovery obligation before writing so live unrecovered keys remain protected
-  // even after > 4096 unrelated key deletions and across SAVE + restart.
-  bool unrecovered = SyncAndCheckRecovery(obj, site, /*promote=*/!created);
+  // Sync any pending recovery obligation for this key before writing.
+  bool unrecovered = SyncAndCheckRecovery(obj, site, /*persist=*/!created);
   LocalEnv env;
   env.site = site;
   env.epoch = ps.epoch;
   env.now_ms = NowMs();
-  // Always apply the monotonic write_gen floor (including evicted_write_gen_) so even a deleted key
-  // first recreated via a delayed pre-fold MERGE writes above any previously folded generation.
+  // Strictly per-key write_gen floor (never leaks onto unrelated live keys).
   env.min_write_gen = ps.RecallWriteGen(obj->binding);
   env.required_folded_gen = unrecovered ? obj->recovery.required_folded_gen : 0;
   env.clock = &ps.clock;
@@ -359,7 +357,7 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
   }
   if (created) {
     RedisModule_ModuleTypeSetValue(k.key, CrdtModuleType, obj);
-    if (obj->recovery.Active()) ps.SetActiveRecovery(obj->binding, obj->recovery);
+    if (obj->recovery.Active()) ps.SetPendingRecovery(obj->binding, obj->write_gen, obj->recovery);
   }
   SignalModified(ctx, argv[1]);
   std::string enc;
@@ -831,11 +829,7 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (ActsAsPrimary(flags)) {
     uint64_t req_fg = 0;
     DeletedGenInfo rec;
-    if (ps.RecallKeyGen(key_binding, &rec) && !rec.required_peers.empty()) req_fg = rec.folded_gen;
-    RecoveryObligation act;
-    if (ps.RecallActiveRecovery(key_binding, &act) && act.Active() && act.required_folded_gen > req_fg) {
-      req_fg = act.required_folded_gen;
-    }
+    if (ps.RecallKeyGen(key_binding, &rec) && rec.HasRecovery()) req_fg = rec.folded_gen;
     if (k.obj && k.obj->recovery.Active() && k.obj->recovery.required_folded_gen > req_fg) {
       req_fg = k.obj->recovery.required_folded_gen;
     }
@@ -886,8 +880,10 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RedisModule_Replicate(ctx, "CRDT.MERGE", "ss", argv[1], argv[2]);
     if (stats.data_changed) Notify(ctx, "crdt.merge", argv[1]);
     const std::string& site = GetCrdtConfig().site_id;
+    // Always sync/clear recovery obligations on primaries, replicas, and AOF replay alike so
+    // replicas and AOF restarts retain identical protection as the primary.
+    if (obj) SyncAndCheckRecovery(obj, site);
     if (ActsAsPrimary(flags)) {
-      SyncAndCheckRecovery(obj, site);
       if (GetCrdtConfig().auto_gc.load() && !site.empty()) {
         AutoCollect(ctx, argv[1], obj, site);
       }
@@ -1277,6 +1273,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return REDISMODULE_OK;
   }
   RedisModule_ModuleTypeSetValue(key.key, CrdtModuleType, obj);
+  SyncAndCheckRecovery(obj, GetCrdtConfig().site_id);
   SignalModified(ctx, argv[1]);
   if (!loading) {
     if (slot_import) {

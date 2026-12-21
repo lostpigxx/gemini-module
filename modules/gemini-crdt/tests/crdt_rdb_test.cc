@@ -183,18 +183,35 @@ TEST_F(CrdtRdbTest, MemUsageAndFreeEffort) {
 TEST_F(CrdtRdbTest, UnlinkRecordsWriteGenAndDestroyDoesNotPoison) {
   auto& ps = GetCrdtProcessState();
   ps.ClearRememberedGens();
+  // Multi-site object unlink records write_gen, folded_gen, and required peer sites in pending_recovery_.
   uint64_t b_unlink = KeyBinding(0, "unlink_gen_key");
   CrdtObject* v1 = NewCrdtObject(CrdtType::kCounter);
   v1->binding = b_unlink;
   v1->write_gen = 7;
   v1->folded_gen = 5;
+  v1->tables.InternSite("dc2");
   EXPECT_EQ(ps.RecallWriteGen(b_unlink), 0u);
   UnlinkCrdt2(nullptr, v1);
   DeletedGenInfo got;
   ASSERT_TRUE(ps.RecallKeyGen(b_unlink, &got));
   EXPECT_EQ(got.write_gen, 7u);
   EXPECT_EQ(got.folded_gen, 5u);
+  EXPECT_EQ(got.required_peers, (std::set<std::string>{"dc2"}));
+  EXPECT_TRUE(got.HasRecovery());
   DestroyCrdtObject(v1);
+
+  // Single-site object unlink records write_gen without activating multi-site recovery.
+  uint64_t b_single = KeyBinding(0, "unlink_single_site_key");
+  CrdtObject* v_single = NewCrdtObject(CrdtType::kCounter);
+  v_single->binding = b_single;
+  v_single->write_gen = 4;
+  v_single->folded_gen = 2;
+  UnlinkCrdt2(nullptr, v_single);
+  DeletedGenInfo got_single;
+  ASSERT_TRUE(ps.RecallKeyGen(b_single, &got_single));
+  EXPECT_EQ(got_single.write_gen, 4u);
+  EXPECT_FALSE(got_single.HasRecovery());
+  DestroyCrdtObject(v_single);
 
   // DestroyCrdtObject (used on error/discard paths) must not pollute RememberGen.
   uint64_t b_discard = KeyBinding(0, "discard_gen_key");
@@ -209,56 +226,66 @@ TEST_F(CrdtRdbTest, UnlinkRecordsWriteGenAndDestroyDoesNotPoison) {
 TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
   auto& ps = GetCrdtProcessState();
   ps.ClearRememberedGens();
-  uint64_t b_first = KeyBinding(0, "evicted_key_0");
-  ps.RememberGen(b_first, DeletedGenInfo{12, 10, {"dc2", "dc3"}});
-  // Insert > kMaxRememberedWriteGens keys to force eviction of b_first into evicted_write_gen_.
-  for (size_t i = 1; i <= CrdtProcessState::kMaxRememberedWriteGens + 5; ++i) {
+  uint64_t b_multi = KeyBinding(0, "multisite_key_0");
+  ps.RememberGen(b_multi, DeletedGenInfo{12, 10, {"dc2", "dc3"}, false});
+  // Insert > kMaxSingleSiteRemembered single-site keys: must NEVER evict b_multi or poison unrelated keys!
+  for (size_t i = 1; i <= CrdtProcessState::kMaxSingleSiteRemembered + 5; ++i) {
     uint64_t b = KeyBinding(0, "other_key_" + std::to_string(i));
-    ps.RememberGen(b, DeletedGenInfo{2, 1, {}});
+    ps.RememberGen(b, DeletedGenInfo{2, 0, {}, false});
   }
-  // Evicted key retains monotonic write_gen floor, while unrelated brand-new keys do NOT inherit
-  // per-key folded_gen or required_peers!
-  EXPECT_EQ(ps.RecallWriteGen(b_first), 12u);
+  DeletedGenInfo multi_got;
+  ASSERT_TRUE(ps.RecallKeyGen(b_multi, &multi_got));
+  EXPECT_EQ(multi_got.write_gen, 12u);
+  EXPECT_EQ(multi_got.folded_gen, 10u);
+  EXPECT_EQ(multi_got.required_peers, (std::set<std::string>{"dc2", "dc3"}));
+  // Unrelated brand-new or live (0,0) keys inherit NOTHING (write_gen == 0, no recovery).
   DeletedGenInfo brand_new;
   EXPECT_FALSE(ps.RecallKeyGen(KeyBinding(0, "brand_new_unrelated"), &brand_new));
+  EXPECT_EQ(ps.RecallWriteGen(KeyBinding(0, "brand_new_unrelated")), 0u);
 
-  // Persist via AuxSaveCrdt2 (including active_recovery_ for a live unrecovered key), wipe, reload.
+  // Persist via AuxSaveCrdt2 (AUX v4), wipe process state, reload via AuxLoadCrdt.
   uint64_t b_live = KeyBinding(0, "surviving_remembered");
-  ps.RememberGen(b_live, DeletedGenInfo{20, 18, {"dc2", "dc3"}});
-  uint64_t b_active = KeyBinding(0, "live_unrecovered_key");
-  ps.SetActiveRecovery(b_active, RecoveryObligation{3, {"dc2"}});
+  ps.RememberGen(b_live, DeletedGenInfo{20, 18, {"dc2"}, false});
   MockRdbStream stream;
   AuxSaveCrdt2(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
   ps.ClearRememberedGens();
-  EXPECT_EQ(ps.RecallWriteGen(b_first), 0u);
+  EXPECT_EQ(ps.RecallWriteGen(b_multi), 0u);
   EXPECT_EQ(ps.RecallWriteGen(b_live), 0u);
-  RecoveryObligation act_got;
-  EXPECT_FALSE(ps.RecallActiveRecovery(b_active, &act_got));
 
   stream.Rewind();
   ASSERT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
-  EXPECT_EQ(ps.RecallWriteGen(b_first), 12u);
-  EXPECT_FALSE(ps.RecallKeyGen(KeyBinding(0, "brand_new_unrelated"), &brand_new));
+  ASSERT_TRUE(ps.RecallKeyGen(b_multi, &multi_got));
+  EXPECT_EQ(multi_got.write_gen, 12u);
+  EXPECT_EQ(multi_got.folded_gen, 10u);
+  EXPECT_EQ(multi_got.required_peers, (std::set<std::string>{"dc2", "dc3"}));
+  EXPECT_EQ(ps.RecallWriteGen(KeyBinding(0, "brand_new_unrelated")), 0u);
   DeletedGenInfo live_got;
   ASSERT_TRUE(ps.RecallKeyGen(b_live, &live_got));
   EXPECT_EQ(live_got.write_gen, 20u);
   EXPECT_EQ(live_got.folded_gen, 18u);
-  EXPECT_EQ(live_got.required_peers, (std::set<std::string>{"dc2", "dc3"}));
-  ASSERT_TRUE(ps.RecallActiveRecovery(b_active, &act_got));
-  EXPECT_EQ(act_got.required_folded_gen, 3u);
-  EXPECT_EQ(act_got.required_peers, (std::set<std::string>{"dc2"}));
+  EXPECT_EQ(live_got.required_peers, (std::set<std::string>{"dc2"}));
 
-  // Pre-release AUX v1 compatibility loader still loads cleanly.
+  // Pre-release AUX v1 compatibility loader preserves had_peers=1 via require_any_peer=true.
   MockRdbStream v1;
-  RedisModule_SaveUnsigned(v1.IO(), 1);  // ver = 1
-  RedisModule_SaveUnsigned(v1.IO(), 9);  // ev_wg
-  RedisModule_SaveUnsigned(v1.IO(), 1);  // ev_fg
-  RedisModule_SaveUnsigned(v1.IO(), 1);  // ev_hp
-  RedisModule_SaveUnsigned(v1.IO(), 0);  // count = 0
+  uint64_t b_v1 = KeyBinding(0, "v1_multisite_key");
+  RedisModule_SaveUnsigned(v1.IO(), 1);     // ver = 1
+  RedisModule_SaveUnsigned(v1.IO(), 0);     // ev_wg
+  RedisModule_SaveUnsigned(v1.IO(), 0);     // ev_fg
+  RedisModule_SaveUnsigned(v1.IO(), 0);     // ev_hp
+  RedisModule_SaveUnsigned(v1.IO(), 1);     // count = 1
+  RedisModule_SaveUnsigned(v1.IO(), b_v1);  // binding
+  RedisModule_SaveUnsigned(v1.IO(), 2);     // wg
+  RedisModule_SaveUnsigned(v1.IO(), 1);     // fg
+  RedisModule_SaveUnsigned(v1.IO(), 1);     // hp = 1
   ps.ClearRememberedGens();
   v1.Rewind();
   ASSERT_EQ(AuxLoadCrdt(v1.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
-  EXPECT_EQ(ps.RecallWriteGen(KeyBinding(0, "any")), 9u);
+  DeletedGenInfo v1_got;
+  ASSERT_TRUE(ps.RecallKeyGen(b_v1, &v1_got));
+  EXPECT_EQ(v1_got.write_gen, 2u);
+  EXPECT_EQ(v1_got.folded_gen, 1u);
+  EXPECT_TRUE(v1_got.require_any_peer);
+  EXPECT_TRUE(v1_got.HasRecovery());
 
   // Reject bad encver or truncated AUX payload.
   stream.Rewind();

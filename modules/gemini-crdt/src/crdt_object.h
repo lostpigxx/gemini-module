@@ -326,20 +326,23 @@ struct OwnWriter {
   uint64_t epoch = 0;
 };
 
-// Local-only recovery obligation for a live key recreated or restored after a local DEL.
+// Local-only recovery obligation for a key recreated or restored after a local DEL.
 // Never encoded on the wire, replicated, or included in StateDigest.
 struct RecoveryObligation {
   uint64_t required_folded_gen = 0;
   std::set<std::string> required_peers;
+  bool require_any_peer = false;  // set when upgraded from pre-release AUX v1 had_peers=1
 
-  bool Active() const { return !required_peers.empty(); }
+  bool Active() const { return !required_peers.empty() || require_any_peer; }
   void Clear() {
     required_folded_gen = 0;
     required_peers.clear();
+    require_any_peer = false;
   }
-  void MergeFrom(uint64_t fg, const std::set<std::string>& peers) {
+  void MergeFrom(uint64_t fg, const std::set<std::string>& peers, bool any_peer = false) {
     if (fg > required_folded_gen) required_folded_gen = fg;
     required_peers.insert(peers.begin(), peers.end());
+    if (any_peer) require_any_peer = true;
   }
 };
 
