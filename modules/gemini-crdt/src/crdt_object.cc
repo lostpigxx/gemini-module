@@ -382,6 +382,17 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats) {
     if (!xl || !CausalContext::ListIncludes(*xl, list)) return CrdtErr::kStale;
   }
 
+  // Tombstone remove-set validation: every dot in D_r must already be covered by the delta range
+  // or by this state's context. Prevents untrusted deltas from declaring arbitrary unseen dots as
+  // known and silently dropping future events.
+  for (const auto& [r, dr] : ds.tombstones) {
+    for (const Dot& x : dr) {
+      if (ds.ctx.Contains(x)) continue;
+      int64_t xw = tables.FindWriter(ds.tables.WriterSite(x.writer), ds.tables.Writer(x.writer).wid);
+      if (xw < 0 || !ctx.Contains(static_cast<uint32_t>(xw), x.t)) return CrdtErr::kInvalidPayload;
+    }
+  }
+
   // Site and writer limits: the merged state must stay loadable (D18).
   {
     std::set<std::string_view> new_sites;
@@ -701,9 +712,12 @@ CrdtErr CrdtState::ExtractDelta(const ContextMsg* cq, std::string_view origin_si
     os.peers[site].UnionWith(map_ctx(c));
   }
   if (!origin_site.empty()) {
-    uint32_t o = os.tables.InternSite(origin_site);
-    out->origin = o;
-    if (!ctx.Empty()) os.peers[o].UnionWith(map_ctx(ctx));
+    int64_t existing = os.tables.FindSite(origin_site);
+    if (existing >= 0 || os.tables.SiteCount() < kMaxSites) {
+      uint32_t o = existing >= 0 ? static_cast<uint32_t>(existing) : os.tables.InternSite(origin_site);
+      out->origin = o;
+      if (!ctx.Empty()) os.peers[o].UnionWith(map_ctx(ctx));
+    }
   }
 
   if (os.tables.SiteCount() > kMaxSites || os.tables.WriterCount() > kMaxWriters) return CrdtErr::kWriterLimit;
@@ -756,6 +770,33 @@ size_t CrdtState::ApplyFloor(const CausalContext& floor, CausalContext* effectiv
   if (changed) *changed = grew || removed > 0;
   if (effective) *effective = std::move(eff);
   return removed;
+}
+
+size_t CrdtState::CompactTombstones(size_t max_tombstones, CausalContext* effective, bool* changed) {
+  if (effective) effective->Clear();
+  if (changed) *changed = false;
+  if (max_tombstones == 0 || tombstones.size() <= max_tombstones) return 0;
+  const size_t target = max_tombstones / 2;
+  const size_t drop_count = tombstones.size() - target;
+
+  std::vector<Dot> order;
+  order.reserve(tombstones.size());
+  for (const auto& [r, dr] : tombstones) order.push_back(r);
+  std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(drop_count), order.end(),
+                   [&](const Dot& a, const Dot& b) {
+                     if (a.t != b.t) return a.t < b.t;
+                     return tables.CanonDotLess(a, b);
+                   });
+
+  std::map<uint32_t, uint64_t> max_t;
+  for (size_t i = 0; i < drop_count; ++i) {
+    const Dot& d = order[i];
+    auto it = max_t.find(d.writer);
+    if (it == max_t.end() || d.t > it->second) max_t[d.writer] = d.t;
+  }
+  CausalContext floor;
+  for (const auto& [w, hi] : max_t) floor.AddRange(w, 0, hi);
+  return ApplyFloor(floor, effective, changed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,6 +1139,20 @@ void CrdtObject::CloneInto(CrdtObject* out) const {
   out->CopyFrom(*this);
   out->binding = binding;
   out->own = OwnWriter();
+}
+
+CrdtErr CrdtObject::MergeExternal(const Delta& d, uint64_t current_epoch, MergeStats* stats) {
+  if (own.valid && own.epoch == current_epoch && own.writer < tables.WriterCount()) {
+    int64_t dw = d.st.tables.FindWriter(tables.WriterSite(own.writer), tables.Writer(own.writer).wid);
+    if (dw >= 0) {
+      const IntervalList* dlist = d.st.ctx.Find(static_cast<uint32_t>(dw));
+      if (dlist && !dlist->empty()) {
+        const IntervalList* xlist = ctx.Find(own.writer);
+        if (!xlist || !CausalContext::ListIncludes(*xlist, *dlist)) return CrdtErr::kInvalidPayload;
+      }
+    }
+  }
+  return Merge(d, stats);
 }
 
 CrdtErr CrdtObject::CounterIncr(const LocalEnv& env, uint64_t pos, uint64_t neg, Delta* delta, LocalResult* res) {

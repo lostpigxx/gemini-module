@@ -89,6 +89,21 @@ if {[catch {
   assert_eq [rc $r1 CRDT.COUNTER.GET pc] 5 "replica counter value"
   assert_eq [rc $r1 CRDT.MAP.GETALL ph] {g w n 2} "replica map value"
 
+  # Tombstone watermark compaction on the primary replicates as CRDT.GC FLOOR so replicas with
+  # a different max-tombstones setting stay byte-for-byte identical.
+  rc $p CONFIG SET GeminiCRDT.max-tombstones 6
+  rc $r2 CONFIG SET GeminiCRDT.max-tombstones 0
+  for {set i 0} {$i <= 10} {incr i} {
+    rc $p CRDT.LWW.SET pcap "v$i"
+  }
+  rc $p CONFIG SET GeminiCRDT.max-tombstones 10000
+  lappend keys pcap
+  wait_replica_synced $p $r1
+  wait_replica_synced $p $r2
+  same_state $p $r1 {pcap} "tombstone cap replicated to R1"
+  same_state $p $r2 {pcap} "tombstone cap replicated to R2 (max-tombstones=0)"
+  assert_true {[crdt_info $r2 pcap tombstones] <= 6} "R2 applied replicated cap floor"
+
   # -------------------------------------------------------------------------
   puts "-- replicas reject CRDT writes from clients"
   set ctx [rc $p CRDT.CONTEXT ps]

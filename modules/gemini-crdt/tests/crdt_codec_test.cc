@@ -573,6 +573,21 @@ TEST(CrdtCodecTest, RejectsSemanticViolations) {
   B dr;
   dr.Hdr(1, 2).Tables1().V(0).Empty().Ctx1(0, 1).Empty().Empty().V(1).Str("a").V(1).V(0).V(2);
   EXPECT_EQ(DecDelta(dr.s), CrdtErr::kInvalidPayload);
+  // FULL DELTA: removed dot outside range, and tombstone below gc_floor.
+  B fdr;
+  fdr.Hdr(1, 2, 1).Tables1().V(1).Empty().Ctx1(1, 2).Empty().Empty().V(1).V(0).V(2).V(1).V(0).V(1).Empty();
+  EXPECT_EQ(DecDelta(fdr.s), CrdtErr::kInvalidPayload);
+  B ftb;
+  ftb.Hdr(1, 2, 1).Tables1().V(1).Empty().Ctx1(0, 3).Ctx1(0, 2).Empty().V(1).V(0).V(2).V(1).V(0).V(1).Empty();
+  EXPECT_EQ(DecDelta(ftb.s), CrdtErr::kInvalidPayload);
+  // Incremental DELTA with explicit base: removed dot outside base U range is rejected.
+  B idr;
+  idr.Hdr(1, 2).Tables1().V(1).Ctx1(0, 1).Ctx1(2, 3).Empty().V(1).V(0).V(3).V(1).V(0).V(2).Empty();
+  EXPECT_EQ(DecDelta(idr.s), CrdtErr::kInvalidPayload);
+  // Incremental DELTA with explicit base: removed dot covered by base is accepted.
+  B idrok;
+  idrok.Hdr(1, 2).Tables1().V(1).Ctx1(0, 1).Ctx1(2, 3).Empty().V(1).V(0).V(3).V(1).V(0).V(1).Empty();
+  EXPECT_EQ(DecDelta(idrok.s), CrdtErr::kOk);
 }
 
 }  // namespace

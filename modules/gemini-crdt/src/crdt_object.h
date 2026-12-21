@@ -192,6 +192,9 @@ struct CrdtState {
   bool HasTombstoneIn(const CausalContext& c) const;
   // gc_floor |= (floor & ctx); removes tombstones r in gc_floor. Returns the number removed.
   size_t ApplyFloor(const CausalContext& floor, CausalContext* effective, bool* changed);
+  // Watermark protection: when tombstones.size() exceeds `max_tombstones` (> 0), advances gc_floor
+  // over the oldest tombstones to compact down to max_tombstones / 2. Returns the number removed.
+  size_t CompactTombstones(size_t max_tombstones, CausalContext* effective, bool* changed);
 
   // Reads.
   Int128 CounterValue() const;
@@ -270,6 +273,11 @@ class CrdtObject : public CrdtState {
 
   // Deep copy for copy2: keeps binding, drops `own`.
   void CloneInto(CrdtObject* out) const;
+
+  // Merges an external delta (CRDT.MERGE). Rejects deltas that attempt to introduce unknown dots
+  // for this object's currently active local writer (`own` in `current_epoch`) before delegating
+  // to CrdtState::Merge. Atomic: on any error the state is unchanged.
+  CrdtErr MergeExternal(const Delta& d, uint64_t current_epoch, MergeStats* stats);
 
   // Local writes. Each builds the event delta into `delta` (with its own tables) and applies it
   // through Merge. When no event is produced, `delta` is left empty and result.has_event is false.

@@ -20,6 +20,8 @@ namespace gemini_crdt {
 inline constexpr const char* kCrdtTypeName = "GmCRDT---";
 inline constexpr int kCrdtRdbEncVer = 1;
 inline constexpr long long kDefaultMaxClockDriftMs = 5000;
+inline constexpr long long kDefaultMaxTombstones = 10000;
+inline constexpr long long kMaxTombstonesConfigLimit = 10000000;
 
 extern RedisModuleType* CrdtModuleType;
 
@@ -27,6 +29,7 @@ struct CrdtModuleConfig {
   std::string site_id;  // immutable after load; empty = not configured
   std::atomic<uint64_t> max_clock_drift_ms{static_cast<uint64_t>(kDefaultMaxClockDriftMs)};
   std::atomic<bool> auto_gc{true};
+  std::atomic<uint64_t> max_tombstones{static_cast<uint64_t>(kDefaultMaxTombstones)};
 };
 
 // Process-level state touched only from the main thread.
@@ -41,11 +44,13 @@ struct CrdtModuleMetrics {
   std::atomic<uint64_t> merges{0};
   std::atomic<uint64_t> merges_changed{0};
   std::atomic<uint64_t> stale_base_rejections{0};
+  std::atomic<uint64_t> invalid_delta_rejections{0};
   std::atomic<uint64_t> key_binding_rejections{0};
   std::atomic<uint64_t> writer_limit_rejections{0};
   std::atomic<uint64_t> deltas_served{0};
   std::atomic<uint64_t> full_deltas_served{0};
   std::atomic<uint64_t> tombstones_collected{0};
+  std::atomic<uint64_t> tombstone_cap_compactions{0};
   std::atomic<uint64_t> clock_drift_clamps{0};
   std::atomic<uint64_t> dot_conflicts{0};
   std::atomic<uint64_t> loadchunks_executed{0};

@@ -590,7 +590,8 @@ gc_floor = gc_floor ∪ stable
 
 ### 5.4 自动回收与手动回收
 
-- 自动回收：`GeminiCRDT.auto-gc yes`（默认）时，每次 `CRDT.MERGE` 改变状态后执行 5.2 与 5.3 节的计算。本地写命令不改变任何站点的已知上下文，不触发计算。
+- 自动回收：`GeminiCRDT.auto-gc yes`（默认）时，每次 `CRDT.MERGE` 改变状态后执行 5.2 与 5.3 节的计算。本地写命令不改变任何站点的已知上下文，不触发稳定点计算。
+- 水位保护：`GeminiCRDT.max-tombstones`（默认 `10000`，`0` 为关闭）用于防止分区或慢站点期间热键覆盖导致墓碑无限累积。当主节点在本地写或 `CRDT.MERGE` 后发现单键墓碑数超过上限时，按 `(t, 规范点序)` 选取最旧的超额部分（回落至 `max-tombstones / 2`），按写入者前缀推进 `gc_floor` 并将有效下界以 `CRDT.GC key FLOOR` 显式复制到从节点，计入 `tombstone_cap_compactions`。
 - 手动回收：`CRDT.GC key` 立即按 5.2 节计算并回收；`CRDT.GC key FLOOR <context>` 由运维人员直接指定回收下界。指定的下界不必是真实的稳定点：回收任意墓碑都不破坏正确性（4.4 节），只会使上下文不包含该下界的站点收到全量增量。
 
 ### 5.5 站点下线与未配置站点标识的节点
@@ -893,6 +894,7 @@ ACL SETUSER app on ><password> ~* +@read +@write +@connection -crdt.merge -crdt.
 | `GeminiCRDT.site-id` | 字符串，启动时设定 | 空 | 1–64 字节，`[A-Za-z0-9._:-]` | 本站点标识。为空时拒绝本地写命令，合并、增量提取与读命令照常工作。注册为 `REDISMODULE_CONFIG_IMMUTABLE`，只能在启动参数或配置文件中设定。 |
 | `GeminiCRDT.max-clock-drift-ms` | 整数 | `5000` | `0`–`86400000` | 假设的最大时钟偏差 `D`，只用于接收时钟截断（3.2 节）。 |
 | `GeminiCRDT.auto-gc` | 布尔 | `yes` | | 合并后是否自动按因果稳定点回收墓碑。 |
+| `GeminiCRDT.max-tombstones` | 整数 | `10000` | `0`–`10000000` | 单键墓碑水位上限；超过时主节点自动将最旧一半墓碑折入 `gc_floor` 并显式复制。`0` 表示不限制。 |
 
 启动示例：
 
@@ -913,9 +915,10 @@ valkey-server --loadmodule ./build/gemini_crdt.so --GeminiCRDT.site-id dc2 --Gem
 | `local_events` | 本地生成的事件数 |
 | `merges` / `merges_changed` | 执行的合并次数与其中改变状态的次数 |
 | `stale_base_rejections` | 因基准失效拒绝的增量数 |
+| `invalid_delta_rejections` | 因载荷非法、冒用活跃本地写入者或墓碑移除集越界拒绝的增量数 |
 | `key_binding_rejections` | 因键名绑定不一致拒绝的命令数 |
 | `deltas_served` / `full_deltas_served` | 提供的增量数与其中全量回退的次数 |
-| `tombstones_collected` | 回收的墓碑总数 |
+| `tombstones_collected` / `tombstone_cap_compactions` | 回收的墓碑总数与触发墓碑水位压缩的次数 |
 | `clock_drift_clamps` | 接收时间戳被截断的次数 |
 | `dot_conflicts` | 同一点对应不同内容的次数 |
 | `loadchunks_executed` / `loadchunk_incomplete_keys` | 分块加载的执行数与加载结束时未完成的键数 |

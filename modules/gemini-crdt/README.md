@@ -71,6 +71,7 @@ SCAN, keeps one context per key and peer, retries `CRDTSTALE`, and talks to peer
 | `GeminiCRDT.site-id` | empty | Immutable; set in the config file or on the command line. Without it the server is a read-only site: reads and `CRDT.MERGE` work, local writes are rejected. Primaries and replicas of one site use the same value. |
 | `GeminiCRDT.max-clock-drift-ms` | `5000` | Range `0..86400000`. |
 | `GeminiCRDT.auto-gc` | `yes` | Collect stable tombstones after each `CRDT.MERGE` that changes the key. |
+| `GeminiCRDT.max-tombstones` | `10000` | Range `0..10000000` (`0` disables). When a key exceeds this cap on the primary (e.g. during a partition), the oldest tombstones are folded into `gc_floor` down to half the cap and replicated via `CRDT.GC key FLOOR`. |
 
 ```text
 loadmodule /path/to/gemini_crdt.so
@@ -78,9 +79,9 @@ GeminiCRDT.site-id dc1
 ```
 
 `INFO GeminiCRDT` reports `site_id`, `hlc`, `epoch`, `writers_created`, `local_events`, `merges`, `merges_changed`,
-`stale_base_rejections`, `key_binding_rejections`, `writer_limit_rejections`, `deltas_served`, `full_deltas_served`,
-`tombstones_collected`, `clock_drift_clamps`, `dot_conflicts`, `loadchunks_executed`, `loadchunk_incomplete_keys`,
-`rdb_loads`, `rdb_saves` and `aof_rewrites`. `dot_conflicts` counts dots received with different contents and must
+`stale_base_rejections`, `invalid_delta_rejections`, `key_binding_rejections`, `writer_limit_rejections`,
+`deltas_served`, `full_deltas_served`, `tombstones_collected`, `tombstone_cap_compactions`, `clock_drift_clamps`,
+`dot_conflicts`, `loadchunks_executed`, `loadchunk_incomplete_keys`, `rdb_loads`, `rdb_saves` and `aof_rewrites`. `dot_conflicts` counts dots received with different contents and must
 stay `0`; a non-zero value means a corrupted or forged delta reached the server. A steadily growing
 `full_deltas_served` means some site's context is below the collection floor.
 
@@ -96,9 +97,11 @@ ACL SETUSER crdt-syncer on >syncer-password -@all +@crdt-sync +scan +ping +psubs
 
 On Redis 7.2 the custom categories are not available; grant the four synchronization commands individually.
 
-**Trust boundary.** Deltas received through `CRDT.MERGE` are trusted. A client allowed to run `CRDT.MERGE` can send a
-forged delta that makes local writes on the whole process fail (for example with `ERR CRDT clock exhausted`) until
-the server restarts, so grant the synchronization commands only to the syncer user.
+**Trust boundary.** `CRDT.MERGE` rejects external deltas that try to forge unknown timestamps for the key's active
+local writer or whose tombstone remove sets reference dots outside the delta range and receiver context
+(`invalid_delta_rejections`), and `CRDT.DELTA` omits `origin` when a key already holds 1024 sites and the serving site
+is not among them. Even so, `CRDT.MERGE` can still inject arbitrary events under other writer identities, so grant the
+synchronization commands only to the syncer user.
 
 ## Persistence, replication and cluster
 

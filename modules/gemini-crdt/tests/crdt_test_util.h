@@ -150,7 +150,7 @@ struct Node {
     bool created = !obj;
     if (created) obj = std::make_unique<CrdtObject>(CrdtType::kNone);
     MergeStats st;
-    CrdtErr e = obj->Merge(d, &st);
+    CrdtErr e = obj->MergeExternal(d, epoch, &st);
     if (e != CrdtErr::kOk) {
       if (created) obj.reset();
       return e;

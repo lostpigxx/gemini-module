@@ -721,6 +721,132 @@ TEST(CrdtObjectTest, SiteLimitRejectsMerge) {
   newsite.obj = std::make_unique<CrdtObject>();
   base.obj->CloneInto(newsite.obj.get());
   EXPECT_EQ(newsite.Add({"w"}), CrdtErr::kWriterLimit);
+
+  // ExtractDelta from a site outside the 1024-site table omits origin and succeeds.
+  Delta ext;
+  ASSERT_EQ(base.obj->ExtractDelta(nullptr, "s9998", &ext), CrdtErr::kOk);
+  EXPECT_EQ(ext.origin, -1);
+  EXPECT_EQ(ext.st.tables.SiteCount(), kMaxSites);
+  Delta wire;
+  ASSERT_EQ(Wire(ext, &wire), CrdtErr::kOk);
+  EXPECT_EQ(wire.origin, -1);
+  CrdtObject target;
+  MergeStats ms;
+  ASSERT_EQ(target.Merge(wire, &ms), CrdtErr::kOk);
+  EXPECT_EQ(Hex(target), Hex(*base.obj));
+}
+
+// ---------------------------------------------------------------------------
+// Trust boundary hardening & tombstone watermark protection (P0)
+// ---------------------------------------------------------------------------
+
+TEST(CrdtObjectTest, RejectsForgedDeltaImpersonatingActiveLocalWriter) {
+  Node a("dc1", CrdtType::kLww, 1);
+  ASSERT_EQ(a.Set("v1"), CrdtErr::kOk);
+  ASSERT_TRUE(a.obj->own.valid);
+  uint32_t own_w = a.obj->own.writer;
+  uint64_t own_wid = a.obj->tables.Writer(own_w).wid;
+  uint64_t own_t = a.obj->ctx.MaxKnown(own_w);
+  std::string before = StateBytes(*a.obj);
+
+  // Forge a delta claiming a future timestamp (2^63 - 1) under a's active local writer.
+  Delta forged;
+  forged.st.type = CrdtType::kLww;
+  forged.st.InitPayload(CrdtType::kLww);
+  uint32_t dw = forged.st.tables.InternWriter("dc1", own_wid);
+  forged.st.ctx.AddRange(dw, own_t, kMaxTimestamp);
+  forged.st.AddRegEntry(Dot{dw, kMaxTimestamp}, "poison");
+  Delta wire;
+  ASSERT_EQ(Wire(forged, &wire), CrdtErr::kOk);
+
+  EXPECT_EQ(a.MergeDelta(wire), CrdtErr::kInvalidPayload);
+  EXPECT_EQ(StateBytes(*a.obj), before);
+  EXPECT_EQ(Lww(*a.obj), "v1");
+  // Process clock was not exhausted; subsequent local writes on this key and other keys succeed.
+  EXPECT_LT(a.clock.Current(), kMaxTimestamp);
+  ASSERT_EQ(a.Set("v2"), CrdtErr::kOk);
+  EXPECT_EQ(Lww(*a.obj), "v2");
+
+  // Legitimate deltas echoing back already-known dots of the active writer are still accepted.
+  Node b("dc2", CrdtType::kLww, 2);
+  ASSERT_EQ(SyncOnce(a, b), CrdtErr::kOk);
+  Delta full_from_b;
+  ASSERT_EQ(b.DeltaFor(nullptr, &full_from_b), CrdtErr::kOk);
+  ASSERT_EQ(a.MergeDelta(full_from_b), CrdtErr::kOk);
+  EXPECT_EQ(Lww(*a.obj), "v2");
+}
+
+TEST(CrdtObjectTest, RejectsDeltaWithUnseenTombstoneRemoveSet) {
+  Node a("dc1", CrdtType::kSet, 1);
+  ASSERT_EQ(a.Add({"keep"}), CrdtErr::kOk);
+  std::string before = StateBytes(*a.obj);
+
+  // Craft a delta with an empty base whose tombstone removes an unseen dot (dc2/42, 999) outside
+  // both the delta range and receiver's context.
+  Delta bad;
+  bad.st.type = CrdtType::kSet;
+  bad.st.InitPayload(CrdtType::kSet);
+  uint32_t w_ev = bad.st.tables.InternWriter("dc2", 11);
+  uint32_t w_victim = bad.st.tables.InternWriter("dc3", 42);
+  bad.st.ctx.AddRange(w_ev, 99, 100);
+  bad.st.tombstones.emplace(Dot{w_ev, 100}, RmVector<Dot>{Dot{w_victim, 999}});
+  Delta wire;
+  ASSERT_EQ(Wire(bad, &wire), CrdtErr::kOk);
+
+  EXPECT_EQ(a.MergeDelta(wire), CrdtErr::kInvalidPayload);
+  EXPECT_EQ(StateBytes(*a.obj), before);
+  // The unseen dot was not added to a's context, so a legitimate event at (dc3/42, 999) still lands.
+  Delta legit;
+  legit.st.type = CrdtType::kSet;
+  legit.st.InitPayload(CrdtType::kSet);
+  uint32_t lw = legit.st.tables.InternWriter("dc3", 42);
+  legit.st.ctx.AddRange(lw, 998, 999);
+  legit.st.AddSetDot("fresh", Dot{lw, 999});
+  Delta legit_wire;
+  ASSERT_EQ(Wire(legit, &legit_wire), CrdtErr::kOk);
+  ASSERT_EQ(a.MergeDelta(legit_wire), CrdtErr::kOk);
+  EXPECT_EQ(Members(*a.obj), (Strs{"fresh", "keep"}));
+}
+
+TEST(CrdtObjectTest, CompactTombstonesCapsGrowthAndConvergesViaFullDelta) {
+  Node a("dc1", CrdtType::kLww, 1), b("dc2", CrdtType::kLww, 2);
+  a.auto_gc = b.auto_gc = false;
+  ASSERT_EQ(a.Set("v0"), CrdtErr::kOk);
+  ASSERT_EQ(SyncOnce(a, b), CrdtErr::kOk);
+  // Simulate a partition: dc1 performs 25 overwrites, accumulating 25 tombstones.
+  for (int i = 1; i <= 25; ++i) {
+    ASSERT_EQ(a.Set("v" + std::to_string(i)), CrdtErr::kOk);
+  }
+  ASSERT_EQ(a.obj->tombstones.size(), 25u);
+
+  // Disabled cap (0) or cap >= size does nothing.
+  CausalContext eff;
+  bool changed = false;
+  EXPECT_EQ(a.obj->CompactTombstones(0, &eff, &changed), 0u);
+  EXPECT_FALSE(changed);
+  EXPECT_EQ(a.obj->CompactTombstones(25, &eff, &changed), 0u);
+  EXPECT_FALSE(changed);
+
+  // Cap at 10 compacts down to 5 tombstones with a single contiguous floor interval per writer.
+  size_t removed = a.obj->CompactTombstones(10, &eff, &changed);
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(removed, 20u);
+  EXPECT_EQ(a.obj->tombstones.size(), 5u);
+  EXPECT_EQ(a.obj->gc_floor.IntervalCount(), 1u);
+  std::string why;
+  ASSERT_TRUE(a.obj->CheckInvariants(&why)) << why;
+  CrdtObject reloaded;
+  ASSERT_EQ(DecodeState(StateBytes(*a.obj), &reloaded), CrdtErr::kOk);
+
+  // Partition heals: b's context is below a's gc_floor, so a sends a FULL delta and both converge.
+  ContextMsg cq = ContextOf(*b.obj);
+  Delta d;
+  ASSERT_EQ(a.DeltaFor(&cq, &d), CrdtErr::kOk);
+  EXPECT_TRUE(d.full);
+  EXPECT_LE(d.st.tombstones.size(), 5u);
+  ASSERT_EQ(b.MergeDelta(d), CrdtErr::kOk);
+  EXPECT_EQ(Lww(*b.obj), "v25");
+  EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
 }
 
 }  // namespace

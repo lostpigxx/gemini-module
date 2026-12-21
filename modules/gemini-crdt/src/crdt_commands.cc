@@ -211,6 +211,25 @@ std::string FormatWriter(const WriterTable& t, uint32_t w) {
 using LocalOp = std::function<CrdtErr(CrdtObject*, const LocalEnv&, Delta*, LocalResult*)>;
 using LocalReply = std::function<int(RedisModuleCtx*, const CrdtObject*, const LocalResult&)>;
 
+// Watermark protection: caps tombstone growth during partitions by folding the oldest tombstones
+// into gc_floor and replicating the floor explicitly (design 5.4).
+size_t CompactTombstonesToCap(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj) {
+  uint64_t cap = GetCrdtConfig().max_tombstones.load(std::memory_order_relaxed);
+  if (cap == 0 || obj->tombstones.size() <= cap) return 0;
+  CausalContext eff;
+  bool changed = false;
+  size_t removed = obj->CompactTombstones(static_cast<size_t>(cap), &eff, &changed);
+  if (!changed) return 0;
+  std::string enc;
+  EncodeContext(obj->tables, eff, &enc);
+  RedisModule_Replicate(ctx, "CRDT.GC", "scb", key, "FLOOR", enc.data(), enc.size());
+  auto& m = GetCrdtMetrics();
+  m.tombstones_collected.fetch_add(removed, std::memory_order_relaxed);
+  m.tombstone_cap_compactions.fetch_add(1, std::memory_order_relaxed);
+  Notify(ctx, "crdt.gc", key);
+  return removed;
+}
+
 // Common path of every local write command (design 8.2): role, site-id, key binding, writer,
 // event delta applied through Merge, replicated as CRDT.MERGE key delta.
 int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, bool create_if_missing,
@@ -268,6 +287,7 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
   EncodeDelta(delta, &enc);
   RedisModule_Replicate(ctx, "CRDT.MERGE", "sb", argv[1], enc.data(), enc.size());
   Notify(ctx, event, argv[1]);
+  if (ActsAsPrimary(flags)) CompactTombstonesToCap(ctx, argv[1], obj);
   auto& m = GetCrdtMetrics();
   m.local_events.fetch_add(res.events, std::memory_order_relaxed);
   if (res.new_writer) m.writers_created.fetch_add(1, std::memory_order_relaxed);
@@ -629,7 +649,12 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   Delta delta;
   CrdtErr e = DecodeDelta(ArgView(argv[2]), &delta);
-  if (e != CrdtErr::kOk) return ReplyCrdtErr(ctx, e, CrdtType::kNone);
+  if (e != CrdtErr::kOk) {
+    if (e == CrdtErr::kInvalidPayload || e == CrdtErr::kUnsupportedVersion) {
+      GetCrdtMetrics().invalid_delta_rejections.fetch_add(1, std::memory_order_relaxed);
+    }
+    return ReplyCrdtErr(ctx, e, CrdtType::kNone);
+  }
 
   OpenedKey k;
   if (!OpenCrdtKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE, &k)) return REDISMODULE_OK;
@@ -647,17 +672,18 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   auto& m = GetCrdtMetrics();
+  CrdtProcessState& ps = GetCrdtProcessState();
   MergeStats stats;
-  e = obj->Merge(delta, &stats);
+  e = obj->MergeExternal(delta, ps.epoch, &stats);
   if (e != CrdtErr::kOk) {
     CrdtType t = obj->type;
     if (created) FreeCrdt(obj);
     if (e == CrdtErr::kStale) m.stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
+    if (e == CrdtErr::kInvalidPayload) m.invalid_delta_rejections.fetch_add(1, std::memory_order_relaxed);
     if (e == CrdtErr::kWriterLimit) m.writer_limit_rejections.fetch_add(1, std::memory_order_relaxed);
     return ReplyCrdtErr(ctx, e, t);
   }
   m.merges.fetch_add(1, std::memory_order_relaxed);
-  CrdtProcessState& ps = GetCrdtProcessState();
   if (ps.clock.Observe(delta.st.MaxTimestamp(), NowMs(), GetCrdtConfig().max_clock_drift_ms.load())) {
     m.clock_drift_clamps.fetch_add(1, std::memory_order_relaxed);
   }
@@ -678,8 +704,11 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     RedisModule_Replicate(ctx, "CRDT.MERGE", "ss", argv[1], argv[2]);
     Notify(ctx, "crdt.merge", argv[1]);
     const std::string& site = GetCrdtConfig().site_id;
-    if (ActsAsPrimary(flags) && GetCrdtConfig().auto_gc.load() && !site.empty()) {
-      AutoCollect(ctx, argv[1], obj, site);
+    if (ActsAsPrimary(flags)) {
+      if (GetCrdtConfig().auto_gc.load() && !site.empty()) {
+        AutoCollect(ctx, argv[1], obj, site);
+      }
+      CompactTombstonesToCap(ctx, argv[1], obj);
     }
   }
 

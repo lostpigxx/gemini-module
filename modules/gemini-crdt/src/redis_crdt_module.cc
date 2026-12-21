@@ -90,11 +90,13 @@ void InfoFunc(RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
   add("merges", m.merges);
   add("merges_changed", m.merges_changed);
   add("stale_base_rejections", m.stale_base_rejections);
+  add("invalid_delta_rejections", m.invalid_delta_rejections);
   add("key_binding_rejections", m.key_binding_rejections);
   add("writer_limit_rejections", m.writer_limit_rejections);
   add("deltas_served", m.deltas_served);
   add("full_deltas_served", m.full_deltas_served);
   add("tombstones_collected", m.tombstones_collected);
+  add("tombstone_cap_compactions", m.tombstone_cap_compactions);
   add("clock_drift_clamps", m.clock_drift_clamps);
   add("dot_conflicts", m.dot_conflicts);
   add("loadchunks_executed", m.loadchunks_executed);
@@ -130,6 +132,18 @@ int RegisterConfigs(RedisModuleCtx* ctx) {
           [](const char*, void*) -> int { return GetCrdtConfig().auto_gc.load(std::memory_order_relaxed) ? 1 : 0; },
           [](const char*, int val, void*, RedisModuleString**) -> int {
             GetCrdtConfig().auto_gc.store(val != 0, std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "max-tombstones", kDefaultMaxTombstones, REDISMODULE_CONFIG_DEFAULT, 0, kMaxTombstonesConfigLimit,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetCrdtConfig().max_tombstones.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetCrdtConfig().max_tombstones.store(static_cast<uint64_t>(val), std::memory_order_relaxed);
             return REDISMODULE_OK;
           },
           nullptr, nullptr) != REDISMODULE_OK) {

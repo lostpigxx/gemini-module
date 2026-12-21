@@ -281,11 +281,11 @@ if {[catch {
   assert_eq [rc $fd CONFIG SET GeminiCRDT.auto-gc no] OK "auto-gc can be disabled"
   assert_eq [rc $fd CONFIG GET GeminiCRDT.auto-gc] {GeminiCRDT.auto-gc no} "auto-gc disabled"
   rc $fd CONFIG SET GeminiCRDT.auto-gc yes
-  assert_eq [llength [rc $fd CONFIG GET GeminiCRDT.*]] 6 "three module configs"
+  assert_eq [llength [rc $fd CONFIG GET GeminiCRDT.*]] 8 "four module configs"
   foreach f {version git_sha type rdb_version site_id hlc hlc_physical_ms epoch writers_created local_events
-             merges merges_changed stale_base_rejections key_binding_rejections deltas_served full_deltas_served
-             tombstones_collected clock_drift_clamps dot_conflicts loadchunks_executed loadchunk_incomplete_keys
-             rdb_loads rdb_saves aof_rewrites} {
+             merges merges_changed stale_base_rejections invalid_delta_rejections key_binding_rejections
+             deltas_served full_deltas_served tombstones_collected tombstone_cap_compactions clock_drift_clamps
+             dot_conflicts loadchunks_executed loadchunk_incomplete_keys rdb_loads rdb_saves aof_rewrites} {
     assert_true {[info_field $fd GeminiCRDT GeminiCRDT_$f] ne ""} "INFO GeminiCRDT has $f"
   }
   assert_eq [info_field $fd GeminiCRDT GeminiCRDT_site_id] dc1 "INFO site_id"
@@ -608,6 +608,25 @@ if {[catch {
   close $f2
   stop_server $pid2 $port2
   file delete -force $dir2
+
+  # -------------------------------------------------------------------------
+  puts "-- tombstone watermark compaction and invalid delta metrics"
+  assert_eq [lindex [rc $fd CONFIG GET GeminiCRDT.max-tombstones] 1] 10000 "default max-tombstones"
+  assert_err {rc $fd CONFIG SET GeminiCRDT.max-tombstones -1} "ERR*" "negative max-tombstones rejected"
+  assert_eq [rc $fd CONFIG SET GeminiCRDT.max-tombstones 10] OK "set max-tombstones"
+  set comp_before [info_field $fd GeminiCRDT GeminiCRDT_tombstone_cap_compactions]
+  for {set i 0} {$i <= 15} {incr i} {
+    rc $fd CRDT.LWW.SET caplww "v$i"
+  }
+  assert_eq [rc $fd CRDT.LWW.GET caplww] v15 "value preserved across tombstone cap compaction"
+  assert_true {[crdt_info $fd caplww tombstones] <= 10} "tombstones stayed within cap"
+  assert_true {[info_field $fd GeminiCRDT GeminiCRDT_tombstone_cap_compactions] > $comp_before} \
+    "tombstone_cap_compactions incremented"
+  set inv_before [info_field $fd GeminiCRDT GeminiCRDT_invalid_delta_rejections]
+  assert_err {rc $fd CRDT.MERGE caplww "not-a-delta"} "ERR invalid CRDT payload*" "invalid delta rejected"
+  assert_eq [info_field $fd GeminiCRDT GeminiCRDT_invalid_delta_rejections] [expr {$inv_before + 1}] \
+    "invalid_delta_rejections incremented"
+  assert_eq [rc $fd CONFIG SET GeminiCRDT.max-tombstones 10000] OK "restore default max-tombstones"
   close $fd
 } err]} {
   puts "FATAL ERROR: $err"

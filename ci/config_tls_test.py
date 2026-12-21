@@ -132,6 +132,7 @@ def test_native_config_rewrite(
         assert crdt_cfg.get("GeminiCRDT.site-id") == "cfgtest", crdt_cfg
         assert "GeminiCRDT.max-clock-drift-ms" in crdt_cfg, crdt_cfg
         assert "GeminiCRDT.auto-gc" in crdt_cfg, crdt_cfg
+        assert "GeminiCRDT.max-tombstones" in crdt_cfg, crdt_cfg
 
         # Mutate configs via native CONFIG SET
         r.config_set("GeminiBloom.bf-initial-size", "512")
@@ -153,6 +154,7 @@ def test_native_config_rewrite(
         r.config_set("GeminiQueue.tick-interval-ms", "100")
         r.config_set("GeminiCRDT.max-clock-drift-ms", "12000")
         r.config_set("GeminiCRDT.auto-gc", "no")
+        r.config_set("GeminiCRDT.max-tombstones", "2048")
 
         # Verify FT.CONFIG reflects CONFIG SET immediately
         ft_to = r.execute_command("FT.CONFIG", "GET", "TIMEOUT")
@@ -196,6 +198,7 @@ def test_native_config_rewrite(
         assert r.config_get("GeminiCRDT.site-id")["GeminiCRDT.site-id"] == "cfgtest"
         assert r.config_get("GeminiCRDT.max-clock-drift-ms")["GeminiCRDT.max-clock-drift-ms"] == "12000"
         assert r.config_get("GeminiCRDT.auto-gc")["GeminiCRDT.auto-gc"] == "no"
+        assert r.config_get("GeminiCRDT.max-tombstones")["GeminiCRDT.max-tombstones"] == "2048"
         r.close()
         print("  PASS: Native CONFIG GET/SET/REWRITE verified across all 9 modules")
     finally:

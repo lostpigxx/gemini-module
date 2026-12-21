@@ -764,9 +764,19 @@ CrdtErr DecodeDelta(std::string_view data, Delta* out) {
   if (r.Remaining() != 0) return CrdtErr::kInvalidPayload;
   if (!refs.All()) return CrdtErr::kInvalidPayload;
   if (out->full && !out->base.Empty()) return CrdtErr::kInvalidPayload;
-  if (out->full && !st.ctx.Includes(st.gc_floor)) return CrdtErr::kInvalidPayload;
+  if (out->full && !CheckStateRules(st)) return CrdtErr::kInvalidPayload;
   if (!Disjoint(out->base, st.ctx)) return CrdtErr::kInvalidPayload;
   if (!CheckDomain(st, st.ctx)) return CrdtErr::kInvalidPayload;
+  // For incremental deltas with an explicit base (extracted for a peer), every removed dot must be
+  // covered by either the delta range or the base context. Local event deltas have an empty base
+  // and their remove sets are validated against the receiver's context during Merge.
+  if (!out->full && !out->base.Empty()) {
+    for (const auto& [r, dr] : st.tombstones) {
+      for (const Dot& x : dr) {
+        if (!st.ctx.Contains(x) && !out->base.Contains(x)) return CrdtErr::kInvalidPayload;
+      }
+    }
+  }
   return CrdtErr::kOk;
 }
 
