@@ -134,8 +134,13 @@ same known-site membership model as `CRDT.GC`:
   before enabling low `writer-compact-threshold` values or invoking `CRDT.COMPACT`, otherwise a site that
   has never synced the key could still write in an older generation while another site folds it.
 - Ensure `CRDT.COMPACT key ADVANCE <g>` is durably replicated/persisted before folding `g - 1` so a
-  crash/failover cannot roll a node's `write_gen` backwards below `folded_gen + 1`.
-- Use `CRDT.COMPACT key FORCE` only when permanently decommissioning an unreachable peer site.
+  crash/failover cannot roll a node's `write_gen` backwards below `folded_gen + 1`. Keep Redis's default
+  `aof-use-rdb-preamble yes` when using `BGREWRITEAOF` so RDB `aux_save2` persists deleted keys' generation
+  lower bounds across restarts.
+- `CRDT.COMPACT key FORCE` bypasses `GenerationStable` to force-fold **one generation** and collect
+  tombstones up to that generation, but retains peer entries in `peers`; subsequent safe `CRDT.COMPACT`
+  or automatic compaction calls will continue waiting for an unreachable peer until it reconnects or
+  `FORCE` is invoked again (permanent site retirement membership is tracked as a future follow-up).
 
 ## Benchmarks (`crdt_bench`)
 

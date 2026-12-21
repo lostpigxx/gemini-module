@@ -236,6 +236,21 @@ using LocalReply = std::function<int(RedisModuleCtx*, const CrdtObject*, const L
 size_t AutoCollect(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj, const std::string& site);
 size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj, const std::string& site);
 
+void SignalModified(RedisModuleCtx* ctx, RedisModuleString* key) {
+  if (RedisModule_SignalModifiedKey) RedisModule_SignalModifiedKey(ctx, key);
+}
+
+// True when a key was previously folded in a multi-site deployment, then locally deleted, and has
+// not yet recovered both its folded baseline and peer membership from peers.
+bool NeedsBaselineRecovery(const CrdtObject* obj, std::string_view site) {
+  if (!obj || obj->binding == 0) return false;
+  DeletedGenInfo rec = GetCrdtProcessState().RecallGen(obj->binding);
+  if (!rec.had_peers) return false;
+  if (obj->folded_gen < rec.folded_gen) return true;
+  if (!site.empty() && !obj->HasOtherPeer(site)) return true;
+  return false;
+}
+
 // Watermark protection: caps tombstone growth during partitions by folding the oldest tombstones
 // into gc_floor and replicating the floor explicitly (design 5.4).
 size_t CompactTombstonesToCap(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj) {
@@ -248,6 +263,7 @@ size_t CompactTombstonesToCap(RedisModuleCtx* ctx, RedisModuleString* key, CrdtO
   std::string enc;
   EncodeContext(obj->tables, eff, &enc);
   RedisModule_Replicate(ctx, "CRDT.GC", "scb", key, "FLOOR", enc.data(), enc.size());
+  SignalModified(ctx, key);
   auto& m = GetCrdtMetrics();
   m.tombstones_collected.fetch_add(removed, std::memory_order_relaxed);
   m.tombstone_cap_compactions.fetch_add(1, std::memory_order_relaxed);
@@ -284,11 +300,13 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
     created = true;
   }
 
+  DeletedGenInfo rec = ps.RecallGen(obj->binding);
   LocalEnv env;
   env.site = site;
   env.epoch = ps.epoch;
   env.now_ms = NowMs();
-  env.min_write_gen = ps.RecallWriteGen(obj->binding);
+  env.min_write_gen = rec.write_gen;
+  env.required_folded_gen = rec.had_peers ? rec.folded_gen : 0;
   env.clock = &ps.clock;
   env.random_wid = RandomWid;
 
@@ -298,6 +316,7 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
   if (e != CrdtErr::kOk) {
     CrdtType t = obj->type;
     if (created) DestroyCrdtObject(obj);
+    if (e == CrdtErr::kStale) GetCrdtMetrics().stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
     if (e == CrdtErr::kWriterLimit) GetCrdtMetrics().writer_limit_rejections.fetch_add(1, std::memory_order_relaxed);
     return ReplyCrdtErr(ctx, e, t);
   }
@@ -309,6 +328,7 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
     return reply(ctx, obj, res);
   }
   if (created) RedisModule_ModuleTypeSetValue(k.key, CrdtModuleType, obj);
+  SignalModified(ctx, argv[1]);
   std::string enc;
   EncodeDelta(delta, &enc);
   RedisModule_Replicate(ctx, "CRDT.MERGE", "sb", argv[1], enc.data(), enc.size());
@@ -665,6 +685,7 @@ size_t AutoCollect(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj,
   std::string enc;
   EncodeContext(obj->tables, eff, &enc);
   RedisModule_Replicate(ctx, "CRDT.GC", "scb", key, "FLOOR", enc.data(), enc.size());
+  SignalModified(ctx, key);
   GetCrdtMetrics().tombstones_collected.fetch_add(removed, std::memory_order_relaxed);
   Notify(ctx, "crdt.gc", key);
   return removed;
@@ -697,16 +718,27 @@ uint64_t MaxStableFoldTarget(const CrdtObject* obj, std::string_view site) {
 size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj, const std::string& site) {
   uint64_t thresh = GetCrdtConfig().writer_compact_threshold.load(std::memory_order_relaxed);
   if (thresh == 0 || site.empty() || !obj->HasOtherPeer(site)) return 0;
+  if (NeedsBaselineRecovery(obj, site)) return 0;
   auto needs_fold = [&](bool include_next) -> bool {
-    size_t pending = obj->WritersInGen(obj->folded_gen) + obj->ReclaimableWritersBelow(obj->folded_gen);
-    if (pending >= thresh) return true;
-    return include_next && obj->WritersInGen(obj->folded_gen + 1) >= thresh;
+    // O(1) upper-bound check avoids scanning dot stores when total writer count is below threshold.
+    if (obj->ctx.WriterCount() < thresh) return false;
+    size_t in_cur = obj->WritersInGen(obj->folded_gen);
+    if (in_cur >= thresh) return true;
+    if (include_next && obj->WritersInGen(obj->folded_gen + 1) >= thresh) return true;
+    // O(writers) upper bound on writers below folded_gen before doing an O(store) reclaimable scan.
+    size_t below_total = 0;
+    for (const auto& [w, list] : obj->ctx.Writers()) {
+      if (!list.empty() && obj->tables.Writer(w).gen < obj->folded_gen) ++below_total;
+    }
+    if (in_cur + below_total < thresh) return false;
+    return in_cur + obj->ReclaimableWritersBelow(obj->folded_gen) >= thresh;
   };
   if (obj->write_gen == obj->folded_gen) {
     if (!needs_fold(false) || obj->folded_gen >= kMaxGeneration) return 0;
     uint64_t next_wg = obj->folded_gen + 1;
     if (obj->ApplyAdvance(next_wg)) {
       RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(next_wg));
+      SignalModified(ctx, key);
       Notify(ctx, "crdt.compact", key);
     }
     return 0;
@@ -717,6 +749,7 @@ size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj,
     uint64_t next_wg = obj->folded_gen + 2;
     if (obj->ApplyAdvance(next_wg)) {
       RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(next_wg));
+      SignalModified(ctx, key);
       Notify(ctx, "crdt.compact", key);
     }
     return 0;
@@ -728,6 +761,7 @@ size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj,
   size_t rec = obj->FoldGeneration(target_fg, &fold_changed);
   if (!fold_changed) return 0;
   RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "FOLD", static_cast<long long>(target_fg));
+  SignalModified(ctx, key);
   auto& m = GetCrdtMetrics();
   m.writers_reclaimed.fetch_add(rec, std::memory_order_relaxed);
   m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
@@ -756,17 +790,28 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (k.obj->type != delta.st.type) return ReplyWrongCrdtType(ctx, k.obj->type);
     if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
   }
+  uint64_t key_binding = k.obj ? k.obj->binding : KeyBinding(RedisModule_GetSelectedDb(ctx), ArgView(argv[1]));
+  auto& m = GetCrdtMetrics();
+  CrdtProcessState& ps = GetCrdtProcessState();
+  // Reject delayed pre-fold deltas on a locally deleted multi-site key before it has recovered the
+  // remembered folded baseline, preventing partial pre-fold state resurrection.
+  if (ActsAsPrimary(flags)) {
+    DeletedGenInfo rec = ps.RecallGen(key_binding);
+    if (rec.had_peers && rec.folded_gen > 0 && (!k.obj || k.obj->folded_gen < rec.folded_gen) &&
+        delta.st.folded_gen < rec.folded_gen && delta.st.write_gen <= rec.folded_gen) {
+      m.stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
+      return RedisModule_ReplyWithError(ctx, kErrStale);
+    }
+  }
   bool created = false;
   CrdtObject* obj = k.obj;
   if (!obj) {
     obj = NewCrdtObject(CrdtType::kNone);
     if (!obj) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
-    obj->binding = KeyBinding(RedisModule_GetSelectedDb(ctx), ArgView(argv[1]));
+    obj->binding = key_binding;
     created = true;
   }
 
-  auto& m = GetCrdtMetrics();
-  CrdtProcessState& ps = GetCrdtProcessState();
   MergeStats stats;
   e = obj->MergeExternal(delta, ps.epoch, &stats);
   if (e != CrdtErr::kOk) {
@@ -794,6 +839,7 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
   if (changed) {
+    SignalModified(ctx, argv[1]);
     m.merges_changed.fetch_add(1, std::memory_order_relaxed);
     RedisModule_Replicate(ctx, "CRDT.MERGE", "ss", argv[1], argv[2]);
     if (stats.data_changed) Notify(ctx, "crdt.merge", argv[1]);
@@ -862,6 +908,7 @@ int CmdGc(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     std::string enc;
     EncodeContext(obj->tables, eff, &enc);
     RedisModule_Replicate(ctx, "CRDT.GC", "scb", argv[1], "FLOOR", enc.data(), enc.size());
+    SignalModified(ctx, argv[1]);
     GetCrdtMetrics().tombstones_collected.fetch_add(removed, std::memory_order_relaxed);
     Notify(ctx, "crdt.gc", argv[1]);
   }
@@ -906,8 +953,10 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   int flags = Flags(ctx);
+  bool replay = FromPrimaryOrLoading(flags);
   if (mode == Mode::kAdvance || mode == Mode::kFold) {
-    if (IsReplicaNode(flags) && !FromPrimaryOrLoading(flags)) return RedisModule_ReplyWithError(ctx, kErrReadonly);
+    if (IsReplicaNode(flags) && !replay) return RedisModule_ReplyWithError(ctx, kErrReadonly);
+    if (!replay && GetCrdtConfig().site_id.empty()) return RedisModule_ReplyWithError(ctx, kErrNoSite);
   } else {
     if (IsReplicaNode(flags)) return RedisModule_ReplyWithError(ctx, kErrReadonly);
     if (GetCrdtConfig().site_id.empty()) return RedisModule_ReplyWithError(ctx, kErrNoSite);
@@ -922,8 +971,20 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   size_t reclaimed = 0;
 
   if (mode == Mode::kAdvance) {
+    if (!replay && arg_gen > obj->write_gen) {
+      if (NeedsBaselineRecovery(obj, site)) {
+        GetCrdtMetrics().stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
+        return RedisModule_ReplyWithError(ctx, kErrStale);
+      }
+      if (arg_gen > obj->folded_gen + 1) {
+        if (arg_gen > obj->write_gen + 1 || !obj->GenerationStable(site, arg_gen - 1, arg_gen - 2)) {
+          return RedisModule_ReplyWithError(ctx, "ERR CRDT generation is not stable across peers");
+        }
+      }
+    }
     if (obj->ApplyAdvance(arg_gen)) {
       RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(arg_gen));
+      SignalModified(ctx, argv[1]);
       Notify(ctx, "crdt.compact", argv[1]);
     }
     return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, 0);
@@ -933,10 +994,21 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (arg_gen > obj->folded_gen && (arg_gen >= kMaxGeneration || obj->write_gen < arg_gen + 1)) {
       return RedisModule_ReplyWithError(ctx, "ERR CRDT fold generation requires write_gen >= folded_gen + 1");
     }
+    if (!replay && arg_gen > obj->folded_gen) {
+      if (NeedsBaselineRecovery(obj, site)) {
+        GetCrdtMetrics().stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
+        return RedisModule_ReplyWithError(ctx, kErrStale);
+      }
+      if (arg_gen > MaxStableFoldTarget(obj, site)) {
+        return RedisModule_ReplyWithError(ctx, "ERR CRDT generation is not stable across peers");
+      }
+      AutoCollect(ctx, argv[1], obj, site);
+    }
     bool changed = false;
     reclaimed = obj->FoldGeneration(arg_gen, &changed);
     if (changed) {
       RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(arg_gen));
+      SignalModified(ctx, argv[1]);
       auto& m = GetCrdtMetrics();
       m.writers_reclaimed.fetch_add(reclaimed, std::memory_order_relaxed);
       m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
@@ -969,6 +1041,7 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         std::string enc;
         EncodeContext(obj->tables, eff, &enc);
         RedisModule_Replicate(ctx, "CRDT.GC", "scb", argv[1], "FLOOR", enc.data(), enc.size());
+        SignalModified(ctx, argv[1]);
         GetCrdtMetrics().tombstones_collected.fetch_add(gc_removed, std::memory_order_relaxed);
         Notify(ctx, "crdt.gc", argv[1]);
       }
@@ -982,12 +1055,19 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
       compact_changed = true;
     }
-    if (compact_changed) Notify(ctx, "crdt.compact", argv[1]);
+    if (compact_changed) {
+      SignalModified(ctx, argv[1]);
+      Notify(ctx, "crdt.compact", argv[1]);
+    }
     return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
   }
 
-  // Safe mode: advance write_gen / fold as far as GenerationStable allows, without spinning idle keys.
-  // Up to 3 passes handle both fresh keys (wg=0,fg=0 -> wg=2,fg=1) and recreated keys after DEL/FLUSHDB
+  // Safe mode: block until a locally deleted multi-site key recovers its baseline & peer membership.
+  if (NeedsBaselineRecovery(obj, site)) {
+    return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, 0);
+  }
+  // Advance write_gen / fold as far as GenerationStable allows, without spinning idle keys.
+  // Up to 3 passes handle both fresh keys (wg=0,fg=0 -> wg=2,fg=1) and recreated single-site keys
   // (wg=g,fg=0 with writers at gen=g -> catch-up fg to g-1, advance+fold to g, advance+fold to g+1).
   bool compact_changed = false;
   for (int pass = 0; pass < 3; ++pass) {
@@ -1022,7 +1102,10 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     compact_changed = true;
     reclaimed += rec;
   }
-  if (compact_changed) Notify(ctx, "crdt.compact", argv[1]);
+  if (compact_changed) {
+    SignalModified(ctx, argv[1]);
+    Notify(ctx, "crdt.compact", argv[1]);
+  }
   return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
 }
 
@@ -1151,6 +1234,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return REDISMODULE_OK;
   }
   RedisModule_ModuleTypeSetValue(key.key, CrdtModuleType, obj);
+  SignalModified(ctx, argv[1]);
   if (!loading) {
     if (slot_import) {
       auto chunks = SplitIntoChunks(payload, kAofChunkSize);

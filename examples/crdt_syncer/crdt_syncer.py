@@ -522,8 +522,10 @@ class HttpTransport(Transport):
                               headers={"Content-Type": "application/octet-stream"})
             resp = self.conn.getresponse()
             body = resp.read()
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as e:
             self.close()
+            if isinstance(e, http.client.HTTPException):
+                raise ConnectionError("HTTP error from %s:%d: %s" % (self.host, self.port, e)) from e
             raise
         if resp.status == 200:
             return body

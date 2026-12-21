@@ -100,8 +100,8 @@ v1 中写入者只增不减，会带来三类长期运行风险：
 |---|---|
 | 编码版本 | 头部版本字节升级为 `2`（`GMCD` v2）；`RDB` 类型名保持 `GmCRDT---`，`encver = 2`。由于 `gemini-crdt` 尚未正式发布，采用干净的纯 v2 编码格式，拒绝 `version != 2` 并返回 `ERR unsupported CRDT encoding version`。 |
 | 混合版本站点 | 不允许 v1 与 v2 站点混合同步（解码器严格校验 `version == 2`）。 |
-| 站点永久下线 | 与 5.5 节一致：运维通过 `CRDT.COMPACT key FORCE`（跳过 `GenerationStable` 等待，收集旧代墓碑并强制折叠一代）排除已下线站点，避免代际折叠无限期等待。 |
-| 运维前置约束 | `GenerationStable` 基于当前 `peers` 中已知成员集合判定：在开启较低的 `writer-compact-threshold` 自动折叠前，应确保参与同一键多活的全部站点已完成首轮同步；且 `ADVANCE` 应持久化/复制到从节点，避免崩溃回滚导致已折叠旧代际重新被写入。 |
+| 站点永久下线 | `CRDT.COMPACT key FORCE` 跳过 `GenerationStable` 等待，收集旧代墓碑并**强制折叠一代**（`folded_gen -> folded_gen + 1`），但不会从 `peers` 中永久移除该站点；因此后续普通 `CRDT.COMPACT` 与自动压缩仍会等待该下线站点，需再次显式执行 `FORCE`（可持久化且防回弹的成员退役机制列为后续增强项）。 |
+| 运维前置约束 | `GenerationStable` 基于当前 `peers` 中已知成员集合判定：在开启较低的 `writer-compact-threshold` 自动折叠前，应确保参与同一键多活的全部站点已完成首轮同步；`ADVANCE` 应持久化/复制到从节点，且开启 AOF 重写时保持默认 `aof-use-rdb-preamble yes`，以确保 RDB `aux_save2` 持久化已删除键的代际下界与基线恢复标记。 |
 
 ---
 

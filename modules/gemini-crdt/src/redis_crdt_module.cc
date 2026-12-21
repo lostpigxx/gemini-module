@@ -213,7 +213,7 @@ int InitCrdtModule(RedisModuleCtx* ctx, bool is_valkey) {
     return REDISMODULE_ERR;
   }
   if (RedisModule_SetModuleOptions) {
-    int opts = REDISMODULE_OPTIONS_HANDLE_IO_ERRORS;
+    int opts = REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | REDISMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED;
     if (is_valkey) opts |= kValkeyOptionHandleAtomicSlotMigration;
     RedisModule_SetModuleOptions(ctx, opts);
   }
@@ -226,6 +226,9 @@ int InitCrdtModule(RedisModuleCtx* ctx, bool is_valkey) {
   tm.version = REDISMODULE_TYPE_METHOD_VERSION;
   tm.rdb_load = RdbLoadCrdt;
   tm.rdb_save = RdbSaveCrdt;
+  tm.aux_load = AuxLoadCrdt;
+  tm.aux_save2 = AuxSaveCrdt2;
+  tm.aux_save_triggers = REDISMODULE_AUX_AFTER_RDB;
   tm.aof_rewrite = AofRewriteCrdt;
   tm.free = FreeCrdt;
   tm.mem_usage2 = CrdtMemUsage2;

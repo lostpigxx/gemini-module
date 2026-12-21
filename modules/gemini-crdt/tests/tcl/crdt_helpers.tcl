@@ -202,48 +202,60 @@ proc make_tmpdir {name} {
   return $dir
 }
 
+proc parse_info_field {info_text field} {
+  foreach line [split $info_text "\n"] {
+    set line [string trimright $line "\r"]
+    if {[string match "${field}:*" $line]} {
+      return [string range $line [expr {[string length $field] + 1}] end]
+    }
+  }
+  return ""
+}
+
 proc start_server {bin mod_path port dir extra_args {mod_args {}}} {
-  set cmd [list $bin --port $port --dir $dir --save "" --enable-debug-command yes --daemonize no \
+  set cmd [list $bin --bind 127.0.0.1 --port $port --dir $dir --save "" --enable-debug-command yes --daemonize no \
                --loadmodule $mod_path {*}$mod_args]
   foreach a $extra_args { lappend cmd $a }
   set pid [exec {*}$cmd >>& "$dir/server.log" &]
-  for {set i 0} {$i < 150} {incr i} {
-    if {![catch {set fd [redis_connect 127.0.0.1 $port]}]} {
-      if {![catch {rc $fd PING} pong] && $pong eq "PONG"} {
-        # Wait until the dataset is loaded: commands without the loading flag are refused with
-        # LOADING until every AOF part has been read.
-        set loaded 0
-        set ok 0
-        for {set j 0} {$j < 300} {incr j} {
-          if {![catch {rc $fd EXISTS __probe__}]} {
-            incr ok
-            if {$ok >= 3} {
-              set loaded 1
-              break
-            }
-          } else {
-            set ok 0
-          }
-          after 50
-        }
-        close $fd
-        if {$loaded} { return $pid }
-      } else {
-        catch {close $fd}
-      }
+  for {set i 0} {$i < 300} {incr i} {
+    if {[catch {exec kill -0 $pid}]} {
+      error "Server pid $pid exited before binding port $port (see $dir/server.log)"
     }
-    after 100
+    if {![catch {set fd [redis_connect 127.0.0.1 $port]}]} {
+      if {![catch {rc $fd INFO server persistence} info]} {
+        set actual [parse_info_field $info process_id]
+        set loading [parse_info_field $info loading]
+        if {$actual ne "" && $actual ne $pid} {
+          catch {close $fd}
+          catch {exec kill $pid}
+          error "Port $port belongs to pid $actual, expected $pid"
+        }
+        if {$actual eq $pid && $loading eq "0"} {
+          if {![catch {rc $fd EXISTS __probe__}]} {
+            close $fd
+            return $pid
+          }
+        }
+      }
+      catch {close $fd}
+    }
+    after 50
   }
-  error "Server failed to start on port $port (see $dir/server.log)"
+  catch {exec kill $pid}
+  error "Server pid $pid failed to start on port $port (see $dir/server.log)"
 }
 
 proc stop_server {pid port {how NOSAVE}} {
   catch {
     set fd [redis_connect 127.0.0.1 $port]
-    if {$how eq "SAVE"} {
-      rc $fd SHUTDOWN SAVE
-    } else {
-      rc $fd SHUTDOWN NOSAVE
+    set info [rc $fd INFO server]
+    set actual [parse_info_field $info process_id]
+    if {$actual eq $pid} {
+      if {$how eq "SAVE"} {
+        rc $fd SHUTDOWN SAVE
+      } else {
+        rc $fd SHUTDOWN NOSAVE
+      }
     }
     close $fd
   }
@@ -251,13 +263,13 @@ proc stop_server {pid port {how NOSAVE}} {
     if {[catch {exec kill -0 $pid}]} break
     after 50
   }
-  catch {exec kill $pid}
-  # Wait until the port is free again so the next server can bind it.
-  for {set i 0} {$i < 100} {incr i} {
-    if {[catch {set fd [redis_connect 127.0.0.1 $port]}]} return
-    if {[catch {rc $fd PING}]} { catch {close $fd}; return }
-    close $fd
-    after 50
+  if {![catch {exec kill -0 $pid}]} {
+    catch {exec kill $pid}
+    for {set i 0} {$i < 60} {incr i} {
+      if {[catch {exec kill -0 $pid}]} break
+      after 50
+    }
+    catch {exec kill -KILL $pid}
   }
 }
 

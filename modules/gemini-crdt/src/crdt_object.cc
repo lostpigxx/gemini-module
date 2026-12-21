@@ -1016,15 +1016,25 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
         changed = true;
         data_changed = true;
       }
+      if (fit->second.Empty()) xm->fields.erase(fit);
     }
     if (ds.folded_gen > old_fg) {
       CounterState empty_counter;
-      for (auto& [field, fs] : xm->fields) {
-        if (dmap->fields.find(View(field)) != dmap->fields.end()) continue;
-        if (fs.counter.Empty()) continue;
-        if (MergeCounterV2(tables, &fs.counter, old_fg, empty_counter, ds.folded_gen, ds.tables, wmap, &conflicts)) {
+      for (auto it = xm->fields.begin(); it != xm->fields.end();) {
+        if (dmap->fields.find(View(it->first)) != dmap->fields.end()) {
+          ++it;
+          continue;
+        }
+        if (!it->second.counter.Empty() &&
+            MergeCounterV2(tables, &it->second.counter, old_fg, empty_counter, ds.folded_gen, ds.tables, wmap,
+                           &conflicts)) {
           changed = true;
           data_changed = true;
+        }
+        if (it->second.Empty()) {
+          it = xm->fields.erase(it);
+        } else {
+          ++it;
         }
       }
     }
@@ -1077,7 +1087,6 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
     }
   }
 
-  EraseEmptyFields();
   if (drop_count > 0) CompactTables(remap_out);
   stats->changed = changed;
   stats->data_changed = data_changed;
@@ -2107,11 +2116,24 @@ CrdtErr CrdtObject::MapSet(const LocalEnv& env, const std::vector<std::pair<std:
     if (res) res->count = 0;
     return CrdtErr::kOk;
   }
+  const MapState* m = Map();
+  uint64_t unrec_fg = env.required_folded_gen;
+  if (env.min_write_gen > write_gen && env.min_write_gen >= 2) {
+    unrec_fg = std::max(unrec_fg, env.min_write_gen - 1);
+  }
+  if (unrec_fg > folded_gen) {
+    for (const auto& [f, v] : last) {
+      auto fit = m->fields.find(f);
+      if (fit == m->fields.end()) continue;
+      for (const auto& [w, s] : fit->second.counter.slots) {
+        if (tables.Writer(w).gen < unrec_fg && fit->second.counter.SlotLive(w, s)) return CrdtErr::kStale;
+      }
+    }
+  }
   EventBuilder eb(this, env, delta);
   CrdtErr e = eb.Begin();
   if (e != CrdtErr::kOk) return e;
   int64_t added = 0;
-  const MapState* m = Map();
   for (const auto& [f, v] : last) {
     Dot t;
     if ((e = eb.Next(&t)) != CrdtErr::kOk) return e;
@@ -2140,6 +2162,19 @@ CrdtErr CrdtObject::MapDel(const LocalEnv& env, const std::vector<std::string_vi
   }
   std::vector<std::string_view> uniq = Unique(fields);
   const MapState* m = Map();
+  uint64_t unrec_fg = env.required_folded_gen;
+  if (env.min_write_gen > write_gen && env.min_write_gen >= 2) {
+    unrec_fg = std::max(unrec_fg, env.min_write_gen - 1);
+  }
+  if (unrec_fg > folded_gen) {
+    for (auto f : uniq) {
+      auto fit = m->fields.find(f);
+      if (fit == m->fields.end()) continue;
+      for (const auto& [w, s] : fit->second.counter.slots) {
+        if (tables.Writer(w).gen < unrec_fg && fit->second.counter.SlotLive(w, s)) return CrdtErr::kStale;
+      }
+    }
+  }
   std::vector<Dot> live;
   std::vector<const RmString*> touched;
   int64_t removed = 0;
@@ -2202,6 +2237,17 @@ CrdtErr CrdtObject::MapIncr(const LocalEnv& env, std::string_view field, uint64_
 }
 
 CrdtErr CrdtObject::Clear(const LocalEnv& env, Delta* delta, LocalResult* res) {
+  auto has_unrecovered_prefold = [&](const CounterState& c) {
+    uint64_t unrec_fg = env.required_folded_gen;
+    if (env.min_write_gen > write_gen && env.min_write_gen >= 2) {
+      unrec_fg = std::max(unrec_fg, env.min_write_gen - 1);
+    }
+    if (unrec_fg <= folded_gen) return false;
+    for (const auto& [w, s] : c.slots) {
+      if (tables.Writer(w).gen < unrec_fg && c.SlotLive(w, s)) return true;
+    }
+    return false;
+  };
   std::vector<Dot> live;
   bool counter_reset = false;
   int64_t count = 0;
@@ -2216,6 +2262,9 @@ CrdtErr CrdtObject::Clear(const LocalEnv& env, Delta* delta, LocalResult* res) {
       count = static_cast<int64_t>(Reg()->entries.size());
       break;
     case CrdtType::kMap:
+      for (const auto& [f, fs] : Map()->fields) {
+        if (has_unrecovered_prefold(fs.counter)) return CrdtErr::kStale;
+      }
       for (const auto& [d, f] : Map()->by_dot) live.push_back(d);
       for (const auto& [f, fs] : Map()->fields) {
         if (HasLiveSlot(fs.counter)) counter_reset = true;
@@ -2223,6 +2272,7 @@ CrdtErr CrdtObject::Clear(const LocalEnv& env, Delta* delta, LocalResult* res) {
       count = static_cast<int64_t>(MapVisibleCount());
       break;
     case CrdtType::kCounter:
+      if (has_unrecovered_prefold(*Counter())) return CrdtErr::kStale;
       counter_reset = HasLiveSlot(*Counter());
       count = counter_reset ? 1 : 0;
       break;

@@ -301,10 +301,11 @@ struct ContextMsg {
 
 // Environment of a local write, supplied by the command layer.
 struct LocalEnv {
-  std::string_view site;       // configured site-id, non-empty
-  uint64_t epoch = 0;          // current primary epoch
-  uint64_t now_ms = 0;         // wall clock
-  uint64_t min_write_gen = 0;  // remembered write_gen floor (survives DEL + lagging MERGE/RESTORE)
+  std::string_view site;            // configured site-id, non-empty
+  uint64_t epoch = 0;               // current primary epoch
+  uint64_t now_ms = 0;              // wall clock
+  uint64_t min_write_gen = 0;       // remembered write_gen floor (survives DEL + restart/eviction)
+  uint64_t required_folded_gen = 0; // remembered multi-site folded_gen floor before DEL
   HybridClock* clock = nullptr;
   std::function<uint64_t()> random_wid;
 };

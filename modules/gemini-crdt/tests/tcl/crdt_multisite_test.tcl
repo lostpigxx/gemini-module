@@ -296,6 +296,111 @@ if {[catch {
   }
   converged $sites {v2c v2m} "after V2 multi-site compaction"
   rc $a CONFIG SET GeminiCRDT.writer-compact-threshold 256
+
+  # -------------------------------------------------------------------------
+  puts "-- V2 PR #118 regressions (DEL+SAVE+restart, DEL+COMPACT, stale CLEAR, client ADVANCE/FOLD)"
+  set ab [list $a $b]
+  proc fold_ab {a b key} {
+    rc $a CRDT.COMPACT $key
+    sync_all [list $a $b] [list $key] 2
+    rc $a CRDT.COMPACT $key
+    sync_all [list $a $b] [list $key] 2
+    rc $a CRDT.COMPACT $key
+    sync_all [list $a $b] [list $key] 2
+  }
+
+  # Scenario 1 (P1-A): folded to 10 (2,1), A runs DEL + SAVE + restart from RDB, then +7 -> both 17.
+  rc $a CRDT.COUNTER.INCRBY s1c 10
+  rc $a CRDT.MAP.INCRBY s1m f 10
+  sync_all $ab {s1c s1m} 2
+  fold_ab $a $b s1c
+  fold_ab $a $b s1m
+  assert_eq [crdt_info $a s1c folded_gen] 1 "s1c folded to 1"
+  assert_eq [crdt_info $a s1m folded_gen] 1 "s1m folded to 1"
+  rc $a DEL s1c s1m
+  assert_eq [rc $a SAVE] OK "s1 SAVE after DEL persists AUX generation bounds"
+  close $a
+  down A
+  set args(A) {--GeminiCRDT.site-id dc1}
+  set a [up A]
+  set ab [list $a $b]
+  set sites [list $a $b $c]
+  assert_eq [rc $a CRDT.COUNTER.INCRBY s1c 7] 7 "s1c recreated after DEL+SAVE+restart"
+  assert_eq [rc $a CRDT.MAP.INCRBY s1m f 7] 7 "s1m recreated after DEL+SAVE+restart"
+  assert_true {[crdt_info $a s1c write_gen] >= 2} "s1c restored write_gen >= 2 from RDB AUX"
+  assert_true {[crdt_info $a s1m write_gen] >= 2} "s1m restored write_gen >= 2 from RDB AUX"
+  sync_all $ab {s1c s1m} 3
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s1c] 17 "Scenario 1 counter = 17 after DEL+SAVE+restart"
+    assert_eq [rc $f CRDT.MAP.GET s1m f] 17 "Scenario 1 map counter = 17 after DEL+SAVE+restart"
+  }
+  converged $ab {s1c s1m} "Scenario 1"
+
+  # Scenario 2 (P1-B): folded to 10 (2,1), A runs DEL + (+7) -> (2,0) peers=0 -> ordinary COMPACT must NOT overwrite B!
+  rc $a CRDT.COUNTER.INCRBY s2c 10
+  rc $a CRDT.MAP.INCRBY s2m f 10
+  sync_all $ab {s2c s2m} 2
+  fold_ab $a $b s2c
+  fold_ab $a $b s2m
+  rc $a DEL s2c s2m
+  assert_eq [rc $a CRDT.COUNTER.INCRBY s2c 7] 7 "s2c recreated with +7"
+  assert_eq [rc $a CRDT.MAP.INCRBY s2m f 7] 7 "s2m recreated with +7"
+  set r2c [rc $a CRDT.COMPACT s2c]
+  set r2m [rc $a CRDT.COMPACT s2m]
+  assert_eq [kv_get $r2c folded_gen] 0 "Scenario 2 ordinary COMPACT blocked before baseline recovery (counter)"
+  assert_eq [kv_get $r2m folded_gen] 0 "Scenario 2 ordinary COMPACT blocked before baseline recovery (map)"
+  sync_all $ab {s2c s2m} 3
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s2c] 17 "Scenario 2 counter = 17"
+    assert_eq [rc $f CRDT.MAP.GET s2m f] 17 "Scenario 2 map counter = 17"
+  }
+  converged $ab {s2c s2m} "Scenario 2"
+
+  # Scenario 3 (P1-C): 3 + 7 folded to 10 (2,1); B deletes, receives stale delta (3) -> rejected with CRDTSTALE,
+  # both directions sync cleanly to 10 (never drops 7!), for both COUNTER and MAP counter field.
+  rc $a CRDT.COUNTER.INCRBY s3c 3
+  set stale_s3c [rc $a CRDT.DELTA s3c]
+  rc $a CRDT.MAP.INCRBY s3m f 3
+  set stale_s3m [rc $a CRDT.DELTA s3m]
+  rc $b CRDT.COUNTER.INCRBY s3c 7
+  rc $b CRDT.MAP.INCRBY s3m f 7
+  sync_all $ab {s3c s3m} 2
+  fold_ab $a $b s3c
+  fold_ab $a $b s3m
+  assert_eq [rc $a CRDT.COUNTER.GET s3c] 10 "s3c folded to 10"
+  assert_eq [rc $a CRDT.MAP.GET s3m f] 10 "s3m folded to 10"
+  rc $b DEL s3c s3m
+  assert_err {rc $b CRDT.MERGE s3c $stale_s3c} "CRDTSTALE*" "Scenario 3 stale pre-fold counter delta rejected after DEL"
+  assert_err {rc $b CRDT.MERGE s3m $stale_s3m} "CRDTSTALE*" "Scenario 3 stale pre-fold map delta rejected after DEL"
+  # Sync B->A first (reverse direction) then A->B, verify both stay 10.
+  sync_key $b $a s3c
+  sync_key $a $b s3c
+  sync_key $b $a s3m
+  sync_key $a $b s3m
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s3c] 10 "Scenario 3 counter preserves 10 (no over-clear)"
+    assert_eq [rc $f CRDT.MAP.GET s3m f] 10 "Scenario 3 map counter preserves 10 (no over-clear)"
+  }
+  converged $ab {s3c s3m} "Scenario 3"
+
+  # Scenario 4 (P1-D): synced at 10 (0,0), B adds 7 unsynced; A cannot skip stability with client ADVANCE 2 / FOLD 1.
+  rc $a CRDT.COUNTER.INCRBY s4c 10
+  rc $a CRDT.MAP.INCRBY s4m f 10
+  sync_all $ab {s4c s4m} 2
+  rc $b CRDT.COUNTER.INCRBY s4c 7
+  rc $b CRDT.MAP.INCRBY s4m f 7
+  assert_err {rc $a CRDT.COMPACT s4c ADVANCE 2} "ERR CRDT generation is not stable*" "Scenario 4 ADVANCE 2 rejected"
+  assert_err {rc $a CRDT.COMPACT s4c FOLD 1} "ERR CRDT fold generation requires*" "Scenario 4 FOLD 1 rejected"
+  assert_eq [kv_get [rc $a CRDT.COMPACT s4c ADVANCE 1] write_gen] 1 "Scenario 4 ADVANCE 1 allowed (Phase 1a)"
+  assert_err {rc $a CRDT.COMPACT s4c ADVANCE 2} "ERR CRDT generation is not stable*" "Scenario 4 ADVANCE 2 still blocked before B syncs"
+  assert_err {rc $a CRDT.COMPACT s4m ADVANCE 2} "ERR CRDT generation is not stable*" "Scenario 4 map ADVANCE 2 rejected"
+  sync_all $ab {s4c s4m} 3
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s4c] 17 "Scenario 4 counter = 17"
+    assert_eq [rc $f CRDT.MAP.GET s4m f] 17 "Scenario 4 map counter = 17"
+  }
+  converged $ab {s4c s4m} "Scenario 4"
+
   foreach f $sites { close $f }
 } err]} {
   puts "FATAL ERROR: $err"

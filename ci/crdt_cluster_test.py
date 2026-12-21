@@ -65,24 +65,52 @@ def find_server_bin():
     raise RuntimeError("Neither redis-server nor valkey-server found in PATH")
 
 
+def parse_info_fields(raw):
+    text = raw.decode(errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    out = {}
+    for line in text.splitlines():
+        if ":" in line and not line.startswith("#"):
+            k, v = line.split(":", 1)
+            out[k] = v.strip()
+    return out
+
+
 def start_server(bin_path, mod_path, port, workdir, extra):
     node_dir = os.path.join(workdir, "node_%d" % port)
     os.makedirs(node_dir, exist_ok=True)
     log_f = open(os.path.join(node_dir, "server.log"), "ab")
-    cmd = [bin_path, "--port", str(port), "--dir", node_dir, "--save", "", "--appendonly", "no",
+    cmd = [bin_path, "--bind", "127.0.0.1", "--port", str(port), "--dir", node_dir, "--save", "", "--appendonly", "no",
            "--enable-debug-command", "yes", "--loadmodule", os.path.abspath(mod_path)] + extra
     proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-    for _ in range(100):
-        try:
-            c = RespClient("127.0.0.1", port)
-            if c.execute("PING") == "PONG":
-                c.close()
-                return proc, log_f
-            c.close()
-        except Exception:
-            pass
-        time.sleep(0.1)
-    raise RuntimeError("server on port %d failed to start" % port)
+    try:
+        for _ in range(200):
+            if proc.poll() is not None:
+                raise RuntimeError("server pid %d exited (%s) before binding port %d" % (proc.pid, proc.returncode, port))
+            c = None
+            try:
+                c = RespClient("127.0.0.1", port, timeout=5)
+                fields = parse_info_fields(c.execute("INFO", "server", "persistence"))
+                actual = fields.get("process_id")
+                if actual and actual != str(proc.pid):
+                    raise RuntimeError("Port %d belongs to pid %s, expected %d" % (port, actual, proc.pid))
+                if actual == str(proc.pid) and fields.get("loading") == "0" and c.execute("PING") == "PONG":
+                    c.close()
+                    return proc, log_f
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+            finally:
+                if c is not None:
+                    c.close()
+            time.sleep(0.05)
+        raise RuntimeError("server pid %d on port %d failed to start" % (proc.pid, port))
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        log_f.close()
+        raise
 
 
 def info(c, key):

@@ -182,22 +182,69 @@ TEST_F(CrdtRdbTest, MemUsageAndFreeEffort) {
 
 TEST_F(CrdtRdbTest, UnlinkRecordsWriteGenAndDestroyDoesNotPoison) {
   auto& ps = GetCrdtProcessState();
+  ps.ClearRememberedGens();
   uint64_t b_unlink = KeyBinding(0, "unlink_gen_key");
   CrdtObject* v1 = NewCrdtObject(CrdtType::kCounter);
   v1->binding = b_unlink;
   v1->write_gen = 7;
+  v1->folded_gen = 5;
   EXPECT_EQ(ps.RecallWriteGen(b_unlink), 0u);
   UnlinkCrdt2(nullptr, v1);
-  EXPECT_EQ(ps.RecallWriteGen(b_unlink), 7u);
+  DeletedGenInfo got = ps.RecallGen(b_unlink);
+  EXPECT_EQ(got.write_gen, 7u);
+  EXPECT_EQ(got.folded_gen, 5u);
   DestroyCrdtObject(v1);
 
-  // DestroyCrdtObject (used on error/discard paths) must not pollute RememberWriteGen.
+  // DestroyCrdtObject (used on error/discard paths) must not pollute RememberGen.
   uint64_t b_discard = KeyBinding(0, "discard_gen_key");
   CrdtObject* v2 = NewCrdtObject(CrdtType::kCounter);
   v2->binding = b_discard;
   v2->write_gen = 99;
   DestroyCrdtObject(v2);
   EXPECT_EQ(ps.RecallWriteGen(b_discard), 0u);
+  ps.ClearRememberedGens();
+}
+
+TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
+  auto& ps = GetCrdtProcessState();
+  ps.ClearRememberedGens();
+  uint64_t b_first = KeyBinding(0, "evicted_key_0");
+  ps.RememberGen(b_first, DeletedGenInfo{12, 10, true});
+  // Insert > kMaxRememberedWriteGens keys to force eviction of b_first into evicted_gen_.
+  for (size_t i = 1; i <= CrdtProcessState::kMaxRememberedWriteGens + 5; ++i) {
+    uint64_t b = KeyBinding(0, "other_key_" + std::to_string(i));
+    ps.RememberGen(b, DeletedGenInfo{2, 1, false});
+  }
+  DeletedGenInfo after_evict = ps.RecallGen(b_first);
+  EXPECT_EQ(after_evict.write_gen, 12u);
+  EXPECT_EQ(after_evict.folded_gen, 10u);
+  EXPECT_TRUE(after_evict.had_peers);
+
+  // Persist via AuxSaveCrdt2, wipe process state, reload via AuxLoadCrdt.
+  uint64_t b_live = KeyBinding(0, "surviving_remembered");
+  ps.RememberGen(b_live, DeletedGenInfo{20, 18, true});
+  MockRdbStream stream;
+  AuxSaveCrdt2(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  ps.ClearRememberedGens();
+  EXPECT_EQ(ps.RecallWriteGen(b_first), 0u);
+  EXPECT_EQ(ps.RecallWriteGen(b_live), 0u);
+
+  stream.Rewind();
+  ASSERT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  EXPECT_EQ(ps.RecallGen(b_first).write_gen, 12u);
+  EXPECT_EQ(ps.RecallGen(b_first).folded_gen, 10u);
+  EXPECT_TRUE(ps.RecallGen(b_first).had_peers);
+  EXPECT_EQ(ps.RecallGen(b_live).write_gen, 20u);
+  EXPECT_EQ(ps.RecallGen(b_live).folded_gen, 18u);
+  EXPECT_TRUE(ps.RecallGen(b_live).had_peers);
+
+  // Reject bad encver or truncated AUX payload.
+  stream.Rewind();
+  EXPECT_EQ(AuxLoadCrdt(stream.IO(), 1, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  stream.buf.resize(4);
+  stream.Rewind();
+  EXPECT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  ps.ClearRememberedGens();
 }
 
 TEST_F(CrdtRdbTest, AofRewriteSingleChunk) {

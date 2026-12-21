@@ -1337,4 +1337,46 @@ TEST(CrdtObjectTest, V2ExtractDeltaBaseIntersectsWithLocalCtxAndEmptyOpsNoOp) {
   EXPECT_EQ(dab.st.tables.SiteCount(), 1u);
 }
 
+TEST(CrdtObjectTest, V2UnrecoveredPreFoldResetRejectedForCounterAndMap) {
+  // Simulates a deleted multi-site folded key (required_folded_gen=1, min_write_gen=2) that
+  // holds an unfolded gen=0 slot (e.g. from a slow peer) and attempts CLEAR / MAP.DEL / MAP.SET.
+  Node c("dc2", CrdtType::kCounter, 651);
+  ASSERT_EQ(c.Incr(3), CrdtErr::kOk);
+  c.obj->own.valid = false;
+  LocalEnv env = c.Env();
+  env.min_write_gen = 2;
+  env.required_folded_gen = 1;
+  Delta d;
+  LocalResult r;
+  // Resetting an unrecovered gen=0 counter slot is rejected with kStale.
+  EXPECT_EQ(c.obj->Clear(env, &d, &r), CrdtErr::kStale);
+  EXPECT_EQ(c.obj->CounterValue(), 3);
+  // Additive increments at gen=2 still succeed.
+  ASSERT_EQ(c.obj->CounterIncr(env, 5, 0, &d, &r), CrdtErr::kOk);
+  EXPECT_EQ(c.obj->CounterValue(), 8);
+
+  // Same for Map counter fields (Clear, MapDel, MapSet overwriting counter field).
+  Node m("dc2", CrdtType::kMap, 652);
+  ASSERT_EQ(m.MapIncr("cnt", 3), CrdtErr::kOk);
+  m.obj->own.valid = false;
+  LocalEnv menv = m.Env();
+  menv.min_write_gen = 2;
+  menv.required_folded_gen = 1;
+  EXPECT_EQ(m.obj->Clear(menv, &d, &r), CrdtErr::kStale);
+  EXPECT_EQ(m.obj->MapDel(menv, {"cnt"}, &d, &r), CrdtErr::kStale);
+  EXPECT_EQ(m.obj->MapSet(menv, {{"cnt", "overwrite"}}, &d, &r), CrdtErr::kStale);
+  // Writing an unrelated register field in the same Map still works.
+  ASSERT_EQ(m.obj->MapSet(menv, {{"other", "ok"}}, &d, &r), CrdtErr::kOk);
+
+  // Brand-new key created at gen=2 (no gen=0 slots) can be cleared normally even with required_folded_gen=1.
+  Node fresh("dc2", CrdtType::kCounter, 653);
+  fresh.obj = std::make_unique<CrdtObject>(CrdtType::kCounter);
+  LocalEnv fenv = fresh.Env();
+  fenv.min_write_gen = 2;
+  fenv.required_folded_gen = 1;
+  ASSERT_EQ(fresh.obj->CounterIncr(fenv, 9, 0, &d, &r), CrdtErr::kOk);
+  ASSERT_EQ(fresh.obj->Clear(fenv, &d, &r), CrdtErr::kOk);
+  EXPECT_EQ(fresh.obj->CounterValue(), 0);
+}
+
 }  // namespace

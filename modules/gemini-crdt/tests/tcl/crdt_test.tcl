@@ -687,16 +687,18 @@ if {[catch {
   assert_eq [rc $fd CRDT.CLEAR cmpc] 1 "CLEAR resets both folded baseline and gen=2 slot"
   assert_eq [rc $fd CRDT.COUNTER.GET cmpc] 0 "counter is 0 after CLEAR"
 
-  # Large generation jump completes in O(writers) without hanging, and > kMaxGeneration is rejected.
-  rc $fd CRDT.COUNTER.INCRBY cmp_jump 11
-  set jadv [rc $fd CRDT.COMPACT cmp_jump ADVANCE 1000000000000]
-  assert_eq [kv_get $jadv write_gen] 1000000000000 "large ADVANCE accepted"
-  set jfld [rc $fd CRDT.COMPACT cmp_jump FOLD 999999999999]
-  assert_eq [kv_get $jfld folded_gen] 999999999999 "large FOLD jump completes fast"
-  assert_eq [kv_get $jfld writers_reclaimed] 1 "large FOLD reclaims gen 0 writer"
-  assert_eq [rc $fd CRDT.COUNTER.GET cmp_jump] 11 "counter value preserved across large jump"
-  assert_err {rc $fd CRDT.COMPACT cmp_jump ADVANCE 9223372036854775806} "ERR value is not an integer*" \
+  # Client ADVANCE / FOLD enforces step-by-step stability (no skipping) and rejects > kMaxGeneration.
+  rc $fd CRDT.COUNTER.INCRBY cmp_step 11
+  assert_err {rc $fd CRDT.COMPACT cmp_step ADVANCE 2} "ERR CRDT generation is not stable*" \
+    "client ADVANCE cannot skip from gen 0 to 2"
+  assert_err {rc $fd CRDT.COMPACT cmp_step ADVANCE 1000000000000} "ERR CRDT generation is not stable*" \
+    "client ADVANCE cannot jump arbitrarily"
+  assert_err {rc $fd CRDT.COMPACT cmp_step ADVANCE 9223372036854775806} "ERR value is not an integer*" \
     "ADVANCE above kMaxGeneration rejected"
+  assert_eq [kv_get [rc $fd CRDT.COMPACT cmp_step ADVANCE 1] write_gen] 1 "client ADVANCE 1 succeeds"
+  assert_eq [kv_get [rc $fd CRDT.COMPACT cmp_step ADVANCE 2] write_gen] 2 "client ADVANCE 2 succeeds after gen 1"
+  assert_eq [kv_get [rc $fd CRDT.COMPACT cmp_step FOLD 1] folded_gen] 1 "client FOLD 1 succeeds when stable"
+  assert_eq [rc $fd CRDT.COUNTER.GET cmp_step] 11 "counter value preserved across step-by-step fold"
 
   # UNLINK remembers write_gen synchronously before lazyfree so recreate does not regress write_gen.
   rc $fd CRDT.COUNTER.INCRBY cmp_unlink 9
@@ -721,6 +723,49 @@ if {[catch {
   assert_eq [kv_get $fres writers_reclaimed] 1 "FORCE reclaims dead set writer"
   assert_eq [crdt_info $fd cmps tombstones] 0 "FORCE collects tombstones"
   assert_eq [crdt_info $fd cmps writers] 0 "0 writers left on empty folded set"
+
+  # -------------------------------------------------------------------------
+  puts "-- WATCH / MULTI / EXEC (no-op writes/merges do not abort WATCH)"
+  rc $fd CRDT.SET.ADD wk a
+  set wk_d [rc $fd CRDT.DELTA wk]
+  # First merge populates peer entry; subsequent replay is a true no-op (changed=0).
+  rc $fd CRDT.MERGE wk $wk_d
+  set wfd [redis_connect 127.0.0.1 $port]
+  # 1. No-op MERGE (changed=0) must NOT abort WATCH.
+  rc $wfd WATCH wk
+  assert_eq [kv_get [rc $fd CRDT.MERGE wk $wk_d] changed] 0 "replay MERGE is no-op"
+  rc $wfd MULTI
+  rc $wfd CRDT.SET.CARD wk
+  assert_eq [rc $wfd EXEC] {1} "WATCH survives no-op CRDT.MERGE"
+  # 2. No-op SET.REM of absent member must NOT abort WATCH.
+  rc $wfd WATCH wk
+  assert_eq [rc $fd CRDT.SET.REM wk absent] 0 "REM of absent member is no-op"
+  rc $wfd MULTI
+  rc $wfd CRDT.SET.CARD wk
+  assert_eq [rc $wfd EXEC] {1} "WATCH survives no-op CRDT.SET.REM"
+  # 3. Failed write (WRONGTYPE) must NOT abort WATCH.
+  rc $wfd WATCH wk
+  assert_err {rc $fd CRDT.COUNTER.INCRBY wk 1} "WRONGTYPE*" "wrongtype write rejected"
+  rc $wfd MULTI
+  rc $wfd CRDT.SET.CARD wk
+  assert_eq [rc $wfd EXEC] {1} "WATCH survives failed write"
+  # 4. Real state-changing write MUST abort WATCH.
+  rc $wfd WATCH wk
+  assert_eq [rc $fd CRDT.SET.ADD wk b] 1 "real SET.ADD changes state"
+  rc $wfd MULTI
+  rc $wfd CRDT.SET.CARD wk
+  assert_eq [rc $wfd EXEC] "(nil)" "WATCH aborts on real state change"
+  close $wfd
+
+  # -------------------------------------------------------------------------
+  puts "-- test harness PID verification on port conflict"
+  set conflict_dir [make_tmpdir conflict]
+  set conflict_err ""
+  catch {start_server $bin $mod_path $port $conflict_dir $site_args} conflict_err
+  assert_true {$conflict_err ne ""} "start_server fails on already-bound port"
+  assert_eq [rc $fd PING] PONG "original server untouched after port conflict"
+  assert_eq [rc $fd CRDT.SET.CARD wk] 2 "original server data intact after port conflict"
+  file delete -force $conflict_dir
   close $fd
 } err]} {
   puts "FATAL ERROR: $err"

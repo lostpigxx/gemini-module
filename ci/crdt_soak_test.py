@@ -59,6 +59,16 @@ def find_server_bin():
     raise RuntimeError("Neither redis-server nor valkey-server found in PATH")
 
 
+def _parse_info(raw):
+    text = raw.decode(errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    out = {}
+    for line in text.splitlines():
+        if ":" in line and not line.startswith("#"):
+            k, v = line.split(":", 1)
+            out[k] = v.strip()
+    return out
+
+
 class Server:
     def __init__(self, name, bin_path, mod_path, workdir, args):
         self.name, self.bin, self.mod = name, bin_path, os.path.abspath(mod_path)
@@ -72,35 +82,60 @@ class Server:
         self.generation = 0
 
     def start(self):
-        cmd = [self.bin, "--port", str(self.port), "--dir", self.dir, "--save", "", "--enable-debug-command", "yes",
-               "--notify-keyspace-events", "Ed", "--loadmodule", self.mod] + self.args
+        cmd = [self.bin, "--bind", "127.0.0.1", "--port", str(self.port), "--dir", self.dir, "--save", "",
+               "--enable-debug-command", "yes", "--notify-keyspace-events", "Ed", "--loadmodule", self.mod] + self.args
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
         self.generation += 1
         deadline = time.time() + 30
-        ok = 0
-        while time.time() < deadline:
-            try:
-                # Commands without the loading flag are refused until every AOF part is loaded.
-                c = self.client()
-                c.execute("EXISTS", "__soak_probe__")
-                c.close()
-                ok += 1
-                if ok >= 3:
-                    return
-            except (OSError, RespError, ConnectionError):
-                ok = 0
-            time.sleep(0.1)
-        raise RuntimeError("%s failed to start" % self.name)
+        try:
+            while time.time() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError("%s pid %d exited (%s) before binding port %d" % (
+                        self.name, self.proc.pid, self.proc.returncode, self.port))
+                c = None
+                try:
+                    c = self.client()
+                    fields = _parse_info(c.execute("INFO", "server", "persistence"))
+                    actual = fields.get("process_id")
+                    if actual and actual != str(self.proc.pid):
+                        raise RuntimeError("Port %d belongs to pid %s, expected %d" % (
+                            self.port, actual, self.proc.pid))
+                    if actual == str(self.proc.pid) and fields.get("loading") == "0":
+                        c.execute("EXISTS", "__soak_probe__")
+                        c.close()
+                        return
+                except RuntimeError:
+                    raise
+                except (OSError, RespError, ConnectionError):
+                    pass
+                finally:
+                    if c is not None:
+                        c.close()
+                time.sleep(0.05)
+            raise RuntimeError("%s pid %d failed to start on port %d" % (self.name, self.proc.pid, self.port))
+        except Exception:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            raise
 
     def stop(self):
+        c = None
         try:
             c = self.client()
-            c.execute("SHUTDOWN", "NOSAVE")
+            fields = _parse_info(c.execute("INFO", "server"))
+            if fields.get("process_id") == str(self.proc.pid):
+                c.execute("SHUTDOWN", "NOSAVE")
+            else:
+                self.proc.terminate()
         except ConnectionError:
             pass  # the server closes the connection when it shuts down
         except (OSError, RespError) as e:
             print("SHUTDOWN of %s failed (%s); sending SIGTERM" % (self.name, e))
             self.proc.terminate()
+        finally:
+            if c is not None:
+                c.close()
         try:
             self.exits.append(self.proc.wait(timeout=20))
         except subprocess.TimeoutExpired:
@@ -123,21 +158,58 @@ class Site:
 
     def __init__(self, name, primary, replica=None):
         self.name, self.primary, self.replica = name, primary, replica
-        self.open = threading.Event()
-        self.open.set()
-        self.inflight = 0
         self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.is_open = True
+        self.inflight = 0
+
+    def try_enter(self, stop):
+        with self.lock:
+            while not self.is_open:
+                if stop.is_set():
+                    return False
+                self.cond.wait(timeout=0.2)
+            if stop.is_set():
+                return False
+            self.inflight += 1
+            return True
+
+    def exit(self):
+        with self.lock:
+            self.inflight -= 1
+            if self.inflight == 0:
+                self.cond.notify_all()
 
     def pause(self):
-        self.open.clear()
-        while True:
-            with self.lock:
-                if self.inflight == 0:
-                    return
-            time.sleep(0.01)
+        with self.lock:
+            self.is_open = False
+            while self.inflight > 0:
+                self.cond.wait()
 
     def resume(self):
-        self.open.set()
+        with self.lock:
+            self.is_open = True
+            self.cond.notify_all()
+
+
+def wait_replica_caught_up(primary, replica, timeout=15.0):
+    """Waits until `replica` has applied at least `primary`'s current master_repl_offset."""
+    pc = primary.client()
+    try:
+        target = int(_parse_info(pc.execute("INFO", "replication")).get("master_repl_offset", "0"))
+    finally:
+        pc.close()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rc = replica.client()
+        try:
+            rinfo = _parse_info(rc.execute("INFO", "replication"))
+        finally:
+            rc.close()
+        if rinfo.get("master_link_status") == "up" and int(rinfo.get("slave_repl_offset", "-1")) >= target:
+            return
+        time.sleep(0.05)
+    raise RuntimeError("replica %s did not catch up to %s offset %d" % (replica.name, primary.name, target))
 
 
 class Syncers:
@@ -185,11 +257,8 @@ def writer(site, seed, stop, expected, exp_lock, stats):
     c = None
     c_of = None
     while not stop.is_set():
-        site.open.wait(0.2)
-        if not site.open.is_set():
-            continue
-        with site.lock:
-            site.inflight += 1
+        if not site.try_enter(stop):
+            break
         try:
             if c is not None and c_of != (site.primary, site.primary.generation):
                 c.close()
@@ -236,8 +305,7 @@ def writer(site, seed, stop, expected, exp_lock, stats):
             stats.setdefault("errors", []).append("%s: %s" % (site.name, e))
             c = None
         finally:
-            with site.lock:
-                site.inflight -= 1
+            site.exit()
         time.sleep(rnd.random() * 0.004)
 
 
@@ -316,10 +384,15 @@ def main():
                 site = sites[0]
                 site.pause()
                 old, new = site.primary, site.replica
+                wait_replica_caught_up(old, new)
                 c = old.client()
-                c.execute("WAIT", "1", "5000")
-                new.client().execute("REPLICAOF", "NO", "ONE")
-                c.execute("REPLICAOF", "127.0.0.1", str(new.port))
+                newc = new.client()
+                try:
+                    newc.execute("REPLICAOF", "NO", "ONE")
+                    c.execute("REPLICAOF", "127.0.0.1", str(new.port))
+                finally:
+                    c.close()
+                    newc.close()
                 site.primary, site.replica = new, old
                 syncers.start(sites)
                 site.resume()
@@ -355,9 +428,7 @@ def main():
                 got = c.execute("CRDT.COUNTER.GET", k)
                 assert got == v, "%s %s: %s != %s" % (p.name, k, got, v)
             c.close()
-        c = sites[0].primary.client()
-        c.execute("WAIT", "1", "5000")
-        c.close()
+        wait_replica_caught_up(sites[0].primary, sites[0].replica)
         assert digests(sites[0].primary, keys) == digests(sites[0].replica, keys), "dc1 replica differs"
         for s in servers:
             assert s.alive(), "%s is not running" % s.name
