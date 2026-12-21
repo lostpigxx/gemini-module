@@ -584,7 +584,13 @@ if {[catch {
   # 8a-before (PR #118 rev4 P1-1): DEL -> 4100 deletions -> INCRBY 7 -> COMPACT STILL blocked!
   assert_eq [kv_get [rc $a CRDT.COMPACT s8cc] folded_gen] 0 "Scenario 8a-before counter COMPACT blocked when deletions precede rebuild"
   assert_eq [kv_get [rc $a CRDT.COMPACT s8cm] folded_gen] 0 "Scenario 8a-before map COMPACT blocked when deletions precede rebuild"
+  set pr_before_sync [info_field $a GeminiCRDT GeminiCRDT_pending_recovery_entries]
+  assert_true {$pr_before_sync >= 2} "INFO pending_recovery_entries tracks unrecovered multi-site keys"
+  assert_true {[info_field $a GeminiCRDT GeminiCRDT_pending_recovery_bytes] > 0} "INFO pending_recovery_bytes > 0"
+  assert_eq [info_field $a GeminiCRDT GeminiCRDT_single_site_remembered_entries] 4096 "INFO single_site_remembered_entries capped at 4096"
+  assert_eq [info_field $a GeminiCRDT GeminiCRDT_legacy_evicted_write_gen] 0 "INFO legacy_evicted_write_gen is 0 on fresh v5"
   sync_all $ab {s8cc s8cm} 3
+  assert_eq [info_field $a GeminiCRDT GeminiCRDT_pending_recovery_entries] [expr {$pr_before_sync - 2}] "INFO pending_recovery_entries drops after recovery"
   foreach f $ab {
     assert_eq [rc $f CRDT.COUNTER.GET s8cc] 17 "Scenario 8c/8a-before counter converges to 17"
     assert_eq [rc $f CRDT.MAP.GET s8cm f] 17 "Scenario 8c/8a-before map converges to 17"

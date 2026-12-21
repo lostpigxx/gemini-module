@@ -147,6 +147,11 @@ void InfoFunc(RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
   add("rdb_loads", m.rdb_loads);
   add("rdb_saves", m.rdb_saves);
   add("aof_rewrites", m.aof_rewrites);
+  const auto rstats = ps.GetRecoveryStats();
+  RedisModule_InfoAddFieldULongLong(ictx, "pending_recovery_entries", rstats.pending_recovery_entries);
+  RedisModule_InfoAddFieldULongLong(ictx, "pending_recovery_bytes", rstats.pending_recovery_bytes);
+  RedisModule_InfoAddFieldULongLong(ictx, "single_site_remembered_entries", rstats.single_site_entries);
+  RedisModule_InfoAddFieldULongLong(ictx, "legacy_evicted_write_gen", rstats.legacy_evicted_write_gen);
 }
 
 int RegisterConfigs(RedisModuleCtx* ctx) {

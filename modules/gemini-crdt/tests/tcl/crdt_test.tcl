@@ -290,7 +290,9 @@ if {[catch {
              merges merges_changed stale_base_rejections invalid_delta_rejections key_binding_rejections
              deltas_served full_deltas_served tombstones_collected tombstone_cap_compactions
              writers_reclaimed writer_compactions clock_drift_clamps
-             dot_conflicts loadchunks_executed loadchunk_incomplete_keys rdb_loads rdb_saves aof_rewrites} {
+             dot_conflicts loadchunks_executed loadchunk_incomplete_keys rdb_loads rdb_saves aof_rewrites
+             pending_recovery_entries pending_recovery_bytes single_site_remembered_entries
+             legacy_evicted_write_gen} {
     assert_true {[info_field $fd GeminiCRDT GeminiCRDT_$f] ne ""} "INFO GeminiCRDT has $f"
   }
   assert_eq [info_field $fd GeminiCRDT GeminiCRDT_site_id] dc1 "INFO site_id"
