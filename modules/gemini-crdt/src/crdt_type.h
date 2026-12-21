@@ -93,8 +93,6 @@ struct CrdtProcessState {
     RememberGenLocked(binding, info);
   }
 
-  void RememberWriteGen(uint64_t binding, uint64_t wg) { RememberGen(binding, DeletedGenInfo{wg, 0, {}}); }
-
   // Bulk-merges entries loaded from RDB AUX under a single lock, avoiding per-entry copies.
   void MergeLoadedState(const std::vector<std::pair<uint64_t, uint64_t>>& single_site,
                         std::vector<std::pair<uint64_t, DeletedGenInfo>>* pending) {
@@ -105,12 +103,8 @@ struct CrdtProcessState {
     if (pending && !pending->empty()) {
       pending_recovery_.reserve(pending_recovery_.size() + pending->size());
       for (auto& [binding, info] : *pending) {
-        if (binding == 0 || info.Empty()) continue;
-        if (info.HasRecovery()) {
-          RememberPendingLocked(binding, std::move(info));
-        } else if (info.write_gen > 0) {
-          RememberSingleSiteLocked(binding, info.write_gen);
-        }
+        if (binding == 0 || !info.HasRecovery()) continue;
+        RememberPendingLocked(binding, std::move(info));
       }
     }
   }

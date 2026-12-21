@@ -15,7 +15,7 @@
 | [soak/full-stack-soak-design.md](soak/full-stack-soak-design.md) | QA / 稳定性测试 | 全栈多模块长稳压测框架设计（现已扩展至 6 模块，最新运行命令见 [ci/README.md](../ci/README.md)） |
 | [gemini-search/cluster-scatter-gather-design.md](gemini-search/cluster-scatter-gather-design.md) | Search 开发者 | `gemini-search` Redis Cluster 分布式 Scatter-Gather / Map-Reduce / 容错架构 RFC（Phases 66–72） |
 | [gemini-crdt/crdt-design.md](gemini-crdt/crdt-design.md) | CRDT 开发者 / 架构师 | `gemini-crdt` 多活无冲突复制数据类型模块设计 RFC（数据类型、增量同步协议、墓碑回收、编码与复制、测试计划） |
-| [gemini-crdt/crdt-writer-reclamation-rfc.md](gemini-crdt/crdt-writer-reclamation-rfc.md) | CRDT 开发者 / 架构师 | `gemini-crdt` `GMCD` v2 写入者回收设计 RFC（两阶段代际折叠协议、半格论证与 v1→v2 兼容策略） |
+| [gemini-crdt/crdt-writer-reclamation-rfc.md](gemini-crdt/crdt-writer-reclamation-rfc.md) | CRDT 开发者 / 架构师 | `gemini-crdt` `GMCD` v2 写入者回收设计 RFC（两阶段代际折叠协议、半格论证与编码/运维约束） |
 
 ### 各模块命令与设计文档
 

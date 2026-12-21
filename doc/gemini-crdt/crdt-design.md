@@ -604,6 +604,8 @@ gc_floor = gc_floor ∪ stable
 
 ## 6. 编码格式
 
+> **注**：本节记录首稿 `GMCD` v1 编码草案；实际落地实现已一步到位采用纯 `GMCD` v2 编码与写入者回收协议（`version = 2`、`RDB encver = 2`），编码细节以 [crdt-writer-reclamation-rfc.md](crdt-writer-reclamation-rfc.md) 为准。
+
 ### 6.1 基本编码
 
 - 整数一律采用无符号 LEB128 变长编码（varint），单个 varint 不超过 10 字节，超长或溢出即判为损坏。`wid` 与 `binding` 以 8 字节小端定长整数编码。

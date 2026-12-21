@@ -475,25 +475,25 @@ if {[catch {
   }
   converged $ab {s6c s6m} "Scenario 6"
 
-  # Scenario 7 (PR #118 rev2 P1-1): >4096 cache evictions keep write_gen floor for evicted key AND
-  # allow brand-new unrelated keys from B to sync cleanly (even across SAVE + restart).
+  # Scenario 7: >4096 unrelated single-site FIFO deletions never evict a multi-site key's per-key
+  # pending_recovery_ entry, while brand-new unrelated keys from B still sync cleanly (even across SAVE + restart).
   rc $a CRDT.COUNTER.INCRBY s7k 10
   sync_all $ab {s7k} 2
   fold_ab $a $b s7k
   rc $a DEL s7k
-  # Create, fold, and delete 4100 unrelated keys on A to force s7k eviction into evicted_write_gen_.
+  # Create, fold, and delete 4100 unrelated single-site keys on A to overflow the 4096 single-site FIFO.
   for {set i 0} {$i < 4100} {incr i} {
     set tk "s7ev:$i"
     rc $a CRDT.COUNTER.INCRBY $tk 1
     rc $a CRDT.COMPACT $tk
     rc $a DEL $tk
   }
-  # 1. Evicted key s7k recreated on A still inherits write_gen >= 2 -> converges to 17.
-  assert_eq [rc $a CRDT.COUNTER.INCRBY s7k 7] 7 "s7k recreated after 4100 evictions"
-  assert_true {[crdt_info $a s7k write_gen] >= 2} "s7k inherited evicted_write_gen_ >= 2"
+  # 1. Multi-site key s7k retains its non-evictable per-key recovery record (write_gen >= 2) -> converges to 17.
+  assert_eq [rc $a CRDT.COUNTER.INCRBY s7k 7] 7 "s7k recreated after 4100 single-site deletions"
+  assert_true {[crdt_info $a s7k write_gen] >= 2} "s7k retained per-key pending_recovery write_gen >= 2"
   sync_all $ab {s7k} 3
   foreach f $ab {
-    assert_eq [rc $f CRDT.COUNTER.GET s7k] 17 "Scenario 7 evicted key = 17"
+    assert_eq [rc $f CRDT.COUNTER.GET s7k] 17 "Scenario 7 retained multi-site key = 17"
   }
   # 2. Brand-new unrelated key on B syncs cleanly to A on first MERGE (no false CRDTSTALE!).
   rc $b CRDT.COUNTER.INCRBY s7new1 5
