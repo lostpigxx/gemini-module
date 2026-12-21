@@ -987,8 +987,10 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   // Safe mode: advance write_gen / fold as far as GenerationStable allows, without spinning idle keys.
+  // Up to 3 passes handle both fresh keys (wg=0,fg=0 -> wg=2,fg=1) and recreated keys after DEL/FLUSHDB
+  // (wg=g,fg=0 with writers at gen=g -> catch-up fg to g-1, advance+fold to g, advance+fold to g+1).
   bool compact_changed = false;
-  for (int pass = 0; pass < 2; ++pass) {
+  for (int pass = 0; pass < 3; ++pass) {
     bool has_work_cur = obj->WritersInGen(obj->folded_gen) > 0 || obj->ReclaimableWritersBelow(obj->folded_gen) > 0;
     if (obj->write_gen == obj->folded_gen) {
       if (!has_work_cur || obj->folded_gen >= kMaxGeneration) break;
