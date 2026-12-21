@@ -331,18 +331,15 @@ struct OwnWriter {
 struct RecoveryObligation {
   uint64_t required_folded_gen = 0;
   std::set<std::string> required_peers;
-  bool require_any_peer = false;  // set when upgraded from pre-release AUX v1 had_peers=1
 
-  bool Active() const { return !required_peers.empty() || require_any_peer; }
+  bool Active() const { return !required_peers.empty(); }
   void Clear() {
     required_folded_gen = 0;
     required_peers.clear();
-    require_any_peer = false;
   }
-  void MergeFrom(uint64_t fg, const std::set<std::string>& peers, bool any_peer = false) {
+  void MergeFrom(uint64_t fg, const std::set<std::string>& peers) {
     if (fg > required_folded_gen) required_folded_gen = fg;
     required_peers.insert(peers.begin(), peers.end());
-    if (any_peer) require_any_peer = true;
   }
 };
 

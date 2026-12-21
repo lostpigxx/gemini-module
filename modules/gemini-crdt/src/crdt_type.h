@@ -48,13 +48,11 @@ struct DeletedGenInfo {
   uint64_t write_gen = 0;
   uint64_t folded_gen = 0;
   std::set<std::string> required_peers;
-  bool require_any_peer = false;
 
   void MergeFrom(const DeletedGenInfo& o) {
     if (o.write_gen > write_gen) write_gen = o.write_gen;
     if (o.folded_gen > folded_gen) folded_gen = o.folded_gen;
     required_peers.insert(o.required_peers.begin(), o.required_peers.end());
-    if (o.require_any_peer) require_any_peer = true;
   }
   void MergeFrom(DeletedGenInfo&& o) {
     if (o.write_gen > write_gen) write_gen = o.write_gen;
@@ -64,9 +62,8 @@ struct DeletedGenInfo {
     } else {
       required_peers.merge(o.required_peers);
     }
-    if (o.require_any_peer) require_any_peer = true;
   }
-  bool HasRecovery() const { return !required_peers.empty() || require_any_peer; }
+  bool HasRecovery() const { return !required_peers.empty(); }
   bool Empty() const { return write_gen == 0 && folded_gen == 0 && !HasRecovery(); }
   // Estimated heap/node memory footprint for capacity observability.
   size_t EstimatedBytes() const {
@@ -96,7 +93,7 @@ struct CrdtProcessState {
     RememberGenLocked(binding, info);
   }
 
-  void RememberWriteGen(uint64_t binding, uint64_t wg) { RememberGen(binding, DeletedGenInfo{wg, 0, {}, false}); }
+  void RememberWriteGen(uint64_t binding, uint64_t wg) { RememberGen(binding, DeletedGenInfo{wg, 0, {}}); }
 
   // Bulk-merges entries loaded from RDB AUX under a single lock, avoiding per-entry copies.
   void MergeLoadedState(const std::vector<std::pair<uint64_t, uint64_t>>& single_site,
@@ -129,7 +126,7 @@ struct CrdtProcessState {
     }
     auto sit = single_site_wg_.find(binding);
     if (sit != single_site_wg_.end()) {
-      if (out) *out = DeletedGenInfo{sit->second.write_gen, 0, {}, false};
+      if (out) *out = DeletedGenInfo{sit->second.write_gen, 0, {}};
       return true;
     }
     return false;
@@ -137,7 +134,7 @@ struct CrdtProcessState {
 
   void SetPendingRecovery(uint64_t binding, uint64_t wg, const RecoveryObligation& ob) {
     if (binding == 0 || !ob.Active()) return;
-    RememberGen(binding, DeletedGenInfo{wg, ob.required_folded_gen, ob.required_peers, ob.require_any_peer});
+    RememberGen(binding, DeletedGenInfo{wg, ob.required_folded_gen, ob.required_peers});
   }
 
   // Called once a live key has recovered both folded_gen and all required peers.

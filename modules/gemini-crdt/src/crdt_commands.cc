@@ -249,13 +249,10 @@ bool SyncAndCheckRecovery(CrdtObject* obj, std::string_view site, bool persist =
   auto& ps = GetCrdtProcessState();
   DeletedGenInfo rec;
   if (ps.RecallKeyGen(obj->binding, &rec) && rec.HasRecovery()) {
-    obj->recovery.MergeFrom(rec.folded_gen, rec.required_peers, rec.require_any_peer);
+    obj->recovery.MergeFrom(rec.folded_gen, rec.required_peers);
   }
   if (!obj->recovery.Active()) return false;
   bool satisfied = obj->folded_gen >= obj->recovery.required_folded_gen;
-  if (satisfied && obj->recovery.require_any_peer) {
-    if (site.empty() ? obj->peers.empty() : !obj->HasOtherPeer(site)) satisfied = false;
-  }
   if (satisfied) {
     for (const std::string& p : obj->recovery.required_peers) {
       if (!site.empty() && p == site) continue;
