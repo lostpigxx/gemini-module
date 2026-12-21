@@ -291,7 +291,7 @@ void CrdtState::AddSetDot(std::string_view member, const Dot& d) {
   SetState* s = Set();
   auto it = s->members.find(member);
   if (it == s->members.end()) {
-    it = s->members.emplace(RmString(member.data(), member.size()), RmVector<Dot>()).first;
+    it = s->members.emplace(RmString(member.data(), member.size()), DotList()).first;
   }
   InsertSortedDot(&it->second, d);
   s->by_dot[d] = &it->first;
@@ -443,7 +443,7 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats) {
   // 4. Tombstones: remove D_r from the store, record r and D_r as known, keep r -> D_r unless collected.
   for (const auto& [r, dr] : ds.tombstones) {
     Dot lr = R(r);
-    RmVector<Dot> ld;
+    DotList ld;
     ld.reserve(dr.size());
     for (const Dot& x : dr) ld.push_back(R(x));
     std::sort(ld.begin(), ld.end());
@@ -460,7 +460,7 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats) {
         changed = true;
       } else if (it->second != ld) {
         ++conflicts;
-        RmVector<Dot> u;
+        DotList u;
         std::set_union(it->second.begin(), it->second.end(), ld.begin(), ld.end(), std::back_inserter(u));
         if (u.size() != it->second.size()) {
           it->second = std::move(u);
@@ -571,6 +571,7 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats) {
   }
 
   // 9. Peer contexts: per-site union.
+  bool data_changed = changed;
   for (const auto& [s, c] : ds.peers) {
     CausalContext lc = c.Remapped(wmap);
     if (lc.Empty()) continue;
@@ -580,6 +581,7 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats) {
 
   EraseEmptyFields();
   stats->changed = changed;
+  stats->data_changed = data_changed;
   stats->dot_conflicts += conflicts;
   return CrdtErr::kOk;
 }
@@ -697,7 +699,7 @@ CrdtErr CrdtState::ExtractDelta(const ContextMsg* cq, std::string_view origin_si
   for_range([&](uint32_t w, const Interval& iv) {
     for (auto it = tombstones.lower_bound(Dot{w, iv.lo + 1}); it != tombstones.end(); ++it) {
       if (it->first.writer != w || it->first.t > iv.hi) break;
-      RmVector<Dot> dr;
+      DotList dr;
       dr.reserve(it->second.size());
       for (const Dot& x : it->second) dr.push_back(D(x));
       std::sort(dr.begin(), dr.end());
@@ -905,7 +907,7 @@ uint64_t CrdtState::MaxTimestamp() const {
 size_t CrdtState::MemoryUsage() const {
   size_t n = sizeof(*this) + tables.MemoryUsage() + ctx.MemoryUsage() + gc_floor.MemoryUsage();
   for (const auto& [s, c] : peers) n += kMapNodeOverhead + c.MemoryUsage();
-  for (const auto& [r, dr] : tombstones) n += kMapNodeOverhead + sizeof(RmVector<Dot>) + dr.capacity() * sizeof(Dot);
+  for (const auto& [r, dr] : tombstones) n += kMapNodeOverhead + sizeof(DotList) + dr.HeapBytes();
   auto counter_mem = [](const CounterState& c) {
     return c.slots.size() * (kMapNodeOverhead + sizeof(CounterSlot)) +
            c.bases.size() * (kMapNodeOverhead + sizeof(CounterBase));
@@ -919,8 +921,7 @@ size_t CrdtState::MemoryUsage() const {
     n += counter_mem(*c);
   } else if (const SetState* s = Set()) {
     for (const auto& [member, dots] : s->members) {
-      n += kMapNodeOverhead + sizeof(RmString) + StringMem(member) + sizeof(RmVector<Dot>) +
-           dots.capacity() * sizeof(Dot);
+      n += kMapNodeOverhead + sizeof(RmString) + StringMem(member) + sizeof(DotList) + dots.HeapBytes();
     }
     n += s->by_dot.size() * (kMapNodeOverhead + sizeof(Dot) + sizeof(void*));
   } else if (const RegisterState* r = Reg()) {
@@ -1054,8 +1055,8 @@ class EventBuilder {
   }
   Dot Map(const Dot& x) { return Dot{W(x.writer), x.t}; }
 
-  RmVector<Dot> MapSorted(const std::vector<Dot>& in) {
-    RmVector<Dot> out;
+  DotList MapSorted(const std::vector<Dot>& in) {
+    DotList out;
     out.reserve(in.size());
     for (const Dot& x : in) out.push_back(Map(x));
     std::sort(out.begin(), out.end());

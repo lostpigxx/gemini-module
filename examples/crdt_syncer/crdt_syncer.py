@@ -309,6 +309,28 @@ def decode_context(data):
     return ctx
 
 
+def intervals_include(a, b):
+    """True when normalized interval list `a` covers every point in `b`."""
+    i = 0
+    for lo, hi in b:
+        while i < len(a) and a[i][1] < hi:
+            i += 1
+        if i >= len(a) or a[i][0] > lo:
+            return False
+    return True
+
+
+def context_includes(a, b):
+    """True when decoded CONTEXT `a` covers every dot in decoded CONTEXT `b`."""
+    for w, ivs in b.items():
+        if not ivs:
+            continue
+        a_ivs = a.get(w)
+        if not a_ivs or not intervals_include(a_ivs, ivs):
+            return False
+    return True
+
+
 def encode_context(ctx):
     ctx = {w: ivs for w, ivs in ctx.items() if ivs}
     sites = sorted({w[0] for w in ctx})
@@ -597,6 +619,9 @@ class ChangeScanner:
             while True:
                 msg = node.read_reply()
                 if isinstance(msg, list) and len(msg) == 4 and msg[0] == b"pmessage":
+                    # CRDT.GC does not change a key's causal context; skip waking the syncer.
+                    if isinstance(msg[2], bytes) and msg[2].endswith(b":crdt.gc"):
+                        continue
                     with self.lock:
                         self.hot[msg[3]] = None
         except (OSError, ConnectionError, RespError) as e:
@@ -701,6 +726,14 @@ class Syncer:
         if local_ctx == st.local_ctx and now - st.pushed_at < self.refresh:
             self.stats.c["unchanged"] += 1
             return "unchanged"
+        if st.remote_ctx is not None and now - st.pushed_at < self.refresh:
+            try:
+                if context_includes(decode_context(st.remote_ctx), decode_context(local_ctx)):
+                    st.local_ctx = local_ctx
+                    self.stats.c["already_covered"] += 1
+                    return "already-covered"
+            except (ValueError, IndexError):
+                pass
         for _ in range(3):
             if st.remote_ctx is None:
                 delta = self.local.execute(key, "CRDT.DELTA", key)

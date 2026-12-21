@@ -137,7 +137,7 @@ class Canon {
     }
   }
 
-  std::vector<Dot> SortedDots(const RmVector<Dot>& in) const {
+  std::vector<Dot> SortedDots(const DotList& in) const {
     std::vector<Dot> v;
     v.reserve(in.size());
     for (const Dot& d : in) v.push_back(D(d));
@@ -145,7 +145,7 @@ class Canon {
     return v;
   }
 
-  void EmitDots(std::string* out, const RmVector<Dot>& in) const {
+  void EmitDots(std::string* out, const DotList& in) const {
     std::vector<Dot> v = SortedDots(in);
     AppendVarint(out, v.size());
     for (const Dot& d : v) {
@@ -168,7 +168,7 @@ class Canon {
   }
 
   void EmitTombstones(std::string* out, const TombstoneMap& tm) const {
-    std::vector<std::pair<Dot, const RmVector<Dot>*>> v;
+    std::vector<std::pair<Dot, const DotList*>> v;
     v.reserve(tm.size());
     for (const auto& [r, dr] : tm) v.emplace_back(D(r), &dr);
     std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -407,7 +407,7 @@ bool ReadDot(Reader* r, Refs* refs, Dot* out) {
   return true;
 }
 
-bool ReadDots(Reader* r, Refs* refs, RmVector<Dot>* out) {
+bool ReadDots(Reader* r, Refs* refs, DotList* out) {
   uint64_t k = 0;
   if (!r->Count(&k, 2) || k == 0) return false;
   out->reserve(static_cast<size_t>(k));
@@ -445,7 +445,7 @@ bool ReadTombstones(Reader* r, Refs* refs, TombstoneMap* out) {
     Dot rd;
     if (!ReadDot(r, refs, &rd)) return false;
     if (i > 0 && !(prev < rd)) return false;
-    RmVector<Dot> dr;
+    DotList dr;
     if (!ReadDots(r, refs, &dr)) return false;
     out->emplace(rd, std::move(dr));
     prev = rd;
@@ -514,7 +514,7 @@ bool ReadPayload(Reader* r, Refs* refs, CrdtState* st) {
       std::string_view member;
       if (!r->Str(kMaxMemberLen, &member)) return false;
       if (i > 0 && !(prev < member)) return false;
-      RmVector<Dot> dots;
+      DotList dots;
       if (!ReadDots(r, refs, &dots)) return false;
       for (const Dot& d : dots) {
         if (s->by_dot.count(d)) return false;

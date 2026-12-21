@@ -18,7 +18,7 @@ struct Interval {
   bool operator!=(const Interval& o) const { return !(*this == o); }
 };
 
-using IntervalList = RmVector<Interval>;
+using IntervalList = RmSmallVec<Interval, 1>;
 
 // Causal context: for each writer an ordered list of disjoint, non-adjacent intervals.
 // Writer indices refer to the table of the object or message that owns the context.

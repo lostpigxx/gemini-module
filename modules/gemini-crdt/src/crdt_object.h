@@ -97,9 +97,11 @@ struct CounterState {
   bool SlotLive(uint32_t writer, const CounterSlot& s) const;
 };
 
+using DotList = RmSmallVec<Dot, 1>;
+
 struct SetState {
-  RmMap<RmString, RmVector<Dot>, std::less<>> members;  // member -> live dots (sorted by local Dot)
-  RmMap<Dot, const RmString*> by_dot;                    // dot -> member key (points into `members`)
+  RmMap<RmString, DotList, std::less<>> members;  // member -> live dots (sorted by local Dot)
+  RmMap<Dot, const RmString*> by_dot;             // dot -> member key (points into `members`)
 };
 
 struct RegisterState {
@@ -120,7 +122,7 @@ struct MapState {
 
 using Payload = std::variant<std::monostate, CounterState, SetState, RegisterState, MapState>;
 
-using TombstoneMap = RmMap<Dot, RmVector<Dot>>;  // r -> D_r (D_r sorted by local Dot)
+using TombstoneMap = RmMap<Dot, DotList>;        // r -> D_r (D_r sorted by local Dot)
 using PeerMap = RmMap<uint32_t, CausalContext>;  // site -> context lower bound
 
 // ---------------------------------------------------------------------------
@@ -132,6 +134,7 @@ struct ContextMsg;
 
 struct MergeStats {
   bool changed = false;
+  bool data_changed = false;  // true when payload, ctx, tombstones or gc_floor changed (not peers alone)
   uint64_t dot_conflicts = 0;
 };
 

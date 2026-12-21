@@ -724,7 +724,7 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (changed) {
     m.merges_changed.fetch_add(1, std::memory_order_relaxed);
     RedisModule_Replicate(ctx, "CRDT.MERGE", "ss", argv[1], argv[2]);
-    Notify(ctx, "crdt.merge", argv[1]);
+    if (stats.data_changed) Notify(ctx, "crdt.merge", argv[1]);
     const std::string& site = GetCrdtConfig().site_id;
     if (ActsAsPrimary(flags)) {
       if (GetCrdtConfig().auto_gc.load() && !site.empty()) {

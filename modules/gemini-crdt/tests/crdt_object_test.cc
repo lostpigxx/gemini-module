@@ -789,7 +789,7 @@ TEST(CrdtObjectTest, RejectsDeltaWithUnseenTombstoneRemoveSet) {
   uint32_t w_ev = bad.st.tables.InternWriter("dc2", 11);
   uint32_t w_victim = bad.st.tables.InternWriter("dc3", 42);
   bad.st.ctx.AddRange(w_ev, 99, 100);
-  bad.st.tombstones.emplace(Dot{w_ev, 100}, RmVector<Dot>{Dot{w_victim, 999}});
+  bad.st.tombstones.emplace(Dot{w_ev, 100}, DotList{Dot{w_victim, 999}});
   Delta wire;
   ASSERT_EQ(Wire(bad, &wire), CrdtErr::kOk);
 
@@ -847,6 +847,27 @@ TEST(CrdtObjectTest, CompactTombstonesCapsGrowthAndConvergesViaFullDelta) {
   ASSERT_EQ(b.MergeDelta(d), CrdtErr::kOk);
   EXPECT_EQ(Lww(*b.obj), "v25");
   EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+}
+
+TEST(CrdtObjectTest, SmallVecInlineAndPeersOnlyMergeDataChangedFlag) {
+  Node a("dc1", CrdtType::kSet, 1), b("dc2", CrdtType::kSet, 2);
+  ASSERT_EQ(a.Add({"m1"}), CrdtErr::kOk);
+  // Single-interval context and single-dot member stay inline (zero extra heap allocation).
+  ASSERT_NE(a.obj->ctx.Find(0), nullptr);
+  EXPECT_TRUE(a.obj->ctx.Find(0)->IsInline());
+  EXPECT_TRUE(a.obj->Set()->members.begin()->second.IsInline());
+
+  // Sync a -> b: data changes on b.
+  MergeStats st_ab;
+  ASSERT_EQ(SyncOnce(a, b, &st_ab), CrdtErr::kOk);
+  EXPECT_TRUE(st_ab.changed);
+  EXPECT_TRUE(st_ab.data_changed);
+
+  // Sync b -> a (b has no new writes, only reports its peer context): changed=true, data_changed=false.
+  MergeStats st_ba;
+  ASSERT_EQ(SyncOnce(b, a, &st_ba), CrdtErr::kOk);
+  EXPECT_TRUE(st_ba.changed);
+  EXPECT_FALSE(st_ba.data_changed);
 }
 
 }  // namespace

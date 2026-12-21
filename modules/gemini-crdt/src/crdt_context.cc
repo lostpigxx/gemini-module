@@ -200,7 +200,7 @@ CausalContext CausalContext::Remapped(const std::vector<uint32_t>& map) const {
 size_t CausalContext::MemoryUsage() const {
   size_t n = sizeof(*this);
   for (const auto& [w, list] : m_) {
-    n += 48 + sizeof(list) + list.capacity() * sizeof(Interval);
+    n += 48 + sizeof(list) + list.HeapBytes();
   }
   return n;
 }
