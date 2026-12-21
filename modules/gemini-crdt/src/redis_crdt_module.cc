@@ -151,7 +151,6 @@ void InfoFunc(RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
   RedisModule_InfoAddFieldULongLong(ictx, "pending_recovery_entries", rstats.pending_recovery_entries);
   RedisModule_InfoAddFieldULongLong(ictx, "pending_recovery_bytes", rstats.pending_recovery_bytes);
   RedisModule_InfoAddFieldULongLong(ictx, "single_site_remembered_entries", rstats.single_site_entries);
-  RedisModule_InfoAddFieldULongLong(ictx, "legacy_evicted_write_gen", rstats.legacy_evicted_write_gen);
 }
 
 int RegisterConfigs(RedisModuleCtx* ctx) {

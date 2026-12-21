@@ -588,7 +588,6 @@ if {[catch {
   assert_true {$pr_before_sync >= 2} "INFO pending_recovery_entries tracks unrecovered multi-site keys"
   assert_true {[info_field $a GeminiCRDT GeminiCRDT_pending_recovery_bytes] > 0} "INFO pending_recovery_bytes > 0"
   assert_eq [info_field $a GeminiCRDT GeminiCRDT_single_site_remembered_entries] 4096 "INFO single_site_remembered_entries capped at 4096"
-  assert_eq [info_field $a GeminiCRDT GeminiCRDT_legacy_evicted_write_gen] 0 "INFO legacy_evicted_write_gen is 0 on fresh v5"
   sync_all $ab {s8cc s8cm} 3
   assert_eq [info_field $a GeminiCRDT GeminiCRDT_pending_recovery_entries] [expr {$pr_before_sync - 2}] "INFO pending_recovery_entries drops after recovery"
   foreach f $ab {
@@ -632,9 +631,23 @@ if {[catch {
     assert_eq [rc $f CRDT.COUNTER.GET s8dc] 11 "Scenario 8b-before counter = 11"
     assert_eq [rc $f CRDT.MAP.GET s8dm f] 11 "Scenario 8b-before map = 11"
   }
-  # Verify P2 (5000111756): unrelated live (0,0) keys can still CLEAR / MAP.DEL / MAP.SET after 4100+ deletions!
+  # Verify P2 (5000111756) & PR #118 rev6 P1 (5000522148): unrelated live (0,0) keys stay at gen 0 after
+  # 4100+ deletions, allow CLEAR/MAP.DEL, AND preserve concurrent peer +7 across subsequent folding to (2,1)!
+  rc $b CRDT.COUNTER.INCRBY s8livec 7
+  rc $b CRDT.MAP.INCRBY s8livem f 7
   assert_eq [rc $a CRDT.CLEAR s8livec] 1 "Scenario 8d unrelated live (0,0) counter CLEAR succeeds after 4100+ deletions"
   assert_eq [rc $a CRDT.MAP.DEL s8livem f] 1 "Scenario 8d unrelated live (0,0) map MAP.DEL succeeds after 4100+ deletions"
+  assert_eq [crdt_info $a s8livec write_gen] 0 "Scenario 8d live counter stays at gen 0 (no generation skip)"
+  assert_eq [crdt_info $a s8livem write_gen] 0 "Scenario 8d live map stays at gen 0 (no generation skip)"
+  sync_all $ab {s8livec s8livem} 2
+  fold_ab $a $b s8livec
+  fold_ab $a $b s8livem
+  foreach f $ab {
+    assert_eq [crdt_info $f s8livec folded_gen] 1 "Scenario 8d counter folded to gen 1"
+    assert_eq [crdt_info $f s8livem folded_gen] 1 "Scenario 8d map folded to gen 1"
+    assert_eq [rc $f CRDT.COUNTER.GET s8livec] 7 "Scenario 8d counter preserves concurrent +7 after CLEAR+fold"
+    assert_eq [rc $f CRDT.MAP.GET s8livem f] 7 "Scenario 8d map preserves concurrent +7 after MAP.DEL+fold"
+  }
 
   # And a brand-new key on B still syncs to A immediately after 12300 deletions!
   rc $b CRDT.COUNTER.INCRBY s8brandnew 13

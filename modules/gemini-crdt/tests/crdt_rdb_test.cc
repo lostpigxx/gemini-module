@@ -265,42 +265,43 @@ TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
   EXPECT_EQ(live_got.folded_gen, 18u);
   EXPECT_EQ(live_got.required_peers, (std::set<std::string>{"dc2"}));
 
-  // Pre-release AUX v1/v2/v3 compatibility loaders preserve both per-key records AND legacy ev_wg
-  // so keys already evicted before upgrade allocate writers above folded_gen without poisoning
-  // unrelated live keys' recovery history.
-  for (uint64_t ver : {1u, 2u, 3u}) {
-    MockRdbStream legacy;
-    uint64_t b_kept = KeyBinding(0, "legacy_kept_" + std::to_string(ver));
-    uint64_t b_evicted = KeyBinding(0, "legacy_evicted_" + std::to_string(ver));
-    RedisModule_SaveUnsigned(legacy.IO(), ver);
+  // Clean pre-release AUX v1/v2/v3 (ev_wg == 0) and clean AUX v5 (legacy_ev_wg == 0) migrate losslessly.
+  for (uint64_t ver : {1u, 2u, 3u, 5u}) {
+    MockRdbStream clean;
+    uint64_t b_kept = KeyBinding(0, "legacy_clean_" + std::to_string(ver));
+    RedisModule_SaveUnsigned(clean.IO(), ver);
     if (ver == 1) {
-      RedisModule_SaveUnsigned(legacy.IO(), 2);     // ev_wg = 2
-      RedisModule_SaveUnsigned(legacy.IO(), 1);     // ev_fg = 1
-      RedisModule_SaveUnsigned(legacy.IO(), 1);     // ev_hp = 1
-      RedisModule_SaveUnsigned(legacy.IO(), 1);     // count = 1
-      RedisModule_SaveUnsigned(legacy.IO(), b_kept);
-      RedisModule_SaveUnsigned(legacy.IO(), 4);     // wg
-      RedisModule_SaveUnsigned(legacy.IO(), 3);     // fg
-      RedisModule_SaveUnsigned(legacy.IO(), 1);     // hp = 1
+      RedisModule_SaveUnsigned(clean.IO(), 0);  // ev_wg = 0
+      RedisModule_SaveUnsigned(clean.IO(), 0);  // ev_fg = 0
+      RedisModule_SaveUnsigned(clean.IO(), 0);  // ev_hp = 0
+      RedisModule_SaveUnsigned(clean.IO(), 1);  // count = 1
+      RedisModule_SaveUnsigned(clean.IO(), b_kept);
+      RedisModule_SaveUnsigned(clean.IO(), 4);  // wg
+      RedisModule_SaveUnsigned(clean.IO(), 3);  // fg
+      RedisModule_SaveUnsigned(clean.IO(), 1);  // hp = 1
+    } else if (ver == 2 || ver == 3) {
+      RedisModule_SaveUnsigned(clean.IO(), 0);  // ev_wg = 0
+      RedisModule_SaveUnsigned(clean.IO(), 1);  // count = 1
+      RedisModule_SaveUnsigned(clean.IO(), b_kept);
+      RedisModule_SaveUnsigned(clean.IO(), 4);  // wg
+      RedisModule_SaveUnsigned(clean.IO(), 3);  // fg
+      RedisModule_SaveUnsigned(clean.IO(), 1);  // np = 1
+      RedisModule_SaveStringBuffer(clean.IO(), "dc2", 3);
+      if (ver == 3) RedisModule_SaveUnsigned(clean.IO(), 0);  // acount = 0
     } else {
-      RedisModule_SaveUnsigned(legacy.IO(), 2);     // ev_wg = 2
-      RedisModule_SaveUnsigned(legacy.IO(), 1);     // count = 1
-      RedisModule_SaveUnsigned(legacy.IO(), b_kept);
-      RedisModule_SaveUnsigned(legacy.IO(), 4);     // wg
-      RedisModule_SaveUnsigned(legacy.IO(), 3);     // fg
-      RedisModule_SaveUnsigned(legacy.IO(), 1);     // np = 1
-      RedisModule_SaveStringBuffer(legacy.IO(), "dc2", 3);
-      if (ver == 3) {
-        RedisModule_SaveUnsigned(legacy.IO(), 0);   // acount = 0
-      }
+      RedisModule_SaveUnsigned(clean.IO(), 0);  // legacy_ev_wg = 0
+      RedisModule_SaveUnsigned(clean.IO(), 0);  // scount = 0
+      RedisModule_SaveUnsigned(clean.IO(), 1);  // pcount = 1
+      RedisModule_SaveUnsigned(clean.IO(), b_kept);
+      RedisModule_SaveUnsigned(clean.IO(), 4);  // wg
+      RedisModule_SaveUnsigned(clean.IO(), 3);  // fg
+      RedisModule_SaveUnsigned(clean.IO(), 0);  // rap
+      RedisModule_SaveUnsigned(clean.IO(), 1);  // np = 1
+      RedisModule_SaveStringBuffer(clean.IO(), "dc2", 3);
     }
     ps.ClearRememberedGens();
-    legacy.Rewind();
-    ASSERT_EQ(AuxLoadCrdt(legacy.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
-    EXPECT_EQ(ps.LegacyEvictedWriteGen(), 2u);
-    EXPECT_EQ(ps.RecallWriteGen(b_evicted), 2u);
-    DeletedGenInfo dummy;
-    EXPECT_FALSE(ps.RecallKeyGen(b_evicted, &dummy));  // Never treated as per-key missing history
+    clean.Rewind();
+    ASSERT_EQ(AuxLoadCrdt(clean.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK) << "ver=" << ver;
     DeletedGenInfo kept_got;
     ASSERT_TRUE(ps.RecallKeyGen(b_kept, &kept_got));
     EXPECT_EQ(kept_got.write_gen, 4u);
@@ -311,51 +312,68 @@ TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
     } else {
       EXPECT_EQ(kept_got.required_peers, (std::set<std::string>{"dc2"}));
     }
-
-    // Verify upgraded node writes evicted key at gen 2 (converges to 17 with folded peer) while
-    // unrelated live (0,0) counter still allows CLEAR without false CRDTSTALE.
-    Node peer_b("dc2", CrdtType::kCounter, 10);
-    ASSERT_EQ(peer_b.Incr(10), CrdtErr::kOk);
-    peer_b.CompactStep();
-    ASSERT_EQ(peer_b.obj->write_gen, 2u);
-    ASSERT_EQ(peer_b.obj->folded_gen, 1u);
-
-    Node rebuilt_a("dc1", CrdtType::kCounter, 20);
-    rebuilt_a.O().binding = b_evicted;
-    LocalEnv env = rebuilt_a.Env();
-    env.min_write_gen = ps.RecallWriteGen(b_evicted);
-    env.required_folded_gen = 0;
-    Delta d_plus7;
-    LocalResult res;
-    ASSERT_EQ(rebuilt_a.O().CounterIncr(env, 7, 0, &d_plus7, &res), CrdtErr::kOk);
-    EXPECT_EQ(rebuilt_a.obj->write_gen, 2u);
-    Delta wired;
-    ASSERT_EQ(Wire(d_plus7, &wired), CrdtErr::kOk);
-    MergeStats ms;
-    ASSERT_EQ(peer_b.obj->MergeExternal(wired, 1, &ms), CrdtErr::kOk);
-    EXPECT_EQ(peer_b.obj->CounterValue(), 17);
-
-    // Unrelated live (0,0) key can still CLEAR cleanly even with legacy_evicted_write_gen_ == 2.
-    Node unrelated("dc1", CrdtType::kCounter, 30);
-    ASSERT_EQ(unrelated.Incr(5), CrdtErr::kOk);
-    LocalEnv env_u = unrelated.Env();
-    env_u.min_write_gen = ps.RecallWriteGen(KeyBinding(0, "unrelated_live_0_0"));
-    env_u.required_folded_gen = 0;
+    // Unrelated live (0,0) key never skips generations: concurrent peer +7 survives local CLEAR + fold!
+    Node a("dc1", CrdtType::kCounter, 10), b("dc2", CrdtType::kCounter, 20);
+    ASSERT_EQ(a.Incr(10), CrdtErr::kOk);
+    SyncAll({&a, &b});
+    ASSERT_EQ(b.Incr(7), CrdtErr::kOk);  // concurrent unsynced +7 on B
+    LocalEnv env_a = a.Env();
+    env_a.min_write_gen = ps.RecallWriteGen(KeyBinding(0, "unrelated_live_0_0"));
+    EXPECT_EQ(env_a.min_write_gen, 0u);
     Delta d_clr;
-    ASSERT_EQ(unrelated.obj->Clear(env_u, &d_clr, &res), CrdtErr::kOk);
-    EXPECT_EQ(unrelated.obj->CounterValue(), 0);
-
-    // Re-saving via AUX v5 preserves legacy_evicted_write_gen_ across subsequent restarts.
-    MockRdbStream v5_roundtrip;
-    AuxSaveCrdt2(v5_roundtrip.IO(), REDISMODULE_AUX_AFTER_RDB);
-    ps.ClearRememberedGens();
-    v5_roundtrip.Rewind();
-    ASSERT_EQ(AuxLoadCrdt(v5_roundtrip.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
-    EXPECT_EQ(ps.LegacyEvictedWriteGen(), 2u);
-    EXPECT_EQ(ps.RecallWriteGen(b_evicted), 2u);
+    LocalResult res;
+    ASSERT_EQ(a.obj->Clear(env_a, &d_clr, &res), CrdtErr::kOk);
+    EXPECT_EQ(a.obj->write_gen, 0u);  // Must NOT skip to gen 2!
+    SyncAll({&a, &b});
+    a.CompactStep();
+    SyncAll({&a, &b});
+    a.CompactStep();
+    SyncAll({&a, &b});
+    a.CompactStep();
+    SyncAll({&a, &b});
+    EXPECT_EQ(a.obj->folded_gen, 1u);
+    EXPECT_EQ(b.obj->folded_gen, 1u);
+    EXPECT_EQ(a.obj->CounterValue(), 7);
+    EXPECT_EQ(b.obj->CounterValue(), 7);
   }
 
-  // Compatibility loader for AUX v4 (no legacy_ev_wg field).
+  // Lossy pre-release AUX v1/v2/v3/v5 snapshots with non-zero eviction floor MUST be explicitly
+  // rejected (REDISMODULE_ERR) rather than silently losing data or skipping generations on live keys.
+  for (uint64_t ver : {1u, 2u, 3u, 5u}) {
+    MockRdbStream lossy;
+    RedisModule_SaveUnsigned(lossy.IO(), ver);
+    if (ver == 1) {
+      RedisModule_SaveUnsigned(lossy.IO(), 2);  // ev_wg = 2
+      RedisModule_SaveUnsigned(lossy.IO(), 1);  // ev_fg = 1
+      RedisModule_SaveUnsigned(lossy.IO(), 1);  // ev_hp = 1
+      RedisModule_SaveUnsigned(lossy.IO(), 0);  // count = 0
+    } else if (ver == 2 || ver == 3) {
+      RedisModule_SaveUnsigned(lossy.IO(), 2);  // ev_wg = 2
+      RedisModule_SaveUnsigned(lossy.IO(), 0);  // count = 0
+      if (ver == 3) RedisModule_SaveUnsigned(lossy.IO(), 0);
+    } else {
+      RedisModule_SaveUnsigned(lossy.IO(), 2);  // legacy_ev_wg = 2
+      RedisModule_SaveUnsigned(lossy.IO(), 0);  // scount = 0
+      RedisModule_SaveUnsigned(lossy.IO(), 0);  // pcount = 0
+    }
+    ps.ClearRememberedGens();
+    lossy.Rewind();
+    EXPECT_EQ(AuxLoadCrdt(lossy.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR) << "ver=" << ver;
+    EXPECT_EQ(ps.GetRecoveryStats().pending_recovery_entries, 0u);
+  }
+  // AUX v1 with ev_wg=0 but ev_fg>0 or ev_hp>0 is also lossy and rejected.
+  for (uint64_t flags : {1u, 2u}) {
+    MockRdbStream lossy_v1;
+    RedisModule_SaveUnsigned(lossy_v1.IO(), 1);
+    RedisModule_SaveUnsigned(lossy_v1.IO(), 0);                 // ev_wg = 0
+    RedisModule_SaveUnsigned(lossy_v1.IO(), flags == 1 ? 1 : 0);  // ev_fg
+    RedisModule_SaveUnsigned(lossy_v1.IO(), flags == 2 ? 1 : 0);  // ev_hp
+    RedisModule_SaveUnsigned(lossy_v1.IO(), 0);                 // count = 0
+    lossy_v1.Rewind();
+    EXPECT_EQ(AuxLoadCrdt(lossy_v1.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  }
+
+  // Native AUX v4 round-trip compatibility check.
   MockRdbStream v4;
   uint64_t b_v4 = KeyBinding(0, "v4_pending_key");
   RedisModule_SaveUnsigned(v4.IO(), 4);  // ver = 4
@@ -370,7 +388,6 @@ TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
   ps.ClearRememberedGens();
   v4.Rewind();
   ASSERT_EQ(AuxLoadCrdt(v4.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
-  EXPECT_EQ(ps.LegacyEvictedWriteGen(), 0u);
   DeletedGenInfo v4_got;
   ASSERT_TRUE(ps.RecallKeyGen(b_v4, &v4_got));
   EXPECT_EQ(v4_got.write_gen, 6u);
@@ -398,7 +415,7 @@ TEST_F(CrdtRdbTest, AuxSaveLoadBeyondMillionPendingRecoveryAndRejectsTruncatedHu
   for (uint64_t i = 1; i <= kCount; ++i) {
     bulk.emplace_back(i, DeletedGenInfo{2, 1, {"B"}, false});
   }
-  ps.MergeLoadedState(0, {}, &bulk);
+  ps.MergeLoadedState({}, &bulk);
   bulk.clear();
   bulk.shrink_to_fit();
 
@@ -430,8 +447,7 @@ TEST_F(CrdtRdbTest, AuxSaveLoadBeyondMillionPendingRecoveryAndRejectsTruncatedHu
   // Corrupted/truncated stream claiming a huge pcount must fail cleanly without OOM or state mutation.
   ps.ClearRememberedGens();
   MockRdbStream bad;
-  RedisModule_SaveUnsigned(bad.IO(), 5);              // ver = 5
-  RedisModule_SaveUnsigned(bad.IO(), 0);              // legacy_ev_wg = 0
+  RedisModule_SaveUnsigned(bad.IO(), 4);              // ver = 4
   RedisModule_SaveUnsigned(bad.IO(), 0);              // scount = 0
   RedisModule_SaveUnsigned(bad.IO(), 1000000000ULL);  // bogus pcount with no payload
   bad.Rewind();

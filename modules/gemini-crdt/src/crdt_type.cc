@@ -47,13 +47,11 @@ void RdbSaveCrdt(RedisModuleIO* rdb, void* value) {
 
 void AuxSaveCrdt2(RedisModuleIO* rdb, int when) {
   if (when != REDISMODULE_AUX_AFTER_RDB) return;
-  uint64_t legacy_ev_wg = 0;
   std::vector<std::pair<uint64_t, uint64_t>> single_site;
   std::vector<std::pair<uint64_t, DeletedGenInfo>> pending;
-  GetCrdtProcessState().SnapshotRememberedGens(&legacy_ev_wg, &single_site, &pending);
-  constexpr uint64_t kAuxVer = 5;
+  GetCrdtProcessState().SnapshotRememberedGens(&single_site, &pending);
+  constexpr uint64_t kAuxVer = 4;
   RedisModule_SaveUnsigned(rdb, kAuxVer);
-  RedisModule_SaveUnsigned(rdb, legacy_ev_wg);
   RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(single_site.size()));
   for (const auto& [binding, wg] : single_site) {
     RedisModule_SaveUnsigned(rdb, binding);
@@ -78,6 +76,17 @@ int AuxLoadCrdt(RedisModuleIO* rdb, int encver, int when) {
   uint64_t ver = RedisModule_LoadUnsigned(rdb);
   if (HasIoError(rdb) || ver < 1 || ver > 5) return REDISMODULE_ERR;
   auto& ps = GetCrdtProcessState();
+  auto reject_lossy_legacy = [&](uint64_t aux_ver, uint64_t ev_wg) -> int {
+    if (RedisModule_LogIOError) {
+      RedisModule_LogIOError(
+          rdb, "warning",
+          "GeminiCRDT: refusing to load pre-release AUX v%llu snapshot with evicted generation floor "
+          "(ev_wg=%llu); evicted keys lack per-key recovery metadata and cannot be safely upgraded without "
+          "first synchronizing and re-saving cleanly",
+          static_cast<unsigned long long>(aux_ver), static_cast<unsigned long long>(ev_wg));
+    }
+    return REDISMODULE_ERR;
+  };
   auto read_peers = [&](uint64_t np, std::set<std::string>* out) -> bool {
     if (np > kMaxSites) return false;
     for (uint64_t j = 0; j < np; ++j) {
@@ -94,8 +103,8 @@ int AuxLoadCrdt(RedisModuleIO* rdb, int encver, int when) {
   };
 
   if (ver == 1) {
-    // Compatibility loader for pre-release AUX v1: preserves had_peers via require_any_peer
-    // and retains ev_wg in legacy_evicted_write_gen_ so already-evicted keys write above folded_gen.
+    // Clean pre-release AUX v1 snapshots (no evicted records) migrate losslessly; lossy snapshots
+    // with evicted records lack per-key peer/folded_gen identity and are explicitly refused.
     uint64_t ev_wg = RedisModule_LoadUnsigned(rdb);
     uint64_t ev_fg = RedisModule_LoadUnsigned(rdb);
     uint64_t ev_hp = RedisModule_LoadUnsigned(rdb);
@@ -104,6 +113,7 @@ int AuxLoadCrdt(RedisModuleIO* rdb, int encver, int when) {
         count > CrdtProcessState::kMaxSingleSiteRemembered) {
       return REDISMODULE_ERR;
     }
+    if (ev_wg != 0 || ev_fg != 0 || ev_hp != 0) return reject_lossy_legacy(ver, ev_wg);
     std::vector<std::pair<uint64_t, DeletedGenInfo>> entries;
     entries.reserve(static_cast<size_t>(std::min<uint64_t>(count, 1024)));
     for (uint64_t i = 0; i < count; ++i) {
@@ -114,18 +124,19 @@ int AuxLoadCrdt(RedisModuleIO* rdb, int encver, int when) {
       if (HasIoError(rdb) || wg > kMaxGeneration || fg > kMaxGeneration || hp > 1) return REDISMODULE_ERR;
       entries.emplace_back(binding, DeletedGenInfo{wg, fg, {}, hp != 0});
     }
-    ps.MergeLoadedState(ev_wg, {}, &entries);
+    ps.MergeLoadedState({}, &entries);
     return REDISMODULE_OK;
   }
 
   if (ver == 2 || ver == 3) {
-    // Compatibility loader for pre-release AUX v2/v3: retains ev_wg in legacy_evicted_write_gen_
-    // so already-evicted keys from old snapshots still allocate writers above folded_gen.
+    // Clean pre-release AUX v2/v3 snapshots (ev_wg == 0) migrate losslessly; lossy snapshots with
+    // evicted records (ev_wg > 0) are explicitly refused to prevent silent data loss or gen skipping.
     uint64_t ev_wg = RedisModule_LoadUnsigned(rdb);
     uint64_t count = RedisModule_LoadUnsigned(rdb);
     if (HasIoError(rdb) || ev_wg > kMaxGeneration || count > CrdtProcessState::kMaxSingleSiteRemembered) {
       return REDISMODULE_ERR;
     }
+    if (ev_wg != 0) return reject_lossy_legacy(ver, ev_wg);
     std::vector<std::pair<uint64_t, DeletedGenInfo>> entries;
     entries.reserve(static_cast<size_t>(std::min<uint64_t>(count, 1024)));
     for (uint64_t i = 0; i < count; ++i) {
@@ -154,15 +165,15 @@ int AuxLoadCrdt(RedisModuleIO* rdb, int encver, int when) {
         if (info.HasRecovery()) entries.emplace_back(binding, std::move(info));
       }
     }
-    ps.MergeLoadedState(ev_wg, {}, &entries);
+    ps.MergeLoadedState({}, &entries);
     return REDISMODULE_OK;
   }
 
-  // ver == 4 or ver == 5 (unbounded pending_recovery_ backed by actual RDB stream bytes).
-  uint64_t legacy_ev_wg = 0;
+  // ver == 4 (current) or ver == 5 (pre-release transition format; rejected if carrying non-zero legacy_ev_wg).
   if (ver == 5) {
-    legacy_ev_wg = RedisModule_LoadUnsigned(rdb);
+    uint64_t legacy_ev_wg = RedisModule_LoadUnsigned(rdb);
     if (HasIoError(rdb) || legacy_ev_wg > kMaxGeneration) return REDISMODULE_ERR;
+    if (legacy_ev_wg != 0) return reject_lossy_legacy(ver, legacy_ev_wg);
   }
   uint64_t scount = RedisModule_LoadUnsigned(rdb);
   if (HasIoError(rdb) || scount > CrdtProcessState::kMaxSingleSiteRemembered) return REDISMODULE_ERR;
@@ -192,7 +203,7 @@ int AuxLoadCrdt(RedisModuleIO* rdb, int encver, int when) {
     if (!read_peers(np, &info.required_peers)) return REDISMODULE_ERR;
     pending.emplace_back(binding, std::move(info));
   }
-  ps.MergeLoadedState(legacy_ev_wg, single_site, &pending);
+  ps.MergeLoadedState(single_site, &pending);
   return REDISMODULE_OK;
 }
 

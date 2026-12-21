@@ -88,7 +88,6 @@ struct CrdtProcessState {
     size_t pending_recovery_entries = 0;
     size_t pending_recovery_bytes = 0;
     size_t single_site_entries = 0;
-    uint64_t legacy_evicted_write_gen = 0;
   };
 
   void RememberGen(uint64_t binding, const DeletedGenInfo& info) {
@@ -100,10 +99,9 @@ struct CrdtProcessState {
   void RememberWriteGen(uint64_t binding, uint64_t wg) { RememberGen(binding, DeletedGenInfo{wg, 0, {}, false}); }
 
   // Bulk-merges entries loaded from RDB AUX under a single lock, avoiding per-entry copies.
-  void MergeLoadedState(uint64_t legacy_evicted_wg, const std::vector<std::pair<uint64_t, uint64_t>>& single_site,
+  void MergeLoadedState(const std::vector<std::pair<uint64_t, uint64_t>>& single_site,
                         std::vector<std::pair<uint64_t, DeletedGenInfo>>* pending) {
     std::lock_guard<std::mutex> lk(wg_mu_);
-    if (legacy_evicted_wg > legacy_evicted_write_gen_) legacy_evicted_write_gen_ = legacy_evicted_wg;
     for (const auto& [binding, wg] : single_site) {
       if (binding != 0 && wg > 0) RememberSingleSiteLocked(binding, wg);
     }
@@ -121,7 +119,6 @@ struct CrdtProcessState {
   }
 
   // Per-key lookup across pending multi-site recovery and single-site write_gen cache.
-  // Never returns legacy_evicted_write_gen_ as per-key recovery history.
   bool RecallKeyGen(uint64_t binding, DeletedGenInfo* out) {
     if (binding == 0) return false;
     std::lock_guard<std::mutex> lk(wg_mu_);
@@ -159,28 +156,15 @@ struct CrdtProcessState {
     }
   }
 
-  // Write generation floor for local writer allocation.
-  // For fresh v4/v5 deployments legacy_evicted_write_gen_ is always 0 (strictly per-key).
-  // When upgrading from a pre-release AUX v1-v3 snapshot that already evicted entries,
-  // legacy_evicted_write_gen_ preserves the old write_gen floor so rebuilt keys write above folded_gen
-  // without treating unrelated live keys as having missing recovery history.
+  // Strictly per-key write generation floor (never leaks onto unrelated live or brand-new keys).
   uint64_t RecallWriteGen(uint64_t binding) {
+    if (binding == 0) return 0;
     std::lock_guard<std::mutex> lk(wg_mu_);
-    uint64_t wg = legacy_evicted_write_gen_;
-    if (binding == 0) return wg;
     auto pit = pending_recovery_.find(binding);
-    if (pit != pending_recovery_.end()) {
-      if (pit->second.write_gen > wg) wg = pit->second.write_gen;
-      return wg;
-    }
+    if (pit != pending_recovery_.end()) return pit->second.write_gen;
     auto sit = single_site_wg_.find(binding);
-    if (sit != single_site_wg_.end() && sit->second.write_gen > wg) wg = sit->second.write_gen;
-    return wg;
-  }
-
-  uint64_t LegacyEvictedWriteGen() const {
-    std::lock_guard<std::mutex> lk(wg_mu_);
-    return legacy_evicted_write_gen_;
+    if (sit != single_site_wg_.end()) return sit->second.write_gen;
+    return 0;
   }
 
   RecoveryStats GetRecoveryStats() const {
@@ -190,15 +174,12 @@ struct CrdtProcessState {
     st.pending_recovery_bytes =
         pending_recovery_.empty() ? 0 : pending_recovery_bytes_ + pending_recovery_.bucket_count() * sizeof(void*);
     st.single_site_entries = single_site_wg_.size();
-    st.legacy_evicted_write_gen = legacy_evicted_write_gen_;
     return st;
   }
 
-  void SnapshotRememberedGens(uint64_t* legacy_evicted_wg_out,
-                              std::vector<std::pair<uint64_t, uint64_t>>* single_site_out,
+  void SnapshotRememberedGens(std::vector<std::pair<uint64_t, uint64_t>>* single_site_out,
                               std::vector<std::pair<uint64_t, DeletedGenInfo>>* pending_out) {
     std::lock_guard<std::mutex> lk(wg_mu_);
-    if (legacy_evicted_wg_out) *legacy_evicted_wg_out = legacy_evicted_write_gen_;
     single_site_out->clear();
     single_site_out->reserve(single_site_order_.size());
     for (uint64_t b : single_site_order_) {
@@ -216,7 +197,6 @@ struct CrdtProcessState {
     single_site_order_.clear();
     pending_recovery_.clear();
     pending_recovery_bytes_ = 0;
-    legacy_evicted_write_gen_ = 0;
   }
 
  private:
@@ -278,7 +258,6 @@ struct CrdtProcessState {
   std::list<uint64_t> single_site_order_;
   std::unordered_map<uint64_t, DeletedGenInfo> pending_recovery_;
   size_t pending_recovery_bytes_ = 0;
-  uint64_t legacy_evicted_write_gen_ = 0;
 };
 
 struct CrdtModuleMetrics {
