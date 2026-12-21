@@ -127,16 +127,16 @@ synchronization commands only to the syncer user.
 
 ## Benchmarks (`crdt_bench`)
 
-Measured on Apple Silicon (`Darwin arm64`, Release `-O2`, `bash ci/run_benchmarks.sh crdt`):
+Measured on Apple Silicon (`Darwin arm64`, Release `-O2`, `GMCD` v2, `bash ci/run_benchmarks.sh crdt`):
 
 | Operation | Scale | Throughput | Latency / Size |
 |---|---|---|---|
-| `SET.ADD` (new member, delta encoded) | 200,000 ops | **0.791 M ops/s** | 1,265 ns/op |
-| `COUNTER.INCRBY` (delta encoded) | 200,000 ops | **2.280 M ops/s** | 439 ns/op |
-| `MERGE` (single-event deltas) | 200,000 ops | **1.249 M ops/s** | 801 ns/op |
-| `DELTA` (100 missing events, encoded) | 2,000 ops | **0.060 M ops/s** | 16.7 µs/op (2,795 B) |
-| `STATE` encode (whole OR-Set) | 200,000 members | — | 44.2 ns/member (5.40 MB) |
-| `STATE` decode (whole OR-Set) | 200,000 members | — | 428.4 ns/member (39.8 MB RAM) |
+| `SET.ADD` (new member, delta encoded) | 200,000 ops | **0.725 M ops/s** | 1,380 ns/op |
+| `COUNTER.INCRBY` (delta encoded) | 200,000 ops | **1.732 M ops/s** | 577 ns/op |
+| `MERGE` (single-event deltas) | 200,000 ops | **1.162 M ops/s** | 860 ns/op |
+| `DELTA` (100 missing events, encoded) | 2,000 ops | **0.060 M ops/s** | 16.6 µs/op (2,799 B) |
+| `STATE` encode (whole OR-Set) | 200,000 members | — | 42.9 ns/member (5.40 MB) |
+| `STATE` decode (whole OR-Set) | 200,000 members | — | 447.4 ns/member (39.8 MB RAM) |
 
 ## Tests
 

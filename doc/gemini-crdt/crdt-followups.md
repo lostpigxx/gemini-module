@@ -69,7 +69,7 @@
 | `ci/cross_engine_migrate_test.py` | **已验证通过**（全 9 模块，Redis 7.2.11 → Valkey 9.0.5 原地 RDB 升级 + 实时 `PSYNC` + `DEBUG DIGEST` 一致 + 新写入者分配） |
 | `ci/config_tls_test.py` | **已验证通过**（全 9 模块 `CONFIG REWRITE` + 3 节点 Cluster mTLS，覆盖 Redis 7.2.11 与 Valkey 9.0.5；Valkey 9.1.1 完成 `CONFIG REWRITE`） |
 | 真实 `redis-py`（`ci/sdk_compat_test.py`） | **已验证通过**（真实 `redis-py 8.1.0` on Redis 7.2.11、`redis-py 6.1.0` on Valkey 9.0.5 & 9.1.1，全 9 模块 RESP2 & RESP3） |
-| 性能基准（`crdt_bench`） | **已实测并写入** [modules/gemini-crdt/README.md](../../modules/gemini-crdt/README.md)（`COUNTER.INCRBY` 2.28M ops/s、`MERGE` 1.25M ops/s、`SET.ADD` 791k ops/s） |
+| 性能基准（`crdt_bench`） | **已实测并写入** [modules/gemini-crdt/README.md](../../modules/gemini-crdt/README.md)（`GMCD` v2：`COUNTER.INCRBY` 1.73M ops/s、`MERGE` 1.16M ops/s、`SET.ADD` 725k ops/s） |
 | GitHub Actions | 待提 PR 在 GitHub Actions 上跑完整 CI 与三平台 Release 打包验证 |
 
 **剩余验收项。**
