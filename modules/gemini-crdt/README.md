@@ -15,9 +15,12 @@ The full design (data model, delta protocol, tombstone collection, encoding, per
 
 ## Data model in brief
 
-- **Writers.** Each event is identified by a dot `(writer, t)`. A writer is `(site-id, random 64-bit id)` and belongs
-  to one object instance during one primary term. Restarts, failovers, reloads, `RESTORE`/`MIGRATE` and re-creation
-  after `DEL` all start a new writer, so a lost tail can never be re-issued under the same dots.
+- **Writers & reclamation (`GMCD` v2).** Each event is identified by a dot `(writer, t)`. A writer is
+  `(site-id, gen, random 64-bit id)` and belongs to one object instance during one primary term. Restarts, failovers,
+  reloads, `RESTORE`/`MIGRATE` and re-creation after `DEL` all start a new writer, so a lost tail can never be
+  re-issued under the same dots. Retired writers are reclaimed online via Two-Phase Generation Folding
+  (`CRDT.COMPACT` or automatically via `GeminiCRDT.writer-compact-threshold`), folding old counter slots into a 128-bit
+  `FoldedCounter` and dropping dead writers without blocking writes.
 - **Clock.** `t` is a hybrid logical clock (48-bit milliseconds + 16-bit counter); remote timestamps further ahead
   than `GeminiCRDT.max-clock-drift-ms` are clamped and counted.
 - **Key binding.** An object remembers the database and key name it was created under. After `RENAME`, `COPY`,
@@ -38,8 +41,8 @@ The full design (data model, delta protocol, tombstone collection, encoding, per
 | MV-Register | `CRDT.MVREG.SET key value`, `CRDT.MVREG.GET key` (all concurrent values, in dot order) |
 | OR-Map | `CRDT.MAP.SET key field value...`, `CRDT.MAP.GET key field`, `CRDT.MAP.GETALL key`, `CRDT.MAP.DEL key field...`, `CRDT.MAP.INCRBY key field delta`, `CRDT.MAP.LEN key` |
 | Any type | `CRDT.CLEAR key` (observed remove of everything; the key and its context stay) |
-| Synchronization | `CRDT.CONTEXT key`, `CRDT.DELTA key [CONTEXT ctx]`, `CRDT.MERGE key delta`, `CRDT.GC key [FLOOR ctx]` |
-| Inspection | `CRDT.INFO key` (type, binding, sites, writers, values, tombstones, version vector, `state_digest`, ...) |
+| Synchronization | `CRDT.CONTEXT key`, `CRDT.DELTA key [CONTEXT ctx]`, `CRDT.MERGE key delta`, `CRDT.GC key [FLOOR ctx]`, `CRDT.COMPACT key [FORCE \| ADVANCE gen \| FOLD gen]` |
+| Inspection | `CRDT.INFO key` (type, binding, sites, writers, values, tombstones, version vector, `write_gen`, `folded_gen`, `state_digest`, ...) |
 | Internal | `CRDT.LOADCHUNK key idx total chunk` (AOF rewrite output; accepted only while loading) |
 
 Counter values beyond `int64` are returned as RESP3 big numbers (RESP2: bulk strings). `CRDT.MAP.GETALL`,
@@ -72,6 +75,7 @@ SCAN, keeps one context per key and peer, retries `CRDTSTALE`, and talks to peer
 | `GeminiCRDT.max-clock-drift-ms` | `5000` | Range `0..86400000`. |
 | `GeminiCRDT.auto-gc` | `yes` | Collect stable tombstones after each `CRDT.MERGE` that changes the key. |
 | `GeminiCRDT.max-tombstones` | `10000` | Range `0..10000000` (`0` disables). When a key exceeds this cap on the primary (e.g. during a partition), the oldest tombstones are folded into `gc_floor` down to half the cap and replicated via `CRDT.GC key FLOOR`. |
+| `GeminiCRDT.writer-compact-threshold` | `256` | Range `0..65536` (`0` disables). When writers in the current generation reach this threshold on a primary with known peers, Two-Phase Generation Folding advances `write_gen` and folds retired writers into `folded_gen` automatically. |
 
 ```text
 loadmodule /path/to/gemini_crdt.so
@@ -80,16 +84,17 @@ GeminiCRDT.site-id dc1
 
 `INFO GeminiCRDT` reports `site_id`, `hlc`, `epoch`, `writers_created`, `local_events`, `merges`, `merges_changed`,
 `stale_base_rejections`, `invalid_delta_rejections`, `key_binding_rejections`, `writer_limit_rejections`,
-`deltas_served`, `full_deltas_served`, `tombstones_collected`, `tombstone_cap_compactions`, `clock_drift_clamps`,
-`dot_conflicts`, `loadchunks_executed`, `loadchunk_incomplete_keys`, `rdb_loads`, `rdb_saves` and `aof_rewrites`. `dot_conflicts` counts dots received with different contents and must
+`deltas_served`, `full_deltas_served`, `tombstones_collected`, `tombstone_cap_compactions`, `writers_reclaimed`,
+`writer_compactions`, `clock_drift_clamps`, `dot_conflicts`, `loadchunks_executed`, `loadchunk_incomplete_keys`,
+`rdb_loads`, `rdb_saves` and `aof_rewrites`. `dot_conflicts` counts dots received with different contents and must
 stay `0`; a non-zero value means a corrupted or forged delta reached the server. A steadily growing
 `full_deltas_served` means some site's context is below the collection floor.
 
 ## ACL
 
 All commands carry `@write` or `@read` and `@fast` or `@slow`. On servers that support module ACL categories
-(Valkey 9), every command is also in `@crdt`, and `CRDT.CONTEXT`, `CRDT.DELTA`, `CRDT.MERGE` and `CRDT.GC` are in
-`@crdt-sync`. A syncer user can then be defined as:
+(Valkey 9), every command is also in `@crdt`, and `CRDT.CONTEXT`, `CRDT.DELTA`, `CRDT.MERGE`, `CRDT.GC` and
+`CRDT.COMPACT` are in `@crdt-sync`. A syncer user can then be defined as:
 
 ```text
 ACL SETUSER crdt-syncer on >syncer-password -@all +@crdt-sync +scan +ping +psubscribe +cluster|slots &__keyevent@0__:crdt.* ~*

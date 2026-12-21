@@ -31,25 +31,35 @@ class WriterTable {
   std::string_view WriterSite(uint32_t w) const { return SiteName(writers_[w].site); }
 
   int64_t FindSite(std::string_view name) const;
-  int64_t FindWriter(std::string_view site, uint64_t wid) const;
+  int64_t FindWriter(std::string_view site, uint64_t gen, uint64_t wid) const;
   uint32_t InternSite(std::string_view name);
-  uint32_t InternWriter(std::string_view site, uint64_t wid);
+  uint32_t InternWriter(std::string_view site, uint64_t gen, uint64_t wid);
 
-  // Canonical writer order: (site name bytes, wid).
+  // Canonical writer order: (site name bytes, gen, wid).
   int CompareWriters(uint32_t a, uint32_t b) const;
   // Canonical dot order: (writer canonical order, t).
   bool CanonDotLess(const Dot& a, const Dot& b) const;
-  // LWW total order: (t, site name bytes, wid).
+  // LWW total order: (t, site name bytes, gen, wid).
   bool LwwLess(const Dot& a, const Dot& b) const;
 
   void Clear();
   size_t MemoryUsage() const;
 
  private:
+  struct WriterKey {
+    uint32_t site = 0;
+    uint64_t gen = 0;
+    uint64_t wid = 0;
+    bool operator<(const WriterKey& o) const {
+      if (site != o.site) return site < o.site;
+      if (gen != o.gen) return gen < o.gen;
+      return wid < o.wid;
+    }
+  };
   RmVector<RmString> sites_;
   RmVector<WriterId> writers_;
   RmMap<RmString, uint32_t, std::less<>> site_index_;
-  RmMap<std::pair<uint32_t, uint64_t>, uint32_t> writer_index_;
+  RmMap<WriterKey, uint32_t> writer_index_;
 };
 
 // ---------------------------------------------------------------------------
@@ -84,14 +94,30 @@ struct CounterBase {
   }
 };
 
+// Deterministic folded baseline of all counter writers with gen < folded_gen.
+// `active` preserves Map counter field visibility even when the folded sum happens to equal 0.
+struct FoldedCounter {
+  bool active = false;
+  Int128 value = 0;
+  uint64_t reset_gen = 0;  // > 0 iff cleared by a reset event at gen >= folded_gen; 0 = live
+  Dot rdot;                // canonical tie-breaker when reset_gen > 0
+
+  bool Live() const { return active && reset_gen == 0; }
+  bool operator==(const FoldedCounter& o) const {
+    return active == o.active && value == o.value && reset_gen == o.reset_gen && (reset_gen == 0 || rdot == o.rdot);
+  }
+  bool operator!=(const FoldedCounter& o) const { return !(*this == o); }
+};
+
 struct CounterState {
+  FoldedCounter folded;
   RmMap<uint32_t, CounterSlot> slots;  // writer -> slot
   RmMap<uint32_t, CounterBase> bases;  // writer -> reset offset
 
-  bool Empty() const { return slots.empty() && bases.empty(); }
+  bool Empty() const { return !folded.active && slots.empty() && bases.empty(); }
   // Sum of contributions (signed 128-bit).
   Int128 Value() const;
-  // Sum over writers of (k - bk) after per-writer truncation; > 0 means the counter is visible.
+  // Sum over writers of (k - bk) after per-writer truncation plus folded live flag; > 0 means visible.
   uint64_t LiveEvents() const;
   // True when the slot of `writer` has a contribution not yet covered by a reset.
   bool SlotLive(uint32_t writer, const CounterSlot& s) const;
@@ -122,8 +148,15 @@ struct MapState {
 
 using Payload = std::variant<std::monostate, CounterState, SetState, RegisterState, MapState>;
 
-using TombstoneMap = RmMap<Dot, DotList>;        // r -> D_r (D_r sorted by local Dot)
-using PeerMap = RmMap<uint32_t, CausalContext>;  // site -> context lower bound
+struct PeerEntry {
+  CausalContext ctx;
+  uint64_t write_gen = 0;
+
+  bool Empty() const { return ctx.Empty() && write_gen == 0; }
+};
+
+using TombstoneMap = RmMap<Dot, DotList>;    // r -> D_r (D_r sorted by local Dot)
+using PeerMap = RmMap<uint32_t, PeerEntry>;  // site -> context lower bound + known write_gen
 
 // ---------------------------------------------------------------------------
 // State shared by objects and deltas
@@ -140,6 +173,8 @@ struct MergeStats {
 
 struct CrdtState {
   CrdtType type = CrdtType::kNone;
+  uint64_t write_gen = 0;   // minimum generation for new local writers (monotonic max)
+  uint64_t folded_gen = 0;  // all writers with gen < folded_gen have been folded (<= write_gen)
   WriterTable tables;
   CausalContext ctx;       // object: known dots; delta: range
   CausalContext gc_floor;  // object: collected events; delta: only for FULL
@@ -182,7 +217,8 @@ struct CrdtState {
 
   // Merges delta `d` (indices in d.st.tables) into this state; see design section 4.3.
   // Atomic: on any error the state is unchanged.
-  CrdtErr Merge(const Delta& d, MergeStats* stats);
+  // If `remap_out` is non-null and writer tables are compacted, writes old_writer -> new_writer (or kDropWriter).
+  CrdtErr Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t>* remap_out = nullptr);
 
   // Extracts the delta for requester context `cq` (nullptr = empty context); design section 4.2.
   CrdtErr ExtractDelta(const ContextMsg* cq, std::string_view origin_site, Delta* out) const;
@@ -198,6 +234,24 @@ struct CrdtState {
   // Watermark protection: when tombstones.size() exceeds `max_tombstones` (> 0), advances gc_floor
   // over the oldest tombstones to compact down to max_tombstones / 2. Returns the number removed.
   size_t CompactTombstones(size_t max_tombstones, CausalContext* effective, bool* changed);
+
+  // Writer reclamation via Two-Phase Generation Folding (GMCD v2 RFC).
+  static constexpr uint32_t kDropWriter = CausalContext::kDropWriter;
+  // Rebuilds `tables` to drop unreferenced writers/sites and remaps all internal indices.
+  // If `remap_out` is non-null, writes old_writer -> new_writer (or kDropWriter).
+  size_t CompactTables(std::vector<uint32_t>* remap_out = nullptr);
+  // True when `peers` contains at least one site other than `self_site`.
+  bool HasOtherPeer(std::string_view self_site) const;
+  // True when all members report write_gen >= min_peer_gen and every writer in ctx with gen <= stable_max_gen
+  // is fully covered by StablePoint(self_site).
+  bool GenerationStable(std::string_view self_site, uint64_t min_peer_gen, uint64_t stable_max_gen) const;
+  // Count of writers currently in ctx with gen == g.
+  size_t WritersInGen(uint64_t g) const;
+  // Deterministic state transitions (replicated via CRDT.COMPACT key ADVANCE/FOLD).
+  bool ApplyAdvance(uint64_t new_write_gen);
+  // Folds all generations < target_folded_gen: merges live counter slots into FoldedCounter, drops dead
+  // writers with gen < target_folded_gen from ctx/gc_floor/peers/tables. Returns writers reclaimed.
+  size_t ApplyFold(uint64_t target_folded_gen, bool* changed, std::vector<uint32_t>* remap_out = nullptr);
 
   // Reads.
   Int128 CounterValue() const;
@@ -231,6 +285,8 @@ struct Delta {
 
 // A decoded CONTEXT message.
 struct ContextMsg {
+  uint64_t write_gen = 0;
+  uint64_t folded_gen = 0;
   WriterTable tables;
   CausalContext ctx;
 };
@@ -281,6 +337,9 @@ class CrdtObject : public CrdtState {
   // for this object's currently active local writer (`own` in `current_epoch`) before delegating
   // to CrdtState::Merge. Atomic: on any error the state is unchanged.
   CrdtErr MergeExternal(const Delta& d, uint64_t current_epoch, MergeStats* stats);
+
+  // Wrapper around CrdtState::ApplyFold that also remaps `own.writer` when tables are compacted.
+  size_t FoldGeneration(uint64_t target_folded_gen, bool* changed);
 
   // Local writes. Each builds the event delta into `delta` (with its own tables) and applies it
   // through Merge. When no event is produced, `delta` is left empty and result.has_event is false.

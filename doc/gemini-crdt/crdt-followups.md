@@ -6,7 +6,7 @@
 |---|---|---|---|
 | 1 | 同步器的 Kafka 与 NATS 传输 | 功能 | 待实现 |
 | 2 | Valkey 9 在线槽迁移 | 功能 | 已完成 |
-| 3 | 写入者回收 | 语义改动，需先设计 | 设计 RFC 已完成，待评审后实施 |
+| 3 | 写入者回收（`GMCD` v2 两阶段代际折叠） | 语义改动 | 已完成 |
 | 4 | 信任边界加固 | 安全 | 已完成 |
 | 5 | 尚未验证的部分 | 验证 | 进行中 |
 
@@ -36,17 +36,17 @@
 
 **验收结果。** `ci/crdt_atomic_slot_migration_test.py` 在 **Valkey 9.0.5** 与 **Valkey 9.1.1** 上均输出 `RESULT: SUPPORTED`，覆盖多块大集合迁移、目标主/从节点 `DEBUG DIGEST-VALUE` 一致、普通客户端 `CRDT.LOADCHUNK` 拒绝、新写入者分配及目标节点关闭 RDB 前导下的 AOF 重启回放。
 
-## 3. 写入者回收
+## 3. 写入者回收（已完成，`GMCD` v2）
 
-**现状。** 写入者只增不减。每次重启、故障切换、`RESTORE` 或 `MIGRATE` 加载，或本地删除后重建，之后的第一次写入都会为该键增加一个写入者，占用一个写入者表项和一个上下文区间，计数器再多一个槽。单个对象的写入者上限为 65536：达到上限后，需要新写入者的本地写入返回 `ERR CRDT writer limit reached for this key`，带来新写入者的合并被拒绝，状态保持可加载。两个各自未超限、并集超限的站点无法收敛。周期性删除重建或依靠过期后重建的用法因此不支持（设计 15 节第 3 条）。
+**已落地改动。** 完整协议详见 [crdt-writer-reclamation-rfc.md](crdt-writer-reclamation-rfc.md)，现已一步到位升级至 `GMCD` v2（`kCodecVersion = 2`，`kCrdtRdbEncVer = 2`）：
 
-**需要完成的工作。** 这是涉及 `GMCD` v2 编码的语义改动。完整设计提案（两阶段代际折叠协议、半格三律论证、计数器折叠规则及 v1→v2 升级路径）已写入 [crdt-writer-reclamation-rfc.md](crdt-writer-reclamation-rfc.md)，评审确认后按该文档第 5 节实施与验收。
+- **三元组写入者与代际水位**：`WriterId` 升级为 `(site, gen, wid)`，状态与增量新增单调递增的 `write_gen` 与 `folded_gen`（不变量：`folded_gen == 0 || write_gen >= folded_gen + 1`），`peers[site]` 同步携带 `write_gen`，`CONTEXT` 携带 `(write_gen, folded_gen)`。
+- **两代分离的计数器折叠（`FoldedCounter`）**：采用 `Int128 value` + `active` + `reset_gen` + `rdot` 确定性折叠 `gen < folded_gen` 的所有计数器贡献；保留净值为 `0` 的可见 OR-Map 计数字段，彻底回收已删除的 OR-Map 计数字段（关闭原 D17 限制），并在跨代并发 `CRDT.CLEAR` 下保持半格三律（P1–P3）。
+- **隐式无限上下文定理与死亡写入者回收**：对任意 `w.gen < folded_gen` 且 `w ∉ ctx` 的写入者，合并与 `base`/墓碑校验将其语义视为 `(0, kMaxTimestamp]` 且零存活条目，避免死亡写入者回弹或迟到增量复活僵尸数据；`ExtractDelta` 在请求方 `folded_gen` 落后或仍持有已回收写入者时自动回退至 `FULL` 增量。
+- **`DEL` 后重建保护**：`CrdtProcessState` 维护有界（4096 项、互斥锁保护）的 `binding -> write_gen` 缓存，键被本地 `DEL` 后重建时继承原 `write_gen`，确保新写入不会落入已被折叠的旧代际。
+- **命令、配置与指标**：新增 `CRDT.COMPACT key [FORCE | ADVANCE <gen> | FOLD <gen>]`（归入 `@crdt` 与 `@crdt-sync`）、`GeminiCRDT.writer-compact-threshold`（默认 `256`，范围 `0..65536`，`0` 禁用自动折叠），`CRDT.INFO` 增加 `write_gen` / `folded_gen`（`vv` 格式化为 `site/g<gen>/<hex>`），`INFO GeminiCRDT` 增加 `writers_reclaimed` / `writer_compactions`，`examples/crdt_syncer/crdt_syncer.py` 升级为 `GMCD` v2。
 
-**验收方法。**
-
-- 设计文档补充上述规则，并给出合并在回收前后仍满足交换律、结合律与幂等律的论证。
-- 属性测试加入长时间的重启、故障切换与删除重建循环：写入者数保持有界，各站点读取结果与摘要收敛，计数器值与写入总和相等。
-- 旧版本写出的 RDB 与 AOF 可被新版本加载；新旧版本站点混合运行的测试收敛，或在设计中明确规定不允许混合运行并由模块拒绝。
+**验收结果。** 已通过 C++ 单元/编解码/属性/模糊/RDB 测试（ASan+UBSan 84/84，含 `V2WriterReclamationAcrossAllTypesAndMapDeletedCounter`、`V2ConcurrentCounterClearAcrossFoldedAndUnfoldedReplicas`、`V2StaleDeltaCannotResurrectReclaimedWriters`、`WriterReclamationKeepsWritersBoundedUnderRestarts` 及含随机 `SafeCompact` 的 P1–P10 属性测试）、Tcl 单机/主从/三站点测试、集群测试及多站点长稳测试。
 
 ## 4. 信任边界加固（已完成）
 

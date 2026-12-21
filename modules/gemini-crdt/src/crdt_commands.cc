@@ -218,11 +218,11 @@ void RecordConflicts(RedisModuleCtx* ctx, uint64_t conflicts, RedisModuleString*
 }
 
 std::string FormatWriter(const WriterTable& t, uint32_t w) {
-  char hex[17];
-  std::snprintf(hex, sizeof(hex), "%016" PRIx64, t.Writer(w).wid);
+  char buf[48];
+  const WriterId& wid = t.Writer(w);
+  std::snprintf(buf, sizeof(buf), "/g%" PRIu64 "/%016" PRIx64, wid.gen, wid.wid);
   std::string s(t.WriterSite(w));
-  s += "/";
-  s += hex;
+  s += buf;
   return s;
 }
 
@@ -232,6 +232,9 @@ std::string FormatWriter(const WriterTable& t, uint32_t w) {
 
 using LocalOp = std::function<CrdtErr(CrdtObject*, const LocalEnv&, Delta*, LocalResult*)>;
 using LocalReply = std::function<int(RedisModuleCtx*, const CrdtObject*, const LocalResult&)>;
+
+size_t AutoCollect(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj, const std::string& site);
+size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj, const std::string& site);
 
 // Watermark protection: caps tombstone growth during partitions by folding the oldest tombstones
 // into gc_floor and replicating the floor explicitly (design 5.4).
@@ -271,16 +274,17 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
     return reply(ctx, nullptr, empty);
   }
 
+  CrdtProcessState& ps = GetCrdtProcessState();
   bool created = false;
   CrdtObject* obj = k.obj;
   if (!obj) {
     obj = NewCrdtObject(type);
     if (!obj) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
     obj->binding = KeyBinding(RedisModule_GetSelectedDb(ctx), ArgView(argv[1]));
+    obj->write_gen = ps.RecallWriteGen(obj->binding);
     created = true;
   }
 
-  CrdtProcessState& ps = GetCrdtProcessState();
   LocalEnv env;
   env.site = site;
   env.epoch = ps.epoch;
@@ -309,7 +313,10 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
   EncodeDelta(delta, &enc);
   RedisModule_Replicate(ctx, "CRDT.MERGE", "sb", argv[1], enc.data(), enc.size());
   Notify(ctx, event, argv[1]);
-  if (ActsAsPrimary(flags)) CompactTombstonesToCap(ctx, argv[1], obj);
+  if (ActsAsPrimary(flags)) {
+    CompactTombstonesToCap(ctx, argv[1], obj);
+    AutoCompact(ctx, argv[1], obj, site);
+  }
   auto& m = GetCrdtMetrics();
   m.local_events.fetch_add(res.events, std::memory_order_relaxed);
   if (res.new_writer) m.writers_created.fetch_add(1, std::memory_order_relaxed);
@@ -610,7 +617,7 @@ int CmdContext(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (!k.obj) return ReplyNull(ctx);
   if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
   std::string enc;
-  EncodeContext(k.obj->tables, k.obj->ctx, &enc);
+  EncodeContext(k.obj->tables, k.obj->ctx, &enc, k.obj->write_gen, k.obj->folded_gen);
   return RedisModule_ReplyWithStringBuffer(ctx, enc.data(), enc.size());
 }
 
@@ -663,6 +670,48 @@ size_t AutoCollect(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj,
   return removed;
 }
 
+// Drives safe Two-Phase Generation Folding (GMCD v2) automatically on primaries with known peers.
+size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj, const std::string& site) {
+  uint64_t thresh = GetCrdtConfig().writer_compact_threshold.load(std::memory_order_relaxed);
+  if (thresh == 0 || site.empty() || !obj->HasOtherPeer(site)) return 0;
+  size_t total_reclaimed = 0;
+  while (true) {
+    if (obj->write_gen == obj->folded_gen) {
+      if (obj->WritersInGen(obj->folded_gen) < thresh) break;
+      uint64_t next_wg = obj->folded_gen + 1;
+      if (obj->ApplyAdvance(next_wg)) {
+        RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(next_wg));
+        Notify(ctx, "crdt.compact", key);
+      }
+      break;
+    }
+    if (obj->write_gen == obj->folded_gen + 1) {
+      // Only advance out of steady state (write_gen == folded_gen + 1) when writers actually need folding.
+      if (obj->WritersInGen(obj->folded_gen) < thresh && obj->WritersInGen(obj->folded_gen + 1) < thresh) break;
+      if (!obj->GenerationStable(site, obj->folded_gen + 1, obj->folded_gen)) break;
+      uint64_t next_wg = obj->folded_gen + 2;
+      if (obj->ApplyAdvance(next_wg)) {
+        RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(next_wg));
+        Notify(ctx, "crdt.compact", key);
+      }
+      break;
+    }
+    if (!obj->GenerationStable(site, obj->folded_gen + 2, obj->folded_gen + 1)) break;
+    AutoCollect(ctx, key, obj, site);
+    uint64_t next_fg = obj->folded_gen + 1;
+    bool fold_changed = false;
+    size_t rec = obj->FoldGeneration(next_fg, &fold_changed);
+    if (!fold_changed) break;
+    RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "FOLD", static_cast<long long>(next_fg));
+    auto& m = GetCrdtMetrics();
+    m.writers_reclaimed.fetch_add(rec, std::memory_order_relaxed);
+    m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
+    Notify(ctx, "crdt.compact", key);
+    total_reclaimed += rec;
+  }
+  return total_reclaimed;
+}
+
 int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_AutoMemory(ctx);
   if (argc != 3) return RedisModule_WrongArity(ctx);
@@ -713,7 +762,7 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   bool changed = stats.changed;
   if (created) {
-    if (!changed || obj->ctx.Empty()) {
+    if (!changed || (obj->ctx.Empty() && obj->folded_gen == 0 && obj->write_gen == 0)) {
       FreeCrdt(obj);
       obj = nullptr;
       changed = false;
@@ -731,12 +780,13 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         AutoCollect(ctx, argv[1], obj, site);
       }
       CompactTombstonesToCap(ctx, argv[1], obj);
+      if (!site.empty()) AutoCompact(ctx, argv[1], obj, site);
     }
   }
 
   std::string enc;
   if (obj) {
-    EncodeContext(obj->tables, obj->ctx, &enc);
+    EncodeContext(obj->tables, obj->ctx, &enc, obj->write_gen, obj->folded_gen);
   } else {
     EncodeContext(WriterTable(), CausalContext(), &enc);
   }
@@ -795,6 +845,156 @@ int CmdGc(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(removed));
 }
 
+int ReplyCompact(RedisModuleCtx* ctx, uint64_t write_gen, uint64_t folded_gen, size_t reclaimed) {
+  ReplyMapLen(ctx, 3);
+  RedisModule_ReplyWithSimpleString(ctx, "write_gen");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(write_gen));
+  RedisModule_ReplyWithSimpleString(ctx, "folded_gen");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(folded_gen));
+  RedisModule_ReplyWithSimpleString(ctx, "writers_reclaimed");
+  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(reclaimed));
+}
+
+int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+  RedisModule_AutoMemory(ctx);
+  if (argc < 2 || argc > 4) {
+    if (argc < 2) return RedisModule_WrongArity(ctx);
+    return RedisModule_ReplyWithError(ctx, kErrSyntax);
+  }
+  enum class Mode { kSafe, kForce, kAdvance, kFold };
+  Mode mode = Mode::kSafe;
+  uint64_t arg_gen = 0;
+  if (argc == 3) {
+    if (!EqIgnoreCase(ArgView(argv[2]), "FORCE")) return RedisModule_ReplyWithError(ctx, kErrSyntax);
+    mode = Mode::kForce;
+  } else if (argc == 4) {
+    if (EqIgnoreCase(ArgView(argv[2]), "ADVANCE")) {
+      mode = Mode::kAdvance;
+    } else if (EqIgnoreCase(ArgView(argv[2]), "FOLD")) {
+      mode = Mode::kFold;
+    } else {
+      return RedisModule_ReplyWithError(ctx, kErrSyntax);
+    }
+    int64_t g = 0;
+    if (!ParseI64(argv[3], &g) || g < 0) return RedisModule_ReplyWithError(ctx, kErrNotInteger);
+    arg_gen = static_cast<uint64_t>(g);
+  }
+
+  int flags = Flags(ctx);
+  if (mode == Mode::kAdvance || mode == Mode::kFold) {
+    if (IsReplicaNode(flags) && !FromPrimaryOrLoading(flags)) return RedisModule_ReplyWithError(ctx, kErrReadonly);
+  } else {
+    if (IsReplicaNode(flags)) return RedisModule_ReplyWithError(ctx, kErrReadonly);
+    if (GetCrdtConfig().site_id.empty()) return RedisModule_ReplyWithError(ctx, kErrNoSite);
+  }
+
+  OpenedKey k;
+  if (!OpenCrdtKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE, &k)) return REDISMODULE_OK;
+  if (!k.obj) return ReplyCompact(ctx, 0, 0, 0);
+  if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
+  CrdtObject* obj = k.obj;
+  const std::string& site = GetCrdtConfig().site_id;
+  size_t reclaimed = 0;
+
+  if (mode == Mode::kAdvance) {
+    if (obj->ApplyAdvance(arg_gen)) {
+      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(arg_gen));
+      Notify(ctx, "crdt.compact", argv[1]);
+    }
+    return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, 0);
+  }
+
+  if (mode == Mode::kFold) {
+    if (arg_gen > obj->folded_gen && (arg_gen == UINT64_MAX || obj->write_gen < arg_gen + 1)) {
+      return RedisModule_ReplyWithError(ctx, "ERR CRDT fold generation requires write_gen >= folded_gen + 1");
+    }
+    bool changed = false;
+    reclaimed = obj->FoldGeneration(arg_gen, &changed);
+    if (changed) {
+      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(arg_gen));
+      auto& m = GetCrdtMetrics();
+      m.writers_reclaimed.fetch_add(reclaimed, std::memory_order_relaxed);
+      m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
+      Notify(ctx, "crdt.compact", argv[1]);
+    }
+    return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
+  }
+
+  if (mode == Mode::kForce) {
+    uint64_t next_fg = obj->folded_gen + 1;
+    uint64_t need_wg = std::max(obj->write_gen, next_fg + 1);
+    if (obj->ApplyAdvance(need_wg)) {
+      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(need_wg));
+      Notify(ctx, "crdt.compact", argv[1]);
+    }
+    // Collect any tombstones in gen <= next_fg so writers with no live dots can be reclaimed.
+    CausalContext force_floor;
+    for (const auto& [w, list] : obj->ctx.Writers()) {
+      if (!list.empty() && obj->tables.Writer(w).gen <= next_fg) force_floor.SetWriterList(w, list);
+    }
+    if (obj->HasTombstoneIn(force_floor)) {
+      CausalContext eff;
+      bool gc_changed = false;
+      size_t gc_removed = obj->ApplyFloor(force_floor, &eff, &gc_changed);
+      if (gc_changed) {
+        std::string enc;
+        EncodeContext(obj->tables, eff, &enc);
+        RedisModule_Replicate(ctx, "CRDT.GC", "scb", argv[1], "FLOOR", enc.data(), enc.size());
+        GetCrdtMetrics().tombstones_collected.fetch_add(gc_removed, std::memory_order_relaxed);
+        Notify(ctx, "crdt.gc", argv[1]);
+      }
+    }
+    bool fold_changed = false;
+    reclaimed = obj->FoldGeneration(next_fg, &fold_changed);
+    if (fold_changed) {
+      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(next_fg));
+      auto& m = GetCrdtMetrics();
+      m.writers_reclaimed.fetch_add(reclaimed, std::memory_order_relaxed);
+      m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
+      Notify(ctx, "crdt.compact", argv[1]);
+    }
+    return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
+  }
+
+  // Safe mode: advance write_gen / fold as far as GenerationStable allows.
+  for (int pass = 0; pass < 2; ++pass) {
+    if (obj->write_gen == obj->folded_gen) {
+      if (pass > 0 && obj->WritersInGen(obj->folded_gen) == 0) break;
+      uint64_t next_wg = obj->folded_gen + 1;
+      if (obj->ApplyAdvance(next_wg)) {
+        RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(next_wg));
+        Notify(ctx, "crdt.compact", argv[1]);
+      }
+    }
+    if (obj->write_gen == obj->folded_gen + 1 && obj->GenerationStable(site, obj->folded_gen + 1, obj->folded_gen)) {
+      if (pass > 0 && obj->WritersInGen(obj->folded_gen) == 0 && obj->WritersInGen(obj->folded_gen + 1) == 0) break;
+      uint64_t next_wg = obj->folded_gen + 2;
+      if (obj->ApplyAdvance(next_wg)) {
+        RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(next_wg));
+        Notify(ctx, "crdt.compact", argv[1]);
+      }
+    }
+    bool folded_any = false;
+    while (obj->write_gen >= obj->folded_gen + 2 &&
+           obj->GenerationStable(site, obj->folded_gen + 2, obj->folded_gen + 1)) {
+      AutoCollect(ctx, argv[1], obj, site);
+      uint64_t next_fg = obj->folded_gen + 1;
+      bool fold_changed = false;
+      size_t rec = obj->FoldGeneration(next_fg, &fold_changed);
+      if (!fold_changed) break;
+      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(next_fg));
+      auto& m = GetCrdtMetrics();
+      m.writers_reclaimed.fetch_add(rec, std::memory_order_relaxed);
+      m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
+      Notify(ctx, "crdt.compact", argv[1]);
+      reclaimed += rec;
+      folded_any = true;
+    }
+    if (!folded_any) break;
+  }
+  return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
+}
+
 int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_AutoMemory(ctx);
   if (argc != 2) return RedisModule_WrongArity(ctx);
@@ -825,7 +1025,7 @@ int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     for (bool b : used) site_count += b ? 1 : 0;
   }
 
-  ReplyMapLen(ctx, 13);
+  ReplyMapLen(ctx, 15);
   RedisModule_ReplyWithSimpleString(ctx, "type");
   RedisModule_ReplyWithSimpleString(ctx, CrdtTypeName(o->type));
   RedisModule_ReplyWithSimpleString(ctx, "binding");
@@ -854,6 +1054,10 @@ int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->gc_floor.IntervalCount()));
   RedisModule_ReplyWithSimpleString(ctx, "memory_bytes");
   RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->MemoryUsage()));
+  RedisModule_ReplyWithSimpleString(ctx, "write_gen");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->write_gen));
+  RedisModule_ReplyWithSimpleString(ctx, "folded_gen");
+  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->folded_gen));
   RedisModule_ReplyWithSimpleString(ctx, "state_digest");
   std::string digest = ConvergenceDigestHex(*o);
   return RedisModule_ReplyWithStringBuffer(ctx, digest.data(), digest.size());
@@ -1062,6 +1266,7 @@ int RegisterCrdtCommands(RedisModuleCtx* ctx) {
       {"CRDT.MERGE", CmdMerge, "write deny-oom", 3, true, true},
       {"CRDT.INFO", CmdInfo, "readonly", 2, false, false},
       {"CRDT.GC", CmdGc, "write", -2, true, true},
+      {"CRDT.COMPACT", CmdCompact, "write", -2, true, true},
       {"CRDT.LOADCHUNK", CmdLoadChunk, "write deny-oom", 5, true, false},
   };
   for (const auto& d : defs) {

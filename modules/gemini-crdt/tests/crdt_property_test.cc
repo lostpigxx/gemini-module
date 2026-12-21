@@ -47,6 +47,7 @@ enum class EvKind { kIncr, kSetAdd, kSetRem, kRegSet, kMapSet, kMapDel, kMapIncr
 
 struct Ev {
   std::string site;
+  uint64_t gen = 0;
   uint64_t wid = 0;
   uint64_t t = 0;
   EvKind kind = EvKind::kIncr;
@@ -101,7 +102,7 @@ struct Reads {
 
 struct Model {
   std::vector<Ev> evs;
-  std::map<std::pair<std::string, uint64_t>, uint64_t> last_t;  // writer -> last timestamp
+  std::map<std::tuple<std::string, uint64_t, uint64_t>, uint64_t> last_t;  // (site, gen, wid) -> last timestamp
 
   bool Live(const Known& k, int x) const {
     for (int s : evs[x].superseded_by) {
@@ -117,12 +118,14 @@ struct Model {
       const Ev& y = evs[b];
       if (x.t != y.t) return x.t < y.t;
       if (x.site != y.site) return x.site < y.site;
+      if (x.gen != y.gen) return x.gen < y.gen;
       return x.wid < y.wid;
     };
     auto canon_less = [&](int a, int b) {
       const Ev& x = evs[a];
       const Ev& y = evs[b];
       if (x.site != y.site) return x.site < y.site;
+      if (x.gen != y.gen) return x.gen < y.gen;
       if (x.wid != y.wid) return x.wid < y.wid;
       return x.t < y.t;
     };
@@ -219,16 +222,18 @@ struct SimNode {
   std::string site;
   uint64_t epoch = 1;
   int64_t offset_ms = 0;
+  uint64_t remembered_wg = 0;
   HybridClock clock;
   std::unique_ptr<CrdtObject> obj;
   Known known;
 };
 
-enum class CmdKind { kMerge, kGcFloor, kDel, kRestore };
+enum class CmdKind { kMerge, kGcFloor, kDel, kRestore, kCompactAdvance, kCompactFold };
 
 struct Cmd {
   CmdKind kind;
   std::string bytes;
+  uint64_t gen = 0;
   Known known_after;
 };
 
@@ -288,6 +293,8 @@ class Sim {
   uint64_t stale_rejections = 0;
   uint64_t full_deltas = 0;
   uint64_t gc_collected = 0;
+  uint64_t writers_reclaimed = 0;
+  uint64_t folds = 0;
 
   // ---- helpers ----
   uint64_t R(uint64_t n) { return n ? rng_() % n : 0; }
@@ -317,8 +324,8 @@ class Sim {
     if (sh.history.size() > 6) sh.history.erase(sh.history.begin());
   }
 
-  void Replicate(Shard& sh, CmdKind kind, std::string bytes) {
-    sh.pending.push_back(Cmd{kind, std::move(bytes), sh.primary.known});
+  void Replicate(Shard& sh, CmdKind kind, std::string bytes, uint64_t gen = 0) {
+    sh.pending.push_back(Cmd{kind, std::move(bytes), gen, sh.primary.known});
   }
 
   // Applies one replicated command on the replica (merge from the replication link).
@@ -337,7 +344,11 @@ class Sim {
         if (e != CrdtErr::kOk) return Fail("replica: merge rejected " + std::to_string(int(e)));
         conflicts += st.dot_conflicts;
         (void)r.clock.Observe(d.st.MaxTimestamp(), Now(r), static_cast<uint64_t>(drift_ms_));
-        if (created && (!st.changed || r.obj->ctx.Empty())) r.obj.reset();
+        if (created && (!st.changed || (r.obj->ctx.Empty() && r.obj->folded_gen == 0 && r.obj->write_gen == 0))) {
+          r.obj.reset();
+        } else if (r.obj && r.obj->write_gen > r.remembered_wg) {
+          r.remembered_wg = r.obj->write_gen;
+        }
         break;
       }
       case CmdKind::kGcFloor: {
@@ -351,11 +362,25 @@ class Sim {
         break;
       }
       case CmdKind::kDel:
+        if (r.obj && r.obj->write_gen > r.remembered_wg) r.remembered_wg = r.obj->write_gen;
         r.obj.reset();
         break;
       case CmdKind::kRestore:
         r.obj = std::make_unique<CrdtObject>();
         if (DecodeState(c.bytes, r.obj.get()) != CrdtErr::kOk) return Fail("replica: undecodable restore");
+        if (r.obj->write_gen > r.remembered_wg) r.remembered_wg = r.obj->write_gen;
+        break;
+      case CmdKind::kCompactAdvance:
+        if (r.obj) {
+          r.obj->ApplyAdvance(c.gen);
+          if (r.obj->write_gen > r.remembered_wg) r.remembered_wg = r.obj->write_gen;
+        }
+        break;
+      case CmdKind::kCompactFold:
+        if (r.obj) {
+          bool ch = false;
+          r.obj->FoldGeneration(c.gen, &ch);
+        }
         break;
     }
     r.known = std::move(c.known_after);
@@ -364,6 +389,7 @@ class Sim {
   void FullResync(Shard& sh) {
     sh.pending.clear();
     sh.replica.known = sh.primary.known;
+    sh.replica.remembered_wg = sh.primary.remembered_wg;
     if (sh.primary.obj) {
       sh.replica.obj = std::make_unique<CrdtObject>();
       sh.primary.obj->CloneInto(sh.replica.obj.get());
@@ -380,11 +406,12 @@ class Sim {
     if (list.size() != 1) return Fail("event delta must declare one interval");
     Ev e;
     e.site = std::string(d.st.tables.WriterSite(dw));
+    e.gen = d.st.tables.Writer(dw).gen;
     e.wid = d.st.tables.Writer(dw).wid;
     e.t = list[0].hi;
     if (e.site != n.site) return Fail("event written under a foreign site");
     if (new_writer && list[0].lo != e.t - 1) return Fail("new writer claims more than its first event");
-    auto key = std::make_pair(e.site, e.wid);
+    auto key = std::make_tuple(e.site, e.gen, e.wid);
     auto it = model_.last_t.find(key);
     if (new_writer && it != model_.last_t.end()) return Fail("new writer reused an existing wid");
     if (!new_writer) {
@@ -481,7 +508,10 @@ class Sim {
     }
     if (!n.obj && !create) return;
     bool created = !n.obj;
-    if (created) n.obj = std::make_unique<CrdtObject>(type_);
+    if (created) {
+      n.obj = std::make_unique<CrdtObject>(type_);
+      n.obj->write_gen = n.remembered_wg;
+    }
     Known before = n.known;
     Delta d;
     LocalResult res;
@@ -505,6 +535,9 @@ class Sim {
     Shard& sh = OwnerShard(s);
     if (!sh.primary.obj) return;
     Log(sites_[s].name + " DEL");
+    if (sh.primary.obj->write_gen > sh.primary.remembered_wg) {
+      sh.primary.remembered_wg = sh.primary.obj->write_gen;
+    }
     sh.primary.obj.reset();
     sh.primary.known.clear();
     Replicate(sh, CmdKind::kDel, "");
@@ -611,16 +644,96 @@ class Sim {
     conflicts += st.dot_conflicts;
     (void)n.clock.Observe(d.st.MaxTimestamp(), Now(n), static_cast<uint64_t>(drift_ms_));
     n.known.insert(src_known.begin(), src_known.end());
-    if (created && (!st.changed || n.obj->ctx.Empty())) {
+    if (created && (!st.changed || (n.obj->ctx.Empty() && n.obj->folded_gen == 0 && n.obj->write_gen == 0))) {
       n.obj.reset();
       st.changed = false;
     }
+    if (n.obj && n.obj->write_gen > n.remembered_wg) n.remembered_wg = n.obj->write_gen;
     if (st.changed) {
       Replicate(sh, CmdKind::kMerge, bytes);
       if (auto_gc_) Collect(s, false);
       Persist(sh);
     }
     return CrdtErr::kOk;
+  }
+
+  // Drives Two-Phase Generation Folding when globally safe across all surviving nodes/history.
+  void SafeCompact(int s) {
+    Shard& sh = OwnerShard(s);
+    SimNode& n = sh.primary;
+    if (!n.obj) return;
+    auto all_at_least_wg = [&](uint64_t target_wg) -> bool {
+      for (const auto& site : sites_) {
+        const Shard& osh = site.shards[site.owner];
+        if (!osh.primary.obj || osh.primary.obj->write_gen < target_wg) return false;
+        if (!osh.replica.obj || osh.replica.obj->write_gen < target_wg) return false;
+        // Also ensure persisted history snapshots won't roll back write_gen below target_wg.
+        for (const auto& [bytes, kn] : osh.history) {
+          if (bytes.empty()) return false;
+          CrdtObject tmp;
+          if (DecodeState(bytes, &tmp) != CrdtErr::kOk || tmp.write_gen < target_wg) return false;
+        }
+      }
+      return true;
+    };
+    auto primary_holds_all_up_to = [&](uint64_t max_gen) -> bool {
+      auto check_known = [&](const Known& kn) {
+        for (int idx : kn) {
+          if (model_.evs[idx].gen <= max_gen && !n.known.count(idx)) return false;
+        }
+        return true;
+      };
+      for (const auto& site : sites_) {
+        for (const auto& shard : site.shards) {
+          if (!check_known(shard.primary.known) || !check_known(shard.replica.known)) return false;
+          for (const auto& [b, kn] : shard.history) {
+            if (!check_known(kn)) return false;
+          }
+        }
+      }
+      for (const auto& m : inflight_) {
+        if (!check_known(m.known)) return false;
+      }
+      return true;
+    };
+
+    if (n.obj->write_gen == n.obj->folded_gen) {
+      uint64_t next_wg = n.obj->folded_gen + 1;
+      if (n.obj->ApplyAdvance(next_wg)) {
+        if (next_wg > n.remembered_wg) n.remembered_wg = next_wg;
+        Log(sites_[s].name + " COMPACT ADVANCE " + std::to_string(next_wg));
+        Replicate(sh, CmdKind::kCompactAdvance, "", next_wg);
+        Persist(sh);
+      }
+      return;
+    }
+    if (n.obj->write_gen == n.obj->folded_gen + 1) {
+      if (!n.obj->GenerationStable(n.site, n.obj->folded_gen + 1, n.obj->folded_gen)) return;
+      if (!all_at_least_wg(n.obj->folded_gen + 1) || !primary_holds_all_up_to(n.obj->folded_gen)) return;
+      uint64_t next_wg = n.obj->folded_gen + 2;
+      if (n.obj->ApplyAdvance(next_wg)) {
+        if (next_wg > n.remembered_wg) n.remembered_wg = next_wg;
+        Log(sites_[s].name + " COMPACT ADVANCE " + std::to_string(next_wg));
+        Replicate(sh, CmdKind::kCompactAdvance, "", next_wg);
+        Persist(sh);
+      }
+      return;
+    }
+    if (n.obj->write_gen >= n.obj->folded_gen + 2) {
+      if (!n.obj->GenerationStable(n.site, n.obj->folded_gen + 2, n.obj->folded_gen + 1)) return;
+      if (!all_at_least_wg(n.obj->folded_gen + 2) || !primary_holds_all_up_to(n.obj->folded_gen + 1)) return;
+      Collect(s, false);
+      uint64_t next_fg = n.obj->folded_gen + 1;
+      bool changed = false;
+      size_t rec = n.obj->FoldGeneration(next_fg, &changed);
+      if (changed) {
+        writers_reclaimed += rec;
+        folds++;
+        Log(sites_[s].name + " COMPACT FOLD " + std::to_string(next_fg) + " reclaimed=" + std::to_string(rec));
+        Replicate(sh, CmdKind::kCompactFold, "", next_fg);
+        Persist(sh);
+      }
+    }
   }
 
   // CRDT.GC key (manual) or the automatic collection after a merge.
@@ -672,7 +785,7 @@ class Sim {
       sub.SetWriterList(w, l);
     }
     std::string enc;
-    EncodeContext(o.tables, sub, &enc);
+    EncodeContext(o.tables, sub, &enc, o.write_gen, o.folded_gen);
     ContextMsg m;
     (void)DecodeContext(enc, &m);
     return m;
@@ -730,21 +843,22 @@ class Sim {
     if (!Covers(*b.obj, *a.obj)) {
       CausalContext uni = a.obj->ctx;
       for (const auto& [w, list] : b.obj->ctx.Writers()) {
-        int64_t aw = a.obj->tables.FindWriter(b.obj->tables.WriterSite(w), b.obj->tables.Writer(w).wid);
+        const WriterId& wid = b.obj->tables.Writer(w);
+        int64_t aw = a.obj->tables.FindWriter(b.obj->tables.WriterSite(w), wid.gen, wid.wid);
         if (aw < 0) continue;
         CausalContext c;
         c.SetWriterList(static_cast<uint32_t>(aw), list);
         uni.UnionWith(c);
       }
       std::string enc;
-      EncodeContext(a.obj->tables, uni, &enc);
+      EncodeContext(a.obj->tables, uni, &enc, std::max(a.obj->write_gen, b.obj->write_gen), a.obj->folded_gen);
       ContextMsg um;
       (void)DecodeContext(enc, &um);
       Delta raw, d;
       if (a.obj->ExtractDelta(&um, a.site, &raw) != CrdtErr::kOk || Wire(raw, &d) != CrdtErr::kOk) {
         return Fail("P6: stale-base extraction failed");
       }
-      if (d.full) return;  // floor not covered: full deltas carry no base
+      if (d.full) return;  // floor/fold not covered: full deltas carry no base
       std::string before = StateBytes(*b.obj);
       CrdtObject clone;
       b.obj->CloneInto(&clone);
@@ -754,10 +868,14 @@ class Sim {
     }
   }
 
-  // True when x's context includes y's context (compared by writer identity).
+  // True when x's context includes y's context (compared by writer identity, including implicit reclaimed gen).
   static bool Covers(const CrdtObject& x, const CrdtObject& y) {
+    if (x.folded_gen < y.folded_gen) return false;
     for (const auto& [w, list] : y.ctx.Writers()) {
-      int64_t xw = x.tables.FindWriter(y.tables.WriterSite(w), y.tables.Writer(w).wid);
+      const WriterId& wid = y.tables.Writer(w);
+      std::string_view site = y.tables.WriterSite(w);
+      int64_t xw = x.tables.FindWriter(site, wid.gen, wid.wid);
+      if (wid.gen < x.folded_gen && (xw < 0 || !x.ctx.Find(static_cast<uint32_t>(xw)))) continue;
       if (xw < 0) return false;
       const IntervalList* xl = x.ctx.Find(static_cast<uint32_t>(xw));
       if (!xl || !CausalContext::ListIncludes(*xl, list)) return false;
@@ -921,14 +1039,21 @@ class Sim {
         if (list.size() != 1) return Fail("P8: writer with more than one interval");
       }
     }
-    // Claims are true: the context covers exactly the held events.
+    // Claims are true: the context covers exactly the held events (for non-reclaimed writers).
     for (int i = 0; i < static_cast<int>(model_.evs.size()); ++i) {
       const Ev& e = model_.evs[i];
       bool in_ctx = false;
+      bool reclaimed = false;
       if (o) {
-        int64_t w = o->tables.FindWriter(e.site, e.wid);
-        in_ctx = w >= 0 && o->ctx.Contains(static_cast<uint32_t>(w), e.t);
+        int64_t w = o->tables.FindWriter(e.site, e.gen, e.wid);
+        if (e.gen < o->folded_gen && (w < 0 || !o->ctx.Find(static_cast<uint32_t>(w)))) {
+          reclaimed = true;
+          in_ctx = true;
+        } else {
+          in_ctx = w >= 0 && o->ctx.Contains(static_cast<uint32_t>(w), e.t);
+        }
       }
+      if (reclaimed) continue;  // reclaimed gen < folded_gen writer (or lost pre-fold tail event)
       if (in_ctx != (n.known.count(i) > 0)) {
         return Fail("P8: context/event mismatch on " + n.site + " for event " + std::to_string(i) +
                     (in_ctx ? " (claimed, not held)" : " (held, not claimed)"));
@@ -967,6 +1092,8 @@ class Sim {
       Collect(s, true);
     } else if (op < 92) {
       CheckLattice();
+    } else if (op < 96) {
+      SafeCompact(s);
     } else {
       LocalWrite(s);
     }
@@ -1102,6 +1229,80 @@ TEST(CrdtPropertyTest, RandomHistoriesSatisfyP1toP10) {
               static_cast<unsigned long long>(seed), static_cast<unsigned long long>(iters),
               static_cast<unsigned long long>(total_events), static_cast<unsigned long long>(stale),
               static_cast<unsigned long long>(full), static_cast<unsigned long long>(collected));
+}
+
+TEST(CrdtPropertyTest, WriterReclamationKeepsWritersBoundedUnderRestarts) {
+  const CrdtType types[] = {CrdtType::kCounter, CrdtType::kSet, CrdtType::kLww, CrdtType::kMvReg, CrdtType::kMap};
+  for (CrdtType type : types) {
+    Node a("dc1", type, 7001), b("dc2", type, 7002), c("dc3", type, 7003);
+    std::vector<Node*> nodes = {&a, &b, &c};
+    Int128 expected_counter = 0;
+    for (int round = 0; round < 30; ++round) {
+      for (int i = 0; i < 3; ++i) {
+        Node& n = *nodes[i];
+        n.epoch++;  // simulate restart / failover allocating a new writer every round
+        switch (type) {
+          case CrdtType::kCounter: {
+            int64_t d = (round % 2 == 0) ? (i + 1) : -(i);
+            ASSERT_EQ(n.Incr(d), CrdtErr::kOk);
+            expected_counter += d;
+            break;
+          }
+          case CrdtType::kSet:
+            ASSERT_EQ(n.Add({"hot_" + std::to_string(i)}), CrdtErr::kOk);
+            if (round > 0) ASSERT_EQ(n.Rem({"hot_" + std::to_string((i + 1) % 3)}), CrdtErr::kOk);
+            break;
+          case CrdtType::kLww:
+          case CrdtType::kMvReg:
+            ASSERT_EQ(n.Set("r" + std::to_string(round) + "_s" + std::to_string(i)), CrdtErr::kOk);
+            break;
+          case CrdtType::kMap:
+            ASSERT_EQ(n.MapSet({{"k" + std::to_string(i), std::to_string(round)}}), CrdtErr::kOk);
+            ASSERT_EQ(n.MapIncr("hits", i + 1), CrdtErr::kOk);
+            expected_counter += (i + 1);
+            break;
+          default:
+            break;
+        }
+      }
+      SyncAll(nodes, 3);
+      // Every 5 rounds, execute a complete 2-phase generation fold across all 3 sites.
+      if ((round + 1) % 5 == 0) {
+        a.CompactStep();
+        SyncAll(nodes, 2);
+        a.CompactStep();
+        SyncAll(nodes, 2);
+        a.CompactStep();
+        SyncAll(nodes, 2);
+      }
+    }
+    // Drain the final generation as well so all retired writers from the last 5 rounds are reclaimed.
+    for (int drain = 0; drain < 2; ++drain) {
+      a.CompactStep();
+      SyncAll(nodes, 2);
+      a.CompactStep();
+      SyncAll(nodes, 2);
+      a.CompactStep();
+      SyncAll(nodes, 2);
+    }
+    // 90 writers were created across 30 restart rounds, yet active writer count drops to <= 3 (0 for COUNTER)!
+    for (Node* n : nodes) {
+      std::string why;
+      ASSERT_TRUE(n->obj->CheckInvariants(&why)) << CrdtTypeName(type) << ": " << why;
+      size_t max_expected = (type == CrdtType::kCounter) ? 0u : 3u;
+      EXPECT_LE(n->obj->ctx.WriterCount(), max_expected) << CrdtTypeName(type);
+      EXPECT_LE(n->obj->tables.WriterCount(), max_expected) << CrdtTypeName(type);
+      EXPECT_GE(n->obj->folded_gen, 5u) << CrdtTypeName(type);
+      EXPECT_EQ(Hex(*n->obj), Hex(*a.obj)) << CrdtTypeName(type);
+    }
+    if (type == CrdtType::kCounter) {
+      EXPECT_EQ(a.obj->CounterValue(), expected_counter);
+    } else if (type == CrdtType::kMap) {
+      std::string hits;
+      ASSERT_TRUE(a.obj->MapFieldValue("hits", &hits));
+      EXPECT_EQ(hits, Int128ToString(expected_counter));
+    }
+  }
 }
 
 }  // namespace

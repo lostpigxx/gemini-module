@@ -1,7 +1,7 @@
 # gemini-crdt 写入者回收设计 RFC（`GMCD` v2）
 
-> **文档状态**：设计提案（待评审确认后实施）  
-> **关联文档**：[crdt-design.md](crdt-design.md)（v1 设计）、[crdt-followups.md](crdt-followups.md)（第 3 项）
+> **文档状态**：已实现（`GMCD` v2，`kCodecVersion = 2`，`kCrdtRdbEncVer = 2`）  
+> **关联文档**：[crdt-design.md](crdt-design.md)（架构设计）、[crdt-followups.md](crdt-followups.md)（第 3 项）
 
 ---
 
@@ -42,7 +42,7 @@ v1 中写入者只增不减，会带来三类长期运行风险：
 | `write_gen` | `uint64_t` | `max(a, b)` | 当前要求新写入者采用的最小代际（默认 `0`） |
 | `folded_gen` | `uint64_t` | `max(a, b)` | 已完成确定性折叠的最高代际（使用 `optional<uint64_t>` 或 `folded_gen_plus_1`，`0` 表示尚未折叠任何代际） |
 | `WriterId.gen` | `uint64_t` | 随写入者不可变 | 写入者诞生时的代际（`WriterId = (site, gen, wid)`） |
-| `CounterState.folded_p / folded_n / folded_k` | `uint64_t` × 3 | 随 `folded_gen` 较大者取用（相同 `folded_gen` 下必相等） | 已折叠代际（`gen <= folded_gen`）的全部计数器净贡献之和 |
+| `CounterState.folded`（`FoldedCounter`） | `{active, Int128 value, reset_gen, Dot rdot}` | 相同 `folded_gen` 下 `Reset` 胜 `Live`；跨代合并提取低代侧 `gen >= F_new + 1` 的重置点 | 已折叠代际（`gen < folded_gen`）的全部计数器净贡献（128 位有符号整数，不溢出且保留零值 OR-Map 计数字段可见性） |
 | `peers[site].write_gen` | `uint64_t` | `max` | 已知该站点已达到的最高 `write_gen` |
 
 **写入者生成规则更新**：
@@ -98,10 +98,9 @@ v1 中写入者只增不减，会带来三类长期运行风险：
 
 | 维度 | 方案 |
 |---|---|
-| 编码版本 | 头部版本字节升级为 `2`（`GMCD` v2）；`RDB` 类型名保持 `GmCRDT---`，`encver = 2`。 |
-| 读取 v1 数据 | v2 模块的 `DecodeState` / `RdbLoadCrdt` 同时支持 `version = 1` 与 `version = 2`：加载 v1 RDB/AOF 时自动映射为 `write_gen = 0`、未折叠状态、所有已有写入者 `gen = 0`，实现无缝原地升级。 |
-| 混合版本站点 | **不允许 v1 与 v2 站点直接混合同步**（v1 解码器拒绝 `version != 1` 并返回 `ERR unsupported CRDT encoding version`）。升级顺序：先滚动升级所有站点的 `.so` 二进制（此时保持 `GeminiCRDT.encoding-version 1` 以兼容未升级站点），全部站点升级完毕后再开启 v2 编码与写入者回收。 |
-| 站点永久下线 | 与 5.5 节一致：运维通过 `crdt_syncer.py compact-force`（底层调用 `CRDT.COMPACT key FOLD <g> FORCE`）排除已下线站点，避免代际折叠无限期等待。 |
+| 编码版本 | 头部版本字节升级为 `2`（`GMCD` v2）；`RDB` 类型名保持 `GmCRDT---`，`encver = 2`。由于 `gemini-crdt` 尚未正式发布，采用干净的纯 v2 编码格式，拒绝 `version != 2` 并返回 `ERR unsupported CRDT encoding version`。 |
+| 混合版本站点 | 不允许 v1 与 v2 站点混合同步（解码器严格校验 `version == 2`）。 |
+| 站点永久下线 | 与 5.5 节一致：运维通过 `CRDT.COMPACT key FORCE`（跳过 `GenerationStable` 等待，收集旧代墓碑并强制折叠一代）排除已下线站点，避免代际折叠无限期等待。 |
 
 ---
 

@@ -753,7 +753,7 @@ TEST(CrdtObjectTest, RejectsForgedDeltaImpersonatingActiveLocalWriter) {
   Delta forged;
   forged.st.type = CrdtType::kLww;
   forged.st.InitPayload(CrdtType::kLww);
-  uint32_t dw = forged.st.tables.InternWriter("dc1", own_wid);
+  uint32_t dw = forged.st.tables.InternWriter("dc1", 0, own_wid);
   forged.st.ctx.AddRange(dw, own_t, kMaxTimestamp);
   forged.st.AddRegEntry(Dot{dw, kMaxTimestamp}, "poison");
   Delta wire;
@@ -786,8 +786,8 @@ TEST(CrdtObjectTest, RejectsDeltaWithUnseenTombstoneRemoveSet) {
   Delta bad;
   bad.st.type = CrdtType::kSet;
   bad.st.InitPayload(CrdtType::kSet);
-  uint32_t w_ev = bad.st.tables.InternWriter("dc2", 11);
-  uint32_t w_victim = bad.st.tables.InternWriter("dc3", 42);
+  uint32_t w_ev = bad.st.tables.InternWriter("dc2", 0, 11);
+  uint32_t w_victim = bad.st.tables.InternWriter("dc3", 0, 42);
   bad.st.ctx.AddRange(w_ev, 99, 100);
   bad.st.tombstones.emplace(Dot{w_ev, 100}, DotList{Dot{w_victim, 999}});
   Delta wire;
@@ -799,7 +799,7 @@ TEST(CrdtObjectTest, RejectsDeltaWithUnseenTombstoneRemoveSet) {
   Delta legit;
   legit.st.type = CrdtType::kSet;
   legit.st.InitPayload(CrdtType::kSet);
-  uint32_t lw = legit.st.tables.InternWriter("dc3", 42);
+  uint32_t lw = legit.st.tables.InternWriter("dc3", 0, 42);
   legit.st.ctx.AddRange(lw, 998, 999);
   legit.st.AddSetDot("fresh", Dot{lw, 999});
   Delta legit_wire;
@@ -868,6 +868,226 @@ TEST(CrdtObjectTest, SmallVecInlineAndPeersOnlyMergeDataChangedFlag) {
   ASSERT_EQ(SyncOnce(b, a, &st_ba), CrdtErr::kOk);
   EXPECT_TRUE(st_ba.changed);
   EXPECT_FALSE(st_ba.data_changed);
+}
+
+// ---------------------------------------------------------------------------
+// GMCD v2: Two-Phase Generation Folding / Writer Reclamation
+// ---------------------------------------------------------------------------
+
+TEST(CrdtObjectTest, V2WriterReclamationAcrossAllTypesAndMapDeletedCounter) {
+  // 1. Counter: 20 restarts across 2 sites -> fold gen 0 -> 0 writers in ctx, value preserved,
+  //    then subsequent writes and CLEAR work cleanly.
+  {
+    Node a("dc1", CrdtType::kCounter, 101), b("dc2", CrdtType::kCounter, 102);
+    for (int i = 0; i < 10; ++i) {
+      a.epoch++;
+      b.epoch++;
+      ASSERT_EQ(a.Incr(3), CrdtErr::kOk);
+      ASSERT_EQ(b.Incr(-1), CrdtErr::kOk);
+    }
+    SyncAll({&a, &b});
+    EXPECT_EQ(a.obj->ctx.WriterCount(), 20u);
+    EXPECT_EQ(a.obj->CounterValue(), 20);
+
+    // Phase 1a -> sync -> Phase 1b -> sync -> Phase 2 fold.
+    a.CompactStep();
+    EXPECT_EQ(a.obj->write_gen, 1u);
+    SyncAll({&a, &b});
+    EXPECT_EQ(b.obj->write_gen, 1u);
+    a.CompactStep();
+    EXPECT_EQ(a.obj->write_gen, 2u);
+    SyncAll({&a, &b});
+    size_t rec = a.CompactStep();
+    EXPECT_EQ(rec, 20u);
+    EXPECT_EQ(a.obj->folded_gen, 1u);
+    EXPECT_EQ(a.obj->ctx.WriterCount(), 0u);
+    EXPECT_EQ(a.obj->CounterValue(), 20);
+    ExpectInvariants(a);
+
+    // Syncing folded a -> unfolded b upgrades b via FULL delta and reclaims all 20 writers on b too.
+    SyncAll({&a, &b});
+    EXPECT_EQ(b.obj->folded_gen, 1u);
+    EXPECT_EQ(b.obj->ctx.WriterCount(), 0u);
+    EXPECT_EQ(b.obj->CounterValue(), 20);
+    EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+
+    // Subsequent increment creates a gen=2 writer, and CLEAR clears both folded and new slots.
+    ASSERT_EQ(b.Incr(5), CrdtErr::kOk);
+    EXPECT_EQ(b.obj->CounterValue(), 25);
+    SyncAll({&a, &b});
+    ASSERT_EQ(a.Clear(), CrdtErr::kOk);
+    SyncAll({&a, &b});
+    EXPECT_EQ(a.obj->CounterValue(), 0);
+    EXPECT_EQ(b.obj->CounterValue(), 0);
+    EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+    ExpectInvariants(a);
+    ExpectInvariants(b);
+  }
+
+  // 2. OR-Map: deleted counter field (D17) is reclaimed after folding; live zero-valued counter stays visible.
+  {
+    Node a("dc1", CrdtType::kMap, 201), b("dc2", CrdtType::kMap, 202);
+    ASSERT_EQ(a.MapIncr("keep_zero", 5), CrdtErr::kOk);
+    ASSERT_EQ(b.MapIncr("keep_zero", -5), CrdtErr::kOk);
+    ASSERT_EQ(a.MapIncr("dead_cnt", 7), CrdtErr::kOk);
+    ASSERT_EQ(a.MapSet({{"reg", "v1"}}), CrdtErr::kOk);
+    SyncAll({&a, &b});
+    ASSERT_EQ(b.MapDel({"dead_cnt"}), CrdtErr::kOk);
+    ASSERT_EQ(b.MapSet({{"reg", "v2"}}), CrdtErr::kOk);
+    SyncAll({&a, &b}, 4);
+    EXPECT_EQ(a.obj->Map()->fields.size(), 3u);  // dead_cnt metadata still present before fold
+
+    // Complete 2-phase fold of gen 0.
+    a.CompactStep();
+    SyncAll({&a, &b});
+    a.CompactStep();
+    SyncAll({&a, &b});
+    a.CompactStep();
+    SyncAll({&a, &b});
+
+    EXPECT_EQ(a.obj->folded_gen, 1u);
+    EXPECT_EQ(b.obj->folded_gen, 1u);
+    // dead_cnt was cleared in gen 0 and is completely reclaimed from Map::fields!
+    EXPECT_EQ(a.obj->Map()->fields.count("dead_cnt"), 0u);
+    EXPECT_EQ(b.obj->Map()->fields.count("dead_cnt"), 0u);
+    // keep_zero has folded sum 0, yet remains visible because FoldedCounter.active == true!
+    std::string val;
+    ASSERT_TRUE(a.obj->MapFieldValue("keep_zero", &val));
+    EXPECT_EQ(val, "0");
+    ASSERT_TRUE(a.obj->MapFieldValue("reg", &val));
+    EXPECT_EQ(val, "v2");
+    EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+    ExpectInvariants(a);
+    ExpectInvariants(b);
+  }
+
+  // 3. LWW / Set / MVReg: overwrites & removals across restarts reclaim all dead writers,
+  //    and DEL + recreate after fold remembers write_gen so new writes are never dropped.
+  {
+    Node a("dc1", CrdtType::kSet, 301), b("dc2", CrdtType::kSet, 302);
+    for (int i = 0; i < 15; ++i) {
+      a.epoch++;
+      ASSERT_EQ(a.Add({"tmp_" + std::to_string(i)}), CrdtErr::kOk);
+    }
+    SyncAll({&a, &b});
+    for (int i = 0; i < 15; ++i) {
+      ASSERT_EQ(b.Rem({"tmp_" + std::to_string(i)}), CrdtErr::kOk);
+    }
+    ASSERT_EQ(a.Add({"survivor"}), CrdtErr::kOk);
+    SyncAll({&a, &b}, 4);
+    EXPECT_EQ(a.obj->ctx.WriterCount(), 16u);
+
+    a.CompactStep();
+    SyncAll({&a, &b});
+    a.CompactStep();
+    SyncAll({&a, &b});
+    size_t rec = a.CompactStep();
+    EXPECT_EQ(rec, 15u);  // only the 1 writer holding "survivor" remains
+    EXPECT_EQ(a.obj->ctx.WriterCount(), 1u);
+    SyncAll({&a, &b});
+    EXPECT_EQ(b.obj->ctx.WriterCount(), 1u);
+    EXPECT_EQ(Members(*b.obj), (Strs{"survivor"}));
+
+    // Local DEL + recreate on b remembers write_gen=2 -> new writer has gen=2, not dropped by folded_gen=1!
+    b.DeleteKey();
+    ASSERT_EQ(b.Add({"after_del"}), CrdtErr::kOk);
+    SyncAll({&a, &b});
+    EXPECT_EQ(Members(*a.obj), (Strs{"after_del", "survivor"}));
+    EXPECT_EQ(Members(*b.obj), (Strs{"after_del", "survivor"}));
+    EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+    ExpectInvariants(a);
+    ExpectInvariants(b);
+  }
+}
+
+TEST(CrdtObjectTest, V2ConcurrentCounterClearAcrossFoldedAndUnfoldedReplicas) {
+  // Exact edge case: gen 0 has +10 and +5 (total 15), gen 1 partially clears +10 (leaving +5).
+  // Both sites reach write_gen = 2 and all gen <= 1 events are stable.
+  // Site B folds gen 0 -> folded_gen = 1 (FoldedCounter = Live(5)) BEFORE seeing Site A's gen 2 CLEAR.
+  // Site A runs CLEAR at gen 2 (overwriting bases[w0] with r2), and we test BOTH:
+  //   (1) merging unfolded A (folded_gen=0, has r2) with folded B (folded_gen=1) in BOTH orders;
+  //   (2) folding A -> folded_gen=1 first and then merging A and B in BOTH orders.
+  Node a("dc1", CrdtType::kCounter, 401), b("dc2", CrdtType::kCounter, 402);
+  ASSERT_EQ(a.Incr(10), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  // Advance to write_gen = 1; b only saw +10 when clearing at gen 1, while a concurrently adds +5 in gen 0.
+  b.obj->ApplyAdvance(1);
+  ASSERT_EQ(b.Clear(), CrdtErr::kOk);  // r1 in gen 1 clears +10
+  ASSERT_EQ(a.Incr(5), CrdtErr::kOk);  // +5 in gen 0 (concurrent with r1)
+  SyncAll({&a, &b});
+  EXPECT_EQ(a.obj->CounterValue(), 5);
+  EXPECT_EQ(b.obj->CounterValue(), 5);
+
+  // Advance to write_gen = 2 and sync all gen <= 1 events.
+  a.CompactStep();
+  EXPECT_EQ(a.obj->write_gen, 2u);
+  SyncAll({&a, &b});
+  EXPECT_EQ(b.obj->write_gen, 2u);
+
+  // Site B folds gen 0 -> folded_gen = 1.
+  b.CompactStep();
+  ASSERT_EQ(b.obj->folded_gen, 1u);
+  EXPECT_EQ(b.obj->CounterValue(), 5);
+
+  // Site A (still at folded_gen = 0) runs CLEAR at gen 2.
+  ASSERT_EQ(a.Clear(), CrdtErr::kOk);
+  EXPECT_EQ(a.obj->folded_gen, 0u);
+  EXPECT_EQ(a.obj->CounterValue(), 0);
+
+  // Variant 1: Merge unfolded A and folded B in both orders!
+  auto join = [](const CrdtObject& x, const CrdtObject& y) {
+    CrdtObject out;
+    x.CloneInto(&out);
+    Delta raw, wire;
+    EXPECT_EQ(y.ExtractDelta(nullptr, "", &raw), CrdtErr::kOk);
+    EXPECT_EQ(Wire(raw, &wire), CrdtErr::kOk);
+    MergeStats ms;
+    EXPECT_EQ(out.Merge(wire, &ms), CrdtErr::kOk);
+    std::string why;
+    EXPECT_TRUE(out.CheckInvariants(&why)) << why;
+    return out;
+  };
+  CrdtObject ab = join(*a.obj, *b.obj);
+  CrdtObject ba = join(*b.obj, *a.obj);
+  EXPECT_EQ(ab.CounterValue(), 0);
+  EXPECT_EQ(ba.CounterValue(), 0);
+  EXPECT_EQ(StateBytes(ab), StateBytes(ba));
+  EXPECT_EQ(Hex(ab), Hex(ba));
+
+  // Variant 2: Fold A -> folded_gen = 1 too, then merge in both orders!
+  a.CompactStep();
+  ASSERT_EQ(a.obj->folded_gen, 1u);
+  CrdtObject af_bf = join(*a.obj, *b.obj);
+  CrdtObject bf_af = join(*b.obj, *a.obj);
+  EXPECT_EQ(af_bf.CounterValue(), 0);
+  EXPECT_EQ(StateBytes(af_bf), StateBytes(bf_af));
+  EXPECT_EQ(StateBytes(af_bf), StateBytes(ab));
+}
+
+TEST(CrdtObjectTest, V2StaleDeltaCannotResurrectReclaimedWriters) {
+  Node a("dc1", CrdtType::kSet, 501), b("dc2", CrdtType::kSet, 502);
+  ASSERT_EQ(a.Add({"ghost", "keep"}), CrdtErr::kOk);
+  SyncAll({&a, &b});
+  // Snapshot an old delta from b before "ghost" is removed and gen 0 is folded.
+  Delta stale_full;
+  ASSERT_EQ(b.DeltaFor(nullptr, &stale_full), CrdtErr::kOk);
+
+  ASSERT_EQ(b.Rem({"ghost"}), CrdtErr::kOk);
+  SyncAll({&a, &b}, 4);
+  a.CompactStep();
+  SyncAll({&a, &b});
+  a.CompactStep();
+  SyncAll({&a, &b});
+  a.CompactStep();
+  SyncAll({&a, &b});
+  ASSERT_EQ(a.obj->folded_gen, 1u);
+
+  // Deliver the delayed pre-fold delta: "ghost" must NOT resurrect and writer count must not grow!
+  size_t writers_before = a.obj->ctx.WriterCount();
+  ASSERT_EQ(a.MergeDelta(stale_full), CrdtErr::kOk);
+  EXPECT_EQ(Members(*a.obj), (Strs{"keep"}));
+  EXPECT_EQ(a.obj->ctx.WriterCount(), writers_before);
+  ExpectInvariants(a);
 }
 
 }  // namespace

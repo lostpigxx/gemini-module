@@ -30,7 +30,7 @@ inline std::string StateBytes(const CrdtObject& o) {
 
 inline std::string ContextBytes(const CrdtState& st) {
   std::string out;
-  EncodeContext(st.tables, st.ctx, &out);
+  EncodeContext(st.tables, st.ctx, &out, st.write_gen, st.folded_gen);
   return out;
 }
 
@@ -59,6 +59,7 @@ struct Node {
   HybridClock clock;
   std::mt19937_64 rng;
   std::unique_ptr<CrdtObject> obj;
+  uint64_t remembered_wg = 0;
   uint64_t conflicts = 0;
 
   Node(std::string s, CrdtType t, uint64_t seed = 1) : site(std::move(s)), type(t), rng(seed) {}
@@ -74,8 +75,16 @@ struct Node {
   }
 
   CrdtObject& O() {
-    if (!obj) obj = std::make_unique<CrdtObject>(type);
+    if (!obj) {
+      obj = std::make_unique<CrdtObject>(type);
+      obj->write_gen = remembered_wg;
+    }
     return *obj;
+  }
+
+  void DeleteKey() {
+    if (obj && obj->write_gen > remembered_wg) remembered_wg = obj->write_gen;
+    obj.reset();
   }
 
   // Runs a local write the way the command layer does: create when missing, drop the object
@@ -157,13 +166,32 @@ struct Node {
     }
     (void)clock.Observe(d.st.MaxTimestamp(), now_ms, drift_ms);
     conflicts += st.dot_conflicts;
-    if (created && (!st.changed || obj->ctx.Empty())) {
+    if (created && (!st.changed || (obj->ctx.Empty() && obj->folded_gen == 0 && obj->write_gen == 0))) {
       obj.reset();
       st.changed = false;
     }
     if (st.changed && auto_gc) AutoGc();
     if (stats_out) *stats_out = st;
     return CrdtErr::kOk;
+  }
+
+  size_t CompactStep() {
+    if (!obj) return 0;
+    size_t reclaimed = 0;
+    if (obj->write_gen == obj->folded_gen) {
+      obj->ApplyAdvance(obj->folded_gen + 1);
+    }
+    if (obj->write_gen == obj->folded_gen + 1 && obj->GenerationStable(site, obj->folded_gen + 1, obj->folded_gen)) {
+      obj->ApplyAdvance(obj->folded_gen + 2);
+    }
+    while (obj->write_gen >= obj->folded_gen + 2 &&
+           obj->GenerationStable(site, obj->folded_gen + 2, obj->folded_gen + 1)) {
+      AutoGc();
+      bool changed = false;
+      reclaimed += obj->FoldGeneration(obj->folded_gen + 1, &changed);
+      if (!changed) break;
+    }
+    return reclaimed;
   }
 
   size_t AutoGc() {

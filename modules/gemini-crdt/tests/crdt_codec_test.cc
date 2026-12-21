@@ -19,7 +19,7 @@ namespace {
 
 struct B {
   std::string s;
-  B& Hdr(uint8_t kind, uint8_t type, uint8_t flags = 0, uint8_t ver = 1) {
+  B& Hdr(uint8_t kind, uint8_t type, uint8_t flags = 0, uint8_t ver = 2) {
     s.append("GMCD", 4);
     s.push_back(static_cast<char>(ver));
     s.push_back(static_cast<char>(kind));
@@ -43,12 +43,13 @@ struct B {
     V(v.size());
     return Raw(v);
   }
-  // Tables with one site "dc1" and `n` writers of that site (wids 1..n).
-  B& Tables1(size_t n = 1) {
+  // Tables with one site "dc1" and `n` writers of that site at `gen` (wids 1..n).
+  B& Tables1(size_t n = 1, uint64_t gen = 0) {
     V(1).Str("dc1").V(n);
-    for (size_t i = 0; i < n; ++i) V(0).U64(i + 1);
+    for (size_t i = 0; i < n; ++i) V(0).V(gen).U64(i + 1);
     return *this;
   }
+  B& Gens(uint64_t wg = 0, uint64_t fg = 0) { return V(wg).V(fg); }
   // Context: writer 0 knows (lo, hi].
   B& Ctx1(uint64_t lo, uint64_t hi) { return V(1).V(0).V(1).V(lo).V(hi); }
   B& Empty() { return V(0); }
@@ -57,7 +58,7 @@ struct B {
 // A minimal valid SET STATE: one member "a" with dot (0, 1), ctx (0, 1].
 std::string ValidSetState() {
   B b;
-  b.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty();
+  b.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty();
   b.V(1).Str("a").V(1).V(0).V(1);
   return b.s;
 }
@@ -177,16 +178,16 @@ TEST(CrdtCodecTest, DeltaAndContextRoundTrip) {
       EXPECT_EQ(dec.st.tables.SiteName(static_cast<uint32_t>(dec.origin)), "dc9");
     }
     std::string c1, c2;
-    EncodeContext(o->tables, o->ctx, &c1);
+    EncodeContext(o->tables, o->ctx, &c1, o->write_gen, o->folded_gen);
     ContextMsg m;
     ASSERT_EQ(DecodeContext(c1, &m), CrdtErr::kOk);
-    EncodeContext(m.tables, m.ctx, &c2);
+    EncodeContext(m.tables, m.ctx, &c2, m.write_gen, m.folded_gen);
     EXPECT_EQ(c1, c2);
   }
   std::string empty;
   EncodeContext(WriterTable(), CausalContext(), &empty);
   EXPECT_EQ(DecCtx(empty), CrdtErr::kOk);
-  EXPECT_EQ(empty.size(), 11u);
+  EXPECT_EQ(empty.size(), 13u);
 }
 
 TEST(CrdtCodecTest, EncodingIsIndependentOfMergeOrder) {
@@ -279,10 +280,10 @@ TEST(CrdtCodecTest, ChunkSplitting) {
 TEST(CrdtCodecTest, HandCraftedValidInputsDecode) {
   EXPECT_EQ(DecState(ValidSetState()), CrdtErr::kOk);
   B ctx;
-  ctx.Hdr(2, 0).Tables1().Ctx1(0, 5);
+  ctx.Hdr(2, 0).Tables1().Gens().Ctx1(0, 5);
   EXPECT_EQ(DecCtx(ctx.s), CrdtErr::kOk);
   B delta;
-  delta.Hdr(1, 2).Tables1().V(1).Empty().Ctx1(0, 1).Empty().Empty().V(1).Str("a").V(1).V(0).V(1);
+  delta.Hdr(1, 2).Tables1().V(1).Gens().Empty().Ctx1(0, 1).Empty().Empty().V(1).Str("a").V(1).V(0).V(1);
   EXPECT_EQ(DecDelta(delta.s), CrdtErr::kOk);
 }
 
@@ -292,7 +293,10 @@ TEST(CrdtCodecTest, RejectsBadHeader) {
   bad[0] = 'X';
   EXPECT_EQ(DecState(bad), CrdtErr::kInvalidPayload);
   bad = v;
-  bad[4] = 2;
+  bad[4] = 1;
+  EXPECT_EQ(DecState(bad), CrdtErr::kUnsupportedVersion);
+  bad = v;
+  bad[4] = 3;
   EXPECT_EQ(DecState(bad), CrdtErr::kUnsupportedVersion);
   bad = v;
   bad[5] = 3;
@@ -314,7 +318,7 @@ TEST(CrdtCodecTest, RejectsBadHeader) {
   bad[7] = 2;  // reserved bit
   EXPECT_EQ(DecState(bad), CrdtErr::kInvalidPayload);
   B ctx;
-  ctx.Hdr(2, 2).Tables1().Ctx1(0, 5);  // CONTEXT type must be 0
+  ctx.Hdr(2, 2).Tables1().Gens().Ctx1(0, 5);  // CONTEXT type must be 0
   EXPECT_EQ(DecCtx(ctx.s), CrdtErr::kInvalidPayload);
   EXPECT_EQ(DecState(""), CrdtErr::kInvalidPayload);
   EXPECT_EQ(DecState("GMCD"), CrdtErr::kInvalidPayload);
@@ -330,16 +334,16 @@ TEST(CrdtCodecTest, RejectsTruncationAndTrailingBytes) {
 TEST(CrdtCodecTest, RejectsMalformedVarints) {
   // Non-minimal zero for the gc_floor count.
   B b;
-  b.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 1).Raw(std::string("\x80\x00", 2)).Empty().Empty();
+  b.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 1).Raw(std::string("\x80\x00", 2)).Empty().Empty();
   b.V(1).Str("a").V(1).V(0).V(1);
   EXPECT_EQ(DecState(b.s), CrdtErr::kInvalidPayload);
   // 11-byte varint as a timestamp.
   B c;
-  c.Hdr(2, 0).Tables1().V(1).V(0).V(1).V(0).Raw(std::string("\xff\xff\xff\xff\xff\xff\xff\xff\xff\x81\x01", 11));
+  c.Hdr(2, 0).Tables1().Gens().V(1).V(0).V(1).V(0).Raw(std::string("\xff\xff\xff\xff\xff\xff\xff\xff\xff\x81\x01", 11));
   EXPECT_EQ(DecCtx(c.s), CrdtErr::kInvalidPayload);
   // 10th byte larger than 1 (overflow past 64 bits).
   B d;
-  d.Hdr(2, 0).Tables1().V(1).V(0).V(1).V(0).Raw(std::string("\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02", 10));
+  d.Hdr(2, 0).Tables1().Gens().V(1).V(0).V(1).V(0).Raw(std::string("\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02", 10));
   EXPECT_EQ(DecCtx(d.s), CrdtErr::kInvalidPayload);
 }
 
@@ -348,56 +352,69 @@ TEST(CrdtCodecTest, RejectsCountsLargerThanInput) {
   b.Hdr(2, 0).V(1000000).Str("dc1");
   EXPECT_EQ(DecCtx(b.s), CrdtErr::kInvalidPayload);
   B c;
-  c.Hdr(2, 0).Tables1().V(UINT64_MAX >> 1);
+  c.Hdr(2, 0).Tables1().Gens().V(UINT64_MAX >> 1);
   EXPECT_EQ(DecCtx(c.s), CrdtErr::kInvalidPayload);
   B d;
-  d.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty().V(5000).Str("a").V(1).V(0).V(1);
+  d.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty().V(5000).Str("a").V(1).V(0).V(1);
   EXPECT_EQ(DecState(d.s), CrdtErr::kInvalidPayload);
 }
 
 TEST(CrdtCodecTest, RejectsNonCanonicalTables) {
   // Sites not strictly increasing.
   B b;
-  b.Hdr(2, 0).V(2).Str("dc2").Str("dc1").V(2).V(0).U64(1).V(1).U64(1).V(2).V(0).V(1).V(0).V(1).V(1).V(1).V(0).V(1);
+  b.Hdr(2, 0).V(2).Str("dc2").Str("dc1").V(2).V(0).V(0).U64(1).V(1).V(0).U64(1).Gens().V(2).V(0).V(1).V(0).V(1).V(1)
+      .V(1).V(0).V(1);
   EXPECT_EQ(DecCtx(b.s), CrdtErr::kInvalidPayload);
   B dup;
-  dup.Hdr(2, 0).V(2).Str("dc1").Str("dc1").V(2).V(0).U64(1).V(1).U64(1).V(2).V(0).V(1).V(0).V(1).V(1).V(1).V(0).V(1);
+  dup.Hdr(2, 0).V(2).Str("dc1").Str("dc1").V(2).V(0).V(0).U64(1).V(1).V(0).U64(1).Gens().V(2).V(0).V(1).V(0).V(1).V(1)
+      .V(1).V(0).V(1);
   EXPECT_EQ(DecCtx(dup.s), CrdtErr::kInvalidPayload);
   // Unreferenced site.
   B unref;
-  unref.Hdr(2, 0).V(2).Str("dc1").Str("dc2").V(1).V(0).U64(1).Ctx1(0, 1);
+  unref.Hdr(2, 0).V(2).Str("dc1").Str("dc2").V(1).V(0).V(0).U64(1).Gens().Ctx1(0, 1);
   EXPECT_EQ(DecCtx(unref.s), CrdtErr::kInvalidPayload);
   // Unreferenced writer.
   B unrefw;
-  unrefw.Hdr(2, 0).Tables1(2).Ctx1(0, 1);
+  unrefw.Hdr(2, 0).Tables1(2).Gens().Ctx1(0, 1);
   EXPECT_EQ(DecCtx(unrefw.s), CrdtErr::kInvalidPayload);
-  // Writers not strictly increasing by (site, wid).
+  // Writers not strictly increasing by (site, gen, wid).
   B w;
-  w.Hdr(2, 0).V(1).Str("dc1").V(2).V(0).U64(5).V(0).U64(5).V(2).V(0).V(1).V(0).V(1).V(1).V(1).V(0).V(1);
+  w.Hdr(2, 0).V(1).Str("dc1").V(2).V(0).V(0).U64(5).V(0).V(0).U64(5).Gens().V(2).V(0).V(1).V(0).V(1).V(1).V(1).V(0)
+      .V(1);
   EXPECT_EQ(DecCtx(w.s), CrdtErr::kInvalidPayload);
   B w2;
-  w2.Hdr(2, 0).V(1).Str("dc1").V(2).V(0).U64(6).V(0).U64(5).V(2).V(0).V(1).V(0).V(1).V(1).V(1).V(0).V(1);
+  w2.Hdr(2, 0).V(1).Str("dc1").V(2).V(0).V(0).U64(6).V(0).V(0).U64(5).Gens().V(2).V(0).V(1).V(0).V(1).V(1).V(1).V(0)
+      .V(1);
   EXPECT_EQ(DecCtx(w2.s), CrdtErr::kInvalidPayload);
+  // Writers with decreasing gen under the same site are rejected; increasing gen is accepted.
+  B wg_bad;
+  wg_bad.Hdr(2, 0).V(1).Str("dc1").V(2).V(0).V(2).U64(1).V(0).V(1).U64(9).Gens().V(2).V(0).V(1).V(0).V(1).V(1).V(1)
+      .V(0).V(1);
+  EXPECT_EQ(DecCtx(wg_bad.s), CrdtErr::kInvalidPayload);
+  B wg_ok;
+  wg_ok.Hdr(2, 0).V(1).Str("dc1").V(2).V(0).V(1).U64(9).V(0).V(2).U64(1).Gens().V(2).V(0).V(1).V(0).V(1).V(1).V(1)
+      .V(0).V(1);
+  EXPECT_EQ(DecCtx(wg_ok.s), CrdtErr::kOk);
   // Writer referring to a missing site.
   B ws;
-  ws.Hdr(2, 0).V(1).Str("dc1").V(1).V(1).U64(5).Ctx1(0, 1);
+  ws.Hdr(2, 0).V(1).Str("dc1").V(1).V(1).V(0).U64(5).Gens().Ctx1(0, 1);
   EXPECT_EQ(DecCtx(ws.s), CrdtErr::kInvalidPayload);
   // Invalid site names.
   for (std::string name : {std::string(""), std::string("dc 1"), std::string(65, 'a'), std::string("dc/1"),
                            std::string("d\0c", 3)}) {
     B n;
-    n.Hdr(2, 0).V(1).Str(name).V(1).V(0).U64(1).Ctx1(0, 1);
+    n.Hdr(2, 0).V(1).Str(name).V(1).V(0).V(0).U64(1).Gens().Ctx1(0, 1);
     EXPECT_EQ(DecCtx(n.s), CrdtErr::kInvalidPayload) << name.size();
   }
   B ok64;
-  ok64.Hdr(2, 0).V(1).Str(std::string(64, 'a')).V(1).V(0).U64(1).Ctx1(0, 1);
+  ok64.Hdr(2, 0).V(1).Str(std::string(64, 'a')).V(1).V(0).V(0).U64(1).Gens().Ctx1(0, 1);
   EXPECT_EQ(DecCtx(ok64.s), CrdtErr::kOk);
 }
 
 TEST(CrdtCodecTest, RejectsBadContexts) {
   auto ctx_with = [](const std::string& body) {
     B b;
-    b.Hdr(2, 0).Tables1(2).Raw(body);
+    b.Hdr(2, 0).Tables1(2).Gens().Raw(body);
     return b.s;
   };
   auto enc = [](std::initializer_list<uint64_t> v) {
@@ -431,163 +448,217 @@ TEST(CrdtCodecTest, RejectsLimitsOnSitesAndWriters) {
     s.Str(name);
   }
   s.V(1025);
-  for (int i = 0; i < 1025; ++i) s.V(i).U64(1);
-  s.V(1025);
+  for (int i = 0; i < 1025; ++i) s.V(i).V(0).U64(1);
+  s.Gens().V(1025);
   for (int i = 0; i < 1025; ++i) s.V(i).V(1).V(0).V(1);
   EXPECT_EQ(DecCtx(s.s), CrdtErr::kInvalidPayload);
   // 65537 writers of one site.
   B w;
   w.Hdr(2, 0).V(1).Str("dc1").V(kMaxWriters + 1);
-  for (size_t i = 0; i <= kMaxWriters; ++i) w.V(0).U64(i + 1);
-  w.V(kMaxWriters + 1);
+  for (size_t i = 0; i <= kMaxWriters; ++i) w.V(0).V(0).U64(i + 1);
+  w.Gens().V(kMaxWriters + 1);
   for (size_t i = 0; i <= kMaxWriters; ++i) w.V(i).V(1).V(0).V(1);
   EXPECT_EQ(DecCtx(w.s), CrdtErr::kInvalidPayload);
   // Exactly at the limits is accepted.
   B w2;
   w2.Hdr(2, 0).V(1).Str("dc1").V(kMaxWriters);
-  for (size_t i = 0; i < kMaxWriters; ++i) w2.V(0).U64(i + 1);
-  w2.V(kMaxWriters);
+  for (size_t i = 0; i < kMaxWriters; ++i) w2.V(0).V(0).U64(i + 1);
+  w2.Gens().V(kMaxWriters);
   for (size_t i = 0; i < kMaxWriters; ++i) w2.V(i).V(1).V(0).V(1);
   EXPECT_EQ(DecCtx(w2.s), CrdtErr::kOk);
 }
 
 TEST(CrdtCodecTest, RejectsLengthLimits) {
   B m;
-  m.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty().V(1).Str(std::string(kMaxMemberLen + 1, 'm'));
+  m.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty().V(1).Str(std::string(kMaxMemberLen + 1, 'm'));
   m.V(1).V(0).V(1);
   EXPECT_EQ(DecState(m.s), CrdtErr::kInvalidPayload);
   B mok;
-  mok.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty().V(1).Str(std::string(kMaxMemberLen, 'm'));
+  mok.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty().V(1).Str(std::string(kMaxMemberLen, 'm'));
   mok.V(1).V(0).V(1);
   EXPECT_EQ(DecState(mok.s), CrdtErr::kOk);
   B v;
-  v.Hdr(0, 3).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty().V(1).V(0).V(1).Str(std::string(kMaxValueLen + 1, 'v'));
+  v.Hdr(0, 3).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty().V(1).V(0).V(1).Str(
+      std::string(kMaxValueLen + 1, 'v'));
   EXPECT_EQ(DecState(v.s), CrdtErr::kInvalidPayload);
   B vok;
-  vok.Hdr(0, 3).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty().V(1).V(0).V(1).Str(std::string(kMaxValueLen, 'v'));
+  vok.Hdr(0, 3).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty().V(1).V(0).V(1).Str(
+      std::string(kMaxValueLen, 'v'));
   EXPECT_EQ(DecState(vok.s), CrdtErr::kOk);
   B f;  // map field name too long
-  f.Hdr(0, 5).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty().V(1).Str(std::string(kMaxMemberLen + 1, 'f'));
-  f.V(1).V(0).V(1).Str("v").Empty().Empty();
+  f.Hdr(0, 5).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty().V(1).Str(std::string(kMaxMemberLen + 1, 'f'));
+  f.V(1).V(0).V(1).Str("v").Empty().Empty().Empty();
   EXPECT_EQ(DecState(f.s), CrdtErr::kInvalidPayload);
 }
 
 TEST(CrdtCodecTest, RejectsPayloadOrderingAndDuplicates) {
   // Members not strictly increasing.
   B s;
-  s.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 2).Empty().Empty().Empty();
+  s.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 2).Empty().Empty().Empty();
   s.V(2).Str("b").V(1).V(0).V(1).Str("a").V(1).V(0).V(2);
   EXPECT_EQ(DecState(s.s), CrdtErr::kInvalidPayload);
   // Same dot under two members.
   B d;
-  d.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 2).Empty().Empty().Empty();
+  d.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 2).Empty().Empty().Empty();
   d.V(2).Str("a").V(1).V(0).V(1).Str("b").V(1).V(0).V(1);
   EXPECT_EQ(DecState(d.s), CrdtErr::kInvalidPayload);
   // Dots of one member not strictly increasing.
   B dd;
-  dd.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 2).Empty().Empty().Empty();
+  dd.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 2).Empty().Empty().Empty();
   dd.V(1).Str("a").V(2).V(0).V(2).V(0).V(1);
   EXPECT_EQ(DecState(dd.s), CrdtErr::kInvalidPayload);
   // Member without dots.
   B nd;
-  nd.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 2).Empty().Empty().Empty().V(1).Str("a").V(0);
+  nd.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 2).Empty().Empty().Empty().V(1).Str("a").V(0);
   EXPECT_EQ(DecState(nd.s), CrdtErr::kInvalidPayload);
   // Register entries unsorted.
   B r;
-  r.Hdr(0, 4).Tables1().U64(7).Ctx1(0, 2).Empty().Empty().Empty().V(2).V(0).V(2).Str("x").V(0).V(1).Str("y");
+  r.Hdr(0, 4).Tables1().U64(7).Gens().Ctx1(0, 2).Empty().Empty().Empty().V(2).V(0).V(2).Str("x").V(0).V(1).Str("y");
   EXPECT_EQ(DecState(r.s), CrdtErr::kInvalidPayload);
-  // Counter: two slots for one writer, k = 0, t = 0.
+  // Counter: two slots for one writer, k = 0, t = 0 (first byte is folded_flags = 0).
   B c;
-  c.Hdr(0, 1).Tables1().U64(7).Ctx1(0, 2).Empty().Empty().Empty();
-  c.V(2).V(0).V(1).V(0).V(1).V(1).V(0).V(2).V(0).V(1).V(2).Empty();
+  c.Hdr(0, 1).Tables1().U64(7).Gens().Ctx1(0, 2).Empty().Empty().Empty();
+  c.Empty().V(2).V(0).V(1).V(0).V(1).V(1).V(0).V(2).V(0).V(1).V(2).Empty();
   EXPECT_EQ(DecState(c.s), CrdtErr::kInvalidPayload);
   B k0;
-  k0.Hdr(0, 1).Tables1().U64(7).Ctx1(0, 2).Empty().Empty().Empty().V(1).V(0).V(1).V(0).V(0).V(1).Empty();
+  k0.Hdr(0, 1).Tables1().U64(7).Gens().Ctx1(0, 2).Empty().Empty().Empty().Empty().V(1).V(0).V(1).V(0).V(0).V(1).Empty();
   EXPECT_EQ(DecState(k0.s), CrdtErr::kInvalidPayload);
   B cok;
-  cok.Hdr(0, 1).Tables1().U64(7).Ctx1(0, 2).Empty().Empty().Empty().V(1).V(0).V(1).V(0).V(1).V(1).Empty();
+  cok.Hdr(0, 1).Tables1().U64(7).Gens().Ctx1(0, 2).Empty().Empty().Empty().Empty().V(1).V(0).V(1).V(0).V(1).V(1).Empty();
   EXPECT_EQ(DecState(cok.s), CrdtErr::kOk);
-  // Empty map field.
+  // Empty map field (regs=0, folded=0, slots=0, bases=0).
   B mf;
-  mf.Hdr(0, 5).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty().V(1).Str("f").Empty().Empty().Empty();
+  mf.Hdr(0, 5).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty().V(1).Str("f").Empty().Empty().Empty().Empty();
   EXPECT_EQ(DecState(mf.s), CrdtErr::kInvalidPayload);
   // Tombstones unsorted.
   B t;
-  t.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 5).Empty().Empty();
+  t.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 5).Empty().Empty();
   t.V(2).V(0).V(5).V(1).V(0).V(1).V(0).V(4).V(1).V(0).V(2).Empty();
   EXPECT_EQ(DecState(t.s), CrdtErr::kInvalidPayload);
-  // Peers: empty context and unsorted sites.
+  // Peers: empty context AND write_gen=0 is rejected; write_gen>0 with empty context is accepted.
   B p;
-  p.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 1).Empty().V(1).V(0).Empty().Empty().V(1).Str("a").V(1).V(0).V(1);
+  p.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().V(1).V(0).V(0).Empty().Empty().V(1).Str("a").V(1).V(0).V(1);
   EXPECT_EQ(DecState(p.s), CrdtErr::kInvalidPayload);
+  B pok;
+  pok.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().V(1).V(0).V(1).Empty().Empty().V(1).Str("a").V(1).V(0).V(1);
+  EXPECT_EQ(DecState(pok.s), CrdtErr::kOk);
 }
 
 TEST(CrdtCodecTest, RejectsSemanticViolations) {
   // Store dot outside the context.
   B s;
-  s.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty().V(1).Str("a").V(1).V(0).V(2);
+  s.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty().V(1).Str("a").V(1).V(0).V(2);
   EXPECT_EQ(DecState(s.s), CrdtErr::kInvalidPayload);
   // Removed dot still stored: tombstone (0,2) -> {(0,1)} while "a" holds (0,1).
   B r;
-  r.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 2).Empty().Empty().V(1).V(0).V(2).V(1).V(0).V(1);
+  r.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 2).Empty().Empty().V(1).V(0).V(2).V(1).V(0).V(1);
   r.V(1).Str("a").V(1).V(0).V(1);
   EXPECT_EQ(DecState(r.s), CrdtErr::kInvalidPayload);
   // Tombstone event outside the context.
   B te;
-  te.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().V(1).V(0).V(3).V(1).V(0).V(1).Empty();
+  te.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().V(1).V(0).V(3).V(1).V(0).V(1).Empty();
   EXPECT_EQ(DecState(te.s), CrdtErr::kInvalidPayload);
   // STATE: removed dot outside the context; floor outside the context; tombstone below the floor.
   B rd;
-  rd.Hdr(0, 2).Tables1().U64(7).Ctx1(1, 2).Empty().Empty().V(1).V(0).V(2).V(1).V(0).V(1).Empty();
+  rd.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(1, 2).Empty().Empty().V(1).V(0).V(2).V(1).V(0).V(1).Empty();
   EXPECT_EQ(DecState(rd.s), CrdtErr::kInvalidPayload);
   B fl;
-  fl.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 1).Ctx1(0, 2).Empty().Empty().V(1).Str("a").V(1).V(0).V(1);
+  fl.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 1).Ctx1(0, 2).Empty().Empty().V(1).Str("a").V(1).V(0).V(1);
   EXPECT_EQ(DecState(fl.s), CrdtErr::kInvalidPayload);
   B tb;
-  tb.Hdr(0, 2).Tables1().U64(7).Ctx1(0, 3).Ctx1(0, 2).Empty().V(1).V(0).V(2).V(1).V(0).V(1).Empty();
+  tb.Hdr(0, 2).Tables1().U64(7).Gens().Ctx1(0, 3).Ctx1(0, 2).Empty().V(1).V(0).V(2).V(1).V(0).V(1).Empty();
   EXPECT_EQ(DecState(tb.s), CrdtErr::kInvalidPayload);
   // Counter slot and offset outside the context.
   B c;
-  c.Hdr(0, 1).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty().V(1).V(0).V(1).V(0).V(1).V(2).Empty();
+  c.Hdr(0, 1).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty().Empty().V(1).V(0).V(1).V(0).V(1).V(2).Empty();
   EXPECT_EQ(DecState(c.s), CrdtErr::kInvalidPayload);
   B o;
-  o.Hdr(0, 1).Tables1().U64(7).Ctx1(0, 1).Empty().Empty().Empty().Empty().V(1).V(0).V(1).V(0).V(1).V(1).V(0).V(2);
+  o.Hdr(0, 1).Tables1().U64(7).Gens().Ctx1(0, 1).Empty().Empty().Empty().Empty().Empty().V(1).V(0).V(1).V(0).V(1).V(1)
+      .V(0).V(2);
   EXPECT_EQ(DecState(o.s), CrdtErr::kInvalidPayload);
   // DELTA: base and range overlap; FULL with a base; FULL floor outside range; origin out of range.
   B ov;
-  ov.Hdr(1, 2).Tables1().V(1).Ctx1(0, 2).Ctx1(1, 3).Empty().Empty().Empty();
+  ov.Hdr(1, 2).Tables1().V(1).Gens().Ctx1(0, 2).Ctx1(1, 3).Empty().Empty().Empty();
   EXPECT_EQ(DecDelta(ov.s), CrdtErr::kInvalidPayload);
   B fb;
-  fb.Hdr(1, 2, 1).Tables1().V(1).Ctx1(0, 2).Ctx1(2, 3).Empty().Empty().Empty().Empty();
+  fb.Hdr(1, 2, 1).Tables1().V(1).Gens().Ctx1(0, 2).Ctx1(2, 3).Empty().Empty().Empty().Empty();
   EXPECT_EQ(DecDelta(fb.s), CrdtErr::kInvalidPayload);
   B ff;
-  ff.Hdr(1, 2, 1).Tables1().V(1).Empty().Ctx1(0, 2).Ctx1(0, 3).Empty().Empty().Empty();
+  ff.Hdr(1, 2, 1).Tables1().V(1).Gens().Empty().Ctx1(0, 2).Ctx1(0, 3).Empty().Empty().Empty();
   EXPECT_EQ(DecDelta(ff.s), CrdtErr::kInvalidPayload);
   B fok;
-  fok.Hdr(1, 2, 1).Tables1().V(1).Empty().Ctx1(0, 3).Ctx1(0, 2).Empty().Empty().Empty();
+  fok.Hdr(1, 2, 1).Tables1().V(1).Gens().Empty().Ctx1(0, 3).Ctx1(0, 2).Empty().Empty().Empty();
   EXPECT_EQ(DecDelta(fok.s), CrdtErr::kOk);
   B og;
-  og.Hdr(1, 2).Tables1().V(2).Empty().Ctx1(0, 1).Empty().Empty().Empty();
+  og.Hdr(1, 2).Tables1().V(2).Gens().Empty().Ctx1(0, 1).Empty().Empty().Empty();
   EXPECT_EQ(DecDelta(og.s), CrdtErr::kInvalidPayload);
   // DELTA store dot outside the range.
   B dr;
-  dr.Hdr(1, 2).Tables1().V(0).Empty().Ctx1(0, 1).Empty().Empty().V(1).Str("a").V(1).V(0).V(2);
+  dr.Hdr(1, 2).Tables1().V(0).Gens().Empty().Ctx1(0, 1).Empty().Empty().V(1).Str("a").V(1).V(0).V(2);
   EXPECT_EQ(DecDelta(dr.s), CrdtErr::kInvalidPayload);
   // FULL DELTA: removed dot outside range, and tombstone below gc_floor.
   B fdr;
-  fdr.Hdr(1, 2, 1).Tables1().V(1).Empty().Ctx1(1, 2).Empty().Empty().V(1).V(0).V(2).V(1).V(0).V(1).Empty();
+  fdr.Hdr(1, 2, 1).Tables1().V(1).Gens().Empty().Ctx1(1, 2).Empty().Empty().V(1).V(0).V(2).V(1).V(0).V(1).Empty();
   EXPECT_EQ(DecDelta(fdr.s), CrdtErr::kInvalidPayload);
   B ftb;
-  ftb.Hdr(1, 2, 1).Tables1().V(1).Empty().Ctx1(0, 3).Ctx1(0, 2).Empty().V(1).V(0).V(2).V(1).V(0).V(1).Empty();
+  ftb.Hdr(1, 2, 1).Tables1().V(1).Gens().Empty().Ctx1(0, 3).Ctx1(0, 2).Empty().V(1).V(0).V(2).V(1).V(0).V(1).Empty();
   EXPECT_EQ(DecDelta(ftb.s), CrdtErr::kInvalidPayload);
   // Incremental DELTA with explicit base: removed dot outside base U range is rejected.
   B idr;
-  idr.Hdr(1, 2).Tables1().V(1).Ctx1(0, 1).Ctx1(2, 3).Empty().V(1).V(0).V(3).V(1).V(0).V(2).Empty();
+  idr.Hdr(1, 2).Tables1().V(1).Gens().Ctx1(0, 1).Ctx1(2, 3).Empty().V(1).V(0).V(3).V(1).V(0).V(2).Empty();
   EXPECT_EQ(DecDelta(idr.s), CrdtErr::kInvalidPayload);
   // Incremental DELTA with explicit base: removed dot covered by base is accepted.
   B idrok;
-  idrok.Hdr(1, 2).Tables1().V(1).Ctx1(0, 1).Ctx1(2, 3).Empty().V(1).V(0).V(3).V(1).V(0).V(1).Empty();
+  idrok.Hdr(1, 2).Tables1().V(1).Gens().Ctx1(0, 1).Ctx1(2, 3).Empty().V(1).V(0).V(3).V(1).V(0).V(1).Empty();
   EXPECT_EQ(DecDelta(idrok.s), CrdtErr::kOk);
+}
+
+TEST(CrdtCodecTest, V2GenerationAndFoldedCounterValidation) {
+  // folded_gen > 0 requires write_gen >= folded_gen + 1.
+  B bad_gen;
+  bad_gen.Hdr(2, 0).Empty().Empty().Gens(1, 1).Empty();
+  EXPECT_EQ(DecCtx(bad_gen.s), CrdtErr::kInvalidPayload);
+  B ok_gen;
+  ok_gen.Hdr(2, 0).Empty().Empty().Gens(2, 1).Empty();
+  EXPECT_EQ(DecCtx(ok_gen.s), CrdtErr::kOk);
+
+  // FoldedCounter active requires folded_gen > 0.
+  B f0;
+  f0.Hdr(0, 1).Empty().Empty().U64(7).Gens(0, 0).Empty().Empty().Empty().Empty().V(0x01).V(5).V(0).Empty().Empty();
+  EXPECT_EQ(DecState(f0.s), CrdtErr::kInvalidPayload);
+
+  // Valid live FoldedCounter (value = -42) with empty ctx (all gen 0 writers reclaimed!).
+  B flive;
+  flive.Hdr(0, 1).Empty().Empty().U64(7).Gens(2, 1).Empty().Empty().Empty().Empty().V(0x03).V(42).V(0).Empty().Empty();
+  CrdtObject dec;
+  ASSERT_EQ(DecodeState(flive.s, &dec), CrdtErr::kOk);
+  EXPECT_EQ(dec.write_gen, 2u);
+  EXPECT_EQ(dec.folded_gen, 1u);
+  EXPECT_EQ(dec.CounterValue(), -42);
+  std::string re;
+  EncodeState(dec, &re);
+  EXPECT_EQ(re, flive.s);
+
+  // Negative zero is non-canonical and rejected.
+  B neg0;
+  neg0.Hdr(0, 1).Empty().Empty().U64(7).Gens(2, 1).Empty().Empty().Empty().Empty().V(0x03).V(0).V(0).Empty().Empty();
+  EXPECT_EQ(DecState(neg0.s), CrdtErr::kInvalidPayload);
+
+  // Counter slot with gen < folded_gen is rejected.
+  B old_slot;
+  old_slot.Hdr(0, 1).Tables1(1, 0).U64(7).Gens(2, 1).Ctx1(0, 1).Empty().Empty().Empty().Empty()
+      .V(1).V(0).V(1).V(0).V(1).V(1).Empty();
+  EXPECT_EQ(DecState(old_slot.s), CrdtErr::kInvalidPayload);
+
+  // Reset FoldedCounter requires rdot.writer.gen >= folded_gen + 1.
+  B bad_rdot;
+  bad_rdot.Hdr(0, 1).Tables1(1, 1).U64(7).Gens(2, 1).Ctx1(0, 1).Empty().Empty().Empty().V(0x05).V(1).V(0).V(1)
+      .Empty().Empty();
+  EXPECT_EQ(DecState(bad_rdot.s), CrdtErr::kInvalidPayload);
+  B ok_rdot;
+  ok_rdot.Hdr(0, 1).Tables1(1, 2).U64(7).Gens(2, 1).Ctx1(0, 1).Empty().Empty().Empty().V(0x05).V(1).V(0).V(1)
+      .Empty().Empty();
+  EXPECT_EQ(DecState(ok_rdot.s), CrdtErr::kOk);
 }
 
 }  // namespace

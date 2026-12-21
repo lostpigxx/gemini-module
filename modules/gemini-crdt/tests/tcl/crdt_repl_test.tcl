@@ -104,6 +104,25 @@ if {[catch {
   same_state $p $r2 {pcap} "tombstone cap replicated to R2 (max-tombstones=0)"
   assert_true {[crdt_info $r2 pcap tombstones] <= 6} "R2 applied replicated cap floor"
 
+  # V2 CRDT.COMPACT (ADVANCE / FOLD / FORCE) replicates deterministically to replicas.
+  rc $r2 CONFIG SET GeminiCRDT.writer-compact-threshold 0
+  rc $p CRDT.COUNTER.INCRBY pcmp 12
+  rc $p CRDT.COUNTER.INCRBY pcmp 8
+  set cres [rc $p CRDT.COMPACT pcmp]
+  assert_eq [kv_get $cres folded_gen] 1 "primary folded pcmp"
+  assert_eq [kv_get $cres writers_reclaimed] 1 "primary reclaimed pcmp writer"
+  rc $p CRDT.COUNTER.INCRBY pcmp 5
+  rc $p CRDT.SET.ADD pcmp_s a b
+  rc $p CRDT.SET.REM pcmp_s a
+  rc $p CRDT.COMPACT pcmp_s FORCE
+  lappend keys pcmp pcmp_s
+  wait_replica_synced $p $r1
+  wait_replica_synced $p $r2
+  same_state $p $r1 {pcmp pcmp_s} "V2 CRDT.COMPACT replicated to R1"
+  same_state $p $r2 {pcmp pcmp_s} "V2 CRDT.COMPACT replicated to R2"
+  assert_eq [crdt_info $r2 pcmp folded_gen] 1 "R2 has folded_gen=1"
+  assert_eq [rc $r2 CRDT.COUNTER.GET pcmp] 25 "R2 counter value after fold + incr"
+
   # -------------------------------------------------------------------------
   puts "-- replicas reject CRDT writes from clients"
   set ctx [rc $p CRDT.CONTEXT ps]
@@ -117,6 +136,9 @@ if {[catch {
   assert_err {rc $r1 CRDT.MERGE ps $delta} "READONLY*" "writable replica rejects client MERGE"
   assert_err {rc $r1 CRDT.GC ps} "READONLY*" "writable replica rejects GC"
   assert_err {rc $r1 CRDT.GC ps FLOOR $ctx} "READONLY*" "writable replica rejects client GC FLOOR"
+  assert_err {rc $r1 CRDT.COMPACT ps} "READONLY*" "writable replica rejects COMPACT"
+  assert_err {rc $r1 CRDT.COMPACT ps ADVANCE 5} "READONLY*" "writable replica rejects client COMPACT ADVANCE"
+  assert_err {rc $r1 CRDT.COMPACT ps FOLD 1} "READONLY*" "writable replica rejects client COMPACT FOLD"
   assert_eq [rc $r1 SET plain v] OK "writable replica accepts plain writes"
   assert_eq [rc $r1 CRDT.CONTEXT ps] $ctx "replica serves CONTEXT"
   assert_true {[string length [rc $r1 CRDT.DELTA ps]] > 0} "replica serves DELTA"

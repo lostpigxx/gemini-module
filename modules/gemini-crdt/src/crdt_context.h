@@ -42,6 +42,7 @@ class CausalContext {
   bool AddRange(uint32_t writer, uint64_t lo, uint64_t hi);
   bool AddDot(const Dot& d) { return AddRange(d.writer, d.t - 1, d.t); }
   bool UnionWith(const CausalContext& o);
+  bool EraseWriter(uint32_t writer) { return m_.erase(writer) != 0; }
   // Appends a canonical interval list for a writer that is not yet present (decoder fast path).
   void SetWriterList(uint32_t writer, IntervalList list) { m_[writer] = std::move(list); }
 

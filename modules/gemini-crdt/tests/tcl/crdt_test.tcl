@@ -50,7 +50,7 @@ if {[catch {
   # -------------------------------------------------------------------------
   puts "-- command table"
   assert_match "*GeminiCRDT*" [rc $fd MODULE LIST] "module is loaded"
-  assert_eq [llength [rc $fd COMMAND LIST FILTERBY PATTERN crdt.*]] 25 "25 CRDT commands are registered"
+  assert_eq [llength [rc $fd COMMAND LIST FILTERBY PATTERN crdt.*]] 26 "26 CRDT commands are registered"
   assert_eq [rc $fd COMMAND GETKEYS CRDT.SET.ADD s a b] {s} "COMMAND GETKEYS on a write command"
   assert_eq [rc $fd COMMAND GETKEYS CRDT.MERGE m x] {m} "COMMAND GETKEYS on CRDT.MERGE"
   assert_eq [rc $fd COMMAND GETKEYS CRDT.DELTA m CONTEXT x] {m} "COMMAND GETKEYS on CRDT.DELTA with CONTEXT"
@@ -201,8 +201,10 @@ if {[catch {
   assert_eq [kv_get [rc $fd CRDT.MERGE lag $d3] changed] 1 "re-extracting with the current context succeeds"
   assert_eq [rc $fd CRDT.SET.MEMBERS lag] {a b c e f} "lagging key caught up"
   assert_err {rc $fd CRDT.MERGE dst garbage} "ERR invalid CRDT payload*" "garbage delta"
-  assert_err {rc $fd CRDT.MERGE dst [string replace $d0 4 4 [format %c 2]]} \
-    "ERR unsupported CRDT encoding version*" "unsupported encoding version"
+  assert_err {rc $fd CRDT.MERGE dst [string replace $d0 4 4 [format %c 1]]} \
+    "ERR unsupported CRDT encoding version*" "unsupported encoding version (v1)"
+  assert_err {rc $fd CRDT.MERGE dst [string replace $d0 4 4 [format %c 3]]} \
+    "ERR unsupported CRDT encoding version*" "unsupported encoding version (v3)"
   assert_err {rc $fd CRDT.MERGE dst $ctx0} "ERR invalid CRDT payload*" "a CONTEXT encoding is not a DELTA"
   assert_err {rc $fd CRDT.MERGE dst [rc $fd CRDT.DELTA c]} "WRONGTYPE CRDT key holds a different CRDT type (SET)*" \
     "counter delta into a set key"
@@ -220,9 +222,11 @@ if {[catch {
   assert_eq [kv_get $info context_intervals] 1 "INFO context_intervals"
   assert_eq [kv_get $info peers] 0 "INFO peers"
   assert_eq [llength [kv_get $info vv]] 2 "INFO vv has one writer"
-  assert_match "dc1/????????????????" [lindex [kv_get $info vv] 0] "INFO vv names the writer"
+  assert_match "dc1/g0/????????????????" [lindex [kv_get $info vv] 0] "INFO vv names the writer"
   assert_eq [kv_get $info gc_floor_intervals] 0 "INFO gc_floor_intervals"
   assert_true {[kv_get $info memory_bytes] > 0} "INFO memory_bytes"
+  assert_eq [kv_get $info write_gen] 0 "INFO write_gen"
+  assert_eq [kv_get $info folded_gen] 0 "INFO folded_gen"
   assert_true {[regexp {^[0-9a-f]{32}$} [kv_get $info state_digest]]} "INFO state_digest is 32 hex digits"
   assert_eq [rc $fd CRDT.INFO nokey] "(nil)" "INFO of a missing key"
   assert_eq [crdt_info $fd c type] COUNTER "INFO type of a counter"
@@ -281,16 +285,17 @@ if {[catch {
   assert_eq [rc $fd CONFIG SET GeminiCRDT.auto-gc no] OK "auto-gc can be disabled"
   assert_eq [rc $fd CONFIG GET GeminiCRDT.auto-gc] {GeminiCRDT.auto-gc no} "auto-gc disabled"
   rc $fd CONFIG SET GeminiCRDT.auto-gc yes
-  assert_eq [llength [rc $fd CONFIG GET GeminiCRDT.*]] 8 "four module configs"
+  assert_eq [llength [rc $fd CONFIG GET GeminiCRDT.*]] 10 "five module configs"
   foreach f {version git_sha type rdb_version site_id hlc hlc_physical_ms epoch writers_created local_events
              merges merges_changed stale_base_rejections invalid_delta_rejections key_binding_rejections
-             deltas_served full_deltas_served tombstones_collected tombstone_cap_compactions clock_drift_clamps
+             deltas_served full_deltas_served tombstones_collected tombstone_cap_compactions
+             writers_reclaimed writer_compactions clock_drift_clamps
              dot_conflicts loadchunks_executed loadchunk_incomplete_keys rdb_loads rdb_saves aof_rewrites} {
     assert_true {[info_field $fd GeminiCRDT GeminiCRDT_$f] ne ""} "INFO GeminiCRDT has $f"
   }
   assert_eq [info_field $fd GeminiCRDT GeminiCRDT_site_id] dc1 "INFO site_id"
   assert_eq [info_field $fd GeminiCRDT GeminiCRDT_type] GmCRDT--- "INFO type"
-  assert_eq [info_field $fd GeminiCRDT GeminiCRDT_rdb_version] 1 "INFO rdb_version"
+  assert_eq [info_field $fd GeminiCRDT GeminiCRDT_rdb_version] 2 "INFO rdb_version"
   assert_true {[info_field $fd GeminiCRDT GeminiCRDT_stale_base_rejections] >= 2} "INFO counts stale rejections"
   assert_eq [info_field $fd GeminiCRDT GeminiCRDT_dot_conflicts] 0 "no dot conflicts"
   set hlc [info_field $fd GeminiCRDT GeminiCRDT_hlc]
@@ -314,8 +319,8 @@ if {[catch {
       if {[lsearch -exact $cats @crdt] >= 0} { incr n_all }
       if {[lsearch -exact $cats @crdt-sync] >= 0} { incr n_sync }
     }
-    assert_eq $n_all 25 "every command is in @crdt"
-    assert_eq $n_sync 4 "four commands are in @crdt-sync"
+    assert_eq $n_all 26 "every command is in @crdt"
+    assert_eq $n_sync 5 "five commands are in @crdt-sync"
     puts "   custom ACL categories: present"
   } else {
     assert_eq [cmd_cats $fd crdt.set.add] {@fast @write} "CRDT.SET.ADD categories"
@@ -627,6 +632,52 @@ if {[catch {
   assert_eq [info_field $fd GeminiCRDT GeminiCRDT_invalid_delta_rejections] [expr {$inv_before + 1}] \
     "invalid_delta_rejections incremented"
   assert_eq [rc $fd CONFIG SET GeminiCRDT.max-tombstones 10000] OK "restore default max-tombstones"
+
+  # -------------------------------------------------------------------------
+  puts "-- V2 writer compaction (CRDT.COMPACT)"
+  assert_eq [lindex [rc $fd CONFIG GET GeminiCRDT.writer-compact-threshold] 1] 256 "default writer-compact-threshold"
+  assert_err {rc $fd CONFIG SET GeminiCRDT.writer-compact-threshold -1} "ERR*" "negative threshold rejected"
+  assert_eq [kv_get [rc $fd CRDT.COMPACT nokey_cmp] write_gen] 0 "COMPACT on missing key"
+  assert_err {rc $fd CRDT.COMPACT c BAD} "ERR syntax error*" "COMPACT unknown option"
+  assert_err {rc $fd CRDT.COMPACT c ADVANCE -1} "ERR value is not an integer*" "COMPACT negative gen"
+  assert_err {rc $fd CRDT.COMPACT c FOLD 1} "ERR CRDT fold generation requires write_gen >= folded_gen + 1*" \
+    "COMPACT FOLD without write_gen >= folded_gen + 1"
+  assert_err {rc $fd CRDT.COMPACT kbr} "CRDTKEY*" "COMPACT rejects binding mismatch"
+
+  # Create 5 distinct writers on a counter via DUMP/DEL/RESTORE cycles, then fold gen 0 -> 1.
+  rc $fd CRDT.COUNTER.INCRBY cmpc 10
+  for {set i 0} {$i < 4} {incr i} {
+    set dmp [rc $fd DUMP cmpc]
+    rc $fd DEL cmpc
+    rc $fd RESTORE cmpc 0 $dmp
+    rc $fd CRDT.COUNTER.INCRBY cmpc 5
+  }
+  assert_eq [rc $fd CRDT.COUNTER.GET cmpc] 30 "counter sum before compact"
+  assert_eq [crdt_info $fd cmpc writers] 5 "5 writers before compact"
+  set rec_before [info_field $fd GeminiCRDT GeminiCRDT_writers_reclaimed]
+  set cmp_before [info_field $fd GeminiCRDT GeminiCRDT_writer_compactions]
+  set cres [rc $fd CRDT.COMPACT cmpc]
+  assert_eq [kv_get $cres write_gen] 2 "COMPACT advances write_gen to 2 on single site"
+  assert_eq [kv_get $cres folded_gen] 1 "COMPACT folds folded_gen to 1 on single site"
+  assert_eq [kv_get $cres writers_reclaimed] 5 "COMPACT reclaims all 5 counter writers"
+  assert_eq [crdt_info $fd cmpc writers] 0 "0 active writers after counter fold"
+  assert_eq [rc $fd CRDT.COUNTER.GET cmpc] 30 "counter sum preserved after fold"
+  assert_eq [info_field $fd GeminiCRDT GeminiCRDT_writers_reclaimed] [expr {$rec_before + 5}] "writers_reclaimed metric"
+  assert_eq [info_field $fd GeminiCRDT GeminiCRDT_writer_compactions] [expr {$cmp_before + 1}] "writer_compactions metric"
+  assert_eq [rc $fd CRDT.COUNTER.INCRBY cmpc 7] 37 "writes continue after fold"
+  assert_eq [crdt_info $fd cmpc writers] 1 "new write creates gen=2 writer"
+  assert_match "dc1/g2/????????????????" [lindex [crdt_info $fd cmpc vv] 0] "new writer is at gen 2"
+  assert_eq [rc $fd CRDT.CLEAR cmpc] 1 "CLEAR resets both folded baseline and gen=2 slot"
+  assert_eq [rc $fd CRDT.COUNTER.GET cmpc] 0 "counter is 0 after CLEAR"
+
+  # CRDT.COMPACT FORCE reclaims dead writers with tombstones.
+  rc $fd CRDT.SET.ADD cmps a b
+  rc $fd CRDT.SET.REM cmps a b
+  set fres [rc $fd CRDT.COMPACT cmps FORCE]
+  assert_eq [kv_get $fres folded_gen] 1 "FORCE folds to 1"
+  assert_eq [kv_get $fres writers_reclaimed] 1 "FORCE reclaims dead set writer"
+  assert_eq [crdt_info $fd cmps tombstones] 0 "FORCE collects tombstones"
+  assert_eq [crdt_info $fd cmps writers] 0 "0 writers left on empty folded set"
   close $fd
 } err]} {
   puts "FATAL ERROR: $err"

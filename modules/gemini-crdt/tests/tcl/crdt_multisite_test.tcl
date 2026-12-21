@@ -247,6 +247,55 @@ if {[catch {
   assert_eq [rc $d CRDT.SET.MEMBERS ro] {f} "read-only site converges"
   assert_eq [crdt_info $a ro sites] 4 "dc1 knows the progress of dc1 to dc4"
   close $d
+
+  # -------------------------------------------------------------------------
+  puts "-- V2 two-phase generation folding and auto-compaction across 3 sites"
+  rc $a CONFIG SET GeminiCRDT.writer-compact-threshold 4
+  rc $a CRDT.COUNTER.INCRBY v2c 10
+  rc $b CRDT.COUNTER.INCRBY v2c 20
+  rc $c CRDT.COUNTER.INCRBY v2c -5
+  rc $a CRDT.MAP.INCRBY v2m dead 9
+  rc $b CRDT.MAP.INCRBY v2m live 11
+  sync_all $sites {v2c v2m} 2
+  rc $c CRDT.MAP.DEL v2m dead
+  # Simulate multiple restarts via DUMP/DEL/RESTORE on dc1 so gen=0 crosses threshold=4.
+  for {set i 0} {$i < 3} {incr i} {
+    set dmp [rc $a DUMP v2c]
+    rc $a DEL v2c
+    rc $a RESTORE v2c 0 $dmp
+    rc $a CRDT.COUNTER.INCRBY v2c 1
+  }
+  assert_true {[crdt_info $a v2c writers] >= 5} "accumulated >= 5 writers before auto-compact"
+  # Several sync rounds allow AutoCompact on dc1 to drive write_gen 0->1->2 and fold 0->1,
+  # then propagate the FULL delta to dc2 and dc3.
+  sync_all $sites {v2c v2m} 5
+  foreach f $sites {
+    assert_eq [rc $f CRDT.COUNTER.GET v2c] 28 "counter sum exact after auto-compaction"
+    assert_true {[crdt_info $f v2c folded_gen] >= 1} "folded_gen advanced on all sites"
+    assert_true {[crdt_info $f v2c writers] <= 2} "gen-0 counter writers reclaimed on all sites"
+  }
+  converged $sites {v2c} "after auto-compaction"
+  # Verify DEL + recreate after fold remembers write_gen so new writes are never dropped.
+  rc $b DEL v2c
+  rc $b CRDT.COUNTER.INCRBY v2c 7
+  sync_all $sites {v2c} 2
+  foreach f $sites {
+    assert_eq [rc $f CRDT.COUNTER.GET v2c] 35 "DEL+recreate after fold preserves new write"
+  }
+  # Manual two-phase compaction on map reclaims deleted counter field too.
+  rc $a CRDT.COMPACT v2m
+  sync_all $sites {v2m} 2
+  rc $a CRDT.COMPACT v2m
+  sync_all $sites {v2m} 2
+  rc $a CRDT.COMPACT v2m
+  sync_all $sites {v2m} 2
+  foreach f $sites {
+    assert_true {[crdt_info $f v2m folded_gen] >= 1} "map folded_gen >= 1"
+    assert_eq [crdt_info $f v2m writers] 0 "map retired writers reclaimed"
+    assert_eq [rc $f CRDT.MAP.GETALL v2m] {live 11} "map visible fields after fold"
+  }
+  converged $sites {v2c v2m} "after V2 multi-site compaction"
+  rc $a CONFIG SET GeminiCRDT.writer-compact-threshold 256
   foreach f $sites { close $f }
 } err]} {
   puts "FATAL ERROR: $err"

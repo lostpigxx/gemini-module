@@ -81,6 +81,17 @@ void RandomHistory(std::mt19937_64& rng, CrdtType type, Corpus* c) {
     }
     if (rng() % 3 == 0) (void)SyncOnce(*nodes[rng() % 3], *nodes[rng() % 3]);
   }
+  // Exercise folded V2 states/deltas/contexts in the corpus.
+  if (rng() % 2 == 0) {
+    SyncAll(nodes, 3);
+    a.CompactStep();
+    SyncAll(nodes, 2);
+    a.CompactStep();
+    SyncAll(nodes, 2);
+    a.CompactStep();
+    if (rng() % 2 == 0) (void)a.Clear();
+    if (rng() % 2 == 0) (void)SyncOnce(a, b);
+  }
   for (Node* n : nodes) {
     if (!n->obj) continue;
     n->obj->binding = rng();
@@ -88,7 +99,7 @@ void RandomHistory(std::mt19937_64& rng, CrdtType type, Corpus* c) {
     EncodeState(*n->obj, &s);
     c->states.push_back(s);
     std::string ctx;
-    EncodeContext(n->obj->tables, n->obj->ctx, &ctx);
+    EncodeContext(n->obj->tables, n->obj->ctx, &ctx, n->obj->write_gen, n->obj->folded_gen);
     c->contexts.push_back(ctx);
     for (Node* m : nodes) {
       if (m == n) continue;
@@ -223,7 +234,7 @@ void CheckContext(const std::string& in, const Corpus& c, std::mt19937_64& rng, 
   if (DecodeContext(in, &m) != CrdtErr::kOk) return;
   st->accepted++;
   std::string re;
-  EncodeContext(m.tables, m.ctx, &re);
+  EncodeContext(m.tables, m.ctx, &re, m.write_gen, m.folded_gen);
   ASSERT_EQ(re, in) << "accepted CONTEXT is not canonical";
   if (c.objects.empty()) return;
   CrdtObject target;
@@ -284,7 +295,7 @@ TEST(CrdtFuzzTest, MutatedEncodingsAreRejectedOrSafe) {
   // Pure random inputs behind a valid header.
   for (uint64_t i = 0; i < iters / 10; ++i) {
     std::string s = "GMCD";
-    s.push_back(1);
+    s.push_back(2);
     s.push_back(static_cast<char>(rng() % 3));
     s.push_back(static_cast<char>(rng() % 6));
     s.push_back(static_cast<char>(rng() % 2));

@@ -48,6 +48,7 @@ class Canon {
     }
   }
   void UseCounter(const CounterState& c) {
+    if (c.folded.active && c.folded.reset_gen > 0) UseDot(c.folded.rdot);
     for (const auto& [w, s] : c.slots) UseWriter(w);
     for (const auto& [w, b] : c.bases) {
       UseWriter(w);
@@ -70,10 +71,10 @@ class Canon {
     }
   }
   void UsePeers(const PeerMap& pm) {
-    for (const auto& [s, c] : pm) {
-      if (c.Empty()) continue;
+    for (const auto& [s, p] : pm) {
+      if (p.Empty()) continue;
       UseSite(s);
-      UseCtx(c);
+      UseCtx(p.ctx);
     }
   }
 
@@ -94,6 +95,7 @@ class Canon {
     std::sort(ws.begin(), ws.end(), [&](uint32_t a, uint32_t b) {
       uint32_t sa = site_map_[t_.Writer(a).site], sb = site_map_[t_.Writer(b).site];
       if (sa != sb) return sa < sb;
+      if (t_.Writer(a).gen != t_.Writer(b).gen) return t_.Writer(a).gen < t_.Writer(b).gen;
       return t_.Writer(a).wid < t_.Writer(b).wid;
     });
     writer_map_.assign(wused_.size(), kNone32);
@@ -111,6 +113,7 @@ class Canon {
     AppendVarint(out, writer_order_.size());
     for (uint32_t w : writer_order_) {
       AppendVarint(out, site_map_[t_.Writer(w).site]);
+      AppendVarint(out, t_.Writer(w).gen);
       AppendU64(out, t_.Writer(w).wid);
     }
   }
@@ -155,15 +158,16 @@ class Canon {
   }
 
   void EmitPeers(std::string* out, const PeerMap& pm) const {
-    std::vector<std::pair<uint32_t, const CausalContext*>> v;
-    for (const auto& [s, c] : pm) {
-      if (!c.Empty()) v.emplace_back(S(s), &c);
+    std::vector<std::pair<uint32_t, const PeerEntry*>> v;
+    for (const auto& [s, p] : pm) {
+      if (!p.Empty()) v.emplace_back(S(s), &p);
     }
     std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     AppendVarint(out, v.size());
-    for (const auto& [cs, c] : v) {
+    for (const auto& [cs, p] : v) {
       AppendVarint(out, cs);
-      EmitCtx(out, *c);
+      AppendVarint(out, p->write_gen);
+      EmitCtx(out, p->ctx);
     }
   }
 
@@ -181,6 +185,19 @@ class Canon {
   }
 
   void EmitCounter(std::string* out, const CounterState& c) const {
+    if (!c.folded.active) {
+      AppendU8(out, 0);
+    } else if (c.folded.reset_gen > 0) {
+      AppendU8(out, 0x05);  // active | has_reset
+      AppendVarint(out, c.folded.reset_gen);
+      EmitDot(out, c.folded.rdot);
+    } else {
+      bool neg = c.folded.value < 0;
+      UInt128 mag = neg ? static_cast<UInt128>(-(c.folded.value + 1)) + 1 : static_cast<UInt128>(c.folded.value);
+      AppendU8(out, neg ? 0x03 : 0x01);  // active | (negative)
+      AppendVarint(out, static_cast<uint64_t>(mag));
+      AppendVarint(out, static_cast<uint64_t>(mag >> 64));
+    }
     std::vector<std::pair<uint32_t, const CounterSlot*>> slots;
     for (const auto& [w, s] : c.slots) slots.emplace_back(W(w), &s);
     std::sort(slots.begin(), slots.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -354,14 +371,19 @@ bool ReadTables(Reader* r, WriterTable* t, Refs* refs) {
     prev = name;
   }
   uint64_t nw = 0;
-  if (!r->Count(&nw, 9) || nw > kMaxWriters) return false;
-  uint64_t prev_site = 0, prev_wid = 0;
+  if (!r->Count(&nw, 10) || nw > kMaxWriters) return false;
+  uint64_t prev_site = 0, prev_gen = 0, prev_wid = 0;
   for (uint64_t i = 0; i < nw; ++i) {
-    uint64_t site = 0, wid = 0;
-    if (!r->Varint(&site) || site >= ns || !r->U64(&wid)) return false;
-    if (i > 0 && !(prev_site < site || (prev_site == site && prev_wid < wid))) return false;
-    t->InternWriter(t->SiteName(static_cast<uint32_t>(site)), wid);
+    uint64_t site = 0, gen = 0, wid = 0;
+    if (!r->Varint(&site) || site >= ns || !r->Varint(&gen) || !r->U64(&wid)) return false;
+    if (i > 0) {
+      bool asc = (prev_site < site) || (prev_site == site && prev_gen < gen) ||
+                 (prev_site == site && prev_gen == gen && prev_wid < wid);
+      if (!asc) return false;
+    }
+    t->InternWriter(t->SiteName(static_cast<uint32_t>(site)), gen, wid);
     prev_site = site;
+    prev_gen = gen;
     prev_wid = wid;
   }
   refs->t = t;
@@ -422,16 +444,17 @@ bool ReadDots(Reader* r, Refs* refs, DotList* out) {
 
 bool ReadPeers(Reader* r, Refs* refs, PeerMap* out) {
   uint64_t m = 0;
-  if (!r->Count(&m, 6)) return false;
+  if (!r->Count(&m, 3)) return false;
   uint64_t prev = 0;
   for (uint64_t i = 0; i < m; ++i) {
-    uint64_t s = 0;
-    if (!r->Varint(&s) || s >= refs->sites.size()) return false;
+    uint64_t s = 0, wg = 0;
+    if (!r->Varint(&s) || s >= refs->sites.size() || !r->Varint(&wg)) return false;
     if (i > 0 && s <= prev) return false;
     CausalContext c;
-    if (!ReadCtx(r, refs, &c) || c.Empty()) return false;
+    if (!ReadCtx(r, refs, &c)) return false;
+    if (wg == 0 && c.Empty()) return false;
     refs->sites[s] = true;
-    out->emplace(static_cast<uint32_t>(s), std::move(c));
+    out->emplace(static_cast<uint32_t>(s), PeerEntry{std::move(c), wg});
     prev = s;
   }
   return true;
@@ -454,6 +477,33 @@ bool ReadTombstones(Reader* r, Refs* refs, TombstoneMap* out) {
 }
 
 bool ReadCounter(Reader* r, Refs* refs, CounterState* out) {
+  uint8_t flags = 0;
+  if (!r->Byte(&flags)) return false;
+  if (flags != 0) {
+    if ((flags & 0x01) == 0 || (flags & ~0x07) != 0) return false;
+    out->folded.active = true;
+    if (flags & 0x04) {
+      if ((flags & 0x02) != 0) return false;
+      if (!r->Varint(&out->folded.reset_gen) || out->folded.reset_gen == 0) return false;
+      if (!ReadDot(r, refs, &out->folded.rdot)) return false;
+      out->folded.value = 0;
+    } else {
+      uint64_t lo = 0, hi = 0;
+      if (!r->Varint(&lo) || !r->Varint(&hi)) return false;
+      constexpr uint64_t kSignBit = uint64_t{1} << 63;
+      const bool neg = (flags & 0x02) != 0;
+      if (neg) {
+        if ((lo == 0 && hi == 0) || hi > kSignBit || (hi == kSignBit && lo != 0)) return false;
+        UInt128 mag = (static_cast<UInt128>(hi) << 64) | lo;
+        out->folded.value = static_cast<Int128>(UInt128{0} - mag);
+      } else {
+        if (hi >= kSignBit) return false;
+        UInt128 mag = (static_cast<UInt128>(hi) << 64) | lo;
+        out->folded.value = static_cast<Int128>(mag);
+      }
+      out->folded.reset_gen = 0;
+    }
+  }
   uint64_t s = 0;
   if (!r->Count(&s, 5)) return false;
   uint64_t prev = 0;
@@ -527,7 +577,7 @@ bool ReadPayload(Reader* r, Refs* refs, CrdtState* st) {
   if (RegisterState* rs = st->Reg()) return ReadRegs(r, refs, &rs->entries, 0);
   if (MapState* m = st->Map()) {
     uint64_t f = 0;
-    if (!r->Count(&f, 4)) return false;
+    if (!r->Count(&f, 5)) return false;
     std::string_view prev;
     for (uint64_t i = 0; i < f; ++i) {
       std::string_view field;
@@ -554,8 +604,12 @@ bool ReadPayload(Reader* r, Refs* refs, CrdtState* st) {
   return false;
 }
 
+bool ValidGenPair(uint64_t write_gen, uint64_t folded_gen) {
+  return folded_gen == 0 || (folded_gen < UINT64_MAX && write_gen >= folded_gen + 1);
+}
+
 // Semantic rules: every store, slot, offset and tombstone-event dot is in `domain`; removed
-// dots are not stored.
+// dots are not stored; folded counters and counter slots respect `folded_gen`.
 bool CheckDomain(const CrdtState& st, const CausalContext& domain) {
   std::vector<Dot> store;
   st.CollectStoreDots(&store);
@@ -564,10 +618,20 @@ bool CheckDomain(const CrdtState& st, const CausalContext& domain) {
   }
   std::sort(store.begin(), store.end());
   auto counter_ok = [&](const CounterState& c) {
+    if (c.folded.active) {
+      if (st.folded_gen == 0) return false;
+      if (c.folded.reset_gen > 0) {
+        if (c.folded.reset_gen != st.folded_gen) return false;
+        if (!domain.Contains(c.folded.rdot)) return false;
+        if (st.tables.Writer(c.folded.rdot.writer).gen < st.folded_gen + 1) return false;
+      }
+    }
     for (const auto& [w, s] : c.slots) {
+      if (st.tables.Writer(w).gen < st.folded_gen) return false;
       if (!domain.Contains(w, s.t)) return false;
     }
     for (const auto& [w, b] : c.bases) {
+      if (st.tables.Writer(w).gen < st.folded_gen) return false;
       if (!domain.Contains(b.rdot)) return false;
     }
     return true;
@@ -669,6 +733,8 @@ void EncodeState(const CrdtObject& obj, std::string* out) {
   AppendHeader(out, EncKind::kState, obj.type, 0);
   c.EmitTables(out);
   AppendU64(out, obj.binding);
+  AppendVarint(out, obj.write_gen);
+  AppendVarint(out, obj.folded_gen);
   c.EmitCtx(out, obj.ctx);
   c.EmitCtx(out, obj.gc_floor);
   c.EmitPeers(out, obj.peers);
@@ -691,6 +757,8 @@ void EncodeDelta(const Delta& d, std::string* out) {
   AppendHeader(out, EncKind::kDelta, st.type, d.full ? kFlagFull : 0);
   c.EmitTables(out);
   AppendVarint(out, d.origin >= 0 ? static_cast<uint64_t>(c.S(static_cast<uint32_t>(d.origin))) + 1 : 0);
+  AppendVarint(out, st.write_gen);
+  AppendVarint(out, st.folded_gen);
   c.EmitCtx(out, d.full ? CausalContext() : d.base);
   c.EmitCtx(out, st.ctx);
   if (d.full) c.EmitCtx(out, st.gc_floor);
@@ -699,13 +767,16 @@ void EncodeDelta(const Delta& d, std::string* out) {
   c.EmitPayload(out, st);
 }
 
-void EncodeContext(const WriterTable& tables, const CausalContext& ctx, std::string* out) {
+void EncodeContext(const WriterTable& tables, const CausalContext& ctx, std::string* out, uint64_t write_gen,
+                   uint64_t folded_gen) {
   out->clear();
   Canon c(tables);
   c.UseCtx(ctx);
   c.Build();
   AppendHeader(out, EncKind::kContext, CrdtType::kNone, 0);
   c.EmitTables(out);
+  AppendVarint(out, write_gen);
+  AppendVarint(out, folded_gen);
   c.EmitCtx(out, ctx);
 }
 
@@ -725,6 +796,8 @@ CrdtErr DecodeState(std::string_view data, CrdtObject* out) {
   Refs refs;
   if (!ReadTables(&r, &out->tables, &refs)) return CrdtErr::kInvalidPayload;
   if (!r.U64(&out->binding)) return CrdtErr::kInvalidPayload;
+  if (!r.Varint(&out->write_gen) || !r.Varint(&out->folded_gen)) return CrdtErr::kInvalidPayload;
+  if (!ValidGenPair(out->write_gen, out->folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->ctx)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->gc_floor)) return CrdtErr::kInvalidPayload;
   if (!ReadPeers(&r, &refs, &out->peers)) return CrdtErr::kInvalidPayload;
@@ -755,6 +828,8 @@ CrdtErr DecodeDelta(std::string_view data, Delta* out) {
   if (!r.Varint(&origin_plus_1) || origin_plus_1 > refs.sites.size()) return CrdtErr::kInvalidPayload;
   out->origin = static_cast<int64_t>(origin_plus_1) - 1;
   if (out->origin >= 0) refs.sites[static_cast<size_t>(out->origin)] = true;
+  if (!r.Varint(&st.write_gen) || !r.Varint(&st.folded_gen)) return CrdtErr::kInvalidPayload;
+  if (!ValidGenPair(st.write_gen, st.folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->base)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &st.ctx)) return CrdtErr::kInvalidPayload;
   if (out->full && !ReadCtx(&r, &refs, &st.gc_floor)) return CrdtErr::kInvalidPayload;
@@ -789,6 +864,8 @@ CrdtErr DecodeContext(std::string_view data, ContextMsg* out) {
   if (kind != EncKind::kContext || type != 0 || flags != 0) return CrdtErr::kInvalidPayload;
   Refs refs;
   if (!ReadTables(&r, &out->tables, &refs)) return CrdtErr::kInvalidPayload;
+  if (!r.Varint(&out->write_gen) || !r.Varint(&out->folded_gen)) return CrdtErr::kInvalidPayload;
+  if (!ValidGenPair(out->write_gen, out->folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->ctx)) return CrdtErr::kInvalidPayload;
   if (r.Remaining() != 0) return CrdtErr::kInvalidPayload;
   if (!refs.All()) return CrdtErr::kInvalidPayload;
@@ -818,6 +895,7 @@ std::string ConvergenceDigestHex(const CrdtState& st) {
   c.Build();
   std::string buf;
   AppendU8(&buf, static_cast<uint8_t>(st.type));
+  AppendVarint(&buf, st.folded_gen);
   c.EmitTables(&buf);
   c.EmitCtx(&buf, st.ctx);
   c.EmitPayload(&buf, st);

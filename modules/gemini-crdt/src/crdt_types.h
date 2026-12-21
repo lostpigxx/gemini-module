@@ -57,6 +57,7 @@ struct Dot {
 
 struct WriterId {
   uint32_t site = 0;
+  uint64_t gen = 0;
   uint64_t wid = 0;
 };
 

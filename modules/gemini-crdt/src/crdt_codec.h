@@ -10,7 +10,7 @@
 
 namespace gemini_crdt {
 
-inline constexpr uint8_t kCodecVersion = 1;
+inline constexpr uint8_t kCodecVersion = 2;
 
 enum class EncKind : uint8_t {
   kState = 0,    // RDB and CRDT.LOADCHUNK
@@ -23,7 +23,8 @@ inline constexpr uint8_t kFlagFull = 0x01;
 // Canonical encodings (design section 6). The same object always encodes to the same bytes.
 void EncodeState(const CrdtObject& obj, std::string* out);
 void EncodeDelta(const Delta& delta, std::string* out);
-void EncodeContext(const WriterTable& tables, const CausalContext& ctx, std::string* out);
+void EncodeContext(const WriterTable& tables, const CausalContext& ctx, std::string* out, uint64_t write_gen = 0,
+                   uint64_t folded_gen = 0);
 
 // Decoders validate every rule of design section 6.4 and leave `out` unspecified on error.
 CrdtErr DecodeState(std::string_view data, CrdtObject* out);

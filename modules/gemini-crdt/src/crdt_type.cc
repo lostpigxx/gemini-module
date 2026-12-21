@@ -84,6 +84,9 @@ void AofRewriteCrdt(RedisModuleIO* aof, RedisModuleString* key, void* value) {
 void FreeCrdt(void* value) {
   if (!value) return;
   auto* obj = static_cast<CrdtObject*>(value);
+  if (obj->write_gen > 0 && obj->binding != 0) {
+    GetCrdtProcessState().RememberWriteGen(obj->binding, obj->write_gen);
+  }
   obj->~CrdtObject();
   RMFree(obj);
 }

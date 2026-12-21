@@ -138,6 +138,8 @@ void InfoFunc(RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
   add("full_deltas_served", m.full_deltas_served);
   add("tombstones_collected", m.tombstones_collected);
   add("tombstone_cap_compactions", m.tombstone_cap_compactions);
+  add("writers_reclaimed", m.writers_reclaimed);
+  add("writer_compactions", m.writer_compactions);
   add("clock_drift_clamps", m.clock_drift_clamps);
   add("dot_conflicts", m.dot_conflicts);
   add("loadchunks_executed", m.loadchunks_executed);
@@ -185,6 +187,19 @@ int RegisterConfigs(RedisModuleCtx* ctx) {
           },
           [](const char*, long long val, void*, RedisModuleString**) -> int {
             GetCrdtConfig().max_tombstones.store(static_cast<uint64_t>(val), std::memory_order_relaxed);
+            return REDISMODULE_OK;
+          },
+          nullptr, nullptr) != REDISMODULE_OK) {
+    return REDISMODULE_ERR;
+  }
+  if (RedisModule_RegisterNumericConfig(
+          ctx, "writer-compact-threshold", kDefaultWriterCompactThreshold, REDISMODULE_CONFIG_DEFAULT, 0,
+          kMaxWriterCompactThreshold,
+          [](const char*, void*) -> long long {
+            return static_cast<long long>(GetCrdtConfig().writer_compact_threshold.load(std::memory_order_relaxed));
+          },
+          [](const char*, long long val, void*, RedisModuleString**) -> int {
+            GetCrdtConfig().writer_compact_threshold.store(static_cast<uint64_t>(val), std::memory_order_relaxed);
             return REDISMODULE_OK;
           },
           nullptr, nullptr) != REDISMODULE_OK) {

@@ -278,9 +278,9 @@ def _put_varint(out, v):
 
 
 def decode_context(data):
-    """CONTEXT bytes -> {(site, wid): [(lo, hi), ...]} with (lo, hi] intervals."""
-    if data[:4] != b"GMCD" or data[4] != 1 or data[5] != 2:
-        raise ValueError("not a CONTEXT encoding")
+    """GMCD v2 CONTEXT bytes -> (write_gen, folded_gen, {(site, gen, wid): [(lo, hi), ...]})."""
+    if len(data) < 8 or data[:4] != b"GMCD" or data[4] != 2 or data[5] != 2:
+        raise ValueError("not a GMCD v2 CONTEXT encoding")
     pos = 8
     ns, pos = _varint(data, pos)
     sites = []
@@ -292,9 +292,12 @@ def decode_context(data):
     writers = []
     for _ in range(nw):
         s, pos = _varint(data, pos)
+        gen, pos = _varint(data, pos)
         wid = int.from_bytes(data[pos:pos + 8], "little")
         pos += 8
-        writers.append((sites[s], wid))
+        writers.append((sites[s], gen, wid))
+    write_gen, pos = _varint(data, pos)
+    folded_gen, pos = _varint(data, pos)
     m, pos = _varint(data, pos)
     ctx = {}
     for _ in range(m):
@@ -306,7 +309,7 @@ def decode_context(data):
             hi, pos = _varint(data, pos)
             ivs.append((lo, hi))
         ctx[writers[w]] = ivs
-    return ctx
+    return write_gen, folded_gen, ctx
 
 
 def intervals_include(a, b):
@@ -320,23 +323,33 @@ def intervals_include(a, b):
     return True
 
 
-def context_includes(a, b):
-    """True when decoded CONTEXT `a` covers every dot in decoded CONTEXT `b`."""
-    for w, ivs in b.items():
+def context_includes(remote, local):
+    """True when decoded CONTEXT `remote` covers every dot and generation watermark in `local`."""
+    r_wg, r_fg, r_ctx = remote
+    l_wg, l_fg, l_ctx = local
+    if r_wg < l_wg or r_fg < l_fg:
+        return False
+    for w, ivs in l_ctx.items():
         if not ivs:
             continue
-        a_ivs = a.get(w)
+        if w[1] < r_fg and w not in r_ctx:
+            continue
+        a_ivs = r_ctx.get(w)
         if not a_ivs or not intervals_include(a_ivs, ivs):
             return False
+    if l_fg > 0:
+        for w in r_ctx:
+            if w[1] < l_fg and w not in l_ctx:
+                return False
     return True
 
 
-def encode_context(ctx):
+def encode_context(ctx, write_gen=0, folded_gen=0):
     ctx = {w: ivs for w, ivs in ctx.items() if ivs}
     sites = sorted({w[0] for w in ctx})
     site_index = {s: i for i, s in enumerate(sites)}
-    writers = sorted(ctx, key=lambda w: (site_index[w[0]], w[1]))
-    out = bytearray(b"GMCD\x01\x02\x00\x00")
+    writers = sorted(ctx, key=lambda w: (site_index[w[0]], w[1], w[2]))
+    out = bytearray(b"GMCD\x02\x02\x00\x00")
     _put_varint(out, len(sites))
     for s in sites:
         _put_varint(out, len(s))
@@ -344,7 +357,10 @@ def encode_context(ctx):
     _put_varint(out, len(writers))
     for w in writers:
         _put_varint(out, site_index[w[0]])
-        out += w[1].to_bytes(8, "little")
+        _put_varint(out, w[1])
+        out += w[2].to_bytes(8, "little")
+    _put_varint(out, write_gen)
+    _put_varint(out, folded_gen)
     _put_varint(out, len(writers))
     for i, w in enumerate(writers):
         _put_varint(out, i)
@@ -867,7 +883,7 @@ def cmd_gc_floor(args):
         ctxs = []
         for c in conns:
             raw = c.execute(key, "CRDT.CONTEXT", key)
-            ctxs.append(decode_context(raw) if raw is not None else {})
+            ctxs.append(decode_context(raw)[2] if raw is not None else {})
         floor = intersect_contexts(ctxs)
         if not floor:
             continue
