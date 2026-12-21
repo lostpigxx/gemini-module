@@ -153,10 +153,16 @@ TEST_F(CrdtRdbTest, CopyKeepsBindingDropsOwnAndIsIsolated) {
 }
 
 TEST_F(CrdtRdbTest, MemUsageAndFreeEffort) {
+  auto expected_effort = [](const CrdtObject* v) {
+    size_t e = v->EntriesCount() + v->tombstones.size() + v->ctx.WriterCount() + v->peers.size() + 1;
+    if (const CounterState* c = v->Counter()) e += c->slots.size() + c->bases.size();
+    if (const MapState* m = v->Map()) e += m->fields.size();
+    return e;
+  };
   for (CrdtObject* v : SampleValues()) {
     size_t mem = CrdtMemUsage2(nullptr, v, 0);
     EXPECT_GT(mem, sizeof(CrdtObject));
-    EXPECT_EQ(FreeEffortCrdt2(nullptr, v), v->EntriesCount() + v->tombstones.size() + 1);
+    EXPECT_EQ(FreeEffortCrdt2(nullptr, v), expected_effort(v));
     FreeCrdt(v);
   }
   Node s("dc1", CrdtType::kSet, 1);
@@ -167,11 +173,31 @@ TEST_F(CrdtRdbTest, MemUsageAndFreeEffort) {
   for (const auto& m : many) (void)s.Add({m});
   CrdtObject* big = ToModuleValue(*s.obj);
   EXPECT_GT(CrdtMemUsage2(nullptr, big, 0), CrdtMemUsage2(nullptr, small, 0) + 1000 * 16);
-  EXPECT_EQ(FreeEffortCrdt2(nullptr, big), 1002u);
+  EXPECT_EQ(FreeEffortCrdt2(nullptr, big), expected_effort(big));
   EXPECT_EQ(CrdtMemUsage2(nullptr, nullptr, 0), 0u);
   EXPECT_EQ(DefragCrdt(nullptr, nullptr, nullptr), 0);
   FreeCrdt(small);
   FreeCrdt(big);
+}
+
+TEST_F(CrdtRdbTest, UnlinkRecordsWriteGenAndDestroyDoesNotPoison) {
+  auto& ps = GetCrdtProcessState();
+  uint64_t b_unlink = KeyBinding(0, "unlink_gen_key");
+  CrdtObject* v1 = NewCrdtObject(CrdtType::kCounter);
+  v1->binding = b_unlink;
+  v1->write_gen = 7;
+  EXPECT_EQ(ps.RecallWriteGen(b_unlink), 0u);
+  UnlinkCrdt2(nullptr, v1);
+  EXPECT_EQ(ps.RecallWriteGen(b_unlink), 7u);
+  DestroyCrdtObject(v1);
+
+  // DestroyCrdtObject (used on error/discard paths) must not pollute RememberWriteGen.
+  uint64_t b_discard = KeyBinding(0, "discard_gen_key");
+  CrdtObject* v2 = NewCrdtObject(CrdtType::kCounter);
+  v2->binding = b_discard;
+  v2->write_gen = 99;
+  DestroyCrdtObject(v2);
+  EXPECT_EQ(ps.RecallWriteGen(b_discard), 0u);
 }
 
 TEST_F(CrdtRdbTest, AofRewriteSingleChunk) {

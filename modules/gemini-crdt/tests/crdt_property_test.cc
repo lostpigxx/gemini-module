@@ -314,6 +314,7 @@ class Sim {
     e.epoch = n.epoch;
     e.now_ms = Now(n);
     e.clock = &n.clock;
+    e.min_write_gen = n.remembered_wg;
     e.random_wid = [this]() { return rng_(); };
     return e;
   }
@@ -612,6 +613,12 @@ class Sim {
       to.primary.obj = std::make_unique<CrdtObject>();
       if (DecodeState(bytes, to.primary.obj.get()) != CrdtErr::kOk) return Fail("migrate: undecodable state");
       to.primary.known = from.primary.known;
+      if (from.primary.remembered_wg > to.primary.remembered_wg) {
+        to.primary.remembered_wg = from.primary.remembered_wg;
+      }
+      if (to.primary.obj->write_gen > to.primary.remembered_wg) {
+        to.primary.remembered_wg = to.primary.obj->write_gen;
+      }
       from.primary.obj.reset();
       from.primary.known.clear();
       Replicate(from, CmdKind::kDel, "");
@@ -635,7 +642,7 @@ class Sim {
     bool created = !n.obj;
     if (created) n.obj = std::make_unique<CrdtObject>(CrdtType::kNone);
     MergeStats st;
-    CrdtErr e = n.obj->Merge(d, &st);
+    CrdtErr e = n.obj->MergeExternal(d, n.epoch, &st);
     if (e != CrdtErr::kOk) {
       if (created) n.obj.reset();
       if (e == CrdtErr::kStale) stale_rejections++;
@@ -775,6 +782,12 @@ class Sim {
   ContextMsg SubsetContext(const CrdtObject& o) {
     CausalContext sub;
     for (const auto& [w, list] : o.ctx.Writers()) {
+      // Writers with gen < folded_gen are retained live writers; omitting them from a context with
+      // the same folded_gen signals "reclaimed", not "unseen".
+      if (o.tables.Writer(w).gen < o.folded_gen) {
+        sub.SetWriterList(w, list);
+        continue;
+      }
       if (P(30)) continue;
       IntervalList l;
       for (const Interval& iv : list) {
@@ -1303,6 +1316,63 @@ TEST(CrdtPropertyTest, WriterReclamationKeepsWritersBoundedUnderRestarts) {
       EXPECT_EQ(hits, Int128ToString(expected_counter));
     }
   }
+}
+
+TEST(CrdtPropertyTest, V2RandomizedCrossGenFoldingSatisfiesP1toP10) {
+  // Exercises mixed folded_gen (0/1/2/3) with concurrent writes, CLEAR, MAP.DEL/SET,
+  // failovers, partitions, P1-P4 lattice checks, P5-P6 delta equivalence, and P9-P10 convergence.
+  const uint64_t seed = EnvU64("CRDT_PROPERTY_SEED", 20261221);
+  const CrdtType types[] = {CrdtType::kCounter, CrdtType::kMap, CrdtType::kSet, CrdtType::kLww, CrdtType::kMvReg};
+  uint64_t total_folds = 0, total_reclaimed = 0;
+  for (uint64_t it = 0; it < 35; ++it) {
+    std::mt19937_64 cfg(seed * 999983 + it);
+    CrdtType type = types[it % 5];
+    Sim sim(cfg(), type, 3, 1, /*auto_gc=*/true, /*drift_ms=*/200);
+    // Run 4 waves: write + partial sync + partition/failover + stabilize & fold across generations.
+    for (int wave = 0; wave < 4 && !sim.failed; ++wave) {
+      for (int i = 0; i < 18 && !sim.failed; ++i) {
+        int s = static_cast<int>(cfg() % 3);
+        sim.LocalWrite(s);
+        if (i % 3 == 0) sim.Sync(s, (s + 1) % 3);
+        if (i % 5 == 0) sim.CheckLattice();
+        if (i % 6 == 0) sim.CheckDeltaEquivalence(s, (s + 2) % 3);
+      }
+      // Stabilize replicas & sites so SafeCompact can advance & fold a full generation.
+      for (int phase = 0; phase < 3 && !sim.failed; ++phase) {
+        for (int s = 0; s < 3; ++s) {
+          sim.ReplicationProgress(s);
+          sim.ReplicationProgress(s);
+          sim.ReplicationProgress(s);
+        }
+        for (int a = 0; a < 3; ++a) {
+          for (int b = 0; b < 3; ++b) {
+            if (a != b) sim.Sync(a, b);
+          }
+        }
+        // Flush persisted snapshots to current write_gen so SafeCompact's history guard allows folding.
+        for (int s = 0; s < 3; ++s) {
+          for (int p = 0; p < 6; ++p) sim.LocalWrite(s);
+          sim.ReplicationProgress(s);
+          for (int a = 0; a < 3; ++a) {
+            if (a != s) sim.Sync(s, a);
+          }
+        }
+        sim.SafeCompact(wave % 3);
+        sim.CheckLattice();
+        sim.CheckNodes();
+      }
+    }
+    if (!sim.failed) sim.Converge();
+    ASSERT_FALSE(sim.failed) << "V2 fold iter=" << it << " type=" << CrdtTypeName(type) << "\n"
+                             << sim.failure << "\nlast operations:\n"
+                             << Tail(sim.log, 40);
+    total_folds += sim.folds;
+    total_reclaimed += sim.writers_reclaimed;
+  }
+  EXPECT_GT(total_folds, 20u);
+  EXPECT_GT(total_reclaimed, 20u);
+  std::printf("[ v2-fold ] seed=%llu folds=%llu reclaimed=%llu\n", static_cast<unsigned long long>(seed),
+              static_cast<unsigned long long>(total_folds), static_cast<unsigned long long>(total_reclaimed));
 }
 
 }  // namespace

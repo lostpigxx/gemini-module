@@ -102,11 +102,14 @@ CrdtProcessState& GetCrdtProcessState();
 CrdtModuleMetrics& GetCrdtMetrics();
 
 CrdtObject* NewCrdtObject(CrdtType type);
+// Destroys a CrdtObject without recording remembered write_gen (use for error/discard paths).
+void DestroyCrdtObject(CrdtObject* obj);
 
 void* RdbLoadCrdt(RedisModuleIO* rdb, int encver);
 void RdbSaveCrdt(RedisModuleIO* rdb, void* value);
 void AofRewriteCrdt(RedisModuleIO* aof, RedisModuleString* key, void* value);
 void FreeCrdt(void* value);
+void UnlinkCrdt2(RedisModuleKeyOptCtx* ctx, const void* value);
 size_t CrdtMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
 void DigestCrdt(RedisModuleDigest* md, void* value);
 void* CopyCrdt2(RedisModuleKeyOptCtx* ctx, const void* value);

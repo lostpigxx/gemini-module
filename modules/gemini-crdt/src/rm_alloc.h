@@ -49,8 +49,16 @@ inline void RMFree(void* p) { RedisModule_Free(p); }
 namespace gemini_crdt {
 
 // Routes STL container memory through RedisModule_Alloc so that CRDT state is accounted in used_memory.
+// On 64-bit macOS/Linux (system malloc & jemalloc), allocations >= 16 bytes are 16-byte aligned
+// (__STDCPP_DEFAULT_NEW_ALIGNMENT__), which covers __int128_t (FoldedCounter) even where max_align_t is 8.
+inline constexpr size_t kRmMaxAlign =
+    alignof(std::max_align_t) > size_t{__STDCPP_DEFAULT_NEW_ALIGNMENT__}
+        ? alignof(std::max_align_t)
+        : size_t{__STDCPP_DEFAULT_NEW_ALIGNMENT__};
+
 template <typename T>
 struct RmAllocator {
+  static_assert(alignof(T) <= kRmMaxAlign, "RmAllocator does not support over-aligned types");
   using value_type = T;
 
   RmAllocator() noexcept = default;
@@ -94,6 +102,7 @@ using RmString = std::basic_string<char, std::char_traits<char>, RmAllocator<cha
 template <typename T, size_t InlineCap = 1>
 class RmSmallVec {
   static_assert(std::is_trivially_copyable_v<T>, "RmSmallVec requires trivially copyable T");
+  static_assert(alignof(T) <= kRmMaxAlign, "RmSmallVec does not support over-aligned types");
   static_assert(InlineCap >= 1, "InlineCap must be at least 1");
 
  public:
@@ -184,10 +193,19 @@ class RmSmallVec {
 
   void reserve(size_t n) {
     if (n <= cap_) return;
-    if (n > std::numeric_limits<uint32_t>::max() || n > std::numeric_limits<size_t>::max() / sizeof(T)) std::abort();
+    constexpr size_t kMaxCap =
+        std::min<size_t>(std::numeric_limits<uint32_t>::max(), std::numeric_limits<size_t>::max() / sizeof(T));
+    if (n > kMaxCap) std::abort();
     size_t new_cap = cap_;
-    while (new_cap < n) new_cap = new_cap < 4 ? 4 : new_cap * 2;
-    if (new_cap > std::numeric_limits<size_t>::max() / sizeof(T)) new_cap = n;
+    while (new_cap < n) {
+      if (new_cap < 4) {
+        new_cap = 4;
+      } else if (new_cap > kMaxCap / 2) {
+        new_cap = kMaxCap;
+      } else {
+        new_cap *= 2;
+      }
+    }
     T* p = static_cast<T*>(RMAlloc(new_cap * sizeof(T)));
     if (!p) std::abort();
     if (size_ > 0) std::memcpy(p, data_, size_ * sizeof(T));
@@ -197,15 +215,17 @@ class RmSmallVec {
   }
 
   void push_back(const T& v) {
+    T copy = v;
     if (size_ == cap_) reserve(static_cast<size_t>(cap_) + 1);
-    data_[size_++] = v;
+    data_[size_++] = copy;
   }
 
   iterator insert(const_iterator pos, const T& v) {
+    T copy = v;
     size_t idx = static_cast<size_t>(pos - data_);
     if (size_ == cap_) reserve(static_cast<size_t>(cap_) + 1);
     if (idx < size_) std::memmove(data_ + idx + 1, data_ + idx, (size_ - idx) * sizeof(T));
-    data_[idx] = v;
+    data_[idx] = copy;
     ++size_;
     return data_ + idx;
   }

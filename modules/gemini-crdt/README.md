@@ -125,6 +125,18 @@ synchronization commands only to the syncer user.
   and leaves the key unchanged.
 - Members and map fields are limited to 64 KiB, values to 16 MiB.
 
+## Writer reclamation (`CRDT.COMPACT`) operational notes
+
+Two-phase generation folding (`CRDT.COMPACT` and `GeminiCRDT.writer-compact-threshold`) relies on the
+same known-site membership model as `CRDT.GC`:
+
+- Ensure all active sites for a key have synchronized at least once (so every site appears in `peers`)
+  before enabling low `writer-compact-threshold` values or invoking `CRDT.COMPACT`, otherwise a site that
+  has never synced the key could still write in an older generation while another site folds it.
+- Ensure `CRDT.COMPACT key ADVANCE <g>` is durably replicated/persisted before folding `g - 1` so a
+  crash/failover cannot roll a node's `write_gen` backwards below `folded_gen + 1`.
+- Use `CRDT.COMPACT key FORCE` only when permanently decommissioning an unreachable peer site.
+
 ## Benchmarks (`crdt_bench`)
 
 Measured on Apple Silicon (`Darwin arm64`, Release `-O2`, `GMCD` v2, `bash ci/run_benchmarks.sh crdt`):

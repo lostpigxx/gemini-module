@@ -51,6 +51,24 @@ const RegEntry* LwwWinner(const WriterTable& tables, const RmVector<RegEntry>& r
   return best;
 }
 
+// Saturating signed 128-bit addition to avoid UB at INT128_MIN / INT128_MAX.
+Int128 SaturatingAdd128(Int128 a, Int128 b) {
+  constexpr Int128 kMin128 = static_cast<Int128>(UInt128{1} << 127);
+  constexpr Int128 kMax128 = static_cast<Int128>((UInt128{1} << 127) - 1);
+  if (b > 0 && a > kMax128 - b) return kMax128;
+  if (b < 0 && a < kMin128 - b) return kMin128;
+  return a + b;
+}
+
+// Generation-first total order for counter reset dots: ensures higher-generation resets always
+// dominate lower-generation resets so gen >= F+1 filtering is a semilattice homomorphism (P2).
+bool ResetDotLess(const WriterTable& tables, const Dot& a, const Dot& b) {
+  uint64_t ga = tables.Writer(a.writer).gen;
+  uint64_t gb = tables.Writer(b.writer).gen;
+  if (ga != gb) return ga < gb;
+  return tables.CanonDotLess(a, b);
+}
+
 // Merges `src` counter (at folded_gen `src_fg`, writer indices mapped through `wmap` where
 // kNoIndex means reclaimed/ignored) into `dst` (at folded_gen `dst_fg`), producing a counter
 // valid at `new_fg = max(dst_fg, src_fg)`.
@@ -62,7 +80,7 @@ bool MergeCounterV2(const WriterTable& tables, CounterState* dst, uint64_t dst_f
 
   auto record_future_reset = [&](bool* has, Dot* best, const Dot& r) {
     if (tables.Writer(r.writer).gen < new_fg + 1) return;
-    if (!*has || tables.CanonDotLess(*best, r)) {
+    if (!*has || ResetDotLess(tables, *best, r)) {
       *has = true;
       *best = r;
     }
@@ -76,7 +94,7 @@ bool MergeCounterV2(const WriterTable& tables, CounterState* dst, uint64_t dst_f
         dst->folded = sf;
         changed = true;
       } else if (dst->folded.reset_gen > 0 && sf.reset_gen > 0) {
-        if (tables.CanonDotLess(dst->folded.rdot, sf.rdot)) {
+        if (ResetDotLess(tables, dst->folded.rdot, sf.rdot)) {
           dst->folded.rdot = sf.rdot;
           changed = true;
         }
@@ -118,11 +136,12 @@ bool MergeCounterV2(const WriterTable& tables, CounterState* dst, uint64_t dst_f
     if (src.folded.active) {
       nf = src.folded;
       if (nf.reset_gen > 0) nf.rdot = Dot{wmap[nf.rdot.writer], nf.rdot.t};
-      if (has_fr && (nf.reset_gen == 0 || tables.CanonDotLess(nf.rdot, best_fr))) {
-        nf.value = 0;
-        nf.reset_gen = new_fg;
-        nf.rdot = best_fr;
-      }
+    }
+    if (has_fr && (!nf.active || nf.reset_gen == 0 || ResetDotLess(tables, nf.rdot, best_fr))) {
+      nf.active = true;
+      nf.value = 0;
+      nf.reset_gen = new_fg;
+      nf.rdot = best_fr;
     }
     if (dst->folded != nf) {
       dst->folded = nf;
@@ -141,13 +160,13 @@ bool MergeCounterV2(const WriterTable& tables, CounterState* dst, uint64_t dst_f
       uint32_t rw = wmap[b.rdot.writer];
       if (rw != kNoIndex) record_future_reset(&has_fr, &best_fr, Dot{rw, b.rdot.t});
     }
-    if (has_fr && dst->folded.active) {
-      if (dst->folded.reset_gen == 0 || tables.CanonDotLess(dst->folded.rdot, best_fr)) {
-        dst->folded.value = 0;
-        dst->folded.reset_gen = new_fg;
-        dst->folded.rdot = best_fr;
-        changed = true;
-      }
+    if (has_fr && (!dst->folded.active || dst->folded.reset_gen == 0 ||
+                   ResetDotLess(tables, dst->folded.rdot, best_fr))) {
+      dst->folded.active = true;
+      dst->folded.value = 0;
+      dst->folded.reset_gen = new_fg;
+      dst->folded.rdot = best_fr;
+      changed = true;
     }
   }
 
@@ -180,7 +199,7 @@ bool MergeCounterV2(const WriterTable& tables, CounterState* dst, uint64_t dst_f
       continue;
     }
     const CounterBase& cur = it->second;
-    if (lb.obs_t > cur.obs_t || (lb.obs_t == cur.obs_t && tables.CanonDotLess(cur.rdot, lb.rdot))) {
+    if (lb.obs_t > cur.obs_t || (lb.obs_t == cur.obs_t && ResetDotLess(tables, cur.rdot, lb.rdot))) {
       it->second = lb;
       changed = true;
     } else if (lb.obs_t == cur.obs_t && lb.rdot == cur.rdot && !(lb == cur)) {
@@ -199,7 +218,7 @@ void FoldCounterOneGen(const WriterTable& tables, uint64_t g, CounterState* c) {
 
   auto record_future = [&](const Dot& r) {
     if (tables.Writer(r.writer).gen < g + 2) return;
-    if (!has_future_reset || tables.CanonDotLess(best_future_rdot, r)) {
+    if (!has_future_reset || ResetDotLess(tables, best_future_rdot, r)) {
       has_future_reset = true;
       best_future_rdot = r;
     }
@@ -210,7 +229,7 @@ void FoldCounterOneGen(const WriterTable& tables, uint64_t g, CounterState* c) {
       record_future(c->folded.rdot);
     } else {
       next_active = true;
-      next_value += c->folded.value;
+      next_value = SaturatingAdd128(next_value, c->folded.value);
     }
   }
 
@@ -223,15 +242,16 @@ void FoldCounterOneGen(const WriterTable& tables, uint64_t g, CounterState* c) {
     if (bit != c->bases.end() && tables.Writer(bit->second.rdot.writer).gen <= g + 1) {
       if (bit->second.obs_t < s.t) {
         next_active = true;
-        next_value += (static_cast<Int128>(s.p) - static_cast<Int128>(bit->second.bp)) -
-                      (static_cast<Int128>(s.n) - static_cast<Int128>(bit->second.bn));
+        Int128 contrib = (static_cast<Int128>(s.p) - static_cast<Int128>(bit->second.bp)) -
+                         (static_cast<Int128>(s.n) - static_cast<Int128>(bit->second.bn));
+        next_value = SaturatingAdd128(next_value, contrib);
       }
     } else if (bit != c->bases.end()) {
       // Reset by gen >= g + 2 (recorded above as future reset); slot was live as of gen <= g + 1.
       next_active = true;
     } else {
       next_active = true;
-      next_value += static_cast<Int128>(s.p) - static_cast<Int128>(s.n);
+      next_value = SaturatingAdd128(next_value, static_cast<Int128>(s.p) - static_cast<Int128>(s.n));
     }
   }
 
@@ -256,6 +276,36 @@ void FoldCounterOneGen(const WriterTable& tables, uint64_t g, CounterState* c) {
     c->folded = FoldedCounter{true, next_value, 0, Dot{}};
   } else {
     c->folded = FoldedCounter{};
+  }
+}
+
+// Folds all generations in [old_fg, target_fg) in O(slots + bases) time, skipping empty generations.
+void FoldCounterToGen(const WriterTable& tables, uint64_t old_fg, uint64_t target_fg, CounterState* c) {
+  if (old_fg >= target_fg) return;
+  std::vector<uint64_t> steps;
+  steps.reserve(c->slots.size() + c->bases.size() + 2);
+  for (const auto& [w, s] : c->slots) {
+    uint64_t g = tables.Writer(w).gen;
+    if (g >= old_fg && g < target_fg) steps.push_back(g);
+  }
+  for (const auto& [w, b] : c->bases) {
+    uint64_t g = tables.Writer(w).gen;
+    if (g >= old_fg && g < target_fg) steps.push_back(g);
+    uint64_t rg = tables.Writer(b.rdot.writer).gen;
+    if (rg > 0 && rg - 1 >= old_fg && rg - 1 < target_fg) steps.push_back(rg - 1);
+  }
+  if (c->folded.active && c->folded.reset_gen > 0) {
+    uint64_t rg = tables.Writer(c->folded.rdot.writer).gen;
+    if (rg > 0 && rg - 1 >= old_fg && rg - 1 < target_fg) steps.push_back(rg - 1);
+  }
+  steps.push_back(target_fg - 1);
+  std::sort(steps.begin(), steps.end());
+  steps.erase(std::unique(steps.begin(), steps.end()), steps.end());
+  for (uint64_t g : steps) {
+    if (c->folded.active && c->folded.reset_gen > 0 && c->folded.reset_gen < g) {
+      c->folded.reset_gen = g;
+    }
+    FoldCounterOneGen(tables, g, c);
   }
 }
 
@@ -372,12 +422,14 @@ Int128 CounterState::Value() const {
   for (const auto& [w, s] : slots) {
     auto it = bases.find(w);
     if (it == bases.end()) {
-      sum += static_cast<Int128>(s.p) - static_cast<Int128>(s.n);
+      sum = SaturatingAdd128(sum, static_cast<Int128>(s.p) - static_cast<Int128>(s.n));
       continue;
     }
     const CounterBase& b = it->second;
     if (b.obs_t >= s.t) continue;
-    sum += (static_cast<Int128>(s.p) - static_cast<Int128>(b.bp)) - (static_cast<Int128>(s.n) - static_cast<Int128>(b.bn));
+    Int128 contrib =
+        (static_cast<Int128>(s.p) - static_cast<Int128>(b.bp)) - (static_cast<Int128>(s.n) - static_cast<Int128>(b.bn));
+    sum = SaturatingAdd128(sum, contrib);
   }
   return sum;
 }
@@ -559,7 +611,8 @@ void CrdtState::EraseEmptyFields() {
 CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t>* remap_out) {
   const CrdtState& ds = d.st;
   if (!IsValidCrdtType(static_cast<uint8_t>(ds.type))) return CrdtErr::kInvalidPayload;
-  if (ds.folded_gen > 0 && (ds.folded_gen == UINT64_MAX || ds.write_gen < ds.folded_gen + 1)) {
+  if (ds.write_gen > kMaxGeneration || ds.folded_gen > kMaxGeneration) return CrdtErr::kInvalidPayload;
+  if (ds.folded_gen > 0 && (ds.folded_gen >= kMaxGeneration || ds.write_gen < ds.folded_gen + 1)) {
     return CrdtErr::kInvalidPayload;
   }
   // 1. Type and folded-generation check.
@@ -590,17 +643,44 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
     if (!xl || !CausalContext::ListIncludes(*xl, list)) return CrdtErr::kStale;
   }
 
+  // Validate that a referenced dot in `ds` is already covered by `ds.ctx`, `this->ctx`, or reclaimed.
+  auto dot_covered_by_self_or_delta = [&](uint32_t dw, uint64_t t) -> bool {
+    if (ds.ctx.Contains(dw, t)) return true;
+    const WriterId& wid = ds.tables.Writer(dw);
+    std::string_view site = ds.tables.WriterSite(dw);
+    if (reclaimed_in_self(site, wid.gen, wid.wid)) return true;
+    int64_t xw = tables.FindWriter(site, wid.gen, wid.wid);
+    return xw >= 0 && ctx.Contains(static_cast<uint32_t>(xw), t);
+  };
+
   // Tombstone remove-set validation: every dot in D_r must already be covered by the delta range
   // or by this state's context (or reclaimed). Prevents untrusted deltas from declaring arbitrary
   // unseen dots as known and silently dropping future events.
   for (const auto& [r, dr] : ds.tombstones) {
     for (const Dot& x : dr) {
-      if (ds.ctx.Contains(x)) continue;
-      const WriterId& wid = ds.tables.Writer(x.writer);
-      std::string_view site = ds.tables.WriterSite(x.writer);
-      if (reclaimed_in_self(site, wid.gen, wid.wid)) continue;
-      int64_t xw = tables.FindWriter(site, wid.gen, wid.wid);
-      if (xw < 0 || !ctx.Contains(static_cast<uint32_t>(xw), x.t)) return CrdtErr::kInvalidPayload;
+      if (!dot_covered_by_self_or_delta(x.writer, x.t)) return CrdtErr::kInvalidPayload;
+    }
+  }
+
+  // Counter base and FoldedCounter reset-dot validation (prevents silencing unseen dots or
+  // leaving bases[w].rdot pointing to a lower-gen writer that gets reclaimed on fold).
+  auto validate_delta_counter = [&](const CounterState& c) -> bool {
+    if (c.folded.active && c.folded.reset_gen > 0) {
+      if (c.folded.reset_gen != ds.folded_gen) return false;
+      if (ds.tables.Writer(c.folded.rdot.writer).gen < ds.folded_gen + 1) return false;
+      if (!dot_covered_by_self_or_delta(c.folded.rdot.writer, c.folded.rdot.t)) return false;
+    }
+    for (const auto& [w, b] : c.bases) {
+      if (ds.tables.Writer(b.rdot.writer).gen < ds.tables.Writer(w).gen) return false;
+      if (!dot_covered_by_self_or_delta(w, b.obs_t)) return false;
+    }
+    return true;
+  };
+  if (const CounterState* dc = ds.Counter()) {
+    if (!validate_delta_counter(*dc)) return CrdtErr::kInvalidPayload;
+  } else if (const MapState* dmap = ds.Map()) {
+    for (const auto& [field, fs] : dmap->fields) {
+      if (!validate_delta_counter(fs.counter)) return CrdtErr::kInvalidPayload;
     }
   }
 
@@ -628,24 +708,55 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
     }
   }
 
-  // Site and writer limits: the merged state must stay loadable (D18).
+  // Site and writer limits: the merged state must stay loadable (D18), crediting dropped writers/sites.
   {
-    std::set<std::string_view> new_sites;
+    std::vector<bool> site_survives(tables.SiteCount(), false);
+    for (uint32_t xw = 0; xw < tables.WriterCount(); ++xw) {
+      if (!xw_drop[xw]) site_survives[tables.Writer(xw).site] = true;
+    }
+    for (const auto& [s, p] : peers) {
+      if (p.write_gen > 0) {
+        site_survives[s] = true;
+        continue;
+      }
+      for (const auto& [xw, list] : p.ctx.Writers()) {
+        if (!list.empty() && !xw_drop[xw]) {
+          site_survives[s] = true;
+          break;
+        }
+      }
+    }
+    size_t surviving_sites = 0;
+    for (bool b : site_survives) surviving_sites += b ? 1 : 0;
+
+    std::set<std::string_view> added_sites;
     size_t new_writers = 0;
+    auto account_site = [&](std::string_view site) {
+      int64_t xs = tables.FindSite(site);
+      if (xs < 0 || !site_survives[static_cast<size_t>(xs)]) added_sites.insert(site);
+    };
     for (uint32_t w = 0; w < ds.tables.WriterCount(); ++w) {
       if (dw_ignored[w]) continue;
       const WriterId& wid = ds.tables.Writer(w);
       std::string_view site = ds.tables.WriterSite(w);
-      if (tables.FindSite(site) < 0) new_sites.insert(site);
+      account_site(site);
       if (tables.FindWriter(site, wid.gen, wid.wid) < 0) ++new_writers;
     }
     for (const auto& [s, p] : ds.peers) {
-      if (p.Empty()) continue;
-      std::string_view site = ds.tables.SiteName(s);
-      if (tables.FindSite(site) < 0) new_sites.insert(site);
+      bool any_peer = p.write_gen > 0;
+      if (!any_peer) {
+        for (const auto& [dw, list] : p.ctx.Writers()) {
+          if (!list.empty() && !dw_ignored[dw]) {
+            any_peer = true;
+            break;
+          }
+        }
+      }
+      if (!any_peer) continue;
+      account_site(ds.tables.SiteName(s));
     }
     size_t surviving_writers = tables.WriterCount() - drop_count;
-    if (tables.SiteCount() + new_sites.size() > kMaxSites || surviving_writers + new_writers > kMaxWriters) {
+    if (surviving_sites + added_sites.size() > kMaxSites || surviving_writers + new_writers > kMaxWriters) {
       return CrdtErr::kWriterLimit;
     }
   }
@@ -777,7 +888,23 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
         changed = true;
         data_changed = true;
       } else if (it->second != ld) {
-        ++conflicts;
+        const uint64_t f_new = std::max(folded_gen, ds.folded_gen);
+        bool real_conflict = false;
+        for (const Dot& x : it->second) {
+          if (!std::binary_search(ld.begin(), ld.end(), x) && tables.Writer(x.writer).gen >= f_new) {
+            real_conflict = true;
+            break;
+          }
+        }
+        if (!real_conflict) {
+          for (const Dot& x : ld) {
+            if (!std::binary_search(it->second.begin(), it->second.end(), x) && tables.Writer(x.writer).gen >= f_new) {
+              real_conflict = true;
+              break;
+            }
+          }
+        }
+        if (real_conflict) ++conflicts;
         DotList u;
         std::set_union(it->second.begin(), it->second.end(), ld.begin(), ld.end(), std::back_inserter(u));
         if (u.size() != it->second.size()) {
@@ -1020,12 +1147,8 @@ CrdtErr CrdtState::ExtractDelta(const ContextMsg* cq, std::string_view origin_si
   };
 
   if (!full && cq) {
-    for (const auto& [w, list] : cq->ctx.Writers()) {
-      if (list.empty()) continue;
-      const WriterId& wid = cq->tables.Writer(w);
-      uint32_t ow = os.tables.InternWriter(cq->tables.WriterSite(w), wid.gen, wid.wid);
-      out->base.SetWriterList(ow, list);
-    }
+    CausalContext used_base = ctx.Intersect(cq_local);
+    out->base = map_ctx(used_base);
   }
   os.ctx = map_ctx(range);
   if (full) os.gc_floor = map_ctx(gc_floor);
@@ -1062,13 +1185,8 @@ CrdtErr CrdtState::ExtractDelta(const ContextMsg* cq, std::string_view origin_si
 
   auto extract_counter = [&](const CounterState& src, CounterState* dst) {
     if (src.folded.active) {
-      if (full) {
-        dst->folded = src.folded;
-        if (dst->folded.reset_gen > 0) dst->folded.rdot = D(src.folded.rdot);
-      } else if (src.folded.reset_gen > 0 && range.Contains(src.folded.rdot)) {
-        dst->folded = src.folded;
-        dst->folded.rdot = D(src.folded.rdot);
-      }
+      dst->folded = src.folded;
+      if (dst->folded.reset_gen > 0) dst->folded.rdot = D(src.folded.rdot);
     }
     for (const auto& [w, slot] : src.slots) {
       if (range.Contains(w, slot.t)) dst->slots[W(w)] = slot;
@@ -1362,6 +1480,23 @@ bool CrdtState::GenerationStable(std::string_view self_site, uint64_t min_peer_g
   return true;
 }
 
+uint64_t CrdtState::MinMemberWriteGen(std::string_view self_site) const {
+  std::set<uint32_t> members;
+  for (const auto& [w, list] : ctx.Writers()) members.insert(tables.Writer(w).site);
+  for (const auto& [s, p] : peers) {
+    if (!p.Empty()) members.insert(s);
+  }
+  int64_t self_idx = tables.FindSite(self_site);
+  uint64_t min_wg = write_gen;
+  for (uint32_t s : members) {
+    if (self_idx >= 0 && s == static_cast<uint32_t>(self_idx)) continue;
+    auto it = peers.find(s);
+    if (it == peers.end()) return 0;
+    if (it->second.write_gen < min_wg) min_wg = it->second.write_gen;
+  }
+  return min_wg;
+}
+
 size_t CrdtState::WritersInGen(uint64_t g) const {
   size_t n = 0;
   for (const auto& [w, list] : ctx.Writers()) {
@@ -1370,8 +1505,37 @@ size_t CrdtState::WritersInGen(uint64_t g) const {
   return n;
 }
 
+size_t CrdtState::ReclaimableWritersBelow(uint64_t g) const {
+  if (g == 0) return 0;
+  std::vector<bool> keep(tables.WriterCount(), false);
+  std::vector<Dot> store;
+  CollectStoreDots(&store);
+  for (const Dot& d : store) keep[d.writer] = true;
+  for (const auto& [r, dr] : tombstones) {
+    keep[r.writer] = true;
+    for (const Dot& x : dr) keep[x.writer] = true;
+  }
+  auto mark_counter = [&](const CounterState& c) {
+    if (c.folded.active && c.folded.reset_gen > 0) keep[c.folded.rdot.writer] = true;
+    for (const auto& [w, s] : c.slots) keep[w] = true;
+    for (const auto& [w, b] : c.bases) {
+      keep[w] = true;
+      keep[b.rdot.writer] = true;
+    }
+  };
+  if (const CounterState* c = Counter()) mark_counter(*c);
+  if (const MapState* m = Map()) {
+    for (const auto& [f, fs] : m->fields) mark_counter(fs.counter);
+  }
+  size_t n = 0;
+  for (const auto& [w, list] : ctx.Writers()) {
+    if (!list.empty() && tables.Writer(w).gen < g && !keep[w]) ++n;
+  }
+  return n;
+}
+
 bool CrdtState::ApplyAdvance(uint64_t new_write_gen) {
-  if (new_write_gen <= write_gen) return false;
+  if (new_write_gen > kMaxGeneration || new_write_gen <= write_gen) return false;
   write_gen = new_write_gen;
   return true;
 }
@@ -1379,35 +1543,45 @@ bool CrdtState::ApplyAdvance(uint64_t new_write_gen) {
 size_t CrdtState::ApplyFold(uint64_t target_folded_gen, bool* changed, std::vector<uint32_t>* remap_out) {
   if (changed) *changed = false;
   if (target_folded_gen <= folded_gen) return 0;
-  if (target_folded_gen == UINT64_MAX || write_gen < target_folded_gen + 1) return 0;
+  if (target_folded_gen >= kMaxGeneration || write_gen < target_folded_gen + 1) return 0;
+
+  const uint64_t old_fg = folded_gen;
+  if (CounterState* c = Counter()) {
+    FoldCounterToGen(tables, old_fg, target_folded_gen, c);
+  } else if (MapState* m = Map()) {
+    for (auto& [field, fs] : m->fields) FoldCounterToGen(tables, old_fg, target_folded_gen, &fs.counter);
+    EraseEmptyFields();
+  }
+
+  std::vector<bool> keep(tables.WriterCount(), false);
+  std::vector<Dot> store;
+  CollectStoreDots(&store);
+  for (const Dot& d : store) keep[d.writer] = true;
+  for (const auto& [r, dr] : tombstones) {
+    keep[r.writer] = true;
+    for (const Dot& x : dr) keep[x.writer] = true;
+  }
+  auto mark_counter = [&](const CounterState& c) {
+    if (c.folded.active && c.folded.reset_gen > 0) keep[c.folded.rdot.writer] = true;
+    for (const auto& [w, s] : c.slots) keep[w] = true;
+    for (const auto& [w, b] : c.bases) {
+      keep[w] = true;
+      keep[b.rdot.writer] = true;
+    }
+  };
+  if (const CounterState* c = Counter()) mark_counter(*c);
+  if (const MapState* m = Map()) {
+    for (const auto& [f, fs] : m->fields) mark_counter(fs.counter);
+  }
 
   size_t reclaimed = 0;
-  while (folded_gen < target_folded_gen) {
-    const uint64_t g = folded_gen;
-    if (CounterState* c = Counter()) {
-      FoldCounterOneGen(tables, g, c);
-    } else if (MapState* m = Map()) {
-      for (auto& [field, fs] : m->fields) FoldCounterOneGen(tables, g, &fs.counter);
-      EraseEmptyFields();
-    }
-
-    std::vector<bool> keep(tables.WriterCount(), false);
-    std::vector<Dot> store;
-    CollectStoreDots(&store);
-    for (const Dot& d : store) keep[d.writer] = true;
-    for (const auto& [r, dr] : tombstones) {
-      keep[r.writer] = true;
-      for (const Dot& x : dr) keep[x.writer] = true;
-    }
-
-    for (uint32_t w = 0; w < tables.WriterCount(); ++w) {
-      if (tables.Writer(w).gen > g || keep[w]) continue;
-      if (ctx.EraseWriter(w)) ++reclaimed;
-      gc_floor.EraseWriter(w);
-      for (auto& [s, p] : peers) p.ctx.EraseWriter(w);
-    }
-    folded_gen = g + 1;
+  for (uint32_t w = 0; w < tables.WriterCount(); ++w) {
+    if (tables.Writer(w).gen >= target_folded_gen || keep[w]) continue;
+    if (ctx.EraseWriter(w)) ++reclaimed;
+    gc_floor.EraseWriter(w);
+    for (auto& [s, p] : peers) p.ctx.EraseWriter(w);
   }
+  folded_gen = target_folded_gen;
 
   CompactTables(remap_out);
   if (changed) *changed = true;
@@ -1554,7 +1728,10 @@ bool CrdtState::CheckInvariants(std::string* why) const {
     if (why) *why = msg;
     return false;
   };
-  if (folded_gen > 0 && (folded_gen == UINT64_MAX || write_gen < folded_gen + 1)) {
+  if (write_gen > kMaxGeneration || folded_gen > kMaxGeneration) {
+    return fail("v2: generation exceeds kMaxGeneration");
+  }
+  if (folded_gen > 0 && (folded_gen >= kMaxGeneration || write_gen < folded_gen + 1)) {
     return fail("v2: write_gen must be >= folded_gen + 1");
   }
   std::vector<Dot> store;
@@ -1581,7 +1758,9 @@ bool CrdtState::CheckInvariants(std::string* why) const {
     }
     for (const auto& [w, b] : c.bases) {
       if (tables.Writer(w).gen < folded_gen) return false;
+      if (tables.Writer(b.rdot.writer).gen < tables.Writer(w).gen) return false;
       if (!ctx.Contains(b.rdot)) return false;
+      if (!ctx.Contains(w, b.obs_t)) return false;
     }
     return true;
   };
@@ -1637,14 +1816,15 @@ class EventBuilder {
   EventBuilder(CrdtObject* obj, const LocalEnv& env, Delta* d) : obj_(obj), env_(env), d_(d) {}
 
   CrdtErr Begin() {
+    const uint64_t eff_wg = std::min(std::max(obj_->write_gen, env_.min_write_gen), kMaxGeneration);
     d_->st.type = obj_->type;
-    d_->st.write_gen = obj_->write_gen;
+    d_->st.write_gen = eff_wg;
     d_->st.folded_gen = obj_->folded_gen;
     d_->st.InitPayload(obj_->type);
     const OwnWriter& own = obj_->own;
     bool own_ok = own.valid && own.epoch == env_.epoch && own.writer < obj_->tables.WriterCount() &&
                   obj_->tables.WriterSite(own.writer) == env_.site &&
-                  obj_->tables.Writer(own.writer).gen >= obj_->write_gen && obj_->ctx.MaxKnown(own.writer) > 0;
+                  obj_->tables.Writer(own.writer).gen >= eff_wg && obj_->ctx.MaxKnown(own.writer) > 0;
     if (own_ok) {
       obj_w_ = own.writer;
       m_w_ = obj_->ctx.MaxKnown(obj_w_);
@@ -1658,7 +1838,7 @@ class EventBuilder {
     }
     uint64_t wid = 0;
     bool found = false;
-    new_gen_ = obj_->write_gen;
+    new_gen_ = eff_wg;
     for (int i = 0; i < 1024; ++i) {
       wid = env_.random_wid();
       if (obj_->tables.FindWriter(env_.site, new_gen_, wid) < 0) {
@@ -1843,6 +2023,10 @@ CrdtErr CrdtObject::SetAdd(const LocalEnv& env, const std::vector<std::string_vi
     if (m.size() > kMaxMemberLen) return CrdtErr::kMemberTooLong;
   }
   std::vector<std::string_view> uniq = Unique(members);
+  if (uniq.empty()) {
+    if (res) res->count = 0;
+    return CrdtErr::kOk;
+  }
   EventBuilder eb(this, env, delta);
   CrdtErr e = eb.Begin();
   if (e != CrdtErr::kOk) return e;
@@ -1918,6 +2102,10 @@ CrdtErr CrdtObject::MapSet(const LocalEnv& env, const std::vector<std::pair<std:
     if (f.size() > kMaxMemberLen) return CrdtErr::kMemberTooLong;
     if (v.size() > kMaxValueLen) return CrdtErr::kValueTooLong;
     last[f] = v;
+  }
+  if (last.empty()) {
+    if (res) res->count = 0;
+    return CrdtErr::kOk;
   }
   EventBuilder eb(this, env, delta);
   CrdtErr e = eb.Begin();

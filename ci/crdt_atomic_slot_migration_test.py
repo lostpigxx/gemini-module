@@ -73,6 +73,11 @@ def populate(c):
     c.execute("CRDT.COUNTER.INCRBY", k, 5)
     c.execute("CRDT.COUNTER.DECRBY", k, 2)
     readers[k] = ("CRDT.COUNTER.GET", k)
+    k = TAG + ":folded"
+    c.execute("CRDT.COUNTER.INCRBY", k, 40)
+    c.execute("CRDT.COMPACT", k)
+    c.execute("CRDT.COUNTER.INCRBY", k, 2)
+    readers[k] = ("CRDT.COUNTER.GET", k)
     k = TAG + ":big"
     c.execute("CRDT.COUNTER.INCRBY", k, 2**63 - 1)
     c.execute("CRDT.COUNTER.INCRBY", k, 2**63 - 1)

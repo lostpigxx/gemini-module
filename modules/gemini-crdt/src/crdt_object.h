@@ -245,8 +245,12 @@ struct CrdtState {
   // True when all members report write_gen >= min_peer_gen and every writer in ctx with gen <= stable_max_gen
   // is fully covered by StablePoint(self_site).
   bool GenerationStable(std::string_view self_site, uint64_t min_peer_gen, uint64_t stable_max_gen) const;
+  // Minimum write_gen across this object and all known remote members (0 if any member has no peer entry).
+  uint64_t MinMemberWriteGen(std::string_view self_site) const;
   // Count of writers currently in ctx with gen == g.
   size_t WritersInGen(uint64_t g) const;
+  // Count of writers currently in ctx with gen < g that have no live store/tombstone/counter references.
+  size_t ReclaimableWritersBelow(uint64_t g) const;
   // Deterministic state transitions (replicated via CRDT.COMPACT key ADVANCE/FOLD).
   bool ApplyAdvance(uint64_t new_write_gen);
   // Folds all generations < target_folded_gen: merges live counter slots into FoldedCounter, drops dead
@@ -297,9 +301,10 @@ struct ContextMsg {
 
 // Environment of a local write, supplied by the command layer.
 struct LocalEnv {
-  std::string_view site;  // configured site-id, non-empty
-  uint64_t epoch = 0;     // current primary epoch
-  uint64_t now_ms = 0;    // wall clock
+  std::string_view site;       // configured site-id, non-empty
+  uint64_t epoch = 0;          // current primary epoch
+  uint64_t now_ms = 0;         // wall clock
+  uint64_t min_write_gen = 0;  // remembered write_gen floor (survives DEL + lagging MERGE/RESTORE)
   HybridClock* clock = nullptr;
   std::function<uint64_t()> random_wid;
 };

@@ -18,7 +18,7 @@ void AppendU64(std::string* out, uint64_t v) {
 
 void AppendStr(std::string* out, std::string_view s) {
   AppendVarint(out, s.size());
-  out->append(s.data(), s.size());
+  if (!s.empty()) out->append(s.data(), s.size());
 }
 
 void AppendHeader(std::string* out, EncKind kind, CrdtType type, uint8_t flags) {
@@ -375,7 +375,7 @@ bool ReadTables(Reader* r, WriterTable* t, Refs* refs) {
   uint64_t prev_site = 0, prev_gen = 0, prev_wid = 0;
   for (uint64_t i = 0; i < nw; ++i) {
     uint64_t site = 0, gen = 0, wid = 0;
-    if (!r->Varint(&site) || site >= ns || !r->Varint(&gen) || !r->U64(&wid)) return false;
+    if (!r->Varint(&site) || site >= ns || !r->Varint(&gen) || gen > kMaxGeneration || !r->U64(&wid)) return false;
     if (i > 0) {
       bool asc = (prev_site < site) || (prev_site == site && prev_gen < gen) ||
                  (prev_site == site && prev_gen == gen && prev_wid < wid);
@@ -402,7 +402,7 @@ bool ReadCtx(Reader* r, Refs* refs, CausalContext* out) {
     if (i > 0 && w <= prev_w) return false;
     if (!r->Count(&k, 2) || k == 0) return false;
     IntervalList list;
-    list.reserve(static_cast<size_t>(k));
+    list.reserve(std::min<size_t>(static_cast<size_t>(k), 1024));
     uint64_t prev_hi = 0;
     for (uint64_t j = 0; j < k; ++j) {
       uint64_t lo = 0, hi = 0;
@@ -432,7 +432,7 @@ bool ReadDot(Reader* r, Refs* refs, Dot* out) {
 bool ReadDots(Reader* r, Refs* refs, DotList* out) {
   uint64_t k = 0;
   if (!r->Count(&k, 2) || k == 0) return false;
-  out->reserve(static_cast<size_t>(k));
+  out->reserve(std::min<size_t>(static_cast<size_t>(k), 1024));
   for (uint64_t i = 0; i < k; ++i) {
     Dot d;
     if (!ReadDot(r, refs, &d)) return false;
@@ -448,7 +448,7 @@ bool ReadPeers(Reader* r, Refs* refs, PeerMap* out) {
   uint64_t prev = 0;
   for (uint64_t i = 0; i < m; ++i) {
     uint64_t s = 0, wg = 0;
-    if (!r->Varint(&s) || s >= refs->sites.size() || !r->Varint(&wg)) return false;
+    if (!r->Varint(&s) || s >= refs->sites.size() || !r->Varint(&wg) || wg > kMaxGeneration) return false;
     if (i > 0 && s <= prev) return false;
     CausalContext c;
     if (!ReadCtx(r, refs, &c)) return false;
@@ -484,7 +484,10 @@ bool ReadCounter(Reader* r, Refs* refs, CounterState* out) {
     out->folded.active = true;
     if (flags & 0x04) {
       if ((flags & 0x02) != 0) return false;
-      if (!r->Varint(&out->folded.reset_gen) || out->folded.reset_gen == 0) return false;
+      if (!r->Varint(&out->folded.reset_gen) || out->folded.reset_gen == 0 ||
+          out->folded.reset_gen > kMaxGeneration) {
+        return false;
+      }
       if (!ReadDot(r, refs, &out->folded.rdot)) return false;
       out->folded.value = 0;
     } else {
@@ -541,7 +544,7 @@ bool ReadCounter(Reader* r, Refs* refs, CounterState* out) {
 bool ReadRegs(Reader* r, Refs* refs, RmVector<RegEntry>* out, size_t min_entries) {
   uint64_t m = 0;
   if (!r->Count(&m, 3) || m < min_entries) return false;
-  out->reserve(static_cast<size_t>(m));
+  out->reserve(std::min<size_t>(static_cast<size_t>(m), 1024));
   for (uint64_t i = 0; i < m; ++i) {
     RegEntry e;
     std::string_view v;
@@ -605,12 +608,14 @@ bool ReadPayload(Reader* r, Refs* refs, CrdtState* st) {
 }
 
 bool ValidGenPair(uint64_t write_gen, uint64_t folded_gen) {
-  return folded_gen == 0 || (folded_gen < UINT64_MAX && write_gen >= folded_gen + 1);
+  if (write_gen > kMaxGeneration || folded_gen > kMaxGeneration) return false;
+  return folded_gen == 0 || (folded_gen < kMaxGeneration && write_gen >= folded_gen + 1);
 }
 
 // Semantic rules: every store, slot, offset and tombstone-event dot is in `domain`; removed
 // dots are not stored; folded counters and counter slots respect `folded_gen`.
-bool CheckDomain(const CrdtState& st, const CausalContext& domain) {
+// For incremental deltas, `folded_extra` (typically `base`) may also cover `folded.rdot`.
+bool CheckDomain(const CrdtState& st, const CausalContext& domain, const CausalContext* folded_extra = nullptr) {
   std::vector<Dot> store;
   st.CollectStoreDots(&store);
   for (const Dot& d : store) {
@@ -622,7 +627,7 @@ bool CheckDomain(const CrdtState& st, const CausalContext& domain) {
       if (st.folded_gen == 0) return false;
       if (c.folded.reset_gen > 0) {
         if (c.folded.reset_gen != st.folded_gen) return false;
-        if (!domain.Contains(c.folded.rdot)) return false;
+        if (!domain.Contains(c.folded.rdot) && !(folded_extra && folded_extra->Contains(c.folded.rdot))) return false;
         if (st.tables.Writer(c.folded.rdot.writer).gen < st.folded_gen + 1) return false;
       }
     }
@@ -632,6 +637,7 @@ bool CheckDomain(const CrdtState& st, const CausalContext& domain) {
     }
     for (const auto& [w, b] : c.bases) {
       if (st.tables.Writer(w).gen < st.folded_gen) return false;
+      if (st.tables.Writer(b.rdot.writer).gen < st.tables.Writer(w).gen) return false;
       if (!domain.Contains(b.rdot)) return false;
     }
     return true;
@@ -654,14 +660,26 @@ bool CheckDomain(const CrdtState& st, const CausalContext& domain) {
 }
 
 // Additional STATE rules: the stored object satisfies I2 and the collection floor bookkeeping
-// (removed dots and the floor are known, no tombstone below the floor). The core maintains these
-// for every state it produces, so they never reject a state written by this module.
+// (removed dots, counter reset obs_t, and the floor are known, no tombstone below the floor).
 bool CheckStateRules(const CrdtState& st) {
   if (!st.ctx.Includes(st.gc_floor)) return false;
   for (const auto& [r, dr] : st.tombstones) {
     if (st.gc_floor.Contains(r)) return false;
     for (const Dot& x : dr) {
       if (!st.ctx.Contains(x)) return false;
+    }
+  }
+  auto check_bases = [&](const CounterState& c) {
+    for (const auto& [w, b] : c.bases) {
+      if (!st.ctx.Contains(w, b.obs_t)) return false;
+    }
+    return true;
+  };
+  if (const CounterState* c = st.Counter()) {
+    if (!check_bases(*c)) return false;
+  } else if (const MapState* m = st.Map()) {
+    for (const auto& [f, fs] : m->fields) {
+      if (!check_bases(fs.counter)) return false;
     }
   }
   return true;
@@ -785,6 +803,7 @@ void EncodeContext(const WriterTable& tables, const CausalContext& ctx, std::str
 // ---------------------------------------------------------------------------
 
 CrdtErr DecodeState(std::string_view data, CrdtObject* out) {
+  *out = CrdtObject();
   Reader r{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0};
   EncKind kind;
   uint8_t type = 0, flags = 0;
@@ -812,6 +831,7 @@ CrdtErr DecodeState(std::string_view data, CrdtObject* out) {
 }
 
 CrdtErr DecodeDelta(std::string_view data, Delta* out) {
+  *out = Delta();
   Reader r{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0};
   EncKind kind;
   uint8_t type = 0, flags = 0;
@@ -841,14 +861,27 @@ CrdtErr DecodeDelta(std::string_view data, Delta* out) {
   if (out->full && !out->base.Empty()) return CrdtErr::kInvalidPayload;
   if (out->full && !CheckStateRules(st)) return CrdtErr::kInvalidPayload;
   if (!Disjoint(out->base, st.ctx)) return CrdtErr::kInvalidPayload;
-  if (!CheckDomain(st, st.ctx)) return CrdtErr::kInvalidPayload;
-  // For incremental deltas with an explicit base (extracted for a peer), every removed dot must be
-  // covered by either the delta range or the base context. Local event deltas have an empty base
-  // and their remove sets are validated against the receiver's context during Merge.
+  if (!CheckDomain(st, st.ctx, out->full ? nullptr : &out->base)) return CrdtErr::kInvalidPayload;
+  // For incremental deltas with an explicit base (extracted for a peer), every removed dot and
+  // counter reset obs_t must be covered by either the delta range or the base context. Local event
+  // deltas have an empty base and are validated against the receiver's context during Merge.
   if (!out->full && !out->base.Empty()) {
     for (const auto& [r, dr] : st.tombstones) {
       for (const Dot& x : dr) {
         if (!st.ctx.Contains(x) && !out->base.Contains(x)) return CrdtErr::kInvalidPayload;
+      }
+    }
+    auto check_bases = [&](const CounterState& c) {
+      for (const auto& [w, b] : c.bases) {
+        if (!st.ctx.Contains(w, b.obs_t) && !out->base.Contains(w, b.obs_t)) return false;
+      }
+      return true;
+    };
+    if (const CounterState* c = st.Counter()) {
+      if (!check_bases(*c)) return CrdtErr::kInvalidPayload;
+    } else if (const MapState* m = st.Map()) {
+      for (const auto& [f, fs] : m->fields) {
+        if (!check_bases(fs.counter)) return CrdtErr::kInvalidPayload;
       }
     }
   }
@@ -856,6 +889,7 @@ CrdtErr DecodeDelta(std::string_view data, Delta* out) {
 }
 
 CrdtErr DecodeContext(std::string_view data, ContextMsg* out) {
+  *out = ContextMsg();
   Reader r{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0};
   EncKind kind;
   uint8_t type = 0, flags = 0;
@@ -913,7 +947,7 @@ std::string ConvergenceDigestHex(const CrdtState& st) {
 uint64_t KeyBinding(int64_t db, std::string_view key) {
   std::string buf;
   AppendVarint(&buf, static_cast<uint64_t>(db));
-  buf.append(key.data(), key.size());
+  if (!key.empty()) buf.append(key.data(), key.size());
   uint8_t d[16];
   Digest128(buf, d);
   uint64_t v = 0;

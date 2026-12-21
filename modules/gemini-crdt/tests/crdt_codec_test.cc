@@ -659,6 +659,44 @@ TEST(CrdtCodecTest, V2GenerationAndFoldedCounterValidation) {
   ok_rdot.Hdr(0, 1).Tables1(1, 2).U64(7).Gens(2, 1).Ctx1(0, 1).Empty().Empty().Empty().V(0x05).V(1).V(0).V(1)
       .Empty().Empty();
   EXPECT_EQ(DecState(ok_rdot.s), CrdtErr::kOk);
+
+  // Generation > kMaxGeneration is rejected in context header, writer table, peer table, and reset_gen (P0-5).
+  B big_wg;
+  big_wg.Hdr(2, 0).Empty().Empty().Gens(kMaxGeneration + 1, 0).Empty();
+  EXPECT_EQ(DecCtx(big_wg.s), CrdtErr::kInvalidPayload);
+  B big_wgen;
+  big_wgen.Hdr(2, 0).Tables1(1, kMaxGeneration + 1).Gens(0, 0).Ctx1(0, 1);
+  EXPECT_EQ(DecCtx(big_wgen.s), CrdtErr::kInvalidPayload);
+  B big_peer_wg;
+  big_peer_wg.Hdr(0, 2).Tables1().U64(7).Gens(0, 0).Ctx1(0, 1).Empty()
+      .V(1).V(0).V(kMaxGeneration + 1).Empty().Empty().Empty();
+  EXPECT_EQ(DecState(big_peer_wg.s), CrdtErr::kInvalidPayload);
+
+  // CounterBase rdot.writer.gen < target writer.gen is rejected at decode (P0-2).
+  B bad_base_gen;
+  bad_base_gen.Hdr(0, 1).V(1).Str("dc1").V(2).V(0).V(0).U64(1).V(0).V(1).U64(2).U64(7).Gens(1, 0)
+      .V(2).V(0).V(1).V(0).V(10).V(1).V(1).V(0).V(10)
+      .Empty().Empty().Empty().Empty().Empty()
+      .V(1).V(1).V(0).V(0).V(0).V(10).V(0).V(10);
+  EXPECT_EQ(DecState(bad_base_gen.s), CrdtErr::kInvalidPayload);
+
+  // CounterBase obs_t outside ctx is rejected in STATE (P1-1).
+  B bad_obs_t;
+  bad_obs_t.Hdr(0, 1).Tables1().U64(7).Gens(0, 0).Ctx1(0, 5).Empty().Empty().Empty().Empty().Empty()
+      .V(1).V(0).V(0).V(0).V(0).V(99).V(0).V(5);
+  EXPECT_EQ(DecState(bad_obs_t.s), CrdtErr::kInvalidPayload);
+
+  // Reused non-empty out structs are cleanly reset before decoding (P2-2).
+  CrdtObject reused;
+  ASSERT_EQ(DecodeState(flive.s, &reused), CrdtErr::kOk);
+  ASSERT_EQ(reused.folded_gen, 1u);
+  B fresh_set;
+  fresh_set.Hdr(0, 2).Tables1().U64(9).Gens(0, 0).Ctx1(0, 1).Empty().Empty().Empty().V(1).Str("x").V(1).V(0).V(1);
+  ASSERT_EQ(DecodeState(fresh_set.s, &reused), CrdtErr::kOk);
+  EXPECT_EQ(reused.type, CrdtType::kSet);
+  EXPECT_EQ(reused.folded_gen, 0u);
+  EXPECT_EQ(reused.write_gen, 0u);
+  EXPECT_EQ(reused.binding, 9u);
 }
 
 }  // namespace

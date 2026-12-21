@@ -231,6 +231,7 @@ int InitCrdtModule(RedisModuleCtx* ctx, bool is_valkey) {
   tm.mem_usage2 = CrdtMemUsage2;
   tm.digest = DigestCrdt;
   tm.copy2 = CopyCrdt2;
+  tm.unlink2 = UnlinkCrdt2;
   tm.free_effort2 = FreeEffortCrdt2;
   tm.defrag = DefragCrdt;
 

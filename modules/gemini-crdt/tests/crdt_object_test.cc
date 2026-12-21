@@ -1090,4 +1090,251 @@ TEST(CrdtObjectTest, V2StaleDeltaCannotResurrectReclaimedWriters) {
   ExpectInvariants(a);
 }
 
+TEST(CrdtObjectTest, V2AssociativityInactiveHigherFoldAndGenFirstResetTieBreak) {
+  // Helper: pure semilattice join of two full states.
+  auto join = [](const CrdtObject& x, const CrdtObject& y) {
+    CrdtObject out;
+    x.CloneInto(&out);
+    out.binding = 0;
+    Delta raw, d;
+    EXPECT_EQ(y.ExtractDelta(nullptr, "", &raw), CrdtErr::kOk);
+    EXPECT_EQ(Wire(raw, &d), CrdtErr::kOk);
+    MergeStats st;
+    EXPECT_EQ(out.Merge(d, &st), CrdtErr::kOk);
+    std::string why;
+    EXPECT_TRUE(out.CheckInvariants(&why)) << why;
+    return out;
+  };
+
+  // Case 1 (P0-3): Higher folded_gen side has !folded.active, while lower folded_gen sides have
+  // active folded counter and a gen-2 reset. Associativity (X u Y) u Z == X u (Y u Z) must hold.
+  CrdtObject x(CrdtType::kCounter), y(CrdtType::kCounter), z(CrdtType::kCounter);
+  x.write_gen = 3;
+  x.folded_gen = 2;  // higher folded_gen, !folded.active
+  y.write_gen = 2;
+  y.folded_gen = 1;
+  y.Counter()->folded.active = true;
+  y.Counter()->folded.value = 10;
+  z.write_gen = 3;
+  z.folded_gen = 1;
+  uint32_t wz = z.tables.InternWriter("dc1", 2, 1);
+  z.ctx.AddRange(wz, 0, 100);
+  z.Counter()->folded = FoldedCounter{true, 0, 1, Dot{wz, 100}};
+
+  CrdtObject xy_z = join(join(x, y), z);
+  CrdtObject x_yz = join(x, join(y, z));
+  EXPECT_EQ(StateBytes(xy_z), StateBytes(x_yz));
+  EXPECT_EQ(xy_z.CounterValue(), 0);
+
+  // Case 2 (P0-4): r2=(dc2, gen=2) vs r3=(dc1, gen=3). Because site "dc2" > "dc1" lexicographically,
+  // comparing CanonDotLess alone would pick r2 over r3, breaking associativity when folded_gen rises to 2.
+  CrdtObject a(CrdtType::kCounter), b(CrdtType::kCounter), c(CrdtType::kCounter);
+  a.write_gen = 4;
+  a.folded_gen = 1;
+  uint32_t wa = a.tables.InternWriter("dc2", 2, 1);
+  a.ctx.AddRange(wa, 0, 50);
+  a.Counter()->folded = FoldedCounter{true, 0, 1, Dot{wa, 50}};
+
+  b.write_gen = 4;
+  b.folded_gen = 1;
+  uint32_t wb = b.tables.InternWriter("dc1", 3, 1);
+  b.ctx.AddRange(wb, 0, 10);
+  b.Counter()->folded = FoldedCounter{true, 0, 1, Dot{wb, 10}};
+
+  c.write_gen = 4;
+  c.folded_gen = 2;
+  uint32_t wc = c.tables.InternWriter("dc1", 3, 1);
+  c.ctx.AddRange(wc, 0, 10);
+  c.Counter()->folded = FoldedCounter{true, 0, 2, Dot{wc, 10}};
+
+  CrdtObject ab_c = join(join(a, b), c);
+  CrdtObject a_bc = join(a, join(b, c));
+  CrdtObject ba_c = join(join(b, a), c);
+  EXPECT_EQ(StateBytes(ab_c), StateBytes(a_bc));
+  EXPECT_EQ(StateBytes(ab_c), StateBytes(ba_c));
+}
+
+TEST(CrdtObjectTest, V2ApplyFoldLargeGenJumpIsFastAndExact) {
+  Node a("dc1", CrdtType::kCounter, 601);
+  ASSERT_EQ(a.Incr(42), CrdtErr::kOk);
+  ASSERT_TRUE(a.obj->ApplyAdvance(1'000'000'000'000ULL));
+  bool changed = false;
+  size_t rec = a.obj->FoldGeneration(999'999'999'999ULL, &changed);
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(rec, 1u);
+  EXPECT_EQ(a.obj->folded_gen, 999'999'999'999ULL);
+  EXPECT_EQ(a.obj->ctx.WriterCount(), 0u);
+  EXPECT_EQ(a.obj->CounterValue(), 42);
+  ExpectInvariants(a);
+}
+
+TEST(CrdtObjectTest, V2IncrementalDeltaPropagatesFoldedCounterAfterPartitionForce) {
+  // Two sites partitioned at gen 0 independently reach folded_gen=1 via FORCE, then exchange incremental deltas.
+  Node a("dc1", CrdtType::kCounter, 611), b("dc2", CrdtType::kCounter, 612);
+  ASSERT_EQ(a.Incr(10), CrdtErr::kOk);
+  ASSERT_EQ(b.Incr(20), CrdtErr::kOk);
+  ASSERT_TRUE(a.obj->ApplyAdvance(2));
+  bool ch = false;
+  a.obj->FoldGeneration(1, &ch);
+  ASSERT_TRUE(b.obj->ApplyAdvance(2));
+  b.obj->FoldGeneration(1, &ch);
+  ASSERT_EQ(a.obj->folded_gen, 1u);
+  ASSERT_EQ(b.obj->folded_gen, 1u);
+
+  // Incremental delta (non-full, because both are at folded_gen=1) must still carry FoldedCounter
+  // so both sites converge to the exact same state and digest (P5 & P10).
+  ContextMsg cb = ContextOf(*b.obj);
+  Delta dab;
+  ASSERT_EQ(a.obj->ExtractDelta(&cb, a.site, &dab), CrdtErr::kOk);
+  EXPECT_FALSE(dab.full);
+  EXPECT_TRUE(dab.st.Counter()->folded.active);
+  ASSERT_EQ(b.MergeDelta(dab), CrdtErr::kOk);
+
+  ContextMsg ca = ContextOf(*a.obj);
+  Delta dba;
+  ASSERT_EQ(b.obj->ExtractDelta(&ca, b.site, &dba), CrdtErr::kOk);
+  EXPECT_FALSE(dba.full);
+  ASSERT_EQ(a.MergeDelta(dba), CrdtErr::kOk);
+
+  EXPECT_EQ(Hex(*a.obj), Hex(*b.obj));
+  EXPECT_EQ(a.obj->CounterValue(), b.obj->CounterValue());
+  ExpectInvariants(a);
+  ExpectInvariants(b);
+}
+
+TEST(CrdtObjectTest, V2RejectsInvalidCounterBaseRdotGenAndUnseenObsT) {
+  Node a("dc1", CrdtType::kCounter, 621);
+  ASSERT_EQ(a.Incr(100), CrdtErr::kOk);
+  uint32_t wa = a.obj->own.writer;
+  WriterId wid = a.obj->tables.Writer(wa);
+
+  // Craft a malicious delta with a CounterBase targeting dc1's active writer with an unseen obs_t = kMaxTimestamp.
+  Delta forged;
+  forged.full = false;
+  forged.st.InitPayload(CrdtType::kCounter);
+  forged.st.write_gen = 0;
+  forged.st.folded_gen = 0;
+  uint32_t dw_victim = forged.st.tables.InternWriter("dc1", wid.gen, wid.wid);
+  uint32_t dw_attacker = forged.st.tables.InternWriter("dc2", 0, 999);
+  forged.st.ctx.AddRange(dw_attacker, 0, 50);
+  CounterBase bad_base;
+  bad_base.bp = 100;
+  bad_base.obs_t = kMaxTimestamp;  // NOT in forged.st.ctx or a.obj->ctx!
+  bad_base.rdot = Dot{dw_attacker, 50};
+  forged.st.Counter()->bases[dw_victim] = bad_base;
+  MergeStats st;
+  EXPECT_EQ(a.obj->Merge(forged, &st), CrdtErr::kInvalidPayload);
+  EXPECT_EQ(a.obj->CounterValue(), 100);
+
+  // Also reject CounterBase where rdot.writer.gen < target writer.gen (P0-2).
+  Delta bad_gen;
+  bad_gen.full = true;
+  bad_gen.st.InitPayload(CrdtType::kCounter);
+  bad_gen.st.write_gen = 1;
+  uint32_t w_new = bad_gen.st.tables.InternWriter("dc1", 1, 1);
+  uint32_t w_old = bad_gen.st.tables.InternWriter("dc2", 0, 2);
+  bad_gen.st.ctx.AddRange(w_new, 0, 10);
+  bad_gen.st.ctx.AddRange(w_old, 0, 20);
+  bad_gen.st.Counter()->bases[w_new] = CounterBase{0, 0, 0, 10, Dot{w_old, 20}};
+  EXPECT_EQ(a.obj->Merge(bad_gen, &st), CrdtErr::kInvalidPayload);
+  ExpectInvariants(a);
+}
+
+TEST(CrdtObjectTest, V2CounterSaturating128BitArithmetic) {
+  CrdtObject o(CrdtType::kCounter);
+  o.write_gen = 2;
+  o.folded_gen = 1;
+  const Int128 kMax128 = static_cast<Int128>(~static_cast<unsigned __int128>(0) >> 1);
+  const Int128 kMin128 = -kMax128 - 1;
+  o.Counter()->folded.active = true;
+  o.Counter()->folded.value = kMax128;
+  uint32_t w = o.tables.InternWriter("dc1", 2, 1);
+  o.ctx.AddRange(w, 0, 10);
+  o.Counter()->slots[w] = CounterSlot{100, 0, 1, 10};
+  // Value() saturates to INT128_MAX instead of signed-overflow UB.
+  EXPECT_EQ(o.CounterValue(), kMax128);
+  // Folding also saturates cleanly.
+  o.write_gen = 4;
+  bool ch = false;
+  o.FoldGeneration(3, &ch);
+  EXPECT_EQ(o.CounterValue(), kMax128);
+
+  // Negative saturation to INT128_MIN.
+  CrdtObject neg(CrdtType::kCounter);
+  neg.write_gen = 2;
+  neg.folded_gen = 1;
+  neg.Counter()->folded.active = true;
+  neg.Counter()->folded.value = kMin128;
+  uint32_t wn = neg.tables.InternWriter("dc1", 2, 1);
+  neg.ctx.AddRange(wn, 0, 10);
+  neg.Counter()->slots[wn] = CounterSlot{0, 100, 1, 10};
+  EXPECT_EQ(neg.CounterValue(), kMin128);
+  neg.write_gen = 4;
+  neg.FoldGeneration(3, &ch);
+  EXPECT_EQ(neg.CounterValue(), kMin128);
+}
+
+TEST(CrdtObjectTest, V2LocalWriteUsesMinWriteGenAfterLaggingMerge) {
+  // Simulates DEL + lagging MERGE (at write_gen=0) on a key whose remembered write_gen is 2.
+  Node a("dc1", CrdtType::kCounter, 631);
+  ASSERT_EQ(a.Incr(1), CrdtErr::kOk);
+  ASSERT_EQ(a.obj->write_gen, 0u);
+  a.obj->own.valid = false;  // fresh object from lagging merge
+  LocalEnv env = a.Env();
+  env.min_write_gen = 2;
+  Delta d;
+  LocalResult r;
+  ASSERT_EQ(a.obj->CounterIncr(env, 5, 0, &d, &r), CrdtErr::kOk);
+  EXPECT_EQ(a.obj->write_gen, 2u);
+  EXPECT_EQ(a.obj->tables.Writer(a.obj->own.writer).gen, 2u);
+  EXPECT_EQ(a.obj->CounterValue(), 6);
+  ExpectInvariants(a);
+}
+
+TEST(CrdtObjectTest, V2RmSmallVecSelfAliasingSafe) {
+  RmSmallVec<uint64_t, 2> v;
+  v.push_back(11);
+  v.push_back(22);
+  // Spills from inline to heap while referencing an element inside v.
+  v.push_back(v.back());
+  EXPECT_EQ(v.size(), 3u);
+  EXPECT_EQ(v[0], 11u);
+  EXPECT_EQ(v[1], 22u);
+  EXPECT_EQ(v[2], 22u);
+  // Reallocates heap while inserting a reference to an element inside v.
+  v.push_back(v[0]);
+  v.insert(v.begin(), v.back());
+  v.insert(v.begin() + 2, v[1]);
+  EXPECT_EQ(v.size(), 6u);
+  EXPECT_EQ(v[0], 11u);
+  EXPECT_EQ(v[1], 11u);
+  EXPECT_EQ(v[2], 11u);
+  EXPECT_EQ(v[3], 22u);
+  EXPECT_EQ(v[4], 22u);
+  EXPECT_EQ(v[5], 11u);
+}
+
+TEST(CrdtObjectTest, V2ExtractDeltaBaseIntersectsWithLocalCtxAndEmptyOpsNoOp) {
+  Node a("dc1", CrdtType::kSet, 641), b("dc2", CrdtType::kSet, 642);
+  ASSERT_EQ(a.Add({"a"}), CrdtErr::kOk);
+  ASSERT_EQ(b.Add({"b"}), CrdtErr::kOk);
+  // Empty SetAdd / MapSet should be no-ops and allocate no writers/events.
+  Delta empty_d;
+  LocalResult empty_r;
+  ASSERT_EQ(a.obj->SetAdd(a.Env(), {}, &empty_d, &empty_r), CrdtErr::kOk);
+  EXPECT_FALSE(empty_r.has_event);
+  Node m("dc1", CrdtType::kMap, 643);
+  ASSERT_EQ(m.MapSet({}, &empty_r), CrdtErr::kOk);
+  EXPECT_FALSE(empty_r.has_event);
+  EXPECT_EQ(m.obj, nullptr);
+
+  // ExtractDelta from a with requester context b (which holds writer dc2 unknown to a):
+  // out->base must only contain writers known to a (here empty), not bloat with dc2!
+  ContextMsg cb = ContextOf(*b.obj);
+  Delta dab;
+  ASSERT_EQ(a.obj->ExtractDelta(&cb, a.site, &dab), CrdtErr::kOk);
+  EXPECT_TRUE(dab.base.Empty());
+  EXPECT_EQ(dab.st.tables.SiteCount(), 1u);
+}
+
 }  // namespace

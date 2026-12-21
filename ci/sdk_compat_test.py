@@ -669,6 +669,11 @@ def test_crdt_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
     info = _as_map(r.execute_command("CRDT.INFO", m), protocol)
     assert info["type"] == "MAP" and int(info["values"]) == 3 and info["binding"] == "ok", info
 
+    # V2 writer compaction (CRDT.COMPACT) returns a map in RESP3 / flat pairs in RESP2.
+    cmp = _as_map(r.execute_command("CRDT.COMPACT", c), protocol)
+    assert int(cmp["folded_gen"]) == 1 and int(cmp["write_gen"]) == 2 and int(cmp["writers_reclaimed"]) == 1, cmp
+    assert int(r.execute_command("CRDT.COUNTER.GET", c)) == 7
+
     info_raw = r_raw.execute_command("INFO", "GeminiCRDT")
     info_text = info_raw.decode("utf-8", errors="replace") if isinstance(info_raw, (bytes, bytearray)) else str(info_raw)
     assert "GmCRDT---" in info_text

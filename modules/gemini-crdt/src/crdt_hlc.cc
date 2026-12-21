@@ -20,7 +20,7 @@ bool HybridClock::Next(uint64_t now_ms, uint64_t* out) {
 }
 
 bool HybridClock::Observe(uint64_t t_in, uint64_t now_ms, uint64_t drift_ms) {
-  uint64_t limit_ms = now_ms + drift_ms;
+  uint64_t limit_ms = (drift_ms > UINT64_MAX - now_ms) ? UINT64_MAX : now_ms + drift_ms;
   uint64_t limit = FromMs(limit_ms) | kLogicalMask;
   if (limit > kMaxTimestamp) limit = kMaxTimestamp;
   bool clamped = false;

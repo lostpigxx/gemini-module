@@ -11,18 +11,18 @@ namespace gemini_crdt {
 RedisModuleType* CrdtModuleType = nullptr;
 
 CrdtModuleConfig& GetCrdtConfig() {
-  static CrdtModuleConfig cfg;
-  return cfg;
+  static auto* cfg = new CrdtModuleConfig();
+  return *cfg;
 }
 
 CrdtProcessState& GetCrdtProcessState() {
-  static CrdtProcessState st;
-  return st;
+  static auto* st = new CrdtProcessState();
+  return *st;
 }
 
 CrdtModuleMetrics& GetCrdtMetrics() {
-  static CrdtModuleMetrics metrics;
-  return metrics;
+  static auto* metrics = new CrdtModuleMetrics();
+  return *metrics;
 }
 
 namespace {
@@ -61,7 +61,7 @@ void* RdbLoadCrdt(RedisModuleIO* rdb, int encver) {
   CrdtErr err = DecodeState(std::string_view(buf, len), obj);
   RedisModule_Free(buf);
   if (err != CrdtErr::kOk) {
-    FreeCrdt(obj);
+    DestroyCrdtObject(obj);
     return nullptr;
   }
   GetCrdtMetrics().rdb_loads.fetch_add(1, std::memory_order_relaxed);
@@ -81,14 +81,27 @@ void AofRewriteCrdt(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   }
 }
 
+void DestroyCrdtObject(CrdtObject* obj) {
+  if (!obj) return;
+  obj->~CrdtObject();
+  RMFree(obj);
+}
+
+void UnlinkCrdt2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
+  if (!value) return;
+  const auto* obj = static_cast<const CrdtObject*>(value);
+  if (obj->write_gen > 0 && obj->binding != 0) {
+    GetCrdtProcessState().RememberWriteGen(obj->binding, obj->write_gen);
+  }
+}
+
 void FreeCrdt(void* value) {
   if (!value) return;
   auto* obj = static_cast<CrdtObject*>(value);
   if (obj->write_gen > 0 && obj->binding != 0) {
     GetCrdtProcessState().RememberWriteGen(obj->binding, obj->write_gen);
   }
-  obj->~CrdtObject();
-  RMFree(obj);
+  DestroyCrdtObject(obj);
 }
 
 size_t CrdtMemUsage2(RedisModuleKeyOptCtx* /*ctx*/, const void* value, size_t /*sample_size*/) {
@@ -116,7 +129,10 @@ void* CopyCrdt2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
 size_t FreeEffortCrdt2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
   if (!value) return 1;
   const auto* obj = static_cast<const CrdtObject*>(value);
-  return obj->EntriesCount() + obj->tombstones.size() + 1;
+  size_t effort = obj->EntriesCount() + obj->tombstones.size() + obj->ctx.WriterCount() + obj->peers.size() + 1;
+  if (const CounterState* c = obj->Counter()) effort += c->slots.size() + c->bases.size();
+  if (const MapState* m = obj->Map()) effort += m->fields.size();
+  return effort;
 }
 
 int DefragCrdt(RedisModuleDefragCtx* /*ctx*/, RedisModuleString* /*key*/, void** /*value*/) { return 0; }

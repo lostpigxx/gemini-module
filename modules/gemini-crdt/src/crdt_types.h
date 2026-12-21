@@ -25,7 +25,7 @@ enum class CrdtErr : uint8_t {
   kWrongType,           // CRDT type of the key differs from the command or delta
   kStale,               // delta base context is not covered by the key (CRDTSTALE)
   kInvalidPayload,      // malformed or non-canonical encoding
-  kUnsupportedVersion,  // encoding version is not 1
+  kUnsupportedVersion,  // encoding version is not 2
   kCounterOverflow,     // a counter slot would exceed 2^64 - 1
   kMemberTooLong,       // member or field name longer than 64 KiB
   kValueTooLong,        // register or map value longer than 16 MiB
@@ -39,6 +39,8 @@ inline constexpr size_t kMaxSiteNameLen = 64;
 inline constexpr size_t kMaxSites = 1024;
 inline constexpr size_t kMaxWriters = 65536;
 inline constexpr uint64_t kMaxTimestamp = (uint64_t{1} << 63) - 1;
+// Maximum generation watermark: leaves +2 headroom within signed int64_t for RESP / replication args.
+inline constexpr uint64_t kMaxGeneration = (uint64_t{1} << 63) - 3;
 inline constexpr size_t kMaxMemberLen = 64 * 1024;
 inline constexpr size_t kMaxValueLen = 16 * 1024 * 1024;
 inline constexpr size_t kAofChunkSize = 64 * 1024;

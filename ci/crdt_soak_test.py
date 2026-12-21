@@ -272,8 +272,10 @@ def main():
     stop = threading.Event()
     ok = False
     try:
-        p1 = Server("dc1a", bin_path, mod_path, workdir, ["--GeminiCRDT.site-id", "dc1"])
-        r1 = Server("dc1b", bin_path, mod_path, workdir, ["--GeminiCRDT.site-id", "dc1"])
+        p1 = Server("dc1a", bin_path, mod_path, workdir,
+                    ["--GeminiCRDT.site-id", "dc1", "--GeminiCRDT.writer-compact-threshold", "4"])
+        r1 = Server("dc1b", bin_path, mod_path, workdir,
+                    ["--GeminiCRDT.site-id", "dc1", "--GeminiCRDT.writer-compact-threshold", "4"])
         p2 = Server("dc2", bin_path, mod_path, workdir,
                     ["--GeminiCRDT.site-id", "dc2", "--appendonly", "yes", "--appendfsync", "everysec"])
         p3 = Server("dc3", bin_path, mod_path, workdir,

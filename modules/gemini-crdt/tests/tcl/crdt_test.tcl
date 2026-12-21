@@ -365,11 +365,13 @@ if {[catch {
     set su [redis_connect 127.0.0.1 $port]
     rc $su AUTH sync2 any
     assert_eq [kv_get [rc $su CRDT.MERGE acl3 $d0] changed] 1 "+@crdt-sync allows MERGE"
+    assert_eq [kv_get [rc $su CRDT.COMPACT acl3] write_gen] 2 "+@crdt-sync allows COMPACT"
     assert_err {rc $su CRDT.SET.ADD acl3 z} "NOPERM*" "+@crdt-sync does not allow local writes"
     close $su
     set au [redis_connect 127.0.0.1 $port]
     rc $au AUTH app2 any
     assert_err {rc $au CRDT.MERGE acl3 $d0} "NOPERM*" "-@crdt-sync denies MERGE"
+    assert_err {rc $au CRDT.COMPACT acl3} "NOPERM*" "-@crdt-sync denies COMPACT"
     assert_eq [rc $au CRDT.SET.ADD acl4 z] 1 "-@crdt-sync keeps local writes"
     close $au
   }
@@ -390,6 +392,7 @@ if {[catch {
   rc $fd CRDT.GC n3
   rc $fd CRDT.LWW.SET n4 v
   rc $fd CRDT.MAP.SET n5 f v
+  rc $fd CRDT.COMPACT n2
   send_command $sub PING
   set events {}
   while {1} {
@@ -402,7 +405,7 @@ if {[catch {
                        "__keyevent@0__:crdt.counter.incrby n2" "__keyevent@0__:crdt.merge n3" \
                        "__keyevent@0__:crdt.clear n1" "__keyevent@0__:crdt.set.rem n3" \
                        "__keyevent@0__:crdt.gc n3" "__keyevent@0__:crdt.lww.set n4" \
-                       "__keyevent@0__:crdt.map.set n5"] \
+                       "__keyevent@0__:crdt.map.set n5" "__keyevent@0__:crdt.compact n2"] \
     "events only for state changes, named after the command"
   rc $fd CONFIG SET notify-keyspace-events ""
 
@@ -501,6 +504,9 @@ if {[catch {
   }
   rc $fd CRDT.SET.REM bigset member-000001-[string repeat x 24]
   assert_true {[string length [rc $fd CRDT.DELTA bigset]] > 131072} "big set encodes to more than two chunks"
+  rc $fd CRDT.COUNTER.INCRBY aof_fold 42
+  rc $fd CRDT.COMPACT aof_fold
+  rc $fd CRDT.COUNTER.INCRBY aof_fold 8
   rc $fd CONFIG SET appendonly yes
   wait_aof_rewrite $fd
   rc $fd BGREWRITEAOF
@@ -511,11 +517,13 @@ if {[catch {
     if {[string toupper [lindex $cmd 0]] eq "CRDT.LOADCHUNK" && [lindex $cmd 1] eq "bigset"} { incr chunks }
   }
   assert_true {$chunks >= 3} "big set is written as several CRDT.LOADCHUNK commands ($chunks)"
-  # Writes after the rewrite go to the incremental file as CRDT.MERGE / CRDT.GC.
+  # Writes after the rewrite go to the incremental file as CRDT.MERGE / CRDT.GC / CRDT.COMPACT.
   rc $fd CRDT.SET.ADD bigset tail-1
   rc $fd CRDT.COUNTER.INCRBY c 7
   rc $fd CRDT.GC bigset
-  set keys [concat $keys bigset bigmap]
+  rc $fd CRDT.COUNTER.INCRBY aof_inc 19
+  rc $fd CRDT.COMPACT aof_inc
+  set keys [concat $keys bigset bigmap aof_fold aof_inc]
   foreach k $keys {
     set before($k) [list [rc $fd DEBUG DIGEST-VALUE $k] [state_digest $fd $k]]
   }
@@ -599,6 +607,7 @@ if {[catch {
   assert_err {rc $f2 CRDT.COUNTER.INCRBY k 1} "ERR CRDT site-id is not configured*" "counter without site-id"
   assert_err {rc $f2 CRDT.CLEAR k} "ERR CRDT site-id is not configured*" "CLEAR without site-id"
   assert_err {rc $f2 CRDT.GC k} "ERR CRDT site-id is not configured*" "GC without FLOOR needs site-id"
+  assert_err {rc $f2 CRDT.COMPACT k} "ERR CRDT site-id is not configured*" "COMPACT without site-id"
   set d [rc $fd CRDT.DELTA src]
   assert_eq [kv_get [rc $f2 CRDT.MERGE k $d] changed] 1 "MERGE works without site-id"
   assert_eq [rc $f2 CRDT.SET.MEMBERS k] {c e f} "reads work without site-id"
@@ -643,6 +652,9 @@ if {[catch {
   assert_err {rc $fd CRDT.COMPACT c FOLD 1} "ERR CRDT fold generation requires write_gen >= folded_gen + 1*" \
     "COMPACT FOLD without write_gen >= folded_gen + 1"
   assert_err {rc $fd CRDT.COMPACT kbr} "CRDTKEY*" "COMPACT rejects binding mismatch"
+  rc $fd SET str_cmp plain
+  assert_err {rc $fd CRDT.COMPACT str_cmp} "WRONGTYPE*" "COMPACT rejects non-CRDT key"
+  rc $fd DEL str_cmp
 
   # Create 5 distinct writers on a counter via DUMP/DEL/RESTORE cycles, then fold gen 0 -> 1.
   rc $fd CRDT.COUNTER.INCRBY cmpc 10
@@ -664,11 +676,42 @@ if {[catch {
   assert_eq [rc $fd CRDT.COUNTER.GET cmpc] 30 "counter sum preserved after fold"
   assert_eq [info_field $fd GeminiCRDT GeminiCRDT_writers_reclaimed] [expr {$rec_before + 5}] "writers_reclaimed metric"
   assert_eq [info_field $fd GeminiCRDT GeminiCRDT_writer_compactions] [expr {$cmp_before + 1}] "writer_compactions metric"
+  # Re-running CRDT.COMPACT on an idle compacted key must not advance write_gen unnecessarily.
+  set idle_res [rc $fd CRDT.COMPACT cmpc]
+  assert_eq [kv_get $idle_res write_gen] 2 "idle COMPACT keeps write_gen at 2"
+  assert_eq [kv_get $idle_res folded_gen] 1 "idle COMPACT keeps folded_gen at 1"
+  assert_eq [kv_get $idle_res writers_reclaimed] 0 "idle COMPACT reclaims 0"
   assert_eq [rc $fd CRDT.COUNTER.INCRBY cmpc 7] 37 "writes continue after fold"
   assert_eq [crdt_info $fd cmpc writers] 1 "new write creates gen=2 writer"
   assert_match "dc1/g2/????????????????" [lindex [crdt_info $fd cmpc vv] 0] "new writer is at gen 2"
   assert_eq [rc $fd CRDT.CLEAR cmpc] 1 "CLEAR resets both folded baseline and gen=2 slot"
   assert_eq [rc $fd CRDT.COUNTER.GET cmpc] 0 "counter is 0 after CLEAR"
+
+  # Large generation jump completes in O(writers) without hanging, and > kMaxGeneration is rejected.
+  rc $fd CRDT.COUNTER.INCRBY cmp_jump 11
+  set jadv [rc $fd CRDT.COMPACT cmp_jump ADVANCE 1000000000000]
+  assert_eq [kv_get $jadv write_gen] 1000000000000 "large ADVANCE accepted"
+  set jfld [rc $fd CRDT.COMPACT cmp_jump FOLD 999999999999]
+  assert_eq [kv_get $jfld folded_gen] 999999999999 "large FOLD jump completes fast"
+  assert_eq [kv_get $jfld writers_reclaimed] 1 "large FOLD reclaims gen 0 writer"
+  assert_eq [rc $fd CRDT.COUNTER.GET cmp_jump] 11 "counter value preserved across large jump"
+  assert_err {rc $fd CRDT.COMPACT cmp_jump ADVANCE 9223372036854775806} "ERR value is not an integer*" \
+    "ADVANCE above kMaxGeneration rejected"
+
+  # UNLINK remembers write_gen synchronously before lazyfree so recreate does not regress write_gen.
+  rc $fd CRDT.COUNTER.INCRBY cmp_unlink 9
+  rc $fd CRDT.COMPACT cmp_unlink
+  assert_eq [crdt_info $fd cmp_unlink write_gen] 2 "write_gen=2 before UNLINK"
+  assert_eq [rc $fd UNLINK cmp_unlink] 1 "UNLINK folded key"
+  assert_eq [rc $fd CRDT.COUNTER.INCRBY cmp_unlink 4] 4 "recreate after UNLINK"
+  assert_true {[crdt_info $fd cmp_unlink write_gen] >= 2} "recreated key after UNLINK preserves write_gen >= 2"
+
+  # RESP3 map reply for CRDT.COMPACT.
+  set r3 [redis_connect 127.0.0.1 $port]
+  rc $r3 HELLO 3
+  set r3rep [rc_typed $r3 CRDT.COMPACT cmpc]
+  assert_eq [lindex $r3rep 0] "%" "COMPACT returns a RESP3 map"
+  close $r3
 
   # CRDT.COMPACT FORCE reclaims dead writers with tombstones.
   rc $fd CRDT.SET.ADD cmps a b

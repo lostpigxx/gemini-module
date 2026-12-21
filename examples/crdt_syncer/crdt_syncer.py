@@ -257,13 +257,21 @@ class Connection:
 
 def _varint(data, pos):
     shift = value = 0
-    while True:
+    n = len(data)
+    for i in range(10):
+        if pos >= n:
+            raise ValueError("truncated varint")
         b = data[pos]
         pos += 1
+        if i == 9 and b > 1:
+            raise ValueError("varint overflow")
         value |= (b & 0x7F) << shift
-        if not b & 0x80:
+        if not (b & 0x80):
+            if i > 0 and b == 0:
+                raise ValueError("non-minimal varint")
             return value, pos
         shift += 7
+    raise ValueError("varint too long")
 
 
 def _put_varint(out, v):
@@ -279,36 +287,51 @@ def _put_varint(out, v):
 
 def decode_context(data):
     """GMCD v2 CONTEXT bytes -> (write_gen, folded_gen, {(site, gen, wid): [(lo, hi), ...]})."""
-    if len(data) < 8 or data[:4] != b"GMCD" or data[4] != 2 or data[5] != 2:
+    if len(data) < 8 or data[:4] != b"GMCD" or data[4] != 2 or data[5] != 2 or data[6] != 0 or data[7] != 0:
         raise ValueError("not a GMCD v2 CONTEXT encoding")
+    nbytes = len(data)
     pos = 8
     ns, pos = _varint(data, pos)
     sites = []
     for _ in range(ns):
         n, pos = _varint(data, pos)
+        if pos + n > nbytes:
+            raise ValueError("truncated site name")
         sites.append(bytes(data[pos:pos + n]))
         pos += n
     nw, pos = _varint(data, pos)
     writers = []
     for _ in range(nw):
         s, pos = _varint(data, pos)
+        if s >= len(sites):
+            raise ValueError("site index out of range")
         gen, pos = _varint(data, pos)
+        if pos + 8 > nbytes:
+            raise ValueError("truncated writer id")
         wid = int.from_bytes(data[pos:pos + 8], "little")
         pos += 8
         writers.append((sites[s], gen, wid))
     write_gen, pos = _varint(data, pos)
     folded_gen, pos = _varint(data, pos)
+    if folded_gen > 0 and write_gen < folded_gen + 1:
+        raise ValueError("invalid generation pair")
     m, pos = _varint(data, pos)
     ctx = {}
     for _ in range(m):
         w, pos = _varint(data, pos)
+        if w >= len(writers):
+            raise ValueError("writer index out of range")
         k, pos = _varint(data, pos)
         ivs = []
         for _ in range(k):
             lo, pos = _varint(data, pos)
             hi, pos = _varint(data, pos)
+            if lo >= hi:
+                raise ValueError("invalid interval")
             ivs.append((lo, hi))
         ctx[writers[w]] = ivs
+    if pos != nbytes:
+        raise ValueError("trailing bytes in CONTEXT")
     return write_gen, folded_gen, ctx
 
 
@@ -372,25 +395,49 @@ def encode_context(ctx, write_gen=0, folded_gen=0):
 
 
 def intersect_contexts(contexts):
-    result = contexts[0]
-    for other in contexts[1:]:
-        merged = {}
-        for w, a in result.items():
-            b = other.get(w)
-            if not b:
+    """Intersects decoded CONTEXTs (either `(wg, fg, ctx)` tuples or bare `ctx` dicts).
+
+    Under GMCD v2, if a site has `w.gen < folded_gen` and `w not in ctx`, `w` was reclaimed on that
+    site and semantically covers `(0, inf]` (identity for intersection on `w`).
+    """
+    norm = []
+    for c in contexts:
+        if isinstance(c, tuple):
+            norm.append((c[-2], c[-1]))  # (folded_gen, ctx)
+        else:
+            norm.append((0, c))
+    if not norm:
+        return {}
+    all_writers = set()
+    for _, ctx in norm:
+        all_writers.update(ctx.keys())
+    result = {}
+    for w in all_writers:
+        cur = None
+        for fg, ctx in norm:
+            b = ctx.get(w)
+            if b is None:
+                if w[1] < fg:
+                    continue  # reclaimed on this site -> implicit (0, inf]
+                cur = []
+                break
+            if cur is None:
+                cur = list(b)
                 continue
             out, i, j = [], 0, 0
-            while i < len(a) and j < len(b):
-                lo, hi = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+            while i < len(cur) and j < len(b):
+                lo, hi = max(cur[i][0], b[j][0]), min(cur[i][1], b[j][1])
                 if lo < hi:
                     out.append((lo, hi))
-                if a[i][1] < b[j][1]:
+                if cur[i][1] < b[j][1]:
                     i += 1
                 else:
                     j += 1
-            if out:
-                merged[w] = out
-        result = merged
+            cur = out
+            if not cur:
+                break
+        if cur:
+            result[w] = cur
     return result
 
 
@@ -874,26 +921,38 @@ def cmd_serve(args):
 def cmd_gc_floor(args):
     """CRDT.GC key FLOOR <intersection of the remaining sites' contexts> on every remaining site."""
     conns = [Connection(u, args.cluster, args.password_env) for u in args.redis]
-    if args.all:
-        keys = list(dict.fromkeys(ChangeScanner(None).scan(conns[0])))
-    else:
-        keys = [k.encode() for k in args.key]
-    total = 0
-    for key in keys:
-        ctxs = []
+    try:
+        if args.all:
+            keys = list(dict.fromkeys(ChangeScanner(None).scan(conns[0])))
+        else:
+            keys = [k.encode() for k in args.key]
+        total = 0
+        for key in keys:
+            ctxs = []
+            skip = False
+            for c in conns:
+                try:
+                    raw = c.execute(key, "CRDT.CONTEXT", key)
+                except RespError as e:
+                    LOG.warning("CRDT.CONTEXT %r failed on %s:%d: %s", key, c.opts["host"], c.opts["port"], e)
+                    skip = True
+                    break
+                ctxs.append(decode_context(raw) if raw is not None else (0, 0, {}))
+            if skip:
+                continue
+            floor = intersect_contexts(ctxs)
+            if not floor:
+                continue
+            enc = encode_context(floor)
+            for c in conns:
+                try:
+                    total += c.execute(key, "CRDT.GC", key, "FLOOR", enc)
+                except RespError as e:
+                    LOG.warning("CRDT.GC %r FLOOR failed on %s:%d: %s", key, c.opts["host"], c.opts["port"], e)
+        print("collected %d tombstone(s) on %d key(s)" % (total, len(keys)))
+    finally:
         for c in conns:
-            raw = c.execute(key, "CRDT.CONTEXT", key)
-            ctxs.append(decode_context(raw)[2] if raw is not None else {})
-        floor = intersect_contexts(ctxs)
-        if not floor:
-            continue
-        enc = encode_context(floor)
-        for c in conns:
-            try:
-                total += c.execute(key, "CRDT.GC", key, "FLOOR", enc)
-            except RespError as e:
-                LOG.warning("CRDT.GC %r FLOOR failed on %s:%d: %s", key, c.opts["host"], c.opts["port"], e)
-    print("collected %d tombstone(s) on %d key(s)" % (total, len(keys)))
+            c.close()
     return 0
 
 
