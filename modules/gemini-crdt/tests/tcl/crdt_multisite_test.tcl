@@ -511,6 +511,87 @@ if {[catch {
   assert_eq [kv_get [rc $a CRDT.MERGE s7new2 $d_new2] changed] 1 "Scenario 7 brand-new key accepted after SAVE+restart"
   assert_eq [rc $a CRDT.COUNTER.GET s7new2] 9 "Scenario 7 brand-new key after restart = 9"
 
+  # Scenario 8 (PR #118 rev3 P1-1 / P1-2 / P1-3): 4096+ cache evictions MUST NOT drop live
+  # recovery obligations (COMPACT or restored-snapshot CLEAR/MAP.DEL) or regress MERGE->write gen!
+  # 8a: DEL -> INCRBY 7 -> 4100 unrelated evictions -> ordinary COMPACT still blocked (Counter & Map) -> 17.
+  rc $a CRDT.COUNTER.INCRBY s8ac 10
+  rc $a CRDT.MAP.INCRBY s8am f 10
+  sync_all $ab {s8ac s8am} 2
+  fold_ab $a $b s8ac
+  fold_ab $a $b s8am
+  rc $a DEL s8ac s8am
+  rc $a CRDT.COUNTER.INCRBY s8ac 7
+  rc $a CRDT.MAP.INCRBY s8am f 7
+  # 8b: old folded snapshot RESTORE (3 at (2,1)) after folding 10 at (4,3) -> +1 -> 4100 evictions -> CLEAR/MAP.DEL blocked!
+  rc $a CRDT.COUNTER.INCRBY s8bc 3
+  rc $a CRDT.MAP.INCRBY s8bm f 3
+  sync_all $ab {s8bc s8bm} 2
+  fold_ab $a $b s8bc
+  fold_ab $a $b s8bm
+  set dump_s8bc [rc $a DUMP s8bc]
+  set dump_s8bm [rc $a DUMP s8bm]
+  rc $b CRDT.COUNTER.INCRBY s8bc 7
+  rc $b CRDT.MAP.INCRBY s8bm f 7
+  sync_all $ab {s8bc s8bm} 2
+  fold_ab $a $b s8bc
+  fold_ab $a $b s8bm
+  rc $a DEL s8bc s8bm
+  rc $a RESTORE s8bc 0 $dump_s8bc
+  rc $a RESTORE s8bm 0 $dump_s8bm
+  rc $a CRDT.COUNTER.INCRBY s8bc 1
+  rc $a CRDT.MAP.INCRBY s8bm f 1
+  # 8c: gen-0 DELTA saved before fold -> DEL -> 4100 evictions -> MERGE old DELTA -> +7 -> still writes at gen >= 2 -> 17!
+  rc $a CRDT.COUNTER.INCRBY s8cc 10
+  rc $a CRDT.MAP.INCRBY s8cm f 10
+  sync_all $ab {s8cc s8cm} 2
+  set old_s8cc [rc $b CRDT.DELTA s8cc]
+  set old_s8cm [rc $b CRDT.DELTA s8cm]
+  fold_ab $a $b s8cc
+  fold_ab $a $b s8cm
+  rc $a DEL s8cc s8cm
+  # Force > 4096 unrelated key evictions on A!
+  for {set i 0} {$i < 4100} {incr i} {
+    set tk "s8ev:$i"
+    rc $a CRDT.COUNTER.INCRBY $tk 1
+    rc $a CRDT.COMPACT $tk
+    rc $a DEL $tk
+  }
+  # Verify 8a: COMPACT still blocked even after 4100 evictions!
+  assert_eq [kv_get [rc $a CRDT.COMPACT s8ac] folded_gen] 0 "Scenario 8a counter COMPACT blocked after 4100 evictions"
+  assert_eq [kv_get [rc $a CRDT.COMPACT s8am] folded_gen] 0 "Scenario 8a map COMPACT blocked after 4100 evictions"
+  sync_all $ab {s8ac s8am} 3
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s8ac] 17 "Scenario 8a counter = 17"
+    assert_eq [rc $f CRDT.MAP.GET s8am f] 17 "Scenario 8a map = 17"
+  }
+  # Verify 8b: CLEAR / MAP.DEL / MAP.SET still rejected after 4100 evictions (and survives SAVE+restart)!
+  assert_err {rc $a CRDT.CLEAR s8bc} "CRDTSTALE*" "Scenario 8b counter CLEAR blocked after 4100 evictions"
+  assert_err {rc $a CRDT.CLEAR s8bm} "CRDTSTALE*" "Scenario 8b map CLEAR blocked after 4100 evictions"
+  assert_err {rc $a CRDT.MAP.DEL s8bm f} "CRDTSTALE*" "Scenario 8b MAP.DEL blocked after 4100 evictions"
+  sync_all $ab {s8bc s8bm} 3
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s8bc] 11 "Scenario 8b counter = 11 (preserves 7 + 3 + 1)"
+    assert_eq [rc $f CRDT.MAP.GET s8bm f] 11 "Scenario 8b map = 11 (preserves 7 + 3 + 1)"
+  }
+  # Verify 8c: delayed old DELTA followed by +7 writes at gen >= 2 -> both sites converge to 17!
+  rc $a CRDT.MERGE s8cc $old_s8cc
+  rc $a CRDT.MERGE s8cm $old_s8cm
+  assert_eq [rc $a CRDT.COUNTER.INCRBY s8cc 7] 17 "Scenario 8c local +7 returns 17"
+  assert_eq [rc $a CRDT.MAP.INCRBY s8cm f 7] 17 "Scenario 8c map +7 returns 17"
+  assert_true {[crdt_info $a s8cc write_gen] >= 2} "Scenario 8c write_gen >= 2 after MERGE->write"
+  assert_true {[crdt_info $a s8cm write_gen] >= 2} "Scenario 8c map write_gen >= 2 after MERGE->write"
+  sync_all $ab {s8cc s8cm} 3
+  foreach f $ab {
+    assert_eq [rc $f CRDT.COUNTER.GET s8cc] 17 "Scenario 8c counter converges to 17"
+    assert_eq [rc $f CRDT.MAP.GET s8cm f] 17 "Scenario 8c map converges to 17"
+  }
+  # And a brand-new key on B still syncs to A immediately after all 8200 evictions!
+  rc $b CRDT.COUNTER.INCRBY s8brandnew 13
+  set d_s8new [rc $b CRDT.DELTA s8brandnew]
+  assert_eq [kv_get [rc $a CRDT.MERGE s8brandnew $d_s8new] changed] 1 "Scenario 8 brand-new key first MERGE succeeds"
+  assert_eq [rc $a CRDT.COUNTER.GET s8brandnew] 13 "Scenario 8 brand-new key = 13"
+  converged $ab {s8ac s8am s8bc s8bm s8cc s8cm s8brandnew} "Scenario 8"
+
   foreach f $sites { close $f }
 } err]} {
   puts "FATAL ERROR: $err"

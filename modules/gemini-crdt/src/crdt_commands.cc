@@ -240,21 +240,42 @@ void SignalModified(RedisModuleCtx* ctx, RedisModuleString* key) {
   if (RedisModule_SignalModifiedKey) RedisModule_SignalModifiedKey(ctx, key);
 }
 
-// True when a key was previously synced with peers, then locally deleted, and has not yet
-// recovered both its remembered folded_gen baseline and every previously known peer site.
-bool NeedsBaselineRecovery(const CrdtObject* obj, std::string_view site) {
+// Synchronizes a live object's RecoveryObligation with CrdtProcessState (combining any deleted-key
+// cache entry and persisted active_recovery_), promotes active obligations out of the evictable
+// deleted-key cache, and clears them once the object has recovered both folded_gen and all peers.
+bool SyncAndCheckRecovery(CrdtObject* obj, std::string_view site, bool promote = true) {
   if (!obj || obj->binding == 0) return false;
+  auto& ps = GetCrdtProcessState();
   DeletedGenInfo rec;
-  if (!GetCrdtProcessState().RecallKeyGen(obj->binding, &rec)) return false;
-  if (rec.required_peers.empty()) return false;
-  if (obj->folded_gen < rec.folded_gen) return true;
-  for (const std::string& p : rec.required_peers) {
-    if (!site.empty() && p == site) continue;
-    int64_t ps = obj->tables.FindSite(p);
-    if (ps < 0 || obj->peers.find(static_cast<uint32_t>(ps)) == obj->peers.end()) return true;
+  if (ps.RecallKeyGen(obj->binding, &rec) && !rec.required_peers.empty()) {
+    obj->recovery.MergeFrom(rec.folded_gen, rec.required_peers);
   }
-  return false;
+  RecoveryObligation act;
+  if (ps.RecallActiveRecovery(obj->binding, &act) && act.Active()) {
+    obj->recovery.MergeFrom(act.required_folded_gen, act.required_peers);
+  }
+  if (!obj->recovery.Active()) return false;
+  bool satisfied = obj->folded_gen >= obj->recovery.required_folded_gen;
+  if (satisfied) {
+    for (const std::string& p : obj->recovery.required_peers) {
+      if (!site.empty() && p == site) continue;
+      int64_t ps_idx = obj->tables.FindSite(p);
+      if (ps_idx < 0 || obj->peers.find(static_cast<uint32_t>(ps_idx)) == obj->peers.end()) {
+        satisfied = false;
+        break;
+      }
+    }
+  }
+  if (satisfied) {
+    obj->recovery.Clear();
+    if (promote) ps.ClearActiveRecovery(obj->binding, obj->write_gen);
+    return false;
+  }
+  if (promote) ps.SetActiveRecovery(obj->binding, obj->recovery);
+  return true;
 }
+
+bool NeedsBaselineRecovery(CrdtObject* obj, std::string_view site) { return SyncAndCheckRecovery(obj, site); }
 
 // Watermark protection: caps tombstone growth during partitions by folding the oldest tombstones
 // into gc_floor and replicating the floor explicitly (design 5.4).
@@ -305,16 +326,17 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
     created = true;
   }
 
-  DeletedGenInfo key_rec;
-  bool has_key_rec = ps.RecallKeyGen(obj->binding, &key_rec);
+  // Promote/check any recovery obligation before writing so live unrecovered keys remain protected
+  // even after > 4096 unrelated key deletions and across SAVE + restart.
+  bool unrecovered = SyncAndCheckRecovery(obj, site, /*promote=*/!created);
   LocalEnv env;
   env.site = site;
   env.epoch = ps.epoch;
   env.now_ms = NowMs();
-  // Newly created keys inherit the monotonic write_gen floor (including evicted_write_gen_);
-  // existing keys only apply exact per-key remembered floors so unrelated new keys stay at gen 0.
-  env.min_write_gen = created ? ps.RecallWriteGen(obj->binding) : (has_key_rec ? key_rec.write_gen : 0);
-  env.required_folded_gen = (has_key_rec && !key_rec.required_peers.empty()) ? key_rec.folded_gen : 0;
+  // Always apply the monotonic write_gen floor (including evicted_write_gen_) so even a deleted key
+  // first recreated via a delayed pre-fold MERGE writes above any previously folded generation.
+  env.min_write_gen = ps.RecallWriteGen(obj->binding);
+  env.required_folded_gen = unrecovered ? obj->recovery.required_folded_gen : 0;
   env.clock = &ps.clock;
   env.random_wid = RandomWid;
 
@@ -335,7 +357,10 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
     }
     return reply(ctx, obj, res);
   }
-  if (created) RedisModule_ModuleTypeSetValue(k.key, CrdtModuleType, obj);
+  if (created) {
+    RedisModule_ModuleTypeSetValue(k.key, CrdtModuleType, obj);
+    if (obj->recovery.Active()) ps.SetActiveRecovery(obj->binding, obj->recovery);
+  }
   SignalModified(ctx, argv[1]);
   std::string enc;
   EncodeDelta(delta, &enc);
@@ -804,10 +829,18 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   // Reject delayed pre-fold deltas on a locally deleted multi-site key before it has recovered the
   // remembered folded baseline (per-key lookup only so unrelated brand-new keys are never blocked).
   if (ActsAsPrimary(flags)) {
+    uint64_t req_fg = 0;
     DeletedGenInfo rec;
-    if (ps.RecallKeyGen(key_binding, &rec) && !rec.required_peers.empty() && rec.folded_gen > 0 &&
-        (!k.obj || k.obj->folded_gen < rec.folded_gen) && delta.st.folded_gen < rec.folded_gen &&
-        delta.st.write_gen <= rec.folded_gen) {
+    if (ps.RecallKeyGen(key_binding, &rec) && !rec.required_peers.empty()) req_fg = rec.folded_gen;
+    RecoveryObligation act;
+    if (ps.RecallActiveRecovery(key_binding, &act) && act.Active() && act.required_folded_gen > req_fg) {
+      req_fg = act.required_folded_gen;
+    }
+    if (k.obj && k.obj->recovery.Active() && k.obj->recovery.required_folded_gen > req_fg) {
+      req_fg = k.obj->recovery.required_folded_gen;
+    }
+    if (req_fg > 0 && (!k.obj || k.obj->folded_gen < req_fg) && delta.st.folded_gen < req_fg &&
+        delta.st.write_gen <= req_fg) {
       m.stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
       return RedisModule_ReplyWithError(ctx, kErrStale);
     }
@@ -854,6 +887,7 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (stats.data_changed) Notify(ctx, "crdt.merge", argv[1]);
     const std::string& site = GetCrdtConfig().site_id;
     if (ActsAsPrimary(flags)) {
+      SyncAndCheckRecovery(obj, site);
       if (GetCrdtConfig().auto_gc.load() && !site.empty()) {
         AutoCollect(ctx, argv[1], obj, site);
       }

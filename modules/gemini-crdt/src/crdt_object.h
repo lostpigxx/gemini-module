@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -325,10 +326,28 @@ struct OwnWriter {
   uint64_t epoch = 0;
 };
 
+// Local-only recovery obligation for a live key recreated or restored after a local DEL.
+// Never encoded on the wire, replicated, or included in StateDigest.
+struct RecoveryObligation {
+  uint64_t required_folded_gen = 0;
+  std::set<std::string> required_peers;
+
+  bool Active() const { return !required_peers.empty(); }
+  void Clear() {
+    required_folded_gen = 0;
+    required_peers.clear();
+  }
+  void MergeFrom(uint64_t fg, const std::set<std::string>& peers) {
+    if (fg > required_folded_gen) required_folded_gen = fg;
+    required_peers.insert(peers.begin(), peers.end());
+  }
+};
+
 class CrdtObject : public CrdtState {
  public:
   uint64_t binding = 0;
-  OwnWriter own;  // memory only: never encoded, replicated, digested or copied
+  OwnWriter own;                // memory only: never encoded, replicated, digested or copied
+  RecoveryObligation recovery;  // memory only: survives unrelated cache evictions while key is alive
 
   CrdtObject() = default;
   explicit CrdtObject(CrdtType t) {

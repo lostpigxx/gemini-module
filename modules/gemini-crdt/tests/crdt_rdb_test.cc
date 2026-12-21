@@ -222,14 +222,18 @@ TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
   DeletedGenInfo brand_new;
   EXPECT_FALSE(ps.RecallKeyGen(KeyBinding(0, "brand_new_unrelated"), &brand_new));
 
-  // Persist via AuxSaveCrdt2, wipe process state, reload via AuxLoadCrdt.
+  // Persist via AuxSaveCrdt2 (including active_recovery_ for a live unrecovered key), wipe, reload.
   uint64_t b_live = KeyBinding(0, "surviving_remembered");
   ps.RememberGen(b_live, DeletedGenInfo{20, 18, {"dc2", "dc3"}});
+  uint64_t b_active = KeyBinding(0, "live_unrecovered_key");
+  ps.SetActiveRecovery(b_active, RecoveryObligation{3, {"dc2"}});
   MockRdbStream stream;
   AuxSaveCrdt2(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
   ps.ClearRememberedGens();
   EXPECT_EQ(ps.RecallWriteGen(b_first), 0u);
   EXPECT_EQ(ps.RecallWriteGen(b_live), 0u);
+  RecoveryObligation act_got;
+  EXPECT_FALSE(ps.RecallActiveRecovery(b_active, &act_got));
 
   stream.Rewind();
   ASSERT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
@@ -240,6 +244,21 @@ TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
   EXPECT_EQ(live_got.write_gen, 20u);
   EXPECT_EQ(live_got.folded_gen, 18u);
   EXPECT_EQ(live_got.required_peers, (std::set<std::string>{"dc2", "dc3"}));
+  ASSERT_TRUE(ps.RecallActiveRecovery(b_active, &act_got));
+  EXPECT_EQ(act_got.required_folded_gen, 3u);
+  EXPECT_EQ(act_got.required_peers, (std::set<std::string>{"dc2"}));
+
+  // Pre-release AUX v1 compatibility loader still loads cleanly.
+  MockRdbStream v1;
+  RedisModule_SaveUnsigned(v1.IO(), 1);  // ver = 1
+  RedisModule_SaveUnsigned(v1.IO(), 9);  // ev_wg
+  RedisModule_SaveUnsigned(v1.IO(), 1);  // ev_fg
+  RedisModule_SaveUnsigned(v1.IO(), 1);  // ev_hp
+  RedisModule_SaveUnsigned(v1.IO(), 0);  // count = 0
+  ps.ClearRememberedGens();
+  v1.Rewind();
+  ASSERT_EQ(AuxLoadCrdt(v1.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  EXPECT_EQ(ps.RecallWriteGen(KeyBinding(0, "any")), 9u);
 
   // Reject bad encver or truncated AUX payload.
   stream.Rewind();
