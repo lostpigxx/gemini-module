@@ -2081,18 +2081,22 @@ bool DecodeCursorResponse(std::string_view data, RpcCursorResponse& out) {
 }
 
 void EncodeSlotSkipMembersRequest(const RpcSlotSkipMembersRequest& req, std::string& out) {
-  BinaryWriter w(32 + req.slot_ranges.size() * 4);
+  BinaryWriter w(64 + req.job_name.size() + req.slot_ranges.size() * 4);
+  w.WriteString(req.job_name);
   w.WriteVarUint(static_cast<uint64_t>(req.slot_ranges.size()));
   for (const auto& [lo, hi] : req.slot_ranges) {
     w.WriteU16(lo);
     w.WriteU16(hi);
   }
+  w.WriteVarUint(req.offset);
+  w.WriteVarUint(req.max_bytes);
   out = w.TakeBuffer();
 }
 
 bool DecodeSlotSkipMembersRequest(std::string_view data, RpcSlotSkipMembersRequest& out) {
   out = RpcSlotSkipMembersRequest{};
   BinaryReader r(data);
+  if (!r.ReadString(out.job_name, 256)) return false;
   uint64_t count = 0;
   if (!r.ReadVarUint(count) || count > 16384 || count > r.Remaining()) return false;
   out.slot_ranges.reserve(static_cast<size_t>(count));
@@ -2101,6 +2105,8 @@ bool DecodeSlotSkipMembersRequest(std::string_view data, RpcSlotSkipMembersReque
     if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
     out.slot_ranges.emplace_back(lo, hi);
   }
+  if (!r.ReadVarUint(out.offset)) return false;
+  if (!r.ReadVarUint(out.max_bytes)) return false;
   return r.AtEnd();
 }
 
@@ -2113,6 +2119,8 @@ void EncodeSlotSkipMembersResponse(const RpcSlotSkipMembersResponse& resp, std::
     w.WriteString(idx_name);
     w.WriteStringVec(docs);
   }
+  w.WriteBool(resp.has_more);
+  w.WriteVarUint(resp.next_offset);
   out = w.TakeBuffer();
 }
 
@@ -2128,9 +2136,12 @@ bool DecodeSlotSkipMembersResponse(std::string_view data, RpcSlotSkipMembersResp
     std::string idx_name;
     std::vector<std::string> docs;
     if (!r.ReadString(idx_name, kMaxErrorMsgBytes) || idx_name.empty()) return false;
-    if (!r.ReadStringVec(docs, kMaxRpcVecItems, kMaxErrorMsgBytes)) return false;
+    // Allow doc IDs up to kMaxRpcPayloadBytes (never truncate at kMaxErrorMsgBytes 4 KiB).
+    if (!r.ReadStringVec(docs, kMaxRpcVecItems, kMaxRpcPayloadBytes)) return false;
     out.index_members.emplace_back(std::move(idx_name), std::move(docs));
   }
+  if (!r.ReadBool(out.has_more)) return false;
+  if (!r.ReadVarUint(out.next_offset)) return false;
   return r.AtEnd();
 }
 

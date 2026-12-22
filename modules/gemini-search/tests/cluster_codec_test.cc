@@ -1171,19 +1171,28 @@ TEST(ClusterCodecTest, SlotOwnershipAndSkipMembersRoundTrip) {
   EXPECT_FALSE(aresp_out.ok);
   EXPECT_TRUE(aresp_out.slot_moved);
 
-  // 4. RpcSlotSkipMembersRequest / Response round-trip and opcode framing
+  // 4. RpcSlotSkipMembersRequest / Response round-trip (job_name, pagination, >4 KiB doc IDs)
   RpcSlotSkipMembersRequest mreq;
+  mreq.job_name = "0123456789abcdef0123456789abcdef01234567";
   mreq.slot_ranges = {{13362, 13362}, {0, 10}};
+  mreq.offset = 128;
+  mreq.max_bytes = 4 * 1024 * 1024;
   std::string mreq_wire;
   EncodeSlotSkipMembersRequest(mreq, mreq_wire);
   RpcSlotSkipMembersRequest mreq_out;
   ASSERT_TRUE(DecodeSlotSkipMembersRequest(mreq_wire, mreq_out));
+  EXPECT_EQ(mreq_out.job_name, mreq.job_name);
   EXPECT_EQ(mreq_out.slot_ranges, mreq.slot_ranges);
+  EXPECT_EQ(mreq_out.offset, 128u);
+  EXPECT_EQ(mreq_out.max_bytes, 4u * 1024u * 1024u);
 
+  std::string long_doc_id = "{asm9}:skip_h:" + std::string(65536, 'k');
   RpcSlotSkipMembersResponse mresp;
   mresp.ok = true;
+  mresp.has_more = true;
+  mresp.next_offset = 256;
   mresp.index_members = {
-      {"idx_skip_hash", {"{asm9}:skip_h:new", "{asm9}:skip_h:stream"}},
+      {"idx_skip_hash", {"{asm9}:skip_h:new", long_doc_id}},
       {"idx_skip_json", {"{asm9}:skip_j:new"}},
   };
   std::string mresp_wire;
@@ -1191,6 +1200,8 @@ TEST(ClusterCodecTest, SlotOwnershipAndSkipMembersRoundTrip) {
   RpcSlotSkipMembersResponse mresp_out;
   ASSERT_TRUE(DecodeSlotSkipMembersResponse(mresp_wire, mresp_out));
   EXPECT_TRUE(mresp_out.ok);
+  EXPECT_TRUE(mresp_out.has_more);
+  EXPECT_EQ(mresp_out.next_offset, 256u);
   ASSERT_EQ(mresp_out.index_members.size(), 2u);
   EXPECT_EQ(mresp_out.index_members[0].first, "idx_skip_hash");
   EXPECT_EQ(mresp_out.index_members[0].second, mresp.index_members[0].second);

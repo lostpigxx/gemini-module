@@ -595,6 +595,11 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
     resp.error_msg = "ERR index not found";
     return resp;
   }
+  if (entry_ptr->spec.skip_initial_scan && IsAnyAssignedSlotSkipSyncPending(req.assigned_slots)) {
+    resp.ok = false;
+    resp.error_msg = "ERR SKIPINITIALSCAN index membership sync pending after slot migration";
+    return resp;
+  }
 
   const auto& entry = *entry_ptr;
   TouchIndex(entry);

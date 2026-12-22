@@ -795,6 +795,7 @@ void ClusterManager::SetLocalSlotsOwned(const ValkeyModuleSlotRange* ranges, uin
 
 bool ClusterManager::FastLocalOwnsSlots(
     const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) const {
+  if (force_slot_moved_.load(std::memory_order_acquire)) return false;
   if (assigned_slots.empty() || !local_owned_slots_ready_.load(std::memory_order_acquire)) {
     return true;
   }
@@ -811,6 +812,7 @@ bool ClusterManager::FastLocalOwnsSlots(
 
 bool ClusterManager::VerifyLocalOwnsSlotsWithRefresh(
     const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) {
+  if (force_slot_moved_.load(std::memory_order_acquire)) return false;
   if (assigned_slots.empty()) return true;
   if (FastLocalOwnsSlots(assigned_slots)) return true;
   // Rare mismatch: refresh topology once under detached context to distinguish stale local
@@ -866,6 +868,18 @@ void OnClusterShutdownEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/,
 
 int HandleDebugClusterCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   auto& mgr = ClusterManager::Instance();
+
+  // Subcommand: FT._DEBUG CLUSTER FORCE_SLOT_MOVED <0|1>
+  if (argc >= 4 && MatchArg(ArgView(argv[2]), "FORCE_SLOT_MOVED")) {
+    mgr.SetForceSlotMovedForTest(ArgView(argv[3]) == "1");
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+  }
+
+  // Subcommand: FT._DEBUG CLUSTER FAIL_SKIP_SYNC <0|1>
+  if (argc >= 4 && MatchArg(ArgView(argv[2]), "FAIL_SKIP_SYNC")) {
+    mgr.SetFailSkipSyncForTest(ArgView(argv[3]) == "1");
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+  }
 
   // Subcommand: FT._DEBUG CLUSTER PING [timeout_ms]
   if (argc >= 3 && MatchArg(ArgView(argv[2]), "PING")) {

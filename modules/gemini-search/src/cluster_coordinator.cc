@@ -1073,10 +1073,20 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
         sctx->finished = true;
         to_unblock = sctx->bc;
         sctx->bc = nullptr;
-      } else if (sctx->saw_slot_moved && sctx->slot_moved_retries < kMaxSlotMovedRetries &&
-                 (ClusterNowMs() - sctx->start_ms) < RpcBudget(sctx->plan.timeout_ms)) {
-        retry_moved = true;
-        retry_attempt = ++sctx->slot_moved_retries;
+      } else if (sctx->saw_slot_moved) {
+        if (sctx->slot_moved_retries < kMaxSlotMovedRetries &&
+            (ClusterNowMs() - sctx->start_ms) < RpcBudget(sctx->plan.timeout_ms)) {
+          retry_moved = true;
+          retry_attempt = ++sctx->slot_moved_retries;
+        } else if (!sctx->on_timeout_return) {
+          sctx->error_msg = "ERR cluster query timed out during slot migration";
+          sctx->finished = true;
+          to_unblock = sctx->bc;
+          sctx->bc = nullptr;
+        } else {
+          ClusterManager::Instance().RecordPartialResult();
+          offload_merge = true;
+        }
       } else {
         offload_merge = true;
       }
@@ -1840,10 +1850,20 @@ void OnHybridPhase1ShardDone(const std::shared_ptr<ClusterHybridContext>& hctx, 
         hctx->finished = true;
         to_unblock = hctx->bc;
         hctx->bc = nullptr;
-      } else if (hctx->saw_slot_moved && hctx->slot_moved_retries < kMaxSlotMovedRetries &&
-                 (ClusterNowMs() - hctx->start_ms) < RpcBudget(hctx->plan.timeout_ms)) {
-        retry_moved = true;
-        retry_attempt = ++hctx->slot_moved_retries;
+      } else if (hctx->saw_slot_moved) {
+        if (hctx->slot_moved_retries < kMaxSlotMovedRetries &&
+            (ClusterNowMs() - hctx->start_ms) < RpcBudget(hctx->plan.timeout_ms)) {
+          retry_moved = true;
+          retry_attempt = ++hctx->slot_moved_retries;
+        } else if (!hctx->on_timeout_return) {
+          hctx->error_msg = "ERR cluster hybrid query timed out during slot migration";
+          hctx->finished = true;
+          to_unblock = hctx->bc;
+          hctx->bc = nullptr;
+        } else {
+          ClusterManager::Instance().RecordPartialResult();
+          offload_merge = true;
+        }
       } else {
         offload_merge = true;
       }
@@ -2832,26 +2852,15 @@ int ExecuteClusterDdl(ValkeyModuleCtx* ctx, RpcOpCode opcode, const std::string&
 
 bool FetchSlotSkipMembersSync(
     const std::vector<ShardNodeInfo>& source_peers,
+    const std::string& job_name,
     const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges,
     int64_t timeout_ms,
     std::unordered_map<std::string, std::unordered_set<std::string>>& out_members) {
   out_members.clear();
   if (source_peers.empty() || slot_ranges.empty()) return true;
+  if (job_name.empty()) return false;
   auto& mgr = ClusterManager::Instance();
   if (mgr.IsShuttingDown()) return false;
-
-  RpcSlotSkipMembersRequest req;
-  req.slot_ranges = slot_ranges;
-  std::string encoded;
-  EncodeSlotSkipMembersRequest(req, encoded);
-
-  struct SyncState {
-    std::mutex mu;
-    size_t pending = 0;
-    bool all_ok = true;
-    std::unordered_map<std::string, std::unordered_set<std::string>> merged;
-    std::promise<bool> done;
-  };
 
   std::vector<ShardNodeInfo> valid_peers;
   valid_peers.reserve(source_peers.size());
@@ -2862,45 +2871,50 @@ bool FetchSlotSkipMembersSync(
   }
   if (valid_peers.empty()) return false;
 
-  auto st = std::make_shared<SyncState>();
-  st->pending = valid_peers.size();
-  auto fut = st->done.get_future();
+  constexpr uint64_t kDefaultPageBytes = 4ULL * 1024ULL * 1024ULL;
+  constexpr size_t kMaxPagesPerPeer = 10000;
+  const int64_t deadline_ms = ClusterNowMs() + std::max<int64_t>(200, timeout_ms);
 
   for (const auto& peer : valid_peers) {
-    mgr.RpcClient().SendAsync(
-        peer.node_id, peer.ip, peer.rpc_port, RpcOpCode::kRpcSlotSkipMembers, encoded, timeout_ms,
-        [st](RpcResponse r) {
-          RpcSlotSkipMembersResponse resp;
-          bool ok = (r.status == RpcStatus::kOk) && ((r.flags & kRpcFlagError) == 0) &&
-                    DecodeSlotSkipMembersResponse(r.payload, resp) && resp.ok;
-          bool finish = false;
-          bool final_ok = false;
-          {
-            std::lock_guard<std::mutex> lk(st->mu);
-            if (!ok) {
-              st->all_ok = false;
-            } else {
-              for (auto& [idx_name, docs] : resp.index_members) {
-                auto& dst = st->merged[idx_name];
-                for (auto& d : docs) dst.insert(std::move(d));
-              }
-            }
-            if (st->pending > 0) --st->pending;
-            if (st->pending == 0) {
-              finish = true;
-              final_ok = st->all_ok;
-            }
-          }
-          if (finish) st->done.set_value(final_ok);
-        });
-  }
+    uint64_t offset = 0;
+    for (size_t page = 0; page < kMaxPagesPerPeer; ++page) {
+      int64_t rem_ms = deadline_ms - ClusterNowMs();
+      if (rem_ms <= 0) return false;
 
-  if (fut.wait_for(std::chrono::milliseconds(timeout_ms + 200)) != std::future_status::ready) {
-    return false;
+      RpcSlotSkipMembersRequest req;
+      req.job_name = job_name;
+      req.slot_ranges = slot_ranges;
+      req.offset = offset;
+      req.max_bytes = kDefaultPageBytes;
+      std::string encoded;
+      EncodeSlotSkipMembersRequest(req, encoded);
+
+      auto prom = std::make_shared<std::promise<std::pair<bool, RpcSlotSkipMembersResponse>>>();
+      auto fut = prom->get_future();
+      mgr.RpcClient().SendAsync(
+          peer.node_id, peer.ip, peer.rpc_port, RpcOpCode::kRpcSlotSkipMembers, encoded, rem_ms,
+          [prom](RpcResponse r) {
+            RpcSlotSkipMembersResponse resp;
+            bool ok = (r.status == RpcStatus::kOk) && ((r.flags & kRpcFlagError) == 0) &&
+                      DecodeSlotSkipMembersResponse(r.payload, resp) && resp.ok;
+            prom->set_value({ok, std::move(resp)});
+          });
+
+      if (fut.wait_for(std::chrono::milliseconds(rem_ms + 200)) != std::future_status::ready) {
+        return false;
+      }
+      auto [ok, resp] = fut.get();
+      if (!ok) return false;
+
+      for (auto& [idx_name, docs] : resp.index_members) {
+        auto& dst = out_members[idx_name];
+        for (auto& d : docs) dst.insert(std::move(d));
+      }
+      if (!resp.has_more) break;
+      if (resp.next_offset <= offset || page + 1 == kMaxPagesPerPeer) return false;
+      offset = resp.next_offset;
+    }
   }
-  if (!fut.get()) return false;
-  std::lock_guard<std::mutex> lk(st->mu);
-  out_members = std::move(st->merged);
   return true;
 }
 
@@ -3847,10 +3861,20 @@ void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
         c->finished = true;
         to_unblock = c->bc;
         c->bc = nullptr;
-      } else if (c->saw_slot_moved && c->slot_moved_retries < kMaxSlotMovedRetries &&
-                 (ClusterNowMs() - c->start_ms) < RpcBudget(c->plan.timeout_ms)) {
-        retry_moved = true;
-        retry_attempt = ++c->slot_moved_retries;
+      } else if (c->saw_slot_moved) {
+        if (c->slot_moved_retries < kMaxSlotMovedRetries &&
+            (ClusterNowMs() - c->start_ms) < RpcBudget(c->plan.timeout_ms)) {
+          retry_moved = true;
+          retry_attempt = ++c->slot_moved_retries;
+        } else if (!c->on_timeout_return) {
+          c->error_msg = "ERR cluster aggregate timed out during slot migration";
+          c->finished = true;
+          to_unblock = c->bc;
+          c->bc = nullptr;
+        } else {
+          ClusterManager::Instance().RecordPartialResult();
+          offload_reduce = true;
+        }
       } else {
         offload_reduce = true;
       }

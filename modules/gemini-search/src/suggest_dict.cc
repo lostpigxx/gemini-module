@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 
 // =============================================================
 // SuggestDict
@@ -69,9 +70,33 @@ void SuggestDict::Collect(const TrieNode* node, std::string prefix, std::vector<
   }
 }
 
+bool SuggestDict::CanAdd(const std::string& str, double score, bool incr,
+                         bool* out_is_new) const {
+  if (out_is_new) *out_is_new = true;
+  if (str.size() > kMaxSuggestionBytes || !std::isfinite(score)) return false;
+  const TrieNode* node = &root_;
+  for (char c : str) {
+    char lc = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    auto it = node->children.find(lc);
+    if (it == node->children.end()) {
+      return true;
+    }
+    node = it->second;
+  }
+  if (!node->is_terminal) {
+    return true;
+  }
+  if (out_is_new) *out_is_new = false;
+  if (incr) {
+    double updated = node->score + score;
+    if (!std::isfinite(updated)) return false;
+  }
+  return true;
+}
+
 bool SuggestDict::Add(const std::string& str, double score,
                       bool incr, const std::string& payload) {
-  if (str.size() > kMaxSuggestionBytes) return false;
+  if (str.size() > kMaxSuggestionBytes || !std::isfinite(score)) return false;
   std::string lower;
   lower.reserve(str.size());
   for (auto c : str)
@@ -84,10 +109,12 @@ bool SuggestDict::Add(const std::string& str, double score,
     node = child;
   }
   bool is_new = !node->is_terminal;
-  node->is_terminal = true;
-  if (incr) {
-    node->score += score;
+  if (incr && !is_new) {
+    double updated = node->score + score;
+    if (!std::isfinite(updated)) return false;
+    node->score = updated;
   } else {
+    node->is_terminal = true;
     node->score = score;
   }
   if (!payload.empty()) node->payload.assign(payload.data(), payload.size());

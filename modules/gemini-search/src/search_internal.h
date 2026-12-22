@@ -255,6 +255,7 @@ void OnReplicationRoleChanged(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint6
 void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
 bool IsAsmSlotImportingByIndex(int slot);
 bool IsAsmSlotImporting(std::string_view key, int* out_slot = nullptr);
+bool IsAnyAssignedSlotSkipSyncPending(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots);
 gemini_search::RpcSlotSkipMembersResponse CollectLocalSlotSkipMembers(
     const gemini_search::RpcSlotSkipMembersRequest& req);
 void PruneExpiredExportSkipSnapshots(int64_t now_ms);

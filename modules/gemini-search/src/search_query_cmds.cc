@@ -2798,6 +2798,11 @@ gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
     resp.error_msg = "ERR index not found";
     return resp;
   }
+  if (entry_ptr->spec.skip_initial_scan && IsAnyAssignedSlotSkipSyncPending(req.assigned_slots)) {
+    resp.ok = false;
+    resp.error_msg = "ERR SKIPINITIALSCAN index membership sync pending after slot migration";
+    return resp;
+  }
 
   const auto& entry = *entry_ptr;
   TouchIndex(entry);
@@ -3023,6 +3028,11 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
   if (!entry_ptr) {
     resp.ok = false;
     resp.error_msg = "ERR index not found";
+    return resp;
+  }
+  if (entry_ptr->spec.skip_initial_scan && IsAnyAssignedSlotSkipSyncPending(req.assigned_slots)) {
+    resp.ok = false;
+    resp.error_msg = "ERR SKIPINITIALSCAN index membership sync pending after slot migration";
     return resp;
   }
 

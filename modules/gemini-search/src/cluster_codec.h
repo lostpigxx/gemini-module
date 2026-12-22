@@ -625,14 +625,19 @@ bool DecodeCursorResponse(std::string_view data, RpcCursorResponse& out);
 
 // Atomic slot migration SKIPINITIALSCAN membership synchronization payloads
 struct RpcSlotSkipMembersRequest {
+  std::string job_name;
   std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
+  uint64_t offset = 0;      // pagination cursor over flattened sorted (index_name, doc_id) list
+  uint64_t max_bytes = 0;   // 0 => default 4 MiB page budget
 };
 
 struct RpcSlotSkipMembersResponse {
   bool ok = false;
   std::string error_msg;
-  // index_name -> doc_ids that belonged to this SKIPINITIALSCAN index in requested slots
+  // index_name -> doc_ids that belonged to this SKIPINITIALSCAN index in requested slots (this page)
   std::vector<std::pair<std::string, std::vector<std::string>>> index_members;
+  bool has_more = false;
+  uint64_t next_offset = 0;
 };
 
 void EncodeSlotSkipMembersRequest(const RpcSlotSkipMembersRequest& req, std::string& out);

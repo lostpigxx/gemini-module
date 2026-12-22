@@ -27,7 +27,7 @@ constexpr uint32_t kSugChunkMagic = 0x47534D47u;  // "GMSG"
 constexpr size_t kSugAofChunkBytes = 65536;
 constexpr size_t kMaxSugLoadEntries = 10000000;
 constexpr size_t kMaxSugPayloadBytes = 16 * 1024 * 1024;
-constexpr size_t kMaxSugStagingBytes = 64 * 1024 * 1024;
+constexpr size_t kMaxSugStagingBytes = 256 * 1024 * 1024;
 
 ValkeyModuleType* g_sug_dict_type = nullptr;
 std::atomic<size_t> g_live_sug_dicts{0};
@@ -507,6 +507,10 @@ int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
       return ValkeyModule_WrongArity(ctx);
     }
     std::string str = ArgStr(argv[3]);
+    if (str.size() > SuggestDict::kMaxSuggestionBytes) {
+      ValkeyModule_CloseKey(key);
+      return ValkeyModule_ReplyWithError(ctx, "ERR suggestion exceeds maximum length");
+    }
     std::string score_s = ArgStr(argv[4]);
     char* ep = nullptr;
     double score = std::strtod(score_s.c_str(), &ep);
@@ -516,7 +520,21 @@ int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
     }
     bool incr = (ArgView(argv[5]) == "1");
     std::string payload = ArgStr(argv[6]);
-    if (!dict) {
+    if (payload.size() > kMaxSugPayloadBytes) {
+      ValkeyModule_CloseKey(key);
+      return ValkeyModule_ReplyWithError(ctx, "ERR suggestion payload exceeds maximum length");
+    }
+    if (dict) {
+      bool is_new = true;
+      if (!dict->CanAdd(str, score, incr, &is_new)) {
+        ValkeyModule_CloseKey(key);
+        return ValkeyModule_ReplyWithError(ctx, "ERR suggestion score overflow");
+      }
+      if (is_new && dict->Len() >= kMaxSugLoadEntries) {
+        ValkeyModule_CloseKey(key);
+        return ValkeyModule_ReplyWithError(ctx, "ERR suggestion dictionary entry limit exceeded");
+      }
+    } else {
       dict = new SuggestDict();
       g_live_sug_dicts.fetch_add(1, std::memory_order_relaxed);
       ValkeyModule_ModuleTypeSetValue(key, g_sug_dict_type, dict);
@@ -586,6 +604,10 @@ bool ApplyLocalSuggestCommand(ValkeyModuleCtx* ctx,
         payload = args[i];
       }
     }
+    if (payload.size() > kMaxSugPayloadBytes) {
+      resp.error_msg = "ERR suggestion payload exceeds maximum length";
+      return false;
+    }
     ValkeyModuleString* kstr = ValkeyModule_CreateString(ctx, args[0].data(), args[0].size());
     auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, kstr, VALKEYMODULE_WRITE));
     ValkeyModule_FreeString(ctx, kstr);
@@ -604,11 +626,23 @@ bool ApplyLocalSuggestCommand(ValkeyModuleCtx* ctx,
       dict = static_cast<SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
     } else {
       MaybeAdoptLegacyAuxSuggestDict(ctx, args[0], key, dict);
-      if (!dict) {
-        dict = new SuggestDict();
-        g_live_sug_dicts.fetch_add(1, std::memory_order_relaxed);
-        ValkeyModule_ModuleTypeSetValue(key, g_sug_dict_type, dict);
+    }
+    if (dict) {
+      bool is_new = true;
+      if (!dict->CanAdd(args[1], score, incr, &is_new)) {
+        ValkeyModule_CloseKey(key);
+        resp.error_msg = "ERR suggestion score overflow";
+        return false;
       }
+      if (is_new && dict->Len() >= kMaxSugLoadEntries) {
+        ValkeyModule_CloseKey(key);
+        resp.error_msg = "ERR suggestion dictionary entry limit exceeded";
+        return false;
+      }
+    } else {
+      dict = new SuggestDict();
+      g_live_sug_dicts.fetch_add(1, std::memory_order_relaxed);
+      ValkeyModule_ModuleTypeSetValue(key, g_sug_dict_type, dict);
     }
     dict->Add(args[1], score, incr, payload);
     size_t new_len = dict->Len();
@@ -767,6 +801,14 @@ int FtSugAddCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   double score_check = std::strtod(score_str.c_str(), &ep);
   if (score_str.empty() || *ep != '\0' || !std::isfinite(score_check)) {
     return ValkeyModule_ReplyWithError(ctx, "ERR invalid score");
+  }
+  for (int i = 4; i < argc; i++) {
+    if (MatchArg(ArgView(argv[i]), "PAYLOAD") && i + 1 < argc) {
+      i++;
+      if (ArgView(argv[i]).size() > kMaxSugPayloadBytes) {
+        return ValkeyModule_ReplyWithError(ctx, "ERR suggestion payload exceeds maximum length");
+      }
+    }
   }
 
   std::vector<std::string> args;

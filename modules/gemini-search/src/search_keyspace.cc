@@ -32,15 +32,95 @@ static bool g_json_key_retry_timer_armed = false;
 static ValkeyModuleTimerID g_json_key_retry_timer_id = 0;
 static int64_t g_json_key_retry_timer_due_ms = 0;
 static std::array<std::atomic<uint16_t>, 16384> g_asm_importing_slots{};
+static std::array<std::atomic<uint16_t>, 16384> g_asm_skip_sync_incomplete{};
 static std::unordered_map<int, std::unordered_set<std::string>> g_asm_deferred_keys;
 static std::unordered_map<int, gemini_search::ShardNodeInfo> g_asm_import_sources;
 
-struct ExportSkipSlotSnapshot {
+struct ExportSkipJobSnapshot {
   int64_t created_ms = 0;
-  std::unordered_map<std::string, std::vector<std::string>> index_members;
+  std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
+  // Sorted (index_name, doc_id) pairs for deterministic cursor pagination.
+  std::vector<std::pair<std::string, std::string>> entries;
+};
+struct ActiveExportJob {
+  std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
 };
 static std::mutex g_asm_export_skip_mu;
-static std::unordered_map<int, ExportSkipSlotSnapshot> g_asm_export_skip_snapshots;
+static std::unordered_map<std::string, ActiveExportJob> g_asm_active_exports;
+static std::unordered_map<std::string, ExportSkipJobSnapshot> g_asm_export_skip_snapshots;
+
+struct PendingSkipSyncJob {
+  std::string job_name;
+  std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
+  std::vector<gemini_search::ShardNodeInfo> source_peers;
+  std::unordered_set<std::string> deferred_keys;
+  // Pin exact IndexEntry instances that existed at IMPORT_COMPLETED so a dropped & recreated
+  // index with the same name never inherits members from an earlier migration job.
+  std::unordered_map<std::string, std::weak_ptr<IndexEntry>> pinned_entries;
+  int attempts = 0;
+};
+static std::unordered_map<std::string, PendingSkipSyncJob> g_pending_skip_sync_jobs;
+static bool g_skip_sync_retry_timer_armed = false;
+
+static std::string ExtractAsmJobName(const ValkeyModuleAtomicSlotMigrationInfo* info) {
+  if (!info || info->version != 1) return {};
+  size_t n = strnlen(info->job_name, sizeof(info->job_name));
+  return std::string(info->job_name, n);
+}
+
+static bool SlotRangesOverlap(const std::vector<std::pair<uint16_t, uint16_t>>& a,
+                              const std::vector<std::pair<uint16_t, uint16_t>>& b) {
+  for (const auto& [alo, ahi] : a) {
+    for (const auto& [blo, bhi] : b) {
+      if (alo <= bhi && blo <= ahi) return true;
+    }
+  }
+  return false;
+}
+
+static void InvalidateExportSkipSnapshotsForRanges(
+    const std::vector<std::pair<uint16_t, uint16_t>>& ranges) {
+  if (ranges.empty()) return;
+  std::lock_guard<std::mutex> lk(g_asm_export_skip_mu);
+  for (auto it = g_asm_export_skip_snapshots.begin(); it != g_asm_export_skip_snapshots.end();) {
+    if (SlotRangesOverlap(it->second.slot_ranges, ranges)) {
+      it = g_asm_export_skip_snapshots.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+static void AdjustSkipSyncIncompleteForRanges(
+    const std::vector<std::pair<uint16_t, uint16_t>>& ranges, bool inc) {
+  for (const auto& [lo, hi] : ranges) {
+    uint16_t end = std::min<uint16_t>(hi, 16383);
+    for (uint16_t s = lo; s <= end; ++s) {
+      auto& ref = g_asm_skip_sync_incomplete[static_cast<size_t>(s)];
+      if (inc) {
+        ref.fetch_add(1, std::memory_order_acq_rel);
+      } else {
+        uint16_t cur = ref.load(std::memory_order_acquire);
+        while (cur > 0 && !ref.compare_exchange_weak(cur, static_cast<uint16_t>(cur - 1),
+                                                     std::memory_order_acq_rel)) {
+        }
+      }
+    }
+  }
+}
+
+static void ClearPendingSkipSyncForRanges(
+    const std::vector<std::pair<uint16_t, uint16_t>>& ranges) {
+  if (ranges.empty()) return;
+  for (auto it = g_pending_skip_sync_jobs.begin(); it != g_pending_skip_sync_jobs.end();) {
+    if (SlotRangesOverlap(it->second.slot_ranges, ranges)) {
+      AdjustSkipSyncIncompleteForRanges(it->second.slot_ranges, /*inc=*/false);
+      it = g_pending_skip_sync_jobs.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
 
 bool IsAsmSlotImportingByIndex(int slot) {
   return slot >= 0 && slot < static_cast<int>(g_asm_importing_slots.size()) &&
@@ -51,6 +131,25 @@ bool IsAsmSlotImporting(std::string_view key, int* slot_out) {
   int slot = ValkeyModule_ClusterKeySlotC(key.data(), key.size());
   if (slot_out) *slot_out = slot;
   return IsAsmSlotImportingByIndex(slot);
+}
+
+bool IsAnyAssignedSlotSkipSyncPending(
+    const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) {
+  if (assigned_slots.empty()) {
+    for (const auto& c : g_asm_skip_sync_incomplete) {
+      if (c.load(std::memory_order_acquire) > 0) return true;
+    }
+    return false;
+  }
+  for (const auto& [lo, hi] : assigned_slots) {
+    uint16_t end = std::min<uint16_t>(hi, 16383);
+    for (uint16_t s = lo; s <= end; ++s) {
+      if (g_asm_skip_sync_incomplete[static_cast<size_t>(s)].load(std::memory_order_acquire) > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void PruneExpiredExportSkipSnapshots(int64_t now_ms) {
@@ -65,61 +164,119 @@ void PruneExpiredExportSkipSnapshots(int64_t now_ms) {
   }
 }
 
+static void PaginateSkipMemberEntries(
+    const std::vector<std::pair<std::string, std::string>>& entries,
+    uint64_t offset, size_t page_budget,
+    gemini_search::RpcSlotSkipMembersResponse& resp) {
+  resp.ok = true;
+  resp.has_more = false;
+  resp.next_offset = entries.size();
+  if (offset >= entries.size()) return;
+
+  std::map<std::string, std::vector<std::string>> page_map;
+  size_t page_bytes = 0;
+  size_t idx = static_cast<size_t>(offset);
+  bool added_any = false;
+  while (idx < entries.size()) {
+    const auto& [idx_name, doc_id] = entries[idx];
+    const size_t item_bytes = idx_name.size() + doc_id.size() + 16;
+    if (added_any && page_bytes + item_bytes > page_budget) {
+      resp.has_more = true;
+      resp.next_offset = idx;
+      break;
+    }
+    page_map[idx_name].push_back(doc_id);
+    page_bytes += item_bytes;
+    added_any = true;
+    ++idx;
+  }
+  resp.index_members.reserve(page_map.size());
+  for (auto& [idx_name, docs] : page_map) {
+    resp.index_members.emplace_back(idx_name, std::move(docs));
+  }
+}
+
 gemini_search::RpcSlotSkipMembersResponse CollectLocalSlotSkipMembers(
     const gemini_search::RpcSlotSkipMembersRequest& req) {
   gemini_search::RpcSlotSkipMembersResponse resp;
-  resp.ok = true;
-  if (req.slot_ranges.empty()) return resp;
+  if (gemini_search::ClusterManager::Instance().FailSkipSyncForTest()) {
+    resp.ok = false;
+    resp.error_msg = "ERR skip member sync fault injected";
+    return resp;
+  }
+  if (req.slot_ranges.empty()) {
+    resp.ok = true;
+    return resp;
+  }
+  if (req.job_name.empty()) {
+    resp.ok = false;
+    resp.error_msg = "ERR missing slot migration job_name";
+    return resp;
+  }
 
+  constexpr size_t kDefaultPageBytes = 4ULL * 1024ULL * 1024ULL;
+  constexpr size_t kMaxPageBytes = 8ULL * 1024ULL * 1024ULL;
+  const size_t page_budget = (req.max_bytes == 0 || req.max_bytes > kMaxPageBytes)
+                                 ? kDefaultPageBytes
+                                 : static_cast<size_t>(req.max_bytes);
+
+  bool is_active_export = false;
+  {
+    std::lock_guard<std::mutex> lk(g_asm_export_skip_mu);
+    auto sit = g_asm_export_skip_snapshots.find(req.job_name);
+    if (sit != g_asm_export_skip_snapshots.end()) {
+      PaginateSkipMemberEntries(sit->second.entries, req.offset, page_budget, resp);
+      return resp;
+    }
+    is_active_export = (g_asm_active_exports.find(req.job_name) != g_asm_active_exports.end());
+  }
+
+  if (!is_active_export) {
+    resp.ok = false;
+    resp.error_msg = "ERR export job snapshot unavailable";
+    return resp;
+  }
+
+  // Export is still active on this source node (delKeysInSlot has not run yet).
+  // Collect live SKIPINITIALSCAN membership, then re-check if EXPORT_COMPLETED froze
+  // a snapshot concurrently while we were scanning (if so, prefer the frozen snapshot).
   std::unordered_set<int> requested_slots;
   for (const auto& [lo, hi] : req.slot_ranges) {
     uint16_t end = std::min<uint16_t>(hi, 16383);
     for (uint16_t s = lo; s <= end; ++s) requested_slots.insert(static_cast<int>(s));
   }
 
-  std::unordered_map<std::string, std::unordered_set<std::string>> merged;
-  std::unordered_set<int> live_slots;
+  std::vector<std::shared_ptr<IndexEntry>> skip_entries;
+  {
+    std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+    for (const auto& [name, entry] : GetIndices()) {
+      if (entry && entry->spec.skip_initial_scan) skip_entries.push_back(entry);
+    }
+  }
+  std::vector<std::pair<std::string, std::string>> live_entries;
+  for (const auto& entry : skip_entries) {
+    std::shared_lock<std::shared_mutex> idx_lk(entry->Mutex());
+    auto all_ids = entry->doc_store.AllIds();
+    for (const auto& id : all_ids) {
+      int slot = static_cast<int>(gemini_search::ComputeClusterHashSlot(id));
+      if (requested_slots.count(slot)) {
+        live_entries.emplace_back(entry->spec.name, id);
+      }
+    }
+  }
+  std::sort(live_entries.begin(), live_entries.end());
+  live_entries.erase(std::unique(live_entries.begin(), live_entries.end()), live_entries.end());
+
   {
     std::lock_guard<std::mutex> lk(g_asm_export_skip_mu);
-    for (int s : requested_slots) {
-      auto it = g_asm_export_skip_snapshots.find(s);
-      if (it != g_asm_export_skip_snapshots.end()) {
-        for (const auto& [idx_name, docs] : it->second.index_members) {
-          auto& dst = merged[idx_name];
-          for (const auto& d : docs) dst.insert(d);
-        }
-      } else {
-        live_slots.insert(s);
-      }
+    auto sit = g_asm_export_skip_snapshots.find(req.job_name);
+    if (sit != g_asm_export_skip_snapshots.end()) {
+      PaginateSkipMemberEntries(sit->second.entries, req.offset, page_budget, resp);
+      return resp;
     }
   }
 
-  if (!live_slots.empty()) {
-    std::vector<std::shared_ptr<IndexEntry>> skip_entries;
-    {
-      std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
-      for (const auto& [name, entry] : GetIndices()) {
-        if (entry && entry->spec.skip_initial_scan) skip_entries.push_back(entry);
-      }
-    }
-    for (const auto& entry : skip_entries) {
-      std::shared_lock<std::shared_mutex> idx_lk(entry->Mutex());
-      auto all_ids = entry->doc_store.AllIds();
-      auto& dst = merged[entry->spec.name];
-      for (const auto& id : all_ids) {
-        int slot = static_cast<int>(gemini_search::ComputeClusterHashSlot(id));
-        if (live_slots.count(slot)) dst.insert(id);
-      }
-    }
-  }
-
-  resp.index_members.reserve(merged.size());
-  for (auto& [idx_name, doc_set] : merged) {
-    if (doc_set.empty()) continue;
-    std::vector<std::string> docs(doc_set.begin(), doc_set.end());
-    std::sort(docs.begin(), docs.end());
-    resp.index_members.emplace_back(idx_name, std::move(docs));
-  }
+  PaginateSkipMemberEntries(live_entries, req.offset, page_budget, resp);
   return resp;
 }
 
@@ -1071,11 +1228,25 @@ void OnFlushDbEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
   }
   if (subevent == VALKEYMODULE_SUBEVENT_FLUSHDB_START) {
     g_asm_deferred_keys.clear();
+    g_pending_skip_sync_jobs.clear();
+    for (auto& c : g_asm_skip_sync_incomplete) c.store(0, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> slk(g_asm_export_skip_mu);
+      g_asm_active_exports.clear();
+      g_asm_export_skip_snapshots.clear();
+    }
     ClearSuggestChunkStaging(fi ? fi->dbnum : -1);
     ClearPendingJsonRetries(ctx);
     StopAllBackgroundIndexing(ctx);
   } else if (subevent == VALKEYMODULE_SUBEVENT_FLUSHDB_END) {
     g_asm_deferred_keys.clear();
+    g_pending_skip_sync_jobs.clear();
+    for (auto& c : g_asm_skip_sync_incomplete) c.store(0, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> slk(g_asm_export_skip_mu);
+      g_asm_active_exports.clear();
+      g_asm_export_skip_snapshots.clear();
+    }
     ClearSuggestChunkStaging(fi ? fi->dbnum : -1);
     ClearPendingJsonRetries(ctx);
     StopAllBackgroundIndexing(ctx);
@@ -1417,10 +1588,111 @@ void OnReplicationRoleChanged(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
   mgr.BroadcastHello(ctx, /*request_reply=*/false);
 }
 
+static void ApplySyncedSkipMembers(
+    ValkeyModuleCtx* ctx,
+    const std::unordered_map<std::string, std::weak_ptr<IndexEntry>>& pinned_entries,
+    const std::unordered_set<std::string>& deferred_set,
+    const std::unordered_map<std::string, std::unordered_set<std::string>>& skip_members) {
+  if (!ctx) return;
+  constexpr size_t kSkipSyncBatchSize = 256;
+  for (const auto& [idx_name, weak_entry] : pinned_entries) {
+    auto entry = weak_entry.lock();
+    if (!entry || GetIndexEntryShared(idx_name) != entry) continue;
+    auto mit = skip_members.find(idx_name);
+    if (mit == skip_members.end()) continue;
+    std::vector<std::string> synced_ids;
+    synced_ids.reserve(mit->second.size());
+    for (const auto& doc_id : mit->second) {
+      if (!deferred_set.count(doc_id) || !entry->spec.MatchesPrefix(doc_id)) continue;
+      if (entry->spec.source_type == IndexSourceType::kJson) {
+        IndexJsonKeyInternal(ctx, *entry, doc_id, /*preserve_existing_hnsw=*/false,
+                             /*schedule_on_moved=*/true);
+      } else {
+        IndexHashKey(ctx, *entry, doc_id);
+      }
+      synced_ids.push_back(doc_id);
+    }
+    if (!synced_ids.empty()) {
+      std::sort(synced_ids.begin(), synced_ids.end());
+      for (size_t off = 0; off < synced_ids.size(); off += kSkipSyncBatchSize) {
+        size_t end = std::min(synced_ids.size(), off + kSkipSyncBatchSize);
+        std::vector<std::string> args;
+        args.reserve(1 + (end - off));
+        args.push_back(idx_name);
+        for (size_t k = off; k < end; ++k) args.push_back(synced_ids[k]);
+        ReplicateDdlCommand(ctx, "FT._SKIPSYNC", args);
+      }
+    }
+  }
+}
+
+static void SkipSyncRetryTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
+  g_skip_sync_retry_timer_armed = false;
+  if (!ctx || g_pending_skip_sync_jobs.empty()) return;
+
+  auto& mgr = gemini_search::ClusterManager::Instance();
+  mgr.RefreshTopology(ctx);
+  auto topo = mgr.GetTopology();
+
+  int orig_db = ValkeyModule_GetSelectedDb(ctx);
+  if (orig_db != 0 && ValkeyModule_SelectDb(ctx, 0) != VALKEYMODULE_OK) {
+    g_skip_sync_retry_timer_armed = true;
+    ValkeyModule_CreateTimer(ctx, 100, SkipSyncRetryTimerCallback, nullptr);
+    return;
+  }
+
+  std::vector<std::string> completed_jobs;
+  for (auto& [job_name, job] : g_pending_skip_sync_jobs) {
+    job.attempts++;
+    // Refresh peer addresses from latest topology while preserving source node_ids.
+    std::vector<gemini_search::ShardNodeInfo> peers = job.source_peers;
+    if (topo) {
+      for (auto& p : peers) {
+        for (const auto& n : topo->nodes) {
+          if (n.node_id == p.node_id) {
+            p = n;
+            break;
+          }
+        }
+      }
+    }
+    std::unordered_map<std::string, std::unordered_set<std::string>> skip_members;
+    if (gemini_search::FetchSlotSkipMembersSync(peers, job.job_name, job.slot_ranges, 1000,
+                                                skip_members)) {
+      ApplySyncedSkipMembers(ctx, job.pinned_entries, job.deferred_keys, skip_members);
+      AdjustSkipSyncIncompleteForRanges(job.slot_ranges, /*inc=*/false);
+      completed_jobs.push_back(job_name);
+    }
+  }
+  for (const auto& jname : completed_jobs) {
+    g_pending_skip_sync_jobs.erase(jname);
+  }
+
+  if (orig_db != 0) ValkeyModule_SelectDb(ctx, orig_db);
+
+  if (!g_pending_skip_sync_jobs.empty()) {
+    g_skip_sync_retry_timer_armed = true;
+    ValkeyModule_CreateTimer(ctx, 100, SkipSyncRetryTimerCallback, nullptr);
+  }
+}
+
 void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
                                 uint64_t subevent, void* data) {
   const auto* info = static_cast<const ValkeyModuleAtomicSlotMigrationInfo*>(data);
   const bool has_ranges = (info && info->version == 1 && info->slot_ranges && info->num_slot_ranges > 0);
+  const std::string job_name = ExtractAsmJobName(info);
+
+  std::vector<std::pair<uint16_t, uint16_t>> event_ranges;
+  if (has_ranges) {
+    event_ranges.reserve(info->num_slot_ranges);
+    for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
+      int lo = std::max(0, info->slot_ranges[i].start);
+      int hi = std::min(16383, info->slot_ranges[i].end);
+      if (lo <= hi) {
+        event_ranges.emplace_back(static_cast<uint16_t>(lo), static_cast<uint16_t>(hi));
+      }
+    }
+  }
 
   auto in_ranges = [&](std::string_view key) {
     if (!has_ranges) return true;
@@ -1433,8 +1705,26 @@ void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
 
   auto& mgr = gemini_search::ClusterManager::Instance();
 
+  if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_STARTED) {
+    if (!job_name.empty()) {
+      std::lock_guard<std::mutex> slk(g_asm_export_skip_mu);
+      g_asm_active_exports[job_name] = ActiveExportJob{event_ranges};
+      g_asm_export_skip_snapshots.erase(job_name);
+    }
+    return;
+  }
+
+  if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_ABORTED) {
+    if (!job_name.empty()) {
+      std::lock_guard<std::mutex> slk(g_asm_export_skip_mu);
+      g_asm_active_exports.erase(job_name);
+    }
+    return;
+  }
+
   if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED) {
     if (has_ranges) {
+      InvalidateExportSkipSnapshotsForRanges(event_ranges);
       if (ctx) mgr.RefreshTopology(ctx);
       auto topo = mgr.GetTopology();
       for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
@@ -1458,10 +1748,12 @@ void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
   if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED ||
       subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_COMPLETED) {
     if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_COMPLETED) {
-      // Snapshot SKIPINITIALSCAN membership BEFORE Valkey runs delKeysInSlot() immediately
-      // after clusterUpdateSlotExportsOnOwnershipChange(), and mark exported slots unowned.
+      // Snapshot SKIPINITIALSCAN membership keyed by job_name BEFORE Valkey runs
+      // delKeysInSlot() immediately after clusterUpdateSlotExportsOnOwnershipChange(),
+      // and mark exported slots unowned.
       if (has_ranges) {
         mgr.SetLocalSlotsOwned(info->slot_ranges, info->num_slot_ranges, /*owned=*/false);
+        ClearPendingSkipSyncForRanges(event_ranges);
         std::vector<std::shared_ptr<IndexEntry>> skip_entries;
         {
           std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
@@ -1469,29 +1761,40 @@ void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
             if (entry && entry->spec.skip_initial_scan) skip_entries.push_back(entry);
           }
         }
-        int64_t now_ms = NowMs();
-        std::unordered_map<int, ExportSkipSlotSnapshot> per_slot;
-        for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
-          int lo = std::max(0, info->slot_ranges[i].start);
-          int hi = std::min(16383, info->slot_ranges[i].end);
-          for (int s = lo; s <= hi; ++s) {
-            per_slot[s].created_ms = now_ms;
-          }
+        std::unordered_set<int> exported_slots;
+        for (const auto& [lo, hi] : event_ranges) {
+          for (uint16_t s = lo; s <= hi; ++s) exported_slots.insert(static_cast<int>(s));
         }
+        ExportSkipJobSnapshot snap;
+        snap.created_ms = NowMs();
+        snap.slot_ranges = event_ranges;
         for (const auto& entry : skip_entries) {
           std::shared_lock<std::shared_mutex> idx_lk(entry->Mutex());
           auto all_ids = entry->doc_store.AllIds();
           for (const auto& id : all_ids) {
             int s = static_cast<int>(gemini_search::ComputeClusterHashSlot(id));
-            auto pit = per_slot.find(s);
-            if (pit != per_slot.end()) {
-              pit->second.index_members[entry->spec.name].push_back(id);
+            if (exported_slots.count(s)) {
+              snap.entries.emplace_back(entry->spec.name, id);
             }
           }
         }
+        std::sort(snap.entries.begin(), snap.entries.end());
+        snap.entries.erase(std::unique(snap.entries.begin(), snap.entries.end()),
+                           snap.entries.end());
+
         std::lock_guard<std::mutex> slk(g_asm_export_skip_mu);
-        for (auto& [s, snap] : per_slot) {
-          g_asm_export_skip_snapshots[s] = std::move(snap);
+        if (!job_name.empty()) {
+          g_asm_active_exports.erase(job_name);
+          // Invalidate any previous job snapshots covering these same slots so only this job remains.
+          for (auto it = g_asm_export_skip_snapshots.begin();
+               it != g_asm_export_skip_snapshots.end();) {
+            if (SlotRangesOverlap(it->second.slot_ranges, event_ranges)) {
+              it = g_asm_export_skip_snapshots.erase(it);
+            } else {
+              ++it;
+            }
+          }
+          g_asm_export_skip_snapshots[job_name] = std::move(snap);
         }
       }
     }
@@ -1547,6 +1850,7 @@ void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
   }
 
   if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
+    InvalidateExportSkipSnapshotsForRanges(event_ranges);
     ClearSuggestChunkStagingForSlotRanges(has_ranges ? info->slot_ranges : nullptr,
                                           has_ranges ? info->num_slot_ranges : 0);
     std::vector<std::string> deferred_to_index;
@@ -1617,11 +1921,11 @@ void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
           }
         }
 
-        // For SKIPINITIALSCAN indexes, never blindly index pre-existing keys from the slot
-        // snapshot (otherwise FT.DROPINDEX DD would delete old non-member keys). On a live
-        // primary, fetch exact per-index membership from source node(s) captured at IMPORT_STARTED
-        // and emit FT._SKIPSYNC into AOF + replication stream so replicas and pure-command AOF
-        // reloads deterministically recover the exact same membership without network RPC.
+        // For SKIPINITIALSCAN indexes, fetch exact per-job membership from source node(s)
+        // using job_name + cursor pagination. If the RPC fails (e.g. timeout), retain
+        // deferred_keys & pinned IndexEntry instances, mark slots skip-sync-pending (so
+        // SKIPINITIALSCAN queries report not-ready instead of silently returning 0), and
+        // retry via timer until recovered.
         const int ctx_flags = ValkeyModule_GetContextFlags(ctx);
         const bool is_loading_or_replica =
             g_is_loading || g_is_aof_loading ||
@@ -1631,38 +1935,32 @@ void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
           peers.reserve(source_by_id.size());
           for (const auto& [nid, node] : source_by_id) peers.push_back(node);
 
+          std::unordered_map<std::string, std::weak_ptr<IndexEntry>> pinned_entries;
+          for (const auto& entry : skip_indices) {
+            pinned_entries.emplace(entry->spec.name, entry);
+          }
+          std::unordered_set<std::string> deferred_set(deferred_to_index.begin(),
+                                                       deferred_to_index.end());
+
           std::unordered_map<std::string, std::unordered_set<std::string>> skip_members;
-          if (!peers.empty() &&
-              gemini_search::FetchSlotSkipMembersSync(peers, completed_ranges, 2000, skip_members)) {
-            std::unordered_set<std::string> deferred_set(deferred_to_index.begin(),
-                                                         deferred_to_index.end());
-            constexpr size_t kSkipSyncBatchSize = 256;
-            for (const auto& entry : skip_indices) {
-              auto mit = skip_members.find(entry->spec.name);
-              if (mit == skip_members.end()) continue;
-              std::vector<std::string> synced_ids;
-              synced_ids.reserve(mit->second.size());
-              for (const auto& doc_id : mit->second) {
-                if (!deferred_set.count(doc_id) || !entry->spec.MatchesPrefix(doc_id)) continue;
-                if (entry->spec.source_type == IndexSourceType::kJson) {
-                  IndexJsonKeyInternal(ctx, *entry, doc_id, /*preserve_existing_hnsw=*/false,
-                                       /*schedule_on_moved=*/true);
-                } else {
-                  IndexHashKey(ctx, *entry, doc_id);
-                }
-                synced_ids.push_back(doc_id);
-              }
-              if (!synced_ids.empty()) {
-                std::sort(synced_ids.begin(), synced_ids.end());
-                for (size_t off = 0; off < synced_ids.size(); off += kSkipSyncBatchSize) {
-                  size_t end = std::min(synced_ids.size(), off + kSkipSyncBatchSize);
-                  std::vector<std::string> args;
-                  args.reserve(1 + (end - off));
-                  args.push_back(entry->spec.name);
-                  for (size_t k = off; k < end; ++k) args.push_back(synced_ids[k]);
-                  ReplicateDdlCommand(ctx, "FT._SKIPSYNC", args);
-                }
-              }
+          if (!peers.empty() && !job_name.empty() &&
+              gemini_search::FetchSlotSkipMembersSync(peers, job_name, completed_ranges, 2000,
+                                                      skip_members)) {
+            ApplySyncedSkipMembers(ctx, pinned_entries, deferred_set, skip_members);
+          } else if (!job_name.empty()) {
+            // Preserve pending state and retry until exact membership is synced.
+            ClearPendingSkipSyncForRanges(completed_ranges);
+            PendingSkipSyncJob pjob;
+            pjob.job_name = job_name;
+            pjob.slot_ranges = completed_ranges;
+            pjob.source_peers = std::move(peers);
+            pjob.deferred_keys = std::move(deferred_set);
+            pjob.pinned_entries = std::move(pinned_entries);
+            g_pending_skip_sync_jobs[job_name] = std::move(pjob);
+            AdjustSkipSyncIncompleteForRanges(completed_ranges, /*inc=*/true);
+            if (!g_skip_sync_retry_timer_armed) {
+              g_skip_sync_retry_timer_armed = true;
+              ValkeyModule_CreateTimer(ctx, 100, SkipSyncRetryTimerCallback, nullptr);
             }
           }
         }

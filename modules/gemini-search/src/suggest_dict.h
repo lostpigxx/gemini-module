@@ -45,6 +45,8 @@ class SuggestDict {
  public:
   static constexpr size_t kMaxSuggestionBytes = 1024;
   ~SuggestDict() = default;
+  // Validates whether adding (str, score, incr) would stay finite without mutating the trie.
+  bool CanAdd(const std::string& str, double score, bool incr, bool* out_is_new = nullptr) const;
   bool Add(const std::string& str, double score,
            bool incr = false, const std::string& payload = "");
   bool Del(const std::string& str);

@@ -126,6 +126,12 @@ class ClusterManager {
   bool FastLocalOwnsSlots(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) const;
   bool VerifyLocalOwnsSlotsWithRefresh(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots);
 
+  // Test fault-injection toggles (controlled via FT._DEBUG CLUSTER)
+  void SetForceSlotMovedForTest(bool v) { force_slot_moved_.store(v, std::memory_order_release); }
+  bool ForceSlotMovedForTest() const { return force_slot_moved_.load(std::memory_order_acquire); }
+  void SetFailSkipSyncForTest(bool v) { fail_skip_sync_.store(v, std::memory_order_release); }
+  bool FailSkipSyncForTest() const { return fail_skip_sync_.load(std::memory_order_acquire); }
+
   // Thread-safe immutable snapshot access
   std::shared_ptr<const ClusterTopology> GetTopology() const;
 
@@ -226,6 +232,9 @@ class ClusterManager {
 
   ClusterRpcServer rpc_server_;
   ClusterRpcClient rpc_client_;
+
+  std::atomic<bool> force_slot_moved_{false};
+  std::atomic<bool> fail_skip_sync_{false};
 };
 
 // RAII helper to acquire the Redis GIL via ClusterManager's detached thread-safe context
