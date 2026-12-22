@@ -70,7 +70,7 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
         default="auto",
         help="Sanitizer runtime preload & env options (default: auto-detect from .so linkage)",
     )
-    p.add_argument("--redis-server", type=str, default="redis-server")
+    p.add_argument("--redis-server", type=str, default="valkey-server")
     p.add_argument("--report-dir", type=str, default="")
     p.add_argument("--keep-on-fail", action="store_true", help="Keep workdir on failure for triage")
     args = p.parse_args(argv)

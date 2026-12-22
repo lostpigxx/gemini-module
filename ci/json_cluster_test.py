@@ -63,7 +63,7 @@ def main():
             ndir = os.path.join(tmpdir, f"node{i}")
             os.makedirs(ndir, exist_ok=True)
             cmd = [
-                "redis-server",
+                "valkey-server",
                 "--port", str(port),
                 "--dir", ndir,
                 "--dbfilename", f"dump-{port}.rdb",

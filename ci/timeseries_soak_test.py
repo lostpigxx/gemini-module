@@ -148,7 +148,7 @@ def main():
         return 1
 
     duration = float(os.environ.get("SOAK_DURATION_SEC", "10"))
-    redis_bin = os.environ.get("REDIS_SERVER_BIN", "redis-server")
+    redis_bin = os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN", "valkey-server")
     port = find_free_port()
     workdir = tempfile.mkdtemp(prefix="gemini_ts_soak_")
 

@@ -66,7 +66,7 @@ def find_free_ports(count: int) -> list[int]:
 def start_node(port: int, search_so: str, node_dir: str, cluster: bool) -> subprocess.Popen:
     os.makedirs(node_dir, exist_ok=True)
     cmd = [
-        "redis-server",
+        "valkey-server",
         "--port", str(port),
         "--bind", "127.0.0.1",
         "--dir", node_dir,

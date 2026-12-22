@@ -141,7 +141,7 @@ def negotiate_protocol(cli, protocol):
 
 def start_redis(port, tmpdir, module_path, compat):
     cmd = [
-        "redis-server",
+        "valkey-server",
         "--port", str(port),
         "--dir", tmpdir,
         "--dbfilename", "soak.rdb",

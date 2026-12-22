@@ -56,10 +56,11 @@ cmake_configure() {
   cmake "${args[@]}" "$@"
 }
 
-if command -v redis-server >/dev/null 2>&1; then
-  SERVER_VER=$(redis-server --version)
+SERVER_BIN="${VALKEY_SERVER_BIN:-${REDIS_SERVER_BIN:-valkey-server}}"
+if command -v "$SERVER_BIN" >/dev/null 2>&1; then
+  SERVER_VER=$("$SERVER_BIN" --version)
 else
-  SERVER_VER="(no redis-server; gtest-only)"
+  SERVER_VER="(no valkey-server; gtest-only)"
 fi
 header "Server: $SERVER_VER (mode=$CI_MODE, nproc=$NPROC, max_jobs=$MAX_PARALLEL_JOBS, ninja=$HAS_NINJA, ccache=$HAS_CCACHE)"
 
@@ -161,7 +162,11 @@ fi
 if [[ $RUN_INTEGRATION == 1 || $RUN_SOAK == 1 ]]; then
   export PYTHONUNBUFFERED=1
   python3 -c 'import sys; sys.exit(0 if __debug__ else "Python assertions disabled")' || exit 1
-  if [[ -n ${EXPECTED_SERVER:-} && "$SERVER_VER" != "$EXPECTED_SERVER "* ]]; then
+  if ! [[ "$SERVER_VER" =~ ^Valkey\ server\ v=9\.([1-9][0-9]*)\.|^Valkey\ server\ v=([1-9][0-9]+)\. ]]; then
+    red "Valkey 9.1+ is required, got: $SERVER_VER"
+    exit 1
+  fi
+  if [[ -n ${EXPECTED_SERVER:-} && "$SERVER_VER" != "$EXPECTED_SERVER"* ]]; then
     red "Expected $EXPECTED_SERVER, got $SERVER_VER"
     exit 1
   fi

@@ -20,35 +20,38 @@ env:
   CCACHE_COMPRESS: "1"
 
 jobs:
-  # ── Linux Ubuntu 22.04: C++ GTest (Normal + ASan/UBSan + TSan) ──────
-  linux-redis7-gtest:
+  # ── Linux Valkey 9.1.1 (GCC 14): C++ GTest (Normal + ASan + TSan) ───
+  linux-valkey9-gtest:
     env:
       CCACHE_MAXSIZE: 2G
-    name: Linux (Ubuntu 22.04, GTest Normal + ASan + TSan)
+    name: Linux (Valkey 9.1.1 / GCC 14, GTest Normal + ASan + TSan)
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    container:
+      image: valkey/valkey:9.1.1
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install build & test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build ccache g++ libgtest-dev libssl-dev openssl
-          cd /usr/src/gtest && sudo cmake . && sudo make -j$(nproc)
-          sudo cp lib/*.a /usr/lib/ 2>/dev/null || sudo cp *.a /usr/lib/ 2>/dev/null || true
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build ccache g++ libgtest-dev libssl-dev openssl
+          if [ -d /usr/src/gtest ] && [ ! -f /usr/lib/libgtest.a ] && [ ! -f /usr/lib/aarch64-linux-gnu/libgtest.a ] && [ ! -f /usr/lib/x86_64-linux-gnu/libgtest.a ]; then
+            cd /usr/src/gtest && cmake . && make -j$(nproc)
+            cp lib/*.a /usr/lib/ 2>/dev/null || cp *.a /usr/lib/ 2>/dev/null || true
+          fi
 
       - name: Restore ccache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-ubuntu22-gtest-${{ github.sha }}
+          key: ccache-valkey91-gtest-${{ github.sha }}
           restore-keys: |
-            ccache-ubuntu22-gtest-
+            ccache-valkey91-gtest-
 
-      - name: Run Normal + ASan/UBSan + TSan GTest
+      - name: Run Normal + ASan/UBSan + TSan GTest on GCC 14
         env:
           CI_MODE: gtest
-          # The timer covers configure, compile and CTest, including cold sanitizer builds.
           JOB_TIMEOUT_SEC: "1200"
         run: |
           ccache --zero-stats
@@ -78,13 +81,13 @@ jobs:
           restore-keys: |
             ccache-ubuntu22-arm64-gtest-
 
-      - name: Build all eight modules and run CTest
+      - name: Build all nine modules and run CTest
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target all gemini_tests -j"$(nproc)"
           bash ci/run_ctest.sh build
 
-  # ── Linux Ubuntu 22.04: Bitmap AVX2 SIMD GTest ──────────────────────
+  # ── Linux Ubuntu 22.04: Bitmap & TimeSeries AVX2 SIMD GTest ─────────
   linux-bitmap-avx2:
     name: Linux (Ubuntu 22.04, Bitmap AVX2 SIMD GTest)
     runs-on: ubuntu-22.04
@@ -116,174 +119,13 @@ jobs:
           bash ci/run_ctest.sh build_avx2 -R '^(bitmap_|roaring_bitmap_|ts_)'
           ccache --show-stats
 
-  # ── Linux Ubuntu 22.04 (Redis 7.2.11): Integration, Compat, Cluster & Chaos ──
-  linux-redis7-integration:
-    name: Linux (Redis 7.2.11, Integration / Cluster / Chaos)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install build & test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build ccache g++ libssl-dev openssl python3 python3-pip tcl
-          python3 -m pip install --no-cache-dir redis==8.1.0
-
-      - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
-        id: cache-deps
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: /opt/gemini-ci-deps
-          key: redis7-deps-${{ runner.os }}-${{ hashFiles('deps/redis-7.2.11.tar.gz', 'deps/redisbloom-2.6.25.tar.gz') }}
-
-      - name: Build vendored Redis 7.2.11 & RedisBloom 2.6.25
-        if: steps.cache-deps.outputs.cache-hit != 'true'
-        run: |
-          sudo mkdir -p /opt/gemini-ci-deps/bin /opt/gemini-ci-deps/lib
-          tmpdir=$(mktemp -d)
-          tar xzf deps/redis-7.2.11.tar.gz -C "$tmpdir"
-          make -C "$tmpdir/redis-7.2.11" -j$(nproc)
-          sudo make -C "$tmpdir/redis-7.2.11" PREFIX=/opt/gemini-ci-deps install
-          tar xzf deps/redisbloom-2.6.25.tar.gz -C "$tmpdir"
-          make -C "$tmpdir/redisbloom-2.6.25" -j$(nproc)
-          sudo cp "$tmpdir/redisbloom-2.6.25"/bin/*/redisbloom.so /opt/gemini-ci-deps/lib/redisbloom.so
-          rm -rf "$tmpdir"
-
-      - name: Link cached binaries
-        run: |
-          echo "/opt/gemini-ci-deps/bin" >> "$GITHUB_PATH"
-          sudo ln -sf /opt/gemini-ci-deps/lib/redisbloom.so /opt/redisbloom.so
-
-      - name: Restore ccache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-ubuntu22-modules-${{ github.sha }}
-          restore-keys: |
-            ccache-ubuntu22-modules-
-
-      - name: Run Integration, Compat, Migrate, Cluster & Chaos suite
-        env:
-          CI_MODE: integration
-          EXPECTED_SERVER: Redis server v=7.2.11
-          REQUIRE_REDISBLOOM: "1"
-        run: |
-          ccache --zero-stats
-          bash ci/run_tests.sh
-          ccache --show-stats
-
-  # ── Linux Ubuntu 22.04 (Redis 7.2.11): Parallel Soak Suite ──────────
-  linux-redis7-soak:
-    name: Linux (Redis 7.2.11, Soak Suite)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install build & test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build ccache g++ libssl-dev openssl python3 python3-pip
-          python3 -m pip install --no-cache-dir redis==8.1.0
-
-      - name: Cache Redis 7.2.11 & RedisBloom 2.6.25
-        id: cache-deps
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: /opt/gemini-ci-deps
-          key: redis7-deps-${{ runner.os }}-${{ hashFiles('deps/redis-7.2.11.tar.gz', 'deps/redisbloom-2.6.25.tar.gz') }}
-
-      - name: Build vendored Redis 7.2.11 & RedisBloom 2.6.25
-        if: steps.cache-deps.outputs.cache-hit != 'true'
-        run: |
-          sudo mkdir -p /opt/gemini-ci-deps/bin /opt/gemini-ci-deps/lib
-          tmpdir=$(mktemp -d)
-          tar xzf deps/redis-7.2.11.tar.gz -C "$tmpdir"
-          make -C "$tmpdir/redis-7.2.11" -j$(nproc)
-          sudo make -C "$tmpdir/redis-7.2.11" PREFIX=/opt/gemini-ci-deps install
-          tar xzf deps/redisbloom-2.6.25.tar.gz -C "$tmpdir"
-          make -C "$tmpdir/redisbloom-2.6.25" -j$(nproc)
-          sudo cp "$tmpdir/redisbloom-2.6.25"/bin/*/redisbloom.so /opt/gemini-ci-deps/lib/redisbloom.so
-          rm -rf "$tmpdir"
-
-      - name: Link cached binaries
-        run: |
-          echo "/opt/gemini-ci-deps/bin" >> "$GITHUB_PATH"
-
-      # The integration job saves this same module build. Only one writer per key.
-      - name: Restore ccache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-ubuntu22-modules-${{ github.sha }}
-          restore-keys: |
-            ccache-ubuntu22-modules-
-
-      - name: Run Parallel Soak suite
-        env:
-          CI_MODE: soak
-          EXPECTED_SERVER: Redis server v=7.2.11
-          SOAK_DURATION_SEC: "30"
-          JSON_SOAK_DURATION_SEC: "30"
-          BITMAP_SOAK_DURATION_SEC: "20"
-          TS_SOAK_DURATION_SEC: "20"
-          GRAPH_SOAK_DURATION_SEC: "20"
-          SEARCH_SOAK_DURATION_SEC: "30"
-          CLUSTER_SOAK_DURATION_SEC: "30"
-        run: |
-          ccache --zero-stats
-          bash ci/run_tests.sh
-          ccache --show-stats
-
-  # ── Linux Valkey 9.0.5 (GCC 14): C++ GTest (Normal + ASan + TSan) ───
-  linux-valkey9-gtest:
-    env:
-      CCACHE_MAXSIZE: 2G
-    name: Linux (Valkey 9.0.5 / GCC 14, GTest Normal + ASan + TSan)
-    runs-on: ubuntu-22.04
-    container:
-      image: valkey/valkey:9.0.5
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install build & test dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake ninja-build ccache g++ libgtest-dev libssl-dev openssl
-          if [ -d /usr/src/gtest ] && [ ! -f /usr/lib/libgtest.a ] && [ ! -f /usr/lib/aarch64-linux-gnu/libgtest.a ] && [ ! -f /usr/lib/x86_64-linux-gnu/libgtest.a ]; then
-            cd /usr/src/gtest && cmake . && make -j$(nproc)
-            cp lib/*.a /usr/lib/ 2>/dev/null || cp *.a /usr/lib/ 2>/dev/null || true
-          fi
-
-      - name: Restore ccache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-valkey9-gtest-${{ github.sha }}
-          restore-keys: |
-            ccache-valkey9-gtest-
-
-      - name: Run Normal + ASan/UBSan + TSan GTest on GCC 14
-        env:
-          CI_MODE: gtest
-        run: |
-          ccache --zero-stats
-          bash ci/run_tests.sh
-          ccache --show-stats
-
-  # ── Linux Valkey 9.0.5 / 9.1.1: Integration, Cluster, Chaos & Soak ──────────
+  # ── Linux Valkey 9.1.1: Integration, RedisBloom Compat, Cluster, Chaos & Soak ──
   linux-valkey9-runtime:
-    strategy:
-      fail-fast: false
-      matrix:
-        version: ["9.0.5", "9.1.1"]
-    name: Linux (Valkey ${{ matrix.version }}, Integration / Cluster / Chaos / Soak)
+    name: Linux (Valkey 9.1.1, Integration / Compat / Cluster / Chaos / Soak)
     runs-on: ubuntu-22.04
     container:
-      image: valkey/valkey:${{ matrix.version }}
-    timeout-minutes: 15
+      image: valkey/valkey:9.1.1
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -292,18 +134,41 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends build-essential cmake ninja-build ccache g++ libssl-dev openssl python3 python3-redis tcl
 
+      - name: Cache reference RedisBloom 2.6.25
+        id: cache-redisbloom
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: /opt/gemini-ci-deps
+          key: valkey91-redisbloom-${{ runner.os }}-${{ hashFiles('deps/redisbloom-2.6.25.tar.gz') }}
+
+      - name: Build vendored reference RedisBloom 2.6.25
+        if: steps.cache-redisbloom.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /opt/gemini-ci-deps/lib
+          tmpdir=$(mktemp -d)
+          tar xzf deps/redisbloom-2.6.25.tar.gz -C "$tmpdir"
+          printf '#!/bin/sh\nexit 0\n' > "$tmpdir/redisbloom-2.6.25/deps/readies/bin/getpy3"
+          chmod +x "$tmpdir/redisbloom-2.6.25/deps/readies/bin/getpy3"
+          make -C "$tmpdir/redisbloom-2.6.25" -j$(nproc)
+          cp "$tmpdir/redisbloom-2.6.25"/bin/*/redisbloom.so /opt/gemini-ci-deps/lib/redisbloom.so
+          rm -rf "$tmpdir"
+
+      - name: Link cached RedisBloom reference module
+        run: ln -sf /opt/gemini-ci-deps/lib/redisbloom.so /opt/redisbloom.so
+
       - name: Restore ccache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-valkey-${{ matrix.version }}-modules-${{ github.sha }}
+          key: ccache-valkey-9.1.1-modules-${{ github.sha }}
           restore-keys: |
-            ccache-valkey-${{ matrix.version }}-modules-
+            ccache-valkey-9.1.1-modules-
 
-      - name: Run Integration, Cluster, Chaos & Soak on Valkey 9
+      - name: Run Integration, RedisBloom Compat, Cluster, Chaos & Soak on Valkey 9.1.1
         env:
           CI_MODE: integration-and-soak
-          EXPECTED_SERVER: Valkey server v=${{ matrix.version }}
+          EXPECTED_SERVER: Valkey server v=9.1.1
+          REQUIRE_REDISBLOOM: "1"
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
           BITMAP_SOAK_DURATION_SEC: "20"

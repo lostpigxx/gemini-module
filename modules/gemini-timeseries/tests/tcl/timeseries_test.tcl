@@ -153,7 +153,7 @@ if {![file exists $module_path]} {
   exit 1
 }
 
-set redis_bin [expr {[info exists env(REDIS_SERVER_BIN)] ? $env(REDIS_SERVER_BIN) : "redis-server"}]
+set redis_bin [expr {[info exists env(VALKEY_SERVER_BIN)] ? $env(VALKEY_SERVER_BIN) : ([info exists env(REDIS_SERVER_BIN)] ? $env(REDIS_SERVER_BIN) : "valkey-server")}]
 set tmpdir [file join /tmp "gemini_ts_tcl_[pid]"]
 file mkdir $tmpdir
 

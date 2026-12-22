@@ -116,7 +116,7 @@ def check_dag_child(reply, parent_id):
 def find_server_bin():
     if os.environ.get("REDIS_SERVER_BIN"):
         return os.environ["REDIS_SERVER_BIN"]
-    for b in ("redis-server", "valkey-server"):
+    for b in ("valkey-server",):
         p = shutil.which(b)
         if p:
             return p

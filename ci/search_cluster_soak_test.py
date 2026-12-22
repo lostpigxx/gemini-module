@@ -41,7 +41,7 @@ def parse_kv_list(arr: list) -> dict:
 def start_cluster_node(port: int, modules: list[str], node_dir: str) -> subprocess.Popen:
     os.makedirs(node_dir, exist_ok=True)
     cmd = [
-        "redis-server",
+        "valkey-server",
         "--port", str(port),
         "--bind", "127.0.0.1",
         "--dir", node_dir,

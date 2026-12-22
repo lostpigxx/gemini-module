@@ -120,7 +120,7 @@ def check_settlement(command, reply, expires_at):
 
 
 def find_redis_bin():
-    for name in ("redis-server", "valkey-server"):
+    for name in ("valkey-server",):
         p = shutil.which(name)
         if p:
             return p

@@ -125,7 +125,7 @@ def main():
         print(f"ERROR: module not found: {so_path}", file=sys.stderr)
         return 1
 
-    redis_bin = os.environ.get("REDIS_SERVER_BIN", "redis-server")
+    redis_bin = os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN", "valkey-server")
     check_migration_replay(redis_bin, so_path)
     ports = cluster_ports(3)
     workdir = tempfile.mkdtemp(prefix="gemini_ts_cluster_")

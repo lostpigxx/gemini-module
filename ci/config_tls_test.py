@@ -30,7 +30,7 @@ def find_free_port() -> int:
 
 
 def server_bin() -> str:
-    for cand in ("redis-server", "valkey-server"):
+    for cand in ("valkey-server",):
         if shutil.which(cand):
             return cand
     raise RuntimeError("Neither redis-server nor valkey-server found in PATH")

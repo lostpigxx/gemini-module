@@ -47,7 +47,7 @@ def find_free_port() -> int:
 
 def start_redis(port: int, modules: list[str], workdir: str, extra_args: tuple[str, ...] = ()) -> subprocess.Popen:
     cmd = [
-        "redis-server",
+        "valkey-server",
         "--port", str(port),
         "--dir", workdir,
         "--dbfilename", "dump.rdb",

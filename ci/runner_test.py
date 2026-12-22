@@ -343,7 +343,7 @@ class RunnerTest(unittest.TestCase):
                 thread.start()
                 try:
                     with self.assertRaisesRegex(TimeoutError, "startup deadline"):
-                        SoakServer(["redis-server"], 1234, directory, module.RespClient, 0.15)
+                        SoakServer(["valkey-server"], 1234, directory, module.RespClient, 0.15)
                 finally:
                     stop.set()
                     thread.join()
@@ -466,7 +466,7 @@ class RunnerTest(unittest.TestCase):
             primary, stranger = Mock(), Mock()
             primary.cmd.side_effect = ["process_id:123\r\nloading:0\r\n", "PONG"]
             stranger.cmd.return_value = "process_id:321\r\nloading:0\r\n"
-            server = SoakServer(["redis-server"], 1234, directory, Mock(side_effect=[primary, stranger]), 1)
+            server = SoakServer(["valkey-server"], 1234, directory, Mock(side_effect=[primary, stranger]), 1)
             self.assertIs(server.client, primary)
             with self.assertRaisesRegex(RuntimeError, "belongs to pid 321, expected 123"):
                 server.connect()

@@ -282,7 +282,7 @@ def main() -> int:
             nd = os.path.join(workdir, f"n{i}")
             os.makedirs(nd, exist_ok=True)
             cmd = [
-                "redis-server", "--port", str(p), "--bind", "127.0.0.1",
+                "valkey-server", "--port", str(p), "--bind", "127.0.0.1",
                 "--cluster-port", str(bus_port(p)),
                 "--dir", nd, "--save", "", "--cluster-enabled", "yes",
                 "--cluster-config-file", f"nodes-{p}.conf",

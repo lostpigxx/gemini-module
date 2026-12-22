@@ -10,4 +10,4 @@ __pycache__/
 dump.rdb
 
 doc/issue-*.md
-redis7-deps.tar
+valkey9-deps.tar

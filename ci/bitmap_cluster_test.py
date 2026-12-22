@@ -64,7 +64,7 @@ def main():
             node_dir = os.path.join(tmpdir, f"node{i}")
             os.makedirs(node_dir, exist_ok=True)
             cmd = [
-                "redis-server",
+                "valkey-server",
                 "--port", str(port),
                 "--bind", "127.0.0.1",
                 "--dir", node_dir,

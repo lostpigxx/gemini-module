@@ -183,12 +183,12 @@ proc find_redis_bin {} {
   if {[info exists ::env(REDIS_SERVER_BIN)] && $::env(REDIS_SERVER_BIN) ne ""} {
     return $::env(REDIS_SERVER_BIN)
   }
-  foreach bin {redis-server valkey-server} {
+  foreach bin {valkey-server} {
     if {![catch {exec which $bin} path]} {
       return $path
     }
   }
-  error "Neither redis-server nor valkey-server found in PATH"
+  error "valkey-server not found in PATH"
 }
 
 proc make_tmpdir {name} {

@@ -39,7 +39,7 @@ def find_free_port() -> int:
 def start_redis(port: int, search_so: str, workdir: str, extra_args=None) -> subprocess.Popen:
     os.makedirs(workdir, exist_ok=True)
     cmd = [
-        "redis-server",
+        "valkey-server",
         "--port", str(port),
         "--bind", "127.0.0.1",
         "--dir", workdir,

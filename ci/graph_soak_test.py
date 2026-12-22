@@ -50,7 +50,6 @@ def main():
     server_bin = (
         os.environ.get("REDIS_SERVER_BIN")
         or os.environ.get("REDIS_SERVER")
-        or shutil.which("redis-server")
         or shutil.which("valkey-server")
     )
     if not server_bin:

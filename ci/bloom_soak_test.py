@@ -95,7 +95,7 @@ def start_redis(module_path, port, directory):
     log_fh = open(logfile, "w")
     proc = subprocess.Popen(
         [
-            "redis-server",
+            "valkey-server",
             "--port", str(port),
             "--bind", "127.0.0.1",
             "--dir", directory,

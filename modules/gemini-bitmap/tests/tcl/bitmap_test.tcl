@@ -139,7 +139,7 @@ set server_pid 0
 
 proc start_server {extra_args} {
   global port module_path tmpdir server_pid
-  set cmd [concat [list redis-server --port $port --dir $tmpdir --dbfilename dump.rdb \
+  set cmd [concat [list valkey-server --port $port --dir $tmpdir --dbfilename dump.rdb \
       --loadmodule $module_path --loglevel warning --save "" --enable-debug-command yes] $extra_args]
   set server_pid [exec {*}$cmd >& "$tmpdir/server.log" &]
   for {set i 0} {$i < 50} {incr i} {

@@ -58,7 +58,7 @@ def free_port(cluster=False):
 def find_server_bin():
     if os.environ.get("REDIS_SERVER_BIN"):
         return os.environ["REDIS_SERVER_BIN"]
-    for name in ("redis-server", "valkey-server"):
+    for name in ("valkey-server",):
         p = shutil.which(name)
         if p:
             return p

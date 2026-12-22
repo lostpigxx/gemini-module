@@ -75,7 +75,7 @@ def start_redis(
 ) -> SoakServer:
     os.makedirs(workdir, exist_ok=True)
     cmd = [
-        "redis-server",
+        "valkey-server",
         "--port", str(port),
         "--dir", workdir,
         "--save", "",
