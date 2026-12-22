@@ -5752,6 +5752,49 @@ test_assert "Distance projection emits one alias and preserves range scores" {
   r FT.DROPINDEX projected
 }
 
+test_assert "Valkey 9.1 Hash field expiration (HPEXPIRE and HSETEX) updates ON HASH index" {
+  r FT.CREATE hfield_exp_idx ON HASH PREFIX 1 hfexp: SCHEMA title TEXT tag TAG score NUMERIC
+  r HSET hfexp:1 title "valkey nine hash" tag ephemeral score 42
+  if {[lindex [r FT.SEARCH hfield_exp_idx "@tag:{ephemeral}" NOCONTENT] 0] != 1} {
+    error "Expected initial tag match"
+  }
+  # Expire only the tag field; title and score must remain searchable while tag vanishes.
+  r HPEXPIRE hfexp:1 120 FIELDS 1 tag
+  set gone 0
+  for {set i 0} {$i < 40} {incr i} {
+    after 50
+    # Touch key lazily or wait for active expiry
+    r HGET hfexp:1 tag
+    if {[lindex [r FT.SEARCH hfield_exp_idx "@tag:{ephemeral}" NOCONTENT] 0] == 0} {
+      set gone 1
+      break
+    }
+  }
+  if {!$gone} { error "Expired hash field still matched @tag:{ephemeral}" }
+  if {[lindex [r FT.SEARCH hfield_exp_idx {@title:valkey @score:[40 50]} NOCONTENT] 0] != 1} {
+    error "Surviving hash fields lost after partial HPEXPIRE"
+  }
+
+  # HSETEX with PX expires all indexed fields -> document must be removed from index.
+  r HSETEX hfexp:2 PX 120 FIELDS 2 title "ephemeral doc" tag temp2
+  if {[lindex [r FT.SEARCH hfield_exp_idx "@tag:{temp2}" NOCONTENT] 0] != 1} {
+    error "Expected initial HSETEX match"
+  }
+  set doc_gone 0
+  for {set i 0} {$i < 40} {incr i} {
+    after 50
+    r HGET hfexp:2 title
+    if {[lindex [r FT.SEARCH hfield_exp_idx "@title:ephemeral" NOCONTENT] 0] == 0 &&
+        [lindex [r FT.SEARCH hfield_exp_idx "@tag:{temp2}" NOCONTENT] 0] == 0} {
+      set doc_gone 1
+      break
+    }
+  }
+  if {!$doc_gone} { error "HSETEX expired document still present in index" }
+
+  r FT.DROPINDEX hfield_exp_idx DD
+}
+
 # Cleanup & Summary
 # ============================================================
 

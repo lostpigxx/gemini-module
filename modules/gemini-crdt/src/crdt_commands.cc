@@ -138,21 +138,7 @@ int ReplyCrdtErr(ValkeyModuleCtx* ctx, CrdtErr e, CrdtType key_type) {
 }
 
 uint16_t KeyHashSlot(std::string_view key) {
-  size_t s = key.find('{');
-  if (s != std::string_view::npos) {
-    size_t e = key.find('}', s + 1);
-    if (e != std::string_view::npos && e > s + 1) {
-      key = key.substr(s + 1, e - s - 1);
-    }
-  }
-  uint16_t crc = 0;
-  for (unsigned char c : key) {
-    crc ^= static_cast<uint16_t>(c) << 8;
-    for (int i = 0; i < 8; ++i) {
-      crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1) ^ 0x1021u) : static_cast<uint16_t>(crc << 1);
-    }
-  }
-  return static_cast<uint16_t>(crc & 0x3FFFu);
+  return static_cast<uint16_t>(ValkeyModule_ClusterKeySlotC(key.data(), key.size()));
 }
 
 int Flags(ValkeyModuleCtx* ctx) { return ValkeyModule_GetContextFlags ? ValkeyModule_GetContextFlags(ctx) : 0; }

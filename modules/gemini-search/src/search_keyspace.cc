@@ -872,7 +872,8 @@ int OnKeyspaceEvent(ValkeyModuleCtx* ctx, int type, const char* event,
   bool is_hash_write = (strcmp(event, "hset") == 0 || strcmp(event, "hdel") == 0 ||
                         strcmp(event, "hincrby") == 0 ||
                         strcmp(event, "hincrbyfloat") == 0 ||
-                        strcmp(event, "hmset") == 0 || strcmp(event, "hsetnx") == 0);
+                        strcmp(event, "hmset") == 0 || strcmp(event, "hsetnx") == 0 ||
+                        strcmp(event, "hexpired") == 0);
   bool is_json_write = (strcmp(event, "json.set") == 0 || strcmp(event, "json.del") == 0 ||
                         strcmp(event, "json.forget") == 0 ||
                         strcmp(event, "json.merge") == 0 ||
