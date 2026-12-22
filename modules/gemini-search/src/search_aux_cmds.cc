@@ -1020,7 +1020,8 @@ int FtDictAddCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   if (added > 0) {
     ValkeyModule_ReplicateVerbatim(ctx);
     if (gemini_search::ClusterManager::Instance().IsClusterMode() && !is_replica_or_replay) {
-      SetPersistedSchemaEpoch(gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
+      PersistAndReplicateSchemaEpoch(
+          ctx, gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
     }
   }
   return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(added));
@@ -1054,7 +1055,8 @@ int FtDictDelCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   if (removed > 0) {
     ValkeyModule_ReplicateVerbatim(ctx);
     if (gemini_search::ClusterManager::Instance().IsClusterMode() && !is_replica_or_replay) {
-      SetPersistedSchemaEpoch(gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
+      PersistAndReplicateSchemaEpoch(
+          ctx, gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
     }
   }
   return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(removed));
@@ -1118,7 +1120,8 @@ int FtSynUpdateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
   ValkeyModule_ReplicateVerbatim(ctx);
   if (gemini_search::ClusterManager::Instance().IsClusterMode() && !is_replica_or_replay) {
-    SetPersistedSchemaEpoch(gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
+    PersistAndReplicateSchemaEpoch(
+        ctx, gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }

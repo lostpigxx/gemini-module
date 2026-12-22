@@ -1462,11 +1462,251 @@ def main() -> None:
         assert [cb2.exists(k) for k in (k_p0b_h_old, k_p0b_h_one, k_p0b_h_four)] == [1, 1, 0], "12b HASH DD mismatch"
         assert [cb2.exists(k) for k in (k_p0b_j_old, k_p0b_j_one, k_p0b_j_four)] == [1, 1, 0], "12b JSON DD mismatch"
         assert [cb2.exists(k) for k in (k_p0b_k_old, k_p0b_k_one)] == [1, 0], "12b keep-index DD mismatch"
-        print("PASS [12/13]: Drop+recreate while pending (re-export & BGREWRITEAOF+restart) isolated old members; DD [1,1,0]")
 
-        # Stage 13 (Round 4 P1): Partial-overlap split & multi-job merge across adjacent slots 13362 & 13363!
+        # 12c (Round 5 P0): BOTH primaries cold-start from incremental AOF (NO BGREWRITEAOF!),
+        # preserving schema_epoch so recreated HASH/JSON indexes NEVER reuse old instance_id
+        # while a kept anchor index maintains the upstream pending job across B2 -> A re-export!
         assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
         wait_range_migration(cb2, ca, slot, slot, a_id)
+
+        def read_aof_idx_ids(node_dir: str, idx_name: str) -> list[int]:
+            aof_dir = os.path.join(node_dir, "appendonlydir")
+            ids: list[int] = []
+            if not os.path.isdir(aof_dir):
+                return ids
+            needle = f"FT._IDXID\r\n${len(idx_name)}\r\n{idx_name}\r\n".encode()
+            for fname in sorted(os.listdir(aof_dir)):
+                if not fname.endswith(".incr.aof"):
+                    continue
+                raw = open(os.path.join(aof_dir, fname), "rb").read()
+                pos = 0
+                while True:
+                    idx_pos = raw.find(needle, pos)
+                    if idx_pos < 0:
+                        break
+                    after = idx_pos + len(needle)
+                    if after < len(raw) and raw[after : after + 1] == b"$":
+                        nl1 = raw.find(b"\r\n", after)
+                        nl2 = raw.find(b"\r\n", nl1 + 2) if nl1 >= 0 else -1
+                        if nl1 >= 0 and nl2 >= 0:
+                            ids.append(int(raw[nl1 + 2 : nl2].decode()))
+                    pos = after
+            return ids
+
+        k_p0c_anc_old, k_p0c_anc_one = f"{TAG}:r5anc:old", f"{TAG}:r5anc:one"
+        k_p0c_h_old, k_p0c_h_one, k_p0c_h_four = f"{TAG}:r5h:old", f"{TAG}:r5h:one", f"{TAG}:r5h:four"
+        k_p0c_j_old, k_p0c_j_one, k_p0c_j_four = f"{TAG}:r5j:old", f"{TAG}:r5j:one", f"{TAG}:r5j:four"
+        ca.hset(k_p0c_anc_old, mapping={"title": "r5 anc old", "tag": "r5anc"})
+        ca.hset(k_p0c_h_old, mapping={"title": "r5 h old", "tag": "r5c"})
+        ca.execute_command("JSON.SET", k_p0c_j_old, "$", '{"title":"r5 j old","cat":"r5c"}')
+        ca.execute_command(
+            "FT.CREATE", "idx_r5_anchor", "ON", "HASH", "PREFIX", "1", f"{TAG}:r5anc:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r5_h", "ON", "HASH", "PREFIX", "1", f"{TAG}:r5h:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r5_j", "ON", "JSON", "PREFIX", "1", f"{TAG}:r5j:", "SKIPINITIALSCAN",
+            "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+        )
+        ca.hset(k_p0c_anc_one, mapping={"title": "r5 anc one", "tag": "r5anc"})
+        ca.hset(k_p0c_h_one, mapping={"title": "r5 h one", "tag": "r5c"})
+        ca.execute_command("JSON.SET", k_p0c_j_one, "$", '{"title":"r5 j one","cat":"r5c"}')
+        assert search_ids(ca, "idx_r5_anchor", "@tag:{r5anc}") == {k_p0c_anc_one}
+        assert search_ids(ca, "idx_r5_h", "@tag:{r5c}") == {k_p0c_h_one}
+        assert search_ids(ca, "idx_r5_j", "@cat:{r5c}") == {k_p0c_j_one}
+        epoch_before_a = int(debug_cluster_dict(ca)["schema_epoch"])
+        epoch_before_b2 = int(debug_cluster_dict(cb2)["schema_epoch"])
+        assert epoch_before_a > 0 and epoch_before_a == epoch_before_b2, (
+            f"Unexpected pre-restart epochs: A={epoch_before_a}, B2={epoch_before_b2}"
+        )
+
+        # Full-cluster cold restart from incremental AOF WITHOUT BGREWRITEAOF!
+        for cli in (ca, cb, cb2):
+            cli.close()
+        clients.clear()
+        for pr in list(procs):
+            stop_node(pr)
+        procs.clear()
+
+        proc_a = start_node(cmd_a, pa, dir_a)
+        proc_b = start_node(cmd_b, pb, dir_b)
+        proc_b2 = start_node(cmd_b2, pb2, dir_b2)
+        procs.extend([proc_a, proc_b, proc_b2])
+        ca = node_client(host="127.0.0.1", port=pa, protocol=2)
+        cb = node_client(host="127.0.0.1", port=pb, protocol=2)
+        cb2 = node_client(host="127.0.0.1", port=pb2, protocol=2)
+        clients.extend([ca, cb, cb2])
+        wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
+
+        # BOTH primaries MUST preserve non-zero schema_epoch across incremental AOF cold-start!
+        epoch_after_a = int(debug_cluster_dict(ca)["schema_epoch"])
+        epoch_after_b2 = int(debug_cluster_dict(cb2)["schema_epoch"])
+        assert epoch_after_a >= epoch_before_a and epoch_after_b2 >= epoch_before_b2, (
+            f"Incremental AOF cold-start lost schema_epoch: before=({epoch_before_a},{epoch_before_b2}), "
+            f"after=({epoch_after_a},{epoch_after_b2})"
+        )
+
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        try:
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b2_id) in (b"OK", "OK")
+            wait_range_migration(ca, cb2, slot, slot, b2_id)
+            assert_idx_pending(cb2, "idx_r5_anchor", "@tag:{r5anc}")
+            assert_idx_pending(cb2, "idx_r5_h", "@tag:{r5c}")
+            assert_idx_pending(cb2, "idx_r5_j", "@cat:{r5c}")
+            # Keep idx_r5_anchor pending; drop WITHOUT DD & recreate idx_r5_h and idx_r5_j, write :four
+            cb2.execute_command("FT.DROPINDEX", "idx_r5_h")
+            cb2.execute_command("FT.DROPINDEX", "idx_r5_j")
+            cb2.execute_command(
+                "FT.CREATE", "idx_r5_h", "ON", "HASH", "PREFIX", "1", f"{TAG}:r5h:", "SKIPINITIALSCAN",
+                "SCHEMA", "title", "TEXT", "tag", "TAG",
+            )
+            cb2.execute_command(
+                "FT.CREATE", "idx_r5_j", "ON", "JSON", "PREFIX", "1", f"{TAG}:r5j:", "SKIPINITIALSCAN",
+                "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+            )
+            cb2.hset(k_p0c_h_four, mapping={"title": "r5 h four", "tag": "r5c"})
+            cb2.execute_command("JSON.SET", k_p0c_j_four, "$", '{"title":"r5 j four","cat":"r5c"}')
+            # Verify recreated instance_ids in incremental AOF are strictly greater than old IDs on BOTH primaries!
+            for label_d, cli_d, ndir in (("A", ca, dir_a), ("B2", cb2, dir_b2)):
+                dl = time.monotonic() + 5.0
+                h_ids, j_ids = [], []
+                while time.monotonic() < dl:
+                    cli_d.ping()
+                    h_ids = read_aof_idx_ids(ndir, "idx_r5_h")
+                    j_ids = read_aof_idx_ids(ndir, "idx_r5_j")
+                    if len(h_ids) >= 2 and len(j_ids) >= 2:
+                        break
+                    time.sleep(0.05)
+                assert len(h_ids) == 2 and h_ids[1] > h_ids[0], f"{label_d} reused idx_r5_h instance_id: {h_ids}"
+                assert len(j_ids) == 2 and j_ids[1] > j_ids[0], f"{label_d} reused idx_r5_j instance_id: {j_ids}"
+            # Re-export B2 -> A while FAIL_SKIP_SYNC=1 stays on A
+            assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+            wait_range_migration(cb2, ca, slot, slot, a_id)
+            assert_idx_pending(ca, "idx_r5_anchor", "@tag:{r5anc}")
+        finally:
+            ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
+
+        for cli in (ca, cb2):
+            assert wait_search_docs(cli, "idx_r5_anchor", "@tag:{r5anc}", 1, timeout=15.0, allow_pending=True) == 1
+            assert wait_search_docs(cli, "idx_r5_h", "@tag:{r5c}", 1, timeout=15.0, allow_pending=True) == 1
+            assert wait_search_docs(cli, "idx_r5_j", "@cat:{r5c}", 1, timeout=15.0, allow_pending=True) == 1
+            assert search_ids(cli, "idx_r5_anchor", "@tag:{r5anc}") == {k_p0c_anc_one}
+            assert search_ids(cli, "idx_r5_h", "@tag:{r5c}") == {k_p0c_h_four}
+            assert search_ids(cli, "idx_r5_j", "@cat:{r5c}") == {k_p0c_j_four}
+        ca.execute_command("FT.DROPINDEX", "idx_r5_h", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_r5_j", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_r5_anchor", "DD")
+        assert [ca.exists(k) for k in (k_p0c_h_old, k_p0c_h_one, k_p0c_h_four)] == [1, 1, 0], "12c HASH DD mismatch"
+        assert [ca.exists(k) for k in (k_p0c_j_old, k_p0c_j_one, k_p0c_j_four)] == [1, 1, 0], "12c JSON DD mismatch"
+        assert [ca.exists(k) for k in (k_p0c_anc_old, k_p0c_anc_one)] == [1, 0], "12c anchor DD mismatch"
+
+        # 12d (Round 5 P0 variant): Cold-start ALL primaries from incremental AOF AFTER entering pending,
+        # re-arm FAIL_SKIP_SYNC=1 on A before B2 boots, then drop+recreate while keeping anchor pending!
+        k_p0d_anc_old, k_p0d_anc_one = f"{TAG}:r5danc:old", f"{TAG}:r5danc:one"
+        k_p0d_h_old, k_p0d_h_one, k_p0d_h_four = f"{TAG}:r5dh:old", f"{TAG}:r5dh:one", f"{TAG}:r5dh:four"
+        k_p0d_j_old, k_p0d_j_one, k_p0d_j_four = f"{TAG}:r5dj:old", f"{TAG}:r5dj:one", f"{TAG}:r5dj:four"
+        ca.hset(k_p0d_anc_old, mapping={"title": "r5d anc old", "tag": "r5danc"})
+        ca.hset(k_p0d_h_old, mapping={"title": "r5d h old", "tag": "r5d"})
+        ca.execute_command("JSON.SET", k_p0d_j_old, "$", '{"title":"r5d j old","cat":"r5d"}')
+        ca.execute_command(
+            "FT.CREATE", "idx_r5d_anchor", "ON", "HASH", "PREFIX", "1", f"{TAG}:r5danc:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r5d_h", "ON", "HASH", "PREFIX", "1", f"{TAG}:r5dh:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r5d_j", "ON", "JSON", "PREFIX", "1", f"{TAG}:r5dj:", "SKIPINITIALSCAN",
+            "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+        )
+        ca.hset(k_p0d_anc_one, mapping={"title": "r5d anc one", "tag": "r5danc"})
+        ca.hset(k_p0d_h_one, mapping={"title": "r5d h one", "tag": "r5d"})
+        ca.execute_command("JSON.SET", k_p0d_j_one, "$", '{"title":"r5d j one","cat":"r5d"}')
+        epoch_d_before = int(debug_cluster_dict(ca)["schema_epoch"])
+
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b2_id) in (b"OK", "OK")
+        wait_range_migration(ca, cb2, slot, slot, b2_id)
+        assert_idx_pending(cb2, "idx_r5d_anchor", "@tag:{r5danc}")
+        assert_idx_pending(cb2, "idx_r5d_h", "@tag:{r5d}")
+        assert_idx_pending(cb2, "idx_r5d_j", "@cat:{r5d}")
+
+        # Stop all nodes while pending (NO BGREWRITEAOF!); boot A first & re-arm FAIL_SKIP_SYNC=1, then boot B/B2!
+        for cli in (ca, cb, cb2):
+            cli.close()
+        clients.clear()
+        for pr in list(procs):
+            stop_node(pr)
+        procs.clear()
+
+        proc_a = start_node(cmd_a, pa, dir_a)
+        procs.append(proc_a)
+        ca = node_client(host="127.0.0.1", port=pa, protocol=2)
+        clients.append(ca)
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        try:
+            proc_b = start_node(cmd_b, pb, dir_b)
+            proc_b2 = start_node(cmd_b2, pb2, dir_b2)
+            procs.extend([proc_b, proc_b2])
+            cb = node_client(host="127.0.0.1", port=pb, protocol=2)
+            cb2 = node_client(host="127.0.0.1", port=pb2, protocol=2)
+            clients.extend([cb, cb2])
+            wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
+            assert int(debug_cluster_dict(ca)["schema_epoch"]) >= epoch_d_before
+            assert int(debug_cluster_dict(cb2)["schema_epoch"]) >= epoch_d_before
+            assert_idx_pending(cb2, "idx_r5d_anchor", "@tag:{r5danc}")
+            assert_idx_pending(cb2, "idx_r5d_h", "@tag:{r5d}")
+            assert_idx_pending(cb2, "idx_r5d_j", "@cat:{r5d}")
+            cb2.execute_command("FT.DROPINDEX", "idx_r5d_h")
+            cb2.execute_command("FT.DROPINDEX", "idx_r5d_j")
+            cb2.execute_command(
+                "FT.CREATE", "idx_r5d_h", "ON", "HASH", "PREFIX", "1", f"{TAG}:r5dh:", "SKIPINITIALSCAN",
+                "SCHEMA", "title", "TEXT", "tag", "TAG",
+            )
+            cb2.execute_command(
+                "FT.CREATE", "idx_r5d_j", "ON", "JSON", "PREFIX", "1", f"{TAG}:r5dj:", "SKIPINITIALSCAN",
+                "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+            )
+            cb2.hset(k_p0d_h_four, mapping={"title": "r5d h four", "tag": "r5d"})
+            cb2.execute_command("JSON.SET", k_p0d_j_four, "$", '{"title":"r5d j four","cat":"r5d"}')
+            for label_d, cli_d, ndir in (("A", ca, dir_a), ("B2", cb2, dir_b2)):
+                dl = time.monotonic() + 5.0
+                h_ids, j_ids = [], []
+                while time.monotonic() < dl:
+                    cli_d.ping()
+                    h_ids = read_aof_idx_ids(ndir, "idx_r5d_h")
+                    j_ids = read_aof_idx_ids(ndir, "idx_r5d_j")
+                    if len(h_ids) >= 2 and len(j_ids) >= 2:
+                        break
+                    time.sleep(0.05)
+                assert len(h_ids) == 2 and h_ids[1] > h_ids[0], f"{label_d} reused idx_r5d_h ID: {h_ids}"
+                assert len(j_ids) == 2 and j_ids[1] > j_ids[0], f"{label_d} reused idx_r5d_j ID: {j_ids}"
+            assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+            wait_range_migration(cb2, ca, slot, slot, a_id)
+            assert_idx_pending(ca, "idx_r5d_anchor", "@tag:{r5danc}")
+        finally:
+            ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
+
+        for cli in (ca, cb2):
+            assert wait_search_docs(cli, "idx_r5d_anchor", "@tag:{r5danc}", 1, timeout=15.0, allow_pending=True) == 1
+            assert wait_search_docs(cli, "idx_r5d_h", "@tag:{r5d}", 1, timeout=15.0, allow_pending=True) == 1
+            assert wait_search_docs(cli, "idx_r5d_j", "@cat:{r5d}", 1, timeout=15.0, allow_pending=True) == 1
+            assert search_ids(cli, "idx_r5d_anchor", "@tag:{r5danc}") == {k_p0d_anc_one}
+            assert search_ids(cli, "idx_r5d_h", "@tag:{r5d}") == {k_p0d_h_four}
+            assert search_ids(cli, "idx_r5d_j", "@cat:{r5d}") == {k_p0d_j_four}
+        ca.execute_command("FT.DROPINDEX", "idx_r5d_h", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_r5d_j", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_r5d_anchor", "DD")
+        assert [ca.exists(k) for k in (k_p0d_h_old, k_p0d_h_one, k_p0d_h_four)] == [1, 1, 0], "12d HASH DD mismatch"
+        assert [ca.exists(k) for k in (k_p0d_j_old, k_p0d_j_one, k_p0d_j_four)] == [1, 1, 0], "12d JSON DD mismatch"
+        assert [ca.exists(k) for k in (k_p0d_anc_old, k_p0d_anc_one)] == [1, 0], "12d anchor DD mismatch"
+        print("PASS [12/13]: Drop+recreate while pending (re-export, BGREWRITEAOF+restart & dual-primary incr-AOF cold-start before/after pending) isolated old members; DD [1,1,0]")
+
+        # Stage 13 (Round 4 P1): Partial-overlap split & multi-job merge across adjacent slots 13362 & 13363!
         adj_slot = slot + 1
         adj_tag = "{t21948}"
         assert key_slot(adj_tag) == adj_slot, f"Expected {adj_tag} to hash to {adj_slot}, got {key_slot(adj_tag)}"

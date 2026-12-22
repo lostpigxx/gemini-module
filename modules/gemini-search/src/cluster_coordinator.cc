@@ -244,8 +244,7 @@ bool ApplyDdlPhase(ValkeyModuleCtx* ctx, const RpcDdlRequest& req, int64_t& repl
   if (MatchArg(req.cmd_name, "FT.CREATE") && !req.args.empty()) {
     ReplicateDdlCommand(ctx, "FT._IDXID", {req.args[0], std::to_string(req.schema_epoch)});
   }
-  mgr.SetSchemaEpoch(req.schema_epoch);
-  SetPersistedSchemaEpoch(req.schema_epoch);
+  PersistAndReplicateSchemaEpoch(ctx, req.schema_epoch);
   return true;
 }
 
@@ -598,8 +597,7 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp, const std::string& sour
     }
 
     // 4. Advance local epoch and trigger Phase 64 background incremental scan for new indices
-    mgr.SetSchemaEpoch(resp.schema_epoch);
-    SetPersistedSchemaEpoch(resp.schema_epoch);
+    PersistAndReplicateSchemaEpoch(tctx, resp.schema_epoch);
 
     for (const auto& entry : to_scan) {
       if (entry->spec.skip_initial_scan) RefreshIndexMembers(tctx, *entry);
@@ -2881,8 +2879,7 @@ int ExecuteClusterDdl(ValkeyModuleCtx* ctx, RpcOpCode opcode, const std::string&
     if (MatchArg(cmd_name, "FT.CREATE") && !args.empty()) {
       ReplicateDdlCommand(ctx, "FT._IDXID", {args[0], std::to_string(next_epoch)});
     }
-    mgr.SetSchemaEpoch(next_epoch);
-    SetPersistedSchemaEpoch(next_epoch);
+    PersistAndReplicateSchemaEpoch(ctx, next_epoch);
     mgr.BroadcastHello(ctx, /*request_reply=*/false);
     if (reply_integer) {
       return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(int_reply));

@@ -316,9 +316,29 @@ bool HasPendingSkipSyncForIndex(const std::string& index_name) {
 static void SendSkipSyncAcks(ValkeyModuleCtx* ctx,
                              const std::vector<gemini_search::RpcSkipSyncUpstream>& acks);
 
+void PersistAndReplicateSchemaEpoch(ValkeyModuleCtx* ctx, uint64_t epoch) {
+  auto& mgr = gemini_search::ClusterManager::Instance();
+  if (epoch > mgr.GetSchemaEpoch()) {
+    mgr.SetSchemaEpoch(epoch);
+  }
+  if (epoch > GetPersistedSchemaEpoch()) {
+    SetPersistedSchemaEpoch(epoch);
+  }
+  if (ctx && epoch > 0) {
+    const int ctx_flags = ValkeyModule_GetContextFlags(ctx);
+    const bool is_loading_or_replica =
+        g_is_loading || g_is_aof_loading ||
+        (ctx_flags & (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_REPLICA)) != 0;
+    if (!is_loading_or_replica) {
+      ReplicateDdlCommand(ctx, "FT._EPOCH", {std::to_string(epoch)});
+    }
+  }
+}
+
 void OnSkipIndexDropped(ValkeyModuleCtx* ctx, const std::string& index_name, uint64_t instance_id) {
   const SkipIndexRef dropped_ref{index_name, instance_id};
-  bool changed = false;
+  bool pending_changed = false;
+  bool snap_changed = false;
   std::vector<gemini_search::RpcSkipSyncUpstream> acks_to_send;
   {
     std::lock_guard<std::mutex> slk(GetAsmSkipSyncMutex());
@@ -337,32 +357,48 @@ void OnSkipIndexDropped(ValkeyModuleCtx* ctx, const std::string& index_name, uin
       });
       if (job.target_indices.size() != before_ti || job.pinned_entries.size() != before_pin ||
           job.pre_collected_members.size() != before_pre) {
-        changed = true;
+        pending_changed = true;
       }
       if (job.target_indices.empty()) {
         for (const auto& u : job.upstreams) {
           acks_to_send.push_back(u);
         }
         it = pjobs.erase(it);
-        changed = true;
+        pending_changed = true;
       } else {
         ++it;
       }
     }
-    if (changed) {
+    auto& snaps = GetPersistedExportSkipSnapshots();
+    for (auto& [jname, snap] : snaps) {
+      size_t before_e = snap.entries.size();
+      std::erase_if(snap.entries, [&](const SkipMemberEntry& e) {
+        return e.index_name == index_name && e.instance_id == instance_id;
+      });
+      if (snap.entries.size() != before_e) {
+        snap_changed = true;
+      }
+    }
+    if (pending_changed) {
       RecomputeAsmSkipSyncIncompleteSlotsLocked();
     }
   }
 
-  if (changed && ctx) {
+  if ((pending_changed || snap_changed) && ctx) {
     const int ctx_flags = ValkeyModule_GetContextFlags(ctx);
     const bool is_loading_or_replica =
         g_is_loading || g_is_aof_loading ||
         (ctx_flags & (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_REPLICA)) != 0;
     if (!is_loading_or_replica) {
-      ReplicateDdlCommand(ctx, "FT._SKIPPENDING",
-                          {"DROPIDX", index_name, std::to_string(instance_id)});
-      SendSkipSyncAcks(ctx, MergeUpstreams(acks_to_send));
+      if (pending_changed) {
+        ReplicateDdlCommand(ctx, "FT._SKIPPENDING",
+                            {"DROPIDX", index_name, std::to_string(instance_id)});
+        SendSkipSyncAcks(ctx, MergeUpstreams(acks_to_send));
+      }
+      if (snap_changed) {
+        ReplicateDdlCommand(ctx, "FT._SKIPSNAP",
+                            {"DROPIDX", index_name, std::to_string(instance_id)});
+      }
     }
   }
 }
@@ -1755,6 +1791,33 @@ void OnLoadingEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
         }
       }
       uint64_t persisted_epoch = GetPersistedSchemaEpoch();
+      {
+        std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
+        for (const auto& [name, entry_ptr] : GetIndices()) {
+          if (entry_ptr && entry_ptr->spec.instance_id > persisted_epoch) {
+            persisted_epoch = entry_ptr->spec.instance_id;
+          }
+        }
+      }
+      {
+        std::lock_guard<std::mutex> slk(GetAsmSkipSyncMutex());
+        for (const auto& [jname, job] : GetPersistedPendingSkipJobs()) {
+          for (const auto& ti : job.target_indices) {
+            if (ti.instance_id > persisted_epoch) persisted_epoch = ti.instance_id;
+          }
+          for (const auto& e : job.pre_collected_members) {
+            if (e.instance_id > persisted_epoch) persisted_epoch = e.instance_id;
+          }
+        }
+        for (const auto& [jname, snap] : GetPersistedExportSkipSnapshots()) {
+          for (const auto& e : snap.entries) {
+            if (e.instance_id > persisted_epoch) persisted_epoch = e.instance_id;
+          }
+        }
+      }
+      if (persisted_epoch > GetPersistedSchemaEpoch()) {
+        SetPersistedSchemaEpoch(persisted_epoch);
+      }
       if (persisted_epoch > mgr.GetSchemaEpoch()) {
         mgr.SetSchemaEpoch(persisted_epoch);
       }
@@ -2775,6 +2838,36 @@ int FtIdxIdCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       it->second->spec.instance_id = inst_id;
     }
   }
+  // Monotonically raise schema_epoch floor so incremental AOF replay never reuses an older ID.
+  if (inst_id > GetPersistedSchemaEpoch()) {
+    SetPersistedSchemaEpoch(inst_id);
+  }
+  auto& mgr = gemini_search::ClusterManager::Instance();
+  if (inst_id > mgr.GetSchemaEpoch()) {
+    mgr.SetSchemaEpoch(inst_id);
+  }
+  if (!(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+    ValkeyModule_ReplicateVerbatim(ctx);
+  }
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+// Internal command persisting/replicating cluster schema_epoch monotonically in AOF & replication.
+// FT._EPOCH <epoch>
+int FtEpochCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
+  uint64_t epoch = 0;
+  if (!ParseUint64Arg(argv[1], epoch)) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid FT._EPOCH value");
+  }
+  if (epoch > GetPersistedSchemaEpoch()) {
+    SetPersistedSchemaEpoch(epoch);
+  }
+  auto& mgr = gemini_search::ClusterManager::Instance();
+  if (epoch > mgr.GetSchemaEpoch()) {
+    mgr.SetSchemaEpoch(epoch);
+  }
   if (!(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
     ValkeyModule_ReplicateVerbatim(ctx);
   }
@@ -2896,6 +2989,7 @@ int FtSkipPendingCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int ar
 // Internal command persisting/replicating source-side SKIPINITIALSCAN export snapshots.
 // FT._SKIPSNAP BEGIN <job> <n_ranges> <lo> <hi>... <n_upstreams> (<ujob> <usrc> <unr> <ulo> <uhi>...)...
 // FT._SKIPSNAP ADD <job> <idx> <inst_id> <doc1> [doc2 ...]
+// FT._SKIPSNAP DROPIDX <idx> <inst_id>
 // FT._SKIPSNAP CLEAR <job>
 int FtSkipSnapCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
@@ -2908,6 +3002,18 @@ int FtSkipSnapCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
     auto& snaps = GetPersistedExportSkipSnapshots();
     if (MatchArg(sub, "CLEAR")) {
       snaps.erase(job_name);
+    } else if (MatchArg(sub, "DROPIDX")) {
+      if (argc != 4) return ValkeyModule_WrongArity(ctx);
+      std::string idx_name = ArgStr(argv[2]);
+      uint64_t inst_id = 0;
+      if (!ParseUint64Arg(argv[3], inst_id)) {
+        return ValkeyModule_ReplyWithError(ctx, "ERR invalid FT._SKIPSNAP DROPIDX instance_id");
+      }
+      for (auto& [jname, snap] : snaps) {
+        std::erase_if(snap.entries, [&](const SkipMemberEntry& e) {
+          return e.index_name == idx_name && e.instance_id == inst_id;
+        });
+      }
     } else if (MatchArg(sub, "BEGIN")) {
       if (argc < 5) return ValkeyModule_WrongArity(ctx);
       PersistedExportSkipSnapshot snap;

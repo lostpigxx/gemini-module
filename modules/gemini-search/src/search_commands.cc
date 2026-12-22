@@ -197,7 +197,8 @@ static void MaintenanceTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
       // No DD: expiration only removes the index, aliases and cursors.
       ReplicateDdlCommand(ctx, "FT.DROPINDEX", {name});
       if (cluster) {
-        SetPersistedSchemaEpoch(gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
+        PersistAndReplicateSchemaEpoch(
+            ctx, gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
       }
     }
   }
@@ -282,6 +283,8 @@ int RegisterSearchCommands(ValkeyModuleCtx* ctx) {
       ValkeyModule_CreateCommand(ctx, "FT._SKIPSNAP", FtSkipSnapCommand, "write", 0, 0, 0) ==
           VALKEYMODULE_ERR ||
       ValkeyModule_CreateCommand(ctx, "FT._IDXID", FtIdxIdCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._EPOCH", FtEpochCommand, "write", 0, 0, 0) ==
           VALKEYMODULE_ERR) {
     return VALKEYMODULE_ERR;
   }

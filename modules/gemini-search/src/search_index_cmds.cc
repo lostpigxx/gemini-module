@@ -653,8 +653,7 @@ int FtCreateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
     ReplicateDdlCommand(ctx, "FT._IDXID", {spec_check.name, std::to_string(assigned_id)});
   }
   if (mgr.IsClusterMode() && !is_replica_or_replay) {
-    mgr.SetSchemaEpoch(next_instance_id);
-    SetPersistedSchemaEpoch(next_instance_id);
+    PersistAndReplicateSchemaEpoch(ctx, next_instance_id);
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
@@ -710,7 +709,7 @@ int FtDropIndexCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
   ReplicateDdlCommand(ctx, "FT.DROPINDEX", args);
   if (mgr.IsClusterMode() && !is_replica_or_replay) {
-    SetPersistedSchemaEpoch(mgr.AdvanceSchemaEpoch());
+    PersistAndReplicateSchemaEpoch(ctx, mgr.AdvanceSchemaEpoch());
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
@@ -1588,7 +1587,7 @@ int FtAlterCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
   ValkeyModule_ReplicateVerbatim(ctx);
   if (mgr.IsClusterMode() && !is_replica_or_replay) {
-    SetPersistedSchemaEpoch(mgr.AdvanceSchemaEpoch());
+    PersistAndReplicateSchemaEpoch(ctx, mgr.AdvanceSchemaEpoch());
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
@@ -1633,7 +1632,7 @@ int FtAliasAddCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
   ValkeyModule_ReplicateVerbatim(ctx);
   if (mgr.IsClusterMode() && !is_replica_or_replay) {
-    SetPersistedSchemaEpoch(mgr.AdvanceSchemaEpoch());
+    PersistAndReplicateSchemaEpoch(ctx, mgr.AdvanceSchemaEpoch());
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
@@ -1669,7 +1668,7 @@ int FtAliasDelCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
   ValkeyModule_ReplicateVerbatim(ctx);
   if (mgr.IsClusterMode() && !is_replica_or_replay) {
-    SetPersistedSchemaEpoch(mgr.AdvanceSchemaEpoch());
+    PersistAndReplicateSchemaEpoch(ctx, mgr.AdvanceSchemaEpoch());
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
@@ -1709,7 +1708,7 @@ int FtAliasUpdateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
   ValkeyModule_ReplicateVerbatim(ctx);
   if (mgr.IsClusterMode() && !is_replica_or_replay) {
-    SetPersistedSchemaEpoch(mgr.AdvanceSchemaEpoch());
+    PersistAndReplicateSchemaEpoch(ctx, mgr.AdvanceSchemaEpoch());
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }

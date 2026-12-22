@@ -339,6 +339,7 @@ bool IsIndexSkipSyncPendingForSlots(const std::string& index_name, uint64_t inst
                                     const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots);
 bool HasPendingSkipSyncForIndex(const std::string& index_name);
 void OnSkipIndexDropped(ValkeyModuleCtx* ctx, const std::string& index_name, uint64_t instance_id);
+void PersistAndReplicateSchemaEpoch(ValkeyModuleCtx* ctx, uint64_t epoch);
 gemini_search::RpcSlotSkipMembersResponse CollectLocalSlotSkipMembers(
     const gemini_search::RpcSlotSkipMembersRequest& req);
 void HandleLocalSlotSkipMembersAck(ValkeyModuleCtx* ctx, const std::string& job_name,
@@ -402,6 +403,7 @@ int FtSkipSyncCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
 int FtSkipPendingCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSkipSnapCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtIdxIdCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
+int FtEpochCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
     const gemini_search::RpcAggMapRequest& req);
 gemini_search::RpcCursorResponse ExecuteLocalCursorOp(
