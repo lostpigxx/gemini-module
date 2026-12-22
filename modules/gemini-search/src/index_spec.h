@@ -145,6 +145,7 @@ struct IndexSpec {
   bool skip_initial_scan = false;
   std::string language_field;
   std::string custom_dict;
+  uint64_t instance_id = 0;
 
   bool HasPrefixes() const { return !prefixes.empty(); }
 

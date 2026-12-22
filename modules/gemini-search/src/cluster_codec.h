@@ -626,25 +626,35 @@ void EncodeCursorResponse(const RpcCursorResponse& resp, std::string& out);
 bool DecodeCursorResponse(std::string_view data, RpcCursorResponse& out);
 
 // Atomic slot migration SKIPINITIALSCAN membership synchronization payloads
+struct RpcSkipSyncUpstream {
+  std::string job_name;
+  std::string source_node_id;
+  std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
+};
+
+struct RpcSlotSkipIndexMembers {
+  std::string index_name;
+  uint64_t instance_id = 0;
+  std::vector<std::string> doc_ids;
+};
+
 struct RpcSlotSkipMembersRequest {
   std::string job_name;
   std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
-  uint64_t offset = 0;      // pagination cursor over flattened sorted (index_name, doc_id) list
+  uint64_t offset = 0;      // pagination cursor over flattened sorted (index_name, instance_id, doc_id) list
   uint64_t max_bytes = 0;   // 0 => default 4 MiB page budget
 };
 
 struct RpcSlotSkipMembersResponse {
   bool ok = false;
   std::string error_msg;
-  // index_name -> doc_ids that belonged to this SKIPINITIALSCAN index in requested slots (this page)
-  std::vector<std::pair<std::string, std::vector<std::string>>> index_members;
+  // (index_name, instance_id) -> doc_ids that belonged to that SKIPINITIALSCAN index instance in requested slots
+  std::vector<RpcSlotSkipIndexMembers> index_members;
   bool has_more = false;
   uint64_t next_offset = 0;
-  // When true, the source node itself still had an unresolved pending sync for these slots and
-  // forwards the upstream (job_name, source_node_id) so the target can resolve the full chain.
-  bool incomplete = false;
-  std::string upstream_job_name;
-  std::string upstream_source_node_id;
+  // Non-empty when the source node still had unresolved pending sync(s) overlapping requested slots;
+  // each entry carries the exact intersecting slot ranges for that upstream job.
+  std::vector<RpcSkipSyncUpstream> upstreams;
 };
 
 void EncodeSlotSkipMembersRequest(const RpcSlotSkipMembersRequest& req, std::string& out);
@@ -654,6 +664,8 @@ bool DecodeSlotSkipMembersResponse(std::string_view data, RpcSlotSkipMembersResp
 
 struct RpcSlotSkipMembersAckRequest {
   std::string job_name;
+  // Exact slot ranges being acknowledged; empty acknowledges all remaining slots of job_name.
+  std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
 };
 
 struct RpcSlotSkipMembersAckResponse {

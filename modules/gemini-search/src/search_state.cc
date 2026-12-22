@@ -380,6 +380,12 @@ void ClearAllGlobalState() {
   g_persisted_schema_epoch = 0;
   g_pending_cluster_recoveries.clear();
   {
+    std::lock_guard<std::mutex> lk(GetAsmSkipSyncMutex());
+    GetPersistedPendingSkipJobs().clear();
+    GetPersistedExportSkipSnapshots().clear();
+    RecomputeAsmSkipSyncIncompleteSlotsLocked();
+  }
+  {
     std::unique_lock<std::shared_mutex> lk(g_config_mutex);
     g_config = {
         {"DEFAULT_DIALECT", "2"},
@@ -756,6 +762,104 @@ bool PassesIndexFilter(const IndexSpec& spec,
   std::string err;
   if (!ParseExpr(spec.filter_expr, expr, err)) return false;
   return EvalExpr(expr, fields).Truthy();
+}
+
+std::vector<std::pair<uint16_t, uint16_t>> NormalizeSlotRanges(
+    std::vector<std::pair<uint16_t, uint16_t>> ranges) {
+  std::vector<std::pair<uint16_t, uint16_t>> valid;
+  valid.reserve(ranges.size());
+  for (auto [lo, hi] : ranges) {
+    if (lo > 16383) continue;
+    if (hi > 16383) hi = 16383;
+    if (lo <= hi) valid.emplace_back(lo, hi);
+  }
+  if (valid.empty()) return valid;
+  std::sort(valid.begin(), valid.end());
+  std::vector<std::pair<uint16_t, uint16_t>> out;
+  out.reserve(valid.size());
+  out.push_back(valid[0]);
+  for (size_t i = 1; i < valid.size(); ++i) {
+    auto& back = out.back();
+    if (static_cast<uint32_t>(valid[i].first) <= static_cast<uint32_t>(back.second) + 1U) {
+      if (valid[i].second > back.second) back.second = valid[i].second;
+    } else {
+      out.push_back(valid[i]);
+    }
+  }
+  return out;
+}
+
+std::vector<std::pair<uint16_t, uint16_t>> UnionSlotRanges(
+    const std::vector<std::pair<uint16_t, uint16_t>>& a,
+    const std::vector<std::pair<uint16_t, uint16_t>>& b) {
+  std::vector<std::pair<uint16_t, uint16_t>> combined;
+  combined.reserve(a.size() + b.size());
+  combined.insert(combined.end(), a.begin(), a.end());
+  combined.insert(combined.end(), b.begin(), b.end());
+  return NormalizeSlotRanges(std::move(combined));
+}
+
+std::vector<std::pair<uint16_t, uint16_t>> IntersectSlotRanges(
+    const std::vector<std::pair<uint16_t, uint16_t>>& a_in,
+    const std::vector<std::pair<uint16_t, uint16_t>>& b_in) {
+  auto a = NormalizeSlotRanges(a_in);
+  auto b = NormalizeSlotRanges(b_in);
+  std::vector<std::pair<uint16_t, uint16_t>> out;
+  size_t i = 0, j = 0;
+  while (i < a.size() && j < b.size()) {
+    uint16_t lo = std::max(a[i].first, b[j].first);
+    uint16_t hi = std::min(a[i].second, b[j].second);
+    if (lo <= hi) out.emplace_back(lo, hi);
+    if (a[i].second < b[j].second) ++i;
+    else ++j;
+  }
+  return out;
+}
+
+std::vector<std::pair<uint16_t, uint16_t>> SubtractSlotRanges(
+    const std::vector<std::pair<uint16_t, uint16_t>>& a_in,
+    const std::vector<std::pair<uint16_t, uint16_t>>& b_in) {
+  auto a = NormalizeSlotRanges(a_in);
+  auto b = NormalizeSlotRanges(b_in);
+  if (a.empty() || b.empty()) return a;
+  std::vector<std::pair<uint16_t, uint16_t>> out;
+  size_t j = 0;
+  for (const auto& [alo, ahi] : a) {
+    uint32_t cur = alo;
+    while (j < b.size() && b[j].second < cur) ++j;
+    size_t k = j;
+    while (k < b.size() && b[k].first <= ahi) {
+      if (b[k].first > cur) {
+        out.emplace_back(static_cast<uint16_t>(cur), static_cast<uint16_t>(b[k].first - 1));
+      }
+      if (static_cast<uint32_t>(b[k].second) + 1U > cur) {
+        cur = static_cast<uint32_t>(b[k].second) + 1U;
+      }
+      if (cur > ahi) break;
+      ++k;
+    }
+    if (cur <= ahi) {
+      out.emplace_back(static_cast<uint16_t>(cur), ahi);
+    }
+  }
+  return out;
+}
+
+bool SlotInRanges(uint16_t slot, const std::vector<std::pair<uint16_t, uint16_t>>& ranges) {
+  for (const auto& [lo, hi] : ranges) {
+    if (slot >= lo && slot <= hi) return true;
+  }
+  return false;
+}
+
+bool SlotRangesOverlap(const std::vector<std::pair<uint16_t, uint16_t>>& a,
+                       const std::vector<std::pair<uint16_t, uint16_t>>& b) {
+  for (const auto& [alo, ahi] : a) {
+    for (const auto& [blo, bhi] : b) {
+      if (alo <= bhi && blo <= ahi) return true;
+    }
+  }
+  return false;
 }
 
 std::mutex& GetAsmSkipSyncMutex() {

@@ -930,3 +930,101 @@ TEST_F(SearchRdbTest, ClusterAuxLoadClearsStaleIndicesEvenWhenEmpty) {
             VALKEYMODULE_OK);
   EXPECT_EQ(GetIndexEntry("stale_idx"), nullptr);
 }
+
+TEST_F(SearchRdbTest, RoundTripIndexInstanceIdAndMultiUpstreamSkipSyncState) {
+  SetClusterRdbMode(true);
+  SetPersistedSchemaEpoch(42);
+
+  IndexSpec spec;
+  spec.name = "skip_idx";
+  spec.prefixes = {"doc:"};
+  spec.skip_initial_scan = true;
+  spec.instance_id = 39;
+  spec.fields = {{"body", FieldType::kText, {}}};
+  ASSERT_TRUE(CreateTestIndex("skip_idx", spec, {{"doc:one", {{"body", "hello"}}}}));
+
+  {
+    std::lock_guard<std::mutex> slk(GetAsmSkipSyncMutex());
+    PersistedPendingSkipJob pjob;
+    pjob.job_name = "job_local";
+    pjob.slot_ranges = {{13362, 13363}};
+    pjob.upstreams = {
+        {"job_up_1", "node_a", {{13362, 13362}}},
+        {"job_up_2", "node_b", {{13363, 13363}}},
+    };
+    pjob.target_indices = {{"skip_idx", 39}};
+    pjob.deferred_keys = {"doc:{asm9}:one", "doc:{t21948}:one"};
+    pjob.pre_collected_members = {{"skip_idx", 39, "doc:{asm9}:one"}};
+    GetPersistedPendingSkipJobs()["job_local"] = std::move(pjob);
+
+    PersistedExportSkipSnapshot snap;
+    snap.created_ms = 123456;
+    snap.slot_ranges = {{13362, 13363}};
+    snap.upstreams = {{"job_origin", "node_orig", {{13363, 13363}}}};
+    snap.entries = {
+        {"skip_idx", 39, "doc:{asm9}:one"},
+        {"skip_idx", 11, "doc:{asm9}:stale_old_inst"},
+    };
+    GetPersistedExportSkipSnapshots()["job_export"] = std::move(snap);
+    RecomputeAsmSkipSyncIncompleteSlotsLocked();
+  }
+
+  RoundTripAux();
+
+  auto* loaded = GetIndexEntry("skip_idx");
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_EQ(loaded->spec.instance_id, 39u);
+
+  std::lock_guard<std::mutex> slk(GetAsmSkipSyncMutex());
+  ASSERT_EQ(GetPersistedPendingSkipJobs().size(), 1u);
+  const auto& pjob = GetPersistedPendingSkipJobs().at("job_local");
+  EXPECT_EQ(pjob.slot_ranges, (std::vector<std::pair<uint16_t, uint16_t>>{{13362, 13363}}));
+  ASSERT_EQ(pjob.upstreams.size(), 2u);
+  EXPECT_EQ(pjob.upstreams[0].job_name, "job_up_1");
+  EXPECT_EQ(pjob.upstreams[0].slot_ranges, (std::vector<std::pair<uint16_t, uint16_t>>{{13362, 13362}}));
+  EXPECT_EQ(pjob.upstreams[1].job_name, "job_up_2");
+  EXPECT_EQ(pjob.upstreams[1].slot_ranges, (std::vector<std::pair<uint16_t, uint16_t>>{{13363, 13363}}));
+  ASSERT_EQ(pjob.target_indices.size(), 1u);
+  EXPECT_EQ(pjob.target_indices[0].name, "skip_idx");
+  EXPECT_EQ(pjob.target_indices[0].instance_id, 39u);
+  EXPECT_EQ(pjob.deferred_keys.size(), 2u);
+  ASSERT_EQ(pjob.pre_collected_members.size(), 1u);
+  EXPECT_EQ(pjob.pre_collected_members[0].instance_id, 39u);
+  EXPECT_EQ(pjob.pre_collected_members[0].doc_id, "doc:{asm9}:one");
+
+  ASSERT_EQ(GetPersistedExportSkipSnapshots().size(), 1u);
+  const auto& snap = GetPersistedExportSkipSnapshots().at("job_export");
+  EXPECT_EQ(snap.created_ms, 123456);
+  EXPECT_EQ(snap.slot_ranges, (std::vector<std::pair<uint16_t, uint16_t>>{{13362, 13363}}));
+  ASSERT_EQ(snap.upstreams.size(), 1u);
+  EXPECT_EQ(snap.upstreams[0].job_name, "job_origin");
+  ASSERT_EQ(snap.entries.size(), 2u);
+  EXPECT_EQ(snap.entries[0].instance_id, 11u);
+  EXPECT_EQ(snap.entries[1].instance_id, 39u);
+
+  EXPECT_EQ(GetAsmSkipSyncIncompleteSlots()[13362].load(), 1u);
+  EXPECT_EQ(GetAsmSkipSyncIncompleteSlots()[13363].load(), 1u);
+  EXPECT_EQ(GetAsmSkipSyncIncompleteSlots()[13364].load(), 0u);
+}
+
+TEST_F(SearchRdbTest, SlotRangeSetAlgebra) {
+  using Ranges = std::vector<std::pair<uint16_t, uint16_t>>;
+
+  // Normalize merges adjacent & overlapping intervals
+  EXPECT_EQ(NormalizeSlotRanges({{13363, 13363}, {13362, 13362}, {10, 20}, {15, 25}}),
+            (Ranges{{10, 25}, {13362, 13363}}));
+
+  // Partial split: [13362, 13363] minus [13362] leaves [13363]
+  EXPECT_EQ(IntersectSlotRanges({{13362, 13363}}, {{13362, 13362}}), (Ranges{{13362, 13362}}));
+  EXPECT_EQ(SubtractSlotRanges({{13362, 13363}}, {{13362, 13362}}), (Ranges{{13363, 13363}}));
+
+  // Middle hole subtraction
+  EXPECT_EQ(SubtractSlotRanges({{100, 200}}, {{120, 150}}), (Ranges{{100, 119}, {151, 200}}));
+
+  // Multi-job merge union
+  EXPECT_EQ(UnionSlotRanges({{13362, 13362}}, {{13363, 13363}}), (Ranges{{13362, 13363}}));
+  EXPECT_TRUE(SlotInRanges(13362, {{13362, 13363}}));
+  EXPECT_FALSE(SlotInRanges(13364, {{13362, 13363}}));
+  EXPECT_TRUE(SlotRangesOverlap({{13362, 13363}}, {{13363, 13365}}));
+  EXPECT_FALSE(SlotRangesOverlap({{13362, 13362}}, {{13363, 13363}}));
+}

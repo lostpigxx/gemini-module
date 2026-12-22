@@ -1192,12 +1192,15 @@ TEST(ClusterCodecTest, SlotOwnershipAndSkipMembersRoundTrip) {
   mresp.ok = true;
   mresp.has_more = true;
   mresp.next_offset = 256;
-  mresp.incomplete = true;
-  mresp.upstream_job_name = "fedcba9876543210fedcba9876543210fedcba98";
-  mresp.upstream_source_node_id = "0123456789abcdef0123456789abcdef01234567";
+  mresp.upstreams = {
+      {"fedcba9876543210fedcba9876543210fedcba98", "0123456789abcdef0123456789abcdef01234567",
+       {{13362, 13362}}},
+      {"1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222",
+       {{13363, 13363}, {10, 20}}},
+  };
   mresp.index_members = {
-      {"idx_skip_hash", {"{asm9}:skip_h:new", long_doc_id}},
-      {"idx_skip_json", {"{asm9}:skip_j:new"}},
+      {"idx_skip_hash", 7u, {"{asm9}:skip_h:new", long_doc_id}},
+      {"idx_skip_json", 9u, {"{asm9}:skip_j:new"}},
   };
   std::string mresp_wire;
   EncodeSlotSkipMembersResponse(mresp, mresp_wire);
@@ -1206,22 +1209,30 @@ TEST(ClusterCodecTest, SlotOwnershipAndSkipMembersRoundTrip) {
   EXPECT_TRUE(mresp_out.ok);
   EXPECT_TRUE(mresp_out.has_more);
   EXPECT_EQ(mresp_out.next_offset, 256u);
-  EXPECT_TRUE(mresp_out.incomplete);
-  EXPECT_EQ(mresp_out.upstream_job_name, mresp.upstream_job_name);
-  EXPECT_EQ(mresp_out.upstream_source_node_id, mresp.upstream_source_node_id);
+  ASSERT_EQ(mresp_out.upstreams.size(), 2u);
+  EXPECT_EQ(mresp_out.upstreams[0].job_name, mresp.upstreams[0].job_name);
+  EXPECT_EQ(mresp_out.upstreams[0].source_node_id, mresp.upstreams[0].source_node_id);
+  EXPECT_EQ(mresp_out.upstreams[0].slot_ranges, mresp.upstreams[0].slot_ranges);
+  EXPECT_EQ(mresp_out.upstreams[1].job_name, mresp.upstreams[1].job_name);
+  EXPECT_EQ(mresp_out.upstreams[1].source_node_id, mresp.upstreams[1].source_node_id);
+  EXPECT_EQ(mresp_out.upstreams[1].slot_ranges, mresp.upstreams[1].slot_ranges);
   ASSERT_EQ(mresp_out.index_members.size(), 2u);
-  EXPECT_EQ(mresp_out.index_members[0].first, "idx_skip_hash");
-  EXPECT_EQ(mresp_out.index_members[0].second, mresp.index_members[0].second);
-  EXPECT_EQ(mresp_out.index_members[1].first, "idx_skip_json");
-  EXPECT_EQ(mresp_out.index_members[1].second, mresp.index_members[1].second);
+  EXPECT_EQ(mresp_out.index_members[0].index_name, "idx_skip_hash");
+  EXPECT_EQ(mresp_out.index_members[0].instance_id, 7u);
+  EXPECT_EQ(mresp_out.index_members[0].doc_ids, mresp.index_members[0].doc_ids);
+  EXPECT_EQ(mresp_out.index_members[1].index_name, "idx_skip_json");
+  EXPECT_EQ(mresp_out.index_members[1].instance_id, 9u);
+  EXPECT_EQ(mresp_out.index_members[1].doc_ids, mresp.index_members[1].doc_ids);
 
-  // 5. RpcSlotSkipMembersAck round-trip
-  RpcSlotSkipMembersAckRequest areq_ack{"0123456789abcdef0123456789abcdef01234567"};
+  // 5. RpcSlotSkipMembersAck round-trip (including slot-scoped partial ACK)
+  RpcSlotSkipMembersAckRequest areq_ack{"0123456789abcdef0123456789abcdef01234567",
+                                        {{13362, 13362}, {13363, 13363}}};
   std::string ack_wire;
   EncodeSlotSkipMembersAckRequest(areq_ack, ack_wire);
   RpcSlotSkipMembersAckRequest ack_out;
   ASSERT_TRUE(DecodeSlotSkipMembersAckRequest(ack_wire, ack_out));
   EXPECT_EQ(ack_out.job_name, areq_ack.job_name);
+  EXPECT_EQ(ack_out.slot_ranges, areq_ack.slot_ranges);
 
   RpcSlotSkipMembersAckResponse aresp_ack{true};
   std::string ack_resp_wire;

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -216,7 +217,7 @@ bool PassesIndexFilter(const IndexSpec& spec,
 bool ParseCreateSpec(const std::vector<std::string>& args, IndexSpec& out_spec,
                      std::string& err_out);
 bool ApplyLocalCreate(ValkeyModuleCtx* ctx, const std::vector<std::string>& args,
-                      bool is_cluster_mode, std::string& err_out);
+                      bool is_cluster_mode, std::string& err_out, uint64_t instance_id = 0);
 bool ApplyLocalDropIndex(ValkeyModuleCtx* ctx, const std::vector<std::string>& args,
                          bool is_cluster_mode, bool idempotent_missing, std::string& err_out);
 bool ParseAlterFields(const IndexSpec& spec, const std::vector<std::string>& args,
@@ -234,7 +235,8 @@ bool ApplyLocalDictDel(const std::vector<std::string>& args, int64_t& out_remove
                        std::string& err_out);
 bool ApplyLocalDdlCommand(ValkeyModuleCtx* ctx, const std::string& cmd_name,
                           const std::vector<std::string>& args, bool is_cluster_mode,
-                          bool is_rollback, int64_t& out_int_reply, std::string& err_out);
+                          bool is_rollback, int64_t& out_int_reply, std::string& err_out,
+                          uint64_t schema_epoch = 0);
 void ReplicateDdlCommand(ValkeyModuleCtx* ctx, const std::string& cmd_name,
                          const std::vector<std::string>& args);
 
@@ -254,28 +256,75 @@ void OnLoadingEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subeve
 void OnReplicationRoleChanged(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
 void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
 // Durable ASM SKIPINITIALSCAN sync state shared between search_keyspace.cc and search_rdb.cc
+struct SkipIndexRef {
+  std::string name;
+  uint64_t instance_id = 0;
+
+  bool operator==(const SkipIndexRef& o) const {
+    return instance_id == o.instance_id && name == o.name;
+  }
+  bool operator<(const SkipIndexRef& o) const {
+    if (name != o.name) return name < o.name;
+    return instance_id < o.instance_id;
+  }
+};
+
+struct SkipMemberEntry {
+  std::string index_name;
+  uint64_t instance_id = 0;
+  std::string doc_id;
+
+  bool operator==(const SkipMemberEntry& o) const {
+    return instance_id == o.instance_id && index_name == o.index_name && doc_id == o.doc_id;
+  }
+  bool operator<(const SkipMemberEntry& o) const {
+    if (index_name != o.index_name) return index_name < o.index_name;
+    if (instance_id != o.instance_id) return instance_id < o.instance_id;
+    return doc_id < o.doc_id;
+  }
+};
+
 struct PersistedPendingSkipJob {
+  // Unique local job key (original IMPORT_COMPLETED job_name on this node).
   std::string job_name;
-  std::string source_node_id;
+  // Canonical disjoint slot ranges owned by this pending job.
   std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
-  std::vector<std::string> index_names;
+  // Remaining unresolved upstream (job_name, source_node_id, slot_ranges) dependencies.
+  std::vector<gemini_search::RpcSkipSyncUpstream> upstreams;
+  // Target SKIPINITIALSCAN index instances active when IMPORT_COMPLETED ran.
+  std::vector<SkipIndexRef> target_indices;
   std::unordered_set<std::string> deferred_keys;
-  // Members already collected from intermediate hop(s) before hitting an unresolved upstream hop
-  std::unordered_map<std::string, std::unordered_set<std::string>> pre_collected_members;
-  // Runtime-only pinned IndexEntry instances (re-bound on LOADING_ENDED for restored jobs)
-  std::unordered_map<std::string, std::weak_ptr<IndexEntry>> pinned_entries;
+  // Members already collected from intermediate/partial hops (sorted & deduplicated).
+  std::vector<SkipMemberEntry> pre_collected_members;
+  // Runtime-only pinned IndexEntry instances keyed by (name, instance_id).
+  std::map<SkipIndexRef, std::weak_ptr<IndexEntry>> pinned_entries;
   int attempts = 0;
 };
 
 struct PersistedExportSkipSnapshot {
   int64_t created_ms = 0;
-  bool incomplete = false;
-  std::string upstream_job_name;
-  std::string upstream_source_node_id;
+  // Remaining un-acknowledged canonical disjoint slot ranges.
   std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
-  // Sorted (index_name, doc_id) pairs for deterministic cursor pagination
-  std::vector<std::pair<std::string, std::string>> entries;
+  // Zero or more unresolved upstream dependencies with exact intersecting slot ranges.
+  std::vector<gemini_search::RpcSkipSyncUpstream> upstreams;
+  // Sorted (index_name, instance_id, doc_id) entries for deterministic cursor pagination.
+  std::vector<SkipMemberEntry> entries;
 };
+
+std::vector<std::pair<uint16_t, uint16_t>> NormalizeSlotRanges(
+    std::vector<std::pair<uint16_t, uint16_t>> ranges);
+std::vector<std::pair<uint16_t, uint16_t>> UnionSlotRanges(
+    const std::vector<std::pair<uint16_t, uint16_t>>& a,
+    const std::vector<std::pair<uint16_t, uint16_t>>& b);
+std::vector<std::pair<uint16_t, uint16_t>> IntersectSlotRanges(
+    const std::vector<std::pair<uint16_t, uint16_t>>& a,
+    const std::vector<std::pair<uint16_t, uint16_t>>& b);
+std::vector<std::pair<uint16_t, uint16_t>> SubtractSlotRanges(
+    const std::vector<std::pair<uint16_t, uint16_t>>& a,
+    const std::vector<std::pair<uint16_t, uint16_t>>& b);
+bool SlotInRanges(uint16_t slot, const std::vector<std::pair<uint16_t, uint16_t>>& ranges);
+bool SlotRangesOverlap(const std::vector<std::pair<uint16_t, uint16_t>>& a,
+                       const std::vector<std::pair<uint16_t, uint16_t>>& b);
 
 std::mutex& GetAsmSkipSyncMutex();
 std::unordered_map<std::string, PersistedPendingSkipJob>& GetPersistedPendingSkipJobs();
@@ -286,10 +335,14 @@ void RecomputeAsmSkipSyncIncompleteSlotsLocked();
 bool IsAsmSlotImportingByIndex(int slot);
 bool IsAsmSlotImporting(std::string_view key, int* out_slot = nullptr);
 bool IsAnyAssignedSlotSkipSyncPending(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots);
+bool IsIndexSkipSyncPendingForSlots(const std::string& index_name, uint64_t instance_id,
+                                    const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots);
 bool HasPendingSkipSyncForIndex(const std::string& index_name);
+void OnSkipIndexDropped(ValkeyModuleCtx* ctx, const std::string& index_name, uint64_t instance_id);
 gemini_search::RpcSlotSkipMembersResponse CollectLocalSlotSkipMembers(
     const gemini_search::RpcSlotSkipMembersRequest& req);
-void HandleLocalSlotSkipMembersAck(ValkeyModuleCtx* ctx, const std::string& job_name);
+void HandleLocalSlotSkipMembersAck(ValkeyModuleCtx* ctx, const std::string& job_name,
+                                   const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges);
 void PruneExpiredExportSkipSnapshots(int64_t now_ms);
 
 // Aggregation cursor & profile helpers (defined in search_agg_cmds.cc)
@@ -348,6 +401,7 @@ int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
 int FtSkipSyncCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSkipPendingCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSkipSnapCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
+int FtIdxIdCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
     const gemini_search::RpcAggMapRequest& req);
 gemini_search::RpcCursorResponse ExecuteLocalCursorOp(

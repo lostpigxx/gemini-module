@@ -51,9 +51,11 @@ void SearchAtForkPrepare() {
   GetTermDictsMutex().lock();
   GetSuggestDictsMutex().lock();
   GetConfigMutex().lock();
+  GetAsmSkipSyncMutex().lock();
 }
 
 void SearchAtForkParent() {
+  GetAsmSkipSyncMutex().unlock();
   GetConfigMutex().unlock();
   GetSuggestDictsMutex().unlock();
   GetTermDictsMutex().unlock();
@@ -278,6 +280,8 @@ int RegisterSearchCommands(ValkeyModuleCtx* ctx) {
       ValkeyModule_CreateCommand(ctx, "FT._SKIPPENDING", FtSkipPendingCommand, "write", 0, 0, 0) ==
           VALKEYMODULE_ERR ||
       ValkeyModule_CreateCommand(ctx, "FT._SKIPSNAP", FtSkipSnapCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._IDXID", FtIdxIdCommand, "write", 0, 0, 0) ==
           VALKEYMODULE_ERR) {
     return VALKEYMODULE_ERR;
   }

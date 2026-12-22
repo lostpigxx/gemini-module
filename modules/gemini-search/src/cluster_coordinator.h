@@ -31,10 +31,8 @@ void TriggerSchemaSyncIfNeeded(ValkeyModuleCtx* ctx);
 
 struct SlotSkipMembersFetchResult {
   bool ok = false;
-  bool incomplete = false;
-  std::string upstream_job_name;
-  std::string upstream_source_node_id;
-  std::unordered_map<std::string, std::unordered_set<std::string>> members;
+  std::vector<RpcSkipSyncUpstream> upstreams;
+  std::vector<RpcSlotSkipIndexMembers> members;
 };
 
 // Synchronously fetches SKIPINITIALSCAN index membership for a specific ASM job_name from a source peer
@@ -45,8 +43,10 @@ SlotSkipMembersFetchResult FetchSlotSkipMembersFromPeerSync(
     const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges,
     int64_t timeout_ms);
 
-// Sends fire-and-forget ACK to source node after target has durably applied & persisted skip members.
-void SendSlotSkipMembersAckAsync(const std::string& target_node_id, const std::string& job_name);
+// Sends fire-and-forget slot-scoped ACK to source node after target has durably applied or
+// advanced past skip members for slot_ranges.
+void SendSlotSkipMembersAckAsync(const std::string& target_node_id, const std::string& job_name,
+                                 const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges);
 
 // Plan for Phase 68 FT.SEARCH Query-Then-Fetch Scatter-Gather execution.
 struct ClusterSearchPlan {

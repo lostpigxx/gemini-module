@@ -467,12 +467,13 @@ bool ParseCreateSpec(const std::vector<std::string>& args, IndexSpec& out_spec,
                        idx_nofreqs, idx_nooffsets, idx_nohl, idx_temporary,
                        std::move(idx_filter_expr), idx_skip_initial_scan,
                        std::move(index_language_field),
-                       std::move(index_custom_dict)};
+                       std::move(index_custom_dict),
+                       /*instance_id=*/0};
   return true;
 }
 
 bool ApplyLocalCreate(ValkeyModuleCtx* ctx, const std::vector<std::string>& args,
-                      bool is_cluster_mode, std::string& err_out) {
+                      bool is_cluster_mode, std::string& err_out, uint64_t instance_id) {
   (void)is_cluster_mode;
   if (ctx && ValkeyModule_GetSelectedDb(ctx) != 0) {
     err_out = "ERR Cannot create index on db != 0";
@@ -497,6 +498,7 @@ bool ApplyLocalCreate(ValkeyModuleCtx* ctx, const std::vector<std::string>& args
     }
     entry_ptr = it->second;
     entry_ptr->generation = NextIndexGeneration();
+    spec.instance_id = (instance_id != 0) ? instance_id : entry_ptr->generation;
     entry_ptr->spec = std::move(spec);
     entry_ptr->RefreshQuerySchema();
     TouchIndex(*entry_ptr);
@@ -542,6 +544,8 @@ bool ApplyLocalDropIndex(ValkeyModuleCtx* ctx, const std::vector<std::string>& a
 
   std::string idx_str = ResolveAlias(args[0]);
   std::vector<std::string> doc_ids;
+  bool dropped_was_skip = false;
+  uint64_t dropped_instance_id = 0;
   {
     std::unique_lock<std::shared_mutex> lk(GetIndicesMutex());
     auto it = GetIndices().find(idx_str);
@@ -550,6 +554,8 @@ bool ApplyLocalDropIndex(ValkeyModuleCtx* ctx, const std::vector<std::string>& a
       err_out = "ERR index not found";
       return false;
     }
+    dropped_was_skip = it->second->spec.skip_initial_scan;
+    dropped_instance_id = it->second->spec.instance_id;
     if (delete_docs) {
       std::shared_lock<std::shared_mutex> idx_lk(it->second->Mutex());
       doc_ids = it->second->doc_store.AllIds();
@@ -575,6 +581,10 @@ bool ApplyLocalDropIndex(ValkeyModuleCtx* ctx, const std::vector<std::string>& a
         else ++ait;
       }
     }
+  }
+
+  if (dropped_was_skip) {
+    OnSkipIndexDropped(ctx, idx_str, dropped_instance_id);
   }
 
   for (const auto& doc_id : doc_ids) {
@@ -627,12 +637,24 @@ int FtCreateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
         ctx, gemini_search::RpcOpCode::kRpcDdlCreate, "FT.CREATE", args, /*reply_integer=*/false);
   }
 
-  if (!ApplyLocalCreate(ctx, args, mgr.IsClusterMode(), err)) {
+  uint64_t next_instance_id = 0;
+  if (mgr.IsClusterMode() && !is_replica_or_replay) {
+    next_instance_id = mgr.GetSchemaEpoch() + 1;
+  }
+  if (!ApplyLocalCreate(ctx, args, mgr.IsClusterMode(), err, next_instance_id)) {
     return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
+  uint64_t assigned_id = next_instance_id;
+  if (assigned_id == 0) {
+    if (auto ep = GetIndexEntryShared(spec_check.name)) assigned_id = ep->spec.instance_id;
+  }
   ValkeyModule_ReplicateVerbatim(ctx);
+  if (!is_replica_or_replay && assigned_id != 0) {
+    ReplicateDdlCommand(ctx, "FT._IDXID", {spec_check.name, std::to_string(assigned_id)});
+  }
   if (mgr.IsClusterMode() && !is_replica_or_replay) {
-    SetPersistedSchemaEpoch(mgr.AdvanceSchemaEpoch());
+    mgr.SetSchemaEpoch(next_instance_id);
+    SetPersistedSchemaEpoch(next_instance_id);
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
@@ -1475,10 +1497,11 @@ bool ApplyLocalAliasUpdate(const std::vector<std::string>& args, std::string& er
 
 bool ApplyLocalDdlCommand(ValkeyModuleCtx* ctx, const std::string& cmd_name,
                           const std::vector<std::string>& args, bool is_cluster_mode,
-                          bool is_rollback, int64_t& out_int_reply, std::string& err_out) {
+                          bool is_rollback, int64_t& out_int_reply, std::string& err_out,
+                          uint64_t schema_epoch) {
   out_int_reply = 0;
   if (MatchArg(cmd_name, "FT.CREATE")) {
-    return ApplyLocalCreate(ctx, args, is_cluster_mode, err_out);
+    return ApplyLocalCreate(ctx, args, is_cluster_mode, err_out, schema_epoch);
   }
   if (MatchArg(cmd_name, "FT.DROPINDEX")) {
     return ApplyLocalDropIndex(ctx, args, is_cluster_mode, is_rollback, err_out);

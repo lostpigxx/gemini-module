@@ -102,7 +102,8 @@ bool FieldSpecsEqual(const FieldSpec& a, const FieldSpec& b) {
 
 // Returns true iff `target` is identical to `cur` or a pure FT.ALTER (only new fields appended).
 bool IsAppendOnlyAlterSpec(const IndexSpec& cur, const IndexSpec& target) {
-  if (cur.source_type != target.source_type || cur.prefixes != target.prefixes ||
+  if (cur.instance_id != target.instance_id ||
+      cur.source_type != target.source_type || cur.prefixes != target.prefixes ||
       cur.language != target.language || cur.has_custom_stopwords != target.has_custom_stopwords ||
       cur.custom_stopwords != target.custom_stopwords || cur.nofreqs != target.nofreqs ||
       cur.nooffsets != target.nooffsets || cur.nohl != target.nohl ||
@@ -236,8 +237,13 @@ bool ApplyDdlPhase(ValkeyModuleCtx* ctx, const RpcDdlRequest& req, int64_t& repl
     err = "schema changed or deadline elapsed during prepare";
     return false;
   }
-  if (!ApplyLocalDdlCommand(ctx, req.cmd_name, req.args, true, false, reply, err)) return false;
+  if (!ApplyLocalDdlCommand(ctx, req.cmd_name, req.args, true, false, reply, err, req.schema_epoch)) {
+    return false;
+  }
   ReplicateDdlCommand(ctx, req.cmd_name, req.args);
+  if (MatchArg(req.cmd_name, "FT.CREATE") && !req.args.empty()) {
+    ReplicateDdlCommand(ctx, "FT._IDXID", {req.args[0], std::to_string(req.schema_epoch)});
+  }
   mgr.SetSchemaEpoch(req.schema_epoch);
   SetPersistedSchemaEpoch(req.schema_epoch);
   return true;
@@ -427,10 +433,14 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp, const std::string& sour
 
     std::vector<std::shared_ptr<IndexEntry>> to_scan;
     std::vector<std::pair<std::string, std::vector<std::string>>> ddl_to_replicate;
+    std::vector<std::pair<std::string, uint64_t>> dropped_skip_indices;
     {
       std::unique_lock<std::shared_mutex> lk(GetIndicesMutex());
       for (auto it = GetIndices().begin(); it != GetIndices().end();) {
         if (remote_names.count(it->first) == 0) {
+          if (it->second && it->second->spec.skip_initial_scan) {
+            dropped_skip_indices.emplace_back(it->first, it->second->spec.instance_id);
+          }
           StopBackgroundIndexing(tctx, it->first);
           ddl_to_replicate.emplace_back("FT.DROPINDEX", std::vector<std::string>{it->first});
           RemoveIndexCursors(it->first);
@@ -445,12 +455,16 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp, const std::string& sour
         if (it == GetIndices().end()) {
           auto entry = std::make_shared<IndexEntry>();
           entry->spec = std::move(snap.spec);
+          if (entry->spec.instance_id == 0) entry->spec.instance_id = NextIndexGeneration();
           entry->RefreshQuerySchema();
           for (const auto& [gid, terms] : snap.synonyms) {
             entry->synonyms.Update(gid, terms);
           }
           TouchIndex(*entry);
           ddl_to_replicate.emplace_back("FT.CREATE", BuildFtCreateArgs(entry->spec));
+          ddl_to_replicate.emplace_back(
+              "FT._IDXID", std::vector<std::string>{entry->spec.name,
+                                                    std::to_string(entry->spec.instance_id)});
           for (const auto& [gid, terms] : snap.synonyms) {
             std::vector<std::string> sargs;
             sargs.reserve(2 + terms.size());
@@ -471,17 +485,24 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp, const std::string& sour
             append_only = IsAppendOnlyAlterSpec(cur_entry.spec, snap.spec);
           }
           if (!append_only) {
-            // Index was dropped and recreated with a different schema: replace cleanly!
+            // Index was dropped and recreated with a different schema or instance_id: replace cleanly!
+            if (cur_entry.spec.skip_initial_scan) {
+              dropped_skip_indices.emplace_back(cur_entry.spec.name, cur_entry.spec.instance_id);
+            }
             StopBackgroundIndexing(tctx, snap.spec.name);
             ddl_to_replicate.emplace_back("FT.DROPINDEX", std::vector<std::string>{snap.spec.name});
             auto entry = std::make_shared<IndexEntry>();
             entry->spec = std::move(snap.spec);
+            if (entry->spec.instance_id == 0) entry->spec.instance_id = NextIndexGeneration();
             entry->RefreshQuerySchema();
             for (const auto& [gid, terms] : snap.synonyms) {
               entry->synonyms.Update(gid, terms);
             }
             TouchIndex(*entry);
             ddl_to_replicate.emplace_back("FT.CREATE", BuildFtCreateArgs(entry->spec));
+            ddl_to_replicate.emplace_back(
+                "FT._IDXID", std::vector<std::string>{entry->spec.name,
+                                                      std::to_string(entry->spec.instance_id)});
             for (const auto& [gid, terms] : snap.synonyms) {
               std::vector<std::string> sargs;
               sargs.reserve(2 + terms.size());
@@ -535,6 +556,10 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp, const std::string& sour
           }
         }
       }
+    }
+
+    for (const auto& [dname, did] : dropped_skip_indices) {
+      OnSkipIndexDropped(tctx, dname, did);
     }
 
     for (const auto& [cmd, args] : ddl_to_replicate) {
@@ -1520,11 +1545,12 @@ void HandleSlotSkipMembersAckRequest(const RpcFrame& req_frame, const std::strin
     return;
   }
   GetSearchExecutor().Submit(
-      [job_name = std::move(req.job_name), send_resp = std::move(send_resp)]() mutable {
+      [job_name = std::move(req.job_name), slot_ranges = std::move(req.slot_ranges),
+       send_resp = std::move(send_resp)]() mutable {
         auto& mgr = ClusterManager::Instance();
         DetachedCtxGuard guard(mgr);
         if (guard) {
-          HandleLocalSlotSkipMembersAck(guard.get(), job_name);
+          HandleLocalSlotSkipMembersAck(guard.get(), job_name, slot_ranges);
         }
         RpcSlotSkipMembersAckResponse resp{true};
         std::string out;
@@ -2846,12 +2872,17 @@ int ExecuteClusterDdl(ValkeyModuleCtx* ctx, RpcOpCode opcode, const std::string&
   if (remote_masters.empty()) {
     int64_t int_reply = 0;
     std::string err;
+    uint64_t next_epoch = mgr.GetSchemaEpoch() + 1;
     if (!ApplyLocalDdlCommand(ctx, cmd_name, args, /*is_cluster_mode=*/true,
-                              /*is_rollback=*/false, int_reply, err)) {
+                              /*is_rollback=*/false, int_reply, err, next_epoch)) {
       return ValkeyModule_ReplyWithError(ctx, err.c_str());
     }
     ReplicateDdlCommand(ctx, cmd_name, args);
-    SetPersistedSchemaEpoch(mgr.AdvanceSchemaEpoch());
+    if (MatchArg(cmd_name, "FT.CREATE") && !args.empty()) {
+      ReplicateDdlCommand(ctx, "FT._IDXID", {args[0], std::to_string(next_epoch)});
+    }
+    mgr.SetSchemaEpoch(next_epoch);
+    SetPersistedSchemaEpoch(next_epoch);
     mgr.BroadcastHello(ctx, /*request_reply=*/false);
     if (reply_integer) {
       return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(int_reply));
@@ -2910,6 +2941,9 @@ SlotSkipMembersFetchResult FetchSlotSkipMembersFromPeerSync(
   const int64_t deadline_ms = ClusterNowMs() + std::max<int64_t>(200, timeout_ms);
 
   uint64_t offset = 0;
+  std::map<SkipIndexRef, std::unordered_set<std::string>> merged_members;
+  std::map<std::pair<std::string, std::string>, std::vector<std::pair<uint16_t, uint16_t>>>
+      merged_upstreams;
   for (size_t page = 0; page < kMaxPagesPerPeer; ++page) {
     int64_t rem_ms = deadline_ms - ClusterNowMs();
     if (rem_ms <= 0) return res;
@@ -2946,16 +2980,28 @@ SlotSkipMembersFetchResult FetchSlotSkipMembersFromPeerSync(
       resp = std::move(rresp);
     }
 
-    for (auto& [idx_name, docs] : resp.index_members) {
-      auto& dst = res.members[idx_name];
-      for (auto& d : docs) dst.insert(std::move(d));
+    for (auto& item : resp.index_members) {
+      auto& dst = merged_members[SkipIndexRef{item.index_name, item.instance_id}];
+      for (auto& d : item.doc_ids) dst.insert(std::move(d));
     }
-    if (resp.incomplete) {
-      res.incomplete = true;
-      res.upstream_job_name = resp.upstream_job_name;
-      res.upstream_source_node_id = resp.upstream_source_node_id;
+    for (const auto& u : resp.upstreams) {
+      if (u.job_name.empty() || u.slot_ranges.empty()) continue;
+      auto& dst_ranges = merged_upstreams[{u.job_name, u.source_node_id}];
+      dst_ranges = UnionSlotRanges(dst_ranges, u.slot_ranges);
     }
     if (!resp.has_more) {
+      res.members.reserve(merged_members.size());
+      for (auto& [ref, docs] : merged_members) {
+        RpcSlotSkipIndexMembers item;
+        item.index_name = ref.name;
+        item.instance_id = ref.instance_id;
+        item.doc_ids.assign(docs.begin(), docs.end());
+        res.members.push_back(std::move(item));
+      }
+      res.upstreams.reserve(merged_upstreams.size());
+      for (auto& [key, ranges] : merged_upstreams) {
+        res.upstreams.push_back(RpcSkipSyncUpstream{key.first, key.second, std::move(ranges)});
+      }
       res.ok = true;
       return res;
     }
@@ -2965,7 +3011,8 @@ SlotSkipMembersFetchResult FetchSlotSkipMembersFromPeerSync(
   return res;
 }
 
-void SendSlotSkipMembersAckAsync(const std::string& target_node_id, const std::string& job_name) {
+void SendSlotSkipMembersAckAsync(const std::string& target_node_id, const std::string& job_name,
+                                 const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges) {
   if (target_node_id.empty() || job_name.empty()) return;
   auto& mgr = ClusterManager::Instance();
   if (mgr.IsShuttingDown()) return;
@@ -2982,7 +3029,7 @@ void SendSlotSkipMembersAckAsync(const std::string& target_node_id, const std::s
       peer->ip.empty()) {
     return;
   }
-  RpcSlotSkipMembersAckRequest req{job_name};
+  RpcSlotSkipMembersAckRequest req{job_name, slot_ranges};
   std::string encoded;
   EncodeSlotSkipMembersAckRequest(req, encoded);
   mgr.RpcClient().SendAsync(peer->node_id, peer->ip, peer->rpc_port,

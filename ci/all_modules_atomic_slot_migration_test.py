@@ -503,11 +503,24 @@ def debug_cluster_dict(client: redis.Redis) -> dict:
 
 
 def wait_bgrewriteaof(client: redis.Redis, timeout: float = 30.0) -> None:
-    client.execute_command("BGREWRITEAOF")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         pinfo = client.info("persistence")
-        if pinfo.get("aof_rewrite_in_progress", 0) == 0:
+        if pinfo.get("aof_rewrite_in_progress", 0) == 0 and pinfo.get("aof_rewrite_scheduled", 0) == 0:
+            break
+        time.sleep(0.05)
+    while time.monotonic() < deadline:
+        try:
+            client.execute_command("BGREWRITEAOF")
+            break
+        except redis.ResponseError as exc:
+            if "already in progress" in str(exc) or "already scheduled" in str(exc):
+                time.sleep(0.05)
+                continue
+            raise
+    while time.monotonic() < deadline:
+        pinfo = client.info("persistence")
+        if pinfo.get("aof_rewrite_in_progress", 0) == 0 and pinfo.get("aof_rewrite_scheduled", 0) == 0:
             assert pinfo.get("aof_last_bgrewrite_status") == "ok", f"BGREWRITEAOF failed: {pinfo}"
             return
         time.sleep(0.05)
@@ -683,7 +696,7 @@ def main() -> None:
         assert not stress_stats["mismatches"], f"Cutover over/under-count detected (A->B): {stress_stats['mismatches'][:10]}"
         assert not stress_stats["errors"], f"Cutover query errors (A->B): {stress_stats['errors'][:10]}"
         print(
-            f"PASS [1/11]: Streaming visibility + A->B cutover stress ({stress_stats['queries']} concurrent "
+            f"PASS [1/13]: Streaming visibility + A->B cutover stress ({stress_stats['queries']} concurrent "
             f"Search/Aggregate queries, 0 over/under-counts, 0 errors; TS hidden before cutover)"
         )
 
@@ -722,7 +735,7 @@ def main() -> None:
             f"Expected TS.LOADCHUNK kinds Header(0), Data(1), AND MetaAppend(2) in target AOF, got {ts_kinds}"
         )
         print(
-            f"PASS [2/11]: All {len(keys)} keys migrated to B with exact digests "
+            f"PASS [2/13]: All {len(keys)} keys migrated to B with exact digests "
             f"(CRDT={crdt_total} exact chunks, RB={len(rb_chunks)} chunks, TS kinds={sorted(set(ts_kinds))})"
         )
 
@@ -748,7 +761,7 @@ def main() -> None:
         digests_b2_aof = record_digests(cb2, keys)
         for k in keys:
             assert digests_b2_aof[k] == digests_before[k], f"Replica B2 AOF reload mismatch for {k}"
-        print("PASS [3/11]: Target replica B2 synced AND survived incremental AOF reload")
+        print("PASS [3/13]: Target replica B2 synced AND survived incremental AOF reload")
 
         # Stage 4: Source A cleaned up slot keys & secondary indexes; B has exact Search/SKIPINITIALSCAN/TS/SUG
         deadline = time.monotonic() + 10.0
@@ -773,7 +786,7 @@ def main() -> None:
         assert len(cb.execute_command("TS.QUERYINDEX", "suite=asm9")) == 3
         assert len(cb.execute_command("TS.MGET", "FILTER", "suite=asm9")) == 3
         assert len(cb.execute_command("TS.MRANGE", "-", "+", "FILTER", "suite=asm9")) == 3
-        print("PASS [4/11]: Source A cleaned up; B has exact Search (46/46), SKIPINITIALSCAN (2/2), TS (3/3), FT.SUG* (3/3)")
+        print("PASS [4/13]: Source A cleaned up; B has exact Search (46/46), SKIPINITIALSCAN (2/2), TS (3/3), FT.SUG* (3/3)")
 
         # Stage 5: Post-migration stateful operations on B (RL.SETTLE, Q.ACK, CRDT write, TS compaction, FT.SUG* mutations)
         settle = cb.execute_command("RL.SETTLE", meta["rl_key"], "lease-asm-1", "ACTUAL", "tpm", "300")
@@ -791,7 +804,7 @@ def main() -> None:
         # Mutate FT.SUG* on B before B->A round-trip
         assert cb.execute_command("FT.SUGDEL", meta["sug_key"], "help") == 1
         assert cb.execute_command("FT.SUGADD", meta["sug_key"], "helium", "9", "PAYLOAD", "p_helium") == 3
-        print("PASS [5/11]: Post-migration RL.SETTLE, Q.ACK, CRDT, TS compaction & FT.SUG* mutations succeeded on B")
+        print("PASS [5/13]: Post-migration RL.SETTLE, Q.ACK, CRDT, TS compaction & FT.SUG* mutations succeeded on B")
 
         # Stage 6: Target B incremental AOF reload + B->A round-trip + DROPINDEX/recreate SKIPINITIALSCAN
         #          + 3rd migration A->B within 120s (verifies job-scoped snapshots never reuse stale members!)
@@ -877,7 +890,7 @@ def main() -> None:
         keys.remove(k_skiph_four)
         keys.remove(k_skipj_four)
         print(
-            f"PASS [6/11]: B AOF reload + B->A round-trip ({rt_stats['queries']} queries, 0 mismatches), "
+            f"PASS [6/13]: B AOF reload + B->A round-trip ({rt_stats['queries']} queries, 0 mismatches), "
             f"FT.SUG* non-stale & 3rd-migration A->B SKIPINITIALSCAN DD preserved [1,1,1,0]"
         )
 
@@ -953,7 +966,7 @@ def main() -> None:
         assert cb.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
         wait_migration_complete(cb, ca, slot, a_id, len(keys))
         assert wait_search_docs(ca, "idx_skip_long", "*", 3) == 3
-        print("PASS [7/11]: >4 KiB cross-node Phase1/Phase2 + failed-sync not-ready & DD guard + auto-retry")
+        print("PASS [7/13]: >4 KiB cross-node Phase1/Phase2 + failed-sync not-ready & DD guard + auto-retry")
 
         # Stage 8: Deterministic ON_TIMEOUT FAIL vs RETURN under persistent slot_moved (SEARCH, AGGREGATE, HYBRID)
         for cli in (ca, cb):
@@ -994,7 +1007,7 @@ def main() -> None:
             cb.execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "0")
             ca.execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "FAIL")
         assert wait_search_docs(ca, "idx_asm_hash", "@tag:{asm}", 46) == 46
-        print("PASS [8/11]: ON_TIMEOUT FAIL rejects exhausted slot_moved (SEARCH/AGGREGATE/HYBRID); RETURN records partial")
+        print("PASS [8/13]: ON_TIMEOUT FAIL rejects exhausted slot_moved (SEARCH/AGGREGATE/HYBRID); RETURN records partial")
 
         # Stage 9: FT.SUGADD persistence boundaries (16 MiB payload & INCR overflow) + BGREWRITEAOF +
         #          offline cold-start AOF reload (zero peers online; Search keeps aof-use-rdb-preamble=yes)
@@ -1078,7 +1091,7 @@ def main() -> None:
         assert wait_search_docs(cb, "idx_asm_json", "@cat:{asm}", 46) == 46
         assert wait_search_docs(ca, "idx_skip_long", "*", 3) == 3
         assert ca.execute_command("FT.SUGLEN", meta["sug_key"]) == 3
-        print("PASS [9/11]: FT.SUGADD boundaries (16MiB/INCR overflow) + BGREWRITEAOF + offline cold-start AOF reload")
+        print("PASS [9/13]: FT.SUGADD boundaries (16MiB/INCR overflow) + BGREWRITEAOF + offline cold-start AOF reload")
 
         # Stage 10: Cancelled migration (verified post-arrival on B) leaves source intact & target clean
         ca.execute_command(
@@ -1163,7 +1176,7 @@ def main() -> None:
         assert wait_search_docs(cb, "idx_abort_hash", "@tag:{ab}", 5) == 5
         assert wait_search_docs(cb, "idx_abort_json", "@cat:{ab}", 5) == 5
         assert cb.execute_command("FT.SUGLEN", ak_sug) == 1
-        print("PASS [10/11]: Cancelled migration left source intact & target completely clean (Search, TS, SUG, all modules)")
+        print("PASS [10/13]: Cancelled migration left source intact & target completely clean (Search, TS, SUG, all modules)")
 
         # Stage 11: Durable pending SKIPINITIALSCAN sync across:
         #   (a) direct round-trip B->A while pending,
@@ -1284,7 +1297,291 @@ def main() -> None:
         cb2.execute_command("FT.DROPINDEX", "idx_pend_json", "DD")
         assert [cb2.exists(k_ph_old), cb2.exists(k_ph_one)] == [1, 0], "Pending recovery HASH DD mismatch"
         assert [cb2.exists(k_pj_old), cb2.exists(k_pj_one)] == [1, 0], "Pending recovery JSON DD mismatch"
-        print("PASS [11/11]: Durable pending skip sync survived B->A re-export, B restart, A restart & B2 TAKEOVER + DD [1,0]")
+        print("PASS [11/13]: Durable pending skip sync survived B->A re-export, B restart, A restart & B2 TAKEOVER + DD [1,0]")
+
+        # Helper to wait for multi-slot range ASM completion
+        def wait_range_migration(src_cli: redis.Redis, dst_cli: redis.Redis, lo: int, hi: int, target_id: str) -> None:
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline:
+                if all(slot_owner(src_cli, s) == target_id and slot_owner(dst_cli, s) == target_id for s in range(lo, hi + 1)):
+                    if all(int(src_cli.execute_command("CLUSTER", "COUNTKEYSINSLOT", s)) == 0 for s in range(lo, hi + 1)):
+                        return
+                time.sleep(0.05)
+            raise AssertionError(f"Range migration [{lo}, {hi}] -> {target_id} timed out")
+
+        def search_ids(cli: redis.Redis, idx: str, query: str) -> set[str]:
+            res = cli.execute_command("FT.SEARCH", idx, query, "NOCONTENT", "LIMIT", "0", "100")
+            return {x.decode() if isinstance(x, bytes) else x for x in res[1:]}
+
+        def assert_idx_pending(cli: redis.Redis, idx: str, query: str) -> None:
+            try:
+                bad_r = cli.execute_command("FT.SEARCH", idx, query, "LIMIT", "0", "0")
+                raise AssertionError(f"Expected pending error for {idx}, got {bad_r!r}")
+            except redis.ResponseError as exc:
+                assert "membership sync pending" in str(exc), f"Unexpected pending error for {idx}: {exc}"
+
+        def assert_dd_rejected(cli: redis.Redis, idx: str) -> None:
+            try:
+                cli.execute_command("FT.DROPINDEX", idx, "DD")
+                raise AssertionError(f"FT.DROPINDEX {idx} DD succeeded while pending!")
+            except redis.ResponseError as exc:
+                assert "membership sync is pending" in str(exc), f"Unexpected DD error for {idx}: {exc}"
+
+        # Stage 12 (Round 4 P0): Drop WITHOUT DD + recreate same-name/prefix SKIPINITIALSCAN while pending,
+        # write :four, then verify BOTH:
+        #   (12a) B2->A re-export while fault active, then clear fault -> ONLY :four matches, DD => [1, 1, 0]
+        #   (12b) BGREWRITEAOF on B2 + stop B2 + clear fault on A + restart B2 (both dropped+recreated AND kept pending index!)
+        assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+        wait_range_migration(cb2, ca, slot, slot, a_id)
+
+        # 12a: Re-export while pending after drop-without-DD + recreate (HASH & JSON)
+        k_p0a_h_old, k_p0a_h_one, k_p0a_h_four = f"{TAG}:r4p0ah:old", f"{TAG}:r4p0ah:one", f"{TAG}:r4p0ah:four"
+        k_p0a_j_old, k_p0a_j_one, k_p0a_j_four = f"{TAG}:r4p0aj:old", f"{TAG}:r4p0aj:one", f"{TAG}:r4p0aj:four"
+        ca.hset(k_p0a_h_old, mapping={"title": "r4 old h", "tag": "r4p0a"})
+        ca.execute_command("JSON.SET", k_p0a_j_old, "$", '{"title":"r4 old j","cat":"r4p0a"}')
+        ca.execute_command(
+            "FT.CREATE", "idx_r4p0a_h", "ON", "HASH", "PREFIX", "1", f"{TAG}:r4p0ah:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r4p0a_j", "ON", "JSON", "PREFIX", "1", f"{TAG}:r4p0aj:", "SKIPINITIALSCAN",
+            "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+        )
+        ca.hset(k_p0a_h_one, mapping={"title": "r4 one h", "tag": "r4p0a"})
+        ca.execute_command("JSON.SET", k_p0a_j_one, "$", '{"title":"r4 one j","cat":"r4p0a"}')
+        assert wait_search_docs(ca, "idx_r4p0a_h", "@tag:{r4p0a}", 1) == 1
+        assert wait_search_docs(ca, "idx_r4p0a_j", "@cat:{r4p0a}", 1) == 1
+        assert search_ids(ca, "idx_r4p0a_h", "@tag:{r4p0a}") == {k_p0a_h_one}
+        assert search_ids(ca, "idx_r4p0a_j", "@cat:{r4p0a}") == {k_p0a_j_one}
+
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        try:
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b2_id) in (b"OK", "OK")
+            wait_range_migration(ca, cb2, slot, slot, b2_id)
+            assert_idx_pending(cb2, "idx_r4p0a_h", "@tag:{r4p0a}")
+            assert_idx_pending(cb2, "idx_r4p0a_j", "@cat:{r4p0a}")
+            # Drop WITHOUT DD on B2, recreate with exact same names/prefixes/SKIPINITIALSCAN, write :four
+            cb2.execute_command("FT.DROPINDEX", "idx_r4p0a_h")
+            cb2.execute_command("FT.DROPINDEX", "idx_r4p0a_j")
+            cb2.execute_command(
+                "FT.CREATE", "idx_r4p0a_h", "ON", "HASH", "PREFIX", "1", f"{TAG}:r4p0ah:", "SKIPINITIALSCAN",
+                "SCHEMA", "title", "TEXT", "tag", "TAG",
+            )
+            cb2.execute_command(
+                "FT.CREATE", "idx_r4p0a_j", "ON", "JSON", "PREFIX", "1", f"{TAG}:r4p0aj:", "SKIPINITIALSCAN",
+                "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+            )
+            cb2.hset(k_p0a_h_four, mapping={"title": "r4 four h", "tag": "r4p0a"})
+            cb2.execute_command("JSON.SET", k_p0a_j_four, "$", '{"title":"r4 four j","cat":"r4p0a"}')
+            # Re-export B2 -> A while fault still active on A
+            assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+            wait_range_migration(cb2, ca, slot, slot, a_id)
+        finally:
+            ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
+
+        for cli in (ca, cb2):
+            assert wait_search_docs(cli, "idx_r4p0a_h", "@tag:{r4p0a}", 1, timeout=10.0, allow_pending=True) == 1
+            assert wait_search_docs(cli, "idx_r4p0a_j", "@cat:{r4p0a}", 1, timeout=10.0, allow_pending=True) == 1
+            assert search_ids(cli, "idx_r4p0a_h", "@tag:{r4p0a}") == {k_p0a_h_four}
+            assert search_ids(cli, "idx_r4p0a_j", "@cat:{r4p0a}") == {k_p0a_j_four}
+        ca.execute_command("FT.DROPINDEX", "idx_r4p0a_h", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_r4p0a_j", "DD")
+        assert [ca.exists(k) for k in (k_p0a_h_old, k_p0a_h_one, k_p0a_h_four)] == [1, 1, 0], "12a HASH DD mismatch"
+        assert [ca.exists(k) for k in (k_p0a_j_old, k_p0a_j_one, k_p0a_j_four)] == [1, 1, 0], "12a JSON DD mismatch"
+
+        # 12b: BGREWRITEAOF + restart on B2 after drop-without-DD + recreate while pending
+        #      (ALSO keep a 3rd pending index idx_r4p0b_keep alive so BGREWRITEAOF persists an active pending job!)
+        k_p0b_h_old, k_p0b_h_one, k_p0b_h_four = f"{TAG}:r4p0bh:old", f"{TAG}:r4p0bh:one", f"{TAG}:r4p0bh:four"
+        k_p0b_j_old, k_p0b_j_one, k_p0b_j_four = f"{TAG}:r4p0bj:old", f"{TAG}:r4p0bj:one", f"{TAG}:r4p0bj:four"
+        k_p0b_k_old, k_p0b_k_one = f"{TAG}:r4p0bk:old", f"{TAG}:r4p0bk:one"
+        ca.hset(k_p0b_h_old, mapping={"title": "r4b old h", "tag": "r4p0b"})
+        ca.execute_command("JSON.SET", k_p0b_j_old, "$", '{"title":"r4b old j","cat":"r4p0b"}')
+        ca.hset(k_p0b_k_old, mapping={"title": "r4b old k", "tag": "r4p0bk"})
+        ca.execute_command(
+            "FT.CREATE", "idx_r4p0b_h", "ON", "HASH", "PREFIX", "1", f"{TAG}:r4p0bh:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r4p0b_j", "ON", "JSON", "PREFIX", "1", f"{TAG}:r4p0bj:", "SKIPINITIALSCAN",
+            "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r4p0b_keep", "ON", "HASH", "PREFIX", "1", f"{TAG}:r4p0bk:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.hset(k_p0b_h_one, mapping={"title": "r4b one h", "tag": "r4p0b"})
+        ca.execute_command("JSON.SET", k_p0b_j_one, "$", '{"title":"r4b one j","cat":"r4p0b"}')
+        ca.hset(k_p0b_k_one, mapping={"title": "r4b one k", "tag": "r4p0bk"})
+        assert wait_search_docs(ca, "idx_r4p0b_h", "@tag:{r4p0b}", 1) == 1
+        assert wait_search_docs(ca, "idx_r4p0b_j", "@cat:{r4p0b}", 1) == 1
+        assert wait_search_docs(ca, "idx_r4p0b_keep", "@tag:{r4p0bk}", 1) == 1
+
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        try:
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b2_id) in (b"OK", "OK")
+            wait_range_migration(ca, cb2, slot, slot, b2_id)
+            assert_idx_pending(cb2, "idx_r4p0b_h", "@tag:{r4p0b}")
+            assert_idx_pending(cb2, "idx_r4p0b_j", "@cat:{r4p0b}")
+            assert_idx_pending(cb2, "idx_r4p0b_keep", "@tag:{r4p0bk}")
+            # Drop & recreate HASH + JSON while leaving idx_r4p0b_keep pending
+            cb2.execute_command("FT.DROPINDEX", "idx_r4p0b_h")
+            cb2.execute_command("FT.DROPINDEX", "idx_r4p0b_j")
+            cb2.execute_command(
+                "FT.CREATE", "idx_r4p0b_h", "ON", "HASH", "PREFIX", "1", f"{TAG}:r4p0bh:", "SKIPINITIALSCAN",
+                "SCHEMA", "title", "TEXT", "tag", "TAG",
+            )
+            cb2.execute_command(
+                "FT.CREATE", "idx_r4p0b_j", "ON", "JSON", "PREFIX", "1", f"{TAG}:r4p0bj:", "SKIPINITIALSCAN",
+                "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+            )
+            cb2.hset(k_p0b_h_four, mapping={"title": "r4b four h", "tag": "r4p0b"})
+            cb2.execute_command("JSON.SET", k_p0b_j_four, "$", '{"title":"r4b four j","cat":"r4p0b"}')
+            wait_bgrewriteaof(cb2)
+            cb2.close()
+            clients.remove(cb2)
+            stop_node(proc_b2)
+            procs.remove(proc_b2)
+        finally:
+            ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
+
+        proc_b2 = start_node(cmd_b2, pb2, dir_b2)
+        procs.append(proc_b2)
+        cb2 = node_client(host="127.0.0.1", port=pb2, protocol=2)
+        clients.append(cb2)
+        wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
+        for cli in (ca, cb2):
+            assert wait_search_docs(cli, "idx_r4p0b_h", "@tag:{r4p0b}", 1, timeout=15.0, allow_pending=True) == 1
+            assert wait_search_docs(cli, "idx_r4p0b_j", "@cat:{r4p0b}", 1, timeout=15.0, allow_pending=True) == 1
+            assert wait_search_docs(cli, "idx_r4p0b_keep", "@tag:{r4p0bk}", 1, timeout=15.0, allow_pending=True) == 1
+            assert search_ids(cli, "idx_r4p0b_h", "@tag:{r4p0b}") == {k_p0b_h_four}
+            assert search_ids(cli, "idx_r4p0b_j", "@cat:{r4p0b}") == {k_p0b_j_four}
+            assert search_ids(cli, "idx_r4p0b_keep", "@tag:{r4p0bk}") == {k_p0b_k_one}
+        cb2.execute_command("FT.DROPINDEX", "idx_r4p0b_h", "DD")
+        cb2.execute_command("FT.DROPINDEX", "idx_r4p0b_j", "DD")
+        cb2.execute_command("FT.DROPINDEX", "idx_r4p0b_keep", "DD")
+        assert [cb2.exists(k) for k in (k_p0b_h_old, k_p0b_h_one, k_p0b_h_four)] == [1, 1, 0], "12b HASH DD mismatch"
+        assert [cb2.exists(k) for k in (k_p0b_j_old, k_p0b_j_one, k_p0b_j_four)] == [1, 1, 0], "12b JSON DD mismatch"
+        assert [cb2.exists(k) for k in (k_p0b_k_old, k_p0b_k_one)] == [1, 0], "12b keep-index DD mismatch"
+        print("PASS [12/13]: Drop+recreate while pending (re-export & BGREWRITEAOF+restart) isolated old members; DD [1,1,0]")
+
+        # Stage 13 (Round 4 P1): Partial-overlap split & multi-job merge across adjacent slots 13362 & 13363!
+        assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+        wait_range_migration(cb2, ca, slot, slot, a_id)
+        adj_slot = slot + 1
+        adj_tag = "{t21948}"
+        assert key_slot(adj_tag) == adj_slot, f"Expected {adj_tag} to hash to {adj_slot}, got {key_slot(adj_tag)}"
+        assert slot_owner(ca, slot) == a_id and slot_owner(ca, adj_slot) == a_id
+
+        # 13a: Migrate [13362, 13363] together A->B2 while pending, then re-export ONLY 13362 B2->A!
+        s1_h_old, s1_h_one = f"{TAG}:r4s1h:old", f"{TAG}:r4s1h:one"
+        s2_h_old, s2_h_one = f"{adj_tag}:r4s1h:old", f"{adj_tag}:r4s1h:one"
+        s1_j_old, s1_j_one = f"{TAG}:r4s1j:old", f"{TAG}:r4s1j:one"
+        s2_j_old, s2_j_one = f"{adj_tag}:r4s1j:old", f"{adj_tag}:r4s1j:one"
+        ca.hset(s1_h_old, mapping={"title": "s1 old h", "tag": "r4s1"})
+        ca.hset(s2_h_old, mapping={"title": "s2 old h", "tag": "r4s1"})
+        ca.execute_command("JSON.SET", s1_j_old, "$", '{"title":"s1 old j","cat":"r4s1"}')
+        ca.execute_command("JSON.SET", s2_j_old, "$", '{"title":"s2 old j","cat":"r4s1"}')
+        ca.execute_command(
+            "FT.CREATE", "idx_r4s1_h", "ON", "HASH", "PREFIX", "2", f"{TAG}:r4s1h:", f"{adj_tag}:r4s1h:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r4s1_j", "ON", "JSON", "PREFIX", "2", f"{TAG}:r4s1j:", f"{adj_tag}:r4s1j:", "SKIPINITIALSCAN",
+            "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+        )
+        ca.hset(s1_h_one, mapping={"title": "s1 one h", "tag": "r4s1"})
+        ca.hset(s2_h_one, mapping={"title": "s2 one h", "tag": "r4s1"})
+        ca.execute_command("JSON.SET", s1_j_one, "$", '{"title":"s1 one j","cat":"r4s1"}')
+        ca.execute_command("JSON.SET", s2_j_one, "$", '{"title":"s2 one j","cat":"r4s1"}')
+        assert search_ids(ca, "idx_r4s1_h", "@tag:{r4s1}") == {s1_h_one, s2_h_one}
+        assert search_ids(ca, "idx_r4s1_j", "@cat:{r4s1}") == {s1_j_one, s2_j_one}
+
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        try:
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(adj_slot), "NODE", b2_id) in (b"OK", "OK")
+            wait_range_migration(ca, cb2, slot, adj_slot, b2_id)
+            assert_idx_pending(cb2, "idx_r4s1_h", "@tag:{r4s1}")
+            assert_idx_pending(cb2, "idx_r4s1_j", "@cat:{r4s1}")
+            # Re-export ONLY slot 13362 back B2 -> A (leaving 13363 pending on B2!)
+            assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+            wait_range_migration(cb2, ca, slot, slot, a_id)
+            # BOTH A (13362) and B2 (13363) must remain pending and reject DD!
+            assert_idx_pending(ca, "idx_r4s1_h", "@tag:{r4s1}")
+            assert_idx_pending(cb2, "idx_r4s1_j", "@cat:{r4s1}")
+            assert_dd_rejected(cb2, "idx_r4s1_h")
+            assert_dd_rejected(ca, "idx_r4s1_j")
+        finally:
+            ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
+
+        for cli in (ca, cb2):
+            assert wait_search_docs(cli, "idx_r4s1_h", "@tag:{r4s1}", 2, timeout=15.0, allow_pending=True) == 2
+            assert wait_search_docs(cli, "idx_r4s1_j", "@cat:{r4s1}", 2, timeout=15.0, allow_pending=True) == 2
+            assert search_ids(cli, "idx_r4s1_h", "@tag:{r4s1}") == {s1_h_one, s2_h_one}
+            assert search_ids(cli, "idx_r4s1_j", "@cat:{r4s1}") == {s1_j_one, s2_j_one}
+        cb2.execute_command("FT.DROPINDEX", "idx_r4s1_h", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_r4s1_j", "DD")
+        assert [ca.exists(s1_h_old), ca.exists(s1_h_one)] == [1, 0], "13a slot1 HASH DD mismatch"
+        assert [cb2.exists(s2_h_old), cb2.exists(s2_h_one)] == [1, 0], "13a slot2 HASH DD mismatch"
+        assert [ca.exists(s1_j_old), ca.exists(s1_j_one)] == [1, 0], "13a slot1 JSON DD mismatch"
+        assert [cb2.exists(s2_j_old), cb2.exists(s2_j_one)] == [1, 0], "13a slot2 JSON DD mismatch"
+
+        # 13b: Migrate 13362 A->B2 and 13363 A->B2 SEPARATELY while pending, then re-export [13362, 13363] TOGETHER B2->A!
+        assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(adj_slot), str(adj_slot), "NODE", a_id) in (b"OK", "OK")
+        wait_range_migration(cb2, ca, adj_slot, adj_slot, a_id)
+
+        m1_h_old, m1_h_one = f"{TAG}:r4s2h:old", f"{TAG}:r4s2h:one"
+        m2_h_old, m2_h_one = f"{adj_tag}:r4s2h:old", f"{adj_tag}:r4s2h:one"
+        m1_j_old, m1_j_one = f"{TAG}:r4s2j:old", f"{TAG}:r4s2j:one"
+        m2_j_old, m2_j_one = f"{adj_tag}:r4s2j:old", f"{adj_tag}:r4s2j:one"
+        ca.hset(m1_h_old, mapping={"title": "m1 old h", "tag": "r4s2"})
+        ca.hset(m2_h_old, mapping={"title": "m2 old h", "tag": "r4s2"})
+        ca.execute_command("JSON.SET", m1_j_old, "$", '{"title":"m1 old j","cat":"r4s2"}')
+        ca.execute_command("JSON.SET", m2_j_old, "$", '{"title":"m2 old j","cat":"r4s2"}')
+        ca.execute_command(
+            "FT.CREATE", "idx_r4s2_h", "ON", "HASH", "PREFIX", "2", f"{TAG}:r4s2h:", f"{adj_tag}:r4s2h:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r4s2_j", "ON", "JSON", "PREFIX", "2", f"{TAG}:r4s2j:", f"{adj_tag}:r4s2j:", "SKIPINITIALSCAN",
+            "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+        )
+        ca.hset(m1_h_one, mapping={"title": "m1 one h", "tag": "r4s2"})
+        ca.hset(m2_h_one, mapping={"title": "m2 one h", "tag": "r4s2"})
+        ca.execute_command("JSON.SET", m1_j_one, "$", '{"title":"m1 one j","cat":"r4s2"}')
+        ca.execute_command("JSON.SET", m2_j_one, "$", '{"title":"m2 one j","cat":"r4s2"}')
+        assert search_ids(ca, "idx_r4s2_h", "@tag:{r4s2}") == {m1_h_one, m2_h_one}
+        assert search_ids(ca, "idx_r4s2_j", "@cat:{r4s2}") == {m1_j_one, m2_j_one}
+
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        try:
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b2_id) in (b"OK", "OK")
+            wait_range_migration(ca, cb2, slot, slot, b2_id)
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(adj_slot), str(adj_slot), "NODE", b2_id) in (b"OK", "OK")
+            wait_range_migration(ca, cb2, adj_slot, adj_slot, b2_id)
+            assert_idx_pending(cb2, "idx_r4s2_h", "@tag:{r4s2}")
+            assert_idx_pending(cb2, "idx_r4s2_j", "@cat:{r4s2}")
+            # Re-export BOTH slots together B2 -> A (merging two pending upstream jobs!)
+            assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(adj_slot), "NODE", a_id) in (b"OK", "OK")
+            wait_range_migration(cb2, ca, slot, adj_slot, a_id)
+            assert_idx_pending(ca, "idx_r4s2_h", "@tag:{r4s2}")
+            assert_idx_pending(ca, "idx_r4s2_j", "@cat:{r4s2}")
+            assert_dd_rejected(cb2, "idx_r4s2_h")
+            assert_dd_rejected(ca, "idx_r4s2_j")
+        finally:
+            ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
+
+        for cli in (ca, cb2):
+            assert wait_search_docs(cli, "idx_r4s2_h", "@tag:{r4s2}", 2, timeout=15.0, allow_pending=True) == 2
+            assert wait_search_docs(cli, "idx_r4s2_j", "@cat:{r4s2}", 2, timeout=15.0, allow_pending=True) == 2
+            assert search_ids(cli, "idx_r4s2_h", "@tag:{r4s2}") == {m1_h_one, m2_h_one}
+            assert search_ids(cli, "idx_r4s2_j", "@cat:{r4s2}") == {m1_j_one, m2_j_one}
+        cb2.execute_command("FT.DROPINDEX", "idx_r4s2_h", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_r4s2_j", "DD")
+        assert [ca.exists(m1_h_old), ca.exists(m1_h_one)] == [1, 0], "13b slot1 HASH DD mismatch"
+        assert [ca.exists(m2_h_old), ca.exists(m2_h_one)] == [1, 0], "13b slot2 HASH DD mismatch"
+        assert [ca.exists(m1_j_old), ca.exists(m1_j_one)] == [1, 0], "13b slot1 JSON DD mismatch"
+        assert [ca.exists(m2_j_old), ca.exists(m2_j_one)] == [1, 0], "13b slot2 JSON DD mismatch"
+        print("PASS [13/13]: Partial-split [13362,13363]->[13362] & multi-job merge [13362]+[13363]->[13362,13363] recovered exact IDs + DD [1,0]")
 
         print("\nALL 9-MODULE VALKEY 9.1 ATOMIC SLOT MIGRATION TESTS PASSED!")
     finally:
