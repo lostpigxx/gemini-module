@@ -274,6 +274,10 @@ int RegisterSearchCommands(ValkeyModuleCtx* ctx) {
       ValkeyModule_CreateCommand(ctx, "FT._SUGAPPLY", FtSugApplyCommand, "write deny-oom", 1, 1, 1) ==
           VALKEYMODULE_ERR ||
       ValkeyModule_CreateCommand(ctx, "FT._SKIPSYNC", FtSkipSyncCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._SKIPPENDING", FtSkipPendingCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._SKIPSNAP", FtSkipSnapCommand, "write", 0, 0, 0) ==
           VALKEYMODULE_ERR) {
     return VALKEYMODULE_ERR;
   }

@@ -156,7 +156,8 @@ TEST(ClusterCodecTest, AllOpCodesFrameRoundTrip) {
       RpcOpCode::kRpcSpellCheckResp, RpcOpCode::kRpcSuggest,
       RpcOpCode::kRpcSuggestResp,    RpcOpCode::kRpcCursor,
       RpcOpCode::kRpcCursorResp,     RpcOpCode::kRpcSlotSkipMembers,
-      RpcOpCode::kRpcSlotSkipMembersResp,
+      RpcOpCode::kRpcSlotSkipMembersResp, RpcOpCode::kRpcSlotSkipMembersAck,
+      RpcOpCode::kRpcSlotSkipMembersAckResp,
   };
 
   uint64_t req_id = 100;
@@ -1191,6 +1192,9 @@ TEST(ClusterCodecTest, SlotOwnershipAndSkipMembersRoundTrip) {
   mresp.ok = true;
   mresp.has_more = true;
   mresp.next_offset = 256;
+  mresp.incomplete = true;
+  mresp.upstream_job_name = "fedcba9876543210fedcba9876543210fedcba98";
+  mresp.upstream_source_node_id = "0123456789abcdef0123456789abcdef01234567";
   mresp.index_members = {
       {"idx_skip_hash", {"{asm9}:skip_h:new", long_doc_id}},
       {"idx_skip_json", {"{asm9}:skip_j:new"}},
@@ -1202,11 +1206,89 @@ TEST(ClusterCodecTest, SlotOwnershipAndSkipMembersRoundTrip) {
   EXPECT_TRUE(mresp_out.ok);
   EXPECT_TRUE(mresp_out.has_more);
   EXPECT_EQ(mresp_out.next_offset, 256u);
+  EXPECT_TRUE(mresp_out.incomplete);
+  EXPECT_EQ(mresp_out.upstream_job_name, mresp.upstream_job_name);
+  EXPECT_EQ(mresp_out.upstream_source_node_id, mresp.upstream_source_node_id);
   ASSERT_EQ(mresp_out.index_members.size(), 2u);
   EXPECT_EQ(mresp_out.index_members[0].first, "idx_skip_hash");
   EXPECT_EQ(mresp_out.index_members[0].second, mresp.index_members[0].second);
   EXPECT_EQ(mresp_out.index_members[1].first, "idx_skip_json");
   EXPECT_EQ(mresp_out.index_members[1].second, mresp.index_members[1].second);
+
+  // 5. RpcSlotSkipMembersAck round-trip
+  RpcSlotSkipMembersAckRequest areq_ack{"0123456789abcdef0123456789abcdef01234567"};
+  std::string ack_wire;
+  EncodeSlotSkipMembersAckRequest(areq_ack, ack_wire);
+  RpcSlotSkipMembersAckRequest ack_out;
+  ASSERT_TRUE(DecodeSlotSkipMembersAckRequest(ack_wire, ack_out));
+  EXPECT_EQ(ack_out.job_name, areq_ack.job_name);
+
+  RpcSlotSkipMembersAckResponse aresp_ack{true};
+  std::string ack_resp_wire;
+  EncodeSlotSkipMembersAckResponse(aresp_ack, ack_resp_wire);
+  RpcSlotSkipMembersAckResponse ack_resp_out;
+  ASSERT_TRUE(DecodeSlotSkipMembersAckResponse(ack_resp_wire, ack_resp_out));
+  EXPECT_TRUE(ack_resp_out.ok);
+
+  // 6. >4 KiB doc_id round-trip across SearchPhase1, FetchDocs, HybridPhase1, and AggMap
+  {
+    RpcSearchPhase1Response r1;
+    r1.ok = true;
+    r1.total_hits = 1;
+    r1.items.push_back({long_doc_id, 1.0, 0.0, "", false, 0.0});
+    std::string w;
+    EncodeSearchPhase1Response(r1, w);
+    RpcSearchPhase1Response r1_out;
+    ASSERT_TRUE(DecodeSearchPhase1Response(w, r1_out));
+    ASSERT_EQ(r1_out.items.size(), 1u);
+    EXPECT_EQ(r1_out.items[0].doc_id, long_doc_id);
+  }
+  {
+    RpcFetchDocsRequest req_f;
+    req_f.index_name = "idx";
+    req_f.doc_ids = {long_doc_id};
+    std::string w;
+    EncodeFetchDocsRequest(req_f, w);
+    RpcFetchDocsRequest f_out;
+    ASSERT_TRUE(DecodeFetchDocsRequest(w, f_out));
+    ASSERT_EQ(f_out.doc_ids.size(), 1u);
+    EXPECT_EQ(f_out.doc_ids[0], long_doc_id);
+
+    RpcFetchDocsResponse rf;
+    rf.ok = true;
+    rf.docs.push_back({long_doc_id, true, false, "", {{"title", "ok"}}});
+    EncodeFetchDocsResponse(rf, w);
+    RpcFetchDocsResponse rf_out;
+    ASSERT_TRUE(DecodeFetchDocsResponse(w, rf_out));
+    ASSERT_EQ(rf_out.docs.size(), 1u);
+    EXPECT_EQ(rf_out.docs[0].doc_id, long_doc_id);
+  }
+  {
+    RpcHybridPhase1Response hr;
+    hr.ok = true;
+    hr.text_hits.emplace_back(long_doc_id, 2.5);
+    hr.vec_hits.emplace_back(long_doc_id, 0.1f);
+    std::string w;
+    EncodeHybridPhase1Response(hr, w);
+    RpcHybridPhase1Response hr_out;
+    ASSERT_TRUE(DecodeHybridPhase1Response(w, hr_out));
+    ASSERT_EQ(hr_out.text_hits.size(), 1u);
+    EXPECT_EQ(hr_out.text_hits[0].first, long_doc_id);
+    ASSERT_EQ(hr_out.vec_hits.size(), 1u);
+    EXPECT_EQ(hr_out.vec_hits[0].first, long_doc_id);
+  }
+  {
+    RpcAggMapResponse ar;
+    ar.ok = true;
+    ar.mode = 0;
+    ar.raw_rows.push_back({long_doc_id, false, 0.0, {{"k", "v"}}});
+    std::string w;
+    EncodeAggMapResponse(ar, w);
+    RpcAggMapResponse ar_out;
+    ASSERT_TRUE(DecodeAggMapResponse(w, ar_out));
+    ASSERT_EQ(ar_out.raw_rows.size(), 1u);
+    EXPECT_EQ(ar_out.raw_rows[0].doc_id, long_doc_id);
+  }
 
   std::string frame_wire;
   ASSERT_TRUE(EncodeRpcFrame(RpcOpCode::kRpcSlotSkipMembers, kRpcFlagNone, 777, mreq_wire, frame_wire));

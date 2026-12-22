@@ -219,6 +219,60 @@ void AuxSaveSearch(ValkeyModuleIO* rdb, int when) {
       }
     }
   }
+
+  // 6. Durable ASM SKIPINITIALSCAN pending jobs & export snapshots
+  {
+    std::unique_lock<std::mutex> slk(GetAsmSkipSyncMutex(), std::defer_lock);
+    if (!in_child) slk.lock();
+
+    const auto& pjobs = GetPersistedPendingSkipJobs();
+    ValkeyModule_SaveUnsigned(rdb, pjobs.size());
+    for (const auto& [jname, job] : pjobs) {
+      ValkeyModule_SaveStringBuffer(rdb, job.job_name.data(), job.job_name.size());
+      ValkeyModule_SaveStringBuffer(rdb, job.source_node_id.data(), job.source_node_id.size());
+      ValkeyModule_SaveUnsigned(rdb, job.slot_ranges.size());
+      for (const auto& [lo, hi] : job.slot_ranges) {
+        ValkeyModule_SaveUnsigned(rdb, lo);
+        ValkeyModule_SaveUnsigned(rdb, hi);
+      }
+      ValkeyModule_SaveUnsigned(rdb, job.index_names.size());
+      for (const auto& iname : job.index_names) {
+        ValkeyModule_SaveStringBuffer(rdb, iname.data(), iname.size());
+      }
+      ValkeyModule_SaveUnsigned(rdb, job.deferred_keys.size());
+      for (const auto& dk : job.deferred_keys) {
+        ValkeyModule_SaveStringBuffer(rdb, dk.data(), dk.size());
+      }
+      ValkeyModule_SaveUnsigned(rdb, job.pre_collected_members.size());
+      for (const auto& [iname, docs] : job.pre_collected_members) {
+        ValkeyModule_SaveStringBuffer(rdb, iname.data(), iname.size());
+        ValkeyModule_SaveUnsigned(rdb, docs.size());
+        for (const auto& d : docs) {
+          ValkeyModule_SaveStringBuffer(rdb, d.data(), d.size());
+        }
+      }
+    }
+
+    const auto& snaps = GetPersistedExportSkipSnapshots();
+    ValkeyModule_SaveUnsigned(rdb, snaps.size());
+    for (const auto& [jname, snap] : snaps) {
+      ValkeyModule_SaveStringBuffer(rdb, jname.data(), jname.size());
+      ValkeyModule_SaveUnsigned(rdb, static_cast<uint64_t>(snap.created_ms));
+      ValkeyModule_SaveUnsigned(rdb, snap.incomplete ? 1 : 0);
+      ValkeyModule_SaveStringBuffer(rdb, snap.upstream_job_name.data(), snap.upstream_job_name.size());
+      ValkeyModule_SaveStringBuffer(rdb, snap.upstream_source_node_id.data(), snap.upstream_source_node_id.size());
+      ValkeyModule_SaveUnsigned(rdb, snap.slot_ranges.size());
+      for (const auto& [lo, hi] : snap.slot_ranges) {
+        ValkeyModule_SaveUnsigned(rdb, lo);
+        ValkeyModule_SaveUnsigned(rdb, hi);
+      }
+      ValkeyModule_SaveUnsigned(rdb, snap.entries.size());
+      for (const auto& [iname, doc_id] : snap.entries) {
+        ValkeyModule_SaveStringBuffer(rdb, iname.data(), iname.size());
+        ValkeyModule_SaveStringBuffer(rdb, doc_id.data(), doc_id.size());
+      }
+    }
+  }
 }
 
 int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
@@ -427,6 +481,101 @@ int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
     loaded_aux_indices.push_back(LoadedAuxIndex{std::move(entry), doc_mode != 1});
   }
 
+  // 6. Durable ASM SKIPINITIALSCAN pending jobs & export snapshots
+  std::unordered_map<std::string, PersistedPendingSkipJob> loaded_pending_skip_jobs;
+  std::unordered_map<std::string, PersistedExportSkipSnapshot> loaded_export_skip_snaps;
+  {
+    uint64_t pjob_count = 0;
+    if (!SafeLoadUnsigned(rdb, pjob_count) || pjob_count > kMaxRdbAuxEntries) {
+      return VALKEYMODULE_ERR;
+    }
+    for (uint64_t i = 0; i < pjob_count; ++i) {
+      PersistedPendingSkipJob job;
+      if (!SafeLoadString(rdb, job.job_name) || !SafeLoadString(rdb, job.source_node_id)) {
+        return VALKEYMODULE_ERR;
+      }
+      uint64_t rcount = 0;
+      if (!SafeLoadUnsigned(rdb, rcount) || rcount > 16384) return VALKEYMODULE_ERR;
+      job.slot_ranges.reserve(static_cast<size_t>(rcount));
+      for (uint64_t r = 0; r < rcount; ++r) {
+        uint64_t lo = 0, hi = 0;
+        if (!SafeLoadUnsigned(rdb, lo) || !SafeLoadUnsigned(rdb, hi) || lo > hi || hi >= 16384) {
+          return VALKEYMODULE_ERR;
+        }
+        job.slot_ranges.emplace_back(static_cast<uint16_t>(lo), static_cast<uint16_t>(hi));
+      }
+      uint64_t icount = 0;
+      if (!SafeLoadUnsigned(rdb, icount) || icount > kMaxRdbAuxEntries) return VALKEYMODULE_ERR;
+      job.index_names.reserve(static_cast<size_t>(icount));
+      for (uint64_t k = 0; k < icount; ++k) {
+        std::string iname;
+        if (!SafeLoadString(rdb, iname)) return VALKEYMODULE_ERR;
+        job.index_names.push_back(std::move(iname));
+      }
+      uint64_t dcount = 0;
+      if (!SafeLoadUnsigned(rdb, dcount) || dcount > kMaxRdbDocs) return VALKEYMODULE_ERR;
+      for (uint64_t k = 0; k < dcount; ++k) {
+        std::string dk;
+        if (!SafeLoadString(rdb, dk)) return VALKEYMODULE_ERR;
+        job.deferred_keys.insert(std::move(dk));
+      }
+      uint64_t mcount = 0;
+      if (!SafeLoadUnsigned(rdb, mcount) || mcount > kMaxRdbAuxEntries) return VALKEYMODULE_ERR;
+      for (uint64_t m = 0; m < mcount; ++m) {
+        std::string iname;
+        uint64_t mdocs = 0;
+        if (!SafeLoadString(rdb, iname) || !SafeLoadUnsigned(rdb, mdocs) || mdocs > kMaxRdbDocs) {
+          return VALKEYMODULE_ERR;
+        }
+        auto& dst = job.pre_collected_members[std::move(iname)];
+        for (uint64_t md = 0; md < mdocs; ++md) {
+          std::string doc_id;
+          if (!SafeLoadString(rdb, doc_id)) return VALKEYMODULE_ERR;
+          dst.insert(std::move(doc_id));
+        }
+      }
+      std::string jkey = job.job_name;
+      loaded_pending_skip_jobs[std::move(jkey)] = std::move(job);
+    }
+
+    uint64_t snap_count = 0;
+    if (!SafeLoadUnsigned(rdb, snap_count) || snap_count > kMaxRdbAuxEntries) {
+      return VALKEYMODULE_ERR;
+    }
+    for (uint64_t i = 0; i < snap_count; ++i) {
+      std::string jname;
+      uint64_t created = 0, inc_flag = 0;
+      PersistedExportSkipSnapshot snap;
+      if (!SafeLoadString(rdb, jname) || !SafeLoadUnsigned(rdb, created) ||
+          !SafeLoadUnsigned(rdb, inc_flag) ||
+          !SafeLoadString(rdb, snap.upstream_job_name) ||
+          !SafeLoadString(rdb, snap.upstream_source_node_id)) {
+        return VALKEYMODULE_ERR;
+      }
+      snap.created_ms = static_cast<int64_t>(created);
+      snap.incomplete = (inc_flag != 0);
+      uint64_t rcount = 0;
+      if (!SafeLoadUnsigned(rdb, rcount) || rcount > 16384) return VALKEYMODULE_ERR;
+      snap.slot_ranges.reserve(static_cast<size_t>(rcount));
+      for (uint64_t r = 0; r < rcount; ++r) {
+        uint64_t lo = 0, hi = 0;
+        if (!SafeLoadUnsigned(rdb, lo) || !SafeLoadUnsigned(rdb, hi) || lo > hi || hi >= 16384) {
+          return VALKEYMODULE_ERR;
+        }
+        snap.slot_ranges.emplace_back(static_cast<uint16_t>(lo), static_cast<uint16_t>(hi));
+      }
+      uint64_t ecount = 0;
+      if (!SafeLoadUnsigned(rdb, ecount) || ecount > kMaxRdbDocs) return VALKEYMODULE_ERR;
+      snap.entries.reserve(static_cast<size_t>(ecount));
+      for (uint64_t e = 0; e < ecount; ++e) {
+        std::string iname, doc_id;
+        if (!SafeLoadString(rdb, iname) || !SafeLoadString(rdb, doc_id)) return VALKEYMODULE_ERR;
+        snap.entries.emplace_back(std::move(iname), std::move(doc_id));
+      }
+      loaded_export_skip_snaps[std::move(jname)] = std::move(snap);
+    }
+  }
+
   {
     std::unique_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
     GetSuggestDicts() = std::move(loaded_suggest);
@@ -473,6 +622,12 @@ int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
       }
     }
     GetAliases() = std::move(loaded_aliases);
+  }
+  {
+    std::lock_guard<std::mutex> slk(GetAsmSkipSyncMutex());
+    GetPersistedPendingSkipJobs() = std::move(loaded_pending_skip_jobs);
+    GetPersistedExportSkipSnapshots() = std::move(loaded_export_skip_snaps);
+    RecomputeAsmSkipSyncIncompleteSlotsLocked();
   }
   return VALKEYMODULE_OK;
 }

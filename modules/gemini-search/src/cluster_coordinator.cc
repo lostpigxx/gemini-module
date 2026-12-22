@@ -217,6 +217,11 @@ bool ApplyDdlPhase(ValkeyModuleCtx* ctx, const RpcDdlRequest& req, int64_t& repl
       err = "schema mismatch during prepare";
       return false;
     }
+    if (MatchArg(req.cmd_name, "FT.DROPINDEX") && req.args.size() >= 2 &&
+        MatchArg(req.args[1], "DD") && HasPendingSkipSyncForIndex(req.args[0])) {
+      err = "ERR cannot execute FT.DROPINDEX DD while SKIPINITIALSCAN membership sync is pending";
+      return false;
+    }
     reservation = req;
     reservation_until = SaturatingAddMs(req.deadline_ms, GetClusterQueryTimeoutMs());
     return true;
@@ -1504,6 +1509,30 @@ void HandleSlotSkipMembersRequest(const RpcFrame& req_frame, const std::string& 
       });
 }
 
+void HandleSlotSkipMembersAckRequest(const RpcFrame& req_frame, const std::string& /*peer_ip*/,
+                                     ClusterRpcServer::ResponseSender send_resp) {
+  RpcSlotSkipMembersAckRequest req;
+  if (!DecodeSlotSkipMembersAckRequest(req_frame.payload, req)) {
+    RpcSlotSkipMembersAckResponse resp{false};
+    std::string out;
+    EncodeSlotSkipMembersAckResponse(resp, out);
+    send_resp(RpcOpCode::kRpcSlotSkipMembersAckResp, kRpcFlagNone, std::move(out));
+    return;
+  }
+  GetSearchExecutor().Submit(
+      [job_name = std::move(req.job_name), send_resp = std::move(send_resp)]() mutable {
+        auto& mgr = ClusterManager::Instance();
+        DetachedCtxGuard guard(mgr);
+        if (guard) {
+          HandleLocalSlotSkipMembersAck(guard.get(), job_name);
+        }
+        RpcSlotSkipMembersAckResponse resp{true};
+        std::string out;
+        EncodeSlotSkipMembersAckResponse(resp, out);
+        send_resp(RpcOpCode::kRpcSlotSkipMembersAckResp, kRpcFlagNone, std::move(out));
+      });
+}
+
 void HandleSuggestRequest(const RpcFrame& req_frame, const std::string& /*peer_ip*/,
                           ClusterRpcServer::ResponseSender send_resp) {
   RpcSuggestRequest req;
@@ -2697,6 +2726,7 @@ void RegisterClusterCoordinatorHandlers() {
   mgr.RegisterRpcHandler(RpcOpCode::kRpcAggMap, HandleAggMapRequest);
   mgr.RegisterRpcHandler(RpcOpCode::kRpcCursor, HandleCursorRequest);
   mgr.RegisterRpcHandler(RpcOpCode::kRpcSlotSkipMembers, HandleSlotSkipMembersRequest);
+  mgr.RegisterRpcHandler(RpcOpCode::kRpcSlotSkipMembersAck, HandleSlotSkipMembersAckRequest);
 }
 
 namespace {
@@ -2793,6 +2823,11 @@ int ExecuteClusterDdl(ValkeyModuleCtx* ctx, RpcOpCode opcode, const std::string&
     return ValkeyModule_ReplyWithError(ctx, "ERR cluster DDL topology unavailable");
   }
   if (DdlReserved()) return ValkeyModule_ReplyWithError(ctx, "ERR cluster DDL already in progress");
+  if (MatchArg(cmd_name, "FT.DROPINDEX") && args.size() >= 2 && MatchArg(args[1], "DD") &&
+      HasPendingSkipSyncForIndex(args[0])) {
+    return ValkeyModule_ReplyWithError(
+        ctx, "ERR cannot execute FT.DROPINDEX DD while SKIPINITIALSCAN membership sync is pending");
+  }
   std::vector<DdlPeerEndpoint> remote_masters;
   {
     for (const auto& m : topo->masters) {
@@ -2850,72 +2885,109 @@ int ExecuteClusterDdl(ValkeyModuleCtx* ctx, RpcOpCode opcode, const std::string&
   return VALKEYMODULE_OK;
 }
 
-bool FetchSlotSkipMembersSync(
-    const std::vector<ShardNodeInfo>& source_peers,
+SlotSkipMembersFetchResult FetchSlotSkipMembersFromPeerSync(
+    const ShardNodeInfo& source_peer,
     const std::string& job_name,
     const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges,
-    int64_t timeout_ms,
-    std::unordered_map<std::string, std::unordered_set<std::string>>& out_members) {
-  out_members.clear();
-  if (source_peers.empty() || slot_ranges.empty()) return true;
-  if (job_name.empty()) return false;
-  auto& mgr = ClusterManager::Instance();
-  if (mgr.IsShuttingDown()) return false;
-
-  std::vector<ShardNodeInfo> valid_peers;
-  valid_peers.reserve(source_peers.size());
-  for (const auto& p : source_peers) {
-    if (!p.is_myself && p.rpc_port_discovered && p.rpc_port > 0 && !p.ip.empty()) {
-      valid_peers.push_back(p);
-    }
+    int64_t timeout_ms) {
+  SlotSkipMembersFetchResult res;
+  if (slot_ranges.empty()) {
+    res.ok = true;
+    return res;
   }
-  if (valid_peers.empty()) return false;
+  if (job_name.empty()) return res;
+  auto& mgr = ClusterManager::Instance();
+  if (mgr.IsShuttingDown()) return res;
+
+  const bool is_local = source_peer.is_myself || (source_peer.node_id == mgr.MyNodeId());
+  if (!is_local &&
+      (!source_peer.rpc_port_discovered || source_peer.rpc_port <= 0 || source_peer.ip.empty())) {
+    return res;
+  }
 
   constexpr uint64_t kDefaultPageBytes = 4ULL * 1024ULL * 1024ULL;
   constexpr size_t kMaxPagesPerPeer = 10000;
   const int64_t deadline_ms = ClusterNowMs() + std::max<int64_t>(200, timeout_ms);
 
-  for (const auto& peer : valid_peers) {
-    uint64_t offset = 0;
-    for (size_t page = 0; page < kMaxPagesPerPeer; ++page) {
-      int64_t rem_ms = deadline_ms - ClusterNowMs();
-      if (rem_ms <= 0) return false;
+  uint64_t offset = 0;
+  for (size_t page = 0; page < kMaxPagesPerPeer; ++page) {
+    int64_t rem_ms = deadline_ms - ClusterNowMs();
+    if (rem_ms <= 0) return res;
 
-      RpcSlotSkipMembersRequest req;
-      req.job_name = job_name;
-      req.slot_ranges = slot_ranges;
-      req.offset = offset;
-      req.max_bytes = kDefaultPageBytes;
+    RpcSlotSkipMembersRequest req;
+    req.job_name = job_name;
+    req.slot_ranges = slot_ranges;
+    req.offset = offset;
+    req.max_bytes = kDefaultPageBytes;
+
+    RpcSlotSkipMembersResponse resp;
+    if (is_local) {
+      resp = CollectLocalSlotSkipMembers(req);
+      if (!resp.ok) return res;
+    } else {
       std::string encoded;
       EncodeSlotSkipMembersRequest(req, encoded);
-
       auto prom = std::make_shared<std::promise<std::pair<bool, RpcSlotSkipMembersResponse>>>();
       auto fut = prom->get_future();
       mgr.RpcClient().SendAsync(
-          peer.node_id, peer.ip, peer.rpc_port, RpcOpCode::kRpcSlotSkipMembers, encoded, rem_ms,
+          source_peer.node_id, source_peer.ip, source_peer.rpc_port,
+          RpcOpCode::kRpcSlotSkipMembers, encoded, rem_ms,
           [prom](RpcResponse r) {
-            RpcSlotSkipMembersResponse resp;
+            RpcSlotSkipMembersResponse rresp;
             bool ok = (r.status == RpcStatus::kOk) && ((r.flags & kRpcFlagError) == 0) &&
-                      DecodeSlotSkipMembersResponse(r.payload, resp) && resp.ok;
-            prom->set_value({ok, std::move(resp)});
+                      DecodeSlotSkipMembersResponse(r.payload, rresp) && rresp.ok;
+            prom->set_value({ok, std::move(rresp)});
           });
-
       if (fut.wait_for(std::chrono::milliseconds(rem_ms + 200)) != std::future_status::ready) {
-        return false;
+        return res;
       }
-      auto [ok, resp] = fut.get();
-      if (!ok) return false;
+      auto [ok, rresp] = fut.get();
+      if (!ok) return res;
+      resp = std::move(rresp);
+    }
 
-      for (auto& [idx_name, docs] : resp.index_members) {
-        auto& dst = out_members[idx_name];
-        for (auto& d : docs) dst.insert(std::move(d));
-      }
-      if (!resp.has_more) break;
-      if (resp.next_offset <= offset || page + 1 == kMaxPagesPerPeer) return false;
-      offset = resp.next_offset;
+    for (auto& [idx_name, docs] : resp.index_members) {
+      auto& dst = res.members[idx_name];
+      for (auto& d : docs) dst.insert(std::move(d));
+    }
+    if (resp.incomplete) {
+      res.incomplete = true;
+      res.upstream_job_name = resp.upstream_job_name;
+      res.upstream_source_node_id = resp.upstream_source_node_id;
+    }
+    if (!resp.has_more) {
+      res.ok = true;
+      return res;
+    }
+    if (resp.next_offset <= offset || page + 1 == kMaxPagesPerPeer) return res;
+    offset = resp.next_offset;
+  }
+  return res;
+}
+
+void SendSlotSkipMembersAckAsync(const std::string& target_node_id, const std::string& job_name) {
+  if (target_node_id.empty() || job_name.empty()) return;
+  auto& mgr = ClusterManager::Instance();
+  if (mgr.IsShuttingDown()) return;
+  auto topo = mgr.GetTopology();
+  if (!topo) return;
+  const ShardNodeInfo* peer = nullptr;
+  for (const auto& n : topo->nodes) {
+    if (n.node_id == target_node_id) {
+      peer = &n;
+      break;
     }
   }
-  return true;
+  if (!peer || peer->is_myself || !peer->rpc_port_discovered || peer->rpc_port <= 0 ||
+      peer->ip.empty()) {
+    return;
+  }
+  RpcSlotSkipMembersAckRequest req{job_name};
+  std::string encoded;
+  EncodeSlotSkipMembersAckRequest(req, encoded);
+  mgr.RpcClient().SendAsync(peer->node_id, peer->ip, peer->rpc_port,
+                            RpcOpCode::kRpcSlotSkipMembersAck, encoded, 2000,
+                            [](RpcResponse) {});
 }
 
 void TriggerSchemaSyncIfNeeded(ValkeyModuleCtx* /*ctx*/) {

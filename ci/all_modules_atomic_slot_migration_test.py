@@ -683,7 +683,7 @@ def main() -> None:
         assert not stress_stats["mismatches"], f"Cutover over/under-count detected (A->B): {stress_stats['mismatches'][:10]}"
         assert not stress_stats["errors"], f"Cutover query errors (A->B): {stress_stats['errors'][:10]}"
         print(
-            f"PASS [1/10]: Streaming visibility + A->B cutover stress ({stress_stats['queries']} concurrent "
+            f"PASS [1/11]: Streaming visibility + A->B cutover stress ({stress_stats['queries']} concurrent "
             f"Search/Aggregate queries, 0 over/under-counts, 0 errors; TS hidden before cutover)"
         )
 
@@ -722,7 +722,7 @@ def main() -> None:
             f"Expected TS.LOADCHUNK kinds Header(0), Data(1), AND MetaAppend(2) in target AOF, got {ts_kinds}"
         )
         print(
-            f"PASS [2/10]: All {len(keys)} keys migrated to B with exact digests "
+            f"PASS [2/11]: All {len(keys)} keys migrated to B with exact digests "
             f"(CRDT={crdt_total} exact chunks, RB={len(rb_chunks)} chunks, TS kinds={sorted(set(ts_kinds))})"
         )
 
@@ -748,7 +748,7 @@ def main() -> None:
         digests_b2_aof = record_digests(cb2, keys)
         for k in keys:
             assert digests_b2_aof[k] == digests_before[k], f"Replica B2 AOF reload mismatch for {k}"
-        print("PASS [3/10]: Target replica B2 synced AND survived incremental AOF reload")
+        print("PASS [3/11]: Target replica B2 synced AND survived incremental AOF reload")
 
         # Stage 4: Source A cleaned up slot keys & secondary indexes; B has exact Search/SKIPINITIALSCAN/TS/SUG
         deadline = time.monotonic() + 10.0
@@ -773,7 +773,7 @@ def main() -> None:
         assert len(cb.execute_command("TS.QUERYINDEX", "suite=asm9")) == 3
         assert len(cb.execute_command("TS.MGET", "FILTER", "suite=asm9")) == 3
         assert len(cb.execute_command("TS.MRANGE", "-", "+", "FILTER", "suite=asm9")) == 3
-        print("PASS [4/10]: Source A cleaned up; B has exact Search (46/46), SKIPINITIALSCAN (2/2), TS (3/3), FT.SUG* (3/3)")
+        print("PASS [4/11]: Source A cleaned up; B has exact Search (46/46), SKIPINITIALSCAN (2/2), TS (3/3), FT.SUG* (3/3)")
 
         # Stage 5: Post-migration stateful operations on B (RL.SETTLE, Q.ACK, CRDT write, TS compaction, FT.SUG* mutations)
         settle = cb.execute_command("RL.SETTLE", meta["rl_key"], "lease-asm-1", "ACTUAL", "tpm", "300")
@@ -791,7 +791,7 @@ def main() -> None:
         # Mutate FT.SUG* on B before B->A round-trip
         assert cb.execute_command("FT.SUGDEL", meta["sug_key"], "help") == 1
         assert cb.execute_command("FT.SUGADD", meta["sug_key"], "helium", "9", "PAYLOAD", "p_helium") == 3
-        print("PASS [5/10]: Post-migration RL.SETTLE, Q.ACK, CRDT, TS compaction & FT.SUG* mutations succeeded on B")
+        print("PASS [5/11]: Post-migration RL.SETTLE, Q.ACK, CRDT, TS compaction & FT.SUG* mutations succeeded on B")
 
         # Stage 6: Target B incremental AOF reload + B->A round-trip + DROPINDEX/recreate SKIPINITIALSCAN
         #          + 3rd migration A->B within 120s (verifies job-scoped snapshots never reuse stale members!)
@@ -877,7 +877,7 @@ def main() -> None:
         keys.remove(k_skiph_four)
         keys.remove(k_skipj_four)
         print(
-            f"PASS [6/10]: B AOF reload + B->A round-trip ({rt_stats['queries']} queries, 0 mismatches), "
+            f"PASS [6/11]: B AOF reload + B->A round-trip ({rt_stats['queries']} queries, 0 mismatches), "
             f"FT.SUG* non-stale & 3rd-migration A->B SKIPINITIALSCAN DD preserved [1,1,1,0]"
         )
 
@@ -894,17 +894,31 @@ def main() -> None:
         cb.hset(k_long_4097, mapping={"title": "4097 byte key", "tag": "longk"})
         cb.hset(k_long_8192, mapping={"title": "8192 byte key", "tag": "longk"})
         keys.extend([k_long_short, k_long_4097, k_long_8192])
-        assert wait_search_docs(cb, "idx_skip_long", "*", 3) == 3
-        assert wait_search_docs(cb, "idx_skip_long", "@tag:{onlyshort}", 1) == 1
+        # Verify >4 KiB doc IDs & full contents return cleanly from BOTH owning B AND non-owning A!
+        for cli in (cb, ca):
+            assert wait_search_docs(cli, "idx_skip_long", "*", 3) == 3
+            assert wait_search_docs(cli, "idx_skip_long", "@tag:{onlyshort}", 1) == 1
+            noc = cli.execute_command("FT.SEARCH", "idx_skip_long", "*", "NOCONTENT", "LIMIT", "0", "10")
+            assert int(noc[0]) == 3 and set(x.decode() for x in noc[1:]) == {k_long_short, k_long_4097, k_long_8192}
+            full = cli.execute_command("FT.SEARCH", "idx_skip_long", "@tag:{longk}", "LIMIT", "0", "10")
+            assert int(full[0]) == 2
+            got_ids = {full[1].decode(), full[3].decode()}
+            assert got_ids == {k_long_4097, k_long_8192}, f"Wrong >4 KiB doc IDs: {got_ids}"
 
-        # Migrate B -> A with >4 KiB keys (verifies pagination/codec allows >4 KiB doc IDs)
+        # Migrate B -> A with >4 KiB keys and verify cross-node Phase1/Phase2 from BOTH A and non-owning B!
         assert cb.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
         wait_migration_complete(cb, ca, slot, a_id, len(keys))
-        assert wait_search_docs(ca, "idx_skip_long", "*", 3) == 3
-        assert wait_search_docs(ca, "idx_skip_long", "@tag:{onlyshort}", 1) == 1
+        for cli in (ca, cb):
+            assert wait_search_docs(cli, "idx_skip_long", "*", 3) == 3
+            assert wait_search_docs(cli, "idx_skip_long", "@tag:{onlyshort}", 1) == 1
+            noc = cli.execute_command("FT.SEARCH", "idx_skip_long", "*", "NOCONTENT", "LIMIT", "0", "10")
+            assert int(noc[0]) == 3 and set(x.decode() for x in noc[1:]) == {k_long_short, k_long_4097, k_long_8192}
+            full = cli.execute_command("FT.SEARCH", "idx_skip_long", "@tag:{longk}", "LIMIT", "0", "10")
+            assert int(full[0]) == 2 and {full[1].decode(), full[3].decode()} == {k_long_4097, k_long_8192}
 
         # Fault-inject sync failure on source A, migrate A -> B:
-        # B must NOT silently return 0 for idx_skip_long — must report not-ready error until retry succeeds!
+        # B must NOT silently return 0 for idx_skip_long — must report not-ready error, AND
+        # FT.DROPINDEX ... DD must be rejected on BOTH A and B during pending sync!
         ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
         try:
             assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b_id) in (b"OK", "OK")
@@ -921,6 +935,14 @@ def main() -> None:
                     raise AssertionError(f"Expected not-ready error while skip sync pending, got {res_bad!r}")
                 except redis.ResponseError as exc:
                     assert "membership sync pending" in str(exc), f"Unexpected error text: {exc}"
+            # FT.DROPINDEX ... DD MUST be rejected in 2PC PREPARE from BOTH A and B while pending!
+            for label_dd, cli_dd in (("A", ca), ("B", cb)):
+                try:
+                    cli_dd.execute_command("FT.DROPINDEX", "idx_skip_long", "DD")
+                    raise AssertionError(f"FT.DROPINDEX DD on {label_dd} succeeded while skip sync pending!")
+                except redis.ResponseError as exc:
+                    assert "membership sync is pending" in str(exc), f"Unexpected DD error on {label_dd}: {exc}"
+            assert cb.exists(k_long_short) == 1 and cb.exists(k_long_4097) == 1 and cb.exists(k_long_8192) == 1
         finally:
             ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
 
@@ -931,7 +953,7 @@ def main() -> None:
         assert cb.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
         wait_migration_complete(cb, ca, slot, a_id, len(keys))
         assert wait_search_docs(ca, "idx_skip_long", "*", 3) == 3
-        print("PASS [7/10]: >4 KiB (4097B/8192B) SKIPINITIALSCAN sync + failed-sync not-ready protection & auto-retry")
+        print("PASS [7/11]: >4 KiB cross-node Phase1/Phase2 + failed-sync not-ready & DD guard + auto-retry")
 
         # Stage 8: Deterministic ON_TIMEOUT FAIL vs RETURN under persistent slot_moved (SEARCH, AGGREGATE, HYBRID)
         for cli in (ca, cb):
@@ -972,7 +994,7 @@ def main() -> None:
             cb.execute_command("FT._DEBUG", "CLUSTER", "FORCE_SLOT_MOVED", "0")
             ca.execute_command("FT.CONFIG", "SET", "ON_TIMEOUT", "FAIL")
         assert wait_search_docs(ca, "idx_asm_hash", "@tag:{asm}", 46) == 46
-        print("PASS [8/10]: ON_TIMEOUT FAIL rejects exhausted slot_moved (SEARCH/AGGREGATE/HYBRID); RETURN records partial")
+        print("PASS [8/11]: ON_TIMEOUT FAIL rejects exhausted slot_moved (SEARCH/AGGREGATE/HYBRID); RETURN records partial")
 
         # Stage 9: FT.SUGADD persistence boundaries (16 MiB payload & INCR overflow) + BGREWRITEAOF +
         #          offline cold-start AOF reload (zero peers online; Search keeps aof-use-rdb-preamble=yes)
@@ -1056,7 +1078,7 @@ def main() -> None:
         assert wait_search_docs(cb, "idx_asm_json", "@cat:{asm}", 46) == 46
         assert wait_search_docs(ca, "idx_skip_long", "*", 3) == 3
         assert ca.execute_command("FT.SUGLEN", meta["sug_key"]) == 3
-        print("PASS [9/10]: FT.SUGADD boundaries (16MiB/INCR overflow) + BGREWRITEAOF + offline cold-start AOF reload")
+        print("PASS [9/11]: FT.SUGADD boundaries (16MiB/INCR overflow) + BGREWRITEAOF + offline cold-start AOF reload")
 
         # Stage 10: Cancelled migration (verified post-arrival on B) leaves source intact & target clean
         ca.execute_command(
@@ -1141,7 +1163,128 @@ def main() -> None:
         assert wait_search_docs(cb, "idx_abort_hash", "@tag:{ab}", 5) == 5
         assert wait_search_docs(cb, "idx_abort_json", "@cat:{ab}", 5) == 5
         assert cb.execute_command("FT.SUGLEN", ak_sug) == 1
-        print("PASS [10/10]: Cancelled migration left source intact & target completely clean (Search, TS, SUG, all modules)")
+        print("PASS [10/11]: Cancelled migration left source intact & target completely clean (Search, TS, SUG, all modules)")
+
+        # Stage 11: Durable pending SKIPINITIALSCAN sync across:
+        #   (a) direct round-trip B->A while pending,
+        #   (b) target B restart from AOF while pending,
+        #   (c) source A restart while B is pending,
+        #   (d) replica B2 CLUSTER FAILOVER TAKEOVER while B is pending, plus final DD check [1, 0]!
+        k_ph_old, k_ph_one = f"{TAG}:pendh:old", f"{TAG}:pendh:one"
+        k_pj_old, k_pj_one = f"{TAG}:pendj:old", f"{TAG}:pendj:one"
+        ca.hset(k_ph_old, mapping={"title": "pend old h", "tag": "ptag"})
+        ca.execute_command("JSON.SET", k_pj_old, "$", '{"title":"pend old j","cat":"ptag"}')
+        ca.execute_command(
+            "FT.CREATE", "idx_pend_hash", "ON", "HASH", "PREFIX", "1", f"{TAG}:pendh:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_pend_json", "ON", "JSON", "PREFIX", "1", f"{TAG}:pendj:", "SKIPINITIALSCAN",
+            "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+        )
+        ca.hset(k_ph_one, mapping={"title": "pend one h", "tag": "ptag"})
+        ca.execute_command("JSON.SET", k_pj_one, "$", '{"title":"pend one j","cat":"ptag"}')
+        cur_slot_keys = int(ca.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot))
+        assert wait_search_docs(ca, "idx_pend_hash", "@tag:{ptag}", 1) == 1
+        assert wait_search_docs(ca, "idx_pend_json", "@cat:{ptag}", 1) == 1
+
+        def assert_pending_err(cli: redis.Redis) -> None:
+            for idx_n, q_s in (("idx_pend_hash", "@tag:{ptag}"), ("idx_pend_json", "@cat:{ptag}")):
+                try:
+                    bad_r = cli.execute_command("FT.SEARCH", idx_n, q_s, "LIMIT", "0", "0")
+                    raise AssertionError(f"Expected pending error for {idx_n}, got {bad_r!r}")
+                except redis.ResponseError as exc:
+                    assert "membership sync pending" in str(exc), f"Unexpected error: {exc}"
+
+        # 11a. Direct round-trip B->A while FAIL_SKIP_SYNC=1 stays on A
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        try:
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b_id) in (b"OK", "OK")
+            wait_migration_complete(ca, cb, slot, b_id, cur_slot_keys)
+            assert_pending_err(cb)
+            # Re-export B -> A while B is still pending!
+            assert cb.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+            wait_migration_complete(cb, ca, slot, a_id, cur_slot_keys)
+            assert_pending_err(ca)
+        finally:
+            ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
+        assert wait_search_docs(ca, "idx_pend_hash", "@tag:{ptag}", 1, timeout=10.0, allow_pending=True) == 1
+        assert wait_search_docs(ca, "idx_pend_json", "@cat:{ptag}", 1, timeout=10.0, allow_pending=True) == 1
+
+        # 11b. Target B restarts from AOF while pending
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        try:
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b_id) in (b"OK", "OK")
+            wait_migration_complete(ca, cb, slot, b_id, cur_slot_keys)
+            assert_pending_err(cb)
+            cb.close()
+            clients.remove(cb)
+            stop_node(proc_b)
+            procs.remove(proc_b)
+        finally:
+            ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
+        proc_b = start_node(cmd_b, pb, dir_b)
+        procs.append(proc_b)
+        cb = node_client(host="127.0.0.1", port=pb, protocol=2)
+        clients.append(cb)
+        wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
+        assert wait_search_docs(cb, "idx_pend_hash", "@tag:{ptag}", 1, timeout=15.0, allow_pending=True) == 1
+        assert wait_search_docs(cb, "idx_pend_json", "@cat:{ptag}", 1, timeout=15.0, allow_pending=True) == 1
+
+        # 11c. Source A restarts while Target B is pending (A reloads FT._SKIPSNAP from AOF!)
+        assert cb.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+        wait_migration_complete(cb, ca, slot, a_id, cur_slot_keys)
+        assert wait_search_docs(ca, "idx_pend_hash", "@tag:{ptag}", 1) == 1
+        assert wait_search_docs(ca, "idx_pend_json", "@cat:{ptag}", 1) == 1
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b_id) in (b"OK", "OK")
+        wait_migration_complete(ca, cb, slot, b_id, cur_slot_keys)
+        assert_pending_err(cb)
+        # Restart Source A (resets FAIL_SKIP_SYNC to 0 and reloads persisted export snapshot from AOF)
+        ca.close()
+        clients.remove(ca)
+        stop_node(proc_a)
+        procs.remove(proc_a)
+        proc_a = start_node(cmd_a, pa, dir_a)
+        procs.append(proc_a)
+        ca = node_client(host="127.0.0.1", port=pa, protocol=2)
+        clients.append(ca)
+        wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
+        assert wait_search_docs(cb, "idx_pend_hash", "@tag:{ptag}", 1, timeout=15.0, allow_pending=True) == 1
+        assert wait_search_docs(cb, "idx_pend_json", "@cat:{ptag}", 1, timeout=15.0, allow_pending=True) == 1
+
+        # 11d. Replica B2 CLUSTER FAILOVER TAKEOVER while Target B is pending, then verify DD [1, 0]!
+        assert cb.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+        wait_migration_complete(cb, ca, slot, a_id, cur_slot_keys)
+        assert wait_search_docs(ca, "idx_pend_hash", "@tag:{ptag}", 1) == 1
+        assert wait_search_docs(ca, "idx_pend_json", "@cat:{ptag}", 1) == 1
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        try:
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b_id) in (b"OK", "OK")
+            wait_migration_complete(ca, cb, slot, b_id, cur_slot_keys)
+            wait_replica_synced(cb, cb2)
+            assert_pending_err(cb)
+            b2_id = cb2.execute_command("CLUSTER", "MYID").decode()
+            cb2.execute_command("CLUSTER", "FAILOVER", "TAKEOVER")
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if slot_owner(cb2, slot) == b2_id and slot_owner(ca, slot) == b2_id:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("Replica B2 failed to take over slot ownership")
+            wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
+            # Even after B2 takeover, while A fault is still ON, B2 MUST stay pending (NEVER return 0!)
+            assert_pending_err(cb2)
+        finally:
+            ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
+        assert wait_search_docs(cb2, "idx_pend_hash", "@tag:{ptag}", 1, timeout=15.0, allow_pending=True) == 1
+        assert wait_search_docs(cb2, "idx_pend_json", "@cat:{ptag}", 1, timeout=15.0, allow_pending=True) == 1
+        cb2.execute_command("FT.DROPINDEX", "idx_pend_hash", "DD")
+        cb2.execute_command("FT.DROPINDEX", "idx_pend_json", "DD")
+        assert [cb2.exists(k_ph_old), cb2.exists(k_ph_one)] == [1, 0], "Pending recovery HASH DD mismatch"
+        assert [cb2.exists(k_pj_old), cb2.exists(k_pj_one)] == [1, 0], "Pending recovery JSON DD mismatch"
+        print("PASS [11/11]: Durable pending skip sync survived B->A re-export, B restart, A restart & B2 TAKEOVER + DD [1,0]")
 
         print("\nALL 9-MODULE VALKEY 9.1 ATOMIC SLOT MIGRATION TESTS PASSED!")
     finally:

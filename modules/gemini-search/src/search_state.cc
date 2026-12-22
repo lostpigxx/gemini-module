@@ -758,3 +758,39 @@ bool PassesIndexFilter(const IndexSpec& spec,
   return EvalExpr(expr, fields).Truthy();
 }
 
+std::mutex& GetAsmSkipSyncMutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::unordered_map<std::string, PersistedPendingSkipJob>& GetPersistedPendingSkipJobs() {
+  static std::unordered_map<std::string, PersistedPendingSkipJob> jobs;
+  return jobs;
+}
+
+std::unordered_map<std::string, PersistedExportSkipSnapshot>& GetPersistedExportSkipSnapshots() {
+  static std::unordered_map<std::string, PersistedExportSkipSnapshot> snaps;
+  return snaps;
+}
+
+std::array<std::atomic<uint16_t>, 16384>& GetAsmSkipSyncIncompleteSlots() {
+  static std::array<std::atomic<uint16_t>, 16384> slots{};
+  return slots;
+}
+
+void RecomputeAsmSkipSyncIncompleteSlotsLocked() {
+  std::array<uint16_t, 16384> counts{};
+  for (const auto& [jname, job] : GetPersistedPendingSkipJobs()) {
+    for (const auto& [lo, hi] : job.slot_ranges) {
+      uint16_t end = std::min<uint16_t>(hi, 16383);
+      for (uint16_t s = lo; s <= end; ++s) {
+        if (counts[s] < UINT16_MAX) counts[s]++;
+      }
+    }
+  }
+  auto& atomic_slots = GetAsmSkipSyncIncompleteSlots();
+  for (size_t s = 0; s < 16384; ++s) {
+    atomic_slots[s].store(counts[s], std::memory_order_release);
+  }
+}
+

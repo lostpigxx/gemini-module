@@ -253,11 +253,43 @@ void OnSwapDbEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subeven
 void OnLoadingEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
 void OnReplicationRoleChanged(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
 void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
+// Durable ASM SKIPINITIALSCAN sync state shared between search_keyspace.cc and search_rdb.cc
+struct PersistedPendingSkipJob {
+  std::string job_name;
+  std::string source_node_id;
+  std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
+  std::vector<std::string> index_names;
+  std::unordered_set<std::string> deferred_keys;
+  // Members already collected from intermediate hop(s) before hitting an unresolved upstream hop
+  std::unordered_map<std::string, std::unordered_set<std::string>> pre_collected_members;
+  // Runtime-only pinned IndexEntry instances (re-bound on LOADING_ENDED for restored jobs)
+  std::unordered_map<std::string, std::weak_ptr<IndexEntry>> pinned_entries;
+  int attempts = 0;
+};
+
+struct PersistedExportSkipSnapshot {
+  int64_t created_ms = 0;
+  bool incomplete = false;
+  std::string upstream_job_name;
+  std::string upstream_source_node_id;
+  std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
+  // Sorted (index_name, doc_id) pairs for deterministic cursor pagination
+  std::vector<std::pair<std::string, std::string>> entries;
+};
+
+std::mutex& GetAsmSkipSyncMutex();
+std::unordered_map<std::string, PersistedPendingSkipJob>& GetPersistedPendingSkipJobs();
+std::unordered_map<std::string, PersistedExportSkipSnapshot>& GetPersistedExportSkipSnapshots();
+std::array<std::atomic<uint16_t>, 16384>& GetAsmSkipSyncIncompleteSlots();
+void RecomputeAsmSkipSyncIncompleteSlotsLocked();
+
 bool IsAsmSlotImportingByIndex(int slot);
 bool IsAsmSlotImporting(std::string_view key, int* out_slot = nullptr);
 bool IsAnyAssignedSlotSkipSyncPending(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots);
+bool HasPendingSkipSyncForIndex(const std::string& index_name);
 gemini_search::RpcSlotSkipMembersResponse CollectLocalSlotSkipMembers(
     const gemini_search::RpcSlotSkipMembersRequest& req);
+void HandleLocalSlotSkipMembersAck(ValkeyModuleCtx* ctx, const std::string& job_name);
 void PruneExpiredExportSkipSnapshots(int64_t now_ms);
 
 // Aggregation cursor & profile helpers (defined in search_agg_cmds.cc)
@@ -314,6 +346,8 @@ void ClearSuggestChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, 
 int FtSugLoadCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSkipSyncCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
+int FtSkipPendingCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
+int FtSkipSnapCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
     const gemini_search::RpcAggMapRequest& req);
 gemini_search::RpcCursorResponse ExecuteLocalCursorOp(

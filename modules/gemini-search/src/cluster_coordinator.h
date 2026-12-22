@@ -29,15 +29,24 @@ int ExecuteClusterDdl(ValkeyModuleCtx* ctx, RpcOpCode opcode, const std::string&
 // pulls full Schema metadata via kRpcSchemaSyncReq/Resp.
 void TriggerSchemaSyncIfNeeded(ValkeyModuleCtx* ctx);
 
-// Synchronously fetches SKIPINITIALSCAN index membership for a specific ASM job_name from source peers
-// using cursor pagination (4 MiB per page). Returns true if all source peers responded cleanly;
-// merges index_name -> doc_ids into out_members.
-bool FetchSlotSkipMembersSync(
-    const std::vector<ShardNodeInfo>& source_peers,
+struct SlotSkipMembersFetchResult {
+  bool ok = false;
+  bool incomplete = false;
+  std::string upstream_job_name;
+  std::string upstream_source_node_id;
+  std::unordered_map<std::string, std::unordered_set<std::string>> members;
+};
+
+// Synchronously fetches SKIPINITIALSCAN index membership for a specific ASM job_name from a source peer
+// (or locally when source_peer.is_myself) using cursor pagination (4 MiB per page).
+SlotSkipMembersFetchResult FetchSlotSkipMembersFromPeerSync(
+    const ShardNodeInfo& source_peer,
     const std::string& job_name,
     const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges,
-    int64_t timeout_ms,
-    std::unordered_map<std::string, std::unordered_set<std::string>>& out_members);
+    int64_t timeout_ms);
+
+// Sends fire-and-forget ACK to source node after target has durably applied & persisted skip members.
+void SendSlotSkipMembersAckAsync(const std::string& target_node_id, const std::string& job_name);
 
 // Plan for Phase 68 FT.SEARCH Query-Then-Fetch Scatter-Gather execution.
 struct ClusterSearchPlan {

@@ -76,6 +76,8 @@ enum class RpcOpCode : uint16_t {
   kRpcCursorResp = 0x8054,
   kRpcSlotSkipMembers = 0x0055,
   kRpcSlotSkipMembersResp = 0x8055,
+  kRpcSlotSkipMembersAck = 0x0056,
+  kRpcSlotSkipMembersAckResp = 0x8056,
 };
 
 bool IsKnownRpcOpCode(uint16_t raw);
@@ -638,11 +640,29 @@ struct RpcSlotSkipMembersResponse {
   std::vector<std::pair<std::string, std::vector<std::string>>> index_members;
   bool has_more = false;
   uint64_t next_offset = 0;
+  // When true, the source node itself still had an unresolved pending sync for these slots and
+  // forwards the upstream (job_name, source_node_id) so the target can resolve the full chain.
+  bool incomplete = false;
+  std::string upstream_job_name;
+  std::string upstream_source_node_id;
 };
 
 void EncodeSlotSkipMembersRequest(const RpcSlotSkipMembersRequest& req, std::string& out);
 bool DecodeSlotSkipMembersRequest(std::string_view data, RpcSlotSkipMembersRequest& out);
 void EncodeSlotSkipMembersResponse(const RpcSlotSkipMembersResponse& resp, std::string& out);
 bool DecodeSlotSkipMembersResponse(std::string_view data, RpcSlotSkipMembersResponse& out);
+
+struct RpcSlotSkipMembersAckRequest {
+  std::string job_name;
+};
+
+struct RpcSlotSkipMembersAckResponse {
+  bool ok = false;
+};
+
+void EncodeSlotSkipMembersAckRequest(const RpcSlotSkipMembersAckRequest& req, std::string& out);
+bool DecodeSlotSkipMembersAckRequest(std::string_view data, RpcSlotSkipMembersAckRequest& out);
+void EncodeSlotSkipMembersAckResponse(const RpcSlotSkipMembersAckResponse& resp, std::string& out);
+bool DecodeSlotSkipMembersAckResponse(std::string_view data, RpcSlotSkipMembersAckResponse& out);
 
 }  // namespace gemini_search
