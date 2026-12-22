@@ -2,7 +2,7 @@
 
 > **归档基线**：已从最新 `main`（`7e6c512`）创建并推送归档分支 `archive/redis7-valkey9`，完整保留当前 9 个模块的 Redis 7（7.2.11）+ Valkey 9（9.0.x / 9.1.x）双兼容实现、CI 与跨引擎迁移测试。
 >
-> **目标版本**：**Valkey 9.1.x+**（最低要求 9.1.1+）。
+> **目标版本**：**Valkey 9.1.x+**（最低要求 9.1.1+）· **状态**：Phase 0–4 已在 `feat/valkey9-only` 分支全部完成并验证通过。
 
 ---
 
@@ -127,16 +127,14 @@ flowchart LR
 
 ### Phase 3：深度集成 Valkey 9.1 专属引擎能力
 
-> **目标**：既然最低版本已确定为 Valkey 9.1.x，直接用满 9.1 原生能力，不留运行期判空折中。
+> **目标**：基于 Valkey 9.1.1 官方 `src/valkeymodule.h` 实际提供的 API 落地收益。
 
-1. **直接接入 Valkey 9.1 外部内存精确记账（`ValkeyModule_IncrExternalMemory` / `ValkeyModule_DecrExternalMemory`）**
-   - 重点覆盖 `gemini-search`（HNSW 图、倒排表、字典与向量缓存等独立分配的大块堆内存）与 `gemini-timeseries`（全局多标签倒排索引），并评估其余模块的全局元数据内存；
-   - 让 `INFO memory`（`used_memory_module_external`）与 `maxmemory` 驱逐策略准确感知模块内存占用。
-2. **`gemini-search` 适配 Valkey 9 Hash 字段级过期（`HEXPIRE` / `HSETEX`）**
-   - 核实 Valkey 9.1 Hash 字段主动/惰性过期触发的 keyspace 通知类型与时机，保证 `ON HASH` 索引在单字段过期后同步清理对应倒排与向量条目。
-3. **接入 9.1 高效原语与无 fork 评估**
-   - 按需采用 `ValkeyModule_CallArgv`、`ValkeyModule_ScanKeyRawBorrowed` 等 9.1 新原语减少热路径开销；
-   - 评估 `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS` 在各模块 RDB 序列化路径上的可行性与收益。
+1. **`gemini-search` 适配 Valkey 9.1 Hash 字段级过期（`HEXPIRE` / `HPEXPIRE` / `HSETEX`）**（已完成）
+   - 在 `modules/gemini-search/src/search_keyspace.cc` 订阅并处理 Valkey 9.1 主动与惰性字段过期发出的 `"hexpired"` 通知，确保 `ON HASH` 索引实时清理过期字段并在全部字段过期时移除文档，已在 `search_test.tcl` 增加专项回归。
+2. **全面采用 Valkey 9.1 原生槽位计算 API（`ValkeyModule_ClusterKeySlotC`）**（已完成）
+   - 在 `gemini-crdt`、`gemini-graph`、`gemini-ratelimit`、`gemini-queue`、`gemini-search` 的槽迁移/暂存清理路径统一使用 Valkey 9.1 原生 `ValkeyModule_ClusterKeySlotC`，移除手写 CRC16 实现。
+3. **关于外部内存记账与无 fork 选项的核查结论**
+   - 经核对 Valkey 9.1.1 官方 `src/valkeymodule.h`（tag `9.1.1`），`ValkeyModule_IncrExternalMemory` / `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS` 尚未进入 9.1.1 正式发布分支（属于后续 9.2+ 演进项），留待升级至 Valkey 9.2+ 时再行接入。
 
 **Phase 3 验收**：
 - 新增 `gemini-search` `ON HASH` + `HEXPIRE` 专项回归测试；

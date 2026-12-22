@@ -9,7 +9,7 @@
 cmake -B build
 cmake --build build -j$(nproc)
 
-# Tcl 集成测试（需要 redis-server 可用）
+# Tcl 集成测试（需要 valkey-server 9.1+ 可用）
 tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
 tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/gemini_json.so
 tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/gemini_search.so
@@ -43,12 +43,12 @@ gemini-search 模块必须严格遵守 clean-room 实现原则。RediSearch 采�
 - 数据结构和算法必须独立设计
 - 兼容的命令接口没问题（参考 Oracle v. Google），但禁止复制实现
 
-### 2. 跨平台链接：禁止在测试编译单元中传递 redismodule.h
+### 2. 跨平台链接：禁止在测试编译单元中传递 valkeymodule.h
 
 macOS ld64 会静默丢弃未引用的 `extern` 符号，但 GNU ld (Linux) 要求所有 `extern` 符号可解析。详见 `doc/cross_platform_linking.md`。
 
-- 不要在编译进测试二进制的文件中 include `redismodule.h`（直接或间接）
-- 包装了 `redismodule.h` 的头文件（`bloom_rdb.h`、`bloom_commands.h`、`bloom_config.h`）不能被与测试共享的纯算法文件（`bloom_filter.cc`、`sb_chain.cc`、`murmur2.cc`）include
+- 不要在编译进测试二进制的文件中 include `valkeymodule.h`（直接或间接）
+- 包装了 `valkeymodule.h` 的头文件（`bloom_rdb.h`、`bloom_commands.h`、`bloom_config.h`）不能被与测试共享的纯算法文件（`bloom_filter.cc`、`sb_chain.cc`、`murmur2.cc`）include
 - 保持 include 最小化——只 include 文件实际使用的头文件
 
 ### 3. Docker 离线化
@@ -62,4 +62,4 @@ Dockerfile 必须支持纯离线构建（面向无外网的内网环境）。所
 
 ### 5. 目标服务端版本范围
 
-- **gemini-bloom / gemini-json / gemini-search / gemini-bitmap / gemini-timeseries / gemini-graph / gemini-ratelimit / gemini-queue / gemini-crdt**：同时原生兼容 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）**（单 `.so` 双入口 `RedisModule_OnLoad` + `ValkeyModule_OnLoad`，无需兼容 Redis 5/6，可直接使用 Redis 7 / Valkey 9 Module API，如 `SetCommandInfo`、`mem_usage2`、`aux_save2`/`aux_load`、`EmitAOF` `"v"` 向量参数、`SubscribeToServerEvent`、`CreateTimer`、`ReplyWithMap` 等；Docker CI 覆盖 `Dockerfile.redis7` 与 `Dockerfile.valkey9`）
+- **gemini-bloom / gemini-json / gemini-search / gemini-bitmap / gemini-timeseries / gemini-graph / gemini-ratelimit / gemini-queue / gemini-crdt**：原生面向 **Valkey 9.1+（9.1.1+）**（单入口 `ValkeyModule_OnLoad`，官方 `include/valkeymodule.h`，全 9 模块支持 `CLUSTER MIGRATESLOTS` 原子槽迁移、原生 ACL 分类、`ClusterKeySlotC` 与 Hash 字段级过期同步；Redis 7 双兼容历史快照保留于归档分支 `archive/redis7-valkey9`；Docker 离线 CI 覆盖 `Dockerfile.valkey9` + `ci/Dockerfile.valkey9-deps`，兼容性对拍继续以 RedisBloom 2.6.25 等 Redis 模块为对照）

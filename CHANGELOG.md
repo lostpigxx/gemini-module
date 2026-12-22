@@ -4,6 +4,14 @@ All notable changes to `gemini-module` are documented in this file.
 
 ## [Unreleased]
 
+### Valkey 9.1+ Only Convergence
+
+- **Valkey 9.1+ Baseline**: Converged all nine modules, Docker builds, CI workflows, and test harnesses to **Valkey 9.1+** (`9.1.1+`). The prior Redis 7 + Valkey 9 dual-compatible state is preserved on archive branch `archive/redis7-valkey9`.
+- **Official `valkeymodule.h` & Pure `ValkeyModule_OnLoad`**: Replaced `include/redismodule.h` with official Valkey 9.1.1 `include/valkeymodule.h`, renamed `mock_redismodule_io.h` → `mock_valkeymodule_io.h` and `redis_module_api` → `valkey_module_api`, removed `RedisModule_OnLoad` exports and Redis 7 runtime fallback guards, and switched `gemini-crdt` to native `ValkeyModule_ClusterKeySlotC`.
+- **All-9-Module Atomic Slot Migration (`CLUSTER MIGRATESLOTS`)**: Enabled `VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION` across all nine modules with `ValkeyModuleEvent_AtomicSlotMigration` staging cleanup (`gemini-graph`, `gemini-ratelimit`, `gemini-queue`, `gemini-crdt`), importing-slot timer gating (`gemini-queue`), target AOF replication on `RL.LOADCHUNK`, multi-packet `TS.LOADCHUNK` import gating, and Search pending-retry cleanup. Verified by `ci/all_modules_atomic_slot_migration_test.py` (all 9 modules loaded simultaneously, target replica sync, AOF reload, and cancelled migration cleanup).
+- **Valkey 9.1 Hash Field Expiration (`gemini-search`)**: Added `"hexpired"` keyspace notification handling in `gemini-search` so `ON HASH` indexes stay synchronized with Valkey 9.1 `HEXPIRE` / `HPEXPIRE` / `HSETEX` field-level expirations.
+- **Offline Valkey 9.1 CI with RedisBloom Reference Compat**: Added `ci/Dockerfile.valkey9-deps`, converted `Dockerfile.valkey9` to pure offline builds (`--network=none`) including vendored `RedisBloom 2.6.25` for compatibility and RDB migration verification directly on Valkey 9.1.1, and removed Redis 7 / Valkey 9.0.5 CI jobs and `deps/redis-7.2.11.tar.gz`.
+
 ### Breaking changes for fresh deployments
 
 - Search requires AUX v6, HNSW graph v2 and cluster RPC v2. Historical index keys, older snapshots and the `aof-partial-merge` setting are unsupported. Use the same build on every node.

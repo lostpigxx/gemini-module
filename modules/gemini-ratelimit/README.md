@@ -1,6 +1,6 @@
 # gemini-ratelimit
 
-> Native C++20 AI Gateway Rate Limiter & Composite Quota Engine for **Redis 7** & **Valkey 9** (`gemini_ratelimit.so`, module `GeminiRateLimit`, RDB type `GmRLimit-`).
+> Native C++20 AI Gateway Rate Limiter & Composite Quota Engine for **Valkey 9.1+** (`9.1.1+`) (`gemini_ratelimit.so`, module `GeminiRateLimit`, RDB type `GmRLimit-`).
 
 `gemini-ratelimit` packs multi-dimensional rate limiting and quota enforcement (**GCRA**, **Token Bucket with Debt**, **Sliding Window Counter**, and **Lease-Based Concurrency**) into a single Redis key with atomic all-or-nothing deduction (`RL.ACQUIRE`) and two-phase LLM usage settlement (`RL.SETTLE` / `RL.RELEASE`).
 

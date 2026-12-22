@@ -1,6 +1,6 @@
 # gemini-queue
 
-Native **Redis 7 & Valkey 9** Delayed, Priority, and DAG Task Queue module (`gemini_queue.so`, module name `GeminiQueue`, RDB type `GmQueue--`, command prefix `Q.*`).
+Native **Valkey 9.1+** Delayed, Priority, and DAG Task Queue module (`gemini_queue.so`, module name `GeminiQueue`, RDB type `GmQueue--`, command prefix `Q.*`).
 
 Replaces multi-key + Lua-heavy client queues (BullMQ / Celery / Asynq) with a single-key native C++20 state machine supporting delayed delivery, priority scheduling, lease-based visibility timeouts, exponential/fixed backoff retries, deduplication, Dead-Letter Queues (DLQ), **DAG task dependencies** for AI Agent orchestration & ETL pipelines, and zero-polling blocking consumption (`Q.DEQUEUE ... BLOCK`).
 

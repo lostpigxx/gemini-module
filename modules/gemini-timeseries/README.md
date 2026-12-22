@@ -1,6 +1,6 @@
 # gemini-timeseries (`gemini_timeseries.so`)
 
-Clean-room C++20 Time Series module (`GeminiTimeSeries`) for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x), providing Gorilla Delta-of-Delta/XOR compressed chunks, 13 aggregations, automatic compaction rules (`LATEST`), per-DB multi-label inverted indexing, and full persistence/replication/Cluster support.
+Clean-room C++20 Time Series module (`GeminiTimeSeries`) for **Valkey 9.1+** (`9.1.1+`), providing Gorilla Delta-of-Delta/XOR compressed chunks, 13 aggregations, automatic compaction rules (`LATEST`), per-DB multi-label inverted indexing, and full persistence/replication/Cluster support.
 
 ## Quick Start
 

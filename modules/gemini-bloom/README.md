@@ -1,6 +1,6 @@
 # gemini-bloom (`gemini_bloom.so`)
 
-Probabilistic data structures for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x), bundled into a single `gemini_bloom.so` module (`GeminiBloom`).
+Probabilistic data structures for **Valkey 9.1+** (`9.1.1+`), bundled into a single `gemini_bloom.so` module (`GeminiBloom`).
 
 ## Supported Data Types
 
@@ -124,7 +124,7 @@ name strings) is governed by Redis's normal `deny-oom` command flag rather than 
 
 ## Runtime Configuration (`CONFIG GET/SET`)
 
-Use native `GeminiBloom.*` settings in `redis.conf` or on the server command line. For example, start Redis with `redis-server --loadmodule ./build/gemini_bloom.so --geminibloom.bf-initial-size 500`. Redis 7 and Valkey 9 support `CONFIG GET`, `CONFIG SET` and `CONFIG REWRITE`. Positional module arguments are rejected.
+Use native `GeminiBloom.*` settings in `redis.conf` or on the server command line. For example, start Redis with `redis-server --loadmodule ./build/gemini_bloom.so --geminibloom.bf-initial-size 500`. Valkey 9.1+ supports `CONFIG GET`, `CONFIG SET` and `CONFIG REWRITE`. Positional module arguments are rejected.
 
 `BF.*` and `CF.*` creation commands record their effective parameters in the replication stream and AOF. `NONSCALING` Bloom filters store expansion `0`. Cuckoo filter creation propagates `CF.RESERVE` with explicit `BUCKETSIZE`, `MAXITERATIONS`, `EXPANSION` and `MAXEXPANSIONS`. Runtime changes to defaults therefore leave existing filters unchanged.
 

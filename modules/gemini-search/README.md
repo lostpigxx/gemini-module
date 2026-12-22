@@ -1,6 +1,6 @@
 # gemini-search (`gemini_search.so`)
 
-Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `GeminiSearch`) for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x), indexing Redis Hash (`ON HASH`) and JSON (`ON JSON`) documents in standalone and Redis Cluster deployments.
+Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `GeminiSearch`) for **Valkey 9.1+** (`9.1.1+`), indexing Redis Hash (`ON HASH`) and JSON (`ON JSON`) documents in standalone and Redis Cluster deployments.
 
 ## Capabilities
 
@@ -94,7 +94,7 @@ visibility on peers is eventual. Promotion restarts the idle interval.
 
 ## Runtime Configuration (`CONFIG GET/SET` & `FT.CONFIG`)
 
-The following runtime parameters use native Redis 7 / Valkey 9 module configs (`GeminiSearch.*`, supporting `CONFIG REWRITE`) and stay synchronized with `FT.CONFIG GET/SET`.
+The following runtime parameters use native Valkey 9.1+ module configs (`GeminiSearch.*`, supporting `CONFIG REWRITE`) and stay synchronized with `FT.CONFIG GET/SET`.
 
 | Parameter (`GeminiSearch.*`) | `FT.CONFIG` Alias | Default | Description |
 |---|---|---|---|

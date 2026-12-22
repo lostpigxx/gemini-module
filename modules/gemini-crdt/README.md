@@ -1,6 +1,6 @@
 # gemini-crdt
 
-> Native C++20 conflict-free replicated data types for multi-active deployments on **Redis 7** and **Valkey 9**
+> Native C++20 conflict-free replicated data types for multi-active deployments on **Valkey 9.1+** (`9.1.1+`)
 > (`gemini_crdt.so`, module `GeminiCRDT`, RDB type `GmCRDT---`).
 
 `gemini-crdt` stores PN-Counters, OR-Sets, LWW-Registers, MV-Registers and OR-Maps as module keys. Every site

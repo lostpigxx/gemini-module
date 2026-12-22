@@ -1,6 +1,6 @@
 # gemini-graph (`gemini_graph.so`)
 
-Clean-room C++20 **Bi-Temporal Property Graph** module (`gemini_graph.so`, `GeminiGraph`) for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x), designed for AI Agent memory, GraphRAG, and low-latency multi-hop traversal.
+Clean-room C++20 **Bi-Temporal Property Graph** module (`gemini_graph.so`, `GeminiGraph`) for **Valkey 9.1+** (`9.1.1+`), designed for AI Agent memory, GraphRAG, and low-latency multi-hop traversal.
 
 ## Highlights
 
@@ -132,7 +132,7 @@ can advance the parent counter. Child process counters for `BGSAVE` and
 
 ## Runtime Configuration (`CONFIG GET/SET`)
 
-All parameters support Redis 7 / Valkey 9 native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiGraph.*`):
+All parameters support Valkey 9.1+ native `CONFIG GET/SET` and `CONFIG REWRITE` (module namespace `GeminiGraph.*`):
 
 | Parameter | Default | Range | Description |
 |---|---|---|---|

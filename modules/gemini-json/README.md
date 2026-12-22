@@ -1,6 +1,6 @@
 # gemini-json (`gemini_json.so`)
 
-RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Redis 7** (7.2.11) and **Valkey 9** (9.0.x / 9.1.x) with RFC 9535 JSONPath support.
+RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Valkey 9.1+** (`9.1.1+`) with RFC 9535 JSONPath support.
 
 ## Highlights
 
