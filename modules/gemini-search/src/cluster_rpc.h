@@ -62,7 +62,7 @@ struct RpcClientStats {
   uint64_t inflight_rejected = 0;
 };
 
-// Monotonic clock in milliseconds (pure POSIX, no redismodule.h)
+// Monotonic clock in milliseconds (pure POSIX, no valkeymodule.h)
 int64_t ClusterNowMs();
 
 // Overflow-safe deadline addition: returns INT64_MAX on overflow.
@@ -78,7 +78,7 @@ std::array<uint8_t, kRpcAuthMacBytes> ComputeRpcAuthMac(std::string_view token, 
 uint64_t ComputeRpcAuthTag(std::string_view token, RpcOpCode opcode, uint64_t request_id,
                            std::string_view payload, uint16_t flags = kRpcFlagNone);
 
-// Optional TLS / mTLS configuration for Cluster RPC (pure C++, no redismodule.h).
+// Optional TLS / mTLS configuration for Cluster RPC (pure C++, no valkeymodule.h).
 struct RpcTlsConfig {
   bool enabled = false;
   std::string cert_file;

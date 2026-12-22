@@ -8,8 +8,8 @@
 
 | Workflow 文件 | 名称 | 触发条件 | 并发策略 | 作用 |
 | --- | --- | --- | --- | --- |
-| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | 8 模块多平台并行编译（Ninja + `ccache`）、单元测试（Normal/ASan/UBSan/TSan/AVX2）、集成/兼容/Cluster/Chaos/Soak 全量回归 |
-| `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`）或手动演练 | 默认并行 | 版本号校验、三平台 8 模块 Release 打包、生成 `SHA256SUMS.txt` 并仅推送标签时自动发布 GitHub Release |
+| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | 9 模块多平台并行编译（Ninja + `ccache`）、单元测试（Normal/ASan/UBSan/TSan/AVX2）、集成/兼容/Cluster/原子槽迁移/Chaos/Soak 全量回归 |
+| `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`）或手动演练 | 默认并行 | 版本号校验、三平台 9 模块 Release 打包、生成 `SHA256SUMS.txt` 并仅推送标签时自动发布 GitHub Release |
 
 > Release 通过 `workflow_call` 对标签指向的提交重新执行完整 CI。CI 通过后才会构建发布包。只有 `publish-release` 可写入仓库内容，其他任务使用只读权限。外部 Action 均固定到提交 SHA。
 
@@ -33,11 +33,10 @@
 
 - macOS 两套测试共享一次节点申请，分别使用 `build` 和 `build_asan`。依赖安装成功且任务未取消时，
   即使普通构建或测试失败，也会继续运行 sanitizer 并保留原失败状态。
-- Redis 运行时固定 redis-py 8.1.0，Valkey 使用镜像发行版的 python3-redis。两条协议路径分别指定版本。
-- 运行时核验服务端版本。集成任务要求 OpenSSL，Redis 集成还要求 RedisBloom。Python 断言关闭、CTest 选集为空、
+- Valkey 9.1.1 运行时容器使用镜像发行版的 `python3-redis`（RESP2 与 RESP3 双路径均覆盖）。
+- 运行时核验 `EXPECTED_SERVER="Valkey server v=9.1.1 "`，并要求 OpenSSL 与参考模块 `/opt/redisbloom.so`（`REQUIRE_REDISBLOOM=1`）。Python 断言关闭、CTest 选集为空、
   非正并发数或超时均报错。`SKIP_BUILD=1` 只适用于 `integration`、`soak`、`integration-and-soak`。
 - Linux 运行器按任务回收派生进程。失败时打印子任务日志并保留本机临时目录，托管 runner 销毁后只能查看已打印部分。
-  Redis 的两个运行时任务共享模块缓存，仅集成任务负责写入。
 - 集群脚本以客户端端口为一组加锁，同时探测默认总线、测试总线和 RPC 端口。锁只协调遵守同一协议的任务。
   建群和连接池重连时检查进程归属、加载状态，MEET 显式指定测试总线。原生 MIGRATE 经单次回环中继复用核验过的目标连接。
   出现端口冲突先对照期望和实际 PID。若启动超时，检查握手、INFO 和客户端版本。
@@ -83,7 +82,7 @@ ASAN_OPTIONS=detect_container_overflow=0 bash ci/run_ctest.sh build_asan
 
 | Runner | 产物名 | 打包内容 |
 | --- | --- | --- |
-| `ubuntu-22.04` | `gemini-module-<tag>-linux-x86_64.tar.gz` | `gemini_bloom.so`、`gemini_json.so`、`gemini_search.so`、`gemini_bitmap.so`、`gemini_timeseries.so`、`gemini_graph.so`、`gemini_ratelimit.so`、`gemini_queue.so`、`LICENSE`、`README.md`、`CHANGELOG.md` |
+| `ubuntu-22.04` | `gemini-module-<tag>-linux-x86_64.tar.gz` | `gemini_bloom.so`、`gemini_json.so`、`gemini_search.so`、`gemini_bitmap.so`、`gemini_timeseries.so`、`gemini_graph.so`、`gemini_ratelimit.so`、`gemini_queue.so`、`gemini_crdt.so`、`LICENSE`、`README.md`、`CHANGELOG.md` |
 | `ubuntu-22.04-arm` | `gemini-module-<tag>-linux-arm64.tar.gz` | 同上 |
 | `macos-15` | `gemini-module-<tag>-darwin-arm64.tar.gz` | 同上 |
 

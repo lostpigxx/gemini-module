@@ -57,6 +57,12 @@ cmake_configure() {
 }
 
 SERVER_BIN="${VALKEY_SERVER_BIN:-${REDIS_SERVER_BIN:-valkey-server}}"
+if [[ "$SERVER_BIN" == */* ]]; then
+  export PATH="$(dirname "$SERVER_BIN"):$PATH"
+fi
+export VALKEY_SERVER_BIN="$SERVER_BIN"
+export REDIS_SERVER_BIN="$SERVER_BIN"
+export REDIS_SERVER="$SERVER_BIN"
 if command -v "$SERVER_BIN" >/dev/null 2>&1; then
   SERVER_VER=$("$SERVER_BIN" --version)
 else

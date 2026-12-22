@@ -6,7 +6,7 @@
 
 ## 2. 源码结构与跨平台隔离
 
-| 文件 | 职责 | 是否包含 `redismodule.h` |
+| 文件 | 职责 | 是否包含 `valkeymodule.h` |
 |---|---|---|
 | `rm_alloc.h` | `RedisModule_Alloc` / 标准分配器测试桩统一封装 | 仅非测试构建 |
 | `ts_types.h` | 基础枚举与 POD（`Sample`、`ChunkSummary`、`AggType`、`DuplicatePolicy`、`ComputeBucketStart`/`End`） | 否 |

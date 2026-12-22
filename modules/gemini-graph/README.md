@@ -146,7 +146,7 @@ All parameters support Valkey 9.1+ native `CONFIG GET/SET` and `CONFIG REWRITE` 
 ```bash
 # Build & load
 cmake -B build && cmake --build build --target gemini_graph -j
-redis-server --loadmodule ./build/gemini_graph.so
+valkey-server --loadmodule ./build/gemini_graph.so
 ```
 
 ```redis

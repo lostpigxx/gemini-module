@@ -1076,8 +1076,7 @@ test "Review follow-ups: LOADCHUNK MetaAppend reload, WATCH MIN/MAX/IGNORE/RULES
 }
 
 close $fd
-catch {exec kill $server_pid}
-after 200
+stop_server $server_pid
 file delete -force $tmpdir
 
 puts "\n=== gemini-timeseries TCL Summary: $::passed passed, $::failed failed ==="

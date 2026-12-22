@@ -65,7 +65,7 @@ fails and removes the incomplete destination. Retry from the header with a consi
 | `CMS.INITBYPROB key error probability` | `write deny-oom` | Initialize a sketch by error rate and probability. |
 | `CMS.INCRBY key item increment [item increment ...]` | `write deny-oom` | Increment counts of one or more items. |
 | `CMS.QUERY key item [item ...]` | `readonly` | Query estimated counts of one or more items. |
-| `CMS.MERGE dest numkeys src [src ...] [WEIGHTS w ...]` | `write deny-oom getkeys-api` | Merge multiple sketches into `dest` (supports Redis 7 KeySpecs). |
+| `CMS.MERGE dest numkeys src [src ...] [WEIGHTS w ...]` | `write deny-oom getkeys-api` | Merge multiple sketches into `dest` (supports dynamic KeySpecs). |
 | `CMS.INFO key` | `readonly` | Return width, depth, and total count. |
 
 Unlike RedisBloom 2.6.25, `CMS.INCRBY` accepts negative increments if counters do not
@@ -96,7 +96,7 @@ Additional `CMS.*` differences from RedisBloom 2.6.25:
 | `TDIGEST.CREATE key [COMPRESSION compression]` | `write deny-oom` | Create an empty T-Digest sketch. Above 4,194,304 centroids, compression folds adjacent interior pairs to preserve all observations at reduced precision. |
 | `TDIGEST.ADD key value [value ...]` | `write deny-oom` | Add observations to the sketch. |
 | `TDIGEST.RESET key` | `write deny-oom` | Clear all observations while preserving compression. |
-| `TDIGEST.MERGE dest numkeys src [src ...] [COMPRESSION c] [OVERRIDE]` | `write deny-oom getkeys-api` | Merge multiple sketches into `dest` (supports Redis 7 KeySpecs). |
+| `TDIGEST.MERGE dest numkeys src [src ...] [COMPRESSION c] [OVERRIDE]` | `write deny-oom getkeys-api` | Merge multiple sketches into `dest` (supports dynamic KeySpecs). |
 | `TDIGEST.QUANTILE key quantile [quantile ...]` | `readonly` | Estimate values at given quantiles (`0..1`). |
 | `TDIGEST.CDF key value [value ...]` | `readonly` | Estimate cumulative distribution fractions for values. |
 | `TDIGEST.RANK key value [value ...]` | `readonly` | Return estimated ascending ranks of values. |
@@ -124,7 +124,7 @@ name strings) is governed by Redis's normal `deny-oom` command flag rather than 
 
 ## Runtime Configuration (`CONFIG GET/SET`)
 
-Use native `GeminiBloom.*` settings in `redis.conf` or on the server command line. For example, start Redis with `redis-server --loadmodule ./build/gemini_bloom.so --geminibloom.bf-initial-size 500`. Valkey 9.1+ supports `CONFIG GET`, `CONFIG SET` and `CONFIG REWRITE`. Positional module arguments are rejected.
+Use native `GeminiBloom.*` settings in `valkey.conf` or on the server command line. For example, start Valkey with `valkey-server --loadmodule ./build/gemini_bloom.so --geminibloom.bf-initial-size 500`. Valkey 9.1+ supports `CONFIG GET`, `CONFIG SET` and `CONFIG REWRITE`. Positional module arguments are rejected.
 
 `BF.*` and `CF.*` creation commands record their effective parameters in the replication stream and AOF. `NONSCALING` Bloom filters store expansion `0`. Cuckoo filter creation propagates `CF.RESERVE` with explicit `BUCKETSIZE`, `MAXITERATIONS`, `EXPANSION` and `MAXEXPANSIONS`. Runtime changes to defaults therefore leave existing filters unchanged.
 

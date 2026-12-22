@@ -57,9 +57,12 @@ configure_file(
 )
 
 add_library(valkey_module_api INTERFACE)
-target_include_directories(valkey_module_api SYSTEM INTERFACE
+target_include_directories(valkey_module_api INTERFACE
   ${CMAKE_SOURCE_DIR}/include
   ${CMAKE_BINARY_DIR}/generated/include
+)
+target_include_directories(valkey_module_api SYSTEM INTERFACE
+  ${CMAKE_SOURCE_DIR}/include/third_party
 )
 
 enable_testing()

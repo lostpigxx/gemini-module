@@ -1849,10 +1849,8 @@ bool RegisterTsCmd(ValkeyModuleCtx* ctx, const char* name, ValkeyModuleCmdFunc f
     kspecs[0].fk.range.limit = 0;
     info.key_specs = kspecs;
   }
-  ValkeyModule_SetCommandInfo(cmd, &info);
-  if (acl_cats) {
-    ValkeyModule_SetCommandACLCategories(cmd, acl_cats);
-  }
+  if (ValkeyModule_SetCommandInfo(cmd, &info) != VALKEYMODULE_OK) return false;
+  if (acl_cats && ValkeyModule_SetCommandACLCategories(cmd, acl_cats) != VALKEYMODULE_OK) return false;
   return true;
 }
 

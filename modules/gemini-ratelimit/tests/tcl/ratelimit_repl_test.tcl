@@ -60,12 +60,12 @@ proc find_free_port {} {
 }
 
 proc find_redis_bin {} {
-  if {[info exists ::env(REDIS_SERVER_BIN)] && $::env(REDIS_SERVER_BIN) ne ""} {
-    return $::env(REDIS_SERVER_BIN)
+  foreach env_key {VALKEY_SERVER_BIN REDIS_SERVER_BIN REDIS_SERVER} {
+    if {[info exists ::env($env_key)] && $::env($env_key) ne ""} {
+      return $::env($env_key)
+    }
   }
-  foreach bin {valkey-server} {
-    if {![catch {exec which $bin} path]} { return $path }
-  }
+  if {![catch {exec which valkey-server} path]} { return $path }
   error "valkey-server not found in PATH"
 }
 

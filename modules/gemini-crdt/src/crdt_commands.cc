@@ -141,7 +141,7 @@ uint16_t KeyHashSlot(std::string_view key) {
   return static_cast<uint16_t>(ValkeyModule_ClusterKeySlotC(key.data(), key.size()));
 }
 
-int Flags(ValkeyModuleCtx* ctx) { return ValkeyModule_GetContextFlags ? ValkeyModule_GetContextFlags(ctx) : 0; }
+int Flags(ValkeyModuleCtx* ctx) { return ValkeyModule_GetContextFlags(ctx); }
 bool IsReplicaNode(int flags) { return (flags & VALKEYMODULE_CTX_FLAGS_REPLICA) != 0; }
 bool FromPrimaryOrLoading(int flags) {
   return (flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED | VALKEYMODULE_CTX_FLAGS_LOADING |
@@ -150,10 +150,7 @@ bool FromPrimaryOrLoading(int flags) {
 // True when this command may make primary-only decisions (local events, tombstone collection).
 bool ActsAsPrimary(int flags) { return !IsReplicaNode(flags) && !FromPrimaryOrLoading(flags); }
 
-uint64_t NowMs() {
-  if (ValkeyModule_Milliseconds) return static_cast<uint64_t>(ValkeyModule_Milliseconds());
-  return 0;
-}
+uint64_t NowMs() { return static_cast<uint64_t>(ValkeyModule_Milliseconds()); }
 
 uint64_t RandomWid() {
   uint64_t v = 0;
@@ -1231,7 +1228,7 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (it->second.next_idx < total) {
     // Only cascade-replicate intermediate chunks on replicas; slot imports emit the full verified
     // chunk sequence atomically on completion so aborted imports never leak replica staging or AOF.
-    if (!loading && replicated) ValkeyModule_ReplicateVerbatim(ctx);
+    if (!loading && replicated && !slot_import) ValkeyModule_ReplicateVerbatim(ctx);
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
 
@@ -1285,32 +1282,30 @@ struct CmdDef {
 
 int RegisterOne(ValkeyModuleCtx* ctx, const CmdDef& d, bool has_crdt_cat, bool has_sync_cat) {
   if (ValkeyModule_CreateCommand(ctx, d.name, d.fn, d.flags, 1, 1, 1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
-  if (!ValkeyModule_GetCommand) return VALKEYMODULE_OK;
   ValkeyModuleCommand* cmd = ValkeyModule_GetCommand(ctx, d.name);
-  if (!cmd) return VALKEYMODULE_OK;
-  if (ValkeyModule_SetCommandInfo) {
-    ValkeyModuleCommandInfo info = {};
-    info.version = VALKEYMODULE_COMMAND_INFO_VERSION;
-    info.arity = d.arity;
-    ValkeyModuleCommandKeySpec spec = {};
-    if (d.is_write) {
-      // The server rejects INSERT combined with UPDATE (they are mutually exclusive), so commands
-      // that may create the key are registered as RW UPDATE as well.
-      spec.flags = VALKEYMODULE_CMD_KEY_RW | VALKEYMODULE_CMD_KEY_UPDATE;
-    } else {
-      spec.flags = VALKEYMODULE_CMD_KEY_RO | VALKEYMODULE_CMD_KEY_ACCESS;
-    }
-    spec.begin_search_type = VALKEYMODULE_KSPEC_BS_INDEX;
-    spec.bs.index.pos = 1;
-    spec.find_keys_type = VALKEYMODULE_KSPEC_FK_RANGE;
-    spec.fk.range.lastkey = 0;
-    spec.fk.range.keystep = 1;
-    spec.fk.range.limit = 0;
-    ValkeyModuleCommandKeySpec specs[2] = {spec, {}};
-    info.key_specs = specs;
-    if (ValkeyModule_SetCommandInfo(cmd, &info) != VALKEYMODULE_OK) {
-      ValkeyModule_Log(ctx, "warning", "GeminiCRDT: command info rejected for %s", d.name);
-    }
+  if (!cmd) return VALKEYMODULE_ERR;
+  ValkeyModuleCommandInfo info = {};
+  info.version = VALKEYMODULE_COMMAND_INFO_VERSION;
+  info.arity = d.arity;
+  ValkeyModuleCommandKeySpec spec = {};
+  if (d.is_write) {
+    // The server rejects INSERT combined with UPDATE (they are mutually exclusive), so commands
+    // that may create the key are registered as RW UPDATE as well.
+    spec.flags = VALKEYMODULE_CMD_KEY_RW | VALKEYMODULE_CMD_KEY_UPDATE;
+  } else {
+    spec.flags = VALKEYMODULE_CMD_KEY_RO | VALKEYMODULE_CMD_KEY_ACCESS;
+  }
+  spec.begin_search_type = VALKEYMODULE_KSPEC_BS_INDEX;
+  spec.bs.index.pos = 1;
+  spec.find_keys_type = VALKEYMODULE_KSPEC_FK_RANGE;
+  spec.fk.range.lastkey = 0;
+  spec.fk.range.keystep = 1;
+  spec.fk.range.limit = 0;
+  ValkeyModuleCommandKeySpec specs[2] = {spec, {}};
+  info.key_specs = specs;
+  if (ValkeyModule_SetCommandInfo(cmd, &info) != VALKEYMODULE_OK) {
+    ValkeyModule_Log(ctx, "warning", "GeminiCRDT: command info rejected for %s", d.name);
+    return VALKEYMODULE_ERR;
   }
   bool fast = std::strstr(d.flags, "fast") != nullptr;
   std::string cats = d.is_write ? "write" : "read";

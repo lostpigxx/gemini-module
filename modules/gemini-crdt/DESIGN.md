@@ -8,9 +8,9 @@
 
 ## 2. 源码结构与跨平台隔离
 
-| 文件 | 职责 | 是否包含 `redismodule.h` |
+| 文件 | 职责 | 是否包含 `valkeymodule.h` |
 | :--- | :--- | :--- |
-| `rm_alloc.h` | `RedisModule_Alloc` / `std::malloc` 测试桩，`RmAllocator<T>` 及 `RmVector`、`RmMap`、`RmString` | 仅非测试构建 |
+| `rm_alloc.h` | `ValkeyModule_Alloc` / `std::malloc` 测试桩，`RmAllocator<T>` 及 `RmVector`、`RmMap`、`RmString` | 仅非测试构建 |
 | `crdt_types.h` | `CrdtType`、`Dot`、`CrdtErr`、长度与数量上限 | 否 |
 | `crdt_hlc.h/.cc` | 混合逻辑时钟：48 位毫秒与 16 位计数，远端时间戳按 `max-clock-drift-ms` 截断 | 否 |
 | `crdt_context.h/.cc` | 因果上下文：每个写入者一组左开右闭区间，并、交、差与包含判断 | 否 |
@@ -20,7 +20,7 @@
 | `crdt_commands.h/.cc` | 25 条 `CRDT.*` 命令、KeySpecs 与 ACL 分类、写入者管理、键名绑定、复制与键空间通知、`CRDT.LOADCHUNK` 暂存区 | 是 |
 | `redis_crdt_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG`、`INFO GeminiCRDT`、服务端事件订阅 | 是 |
 
-不包含 `redismodule.h` 的四个源文件组成 `crdt_core_test_lib`，由单元测试、属性测试与模糊测试直接链接。`crdt_type.cc` 只链接进 `crdt_rdb_test`，与其他模块的测试隔离方式相同。
+不包含 `valkeymodule.h` 的四个源文件组成 `crdt_core_test_lib`，由单元测试、属性测试与模糊测试直接链接。`crdt_type.cc` 只链接进 `crdt_rdb_test`，与其他模块的测试隔离方式相同。
 
 ## 3. 实现要点
 
@@ -39,4 +39,4 @@
 | 单元测试 | `crdt_hlc_test`、`crdt_context_test`、`crdt_object_test`、`crdt_codec_test`、`crdt_rdb_test` |
 | 属性测试与模糊测试 | `crdt_property_test`（半格三律、随机分区收敛、时钟偏差）、`crdt_fuzz_test`（变异编码不致崩溃，接受的编码可重新规范编码） |
 | Tcl 集成测试 | `crdt_test.tcl`（单服务端）、`crdt_repl_test.tcl`（主从与故障切换）、`crdt_multisite_test.tcl`（多站点、分区、键重建、AOF 尾部丢失） |
-| Python 集成测试 | `ci/crdt_cluster_test.py`、`ci/crdt_atomic_slot_migration_test.py`、`ci/crdt_soak_test.py`，以及 `sdk_compat_test.py`、`config_tls_test.py`、`cross_engine_migrate_test.py` 中的 CRDT 部分 |
+| Python 集成测试 | `ci/crdt_cluster_test.py`、`ci/crdt_atomic_slot_migration_test.py`、`ci/all_modules_atomic_slot_migration_test.py`、`ci/crdt_soak_test.py`，以及 `sdk_compat_test.py`、`config_tls_test.py` 中的 CRDT 部分 |

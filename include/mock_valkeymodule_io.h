@@ -210,7 +210,7 @@ static void Mock_EmitAOFStream(ValkeyModuleIO* io, const char* cmdname, const ch
 }
 
 // Call this once at the start of each test binary (or in a global fixture)
-// to wire up the function pointers that redismodule.h declares as extern.
+// to wire up the function pointers that valkeymodule.h declares as extern.
 static inline void InstallMockValkeyModuleIO() {
   ValkeyModule_SaveUnsigned    = Mock_SaveUnsigned;
   ValkeyModule_LoadUnsigned    = Mock_LoadUnsigned;

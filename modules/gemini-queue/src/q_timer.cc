@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "q_commands.h"
 #include "q_engine.h"
@@ -20,11 +23,10 @@ QueueSchedule& GetTrackedQueues() {
 
 bool g_timer_armed = false;
 std::array<uint16_t, 16384> g_importing_slots{};
+std::unordered_map<int, std::vector<std::pair<int, std::string>>> g_deferred_import_queues;
 
-bool IsQueueSlotImporting(std::string_view key) {
-  int slot = ValkeyModule_ClusterKeySlotC(key.data(), key.size());
-  return slot >= 0 && slot < static_cast<int>(g_importing_slots.size()) &&
-         g_importing_slots[static_cast<size_t>(slot)] > 0;
+int QueueKeySlot(std::string_view key) {
+  return ValkeyModule_ClusterKeySlotC(key.data(), key.size());
 }
 
 void QueueTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/);
@@ -135,6 +137,11 @@ void QueueTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
 
 void TrackQueueKey(int db_id, std::string_view key, int64_t next_wake_ms, uint32_t terminals) {
   if (db_id < 0) return;
+  if (IsQueueSlotImporting(key)) {
+    int slot = QueueKeySlot(key);
+    g_deferred_import_queues[slot].emplace_back(db_id, std::string(key));
+    return;
+  }
   auto cap = GetQueueConfig().max_completed_per_key.load(std::memory_order_relaxed);
   GetTrackedQueues().Track({db_id, std::string(key)}, next_wake_ms, terminals, ValkeyModule_Milliseconds(), cap);
 }
@@ -143,9 +150,35 @@ void UntrackQueueKey(int db_id, std::string_view key) {
   if (db_id >= 0) GetTrackedQueues().Erase({db_id, std::string(key)});
 }
 
-void ClearTrackedQueues(int db_id) { GetTrackedQueues().Clear(db_id); }
+void ClearTrackedQueues(int db_id) {
+  GetTrackedQueues().Clear(db_id);
+  if (db_id < 0) {
+    g_deferred_import_queues.clear();
+    return;
+  }
+  for (auto it = g_deferred_import_queues.begin(); it != g_deferred_import_queues.end();) {
+    auto& vec = it->second;
+    std::erase_if(vec, [&](const auto& p) { return p.first == db_id; });
+    if (vec.empty()) it = g_deferred_import_queues.erase(it);
+    else ++it;
+  }
+}
 
-void SwapTrackedQueues(int db1, int db2) { GetTrackedQueues().Swap(db1, db2); }
+void SwapTrackedQueues(int db1, int db2) {
+  GetTrackedQueues().Swap(db1, db2);
+  for (auto& [slot, vec] : g_deferred_import_queues) {
+    for (auto& [db, k] : vec) {
+      if (db == db1) db = db2;
+      else if (db == db2) db = db1;
+    }
+  }
+}
+
+bool IsQueueSlotImporting(std::string_view key) {
+  int slot = QueueKeySlot(key);
+  return slot >= 0 && slot < static_cast<int>(g_importing_slots.size()) &&
+         g_importing_slots[static_cast<size_t>(slot)] > 0;
+}
 
 void MarkQueueSlotsImporting(const ValkeyModuleSlotRange* ranges, uint32_t count) {
   if (!ranges) return;
@@ -158,18 +191,59 @@ void MarkQueueSlotsImporting(const ValkeyModuleSlotRange* ranges, uint32_t count
   }
 }
 
-void UnmarkQueueSlotsImporting(const ValkeyModuleSlotRange* ranges, uint32_t count) {
+void UnmarkQueueSlotsImporting(ValkeyModuleCtx* ctx, const ValkeyModuleSlotRange* ranges, uint32_t count,
+                               bool completed) {
+  std::vector<std::pair<int, std::string>> to_track;
+  auto drain_slot = [&](int s) {
+    auto it = g_deferred_import_queues.find(s);
+    if (it == g_deferred_import_queues.end()) return;
+    if (completed) {
+      to_track.insert(to_track.end(), std::make_move_iterator(it->second.begin()),
+                      std::make_move_iterator(it->second.end()));
+    }
+    g_deferred_import_queues.erase(it);
+  };
+
   if (!ranges || count == 0) {
     g_importing_slots.fill(0);
-    return;
-  }
-  for (uint32_t i = 0; i < count; ++i) {
-    int lo = std::max(0, ranges[i].start);
-    int hi = std::min(static_cast<int>(g_importing_slots.size()) - 1, ranges[i].end);
-    for (int s = lo; s <= hi; ++s) {
-      auto& ref = g_importing_slots[static_cast<size_t>(s)];
-      if (ref > 0) --ref;
+    for (auto& [s, vec] : g_deferred_import_queues) {
+      if (completed) {
+        to_track.insert(to_track.end(), std::make_move_iterator(vec.begin()), std::make_move_iterator(vec.end()));
+      }
     }
+    g_deferred_import_queues.clear();
+  } else {
+    for (uint32_t i = 0; i < count; ++i) {
+      int lo = std::max(0, ranges[i].start);
+      int hi = std::min(static_cast<int>(g_importing_slots.size()) - 1, ranges[i].end);
+      for (int s = lo; s <= hi; ++s) {
+        auto& ref = g_importing_slots[static_cast<size_t>(s)];
+        if (ref > 0) --ref;
+        if (ref == 0) drain_slot(s);
+      }
+    }
+  }
+
+  if (completed && ctx && !to_track.empty()) {
+    int orig_db = ValkeyModule_GetSelectedDb(ctx);
+    int cur_db = orig_db;
+    for (const auto& [db, k] : to_track) {
+      if (db != cur_db) {
+        if (ValkeyModule_SelectDb(ctx, db) != VALKEYMODULE_OK) continue;
+        cur_db = db;
+      }
+      ValkeyModuleString* kstr = ValkeyModule_CreateString(ctx, k.data(), k.size());
+      auto* rkey = static_cast<ValkeyModuleKey*>(
+          ValkeyModule_OpenKey(ctx, kstr, VALKEYMODULE_READ | VALKEYMODULE_OPEN_KEY_NOEFFECTS));
+      if (rkey && ValkeyModule_KeyType(rkey) == VALKEYMODULE_KEYTYPE_MODULE &&
+          ValkeyModule_ModuleTypeGetType(rkey) == QueueModuleType) {
+        auto* q = static_cast<const QueueEngine*>(ValkeyModule_ModuleTypeGetValue(rkey));
+        if (q) TrackQueueKey(db, k, q->NextWakeMs(), q->Counts().TotalTerminal());
+      }
+      if (rkey) ValkeyModule_CloseKey(rkey);
+      ValkeyModule_FreeString(ctx, kstr);
+    }
+    if (cur_db != orig_db) ValkeyModule_SelectDb(ctx, orig_db);
   }
 }
 

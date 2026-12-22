@@ -26,7 +26,8 @@ LimiterLimits SnapshotLimiterLimits(ValkeyModuleCtx* ctx) {
   LimiterLimits lim;
   // Replay writes admitted by the original primary, retaining the module's hard bounds.
   const int flags = ValkeyModule_GetContextFlags(ctx);
-  const bool replay = flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED | VALKEYMODULE_CTX_FLAGS_LOADING);
+  const bool replay = (flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED | VALKEYMODULE_CTX_FLAGS_LOADING |
+                                VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
   lim.max_rules = replay ? kMaxRulesPerKey : cfg.max_rules_per_key.load(std::memory_order_relaxed);
   lim.max_leases = replay ? kMaxLeasesPerKey : cfg.max_leases_per_key.load(std::memory_order_relaxed);
   lim.default_lease_ttl_ms = cfg.default_lease_ttl_ms.load(std::memory_order_relaxed);

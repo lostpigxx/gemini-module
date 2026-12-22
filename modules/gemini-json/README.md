@@ -11,7 +11,7 @@ RedisJSON-compatible JSON data type (`gemini_json.so`, `GeminiJSON`) for **Valke
   Counted repeats on simple atoms are limited to 64, with a combined pattern and count budget of 512.
   Standard `match()`/`search()` implement the core RFC 9485 I-Regexp subset (`^` and `$` are literal characters, `.` excludes CR and LF, binary-safe `U+0000`; Unicode character property escapes `\p{...}` / `\P{...}` are not yet supported), while the extended `=~` operator supports `^`/`$` anchors.
   INFO exposes the live compiled count and NFA memory bytes.
-- **Dual-Mode RDB & Integration**: Native binary RDB and RedisJSON `COMPAT` text mode, Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
+- **Dual-Mode RDB & Integration**: Native binary RDB and RedisJSON `COMPAT` text mode, dynamic KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
 
 ## Array indices and deletion
 

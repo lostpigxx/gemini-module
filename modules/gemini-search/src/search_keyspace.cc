@@ -3,6 +3,7 @@
 #include "gemini_json_api.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -28,6 +29,15 @@ static std::deque<std::string> g_pending_json_key_retry_order;
 static bool g_json_key_retry_timer_armed = false;
 static ValkeyModuleTimerID g_json_key_retry_timer_id = 0;
 static int64_t g_json_key_retry_timer_due_ms = 0;
+static std::array<uint16_t, 16384> g_asm_importing_slots{};
+static std::unordered_map<int, std::unordered_set<std::string>> g_asm_deferred_keys;
+
+static bool IsAsmSlotImporting(std::string_view key, int* slot_out = nullptr) {
+  int slot = ValkeyModule_ClusterKeySlotC(key.data(), key.size());
+  if (slot_out) *slot_out = slot;
+  return slot >= 0 && slot < static_cast<int>(g_asm_importing_slots.size()) &&
+         g_asm_importing_slots[static_cast<size_t>(slot)] > 0;
+}
 
 static void ScheduleJsonKeyRetry(ValkeyModuleCtx* ctx, const std::string& key_name);
 static void JsonKeyRetryTimerCallback(ValkeyModuleCtx* ctx, void* data);
@@ -683,6 +693,11 @@ static void ScanCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleString* keyname,
   size_t len = 0;
   const char* data = ValkeyModule_StringPtrLen(keyname, &len);
   std::string key_str(data, len);
+  int importing_slot = -1;
+  if (IsAsmSlotImporting(key_str, &importing_slot)) {
+    g_asm_deferred_keys[importing_slot].insert(std::move(key_str));
+    return;
+  }
   if (pd->entry->spec.MatchesPrefix(key_str)) {
     if (pd->entry->spec.source_type == IndexSourceType::kJson)
       IndexJsonKeyInternal(pd->ctx, *pd->entry, key_str, pd->preserve_existing_hnsw);
@@ -887,6 +902,20 @@ int OnKeyspaceEvent(ValkeyModuleCtx* ctx, int type, const char* event,
                         strcmp(event, "json.nummultby") == 0 ||
                         strcmp(event, "json.strappend") == 0);
 
+  // Defer indexing of keys in slots actively undergoing atomic slot import until
+  // IMPORT_COMPLETED transfers slot ownership atomically. This prevents scatter-gather
+  // FT.SEARCH / FT.AGGREGATE from double-counting importing documents while source still owns the slot.
+  int importing_slot = -1;
+  if (IsAsmSlotImporting(key_str, &importing_slot)) {
+    if (is_del) {
+      auto it = g_asm_deferred_keys.find(importing_slot);
+      if (it != g_asm_deferred_keys.end()) it->second.erase(key_str);
+    } else if (is_hash_write || is_json_write || is_generic_reindex || is_expire_set || is_persist) {
+      g_asm_deferred_keys[importing_slot].insert(std::move(key_str));
+    }
+    return VALKEYMODULE_OK;
+  }
+
   bool fetched_expire = false;
   int64_t key_abs_expire_ms = 0;
 
@@ -957,9 +986,11 @@ void OnFlushDbEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
     return;
   }
   if (subevent == VALKEYMODULE_SUBEVENT_FLUSHDB_START) {
+    g_asm_deferred_keys.clear();
     ClearPendingJsonRetries(ctx);
     StopAllBackgroundIndexing(ctx);
   } else if (subevent == VALKEYMODULE_SUBEVENT_FLUSHDB_END) {
+    g_asm_deferred_keys.clear();
     ClearPendingJsonRetries(ctx);
     StopAllBackgroundIndexing(ctx);
     {
@@ -1302,27 +1333,137 @@ void OnReplicationRoleChanged(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
 
 void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
                                 uint64_t subevent, void* data) {
-  if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED ||
-      subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_COMPLETED) {
-    const auto* info = static_cast<const ValkeyModuleAtomicSlotMigrationInfo*>(data);
-    if (info && info->version == 1 && info->slot_ranges && info->num_slot_ranges > 0) {
-      auto in_ranges = [&](const std::string& key) {
-        int slot = ValkeyModule_ClusterKeySlotC(key.data(), key.size());
-        for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
-          if (slot >= info->slot_ranges[i].start && slot <= info->slot_ranges[i].end) return true;
-        }
-        return false;
-      };
-      for (auto it = g_pending_json_key_retries.begin(); it != g_pending_json_key_retries.end();) {
-        if (in_ranges(it->first)) {
-          it = g_pending_json_key_retries.erase(it);
-        } else {
-          ++it;
+  const auto* info = static_cast<const ValkeyModuleAtomicSlotMigrationInfo*>(data);
+  const bool has_ranges = (info && info->version == 1 && info->slot_ranges && info->num_slot_ranges > 0);
+
+  auto in_ranges = [&](std::string_view key) {
+    if (!has_ranges) return true;
+    int slot = ValkeyModule_ClusterKeySlotC(key.data(), key.size());
+    for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
+      if (slot >= info->slot_ranges[i].start && slot <= info->slot_ranges[i].end) return true;
+    }
+    return false;
+  };
+
+  if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED) {
+    if (has_ranges) {
+      for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
+        int lo = std::max(0, info->slot_ranges[i].start);
+        int hi = std::min(static_cast<int>(g_asm_importing_slots.size()) - 1, info->slot_ranges[i].end);
+        for (int s = lo; s <= hi; ++s) {
+          ++g_asm_importing_slots[static_cast<size_t>(s)];
         }
       }
     }
-  } else if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
-    if (ctx && !g_pending_json_key_retries.empty()) {
+    return;
+  }
+
+  if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED ||
+      subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_COMPLETED) {
+    if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED) {
+      if (has_ranges) {
+        for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
+          int lo = std::max(0, info->slot_ranges[i].start);
+          int hi = std::min(static_cast<int>(g_asm_importing_slots.size()) - 1, info->slot_ranges[i].end);
+          for (int s = lo; s <= hi; ++s) {
+            auto& ref = g_asm_importing_slots[static_cast<size_t>(s)];
+            if (ref > 0) --ref;
+            if (ref == 0) g_asm_deferred_keys.erase(s);
+          }
+        }
+      } else {
+        g_asm_importing_slots.fill(0);
+        g_asm_deferred_keys.clear();
+      }
+    }
+
+    for (auto it = g_pending_json_key_retries.begin(); it != g_pending_json_key_retries.end();) {
+      if (in_ranges(it->first)) {
+        it = g_pending_json_key_retries.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    std::erase_if(g_pending_json_key_retry_order, [&](const std::string& k) { return in_ranges(k); });
+
+    std::vector<std::shared_ptr<IndexEntry>> snapshot;
+    {
+      std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+      for (const auto& [name, entry] : GetIndices()) {
+        if (entry) snapshot.push_back(entry);
+      }
+    }
+    for (const auto& entry : snapshot) {
+      std::unique_lock<std::shared_mutex> idx_lk(entry->Mutex());
+      for (auto it = entry->pending_members.begin(); it != entry->pending_members.end();) {
+        if (in_ranges(*it)) it = entry->pending_members.erase(it);
+        else ++it;
+      }
+    }
+    return;
+  }
+
+  if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
+    std::vector<std::string> deferred_to_index;
+    auto drain_slot = [&](int s) {
+      auto it = g_asm_deferred_keys.find(s);
+      if (it == g_asm_deferred_keys.end()) return;
+      for (auto& k : it->second) deferred_to_index.push_back(k);
+      g_asm_deferred_keys.erase(it);
+    };
+
+    if (has_ranges) {
+      for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
+        int lo = std::max(0, info->slot_ranges[i].start);
+        int hi = std::min(static_cast<int>(g_asm_importing_slots.size()) - 1, info->slot_ranges[i].end);
+        for (int s = lo; s <= hi; ++s) {
+          auto& ref = g_asm_importing_slots[static_cast<size_t>(s)];
+          if (ref > 0) --ref;
+          if (ref == 0) drain_slot(s);
+        }
+      }
+    } else {
+      g_asm_importing_slots.fill(0);
+      for (auto& [s, keys] : g_asm_deferred_keys) {
+        for (const auto& k : keys) deferred_to_index.push_back(k);
+      }
+      g_asm_deferred_keys.clear();
+    }
+
+    if (ctx && !deferred_to_index.empty()) {
+      int orig_db = ValkeyModule_GetSelectedDb(ctx);
+      if (orig_db == 0 || ValkeyModule_SelectDb(ctx, 0) == VALKEYMODULE_OK) {
+        std::vector<std::shared_ptr<IndexEntry>> snapshot;
+        {
+          std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
+          for (const auto& [name, entry] : GetIndices()) {
+            if (entry && entry->spec.HasPrefixes()) snapshot.push_back(entry);
+          }
+        }
+        for (const auto& key_str : deferred_to_index) {
+          for (const auto& entry : snapshot) {
+            if (!entry->spec.MatchesPrefix(key_str)) continue;
+            if (entry->spec.source_type == IndexSourceType::kJson) {
+              IndexJsonKeyInternal(ctx, *entry, key_str, /*preserve_existing_hnsw=*/false,
+                                   /*schedule_on_moved=*/true);
+            } else {
+              IndexHashKey(ctx, *entry, key_str);
+            }
+          }
+        }
+        if (orig_db != 0) ValkeyModule_SelectDb(ctx, orig_db);
+      }
+    }
+
+    bool wake_retries = false;
+    for (auto& [k, retry] : g_pending_json_key_retries) {
+      if (in_ranges(k)) {
+        retry.attempts = 0;
+        retry.next_retry_ms = 0;
+        wake_retries = true;
+      }
+    }
+    if (ctx && wake_retries) {
       ArmJsonKeyRetryTimer(ctx, 20);
     }
   }

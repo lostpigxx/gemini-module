@@ -139,10 +139,6 @@ void InfoFunc(ValkeyModuleInfoCtx* ictx, int /*for_crash_report*/) {
 }
 
 int RegisterConfigs(ValkeyModuleCtx* ctx) {
-  if (!ValkeyModule_RegisterStringConfig || !ValkeyModule_RegisterNumericConfig || !ValkeyModule_RegisterBoolConfig ||
-      !ValkeyModule_LoadConfigs) {
-    return VALKEYMODULE_OK;
-  }
   if (ValkeyModule_RegisterStringConfig(ctx, "site-id", "", VALKEYMODULE_CONFIG_IMMUTABLE, GetSiteId, SetSiteId,
                                        nullptr, nullptr) != VALKEYMODULE_OK) {
     return VALKEYMODULE_ERR;

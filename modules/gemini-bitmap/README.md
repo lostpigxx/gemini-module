@@ -7,7 +7,7 @@ Clean-room C++20 **64-bit Adaptive Roaring Bitmap** module for **Valkey 9.1+** (
 - **Adaptive 64-bit Roaring Architecture**: zero-overhead inline 32-bit fast path (`high32 == 0`) with seamless on-demand 64-bit sharding (`0 .. 2^64 - 1`).
 - **3-Container Adaptive Compression**: `Array` (sparse, $\le 4096$), `Bitset` (dense, 8 KB SIMD-accelerated), and `Run` (RLE, 4 bytes per contiguous range).
 - **Zero-Materialization Analytics**: `RB.OPCARD`, `RB.INTERSECTS`, `RB.SUBSET`, `RB.JACCARD` compute set analytics directly in memory with ARM64 NEON / x86-64 runtime CPUID AVX2 fused bitset popcount — 2-way queries allocate no workspace, and 3+-way `RB.OPCARD` streams shard/container merges through a reusable single-container (8 KB) scratch buffer with no intermediate bitmap materialization.
-- **Native Redis 7 & Valkey 9**: single `.so` exporting `ValkeyModule_OnLoad` with `CLUSTER MIGRATESLOTS` support, private binary RDB (`GmBitmap-`), chunked AOF rewrite (`RB.LOADCHUNK`), `KeySpecs`, `mem_usage2`, `copy2`, `defrag`, and canonical `DEBUG DIGEST`.
+- **Native Valkey 9.1+**: single `.so` exporting `ValkeyModule_OnLoad` with `CLUSTER MIGRATESLOTS` support, private binary RDB (`GmBitmap-`), chunked AOF rewrite (`RB.LOADCHUNK`), `KeySpecs`, `mem_usage2`, `copy2`, `defrag`, and canonical `DEBUG DIGEST`.
 
 > **RESP 64-bit Integer Note**: Because RESP2/RESP3 integers are signed 64-bit (`int64_t`), offsets and return values `<= 2^63 - 1` are returned as RESP Integers while values in `[2^63, 2^64 - 1]` are automatically returned as decimal Bulk Strings.
 >

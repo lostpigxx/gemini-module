@@ -1811,8 +1811,14 @@ void ClearGraphChunkStaging(int dbid) {
 void ClearGraphChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, uint32_t count) {
   auto& st = GetChunkStagingState();
   if (!ranges || count == 0) {
-    st.entries.clear();
-    st.total_bytes = 0;
+    for (auto it = st.entries.begin(); it != st.entries.end();) {
+      if (it->second.owner == 0) {
+        st.total_bytes -= it->second.buffer.size();
+        it = st.entries.erase(it);
+      } else {
+        ++it;
+      }
+    }
     return;
   }
   for (auto it = st.entries.begin(); it != st.entries.end();) {

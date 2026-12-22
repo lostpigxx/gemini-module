@@ -26,7 +26,7 @@ struct ServerPersistenceSnapshot {
 
 ServerPersistenceSnapshot QueryServerPersistence() {
   ServerPersistenceSnapshot snap;
-  if (!g_info_query_ctx || !ValkeyModule_GetServerInfo || !ValkeyModule_FreeServerInfo) {
+  if (!g_info_query_ctx) {
     return snap;
   }
   ValkeyModuleServerInfoData* info = ValkeyModule_GetServerInfo(g_info_query_ctx, "persistence");
@@ -167,7 +167,7 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
 }
 
 extern "C" int ValkeyModule_OnUnload(ValkeyModuleCtx* /*ctx*/) {
-  if (g_info_query_ctx && ValkeyModule_FreeThreadSafeContext) {
+  if (g_info_query_ctx) {
     ValkeyModule_FreeThreadSafeContext(g_info_query_ctx);
     g_info_query_ctx = nullptr;
   }

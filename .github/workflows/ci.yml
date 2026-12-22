@@ -167,7 +167,7 @@ jobs:
       - name: Run Integration, RedisBloom Compat, Cluster, Chaos & Soak on Valkey 9.1.1
         env:
           CI_MODE: integration-and-soak
-          EXPECTED_SERVER: Valkey server v=9.1.1
+          EXPECTED_SERVER: "Valkey server v=9.1.1 "
           REQUIRE_REDISBLOOM: "1"
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"

@@ -92,15 +92,12 @@ stay `0`; a non-zero value means a corrupted or forged delta reached the server.
 
 ## ACL
 
-All commands carry `@write` or `@read` and `@fast` or `@slow`. On servers that support module ACL categories
-(Valkey 9), every command is also in `@crdt`, and `CRDT.CONTEXT`, `CRDT.DELTA`, `CRDT.MERGE`, `CRDT.GC` and
-`CRDT.COMPACT` are in `@crdt-sync`. A syncer user can then be defined as:
+All commands carry `@write` or `@read` and `@fast` or `@slow`. Every command is also in `@crdt`, and
+`CRDT.CONTEXT`, `CRDT.DELTA`, `CRDT.MERGE`, `CRDT.GC` and `CRDT.COMPACT` are in `@crdt-sync`. A syncer user can then be defined as:
 
 ```text
 ACL SETUSER crdt-syncer on >syncer-password -@all +@crdt-sync +scan +ping +psubscribe +cluster|slots &__keyevent@0__:crdt.* ~*
 ```
-
-On Redis 7.2 the custom categories are not available; grant the four synchronization commands individually.
 
 **Trust boundary.** `CRDT.MERGE` rejects external deltas that try to forge unknown timestamps for the key's active
 local writer or whose tombstone remove sets reference dots outside the delta range and receiver context
@@ -111,13 +108,12 @@ synchronization commands only to the syncer user.
 ## Persistence, replication and cluster
 
 - **RDB** stores the complete state including contexts, tombstones, collection floor, peer contexts and key binding.
-  RDB files are interchangeable between Redis 7.2.11 and Valkey 9.0.x / 9.1.x.
 - **AOF rewrite** with `aof-use-rdb-preamble no` emits `CRDT.LOADCHUNK` commands of at most 64 KiB.
 - **Replication** sends every local write as a `CRDT.MERGE` of its event delta (and collections as
   `CRDT.GC key FLOOR ctx`), so replicas apply exactly the same dots. Replicas reject local writes and external merges with `READONLY`.
-- **Cluster.** All commands are single-key with key specs. Both classic `MIGRATE` resharding and Valkey 9 atomic slot
+- **Cluster.** All commands are single-key with key specs. Both classic `MIGRATE` resharding and Valkey 9.1 atomic slot
   migration (`CLUSTER MIGRATESLOTS`) preserve state, `DEBUG DIGEST-VALUE`, replicas, and AOF; the next write on the
-  target allocates a new writer (`ci/crdt_atomic_slot_migration_test.py`, verified on Valkey 9.0.5 and 9.1.1).
+  target allocates a new writer (`ci/crdt_atomic_slot_migration_test.py`, verified on Valkey 9.1.1).
 
 ## Limits
 

@@ -7,8 +7,6 @@ Replaces multi-key + Lua-heavy client queues (BullMQ / Celery / Asynq) with a si
 ## Quick Start
 
 ```bash
-redis-server --loadmodule ./build/gemini_queue.so
-# or Valkey 9:
 valkey-server --loadmodule ./build/gemini_queue.so
 ```
 

@@ -41,9 +41,10 @@ void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
     MarkQueueSlotsImporting(ranges, count);
   } else if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED ||
              subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
-    UnmarkQueueSlotsImporting(ranges, count);
+    const bool completed = (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED);
+    UnmarkQueueSlotsImporting(ctx, ranges, count, completed);
     ClearQueueChunkStagingForSlotRanges(ranges, count);
-    if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
+    if (completed) {
       StartQueueTimer(ctx);
     }
   }
@@ -238,8 +239,7 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
                                       m.loadchunks_executed.load(std::memory_order_relaxed));
     ValkeyModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
     // Background persistence runs in a fork. Only the server's counters are visible in the parent.
-    if (!for_crash_report && g_info_query_ctx && ValkeyModule_GetServerInfo && ValkeyModule_FreeServerInfo &&
-        ValkeyModule_ServerInfoGetFieldUnsigned) {
+    if (!for_crash_report && g_info_query_ctx) {
       if (auto* info = ValkeyModule_GetServerInfo(g_info_query_ctx, "persistence")) {
         for (const char* name : {"rdb_saves", "aof_rewrites"}) {
           int err = 0;

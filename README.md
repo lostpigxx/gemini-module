@@ -32,7 +32,7 @@ RedisJSON-compatible `JSON.*` command suite (`JSON.SET`, `JSON.GET`, `JSON.DEL`,
 - Compact DOM with inline SSO strings and contiguous typed numeric arrays (`int64_t` / `double`) with lazy boxing.
 - SIMD-accelerated parser and serializer (ARM NEON / x86-64 SSE2 / SWAR).
 - RFC 9535 JSONPath filter functions (`length`, `count`, `match`, `search`) with LRU path cache.
-- Dual-mode RDB (native binary & RedisJSON `COMPAT` text), Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
+- Dual-mode RDB (native binary & RedisJSON `COMPAT` text), dynamic KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
 
 ### gemini-search — Full-Text, Vector & Hybrid Search
 

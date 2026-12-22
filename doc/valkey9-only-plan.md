@@ -69,7 +69,7 @@ flowchart LR
 > **目标**：彻底脱离 Redis 7 头文件、双入口与运行期降级逻辑；本阶段**严禁混入业务逻辑修改**，确保 diff 纯净可回溯。
 
 1. **引入 Valkey 9.1 官方头文件**
-   - 从 Valkey 9.1.x 官方源码提取 `valkeymodule.h` 放入 `include/valkeymodule.h`，删除 `include/redismodule.h`。
+   - `include/third_party/valkeymodule.h` 单独以 `SYSTEM INTERFACE` 暴露，保留仓库自有 `include/*.h` 的严格编译器告警检查。
    - 更新 `CMakeLists.txt` 中的接口库名称（`redis_module_api` → `valkey_module_api`）。
 2. **迁移共享头文件与测试 Mock**
    - 更新 `include/module_key_spec.h`、`include/module_key_acl.h`、`include/gemini_json_api.h`、`include/mock_redismodule_io.h`（同步重命名为 `include/mock_valkeymodule_io.h` 并更新各单测引用）。
@@ -137,8 +137,9 @@ flowchart LR
    - 经核对 Valkey 9.1.1 官方 `src/valkeymodule.h`（tag `9.1.1`），`ValkeyModule_IncrExternalMemory` / `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS` 尚未进入 9.1.1 正式发布分支（属于后续 9.2+ 演进项），留待升级至 Valkey 9.2+ 时再行接入。
 
 **Phase 3 验收**：
-- 新增 `gemini-search` `ON HASH` + `HEXPIRE` 专项回归测试；
-- 新增 Valkey 9.1 外部内存统计与 `maxmemory` 阈值触发测试，ASan/TSan 下无泄漏与数据竞争。
+- 新增 `gemini-search` `ON HASH` + `HEXPIRE`/`HPEXPIRE`/`HSETEX` 专项回归测试；
+- 5 个集群模块槽位计算统一采用原生 `ValkeyModule_ClusterKeySlotC`（全量 ASan/TSan 与 9 模块原子槽迁移测试通过）；
+- `ValkeyModule_IncrExternalMemory` / `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS` 确认未进入 Valkey 9.1.1 官方头文件，延后至后续 Valkey 9.2+ 迭代。
 
 ---
 

@@ -13,7 +13,7 @@ class CreationBudget {
       return;
     }
     // Avoid constructing INFO memory for every small key on unlimited servers.
-    if (ValkeyModule_GetUsedMemoryRatio && ValkeyModule_GetUsedMemoryRatio() == 0) return;
+    if (ValkeyModule_GetUsedMemoryRatio() == 0) return;
     auto* info = ValkeyModule_GetServerInfo(ctx, "memory");
     if (!info) return;
     int errMax, errUsed;

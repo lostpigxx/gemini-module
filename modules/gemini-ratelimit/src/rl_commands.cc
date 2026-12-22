@@ -69,7 +69,9 @@ bool EqIgnoreCase(std::string_view a, std::string_view b) {
 }
 
 bool IsReplay(ValkeyModuleCtx* ctx) {
-  return ValkeyModule_GetContextFlags(ctx) & (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_REPLICATED);
+  return (ValkeyModule_GetContextFlags(ctx) &
+          (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_REPLICATED |
+           VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
 }
 
 bool ParseI64(ValkeyModuleString* s, int64_t* out) {
@@ -1256,11 +1258,10 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   ValkeyModule_SignalModifiedKey(ctx, argv[1]);
 
   // Replicate only after full decode succeeds so failed loads never leak staging state to replicas/AOF.
-  // During Valkey 9 atomic slot import, the server proxies replication directly from the source
-  // stream and uses ValkeyModule_Replicate strictly for the importing node's own AOF.
-  const bool slot_import =
-      (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT) != 0;
-  if (!replay || slot_import) {
+  // Propagate whenever not loading from local persistence so both target primary AOF (during slot import)
+  // and target replica AOF (receiving proxied/replicated RL.LOADCHUNK) persist the migrated key.
+  const bool loading = (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) != 0;
+  if (!loading) {
     std::string reencoded;
     std::string_view payload;
     if (!replay) {

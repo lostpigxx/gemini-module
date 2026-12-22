@@ -65,39 +65,35 @@ struct ServerPersistenceSnapshot {
 
 ServerPersistenceSnapshot QueryServerPersistence() {
   ServerPersistenceSnapshot snap;
-  if (!g_info_query_ctx || !ValkeyModule_GetServerInfo || !ValkeyModule_FreeServerInfo) {
+  if (!g_info_query_ctx) {
     return snap;
   }
   ValkeyModuleServerInfoData* info = ValkeyModule_GetServerInfo(g_info_query_ctx, "persistence");
   if (!info) return snap;
 
-  if (ValkeyModule_ServerInfoGetFieldUnsigned) {
-    int err = 0;
-    unsigned long long v = ValkeyModule_ServerInfoGetFieldUnsigned(info, "rdb_saves", &err);
-    if (err == 0) {
-      snap.rdb_saves = v;
-      snap.has_rdb_saves = true;
-    }
-    err = 0;
-    v = ValkeyModule_ServerInfoGetFieldUnsigned(info, "aof_rewrites", &err);
-    if (err == 0) {
-      snap.aof_rewrites = v;
-      snap.has_aof_rewrites = true;
-    }
-    err = 0;
-    v = ValkeyModule_ServerInfoGetFieldUnsigned(info, "aof_rewrites_consecutive_failures", &err);
-    if (err == 0) {
-      snap.aof_rewrites_consecutive_failures = v;
-      snap.has_aof_failures = true;
-    }
+  int err = 0;
+  unsigned long long v = ValkeyModule_ServerInfoGetFieldUnsigned(info, "rdb_saves", &err);
+  if (err == 0) {
+    snap.rdb_saves = v;
+    snap.has_rdb_saves = true;
   }
-  if (ValkeyModule_ServerInfoGetFieldC) {
-    if (const char* s = ValkeyModule_ServerInfoGetFieldC(info, "rdb_last_bgsave_status")) {
-      snap.rdb_last_bgsave_status = s;
-    }
-    if (const char* s = ValkeyModule_ServerInfoGetFieldC(info, "aof_last_bgrewrite_status")) {
-      snap.aof_last_bgrewrite_status = s;
-    }
+  err = 0;
+  v = ValkeyModule_ServerInfoGetFieldUnsigned(info, "aof_rewrites", &err);
+  if (err == 0) {
+    snap.aof_rewrites = v;
+    snap.has_aof_rewrites = true;
+  }
+  err = 0;
+  v = ValkeyModule_ServerInfoGetFieldUnsigned(info, "aof_rewrites_consecutive_failures", &err);
+  if (err == 0) {
+    snap.aof_rewrites_consecutive_failures = v;
+    snap.has_aof_failures = true;
+  }
+  if (const char* s = ValkeyModule_ServerInfoGetFieldC(info, "rdb_last_bgsave_status")) {
+    snap.rdb_last_bgsave_status = s;
+  }
+  if (const char* s = ValkeyModule_ServerInfoGetFieldC(info, "aof_last_bgrewrite_status")) {
+    snap.aof_last_bgrewrite_status = s;
   }
   ValkeyModule_FreeServerInfo(g_info_query_ctx, info);
   return snap;
@@ -122,8 +118,7 @@ void OnCommandFilter(ValkeyModuleCommandFilterCtx* fctx) {
   if (!cmd_arg) return;
   size_t len = 0;
   const char* p = ValkeyModule_StringPtrLen(cmd_arg, &len);
-  const uint64_t cid =
-      ValkeyModule_CommandFilterGetClientId ? static_cast<uint64_t>(ValkeyModule_CommandFilterGetClientId(fctx)) : 0;
+  const uint64_t cid = static_cast<uint64_t>(ValkeyModule_CommandFilterGetClientId(fctx));
 
   if (len == 4 && EqCaseMem(p, len, "EXEC")) {
     auto it = g_multi_migrate_keys.find(cid);
@@ -215,7 +210,7 @@ int ReplayMigrateOut(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) 
 }
 
 void SignalKeyModified(ValkeyModuleCtx* ctx, ValkeyModuleString* key_str) {
-  if (ValkeyModule_SignalModifiedKey && key_str) {
+  if (key_str) {
     ValkeyModule_SignalModifiedKey(ctx, key_str);
   }
 }

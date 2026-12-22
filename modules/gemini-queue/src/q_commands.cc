@@ -1695,7 +1695,9 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     ValkeyModule_Replicate(ctx, "Q.LOADCHUNK", "sllb", argv[1], static_cast<long long>(i),
                           static_cast<long long>(chunks.size()), chunks[i].data(), chunks[i].size());
   }
-  if (has_ready) {
+  const bool slot_import =
+      (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT) != 0;
+  if (has_ready && !slot_import) {
     ValkeyModule_SignalKeyAsReady(ctx, argv[1]);
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
@@ -1756,7 +1758,7 @@ void SwapQueueChunkStaging(int db1, int db2) {
 void PruneStaleQueueChunkStaging(int64_t now_ms) {
   auto& staging = GetChunkStaging();
   for (auto it = staging.begin(); it != staging.end();) {
-    if (now_ms - it->second.last_update_ms > kStageTimeoutMs) {
+    if (!IsQueueSlotImporting(it->first.key) && now_ms - it->second.last_update_ms > kStageTimeoutMs) {
       it = staging.erase(it);
     } else {
       ++it;
