@@ -530,6 +530,7 @@ bool IsExpectedResponseOpCode(RpcOpCode req_op, RpcOpCode resp_op, uint16_t resp
     case RpcOpCode::kRpcSpellCheck: expected = RpcOpCode::kRpcSpellCheckResp; break;
     case RpcOpCode::kRpcSuggest: expected = RpcOpCode::kRpcSuggestResp; break;
     case RpcOpCode::kRpcCursor: expected = RpcOpCode::kRpcCursorResp; break;
+    case RpcOpCode::kRpcSlotSkipMembers: expected = RpcOpCode::kRpcSlotSkipMembersResp; break;
     default: return false;
   }
   if (resp_op == expected) return true;

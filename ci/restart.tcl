@@ -105,10 +105,17 @@ proc AbortTestServer {child} {
   return $status
 }
 
+proc ValkeyServerBin {} {
+  foreach k {VALKEY_SERVER_BIN REDIS_SERVER_BIN REDIS_SERVER} {
+    if {[info exists ::env($k)] && $::env($k) ne ""} { return $::env($k) }
+  }
+  return "valkey-server"
+}
+
 proc StartTestServer {name module port dir args} {
   if {[info exists ::test_servers($port)]} { error "Server already active on port $port" }
   set log [file join $dir ${name}_tcl_test.log]
-  set child [open [list | valkey-server --bind 127.0.0.1 --port $port --daemonize no --loglevel warning \
+  set child [open [list | [ValkeyServerBin] --bind 127.0.0.1 --port $port --daemonize no --loglevel warning \
       --dbfilename ${name}_tcl_test.rdb --dir $dir --enable-debug-command local \
       --loadmodule $module {*}$args >>& $log] w]
   set server_pid [pid $child]

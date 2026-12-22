@@ -12,8 +12,11 @@ extern "C" {
 #undef _TS_CMD_API_DEFINED
 #endif
 
+#include <string_view>
+
 namespace gemini_ts {
 
 int RegisterTsCommands(ValkeyModuleCtx* ctx);
+bool IsTsSlotImporting(std::string_view key);
 
 }  // namespace gemini_ts

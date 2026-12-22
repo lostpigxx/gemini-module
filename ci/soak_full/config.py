@@ -75,7 +75,12 @@ class SoakConfig:
     large_key_unlink_max_ms: float = 250.0
     build_dir: str = "build"
     sanitizer: str = "auto"  # "auto" | "none" | "asan" | "tsan"
-    redis_server: str = "valkey-server"
+    redis_server: str = dataclasses.field(
+        default_factory=lambda: os.environ.get("VALKEY_SERVER_BIN")
+        or os.environ.get("REDIS_SERVER_BIN")
+        or os.environ.get("REDIS_SERVER")
+        or "valkey-server"
+    )
     report_dir: str = ""
     keep_on_fail: bool = False
     verify_sample_size: int = 500

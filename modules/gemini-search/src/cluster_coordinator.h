@@ -29,6 +29,14 @@ int ExecuteClusterDdl(ValkeyModuleCtx* ctx, RpcOpCode opcode, const std::string&
 // pulls full Schema metadata via kRpcSchemaSyncReq/Resp.
 void TriggerSchemaSyncIfNeeded(ValkeyModuleCtx* ctx);
 
+// Synchronously fetches SKIPINITIALSCAN index membership for completed ASM slot ranges from source peers.
+// Returns true if all source peers responded cleanly; merges index_name -> doc_ids into out_members.
+bool FetchSlotSkipMembersSync(
+    const std::vector<ShardNodeInfo>& source_peers,
+    const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges,
+    int64_t timeout_ms,
+    std::unordered_map<std::string, std::unordered_set<std::string>>& out_members);
+
 // Plan for Phase 68 FT.SEARCH Query-Then-Fetch Scatter-Gather execution.
 struct ClusterSearchPlan {
   RpcSearchPhase1Request phase1_req;

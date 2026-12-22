@@ -51,7 +51,7 @@ def start_cluster_node(
 ) -> subprocess.Popen:
     os.makedirs(node_dir, exist_ok=True)
     cmd = [
-        "valkey-server",
+        (os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or os.environ.get("REDIS_SERVER") or "valkey-server"),
         "--port", str(port),
         "--bind", "127.0.0.1",
         "--dir", node_dir,
@@ -761,7 +761,7 @@ def test_search_cluster_phase67(
 def start_standalone_node(port: int, modules: list[str], node_dir: str) -> subprocess.Popen:
     os.makedirs(node_dir, exist_ok=True)
     cmd = [
-        "valkey-server",
+        (os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or os.environ.get("REDIS_SERVER") or "valkey-server"),
         "--port", str(port),
         "--bind", "127.0.0.1",
         "--dir", node_dir,

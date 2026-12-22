@@ -134,7 +134,7 @@ class RespClient:
 
 def start_server(port, workdir, module_path, proto, extra_args=None):
     cmd = [
-        "valkey-server",
+        (os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or os.environ.get("REDIS_SERVER") or "valkey-server"),
         "--port", str(port),
         "--dir", workdir,
         "--dbfilename", "dump.rdb",

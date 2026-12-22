@@ -60,7 +60,7 @@ def scan_prefix(c: RespClient, pattern: str) -> set[str]:
 
 
 def start_redis(port: int, search_so: str, workdir: str) -> SoakServer:
-    cmd = ["valkey-server", "--port", str(port), "--dir", workdir, "--save", "",
+    cmd = [(os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or os.environ.get("REDIS_SERVER") or "valkey-server"), "--port", str(port), "--dir", workdir, "--save", "",
            "--appendonly", "no", "--loadmodule", os.path.abspath(search_so), "--loglevel", "warning"]
     return SoakServer(cmd, port, workdir, RespClient, 10)
 

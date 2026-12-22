@@ -6,6 +6,7 @@
 #include "query_parser.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <charconv>
 #include <cstdlib>
@@ -581,6 +582,13 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
   gemini_search::RpcAggMapResponse resp;
   resp.mode = req.mode;
 
+  if (!req.assigned_slots.empty() &&
+      !gemini_search::ClusterManager::Instance().VerifyLocalOwnsSlotsWithRefresh(req.assigned_slots)) {
+    resp.ok = true;
+    resp.slot_moved = true;
+    return resp;
+  }
+
   auto entry_ptr = GetIndexEntryShared(req.index_name);
   if (!entry_ptr) {
     resp.ok = false;
@@ -591,6 +599,12 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
   const auto& entry = *entry_ptr;
   TouchIndex(entry);
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
+  if (!req.assigned_slots.empty() &&
+      !gemini_search::ClusterManager::Instance().FastLocalOwnsSlots(req.assigned_slots)) {
+    resp.ok = true;
+    resp.slot_moved = true;
+    return resp;
+  }
 
   std::unordered_map<std::string, std::string> params;
   params.reserve(req.params.size());
@@ -664,6 +678,19 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
       resp.error_msg = std::move(eval_err);
       return resp;
     }
+  }
+
+  if (!req.assigned_slots.empty()) {
+    std::bitset<16384> allowed;
+    for (const auto& [lo, hi] : req.assigned_slots) {
+      uint16_t end = std::min<uint16_t>(hi, 16383);
+      for (uint16_t s = lo; s <= end; ++s) allowed.set(s);
+    }
+    result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
+                                    [&](const std::string& id) {
+                                      return !allowed.test(gemini_search::ComputeClusterHashSlot(id));
+                                    }),
+                     result_ids.end());
   }
 
   // Phase 78: Project only fields needed by map_stages + groupby_stage when mode == 1

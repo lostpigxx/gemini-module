@@ -65,6 +65,26 @@ struct ClusterTopology {
     if (idx < 0 || static_cast<size_t>(idx) >= masters.size()) return nullptr;
     return &masters[static_cast<size_t>(idx)];
   }
+
+  std::vector<std::pair<uint16_t, uint16_t>> SlotRangesForMaster(int16_t master_idx) const {
+    std::vector<std::pair<uint16_t, uint16_t>> ranges;
+    if (!has_slot_map || master_idx < 0 || static_cast<size_t>(master_idx) >= masters.size()) {
+      return ranges;
+    }
+    int start = -1;
+    for (int s = 0; s < 16384; ++s) {
+      if (slot_to_master[static_cast<size_t>(s)] == master_idx) {
+        if (start < 0) start = s;
+      } else if (start >= 0) {
+        ranges.emplace_back(static_cast<uint16_t>(start), static_cast<uint16_t>(s - 1));
+        start = -1;
+      }
+    }
+    if (start >= 0) {
+      ranges.emplace_back(static_cast<uint16_t>(start), static_cast<uint16_t>(16383));
+    }
+    return ranges;
+  }
 };
 
 class ClusterManager {
@@ -100,6 +120,11 @@ class ClusterManager {
            cluster_enabled_.load(std::memory_order_acquire) &&
            scatter_enabled_.load(std::memory_order_acquire);
   }
+
+  // Fast local slot ownership tracking (atomic bitset for zero-GIL cutover checks)
+  void SetLocalSlotsOwned(const ValkeyModuleSlotRange* ranges, uint32_t count, bool owned);
+  bool FastLocalOwnsSlots(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) const;
+  bool VerifyLocalOwnsSlotsWithRefresh(const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots);
 
   // Thread-safe immutable snapshot access
   std::shared_ptr<const ClusterTopology> GetTopology() const;
@@ -172,6 +197,8 @@ class ClusterManager {
   std::atomic<uint64_t> schema_epoch_{0};
   std::atomic<uint64_t> topology_version_{0};
   std::atomic<uint64_t> partial_results_total_{0};
+  std::atomic<bool> local_owned_slots_ready_{false};
+  std::array<std::atomic<uint8_t>, 16384> local_owned_slots_{};
 
   std::mutex detached_ctx_mu_;
   ValkeyModuleCtx* detached_ctx_ = nullptr;

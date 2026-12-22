@@ -144,7 +144,7 @@ class RespClient:
 
 def start_redis(module_path, port, workdir):
     cmd = [
-        "valkey-server",
+        (os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or os.environ.get("REDIS_SERVER") or "valkey-server"),
         "--port", str(port),
         "--dir", workdir,
         "--dbfilename", "soak.rdb",

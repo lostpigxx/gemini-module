@@ -3,26 +3,39 @@
 End-to-end Valkey 9.1 Atomic Slot Migration (CLUSTER MIGRATESLOTS) test with all 9 modules loaded.
 
 Topology:
-  - Node A (primary): initially owns all 16384 slots
-  - Node B (primary, appendonly yes, aof-use-rdb-preamble no): initially owns 0 slots
-  - Node B2 (replica of Node B, appendonly yes, aof-use-rdb-preamble no): verifies
-    imported slot data replicates AND persists in replica AOF
+  - Node A (primary, pure-command AOF): initially owns slots 8192-16383
+  - Node B (primary, pure-command AOF): initially owns slots 0-8191
+  - Node B2 (replica of Node B, pure-command AOF): verifies imported slot data replicates
+    AND survives pure-command AOF reload
+  - All 3 nodes use --GeminiBitmap.aof-chunk-bytes 4096 and --GeminiTimeSeries.aof-chunk-bytes 4096
 
-Verifies:
-  1. All 9 modules simultaneously loaded on every node allow CLUSTER MIGRATESLOTS.
-  2. During the in-flight snapshot/streaming window (before failover cutover):
-     - Scatter-gather FT.SEARCH LIMIT 0 0 and FT.AGGREGATE COUNT do NOT double-count importing docs.
-     - Live streaming writes on A during migration propagate atomically to B.
-  3. Rich data across all 9 modules (including multi-chunk >64 KiB LOADCHUNK payloads for Bloom,
-     Bitmap, Graph, RateLimit, Queue, TimeSeries, and CRDT, plus Search ON HASH & ON JSON)
-     migrates atomically from A -> B with exact DEBUG DIGEST-VALUE parity.
-  4. Node B2 (replica of B) receives identical digests AND survives pure-command AOF reload.
-  5. Target primary B's AOF has no duplicate CRDT.LOADCHUNK entries and survives pure-command AOF reload.
-  6. Source node A cleans up exported slot keys and Search/TimeSeries secondary indexes.
-  7. Post-migration operations (RL.SETTLE, Q.ACK + DAG unblock, CRDT write, TS new compaction bucket)
-     succeed on B.
-  8. Cancelling an in-flight migration (after confirming keys arrived on B) leaves source intact
-     and target clean (including Search Hash/JSON keys and zero residual keys/AOF chunks).
+Verifies all 9 modules plus every Valkey 9.1 ASM edge case:
+  1. In-flight snapshot + live streaming window (PREVENT-PAUSE 1):
+     - Scatter-gather FT.SEARCH & FT.AGGREGATE across multi-master docs (on both A and B)
+       do NOT double-count importing docs.
+     - TimeSeries TS.QUERYINDEX / TS.MGET / TS.MRANGE on target B hide importing-slot series
+       before ownership cutover (including live streamed TS.CREATE / TS.ADD / TS.ALTER).
+     - Live streaming writes (HASH, JSON, SKIPINITIALSCAN, FT.SUGADD, Queue x50, TimeSeries)
+       propagate atomically to B.
+  2. Cutover concurrency stress:
+     - Concurrent FT.SEARCH & FT.AGGREGATE worker threads hammering BOTH A and B across the
+       actual PREVENT-PAUSE 1 -> 0 ownership cutover (A->B and B->A) observe ZERO over-count
+       and ZERO under-count.
+  3. Exact DEBUG DIGEST-VALUE parity on B, replica B2, and after pure-command AOF reloads for
+     all 9 modules (including GmSugDict key and multi-chunk LOADCHUNK payloads).
+  4. Strict RESP parsing of target B's incremental AOF:
+     - CRDT.LOADCHUNK has total >= 2 and exact non-duplicated chunk indices 0..total-1.
+     - RB.LOADCHUNK has >= 2 chunks.
+     - TS.LOADCHUNK emits Header (0), MetaAppend (2), AND Data (1) chunks.
+  5. SKIPINITIALSCAN membership preservation (both HASH and JSON):
+     - Pre-existing :old keys stay unindexed across migration; :new + :stream_new stay indexed.
+     - FT.DROPINDEX ... DD deletes ONLY indexed docs and leaves :old intact.
+  6. FT.SUG* real-key ownership & round-trip migration (A -> B -> A):
+     - Mutations on B survive B -> A migration with zero stale state from A's pre-migration memory.
+  7. Cold-start pure-command incremental AOF reload of Search DDL with ZERO peers online:
+     - Stopping all nodes and restarting A & B cold recovers all indexes without RPC errors.
+  8. Cancelled migration (after verifying keys landed on B) leaves source intact & target clean
+     across Search, SKIPINITIALSCAN, TimeSeries, FT.SUG*, Graph, RateLimit, Queue, CRDT.
 
 Usage:
   python3 ci/all_modules_atomic_slot_migration_test.py <build_dir>
@@ -34,6 +47,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 import time
 
 import redis
@@ -72,6 +86,16 @@ def key_slot(key: str) -> int:
     return crc & 0x3FFF
 
 
+def pick_tag_in_range(prefix: str, lo: int, hi: int, exclude: set[int] | None = None) -> tuple[str, int]:
+    excluded = exclude or set()
+    for i in range(10000):
+        tag = f"{{{prefix}{i}}}"
+        sl = key_slot(tag)
+        if lo <= sl <= hi and sl not in excluded:
+            return tag, sl
+    raise RuntimeError(f"Could not find tag in [{lo}, {hi}]")
+
+
 def server_bin() -> str:
     return os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or "valkey-server"
 
@@ -91,6 +115,8 @@ def build_node_cmd(port: int, node_dir: str, mod_paths: list[str], extra: list[s
         "--enable-debug-command", "yes",
         "--repl-diskless-sync-delay", "0",
         "--GeminiCRDT.site-id", "dc1",
+        "--GeminiBitmap.aof-chunk-bytes", "4096",
+        "--GeminiTimeSeries.aof-chunk-bytes", "4096",
     ]
     for mp in mod_paths:
         cmd.extend(["--loadmodule", mp])
@@ -171,122 +197,257 @@ def aggregate_count(client: redis.Redis, index: str, query: str) -> int:
     return int(raw.decode() if isinstance(raw, bytes) else raw)
 
 
-def count_aof_cmd(node_dir: str, cmd_name: str, key_name: str) -> int:
-    """Count occurrences of a specific command targeting key_name in incremental AOF files."""
-    needle_cmd = f"\r\n{cmd_name}\r\n".encode()
-    needle_key = f"\r\n{key_name}\r\n".encode()
-    total = 0
-    for path in glob.glob(os.path.join(node_dir, "appendonlydir", "*.incr.aof")):
+def parse_resp_aof(node_dir: str) -> list[list[bytes]]:
+    """Strictly parse all RESP array commands from incremental AOF files under node_dir."""
+    cmds: list[list[bytes]] = []
+    paths = sorted(glob.glob(os.path.join(node_dir, "appendonlydir", "*.incr.aof")))
+    for path in paths:
         data = open(path, "rb").read()
         pos = 0
-        while True:
-            idx = data.find(needle_cmd, pos)
-            if idx == -1:
-                break
-            window = data[idx : idx + len(needle_cmd) + len(needle_key) + 32]
-            if needle_key in window:
-                total += 1
-            pos = idx + len(needle_cmd)
-    return total
+        n = len(data)
+        while pos < n:
+            if data[pos : pos + 1] == b"*":
+                nl = data.index(b"\r\n", pos)
+                argc = int(data[pos + 1 : nl])
+                pos = nl + 2
+                argv: list[bytes] = []
+                for _ in range(argc):
+                    assert data[pos : pos + 1] == b"$", f"Expected bulk string at {pos} in {path}"
+                    nl2 = data.index(b"\r\n", pos)
+                    blen = int(data[pos + 1 : nl2])
+                    pos = nl2 + 2
+                    arg = data[pos : pos + blen]
+                    assert len(arg) == blen, f"Truncated bulk arg in {path}"
+                    pos += blen
+                    assert data[pos : pos + 2] == b"\r\n", f"Missing CRLF after bulk arg in {path}"
+                    pos += 2
+                    argv.append(arg)
+                cmds.append(argv)
+            elif data[pos : pos + 1] in (b"\r", b"\n"):
+                pos += 1
+            else:
+                # Skip inline line if any (e.g., timestamp comments)
+                nl = data.find(b"\r\n", pos)
+                if nl == -1:
+                    break
+                pos = nl + 2
+    return cmds
 
 
-def populate_all_modules(c: redis.Redis) -> tuple[list[str], dict]:
+def run_cutover_query_stress(
+    ports: list[int],
+    stop_evt: threading.Event,
+    expected_total: int,
+    hash_index: str,
+    json_index: str,
+) -> dict:
+    """Hammer FT.SEARCH and FT.AGGREGATE on all primaries concurrently across slot cutover."""
+    lock = threading.Lock()
+    stats = {"queries": 0, "mismatches": [], "errors": []}
+
+    def worker(port: int, mode: str) -> None:
+        cli = node_client(host="127.0.0.1", port=port, protocol=2)
+        try:
+            while not stop_evt.is_set():
+                try:
+                    if mode == "search_hash":
+                        val = int(cli.execute_command("FT.SEARCH", hash_index, "@tag:{asm}", "LIMIT", "0", "0")[0])
+                    elif mode == "search_json":
+                        val = int(cli.execute_command("FT.SEARCH", json_index, "@cat:{asm}", "LIMIT", "0", "0")[0])
+                    elif mode == "agg_hash":
+                        val = aggregate_count(cli, hash_index, "@tag:{asm}")
+                    else:
+                        val = aggregate_count(cli, json_index, "@cat:{asm}")
+                    with lock:
+                        stats["queries"] += 1
+                        if val != expected_total:
+                            stats["mismatches"].append((port, mode, val, expected_total))
+                except Exception as exc:
+                    with lock:
+                        stats["errors"].append((port, mode, repr(exc)))
+                time.sleep(0.002)
+        finally:
+            try:
+                cli.close()
+            except Exception:
+                pass
+
+    threads = []
+    for p in ports:
+        for m in ("search_hash", "search_json", "agg_hash", "agg_json"):
+            t = threading.Thread(target=worker, args=(p, m), daemon=True)
+            t.start()
+            threads.append(t)
+    stats["_threads"] = threads
+    return stats
+
+
+def stop_cutover_query_stress(stats: dict, stop_evt: threading.Event) -> None:
+    stop_evt.set()
+    for t in stats["_threads"]:
+        t.join(timeout=10.0)
+
+
+def wait_migration_complete(src: redis.Redis, dst: redis.Redis, slot: int, dst_id: str, expected_keys: int, timeout: float = 60.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if (
+            slot_owner(dst, slot) == dst_id
+            and slot_owner(src, slot) == dst_id
+            and dst.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot) == expected_keys
+        ):
+            return
+        time.sleep(0.05)
+    raise AssertionError(
+        f"Migration of slot {slot} did not complete: "
+        f"SRC={src.execute_command('CLUSTER', 'GETSLOTMIGRATIONS')} "
+        f"DST={dst.execute_command('CLUSTER', 'GETSLOTMIGRATIONS')}"
+    )
+
+
+def populate_all_modules(ca: redis.Redis, cb: redis.Redis, b_tag: str) -> tuple[list[str], dict]:
     keys: list[str] = []
     meta: dict = {}
 
     # 1. gemini-bloom: BF, CF, CMS, TopK, T-Digest
     k_bf = f"{TAG}:bf"
-    c.execute_command("BF.RESERVE", k_bf, "0.001", "5000")
-    c.execute_command("BF.MADD", k_bf, *[f"bf-item-{i}" for i in range(600)])
+    ca.execute_command("BF.RESERVE", k_bf, "0.001", "5000")
+    ca.execute_command("BF.MADD", k_bf, *[f"bf-item-{i}" for i in range(600)])
     keys.append(k_bf)
 
     k_cf = f"{TAG}:cf"
-    c.execute_command("CF.RESERVE", k_cf, "2048")
+    ca.execute_command("CF.RESERVE", k_cf, "2048")
     for i in range(200):
-        c.execute_command("CF.ADD", k_cf, f"cf-item-{i}")
+        ca.execute_command("CF.ADD", k_cf, f"cf-item-{i}")
     keys.append(k_cf)
 
     k_cms = f"{TAG}:cms"
-    c.execute_command("CMS.INITBYDIM", k_cms, "200", "5")
-    c.execute_command("CMS.INCRBY", k_cms, "alpha", "7", "beta", "13")
+    ca.execute_command("CMS.INITBYDIM", k_cms, "200", "5")
+    ca.execute_command("CMS.INCRBY", k_cms, "alpha", "7", "beta", "13")
     keys.append(k_cms)
 
     k_topk = f"{TAG}:topk"
-    c.execute_command("TOPK.RESERVE", k_topk, "5", "50", "4", "0.9")
-    c.execute_command("TOPK.ADD", k_topk, "a", "a", "a", "b", "b", "c")
+    ca.execute_command("TOPK.RESERVE", k_topk, "5", "50", "4", "0.9")
+    ca.execute_command("TOPK.ADD", k_topk, "a", "a", "a", "b", "b", "c")
     keys.append(k_topk)
 
     k_td = f"{TAG}:td"
-    c.execute_command("TDIGEST.CREATE", k_td, "COMPRESSION", "100")
-    c.execute_command("TDIGEST.ADD", k_td, *[str(i * 1.5) for i in range(1, 200)])
+    ca.execute_command("TDIGEST.CREATE", k_td, "COMPRESSION", "100")
+    ca.execute_command("TDIGEST.ADD", k_td, *[str(i * 1.5) for i in range(1, 200)])
     keys.append(k_td)
 
-    # 2. gemini-json + 3. gemini-search (ON HASH and ON JSON)
-    c.execute_command(
-        "FT.CREATE", "idx_asm_hash", "ON", "HASH", "PREFIX", "1", f"{TAG}:hdoc:",
+    # 2. gemini-json + 3. gemini-search (ON HASH and ON JSON across BOTH A and B slots!)
+    ca.execute_command(
+        "FT.CREATE", "idx_asm_hash", "ON", "HASH", "PREFIX", "2", f"{TAG}:hdoc:", f"{b_tag}:hdoc:",
         "SCHEMA", "title", "TEXT", "tag", "TAG", "score", "NUMERIC",
         "vec", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "COSINE",
     )
-    c.execute_command(
-        "FT.CREATE", "idx_asm_json", "ON", "JSON", "PREFIX", "1", f"{TAG}:jdoc:",
+    ca.execute_command(
+        "FT.CREATE", "idx_asm_json", "ON", "JSON", "PREFIX", "2", f"{TAG}:jdoc:", f"{b_tag}:jdoc:",
         "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG", "$.score", "AS", "score", "NUMERIC",
     )
     vec = struct.pack("<4f", 1.0, 0.5, 0.25, 0.0)
     meta["vec"] = vec
-    for i in range(15):
+    for i in range(40):
         kh = f"{TAG}:hdoc:{i}"
-        c.hset(kh, mapping={"title": f"valkey atomic slot doc {i}", "tag": "asm", "score": str(100 + i), "vec": vec})
+        ca.hset(kh, mapping={"title": f"valkey atomic slot doc {i}", "tag": "asm", "score": str(100 + i), "vec": vec})
         keys.append(kh)
         kj = f"{TAG}:jdoc:{i}"
-        c.execute_command(
+        ca.execute_command(
             "JSON.SET", kj, "$",
             f'{{"title":"valkey json slot doc {i}","cat":"asm","score":{200 + i},"items":[1,2,3]}}',
         )
         keys.append(kj)
+    # 5 static docs on Node B's own slot so scatter-gather ALWAYS merges both A and B!
+    for i in range(5):
+        cb.hset(f"{b_tag}:hdoc:{i}", mapping={"title": f"node b doc {i}", "tag": "asm", "score": str(500 + i), "vec": vec})
+        cb.execute_command(
+            "JSON.SET", f"{b_tag}:jdoc:{i}", "$",
+            f'{{"title":"node b json {i}","cat":"asm","score":{600 + i},"items":[9]}}',
+        )
 
-    # 4. gemini-bitmap (multi-chunk RB.LOADCHUNK across 64-bit containers)
+    # 3b. SKIPINITIALSCAN indexes (HASH and JSON) with pre-existing :old and post-create :new
+    k_skiph_old = f"{TAG}:skiph:old"
+    k_skiph_new = f"{TAG}:skiph:new"
+    k_skipj_old = f"{TAG}:skipj:old"
+    k_skipj_new = f"{TAG}:skipj:new"
+    ca.hset(k_skiph_old, mapping={"title": "preexisting hash", "tag": "skip"})
+    ca.execute_command("JSON.SET", k_skipj_old, "$", '{"title":"preexisting json","cat":"skip"}')
+    ca.execute_command(
+        "FT.CREATE", "idx_skip_hash", "ON", "HASH", "PREFIX", "1", f"{TAG}:skiph:", "SKIPINITIALSCAN",
+        "SCHEMA", "title", "TEXT", "tag", "TAG",
+    )
+    ca.execute_command(
+        "FT.CREATE", "idx_skip_json", "ON", "JSON", "PREFIX", "1", f"{TAG}:skipj:", "SKIPINITIALSCAN",
+        "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+    )
+    ca.hset(k_skiph_new, mapping={"title": "indexed hash", "tag": "skip"})
+    ca.execute_command("JSON.SET", k_skipj_new, "$", '{"title":"indexed json","cat":"skip"}')
+    keys.extend([k_skiph_old, k_skiph_new, k_skipj_old, k_skipj_new])
+    meta.update({
+        "skiph_old": k_skiph_old,
+        "skiph_new": k_skiph_new,
+        "skipj_old": k_skipj_old,
+        "skipj_new": k_skipj_new,
+    })
+
+    # 3c. FT.SUG* autocomplete dictionary stored as real GmSugDict key in slot(TAG)
+    k_sug = f"{TAG}:sug"
+    ca.execute_command("FT.SUGADD", k_sug, "hello", "5", "PAYLOAD", "p_hello")
+    ca.execute_command("FT.SUGADD", k_sug, "help", "3", "PAYLOAD", "p_help")
+    meta["sug_key"] = k_sug
+    keys.append(k_sug)
+
+    # 4. gemini-bitmap (multi-chunk RB.LOADCHUNK with aof-chunk-bytes=4096)
     k_bm = f"{TAG}:bm"
     for hi in range(20):
         base = (hi << 32) | (hi * 100000)
         vals = [str(base + j * 3) for j in range(1500)]
-        c.execute_command("RB.ADD", k_bm, *vals)
+        ca.execute_command("RB.ADD", k_bm, *vals)
+    meta["bm_key"] = k_bm
     keys.append(k_bm)
 
-    # 5. gemini-timeseries (source + compaction destination + label inverted index)
+    # 5. gemini-timeseries (source with >4 KiB labels to force Header + MetaAppend + Data chunks!)
     k_ts_src = f"{TAG}:ts:src"
     k_ts_dst = f"{TAG}:ts:dst"
-    c.execute_command("TS.CREATE", k_ts_src, "LABELS", "metric", "cpu", "host", "node1", "suite", "asm9")
-    c.execute_command("TS.CREATE", k_ts_dst, "LABELS", "metric", "cpu_avg", "host", "node1", "suite", "asm9")
-    c.execute_command("TS.CREATERULE", k_ts_src, k_ts_dst, "AGGREGATION", "avg", "60000")
+    extra_labels: list[str] = []
+    for li in range(120):
+        extra_labels.extend([f"lbl_{li:03d}", f"val_{li:03d}_" + ("x" * 24)])
+    ca.execute_command(
+        "TS.CREATE", k_ts_src, "LABELS", "metric", "cpu", "host", "node1", "suite", "asm9", *extra_labels
+    )
+    ca.execute_command("TS.CREATE", k_ts_dst, "LABELS", "metric", "cpu_avg", "host", "node1", "suite", "asm9")
+    ca.execute_command("TS.CREATERULE", k_ts_src, k_ts_dst, "AGGREGATION", "avg", "60000")
     for i in range(500):
-        c.execute_command("TS.ADD", k_ts_src, str(100000 + i * 1000), str(20.0 + (i % 17) * 0.5))
+        ca.execute_command("TS.ADD", k_ts_src, str(100000 + i * 1000), str(20.0 + (i % 17) * 0.5))
+    meta["ts_src"] = k_ts_src
+    meta["ts_dst"] = k_ts_dst
     keys.extend([k_ts_src, k_ts_dst])
 
     # 6. gemini-graph (multi-chunk G.LOADCHUNK > 64 KiB)
     k_g = f"{TAG}:graph"
     big_note = "g" * 600
     for i in range(180):
-        c.execute_command("G.NODE.SET", k_g, f"n{i}", "LABELS", "1", "Person", "STRING_PROPS", "1", "note", big_note)
+        ca.execute_command("G.NODE.SET", k_g, f"n{i}", "LABELS", "1", "Person", "STRING_PROPS", "1", "note", big_note)
         if i > 0:
-            c.execute_command("G.EDGE.ADD", k_g, f"n{i - 1}", f"n{i}", "KNOWS", "VALID_FROM", str(1000 + i))
+            ca.execute_command("G.EDGE.ADD", k_g, f"n{i - 1}", f"n{i}", "KNOWS", "VALID_FROM", str(1000 + i))
     keys.append(k_g)
 
-    # 7. gemini-ratelimit (composite rules + multi-chunk >64 KiB active leases to exercise multi-chunk RL.LOADCHUNK)
+    # 7. gemini-ratelimit (composite rules + multi-chunk >64 KiB active leases)
     k_rl = f"{TAG}:rl"
-    c.execute_command(
+    ca.execute_command(
         "RL.CREATE", k_rl,
         "RULE", "rpm", "GCRA", "LIMIT", "100000", "PERIOD", "60000", "BURST", "10000",
         "RULE", "tpm", "TOKEN_BUCKET", "CAPACITY", "10000000", "REFILL", "10000000", "PERIOD", "60000", "MAX_DEBT", "100000",
         "RULE", "conc", "CONCURRENCY", "LIMIT", "2000", "DEFAULT_TTL", "60000",
     )
-    acq = c.execute_command(
+    acq = ca.execute_command(
         "RL.ACQUIRE", k_rl, "LEASE", "lease-asm-1", "TTL", "60000",
         "COST", "rpm", "1", "tpm", "500", "conc", "1",
     )
     acq_map = dict(zip(acq[0::2], acq[1::2]))
     assert acq_map.get(b"allowed") == 1, f"RL.ACQUIRE failed: {acq}"
-    # Add 1000 long-ID leases (~90 KiB serialized -> forces multi-chunk RL.LOADCHUNK > 64 KiB)
-    pipe = c.pipeline(transaction=False)
+    pipe = ca.pipeline(transaction=False)
     for i in range(1000):
         lid = f"lease-bulk-{i:04d}-" + ("L" * 64)
         pipe.execute_command("RL.ACQUIRE", k_rl, "LEASE", lid, "TTL", "60000", "COST", "conc", "1")
@@ -300,11 +461,11 @@ def populate_all_modules(c: redis.Redis) -> tuple[list[str], dict]:
     k_q = f"{TAG}:queue"
     payload = "p" * 1024
     for i in range(90):
-        c.execute_command("Q.ENQUEUE", k_q, f"{payload}-{i}", "ID", f"bulk-{i}", "PRIORITY", str(i % 5))
-    c.execute_command("Q.ENQUEUE", k_q, "delayed-job", "ID", "job-delayed", "DELAY", "60000")
-    c.execute_command("Q.ENQUEUE", k_q, "parent-job", "ID", "job-parent", "PRIORITY", "100")
-    c.execute_command("Q.ENQUEUE", k_q, "child-job", "ID", "job-child", "DEPENDS_ON", "1", "job-parent")
-    deq = c.execute_command("Q.DEQUEUE", k_q, "COUNT", "1", "LEASE_TTL", "60000")
+        ca.execute_command("Q.ENQUEUE", k_q, f"{payload}-{i}", "ID", f"bulk-{i}", "PRIORITY", str(i % 5))
+    ca.execute_command("Q.ENQUEUE", k_q, "delayed-job", "ID", "job-delayed", "DELAY", "60000")
+    ca.execute_command("Q.ENQUEUE", k_q, "parent-job", "ID", "job-parent", "PRIORITY", "100")
+    ca.execute_command("Q.ENQUEUE", k_q, "child-job", "ID", "job-child", "DEPENDS_ON", "1", "job-parent")
+    deq = ca.execute_command("Q.DEQUEUE", k_q, "COUNT", "1", "LEASE_TTL", "60000")
     assert deq and len(deq) == 1, f"Q.DEQUEUE failed: {deq}"
     job_entry = deq[0]
     if isinstance(job_entry, dict):
@@ -318,10 +479,10 @@ def populate_all_modules(c: redis.Redis) -> tuple[list[str], dict]:
 
     # 9. gemini-crdt (counter + multi-chunk OR-Set > 64 KiB)
     k_crdt_c = f"{TAG}:crdt:cnt"
-    c.execute_command("CRDT.COUNTER.INCRBY", k_crdt_c, "42")
+    ca.execute_command("CRDT.COUNTER.INCRBY", k_crdt_c, "42")
     k_crdt_s = f"{TAG}:crdt:set"
     for start in range(0, 3000, 500):
-        c.execute_command("CRDT.SET.ADD", k_crdt_s, *[f"member-{j:05d}" for j in range(start, start + 500)])
+        ca.execute_command("CRDT.SET.ADD", k_crdt_s, *[f"member-{j:05d}" for j in range(start, start + 500)])
     meta["crdt_set"] = k_crdt_s
     keys.extend([k_crdt_c, k_crdt_s])
 
@@ -334,6 +495,10 @@ def record_digests(c: redis.Redis, keys: list[str]) -> dict[str, bytes]:
         d = c.execute_command("DEBUG", "DIGEST-VALUE", k)
         out[k] = d[0] if isinstance(d, list) else d
     return out
+
+
+def decode_sug_list(res) -> list[str]:
+    return [x.decode() if isinstance(x, bytes) else str(x) for x in res]
 
 
 def main() -> None:
@@ -356,7 +521,7 @@ def main() -> None:
     clients = []
     try:
         aof_flags = ["--appendonly", "yes", "--aof-use-rdb-preamble", "no"]
-        cmd_a = build_node_cmd(pa, dir_a, mod_paths)
+        cmd_a = build_node_cmd(pa, dir_a, mod_paths, aof_flags)
         cmd_b = build_node_cmd(pb, dir_b, mod_paths, aof_flags)
         cmd_b2 = build_node_cmd(pb2, dir_b2, mod_paths, aof_flags)
 
@@ -376,10 +541,16 @@ def main() -> None:
         print(f"Server: Valkey {ver}, loaded {len(mod_paths)} modules on 3 nodes (A={pa}, B={pb}, B2={pb2})")
         assert ver.startswith("9."), f"Expected Valkey 9.x, got {ver}"
 
-        # Form cluster: A owns 0-16383, B owns none, B2 replicates B
+        # Form true multi-master cluster: A owns 8192-16383 (contains {asm9}=13362), B owns 0-8191, B2 replicates B
+        slot = key_slot(TAG)
+        assert 8192 <= slot <= 16383, f"Expected {TAG} slot in [8192,16383], got {slot}"
+        b_tag, b_slot = pick_tag_in_range("bown", 0, 8191)
+        abort_tag, abort_slot = pick_tag_in_range("abort", 8192, 16383, exclude={slot})
+
         ca.execute_command("CLUSTER", "MEET", "127.0.0.1", str(pb), str(bus_port(pb)))
         ca.execute_command("CLUSTER", "MEET", "127.0.0.1", str(pb2), str(bus_port(pb2)))
-        ca.execute_command("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+        ca.execute_command("CLUSTER", "ADDSLOTSRANGE", "8192", "16383")
+        cb.execute_command("CLUSTER", "ADDSLOTSRANGE", "0", "8191")
         wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
 
         a_id = ca.execute_command("CLUSTER", "MYID").decode()
@@ -387,29 +558,35 @@ def main() -> None:
         cb2.execute_command("CLUSTER", "REPLICATE", b_id)
         wait_replica_synced(cb, cb2)
 
-        # Populate all 9 modules in slot(TAG)
-        slot = key_slot(TAG)
-        keys, meta = populate_all_modules(ca)
+        # Populate all 9 modules in slot(TAG) + 5 static docs in b_slot on B
+        keys, meta = populate_all_modules(ca, cb, b_tag)
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             idxs = {x.decode() if isinstance(x, bytes) else x for x in cb.execute_command("FT._LIST")}
-            if {"idx_asm_hash", "idx_asm_json"}.issubset(idxs):
+            if {"idx_asm_hash", "idx_asm_json", "idx_skip_hash", "idx_skip_json"}.issubset(idxs):
                 break
             time.sleep(0.1)
         else:
             raise AssertionError("Search index DDL did not replicate to node B")
 
-        assert wait_search_docs(ca, "idx_asm_hash", "@tag:{asm}", 15) == 15
-        assert wait_search_docs(ca, "idx_asm_json", "@cat:{asm}", 15) == 15
-        assert aggregate_count(ca, "idx_asm_hash", "@tag:{asm}") == 15
-        assert aggregate_count(ca, "idx_asm_json", "@cat:{asm}") == 15
+        assert wait_search_docs(ca, "idx_asm_hash", "@tag:{asm}", 45) == 45
+        assert wait_search_docs(ca, "idx_asm_json", "@cat:{asm}", 45) == 45
+        assert aggregate_count(ca, "idx_asm_hash", "@tag:{asm}") == 45
+        assert aggregate_count(ca, "idx_asm_json", "@cat:{asm}") == 45
+        assert wait_search_docs(ca, "idx_skip_hash", "@tag:{skip}", 1) == 1
+        assert wait_search_docs(ca, "idx_skip_json", "@cat:{skip}", 1) == 1
+        assert ca.execute_command("FT.SUGLEN", meta["sug_key"]) == 2
+        assert cb.execute_command("FT.SUGLEN", meta["sug_key"]) == 2
         ts_before = ca.execute_command("TS.MRANGE", "-", "+", "FILTER", "suite=asm9")
         assert len(ts_before) == 2, f"Expected 2 TS series before migration, got {len(ts_before)}"
-        print(f"Populated {len(keys)} keys across all 9 modules in slot {slot}")
+        print(f"Populated {len(keys)} keys in slot {slot} on A (+10 docs in slot {b_slot} on B)")
 
-        # 1. Prevent pause on source A, start CLUSTER MIGRATESLOTS, wait for snapshot to land on B,
-        #    verify ZERO double-counting in Search/Aggregate, stream live writes on A, then allow handoff!
+        # Stage 1: Hold PREVENT-PAUSE 1 on A, verify snapshot arrival, zero Search double-counting,
+        #          TimeSeries hidden on target B, live streaming writes, then hammer concurrent
+        #          FT.SEARCH / FT.AGGREGATE across PREVENT-PAUSE 0 cutover!
         ca.execute_command("DEBUG", "SLOTMIGRATION", "PREVENT-PAUSE", "1")
+        stress_stop = threading.Event()
+        stress_stats = None
         try:
             reply = ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b_id)
             assert reply in (b"OK", "OK"), f"Unexpected MIGRATESLOTS reply: {reply}"
@@ -422,23 +599,43 @@ def main() -> None:
             else:
                 raise AssertionError("Snapshot keys did not arrive on B while source pause was prevented")
 
-            # While B holds all importing keys BEFORE ownership cutover: zero double-counting!
+            # While B holds all importing keys BEFORE ownership cutover:
+            # 1a. Zero Search/Aggregate double-counting on A and B
             for node_name, cli in (("A", ca), ("B", cb)):
-                h_cnt = int(cli.execute_command("FT.SEARCH", "idx_asm_hash", "@tag:{asm}", "LIMIT", "0", "0")[0])
-                j_cnt = int(cli.execute_command("FT.SEARCH", "idx_asm_json", "@cat:{asm}", "LIMIT", "0", "0")[0])
-                h_agg = aggregate_count(cli, "idx_asm_hash", "@tag:{asm}")
-                j_agg = aggregate_count(cli, "idx_asm_json", "@cat:{asm}")
-                assert h_cnt == 15, f"Double-count on {node_name} hash FT.SEARCH during import: {h_cnt}"
-                assert j_cnt == 15, f"Double-count on {node_name} json FT.SEARCH during import: {j_cnt}"
-                assert h_agg == 15, f"Double-count on {node_name} hash FT.AGGREGATE during import: {h_agg}"
-                assert j_agg == 15, f"Double-count on {node_name} json FT.AGGREGATE during import: {j_agg}"
+                assert int(cli.execute_command("FT.SEARCH", "idx_asm_hash", "@tag:{asm}", "LIMIT", "0", "0")[0]) == 45, f"{node_name} hash search"
+                assert int(cli.execute_command("FT.SEARCH", "idx_asm_json", "@cat:{asm}", "LIMIT", "0", "0")[0]) == 45, f"{node_name} json search"
+                assert aggregate_count(cli, "idx_asm_hash", "@tag:{asm}") == 45, f"{node_name} hash agg"
+                assert aggregate_count(cli, "idx_asm_json", "@cat:{asm}") == 45, f"{node_name} json agg"
+                assert int(cli.execute_command("FT.SEARCH", "idx_skip_hash", "@tag:{skip}", "LIMIT", "0", "0")[0]) == 1
+                assert int(cli.execute_command("FT.SEARCH", "idx_skip_json", "@cat:{skip}", "LIMIT", "0", "0")[0]) == 1
 
-            # Perform live streaming writes on A while A is unpaused and streaming to B
-            kh_live = f"{TAG}:hdoc:15"
-            kj_live = f"{TAG}:jdoc:15"
+            # 1b. TimeSeries MUST NOT expose importing-slot series on target B before cutover!
+            assert cb.execute_command("TS.QUERYINDEX", "suite=asm9") == [], "TS.QUERYINDEX leaked importing series on B"
+            assert cb.execute_command("TS.MGET", "FILTER", "suite=asm9") == [], "TS.MGET leaked importing series on B"
+            assert cb.execute_command("TS.MRANGE", "-", "+", "FILTER", "suite=asm9") == [], "TS.MRANGE leaked importing series on B"
+
+            # 1c. Live streaming writes on A while streaming to B
+            kh_live = f"{TAG}:hdoc:40"
+            kj_live = f"{TAG}:jdoc:40"
+            k_skiph_stream = f"{TAG}:skiph:stream"
+            k_skipj_stream = f"{TAG}:skipj:stream"
+            k_ts_live = f"{TAG}:ts:live"
             ca.hset(kh_live, mapping={"title": "valkey live stream hash", "tag": "asm", "score": "199", "vec": meta["vec"]})
             ca.execute_command("JSON.SET", kj_live, "$", '{"title":"valkey live stream json","cat":"asm","score":299,"items":[4]}')
-            keys.extend([kh_live, kj_live])
+            ca.hset(k_skiph_stream, mapping={"title": "streamed skip hash", "tag": "skip"})
+            ca.execute_command("JSON.SET", k_skipj_stream, "$", '{"title":"streamed skip json","cat":"skip"}')
+            ca.execute_command("FT.SUGADD", meta["sug_key"], "hero", "7", "PAYLOAD", "p_hero")
+            ca.execute_command("TS.CREATE", k_ts_live, "LABELS", "suite", "asm9", "metric", "live")
+            ca.execute_command("TS.ADD", k_ts_live, "1000", "42.0")
+            ca.execute_command("TS.ALTER", k_ts_live, "LABELS", "suite", "asm9", "metric", "live_alt")
+            # Rapidly update Queue 50 times during streaming to exercise deduplicated deferred tracking
+            for qi in range(50):
+                ca.execute_command("Q.ENQUEUE", meta["q_key"], f"stream-job-{qi}", "ID", f"stream-q-{qi}")
+
+            keys.extend([kh_live, kj_live, k_skiph_stream, k_skipj_stream, k_ts_live])
+            meta["skiph_stream"] = k_skiph_stream
+            meta["skipj_stream"] = k_skipj_stream
+
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline:
                 if cb.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot) == len(keys):
@@ -447,44 +644,76 @@ def main() -> None:
             else:
                 raise AssertionError("Live streamed keys did not arrive on B during streaming phase")
 
-            # Still zero double-counting after live streaming writes landed on both A and B!
+            # Verify live writes visible on A, still zero double-counting, and TS STILL hidden on B!
             for node_name, cli in (("A", ca), ("B", cb)):
-                h_cnt = int(cli.execute_command("FT.SEARCH", "idx_asm_hash", "@tag:{asm}", "LIMIT", "0", "0")[0])
-                j_cnt = int(cli.execute_command("FT.SEARCH", "idx_asm_json", "@cat:{asm}", "LIMIT", "0", "0")[0])
-                assert h_cnt == 16, f"Double-count after live stream on {node_name} hash: {h_cnt}"
-                assert j_cnt == 16, f"Double-count after live stream on {node_name} json: {j_cnt}"
+                assert int(cli.execute_command("FT.SEARCH", "idx_asm_hash", "@tag:{asm}", "LIMIT", "0", "0")[0]) == 46
+                assert int(cli.execute_command("FT.SEARCH", "idx_asm_json", "@cat:{asm}", "LIMIT", "0", "0")[0]) == 46
+                assert int(cli.execute_command("FT.SEARCH", "idx_skip_hash", "@tag:{skip}", "LIMIT", "0", "0")[0]) == 2
+                assert int(cli.execute_command("FT.SEARCH", "idx_skip_json", "@cat:{skip}", "LIMIT", "0", "0")[0]) == 2
+            assert len(ca.execute_command("TS.QUERYINDEX", "suite=asm9")) == 3
+            assert cb.execute_command("TS.QUERYINDEX", "suite=asm9") == [], "TS.QUERYINDEX leaked live streamed series on B"
+            assert cb.execute_command("TS.MGET", "FILTER", "suite=asm9") == [], "TS.MGET leaked live streamed series on B"
+            assert cb.execute_command("TS.MRANGE", "-", "+", "FILTER", "suite=asm9") == [], "TS.MRANGE leaked live streamed series on B"
 
             digests_before = record_digests(ca, keys)
+
+            # Start concurrent Search & Aggregate stress across A and B BEFORE releasing PREVENT-PAUSE!
+            stress_stats = run_cutover_query_stress([pa, pb], stress_stop, 46, "idx_asm_hash", "idx_asm_json")
+            time.sleep(0.1)
         finally:
             ca.execute_command("DEBUG", "SLOTMIGRATION", "PREVENT-PAUSE", "0")
-        deadline = time.monotonic() + 60.0
-        while time.monotonic() < deadline:
-            if (
-                slot_owner(cb, slot) == b_id
-                and slot_owner(ca, slot) == b_id
-                and cb.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot) == len(keys)
-            ):
-                break
-            time.sleep(0.1)
-        else:
-            raise AssertionError(
-                f"Migration did not complete: A={ca.execute_command('CLUSTER', 'GETSLOTMIGRATIONS')} "
-                f"B={cb.execute_command('CLUSTER', 'GETSLOTMIGRATIONS')}"
-            )
-        print("PASS [1/7]: Zero Search/Aggregate double-counting during import & live streaming writes preserved")
 
-        # 2. Verify exact digests on B (including multi-chunk RL, Graph, Queue, Bitmap, CRDT)
+        wait_migration_complete(ca, cb, slot, b_id, len(keys))
+        time.sleep(0.3)
+        stop_cutover_query_stress(stress_stats, stress_stop)
+        assert stress_stats["queries"] >= 50, f"Too few cutover stress queries: {stress_stats['queries']}"
+        assert not stress_stats["mismatches"], f"Cutover over/under-count detected (A->B): {stress_stats['mismatches'][:10]}"
+        assert not stress_stats["errors"], f"Cutover query errors (A->B): {stress_stats['errors'][:10]}"
+        print(
+            f"PASS [1/8]: Streaming visibility + A->B cutover stress ({stress_stats['queries']} concurrent "
+            f"Search/Aggregate queries, 0 over/under-counts, 0 errors; TS hidden before cutover)"
+        )
+
+        # Stage 2: Verify exact digests on B AND strict RESP AOF chunk assertions (CRDT, Bitmap, TimeSeries)
         digests_b = record_digests(cb, keys)
         for k in keys:
             assert digests_b[k] == digests_before[k], f"Digest mismatch on B for {k}: {digests_b[k]} != {digests_before[k]}"
-        # Verify CRDT.LOADCHUNK was NOT double-emitted into target B's AOF (P1-1 regression check)
-        crdt_info = cb.execute_command("CRDT.INFO", meta["crdt_set"])
-        crdt_map = dict(zip(crdt_info[0::2], crdt_info[1::2]))
-        crdt_aof_chunks = count_aof_cmd(dir_b, "CRDT.LOADCHUNK", meta["crdt_set"])
-        assert 2 <= crdt_aof_chunks <= 6, f"Unexpected CRDT.LOADCHUNK count in target AOF (double-write?): {crdt_aof_chunks} (mem={crdt_map})"
-        print(f"PASS [2/7]: All {len(keys)} keys migrated to B with exact digests (CRDT AOF chunks={crdt_aof_chunks}, no dup)")
 
-        # 3. Verify replica B2 received identical digests AND survives pure-command AOF reload (P0-1 regression check)
+        aof_cmds = parse_resp_aof(dir_b)
+        crdt_chunks = [
+            (int(cmd[2]), int(cmd[3]))
+            for cmd in aof_cmds
+            if len(cmd) >= 5 and cmd[0].upper() == b"CRDT.LOADCHUNK" and cmd[1].decode() == meta["crdt_set"]
+        ]
+        assert crdt_chunks, "No CRDT.LOADCHUNK found in target B AOF"
+        crdt_total = crdt_chunks[0][1]
+        assert crdt_total >= 2, f"Expected multi-chunk CRDT.LOADCHUNK (>=2), got total={crdt_total}"
+        assert all(tot == crdt_total for _, tot in crdt_chunks), f"Inconsistent CRDT totals: {crdt_chunks}"
+        assert [idx for idx, _ in crdt_chunks] == list(range(crdt_total)), (
+            f"CRDT.LOADCHUNK index sequence mismatch (dup/missing?): {crdt_chunks}"
+        )
+
+        rb_chunks = [
+            cmd for cmd in aof_cmds
+            if len(cmd) >= 3 and cmd[0].upper() == b"RB.LOADCHUNK" and cmd[1].decode() == meta["bm_key"]
+        ]
+        assert len(rb_chunks) >= 2, f"Expected >=2 RB.LOADCHUNK chunks in target B AOF, got {len(rb_chunks)}"
+
+        ts_kinds = []
+        for cmd in aof_cmds:
+            if len(cmd) >= 3 and cmd[0].upper() == b"TS.LOADCHUNK" and cmd[1].decode() == meta["ts_src"]:
+                payload_b = cmd[2]
+                assert len(payload_b) >= 6 and payload_b[:4] == b"GMTS", f"Invalid TS.LOADCHUNK magic: {payload_b[:8]!r}"
+                ts_kinds.append(payload_b[5])
+        assert {0, 1, 2}.issubset(set(ts_kinds)), (
+            f"Expected TS.LOADCHUNK kinds Header(0), Data(1), AND MetaAppend(2) in target AOF, got {ts_kinds}"
+        )
+        print(
+            f"PASS [2/8]: All {len(keys)} keys migrated to B with exact digests "
+            f"(CRDT={crdt_total} exact chunks, RB={len(rb_chunks)} chunks, TS kinds={sorted(set(ts_kinds))})"
+        )
+
+        # Stage 3: Verify replica B2 received identical digests AND survives pure-command AOF reload
         wait_replica_synced(cb, cb2)
         cb2.execute_command("READONLY")
         digests_b2 = record_digests(cb2, keys)
@@ -506,43 +735,52 @@ def main() -> None:
         digests_b2_aof = record_digests(cb2, keys)
         for k in keys:
             assert digests_b2_aof[k] == digests_before[k], f"Replica B2 AOF reload mismatch for {k}"
-        print("PASS [3/7]: Target replica B2 synced AND survived pure-command AOF reload (including multi-chunk RL)")
+        print("PASS [3/8]: Target replica B2 synced AND survived pure-command AOF reload")
 
-        # 4. Verify source A cleaned up slot keys and secondary indexes (Search & TimeSeries)
+        # Stage 4: Source A cleaned up slot keys & secondary indexes; B has exact Search/SKIPINITIALSCAN/TS/SUG
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if ca.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot) == 0:
                 break
             time.sleep(0.05)
         assert ca.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot) == 0
-        assert wait_search_docs(cb, "idx_asm_hash", "@tag:{asm}", 16) == 16
-        assert wait_search_docs(cb, "idx_asm_json", "@cat:{asm}", 16) == 16
-        assert wait_search_docs(ca, "idx_asm_hash", "@tag:{asm}", 16) == 16
-        assert wait_search_docs(ca, "idx_asm_json", "@cat:{asm}", 16) == 16
-        assert aggregate_count(ca, "idx_asm_hash", "@tag:{asm}") == 16
-        assert aggregate_count(ca, "idx_asm_json", "@cat:{asm}") == 16
-        ts_a = ca.execute_command("TS.MRANGE", "-", "+", "FILTER", "suite=asm9")
-        ts_b = cb.execute_command("TS.MRANGE", "-", "+", "FILTER", "suite=asm9")
-        assert len(ts_a) == 0, f"Source A still has TS label index entries after export: {len(ts_a)}"
-        assert len(ts_b) == 2, f"Target B missing TS label index entries after import: {len(ts_b)}"
-        print("PASS [4/7]: Source A cleaned up keys & Search/TimeSeries secondary indexes; B indexes complete (16/16)")
+        for cli in (ca, cb):
+            assert wait_search_docs(cli, "idx_asm_hash", "@tag:{asm}", 46) == 46
+            assert wait_search_docs(cli, "idx_asm_json", "@cat:{asm}", 46) == 46
+            assert aggregate_count(cli, "idx_asm_hash", "@tag:{asm}") == 46
+            assert aggregate_count(cli, "idx_asm_json", "@cat:{asm}") == 46
+            # SKIPINITIALSCAN: ONLY :new and :stream must match (NEVER :old!)
+            assert wait_search_docs(cli, "idx_skip_hash", "@tag:{skip}", 2) == 2
+            assert wait_search_docs(cli, "idx_skip_json", "@cat:{skip}", 2) == 2
+            assert cli.execute_command("FT.SUGLEN", meta["sug_key"]) == 3
+            sugs = decode_sug_list(cli.execute_command("FT.SUGGET", meta["sug_key"], "he", "WITHPAYLOADS"))
+            assert sugs == ["hero", "p_hero", "hello", "p_hello", "help", "p_help"], f"Unexpected FT.SUGGET: {sugs}"
+        assert len(ca.execute_command("TS.QUERYINDEX", "suite=asm9")) == 0
+        assert len(ca.execute_command("TS.MRANGE", "-", "+", "FILTER", "suite=asm9")) == 0
+        assert len(cb.execute_command("TS.QUERYINDEX", "suite=asm9")) == 3
+        assert len(cb.execute_command("TS.MGET", "FILTER", "suite=asm9")) == 3
+        assert len(cb.execute_command("TS.MRANGE", "-", "+", "FILTER", "suite=asm9")) == 3
+        print("PASS [4/8]: Source A cleaned up; B has exact Search (46/46), SKIPINITIALSCAN (2/2), TS (3/3), FT.SUG* (3/3)")
 
-        # 5. Verify post-migration stateful operations on B (RL.SETTLE, Q.ACK, CRDT write, TS new compaction bucket)
+        # Stage 5: Post-migration stateful operations on B (RL.SETTLE, Q.ACK, CRDT write, TS compaction, FT.SUG* mutations)
         settle = cb.execute_command("RL.SETTLE", meta["rl_key"], "lease-asm-1", "ACTUAL", "tpm", "300")
         settle_map = dict(zip(settle[0::2], settle[1::2])) if isinstance(settle, list) else settle
-        assert settle_map.get(b"settled", settle_map.get("settled")) == 1, f"RL.SETTLE after migration failed: {settle}"
+        assert settle_map.get(b"settled", settle_map.get("settled")) == 1, f"RL.SETTLE failed: {settle}"
         ack = cb.execute_command("Q.ACK", meta["q_key"], meta["q_job_id"], "LEASE", meta["q_lease_id"])
         ack_map = dict(zip(ack[0::2], ack[1::2])) if isinstance(ack, list) else ack
-        assert ack_map.get(b"ok", ack_map.get("ok")) == 1 and ack_map.get(b"unblocked_ready", ack_map.get("unblocked_ready")) == 1, f"Q.ACK after migration failed: {ack}"
+        assert ack_map.get(b"ok", ack_map.get("ok")) == 1 and ack_map.get(b"unblocked_ready", ack_map.get("unblocked_ready")) == 1, f"Q.ACK failed: {ack}"
         assert cb.execute_command("CRDT.SET.ADD", meta["crdt_set"], "post-asm-member") == 1
-        pre_dst_pts = cb.execute_command("TS.RANGE", f"{TAG}:ts:dst", "-", "+")
-        cb.execute_command("TS.ADD", f"{TAG}:ts:src", "700000", "99.0")
-        cb.execute_command("TS.ADD", f"{TAG}:ts:src", "760000", "101.0")
-        post_dst_pts = cb.execute_command("TS.RANGE", f"{TAG}:ts:dst", "-", "+")
-        assert len(post_dst_pts) > len(pre_dst_pts), f"TS compaction rule did not emit new bucket: {len(pre_dst_pts)} -> {len(post_dst_pts)}"
-        print("PASS [5/7]: Post-migration RL.SETTLE, Q.ACK (DAG unblocked), CRDT write & new TS compaction bucket succeeded")
+        pre_dst_pts = cb.execute_command("TS.RANGE", meta["ts_dst"], "-", "+")
+        cb.execute_command("TS.ADD", meta["ts_src"], "700000", "99.0")
+        cb.execute_command("TS.ADD", meta["ts_src"], "760000", "101.0")
+        post_dst_pts = cb.execute_command("TS.RANGE", meta["ts_dst"], "-", "+")
+        assert len(post_dst_pts) > len(pre_dst_pts), f"TS compaction rule failed: {len(pre_dst_pts)} -> {len(post_dst_pts)}"
+        # Mutate FT.SUG* on B before B->A round-trip
+        assert cb.execute_command("FT.SUGDEL", meta["sug_key"], "help") == 1
+        assert cb.execute_command("FT.SUGADD", meta["sug_key"], "helium", "9", "PAYLOAD", "p_helium") == 3
+        print("PASS [5/8]: Post-migration RL.SETTLE, Q.ACK, CRDT, TS compaction & FT.SUG* mutations succeeded on B")
 
-        # 6. Verify AOF persistence on target primary B (restart B from pure command AOF)
+        # Stage 6: Verify target primary B pure-command AOF reload, then B->A round-trip migration with cutover stress!
         digests_pre_restart = record_digests(cb, keys)
         cb.close()
         clients.remove(cb)
@@ -558,14 +796,100 @@ def main() -> None:
         digests_post_aof = record_digests(cb, keys)
         for k in keys:
             assert digests_post_aof[k] == digests_pre_restart[k], f"AOF reload mismatch on B for {k}"
-        assert wait_search_docs(cb, "idx_asm_hash", "@tag:{asm}", 16) == 16
-        assert wait_search_docs(cb, "idx_asm_json", "@cat:{asm}", 16) == 16
-        print("PASS [6/7]: Target primary B survived pure-command AOF reload with identical digests & search indexes")
+        assert wait_search_docs(cb, "idx_asm_hash", "@tag:{asm}", 46) == 46
+        assert wait_search_docs(cb, "idx_asm_json", "@cat:{asm}", 46) == 46
+        assert wait_search_docs(cb, "idx_skip_hash", "@tag:{skip}", 2) == 2
+        assert wait_search_docs(cb, "idx_skip_json", "@cat:{skip}", 2) == 2
 
-        # 7. Verify cancelled migration (after confirming keys arrived on B) leaves source intact & target clean
-        abort_tag = "{abort9}"
-        abort_slot = key_slot(abort_tag)
-        assert abort_slot != slot
+        # Round-trip migrate slot B -> A with concurrent Search/Aggregate stress!
+        rt_stop = threading.Event()
+        rt_stats = run_cutover_query_stress([pa, pb], rt_stop, 46, "idx_asm_hash", "idx_asm_json")
+        time.sleep(0.05)
+        reply_rt = cb.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id)
+        assert reply_rt in (b"OK", "OK"), f"Unexpected B->A MIGRATESLOTS reply: {reply_rt}"
+        wait_migration_complete(cb, ca, slot, a_id, len(keys))
+        time.sleep(0.3)
+        stop_cutover_query_stress(rt_stats, rt_stop)
+        assert not rt_stats["mismatches"], f"B->A cutover over/under-count detected: {rt_stats['mismatches'][:10]}"
+        assert not rt_stats["errors"], f"B->A cutover query errors: {rt_stats['errors'][:10]}"
+
+        # Verify FT.SUG* reflects B's mutations (NOT stale A pre-migration dict!)
+        for cli in (ca, cb):
+            assert cli.execute_command("FT.SUGLEN", meta["sug_key"]) == 3
+            sugs_rt = decode_sug_list(cli.execute_command("FT.SUGGET", meta["sug_key"], "he", "WITHPAYLOADS"))
+            assert sugs_rt == ["helium", "p_helium", "hero", "p_hero", "hello", "p_hello"], (
+                f"Stale FT.SUGGET after B->A round-trip: {sugs_rt}"
+            )
+        # Verify SKIPINITIALSCAN preserved across B->A AND FT.DROPINDEX DD does NOT delete :old!
+        assert wait_search_docs(ca, "idx_skip_hash", "@tag:{skip}", 2) == 2
+        assert wait_search_docs(ca, "idx_skip_json", "@cat:{skip}", 2) == 2
+        ca.execute_command("FT.DROPINDEX", "idx_skip_hash", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_skip_json", "DD")
+        assert ca.exists(meta["skiph_old"]) == 1, "FT.DROPINDEX DD wrongly deleted unindexed :old HASH key!"
+        assert ca.exists(meta["skipj_old"]) == 1, "FT.DROPINDEX DD wrongly deleted unindexed :old JSON key!"
+        assert ca.exists(meta["skiph_new"]) == 0, "FT.DROPINDEX DD failed to delete :new HASH key"
+        assert ca.exists(meta["skiph_stream"]) == 0, "FT.DROPINDEX DD failed to delete :stream HASH key"
+        assert ca.exists(meta["skipj_new"]) == 0, "FT.DROPINDEX DD failed to delete :new JSON key"
+        assert ca.exists(meta["skipj_stream"]) == 0, "FT.DROPINDEX DD failed to delete :stream JSON key"
+        print(
+            f"PASS [6/8]: B AOF reload + B->A round-trip ({rt_stats['queries']} queries, 0 mismatches), "
+            f"FT.SUG* non-stale & SKIPINITIALSCAN FT.DROPINDEX DD preserved :old"
+        )
+
+        # Stage 7: Cold-start pure-command incremental AOF reload of Search DDL with ZERO peers online!
+        # Stop ALL nodes simultaneously so no peer is reachable when A and B replay incremental AOF.
+        for cli in (ca, cb, cb2):
+            cli.close()
+        clients.clear()
+        for pr in list(procs):
+            stop_node(pr)
+        procs.clear()
+
+        # Truncate old log markers by recording current log lengths before cold start
+        log_a_path = os.path.join(dir_a, "server.log")
+        log_b_path = os.path.join(dir_b, "server.log")
+        log_a_off = os.path.getsize(log_a_path) if os.path.exists(log_a_path) else 0
+        log_b_off = os.path.getsize(log_b_path) if os.path.exists(log_b_path) else 0
+
+        # Start A alone first (zero peers online!) so A replays FT.CREATE from incremental AOF offline,
+        # then start B and B2!
+        proc_a = start_node(cmd_a, pa, dir_a)
+        procs.append(proc_a)
+        ca = node_client(host="127.0.0.1", port=pa, protocol=2)
+        clients.append(ca)
+        # Immediately verify A recovered indexes from incremental AOF BEFORE B even starts!
+        idxs_a_cold = {x.decode() if isinstance(x, bytes) else x for x in ca.execute_command("FT._LIST")}
+        assert {"idx_asm_hash", "idx_asm_json"}.issubset(idxs_a_cold), (
+            f"Node A lost Search indexes during cold incremental AOF load: {idxs_a_cold}"
+        )
+
+        proc_b = start_node(cmd_b, pb, dir_b)
+        procs.append(proc_b)
+        proc_b2 = start_node(cmd_b2, pb2, dir_b2)
+        procs.append(proc_b2)
+        cb = node_client(host="127.0.0.1", port=pb, protocol=2)
+        cb2 = node_client(host="127.0.0.1", port=pb2, protocol=2)
+        clients.extend([cb, cb2])
+        wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
+
+        idxs_b_cold = {x.decode() if isinstance(x, bytes) else x for x in cb.execute_command("FT._LIST")}
+        assert {"idx_asm_hash", "idx_asm_json"}.issubset(idxs_b_cold), (
+            f"Node B lost Search indexes during cold incremental AOF load: {idxs_b_cold}"
+        )
+        for label, lp, off in (("A", log_a_path, log_a_off), ("B", log_b_path, log_b_off)):
+            new_log = open(lp, "r", errors="replace").read()[off:]
+            assert "ERR cluster shard RPC endpoint not ready" not in new_log, (
+                f"Node {label} hit cluster RPC error during incremental AOF cold-start:\n{new_log}"
+            )
+            assert "Bad file format reading the append only file" not in new_log, (
+                f"Node {label} failed AOF cold-start:\n{new_log}"
+            )
+        assert wait_search_docs(ca, "idx_asm_hash", "@tag:{asm}", 46) == 46
+        assert wait_search_docs(cb, "idx_asm_json", "@cat:{asm}", 46) == 46
+        assert ca.execute_command("FT.SUGLEN", meta["sug_key"]) == 3
+        print("PASS [7/8]: Cold-start incremental AOF reload (zero peers online) recovered all Search indexes & FT.SUG*")
+
+        # Stage 8: Cancelled migration (verified post-arrival on B) leaves source intact & target clean
         ca.execute_command(
             "FT.CREATE", "idx_abort_hash", "ON", "HASH", "PREFIX", "1", f"{abort_tag}:hdoc:",
             "SCHEMA", "title", "TEXT", "tag", "TAG",
@@ -597,6 +921,13 @@ def main() -> None:
         for start in range(0, 2000, 500):
             ca.execute_command("CRDT.SET.ADD", ak_crdt, *[f"am-{j:04d}" for j in range(start, start + 500)])
         abort_keys.append(ak_crdt)
+        ak_ts = f"{abort_tag}:ts"
+        ca.execute_command("TS.CREATE", ak_ts, "LABELS", "suite", "abort9")
+        ca.execute_command("TS.ADD", ak_ts, "1000", "1.5")
+        abort_keys.append(ak_ts)
+        ak_sug = f"{abort_tag}:sug"
+        ca.execute_command("FT.SUGADD", ak_sug, "cancelword", "5")
+        abort_keys.append(ak_sug)
         for i in range(5):
             kh = f"{abort_tag}:hdoc:{i}"
             kj = f"{abort_tag}:jdoc:{i}"
@@ -611,7 +942,6 @@ def main() -> None:
         ca.execute_command("DEBUG", "SLOTMIGRATION", "PREVENT-PAUSE", "1")
         try:
             ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(abort_slot), str(abort_slot), "NODE", b_id)
-            # Poll until keys have actually arrived on B before cancelling!
             deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline:
                 if cb.execute_command("CLUSTER", "COUNTKEYSINSLOT", abort_slot) == len(abort_keys):
@@ -620,9 +950,10 @@ def main() -> None:
             else:
                 raise AssertionError("Abort-slot keys never reached B before cancel")
 
-            # Even while all abort_slot keys sit on B, Search must NOT double-count!
+            # While abort_slot keys sit on B: zero Search double-counting AND TimeSeries hidden on B!
             assert int(cb.execute_command("FT.SEARCH", "idx_abort_hash", "@tag:{ab}", "LIMIT", "0", "0")[0]) == 5
             assert int(cb.execute_command("FT.SEARCH", "idx_abort_json", "@cat:{ab}", "LIMIT", "0", "0")[0]) == 5
+            assert cb.execute_command("TS.QUERYINDEX", "suite=abort9") == []
 
             ca.execute_command("CLUSTER", "CANCELSLOTMIGRATIONS")
         finally:
@@ -636,10 +967,12 @@ def main() -> None:
         assert slot_owner(ca, abort_slot) == a_id
         assert slot_owner(cb, abort_slot) == a_id
         assert cb.execute_command("CLUSTER", "COUNTKEYSINSLOT", abort_slot) == 0
+        assert cb.execute_command("TS.QUERYINDEX", "suite=abort9") == []
         assert record_digests(ca, abort_keys) == abort_digests_before
         assert wait_search_docs(cb, "idx_abort_hash", "@tag:{ab}", 5) == 5
         assert wait_search_docs(cb, "idx_abort_json", "@cat:{ab}", 5) == 5
-        print("PASS [7/7]: Cancelled migration (verified post-arrival) left source intact & target completely clean")
+        assert cb.execute_command("FT.SUGLEN", ak_sug) == 1
+        print("PASS [8/8]: Cancelled migration left source intact & target completely clean (Search, TS, SUG, all modules)")
 
         print("\nALL 9-MODULE VALKEY 9.1 ATOMIC SLOT MIGRATION TESTS PASSED!")
     finally:

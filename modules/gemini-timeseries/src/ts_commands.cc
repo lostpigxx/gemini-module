@@ -887,7 +887,7 @@ int TsGetCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 static void KeepReadableSeries(ValkeyModuleCtx* ctx, std::vector<std::string>& keys) {
   gemini::KeyAcl acl(ctx);
   std::erase_if(keys, [&](const std::string& key) {
-    return !acl.Allows(key, VALKEYMODULE_CMD_KEY_ACCESS);
+    return IsTsSlotImporting(key) || !acl.Allows(key, VALKEYMODULE_CMD_KEY_ACCESS);
   });
 }
 

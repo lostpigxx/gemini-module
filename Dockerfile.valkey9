@@ -13,7 +13,7 @@ RUN cd /opt/deps && tar xzf redisbloom-2.6.25.tar.gz \
     && cp bin/*/redisbloom.so /opt/redisbloom.so \
     && cd / && rm -rf /opt/deps/redisbloom-2.6.25
 
-ENV EXPECTED_SERVER="Valkey server v=9.1."
+ENV EXPECTED_SERVER="Valkey server v=9.1.1 "
 ENV REQUIRE_REDISBLOOM="1"
 
 WORKDIR /src

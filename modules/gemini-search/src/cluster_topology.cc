@@ -677,6 +677,21 @@ void ClusterManager::RefreshTopology(ValkeyModuleCtx* ctx) {
   }
 
   // Mirror owns_slots into topo->nodes, build peer IP whitelist, and collect unhealthy peers
+  if (topo->has_slot_map) {
+    int16_t my_master_idx = -1;
+    for (size_t mi = 0; mi < topo->masters.size(); ++mi) {
+      if (topo->masters[mi].is_myself) {
+        my_master_idx = static_cast<int16_t>(mi);
+        break;
+      }
+    }
+    for (int s = 0; s < 16384; ++s) {
+      uint8_t owned = (my_master_idx >= 0 && topo->slot_to_master[static_cast<size_t>(s)] == my_master_idx) ? 1 : 0;
+      if (owned && IsAsmSlotImportingByIndex(s)) owned = 0;
+      local_owned_slots_[static_cast<size_t>(s)].store(owned, std::memory_order_release);
+    }
+    local_owned_slots_ready_.store(true, std::memory_order_release);
+  }
   std::unordered_set<std::string> slot_owner_ids;
   size_t slot_owning_masters = 0;
   size_t healthy_masters = 0;
@@ -763,6 +778,50 @@ void ClusterManager::OnClusterTick(ValkeyModuleCtx* ctx) {
 std::shared_ptr<const ClusterTopology> ClusterManager::GetTopology() const {
   std::lock_guard<std::mutex> lk(topo_mu_);
   return topology_;
+}
+
+void ClusterManager::SetLocalSlotsOwned(const ValkeyModuleSlotRange* ranges, uint32_t count, bool owned) {
+  if (!ranges || count == 0) return;
+  const uint8_t v = owned ? 1 : 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    int lo = std::max(0, ranges[i].start);
+    int hi = std::min(16383, ranges[i].end);
+    for (int s = lo; s <= hi; ++s) {
+      local_owned_slots_[static_cast<size_t>(s)].store(v, std::memory_order_release);
+    }
+  }
+  local_owned_slots_ready_.store(true, std::memory_order_release);
+}
+
+bool ClusterManager::FastLocalOwnsSlots(
+    const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) const {
+  if (assigned_slots.empty() || !local_owned_slots_ready_.load(std::memory_order_acquire)) {
+    return true;
+  }
+  for (const auto& [lo, hi] : assigned_slots) {
+    uint16_t end = std::min<uint16_t>(hi, 16383);
+    for (uint16_t s = lo; s <= end; ++s) {
+      if (local_owned_slots_[s].load(std::memory_order_acquire) == 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool ClusterManager::VerifyLocalOwnsSlotsWithRefresh(
+    const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) {
+  if (assigned_slots.empty()) return true;
+  if (FastLocalOwnsSlots(assigned_slots)) return true;
+  // Rare mismatch: refresh topology once under detached context to distinguish stale local
+  // CLUSTER SLOTS cache (e.g., right after CLUSTER ADDSLOTS) from a genuine slot cutover.
+  if (shutting_down_.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> lock(detached_ctx_mu_);
+  if (!detached_ctx_ || shutting_down_.load(std::memory_order_acquire)) return false;
+  ValkeyModule_ThreadSafeContextLock(detached_ctx_);
+  RefreshTopology(detached_ctx_);
+  ValkeyModule_ThreadSafeContextUnlock(detached_ctx_);
+  return FastLocalOwnsSlots(assigned_slots);
 }
 
 bool ClusterManager::HasUndiscoveredPeers() const {

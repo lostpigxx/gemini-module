@@ -253,6 +253,11 @@ void OnSwapDbEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subeven
 void OnLoadingEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
 void OnReplicationRoleChanged(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
 void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
+bool IsAsmSlotImportingByIndex(int slot);
+bool IsAsmSlotImporting(std::string_view key, int* out_slot = nullptr);
+gemini_search::RpcSlotSkipMembersResponse CollectLocalSlotSkipMembers(
+    const gemini_search::RpcSlotSkipMembersRequest& req);
+void PruneExpiredExportSkipSnapshots(int64_t now_ms);
 
 // Aggregation cursor & profile helpers (defined in search_agg_cmds.cc)
 void ReplyCursorBatch(ValkeyModuleCtx* ctx, uint64_t cursor_id, AggCursor& cursor);
@@ -296,10 +301,18 @@ gemini_search::RpcTagValsResponse ExecuteLocalTagVals(
     const gemini_search::RpcTagValsRequest& req);
 gemini_search::RpcSpellCheckResponse ExecuteLocalSpellCheck(
     const gemini_search::RpcSpellCheckRequest& req);
-bool ApplyLocalSuggestCommand(const std::string& cmd_name,
+bool ApplyLocalSuggestCommand(ValkeyModuleCtx* ctx,
+                              const std::string& cmd_name,
                               const std::vector<std::string>& args,
                               bool& out_mutated,
                               gemini_search::RpcSuggestResponse& resp);
+bool RegisterSuggestDataType(ValkeyModuleCtx* ctx);
+size_t GetLiveSuggestDictCount();
+void ClearSuggestChunkStaging(int dbnum);
+void ClearSuggestChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, uint32_t count);
+int FtSugLoadCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
+int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
+int FtSkipSyncCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
     const gemini_search::RpcAggMapRequest& req);
 gemini_search::RpcCursorResponse ExecuteLocalCursorOp(

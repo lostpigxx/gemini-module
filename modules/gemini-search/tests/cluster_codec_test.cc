@@ -155,7 +155,8 @@ TEST(ClusterCodecTest, AllOpCodesFrameRoundTrip) {
       RpcOpCode::kRpcTagValsResp,    RpcOpCode::kRpcSpellCheck,
       RpcOpCode::kRpcSpellCheckResp, RpcOpCode::kRpcSuggest,
       RpcOpCode::kRpcSuggestResp,    RpcOpCode::kRpcCursor,
-      RpcOpCode::kRpcCursorResp,
+      RpcOpCode::kRpcCursorResp,     RpcOpCode::kRpcSlotSkipMembers,
+      RpcOpCode::kRpcSlotSkipMembersResp,
   };
 
   uint64_t req_id = 100;
@@ -1102,4 +1103,107 @@ TEST(ClusterCodecTest, HybridDistanceOutOfFloatRangeAndInvalidHllRhoRejected) {
   }
   for (auto& th : threads) th.join();
   EXPECT_EQ(mismatches.load(), 0);
+}
+
+TEST(ClusterCodecTest, SlotOwnershipAndSkipMembersRoundTrip) {
+  // 1. RpcSearchPhase1Request assigned_slots + RpcSearchPhase1Response slot_moved
+  RpcSearchPhase1Request sreq;
+  sreq.index_name = "idx_asm";
+  sreq.query_str = "@tag:{asm}";
+  sreq.assigned_slots = {{0, 8191}, {13362, 13362}};
+  std::string sreq_wire;
+  EncodeSearchPhase1Request(sreq, sreq_wire);
+  RpcSearchPhase1Request sreq_out;
+  ASSERT_TRUE(DecodeSearchPhase1Request(sreq_wire, sreq_out));
+  EXPECT_EQ(sreq_out.assigned_slots, sreq.assigned_slots);
+
+  RpcSearchPhase1Response sresp;
+  sresp.ok = false;
+  sresp.slot_moved = true;
+  std::string sresp_wire;
+  EncodeSearchPhase1Response(sresp, sresp_wire);
+  RpcSearchPhase1Response sresp_out;
+  ASSERT_TRUE(DecodeSearchPhase1Response(sresp_wire, sresp_out));
+  EXPECT_FALSE(sresp_out.ok);
+  EXPECT_TRUE(sresp_out.slot_moved);
+
+  // 2. RpcHybridPhase1Request assigned_slots + RpcHybridPhase1Response slot_moved
+  RpcHybridPhase1Request hreq;
+  hreq.index_name = "idx_hybrid";
+  hreq.vec_field = "vec";
+  hreq.vec_param = "qvec";
+  hreq.knn_k = 10;
+  hreq.assigned_slots = {{100, 200}};
+  std::string hreq_wire;
+  EncodeHybridPhase1Request(hreq, hreq_wire);
+  RpcHybridPhase1Request hreq_out;
+  ASSERT_TRUE(DecodeHybridPhase1Request(hreq_wire, hreq_out));
+  EXPECT_EQ(hreq_out.assigned_slots, hreq.assigned_slots);
+
+  RpcHybridPhase1Response hresp;
+  hresp.ok = false;
+  hresp.slot_moved = true;
+  std::string hresp_wire;
+  EncodeHybridPhase1Response(hresp, hresp_wire);
+  RpcHybridPhase1Response hresp_out;
+  ASSERT_TRUE(DecodeHybridPhase1Response(hresp_wire, hresp_out));
+  EXPECT_FALSE(hresp_out.ok);
+  EXPECT_TRUE(hresp_out.slot_moved);
+
+  // 3. RpcAggMapRequest assigned_slots + RpcAggMapResponse slot_moved
+  RpcAggMapRequest areq;
+  areq.index_name = "idx_agg";
+  areq.query_str = "*";
+  areq.assigned_slots = {{8192, 16383}};
+  std::string areq_wire;
+  EncodeAggMapRequest(areq, areq_wire);
+  RpcAggMapRequest areq_out;
+  ASSERT_TRUE(DecodeAggMapRequest(areq_wire, areq_out));
+  EXPECT_EQ(areq_out.assigned_slots, areq.assigned_slots);
+
+  RpcAggMapResponse aresp;
+  aresp.ok = false;
+  aresp.slot_moved = true;
+  std::string aresp_wire;
+  EncodeAggMapResponse(aresp, aresp_wire);
+  RpcAggMapResponse aresp_out;
+  ASSERT_TRUE(DecodeAggMapResponse(aresp_wire, aresp_out));
+  EXPECT_FALSE(aresp_out.ok);
+  EXPECT_TRUE(aresp_out.slot_moved);
+
+  // 4. RpcSlotSkipMembersRequest / Response round-trip and opcode framing
+  RpcSlotSkipMembersRequest mreq;
+  mreq.slot_ranges = {{13362, 13362}, {0, 10}};
+  std::string mreq_wire;
+  EncodeSlotSkipMembersRequest(mreq, mreq_wire);
+  RpcSlotSkipMembersRequest mreq_out;
+  ASSERT_TRUE(DecodeSlotSkipMembersRequest(mreq_wire, mreq_out));
+  EXPECT_EQ(mreq_out.slot_ranges, mreq.slot_ranges);
+
+  RpcSlotSkipMembersResponse mresp;
+  mresp.ok = true;
+  mresp.index_members = {
+      {"idx_skip_hash", {"{asm9}:skip_h:new", "{asm9}:skip_h:stream"}},
+      {"idx_skip_json", {"{asm9}:skip_j:new"}},
+  };
+  std::string mresp_wire;
+  EncodeSlotSkipMembersResponse(mresp, mresp_wire);
+  RpcSlotSkipMembersResponse mresp_out;
+  ASSERT_TRUE(DecodeSlotSkipMembersResponse(mresp_wire, mresp_out));
+  EXPECT_TRUE(mresp_out.ok);
+  ASSERT_EQ(mresp_out.index_members.size(), 2u);
+  EXPECT_EQ(mresp_out.index_members[0].first, "idx_skip_hash");
+  EXPECT_EQ(mresp_out.index_members[0].second, mresp.index_members[0].second);
+  EXPECT_EQ(mresp_out.index_members[1].first, "idx_skip_json");
+  EXPECT_EQ(mresp_out.index_members[1].second, mresp.index_members[1].second);
+
+  std::string frame_wire;
+  ASSERT_TRUE(EncodeRpcFrame(RpcOpCode::kRpcSlotSkipMembers, kRpcFlagNone, 777, mreq_wire, frame_wire));
+  RpcFrame frame_out;
+  size_t consumed = 0;
+  ASSERT_EQ(DecodeRpcFrame(reinterpret_cast<const uint8_t*>(frame_wire.data()), frame_wire.size(),
+                           frame_out, consumed),
+            FrameDecodeStatus::kOk);
+  EXPECT_EQ(frame_out.header.opcode, RpcOpCode::kRpcSlotSkipMembers);
+  EXPECT_EQ(frame_out.payload, mreq_wire);
 }

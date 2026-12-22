@@ -137,9 +137,16 @@ file mkdir $tmpdir
 set port [find_free_port]
 set server_pid 0
 
+proc find_valkey_bin {} {
+  foreach k {VALKEY_SERVER_BIN REDIS_SERVER_BIN REDIS_SERVER} {
+    if {[info exists ::env($k)] && $::env($k) ne ""} { return $::env($k) }
+  }
+  return "valkey-server"
+}
+
 proc start_server {extra_args} {
   global port module_path tmpdir server_pid
-  set cmd [concat [list valkey-server --port $port --dir $tmpdir --dbfilename dump.rdb \
+  set cmd [concat [list [find_valkey_bin] --port $port --dir $tmpdir --dbfilename dump.rdb \
       --loadmodule $module_path --loglevel warning --save "" --enable-debug-command yes] $extra_args]
   set server_pid [exec {*}$cmd >& "$tmpdir/server.log" &]
   for {set i 0} {$i < 50} {incr i} {

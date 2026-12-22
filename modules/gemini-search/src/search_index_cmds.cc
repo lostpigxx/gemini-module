@@ -617,12 +617,12 @@ int FtCreateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
 
   int ctx_flags = ValkeyModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED |
                                             VALKEYMODULE_CTX_FLAGS_REPLICA |
-                                            VALKEYMODULE_CTX_FLAGS_LOADING)) != 0;
+                                            VALKEYMODULE_CTX_FLAGS_LOADING |
+                                            VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
   auto& mgr = gemini_search::ClusterManager::Instance();
-  if (!is_replicated && mgr.IsClusterScatterEnabled()) {
+  if (!is_replica_or_replay && mgr.IsClusterScatterEnabled()) {
     return gemini_search::ExecuteClusterDdl(
         ctx, gemini_search::RpcOpCode::kRpcDdlCreate, "FT.CREATE", args, /*reply_integer=*/false);
   }
@@ -672,12 +672,12 @@ int FtDropIndexCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
 
   int ctx_flags = ValkeyModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED |
                                             VALKEYMODULE_CTX_FLAGS_REPLICA |
-                                            VALKEYMODULE_CTX_FLAGS_LOADING)) != 0;
+                                            VALKEYMODULE_CTX_FLAGS_LOADING |
+                                            VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
   auto& mgr = gemini_search::ClusterManager::Instance();
-  if (!is_replicated && mgr.IsClusterScatterEnabled()) {
+  if (!is_replica_or_replay && mgr.IsClusterScatterEnabled()) {
     return gemini_search::ExecuteClusterDdl(
         ctx, gemini_search::RpcOpCode::kRpcDdlDrop, "FT.DROPINDEX", args, /*reply_integer=*/false);
   }
@@ -1550,12 +1550,12 @@ int FtAlterCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
 
   int ctx_flags = ValkeyModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED |
                                             VALKEYMODULE_CTX_FLAGS_REPLICA |
-                                            VALKEYMODULE_CTX_FLAGS_LOADING)) != 0;
+                                            VALKEYMODULE_CTX_FLAGS_LOADING |
+                                            VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
   auto& mgr = gemini_search::ClusterManager::Instance();
-  if (!is_replicated && mgr.IsClusterScatterEnabled()) {
+  if (!is_replica_or_replay && mgr.IsClusterScatterEnabled()) {
     return gemini_search::ExecuteClusterDdl(
         ctx, gemini_search::RpcOpCode::kRpcDdlAlter, "FT.ALTER", args, /*reply_integer=*/false);
   }
@@ -1594,12 +1594,12 @@ int FtAliasAddCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
 
   int ctx_flags = ValkeyModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED |
                                             VALKEYMODULE_CTX_FLAGS_REPLICA |
-                                            VALKEYMODULE_CTX_FLAGS_LOADING)) != 0;
+                                            VALKEYMODULE_CTX_FLAGS_LOADING |
+                                            VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
   auto& mgr = gemini_search::ClusterManager::Instance();
-  if (!is_replicated && mgr.IsClusterScatterEnabled()) {
+  if (!is_replica_or_replay && mgr.IsClusterScatterEnabled()) {
     return gemini_search::ExecuteClusterDdl(
         ctx, gemini_search::RpcOpCode::kRpcDdlAlias, "FT.ALIASADD", args, /*reply_integer=*/false);
   }
@@ -1630,12 +1630,12 @@ int FtAliasDelCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
 
   int ctx_flags = ValkeyModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED |
                                             VALKEYMODULE_CTX_FLAGS_REPLICA |
-                                            VALKEYMODULE_CTX_FLAGS_LOADING)) != 0;
+                                            VALKEYMODULE_CTX_FLAGS_LOADING |
+                                            VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
   auto& mgr = gemini_search::ClusterManager::Instance();
-  if (!is_replicated && mgr.IsClusterScatterEnabled()) {
+  if (!is_replica_or_replay && mgr.IsClusterScatterEnabled()) {
     return gemini_search::ExecuteClusterDdl(
         ctx, gemini_search::RpcOpCode::kRpcDdlAlias, "FT.ALIASDEL", args, /*reply_integer=*/false);
   }
@@ -1669,12 +1669,12 @@ int FtAliasUpdateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
 
   int ctx_flags = ValkeyModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
   bool is_replica_or_replay = (ctx_flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED |
                                             VALKEYMODULE_CTX_FLAGS_REPLICA |
-                                            VALKEYMODULE_CTX_FLAGS_LOADING)) != 0;
+                                            VALKEYMODULE_CTX_FLAGS_LOADING |
+                                            VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
   auto& mgr = gemini_search::ClusterManager::Instance();
-  if (!is_replicated && mgr.IsClusterScatterEnabled()) {
+  if (!is_replica_or_replay && mgr.IsClusterScatterEnabled()) {
     return gemini_search::ExecuteClusterDdl(
         ctx, gemini_search::RpcOpCode::kRpcDdlAlias, "FT.ALIASUPDATE", args,
         /*reply_integer=*/false);

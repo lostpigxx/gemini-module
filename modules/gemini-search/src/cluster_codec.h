@@ -74,6 +74,8 @@ enum class RpcOpCode : uint16_t {
   kRpcSuggestResp = 0x8053,
   kRpcCursor = 0x0054,
   kRpcCursorResp = 0x8054,
+  kRpcSlotSkipMembers = 0x0055,
+  kRpcSlotSkipMembersResp = 0x8055,
 };
 
 bool IsKnownRpcOpCode(uint16_t raw);
@@ -333,6 +335,8 @@ struct RpcSearchPhase1Request {
   uint8_t geofilter_unit = 0;
   // Phase 69: Optional global BM25 statistics (non-empty when CLUSTER_BM25_DFS == 1)
   std::vector<RpcFieldBm25Stats> global_bm25_stats;
+  // Disjoint slot ranges assigned to this shard for consistent cutover snapshots
+  std::vector<std::pair<uint16_t, uint16_t>> assigned_slots;
 };
 
 struct RpcSearchPhase1Item {
@@ -352,6 +356,7 @@ struct RpcSearchPhase1Response {
   bool is_knn = false;
   std::string score_alias;
   std::vector<RpcSearchPhase1Item> items;
+  bool slot_moved = false;
 };
 
 struct RpcFetchDocsRequest {
@@ -436,6 +441,7 @@ struct RpcHybridPhase1Request {
   int32_t dialect = 2;
   int64_t remaining_timeout_ms = 5000;
   std::vector<RpcFieldBm25Stats> global_bm25_stats;
+  std::vector<std::pair<uint16_t, uint16_t>> assigned_slots;
 };
 
 struct RpcHybridPhase1Response {
@@ -443,6 +449,7 @@ struct RpcHybridPhase1Response {
   std::string error_msg;
   std::vector<std::pair<std::string, double>> text_hits;
   std::vector<std::pair<std::string, float>> vec_hits;
+  bool slot_moved = false;
 };
 
 void EncodeHybridPhase1Request(const RpcHybridPhase1Request& req, std::string& out);
@@ -574,6 +581,7 @@ struct RpcAggMapRequest {
   bool raw_zero_limit = false;
   bool raw_has_sortby = false;
   std::vector<std::pair<std::string, bool>> raw_sortby_keys;
+  std::vector<std::pair<uint16_t, uint16_t>> assigned_slots;
 };
 
 struct RpcAggMapResponse {
@@ -582,6 +590,7 @@ struct RpcAggMapResponse {
   uint8_t mode = 0;  // 0 = kRawRows, 1 = kMapReduceGroupby
   std::vector<RpcAggRawRow> raw_rows;
   std::vector<PartialGroup> partial_groups;
+  bool slot_moved = false;
 };
 
 void EncodeAggMapRequest(const RpcAggMapRequest& req, std::string& out);
@@ -613,5 +622,22 @@ void EncodeCursorRequest(const RpcCursorRequest& req, std::string& out);
 bool DecodeCursorRequest(std::string_view data, RpcCursorRequest& out);
 void EncodeCursorResponse(const RpcCursorResponse& resp, std::string& out);
 bool DecodeCursorResponse(std::string_view data, RpcCursorResponse& out);
+
+// Atomic slot migration SKIPINITIALSCAN membership synchronization payloads
+struct RpcSlotSkipMembersRequest {
+  std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
+};
+
+struct RpcSlotSkipMembersResponse {
+  bool ok = false;
+  std::string error_msg;
+  // index_name -> doc_ids that belonged to this SKIPINITIALSCAN index in requested slots
+  std::vector<std::pair<std::string, std::vector<std::string>>> index_members;
+};
+
+void EncodeSlotSkipMembersRequest(const RpcSlotSkipMembersRequest& req, std::string& out);
+bool DecodeSlotSkipMembersRequest(std::string_view data, RpcSlotSkipMembersRequest& out);
+void EncodeSlotSkipMembersResponse(const RpcSlotSkipMembersResponse& resp, std::string& out);
+bool DecodeSlotSkipMembersResponse(std::string_view data, RpcSlotSkipMembersResponse& out);
 
 }  // namespace gemini_search

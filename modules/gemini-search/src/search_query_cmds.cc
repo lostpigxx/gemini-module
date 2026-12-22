@@ -8,6 +8,7 @@
 #include "stemmer.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -2454,6 +2455,16 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
 // Phase 68: Lock-only Shard Search Phase 1 & FetchDocs helpers (zero Redis GIL)
 // ============================================================================
 
+static std::bitset<16384> BuildAssignedSlotMask(
+    const std::vector<std::pair<uint16_t, uint16_t>>& assigned_slots) {
+  std::bitset<16384> mask;
+  for (const auto& [lo, hi] : assigned_slots) {
+    uint16_t end = std::min<uint16_t>(hi, 16383);
+    for (uint16_t s = lo; s <= end; ++s) mask.set(s);
+  }
+  return mask;
+}
+
 static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
     const gemini_search::RpcSearchPhase1Request& req, const IndexEntry& entry, QueryOptions qopts,
     ParsedQuery& parsed, std::unordered_map<std::string, std::string>& params) {
@@ -2476,6 +2487,15 @@ static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
     if (!resp.error_msg.empty()) {
       resp.ok = false;
       return resp;
+    }
+
+    if (!req.assigned_slots.empty()) {
+      auto allowed = BuildAssignedSlotMask(req.assigned_slots);
+      knn_res.erase(std::remove_if(knn_res.begin(), knn_res.end(),
+                                   [&](const KnnResult& r) {
+                                     return !allowed.test(gemini_search::ComputeClusterHashSlot(r.doc_id));
+                                   }),
+                    knn_res.end());
     }
 
     std::sort(knn_res.begin(), knn_res.end(), [](const KnnResult& a, const KnnResult& b) {
@@ -2508,8 +2528,9 @@ static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
   bool used_wand = false;
   size_t wand_total = 0;
   if (req.withscores) {
-    if (!req.count_only && !req.has_sortby && !req.has_inkeys && req.numeric_filters.empty() &&
-        !req.has_geofilter && req.limit_k > 0 && qopts.global_bm25_stats == nullptr) {
+    if (req.assigned_slots.empty() && !req.count_only && !req.has_sortby && !req.has_inkeys &&
+        req.numeric_filters.empty() && !req.has_geofilter && req.limit_k > 0 &&
+        qopts.global_bm25_stats == nullptr) {
       SearchOptions wand_opts;
       wand_opts.withscores = true;
       wand_opts.has_limit = true;
@@ -2614,6 +2635,23 @@ static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
     } else {
       scored_results.clear();
       result_ids.clear();
+    }
+  }
+
+  if (!req.assigned_slots.empty()) {
+    auto allowed = BuildAssignedSlotMask(req.assigned_slots);
+    if (req.withscores) {
+      scored_results.erase(std::remove_if(scored_results.begin(), scored_results.end(),
+                                          [&](const ScoredResult& r) {
+                                            return !allowed.test(gemini_search::ComputeClusterHashSlot(r.doc_id));
+                                          }),
+                           scored_results.end());
+    } else {
+      result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
+                                      [&](const std::string& id) {
+                                        return !allowed.test(gemini_search::ComputeClusterHashSlot(id));
+                                      }),
+                       result_ids.end());
     }
   }
 
@@ -2747,6 +2785,13 @@ gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
     const gemini_search::RpcSearchPhase1Request& req) {
   gemini_search::RpcSearchPhase1Response resp;
 
+  if (!req.assigned_slots.empty() &&
+      !gemini_search::ClusterManager::Instance().VerifyLocalOwnsSlotsWithRefresh(req.assigned_slots)) {
+    resp.ok = true;
+    resp.slot_moved = true;
+    return resp;
+  }
+
   auto entry_ptr = GetIndexEntryShared(req.index_name);
   if (!entry_ptr) {
     resp.ok = false;
@@ -2757,6 +2802,12 @@ gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
   const auto& entry = *entry_ptr;
   TouchIndex(entry);
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
+  if (!req.assigned_slots.empty() &&
+      !gemini_search::ClusterManager::Instance().FastLocalOwnsSlots(req.assigned_slots)) {
+    resp.ok = true;
+    resp.slot_moved = true;
+    return resp;
+  }
 
   std::unordered_map<std::string, std::string> params;
   params.reserve(req.params.size());
@@ -2961,6 +3012,13 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
     const gemini_search::RpcHybridPhase1Request& req) {
   gemini_search::RpcHybridPhase1Response resp;
 
+  if (!req.assigned_slots.empty() &&
+      !gemini_search::ClusterManager::Instance().VerifyLocalOwnsSlotsWithRefresh(req.assigned_slots)) {
+    resp.ok = true;
+    resp.slot_moved = true;
+    return resp;
+  }
+
   auto entry_ptr = GetIndexEntryShared(req.index_name);
   if (!entry_ptr) {
     resp.ok = false;
@@ -2971,6 +3029,12 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
   const auto& entry = *entry_ptr;
   TouchIndex(entry);
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
+  if (!req.assigned_slots.empty() &&
+      !gemini_search::ClusterManager::Instance().FastLocalOwnsSlots(req.assigned_slots)) {
+    resp.ok = true;
+    resp.slot_moved = true;
+    return resp;
+  }
 
   std::unordered_map<std::string, std::string> params;
   params.reserve(req.params.size());
@@ -3087,6 +3151,19 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
     resp.ok = false;
     resp.error_msg = std::move(terr);
     return resp;
+  }
+  if (!req.assigned_slots.empty()) {
+    auto allowed = BuildAssignedSlotMask(req.assigned_slots);
+    vec_hits.erase(std::remove_if(vec_hits.begin(), vec_hits.end(),
+                                  [&](const KnnResult& r) {
+                                    return !allowed.test(gemini_search::ComputeClusterHashSlot(r.doc_id));
+                                  }),
+                   vec_hits.end());
+    text_hits.erase(std::remove_if(text_hits.begin(), text_hits.end(),
+                                   [&](const ScoredResult& r) {
+                                     return !allowed.test(gemini_search::ComputeClusterHashSlot(r.doc_id));
+                                   }),
+                    text_hits.end());
   }
   if (req.text_limit > 0 && static_cast<int64_t>(text_hits.size()) > req.text_limit) {
     std::sort(text_hits.begin(), text_hits.end(),

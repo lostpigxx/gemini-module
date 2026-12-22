@@ -113,7 +113,7 @@ class SoakServerTest(unittest.TestCase):
         ports = cluster_ports(3)
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             port = ports[0]
-            owner = SoakServer(["valkey-server", "--port", str(port), "--dir", directory, "--save", "",
+            owner = SoakServer([(os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or os.environ.get("REDIS_SERVER") or "valkey-server"), "--port", str(port), "--dir", directory, "--save", "",
                                 "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf",
                                 "--loadmodule", self.json_path, "--loadmodule", self.search_path],
                                port, directory, search.RespClient, 10)
@@ -146,7 +146,7 @@ class SoakServerTest(unittest.TestCase):
                     nodes[index].connection_pool.disconnect()
                     port = ports[index]
                     # At MEET the cluster creation timer is already armed.
-                    command = ["valkey-server", "--port", str(port), "--dir", directory,
+                    command = [(os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or os.environ.get("REDIS_SERVER") or "valkey-server"), "--port", str(port), "--dir", directory,
                                "--save", "", "--cluster-enabled", "yes"]
                     with patch("soak_server.startup_deadline", return_value=nullcontext(time.monotonic() + 10)):
                         replacement = SoakServer(command, port, directory, search.RespClient, 10)
@@ -182,7 +182,7 @@ class SoakServerTest(unittest.TestCase):
             for port in ports:
                 node_dir = Path(directory) / str(port)
                 node_dir.mkdir()
-                procs.append(start_node(["valkey-server", "--port", str(port), "--bind", "127.0.0.1",
+                procs.append(start_node([(os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or os.environ.get("REDIS_SERVER") or "valkey-server"), "--port", str(port), "--bind", "127.0.0.1",
                                          "--dir", str(node_dir), "--save", ""], port, node_dir))
             source, target = node_clients(ports, protocol=2)
             stack.callback(source.close)

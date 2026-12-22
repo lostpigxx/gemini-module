@@ -167,8 +167,9 @@ static bool CanExpireTemporaryIndexes() {
 static void MaintenanceTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
   int64_t now_ms = NowMs();
 
-  // 1. Purge idle aggregation cursors
+  // 1. Purge idle aggregation cursors & expired ASM export skip snapshots
   PurgeExpiredCursors(now_ms);
+  PruneExpiredExportSkipSnapshots(now_ms);
 
   // Replica reads must not independently extend or expire an index.
   const int flags = ValkeyModule_GetContextFlags(ctx);
@@ -265,6 +266,41 @@ int RegisterSearchCommands(ValkeyModuleCtx* ctx) {
   info.key_specs = specs;
   auto* del = ValkeyModule_GetCommand(ctx, "FT.DEL");
   if (!del || ValkeyModule_SetCommandInfo(del, &info) != VALKEYMODULE_OK) return VALKEYMODULE_ERR;
+
+  // Register keyed internal suggestion replication & AOF/ASM chunk loader commands (firstkey=1),
+  // plus internal SKIPINITIALSCAN post-import membership sync command for AOF/replica persistence.
+  if (ValkeyModule_CreateCommand(ctx, "FT._SUGLOAD", FtSugLoadCommand, "write deny-oom", 1, 1, 1) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._SUGAPPLY", FtSugApplyCommand, "write deny-oom", 1, 1, 1) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._SKIPSYNC", FtSkipSyncCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR) {
+    return VALKEYMODULE_ERR;
+  }
+  {
+    ValkeyModuleCommandKeySpec sug_specs[2] = {};
+    sug_specs[0].flags = VALKEYMODULE_CMD_KEY_RW | VALKEYMODULE_CMD_KEY_UPDATE;
+    sug_specs[0].begin_search_type = VALKEYMODULE_KSPEC_BS_INDEX;
+    sug_specs[0].bs.index.pos = 1;
+    sug_specs[0].find_keys_type = VALKEYMODULE_KSPEC_FK_RANGE;
+    sug_specs[0].fk.range.keystep = 1;
+    ValkeyModuleCommandInfo load_info = {};
+    load_info.version = VALKEYMODULE_COMMAND_INFO_VERSION;
+    load_info.arity = 5;
+    load_info.key_specs = sug_specs;
+    auto* sug_load = ValkeyModule_GetCommand(ctx, "FT._SUGLOAD");
+    if (!sug_load || ValkeyModule_SetCommandInfo(sug_load, &load_info) != VALKEYMODULE_OK) {
+      return VALKEYMODULE_ERR;
+    }
+    ValkeyModuleCommandInfo apply_info = {};
+    apply_info.version = VALKEYMODULE_COMMAND_INFO_VERSION;
+    apply_info.arity = -4;
+    apply_info.key_specs = sug_specs;
+    auto* sug_apply = ValkeyModule_GetCommand(ctx, "FT._SUGAPPLY");
+    if (!sug_apply || ValkeyModule_SetCommandInfo(sug_apply, &apply_info) != VALKEYMODULE_OK) {
+      return VALKEYMODULE_ERR;
+    }
+  }
 
   if (ValkeyModule_SubscribeToKeyspaceEvents(
           ctx,

@@ -5,6 +5,7 @@ extern "C" {
 #include "gemini_version.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -394,6 +395,37 @@ void OnSwapDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t
   }
 }
 
+std::array<uint16_t, 16384> g_ts_importing_slots{};
+
+void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* data) {
+  auto* info = static_cast<ValkeyModuleAtomicSlotMigrationInfo*>(data);
+  const bool has_ranges = info && info->slot_ranges && info->num_slot_ranges > 0;
+  if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED) {
+    if (!has_ranges) return;
+    for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
+      int lo = std::max(0, info->slot_ranges[i].start);
+      int hi = std::min(static_cast<int>(g_ts_importing_slots.size()) - 1, info->slot_ranges[i].end);
+      for (int s = lo; s <= hi; ++s) {
+        ++g_ts_importing_slots[static_cast<size_t>(s)];
+      }
+    }
+  } else if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED ||
+             subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED) {
+    if (!has_ranges) {
+      g_ts_importing_slots.fill(0);
+      return;
+    }
+    for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
+      int lo = std::max(0, info->slot_ranges[i].start);
+      int hi = std::min(static_cast<int>(g_ts_importing_slots.size()) - 1, info->slot_ranges[i].end);
+      for (int s = lo; s <= hi; ++s) {
+        auto& ref = g_ts_importing_slots[static_cast<size_t>(s)];
+        if (ref > 0) --ref;
+      }
+    }
+  }
+}
+
 struct CachedTsRmString {
   std::string text;
   ValkeyModuleString* handle = nullptr;
@@ -411,6 +443,12 @@ struct CachedTsRmString {
 CachedTsRmString g_cached_ignore_max_val_diff;
 
 }  // namespace
+
+bool gemini_ts::IsTsSlotImporting(std::string_view key) {
+  int slot = ValkeyModule_ClusterKeySlotC(key.data(), key.size());
+  return slot >= 0 && slot < static_cast<int>(g_ts_importing_slots.size()) &&
+         g_ts_importing_slots[static_cast<size_t>(slot)] > 0;
+}
 
 // ModuleTypeSetValue unlinks the old series without a matching keyspace event.
 // Detach only links absent from the replacement header.
@@ -584,6 +622,7 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Persistence, OnPersistenceEvent);
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, OnFlushDbEvent);
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_SwapDB, OnSwapDbEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_AtomicSlotMigration, OnAtomicSlotMigrationEvent);
 
   ValkeyModule_RegisterInfoFunc(ctx, [](ValkeyModuleInfoCtx* ictx, int for_crash_report) {
     const auto& m = GetTsMetrics();

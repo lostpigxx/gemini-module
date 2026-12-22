@@ -257,6 +257,11 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
     return VALKEYMODULE_ERR;
   }
 
+  if (!RegisterSuggestDataType(ctx)) {
+    ValkeyModule_Log(ctx, "warning", "Failed to register suggest dictionary data type");
+    return VALKEYMODULE_ERR;
+  }
+
   if (RegisterSearchModuleConfigs(ctx) != VALKEYMODULE_OK) {
     ValkeyModule_Log(ctx, "warning", "Failed to register/load search module configs");
     return VALKEYMODULE_ERR;
@@ -288,7 +293,7 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
       }
       {
         std::shared_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
-        n_sug = GetSuggestDicts().size();
+        n_sug = GetSuggestDicts().size() + GetLiveSuggestDictCount();
       }
       {
         std::shared_lock<std::shared_mutex> lk(GetTermDictsMutex());

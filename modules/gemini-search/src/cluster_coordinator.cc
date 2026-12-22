@@ -3,12 +3,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <ctime>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -638,7 +641,10 @@ struct SearchShardEndpoint {
   std::string ip;
   int rpc_port = 0;
   bool is_myself = false;
+  std::vector<std::pair<uint16_t, uint16_t>> assigned_slots;
 };
+
+constexpr int kMaxSlotMovedRetries = 16;
 
 struct ClusterSearchFinalRow {
   std::string doc_id;
@@ -671,6 +677,8 @@ struct ClusterSearchContext {
   std::vector<std::vector<RpcFieldBm25Stats>> dfs_shard_stats;
 
   // Phase 1 collected slices
+  bool saw_slot_moved = false;
+  int slot_moved_retries = 0;
   std::vector<ShardPhase1Slice> slices;
   MergeSortMode sort_mode = MergeSortMode::kDocIdAsc;
   bool sort_mode_set = false;
@@ -1001,10 +1009,17 @@ void DispatchSearchPhase2(const std::shared_ptr<ClusterSearchContext>& sctx,
   }
 }
 
+void DispatchSearchPhase1(const std::shared_ptr<ClusterSearchContext>& sctx);
+bool CollectHealthyMasterShards(ValkeyModuleCtx* ctx, bool on_timeout_return,
+                                std::vector<SearchShardEndpoint>& out_shards,
+                                std::string& err_out);
+
 void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32_t shard_idx,
                        const std::string& node_id, bool ok, bool is_transient,
                        const std::string& err, RpcSearchPhase1Response&& resp) {
   bool offload_merge = false;
+  bool retry_moved = false;
+  int retry_attempt = 0;
   ValkeyModuleBlockedClient* to_unblock = nullptr;
 
   {
@@ -1023,6 +1038,8 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
       } else {
         ClusterManager::Instance().RecordPartialResult();
       }
+    } else if (resp.slot_moved) {
+      sctx->saw_slot_moved = true;
     } else {
       if (!sctx->sort_mode_set) {
         sctx->sort_mode = static_cast<MergeSortMode>(resp.sort_mode);
@@ -1056,6 +1073,10 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
         sctx->finished = true;
         to_unblock = sctx->bc;
         sctx->bc = nullptr;
+      } else if (sctx->saw_slot_moved && sctx->slot_moved_retries < kMaxSlotMovedRetries &&
+                 (ClusterNowMs() - sctx->start_ms) < RpcBudget(sctx->plan.timeout_ms)) {
+        retry_moved = true;
+        retry_attempt = ++sctx->slot_moved_retries;
       } else {
         offload_merge = true;
       }
@@ -1064,6 +1085,51 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
 
   if (to_unblock) {
     UnblockSearchClient(sctx, to_unblock);
+    return;
+  }
+  if (retry_moved) {
+    GetSearchExecutor().Submit([sctx, retry_attempt]() {
+      if (retry_attempt >= 2) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      auto& mgr = ClusterManager::Instance();
+      std::vector<SearchShardEndpoint> new_shards;
+      std::string rerr;
+      bool collected = false;
+      {
+        DetachedCtxGuard guard(mgr);
+        if (guard) {
+          collected = CollectHealthyMasterShards(guard.get(), sctx->on_timeout_return, new_shards, rerr);
+        } else {
+          rerr = "ERR detached context unavailable during slot cutover retry";
+        }
+      }
+      ValkeyModuleBlockedClient* fail_bc = nullptr;
+      bool dispatch = false;
+      {
+        std::lock_guard<std::mutex> lk(sctx->mu);
+        if (sctx->finished || sctx->cancelled) return;
+        if (!collected || new_shards.empty()) {
+          if (rerr.empty()) rerr = "ERR cluster topology unavailable during slot cutover retry";
+          sctx->error_msg = std::move(rerr);
+          sctx->finished = true;
+          fail_bc = sctx->bc;
+          sctx->bc = nullptr;
+        } else {
+          sctx->shards = std::move(new_shards);
+          sctx->slices.clear();
+          sctx->sort_mode_set = false;
+          sctx->score_alias.clear();
+          sctx->saw_slot_moved = false;
+          dispatch = true;
+        }
+      }
+      if (fail_bc) {
+        UnblockSearchClient(sctx, fail_bc);
+      } else if (dispatch) {
+        DispatchSearchPhase1(sctx);
+      }
+    });
     return;
   }
   if (!offload_merge) return;
@@ -1136,7 +1202,8 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
 
 void DispatchSearchPhase1(const std::shared_ptr<ClusterSearchContext>& sctx) {
   auto& mgr = ClusterManager::Instance();
-  std::string encoded_p1;
+  std::vector<SearchShardEndpoint> shards_copy;
+  RpcSearchPhase1Request base_req;
   int64_t rem_timeout = 5000;
   {
     std::lock_guard<std::mutex> lk(sctx->mu);
@@ -1146,21 +1213,23 @@ void DispatchSearchPhase1(const std::shared_ptr<ClusterSearchContext>& sctx) {
                                              elapsed);
     sctx->plan.phase1_req.remaining_timeout_ms = sctx->plan.timeout_ms > 0 ? rem_timeout : 0;
     sctx->phase1_pending = sctx->shards.size();
-    EncodeSearchPhase1Request(sctx->plan.phase1_req, encoded_p1);
+    sctx->saw_slot_moved = false;
+    shards_copy = sctx->shards;
+    base_req = sctx->plan.phase1_req;
   }
 
-  for (const auto& ep : sctx->shards) {
+  for (const auto& ep : shards_copy) {
+    RpcSearchPhase1Request shard_req = base_req;
+    shard_req.assigned_slots = ep.assigned_slots;
     if (ep.is_myself) {
-      GetSearchExecutor().Submit([sctx, sidx = ep.shard_idx, nid = ep.node_id]() {
-        RpcSearchPhase1Request local_req;
-        {
-          std::lock_guard<std::mutex> lk(sctx->mu);
-          local_req = sctx->plan.phase1_req;
-        }
-        RpcSearchPhase1Response resp = ExecuteLocalSearchPhase1(local_req);
-        OnPhase1ShardDone(sctx, sidx, nid, true, false, "", std::move(resp));
-      });
+      GetSearchExecutor().Submit(
+          [sctx, sidx = ep.shard_idx, nid = ep.node_id, local_req = std::move(shard_req)]() {
+            RpcSearchPhase1Response resp = ExecuteLocalSearchPhase1(local_req);
+            OnPhase1ShardDone(sctx, sidx, nid, true, false, "", std::move(resp));
+          });
     } else {
+      std::string encoded_p1;
+      EncodeSearchPhase1Request(shard_req, encoded_p1);
       mgr.RpcClient().SendAsync(
           ep.node_id, ep.ip, ep.rpc_port, RpcOpCode::kRpcSearchPhase1, encoded_p1, rem_timeout,
           [sctx, sidx = ep.shard_idx, nid = ep.node_id](RpcResponse r) {
@@ -1258,7 +1327,8 @@ bool CollectHealthyMasterShards(ValkeyModuleCtx* ctx, bool on_timeout_return,
   if (!topo) return true;
   bool skipped_unavailable = false;
   uint32_t sidx = 0;
-  for (const auto& m : topo->masters) {
+  for (size_t mi = 0; mi < topo->masters.size(); ++mi) {
+    const auto& m = topo->masters[mi];
     // Skip masters that own 0 slots (e.g., dead old master after Replica failover or empty node)
     if (topo->has_slot_map && !m.owns_slots) continue;
     if (!m.is_healthy) {
@@ -1279,7 +1349,8 @@ bool CollectHealthyMasterShards(ValkeyModuleCtx* ctx, bool on_timeout_return,
       skipped_unavailable = true;
       continue;
     }
-    out_shards.push_back({sidx++, m.node_id, m.ip, m.rpc_port, m.is_myself});
+    auto assigned = topo->SlotRangesForMaster(static_cast<int16_t>(mi));
+    out_shards.push_back({sidx++, m.node_id, m.ip, m.rpc_port, m.is_myself, std::move(assigned)});
     if (out_shards.size() >= kMaxClusterFanout) break;
   }
   if (skipped_unavailable) {
@@ -1401,6 +1472,28 @@ void HandleSpellCheckRequest(const RpcFrame& req_frame, const std::string& /*pee
       });
 }
 
+void HandleSlotSkipMembersRequest(const RpcFrame& req_frame, const std::string& /*peer_ip*/,
+                                  ClusterRpcServer::ResponseSender send_resp) {
+  RpcSlotSkipMembersRequest req;
+  if (!DecodeSlotSkipMembersRequest(req_frame.payload, req)) {
+    RpcSlotSkipMembersResponse resp;
+    resp.ok = false;
+    resp.error_msg = "malformed SlotSkipMembers request";
+    std::string out;
+    EncodeSlotSkipMembersResponse(resp, out);
+    send_resp(RpcOpCode::kRpcSlotSkipMembersResp, kRpcFlagNone, std::move(out));
+    return;
+  }
+  // Pure in-memory read (zero Valkey GIL): deadlock-free even when target waits in IMPORT_COMPLETED.
+  GetSearchExecutor().Submit(
+      [req = std::move(req), send_resp = std::move(send_resp)]() mutable {
+        RpcSlotSkipMembersResponse resp = CollectLocalSlotSkipMembers(req);
+        std::string out;
+        EncodeSlotSkipMembersResponse(resp, out);
+        send_resp(RpcOpCode::kRpcSlotSkipMembersResp, kRpcFlagNone, std::move(out));
+      });
+}
+
 void HandleSuggestRequest(const RpcFrame& req_frame, const std::string& /*peer_ip*/,
                           ClusterRpcServer::ResponseSender send_resp) {
   RpcSuggestRequest req;
@@ -1414,30 +1507,23 @@ void HandleSuggestRequest(const RpcFrame& req_frame, const std::string& /*peer_i
     return;
   }
 
-  bool is_write = MatchArg(req.cmd_name, "FT.SUGADD") || MatchArg(req.cmd_name, "FT.SUGDEL");
   GetSearchExecutor().Submit(
-      [req = std::move(req), is_write, send_resp = std::move(send_resp)]() mutable {
+      [req = std::move(req), send_resp = std::move(send_resp)]() mutable {
         RpcSuggestResponse resp;
         bool mutated = false;
-        if (!is_write) {
-          // Pure read: ZERO remote Redis main thread touch!
-          ApplyLocalSuggestCommand(req.cmd_name, req.args, mutated, resp);
+        auto& mgr = ClusterManager::Instance();
+        if (mgr.IsShuttingDown()) {
+          resp.ok = false;
+          resp.error_msg = "ERR node shutting down";
         } else {
-          auto& mgr = ClusterManager::Instance();
-          if (mgr.IsShuttingDown()) {
+          DetachedCtxGuard guard(mgr);
+          if (!guard) {
             resp.ok = false;
-            resp.error_msg = "ERR node shutting down";
+            resp.error_msg = "ERR node thread-safe context unavailable";
           } else {
-            DetachedCtxGuard guard(mgr);
-            if (!guard) {
-              resp.ok = false;
-              resp.error_msg = "ERR node thread-safe context unavailable";
-            } else {
-              ValkeyModuleCtx* dctx = guard.get();
-              if (ApplyLocalSuggestCommand(req.cmd_name, req.args, mutated, resp) && mutated) {
-                ReplicateDdlCommand(dctx, req.cmd_name, req.args);
-              }
-            }
+            ValkeyModuleCtx* dctx = guard.get();
+            ValkeyModule_SelectDb(dctx, 0);
+            ApplyLocalSuggestCommand(dctx, req.cmd_name, req.args, mutated, resp);
           }
         }
         std::string out;
@@ -1472,6 +1558,8 @@ struct ClusterHybridContext {
   std::string error_msg;
 
   std::vector<std::vector<RpcFieldBm25Stats>> dfs_shard_stats;
+  bool saw_slot_moved = false;
+  int slot_moved_retries = 0;
   std::vector<ShardHybridSlice> slices;
 
   bool count_only = false;
@@ -1709,10 +1797,14 @@ void DispatchHybridPhase2(const std::shared_ptr<ClusterHybridContext>& hctx,
   }
 }
 
+void DispatchHybridPhase1(const std::shared_ptr<ClusterHybridContext>& hctx);
+
 void OnHybridPhase1ShardDone(const std::shared_ptr<ClusterHybridContext>& hctx, uint32_t shard_idx,
                              const std::string& node_id, bool ok, bool is_transient,
                              const std::string& err, RpcHybridPhase1Response&& resp) {
   bool offload_merge = false;
+  bool retry_moved = false;
+  int retry_attempt = 0;
   ValkeyModuleBlockedClient* to_unblock = nullptr;
 
   {
@@ -1730,6 +1822,8 @@ void OnHybridPhase1ShardDone(const std::shared_ptr<ClusterHybridContext>& hctx, 
       } else {
         ClusterManager::Instance().RecordPartialResult();
       }
+    } else if (resp.slot_moved) {
+      hctx->saw_slot_moved = true;
     } else {
       ShardHybridSlice slice;
       slice.shard_idx = shard_idx;
@@ -1746,6 +1840,10 @@ void OnHybridPhase1ShardDone(const std::shared_ptr<ClusterHybridContext>& hctx, 
         hctx->finished = true;
         to_unblock = hctx->bc;
         hctx->bc = nullptr;
+      } else if (hctx->saw_slot_moved && hctx->slot_moved_retries < kMaxSlotMovedRetries &&
+                 (ClusterNowMs() - hctx->start_ms) < RpcBudget(hctx->plan.timeout_ms)) {
+        retry_moved = true;
+        retry_attempt = ++hctx->slot_moved_retries;
       } else {
         offload_merge = true;
       }
@@ -1754,6 +1852,49 @@ void OnHybridPhase1ShardDone(const std::shared_ptr<ClusterHybridContext>& hctx, 
 
   if (to_unblock) {
     g_active_hybrids.Unblock(hctx, to_unblock);
+    return;
+  }
+  if (retry_moved) {
+    GetSearchExecutor().Submit([hctx, retry_attempt]() {
+      if (retry_attempt >= 2) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      auto& mgr = ClusterManager::Instance();
+      std::vector<SearchShardEndpoint> new_shards;
+      std::string rerr;
+      bool collected = false;
+      {
+        DetachedCtxGuard guard(mgr);
+        if (guard) {
+          collected = CollectHealthyMasterShards(guard.get(), hctx->on_timeout_return, new_shards, rerr);
+        } else {
+          rerr = "ERR detached context unavailable during slot cutover retry";
+        }
+      }
+      ValkeyModuleBlockedClient* fail_bc = nullptr;
+      bool dispatch = false;
+      {
+        std::lock_guard<std::mutex> lk(hctx->mu);
+        if (hctx->finished || hctx->cancelled) return;
+        if (!collected || new_shards.empty()) {
+          if (rerr.empty()) rerr = "ERR cluster topology unavailable during slot cutover retry";
+          hctx->error_msg = std::move(rerr);
+          hctx->finished = true;
+          fail_bc = hctx->bc;
+          hctx->bc = nullptr;
+        } else {
+          hctx->shards = std::move(new_shards);
+          hctx->slices.clear();
+          hctx->saw_slot_moved = false;
+          dispatch = true;
+        }
+      }
+      if (fail_bc) {
+        g_active_hybrids.Unblock(hctx, fail_bc);
+      } else if (dispatch) {
+        DispatchHybridPhase1(hctx);
+      }
+    });
     return;
   }
   if (!offload_merge) return;
@@ -1817,7 +1958,8 @@ void OnHybridPhase1ShardDone(const std::shared_ptr<ClusterHybridContext>& hctx, 
 
 void DispatchHybridPhase1(const std::shared_ptr<ClusterHybridContext>& hctx) {
   auto& mgr = ClusterManager::Instance();
-  std::string encoded_p1;
+  std::vector<SearchShardEndpoint> shards_copy;
+  RpcHybridPhase1Request base_req;
   int64_t rem_timeout = 5000;
   {
     std::lock_guard<std::mutex> lk(hctx->mu);
@@ -1827,21 +1969,23 @@ void DispatchHybridPhase1(const std::shared_ptr<ClusterHybridContext>& hctx) {
                                              elapsed);
     hctx->plan.phase1_req.remaining_timeout_ms = hctx->plan.timeout_ms > 0 ? rem_timeout : 0;
     hctx->phase1_pending = hctx->shards.size();
-    EncodeHybridPhase1Request(hctx->plan.phase1_req, encoded_p1);
+    hctx->saw_slot_moved = false;
+    shards_copy = hctx->shards;
+    base_req = hctx->plan.phase1_req;
   }
 
-  for (const auto& ep : hctx->shards) {
+  for (const auto& ep : shards_copy) {
+    RpcHybridPhase1Request shard_req = base_req;
+    shard_req.assigned_slots = ep.assigned_slots;
     if (ep.is_myself) {
-      GetSearchExecutor().Submit([hctx, sidx = ep.shard_idx, nid = ep.node_id]() {
-        RpcHybridPhase1Request local_req;
-        {
-          std::lock_guard<std::mutex> lk(hctx->mu);
-          local_req = hctx->plan.phase1_req;
-        }
-        RpcHybridPhase1Response resp = ExecuteLocalHybridPhase1(local_req);
-        OnHybridPhase1ShardDone(hctx, sidx, nid, true, false, "", std::move(resp));
-      });
+      GetSearchExecutor().Submit(
+          [hctx, sidx = ep.shard_idx, nid = ep.node_id, local_req = std::move(shard_req)]() {
+            RpcHybridPhase1Response resp = ExecuteLocalHybridPhase1(local_req);
+            OnHybridPhase1ShardDone(hctx, sidx, nid, true, false, "", std::move(resp));
+          });
     } else {
+      std::string encoded_p1;
+      EncodeHybridPhase1Request(shard_req, encoded_p1);
       mgr.RpcClient().SendAsync(
           ep.node_id, ep.ip, ep.rpc_port, RpcOpCode::kRpcHybridPhase1, encoded_p1, rem_timeout,
           [hctx, sidx = ep.shard_idx, nid = ep.node_id](RpcResponse r) {
@@ -2318,6 +2462,8 @@ struct ClusterAggContext {
     uint32_t shard_idx = 0;
     RpcAggMapResponse resp;
   };
+  bool saw_slot_moved = false;
+  int slot_moved_retries = 0;
   std::vector<ShardAggResult> shard_results;
 
   // Final post-Reduce rows
@@ -2530,6 +2676,7 @@ void RegisterClusterCoordinatorHandlers() {
   mgr.RegisterRpcHandler(RpcOpCode::kRpcSuggest, HandleSuggestRequest);
   mgr.RegisterRpcHandler(RpcOpCode::kRpcAggMap, HandleAggMapRequest);
   mgr.RegisterRpcHandler(RpcOpCode::kRpcCursor, HandleCursorRequest);
+  mgr.RegisterRpcHandler(RpcOpCode::kRpcSlotSkipMembers, HandleSlotSkipMembersRequest);
 }
 
 namespace {
@@ -2681,6 +2828,80 @@ int ExecuteClusterDdl(ValkeyModuleCtx* ctx, RpcOpCode opcode, const std::string&
   ValkeyModule_SetDisconnectCallback(bc, ClusterDdlDisconnectCallback);
   SendDdlPhase(ddl);
   return VALKEYMODULE_OK;
+}
+
+bool FetchSlotSkipMembersSync(
+    const std::vector<ShardNodeInfo>& source_peers,
+    const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges,
+    int64_t timeout_ms,
+    std::unordered_map<std::string, std::unordered_set<std::string>>& out_members) {
+  out_members.clear();
+  if (source_peers.empty() || slot_ranges.empty()) return true;
+  auto& mgr = ClusterManager::Instance();
+  if (mgr.IsShuttingDown()) return false;
+
+  RpcSlotSkipMembersRequest req;
+  req.slot_ranges = slot_ranges;
+  std::string encoded;
+  EncodeSlotSkipMembersRequest(req, encoded);
+
+  struct SyncState {
+    std::mutex mu;
+    size_t pending = 0;
+    bool all_ok = true;
+    std::unordered_map<std::string, std::unordered_set<std::string>> merged;
+    std::promise<bool> done;
+  };
+
+  std::vector<ShardNodeInfo> valid_peers;
+  valid_peers.reserve(source_peers.size());
+  for (const auto& p : source_peers) {
+    if (!p.is_myself && p.rpc_port_discovered && p.rpc_port > 0 && !p.ip.empty()) {
+      valid_peers.push_back(p);
+    }
+  }
+  if (valid_peers.empty()) return false;
+
+  auto st = std::make_shared<SyncState>();
+  st->pending = valid_peers.size();
+  auto fut = st->done.get_future();
+
+  for (const auto& peer : valid_peers) {
+    mgr.RpcClient().SendAsync(
+        peer.node_id, peer.ip, peer.rpc_port, RpcOpCode::kRpcSlotSkipMembers, encoded, timeout_ms,
+        [st](RpcResponse r) {
+          RpcSlotSkipMembersResponse resp;
+          bool ok = (r.status == RpcStatus::kOk) && ((r.flags & kRpcFlagError) == 0) &&
+                    DecodeSlotSkipMembersResponse(r.payload, resp) && resp.ok;
+          bool finish = false;
+          bool final_ok = false;
+          {
+            std::lock_guard<std::mutex> lk(st->mu);
+            if (!ok) {
+              st->all_ok = false;
+            } else {
+              for (auto& [idx_name, docs] : resp.index_members) {
+                auto& dst = st->merged[idx_name];
+                for (auto& d : docs) dst.insert(std::move(d));
+              }
+            }
+            if (st->pending > 0) --st->pending;
+            if (st->pending == 0) {
+              finish = true;
+              final_ok = st->all_ok;
+            }
+          }
+          if (finish) st->done.set_value(final_ok);
+        });
+  }
+
+  if (fut.wait_for(std::chrono::milliseconds(timeout_ms + 200)) != std::future_status::ready) {
+    return false;
+  }
+  if (!fut.get()) return false;
+  std::lock_guard<std::mutex> lk(st->mu);
+  out_members = std::move(st->merged);
+  return true;
 }
 
 void TriggerSchemaSyncIfNeeded(ValkeyModuleCtx* /*ctx*/) {
@@ -3335,11 +3556,8 @@ int ExecuteClusterSuggest(ValkeyModuleCtx* ctx, ClusterSuggestPlan plan) {
   if (!owner || owner->is_myself) {
     bool mutated = false;
     RpcSuggestResponse resp;
-    if (!ApplyLocalSuggestCommand(plan.cmd_name, plan.args, mutated, resp)) {
+    if (!ApplyLocalSuggestCommand(ctx, plan.cmd_name, plan.args, mutated, resp)) {
       return ValkeyModule_ReplyWithError(ctx, resp.error_msg.c_str());
-    }
-    if (plan.is_write && mutated) {
-      ValkeyModule_ReplicateVerbatim(ctx);
     }
     if (MatchArg(plan.cmd_name, "FT.SUGGET")) {
       long mult = 1 + (plan.sugget_withscores ? 1 : 0) + (plan.sugget_withpayloads ? 1 : 0);
@@ -3591,8 +3809,242 @@ int ExecuteClusterProfileSearch(ValkeyModuleCtx* ctx, ClusterProfileSearchPlan p
   return VALKEYMODULE_OK;
 }
 
-int ExecuteClusterAggregate(ValkeyModuleCtx* ctx, ClusterAggPlan plan) {
+namespace {
+
+void DispatchAggMap(const std::shared_ptr<ClusterAggContext>& c);
+
+void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
+                    const std::string& nid, bool ok, bool is_transient, const std::string& e,
+                    RpcAggMapResponse&& resp) {
+  bool offload_reduce = false;
+  bool retry_moved = false;
+  int retry_attempt = 0;
+  ValkeyModuleBlockedClient* to_unblock = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (c->finished || c->cancelled) return;
+    if (!ok || !resp.ok) {
+      bool allow_partial =
+          c->on_timeout_return && (ok ? IsTransientAppError(resp.error_msg) : is_transient);
+      if (!allow_partial) {
+        if (c->error_msg.empty()) {
+          std::string reason = !ok ? e : resp.error_msg;
+          c->error_msg = "ERR cluster aggregate shard failed (" +
+                         (nid.size() > 8 ? nid.substr(0, 8) : nid) + "): " + reason;
+        }
+      } else {
+        ClusterManager::Instance().RecordPartialResult();
+      }
+    } else if (resp.slot_moved) {
+      c->saw_slot_moved = true;
+    } else {
+      c->shard_results.push_back({sidx, std::move(resp)});
+    }
+
+    if (c->pending > 0) c->pending--;
+    if (c->pending == 0 && !c->finished) {
+      if (!c->error_msg.empty()) {
+        c->finished = true;
+        to_unblock = c->bc;
+        c->bc = nullptr;
+      } else if (c->saw_slot_moved && c->slot_moved_retries < kMaxSlotMovedRetries &&
+                 (ClusterNowMs() - c->start_ms) < RpcBudget(c->plan.timeout_ms)) {
+        retry_moved = true;
+        retry_attempt = ++c->slot_moved_retries;
+      } else {
+        offload_reduce = true;
+      }
+    }
+  }
+  if (to_unblock) {
+    g_active_aggs.Unblock(c, to_unblock);
+    return;
+  }
+  if (retry_moved) {
+    GetSearchExecutor().Submit([c, retry_attempt]() {
+      if (retry_attempt >= 2) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      auto& mgr = ClusterManager::Instance();
+      std::vector<SearchShardEndpoint> new_shards;
+      std::string rerr;
+      bool collected = false;
+      {
+        DetachedCtxGuard guard(mgr);
+        if (guard) {
+          collected = CollectHealthyMasterShards(guard.get(), c->on_timeout_return, new_shards, rerr);
+        } else {
+          rerr = "ERR detached context unavailable during slot cutover retry";
+        }
+      }
+      ValkeyModuleBlockedClient* fail_bc = nullptr;
+      bool dispatch = false;
+      {
+        std::lock_guard<std::mutex> lk(c->mu);
+        if (c->finished || c->cancelled) return;
+        if (!collected || new_shards.empty()) {
+          if (rerr.empty()) rerr = "ERR cluster topology unavailable during slot cutover retry";
+          c->error_msg = std::move(rerr);
+          c->finished = true;
+          fail_bc = c->bc;
+          c->bc = nullptr;
+        } else {
+          c->shards = std::move(new_shards);
+          c->shard_results.clear();
+          c->saw_slot_moved = false;
+          dispatch = true;
+        }
+      }
+      if (fail_bc) {
+        g_active_aggs.Unblock(c, fail_bc);
+      } else if (dispatch) {
+        DispatchAggMap(c);
+      }
+    });
+    return;
+  }
+  if (!offload_reduce) return;
+
+  // Offload MergeAndFinalizeGroups + ExecuteAggPipelineStages from IoLoop to SearchExecutor
+  GetSearchExecutor().Submit([c]() {
+    std::vector<ClusterAggContext::ShardAggResult> shard_results;
+    ClusterAggPlan plan_copy;
+    int64_t start_ms = 0;
+    {
+      std::lock_guard<std::mutex> lk(c->mu);
+      if (c->finished || c->cancelled) return;
+      shard_results = std::move(c->shard_results);
+      plan_copy = c->plan;
+      start_ms = c->start_ms;
+    }
+
+    std::sort(shard_results.begin(), shard_results.end(),
+              [](const auto& a, const auto& b) { return a.shard_idx < b.shard_idx; });
+
+    std::vector<AggRow> rows;
+    std::string reduce_err;
+    if (plan_copy.map_req.mode == 1) {
+      std::vector<std::vector<PartialGroup>> all_groups;
+      all_groups.reserve(shard_results.size());
+      for (auto& sr : shard_results) {
+        all_groups.push_back(std::move(sr.resp.partial_groups));
+      }
+      MergeAndFinalizeGroups(all_groups, plan_copy.map_req.groupby_stage.reducers,
+                             static_cast<size_t>(plan_copy.map_req.max_groups), rows, reduce_err);
+    } else {
+      struct RawItem {
+        std::string doc_id;
+        bool has_knn_dist = false;
+        double knn_dist = 0.0;
+        AggRow row;
+      };
+      std::unordered_set<std::string> seen_ids;
+      std::vector<RawItem> items;
+      for (auto& sr : shard_results) {
+        for (auto& rr : sr.resp.raw_rows) {
+          if (!rr.doc_id.empty() && !seen_ids.insert(rr.doc_id).second) continue;
+          RawItem item;
+          item.doc_id = std::move(rr.doc_id);
+          item.has_knn_dist = rr.has_knn_dist;
+          item.knn_dist = rr.knn_dist;
+          for (auto& [k, v] : rr.fields) item.row[k] = std::move(v);
+          items.push_back(std::move(item));
+        }
+      }
+      if (plan_copy.is_knn && plan_copy.knn_k > 0) {
+        std::sort(items.begin(), items.end(), [](const RawItem& a, const RawItem& b) {
+          if (a.knn_dist != b.knn_dist) return a.knn_dist < b.knn_dist;
+          return a.doc_id < b.doc_id;
+        });
+        if (items.size() > plan_copy.knn_k) items.resize(plan_copy.knn_k);
+      }
+      rows.reserve(items.size());
+      for (auto& it : items) rows.push_back(std::move(it.row));
+    }
+
+    if (reduce_err.empty() && !plan_copy.reduce_stages.empty()) {
+      int64_t deadline_ms =
+          (plan_copy.timeout_ms > 0) ? SaturatingAddMs(start_ms, plan_copy.timeout_ms) : 0;
+      ExecuteAggPipelineStages(rows, plan_copy.reduce_stages, deadline_ms, reduce_err);
+    }
+
+    ValkeyModuleBlockedClient* unblock_bc = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(c->mu);
+      if (c->finished || c->cancelled) return;
+      if (!reduce_err.empty()) {
+        c->error_msg = std::move(reduce_err);
+      } else {
+        c->final_rows = std::move(rows);
+      }
+      c->finished = true;
+      unblock_bc = c->bc;
+      c->bc = nullptr;
+    }
+    g_active_aggs.Unblock(c, unblock_bc);
+  });
+}
+
+void DispatchAggMap(const std::shared_ptr<ClusterAggContext>& c) {
   auto& mgr = ClusterManager::Instance();
+  std::vector<SearchShardEndpoint> shards_copy;
+  RpcAggMapRequest base_req;
+  int64_t rem_timeout = 5000;
+  {
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (c->finished || c->cancelled) return;
+    int64_t elapsed = ClusterNowMs() - c->start_ms;
+    rem_timeout = std::max<int64_t>(200, RpcBudget(c->plan.timeout_ms) - elapsed);
+    c->plan.map_req.remaining_timeout_ms = c->plan.timeout_ms > 0 ? rem_timeout : 0;
+    c->pending = c->shards.size();
+    c->saw_slot_moved = false;
+    shards_copy = c->shards;
+    base_req = c->plan.map_req;
+  }
+
+  for (const auto& ep : shards_copy) {
+    RpcAggMapRequest shard_req = base_req;
+    shard_req.assigned_slots = ep.assigned_slots;
+    if (ep.is_myself) {
+      GetSearchExecutor().Submit(
+          [c, sidx = ep.shard_idx, nid = ep.node_id, local_req = std::move(shard_req)]() {
+            RpcAggMapResponse resp = ExecuteLocalAggMap(local_req);
+            OnAggShardDone(c, sidx, nid, true, false, "", std::move(resp));
+          });
+    } else {
+      std::string encoded;
+      EncodeAggMapRequest(shard_req, encoded);
+      mgr.RpcClient().SendAsync(
+          ep.node_id, ep.ip, ep.rpc_port, RpcOpCode::kRpcAggMap, encoded, rem_timeout,
+          [c, sidx = ep.shard_idx, nid = ep.node_id](RpcResponse r) {
+            if (r.status != RpcStatus::kOk) {
+              OnAggShardDone(c, sidx, nid, false,
+                             IsTransientRpcFailure(r.status, r.flags, r.error_msg),
+                             std::string(RpcStatusToString(r.status)) +
+                                 (r.error_msg.empty() ? "" : (": " + r.error_msg)),
+                             {});
+              return;
+            }
+            if (r.flags & kRpcFlagError) {
+              std::string emsg = r.error_msg.empty() ? "remote aggregate error" : r.error_msg;
+              OnAggShardDone(c, sidx, nid, false, IsTransientRpcFailure(r.status, r.flags, emsg),
+                             emsg, {});
+              return;
+            }
+            RpcAggMapResponse aresp;
+            if (!DecodeAggMapResponse(r.payload, aresp)) {
+              OnAggShardDone(c, sidx, nid, false, false, "malformed aggregate response", {});
+              return;
+            }
+            OnAggShardDone(c, sidx, nid, true, false, "", std::move(aresp));
+          });
+    }
+  }
+}
+
+}  // namespace
+
+int ExecuteClusterAggregate(ValkeyModuleCtx* ctx, ClusterAggPlan plan) {
   bool on_timeout_return = IsOnTimeoutReturn();
   std::vector<SearchShardEndpoint> shards;
   std::string err;
@@ -3627,164 +4079,7 @@ int ExecuteClusterAggregate(ValkeyModuleCtx* ctx, ClusterAggPlan plan) {
   g_active_aggs.Register(bc, actx);
   ValkeyModule_SetDisconnectCallback(bc, ClusterAggDisconnectCallback);
 
-  std::string encoded;
-  EncodeAggMapRequest(actx->plan.map_req, encoded);
-  int64_t timeout_ms = RpcBudget(actx->plan.timeout_ms);
-
-  auto OnDone = [](const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
-                   const std::string& nid, bool ok, bool is_transient, const std::string& e,
-                   RpcAggMapResponse&& resp) {
-    bool offload_reduce = false;
-    ValkeyModuleBlockedClient* to_unblock = nullptr;
-    {
-      std::lock_guard<std::mutex> lk(c->mu);
-      if (c->finished || c->cancelled) return;
-      if (!ok || !resp.ok) {
-        bool allow_partial =
-            c->on_timeout_return && (ok ? IsTransientAppError(resp.error_msg) : is_transient);
-        if (!allow_partial) {
-          if (c->error_msg.empty()) {
-            std::string reason = !ok ? e : resp.error_msg;
-            c->error_msg = "ERR cluster aggregate shard failed (" +
-                           (nid.size() > 8 ? nid.substr(0, 8) : nid) + "): " + reason;
-          }
-        } else {
-          ClusterManager::Instance().RecordPartialResult();
-        }
-      } else {
-        c->shard_results.push_back({sidx, std::move(resp)});
-      }
-
-      if (c->pending > 0) c->pending--;
-      if (c->pending == 0 && !c->finished) {
-        if (!c->error_msg.empty()) {
-          c->finished = true;
-          to_unblock = c->bc;
-          c->bc = nullptr;
-        } else {
-          offload_reduce = true;
-        }
-      }
-    }
-    if (to_unblock) {
-      g_active_aggs.Unblock(c, to_unblock);
-      return;
-    }
-    if (!offload_reduce) return;
-
-    // Offload MergeAndFinalizeGroups + ExecuteAggPipelineStages from IoLoop to SearchExecutor
-    GetSearchExecutor().Submit([c]() {
-      std::vector<ClusterAggContext::ShardAggResult> shard_results;
-      ClusterAggPlan plan_copy;
-      int64_t start_ms = 0;
-      {
-        std::lock_guard<std::mutex> lk(c->mu);
-        if (c->finished || c->cancelled) return;
-        shard_results = std::move(c->shard_results);
-        plan_copy = c->plan;
-        start_ms = c->start_ms;
-      }
-
-      std::sort(shard_results.begin(), shard_results.end(),
-                [](const auto& a, const auto& b) { return a.shard_idx < b.shard_idx; });
-
-      std::vector<AggRow> rows;
-      std::string reduce_err;
-      if (plan_copy.map_req.mode == 1) {
-        std::vector<std::vector<PartialGroup>> all_groups;
-        all_groups.reserve(shard_results.size());
-        for (auto& sr : shard_results) {
-          all_groups.push_back(std::move(sr.resp.partial_groups));
-        }
-        MergeAndFinalizeGroups(all_groups, plan_copy.map_req.groupby_stage.reducers,
-                               static_cast<size_t>(plan_copy.map_req.max_groups), rows, reduce_err);
-      } else {
-        struct RawItem {
-          std::string doc_id;
-          bool has_knn_dist = false;
-          double knn_dist = 0.0;
-          AggRow row;
-        };
-        std::unordered_set<std::string> seen_ids;
-        std::vector<RawItem> items;
-        for (auto& sr : shard_results) {
-          for (auto& rr : sr.resp.raw_rows) {
-            if (!rr.doc_id.empty() && !seen_ids.insert(rr.doc_id).second) continue;
-            RawItem item;
-            item.doc_id = std::move(rr.doc_id);
-            item.has_knn_dist = rr.has_knn_dist;
-            item.knn_dist = rr.knn_dist;
-            for (auto& [k, v] : rr.fields) item.row[k] = std::move(v);
-            items.push_back(std::move(item));
-          }
-        }
-        if (plan_copy.is_knn && plan_copy.knn_k > 0) {
-          std::sort(items.begin(), items.end(), [](const RawItem& a, const RawItem& b) {
-            if (a.knn_dist != b.knn_dist) return a.knn_dist < b.knn_dist;
-            return a.doc_id < b.doc_id;
-          });
-          if (items.size() > plan_copy.knn_k) items.resize(plan_copy.knn_k);
-        }
-        rows.reserve(items.size());
-        for (auto& it : items) rows.push_back(std::move(it.row));
-      }
-
-      if (reduce_err.empty() && !plan_copy.reduce_stages.empty()) {
-        int64_t deadline_ms =
-            (plan_copy.timeout_ms > 0) ? SaturatingAddMs(start_ms, plan_copy.timeout_ms) : 0;
-        ExecuteAggPipelineStages(rows, plan_copy.reduce_stages, deadline_ms, reduce_err);
-      }
-
-      ValkeyModuleBlockedClient* unblock_bc = nullptr;
-      {
-        std::lock_guard<std::mutex> lk(c->mu);
-        if (c->finished || c->cancelled) return;
-        if (!reduce_err.empty()) {
-          c->error_msg = std::move(reduce_err);
-        } else {
-          c->final_rows = std::move(rows);
-        }
-        c->finished = true;
-        unblock_bc = c->bc;
-        c->bc = nullptr;
-      }
-      g_active_aggs.Unblock(c, unblock_bc);
-    });
-  };
-
-  for (const auto& ep : actx->shards) {
-    if (ep.is_myself) {
-      GetSearchExecutor().Submit([actx, sidx = ep.shard_idx, nid = ep.node_id, OnDone]() {
-        RpcAggMapResponse resp = ExecuteLocalAggMap(actx->plan.map_req);
-        OnDone(actx, sidx, nid, true, false, "", std::move(resp));
-      });
-    } else {
-      mgr.RpcClient().SendAsync(
-          ep.node_id, ep.ip, ep.rpc_port, RpcOpCode::kRpcAggMap, encoded, timeout_ms,
-          [actx, sidx = ep.shard_idx, nid = ep.node_id, OnDone](RpcResponse r) {
-            if (r.status != RpcStatus::kOk) {
-              OnDone(actx, sidx, nid, false,
-                     IsTransientRpcFailure(r.status, r.flags, r.error_msg),
-                     std::string(RpcStatusToString(r.status)) +
-                         (r.error_msg.empty() ? "" : (": " + r.error_msg)),
-                     {});
-              return;
-            }
-            if (r.flags & kRpcFlagError) {
-              std::string emsg = r.error_msg.empty() ? "remote aggregate error" : r.error_msg;
-              OnDone(actx, sidx, nid, false, IsTransientRpcFailure(r.status, r.flags, emsg), emsg,
-                     {});
-              return;
-            }
-            RpcAggMapResponse aresp;
-            if (!DecodeAggMapResponse(r.payload, aresp)) {
-              OnDone(actx, sidx, nid, false, false, "malformed aggregate response", {});
-              return;
-            }
-            OnDone(actx, sidx, nid, true, false, "", std::move(aresp));
-          });
-    }
-  }
+  DispatchAggMap(actx);
   return VALKEYMODULE_OK;
 }
 
