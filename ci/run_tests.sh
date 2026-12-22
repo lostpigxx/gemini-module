@@ -278,6 +278,8 @@ launch_job "Cluster: gemini-crdt 3-node Cluster + multi-site sync" \
   python3 ci/crdt_cluster_test.py "./$BUILD_DIR/gemini_crdt.so"
 launch_job "Cluster: gemini-crdt atomic slot migration (Valkey 9)" \
   python3 ci/crdt_atomic_slot_migration_test.py "./$BUILD_DIR/gemini_crdt.so"
+launch_job "Cluster: all 9 modules atomic slot migration (Valkey 9.1)" \
+  python3 ci/all_modules_atomic_slot_migration_test.py "./$BUILD_DIR"
 launch_job "Cluster: 3-node Cluster" \
   python3 ci/cluster_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
 launch_job "Chaos: 6-node 3-module combined chaos" \

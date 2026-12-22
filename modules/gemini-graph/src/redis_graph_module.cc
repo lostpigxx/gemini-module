@@ -23,6 +23,19 @@ void OnSwapDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t
   }
 }
 
+void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* data) {
+  if (subevent != VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED &&
+      subevent != VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
+    return;
+  }
+  const auto* info = static_cast<const ValkeyModuleAtomicSlotMigrationInfo*>(data);
+  if (info && info->version == 1 && info->slot_ranges && info->num_slot_ranges > 0) {
+    ClearGraphChunkStagingForSlotRanges(info->slot_ranges, info->num_slot_ranges);
+  } else {
+    ClearGraphChunkStagingForSlotRanges(nullptr, 0);
+  }
+}
+
 }  // namespace
 
 extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
@@ -31,7 +44,8 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
   }
 
   ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS |
-                                    VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
+                                         VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED |
+                                         VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
   if (ValkeyModule_RegisterNumericConfig(
           ctx, "max-depth", 10, VALKEYMODULE_CONFIG_DEFAULT, 1, 64,
@@ -114,6 +128,7 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
 
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, OnFlushDbEvent);
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_SwapDB, OnSwapDbEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_AtomicSlotMigration, OnAtomicSlotMigrationEvent);
 
   ValkeyModule_RegisterInfoFunc(ctx, [](ValkeyModuleInfoCtx* ictx, int /*for_crash_report*/) {
     const auto& m = GetGraphMetrics();

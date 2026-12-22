@@ -50,7 +50,8 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
 
   ValkeyModule_SetModuleOptions(
       ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS |
-               VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
+               VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED |
+               VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
   const char* type_name = JsonCompatMode ? kTypeNameCompat : kTypeNameNative;
   int encver = JsonCompatMode ? kJsonEncVerCompat : kJsonEncVerBinary;

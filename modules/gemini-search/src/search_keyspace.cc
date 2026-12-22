@@ -1298,3 +1298,31 @@ void OnReplicationRoleChanged(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
   }
   mgr.BroadcastHello(ctx, /*request_reply=*/false);
 }
+
+void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
+                                uint64_t subevent, void* data) {
+  if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED ||
+      subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_COMPLETED) {
+    const auto* info = static_cast<const ValkeyModuleAtomicSlotMigrationInfo*>(data);
+    if (info && info->version == 1 && info->slot_ranges && info->num_slot_ranges > 0) {
+      auto in_ranges = [&](const std::string& key) {
+        int slot = ValkeyModule_ClusterKeySlotC(key.data(), key.size());
+        for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
+          if (slot >= info->slot_ranges[i].start && slot <= info->slot_ranges[i].end) return true;
+        }
+        return false;
+      };
+      for (auto it = g_pending_json_key_retries.begin(); it != g_pending_json_key_retries.end();) {
+        if (in_ranges(it->first)) {
+          it = g_pending_json_key_retries.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  } else if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
+    if (ctx && !g_pending_json_key_retries.empty()) {
+      ArmJsonKeyRetryTimer(ctx, 20);
+    }
+  }
+}

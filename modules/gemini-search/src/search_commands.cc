@@ -278,6 +278,8 @@ int RegisterSearchCommands(ValkeyModuleCtx* ctx) {
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Loading, OnLoadingEvent);
   ValkeyModule_SubscribeToServerEvent(
       ctx, ValkeyModuleEvent_ReplicationRoleChanged, OnReplicationRoleChanged);
+  ValkeyModule_SubscribeToServerEvent(
+      ctx, ValkeyModuleEvent_AtomicSlotMigration, OnAtomicSlotMigrationEvent);
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Config, OnConfigChangeEvent);
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Shutdown, OnSearchShutdownEvent);
 

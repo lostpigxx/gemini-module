@@ -66,7 +66,8 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
   }
 
   ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS |
-                                    VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
+                                         VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED |
+                                         VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
   if (ValkeyModule_RegisterNumericConfig(
           ctx, "aof-chunk-bytes", 65536, VALKEYMODULE_CONFIG_DEFAULT | VALKEYMODULE_CONFIG_MEMORY,

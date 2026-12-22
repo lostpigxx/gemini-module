@@ -85,7 +85,9 @@ int64_t ResolveNow(bool has_now, int64_t explicit_now) {
 }
 
 bool IsReplaying(ValkeyModuleCtx* ctx) {
-  return (ValkeyModule_GetContextFlags(ctx) & (VALKEYMODULE_CTX_FLAGS_REPLICATED | VALKEYMODULE_CTX_FLAGS_LOADING)) != 0;
+  return (ValkeyModule_GetContextFlags(ctx) &
+          (VALKEYMODULE_CTX_FLAGS_REPLICATED | VALKEYMODULE_CTX_FLAGS_LOADING |
+           VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
 }
 
 QueueLimits SnapshotEffectiveLimits(ValkeyModuleCtx* ctx) {
@@ -1713,6 +1715,26 @@ void ClearQueueChunkStaging(int dbnum) {
     } else {
       ++it;
     }
+  }
+}
+
+void ClearQueueChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, uint32_t count) {
+  auto& staging = GetChunkStaging();
+  if (!ranges || count == 0) {
+    staging.clear();
+    return;
+  }
+  for (auto it = staging.begin(); it != staging.end();) {
+    int slot = ValkeyModule_ClusterKeySlotC(it->first.key.data(), it->first.key.size());
+    bool matched = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (slot >= ranges[i].start && slot <= ranges[i].end) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) it = staging.erase(it);
+    else ++it;
   }
 }
 

@@ -1812,7 +1812,8 @@ int TsLoadChunkCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     if (prev_ts && meta_complete) ReconcileReload(ctx, kname, *ts);
     // AOF replay cannot serve queries between metadata packets. Build the
     // index once, but preserve immediate visibility for live LOADCHUNK calls.
-    if (meta_complete || !(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+    if (meta_complete || !(ValkeyModule_GetContextFlags(ctx) &
+                           (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT))) {
       LabelIndexManager::Instance().GetDb(ValkeyModule_GetSelectedDb(ctx)).Upsert(kname, ts->Labels());
     }
   }

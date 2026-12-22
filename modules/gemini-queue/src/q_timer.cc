@@ -1,6 +1,7 @@
 #include "q_timer.h"
 
 #include <algorithm>
+#include <array>
 #include <string>
 
 #include "q_commands.h"
@@ -18,6 +19,13 @@ QueueSchedule& GetTrackedQueues() {
 }
 
 bool g_timer_armed = false;
+std::array<uint16_t, 16384> g_importing_slots{};
+
+bool IsQueueSlotImporting(std::string_view key) {
+  int slot = ValkeyModule_ClusterKeySlotC(key.data(), key.size());
+  return slot >= 0 && slot < static_cast<int>(g_importing_slots.size()) &&
+         g_importing_slots[static_cast<size_t>(slot)] > 0;
+}
 
 void QueueTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/);
 
@@ -57,6 +65,7 @@ void QueueTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
     for (size_t step = 0; step < due_keys.size() && budget > 0; ++step) {
       ++visited;
       const TrackedQueueId& tk = due_keys[step];
+      if (IsQueueSlotImporting(tk.key)) continue;
       size_t remaining_keys = due_keys.size() - step;
       uint32_t key_budget = std::max<uint32_t>(1, budget / static_cast<uint32_t>(remaining_keys));
 
@@ -137,6 +146,32 @@ void UntrackQueueKey(int db_id, std::string_view key) {
 void ClearTrackedQueues(int db_id) { GetTrackedQueues().Clear(db_id); }
 
 void SwapTrackedQueues(int db1, int db2) { GetTrackedQueues().Swap(db1, db2); }
+
+void MarkQueueSlotsImporting(const ValkeyModuleSlotRange* ranges, uint32_t count) {
+  if (!ranges) return;
+  for (uint32_t i = 0; i < count; ++i) {
+    int lo = std::max(0, ranges[i].start);
+    int hi = std::min(static_cast<int>(g_importing_slots.size()) - 1, ranges[i].end);
+    for (int s = lo; s <= hi; ++s) {
+      ++g_importing_slots[static_cast<size_t>(s)];
+    }
+  }
+}
+
+void UnmarkQueueSlotsImporting(const ValkeyModuleSlotRange* ranges, uint32_t count) {
+  if (!ranges || count == 0) {
+    g_importing_slots.fill(0);
+    return;
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    int lo = std::max(0, ranges[i].start);
+    int hi = std::min(static_cast<int>(g_importing_slots.size()) - 1, ranges[i].end);
+    for (int s = lo; s <= hi; ++s) {
+      auto& ref = g_importing_slots[static_cast<size_t>(s)];
+      if (ref > 0) --ref;
+    }
+  }
+}
 
 void StartQueueTimer(ValkeyModuleCtx* ctx) {
   if (!g_timer_armed) {

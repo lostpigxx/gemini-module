@@ -23,7 +23,9 @@ namespace gemini_graph {
 namespace {
 
 bool IsReplay(ValkeyModuleCtx* ctx) {
-  return ValkeyModule_GetContextFlags(ctx) & (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_REPLICATED);
+  return ValkeyModule_GetContextFlags(ctx) &
+         (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_REPLICATED |
+          VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT);
 }
 
 std::string_view StrView(ValkeyModuleString* s) {
@@ -1798,6 +1800,39 @@ void ClearGraphChunkStaging(int dbid) {
   }
   for (auto it = st.entries.begin(); it != st.entries.end();) {
     if (it->second.dbid == dbid) {
+      st.total_bytes -= it->second.buffer.size();
+      it = st.entries.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void ClearGraphChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, uint32_t count) {
+  auto& st = GetChunkStagingState();
+  if (!ranges || count == 0) {
+    st.entries.clear();
+    st.total_bytes = 0;
+    return;
+  }
+  for (auto it = st.entries.begin(); it != st.entries.end();) {
+    if (it->second.owner != 0) {
+      ++it;
+      continue;
+    }
+    auto colon = it->first.find(':');
+    std::string_view key_part = (colon != std::string::npos)
+                                    ? std::string_view(it->first).substr(colon + 1)
+                                    : std::string_view(it->first);
+    int slot = ValkeyModule_ClusterKeySlotC(key_part.data(), key_part.size());
+    bool matched = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (slot >= ranges[i].start && slot <= ranges[i].end) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) {
       st.total_bytes -= it->second.buffer.size();
       it = st.entries.erase(it);
     } else {

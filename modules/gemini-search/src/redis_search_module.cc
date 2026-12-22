@@ -241,7 +241,8 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
 
   gemini_search::SetSearchAllocator(ValkeyModule_Alloc, ValkeyModule_Free);
 
-  ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS);
+  ValkeyModule_SetModuleOptions(
+      ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS | VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
   ValkeyModuleTypeMethods tm = {};
   tm.version = VALKEYMODULE_TYPE_METHOD_VERSION;

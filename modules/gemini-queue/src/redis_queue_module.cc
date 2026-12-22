@@ -33,6 +33,22 @@ void OnSwapDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t
   }
 }
 
+void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* data) {
+  const auto* info = static_cast<const ValkeyModuleAtomicSlotMigrationInfo*>(data);
+  const ValkeyModuleSlotRange* ranges = (info && info->version == 1) ? info->slot_ranges : nullptr;
+  const uint32_t count = (info && info->version == 1) ? info->num_slot_ranges : 0;
+  if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED) {
+    MarkQueueSlotsImporting(ranges, count);
+  } else if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED ||
+             subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
+    UnmarkQueueSlotsImporting(ranges, count);
+    ClearQueueChunkStagingForSlotRanges(ranges, count);
+    if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
+      StartQueueTimer(ctx);
+    }
+  }
+}
+
 void OnQueueRdbLoaded(int db_id, const char* key_ptr, size_t key_len, int64_t next_wake_ms, uint32_t terminals) {
   TrackQueueKey(db_id, std::string_view(key_ptr, key_len), next_wake_ms, terminals);
 }
@@ -72,7 +88,9 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
     return VALKEYMODULE_ERR;
   }
 
-  ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS | VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
+  ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS |
+                                         VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED |
+                                         VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
   if (ValkeyModule_RegisterNumericConfig(
           ctx, "max-jobs-per-key", kDefaultMaxJobsPerKey, VALKEYMODULE_CONFIG_DEFAULT, 1, 10000000,
@@ -183,6 +201,7 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
 
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, OnFlushDbEvent);
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_SwapDB, OnSwapDbEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_AtomicSlotMigration, OnAtomicSlotMigrationEvent);
 
   ValkeyModule_SubscribeToKeyspaceEvents(
       ctx, VALKEYMODULE_NOTIFY_GENERIC | VALKEYMODULE_NOTIFY_EXPIRED | VALKEYMODULE_NOTIFY_EVICTED |

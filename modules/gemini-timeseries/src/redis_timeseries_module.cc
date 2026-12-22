@@ -198,7 +198,8 @@ constexpr char kMigrateOut[] = "TS._MIGRATEOUT";
 int ReplayMigrateOut(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 2) return ValkeyModule_WrongArity(ctx);
   const int flags = ValkeyModule_GetContextFlags(ctx);
-  if (!(flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED | VALKEYMODULE_CTX_FLAGS_LOADING))) {
+  if (!(flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED | VALKEYMODULE_CTX_FLAGS_LOADING |
+                 VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT))) {
     return ValkeyModule_ReplyWithError(ctx, "ERR TSDB: internal migration replay only");
   }
   auto* key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE | VALKEYMODULE_OPEN_KEY_NOEFFECTS);
@@ -433,7 +434,8 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
   }
 
   ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS |
-                                    VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
+                                         VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED |
+                                         VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
   if (ValkeyModule_RegisterNumericConfig(
           ctx, "retention-policy", 0, VALKEYMODULE_CONFIG_DEFAULT, 0, 3153600000000LL,

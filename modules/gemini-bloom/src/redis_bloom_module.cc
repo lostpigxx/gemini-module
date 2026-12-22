@@ -172,7 +172,8 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
     return VALKEYMODULE_ERR;
   }
 
-  ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS);
+  ValkeyModule_SetModuleOptions(
+      ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS | VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
   // Data type name "MBbloom--" matches RedisBloom's wire format for RDB
   // interoperability. Module identity "GeminiBloom" is separate.

@@ -1256,13 +1256,24 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   ValkeyModule_SignalModifiedKey(ctx, argv[1]);
 
   // Replicate only after full decode succeeds so failed loads never leak staging state to replicas/AOF.
-  if (!replay) {
-    std::string_view payload = complete.buffer;
+  // During Valkey 9 atomic slot import, the server proxies replication directly from the source
+  // stream and uses ValkeyModule_Replicate strictly for the importing node's own AOF.
+  const bool slot_import =
+      (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT) != 0;
+  if (!replay || slot_import) {
+    std::string reencoded;
+    std::string_view payload;
+    if (!replay) {
+      payload = complete.buffer;
+    } else {
+      EncodeLimiter(*lim, &reencoded);
+      payload = reencoded;
+    }
     const auto total_chunks = (payload.size() + kDefaultAofChunkSize - 1) / kDefaultAofChunkSize;
     for (size_t i = 0; i < total_chunks; ++i) {
       auto part = payload.substr(i * kDefaultAofChunkSize, kDefaultAofChunkSize);
       ValkeyModule_Replicate(ctx, "RL.LOADCHUNK", "sllb", argv[1], static_cast<long long>(i),
-                            static_cast<long long>(total_chunks), part.data(), part.size());
+                             static_cast<long long>(total_chunks), part.data(), part.size());
     }
   }
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
@@ -1290,6 +1301,33 @@ void ClearRateLimitChunkStaging(int dbnum) {
     } else {
       ++it;
     }
+  }
+}
+
+void ClearRateLimitChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, uint32_t count) {
+  auto& staging = GetChunkStaging();
+  if (!ranges || count == 0) {
+    for (auto it = staging.begin(); it != staging.end();) {
+      if (it->first.client == 0) it = staging.erase(it);
+      else ++it;
+    }
+    return;
+  }
+  for (auto it = staging.begin(); it != staging.end();) {
+    if (it->first.client != 0) {
+      ++it;
+      continue;
+    }
+    int slot = ValkeyModule_ClusterKeySlotC(it->first.key.data(), it->first.key.size());
+    bool matched = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (slot >= ranges[i].start && slot <= ranges[i].end) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) it = staging.erase(it);
+    else ++it;
   }
 }
 

@@ -13,6 +13,7 @@ namespace gemini_queue {
 
 int RegisterQueueCommands(ValkeyModuleCtx* ctx);
 void ClearQueueChunkStaging(int dbnum);
+void ClearQueueChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, uint32_t count);
 void SwapQueueChunkStaging(int db1, int db2);
 void PruneStaleQueueChunkStaging(int64_t now_ms);
 void ResetLastTickWork();

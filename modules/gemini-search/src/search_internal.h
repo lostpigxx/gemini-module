@@ -252,6 +252,7 @@ void OnFlushDbEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subeve
 void OnSwapDbEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
 void OnLoadingEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
 void OnReplicationRoleChanged(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
+void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent, void* data);
 
 // Aggregation cursor & profile helpers (defined in search_agg_cmds.cc)
 void ReplyCursorBatch(ValkeyModuleCtx* ctx, uint64_t cursor_id, AggCursor& cursor);

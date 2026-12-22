@@ -7,7 +7,11 @@
 class CreationBudget {
  public:
   explicit CreationBudget(ValkeyModuleCtx* ctx) : ctx_(ctx) {
-    if (ValkeyModule_GetContextFlags(ctx) & (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_REPLICATED)) return;
+    if (ValkeyModule_GetContextFlags(ctx) &
+        (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_REPLICATED |
+         VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) {
+      return;
+    }
     // Avoid constructing INFO memory for every small key on unlimited servers.
     if (ValkeyModule_GetUsedMemoryRatio && ValkeyModule_GetUsedMemoryRatio() == 0) return;
     auto* info = ValkeyModule_GetServerInfo(ctx, "memory");
