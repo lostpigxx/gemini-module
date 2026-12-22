@@ -3,11 +3,11 @@
 #include <atomic>
 #include <cstdint>
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #endif
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #include "q_types.h"
@@ -17,7 +17,7 @@ namespace gemini_queue {
 inline constexpr const char* kQueueTypeName = "GmQueue--";
 inline constexpr int kQueueRdbEncVer = 1;
 
-extern RedisModuleType* QueueModuleType;
+extern ValkeyModuleType* QueueModuleType;
 
 struct QueueModuleConfig {
   std::atomic<uint32_t> max_jobs_per_key{kDefaultMaxJobsPerKey};
@@ -55,14 +55,14 @@ QueueLimits SnapshotQueueLimits();
 using OnQueueLoadedHook = void (*)(int db_id, const char* key_ptr, size_t key_len, int64_t next_wake_ms, uint32_t terminals);
 void SetOnQueueLoadedHook(OnQueueLoadedHook hook);
 
-void* RdbLoadQueue(RedisModuleIO* rdb, int encver);
-void RdbSaveQueue(RedisModuleIO* rdb, void* value);
-void AofRewriteQueue(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void* RdbLoadQueue(ValkeyModuleIO* rdb, int encver);
+void RdbSaveQueue(ValkeyModuleIO* rdb, void* value);
+void AofRewriteQueue(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeQueue(void* value);
-size_t QueueMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
-void DigestQueue(RedisModuleDigest* md, void* value);
-void* CopyQueue2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortQueue2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragQueue(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+size_t QueueMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestQueue(ValkeyModuleDigest* md, void* value);
+void* CopyQueue2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortQueue2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragQueue(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);
 
 }  // namespace gemini_queue

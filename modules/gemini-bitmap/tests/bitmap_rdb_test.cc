@@ -1,8 +1,7 @@
-#define REDISMODULE_EXPERIMENTAL_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 
@@ -18,7 +17,7 @@ using namespace gemini_bitmap;
 
 class BitmapRdbTest : public ::testing::Test {
  protected:
-  void SetUp() override { InstallMockRedisModuleIO(); }
+  void SetUp() override { InstallMockValkeyModuleIO(); }
 };
 
 TEST_F(BitmapRdbTest, RoundTripAllContainerTypesAnd64Bit) {
@@ -145,16 +144,16 @@ TEST_F(BitmapRdbTest, MalformedRdbContentValidationAndTypeCallbacks) {
   // 1. Non-increasing high32 shards rejected
   {
     MockRdbStream s;
-    RedisModule_SaveUnsigned(s.IO(), 2);   // num_shards = 2
-    RedisModule_SaveUnsigned(s.IO(), 5);   // shard 0 high32 = 5
-    RedisModule_SaveUnsigned(s.IO(), 1);   // n_containers = 1
-    RedisModule_SaveUnsigned(s.IO(), 0);   // key16 = 0
-    RedisModule_SaveUnsigned(s.IO(), 0);   // kArray
-    RedisModule_SaveUnsigned(s.IO(), 1);   // count = 1
+    ValkeyModule_SaveUnsigned(s.IO(), 2);   // num_shards = 2
+    ValkeyModule_SaveUnsigned(s.IO(), 5);   // shard 0 high32 = 5
+    ValkeyModule_SaveUnsigned(s.IO(), 1);   // n_containers = 1
+    ValkeyModule_SaveUnsigned(s.IO(), 0);   // key16 = 0
+    ValkeyModule_SaveUnsigned(s.IO(), 0);   // kArray
+    ValkeyModule_SaveUnsigned(s.IO(), 1);   // count = 1
     uint16_t v = 1;
-    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(&v), sizeof(v));
-    RedisModule_SaveUnsigned(s.IO(), 5);   // shard 1 high32 = 5 (duplicate/non-increasing!)
-    RedisModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(&v), sizeof(v));
+    ValkeyModule_SaveUnsigned(s.IO(), 5);   // shard 1 high32 = 5 (duplicate/non-increasing!)
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
     s.Rewind();
     EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
   }
@@ -162,15 +161,15 @@ TEST_F(BitmapRdbTest, MalformedRdbContentValidationAndTypeCallbacks) {
   // 2. Non-increasing key16 containers rejected
   {
     MockRdbStream s;
-    RedisModule_SaveUnsigned(s.IO(), 1);   // num_shards = 1
-    RedisModule_SaveUnsigned(s.IO(), 0);   // high32 = 0
-    RedisModule_SaveUnsigned(s.IO(), 2);   // n_containers = 2
-    RedisModule_SaveUnsigned(s.IO(), 10);  // key16 = 10
-    RedisModule_SaveUnsigned(s.IO(), 0);   // kArray
-    RedisModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);   // num_shards = 1
+    ValkeyModule_SaveUnsigned(s.IO(), 0);   // high32 = 0
+    ValkeyModule_SaveUnsigned(s.IO(), 2);   // n_containers = 2
+    ValkeyModule_SaveUnsigned(s.IO(), 10);  // key16 = 10
+    ValkeyModule_SaveUnsigned(s.IO(), 0);   // kArray
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
     uint16_t v = 1;
-    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(&v), sizeof(v));
-    RedisModule_SaveUnsigned(s.IO(), 5);   // key16 = 5 (< 10)
+    ValkeyModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(&v), sizeof(v));
+    ValkeyModule_SaveUnsigned(s.IO(), 5);   // key16 = 5 (< 10)
     s.Rewind();
     EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
   }
@@ -178,14 +177,14 @@ TEST_F(BitmapRdbTest, MalformedRdbContentValidationAndTypeCallbacks) {
   // 3. Unsorted Array elements rejected
   {
     MockRdbStream s;
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 0);   // kArray
-    RedisModule_SaveUnsigned(s.IO(), 2);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);   // kArray
+    ValkeyModule_SaveUnsigned(s.IO(), 2);
     uint16_t bad_vals[2] = {50, 10};
-    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(bad_vals), sizeof(bad_vals));
+    ValkeyModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(bad_vals), sizeof(bad_vals));
     s.Rewind();
     EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
   }
@@ -193,14 +192,14 @@ TEST_F(BitmapRdbTest, MalformedRdbContentValidationAndTypeCallbacks) {
   // 4. Bitset popcount mismatch rejected
   {
     MockRdbStream s;
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 1);   // kBitset
-    RedisModule_SaveUnsigned(s.IO(), 5000);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);   // kBitset
+    ValkeyModule_SaveUnsigned(s.IO(), 5000);
     uint64_t words[kBitsetWords] = {};     // actual popcnt = 0 != 5000
-    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(words), sizeof(words));
+    ValkeyModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(words), sizeof(words));
     s.Rewind();
     EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
   }
@@ -208,14 +207,14 @@ TEST_F(BitmapRdbTest, MalformedRdbContentValidationAndTypeCallbacks) {
   // 5. Overlapping / adjacent RunContainer runs rejected
   {
     MockRdbStream s;
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 2);   // kRun
-    RedisModule_SaveUnsigned(s.IO(), 2);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 2);   // kRun
+    ValkeyModule_SaveUnsigned(s.IO(), 2);
     Run16 bad_runs[2] = {{10, 5}, {16, 3}};  // adjacent (end+1 == 16)
-    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(bad_runs), sizeof(bad_runs));
+    ValkeyModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(bad_runs), sizeof(bad_runs));
     s.Rewind();
     EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
   }
@@ -223,11 +222,11 @@ TEST_F(BitmapRdbTest, MalformedRdbContentValidationAndTypeCallbacks) {
   // 6. Unknown container tag rejected
   {
     MockRdbStream s;
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 99);  // invalid tag
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 99);  // invalid tag
     s.Rewind();
     EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
   }
@@ -389,24 +388,24 @@ TEST_F(BitmapRdbTest, DecodeNormalizesFragmentedRunAndSparseBitset) {
   // 4. RDB LoadContainerRdb with 32768 singleton runs & sparse Bitset -> both normalized.
   {
     MockRdbStream s;
-    RedisModule_SaveUnsigned(s.IO(), 1);  // num_shards = 1
-    RedisModule_SaveUnsigned(s.IO(), 0);  // high32 = 0
-    RedisModule_SaveUnsigned(s.IO(), 2);  // n_containers = 2
+    ValkeyModule_SaveUnsigned(s.IO(), 1);  // num_shards = 1
+    ValkeyModule_SaveUnsigned(s.IO(), 0);  // high32 = 0
+    ValkeyModule_SaveUnsigned(s.IO(), 2);  // n_containers = 2
     // Container 0: 32768 singleton runs -> Bitset
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(ContainerType::kRun));
-    RedisModule_SaveUnsigned(s.IO(), 32768);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(ContainerType::kRun));
+    ValkeyModule_SaveUnsigned(s.IO(), 32768);
     std::vector<Run16> runs(32768);
     for (uint32_t i = 0; i < 32768; i++) runs[i] = {static_cast<uint16_t>(i * 2), 0};
-    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(runs.data()),
+    ValkeyModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(runs.data()),
                                  runs.size() * sizeof(Run16));
     // Container 1: sparse Bitset (card = 50) -> Array
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(ContainerType::kBitset));
-    RedisModule_SaveUnsigned(s.IO(), 50);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(ContainerType::kBitset));
+    ValkeyModule_SaveUnsigned(s.IO(), 50);
     uint64_t words[kBitsetWords] = {};
     for (uint32_t i = 0; i < 50; i++) words[0] |= (1ULL << i);
-    RedisModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(words), sizeof(words));
+    ValkeyModule_SaveStringBuffer(s.IO(), reinterpret_cast<const char*>(words), sizeof(words));
 
     s.Rewind();
     void* loaded_ptr = RdbLoadBitmap(s.IO(), kBitmapRdbEncVer);
@@ -424,7 +423,7 @@ TEST_F(BitmapRdbTest, RejectsEmptyRdbAndOversizedWireHeaderCounts) {
   // 1. Empty RDB (num_shards == 0) rejected to keep RDB/AOF semantics consistent.
   {
     MockRdbStream s;
-    RedisModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
     s.Rewind();
     EXPECT_EQ(RdbLoadBitmap(s.IO(), kBitmapRdbEncVer), nullptr);
   }
@@ -506,30 +505,30 @@ TEST_F(BitmapRdbTest, IncrementalDefragRespectsBudgetResumesAndHandlesMutations)
     int alloc_calls = 0;
   };
 
-  auto prev_alloc = RedisModule_DefragAlloc;
-  auto prev_stop = RedisModule_DefragShouldStop;
-  auto prev_get = RedisModule_DefragCursorGet;
-  auto prev_set = RedisModule_DefragCursorSet;
+  auto prev_alloc = ValkeyModule_DefragAlloc;
+  auto prev_stop = ValkeyModule_DefragShouldStop;
+  auto prev_get = ValkeyModule_DefragCursorGet;
+  auto prev_set = ValkeyModule_DefragCursorSet;
 
-  RedisModule_DefragAlloc = [](RedisModuleDefragCtx* ctx, void* ptr) -> void* {
+  ValkeyModule_DefragAlloc = [](ValkeyModuleDefragCtx* ctx, void* ptr) -> void* {
     if (ctx) reinterpret_cast<MockBudgetDefragCtx*>(ctx)->alloc_calls++;
     return Mock_DefragAlloc(ctx, ptr);
   };
-  RedisModule_DefragShouldStop = [](RedisModuleDefragCtx* ctx) -> int {
+  ValkeyModule_DefragShouldStop = [](ValkeyModuleDefragCtx* ctx) -> int {
     auto* c = reinterpret_cast<MockBudgetDefragCtx*>(ctx);
     c->checks_in_slice++;
     return (c->checks_in_slice >= c->checks_before_stop) ? 1 : 0;
   };
-  RedisModule_DefragCursorGet = [](RedisModuleDefragCtx* ctx, unsigned long* out) -> int {
+  ValkeyModule_DefragCursorGet = [](ValkeyModuleDefragCtx* ctx, unsigned long* out) -> int {
     auto* c = reinterpret_cast<MockBudgetDefragCtx*>(ctx);
-    if (c->cursor == 0) return REDISMODULE_ERR;
+    if (c->cursor == 0) return VALKEYMODULE_ERR;
     *out = c->cursor;
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   };
-  RedisModule_DefragCursorSet = [](RedisModuleDefragCtx* ctx, unsigned long cur) -> int {
+  ValkeyModule_DefragCursorSet = [](ValkeyModuleDefragCtx* ctx, unsigned long cur) -> int {
     auto* c = reinterpret_cast<MockBudgetDefragCtx*>(ctx);
     c->cursor = cur;
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   };
 
   // Build bitmap with 80 low containers (mixed Array/Bitset/Run) + 200 high shards.
@@ -563,7 +562,7 @@ TEST_F(BitmapRdbTest, IncrementalDefragRespectsBudgetResumesAndHandlesMutations)
   int slices = 0;
   while (true) {
     dctx.checks_in_slice = 0;
-    int rc = DefragBitmap(reinterpret_cast<RedisModuleDefragCtx*>(&dctx), nullptr, &ptr);
+    int rc = DefragBitmap(reinterpret_cast<ValkeyModuleDefragCtx*>(&dctx), nullptr, &ptr);
     slices++;
     ASSERT_LT(slices, 100);
     if (rc == 0) break;
@@ -586,7 +585,7 @@ TEST_F(BitmapRdbTest, IncrementalDefragRespectsBudgetResumesAndHandlesMutations)
   bool mutated_high = false;
   while (true) {
     dctx2.checks_in_slice = 0;
-    int rc = DefragBitmap(reinterpret_cast<RedisModuleDefragCtx*>(&dctx2), nullptr, &ptr);
+    int rc = DefragBitmap(reinterpret_cast<ValkeyModuleDefragCtx*>(&dctx2), nullptr, &ptr);
     bm = static_cast<RoaringBitmap*>(ptr);
     slices++;
     ASSERT_LT(slices, 200);
@@ -619,8 +618,8 @@ TEST_F(BitmapRdbTest, IncrementalDefragRespectsBudgetResumesAndHandlesMutations)
   FreeBitmap(clone);
   FreeBitmap(bm);
 
-  RedisModule_DefragAlloc = prev_alloc;
-  RedisModule_DefragShouldStop = prev_stop;
-  RedisModule_DefragCursorGet = prev_get;
-  RedisModule_DefragCursorSet = prev_set;
+  ValkeyModule_DefragAlloc = prev_alloc;
+  ValkeyModule_DefragShouldStop = prev_stop;
+  ValkeyModule_DefragCursorGet = prev_get;
+  ValkeyModule_DefragCursorSet = prev_set;
 }

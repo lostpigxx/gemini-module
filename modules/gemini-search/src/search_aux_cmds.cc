@@ -118,28 +118,28 @@ bool ApplyLocalSuggestCommand(const std::string& cmd_name,
 }
 
 // FT.SUGADD <dict> <string> <score> [INCR] [PAYLOAD <payload>]
-int FtSugAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtSugAddCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                            int argc) {
-  if (argc < 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::string dict_name(ArgView(argv[1]));
   if (ArgView(argv[2]).size() > SuggestDict::kMaxSuggestionBytes) {
-    return RedisModule_ReplyWithError(ctx, "ERR suggestion exceeds maximum length");
+    return ValkeyModule_ReplyWithError(ctx, "ERR suggestion exceeds maximum length");
   }
   std::string score_str(ArgView(argv[3]));
   char* ep = nullptr;
   double score_check = std::strtod(score_str.c_str(), &ep);
   if (score_str.empty() || *ep != '\0' || !std::isfinite(score_check)) {
-    return RedisModule_ReplyWithError(ctx, "ERR invalid score");
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid score");
   }
 
   std::vector<std::string> args;
   args.reserve(static_cast<size_t>(argc - 1));
   for (int i = 1; i < argc; i++) args.emplace_back(ArgView(argv[i]));
 
-  int ctx_flags = RedisModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
+  int ctx_flags = ValkeyModule_GetContextFlags(ctx);
+  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
   if (!is_replicated && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     gemini_search::ClusterSuggestPlan splan;
     splan.cmd_name = "FT.SUGADD";
@@ -152,17 +152,17 @@ int FtSugAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   bool mutated = false;
   gemini_search::RpcSuggestResponse resp;
   if (!ApplyLocalSuggestCommand("FT.SUGADD", args, mutated, resp)) {
-    return RedisModule_ReplyWithError(ctx, resp.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, resp.error_msg.c_str());
   }
-  if (mutated) RedisModule_ReplicateVerbatim(ctx);
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(resp.int_reply));
+  if (mutated) ValkeyModule_ReplicateVerbatim(ctx);
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(resp.int_reply));
 }
 
 // FT.SUGGET <dict> <prefix> [FUZZY] [WITHSCORES] [WITHPAYLOADS] [MAX <n>]
-int FtSugGetCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtSugGetCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                            int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::string dict_name(ArgView(argv[1]));
   bool withscores = false;
@@ -190,30 +190,30 @@ int FtSugGetCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   bool mutated = false;
   gemini_search::RpcSuggestResponse resp;
   if (!ApplyLocalSuggestCommand("FT.SUGGET", args, mutated, resp)) {
-    return RedisModule_ReplyWithError(ctx, resp.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, resp.error_msg.c_str());
   }
 
   long multiplier = 1 + (withscores ? 1 : 0) + (withpayloads ? 1 : 0);
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(resp.entries.size()) * multiplier);
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(resp.entries.size()) * multiplier);
   for (const auto& entry : resp.entries) {
-    RedisModule_ReplyWithCString(ctx, entry.str.c_str());
-    if (withscores) RedisModule_ReplyWithCString(ctx, std::to_string(entry.score).c_str());
-    if (withpayloads) RedisModule_ReplyWithCString(ctx, entry.payload.c_str());
+    ValkeyModule_ReplyWithCString(ctx, entry.str.c_str());
+    if (withscores) ValkeyModule_ReplyWithCString(ctx, std::to_string(entry.score).c_str());
+    if (withpayloads) ValkeyModule_ReplyWithCString(ctx, entry.payload.c_str());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // FT.SUGDEL <dict> <string>
-int FtSugDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtSugDelCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                            int argc) {
-  if (argc != 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc != 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::string dict_name(ArgView(argv[1]));
   std::vector<std::string> args = {dict_name, ArgStr(argv[2])};
 
-  int ctx_flags = RedisModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
+  int ctx_flags = ValkeyModule_GetContextFlags(ctx);
+  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
   if (!is_replicated && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     gemini_search::ClusterSuggestPlan splan;
     splan.cmd_name = "FT.SUGDEL";
@@ -226,17 +226,17 @@ int FtSugDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   bool mutated = false;
   gemini_search::RpcSuggestResponse resp;
   if (!ApplyLocalSuggestCommand("FT.SUGDEL", args, mutated, resp)) {
-    return RedisModule_ReplyWithError(ctx, resp.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, resp.error_msg.c_str());
   }
-  if (mutated) RedisModule_ReplicateVerbatim(ctx);
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(resp.int_reply));
+  if (mutated) ValkeyModule_ReplicateVerbatim(ctx);
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(resp.int_reply));
 }
 
 // FT.SUGLEN <dict>
-int FtSugLenCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtSugLenCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                            int argc) {
-  if (argc != 2) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::string dict_name(ArgView(argv[1]));
   std::vector<std::string> args = {dict_name};
@@ -253,9 +253,9 @@ int FtSugLenCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   bool mutated = false;
   gemini_search::RpcSuggestResponse resp;
   if (!ApplyLocalSuggestCommand("FT.SUGLEN", args, mutated, resp)) {
-    return RedisModule_ReplyWithError(ctx, resp.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, resp.error_msg.c_str());
   }
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(resp.int_reply));
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(resp.int_reply));
 }
 
 bool ApplyLocalDictAdd(const std::vector<std::string>& args, int64_t& out_added,
@@ -314,20 +314,20 @@ bool ApplyLocalSynUpdate(const std::vector<std::string>& args, std::string& err_
 }
 
 // FT.DICTADD <dict> <term> [term ...]
-int FtDictAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtDictAddCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                             int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::vector<std::string> args;
   args.reserve(static_cast<size_t>(argc - 1));
   for (int i = 1; i < argc; i++) args.emplace_back(ArgView(argv[i]));
 
-  int ctx_flags = RedisModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
-  bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
-                                            REDISMODULE_CTX_FLAGS_SLAVE |
-                                            REDISMODULE_CTX_FLAGS_LOADING)) != 0;
+  int ctx_flags = ValkeyModule_GetContextFlags(ctx);
+  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
+  bool is_replica_or_replay = (ctx_flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED |
+                                            VALKEYMODULE_CTX_FLAGS_REPLICA |
+                                            VALKEYMODULE_CTX_FLAGS_LOADING)) != 0;
   if (!is_replicated && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     return gemini_search::ExecuteClusterDdl(
         ctx, gemini_search::RpcOpCode::kRpcDdlDict, "FT.DICTADD", args, /*reply_integer=*/true);
@@ -336,32 +336,32 @@ int FtDictAddCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   int64_t added = 0;
   std::string err;
   if (!ApplyLocalDictAdd(args, added, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
   if (added > 0) {
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
     if (gemini_search::ClusterManager::Instance().IsClusterMode() && !is_replica_or_replay) {
       SetPersistedSchemaEpoch(gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
     }
   }
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(added));
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(added));
 }
 
 // FT.DICTDEL <dict> <term> [term ...]
-int FtDictDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtDictDelCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                             int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::vector<std::string> args;
   args.reserve(static_cast<size_t>(argc - 1));
   for (int i = 1; i < argc; i++) args.emplace_back(ArgView(argv[i]));
 
-  int ctx_flags = RedisModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
-  bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
-                                            REDISMODULE_CTX_FLAGS_SLAVE |
-                                            REDISMODULE_CTX_FLAGS_LOADING)) != 0;
+  int ctx_flags = ValkeyModule_GetContextFlags(ctx);
+  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
+  bool is_replica_or_replay = (ctx_flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED |
+                                            VALKEYMODULE_CTX_FLAGS_REPLICA |
+                                            VALKEYMODULE_CTX_FLAGS_LOADING)) != 0;
   if (!is_replicated && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     return gemini_search::ExecuteClusterDdl(
         ctx, gemini_search::RpcOpCode::kRpcDdlDict, "FT.DICTDEL", args, /*reply_integer=*/true);
@@ -370,22 +370,22 @@ int FtDictDelCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   int64_t removed = 0;
   std::string err;
   if (!ApplyLocalDictDel(args, removed, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
   if (removed > 0) {
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
     if (gemini_search::ClusterManager::Instance().IsClusterMode() && !is_replica_or_replay) {
       SetPersistedSchemaEpoch(gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
     }
   }
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(removed));
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(removed));
 }
 
 // FT.DICTDUMP <dict>
-int FtDictDumpCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtDictDumpCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                              int argc) {
-  if (argc != 2) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::string dict_name(ArgView(argv[1]));
   std::vector<std::string> terms;
@@ -393,23 +393,23 @@ int FtDictDumpCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     std::shared_lock<std::shared_mutex> dlk(GetTermDictsMutex());
     auto it = GetTermDicts().find(dict_name);
     if (it == GetTermDicts().end()) {
-      RedisModule_ReplyWithArray(ctx, 0);
-      return REDISMODULE_OK;
+      ValkeyModule_ReplyWithArray(ctx, 0);
+      return VALKEYMODULE_OK;
     }
     terms = it->second.Dump();
   }
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(terms.size()));
-  for (auto& t : terms) RedisModule_ReplyWithCString(ctx, t.c_str());
-  return REDISMODULE_OK;
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(terms.size()));
+  for (auto& t : terms) ValkeyModule_ReplyWithCString(ctx, t.c_str());
+  return VALKEYMODULE_OK;
 }
 
 // FT.SYNUPDATE <index> <group_id> [SKIPINITIALSCAN] <term> [term ...]
-int FtSynUpdateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtSynUpdateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                                int argc) {
   if (argc < 4 || (argc == 4 && MatchArg(ArgView(argv[3]), "SKIPINITIALSCAN"))) {
-    return RedisModule_WrongArity(ctx);
+    return ValkeyModule_WrongArity(ctx);
   }
-  RedisModule_AutoMemory(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::vector<std::string> args;
   args.reserve(static_cast<size_t>(argc - 1));
@@ -419,15 +419,15 @@ int FtSynUpdateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
     if (GetIndices().find(idx_str) == GetIndices().end()) {
-      return RedisModule_ReplyWithError(ctx, "ERR index not found");
+      return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
     }
   }
 
-  int ctx_flags = RedisModule_GetContextFlags(ctx);
-  bool is_replicated = (ctx_flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
-  bool is_replica_or_replay = (ctx_flags & (REDISMODULE_CTX_FLAGS_REPLICATED |
-                                            REDISMODULE_CTX_FLAGS_SLAVE |
-                                            REDISMODULE_CTX_FLAGS_LOADING)) != 0;
+  int ctx_flags = ValkeyModule_GetContextFlags(ctx);
+  bool is_replicated = (ctx_flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
+  bool is_replica_or_replay = (ctx_flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED |
+                                            VALKEYMODULE_CTX_FLAGS_REPLICA |
+                                            VALKEYMODULE_CTX_FLAGS_LOADING)) != 0;
   if (!is_replicated && gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     return gemini_search::ExecuteClusterDdl(
         ctx, gemini_search::RpcOpCode::kRpcDdlSyn, "FT.SYNUPDATE", args, /*reply_integer=*/false);
@@ -435,23 +435,23 @@ int FtSynUpdateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   std::string err;
   if (!ApplyLocalSynUpdate(args, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
-  RedisModule_ReplicateVerbatim(ctx);
+  ValkeyModule_ReplicateVerbatim(ctx);
   if (gemini_search::ClusterManager::Instance().IsClusterMode() && !is_replica_or_replay) {
     SetPersistedSchemaEpoch(gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
   }
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // FT.SYNDUMP <index>
-int FtSynDumpCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtSynDumpCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                             int argc) {
-  if (argc != 2) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto entry_ptr = GetIndexEntryShared(std::string(ArgView(argv[1])));
-  if (!entry_ptr) return RedisModule_ReplyWithError(ctx, "ERR index not found");
+  if (!entry_ptr) return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
 
   std::vector<std::pair<std::string, std::vector<std::string>>> groups;
   {
@@ -465,17 +465,17 @@ int FtSynDumpCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       term_groups[t].push_back(gid);
     }
   }
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(term_groups.size()) * 2);
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(term_groups.size()) * 2);
   for (auto& [term, gids] : term_groups) {
     std::sort(gids.begin(), gids.end());
     gids.erase(std::unique(gids.begin(), gids.end()), gids.end());
-    RedisModule_ReplyWithStringBuffer(ctx, term.data(), term.size());
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(gids.size()));
+    ValkeyModule_ReplyWithStringBuffer(ctx, term.data(), term.size());
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(gids.size()));
     for (const auto& gid : gids) {
-      RedisModule_ReplyWithStringBuffer(ctx, gid.data(), gid.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, gid.data(), gid.size());
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 gemini_search::RpcSpellCheckResponse ExecuteLocalSpellCheck(
@@ -548,14 +548,14 @@ gemini_search::RpcSpellCheckResponse ExecuteLocalSpellCheck(
 }
 
 // FT.SPELLCHECK <index> <query> [DISTANCE <d>] [TERMS INCLUDE|EXCLUDE <dict>]
-int FtSpellCheckCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtSpellCheckCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                                int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
   auto entry_ptr = GetIndexEntryShared(idx_str);
-  if (!entry_ptr) return RedisModule_ReplyWithError(ctx, "ERR index not found");
+  if (!entry_ptr) return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
   auto& entry = *entry_ptr;
 
   std::string query_str(ArgView(argv[2]));
@@ -684,27 +684,27 @@ int FtSpellCheckCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   };
 
   // Reply: array of [TERM, term, [[score, suggestion], ...]]
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(results.size()));
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(results.size()));
   for (auto& ss : results) {
-    RedisModule_ReplyWithArray(ctx, 3);
-    RedisModule_ReplyWithSimpleString(ctx, "TERM");
-    RedisModule_ReplyWithCString(ctx, ss.term.c_str());
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(ss.suggestions.size()));
+    ValkeyModule_ReplyWithArray(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "TERM");
+    ValkeyModule_ReplyWithCString(ctx, ss.term.c_str());
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(ss.suggestions.size()));
     for (auto& [score, sug] : ss.suggestions) {
-      RedisModule_ReplyWithArray(ctx, 2);
+      ValkeyModule_ReplyWithArray(ctx, 2);
       auto score_str = FormatSpellScore(score);
-      RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
-      RedisModule_ReplyWithStringBuffer(ctx, sug.data(), sug.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, sug.data(), sug.size());
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // FT.CONFIG GET|SET <param> [value]
-int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtConfigCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                            int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto sub = ArgView(argv[1]);
   std::string param(ArgView(argv[2]));
@@ -713,38 +713,38 @@ int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (MatchArg(sub, "GET")) {
     std::shared_lock<std::shared_mutex> lk(GetConfigMutex());
     if (param == "*") {
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(GetConfig().size()));
+      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(GetConfig().size()));
       for (auto& [k, v] : GetConfig()) {
-        RedisModule_ReplyWithArray(ctx, 2);
-        RedisModule_ReplyWithCString(ctx, k.c_str());
-        RedisModule_ReplyWithCString(ctx, v.c_str());
+        ValkeyModule_ReplyWithArray(ctx, 2);
+        ValkeyModule_ReplyWithCString(ctx, k.c_str());
+        ValkeyModule_ReplyWithCString(ctx, v.c_str());
       }
-      return REDISMODULE_OK;
+      return VALKEYMODULE_OK;
     }
     auto it = GetConfig().find(param);
     if (it == GetConfig().end()) {
-      return RedisModule_ReplyWithError(ctx, "ERR unknown config parameter");
+      return ValkeyModule_ReplyWithError(ctx, "ERR unknown config parameter");
     }
-    RedisModule_ReplyWithArray(ctx, 1);
-    RedisModule_ReplyWithArray(ctx, 2);
-    RedisModule_ReplyWithCString(ctx, it->first.c_str());
-    RedisModule_ReplyWithCString(ctx, it->second.c_str());
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, 1);
+    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithCString(ctx, it->first.c_str());
+    ValkeyModule_ReplyWithCString(ctx, it->second.c_str());
+    return VALKEYMODULE_OK;
   }
 
   if (MatchArg(sub, "SET")) {
-    if (argc < 4) return RedisModule_WrongArity(ctx);
-    int cflags = RedisModule_GetContextFlags(ctx);
-    if ((cflags & REDISMODULE_CTX_FLAGS_SLAVE) &&
-        (cflags & REDISMODULE_CTX_FLAGS_READONLY)) {
-      return RedisModule_ReplyWithError(
+    if (argc < 4) return ValkeyModule_WrongArity(ctx);
+    int cflags = ValkeyModule_GetContextFlags(ctx);
+    if ((cflags & VALKEYMODULE_CTX_FLAGS_REPLICA) &&
+        (cflags & VALKEYMODULE_CTX_FLAGS_READONLY)) {
+      return ValkeyModule_ReplyWithError(
           ctx, "READONLY You can't write against a read only replica.");
     }
     std::string val(ArgView(argv[3]));
     {
       std::shared_lock<std::shared_mutex> lk(GetConfigMutex());
       if (GetConfig().find(param) == GetConfig().end()) {
-        return RedisModule_ReplyWithError(ctx, "ERR unknown config parameter");
+        return ValkeyModule_ReplyWithError(ctx, "ERR unknown config parameter");
       }
     }
     if (param == "DEFAULT_SCORER") {
@@ -753,23 +753,23 @@ int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       if (up == "BM25STD") up = "BM25";
       if (up != "BM25" && up != "TFIDF" && up != "TFIDF.DOCNORM" &&
           up != "DISMAX" && up != "DOCSCORE") {
-        return RedisModule_ReplyWithError(
+        return ValkeyModule_ReplyWithError(
             ctx, "ERR DEFAULT_SCORER must be BM25, TFIDF, TFIDF.DOCNORM, DISMAX, or DOCSCORE");
       }
       val = up;
     } else if (param == "ON_TIMEOUT") {
       if (MatchArg(val, "FAIL")) val = "FAIL";
       else if (MatchArg(val, "RETURN")) val = "RETURN";
-      else return RedisModule_ReplyWithError(ctx, "ERR ON_TIMEOUT must be FAIL or RETURN");
+      else return ValkeyModule_ReplyWithError(ctx, "ERR ON_TIMEOUT must be FAIL or RETURN");
     } else if (!SearchNumericValueInRange(param, val)) {
-      return RedisModule_ReplyWithError(ctx, "ERR numeric config parameter out of range");
+      return ValkeyModule_ReplyWithError(ctx, "ERR numeric config parameter out of range");
     } else if (param == "CLUSTER_ENABLED" || param == "CLUSTER_BM25_DFS") {
       if (val == "1" || MatchArg(val, "TRUE") || MatchArg(val, "YES")) {
         val = "1";
       } else if (val == "0" || MatchArg(val, "FALSE") || MatchArg(val, "NO")) {
         val = "0";
       } else {
-        return RedisModule_ReplyWithError(ctx, "ERR parameter must be 0 or 1");
+        return ValkeyModule_ReplyWithError(ctx, "ERR parameter must be 0 or 1");
       }
       if (param == "CLUSTER_ENABLED") {
         gemini_search::ClusterManager::Instance().SetClusterEnabled(val == "1");
@@ -779,18 +779,18 @@ int FtConfigCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       std::unique_lock<std::shared_mutex> lk(GetConfigMutex());
       GetConfig()[param] = std::move(val);
     }
-    return RedisModule_ReplyWithSimpleString(ctx, "OK");
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
 
-  return RedisModule_ReplyWithError(ctx, "ERR FT.CONFIG requires GET or SET");
+  return ValkeyModule_ReplyWithError(ctx, "ERR FT.CONFIG requires GET or SET");
 }
 
 
 // FT._DEBUG [CLUSTER [PING [timeout_ms]]]
-int FtDebugCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+int FtDebugCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc >= 2 && MatchArg(ArgView(argv[1]), "CLUSTER")) {
     return gemini_search::HandleDebugClusterCommand(ctx, argv, argc);
   }
-  return RedisModule_ReplyWithSimpleString(ctx, "GeminiSearch OK");
+  return ValkeyModule_ReplyWithSimpleString(ctx, "GeminiSearch OK");
 }
 

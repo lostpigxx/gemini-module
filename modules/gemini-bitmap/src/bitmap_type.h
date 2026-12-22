@@ -1,16 +1,16 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _BITMAP_TYPE_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _BITMAP_TYPE_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _BITMAP_TYPE_API_DEFINED
 #endif
 
@@ -45,16 +45,16 @@ struct BitmapModuleConfig {
 BitmapModuleConfig& GetBitmapConfig();
 BitmapModuleMetrics& GetBitmapMetrics();
 
-extern RedisModuleType* BitmapModuleType;
+extern ValkeyModuleType* BitmapModuleType;
 
-void* RdbLoadBitmap(RedisModuleIO* rdb, int encver);
-void RdbSaveBitmap(RedisModuleIO* rdb, void* value);
-void AofRewriteBitmap(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void* RdbLoadBitmap(ValkeyModuleIO* rdb, int encver);
+void RdbSaveBitmap(ValkeyModuleIO* rdb, void* value);
+void AofRewriteBitmap(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeBitmap(void* value);
-size_t BitmapMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
-void DigestBitmap(RedisModuleDigest* digest, void* value);
-void* CopyBitmap2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortBitmap2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragBitmap(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+size_t BitmapMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestBitmap(ValkeyModuleDigest* digest, void* value);
+void* CopyBitmap2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortBitmap2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragBitmap(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);
 
 }  // namespace gemini_bitmap

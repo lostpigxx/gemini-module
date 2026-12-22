@@ -19,26 +19,26 @@ QueueSchedule& GetTrackedQueues() {
 
 bool g_timer_armed = false;
 
-void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/);
+void QueueTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/);
 
-void ArmTimer(RedisModuleCtx* ctx) {
+void ArmTimer(ValkeyModuleCtx* ctx) {
   if (!ctx) return;
   int64_t interval = GetQueueConfig().tick_interval_ms.load(std::memory_order_relaxed);
   if (interval < 10) interval = 10;
-  RedisModule_CreateTimer(ctx, static_cast<mstime_t>(interval), QueueTimerCallback, nullptr);
+  ValkeyModule_CreateTimer(ctx, static_cast<mstime_t>(interval), QueueTimerCallback, nullptr);
   g_timer_armed = true;
 }
 
-void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
+void QueueTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
   g_timer_armed = false;
   if (!ctx) return;
 
-  int64_t now_ms = static_cast<int64_t>(RedisModule_Milliseconds());
+  int64_t now_ms = static_cast<int64_t>(ValkeyModule_Milliseconds());
   PruneStaleQueueChunkStaging(now_ms);
 
-  int flags = RedisModule_GetContextFlags(ctx);
+  int flags = ValkeyModule_GetContextFlags(ctx);
   constexpr int kSkipFlags =
-      REDISMODULE_CTX_FLAGS_SLAVE | REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_ASYNC_LOADING;
+      VALKEYMODULE_CTX_FLAGS_REPLICA | VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_ASYNC_LOADING;
   if ((flags & kSkipFlags) != 0) {
     ArmTimer(ctx);
     return;
@@ -50,7 +50,7 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   if (budget == 0) budget = kDefaultTickBatchLimit;
   const auto due_keys = reg.Due(now_ms, budget, cap);
   if (!due_keys.empty()) {
-    int orig_db = RedisModule_GetSelectedDb(ctx);
+    int orig_db = ValkeyModule_GetSelectedDb(ctx);
     int cur_db = orig_db;
     const uint32_t initial_budget = budget;
     size_t visited = 0;
@@ -61,61 +61,61 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
       uint32_t key_budget = std::max<uint32_t>(1, budget / static_cast<uint32_t>(remaining_keys));
 
       if (tk.db != cur_db) {
-        if (RedisModule_SelectDb(ctx, tk.db) != REDISMODULE_OK) {
+        if (ValkeyModule_SelectDb(ctx, tk.db) != VALKEYMODULE_OK) {
           reg.Erase(tk);
           continue;
         }
         cur_db = tk.db;
       }
 
-      RedisModuleString* kstr = RedisModule_CreateString(ctx, tk.key.data(), tk.key.size());
-      auto* rkey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, kstr, REDISMODULE_READ));
-      int ktype = RedisModule_KeyType(rkey);
-      if (ktype == REDISMODULE_KEYTYPE_EMPTY ||
-          (ktype == REDISMODULE_KEYTYPE_MODULE && RedisModule_ModuleTypeGetType(rkey) != QueueModuleType) ||
-          ktype != REDISMODULE_KEYTYPE_MODULE) {
-        RedisModule_CloseKey(rkey);
-        RedisModule_FreeString(ctx, kstr);
+      ValkeyModuleString* kstr = ValkeyModule_CreateString(ctx, tk.key.data(), tk.key.size());
+      auto* rkey = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, kstr, VALKEYMODULE_READ));
+      int ktype = ValkeyModule_KeyType(rkey);
+      if (ktype == VALKEYMODULE_KEYTYPE_EMPTY ||
+          (ktype == VALKEYMODULE_KEYTYPE_MODULE && ValkeyModule_ModuleTypeGetType(rkey) != QueueModuleType) ||
+          ktype != VALKEYMODULE_KEYTYPE_MODULE) {
+        ValkeyModule_CloseKey(rkey);
+        ValkeyModule_FreeString(ctx, kstr);
         reg.Erase(tk);
         continue;
       }
 
-      auto* q = static_cast<const QueueEngine*>(RedisModule_ModuleTypeGetValue(rkey));
+      auto* q = static_cast<const QueueEngine*>(ValkeyModule_ModuleTypeGetValue(rkey));
       if (!q || (q->NextWakeMs() > now_ms && q->Counts().TotalTerminal() <= cap)) {
         if (q) {
           reg.Track(tk, q->NextWakeMs(), q->Counts().TotalTerminal(), now_ms, cap);
         } else {
           reg.Erase(tk);
         }
-        RedisModule_CloseKey(rkey);
-        RedisModule_FreeString(ctx, kstr);
+        ValkeyModule_CloseKey(rkey);
+        ValkeyModule_FreeString(ctx, kstr);
         continue;
       }
-      RedisModule_CloseKey(rkey);
+      ValkeyModule_CloseKey(rkey);
 
-      // Invoke Q.TICK with "!" so its RedisModule_Replicate propagates to replicas and AOF
+      // Invoke Q.TICK with "!" so its ValkeyModule_Replicate propagates to replicas and AOF
       ResetLastTickWork();
-      RedisModuleCallReply* reply =
-          RedisModule_Call(ctx, "Q.TICK", "sclcl!", kstr, "NOW", static_cast<long long>(now_ms), "LIMIT",
+      ValkeyModuleCallReply* reply =
+          ValkeyModule_Call(ctx, "Q.TICK", "sclcl!", kstr, "NOW", static_cast<long long>(now_ms), "LIMIT",
                            static_cast<long long>(key_budget));
       uint32_t work = ConsumeLastTickWork();
       if (reply) {
-        if (work == 0 && RedisModule_CallReplyType(reply) == REDISMODULE_REPLY_INTEGER) {
-          long long transitions = RedisModule_CallReplyInteger(reply);
+        if (work == 0 && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_INTEGER) {
+          long long transitions = ValkeyModule_CallReplyInteger(reply);
           if (transitions > 0) work = static_cast<uint32_t>(transitions);
         }
         uint32_t spent = work > 0 ? work : 1u;
         budget = (spent >= budget) ? 0 : (budget - spent);
-        RedisModule_FreeCallReply(reply);
+        ValkeyModule_FreeCallReply(reply);
       } else {
         budget = (budget > 0) ? (budget - 1) : 0;
       }
-      RedisModule_FreeString(ctx, kstr);
+      ValkeyModule_FreeString(ctx, kstr);
     }
 
     reg.FinishRound(due_keys, visited, now_ms, initial_budget);
     if (cur_db != orig_db) {
-      RedisModule_SelectDb(ctx, orig_db);
+      ValkeyModule_SelectDb(ctx, orig_db);
     }
   }
 
@@ -127,7 +127,7 @@ void QueueTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
 void TrackQueueKey(int db_id, std::string_view key, int64_t next_wake_ms, uint32_t terminals) {
   if (db_id < 0) return;
   auto cap = GetQueueConfig().max_completed_per_key.load(std::memory_order_relaxed);
-  GetTrackedQueues().Track({db_id, std::string(key)}, next_wake_ms, terminals, RedisModule_Milliseconds(), cap);
+  GetTrackedQueues().Track({db_id, std::string(key)}, next_wake_ms, terminals, ValkeyModule_Milliseconds(), cap);
 }
 
 void UntrackQueueKey(int db_id, std::string_view key) {
@@ -138,7 +138,7 @@ void ClearTrackedQueues(int db_id) { GetTrackedQueues().Clear(db_id); }
 
 void SwapTrackedQueues(int db1, int db2) { GetTrackedQueues().Swap(db1, db2); }
 
-void StartQueueTimer(RedisModuleCtx* ctx) {
+void StartQueueTimer(ValkeyModuleCtx* ctx) {
   if (!g_timer_armed) {
     ArmTimer(ctx);
   }

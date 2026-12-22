@@ -1,16 +1,16 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _CLUSTER_TOPO_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _CLUSTER_TOPO_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _CLUSTER_TOPO_API_DEFINED
 #endif
 
@@ -39,10 +39,10 @@ struct ShardNodeInfo {
   int rpc_port = 0;         // Discovered internal RPC port (0 if not yet discovered)
   uint64_t schema_epoch = 0;
   int64_t last_hello_ms = 0;
-  int flags = 0;            // REDISMODULE_NODE_*
+  int flags = 0;            // VALKEYMODULE_NODE_*
   bool is_myself = false;
   bool is_master = false;
-  bool is_healthy = false;  // !(flags & (REDISMODULE_NODE_FAIL | REDISMODULE_NODE_PFAIL))
+  bool is_healthy = false;  // !(flags & (VALKEYMODULE_NODE_FAIL | VALKEYMODULE_NODE_PFAIL))
   bool rpc_port_discovered = false;
   bool owns_slots = false;  // True if master currently owns >= 1 hash slot in CLUSTER SLOTS
 };
@@ -76,19 +76,19 @@ class ClusterManager {
 
   // Initializes cluster detection, optional module args, RPC server/client, and Cluster Bus.
   // In standalone mode (non-cluster), starts no threads and opens no listening sockets.
-  int Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc);
+  int Init(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 
   // Cleanly stops RPC server/client threads (called on Redis shutdown).
   void Shutdown();
 
   // Refreshes topology snapshot from Redis Cluster APIs (must be called on Redis main thread).
-  void RefreshTopology(RedisModuleCtx* ctx);
+  void RefreshTopology(ValkeyModuleCtx* ctx);
 
   // Broadcasts local Hello (rpc_port + schema_epoch) over Cluster Bus (main thread).
-  void BroadcastHello(RedisModuleCtx* ctx, bool request_reply);
+  void BroadcastHello(ValkeyModuleCtx* ctx, bool request_reply);
 
   // Handles incoming Cluster Bus Hello message (main thread callback).
-  void OnBusHello(RedisModuleCtx* ctx, const char* sender_id, const unsigned char* payload,
+  void OnBusHello(ValkeyModuleCtx* ctx, const char* sender_id, const unsigned char* payload,
                   uint32_t len);
 
   // Fast inline-friendly checks (zero allocation, safe from any thread)
@@ -122,14 +122,14 @@ class ClusterManager {
 
   // Detached thread-safe context for background RPC handlers that need Redis GIL
   std::mutex& DetachedCtxMutex() { return detached_ctx_mu_; }
-  RedisModuleCtx* DetachedCtx() const { return detached_ctx_; }
+  ValkeyModuleCtx* DetachedCtx() const { return detached_ctx_; }
   bool IsShuttingDown() const { return shutting_down_.load(std::memory_order_acquire); }
 
   // Register custom RPC opcode handler (used by Phase 67-70)
   void RegisterRpcHandler(RpcOpCode opcode, ClusterRpcServer::RequestHandler handler);
 
   // Periodic tick invoked from cluster discovery timer & maintenance timer (main thread)
-  void OnClusterTick(RedisModuleCtx* ctx);
+  void OnClusterTick(ValkeyModuleCtx* ctx);
 
   // Phase 71: Observability metrics & auth status
   void RecordPartialResult() { partial_results_total_.fetch_add(1, std::memory_order_relaxed); }
@@ -154,13 +154,13 @@ class ClusterManager {
     int64_t last_hello_ms = 0;
   };
 
-  void ParseModuleArgs(RedisModuleString** argv, int argc);
-  std::string DetectConfigBindIp(RedisModuleCtx* ctx);
-  std::string DetectBindIp(RedisModuleCtx* ctx, const std::string& node_ip);
+  void ParseModuleArgs(ValkeyModuleString** argv, int argc);
+  std::string DetectConfigBindIp(ValkeyModuleCtx* ctx);
+  std::string DetectBindIp(ValkeyModuleCtx* ctx, const std::string& node_ip);
   void DispatchRpcRequest(const RpcFrame& req, const std::string& peer_ip,
                           ClusterRpcServer::ResponseSender send_resp);
   void HandlePingRequest(const RpcFrame& req, ClusterRpcServer::ResponseSender send_resp);
-  void SendHelloTo(RedisModuleCtx* ctx, const char* target_id, bool request_reply);
+  void SendHelloTo(ValkeyModuleCtx* ctx, const char* target_id, bool request_reply);
 
   std::atomic<bool> initialized_{false};
   std::atomic<bool> shutting_down_{false};
@@ -174,7 +174,7 @@ class ClusterManager {
   std::atomic<uint64_t> partial_results_total_{0};
 
   std::mutex detached_ctx_mu_;
-  RedisModuleCtx* detached_ctx_ = nullptr;
+  ValkeyModuleCtx* detached_ctx_ = nullptr;
 
   // Module-arg overrides
   int explicit_rpc_port_ = 0;
@@ -212,20 +212,20 @@ class DetachedCtxGuard {
   DetachedCtxGuard(const DetachedCtxGuard&) = delete;
   DetachedCtxGuard& operator=(const DetachedCtxGuard&) = delete;
 
-  RedisModuleCtx* get() const { return ctx_; }
+  ValkeyModuleCtx* get() const { return ctx_; }
   explicit operator bool() const { return ctx_ != nullptr; }
 
  private:
-  RedisModuleCtx* ctx_ = nullptr;
+  ValkeyModuleCtx* ctx_ = nullptr;
 };
 
 // Redis Module callback hooks
-void OnClusterBusHelloCallback(RedisModuleCtx* ctx, const char* sender_id, uint8_t type,
+void OnClusterBusHelloCallback(ValkeyModuleCtx* ctx, const char* sender_id, uint8_t type,
                                const unsigned char* payload, uint32_t len);
-void OnClusterShutdownEvent(RedisModuleCtx* ctx, RedisModuleEvent eid, uint64_t subevent,
+void OnClusterShutdownEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid, uint64_t subevent,
                             void* data);
 
 // FT._DEBUG CLUSTER [PING [timeout_ms]]
-int HandleDebugClusterCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc);
+int HandleDebugClusterCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 
 }  // namespace gemini_search

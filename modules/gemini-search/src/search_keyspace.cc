@@ -26,11 +26,11 @@ struct PendingJsonRetry {
 static std::unordered_map<std::string, PendingJsonRetry> g_pending_json_key_retries;
 static std::deque<std::string> g_pending_json_key_retry_order;
 static bool g_json_key_retry_timer_armed = false;
-static RedisModuleTimerID g_json_key_retry_timer_id = 0;
+static ValkeyModuleTimerID g_json_key_retry_timer_id = 0;
 static int64_t g_json_key_retry_timer_due_ms = 0;
 
-static void ScheduleJsonKeyRetry(RedisModuleCtx* ctx, const std::string& key_name);
-static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* data);
+static void ScheduleJsonKeyRetry(ValkeyModuleCtx* ctx, const std::string& key_name);
+static void JsonKeyRetryTimerCallback(ValkeyModuleCtx* ctx, void* data);
 
 static mstime_t JsonRetryBackoffMs(int attempts) {
   if (attempts < 25) return 20;
@@ -38,27 +38,27 @@ static mstime_t JsonRetryBackoffMs(int attempts) {
   return 500;
 }
 
-static void ArmJsonKeyRetryTimer(RedisModuleCtx* ctx, mstime_t delay_ms) {
+static void ArmJsonKeyRetryTimer(ValkeyModuleCtx* ctx, mstime_t delay_ms) {
   if (!ctx) return;
   if (delay_ms < 20) delay_ms = 20;
   int64_t due_ms = DocumentStore::CurrentEpochMs() + static_cast<int64_t>(delay_ms);
   if (g_json_key_retry_timer_armed) {
     if (due_ms + 5 >= g_json_key_retry_timer_due_ms) return;
-    RedisModule_StopTimer(ctx, g_json_key_retry_timer_id, nullptr);
+    ValkeyModule_StopTimer(ctx, g_json_key_retry_timer_id, nullptr);
     g_json_key_retry_timer_armed = false;
   }
   g_json_key_retry_timer_id =
-      RedisModule_CreateTimer(ctx, delay_ms, JsonKeyRetryTimerCallback, nullptr);
+      ValkeyModule_CreateTimer(ctx, delay_ms, JsonKeyRetryTimerCallback, nullptr);
   g_json_key_retry_timer_armed = true;
   g_json_key_retry_timer_due_ms = due_ms;
 }
 
-static void ClearPendingJsonRetries(RedisModuleCtx* ctx) {
+static void ClearPendingJsonRetries(ValkeyModuleCtx* ctx) {
   g_pending_json_key_retries.clear();
   g_pending_json_key_retry_order.clear();
   if (g_json_key_retry_timer_armed) {
     if (ctx) {
-      RedisModule_StopTimer(ctx, g_json_key_retry_timer_id, nullptr);
+      ValkeyModule_StopTimer(ctx, g_json_key_retry_timer_id, nullptr);
     }
     g_json_key_retry_timer_armed = false;
     g_json_key_retry_timer_id = 0;
@@ -66,29 +66,29 @@ static void ClearPendingJsonRetries(RedisModuleCtx* ctx) {
   }
 }
 
-static int64_t GetOpenKeyAbsExpireMs(RedisModuleKey* rkey) {
+static int64_t GetOpenKeyAbsExpireMs(ValkeyModuleKey* rkey) {
   if (!rkey) return 0;
-  mstime_t abs_ms = RedisModule_GetAbsExpire(rkey);
+  mstime_t abs_ms = ValkeyModule_GetAbsExpire(rkey);
   return abs_ms > 0 ? static_cast<int64_t>(abs_ms) : 0;
 }
 
-static int64_t GetKeyAbsExpireMs(RedisModuleCtx* ctx, const std::string& key_name,
+static int64_t GetKeyAbsExpireMs(ValkeyModuleCtx* ctx, const std::string& key_name,
                                  bool* exists_out = nullptr) {
   if (exists_out) *exists_out = false;
   if (!ctx) return 0;
-  RedisModuleString* rms_key =
-      RedisModule_CreateString(ctx, key_name.c_str(), key_name.size());
-  auto* rkey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(
-      ctx, rms_key, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOEFFECTS));
+  ValkeyModuleString* rms_key =
+      ValkeyModule_CreateString(ctx, key_name.c_str(), key_name.size());
+  auto* rkey = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(
+      ctx, rms_key, VALKEYMODULE_READ | VALKEYMODULE_OPEN_KEY_NOEFFECTS));
   int64_t abs_ms = 0;
   if (rkey) {
-    if (RedisModule_KeyType(rkey) != REDISMODULE_KEYTYPE_EMPTY) {
+    if (ValkeyModule_KeyType(rkey) != VALKEYMODULE_KEYTYPE_EMPTY) {
       if (exists_out) *exists_out = true;
       abs_ms = GetOpenKeyAbsExpireMs(rkey);
     }
-    RedisModule_CloseKey(rkey);
+    ValkeyModule_CloseKey(rkey);
   }
-  RedisModule_FreeString(ctx, rms_key);
+  ValkeyModule_FreeString(ctx, rms_key);
   return abs_ms;
 }
 
@@ -116,15 +116,15 @@ static std::unordered_map<std::string, std::string> FilterStoredFieldsForKeyspac
   return stored;
 }
 
-static void IndexHashKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
+static void IndexHashKeyInternal(ValkeyModuleCtx* ctx, IndexEntry& entry,
                                  const std::string& key_name, bool preserve_existing_hnsw) {
-  RedisModuleString* rms_key =
-      RedisModule_CreateString(ctx, key_name.c_str(), key_name.size());
-  auto* rkey = static_cast<RedisModuleKey*>(
-      RedisModule_OpenKey(ctx, rms_key, REDISMODULE_READ));
-  if (!rkey || RedisModule_KeyType(rkey) != REDISMODULE_KEYTYPE_HASH) {
-    if (rkey) RedisModule_CloseKey(rkey);
-    RedisModule_FreeString(ctx, rms_key);
+  ValkeyModuleString* rms_key =
+      ValkeyModule_CreateString(ctx, key_name.c_str(), key_name.size());
+  auto* rkey = static_cast<ValkeyModuleKey*>(
+      ValkeyModule_OpenKey(ctx, rms_key, VALKEYMODULE_READ));
+  if (!rkey || ValkeyModule_KeyType(rkey) != VALKEYMODULE_KEYTYPE_HASH) {
+    if (rkey) ValkeyModule_CloseKey(rkey);
+    ValkeyModule_FreeString(ctx, rms_key);
     RemoveIndexedKey(entry, key_name);
     return;
   }
@@ -133,18 +133,18 @@ static void IndexHashKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
 
   std::unordered_map<std::string, std::string> doc_fields;
   for (auto& fspec : entry.spec.fields) {
-    RedisModuleString* val = nullptr;
-    RedisModule_HashGet(rkey, REDISMODULE_HASH_CFIELDS, fspec.name.c_str(),
+    ValkeyModuleString* val = nullptr;
+    ValkeyModule_HashGet(rkey, VALKEYMODULE_HASH_CFIELDS, fspec.name.c_str(),
                         &val, NULL);
     if (val) {
       size_t len = 0;
-      const char* data = RedisModule_StringPtrLen(val, &len);
+      const char* data = ValkeyModule_StringPtrLen(val, &len);
       doc_fields[fspec.name] = std::string(data, len);
-      RedisModule_FreeString(ctx, val);
+      ValkeyModule_FreeString(ctx, val);
     }
   }
-  RedisModule_CloseKey(rkey);
-  RedisModule_FreeString(ctx, rms_key);
+  ValkeyModule_CloseKey(rkey);
+  ValkeyModule_FreeString(ctx, rms_key);
 
   if (doc_fields.empty() || !PassesIndexFilter(entry.spec, doc_fields)) {
     RemoveIndexedKey(entry, key_name);
@@ -164,7 +164,7 @@ static void IndexHashKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
   }
 }
 
-void IndexHashKey(RedisModuleCtx* ctx, IndexEntry& entry,
+void IndexHashKey(ValkeyModuleCtx* ctx, IndexEntry& entry,
                   const std::string& key_name) {
   IndexHashKeyInternal(ctx, entry, key_name, /*preserve_existing_hnsw=*/false);
 }
@@ -352,31 +352,31 @@ static std::string ExtractJsonVectorBlob(const std::string& raw, size_t dim,
 // but the notification's module client does not inherit the ASKING flag.
 // Read only the key that raised this event. Scans, replicas and retries must
 // still use the normal routed command. Resolve lazily for either load order.
-static bool ReadImportingJsonField(RedisModuleCtx* ctx, RedisModuleString* event_key,
+static bool ReadImportingJsonField(ValkeyModuleCtx* ctx, ValkeyModuleString* event_key,
                                    const std::string& path, std::string& raw) {
   if (!event_key || !gemini_search::ClusterManager::Instance().IsClusterMode() ||
-      !(RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_MASTER)) return false;
-  auto* read = reinterpret_cast<GeminiJsonReadPath*>(RedisModule_GetSharedAPI(ctx, kGeminiJsonReadPath));
+      !(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_PRIMARY)) return false;
+  auto* read = reinterpret_cast<GeminiJsonReadPath*>(ValkeyModule_GetSharedAPI(ctx, kGeminiJsonReadPath));
   if (!read) return false;
-  auto* key = RedisModule_OpenKey(ctx, event_key, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOEFFECTS);
+  auto* key = ValkeyModule_OpenKey(ctx, event_key, VALKEYMODULE_READ | VALKEYMODULE_OPEN_KEY_NOEFFECTS);
   if (!key) return false;
-  RedisModuleString* result = nullptr;
+  ValkeyModuleString* result = nullptr;
   int status = read(ctx, key, path.data(), path.size(), &result);
-  RedisModule_CloseKey(key);
+  ValkeyModule_CloseKey(key);
   if (result) {
     size_t len = 0;
-    const char* data = RedisModule_StringPtrLen(result, &len);
+    const char* data = ValkeyModule_StringPtrLen(result, &len);
     raw.assign(data, len);
-    RedisModule_FreeString(ctx, result);
+    ValkeyModule_FreeString(ctx, result);
   }
-  return status == REDISMODULE_OK;
+  return status == VALKEYMODULE_OK;
 }
 
-static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
+static bool IndexJsonKeyInternal(ValkeyModuleCtx* ctx, IndexEntry& entry,
                                  const std::string& key_name,
                                  bool preserve_existing_hnsw,
                                  bool schedule_on_moved = true,
-                                 RedisModuleString* event_key = nullptr) {
+                                 ValkeyModuleString* event_key = nullptr) {
   bool key_exists = false;
   int64_t expire_at_ms = GetKeyAbsExpireMs(ctx, key_name, &key_exists);
   if (!key_exists) {
@@ -402,14 +402,14 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
     const std::string& path =
         fspec.json_path.empty() ? fspec.name : fspec.json_path;
 
-    RedisModuleString* rms_key =
-        RedisModule_CreateString(ctx, key_name.c_str(), key_name.size());
-    RedisModuleString* rms_path =
-        RedisModule_CreateString(ctx, path.c_str(), path.size());
-    RedisModuleCallReply* reply =
-        RedisModule_Call(ctx, "JSON.GET", "ssE", rms_key, rms_path);
-    RedisModule_FreeString(ctx, rms_key);
-    RedisModule_FreeString(ctx, rms_path);
+    ValkeyModuleString* rms_key =
+        ValkeyModule_CreateString(ctx, key_name.c_str(), key_name.size());
+    ValkeyModuleString* rms_path =
+        ValkeyModule_CreateString(ctx, path.c_str(), path.size());
+    ValkeyModuleCallReply* reply =
+        ValkeyModule_Call(ctx, "JSON.GET", "ssE", rms_key, rms_path);
+    ValkeyModule_FreeString(ctx, rms_key);
+    ValkeyModule_FreeString(ctx, rms_path);
 
     if (!reply) {
       if (schedule_on_moved && !gemini_search::ClusterManager::Instance().IsClusterMode() &&
@@ -419,10 +419,10 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
       return defer();
     }
     std::string raw;
-    int rtype = RedisModule_CallReplyType(reply);
-    if (rtype == REDISMODULE_REPLY_ERROR) {
+    int rtype = ValkeyModule_CallReplyType(reply);
+    if (rtype == VALKEYMODULE_REPLY_ERROR) {
       size_t elen = 0;
-      const char* edata = RedisModule_CallReplyStringPtr(reply, &elen);
+      const char* edata = ValkeyModule_CallReplyStringPtr(reply, &elen);
       std::string_view err_sv = (edata && elen > 0) ? std::string_view(edata, elen) : std::string_view();
       bool is_wrongtype = err_sv.find("WRONGTYPE") != std::string_view::npos;
       bool transient_cluster_err =
@@ -430,7 +430,7 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
           err_sv.find("ASK") != std::string_view::npos ||
           err_sv.find("CLUSTERDOWN") != std::string_view::npos ||
           err_sv.find("non local key") != std::string_view::npos;
-      RedisModule_FreeCallReply(reply);
+      ValkeyModule_FreeCallReply(reply);
       if (is_wrongtype) {
         entry.pending_members.erase(key_name);
         RemoveIndexedKey(entry, key_name);
@@ -443,12 +443,12 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
         return defer();
       }
     } else {
-      if (rtype == REDISMODULE_REPLY_STRING) {
+      if (rtype == VALKEYMODULE_REPLY_STRING) {
         size_t len = 0;
-        const char* data = RedisModule_CallReplyStringPtr(reply, &len);
+        const char* data = ValkeyModule_CallReplyStringPtr(reply, &len);
         if (data) raw.assign(data, len);
       }
-      RedisModule_FreeCallReply(reply);
+      ValkeyModule_FreeCallReply(reply);
     }
     // JSONPath wraps matches in an array. [] is absent, [[]] is a present empty array.
     const bool wrapped = !path.empty() && path.front() == '$';
@@ -537,7 +537,7 @@ static bool IndexJsonKeyInternal(RedisModuleCtx* ctx, IndexEntry& entry,
   return true;
 }
 
-static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
+static void JsonKeyRetryTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
   g_json_key_retry_timer_armed = false;
   g_json_key_retry_timer_id = 0;
   g_json_key_retry_timer_due_ms = 0;
@@ -571,7 +571,7 @@ static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   }
 
   if (!slice.empty()) {
-    RedisModule_SelectDb(ctx, 0);
+    ValkeyModule_SelectDb(ctx, 0);
     std::vector<std::shared_ptr<IndexEntry>> json_indices;
     {
       std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
@@ -636,7 +636,7 @@ static void JsonKeyRetryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   }
 }
 
-static void ScheduleJsonKeyRetry(RedisModuleCtx* ctx, const std::string& key_name) {
+static void ScheduleJsonKeyRetry(ValkeyModuleCtx* ctx, const std::string& key_name) {
   if (!ctx) return;
   const int64_t due_ms = DocumentStore::CurrentEpochMs() + 20;
   auto [it, inserted] =
@@ -650,12 +650,12 @@ static void ScheduleJsonKeyRetry(RedisModuleCtx* ctx, const std::string& key_nam
   ArmJsonKeyRetryTimer(ctx, 20);
 }
 
-void IndexJsonKey(RedisModuleCtx* ctx, IndexEntry& entry,
+void IndexJsonKey(ValkeyModuleCtx* ctx, IndexEntry& entry,
                   const std::string& key_name) {
   IndexJsonKeyInternal(ctx, entry, key_name, /*preserve_existing_hnsw=*/false);
 }
 
-void RefreshIndexMembers(RedisModuleCtx* ctx, IndexEntry& entry) {
+void RefreshIndexMembers(ValkeyModuleCtx* ctx, IndexEntry& entry) {
   auto ids = entry.doc_store.AllIds();
   ids.insert(ids.end(), entry.pending_members.begin(), entry.pending_members.end());
   std::sort(ids.begin(), ids.end());
@@ -670,18 +670,18 @@ void RefreshIndexMembers(RedisModuleCtx* ctx, IndexEntry& entry) {
 }
 
 struct ScanPrivdata {
-  RedisModuleCtx* ctx;
+  ValkeyModuleCtx* ctx;
   IndexEntry* entry;
   size_t keys_seen = 0;
   bool preserve_existing_hnsw = false;
 };
 
-static void ScanCallback(RedisModuleCtx* /*ctx*/, RedisModuleString* keyname,
-                         RedisModuleKey* /*key*/, void* privdata) {
+static void ScanCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleString* keyname,
+                         ValkeyModuleKey* /*key*/, void* privdata) {
   auto* pd = static_cast<ScanPrivdata*>(privdata);
   pd->keys_seen++;
   size_t len = 0;
-  const char* data = RedisModule_StringPtrLen(keyname, &len);
+  const char* data = ValkeyModule_StringPtrLen(keyname, &len);
   std::string key_str(data, len);
   if (pd->entry->spec.MatchesPrefix(key_str)) {
     if (pd->entry->spec.source_type == IndexSourceType::kJson)
@@ -691,21 +691,21 @@ static void ScanCallback(RedisModuleCtx* /*ctx*/, RedisModuleString* keyname,
   }
 }
 
-void ScanExistingKeys(RedisModuleCtx* ctx, IndexEntry& entry) {
-  auto* cursor = RedisModule_ScanCursorCreate();
+void ScanExistingKeys(ValkeyModuleCtx* ctx, IndexEntry& entry) {
+  auto* cursor = ValkeyModule_ScanCursorCreate();
   ScanPrivdata pd{ctx, &entry, 0, false};
-  while (RedisModule_Scan(ctx, cursor, ScanCallback, &pd)) {}
-  RedisModule_ScanCursorDestroy(cursor);
+  while (ValkeyModule_Scan(ctx, cursor, ScanCallback, &pd)) {}
+  ValkeyModule_ScanCursorDestroy(cursor);
   std::unique_lock lock(entry.Mutex());
   entry.bg_indexing = false;
   entry.percent_indexed = 1.0;
 }
 
-void ScanExistingKeysPreservingHnsw(RedisModuleCtx* ctx, IndexEntry& entry) {
-  auto* cursor = RedisModule_ScanCursorCreate();
+void ScanExistingKeysPreservingHnsw(ValkeyModuleCtx* ctx, IndexEntry& entry) {
+  auto* cursor = ValkeyModule_ScanCursorCreate();
   ScanPrivdata pd{ctx, &entry, 0, true};
-  while (RedisModule_Scan(ctx, cursor, ScanCallback, &pd)) {}
-  RedisModule_ScanCursorDestroy(cursor);
+  while (ValkeyModule_Scan(ctx, cursor, ScanCallback, &pd)) {}
+  ValkeyModule_ScanCursorDestroy(cursor);
   std::unique_lock lock(entry.Mutex());
   entry.bg_indexing = false;
   entry.percent_indexed = 1.0;
@@ -716,8 +716,8 @@ namespace {
 struct BgScanState {
   uint64_t generation = 0;
   int db_id = 0;
-  RedisModuleScanCursor* cursor = nullptr;
-  RedisModuleTimerID timer_id = 0;
+  ValkeyModuleScanCursor* cursor = nullptr;
+  ValkeyModuleTimerID timer_id = 0;
 };
 
 struct BgTimerToken {
@@ -727,7 +727,7 @@ struct BgTimerToken {
 
 static std::unordered_map<std::string, BgScanState> g_bg_scans;
 
-void BgScanTimerCallback(RedisModuleCtx* ctx, void* data) {
+void BgScanTimerCallback(ValkeyModuleCtx* ctx, void* data) {
   std::unique_ptr<BgTimerToken> tok(static_cast<BgTimerToken*>(data));
   auto sit = g_bg_scans.find(tok->index_name);
   if (sit == g_bg_scans.end() || sit->second.generation != tok->generation) {
@@ -736,21 +736,21 @@ void BgScanTimerCallback(RedisModuleCtx* ctx, void* data) {
 
   auto iit = GetIndices().find(tok->index_name);
   if (iit == GetIndices().end() || !iit->second || iit->second->generation != tok->generation) {
-    if (sit->second.cursor) RedisModule_ScanCursorDestroy(sit->second.cursor);
+    if (sit->second.cursor) ValkeyModule_ScanCursorDestroy(sit->second.cursor);
     g_bg_scans.erase(sit);
     return;
   }
 
   auto& state = sit->second;
   auto& entry = *iit->second;
-  RedisModule_SelectDb(ctx, state.db_id);
+  ValkeyModule_SelectDb(ctx, state.db_id);
 
   const size_t batch_limit = GetBgIndexBatchKeys();
   const int64_t start_ms = NowMs();
   ScanPrivdata pd{ctx, &entry, 0};
   bool more = true;
   while (pd.keys_seen < batch_limit) {
-    more = (RedisModule_Scan(ctx, state.cursor, ScanCallback, &pd) != 0);
+    more = (ValkeyModule_Scan(ctx, state.cursor, ScanCallback, &pd) != 0);
     if (!more) break;
     if (NowMs() - start_ms >= 2) break;
   }
@@ -761,7 +761,7 @@ void BgScanTimerCallback(RedisModuleCtx* ctx, void* data) {
     entry.bg_indexing = false;
     entry.percent_indexed = 1.0;
     lock.unlock();
-    if (state.cursor) RedisModule_ScanCursorDestroy(state.cursor);
+    if (state.cursor) ValkeyModule_ScanCursorDestroy(state.cursor);
     g_bg_scans.erase(sit);
     return;
   }
@@ -774,55 +774,55 @@ void BgScanTimerCallback(RedisModuleCtx* ctx, void* data) {
   lock.unlock();
 
   auto* next_tok = new BgTimerToken{tok->index_name, tok->generation};
-  state.timer_id = RedisModule_CreateTimer(
+  state.timer_id = ValkeyModule_CreateTimer(
       ctx, static_cast<mstime_t>(GetBgIndexTickMs()), BgScanTimerCallback, next_tok);
 }
 
 }  // namespace
 
-void StopBackgroundIndexing(RedisModuleCtx* ctx, const std::string& index_name) {
+void StopBackgroundIndexing(ValkeyModuleCtx* ctx, const std::string& index_name) {
   auto sit = g_bg_scans.find(index_name);
   if (sit == g_bg_scans.end()) return;
   if (ctx && sit->second.timer_id != 0) {
     void* timer_data = nullptr;
-    if (RedisModule_StopTimer(ctx, sit->second.timer_id, &timer_data) == REDISMODULE_OK &&
+    if (ValkeyModule_StopTimer(ctx, sit->second.timer_id, &timer_data) == VALKEYMODULE_OK &&
         timer_data != nullptr) {
       delete static_cast<BgTimerToken*>(timer_data);
     }
   }
   if (sit->second.cursor) {
-    RedisModule_ScanCursorDestroy(sit->second.cursor);
+    ValkeyModule_ScanCursorDestroy(sit->second.cursor);
   }
   g_bg_scans.erase(sit);
 }
 
-void StopAllBackgroundIndexing(RedisModuleCtx* ctx) {
+void StopAllBackgroundIndexing(ValkeyModuleCtx* ctx) {
   for (auto& [name, state] : g_bg_scans) {
     if (ctx && state.timer_id != 0) {
       void* timer_data = nullptr;
-      if (RedisModule_StopTimer(ctx, state.timer_id, &timer_data) == REDISMODULE_OK &&
+      if (ValkeyModule_StopTimer(ctx, state.timer_id, &timer_data) == VALKEYMODULE_OK &&
           timer_data != nullptr) {
         delete static_cast<BgTimerToken*>(timer_data);
       }
     }
     if (state.cursor) {
-      RedisModule_ScanCursorDestroy(state.cursor);
+      ValkeyModule_ScanCursorDestroy(state.cursor);
     }
   }
   g_bg_scans.clear();
 }
 
-static bool IsClusterStateOk(RedisModuleCtx* ctx);
-static void ScheduleClusterJsonRecovery(RedisModuleCtx* ctx, const std::string& idx_name);
+static bool IsClusterStateOk(ValkeyModuleCtx* ctx);
+static void ScheduleClusterJsonRecovery(ValkeyModuleCtx* ctx, const std::string& idx_name);
 
-void StartOrRunInitialScan(RedisModuleCtx* ctx, IndexEntry& entry) {
+void StartOrRunInitialScan(ValkeyModuleCtx* ctx, IndexEntry& entry) {
   if (entry.spec.source_type == IndexSourceType::kJson &&
       gemini_search::ClusterManager::Instance().IsClusterMode() &&
       !IsClusterStateOk(ctx)) {
     ScheduleClusterJsonRecovery(ctx, entry.spec.name);
     return;
   }
-  unsigned long long db_size = RedisModule_DbSize(ctx);
+  unsigned long long db_size = ValkeyModule_DbSize(ctx);
   size_t min_keys = GetBgIndexMinKeys();
   if (db_size == 0 || db_size < min_keys) {
     ScanExistingKeys(ctx, entry);
@@ -841,22 +841,22 @@ void StartOrRunInitialScan(RedisModuleCtx* ctx, IndexEntry& entry) {
 
   BgScanState state;
   state.generation = entry.generation;
-  state.db_id = RedisModule_GetSelectedDb(ctx);
-  state.cursor = RedisModule_ScanCursorCreate();
+  state.db_id = ValkeyModule_GetSelectedDb(ctx);
+  state.cursor = ValkeyModule_ScanCursorCreate();
   auto* tok = new BgTimerToken{entry.spec.name, entry.generation};
-  state.timer_id = RedisModule_CreateTimer(
+  state.timer_id = ValkeyModule_CreateTimer(
       ctx, static_cast<mstime_t>(GetBgIndexTickMs()), BgScanTimerCallback, tok);
   g_bg_scans[entry.spec.name] = state;
 }
 
-int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
-                    RedisModuleString* key) {
-  if (g_is_loading) return REDISMODULE_OK;
+int OnKeyspaceEvent(ValkeyModuleCtx* ctx, int type, const char* event,
+                    ValkeyModuleString* key) {
+  if (g_is_loading) return VALKEYMODULE_OK;
   // Search indices only track DB 0; ignore keyspace events originating from other DBs.
-  if (RedisModule_GetSelectedDb(ctx) != 0) return REDISMODULE_OK;
+  if (ValkeyModule_GetSelectedDb(ctx) != 0) return VALKEYMODULE_OK;
 
   size_t len = 0;
-  const char* data = RedisModule_StringPtrLen(key, &len);
+  const char* data = ValkeyModule_StringPtrLen(key, &len);
   std::string key_str(data, len);
 
   bool is_del = (strcmp(event, "del") == 0 || strcmp(event, "unlink") == 0 ||
@@ -902,14 +902,14 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
   // SET and destination writes such as SUNIONSTORE can replace an indexed
   // key without emitting a separate deletion event. Check the destination
   // once, outside all index locks, even when multiple prefixes match.
-  constexpr int other_types = REDISMODULE_NOTIFY_STRING | REDISMODULE_NOTIFY_LIST |
-                              REDISMODULE_NOTIFY_SET | REDISMODULE_NOTIFY_ZSET |
-                              REDISMODULE_NOTIFY_STREAM;
+  constexpr int other_types = VALKEYMODULE_NOTIFY_STRING | VALKEYMODULE_NOTIFY_LIST |
+                              VALKEYMODULE_NOTIFY_SET | VALKEYMODULE_NOTIFY_ZSET |
+                              VALKEYMODULE_NOTIFY_STREAM;
   if ((type & other_types) && !matches.empty()) {
-    auto* current = RedisModule_OpenKey(ctx, key, REDISMODULE_READ | REDISMODULE_OPEN_KEY_NOTOUCH);
-    int current_type = current ? RedisModule_KeyType(current) : REDISMODULE_KEYTYPE_EMPTY;
-    if (current) RedisModule_CloseKey(current);
-    if (current_type != REDISMODULE_KEYTYPE_HASH && current_type != REDISMODULE_KEYTYPE_MODULE) {
+    auto* current = ValkeyModule_OpenKey(ctx, key, VALKEYMODULE_READ | VALKEYMODULE_OPEN_KEY_NOTOUCH);
+    int current_type = current ? ValkeyModule_KeyType(current) : VALKEYMODULE_KEYTYPE_EMPTY;
+    if (current) ValkeyModule_CloseKey(current);
+    if (current_type != VALKEYMODULE_KEYTYPE_HASH && current_type != VALKEYMODULE_KEYTYPE_MODULE) {
       is_del = true;
     }
   }
@@ -945,20 +945,20 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int type, const char* event,
     }
   }
 
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-void OnFlushDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
+void OnFlushDbEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
                     uint64_t subevent, void* data) {
-  auto* fi = static_cast<RedisModuleFlushInfo*>(data);
+  auto* fi = static_cast<ValkeyModuleFlushInfo*>(data);
   // Search indices only track DB 0; ignore FLUSHDB on other databases (e.g. SELECT 1; FLUSHDB).
   if (fi != nullptr && fi->dbnum != -1 && fi->dbnum != 0) {
     return;
   }
-  if (subevent == REDISMODULE_SUBEVENT_FLUSHDB_START) {
+  if (subevent == VALKEYMODULE_SUBEVENT_FLUSHDB_START) {
     ClearPendingJsonRetries(ctx);
     StopAllBackgroundIndexing(ctx);
-  } else if (subevent == REDISMODULE_SUBEVENT_FLUSHDB_END) {
+  } else if (subevent == VALKEYMODULE_SUBEVENT_FLUSHDB_END) {
     ClearPendingJsonRetries(ctx);
     StopAllBackgroundIndexing(ctx);
     {
@@ -1002,9 +1002,9 @@ void OnFlushDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
   }
 }
 
-void OnSwapDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
+void OnSwapDbEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
                    uint64_t /*subevent*/, void* data) {
-  auto* si = static_cast<RedisModuleSwapDbInfo*>(data);
+  auto* si = static_cast<ValkeyModuleSwapDbInfo*>(data);
   if (!si || (si->dbnum_first != 0 && si->dbnum_second != 0)) {
     return;
   }
@@ -1039,15 +1039,15 @@ void OnSwapDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
   }
 
   if (!to_rescan.empty() && ctx) {
-    int prev_db = RedisModule_GetSelectedDb(ctx);
+    int prev_db = ValkeyModule_GetSelectedDb(ctx);
     if (prev_db != 0) {
-      RedisModule_SelectDb(ctx, 0);
+      ValkeyModule_SelectDb(ctx, 0);
     }
     for (auto& entry_ptr : to_rescan) {
       if (!entry_ptr->spec.skip_initial_scan) StartOrRunInitialScan(ctx, *entry_ptr);
     }
     if (prev_db != 0) {
-      RedisModule_SelectDb(ctx, prev_db);
+      ValkeyModule_SelectDb(ctx, prev_db);
     }
   }
 }
@@ -1056,33 +1056,33 @@ void OnSwapDbEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
 static std::vector<std::weak_ptr<IndexEntry>> g_pending_json_cluster_recoveries;
 static bool g_json_recovery_timer_armed = false;
 
-static bool IsClusterStateOk(RedisModuleCtx* ctx) {
+static bool IsClusterStateOk(ValkeyModuleCtx* ctx) {
   if (!ctx) return true;
-  RedisModuleCallReply* rep = RedisModule_Call(ctx, "CLUSTER", "c", "INFO");
+  ValkeyModuleCallReply* rep = ValkeyModule_Call(ctx, "CLUSTER", "c", "INFO");
   if (!rep) return false;
   bool ok = false;
-  if (RedisModule_CallReplyType(rep) == REDISMODULE_REPLY_STRING) {
+  if (ValkeyModule_CallReplyType(rep) == VALKEYMODULE_REPLY_STRING) {
     size_t len = 0;
-    const char* data = RedisModule_CallReplyStringPtr(rep, &len);
+    const char* data = ValkeyModule_CallReplyStringPtr(rep, &len);
     if (data && std::string_view(data, len).find("cluster_state:ok") != std::string_view::npos) {
       ok = true;
     }
   }
-  RedisModule_FreeCallReply(rep);
+  ValkeyModule_FreeCallReply(rep);
   return ok;
 }
 
-static void ClusterJsonRecoveryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
+static void ClusterJsonRecoveryTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
   g_json_recovery_timer_armed = false;
   if (g_pending_json_cluster_recoveries.empty()) return;
   if (!IsClusterStateOk(ctx)) {
     g_json_recovery_timer_armed = true;
-    RedisModule_CreateTimer(ctx, 50, ClusterJsonRecoveryTimerCallback, nullptr);
+    ValkeyModule_CreateTimer(ctx, 50, ClusterJsonRecoveryTimerCallback, nullptr);
     return;
   }
   std::vector<std::weak_ptr<IndexEntry>> pending;
   pending.swap(g_pending_json_cluster_recoveries);
-  RedisModule_SelectDb(ctx, 0);
+  ValkeyModule_SelectDb(ctx, 0);
   for (const auto& owner : pending) {
     auto entry = owner.lock();
     if (!entry || GetIndexEntryShared(entry->spec.name) != entry) continue;
@@ -1093,7 +1093,7 @@ static void ClusterJsonRecoveryTimerCallback(RedisModuleCtx* ctx, void* /*data*/
   }
 }
 
-static void ScheduleClusterJsonRecovery(RedisModuleCtx* ctx, const std::string& idx_name) {
+static void ScheduleClusterJsonRecovery(ValkeyModuleCtx* ctx, const std::string& idx_name) {
   auto entry = GetIndexEntryShared(idx_name);
   if (!entry || !ctx) return;
   {
@@ -1104,24 +1104,24 @@ static void ScheduleClusterJsonRecovery(RedisModuleCtx* ctx, const std::string& 
   g_pending_json_cluster_recoveries.push_back(entry);
   if (!g_json_recovery_timer_armed) {
     g_json_recovery_timer_armed = true;
-    RedisModule_CreateTimer(ctx, 50, ClusterJsonRecoveryTimerCallback, nullptr);
+    ValkeyModule_CreateTimer(ctx, 50, ClusterJsonRecoveryTimerCallback, nullptr);
   }
 }
 
-void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
+void OnLoadingEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
                     uint64_t subevent, void* /*data*/) {
-  if (subevent == REDISMODULE_SUBEVENT_LOADING_RDB_START ||
-      subevent == REDISMODULE_SUBEVENT_LOADING_REPL_START) {
+  if (subevent == VALKEYMODULE_SUBEVENT_LOADING_RDB_START ||
+      subevent == VALKEYMODULE_SUBEVENT_LOADING_REPL_START) {
     g_is_loading = true;
     if (ctx) StopAllBackgroundIndexing(ctx);
-  } else if (subevent == REDISMODULE_SUBEVENT_LOADING_AOF_START) {
+  } else if (subevent == VALKEYMODULE_SUBEVENT_LOADING_AOF_START) {
     // Allow keyspace notifications during incremental AOF replay so mutations
     // after base.rdb are applied to search indices; JSON writes are deferred
     // until LOADING_ENDED because JSON.GET is rejected while server.loading=1.
     g_is_aof_loading = true;
     g_aof_dirty_json_keys.clear();
     if (ctx) StopAllBackgroundIndexing(ctx);
-  } else if (subevent == REDISMODULE_SUBEVENT_LOADING_ENDED) {
+  } else if (subevent == VALKEYMODULE_SUBEVENT_LOADING_ENDED) {
     g_is_loading = false;
     g_is_aof_loading = false;
     PendingJsonWrites dirty_json;
@@ -1143,7 +1143,7 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
       std::vector<std::string> pending;
       pending.swap(GetPendingClusterRecoveries());
       if (!pending.empty() && ctx) {
-        RedisModule_SelectDb(ctx, 0);
+        ValkeyModule_SelectDb(ctx, 0);
         bool cluster_ok = IsClusterStateOk(ctx);
         for (const auto& idx_name : pending) {
           auto entry_ptr = GetIndexEntryShared(idx_name);
@@ -1167,7 +1167,7 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
     } else if (ctx) {
       // Standalone mode: refresh document TTLs from keyspace after RDB/AOF/REPL load,
       // and prune prefix-backed docs whose underlying keys expired during loading.
-      RedisModule_SelectDb(ctx, 0);
+      ValkeyModule_SelectDb(ctx, 0);
       std::vector<std::shared_ptr<IndexEntry>> snapshot;
       {
         std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
@@ -1247,7 +1247,7 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
         }
       }
     }
-  } else if (subevent == REDISMODULE_SUBEVENT_LOADING_FAILED) {
+  } else if (subevent == VALKEYMODULE_SUBEVENT_LOADING_FAILED) {
     g_is_loading = false;
     g_is_aof_loading = false;
     g_aof_dirty_json_keys.clear();
@@ -1262,9 +1262,9 @@ void OnLoadingEvent(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
   }
 }
 
-void OnReplicationRoleChanged(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
+void OnReplicationRoleChanged(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
                               uint64_t subevent, void* /*data*/) {
-  if (subevent != REDISMODULE_EVENT_REPLROLECHANGED_NOW_MASTER) return;
+  if (subevent != VALKEYMODULE_EVENT_REPLROLECHANGED_NOW_PRIMARY) return;
   if (!ctx) return;
   // Replicas do not observe reads on the old primary. Give a promoted
   // primary a full idle period, including in standalone replication.
@@ -1277,7 +1277,7 @@ void OnReplicationRoleChanged(RedisModuleCtx* ctx, RedisModuleEvent /*eid*/,
   auto& mgr = gemini_search::ClusterManager::Instance();
   if (!mgr.IsClusterMode()) return;
 
-  // On a Redis Cluster replica, RedisModule_Call("JSON.GET", ...) is rejected
+  // On a Redis Cluster replica, ValkeyModule_Call("JSON.GET", ...) is rejected
   // with -MOVED (module client lacks CLIENT_READONLY), so ON JSON indices miss
   // replicated writes while the node is a replica. Also, NOW_MASTER fires inside
   // replicationUnsetMaster() BEFORE clusterFailoverReplaceYourMaster() finishes

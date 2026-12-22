@@ -14,17 +14,17 @@ inline void RMFreeSized(void* p, size_t /*n*/) { free(p); }
 
 #else
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _RM_ALLOC_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _RM_ALLOC_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _RM_ALLOC_API_DEFINED
 #endif
 
@@ -54,7 +54,7 @@ struct AllocationBudget {
 
 inline void* RMAlloc(size_t n) {
   if (!AllocationBudget::Charge(n)) return nullptr;
-  void* p = RedisModule_Alloc(n);
+  void* p = ValkeyModule_Alloc(n);
   if (!p) AllocationBudget::Release(n);
   return p;
 }
@@ -62,19 +62,19 @@ inline void* RMCalloc(size_t count, size_t size) {
   if (size && count > SIZE_MAX / size) return nullptr;
   size_t bytes = count * size;
   if (!AllocationBudget::Charge(bytes)) return nullptr;
-  void* p = RedisModule_Calloc(count, size);
+  void* p = ValkeyModule_Calloc(count, size);
   if (!p) AllocationBudget::Release(bytes);
   return p;
 }
 inline void* RMRealloc(void* p, size_t n) {
   if (!AllocationBudget::Charge(n)) return nullptr;
-  void* next = RedisModule_Realloc(p, n);
+  void* next = ValkeyModule_Realloc(p, n);
   if (!next) AllocationBudget::Release(n);
   return next;
 }
 inline void* RMReallocSized(void* p, size_t oldSize, size_t newSize) {
   if (!AllocationBudget::Charge(newSize)) return nullptr;
-  void* next = RedisModule_Realloc(p, newSize);
+  void* next = ValkeyModule_Realloc(p, newSize);
   if (!next) {
     AllocationBudget::Release(newSize);
     return nullptr;
@@ -82,11 +82,11 @@ inline void* RMReallocSized(void* p, size_t oldSize, size_t newSize) {
   if (p) AllocationBudget::Release(oldSize);
   return next;
 }
-inline void RMFree(void* p) { RedisModule_Free(p); }
+inline void RMFree(void* p) { ValkeyModule_Free(p); }
 inline void RMFreeSized(void* p, size_t n) {
   if (p) {
     AllocationBudget::Release(n);
-    RedisModule_Free(p);
+    ValkeyModule_Free(p);
   }
 }
 

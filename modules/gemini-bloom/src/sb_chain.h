@@ -78,7 +78,7 @@ public:
   ScalingBloomFilter* Clone() const;
 
   // For defrag: adopt a relocated layers array. Caller owns the
-  // relocation (e.g. via RedisModule_DefragAlloc) and transfers ownership.
+  // relocation (e.g. via ValkeyModule_DefragAlloc) and transfers ownership.
   void AdoptLayersArray(FilterLayer* newLayers) { layers_ = newLayers; }
 
 private:

@@ -26,7 +26,7 @@ struct DdlPeerEndpoint {
 };
 
 struct ClusterDdlContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   RpcOpCode opcode = RpcOpCode::kRpcDdlCreate;
   RpcDdlRequest req;
   std::vector<DdlPeerEndpoint> peers;
@@ -184,7 +184,7 @@ uint64_t CurrentSchemaDigest() {
 }
 
 bool DdlReserved() {
-  if (reservation.transaction && reservation_until <= RedisModule_Milliseconds()) reservation = {};
+  if (reservation.transaction && reservation_until <= ValkeyModule_Milliseconds()) reservation = {};
   return reservation.transaction != 0;
 }
 
@@ -194,14 +194,14 @@ bool OwnsReservation(const RpcDdlRequest& req) {
          reservation.args == req.args && reservation.schema_digest == req.schema_digest;
 }
 
-bool ApplyDdlPhase(RedisModuleCtx* ctx, const RpcDdlRequest& req, int64_t& reply, std::string& err) {
+bool ApplyDdlPhase(ValkeyModuleCtx* ctx, const RpcDdlRequest& req, int64_t& reply, std::string& err) {
   auto& mgr = ClusterManager::Instance();
   if (req.flags == kDdlAbort) {
     if (OwnsReservation(req)) reservation = {};
     return true;
   }
   if (!req.transaction || !mgr.IsClusterEnabled() ||
-      (req.flags == kDdlPrepare && req.deadline_ms <= RedisModule_Milliseconds())) {
+      (req.flags == kDdlPrepare && req.deadline_ms <= ValkeyModule_Milliseconds())) {
     err = "expired or unsupported DDL request, or cluster execution disabled";
     return false;
   }
@@ -224,7 +224,7 @@ bool ApplyDdlPhase(RedisModuleCtx* ctx, const RpcDdlRequest& req, int64_t& reply
     return false;
   }
   reservation = {};
-  if (CurrentSchemaDigest() != req.schema_digest || reservation_until <= RedisModule_Milliseconds()) {
+  if (CurrentSchemaDigest() != req.schema_digest || reservation_until <= ValkeyModule_Milliseconds()) {
     err = "schema changed or deadline elapsed during prepare";
     return false;
   }
@@ -235,26 +235,26 @@ bool ApplyDdlPhase(RedisModuleCtx* ctx, const RpcDdlRequest& req, int64_t& reply
   return true;
 }
 
-int ClusterDdlReplyCallback(RedisModuleCtx* ctx, RedisModuleString**, int) {
-  auto* holder = static_cast<std::shared_ptr<ClusterDdlContext>*>(RedisModule_GetBlockedClientPrivateData(ctx));
-  if (!holder || !*holder) return RedisModule_ReplyWithError(ctx, "ERR internal cluster DDL state missing");
+int ClusterDdlReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString**, int) {
+  auto* holder = static_cast<std::shared_ptr<ClusterDdlContext>*>(ValkeyModule_GetBlockedClientPrivateData(ctx));
+  if (!holder || !*holder) return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster DDL state missing");
   auto& ddl = **holder;
   std::lock_guard<std::mutex> lock(ddl.mu);
-  if (!ddl.failure.empty()) return RedisModule_ReplyWithError(ctx, ddl.failure.c_str());
-  if (ddl.reply_integer) return RedisModule_ReplyWithLongLong(ctx, ddl.int_reply);
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  if (!ddl.failure.empty()) return ValkeyModule_ReplyWithError(ctx, ddl.failure.c_str());
+  if (ddl.reply_integer) return ValkeyModule_ReplyWithLongLong(ctx, ddl.int_reply);
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
-int ClusterDdlTimeoutCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
-  return RedisModule_ReplyWithError(ctx, "ERR cluster DDL timed out");
+int ClusterDdlTimeoutCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
+  return ValkeyModule_ReplyWithError(ctx, "ERR cluster DDL timed out");
 }
 
-void ClusterDdlFreePrivData(RedisModuleCtx* /*ctx*/, void* privdata) {
+void ClusterDdlFreePrivData(ValkeyModuleCtx* /*ctx*/, void* privdata) {
   auto* holder = static_cast<std::shared_ptr<ClusterDdlContext>*>(privdata);
   delete holder;
 }
 
-void ClusterDdlDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterDdlDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_ddls.OnDisconnect(bc);
 }
 
@@ -299,8 +299,8 @@ void HandleRemoteDdlRequest(const RpcFrame& req_frame, const std::string& /*peer
             send_resp(RpcOpCode::kRpcDdlResp, kRpcFlagNone, std::move(out));
             return;
           }
-          RedisModuleCtx* tctx = guard.get();
-          RedisModule_SelectDb(tctx, 0);
+          ValkeyModuleCtx* tctx = guard.get();
+          ValkeyModule_SelectDb(tctx, 0);
 
           ok = ApplyDdlPhase(tctx, req, int_reply, err);
           cur_epoch = mgr.GetSchemaEpoch();
@@ -373,8 +373,8 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp, const std::string& sour
     g_schema_sync_in_flight.store(false, std::memory_order_release);
     return;
   }
-  RedisModuleCtx* tctx = guard.get();
-  RedisModule_SelectDb(tctx, 0);
+  ValkeyModuleCtx* tctx = guard.get();
+  ValkeyModule_SelectDb(tctx, 0);
 
   const auto epoch = mgr.GetSchemaEpoch();
   const bool repair = resp.schema_epoch == epoch && source < mgr.MyNodeId() &&
@@ -574,7 +574,7 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp, const std::string& sour
     }
 
     mgr.BroadcastHello(tctx, /*request_reply=*/false);
-    RedisModule_Log(tctx, "notice",
+    ValkeyModule_Log(tctx, "notice",
                     "GeminiSearch cluster: synced schema to epoch %llu (%zu indices)",
                     static_cast<unsigned long long>(resp.schema_epoch), resp.indices.size());
   }
@@ -653,7 +653,7 @@ struct ClusterSearchFinalRow {
 };
 
 struct ClusterSearchContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   ClusterSearchPlan plan;
   std::vector<SearchShardEndpoint> shards;
   int64_t start_ms = 0;
@@ -685,37 +685,37 @@ struct ClusterSearchContext {
 BlockedClientRegistry<ClusterSearchContext> g_active_searches;
 
 void UnblockSearchClient(const std::shared_ptr<ClusterSearchContext>& sctx,
-                         RedisModuleBlockedClient* bc) {
+                         ValkeyModuleBlockedClient* bc) {
   g_active_searches.Unblock(sctx, bc);
 }
 
-int ClusterSearchReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int ClusterSearchReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterSearchContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster search state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster search state missing");
   }
   auto& sctx = **holder;
   std::lock_guard<std::mutex> lk(sctx.mu);
 
   if (!sctx.error_msg.empty()) {
-    return RedisModule_ReplyWithError(ctx, sctx.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, sctx.error_msg.c_str());
   }
 
   if (sctx.count_only) {
     if (IsResp3Client(ctx)) {
-      RedisModule_ReplyWithMap(ctx, 3);
-      RedisModule_ReplyWithSimpleString(ctx, "total_results");
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.global_total));
-      RedisModule_ReplyWithSimpleString(ctx, "results");
-      RedisModule_ReplyWithArray(ctx, 0);
-      RedisModule_ReplyWithSimpleString(ctx, "warning");
-      RedisModule_ReplyWithArray(ctx, 0);
+      ValkeyModule_ReplyWithMap(ctx, 3);
+      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.global_total));
+      ValkeyModule_ReplyWithSimpleString(ctx, "results");
+      ValkeyModule_ReplyWithArray(ctx, 0);
+      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+      ValkeyModule_ReplyWithArray(ctx, 0);
     } else {
-      RedisModule_ReplyWithArray(ctx, 1);
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.global_total));
+      ValkeyModule_ReplyWithArray(ctx, 1);
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.global_total));
     }
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   const auto& plan = sctx.plan;
@@ -725,157 +725,157 @@ int ClusterSearchReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
 
   if (plan.is_knn) {
     if (IsResp3Client(ctx)) {
-      RedisModule_ReplyWithMap(ctx, 3);
-      RedisModule_ReplyWithSimpleString(ctx, "total_results");
-      RedisModule_ReplyWithLongLong(ctx, total_hits);
-      RedisModule_ReplyWithSimpleString(ctx, "results");
-      RedisModule_ReplyWithArray(ctx, returned);
+      ValkeyModule_ReplyWithMap(ctx, 3);
+      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+      ValkeyModule_ReplyWithLongLong(ctx, total_hits);
+      ValkeyModule_ReplyWithSimpleString(ctx, "results");
+      ValkeyModule_ReplyWithArray(ctx, returned);
       for (const auto& row : sctx.final_rows) {
         long doc_pairs = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-        RedisModule_ReplyWithMap(ctx, doc_pairs);
-        RedisModule_ReplyWithSimpleString(ctx, "id");
-        RedisModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
+        ValkeyModule_ReplyWithMap(ctx, doc_pairs);
+        ValkeyModule_ReplyWithSimpleString(ctx, "id");
+        ValkeyModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
         if (plan.withpayloads) {
-          RedisModule_ReplyWithSimpleString(ctx, "payload");
+          ValkeyModule_ReplyWithSimpleString(ctx, "payload");
           if (row.has_payload) {
-            RedisModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+            ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
           } else {
-            RedisModule_ReplyWithNull(ctx);
+            ValkeyModule_ReplyWithNull(ctx);
           }
         }
         if (!plan.nocontent) {
-          RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
-          RedisModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()));
+          ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
+          ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()));
           for (const auto& [k, v] : row.fields) {
-            RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-            RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+            ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+            ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
           }
         }
       }
-      RedisModule_ReplyWithSimpleString(ctx, "warning");
-      RedisModule_ReplyWithArray(ctx, 0);
-      return REDISMODULE_OK;
+      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+      ValkeyModule_ReplyWithArray(ctx, 0);
+      return VALKEYMODULE_OK;
     }
     long mult = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-    RedisModule_ReplyWithArray(ctx, 1 + returned * mult);
-    RedisModule_ReplyWithLongLong(ctx, total_hits);
+    ValkeyModule_ReplyWithArray(ctx, 1 + returned * mult);
+    ValkeyModule_ReplyWithLongLong(ctx, total_hits);
     for (const auto& row : sctx.final_rows) {
-      RedisModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
       if (plan.withpayloads) {
         if (row.has_payload) {
-          RedisModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
         } else {
-          RedisModule_ReplyWithNull(ctx);
+          ValkeyModule_ReplyWithNull(ctx);
         }
       }
       if (!plan.nocontent) {
-        RedisModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2);
+        ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2);
         for (const auto& [k, v] : row.fields) {
-          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
         }
       }
     }
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   bool emit_sortkey = !plan.withscores && plan.withsortkeys && plan.has_sortby;
   if (IsResp3Client(ctx)) {
-    RedisModule_ReplyWithMap(ctx, 3);
-    RedisModule_ReplyWithSimpleString(ctx, "total_results");
-    RedisModule_ReplyWithLongLong(ctx, total_hits);
-    RedisModule_ReplyWithSimpleString(ctx, "results");
-    RedisModule_ReplyWithArray(ctx, returned);
+    ValkeyModule_ReplyWithMap(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+    ValkeyModule_ReplyWithLongLong(ctx, total_hits);
+    ValkeyModule_ReplyWithSimpleString(ctx, "results");
+    ValkeyModule_ReplyWithArray(ctx, returned);
     for (const auto& row : sctx.final_rows) {
       long doc_pairs = 1 + (plan.withscores ? 1 : 0) + (emit_sortkey ? 1 : 0) +
                        (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-      RedisModule_ReplyWithMap(ctx, doc_pairs);
-      RedisModule_ReplyWithSimpleString(ctx, "id");
-      RedisModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
+      ValkeyModule_ReplyWithMap(ctx, doc_pairs);
+      ValkeyModule_ReplyWithSimpleString(ctx, "id");
+      ValkeyModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
       if (plan.withscores) {
-        RedisModule_ReplyWithSimpleString(ctx, "score");
-        RedisModule_ReplyWithDouble(ctx, row.score);
+        ValkeyModule_ReplyWithSimpleString(ctx, "score");
+        ValkeyModule_ReplyWithDouble(ctx, row.score);
       }
       if (emit_sortkey) {
-        RedisModule_ReplyWithSimpleString(ctx, "sortkey");
-        RedisModule_ReplyWithStringBuffer(ctx, row.sort_str.data(), row.sort_str.size());
+        ValkeyModule_ReplyWithSimpleString(ctx, "sortkey");
+        ValkeyModule_ReplyWithStringBuffer(ctx, row.sort_str.data(), row.sort_str.size());
       }
       if (plan.withpayloads) {
-        RedisModule_ReplyWithSimpleString(ctx, "payload");
+        ValkeyModule_ReplyWithSimpleString(ctx, "payload");
         if (row.has_payload) {
-          RedisModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
         } else {
-          RedisModule_ReplyWithNull(ctx);
+          ValkeyModule_ReplyWithNull(ctx);
         }
       }
       if (!plan.nocontent) {
-        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
-        RedisModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()));
+        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()));
         for (const auto& [k, v] : row.fields) {
-          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
         }
       }
     }
-    RedisModule_ReplyWithSimpleString(ctx, "warning");
-    RedisModule_ReplyWithArray(ctx, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+    ValkeyModule_ReplyWithArray(ctx, 0);
+    return VALKEYMODULE_OK;
   }
   long mult = 1 + (plan.withscores ? 1 : 0) + (emit_sortkey ? 1 : 0) +
               (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-  RedisModule_ReplyWithArray(ctx, 1 + returned * mult);
-  RedisModule_ReplyWithLongLong(ctx, total_hits);
+  ValkeyModule_ReplyWithArray(ctx, 1 + returned * mult);
+  ValkeyModule_ReplyWithLongLong(ctx, total_hits);
 
   for (const auto& row : sctx.final_rows) {
-    RedisModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
     if (plan.withscores) {
       std::string score_str = std::to_string(row.score);
       if (plan.explainscore) {
-        RedisModule_ReplyWithArray(ctx, 2);
-        RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+        ValkeyModule_ReplyWithArray(ctx, 2);
+        ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
         std::string expl = plan.scorer_name + "(score=" + score_str + ")";
-        RedisModule_ReplyWithArray(ctx, 1);
-        RedisModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
+        ValkeyModule_ReplyWithArray(ctx, 1);
+        ValkeyModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
       } else {
-        RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
       }
     }
     if (emit_sortkey) {
-      RedisModule_ReplyWithStringBuffer(ctx, row.sort_str.data(), row.sort_str.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, row.sort_str.data(), row.sort_str.size());
     }
     if (plan.withpayloads) {
       if (row.has_payload) {
-        RedisModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
       } else {
-        RedisModule_ReplyWithNull(ctx);
+        ValkeyModule_ReplyWithNull(ctx);
       }
     }
     if (!plan.nocontent) {
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2);
+      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2);
       for (const auto& [k, v] : row.fields) {
-        RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-        RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
       }
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int ClusterSearchTimeoutCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int ClusterSearchTimeoutCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   if (IsOnTimeoutReturn()) {
-    RedisModule_ReplyWithArray(ctx, 1);
-    RedisModule_ReplyWithLongLong(ctx, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, 1);
+    ValkeyModule_ReplyWithLongLong(ctx, 0);
+    return VALKEYMODULE_OK;
   }
-  return RedisModule_ReplyWithError(ctx, "ERR cluster search timed out");
+  return ValkeyModule_ReplyWithError(ctx, "ERR cluster search timed out");
 }
 
-void ClusterSearchFreePrivData(RedisModuleCtx* /*ctx*/, void* privdata) {
+void ClusterSearchFreePrivData(ValkeyModuleCtx* /*ctx*/, void* privdata) {
   auto* holder = static_cast<std::shared_ptr<ClusterSearchContext>*>(privdata);
   delete holder;
 }
 
-void ClusterSearchDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterSearchDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_searches.OnDisconnect(bc);
 }
 
@@ -883,7 +883,7 @@ void OnPhase2FetchDone(const std::shared_ptr<ClusterSearchContext>& sctx,
                        const std::vector<size_t>& winner_indices, const std::string& node_id,
                        bool ok, bool is_transient, const std::string& err,
                        RpcFetchDocsResponse&& resp) {
-  RedisModuleBlockedClient* to_unblock = nullptr;
+  ValkeyModuleBlockedClient* to_unblock = nullptr;
   {
     std::lock_guard<std::mutex> lk(sctx->mu);
     if (sctx->finished || sctx->cancelled) return;
@@ -1005,7 +1005,7 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
                        const std::string& node_id, bool ok, bool is_transient,
                        const std::string& err, RpcSearchPhase1Response&& resp) {
   bool offload_merge = false;
-  RedisModuleBlockedClient* to_unblock = nullptr;
+  ValkeyModuleBlockedClient* to_unblock = nullptr;
 
   {
     std::lock_guard<std::mutex> lk(sctx->mu);
@@ -1088,7 +1088,7 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
 
     bool start_phase2 = false;
     std::unordered_map<uint32_t, std::vector<size_t>> fetch_plan;
-    RedisModuleBlockedClient* unblock_bc = nullptr;
+    ValkeyModuleBlockedClient* unblock_bc = nullptr;
     {
       std::lock_guard<std::mutex> lk(sctx->mu);
       if (sctx->finished || sctx->cancelled) return;
@@ -1193,7 +1193,7 @@ void OnSearchPhase0DfsDone(const std::shared_ptr<ClusterSearchContext>& sctx,
                            const std::string& node_id, bool ok, bool is_transient,
                            const std::string& err, RpcDfsTermStatsResponse&& resp) {
   bool launch_p1 = false;
-  RedisModuleBlockedClient* to_unblock = nullptr;
+  ValkeyModuleBlockedClient* to_unblock = nullptr;
   {
     std::lock_guard<std::mutex> lk(sctx->mu);
     if (sctx->finished || sctx->cancelled) return;
@@ -1240,15 +1240,15 @@ void OnSearchPhase0DfsDone(const std::shared_ptr<ClusterSearchContext>& sctx,
 // ============================================================================
 
 template <typename CtxT>
-void FreeSharedHolder(RedisModuleCtx* /*ctx*/, void* privdata) {
+void FreeSharedHolder(ValkeyModuleCtx* /*ctx*/, void* privdata) {
   delete static_cast<std::shared_ptr<CtxT>*>(privdata);
 }
 
-int GenericTimeoutCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
-  return RedisModule_ReplyWithError(ctx, "ERR cluster request timed out");
+int GenericTimeoutCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
+  return ValkeyModule_ReplyWithError(ctx, "ERR cluster request timed out");
 }
 
-bool CollectHealthyMasterShards(RedisModuleCtx* ctx, bool on_timeout_return,
+bool CollectHealthyMasterShards(ValkeyModuleCtx* ctx, bool on_timeout_return,
                                 std::vector<SearchShardEndpoint>& out_shards,
                                 std::string& err_out) {
   auto& mgr = ClusterManager::Instance();
@@ -1433,7 +1433,7 @@ void HandleSuggestRequest(const RpcFrame& req_frame, const std::string& /*peer_i
               resp.ok = false;
               resp.error_msg = "ERR node thread-safe context unavailable";
             } else {
-              RedisModuleCtx* dctx = guard.get();
+              ValkeyModuleCtx* dctx = guard.get();
               if (ApplyLocalSuggestCommand(req.cmd_name, req.args, mutated, resp) && mutated) {
                 ReplicateDdlCommand(dctx, req.cmd_name, req.args);
               }
@@ -1457,7 +1457,7 @@ struct ClusterHybridFinalRow {
 };
 
 struct ClusterHybridContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   ClusterHybridPlan plan;
   std::vector<SearchShardEndpoint> shards;
   int64_t start_ms = 0;
@@ -1481,25 +1481,25 @@ struct ClusterHybridContext {
 
 BlockedClientRegistry<ClusterHybridContext> g_active_hybrids;
 
-void ClusterHybridDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterHybridDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_hybrids.OnDisconnect(bc);
 }
 
-int ClusterHybridReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int ClusterHybridReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterHybridContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster hybrid state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster hybrid state missing");
   }
   auto& hctx = **holder;
   std::lock_guard<std::mutex> lk(hctx.mu);
   if (!hctx.error_msg.empty()) {
-    return RedisModule_ReplyWithError(ctx, hctx.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, hctx.error_msg.c_str());
   }
   if (hctx.count_only) {
-    RedisModule_ReplyWithArray(ctx, 1);
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(hctx.total_fused));
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, 1);
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(hctx.total_fused));
+    return VALKEYMODULE_OK;
   }
 
   const auto& plan = hctx.plan;
@@ -1507,33 +1507,33 @@ int ClusterHybridReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
   long long total_hits = static_cast<long long>(
       std::max<uint64_t>(hctx.total_fused, hctx.final_rows.size()));
   if (IsResp3Client(ctx)) {
-    RedisModule_ReplyWithMap(ctx, 3);
-    RedisModule_ReplyWithSimpleString(ctx, "total_results");
-    RedisModule_ReplyWithLongLong(ctx, total_hits);
-    RedisModule_ReplyWithSimpleString(ctx, "results");
-    RedisModule_ReplyWithArray(ctx, returned);
+    ValkeyModule_ReplyWithMap(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+    ValkeyModule_ReplyWithLongLong(ctx, total_hits);
+    ValkeyModule_ReplyWithSimpleString(ctx, "results");
+    ValkeyModule_ReplyWithArray(ctx, returned);
     for (const auto& row : hctx.final_rows) {
       const auto& h = row.hit;
       long doc_pairs = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-      RedisModule_ReplyWithMap(ctx, doc_pairs);
-      RedisModule_ReplyWithSimpleString(ctx, "id");
-      RedisModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
+      ValkeyModule_ReplyWithMap(ctx, doc_pairs);
+      ValkeyModule_ReplyWithSimpleString(ctx, "id");
+      ValkeyModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
       if (plan.withpayloads) {
-        RedisModule_ReplyWithSimpleString(ctx, "payload");
+        ValkeyModule_ReplyWithSimpleString(ctx, "payload");
         if (row.has_payload) {
-          RedisModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
         } else {
-          RedisModule_ReplyWithNull(ctx);
+          ValkeyModule_ReplyWithNull(ctx);
         }
       }
       if (!plan.nocontent) {
-        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
         long extra_pairs = plan.withscores ? (plan.explainscore ? 2 : 1) : 0;
-        RedisModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()) + extra_pairs);
+        ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()) + extra_pairs);
         if (plan.withscores) {
           std::string score_str = std::to_string(h.score);
-          RedisModule_ReplyWithCString(ctx, "__hybrid_score");
-          RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+          ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
+          ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
           if (plan.explainscore) {
             std::string expl =
                 (plan.hcfg.method == FusionMethod::kRrf)
@@ -1543,41 +1543,41 @@ int ClusterHybridReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
                     : ("LINEAR(alpha=" + std::to_string(plan.hcfg.alpha) +
                        ",text_score=" + std::to_string(h.text_score) +
                        ",vec_dist=" + std::to_string(h.vector_distance) + ")");
-            RedisModule_ReplyWithCString(ctx, "__score_explanation");
-            RedisModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
+            ValkeyModule_ReplyWithCString(ctx, "__score_explanation");
+            ValkeyModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
           }
         }
         for (const auto& [k, v] : row.fields) {
-          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
         }
       }
     }
-    RedisModule_ReplyWithSimpleString(ctx, "warning");
-    RedisModule_ReplyWithArray(ctx, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+    ValkeyModule_ReplyWithArray(ctx, 0);
+    return VALKEYMODULE_OK;
   }
   long mult = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-  RedisModule_ReplyWithArray(ctx, 1 + returned * mult);
-  RedisModule_ReplyWithLongLong(ctx, total_hits);
+  ValkeyModule_ReplyWithArray(ctx, 1 + returned * mult);
+  ValkeyModule_ReplyWithLongLong(ctx, total_hits);
 
   for (const auto& row : hctx.final_rows) {
     const auto& h = row.hit;
-    RedisModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
     if (plan.withpayloads) {
       if (row.has_payload) {
-        RedisModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
       } else {
-        RedisModule_ReplyWithNull(ctx);
+        ValkeyModule_ReplyWithNull(ctx);
       }
     }
     if (!plan.nocontent) {
       long extra = plan.withscores ? (plan.explainscore ? 4 : 2) : 0;
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2 + extra);
+      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2 + extra);
       if (plan.withscores) {
         std::string score_str = std::to_string(h.score);
-        RedisModule_ReplyWithCString(ctx, "__hybrid_score");
-        RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+        ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
+        ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
         if (plan.explainscore) {
           std::string expl =
               (plan.hcfg.method == FusionMethod::kRrf)
@@ -1587,24 +1587,24 @@ int ClusterHybridReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/
                   : ("LINEAR(alpha=" + std::to_string(plan.hcfg.alpha) +
                      ",text_score=" + std::to_string(h.text_score) +
                      ",vec_dist=" + std::to_string(h.vector_distance) + ")");
-          RedisModule_ReplyWithCString(ctx, "__score_explanation");
-          RedisModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
+          ValkeyModule_ReplyWithCString(ctx, "__score_explanation");
+          ValkeyModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
         }
       }
       for (const auto& [k, v] : row.fields) {
-        RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-        RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
       }
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 void OnHybridPhase2FetchDone(const std::shared_ptr<ClusterHybridContext>& hctx,
                              const std::vector<size_t>& winner_indices, const std::string& node_id,
                              bool ok, bool is_transient, const std::string& err,
                              RpcFetchDocsResponse&& resp) {
-  RedisModuleBlockedClient* to_unblock = nullptr;
+  ValkeyModuleBlockedClient* to_unblock = nullptr;
   {
     std::lock_guard<std::mutex> lk(hctx->mu);
     if (hctx->finished || hctx->cancelled) return;
@@ -1713,7 +1713,7 @@ void OnHybridPhase1ShardDone(const std::shared_ptr<ClusterHybridContext>& hctx, 
                              const std::string& node_id, bool ok, bool is_transient,
                              const std::string& err, RpcHybridPhase1Response&& resp) {
   bool offload_merge = false;
-  RedisModuleBlockedClient* to_unblock = nullptr;
+  ValkeyModuleBlockedClient* to_unblock = nullptr;
 
   {
     std::lock_guard<std::mutex> lk(hctx->mu);
@@ -1775,7 +1775,7 @@ void OnHybridPhase1ShardDone(const std::shared_ptr<ClusterHybridContext>& hctx, 
 
     bool start_phase2 = false;
     std::unordered_map<uint32_t, std::vector<size_t>> fetch_plan;
-    RedisModuleBlockedClient* unblock_bc = nullptr;
+    ValkeyModuleBlockedClient* unblock_bc = nullptr;
     {
       std::lock_guard<std::mutex> lk(hctx->mu);
       if (hctx->finished || hctx->cancelled) return;
@@ -1875,7 +1875,7 @@ void OnHybridPhase0DfsDone(const std::shared_ptr<ClusterHybridContext>& hctx,
                            const std::string& node_id, bool ok, bool is_transient,
                            const std::string& err, RpcDfsTermStatsResponse&& resp) {
   bool launch_p1 = false;
-  RedisModuleBlockedClient* to_unblock = nullptr;
+  ValkeyModuleBlockedClient* to_unblock = nullptr;
   {
     std::lock_guard<std::mutex> lk(hctx->mu);
     if (hctx->finished || hctx->cancelled) return;
@@ -1919,7 +1919,7 @@ void OnHybridPhase0DfsDone(const std::shared_ptr<ClusterHybridContext>& hctx,
 // ── Phase 69: FT.INFO Coordinator State Machine ──
 
 struct ClusterInfoContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   std::string index_name;
   bool on_timeout_return = false;
 
@@ -1938,25 +1938,25 @@ struct ClusterInfoContext {
 
 BlockedClientRegistry<ClusterInfoContext> g_active_infos;
 
-void ClusterInfoDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterInfoDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_infos.OnDisconnect(bc);
 }
 
-int ClusterInfoReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int ClusterInfoReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterInfoContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster info state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster info state missing");
   }
   auto& ictx = **holder;
   std::lock_guard<std::mutex> lk(ictx.mu);
   if (!ictx.error_msg.empty()) {
-    return RedisModule_ReplyWithError(ctx, ictx.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, ictx.error_msg.c_str());
   }
 
   auto entry_ptr = GetIndexEntryShared(ictx.index_name);
   if (!entry_ptr) {
-    return RedisModule_ReplyWithError(ctx, "ERR index not found");
+    return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
   }
 
   uint64_t total_docs = 0;
@@ -2018,13 +2018,13 @@ int ClusterInfoReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, 
   ReplyWithIndexInfo(ctx, *entry_ptr, total_docs, total_terms, total_inv_bytes, total_vec_bytes,
                      any_indexing, global_pct, total_cursor_idle, total_cursor_created,
                      total_cursor_expired, failures, &shard_summary);
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // ── Phase 69: FT.TAGVALS Coordinator State Machine ──
 
 struct ClusterTagValsContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   bool on_timeout_return = false;
 
   std::mutex mu;
@@ -2037,32 +2037,32 @@ struct ClusterTagValsContext {
 
 BlockedClientRegistry<ClusterTagValsContext> g_active_tagvals;
 
-void ClusterTagValsDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterTagValsDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_tagvals.OnDisconnect(bc);
 }
 
-int ClusterTagValsReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int ClusterTagValsReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterTagValsContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster tagvals state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster tagvals state missing");
   }
   auto& tctx = **holder;
   std::lock_guard<std::mutex> lk(tctx.mu);
   if (!tctx.error_msg.empty()) {
-    return RedisModule_ReplyWithError(ctx, tctx.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, tctx.error_msg.c_str());
   }
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(tctx.all_tags.size()));
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(tctx.all_tags.size()));
   for (const auto& t : tctx.all_tags) {
-    RedisModule_ReplyWithStringBuffer(ctx, t.data(), t.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, t.data(), t.size());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // ── Phase 69: FT.SPELLCHECK Coordinator State Machine ──
 
 struct ClusterSpellCheckContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   RpcSpellCheckRequest req;
   bool on_timeout_return = false;
 
@@ -2084,43 +2084,43 @@ struct ClusterSpellCheckContext {
 
 BlockedClientRegistry<ClusterSpellCheckContext> g_active_spellchecks;
 
-void ClusterSpellCheckDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterSpellCheckDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_spellchecks.OnDisconnect(bc);
 }
 
-int ClusterSpellCheckReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/,
+int ClusterSpellCheckReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/,
                                    int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterSpellCheckContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster spellcheck state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster spellcheck state missing");
   }
   auto& sctx = **holder;
   std::lock_guard<std::mutex> lk(sctx.mu);
   if (!sctx.error_msg.empty()) {
-    return RedisModule_ReplyWithError(ctx, sctx.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, sctx.error_msg.c_str());
   }
 
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(sctx.final_results.size()));
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(sctx.final_results.size()));
   for (const auto& ss : sctx.final_results) {
-    RedisModule_ReplyWithArray(ctx, 3);
-    RedisModule_ReplyWithSimpleString(ctx, "TERM");
-    RedisModule_ReplyWithStringBuffer(ctx, ss.term.data(), ss.term.size());
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(ss.suggestions.size()));
+    ValkeyModule_ReplyWithArray(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "TERM");
+    ValkeyModule_ReplyWithStringBuffer(ctx, ss.term.data(), ss.term.size());
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(ss.suggestions.size()));
     for (const auto& [sc, sug] : ss.suggestions) {
-      RedisModule_ReplyWithArray(ctx, 2);
+      ValkeyModule_ReplyWithArray(ctx, 2);
       auto score_str = std::to_string(sc);
-      RedisModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
-      RedisModule_ReplyWithStringBuffer(ctx, sug.data(), sug.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, sug.data(), sug.size());
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // ── Phase 69: FT.SUG* Coordinator Forwarding State Machine ──
 
 struct ClusterSuggestContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   ClusterSuggestPlan plan;
 
   std::mutex mu;
@@ -2132,44 +2132,44 @@ struct ClusterSuggestContext {
 
 BlockedClientRegistry<ClusterSuggestContext> g_active_suggests;
 
-void ClusterSuggestDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterSuggestDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_suggests.OnDisconnect(bc);
 }
 
-int ClusterSuggestReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int ClusterSuggestReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterSuggestContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster suggest state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster suggest state missing");
   }
   auto& sctx = **holder;
   std::lock_guard<std::mutex> lk(sctx.mu);
   if (!sctx.error_msg.empty()) {
-    return RedisModule_ReplyWithError(ctx, sctx.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, sctx.error_msg.c_str());
   }
   if (MatchArg(sctx.plan.cmd_name, "FT.SUGGET")) {
     long mult = 1 + (sctx.plan.sugget_withscores ? 1 : 0) +
                 (sctx.plan.sugget_withpayloads ? 1 : 0);
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(sctx.resp.entries.size()) * mult);
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(sctx.resp.entries.size()) * mult);
     for (const auto& e : sctx.resp.entries) {
-      RedisModule_ReplyWithStringBuffer(ctx, e.str.data(), e.str.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, e.str.data(), e.str.size());
       if (sctx.plan.sugget_withscores) {
         std::string sc = std::to_string(e.score);
-        RedisModule_ReplyWithStringBuffer(ctx, sc.data(), sc.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, sc.data(), sc.size());
       }
       if (sctx.plan.sugget_withpayloads) {
-        RedisModule_ReplyWithStringBuffer(ctx, e.payload.data(), e.payload.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, e.payload.data(), e.payload.size());
       }
     }
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.resp.int_reply));
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sctx.resp.int_reply));
 }
 
 // ── Phase 69: FT.PROFILE <idx> SEARCH Coordinator State Machine ──
 
 struct ClusterProfileSearchContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   ClusterProfileSearchPlan plan;
   std::vector<SearchShardEndpoint> shards;
   int64_t scatter_start_us = 0;
@@ -2199,60 +2199,60 @@ struct ClusterProfileSearchContext {
 
 BlockedClientRegistry<ClusterProfileSearchContext> g_active_profiles;
 
-void ClusterProfileDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterProfileDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_profiles.OnDisconnect(bc);
 }
 
-int ClusterProfileReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int ClusterProfileReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterProfileSearchContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster profile state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster profile state missing");
   }
   auto& pctx = **holder;
   std::lock_guard<std::mutex> lk(pctx.mu);
   if (!pctx.error_msg.empty()) {
-    return RedisModule_ReplyWithError(ctx, pctx.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, pctx.error_msg.c_str());
   }
 
   double total_us = pctx.plan.parse_time_us + pctx.scatter_time_us + pctx.merge_time_us;
 
-  RedisModule_ReplyWithArray(ctx, 2);
+  ValkeyModule_ReplyWithArray(ctx, 2);
 
   // Results (matching doc_ids)
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(pctx.winner_ids.size()));
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(pctx.winner_ids.size()));
   for (const auto& id : pctx.winner_ids) {
-    RedisModule_ReplyWithStringBuffer(ctx, id.data(), id.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, id.data(), id.size());
   }
 
   // Profile info (includes all standalone keys + cluster scatter/merge/per-shard breakdown)
-  RedisModule_ReplyWithArray(ctx, 14);
-  RedisModule_ReplyWithSimpleString(ctx, "parse_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(pctx.plan.parse_time_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "scatter_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(pctx.scatter_time_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "merge_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(pctx.merge_time_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "total_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(total_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "total_docs");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(pctx.total_matched));
-  RedisModule_ReplyWithSimpleString(ctx, "result_count");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(pctx.winner_ids.size()));
-  RedisModule_ReplyWithSimpleString(ctx, "shards");
+  ValkeyModule_ReplyWithArray(ctx, 14);
+  ValkeyModule_ReplyWithSimpleString(ctx, "parse_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(pctx.plan.parse_time_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "scatter_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(pctx.scatter_time_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "merge_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(pctx.merge_time_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "total_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(total_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "total_docs");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(pctx.total_matched));
+  ValkeyModule_ReplyWithSimpleString(ctx, "result_count");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(pctx.winner_ids.size()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "shards");
   std::sort(pctx.shard_timings.begin(), pctx.shard_timings.end(),
             [](const auto& a, const auto& b) { return a.node_id < b.node_id; });
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(pctx.shard_timings.size()));
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(pctx.shard_timings.size()));
   for (const auto& st : pctx.shard_timings) {
-    RedisModule_ReplyWithArray(ctx, 6);
-    RedisModule_ReplyWithSimpleString(ctx, "node_id");
-    RedisModule_ReplyWithCString(ctx, st.node_id.c_str());
-    RedisModule_ReplyWithSimpleString(ctx, "hits");
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(st.hits));
-    RedisModule_ReplyWithSimpleString(ctx, "time_us");
-    RedisModule_ReplyWithCString(ctx, std::to_string(st.elapsed_us).c_str());
+    ValkeyModule_ReplyWithArray(ctx, 6);
+    ValkeyModule_ReplyWithSimpleString(ctx, "node_id");
+    ValkeyModule_ReplyWithCString(ctx, st.node_id.c_str());
+    ValkeyModule_ReplyWithSimpleString(ctx, "hits");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(st.hits));
+    ValkeyModule_ReplyWithSimpleString(ctx, "time_us");
+    ValkeyModule_ReplyWithCString(ctx, std::to_string(st.elapsed_us).c_str());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // ============================================================================
@@ -2302,7 +2302,7 @@ void HandleCursorRequest(const RpcFrame& req_frame, const std::string& /*peer_ip
 }
 
 struct ClusterAggContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   ClusterAggPlan plan;
   std::vector<SearchShardEndpoint> shards;
   int64_t start_ms = 0;
@@ -2326,25 +2326,25 @@ struct ClusterAggContext {
 
 BlockedClientRegistry<ClusterAggContext> g_active_aggs;
 
-void ClusterAggDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterAggDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_aggs.OnDisconnect(bc);
 }
 
-int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int ClusterAggReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterAggContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster aggregate state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster aggregate state missing");
   }
   auto& actx = **holder;
   std::lock_guard<std::mutex> lk(actx.mu);
   if (!actx.error_msg.empty()) {
-    return RedisModule_ReplyWithError(ctx, actx.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, actx.error_msg.c_str());
   }
 
   if (actx.plan.with_cursor) {
-    if (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_OOM) {
-      return RedisModule_ReplyWithError(
+    if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_OOM) {
+      return ValkeyModule_ReplyWithError(
           ctx, "OOM command not allowed when used memory > 'maxmemory'.");
     }
     int64_t now_ms = NowMs();
@@ -2354,7 +2354,7 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
       std::shared_lock<std::shared_mutex> table_lk(GetIndicesMutex());
       auto owner = GetIndices().find(actx.plan.map_req.index_name);
       if (owner == GetIndices().end() || owner->second != actx.plan.cursor_owner.lock()) {
-        return RedisModule_ReplyWithError(ctx, "ERR index changed during aggregation");
+        return ValkeyModule_ReplyWithError(ctx, "ERR index changed during aggregation");
       }
       std::lock_guard<std::mutex> clk(GetCursorsMutex());
       PurgeExpiredCursorsLocked(now_ms);
@@ -2363,7 +2363,7 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
         if (c.index_name == actx.plan.map_req.index_name) idx_cursors++;
       }
       if (idx_cursors >= kMaxCursorsPerIndex) {
-        return RedisModule_ReplyWithError(ctx, "ERR too many active cursors");
+        return ValkeyModule_ReplyWithError(ctx, "ERR too many active cursors");
       }
       cid = MakeClusterCursorId(ClusterManager::Instance().MyNodeId(), NextCursorId());
       AggCursor cursor;
@@ -2390,80 +2390,80 @@ int ClusterAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, i
     rreq.index_name = actx.plan.map_req.index_name;
     rreq.cursor_id = cid;
     auto bresp = ExecuteLocalCursorOp(rreq);
-    RedisModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithArray(ctx, 2);
     if (IsResp3Client(ctx)) {
-      RedisModule_ReplyWithMap(ctx, 3);
-      RedisModule_ReplyWithSimpleString(ctx, "total_results");
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
-      RedisModule_ReplyWithSimpleString(ctx, "results");
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(bresp.rows.size()));
+      ValkeyModule_ReplyWithMap(ctx, 3);
+      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
+      ValkeyModule_ReplyWithSimpleString(ctx, "results");
+      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(bresp.rows.size()));
       for (const auto& row : bresp.rows) {
-        RedisModule_ReplyWithMap(ctx, 1);
-        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
-        RedisModule_ReplyWithMap(ctx, static_cast<long>(row.size()));
+        ValkeyModule_ReplyWithMap(ctx, 1);
+        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.size()));
         for (const auto& [k, v] : row) {
-          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
           ReplyAggFieldValue(ctx, v, bresp.list_fields.count(k));
         }
       }
-      RedisModule_ReplyWithSimpleString(ctx, "warning");
-      RedisModule_ReplyWithArray(ctx, 0);
+      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+      ValkeyModule_ReplyWithArray(ctx, 0);
     } else {
-      RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
+      ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
       for (const auto& row : bresp.rows) {
-        RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
+        ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
         for (const auto& [k, v] : row) {
-          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
           ReplyAggFieldValue(ctx, v, bresp.list_fields.count(k));
         }
       }
     }
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.next_cursor_id));
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.next_cursor_id));
+    return VALKEYMODULE_OK;
   }
 
   if (IsResp3Client(ctx)) {
-    RedisModule_ReplyWithMap(ctx, 3);
-    RedisModule_ReplyWithSimpleString(ctx, "total_results");
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(actx.final_rows.size()));
-    RedisModule_ReplyWithSimpleString(ctx, "results");
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(actx.final_rows.size()));
+    ValkeyModule_ReplyWithMap(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(actx.final_rows.size()));
+    ValkeyModule_ReplyWithSimpleString(ctx, "results");
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(actx.final_rows.size()));
     for (const auto& row : actx.final_rows) {
       std::vector<std::string> keys;
       keys.reserve(row.size());
       for (const auto& [k, v] : row) keys.push_back(k);
       std::sort(keys.begin(), keys.end());
-      RedisModule_ReplyWithMap(ctx, 1);
-      RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
-      RedisModule_ReplyWithMap(ctx, static_cast<long>(keys.size()));
+      ValkeyModule_ReplyWithMap(ctx, 1);
+      ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
+      ValkeyModule_ReplyWithMap(ctx, static_cast<long>(keys.size()));
       for (const auto& k : keys) {
-        RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
         ReplyAggFieldValue(ctx, row.at(k), actx.plan.list_fields.count(k));
       }
     }
-    RedisModule_ReplyWithSimpleString(ctx, "warning");
-    RedisModule_ReplyWithArray(ctx, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+    ValkeyModule_ReplyWithArray(ctx, 0);
+    return VALKEYMODULE_OK;
   }
-  RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(actx.final_rows.size()));
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(actx.final_rows.size()));
+  ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(actx.final_rows.size()));
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(actx.final_rows.size()));
   for (const auto& row : actx.final_rows) {
     std::vector<std::string> keys;
     keys.reserve(row.size());
     for (const auto& [k, v] : row) keys.push_back(k);
     std::sort(keys.begin(), keys.end());
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
     for (const auto& k : keys) {
-      RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
       ReplyAggFieldValue(ctx, row.at(k), actx.plan.list_fields.count(k));
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 struct ClusterCursorContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   uint8_t op = kRpcCursorOpRead;
 
   std::mutex mu;
@@ -2475,36 +2475,36 @@ struct ClusterCursorContext {
 
 BlockedClientRegistry<ClusterCursorContext> g_active_cursors;
 
-void ClusterCursorDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterCursorDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_cursors.OnDisconnect(bc);
 }
 
-int ClusterCursorReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int ClusterCursorReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterCursorContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster cursor state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster cursor state missing");
   }
   auto& cctx = **holder;
   std::lock_guard<std::mutex> lk(cctx.mu);
   if (!cctx.error_msg.empty()) {
-    return RedisModule_ReplyWithError(ctx, cctx.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, cctx.error_msg.c_str());
   }
   if (cctx.op == kRpcCursorOpDel) {
-    return RedisModule_ReplyWithSimpleString(ctx, "OK");
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
-  RedisModule_ReplyWithArray(ctx, 2);
-  RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(cctx.resp.rows.size()));
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(cctx.resp.rows.size()));
+  ValkeyModule_ReplyWithArray(ctx, 2);
+  ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(cctx.resp.rows.size()));
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(cctx.resp.rows.size()));
   for (const auto& row : cctx.resp.rows) {
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
     for (const auto& [k, v] : row) {
-      RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
       ReplyAggFieldValue(ctx, v, cctx.resp.list_fields.count(k));
     }
   }
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(cctx.resp.next_cursor_id));
-  return REDISMODULE_OK;
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(cctx.resp.next_cursor_id));
+  return VALKEYMODULE_OK;
 }
 
 }  // namespace
@@ -2535,7 +2535,7 @@ void RegisterClusterCoordinatorHandlers() {
 namespace {
 
 void FinishDdl(const std::shared_ptr<ClusterDdlContext>& ddl) {
-  RedisModuleBlockedClient* bc;
+  ValkeyModuleBlockedClient* bc;
   {
     std::lock_guard<std::mutex> lock(ddl->mu);
     bc = ddl->bc;
@@ -2554,7 +2554,7 @@ void DecideDdl(const std::shared_ptr<ClusterDdlContext>& ddl) {
     if (!guard) ddl->failure = "ERR detached context unavailable";
     if (ddl->cancelled) ddl->failure = "ERR client disconnected before commit";
     if (ddl->failure.empty()) {
-      RedisModule_SelectDb(guard.get(), 0);
+      ValkeyModule_SelectDb(guard.get(), 0);
       ddl->req.schema_epoch = std::max(ddl->highest_epoch, mgr.GetSchemaEpoch()) + 1;
       ddl->req.flags = kDdlCommit;
       std::string err;
@@ -2577,7 +2577,7 @@ void SendDdlPhase(const std::shared_ptr<ClusterDdlContext>& ddl) {
   EncodeDdlRequest(ddl->req, payload);
   ddl->pending = ddl->peers.size();
   const auto remaining = phase == kDdlPrepare
-      ? std::max<int64_t>(1, ddl->req.deadline_ms - RedisModule_Milliseconds())
+      ? std::max<int64_t>(1, ddl->req.deadline_ms - ValkeyModule_Milliseconds())
       : static_cast<int64_t>(GetClusterQueryTimeoutMs());
   for (const auto& peer : ddl->peers) {
     mgr.RpcClient().SendAsync(peer.node_id, peer.ip, peer.rpc_port, ddl->opcode, payload, remaining,
@@ -2616,25 +2616,25 @@ void SendDdlPhase(const std::shared_ptr<ClusterDdlContext>& ddl) {
 
 }  // namespace
 
-int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& cmd_name,
+int ExecuteClusterDdl(ValkeyModuleCtx* ctx, RpcOpCode opcode, const std::string& cmd_name,
                       const std::vector<std::string>& args, bool reply_integer) {
   auto& mgr = ClusterManager::Instance();
   mgr.RefreshTopology(ctx);
   auto topo = mgr.GetTopology();
 
   if (!topo || topo->masters.empty()) {
-    return RedisModule_ReplyWithError(ctx, "ERR cluster DDL topology unavailable");
+    return ValkeyModule_ReplyWithError(ctx, "ERR cluster DDL topology unavailable");
   }
-  if (DdlReserved()) return RedisModule_ReplyWithError(ctx, "ERR cluster DDL already in progress");
+  if (DdlReserved()) return ValkeyModule_ReplyWithError(ctx, "ERR cluster DDL already in progress");
   std::vector<DdlPeerEndpoint> remote_masters;
   {
     for (const auto& m : topo->masters) {
       if (m.is_myself) continue;
-      if (!m.is_healthy) return RedisModule_ReplyWithError(ctx, "ERR cluster DDL primary unavailable");
+      if (!m.is_healthy) return ValkeyModule_ReplyWithError(ctx, "ERR cluster DDL primary unavailable");
       if (!m.rpc_port_discovered || m.rpc_port <= 0 || m.ip.empty()) {
         std::string msg = "ERR cluster shard RPC endpoint not ready (" +
                           (m.node_id.size() > 8 ? m.node_id.substr(0, 8) : m.node_id) + ")";
-        return RedisModule_ReplyWithError(ctx, msg.c_str());
+        return ValkeyModule_ReplyWithError(ctx, msg.c_str());
       }
       remote_masters.push_back({m.node_id, m.ip, m.rpc_port});
     }
@@ -2646,15 +2646,15 @@ int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& 
     std::string err;
     if (!ApplyLocalDdlCommand(ctx, cmd_name, args, /*is_cluster_mode=*/true,
                               /*is_rollback=*/false, int_reply, err)) {
-      return RedisModule_ReplyWithError(ctx, err.c_str());
+      return ValkeyModule_ReplyWithError(ctx, err.c_str());
     }
     ReplicateDdlCommand(ctx, cmd_name, args);
     SetPersistedSchemaEpoch(mgr.AdvanceSchemaEpoch());
     mgr.BroadcastHello(ctx, /*request_reply=*/false);
     if (reply_integer) {
-      return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(int_reply));
+      return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(int_reply));
     }
-    return RedisModule_ReplyWithSimpleString(ctx, "OK");
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
 
   auto ddl = std::make_shared<ClusterDdlContext>();
@@ -2669,21 +2669,21 @@ int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& 
   req.flags = kDdlPrepare;
   req.transaction = ++next_transaction;
   req.schema_digest = CurrentSchemaDigest();
-  req.deadline_ms = SaturatingAddMs(RedisModule_Milliseconds(), timeout_ms);
-  auto* bc = RedisModule_BlockClient(ctx, ClusterDdlReplyCallback, ClusterDdlTimeoutCallback,
+  req.deadline_ms = SaturatingAddMs(ValkeyModule_Milliseconds(), timeout_ms);
+  auto* bc = ValkeyModule_BlockClient(ctx, ClusterDdlReplyCallback, ClusterDdlTimeoutCallback,
                                      ClusterDdlFreePrivData, 0);
-  if (!bc) return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster DDL");
+  if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster DDL");
   reservation = req;
   // The coordinator must still decide before its original prepare deadline.
   reservation_until = req.deadline_ms;
   ddl->bc = bc;
   g_active_ddls.Register(bc, ddl);
-  RedisModule_SetDisconnectCallback(bc, ClusterDdlDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterDdlDisconnectCallback);
   SendDdlPhase(ddl);
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-void TriggerSchemaSyncIfNeeded(RedisModuleCtx* /*ctx*/) {
+void TriggerSchemaSyncIfNeeded(ValkeyModuleCtx* /*ctx*/) {
   auto& mgr = ClusterManager::Instance();
   if (!mgr.IsClusterMode() || mgr.IsShuttingDown()) return;
 
@@ -2755,19 +2755,19 @@ void TriggerSchemaSyncIfNeeded(RedisModuleCtx* /*ctx*/) {
       });
 }
 
-int ExecuteClusterSearch(RedisModuleCtx* ctx, ClusterSearchPlan plan) {
+int ExecuteClusterSearch(ValkeyModuleCtx* ctx, ClusterSearchPlan plan) {
   auto& mgr = ClusterManager::Instance();
   bool on_timeout_return = IsOnTimeoutReturn();
   std::vector<SearchShardEndpoint> shards;
   std::string err;
   if (!CollectHealthyMasterShards(ctx, on_timeout_return, shards, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
 
   if (shards.empty()) {
-    RedisModule_ReplyWithArray(ctx, 1);
-    RedisModule_ReplyWithLongLong(ctx, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, 1);
+    ValkeyModule_ReplyWithLongLong(ctx, 0);
+    return VALKEYMODULE_OK;
   }
 
   auto sctx = std::make_shared<ClusterSearchContext>();
@@ -2779,14 +2779,14 @@ int ExecuteClusterSearch(RedisModuleCtx* ctx, ClusterSearchPlan plan) {
   sctx->slices.reserve(sctx->shards.size());
 
   // Pass timeout=0 because ClusterRpcClient::SendAsync enforces timeout_ms on every peer
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+  ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
       ctx, ClusterSearchReplyCallback, ClusterSearchTimeoutCallback, ClusterSearchFreePrivData, 0);
   if (!bc) {
-    return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster search");
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster search");
   }
   sctx->bc = bc;
   g_active_searches.Register(bc, sctx);
-  RedisModule_SetDisconnectCallback(bc, ClusterSearchDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterSearchDisconnectCallback);
 
   // Phase 69: Optional 2-Phase BM25 DFS exact global IDF stats collection
   bool use_dfs = !sctx->plan.is_knn && !sctx->plan.phase1_req.count_only &&
@@ -2843,25 +2843,25 @@ int ExecuteClusterSearch(RedisModuleCtx* ctx, ClusterSearchPlan plan) {
             });
       }
     }
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   DispatchSearchPhase1(sctx);
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int ExecuteClusterHybrid(RedisModuleCtx* ctx, ClusterHybridPlan plan) {
+int ExecuteClusterHybrid(ValkeyModuleCtx* ctx, ClusterHybridPlan plan) {
   auto& mgr = ClusterManager::Instance();
   bool on_timeout_return = IsOnTimeoutReturn();
   std::vector<SearchShardEndpoint> shards;
   std::string err;
   if (!CollectHealthyMasterShards(ctx, on_timeout_return, shards, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
   if (shards.empty()) {
-    RedisModule_ReplyWithArray(ctx, 1);
-    RedisModule_ReplyWithLongLong(ctx, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, 1);
+    ValkeyModule_ReplyWithLongLong(ctx, 0);
+    return VALKEYMODULE_OK;
   }
 
   auto hctx = std::make_shared<ClusterHybridContext>();
@@ -2871,15 +2871,15 @@ int ExecuteClusterHybrid(RedisModuleCtx* ctx, ClusterHybridPlan plan) {
   hctx->on_timeout_return = on_timeout_return;
   hctx->slices.reserve(hctx->shards.size());
 
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+  ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
       ctx, ClusterHybridReplyCallback, ClusterSearchTimeoutCallback,
       FreeSharedHolder<ClusterHybridContext>, 0);
   if (!bc) {
-    return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster hybrid search");
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster hybrid search");
   }
   hctx->bc = bc;
   g_active_hybrids.Register(bc, hctx);
-  RedisModule_SetDisconnectCallback(bc, ClusterHybridDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterHybridDisconnectCallback);
 
   bool use_dfs = GetClusterBm25Dfs() &&
                  (hctx->plan.phase1_req.scorer == static_cast<uint8_t>(ScorerType::kBm25));
@@ -2928,23 +2928,23 @@ int ExecuteClusterHybrid(RedisModuleCtx* ctx, ClusterHybridPlan plan) {
             });
       }
     }
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   DispatchHybridPhase1(hctx);
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int ExecuteClusterInfo(RedisModuleCtx* ctx, const std::string& index_name) {
+int ExecuteClusterInfo(ValkeyModuleCtx* ctx, const std::string& index_name) {
   auto& mgr = ClusterManager::Instance();
   bool on_timeout_return = IsOnTimeoutReturn();
   std::vector<SearchShardEndpoint> shards;
   std::string err;
   if (!CollectHealthyMasterShards(ctx, on_timeout_return, shards, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
   if (shards.empty()) {
-    return RedisModule_ReplyWithError(ctx, "ERR no healthy cluster shards available");
+    return ValkeyModule_ReplyWithError(ctx, "ERR no healthy cluster shards available");
   }
 
   auto ictx = std::make_shared<ClusterInfoContext>();
@@ -2953,15 +2953,15 @@ int ExecuteClusterInfo(RedisModuleCtx* ctx, const std::string& index_name) {
   ictx->pending = shards.size();
   ictx->shard_rows.reserve(shards.size());
 
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+  ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
       ctx, ClusterInfoReplyCallback, GenericTimeoutCallback, FreeSharedHolder<ClusterInfoContext>,
       0);
   if (!bc) {
-    return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster info");
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster info");
   }
   ictx->bc = bc;
   g_active_infos.Register(bc, ictx);
-  RedisModule_SetDisconnectCallback(bc, ClusterInfoDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterInfoDisconnectCallback);
 
   RpcInfoStatsRequest req{index_name};
   std::string encoded;
@@ -2970,7 +2970,7 @@ int ExecuteClusterInfo(RedisModuleCtx* ctx, const std::string& index_name) {
 
   auto OnDone = [](const std::shared_ptr<ClusterInfoContext>& c, const std::string& nid, bool ok,
                    bool is_transient, const std::string& e, RpcInfoStatsResponse&& resp) {
-    RedisModuleBlockedClient* to_unblock = nullptr;
+    ValkeyModuleBlockedClient* to_unblock = nullptr;
     {
       std::lock_guard<std::mutex> lk(c->mu);
       if (c->finished || c->cancelled) return;
@@ -3030,36 +3030,36 @@ int ExecuteClusterInfo(RedisModuleCtx* ctx, const std::string& index_name) {
           });
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int ExecuteClusterTagVals(RedisModuleCtx* ctx, const std::string& index_name,
+int ExecuteClusterTagVals(ValkeyModuleCtx* ctx, const std::string& index_name,
                           const std::string& field_name) {
   auto& mgr = ClusterManager::Instance();
   bool on_timeout_return = IsOnTimeoutReturn();
   std::vector<SearchShardEndpoint> shards;
   std::string err;
   if (!CollectHealthyMasterShards(ctx, on_timeout_return, shards, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
   if (shards.empty()) {
-    RedisModule_ReplyWithArray(ctx, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, 0);
+    return VALKEYMODULE_OK;
   }
 
   auto tctx = std::make_shared<ClusterTagValsContext>();
   tctx->on_timeout_return = on_timeout_return;
   tctx->pending = shards.size();
 
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+  ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
       ctx, ClusterTagValsReplyCallback, GenericTimeoutCallback,
       FreeSharedHolder<ClusterTagValsContext>, 0);
   if (!bc) {
-    return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster tagvals");
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster tagvals");
   }
   tctx->bc = bc;
   g_active_tagvals.Register(bc, tctx);
-  RedisModule_SetDisconnectCallback(bc, ClusterTagValsDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterTagValsDisconnectCallback);
 
   RpcTagValsRequest req{index_name, field_name};
   std::string encoded;
@@ -3068,7 +3068,7 @@ int ExecuteClusterTagVals(RedisModuleCtx* ctx, const std::string& index_name,
 
   auto OnDone = [](const std::shared_ptr<ClusterTagValsContext>& c, const std::string& nid,
                    bool ok, bool is_transient, const std::string& e, RpcTagValsResponse&& resp) {
-    RedisModuleBlockedClient* to_unblock = nullptr;
+    ValkeyModuleBlockedClient* to_unblock = nullptr;
     {
       std::lock_guard<std::mutex> lk(c->mu);
       if (c->finished || c->cancelled) return;
@@ -3128,20 +3128,20 @@ int ExecuteClusterTagVals(RedisModuleCtx* ctx, const std::string& index_name,
           });
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int ExecuteClusterSpellCheck(RedisModuleCtx* ctx, RpcSpellCheckRequest req) {
+int ExecuteClusterSpellCheck(ValkeyModuleCtx* ctx, RpcSpellCheckRequest req) {
   auto& mgr = ClusterManager::Instance();
   bool on_timeout_return = IsOnTimeoutReturn();
   std::vector<SearchShardEndpoint> shards;
   std::string err;
   if (!CollectHealthyMasterShards(ctx, on_timeout_return, shards, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
   if (shards.empty()) {
-    RedisModule_ReplyWithArray(ctx, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, 0);
+    return VALKEYMODULE_OK;
   }
 
   auto sctx = std::make_shared<ClusterSpellCheckContext>();
@@ -3149,15 +3149,15 @@ int ExecuteClusterSpellCheck(RedisModuleCtx* ctx, RpcSpellCheckRequest req) {
   sctx->on_timeout_return = on_timeout_return;
   sctx->pending = shards.size();
 
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+  ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
       ctx, ClusterSpellCheckReplyCallback, GenericTimeoutCallback,
       FreeSharedHolder<ClusterSpellCheckContext>, 0);
   if (!bc) {
-    return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster spellcheck");
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster spellcheck");
   }
   sctx->bc = bc;
   g_active_spellchecks.Register(bc, sctx);
-  RedisModule_SetDisconnectCallback(bc, ClusterSpellCheckDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterSpellCheckDisconnectCallback);
 
   std::string encoded;
   EncodeSpellCheckRequest(sctx->req, encoded);
@@ -3167,7 +3167,7 @@ int ExecuteClusterSpellCheck(RedisModuleCtx* ctx, RpcSpellCheckRequest req) {
                    bool ok, bool is_transient, const std::string& e,
                    RpcSpellCheckResponse&& resp) {
     bool offload_finalize = false;
-    RedisModuleBlockedClient* to_unblock = nullptr;
+    ValkeyModuleBlockedClient* to_unblock = nullptr;
     {
       std::lock_guard<std::mutex> lk(c->mu);
       if (c->finished || c->cancelled) return;
@@ -3276,7 +3276,7 @@ int ExecuteClusterSpellCheck(RedisModuleCtx* ctx, RpcSpellCheckRequest req) {
         results.push_back(std::move(out));
       }
 
-      RedisModuleBlockedClient* unblock_bc = nullptr;
+      ValkeyModuleBlockedClient* unblock_bc = nullptr;
       {
         std::lock_guard<std::mutex> lk(c->mu);
         if (c->finished || c->cancelled) return;
@@ -3320,10 +3320,10 @@ int ExecuteClusterSpellCheck(RedisModuleCtx* ctx, RpcSpellCheckRequest req) {
           });
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int ExecuteClusterSuggest(RedisModuleCtx* ctx, ClusterSuggestPlan plan) {
+int ExecuteClusterSuggest(ValkeyModuleCtx* ctx, ClusterSuggestPlan plan) {
   auto& mgr = ClusterManager::Instance();
   mgr.RefreshTopology(ctx);
   auto topo = mgr.GetTopology();
@@ -3336,27 +3336,27 @@ int ExecuteClusterSuggest(RedisModuleCtx* ctx, ClusterSuggestPlan plan) {
     bool mutated = false;
     RpcSuggestResponse resp;
     if (!ApplyLocalSuggestCommand(plan.cmd_name, plan.args, mutated, resp)) {
-      return RedisModule_ReplyWithError(ctx, resp.error_msg.c_str());
+      return ValkeyModule_ReplyWithError(ctx, resp.error_msg.c_str());
     }
     if (plan.is_write && mutated) {
-      RedisModule_ReplicateVerbatim(ctx);
+      ValkeyModule_ReplicateVerbatim(ctx);
     }
     if (MatchArg(plan.cmd_name, "FT.SUGGET")) {
       long mult = 1 + (plan.sugget_withscores ? 1 : 0) + (plan.sugget_withpayloads ? 1 : 0);
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(resp.entries.size()) * mult);
+      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(resp.entries.size()) * mult);
       for (const auto& e : resp.entries) {
-        RedisModule_ReplyWithStringBuffer(ctx, e.str.data(), e.str.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, e.str.data(), e.str.size());
         if (plan.sugget_withscores) {
           std::string sc = std::to_string(e.score);
-          RedisModule_ReplyWithStringBuffer(ctx, sc.data(), sc.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, sc.data(), sc.size());
         }
         if (plan.sugget_withpayloads) {
-          RedisModule_ReplyWithStringBuffer(ctx, e.payload.data(), e.payload.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, e.payload.data(), e.payload.size());
         }
       }
-      return REDISMODULE_OK;
+      return VALKEYMODULE_OK;
     }
-    return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(resp.int_reply));
+    return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(resp.int_reply));
   }
 
   if (!owner->is_healthy || !owner->rpc_port_discovered || owner->rpc_port <= 0 ||
@@ -3364,21 +3364,21 @@ int ExecuteClusterSuggest(RedisModuleCtx* ctx, ClusterSuggestPlan plan) {
     std::string msg = "ERR cluster suggest owner shard unavailable (" +
                       (owner->node_id.size() > 8 ? owner->node_id.substr(0, 8) : owner->node_id) +
                       ")";
-    return RedisModule_ReplyWithError(ctx, msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, msg.c_str());
   }
 
   auto sctx = std::make_shared<ClusterSuggestContext>();
   sctx->plan = std::move(plan);
 
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+  ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
       ctx, ClusterSuggestReplyCallback, GenericTimeoutCallback,
       FreeSharedHolder<ClusterSuggestContext>, 0);
   if (!bc) {
-    return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster suggest");
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster suggest");
   }
   sctx->bc = bc;
   g_active_suggests.Register(bc, sctx);
-  RedisModule_SetDisconnectCallback(bc, ClusterSuggestDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterSuggestDisconnectCallback);
 
   RpcSuggestRequest req;
   req.cmd_name = sctx->plan.cmd_name;
@@ -3391,7 +3391,7 @@ int ExecuteClusterSuggest(RedisModuleCtx* ctx, ClusterSuggestPlan plan) {
   mgr.RpcClient().SendAsync(
       owner->node_id, owner->ip, owner->rpc_port, RpcOpCode::kRpcSuggest, encoded, timeout_ms,
       [sctx, target_id](RpcResponse r) {
-        RedisModuleBlockedClient* to_unblock = nullptr;
+        ValkeyModuleBlockedClient* to_unblock = nullptr;
         {
           std::lock_guard<std::mutex> lk(sctx->mu);
           if (sctx->finished || sctx->cancelled) return;
@@ -3414,19 +3414,19 @@ int ExecuteClusterSuggest(RedisModuleCtx* ctx, ClusterSuggestPlan plan) {
         }
         g_active_suggests.Unblock(sctx, to_unblock);
       });
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int ExecuteClusterProfileSearch(RedisModuleCtx* ctx, ClusterProfileSearchPlan plan) {
+int ExecuteClusterProfileSearch(ValkeyModuleCtx* ctx, ClusterProfileSearchPlan plan) {
   auto& mgr = ClusterManager::Instance();
   bool on_timeout_return = IsOnTimeoutReturn();
   std::vector<SearchShardEndpoint> shards;
   std::string err;
   if (!CollectHealthyMasterShards(ctx, on_timeout_return, shards, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
   if (shards.empty()) {
-    return RedisModule_ReplyWithError(ctx, "ERR no healthy cluster shards available");
+    return ValkeyModule_ReplyWithError(ctx, "ERR no healthy cluster shards available");
   }
 
   auto pctx = std::make_shared<ClusterProfileSearchContext>();
@@ -3438,15 +3438,15 @@ int ExecuteClusterProfileSearch(RedisModuleCtx* ctx, ClusterProfileSearchPlan pl
   pctx->slices.reserve(pctx->shards.size());
   pctx->shard_timings.reserve(pctx->shards.size());
 
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+  ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
       ctx, ClusterProfileReplyCallback, GenericTimeoutCallback,
       FreeSharedHolder<ClusterProfileSearchContext>, 0);
   if (!bc) {
-    return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster profile");
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster profile");
   }
   pctx->bc = bc;
   g_active_profiles.Register(bc, pctx);
-  RedisModule_SetDisconnectCallback(bc, ClusterProfileDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterProfileDisconnectCallback);
 
   std::string encoded_p1;
   EncodeSearchPhase1Request(pctx->plan.phase1_req, encoded_p1);
@@ -3458,7 +3458,7 @@ int ExecuteClusterProfileSearch(RedisModuleCtx* ctx, ClusterProfileSearchPlan pl
     int64_t now_us = MonotonicUs();
     double shard_us = static_cast<double>(std::max<int64_t>(0, now_us - shard_start_us));
     bool offload_merge = false;
-    RedisModuleBlockedClient* to_unblock = nullptr;
+    ValkeyModuleBlockedClient* to_unblock = nullptr;
     {
       std::lock_guard<std::mutex> lk(c->mu);
       if (c->finished || c->cancelled) return;
@@ -3539,7 +3539,7 @@ int ExecuteClusterProfileSearch(RedisModuleCtx* ctx, ClusterProfileSearchPlan pl
       winner_ids.reserve(merged.winners.size());
       for (auto& w : merged.winners) winner_ids.push_back(std::move(w.doc_id));
 
-      RedisModuleBlockedClient* unblock_bc = nullptr;
+      ValkeyModuleBlockedClient* unblock_bc = nullptr;
       {
         std::lock_guard<std::mutex> lk(c->mu);
         if (c->finished || c->cancelled) return;
@@ -3588,26 +3588,26 @@ int ExecuteClusterProfileSearch(RedisModuleCtx* ctx, ClusterProfileSearchPlan pl
           });
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int ExecuteClusterAggregate(RedisModuleCtx* ctx, ClusterAggPlan plan) {
+int ExecuteClusterAggregate(ValkeyModuleCtx* ctx, ClusterAggPlan plan) {
   auto& mgr = ClusterManager::Instance();
   bool on_timeout_return = IsOnTimeoutReturn();
   std::vector<SearchShardEndpoint> shards;
   std::string err;
   if (!CollectHealthyMasterShards(ctx, on_timeout_return, shards, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
   if (shards.empty()) {
     if (plan.with_cursor) {
-      RedisModule_ReplyWithArray(ctx, 2);
-      RedisModule_ReplyWithArray(ctx, 0);
-      RedisModule_ReplyWithLongLong(ctx, 0);
+      ValkeyModule_ReplyWithArray(ctx, 2);
+      ValkeyModule_ReplyWithArray(ctx, 0);
+      ValkeyModule_ReplyWithLongLong(ctx, 0);
     } else {
-      RedisModule_ReplyWithArray(ctx, 0);
+      ValkeyModule_ReplyWithArray(ctx, 0);
     }
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   auto actx = std::make_shared<ClusterAggContext>();
@@ -3618,14 +3618,14 @@ int ExecuteClusterAggregate(RedisModuleCtx* ctx, ClusterAggPlan plan) {
   actx->pending = actx->shards.size();
   actx->shard_results.reserve(actx->shards.size());
 
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+  ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
       ctx, ClusterAggReplyCallback, GenericTimeoutCallback, FreeSharedHolder<ClusterAggContext>, 0);
   if (!bc) {
-    return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster aggregate");
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster aggregate");
   }
   actx->bc = bc;
   g_active_aggs.Register(bc, actx);
-  RedisModule_SetDisconnectCallback(bc, ClusterAggDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterAggDisconnectCallback);
 
   std::string encoded;
   EncodeAggMapRequest(actx->plan.map_req, encoded);
@@ -3635,7 +3635,7 @@ int ExecuteClusterAggregate(RedisModuleCtx* ctx, ClusterAggPlan plan) {
                    const std::string& nid, bool ok, bool is_transient, const std::string& e,
                    RpcAggMapResponse&& resp) {
     bool offload_reduce = false;
-    RedisModuleBlockedClient* to_unblock = nullptr;
+    ValkeyModuleBlockedClient* to_unblock = nullptr;
     {
       std::lock_guard<std::mutex> lk(c->mu);
       if (c->finished || c->cancelled) return;
@@ -3735,7 +3735,7 @@ int ExecuteClusterAggregate(RedisModuleCtx* ctx, ClusterAggPlan plan) {
         ExecuteAggPipelineStages(rows, plan_copy.reduce_stages, deadline_ms, reduce_err);
       }
 
-      RedisModuleBlockedClient* unblock_bc = nullptr;
+      ValkeyModuleBlockedClient* unblock_bc = nullptr;
       {
         std::lock_guard<std::mutex> lk(c->mu);
         if (c->finished || c->cancelled) return;
@@ -3785,13 +3785,13 @@ int ExecuteClusterAggregate(RedisModuleCtx* ctx, ClusterAggPlan plan) {
           });
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 namespace {
 
 struct ClusterProfileAggContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   ClusterProfileAggPlan plan;
   std::vector<SearchShardEndpoint> shards;
   int64_t start_ms = 0;
@@ -3825,80 +3825,80 @@ struct ClusterProfileAggContext {
 
 BlockedClientRegistry<ClusterProfileAggContext> g_active_profile_aggs;
 
-void ClusterProfileAggDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterProfileAggDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_profile_aggs.OnDisconnect(bc);
 }
 
-int ClusterProfileAggReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/,
+int ClusterProfileAggReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/,
                                    int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterProfileAggContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster profile aggregate state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster profile aggregate state missing");
   }
   auto& pctx = **holder;
   std::lock_guard<std::mutex> lk(pctx.mu);
   if (!pctx.error_msg.empty()) {
-    return RedisModule_ReplyWithError(ctx, pctx.error_msg.c_str());
+    return ValkeyModule_ReplyWithError(ctx, pctx.error_msg.c_str());
   }
 
   double total_us = pctx.plan.parse_time_us + pctx.scatter_time_us + pctx.reduce_time_us;
-  RedisModule_ReplyWithArray(ctx, 2);
+  ValkeyModule_ReplyWithArray(ctx, 2);
 
   // Results
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(pctx.final_rows.size()));
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(pctx.final_rows.size()));
   for (const auto& row : pctx.final_rows) {
     std::vector<std::string> keys;
     keys.reserve(row.size());
     for (const auto& [k, v] : row) keys.push_back(k);
     std::sort(keys.begin(), keys.end());
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
     for (const auto& k : keys) {
-      RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
       ReplyAggFieldValue(ctx, row.at(k), pctx.plan.list_fields.count(k));
     }
   }
 
   // Profile info
-  RedisModule_ReplyWithArray(ctx, 12);
-  RedisModule_ReplyWithSimpleString(ctx, "parse_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(pctx.plan.parse_time_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "scatter_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(pctx.scatter_time_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "reduce_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(pctx.reduce_time_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "total_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(total_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "result_count");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(pctx.final_rows.size()));
-  RedisModule_ReplyWithSimpleString(ctx, "shards");
+  ValkeyModule_ReplyWithArray(ctx, 12);
+  ValkeyModule_ReplyWithSimpleString(ctx, "parse_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(pctx.plan.parse_time_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "scatter_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(pctx.scatter_time_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "reduce_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(pctx.reduce_time_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "total_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(total_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "result_count");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(pctx.final_rows.size()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "shards");
   std::sort(pctx.shard_timings.begin(), pctx.shard_timings.end(),
             [](const auto& a, const auto& b) { return a.node_id < b.node_id; });
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(pctx.shard_timings.size()));
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(pctx.shard_timings.size()));
   for (const auto& st : pctx.shard_timings) {
-    RedisModule_ReplyWithArray(ctx, 6);
-    RedisModule_ReplyWithSimpleString(ctx, "node_id");
-    RedisModule_ReplyWithCString(ctx, st.node_id.c_str());
-    RedisModule_ReplyWithSimpleString(ctx, "rows");
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(st.rows));
-    RedisModule_ReplyWithSimpleString(ctx, "time_us");
-    RedisModule_ReplyWithCString(ctx, std::to_string(st.elapsed_us).c_str());
+    ValkeyModule_ReplyWithArray(ctx, 6);
+    ValkeyModule_ReplyWithSimpleString(ctx, "node_id");
+    ValkeyModule_ReplyWithCString(ctx, st.node_id.c_str());
+    ValkeyModule_ReplyWithSimpleString(ctx, "rows");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(st.rows));
+    ValkeyModule_ReplyWithSimpleString(ctx, "time_us");
+    ValkeyModule_ReplyWithCString(ctx, std::to_string(st.elapsed_us).c_str());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 }  // namespace
 
-int ExecuteClusterProfileAggregate(RedisModuleCtx* ctx, ClusterProfileAggPlan plan) {
+int ExecuteClusterProfileAggregate(ValkeyModuleCtx* ctx, ClusterProfileAggPlan plan) {
   auto& mgr = ClusterManager::Instance();
   bool on_timeout_return = IsOnTimeoutReturn();
   std::vector<SearchShardEndpoint> shards;
   std::string err;
   if (!CollectHealthyMasterShards(ctx, on_timeout_return, shards, err)) {
-    return RedisModule_ReplyWithError(ctx, err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, err.c_str());
   }
   if (shards.empty()) {
-    return RedisModule_ReplyWithError(ctx, "ERR no healthy cluster shards available");
+    return ValkeyModule_ReplyWithError(ctx, "ERR no healthy cluster shards available");
   }
 
   auto pctx = std::make_shared<ClusterProfileAggContext>();
@@ -3911,16 +3911,16 @@ int ExecuteClusterProfileAggregate(RedisModuleCtx* ctx, ClusterProfileAggPlan pl
   pctx->shard_results.reserve(pctx->shards.size());
   pctx->shard_timings.reserve(pctx->shards.size());
 
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+  ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
       ctx, ClusterProfileAggReplyCallback, GenericTimeoutCallback,
       FreeSharedHolder<ClusterProfileAggContext>, 0);
   if (!bc) {
-    return RedisModule_ReplyWithError(ctx,
+    return ValkeyModule_ReplyWithError(ctx,
                                       "ERR failed to block client for cluster profile aggregate");
   }
   pctx->bc = bc;
   g_active_profile_aggs.Register(bc, pctx);
-  RedisModule_SetDisconnectCallback(bc, ClusterProfileAggDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterProfileAggDisconnectCallback);
 
   std::string encoded;
   EncodeAggMapRequest(pctx->plan.map_req, encoded);
@@ -3932,7 +3932,7 @@ int ExecuteClusterProfileAggregate(RedisModuleCtx* ctx, ClusterProfileAggPlan pl
     int64_t now_us = MonotonicUs();
     double shard_us = static_cast<double>(std::max<int64_t>(0, now_us - shard_start_us));
     bool offload_reduce = false;
-    RedisModuleBlockedClient* to_unblock = nullptr;
+    ValkeyModuleBlockedClient* to_unblock = nullptr;
     {
       std::lock_guard<std::mutex> lk(c->mu);
       if (c->finished || c->cancelled) return;
@@ -4033,7 +4033,7 @@ int ExecuteClusterProfileAggregate(RedisModuleCtx* ctx, ClusterProfileAggPlan pl
       }
       double reduce_us = static_cast<double>(std::max<int64_t>(0, MonotonicUs() - r_start));
 
-      RedisModuleBlockedClient* unblock_bc = nullptr;
+      ValkeyModuleBlockedClient* unblock_bc = nullptr;
       {
         std::lock_guard<std::mutex> lk(c->mu);
         if (c->finished || c->cancelled) return;
@@ -4087,10 +4087,10 @@ int ExecuteClusterProfileAggregate(RedisModuleCtx* ctx, ClusterProfileAggPlan pl
           });
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int ExecuteClusterCursor(RedisModuleCtx* ctx, RpcCursorRequest req) {
+int ExecuteClusterCursor(ValkeyModuleCtx* ctx, RpcCursorRequest req) {
   auto& mgr = ClusterManager::Instance();
   mgr.RefreshTopology(ctx);
   auto topo = mgr.GetTopology();
@@ -4108,25 +4108,25 @@ int ExecuteClusterCursor(RedisModuleCtx* ctx, RpcCursorRequest req) {
   }
 
   if (!owner) {
-    return RedisModule_ReplyWithError(ctx, "ERR cursor not found");
+    return ValkeyModule_ReplyWithError(ctx, "ERR cursor not found");
   }
   if (!owner->is_healthy || !owner->rpc_port_discovered || owner->rpc_port <= 0 ||
       owner->ip.empty()) {
-    return RedisModule_ReplyWithError(ctx, "ERR cluster cursor owner unavailable");
+    return ValkeyModule_ReplyWithError(ctx, "ERR cluster cursor owner unavailable");
   }
 
   auto cctx = std::make_shared<ClusterCursorContext>();
   cctx->op = req.op;
 
-  RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+  ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
       ctx, ClusterCursorReplyCallback, GenericTimeoutCallback,
       FreeSharedHolder<ClusterCursorContext>, 0);
   if (!bc) {
-    return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster cursor");
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster cursor");
   }
   cctx->bc = bc;
   g_active_cursors.Register(bc, cctx);
-  RedisModule_SetDisconnectCallback(bc, ClusterCursorDisconnectCallback);
+  ValkeyModule_SetDisconnectCallback(bc, ClusterCursorDisconnectCallback);
 
   std::string encoded;
   EncodeCursorRequest(req, encoded);
@@ -4136,7 +4136,7 @@ int ExecuteClusterCursor(RedisModuleCtx* ctx, RpcCursorRequest req) {
   mgr.RpcClient().SendAsync(
       owner->node_id, owner->ip, owner->rpc_port, RpcOpCode::kRpcCursor, encoded, timeout_ms,
       [cctx, target_id](RpcResponse r) {
-        RedisModuleBlockedClient* to_unblock = nullptr;
+        ValkeyModuleBlockedClient* to_unblock = nullptr;
         {
           std::lock_guard<std::mutex> lk(cctx->mu);
           if (cctx->finished || cctx->cancelled) return;
@@ -4159,7 +4159,7 @@ int ExecuteClusterCursor(RedisModuleCtx* ctx, RpcCursorRequest req) {
         }
         g_active_cursors.Unblock(cctx, to_unblock);
       });
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 }  // namespace gemini_search

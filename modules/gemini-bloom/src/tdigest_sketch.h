@@ -122,7 +122,7 @@ public:
   uint32_t CentroidCapacity() const { return centroidCapacity_; }
 
   // For defrag: adopt a relocated buffer. Caller owns the relocation (e.g.
-  // via RedisModule_DefragAlloc) and transfers ownership.
+  // via ValkeyModule_DefragAlloc) and transfers ownership.
   void AdoptCentroidArray(Centroid* relocated) { centroids_ = relocated; }
   void AdoptBufferArray(Centroid* relocated) { buffer_ = relocated; }
   void AdoptPrefixWeightsArray(double* relocated) { prefixWeights_ = relocated; }

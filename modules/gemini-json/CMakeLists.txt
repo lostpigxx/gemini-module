@@ -14,7 +14,7 @@ target_include_directories(gemini_json PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(gemini_json PRIVATE redis_module_api)
+target_link_libraries(gemini_json PRIVATE valkey_module_api)
 
 target_compile_options(gemini_json PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions -Wno-c++20-designator -Wno-nested-anon-types -Wno-missing-field-initializers
@@ -38,7 +38,7 @@ if(GTest_FOUND)
   target_include_directories(json_test_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
-  target_link_libraries(json_test_lib PUBLIC redis_module_api)
+  target_link_libraries(json_test_lib PUBLIC valkey_module_api)
   target_compile_definitions(json_test_lib PUBLIC REDIS_JSON_TESTING)
   target_compile_options(json_test_lib PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
 
@@ -72,6 +72,6 @@ target_include_directories(json_bench PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_SOURCE_DIR}/include
 )
-target_link_libraries(json_bench PRIVATE redis_module_api)
+target_link_libraries(json_bench PRIVATE valkey_module_api)
 target_compile_definitions(json_bench PRIVATE REDIS_JSON_TESTING)
 target_compile_options(json_bench PRIVATE -O2 -Wall -Wextra -Wpedantic -Wno-c++20-designator)

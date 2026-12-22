@@ -8,28 +8,28 @@ namespace gemini {
 
 class KeyAcl {
  public:
-  explicit KeyAcl(RedisModuleCtx* ctx) : ctx_(ctx) {
-    auto* name = RedisModule_GetCurrentUserName(ctx);
+  explicit KeyAcl(ValkeyModuleCtx* ctx) : ctx_(ctx) {
+    auto* name = ValkeyModule_GetCurrentUserName(ctx);
     if (name) {
-      user_ = RedisModule_GetModuleUserFromUserName(name);
-      RedisModule_FreeString(ctx, name);
+      user_ = ValkeyModule_GetModuleUserFromUserName(name);
+      ValkeyModule_FreeString(ctx, name);
     }
   }
 
   ~KeyAcl() {
-    if (user_) RedisModule_FreeModuleUser(user_);
+    if (user_) ValkeyModule_FreeModuleUser(user_);
   }
   KeyAcl(const KeyAcl&) = delete;
   KeyAcl& operator=(const KeyAcl&) = delete;
 
-  bool Allows(RedisModuleString* key, int flags) const {
-    return user_ && RedisModule_ACLCheckKeyPermissions(user_, key, flags) == REDISMODULE_OK;
+  bool Allows(ValkeyModuleString* key, int flags) const {
+    return user_ && ValkeyModule_ACLCheckKeyPermissions(user_, key, flags) == VALKEYMODULE_OK;
   }
 
   bool Allows(std::string_view name, int flags) const {
-    auto* key = RedisModule_CreateString(ctx_, name.data(), name.size());
+    auto* key = ValkeyModule_CreateString(ctx_, name.data(), name.size());
     bool allowed = Allows(key, flags);
-    RedisModule_FreeString(ctx_, key);
+    ValkeyModule_FreeString(ctx_, key);
     return allowed;
   }
 
@@ -38,10 +38,10 @@ class KeyAcl {
   // Remote shards additionally require an unconditional write grant.
   bool AllowsDynamicDelete(bool cluster) const {
     if (!user_) return false;
-    auto* acl = RedisModule_GetModuleUserACLString(user_);
+    auto* acl = ValkeyModule_GetModuleUserACLString(user_);
     if (!acl) return false;
     size_t len = 0;
-    const char* data = RedisModule_StringPtrLen(acl, &len);
+    const char* data = ValkeyModule_StringPtrLen(acl, &len);
     std::string_view rules(data, len);
     bool allowed = !cluster;
     while (!rules.empty()) {
@@ -57,13 +57,13 @@ class KeyAcl {
       if (end == std::string_view::npos) break;
       rules.remove_prefix(end + 1);
     }
-    RedisModule_FreeString(nullptr, acl);
+    ValkeyModule_FreeString(nullptr, acl);
     return allowed;
   }
 
  private:
-  RedisModuleCtx* ctx_;
-  RedisModuleUser* user_ = nullptr;
+  ValkeyModuleCtx* ctx_;
+  ValkeyModuleUser* user_ = nullptr;
 };
 
 }  // namespace gemini

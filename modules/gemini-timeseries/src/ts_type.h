@@ -1,14 +1,14 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _TS_TYPE_API_DEFINED
 #endif
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 #ifdef _TS_TYPE_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _TS_TYPE_API_DEFINED
 #endif
 
@@ -51,20 +51,20 @@ struct TsModuleMetrics {
   std::atomic<uint64_t> aof_keys_rewritten_in_process{0};
 };
 
-extern RedisModuleType* TsModuleType;
+extern ValkeyModuleType* TsModuleType;
 
 TsModuleConfig& GetTsConfig();
 TsModuleMetrics& GetTsMetrics();
 
-void RdbSaveTimeSeries(RedisModuleIO* rdb, void* value);
-void* RdbLoadTimeSeries(RedisModuleIO* rdb, int encver);
-void AofRewriteTimeSeries(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void RdbSaveTimeSeries(ValkeyModuleIO* rdb, void* value);
+void* RdbLoadTimeSeries(ValkeyModuleIO* rdb, int encver);
+void AofRewriteTimeSeries(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeTimeSeries(void* value);
-size_t TimeSeriesMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
-void DigestTimeSeries(RedisModuleDigest* digest, void* value);
-void* CopyTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
-// unlink2 runs on the main thread before the keyspace event, with no RedisModuleCtx.
+size_t TimeSeriesMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestTimeSeries(ValkeyModuleDigest* digest, void* value);
+void* CopyTimeSeries2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortTimeSeries2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+// unlink2 runs on the main thread before the keyspace event, with no ValkeyModuleCtx.
 // Keep names only: the value may already be gone by the time we can open peers.
 struct RemovedSeries {
   int db;
@@ -74,9 +74,9 @@ struct RemovedSeries {
 };
 extern std::vector<RemovedSeries> removed_series;
 class TimeSeries;
-void ReconcileReload(RedisModuleCtx* ctx, const std::string& name, const TimeSeries& restored);
+void ReconcileReload(ValkeyModuleCtx* ctx, const std::string& name, const TimeSeries& restored);
 
-void UnlinkTimeSeries2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragTimeSeries(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+void UnlinkTimeSeries2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragTimeSeries(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);
 
 }  // namespace gemini_ts

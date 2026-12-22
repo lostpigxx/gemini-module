@@ -1,5 +1,5 @@
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #include "gemini_version.h"
@@ -13,50 +13,50 @@ extern "C" {
 static constexpr const char* kTypeNameNative = "GmJsonDo-";
 static constexpr const char* kTypeNameCompat = "ReJSON-RL";
 
-extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
-                                   RedisModuleString** /*argv*/, int argc) {
-  if (RedisModule_Init(ctx, "GeminiJSON", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
-    return REDISMODULE_ERR;
+extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
+                                   ValkeyModuleString** /*argv*/, int argc) {
+  if (ValkeyModule_Init(ctx, "GeminiJSON", GEMINI_MODULE_VERSION_NUM, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) {
+    return VALKEYMODULE_ERR;
   }
 
   if (argc != 0) {
-    RedisModule_Log(ctx, "warning", "Use GeminiJSON.compat-mode instead of module arguments");
-    return REDISMODULE_ERR;
+    ValkeyModule_Log(ctx, "warning", "Use GeminiJSON.compat-mode instead of module arguments");
+    return VALKEYMODULE_ERR;
   }
 
   // Register native Redis 7 / Valkey 9 module config (supports CONFIG GET & CONFIG REWRITE).
   JsonCompatMode = false;
-  if (RedisModule_RegisterBoolConfig(
-          ctx, "compat-mode", 0, REDISMODULE_CONFIG_IMMUTABLE,
+  if (ValkeyModule_RegisterBoolConfig(
+          ctx, "compat-mode", 0, VALKEYMODULE_CONFIG_IMMUTABLE,
           [](const char*, void*) -> int { return JsonCompatMode ? 1 : 0; },
-          [](const char*, int val, void*, RedisModuleString**) -> int {
+          [](const char*, int val, void*, ValkeyModuleString**) -> int {
             JsonCompatMode = (val != 0);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
-  if (RedisModule_RegisterNumericConfig(
-          ctx, "max-reply-bytes", kDefaultJsonReplyLimit, REDISMODULE_CONFIG_MEMORY, 1, 1LL << 30,
+  if (ValkeyModule_RegisterNumericConfig(
+          ctx, "max-reply-bytes", kDefaultJsonReplyLimit, VALKEYMODULE_CONFIG_MEMORY, 1, 1LL << 30,
           [](const char*, void*) -> long long { return JsonReplyLimit; },
-          [](const char*, long long value, void*, RedisModuleString**) -> int {
+          [](const char*, long long value, void*, ValkeyModuleString**) -> int {
             JsonReplyLimit = value;
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) return REDISMODULE_ERR;
-  if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) return VALKEYMODULE_ERR;
+  if (ValkeyModule_LoadConfigs(ctx) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  RedisModule_SetModuleOptions(
-      ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS |
-               REDISMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
+  ValkeyModule_SetModuleOptions(
+      ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS |
+               VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
 
   const char* type_name = JsonCompatMode ? kTypeNameCompat : kTypeNameNative;
   int encver = JsonCompatMode ? kJsonEncVerCompat : kJsonEncVerBinary;
 
-  RedisModuleTypeMethods tm = {};
-  tm.version = REDISMODULE_TYPE_METHOD_VERSION;
+  ValkeyModuleTypeMethods tm = {};
+  tm.version = VALKEYMODULE_TYPE_METHOD_VERSION;
   tm.rdb_load = RdbLoadJson;
   tm.rdb_save = RdbSaveJson;
   tm.aof_rewrite = AofRewriteJson;
@@ -67,51 +67,44 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   tm.free_effort2 = FreeEffortJson2;
   tm.defrag = DefragJson;
 
-  JsonModuleType = RedisModule_CreateDataType(ctx, type_name, encver, &tm);
+  JsonModuleType = ValkeyModule_CreateDataType(ctx, type_name, encver, &tm);
   if (!JsonModuleType) {
-    RedisModule_Log(ctx, "warning", "Failed to register JSON data type '%s'", type_name);
-    return REDISMODULE_ERR;
+    ValkeyModule_Log(ctx, "warning", "Failed to register JSON data type '%s'", type_name);
+    return VALKEYMODULE_ERR;
   }
 
   tm.rdb_save = RdbSaveAlternateJson;
   const char* alternate = JsonCompatMode ? kTypeNameNative : kTypeNameCompat;
-  JsonAlternateType = RedisModule_CreateDataType(ctx, alternate,
+  JsonAlternateType = ValkeyModule_CreateDataType(ctx, alternate,
                                                 JsonCompatMode ? kJsonEncVerBinary : kJsonEncVerCompat, &tm);
   if (!JsonAlternateType) {
-    RedisModule_Log(ctx, "warning", "Failed to register alternate JSON data type '%s'", alternate);
-    return REDISMODULE_ERR;
+    ValkeyModule_Log(ctx, "warning", "Failed to register alternate JSON data type '%s'", alternate);
+    return VALKEYMODULE_ERR;
   }
 
-  if (RegisterJsonCommands(ctx) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "Failed to register JSON commands");
-    return REDISMODULE_ERR;
+  if (RegisterJsonCommands(ctx) != VALKEYMODULE_OK) {
+    ValkeyModule_Log(ctx, "warning", "Failed to register JSON commands");
+    return VALKEYMODULE_ERR;
   }
 
-  RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
-    RedisModule_InfoAddSection(ictx, "jsonpath");
-    RedisModule_InfoAddFieldLongLong(ictx, "compiled_regex_count", JsonRegexCount());
-    RedisModule_InfoAddFieldLongLong(ictx, "compiled_regex_bytes_estimate", JsonRegexBytesEstimate());
-    RedisModule_InfoAddSection(ictx, "config");
-    RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-    RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
-    RedisModule_InfoAddFieldLongLong(ictx, "compat_mode", JsonCompatMode ? 1 : 0);
-    RedisModule_InfoAddFieldCString(ictx, "rdb_format", JsonCompatMode ? "text" : "binary");
+  ValkeyModule_RegisterInfoFunc(ctx, [](ValkeyModuleInfoCtx* ictx, int /*for_crash_report*/) {
+    ValkeyModule_InfoAddSection(ictx, "jsonpath");
+    ValkeyModule_InfoAddFieldLongLong(ictx, "compiled_regex_count", JsonRegexCount());
+    ValkeyModule_InfoAddFieldLongLong(ictx, "compiled_regex_bytes_estimate", JsonRegexBytesEstimate());
+    ValkeyModule_InfoAddSection(ictx, "config");
+    ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+    ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "compat_mode", JsonCompatMode ? 1 : 0);
+    ValkeyModule_InfoAddFieldCString(ictx, "rdb_format", JsonCompatMode ? "text" : "binary");
   });
 
   if (JsonCompatMode) {
-    RedisModule_Log(ctx, "notice",
+    ValkeyModule_Log(ctx, "notice",
       "GeminiJSON v%s loaded in COMPAT mode (type=%s, RDB=text) — "
       "existing native keys retain their original type", GEMINI_MODULE_VERSION_STRING, type_name);
   } else {
-    RedisModule_Log(ctx, "notice",
+    ValkeyModule_Log(ctx, "notice",
       "GeminiJSON v%s loaded in native mode (type=%s, RDB=binary)", GEMINI_MODULE_VERSION_STRING, type_name);
   }
-  return REDISMODULE_OK;
-}
-
-// Native Valkey 9 entrypoint.
-// ValkeyModuleCtx/ValkeyModuleString are ABI-identical to RedisModule types.
-extern "C" int ValkeyModule_OnLoad(RedisModuleCtx* ctx,
-                                    RedisModuleString** argv, int argc) {
-  return RedisModule_OnLoad(ctx, argv, argc);
+  return VALKEYMODULE_OK;
 }

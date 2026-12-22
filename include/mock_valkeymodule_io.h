@@ -1,12 +1,12 @@
 #pragma once
 
-// Mock RedisModuleIO for unit-testing RDB serialization without a running
+// Mock ValkeyModuleIO for unit-testing RDB serialization without a running
 // Redis server.  Backs the standard Save*/Load* function-pointer API with
 // a simple in-memory byte buffer.
 //
 // Usage:
 //   MockRdbStream stream;
-//   RedisModuleIO* rdb = stream.IO();
+//   ValkeyModuleIO* rdb = stream.IO();
 //   RdbSaveXxx(rdb, value);        // writes into buffer
 //   stream.Rewind();
 //   void* loaded = RdbLoadXxx(rdb, encver);  // reads back
@@ -31,9 +31,9 @@ struct MockRdbStream {
   size_t read_pos = 0;
   bool error = false;
 
-  // Treat the stream struct itself as RedisModuleIO* — the mock functions
+  // Treat the stream struct itself as ValkeyModuleIO* — the mock functions
   // receive it via the opaque pointer and static_cast back.
-  RedisModuleIO* IO() { return reinterpret_cast<RedisModuleIO*>(this); }
+  ValkeyModuleIO* IO() { return reinterpret_cast<ValkeyModuleIO*>(this); }
 
   void Rewind() { read_pos = 0; error = false; }
   void Clear()  { buf.clear(); read_pos = 0; error = false; }
@@ -53,11 +53,11 @@ struct MockRdbStream {
   }
 };
 
-static inline MockRdbStream* StreamOf(RedisModuleIO* io) {
+static inline MockRdbStream* StreamOf(ValkeyModuleIO* io) {
   return reinterpret_cast<MockRdbStream*>(io);
 }
 
-// Mock RedisModuleDigest for unit-testing digest callbacks without a running
+// Mock ValkeyModuleDigest for unit-testing digest callbacks without a running
 // Redis server. Accumulates raw bytes so tests can compare digests for
 // equality/inequality; this does not replicate the real SHA1 mixing, only
 // the accumulation-then-terminate call sequence a digest callback makes.
@@ -65,33 +65,33 @@ struct MockDigest {
   std::vector<uint8_t> bytes;
   bool ended = false;
 
-  RedisModuleDigest* Handle() { return reinterpret_cast<RedisModuleDigest*>(this); }
+  ValkeyModuleDigest* Handle() { return reinterpret_cast<ValkeyModuleDigest*>(this); }
 };
 
-static inline MockDigest* DigestOf(RedisModuleDigest* md) {
+static inline MockDigest* DigestOf(ValkeyModuleDigest* md) {
   return reinterpret_cast<MockDigest*>(md);
 }
 
-static void Mock_DigestAddStringBuffer(RedisModuleDigest* md, const char* ele, size_t len) {
+static void Mock_DigestAddStringBuffer(ValkeyModuleDigest* md, const char* ele, size_t len) {
   auto* d = DigestOf(md);
   auto* p = reinterpret_cast<const uint8_t*>(ele);
   d->bytes.insert(d->bytes.end(), p, p + len);
 }
 
-static void Mock_DigestAddLongLong(RedisModuleDigest* md, long long ele) {
+static void Mock_DigestAddLongLong(ValkeyModuleDigest* md, long long ele) {
   auto* d = DigestOf(md);
   auto* p = reinterpret_cast<const uint8_t*>(&ele);
   d->bytes.insert(d->bytes.end(), p, p + sizeof(ele));
 }
 
-static void Mock_DigestEndSequence(RedisModuleDigest* md) {
+static void Mock_DigestEndSequence(ValkeyModuleDigest* md) {
   DigestOf(md)->ended = true;
 }
 
-// Mock RedisModule_DefragAlloc that actually relocates memory (rather than a
+// Mock ValkeyModule_DefragAlloc that actually relocates memory (rather than a
 // no-op stub), so tests can verify defrag callbacks correctly update
 // pointers and preserve data, not just that they compile. Always relocates.
-static void* Mock_DefragAlloc(RedisModuleDefragCtx* ctx, void* ptr) {
+static void* Mock_DefragAlloc(ValkeyModuleDefragCtx* ctx, void* ptr) {
   (void)ctx;
   if (!ptr) return nullptr;
   size_t len = MOCK_MALLOC_SIZE(ptr);
@@ -104,44 +104,44 @@ static void* Mock_DefragAlloc(RedisModuleDefragCtx* ctx, void* ptr) {
 
 // --- Mock implementations of Redis Module IO API ---
 
-static void Mock_SaveUnsigned(RedisModuleIO* io, uint64_t v) {
+static void Mock_SaveUnsigned(ValkeyModuleIO* io, uint64_t v) {
   StreamOf(io)->WriteBytes(&v, sizeof(v));
 }
 
-static uint64_t Mock_LoadUnsigned(RedisModuleIO* io) {
+static uint64_t Mock_LoadUnsigned(ValkeyModuleIO* io) {
   uint64_t v = 0;
   StreamOf(io)->ReadBytes(&v, sizeof(v));
   return v;
 }
 
-static void Mock_SaveSigned(RedisModuleIO* io, int64_t v) {
+static void Mock_SaveSigned(ValkeyModuleIO* io, int64_t v) {
   StreamOf(io)->WriteBytes(&v, sizeof(v));
 }
 
-static int64_t Mock_LoadSigned(RedisModuleIO* io) {
+static int64_t Mock_LoadSigned(ValkeyModuleIO* io) {
   int64_t v = 0;
   StreamOf(io)->ReadBytes(&v, sizeof(v));
   return v;
 }
 
-static void Mock_SaveDouble(RedisModuleIO* io, double v) {
+static void Mock_SaveDouble(ValkeyModuleIO* io, double v) {
   StreamOf(io)->WriteBytes(&v, sizeof(v));
 }
 
-static double Mock_LoadDouble(RedisModuleIO* io) {
+static double Mock_LoadDouble(ValkeyModuleIO* io) {
   double v = 0.0;
   StreamOf(io)->ReadBytes(&v, sizeof(v));
   return v;
 }
 
-static void Mock_SaveStringBuffer(RedisModuleIO* io, const char* str, size_t len) {
+static void Mock_SaveStringBuffer(ValkeyModuleIO* io, const char* str, size_t len) {
   // length-prefixed: write len as uint64, then raw bytes
   uint64_t n = len;
   StreamOf(io)->WriteBytes(&n, sizeof(n));
   StreamOf(io)->WriteBytes(str, len);
 }
 
-static char* Mock_LoadStringBuffer(RedisModuleIO* io, size_t* lenptr) {
+static char* Mock_LoadStringBuffer(ValkeyModuleIO* io, size_t* lenptr) {
   auto* s = StreamOf(io);
   uint64_t n = 0;
   s->ReadBytes(&n, sizeof(n));
@@ -160,7 +160,7 @@ static char* Mock_LoadStringBuffer(RedisModuleIO* io, size_t* lenptr) {
   return buf;
 }
 
-static int Mock_IsIOError(RedisModuleIO* io) {
+static int Mock_IsIOError(ValkeyModuleIO* io) {
   return StreamOf(io)->error ? 1 : 0;
 }
 
@@ -168,7 +168,7 @@ static void Mock_Free(void* ptr) {
   std::free(ptr);
 }
 
-// Mock AOF stream for unit-testing aof_rewrite callbacks (e.g. RedisModule_EmitAOF).
+// Mock AOF stream for unit-testing aof_rewrite callbacks (e.g. ValkeyModule_EmitAOF).
 struct MockAofCommand {
   std::string cmdname;
   std::vector<std::string> args;
@@ -176,10 +176,10 @@ struct MockAofCommand {
 
 struct MockAofStream {
   std::vector<MockAofCommand> commands;
-  RedisModuleIO* IO() { return reinterpret_cast<RedisModuleIO*>(this); }
+  ValkeyModuleIO* IO() { return reinterpret_cast<ValkeyModuleIO*>(this); }
 };
 
-static void Mock_EmitAOFStream(RedisModuleIO* io, const char* cmdname, const char* fmt, ...) {
+static void Mock_EmitAOFStream(ValkeyModuleIO* io, const char* cmdname, const char* fmt, ...) {
   auto* stream = reinterpret_cast<MockAofStream*>(io);
   MockAofCommand cmd;
   cmd.cmdname = cmdname ? cmdname : "";
@@ -187,8 +187,8 @@ static void Mock_EmitAOFStream(RedisModuleIO* io, const char* cmdname, const cha
   va_start(ap, fmt);
   for (const char* p = fmt; p && *p; ++p) {
     if (*p == 's') {
-      // RedisModuleString* (opaque in unit tests; record placeholder or C-string if castable)
-      (void)va_arg(ap, RedisModuleString*);
+      // ValkeyModuleString* (opaque in unit tests; record placeholder or C-string if castable)
+      (void)va_arg(ap, ValkeyModuleString*);
       cmd.args.emplace_back("<key>");
     } else if (*p == 'c') {
       const char* s = va_arg(ap, const char*);
@@ -211,20 +211,20 @@ static void Mock_EmitAOFStream(RedisModuleIO* io, const char* cmdname, const cha
 
 // Call this once at the start of each test binary (or in a global fixture)
 // to wire up the function pointers that redismodule.h declares as extern.
-static inline void InstallMockRedisModuleIO() {
-  RedisModule_SaveUnsigned    = Mock_SaveUnsigned;
-  RedisModule_LoadUnsigned    = Mock_LoadUnsigned;
-  RedisModule_SaveSigned      = Mock_SaveSigned;
-  RedisModule_LoadSigned      = Mock_LoadSigned;
-  RedisModule_SaveDouble      = Mock_SaveDouble;
-  RedisModule_LoadDouble      = Mock_LoadDouble;
-  RedisModule_SaveStringBuffer = Mock_SaveStringBuffer;
-  RedisModule_LoadStringBuffer = Mock_LoadStringBuffer;
-  RedisModule_Free            = Mock_Free;
-  RedisModule_IsIOError       = Mock_IsIOError;
-  RedisModule_DigestAddStringBuffer = Mock_DigestAddStringBuffer;
-  RedisModule_DigestAddLongLong     = Mock_DigestAddLongLong;
-  RedisModule_DigestEndSequence     = Mock_DigestEndSequence;
-  RedisModule_DefragAlloc          = Mock_DefragAlloc;
-  RedisModule_EmitAOF              = Mock_EmitAOFStream;
+static inline void InstallMockValkeyModuleIO() {
+  ValkeyModule_SaveUnsigned    = Mock_SaveUnsigned;
+  ValkeyModule_LoadUnsigned    = Mock_LoadUnsigned;
+  ValkeyModule_SaveSigned      = Mock_SaveSigned;
+  ValkeyModule_LoadSigned      = Mock_LoadSigned;
+  ValkeyModule_SaveDouble      = Mock_SaveDouble;
+  ValkeyModule_LoadDouble      = Mock_LoadDouble;
+  ValkeyModule_SaveStringBuffer = Mock_SaveStringBuffer;
+  ValkeyModule_LoadStringBuffer = Mock_LoadStringBuffer;
+  ValkeyModule_Free            = Mock_Free;
+  ValkeyModule_IsIOError       = Mock_IsIOError;
+  ValkeyModule_DigestAddStringBuffer = Mock_DigestAddStringBuffer;
+  ValkeyModule_DigestAddLongLong     = Mock_DigestAddLongLong;
+  ValkeyModule_DigestEndSequence     = Mock_DigestEndSequence;
+  ValkeyModule_DefragAlloc          = Mock_DefragAlloc;
+  ValkeyModule_EmitAOF              = Mock_EmitAOFStream;
 }

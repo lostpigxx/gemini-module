@@ -1,15 +1,15 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #endif
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 namespace gemini_graph {
 
-int RegisterGraphCommands(RedisModuleCtx* ctx);
+int RegisterGraphCommands(ValkeyModuleCtx* ctx);
 void ClearGraphChunkStaging(int dbid);
 void SwapGraphChunkStaging(int db1, int db2);
 

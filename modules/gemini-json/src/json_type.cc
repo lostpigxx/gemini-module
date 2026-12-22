@@ -8,8 +8,8 @@
 #include <cstring>
 #include <vector>
 
-RedisModuleType* JsonModuleType = nullptr;
-RedisModuleType* JsonAlternateType = nullptr;
+ValkeyModuleType* JsonModuleType = nullptr;
+ValkeyModuleType* JsonAlternateType = nullptr;
 bool JsonCompatMode = false;
 
 namespace {
@@ -22,8 +22,8 @@ constexpr uint64_t kMaxRdbCollectionLen = UINT32_MAX;
 // Cap traversal at 65 so large documents cross the threshold with O(1) work.
 constexpr size_t kLazyFreeEffortCutoff = 65;
 
-bool HasIoError(RedisModuleIO* rdb) {
-  return RedisModule_IsIOError && RedisModule_IsIOError(rdb) != 0;
+bool HasIoError(ValkeyModuleIO* rdb) {
+  return ValkeyModule_IsIOError && ValkeyModule_IsIOError(rdb) != 0;
 }
 
 size_t CountNodesBounded(const JsonValue* v, size_t limit, int depth = 0) {
@@ -43,21 +43,21 @@ size_t CountNodesBounded(const JsonValue* v, size_t limit, int depth = 0) {
   return count;
 }
 
-void DigestNode(RedisModuleDigest* digest, const JsonValue* v, int depth = 0) {
+void DigestNode(ValkeyModuleDigest* digest, const JsonValue* v, int depth = 0) {
   if (!v || depth > kMaxRdbDepth) return;
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(v->Type()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(v->Type()));
   switch (v->Type()) {
     case JsonType::kNull:
       break;
     case JsonType::kBool:
-      RedisModule_DigestAddLongLong(digest, v->GetBool() ? 1 : 0);
+      ValkeyModule_DigestAddLongLong(digest, v->GetBool() ? 1 : 0);
       break;
     case JsonType::kInteger:
       if (v->IsUnsigned()) {
-        RedisModule_DigestAddLongLong(digest, 1);
-        RedisModule_DigestAddLongLong(digest, static_cast<long long>(v->GetUnsigned()));
+        ValkeyModule_DigestAddLongLong(digest, 1);
+        ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(v->GetUnsigned()));
       } else {
-        RedisModule_DigestAddLongLong(digest, v->GetInteger());
+        ValkeyModule_DigestAddLongLong(digest, v->GetInteger());
       }
       break;
     case JsonType::kNumber: {
@@ -65,32 +65,32 @@ void DigestNode(RedisModuleDigest* digest, const JsonValue* v, int depth = 0) {
       if (d == 0.0) d = 0.0;  // canonicalize -0.0
       uint64_t bits = 0;
       std::memcpy(&bits, &d, sizeof(bits));
-      RedisModule_DigestAddLongLong(digest, static_cast<long long>(bits));
+      ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(bits));
       break;
     }
     case JsonType::kString: {
       auto sv = v->GetString();
-      RedisModule_DigestAddLongLong(digest, static_cast<long long>(sv.size()));
-      RedisModule_DigestAddStringBuffer(digest, sv.data(), sv.size());
+      ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sv.size()));
+      ValkeyModule_DigestAddStringBuffer(digest, sv.data(), sv.size());
       break;
     }
     case JsonType::kArray:
-      RedisModule_DigestAddLongLong(digest, static_cast<long long>(v->ArrayLen()));
+      ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(v->ArrayLen()));
       if (v->IsIntArray()) {
         const int64_t* data = v->IntArrayData();
         for (uint32_t i = 0; i < v->ArrayLen(); i++) {
-          RedisModule_DigestAddLongLong(digest, static_cast<long long>(JsonType::kInteger));
-          RedisModule_DigestAddLongLong(digest, data[i]);
+          ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(JsonType::kInteger));
+          ValkeyModule_DigestAddLongLong(digest, data[i]);
         }
       } else if (v->IsDoubleArray()) {
         const double* data = v->DoubleArrayData();
         for (uint32_t i = 0; i < v->ArrayLen(); i++) {
-          RedisModule_DigestAddLongLong(digest, static_cast<long long>(JsonType::kNumber));
+          ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(JsonType::kNumber));
           double d = data[i];
           if (d == 0.0) d = 0.0;
           uint64_t bits = 0;
           std::memcpy(&bits, &d, sizeof(bits));
-          RedisModule_DigestAddLongLong(digest, static_cast<long long>(bits));
+          ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(bits));
         }
       } else {
         for (uint32_t i = 0; i < v->ArrayLen(); i++) {
@@ -100,7 +100,7 @@ void DigestNode(RedisModuleDigest* digest, const JsonValue* v, int depth = 0) {
       break;
     case JsonType::kObject: {
       uint32_t n = v->ObjectLen();
-      RedisModule_DigestAddLongLong(digest, static_cast<long long>(n));
+      ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(n));
       std::vector<uint32_t> order(n);
       for (uint32_t i = 0; i < n; i++) order[i] = i;
       std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
@@ -108,8 +108,8 @@ void DigestNode(RedisModuleDigest* digest, const JsonValue* v, int depth = 0) {
       });
       for (uint32_t idx : order) {
         std::string_view key = v->ObjectKeyAt(idx);
-        RedisModule_DigestAddLongLong(digest, static_cast<long long>(key.size()));
-        RedisModule_DigestAddStringBuffer(digest, key.data(), key.size());
+        ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(key.size()));
+        ValkeyModule_DigestAddStringBuffer(digest, key.data(), key.size());
         DigestNode(digest, v->ObjectValueAt(idx), depth + 1);
       }
       break;
@@ -137,70 +137,70 @@ enum : uint64_t {
   kTagUnsigned    = 10,
 };
 
-static void BinarySave(RedisModuleIO* rdb, const JsonValue* v, int depth = 0) {
+static void BinarySave(ValkeyModuleIO* rdb, const JsonValue* v, int depth = 0) {
   if (!v || depth > kMaxRdbDepth) {
-    RedisModule_SaveUnsigned(rdb, kTagNull);
+    ValkeyModule_SaveUnsigned(rdb, kTagNull);
     return;
   }
   switch (v->Type()) {
     case JsonType::kNull:
-      RedisModule_SaveUnsigned(rdb, kTagNull);
+      ValkeyModule_SaveUnsigned(rdb, kTagNull);
       break;
     case JsonType::kBool:
-      RedisModule_SaveUnsigned(rdb, v->GetBool() ? kTagTrue : kTagFalse);
+      ValkeyModule_SaveUnsigned(rdb, v->GetBool() ? kTagTrue : kTagFalse);
       break;
     case JsonType::kInteger:
       if (v->IsUnsigned()) {
-        RedisModule_SaveUnsigned(rdb, kTagUnsigned);
-        RedisModule_SaveUnsigned(rdb, v->GetUnsigned());
+        ValkeyModule_SaveUnsigned(rdb, kTagUnsigned);
+        ValkeyModule_SaveUnsigned(rdb, v->GetUnsigned());
       } else {
-        RedisModule_SaveUnsigned(rdb, kTagInteger);
-        RedisModule_SaveSigned(rdb, v->GetInteger());
+        ValkeyModule_SaveUnsigned(rdb, kTagInteger);
+        ValkeyModule_SaveSigned(rdb, v->GetInteger());
       }
       break;
     case JsonType::kNumber:
-      RedisModule_SaveUnsigned(rdb, kTagDouble);
-      RedisModule_SaveDouble(rdb, v->GetNumber());
+      ValkeyModule_SaveUnsigned(rdb, kTagDouble);
+      ValkeyModule_SaveDouble(rdb, v->GetNumber());
       break;
     case JsonType::kString: {
-      RedisModule_SaveUnsigned(rdb, kTagString);
+      ValkeyModule_SaveUnsigned(rdb, kTagString);
       auto sv = v->GetString();
-      RedisModule_SaveStringBuffer(rdb, sv.data(), sv.size());
+      ValkeyModule_SaveStringBuffer(rdb, sv.data(), sv.size());
       break;
     }
     case JsonType::kArray:
       if (v->IsIntArray()) {
         uint32_t len = v->ArrayLen();
-        RedisModule_SaveUnsigned(rdb, kTagIntArray);
-        RedisModule_SaveUnsigned(rdb, len);
+        ValkeyModule_SaveUnsigned(rdb, kTagIntArray);
+        ValkeyModule_SaveUnsigned(rdb, len);
         if (len > 0) {
-          RedisModule_SaveStringBuffer(
+          ValkeyModule_SaveStringBuffer(
               rdb, reinterpret_cast<const char*>(v->IntArrayData()),
               static_cast<size_t>(len) * sizeof(int64_t));
         }
       } else if (v->IsDoubleArray()) {
         uint32_t len = v->ArrayLen();
-        RedisModule_SaveUnsigned(rdb, kTagDoubleArray);
-        RedisModule_SaveUnsigned(rdb, len);
+        ValkeyModule_SaveUnsigned(rdb, kTagDoubleArray);
+        ValkeyModule_SaveUnsigned(rdb, len);
         if (len > 0) {
-          RedisModule_SaveStringBuffer(
+          ValkeyModule_SaveStringBuffer(
               rdb, reinterpret_cast<const char*>(v->DoubleArrayData()),
               static_cast<size_t>(len) * sizeof(double));
         }
       } else {
-        RedisModule_SaveUnsigned(rdb, kTagArray);
-        RedisModule_SaveUnsigned(rdb, v->ArrayLen());
+        ValkeyModule_SaveUnsigned(rdb, kTagArray);
+        ValkeyModule_SaveUnsigned(rdb, v->ArrayLen());
         for (uint32_t i = 0; i < v->ArrayLen(); i++) {
           BinarySave(rdb, v->ArrayGet(i), depth + 1);
         }
       }
       break;
     case JsonType::kObject: {
-      RedisModule_SaveUnsigned(rdb, kTagObject);
-      RedisModule_SaveUnsigned(rdb, v->ObjectLen());
+      ValkeyModule_SaveUnsigned(rdb, kTagObject);
+      ValkeyModule_SaveUnsigned(rdb, v->ObjectLen());
       for (uint32_t i = 0; i < v->ObjectLen(); i++) {
         std::string_view key = v->ObjectKeyAt(i);
-        RedisModule_SaveStringBuffer(rdb, key.data(), key.size());
+        ValkeyModule_SaveStringBuffer(rdb, key.data(), key.size());
         BinarySave(rdb, v->ObjectValueAt(i), depth + 1);
       }
       break;
@@ -208,9 +208,9 @@ static void BinarySave(RedisModuleIO* rdb, const JsonValue* v, int depth = 0) {
   }
 }
 
-static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
+static JsonValue* BinaryLoad(ValkeyModuleIO* rdb, int depth = 0) {
   if (depth > kMaxRdbDepth) return nullptr;
-  uint64_t tag = RedisModule_LoadUnsigned(rdb);
+  uint64_t tag = ValkeyModule_LoadUnsigned(rdb);
   if (HasIoError(rdb)) return nullptr;
 
   switch (tag) {
@@ -221,46 +221,46 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
     case kTagTrue:
       return JsonValue::CreateBool(true);
     case kTagInteger: {
-      int64_t val = RedisModule_LoadSigned(rdb);
+      int64_t val = ValkeyModule_LoadSigned(rdb);
       if (HasIoError(rdb)) return nullptr;
       return JsonValue::CreateInteger(val);
     }
     case kTagUnsigned: {
-      uint64_t val = RedisModule_LoadUnsigned(rdb);
+      uint64_t val = ValkeyModule_LoadUnsigned(rdb);
       if (HasIoError(rdb)) return nullptr;
       return JsonValue::CreateUnsigned(val);
     }
     case kTagDouble: {
-      double val = RedisModule_LoadDouble(rdb);
+      double val = ValkeyModule_LoadDouble(rdb);
       if (HasIoError(rdb) || !std::isfinite(val)) return nullptr;
       return JsonValue::CreateNumber(val);
     }
     case kTagString: {
       size_t len = 0;
-      char* buf = RedisModule_LoadStringBuffer(rdb, &len);
+      char* buf = ValkeyModule_LoadStringBuffer(rdb, &len);
       if (HasIoError(rdb) || !buf) {
-        if (buf) RedisModule_Free(buf);
+        if (buf) ValkeyModule_Free(buf);
         return nullptr;
       }
       auto* v = JsonValue::CreateString(buf, static_cast<uint32_t>(len));
-      RedisModule_Free(buf);
+      ValkeyModule_Free(buf);
       return v;
     }
     case kTagIntArray: {
-      uint64_t count = RedisModule_LoadUnsigned(rdb);
+      uint64_t count = ValkeyModule_LoadUnsigned(rdb);
       if (HasIoError(rdb) || count > kMaxRdbCollectionLen) return nullptr;
       auto* arr = JsonValue::CreateArray();
       if (!arr) return nullptr;
       if (count == 0) return arr;
       size_t bytes = 0;
-      char* buf = RedisModule_LoadStringBuffer(rdb, &bytes);
+      char* buf = ValkeyModule_LoadStringBuffer(rdb, &bytes);
       if (HasIoError(rdb) || !buf || bytes != static_cast<size_t>(count) * sizeof(int64_t)) {
-        if (buf) RedisModule_Free(buf);
+        if (buf) ValkeyModule_Free(buf);
         JsonValue::Destroy(arr);
         return nullptr;
       }
       if (!arr->ArrayReserve(static_cast<uint32_t>(count))) {
-        RedisModule_Free(buf);
+        ValkeyModule_Free(buf);
         JsonValue::Destroy(arr);
         return nullptr;
       }
@@ -268,29 +268,29 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
         int64_t val = 0;
         std::memcpy(&val, buf + static_cast<size_t>(i) * sizeof(int64_t), sizeof(int64_t));
         if (!arr->ArrayAppendInt(val)) {
-          RedisModule_Free(buf);
+          ValkeyModule_Free(buf);
           JsonValue::Destroy(arr);
           return nullptr;
         }
       }
-      RedisModule_Free(buf);
+      ValkeyModule_Free(buf);
       return arr;
     }
     case kTagDoubleArray: {
-      uint64_t count = RedisModule_LoadUnsigned(rdb);
+      uint64_t count = ValkeyModule_LoadUnsigned(rdb);
       if (HasIoError(rdb) || count > kMaxRdbCollectionLen) return nullptr;
       auto* arr = JsonValue::CreateArray();
       if (!arr) return nullptr;
       if (count == 0) return arr;
       size_t bytes = 0;
-      char* buf = RedisModule_LoadStringBuffer(rdb, &bytes);
+      char* buf = ValkeyModule_LoadStringBuffer(rdb, &bytes);
       if (HasIoError(rdb) || !buf || bytes != static_cast<size_t>(count) * sizeof(double)) {
-        if (buf) RedisModule_Free(buf);
+        if (buf) ValkeyModule_Free(buf);
         JsonValue::Destroy(arr);
         return nullptr;
       }
       if (!arr->ArrayReserve(static_cast<uint32_t>(count))) {
-        RedisModule_Free(buf);
+        ValkeyModule_Free(buf);
         JsonValue::Destroy(arr);
         return nullptr;
       }
@@ -298,16 +298,16 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
         double val = 0.0;
         std::memcpy(&val, buf + static_cast<size_t>(i) * sizeof(double), sizeof(double));
         if (!std::isfinite(val) || !arr->ArrayAppendDouble(val)) {
-          RedisModule_Free(buf);
+          ValkeyModule_Free(buf);
           JsonValue::Destroy(arr);
           return nullptr;
         }
       }
-      RedisModule_Free(buf);
+      ValkeyModule_Free(buf);
       return arr;
     }
     case kTagArray: {
-      uint64_t count = RedisModule_LoadUnsigned(rdb);
+      uint64_t count = ValkeyModule_LoadUnsigned(rdb);
       if (HasIoError(rdb) || count > kMaxRdbCollectionLen) return nullptr;
       auto* arr = JsonValue::CreateArray();
       if (!arr) return nullptr;
@@ -327,7 +327,7 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
       return arr;
     }
     case kTagObject: {
-      uint64_t count = RedisModule_LoadUnsigned(rdb);
+      uint64_t count = ValkeyModule_LoadUnsigned(rdb);
       if (HasIoError(rdb) || count > kMaxRdbCollectionLen) return nullptr;
       auto* obj = JsonValue::CreateObject();
       if (!obj) return nullptr;
@@ -337,20 +337,20 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
       }
       for (uint64_t i = 0; i < count; i++) {
         size_t key_len = 0;
-        char* key = RedisModule_LoadStringBuffer(rdb, &key_len);
+        char* key = ValkeyModule_LoadStringBuffer(rdb, &key_len);
         if (HasIoError(rdb) || !key) {
-          if (key) RedisModule_Free(key);
+          if (key) ValkeyModule_Free(key);
           JsonValue::Destroy(obj);
           return nullptr;
         }
         auto* val = BinaryLoad(rdb, depth + 1);
         if (!val) {
-          RedisModule_Free(key);
+          ValkeyModule_Free(key);
           JsonValue::Destroy(obj);
           return nullptr;
         }
         bool ok = obj->ObjectSet(key, static_cast<uint32_t>(key_len), val);
-        RedisModule_Free(key);
+        ValkeyModule_Free(key);
         if (!ok) {
           JsonValue::Destroy(val);
           JsonValue::Destroy(obj);
@@ -369,20 +369,20 @@ static JsonValue* BinaryLoad(RedisModuleIO* rdb, int depth = 0) {
 // JSON text RDB format (encver 3) — compat with RedisJSON
 // ======================================================================
 
-static void TextSave(RedisModuleIO* rdb, const JsonValue* v) {
+static void TextSave(ValkeyModuleIO* rdb, const JsonValue* v) {
   auto json = JsonSerialize(v);
-  RedisModule_SaveStringBuffer(rdb, json.data(), json.size());
+  ValkeyModule_SaveStringBuffer(rdb, json.data(), json.size());
 }
 
-static JsonValue* TextLoad(RedisModuleIO* rdb) {
+static JsonValue* TextLoad(ValkeyModuleIO* rdb) {
   size_t len = 0;
-  char* buf = RedisModule_LoadStringBuffer(rdb, &len);
+  char* buf = ValkeyModule_LoadStringBuffer(rdb, &len);
   if (HasIoError(rdb) || !buf) {
-    if (buf) RedisModule_Free(buf);
+    if (buf) ValkeyModule_Free(buf);
     return nullptr;
   }
   auto result = JsonParse(std::string_view{buf, len});
-  RedisModule_Free(buf);
+  ValkeyModule_Free(buf);
   return result.value;
 }
 
@@ -390,13 +390,13 @@ static JsonValue* TextLoad(RedisModuleIO* rdb) {
 // Public interface — dispatches based on encver and compat mode
 // ======================================================================
 
-void* RdbLoadJson(RedisModuleIO* rdb, int encver) {
+void* RdbLoadJson(ValkeyModuleIO* rdb, int encver) {
   if (encver == kJsonEncVerCompat) return TextLoad(rdb);
   if (encver == kJsonEncVerBinary) return BinaryLoad(rdb, 0);
   return nullptr;
 }
 
-void RdbSaveJson(RedisModuleIO* rdb, void* value) {
+void RdbSaveJson(ValkeyModuleIO* rdb, void* value) {
   auto* v = static_cast<JsonValue*>(value);
   if (JsonCompatMode) {
     TextSave(rdb, v);
@@ -407,16 +407,16 @@ void RdbSaveJson(RedisModuleIO* rdb, void* value) {
 
 // Redis retains the registered type on load. Its encoding must continue
 // to match the type ID even after changing the default for new keys.
-void RdbSaveAlternateJson(RedisModuleIO* rdb, void* value) {
+void RdbSaveAlternateJson(ValkeyModuleIO* rdb, void* value) {
   auto* v = static_cast<JsonValue*>(value);
   if (JsonCompatMode) BinarySave(rdb, v);
   else TextSave(rdb, v);
 }
 
-void AofRewriteJson(RedisModuleIO* aof, RedisModuleString* key, void* value) {
+void AofRewriteJson(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value) {
   auto* root = static_cast<JsonValue*>(value);
   auto json = JsonSerialize(root);
-  RedisModule_EmitAOF(aof, "JSON.SET", "scb", key, "$", json.data(), json.size());
+  ValkeyModule_EmitAOF(aof, "JSON.SET", "scb", key, "$", json.data(), json.size());
 }
 
 void FreeJson(void* value) {
@@ -427,28 +427,28 @@ size_t JsonMemUsage(const void* value) {
   return static_cast<const JsonValue*>(value)->MemoryUsage();
 }
 
-void DigestJson(RedisModuleDigest* digest, void* value) {
+void DigestJson(ValkeyModuleDigest* digest, void* value) {
   DigestNode(digest, static_cast<const JsonValue*>(value), 0);
-  RedisModule_DigestEndSequence(digest);
+  ValkeyModule_DigestEndSequence(digest);
 }
 
-void* CopyJson2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
+void* CopyJson2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   if (!value) return nullptr;
   return static_cast<const JsonValue*>(value)->Clone();
 }
 
-size_t FreeEffortJson2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
+size_t FreeEffortJson2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   if (!value) return 1;
   return CountNodesBounded(static_cast<const JsonValue*>(value), kLazyFreeEffortCutoff, 0);
 }
 
 static void* DefragBridge(void* ctx, void* ptr) {
-  return RedisModule_DefragAlloc(static_cast<RedisModuleDefragCtx*>(ctx), ptr);
+  return ValkeyModule_DefragAlloc(static_cast<ValkeyModuleDefragCtx*>(ctx), ptr);
 }
 
-int DefragJson(RedisModuleDefragCtx* ctx, RedisModuleString* /*key*/,
+int DefragJson(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* /*key*/,
                void** value) {
-  if (!value || !*value || !RedisModule_DefragAlloc) return 0;
+  if (!value || !*value || !ValkeyModule_DefragAlloc) return 0;
   auto* root = static_cast<JsonValue*>(*value);
   *value = JsonValue::DefragTree(root, DefragBridge, ctx);
   return 0;

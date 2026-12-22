@@ -118,7 +118,7 @@ bool SuggestDict::Del(const std::string& str) {
   size_--;
 
   // Bottom-up prune of empty non-terminal TrieNodes so high-churn FT.SUGDEL
-  // reclaims all TrieNode memory back to RedisModule_Free / jemalloc.
+  // reclaims all TrieNode memory back to ValkeyModule_Free / jemalloc.
   TrieNode* cur = node;
   for (auto it = path.rbegin(); it != path.rend(); ++it) {
     if (cur->is_terminal || !cur->children.empty()) break;

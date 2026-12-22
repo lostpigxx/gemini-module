@@ -627,14 +627,14 @@ static std::string ApplySummarize(const std::string& text,
   return result;
 }
 
-static void ReplyWithDocFields(RedisModuleCtx* ctx, const Document* doc,
+static void ReplyWithDocFields(ValkeyModuleCtx* ctx, const Document* doc,
                                const SearchOptions& opts,
                                const std::string* score_val,
                                const std::unordered_set<std::string>& query_terms,
                                const std::string& score_name = "__vec_score",
                                bool is_hybrid = false) {
   if (!doc) {
-    RedisModule_ReplyWithEmptyArray(ctx);
+    ValkeyModule_ReplyWithEmptyArray(ctx);
     return;
   }
 
@@ -665,12 +665,12 @@ static void ReplyWithDocFields(RedisModuleCtx* ctx, const Document* doc,
 
   ReplyWithMapOrArray(ctx, count / 2);
   if (score_val) {
-    RedisModule_ReplyWithStringBuffer(ctx, projected.data(), projected.size());
-    RedisModule_ReplyWithCString(ctx, score_val->c_str());
+    ValkeyModule_ReplyWithStringBuffer(ctx, projected.data(), projected.size());
+    ValkeyModule_ReplyWithCString(ctx, score_val->c_str());
     if (opts.explainscore) {
       std::string expl = opts.scorer_name + "(score=" + *score_val + ")";
-      RedisModule_ReplyWithCString(ctx, "__score_explanation");
-      RedisModule_ReplyWithCString(ctx, expl.c_str());
+      ValkeyModule_ReplyWithCString(ctx, "__score_explanation");
+      ValkeyModule_ReplyWithCString(ctx, expl.c_str());
     }
   }
 
@@ -682,7 +682,7 @@ static void ReplyWithDocFields(RedisModuleCtx* ctx, const Document* doc,
   for (auto& k : keys) {
     auto ait = opts.return_aliases.find(k);
     const std::string& out_key = (ait != opts.return_aliases.end()) ? ait->second : k;
-    RedisModule_ReplyWithStringBuffer(ctx, out_key.data(), out_key.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, out_key.data(), out_key.size());
     auto fit = doc->fields.find(k);
     if (fit != doc->fields.end()) {
       std::string val = gemini_search::ToStdString(fit->second);
@@ -695,19 +695,19 @@ static void ReplyWithDocFields(RedisModuleCtx* ctx, const Document* doc,
       if (do_hl && !query_terms.empty()) {
         val = ApplyHighlight(val, query_terms, opts.highlight_open, opts.highlight_close);
       }
-      RedisModule_ReplyWithStringBuffer(ctx, val.data(), val.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, val.data(), val.size());
     } else {
-      RedisModule_ReplyWithCString(ctx, "");
+      ValkeyModule_ReplyWithCString(ctx, "");
     }
   }
 }
 
 // FT.SEARCH <index> <query> [PARAMS ...] [RETURN ...] [SORTBY ...] [LIMIT ...]
-static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, int arg_i, int argc,
+static bool ParseSearchOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int arg_i, int argc,
                                SearchOptions& opts, std::unordered_map<std::string, std::string>& params,
                                bool explain = false) {
   auto Error = [&](const char* msg) {
-    RedisModule_ReplyWithError(ctx, msg);
+    ValkeyModule_ReplyWithError(ctx, msg);
     return false;
   };
   opts.timeout_ms = GetQueryTimeoutMs(
@@ -730,7 +730,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
         return Error("ERR PARAMS requires count");
       }
       long long param_count = 0;
-      bool valid = RedisModule_StringToLongLong(argv[arg_i], &param_count) == REDISMODULE_OK;
+      bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &param_count) == VALKEYMODULE_OK;
       arg_i++;
       if (!valid || param_count < 0 || param_count % 2 != 0) {
         return Error("ERR PARAMS count must be a non-negative even integer");
@@ -751,7 +751,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
         return Error("ERR RETURN requires count");
       }
       long long ret_count = 0;
-      bool valid = RedisModule_StringToLongLong(argv[arg_i], &ret_count) == REDISMODULE_OK;
+      bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &ret_count) == VALKEYMODULE_OK;
       arg_i++;
       if (!valid || ret_count < 0) {
         return Error("ERR RETURN count must be a non-negative integer");
@@ -797,8 +797,8 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
         return Error("ERR LIMIT requires offset and count");
       }
       long long off = 0, cnt = 0;
-      if (RedisModule_StringToLongLong(argv[arg_i], &off) != REDISMODULE_OK ||
-          RedisModule_StringToLongLong(argv[arg_i + 1], &cnt) != REDISMODULE_OK || off < 0 || cnt < 0) {
+      if (ValkeyModule_StringToLongLong(argv[arg_i], &off) != VALKEYMODULE_OK ||
+          ValkeyModule_StringToLongLong(argv[arg_i + 1], &cnt) != VALKEYMODULE_OK || off < 0 || cnt < 0) {
         return Error("ERR LIMIT offset and count must be non-negative integers");
       }
       opts.limit_offset = off;
@@ -823,7 +823,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
         return Error("ERR INFIELDS requires count");
       }
       long long inf_count = 0;
-      bool valid = RedisModule_StringToLongLong(argv[arg_i], &inf_count) == REDISMODULE_OK;
+      bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &inf_count) == VALKEYMODULE_OK;
       arg_i++;
       if (!valid || inf_count < 0) {
         return Error("ERR INFIELDS count must be a non-negative integer");
@@ -842,7 +842,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
         return Error("ERR INKEYS requires count");
       }
       long long ink_count = 0;
-      bool valid = RedisModule_StringToLongLong(argv[arg_i], &ink_count) == REDISMODULE_OK;
+      bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &ink_count) == VALKEYMODULE_OK;
       arg_i++;
       if (!valid || ink_count < 0) {
         return Error("ERR INKEYS count must be a non-negative integer");
@@ -861,7 +861,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
         return Error("ERR SLOP requires value");
       }
       long long slop_val = 0;
-      if (RedisModule_StringToLongLong(argv[arg_i], &slop_val) != REDISMODULE_OK ||
+      if (ValkeyModule_StringToLongLong(argv[arg_i], &slop_val) != VALKEYMODULE_OK ||
           slop_val < 0 || slop_val > 1000000) {
         return Error("ERR SLOP must be an integer in [0, 1000000]");
       }
@@ -885,7 +885,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
         return Error("ERR TIMEOUT requires value");
       }
       long long tms = 0;
-      bool valid = RedisModule_StringToLongLong(argv[arg_i], &tms) == REDISMODULE_OK;
+      bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &tms) == VALKEYMODULE_OK;
       if (!valid || tms < 0) {
         return Error("ERR TIMEOUT must be a non-negative integer");
       }
@@ -896,7 +896,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
       if (arg_i >= argc)
         return Error("ERR DIALECT requires value");
       long long value = 0;
-      if (RedisModule_StringToLongLong(argv[arg_i], &value) != REDISMODULE_OK || value < 1 || value > 4) {
+      if (ValkeyModule_StringToLongLong(argv[arg_i], &value) != VALKEYMODULE_OK || value < 1 || value > 4) {
         return Error("ERR DIALECT must be an integer in [1, 4]");
       }
       opts.dialect = static_cast<int>(value);
@@ -909,7 +909,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
         arg_i++;
         if (arg_i >= argc) return Error("ERR HIGHLIGHT FIELDS requires count");
         long long hf_count = 0;
-        bool valid = RedisModule_StringToLongLong(argv[arg_i], &hf_count) == REDISMODULE_OK;
+        bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &hf_count) == VALKEYMODULE_OK;
         arg_i++;
         if (!valid || hf_count < 0)
           return Error("ERR HIGHLIGHT FIELDS count must be non-negative");
@@ -935,7 +935,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
         arg_i++;
         if (arg_i >= argc) return Error("ERR SUMMARIZE FIELDS requires count");
         long long sf_count = 0;
-        bool valid = RedisModule_StringToLongLong(argv[arg_i], &sf_count) == REDISMODULE_OK;
+        bool valid = ValkeyModule_StringToLongLong(argv[arg_i], &sf_count) == VALKEYMODULE_OK;
         arg_i++;
         if (!valid || sf_count < 0)
           return Error("ERR SUMMARIZE FIELDS count must be non-negative");
@@ -951,7 +951,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
           arg_i++;
           if (arg_i >= argc) return Error("ERR SUMMARIZE FRAGS requires value");
           long long value = 0;
-          if (RedisModule_StringToLongLong(argv[arg_i], &value) != REDISMODULE_OK || value < 1 || value > 1024) {
+          if (ValkeyModule_StringToLongLong(argv[arg_i], &value) != VALKEYMODULE_OK || value < 1 || value > 1024) {
             return Error("ERR SUMMARIZE FRAGS must be an integer in [1, 1024]");
           }
           opts.summarize_frags = static_cast<int>(value);
@@ -960,7 +960,7 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
           arg_i++;
           if (arg_i >= argc) return Error("ERR SUMMARIZE LEN requires value");
           long long value = 0;
-          if (RedisModule_StringToLongLong(argv[arg_i], &value) != REDISMODULE_OK || value < 1 || value > 1000000) {
+          if (ValkeyModule_StringToLongLong(argv[arg_i], &value) != VALKEYMODULE_OK || value < 1 || value > 1000000) {
             return Error("ERR SUMMARIZE LEN must be an integer in [1, 1000000]");
           }
           opts.summarize_len = static_cast<int>(value);
@@ -1073,15 +1073,15 @@ static bool ParseSearchOptions(RedisModuleCtx* ctx, RedisModuleString** argv, in
   return true;
 }
 
-int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                            int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
   auto entry_ptr = GetIndexEntryShared(idx_str);
   if (!entry_ptr) {
-    return RedisModule_ReplyWithError(ctx, "ERR index not found");
+    return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
   }
   auto& entry = *entry_ptr;
 
@@ -1090,7 +1090,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   // Parse optional blocks: PARAMS, RETURN, SORTBY, LIMIT, etc.
   std::unordered_map<std::string, std::string> params;
   SearchOptions opts;
-  if (!ParseSearchOptions(ctx, argv, 3, argc, opts, params)) return REDISMODULE_OK;
+  if (!ParseSearchOptions(ctx, argv, 3, argc, opts, params)) return VALKEYMODULE_OK;
 
   // Build query options
   TouchIndex(entry);
@@ -1134,14 +1134,14 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   ParsedQuery parsed;
   std::string parse_error;
   if (!ParseQuery(query_str, parsed, parse_error, qopts)) {
-    return RedisModule_ReplyWithError(ctx, parse_error.c_str());
+    return ValkeyModule_ReplyWithError(ctx, parse_error.c_str());
   }
   qopts.params = nullptr;
 
   // Match RediSearch default pagination: FT.SEARCH defaults to LIMIT 0 10 when omitted
   if (parsed.has_knn) {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-    if (auto* err = AddKnnFilters(parsed, entry.spec, opts)) return RedisModule_ReplyWithError(ctx, err);
+    if (auto* err = AddKnnFilters(parsed, entry.spec, opts)) return ValkeyModule_ReplyWithError(ctx, err);
   }
   if (!opts.has_limit && !parsed.has_knn) {
     opts.has_limit = true;
@@ -1163,23 +1163,23 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       if (parsed.has_knn) {
         std::vector<float> qvec;
         if (const auto* err = DecodeKnnQuery(entry.spec, parsed, params, qvec)) {
-          return RedisModule_ReplyWithError(ctx, err);
+          return ValkeyModule_ReplyWithError(ctx, err);
         }
       } else {
         for (const auto& nf : opts.numeric_filters) {
           const auto* nf_spec = entry.spec.FindField(nf.field);
           if (!nf_spec || nf_spec->type != FieldType::kNumeric) {
-            return RedisModule_ReplyWithError(ctx, "ERR FILTER field is not a NUMERIC field");
+            return ValkeyModule_ReplyWithError(ctx, "ERR FILTER field is not a NUMERIC field");
           }
         }
         if (opts.has_geofilter) {
           const auto* gf_fspec = entry.spec.FindField(opts.geofilter_field);
           if (!gf_fspec || gf_fspec->type != FieldType::kGeo) {
-            return RedisModule_ReplyWithError(ctx, "ERR GEOFILTER field is not a GEO field");
+            return ValkeyModule_ReplyWithError(ctx, "ERR GEOFILTER field is not a GEO field");
           }
         }
         if (opts.has_sortby && !entry.spec.FindField(opts.sortby_field)) {
-          return RedisModule_ReplyWithError(ctx, "ERR SORTBY field not in schema");
+          return ValkeyModule_ReplyWithError(ctx, "ERR SORTBY field not in schema");
         }
       }
     }
@@ -1192,7 +1192,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (!count_only) {
       if (parsed.has_knn) {
         if (parsed.knn_k > max_scatter) {
-          return RedisModule_ReplyWithError(
+          return ValkeyModule_ReplyWithError(
               ctx, "ERR KNN K exceeds CLUSTER_MAX_SCATTER_LIMIT");
         }
         scatter_limit_k = parsed.knn_k;
@@ -1200,7 +1200,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
         uint64_t cnt_u = static_cast<uint64_t>(opts.limit_count);
         if (off_u > max_scatter || cnt_u > max_scatter - off_u) {
-          return RedisModule_ReplyWithError(
+          return ValkeyModule_ReplyWithError(
               ctx, "ERR LIMIT offset + count exceeds CLUSTER_MAX_SCATTER_LIMIT");
         }
         scatter_limit_k = off_u + std::min<uint64_t>(cnt_u, max_sr);
@@ -1295,7 +1295,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     {
       std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
       if (const auto* err = DecodeKnnQuery(entry.spec, parsed, params, qvec)) {
-        return RedisModule_ReplyWithError(ctx, err);
+        return ValkeyModule_ReplyWithError(ctx, err);
       }
       has_vidx = (entry.vector_indices.Get(parsed.knn_field) != nullptr);
       doc_count = entry.doc_store.Size();
@@ -1312,7 +1312,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       };
       struct AsyncKnnContext {
         std::mutex mu;
-        RedisModuleBlockedClient* bc = nullptr;
+        ValkeyModuleBlockedClient* bc = nullptr;
         bool cancelled = false;
         std::string error;
         bool count_only = false;
@@ -1323,118 +1323,118 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       };
       static BlockedClientRegistry<AsyncKnnContext> s_knn_reg;
 
-      auto ReplyCb = [](RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) -> int {
+      auto ReplyCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
         auto* holder = static_cast<std::shared_ptr<AsyncKnnContext>*>(
-            RedisModule_GetBlockedClientPrivateData(c));
+            ValkeyModule_GetBlockedClientPrivateData(c));
         if (!holder || !(*holder)) {
-          return RedisModule_ReplyWithError(c, "ERR async query internal error");
+          return ValkeyModule_ReplyWithError(c, "ERR async query internal error");
         }
         auto& r = *(*holder);
         if (!r.error.empty()) {
           if (IsOnTimeoutReturn() && r.error.find("timeout") != std::string::npos) {
-            RedisModule_ReplyWithArray(c, 1);
-            RedisModule_ReplyWithLongLong(c, 0);
-            return REDISMODULE_OK;
+            ValkeyModule_ReplyWithArray(c, 1);
+            ValkeyModule_ReplyWithLongLong(c, 0);
+            return VALKEYMODULE_OK;
           }
-          return RedisModule_ReplyWithError(c, r.error.c_str());
+          return ValkeyModule_ReplyWithError(c, r.error.c_str());
         }
         if (r.count_only) {
           if (IsResp3Client(c)) {
-            RedisModule_ReplyWithMap(c, 3);
-            RedisModule_ReplyWithSimpleString(c, "total_results");
-            RedisModule_ReplyWithLongLong(c, r.total_count);
-            RedisModule_ReplyWithSimpleString(c, "results");
-            RedisModule_ReplyWithArray(c, 0);
-            RedisModule_ReplyWithSimpleString(c, "warning");
-            RedisModule_ReplyWithArray(c, 0);
+            ValkeyModule_ReplyWithMap(c, 3);
+            ValkeyModule_ReplyWithSimpleString(c, "total_results");
+            ValkeyModule_ReplyWithLongLong(c, r.total_count);
+            ValkeyModule_ReplyWithSimpleString(c, "results");
+            ValkeyModule_ReplyWithArray(c, 0);
+            ValkeyModule_ReplyWithSimpleString(c, "warning");
+            ValkeyModule_ReplyWithArray(c, 0);
           } else {
-            RedisModule_ReplyWithArray(c, 1);
-            RedisModule_ReplyWithLongLong(c, r.total_count);
+            ValkeyModule_ReplyWithArray(c, 1);
+            ValkeyModule_ReplyWithLongLong(c, r.total_count);
           }
-          return REDISMODULE_OK;
+          return VALKEYMODULE_OK;
         }
         long returned = static_cast<long>(r.rows.size());
         if (IsResp3Client(c)) {
-          RedisModule_ReplyWithMap(c, 3);
-          RedisModule_ReplyWithSimpleString(c, "total_results");
-          RedisModule_ReplyWithLongLong(c, r.total_count);
-          RedisModule_ReplyWithSimpleString(c, "results");
-          RedisModule_ReplyWithArray(c, returned);
+          ValkeyModule_ReplyWithMap(c, 3);
+          ValkeyModule_ReplyWithSimpleString(c, "total_results");
+          ValkeyModule_ReplyWithLongLong(c, r.total_count);
+          ValkeyModule_ReplyWithSimpleString(c, "results");
+          ValkeyModule_ReplyWithArray(c, returned);
           for (const auto& row : r.rows) {
             long doc_pairs = 1 + (r.opts.withpayloads ? 1 : 0) + (r.opts.nocontent ? 0 : 1);
-            RedisModule_ReplyWithMap(c, doc_pairs);
-            RedisModule_ReplyWithSimpleString(c, "id");
-            RedisModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
+            ValkeyModule_ReplyWithMap(c, doc_pairs);
+            ValkeyModule_ReplyWithSimpleString(c, "id");
+            ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
             if (r.opts.withpayloads) {
-              RedisModule_ReplyWithSimpleString(c, "payload");
+              ValkeyModule_ReplyWithSimpleString(c, "payload");
               if (row.has_payload) {
-                RedisModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
+                ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
               } else {
-                RedisModule_ReplyWithNull(c);
+                ValkeyModule_ReplyWithNull(c);
               }
             }
             if (!r.opts.nocontent) {
-              RedisModule_ReplyWithSimpleString(c, "extra_attributes");
-              RedisModule_ReplyWithMap(c, static_cast<long>(row.fields.size()));
+              ValkeyModule_ReplyWithSimpleString(c, "extra_attributes");
+              ValkeyModule_ReplyWithMap(c, static_cast<long>(row.fields.size()));
               for (const auto& [k, v] : row.fields) {
-                RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
-                RedisModule_ReplyWithStringBuffer(c, v.data(), v.size());
+                ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
+                ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
               }
             }
           }
-          RedisModule_ReplyWithSimpleString(c, "warning");
-          RedisModule_ReplyWithArray(c, 0);
-          return REDISMODULE_OK;
+          ValkeyModule_ReplyWithSimpleString(c, "warning");
+          ValkeyModule_ReplyWithArray(c, 0);
+          return VALKEYMODULE_OK;
         }
         long mult = 1 + (r.opts.withpayloads ? 1 : 0) + (r.opts.nocontent ? 0 : 1);
-        RedisModule_ReplyWithArray(c, 1 + returned * mult);
-        RedisModule_ReplyWithLongLong(c, r.total_count);
+        ValkeyModule_ReplyWithArray(c, 1 + returned * mult);
+        ValkeyModule_ReplyWithLongLong(c, r.total_count);
         for (const auto& row : r.rows) {
-          RedisModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
+          ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
           if (r.opts.withpayloads) {
             if (row.has_payload) {
-              RedisModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
+              ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
             } else {
-              RedisModule_ReplyWithNull(c);
+              ValkeyModule_ReplyWithNull(c);
             }
           }
           if (!r.opts.nocontent) {
-            RedisModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2);
+            ValkeyModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2);
             for (const auto& [k, v] : row.fields) {
-              RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
-              RedisModule_ReplyWithStringBuffer(c, v.data(), v.size());
+              ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
+              ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
             }
           }
         }
-        return REDISMODULE_OK;
+        return VALKEYMODULE_OK;
       };
-      auto TimeoutCb = [](RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) -> int {
+      auto TimeoutCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
         if (IsOnTimeoutReturn()) {
-          RedisModule_ReplyWithArray(c, 1);
-          RedisModule_ReplyWithLongLong(c, 0);
-          return REDISMODULE_OK;
+          ValkeyModule_ReplyWithArray(c, 1);
+          ValkeyModule_ReplyWithLongLong(c, 0);
+          return VALKEYMODULE_OK;
         }
-        return RedisModule_ReplyWithError(c, "ERR query timed out");
+        return ValkeyModule_ReplyWithError(c, "ERR query timed out");
       };
-      auto FreeCb = [](RedisModuleCtx* /*c*/, void* priv) {
+      auto FreeCb = [](ValkeyModuleCtx* /*c*/, void* priv) {
         delete static_cast<std::shared_ptr<AsyncKnnContext>*>(priv);
       };
-      auto DiscCb = [](RedisModuleCtx* /*c*/, RedisModuleBlockedClient* bc) {
+      auto DiscCb = [](ValkeyModuleCtx* /*c*/, ValkeyModuleBlockedClient* bc) {
         s_knn_reg.OnDisconnect(bc);
       };
 
       // Pass timeout=0 so Redis does not race TimeoutCb/free against worker UnblockClient;
       // worker enforces opts.timeout_ms / qopts.deadline_ms.
-      RedisModuleBlockedClient* bc =
-          RedisModule_BlockClient(ctx, ReplyCb, TimeoutCb, FreeCb, 0);
-      if (!bc) return RedisModule_ReplyWithError(ctx, "ERR failed to block client for async KNN");
+      ValkeyModuleBlockedClient* bc =
+          ValkeyModule_BlockClient(ctx, ReplyCb, TimeoutCb, FreeCb, 0);
+      if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for async KNN");
       auto kctx = std::make_shared<AsyncKnnContext>();
       kctx->bc = bc;
       kctx->opts = opts;
       kctx->score_field = DistanceOutputName(opts, parsed.knn_score_alias.empty()
                                                       ? "__vec_score" : parsed.knn_score_alias);
       s_knn_reg.Register(bc, kctx);
-      RedisModule_SetDisconnectCallback(bc, DiscCb);
+      ValkeyModule_SetDisconnectCallback(bc, DiscCb);
 
       GetSearchExecutor().Submit(
           [kctx, bc, idx_str, entry_ptr, parsed = std::move(parsed), qvec = std::move(qvec),
@@ -1507,7 +1507,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
             }
             s_knn_reg.Unblock(kctx, bc);
           });
-      return REDISMODULE_OK;
+      return VALKEYMODULE_OK;
     }
 
     gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
@@ -1520,29 +1520,29 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     // Use the same monotonic deadline as the worker path.
     if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
       if (IsOnTimeoutReturn()) {
-        RedisModule_ReplyWithArray(ctx, 1);
-        RedisModule_ReplyWithLongLong(ctx, 0);
-        return REDISMODULE_OK;
+        ValkeyModule_ReplyWithArray(ctx, 1);
+        ValkeyModule_ReplyWithLongLong(ctx, 0);
+        return VALKEYMODULE_OK;
       }
-      return RedisModule_ReplyWithError(ctx, "ERR query timeout");
+      return ValkeyModule_ReplyWithError(ctx, "ERR query timeout");
     }
 
     // Apply LIMIT to KNN results
     long long knn_total_before_limit = static_cast<long long>(knn_results.size());
     if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
       if (IsResp3Client(ctx)) {
-        RedisModule_ReplyWithMap(ctx, 3);
-        RedisModule_ReplyWithSimpleString(ctx, "total_results");
-        RedisModule_ReplyWithLongLong(ctx, knn_total_before_limit);
-        RedisModule_ReplyWithSimpleString(ctx, "results");
-        RedisModule_ReplyWithArray(ctx, 0);
-        RedisModule_ReplyWithSimpleString(ctx, "warning");
-        RedisModule_ReplyWithArray(ctx, 0);
+        ValkeyModule_ReplyWithMap(ctx, 3);
+        ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+        ValkeyModule_ReplyWithLongLong(ctx, knn_total_before_limit);
+        ValkeyModule_ReplyWithSimpleString(ctx, "results");
+        ValkeyModule_ReplyWithArray(ctx, 0);
+        ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+        ValkeyModule_ReplyWithArray(ctx, 0);
       } else {
-        RedisModule_ReplyWithArray(ctx, 1);
-        RedisModule_ReplyWithLongLong(ctx, knn_total_before_limit);
+        ValkeyModule_ReplyWithArray(ctx, 1);
+        ValkeyModule_ReplyWithLongLong(ctx, knn_total_before_limit);
       }
-      return REDISMODULE_OK;
+      return VALKEYMODULE_OK;
     }
     if (opts.has_limit) {
       SliceByLimit(knn_results, opts.limit_offset, opts.limit_count);
@@ -1553,46 +1553,46 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
                                   ? "__vec_score"
                                   : parsed.knn_score_alias;
     if (IsResp3Client(ctx)) {
-      RedisModule_ReplyWithMap(ctx, 3);
-      RedisModule_ReplyWithSimpleString(ctx, "total_results");
-      RedisModule_ReplyWithLongLong(ctx, knn_total_before_limit);
-      RedisModule_ReplyWithSimpleString(ctx, "results");
-      RedisModule_ReplyWithArray(ctx, returned);
+      ValkeyModule_ReplyWithMap(ctx, 3);
+      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+      ValkeyModule_ReplyWithLongLong(ctx, knn_total_before_limit);
+      ValkeyModule_ReplyWithSimpleString(ctx, "results");
+      ValkeyModule_ReplyWithArray(ctx, returned);
       for (auto& kr : knn_results) {
         const auto* doc = entry.doc_store.Get(kr.doc_id);
         long doc_pairs = 1 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
-        RedisModule_ReplyWithMap(ctx, doc_pairs);
-        RedisModule_ReplyWithSimpleString(ctx, "id");
-        RedisModule_ReplyWithStringBuffer(ctx, kr.doc_id.data(), kr.doc_id.size());
+        ValkeyModule_ReplyWithMap(ctx, doc_pairs);
+        ValkeyModule_ReplyWithSimpleString(ctx, "id");
+        ValkeyModule_ReplyWithStringBuffer(ctx, kr.doc_id.data(), kr.doc_id.size());
         if (opts.withpayloads) {
-          RedisModule_ReplyWithSimpleString(ctx, "payload");
+          ValkeyModule_ReplyWithSimpleString(ctx, "payload");
           if (doc && doc->has_payload) {
-            RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+            ValkeyModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
           } else {
-            RedisModule_ReplyWithNull(ctx);
+            ValkeyModule_ReplyWithNull(ctx);
           }
         }
         if (!opts.nocontent) {
-          RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+          ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
           auto score_str = std::to_string(kr.score);
           ReplyWithDocFields(ctx, doc, opts, &score_str, {}, score_field);
         }
       }
-      RedisModule_ReplyWithSimpleString(ctx, "warning");
-      RedisModule_ReplyWithArray(ctx, 0);
-      return REDISMODULE_OK;
+      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+      ValkeyModule_ReplyWithArray(ctx, 0);
+      return VALKEYMODULE_OK;
     }
     long multiplier = 1 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
-    RedisModule_ReplyWithArray(ctx, 1 + returned * multiplier);
-    RedisModule_ReplyWithLongLong(ctx, knn_total_before_limit);
+    ValkeyModule_ReplyWithArray(ctx, 1 + returned * multiplier);
+    ValkeyModule_ReplyWithLongLong(ctx, knn_total_before_limit);
     for (auto& kr : knn_results) {
-      RedisModule_ReplyWithStringBuffer(ctx, kr.doc_id.data(), kr.doc_id.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, kr.doc_id.data(), kr.doc_id.size());
       const auto* doc = entry.doc_store.Get(kr.doc_id);
       if (opts.withpayloads) {
         if (doc && doc->has_payload) {
-          RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
         } else {
-          RedisModule_ReplyWithNull(ctx);
+          ValkeyModule_ReplyWithNull(ctx);
         }
       }
       if (!opts.nocontent) {
@@ -1602,7 +1602,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       }
     }
 
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   // Phase 57: Non-blocking async offload for non-KNN FT.SEARCH (race-free BlockedClientRegistry)
@@ -1630,7 +1630,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       };
       struct AsyncSearchContext {
         std::mutex mu;
-        RedisModuleBlockedClient* bc = nullptr;
+        ValkeyModuleBlockedClient* bc = nullptr;
         bool cancelled = false;
         std::string error;
         bool count_only = false;
@@ -1640,141 +1640,141 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       };
       static BlockedClientRegistry<AsyncSearchContext> s_search_reg;
 
-      auto ReplyCb = [](RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) -> int {
+      auto ReplyCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
         auto* holder = static_cast<std::shared_ptr<AsyncSearchContext>*>(
-            RedisModule_GetBlockedClientPrivateData(c));
+            ValkeyModule_GetBlockedClientPrivateData(c));
         if (!holder || !(*holder)) {
-          return RedisModule_ReplyWithError(c, "ERR async search internal error");
+          return ValkeyModule_ReplyWithError(c, "ERR async search internal error");
         }
         auto& r = *(*holder);
         if (!r.error.empty()) {
           if (IsOnTimeoutReturn() && r.error.find("timeout") != std::string::npos) {
-            RedisModule_ReplyWithArray(c, 1);
-            RedisModule_ReplyWithLongLong(c, 0);
-            return REDISMODULE_OK;
+            ValkeyModule_ReplyWithArray(c, 1);
+            ValkeyModule_ReplyWithLongLong(c, 0);
+            return VALKEYMODULE_OK;
           }
-          return RedisModule_ReplyWithError(c, r.error.c_str());
+          return ValkeyModule_ReplyWithError(c, r.error.c_str());
         }
         if (r.count_only) {
           if (IsResp3Client(c)) {
-            RedisModule_ReplyWithMap(c, 3);
-            RedisModule_ReplyWithSimpleString(c, "total_results");
-            RedisModule_ReplyWithLongLong(c, r.total_count);
-            RedisModule_ReplyWithSimpleString(c, "results");
-            RedisModule_ReplyWithArray(c, 0);
-            RedisModule_ReplyWithSimpleString(c, "warning");
-            RedisModule_ReplyWithArray(c, 0);
+            ValkeyModule_ReplyWithMap(c, 3);
+            ValkeyModule_ReplyWithSimpleString(c, "total_results");
+            ValkeyModule_ReplyWithLongLong(c, r.total_count);
+            ValkeyModule_ReplyWithSimpleString(c, "results");
+            ValkeyModule_ReplyWithArray(c, 0);
+            ValkeyModule_ReplyWithSimpleString(c, "warning");
+            ValkeyModule_ReplyWithArray(c, 0);
           } else {
-            RedisModule_ReplyWithArray(c, 1);
-            RedisModule_ReplyWithLongLong(c, r.total_count);
+            ValkeyModule_ReplyWithArray(c, 1);
+            ValkeyModule_ReplyWithLongLong(c, r.total_count);
           }
-          return REDISMODULE_OK;
+          return VALKEYMODULE_OK;
         }
         long returned = static_cast<long>(r.rows.size());
         if (IsResp3Client(c)) {
           bool emit_sk = !r.opts.withscores && r.opts.withsortkeys && r.opts.has_sortby;
-          RedisModule_ReplyWithMap(c, 3);
-          RedisModule_ReplyWithSimpleString(c, "total_results");
-          RedisModule_ReplyWithLongLong(c, r.total_count);
-          RedisModule_ReplyWithSimpleString(c, "results");
-          RedisModule_ReplyWithArray(c, returned);
+          ValkeyModule_ReplyWithMap(c, 3);
+          ValkeyModule_ReplyWithSimpleString(c, "total_results");
+          ValkeyModule_ReplyWithLongLong(c, r.total_count);
+          ValkeyModule_ReplyWithSimpleString(c, "results");
+          ValkeyModule_ReplyWithArray(c, returned);
           for (const auto& row : r.rows) {
             long doc_pairs = 1 + (r.opts.withscores ? 1 : 0) + (emit_sk ? 1 : 0) +
                              (r.opts.withpayloads ? 1 : 0) + (r.opts.nocontent ? 0 : 1);
-            RedisModule_ReplyWithMap(c, doc_pairs);
-            RedisModule_ReplyWithSimpleString(c, "id");
-            RedisModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
+            ValkeyModule_ReplyWithMap(c, doc_pairs);
+            ValkeyModule_ReplyWithSimpleString(c, "id");
+            ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
             if (r.opts.withscores) {
-              RedisModule_ReplyWithSimpleString(c, "score");
-              RedisModule_ReplyWithDouble(c, row.score);
+              ValkeyModule_ReplyWithSimpleString(c, "score");
+              ValkeyModule_ReplyWithDouble(c, row.score);
             }
             if (emit_sk) {
-              RedisModule_ReplyWithSimpleString(c, "sortkey");
-              RedisModule_ReplyWithStringBuffer(c, row.sort_key.data(), row.sort_key.size());
+              ValkeyModule_ReplyWithSimpleString(c, "sortkey");
+              ValkeyModule_ReplyWithStringBuffer(c, row.sort_key.data(), row.sort_key.size());
             }
             if (r.opts.withpayloads) {
-              RedisModule_ReplyWithSimpleString(c, "payload");
+              ValkeyModule_ReplyWithSimpleString(c, "payload");
               if (row.has_payload) {
-                RedisModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
+                ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
               } else {
-                RedisModule_ReplyWithNull(c);
+                ValkeyModule_ReplyWithNull(c);
               }
             }
             if (!r.opts.nocontent) {
-              RedisModule_ReplyWithSimpleString(c, "extra_attributes");
-              RedisModule_ReplyWithMap(c, static_cast<long>(row.fields.size()));
+              ValkeyModule_ReplyWithSimpleString(c, "extra_attributes");
+              ValkeyModule_ReplyWithMap(c, static_cast<long>(row.fields.size()));
               for (const auto& [k, v] : row.fields) {
-                RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
-                RedisModule_ReplyWithStringBuffer(c, v.data(), v.size());
+                ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
+                ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
               }
             }
           }
-          RedisModule_ReplyWithSimpleString(c, "warning");
-          RedisModule_ReplyWithArray(c, 0);
-          return REDISMODULE_OK;
+          ValkeyModule_ReplyWithSimpleString(c, "warning");
+          ValkeyModule_ReplyWithArray(c, 0);
+          return VALKEYMODULE_OK;
         }
         long mult = 1 + (r.opts.withscores ? 1 : 0) + (r.opts.withpayloads ? 1 : 0) +
                     ((!r.opts.withscores && r.opts.withsortkeys && r.opts.has_sortby) ? 1 : 0) +
                     (r.opts.nocontent ? 0 : 1);
-        RedisModule_ReplyWithArray(c, 1 + returned * mult);
-        RedisModule_ReplyWithLongLong(c, r.total_count);
+        ValkeyModule_ReplyWithArray(c, 1 + returned * mult);
+        ValkeyModule_ReplyWithLongLong(c, r.total_count);
         for (const auto& row : r.rows) {
-          RedisModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
+          ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
           if (r.opts.withscores) {
             auto score_str = std::to_string(row.score);
             if (r.opts.explainscore) {
-              RedisModule_ReplyWithArray(c, 2);
-              RedisModule_ReplyWithCString(c, score_str.c_str());
+              ValkeyModule_ReplyWithArray(c, 2);
+              ValkeyModule_ReplyWithCString(c, score_str.c_str());
               std::string expl = r.opts.scorer_name + "(score=" + score_str + ")";
-              RedisModule_ReplyWithArray(c, 1);
-              RedisModule_ReplyWithCString(c, expl.c_str());
+              ValkeyModule_ReplyWithArray(c, 1);
+              ValkeyModule_ReplyWithCString(c, expl.c_str());
             } else {
-              RedisModule_ReplyWithCString(c, score_str.c_str());
+              ValkeyModule_ReplyWithCString(c, score_str.c_str());
             }
           }
           if (!r.opts.withscores && r.opts.withsortkeys && r.opts.has_sortby) {
-            RedisModule_ReplyWithStringBuffer(c, row.sort_key.data(), row.sort_key.size());
+            ValkeyModule_ReplyWithStringBuffer(c, row.sort_key.data(), row.sort_key.size());
           }
           if (r.opts.withpayloads) {
             if (row.has_payload) {
-              RedisModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
+              ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
             } else {
-              RedisModule_ReplyWithNull(c);
+              ValkeyModule_ReplyWithNull(c);
             }
           }
           if (!r.opts.nocontent) {
-            RedisModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2);
+            ValkeyModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2);
             for (const auto& [k, v] : row.fields) {
-              RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
-              RedisModule_ReplyWithStringBuffer(c, v.data(), v.size());
+              ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
+              ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
             }
           }
         }
-        return REDISMODULE_OK;
+        return VALKEYMODULE_OK;
       };
-      auto TimeoutCb = [](RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) -> int {
+      auto TimeoutCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
         if (IsOnTimeoutReturn()) {
-          RedisModule_ReplyWithArray(c, 1);
-          RedisModule_ReplyWithLongLong(c, 0);
-          return REDISMODULE_OK;
+          ValkeyModule_ReplyWithArray(c, 1);
+          ValkeyModule_ReplyWithLongLong(c, 0);
+          return VALKEYMODULE_OK;
         }
-        return RedisModule_ReplyWithError(c, "ERR query timed out");
+        return ValkeyModule_ReplyWithError(c, "ERR query timed out");
       };
-      auto FreeCb = [](RedisModuleCtx* /*c*/, void* priv) {
+      auto FreeCb = [](ValkeyModuleCtx* /*c*/, void* priv) {
         delete static_cast<std::shared_ptr<AsyncSearchContext>*>(priv);
       };
-      auto DiscCb = [](RedisModuleCtx* /*c*/, RedisModuleBlockedClient* bc) {
+      auto DiscCb = [](ValkeyModuleCtx* /*c*/, ValkeyModuleBlockedClient* bc) {
         s_search_reg.OnDisconnect(bc);
       };
 
-      RedisModuleBlockedClient* bc =
-          RedisModule_BlockClient(ctx, ReplyCb, TimeoutCb, FreeCb, 0);
-      if (!bc) return RedisModule_ReplyWithError(ctx, "ERR failed to block client for async search");
+      ValkeyModuleBlockedClient* bc =
+          ValkeyModule_BlockClient(ctx, ReplyCb, TimeoutCb, FreeCb, 0);
+      if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for async search");
       auto sctx = std::make_shared<AsyncSearchContext>();
       sctx->bc = bc;
       sctx->opts = opts;
       s_search_reg.Register(bc, sctx);
-      RedisModule_SetDisconnectCallback(bc, DiscCb);
+      ValkeyModule_SetDisconnectCallback(bc, DiscCb);
 
       GetSearchExecutor().Submit(
           [sctx, bc, idx_str, entry_ptr, parsed = std::move(parsed), opts = std::move(opts),
@@ -2060,7 +2060,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
             }
             s_search_reg.Unblock(sctx, bc);
           });
-      return REDISMODULE_OK;
+      return VALKEYMODULE_OK;
     }
   }
 
@@ -2092,11 +2092,11 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
     if (!eval_error.empty()) {
       if (IsOnTimeoutReturn() && eval_error.find("timeout") != std::string::npos) {
-        RedisModule_ReplyWithArray(ctx, 1);
-        RedisModule_ReplyWithLongLong(ctx, 0);
-        return REDISMODULE_OK;
+        ValkeyModule_ReplyWithArray(ctx, 1);
+        ValkeyModule_ReplyWithLongLong(ctx, 0);
+        return VALKEYMODULE_OK;
       }
-      return RedisModule_ReplyWithError(ctx, eval_error.c_str());
+      return ValkeyModule_ReplyWithError(ctx, eval_error.c_str());
     }
   } else {
     used_slice_fast = TrySingleTermLimitFastPath(
@@ -2114,21 +2114,21 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
     if (!eval_error.empty()) {
       if (IsOnTimeoutReturn() && eval_error.find("timeout") != std::string::npos) {
-        RedisModule_ReplyWithArray(ctx, 1);
-        RedisModule_ReplyWithLongLong(ctx, 0);
-        return REDISMODULE_OK;
+        ValkeyModule_ReplyWithArray(ctx, 1);
+        ValkeyModule_ReplyWithLongLong(ctx, 0);
+        return VALKEYMODULE_OK;
       }
-      return RedisModule_ReplyWithError(ctx, eval_error.c_str());
+      return ValkeyModule_ReplyWithError(ctx, eval_error.c_str());
     }
   }
 
   if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
     if (IsOnTimeoutReturn()) {
-      RedisModule_ReplyWithArray(ctx, 1);
-      RedisModule_ReplyWithLongLong(ctx, 0);
-      return REDISMODULE_OK;
+      ValkeyModule_ReplyWithArray(ctx, 1);
+      ValkeyModule_ReplyWithLongLong(ctx, 0);
+      return VALKEYMODULE_OK;
     }
-    return RedisModule_ReplyWithError(ctx, "ERR query timeout");
+    return ValkeyModule_ReplyWithError(ctx, "ERR query timeout");
   }
 
   // INKEYS filter
@@ -2155,7 +2155,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   for (const auto& nf : opts.numeric_filters) {
     const auto* nf_spec = entry.spec.FindField(nf.field);
     if (!nf_spec || nf_spec->type != FieldType::kNumeric) {
-      return RedisModule_ReplyWithError(ctx, "ERR FILTER field is not a NUMERIC field");
+      return ValkeyModule_ReplyWithError(ctx, "ERR FILTER field is not a NUMERIC field");
     }
     const auto* nidx = entry.numeric_indices.Get(nf.field);
     if (!nidx) {
@@ -2182,7 +2182,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (opts.has_geofilter) {
     const auto* gf_fspec = entry.spec.FindField(opts.geofilter_field);
     if (!gf_fspec || gf_fspec->type != FieldType::kGeo) {
-      return RedisModule_ReplyWithError(ctx, "ERR GEOFILTER field is not a GEO field");
+      return ValkeyModule_ReplyWithError(ctx, "ERR GEOFILTER field is not a GEO field");
     }
     const auto* gidx = entry.geo_indices.Get(opts.geofilter_field);
     if (gidx) {
@@ -2223,15 +2223,15 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (opts.withscores) {
     // Fast-path LIMIT 0 0: total count only without sorting or field loading
     if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
-      RedisModule_ReplyWithArray(ctx, 1);
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(scored_results.size()));
-      return REDISMODULE_OK;
+      ValkeyModule_ReplyWithArray(ctx, 1);
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(scored_results.size()));
+      return VALKEYMODULE_OK;
     }
     // SORTBY overrides score-based ordering; otherwise sort by score desc
     if (opts.has_sortby) {
       const auto* sort_fspec = entry.spec.FindField(opts.sortby_field);
       if (!sort_fspec) {
-        return RedisModule_ReplyWithError(ctx, "ERR SORTBY field not in schema");
+        return ValkeyModule_ReplyWithError(ctx, "ERR SORTBY field not in schema");
       }
       bool numeric_sort = (sort_fspec->type == FieldType::kNumeric);
       bool desc = opts.sortby_desc;
@@ -2279,58 +2279,58 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
     long returned = static_cast<long>(scored_results.size());
     if (IsResp3Client(ctx)) {
-      RedisModule_ReplyWithMap(ctx, 3);
-      RedisModule_ReplyWithSimpleString(ctx, "total_results");
-      RedisModule_ReplyWithLongLong(ctx, total_hits);
-      RedisModule_ReplyWithSimpleString(ctx, "results");
-      RedisModule_ReplyWithArray(ctx, returned);
+      ValkeyModule_ReplyWithMap(ctx, 3);
+      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+      ValkeyModule_ReplyWithLongLong(ctx, total_hits);
+      ValkeyModule_ReplyWithSimpleString(ctx, "results");
+      ValkeyModule_ReplyWithArray(ctx, returned);
       for (auto& sr : scored_results) {
         const auto* doc = entry.doc_store.Get(sr.doc_id);
         long doc_pairs = 2 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
-        RedisModule_ReplyWithMap(ctx, doc_pairs);
-        RedisModule_ReplyWithSimpleString(ctx, "id");
-        RedisModule_ReplyWithStringBuffer(ctx, sr.doc_id.data(), sr.doc_id.size());
-        RedisModule_ReplyWithSimpleString(ctx, "score");
-        RedisModule_ReplyWithDouble(ctx, sr.score);
+        ValkeyModule_ReplyWithMap(ctx, doc_pairs);
+        ValkeyModule_ReplyWithSimpleString(ctx, "id");
+        ValkeyModule_ReplyWithStringBuffer(ctx, sr.doc_id.data(), sr.doc_id.size());
+        ValkeyModule_ReplyWithSimpleString(ctx, "score");
+        ValkeyModule_ReplyWithDouble(ctx, sr.score);
         if (opts.withpayloads) {
-          RedisModule_ReplyWithSimpleString(ctx, "payload");
+          ValkeyModule_ReplyWithSimpleString(ctx, "payload");
           if (doc && doc->has_payload) {
-            RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+            ValkeyModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
           } else {
-            RedisModule_ReplyWithNull(ctx);
+            ValkeyModule_ReplyWithNull(ctx);
           }
         }
         if (!opts.nocontent) {
-          RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+          ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
           ReplyFields(doc, sr.doc_id);
         }
       }
-      RedisModule_ReplyWithSimpleString(ctx, "warning");
-      RedisModule_ReplyWithArray(ctx, 0);
-      return REDISMODULE_OK;
+      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+      ValkeyModule_ReplyWithArray(ctx, 0);
+      return VALKEYMODULE_OK;
     }
     long multiplier = 2 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
-    RedisModule_ReplyWithArray(ctx, 1 + returned * multiplier);
-    RedisModule_ReplyWithLongLong(ctx, total_hits);
+    ValkeyModule_ReplyWithArray(ctx, 1 + returned * multiplier);
+    ValkeyModule_ReplyWithLongLong(ctx, total_hits);
 
     for (auto& sr : scored_results) {
-      RedisModule_ReplyWithStringBuffer(ctx, sr.doc_id.data(), sr.doc_id.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, sr.doc_id.data(), sr.doc_id.size());
       auto score_str = std::to_string(sr.score);
       if (opts.explainscore) {
-        RedisModule_ReplyWithArray(ctx, 2);
-        RedisModule_ReplyWithCString(ctx, score_str.c_str());
+        ValkeyModule_ReplyWithArray(ctx, 2);
+        ValkeyModule_ReplyWithCString(ctx, score_str.c_str());
         std::string expl = opts.scorer_name + "(score=" + score_str + ")";
-        RedisModule_ReplyWithArray(ctx, 1);
-        RedisModule_ReplyWithCString(ctx, expl.c_str());
+        ValkeyModule_ReplyWithArray(ctx, 1);
+        ValkeyModule_ReplyWithCString(ctx, expl.c_str());
       } else {
-        RedisModule_ReplyWithCString(ctx, score_str.c_str());
+        ValkeyModule_ReplyWithCString(ctx, score_str.c_str());
       }
       const auto* doc = entry.doc_store.Get(sr.doc_id);
       if (opts.withpayloads) {
         if (doc && doc->has_payload) {
-          RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
         } else {
-          RedisModule_ReplyWithNull(ctx);
+          ValkeyModule_ReplyWithNull(ctx);
         }
       }
       if (!opts.nocontent) {
@@ -2342,18 +2342,18 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
       long long cnt0 = used_slice_fast ? slice_fast_total : (used_sort_fast ? sort_fast_total : result_ids.size());
       if (IsResp3Client(ctx)) {
-        RedisModule_ReplyWithMap(ctx, 3);
-        RedisModule_ReplyWithSimpleString(ctx, "total_results");
-        RedisModule_ReplyWithLongLong(ctx, cnt0);
-        RedisModule_ReplyWithSimpleString(ctx, "results");
-        RedisModule_ReplyWithArray(ctx, 0);
-        RedisModule_ReplyWithSimpleString(ctx, "warning");
-        RedisModule_ReplyWithArray(ctx, 0);
+        ValkeyModule_ReplyWithMap(ctx, 3);
+        ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+        ValkeyModule_ReplyWithLongLong(ctx, cnt0);
+        ValkeyModule_ReplyWithSimpleString(ctx, "results");
+        ValkeyModule_ReplyWithArray(ctx, 0);
+        ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+        ValkeyModule_ReplyWithArray(ctx, 0);
       } else {
-        RedisModule_ReplyWithArray(ctx, 1);
-        RedisModule_ReplyWithLongLong(ctx, cnt0);
+        ValkeyModule_ReplyWithArray(ctx, 1);
+        ValkeyModule_ReplyWithLongLong(ctx, cnt0);
       }
-      return REDISMODULE_OK;
+      return VALKEYMODULE_OK;
     }
     long long total_hits = used_slice_fast
                                ? static_cast<long long>(slice_fast_total)
@@ -2364,7 +2364,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (opts.has_sortby && !used_sort_fast) {
       std::string sort_err;
       if (!SortResultIdsByField(result_ids, entry, opts, sort_err)) {
-        return RedisModule_ReplyWithError(ctx, sort_err.c_str());
+        return ValkeyModule_ReplyWithError(ctx, sort_err.c_str());
       }
     }
 
@@ -2380,51 +2380,51 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     long returned = static_cast<long>(result_ids.size());
     bool emit_sortkey = opts.withsortkeys && opts.has_sortby;
     if (IsResp3Client(ctx)) {
-      RedisModule_ReplyWithMap(ctx, 3);
-      RedisModule_ReplyWithSimpleString(ctx, "total_results");
-      RedisModule_ReplyWithLongLong(ctx, total_hits);
-      RedisModule_ReplyWithSimpleString(ctx, "results");
-      RedisModule_ReplyWithArray(ctx, returned);
+      ValkeyModule_ReplyWithMap(ctx, 3);
+      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+      ValkeyModule_ReplyWithLongLong(ctx, total_hits);
+      ValkeyModule_ReplyWithSimpleString(ctx, "results");
+      ValkeyModule_ReplyWithArray(ctx, returned);
       for (auto& rid : result_ids) {
         const auto* doc = entry.doc_store.Get(rid);
         long doc_pairs = 1 + (emit_sortkey ? 1 : 0) + (opts.withpayloads ? 1 : 0) +
                          (opts.nocontent ? 0 : 1);
-        RedisModule_ReplyWithMap(ctx, doc_pairs);
-        RedisModule_ReplyWithSimpleString(ctx, "id");
-        RedisModule_ReplyWithStringBuffer(ctx, rid.data(), rid.size());
+        ValkeyModule_ReplyWithMap(ctx, doc_pairs);
+        ValkeyModule_ReplyWithSimpleString(ctx, "id");
+        ValkeyModule_ReplyWithStringBuffer(ctx, rid.data(), rid.size());
         if (emit_sortkey) {
-          RedisModule_ReplyWithSimpleString(ctx, "sortkey");
+          ValkeyModule_ReplyWithSimpleString(ctx, "sortkey");
           std::string sk;
           if (doc) {
             auto sit = doc->fields.find(opts.sortby_field);
             if (sit != doc->fields.end()) sk = gemini_search::ToStdString(sit->second);
           }
-          RedisModule_ReplyWithStringBuffer(ctx, sk.data(), sk.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, sk.data(), sk.size());
         }
         if (opts.withpayloads) {
-          RedisModule_ReplyWithSimpleString(ctx, "payload");
+          ValkeyModule_ReplyWithSimpleString(ctx, "payload");
           if (doc && doc->has_payload) {
-            RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+            ValkeyModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
           } else {
-            RedisModule_ReplyWithNull(ctx);
+            ValkeyModule_ReplyWithNull(ctx);
           }
         }
         if (!opts.nocontent) {
-          RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+          ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
           ReplyFields(doc, rid);
         }
       }
-      RedisModule_ReplyWithSimpleString(ctx, "warning");
-      RedisModule_ReplyWithArray(ctx, 0);
-      return REDISMODULE_OK;
+      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+      ValkeyModule_ReplyWithArray(ctx, 0);
+      return VALKEYMODULE_OK;
     }
     long multiplier = 1 + (emit_sortkey ? 1 : 0) + (opts.withpayloads ? 1 : 0) +
                       (opts.nocontent ? 0 : 1);
-    RedisModule_ReplyWithArray(ctx, 1 + returned * multiplier);
-    RedisModule_ReplyWithLongLong(ctx, total_hits);
+    ValkeyModule_ReplyWithArray(ctx, 1 + returned * multiplier);
+    ValkeyModule_ReplyWithLongLong(ctx, total_hits);
 
     for (auto& rid : result_ids) {
-      RedisModule_ReplyWithStringBuffer(ctx, rid.data(), rid.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, rid.data(), rid.size());
       const auto* doc = entry.doc_store.Get(rid);
       if (emit_sortkey) {
         std::string sk;
@@ -2432,13 +2432,13 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
           auto sit = doc->fields.find(opts.sortby_field);
           if (sit != doc->fields.end()) sk = sit->second;
         }
-        RedisModule_ReplyWithStringBuffer(ctx, sk.data(), sk.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, sk.data(), sk.size());
       }
       if (opts.withpayloads) {
         if (doc && doc->has_payload) {
-          RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
         } else {
-          RedisModule_ReplyWithNull(ctx);
+          ValkeyModule_ReplyWithNull(ctx);
         }
       }
       if (!opts.nocontent) {
@@ -2447,7 +2447,7 @@ int FtSearchCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     }
   }
 
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // ============================================================================
@@ -3182,10 +3182,10 @@ static void ExplainNode(const QueryNode& node, int indent, std::string& result) 
   }
 }
 
-static bool ParseExplain(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, ParsedQuery& parsed) {
+static bool ParseExplain(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc, ParsedQuery& parsed) {
   auto entry = GetIndexEntryShared(ResolveAlias(std::string(ArgView(argv[1]))));
   if (!entry) {
-    RedisModule_ReplyWithError(ctx, "ERR index not found");
+    ValkeyModule_ReplyWithError(ctx, "ERR index not found");
     return false;
   }
   SearchOptions opts;
@@ -3211,18 +3211,18 @@ static bool ParseExplain(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
   }
   std::string error;
   if (ParseQuery(std::string(ArgView(argv[2])), parsed, error, qopts)) return true;
-  RedisModule_ReplyWithError(ctx, error.c_str());
+  ValkeyModule_ReplyWithError(ctx, error.c_str());
   return false;
 }
 
 // FT.EXPLAIN <index> <query>
-int FtExplainCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtExplainCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                             int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   ParsedQuery parsed;
-  if (!ParseExplain(ctx, argv, argc, parsed)) return REDISMODULE_OK;
+  if (!ParseExplain(ctx, argv, argc, parsed)) return VALKEYMODULE_OK;
 
   std::string plan;
   ExplainNode(parsed.root, 0, plan);
@@ -3235,17 +3235,17 @@ int FtExplainCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   // Remove trailing newline
   while (!plan.empty() && plan.back() == '\n') plan.pop_back();
 
-  return RedisModule_ReplyWithCString(ctx, plan.c_str());
+  return ValkeyModule_ReplyWithCString(ctx, plan.c_str());
 }
 
 // FT.EXPLAINCLI <index> <query>
-int FtExplainCliCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtExplainCliCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                                int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   ParsedQuery parsed;
-  if (!ParseExplain(ctx, argv, argc, parsed)) return REDISMODULE_OK;
+  if (!ParseExplain(ctx, argv, argc, parsed)) return VALKEYMODULE_OK;
 
   std::string plan;
   ExplainNode(parsed.root, 0, plan);
@@ -3265,24 +3265,24 @@ int FtExplainCliCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     pos = nl + 1;
   }
 
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(lines.size()));
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(lines.size()));
   for (auto& line : lines) {
-    RedisModule_ReplyWithCString(ctx, line.c_str());
+    ValkeyModule_ReplyWithCString(ctx, line.c_str());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 
 // FT.PROFILE <index> SEARCH|AGGREGATE [LIMITED] [QUERY] <query> [options...]
-int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtProfileCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                             int argc) {
-  if (argc < 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
   auto entry_ptr = GetIndexEntryShared(idx_str);
   if (!entry_ptr) {
-    return RedisModule_ReplyWithError(ctx, "ERR index not found");
+    return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
   }
   auto& entry = *entry_ptr;
   TouchIndex(entry);
@@ -3291,13 +3291,13 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   bool is_search = MatchArg(mode, "SEARCH");
   bool is_aggregate = MatchArg(mode, "AGGREGATE");
   if (!is_search && !is_aggregate) {
-    return RedisModule_ReplyWithError(ctx, "ERR FT.PROFILE requires SEARCH or AGGREGATE");
+    return ValkeyModule_ReplyWithError(ctx, "ERR FT.PROFILE requires SEARCH or AGGREGATE");
   }
 
   int qidx = 3;
   if (qidx < argc && MatchArg(ArgView(argv[qidx]), "LIMITED")) qidx++;
   if (qidx < argc && MatchArg(ArgView(argv[qidx]), "QUERY")) qidx++;
-  if (qidx >= argc) return RedisModule_WrongArity(ctx);
+  if (qidx >= argc) return ValkeyModule_WrongArity(ctx);
   std::string query_str(ArgView(argv[qidx]));
   int opt_start = qidx + 1;
 
@@ -3329,7 +3329,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   long long agg_timeout_ms = 0;
 
   if (is_search) {
-    if (!ParseSearchOptions(ctx, argv, opt_start, argc, sopts, params)) return REDISMODULE_OK;
+    if (!ParseSearchOptions(ctx, argv, opt_start, argc, sopts, params)) return VALKEYMODULE_OK;
     qopts.nostopwords = sopts.nostopwords || sopts.verbatim;
     qopts.infields = sopts.infields;
     qopts.slop = sopts.slop;
@@ -3344,7 +3344,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     std::string agg_opt_err;
     if (!ParseAggArgsForProfile(argv, opt_start, argc, agg_stages, params,
                                 qopts.dialect, agg_timeout_ms, qopts.nostopwords, agg_opt_err)) {
-      return RedisModule_ReplyWithError(ctx, agg_opt_err.c_str());
+      return ValkeyModule_ReplyWithError(ctx, agg_opt_err.c_str());
     }
     qopts.stem = !qopts.nostopwords;
     if (agg_timeout_ms > 0) {
@@ -3359,7 +3359,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   ParsedQuery parsed;
   std::string parse_error;
   if (!ParseQuery(query_str, parsed, parse_error, qopts)) {
-    return RedisModule_ReplyWithError(ctx, parse_error.c_str());
+    return ValkeyModule_ReplyWithError(ctx, parse_error.c_str());
   }
   qopts.params = nullptr;
   clock_gettime(CLOCK_MONOTONIC, &t_parse);
@@ -3384,14 +3384,14 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (!count_only) {
       if (parsed.has_knn) {
         if (parsed.knn_k > max_scatter) {
-          return RedisModule_ReplyWithError(ctx, "ERR KNN K exceeds CLUSTER_MAX_SCATTER_LIMIT");
+          return ValkeyModule_ReplyWithError(ctx, "ERR KNN K exceeds CLUSTER_MAX_SCATTER_LIMIT");
         }
         scatter_limit_k = parsed.knn_k;
       } else if (sopts.has_limit) {
         uint64_t off_u = static_cast<uint64_t>(sopts.limit_offset);
         uint64_t cnt_u = static_cast<uint64_t>(sopts.limit_count);
         if (off_u > max_scatter || cnt_u > max_scatter - off_u) {
-          return RedisModule_ReplyWithError(
+          return ValkeyModule_ReplyWithError(
               ctx, "ERR LIMIT offset + count exceeds CLUSTER_MAX_SCATTER_LIMIT");
         }
         scatter_limit_k = off_u + std::min<uint64_t>(cnt_u, max_sr);
@@ -3448,9 +3448,9 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     gemini_search::ScopedQueryDeadline deadline(qopts.deadline_ms);
     std::shared_lock<std::shared_mutex> lock(entry.Mutex());
     auto response = ExecuteParsedSearchPhase1(p1, entry, qopts, parsed, params);
-    if (!response.ok) return RedisModule_ReplyWithError(ctx, response.error_msg.c_str());
+    if (!response.ok) return ValkeyModule_ReplyWithError(ctx, response.error_msg.c_str());
     if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
-      return RedisModule_ReplyWithError(ctx, "ERR query timeout");
+      return ValkeyModule_ReplyWithError(ctx, "ERR query timeout");
     }
     for (auto& hit : response.items) result_ids.push_back(std::move(hit.doc_id));
     clock_gettime(CLOCK_MONOTONIC, &t_eval);
@@ -3497,7 +3497,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     if (parsed.has_knn) {
       std::vector<float> qvec;
       if (const auto* err = DecodeKnnQuery(entry.spec, parsed, params, qvec)) {
-        return RedisModule_ReplyWithError(ctx, err);
+        return ValkeyModule_ReplyWithError(ctx, err);
       }
       hits = RunKnnQuery(entry, parsed, qopts, params, qvec, eval_error);
       for (const auto& h : hits) result_ids.push_back(h.doc_id);
@@ -3508,10 +3508,10 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
           &params, &entry.vector_indices, &entry.synonyms);
     }
     if (!eval_error.empty()) {
-      return RedisModule_ReplyWithError(ctx, eval_error.c_str());
+      return ValkeyModule_ReplyWithError(ctx, eval_error.c_str());
     }
     if (qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
-      return RedisModule_ReplyWithError(ctx, "ERR query timeout");
+      return ValkeyModule_ReplyWithError(ctx, "ERR query timeout");
     }
     clock_gettime(CLOCK_MONOTONIC, &t_eval);
     std::vector<std::unordered_map<std::string, std::string>> rows;
@@ -3525,7 +3525,7 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       }
     }
     if (!gemini_search::ExecuteAggPipelineStages(rows, agg_stages, qopts.deadline_ms, agg_error)) {
-      return RedisModule_ReplyWithError(ctx, agg_error.c_str());
+      return ValkeyModule_ReplyWithError(ctx, agg_error.c_str());
     }
     clock_gettime(CLOCK_MONOTONIC, &t_pipe);
     clock_gettime(CLOCK_MONOTONIC, &t_end);
@@ -3535,35 +3535,35 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     double pipe_us = ElapsedUs(t_eval, t_pipe);
     double total_us = ElapsedUs(t_start, t_end);
 
-    RedisModule_ReplyWithArray(ctx, 2);
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(rows.size()));
+    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(rows.size()));
     auto list_fields = gemini_search::ListOutputFields(agg_stages);
     for (const auto& row : rows) {
       std::vector<std::string> keys;
       keys.reserve(row.size());
       for (const auto& [k, v] : row) keys.push_back(k);
       std::sort(keys.begin(), keys.end());
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
+      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
       for (const auto& k : keys) {
-        RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
         ReplyAggFieldValue(ctx, row.at(k), list_fields.count(k));
       }
     }
 
-    RedisModule_ReplyWithArray(ctx, 12);
-    RedisModule_ReplyWithSimpleString(ctx, "parse_time_us");
-    RedisModule_ReplyWithCString(ctx, std::to_string(parse_us).c_str());
-    RedisModule_ReplyWithSimpleString(ctx, "eval_time_us");
-    RedisModule_ReplyWithCString(ctx, std::to_string(eval_us).c_str());
-    RedisModule_ReplyWithSimpleString(ctx, "pipeline_time_us");
-    RedisModule_ReplyWithCString(ctx, std::to_string(pipe_us).c_str());
-    RedisModule_ReplyWithSimpleString(ctx, "total_time_us");
-    RedisModule_ReplyWithCString(ctx, std::to_string(total_us).c_str());
-    RedisModule_ReplyWithSimpleString(ctx, "total_docs");
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(entry.doc_store.Size()));
-    RedisModule_ReplyWithSimpleString(ctx, "result_count");
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, 12);
+    ValkeyModule_ReplyWithSimpleString(ctx, "parse_time_us");
+    ValkeyModule_ReplyWithCString(ctx, std::to_string(parse_us).c_str());
+    ValkeyModule_ReplyWithSimpleString(ctx, "eval_time_us");
+    ValkeyModule_ReplyWithCString(ctx, std::to_string(eval_us).c_str());
+    ValkeyModule_ReplyWithSimpleString(ctx, "pipeline_time_us");
+    ValkeyModule_ReplyWithCString(ctx, std::to_string(pipe_us).c_str());
+    ValkeyModule_ReplyWithSimpleString(ctx, "total_time_us");
+    ValkeyModule_ReplyWithCString(ctx, std::to_string(total_us).c_str());
+    ValkeyModule_ReplyWithSimpleString(ctx, "total_docs");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(entry.doc_store.Size()));
+    ValkeyModule_ReplyWithSimpleString(ctx, "result_count");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
+    return VALKEYMODULE_OK;
   }
 
   if (sopts.has_limit) {
@@ -3576,28 +3576,28 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   double total_us = ElapsedUs(t_start, t_end);
 
   // Reply: [results, profile_info]
-  RedisModule_ReplyWithArray(ctx, 2);
+  ValkeyModule_ReplyWithArray(ctx, 2);
 
   // Results
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(result_ids.size()));
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(result_ids.size()));
   for (auto& rid : result_ids) {
-    RedisModule_ReplyWithStringBuffer(ctx, rid.data(), rid.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, rid.data(), rid.size());
   }
 
   // Profile info
-  RedisModule_ReplyWithArray(ctx, 10);
-  RedisModule_ReplyWithSimpleString(ctx, "parse_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(parse_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "eval_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(eval_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "total_time_us");
-  RedisModule_ReplyWithCString(ctx, std::to_string(total_us).c_str());
-  RedisModule_ReplyWithSimpleString(ctx, "total_docs");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(entry.doc_store.Size()));
-  RedisModule_ReplyWithSimpleString(ctx, "result_count");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(result_ids.size()));
+  ValkeyModule_ReplyWithArray(ctx, 10);
+  ValkeyModule_ReplyWithSimpleString(ctx, "parse_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(parse_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "eval_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(eval_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "total_time_us");
+  ValkeyModule_ReplyWithCString(ctx, std::to_string(total_us).c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "total_docs");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(entry.doc_store.Size()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "result_count");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(result_ids.size()));
 
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // FT.HYBRID <index>
@@ -3610,14 +3610,14 @@ int FtProfileCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 //   [LIMIT <offset> <num>]
 //   [WITHSCORES] [EXPLAINSCORE] [NOCONTENT] [WITHPAYLOADS]
 //   [TIMEOUT <ms>] [DIALECT <d>]
-int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 5) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 5) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
   auto entry_ptr = GetIndexEntryShared(idx_str);
   if (!entry_ptr) {
-    return RedisModule_ReplyWithError(ctx, "ERR index not found");
+    return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
   }
   auto& entry = *entry_ptr;
 
@@ -3639,11 +3639,11 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       gemini_search::ClusterManager::Instance().IsClusterScatterEnabled());
   std::unordered_map<std::string, std::string> params;
 
-  auto ParseLongArg = [](RedisModuleString* arg, long long& out) -> bool {
-    return RedisModule_StringToLongLong(arg, &out) == REDISMODULE_OK;
+  auto ParseLongArg = [](ValkeyModuleString* arg, long long& out) -> bool {
+    return ValkeyModule_StringToLongLong(arg, &out) == VALKEYMODULE_OK;
   };
-  auto ParseDoubleArg = [](RedisModuleString* arg, double& out) -> bool {
-    return RedisModule_StringToDouble(arg, &out) == REDISMODULE_OK && std::isfinite(out);
+  auto ParseDoubleArg = [](ValkeyModuleString* arg, double& out) -> bool {
+    return ValkeyModule_StringToDouble(arg, &out) == VALKEYMODULE_OK && std::isfinite(out);
   };
 
   int i = 2;
@@ -3651,7 +3651,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     auto kw = ArgView(argv[i]);
     if (MatchArg(kw, "SEARCH")) {
       if (i + 1 >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR SEARCH requires a query");
+        return ValkeyModule_ReplyWithError(ctx, "ERR SEARCH requires a query");
       }
       has_search = true;
       text_query = std::string(ArgView(argv[i + 1]));
@@ -3660,7 +3660,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         auto sub = ArgView(argv[i]);
         if (MatchArg(sub, "SCORER")) {
           if (i + 1 >= argc) {
-            return RedisModule_ReplyWithError(ctx, "ERR SCORER requires a name");
+            return ValkeyModule_ReplyWithError(ctx, "ERR SCORER requires a name");
           }
           auto sname = ArgView(argv[i + 1]);
           if (MatchArg(sname, "BM25") || MatchArg(sname, "BM25STD")) {
@@ -3679,16 +3679,16 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
             opts.scorer = ScorerType::kDocScore;
             opts.scorer_name = "DOCSCORE";
           } else {
-            return RedisModule_ReplyWithError(ctx, "ERR unknown SCORER");
+            return ValkeyModule_ReplyWithError(ctx, "ERR unknown SCORER");
           }
           i += 2;
         } else if (MatchArg(sub, "TEXT_LIMIT")) {
           if (i + 1 >= argc) {
-            return RedisModule_ReplyWithError(ctx, "ERR TEXT_LIMIT requires a value");
+            return ValkeyModule_ReplyWithError(ctx, "ERR TEXT_LIMIT requires a value");
           }
           long long tl = 0;
           if (!ParseLongArg(argv[i + 1], tl) || tl <= 0) {
-            return RedisModule_ReplyWithError(ctx, "ERR TEXT_LIMIT must be a positive integer");
+            return ValkeyModule_ReplyWithError(ctx, "ERR TEXT_LIMIT must be a positive integer");
           }
           text_limit = tl;
           i += 2;
@@ -3698,13 +3698,13 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
     } else if (MatchArg(kw, "VSIM")) {
       if (i + 2 >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR VSIM requires @field $param");
+        return ValkeyModule_ReplyWithError(ctx, "ERR VSIM requires @field $param");
       }
       std::string f(ArgView(argv[i + 1]));
       std::string p(ArgView(argv[i + 2]));
       if (!f.empty() && f[0] == '@') f = f.substr(1);
       if (f.empty() || p.size() < 2 || p[0] != '$') {
-        return RedisModule_ReplyWithError(ctx, "ERR VSIM requires @field and $param");
+        return ValkeyModule_ReplyWithError(ctx, "ERR VSIM requires @field and $param");
       }
       has_vsim = true;
       vec_field = std::move(f);
@@ -3713,37 +3713,37 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       while (i < argc) {
         auto sub = ArgView(argv[i]);
         if (MatchArg(sub, "KNN")) {
-          if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR KNN requires k");
+          if (i + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR KNN requires k");
           long long k = 0;
           if (!ParseLongArg(argv[i + 1], k) || k <= 0) {
-            return RedisModule_ReplyWithError(ctx, "ERR KNN k must be a positive integer");
+            return ValkeyModule_ReplyWithError(ctx, "ERR KNN k must be a positive integer");
           }
           knn_k = static_cast<size_t>(k);
           i += 2;
         } else if (MatchArg(sub, "EF_RUNTIME")) {
           if (i + 1 >= argc) {
-            return RedisModule_ReplyWithError(ctx, "ERR EF_RUNTIME requires a value");
+            return ValkeyModule_ReplyWithError(ctx, "ERR EF_RUNTIME requires a value");
           }
           long long ef = 0;
           if (!ParseLongArg(argv[i + 1], ef) || ef <= 0) {
-            return RedisModule_ReplyWithError(ctx, "ERR EF_RUNTIME must be a positive integer");
+            return ValkeyModule_ReplyWithError(ctx, "ERR EF_RUNTIME must be a positive integer");
           }
           ef_runtime = static_cast<size_t>(ef);
           i += 2;
         } else if (MatchArg(sub, "OVERSAMPLE")) {
           if (i + 1 >= argc) {
-            return RedisModule_ReplyWithError(ctx, "ERR OVERSAMPLE requires a value");
+            return ValkeyModule_ReplyWithError(ctx, "ERR OVERSAMPLE requires a value");
           }
           long long os = 0;
           if (!ParseLongArg(argv[i + 1], os) || os <= 0 || os > 1024) {
-            return RedisModule_ReplyWithError(
+            return ValkeyModule_ReplyWithError(
                 ctx, "ERR OVERSAMPLE must be a positive integer (<= 1024)");
           }
           oversample = static_cast<size_t>(os);
           i += 2;
         } else if (MatchArg(sub, "FILTER")) {
           if (i + 1 >= argc) {
-            return RedisModule_ReplyWithError(ctx, "ERR VSIM FILTER requires a query");
+            return ValkeyModule_ReplyWithError(ctx, "ERR VSIM FILTER requires a query");
           }
           vec_filter_query = std::string(ArgView(argv[i + 1]));
           i += 2;
@@ -3753,7 +3753,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
     } else if (MatchArg(kw, "COMBINE")) {
       if (i + 1 >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR COMBINE requires RRF or LINEAR");
+        return ValkeyModule_ReplyWithError(ctx, "ERR COMBINE requires RRF or LINEAR");
       }
       auto method_s = ArgView(argv[i + 1]);
       i += 2;
@@ -3763,31 +3763,31 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
           auto sub = ArgView(argv[i]);
           if (MatchArg(sub, "CONSTANT")) {
             if (i + 1 >= argc) {
-              return RedisModule_ReplyWithError(ctx, "ERR CONSTANT requires a value");
+              return ValkeyModule_ReplyWithError(ctx, "ERR CONSTANT requires a value");
             }
             double v = 0.0;
             if (!ParseDoubleArg(argv[i + 1], v) || v <= 0.0) {
-              return RedisModule_ReplyWithError(ctx, "ERR CONSTANT must be a positive number");
+              return ValkeyModule_ReplyWithError(ctx, "ERR CONSTANT must be a positive number");
             }
             hcfg.rrf_k = v;
             i += 2;
           } else if (MatchArg(sub, "TEXT_WEIGHT")) {
             if (i + 1 >= argc) {
-              return RedisModule_ReplyWithError(ctx, "ERR TEXT_WEIGHT requires a value");
+              return ValkeyModule_ReplyWithError(ctx, "ERR TEXT_WEIGHT requires a value");
             }
             double v = 0.0;
             if (!ParseDoubleArg(argv[i + 1], v) || v < 0.0) {
-              return RedisModule_ReplyWithError(ctx, "ERR TEXT_WEIGHT must be non-negative");
+              return ValkeyModule_ReplyWithError(ctx, "ERR TEXT_WEIGHT must be non-negative");
             }
             hcfg.text_weight = v;
             i += 2;
           } else if (MatchArg(sub, "VECTOR_WEIGHT")) {
             if (i + 1 >= argc) {
-              return RedisModule_ReplyWithError(ctx, "ERR VECTOR_WEIGHT requires a value");
+              return ValkeyModule_ReplyWithError(ctx, "ERR VECTOR_WEIGHT requires a value");
             }
             double v = 0.0;
             if (!ParseDoubleArg(argv[i + 1], v) || v < 0.0) {
-              return RedisModule_ReplyWithError(ctx, "ERR VECTOR_WEIGHT must be non-negative");
+              return ValkeyModule_ReplyWithError(ctx, "ERR VECTOR_WEIGHT must be non-negative");
             }
             hcfg.vector_weight = v;
             i += 2;
@@ -3799,28 +3799,28 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         hcfg.method = FusionMethod::kLinear;
         if (i < argc && MatchArg(ArgView(argv[i]), "ALPHA")) {
           if (i + 1 >= argc) {
-            return RedisModule_ReplyWithError(ctx, "ERR ALPHA requires a value");
+            return ValkeyModule_ReplyWithError(ctx, "ERR ALPHA requires a value");
           }
           double a = 0.0;
           if (!ParseDoubleArg(argv[i + 1], a) || a < 0.0 || a > 1.0) {
-            return RedisModule_ReplyWithError(ctx, "ERR ALPHA must be in [0, 1]");
+            return ValkeyModule_ReplyWithError(ctx, "ERR ALPHA must be in [0, 1]");
           }
           hcfg.alpha = a;
           i += 2;
         }
       } else {
-        return RedisModule_ReplyWithError(ctx, "ERR COMBINE expects RRF or LINEAR");
+        return ValkeyModule_ReplyWithError(ctx, "ERR COMBINE expects RRF or LINEAR");
       }
     } else if (MatchArg(kw, "PARAMS")) {
       i++;
-      if (i >= argc) return RedisModule_ReplyWithError(ctx, "ERR PARAMS requires count");
+      if (i >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR PARAMS requires count");
       long long pcount = 0;
       if (!ParseLongArg(argv[i++], pcount) || pcount < 0 || pcount % 2 != 0) {
-        return RedisModule_ReplyWithError(ctx, "ERR PARAMS count must be a non-negative even integer");
+        return ValkeyModule_ReplyWithError(ctx, "ERR PARAMS count must be a non-negative even integer");
       }
       for (long long p = 0; p < pcount / 2; p++) {
         if (i + 1 >= argc) {
-          return RedisModule_ReplyWithError(ctx, "ERR not enough PARAMS values");
+          return ValkeyModule_ReplyWithError(ctx, "ERR not enough PARAMS values");
         }
         std::string pname(ArgView(argv[i]));
         std::string pval = ArgStr(argv[i + 1]);
@@ -3829,14 +3829,14 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
     } else if (MatchArg(kw, "RETURN")) {
       i++;
-      if (i >= argc) return RedisModule_ReplyWithError(ctx, "ERR RETURN requires count");
+      if (i >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR RETURN requires count");
       long long rcount = 0;
       if (!ParseLongArg(argv[i++], rcount) || rcount < 0) {
-        return RedisModule_ReplyWithError(ctx, "ERR RETURN count must be a non-negative integer");
+        return ValkeyModule_ReplyWithError(ctx, "ERR RETURN count must be a non-negative integer");
       }
       opts.has_return = true;
       for (long long r = 0; r < rcount; ) {
-        if (i >= argc) return RedisModule_ReplyWithError(ctx, "ERR not enough RETURN fields");
+        if (i >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR not enough RETURN fields");
         std::string fname(ArgView(argv[i++]));
         r++;
         if (r + 2 <= rcount && i + 1 < argc && MatchArg(ArgView(argv[i]), "AS")) {
@@ -3848,12 +3848,12 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
     } else if (MatchArg(kw, "LIMIT")) {
       if (i + 2 >= argc) {
-        return RedisModule_ReplyWithError(ctx, "ERR LIMIT requires offset and count");
+        return ValkeyModule_ReplyWithError(ctx, "ERR LIMIT requires offset and count");
       }
       long long off = 0;
       long long cnt = 0;
       if (!ParseLongArg(argv[i + 1], off) || !ParseLongArg(argv[i + 2], cnt) || off < 0 || cnt < 0) {
-        return RedisModule_ReplyWithError(ctx, "ERR LIMIT offset and count must be non-negative integers");
+        return ValkeyModule_ReplyWithError(ctx, "ERR LIMIT offset and count must be non-negative integers");
       }
       opts.limit_offset = off;
       opts.limit_count = cnt;
@@ -3872,32 +3872,32 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       opts.withpayloads = true;
       i++;
     } else if (MatchArg(kw, "TIMEOUT")) {
-      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR TIMEOUT requires value");
+      if (i + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR TIMEOUT requires value");
       long long tms = 0;
       if (!ParseLongArg(argv[i + 1], tms) || tms < 0) {
-        return RedisModule_ReplyWithError(ctx, "ERR TIMEOUT must be a non-negative integer");
+        return ValkeyModule_ReplyWithError(ctx, "ERR TIMEOUT must be a non-negative integer");
       }
       opts.timeout_ms = tms;
       i += 2;
     } else if (MatchArg(kw, "DIALECT")) {
-      if (i + 1 >= argc) return RedisModule_ReplyWithError(ctx, "ERR DIALECT requires value");
+      if (i + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR DIALECT requires value");
       long long dia = 2;
       if (!ParseLongArg(argv[i + 1], dia) || dia < 1 || dia > 4) {
-        return RedisModule_ReplyWithError(ctx, "ERR DIALECT must be an integer between 1 and 4");
+        return ValkeyModule_ReplyWithError(ctx, "ERR DIALECT must be an integer between 1 and 4");
       }
       opts.dialect = static_cast<int>(dia);
       opts.has_dialect = true;
       i += 2;
     } else {
-      return RedisModule_ReplyWithError(ctx, "ERR unknown FT.HYBRID option");
+      return ValkeyModule_ReplyWithError(ctx, "ERR unknown FT.HYBRID option");
     }
   }
 
   if (knn_k > GetMaxSearchResults()) {
-    return RedisModule_ReplyWithError(ctx, "ERR KNN k exceeds MAXSEARCHRESULTS");
+    return ValkeyModule_ReplyWithError(ctx, "ERR KNN k exceeds MAXSEARCHRESULTS");
   }
   if (!has_search || !has_vsim) {
-    return RedisModule_ReplyWithError(ctx, "ERR FT.HYBRID requires both SEARCH and VSIM clauses");
+    return ValkeyModule_ReplyWithError(ctx, "ERR FT.HYBRID requires both SEARCH and VSIM clauses");
   }
 
   TouchIndex(entry);
@@ -3927,17 +3927,17 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
     // 1. Validate Vector branch upfront
     const auto* fspec = entry.spec.FindField(vec_field);
-    if (!fspec) return RedisModule_ReplyWithError(ctx, "ERR VSIM field not in schema");
+    if (!fspec) return ValkeyModule_ReplyWithError(ctx, "ERR VSIM field not in schema");
     if (fspec->type != FieldType::kVector) {
-      return RedisModule_ReplyWithError(ctx, "ERR VSIM field is not a VECTOR field");
+      return ValkeyModule_ReplyWithError(ctx, "ERR VSIM field is not a VECTOR field");
     }
     auto pit = params.find(vec_param);
     if (pit == params.end()) {
-      return RedisModule_ReplyWithError(ctx, "ERR VSIM param not found in PARAMS");
+      return ValkeyModule_ReplyWithError(ctx, "ERR VSIM param not found in PARAMS");
     }
     if (!DecodeVectorBlob(pit->second, fspec->vector_params.dim,
                           fspec->vector_params.data_type, qvec)) {
-      return RedisModule_ReplyWithError(ctx, "ERR query vector dimension mismatch");
+      return ValkeyModule_ReplyWithError(ctx, "ERR query vector dimension mismatch");
     }
     doc_count = entry.doc_store.Size();
   }
@@ -3952,14 +3952,14 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (has_vec_filter) {
     std::string ferr;
     if (!ParseQuery(vec_filter_query, fpq, ferr, qopts)) {
-      return RedisModule_ReplyWithError(ctx, ferr.c_str());
+      return ValkeyModule_ReplyWithError(ctx, ferr.c_str());
     }
   }
 
   ParsedQuery tpq;
   std::string terr;
   if (!ParseQuery(text_query, tpq, terr, qopts)) {
-    return RedisModule_ReplyWithError(ctx, terr.c_str());
+    return ValkeyModule_ReplyWithError(ctx, terr.c_str());
   }
   qopts.params = nullptr;
 
@@ -3967,18 +3967,18 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (gemini_search::ClusterManager::Instance().IsClusterScatterEnabled()) {
     size_t max_scatter = GetClusterMaxScatterLimit();
     if (knn_k > max_scatter) {
-      return RedisModule_ReplyWithError(
+      return ValkeyModule_ReplyWithError(
           ctx, "ERR VSIM KNN exceeds CLUSTER_MAX_SCATTER_LIMIT");
     }
     if (text_limit > 0 && static_cast<uint64_t>(text_limit) > max_scatter) {
-      return RedisModule_ReplyWithError(
+      return ValkeyModule_ReplyWithError(
           ctx, "ERR TEXT_LIMIT exceeds CLUSTER_MAX_SCATTER_LIMIT");
     }
     if (opts.has_limit) {
       uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
       uint64_t cnt_u = static_cast<uint64_t>(opts.limit_count);
       if (off_u > max_scatter || cnt_u > max_scatter - off_u) {
-        return RedisModule_ReplyWithError(
+        return ValkeyModule_ReplyWithError(
             ctx, "ERR LIMIT offset+count exceeds CLUSTER_MAX_SCATTER_LIMIT");
       }
     }
@@ -4038,7 +4038,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     };
     struct AsyncHybridContext {
       std::mutex mu;
-      RedisModuleBlockedClient* bc = nullptr;
+      ValkeyModuleBlockedClient* bc = nullptr;
       bool cancelled = false;
       std::string error;
       bool count_only = false;
@@ -4048,152 +4048,152 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     };
     static BlockedClientRegistry<AsyncHybridContext> s_hybrid_reg;
 
-    auto ReplyCb = [](RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) -> int {
+    auto ReplyCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
       auto* holder = static_cast<std::shared_ptr<AsyncHybridContext>*>(
-          RedisModule_GetBlockedClientPrivateData(c));
+          ValkeyModule_GetBlockedClientPrivateData(c));
       if (!holder || !(*holder)) {
-        return RedisModule_ReplyWithError(c, "ERR async hybrid query internal error");
+        return ValkeyModule_ReplyWithError(c, "ERR async hybrid query internal error");
       }
       auto& r = *(*holder);
       if (!r.error.empty()) {
         if (IsOnTimeoutReturn() && r.error.find("timeout") != std::string::npos) {
           if (IsResp3Client(c)) {
-            RedisModule_ReplyWithMap(c, 3);
-            RedisModule_ReplyWithSimpleString(c, "total_results");
-            RedisModule_ReplyWithLongLong(c, 0);
-            RedisModule_ReplyWithSimpleString(c, "results");
-            RedisModule_ReplyWithArray(c, 0);
-            RedisModule_ReplyWithSimpleString(c, "warning");
-            RedisModule_ReplyWithArray(c, 0);
+            ValkeyModule_ReplyWithMap(c, 3);
+            ValkeyModule_ReplyWithSimpleString(c, "total_results");
+            ValkeyModule_ReplyWithLongLong(c, 0);
+            ValkeyModule_ReplyWithSimpleString(c, "results");
+            ValkeyModule_ReplyWithArray(c, 0);
+            ValkeyModule_ReplyWithSimpleString(c, "warning");
+            ValkeyModule_ReplyWithArray(c, 0);
           } else {
-            RedisModule_ReplyWithArray(c, 1);
-            RedisModule_ReplyWithLongLong(c, 0);
+            ValkeyModule_ReplyWithArray(c, 1);
+            ValkeyModule_ReplyWithLongLong(c, 0);
           }
-          return REDISMODULE_OK;
+          return VALKEYMODULE_OK;
         }
-        return RedisModule_ReplyWithError(c, r.error.c_str());
+        return ValkeyModule_ReplyWithError(c, r.error.c_str());
       }
       if (r.count_only) {
         if (IsResp3Client(c)) {
-          RedisModule_ReplyWithMap(c, 3);
-          RedisModule_ReplyWithSimpleString(c, "total_results");
-          RedisModule_ReplyWithLongLong(c, r.total_count);
-          RedisModule_ReplyWithSimpleString(c, "results");
-          RedisModule_ReplyWithArray(c, 0);
-          RedisModule_ReplyWithSimpleString(c, "warning");
-          RedisModule_ReplyWithArray(c, 0);
+          ValkeyModule_ReplyWithMap(c, 3);
+          ValkeyModule_ReplyWithSimpleString(c, "total_results");
+          ValkeyModule_ReplyWithLongLong(c, r.total_count);
+          ValkeyModule_ReplyWithSimpleString(c, "results");
+          ValkeyModule_ReplyWithArray(c, 0);
+          ValkeyModule_ReplyWithSimpleString(c, "warning");
+          ValkeyModule_ReplyWithArray(c, 0);
         } else {
-          RedisModule_ReplyWithArray(c, 1);
-          RedisModule_ReplyWithLongLong(c, r.total_count);
+          ValkeyModule_ReplyWithArray(c, 1);
+          ValkeyModule_ReplyWithLongLong(c, r.total_count);
         }
-        return REDISMODULE_OK;
+        return VALKEYMODULE_OK;
       }
       long returned = static_cast<long>(r.rows.size());
       if (IsResp3Client(c)) {
-        RedisModule_ReplyWithMap(c, 3);
-        RedisModule_ReplyWithSimpleString(c, "total_results");
-        RedisModule_ReplyWithLongLong(c, r.total_count);
-        RedisModule_ReplyWithSimpleString(c, "results");
-        RedisModule_ReplyWithArray(c, returned);
+        ValkeyModule_ReplyWithMap(c, 3);
+        ValkeyModule_ReplyWithSimpleString(c, "total_results");
+        ValkeyModule_ReplyWithLongLong(c, r.total_count);
+        ValkeyModule_ReplyWithSimpleString(c, "results");
+        ValkeyModule_ReplyWithArray(c, returned);
         for (const auto& row : r.rows) {
           long doc_pairs = 1 + (r.opts.withpayloads ? 1 : 0) + (r.opts.nocontent ? 0 : 1);
-          RedisModule_ReplyWithMap(c, doc_pairs);
-          RedisModule_ReplyWithSimpleString(c, "id");
-          RedisModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
+          ValkeyModule_ReplyWithMap(c, doc_pairs);
+          ValkeyModule_ReplyWithSimpleString(c, "id");
+          ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
           if (r.opts.withpayloads) {
-            RedisModule_ReplyWithSimpleString(c, "payload");
+            ValkeyModule_ReplyWithSimpleString(c, "payload");
             if (row.has_payload) {
-              RedisModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
+              ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
             } else {
-              RedisModule_ReplyWithNull(c);
+              ValkeyModule_ReplyWithNull(c);
             }
           }
           if (!r.opts.nocontent) {
             long extra = r.opts.withscores ? (r.opts.explainscore ? 2 : 1) : 0;
-            RedisModule_ReplyWithSimpleString(c, "extra_attributes");
-            RedisModule_ReplyWithMap(c, static_cast<long>(row.fields.size()) + extra);
+            ValkeyModule_ReplyWithSimpleString(c, "extra_attributes");
+            ValkeyModule_ReplyWithMap(c, static_cast<long>(row.fields.size()) + extra);
             if (r.opts.withscores) {
-              RedisModule_ReplyWithCString(c, "__hybrid_score");
-              RedisModule_ReplyWithCString(c, row.score_str.c_str());
+              ValkeyModule_ReplyWithCString(c, "__hybrid_score");
+              ValkeyModule_ReplyWithCString(c, row.score_str.c_str());
               if (r.opts.explainscore) {
-                RedisModule_ReplyWithCString(c, "__score_explanation");
-                RedisModule_ReplyWithCString(c, row.explanation.c_str());
+                ValkeyModule_ReplyWithCString(c, "__score_explanation");
+                ValkeyModule_ReplyWithCString(c, row.explanation.c_str());
               }
             }
             for (const auto& [k, v] : row.fields) {
-              RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
-              RedisModule_ReplyWithStringBuffer(c, v.data(), v.size());
+              ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
+              ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
             }
           }
         }
-        RedisModule_ReplyWithSimpleString(c, "warning");
-        RedisModule_ReplyWithArray(c, 0);
-        return REDISMODULE_OK;
+        ValkeyModule_ReplyWithSimpleString(c, "warning");
+        ValkeyModule_ReplyWithArray(c, 0);
+        return VALKEYMODULE_OK;
       }
       long mult = 1 + (r.opts.withpayloads ? 1 : 0) + (r.opts.nocontent ? 0 : 1);
-      RedisModule_ReplyWithArray(c, 1 + returned * mult);
-      RedisModule_ReplyWithLongLong(c, r.total_count);
+      ValkeyModule_ReplyWithArray(c, 1 + returned * mult);
+      ValkeyModule_ReplyWithLongLong(c, r.total_count);
       for (const auto& row : r.rows) {
-        RedisModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
+        ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
         if (r.opts.withpayloads) {
           if (row.has_payload) {
-            RedisModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
+            ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
           } else {
-            RedisModule_ReplyWithNull(c);
+            ValkeyModule_ReplyWithNull(c);
           }
         }
         if (!r.opts.nocontent) {
           long extra = r.opts.withscores ? (r.opts.explainscore ? 4 : 2) : 0;
-          RedisModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2 + extra);
+          ValkeyModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2 + extra);
           if (r.opts.withscores) {
-            RedisModule_ReplyWithCString(c, "__hybrid_score");
-            RedisModule_ReplyWithCString(c, row.score_str.c_str());
+            ValkeyModule_ReplyWithCString(c, "__hybrid_score");
+            ValkeyModule_ReplyWithCString(c, row.score_str.c_str());
             if (r.opts.explainscore) {
-              RedisModule_ReplyWithCString(c, "__score_explanation");
-              RedisModule_ReplyWithCString(c, row.explanation.c_str());
+              ValkeyModule_ReplyWithCString(c, "__score_explanation");
+              ValkeyModule_ReplyWithCString(c, row.explanation.c_str());
             }
           }
           for (const auto& [k, v] : row.fields) {
-            RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
-            RedisModule_ReplyWithStringBuffer(c, v.data(), v.size());
+            ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
+            ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
           }
         }
       }
-      return REDISMODULE_OK;
+      return VALKEYMODULE_OK;
     };
-    auto TimeoutCb = [](RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) -> int {
+    auto TimeoutCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
       if (IsOnTimeoutReturn()) {
         if (IsResp3Client(c)) {
-          RedisModule_ReplyWithMap(c, 3);
-          RedisModule_ReplyWithSimpleString(c, "total_results");
-          RedisModule_ReplyWithLongLong(c, 0);
-          RedisModule_ReplyWithSimpleString(c, "results");
-          RedisModule_ReplyWithArray(c, 0);
-          RedisModule_ReplyWithSimpleString(c, "warning");
-          RedisModule_ReplyWithArray(c, 0);
+          ValkeyModule_ReplyWithMap(c, 3);
+          ValkeyModule_ReplyWithSimpleString(c, "total_results");
+          ValkeyModule_ReplyWithLongLong(c, 0);
+          ValkeyModule_ReplyWithSimpleString(c, "results");
+          ValkeyModule_ReplyWithArray(c, 0);
+          ValkeyModule_ReplyWithSimpleString(c, "warning");
+          ValkeyModule_ReplyWithArray(c, 0);
         } else {
-          RedisModule_ReplyWithArray(c, 1);
-          RedisModule_ReplyWithLongLong(c, 0);
+          ValkeyModule_ReplyWithArray(c, 1);
+          ValkeyModule_ReplyWithLongLong(c, 0);
         }
-        return REDISMODULE_OK;
+        return VALKEYMODULE_OK;
       }
-      return RedisModule_ReplyWithError(c, "ERR query timed out");
+      return ValkeyModule_ReplyWithError(c, "ERR query timed out");
     };
-    auto FreeCb = [](RedisModuleCtx* /*c*/, void* priv) {
+    auto FreeCb = [](ValkeyModuleCtx* /*c*/, void* priv) {
       delete static_cast<std::shared_ptr<AsyncHybridContext>*>(priv);
     };
-    auto DiscCb = [](RedisModuleCtx* /*c*/, RedisModuleBlockedClient* bc) {
+    auto DiscCb = [](ValkeyModuleCtx* /*c*/, ValkeyModuleBlockedClient* bc) {
       s_hybrid_reg.OnDisconnect(bc);
     };
 
-    RedisModuleBlockedClient* bc =
-        RedisModule_BlockClient(ctx, ReplyCb, TimeoutCb, FreeCb, 0);
-    if (!bc) return RedisModule_ReplyWithError(ctx, "ERR failed to block client for async hybrid");
+    ValkeyModuleBlockedClient* bc =
+        ValkeyModule_BlockClient(ctx, ReplyCb, TimeoutCb, FreeCb, 0);
+    if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for async hybrid");
     auto hctx = std::make_shared<AsyncHybridContext>();
     hctx->bc = bc;
     hctx->opts = opts;
     s_hybrid_reg.Register(bc, hctx);
-    RedisModule_SetDisconnectCallback(bc, DiscCb);
+    ValkeyModule_SetDisconnectCallback(bc, DiscCb);
 
     GetSearchExecutor().Submit(
         [hctx, bc, idx_str, entry_ptr, vec_field = std::move(vec_field), qvec = std::move(qvec),
@@ -4324,7 +4324,7 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
           }
           s_hybrid_reg.Unblock(hctx, bc);
         });
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   gemini_search::ScopedQueryDeadline scoped_dl(qopts.deadline_ms);
@@ -4386,18 +4386,18 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   // LIMIT 0 0 fast path
   if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
     if (IsResp3Client(ctx)) {
-      RedisModule_ReplyWithMap(ctx, 3);
-      RedisModule_ReplyWithSimpleString(ctx, "total_results");
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(total_fused));
-      RedisModule_ReplyWithSimpleString(ctx, "results");
-      RedisModule_ReplyWithArray(ctx, 0);
-      RedisModule_ReplyWithSimpleString(ctx, "warning");
-      RedisModule_ReplyWithArray(ctx, 0);
+      ValkeyModule_ReplyWithMap(ctx, 3);
+      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(total_fused));
+      ValkeyModule_ReplyWithSimpleString(ctx, "results");
+      ValkeyModule_ReplyWithArray(ctx, 0);
+      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+      ValkeyModule_ReplyWithArray(ctx, 0);
     } else {
-      RedisModule_ReplyWithArray(ctx, 1);
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(total_fused));
+      ValkeyModule_ReplyWithArray(ctx, 1);
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(total_fused));
     }
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   long long total_hits = static_cast<long long>(total_fused);
@@ -4409,27 +4409,27 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   std::unordered_set<std::string> empty_terms;
   long returned = static_cast<long>(fused.size());
   if (IsResp3Client(ctx)) {
-    RedisModule_ReplyWithMap(ctx, 3);
-    RedisModule_ReplyWithSimpleString(ctx, "total_results");
-    RedisModule_ReplyWithLongLong(ctx, total_hits);
-    RedisModule_ReplyWithSimpleString(ctx, "results");
-    RedisModule_ReplyWithArray(ctx, returned);
+    ValkeyModule_ReplyWithMap(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+    ValkeyModule_ReplyWithLongLong(ctx, total_hits);
+    ValkeyModule_ReplyWithSimpleString(ctx, "results");
+    ValkeyModule_ReplyWithArray(ctx, returned);
     for (const auto& h : fused) {
       long doc_pairs = 1 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
-      RedisModule_ReplyWithMap(ctx, doc_pairs);
-      RedisModule_ReplyWithSimpleString(ctx, "id");
-      RedisModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
+      ValkeyModule_ReplyWithMap(ctx, doc_pairs);
+      ValkeyModule_ReplyWithSimpleString(ctx, "id");
+      ValkeyModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
       const auto* doc = entry.doc_store.Get(h.doc_id);
       if (opts.withpayloads) {
-        RedisModule_ReplyWithSimpleString(ctx, "payload");
+        ValkeyModule_ReplyWithSimpleString(ctx, "payload");
         if (doc && doc->has_payload) {
-          RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
         } else {
-          RedisModule_ReplyWithNull(ctx);
+          ValkeyModule_ReplyWithNull(ctx);
         }
       }
       if (!opts.nocontent) {
-        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
         if (opts.withscores && opts.explainscore) {
           std::string score_str = std::to_string(h.score);
           std::vector<std::string> keys;
@@ -4448,25 +4448,25 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                   : ("LINEAR(alpha=" + std::to_string(hcfg.alpha) +
                      ",text_score=" + std::to_string(h.text_score) +
                      ",vec_dist=" + std::to_string(h.vector_distance) + ")");
-          RedisModule_ReplyWithMap(ctx, static_cast<long>(keys.size()) + 2);
-          RedisModule_ReplyWithCString(ctx, "__hybrid_score");
-          RedisModule_ReplyWithCString(ctx, score_str.c_str());
-          RedisModule_ReplyWithCString(ctx, "__score_explanation");
-          RedisModule_ReplyWithCString(ctx, expl.c_str());
+          ValkeyModule_ReplyWithMap(ctx, static_cast<long>(keys.size()) + 2);
+          ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
+          ValkeyModule_ReplyWithCString(ctx, score_str.c_str());
+          ValkeyModule_ReplyWithCString(ctx, "__score_explanation");
+          ValkeyModule_ReplyWithCString(ctx, expl.c_str());
           for (const auto& k : keys) {
             auto ait = opts.return_aliases.find(k);
             const std::string& out_key =
                 (ait != opts.return_aliases.end()) ? ait->second : k;
-            RedisModule_ReplyWithStringBuffer(ctx, out_key.data(), out_key.size());
+            ValkeyModule_ReplyWithStringBuffer(ctx, out_key.data(), out_key.size());
             if (doc) {
               auto fit = doc->fields.find(k);
               if (fit != doc->fields.end()) {
-                RedisModule_ReplyWithStringBuffer(ctx, fit->second.data(), fit->second.size());
+                ValkeyModule_ReplyWithStringBuffer(ctx, fit->second.data(), fit->second.size());
               } else {
-                RedisModule_ReplyWithCString(ctx, "");
+                ValkeyModule_ReplyWithCString(ctx, "");
               }
             } else {
-              RedisModule_ReplyWithCString(ctx, "");
+              ValkeyModule_ReplyWithCString(ctx, "");
             }
           }
         } else if (opts.withscores) {
@@ -4478,22 +4478,22 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
         }
       }
     }
-    RedisModule_ReplyWithSimpleString(ctx, "warning");
-    RedisModule_ReplyWithArray(ctx, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+    ValkeyModule_ReplyWithArray(ctx, 0);
+    return VALKEYMODULE_OK;
   }
   long multiplier = 1 + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
-  RedisModule_ReplyWithArray(ctx, 1 + returned * multiplier);
-  RedisModule_ReplyWithLongLong(ctx, total_hits);
+  ValkeyModule_ReplyWithArray(ctx, 1 + returned * multiplier);
+  ValkeyModule_ReplyWithLongLong(ctx, total_hits);
 
   for (const auto& h : fused) {
-    RedisModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
     const auto* doc = entry.doc_store.Get(h.doc_id);
     if (opts.withpayloads) {
       if (doc && doc->has_payload) {
-        RedisModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, doc->payload.data(), doc->payload.size());
       } else {
-        RedisModule_ReplyWithNull(ctx);
+        ValkeyModule_ReplyWithNull(ctx);
       }
     }
     if (!opts.nocontent) {
@@ -4519,25 +4519,25 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
                   : ("LINEAR(alpha=" + std::to_string(hcfg.alpha) +
                      ",text_score=" + std::to_string(h.text_score) +
                      ",vec_dist=" + std::to_string(h.vector_distance) + ")");
-          RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2 + 4);
-          RedisModule_ReplyWithCString(ctx, "__hybrid_score");
-          RedisModule_ReplyWithCString(ctx, score_str.c_str());
-          RedisModule_ReplyWithCString(ctx, "__score_explanation");
-          RedisModule_ReplyWithCString(ctx, expl.c_str());
+          ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2 + 4);
+          ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
+          ValkeyModule_ReplyWithCString(ctx, score_str.c_str());
+          ValkeyModule_ReplyWithCString(ctx, "__score_explanation");
+          ValkeyModule_ReplyWithCString(ctx, expl.c_str());
           for (const auto& k : keys) {
             auto ait = opts.return_aliases.find(k);
             const std::string& out_key =
                 (ait != opts.return_aliases.end()) ? ait->second : k;
-            RedisModule_ReplyWithStringBuffer(ctx, out_key.data(), out_key.size());
+            ValkeyModule_ReplyWithStringBuffer(ctx, out_key.data(), out_key.size());
             if (doc) {
               auto fit = doc->fields.find(k);
               if (fit != doc->fields.end()) {
-                RedisModule_ReplyWithStringBuffer(ctx, fit->second.data(), fit->second.size());
+                ValkeyModule_ReplyWithStringBuffer(ctx, fit->second.data(), fit->second.size());
               } else {
-                RedisModule_ReplyWithCString(ctx, "");
+                ValkeyModule_ReplyWithCString(ctx, "");
               }
             } else {
-              RedisModule_ReplyWithCString(ctx, "");
+              ValkeyModule_ReplyWithCString(ctx, "");
             }
           }
         } else {
@@ -4549,6 +4549,6 @@ int FtHybridCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       }
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 

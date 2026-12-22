@@ -1,9 +1,9 @@
-#define REDISMODULE_API
+#define VALKEYMODULE_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 #include "document_store.h"
@@ -23,7 +23,7 @@ extern "C" {
 class SearchRdbTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    InstallMockRedisModuleIO();
+    InstallMockValkeyModuleIO();
     ClearAllGlobalState();
   }
 
@@ -46,12 +46,12 @@ static bool CreateTestIndex(
 
 static void RoundTripAux() {
   MockRdbStream stream;
-  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   ClearAllGlobalState();
   stream.Rewind();
-  ASSERT_EQ(RedisModule_LoadUnsigned(stream.IO()), kSearchAuxEncVer);
+  ASSERT_EQ(ValkeyModule_LoadUnsigned(stream.IO()), kSearchAuxEncVer);
   stream.Rewind();
-  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_OK);
   EXPECT_EQ(stream.read_pos, stream.buf.size());
 }
 
@@ -252,7 +252,7 @@ TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
   GetConfig()["MINSTEMLEN"] = "65";  // Invalid value.
 
   MockRdbStream stream;
-  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   stream.Rewind();
 
   ClearAllGlobalState();
@@ -261,8 +261,8 @@ TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
   EXPECT_TRUE(GetTermDicts().empty());
   EXPECT_EQ(GetConfig()["DEFAULT_DIALECT"], "2");
 
-  EXPECT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB),
-            REDISMODULE_OK);
+  EXPECT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB),
+            VALKEYMODULE_OK);
 
   EXPECT_EQ(GetAliases().size(), 2u);
   EXPECT_EQ(GetAliases()["prod_alias"], "idx_prod");
@@ -289,12 +289,12 @@ TEST_F(SearchRdbTest, AuxCorruptedStreamIsAtomicAndReturnsErr) {
   GetAliases()["keep_me"] = "idx1";
 
   MockRdbStream bad;
-  RedisModule_SaveUnsigned(bad.IO(), kSearchAuxEncVer);
-  RedisModule_SaveUnsigned(bad.IO(), 5);  // claims 5 aliases, but truncated
+  ValkeyModule_SaveUnsigned(bad.IO(), kSearchAuxEncVer);
+  ValkeyModule_SaveUnsigned(bad.IO(), 5);  // claims 5 aliases, but truncated
   bad.Rewind();
 
-  EXPECT_EQ(AuxLoadSearch(bad.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB),
-            REDISMODULE_ERR);
+  EXPECT_EQ(AuxLoadSearch(bad.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB),
+            VALKEYMODULE_ERR);
   // Existing global state untouched
   EXPECT_EQ(GetAliases().size(), 1u);
   EXPECT_EQ(GetAliases()["keep_me"], "idx1");
@@ -302,16 +302,16 @@ TEST_F(SearchRdbTest, AuxCorruptedStreamIsAtomicAndReturnsErr) {
 
 TEST_F(SearchRdbTest, AuxRejectsUnsupportedVersionsWithoutReplacingState) {
   MockRdbStream stream;
-  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   GetAliases()["keep"] = "idx";
   stream.Rewind();
-  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer - 1, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer - 1, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR);
   for (uint64_t version : {0, 1, 2, 3, 4, 5, 7, 999}) {
     MockRdbStream bad;
-    RedisModule_SaveUnsigned(bad.IO(), version);
+    ValkeyModule_SaveUnsigned(bad.IO(), version);
     bad.buf.insert(bad.buf.end(), stream.buf.begin() + bad.buf.size(), stream.buf.end());
     bad.Rewind();
-    EXPECT_EQ(AuxLoadSearch(bad.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+    EXPECT_EQ(AuxLoadSearch(bad.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR);
     EXPECT_EQ(GetAliases().at("keep"), "idx");
   }
 }
@@ -324,9 +324,9 @@ TEST_F(SearchRdbTest, AuxRejectsInvalidSchema) {
     ClearAllGlobalState();
     ASSERT_TRUE(CreateTestIndex(invalid.name, invalid, {}));
     MockRdbStream stream;
-    AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+    AuxSaveSearch(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
     stream.Rewind();
-    EXPECT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+    EXPECT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR);
   };
   spec.fields[0].weight = -1;
   reject(spec);
@@ -351,7 +351,7 @@ TEST_F(SearchRdbTest, QueuedQueryRejectsReplacementFromSnapshot) {
   ASSERT_TRUE(IsCurrentIndex(spec.name, original));
 
   MockRdbStream stream;
-  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   stream.Rewind();
   SearchExecutor worker(1);
   std::promise<void> resume;
@@ -360,7 +360,7 @@ TEST_F(SearchRdbTest, QueuedQueryRejectsReplacementFromSnapshot) {
     barrier.wait();
     EXPECT_FALSE(IsCurrentIndex(name, original));
   });
-  EXPECT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  EXPECT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_OK);
   resume.set_value();
   worker.Shutdown();
   EXPECT_TRUE(IsCurrentIndex(spec.name, GetIndexEntryShared(spec.name)));
@@ -399,14 +399,14 @@ TEST_F(SearchRdbTest, AuxClusterMetadataAndHnswRoundTrip) {
   GetAliases()["ch_alias"] = "cluster_hnsw_idx";
 
   MockRdbStream stream;
-  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   stream.Rewind();
 
   ClearAllGlobalState();
   EXPECT_EQ(GetIndexEntry("cluster_hnsw_idx"), nullptr);
   EXPECT_EQ(GetPersistedSchemaEpoch(), 0u);
 
-  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_OK);
   EXPECT_EQ(GetPersistedSchemaEpoch(), 7777u);
   EXPECT_EQ(GetAliases().count("cluster_hnsw_idx"), 0u);
   EXPECT_EQ(GetAliases()["ch_alias"], "cluster_hnsw_idx");
@@ -438,12 +438,12 @@ TEST_F(SearchRdbTest, ClusterSkipSnapshotPersistsOnlyKnownMembers) {
   ASSERT_TRUE(CreateTestIndex(spec.name, spec, {{"d:new", {{"t", "apple"}}}}));
   GetIndexEntry(spec.name)->pending_members.insert("d:pending");
   MockRdbStream stream;
-  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   ClearAllGlobalState();
   stream.Rewind();
-  EXPECT_EQ(RedisModule_LoadUnsigned(stream.IO()), kSearchAuxEncVer);
+  EXPECT_EQ(ValkeyModule_LoadUnsigned(stream.IO()), kSearchAuxEncVer);
   stream.Rewind();
-  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_OK);
   auto* entry = GetIndexEntry(spec.name);
   ASSERT_NE(entry, nullptr);
   EXPECT_EQ(entry->pending_members, (std::unordered_set<std::string>{"d:new", "d:pending"}));
@@ -474,9 +474,9 @@ TEST_F(SearchRdbTest, StandalonePreservesDeferredJsonInsertsAndUpdates) {
 
   entry->pending_members.insert("outside:prefix");
   MockRdbStream bad;
-  AuxSaveSearch(bad.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(bad.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   bad.Rewind();
-  EXPECT_EQ(AuxLoadSearch(bad.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  EXPECT_EQ(AuxLoadSearch(bad.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR);
   EXPECT_EQ(GetIndexEntry(spec.name), entry);
 }
 
@@ -497,10 +497,10 @@ TEST_F(SearchRdbTest, FlatScanResumesOnlyWhenIncomplete) {
   spec.skip_initial_scan = true;
   ASSERT_TRUE(CreateTestIndex(spec.name, spec, {}));
   MockRdbStream stream;
-  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   ClearAllGlobalState();
   stream.Rewind();
-  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_OK);
   ASSERT_NE(GetIndexEntry("full"), nullptr);
   ASSERT_NE(GetIndexEntry("limited"), nullptr);
   EXPECT_TRUE(GetIndexEntry("full")->bg_indexing);
@@ -540,7 +540,7 @@ TEST_F(SearchRdbTest, AuxStandaloneInlineDocsAndHnswRoundTrip) {
   GetIndexEntry("standalone_aux_idx")->synonyms.Update("g1", {"fast", "quick"});
 
   MockRdbStream stream;
-  AuxSaveSearch(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   stream.Rewind();
 
   // Add a stale index that should be replaced by the authoritative snapshot.
@@ -549,7 +549,7 @@ TEST_F(SearchRdbTest, AuxStandaloneInlineDocsAndHnswRoundTrip) {
   stale_spec.fields = {{"t", FieldType::kTag, {}}};
   ASSERT_TRUE(CreateTestIndex("stale_idx", stale_spec, {}));
 
-  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_OK);
   EXPECT_EQ(GetIndexEntry("stale_idx"), nullptr);
   EXPECT_TRUE(GetPendingClusterRecoveries().empty());
 
@@ -578,7 +578,7 @@ TEST_F(SearchRdbTest, AuxStandaloneInlineDocsAndHnswRoundTrip) {
 TEST_F(SearchRdbTest, AuxStandaloneEmptySnapshotClearsStaleIndices) {
   SetClusterRdbMode(false);
   MockRdbStream empty_stream;
-  AuxSaveSearch(empty_stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(empty_stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   empty_stream.Rewind();
 
   IndexSpec spec;
@@ -587,8 +587,8 @@ TEST_F(SearchRdbTest, AuxStandaloneEmptySnapshotClearsStaleIndices) {
   ASSERT_TRUE(CreateTestIndex("to_be_cleared", spec, {}));
   ASSERT_NE(GetIndexEntry("to_be_cleared"), nullptr);
 
-  ASSERT_EQ(AuxLoadSearch(empty_stream.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB),
-            REDISMODULE_OK);
+  ASSERT_EQ(AuxLoadSearch(empty_stream.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB),
+            VALKEYMODULE_OK);
   EXPECT_EQ(GetIndexEntry("to_be_cleared"), nullptr);
 }
 
@@ -702,14 +702,14 @@ TEST_F(SearchRdbTest, RdbByteByByteTruncationAndBitFlipFuzz) {
   GetIndexEntry("fuzzidx")->synonyms.Update("g1", {"hello", "hi"});
 
   MockRdbStream full;
-  AuxSaveSearch(full.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(full.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   EraseIndexEntry("fuzzidx");
 
   for (size_t cut = 0; cut < full.buf.size(); cut++) {
     MockRdbStream partial;
     partial.buf.assign(full.buf.begin(), full.buf.begin() + static_cast<ptrdiff_t>(cut));
     partial.Rewind();
-    ASSERT_EQ(AuxLoadSearch(partial.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR)
+    ASSERT_EQ(AuxLoadSearch(partial.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR)
         << "cut=" << cut;
     EXPECT_EQ(GetIndexEntry("fuzzidx"), nullptr);
   }
@@ -721,8 +721,8 @@ TEST_F(SearchRdbTest, RdbByteByByteTruncationAndBitFlipFuzz) {
     corrupted.buf[pos] ^= 0xFF;
     corrupted.Rewind();
     ClearAllGlobalState();
-    int rc = AuxLoadSearch(corrupted.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB);
-    if (rc == REDISMODULE_ERR) EXPECT_EQ(GetIndexEntry("fuzzidx"), nullptr);
+    int rc = AuxLoadSearch(corrupted.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB);
+    if (rc == VALKEYMODULE_ERR) EXPECT_EQ(GetIndexEntry("fuzzidx"), nullptr);
   }
 }
 
@@ -915,7 +915,7 @@ TEST_F(SearchRdbTest, ClusterAuxLoadClearsStaleIndicesEvenWhenEmpty) {
   ClearAllGlobalState();
   SetClusterRdbMode(true);
   MockRdbStream empty_cluster_aux;
-  AuxSaveSearch(empty_cluster_aux.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveSearch(empty_cluster_aux.IO(), VALKEYMODULE_AUX_AFTER_RDB);
 
   // 2. Populate a stale index (simulating Replica before PSYNC full resync)
   IndexSpec stale_spec;
@@ -926,7 +926,7 @@ TEST_F(SearchRdbTest, ClusterAuxLoadClearsStaleIndicesEvenWhenEmpty) {
 
   // Loading empty cluster AUX snapshot in cluster mode MUST clear stale indices
   empty_cluster_aux.Rewind();
-  ASSERT_EQ(AuxLoadSearch(empty_cluster_aux.IO(), kSearchEncVer, REDISMODULE_AUX_AFTER_RDB),
-            REDISMODULE_OK);
+  ASSERT_EQ(AuxLoadSearch(empty_cluster_aux.IO(), kSearchEncVer, VALKEYMODULE_AUX_AFTER_RDB),
+            VALKEYMODULE_OK);
   EXPECT_EQ(GetIndexEntry("stale_idx"), nullptr);
 }

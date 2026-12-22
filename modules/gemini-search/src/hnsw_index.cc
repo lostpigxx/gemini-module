@@ -677,7 +677,7 @@ bool HnswIndex::Remove(const std::string& doc_id) {
 
   // Amortized O(1) online tombstone compaction: when >= 50% of slots are tombstones
   // (and total slots >= 256), compact dense vector/graph arrays in O(N) so deleted
-  // vector memory is reclaimed back to RedisModule_Free / jemalloc.
+  // vector memory is reclaimed back to ValkeyModule_Free / jemalloc.
   if (alive_.size() >= 256 && free_slots_.size() * 2 >= alive_.size()) {
     Compact();
   }

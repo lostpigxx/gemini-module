@@ -26,7 +26,7 @@ target_include_directories(gemini_bloom PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(gemini_bloom PRIVATE redis_module_api)
+target_link_libraries(gemini_bloom PRIVATE valkey_module_api)
 
 target_compile_options(gemini_bloom PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions -Wno-c++20-designator
@@ -75,7 +75,7 @@ if(GTest_FOUND)
   target_include_directories(bloom_test_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
-  target_link_libraries(bloom_test_lib PUBLIC redis_module_api)
+  target_link_libraries(bloom_test_lib PUBLIC valkey_module_api)
   target_compile_definitions(bloom_test_lib PUBLIC REDIS_BLOOM_TESTING)
   target_compile_options(bloom_test_lib PRIVATE -Wall -Wextra -Wpedantic -Wno-c++20-designator)
 

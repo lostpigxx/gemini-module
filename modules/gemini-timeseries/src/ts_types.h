@@ -10,7 +10,7 @@
 
 namespace gemini_ts {
 
-static constexpr const char* kTsTypeName = "GmTSeries";  // Exact 9 chars for RedisModule_CreateDataType
+static constexpr const char* kTsTypeName = "GmTSeries";  // Exact 9 chars for ValkeyModule_CreateDataType
 static constexpr int kTsRdbEncVer = 2;
 static constexpr int kTsRdbEncVerV1 = 1;
 

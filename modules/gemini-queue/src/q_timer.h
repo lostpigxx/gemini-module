@@ -3,11 +3,11 @@
 #include <cstdint>
 #include <string_view>
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #endif
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 namespace gemini_queue {
@@ -17,6 +17,6 @@ void UntrackQueueKey(int db_id, std::string_view key);
 void ClearTrackedQueues(int db_id);
 void SwapTrackedQueues(int db1, int db2);
 
-void StartQueueTimer(RedisModuleCtx* ctx);
+void StartQueueTimer(ValkeyModuleCtx* ctx);
 
 }  // namespace gemini_queue

@@ -17,7 +17,7 @@ target_include_directories(gemini_queue PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(gemini_queue PRIVATE redis_module_api)
+target_link_libraries(gemini_queue PRIVATE valkey_module_api)
 
 target_compile_options(gemini_queue PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions
@@ -58,9 +58,9 @@ if(GTest_FOUND)
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   endforeach()
 
-  # Scope q_type.cc and redis_module_api strictly to q_rdb_test (cross-platform GNU ld hygiene)
+  # Scope q_type.cc and valkey_module_api strictly to q_rdb_test (cross-platform GNU ld hygiene)
   add_executable(q_rdb_test EXCLUDE_FROM_ALL tests/q_rdb_test.cc src/q_type.cc)
-  target_link_libraries(q_rdb_test PRIVATE queue_core_test_lib redis_module_api GTest::gtest_main)
+  target_link_libraries(q_rdb_test PRIVATE queue_core_test_lib valkey_module_api GTest::gtest_main)
   gemini_register_test(q_rdb_test)
   target_compile_options(q_rdb_test PRIVATE -Wall -Wextra -Wpedantic)
 

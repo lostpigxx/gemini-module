@@ -1,8 +1,7 @@
-#define REDISMODULE_EXPERIMENTAL_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 
@@ -21,7 +20,7 @@ namespace {
 
 class CrdtRdbTest : public ::testing::Test {
  protected:
-  void SetUp() override { InstallMockRedisModuleIO(); }
+  void SetUp() override { InstallMockValkeyModuleIO(); }
 };
 
 // Moves a node's object into a module-allocated value (as stored in the keyspace).
@@ -247,13 +246,13 @@ TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
   uint64_t b_live = KeyBinding(0, "surviving_remembered");
   ps.RememberGen(b_live, DeletedGenInfo{20, 18, {"dc2"}});
   MockRdbStream stream;
-  AuxSaveCrdt2(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
+  AuxSaveCrdt2(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
   ps.ClearRememberedGens();
   EXPECT_EQ(ps.RecallWriteGen(b_multi), 0u);
   EXPECT_EQ(ps.RecallWriteGen(b_live), 0u);
 
   stream.Rewind();
-  ASSERT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  ASSERT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_OK);
   ASSERT_TRUE(ps.RecallKeyGen(b_multi, &multi_got));
   EXPECT_EQ(multi_got.write_gen, 12u);
   EXPECT_EQ(multi_got.folded_gen, 10u);
@@ -292,34 +291,34 @@ TEST_F(CrdtRdbTest, AuxSaveLoadRoundTripAndEvictionFloor) {
   // Reject any unsupported AUX version cleanly without mutating process state.
   for (uint64_t bad_ver : {0u, 1u, 2u, 3u, 5u, 99u}) {
     MockRdbStream unsupported;
-    RedisModule_SaveUnsigned(unsupported.IO(), bad_ver);
-    RedisModule_SaveUnsigned(unsupported.IO(), 0);
-    RedisModule_SaveUnsigned(unsupported.IO(), 0);
+    ValkeyModule_SaveUnsigned(unsupported.IO(), bad_ver);
+    ValkeyModule_SaveUnsigned(unsupported.IO(), 0);
+    ValkeyModule_SaveUnsigned(unsupported.IO(), 0);
     ps.ClearRememberedGens();
     unsupported.Rewind();
-    EXPECT_EQ(AuxLoadCrdt(unsupported.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR)
+    EXPECT_EQ(AuxLoadCrdt(unsupported.IO(), kCrdtRdbEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR)
         << "bad_ver=" << bad_ver;
     EXPECT_EQ(ps.GetRecoveryStats().pending_recovery_entries, 0u);
   }
 
   // Reject malformed pending_recovery entry with zero required peers (np == 0).
   MockRdbStream bad_np;
-  RedisModule_SaveUnsigned(bad_np.IO(), 4);  // ver = 4
-  RedisModule_SaveUnsigned(bad_np.IO(), 0);  // scount = 0
-  RedisModule_SaveUnsigned(bad_np.IO(), 1);  // pcount = 1
-  RedisModule_SaveUnsigned(bad_np.IO(), KeyBinding(0, "bad_np"));
-  RedisModule_SaveUnsigned(bad_np.IO(), 2);  // wg
-  RedisModule_SaveUnsigned(bad_np.IO(), 1);  // fg
-  RedisModule_SaveUnsigned(bad_np.IO(), 0);  // np = 0 (invalid)
+  ValkeyModule_SaveUnsigned(bad_np.IO(), 4);  // ver = 4
+  ValkeyModule_SaveUnsigned(bad_np.IO(), 0);  // scount = 0
+  ValkeyModule_SaveUnsigned(bad_np.IO(), 1);  // pcount = 1
+  ValkeyModule_SaveUnsigned(bad_np.IO(), KeyBinding(0, "bad_np"));
+  ValkeyModule_SaveUnsigned(bad_np.IO(), 2);  // wg
+  ValkeyModule_SaveUnsigned(bad_np.IO(), 1);  // fg
+  ValkeyModule_SaveUnsigned(bad_np.IO(), 0);  // np = 0 (invalid)
   bad_np.Rewind();
-  EXPECT_EQ(AuxLoadCrdt(bad_np.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  EXPECT_EQ(AuxLoadCrdt(bad_np.IO(), kCrdtRdbEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR);
 
   // Reject bad encver or truncated AUX payload.
   stream.Rewind();
-  EXPECT_EQ(AuxLoadCrdt(stream.IO(), 1, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  EXPECT_EQ(AuxLoadCrdt(stream.IO(), 1, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR);
   stream.buf.resize(4);
   stream.Rewind();
-  EXPECT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  EXPECT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR);
   ps.ClearRememberedGens();
 }
 
@@ -344,15 +343,15 @@ TEST_F(CrdtRdbTest, AuxSaveLoadBeyondMillionPendingRecoveryAndRejectsTruncatedHu
   EXPECT_GT(stats.pending_recovery_bytes, kCount * sizeof(DeletedGenInfo));
 
   MockRdbStream stream;
-  AuxSaveCrdt2(stream.IO(), REDISMODULE_AUX_AFTER_RDB);
-  ASSERT_EQ(RedisModule_IsIOError(stream.IO()), 0);
+  AuxSaveCrdt2(stream.IO(), VALKEYMODULE_AUX_AFTER_RDB);
+  ASSERT_EQ(ValkeyModule_IsIOError(stream.IO()), 0);
 
   ps.ClearRememberedGens();
   EXPECT_EQ(ps.GetRecoveryStats().pending_recovery_entries, 0u);
   EXPECT_EQ(ps.GetRecoveryStats().pending_recovery_bytes, 0u);
 
   stream.Rewind();
-  ASSERT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_OK);
+  ASSERT_EQ(AuxLoadCrdt(stream.IO(), kCrdtRdbEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_OK);
   EXPECT_EQ(ps.GetRecoveryStats().pending_recovery_entries, kCount);
   DeletedGenInfo first_got, last_got;
   ASSERT_TRUE(ps.RecallKeyGen(1, &first_got));
@@ -367,11 +366,11 @@ TEST_F(CrdtRdbTest, AuxSaveLoadBeyondMillionPendingRecoveryAndRejectsTruncatedHu
   // Corrupted/truncated stream claiming a huge pcount must fail cleanly without OOM or state mutation.
   ps.ClearRememberedGens();
   MockRdbStream bad;
-  RedisModule_SaveUnsigned(bad.IO(), 4);              // ver = 4
-  RedisModule_SaveUnsigned(bad.IO(), 0);              // scount = 0
-  RedisModule_SaveUnsigned(bad.IO(), 1000000000ULL);  // bogus pcount with no payload
+  ValkeyModule_SaveUnsigned(bad.IO(), 4);              // ver = 4
+  ValkeyModule_SaveUnsigned(bad.IO(), 0);              // scount = 0
+  ValkeyModule_SaveUnsigned(bad.IO(), 1000000000ULL);  // bogus pcount with no payload
   bad.Rewind();
-  EXPECT_EQ(AuxLoadCrdt(bad.IO(), kCrdtRdbEncVer, REDISMODULE_AUX_AFTER_RDB), REDISMODULE_ERR);
+  EXPECT_EQ(AuxLoadCrdt(bad.IO(), kCrdtRdbEncVer, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR);
   EXPECT_EQ(ps.GetRecoveryStats().pending_recovery_entries, 0u);
   ps.ClearRememberedGens();
 }

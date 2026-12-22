@@ -8,7 +8,7 @@
 
 namespace gemini_crdt {
 
-RedisModuleType* CrdtModuleType = nullptr;
+ValkeyModuleType* CrdtModuleType = nullptr;
 
 CrdtModuleConfig& GetCrdtConfig() {
   static auto* cfg = new CrdtModuleConfig();
@@ -27,7 +27,7 @@ CrdtModuleMetrics& GetCrdtMetrics() {
 
 namespace {
 
-bool HasIoError(RedisModuleIO* rdb) { return RedisModule_IsIOError && RedisModule_IsIOError(rdb) != 0; }
+bool HasIoError(ValkeyModuleIO* rdb) { return ValkeyModule_IsIOError && ValkeyModule_IsIOError(rdb) != 0; }
 
 }  // namespace
 
@@ -37,107 +37,107 @@ CrdtObject* NewCrdtObject(CrdtType type) {
   return new (raw) CrdtObject(type);
 }
 
-void RdbSaveCrdt(RedisModuleIO* rdb, void* value) {
+void RdbSaveCrdt(ValkeyModuleIO* rdb, void* value) {
   GetCrdtMetrics().rdb_saves.fetch_add(1, std::memory_order_relaxed);
   const auto* obj = static_cast<const CrdtObject*>(value);
   std::string encoded;
   EncodeState(*obj, &encoded);
-  RedisModule_SaveStringBuffer(rdb, encoded.data(), encoded.size());
+  ValkeyModule_SaveStringBuffer(rdb, encoded.data(), encoded.size());
 }
 
-void AuxSaveCrdt2(RedisModuleIO* rdb, int when) {
-  if (when != REDISMODULE_AUX_AFTER_RDB) return;
+void AuxSaveCrdt2(ValkeyModuleIO* rdb, int when) {
+  if (when != VALKEYMODULE_AUX_AFTER_RDB) return;
   std::vector<std::pair<uint64_t, uint64_t>> single_site;
   std::vector<std::pair<uint64_t, DeletedGenInfo>> pending;
   GetCrdtProcessState().SnapshotRememberedGens(&single_site, &pending);
   constexpr uint64_t kAuxVer = 4;
-  RedisModule_SaveUnsigned(rdb, kAuxVer);
-  RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(single_site.size()));
+  ValkeyModule_SaveUnsigned(rdb, kAuxVer);
+  ValkeyModule_SaveUnsigned(rdb, static_cast<uint64_t>(single_site.size()));
   for (const auto& [binding, wg] : single_site) {
-    RedisModule_SaveUnsigned(rdb, binding);
-    RedisModule_SaveUnsigned(rdb, wg);
+    ValkeyModule_SaveUnsigned(rdb, binding);
+    ValkeyModule_SaveUnsigned(rdb, wg);
   }
-  RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(pending.size()));
+  ValkeyModule_SaveUnsigned(rdb, static_cast<uint64_t>(pending.size()));
   for (const auto& [binding, info] : pending) {
-    RedisModule_SaveUnsigned(rdb, binding);
-    RedisModule_SaveUnsigned(rdb, info.write_gen);
-    RedisModule_SaveUnsigned(rdb, info.folded_gen);
-    RedisModule_SaveUnsigned(rdb, static_cast<uint64_t>(info.required_peers.size()));
+    ValkeyModule_SaveUnsigned(rdb, binding);
+    ValkeyModule_SaveUnsigned(rdb, info.write_gen);
+    ValkeyModule_SaveUnsigned(rdb, info.folded_gen);
+    ValkeyModule_SaveUnsigned(rdb, static_cast<uint64_t>(info.required_peers.size()));
     for (const std::string& peer : info.required_peers) {
-      RedisModule_SaveStringBuffer(rdb, peer.data(), peer.size());
+      ValkeyModule_SaveStringBuffer(rdb, peer.data(), peer.size());
     }
   }
 }
 
-int AuxLoadCrdt(RedisModuleIO* rdb, int encver, int when) {
-  if (encver != kCrdtRdbEncVer) return REDISMODULE_ERR;
-  if (when != REDISMODULE_AUX_AFTER_RDB) return REDISMODULE_OK;
+int AuxLoadCrdt(ValkeyModuleIO* rdb, int encver, int when) {
+  if (encver != kCrdtRdbEncVer) return VALKEYMODULE_ERR;
+  if (when != VALKEYMODULE_AUX_AFTER_RDB) return VALKEYMODULE_OK;
   constexpr uint64_t kAuxVer = 4;
-  uint64_t ver = RedisModule_LoadUnsigned(rdb);
-  if (HasIoError(rdb)) return REDISMODULE_ERR;
+  uint64_t ver = ValkeyModule_LoadUnsigned(rdb);
+  if (HasIoError(rdb)) return VALKEYMODULE_ERR;
   if (ver != kAuxVer) {
-    if (RedisModule_LogIOError) {
-      RedisModule_LogIOError(rdb, "warning", "GeminiCRDT: unsupported RDB AUX version %llu (expected %llu)",
+    if (ValkeyModule_LogIOError) {
+      ValkeyModule_LogIOError(rdb, "warning", "GeminiCRDT: unsupported RDB AUX version %llu (expected %llu)",
                              static_cast<unsigned long long>(ver), static_cast<unsigned long long>(kAuxVer));
     }
-    return REDISMODULE_ERR;
+    return VALKEYMODULE_ERR;
   }
-  uint64_t scount = RedisModule_LoadUnsigned(rdb);
-  if (HasIoError(rdb) || scount > CrdtProcessState::kMaxSingleSiteRemembered) return REDISMODULE_ERR;
+  uint64_t scount = ValkeyModule_LoadUnsigned(rdb);
+  if (HasIoError(rdb) || scount > CrdtProcessState::kMaxSingleSiteRemembered) return VALKEYMODULE_ERR;
   std::vector<std::pair<uint64_t, uint64_t>> single_site;
   single_site.reserve(static_cast<size_t>(std::min<uint64_t>(scount, 1024)));
   for (uint64_t i = 0; i < scount; ++i) {
-    uint64_t binding = RedisModule_LoadUnsigned(rdb);
-    uint64_t wg = RedisModule_LoadUnsigned(rdb);
-    if (HasIoError(rdb) || wg > kMaxGeneration) return REDISMODULE_ERR;
+    uint64_t binding = ValkeyModule_LoadUnsigned(rdb);
+    uint64_t wg = ValkeyModule_LoadUnsigned(rdb);
+    if (HasIoError(rdb) || wg > kMaxGeneration) return VALKEYMODULE_ERR;
     single_site.emplace_back(binding, wg);
   }
-  uint64_t pcount = RedisModule_LoadUnsigned(rdb);
-  if (HasIoError(rdb)) return REDISMODULE_ERR;
+  uint64_t pcount = ValkeyModule_LoadUnsigned(rdb);
+  if (HasIoError(rdb)) return VALKEYMODULE_ERR;
   std::vector<std::pair<uint64_t, DeletedGenInfo>> pending;
   pending.reserve(static_cast<size_t>(std::min<uint64_t>(pcount, 1024)));
   for (uint64_t i = 0; i < pcount; ++i) {
-    uint64_t binding = RedisModule_LoadUnsigned(rdb);
-    uint64_t wg = RedisModule_LoadUnsigned(rdb);
-    uint64_t fg = RedisModule_LoadUnsigned(rdb);
-    uint64_t np = RedisModule_LoadUnsigned(rdb);
+    uint64_t binding = ValkeyModule_LoadUnsigned(rdb);
+    uint64_t wg = ValkeyModule_LoadUnsigned(rdb);
+    uint64_t fg = ValkeyModule_LoadUnsigned(rdb);
+    uint64_t np = ValkeyModule_LoadUnsigned(rdb);
     if (HasIoError(rdb) || wg > kMaxGeneration || fg > kMaxGeneration || np == 0 || np > kMaxSites) {
-      return REDISMODULE_ERR;
+      return VALKEYMODULE_ERR;
     }
     DeletedGenInfo info;
     info.write_gen = wg;
     info.folded_gen = fg;
     for (uint64_t j = 0; j < np; ++j) {
       size_t plen = 0;
-      char* buf = RedisModule_LoadStringBuffer(rdb, &plen);
+      char* buf = ValkeyModule_LoadStringBuffer(rdb, &plen);
       if (!buf || HasIoError(rdb) || !IsValidSiteName(std::string_view(buf, plen))) {
-        if (buf) RedisModule_Free(buf);
-        return REDISMODULE_ERR;
+        if (buf) ValkeyModule_Free(buf);
+        return VALKEYMODULE_ERR;
       }
       info.required_peers.emplace(buf, plen);
-      RedisModule_Free(buf);
+      ValkeyModule_Free(buf);
     }
     pending.emplace_back(binding, std::move(info));
   }
   GetCrdtProcessState().MergeLoadedState(single_site, &pending);
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-void* RdbLoadCrdt(RedisModuleIO* rdb, int encver) {
+void* RdbLoadCrdt(ValkeyModuleIO* rdb, int encver) {
   if (encver != kCrdtRdbEncVer) return nullptr;
   size_t len = 0;
-  char* buf = RedisModule_LoadStringBuffer(rdb, &len);
+  char* buf = ValkeyModule_LoadStringBuffer(rdb, &len);
   if (!buf || HasIoError(rdb)) {
-    if (buf) RedisModule_Free(buf);
+    if (buf) ValkeyModule_Free(buf);
     return nullptr;
   }
   CrdtObject* obj = NewCrdtObject(CrdtType::kNone);
   if (!obj) {
-    RedisModule_Free(buf);
+    ValkeyModule_Free(buf);
     return nullptr;
   }
   CrdtErr err = DecodeState(std::string_view(buf, len), obj);
-  RedisModule_Free(buf);
+  ValkeyModule_Free(buf);
   if (err != CrdtErr::kOk) {
     DestroyCrdtObject(obj);
     return nullptr;
@@ -153,7 +153,7 @@ void* RdbLoadCrdt(RedisModuleIO* rdb, int encver) {
   return obj;
 }
 
-void AofRewriteCrdt(RedisModuleIO* aof, RedisModuleString* key, void* value) {
+void AofRewriteCrdt(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value) {
   GetCrdtMetrics().aof_rewrites.fetch_add(1, std::memory_order_relaxed);
   const auto* obj = static_cast<const CrdtObject*>(value);
   std::string encoded;
@@ -162,7 +162,7 @@ void AofRewriteCrdt(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   long long total = static_cast<long long>(chunks.size());
   for (long long idx = 0; idx < total; ++idx) {
     const std::string& c = chunks[static_cast<size_t>(idx)];
-    RedisModule_EmitAOF(aof, "CRDT.LOADCHUNK", "sllb", key, idx, total, c.data(), c.size());
+    ValkeyModule_EmitAOF(aof, "CRDT.LOADCHUNK", "sllb", key, idx, total, c.data(), c.size());
   }
 }
 
@@ -191,7 +191,7 @@ void RememberDeletedObj(const CrdtObject* obj) {
   GetCrdtProcessState().RememberGen(obj->binding, info);
 }
 
-void UnlinkCrdt2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
+void UnlinkCrdt2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   if (!value) return;
   RememberDeletedObj(static_cast<const CrdtObject*>(value));
 }
@@ -203,20 +203,20 @@ void FreeCrdt(void* value) {
   DestroyCrdtObject(obj);
 }
 
-size_t CrdtMemUsage2(RedisModuleKeyOptCtx* /*ctx*/, const void* value, size_t /*sample_size*/) {
+size_t CrdtMemUsage2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value, size_t /*sample_size*/) {
   if (!value) return 0;
   return static_cast<const CrdtObject*>(value)->MemoryUsage();
 }
 
-void DigestCrdt(RedisModuleDigest* md, void* value) {
+void DigestCrdt(ValkeyModuleDigest* md, void* value) {
   if (!value) return;
   uint8_t digest[16];
   StateDigest(*static_cast<const CrdtObject*>(value), digest);
-  RedisModule_DigestAddStringBuffer(md, reinterpret_cast<const char*>(digest), sizeof(digest));
-  RedisModule_DigestEndSequence(md);
+  ValkeyModule_DigestAddStringBuffer(md, reinterpret_cast<const char*>(digest), sizeof(digest));
+  ValkeyModule_DigestEndSequence(md);
 }
 
-void* CopyCrdt2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
+void* CopyCrdt2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   if (!value) return nullptr;
   const auto* src = static_cast<const CrdtObject*>(value);
   CrdtObject* dst = NewCrdtObject(src->type);
@@ -225,7 +225,7 @@ void* CopyCrdt2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
   return dst;
 }
 
-size_t FreeEffortCrdt2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
+size_t FreeEffortCrdt2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   if (!value) return 1;
   const auto* obj = static_cast<const CrdtObject*>(value);
   size_t effort = obj->EntriesCount() + obj->tombstones.size() + obj->ctx.WriterCount() + obj->peers.size() + 1;
@@ -234,6 +234,6 @@ size_t FreeEffortCrdt2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
   return effort;
 }
 
-int DefragCrdt(RedisModuleDefragCtx* /*ctx*/, RedisModuleString* /*key*/, void** /*value*/) { return 0; }
+int DefragCrdt(ValkeyModuleDefragCtx* /*ctx*/, ValkeyModuleString* /*key*/, void** /*value*/) { return 0; }
 
 }  // namespace gemini_crdt

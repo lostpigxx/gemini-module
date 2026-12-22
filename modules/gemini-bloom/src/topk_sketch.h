@@ -96,7 +96,7 @@ public:
   Cell* GetCellArray() { return cells_; }
   uint64_t GetCellDataSize() const { return static_cast<uint64_t>(width_) * depth_ * sizeof(Cell); }
   // For defrag: adopt a relocated cell-table buffer. Caller owns the
-  // relocation (e.g. via RedisModule_DefragAlloc) and transfers ownership.
+  // relocation (e.g. via ValkeyModule_DefragAlloc) and transfers ownership.
   void AdoptCellArray(Cell* relocated) { cells_ = relocated; }
 
   const Entry* GetEntries() const { return entries_; }

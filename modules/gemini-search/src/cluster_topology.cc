@@ -17,12 +17,12 @@ constexpr int64_t kFastDiscoveryTickMs = 200;
 constexpr int64_t kSteadyDiscoveryTickMs = 1000;
 constexpr int64_t kHelloBroadcastIntervalMs = 2000;
 
-void ClusterDiscoveryTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
+void ClusterDiscoveryTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
   auto& mgr = ClusterManager::Instance();
   if (!mgr.IsClusterMode()) return;
   mgr.OnClusterTick(ctx);
   mstime_t next_ms = mgr.HasUndiscoveredPeers() ? kFastDiscoveryTickMs : kSteadyDiscoveryTickMs;
-  RedisModule_CreateTimer(ctx, next_ms, ClusterDiscoveryTimerCallback, nullptr);
+  ValkeyModule_CreateTimer(ctx, next_ms, ClusterDiscoveryTimerCallback, nullptr);
 }
 
 struct ClusterPingResult {
@@ -37,7 +37,7 @@ struct ClusterPingResult {
 };
 
 struct ClusterPingContext {
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   std::mutex mu;
   std::vector<ClusterPingResult> results;
   size_t pending = 0;
@@ -47,11 +47,11 @@ struct ClusterPingContext {
 
 BlockedClientRegistry<ClusterPingContext> g_active_pings;
 
-int ClusterPingReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
+int ClusterPingReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   auto* holder = static_cast<std::shared_ptr<ClusterPingContext>*>(
-      RedisModule_GetBlockedClientPrivateData(ctx));
+      ValkeyModule_GetBlockedClientPrivateData(ctx));
   if (!holder || !(*holder)) {
-    return RedisModule_ReplyWithError(ctx, "ERR internal cluster ping state missing");
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal cluster ping state missing");
   }
   auto& ping_ctx = **holder;
   std::lock_guard<std::mutex> lk(ping_ctx.mu);
@@ -62,35 +62,35 @@ int ClusterPingReplyCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, 
               return a.node_id < b.node_id;
             });
 
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(ping_ctx.results.size()));
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(ping_ctx.results.size()));
   for (const auto& r : ping_ctx.results) {
-    RedisModule_ReplyWithArray(ctx, 12);
-    RedisModule_ReplyWithSimpleString(ctx, "node_id");
-    RedisModule_ReplyWithStringBuffer(ctx, r.node_id.data(), r.node_id.size());
-    RedisModule_ReplyWithSimpleString(ctx, "status");
-    RedisModule_ReplyWithSimpleString(ctx, RpcStatusToString(r.status));
-    RedisModule_ReplyWithSimpleString(ctx, "rtt_ms");
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(r.rtt_ms));
-    RedisModule_ReplyWithSimpleString(ctx, "rpc_port");
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(r.remote_rpc_port));
-    RedisModule_ReplyWithSimpleString(ctx, "schema_epoch");
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(r.remote_schema_epoch));
-    RedisModule_ReplyWithSimpleString(ctx, "error");
-    RedisModule_ReplyWithStringBuffer(ctx, r.error_msg.data(), r.error_msg.size());
+    ValkeyModule_ReplyWithArray(ctx, 12);
+    ValkeyModule_ReplyWithSimpleString(ctx, "node_id");
+    ValkeyModule_ReplyWithStringBuffer(ctx, r.node_id.data(), r.node_id.size());
+    ValkeyModule_ReplyWithSimpleString(ctx, "status");
+    ValkeyModule_ReplyWithSimpleString(ctx, RpcStatusToString(r.status));
+    ValkeyModule_ReplyWithSimpleString(ctx, "rtt_ms");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(r.rtt_ms));
+    ValkeyModule_ReplyWithSimpleString(ctx, "rpc_port");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(r.remote_rpc_port));
+    ValkeyModule_ReplyWithSimpleString(ctx, "schema_epoch");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(r.remote_schema_epoch));
+    ValkeyModule_ReplyWithSimpleString(ctx, "error");
+    ValkeyModule_ReplyWithStringBuffer(ctx, r.error_msg.data(), r.error_msg.size());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int ClusterPingTimeoutCallback(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
-  return RedisModule_ReplyWithError(ctx, "ERR cluster ping timed out");
+int ClusterPingTimeoutCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
+  return ValkeyModule_ReplyWithError(ctx, "ERR cluster ping timed out");
 }
 
-void ClusterPingFreePrivData(RedisModuleCtx* /*ctx*/, void* privdata) {
+void ClusterPingFreePrivData(ValkeyModuleCtx* /*ctx*/, void* privdata) {
   auto* holder = static_cast<std::shared_ptr<ClusterPingContext>*>(privdata);
   delete holder;
 }
 
-void ClusterPingDisconnectCallback(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void ClusterPingDisconnectCallback(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_pings.OnDisconnect(bc);
 }
 
@@ -101,15 +101,9 @@ DetachedCtxGuard::DetachedCtxGuard(ClusterManager& mgr) {
     {
       std::lock_guard<std::mutex> lk(mgr.DetachedCtxMutex());
       if (mgr.IsShuttingDown()) return;
-      RedisModuleCtx* tctx = mgr.DetachedCtx();
+      ValkeyModuleCtx* tctx = mgr.DetachedCtx();
       if (!tctx) return;
-      if (RedisModule_ThreadSafeContextTryLock) {
-        if (RedisModule_ThreadSafeContextTryLock(tctx) == REDISMODULE_OK) {
-          ctx_ = tctx;
-          return;
-        }
-      } else {
-        RedisModule_ThreadSafeContextLock(tctx);
+      if (ValkeyModule_ThreadSafeContextTryLock(tctx) == VALKEYMODULE_OK) {
         ctx_ = tctx;
         return;
       }
@@ -120,7 +114,7 @@ DetachedCtxGuard::DetachedCtxGuard(ClusterManager& mgr) {
 
 DetachedCtxGuard::~DetachedCtxGuard() {
   if (ctx_) {
-    RedisModule_ThreadSafeContextUnlock(ctx_);
+    ValkeyModule_ThreadSafeContextUnlock(ctx_);
   }
 }
 
@@ -129,7 +123,7 @@ ClusterManager& ClusterManager::Instance() {
   return instance;
 }
 
-void ClusterManager::ParseModuleArgs(RedisModuleString** argv, int argc) {
+void ClusterManager::ParseModuleArgs(ValkeyModuleString** argv, int argc) {
   if (!argv || argc <= 0) return;
   for (int i = 0; i < argc; i++) {
     auto arg = ArgView(argv[i]);
@@ -214,16 +208,16 @@ std::string ClusterManager::GetAuthToken() const {
   return auth_token_;
 }
 
-std::string ClusterManager::DetectConfigBindIp(RedisModuleCtx* ctx) {
+std::string ClusterManager::DetectConfigBindIp(ValkeyModuleCtx* ctx) {
   // Query Redis CONFIG GET bind to stay consistent with Redis network binding
-  RedisModuleCallReply* rep = RedisModule_Call(ctx, "CONFIG", "cc", "GET", "bind");
+  ValkeyModuleCallReply* rep = ValkeyModule_Call(ctx, "CONFIG", "cc", "GET", "bind");
   if (rep) {
-    if (RedisModule_CallReplyType(rep) == REDISMODULE_REPLY_ARRAY &&
-        RedisModule_CallReplyLength(rep) >= 2) {
-      RedisModuleCallReply* val_rep = RedisModule_CallReplyArrayElement(rep, 1);
-      if (val_rep && RedisModule_CallReplyType(val_rep) == REDISMODULE_REPLY_STRING) {
+    if (ValkeyModule_CallReplyType(rep) == VALKEYMODULE_REPLY_ARRAY &&
+        ValkeyModule_CallReplyLength(rep) >= 2) {
+      ValkeyModuleCallReply* val_rep = ValkeyModule_CallReplyArrayElement(rep, 1);
+      if (val_rep && ValkeyModule_CallReplyType(val_rep) == VALKEYMODULE_REPLY_STRING) {
         size_t len = 0;
-        const char* s = RedisModule_CallReplyStringPtr(val_rep, &len);
+        const char* s = ValkeyModule_CallReplyStringPtr(val_rep, &len);
         std::string bind_cfg(s, len);
         // Extract first non-wildcard address only if single bind address (e.g., "127.0.0.1")
         size_t first_non_sp = bind_cfg.find_first_not_of(" \t");
@@ -237,18 +231,18 @@ std::string ClusterManager::DetectConfigBindIp(RedisModuleCtx* ctx) {
           if (!first_addr.empty() && first_addr[0] == '-') first_addr.erase(0, 1);
           if (!has_more && first_addr != "*" && first_addr != "-*" && first_addr != "0.0.0.0" &&
               first_addr != "::") {
-            RedisModule_FreeCallReply(rep);
+            ValkeyModule_FreeCallReply(rep);
             return first_addr;
           }
         }
       }
     }
-    RedisModule_FreeCallReply(rep);
+    ValkeyModule_FreeCallReply(rep);
   }
   return "0.0.0.0";
 }
 
-std::string ClusterManager::DetectBindIp(RedisModuleCtx* ctx, const std::string& node_ip) {
+std::string ClusterManager::DetectBindIp(ValkeyModuleCtx* ctx, const std::string& node_ip) {
   if (!explicit_bind_ip_.empty()) return explicit_bind_ip_;
   if (!node_ip.empty() && node_ip != "0.0.0.0" && node_ip != "::") {
     return node_ip;
@@ -256,42 +250,42 @@ std::string ClusterManager::DetectBindIp(RedisModuleCtx* ctx, const std::string&
   return DetectConfigBindIp(ctx);
 }
 
-int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+int ClusterManager::Init(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (initialized_.exchange(true, std::memory_order_acq_rel)) {
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   ParseModuleArgs(argv, argc);
   cluster_enabled_.store(GetClusterEnabledConfig(), std::memory_order_release);
 
-  int ctx_flags = RedisModule_GetContextFlags(ctx);
-  if ((ctx_flags & REDISMODULE_CTX_FLAGS_CLUSTER) == 0) {
+  int ctx_flags = ValkeyModule_GetContextFlags(ctx);
+  if ((ctx_flags & VALKEYMODULE_CTX_FLAGS_CLUSTER) == 0) {
     // Standalone mode: zero overhead — no listening socket, no threads, no bus registration
     cluster_mode_.store(false, std::memory_order_release);
     auto empty_topo = std::make_shared<ClusterTopology>();
     std::lock_guard<std::mutex> lk(topo_mu_);
     topology_ = std::move(empty_topo);
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   cluster_mode_.store(true, std::memory_order_release);
   shutting_down_.store(false, std::memory_order_release);
   SetClusterRdbMode(true);
 
-  if (RedisModule_GetDetachedThreadSafeContext) {
-    detached_ctx_ = RedisModule_GetDetachedThreadSafeContext(ctx);
+  if (ValkeyModule_GetDetachedThreadSafeContext) {
+    detached_ctx_ = ValkeyModule_GetDetachedThreadSafeContext(ctx);
   }
 
-  const char* my_id = RedisModule_GetMyClusterID ? RedisModule_GetMyClusterID() : nullptr;
+  const char* my_id = ValkeyModule_GetMyClusterID ? ValkeyModule_GetMyClusterID() : nullptr;
   if (my_id) {
-    my_node_id_.assign(my_id, REDISMODULE_NODE_ID_LEN);
+    my_node_id_.assign(my_id, VALKEYMODULE_NODE_ID_LEN);
   }
 
   char ip_buf[64] = {};
   int redis_port = 0;
   int node_flags = 0;
-  if (RedisModule_GetClusterNodeInfo && !my_node_id_.empty()) {
-    RedisModule_GetClusterNodeInfo(ctx, my_node_id_.c_str(), ip_buf, nullptr, &redis_port,
+  if (ValkeyModule_GetClusterNodeInfo && !my_node_id_.empty()) {
+    ValkeyModule_GetClusterNodeInfo(ctx, my_node_id_.c_str(), ip_buf, nullptr, &redis_port,
                                    &node_flags);
   }
   my_redis_port_ = redis_port;
@@ -327,29 +321,29 @@ int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
   if (!tok.empty()) {
     rpc_server_.SetAuthToken(tok);
     rpc_client_.SetAuthToken(tok);
-    RedisModule_Log(ctx, "notice", "GeminiSearch cluster: RPC auth token enabled (with replay protection)");
+    ValkeyModule_Log(ctx, "notice", "GeminiSearch cluster: RPC auth token enabled (with replay protection)");
   }
   const bool authenticated = !tok.empty() || (tls_config_.enabled && tls_config_.auth_clients);
   if (!authenticated) {
     // One-way TLS authenticates only the server. Redis ACLs do not cover RPC.
     bind_ip = (bind_ip.find(':') != std::string::npos) ? "::1" : "127.0.0.1";
-    RedisModule_Log(ctx, "warning",
+    ValkeyModule_Log(ctx, "warning",
                     "GeminiSearch cluster: limiting RPC to loopback until a token or mTLS is configured at startup");
   }
 
   if (tls_config_.enabled) {
     std::string tls_err;
     if (!rpc_server_.SetTlsConfig(tls_config_, &tls_err)) {
-      RedisModule_Log(ctx, "warning", "GeminiSearch cluster: failed to configure RPC server TLS: %s",
+      ValkeyModule_Log(ctx, "warning", "GeminiSearch cluster: failed to configure RPC server TLS: %s",
                       tls_err.c_str());
-      return REDISMODULE_ERR;
+      return VALKEYMODULE_ERR;
     }
     if (!rpc_client_.SetTlsConfig(tls_config_, &tls_err)) {
-      RedisModule_Log(ctx, "warning", "GeminiSearch cluster: failed to configure RPC client TLS: %s",
+      ValkeyModule_Log(ctx, "warning", "GeminiSearch cluster: failed to configure RPC client TLS: %s",
                       tls_err.c_str());
-      return REDISMODULE_ERR;
+      return VALKEYMODULE_ERR;
     }
-    RedisModule_Log(ctx, "notice", "GeminiSearch cluster: RPC TLS enabled (mTLS=%s)",
+    ValkeyModule_Log(ctx, "notice", "GeminiSearch cluster: RPC TLS enabled (mTLS=%s)",
                     tls_config_.auth_clients ? "yes" : "no");
   }
 
@@ -362,32 +356,32 @@ int ClusterManager::Init(RedisModuleCtx* ctx, RedisModuleString** argv, int argc
     }
   }
   if (!started) {
-    RedisModule_Log(ctx, "warning",
+    ValkeyModule_Log(ctx, "warning",
                     "GeminiSearch cluster: failed to start RPC server on %s:%d",
                     bind_ip.c_str(), target_rpc_port);
   } else {
     my_rpc_port_.store(rpc_server_.BoundPort(), std::memory_order_release);
-    RedisModule_Log(ctx, "notice",
+    ValkeyModule_Log(ctx, "notice",
                     "GeminiSearch cluster: RPC server listening on %s:%d (node=%.8s)",
                     rpc_server_.BoundAddress().c_str(), my_rpc_port_.load(), my_node_id_.c_str());
   }
 
   if (!rpc_client_.Start()) {
-    RedisModule_Log(ctx, "warning", "GeminiSearch cluster: failed to start RPC client");
+    ValkeyModule_Log(ctx, "warning", "GeminiSearch cluster: failed to start RPC client");
   }
 
-  if (RedisModule_RegisterClusterMessageReceiver) {
-    RedisModule_RegisterClusterMessageReceiver(ctx, kClusterMsgHello, OnClusterBusHelloCallback);
+  if (ValkeyModule_RegisterClusterMessageReceiver) {
+    ValkeyModule_RegisterClusterMessageReceiver(ctx, kClusterMsgHello, OnClusterBusHelloCallback);
   }
 
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Shutdown, OnClusterShutdownEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Shutdown, OnClusterShutdownEvent);
 
   RegisterClusterCoordinatorHandlers();
   RefreshTopology(ctx);
   BroadcastHello(ctx, /*request_reply=*/true);
 
-  RedisModule_CreateTimer(ctx, kFastDiscoveryTickMs, ClusterDiscoveryTimerCallback, nullptr);
-  return REDISMODULE_OK;
+  ValkeyModule_CreateTimer(ctx, kFastDiscoveryTickMs, ClusterDiscoveryTimerCallback, nullptr);
+  return VALKEYMODULE_OK;
 }
 
 void ClusterManager::Shutdown() {
@@ -397,13 +391,13 @@ void ClusterManager::Shutdown() {
   rpc_server_.Stop();
   // Drain in-flight SearchExecutor workers cleanly before freeing detached_ctx_.
   // Safe from AB-BA deadlock because all worker GIL acquisitions use DetachedCtxGuard
-  // (RedisModule_ThreadSafeContextTryLock + IsShuttingDown() check).
+  // (ValkeyModule_ThreadSafeContextTryLock + IsShuttingDown() check).
   GetSearchExecutor().Shutdown();
   my_rpc_port_.store(0, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lk(detached_ctx_mu_);
-    if (detached_ctx_ && RedisModule_FreeThreadSafeContext) {
-      RedisModule_FreeThreadSafeContext(detached_ctx_);
+    if (detached_ctx_ && ValkeyModule_FreeThreadSafeContext) {
+      ValkeyModule_FreeThreadSafeContext(detached_ctx_);
       detached_ctx_ = nullptr;
     }
   }
@@ -462,8 +456,8 @@ void ClusterManager::HandlePingRequest(const RpcFrame& req,
   send_resp(RpcOpCode::kRpcPong, kRpcFlagNone, std::move(out));
 }
 
-void ClusterManager::SendHelloTo(RedisModuleCtx* ctx, const char* target_id, bool request_reply) {
-  if (!RedisModule_SendClusterMessage) return;
+void ClusterManager::SendHelloTo(ValkeyModuleCtx* ctx, const char* target_id, bool request_reply) {
+  if (!ValkeyModule_SendClusterMessage) return;
   int rpc_port = my_rpc_port_.load(std::memory_order_acquire);
   if (rpc_port <= 0) return;
 
@@ -476,25 +470,25 @@ void ClusterManager::SendHelloTo(RedisModuleCtx* ctx, const char* target_id, boo
 
   std::string encoded;
   EncodeClusterBusHello(hello, encoded);
-  RedisModule_SendClusterMessage(ctx, target_id, kClusterMsgHello, encoded.data(),
+  ValkeyModule_SendClusterMessage(ctx, target_id, kClusterMsgHello, encoded.data(),
                                  static_cast<uint32_t>(encoded.size()));
 }
 
-void ClusterManager::BroadcastHello(RedisModuleCtx* ctx, bool request_reply) {
+void ClusterManager::BroadcastHello(ValkeyModuleCtx* ctx, bool request_reply) {
   if (!IsClusterMode()) return;
   // target_id == nullptr broadcasts to all connected cluster peers
   SendHelloTo(ctx, nullptr, request_reply);
   last_broadcast_ms_ = ClusterNowMs();
 }
 
-void ClusterManager::OnBusHello(RedisModuleCtx* ctx, const char* sender_id,
+void ClusterManager::OnBusHello(ValkeyModuleCtx* ctx, const char* sender_id,
                                 const unsigned char* payload, uint32_t len) {
   if (!sender_id || !payload) return;
   ClusterBusHello hello;
   if (!DecodeClusterBusHello(payload, len, hello)) return;
   if (hello.rpc_port == 0 || hello.rpc_port > 65535) return;
 
-  std::string sid(sender_id, REDISMODULE_NODE_ID_LEN);
+  std::string sid(sender_id, VALKEYMODULE_NODE_ID_LEN);
   if (sid == my_node_id_) return;
 
   bool newly_discovered = false;
@@ -529,13 +523,13 @@ void ClusterManager::OnBusHello(RedisModuleCtx* ctx, const char* sender_id,
   }
 }
 
-void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
-  if (!IsClusterMode() || !RedisModule_GetClusterNodesList || !RedisModule_GetClusterNodeInfo) {
+void ClusterManager::RefreshTopology(ValkeyModuleCtx* ctx) {
+  if (!IsClusterMode() || !ValkeyModule_GetClusterNodesList || !ValkeyModule_GetClusterNodeInfo) {
     return;
   }
 
   size_t num_nodes = 0;
-  char** ids = RedisModule_GetClusterNodesList(ctx, &num_nodes);
+  char** ids = ValkeyModule_GetClusterNodesList(ctx, &num_nodes);
   if (!ids) return;
 
   auto topo = std::make_shared<ClusterTopology>();
@@ -554,15 +548,15 @@ void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
 
   for (size_t i = 0; i < num_nodes; i++) {
     if (!ids[i]) continue;
-    // Redis 7.2.11 RM_GetClusterNodesList allocates REDISMODULE_NODE_ID_LEN bytes without
+    // Redis 7.2.11 RM_GetClusterNodesList allocates VALKEYMODULE_NODE_ID_LEN bytes without
     // a trailing NUL, whereas RM_GetClusterNodeInfo calls strlen(id). Always pass a NUL-terminated copy.
-    std::string node_id_str(ids[i], REDISMODULE_NODE_ID_LEN);
+    std::string node_id_str(ids[i], VALKEYMODULE_NODE_ID_LEN);
     char ip[64] = {};
-    char master_id[REDISMODULE_NODE_ID_LEN + 1] = {};
+    char master_id[VALKEYMODULE_NODE_ID_LEN + 1] = {};
     int port = 0;
     int flags = 0;
-    if (RedisModule_GetClusterNodeInfo(ctx, node_id_str.c_str(), ip, master_id, &port, &flags) !=
-        REDISMODULE_OK) {
+    if (ValkeyModule_GetClusterNodeInfo(ctx, node_id_str.c_str(), ip, master_id, &port, &flags) !=
+        VALKEYMODULE_OK) {
       continue;
     }
 
@@ -571,9 +565,9 @@ void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
     node.ip = std::string(ip);
     node.redis_port = port;
     node.flags = flags;
-    node.is_myself = (flags & REDISMODULE_NODE_MYSELF) != 0;
-    node.is_master = (flags & REDISMODULE_NODE_MASTER) != 0;
-    node.is_healthy = (flags & (REDISMODULE_NODE_FAIL | REDISMODULE_NODE_PFAIL)) == 0;
+    node.is_myself = (flags & VALKEYMODULE_NODE_MYSELF) != 0;
+    node.is_master = (flags & VALKEYMODULE_NODE_PRIMARY) != 0;
+    node.is_healthy = (flags & (VALKEYMODULE_NODE_FAIL | VALKEYMODULE_NODE_PFAIL)) == 0;
 
     if (node.is_myself) {
       node.rpc_port = topo->my_rpc_port;
@@ -600,8 +594,8 @@ void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
     topo->nodes.push_back(std::move(node));
   }
 
-  if (RedisModule_FreeClusterNodesList) {
-    RedisModule_FreeClusterNodesList(ids);
+  if (ValkeyModule_FreeClusterNodesList) {
+    ValkeyModule_FreeClusterNodesList(ids);
   }
 
   auto by_id = [](const ShardNodeInfo& a, const ShardNodeInfo& b) { return a.node_id < b.node_id; };
@@ -615,36 +609,36 @@ void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
     for (size_t mi = 0; mi < topo->masters.size(); mi++) {
       id_to_midx[topo->masters[mi].node_id] = static_cast<int16_t>(mi);
     }
-    RedisModuleCallReply* slots_rep = RedisModule_Call(ctx, "CLUSTER", "c", "SLOTS");
+    ValkeyModuleCallReply* slots_rep = ValkeyModule_Call(ctx, "CLUSTER", "c", "SLOTS");
     if (slots_rep) {
-      if (RedisModule_CallReplyType(slots_rep) == REDISMODULE_REPLY_ARRAY) {
-        size_t n_ranges = RedisModule_CallReplyLength(slots_rep);
+      if (ValkeyModule_CallReplyType(slots_rep) == VALKEYMODULE_REPLY_ARRAY) {
+        size_t n_ranges = ValkeyModule_CallReplyLength(slots_rep);
         for (size_t ri = 0; ri < n_ranges; ri++) {
-          RedisModuleCallReply* range = RedisModule_CallReplyArrayElement(slots_rep, ri);
-          if (!range || RedisModule_CallReplyType(range) != REDISMODULE_REPLY_ARRAY ||
-              RedisModule_CallReplyLength(range) < 3) {
+          ValkeyModuleCallReply* range = ValkeyModule_CallReplyArrayElement(slots_rep, ri);
+          if (!range || ValkeyModule_CallReplyType(range) != VALKEYMODULE_REPLY_ARRAY ||
+              ValkeyModule_CallReplyLength(range) < 3) {
             continue;
           }
-          RedisModuleCallReply* s_rep = RedisModule_CallReplyArrayElement(range, 0);
-          RedisModuleCallReply* e_rep = RedisModule_CallReplyArrayElement(range, 1);
-          RedisModuleCallReply* m_rep = RedisModule_CallReplyArrayElement(range, 2);
+          ValkeyModuleCallReply* s_rep = ValkeyModule_CallReplyArrayElement(range, 0);
+          ValkeyModuleCallReply* e_rep = ValkeyModule_CallReplyArrayElement(range, 1);
+          ValkeyModuleCallReply* m_rep = ValkeyModule_CallReplyArrayElement(range, 2);
           if (!s_rep || !e_rep || !m_rep ||
-              RedisModule_CallReplyType(s_rep) != REDISMODULE_REPLY_INTEGER ||
-              RedisModule_CallReplyType(e_rep) != REDISMODULE_REPLY_INTEGER ||
-              RedisModule_CallReplyType(m_rep) != REDISMODULE_REPLY_ARRAY ||
-              RedisModule_CallReplyLength(m_rep) < 2) {
+              ValkeyModule_CallReplyType(s_rep) != VALKEYMODULE_REPLY_INTEGER ||
+              ValkeyModule_CallReplyType(e_rep) != VALKEYMODULE_REPLY_INTEGER ||
+              ValkeyModule_CallReplyType(m_rep) != VALKEYMODULE_REPLY_ARRAY ||
+              ValkeyModule_CallReplyLength(m_rep) < 2) {
             continue;
           }
-          long long start_slot = RedisModule_CallReplyInteger(s_rep);
-          long long end_slot = RedisModule_CallReplyInteger(e_rep);
+          long long start_slot = ValkeyModule_CallReplyInteger(s_rep);
+          long long end_slot = ValkeyModule_CallReplyInteger(e_rep);
           if (start_slot < 0 || end_slot >= 16384 || start_slot > end_slot) continue;
 
           int16_t master_idx = -1;
-          if (RedisModule_CallReplyLength(m_rep) >= 3) {
-            RedisModuleCallReply* nid_rep = RedisModule_CallReplyArrayElement(m_rep, 2);
-            if (nid_rep && RedisModule_CallReplyType(nid_rep) == REDISMODULE_REPLY_STRING) {
+          if (ValkeyModule_CallReplyLength(m_rep) >= 3) {
+            ValkeyModuleCallReply* nid_rep = ValkeyModule_CallReplyArrayElement(m_rep, 2);
+            if (nid_rep && ValkeyModule_CallReplyType(nid_rep) == VALKEYMODULE_REPLY_STRING) {
               size_t nlen = 0;
-              const char* nptr = RedisModule_CallReplyStringPtr(nid_rep, &nlen);
+              const char* nptr = ValkeyModule_CallReplyStringPtr(nid_rep, &nlen);
               if (nptr && nlen > 0) {
                 auto mit = id_to_midx.find(std::string(nptr, nlen));
                 if (mit != id_to_midx.end()) master_idx = mit->second;
@@ -652,14 +646,14 @@ void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
             }
           }
           if (master_idx < 0) {
-            RedisModuleCallReply* ip_rep = RedisModule_CallReplyArrayElement(m_rep, 0);
-            RedisModuleCallReply* pt_rep = RedisModule_CallReplyArrayElement(m_rep, 1);
+            ValkeyModuleCallReply* ip_rep = ValkeyModule_CallReplyArrayElement(m_rep, 0);
+            ValkeyModuleCallReply* pt_rep = ValkeyModule_CallReplyArrayElement(m_rep, 1);
             if (ip_rep && pt_rep &&
-                RedisModule_CallReplyType(ip_rep) == REDISMODULE_REPLY_STRING &&
-                RedisModule_CallReplyType(pt_rep) == REDISMODULE_REPLY_INTEGER) {
+                ValkeyModule_CallReplyType(ip_rep) == VALKEYMODULE_REPLY_STRING &&
+                ValkeyModule_CallReplyType(pt_rep) == VALKEYMODULE_REPLY_INTEGER) {
               size_t ilen = 0;
-              const char* iptr = RedisModule_CallReplyStringPtr(ip_rep, &ilen);
-              int mport = static_cast<int>(RedisModule_CallReplyInteger(pt_rep));
+              const char* iptr = ValkeyModule_CallReplyStringPtr(ip_rep, &ilen);
+              int mport = static_cast<int>(ValkeyModule_CallReplyInteger(pt_rep));
               std::string mip(iptr ? iptr : "", ilen);
               for (size_t mi = 0; mi < topo->masters.size(); mi++) {
                 if (topo->masters[mi].redis_port == mport && topo->masters[mi].ip == mip) {
@@ -678,7 +672,7 @@ void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
           }
         }
       }
-      RedisModule_FreeCallReply(slots_rep);
+      ValkeyModule_FreeCallReply(slots_rep);
     }
   }
 
@@ -754,7 +748,7 @@ void ClusterManager::RefreshTopology(RedisModuleCtx* ctx) {
   }
 }
 
-void ClusterManager::OnClusterTick(RedisModuleCtx* ctx) {
+void ClusterManager::OnClusterTick(ValkeyModuleCtx* ctx) {
   if (!IsClusterMode()) return;
   RefreshTopology(ctx);
   TriggerSchemaSyncIfNeeded(ctx);
@@ -800,24 +794,24 @@ uint64_t ClusterManager::AdvanceSchemaEpoch() {
   return next;
 }
 
-void OnClusterBusHelloCallback(RedisModuleCtx* ctx, const char* sender_id, uint8_t type,
+void OnClusterBusHelloCallback(ValkeyModuleCtx* ctx, const char* sender_id, uint8_t type,
                                const unsigned char* payload, uint32_t len) {
   if (type != kClusterMsgHello) return;
   ClusterManager::Instance().OnBusHello(ctx, sender_id, payload, len);
 }
 
-void OnClusterShutdownEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/,
+void OnClusterShutdownEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/,
                             uint64_t /*subevent*/, void* /*data*/) {
   ClusterManager::Instance().Shutdown();
 }
 
-int HandleDebugClusterCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+int HandleDebugClusterCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   auto& mgr = ClusterManager::Instance();
 
   // Subcommand: FT._DEBUG CLUSTER PING [timeout_ms]
   if (argc >= 3 && MatchArg(ArgView(argv[2]), "PING")) {
     if (!mgr.IsClusterMode()) {
-      return RedisModule_ReplyWithError(ctx, "ERR cluster mode is not enabled");
+      return ValkeyModule_ReplyWithError(ctx, "ERR cluster mode is not enabled");
     }
 
     int64_t timeout_ms = static_cast<int64_t>(GetClusterQueryTimeoutMs());
@@ -825,7 +819,7 @@ int HandleDebugClusterCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int
       char* ep = nullptr;
       long long v = std::strtoll(ArgStr(argv[3]).c_str(), &ep, 10);
       if (*ep != '\0' || v <= 0) {
-        return RedisModule_ReplyWithError(ctx, "ERR invalid ping timeout_ms");
+        return ValkeyModule_ReplyWithError(ctx, "ERR invalid ping timeout_ms");
       }
       timeout_ms = v;
     }
@@ -843,24 +837,24 @@ int HandleDebugClusterCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int
     }
 
     if (targets.empty()) {
-      RedisModule_ReplyWithArray(ctx, 0);
-      return REDISMODULE_OK;
+      ValkeyModule_ReplyWithArray(ctx, 0);
+      return VALKEYMODULE_OK;
     }
 
     auto ping_ctx = std::make_shared<ClusterPingContext>();
     ping_ctx->pending = targets.size();
     ping_ctx->results.reserve(targets.size());
 
-    // Pass timeout=0 to RedisModule_BlockClient because ClusterRpcClient::SendAsync enforces
+    // Pass timeout=0 to ValkeyModule_BlockClient because ClusterRpcClient::SendAsync enforces
     // the exact timeout_ms deadline on every peer and guarantees callback completion.
-    RedisModuleBlockedClient* bc = RedisModule_BlockClient(
+    ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(
         ctx, ClusterPingReplyCallback, ClusterPingTimeoutCallback, ClusterPingFreePrivData, 0);
     if (!bc) {
-      return RedisModule_ReplyWithError(ctx, "ERR failed to block client for cluster ping");
+      return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for cluster ping");
     }
     ping_ctx->bc = bc;
     g_active_pings.Register(bc, ping_ctx);
-    RedisModule_SetDisconnectCallback(bc, ClusterPingDisconnectCallback);
+    ValkeyModule_SetDisconnectCallback(bc, ClusterPingDisconnectCallback);
 
     RpcPingPayload ping_payload;
     ping_payload.sender_node_id = mgr.MyNodeId();
@@ -896,7 +890,7 @@ int HandleDebugClusterCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int
               }
             }
 
-            RedisModuleBlockedClient* to_unblock = nullptr;
+            ValkeyModuleBlockedClient* to_unblock = nullptr;
             {
               std::lock_guard<std::mutex> lk(ping_ctx->mu);
               ping_ctx->results.push_back(std::move(res));
@@ -913,7 +907,7 @@ int HandleDebugClusterCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int
           });
     }
 
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   // Default: FT._DEBUG CLUSTER (topology & RPC diagnostics)
@@ -924,104 +918,104 @@ int HandleDebugClusterCommand(RedisModuleCtx* ctx, RedisModuleString** argv, int
   auto srv_stats = mgr.RpcServer().GetStats();
   auto cli_stats = mgr.RpcClient().GetStats();
 
-  RedisModule_ReplyWithArray(ctx, 46);
+  ValkeyModule_ReplyWithArray(ctx, 46);
 
-  RedisModule_ReplyWithSimpleString(ctx, "mode");
-  RedisModule_ReplyWithSimpleString(ctx, mgr.IsClusterMode() ? "cluster" : "standalone");
+  ValkeyModule_ReplyWithSimpleString(ctx, "mode");
+  ValkeyModule_ReplyWithSimpleString(ctx, mgr.IsClusterMode() ? "cluster" : "standalone");
 
-  RedisModule_ReplyWithSimpleString(ctx, "cluster_enabled");
-  RedisModule_ReplyWithLongLong(ctx, mgr.IsClusterEnabled() ? 1 : 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "cluster_enabled");
+  ValkeyModule_ReplyWithLongLong(ctx, mgr.IsClusterEnabled() ? 1 : 0);
 
-  RedisModule_ReplyWithSimpleString(ctx, "scatter_enabled");
-  RedisModule_ReplyWithLongLong(ctx, mgr.IsClusterScatterEnabled() ? 1 : 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "scatter_enabled");
+  ValkeyModule_ReplyWithLongLong(ctx, mgr.IsClusterScatterEnabled() ? 1 : 0);
 
-  RedisModule_ReplyWithSimpleString(ctx, "my_node_id");
-  RedisModule_ReplyWithStringBuffer(ctx, mgr.MyNodeId().data(), mgr.MyNodeId().size());
+  ValkeyModule_ReplyWithSimpleString(ctx, "my_node_id");
+  ValkeyModule_ReplyWithStringBuffer(ctx, mgr.MyNodeId().data(), mgr.MyNodeId().size());
 
-  RedisModule_ReplyWithSimpleString(ctx, "my_redis_port");
-  RedisModule_ReplyWithLongLong(ctx, topo ? topo->my_redis_port : 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "my_redis_port");
+  ValkeyModule_ReplyWithLongLong(ctx, topo ? topo->my_redis_port : 0);
 
-  RedisModule_ReplyWithSimpleString(ctx, "my_rpc_port");
-  RedisModule_ReplyWithLongLong(ctx, mgr.MyRpcPort());
+  ValkeyModule_ReplyWithSimpleString(ctx, "my_rpc_port");
+  ValkeyModule_ReplyWithLongLong(ctx, mgr.MyRpcPort());
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_server_running");
-  RedisModule_ReplyWithLongLong(ctx, mgr.RpcServer().IsRunning() ? 1 : 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_server_running");
+  ValkeyModule_ReplyWithLongLong(ctx, mgr.RpcServer().IsRunning() ? 1 : 0);
 
-  RedisModule_ReplyWithSimpleString(ctx, "schema_epoch");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(mgr.GetSchemaEpoch()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "schema_epoch");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(mgr.GetSchemaEpoch()));
 
-  RedisModule_ReplyWithSimpleString(ctx, "topology_version");
-  RedisModule_ReplyWithLongLong(ctx, topo ? static_cast<long long>(topo->version) : 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "topology_version");
+  ValkeyModule_ReplyWithLongLong(ctx, topo ? static_cast<long long>(topo->version) : 0);
 
-  RedisModule_ReplyWithSimpleString(ctx, "cluster_size");
-  RedisModule_ReplyWithLongLong(ctx, topo ? static_cast<long long>(topo->nodes.size()) : 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "cluster_size");
+  ValkeyModule_ReplyWithLongLong(ctx, topo ? static_cast<long long>(topo->nodes.size()) : 0);
 
-  RedisModule_ReplyWithSimpleString(ctx, "master_count");
-  RedisModule_ReplyWithLongLong(ctx, topo ? static_cast<long long>(topo->masters.size()) : 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "master_count");
+  ValkeyModule_ReplyWithLongLong(ctx, topo ? static_cast<long long>(topo->masters.size()) : 0);
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_server_active_conns");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.active_connections));
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_server_active_conns");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.active_connections));
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_server_requests_handled");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.requests_handled));
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_server_requests_handled");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.requests_handled));
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_server_rejected_frames");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.rejected_frames));
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_server_rejected_frames");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.rejected_frames));
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_client_active_conns");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(cli_stats.active_connections));
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_client_active_conns");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(cli_stats.active_connections));
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_client_requests_sent");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(cli_stats.requests_sent));
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_client_requests_sent");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(cli_stats.requests_sent));
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_client_requests_succeeded");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(cli_stats.requests_succeeded));
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_client_requests_succeeded");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(cli_stats.requests_succeeded));
 
-  RedisModule_ReplyWithSimpleString(ctx, "cluster_partial_results_total");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(mgr.PartialResultsTotal()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "cluster_partial_results_total");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(mgr.PartialResultsTotal()));
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_auth_enabled");
-  RedisModule_ReplyWithLongLong(ctx, mgr.IsAuthEnabled() ? 1 : 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_auth_enabled");
+  ValkeyModule_ReplyWithLongLong(ctx, mgr.IsAuthEnabled() ? 1 : 0);
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_server_auth_rejected");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.auth_rejected));
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_server_auth_rejected");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.auth_rejected));
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_server_peer_rejected");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.peer_rejected));
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_server_peer_rejected");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.peer_rejected));
 
-  RedisModule_ReplyWithSimpleString(ctx, "rpc_server_inflight_rejected");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.inflight_rejected));
+  ValkeyModule_ReplyWithSimpleString(ctx, "rpc_server_inflight_rejected");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(srv_stats.inflight_rejected));
 
-  RedisModule_ReplyWithSimpleString(ctx, "nodes");
+  ValkeyModule_ReplyWithSimpleString(ctx, "nodes");
   if (!topo) {
-    RedisModule_ReplyWithArray(ctx, 0);
+    ValkeyModule_ReplyWithArray(ctx, 0);
   } else {
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(topo->nodes.size()));
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(topo->nodes.size()));
     for (const auto& n : topo->nodes) {
-      RedisModule_ReplyWithArray(ctx, 20);
-      RedisModule_ReplyWithSimpleString(ctx, "node_id");
-      RedisModule_ReplyWithStringBuffer(ctx, n.node_id.data(), n.node_id.size());
-      RedisModule_ReplyWithSimpleString(ctx, "ip");
-      RedisModule_ReplyWithStringBuffer(ctx, n.ip.data(), n.ip.size());
-      RedisModule_ReplyWithSimpleString(ctx, "redis_port");
-      RedisModule_ReplyWithLongLong(ctx, n.redis_port);
-      RedisModule_ReplyWithSimpleString(ctx, "rpc_port");
-      RedisModule_ReplyWithLongLong(ctx, n.rpc_port);
-      RedisModule_ReplyWithSimpleString(ctx, "role");
-      RedisModule_ReplyWithSimpleString(ctx, n.is_master ? "master" : "replica");
-      RedisModule_ReplyWithSimpleString(ctx, "healthy");
-      RedisModule_ReplyWithLongLong(ctx, n.is_healthy ? 1 : 0);
-      RedisModule_ReplyWithSimpleString(ctx, "discovered");
-      RedisModule_ReplyWithLongLong(ctx, n.rpc_port_discovered ? 1 : 0);
-      RedisModule_ReplyWithSimpleString(ctx, "myself");
-      RedisModule_ReplyWithLongLong(ctx, n.is_myself ? 1 : 0);
-      RedisModule_ReplyWithSimpleString(ctx, "schema_epoch");
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(n.schema_epoch));
-      RedisModule_ReplyWithSimpleString(ctx, "owns_slots");
-      RedisModule_ReplyWithLongLong(ctx, n.owns_slots ? 1 : 0);
+      ValkeyModule_ReplyWithArray(ctx, 20);
+      ValkeyModule_ReplyWithSimpleString(ctx, "node_id");
+      ValkeyModule_ReplyWithStringBuffer(ctx, n.node_id.data(), n.node_id.size());
+      ValkeyModule_ReplyWithSimpleString(ctx, "ip");
+      ValkeyModule_ReplyWithStringBuffer(ctx, n.ip.data(), n.ip.size());
+      ValkeyModule_ReplyWithSimpleString(ctx, "redis_port");
+      ValkeyModule_ReplyWithLongLong(ctx, n.redis_port);
+      ValkeyModule_ReplyWithSimpleString(ctx, "rpc_port");
+      ValkeyModule_ReplyWithLongLong(ctx, n.rpc_port);
+      ValkeyModule_ReplyWithSimpleString(ctx, "role");
+      ValkeyModule_ReplyWithSimpleString(ctx, n.is_master ? "master" : "replica");
+      ValkeyModule_ReplyWithSimpleString(ctx, "healthy");
+      ValkeyModule_ReplyWithLongLong(ctx, n.is_healthy ? 1 : 0);
+      ValkeyModule_ReplyWithSimpleString(ctx, "discovered");
+      ValkeyModule_ReplyWithLongLong(ctx, n.rpc_port_discovered ? 1 : 0);
+      ValkeyModule_ReplyWithSimpleString(ctx, "myself");
+      ValkeyModule_ReplyWithLongLong(ctx, n.is_myself ? 1 : 0);
+      ValkeyModule_ReplyWithSimpleString(ctx, "schema_epoch");
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(n.schema_epoch));
+      ValkeyModule_ReplyWithSimpleString(ctx, "owns_slots");
+      ValkeyModule_ReplyWithLongLong(ctx, n.owns_slots ? 1 : 0);
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 }  // namespace gemini_search

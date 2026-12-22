@@ -1,9 +1,9 @@
-#define REDISMODULE_API
+#define VALKEYMODULE_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 #include "bloom_rdb.h"
@@ -27,7 +27,7 @@ namespace {
 
 class BloomFuzzEnv : public ::testing::Environment {
 public:
-  void SetUp() override { InstallMockRedisModuleIO(); }
+  void SetUp() override { InstallMockValkeyModuleIO(); }
 };
 static auto* const gFuzzEnv [[maybe_unused]] =
   ::testing::AddGlobalTestEnvironment(new BloomFuzzEnv);
@@ -179,18 +179,18 @@ TEST(BloomFuzzTest, TdigestRejectsUnsortedCentroidsAndWeightMismatch) {
 TEST(BloomFuzzTest, TopkRejectsDuplicateEntryNamesInRdb) {
   MockRdbStream stream;
   auto* io = stream.IO();
-  RedisModule_SaveUnsigned(io, 5);    // k
-  RedisModule_SaveUnsigned(io, 16);   // width
-  RedisModule_SaveUnsigned(io, 2);    // depth
-  RedisModule_SaveDouble(io, 0.9);    // decay
-  RedisModule_SaveUnsigned(io, 2);    // numActive
+  ValkeyModule_SaveUnsigned(io, 5);    // k
+  ValkeyModule_SaveUnsigned(io, 16);   // width
+  ValkeyModule_SaveUnsigned(io, 2);    // depth
+  ValkeyModule_SaveDouble(io, 0.9);    // decay
+  ValkeyModule_SaveUnsigned(io, 2);    // numActive
   std::vector<char> cells(16 * 2 * sizeof(TopkSketch::Cell), 0);
-  RedisModule_SaveStringBuffer(io, cells.data(), cells.size());
+  ValkeyModule_SaveStringBuffer(io, cells.data(), cells.size());
   // Two entries with identical name "dup"
-  RedisModule_SaveUnsigned(io, 10);
-  RedisModule_SaveStringBuffer(io, "dup", 3);
-  RedisModule_SaveUnsigned(io, 10);
-  RedisModule_SaveStringBuffer(io, "dup", 3);
+  ValkeyModule_SaveUnsigned(io, 10);
+  ValkeyModule_SaveStringBuffer(io, "dup", 3);
+  ValkeyModule_SaveUnsigned(io, 10);
+  ValkeyModule_SaveStringBuffer(io, "dup", 3);
   stream.Rewind();
 
   EXPECT_EQ(RdbLoadTopk(io, kTopkEncVerCurrent), nullptr);

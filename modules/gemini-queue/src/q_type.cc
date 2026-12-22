@@ -10,13 +10,13 @@
 
 namespace gemini_queue {
 
-RedisModuleType* QueueModuleType = nullptr;
+ValkeyModuleType* QueueModuleType = nullptr;
 
 namespace {
 
 OnQueueLoadedHook g_on_queue_loaded_hook = nullptr;
 
-bool HasIoError(RedisModuleIO* rdb) { return RedisModule_IsIOError && RedisModule_IsIOError(rdb) != 0; }
+bool HasIoError(ValkeyModuleIO* rdb) { return ValkeyModule_IsIOError && ValkeyModule_IsIOError(rdb) != 0; }
 
 }  // namespace
 
@@ -42,30 +42,30 @@ QueueLimits SnapshotQueueLimits() {
 
 void SetOnQueueLoadedHook(OnQueueLoadedHook hook) { g_on_queue_loaded_hook = hook; }
 
-void RdbSaveQueue(RedisModuleIO* rdb, void* value) {
+void RdbSaveQueue(ValkeyModuleIO* rdb, void* value) {
   const auto* q = static_cast<const QueueEngine*>(value);
   std::string encoded;
   EncodeQueue(*q, &encoded);
-  RedisModule_SaveStringBuffer(rdb, encoded.data(), encoded.size());
+  ValkeyModule_SaveStringBuffer(rdb, encoded.data(), encoded.size());
 }
 
-void* RdbLoadQueue(RedisModuleIO* rdb, int encver) {
+void* RdbLoadQueue(ValkeyModuleIO* rdb, int encver) {
   if (encver != kQueueRdbEncVer) return nullptr;
   size_t len = 0;
-  char* buf = RedisModule_LoadStringBuffer(rdb, &len);
+  char* buf = ValkeyModule_LoadStringBuffer(rdb, &len);
   if (!buf || HasIoError(rdb)) {
-    if (buf) RedisModule_Free(buf);
+    if (buf) ValkeyModule_Free(buf);
     return nullptr;
   }
 
   void* raw = RMAlloc(sizeof(QueueEngine));
   if (!raw) {
-    RedisModule_Free(buf);
+    ValkeyModule_Free(buf);
     return nullptr;
   }
   auto* q = new (raw) QueueEngine();
   QErr err = DecodeQueue(std::string_view(buf, len), q);
-  RedisModule_Free(buf);
+  ValkeyModule_Free(buf);
 
   if (err != QErr::kOk) {
     q->~QueueEngine();
@@ -73,13 +73,13 @@ void* RdbLoadQueue(RedisModuleIO* rdb, int encver) {
     return nullptr;
   }
 
-  if (g_on_queue_loaded_hook && RedisModule_GetKeyNameFromIO && RedisModule_GetDbIdFromIO &&
-      RedisModule_StringPtrLen) {
-    const RedisModuleString* kname = RedisModule_GetKeyNameFromIO(rdb);
-    int db_id = RedisModule_GetDbIdFromIO(rdb);
+  if (g_on_queue_loaded_hook && ValkeyModule_GetKeyNameFromIO && ValkeyModule_GetDbIdFromIO &&
+      ValkeyModule_StringPtrLen) {
+    const ValkeyModuleString* kname = ValkeyModule_GetKeyNameFromIO(rdb);
+    int db_id = ValkeyModule_GetDbIdFromIO(rdb);
     if (kname && db_id >= 0) {
       size_t klen = 0;
-      const char* kptr = RedisModule_StringPtrLen(kname, &klen);
+      const char* kptr = ValkeyModule_StringPtrLen(kname, &klen);
       if (kptr) {
         g_on_queue_loaded_hook(db_id, kptr, klen, q->NextWakeMs(), q->Counts().TotalTerminal());
       }
@@ -90,14 +90,14 @@ void* RdbLoadQueue(RedisModuleIO* rdb, int encver) {
   return q;
 }
 
-void AofRewriteQueue(RedisModuleIO* aof, RedisModuleString* key, void* value) {
+void AofRewriteQueue(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value) {
   const auto* q = static_cast<const QueueEngine*>(value);
   std::string encoded;
   EncodeQueue(*q, &encoded);
   auto chunks = SplitIntoChunks(encoded, kDefaultAofChunkSize);
   uint64_t total = chunks.size();
   for (uint64_t idx = 0; idx < total; ++idx) {
-    RedisModule_EmitAOF(aof, "Q.LOADCHUNK", "sllb", key, static_cast<long long>(idx), static_cast<long long>(total),
+    ValkeyModule_EmitAOF(aof, "Q.LOADCHUNK", "sllb", key, static_cast<long long>(idx), static_cast<long long>(total),
                         chunks[static_cast<size_t>(idx)].data(), chunks[static_cast<size_t>(idx)].size());
   }
 }
@@ -109,30 +109,30 @@ void FreeQueue(void* value) {
   RMFree(q);
 }
 
-size_t QueueMemUsage2(RedisModuleKeyOptCtx* /*ctx*/, const void* value, size_t /*sample_size*/) {
+size_t QueueMemUsage2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value, size_t /*sample_size*/) {
   if (!value) return 0;
   return static_cast<const QueueEngine*>(value)->MemoryUsage();
 }
 
-void DigestQueue(RedisModuleDigest* md, void* value) {
+void DigestQueue(ValkeyModuleDigest* md, void* value) {
   if (!value) return;
   const auto* q = static_cast<const QueueEngine*>(value);
   uint8_t digest[16];
   ComputeCanonicalDigest(*q, digest);
-  RedisModule_DigestAddStringBuffer(md, reinterpret_cast<const char*>(digest), sizeof(digest));
-  RedisModule_DigestEndSequence(md);
+  ValkeyModule_DigestAddStringBuffer(md, reinterpret_cast<const char*>(digest), sizeof(digest));
+  ValkeyModule_DigestEndSequence(md);
 }
 
-void* CopyQueue2(RedisModuleKeyOptCtx* ctx, const void* value) {
+void* CopyQueue2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   if (!value) return nullptr;
   QueueEngine* copy = static_cast<const QueueEngine*>(value)->Clone();
-  if (copy && ctx && g_on_queue_loaded_hook && RedisModule_GetToKeyNameFromOptCtx &&
-      RedisModule_GetToDbIdFromOptCtx && RedisModule_StringPtrLen) {
-    const RedisModuleString* to_key = RedisModule_GetToKeyNameFromOptCtx(ctx);
-    int to_db = RedisModule_GetToDbIdFromOptCtx(ctx);
+  if (copy && ctx && g_on_queue_loaded_hook && ValkeyModule_GetToKeyNameFromOptCtx &&
+      ValkeyModule_GetToDbIdFromOptCtx && ValkeyModule_StringPtrLen) {
+    const ValkeyModuleString* to_key = ValkeyModule_GetToKeyNameFromOptCtx(ctx);
+    int to_db = ValkeyModule_GetToDbIdFromOptCtx(ctx);
     if (to_key && to_db >= 0) {
       size_t klen = 0;
-      const char* kptr = RedisModule_StringPtrLen(to_key, &klen);
+      const char* kptr = ValkeyModule_StringPtrLen(to_key, &klen);
       if (kptr) {
         g_on_queue_loaded_hook(to_db, kptr, klen, copy->NextWakeMs(), copy->Counts().TotalTerminal());
       }
@@ -141,12 +141,12 @@ void* CopyQueue2(RedisModuleKeyOptCtx* ctx, const void* value) {
   return copy;
 }
 
-size_t FreeEffortQueue2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
+size_t FreeEffortQueue2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   if (!value) return 1;
   const auto* q = static_cast<const QueueEngine*>(value);
   return q->TotalJobs() + 1;
 }
 
-int DefragQueue(RedisModuleDefragCtx* /*ctx*/, RedisModuleString* /*key*/, void** /*value*/) { return 0; }
+int DefragQueue(ValkeyModuleDefragCtx* /*ctx*/, ValkeyModuleString* /*key*/, void** /*value*/) { return 0; }
 
 }  // namespace gemini_queue

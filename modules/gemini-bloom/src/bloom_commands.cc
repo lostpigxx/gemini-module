@@ -15,9 +15,9 @@
 
 // --- Helpers ---
 
-static ScalingBloomFilter* GetFilter(RedisModuleKey* key) {
-  if (RedisModule_ModuleTypeGetType(key) != BloomType) return nullptr;
-  return static_cast<ScalingBloomFilter*>(RedisModule_ModuleTypeGetValue(key));
+static ScalingBloomFilter* GetFilter(ValkeyModuleKey* key) {
+  if (ValkeyModule_ModuleTypeGetType(key) != BloomType) return nullptr;
+  return static_cast<ScalingBloomFilter*>(ValkeyModule_ModuleTypeGetValue(key));
 }
 
 static ScalingBloomFilter* AllocFilter(uint64_t cap, double rate,
@@ -42,40 +42,40 @@ struct BloomCreateParams {
   bool fixed = false;
 };
 
-static void ReplicateBloomInsert(RedisModuleCtx* ctx, RedisModuleString* key,
+static void ReplicateBloomInsert(ValkeyModuleCtx* ctx, ValkeyModuleString* key,
                                  const BloomCreateParams& params,
-                                 RedisModuleString** items, int count) {
+                                 ValkeyModuleString** items, int count) {
   std::string rateStr = FormatDoubleRoundTrip(params.errorRate);
-  std::vector<RedisModuleString*> args;
+  std::vector<ValkeyModuleString*> args;
   args.reserve(static_cast<size_t>(count) + 8);
   args.push_back(key);
-  args.push_back(RedisModule_CreateString(ctx, "ERROR", 5));
-  args.push_back(RedisModule_CreateString(ctx, rateStr.data(), rateStr.size()));
-  args.push_back(RedisModule_CreateString(ctx, "CAPACITY", 8));
-  args.push_back(RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(params.capacity)));
+  args.push_back(ValkeyModule_CreateString(ctx, "ERROR", 5));
+  args.push_back(ValkeyModule_CreateString(ctx, rateStr.data(), rateStr.size()));
+  args.push_back(ValkeyModule_CreateString(ctx, "CAPACITY", 8));
+  args.push_back(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(params.capacity)));
   if (params.fixed) {
-    args.push_back(RedisModule_CreateString(ctx, "NONSCALING", 10));
+    args.push_back(ValkeyModule_CreateString(ctx, "NONSCALING", 10));
   } else {
-    args.push_back(RedisModule_CreateString(ctx, "EXPANSION", 9));
-    args.push_back(RedisModule_CreateStringFromLongLong(ctx, static_cast<long long>(params.expansion)));
+    args.push_back(ValkeyModule_CreateString(ctx, "EXPANSION", 9));
+    args.push_back(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(params.expansion)));
   }
-  args.push_back(RedisModule_CreateString(ctx, "ITEMS", 5));
+  args.push_back(ValkeyModule_CreateString(ctx, "ITEMS", 5));
   for (int i = 0; i < count; i++) {
     args.push_back(items[i]);
   }
-  RedisModule_Replicate(ctx, "BF.INSERT", "v", args.data(), args.size());
+  ValkeyModule_Replicate(ctx, "BF.INSERT", "v", args.data(), args.size());
 }
 
-static ScalingBloomFilter* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* keyName,
-                                         RedisModuleKey** outKey, bool* created,
+static ScalingBloomFilter* OpenOrCreate(ValkeyModuleCtx* ctx, ValkeyModuleString* keyName,
+                                         ValkeyModuleKey** outKey, bool* created,
                                          BloomCreateParams* outParams) {
   *created = false;
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, keyName, REDISMODULE_READ | REDISMODULE_WRITE));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, keyName, VALKEYMODULE_READ | VALKEYMODULE_WRITE));
   *outKey = key;
 
-  int type = RedisModule_KeyType(key);
-  if (type == REDISMODULE_KEYTYPE_EMPTY) {
+  int type = ValkeyModule_KeyType(key);
+  if (type == VALKEYMODULE_KEYTYPE_EMPTY) {
     BloomCreateParams params{
       g_bloomConfig.defaultCapacity,
       g_bloomConfig.defaultErrorRate,
@@ -88,13 +88,13 @@ static ScalingBloomFilter* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* 
     });
     if (budget.Rejected()) return nullptr;
     if (!filter) {
-      RedisModule_ReplyWithError(ctx, "ERR allocation failure");
+      ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
       return nullptr;
     }
-    if (RedisModule_ModuleTypeSetValue(key, BloomType, filter) != REDISMODULE_OK) {
+    if (ValkeyModule_ModuleTypeSetValue(key, BloomType, filter) != VALKEYMODULE_OK) {
       filter->~ScalingBloomFilter();
       RMFree(filter);
-      RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
+      ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
       return nullptr;
     }
     *created = true;
@@ -102,18 +102,18 @@ static ScalingBloomFilter* OpenOrCreate(RedisModuleCtx* ctx, RedisModuleString* 
     return filter;
   }
 
-  if (type != REDISMODULE_KEYTYPE_MODULE) {
-    RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (type != VALKEYMODULE_KEYTYPE_MODULE) {
+    ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     return nullptr;
   }
 
   auto* filter = GetFilter(key);
   if (!filter) {
-    RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     return nullptr;
   }
   if (filter->IsLoading()) {
-    RedisModule_ReplyWithError(ctx, "ERR filter is being loaded");
+    ValkeyModule_ReplyWithError(ctx, "ERR filter is being loaded");
     return nullptr;
   }
   return filter;
@@ -130,33 +130,33 @@ static const char* FilterFullError(const ScalingBloomFilter* filter) {
     : "ERR filter expansion failed";
 }
 
-static void NotifyBloomEvent(RedisModuleCtx* ctx, const char* event, RedisModuleString* key) {
-  RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_MODULE, event, key);
+static void NotifyBloomEvent(ValkeyModuleCtx* ctx, const char* event, ValkeyModuleString* key) {
+  ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_MODULE, event, key);
 }
 
-static bool RejectIfLoading(RedisModuleCtx* ctx, const ScalingBloomFilter* filter) {
+static bool RejectIfLoading(ValkeyModuleCtx* ctx, const ScalingBloomFilter* filter) {
   if (filter->IsLoading()) {
-    RedisModule_ReplyWithError(ctx, "ERR filter is being loaded");
+    ValkeyModule_ReplyWithError(ctx, "ERR filter is being loaded");
     return true;
   }
   return false;
 }
 
 // --- BF.RESERVE ---
-static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdReserve(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   double rate;
-  if (RedisModule_StringToDouble(argv[2], &rate) != REDISMODULE_OK ||
+  if (ValkeyModule_StringToDouble(argv[2], &rate) != VALKEYMODULE_OK ||
       !std::isfinite(rate) || rate <= 0.0 || rate >= 1.0) {
-    return RedisModule_ReplyWithError(ctx, "ERR false positive rate must be in (0, 1)");
+    return ValkeyModule_ReplyWithError(ctx, "ERR false positive rate must be in (0, 1)");
   }
 
   long long cap;
-  if (RedisModule_StringToLongLong(argv[3], &cap) != REDISMODULE_OK || cap <= 0 ||
+  if (ValkeyModule_StringToLongLong(argv[3], &cap) != VALKEYMODULE_OK || cap <= 0 ||
       static_cast<uint64_t>(cap) > kMaxCapacity) {
-    return RedisModule_ReplyWithError(ctx, "ERR expected a positive capacity value");
+    return ValkeyModule_ReplyWithError(ctx, "ERR expected a positive capacity value");
   }
 
   unsigned expansion = g_bloomConfig.defaultExpansion;
@@ -167,142 +167,142 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   for (int i = 4; i < argc; i++) {
     size_t len;
-    const char* arg = RedisModule_StringPtrLen(argv[i], &len);
+    const char* arg = ValkeyModule_StringPtrLen(argv[i], &len);
     auto sv = std::string_view{arg, len};
 
     if (MatchArg(sv, "EXPANSION")) {
       if (expansionSeen)
-        return RedisModule_ReplyWithError(ctx, "ERR duplicate EXPANSION option");
+        return ValkeyModule_ReplyWithError(ctx, "ERR duplicate EXPANSION option");
       expansionSeen = true;
       if (++i >= argc)
-        return RedisModule_ReplyWithError(ctx, "ERR EXPANSION expects a numeric argument");
+        return ValkeyModule_ReplyWithError(ctx, "ERR EXPANSION expects a numeric argument");
       long long val;
-      if (RedisModule_StringToLongLong(argv[i], &val) != REDISMODULE_OK ||
+      if (ValkeyModule_StringToLongLong(argv[i], &val) != VALKEYMODULE_OK ||
           val < 0 || static_cast<unsigned long long>(val) > kMaxExpansion) {
-        return RedisModule_ReplyWithError(ctx, "ERR bad expansion");
+        return ValkeyModule_ReplyWithError(ctx, "ERR bad expansion");
       }
       if (val == 0) {
-        return RedisModule_ReplyWithError(ctx, "ERR expansion should be greater or equal to 1");
+        return ValkeyModule_ReplyWithError(ctx, "ERR expansion should be greater or equal to 1");
       }
       expansion = static_cast<unsigned>(val);
       expansionSet = true;
     } else if (MatchArg(sv, "NONSCALING")) {
       if (nonscalingSet)
-        return RedisModule_ReplyWithError(ctx, "ERR duplicate NONSCALING option");
+        return ValkeyModule_ReplyWithError(ctx, "ERR duplicate NONSCALING option");
       nonscalingSet = true;
       fixed = true;
     } else {
-      return RedisModule_ReplyWithError(ctx, "ERR unrecognized option");
+      return ValkeyModule_ReplyWithError(ctx, "ERR unrecognized option");
     }
   }
 
   if (fixed && expansionSet) {
-    return RedisModule_ReplyWithError(ctx, "ERR Nonscaling filters cannot expand");
+    return ValkeyModule_ReplyWithError(ctx, "ERR Nonscaling filters cannot expand");
   }
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  int keyType = RedisModule_KeyType(key);
-  if (keyType != REDISMODULE_KEYTYPE_EMPTY) {
-    if (keyType == REDISMODULE_KEYTYPE_MODULE && GetFilter(key))
-      return RedisModule_ReplyWithError(ctx, "ERR item exists");
-    return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  int keyType = ValkeyModule_KeyType(key);
+  if (keyType != VALKEYMODULE_KEYTYPE_EMPTY) {
+    if (keyType == VALKEYMODULE_KEYTYPE_MODULE && GetFilter(key))
+      return ValkeyModule_ReplyWithError(ctx, "ERR item exists");
+    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
   }
 
   CreationBudget budget(ctx);
   auto* filter = budget.Create([&] {
     return AllocFilter(static_cast<uint64_t>(cap), rate, expansion, fixed);
   });
-  if (budget.Rejected()) return REDISMODULE_OK;
+  if (budget.Rejected()) return VALKEYMODULE_OK;
   if (!filter) {
-    return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
+    return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
   }
 
-  if (RedisModule_ModuleTypeSetValue(key, BloomType, filter) != REDISMODULE_OK) {
+  if (ValkeyModule_ModuleTypeSetValue(key, BloomType, filter) != VALKEYMODULE_OK) {
     filter->~ScalingBloomFilter();
     RMFree(filter);
-    return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
   }
   if (fixed) {
-    RedisModule_Replicate(ctx, "BF.RESERVE", "sssc", argv[1], argv[2], argv[3], "NONSCALING");
+    ValkeyModule_Replicate(ctx, "BF.RESERVE", "sssc", argv[1], argv[2], argv[3], "NONSCALING");
   } else {
-    RedisModule_Replicate(ctx, "BF.RESERVE", "ssscl", argv[1], argv[2], argv[3], "EXPANSION",
+    ValkeyModule_Replicate(ctx, "BF.RESERVE", "ssscl", argv[1], argv[2], argv[3], "EXPANSION",
                           static_cast<long long>(expansion));
   }
   NotifyBloomEvent(ctx, "bf.reserve", argv[1]);
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // --- BF.ADD ---
-static int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdAdd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  RedisModuleKey* key;
+  ValkeyModuleKey* key;
   bool created;
   BloomCreateParams createdParams;
   auto* filter = OpenOrCreate(ctx, argv[1], &key, &created, &createdParams);
-  if (!filter) return REDISMODULE_OK;
+  if (!filter) return VALKEYMODULE_OK;
 
   size_t len;
-  const char* item = RedisModule_StringPtrLen(argv[2], &len);
+  const char* item = ValkeyModule_StringPtrLen(argv[2], &len);
   auto result = filter->Put(AsBytes(item, len));
 
   if (!result.has_value()) {
     const char* err = FilterFullError(filter);
-    if (created) RedisModule_DeleteKey(key);
-    return RedisModule_ReplyWithError(ctx, err);
+    if (created) ValkeyModule_DeleteKey(key);
+    return ValkeyModule_ReplyWithError(ctx, err);
   }
 
   if (created) {
     ReplicateBloomInsert(ctx, argv[1], createdParams, argv + 2, 1);
     NotifyBloomEvent(ctx, "bf.add", argv[1]);
   } else if (*result) {
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
     NotifyBloomEvent(ctx, "bf.add", argv[1]);
   }
-  return RedisModule_ReplyWithLongLong(ctx, *result ? 1 : 0);
+  return ValkeyModule_ReplyWithLongLong(ctx, *result ? 1 : 0);
 }
 
 // --- BF.MADD ---
-static int CmdMadd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdMadd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  RedisModuleKey* key;
+  ValkeyModuleKey* key;
   bool created;
   BloomCreateParams createdParams;
   auto* filter = OpenOrCreate(ctx, argv[1], &key, &created, &createdParams);
-  if (!filter) return REDISMODULE_OK;
+  if (!filter) return VALKEYMODULE_OK;
 
   int count = argc - 2;
-  RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_ARRAY_LEN);
+  ValkeyModule_ReplyWithArray(ctx, VALKEYMODULE_POSTPONED_ARRAY_LEN);
 
   bool changed = created;
   long replied = 0;
   for (int i = 0; i < count; i++) {
     size_t len;
-    const char* item = RedisModule_StringPtrLen(argv[i + 2], &len);
+    const char* item = ValkeyModule_StringPtrLen(argv[i + 2], &len);
     auto result = filter->Put(AsBytes(item, len));
     if (!result.has_value()) {
-      RedisModule_ReplyWithError(ctx, FilterFullError(filter));
+      ValkeyModule_ReplyWithError(ctx, FilterFullError(filter));
       replied++;
       break;
     }
-    RedisModule_ReplyWithLongLong(ctx, *result ? 1 : 0);
+    ValkeyModule_ReplyWithLongLong(ctx, *result ? 1 : 0);
     if (*result) changed = true;
     replied++;
   }
-  RedisModule_ReplySetArrayLength(ctx, replied);
+  ValkeyModule_ReplySetArrayLength(ctx, replied);
 
   if (created) {
     ReplicateBloomInsert(ctx, argv[1], createdParams, argv + 2, count);
     NotifyBloomEvent(ctx, "bf.madd", argv[1]);
   } else if (changed) {
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
     NotifyBloomEvent(ctx, "bf.madd", argv[1]);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- BF.INSERT ---
@@ -317,7 +317,7 @@ struct InsertOptions {
 };
 
 // Returns true on success; on failure, replies to the client and returns false.
-static bool ParseInsertOptions(RedisModuleCtx* ctx, RedisModuleString** argv,
+static bool ParseInsertOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                                 int argc, InsertOptions& opts) {
   opts.errorRate = g_bloomConfig.defaultErrorRate;
   opts.capacity = g_bloomConfig.defaultCapacity;
@@ -330,52 +330,52 @@ static bool ParseInsertOptions(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   for (int i = 2; i < argc; i++) {
     size_t len;
-    const char* arg = RedisModule_StringPtrLen(argv[i], &len);
+    const char* arg = ValkeyModule_StringPtrLen(argv[i], &len);
     auto sv = std::string_view{arg, len};
 
     if (MatchArg(sv, "ERROR")) {
       if (errorSet) {
-        RedisModule_ReplyWithError(ctx, "ERR duplicate ERROR option");
+        ValkeyModule_ReplyWithError(ctx, "ERR duplicate ERROR option");
         return false;
       }
-      if (++i >= argc) { RedisModule_WrongArity(ctx); return false; }
+      if (++i >= argc) { ValkeyModule_WrongArity(ctx); return false; }
       double val;
-      if (RedisModule_StringToDouble(argv[i], &val) != REDISMODULE_OK ||
+      if (ValkeyModule_StringToDouble(argv[i], &val) != VALKEYMODULE_OK ||
           !std::isfinite(val) || val <= 0.0 || val >= 1.0) {
-        RedisModule_ReplyWithError(ctx, "ERR false positive rate must be in (0, 1)");
+        ValkeyModule_ReplyWithError(ctx, "ERR false positive rate must be in (0, 1)");
         return false;
       }
       opts.errorRate = val;
       errorSet = true;
     } else if (MatchArg(sv, "CAPACITY")) {
       if (capacitySet) {
-        RedisModule_ReplyWithError(ctx, "ERR duplicate CAPACITY option");
+        ValkeyModule_ReplyWithError(ctx, "ERR duplicate CAPACITY option");
         return false;
       }
-      if (++i >= argc) { RedisModule_WrongArity(ctx); return false; }
+      if (++i >= argc) { ValkeyModule_WrongArity(ctx); return false; }
       long long val;
-      if (RedisModule_StringToLongLong(argv[i], &val) != REDISMODULE_OK || val <= 0 ||
+      if (ValkeyModule_StringToLongLong(argv[i], &val) != VALKEYMODULE_OK || val <= 0 ||
           static_cast<uint64_t>(val) > kMaxCapacity) {
-        RedisModule_ReplyWithError(ctx, "ERR expected a positive capacity value");
+        ValkeyModule_ReplyWithError(ctx, "ERR expected a positive capacity value");
         return false;
       }
       opts.capacity = static_cast<uint64_t>(val);
       capacitySet = true;
     } else if (MatchArg(sv, "EXPANSION")) {
       if (expansionSeen) {
-        RedisModule_ReplyWithError(ctx, "ERR duplicate EXPANSION option");
+        ValkeyModule_ReplyWithError(ctx, "ERR duplicate EXPANSION option");
         return false;
       }
       expansionSeen = true;
-      if (++i >= argc) { RedisModule_WrongArity(ctx); return false; }
+      if (++i >= argc) { ValkeyModule_WrongArity(ctx); return false; }
       long long val;
-      if (RedisModule_StringToLongLong(argv[i], &val) != REDISMODULE_OK ||
+      if (ValkeyModule_StringToLongLong(argv[i], &val) != VALKEYMODULE_OK ||
           val < 0 || static_cast<unsigned long long>(val) > kMaxExpansion) {
-        RedisModule_ReplyWithError(ctx, "ERR bad expansion");
+        ValkeyModule_ReplyWithError(ctx, "ERR bad expansion");
         return false;
       }
       if (val == 0) {
-        RedisModule_ReplyWithError(ctx, "ERR expansion should be greater or equal to 1");
+        ValkeyModule_ReplyWithError(ctx, "ERR expansion should be greater or equal to 1");
         return false;
       }
       opts.expansion = static_cast<unsigned>(val);
@@ -384,7 +384,7 @@ static bool ParseInsertOptions(RedisModuleCtx* ctx, RedisModuleString** argv,
       opts.noCreate = true;
     } else if (MatchArg(sv, "NONSCALING")) {
       if (nonscalingSet) {
-        RedisModule_ReplyWithError(ctx, "ERR duplicate NONSCALING option");
+        ValkeyModule_ReplyWithError(ctx, "ERR duplicate NONSCALING option");
         return false;
       }
       nonscalingSet = true;
@@ -393,145 +393,145 @@ static bool ParseInsertOptions(RedisModuleCtx* ctx, RedisModuleString** argv,
       opts.itemsStart = i + 1;
       break;
     } else {
-      RedisModule_ReplyWithError(ctx, "ERR unrecognized option");
+      ValkeyModule_ReplyWithError(ctx, "ERR unrecognized option");
       return false;
     }
   }
 
   if (opts.fixedSize && expansionPositive) {
-    RedisModule_ReplyWithError(ctx, "ERR NONSCALING and EXPANSION are mutually exclusive");
+    ValkeyModule_ReplyWithError(ctx, "ERR NONSCALING and EXPANSION are mutually exclusive");
     return false;
   }
   if (opts.noCreate && (capacitySet || errorSet)) {
-    RedisModule_ReplyWithError(ctx, "ERR NOCREATE cannot be used with CAPACITY or ERROR");
+    ValkeyModule_ReplyWithError(ctx, "ERR NOCREATE cannot be used with CAPACITY or ERROR");
     return false;
   }
   if (opts.itemsStart < 0) {
-    RedisModule_ReplyWithError(ctx, "ERR ITEMS keyword not found");
+    ValkeyModule_ReplyWithError(ctx, "ERR ITEMS keyword not found");
     return false;
   }
   return true;
 }
 
-static int CmdInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdInsert(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   InsertOptions opts;
-  if (!ParseInsertOptions(ctx, argv, argc, opts)) return REDISMODULE_OK;
+  if (!ParseInsertOptions(ctx, argv, argc, opts)) return VALKEYMODULE_OK;
   if (opts.itemsStart >= argc) {
-    return RedisModule_WrongArity(ctx);
+    return ValkeyModule_WrongArity(ctx);
   }
 
   int count = argc - opts.itemsStart;
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
 
   ScalingBloomFilter* filter = nullptr;
-  int keyType = RedisModule_KeyType(key);
+  int keyType = ValkeyModule_KeyType(key);
 
-  if (keyType == REDISMODULE_KEYTYPE_EMPTY) {
+  if (keyType == VALKEYMODULE_KEYTYPE_EMPTY) {
     if (opts.noCreate) {
-      return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+      return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
     }
     CreationBudget budget(ctx);
     filter = budget.Create([&] {
       return AllocFilter(opts.capacity, opts.errorRate, opts.expansion, opts.fixedSize);
     });
-    if (budget.Rejected()) return REDISMODULE_OK;
+    if (budget.Rejected()) return VALKEYMODULE_OK;
     if (!filter) {
-      return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
+      return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
     }
-    if (RedisModule_ModuleTypeSetValue(key, BloomType, filter) != REDISMODULE_OK) {
+    if (ValkeyModule_ModuleTypeSetValue(key, BloomType, filter) != VALKEYMODULE_OK) {
       filter->~ScalingBloomFilter();
       RMFree(filter);
-      return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
+      return ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
     }
-  } else if (keyType == REDISMODULE_KEYTYPE_MODULE) {
+  } else if (keyType == VALKEYMODULE_KEYTYPE_MODULE) {
     filter = GetFilter(key);
-    if (!filter) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
-    if (RejectIfLoading(ctx, filter)) return REDISMODULE_OK;
+    if (!filter) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+    if (RejectIfLoading(ctx, filter)) return VALKEYMODULE_OK;
   } else {
-    return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
   }
 
-  RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_ARRAY_LEN);
+  ValkeyModule_ReplyWithArray(ctx, VALKEYMODULE_POSTPONED_ARRAY_LEN);
 
-  bool changed = (keyType == REDISMODULE_KEYTYPE_EMPTY);
+  bool changed = (keyType == VALKEYMODULE_KEYTYPE_EMPTY);
   long replied = 0;
   for (int i = 0; i < count; i++) {
     size_t len;
-    const char* item = RedisModule_StringPtrLen(argv[opts.itemsStart + i], &len);
+    const char* item = ValkeyModule_StringPtrLen(argv[opts.itemsStart + i], &len);
     auto result = filter->Put(AsBytes(item, len));
     if (!result.has_value()) {
-      RedisModule_ReplyWithError(ctx, FilterFullError(filter));
+      ValkeyModule_ReplyWithError(ctx, FilterFullError(filter));
       replied++;
       break;
     }
-    RedisModule_ReplyWithLongLong(ctx, *result ? 1 : 0);
+    ValkeyModule_ReplyWithLongLong(ctx, *result ? 1 : 0);
     if (*result) changed = true;
     replied++;
   }
-  RedisModule_ReplySetArrayLength(ctx, replied);
+  ValkeyModule_ReplySetArrayLength(ctx, replied);
 
-  if (keyType == REDISMODULE_KEYTYPE_EMPTY) {
+  if (keyType == VALKEYMODULE_KEYTYPE_EMPTY) {
     BloomCreateParams createdParams{opts.capacity, opts.errorRate, opts.expansion, opts.fixedSize};
     ReplicateBloomInsert(ctx, argv[1], createdParams, argv + opts.itemsStart, count);
     NotifyBloomEvent(ctx, "bf.insert", argv[1]);
   } else if (changed) {
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
     NotifyBloomEvent(ctx, "bf.insert", argv[1]);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- BF.EXISTS ---
-static int CmdExists(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdExists(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithLongLong(ctx, 0);
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithLongLong(ctx, 0);
   }
 
   auto* filter = GetFilter(key);
-  if (!filter) return RedisModule_ReplyWithLongLong(ctx, 0);
-  if (RejectIfLoading(ctx, filter)) return REDISMODULE_OK;
+  if (!filter) return ValkeyModule_ReplyWithLongLong(ctx, 0);
+  if (RejectIfLoading(ctx, filter)) return VALKEYMODULE_OK;
 
   size_t len;
-  const char* item = RedisModule_StringPtrLen(argv[2], &len);
-  return RedisModule_ReplyWithLongLong(ctx, filter->Contains(AsBytes(item, len)) ? 1 : 0);
+  const char* item = ValkeyModule_StringPtrLen(argv[2], &len);
+  return ValkeyModule_ReplyWithLongLong(ctx, filter->Contains(AsBytes(item, len)) ? 1 : 0);
 }
 
 // --- BF.MEXISTS ---
-static int CmdMexists(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdMexists(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
 
   int count = argc - 2;
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    RedisModule_ReplyWithArray(ctx, count);
-    for (int i = 0; i < count; i++) RedisModule_ReplyWithLongLong(ctx, 0);
-    return REDISMODULE_OK;
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    ValkeyModule_ReplyWithArray(ctx, count);
+    for (int i = 0; i < count; i++) ValkeyModule_ReplyWithLongLong(ctx, 0);
+    return VALKEYMODULE_OK;
   }
 
   auto* filter = GetFilter(key);
   if (!filter) {
-    RedisModule_ReplyWithArray(ctx, count);
-    for (int i = 0; i < count; i++) RedisModule_ReplyWithLongLong(ctx, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, count);
+    for (int i = 0; i < count; i++) ValkeyModule_ReplyWithLongLong(ctx, 0);
+    return VALKEYMODULE_OK;
   }
-  if (RejectIfLoading(ctx, filter)) return REDISMODULE_OK;
+  if (RejectIfLoading(ctx, filter)) return VALKEYMODULE_OK;
 
-  RedisModule_ReplyWithArray(ctx, count);
+  ValkeyModule_ReplyWithArray(ctx, count);
   constexpr int kChunk = 8;
   std::span<const std::byte> spans[kChunk];
   uint8_t exists[kChunk];
@@ -539,43 +539,43 @@ static int CmdMexists(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     int n = (count - base < kChunk) ? (count - base) : kChunk;
     for (int j = 0; j < n; j++) {
       size_t len;
-      const char* item = RedisModule_StringPtrLen(argv[base + j + 2], &len);
+      const char* item = ValkeyModule_StringPtrLen(argv[base + j + 2], &len);
       spans[j] = AsBytes(item, len);
     }
     filter->ContainsBatch({spans, static_cast<size_t>(n)}, {exists, static_cast<size_t>(n)});
     for (int j = 0; j < n; j++) {
-      RedisModule_ReplyWithLongLong(ctx, exists[j]);
+      ValkeyModule_ReplyWithLongLong(ctx, exists[j]);
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- BF.INFO ---
 // Response labels are mandated by the BF.INFO protocol specification
 // (https://redis.io/commands/bf.info) for client compatibility.
-static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   }
 
   auto* filter = GetFilter(key);
-  if (!filter) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
-  if (RejectIfLoading(ctx, filter)) return REDISMODULE_OK;
+  if (!filter) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+  if (RejectIfLoading(ctx, filter)) return VALKEYMODULE_OK;
 
   if (argc == 3) {
     size_t len;
-    const char* field = RedisModule_StringPtrLen(argv[2], &len);
+    const char* field = ValkeyModule_StringPtrLen(argv[2], &len);
     auto sv = std::string_view{field, len};
 
     auto ReplyWithSingleField = [&](auto value) {
-      RedisModule_ReplyWithArray(ctx, 1);
-      return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(value));
+      ValkeyModule_ReplyWithArray(ctx, 1);
+      return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(value));
     };
 
     if (MatchArg(sv, "Capacity")) {
@@ -588,53 +588,53 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       return ReplyWithSingleField(filter->TotalItems());
     } else if (MatchArg(sv, "Expansion")) {
       if (HasFlag(filter->Flags(), BloomFlags::FixedSize)) {
-        RedisModule_ReplyWithArray(ctx, 1);
-        return RedisModule_ReplyWithNull(ctx);
+        ValkeyModule_ReplyWithArray(ctx, 1);
+        return ValkeyModule_ReplyWithNull(ctx);
       }
       return ReplyWithSingleField(filter->ExpansionFactor());
     }
-    return RedisModule_ReplyWithError(ctx, "ERR unknown subcommand for BF.INFO");
+    return ValkeyModule_ReplyWithError(ctx, "ERR unknown subcommand for BF.INFO");
   }
 
-  if (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) {
-    RedisModule_ReplyWithMap(ctx, 5);
+  if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_RESP3) {
+    ValkeyModule_ReplyWithMap(ctx, 5);
   } else {
-    RedisModule_ReplyWithArray(ctx, 10);
+    ValkeyModule_ReplyWithArray(ctx, 10);
   }
-  RedisModule_ReplyWithSimpleString(ctx, "Capacity");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->TotalCapacity()));
-  RedisModule_ReplyWithSimpleString(ctx, "Size");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->BytesUsed()));
-  RedisModule_ReplyWithSimpleString(ctx, "Number of filters");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->NumLayers()));
-  RedisModule_ReplyWithSimpleString(ctx, "Number of items inserted");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->TotalItems()));
-  RedisModule_ReplyWithSimpleString(ctx, "Expansion rate");
+  ValkeyModule_ReplyWithSimpleString(ctx, "Capacity");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->TotalCapacity()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "Size");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->BytesUsed()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "Number of filters");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->NumLayers()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "Number of items inserted");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->TotalItems()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "Expansion rate");
   if (HasFlag(filter->Flags(), BloomFlags::FixedSize)) {
-    RedisModule_ReplyWithNull(ctx);
+    ValkeyModule_ReplyWithNull(ctx);
   } else {
-    RedisModule_ReplyWithLongLong(ctx, filter->ExpansionFactor());
+    ValkeyModule_ReplyWithLongLong(ctx, filter->ExpansionFactor());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- BF.CARD ---
-static int CmdCard(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 2) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdCard(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithLongLong(ctx, 0);
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithLongLong(ctx, 0);
   }
 
   auto* filter = GetFilter(key);
-  if (!filter) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
-  if (RejectIfLoading(ctx, filter)) return REDISMODULE_OK;
+  if (!filter) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+  if (RejectIfLoading(ctx, filter)) return VALKEYMODULE_OK;
 
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->TotalItems()));
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(filter->TotalItems()));
 }
 
 // --- BF.SCANDUMP ---
@@ -646,117 +646,117 @@ static int CmdCard(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 //   SCANDUMP key 2   → [3, layer1_bits]
 //   ...
 //   SCANDUMP key N+1 → [0, ""]   (end)
-static int CmdScandump(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdScandump(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   }
 
   auto* filter = GetFilter(key);
-  if (!filter) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
-  if (RejectIfLoading(ctx, filter)) return REDISMODULE_OK;
+  if (!filter) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+  if (RejectIfLoading(ctx, filter)) return VALKEYMODULE_OK;
 
   long long cursor;
-  if (RedisModule_StringToLongLong(argv[2], &cursor) != REDISMODULE_OK || cursor < 0) {
-    return RedisModule_ReplyWithError(ctx, "ERR cursor must be non-negative");
+  if (ValkeyModule_StringToLongLong(argv[2], &cursor) != VALKEYMODULE_OK || cursor < 0) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR cursor must be non-negative");
   }
 
   if (cursor == 0) {
     size_t hdrBytes = ComputeHeaderSize(*filter);
     auto* hdrBuf = static_cast<char*>(RMAlloc(hdrBytes));
     if (!hdrBuf) {
-      return RedisModule_ReplyWithError(ctx, "ERR allocation failure during SCANDUMP");
+      return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure during SCANDUMP");
     }
-    RedisModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithArray(ctx, 2);
     SerializeHeader(*filter, hdrBuf);
-    RedisModule_ReplyWithLongLong(ctx, 1);
-    RedisModule_ReplyWithStringBuffer(ctx, hdrBuf, hdrBytes);
+    ValkeyModule_ReplyWithLongLong(ctx, 1);
+    ValkeyModule_ReplyWithStringBuffer(ctx, hdrBuf, hdrBytes);
     RMFree(hdrBuf);
   } else if (cursor >= 1 && static_cast<size_t>(cursor - 1) < filter->NumLayers()) {
-    RedisModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithArray(ctx, 2);
     size_t idx = static_cast<size_t>(cursor - 1);
     const auto& layer = filter->Layers()[idx];
-    RedisModule_ReplyWithLongLong(ctx, cursor + 1);
-    RedisModule_ReplyWithStringBuffer(ctx,
+    ValkeyModule_ReplyWithLongLong(ctx, cursor + 1);
+    ValkeyModule_ReplyWithStringBuffer(ctx,
       reinterpret_cast<const char*>(layer.bloom.GetBitArray()),
       layer.bloom.GetDataSize());
   } else {
-    RedisModule_ReplyWithArray(ctx, 2);
-    RedisModule_ReplyWithLongLong(ctx, 0);
-    RedisModule_ReplyWithStringBuffer(ctx, "", 0);
+    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithLongLong(ctx, 0);
+    ValkeyModule_ReplyWithStringBuffer(ctx, "", 0);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- BF.LOADCHUNK ---
-static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdLoadchunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   long long cursor;
-  if (RedisModule_StringToLongLong(argv[2], &cursor) != REDISMODULE_OK || cursor < 1) {
-    return RedisModule_ReplyWithError(ctx, "ERR cursor must be a positive integer");
+  if (ValkeyModule_StringToLongLong(argv[2], &cursor) != VALKEYMODULE_OK || cursor < 1) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR cursor must be a positive integer");
   }
 
   size_t dataLen;
-  const char* data = RedisModule_StringPtrLen(argv[3], &dataLen);
+  const char* data = ValkeyModule_StringPtrLen(argv[3], &dataLen);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
 
   if (cursor == 1) {
-    int keyType = RedisModule_KeyType(key);
-    if (keyType != REDISMODULE_KEYTYPE_EMPTY) {
-      if (keyType == REDISMODULE_KEYTYPE_MODULE && GetFilter(key)) {
-        return RedisModule_ReplyWithError(ctx, "ERR received bad data");
+    int keyType = ValkeyModule_KeyType(key);
+    if (keyType != VALKEYMODULE_KEYTYPE_EMPTY) {
+      if (keyType == VALKEYMODULE_KEYTYPE_MODULE && GetFilter(key)) {
+        return ValkeyModule_ReplyWithError(ctx, "ERR received bad data");
       }
-      return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     }
     CreationBudget budget(ctx);
     auto* filter = budget.Create([&] {
       return DeserializeHeader(data, dataLen);
     });
-    if (budget.Rejected()) return REDISMODULE_OK;
+    if (budget.Rejected()) return VALKEYMODULE_OK;
     if (!filter) {
-      return RedisModule_ReplyWithError(ctx, "ERR corrupted header payload");
+      return ValkeyModule_ReplyWithError(ctx, "ERR corrupted header payload");
     }
     filter->SetLoading();
-    if (RedisModule_ModuleTypeSetValue(key, BloomType, filter) != REDISMODULE_OK) {
+    if (ValkeyModule_ModuleTypeSetValue(key, BloomType, filter) != VALKEYMODULE_OK) {
       filter->~ScalingBloomFilter();
       RMFree(filter);
-      return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
+      return ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
     }
   } else {
-    if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-      return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+    if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+      return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
     }
     auto* filter = GetFilter(key);
-    if (!filter) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    if (!filter) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     if (!filter->IsLoading()) {
-      return RedisModule_ReplyWithError(ctx, "ERR received bad data");
+      return ValkeyModule_ReplyWithError(ctx, "ERR received bad data");
     }
 
     size_t idx = static_cast<size_t>(cursor - 2);
     if (idx >= filter->NumLayers()) {
-      RedisModule_DeleteKey(key);
-      RedisModule_Replicate(ctx, "DEL", "s", argv[1]);
-      return RedisModule_ReplyWithError(ctx, "ERR cursor exceeds layer count");
+      ValkeyModule_DeleteKey(key);
+      ValkeyModule_Replicate(ctx, "DEL", "s", argv[1]);
+      return ValkeyModule_ReplyWithError(ctx, "ERR cursor exceeds layer count");
     }
     if (idx != filter->ChunksLoaded()) {
-      RedisModule_DeleteKey(key);
-      RedisModule_Replicate(ctx, "DEL", "s", argv[1]);
-      return RedisModule_ReplyWithError(ctx, "ERR out-of-order chunk");
+      ValkeyModule_DeleteKey(key);
+      ValkeyModule_Replicate(ctx, "DEL", "s", argv[1]);
+      return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order chunk");
     }
     auto& layer = filter->Layers()[idx];
     if (dataLen != static_cast<size_t>(layer.bloom.GetDataSize())) {
-      RedisModule_DeleteKey(key);
-      RedisModule_Replicate(ctx, "DEL", "s", argv[1]);
-      return RedisModule_ReplyWithError(ctx, "ERR data length mismatch for layer");
+      ValkeyModule_DeleteKey(key);
+      ValkeyModule_Replicate(ctx, "DEL", "s", argv[1]);
+      return ValkeyModule_ReplyWithError(ctx, "ERR data length mismatch for layer");
     }
     std::memcpy(layer.bloom.GetBitArray(), data, dataLen);
     filter->IncrementChunksLoaded();
@@ -765,16 +765,16 @@ static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     }
   }
 
-  RedisModule_ReplicateVerbatim(ctx);
+  ValkeyModule_ReplicateVerbatim(ctx);
   NotifyBloomEvent(ctx, "bf.loadchunk", argv[1]);
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // --- Command Registration ---
-int RegisterBloomCommands(RedisModuleCtx* ctx) {
+int RegisterBloomCommands(ValkeyModuleCtx* ctx) {
   struct CmdEntry {
     const char* name;
-    RedisModuleCmdFunc handler;
+    ValkeyModuleCmdFunc handler;
     const char* flags;
   };
 
@@ -792,9 +792,9 @@ int RegisterBloomCommands(RedisModuleCtx* ctx) {
   };
 
   for (auto& cmd : commands) {
-    if (RedisModule_CreateCommand(ctx, cmd.name, cmd.handler, cmd.flags, 1, 1, 1) == REDISMODULE_ERR) {
-      return REDISMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, cmd.name, cmd.handler, cmd.flags, 1, 1, 1) == VALKEYMODULE_ERR) {
+      return VALKEYMODULE_ERR;
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }

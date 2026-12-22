@@ -67,18 +67,18 @@ static TdigestSketch* ReadTdigestSketch(RdbReader& r) {
 
   auto [centroidBuf, centroidBufLen] = r.GetBlob();
   if (!r.Ok()) {
-    if (centroidBuf) RedisModule_Free(centroidBuf);
+    if (centroidBuf) ValkeyModule_Free(centroidBuf);
     return nullptr;
   }
   uint64_t rawNumBuffered = r.GetUint();
   if (!r.Ok() || rawNumBuffered > UINT32_MAX) {
-    if (centroidBuf) RedisModule_Free(centroidBuf);
+    if (centroidBuf) ValkeyModule_Free(centroidBuf);
     return nullptr;
   }
   auto [bufferBuf, bufferBufLen] = r.GetBlob();
   if (!r.Ok()) {
-    if (centroidBuf) RedisModule_Free(centroidBuf);
-    if (bufferBuf) RedisModule_Free(bufferBuf);
+    if (centroidBuf) ValkeyModule_Free(centroidBuf);
+    if (bufferBuf) ValkeyModule_Free(bufferBuf);
     return nullptr;
   }
 
@@ -86,21 +86,21 @@ static TdigestSketch* ReadTdigestSketch(RdbReader& r) {
       static_cast<uint64_t>(bufferBufLen) != rawNumBuffered * sizeof(TdigestSketch::Centroid) ||
       !ValidateTdigestFields(compression, rawNumCentroids, rawNumBuffered, mergedWeight, unmergedWeight,
                               rawMin, rawMax)) {
-    if (centroidBuf) RedisModule_Free(centroidBuf);
-    if (bufferBuf) RedisModule_Free(bufferBuf);
+    if (centroidBuf) ValkeyModule_Free(centroidBuf);
+    if (bufferBuf) ValkeyModule_Free(bufferBuf);
     return nullptr;
   }
 
   auto maybeSketch = TdigestSketch::Create(compression);
   if (!maybeSketch) {
-    if (centroidBuf) RedisModule_Free(centroidBuf);
-    if (bufferBuf) RedisModule_Free(bufferBuf);
+    if (centroidBuf) ValkeyModule_Free(centroidBuf);
+    if (bufferBuf) ValkeyModule_Free(bufferBuf);
     return nullptr;
   }
   if (!maybeSketch->AllocateForLoad(static_cast<uint32_t>(rawNumCentroids),
                                      static_cast<uint32_t>(rawNumBuffered))) {
-    if (centroidBuf) RedisModule_Free(centroidBuf);
-    if (bufferBuf) RedisModule_Free(bufferBuf);
+    if (centroidBuf) ValkeyModule_Free(centroidBuf);
+    if (bufferBuf) ValkeyModule_Free(bufferBuf);
     return nullptr;
   }
 
@@ -110,8 +110,8 @@ static TdigestSketch* ReadTdigestSketch(RdbReader& r) {
     TdigestSketch::Centroid c{};
     std::memcpy(&c, centroidBuf + i * sizeof(TdigestSketch::Centroid), sizeof(c));
     if (!std::isfinite(c.mean) || !std::isfinite(c.weight) || c.weight <= 0.0 || c.mean < prevMean) {
-      if (centroidBuf) RedisModule_Free(centroidBuf);
-      if (bufferBuf) RedisModule_Free(bufferBuf);
+      if (centroidBuf) ValkeyModule_Free(centroidBuf);
+      if (bufferBuf) ValkeyModule_Free(bufferBuf);
       return nullptr;
     }
     prevMean = c.mean;
@@ -123,15 +123,15 @@ static TdigestSketch* ReadTdigestSketch(RdbReader& r) {
     TdigestSketch::Centroid c{};
     std::memcpy(&c, bufferBuf + i * sizeof(TdigestSketch::Centroid), sizeof(c));
     if (!std::isfinite(c.mean) || !std::isfinite(c.weight) || c.weight <= 0.0) {
-      if (centroidBuf) RedisModule_Free(centroidBuf);
-      if (bufferBuf) RedisModule_Free(bufferBuf);
+      if (centroidBuf) ValkeyModule_Free(centroidBuf);
+      if (bufferBuf) ValkeyModule_Free(bufferBuf);
       return nullptr;
     }
     sumBuffered += c.weight;
     maybeSketch->AppendBufferedForLoad(c.mean, c.weight);
   }
-  if (centroidBuf) RedisModule_Free(centroidBuf);
-  if (bufferBuf) RedisModule_Free(bufferBuf);
+  if (centroidBuf) ValkeyModule_Free(centroidBuf);
+  if (bufferBuf) ValkeyModule_Free(bufferBuf);
 
   if (!std::isfinite(sumMerged) || !std::isfinite(sumBuffered)) return nullptr;
   if ((rawNumCentroids == 0 && mergedWeight != 0.0) || (rawNumCentroids > 0 && mergedWeight == 0.0)) {
@@ -285,31 +285,31 @@ TdigestSketch* TdigestDeserializeChunk(const void* data, size_t length) {
 
 // --- Module type callbacks ---
 
-RedisModuleType* TdigestType = nullptr;
+ValkeyModuleType* TdigestType = nullptr;
 
-void* RdbLoadTdigest(RedisModuleIO* rdb, int encver) {
+void* RdbLoadTdigest(ValkeyModuleIO* rdb, int encver) {
   if (encver != kTdigestEncVerCurrent) return nullptr;
   RdbReader reader(rdb);
   return ReadTdigestSketch(reader);
 }
 
-void RdbSaveTdigest(RedisModuleIO* rdb, void* value) {
+void RdbSaveTdigest(ValkeyModuleIO* rdb, void* value) {
   RdbWriter writer(rdb);
   WriteTdigestSketch(*static_cast<TdigestSketch*>(value), writer);
 }
 
-void AofRewriteTdigest(RedisModuleIO* aof, RedisModuleString* key, void* value) {
+void AofRewriteTdigest(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value) {
   auto* sketch = static_cast<TdigestSketch*>(value);
 
   size_t chunkBytes = TdigestComputeChunkSize(*sketch);
   auto* buf = static_cast<char*>(RMAlloc(chunkBytes));
   if (!buf) {
-    RedisModule_LogIOError(aof, "warning",
+    ValkeyModule_LogIOError(aof, "warning",
       "GeminiBloom: T-Digest AOF rewrite allocation failure, key omitted");
     return;
   }
   TdigestSerializeChunk(*sketch, buf);
-  RedisModule_EmitAOF(aof, "TDIGEST.LOADCHUNK", "sb", key, buf, chunkBytes);
+  ValkeyModule_EmitAOF(aof, "TDIGEST.LOADCHUNK", "sb", key, buf, chunkBytes);
   RMFree(buf);
 }
 
@@ -328,19 +328,19 @@ size_t TdigestMemUsage(const void* value) {
          static_cast<size_t>(sketch->BufferCapacity()) * sizeof(TdigestSketch::Centroid);
 }
 
-size_t TdigestMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
+size_t TdigestMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
   (void)ctx;
   (void)sample_size;
   return TdigestMemUsage(value);
 }
 
-void DigestTdigest(RedisModuleDigest* digest, void* value) {
+void DigestTdigest(ValkeyModuleDigest* digest, void* value) {
   auto* sketch = static_cast<TdigestSketch*>(value);
 
   auto addDouble = [&](double v) {
     uint64_t bits = 0;
     std::memcpy(&bits, &v, sizeof(bits));
-    RedisModule_DigestAddLongLong(digest, static_cast<long long>(bits));
+    ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(bits));
   };
 
   addDouble(sketch->Compression());
@@ -350,20 +350,20 @@ void DigestTdigest(RedisModuleDigest* digest, void* value) {
     addDouble(sketch->Min());
     addDouble(sketch->Max());
   }
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumCompressions()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumCentroids()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumBuffered()));
-  RedisModule_DigestAddStringBuffer(digest,
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumCompressions()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumCentroids()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumBuffered()));
+  ValkeyModule_DigestAddStringBuffer(digest,
     reinterpret_cast<const char*>(sketch->GetCentroidArray()),
     static_cast<size_t>(sketch->NumCentroids()) * sizeof(TdigestSketch::Centroid));
-  RedisModule_DigestAddStringBuffer(digest,
+  ValkeyModule_DigestAddStringBuffer(digest,
     reinterpret_cast<const char*>(sketch->GetBufferArray()),
     static_cast<size_t>(sketch->NumBuffered()) * sizeof(TdigestSketch::Centroid));
 
-  RedisModule_DigestEndSequence(digest);
+  ValkeyModule_DigestEndSequence(digest);
 }
 
-void* CopyTdigest2(RedisModuleKeyOptCtx* ctx, const void* value) {
+void* CopyTdigest2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   (void)ctx;
   auto maybeCopy = static_cast<const TdigestSketch*>(value)->Clone();
   if (!maybeCopy) return nullptr;
@@ -373,33 +373,33 @@ void* CopyTdigest2(RedisModuleKeyOptCtx* ctx, const void* value) {
   return sketch;
 }
 
-size_t FreeEffortTdigest2(RedisModuleKeyOptCtx* ctx, const void* value) {
+size_t FreeEffortTdigest2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   (void)ctx;
   (void)value;
   return 3;  // sketch object + centroid array + buffer array
 }
 
-int DefragTdigest(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value) {
+int DefragTdigest(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value) {
   (void)key;
   auto* sketch = static_cast<TdigestSketch*>(*value);
 
-  if (auto* relocated = static_cast<TdigestSketch*>(RedisModule_DefragAlloc(ctx, sketch))) {
+  if (auto* relocated = static_cast<TdigestSketch*>(ValkeyModule_DefragAlloc(ctx, sketch))) {
     sketch = relocated;
     *value = sketch;
   }
 
   if (auto* relocatedCentroids =
-        static_cast<TdigestSketch::Centroid*>(RedisModule_DefragAlloc(ctx, sketch->GetCentroidArray()))) {
+        static_cast<TdigestSketch::Centroid*>(ValkeyModule_DefragAlloc(ctx, sketch->GetCentroidArray()))) {
     sketch->AdoptCentroidArray(relocatedCentroids);
   }
 
   if (auto* relocatedPrefix =
-        static_cast<double*>(RedisModule_DefragAlloc(ctx, sketch->GetPrefixWeightsArray()))) {
+        static_cast<double*>(ValkeyModule_DefragAlloc(ctx, sketch->GetPrefixWeightsArray()))) {
     sketch->AdoptPrefixWeightsArray(relocatedPrefix);
   }
 
   if (auto* relocatedBuffer =
-        static_cast<TdigestSketch::Centroid*>(RedisModule_DefragAlloc(ctx, sketch->GetBufferArray()))) {
+        static_cast<TdigestSketch::Centroid*>(ValkeyModule_DefragAlloc(ctx, sketch->GetBufferArray()))) {
     sketch->AdoptBufferArray(relocatedBuffer);
   }
 

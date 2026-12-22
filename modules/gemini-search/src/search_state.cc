@@ -271,12 +271,12 @@ bool IsOnTimeoutReturn() {
   return false;
 }
 
-int ReplyQueryError(RedisModuleCtx* ctx, const char* error) {
+int ReplyQueryError(ValkeyModuleCtx* ctx, const char* error) {
   if (std::strcmp(error, "ERR query timeout") == 0 && IsOnTimeoutReturn()) {
-    RedisModule_ReplyWithArray(ctx, 1);
-    return RedisModule_ReplyWithLongLong(ctx, 0);
+    ValkeyModule_ReplyWithArray(ctx, 1);
+    return ValkeyModule_ReplyWithLongLong(ctx, 0);
   }
-  return RedisModule_ReplyWithError(ctx, error);
+  return ValkeyModule_ReplyWithError(ctx, error);
 }
 
 void RemoveIndexCursors(const std::string& name) {
@@ -563,15 +563,15 @@ bool TryParseDouble(const std::string& s, double& out) {
          !std::isinf(out);
 }
 
-std::string_view ArgView(RedisModuleString* s) {
+std::string_view ArgView(ValkeyModuleString* s) {
   size_t len;
-  const char* data = RedisModule_StringPtrLen(s, &len);
+  const char* data = ValkeyModule_StringPtrLen(s, &len);
   return {data, len};
 }
 
-std::string ArgStr(RedisModuleString* s) {
+std::string ArgStr(ValkeyModuleString* s) {
   size_t len;
-  const char* data = RedisModule_StringPtrLen(s, &len);
+  const char* data = ValkeyModule_StringPtrLen(s, &len);
   return {data, len};
 }
 

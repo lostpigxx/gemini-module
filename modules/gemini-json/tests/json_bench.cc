@@ -1,9 +1,9 @@
-#define REDISMODULE_API
+#define VALKEYMODULE_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 #include "json_parse.h"
 #include "json_path.h"
 #include "json_serialize.h"
@@ -89,7 +89,7 @@ static std::string GenerateEscapedJson(int num_items) {
 }
 
 int main() {
-  InstallMockRedisModuleIO();
+  InstallMockValkeyModuleIO();
   volatile size_t sink = 0;
 
   std::printf("=== gemini-json Benchmark ===\n\n");

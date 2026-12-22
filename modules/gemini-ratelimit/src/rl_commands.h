@@ -1,15 +1,15 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #endif
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 namespace gemini_ratelimit {
 
-int RegisterRateLimitCommands(RedisModuleCtx* ctx);
+int RegisterRateLimitCommands(ValkeyModuleCtx* ctx);
 void DiscardRateLimitChunks(uint64_t client);
 void ClearRateLimitChunkStaging(int dbnum);
 void SwapRateLimitChunkStaging(int db1, int db2);

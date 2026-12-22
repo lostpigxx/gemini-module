@@ -71,7 +71,7 @@ class HnswIndex : public VectorIndexBase {
   int max_level_ = -1;
   size_t live_count_ = 0;
 
-  // Dense node storage indexed by uint32_t node_id (allocated via RedisModule_Alloc)
+  // Dense node storage indexed by uint32_t node_id (allocated via ValkeyModule_Alloc)
   gemini_search::RmVector<float> vectors_;
   gemini_search::RmVector<float> inv_norms_;  // Precomputed 1/||v|| for FP32 Cosine
   gemini_search::RmVector<uint8_t> sq8_vectors_;

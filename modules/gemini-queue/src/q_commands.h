@@ -2,16 +2,16 @@
 
 #include <cstdint>
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #endif
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 namespace gemini_queue {
 
-int RegisterQueueCommands(RedisModuleCtx* ctx);
+int RegisterQueueCommands(ValkeyModuleCtx* ctx);
 void ClearQueueChunkStaging(int dbnum);
 void SwapQueueChunkStaging(int db1, int db2);
 void PruneStaleQueueChunkStaging(int64_t now_ms);
