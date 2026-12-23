@@ -20,6 +20,7 @@ from ..config import SoakConfig
 from ..shadow.model import OpJournal, ShadowModel, digest_obj, make_json_doc, make_vec_bytes
 from ..topology import BaseTopology, MasterReplicaTopology, RedisNode, find_free_port
 from ..workload.runner import WorkerPool
+from ..workload.state_wl import bootstrap_state, control_key
 from ..workload.search_wl import exercise_temp_index_lifecycle
 from .asan_concurrency import AsanConcurrencyChaosMixin
 from .extreme import ExtremeHnswChaosMixin
@@ -107,7 +108,13 @@ class ChaosEngine(
         fn = handlers.get(phase)
         if fn is None:
             raise ValueError(f"Unknown chaos phase: {phase}")
-        return fn(round_idx)
+        self.pool.expect_memory_pressure = phase in {
+            "P3_evict", "P_compound_fork_evict_ddl", "P_cluster_expire_evict", "P_extreme_zipf_lfu",
+        }
+        try:
+            return fn(round_idx)
+        finally:
+            self.pool.expect_memory_pressure = False
 
     # ── P2: Expiration (E1..E7) ────────────────────────────────────────────
     def _p2_expire(self, round_idx: int) -> str:
@@ -184,6 +191,12 @@ class ChaosEngine(
             rc.close()
 
     # ── P3: Eviction (8 policies + maxmemory pressure) ─────────────────────
+    def _begin_allkeys_eviction(self):
+        # Let multi-command cycles finish before any persistent key can disappear.
+        self.pool.pause()
+        self.shadow.allkeys_eviction_active = True
+        self.pool.resume()
+
     def _p3_evict(self, round_idx: int) -> str:
         mc = self.topo.master.connect(decode_responses=False, timeout=15.0)
         # Rotate through 2-3 policies per round (or all 8 across rounds).
@@ -203,8 +216,9 @@ class ChaosEngine(
             evicted_before = int(mc.info("stats").get("evicted_keys", 0))
 
             for pol in policies_this_round:
+                if pol.startswith("allkeys-") and not self.shadow.allkeys_eviction_active:
+                    self._begin_allkeys_eviction()
                 mc.config_set("maxmemory-policy", pol)
-                self.shadow.allkeys_eviction_active = pol.startswith("allkeys-")
                 if pol == "noeviction":
                     # Lower maxmemory temporarily to trigger OOM on writes, verify reads still work
                     used = int(mc.info("memory").get("used_memory", 0))
@@ -299,6 +313,9 @@ class ChaosEngine(
                         for rec, ex in zip(batch, pipe.execute()):
                             if not ex:
                                 self.shadow.delete(rec.key)
+                    bootstrap_state(mc, self.shadow)
+                    if not self.topo.wait_repl_synced(timeout_sec=30):
+                        raise AssertionError("Eviction controls did not reach the replica")
                 finally:
                     self.shadow.allkeys_eviction_active = False
                     self.pool.resume()
@@ -560,10 +577,10 @@ class ChaosEngine(
                 headroom = 6 if is_smoke else (16 if self.cfg.mode == "stress" else 48)
                 target_mb = min(self.cfg.evict_drop_mb, used_mb + headroom)
 
+                self._begin_allkeys_eviction()
                 mc.config_set("maxmemory-policy", "allkeys-lru")
                 mc.config_set("maxmemory", f"{target_mb}mb")
                 mc.config_set("maxmemory-eviction-tenacity", "100")
-                self.shadow.allkeys_eviction_active = True
 
                 ddl_t.start()
                 # Trigger BGSAVE while pumping evictable keys + concurrent DDL
@@ -629,6 +646,9 @@ class ChaosEngine(
                         for rec, ex in zip(batch, pipe.execute()):
                             if not ex:
                                 self.shadow.delete(rec.key)
+                    bootstrap_state(mc, self.shadow)
+                    if not self.topo.wait_repl_synced(timeout_sec=30):
+                        raise AssertionError("Eviction controls did not reach the replica")
                 finally:
                     self.shadow.allkeys_eviction_active = False
                     self.pool.resume()
@@ -1088,14 +1108,26 @@ class ChaosEngine(
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # ── Cluster Profile Phases (MIGRATE, Failover, Outage, Expire/Evict) ──
+    def _start_cluster_disruption(self):
+        # Drain multi-command cycles and replicate their results before the first
+        # cut. Workers then continue on separate pressure keys throughout the fault.
+        self.pool.pause()
+        try:
+            if not self.topo.wait_converged(timeout_sec=30.0):
+                raise AssertionError("Replicas did not catch up before cluster disruption")
+            self.pool.allow_transient_disconnect = True
+        finally:
+            self.pool.resume()
+
     def _p_cluster_migrate(self, round_idx: int) -> str:
         assert isinstance(self.topo, ClusterTopology)
-        self.pool.allow_transient_disconnect = True
+        self._start_cluster_disruption()
         try:
             # Collect populated slots across shards (HASH, JSON, VECTOR) to bounce continuously
             max_slots = 6 if self.cfg.mode == "smoke" else 16
             cand_keys = (
-                [r.key for r in self.shadow.snapshot_by_module("hash_idx")[:24]]
+                [control_key("queue")]  # shared slot with RateLimit and all CRDT types
+                + [r.key for r in self.shadow.snapshot_by_module("hash_idx")[:24]]
                 + [r.key for r in self.shadow.snapshot_by_module("json_idx")[:24]]
                 + [r.key for r in self.shadow.snapshot_by_module("vec")[:16]]
             )
@@ -1146,7 +1178,7 @@ class ChaosEngine(
 
     def _p_cluster_failover(self, round_idx: int) -> str:
         assert isinstance(self.topo, ClusterTopology)
-        self.pool.allow_transient_disconnect = True
+        self._start_cluster_disruption()
         self.shadow.unreconciled_failover = True
         try:
             # In non-smoke runs, perform multiple failovers across the phase window including
@@ -1261,7 +1293,7 @@ class ChaosEngine(
     def _p_cluster_migrate_kill(self, round_idx: int) -> str:
         """Start live slot MIGRATE from a shard while workers write, then SIGKILL source primary mid-flight."""
         assert isinstance(self.topo, ClusterTopology)
-        self.pool.allow_transient_disconnect = True
+        self._start_cluster_disruption()
         self.shadow.unreconciled_failover = True
         try:
             target_shard = round_idx % 3
@@ -1394,7 +1426,7 @@ class ChaosEngine(
 
     def _p_cluster_outage(self, round_idx: int) -> str:
         assert isinstance(self.topo, ClusterTopology)
-        self.pool.allow_transient_disconnect = True
+        self._start_cluster_disruption()
         try:
             max_outages = 1 if self.cfg.mode == "smoke" else 3
             deadline = time.monotonic() + float(self.cfg.phase_sec)

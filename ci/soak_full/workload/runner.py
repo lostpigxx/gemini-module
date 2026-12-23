@@ -21,13 +21,12 @@ from .graph_wl import step_graph, step_graph_read
 from .json_wl import step_json
 from .noise_wl import step_noise
 from .search_wl import CATS, WORDS, step_cluster_search_read, step_search_read, step_search_write
+from .state_wl import CRDT_TYPES, FAMILIES, read_control, step_state
 from .timeseries_wl import step_timeseries, step_timeseries_read
 
 
 # Errors that are expected during specific chaos phases (OOM, LOADING, failover/restart, slot migrate)
 BENIGN_ERROR_SUBSTRINGS = (
-    "OOM command not allowed",
-    "command not allowed when used memory > 'maxmemory'",
     "LOADING Redis is loading",
     "READONLY You can't write against a read only replica",
     "non scaling filter is full",
@@ -61,6 +60,7 @@ TRANSIENT_CHAOS_SUBSTRINGS = (
     "Connection closed",
     "Connection refused",
     "Connection reset",
+    "DISCONNECTED:",  # shard RPC disconnected during an injected outage
     "Broken pipe",
     "RPC failed",
     "RPC timeout",
@@ -101,6 +101,26 @@ class LatencyTracker:
         with self._lock:
             return sum(self._counts.values())
 
+    def cycle_counts(self):
+        with self._lock:
+            return {
+                "queue": self._counts["queue.cycle"],
+                "ratelimit": self._counts["ratelimit.cycle"],
+                "crdt": sum(self._counts[f"crdt.{kind}.cycle"] for kind in CRDT_TYPES),
+            }
+
+    def require_progress(self, before):
+        counts = self.cycle_counts()
+        missing = [name for name in FAMILIES if counts[name] <= before.get(name, 0)]
+        if missing:
+            raise AssertionError(f"No completed workload cycles for {missing}: {counts}")
+        if not before:
+            with self._lock:
+                missing_types = [kind for kind in CRDT_TYPES if not self._counts[f"crdt.{kind}.cycle"]]
+            if missing_types:
+                raise AssertionError(f"No completed CRDT cycles for {missing_types}")
+        return counts
+
     def summary(self) -> Dict[str, Dict[str, float]]:
         out: Dict[str, Dict[str, float]] = {}
         with self._lock:
@@ -138,6 +158,8 @@ class WorkerPool:
         self.shadow = shadow
         self.journal = journal
         self.latencies = latencies
+        self._families = tuple(cfg.workload_weights)
+        self._weights = tuple(cfg.workload_weights.values())
 
         self._stop_evt = threading.Event()
         self._run_evt = threading.Event()
@@ -150,6 +172,7 @@ class WorkerPool:
         self._fatal_lock = threading.Lock()
         self.fatal_error: Optional[Tuple[str, BaseException]] = None
         self.allow_transient_disconnect: bool = False
+        self.expect_memory_pressure = False
 
     def start(self) -> None:
         for wid in range(self.cfg.workers):
@@ -181,7 +204,7 @@ class WorkerPool:
             while self._in_flight > 0:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    break
+                    raise TimeoutError(f"{self._in_flight} soak operations did not drain")
                 self._all_idle.wait(timeout=min(0.2, rem))
 
     def resume(self) -> None:
@@ -238,11 +261,26 @@ class WorkerPool:
         if isinstance(exc, (redis.ConnectionError, redis.TimeoutError)):
             return self.allow_transient_disconnect
         msg = str(exc)
+        if isinstance(exc, redis.ResponseError) and "maxmemory" in msg and "command not allowed" in msg.lower():
+            return self.expect_memory_pressure
         if any(sub in msg for sub in BENIGN_ERROR_SUBSTRINGS):
             return True
         if self.allow_transient_disconnect and any(sub in msg for sub in TRANSIENT_CHAOS_SUBSTRINGS):
             return True
         return False
+
+    def _mixed_step(self, conn, rng, wid, primaries=None):
+        module = rng.choices(self._families, weights=self._weights)[0]
+        if module in FAMILIES:
+            return step_state(conn, self.shadow, self.journal, rng, wid, module, self.allow_transient_disconnect)
+        args = (conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
+        if module in ("search", "timeseries"):
+            read_conn = rng.choice(primaries) if primaries else None
+            step = step_search_write if module == "search" else step_timeseries
+            return step(*args, read_conn=read_conn)
+        if module == "noise":
+            return step_noise(conn, self.cfg, self.shadow, rng, wid, self.cfg.workers)
+        return {"json": step_json, "bloom": step_bloom, "bitmap": step_bitmap, "graph": step_graph}[module](*args)
 
     def _master_worker(self, wid: int, proto: int) -> None:
         if isinstance(self.topo, ClusterTopology):
@@ -277,30 +315,7 @@ class WorkerPool:
                 if rng.random() < 0.15:
                     fam = self._step_pipeline_burst(conn, rng, wid)
                 else:
-                    w = self.cfg.workload_weights
-                    w_json = float(w.get("json", 0.18))
-                    w_search = float(w.get("search", 0.24))
-                    w_bloom = float(w.get("bloom", 0.16))
-                    w_bitmap = float(w.get("bitmap", 0.10))
-                    w_ts = float(w.get("timeseries", 0.14))
-                    w_graph = float(w.get("graph", 0.12))
-                    w_noise = float(w.get("noise", 0.06))
-                    total_w = max(1e-9, w_json + w_search + w_bloom + w_bitmap + w_ts + w_graph + w_noise)
-                    r = rng.random() * total_w
-                    if r < w_json:
-                        fam = step_json(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                    elif r < w_json + w_search:
-                        fam = step_search_write(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                    elif r < w_json + w_search + w_bloom:
-                        fam = step_bloom(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                    elif r < w_json + w_search + w_bloom + w_bitmap:
-                        fam = step_bitmap(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                    elif r < w_json + w_search + w_bloom + w_bitmap + w_ts:
-                        fam = step_timeseries(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                    elif r < w_json + w_search + w_bloom + w_bitmap + w_ts + w_graph:
-                        fam = step_graph(conn, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                    else:
-                        fam = step_noise(conn, self.cfg, self.shadow, rng, wid, self.cfg.workers)
+                    fam = self._mixed_step(conn, rng, wid)
                 self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
 
             except AssertionError as ae:
@@ -358,7 +373,9 @@ class WorkerPool:
 
                 t0 = time.monotonic()
                 rc_pick = rng.random()
-                if rc_pick < 0.18:
+                if rc_pick >= 0.82 and not self.shadow.allkeys_eviction_active and not self.allow_transient_disconnect:
+                    fam = read_control(conn, rng)
+                elif rc_pick < 0.18:
                     fam = "replica." + step_bitmap_read(conn, self.cfg, rng)
                 elif rc_pick < 0.36:
                     fam = "replica." + step_timeseries_read(conn, self.cfg, rng)
@@ -433,36 +450,7 @@ class WorkerPool:
                     cur_ports = ports
 
                 t0 = time.monotonic()
-                w = self.cfg.workload_weights
-                w_json = float(w.get("json", 0.18))
-                w_search = float(w.get("search", 0.30))
-                w_bloom = float(w.get("bloom", 0.14))
-                w_bitmap = float(w.get("bitmap", 0.10))
-                w_ts = float(w.get("timeseries", 0.12))
-                w_graph = float(w.get("graph", 0.10))
-                w_noise = float(w.get("noise", 0.06))
-                total_w = max(1e-9, w_json + w_search + w_bloom + w_bitmap + w_ts + w_graph + w_noise)
-                r = rng.random() * total_w
-                if r < w_json:
-                    fam = step_json(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                elif r < w_json + w_search:
-                    read_c = p_conns[rng.randrange(len(p_conns))]
-                    fam = step_search_write(
-                        rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers, read_conn=read_c
-                    )
-                elif r < w_json + w_search + w_bloom:
-                    fam = step_bloom(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                elif r < w_json + w_search + w_bloom + w_bitmap:
-                    fam = step_bitmap(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                elif r < w_json + w_search + w_bloom + w_bitmap + w_ts:
-                    read_c = p_conns[rng.randrange(len(p_conns))]
-                    fam = step_timeseries(
-                        rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers, read_conn=read_c
-                    )
-                elif r < w_json + w_search + w_bloom + w_bitmap + w_ts + w_graph:
-                    fam = step_graph(rc, self.cfg, self.shadow, self.journal, rng, wid, self.cfg.workers)
-                else:
-                    fam = step_noise(rc, self.cfg, self.shadow, rng, wid, self.cfg.workers)
+                fam = self._mixed_step(rc, rng, wid, p_conns)
                 self.latencies.record(fam, (time.monotonic() - t0) * 1000.0)
             except AssertionError as ae:
                 self._record_fatal(f"cluster-worker-{wid}", ae)

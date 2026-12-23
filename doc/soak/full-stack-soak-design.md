@@ -1,7 +1,22 @@
 # Gemini Full-Stack Soak Test 设计文档
 
-> **状态：已实现并扩展至 5 模块**（初版设计基线：3 模块草案 v0.1；当前 `ci/soak_full/` 已落地并支持 Redis 7.2.x / Valkey 9.0.x 下 `gemini-bloom` / `gemini-json` / `gemini-search` / `gemini-bitmap` / `gemini-timeseries` 五模块同载、6 档规模模式与 8 种故障画像，最新用法请参考 [ci/README.md](../../ci/README.md)）  
+> **当前实现**支持 Valkey 9.1+ 上的九模块混合负载，提供 6 档规模、8 种场景。长测仅通过 `ci/run_full_soak.sh` 手动启动，未接入 GitHub Actions。命令和报告说明见 [ci/README.md](../../ci/README.md#2-full-stack-soak-cisoak_full)。
+>
 > 目标读者：soak 框架维护者、各 module 开发者
+
+## 九模块长测
+
+`mini` 和 `4g1h` 分别使用 1 GB 和 4 GB 内存预算，运行 1 小时。`full` 运行 24 小时，`marathon` 运行 72 小时。使用 `--profile cluster-failover` 可在三主三从上验证迁槽和故障切换。
+
+Queue、RateLimit、CRDT 各占加权选择的 6%，其余负载按各场景原有比例分配。每个写线程复用固定数量的键。另有 7 个长期保留的校验键放在同一个槽中，迁槽时一起移动。
+
+- Queue 校验父子依赖、租约续期、确认、死信重放。测试实例关闭完成记录的默认一小时过期时间，每个队列最多保留一条已完成的父任务。
+- RateLimit 在固定逻辑时间下检查令牌桶和并发限制，核对拒绝请求、续期、实际用量结算、重复结算和退款后的余额。
+- CRDT 校验计数器、集合、LWW、多值寄存器和映射。通过增量重建原键并重复投递，检查计数、删除结果和幂等性。主从属于同一个逻辑站点，多站点并发收敛由 `ci/crdt_soak_test.py` 单独覆盖。
+
+每轮检查点分别读取主节点和副本，与测试端记录的预期状态逐键核对。故障注入期间使用独立的压力键。报告分别列出业务循环、压力操作和副本读取次数。清理时检查所有节点键数归零，并记录重置命令统计前后的内存。
+
+下文保留初版设计，当前执行范围以 [运行说明](../../ci/README.md#2-full-stack-soak-cisoak_full) 和脚本为准。
 
 ---
 

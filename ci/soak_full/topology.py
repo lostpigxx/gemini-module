@@ -1,4 +1,4 @@
-"""Master + Replica Redis 7 topology lifecycle with all 6 Gemini modules loaded."""
+"""Primary and replica lifecycle for the nine-module Valkey soak."""
 
 from __future__ import annotations
 
@@ -82,7 +82,7 @@ def _build_sanitizer_env(cfg: SoakConfig, workdir: str) -> Dict[str, str]:
     """Build sanitizer preload & option env vars for RedisNode.start()."""
     kind = cfg.sanitizer
     if kind == "auto":
-        for so in (cfg.search_so, cfg.json_so, cfg.bloom_so, cfg.bitmap_so, cfg.timeseries_so, cfg.graph_so):
+        for so in cfg.module_paths:
             det = _detect_so_sanitizer(so)
             if det != "none":
                 kind = det
@@ -182,13 +182,12 @@ class RedisNode:
             "latency-monitor-threshold 50",
             "slowlog-log-slower-than 10000",
             "enable-debug-command local",
-            # Load order: json -> bloom -> search -> bitmap -> timeseries -> graph (search depends on json notifications)
-            f"loadmodule {self.cfg.json_so}",
-            f"loadmodule {self.cfg.bloom_so}",
-            f"loadmodule {self.cfg.search_so}",
-            f"loadmodule {self.cfg.bitmap_so}",
-            f"loadmodule {self.cfg.timeseries_so}",
-            f"loadmodule {self.cfg.graph_so}",
+            # Primaries and their replicas are one logical CRDT site, including after promotion.
+            "GeminiCRDT.site-id soak",
+            # The completed parent of the control DAG must outlive the 1h default TTL.
+            # Each workload key holds at most one completed job.
+            "GeminiQueue.completed-ttl-ms 0",
+            *(f'loadmodule "{path}"' for path in self.cfg.module_paths),
         ]
         if replicaof is not None:
             lines.append(f"replicaof {replicaof[0]} {replicaof[1]}")
@@ -209,12 +208,14 @@ class RedisNode:
             proc_env.update(san_env)
             if env:
                 proc_env.update(env)
-        self.proc = subprocess.Popen(
-            [self.cfg.redis_server, self.conf_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=proc_env,
-        )
+        # A long-lived server must not block on an unread stderr pipe.
+        with open(self.log_path, "ab") as log:
+            self.proc = subprocess.Popen(
+                [self.cfg.redis_server, self.conf_path],
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                env=proc_env,
+            )
         deadline = time.monotonic() + timeout_sec
         last_err: Optional[Exception] = None
         while time.monotonic() < deadline:
@@ -276,9 +277,8 @@ class RedisNode:
             self.proc = None
             return
         try:
-            c = self.connect(timeout=5.0)
-            c.execute_command("SHUTDOWN", "SAVE" if save else "NOSAVE")
-            c.close()
+            with self.connect(timeout=5.0) as c:
+                c.execute_command("SHUTDOWN", "SAVE" if save else "NOSAVE")
         except Exception:
             pass
         try:

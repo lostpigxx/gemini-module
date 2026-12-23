@@ -213,7 +213,7 @@ tclsh modules/gemini-crdt/tests/tcl/crdt_test.tcl ./build/gemini_crdt.so
 # For offline builds, preload gemini-module:valkey9-deps-v1 as described in ci/README.md.
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 
-# Full-stack 6-module soak smoke test (~60s)
+# Manual full-stack smoke test with all 9 modules
 ci/run_full_soak.sh smoke
 ```
 

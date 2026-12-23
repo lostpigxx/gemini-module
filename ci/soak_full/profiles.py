@@ -9,17 +9,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Dict, List, Optional
 
-from .config import ALL_CHAOS_PHASES, SoakConfig
-
-DEFAULT_WORKLOAD_WEIGHTS: Dict[str, float] = {
-    "json": 0.18,
-    "search": 0.24,
-    "bloom": 0.16,
-    "bitmap": 0.10,
-    "timeseries": 0.14,
-    "graph": 0.12,
-    "noise": 0.06,
-}
+from .config import ALL_CHAOS_PHASES, DEFAULT_WEIGHTS, SoakConfig, mixed_weights
 
 
 @dataclasses.dataclass(frozen=True)
@@ -29,7 +19,7 @@ class ProfileSpec:
     topology_kind: str = "master_replica"
     default_phases: List[str] = dataclasses.field(default_factory=lambda: list(ALL_CHAOS_PHASES))
     workload_weights: Dict[str, float] = dataclasses.field(
-        default_factory=lambda: dict(DEFAULT_WORKLOAD_WEIGHTS)
+        default_factory=lambda: dict(DEFAULT_WEIGHTS)
     )
     extra_redis_conf: List[str] = dataclasses.field(default_factory=list)
     min_recall_threshold: float = 0.65
@@ -41,10 +31,10 @@ class ProfileSpec:
 PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
     "default": ProfileSpec(
         name="default",
-        description="Full-stack mixed soak (master+replica, all 6 modules, P2..P8 chaos).",
+        description="Full-stack mixed soak (master+replica, all 9 modules, P2..P8 chaos).",
         topology_kind="master_replica",
         default_phases=list(ALL_CHAOS_PHASES),
-        workload_weights=dict(DEFAULT_WORKLOAD_WEIGHTS),
+        workload_weights=dict(DEFAULT_WEIGHTS),
     ),
     "crash-recovery": ProfileSpec(
         name="crash-recovery",
@@ -145,7 +135,7 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "BlockClient / SearchExecutor queries (AD12), lazyfree bio-thread free races "
             "(UNLINK/EXPIRE/FLUSHDB ASYNC + BGSAVE), FT.DROPINDEX DD / FT.ALTER racing "
             "against live async queries & cursors, and activedefrag / MEMORY PURGE "
-            "concurrency across all 6 modules."
+            "concurrency across all 9 modules."
         ),
         topology_kind="master_replica",
         default_phases=[
@@ -232,7 +222,7 @@ PROFILE_REGISTRY: Dict[str, ProfileSpec] = {
             "RDB malformed/truncated fuzz soak & cold restart (PS9): "
             "mutated/truncated RESTORE fuzzing across all module data types, "
             "truncated live dump.rdb cold-start fuzzing (verifying zero SIGSEGV/ASan), "
-            "and RDB integrity after a cold restart across all 6 modules."
+            "and RDB integrity after a cold restart across all nine modules."
         ),
         topology_kind="master_replica",
         default_phases=[
@@ -267,7 +257,7 @@ def apply_profile(cfg: SoakConfig, profile_name: str, phases_overridden: bool = 
         )
     cfg.profile = spec.name
     cfg.topology_kind = spec.topology_kind
-    cfg.workload_weights = dict(spec.workload_weights)
+    cfg.workload_weights = mixed_weights(spec.workload_weights)
     cfg.extra_redis_conf = list(spec.extra_redis_conf)
     cfg.min_recall_threshold = spec.min_recall_threshold
     cfg.zipf_alpha = spec.zipf_alpha
