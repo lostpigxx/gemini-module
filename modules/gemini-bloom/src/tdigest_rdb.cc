@@ -388,18 +388,20 @@ int DefragTdigest(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** va
     *value = sketch;
   }
 
-  if (auto* relocatedCentroids =
-        static_cast<TdigestSketch::Centroid*>(ValkeyModule_DefragAlloc(ctx, sketch->GetCentroidArray()))) {
+  // Centroids and prefix weights are allocated on first compression. A
+  // clone may also have no input buffer. Valkey requires an allocated block.
+  auto relocate = [ctx]<typename T>(T* ptr) -> T* {
+    return ptr ? static_cast<T*>(ValkeyModule_DefragAlloc(ctx, ptr)) : nullptr;
+  };
+  if (auto* relocatedCentroids = relocate(sketch->GetCentroidArray())) {
     sketch->AdoptCentroidArray(relocatedCentroids);
   }
 
-  if (auto* relocatedPrefix =
-        static_cast<double*>(ValkeyModule_DefragAlloc(ctx, sketch->GetPrefixWeightsArray()))) {
+  if (auto* relocatedPrefix = relocate(sketch->GetPrefixWeightsArray())) {
     sketch->AdoptPrefixWeightsArray(relocatedPrefix);
   }
 
-  if (auto* relocatedBuffer =
-        static_cast<TdigestSketch::Centroid*>(ValkeyModule_DefragAlloc(ctx, sketch->GetBufferArray()))) {
+  if (auto* relocatedBuffer = relocate(sketch->GetBufferArray())) {
     sketch->AdoptBufferArray(relocatedBuffer);
   }
 

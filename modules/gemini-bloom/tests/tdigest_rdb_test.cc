@@ -22,7 +22,14 @@ extern "C" {
 // Install mock IO before any tests.
 class TdigestRdbTestEnv : public ::testing::Environment {
 public:
-  void SetUp() override { InstallMockValkeyModuleIO(); }
+  void SetUp() override {
+    InstallMockValkeyModuleIO();
+    ValkeyModule_DefragAlloc = [](ValkeyModuleDefragCtx* ctx, void* ptr) {
+      // Valkey needs a real allocation to look up the allocator metadata.
+      EXPECT_NE(ptr, nullptr);
+      return Mock_DefragAlloc(ctx, ptr);
+    };
+  }
 };
 static auto* const gEnv [[maybe_unused]] =
   ::testing::AddGlobalTestEnvironment(new TdigestRdbTestEnv);
@@ -457,6 +464,31 @@ TEST(TdigestModuleType, FreeEffortTdigest2ReturnsConstant) {
   DestroySketch(sketch);
 }
 
+TEST(TdigestModuleType, DefragTdigestSkipsUnallocatedArrays) {
+  auto* sketch = CreateSketch(100.0);
+  ASSERT_NE(sketch, nullptr);
+  ASSERT_TRUE(sketch->Add(42.0));
+  ASSERT_EQ(sketch->GetCentroidArray(), nullptr);
+  ASSERT_EQ(sketch->GetPrefixWeightsArray(), nullptr);
+
+  void* value = sketch;
+  EXPECT_EQ(DefragTdigest(nullptr, nullptr, &value), 0);
+  sketch = static_cast<TdigestSketch*>(value);
+  EXPECT_DOUBLE_EQ(sketch->Quantile(0.5), 42.0);
+
+  // Cloning a compressed sketch omits its empty input buffer.
+  value = CopyTdigest2(nullptr, sketch);
+  DestroySketch(sketch);
+  ASSERT_NE(value, nullptr);
+  ASSERT_EQ(static_cast<TdigestSketch*>(value)->GetBufferArray(), nullptr);
+  EXPECT_EQ(DefragTdigest(nullptr, nullptr, &value), 0);
+  auto* clone = static_cast<TdigestSketch*>(value);
+  EXPECT_DOUBLE_EQ(clone->Quantile(0.5), 42.0);
+  EXPECT_TRUE(clone->Add(84.0));
+  EXPECT_DOUBLE_EQ(clone->Max(), 84.0);
+  DestroySketch(clone);
+}
+
 TEST(TdigestModuleType, DefragTdigestRelocatesBuffersAndPreservesData) {
   auto* sketch = CreateSketch(100.0);
   for (int i = 1; i <= 100; i++) sketch->Add(static_cast<double>(i));
@@ -464,6 +496,7 @@ TEST(TdigestModuleType, DefragTdigestRelocatesBuffersAndPreservesData) {
   sketch->Add(101.0);
 
   const TdigestSketch::Centroid* origCentroids = sketch->GetCentroidArray();
+  const double* origPrefix = sketch->GetPrefixWeightsArray();
   const TdigestSketch::Centroid* origBuffer = sketch->GetBufferArray();
 
   void* value = sketch;
@@ -473,6 +506,7 @@ TEST(TdigestModuleType, DefragTdigestRelocatesBuffersAndPreservesData) {
   auto* relocated = static_cast<TdigestSketch*>(value);
   ASSERT_NE(relocated, nullptr);
   EXPECT_NE(relocated->GetCentroidArray(), origCentroids);
+  EXPECT_NE(relocated->GetPrefixWeightsArray(), origPrefix);
   EXPECT_NE(relocated->GetBufferArray(), origBuffer);
   EXPECT_EQ(relocated->NumCentroids(), 100u);
   EXPECT_EQ(relocated->NumBuffered(), 1u);
