@@ -103,13 +103,19 @@ def start_redis(module_path, port, rdb_dir, dbfilename="migrate.rdb"):
 
 
 def stop_redis(proc):
-    if proc and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+    if proc is None:
+        return
+    if proc.poll() is not None:
+        raise RuntimeError(f"Server {proc.pid} exited unexpectedly: {proc.returncode}")
+    proc.terminate()
+    try:
+        code = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
+    if code:
+        raise RuntimeError(f"Server {proc.pid} exited with {code}")
 
 
 def save_snapshot(port, proto):
@@ -326,8 +332,6 @@ def run_direction(src_module, dst_module, src_name, dst_name,
         save_snapshot(port_src, proto)
     finally:
         stop_redis(proc_src)
-
-    time.sleep(1)
 
     port_dst = find_free_port()
     proc_dst, log_dst = start_redis(dst_module, port_dst, rdb_dir)

@@ -220,15 +220,18 @@ else
   header "Stage 1: SKIP_BUILD=1 (using prebuilt modules in $BUILD_DIR)"
 fi
 
-# ── Stage 2: Launch Integration, Compat, Migrate, SDK, Cluster & Soak in parallel ─
-if [ "$RUN_INTEGRATION" -eq 1 ] || [ "$RUN_SOAK" -eq 1 ]; then
-  header "Stage 2: Parallel Integration, Compat, Migrate, SDK, Cluster & Soak"
-fi
-
+# ── Stage 2: Launch Integration, Compat, Migrate, SDK, Cluster & Chaos in parallel ─
 if [ "$RUN_INTEGRATION" -eq 1 ]; then
+header "Stage 2: Parallel Integration, Compat, Migrate, SDK, Cluster & Chaos"
 if [[ $OSTYPE == linux* ]]; then
   launch_job "Runner isolation and failure reporting" python3 ci/runner_test.py
 fi
+# Start both long cluster suites early so short jobs can fill the remaining slots.
+launch_job "Cluster: all 9 modules atomic slot migration (Valkey 9.1)" \
+  python3 ci/all_modules_atomic_slot_migration_test.py "./$BUILD_DIR"
+launch_job "Cluster: 3-node Cluster" \
+  python3 ci/cluster_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
+
 # Tcl suites (all have isolated /tmp files and dynamic ports)
 launch_job "Tcl: gemini-bloom (BF)"      tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl "./$BUILD_DIR/gemini_bloom.so"
 launch_job "Tcl: gemini-bloom (CF)"      tclsh modules/gemini-bloom/tests/tcl/cf_test.tcl "./$BUILD_DIR/gemini_bloom.so"
@@ -284,52 +287,49 @@ launch_job "Cluster: gemini-crdt 3-node Cluster + multi-site sync" \
   python3 ci/crdt_cluster_test.py "./$BUILD_DIR/gemini_crdt.so"
 launch_job "Cluster: gemini-crdt atomic slot migration (Valkey 9)" \
   python3 ci/crdt_atomic_slot_migration_test.py "./$BUILD_DIR/gemini_crdt.so"
-launch_job "Cluster: all 9 modules atomic slot migration (Valkey 9.1)" \
-  python3 ci/all_modules_atomic_slot_migration_test.py "./$BUILD_DIR"
-launch_job "Cluster: 3-node Cluster" \
-  python3 ci/cluster_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
 launch_job "Chaos: 6-node 3-module combined chaos" \
   python3 ci/linux_combined_chaos_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
 launch_job "Regression: Phase 0/1 P0+P1 suite" \
   python3 ci/search_p0_regression_test.py "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bloom.so"
-fi
 
-if [ "$RUN_INTEGRATION" -eq 1 ]; then
-  wait_all_jobs
+wait_all_jobs
+if [[ $FAIL != 0 && $RUN_SOAK == 1 && ${SKIP_SOAK_ON_FAILURE:-0} == 1 ]]; then
+  red "Skipping Soak after a failed integration stage"
+  RUN_SOAK=0
+fi
 fi
 
 if [ "$RUN_SOAK" -eq 1 ]; then
 header "Stage 3: Parallel Soak Suite (max_jobs=$MAX_PARALLEL_JOBS)"
-# Soak tests (bounded concurrency)
-launch_job "Soak: gemini-bloom (${SOAK_DURATION_SEC:-300}s, RESP3)" \
-  env RESP_PROTOCOL=3 SOAK_DURATION_SEC="${SOAK_DURATION_SEC:-300}" python3 ci/bloom_soak_test.py "./$BUILD_DIR/gemini_bloom.so"
-launch_job "Soak: gemini-bloom (${SOAK_DURATION_SEC:-300}s, RESP2)" \
-  env SOAK_DURATION_SEC="${SOAK_DURATION_SEC:-300}" RESP_PROTOCOL=2 python3 ci/bloom_soak_test.py "./$BUILD_DIR/gemini_bloom.so"
-
-launch_job "Soak: gemini-json (${JSON_SOAK_DURATION_SEC:-30}s, RESP3)" \
-  env RESP_PROTOCOL=3 SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" python3 ci/json_soak_test.py "./$BUILD_DIR/gemini_json.so"
-launch_job "Soak: gemini-json (${JSON_SOAK_DURATION_SEC:-30}s, RESP2)" \
-  env SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/json_soak_test.py "./$BUILD_DIR/gemini_json.so"
-launch_job "Soak: gemini-bitmap (${BITMAP_SOAK_DURATION_SEC:-30}s, RESP3)" \
-  env RESP_PROTOCOL=3 SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" python3 ci/bitmap_soak_test.py "./$BUILD_DIR/gemini_bitmap.so"
-launch_job "Soak: gemini-bitmap (${BITMAP_SOAK_DURATION_SEC:-30}s, RESP2)" \
-  env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/bitmap_soak_test.py "./$BUILD_DIR/gemini_bitmap.so"
-launch_job "Soak: gemini-timeseries (${TS_SOAK_DURATION_SEC:-30}s)" \
-  env SOAK_DURATION_SEC="${TS_SOAK_DURATION_SEC:-30}" python3 ci/timeseries_soak_test.py "./$BUILD_DIR/gemini_timeseries.so"
-launch_job "Soak: gemini-graph (${GRAPH_SOAK_DURATION_SEC:-30}s)" \
-  env SOAK_DURATION_SEC="${GRAPH_SOAK_DURATION_SEC:-30}" python3 ci/graph_soak_test.py "./$BUILD_DIR/gemini_graph.so"
-launch_job "Soak: gemini-ratelimit (${RL_SOAK_DURATION_SEC:-30}s)" \
-  env SOAK_DURATION_SEC="${RL_SOAK_DURATION_SEC:-30}" python3 ci/ratelimit_soak_test.py "./$BUILD_DIR/gemini_ratelimit.so"
-launch_job "Soak: gemini-queue (${QUEUE_SOAK_DURATION_SEC:-30}s)" \
-  env SOAK_DURATION_SEC="${QUEUE_SOAK_DURATION_SEC:-30}" python3 ci/queue_soak_test.py "./$BUILD_DIR/gemini_queue.so"
+# With four slots, interleave the 20s suites with the 30s ones to avoid a long final wave.
 launch_job "Soak: gemini-crdt multi-site (${CRDT_SOAK_DURATION_SEC:-30}s)" \
   env SOAK_DURATION_SEC="${CRDT_SOAK_DURATION_SEC:-30}" python3 ci/crdt_soak_test.py "./$BUILD_DIR/gemini_crdt.so"
+launch_job "Soak: gemini-search Cluster (${CLUSTER_SOAK_DURATION_SEC:-30}s)" \
+  env SOAK_DURATION_SEC="${CLUSTER_SOAK_DURATION_SEC:-30}" python3 ci/search_cluster_soak_test.py "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
+launch_job "Soak: gemini-queue (${QUEUE_SOAK_DURATION_SEC:-30}s)" \
+  env SOAK_DURATION_SEC="${QUEUE_SOAK_DURATION_SEC:-30}" python3 ci/queue_soak_test.py "./$BUILD_DIR/gemini_queue.so"
+launch_job "Soak: gemini-ratelimit (${RL_SOAK_DURATION_SEC:-30}s)" \
+  env SOAK_DURATION_SEC="${RL_SOAK_DURATION_SEC:-30}" python3 ci/ratelimit_soak_test.py "./$BUILD_DIR/gemini_ratelimit.so"
 launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP3)" \
   env RESP_PROTOCOL=3 SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" python3 ci/search_soak_test.py "./$BUILD_DIR/gemini_search.so"
 launch_job "Soak: gemini-search (${SEARCH_SOAK_DURATION_SEC:-60}s, RESP2)" \
   env SOAK_DURATION_SEC="${SEARCH_SOAK_DURATION_SEC:-60}" RESP_PROTOCOL=2 python3 ci/search_soak_test.py "./$BUILD_DIR/gemini_search.so"
-launch_job "Soak: gemini-search Cluster (${CLUSTER_SOAK_DURATION_SEC:-30}s)" \
-  env SOAK_DURATION_SEC="${CLUSTER_SOAK_DURATION_SEC:-30}" python3 ci/search_cluster_soak_test.py "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
+launch_job "Soak: gemini-bloom (${SOAK_DURATION_SEC:-300}s, RESP3)" \
+  env RESP_PROTOCOL=3 SOAK_DURATION_SEC="${SOAK_DURATION_SEC:-300}" python3 ci/bloom_soak_test.py "./$BUILD_DIR/gemini_bloom.so"
+launch_job "Soak: gemini-bloom (${SOAK_DURATION_SEC:-300}s, RESP2)" \
+  env SOAK_DURATION_SEC="${SOAK_DURATION_SEC:-300}" RESP_PROTOCOL=2 python3 ci/bloom_soak_test.py "./$BUILD_DIR/gemini_bloom.so"
+launch_job "Soak: gemini-bitmap (${BITMAP_SOAK_DURATION_SEC:-30}s, RESP3)" \
+  env RESP_PROTOCOL=3 SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" python3 ci/bitmap_soak_test.py "./$BUILD_DIR/gemini_bitmap.so"
+launch_job "Soak: gemini-bitmap (${BITMAP_SOAK_DURATION_SEC:-30}s, RESP2)" \
+  env SOAK_DURATION_SEC="${BITMAP_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/bitmap_soak_test.py "./$BUILD_DIR/gemini_bitmap.so"
+launch_job "Soak: gemini-json (${JSON_SOAK_DURATION_SEC:-30}s, RESP3)" \
+  env RESP_PROTOCOL=3 SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" python3 ci/json_soak_test.py "./$BUILD_DIR/gemini_json.so"
+launch_job "Soak: gemini-json (${JSON_SOAK_DURATION_SEC:-30}s, RESP2)" \
+  env SOAK_DURATION_SEC="${JSON_SOAK_DURATION_SEC:-30}" RESP_PROTOCOL=2 python3 ci/json_soak_test.py "./$BUILD_DIR/gemini_json.so"
+launch_job "Soak: gemini-graph (${GRAPH_SOAK_DURATION_SEC:-30}s)" \
+  env SOAK_DURATION_SEC="${GRAPH_SOAK_DURATION_SEC:-30}" python3 ci/graph_soak_test.py "./$BUILD_DIR/gemini_graph.so"
+launch_job "Soak: gemini-timeseries (${TS_SOAK_DURATION_SEC:-30}s)" \
+  env SOAK_DURATION_SEC="${TS_SOAK_DURATION_SEC:-30}" python3 ci/timeseries_soak_test.py "./$BUILD_DIR/gemini_timeseries.so"
 fi
 
 wait_all_jobs
