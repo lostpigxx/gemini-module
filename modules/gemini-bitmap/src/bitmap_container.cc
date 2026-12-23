@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 namespace gemini_bitmap {
 

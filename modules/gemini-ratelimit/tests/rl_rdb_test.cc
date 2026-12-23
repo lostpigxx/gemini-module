@@ -12,7 +12,7 @@ extern "C" {
 #include "rl_codec.h"
 #include "rl_engine.h"
 #include "rl_type.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 using namespace gemini_ratelimit;
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -11,46 +12,188 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
-#ifdef REDIS_CRDT_TESTING
+#ifdef GEMINI_TESTING
 
-inline void* RMAlloc(size_t n) { return std::malloc(n == 0 ? 1 : n); }
-inline void* RMCalloc(size_t count, size_t size) { return std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size); }
-inline void* RMRealloc(void* p, size_t n) { return std::realloc(p, n == 0 ? 1 : n); }
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#elif defined(__linux__)
+#include <malloc.h>
+#endif
+
+inline std::atomic<uint64_t>& RMTestAllocCalls() {
+  static std::atomic<uint64_t> count{0};
+  return count;
+}
+
+inline void* RMAlloc(size_t n) {
+  RMTestAllocCalls().fetch_add(1, std::memory_order_relaxed);
+  return std::malloc(n == 0 ? 1 : n);
+}
+
+inline void* RMCalloc(size_t count, size_t size) {
+  RMTestAllocCalls().fetch_add(1, std::memory_order_relaxed);
+  return std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
+}
+
+inline void* RMRealloc(void* p, size_t n) {
+  RMTestAllocCalls().fetch_add(1, std::memory_order_relaxed);
+  return std::realloc(p, n == 0 ? 1 : n);
+}
+
+inline void* RMReallocSized(void* p, size_t /*old_size*/, size_t new_size) {
+  return RMRealloc(p, new_size);
+}
+
 inline void RMFree(void* p) { std::free(p); }
+
+inline void RMFreeSized(void* p, size_t /*n*/) { std::free(p); }
+
+inline size_t RMMallocSize(const void* p, size_t fallback) {
+  if (!p) return 0;
+#ifdef __APPLE__
+  size_t usable = malloc_size(p);
+  return usable > fallback ? usable : fallback;
+#elif defined(__linux__)
+  size_t usable = malloc_usable_size(const_cast<void*>(p));
+  return usable > fallback ? usable : fallback;
+#else
+  return fallback;
+#endif
+}
 
 #else
 
 #ifndef VALKEYMODULE_API
 #define VALKEYMODULE_API extern
-#define _CRDT_ALLOC_API_DEFINED
+#define _GEMINI_ALLOC_API_DEFINED
 #endif
 
 extern "C" {
 #include "valkeymodule.h"
 }
 
-#ifdef _CRDT_ALLOC_API_DEFINED
+#ifdef _GEMINI_ALLOC_API_DEFINED
 #undef VALKEYMODULE_API
-#undef _CRDT_ALLOC_API_DEFINED
+#undef _GEMINI_ALLOC_API_DEFINED
 #endif
 
+#ifdef GEMINI_ALLOC_BUDGET
+
+struct AllocationBudget {
+  static inline thread_local AllocationBudget* active = nullptr;
+  size_t remaining = SIZE_MAX;
+  bool rejected = false;
+
+  static bool Charge(size_t bytes) {
+    if (!active) return true;
+    if (bytes > active->remaining) {
+      active->rejected = true;
+      return false;
+    }
+    if (active->remaining != SIZE_MAX) {
+      active->remaining -= bytes;
+    }
+    return true;
+  }
+
+  static void Release(size_t bytes) {
+    if (!active || active->remaining == SIZE_MAX) return;
+    active->remaining =
+        (bytes > SIZE_MAX - active->remaining) ? SIZE_MAX : active->remaining + bytes;
+  }
+};
+
+inline void* RMAlloc(size_t n) {
+  size_t req = (n == 0 ? 1 : n);
+  if (!AllocationBudget::Charge(req)) return nullptr;
+  void* p = ValkeyModule_Alloc(req);
+  if (!p) AllocationBudget::Release(req);
+  return p;
+}
+
+inline void* RMCalloc(size_t count, size_t size) {
+  size_t c = (count == 0 ? 1 : count);
+  size_t s = (size == 0 ? 1 : size);
+  if (c > SIZE_MAX / s) return nullptr;
+  size_t bytes = c * s;
+  if (!AllocationBudget::Charge(bytes)) return nullptr;
+  void* p = ValkeyModule_Calloc(c, s);
+  if (!p) AllocationBudget::Release(bytes);
+  return p;
+}
+
+inline void* RMRealloc(void* p, size_t n) {
+  size_t req = (n == 0 ? 1 : n);
+  if (!AllocationBudget::Charge(req)) return nullptr;
+  void* next = ValkeyModule_Realloc(p, req);
+  if (!next) AllocationBudget::Release(req);
+  return next;
+}
+
+inline void* RMReallocSized(void* p, size_t old_size, size_t new_size) {
+  size_t req = (new_size == 0 ? 1 : new_size);
+  if (!AllocationBudget::Charge(req)) return nullptr;
+  void* next = ValkeyModule_Realloc(p, req);
+  if (!next) {
+    AllocationBudget::Release(req);
+    return nullptr;
+  }
+  if (p) AllocationBudget::Release(old_size);
+  return next;
+}
+
+inline void RMFree(void* p) { ValkeyModule_Free(p); }
+
+inline void RMFreeSized(void* p, size_t n) {
+  if (p) {
+    AllocationBudget::Release(n);
+    ValkeyModule_Free(p);
+  }
+}
+
+#else
+
 inline void* RMAlloc(size_t n) { return ValkeyModule_Alloc(n == 0 ? 1 : n); }
+
 inline void* RMCalloc(size_t count, size_t size) {
   return ValkeyModule_Calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
 }
+
 inline void* RMRealloc(void* p, size_t n) { return ValkeyModule_Realloc(p, n == 0 ? 1 : n); }
+
+inline void* RMReallocSized(void* p, size_t /*old_size*/, size_t new_size) {
+  return RMRealloc(p, new_size);
+}
+
 inline void RMFree(void* p) { ValkeyModule_Free(p); }
 
-#endif
+inline void RMFreeSized(void* p, size_t /*n*/) { ValkeyModule_Free(p); }
 
-namespace gemini_crdt {
+#endif  // GEMINI_ALLOC_BUDGET
 
-// Routes STL container memory through ValkeyModule_Alloc so that CRDT state is accounted in used_memory.
+inline size_t RMMallocSize(const void* p, size_t fallback) {
+  if (!p) return 0;
+  if (ValkeyModule_MallocSize) {
+    size_t usable = ValkeyModule_MallocSize(const_cast<void*>(p));
+    if (usable > 0) return usable;
+  }
+  return fallback;
+}
+
+#endif  // GEMINI_TESTING
+
+namespace gemini {
+
+// Routes STL container memory through ValkeyModule_Alloc so module state is accounted in used_memory.
 // On 64-bit macOS/Linux (system malloc & jemalloc), allocations >= 16 bytes are 16-byte aligned
-// (__STDCPP_DEFAULT_NEW_ALIGNMENT__), which covers __int128_t (FoldedCounter) even where max_align_t is 8.
+// (__STDCPP_DEFAULT_NEW_ALIGNMENT__), which covers __int128_t even where max_align_t is 8.
 inline constexpr size_t kRmMaxAlign =
     alignof(std::max_align_t) > size_t{__STDCPP_DEFAULT_NEW_ALIGNMENT__}
         ? alignof(std::max_align_t)
@@ -95,9 +238,32 @@ using RmMap = std::map<K, V, Cmp, RmAllocator<std::pair<const K, V>>>;
 template <typename K, typename Cmp = std::less<K>>
 using RmSet = std::set<K, Cmp, RmAllocator<K>>;
 
+template <typename K, typename V, typename H = std::hash<K>, typename E = std::equal_to<K>>
+using RmUnorderedMap = std::unordered_map<K, V, H, E, RmAllocator<std::pair<const K, V>>>;
+
+template <typename K, typename H = std::hash<K>, typename E = std::equal_to<K>>
+using RmUnorderedSet = std::unordered_set<K, H, E, RmAllocator<K>>;
+
 using RmString = std::basic_string<char, std::char_traits<char>, RmAllocator<char>>;
 
-// Compact small-vector for trivially copyable elements (Dot, Interval). Stores up to `InlineCap`
+struct RmStringHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+  size_t operator()(const RmString& s) const noexcept {
+    return std::hash<std::string_view>{}(std::string_view(s.data(), s.size()));
+  }
+  size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
+
+struct RmStringEq {
+  using is_transparent = void;
+  bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
+
+template <typename V>
+using RmStringMap = RmUnorderedMap<RmString, V, RmStringHash, RmStringEq>;
+
+// Compact small-vector for trivially copyable elements. Stores up to `InlineCap`
 // elements inline without any heap allocation; spills to RMAlloc/RMFree when larger.
 template <typename T, size_t InlineCap = 1>
 class RmSmallVec {
@@ -259,4 +425,4 @@ class RmSmallVec {
   T inline_[InlineCap];
 };
 
-}  // namespace gemini_crdt
+}  // namespace gemini

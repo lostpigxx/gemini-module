@@ -3,90 +3,13 @@
 #include <algorithm>
 #include <cstring>
 
+#include "gemini_binary.h"
+
 namespace gemini_ratelimit {
 
 namespace {
 
 constexpr char kMagic[4] = {'G', 'M', 'R', 'L'};
-
-void AppendU8(std::string* out, uint8_t v) { out->push_back(static_cast<char>(v)); }
-
-void AppendU16(std::string* out, uint16_t v) {
-  for (int i = 0; i < 2; ++i) out->push_back(static_cast<char>((v >> (i * 8)) & 0xFF));
-}
-
-void AppendU32(std::string* out, uint32_t v) {
-  for (int i = 0; i < 4; ++i) out->push_back(static_cast<char>((v >> (i * 8)) & 0xFF));
-}
-
-void AppendU64(std::string* out, uint64_t v) {
-  for (int i = 0; i < 8; ++i) out->push_back(static_cast<char>((v >> (i * 8)) & 0xFF));
-}
-
-void AppendI64(std::string* out, int64_t v) { AppendU64(out, static_cast<uint64_t>(v)); }
-
-void AppendStr(std::string* out, std::string_view s) {
-  AppendU32(out, static_cast<uint32_t>(s.size()));
-  out->append(s.data(), s.size());
-}
-
-struct Reader {
-  const uint8_t* ptr = nullptr;
-  size_t len = 0;
-  size_t pos = 0;
-  bool incomplete = false;
-
-  bool Available(size_t n) {
-    if (n > len - pos) incomplete = true;
-    return !incomplete;
-  }
-
-  bool ReadU8(uint8_t* out) {
-    if (!Available(1)) return false;
-    *out = ptr[pos++];
-    return true;
-  }
-
-  bool ReadU16(uint16_t* out) {
-    if (!Available(2)) return false;
-    uint16_t v = 0;
-    for (int i = 0; i < 2; ++i) v |= static_cast<uint16_t>(ptr[pos++]) << (i * 8);
-    *out = v;
-    return true;
-  }
-
-  bool ReadU32(uint32_t* out) {
-    if (!Available(4)) return false;
-    uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(ptr[pos++]) << (i * 8);
-    *out = v;
-    return true;
-  }
-
-  bool ReadU64(uint64_t* out) {
-    if (!Available(8)) return false;
-    uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(ptr[pos++]) << (i * 8);
-    *out = v;
-    return true;
-  }
-
-  bool ReadI64(int64_t* out) {
-    uint64_t u = 0;
-    if (!ReadU64(&u)) return false;
-    *out = static_cast<int64_t>(u);
-    return true;
-  }
-
-  bool ReadStr(RmString* out, size_t max_len = 1024 * 1024) {
-    uint32_t n = 0;
-    if (!ReadU32(&n)) return false;
-    if (n > max_len || !Available(n)) return false;
-    out->assign(reinterpret_cast<const char*>(ptr + pos), n);
-    pos += n;
-    return true;
-  }
-};
 
 // Lightweight 128-bit FNV-1a + SplitMix64 mixing for representation-independent canonical digest.
 struct Hash128 {
@@ -156,9 +79,10 @@ void EncodeRecords(const QuotaLimiter& limiter, std::string* out, const ChunkSin
       out->erase(0, kDefaultAofChunkSize);
     }
   };
-  out->append(kMagic, 4);
-  AppendU16(out, kRlCodecVersion);
-  AppendU64(out, limiter.NextLeaseSeq());
+  gemini::BinWriter w(out);
+  w.WriteRaw(kMagic, 4);
+  w.WriteU16(kRlCodecVersion);
+  w.WriteU64(limiter.NextLeaseSeq());
 
   // Rules (sorted by name for deterministic output)
   std::vector<const Rule*> sorted_rules;
@@ -167,28 +91,28 @@ void EncodeRecords(const QuotaLimiter& limiter, std::string* out, const ChunkSin
   std::sort(sorted_rules.begin(), sorted_rules.end(),
             [](const Rule* a, const Rule* b) { return a->config.name < b->config.name; });
 
-  AppendU32(out, static_cast<uint32_t>(sorted_rules.size()));
+  w.WriteU32(static_cast<uint32_t>(sorted_rules.size()));
   for (const Rule* r : sorted_rules) {
-    AppendStr(out, r->config.name);
-    AppendU8(out, static_cast<uint8_t>(r->config.type));
-    AppendI64(out, r->config.limit);
-    AppendI64(out, r->config.period_ms);
-    AppendI64(out, r->config.burst);
-    AppendI64(out, r->config.refill_rate);
-    AppendI64(out, r->config.max_debt);
-    AppendI64(out, r->config.default_ttl_ms);
+    w.WriteBytes(r->config.name);
+    w.WriteU8(static_cast<uint8_t>(r->config.type));
+    w.WriteI64(r->config.limit);
+    w.WriteI64(r->config.period_ms);
+    w.WriteI64(r->config.burst);
+    w.WriteI64(r->config.refill_rate);
+    w.WriteI64(r->config.max_debt);
+    w.WriteI64(r->config.default_ttl_ms);
 
-    AppendU8(out, r->state.initialized ? 1 : 0);
+    w.WriteU8(r->state.initialized ? 1 : 0);
     // In v1 the TAT slot of a token bucket was always zero.
-    AppendI64(out, r->config.type == RuleType::kTokenBucket ? r->state.refill_remainder : r->state.tat_us);
+    w.WriteI64(r->config.type == RuleType::kTokenBucket ? r->state.refill_remainder : r->state.tat_us);
     // GCRA uses the token balance slot for the fractional credit against tat_us.
-    AppendI64(out, r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
-    AppendI64(out, r->state.last_refill_ms);
-    AppendI64(out, r->state.window_start_ms);
+    w.WriteI64(r->config.type == RuleType::kGcra ? r->state.tat_credit : r->state.tokens_scaled);
+    w.WriteI64(r->state.last_refill_ms);
+    w.WriteI64(r->state.window_start_ms);
     const bool fractional = UsesFractionalCredit(r->config.type);
-    AppendI64(out, fractional ? r->state.fractional_credit.numerator : r->state.prev_count);
-    AppendI64(out, fractional ? r->state.fractional_credit.denominator : r->state.curr_count);
-    AppendI64(out, r->state.active_slots);
+    w.WriteI64(fractional ? r->state.fractional_credit.numerator : r->state.prev_count);
+    w.WriteI64(fractional ? r->state.fractional_credit.denominator : r->state.curr_count);
+    w.WriteI64(r->state.active_slots);
     flush();
   }
 
@@ -199,26 +123,26 @@ void EncodeRecords(const QuotaLimiter& limiter, std::string* out, const ChunkSin
   std::sort(sorted_leases.begin(), sorted_leases.end(),
             [](const LeaseRecord* a, const LeaseRecord* b) { return a->lease_id < b->lease_id; });
 
-  AppendU32(out, static_cast<uint32_t>(sorted_leases.size()));
+  w.WriteU32(static_cast<uint32_t>(sorted_leases.size()));
   for (const LeaseRecord* rec : sorted_leases) {
-    AppendStr(out, rec->lease_id);
-    AppendI64(out, rec->acquired_ms);
-    AppendI64(out, rec->expire_ms);
-    AppendU64(out, rec->seq);
-    AppendU32(out, static_cast<uint32_t>(rec->entries.size()));
+    w.WriteBytes(rec->lease_id);
+    w.WriteI64(rec->acquired_ms);
+    w.WriteI64(rec->expire_ms);
+    w.WriteU64(rec->seq);
+    w.WriteU32(static_cast<uint32_t>(rec->entries.size()));
     for (const auto& e : rec->entries) {
-      AppendStr(out, e.rule_name);
-      AppendI64(out, e.reserved_cost);
-      AppendU8(out, e.is_concurrency ? 1 : 0);
+      w.WriteBytes(e.rule_name);
+      w.WriteI64(e.reserved_cost);
+      w.WriteU8(e.is_concurrency ? 1 : 0);
     }
     flush();
   }
   if (emit && !out->empty()) emit(index, total, *out);
 }
 
-bool ReadRule(Reader& rd, Rule& r) {
+bool ReadRule(gemini::BinReader& rd, Rule& r) {
   uint8_t type = 0, init = 0;
-  if (!rd.ReadStr(&r.config.name, kMaxRuleNameLen) || !rd.ReadU8(&type) || type > 3 ||
+  if (!rd.ReadLengthPrefixed(&r.config.name, kMaxRuleNameLen) || !rd.ReadU8(&type) || type > 3 ||
       !rd.ReadI64(&r.config.limit) || !rd.ReadI64(&r.config.period_ms) || !rd.ReadI64(&r.config.burst) ||
       !rd.ReadI64(&r.config.refill_rate) || !rd.ReadI64(&r.config.max_debt) ||
       !rd.ReadI64(&r.config.default_ttl_ms) || !rd.ReadU8(&init) || init > 1 ||
@@ -245,16 +169,20 @@ bool ReadRule(Reader& rd, Rule& r) {
   return QuotaLimiter::ValidateRuleConfig(r.config) == RlErr::kOk;
 }
 
-bool ReadLease(Reader& rd, LeaseRecord& rec, uint32_t num_rules) {
+bool ReadLease(gemini::BinReader& rd, LeaseRecord& rec, uint32_t num_rules) {
   uint32_t entries = 0;
-  if (!rd.ReadStr(&rec.lease_id, kMaxLeaseIdLen) || !rd.ReadI64(&rec.acquired_ms) || !rd.ReadI64(&rec.expire_ms) ||
-      !rd.ReadU64(&rec.seq) || !rd.ReadU32(&entries) || entries > num_rules) return false;
+  if (!rd.ReadLengthPrefixed(&rec.lease_id, kMaxLeaseIdLen) || !rd.ReadI64(&rec.acquired_ms) ||
+      !rd.ReadI64(&rec.expire_ms) || !rd.ReadU64(&rec.seq) || !rd.ReadU32(&entries) || entries > num_rules) {
+    return false;
+  }
   rec.entries.reserve(entries);
   for (uint32_t j = 0; j < entries; ++j) {
     LeaseRuleEntry e;
     uint8_t conc = 0;
-    if (!rd.ReadStr(&e.rule_name, kMaxRuleNameLen) || !rd.ReadI64(&e.reserved_cost) ||
-        !rd.ReadU8(&conc) || conc > 1) return false;
+    if (!rd.ReadLengthPrefixed(&e.rule_name, kMaxRuleNameLen) || !rd.ReadI64(&e.reserved_cost) ||
+        !rd.ReadU8(&conc) || conc > 1) {
+      return false;
+    }
     e.is_concurrency = conc != 0;
     rec.entries.push_back(std::move(e));
   }
@@ -277,15 +205,14 @@ RlErr LimiterDecoder::Feed(std::string_view data, const LimiterLimits* limits) {
     const auto n = std::min(data.size(), kDefaultAofChunkSize);
     pending_.append(data.data(), n);
     data.remove_prefix(n);
-    Reader rd{reinterpret_cast<const uint8_t*>(pending_.data()), pending_.size()};
+    gemini::BinReader rd(pending_.data(), pending_.size());
     size_t consumed = 0;
-    while (rd.pos < rd.len && !rd.incomplete) {
+    while (!rd.AtEnd() && !rd.Incomplete()) {
       switch (phase_) {
         case Phase::kHeader: {
           uint16_t version = 0;
-          if (!rd.Available(4)) break;
-          if (std::memcmp(rd.ptr, kMagic, 4) != 0) return RlErr::kCorruptData;
-          rd.pos += 4;
+          if (!rd.Require(4)) break;
+          if (!rd.MatchMagic(kMagic, 4)) return RlErr::kCorruptData;
           if (!rd.ReadU16(&version)) break;
           if (version != kRlCodecVersion) return RlErr::kUnsupportedVersion;
           if (!rd.ReadU64(&next_seq_) || !rd.ReadU32(&num_rules_)) break;
@@ -297,7 +224,7 @@ RlErr LimiterDecoder::Feed(std::string_view data, const LimiterLimits* limits) {
         case Phase::kRules: {
           Rule rule;
           if (!ReadRule(rd, rule)) {
-            if (rd.incomplete) break;
+            if (rd.Incomplete()) break;
             return RlErr::kCorruptData;
           }
           rules_.push_back(std::move(rule));
@@ -313,7 +240,7 @@ RlErr LimiterDecoder::Feed(std::string_view data, const LimiterLimits* limits) {
         case Phase::kLeases: {
           LeaseRecord lease;
           if (!ReadLease(rd, lease, num_rules_)) {
-            if (rd.incomplete) break;
+            if (rd.Incomplete()) break;
             return RlErr::kCorruptData;
           }
           // Grow only as records arrive. A short header cannot reserve a million leases.
@@ -324,7 +251,7 @@ RlErr LimiterDecoder::Feed(std::string_view data, const LimiterLimits* limits) {
         case Phase::kDone:
           return RlErr::kCorruptData;
       }
-      if (!rd.incomplete) consumed = rd.pos;
+      if (!rd.Incomplete()) consumed = rd.Pos();
     }
     pending_.erase(0, consumed);
     if (pending_.size() > kMaxLeaseBytes) return RlErr::kCorruptData;
@@ -344,17 +271,7 @@ RlErr DecodeLimiter(std::string_view data, QuotaLimiter* out, const LimiterLimit
 }
 
 std::vector<std::string> SplitIntoChunks(std::string_view payload, size_t chunk_size) {
-  std::vector<std::string> chunks;
-  if (chunk_size == 0) chunk_size = kDefaultAofChunkSize;
-  if (payload.empty()) {
-    chunks.emplace_back();
-    return chunks;
-  }
-  for (size_t off = 0; off < payload.size(); off += chunk_size) {
-    size_t n = std::min(chunk_size, payload.size() - off);
-    chunks.emplace_back(payload.substr(off, n));
-  }
-  return chunks;
+  return gemini::SplitIntoChunks(payload, chunk_size ? chunk_size : kDefaultAofChunkSize);
 }
 
 void ComputeCanonicalDigest(const QuotaLimiter& limiter, uint8_t out_digest[16]) {

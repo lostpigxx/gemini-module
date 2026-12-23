@@ -107,7 +107,7 @@ bool LoadBucketAccumulator(ValkeyModuleIO* rdb, int encver, BucketAccumulator* b
   return true;
 }
 
-#ifndef REDIS_TIMESERIES_TESTING
+#ifndef GEMINI_TESTING
 void* DefragAllocCallback(void* ctx, void* ptr) {
   if (!ValkeyModule_DefragAlloc || !ptr) return nullptr;
   return ValkeyModule_DefragAlloc(static_cast<ValkeyModuleDefragCtx*>(ctx), ptr);
@@ -180,7 +180,7 @@ void RdbSaveTimeSeries(ValkeyModuleIO* rdb, void* value) {
 
 void* RdbLoadTimeSeries(ValkeyModuleIO* rdb, int encver) {
   if (encver != kTsRdbEncVer && encver != kTsRdbEncVerV1) {
-#ifndef REDIS_TIMESERIES_TESTING
+#ifndef GEMINI_TESTING
     if (ValkeyModule_LogIOError) {
       ValkeyModule_LogIOError(rdb, "warning", "Unsupported GeminiTimeSeries RDB version %d", encver);
     }
@@ -426,7 +426,7 @@ void DigestTimeSeries(ValkeyModuleDigest* digest, void* value) {
 void* CopyTimeSeries2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   if (!value) return nullptr;
   TimeSeries* copy = static_cast<const TimeSeries*>(value)->Clone();
-#ifndef REDIS_TIMESERIES_TESTING
+#ifndef GEMINI_TESTING
   if (copy && ctx && ValkeyModule_GetToDbIdFromOptCtx && ValkeyModule_GetToKeyNameFromOptCtx) {
     int to_db = ValkeyModule_GetToDbIdFromOptCtx(ctx);
     const ValkeyModuleString* to_key = ValkeyModule_GetToKeyNameFromOptCtx(ctx);
@@ -450,7 +450,7 @@ size_t FreeEffortTimeSeries2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) 
 std::vector<RemovedSeries> removed_series;
 
 void UnlinkTimeSeries2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
-#ifndef REDIS_TIMESERIES_TESTING
+#ifndef GEMINI_TESTING
   if (ctx && ValkeyModule_GetDbIdFromOptCtx && ValkeyModule_GetKeyNameFromOptCtx) {
     int dbid = ValkeyModule_GetDbIdFromOptCtx(ctx);
     const ValkeyModuleString* kstr = ValkeyModule_GetKeyNameFromOptCtx(ctx);
@@ -473,7 +473,7 @@ void UnlinkTimeSeries2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
 }
 
 int DefragTimeSeries(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* /*key*/, void** value) {
-#ifndef REDIS_TIMESERIES_TESTING
+#ifndef GEMINI_TESTING
   if (!value || !*value) return 0;
   auto* ts = static_cast<TimeSeries*>(*value);
   // Only defrag POD TsChunks and raw RMAlloc chunk buffers; never bitwise-relocate

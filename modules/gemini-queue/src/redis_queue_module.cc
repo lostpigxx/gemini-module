@@ -21,16 +21,20 @@ void OnFlushDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_
   if (subevent != VALKEYMODULE_SUBEVENT_FLUSHDB_START) return;
   auto* fi = static_cast<ValkeyModuleFlushInfo*>(data);
   int db = fi ? fi->dbnum : -1;
-  ClearQueueChunkStaging(db);
+  gemini::HandleChunkStagingFlushDb(GetQueueChunkStaging(), subevent, data);
   ClearTrackedQueues(db);
 }
 
 void OnSwapDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t /*subevent*/, void* data) {
   auto* si = static_cast<ValkeyModuleSwapDbInfo*>(data);
   if (si) {
-    SwapQueueChunkStaging(si->dbnum_first, si->dbnum_second);
+    gemini::HandleChunkStagingSwapDb(GetQueueChunkStaging(), data);
     SwapTrackedQueues(si->dbnum_first, si->dbnum_second);
   }
+}
+
+void OnLoadingEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* /*data*/) {
+  gemini::HandleChunkStagingLoading(GetQueueChunkStaging(), subevent);
 }
 
 void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* data) {
@@ -43,7 +47,7 @@ void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
              subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
     const bool completed = (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED);
     UnmarkQueueSlotsImporting(ctx, ranges, count, completed);
-    ClearQueueChunkStagingForSlotRanges(ranges, count);
+    gemini::HandleChunkStagingSlotMigration(GetQueueChunkStaging(), subevent, data);
     if (completed) {
       StartQueueTimer(ctx);
     }
@@ -202,6 +206,7 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
 
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, OnFlushDbEvent);
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_SwapDB, OnSwapDbEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Loading, OnLoadingEvent);
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_AtomicSlotMigration, OnAtomicSlotMigrationEvent);
 
   ValkeyModule_SubscribeToKeyspaceEvents(

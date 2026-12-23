@@ -44,27 +44,20 @@ int SetSiteId(const char* /*name*/, ValkeyModuleString* val, void* /*privdata*/,
 }
 
 void OnFlushDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* data) {
-  if (subevent != VALKEYMODULE_SUBEVENT_FLUSHDB_START) return;
-  auto* fi = static_cast<ValkeyModuleFlushInfo*>(data);
-  ClearCrdtChunkStaging(fi ? fi->dbnum : -1);
+  gemini::HandleChunkStagingFlushDb(GetCrdtChunkStaging(), subevent, data);
 }
 
 void OnSwapDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t /*subevent*/, void* data) {
-  auto* si = static_cast<ValkeyModuleSwapDbInfo*>(data);
-  if (si) SwapCrdtChunkStaging(si->dbnum_first, si->dbnum_second);
+  gemini::HandleChunkStagingSwapDb(GetCrdtChunkStaging(), data);
 }
 
 void OnLoadingEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* /*data*/) {
-  if (subevent == VALKEYMODULE_SUBEVENT_LOADING_ENDED || subevent == VALKEYMODULE_SUBEVENT_LOADING_FAILED) {
-    size_t pending = CrdtChunkStagingKeys();
-    if (pending > 0) {
-      GetCrdtMetrics().loadchunk_incomplete_keys.fetch_add(pending, std::memory_order_relaxed);
-      ValkeyModule_Log(ctx, "warning", "GeminiCRDT: %zu key(s) had incomplete CRDT.LOADCHUNK sequences at load end",
-                      pending);
-    }
+  size_t pending = gemini::HandleChunkStagingLoading(GetCrdtChunkStaging(), subevent);
+  if (pending > 0) {
+    GetCrdtMetrics().loadchunk_incomplete_keys.fetch_add(pending, std::memory_order_relaxed);
+    ValkeyModule_Log(ctx, "warning", "GeminiCRDT: %zu key(s) had incomplete CRDT.LOADCHUNK sequences at load end",
+                    pending);
   }
-  // Staging belongs to exactly one loading process: start, end and failure all discard it.
-  ClearCrdtChunkStaging(-1);
 }
 
 void OnRoleChangedEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t /*subevent*/, void* /*data*/) {
@@ -73,22 +66,7 @@ void OnRoleChangedEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uin
 }
 
 void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* data) {
-  if (subevent != VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED &&
-      subevent != VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
-    return;
-  }
-  const auto* info = static_cast<const ValkeyModuleAtomicSlotMigrationInfo*>(data);
-  size_t pending = 0;
-  if (info && info->version == 1 && info->slot_ranges && info->num_slot_ranges > 0) {
-    std::vector<std::pair<int, int>> ranges;
-    ranges.reserve(info->num_slot_ranges);
-    for (uint32_t i = 0; i < info->num_slot_ranges; ++i) {
-      ranges.emplace_back(info->slot_ranges[i].start, info->slot_ranges[i].end);
-    }
-    pending = ClearCrdtChunkStagingForSlotRanges(ranges.data(), ranges.size());
-  } else {
-    pending = ClearCrdtChunkStagingForSlotRanges(nullptr, 0);
-  }
+  size_t pending = gemini::HandleChunkStagingSlotMigration(GetCrdtChunkStaging(), subevent, data);
   if (pending > 0) {
     GetCrdtMetrics().loadchunk_incomplete_keys.fetch_add(pending, std::memory_order_relaxed);
     ValkeyModule_Log(ctx, "warning", "GeminiCRDT: %zu key(s) had incomplete CRDT.LOADCHUNK sequences at slot import end",

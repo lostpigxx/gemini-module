@@ -4,7 +4,7 @@
 #include <string>
 
 #include "crdt_codec.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 namespace gemini_crdt {
 

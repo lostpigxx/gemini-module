@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <cstdint>
 #include <string>
@@ -8,6 +8,10 @@
 #include <vector>
 
 namespace gemini_ratelimit {
+
+using gemini::RmAllocator;
+using gemini::RmString;
+using gemini::RmVector;
 
 inline constexpr int64_t kTokenScale = 1000000LL;
 inline constexpr int64_t kMaxTokenBucketValue = 9000000000000LL;  // <= INT64_MAX / kTokenScale

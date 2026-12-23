@@ -1,6 +1,6 @@
 #include "json_parse.h"
 #include "json_simd.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <cerrno>
 #include <charconv>

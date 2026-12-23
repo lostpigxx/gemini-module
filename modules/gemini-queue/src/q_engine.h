@@ -8,10 +8,17 @@
 #include <unordered_set>
 #include <vector>
 
+#include "gemini_alloc.h"
 #include "q_types.h"
-#include "rm_alloc.h"
 
 namespace gemini_queue {
+
+using gemini::RmAllocator;
+using gemini::RmString;
+using gemini::RmStringEq;
+using gemini::RmStringHash;
+using gemini::RmStringMap;
+using gemini::RmVector;
 
 struct SlotRef {
   uint32_t slot_id = 0;

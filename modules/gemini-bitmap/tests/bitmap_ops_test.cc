@@ -1,5 +1,5 @@
 #include "bitmap_ops.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <gtest/gtest.h>
 

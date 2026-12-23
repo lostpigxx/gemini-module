@@ -1,71 +1,49 @@
 #include "rl_commands.h"
 #include "module_key_spec.h"
 
-#include <cctype>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
+#include "gemini_alloc.h"
+#include "gemini_chunk_staging.h"
+#include "gemini_str.h"
 #include "rl_codec.h"
 #include "rl_engine.h"
 #include "rl_type.h"
-#include "rm_alloc.h"
 
 namespace gemini_ratelimit {
 
 namespace {
 
-struct ChunkStageKey {
-  int db = 0;
-  uint64_t client = 0;
-  RmString key;
-  bool operator==(const ChunkStageKey& o) const { return client == o.client && db == o.db && key == o.key; }
-};
-
-struct ChunkStageKeyHash {
-  size_t operator()(const ChunkStageKey& k) const {
-    return std::hash<int>{}(k.db) ^ (std::hash<std::string_view>{}(k.key) << 1) ^ k.client;
-  }
-};
-
-struct ChunkStage {
-  int64_t total = 0;
-  int64_t next_idx = 0;
-  RmString buffer;  // Client imports need the original bytes for propagation.
-  LimiterDecoder decoder;  // Trusted replay never stages the whole payload.
-};
-
 inline constexpr size_t kMaxStagedKeys = 16;
 inline constexpr int64_t kMaxLoadChunkTotal = 4096;
 inline constexpr size_t kMaxStagedPayloadBytes = 64 * 1024 * 1024;
 
-using StagingMap = std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash,
-                                      std::equal_to<ChunkStageKey>,
-                                      RmAllocator<std::pair<const ChunkStageKey, ChunkStage>>>;
+using RateLimitStaging = gemini::ChunkStagingTable<LimiterDecoder>;
 
-StagingMap& GetChunkStaging() {
-  static StagingMap staging;
+RateLimitStaging& GetChunkStaging() {
+  static RateLimitStaging staging([] {
+    gemini::ChunkStagingOptions opts;
+    opts.max_total_bytes = kMaxStagedPayloadBytes;
+    opts.max_entries = kMaxStagedKeys;
+    opts.ttl_ms = gemini::kDefaultChunkStagingTtlMs;
+    opts.client_scoped_keys = true;
+    opts.erase_on_out_of_order = true;
+    return opts;
+  }());
   return staging;
 }
+
+using gemini::EqIgnoreCase;
 
 std::string_view ArgView(ValkeyModuleString* s) {
   size_t len = 0;
   const char* ptr = ValkeyModule_StringPtrLen(s, &len);
   return std::string_view(ptr, len);
-}
-
-bool EqIgnoreCase(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (std::toupper(static_cast<unsigned char>(a[i])) != std::toupper(static_cast<unsigned char>(b[i]))) {
-      return false;
-    }
-  }
-  return true;
 }
 
 bool IsReplay(ValkeyModuleCtx* ctx) {
@@ -1185,60 +1163,52 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
   int db = ValkeyModule_GetSelectedDb(ctx);
 
-  auto& staging = GetChunkStaging();
   const uint64_t client = replay ? 0 : ValkeyModule_GetClientId(ctx);
   if (!replay && !client) return ValkeyModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK requires a client");
-  ChunkStageKey sk{db, client, RmString(key_sv)};
-  if (!replay) {
-    // Reserve a separate replay path so client buffers never block AOF or PSYNC.
-    size_t staged = chunk.size();
-    for (const auto& [key, value] : staging) {
-      if (key.client && !(idx == 0 && sk == key)) staged += value.buffer.size();
-    }
-    if (staged > kMaxStagedPayloadBytes) {
-      staging.erase(sk);
+
+  gemini::ChunkStageRequest req;
+  req.db = db;
+  req.owner = client;
+  req.key = key_sv;
+  req.chunk_idx = idx;
+  req.total_chunks = total;
+  req.payload = chunk;
+  req.now_ms = static_cast<int64_t>(ValkeyModule_Milliseconds());
+  req.buffer_payload = !replay;  // Trusted replay streams into LimiterDecoder without buffering the whole payload.
+
+  RlErr stream_err = RlErr::kOk;
+  auto res = GetChunkStaging().Feed(req, [&](LimiterDecoder& decoder, std::string_view data) {
+    stream_err = decoder.Feed(data);
+    return stream_err == RlErr::kOk;
+  });
+
+  switch (res.status) {
+    case gemini::ChunkStageStatus::kBudgetExceeded:
       return ValkeyModule_ReplyWithError(ctx, "ERR RL.LOADCHUNK staging budget exceeded");
-    }
-  }
-
-  if (idx == 0) {
-    if (!replay && staging.find(sk) == staging.end() && staging.size() >= kMaxStagedKeys) {
+    case gemini::ChunkStageStatus::kTooManyKeys:
       return ValkeyModule_ReplyWithError(ctx, "ERR too many concurrent RL.LOADCHUNK staging keys");
-    }
-    staging[sk] = ChunkStage{};
-    staging[sk].total = total;
-  }
-  auto it = staging.find(sk);
-  if (it == staging.end() || it->second.total != total || it->second.next_idx != idx) {
-    staging.erase(sk);
-    return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order RL.LOADCHUNK");
-  }
-  auto& stage = it->second;
-  if (replay) {
-    auto result = stage.decoder.Feed(chunk);
-    if (result != RlErr::kOk) {
-      staging.erase(it);
-      return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(result));
-    }
-  } else {
-    stage.buffer.append(chunk.data(), chunk.size());
-  }
-  ++stage.next_idx;
-
-  GetRateLimitMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
-
-  if (idx + 1 < total) {
-    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    case gemini::ChunkStageStatus::kCallbackFailed:
+      return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(stream_err));
+    case gemini::ChunkStageStatus::kOutOfOrder:
+    case gemini::ChunkStageStatus::kOwnedByOther:
+    case gemini::ChunkStageStatus::kConflict:
+      return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order RL.LOADCHUNK");
+    case gemini::ChunkStageStatus::kIncomplete:
+    case gemini::ChunkStageStatus::kDuplicateRetry:
+      GetRateLimitMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
+      return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    case gemini::ChunkStageStatus::kComplete:
+      GetRateLimitMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
+      break;
   }
 
-  auto complete = std::move(stage);
-  staging.erase(it);
+  auto complete = std::move(res.completed);
 
   void* raw = RMAlloc(sizeof(QuotaLimiter));
   if (!raw) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
   auto* lim = new (raw) QuotaLimiter();
   const auto limits = SnapshotLimiterLimits(ctx);
-  RlErr err = replay ? complete.decoder.Finish(lim) : DecodeLimiter(complete.buffer, lim, &limits);
+  RlErr err = replay ? complete.extra.Finish(lim) : DecodeLimiter(complete.buffer, lim, &limits);
   if (err != RlErr::kOk) {
     lim->~QuotaLimiter();
     RMFree(lim);
@@ -1282,69 +1252,8 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
 }  // namespace
 
-void DiscardRateLimitChunks(uint64_t client) {
-  auto& staging = GetChunkStaging();
-  for (auto it = staging.begin(); it != staging.end();) {
-    if (it->first.client == client) it = staging.erase(it);
-    else ++it;
-  }
-}
-
-void ClearRateLimitChunkStaging(int dbnum) {
-  auto& staging = GetChunkStaging();
-  if (dbnum < 0) {
-    staging.clear();
-    return;
-  }
-  for (auto it = staging.begin(); it != staging.end();) {
-    if (it->first.db == dbnum) {
-      it = staging.erase(it);
-    } else {
-      ++it;
-    }
-  }
-}
-
-void ClearRateLimitChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, uint32_t count) {
-  auto& staging = GetChunkStaging();
-  if (!ranges || count == 0) {
-    for (auto it = staging.begin(); it != staging.end();) {
-      if (it->first.client == 0) it = staging.erase(it);
-      else ++it;
-    }
-    return;
-  }
-  for (auto it = staging.begin(); it != staging.end();) {
-    if (it->first.client != 0) {
-      ++it;
-      continue;
-    }
-    int slot = ValkeyModule_ClusterKeySlotC(it->first.key.data(), it->first.key.size());
-    bool matched = false;
-    for (uint32_t i = 0; i < count; ++i) {
-      if (slot >= ranges[i].start && slot <= ranges[i].end) {
-        matched = true;
-        break;
-      }
-    }
-    if (matched) it = staging.erase(it);
-    else ++it;
-  }
-}
-
-void SwapRateLimitChunkStaging(int db1, int db2) {
-  auto& staging = GetChunkStaging();
-  StagingMap updated;
-  for (auto& [k, v] : staging) {
-    ChunkStageKey nk = k;
-    if (nk.db == db1) {
-      nk.db = db2;
-    } else if (nk.db == db2) {
-      nk.db = db1;
-    }
-    updated.emplace(std::move(nk), std::move(v));
-  }
-  staging = std::move(updated);
+void SubscribeRateLimitChunkStagingEvents(ValkeyModuleCtx* ctx) {
+  gemini::SubscribeChunkStagingEvents<GetChunkStaging>(ctx);
 }
 
 int RegisterRateLimitCommands(ValkeyModuleCtx* ctx) {

@@ -1,12 +1,10 @@
 #include "crdt_commands.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <functional>
-#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,7 +13,9 @@
 #include "crdt_codec.h"
 #include "crdt_object.h"
 #include "crdt_type.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
+#include "gemini_chunk_staging.h"
+#include "gemini_str.h"
 
 namespace gemini_crdt {
 
@@ -33,40 +33,15 @@ constexpr const char* kErrChunkIndex = "ERR invalid CRDT.LOADCHUNK index/total";
 constexpr const char* kErrChunkOrder = "ERR out-of-order CRDT.LOADCHUNK";
 
 // ---------------------------------------------------------------------------
-// CRDT.LOADCHUNK staging (one loading process; cleared by the Loading server event)
-// ---------------------------------------------------------------------------
-
-struct ChunkStage {
-  int64_t total = 0;
-  int64_t next_idx = 0;
-  std::string buffer;
-};
-
-using StageKey = std::pair<int, std::string>;
-
-std::map<StageKey, ChunkStage>& Staging() {
-  static std::map<StageKey, ChunkStage> staging;
-  return staging;
-}
-
-// ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+using gemini::EqIgnoreCase;
 
 std::string_view ArgView(ValkeyModuleString* s) {
   size_t len = 0;
   const char* ptr = ValkeyModule_StringPtrLen(s, &len);
   return std::string_view(ptr, len);
-}
-
-bool EqIgnoreCase(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (std::toupper(static_cast<unsigned char>(a[i])) != std::toupper(static_cast<unsigned char>(b[i]))) {
-      return false;
-    }
-  }
-  return true;
 }
 
 bool ParseI64(ValkeyModuleString* s, int64_t* out) {
@@ -135,10 +110,6 @@ int ReplyCrdtErr(ValkeyModuleCtx* ctx, CrdtErr e, CrdtType key_type) {
       break;
   }
   return ValkeyModule_ReplyWithError(ctx, "ERR internal CRDT error");
-}
-
-uint16_t KeyHashSlot(std::string_view key) {
-  return static_cast<uint16_t>(ValkeyModule_ClusterKeySlotC(key.data(), key.size()));
 }
 
 int Flags(ValkeyModuleCtx* ctx) { return ValkeyModule_GetContextFlags(ctx); }
@@ -1209,31 +1180,28 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (!ParseI64(argv[2], &idx) || !ParseI64(argv[3], &total)) return ValkeyModule_ReplyWithError(ctx, kErrNotInteger);
   if (total < 1 || idx < 0 || idx >= total) return ValkeyModule_ReplyWithError(ctx, kErrChunkIndex);
 
-  auto& staging = Staging();
-  StageKey sk{ValkeyModule_GetSelectedDb(ctx), std::string(ArgView(argv[1]))};
-  if (idx == 0) {
-    ChunkStage fresh;
-    fresh.total = total;
-    staging[sk] = std::move(fresh);
-  }
-  auto it = staging.find(sk);
-  if (it == staging.end() || it->second.total != total || it->second.next_idx != idx) {
-    if (it != staging.end()) staging.erase(it);
+  gemini::ChunkStageRequest req;
+  req.db = ValkeyModule_GetSelectedDb(ctx);
+  req.owner = 0;  // CRDT.LOADCHUNK is strictly replay / loading / slot-import only.
+  req.key = ArgView(argv[1]);
+  req.chunk_idx = idx;
+  req.total_chunks = total;
+  req.payload = ArgView(argv[4]);
+  req.now_ms = static_cast<int64_t>(ValkeyModule_Milliseconds());
+
+  auto res = GetCrdtChunkStaging().Feed(req);
+  if (res.status == gemini::ChunkStageStatus::kOutOfOrder) {
     return ValkeyModule_ReplyWithError(ctx, kErrChunkOrder);
   }
-  std::string_view chunk = ArgView(argv[4]);
-  it->second.buffer.append(chunk.data(), chunk.size());
-  it->second.next_idx++;
   GetCrdtMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
-  if (it->second.next_idx < total) {
+  if (res.status == gemini::ChunkStageStatus::kIncomplete) {
     // Only cascade-replicate intermediate chunks on replicas; slot imports emit the full verified
     // chunk sequence atomically on completion so aborted imports never leak replica staging or AOF.
     if (!loading && replicated && !slot_import) ValkeyModule_ReplicateVerbatim(ctx);
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
 
-  std::string payload = std::move(it->second.buffer);
-  staging.erase(it);
+  std::string_view payload(res.completed.buffer.data(), res.completed.buffer.size());
   CrdtObject* obj = NewCrdtObject(CrdtType::kNone);
   if (!obj) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
   CrdtErr e = DecodeState(payload, obj);
@@ -1318,65 +1286,14 @@ int RegisterOne(ValkeyModuleCtx* ctx, const CmdDef& d, bool has_crdt_cat, bool h
 
 }  // namespace
 
-void ClearCrdtChunkStaging(int dbnum) {
-  auto& staging = Staging();
-  if (dbnum < 0) {
-    staging.clear();
-    return;
-  }
-  for (auto it = staging.begin(); it != staging.end();) {
-    if (it->first.first == dbnum) {
-      it = staging.erase(it);
-    } else {
-      ++it;
-    }
-  }
+gemini::ChunkStagingTable<>& GetCrdtChunkStaging() {
+  static gemini::ChunkStagingTable<> staging([] {
+    gemini::ChunkStagingOptions opts;
+    opts.erase_on_out_of_order = true;
+    return opts;
+  }());
+  return staging;
 }
-
-size_t ClearCrdtChunkStagingForSlotRanges(const std::pair<int, int>* ranges, size_t count) {
-  auto& staging = Staging();
-  if (staging.empty()) return 0;
-  if (!ranges || count == 0) {
-    size_t n = staging.size();
-    staging.clear();
-    return n;
-  }
-  size_t removed = 0;
-  for (auto it = staging.begin(); it != staging.end();) {
-    int slot = static_cast<int>(KeyHashSlot(it->first.second));
-    bool matched = false;
-    for (size_t i = 0; i < count; ++i) {
-      if (slot >= ranges[i].first && slot <= ranges[i].second) {
-        matched = true;
-        break;
-      }
-    }
-    if (matched) {
-      it = staging.erase(it);
-      ++removed;
-    } else {
-      ++it;
-    }
-  }
-  return removed;
-}
-
-void SwapCrdtChunkStaging(int db1, int db2) {
-  auto& staging = Staging();
-  std::map<StageKey, ChunkStage> updated;
-  for (auto& [k, v] : staging) {
-    StageKey nk = k;
-    if (nk.first == db1) {
-      nk.first = db2;
-    } else if (nk.first == db2) {
-      nk.first = db1;
-    }
-    updated.emplace(std::move(nk), std::move(v));
-  }
-  staging = std::move(updated);
-}
-
-size_t CrdtChunkStagingKeys() { return Staging().size(); }
 
 int RegisterCrdtCommands(ValkeyModuleCtx* ctx) {
   bool has_crdt_cat = ValkeyModule_AddACLCategory(ctx, "crdt") == VALKEYMODULE_OK;

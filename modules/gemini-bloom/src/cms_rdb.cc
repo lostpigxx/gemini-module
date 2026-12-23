@@ -1,7 +1,7 @@
 #include "cms_rdb.h"
 #include "bloom_rdb.h"
 #include "cms_sketch.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <algorithm>
 #include <cstring>

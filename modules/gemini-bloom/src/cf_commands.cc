@@ -5,7 +5,7 @@
 #include "cf_chain.h"
 #include "cuckoo_filter.h"
 #include "bloom_filter.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <climits>
 #include <cstring>

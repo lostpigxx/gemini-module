@@ -1,69 +1,34 @@
 #include "q_commands.h"
 #include "module_key_spec.h"
 
-#include <cctype>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
+#include "gemini_alloc.h"
+#include "gemini_chunk_staging.h"
+#include "gemini_str.h"
 #include "q_codec.h"
 #include "q_engine.h"
 #include "q_timer.h"
 #include "q_type.h"
-#include "rm_alloc.h"
 
 namespace gemini_queue {
 
 namespace {
 
-struct ChunkStageKey {
-  int db = 0;
-  std::string key;
-  bool operator==(const ChunkStageKey& o) const { return db == o.db && key == o.key; }
-};
-
-struct ChunkStageKeyHash {
-  size_t operator()(const ChunkStageKey& k) const {
-    return std::hash<int>{}(k.db) ^ (std::hash<std::string>{}(k.key) << 1);
-  }
-};
-
-struct ChunkStage {
-  int64_t total = 0;
-  int64_t next_idx = 0;
-  int64_t last_update_ms = 0;
-  std::string buffer;
-};
-
-inline constexpr int64_t kStageTimeoutMs = 60000;
 inline constexpr uint32_t kInlineTickBatchLimit = 256;
 inline constexpr int64_t kMaxBlockTimeoutMs = 365LL * 86400000LL;
 
-using ChunkStagingState = std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash>;
-
-ChunkStagingState& GetChunkStaging() {
-  static ChunkStagingState state;
-  return state;
-}
+using gemini::EqIgnoreCase;
 
 std::string_view ArgView(ValkeyModuleString* s) {
   size_t len = 0;
   const char* ptr = ValkeyModule_StringPtrLen(s, &len);
   return std::string_view(ptr, len);
-}
-
-bool EqIgnoreCase(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (std::toupper(static_cast<unsigned char>(a[i])) != std::toupper(static_cast<unsigned char>(b[i]))) {
-      return false;
-    }
-  }
-  return true;
 }
 
 bool ParseI64(ValkeyModuleString* s, int64_t* out) {
@@ -1632,37 +1597,25 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     return ValkeyModule_ReplyWithError(ctx, "ERR invalid Q.LOADCHUNK index or total");
   }
 
-  int64_t now_ms = static_cast<int64_t>(ValkeyModule_Milliseconds());
-  std::string_view data = ArgView(argv[4]);
-  int db = ValkeyModule_GetSelectedDb(ctx);
-  ChunkStageKey skey{db, std::string(ArgView(argv[1]))};
-  auto& staging = GetChunkStaging();
+  gemini::ChunkStageRequest req;
+  req.db = ValkeyModule_GetSelectedDb(ctx);
+  req.owner = 0;  // Q.LOADCHUNK is strictly replay / loading / slot-import only.
+  req.key = ArgView(argv[1]);
+  req.chunk_idx = idx;
+  req.total_chunks = total;
+  req.payload = ArgView(argv[4]);
+  req.now_ms = static_cast<int64_t>(ValkeyModule_Milliseconds());
 
-  if (idx == 0) {
-    ChunkStage st;
-    st.total = total;
-    st.next_idx = 1;
-    st.last_update_ms = now_ms;
-    st.buffer.assign(data.data(), data.size());
-    staging[skey] = std::move(st);
-  } else {
-    auto it = staging.find(skey);
-    if (it == staging.end() || it->second.total != total || it->second.next_idx != idx) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order Q.LOADCHUNK");
-    }
-    it->second.buffer.append(data.data(), data.size());
-    it->second.next_idx = idx + 1;
-    it->second.last_update_ms = now_ms;
+  auto res = GetQueueChunkStaging().Feed(req);
+  if (res.status == gemini::ChunkStageStatus::kOutOfOrder) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order Q.LOADCHUNK");
   }
-
-  if (idx + 1 < total) {
+  if (res.status == gemini::ChunkStageStatus::kIncomplete) {
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
 
   // Final chunk: decode and commit atomically
-  auto fin_it = staging.find(skey);
-  std::string full_buf = std::move(fin_it->second.buffer);
-  staging.erase(fin_it);
+  std::string_view full_buf(res.completed.buffer.data(), res.completed.buffer.size());
 
   void* raw = RMAlloc(sizeof(QueueEngine));
   if (!raw) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
@@ -1705,65 +1658,21 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
 }  // namespace
 
-void ClearQueueChunkStaging(int dbnum) {
-  auto& staging = GetChunkStaging();
-  if (dbnum < 0) {
-    staging.clear();
-    return;
-  }
-  for (auto it = staging.begin(); it != staging.end();) {
-    if (it->first.db == dbnum) {
-      it = staging.erase(it);
-    } else {
-      ++it;
-    }
-  }
-}
-
-void ClearQueueChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, uint32_t count) {
-  auto& staging = GetChunkStaging();
-  if (!ranges || count == 0) {
-    staging.clear();
-    return;
-  }
-  for (auto it = staging.begin(); it != staging.end();) {
-    int slot = ValkeyModule_ClusterKeySlotC(it->first.key.data(), it->first.key.size());
-    bool matched = false;
-    for (uint32_t i = 0; i < count; ++i) {
-      if (slot >= ranges[i].start && slot <= ranges[i].end) {
-        matched = true;
-        break;
-      }
-    }
-    if (matched) it = staging.erase(it);
-    else ++it;
-  }
-}
-
-void SwapQueueChunkStaging(int db1, int db2) {
-  auto& st_state = GetChunkStaging();
-  std::unordered_map<ChunkStageKey, ChunkStage, ChunkStageKeyHash> updated;
-  for (auto& [k, v] : st_state) {
-    ChunkStageKey nk = k;
-    if (nk.db == db1) {
-      nk.db = db2;
-    } else if (nk.db == db2) {
-      nk.db = db1;
-    }
-    updated.emplace(std::move(nk), std::move(v));
-  }
-  st_state = std::move(updated);
+gemini::ChunkStagingTable<>& GetQueueChunkStaging() {
+  static gemini::ChunkStagingTable<> staging([] {
+    gemini::ChunkStagingOptions opts;
+    opts.ttl_ms = gemini::kDefaultChunkStagingTtlMs;
+    opts.erase_on_out_of_order = false;
+    return opts;
+  }());
+  return staging;
 }
 
 void PruneStaleQueueChunkStaging(int64_t now_ms) {
-  auto& staging = GetChunkStaging();
-  for (auto it = staging.begin(); it != staging.end();) {
-    if (!IsQueueSlotImporting(it->first.key) && now_ms - it->second.last_update_ms > kStageTimeoutMs) {
-      it = staging.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  GetQueueChunkStaging().EvictExpired(
+      now_ms, /*interactive_only=*/false, [](const gemini::ChunkStageKey& k, const auto&) {
+        return IsQueueSlotImporting(std::string_view(k.key.data(), k.key.size()));
+      });
 }
 
 void ResetLastTickWork() { g_last_tick_work = 0; }

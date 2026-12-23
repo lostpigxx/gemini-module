@@ -12,7 +12,7 @@ extern "C" {
 #include <gtest/gtest.h>
 #include "topk_rdb.h"
 #include "topk_sketch.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <cstdlib>
 #include <cstring>

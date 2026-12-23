@@ -56,14 +56,20 @@ configure_file(
   @ONLY
 )
 
-add_library(valkey_module_api INTERFACE)
-target_include_directories(valkey_module_api INTERFACE
+add_library(gemini_common_headers INTERFACE)
+target_include_directories(gemini_common_headers INTERFACE
   ${CMAKE_SOURCE_DIR}/include
   ${CMAKE_BINARY_DIR}/generated/include
 )
+
+add_library(valkey_module_api INTERFACE)
+target_link_libraries(valkey_module_api INTERFACE gemini_common_headers)
 target_include_directories(valkey_module_api SYSTEM INTERFACE
   ${CMAKE_SOURCE_DIR}/include/third_party
 )
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
+include(GeminiModule)
 
 enable_testing()
 include(GoogleTest)
@@ -92,3 +98,12 @@ add_subdirectory(modules/gemini-graph)
 add_subdirectory(modules/gemini-ratelimit)
 add_subdirectory(modules/gemini-queue)
 add_subdirectory(modules/gemini-crdt)
+
+find_package(GTest QUIET)
+if(GTest_FOUND)
+  add_executable(gemini_common_test EXCLUDE_FROM_ALL tests/gemini_common_test.cc)
+  target_link_libraries(gemini_common_test PRIVATE gemini_common_headers GTest::gtest_main)
+  target_compile_definitions(gemini_common_test PRIVATE GEMINI_TESTING)
+  target_compile_options(gemini_common_test PRIVATE -Wall -Wextra -Wpedantic)
+  gemini_register_test(gemini_common_test)
+endif()

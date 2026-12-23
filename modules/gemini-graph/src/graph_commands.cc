@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "gemini_chunk_staging.h"
+#include "gemini_str.h"
 #include "graph_algo.h"
 #include "graph_codec.h"
 #include "graph_store.h"
@@ -21,6 +23,8 @@
 namespace gemini_graph {
 
 namespace {
+
+using gemini::EqIgnoreCase;
 
 bool IsReplay(ValkeyModuleCtx* ctx) {
   return ValkeyModule_GetContextFlags(ctx) &
@@ -32,16 +36,6 @@ std::string_view StrView(ValkeyModuleString* s) {
   size_t len = 0;
   const char* ptr = ValkeyModule_StringPtrLen(s, &len);
   return std::string_view(ptr, len);
-}
-
-bool EqIgnoreCase(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
-    char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
-    if (ca != cb) return false;
-  }
-  return true;
 }
 
 bool ParseInt64(std::string_view sv, int64_t* out) {
@@ -1582,38 +1576,6 @@ int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 // ---------------------------------------------------------------------------
 // 18. G.LOADCHUNK key chunk_idx total_chunks payload
 // ---------------------------------------------------------------------------
-constexpr size_t kMaxChunkStagingTotalBytes = 256ULL * 1024 * 1024;  // 256 MB cap
-constexpr int64_t kChunkStagingTimeoutMs = 60LL * 1000LL;             // 60s stale staging eviction
-
-struct ChunkStaging {
-  int dbid = 0;
-  uint64_t owner = 0;  // Reserved for replay.
-  uint32_t expected_idx = 0;
-  uint32_t total = 0;
-  int64_t last_update_ms = 0;
-  RmString buffer;
-};
-
-struct ChunkStagingState {
-  std::unordered_map<std::string, ChunkStaging> entries;
-  size_t total_bytes = 0;
-};
-
-ChunkStagingState& GetChunkStagingState() {
-  static ChunkStagingState state;
-  return state;
-}
-
-void EvictExpiredChunkStaging(ChunkStagingState* st_state, int64_t now_ms) {
-  for (auto it = st_state->entries.begin(); it != st_state->entries.end();) {
-    if (it->second.owner && now_ms - it->second.last_update_ms > kChunkStagingTimeoutMs) {
-      st_state->total_bytes -= it->second.buffer.size();
-      it = st_state->entries.erase(it);
-    } else {
-      ++it;
-    }
-  }
-}
 
 int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 5) return ValkeyModule_WrongArity(ctx);
@@ -1628,11 +1590,6 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   std::string_view payload = StrView(argv[4]);
   GetGraphMetrics().loadchunks_executed.fetch_add(1, std::memory_order_relaxed);
 
-  int dbid = ValkeyModule_GetSelectedDb(ctx);
-  int64_t now_ms = ValkeyModule_Milliseconds();
-  auto ksv = StrView(argv[1]);
-  std::string skey = std::to_string(dbid) + ":" + std::string(ksv.data(), ksv.size());
-  auto& st_state = GetChunkStagingState();
   // AOF rewrite emits a contiguous sequence of 64 KiB records, including
   // for graphs larger than the interactive transfer budget. Do not expire
   // or apply the client quota to an already admitted persistence stream.
@@ -1641,138 +1598,86 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (!replay && (!owner || (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LUA))) {
     return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK requires a direct client connection");
   }
-  if (!replay) EvictExpiredChunkStaging(&st_state, now_ms);
-  const auto exceeds_budget = [&](size_t staged) {
-    return !replay && (payload.size() > kMaxChunkStagingTotalBytes ||
-                       staged > kMaxChunkStagingTotalBytes - payload.size());
-  };
 
-  auto erase_staging = [&](const std::string& k) {
-    auto it = st_state.entries.find(k);
-    if (it != st_state.entries.end()) {
-      st_state.total_bytes -= it->second.buffer.size();
-      st_state.entries.erase(it);
-    }
-  };
+  if (!replay && chunk_idx == 0 && total_chunks > 1) {
+    ValkeyModuleKey* key = nullptr;
+    bool replied_err = false;
+    OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+    if (key) ValkeyModule_CloseKey(key);
+    if (replied_err) return VALKEYMODULE_OK;
+  }
 
-  auto it = st_state.entries.find(skey);
-  if (it != st_state.entries.end() && !replay) {
-    if (it->second.owner != owner) {
+  gemini::ChunkStageRequest req;
+  req.db = ValkeyModule_GetSelectedDb(ctx);
+  req.owner = owner;
+  req.key = StrView(argv[1]);
+  req.chunk_idx = chunk_idx;
+  req.total_chunks = total_chunks;
+  req.payload = payload;
+  req.now_ms = ValkeyModule_Milliseconds();
+
+  auto res = GetGraphChunkStaging().Feed(req);
+  switch (res.status) {
+    case gemini::ChunkStageStatus::kOwnedByOther:
       return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK transfer owned by another client");
-    }
-    if (chunk_idx == 0) {
-      // An exact retry is safe. A conflicting start makes either tail
-      // ambiguous on this connection, so invalidate both transfers.
-      auto& st = it->second;
-      if (st.expected_idx == 1 && st.total == total_chunks && st.buffer == payload) {
-        st.last_update_ms = now_ms;
-        return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
-      }
-      erase_staging(skey);
-      return ValkeyModule_ReplyWithError(ctx, "ERR conflicting G.LOADCHUNK start, restart transfer");
-    }
-  }
-
-  auto finalize_decode = [&](std::string_view full_payload) -> int {
-    void* raw = RMAlloc(sizeof(Graph));
-    if (!raw) std::abort();
-    auto* g = new (raw) Graph();
-    GraphErr err = DecodeGraph(full_payload, g);
-    if (err != GraphErr::kOk) {
-      g->~Graph();
-      RMFree(g);
-      return ReplyGraphErr(ctx, err);
-    }
-    ValkeyModuleKey* key =
-        static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-    const bool foreign = ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY &&
-                         ValkeyModule_ModuleTypeGetType(key) != GraphModuleType;
-    if (foreign && !replay) {
-      ValkeyModule_CloseKey(key);
-      FreeGraph(g);
-      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-    }
-    if (ValkeyModule_ModuleTypeSetValue(key, GraphModuleType, g) != VALKEYMODULE_OK) {
-      ValkeyModule_CloseKey(key);
-      FreeGraph(g);
-      return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK failed to replace key");
-    }
-    ValkeyModule_CloseKey(key);
-    ValkeyModule_SignalModifiedKey(ctx, argv[1]);
-    // Older logs can replace a different type. Let indexes discard the
-    // previous document once the new value is installed.
-    if (foreign) ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_GENERIC, "del", argv[1]);
-
-    if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) {
+    case gemini::ChunkStageStatus::kDuplicateRetry:
+    case gemini::ChunkStageStatus::kIncomplete:
       return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
-    }
-
-    // Atomic replication: emit all chunks only after decode succeeds so failed transfers never leak.
-    auto chunks = SplitIntoChunks(full_payload, kDefaultAofChunkSize);
-    uint64_t nchunks = chunks.size();
-    for (uint64_t idx = 0; idx < nchunks; ++idx) {
-      ValkeyModule_Replicate(ctx, "G.LOADCHUNK", "sllb", argv[1], static_cast<long long>(idx),
-                            static_cast<long long>(nchunks), chunks[static_cast<size_t>(idx)].data(),
-                            chunks[static_cast<size_t>(idx)].size());
-    }
-    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
-  };
-
-  if (total_chunks == 1 && chunk_idx == 0) {
-    erase_staging(skey);
-    if (exceeds_budget(0)) {
+    case gemini::ChunkStageStatus::kConflict:
+      return ValkeyModule_ReplyWithError(ctx, "ERR conflicting G.LOADCHUNK start, restart transfer");
+    case gemini::ChunkStageStatus::kBudgetExceeded:
       return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
-    }
-    return finalize_decode(payload);
+    case gemini::ChunkStageStatus::kOutOfOrder:
+    case gemini::ChunkStageStatus::kTooManyKeys:
+    case gemini::ChunkStageStatus::kCallbackFailed:
+      return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order G.LOADCHUNK");
+    case gemini::ChunkStageStatus::kComplete:
+      break;
   }
 
-  if (chunk_idx == 0) {
-    if (!replay) {
-      ValkeyModuleKey* key = nullptr;
-      bool replied_err = false;
-      OpenGraphForRead(ctx, argv[1], &key, &replied_err);
-      if (key) ValkeyModule_CloseKey(key);
-      if (replied_err) return VALKEYMODULE_OK;
-    }
-    erase_staging(skey);
-    if (exceeds_budget(st_state.total_bytes)) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
-    }
-    ChunkStaging st;
-    st.dbid = dbid;
-    st.owner = owner;
-    st.expected_idx = 1;
-    st.total = total_chunks;
-    st.last_update_ms = now_ms;
-    st.buffer.assign(payload.data(), payload.size());
-    st_state.total_bytes += payload.size();
-    st_state.entries.emplace(std::move(skey), std::move(st));
+  std::string_view full_payload(res.completed.buffer.data(), res.completed.buffer.size());
+  void* raw = RMAlloc(sizeof(Graph));
+  if (!raw) std::abort();
+  auto* g = new (raw) Graph();
+  GraphErr err = DecodeGraph(full_payload, g);
+  if (err != GraphErr::kOk) {
+    g->~Graph();
+    RMFree(g);
+    return ReplyGraphErr(ctx, err);
+  }
+  ValkeyModuleKey* key =
+      static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  const bool foreign = ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY &&
+                       ValkeyModule_ModuleTypeGetType(key) != GraphModuleType;
+  if (foreign && !replay) {
+    ValkeyModule_CloseKey(key);
+    FreeGraph(g);
+    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+  }
+  if (ValkeyModule_ModuleTypeSetValue(key, GraphModuleType, g) != VALKEYMODULE_OK) {
+    ValkeyModule_CloseKey(key);
+    FreeGraph(g);
+    return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK failed to replace key");
+  }
+  ValkeyModule_CloseKey(key);
+  ValkeyModule_SignalModifiedKey(ctx, argv[1]);
+  // Older logs can replace a different type. Let indexes discard the
+  // previous document once the new value is installed.
+  if (foreign) ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_GENERIC, "del", argv[1]);
+
+  if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING) {
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
 
-  if (it == st_state.entries.end() || it->second.owner != owner || it->second.expected_idx != chunk_idx ||
-      it->second.total != total_chunks) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order G.LOADCHUNK");
+  // Atomic replication: emit all chunks only after decode succeeds so failed transfers never leak.
+  auto chunks = SplitIntoChunks(full_payload, kDefaultAofChunkSize);
+  uint64_t nchunks = chunks.size();
+  for (uint64_t idx = 0; idx < nchunks; ++idx) {
+    ValkeyModule_Replicate(ctx, "G.LOADCHUNK", "sllb", argv[1], static_cast<long long>(idx),
+                           static_cast<long long>(nchunks), chunks[static_cast<size_t>(idx)].data(),
+                           chunks[static_cast<size_t>(idx)].size());
   }
-
-  if (exceeds_budget(st_state.total_bytes)) {
-    erase_staging(skey);
-    return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK staging memory limit exceeded");
-  }
-
-  it->second.buffer.append(payload.data(), payload.size());
-  st_state.total_bytes += payload.size();
-  it->second.expected_idx = chunk_idx + 1;
-  it->second.last_update_ms = now_ms;
-
-  if (chunk_idx + 1 < total_chunks) {
-    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
-  }
-
-  RmString full = std::move(it->second.buffer);
-  st_state.total_bytes -= full.size();
-  st_state.entries.erase(it);
-  return finalize_decode(std::string_view(full.data(), full.size()));
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // Helper to register a single-key command with Redis 7 / Valkey 9 KeySpecs.
@@ -1791,79 +1696,17 @@ int RegisterSingleKeyCmd(ValkeyModuleCtx* ctx, const char* name, ValkeyModuleCmd
 
 }  // namespace
 
-void ClearGraphChunkStaging(int dbid) {
-  auto& st = GetChunkStagingState();
-  if (dbid < 0) {
-    st.entries.clear();
-    st.total_bytes = 0;
-    return;
-  }
-  for (auto it = st.entries.begin(); it != st.entries.end();) {
-    if (it->second.dbid == dbid) {
-      st.total_bytes -= it->second.buffer.size();
-      it = st.entries.erase(it);
-    } else {
-      ++it;
-    }
-  }
-}
-
-void ClearGraphChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, uint32_t count) {
-  auto& st = GetChunkStagingState();
-  if (!ranges || count == 0) {
-    for (auto it = st.entries.begin(); it != st.entries.end();) {
-      if (it->second.owner == 0) {
-        st.total_bytes -= it->second.buffer.size();
-        it = st.entries.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    return;
-  }
-  for (auto it = st.entries.begin(); it != st.entries.end();) {
-    if (it->second.owner != 0) {
-      ++it;
-      continue;
-    }
-    auto colon = it->first.find(':');
-    std::string_view key_part = (colon != std::string::npos)
-                                    ? std::string_view(it->first).substr(colon + 1)
-                                    : std::string_view(it->first);
-    int slot = ValkeyModule_ClusterKeySlotC(key_part.data(), key_part.size());
-    bool matched = false;
-    for (uint32_t i = 0; i < count; ++i) {
-      if (slot >= ranges[i].start && slot <= ranges[i].end) {
-        matched = true;
-        break;
-      }
-    }
-    if (matched) {
-      st.total_bytes -= it->second.buffer.size();
-      it = st.entries.erase(it);
-    } else {
-      ++it;
-    }
-  }
-}
-
-void SwapGraphChunkStaging(int db1, int db2) {
-  if (db1 == db2) return;
-  auto& st = GetChunkStagingState();
-  std::unordered_map<std::string, ChunkStaging> remapped;
-  remapped.reserve(st.entries.size());
-  for (auto& [k, v] : st.entries) {
-    if (v.dbid == db1 || v.dbid == db2) {
-      int new_db = (v.dbid == db1) ? db2 : db1;
-      auto colon = k.find(':');
-      std::string key_part = (colon != std::string::npos) ? k.substr(colon + 1) : k;
-      v.dbid = new_db;
-      remapped.emplace(std::to_string(new_db) + ":" + key_part, std::move(v));
-    } else {
-      remapped.emplace(k, std::move(v));
-    }
-  }
-  st.entries.swap(remapped);
+gemini::ChunkStagingTable<>& GetGraphChunkStaging() {
+  static gemini::ChunkStagingTable<> staging([] {
+    gemini::ChunkStagingOptions opts;
+    opts.max_total_bytes = gemini::kDefaultChunkStagingMaxBytes;
+    opts.ttl_ms = gemini::kDefaultChunkStagingTtlMs;
+    opts.client_scoped_keys = false;
+    opts.allow_exact_chunk0_retry = true;
+    opts.erase_on_out_of_order = false;
+    return opts;
+  }());
+  return staging;
 }
 
 int RegisterGraphCommands(ValkeyModuleCtx* ctx) {

@@ -8,7 +8,7 @@
 
 #include "bitmap_codec.h"
 #include "bitmap_ops.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 using namespace gemini_bitmap;
 

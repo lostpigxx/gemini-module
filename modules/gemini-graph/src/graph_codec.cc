@@ -4,123 +4,37 @@
 #include <cstring>
 #include <vector>
 
+#include "gemini_binary.h"
+
 namespace gemini_graph {
 
 namespace {
 
-void AppendU8(std::string* out, uint8_t v) { out->push_back(static_cast<char>(v)); }
-
-void AppendU32(std::string* out, uint32_t v) {
-  char buf[4];
-  std::memcpy(buf, &v, 4);
-  out->append(buf, 4);
-}
-
-void AppendU64(std::string* out, uint64_t v) {
-  char buf[8];
-  std::memcpy(buf, &v, 8);
-  out->append(buf, 8);
-}
-
-void AppendI64(std::string* out, int64_t v) {
-  uint64_t u = 0;
-  std::memcpy(&u, &v, 8);
-  AppendU64(out, u);
-}
-
-void AppendDouble(std::string* out, double v) {
-  uint64_t u = 0;
-  std::memcpy(&u, &v, 8);
-  AppendU64(out, u);
-}
-
-void AppendBytes(std::string* out, std::string_view sv) {
-  AppendU32(out, static_cast<uint32_t>(sv.size()));
-  out->append(sv.data(), sv.size());
-}
-
-void AppendProps(std::string* out, const RmVector<PropEntry>& props, const RmVector<SymId>& remap) {
-  AppendU32(out, static_cast<uint32_t>(props.size()));
+void AppendProps(gemini::BinWriter* w, const RmVector<PropEntry>& props, const RmVector<SymId>& remap) {
+  w->WriteU32(static_cast<uint32_t>(props.size()));
   for (const auto& p : props) {
-    AppendU32(out, remap[p.key]);
-    AppendU8(out, static_cast<uint8_t>(p.value.Type()));
+    w->WriteU32(remap[p.key]);
+    w->WriteU8(static_cast<uint8_t>(p.value.Type()));
     switch (p.value.Type()) {
       case PropType::kNull:
         break;
       case PropType::kBool:
-        AppendU8(out, p.value.AsBool() ? 1 : 0);
+        w->WriteU8(p.value.AsBool() ? 1 : 0);
         break;
       case PropType::kInt64:
-        AppendI64(out, p.value.AsInt64());
+        w->WriteI64(p.value.AsInt64());
         break;
       case PropType::kDouble:
-        AppendDouble(out, p.value.AsDouble());
+        w->WriteDouble(p.value.AsDouble());
         break;
       case PropType::kString:
-        AppendBytes(out, p.value.AsString());
+        w->WriteBytes(p.value.AsString());
         break;
     }
   }
 }
 
-class Reader {
- public:
-  explicit Reader(std::string_view sv) : data_(sv.data()), size_(sv.size()) {}
-
-  bool ReadU8(uint8_t* out) {
-    if (pos_ + 1 > size_) return false;
-    *out = static_cast<uint8_t>(data_[pos_++]);
-    return true;
-  }
-
-  bool ReadU32(uint32_t* out) {
-    if (pos_ + 4 > size_) return false;
-    std::memcpy(out, data_ + pos_, 4);
-    pos_ += 4;
-    return true;
-  }
-
-  bool ReadU64(uint64_t* out) {
-    if (pos_ + 8 > size_) return false;
-    std::memcpy(out, data_ + pos_, 8);
-    pos_ += 8;
-    return true;
-  }
-
-  bool ReadI64(int64_t* out) {
-    uint64_t u = 0;
-    if (!ReadU64(&u)) return false;
-    std::memcpy(out, &u, 8);
-    return true;
-  }
-
-  bool ReadDouble(double* out) {
-    uint64_t u = 0;
-    if (!ReadU64(&u)) return false;
-    std::memcpy(out, &u, 8);
-    return true;
-  }
-
-  size_t Remaining() const noexcept { return size_ - pos_; }
-
-  bool ReadBytes(std::string_view* out) {
-    uint32_t len = 0;
-    if (!ReadU32(&len)) return false;
-    if (len > size_ - pos_) return false;
-    *out = std::string_view(data_ + pos_, len);
-    pos_ += len;
-    return true;
-  }
-
-  bool AtEnd() const noexcept { return pos_ == size_; }
-
- private:
-  const char* data_;
-  size_t size_;
-  size_t pos_ = 0;
-};
-
-bool ReadProps(Reader* r, uint32_t max_sym, RmVector<PropEntry>* out) {
+bool ReadProps(gemini::BinReader* r, uint32_t max_sym, RmVector<PropEntry>* out) {
   uint32_t count = 0;
   if (!r->ReadU32(&count)) return false;
   // Minimum 5 bytes per prop (4B key SymId + 1B type).
@@ -240,51 +154,52 @@ void EncodeGraph(const Graph& g, std::string* out) {
   uint32_t edge_slot_count = 0;
   g.ForEachEdge([&](EdgeId id, const EdgeRecord&) { edge_slot_count = id + 1; });
 
-  AppendU32(out, kGraphCodecMagic);
-  AppendU32(out, kGraphCodecVersion);
-  AppendU32(out, live_symbols);
-  AppendU32(out, alive_nodes);
-  AppendU32(out, alive_edges);
-  AppendU32(out, edge_slot_count);
+  gemini::BinWriter w(out);
+  w.WriteU32(kGraphCodecMagic);
+  w.WriteU32(kGraphCodecVersion);
+  w.WriteU32(live_symbols);
+  w.WriteU32(alive_nodes);
+  w.WriteU32(alive_edges);
+  w.WriteU32(edge_slot_count);
 
   // Symbol table
   for (uint32_t i = 0; i < syms.Size(); ++i) {
-    if (symbols[i] != kInvalidSymId) AppendBytes(out, syms.Resolve(i));
+    if (symbols[i] != kInvalidSymId) w.WriteBytes(syms.Resolve(i));
   }
 
   // Active nodes
   for (NodeId i = 0; i < nodes.size(); ++i) {
     if (!nodes[i].alive) continue;
     const NodeRecord& nr = nodes[i];
-    AppendBytes(out, nr.ext_id);
-    AppendU32(out, static_cast<uint32_t>(nr.labels.size()));
+    w.WriteBytes(nr.ext_id);
+    w.WriteU32(static_cast<uint32_t>(nr.labels.size()));
     for (SymId lid : nr.labels) {
-      AppendU32(out, symbols[lid]);
+      w.WriteU32(symbols[lid]);
     }
-    AppendProps(out, nr.props, symbols);
+    AppendProps(&w, nr.props, symbols);
   }
 
   // Active edges (original EdgeId preserved)
   g.ForEachEdge([&](EdgeId i, const EdgeRecord& er) {
-    AppendU32(out, i);
-    AppendU32(out, node_remap[er.src]);
-    AppendU32(out, node_remap[er.dst]);
-    AppendU32(out, symbols[er.type_id]);
-    AppendDouble(out, er.weight);
-    AppendI64(out, er.temporal.valid_from_ms);
-    AppendI64(out, er.temporal.valid_to_ms);
-    AppendI64(out, er.temporal.created_ms);
+    w.WriteU32(i);
+    w.WriteU32(node_remap[er.src]);
+    w.WriteU32(node_remap[er.dst]);
+    w.WriteU32(symbols[er.type_id]);
+    w.WriteDouble(er.weight);
+    w.WriteI64(er.temporal.valid_from_ms);
+    w.WriteI64(er.temporal.valid_to_ms);
+    w.WriteI64(er.temporal.created_ms);
     EdgeId sup = er.superseded_by;
     if (sup != kInvalidEdgeId && !g.GetEdge(sup)) {
       sup = kInvalidEdgeId;
     }
-    AppendU32(out, sup);
-    AppendProps(out, er.props, symbols);
+    w.WriteU32(sup);
+    AppendProps(&w, er.props, symbols);
   });
 }
 
 GraphErr DecodeGraph(std::string_view data, Graph* out) {
-  Reader r(data);
+  gemini::BinReader r(data);
   uint32_t magic = 0;
   uint32_t version = 0;
   uint32_t num_syms = 0;
@@ -371,19 +286,7 @@ GraphErr DecodeGraph(std::string_view data, Graph* out) {
 }
 
 std::vector<std::string_view> SplitIntoChunks(std::string_view data, size_t max_chunk_bytes) {
-  std::vector<std::string_view> chunks;
-  if (max_chunk_bytes == 0) max_chunk_bytes = kDefaultAofChunkSize;
-  if (data.empty()) {
-    chunks.push_back(data);
-    return chunks;
-  }
-  size_t off = 0;
-  while (off < data.size()) {
-    size_t len = std::min(max_chunk_bytes, data.size() - off);
-    chunks.push_back(data.substr(off, len));
-    off += len;
-  }
-  return chunks;
+  return gemini::SplitIntoChunkViews(data, max_chunk_bytes ? max_chunk_bytes : kDefaultAofChunkSize);
 }
 
 void ComputeCanonicalDigest(const Graph& g, uint8_t out_digest[16]) {
