@@ -1,39 +1,39 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _TOPK_RDB_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _TOPK_RDB_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _TOPK_RDB_API_DEFINED
 #endif
 
 #include <cstddef>
 #include <cstdint>
 
-extern RedisModuleType* TopkType;
+extern ValkeyModuleType* TopkType;
 
 // Private RDB encoding. The trailing RNG state keeps HeavyKeeper decay
 // deterministic across replication, migration and restore.
 constexpr int kTopkEncVerCurrent = 2;
 
 // Redis Module type callbacks
-void* RdbLoadTopk(RedisModuleIO* rdb, int encver);
-void RdbSaveTopk(RedisModuleIO* rdb, void* value);
-void AofRewriteTopk(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void* RdbLoadTopk(ValkeyModuleIO* rdb, int encver);
+void RdbSaveTopk(ValkeyModuleIO* rdb, void* value);
+void AofRewriteTopk(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeTopk(void* value);
 size_t TopkMemUsage(const void* value);
-size_t TopkMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
-void DigestTopk(RedisModuleDigest* digest, void* value);
-void* CopyTopk2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortTopk2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragTopk(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+size_t TopkMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestTopk(ValkeyModuleDigest* digest, void* value);
+void* CopyTopk2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortTopk2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragTopk(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);
 
 // --- LOADCHUNK wire format (private, single-shot, AOF-only) ---
 // Not exposed via SCANDUMP — Top-K has no public incremental-serialization

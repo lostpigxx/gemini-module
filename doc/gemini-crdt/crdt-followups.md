@@ -30,11 +30,11 @@
 
 **已落地改动。**
 
-- 通过 `ValkeyModule_OnLoad` 加载时声明 `VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION`（`1 << 5`），并订阅 `ValkeyModuleEvent_AtomicSlotMigration`（`19`），在槽导入中止或完成时按槽范围清理分块暂存区（Redis 7 入口 `RedisModule_OnLoad` 不启用该选项与事件）。
-- `CRDT.LOADCHUNK` 仅在 AOF 加载（`REDISMODULE_CTX_FLAGS_LOADING`）、Valkey 9 槽导入客户端（`VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT`）或主从复制链路（`REDISMODULE_CTX_FLAGS_REPLICATED`）下接受；普通客户端调用仍返回 `ERR CRDT.LOADCHUNK is only accepted while loading`。在非加载态下通过 `RedisModule_ReplicateVerbatim` 传播到目标节点 AOF 与从节点。
+- 通过 `ValkeyModule_OnLoad` 加载时声明 `VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION`（`1 << 5`），并订阅 `ValkeyModuleEvent_AtomicSlotMigration`（`19`），在槽导入中止或完成时按槽范围清理分块暂存区。
+- `CRDT.LOADCHUNK` 仅在 AOF 加载（`VALKEYMODULE_CTX_FLAGS_LOADING`）、Valkey 9.1 槽导入客户端（`VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT`）或主从复制链路（`VALKEYMODULE_CTX_FLAGS_REPLICATED`）下接受；普通客户端调用仍返回 `ERR CRDT.LOADCHUNK is only accepted while loading`。中间分块仅在目标从节点复制链路写入 AOF，最后一个分块通过 `ValkeyModule_Replicate` / `ValkeyModule_ReplicateVerbatim` 完整落盘并传播，避免目标主节点 AOF 重复或中途取消时残留半截分块。
 - 经 `CRDT.LOADCHUNK` 解码创建的对象 `own` 为空，目标节点首次本地写入自动分配新写入者；槽导入流式增量阶段因携带 `REPLICATED` 标志不会在目标端独立触发 GC。
 
-**验收结果。** `ci/crdt_atomic_slot_migration_test.py` 在 **Valkey 9.0.5** 与 **Valkey 9.1.1** 上均输出 `RESULT: SUPPORTED`，覆盖多块大集合迁移、目标主/从节点 `DEBUG DIGEST-VALUE` 一致、普通客户端 `CRDT.LOADCHUNK` 拒绝、新写入者分配及目标节点关闭 RDB 前导下的 AOF 重启回放。
+**验收结果。** `ci/crdt_atomic_slot_migration_test.py` 与 9 模块联合测试 `ci/all_modules_atomic_slot_migration_test.py` 在 **Valkey 9.1.1** 上均输出 `RESULT: SUPPORTED` 并全绿，覆盖多块大集合迁移、目标主/从节点 `DEBUG DIGEST-VALUE` 一致、普通客户端 `CRDT.LOADCHUNK` 拒绝、新写入者分配及目标节点关闭 RDB 前导下的纯命令 AOF 校验与重启回放。
 
 ## 3. 写入者回收（已完成，`GMCD` v2）
 
@@ -66,12 +66,12 @@
 
 | 部分 | 现状 |
 |---|---|
-| `ci/cross_engine_migrate_test.py` | **已验证通过**（全 9 模块，Redis 7.2.11 → Valkey 9.0.5 原地 RDB 升级 + 实时 `PSYNC` + `DEBUG DIGEST` 一致 + 新写入者分配） |
-| `ci/config_tls_test.py` | **已验证通过**（全 9 模块 `CONFIG REWRITE` + 3 节点 Cluster mTLS，覆盖 Redis 7.2.11 与 Valkey 9.0.5；Valkey 9.1.1 完成 `CONFIG REWRITE`） |
-| 真实 `redis-py`（`ci/sdk_compat_test.py`） | **已验证通过**（真实 `redis-py 8.1.0` on Redis 7.2.11、`redis-py 6.1.0` on Valkey 9.0.5 & 9.1.1，全 9 模块 RESP2 & RESP3） |
+| `ci/all_modules_atomic_slot_migration_test.py` | **已验证通过**（Valkey 9.1.1 全 9 模块同时加载下的 `CLUSTER MIGRATESLOTS` 原子槽迁移、纯命令 AOF 与从节点重启回放、取消清理） |
+| `ci/config_tls_test.py` | **已验证通过**（Valkey 9.1.1 全 9 模块 `CONFIG REWRITE` + 3 节点 Cluster mTLS） |
+| 真实 `redis-py`（`ci/sdk_compat_test.py`） | **已验证通过**（`redis-py 6.1.0` on Valkey 9.1.1，全 9 模块 RESP2 & RESP3） |
 | 性能基准（`crdt_bench`） | **已实测并写入** [modules/gemini-crdt/README.md](../../modules/gemini-crdt/README.md)（`GMCD` v2：`COUNTER.INCRBY` 1.73M ops/s、`MERGE` 1.16M ops/s、`SET.ADD` 725k ops/s） |
-| GitHub Actions | 待提 PR 在 GitHub Actions 上跑完整 CI 与三平台 Release 打包验证 |
+| GitHub Actions | 待提 PR 在 GitHub Actions 上跑完整 Valkey 9.1 CI 与三平台 Release 打包验证 |
 
 **剩余验收项。**
 
-- 提 PR 后在 GitHub Actions 上确认 Redis 7 与 Valkey 9 CI 全部通过，发布任务产物包含 `gemini_crdt.so`。
+- 提 PR 后在 GitHub Actions 上确认 Valkey 9.1 CI 全部通过，发布任务产物包含 `gemini_crdt.so`。（历史 Redis 7 兼容测试已归档至 `archive/redis7-valkey9` 分支。）

@@ -1,5 +1,5 @@
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #include <cstring>
@@ -15,21 +15,38 @@ using namespace gemini_queue;
 
 namespace {
 
-RedisModuleCtx* g_info_query_ctx = nullptr;
+ValkeyModuleCtx* g_info_query_ctx = nullptr;
 
-void OnFlushDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t subevent, void* data) {
-  if (subevent != REDISMODULE_SUBEVENT_FLUSHDB_START) return;
-  auto* fi = static_cast<RedisModuleFlushInfo*>(data);
+void OnFlushDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* data) {
+  if (subevent != VALKEYMODULE_SUBEVENT_FLUSHDB_START) return;
+  auto* fi = static_cast<ValkeyModuleFlushInfo*>(data);
   int db = fi ? fi->dbnum : -1;
   ClearQueueChunkStaging(db);
   ClearTrackedQueues(db);
 }
 
-void OnSwapDbEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/, uint64_t /*subevent*/, void* data) {
-  auto* si = static_cast<RedisModuleSwapDbInfo*>(data);
+void OnSwapDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t /*subevent*/, void* data) {
+  auto* si = static_cast<ValkeyModuleSwapDbInfo*>(data);
   if (si) {
     SwapQueueChunkStaging(si->dbnum_first, si->dbnum_second);
     SwapTrackedQueues(si->dbnum_first, si->dbnum_second);
+  }
+}
+
+void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* data) {
+  const auto* info = static_cast<const ValkeyModuleAtomicSlotMigrationInfo*>(data);
+  const ValkeyModuleSlotRange* ranges = (info && info->version == 1) ? info->slot_ranges : nullptr;
+  const uint32_t count = (info && info->version == 1) ? info->num_slot_ranges : 0;
+  if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED) {
+    MarkQueueSlotsImporting(ranges, count);
+  } else if (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED ||
+             subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
+    const bool completed = (subevent == VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED);
+    UnmarkQueueSlotsImporting(ctx, ranges, count, completed);
+    ClearQueueChunkStagingForSlotRanges(ranges, count);
+    if (completed) {
+      StartQueueTimer(ctx);
+    }
   }
 }
 
@@ -37,12 +54,12 @@ void OnQueueRdbLoaded(int db_id, const char* key_ptr, size_t key_len, int64_t ne
   TrackQueueKey(db_id, std::string_view(key_ptr, key_len), next_wake_ms, terminals);
 }
 
-int OnKeyspaceEvent(RedisModuleCtx* ctx, int /*type*/, const char* event, RedisModuleString* key) {
-  if (!event || !key) return REDISMODULE_OK;
+int OnKeyspaceEvent(ValkeyModuleCtx* ctx, int /*type*/, const char* event, ValkeyModuleString* key) {
+  if (!event || !key) return VALKEYMODULE_OK;
   size_t klen = 0;
-  const char* kptr = RedisModule_StringPtrLen(key, &klen);
-  if (!kptr) return REDISMODULE_OK;
-  int db = RedisModule_GetSelectedDb(ctx);
+  const char* kptr = ValkeyModule_StringPtrLen(key, &klen);
+  if (!kptr) return VALKEYMODULE_OK;
+  int db = ValkeyModule_GetSelectedDb(ctx);
 
   if (std::strcmp(event, "del") == 0 || std::strcmp(event, "unlink") == 0 || std::strcmp(event, "expired") == 0 ||
       std::strcmp(event, "evicted") == 0 || std::strcmp(event, "rename_from") == 0 ||
@@ -50,116 +67,118 @@ int OnKeyspaceEvent(RedisModuleCtx* ctx, int /*type*/, const char* event, RedisM
     UntrackQueueKey(db, std::string_view(kptr, klen));
   } else if (std::strcmp(event, "rename_to") == 0 || std::strcmp(event, "move_to") == 0 ||
              std::strcmp(event, "copy_to") == 0 || std::strcmp(event, "restore") == 0) {
-    auto* rkey = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, key, REDISMODULE_READ));
-    if (RedisModule_KeyType(rkey) == REDISMODULE_KEYTYPE_MODULE &&
-        RedisModule_ModuleTypeGetType(rkey) == QueueModuleType) {
-      auto* q = static_cast<const QueueEngine*>(RedisModule_ModuleTypeGetValue(rkey));
+    auto* rkey = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, key, VALKEYMODULE_READ));
+    if (ValkeyModule_KeyType(rkey) == VALKEYMODULE_KEYTYPE_MODULE &&
+        ValkeyModule_ModuleTypeGetType(rkey) == QueueModuleType) {
+      auto* q = static_cast<const QueueEngine*>(ValkeyModule_ModuleTypeGetValue(rkey));
       if (q) {
         TrackQueueKey(db, std::string_view(kptr, klen), q->NextWakeMs(), q->Counts().TotalTerminal());
       }
     } else {
       UntrackQueueKey(db, std::string_view(kptr, klen));
     }
-    RedisModule_CloseKey(rkey);
+    ValkeyModule_CloseKey(rkey);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 }  // namespace
 
-extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*argv*/, int /*argc*/) {
-  if (RedisModule_Init(ctx, "GeminiQueue", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
-    return REDISMODULE_ERR;
+extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
+  if (ValkeyModule_Init(ctx, "GeminiQueue", GEMINI_MODULE_VERSION_NUM, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) {
+    return VALKEYMODULE_ERR;
   }
 
-  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS | REDISMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED);
+  ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS |
+                                         VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED |
+                                         VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
-  if (RedisModule_RegisterNumericConfig(
-          ctx, "max-jobs-per-key", kDefaultMaxJobsPerKey, REDISMODULE_CONFIG_DEFAULT, 1, 10000000,
+  if (ValkeyModule_RegisterNumericConfig(
+          ctx, "max-jobs-per-key", kDefaultMaxJobsPerKey, VALKEYMODULE_CONFIG_DEFAULT, 1, 10000000,
           [](const char*, void*) -> long long {
             return static_cast<long long>(GetQueueConfig().max_jobs_per_key.load(std::memory_order_relaxed));
           },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             GetQueueConfig().max_jobs_per_key.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
-          ctx, "default-lease-ttl-ms", kDefaultLeaseTtlMs, REDISMODULE_CONFIG_DEFAULT, 100, 86400000,
+  if (ValkeyModule_RegisterNumericConfig(
+          ctx, "default-lease-ttl-ms", kDefaultLeaseTtlMs, VALKEYMODULE_CONFIG_DEFAULT, 100, 86400000,
           [](const char*, void*) -> long long {
             return static_cast<long long>(GetQueueConfig().default_lease_ttl_ms.load(std::memory_order_relaxed));
           },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             GetQueueConfig().default_lease_ttl_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
-          ctx, "completed-ttl-ms", kDefaultCompletedTtlMs, REDISMODULE_CONFIG_DEFAULT, 0, 604800000,
+  if (ValkeyModule_RegisterNumericConfig(
+          ctx, "completed-ttl-ms", kDefaultCompletedTtlMs, VALKEYMODULE_CONFIG_DEFAULT, 0, 604800000,
           [](const char*, void*) -> long long {
             return static_cast<long long>(GetQueueConfig().completed_ttl_ms.load(std::memory_order_relaxed));
           },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             GetQueueConfig().completed_ttl_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
-          ctx, "max-completed-per-key", kDefaultMaxCompletedPerKey, REDISMODULE_CONFIG_DEFAULT, 0, 1000000,
+  if (ValkeyModule_RegisterNumericConfig(
+          ctx, "max-completed-per-key", kDefaultMaxCompletedPerKey, VALKEYMODULE_CONFIG_DEFAULT, 0, 1000000,
           [](const char*, void*) -> long long {
             return static_cast<long long>(GetQueueConfig().max_completed_per_key.load(std::memory_order_relaxed));
           },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             GetQueueConfig().max_completed_per_key.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
-          ctx, "tick-interval-ms", kDefaultTickIntervalMs, REDISMODULE_CONFIG_DEFAULT, 10, 10000,
+  if (ValkeyModule_RegisterNumericConfig(
+          ctx, "tick-interval-ms", kDefaultTickIntervalMs, VALKEYMODULE_CONFIG_DEFAULT, 10, 10000,
           [](const char*, void*) -> long long {
             return static_cast<long long>(GetQueueConfig().tick_interval_ms.load(std::memory_order_relaxed));
           },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             GetQueueConfig().tick_interval_ms.store(static_cast<int64_t>(val), std::memory_order_relaxed);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
-          ctx, "tick-batch-limit", kDefaultTickBatchLimit, REDISMODULE_CONFIG_DEFAULT, 1, 10000,
+  if (ValkeyModule_RegisterNumericConfig(
+          ctx, "tick-batch-limit", kDefaultTickBatchLimit, VALKEYMODULE_CONFIG_DEFAULT, 1, 10000,
           [](const char*, void*) -> long long {
             return static_cast<long long>(GetQueueConfig().tick_batch_limit.load(std::memory_order_relaxed));
           },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             GetQueueConfig().tick_batch_limit.store(static_cast<uint32_t>(val), std::memory_order_relaxed);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_LoadConfigs(ctx) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+  if (ValkeyModule_LoadConfigs(ctx) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
   SetOnQueueLoadedHook(OnQueueRdbLoaded);
 
-  RedisModuleTypeMethods tm = {};
-  tm.version = REDISMODULE_TYPE_METHOD_VERSION;
+  ValkeyModuleTypeMethods tm = {};
+  tm.version = VALKEYMODULE_TYPE_METHOD_VERSION;
   tm.rdb_load = RdbLoadQueue;
   tm.rdb_save = RdbSaveQueue;
   tm.aof_rewrite = AofRewriteQueue;
@@ -170,82 +189,76 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** /*arg
   tm.free_effort2 = FreeEffortQueue2;
   tm.defrag = DefragQueue;
 
-  QueueModuleType = RedisModule_CreateDataType(ctx, kQueueTypeName, kQueueRdbEncVer, &tm);
+  QueueModuleType = ValkeyModule_CreateDataType(ctx, kQueueTypeName, kQueueRdbEncVer, &tm);
   if (!QueueModuleType) {
-    RedisModule_Log(ctx, "warning", "Failed to register Queue data type '%s'", kQueueTypeName);
-    return REDISMODULE_ERR;
+    ValkeyModule_Log(ctx, "warning", "Failed to register Queue data type '%s'", kQueueTypeName);
+    return VALKEYMODULE_ERR;
   }
 
-  if (RegisterQueueCommands(ctx) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "Failed to register Queue commands");
-    return REDISMODULE_ERR;
+  if (RegisterQueueCommands(ctx) != VALKEYMODULE_OK) {
+    ValkeyModule_Log(ctx, "warning", "Failed to register Queue commands");
+    return VALKEYMODULE_ERR;
   }
 
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, OnFlushDbEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_SwapDB, OnSwapDbEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_AtomicSlotMigration, OnAtomicSlotMigrationEvent);
 
-  RedisModule_SubscribeToKeyspaceEvents(
-      ctx, REDISMODULE_NOTIFY_GENERIC | REDISMODULE_NOTIFY_EXPIRED | REDISMODULE_NOTIFY_EVICTED |
-               REDISMODULE_NOTIFY_STRING,
+  ValkeyModule_SubscribeToKeyspaceEvents(
+      ctx, VALKEYMODULE_NOTIFY_GENERIC | VALKEYMODULE_NOTIFY_EXPIRED | VALKEYMODULE_NOTIFY_EVICTED |
+               VALKEYMODULE_NOTIFY_STRING,
       OnKeyspaceEvent);
 
   StartQueueTimer(ctx);
 
-  g_info_query_ctx = RedisModule_GetDetachedThreadSafeContext(ctx);
-  RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int for_crash_report) {
+  g_info_query_ctx = ValkeyModule_GetDetachedThreadSafeContext(ctx);
+  ValkeyModule_RegisterInfoFunc(ctx, [](ValkeyModuleInfoCtx* ictx, int for_crash_report) {
     const auto& m = GetQueueMetrics();
-    RedisModule_InfoAddSection(ictx, "info");
-    RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-    RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
-    RedisModule_InfoAddFieldCString(ictx, "type", kQueueTypeName);
-    RedisModule_InfoAddFieldLongLong(ictx, "rdb_version", kQueueRdbEncVer);
-    RedisModule_InfoAddFieldULongLong(ictx, "enqueued", m.enqueued.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "dedup_hits", m.dedup_hits.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "dequeued", m.dequeued.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "acked", m.acked.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "nacked", m.nacked.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "dead_lettered", m.dead_lettered.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "cancelled", m.cancelled.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "replayed", m.replayed.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "expired_leases", m.expired_leases.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "delayed_promoted", m.delayed_promoted.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "dag_unblocked", m.dag_unblocked.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "dag_cascaded_dead",
+    ValkeyModule_InfoAddSection(ictx, "info");
+    ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+    ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    ValkeyModule_InfoAddFieldCString(ictx, "type", kQueueTypeName);
+    ValkeyModule_InfoAddFieldLongLong(ictx, "rdb_version", kQueueRdbEncVer);
+    ValkeyModule_InfoAddFieldULongLong(ictx, "enqueued", m.enqueued.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "dedup_hits", m.dedup_hits.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "dequeued", m.dequeued.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "acked", m.acked.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "nacked", m.nacked.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "dead_lettered", m.dead_lettered.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "cancelled", m.cancelled.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "replayed", m.replayed.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "expired_leases", m.expired_leases.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "delayed_promoted", m.delayed_promoted.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "dag_unblocked", m.dag_unblocked.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "dag_cascaded_dead",
                                       m.dag_cascaded_dead.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "blocked_waiters_served",
+    ValkeyModule_InfoAddFieldULongLong(ictx, "blocked_waiters_served",
                                       m.blocked_waiters_served.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "ticks_executed", m.ticks_executed.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
+    ValkeyModule_InfoAddFieldULongLong(ictx, "ticks_executed", m.ticks_executed.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "loadchunks_executed",
                                       m.loadchunks_executed.load(std::memory_order_relaxed));
-    RedisModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
+    ValkeyModule_InfoAddFieldULongLong(ictx, "rdb_loads", m.rdb_loads.load(std::memory_order_relaxed));
     // Background persistence runs in a fork. Only the server's counters are visible in the parent.
-    if (!for_crash_report && g_info_query_ctx && RedisModule_GetServerInfo && RedisModule_FreeServerInfo &&
-        RedisModule_ServerInfoGetFieldUnsigned) {
-      if (auto* info = RedisModule_GetServerInfo(g_info_query_ctx, "persistence")) {
+    if (!for_crash_report && g_info_query_ctx) {
+      if (auto* info = ValkeyModule_GetServerInfo(g_info_query_ctx, "persistence")) {
         for (const char* name : {"rdb_saves", "aof_rewrites"}) {
           int err = 0;
-          auto value = RedisModule_ServerInfoGetFieldUnsigned(info, name, &err);
-          if (err == REDISMODULE_OK) RedisModule_InfoAddFieldULongLong(ictx, name, value);
+          auto value = ValkeyModule_ServerInfoGetFieldUnsigned(info, name, &err);
+          if (err == VALKEYMODULE_OK) ValkeyModule_InfoAddFieldULongLong(ictx, name, value);
         }
-        RedisModule_FreeServerInfo(g_info_query_ctx, info);
+        ValkeyModule_FreeServerInfo(g_info_query_ctx, info);
       }
     }
   });
 
-  RedisModule_Log(ctx, "notice",
+  ValkeyModule_Log(ctx, "notice",
                   "GeminiQueue v%s loaded (type=%s, RDB=v%d, Native Delayed / Priority / DAG Task Queue)",
                   GEMINI_MODULE_VERSION_STRING, kQueueTypeName, kQueueRdbEncVer);
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-extern "C" int ValkeyModule_OnLoad(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  return RedisModule_OnLoad(ctx, argv, argc);
-}
-
-extern "C" int RedisModule_OnUnload(RedisModuleCtx*) {
-  if (g_info_query_ctx) RedisModule_FreeThreadSafeContext(g_info_query_ctx);
+extern "C" int ValkeyModule_OnUnload(ValkeyModuleCtx*) {
+  if (g_info_query_ctx) ValkeyModule_FreeThreadSafeContext(g_info_query_ctx);
   g_info_query_ctx = nullptr;
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
-
-extern "C" int ValkeyModule_OnUnload(RedisModuleCtx* ctx) { return RedisModule_OnUnload(ctx); }

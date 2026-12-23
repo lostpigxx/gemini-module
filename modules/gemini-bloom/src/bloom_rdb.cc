@@ -12,29 +12,29 @@ constexpr uint32_t kMaxLayers = 1024;
 
 // --- RdbWriter / RdbReader ---
 
-void RdbWriter::PutUint(uint64_t v) { RedisModule_SaveUnsigned(io_, v); }
-void RdbWriter::PutFloat(double v) { RedisModule_SaveDouble(io_, v); }
+void RdbWriter::PutUint(uint64_t v) { ValkeyModule_SaveUnsigned(io_, v); }
+void RdbWriter::PutFloat(double v) { ValkeyModule_SaveDouble(io_, v); }
 void RdbWriter::PutBlob(const uint8_t* data, uint64_t len) {
-  RedisModule_SaveStringBuffer(io_, reinterpret_cast<const char*>(data), len);
+  ValkeyModule_SaveStringBuffer(io_, reinterpret_cast<const char*>(data), len);
 }
 
 uint64_t RdbReader::GetUint() {
   if (!ok_) return 0;
-  uint64_t v = RedisModule_LoadUnsigned(io_);
-  if (RedisModule_IsIOError(io_)) ok_ = false;
+  uint64_t v = ValkeyModule_LoadUnsigned(io_);
+  if (ValkeyModule_IsIOError(io_)) ok_ = false;
   return v;
 }
 double RdbReader::GetFloat() {
   if (!ok_) return 0.0;
-  double v = RedisModule_LoadDouble(io_);
-  if (RedisModule_IsIOError(io_)) ok_ = false;
+  double v = ValkeyModule_LoadDouble(io_);
+  if (ValkeyModule_IsIOError(io_)) ok_ = false;
   return v;
 }
 std::pair<char*, size_t> RdbReader::GetBlob() {
   if (!ok_) return {nullptr, 0};
   size_t len = 0;
-  char* buf = RedisModule_LoadStringBuffer(io_, &len);
-  if (RedisModule_IsIOError(io_)) ok_ = false;
+  char* buf = ValkeyModule_LoadStringBuffer(io_, &len);
+  if (ValkeyModule_IsIOError(io_)) ok_ = false;
   return {buf, len};
 }
 
@@ -108,10 +108,10 @@ std::optional<BloomLayer> BloomLayer::ReadFrom(RdbReader& r, BloomFlags filterFl
 
   auto [buf, bufLen] = r.GetBlob();
   if (!r.Ok() || !buf || bufLen != static_cast<size_t>(layer.dataSize_)) {
-    if (buf) RedisModule_Free(buf);
+    if (buf) ValkeyModule_Free(buf);
     return std::nullopt;
   }
-  // Zero-copy adoption: LoadStringBuffer allocates with RedisModule_Alloc
+  // Zero-copy adoption: LoadStringBuffer allocates with ValkeyModule_Alloc
   // (matching RMFree in ~BloomLayer), eliminating 2x peak memory and memcpy.
   layer.bitArray_ = reinterpret_cast<uint8_t*>(buf);
   layer.fastMod_.Init(layer.totalBits_);
@@ -339,43 +339,43 @@ ScalingBloomFilter* DeserializeHeader(const void* data, size_t length) {
 
 // --- Module type callbacks ---
 
-RedisModuleType* BloomType = nullptr;
+ValkeyModuleType* BloomType = nullptr;
 
 // The filter object serializes itself via WriteTo/ReadFrom.
 // These callbacks are thin adapters between the Redis Module C API
 // and our C++ serialization methods.
 
-void* RdbLoadBloom(RedisModuleIO* rdb, int encver) {
+void* RdbLoadBloom(ValkeyModuleIO* rdb, int encver) {
   if (encver != kEncVerWithFlags && encver != kEncVerWithExpansion) return nullptr;
   RdbReader reader(rdb);
   return ScalingBloomFilter::ReadFrom(reader, encver);
 }
 
-void RdbSaveBloom(RedisModuleIO* rdb, void* value) {
+void RdbSaveBloom(ValkeyModuleIO* rdb, void* value) {
   RdbWriter writer(rdb);
   static_cast<ScalingBloomFilter*>(value)->WriteTo(writer);
 }
 
-void AofRewriteBloom(RedisModuleIO* aof, RedisModuleString* key, void* value) {
+void AofRewriteBloom(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value) {
   auto* filter = static_cast<ScalingBloomFilter*>(value);
 
   size_t hdrBytes = ComputeHeaderSize(*filter);
   auto* hdrBuf = static_cast<char*>(RMAlloc(hdrBytes));
   if (!hdrBuf) {
-    RedisModule_LogIOError(aof, "warning",
+    ValkeyModule_LogIOError(aof, "warning",
       "GeminiBloom: AOF rewrite allocation failure, key omitted");
     return;
   }
   SerializeHeader(*filter, hdrBuf);
 
-  RedisModule_EmitAOF(aof, "BF.LOADCHUNK", "slb", key, (long long)1, hdrBuf, hdrBytes);
+  ValkeyModule_EmitAOF(aof, "BF.LOADCHUNK", "slb", key, (long long)1, hdrBuf, hdrBytes);
   RMFree(hdrBuf);
 
   long long cursor = 2;
   auto layers = filter->Layers();
   if (filter->IsLoading()) layers = layers.first(filter->ChunksLoaded());
   for (const auto& layer : layers) {
-    RedisModule_EmitAOF(aof, "BF.LOADCHUNK", "slb", key, cursor++,
+    ValkeyModule_EmitAOF(aof, "BF.LOADCHUNK", "slb", key, cursor++,
       reinterpret_cast<const char*>(layer.bloom.GetBitArray()),
       layer.bloom.GetDataSize());
   }
@@ -393,37 +393,37 @@ size_t BloomMemUsage(const void* value) {
   return static_cast<const ScalingBloomFilter*>(value)->BytesUsed();
 }
 
-size_t BloomMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
+size_t BloomMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
   (void)ctx;
   (void)sample_size;
   return BloomMemUsage(value);
 }
 
-void DigestBloom(RedisModuleDigest* digest, void* value) {
+void DigestBloom(ValkeyModuleDigest* digest, void* value) {
   auto* filter = static_cast<ScalingBloomFilter*>(value);
 
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(filter->TotalItems()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(filter->NumLayers()));
-  RedisModule_DigestAddLongLong(digest,
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(filter->TotalItems()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(filter->NumLayers()));
+  ValkeyModule_DigestAddLongLong(digest,
     static_cast<long long>(ToUnderlying(filter->Flags()) & kPersistentFlagsMask));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(filter->ExpansionFactor()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(filter->ExpansionFactor()));
 
   if (filter->IsLoading()) {
-    RedisModule_DigestAddLongLong(digest, static_cast<long long>(filter->ChunksLoaded()));
+    ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(filter->ChunksLoaded()));
   }
   for (const auto& layer : filter->Layers()) {
-    RedisModule_DigestAddLongLong(digest, static_cast<long long>(layer.itemCount));
-    RedisModule_DigestAddLongLong(digest, static_cast<long long>(layer.bloom.GetCapacity()));
-    RedisModule_DigestAddLongLong(digest, static_cast<long long>(layer.bloom.GetHashCount()));
-    RedisModule_DigestAddLongLong(digest, static_cast<long long>(layer.bloom.GetTotalBits()));
-    RedisModule_DigestAddStringBuffer(digest,
+    ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(layer.itemCount));
+    ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(layer.bloom.GetCapacity()));
+    ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(layer.bloom.GetHashCount()));
+    ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(layer.bloom.GetTotalBits()));
+    ValkeyModule_DigestAddStringBuffer(digest,
       reinterpret_cast<const char*>(layer.bloom.GetBitArray()), layer.bloom.GetDataSize());
   }
 
-  RedisModule_DigestEndSequence(digest);
+  ValkeyModule_DigestEndSequence(digest);
 }
 
-void* CopyBloom2(RedisModuleKeyOptCtx* ctx, const void* value) {
+void* CopyBloom2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   (void)ctx;
   return static_cast<const ScalingBloomFilter*>(value)->Clone();
 }
@@ -434,28 +434,28 @@ void* CopyBloom2(RedisModuleKeyOptCtx* ctx, const void* value) {
 // free_effort (e.g. dictSize()/quicklist length in lazyfree.c), and keeps
 // ordinary bloom keys well under both the lazy-free threshold (64) and the
 // active-defrag-max-scan-fields threshold (default 1000).
-size_t FreeEffortBloom2(RedisModuleKeyOptCtx* ctx, const void* value) {
+size_t FreeEffortBloom2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   (void)ctx;
   return static_cast<const ScalingBloomFilter*>(value)->NumLayers() + 1;
 }
 
-int DefragBloom(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value) {
+int DefragBloom(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value) {
   (void)key;
   auto* filter = static_cast<ScalingBloomFilter*>(*value);
 
-  if (auto* relocated = static_cast<ScalingBloomFilter*>(RedisModule_DefragAlloc(ctx, filter))) {
+  if (auto* relocated = static_cast<ScalingBloomFilter*>(ValkeyModule_DefragAlloc(ctx, filter))) {
     filter = relocated;
     *value = filter;
   }
 
   if (auto* relocatedLayers =
-        static_cast<FilterLayer*>(RedisModule_DefragAlloc(ctx, filter->Layers().data()))) {
+        static_cast<FilterLayer*>(ValkeyModule_DefragAlloc(ctx, filter->Layers().data()))) {
     filter->AdoptLayersArray(relocatedLayers);
   }
 
   for (auto& layer : filter->Layers()) {
     if (auto* relocatedBits =
-          static_cast<uint8_t*>(RedisModule_DefragAlloc(ctx, layer.bloom.GetBitArray()))) {
+          static_cast<uint8_t*>(ValkeyModule_DefragAlloc(ctx, layer.bloom.GetBitArray()))) {
       layer.bloom.AdoptBitArray(relocatedBits);
     }
   }

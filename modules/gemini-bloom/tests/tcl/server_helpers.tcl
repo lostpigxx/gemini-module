@@ -1,9 +1,16 @@
 # Keep the verified connection for the lifetime of this server. A successful
 # connect alone does not prove that our child won the race to bind the port.
+proc valkey_server_bin {} {
+  foreach k {VALKEY_SERVER_BIN REDIS_SERVER_BIN REDIS_SERVER} {
+    if {[info exists ::env($k)] && $::env($k) ne ""} { return $::env($k) }
+  }
+  return "valkey-server"
+}
+
 proc start_redis {port dir dbfile args} {
   global module_path
   set log [file join $dir redis.log]
-  set child [open [list | redis-server --bind 127.0.0.1 --port $port --daemonize no \
+  set child [open [list | [valkey_server_bin] --bind 127.0.0.1 --port $port --daemonize no \
     --loglevel warning --logfile $log --dir $dir --dbfilename $dbfile \
     --enable-debug-command yes --repl-diskless-sync-delay 0 \
     --loadmodule $module_path {*}$args >>& $log] w]
@@ -12,7 +19,7 @@ proc start_redis {port dir dbfile args} {
 
 proc start_redis_with_conf {conf_path port dir args} {
   set log [file join $dir redis.log]
-  set child [open [list | redis-server $conf_path --bind 127.0.0.1 --port $port --daemonize no \
+  set child [open [list | [valkey_server_bin] $conf_path --bind 127.0.0.1 --port $port --daemonize no \
     --loglevel warning --logfile $log --dir $dir \
     --enable-debug-command yes --repl-diskless-sync-delay 0 \
     {*}$args >>& $log] w]
@@ -43,7 +50,7 @@ proc wait_bloom_server {port child log} {
 proc module_load_should_fail {name args} {
   global module_path test_dir
   set sock [file join $test_dir bad-config.sock]
-  set pipe [open [list | redis-server --port 0 --unixsocket $sock --daemonize no \
+  set pipe [open [list | [valkey_server_bin] --port 0 --unixsocket $sock --daemonize no \
     --dir $test_dir --dbfilename bad-config.rdb --loadmodule $module_path {*}$args 2>@1] r]
   fconfigure $pipe -blocking 0
   set output ""

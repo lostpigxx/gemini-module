@@ -60,9 +60,14 @@ def find_key_for_slot_range(prefix: str, lo: int, hi: int) -> tuple[str, int]:
 
 def main():
     mod_path = os.path.abspath(sys.argv[1] if len(sys.argv) >= 2 else "./build/gemini_graph.so")
-    server_bin = os.environ.get("REDIS_SERVER") or shutil.which("redis-server") or shutil.which("valkey-server")
+    server_bin = (
+        os.environ.get("VALKEY_SERVER_BIN")
+        or os.environ.get("REDIS_SERVER_BIN")
+        or os.environ.get("REDIS_SERVER")
+        or shutil.which("valkey-server")
+    )
     if not server_bin:
-        print("FAIL: neither redis-server nor valkey-server found in PATH")
+        print("FAIL: valkey-server not found in PATH")
         sys.exit(1)
 
     ports = cluster_ports(3)

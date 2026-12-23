@@ -92,6 +92,10 @@ bool IsKnownRpcOpCode(uint16_t raw) {
     case RpcOpCode::kRpcSuggestResp:
     case RpcOpCode::kRpcCursor:
     case RpcOpCode::kRpcCursorResp:
+    case RpcOpCode::kRpcSlotSkipMembers:
+    case RpcOpCode::kRpcSlotSkipMembersResp:
+    case RpcOpCode::kRpcSlotSkipMembersAck:
+    case RpcOpCode::kRpcSlotSkipMembersAckResp:
       return true;
   }
   return false;
@@ -638,6 +642,7 @@ void WriteIndexSpec(BinaryWriter& w, const IndexSpec& spec) {
   w.WriteBool(spec.skip_initial_scan);
   w.WriteString(spec.language_field);
   w.WriteString(spec.custom_dict);
+  w.WriteVarUint(spec.instance_id);
 }
 
 bool ReadIndexSpec(BinaryReader& r, IndexSpec& out) {
@@ -727,6 +732,7 @@ bool ReadIndexSpec(BinaryReader& r, IndexSpec& out) {
   if (!r.ReadBool(out.skip_initial_scan)) return false;
   if (!r.ReadString(out.language_field, kMaxErrorMsgBytes)) return false;
   if (!r.ReadString(out.custom_dict, kMaxErrorMsgBytes)) return false;
+  if (!r.ReadVarUint(out.instance_id)) return false;
   return true;
 }
 
@@ -912,6 +918,11 @@ void EncodeSearchPhase1Request(const RpcSearchPhase1Request& req, std::string& o
     w.WriteU8(req.geofilter_unit);
   }
   WriteFieldBm25StatsVec(w, req.global_bm25_stats);
+  w.WriteVarUint(static_cast<uint64_t>(req.assigned_slots.size()));
+  for (const auto& [lo, hi] : req.assigned_slots) {
+    w.WriteU16(lo);
+    w.WriteU16(hi);
+  }
   out = w.TakeBuffer();
 }
 
@@ -949,7 +960,7 @@ bool DecodeSearchPhase1Request(std::string_view data, RpcSearchPhase1Request& ou
   if (out.has_language && !r.ReadString(out.language, 128)) return false;
   if (!r.ReadStringVec(out.infields, 4096, kMaxErrorMsgBytes)) return false;
   if (!r.ReadBool(out.has_inkeys)) return false;
-  if (out.has_inkeys && !r.ReadStringVec(out.inkeys, kMaxRpcVecItems, kMaxErrorMsgBytes)) {
+  if (out.has_inkeys && !r.ReadStringVec(out.inkeys, kMaxRpcVecItems, kMaxRpcPayloadBytes)) {
     return false;
   }
   if (!r.ReadBool(out.has_sortby)) return false;
@@ -979,6 +990,14 @@ bool DecodeSearchPhase1Request(std::string_view data, RpcSearchPhase1Request& ou
     }
   }
   if (!ReadFieldBm25StatsVec(r, out.global_bm25_stats)) return false;
+  uint64_t scount = 0;
+  if (!r.ReadVarUint(scount) || scount > 16384 || scount > r.Remaining()) return false;
+  out.assigned_slots.reserve(static_cast<size_t>(scount));
+  for (uint64_t i = 0; i < scount; i++) {
+    uint16_t lo = 0, hi = 0;
+    if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
+    out.assigned_slots.emplace_back(lo, hi);
+  }
   return r.AtEnd();
 }
 
@@ -999,6 +1018,7 @@ void EncodeSearchPhase1Response(const RpcSearchPhase1Response& resp, std::string
     w.WriteBool(item.has_yield_dist);
     if (item.has_yield_dist) w.WriteDouble(item.yield_dist);
   }
+  w.WriteBool(resp.slot_moved);
   out = w.TakeBuffer();
 }
 
@@ -1017,7 +1037,7 @@ bool DecodeSearchPhase1Response(std::string_view data, RpcSearchPhase1Response& 
   out.items.reserve(static_cast<size_t>(count));
   for (uint64_t i = 0; i < count; i++) {
     RpcSearchPhase1Item item;
-    if (!r.ReadString(item.doc_id, kMaxErrorMsgBytes)) return false;
+    if (!r.ReadString(item.doc_id, kMaxRpcPayloadBytes)) return false;
     if (!r.ReadDouble(item.score, /*allow_non_finite=*/true) || std::isnan(item.score)) {
       return false;
     }
@@ -1033,6 +1053,7 @@ bool DecodeSearchPhase1Response(std::string_view data, RpcSearchPhase1Response& 
     }
     out.items.push_back(std::move(item));
   }
+  if (!r.ReadBool(out.slot_moved)) return false;
   return r.AtEnd();
 }
 
@@ -1072,7 +1093,7 @@ bool DecodeFetchDocsRequest(std::string_view data, RpcFetchDocsRequest& out) {
   out = RpcFetchDocsRequest{};
   BinaryReader r(data);
   if (!r.ReadString(out.index_name, kMaxErrorMsgBytes) || out.index_name.empty()) return false;
-  if (!r.ReadStringVec(out.doc_ids, kMaxRpcVecItems, kMaxErrorMsgBytes)) return false;
+  if (!r.ReadStringVec(out.doc_ids, kMaxRpcVecItems, kMaxRpcPayloadBytes)) return false;
   if (!r.ReadBool(out.nocontent) || !r.ReadBool(out.withpayloads) || !r.ReadBool(out.has_return)) {
     return false;
   }
@@ -1137,7 +1158,7 @@ bool DecodeFetchDocsResponse(std::string_view data, RpcFetchDocsResponse& out) {
   out.docs.reserve(static_cast<size_t>(dcount));
   for (uint64_t i = 0; i < dcount; i++) {
     RpcFetchedDoc doc;
-    if (!r.ReadString(doc.doc_id, kMaxErrorMsgBytes)) return false;
+    if (!r.ReadString(doc.doc_id, kMaxRpcPayloadBytes)) return false;
     if (!r.ReadBool(doc.found) || !r.ReadBool(doc.has_payload)) return false;
     if (doc.has_payload && !r.ReadString(doc.payload, kMaxRpcPayloadBytes)) return false;
     uint64_t fcount = 0;
@@ -1224,6 +1245,11 @@ void EncodeHybridPhase1Request(const RpcHybridPhase1Request& req, std::string& o
   w.WriteVarInt(static_cast<int64_t>(req.dialect));
   w.WriteI64(req.remaining_timeout_ms);
   WriteFieldBm25StatsVec(w, req.global_bm25_stats);
+  w.WriteVarUint(static_cast<uint64_t>(req.assigned_slots.size()));
+  for (const auto& [lo, hi] : req.assigned_slots) {
+    w.WriteU16(lo);
+    w.WriteU16(hi);
+  }
   out = w.TakeBuffer();
 }
 
@@ -1252,6 +1278,14 @@ bool DecodeHybridPhase1Request(std::string_view data, RpcHybridPhase1Request& ou
   out.dialect = static_cast<int32_t>(dialect);
   if (!r.ReadI64(out.remaining_timeout_ms)) return false;
   if (!ReadFieldBm25StatsVec(r, out.global_bm25_stats)) return false;
+  uint64_t scount = 0;
+  if (!r.ReadVarUint(scount) || scount > 16384 || scount > r.Remaining()) return false;
+  out.assigned_slots.reserve(static_cast<size_t>(scount));
+  for (uint64_t i = 0; i < scount; i++) {
+    uint16_t lo = 0, hi = 0;
+    if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
+    out.assigned_slots.emplace_back(lo, hi);
+  }
   return r.AtEnd();
 }
 
@@ -1269,6 +1303,7 @@ void EncodeHybridPhase1Response(const RpcHybridPhase1Response& resp, std::string
     w.WriteString(doc_id);
     w.WriteDouble(static_cast<double>(dist));
   }
+  w.WriteBool(resp.slot_moved);
   out = w.TakeBuffer();
 }
 
@@ -1283,7 +1318,7 @@ bool DecodeHybridPhase1Response(std::string_view data, RpcHybridPhase1Response& 
   for (uint64_t i = 0; i < tcount; i++) {
     std::string doc_id;
     double score = 0.0;
-    if (!r.ReadString(doc_id, kMaxErrorMsgBytes) || !r.ReadDouble(score)) return false;
+    if (!r.ReadString(doc_id, kMaxRpcPayloadBytes) || !r.ReadDouble(score)) return false;
     out.text_hits.emplace_back(std::move(doc_id), score);
   }
   uint64_t vcount = 0;
@@ -1292,11 +1327,12 @@ bool DecodeHybridPhase1Response(std::string_view data, RpcHybridPhase1Response& 
   for (uint64_t i = 0; i < vcount; i++) {
     std::string doc_id;
     double dist = 0.0;
-    if (!r.ReadString(doc_id, kMaxErrorMsgBytes) || !r.ReadDouble(dist)) return false;
+    if (!r.ReadString(doc_id, kMaxRpcPayloadBytes) || !r.ReadDouble(dist)) return false;
     constexpr double kMaxFloat = static_cast<double>(std::numeric_limits<float>::max());
     if (dist > kMaxFloat || dist < -kMaxFloat) return false;
     out.vec_hits.emplace_back(std::move(doc_id), static_cast<float>(dist));
   }
+  if (!r.ReadBool(out.slot_moved)) return false;
   return r.AtEnd();
 }
 
@@ -1812,6 +1848,11 @@ void EncodeAggMapRequest(const RpcAggMapRequest& req, std::string& out) {
     }
   }
   w.WriteBool(req.raw_zero_limit);
+  w.WriteVarUint(static_cast<uint64_t>(req.assigned_slots.size()));
+  for (const auto& [lo, hi] : req.assigned_slots) {
+    w.WriteU16(lo);
+    w.WriteU16(hi);
+  }
   out = w.TakeBuffer();
 }
 
@@ -1868,7 +1909,16 @@ bool DecodeAggMapRequest(std::string_view data, RpcAggMapRequest& out) {
       out.raw_sortby_keys.emplace_back(std::move(f), desc);
     }
   }
-  return r.ReadBool(out.raw_zero_limit) && r.AtEnd();
+  if (!r.ReadBool(out.raw_zero_limit)) return false;
+  uint64_t slot_count = 0;
+  if (!r.ReadVarUint(slot_count) || slot_count > 16384 || slot_count > r.Remaining()) return false;
+  out.assigned_slots.reserve(static_cast<size_t>(slot_count));
+  for (uint64_t i = 0; i < slot_count; i++) {
+    uint16_t lo = 0, hi = 0;
+    if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
+    out.assigned_slots.emplace_back(lo, hi);
+  }
+  return r.AtEnd();
 }
 
 void EncodeAggMapResponse(const RpcAggMapResponse& resp, std::string& out) {
@@ -1901,6 +1951,7 @@ void EncodeAggMapResponse(const RpcAggMapResponse& resp, std::string& out) {
       for (const auto& st : pg.reducers) WritePartialReducerState(w, st);
     }
   }
+  w.WriteBool(resp.slot_moved);
   out = w.TakeBuffer();
 }
 
@@ -1917,7 +1968,7 @@ bool DecodeAggMapResponse(std::string_view data, RpcAggMapResponse& out) {
     out.raw_rows.reserve(static_cast<size_t>(rcount));
     for (uint64_t i = 0; i < rcount; i++) {
       RpcAggRawRow row;
-      if (!r.ReadString(row.doc_id, kMaxErrorMsgBytes)) return false;
+      if (!r.ReadString(row.doc_id, kMaxRpcPayloadBytes)) return false;
       if (!r.ReadBool(row.has_knn_dist)) return false;
       if (row.has_knn_dist && !r.ReadDouble(row.knn_dist)) return false;
       uint64_t fcount = 0;
@@ -1960,6 +2011,7 @@ bool DecodeAggMapResponse(std::string_view data, RpcAggMapResponse& out) {
       out.partial_groups.push_back(std::move(pg));
     }
   }
+  if (!r.ReadBool(out.slot_moved)) return false;
   return r.AtEnd();
 }
 
@@ -2029,6 +2081,140 @@ bool DecodeCursorResponse(std::string_view data, RpcCursorResponse& out) {
   std::vector<std::string> names;
   if (!r.ReadStringVec(names, 65536, kMaxErrorMsgBytes)) return false;
   out.list_fields.insert(names.begin(), names.end());
+  return r.AtEnd();
+}
+
+void EncodeSlotSkipMembersRequest(const RpcSlotSkipMembersRequest& req, std::string& out) {
+  BinaryWriter w(64 + req.job_name.size() + req.slot_ranges.size() * 4);
+  w.WriteString(req.job_name);
+  w.WriteVarUint(static_cast<uint64_t>(req.slot_ranges.size()));
+  for (const auto& [lo, hi] : req.slot_ranges) {
+    w.WriteU16(lo);
+    w.WriteU16(hi);
+  }
+  w.WriteVarUint(req.offset);
+  w.WriteVarUint(req.max_bytes);
+  out = w.TakeBuffer();
+}
+
+bool DecodeSlotSkipMembersRequest(std::string_view data, RpcSlotSkipMembersRequest& out) {
+  out = RpcSlotSkipMembersRequest{};
+  BinaryReader r(data);
+  if (!r.ReadString(out.job_name, 256)) return false;
+  uint64_t count = 0;
+  if (!r.ReadVarUint(count) || count > 16384 || count > r.Remaining()) return false;
+  out.slot_ranges.reserve(static_cast<size_t>(count));
+  for (uint64_t i = 0; i < count; i++) {
+    uint16_t lo = 0, hi = 0;
+    if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
+    out.slot_ranges.emplace_back(lo, hi);
+  }
+  if (!r.ReadVarUint(out.offset)) return false;
+  if (!r.ReadVarUint(out.max_bytes)) return false;
+  return r.AtEnd();
+}
+
+void EncodeSlotSkipMembersResponse(const RpcSlotSkipMembersResponse& resp, std::string& out) {
+  BinaryWriter w(128);
+  w.WriteBool(resp.ok);
+  w.WriteString(resp.error_msg);
+  w.WriteVarUint(static_cast<uint64_t>(resp.index_members.size()));
+  for (const auto& item : resp.index_members) {
+    w.WriteString(item.index_name);
+    w.WriteVarUint(item.instance_id);
+    w.WriteStringVec(item.doc_ids);
+  }
+  w.WriteBool(resp.has_more);
+  w.WriteVarUint(resp.next_offset);
+  w.WriteVarUint(static_cast<uint64_t>(resp.upstreams.size()));
+  for (const auto& u : resp.upstreams) {
+    w.WriteString(u.job_name);
+    w.WriteString(u.source_node_id);
+    w.WriteVarUint(static_cast<uint64_t>(u.slot_ranges.size()));
+    for (const auto& [lo, hi] : u.slot_ranges) {
+      w.WriteU16(lo);
+      w.WriteU16(hi);
+    }
+  }
+  out = w.TakeBuffer();
+}
+
+bool DecodeSlotSkipMembersResponse(std::string_view data, RpcSlotSkipMembersResponse& out) {
+  out = RpcSlotSkipMembersResponse{};
+  BinaryReader r(data);
+  if (!r.ReadBool(out.ok)) return false;
+  if (!r.ReadString(out.error_msg, kMaxErrorMsgBytes)) return false;
+  uint64_t icount = 0;
+  if (!r.ReadVarUint(icount) || icount > 10000 || icount > r.Remaining()) return false;
+  out.index_members.reserve(static_cast<size_t>(icount));
+  for (uint64_t i = 0; i < icount; i++) {
+    RpcSlotSkipIndexMembers item;
+    if (!r.ReadString(item.index_name, kMaxErrorMsgBytes) || item.index_name.empty()) return false;
+    if (!r.ReadVarUint(item.instance_id)) return false;
+    // Allow doc IDs up to kMaxRpcPayloadBytes (never truncate at kMaxErrorMsgBytes 4 KiB).
+    if (!r.ReadStringVec(item.doc_ids, kMaxRpcVecItems, kMaxRpcPayloadBytes)) return false;
+    out.index_members.push_back(std::move(item));
+  }
+  if (!r.ReadBool(out.has_more)) return false;
+  if (!r.ReadVarUint(out.next_offset)) return false;
+  uint64_t ucount = 0;
+  if (!r.ReadVarUint(ucount) || ucount > 16384 || ucount > r.Remaining()) return false;
+  out.upstreams.reserve(static_cast<size_t>(ucount));
+  for (uint64_t i = 0; i < ucount; ++i) {
+    RpcSkipSyncUpstream u;
+    if (!r.ReadString(u.job_name, 256) || u.job_name.empty()) return false;
+    if (!r.ReadString(u.source_node_id, kMaxNodeIdBytes)) return false;
+    uint64_t rcount = 0;
+    if (!r.ReadVarUint(rcount) || rcount > 16384 || rcount > r.Remaining()) return false;
+    u.slot_ranges.reserve(static_cast<size_t>(rcount));
+    for (uint64_t j = 0; j < rcount; ++j) {
+      uint16_t lo = 0, hi = 0;
+      if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
+      u.slot_ranges.emplace_back(lo, hi);
+    }
+    out.upstreams.push_back(std::move(u));
+  }
+  return r.AtEnd();
+}
+
+void EncodeSlotSkipMembersAckRequest(const RpcSlotSkipMembersAckRequest& req, std::string& out) {
+  BinaryWriter w(64 + req.slot_ranges.size() * 4 + req.sender_node_id.size());
+  w.WriteString(req.job_name);
+  w.WriteVarUint(static_cast<uint64_t>(req.slot_ranges.size()));
+  for (const auto& [lo, hi] : req.slot_ranges) {
+    w.WriteU16(lo);
+    w.WriteU16(hi);
+  }
+  w.WriteString(req.sender_node_id);
+  out = w.TakeBuffer();
+}
+
+bool DecodeSlotSkipMembersAckRequest(std::string_view data, RpcSlotSkipMembersAckRequest& out) {
+  out = RpcSlotSkipMembersAckRequest{};
+  BinaryReader r(data);
+  if (!r.ReadString(out.job_name, 256) || out.job_name.empty()) return false;
+  uint64_t rcount = 0;
+  if (!r.ReadVarUint(rcount) || rcount > 16384 || rcount > r.Remaining()) return false;
+  out.slot_ranges.reserve(static_cast<size_t>(rcount));
+  for (uint64_t i = 0; i < rcount; ++i) {
+    uint16_t lo = 0, hi = 0;
+    if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
+    out.slot_ranges.emplace_back(lo, hi);
+  }
+  if (!r.ReadString(out.sender_node_id, kMaxNodeIdBytes)) return false;
+  return r.AtEnd();
+}
+
+void EncodeSlotSkipMembersAckResponse(const RpcSlotSkipMembersAckResponse& resp, std::string& out) {
+  BinaryWriter w(8);
+  w.WriteBool(resp.ok);
+  out = w.TakeBuffer();
+}
+
+bool DecodeSlotSkipMembersAckResponse(std::string_view data, RpcSlotSkipMembersAckResponse& out) {
+  out = RpcSlotSkipMembersAckResponse{};
+  BinaryReader r(data);
+  if (!r.ReadBool(out.ok)) return false;
   return r.AtEnd();
 }
 

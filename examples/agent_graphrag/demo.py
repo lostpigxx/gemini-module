@@ -2,7 +2,7 @@
 """Bi-Temporal AI Agent Memory & GraphRAG Demo (gemini-search + gemini-graph).
 
 Demonstrates capabilities unique to running gemini-search and gemini-graph inside
-the same Redis 7 / Valkey 9 process:
+the same Valkey 9.1+ process:
   1. Multi-hop GraphRAG: FT.HYBRID (BM25 + HNSW RRF) -> G.PPR (WEIGHTED_SEEDS) -> G.SUBGRAPH
      vs. Pure Vector RAG (*=>[KNN ...]), showing how graph diffusion recovers 2-hop
      dependencies and architectural decisions invisible to vector similarity alone.
@@ -14,10 +14,10 @@ Zero external API keys or ML downloads required (uses deterministic 64D semantic
 embeddings to model realistic vector similarity vs. multi-hop structural distance).
 
 Usage:
-  # Auto-start a local redis-server with ./build/gemini_{search,graph}.so:
+  # Auto-start a local valkey-server with ./build/gemini_{search,graph}.so:
   python3 examples/agent_graphrag/demo.py --auto-start
 
-  # Or connect to an already-running Redis 7 / Valkey 9 server with both modules loaded:
+  # Or connect to an already-running Valkey 9.1+ server with both modules loaded:
   python3 examples/agent_graphrag/demo.py --host 127.0.0.1 --port 6379
 """
 
@@ -187,9 +187,10 @@ def start_local_redis(repo_root: Path, so_dir: Path | None = None) -> tuple[subp
             )
     port = find_free_port()
     tmpdir = tempfile.TemporaryDirectory(prefix="gemini_graphrag_")
+    server_bin = os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or "valkey-server"
     proc = subprocess.Popen(
         [
-            "redis-server",
+            server_bin,
             "--bind", "127.0.0.1",
             "--port", str(port),
             "--dir", tmpdir.name,
@@ -210,7 +211,7 @@ def start_local_redis(repo_root: Path, so_dir: Path | None = None) -> tuple[subp
         except Exception:
             time.sleep(0.05)
     proc.terminate()
-    raise SystemExit("Failed to start local redis-server with gemini_search + gemini_graph")
+    raise SystemExit("Failed to start local valkey-server with gemini_search + gemini_graph")
 
 
 def seed_agent_memory(r: redis.Redis) -> dict[str, int]:

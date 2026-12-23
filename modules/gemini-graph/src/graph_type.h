@@ -3,11 +3,11 @@
 #include <atomic>
 #include <cstdint>
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #endif
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 namespace gemini_graph {
@@ -15,7 +15,7 @@ namespace gemini_graph {
 inline constexpr const char* kGraphTypeName = "GmGraph--";
 inline constexpr int kGraphRdbEncVer = 1;
 
-extern RedisModuleType* GraphModuleType;
+extern ValkeyModuleType* GraphModuleType;
 
 struct GraphModuleConfig {
   std::atomic<uint32_t> max_depth{10};
@@ -41,14 +41,14 @@ struct GraphModuleMetrics {
 GraphModuleConfig& GetGraphConfig();
 GraphModuleMetrics& GetGraphMetrics();
 
-void* RdbLoadGraph(RedisModuleIO* rdb, int encver);
-void RdbSaveGraph(RedisModuleIO* rdb, void* value);
-void AofRewriteGraph(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void* RdbLoadGraph(ValkeyModuleIO* rdb, int encver);
+void RdbSaveGraph(ValkeyModuleIO* rdb, void* value);
+void AofRewriteGraph(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeGraph(void* value);
-size_t GraphMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
-void DigestGraph(RedisModuleDigest* md, void* value);
-void* CopyGraph2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortGraph2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragGraph(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+size_t GraphMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestGraph(ValkeyModuleDigest* md, void* value);
+void* CopyGraph2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortGraph2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragGraph(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);
 
 }  // namespace gemini_graph

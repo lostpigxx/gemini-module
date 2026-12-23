@@ -1,16 +1,16 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _BF_RDB_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _BF_RDB_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _BF_RDB_API_DEFINED
 #endif
 
@@ -18,7 +18,7 @@ extern "C" {
 #include <cstdint>
 #include <utility>
 
-extern RedisModuleType* BloomType;
+extern ValkeyModuleType* BloomType;
 
 // RDB encoding version history (wire-format protocol versions, required for
 // reading RDB files produced by any compatible bloom filter implementation):
@@ -28,40 +28,40 @@ constexpr int kEncVerWithFlags = 2;
 constexpr int kEncVerWithExpansion = 4;
 constexpr int kCurrentEncVer = 4;
 
-// Typed wrapper around RedisModuleIO for serialization.
+// Typed wrapper around ValkeyModuleIO for serialization.
 // Encapsulates the Redis Module API calls behind a clean C++ interface,
-// eliminating direct RedisModule_Save*/Load* call sequences.
+// eliminating direct ValkeyModule_Save*/Load* call sequences.
 class RdbWriter {
 public:
-  explicit RdbWriter(RedisModuleIO* io) : io_(io) {}
+  explicit RdbWriter(ValkeyModuleIO* io) : io_(io) {}
   void PutUint(uint64_t v);
   void PutFloat(double v);
   void PutBlob(const uint8_t* data, uint64_t len);
 private:
-  RedisModuleIO* io_;
+  ValkeyModuleIO* io_;
 };
 
 class RdbReader {
 public:
-  explicit RdbReader(RedisModuleIO* io) : io_(io) {}
+  explicit RdbReader(ValkeyModuleIO* io) : io_(io) {}
   uint64_t GetUint();
   double GetFloat();
-  // Returns (buffer, length). Caller owns the buffer via RedisModule_Free.
+  // Returns (buffer, length). Caller owns the buffer via ValkeyModule_Free.
   std::pair<char*, size_t> GetBlob();
   bool Ok() const { return ok_; }
 private:
-  RedisModuleIO* io_;
+  ValkeyModuleIO* io_;
   bool ok_ = true;
 };
 
 // Redis Module type callbacks
-void* RdbLoadBloom(RedisModuleIO* rdb, int encver);
-void RdbSaveBloom(RedisModuleIO* rdb, void* value);
-void AofRewriteBloom(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void* RdbLoadBloom(ValkeyModuleIO* rdb, int encver);
+void RdbSaveBloom(ValkeyModuleIO* rdb, void* value);
+void AofRewriteBloom(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeBloom(void* value);
 size_t BloomMemUsage(const void* value);
-size_t BloomMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
-void DigestBloom(RedisModuleDigest* digest, void* value);
-void* CopyBloom2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortBloom2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragBloom(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+size_t BloomMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestBloom(ValkeyModuleDigest* digest, void* value);
+void* CopyBloom2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortBloom2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragBloom(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);

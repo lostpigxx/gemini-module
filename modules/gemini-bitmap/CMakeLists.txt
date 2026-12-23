@@ -19,7 +19,7 @@ target_include_directories(gemini_bitmap PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(gemini_bitmap PRIVATE redis_module_api)
+target_link_libraries(gemini_bitmap PRIVATE valkey_module_api)
 
 target_compile_options(gemini_bitmap PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions
@@ -50,7 +50,7 @@ if(GTest_FOUND)
   target_include_directories(bitmap_test_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
-  target_link_libraries(bitmap_test_lib PUBLIC redis_module_api)
+  target_link_libraries(bitmap_test_lib PUBLIC valkey_module_api)
   target_compile_definitions(bitmap_test_lib PUBLIC REDIS_BITMAP_TESTING)
   target_compile_options(bitmap_test_lib PRIVATE -Wall -Wextra -Wpedantic)
 

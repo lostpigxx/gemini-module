@@ -1,28 +1,24 @@
-ARG BASE_IMAGE=valkey/valkey:9.0.5
-FROM ${BASE_IMAGE}
+# Preload this image before disconnecting. See ci/README.md.
+ARG VALKEY9_DEPS_IMAGE=gemini-module:valkey9-deps-v1
+FROM ${VALKEY9_DEPS_IMAGE}
 
-ENV DEBIAN_FRONTEND=noninteractive
+COPY deps/ /opt/deps/
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    cmake \
-    g++ \
-    libgtest-dev \
-    libssl-dev \
-    openssl \
-    python3 \
-    python3-redis \
-    tcl \
-    && rm -rf /var/lib/apt/lists/*
+# Build reference RedisBloom 2.6.25 offline for compatibility and RDB migration tests.
+RUN cd /opt/deps && tar xzf redisbloom-2.6.25.tar.gz \
+    && cd redisbloom-2.6.25 \
+    && printf '#!/bin/sh\nexit 0\n' > deps/readies/bin/getpy3 \
+    && chmod +x deps/readies/bin/getpy3 \
+    && make -j$(nproc) \
+    && cp bin/*/redisbloom.so /opt/redisbloom.so \
+    && cd / && rm -rf /opt/deps/redisbloom-2.6.25
 
-RUN if [ -d /usr/src/gtest ] && [ ! -f /usr/lib/libgtest.a ] && [ ! -f /usr/lib/aarch64-linux-gnu/libgtest.a ] && [ ! -f /usr/lib/x86_64-linux-gnu/libgtest.a ]; then \
-      cd /usr/src/gtest && cmake . && make -j$(nproc) && \
-      (cp lib/*.a /usr/lib/ 2>/dev/null || cp *.a /usr/lib/ 2>/dev/null || true); \
-    fi
+ENV EXPECTED_SERVER="Valkey server v=9.1.1 "
+ENV REQUIRE_REDISBLOOM="1"
 
 WORKDIR /src
 COPY . .
 
-RUN cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(nproc)
+RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(nproc)
 
 CMD ["bash", "ci/run_tests.sh"]

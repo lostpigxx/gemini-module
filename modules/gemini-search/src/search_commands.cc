@@ -51,9 +51,11 @@ void SearchAtForkPrepare() {
   GetTermDictsMutex().lock();
   GetSuggestDictsMutex().lock();
   GetConfigMutex().lock();
+  GetAsmSkipSyncMutex().lock();
 }
 
 void SearchAtForkParent() {
+  GetAsmSkipSyncMutex().unlock();
   GetConfigMutex().unlock();
   GetSuggestDictsMutex().unlock();
   GetTermDictsMutex().unlock();
@@ -79,21 +81,21 @@ void SearchAtForkChild() {
 // aux_save2 when aof-use-rdb-preamble is enabled; with aof-use-rdb-preamble=no, BGREWRITEAOF
 // would silently drop all search metadata. Enforce aof-use-rdb-preamble=yes at load time and
 // whenever CONFIG SET attempts to disable it.
-void EnsureAofRdbPreamble(RedisModuleCtx* ctx, const char* trigger) {
+void EnsureAofRdbPreamble(ValkeyModuleCtx* ctx, const char* trigger) {
   static bool in_fixup = false;
   if (in_fixup || !ctx) return;
   in_fixup = true;
 
   bool is_disabled = false;
-  RedisModuleCallReply* get_rep =
-      RedisModule_Call(ctx, "CONFIG", "cc", "GET", "aof-use-rdb-preamble");
+  ValkeyModuleCallReply* get_rep =
+      ValkeyModule_Call(ctx, "CONFIG", "cc", "GET", "aof-use-rdb-preamble");
   if (get_rep) {
-    if (RedisModule_CallReplyType(get_rep) == REDISMODULE_REPLY_ARRAY &&
-        RedisModule_CallReplyLength(get_rep) >= 2) {
-      RedisModuleCallReply* val_rep = RedisModule_CallReplyArrayElement(get_rep, 1);
-      if (val_rep && RedisModule_CallReplyType(val_rep) == REDISMODULE_REPLY_STRING) {
+    if (ValkeyModule_CallReplyType(get_rep) == VALKEYMODULE_REPLY_ARRAY &&
+        ValkeyModule_CallReplyLength(get_rep) >= 2) {
+      ValkeyModuleCallReply* val_rep = ValkeyModule_CallReplyArrayElement(get_rep, 1);
+      if (val_rep && ValkeyModule_CallReplyType(val_rep) == VALKEYMODULE_REPLY_STRING) {
         size_t vlen = 0;
-        const char* vptr = RedisModule_CallReplyStringPtr(val_rep, &vlen);
+        const char* vptr = ValkeyModule_CallReplyStringPtr(val_rep, &vlen);
         if (vptr && vlen == 2 &&
             (vptr[0] == 'n' || vptr[0] == 'N') &&
             (vptr[1] == 'o' || vptr[1] == 'O')) {
@@ -101,37 +103,37 @@ void EnsureAofRdbPreamble(RedisModuleCtx* ctx, const char* trigger) {
         }
       }
     }
-    RedisModule_FreeCallReply(get_rep);
+    ValkeyModule_FreeCallReply(get_rep);
   }
 
   if (is_disabled) {
-    RedisModule_Log(
+    ValkeyModule_Log(
         ctx, "warning",
         "GeminiSearch (%s): 'aof-use-rdb-preamble' is 'no'; automatically enforcing "
         "'aof-use-rdb-preamble yes' so BGREWRITEAOF preserves search indices and metadata via aux_save2",
         trigger);
-    RedisModuleCallReply* set_rep =
-        RedisModule_Call(ctx, "CONFIG", "ccc", "SET", "aof-use-rdb-preamble", "yes");
+    ValkeyModuleCallReply* set_rep =
+        ValkeyModule_Call(ctx, "CONFIG", "ccc", "SET", "aof-use-rdb-preamble", "yes");
     if (set_rep) {
-      if (RedisModule_CallReplyType(set_rep) == REDISMODULE_REPLY_ERROR) {
+      if (ValkeyModule_CallReplyType(set_rep) == VALKEYMODULE_REPLY_ERROR) {
         size_t elen = 0;
-        const char* eptr = RedisModule_CallReplyStringPtr(set_rep, &elen);
-        RedisModule_Log(ctx, "warning",
+        const char* eptr = ValkeyModule_CallReplyStringPtr(set_rep, &elen);
+        ValkeyModule_Log(ctx, "warning",
                         "GeminiSearch (%s): failed to enforce aof-use-rdb-preamble=yes: %.*s",
                         trigger, static_cast<int>(elen), eptr ? eptr : "");
       }
-      RedisModule_FreeCallReply(set_rep);
+      ValkeyModule_FreeCallReply(set_rep);
     }
   }
 
   in_fixup = false;
 }
 
-void OnConfigChangeEvent(RedisModuleCtx* ctx, RedisModuleEvent eid,
+void OnConfigChangeEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid,
                          uint64_t subevent, void* data) {
   (void)eid;
-  if (subevent != REDISMODULE_SUBEVENT_CONFIG_CHANGE || !data) return;
-  auto* change = static_cast<RedisModuleConfigChangeV1*>(data);
+  if (subevent != VALKEYMODULE_SUBEVENT_CONFIG_CHANGE || !data) return;
+  auto* change = static_cast<ValkeyModuleConfigChangeV1*>(data);
   for (uint32_t i = 0; i < change->num_changes; ++i) {
     if (change->config_names && change->config_names[i] &&
         std::strcmp(change->config_names[i], "aof-use-rdb-preamble") == 0) {
@@ -141,7 +143,7 @@ void OnConfigChangeEvent(RedisModuleCtx* ctx, RedisModuleEvent eid,
   }
 }
 
-void OnSearchShutdownEvent(RedisModuleCtx* /*ctx*/, RedisModuleEvent /*eid*/,
+void OnSearchShutdownEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/,
                            uint64_t /*subevent*/, void* /*data*/) {
   GetSearchExecutor().Shutdown();
 }
@@ -164,16 +166,20 @@ static bool CanExpireTemporaryIndexes() {
   return owner && owner->is_myself;
 }
 
-static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
+static void MaintenanceTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
   int64_t now_ms = NowMs();
 
-  // 1. Purge idle aggregation cursors
+  // 1. Purge idle aggregation cursors & expired ASM export skip snapshots
   PurgeExpiredCursors(now_ms);
+  PruneExpiredExportSkipSnapshots(now_ms);
 
   // Replica reads must not independently extend or expire an index.
-  const int flags = RedisModule_GetContextFlags(ctx);
+  const int flags = ValkeyModule_GetContextFlags(ctx);
+  if ((flags & VALKEYMODULE_CTX_FLAGS_PRIMARY) && !(flags & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+    EnsureSkipSyncRetryTimerArmed(ctx);
+  }
   std::vector<std::string> expired;
-  if ((flags & REDISMODULE_CTX_FLAGS_MASTER) && !(flags & REDISMODULE_CTX_FLAGS_LOADING) &&
+  if ((flags & VALKEYMODULE_CTX_FLAGS_PRIMARY) && !(flags & VALKEYMODULE_CTX_FLAGS_LOADING) &&
       !gemini_search::HasDdlReservation() && CanExpireTemporaryIndexes()) {
     std::shared_lock<std::shared_mutex> lk(GetIndicesMutex());
     for (const auto& [name, entry_ptr] : GetIndices()) {
@@ -194,7 +200,8 @@ static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
       // No DD: expiration only removes the index, aliases and cursors.
       ReplicateDdlCommand(ctx, "FT.DROPINDEX", {name});
       if (cluster) {
-        SetPersistedSchemaEpoch(gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
+        PersistAndReplicateSchemaEpoch(
+            ctx, gemini_search::ClusterManager::Instance().AdvanceSchemaEpoch());
       }
     }
   }
@@ -202,13 +209,13 @@ static void MaintenanceTimerCallback(RedisModuleCtx* ctx, void* /*data*/) {
   auto& mgr = gemini_search::ClusterManager::Instance();
   if (!expired.empty() && mgr.IsClusterMode()) mgr.BroadcastHello(ctx, false);
 
-  RedisModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
+  ValkeyModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
 }
 
-int RegisterSearchCommands(RedisModuleCtx* ctx) {
+int RegisterSearchCommands(ValkeyModuleCtx* ctx) {
   struct CmdEntry {
     const char* name;
-    RedisModuleCmdFunc handler;
+    ValkeyModuleCmdFunc handler;
     const char* flags;
   };
 
@@ -246,40 +253,87 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
   };
 
   for (auto& cmd : commands) {
-    if (RedisModule_CreateCommand(ctx, cmd.name, cmd.handler, cmd.flags, 0, 0,
-                                  0) == REDISMODULE_ERR) {
-      return REDISMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, cmd.name, cmd.handler, cmd.flags, 0, 0,
+                                  0) == VALKEYMODULE_ERR) {
+      return VALKEYMODULE_ERR;
     }
   }
 
   // Bind the fixed document key and command permission to the same ACL selector.
-  RedisModuleCommandKeySpec specs[2] = {};
-  specs[0].flags = REDISMODULE_CMD_KEY_RM | REDISMODULE_CMD_KEY_DELETE;
-  specs[0].begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
+  ValkeyModuleCommandKeySpec specs[2] = {};
+  specs[0].flags = VALKEYMODULE_CMD_KEY_RM | VALKEYMODULE_CMD_KEY_DELETE;
+  specs[0].begin_search_type = VALKEYMODULE_KSPEC_BS_INDEX;
   specs[0].bs.index.pos = 2;
-  specs[0].find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
+  specs[0].find_keys_type = VALKEYMODULE_KSPEC_FK_RANGE;
   specs[0].fk.range.keystep = 1;
-  RedisModuleCommandInfo info = {};
-  info.version = REDISMODULE_COMMAND_INFO_VERSION;
+  ValkeyModuleCommandInfo info = {};
+  info.version = VALKEYMODULE_COMMAND_INFO_VERSION;
   info.arity = -3;
   info.key_specs = specs;
-  auto* del = RedisModule_GetCommand(ctx, "FT.DEL");
-  if (!del || RedisModule_SetCommandInfo(del, &info) != REDISMODULE_OK) return REDISMODULE_ERR;
+  auto* del = ValkeyModule_GetCommand(ctx, "FT.DEL");
+  if (!del || ValkeyModule_SetCommandInfo(del, &info) != VALKEYMODULE_OK) return VALKEYMODULE_ERR;
 
-  if (RedisModule_SubscribeToKeyspaceEvents(
-          ctx,
-          REDISMODULE_NOTIFY_ALL,
-          OnKeyspaceEvent) == REDISMODULE_ERR) {
-    RedisModule_Log(ctx, "warning", "Failed to subscribe to keyspace events");
+  // Register keyed internal suggestion replication & AOF/ASM chunk loader commands (firstkey=1),
+  // plus internal SKIPINITIALSCAN post-import membership sync command for AOF/replica persistence.
+  if (ValkeyModule_CreateCommand(ctx, "FT._SUGLOAD", FtSugLoadCommand, "write deny-oom", 1, 1, 1) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._SUGAPPLY", FtSugApplyCommand, "write deny-oom", 1, 1, 1) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._SKIPSYNC", FtSkipSyncCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._SKIPSYNC_SET", FtSkipSyncSetCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._SKIPPENDING", FtSkipPendingCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._SKIPSNAP", FtSkipSnapCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._IDXID", FtIdxIdCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._EPOCH", FtEpochCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR) {
+    return VALKEYMODULE_ERR;
+  }
+  {
+    ValkeyModuleCommandKeySpec sug_specs[2] = {};
+    sug_specs[0].flags = VALKEYMODULE_CMD_KEY_RW | VALKEYMODULE_CMD_KEY_UPDATE;
+    sug_specs[0].begin_search_type = VALKEYMODULE_KSPEC_BS_INDEX;
+    sug_specs[0].bs.index.pos = 1;
+    sug_specs[0].find_keys_type = VALKEYMODULE_KSPEC_FK_RANGE;
+    sug_specs[0].fk.range.keystep = 1;
+    ValkeyModuleCommandInfo load_info = {};
+    load_info.version = VALKEYMODULE_COMMAND_INFO_VERSION;
+    load_info.arity = 5;
+    load_info.key_specs = sug_specs;
+    auto* sug_load = ValkeyModule_GetCommand(ctx, "FT._SUGLOAD");
+    if (!sug_load || ValkeyModule_SetCommandInfo(sug_load, &load_info) != VALKEYMODULE_OK) {
+      return VALKEYMODULE_ERR;
+    }
+    ValkeyModuleCommandInfo apply_info = {};
+    apply_info.version = VALKEYMODULE_COMMAND_INFO_VERSION;
+    apply_info.arity = -4;
+    apply_info.key_specs = sug_specs;
+    auto* sug_apply = ValkeyModule_GetCommand(ctx, "FT._SUGAPPLY");
+    if (!sug_apply || ValkeyModule_SetCommandInfo(sug_apply, &apply_info) != VALKEYMODULE_OK) {
+      return VALKEYMODULE_ERR;
+    }
   }
 
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_FlushDB, OnFlushDbEvent);
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_SwapDB, OnSwapDbEvent);
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Loading, OnLoadingEvent);
-  RedisModule_SubscribeToServerEvent(
-      ctx, RedisModuleEvent_ReplicationRoleChanged, OnReplicationRoleChanged);
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Config, OnConfigChangeEvent);
-  RedisModule_SubscribeToServerEvent(ctx, RedisModuleEvent_Shutdown, OnSearchShutdownEvent);
+  if (ValkeyModule_SubscribeToKeyspaceEvents(
+          ctx,
+          VALKEYMODULE_NOTIFY_ALL,
+          OnKeyspaceEvent) == VALKEYMODULE_ERR) {
+    ValkeyModule_Log(ctx, "warning", "Failed to subscribe to keyspace events");
+  }
+
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, OnFlushDbEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_SwapDB, OnSwapDbEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Loading, OnLoadingEvent);
+  ValkeyModule_SubscribeToServerEvent(
+      ctx, ValkeyModuleEvent_ReplicationRoleChanged, OnReplicationRoleChanged);
+  ValkeyModule_SubscribeToServerEvent(
+      ctx, ValkeyModuleEvent_AtomicSlotMigration, OnAtomicSlotMigrationEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Config, OnConfigChangeEvent);
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Shutdown, OnSearchShutdownEvent);
 
   EnsureAofRdbPreamble(ctx, "OnLoad");
 
@@ -288,7 +342,7 @@ int RegisterSearchCommands(RedisModuleCtx* ctx) {
     pthread_atfork(SearchAtForkPrepare, SearchAtForkParent, SearchAtForkChild);
   });
 
-  RedisModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
+  ValkeyModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
 
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }

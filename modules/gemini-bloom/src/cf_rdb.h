@@ -1,23 +1,23 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _CF_RDB_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _CF_RDB_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _CF_RDB_API_DEFINED
 #endif
 
 #include <cstddef>
 #include <cstdint>
 
-extern RedisModuleType* CuckooType;
+extern ValkeyModuleType* CuckooType;
 
 // RDB encoding version. This is a private wire format (command-level
 // compatibility only, per project decision — no byte-format compatibility
@@ -25,16 +25,16 @@ extern RedisModuleType* CuckooType;
 constexpr int kCfEncVerCurrent = 1;
 
 // Redis Module type callbacks
-void* RdbLoadCuckoo(RedisModuleIO* rdb, int encver);
-void RdbSaveCuckoo(RedisModuleIO* rdb, void* value);
-void AofRewriteCuckoo(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void* RdbLoadCuckoo(ValkeyModuleIO* rdb, int encver);
+void RdbSaveCuckoo(ValkeyModuleIO* rdb, void* value);
+void AofRewriteCuckoo(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeCuckoo(void* value);
 size_t CuckooMemUsage(const void* value);
-size_t CuckooMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
-void DigestCuckoo(RedisModuleDigest* digest, void* value);
-void* CopyCuckoo2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortCuckoo2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragCuckoo(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+size_t CuckooMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestCuckoo(ValkeyModuleDigest* digest, void* value);
+void* CopyCuckoo2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortCuckoo2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragCuckoo(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);
 
 // --- SCANDUMP / LOADCHUNK wire format ---
 // Private cursor protocol, structurally similar to BF.SCANDUMP/BF.LOADCHUNK

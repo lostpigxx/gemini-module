@@ -1,5 +1,5 @@
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #include "gemini_version.h"
@@ -31,13 +31,13 @@ namespace {
 
 struct CachedRmString {
   std::string text;
-  RedisModuleString* handle = nullptr;
+  ValkeyModuleString* handle = nullptr;
 
-  RedisModuleString* Get(const std::string& current) {
+  ValkeyModuleString* Get(const std::string& current) {
     if (!handle || text != current) {
-      if (handle) RedisModule_FreeString(nullptr, handle);
+      if (handle) ValkeyModule_FreeString(nullptr, handle);
       text = current;
-      handle = RedisModule_CreateString(nullptr, text.data(), text.size());
+      handle = ValkeyModule_CreateString(nullptr, text.data(), text.size());
     }
     return handle;
   }
@@ -45,139 +45,140 @@ struct CachedRmString {
 
 CachedRmString g_cached_bf_err_rate;
 
-int RegisterBloomModuleConfigs(RedisModuleCtx* ctx) {
-  auto get_err_rate = [](const char*, void*) -> RedisModuleString* {
+int RegisterBloomModuleConfigs(ValkeyModuleCtx* ctx) {
+  auto get_err_rate = [](const char*, void*) -> ValkeyModuleString* {
     return g_cached_bf_err_rate.Get(FormatDoubleRoundTrip(g_bloomConfig.defaultErrorRate));
   };
-  auto set_err_rate = [](const char*, RedisModuleString* val, void*,
-                         RedisModuleString** err) -> int {
+  auto set_err_rate = [](const char*, ValkeyModuleString* val, void*,
+                         ValkeyModuleString** err) -> int {
     double v = 0.0;
-    if (RedisModule_StringToDouble(val, &v) != REDISMODULE_OK ||
+    if (ValkeyModule_StringToDouble(val, &v) != VALKEYMODULE_OK ||
         !std::isfinite(v) || v <= 0.0 || v >= 1.0) {
-      if (err) *err = RedisModule_CreateString(nullptr, "bf-error-rate must be in (0, 1)", 30);
-      return REDISMODULE_ERR;
+      if (err) *err = ValkeyModule_CreateString(nullptr, "bf-error-rate must be in (0, 1)", 30);
+      return VALKEYMODULE_ERR;
     }
     g_bloomConfig.defaultErrorRate = v;
     (void)g_cached_bf_err_rate.Get(FormatDoubleRoundTrip(v));
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   };
   std::string defaultErrRate = FormatDoubleRoundTrip(g_bloomConfig.defaultErrorRate);
-  if (RedisModule_RegisterStringConfig(ctx, "bf-error-rate", defaultErrRate.c_str(),
-                                       REDISMODULE_CONFIG_DEFAULT, get_err_rate, set_err_rate,
-                                       nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+  if (ValkeyModule_RegisterStringConfig(ctx, "bf-error-rate", defaultErrRate.c_str(),
+                                       VALKEYMODULE_CONFIG_DEFAULT, get_err_rate, set_err_rate,
+                                       nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
+  if (ValkeyModule_RegisterNumericConfig(
           ctx, "bf-initial-size", static_cast<long long>(g_bloomConfig.defaultCapacity),
-          REDISMODULE_CONFIG_DEFAULT, 1, static_cast<long long>(kMaxCapacity),
+          VALKEYMODULE_CONFIG_DEFAULT, 1, static_cast<long long>(kMaxCapacity),
           [](const char*, void*) -> long long { return static_cast<long long>(g_bloomConfig.defaultCapacity); },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             g_bloomConfig.defaultCapacity = static_cast<uint64_t>(val);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
+  if (ValkeyModule_RegisterNumericConfig(
           ctx, "bf-expansion", static_cast<long long>(g_bloomConfig.defaultExpansion),
-          REDISMODULE_CONFIG_DEFAULT, 1, static_cast<long long>(kMaxExpansion),
+          VALKEYMODULE_CONFIG_DEFAULT, 1, static_cast<long long>(kMaxExpansion),
           [](const char*, void*) -> long long { return static_cast<long long>(g_bloomConfig.defaultExpansion); },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             g_bloomConfig.defaultExpansion = static_cast<unsigned>(val);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
+  if (ValkeyModule_RegisterNumericConfig(
           ctx, "cf-bucket-size", static_cast<long long>(g_cfConfig.defaultBucketSize),
-          REDISMODULE_CONFIG_DEFAULT, 1, 255,
+          VALKEYMODULE_CONFIG_DEFAULT, 1, 255,
           [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultBucketSize); },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             g_cfConfig.defaultBucketSize = static_cast<uint32_t>(val);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
+  if (ValkeyModule_RegisterNumericConfig(
           ctx, "cf-initial-size", static_cast<long long>(g_cfConfig.defaultCapacity),
-          REDISMODULE_CONFIG_DEFAULT, 1, 1LL << 30,
+          VALKEYMODULE_CONFIG_DEFAULT, 1, 1LL << 30,
           [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultCapacity); },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             g_cfConfig.defaultCapacity = static_cast<uint64_t>(val);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
+  if (ValkeyModule_RegisterNumericConfig(
           ctx, "cf-max-iterations", static_cast<long long>(g_cfConfig.defaultMaxIterations),
-          REDISMODULE_CONFIG_DEFAULT, 1, 65535,
+          VALKEYMODULE_CONFIG_DEFAULT, 1, 65535,
           [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultMaxIterations); },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             g_cfConfig.defaultMaxIterations = static_cast<uint32_t>(val);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
+  if (ValkeyModule_RegisterNumericConfig(
           ctx, "cf-expansion", static_cast<long long>(g_cfConfig.defaultExpansion),
-          REDISMODULE_CONFIG_DEFAULT, 0, 32768,
+          VALKEYMODULE_CONFIG_DEFAULT, 0, 32768,
           [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultExpansion); },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             g_cfConfig.defaultExpansion = static_cast<uint32_t>(val);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  if (RedisModule_RegisterNumericConfig(
+  if (ValkeyModule_RegisterNumericConfig(
           ctx, "cf-max-expansions", static_cast<long long>(g_cfConfig.defaultMaxExpansions),
-          REDISMODULE_CONFIG_DEFAULT, 1, static_cast<long long>(kCfMaxLayers),
+          VALKEYMODULE_CONFIG_DEFAULT, 1, static_cast<long long>(kCfMaxLayers),
           [](const char*, void*) -> long long { return static_cast<long long>(g_cfConfig.defaultMaxExpansions); },
-          [](const char*, long long val, void*, RedisModuleString**) -> int {
+          [](const char*, long long val, void*, ValkeyModuleString**) -> int {
             g_cfConfig.defaultMaxExpansions = static_cast<uint32_t>(val);
-            return REDISMODULE_OK;
+            return VALKEYMODULE_OK;
           },
-          nullptr, nullptr) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+          nullptr, nullptr) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  return RedisModule_LoadConfigs(ctx);
+  return ValkeyModule_LoadConfigs(ctx);
 }
 
 }  // namespace
 
-extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
-                                   RedisModuleString** /*argv*/, int argc) {
-  if (RedisModule_Init(ctx, "GeminiBloom", GEMINI_MODULE_VERSION_NUM, REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
-    return REDISMODULE_ERR;
+extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
+                                   ValkeyModuleString** /*argv*/, int argc) {
+  if (ValkeyModule_Init(ctx, "GeminiBloom", GEMINI_MODULE_VERSION_NUM, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) {
+    return VALKEYMODULE_ERR;
   }
 
   if (argc != 0) {
-    RedisModule_Log(ctx, "warning", "Use GeminiBloom.* configuration instead of module arguments");
-    return REDISMODULE_ERR;
+    ValkeyModule_Log(ctx, "warning", "Use GeminiBloom.* configuration instead of module arguments");
+    return VALKEYMODULE_ERR;
   }
 
-  if (RegisterBloomModuleConfigs(ctx) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+  if (RegisterBloomModuleConfigs(ctx) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
-  RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
+  ValkeyModule_SetModuleOptions(
+      ctx, VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS | VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
   // Data type name "MBbloom--" matches RedisBloom's wire format for RDB
   // interoperability. Module identity "GeminiBloom" is separate.
-  RedisModuleTypeMethods tm = {};
-  tm.version = REDISMODULE_TYPE_METHOD_VERSION;
+  ValkeyModuleTypeMethods tm = {};
+  tm.version = VALKEYMODULE_TYPE_METHOD_VERSION;
   tm.rdb_load = RdbLoadBloom;
   tm.rdb_save = RdbSaveBloom;
   tm.aof_rewrite = AofRewriteBloom;
@@ -188,22 +189,22 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   tm.free_effort2 = FreeEffortBloom2;
   tm.defrag = DefragBloom;
 
-  BloomType = RedisModule_CreateDataType(ctx, "MBbloom--", kCurrentEncVer, &tm);
+  BloomType = ValkeyModule_CreateDataType(ctx, "MBbloom--", kCurrentEncVer, &tm);
   if (!BloomType) {
-    RedisModule_Log(ctx, "warning", "Failed to register bloom filter data type");
-    return REDISMODULE_ERR;
+    ValkeyModule_Log(ctx, "warning", "Failed to register bloom filter data type");
+    return VALKEYMODULE_ERR;
   }
 
-  if (RegisterBloomCommands(ctx) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "Failed to register bloom filter commands");
-    return REDISMODULE_ERR;
+  if (RegisterBloomCommands(ctx) != VALKEYMODULE_OK) {
+    ValkeyModule_Log(ctx, "warning", "Failed to register bloom filter commands");
+    return VALKEYMODULE_ERR;
   }
 
   // Data type name "MBcuckoo-" follows the same naming convention as
   // "MBbloom--"; this is a private wire format (command-level compatibility
   // only, no byte-format compatibility with any external implementation).
-  RedisModuleTypeMethods tm2 = {};
-  tm2.version = REDISMODULE_TYPE_METHOD_VERSION;
+  ValkeyModuleTypeMethods tm2 = {};
+  tm2.version = VALKEYMODULE_TYPE_METHOD_VERSION;
   tm2.rdb_load = RdbLoadCuckoo;
   tm2.rdb_save = RdbSaveCuckoo;
   tm2.aof_rewrite = AofRewriteCuckoo;
@@ -214,23 +215,23 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   tm2.free_effort2 = FreeEffortCuckoo2;
   tm2.defrag = DefragCuckoo;
 
-  CuckooType = RedisModule_CreateDataType(ctx, "MBcuckoo-", kCfEncVerCurrent, &tm2);
+  CuckooType = ValkeyModule_CreateDataType(ctx, "MBcuckoo-", kCfEncVerCurrent, &tm2);
   if (!CuckooType) {
-    RedisModule_Log(ctx, "warning", "Failed to register cuckoo filter data type");
-    return REDISMODULE_ERR;
+    ValkeyModule_Log(ctx, "warning", "Failed to register cuckoo filter data type");
+    return VALKEYMODULE_ERR;
   }
 
-  if (RegisterCuckooCommands(ctx) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "Failed to register cuckoo filter commands");
-    return REDISMODULE_ERR;
+  if (RegisterCuckooCommands(ctx) != VALKEYMODULE_OK) {
+    ValkeyModule_Log(ctx, "warning", "Failed to register cuckoo filter commands");
+    return VALKEYMODULE_ERR;
   }
 
   // Data type name "MBcms----" follows the same naming convention as
   // "MBbloom--"/"MBcuckoo-"; this is a private wire format (command-level
   // compatibility only, no byte-format compatibility with any external
   // implementation).
-  RedisModuleTypeMethods tm3 = {};
-  tm3.version = REDISMODULE_TYPE_METHOD_VERSION;
+  ValkeyModuleTypeMethods tm3 = {};
+  tm3.version = VALKEYMODULE_TYPE_METHOD_VERSION;
   tm3.rdb_load = RdbLoadCms;
   tm3.rdb_save = RdbSaveCms;
   tm3.aof_rewrite = AofRewriteCms;
@@ -241,23 +242,23 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   tm3.free_effort2 = FreeEffortCms2;
   tm3.defrag = DefragCms;
 
-  CmsType = RedisModule_CreateDataType(ctx, "MBcms----", kCmsEncVerCurrent, &tm3);
+  CmsType = ValkeyModule_CreateDataType(ctx, "MBcms----", kCmsEncVerCurrent, &tm3);
   if (!CmsType) {
-    RedisModule_Log(ctx, "warning", "Failed to register count-min sketch data type");
-    return REDISMODULE_ERR;
+    ValkeyModule_Log(ctx, "warning", "Failed to register count-min sketch data type");
+    return VALKEYMODULE_ERR;
   }
 
-  if (RegisterCmsCommands(ctx) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "Failed to register count-min sketch commands");
-    return REDISMODULE_ERR;
+  if (RegisterCmsCommands(ctx) != VALKEYMODULE_OK) {
+    ValkeyModule_Log(ctx, "warning", "Failed to register count-min sketch commands");
+    return VALKEYMODULE_ERR;
   }
 
   // Data type name "MBtopk---" follows the same naming convention as
   // "MBbloom--"/"MBcuckoo-"/"MBcms----"; this is a private wire format
   // (command-level compatibility only, no byte-format compatibility with any
   // external implementation).
-  RedisModuleTypeMethods tm4 = {};
-  tm4.version = REDISMODULE_TYPE_METHOD_VERSION;
+  ValkeyModuleTypeMethods tm4 = {};
+  tm4.version = VALKEYMODULE_TYPE_METHOD_VERSION;
   tm4.rdb_load = RdbLoadTopk;
   tm4.rdb_save = RdbSaveTopk;
   tm4.aof_rewrite = AofRewriteTopk;
@@ -268,23 +269,23 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   tm4.free_effort2 = FreeEffortTopk2;
   tm4.defrag = DefragTopk;
 
-  TopkType = RedisModule_CreateDataType(ctx, "MBtopk---", kTopkEncVerCurrent, &tm4);
+  TopkType = ValkeyModule_CreateDataType(ctx, "MBtopk---", kTopkEncVerCurrent, &tm4);
   if (!TopkType) {
-    RedisModule_Log(ctx, "warning", "Failed to register top-k data type");
-    return REDISMODULE_ERR;
+    ValkeyModule_Log(ctx, "warning", "Failed to register top-k data type");
+    return VALKEYMODULE_ERR;
   }
 
-  if (RegisterTopkCommands(ctx) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "Failed to register top-k commands");
-    return REDISMODULE_ERR;
+  if (RegisterTopkCommands(ctx) != VALKEYMODULE_OK) {
+    ValkeyModule_Log(ctx, "warning", "Failed to register top-k commands");
+    return VALKEYMODULE_ERR;
   }
 
   // Data type name "MBtdigest" follows the same naming convention as
   // "MBbloom--"/"MBcuckoo-"/"MBcms----"/"MBtopk---"; this is a private wire
   // format (command-level compatibility only, no byte-format compatibility
   // with any external implementation).
-  RedisModuleTypeMethods tm5 = {};
-  tm5.version = REDISMODULE_TYPE_METHOD_VERSION;
+  ValkeyModuleTypeMethods tm5 = {};
+  tm5.version = VALKEYMODULE_TYPE_METHOD_VERSION;
   tm5.rdb_load = RdbLoadTdigest;
   tm5.rdb_save = RdbSaveTdigest;
   tm5.aof_rewrite = AofRewriteTdigest;
@@ -295,36 +296,29 @@ extern "C" int RedisModule_OnLoad(RedisModuleCtx* ctx,
   tm5.free_effort2 = FreeEffortTdigest2;
   tm5.defrag = DefragTdigest;
 
-  TdigestType = RedisModule_CreateDataType(ctx, "MBtdigest", kTdigestEncVerCurrent, &tm5);
+  TdigestType = ValkeyModule_CreateDataType(ctx, "MBtdigest", kTdigestEncVerCurrent, &tm5);
   if (!TdigestType) {
-    RedisModule_Log(ctx, "warning", "Failed to register t-digest data type");
-    return REDISMODULE_ERR;
+    ValkeyModule_Log(ctx, "warning", "Failed to register t-digest data type");
+    return VALKEYMODULE_ERR;
   }
 
-  if (RegisterTdigestCommands(ctx) != REDISMODULE_OK) {
-    RedisModule_Log(ctx, "warning", "Failed to register t-digest commands");
-    return REDISMODULE_ERR;
+  if (RegisterTdigestCommands(ctx) != VALKEYMODULE_OK) {
+    ValkeyModule_Log(ctx, "warning", "Failed to register t-digest commands");
+    return VALKEYMODULE_ERR;
   }
 
-  RedisModule_RegisterInfoFunc(ctx, [](RedisModuleInfoCtx* ictx, int /*for_crash_report*/) {
-    RedisModule_InfoAddSection(ictx, "config");
-    RedisModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
-    RedisModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
-    RedisModule_InfoAddFieldDouble(ictx, "bf_default_error_rate", g_bloomConfig.defaultErrorRate);
-    RedisModule_InfoAddFieldULongLong(ictx, "bf_default_capacity", g_bloomConfig.defaultCapacity);
-    RedisModule_InfoAddFieldULongLong(ictx, "bf_default_expansion", g_bloomConfig.defaultExpansion);
-    RedisModule_InfoAddFieldULongLong(ictx, "cf_default_bucket_size", g_cfConfig.defaultBucketSize);
-    RedisModule_InfoAddFieldULongLong(ictx, "cf_default_max_iterations", g_cfConfig.defaultMaxIterations);
-    RedisModule_InfoAddFieldULongLong(ictx, "cf_default_expansion", g_cfConfig.defaultExpansion);
+  ValkeyModule_RegisterInfoFunc(ctx, [](ValkeyModuleInfoCtx* ictx, int /*for_crash_report*/) {
+    ValkeyModule_InfoAddSection(ictx, "config");
+    ValkeyModule_InfoAddFieldCString(ictx, "version", GEMINI_MODULE_VERSION_STRING);
+    ValkeyModule_InfoAddFieldCString(ictx, "git_sha", GEMINI_MODULE_GIT_SHA);
+    ValkeyModule_InfoAddFieldDouble(ictx, "bf_default_error_rate", g_bloomConfig.defaultErrorRate);
+    ValkeyModule_InfoAddFieldULongLong(ictx, "bf_default_capacity", g_bloomConfig.defaultCapacity);
+    ValkeyModule_InfoAddFieldULongLong(ictx, "bf_default_expansion", g_bloomConfig.defaultExpansion);
+    ValkeyModule_InfoAddFieldULongLong(ictx, "cf_default_bucket_size", g_cfConfig.defaultBucketSize);
+    ValkeyModule_InfoAddFieldULongLong(ictx, "cf_default_max_iterations", g_cfConfig.defaultMaxIterations);
+    ValkeyModule_InfoAddFieldULongLong(ictx, "cf_default_expansion", g_cfConfig.defaultExpansion);
   });
 
-  RedisModule_Log(ctx, "notice", "GeminiBloom v%s module loaded", GEMINI_MODULE_VERSION_STRING);
-  return REDISMODULE_OK;
-}
-
-// Native Valkey 9 entrypoint.
-// ValkeyModuleCtx/ValkeyModuleString are ABI-identical to RedisModule types.
-extern "C" int ValkeyModule_OnLoad(RedisModuleCtx* ctx,
-                                    RedisModuleString** argv, int argc) {
-  return RedisModule_OnLoad(ctx, argv, argc);
+  ValkeyModule_Log(ctx, "notice", "GeminiBloom v%s module loaded", GEMINI_MODULE_VERSION_STRING);
+  return VALKEYMODULE_OK;
 }

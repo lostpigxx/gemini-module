@@ -1,8 +1,7 @@
-#define REDISMODULE_EXPERIMENTAL_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 
@@ -18,7 +17,7 @@ using namespace gemini_queue;
 
 class QueueRdbTest : public ::testing::Test {
  protected:
-  void SetUp() override { InstallMockRedisModuleIO(); }
+  void SetUp() override { InstallMockValkeyModuleIO(); }
 };
 
 TEST_F(QueueRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {
@@ -81,7 +80,7 @@ TEST_F(QueueRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {
     ASSERT_EQ(q->Enqueue(big, 1050 + i, lim).err, QErr::kOk);
   }
   MockAofStream aof;
-  RedisModuleString* fake_key = reinterpret_cast<RedisModuleString*>(const_cast<char*>("myq"));
+  ValkeyModuleString* fake_key = reinterpret_cast<ValkeyModuleString*>(const_cast<char*>("myq"));
   AofRewriteQueue(aof.IO(), fake_key, q);
   ASSERT_GE(aof.commands.size(), 2u);
   std::string reassembled;

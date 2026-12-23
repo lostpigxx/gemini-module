@@ -108,7 +108,7 @@ proc kv_get {flat_list key} {
 
 set search_so [file normalize [expr {$argc >= 1 ? [lindex $argv 0] : "./build/gemini_search.so"}]]
 set graph_so  [file normalize [expr {$argc >= 2 ? [lindex $argv 1] : "./build/gemini_graph.so"}]]
-set server_bin [expr {[info exists ::env(REDIS_SERVER)] ? $::env(REDIS_SERVER) : "redis-server"}]
+set server_bin [expr {[info exists ::env(VALKEY_SERVER_BIN)] ? $::env(VALKEY_SERVER_BIN) : ([info exists ::env(REDIS_SERVER)] ? $::env(REDIS_SERVER) : "valkey-server")}]
 
 set port [find_free_port]
 set tmpdir "/tmp/gemini_agent_e2e_$port"

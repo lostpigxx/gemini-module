@@ -2,8 +2,8 @@
 
 本文档记录 `gemini-module` 后续规划的三个新原生模块方向，均遵循项目统一规范：
 
-- **技术栈**：C++20、Clean-room 实现、`-fno-exceptions`、单 `.so` 双入口（`RedisModule_OnLoad` + `ValkeyModule_OnLoad`）
-- **目标版本**：Redis 7（7.2.11）& Valkey 9（9.0.x / 9.1.x）
+- **技术栈**：C++20、Clean-room 实现、`-fno-exceptions`、单入口 `ValkeyModule_OnLoad`（官方 `valkeymodule.h`）
+- **目标版本**：Valkey 9.1+（`9.1.1+`）
 - **工程标准**：紧凑二进制 RDB、分块 AOF 重写、确定性 `PSYNC` 复制、`DEBUG DIGEST`、`KeySpecs` / ACL、`CONFIG`、`INFO`、跨平台 GNU ld 隔离、GTest + Tcl + Sanitizer + Benchmark
 
 ---

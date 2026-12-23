@@ -18,7 +18,7 @@ target_include_directories(gemini_crdt PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(gemini_crdt PRIVATE redis_module_api)
+target_link_libraries(gemini_crdt PRIVATE valkey_module_api)
 
 target_compile_options(gemini_crdt PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions
@@ -77,9 +77,9 @@ if(GTest_FOUND)
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic ${CRDT_TEST_SANITIZER_OPTIONS})
   endforeach()
 
-  # Scope crdt_type.cc and redis_module_api strictly to crdt_rdb_test (cross-platform GNU ld hygiene)
+  # Scope crdt_type.cc and valkey_module_api strictly to crdt_rdb_test (cross-platform GNU ld hygiene)
   add_executable(crdt_rdb_test EXCLUDE_FROM_ALL tests/crdt_rdb_test.cc src/crdt_type.cc)
-  target_link_libraries(crdt_rdb_test PRIVATE crdt_core_test_lib redis_module_api GTest::gtest_main)
+  target_link_libraries(crdt_rdb_test PRIVATE crdt_core_test_lib valkey_module_api GTest::gtest_main)
   gemini_register_test(crdt_rdb_test)
   target_compile_options(crdt_rdb_test PRIVATE -Wall -Wextra -Wpedantic ${CRDT_TEST_SANITIZER_OPTIONS})
 

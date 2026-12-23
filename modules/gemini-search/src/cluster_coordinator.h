@@ -22,12 +22,31 @@ bool HasDdlReservation();
 // Executes a DDL command across all healthy remote master shards + local Coordinator
 // using prepare followed by a commit or abort decision.
 // Caller must have already pre-validated arguments on the main thread.
-int ExecuteClusterDdl(RedisModuleCtx* ctx, RpcOpCode opcode, const std::string& cmd_name,
+int ExecuteClusterDdl(ValkeyModuleCtx* ctx, RpcOpCode opcode, const std::string& cmd_name,
                       const std::vector<std::string>& args, bool reply_integer);
 
 // Checks if any healthy peer advertises a higher schema_epoch and asynchronously
 // pulls full Schema metadata via kRpcSchemaSyncReq/Resp.
-void TriggerSchemaSyncIfNeeded(RedisModuleCtx* ctx);
+void TriggerSchemaSyncIfNeeded(ValkeyModuleCtx* ctx);
+
+struct SlotSkipMembersFetchResult {
+  bool ok = false;
+  std::vector<RpcSkipSyncUpstream> upstreams;
+  std::vector<RpcSlotSkipIndexMembers> members;
+};
+
+// Synchronously fetches SKIPINITIALSCAN index membership for a specific ASM job_name from a source peer
+// (or locally when source_peer.is_myself) using cursor pagination (4 MiB per page).
+SlotSkipMembersFetchResult FetchSlotSkipMembersFromPeerSync(
+    const ShardNodeInfo& source_peer,
+    const std::string& job_name,
+    const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges,
+    int64_t timeout_ms);
+
+// Sends fire-and-forget slot-scoped ACK to source node after target has durably applied or
+// advanced past skip members for slot_ranges.
+void SendSlotSkipMembersAckAsync(const std::string& target_node_id, const std::string& job_name,
+                                 const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges);
 
 // Plan for Phase 68 FT.SEARCH Query-Then-Fetch Scatter-Gather execution.
 struct ClusterSearchPlan {
@@ -53,7 +72,7 @@ struct ClusterSearchPlan {
 //   Phase 1: Scatter metadata-only query (local SearchExecutor + remote kRpcSearchPhase1)
 //   Merge:   M-way heap merge + doc_id dedup + LIMIT slice
 //   Phase 2: Targeted Fetch of winning doc_ids only (skipped for LIMIT 0 0 / NOCONTENT)
-int ExecuteClusterSearch(RedisModuleCtx* ctx, ClusterSearchPlan plan);
+int ExecuteClusterSearch(ValkeyModuleCtx* ctx, ClusterSearchPlan plan);
 
 // Phase 69: Plan for FT.HYBRID global Scatter-Gather + RRF/LINEAR fusion
 struct ClusterHybridPlan {
@@ -71,17 +90,17 @@ struct ClusterHybridPlan {
   int64_t timeout_ms = 5000;
 };
 
-int ExecuteClusterHybrid(RedisModuleCtx* ctx, ClusterHybridPlan plan);
+int ExecuteClusterHybrid(ValkeyModuleCtx* ctx, ClusterHybridPlan plan);
 
 // Phase 69: Cluster FT.INFO aggregation across all healthy master shards
-int ExecuteClusterInfo(RedisModuleCtx* ctx, const std::string& index_name);
+int ExecuteClusterInfo(ValkeyModuleCtx* ctx, const std::string& index_name);
 
 // Phase 69: Cluster FT.TAGVALS global union/dedup across all healthy master shards
-int ExecuteClusterTagVals(RedisModuleCtx* ctx, const std::string& index_name,
+int ExecuteClusterTagVals(ValkeyModuleCtx* ctx, const std::string& index_name,
                           const std::string& field_name);
 
 // Phase 69: Cluster FT.SPELLCHECK global known-term union & suggestion score aggregation
-int ExecuteClusterSpellCheck(RedisModuleCtx* ctx, RpcSpellCheckRequest req);
+int ExecuteClusterSpellCheck(ValkeyModuleCtx* ctx, RpcSpellCheckRequest req);
 
 // Phase 69: Cluster FT.SUG* transparent forwarding to slot-owning Master
 struct ClusterSuggestPlan {
@@ -93,7 +112,7 @@ struct ClusterSuggestPlan {
   bool sugget_withpayloads = false;
 };
 
-int ExecuteClusterSuggest(RedisModuleCtx* ctx, ClusterSuggestPlan plan);
+int ExecuteClusterSuggest(ValkeyModuleCtx* ctx, ClusterSuggestPlan plan);
 
 // Phase 69: Cluster FT.PROFILE <idx> SEARCH ... with Coordinator + per-shard timing breakdown
 struct ClusterProfileSearchPlan {
@@ -106,7 +125,7 @@ struct ClusterProfileSearchPlan {
   int64_t timeout_ms = 5000;
 };
 
-int ExecuteClusterProfileSearch(RedisModuleCtx* ctx, ClusterProfileSearchPlan plan);
+int ExecuteClusterProfileSearch(ValkeyModuleCtx* ctx, ClusterProfileSearchPlan plan);
 
 // Cluster FT.PROFILE <idx> AGGREGATE ... with Coordinator + per-shard timing breakdown
 struct ClusterProfileAggPlan {
@@ -119,7 +138,7 @@ struct ClusterProfileAggPlan {
   int64_t timeout_ms = 5000;
 };
 
-int ExecuteClusterProfileAggregate(RedisModuleCtx* ctx, ClusterProfileAggPlan plan);
+int ExecuteClusterProfileAggregate(ValkeyModuleCtx* ctx, ClusterProfileAggPlan plan);
 
 // Phase 70: Distributed FT.AGGREGATE Map-Reduce + Coordinator-hosted cursors
 struct ClusterAggPlan {
@@ -135,9 +154,9 @@ struct ClusterAggPlan {
   int64_t timeout_ms = 5000;
 };
 
-int ExecuteClusterAggregate(RedisModuleCtx* ctx, ClusterAggPlan plan);
+int ExecuteClusterAggregate(ValkeyModuleCtx* ctx, ClusterAggPlan plan);
 
 // Phase 70: Cluster FT.CURSOR cross-node READ/DEL forwarding
-int ExecuteClusterCursor(RedisModuleCtx* ctx, RpcCursorRequest req);
+int ExecuteClusterCursor(ValkeyModuleCtx* ctx, RpcCursorRequest req);
 
 }  // namespace gemini_search

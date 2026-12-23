@@ -2,11 +2,11 @@
 
 ## 1. 概述
 
-`gemini-queue`（`gemini_queue.so`，模块名 `GeminiQueue`，RDB 类型 `GmQueue--`）是面向 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）** 的 Clean-room C++20 原生延迟 / 优先级 / DAG 任务队列模块，以单 Key 紧凑状态机替代多 Key + 重型 Lua 脚本队列栈。
+`gemini-queue`（`gemini_queue.so`，模块名 `GeminiQueue`，RDB 类型 `GmQueue--`）是面向 **Valkey 9.1+（9.1.1+）** 的 Clean-room C++20 原生延迟 / 优先级 / DAG 任务队列模块，以单 Key 紧凑状态机替代多 Key + 重型 Lua 脚本队列栈。
 
 ## 2. 源码结构与跨平台隔离
 
-| 文件 | 职责 | 是否包含 `redismodule.h` |
+| 文件 | 职责 | 是否包含 `valkeymodule.h` |
 | :--- | :--- | :---: |
 | `rm_alloc.h` | `RedisModule_Alloc` / `std::malloc` 测试桩、`RmAllocator<T>` 与透明 `RmStringMap` | 仅非测试构建 |
 | `q_types.h` | `JobState`、`BackoffType`、`OnDepFail`、`EnqueueOpts`、`JobSnapshot`、`TickResult`、`QErr` | 否 |
@@ -16,7 +16,7 @@
 | `q_schedule.h` | 按到期时间和终态数索引队列，有界选择待推进的键 | 否 |
 | `q_timer.h/.cc` | 全局活跃队列注册表（支持 `FlushDB`/`SwapDB`/`RdbLoad`）与主节点周期性推进定时器 | 是 |
 | `q_commands.h/.cc` | 15 条 `Q.*` 命令、`BlockClientOnKeys` 零轮询阻塞消费、确定性 `NOW` 复制、`KeySpecs` | 是 |
-| `redis_queue_module.cc` | `RedisModule_OnLoad` + `ValkeyModule_OnLoad` 双入口、`CONFIG` 与 `INFO GeminiQueue` | 是 |
+| `redis_queue_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG` 与 `INFO GeminiQueue` | 是 |
 
 ## 3. 核心设计要点
 

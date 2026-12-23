@@ -1,21 +1,21 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _JSON_TYPE_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _JSON_TYPE_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _JSON_TYPE_API_DEFINED
 #endif
 
-extern RedisModuleType* JsonModuleType;
-extern RedisModuleType* JsonAlternateType;
+extern ValkeyModuleType* JsonModuleType;
+extern ValkeyModuleType* JsonAlternateType;
 
 // Compat mode: when true, use "ReJSON-RL" type name + JSON text RDB
 // for cross-module migration with RedisJSON.
@@ -28,13 +28,13 @@ extern bool JsonCompatMode;
 constexpr int kJsonEncVerBinary = 2;
 constexpr int kJsonEncVerCompat = 3;
 
-void* RdbLoadJson(RedisModuleIO* rdb, int encver);
-void RdbSaveJson(RedisModuleIO* rdb, void* value);
-void RdbSaveAlternateJson(RedisModuleIO* rdb, void* value);
-void AofRewriteJson(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void* RdbLoadJson(ValkeyModuleIO* rdb, int encver);
+void RdbSaveJson(ValkeyModuleIO* rdb, void* value);
+void RdbSaveAlternateJson(ValkeyModuleIO* rdb, void* value);
+void AofRewriteJson(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeJson(void* value);
 size_t JsonMemUsage(const void* value);
-void DigestJson(RedisModuleDigest* digest, void* value);
-void* CopyJson2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortJson2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragJson(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+void DigestJson(ValkeyModuleDigest* digest, void* value);
+void* CopyJson2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortJson2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragJson(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);

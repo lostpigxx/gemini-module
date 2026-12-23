@@ -2,12 +2,12 @@
 // Verifies binary format (encver 2), text format (encver 3),
 // cross-format compatibility, and compat-mode switching.
 
-#define REDISMODULE_API
+#define VALKEYMODULE_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 #include "json_type.h"
@@ -23,7 +23,7 @@ extern "C" {
 // Install the mock IO once, before any tests run.
 class JsonRdbTestEnv : public ::testing::Environment {
 public:
-  void SetUp() override { InstallMockRedisModuleIO(); }
+  void SetUp() override { InstallMockValkeyModuleIO(); }
 };
 static auto* const gEnv [[maybe_unused]] =
   ::testing::AddGlobalTestEnvironment(new JsonRdbTestEnv);
@@ -577,10 +577,10 @@ TEST(JsonRdbHardening, TruncatedBinaryStreamRejected) {
 TEST(JsonRdbHardening, ExcessiveDepthRejected) {
   MockRdbStream stream;
   for (int i = 0; i < 150; i++) {
-    RedisModule_SaveUnsigned(stream.IO(), 6);  // kTagArray
-    RedisModule_SaveUnsigned(stream.IO(), 1);
+    ValkeyModule_SaveUnsigned(stream.IO(), 6);  // kTagArray
+    ValkeyModule_SaveUnsigned(stream.IO(), 1);
   }
-  RedisModule_SaveUnsigned(stream.IO(), 0);  // kTagNull
+  ValkeyModule_SaveUnsigned(stream.IO(), 0);  // kTagNull
   stream.Rewind();
 
   auto* loaded = static_cast<JsonValue*>(RdbLoadJson(stream.IO(), 2));
@@ -590,8 +590,8 @@ TEST(JsonRdbHardening, ExcessiveDepthRejected) {
 TEST(JsonRdbHardening, TruncatedCollectionsFailWithoutReservingAllChildren) {
   for (uint64_t tag : {6, 7}) {
     MockRdbStream stream;
-    RedisModule_SaveUnsigned(stream.IO(), tag);
-    RedisModule_SaveUnsigned(stream.IO(), 10000000);
+    ValkeyModule_SaveUnsigned(stream.IO(), tag);
+    ValkeyModule_SaveUnsigned(stream.IO(), 10000000);
     stream.Rewind();
     EXPECT_EQ(RdbLoadJson(stream.IO(), 2), nullptr);
   }
@@ -599,8 +599,8 @@ TEST(JsonRdbHardening, TruncatedCollectionsFailWithoutReservingAllChildren) {
 
 TEST(JsonRdbHardening, ExcessiveCollectionCountRejected) {
   MockRdbStream stream;
-  RedisModule_SaveUnsigned(stream.IO(), 6);  // kTagArray
-  RedisModule_SaveUnsigned(stream.IO(), 999999999ULL);
+  ValkeyModule_SaveUnsigned(stream.IO(), 6);  // kTagArray
+  ValkeyModule_SaveUnsigned(stream.IO(), 999999999ULL);
   stream.Rewind();
 
   auto* loaded = static_cast<JsonValue*>(RdbLoadJson(stream.IO(), 2));

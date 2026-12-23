@@ -2,12 +2,12 @@
 // Top-K data type. Verifies the current RDB encoding, LOADCHUNK wire format, field
 // validation, and module type callbacks.
 
-#define REDISMODULE_API
+#define VALKEYMODULE_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 #include "topk_rdb.h"
@@ -22,7 +22,7 @@ extern "C" {
 // Install mock IO before any tests.
 class TopkRdbTestEnv : public ::testing::Environment {
 public:
-  void SetUp() override { InstallMockRedisModuleIO(); }
+  void SetUp() override { InstallMockValkeyModuleIO(); }
 };
 static auto* const gEnv [[maybe_unused]] =
   ::testing::AddGlobalTestEnvironment(new TopkRdbTestEnv);

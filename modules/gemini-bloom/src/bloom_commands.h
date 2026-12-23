@@ -1,17 +1,17 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _BF_CMD_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _BF_CMD_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _BF_CMD_API_DEFINED
 #endif
 
-int RegisterBloomCommands(RedisModuleCtx* ctx);
+int RegisterBloomCommands(ValkeyModuleCtx* ctx);

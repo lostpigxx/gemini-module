@@ -2,7 +2,7 @@
 
 This directory contains the CI orchestration scripts, compatibility/migration tests, Cluster integration tests, benchmarks, and soak testing frameworks for `gemini-module`.
 
-GitHub Actions tests Redis 7.2.11 (including RedisBloom 2.6.25 comparisons) and both Valkey 9.0.5 and 9.1.1. For GitHub Actions workflow rules, runners, triggers, and local script mappings, see **[doc/github_actions.md](../doc/github_actions.md)**.
+GitHub Actions tests **Valkey 9.1.1** (including reference RedisBloom 2.6.25 comparisons directly on Valkey 9.1.1) plus Linux arm64, AVX2 SIMD, and macOS arm64 GTest builds. For GitHub Actions workflow rules, runners, triggers, and local script mappings, see **[doc/github_actions.md](../doc/github_actions.md)**.
 
 ## Test runner limits and diagnostics
 
@@ -19,8 +19,8 @@ Copy the logs before removing a test container. UBSan findings fail instrumented
 
 Use `CI_MODE=integration-and-soak SKIP_BUILD=1 bash ci/run_tests.sh` with prebuilt modules.
 Only runtime modes accept `SKIP_BUILD=1`. Empty CTest selections, disabled Python assertions, invalid job limits and
-missing OpenSSL for integration fail the run. Actions checks `EXPECTED_SERVER` and sets `REQUIRE_REDISBLOOM=1`
-for Redis integration. Linux runtime jobs run under `run_isolated.py` to catch leaked daemons.
+missing OpenSSL for integration fail the run. Actions checks `EXPECTED_SERVER` (`Valkey server v=9.1.1 `) and sets `REQUIRE_REDISBLOOM=1`
+for Valkey 9.1 integration (comparing against reference RedisBloom 2.6.25). Linux runtime jobs run under `run_isolated.py` to catch leaked daemons.
 `runner_test.py` checks cleanup, port reservations, worker failures, restart negotiation, failover routing,
 node suspension and deadlines for replication and persistence.
 Cluster fixtures reserve a client port, its default bus, a separate test bus and the RPC port as a group.
@@ -82,23 +82,23 @@ including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF c
 
 | Script / Directory | Category | Description | Standalone Usage |
 |---|---|---|---|
-| `ci/run_all_envs.sh` | Docker CI | Builds `Dockerfile.redis7` and `Dockerfile.valkey9` and runs the full `ci/run_tests.sh` suite inside each container. | `bash ci/run_all_envs.sh` (supports `ENVS=valkey9`, `SOAK_DURATION_SEC=30`) |
+| `ci/run_all_envs.sh` | Docker CI | Builds `Dockerfile.valkey9` offline (auto-preparing `ci/Dockerfile.valkey9-deps` when online) and runs the full `ci/run_tests.sh` suite. | `bash ci/run_all_envs.sh` (supports `OFFLINE=1`, `SOAK_DURATION_SEC=30`) |
 | `ci/run_tests.sh` | Main CI Runner | Stage 1: Normal + ASan (+ TSan concurrency) parallel builds and Google Test. Stage 2: parallel integration, compat (when `/opt/redisbloom.so` is present), P0/P1 regression, Cluster, and combined chaos. Stage 3 runs lightweight soak jobs. | Executed in Docker; locally: `BUILD_DIR=build bash ci/run_tests.sh` (supports `SKIP_BUILD=1`) |
 | `ci/bloom_compat_test.py` | Compat Test | Runs `gemini-bloom` alongside RedisBloom 2.6.25 and diffs `BF.*` responses (RESP2 & RESP3). | `python3 ci/bloom_compat_test.py ./build/gemini_bloom.so /opt/redisbloom.so` |
 | `ci/bloom_migrate_test.py` | RDB Migration | 4-way RDB migration (`RedisBloom <-> gemini-bloom`, homogeneous, multi-hop chains) verifying `BF.EXISTS` parity. | `python3 ci/bloom_migrate_test.py ./build/gemini_bloom.so /opt/redisbloom.so` |
-| `ci/sdk_compat_test.py` | SDK E2E | End-to-end verification of all 8 modules (`bloom`/`json`/`search`/`bitmap`/`timeseries`/`graph`/`ratelimit`/`queue`) via `redis-py` with strict RESP2 & RESP3 Map assertions. | `python3 ci/sdk_compat_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so ./build/gemini_bitmap.so ./build/gemini_timeseries.so ./build/gemini_graph.so ./build/gemini_ratelimit.so ./build/gemini_queue.so` |
-| `ci/config_tls_test.py` | Config & Cluster mTLS | Verifies native `CONFIG GET/SET/REWRITE` persistence across all 8 modules (`GeminiBloom.*`/`GeminiJSON.*`/`GeminiBitmap.*`/`GeminiSearch.*`/`GeminiTimeSeries.*`/`GeminiGraph.*`/`GeminiRateLimit.*`/`GeminiQueue.*`) and 3-node Cluster RPC mTLS (`FT._DEBUG CLUSTER PING`, `FT.CREATE`, `FT.SEARCH`, `FT.AGGREGATE`). | `python3 ci/config_tls_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so ./build/gemini_bitmap.so ./build/gemini_timeseries.so ./build/gemini_graph.so ./build/gemini_ratelimit.so ./build/gemini_queue.so` |
-| `ci/cross_engine_migrate_test.py` | Cross-Engine Migration | Verifies in-place `Redis 7.2.11 → Valkey 9` RDB upgrade (`DEBUG DIGEST` parity) and live `Redis 7 Master → Valkey 9 Replica` `PSYNC` across all 8 modules. | `python3 ci/cross_engine_migrate_test.py [--valkey-image valkey/valkey:9.1.1]` |
+| `ci/sdk_compat_test.py` | SDK E2E | End-to-end verification of all 9 modules (`bloom`/`json`/`search`/`bitmap`/`timeseries`/`graph`/`ratelimit`/`queue`/`crdt`) via `redis-py` with strict RESP2 & RESP3 Map assertions. | `python3 ci/sdk_compat_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so ./build/gemini_bitmap.so ./build/gemini_timeseries.so ./build/gemini_graph.so ./build/gemini_ratelimit.so ./build/gemini_queue.so ./build/gemini_crdt.so` |
+| `ci/config_tls_test.py` | Config & Cluster mTLS | Verifies native `CONFIG GET/SET/REWRITE` persistence across all 9 modules (`GeminiBloom.*`/`GeminiJSON.*`/`GeminiBitmap.*`/`GeminiSearch.*`/`GeminiTimeSeries.*`/`GeminiGraph.*`/`GeminiRateLimit.*`/`GeminiQueue.*`/`GeminiCRDT.*`) and 3-node Cluster RPC mTLS (`FT._DEBUG CLUSTER PING`, `FT.CREATE`, `FT.SEARCH`, `FT.AGGREGATE`). | `python3 ci/config_tls_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so ./build/gemini_bitmap.so ./build/gemini_timeseries.so ./build/gemini_graph.so ./build/gemini_ratelimit.so ./build/gemini_queue.so ./build/gemini_crdt.so` |
+| `ci/all_modules_atomic_slot_migration_test.py` | 9-Module Atomic Slot Migration | Loads all 9 modules simultaneously on a 3-node Valkey 9.1 cluster (2 primaries + 1 replica, AOF on target) and verifies `CLUSTER MIGRATESLOTS` digest parity, replica sync, secondary index cleanup, post-migration ops, AOF reload, and cancelled migration cleanup. | `python3 ci/all_modules_atomic_slot_migration_test.py ./build` |
 | `ci/search_eviction_oom_test.py` | Eviction & OOM | Verifies `allkeys-lru`/`volatile-lru` zero-ghost-doc parity and `noeviction` OOM boundary under `maxmemory`. | `python3 ci/search_eviction_oom_test.py ./build/gemini_search.so` |
 | `ci/search_ha_multimodule_test.py` | HA & Multi-Module | Master→Replica `PSYNC`, `BGREWRITEAOF` replay, bidirectional `gemini_json.so` + `gemini_search.so` load-order & `BGSAVE` recovery. | `python3 ci/search_ha_multimodule_test.py ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/search_p0_regression_test.py` | Audit Regression | Regression suite for `fork()` AB-BA deadlock, `aof-use-rdb-preamble`, OOM accounting, `FT.CONFIG` security, `SWAPDB`, and Top-K `PSYNC`. | `python3 ci/search_p0_regression_test.py ./build/gemini_search.so ./build/gemini_bloom.so` |
-| `ci/json_cluster_test.py` | JSON Cluster | 3-node Redis 7 Cluster routing, `MOVED`/`CROSSSLOT`, and live slot `MIGRATE` fidelity for `gemini-json`. | `python3 ci/json_cluster_test.py ./build/gemini_json.so` |
-| `ci/bitmap_cluster_test.py` | Bitmap Cluster | 3-node Redis 7 / Valkey 9 Cluster routing, `MOVED`/`CROSSSLOT`, `RB.OP`/`RB.OPCARD` slot validation, and live `MIGRATE` for `gemini-bitmap`. | `python3 ci/bitmap_cluster_test.py ./build/gemini_bitmap.so` |
-| `ci/timeseries_cluster_test.py` | TimeSeries Cluster | 3-node Redis 7 / Valkey 9 Cluster routing, `MOVED`/`CROSSSLOT`, Compaction Rules, and live `MIGRATE` for `gemini-timeseries`. | `python3 ci/timeseries_cluster_test.py ./build/gemini_timeseries.so` |
-| `ci/graph_cluster_test.py` | Graph Cluster | 3-node Redis 7 / Valkey 9 Cluster routing, `MOVED`, and live `MIGRATE` preserving `EdgeId` and canonical digest for `gemini-graph`. | `python3 ci/graph_cluster_test.py ./build/gemini_graph.so` |
+| `ci/json_cluster_test.py` | JSON Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`/`CROSSSLOT`, and live slot `MIGRATE` fidelity for `gemini-json`. | `python3 ci/json_cluster_test.py ./build/gemini_json.so` |
+| `ci/bitmap_cluster_test.py` | Bitmap Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`/`CROSSSLOT`, `RB.OP`/`RB.OPCARD` slot validation, and live `MIGRATE` for `gemini-bitmap`. | `python3 ci/bitmap_cluster_test.py ./build/gemini_bitmap.so` |
+| `ci/timeseries_cluster_test.py` | TimeSeries Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`/`CROSSSLOT`, Compaction Rules, and live `MIGRATE` for `gemini-timeseries`. | `python3 ci/timeseries_cluster_test.py ./build/gemini_timeseries.so` |
+| `ci/graph_cluster_test.py` | Graph Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`, and live `MIGRATE` preserving `EdgeId` and canonical digest for `gemini-graph`. | `python3 ci/graph_cluster_test.py ./build/gemini_graph.so` |
 | `ci/ratelimit_cluster_test.py` | RateLimit Cluster | Slot migration and settlement of active leases | `python3 ci/ratelimit_cluster_test.py ./build/gemini_ratelimit.so` |
 | `ci/queue_cluster_test.py` | Queue Cluster | Routing, live slot migration and active lease state | `python3 ci/queue_cluster_test.py ./build/gemini_queue.so` |
-| `ci/cluster_test.py` | Cluster Integration | 9-stage Redis 7 Cluster suite: routing/`MOVED`/`CROSSSLOT`, 6-type `MIGRATE`, distributed `FT.SEARCH`/`FT.HYBRID`/DFS/`FT.AGGREGATE` (12 reducers + cross-node cursors), DDL broadcast/rollback/self-healing, 500-slot live `MIGRATE`, 6-node `SIGKILL` failover, and `CLUSTER_AUTH_TOKEN`. | `python3 ci/cluster_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so` |
+| `ci/cluster_test.py` | Cluster Integration | 9-stage Valkey 9.1 Cluster suite: routing/`MOVED`/`CROSSSLOT`, 6-type `MIGRATE`, distributed `FT.SEARCH`/`FT.HYBRID`/DFS/`FT.AGGREGATE` (12 reducers + cross-node cursors), DDL broadcast/rollback/self-healing, 500-slot live `MIGRATE`, 6-node `SIGKILL` failover, and `CLUSTER_AUTH_TOKEN`. | `python3 ci/cluster_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/linux_combined_chaos_test.py` | Combined Chaos | 6-node (3M+3R) 3-module Cluster with `CLUSTER_AUTH_TOKEN` + `ASYNC_MIN_DOCS=1`, simultaneously injecting `BGSAVE`, live `MIGRATE`, and master `SIGKILL` failover under concurrent RESP3 traffic. | `python3 ci/linux_combined_chaos_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/*_soak_test.py` | Lightweight Soak | Per-module and Cluster soak scripts included in CI Stage 3 (see [Lightweight Soak](#1-lightweight-soak-included-in-ci)). | See table below |
 | `ci/run_full_soak.sh` + `ci/soak_full/` | Full-Stack Soak | Standalone 6-module (`json`/`bloom`/`search`/`bitmap`/`timeseries`/`graph`) soak framework with 6 scale modes and 8 targeted stress profiles (not run automatically by `run_tests.sh`). | `ci/run_full_soak.sh <mode> [--profile <name>]` |
@@ -111,23 +111,17 @@ including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF c
 
 ## Docker CI
 
-Two CI images are provided:
-- [Dockerfile.redis7](../Dockerfile.redis7) uses Ubuntu 24.04. Redis 7.2.11 and RedisBloom 2.6.25 come from `deps/`. The offline build requires a local dependency image for the target architecture. Only [dependency preparation](Dockerfile.redis7-deps) needs Ubuntu packages and redis-py 8.2.0. To override the mirror, pass `--build-arg BASE_IMAGE=ubuntu:24.04` to the dependency build. For repeatable offline builds, transfer the same dependency image archive. Ubuntu tags and apt packages may change between online builds.
-- [Dockerfile.valkey9](../Dockerfile.valkey9) (`Valkey 9.0.5` by default; pass `--build-arg BASE_IMAGE=valkey/valkey:9.1.1` for `9.1.1`): verifies full native Valkey 9 compatibility across all 8 modules.
+A single offline-capable Valkey 9.1 CI image is provided:
+- [Dockerfile.valkey9](../Dockerfile.valkey9) builds from the preloaded [ci/Dockerfile.valkey9-deps](Dockerfile.valkey9-deps) image (`valkey/valkey:9.1.1`, Debian 13 / GCC 14), compiles reference `RedisBloom 2.6.25` from `deps/` offline, builds all 9 modules with Ninja, and runs the full `ci/run_tests.sh` suite with `EXPECTED_SERVER="Valkey server v=9.1."` and `REQUIRE_REDISBLOOM=1`.
 
 ```bash
-# Build and run the full CI suite on Redis 7.2.11
-# On a connected builder for the target architecture
-docker build -f ci/Dockerfile.redis7-deps -t gemini-module:redis7-deps-v2 .
-docker save -o redis7-deps.tar gemini-module:redis7-deps-v2
+# On a connected builder for the target architecture (optional APT_MIRROR for faster Debian downloads)
+docker build -f ci/Dockerfile.valkey9-deps -t gemini-module:valkey9-deps-v1 .
+docker save -o valkey9-deps.tar gemini-module:valkey9-deps-v1
 
-# Transfer the archive separately from the checkout. On the offline host
-docker load -i redis7-deps.tar
-docker build --pull=false --network=none --no-cache -f Dockerfile.redis7 -t gemini-module:redis7 .
-docker run --rm gemini-module:redis7
-
-# Build and run the full CI suite on Valkey 9.0.5 (or 9.1 via BASE_IMAGE)
-docker build -f Dockerfile.valkey9 -t gemini-module:valkey9 .
+# Transfer the archive separately from the checkout. On the offline host:
+docker load -i valkey9-deps.tar
+docker build --pull=false --network=none --no-cache -f Dockerfile.valkey9 -t gemini-module:valkey9 .
 docker run --rm \
   -e SOAK_DURATION_SEC=30 \
   -e JSON_SOAK_DURATION_SEC=30 \
@@ -135,23 +129,11 @@ docker run --rm \
   -e CLUSTER_SOAK_DURATION_SEC=30 \
   gemini-module:valkey9
 
-# One-step wrapper (runs both redis7 and valkey9 by default)
+# One-step wrapper (prepares valkey9-deps online if missing, then builds Dockerfile.valkey9 offline)
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 ```
 
-For the Redis-only offline suite use `ENVS=redis7 OFFLINE=1 bash ci/run_all_envs.sh`.
-It fails early when the dependency image is missing. With the default settings the
-runner prepares a missing default image online. Set `REDIS7_DEPS_IMAGE` to use a
-different preloaded tag. Valkey builds still need package repositories.
-
-### Redis 7 on Linux arm64
-
-Rebuild older Redis 7 images before running TSan. On arm64, the Ubuntu 22.04 GCC 11 and 12
-runtimes can abort before the tests start with a `personality(... ADDR_NO_RANDOMIZE)` error.
-The Ubuntu 24.04 image sets `TSAN_CXX=/usr/bin/g++-13` for the dedicated TSan build
-and uses Docker's default security profile. Module builds, normal tests and ASan/UBSan
-tests stay on GCC 11. Use a fresh TSan build directory when switching compilers because
-CMake caches the compiler path. The Python client runs in `/opt/ci-venv`.
+For strict offline runs use `OFFLINE=1 bash ci/run_all_envs.sh` (fails early if `VALKEY9_DEPS_IMAGE` is missing). Set `VALKEY9_BASE_IMAGE` to override the base tag (e.g. `valkey/valkey:9.1`).
 
 ---
 
@@ -191,7 +173,7 @@ The repository provides two tiers of soak testing:
 
 ### 2. Full-Stack Soak (`ci/soak_full/`)
 
-Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (stress scenario). Requires a local `redis-server` binary and the Python `redis` package.
+Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (stress scenario). Requires a local `valkey-server` (9.1+) binary and the Python `redis` package.
 
 #### Scale Modes (`--mode`)
 

@@ -59,20 +59,20 @@ static TopkSketch* ReadTopkSketch(RdbReader& r) {
 
   auto [cellBuf, cellBufLen] = r.GetBlob();
   if (!r.Ok() || !cellBuf) {
-    if (cellBuf) RedisModule_Free(cellBuf);
+    if (cellBuf) ValkeyModule_Free(cellBuf);
     return nullptr;
   }
   if (!ValidateTopkFields(rawK, rawWidth, rawDepth, decay, static_cast<uint64_t>(cellBufLen), rawNumActive)) {
-    RedisModule_Free(cellBuf);
+    ValkeyModule_Free(cellBuf);
     return nullptr;
   }
 
-  // Zero-copy adoption of RedisModule_LoadStringBuffer allocation.
+  // Zero-copy adoption of ValkeyModule_LoadStringBuffer allocation.
   auto maybeSketch = TopkSketch::FromLoadedBuffer(
     static_cast<uint32_t>(rawK), static_cast<uint32_t>(rawWidth),
     static_cast<uint32_t>(rawDepth), decay, reinterpret_cast<TopkSketch::Cell*>(cellBuf));
   if (!maybeSketch) {
-    RedisModule_Free(cellBuf);
+    ValkeyModule_Free(cellBuf);
     return nullptr;
   }
 
@@ -81,18 +81,18 @@ static TopkSketch* ReadTopkSketch(RdbReader& r) {
     uint64_t count = r.GetUint();
     auto [nameBuf, nameLen] = r.GetBlob();
     if (!r.Ok() || !nameBuf) {
-      if (nameBuf) RedisModule_Free(nameBuf);
+      if (nameBuf) ValkeyModule_Free(nameBuf);
       return nullptr;
     }
     // Entries must be persisted in non-increasing count order with unique names.
     auto nameSpan = AsBytes(nameBuf, nameLen);
     if (nameLen > kTopkMaxNameLen || count > prevCount || maybeSketch->Query(nameSpan)) {
-      RedisModule_Free(nameBuf);
+      ValkeyModule_Free(nameBuf);
       return nullptr;
     }
     prevCount = count;
     bool ok = maybeSketch->AppendEntryForLoad(nameSpan, count);
-    RedisModule_Free(nameBuf);
+    ValkeyModule_Free(nameBuf);
     if (!ok) return nullptr;
   }
 
@@ -313,32 +313,32 @@ bool TopkApplyCellSlice(TopkSketch& sketch, size_t byteOffset, const void* data,
 
 // --- Module type callbacks ---
 
-RedisModuleType* TopkType = nullptr;
+ValkeyModuleType* TopkType = nullptr;
 
-void* RdbLoadTopk(RedisModuleIO* rdb, int encver) {
+void* RdbLoadTopk(ValkeyModuleIO* rdb, int encver) {
   if (encver != kTopkEncVerCurrent) return nullptr;
   RdbReader reader(rdb);
   return ReadTopkSketch(reader);
 }
 
-void RdbSaveTopk(RedisModuleIO* rdb, void* value) {
+void RdbSaveTopk(ValkeyModuleIO* rdb, void* value) {
   RdbWriter writer(rdb);
   WriteTopkSketch(*static_cast<TopkSketch*>(value), writer);
 }
 
-void AofRewriteTopk(RedisModuleIO* aof, RedisModuleString* key, void* value) {
+void AofRewriteTopk(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value) {
   auto* sketch = static_cast<TopkSketch*>(value);
 
   size_t chunkBytes = TopkComputeChunkSize(*sketch);
   if (chunkBytes <= kTopkAofChunkBytes) {
     auto* buf = static_cast<char*>(RMAlloc(chunkBytes));
     if (!buf) {
-      RedisModule_LogIOError(aof, "warning",
+      ValkeyModule_LogIOError(aof, "warning",
         "GeminiBloom: TopK AOF rewrite allocation failure, key omitted");
       return;
     }
     TopkSerializeChunk(*sketch, buf);
-    RedisModule_EmitAOF(aof, "TOPK.LOADCHUNK", "sb", key, buf, chunkBytes);
+    ValkeyModule_EmitAOF(aof, "TOPK.LOADCHUNK", "sb", key, buf, chunkBytes);
     RMFree(buf);
     return;
   }
@@ -347,19 +347,19 @@ void AofRewriteTopk(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   size_t metaBytes = TopkComputeMetaSize(*sketch);
   auto* metaBuf = static_cast<char*>(RMAlloc(metaBytes));
   if (!metaBuf) {
-    RedisModule_LogIOError(aof, "warning",
+    ValkeyModule_LogIOError(aof, "warning",
       "GeminiBloom: TopK AOF rewrite meta allocation failure, key omitted");
     return;
   }
   TopkSerializeMeta(*sketch, metaBuf);
-  RedisModule_EmitAOF(aof, "TOPK.LOADCHUNK", "slb", key, (long long)0, metaBuf, metaBytes);
+  ValkeyModule_EmitAOF(aof, "TOPK.LOADCHUNK", "slb", key, (long long)0, metaBuf, metaBytes);
   RMFree(metaBuf);
 
   const char* raw = reinterpret_cast<const char*>(sketch->GetCellArray());
   uint64_t totalBytes = sketch->GetCellDataSize();
   for (uint64_t off = 0; off < totalBytes; off += kTopkAofChunkBytes) {
     size_t sliceLen = static_cast<size_t>(std::min<uint64_t>(kTopkAofChunkBytes, totalBytes - off));
-    RedisModule_EmitAOF(aof, "TOPK.LOADCHUNK", "slb", key, static_cast<long long>(off + 1),
+    ValkeyModule_EmitAOF(aof, "TOPK.LOADCHUNK", "slb", key, static_cast<long long>(off + 1),
                         raw + off, sliceLen);
   }
 }
@@ -384,37 +384,37 @@ size_t TopkMemUsage(const void* value) {
   return size;
 }
 
-size_t TopkMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
+size_t TopkMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
   (void)ctx;
   (void)sample_size;
   return TopkMemUsage(value);
 }
 
-void DigestTopk(RedisModuleDigest* digest, void* value) {
+void DigestTopk(ValkeyModuleDigest* digest, void* value) {
   auto* sketch = static_cast<TopkSketch*>(value);
 
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->K()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Width()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Depth()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->K()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Width()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Depth()));
   double decay = sketch->Decay();
   uint64_t decayBits = 0;
   std::memcpy(&decayBits, &decay, sizeof(decayBits));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(decayBits));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->RngState()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumActive()));
-  RedisModule_DigestAddStringBuffer(digest,
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(decayBits));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->RngState()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->NumActive()));
+  ValkeyModule_DigestAddStringBuffer(digest,
     reinterpret_cast<const char*>(sketch->GetCellArray()), sketch->GetCellDataSize());
 
   const auto* entries = sketch->GetEntries();
   for (uint32_t i = 0; i < sketch->NumActive(); i++) {
-    RedisModule_DigestAddStringBuffer(digest, entries[i].name, entries[i].nameLen);
-    RedisModule_DigestAddLongLong(digest, static_cast<long long>(entries[i].count));
+    ValkeyModule_DigestAddStringBuffer(digest, entries[i].name, entries[i].nameLen);
+    ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(entries[i].count));
   }
 
-  RedisModule_DigestEndSequence(digest);
+  ValkeyModule_DigestEndSequence(digest);
 }
 
-void* CopyTopk2(RedisModuleKeyOptCtx* ctx, const void* value) {
+void* CopyTopk2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   (void)ctx;
   auto maybeCopy = static_cast<const TopkSketch*>(value)->Clone();
   if (!maybeCopy) return nullptr;
@@ -424,40 +424,40 @@ void* CopyTopk2(RedisModuleKeyOptCtx* ctx, const void* value) {
   return sketch;
 }
 
-size_t FreeEffortTopk2(RedisModuleKeyOptCtx* ctx, const void* value) {
+size_t FreeEffortTopk2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   (void)ctx;
   auto* sketch = static_cast<const TopkSketch*>(value);
   return 4 + sketch->NumActive();  // sketch + cells + entries + indexTable + per-entry names
 }
 
-int DefragTopk(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value) {
+int DefragTopk(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value) {
   (void)key;
   auto* sketch = static_cast<TopkSketch*>(*value);
 
-  if (auto* relocated = static_cast<TopkSketch*>(RedisModule_DefragAlloc(ctx, sketch))) {
+  if (auto* relocated = static_cast<TopkSketch*>(ValkeyModule_DefragAlloc(ctx, sketch))) {
     sketch = relocated;
     *value = sketch;
   }
 
   if (auto* relocatedCells =
-        static_cast<TopkSketch::Cell*>(RedisModule_DefragAlloc(ctx, sketch->GetCellArray()))) {
+        static_cast<TopkSketch::Cell*>(ValkeyModule_DefragAlloc(ctx, sketch->GetCellArray()))) {
     sketch->AdoptCellArray(relocatedCells);
   }
 
   if (auto* relocatedEntries =
-        static_cast<TopkSketch::Entry*>(RedisModule_DefragAlloc(ctx, sketch->GetEntries()))) {
+        static_cast<TopkSketch::Entry*>(ValkeyModule_DefragAlloc(ctx, sketch->GetEntries()))) {
     sketch->AdoptEntryArray(relocatedEntries);
   }
 
   if (auto* relocatedIndex =
-        static_cast<uint32_t*>(RedisModule_DefragAlloc(ctx, sketch->GetIndexTable()))) {
+        static_cast<uint32_t*>(ValkeyModule_DefragAlloc(ctx, sketch->GetIndexTable()))) {
     sketch->AdoptIndexTable(relocatedIndex);
   }
 
   auto* entries = sketch->GetEntries();
   for (uint32_t i = 0; i < sketch->NumActive(); i++) {
     if (entries[i].name) {
-      if (auto* relocatedName = static_cast<char*>(RedisModule_DefragAlloc(ctx, entries[i].name))) {
+      if (auto* relocatedName = static_cast<char*>(ValkeyModule_DefragAlloc(ctx, entries[i].name))) {
         entries[i].name = relocatedName;
       }
     }

@@ -91,7 +91,7 @@ class RoaringBitmap {
   void Scan(uint64_t cursor, uint64_t count, uint64_t min_val, uint64_t max_val,
             std::vector<uint64_t>* out, uint64_t* next_cursor) const;
 
-  // Optimization, stats & RedisModule helpers
+  // Optimization, stats & ValkeyModule helpers
   bool Optimize();
   size_t MemoryUsage(bool self_heap_allocated = false) const;
   size_t FreeEffort() const;

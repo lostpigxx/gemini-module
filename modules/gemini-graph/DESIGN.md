@@ -2,11 +2,11 @@
 
 ## 1. 概述
 
-`gemini-graph`（`gemini_graph.so`，模块名 `GeminiGraph`，RDB 类型 `GmGraph--`）是面向 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）** 的 Clean-room C++20 内存属性图模块。它采用标准 Redis 原语路线（18 条 `G.*` 命令），与 `gemini-search` 保持 0% 代码重叠，专注 AI Agent 记忆与 GraphRAG 所需的拓扑存储、Bi-Temporal 时序演进、多跳子图提取与 Personalized PageRank 排序。
+`gemini-graph`（`gemini_graph.so`，模块名 `GeminiGraph`，RDB 类型 `GmGraph--`）是面向 **Valkey 9.1+（9.1.1+）** 的 Clean-room C++20 内存属性图模块。它采用标准 Redis 原语路线（18 条 `G.*` 命令），与 `gemini-search` 保持 0% 代码重叠，专注 AI Agent 记忆与 GraphRAG 所需的拓扑存储、Bi-Temporal 时序演进、多跳子图提取与 Personalized PageRank 排序。
 
 ## 2. 源码结构与跨平台隔离
 
-| 文件 | 职责 | 是否包含 `redismodule.h` |
+| 文件 | 职责 | 是否包含 `valkeymodule.h` |
 |---|---|---|
 | `rm_alloc.h` | `RedisModule_Alloc` / `std::malloc` 测试桩及 `RmAllocator<T>` | 仅非测试构建 |
 | `graph_types.h` | `NodeId`/`EdgeId`/`SymId`、`TemporalSpan`、`AdjEntry`（16B）、`TimeFilter`、`GraphErr` | 否 |
@@ -17,7 +17,7 @@
 | `graph_codec.h/.cc` | `GMGR` v1 紧凑二进制编解码器、64 KB 分块与表示无关 Canonical 128-bit Digest | 否 |
 | `graph_type.h/.cc` | `GmGraph--` RDB / AOF / `mem_usage2` / `copy2` / `free_effort2` / `digest` 回调。已注册的 `defrag` 直接返回，不移动图对象。 | 是 |
 | `graph_commands.h/.cc` | 18 条 `G.*` 命令、`*` 时间戳确定性复制、`KeySpecs` 与 ACL | 是 |
-| `redis_graph_module.cc` | `RedisModule_OnLoad` + `ValkeyModule_OnLoad` 双入口、`CONFIG` 与 `INFO GeminiGraph` | 是 |
+| `redis_graph_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG` 与 `INFO GeminiGraph` | 是 |
 
 ## 3. 核心设计要点
 

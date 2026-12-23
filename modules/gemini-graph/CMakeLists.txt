@@ -19,7 +19,7 @@ target_include_directories(gemini_graph PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(gemini_graph PRIVATE redis_module_api)
+target_link_libraries(gemini_graph PRIVATE valkey_module_api)
 
 target_compile_options(gemini_graph PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions
@@ -59,9 +59,9 @@ if(GTest_FOUND)
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   endforeach()
 
-  # Scope graph_type.cc and redis_module_api strictly to graph_rdb_test (cross-platform GNU ld hygiene)
+  # Scope graph_type.cc and valkey_module_api strictly to graph_rdb_test (cross-platform GNU ld hygiene)
   add_executable(graph_rdb_test EXCLUDE_FROM_ALL tests/graph_rdb_test.cc src/graph_type.cc)
-  target_link_libraries(graph_rdb_test PRIVATE graph_core_test_lib redis_module_api GTest::gtest_main)
+  target_link_libraries(graph_rdb_test PRIVATE graph_core_test_lib valkey_module_api GTest::gtest_main)
   gemini_register_test(graph_rdb_test)
   target_compile_options(graph_rdb_test PRIVATE -Wall -Wextra -Wpedantic)
 

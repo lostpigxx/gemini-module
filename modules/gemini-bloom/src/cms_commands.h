@@ -1,17 +1,17 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _CMS_COMMANDS_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _CMS_COMMANDS_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _CMS_COMMANDS_API_DEFINED
 #endif
 
-int RegisterCmsCommands(RedisModuleCtx* ctx);
+int RegisterCmsCommands(ValkeyModuleCtx* ctx);

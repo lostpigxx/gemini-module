@@ -9,7 +9,7 @@
 
 namespace gemini_ratelimit {
 
-RedisModuleType* RateLimitModuleType = nullptr;
+ValkeyModuleType* RateLimitModuleType = nullptr;
 
 RateLimitModuleConfig& GetRateLimitConfig() {
   static RateLimitModuleConfig cfg;
@@ -21,12 +21,13 @@ RateLimitModuleMetrics& GetRateLimitMetrics() {
   return metrics;
 }
 
-LimiterLimits SnapshotLimiterLimits(RedisModuleCtx* ctx) {
+LimiterLimits SnapshotLimiterLimits(ValkeyModuleCtx* ctx) {
   const auto& cfg = GetRateLimitConfig();
   LimiterLimits lim;
   // Replay writes admitted by the original primary, retaining the module's hard bounds.
-  const int flags = RedisModule_GetContextFlags(ctx);
-  const bool replay = flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING);
+  const int flags = ValkeyModule_GetContextFlags(ctx);
+  const bool replay = (flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED | VALKEYMODULE_CTX_FLAGS_LOADING |
+                                VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
   lim.max_rules = replay ? kMaxRulesPerKey : cfg.max_rules_per_key.load(std::memory_order_relaxed);
   lim.max_leases = replay ? kMaxLeasesPerKey : cfg.max_leases_per_key.load(std::memory_order_relaxed);
   lim.default_lease_ttl_ms = cfg.default_lease_ttl_ms.load(std::memory_order_relaxed);
@@ -35,29 +36,29 @@ LimiterLimits SnapshotLimiterLimits(RedisModuleCtx* ctx) {
 
 namespace {
 
-bool HasIoError(RedisModuleIO* rdb) { return RedisModule_IsIOError && RedisModule_IsIOError(rdb) != 0; }
+bool HasIoError(ValkeyModuleIO* rdb) { return ValkeyModule_IsIOError && ValkeyModule_IsIOError(rdb) != 0; }
 
 }  // namespace
 
-void RdbSaveRateLimit(RedisModuleIO* rdb, void* value) {
+void RdbSaveRateLimit(ValkeyModuleIO* rdb, void* value) {
   const auto* lim = static_cast<const QuotaLimiter*>(value);
   std::string encoded;
   EncodeLimiter(*lim, &encoded);
-  RedisModule_SaveStringBuffer(rdb, encoded.data(), encoded.size());
+  ValkeyModule_SaveStringBuffer(rdb, encoded.data(), encoded.size());
 }
 
-void* RdbLoadRateLimit(RedisModuleIO* rdb, int encver) {
+void* RdbLoadRateLimit(ValkeyModuleIO* rdb, int encver) {
   if (encver != kRateLimitRdbEncVer) return nullptr;
   size_t len = 0;
-  char* buf = RedisModule_LoadStringBuffer(rdb, &len);
+  char* buf = ValkeyModule_LoadStringBuffer(rdb, &len);
   if (!buf || HasIoError(rdb)) {
-    if (buf) RedisModule_Free(buf);
+    if (buf) ValkeyModule_Free(buf);
     return nullptr;
   }
 
   void* raw = RMAlloc(sizeof(QuotaLimiter));
   if (!raw) {
-    RedisModule_Free(buf);
+    ValkeyModule_Free(buf);
     return nullptr;
   }
   auto* lim = new (raw) QuotaLimiter();
@@ -65,16 +66,16 @@ void* RdbLoadRateLimit(RedisModuleIO* rdb, int encver) {
 #ifndef REDIS_RATELIMIT_TESTING
   // RDB callbacks have no calling client. Replica RESTOREs arrive here
   // without REPLICATED, so use the server role when replaying a primary.
-  const auto flags = RedisModule_GetContextFlags(nullptr);
+  const auto flags = ValkeyModule_GetContextFlags(nullptr);
   LimiterLimits limits;
-  if (!(flags & (REDISMODULE_CTX_FLAGS_LOADING | REDISMODULE_CTX_FLAGS_ASYNC_LOADING |
-                 REDISMODULE_CTX_FLAGS_SLAVE))) {
+  if (!(flags & (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_ASYNC_LOADING |
+                 VALKEYMODULE_CTX_FLAGS_REPLICA))) {
     limits = SnapshotLimiterLimits(nullptr);
     client_limits = &limits;
   }
 #endif
   RlErr err = DecodeLimiter(std::string_view(buf, len), lim, client_limits);
-  RedisModule_Free(buf);
+  ValkeyModule_Free(buf);
 
   if (err != RlErr::kOk) {
     lim->~QuotaLimiter();
@@ -86,10 +87,10 @@ void* RdbLoadRateLimit(RedisModuleIO* rdb, int encver) {
   return lim;
 }
 
-void AofRewriteRateLimit(RedisModuleIO* aof, RedisModuleString* key, void* value) {
+void AofRewriteRateLimit(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value) {
   const auto* lim = static_cast<const QuotaLimiter*>(value);
   EncodeLimiterChunks(*lim, [&](size_t idx, size_t total, std::string_view chunk) {
-    RedisModule_EmitAOF(aof, "RL.LOADCHUNK", "sllb", key, static_cast<long long>(idx), static_cast<long long>(total),
+    ValkeyModule_EmitAOF(aof, "RL.LOADCHUNK", "sllb", key, static_cast<long long>(idx), static_cast<long long>(total),
                         chunk.data(), chunk.size());
   });
 }
@@ -101,32 +102,32 @@ void FreeRateLimit(void* value) {
   RMFree(lim);
 }
 
-size_t RateLimitMemUsage2(RedisModuleKeyOptCtx* /*ctx*/, const void* value, size_t /*sample_size*/) {
+size_t RateLimitMemUsage2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value, size_t /*sample_size*/) {
   if (!value) return 0;
   return static_cast<const QuotaLimiter*>(value)->MemoryUsage();
 }
 
-void DigestRateLimit(RedisModuleDigest* md, void* value) {
+void DigestRateLimit(ValkeyModuleDigest* md, void* value) {
   if (!value) return;
   const auto* lim = static_cast<const QuotaLimiter*>(value);
   uint8_t digest[16];
   ComputeCanonicalDigest(*lim, digest);
-  RedisModule_DigestAddStringBuffer(md, reinterpret_cast<const char*>(digest), sizeof(digest));
-  RedisModule_DigestEndSequence(md);
+  ValkeyModule_DigestAddStringBuffer(md, reinterpret_cast<const char*>(digest), sizeof(digest));
+  ValkeyModule_DigestEndSequence(md);
 }
 
-void* CopyRateLimit2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
+void* CopyRateLimit2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   if (!value) return nullptr;
   return static_cast<const QuotaLimiter*>(value)->Clone();
 }
 
-size_t FreeEffortRateLimit2(RedisModuleKeyOptCtx* /*ctx*/, const void* value) {
+size_t FreeEffortRateLimit2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   if (!value) return 1;
   const auto* lim = static_cast<const QuotaLimiter*>(value);
   return lim->RuleCount() + lim->ActiveLeaseCount() + 1;
 }
 
-int DefragRateLimit(RedisModuleDefragCtx* /*ctx*/, RedisModuleString* /*key*/, void** /*value*/) {
+int DefragRateLimit(ValkeyModuleDefragCtx* /*ctx*/, ValkeyModuleString* /*key*/, void** /*value*/) {
   return 0;
 }
 

@@ -2,11 +2,11 @@
 
 ## 1. 概述
 
-`gemini-ratelimit`（`gemini_ratelimit.so`，模块名 `GeminiRateLimit`，RDB 类型 `GmRLimit-`）是面向 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）** 的 Clean-room C++20 复合限流与配额引擎模块，聚焦 AI Gateway 多维原子限流（RPM + TPM + 并发槽位）与 LLM 两阶段结算场景。
+`gemini-ratelimit`（`gemini_ratelimit.so`，模块名 `GeminiRateLimit`，RDB 类型 `GmRLimit-`）是面向 **Valkey 9.1+（9.1.1+）** 的 Clean-room C++20 复合限流与配额引擎模块，聚焦 AI Gateway 多维原子限流（RPM + TPM + 并发槽位）与 LLM 两阶段结算场景。
 
 ## 2. 源码结构与跨平台隔离
 
-| 文件 | 职责 | 是否包含 `redismodule.h` |
+| 文件 | 职责 | 是否包含 `valkeymodule.h` |
 | :--- | :--- | :--- |
 | `rm_alloc.h` | `RedisModule_Alloc` / `std::malloc` 测试桩及 `RmAllocator<T>` | 仅非测试构建 |
 | `rl_types.h` | `RuleType`、`RuleConfig`、`RuleState`、`LeaseRecord`、`AcquireResult`、`RlErr` | 否 |
@@ -14,7 +14,7 @@
 | `rl_codec.h/.cc` | `GMRL` v1 紧凑二进制编解码、64 KB 分块与表示无关 Canonical 128-bit Digest | 否 |
 | `rl_type.h/.cc` | `GmRLimit-` RDB / AOF / `mem_usage2` / `copy2` / `free_effort2` / `defrag` / `digest` 回调 | 是 |
 | `rl_commands.h/.cc` | 12 条 `RL.*` 命令、确定性 `NOW` 复制、`KeySpecs`，`RL.LOADCHUNK` 单独声明 `admin`，其余命令使用服务器按标志分配的分类 | 是 |
-| `redis_ratelimit_module.cc` | `RedisModule_OnLoad` + `ValkeyModule_OnLoad` 双入口、`CONFIG` 与 `INFO GeminiRateLimit` | 是 |
+| `redis_ratelimit_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG` 与 `INFO GeminiRateLimit` | 是 |
 
 ## 3. 核心设计要点
 

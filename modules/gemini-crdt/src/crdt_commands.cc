@@ -53,9 +53,9 @@ std::map<StageKey, ChunkStage>& Staging() {
 // Small helpers
 // ---------------------------------------------------------------------------
 
-std::string_view ArgView(RedisModuleString* s) {
+std::string_view ArgView(ValkeyModuleString* s) {
   size_t len = 0;
-  const char* ptr = RedisModule_StringPtrLen(s, &len);
+  const char* ptr = ValkeyModule_StringPtrLen(s, &len);
   return std::string_view(ptr, len);
 }
 
@@ -69,9 +69,9 @@ bool EqIgnoreCase(std::string_view a, std::string_view b) {
   return true;
 }
 
-bool ParseI64(RedisModuleString* s, int64_t* out) {
+bool ParseI64(ValkeyModuleString* s, int64_t* out) {
   long long v = 0;
-  if (RedisModule_StringToLongLong(s, &v) != REDISMODULE_OK) return false;
+  if (ValkeyModule_StringToLongLong(s, &v) != VALKEYMODULE_OK) return false;
   *out = static_cast<int64_t>(v);
   return true;
 }
@@ -85,135 +85,115 @@ void SplitDelta(int64_t d, bool negate, uint64_t* pos, uint64_t* neg) {
   *neg = negative ? mag : 0;
 }
 
-int ReplyInt128(RedisModuleCtx* ctx, Int128 v) {
-  if (FitsInt64(v)) return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(v));
+int ReplyInt128(ValkeyModuleCtx* ctx, Int128 v) {
+  if (FitsInt64(v)) return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(v));
   std::string s = Int128ToString(v);
-  if (RedisModule_ReplyWithBigNumber) return RedisModule_ReplyWithBigNumber(ctx, s.data(), s.size());
-  return RedisModule_ReplyWithStringBuffer(ctx, s.data(), s.size());
+  if (ValkeyModule_ReplyWithBigNumber) return ValkeyModule_ReplyWithBigNumber(ctx, s.data(), s.size());
+  return ValkeyModule_ReplyWithStringBuffer(ctx, s.data(), s.size());
 }
 
-int ReplyMapLen(RedisModuleCtx* ctx, size_t pairs) {
-  if (RedisModule_ReplyWithMap) return RedisModule_ReplyWithMap(ctx, static_cast<long>(pairs));
-  return RedisModule_ReplyWithArray(ctx, static_cast<long>(pairs * 2));
+int ReplyMapLen(ValkeyModuleCtx* ctx, size_t pairs) {
+  if (ValkeyModule_ReplyWithMap) return ValkeyModule_ReplyWithMap(ctx, static_cast<long>(pairs));
+  return ValkeyModule_ReplyWithArray(ctx, static_cast<long>(pairs * 2));
 }
 
-int ReplyNull(RedisModuleCtx* ctx) {
-  if (RedisModule_ReplyWithNull) return RedisModule_ReplyWithNull(ctx);
-  return RedisModule_ReplyWithNullArray(ctx);
+int ReplyNull(ValkeyModuleCtx* ctx) {
+  if (ValkeyModule_ReplyWithNull) return ValkeyModule_ReplyWithNull(ctx);
+  return ValkeyModule_ReplyWithNullArray(ctx);
 }
 
-int ReplyWrongCrdtType(RedisModuleCtx* ctx, CrdtType key_type) {
+int ReplyWrongCrdtType(ValkeyModuleCtx* ctx, CrdtType key_type) {
   std::string msg = "WRONGTYPE CRDT key holds a different CRDT type (";
   msg += CrdtTypeName(key_type);
   msg += ")";
-  return RedisModule_ReplyWithError(ctx, msg.c_str());
+  return ValkeyModule_ReplyWithError(ctx, msg.c_str());
 }
 
-int ReplyCrdtErr(RedisModuleCtx* ctx, CrdtErr e, CrdtType key_type) {
+int ReplyCrdtErr(ValkeyModuleCtx* ctx, CrdtErr e, CrdtType key_type) {
   switch (e) {
     case CrdtErr::kWrongType:
       return ReplyWrongCrdtType(ctx, key_type);
     case CrdtErr::kStale:
-      return RedisModule_ReplyWithError(ctx, kErrStale);
+      return ValkeyModule_ReplyWithError(ctx, kErrStale);
     case CrdtErr::kInvalidPayload:
-      return RedisModule_ReplyWithError(ctx, "ERR invalid CRDT payload");
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid CRDT payload");
     case CrdtErr::kUnsupportedVersion:
-      return RedisModule_ReplyWithError(ctx, "ERR unsupported CRDT encoding version");
+      return ValkeyModule_ReplyWithError(ctx, "ERR unsupported CRDT encoding version");
     case CrdtErr::kCounterOverflow:
-      return RedisModule_ReplyWithError(ctx, "ERR CRDT counter overflow");
+      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT counter overflow");
     case CrdtErr::kMemberTooLong:
-      return RedisModule_ReplyWithError(ctx, "ERR CRDT member or field too long");
+      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT member or field too long");
     case CrdtErr::kValueTooLong:
-      return RedisModule_ReplyWithError(ctx, "ERR CRDT value too long");
+      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT value too long");
     case CrdtErr::kNotCounter:
-      return RedisModule_ReplyWithError(ctx, "ERR CRDT map field is not a counter");
+      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT map field is not a counter");
     case CrdtErr::kWriterLimit:
-      return RedisModule_ReplyWithError(ctx, "ERR CRDT writer limit reached for this key");
+      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT writer limit reached for this key");
     case CrdtErr::kClockExhausted:
-      return RedisModule_ReplyWithError(ctx, "ERR CRDT clock exhausted");
+      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT clock exhausted");
     case CrdtErr::kOk:
       break;
   }
-  return RedisModule_ReplyWithError(ctx, "ERR internal CRDT error");
+  return ValkeyModule_ReplyWithError(ctx, "ERR internal CRDT error");
 }
-
-// Valkey 9 atomic slot migration context flag (valkeymodule.h, absent from Redis 7 redismodule.h).
-constexpr int kValkeyCtxFlagSlotImportClient = 1 << 25;
 
 uint16_t KeyHashSlot(std::string_view key) {
-  size_t s = key.find('{');
-  if (s != std::string_view::npos) {
-    size_t e = key.find('}', s + 1);
-    if (e != std::string_view::npos && e > s + 1) {
-      key = key.substr(s + 1, e - s - 1);
-    }
-  }
-  uint16_t crc = 0;
-  for (unsigned char c : key) {
-    crc ^= static_cast<uint16_t>(c) << 8;
-    for (int i = 0; i < 8; ++i) {
-      crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1) ^ 0x1021u) : static_cast<uint16_t>(crc << 1);
-    }
-  }
-  return static_cast<uint16_t>(crc & 0x3FFFu);
+  return static_cast<uint16_t>(ValkeyModule_ClusterKeySlotC(key.data(), key.size()));
 }
 
-int Flags(RedisModuleCtx* ctx) { return RedisModule_GetContextFlags ? RedisModule_GetContextFlags(ctx) : 0; }
-bool IsReplicaNode(int flags) { return (flags & REDISMODULE_CTX_FLAGS_SLAVE) != 0; }
+int Flags(ValkeyModuleCtx* ctx) { return ValkeyModule_GetContextFlags(ctx); }
+bool IsReplicaNode(int flags) { return (flags & VALKEYMODULE_CTX_FLAGS_REPLICA) != 0; }
 bool FromPrimaryOrLoading(int flags) {
-  return (flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING |
-                   kValkeyCtxFlagSlotImportClient)) != 0;
+  return (flags & (VALKEYMODULE_CTX_FLAGS_REPLICATED | VALKEYMODULE_CTX_FLAGS_LOADING |
+                   VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0;
 }
 // True when this command may make primary-only decisions (local events, tombstone collection).
 bool ActsAsPrimary(int flags) { return !IsReplicaNode(flags) && !FromPrimaryOrLoading(flags); }
 
-uint64_t NowMs() {
-  if (RedisModule_Milliseconds) return static_cast<uint64_t>(RedisModule_Milliseconds());
-  return 0;
-}
+uint64_t NowMs() { return static_cast<uint64_t>(ValkeyModule_Milliseconds()); }
 
 uint64_t RandomWid() {
   uint64_t v = 0;
-  RedisModule_GetRandomBytes(reinterpret_cast<unsigned char*>(&v), sizeof(v));
+  ValkeyModule_GetRandomBytes(reinterpret_cast<unsigned char*>(&v), sizeof(v));
   return v;
 }
 
 struct OpenedKey {
-  RedisModuleKey* key = nullptr;
+  ValkeyModuleKey* key = nullptr;
   CrdtObject* obj = nullptr;  // nullptr when the key does not exist
 };
 
 // Opens a key and checks that it holds a GmCRDT--- value. Replies with WRONGTYPE and returns false otherwise.
-bool OpenCrdtKey(RedisModuleCtx* ctx, RedisModuleString* name, int mode, OpenedKey* out) {
-  out->key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, name, mode));
-  int kt = RedisModule_KeyType(out->key);
-  if (kt == REDISMODULE_KEYTYPE_EMPTY) return true;
-  if (kt != REDISMODULE_KEYTYPE_MODULE || RedisModule_ModuleTypeGetType(out->key) != CrdtModuleType) {
-    RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+bool OpenCrdtKey(ValkeyModuleCtx* ctx, ValkeyModuleString* name, int mode, OpenedKey* out) {
+  out->key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, name, mode));
+  int kt = ValkeyModule_KeyType(out->key);
+  if (kt == VALKEYMODULE_KEYTYPE_EMPTY) return true;
+  if (kt != VALKEYMODULE_KEYTYPE_MODULE || ValkeyModule_ModuleTypeGetType(out->key) != CrdtModuleType) {
+    ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     return false;
   }
-  out->obj = static_cast<CrdtObject*>(RedisModule_ModuleTypeGetValue(out->key));
+  out->obj = static_cast<CrdtObject*>(ValkeyModule_ModuleTypeGetValue(out->key));
   return true;
 }
 
-bool BindingMatches(RedisModuleCtx* ctx, RedisModuleString* name, const CrdtObject* obj) {
-  return obj->binding == KeyBinding(RedisModule_GetSelectedDb(ctx), ArgView(name));
+bool BindingMatches(ValkeyModuleCtx* ctx, ValkeyModuleString* name, const CrdtObject* obj) {
+  return obj->binding == KeyBinding(ValkeyModule_GetSelectedDb(ctx), ArgView(name));
 }
 
-int ReplyBindingMismatch(RedisModuleCtx* ctx) {
+int ReplyBindingMismatch(ValkeyModuleCtx* ctx) {
   GetCrdtMetrics().key_binding_rejections.fetch_add(1, std::memory_order_relaxed);
-  return RedisModule_ReplyWithError(ctx, kErrKeyBinding);
+  return ValkeyModule_ReplyWithError(ctx, kErrKeyBinding);
 }
 
-void Notify(RedisModuleCtx* ctx, const char* event, RedisModuleString* key) {
-  RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_MODULE, event, key);
+void Notify(ValkeyModuleCtx* ctx, const char* event, ValkeyModuleString* key) {
+  ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_MODULE, event, key);
 }
 
-void RecordConflicts(RedisModuleCtx* ctx, uint64_t conflicts, RedisModuleString* key) {
+void RecordConflicts(ValkeyModuleCtx* ctx, uint64_t conflicts, ValkeyModuleString* key) {
   if (conflicts == 0) return;
   GetCrdtMetrics().dot_conflicts.fetch_add(conflicts, std::memory_order_relaxed);
   std::string_view k = ArgView(key);
-  RedisModule_Log(ctx, "warning", "GeminiCRDT: %llu dot conflict(s) while merging key '%.*s'",
+  ValkeyModule_Log(ctx, "warning", "GeminiCRDT: %llu dot conflict(s) while merging key '%.*s'",
                   static_cast<unsigned long long>(conflicts), static_cast<int>(k.size()), k.data());
 }
 
@@ -231,13 +211,13 @@ std::string FormatWriter(const WriterTable& t, uint32_t w) {
 // ---------------------------------------------------------------------------
 
 using LocalOp = std::function<CrdtErr(CrdtObject*, const LocalEnv&, Delta*, LocalResult*)>;
-using LocalReply = std::function<int(RedisModuleCtx*, const CrdtObject*, const LocalResult&)>;
+using LocalReply = std::function<int(ValkeyModuleCtx*, const CrdtObject*, const LocalResult&)>;
 
-size_t AutoCollect(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj, const std::string& site);
-size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj, const std::string& site);
+size_t AutoCollect(ValkeyModuleCtx* ctx, ValkeyModuleString* key, CrdtObject* obj, const std::string& site);
+size_t AutoCompact(ValkeyModuleCtx* ctx, ValkeyModuleString* key, CrdtObject* obj, const std::string& site);
 
-void SignalModified(RedisModuleCtx* ctx, RedisModuleString* key) {
-  if (RedisModule_SignalModifiedKey) RedisModule_SignalModifiedKey(ctx, key);
+void SignalModified(ValkeyModuleCtx* ctx, ValkeyModuleString* key) {
+  if (ValkeyModule_SignalModifiedKey) ValkeyModule_SignalModifiedKey(ctx, key);
 }
 
 // Synchronizes a live object's RecoveryObligation with CrdtProcessState::pending_recovery_
@@ -276,7 +256,7 @@ bool NeedsBaselineRecovery(CrdtObject* obj, std::string_view site) { return Sync
 
 // Watermark protection: caps tombstone growth during partitions by folding the oldest tombstones
 // into gc_floor and replicating the floor explicitly (design 5.4).
-size_t CompactTombstonesToCap(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj) {
+size_t CompactTombstonesToCap(ValkeyModuleCtx* ctx, ValkeyModuleString* key, CrdtObject* obj) {
   uint64_t cap = GetCrdtConfig().max_tombstones.load(std::memory_order_relaxed);
   if (cap == 0 || obj->tombstones.size() <= cap) return 0;
   CausalContext eff;
@@ -285,7 +265,7 @@ size_t CompactTombstonesToCap(RedisModuleCtx* ctx, RedisModuleString* key, CrdtO
   if (!changed) return 0;
   std::string enc;
   EncodeContext(obj->tables, eff, &enc);
-  RedisModule_Replicate(ctx, "CRDT.GC", "scb", key, "FLOOR", enc.data(), enc.size());
+  ValkeyModule_Replicate(ctx, "CRDT.GC", "scb", key, "FLOOR", enc.data(), enc.size());
   SignalModified(ctx, key);
   auto& m = GetCrdtMetrics();
   m.tombstones_collected.fetch_add(removed, std::memory_order_relaxed);
@@ -296,15 +276,15 @@ size_t CompactTombstonesToCap(RedisModuleCtx* ctx, RedisModuleString* key, CrdtO
 
 // Common path of every local write command (design 8.2): role, site-id, key binding, writer,
 // event delta applied through Merge, replicated as CRDT.MERGE key delta.
-int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, bool create_if_missing,
+int RunLocalWrite(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, CrdtType type, bool create_if_missing,
                   const char* event, const LocalOp& op, const LocalReply& reply) {
   int flags = Flags(ctx);
-  if (IsReplicaNode(flags)) return RedisModule_ReplyWithError(ctx, kErrReadonly);
+  if (IsReplicaNode(flags)) return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
   const std::string& site = GetCrdtConfig().site_id;
-  if (site.empty()) return RedisModule_ReplyWithError(ctx, kErrNoSite);
+  if (site.empty()) return ValkeyModule_ReplyWithError(ctx, kErrNoSite);
 
   OpenedKey k;
-  if (!OpenCrdtKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE, &k)) return REDISMODULE_OK;
+  if (!OpenCrdtKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &k)) return VALKEYMODULE_OK;
   if (k.obj) {
     if (type != CrdtType::kNone && k.obj->type != type) return ReplyWrongCrdtType(ctx, k.obj->type);
     if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
@@ -318,8 +298,8 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
   CrdtObject* obj = k.obj;
   if (!obj) {
     obj = NewCrdtObject(type);
-    if (!obj) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
-    obj->binding = KeyBinding(RedisModule_GetSelectedDb(ctx), ArgView(argv[1]));
+    if (!obj) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
+    obj->binding = KeyBinding(ValkeyModule_GetSelectedDb(ctx), ArgView(argv[1]));
     created = true;
   }
 
@@ -353,13 +333,13 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
     return reply(ctx, obj, res);
   }
   if (created) {
-    RedisModule_ModuleTypeSetValue(k.key, CrdtModuleType, obj);
+    ValkeyModule_ModuleTypeSetValue(k.key, CrdtModuleType, obj);
     if (obj->recovery.Active()) ps.SetPendingRecovery(obj->binding, obj->write_gen, obj->recovery);
   }
   SignalModified(ctx, argv[1]);
   std::string enc;
   EncodeDelta(delta, &enc);
-  RedisModule_Replicate(ctx, "CRDT.MERGE", "sb", argv[1], enc.data(), enc.size());
+  ValkeyModule_Replicate(ctx, "CRDT.MERGE", "sb", argv[1], enc.data(), enc.size());
   Notify(ctx, event, argv[1]);
   if (ActsAsPrimary(flags)) {
     CompactTombstonesToCap(ctx, argv[1], obj);
@@ -372,19 +352,19 @@ int RunLocalWrite(RedisModuleCtx* ctx, RedisModuleString** argv, CrdtType type, 
   return reply(ctx, obj, res);
 }
 
-int ReplyCount(RedisModuleCtx* ctx, const CrdtObject*, const LocalResult& r) {
-  return RedisModule_ReplyWithLongLong(ctx, r.count);
+int ReplyCount(ValkeyModuleCtx* ctx, const CrdtObject*, const LocalResult& r) {
+  return ValkeyModule_ReplyWithLongLong(ctx, r.count);
 }
 
-int ReplyValue(RedisModuleCtx* ctx, const CrdtObject*, const LocalResult& r) { return ReplyInt128(ctx, r.value); }
+int ReplyValue(ValkeyModuleCtx* ctx, const CrdtObject*, const LocalResult& r) { return ReplyInt128(ctx, r.value); }
 
-int ReplyOk(RedisModuleCtx* ctx, const CrdtObject*, const LocalResult&) {
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+int ReplyOk(ValkeyModuleCtx* ctx, const CrdtObject*, const LocalResult&) {
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // Opens a key for reading and checks its CRDT type. Returns false after replying (error or nil).
-bool OpenForRead(RedisModuleCtx* ctx, RedisModuleString* name, CrdtType type, OpenedKey* k) {
-  if (!OpenCrdtKey(ctx, name, REDISMODULE_READ, k)) return false;
+bool OpenForRead(ValkeyModuleCtx* ctx, ValkeyModuleString* name, CrdtType type, OpenedKey* k) {
+  if (!OpenCrdtKey(ctx, name, VALKEYMODULE_READ, k)) return false;
   if (k->obj && type != CrdtType::kNone && k->obj->type != type) {
     ReplyWrongCrdtType(ctx, k->obj->type);
     return false;
@@ -392,10 +372,10 @@ bool OpenForRead(RedisModuleCtx* ctx, RedisModuleString* name, CrdtType type, Op
   return true;
 }
 
-bool CheckMemberArgs(RedisModuleCtx* ctx, RedisModuleString** argv, int from, int argc, int step) {
+bool CheckMemberArgs(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int from, int argc, int step) {
   for (int i = from; i < argc; i += step) {
     if (ArgView(argv[i]).size() > kMaxMemberLen) {
-      RedisModule_ReplyWithError(ctx, "ERR CRDT member or field too long");
+      ValkeyModule_ReplyWithError(ctx, "ERR CRDT member or field too long");
       return false;
     }
   }
@@ -406,11 +386,11 @@ bool CheckMemberArgs(RedisModuleCtx* ctx, RedisModuleString** argv, int from, in
 // Counter
 // ---------------------------------------------------------------------------
 
-int CounterIncrImpl(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, bool negate, const char* event) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 3) return RedisModule_WrongArity(ctx);
+int CounterIncrImpl(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc, bool negate, const char* event) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 3) return ValkeyModule_WrongArity(ctx);
   int64_t d = 0;
-  if (!ParseI64(argv[2], &d)) return RedisModule_ReplyWithError(ctx, kErrNotInteger);
+  if (!ParseI64(argv[2], &d)) return ValkeyModule_ReplyWithError(ctx, kErrNotInteger);
   uint64_t pos = 0, neg = 0;
   SplitDelta(d, negate, &pos, &neg);
   return RunLocalWrite(
@@ -421,19 +401,19 @@ int CounterIncrImpl(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, boo
       ReplyValue);
 }
 
-int CmdCounterIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+int CmdCounterIncrBy(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return CounterIncrImpl(ctx, argv, argc, false, "crdt.counter.incrby");
 }
 
-int CmdCounterDecrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+int CmdCounterDecrBy(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return CounterIncrImpl(ctx, argv, argc, true, "crdt.counter.decrby");
 }
 
-int CmdCounterGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 2) return RedisModule_WrongArity(ctx);
+int CmdCounterGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kCounter, &k)) return REDISMODULE_OK;
+  if (!OpenForRead(ctx, argv[1], CrdtType::kCounter, &k)) return VALKEYMODULE_OK;
   if (!k.obj) return ReplyNull(ctx);
   return ReplyInt128(ctx, k.obj->CounterValue());
 }
@@ -442,16 +422,16 @@ int CmdCounterGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // Set
 // ---------------------------------------------------------------------------
 
-std::vector<std::string_view> ArgsFrom(RedisModuleString** argv, int from, int argc) {
+std::vector<std::string_view> ArgsFrom(ValkeyModuleString** argv, int from, int argc) {
   std::vector<std::string_view> v;
   for (int i = from; i < argc; ++i) v.push_back(ArgView(argv[i]));
   return v;
 }
 
-int CmdSetAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  if (!CheckMemberArgs(ctx, argv, 2, argc, 1)) return REDISMODULE_OK;
+int CmdSetAdd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  if (!CheckMemberArgs(ctx, argv, 2, argc, 1)) return VALKEYMODULE_OK;
   std::vector<std::string_view> members = ArgsFrom(argv, 2, argc);
   return RunLocalWrite(
       ctx, argv, CrdtType::kSet, true, "crdt.set.add",
@@ -461,10 +441,10 @@ int CmdSetAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       ReplyCount);
 }
 
-int CmdSetRem(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  if (!CheckMemberArgs(ctx, argv, 2, argc, 1)) return REDISMODULE_OK;
+int CmdSetRem(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  if (!CheckMemberArgs(ctx, argv, 2, argc, 1)) return VALKEYMODULE_OK;
   std::vector<std::string_view> members = ArgsFrom(argv, 2, argc);
   return RunLocalWrite(
       ctx, argv, CrdtType::kSet, false, "crdt.set.rem",
@@ -474,45 +454,45 @@ int CmdSetRem(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       ReplyCount);
 }
 
-int CmdSetMembers(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 2) return RedisModule_WrongArity(ctx);
+int CmdSetMembers(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kSet, &k)) return REDISMODULE_OK;
-  if (!k.obj) return RedisModule_ReplyWithArray(ctx, 0);
+  if (!OpenForRead(ctx, argv[1], CrdtType::kSet, &k)) return VALKEYMODULE_OK;
+  if (!k.obj) return ValkeyModule_ReplyWithArray(ctx, 0);
   const SetState* s = k.obj->Set();
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(s->members.size()));
-  for (const auto& [member, dots] : s->members) RedisModule_ReplyWithStringBuffer(ctx, member.data(), member.size());
-  return REDISMODULE_OK;
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(s->members.size()));
+  for (const auto& [member, dots] : s->members) ValkeyModule_ReplyWithStringBuffer(ctx, member.data(), member.size());
+  return VALKEYMODULE_OK;
 }
 
-int CmdSetIsMember(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 3) return RedisModule_WrongArity(ctx);
+int CmdSetIsMember(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 3) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kSet, &k)) return REDISMODULE_OK;
-  if (!k.obj) return RedisModule_ReplyWithLongLong(ctx, 0);
-  return RedisModule_ReplyWithLongLong(ctx, k.obj->Set()->members.count(ArgView(argv[2])) ? 1 : 0);
+  if (!OpenForRead(ctx, argv[1], CrdtType::kSet, &k)) return VALKEYMODULE_OK;
+  if (!k.obj) return ValkeyModule_ReplyWithLongLong(ctx, 0);
+  return ValkeyModule_ReplyWithLongLong(ctx, k.obj->Set()->members.count(ArgView(argv[2])) ? 1 : 0);
 }
 
-int CmdSetCard(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 2) return RedisModule_WrongArity(ctx);
+int CmdSetCard(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kSet, &k)) return REDISMODULE_OK;
-  if (!k.obj) return RedisModule_ReplyWithLongLong(ctx, 0);
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(k.obj->SetCard()));
+  if (!OpenForRead(ctx, argv[1], CrdtType::kSet, &k)) return VALKEYMODULE_OK;
+  if (!k.obj) return ValkeyModule_ReplyWithLongLong(ctx, 0);
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(k.obj->SetCard()));
 }
 
 // ---------------------------------------------------------------------------
 // Registers
 // ---------------------------------------------------------------------------
 
-int RegSetImpl(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, CrdtType type, const char* event) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 3) return RedisModule_WrongArity(ctx);
+int RegSetImpl(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc, CrdtType type, const char* event) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 3) return ValkeyModule_WrongArity(ctx);
   std::string_view value = ArgView(argv[2]);
-  if (value.size() > kMaxValueLen) return RedisModule_ReplyWithError(ctx, "ERR CRDT value too long");
+  if (value.size() > kMaxValueLen) return ValkeyModule_ReplyWithError(ctx, "ERR CRDT value too long");
   return RunLocalWrite(
       ctx, argv, type, true, event,
       [&](CrdtObject* o, const LocalEnv& env, Delta* delta, LocalResult* res) {
@@ -521,51 +501,51 @@ int RegSetImpl(RedisModuleCtx* ctx, RedisModuleString** argv, int argc, CrdtType
       ReplyOk);
 }
 
-int CmdLwwSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+int CmdLwwSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return RegSetImpl(ctx, argv, argc, CrdtType::kLww, "crdt.lww.set");
 }
 
-int CmdMvRegSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
+int CmdMvRegSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return RegSetImpl(ctx, argv, argc, CrdtType::kMvReg, "crdt.mvreg.set");
 }
 
-int CmdLwwGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 2) return RedisModule_WrongArity(ctx);
+int CmdLwwGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kLww, &k)) return REDISMODULE_OK;
+  if (!OpenForRead(ctx, argv[1], CrdtType::kLww, &k)) return VALKEYMODULE_OK;
   std::string_view v;
   if (!k.obj || !k.obj->LwwValue(&v)) return ReplyNull(ctx);
-  return RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+  return ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
 }
 
-int CmdMvRegGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 2) return RedisModule_WrongArity(ctx);
+int CmdMvRegGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kMvReg, &k)) return REDISMODULE_OK;
-  if (!k.obj) return RedisModule_ReplyWithArray(ctx, 0);
+  if (!OpenForRead(ctx, argv[1], CrdtType::kMvReg, &k)) return VALKEYMODULE_OK;
+  if (!k.obj) return ValkeyModule_ReplyWithArray(ctx, 0);
   std::vector<std::string_view> vals;
   k.obj->MvValues(&vals);
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(vals.size()));
-  for (auto v : vals) RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
-  return REDISMODULE_OK;
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(vals.size()));
+  for (auto v : vals) ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+  return VALKEYMODULE_OK;
 }
 
 // ---------------------------------------------------------------------------
 // Map
 // ---------------------------------------------------------------------------
 
-int CmdMapSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
+int CmdMapSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
   if (argc < 4 || (argc - 2) % 2 != 0) {
-    return RedisModule_ReplyWithError(ctx, "ERR wrong number of arguments for 'crdt.map.set' command");
+    return ValkeyModule_ReplyWithError(ctx, "ERR wrong number of arguments for 'crdt.map.set' command");
   }
-  if (!CheckMemberArgs(ctx, argv, 2, argc, 2)) return REDISMODULE_OK;
+  if (!CheckMemberArgs(ctx, argv, 2, argc, 2)) return VALKEYMODULE_OK;
   std::vector<std::pair<std::string_view, std::string_view>> fv;
   for (int i = 2; i + 1 < argc; i += 2) {
     std::string_view v = ArgView(argv[i + 1]);
-    if (v.size() > kMaxValueLen) return RedisModule_ReplyWithError(ctx, "ERR CRDT value too long");
+    if (v.size() > kMaxValueLen) return ValkeyModule_ReplyWithError(ctx, "ERR CRDT value too long");
     fv.emplace_back(ArgView(argv[i]), v);
   }
   return RunLocalWrite(
@@ -576,10 +556,10 @@ int CmdMapSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       ReplyCount);
 }
 
-int CmdMapDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  if (!CheckMemberArgs(ctx, argv, 2, argc, 1)) return REDISMODULE_OK;
+int CmdMapDel(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  if (!CheckMemberArgs(ctx, argv, 2, argc, 1)) return VALKEYMODULE_OK;
   std::vector<std::string_view> fields = ArgsFrom(argv, 2, argc);
   return RunLocalWrite(
       ctx, argv, CrdtType::kMap, false, "crdt.map.del",
@@ -589,12 +569,12 @@ int CmdMapDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       ReplyCount);
 }
 
-int CmdMapIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 4) return RedisModule_WrongArity(ctx);
-  if (!CheckMemberArgs(ctx, argv, 2, 3, 1)) return REDISMODULE_OK;
+int CmdMapIncrBy(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 4) return ValkeyModule_WrongArity(ctx);
+  if (!CheckMemberArgs(ctx, argv, 2, 3, 1)) return VALKEYMODULE_OK;
   int64_t d = 0;
-  if (!ParseI64(argv[3], &d)) return RedisModule_ReplyWithError(ctx, kErrNotInteger);
+  if (!ParseI64(argv[3], &d)) return ValkeyModule_ReplyWithError(ctx, kErrNotInteger);
   uint64_t pos = 0, neg = 0;
   SplitDelta(d, false, &pos, &neg);
   std::string_view field = ArgView(argv[2]);
@@ -606,47 +586,47 @@ int CmdMapIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       ReplyValue);
 }
 
-int CmdMapGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 3) return RedisModule_WrongArity(ctx);
+int CmdMapGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 3) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kMap, &k)) return REDISMODULE_OK;
+  if (!OpenForRead(ctx, argv[1], CrdtType::kMap, &k)) return VALKEYMODULE_OK;
   std::string v;
   if (!k.obj || !k.obj->MapFieldValue(ArgView(argv[2]), &v)) return ReplyNull(ctx);
-  return RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+  return ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
 }
 
-int CmdMapGetAll(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 2) return RedisModule_WrongArity(ctx);
+int CmdMapGetAll(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kMap, &k)) return REDISMODULE_OK;
+  if (!OpenForRead(ctx, argv[1], CrdtType::kMap, &k)) return VALKEYMODULE_OK;
   std::vector<std::pair<std::string_view, std::string>> all;
   if (k.obj) k.obj->MapVisible(&all);
   ReplyMapLen(ctx, all.size());
   for (const auto& [f, v] : all) {
-    RedisModule_ReplyWithStringBuffer(ctx, f.data(), f.size());
-    RedisModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, f.data(), f.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int CmdMapLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 2) return RedisModule_WrongArity(ctx);
+int CmdMapLen(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kMap, &k)) return REDISMODULE_OK;
-  if (!k.obj) return RedisModule_ReplyWithLongLong(ctx, 0);
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(k.obj->MapVisibleCount()));
+  if (!OpenForRead(ctx, argv[1], CrdtType::kMap, &k)) return VALKEYMODULE_OK;
+  if (!k.obj) return ValkeyModule_ReplyWithLongLong(ctx, 0);
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(k.obj->MapVisibleCount()));
 }
 
 // ---------------------------------------------------------------------------
 // CRDT.CLEAR
 // ---------------------------------------------------------------------------
 
-int CmdClear(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 2) return RedisModule_WrongArity(ctx);
+int CmdClear(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
   return RunLocalWrite(
       ctx, argv, CrdtType::kNone, false, "crdt.clear",
       [&](CrdtObject* o, const LocalEnv& env, Delta* delta, LocalResult* res) { return o->Clear(env, delta, res); },
@@ -657,34 +637,34 @@ int CmdClear(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // Sync commands
 // ---------------------------------------------------------------------------
 
-int CmdContext(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 2) return RedisModule_WrongArity(ctx);
+int CmdContext(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kNone, &k)) return REDISMODULE_OK;
+  if (!OpenForRead(ctx, argv[1], CrdtType::kNone, &k)) return VALKEYMODULE_OK;
   if (!k.obj) return ReplyNull(ctx);
   if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
   std::string enc;
   EncodeContext(k.obj->tables, k.obj->ctx, &enc, k.obj->write_gen, k.obj->folded_gen);
-  return RedisModule_ReplyWithStringBuffer(ctx, enc.data(), enc.size());
+  return ValkeyModule_ReplyWithStringBuffer(ctx, enc.data(), enc.size());
 }
 
-int CmdDelta(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
+int CmdDelta(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
   if (argc != 2 && argc != 4) {
-    if (argc < 2) return RedisModule_WrongArity(ctx);
-    return RedisModule_ReplyWithError(ctx, kErrSyntax);
+    if (argc < 2) return ValkeyModule_WrongArity(ctx);
+    return ValkeyModule_ReplyWithError(ctx, kErrSyntax);
   }
   ContextMsg cq;
   bool has_cq = false;
   if (argc == 4) {
-    if (!EqIgnoreCase(ArgView(argv[2]), "CONTEXT")) return RedisModule_ReplyWithError(ctx, kErrSyntax);
+    if (!EqIgnoreCase(ArgView(argv[2]), "CONTEXT")) return ValkeyModule_ReplyWithError(ctx, kErrSyntax);
     CrdtErr e = DecodeContext(ArgView(argv[3]), &cq);
     if (e != CrdtErr::kOk) return ReplyCrdtErr(ctx, e, CrdtType::kNone);
     has_cq = true;
   }
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kNone, &k)) return REDISMODULE_OK;
+  if (!OpenForRead(ctx, argv[1], CrdtType::kNone, &k)) return VALKEYMODULE_OK;
   if (!k.obj) return ReplyNull(ctx);
   if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
   Delta delta;
@@ -698,11 +678,11 @@ int CmdDelta(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto& m = GetCrdtMetrics();
   m.deltas_served.fetch_add(1, std::memory_order_relaxed);
   if (delta.full) m.full_deltas_served.fetch_add(1, std::memory_order_relaxed);
-  return RedisModule_ReplyWithStringBuffer(ctx, enc.data(), enc.size());
+  return ValkeyModule_ReplyWithStringBuffer(ctx, enc.data(), enc.size());
 }
 
 // Collects tombstones up to the stable point and replicates the floor explicitly (design 5.3).
-size_t AutoCollect(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj, const std::string& site) {
+size_t AutoCollect(ValkeyModuleCtx* ctx, ValkeyModuleString* key, CrdtObject* obj, const std::string& site) {
   if (obj->tombstones.empty()) return 0;
   CausalContext stable = obj->StablePoint(site);
   if (stable.Empty() || !obj->HasTombstoneIn(stable)) return 0;
@@ -712,7 +692,7 @@ size_t AutoCollect(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj,
   if (!changed) return 0;
   std::string enc;
   EncodeContext(obj->tables, eff, &enc);
-  RedisModule_Replicate(ctx, "CRDT.GC", "scb", key, "FLOOR", enc.data(), enc.size());
+  ValkeyModule_Replicate(ctx, "CRDT.GC", "scb", key, "FLOOR", enc.data(), enc.size());
   SignalModified(ctx, key);
   GetCrdtMetrics().tombstones_collected.fetch_add(removed, std::memory_order_relaxed);
   Notify(ctx, "crdt.gc", key);
@@ -743,7 +723,7 @@ uint64_t MaxStableFoldTarget(const CrdtObject* obj, std::string_view site) {
 }
 
 // Drives safe Two-Phase Generation Folding (GMCD v2) automatically on primaries with known peers.
-size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj, const std::string& site) {
+size_t AutoCompact(ValkeyModuleCtx* ctx, ValkeyModuleString* key, CrdtObject* obj, const std::string& site) {
   uint64_t thresh = GetCrdtConfig().writer_compact_threshold.load(std::memory_order_relaxed);
   if (thresh == 0 || site.empty() || !obj->HasOtherPeer(site)) return 0;
   if (NeedsBaselineRecovery(obj, site)) return 0;
@@ -765,7 +745,7 @@ size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj,
     if (!needs_fold(false) || obj->folded_gen >= kMaxGeneration) return 0;
     uint64_t next_wg = obj->folded_gen + 1;
     if (obj->ApplyAdvance(next_wg)) {
-      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(next_wg));
+      ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(next_wg));
       SignalModified(ctx, key);
       Notify(ctx, "crdt.compact", key);
     }
@@ -776,7 +756,7 @@ size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj,
     if (!obj->GenerationStable(site, obj->folded_gen + 1, obj->folded_gen)) return 0;
     uint64_t next_wg = obj->folded_gen + 2;
     if (obj->ApplyAdvance(next_wg)) {
-      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(next_wg));
+      ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "ADVANCE", static_cast<long long>(next_wg));
       SignalModified(ctx, key);
       Notify(ctx, "crdt.compact", key);
     }
@@ -788,7 +768,7 @@ size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj,
   bool fold_changed = false;
   size_t rec = obj->FoldGeneration(target_fg, &fold_changed);
   if (!fold_changed) return 0;
-  RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "FOLD", static_cast<long long>(target_fg));
+  ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", key, "FOLD", static_cast<long long>(target_fg));
   SignalModified(ctx, key);
   auto& m = GetCrdtMetrics();
   m.writers_reclaimed.fetch_add(rec, std::memory_order_relaxed);
@@ -797,11 +777,11 @@ size_t AutoCompact(RedisModuleCtx* ctx, RedisModuleString* key, CrdtObject* obj,
   return rec;
 }
 
-int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 3) return RedisModule_WrongArity(ctx);
+int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 3) return ValkeyModule_WrongArity(ctx);
   int flags = Flags(ctx);
-  if (IsReplicaNode(flags) && !FromPrimaryOrLoading(flags)) return RedisModule_ReplyWithError(ctx, kErrReadonly);
+  if (IsReplicaNode(flags) && !FromPrimaryOrLoading(flags)) return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
 
   Delta delta;
   CrdtErr e = DecodeDelta(ArgView(argv[2]), &delta);
@@ -813,12 +793,12 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   OpenedKey k;
-  if (!OpenCrdtKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE, &k)) return REDISMODULE_OK;
+  if (!OpenCrdtKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &k)) return VALKEYMODULE_OK;
   if (k.obj) {
     if (k.obj->type != delta.st.type) return ReplyWrongCrdtType(ctx, k.obj->type);
     if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
   }
-  uint64_t key_binding = k.obj ? k.obj->binding : KeyBinding(RedisModule_GetSelectedDb(ctx), ArgView(argv[1]));
+  uint64_t key_binding = k.obj ? k.obj->binding : KeyBinding(ValkeyModule_GetSelectedDb(ctx), ArgView(argv[1]));
   auto& m = GetCrdtMetrics();
   CrdtProcessState& ps = GetCrdtProcessState();
   // Reject delayed pre-fold deltas on a locally deleted multi-site key before it has recovered the
@@ -833,14 +813,14 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (req_fg > 0 && (!k.obj || k.obj->folded_gen < req_fg) && delta.st.folded_gen < req_fg &&
         delta.st.write_gen <= req_fg) {
       m.stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
-      return RedisModule_ReplyWithError(ctx, kErrStale);
+      return ValkeyModule_ReplyWithError(ctx, kErrStale);
     }
   }
   bool created = false;
   CrdtObject* obj = k.obj;
   if (!obj) {
     obj = NewCrdtObject(CrdtType::kNone);
-    if (!obj) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
+    if (!obj) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
     obj->binding = key_binding;
     created = true;
   }
@@ -868,13 +848,13 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       obj = nullptr;
       changed = false;
     } else {
-      RedisModule_ModuleTypeSetValue(k.key, CrdtModuleType, obj);
+      ValkeyModule_ModuleTypeSetValue(k.key, CrdtModuleType, obj);
     }
   }
   if (changed) {
     SignalModified(ctx, argv[1]);
     m.merges_changed.fetch_add(1, std::memory_order_relaxed);
-    RedisModule_Replicate(ctx, "CRDT.MERGE", "ss", argv[1], argv[2]);
+    ValkeyModule_Replicate(ctx, "CRDT.MERGE", "ss", argv[1], argv[2]);
     if (stats.data_changed) Notify(ctx, "crdt.merge", argv[1]);
     const std::string& site = GetCrdtConfig().site_id;
     // Always sync/clear recovery obligations on primaries, replicas, and AOF replay alike so
@@ -896,36 +876,36 @@ int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     EncodeContext(WriterTable(), CausalContext(), &enc);
   }
   ReplyMapLen(ctx, 2);
-  RedisModule_ReplyWithSimpleString(ctx, "changed");
-  RedisModule_ReplyWithLongLong(ctx, changed ? 1 : 0);
-  RedisModule_ReplyWithSimpleString(ctx, "context");
-  return RedisModule_ReplyWithStringBuffer(ctx, enc.data(), enc.size());
+  ValkeyModule_ReplyWithSimpleString(ctx, "changed");
+  ValkeyModule_ReplyWithLongLong(ctx, changed ? 1 : 0);
+  ValkeyModule_ReplyWithSimpleString(ctx, "context");
+  return ValkeyModule_ReplyWithStringBuffer(ctx, enc.data(), enc.size());
 }
 
-int CmdGc(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
+int CmdGc(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
   if (argc != 2 && argc != 4) {
-    if (argc < 2) return RedisModule_WrongArity(ctx);
-    return RedisModule_ReplyWithError(ctx, kErrSyntax);
+    if (argc < 2) return ValkeyModule_WrongArity(ctx);
+    return ValkeyModule_ReplyWithError(ctx, kErrSyntax);
   }
   int flags = Flags(ctx);
   ContextMsg floor_msg;
   bool has_floor = false;
   if (argc == 4) {
-    if (!EqIgnoreCase(ArgView(argv[2]), "FLOOR")) return RedisModule_ReplyWithError(ctx, kErrSyntax);
+    if (!EqIgnoreCase(ArgView(argv[2]), "FLOOR")) return ValkeyModule_ReplyWithError(ctx, kErrSyntax);
     CrdtErr e = DecodeContext(ArgView(argv[3]), &floor_msg);
     if (e != CrdtErr::kOk) return ReplyCrdtErr(ctx, e, CrdtType::kNone);
     has_floor = true;
   }
   if (has_floor) {
-    if (IsReplicaNode(flags) && !FromPrimaryOrLoading(flags)) return RedisModule_ReplyWithError(ctx, kErrReadonly);
+    if (IsReplicaNode(flags) && !FromPrimaryOrLoading(flags)) return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
   } else {
-    if (IsReplicaNode(flags)) return RedisModule_ReplyWithError(ctx, kErrReadonly);
-    if (GetCrdtConfig().site_id.empty()) return RedisModule_ReplyWithError(ctx, kErrNoSite);
+    if (IsReplicaNode(flags)) return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
+    if (GetCrdtConfig().site_id.empty()) return ValkeyModule_ReplyWithError(ctx, kErrNoSite);
   }
   OpenedKey k;
-  if (!OpenCrdtKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE, &k)) return REDISMODULE_OK;
-  if (!k.obj) return RedisModule_ReplyWithLongLong(ctx, 0);
+  if (!OpenCrdtKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &k)) return VALKEYMODULE_OK;
+  if (!k.obj) return ValkeyModule_ReplyWithLongLong(ctx, 0);
   if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
   CrdtObject* obj = k.obj;
 
@@ -936,42 +916,42 @@ int CmdGc(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     floor = obj->StablePoint(GetCrdtConfig().site_id);
     if (!obj->HasTombstoneIn(floor)) floor.Clear();
   }
-  if (floor.Empty()) return RedisModule_ReplyWithLongLong(ctx, 0);
+  if (floor.Empty()) return ValkeyModule_ReplyWithLongLong(ctx, 0);
   CausalContext eff;
   bool changed = false;
   size_t removed = obj->ApplyFloor(floor, &eff, &changed);
   if (changed) {
     std::string enc;
     EncodeContext(obj->tables, eff, &enc);
-    RedisModule_Replicate(ctx, "CRDT.GC", "scb", argv[1], "FLOOR", enc.data(), enc.size());
+    ValkeyModule_Replicate(ctx, "CRDT.GC", "scb", argv[1], "FLOOR", enc.data(), enc.size());
     SignalModified(ctx, argv[1]);
     GetCrdtMetrics().tombstones_collected.fetch_add(removed, std::memory_order_relaxed);
     Notify(ctx, "crdt.gc", argv[1]);
   }
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(removed));
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(removed));
 }
 
-int ReplyCompact(RedisModuleCtx* ctx, uint64_t write_gen, uint64_t folded_gen, size_t reclaimed) {
+int ReplyCompact(ValkeyModuleCtx* ctx, uint64_t write_gen, uint64_t folded_gen, size_t reclaimed) {
   ReplyMapLen(ctx, 3);
-  RedisModule_ReplyWithSimpleString(ctx, "write_gen");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(write_gen));
-  RedisModule_ReplyWithSimpleString(ctx, "folded_gen");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(folded_gen));
-  RedisModule_ReplyWithSimpleString(ctx, "writers_reclaimed");
-  return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(reclaimed));
+  ValkeyModule_ReplyWithSimpleString(ctx, "write_gen");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(write_gen));
+  ValkeyModule_ReplyWithSimpleString(ctx, "folded_gen");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(folded_gen));
+  ValkeyModule_ReplyWithSimpleString(ctx, "writers_reclaimed");
+  return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(reclaimed));
 }
 
-int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
+int CmdCompact(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
   if (argc < 2 || argc > 4) {
-    if (argc < 2) return RedisModule_WrongArity(ctx);
-    return RedisModule_ReplyWithError(ctx, kErrSyntax);
+    if (argc < 2) return ValkeyModule_WrongArity(ctx);
+    return ValkeyModule_ReplyWithError(ctx, kErrSyntax);
   }
   enum class Mode { kSafe, kForce, kAdvance, kFold };
   Mode mode = Mode::kSafe;
   uint64_t arg_gen = 0;
   if (argc == 3) {
-    if (!EqIgnoreCase(ArgView(argv[2]), "FORCE")) return RedisModule_ReplyWithError(ctx, kErrSyntax);
+    if (!EqIgnoreCase(ArgView(argv[2]), "FORCE")) return ValkeyModule_ReplyWithError(ctx, kErrSyntax);
     mode = Mode::kForce;
   } else if (argc == 4) {
     if (EqIgnoreCase(ArgView(argv[2]), "ADVANCE")) {
@@ -979,11 +959,11 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     } else if (EqIgnoreCase(ArgView(argv[2]), "FOLD")) {
       mode = Mode::kFold;
     } else {
-      return RedisModule_ReplyWithError(ctx, kErrSyntax);
+      return ValkeyModule_ReplyWithError(ctx, kErrSyntax);
     }
     int64_t g = 0;
     if (!ParseI64(argv[3], &g) || g < 0 || static_cast<uint64_t>(g) > kMaxGeneration) {
-      return RedisModule_ReplyWithError(ctx, kErrNotInteger);
+      return ValkeyModule_ReplyWithError(ctx, kErrNotInteger);
     }
     arg_gen = static_cast<uint64_t>(g);
   }
@@ -991,15 +971,15 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   int flags = Flags(ctx);
   bool replay = FromPrimaryOrLoading(flags);
   if (mode == Mode::kAdvance || mode == Mode::kFold) {
-    if (IsReplicaNode(flags) && !replay) return RedisModule_ReplyWithError(ctx, kErrReadonly);
-    if (!replay && GetCrdtConfig().site_id.empty()) return RedisModule_ReplyWithError(ctx, kErrNoSite);
+    if (IsReplicaNode(flags) && !replay) return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
+    if (!replay && GetCrdtConfig().site_id.empty()) return ValkeyModule_ReplyWithError(ctx, kErrNoSite);
   } else {
-    if (IsReplicaNode(flags)) return RedisModule_ReplyWithError(ctx, kErrReadonly);
-    if (GetCrdtConfig().site_id.empty()) return RedisModule_ReplyWithError(ctx, kErrNoSite);
+    if (IsReplicaNode(flags)) return ValkeyModule_ReplyWithError(ctx, kErrReadonly);
+    if (GetCrdtConfig().site_id.empty()) return ValkeyModule_ReplyWithError(ctx, kErrNoSite);
   }
 
   OpenedKey k;
-  if (!OpenCrdtKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE, &k)) return REDISMODULE_OK;
+  if (!OpenCrdtKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &k)) return VALKEYMODULE_OK;
   if (!k.obj) return ReplyCompact(ctx, 0, 0, 0);
   if (!BindingMatches(ctx, argv[1], k.obj)) return ReplyBindingMismatch(ctx);
   CrdtObject* obj = k.obj;
@@ -1010,16 +990,16 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (!replay && arg_gen > obj->write_gen) {
       if (NeedsBaselineRecovery(obj, site)) {
         GetCrdtMetrics().stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
-        return RedisModule_ReplyWithError(ctx, kErrStale);
+        return ValkeyModule_ReplyWithError(ctx, kErrStale);
       }
       if (arg_gen > obj->folded_gen + 1) {
         if (arg_gen > obj->write_gen + 1 || !obj->GenerationStable(site, arg_gen - 1, arg_gen - 2)) {
-          return RedisModule_ReplyWithError(ctx, "ERR CRDT generation is not stable across peers");
+          return ValkeyModule_ReplyWithError(ctx, "ERR CRDT generation is not stable across peers");
         }
       }
     }
     if (obj->ApplyAdvance(arg_gen)) {
-      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(arg_gen));
+      ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(arg_gen));
       SignalModified(ctx, argv[1]);
       Notify(ctx, "crdt.compact", argv[1]);
     }
@@ -1028,22 +1008,22 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (mode == Mode::kFold) {
     if (arg_gen > obj->folded_gen && (arg_gen >= kMaxGeneration || obj->write_gen < arg_gen + 1)) {
-      return RedisModule_ReplyWithError(ctx, "ERR CRDT fold generation requires write_gen >= folded_gen + 1");
+      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT fold generation requires write_gen >= folded_gen + 1");
     }
     if (!replay && arg_gen > obj->folded_gen) {
       if (NeedsBaselineRecovery(obj, site)) {
         GetCrdtMetrics().stale_base_rejections.fetch_add(1, std::memory_order_relaxed);
-        return RedisModule_ReplyWithError(ctx, kErrStale);
+        return ValkeyModule_ReplyWithError(ctx, kErrStale);
       }
       if (arg_gen > MaxStableFoldTarget(obj, site)) {
-        return RedisModule_ReplyWithError(ctx, "ERR CRDT generation is not stable across peers");
+        return ValkeyModule_ReplyWithError(ctx, "ERR CRDT generation is not stable across peers");
       }
       AutoCollect(ctx, argv[1], obj, site);
     }
     bool changed = false;
     reclaimed = obj->FoldGeneration(arg_gen, &changed);
     if (changed) {
-      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(arg_gen));
+      ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(arg_gen));
       SignalModified(ctx, argv[1]);
       auto& m = GetCrdtMetrics();
       m.writers_reclaimed.fetch_add(reclaimed, std::memory_order_relaxed);
@@ -1055,13 +1035,13 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (mode == Mode::kForce) {
     if (obj->folded_gen + 2 > kMaxGeneration) {
-      return RedisModule_ReplyWithError(ctx, "ERR CRDT generation limit reached");
+      return ValkeyModule_ReplyWithError(ctx, "ERR CRDT generation limit reached");
     }
     bool compact_changed = false;
     uint64_t next_fg = obj->folded_gen + 1;
     uint64_t need_wg = std::max(obj->write_gen, next_fg + 1);
     if (obj->ApplyAdvance(need_wg)) {
-      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(need_wg));
+      ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(need_wg));
       compact_changed = true;
     }
     // Collect any tombstones in gen <= next_fg so writers with no live dots can be reclaimed.
@@ -1076,7 +1056,7 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       if (gc_changed) {
         std::string enc;
         EncodeContext(obj->tables, eff, &enc);
-        RedisModule_Replicate(ctx, "CRDT.GC", "scb", argv[1], "FLOOR", enc.data(), enc.size());
+        ValkeyModule_Replicate(ctx, "CRDT.GC", "scb", argv[1], "FLOOR", enc.data(), enc.size());
         SignalModified(ctx, argv[1]);
         GetCrdtMetrics().tombstones_collected.fetch_add(gc_removed, std::memory_order_relaxed);
         Notify(ctx, "crdt.gc", argv[1]);
@@ -1085,7 +1065,7 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     bool fold_changed = false;
     reclaimed = obj->FoldGeneration(next_fg, &fold_changed);
     if (fold_changed) {
-      RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(next_fg));
+      ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(next_fg));
       auto& m = GetCrdtMetrics();
       m.writers_reclaimed.fetch_add(reclaimed, std::memory_order_relaxed);
       m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
@@ -1112,7 +1092,7 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       if (!has_work_cur || obj->folded_gen >= kMaxGeneration) break;
       uint64_t next_wg = obj->folded_gen + 1;
       if (obj->ApplyAdvance(next_wg)) {
-        RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(next_wg));
+        ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(next_wg));
         compact_changed = true;
       }
     }
@@ -1121,7 +1101,7 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       if (!has_work_cur && obj->WritersInGen(obj->folded_gen + 1) == 0) break;
       uint64_t next_wg = obj->folded_gen + 2;
       if (obj->ApplyAdvance(next_wg)) {
-        RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(next_wg));
+        ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "ADVANCE", static_cast<long long>(next_wg));
         compact_changed = true;
       }
     }
@@ -1131,7 +1111,7 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     bool fold_changed = false;
     size_t rec = obj->FoldGeneration(target_fg, &fold_changed);
     if (!fold_changed) break;
-    RedisModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(target_fg));
+    ValkeyModule_Replicate(ctx, "CRDT.COMPACT", "scl", argv[1], "FOLD", static_cast<long long>(target_fg));
     auto& m = GetCrdtMetrics();
     m.writers_reclaimed.fetch_add(rec, std::memory_order_relaxed);
     m.writer_compactions.fetch_add(1, std::memory_order_relaxed);
@@ -1145,11 +1125,11 @@ int CmdCompact(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   return ReplyCompact(ctx, obj->write_gen, obj->folded_gen, reclaimed);
 }
 
-int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 2) return RedisModule_WrongArity(ctx);
+int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
   OpenedKey k;
-  if (!OpenForRead(ctx, argv[1], CrdtType::kNone, &k)) return REDISMODULE_OK;
+  if (!OpenForRead(ctx, argv[1], CrdtType::kNone, &k)) return VALKEYMODULE_OK;
   if (!k.obj) return ReplyNull(ctx);
   const CrdtObject* o = k.obj;
   bool binding_ok = BindingMatches(ctx, argv[1], o);
@@ -1176,61 +1156,61 @@ int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
 
   ReplyMapLen(ctx, 15);
-  RedisModule_ReplyWithSimpleString(ctx, "type");
-  RedisModule_ReplyWithSimpleString(ctx, CrdtTypeName(o->type));
-  RedisModule_ReplyWithSimpleString(ctx, "binding");
-  RedisModule_ReplyWithSimpleString(ctx, binding_ok ? "ok" : "mismatch");
-  RedisModule_ReplyWithSimpleString(ctx, "sites");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(site_count));
-  RedisModule_ReplyWithSimpleString(ctx, "writers");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(writer_count));
-  RedisModule_ReplyWithSimpleString(ctx, "values");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->ValuesCount()));
-  RedisModule_ReplyWithSimpleString(ctx, "entries");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->EntriesCount()));
-  RedisModule_ReplyWithSimpleString(ctx, "tombstones");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->tombstones.size()));
-  RedisModule_ReplyWithSimpleString(ctx, "context_intervals");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->ctx.IntervalCount()));
-  RedisModule_ReplyWithSimpleString(ctx, "peers");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->peers.size()));
-  RedisModule_ReplyWithSimpleString(ctx, "vv");
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(vv.size() * 2));
+  ValkeyModule_ReplyWithSimpleString(ctx, "type");
+  ValkeyModule_ReplyWithSimpleString(ctx, CrdtTypeName(o->type));
+  ValkeyModule_ReplyWithSimpleString(ctx, "binding");
+  ValkeyModule_ReplyWithSimpleString(ctx, binding_ok ? "ok" : "mismatch");
+  ValkeyModule_ReplyWithSimpleString(ctx, "sites");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(site_count));
+  ValkeyModule_ReplyWithSimpleString(ctx, "writers");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(writer_count));
+  ValkeyModule_ReplyWithSimpleString(ctx, "values");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(o->ValuesCount()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "entries");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(o->EntriesCount()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "tombstones");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(o->tombstones.size()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "context_intervals");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(o->ctx.IntervalCount()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "peers");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(o->peers.size()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "vv");
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(vv.size() * 2));
   for (const auto& [name, t] : vv) {
-    RedisModule_ReplyWithStringBuffer(ctx, name.data(), name.size());
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(t));
+    ValkeyModule_ReplyWithStringBuffer(ctx, name.data(), name.size());
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(t));
   }
-  RedisModule_ReplyWithSimpleString(ctx, "gc_floor_intervals");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->gc_floor.IntervalCount()));
-  RedisModule_ReplyWithSimpleString(ctx, "memory_bytes");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->MemoryUsage()));
-  RedisModule_ReplyWithSimpleString(ctx, "write_gen");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->write_gen));
-  RedisModule_ReplyWithSimpleString(ctx, "folded_gen");
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(o->folded_gen));
-  RedisModule_ReplyWithSimpleString(ctx, "state_digest");
+  ValkeyModule_ReplyWithSimpleString(ctx, "gc_floor_intervals");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(o->gc_floor.IntervalCount()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "memory_bytes");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(o->MemoryUsage()));
+  ValkeyModule_ReplyWithSimpleString(ctx, "write_gen");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(o->write_gen));
+  ValkeyModule_ReplyWithSimpleString(ctx, "folded_gen");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(o->folded_gen));
+  ValkeyModule_ReplyWithSimpleString(ctx, "state_digest");
   std::string digest = ConvergenceDigestHex(*o);
-  return RedisModule_ReplyWithStringBuffer(ctx, digest.data(), digest.size());
+  return ValkeyModule_ReplyWithStringBuffer(ctx, digest.data(), digest.size());
 }
 
 // ---------------------------------------------------------------------------
 // CRDT.LOADCHUNK (AOF rewrite output with aof-use-rdb-preamble no)
 // ---------------------------------------------------------------------------
 
-int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  RedisModule_AutoMemory(ctx);
-  if (argc != 5) return RedisModule_WrongArity(ctx);
+int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  ValkeyModule_AutoMemory(ctx);
+  if (argc != 5) return ValkeyModule_WrongArity(ctx);
   int flags = Flags(ctx);
-  bool loading = (flags & REDISMODULE_CTX_FLAGS_LOADING) != 0;
-  bool replicated = (flags & REDISMODULE_CTX_FLAGS_REPLICATED) != 0;
-  bool slot_import = (flags & kValkeyCtxFlagSlotImportClient) != 0;
-  if (!loading && !replicated && !slot_import) return RedisModule_ReplyWithError(ctx, kErrLoadOnly);
+  bool loading = (flags & VALKEYMODULE_CTX_FLAGS_LOADING) != 0;
+  bool replicated = (flags & VALKEYMODULE_CTX_FLAGS_REPLICATED) != 0;
+  bool slot_import = (flags & VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT) != 0;
+  if (!loading && !replicated && !slot_import) return ValkeyModule_ReplyWithError(ctx, kErrLoadOnly);
   int64_t idx = 0, total = 0;
-  if (!ParseI64(argv[2], &idx) || !ParseI64(argv[3], &total)) return RedisModule_ReplyWithError(ctx, kErrNotInteger);
-  if (total < 1 || idx < 0 || idx >= total) return RedisModule_ReplyWithError(ctx, kErrChunkIndex);
+  if (!ParseI64(argv[2], &idx) || !ParseI64(argv[3], &total)) return ValkeyModule_ReplyWithError(ctx, kErrNotInteger);
+  if (total < 1 || idx < 0 || idx >= total) return ValkeyModule_ReplyWithError(ctx, kErrChunkIndex);
 
   auto& staging = Staging();
-  StageKey sk{RedisModule_GetSelectedDb(ctx), std::string(ArgView(argv[1]))};
+  StageKey sk{ValkeyModule_GetSelectedDb(ctx), std::string(ArgView(argv[1]))};
   if (idx == 0) {
     ChunkStage fresh;
     fresh.total = total;
@@ -1239,7 +1219,7 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto it = staging.find(sk);
   if (it == staging.end() || it->second.total != total || it->second.next_idx != idx) {
     if (it != staging.end()) staging.erase(it);
-    return RedisModule_ReplyWithError(ctx, kErrChunkOrder);
+    return ValkeyModule_ReplyWithError(ctx, kErrChunkOrder);
   }
   std::string_view chunk = ArgView(argv[4]);
   it->second.buffer.append(chunk.data(), chunk.size());
@@ -1248,28 +1228,28 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   if (it->second.next_idx < total) {
     // Only cascade-replicate intermediate chunks on replicas; slot imports emit the full verified
     // chunk sequence atomically on completion so aborted imports never leak replica staging or AOF.
-    if (!loading && replicated) RedisModule_ReplicateVerbatim(ctx);
-    return RedisModule_ReplyWithSimpleString(ctx, "OK");
+    if (!loading && replicated && !slot_import) ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
 
   std::string payload = std::move(it->second.buffer);
   staging.erase(it);
   CrdtObject* obj = NewCrdtObject(CrdtType::kNone);
-  if (!obj) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
+  if (!obj) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
   CrdtErr e = DecodeState(payload, obj);
   if (e != CrdtErr::kOk) {
     DestroyCrdtObject(obj);
     std::string_view k = ArgView(argv[1]);
-    RedisModule_Log(ctx, "warning", "GeminiCRDT: CRDT.LOADCHUNK payload for key '%.*s' failed validation",
+    ValkeyModule_Log(ctx, "warning", "GeminiCRDT: CRDT.LOADCHUNK payload for key '%.*s' failed validation",
                     static_cast<int>(k.size()), k.data());
     return ReplyCrdtErr(ctx, e, CrdtType::kNone);
   }
   OpenedKey key;
-  if (!OpenCrdtKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE, &key)) {
+  if (!OpenCrdtKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &key)) {
     DestroyCrdtObject(obj);
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
-  RedisModule_ModuleTypeSetValue(key.key, CrdtModuleType, obj);
+  ValkeyModule_ModuleTypeSetValue(key.key, CrdtModuleType, obj);
   SyncAndCheckRecovery(obj, GetCrdtConfig().site_id);
   SignalModified(ctx, argv[1]);
   if (!loading) {
@@ -1278,13 +1258,13 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       long long nchunks = static_cast<long long>(chunks.size());
       for (long long ci = 0; ci < nchunks; ++ci) {
         const std::string& c = chunks[static_cast<size_t>(ci)];
-        RedisModule_Replicate(ctx, "CRDT.LOADCHUNK", "sllb", argv[1], ci, nchunks, c.data(), c.size());
+        ValkeyModule_Replicate(ctx, "CRDT.LOADCHUNK", "sllb", argv[1], ci, nchunks, c.data(), c.size());
       }
     } else if (replicated) {
-      RedisModule_ReplicateVerbatim(ctx);
+      ValkeyModule_ReplicateVerbatim(ctx);
     }
   }
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // ---------------------------------------------------------------------------
@@ -1293,51 +1273,47 @@ int CmdLoadChunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
 struct CmdDef {
   const char* name;
-  RedisModuleCmdFunc fn;
+  ValkeyModuleCmdFunc fn;
   const char* flags;
   int arity;
   bool is_write;
   bool sync;
 };
 
-int RegisterOne(RedisModuleCtx* ctx, const CmdDef& d, bool has_crdt_cat, bool has_sync_cat) {
-  if (RedisModule_CreateCommand(ctx, d.name, d.fn, d.flags, 1, 1, 1) == REDISMODULE_ERR) return REDISMODULE_ERR;
-  if (!RedisModule_GetCommand) return REDISMODULE_OK;
-  RedisModuleCommand* cmd = RedisModule_GetCommand(ctx, d.name);
-  if (!cmd) return REDISMODULE_OK;
-  if (RedisModule_SetCommandInfo) {
-    RedisModuleCommandInfo info = {};
-    info.version = REDISMODULE_COMMAND_INFO_VERSION;
-    info.arity = d.arity;
-    RedisModuleCommandKeySpec spec = {};
-    if (d.is_write) {
-      // The server rejects INSERT combined with UPDATE (they are mutually exclusive), so commands
-      // that may create the key are registered as RW UPDATE as well.
-      spec.flags = REDISMODULE_CMD_KEY_RW | REDISMODULE_CMD_KEY_UPDATE;
-    } else {
-      spec.flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
-    }
-    spec.begin_search_type = REDISMODULE_KSPEC_BS_INDEX;
-    spec.bs.index.pos = 1;
-    spec.find_keys_type = REDISMODULE_KSPEC_FK_RANGE;
-    spec.fk.range.lastkey = 0;
-    spec.fk.range.keystep = 1;
-    spec.fk.range.limit = 0;
-    RedisModuleCommandKeySpec specs[2] = {spec, {}};
-    info.key_specs = specs;
-    if (RedisModule_SetCommandInfo(cmd, &info) != REDISMODULE_OK) {
-      RedisModule_Log(ctx, "warning", "GeminiCRDT: command info rejected for %s", d.name);
-    }
+int RegisterOne(ValkeyModuleCtx* ctx, const CmdDef& d, bool has_crdt_cat, bool has_sync_cat) {
+  if (ValkeyModule_CreateCommand(ctx, d.name, d.fn, d.flags, 1, 1, 1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+  ValkeyModuleCommand* cmd = ValkeyModule_GetCommand(ctx, d.name);
+  if (!cmd) return VALKEYMODULE_ERR;
+  ValkeyModuleCommandInfo info = {};
+  info.version = VALKEYMODULE_COMMAND_INFO_VERSION;
+  info.arity = d.arity;
+  ValkeyModuleCommandKeySpec spec = {};
+  if (d.is_write) {
+    // The server rejects INSERT combined with UPDATE (they are mutually exclusive), so commands
+    // that may create the key are registered as RW UPDATE as well.
+    spec.flags = VALKEYMODULE_CMD_KEY_RW | VALKEYMODULE_CMD_KEY_UPDATE;
+  } else {
+    spec.flags = VALKEYMODULE_CMD_KEY_RO | VALKEYMODULE_CMD_KEY_ACCESS;
   }
-  if (RedisModule_SetCommandACLCategories) {
-    bool fast = std::strstr(d.flags, "fast") != nullptr;
-    std::string cats = d.is_write ? "write" : "read";
-    cats += fast ? " fast" : " slow";
-    if (has_crdt_cat) cats += " crdt";
-    if (d.sync && has_sync_cat) cats += " crdt-sync";
-    if (RedisModule_SetCommandACLCategories(cmd, cats.c_str()) != REDISMODULE_OK) return REDISMODULE_ERR;
+  spec.begin_search_type = VALKEYMODULE_KSPEC_BS_INDEX;
+  spec.bs.index.pos = 1;
+  spec.find_keys_type = VALKEYMODULE_KSPEC_FK_RANGE;
+  spec.fk.range.lastkey = 0;
+  spec.fk.range.keystep = 1;
+  spec.fk.range.limit = 0;
+  ValkeyModuleCommandKeySpec specs[2] = {spec, {}};
+  info.key_specs = specs;
+  if (ValkeyModule_SetCommandInfo(cmd, &info) != VALKEYMODULE_OK) {
+    ValkeyModule_Log(ctx, "warning", "GeminiCRDT: command info rejected for %s", d.name);
+    return VALKEYMODULE_ERR;
   }
-  return REDISMODULE_OK;
+  bool fast = std::strstr(d.flags, "fast") != nullptr;
+  std::string cats = d.is_write ? "write" : "read";
+  cats += fast ? " fast" : " slow";
+  if (has_crdt_cat) cats += " crdt";
+  if (d.sync && has_sync_cat) cats += " crdt-sync";
+  if (ValkeyModule_SetCommandACLCategories(cmd, cats.c_str()) != VALKEYMODULE_OK) return VALKEYMODULE_ERR;
+  return VALKEYMODULE_OK;
 }
 
 }  // namespace
@@ -1402,10 +1378,9 @@ void SwapCrdtChunkStaging(int db1, int db2) {
 
 size_t CrdtChunkStagingKeys() { return Staging().size(); }
 
-int RegisterCrdtCommands(RedisModuleCtx* ctx) {
-  bool has_crdt_cat = RedisModule_AddACLCategory && RedisModule_AddACLCategory(ctx, "crdt") == REDISMODULE_OK;
-  bool has_sync_cat =
-      has_crdt_cat && RedisModule_AddACLCategory && RedisModule_AddACLCategory(ctx, "crdt-sync") == REDISMODULE_OK;
+int RegisterCrdtCommands(ValkeyModuleCtx* ctx) {
+  bool has_crdt_cat = ValkeyModule_AddACLCategory(ctx, "crdt") == VALKEYMODULE_OK;
+  bool has_sync_cat = has_crdt_cat && ValkeyModule_AddACLCategory(ctx, "crdt-sync") == VALKEYMODULE_OK;
 
   const CmdDef defs[] = {
       {"CRDT.COUNTER.INCRBY", CmdCounterIncrBy, "write deny-oom fast", 3, true, false},
@@ -1436,12 +1411,12 @@ int RegisterCrdtCommands(RedisModuleCtx* ctx) {
       {"CRDT.LOADCHUNK", CmdLoadChunk, "write deny-oom", 5, true, false},
   };
   for (const auto& d : defs) {
-    if (RegisterOne(ctx, d, has_crdt_cat, has_sync_cat) != REDISMODULE_OK) {
-      RedisModule_Log(ctx, "warning", "GeminiCRDT: failed to register %s", d.name);
-      return REDISMODULE_ERR;
+    if (RegisterOne(ctx, d, has_crdt_cat, has_sync_cat) != VALKEYMODULE_OK) {
+      ValkeyModule_Log(ctx, "warning", "GeminiCRDT: failed to register %s", d.name);
+      return VALKEYMODULE_ERR;
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 }  // namespace gemini_crdt

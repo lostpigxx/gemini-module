@@ -22,9 +22,9 @@ constexpr long long kTopkMaxIncrement = 100000;
 
 // --- Helpers ---
 
-static TopkSketch* GetSketch(RedisModuleKey* key) {
-  if (RedisModule_ModuleTypeGetType(key) != TopkType) return nullptr;
-  return static_cast<TopkSketch*>(RedisModule_ModuleTypeGetValue(key));
+static TopkSketch* GetSketch(ValkeyModuleKey* key) {
+  if (ValkeyModule_ModuleTypeGetType(key) != TopkType) return nullptr;
+  return static_cast<TopkSketch*>(ValkeyModule_ModuleTypeGetValue(key));
 }
 
 static bool MatchArg(std::string_view arg, std::string_view target) {
@@ -32,43 +32,43 @@ static bool MatchArg(std::string_view arg, std::string_view target) {
   return strncasecmp(arg.data(), target.data(), arg.size()) == 0;
 }
 
-static TopkSketch* SetKeyValue(RedisModuleCtx* ctx, RedisModuleKey* key, std::optional<TopkSketch>&& maybeSketch) {
+static TopkSketch* SetKeyValue(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, std::optional<TopkSketch>&& maybeSketch) {
   if (!maybeSketch) {
-    RedisModule_ReplyWithError(ctx, "ERR allocation failure");
+    ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
     return nullptr;
   }
   auto* sketch = static_cast<TopkSketch*>(RMAlloc(sizeof(TopkSketch)));
   if (!sketch) {
-    RedisModule_ReplyWithError(ctx, "ERR allocation failure");
+    ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
     return nullptr;
   }
   new (sketch) TopkSketch(std::move(*maybeSketch));
-  if (RedisModule_ModuleTypeSetValue(key, TopkType, sketch) != REDISMODULE_OK) {
+  if (ValkeyModule_ModuleTypeSetValue(key, TopkType, sketch) != VALKEYMODULE_OK) {
     sketch->~TopkSketch();
     RMFree(sketch);
-    RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
+    ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
     return nullptr;
   }
   return sketch;
 }
 
-static void ReplyWithEvicted(RedisModuleCtx* ctx, const std::optional<std::string>& evicted) {
+static void ReplyWithEvicted(ValkeyModuleCtx* ctx, const std::optional<std::string>& evicted) {
   if (evicted.has_value()) {
-    RedisModule_ReplyWithStringBuffer(ctx, evicted->data(), evicted->size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, evicted->data(), evicted->size());
   } else {
-    RedisModule_ReplyWithNull(ctx);
+    ValkeyModule_ReplyWithNull(ctx);
   }
 }
 
 // --- TOPK.RESERVE ---
-static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 3 && argc != 6) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdReserve(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 3 && argc != 6) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   long long k;
-  if (RedisModule_StringToLongLong(argv[2], &k) != REDISMODULE_OK || k <= 0 ||
+  if (ValkeyModule_StringToLongLong(argv[2], &k) != VALKEYMODULE_OK || k <= 0 ||
       static_cast<uint64_t>(k) > kTopkMaxK) {
-    return RedisModule_ReplyWithError(ctx, "ERR invalid topk");
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid topk");
   }
 
   long long width = kTopkDefaultWidth;
@@ -76,24 +76,24 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   double decay = kTopkDefaultDecay;
 
   if (argc == 6) {
-    if (RedisModule_StringToLongLong(argv[3], &width) != REDISMODULE_OK || width <= 0 ||
+    if (ValkeyModule_StringToLongLong(argv[3], &width) != VALKEYMODULE_OK || width <= 0 ||
         static_cast<uint64_t>(width) > kTopkMaxWidth) {
-      return RedisModule_ReplyWithError(ctx, "ERR invalid width");
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid width");
     }
-    if (RedisModule_StringToLongLong(argv[4], &depth) != REDISMODULE_OK || depth <= 0 ||
+    if (ValkeyModule_StringToLongLong(argv[4], &depth) != VALKEYMODULE_OK || depth <= 0 ||
         static_cast<uint64_t>(depth) > kTopkMaxDepth) {
-      return RedisModule_ReplyWithError(ctx, "ERR invalid depth");
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid depth");
     }
-    if (RedisModule_StringToDouble(argv[5], &decay) != REDISMODULE_OK ||
+    if (ValkeyModule_StringToDouble(argv[5], &decay) != VALKEYMODULE_OK ||
         !std::isfinite(decay) || decay <= 0.0 || decay >= 1.0) {
-      return RedisModule_ReplyWithError(ctx, "ERR invalid decay");
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid decay");
     }
   }
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithError(ctx, "ERR key already exists");
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR key already exists");
   }
 
   CreationBudget budget(ctx);
@@ -101,210 +101,210 @@ static int CmdReserve(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     return TopkSketch::Create(static_cast<uint32_t>(k), static_cast<uint32_t>(width),
                               static_cast<uint32_t>(depth), decay);
   });
-  if (budget.Rejected()) return REDISMODULE_OK;
+  if (budget.Rejected()) return VALKEYMODULE_OK;
   if (!maybeSketch) {
-    return RedisModule_ReplyWithError(ctx, "ERR invalid parameters");
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid parameters");
   }
-  if (!SetKeyValue(ctx, key, std::move(maybeSketch))) return REDISMODULE_OK;
+  if (!SetKeyValue(ctx, key, std::move(maybeSketch))) return VALKEYMODULE_OK;
 
-  RedisModule_ReplicateVerbatim(ctx);
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  ValkeyModule_ReplicateVerbatim(ctx);
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // --- TOPK.ADD ---
-static int CmdAdd(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdAdd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   }
   auto* sketch = GetSketch(key);
-  if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   int numItems = argc - 2;
   for (int i = 0; i < numItems; i++) {
     size_t len;
-    RedisModule_StringPtrLen(argv[2 + i], &len);
+    ValkeyModule_StringPtrLen(argv[2 + i], &len);
     if (len > kTopkMaxNameLen) {
-      return RedisModule_ReplyWithError(ctx, "ERR item too large");
+      return ValkeyModule_ReplyWithError(ctx, "ERR item too large");
     }
   }
 
-  RedisModule_ReplyWithArray(ctx, numItems);
+  ValkeyModule_ReplyWithArray(ctx, numItems);
   for (int i = 0; i < numItems; i++) {
     size_t len;
-    const char* item = RedisModule_StringPtrLen(argv[2 + i], &len);
+    const char* item = ValkeyModule_StringPtrLen(argv[2 + i], &len);
     ReplyWithEvicted(ctx, sketch->Add(AsBytes(item, len)));
   }
 
-  RedisModule_ReplicateVerbatim(ctx);
-  return REDISMODULE_OK;
+  ValkeyModule_ReplicateVerbatim(ctx);
+  return VALKEYMODULE_OK;
 }
 
 // --- TOPK.INCRBY ---
-static int CmdIncrby(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 4 || (argc - 2) % 2 != 0) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdIncrby(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 4 || (argc - 2) % 2 != 0) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   }
   auto* sketch = GetSketch(key);
-  if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   int numItems = (argc - 2) / 2;
   long long stackInc[32];
   long long* increments = stackInc;
   if (numItems > 32) {
     increments = static_cast<long long*>(RMAlloc(static_cast<size_t>(numItems) * sizeof(long long)));
-    if (!increments) return RedisModule_ReplyWithError(ctx, "ERR allocation failure");
+    if (!increments) return ValkeyModule_ReplyWithError(ctx, "ERR allocation failure");
   }
   for (int i = 0; i < numItems; i++) {
     size_t len;
-    RedisModule_StringPtrLen(argv[2 + i * 2], &len);
+    ValkeyModule_StringPtrLen(argv[2 + i * 2], &len);
     if (len > kTopkMaxNameLen) {
       if (increments != stackInc) RMFree(increments);
-      return RedisModule_ReplyWithError(ctx, "ERR item too large");
+      return ValkeyModule_ReplyWithError(ctx, "ERR item too large");
     }
     long long increment;
-    if (RedisModule_StringToLongLong(argv[3 + i * 2], &increment) != REDISMODULE_OK ||
+    if (ValkeyModule_StringToLongLong(argv[3 + i * 2], &increment) != VALKEYMODULE_OK ||
         increment < 1 || increment > kTopkMaxIncrement) {
       if (increments != stackInc) RMFree(increments);
-      return RedisModule_ReplyWithError(ctx, "ERR invalid increment");
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid increment");
     }
     increments[i] = increment;
   }
 
-  RedisModule_ReplyWithArray(ctx, numItems);
+  ValkeyModule_ReplyWithArray(ctx, numItems);
   for (int i = 0; i < numItems; i++) {
     size_t len;
-    const char* item = RedisModule_StringPtrLen(argv[2 + i * 2], &len);
+    const char* item = ValkeyModule_StringPtrLen(argv[2 + i * 2], &len);
     auto evicted = sketch->IncrBy(AsBytes(item, len), static_cast<uint32_t>(increments[i]));
     ReplyWithEvicted(ctx, evicted);
   }
   if (increments != stackInc) RMFree(increments);
 
-  RedisModule_ReplicateVerbatim(ctx);
-  return REDISMODULE_OK;
+  ValkeyModule_ReplicateVerbatim(ctx);
+  return VALKEYMODULE_OK;
 }
 
 // --- TOPK.QUERY ---
-static int CmdQuery(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdQuery(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   }
   auto* sketch = GetSketch(key);
-  if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   int count = argc - 2;
-  RedisModule_ReplyWithArray(ctx, count);
+  ValkeyModule_ReplyWithArray(ctx, count);
   for (int i = 0; i < count; i++) {
     size_t len;
-    const char* item = RedisModule_StringPtrLen(argv[2 + i], &len);
-    RedisModule_ReplyWithLongLong(ctx, sketch->Query(AsBytes(item, len)) ? 1 : 0);
+    const char* item = ValkeyModule_StringPtrLen(argv[2 + i], &len);
+    ValkeyModule_ReplyWithLongLong(ctx, sketch->Query(AsBytes(item, len)) ? 1 : 0);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- TOPK.COUNT ---
-static int CmdCount(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdCount(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   }
   auto* sketch = GetSketch(key);
-  if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   int count = argc - 2;
-  RedisModule_ReplyWithArray(ctx, count);
+  ValkeyModule_ReplyWithArray(ctx, count);
   for (int i = 0; i < count; i++) {
     size_t len;
-    const char* item = RedisModule_StringPtrLen(argv[2 + i], &len);
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->Count(AsBytes(item, len))));
+    const char* item = ValkeyModule_StringPtrLen(argv[2 + i], &len);
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(sketch->Count(AsBytes(item, len))));
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- TOPK.LIST ---
-static int CmdList(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 2 && argc != 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdList(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 2 && argc != 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   bool withCount = false;
   if (argc == 3) {
     size_t len;
-    const char* arg = RedisModule_StringPtrLen(argv[2], &len);
+    const char* arg = ValkeyModule_StringPtrLen(argv[2], &len);
     if (!MatchArg({arg, len}, "WITHCOUNT")) {
-      return RedisModule_ReplyWithError(ctx, "ERR unrecognized option");
+      return ValkeyModule_ReplyWithError(ctx, "ERR unrecognized option");
     }
     withCount = true;
   }
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   }
   auto* sketch = GetSketch(key);
-  if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   uint32_t n = sketch->NumActive();
   const auto* entries = sketch->GetEntries();
-  RedisModule_ReplyWithArray(ctx, withCount ? static_cast<long>(n) * 2 : static_cast<long>(n));
+  ValkeyModule_ReplyWithArray(ctx, withCount ? static_cast<long>(n) * 2 : static_cast<long>(n));
   for (uint32_t i = 0; i < n; i++) {
-    RedisModule_ReplyWithStringBuffer(ctx, entries[i].name, entries[i].nameLen);
-    if (withCount) RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(entries[i].count));
+    ValkeyModule_ReplyWithStringBuffer(ctx, entries[i].name, entries[i].nameLen);
+    if (withCount) ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(entries[i].count));
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- TOPK.INFO ---
-static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 2) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 2) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
 
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   }
   auto* sketch = GetSketch(key);
-  if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
-  if (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) {
-    RedisModule_ReplyWithMap(ctx, 4);
+  if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_RESP3) {
+    ValkeyModule_ReplyWithMap(ctx, 4);
   } else {
-    RedisModule_ReplyWithArray(ctx, 8);
+    ValkeyModule_ReplyWithArray(ctx, 8);
   }
-  RedisModule_ReplyWithSimpleString(ctx, "k");
-  RedisModule_ReplyWithLongLong(ctx, sketch->K());
-  RedisModule_ReplyWithSimpleString(ctx, "width");
-  RedisModule_ReplyWithLongLong(ctx, sketch->Width());
-  RedisModule_ReplyWithSimpleString(ctx, "depth");
-  RedisModule_ReplyWithLongLong(ctx, sketch->Depth());
-  RedisModule_ReplyWithSimpleString(ctx, "decay");
-  RedisModule_ReplyWithDouble(ctx, sketch->Decay());
-  return REDISMODULE_OK;
+  ValkeyModule_ReplyWithSimpleString(ctx, "k");
+  ValkeyModule_ReplyWithLongLong(ctx, sketch->K());
+  ValkeyModule_ReplyWithSimpleString(ctx, "width");
+  ValkeyModule_ReplyWithLongLong(ctx, sketch->Width());
+  ValkeyModule_ReplyWithSimpleString(ctx, "depth");
+  ValkeyModule_ReplyWithLongLong(ctx, sketch->Depth());
+  ValkeyModule_ReplyWithSimpleString(ctx, "decay");
+  ValkeyModule_ReplyWithDouble(ctx, sketch->Decay());
+  return VALKEYMODULE_OK;
 }
 
 // --- TOPK.LOADCHUNK (private, AOF-only) ---
@@ -312,80 +312,80 @@ static int CmdInfo(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 // Chunked form (for large sketches > 32 MiB):
 //   TOPK.LOADCHUNK key 0 <meta+entries>
 //   TOPK.LOADCHUNK key <byteOffset+1> <cellSlice>
-static int CmdLoadchunk(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 3 && argc != 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdLoadchunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 3 && argc != 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
 
   if (argc == 3) {
     size_t dataLen;
-    const char* data = RedisModule_StringPtrLen(argv[2], &dataLen);
-    if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
-      return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    const char* data = ValkeyModule_StringPtrLen(argv[2], &dataLen);
+    if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
+      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     }
     CreationBudget budget(ctx);
     auto* sketch = budget.Create([&] {
       return TopkDeserializeChunk(data, dataLen);
     });
-    if (budget.Rejected()) return REDISMODULE_OK;
+    if (budget.Rejected()) return VALKEYMODULE_OK;
     if (!sketch) {
-      return RedisModule_ReplyWithError(ctx, "ERR corrupted payload");
+      return ValkeyModule_ReplyWithError(ctx, "ERR corrupted payload");
     }
-    if (RedisModule_ModuleTypeSetValue(key, TopkType, sketch) != REDISMODULE_OK) {
+    if (ValkeyModule_ModuleTypeSetValue(key, TopkType, sketch) != VALKEYMODULE_OK) {
       sketch->~TopkSketch();
       RMFree(sketch);
-      return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
+      return ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
     }
-    RedisModule_ReplicateVerbatim(ctx);
-    return RedisModule_ReplyWithSimpleString(ctx, "OK");
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
 
   long long cursor;
-  if (RedisModule_StringToLongLong(argv[2], &cursor) != REDISMODULE_OK || cursor < 0) {
-    return RedisModule_ReplyWithError(ctx, "ERR invalid offset");
+  if (ValkeyModule_StringToLongLong(argv[2], &cursor) != VALKEYMODULE_OK || cursor < 0) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid offset");
   }
   size_t dataLen;
-  const char* data = RedisModule_StringPtrLen(argv[3], &dataLen);
+  const char* data = ValkeyModule_StringPtrLen(argv[3], &dataLen);
 
   if (cursor == 0) {
-    if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY) {
-      return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY) {
+      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     }
     CreationBudget budget(ctx);
     auto* sketch = budget.Create([&] {
       return TopkDeserializeMeta(data, dataLen);
     });
-    if (budget.Rejected()) return REDISMODULE_OK;
+    if (budget.Rejected()) return VALKEYMODULE_OK;
     if (!sketch) {
-      return RedisModule_ReplyWithError(ctx, "ERR corrupted meta payload");
+      return ValkeyModule_ReplyWithError(ctx, "ERR corrupted meta payload");
     }
-    if (RedisModule_ModuleTypeSetValue(key, TopkType, sketch) != REDISMODULE_OK) {
+    if (ValkeyModule_ModuleTypeSetValue(key, TopkType, sketch) != VALKEYMODULE_OK) {
       sketch->~TopkSketch();
       RMFree(sketch);
-      return RedisModule_ReplyWithError(ctx, "ERR failed to set key value");
+      return ValkeyModule_ReplyWithError(ctx, "ERR failed to set key value");
     }
   } else {
-    if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
-      return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+    if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+      return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
     }
     auto* sketch = GetSketch(key);
-    if (!sketch) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    if (!sketch) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     if (!TopkApplyCellSlice(*sketch, static_cast<size_t>(cursor - 1), data, dataLen)) {
-      return RedisModule_ReplyWithError(ctx, "ERR cell slice out of bounds");
+      return ValkeyModule_ReplyWithError(ctx, "ERR cell slice out of bounds");
     }
   }
 
-  RedisModule_ReplicateVerbatim(ctx);
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  ValkeyModule_ReplicateVerbatim(ctx);
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // --- Command Registration ---
-int RegisterTopkCommands(RedisModuleCtx* ctx) {
+int RegisterTopkCommands(ValkeyModuleCtx* ctx) {
   struct CmdEntry {
     const char* name;
-    RedisModuleCmdFunc handler;
+    ValkeyModuleCmdFunc handler;
     const char* flags;
   };
 
@@ -401,9 +401,9 @@ int RegisterTopkCommands(RedisModuleCtx* ctx) {
   };
 
   for (auto& cmd : commands) {
-    if (RedisModule_CreateCommand(ctx, cmd.name, cmd.handler, cmd.flags, 1, 1, 1) == REDISMODULE_ERR) {
-      return REDISMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, cmd.name, cmd.handler, cmd.flags, 1, 1, 1) == VALKEYMODULE_ERR) {
+      return VALKEYMODULE_ERR;
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }

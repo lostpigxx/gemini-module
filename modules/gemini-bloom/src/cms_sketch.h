@@ -86,7 +86,7 @@ public:
   std::optional<CmsSketch> Clone() const;
 
   // For defrag: adopt a relocated counters buffer. Caller owns the
-  // relocation (e.g. via RedisModule_DefragAlloc) and transfers ownership.
+  // relocation (e.g. via ValkeyModule_DefragAlloc) and transfers ownership.
   void AdoptCounterArray(uint32_t* relocated) { counters_ = relocated; }
 
   uint32_t Width() const { return width_; }

@@ -3,7 +3,7 @@
 ## 1. 概述
 
 ### 1.1 产品定位
-`gemini-json`（`gemini_json.so`）是面向 **Redis 7**（基线 Redis 7.2.11）的 Clean-room C++20 JSON 数据类型模块，提供与 RedisJSON 命令集兼容的 JSONPath 读写、数组/对象/字符串/数值原地操作、RFC 7396 Merge Patch、RDB/AOF 持久化及与 `gemini-search`（`ON JSON`）联动的 keyspace 通知。
+`gemini-json`（`gemini_json.so`）是面向 **Valkey 9.1+**（基线 Valkey 9.1.1）的 Clean-room C++20 JSON 数据类型模块，提供与 RedisJSON 命令集兼容的 JSONPath 读写、数组/对象/字符串/数值原地操作、RFC 7396 Merge Patch、RDB/AOF 持久化及与 `gemini-search`（`ON JSON`）联动的 keyspace 通知。
 
 ### 1.2 支持命令列表
 
@@ -16,7 +16,7 @@
 | 数值操作 | `JSON.NUMINCRBY`, `JSON.NUMMULTBY` |
 | 对象操作 | `JSON.OBJKEYS`, `JSON.OBJLEN` |
 
-- 全命令已接入 Redis 7 动态 `KeySpecs`（含 `JSON.MGET`、`JSON.MSET`、`JSON.DEBUG`），支持 Cluster 路由校验与 ACL。
+- 全命令已接入动态 `KeySpecs`（含 `JSON.MGET`、`JSON.MSET`、`JSON.DEBUG`），支持 Cluster 路由校验与 ACL。
 
 ---
 
@@ -31,10 +31,10 @@
 | `json_parse.h / .cc` | 高吞吐递归下降 JSON 解析器（含深度/长度/非法转义防护） |
 | `json_serialize.h / .cc` | 向量化块拷贝 JSON 序列化器与缩进/格式选项 |
 | `json_path.h / .cc` | JSONPath 解析器、LRU 路径缓存、预编译正则与 RFC 9535 Filter 求值引擎 |
-| `json_type.h / .cc` | Redis 7 `RedisModuleType` 回调（RDB、AOF、`mem_usage2`、`copy2`、`free_effort2`、`defrag`、`digest`） |
+| `json_type.h / .cc` | Valkey 9.1 `ValkeyModuleType` 回调（RDB、AOF、`mem_usage2`、`copy2`、`free_effort2`、`defrag`、`digest`） |
 | `json_commands.h / .cc` | 全部 `JSON.*` 命令入口、参数校验、KeySpecs 与 keyspace 通知 |
-| `redis_json_module.cc` | `RedisModule_OnLoad` 与 `COMPAT` 模式开关 |
-| `rm_alloc.h` | `RedisModule_Alloc` / 标准分配器测试桩统一封装 |
+| `redis_json_module.cc` | `ValkeyModule_OnLoad`、`CLUSTER MIGRATESLOTS` 支持与 `COMPAT` 模式开关 |
+| `rm_alloc.h` | `ValkeyModule_Alloc` / 标准分配器测试桩统一封装 |
 
 ### 2.2 紧凑 DOM 内存布局（Phases 1–10）
 - **`JsonValue`（16 字节，直接命中 jemalloc 16B size class）**：
@@ -65,9 +65,9 @@
 - **兼容文本模式（`--geminijson.compat-mode yes`，`encver = 3`，type name `ReJSON-RL`）**：新键使用 UTF-8 JSON 文本。两种模式均注册 `GmJsonDo-` 和 `ReJSON-RL`，可双向读取。已有键保留原类型和编码，切换配置后执行 SAVE 仍可能生成混合快照。迁移到仅支持一种格式的系统前需逐键转换并检查类型。
 - 反序列化包含完整的字节级截断、非法类型/长度、超深嵌套（`> 128`）防护，经字节级模糊测试验证。
 
-### 3.2 Redis 7 ModuleType 回调
+### 3.2 Valkey 9.1 ModuleType 回调
 - `AofRewriteJson`：写出 `JSON.SET <key> $ <json>`。
-- `CopyJson2`：独立深拷贝 DOM 树（支持 Redis 7 `COPY`）。
+- `CopyJson2`：独立深拷贝 DOM 树（支持 `COPY`）。
 - `FreeEffortJson2`：按子树规模返回释放代价，使大文档 `UNLINK` 走异步 lazy-free。
 - `DefragJson`：递归迁移 `JsonValue`、数组、对象表、长字符串与堆键缓冲区，支持 `activedefrag`。
 - `JsonMemUsage` / `DigestJson`：精确统计 DOM 内存占用与确定性摘要。
@@ -97,4 +97,4 @@
 ### 4.2 测试矩阵
 - **GTest（普通 + ASan/UBSan）**：6 套单测（`json_value_test`、`json_parse_test`、`json_path_test`、`json_rdb_test`、`json_asan_test`、`json_stress_test`），含 RDB 截断/篡改模糊测试、浮点 `.0` 保真与 `uint64_t` 大整数边界单测。
 - **Tcl 集成测试**：`modules/gemini-json/tests/tcl/json_test.tcl`（137 用例，含 `COPY`、`activedefrag`、KeySpecs、Compat RDB、Typed Numeric Arrays、空路径/legacy 严格报错与 `uint64_t` 保真）。
-- **SDK 兼容、Cluster & Soak**：`ci/sdk_compat_test.py`（`redis-py` RESP2/RESP3）、`ci/json_cluster_test.py`（3 节点 Redis 7 Cluster `COMPAT` 路由、`MOVED`、`CROSSSLOT` 与 `MIGRATE`）、`ci/cluster_test.py` 与 `ci/json_soak_test.py`（RESP2/RESP3 长稳压测）。
+- **SDK 兼容、Cluster & Soak**：`ci/sdk_compat_test.py`（`redis-py` RESP2/RESP3）、`ci/json_cluster_test.py`（3 节点 Valkey 9.1 Cluster `COMPAT` 路由、`MOVED`、`CROSSSLOT` 与 `MIGRATE`）、`ci/cluster_test.py`、`ci/all_modules_atomic_slot_migration_test.py` 与 `ci/json_soak_test.py`（RESP2/RESP3 长稳压测）。

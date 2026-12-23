@@ -96,7 +96,7 @@ static CuckooChain* ReadCfChain(RdbReader& r) {
     uint64_t numBuckets = r.GetUint();
     auto [buf, bufLen] = r.GetBlob();
     if (!r.Ok() || !buf) {
-      if (buf) RedisModule_Free(buf);
+      if (buf) ValkeyModule_Free(buf);
       chain->~CuckooChain();
       RMFree(chain);
       return nullptr;
@@ -104,18 +104,18 @@ static CuckooChain* ReadCfChain(RdbReader& r) {
     if (!ValidateCfLayerFields(numBuckets, shell.bucketSize, static_cast<uint64_t>(bufLen)) ||
         static_cast<uint64_t>(bufLen) > kCfMaxTotalDataSize ||
         totalDataSize > kCfMaxTotalDataSize - static_cast<uint64_t>(bufLen)) {
-      RedisModule_Free(buf);
+      ValkeyModule_Free(buf);
       chain->~CuckooChain();
       RMFree(chain);
       return nullptr;
     }
     totalDataSize += static_cast<uint64_t>(bufLen);
 
-    // Zero-copy adoption of RedisModule_LoadStringBuffer allocation.
+    // Zero-copy adoption of ValkeyModule_LoadStringBuffer allocation.
     auto maybeFilter = CuckooFilter::FromLoadedBuffer(
       numBuckets, shell.bucketSize, shell.maxIterations, reinterpret_cast<uint8_t*>(buf));
     if (!maybeFilter) {
-      RedisModule_Free(buf);
+      ValkeyModule_Free(buf);
       chain->~CuckooChain();
       RMFree(chain);
       return nullptr;
@@ -232,39 +232,39 @@ CuckooChain* CfDeserializeHeader(const void* data, size_t length) {
 
 // --- Module type callbacks ---
 
-RedisModuleType* CuckooType = nullptr;
+ValkeyModuleType* CuckooType = nullptr;
 
-void* RdbLoadCuckoo(RedisModuleIO* rdb, int encver) {
+void* RdbLoadCuckoo(ValkeyModuleIO* rdb, int encver) {
   if (encver != kCfEncVerCurrent) return nullptr;
   RdbReader reader(rdb);
   return ReadCfChain(reader);
 }
 
-void RdbSaveCuckoo(RedisModuleIO* rdb, void* value) {
+void RdbSaveCuckoo(ValkeyModuleIO* rdb, void* value) {
   RdbWriter writer(rdb);
   WriteCfChain(*static_cast<CuckooChain*>(value), writer);
 }
 
-void AofRewriteCuckoo(RedisModuleIO* aof, RedisModuleString* key, void* value) {
+void AofRewriteCuckoo(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value) {
   auto* chain = static_cast<CuckooChain*>(value);
 
   size_t hdrBytes = CfComputeHeaderSize(*chain);
   auto* hdrBuf = static_cast<char*>(RMAlloc(hdrBytes));
   if (!hdrBuf) {
-    RedisModule_LogIOError(aof, "warning",
+    ValkeyModule_LogIOError(aof, "warning",
       "GeminiBloom: CF AOF rewrite allocation failure, key omitted");
     return;
   }
   CfSerializeHeader(*chain, hdrBuf);
 
-  RedisModule_EmitAOF(aof, "CF.LOADCHUNK", "slb", key, (long long)1, hdrBuf, hdrBytes);
+  ValkeyModule_EmitAOF(aof, "CF.LOADCHUNK", "slb", key, (long long)1, hdrBuf, hdrBytes);
   RMFree(hdrBuf);
 
   long long cursor = 2;
   auto layers = chain->Layers();
   if (chain->IsLoading()) layers = layers.first(chain->ChunksLoaded());
   for (const auto& layer : layers) {
-    RedisModule_EmitAOF(aof, "CF.LOADCHUNK", "slb", key, cursor++,
+    ValkeyModule_EmitAOF(aof, "CF.LOADCHUNK", "slb", key, cursor++,
       reinterpret_cast<const char*>(layer.cuckoo.GetBucketArray()), layer.cuckoo.GetDataSize());
   }
 }
@@ -281,65 +281,65 @@ size_t CuckooMemUsage(const void* value) {
   return static_cast<const CuckooChain*>(value)->BytesUsed();
 }
 
-size_t CuckooMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
+size_t CuckooMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
   (void)ctx;
   (void)sample_size;
   return CuckooMemUsage(value);
 }
 
-void DigestCuckoo(RedisModuleDigest* digest, void* value) {
+void DigestCuckoo(ValkeyModuleDigest* digest, void* value) {
   auto* chain = static_cast<CuckooChain*>(value);
 
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->TotalItems()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->TotalDeleted()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->NumLayers()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->BucketSize()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->Expansion()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->MaxIterations()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->MaxExpansions()));
-  RedisModule_DigestAddLongLong(digest, chain->IsLoading() ? 1 : 0);
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(chain->TotalItems()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(chain->TotalDeleted()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(chain->NumLayers()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(chain->BucketSize()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(chain->Expansion()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(chain->MaxIterations()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(chain->MaxExpansions()));
+  ValkeyModule_DigestAddLongLong(digest, chain->IsLoading() ? 1 : 0);
 
   if (chain->IsLoading()) {
-    RedisModule_DigestAddLongLong(digest, static_cast<long long>(chain->ChunksLoaded()));
+    ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(chain->ChunksLoaded()));
   }
   for (const auto& layer : chain->Layers()) {
-    RedisModule_DigestAddLongLong(digest, static_cast<long long>(layer.cuckoo.NumBuckets()));
-    RedisModule_DigestAddStringBuffer(digest,
+    ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(layer.cuckoo.NumBuckets()));
+    ValkeyModule_DigestAddStringBuffer(digest,
       reinterpret_cast<const char*>(layer.cuckoo.GetBucketArray()), layer.cuckoo.GetDataSize());
   }
 
-  RedisModule_DigestEndSequence(digest);
+  ValkeyModule_DigestEndSequence(digest);
 }
 
-void* CopyCuckoo2(RedisModuleKeyOptCtx* ctx, const void* value) {
+void* CopyCuckoo2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   (void)ctx;
   return static_cast<const CuckooChain*>(value)->Clone();
 }
 
 // Same "number of allocations" semantics as FreeEffortBloom2: the layers
 // array plus one bucket-array buffer per layer.
-size_t FreeEffortCuckoo2(RedisModuleKeyOptCtx* ctx, const void* value) {
+size_t FreeEffortCuckoo2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   (void)ctx;
   return static_cast<const CuckooChain*>(value)->NumLayers() + 1;
 }
 
-int DefragCuckoo(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value) {
+int DefragCuckoo(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value) {
   (void)key;
   auto* chain = static_cast<CuckooChain*>(*value);
 
-  if (auto* relocated = static_cast<CuckooChain*>(RedisModule_DefragAlloc(ctx, chain))) {
+  if (auto* relocated = static_cast<CuckooChain*>(ValkeyModule_DefragAlloc(ctx, chain))) {
     chain = relocated;
     *value = chain;
   }
 
   if (auto* relocatedLayers =
-        static_cast<CfFilterLayer*>(RedisModule_DefragAlloc(ctx, chain->Layers().data()))) {
+        static_cast<CfFilterLayer*>(ValkeyModule_DefragAlloc(ctx, chain->Layers().data()))) {
     chain->AdoptLayersArray(relocatedLayers);
   }
 
   for (auto& layer : chain->Layers()) {
     if (auto* relocatedBuckets =
-          static_cast<uint8_t*>(RedisModule_DefragAlloc(ctx, layer.cuckoo.GetBucketArray()))) {
+          static_cast<uint8_t*>(ValkeyModule_DefragAlloc(ctx, layer.cuckoo.GetBucketArray()))) {
       layer.cuckoo.AdoptBucketArray(relocatedBuckets);
     }
   }

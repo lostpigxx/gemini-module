@@ -21,7 +21,7 @@ target_include_directories(gemini_timeseries PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(gemini_timeseries PRIVATE redis_module_api)
+target_link_libraries(gemini_timeseries PRIVATE valkey_module_api)
 
 target_compile_options(gemini_timeseries PRIVATE
   -Wall -Wextra -Wpedantic -fno-exceptions
@@ -62,9 +62,9 @@ if(GTest_FOUND)
     target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic)
   endforeach()
 
-  # Scope ts_type.cc and redis_module_api strictly to ts_rdb_test (cross-platform GNU ld hygiene)
+  # Scope ts_type.cc and valkey_module_api strictly to ts_rdb_test (cross-platform GNU ld hygiene)
   add_executable(ts_rdb_test EXCLUDE_FROM_ALL tests/ts_rdb_test.cc src/ts_type.cc)
-  target_link_libraries(ts_rdb_test PRIVATE ts_core_test_lib redis_module_api GTest::gtest_main)
+  target_link_libraries(ts_rdb_test PRIVATE ts_core_test_lib valkey_module_api GTest::gtest_main)
   gemini_register_test(ts_rdb_test)
   list(APPEND test_binaries ts_rdb_test)
   target_compile_options(ts_rdb_test PRIVATE -Wall -Wextra -Wpedantic)

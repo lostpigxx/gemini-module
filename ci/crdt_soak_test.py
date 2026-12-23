@@ -50,13 +50,13 @@ def free_port(host_only=False):
 
 
 def find_server_bin():
-    if os.environ.get("REDIS_SERVER_BIN"):
-        return os.environ["REDIS_SERVER_BIN"]
-    for name in ("redis-server", "valkey-server"):
-        p = shutil.which(name)
-        if p:
-            return p
-    raise RuntimeError("Neither redis-server nor valkey-server found in PATH")
+    for env_key in ("VALKEY_SERVER_BIN", "REDIS_SERVER_BIN", "REDIS_SERVER"):
+        if os.environ.get(env_key):
+            return os.environ[env_key]
+    p = shutil.which("valkey-server")
+    if p:
+        return p
+    raise RuntimeError("valkey-server not found in PATH")
 
 
 def _parse_info(raw):

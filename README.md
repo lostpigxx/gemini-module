@@ -1,8 +1,8 @@
 # gemini-module
 
-> **Release `v1.5.2`** (six modules) · **`gemini-ratelimit` is unreleased** · Target: **Redis 7** (7.2.11) & **Valkey 9** (9.0.5 / 9.1.1) · C++20 · [Changelog](CHANGELOG.md)
+> **Target: Valkey 9.1+** (`9.1.1+`) · C++20 · [Changelog](CHANGELOG.md) · *(Need Redis 7 support? See archive branch `archive/redis7-valkey9`)*
 
-A collection of nine native **Redis 7 & Valkey 9** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`), a Native Delayed / Priority / DAG Task Queue (`gemini-queue`), and conflict-free replicated data types for multi-active deployments (`gemini-crdt`). Each `.so` exports both `RedisModule_OnLoad` and `ValkeyModule_OnLoad`, supporting in-place Redis 7 → Valkey 9 RDB upgrades and live cross-engine `PSYNC` replication.
+A collection of nine native **Valkey 9.1+** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`), a Native Delayed / Priority / DAG Task Queue (`gemini-queue`), and conflict-free replicated data types for multi-active deployments (`gemini-crdt`). Every `.so` uses the official Valkey 9.1 `valkeymodule.h` (`ValkeyModule_OnLoad`) and supports Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`).
 
 ## Modules
 
@@ -32,7 +32,7 @@ RedisJSON-compatible `JSON.*` command suite (`JSON.SET`, `JSON.GET`, `JSON.DEL`,
 - Compact DOM with inline SSO strings and contiguous typed numeric arrays (`int64_t` / `double`) with lazy boxing.
 - SIMD-accelerated parser and serializer (ARM NEON / x86-64 SSE2 / SWAR).
 - RFC 9535 JSONPath filter functions (`length`, `count`, `match`, `search`) with LRU path cache.
-- Dual-mode RDB (native binary & RedisJSON `COMPAT` text), Redis 7 KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
+- Dual-mode RDB (native binary & RedisJSON `COMPAT` text), dynamic KeySpecs, and keyspace notifications for `gemini-search` (`ON JSON`).
 
 ### gemini-search — Full-Text, Vector & Hybrid Search
 
@@ -89,7 +89,7 @@ Delta-state CRDTs (`CRDT.*` command suite) in `gemini_crdt.so`. Every site accep
 
 - **Five Types**: PN-Counter (values beyond `int64` as RESP3 big numbers), add-wins OR-Set, LWW-Register on a hybrid logical clock, MV-Register, and OR-Map with register and counter fields; `CRDT.CLEAR` for observed removes of a whole key.
 - **Delta Synchronization**: `CRDT.CONTEXT` / `CRDT.DELTA` / `CRDT.MERGE` with per-writer dots, `CRDTSTALE` protection against deltas computed for a deleted and re-created key, key-name binding (`CRDTKEY` after `RENAME` / `COPY` / `RESTORE` under another name), causal-stability tombstone collection, and an operator floor for decommissioned sites (`CRDT.GC key FLOOR ctx`).
-- **Persistence & Operations**: `GmCRDT---` RDB (interchangeable between Redis 7.2.11 and Valkey 9), 64 KiB chunked AOF rewrite (`CRDT.LOADCHUNK`), deterministic replication of event deltas, Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`), `DEBUG DIGEST`, `KeySpecs`, `@crdt` / `@crdt-sync` ACL categories where supported, native `CONFIG` (`GeminiCRDT.*`), `INFO GeminiCRDT`, and a standard-library Python syncer (`examples/crdt_syncer`) with direct and HTTP transports and cluster routing.
+- **Persistence & Operations**: `GmCRDT---` RDB, 64 KiB chunked AOF rewrite (`CRDT.LOADCHUNK`), deterministic replication of event deltas, Valkey 9.1 atomic slot migration (`CLUSTER MIGRATESLOTS`), `DEBUG DIGEST`, `KeySpecs`, `@crdt` / `@crdt-sync` ACL categories, native `CONFIG` (`GeminiCRDT.*`), `INFO GeminiCRDT`, and a standard-library Python syncer (`examples/crdt_syncer`) with direct and HTTP transports and cluster routing.
 
 ---
 
@@ -141,20 +141,10 @@ cmake --build build_tsan --parallel
 
 </details>
 
-### Load a source build into Redis 7 or Valkey 9
+### Load a source build into Valkey 9.1+
 
 ```bash
-# Redis 7 (load gemini_json.so before gemini_search.so when indexing JSON documents)
-redis-server \
-  --loadmodule ./build/gemini_bloom.so \
-  --loadmodule ./build/gemini_json.so \
-  --loadmodule ./build/gemini_search.so \
-  --loadmodule ./build/gemini_bitmap.so \
-  --loadmodule ./build/gemini_timeseries.so \
-  --loadmodule ./build/gemini_graph.so \
-  --loadmodule ./build/gemini_ratelimit.so
-
-# Valkey 9 (same .so binaries load natively via ValkeyModule_OnLoad)
+# Valkey 9.1+ (load gemini_json.so before gemini_search.so when indexing JSON documents)
 valkey-server \
   --loadmodule ./build/gemini_bloom.so \
   --loadmodule ./build/gemini_json.so \
@@ -162,7 +152,9 @@ valkey-server \
   --loadmodule ./build/gemini_bitmap.so \
   --loadmodule ./build/gemini_timeseries.so \
   --loadmodule ./build/gemini_graph.so \
-  --loadmodule ./build/gemini_ratelimit.so
+  --loadmodule ./build/gemini_ratelimit.so \
+  --loadmodule ./build/gemini_queue.so \
+  --loadmodule ./build/gemini_crdt.so
 ```
 
 ### Example
@@ -205,7 +197,7 @@ cmake --build build --target gemini_tests --parallel
 (cd build && ctest --output-on-failure)
 # For a single module, use its target, e.g. cmake --build build --target ratelimit_test
 
-# Integration tests (TCL; requires redis-server in $PATH)
+# Integration tests (TCL; requires valkey-server 9.1+ in $PATH)
 tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
 tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/gemini_json.so
 tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/gemini_search.so
@@ -214,15 +206,12 @@ tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl ./build/gemini_tim
 tclsh modules/gemini-graph/tests/tcl/graph_test.tcl ./build/gemini_graph.so
 tclsh modules/gemini-ratelimit/tests/tcl/ratelimit_test.tcl ./build/gemini_ratelimit.so
 tclsh modules/gemini-ratelimit/tests/tcl/ratelimit_repl_test.tcl ./build/gemini_ratelimit.so
+tclsh modules/gemini-queue/tests/tcl/queue_test.tcl ./build/gemini_queue.so
+tclsh modules/gemini-crdt/tests/tcl/crdt_test.tcl ./build/gemini_crdt.so
 
-# For offline Redis builds, preload the dependency image as described in ci/README.md.
-# The default runner can prepare it online on first use.
-# Full Docker CI (Redis 7.2.11 & Valkey 9.0.5: Normal + ASan + TSan, GTest, TCL, compat, Cluster, chaos, soak)
+# Full Docker CI (Valkey 9.1.1: Normal + ASan + TSan, GTest, TCL, RedisBloom compat, Cluster, ASM, chaos, soak)
+# For offline builds, preload gemini-module:valkey9-deps-v1 as described in ci/README.md.
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
-
-# Test against Valkey 9.1 specifically
-docker build --build-arg BASE_IMAGE=valkey/valkey:9.1 -f Dockerfile.valkey9 -t gemini-module:valkey91 .
-docker run --rm -e SOAK_DURATION_SEC=30 gemini-module:valkey91
 
 # Full-stack 6-module soak smoke test (~60s)
 ci/run_full_soak.sh smoke
@@ -237,12 +226,11 @@ For the full CI script inventory, RedisBloom compatibility & migration tests, Cl
 ```text
 gemini-module/
 ├── CMakeLists.txt         # Umbrella CMake build
-├── Dockerfile.redis7      # Redis 7.2.11 CI image (offline with preloaded dependencies)
-├── Dockerfile.valkey9     # Valkey 9 (9.0.5 / 9.1) CI image
-├── ci/                    # CI runner, compat/Cluster tests, benchmarks & soak frameworks
-├── deps/                  # Vendored tarballs for offline Docker builds
+├── Dockerfile.valkey9     # Valkey 9.1.1 offline CI image (uses preloaded valkey9-deps)
+├── ci/                    # CI runner, compat/Cluster/ASM tests, benchmarks & soak frameworks
+├── deps/                  # Vendored RedisBloom tarball for offline Docker compat builds
 ├── doc/                   # Roadmaps, RFCs, optimization & soak design docs
-├── include/               # Shared headers (redismodule.h, test mocks)
+├── include/               # Shared headers (valkeymodule.h, test mocks, KeySpecs/ACL helpers)
 └── modules/
     ├── gemini-bitmap/     # 64-bit Adaptive Roaring Bitmap (RB.*)
     ├── gemini-bloom/      # Bloom / CF / CMS / Top-K / T-Digest

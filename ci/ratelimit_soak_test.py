@@ -120,11 +120,13 @@ def check_settlement(command, reply, expires_at):
 
 
 def find_redis_bin():
-    for name in ("redis-server", "valkey-server"):
-        p = shutil.which(name)
-        if p:
-            return p
-    raise RuntimeError("Neither redis-server nor valkey-server found in PATH")
+    for env_key in ("VALKEY_SERVER_BIN", "REDIS_SERVER_BIN", "REDIS_SERVER"):
+        if os.environ.get(env_key):
+            return os.environ[env_key]
+    p = shutil.which("valkey-server")
+    if p:
+        return p
+    raise RuntimeError("valkey-server not found in PATH")
 
 
 def start_server(bin_path, mod_path, port, workdir, appendonly=False):

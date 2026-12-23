@@ -4,16 +4,16 @@
 #include <cstdint>
 #include <utility>
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #endif
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 namespace gemini_crdt {
 
-int RegisterCrdtCommands(RedisModuleCtx* ctx);
+int RegisterCrdtCommands(ValkeyModuleCtx* ctx);
 
 // CRDT.LOADCHUNK staging area: lives for one loading process or slot import job.
 void ClearCrdtChunkStaging(int dbnum);  // dbnum < 0 clears every database

@@ -6,7 +6,7 @@ gemini-search 是一个基于 C++20 从零实现的 Redis 全文检索、向量�
 
 ### 1.1 目标平台与定位
 
-- **目标 Redis 版本**：仅面向 **Redis 7**（基线 Redis 7.2.11），不考虑 Redis 5/6 兼容。
+- **目标服务端版本**：仅面向 **Valkey 9.1+**（基线 Valkey 9.1.1），支持 `CLUSTER MIGRATESLOTS` 原子槽迁移与 Hash 字段级过期（`HEXPIRE` / `HPEXPIRE` / `HSETEX`）。
 - **Clean-room 原则**：严格仅基于公开命令文档（redis.io）和学术算法（BM25、Porter2、Double Metaphone、HNSW arXiv:1603.09320、RRF、Ray Casting、Chan 并行方差、HyperLogLog、T-Digest）独立设计与实现，禁止阅读或引用 RediSearch 源码（RSALv2/SSPL）。
 - **数据格式** 单机、主从和集群统一使用 RDB AUX v6。`GmSearch-` 的模块编码版本为 15，HNSW 图块版本为 2。
 
@@ -19,7 +19,7 @@ gemini-search 是一个基于 C++20 从零实现的 Redis 全文检索、向量�
 ```
 modules/gemini-search/
   src/
-    redis_search_module.cc   # 模块入口：RedisModule_OnLoad，注册 GmSearch- 与全部回调
+    redis_search_module.cc   # 模块入口：ValkeyModule_OnLoad，注册 GmSearch- 与全部回调
     search_commands.h/.cc    # 公共入口 + RegisterSearchCommands + 1s 周期维护定时器
     search_internal.h        # 命令层内部共享声明（状态访问器、helper、命令函数）
     search_state.cc          # 全局状态（g_indices/g_aliases/g_cursors/词典/配置）与公共 helper
@@ -31,7 +31,7 @@ modules/gemini-search/
     search_rdb.h/.cc         # AUX v6 持久化与加载校验
     cluster_topology.h/.cc   # Redis Cluster 检测、Cluster Bus Hello 自动发现、slot_to_master/owns_slots、IP 白名单与 FT._DEBUG CLUSTER
     cluster_coordinator.h/.cc # 分布式 Coordinator 状态机（DDL 预备与提交、SchemaSync、FT.SEARCH/HYBRID/AGGREGATE/INFO/TAGVALS/SPELLCHECK/SUG/PROFILE/CURSOR）
-    # ── 纯算法核心层（不 include redismodule.h，可独立编译运行 GTest）──
+    # ── 纯算法核心层（不 include valkeymodule.h，可独立编译运行 GTest）──
     index_spec.h/.cc         # Schema 定义（FieldSpec / IndexSpec）
     document_store.h/.cc     # 文档存储与精确内存统计（MemoryUsage）
     tag_index.h/.cc          # TAG 倒排索引（紧凑排序向量 + 槽位复用）
@@ -55,7 +55,7 @@ modules/gemini-search/
     cluster_agg_reduce.h/.cc # FT.AGGREGATE 两阶段 Map-Reduce 全部 12 种 REDUCE 可序列化中间态与并行合并器
 ```
 
-**跨平台链接隔离**：纯算法核心层严禁直接或间接 include `redismodule.h`，确保 Linux GNU ld 下所有 GTest 二进制可独立链接（详见 `doc/cross_platform_linking.md`）。
+**跨平台链接隔离**：纯算法核心层严禁直接或间接 include `valkeymodule.h`，确保 Linux GNU ld 下所有 GTest 二进制可独立链接（详见 `doc/cross_platform_linking.md`）。
 
 ### 2.2 内存与生命周期管理
 
@@ -69,7 +69,7 @@ modules/gemini-search/
   1. 清理超出 `MAXIDLE` 的 `FT.AGGREGATE` 游标；
   2. 自动删除超出 `TEMPORARY <seconds>` 空闲 TTL 的临时索引（含关联别名与 Redis key）。
 - **游标配额**：每个索引最多允许 `kMaxCursorsPerIndex = 128` 个活跃游标，防止客户端泄漏导致内存无限增长。
-- **后台增量异步建索引（Phase 64）**：当 DB key 数量 `>= BG_INDEX_MIN_KEYS` 时，`FT.CREATE` 立即返回 `OK`，后台通过 Redis 7 `RedisModule_CreateTimer` + `RedisModule_ScanCursor` 按时间片（`BG_INDEX_BATCH_KEYS` / `BG_INDEX_TICK_MS`）增量扫描并写入索引，在 `FT.INFO` 中暴露 `indexing` 与 `percent_indexed`，并在 `FT.DROPINDEX` / `FLUSHDB` 时安全取消。
+- **后台增量异步建索引（Phase 64）**：当 DB key 数量 `>= BG_INDEX_MIN_KEYS` 时，`FT.CREATE` 立即返回 `OK`，后台通过 `ValkeyModule_CreateTimer` + `ValkeyModule_ScanCursor` 按时间片（`BG_INDEX_BATCH_KEYS` / `BG_INDEX_TICK_MS`）增量扫描并写入索引，在 `FT.INFO` 中暴露 `indexing` 与 `percent_indexed`，并在 `FT.DROPINDEX` / `FLUSHDB` 时安全取消。
 
 ---
 
@@ -85,7 +85,7 @@ modules/gemini-search/
 - **高级 Schema 与索引选项（Phase 33）**：支持 `TAG SEPARATOR` / `CASESENSITIVE`、`SKIPINITIALSCAN`、索引期 `FILTER <expr>`、`FT.DROPINDEX DD`、`FT.SEARCH FILTER <field> <min> <max>`。
 - **评分与返回增强（Phase 34）**：支持 `SCORER`（`BM25`/`TFIDF`/`TFIDF.DOCNORM`/`DISMAX`/`DOCSCORE`）+ 字段 `WEIGHT` 权重、`EXPLAINSCORE`、`RETURN n field AS alias`、`WITHSORTKEYS`。
 - **多语言词干与通配符（Phase 35）**：支持英文/法文/德文/西班牙文词干（`LANGUAGE english|french|german|spanish`），以及后缀（`*suffix`）、中缀（`*infix*`）通配检索与 `WITHSUFFIXTRIE`。
-- **RESP2 / RESP3**：全部命令使用 `RedisModule_ReplyWith*` 回复，Redis 7 自动完成 RESP2/RESP3 编码。
+- **RESP2 / RESP3**：全部命令使用 `ValkeyModule_ReplyWith*` 回复，Valkey 9.1 自动完成 RESP2/RESP3 编码。
 
 ---
 
@@ -158,11 +158,11 @@ modules/gemini-search/
 - **GTest 单元测试**（21 个测试二进制，覆盖核心算法、集群核心与并发安全）：覆盖 `TextIndex`、`TagIndex`/`NumericIndex`、`VectorIndex`/`HnswIndex`、`HybridFusion`、`SearchExecutor`、`QueryParser`、`ExprEngine`、`Rdb/Aux/AOF/ModuleType`、`ClusterCodec`（含字节级截断/CRC Fuzz）、`ClusterRpc`（并发多路复用、超时丢弃、重启重连、MAC 鉴权、IP 白名单、并发配额）、`ClusterMerger`（10k 文档多模式对拍、BM25 DFS 90% 倾斜、MIGRATE 双写去重）、`ClusterAggReduce`（全部 12 种 Reducer 1/3/5/8 分片对拍）及 ASan+UBSan 内存安全测试。
 - **Tcl 集成测试**（`modules/gemini-search/tests/tcl/search_test.tcl`）：覆盖全部 32 个 `FT.*` 命令、BGSAVE/BGREWRITEAOF 重启、Master-Replica `PSYNC` 复制、Keyspace 事件、`ON JSON` 与 `gemini-json` 联调、RESP3 连接。
 - **SDK 兼容测试**（`ci/sdk_compat_test.py`）：使用 `redis-py` 高层 `r.ft()` API 在 RESP2 与 RESP3 下验证端到端兼容。
-- **Redis 7 Cluster 集成测试**（`ci/cluster_test.py`，9 阶段）：覆盖多节点路由/`MOVED`/`CROSSSLOT`/6 类型 `MIGRATE`、Phase 66 拓扑/RPC/配置、Phase 67 DDL 预备/提交/中止/持久化重启/第 4 节点自愈、Phase 68 3,000 文档 33 查询单机黄金对拍、Phase 69 `FT.HYBRID`/90% 倾斜 BM25 DFS/辅助命令、Phase 70 `FT.AGGREGATE` 全 12 Reducer/跨节点游标/`CLUSTER_AGG_MAX_GROUPS`、Phase 71 并发 500-slot `MIGRATE` 与 6 节点（3M+3R）`SIGKILL` Failover + `CLUSTER_AUTH_TOKEN`。
+- **Valkey 9.1 Cluster 集成测试**（`ci/cluster_test.py`，9 阶段）：覆盖多节点路由/`MOVED`/`CROSSSLOT`/6 类型 `MIGRATE`、Phase 66 拓扑/RPC/配置、Phase 67 DDL 预备/提交/中止/持久化重启/第 4 节点自愈、Phase 68 3,000 文档 33 查询单机黄金对拍、Phase 69 `FT.HYBRID`/90% 倾斜 BM25 DFS/辅助命令、Phase 70 `FT.AGGREGATE` 全 12 Reducer/跨节点游标/`CLUSTER_AGG_MAX_GROUPS`、Phase 71 并发 500-slot `MIGRATE` 与 6 节点（3M+3R）`SIGKILL` Failover + `CLUSTER_AUTH_TOKEN`；另由 `ci/all_modules_atomic_slot_migration_test.py` 覆盖 9 模块 `CLUSTER MIGRATESLOTS` 原子槽迁移。
 - **Python 长稳测试**：
   - 单机 `ci/search_soak_test.py`（RESP2 + RESP3，60s ~500k ops，内存增量 `+0.20 MB`）；
   - 集群 `ci/search_cluster_soak_test.py`（3 节点混合 `HSET`/`JSON.SET`/`DEL`/`FT.SEARCH`/`FT.HYBRID`/`FT.AGGREGATE`/跨节点 `FT.CURSOR`/在线 `MIGRATE`，20s 实测 ~60k ops，零重复、零拒帧、内存增量 `+0.12 MB`）。
-- **Docker CI**：在 `Dockerfile.redis7`（Redis 7.2.11）中通过 `ci/run_tests.sh` 并行运行三模块全部 22 个测试任务（60s 内完成）。
+- **Docker CI**：在 `Dockerfile.valkey9`（Valkey 9.1.1）中通过 `ci/run_tests.sh` 并行运行全 9 模块集成、兼容、Cluster、原子槽迁移、Chaos 与 Soak 回归。
 
 ---
 

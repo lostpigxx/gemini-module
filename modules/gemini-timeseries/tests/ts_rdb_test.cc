@@ -1,8 +1,7 @@
-#define REDISMODULE_EXPERIMENTAL_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 
@@ -18,7 +17,7 @@ using namespace gemini_ts;
 
 class TsRdbTest : public ::testing::Test {
  protected:
-  void SetUp() override { InstallMockRedisModuleIO(); }
+  void SetUp() override { InstallMockValkeyModuleIO(); }
 };
 
 TEST_F(TsRdbTest, RoundTripCompressedAndUncompressedAndOpenRule) {
@@ -355,16 +354,16 @@ TEST_F(TsRdbTest, ManyChunksAndCorruptHugeChunkCountHandledSafely) {
 
   // Truncated RDB claiming 20,000,000 chunks must fail cleanly without pre-allocating
   MockRdbStream bad;
-  RedisModule_SaveUnsigned(bad.IO(), 0);      // retention
-  RedisModule_SaveUnsigned(bad.IO(), 48);     // chunk_size
-  RedisModule_SaveUnsigned(bad.IO(), 1);      // uncompressed
-  RedisModule_SaveUnsigned(bad.IO(), 0);      // block
-  RedisModule_SaveUnsigned(bad.IO(), 0);      // ignore_time
-  RedisModule_SaveDouble(bad.IO(), 0.0);      // ignore_val
-  RedisModule_SaveUnsigned(bad.IO(), 0);      // has_source_key = 0
-  RedisModule_SaveUnsigned(bad.IO(), 0);      // n_labels
-  RedisModule_SaveUnsigned(bad.IO(), 0);      // n_rules
-  RedisModule_SaveUnsigned(bad.IO(), 20000000ULL);  // n_chunks (truncated right after!)
+  ValkeyModule_SaveUnsigned(bad.IO(), 0);      // retention
+  ValkeyModule_SaveUnsigned(bad.IO(), 48);     // chunk_size
+  ValkeyModule_SaveUnsigned(bad.IO(), 1);      // uncompressed
+  ValkeyModule_SaveUnsigned(bad.IO(), 0);      // block
+  ValkeyModule_SaveUnsigned(bad.IO(), 0);      // ignore_time
+  ValkeyModule_SaveDouble(bad.IO(), 0.0);      // ignore_val
+  ValkeyModule_SaveUnsigned(bad.IO(), 0);      // has_source_key = 0
+  ValkeyModule_SaveUnsigned(bad.IO(), 0);      // n_labels
+  ValkeyModule_SaveUnsigned(bad.IO(), 0);      // n_rules
+  ValkeyModule_SaveUnsigned(bad.IO(), 20000000ULL);  // n_chunks (truncated right after!)
   bad.Rewind();
   EXPECT_EQ(RdbLoadTimeSeries(bad.IO(), kTsRdbEncVer), nullptr);
 }
@@ -372,39 +371,39 @@ TEST_F(TsRdbTest, ManyChunksAndCorruptHugeChunkCountHandledSafely) {
 TEST_F(TsRdbTest, RdbV1BackwardCompatAndCorruptM2ScaleAndMetaAppendComplete) {
   // 1. RDB v1 backward compatibility (twa_area integral -> mean conversion, empty source_key = no source)
   MockRdbStream v1;
-  RedisModule_SaveUnsigned(v1.IO(), 0);       // retention
-  RedisModule_SaveUnsigned(v1.IO(), 4096);    // chunk_size
-  RedisModule_SaveUnsigned(v1.IO(), 0);       // compressed
-  RedisModule_SaveUnsigned(v1.IO(), 0);       // block
-  RedisModule_SaveUnsigned(v1.IO(), 0);       // ignore_time
-  RedisModule_SaveDouble(v1.IO(), 0.0);       // ignore_val
-  RedisModule_SaveStringBuffer(v1.IO(), "", 0);  // v1 empty source_key -> no source
-  RedisModule_SaveUnsigned(v1.IO(), 0);       // n_labels
-  RedisModule_SaveUnsigned(v1.IO(), 1);       // n_rules
-  RedisModule_SaveStringBuffer(v1.IO(), "dst", 3);
-  RedisModule_SaveUnsigned(v1.IO(), static_cast<uint64_t>(AggType::kTwa));
-  RedisModule_SaveSigned(v1.IO(), 100);
-  RedisModule_SaveSigned(v1.IO(), 0);
-  RedisModule_SaveUnsigned(v1.IO(), 1);       // has_open_bucket
+  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // retention
+  ValkeyModule_SaveUnsigned(v1.IO(), 4096);    // chunk_size
+  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // compressed
+  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // block
+  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // ignore_time
+  ValkeyModule_SaveDouble(v1.IO(), 0.0);       // ignore_val
+  ValkeyModule_SaveStringBuffer(v1.IO(), "", 0);  // v1 empty source_key -> no source
+  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // n_labels
+  ValkeyModule_SaveUnsigned(v1.IO(), 1);       // n_rules
+  ValkeyModule_SaveStringBuffer(v1.IO(), "dst", 3);
+  ValkeyModule_SaveUnsigned(v1.IO(), static_cast<uint64_t>(AggType::kTwa));
+  ValkeyModule_SaveSigned(v1.IO(), 100);
+  ValkeyModule_SaveSigned(v1.IO(), 0);
+  ValkeyModule_SaveUnsigned(v1.IO(), 1);       // has_open_bucket
   // BucketAccumulator v1 layout (no m2_scale, twa_area = integral = 15.0 * 10 = 150.0)
-  RedisModule_SaveSigned(v1.IO(), 0);         // bucket_start
-  RedisModule_SaveSigned(v1.IO(), 100);       // bucket_end
-  RedisModule_SaveSigned(v1.IO(), 10);        // first_ts
-  RedisModule_SaveSigned(v1.IO(), 20);        // last_ts
-  RedisModule_SaveDouble(v1.IO(), 10.0);      // first_val
-  RedisModule_SaveDouble(v1.IO(), 20.0);      // last_val
-  RedisModule_SaveDouble(v1.IO(), 10.0);      // min_val
-  RedisModule_SaveDouble(v1.IO(), 20.0);      // max_val
-  RedisModule_SaveDouble(v1.IO(), 30.0);      // sum
-  RedisModule_SaveDouble(v1.IO(), 15.0);      // mean
-  RedisModule_SaveDouble(v1.IO(), 50.0);      // m2
-  RedisModule_SaveDouble(v1.IO(), 150.0);     // v1 twa_area (integral over dt=10 -> mean 15.0)
-  RedisModule_SaveSigned(v1.IO(), 10);        // twa_start_ts
-  RedisModule_SaveSigned(v1.IO(), 20);        // twa_end_ts
-  RedisModule_SaveUnsigned(v1.IO(), 2);       // count
-  RedisModule_SaveUnsigned(v1.IO(), 0);       // has_nan
-  RedisModule_SaveUnsigned(v1.IO(), 0);       // has_prev_bucket_last
-  RedisModule_SaveUnsigned(v1.IO(), 0);       // n_chunks
+  ValkeyModule_SaveSigned(v1.IO(), 0);         // bucket_start
+  ValkeyModule_SaveSigned(v1.IO(), 100);       // bucket_end
+  ValkeyModule_SaveSigned(v1.IO(), 10);        // first_ts
+  ValkeyModule_SaveSigned(v1.IO(), 20);        // last_ts
+  ValkeyModule_SaveDouble(v1.IO(), 10.0);      // first_val
+  ValkeyModule_SaveDouble(v1.IO(), 20.0);      // last_val
+  ValkeyModule_SaveDouble(v1.IO(), 10.0);      // min_val
+  ValkeyModule_SaveDouble(v1.IO(), 20.0);      // max_val
+  ValkeyModule_SaveDouble(v1.IO(), 30.0);      // sum
+  ValkeyModule_SaveDouble(v1.IO(), 15.0);      // mean
+  ValkeyModule_SaveDouble(v1.IO(), 50.0);      // m2
+  ValkeyModule_SaveDouble(v1.IO(), 150.0);     // v1 twa_area (integral over dt=10 -> mean 15.0)
+  ValkeyModule_SaveSigned(v1.IO(), 10);        // twa_start_ts
+  ValkeyModule_SaveSigned(v1.IO(), 20);        // twa_end_ts
+  ValkeyModule_SaveUnsigned(v1.IO(), 2);       // count
+  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // has_nan
+  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // has_prev_bucket_last
+  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // n_chunks
   v1.Rewind();
 
   auto* loaded_v1 = static_cast<TimeSeries*>(RdbLoadTimeSeries(v1.IO(), kTsRdbEncVerV1));
@@ -422,39 +421,39 @@ TEST_F(TsRdbTest, RdbV1BackwardCompatAndCorruptM2ScaleAndMetaAppendComplete) {
                            std::numeric_limits<double>::quiet_NaN(),
                            std::numeric_limits<double>::infinity()}) {
     MockRdbStream s;
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 4096);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveDouble(s.IO(), 0.0);
-    RedisModule_SaveUnsigned(s.IO(), 0);  // has_source_key
-    RedisModule_SaveUnsigned(s.IO(), 0);  // n_labels
-    RedisModule_SaveUnsigned(s.IO(), 1);  // n_rules
-    RedisModule_SaveStringBuffer(s.IO(), "dst", 3);
-    RedisModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(AggType::kAvg));
-    RedisModule_SaveSigned(s.IO(), 100);
-    RedisModule_SaveSigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveSigned(s.IO(), 0);
-    RedisModule_SaveSigned(s.IO(), 100);
-    RedisModule_SaveSigned(s.IO(), 10);
-    RedisModule_SaveSigned(s.IO(), 10);
-    RedisModule_SaveDouble(s.IO(), 1.0);
-    RedisModule_SaveDouble(s.IO(), 1.0);
-    RedisModule_SaveDouble(s.IO(), 1.0);
-    RedisModule_SaveDouble(s.IO(), 1.0);
-    RedisModule_SaveDouble(s.IO(), 1.0);
-    RedisModule_SaveDouble(s.IO(), 1.0);
-    RedisModule_SaveDouble(s.IO(), 0.0);
-    RedisModule_SaveDouble(s.IO(), bad_scale);  // corrupt m2_scale
-    RedisModule_SaveDouble(s.IO(), 0.0);
-    RedisModule_SaveSigned(s.IO(), 10);
-    RedisModule_SaveSigned(s.IO(), 10);
-    RedisModule_SaveUnsigned(s.IO(), 1);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 0);
-    RedisModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 4096);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveDouble(s.IO(), 0.0);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);  // has_source_key
+    ValkeyModule_SaveUnsigned(s.IO(), 0);  // n_labels
+    ValkeyModule_SaveUnsigned(s.IO(), 1);  // n_rules
+    ValkeyModule_SaveStringBuffer(s.IO(), "dst", 3);
+    ValkeyModule_SaveUnsigned(s.IO(), static_cast<uint64_t>(AggType::kAvg));
+    ValkeyModule_SaveSigned(s.IO(), 100);
+    ValkeyModule_SaveSigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveSigned(s.IO(), 0);
+    ValkeyModule_SaveSigned(s.IO(), 100);
+    ValkeyModule_SaveSigned(s.IO(), 10);
+    ValkeyModule_SaveSigned(s.IO(), 10);
+    ValkeyModule_SaveDouble(s.IO(), 1.0);
+    ValkeyModule_SaveDouble(s.IO(), 1.0);
+    ValkeyModule_SaveDouble(s.IO(), 1.0);
+    ValkeyModule_SaveDouble(s.IO(), 1.0);
+    ValkeyModule_SaveDouble(s.IO(), 1.0);
+    ValkeyModule_SaveDouble(s.IO(), 1.0);
+    ValkeyModule_SaveDouble(s.IO(), 0.0);
+    ValkeyModule_SaveDouble(s.IO(), bad_scale);  // corrupt m2_scale
+    ValkeyModule_SaveDouble(s.IO(), 0.0);
+    ValkeyModule_SaveSigned(s.IO(), 10);
+    ValkeyModule_SaveSigned(s.IO(), 10);
+    ValkeyModule_SaveUnsigned(s.IO(), 1);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
+    ValkeyModule_SaveUnsigned(s.IO(), 0);
     s.Rewind();
     EXPECT_EQ(RdbLoadTimeSeries(s.IO(), kTsRdbEncVer), nullptr);
   }

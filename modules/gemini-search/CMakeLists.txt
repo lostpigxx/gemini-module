@@ -77,7 +77,7 @@ target_include_directories(gemini_search PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(gemini_search PRIVATE redis_module_api pthread ${GEMINI_SEARCH_TLS_LIBS})
+target_link_libraries(gemini_search PRIVATE valkey_module_api pthread ${GEMINI_SEARCH_TLS_LIBS})
 if(GEMINI_SEARCH_TLS_LIBS)
   target_compile_definitions(gemini_search PRIVATE GEMINI_SEARCH_HAS_TLS=1)
 endif()
@@ -138,7 +138,7 @@ if(GTest_FOUND)
   target_include_directories(search_test_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
-  target_link_libraries(search_test_lib PUBLIC redis_module_api pthread ${GEMINI_SEARCH_TLS_LIBS})
+  target_link_libraries(search_test_lib PUBLIC valkey_module_api pthread ${GEMINI_SEARCH_TLS_LIBS})
   target_compile_definitions(search_test_lib PUBLIC GEMINI_SEARCH_TESTING)
   if(GEMINI_SEARCH_TLS_LIBS)
     target_compile_definitions(search_test_lib PUBLIC GEMINI_SEARCH_HAS_TLS=1)

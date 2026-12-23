@@ -26,7 +26,7 @@ def server(directory, module, *extra):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    args = [os.getenv("REDIS_SERVER_BIN", "redis-server"), "--bind", "127.0.0.1", "--port", str(port),
+    args = [os.getenv("VALKEY_SERVER_BIN") or os.getenv("REDIS_SERVER_BIN", "valkey-server"), "--bind", "127.0.0.1", "--port", str(port),
             "--dir", directory, "--save", "", "--repl-diskless-sync-delay", "0",
             "--enable-debug-command", "local", "--loadmodule", str(Path(f"build/gemini_{module}.so").resolve()),
             *extra]

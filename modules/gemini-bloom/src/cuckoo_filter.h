@@ -73,7 +73,7 @@ public:
   std::optional<CuckooFilter> Clone() const;
 
   // For defrag: adopt a relocated bucket-array buffer. Caller owns the
-  // relocation (e.g. via RedisModule_DefragAlloc) and transfers ownership.
+  // relocation (e.g. via ValkeyModule_DefragAlloc) and transfers ownership.
   void AdoptBucketArray(uint8_t* relocated) { buckets_ = relocated; }
 
   // For RDB/wire deserialization: after populating the bucket array directly

@@ -184,7 +184,7 @@ public:
   std::optional<BloomLayer> Clone() const;
 
   // For defrag: adopt a relocated bit-array buffer. Caller owns the
-  // relocation (e.g. via RedisModule_DefragAlloc) and transfers ownership.
+  // relocation (e.g. via ValkeyModule_DefragAlloc) and transfers ownership.
   void AdoptBitArray(uint8_t* newBitArray) { bitArray_ = newBitArray; }
 
   uint32_t GetHashCount() const { return hashCount_; }

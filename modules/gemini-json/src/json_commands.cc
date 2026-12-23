@@ -21,10 +21,10 @@
 
 // --- Helpers ---
 
-static JsonValue* GetJsonValue(RedisModuleKey* key) {
-  auto* type = RedisModule_ModuleTypeGetType(key);
+static JsonValue* GetJsonValue(ValkeyModuleKey* key) {
+  auto* type = ValkeyModule_ModuleTypeGetType(key);
   if (type != JsonModuleType && type != JsonAlternateType) return nullptr;
-  return static_cast<JsonValue*>(RedisModule_ModuleTypeGetValue(key));
+  return static_cast<JsonValue*>(ValkeyModule_ModuleTypeGetValue(key));
 }
 
 static bool MatchArg(std::string_view arg, std::string_view target) {
@@ -32,20 +32,20 @@ static bool MatchArg(std::string_view arg, std::string_view target) {
   return strncasecmp(arg.data(), target.data(), arg.size()) == 0;
 }
 
-static std::string_view ArgView(RedisModuleString* s) {
+static std::string_view ArgView(ValkeyModuleString* s) {
   size_t len;
-  const char* data = RedisModule_StringPtrLen(s, &len);
+  const char* data = ValkeyModule_StringPtrLen(s, &len);
   return {data, len};
 }
 
-static int ReplyPathError(RedisModuleCtx* ctx, const char* error) {
+static int ReplyPathError(ValkeyModuleCtx* ctx, const char* error) {
   std::string message = error ? error : "invalid path";
   if (!message.starts_with("ERR ")) message.insert(0, "ERR ");
-  return RedisModule_ReplyWithError(ctx, message.c_str());
+  return ValkeyModule_ReplyWithError(ctx, message.c_str());
 }
 
-static const JsonPath* ParsePathFromArgCached(RedisModuleCtx* ctx,
-                                              RedisModuleString* arg) {
+static const JsonPath* ParsePathFromArgCached(ValkeyModuleCtx* ctx,
+                                              ValkeyModuleString* arg) {
   auto sv = ArgView(arg);
   const char* err = nullptr;
   const JsonPath* cached = ParsePathCached(sv, &err);
@@ -56,7 +56,7 @@ static const JsonPath* ParsePathFromArgCached(RedisModuleCtx* ctx,
   return cached;
 }
 
-static bool ParsePathFromArg(RedisModuleCtx* ctx, RedisModuleString* arg,
+static bool ParsePathFromArg(ValkeyModuleCtx* ctx, ValkeyModuleString* arg,
                               JsonPath& out) {
   const JsonPath* cached = ParsePathFromArgCached(ctx, arg);
   if (!cached) return false;
@@ -64,36 +64,36 @@ static bool ParsePathFromArg(RedisModuleCtx* ctx, RedisModuleString* arg,
   return true;
 }
 
-static JsonValue* ParseJsonArg(RedisModuleCtx* ctx, RedisModuleString* arg) {
+static JsonValue* ParseJsonArg(ValkeyModuleCtx* ctx, ValkeyModuleString* arg) {
   auto sv = ArgView(arg);
   auto result = JsonParse(sv);
   if (!result.value) {
     std::string err = "ERR ";
     err += result.error ? result.error : "parse error";
-    RedisModule_ReplyWithError(ctx, err.c_str());
+    ValkeyModule_ReplyWithError(ctx, err.c_str());
     return nullptr;
   }
   return result.value;
 }
 
-static JsonValue* OpenReadOnly(RedisModuleCtx* ctx, RedisModuleString* keyName,
-                               RedisModuleKey** outKey) {
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, keyName, REDISMODULE_READ));
+static JsonValue* OpenReadOnly(ValkeyModuleCtx* ctx, ValkeyModuleString* keyName,
+                               ValkeyModuleKey** outKey) {
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, keyName, VALKEYMODULE_READ));
   if (outKey) *outKey = key;
 
-  int type = RedisModule_KeyType(key);
-  if (type == REDISMODULE_KEYTYPE_EMPTY) {
-    RedisModule_ReplyWithNull(ctx);
+  int type = ValkeyModule_KeyType(key);
+  if (type == VALKEYMODULE_KEYTYPE_EMPTY) {
+    ValkeyModule_ReplyWithNull(ctx);
     return nullptr;
   }
-  if (type != REDISMODULE_KEYTYPE_MODULE) {
-    RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (type != VALKEYMODULE_KEYTYPE_MODULE) {
+    ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     return nullptr;
   }
   auto* val = GetJsonValue(key);
   if (!val) {
-    RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     return nullptr;
   }
   return val;
@@ -106,14 +106,14 @@ static bool IsRootOnlyPath(const JsonPath& path) {
 constexpr const char* kPathLimit = "ERR JSONPath evaluation limit exceeded";
 constexpr const char* kReplyLimit = "ERR JSON reply byte limit exceeded";
 
-static void ReplyWithJsonValue(RedisModuleCtx* ctx, const JsonValue* val,
+static void ReplyWithJsonValue(ValkeyModuleCtx* ctx, const JsonValue* val,
                                const SerializeOptions& opts = {}) {
   auto json = JsonSerialize(val, opts);
   if (json.empty()) {
-    RedisModule_ReplyWithError(ctx, kReplyLimit);
+    ValkeyModule_ReplyWithError(ctx, kReplyLimit);
     return;
   }
-  RedisModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
+  ValkeyModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
 }
 
 // Replace value at a path match location and return the stored live JsonValue*.
@@ -423,20 +423,20 @@ static bool TryCreateAtLeafKey(const JsonPath& path, JsonValue* root,
 }
 
 // --- JSON.SET ---
-static void NotifyJsonEvent(RedisModuleCtx* ctx, const char* event,
-                            RedisModuleString* key) {
-  RedisModule_SignalModifiedKey(ctx, key);
-  RedisModule_NotifyKeyspaceEvent(ctx, REDISMODULE_NOTIFY_MODULE, event, key);
+static void NotifyJsonEvent(ValkeyModuleCtx* ctx, const char* event,
+                            ValkeyModuleString* key) {
+  ValkeyModule_SignalModifiedKey(ctx, key);
+  ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_MODULE, event, key);
 }
 
 // Replace an existing JSON key's root value while preserving its original
 // module type (GmJsonDo- vs ReJSON-RL) and absolute expiration time.
-static bool ReplaceRootKeepingTTL(RedisModuleKey* key, JsonValue* new_val) {
+static bool ReplaceRootKeepingTTL(ValkeyModuleKey* key, JsonValue* new_val) {
   if (!new_val) return false;
-  auto* mt = RedisModule_ModuleTypeGetType(key);
+  auto* mt = ValkeyModule_ModuleTypeGetType(key);
   if (!mt) mt = JsonModuleType;
   void* old = nullptr;
-  if (RedisModule_ModuleTypeReplaceValue(key, mt, new_val, &old) != REDISMODULE_OK) {
+  if (ValkeyModule_ModuleTypeReplaceValue(key, mt, new_val, &old) != VALKEYMODULE_OK) {
     JsonValue::Destroy(new_val);
     return false;
   }
@@ -444,15 +444,15 @@ static bool ReplaceRootKeepingTTL(RedisModuleKey* key, JsonValue* new_val) {
   return true;
 }
 
-static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 4 || argc > 5) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 4 || argc > 5) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
 
   auto* new_val = ParseJsonArg(ctx, argv[3]);
-  if (!new_val) return REDISMODULE_OK;
+  if (!new_val) return VALKEYMODULE_OK;
 
   bool nx = false, xx = false;
   if (argc == 5) {
@@ -461,42 +461,42 @@ static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     else if (MatchArg(opt, "XX")) xx = true;
     else {
       JsonValue::Destroy(new_val);
-      return RedisModule_ReplyWithError(ctx, "ERR syntax error");
+      return ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
     }
   }
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  int key_type = RedisModule_KeyType(key);
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  int key_type = ValkeyModule_KeyType(key);
 
-  if (key_type != REDISMODULE_KEYTYPE_EMPTY &&
-      key_type != REDISMODULE_KEYTYPE_MODULE) {
+  if (key_type != VALKEYMODULE_KEYTYPE_EMPTY &&
+      key_type != VALKEYMODULE_KEYTYPE_MODULE) {
     JsonValue::Destroy(new_val);
-    return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
   }
 
   // --- Key already exists ---
-  if (key_type == REDISMODULE_KEYTYPE_MODULE) {
+  if (key_type == VALKEYMODULE_KEYTYPE_MODULE) {
     auto* existing = GetJsonValue(key);
     if (!existing) {
       JsonValue::Destroy(new_val);
-      return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+      return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
     }
 
     if (IsRootOnlyPath(path)) {
       if (nx) {
         JsonValue::Destroy(new_val);
-        return RedisModule_ReplyWithNull(ctx);
+        return ValkeyModule_ReplyWithNull(ctx);
       }
-      RedisModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
+      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
       NotifyJsonEvent(ctx, "json.set", argv[1]);
-      RedisModule_ReplicateVerbatim(ctx);
-      return RedisModule_ReplyWithSimpleString(ctx, "OK");
+      ValkeyModule_ReplicateVerbatim(ctx);
+      return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
     }
 
     if (nx && !path.is_simple) {
       JsonValue::Destroy(new_val);
-      return RedisModule_ReplyWithError(ctx, "ERR wrong static path");
+      return ValkeyModule_ReplyWithError(ctx, "ERR wrong static path");
     }
 
     EvalBudget budget;
@@ -504,16 +504,16 @@ static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     auto matches = EvaluatePath(path, existing, budget);
     if (budget.exhausted) {
       JsonValue::Destroy(new_val);
-      return RedisModule_ReplyWithError(ctx, kPathLimit);
+      return ValkeyModule_ReplyWithError(ctx, kPathLimit);
     }
 
     if (nx && !matches.empty()) {
       JsonValue::Destroy(new_val);
-      return RedisModule_ReplyWithNull(ctx);
+      return ValkeyModule_ReplyWithNull(ctx);
     }
     if (xx && matches.empty()) {
       JsonValue::Destroy(new_val);
-      return RedisModule_ReplyWithNull(ctx);
+      return ValkeyModule_ReplyWithNull(ctx);
     }
 
     if (!matches.empty()) {
@@ -522,14 +522,14 @@ static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       for (const auto& m : matches) {
         if (m.depth + val_depth > kMaxJsonDepth) {
           JsonValue::Destroy(new_val);
-          return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+          return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
         }
       }
       for (size_t i = 0; i < matches.size(); i++) {
         auto* val_to_set = (i == matches.size() - 1) ? new_val : new_val->Clone();
         if (!val_to_set) continue;
         if (!matches[i].parent) {
-          RedisModule_ModuleTypeSetValue(key, JsonModuleType, val_to_set);
+          ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, val_to_set);
         } else {
           SetAtMatch(matches[i], val_to_set);
         }
@@ -538,40 +538,40 @@ static int CmdSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       bool depth_exceeded = false;
       if (!TryCreateAtLeafKey(path, existing, new_val, budget, &depth_exceeded)) {
         JsonValue::Destroy(new_val);
-        if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+        if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
         if (depth_exceeded) {
-          return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+          return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
         }
         switch (ClassifyUnmatchedSetPath(path)) {
           case UnmatchedSetOutcome::kErrWrongStaticPath:
-            return RedisModule_ReplyWithError(ctx, "ERR wrong static path");
+            return ValkeyModule_ReplyWithError(ctx, "ERR wrong static path");
           case UnmatchedSetOutcome::kErrArrayOutOfRange:
-            return RedisModule_ReplyWithError(ctx, "ERR array index out of range");
+            return ValkeyModule_ReplyWithError(ctx, "ERR array index out of range");
           case UnmatchedSetOutcome::kReturnNull:
-            return RedisModule_ReplyWithNull(ctx);
+            return ValkeyModule_ReplyWithNull(ctx);
         }
       }
     }
 
     NotifyJsonEvent(ctx, "json.set", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
-    return RedisModule_ReplyWithSimpleString(ctx, "OK");
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }
 
   // --- Key is empty ---
   if (xx) {
     JsonValue::Destroy(new_val);
-    return RedisModule_ReplyWithNull(ctx);
+    return ValkeyModule_ReplyWithNull(ctx);
   }
   if (!IsRootOnlyPath(path)) {
     JsonValue::Destroy(new_val);
-    return RedisModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
+    return ValkeyModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
   }
 
-  RedisModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
+  ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, new_val);
   NotifyJsonEvent(ctx, "json.set", argv[1]);
-  RedisModule_ReplicateVerbatim(ctx);
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  ValkeyModule_ReplicateVerbatim(ctx);
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // --- JSON.GET ---
@@ -598,26 +598,26 @@ static const char* ReadSinglePath(JsonValue* root, std::string_view arg,
   return out.empty() ? kReplyLimit : nullptr;
 }
 
-static int ReadLocalPath(RedisModuleCtx* ctx, RedisModuleKey* key, const char* arg,
-                         size_t len, RedisModuleString** result) {
+static int ReadLocalPath(ValkeyModuleCtx* ctx, ValkeyModuleKey* key, const char* arg,
+                         size_t len, ValkeyModuleString** result) {
   *result = nullptr;
-  if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_MODULE) return REDISMODULE_ERR;
+  if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_MODULE) return VALKEYMODULE_ERR;
   auto* root = GetJsonValue(key);
-  if (!root) return REDISMODULE_ERR;
+  if (!root) return VALKEYMODULE_ERR;
   SerializeOptions opts;
   opts.byte_limit = static_cast<size_t>(JsonReplyLimit);
   std::string json;
-  if (ReadSinglePath(root, {arg, len}, opts, json)) return REDISMODULE_ERR;
-  if (!json.empty()) *result = RedisModule_CreateString(ctx, json.data(), json.size());
-  return REDISMODULE_OK;
+  if (ReadSinglePath(root, {arg, len}, opts, json)) return VALKEYMODULE_ERR;
+  if (!json.empty()) *result = ValkeyModule_CreateString(ctx, json.data(), json.size());
+  return VALKEYMODULE_OK;
 }
 
-static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return REDISMODULE_OK;
+  if (!root) return VALKEYMODULE_OK;
 
   SerializeOptions opts{};
   opts.byte_limit = static_cast<size_t>(JsonReplyLimit);
@@ -644,14 +644,14 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (path_args.empty()) {
     ReplyWithJsonValue(ctx, root, opts);
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   if (path_args.size() == 1) {
     std::string json;
     if (const char* err = ReadSinglePath(root, path_args[0], opts, json)) return ReplyPathError(ctx, err);
-    if (json.empty()) return RedisModule_ReplyWithNull(ctx);
-    return RedisModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
+    if (json.empty()) return ValkeyModule_ReplyWithNull(ctx);
+    return ValkeyModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
   }
 
   // Multiple paths:
@@ -679,7 +679,7 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
     if (!path->is_legacy) all_legacy = false;
     auto matches = EvaluatePath(*path, root, budget);
-    if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+    if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
     all_ptrs[idx].reserve(matches.size());
     for (const auto& m : matches) all_ptrs[idx].push_back(m.value);
     lists[idx] = {unique_paths[idx], all_ptrs[idx].data(), all_ptrs[idx].size()};
@@ -691,7 +691,7 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     for (size_t idx = 0; idx < unique_paths.size(); idx++) {
       if (all_ptrs[idx].empty()) {
         std::string msg = "ERR Path '" + std::string(unique_paths[idx]) + "' does not exist";
-        return RedisModule_ReplyWithError(ctx, msg.c_str());
+        return ValkeyModule_ReplyWithError(ctx, msg.c_str());
       }
       values.push_back({unique_paths[idx], all_ptrs[idx][0]});
     }
@@ -699,48 +699,48 @@ static int CmdGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   } else {
     json = JsonSerializeObjectOfArrays(lists.data(), lists.size(), opts);
   }
-  if (json.empty()) return RedisModule_ReplyWithError(ctx, kReplyLimit);
-  RedisModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
-  return REDISMODULE_OK;
+  if (json.empty()) return ValkeyModule_ReplyWithError(ctx, kReplyLimit);
+  ValkeyModule_ReplyWithStringBuffer(ctx, json.data(), json.size());
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.DEL / JSON.FORGET ---
-static int CmdDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdDel(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  int key_type = RedisModule_KeyType(key);
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  int key_type = ValkeyModule_KeyType(key);
 
-  if (key_type == REDISMODULE_KEYTYPE_EMPTY)
-    return RedisModule_ReplyWithLongLong(ctx, 0);
-  if (key_type != REDISMODULE_KEYTYPE_MODULE)
-    return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (key_type == VALKEYMODULE_KEYTYPE_EMPTY)
+    return ValkeyModule_ReplyWithLongLong(ctx, 0);
+  if (key_type != VALKEYMODULE_KEYTYPE_MODULE)
+    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   auto* root = GetJsonValue(key);
-  if (!root) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   JsonPath path;
   if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
   }
 
   if (IsRootOnlyPath(path)) {
-    RedisModule_DeleteKey(key);
+    ValkeyModule_DeleteKey(key);
     NotifyJsonEvent(ctx, "json.del", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
-    return RedisModule_ReplyWithLongLong(ctx, 1);
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithLongLong(ctx, 1);
   }
 
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
-  if (matches.empty()) return RedisModule_ReplyWithLongLong(ctx, 0);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
+  if (matches.empty()) return ValkeyModule_ReplyWithLongLong(ctx, 0);
 
   PruneAndSortMatchesForMutation(matches);
 
@@ -748,7 +748,7 @@ static int CmdDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   bool key_deleted = false;
   for (auto& m : matches) {
     if (!m.parent) {
-      RedisModule_DeleteKey(key);
+      ValkeyModule_DeleteKey(key);
       key_deleted = true;
       deleted++;
       break;
@@ -762,25 +762,25 @@ static int CmdDel(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     if (!key_deleted &&
         ((root->IsArray() && root->ArrayLen() == 0) ||
          (root->IsObject() && root->ObjectLen() == 0))) {
-      RedisModule_DeleteKey(key);
+      ValkeyModule_DeleteKey(key);
     }
     NotifyJsonEvent(ctx, "json.del", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return RedisModule_ReplyWithLongLong(ctx, deleted);
+  return ValkeyModule_ReplyWithLongLong(ctx, deleted);
 }
 
 // --- JSON.TYPE ---
-static int CmdType(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdType(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return REDISMODULE_OK;
+  if (!root) return VALKEYMODULE_OK;
 
   JsonPath path;
   if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
@@ -789,41 +789,41 @@ static int CmdType(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
   if (path.is_legacy) {
-    if (matches.empty()) return RedisModule_ReplyWithNull(ctx);
-    return RedisModule_ReplyWithSimpleString(ctx, JsonTypeName(matches[0].value->Type()));
+    if (matches.empty()) return ValkeyModule_ReplyWithNull(ctx);
+    return ValkeyModule_ReplyWithSimpleString(ctx, JsonTypeName(matches[0].value->Type()));
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   for (auto& m : matches) {
-    RedisModule_ReplyWithSimpleString(ctx, JsonTypeName(m.value->Type()));
+    ValkeyModule_ReplyWithSimpleString(ctx, JsonTypeName(m.value->Type()));
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.ARRAPPEND ---
-static int CmdArrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdArrAppend(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY)
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   auto* root = GetJsonValue(key);
-  if (!root) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
 
   std::vector<JsonValue*> values;
   for (int i = 3; i < argc; i++) {
     auto* v = ParseJsonArg(ctx, argv[i]);
     if (!v) {
       for (auto* prev : values) JsonValue::Destroy(prev);
-      return REDISMODULE_OK;
+      return VALKEYMODULE_OK;
     }
     values.push_back(v);
   }
@@ -833,7 +833,7 @@ static int CmdArrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     for (auto* v : values) JsonValue::Destroy(v);
-    return RedisModule_ReplyWithError(ctx, kPathLimit);
+    return ValkeyModule_ReplyWithError(ctx, kPathLimit);
   }
   int max_val_depth = 0;
   for (auto* v : values) {
@@ -843,23 +843,23 @@ static int CmdArrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsArray()) {
       for (auto* v : values) JsonValue::Destroy(v);
-      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
+      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
     }
     if (matches[0].depth + 1 + max_val_depth > kMaxJsonDepth) {
       for (auto* v : values) JsonValue::Destroy(v);
-      return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+      return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
     }
     auto* arr = matches[0].value;
     for (auto* v : values) arr->ArrayAppend(v);
     NotifyJsonEvent(ctx, "json.arrappend", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
-    return RedisModule_ReplyWithLongLong(ctx, arr->ArrayLen());
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithLongLong(ctx, arr->ArrayLen());
   }
 
   for (const auto& m : matches) {
     if (m.value->IsArray() && m.depth + 1 + max_val_depth > kMaxJsonDepth) {
       for (auto* v : values) JsonValue::Destroy(v);
-      return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+      return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
     }
   }
 
@@ -891,44 +891,44 @@ static int CmdArrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   }
   for (auto* v : values) JsonValue::Destroy(v);
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   for (size_t i = 0; i < matches.size(); i++) {
-    if (reply_lens[i] < 0) RedisModule_ReplyWithNull(ctx);
-    else RedisModule_ReplyWithLongLong(ctx, reply_lens[i]);
+    if (reply_lens[i] < 0) ValkeyModule_ReplyWithNull(ctx);
+    else ValkeyModule_ReplyWithLongLong(ctx, reply_lens[i]);
   }
   if (changed) {
     NotifyJsonEvent(ctx, "json.arrappend", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.ARRINDEX ---
-static int CmdArrIndex(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 4 || argc > 6) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdArrIndex(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 4 || argc > 6) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return REDISMODULE_OK;
+  if (!root) return VALKEYMODULE_OK;
 
   JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
 
   auto* search_val = ParseJsonArg(ctx, argv[3]);
-  if (!search_val) return REDISMODULE_OK;
+  if (!search_val) return VALKEYMODULE_OK;
 
   long long start_arg = 0, stop_arg = 0;
   bool stop_set = false;
   if (argc >= 5) {
-    if (RedisModule_StringToLongLong(argv[4], &start_arg) != REDISMODULE_OK) {
+    if (ValkeyModule_StringToLongLong(argv[4], &start_arg) != VALKEYMODULE_OK) {
       JsonValue::Destroy(search_val);
-      return RedisModule_ReplyWithError(ctx, "ERR invalid start index");
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid start index");
     }
   }
   if (argc >= 6) {
-    if (RedisModule_StringToLongLong(argv[5], &stop_arg) != REDISMODULE_OK) {
+    if (ValkeyModule_StringToLongLong(argv[5], &stop_arg) != VALKEYMODULE_OK) {
       JsonValue::Destroy(search_val);
-      return RedisModule_ReplyWithError(ctx, "ERR invalid stop index");
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid stop index");
     }
     stop_set = true;
   }
@@ -938,7 +938,7 @@ static int CmdArrIndex(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) 
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     JsonValue::Destroy(search_val);
-    return RedisModule_ReplyWithError(ctx, kPathLimit);
+    return ValkeyModule_ReplyWithError(ctx, kPathLimit);
   }
 
   auto FindIndex = [&](JsonValue* arr_val) -> long long {
@@ -1013,54 +1013,54 @@ static int CmdArrIndex(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) 
   if (path.is_legacy) {
     if (matches.empty()) {
       JsonValue::Destroy(search_val);
-      return RedisModule_ReplyWithError(ctx, "ERR path does not exist");
+      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist");
     }
     if (!matches[0].value->IsArray()) {
       JsonValue::Destroy(search_val);
-      return RedisModule_ReplyWithError(ctx, "ERR path is not an array");
+      return ValkeyModule_ReplyWithError(ctx, "ERR path is not an array");
     }
     long long idx = FindIndex(matches[0].value);
     JsonValue::Destroy(search_val);
-    return RedisModule_ReplyWithLongLong(ctx, idx);
+    return ValkeyModule_ReplyWithLongLong(ctx, idx);
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   for (auto& m : matches) {
     if (!m.value->IsArray()) {
-      RedisModule_ReplyWithNull(ctx);
+      ValkeyModule_ReplyWithNull(ctx);
       continue;
     }
-    RedisModule_ReplyWithLongLong(ctx, FindIndex(m.value));
+    ValkeyModule_ReplyWithLongLong(ctx, FindIndex(m.value));
   }
   JsonValue::Destroy(search_val);
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.ARRINSERT ---
-static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 5) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdArrInsert(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 5) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY)
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   auto* root = GetJsonValue(key);
-  if (!root) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
 
   long long index_arg;
-  if (RedisModule_StringToLongLong(argv[3], &index_arg) != REDISMODULE_OK)
-    return RedisModule_ReplyWithError(ctx, "ERR invalid index");
+  if (ValkeyModule_StringToLongLong(argv[3], &index_arg) != VALKEYMODULE_OK)
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid index");
 
   std::vector<JsonValue*> values;
   for (int i = 4; i < argc; i++) {
     auto* v = ParseJsonArg(ctx, argv[i]);
     if (!v) {
       for (auto* prev : values) JsonValue::Destroy(prev);
-      return REDISMODULE_OK;
+      return VALKEYMODULE_OK;
     }
     values.push_back(v);
   }
@@ -1070,7 +1070,7 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     for (auto* v : values) JsonValue::Destroy(v);
-    return RedisModule_ReplyWithError(ctx, kPathLimit);
+    return ValkeyModule_ReplyWithError(ctx, kPathLimit);
   }
   int max_val_depth = 0;
   for (auto* v : values) {
@@ -1080,25 +1080,25 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsArray()) {
       for (auto* v : values) JsonValue::Destroy(v);
-      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
+      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
     }
     if (matches[0].depth + 1 + max_val_depth > kMaxJsonDepth) {
       for (auto* v : values) JsonValue::Destroy(v);
-      return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+      return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
     }
     auto* arr = matches[0].value;
     int64_t len = static_cast<int64_t>(arr->ArrayLen());
     int64_t idx = index_arg < 0 ? index_arg + len : index_arg;
     if (idx < 0 || idx > len) {
       for (auto* v : values) JsonValue::Destroy(v);
-      return RedisModule_ReplyWithError(ctx, "ERR index out of range");
+      return ValkeyModule_ReplyWithError(ctx, "ERR index out of range");
     }
     for (size_t i = 0; i < values.size(); i++) {
       arr->ArrayInsert(static_cast<uint32_t>(idx + static_cast<int64_t>(i)), values[i]);
     }
     NotifyJsonEvent(ctx, "json.arrinsert", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
-    return RedisModule_ReplyWithLongLong(ctx, arr->ArrayLen());
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithLongLong(ctx, arr->ArrayLen());
   }
 
   // Pre-validate depth and insertion index for ALL matched arrays before
@@ -1107,13 +1107,13 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     if (!m.value->IsArray()) continue;
     if (m.depth + 1 + max_val_depth > kMaxJsonDepth) {
       for (auto* v : values) JsonValue::Destroy(v);
-      return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+      return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
     }
     int64_t len = static_cast<int64_t>(m.value->ArrayLen());
     int64_t idx = index_arg < 0 ? index_arg + len : index_arg;
     if (idx < 0 || idx > len) {
       for (auto* v : values) JsonValue::Destroy(v);
-      return RedisModule_ReplyWithError(ctx, "ERR index out of range");
+      return ValkeyModule_ReplyWithError(ctx, "ERR index out of range");
     }
   }
 
@@ -1152,29 +1152,29 @@ static int CmdArrInsert(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   }
   for (auto* v : values) JsonValue::Destroy(v);
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   for (int64_t rlen : reply_lens) {
-    if (rlen < 0) RedisModule_ReplyWithNull(ctx);
-    else RedisModule_ReplyWithLongLong(ctx, rlen);
+    if (rlen < 0) ValkeyModule_ReplyWithNull(ctx);
+    else ValkeyModule_ReplyWithLongLong(ctx, rlen);
   }
   if (changed) {
     NotifyJsonEvent(ctx, "json.arrinsert", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.ARRLEN ---
-static int CmdArrLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdArrLen(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return REDISMODULE_OK;
+  if (!root) return VALKEYMODULE_OK;
 
   JsonPath path;
   if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
@@ -1183,37 +1183,37 @@ static int CmdArrLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
   if (path.is_legacy) {
-    if (matches.empty()) return RedisModule_ReplyWithNull(ctx);
-    if (!matches[0].value->IsArray()) return RedisModule_ReplyWithNull(ctx);
-    return RedisModule_ReplyWithLongLong(ctx, matches[0].value->ArrayLen());
+    if (matches.empty()) return ValkeyModule_ReplyWithNull(ctx);
+    if (!matches[0].value->IsArray()) return ValkeyModule_ReplyWithNull(ctx);
+    return ValkeyModule_ReplyWithLongLong(ctx, matches[0].value->ArrayLen());
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   for (auto& m : matches) {
-    if (!m.value->IsArray()) RedisModule_ReplyWithNull(ctx);
-    else RedisModule_ReplyWithLongLong(ctx, m.value->ArrayLen());
+    if (!m.value->IsArray()) ValkeyModule_ReplyWithNull(ctx);
+    else ValkeyModule_ReplyWithLongLong(ctx, m.value->ArrayLen());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.ARRPOP ---
-static int CmdArrPop(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdArrPop(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY)
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   auto* root = GetJsonValue(key);
-  if (!root) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   JsonPath path;
   if (argc >= 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
@@ -1221,8 +1221,8 @@ static int CmdArrPop(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   long long pop_index_arg = -1;
   if (argc == 4) {
-    if (RedisModule_StringToLongLong(argv[3], &pop_index_arg) != REDISMODULE_OK)
-      return RedisModule_ReplyWithError(ctx, "ERR invalid index");
+    if (ValkeyModule_StringToLongLong(argv[3], &pop_index_arg) != VALKEYMODULE_OK)
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid index");
   }
 
   auto PopResolved = [&](JsonValue* arr) -> JsonValue* {
@@ -1237,20 +1237,20 @@ static int CmdArrPop(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsArray())
-      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
+      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
     auto* arr = matches[0].value;
-    if (arr->ArrayLen() == 0) return RedisModule_ReplyWithNull(ctx);
+    if (arr->ArrayLen() == 0) return ValkeyModule_ReplyWithNull(ctx);
     auto* popped = PopResolved(arr);
-    if (!popped) return RedisModule_ReplyWithNull(ctx);
+    if (!popped) return ValkeyModule_ReplyWithNull(ctx);
     ReplyWithJsonValue(ctx, popped);
     JsonValue::Destroy(popped);
     NotifyJsonEvent(ctx, "json.arrpop", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return VALKEYMODULE_OK;
   }
 
   // Process deepest arrays first to avoid UAF if an outer array pops an inner matched array.
@@ -1289,42 +1289,42 @@ static int CmdArrPop(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     changed = true;
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   for (size_t i = 0; i < matches.size(); i++) {
-    if (!has_reply[i]) RedisModule_ReplyWithNull(ctx);
-    else RedisModule_ReplyWithStringBuffer(ctx, replies[i].data(), replies[i].size());
+    if (!has_reply[i]) ValkeyModule_ReplyWithNull(ctx);
+    else ValkeyModule_ReplyWithStringBuffer(ctx, replies[i].data(), replies[i].size());
   }
   if (changed) {
     NotifyJsonEvent(ctx, "json.arrpop", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.ARRTRIM ---
-static int CmdArrTrim(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 5) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdArrTrim(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 5) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY)
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   auto* root = GetJsonValue(key);
-  if (!root) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
 
   long long start_arg, stop_arg;
-  if (RedisModule_StringToLongLong(argv[3], &start_arg) != REDISMODULE_OK ||
-      RedisModule_StringToLongLong(argv[4], &stop_arg) != REDISMODULE_OK)
-    return RedisModule_ReplyWithError(ctx, "ERR invalid index");
+  if (ValkeyModule_StringToLongLong(argv[3], &start_arg) != VALKEYMODULE_OK ||
+      ValkeyModule_StringToLongLong(argv[4], &stop_arg) != VALKEYMODULE_OK)
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid index");
 
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
   auto TrimResolved = [&](JsonValue* arr) -> bool {
     int64_t len = static_cast<int64_t>(arr->ArrayLen());
@@ -1344,13 +1344,13 @@ static int CmdArrTrim(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsArray())
-      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
+      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
     auto* arr = matches[0].value;
     if (TrimResolved(arr)) {
       NotifyJsonEvent(ctx, "json.arrtrim", argv[1]);
-      RedisModule_ReplicateVerbatim(ctx);
+      ValkeyModule_ReplicateVerbatim(ctx);
     }
-    return RedisModule_ReplyWithLongLong(ctx, arr->ArrayLen());
+    return ValkeyModule_ReplyWithLongLong(ctx, arr->ArrayLen());
   }
 
   // Process deepest arrays first to avoid UAF if an outer trim destroys inner matched arrays.
@@ -1377,29 +1377,29 @@ static int CmdArrTrim(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     new_lens[idx] = nlen;
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   for (size_t i = 0; i < matches.size(); i++) {
-    if (new_lens[i] < 0) RedisModule_ReplyWithNull(ctx);
-    else RedisModule_ReplyWithLongLong(ctx, new_lens[i]);
+    if (new_lens[i] < 0) ValkeyModule_ReplyWithNull(ctx);
+    else ValkeyModule_ReplyWithLongLong(ctx, new_lens[i]);
   }
   if (changed) {
     NotifyJsonEvent(ctx, "json.arrtrim", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.STRAPPEND ---
-static int CmdStrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 3 || argc > 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdStrAppend(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 3 || argc > 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY)
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   auto* root = GetJsonValue(key);
-  if (!root) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   int path_idx, val_idx;
   if (argc == 4) { path_idx = 2; val_idx = 3; }
@@ -1407,17 +1407,17 @@ static int CmdStrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
 
   JsonPath path;
   if (path_idx >= 0) {
-    if (!ParsePathFromArg(ctx, argv[path_idx], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[path_idx], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
   }
 
   auto* append_val = ParseJsonArg(ctx, argv[val_idx]);
-  if (!append_val) return REDISMODULE_OK;
+  if (!append_val) return VALKEYMODULE_OK;
   if (!append_val->IsString()) {
     JsonValue::Destroy(append_val);
-    return RedisModule_ReplyWithError(ctx, "ERR value must be a JSON string");
+    return ValkeyModule_ReplyWithError(ctx, "ERR value must be a JSON string");
   }
   auto append_sv = append_val->GetString();
 
@@ -1426,66 +1426,66 @@ static int CmdStrAppend(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     JsonValue::Destroy(append_val);
-    return RedisModule_ReplyWithError(ctx, kPathLimit);
+    return ValkeyModule_ReplyWithError(ctx, kPathLimit);
   }
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsString()) {
       JsonValue::Destroy(append_val);
-      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not a string");
+      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not a string");
     }
     auto* str_val = matches[0].value;
     if (!str_val->StringAppend(append_sv)) {
       JsonValue::Destroy(append_val);
-      return RedisModule_ReplyWithError(ctx, "ERR string append failed or overflow");
+      return ValkeyModule_ReplyWithError(ctx, "ERR string append failed or overflow");
     }
     size_t new_len = str_val->GetString().size();
     JsonValue::Destroy(append_val);
     NotifyJsonEvent(ctx, "json.strappend", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
-    return RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(new_len));
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(new_len));
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   std::unordered_map<MatchLocKey, long long, MatchLocHash> done_locs;
   bool changed = false;
   for (auto& m : matches) {
-    if (!m.value->IsString()) { RedisModule_ReplyWithNull(ctx); continue; }
+    if (!m.value->IsString()) { ValkeyModule_ReplyWithNull(ctx); continue; }
     MatchLocKey loc = MakeMatchLoc(m);
     if (auto it = done_locs.find(loc); it != done_locs.end()) {
-      if (it->second < 0) RedisModule_ReplyWithNull(ctx);
-      else RedisModule_ReplyWithLongLong(ctx, it->second);
+      if (it->second < 0) ValkeyModule_ReplyWithNull(ctx);
+      else ValkeyModule_ReplyWithLongLong(ctx, it->second);
       continue;
     }
     if (!m.value->StringAppend(append_sv)) {
       done_locs.emplace(std::move(loc), -1);
-      RedisModule_ReplyWithNull(ctx);
+      ValkeyModule_ReplyWithNull(ctx);
       continue;
     }
     long long nlen = static_cast<long long>(m.value->GetString().size());
     done_locs.emplace(std::move(loc), nlen);
-    RedisModule_ReplyWithLongLong(ctx, nlen);
+    ValkeyModule_ReplyWithLongLong(ctx, nlen);
     changed = true;
   }
   JsonValue::Destroy(append_val);
   if (changed) {
     NotifyJsonEvent(ctx, "json.strappend", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.STRLEN ---
-static int CmdStrLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdStrLen(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return REDISMODULE_OK;
+  if (!root) return VALKEYMODULE_OK;
 
   JsonPath path;
   if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
@@ -1494,20 +1494,20 @@ static int CmdStrLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsString())
-      return RedisModule_ReplyWithNull(ctx);
-    return RedisModule_ReplyWithLongLong(ctx, matches[0].value->GetString().size());
+      return ValkeyModule_ReplyWithNull(ctx);
+    return ValkeyModule_ReplyWithLongLong(ctx, matches[0].value->GetString().size());
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   for (auto& m : matches) {
-    if (!m.value->IsString()) RedisModule_ReplyWithNull(ctx);
-    else RedisModule_ReplyWithLongLong(ctx, m.value->GetString().size());
+    if (!m.value->IsString()) ValkeyModule_ReplyWithNull(ctx);
+    else ValkeyModule_ReplyWithLongLong(ctx, m.value->GetString().size());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 __extension__ using JsonInt128 = __int128;
@@ -1582,31 +1582,31 @@ static JsonValue* MultJsonNumbers(const JsonValue* lhs, const JsonValue* rhs, bo
 }
 
 // --- JSON.NUMINCRBY ---
-static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdNumIncrBy(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY)
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   auto* root = GetJsonValue(key);
-  if (!root) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
 
   std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)> incr_val(
       ParseJsonArg(ctx, argv[3]), JsonValue::Destroy);
-  if (!incr_val) return REDISMODULE_OK;
+  if (!incr_val) return VALKEYMODULE_OK;
   if (!incr_val->IsNumber()) {
-    return RedisModule_ReplyWithError(ctx, "ERR value must be a number");
+    return ValkeyModule_ReplyWithError(ctx, "ERR value must be a number");
   }
 
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
   auto IncrementValue = [&](JsonValue* v, bool& overflow) -> JsonValue* {
     return AddJsonNumbers(v, incr_val.get(), overflow);
@@ -1614,22 +1614,22 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsNumber())
-      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not a number");
+      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not a number");
 
     bool overflow = false;
     auto* new_val = IncrementValue(matches[0].value, overflow);
     if (overflow || !new_val)
-      return RedisModule_ReplyWithError(ctx, "ERR result is not a finite number");
+      return ValkeyModule_ReplyWithError(ctx, "ERR result is not a finite number");
     auto result = JsonSerialize(new_val);
     if (matches[0].parent) {
       SetAtMatch(matches[0], new_val);
     } else if (!ReplaceRootKeepingTTL(key, new_val)) {
-      return RedisModule_ReplyWithError(ctx, "ERR failed to update root value");
+      return ValkeyModule_ReplyWithError(ctx, "ERR failed to update root value");
     }
 
     NotifyJsonEvent(ctx, "json.numincrby", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
-    return RedisModule_ReplyWithStringBuffer(ctx, result.data(), result.size());
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithStringBuffer(ctx, result.data(), result.size());
   }
 
   // Pre-check overflow before mutating any match in JSONPath mode
@@ -1641,7 +1641,7 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     computed[i] = IncrementValue(v, overflow);
     if (overflow || !computed[i]) {
       for (auto* c : computed) JsonValue::Destroy(c);
-      return RedisModule_ReplyWithError(ctx, "ERR result is not a finite number");
+      return ValkeyModule_ReplyWithError(ctx, "ERR result is not a finite number");
     }
   }
 
@@ -1663,44 +1663,44 @@ static int CmdNumIncrBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
       SetAtMatch(matches[i], computed[i]);
     } else if (!ReplaceRootKeepingTTL(key, computed[i])) {
       for (size_t j = i + 1; j < computed.size(); j++) JsonValue::Destroy(computed[j]);
-      return RedisModule_ReplyWithError(ctx, "ERR failed to update root value");
+      return ValkeyModule_ReplyWithError(ctx, "ERR failed to update root value");
     }
     changed = true;
   }
   reply += "]";
   if (changed) {
     NotifyJsonEvent(ctx, "json.numincrby", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return RedisModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
+  return ValkeyModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
 }
 
 // --- JSON.NUMMULTBY ---
-static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdNumMultBy(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY)
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   auto* root = GetJsonValue(key);
-  if (!root) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
 
   std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)> mult_val(
       ParseJsonArg(ctx, argv[3]), JsonValue::Destroy);
-  if (!mult_val) return REDISMODULE_OK;
+  if (!mult_val) return VALKEYMODULE_OK;
   if (!mult_val->IsNumber()) {
-    return RedisModule_ReplyWithError(ctx, "ERR value must be a number");
+    return ValkeyModule_ReplyWithError(ctx, "ERR value must be a number");
   }
 
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
   auto MultiplyValue = [&](JsonValue* v, bool& overflow) -> JsonValue* {
     return MultJsonNumbers(v, mult_val.get(), overflow);
@@ -1708,21 +1708,21 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsNumber())
-      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not a number");
+      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not a number");
 
     bool overflow = false;
     auto* new_val = MultiplyValue(matches[0].value, overflow);
     if (overflow || !new_val)
-      return RedisModule_ReplyWithError(ctx, "ERR result is not a finite number");
+      return ValkeyModule_ReplyWithError(ctx, "ERR result is not a finite number");
     auto reply = JsonSerialize(new_val);
     if (matches[0].parent) {
       SetAtMatch(matches[0], new_val);
     } else if (!ReplaceRootKeepingTTL(key, new_val)) {
-      return RedisModule_ReplyWithError(ctx, "ERR failed to update root value");
+      return ValkeyModule_ReplyWithError(ctx, "ERR failed to update root value");
     }
     NotifyJsonEvent(ctx, "json.nummultby", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
-    return RedisModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
   }
 
   std::vector<JsonValue*> computed(matches.size(), nullptr);
@@ -1733,7 +1733,7 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
     computed[i] = MultiplyValue(v, overflow);
     if (overflow || !computed[i]) {
       for (auto* c : computed) JsonValue::Destroy(c);
-      return RedisModule_ReplyWithError(ctx, "ERR result is not a finite number");
+      return ValkeyModule_ReplyWithError(ctx, "ERR result is not a finite number");
     }
   }
 
@@ -1752,22 +1752,22 @@ static int CmdNumMultBy(RedisModuleCtx* ctx, RedisModuleString** argv, int argc)
       SetAtMatch(matches[i], computed[i]);
     } else if (!ReplaceRootKeepingTTL(key, computed[i])) {
       for (size_t j = i + 1; j < computed.size(); j++) JsonValue::Destroy(computed[j]);
-      return RedisModule_ReplyWithError(ctx, "ERR failed to update root value");
+      return ValkeyModule_ReplyWithError(ctx, "ERR failed to update root value");
     }
     changed = true;
   }
   reply += "]";
   if (changed) {
     NotifyJsonEvent(ctx, "json.nummultby", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return RedisModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
+  return ValkeyModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
 }
 
 // Run the same traversal twice so oversized replies fail before the first
 // array header. Charge framing as well as repeated values and object keys.
 struct RespOutput {
-  RedisModuleCtx* ctx;
+  ValkeyModuleCtx* ctx;
   size_t remaining;
   bool resp3;
   bool ok = true;
@@ -1781,23 +1781,23 @@ struct RespOutput {
     return std::to_chars(buf, buf + sizeof(buf), n).ptr - buf;
   }
   void Null() {
-    if (ctx) RedisModule_ReplyWithNull(ctx);
+    if (ctx) ValkeyModule_ReplyWithNull(ctx);
     else Charge(resp3 ? 3 : 5);
   }
   void Array(size_t count) {
-    if (ctx) RedisModule_ReplyWithArray(ctx, count);
+    if (ctx) ValkeyModule_ReplyWithArray(ctx, count);
     else Charge(3 + Digits(count));
   }
   void LongLong(long long value) {
-    if (ctx) RedisModule_ReplyWithLongLong(ctx, value);
+    if (ctx) ValkeyModule_ReplyWithLongLong(ctx, value);
     else Charge(3 + Digits(value));
   }
   void SimpleString(const char* value) {
-    if (ctx) RedisModule_ReplyWithSimpleString(ctx, value);
+    if (ctx) ValkeyModule_ReplyWithSimpleString(ctx, value);
     else Charge(3 + std::strlen(value));
   }
   void StringBuffer(const char* value, size_t len) {
-    if (ctx) RedisModule_ReplyWithStringBuffer(ctx, value, len);
+    if (ctx) ValkeyModule_ReplyWithStringBuffer(ctx, value, len);
     else Charge(5 + Digits(len) + len);
   }
 };
@@ -1867,9 +1867,9 @@ static void ReplyResp(RespOutput& out, const JsonValue* v, int depth = 0) {
   }
 }
 
-static int ReplyStructured(RedisModuleCtx* ctx, const std::vector<PathMatch>& matches, bool legacy, bool keys) {
+static int ReplyStructured(ValkeyModuleCtx* ctx, const std::vector<PathMatch>& matches, bool legacy, bool keys) {
   RespOutput out{nullptr, static_cast<size_t>(JsonReplyLimit),
-                 (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_RESP3) != 0};
+                 (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_RESP3) != 0};
   for (int pass = 0; pass < 2; ++pass) {
     if (!legacy) out.Array(matches.size());
     const size_t count = legacy ? 1 : matches.size();
@@ -1887,23 +1887,23 @@ static int ReplyStructured(RedisModuleCtx* ctx, const std::vector<PathMatch>& ma
         }
       }
     }
-    if (!out.ok) return RedisModule_ReplyWithError(ctx, kReplyLimit);
+    if (!out.ok) return ValkeyModule_ReplyWithError(ctx, kReplyLimit);
     out.ctx = ctx;
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.OBJKEYS ---
-static int CmdObjKeys(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdObjKeys(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return REDISMODULE_OK;
+  if (!root) return VALKEYMODULE_OK;
 
   JsonPath path;
   if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
@@ -1912,23 +1912,23 @@ static int CmdObjKeys(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
-  if (path.is_legacy && matches.empty()) return RedisModule_ReplyWithNull(ctx);
+  if (path.is_legacy && matches.empty()) return ValkeyModule_ReplyWithNull(ctx);
   return ReplyStructured(ctx, matches, path.is_legacy, true);
 }
 
 // --- JSON.OBJLEN ---
-static int CmdObjLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdObjLen(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return REDISMODULE_OK;
+  if (!root) return VALKEYMODULE_OK;
 
   JsonPath path;
   if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
@@ -1937,37 +1937,37 @@ static int CmdObjLen(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsObject())
-      return RedisModule_ReplyWithNull(ctx);
-    return RedisModule_ReplyWithLongLong(ctx, matches[0].value->ObjectLen());
+      return ValkeyModule_ReplyWithNull(ctx);
+    return ValkeyModule_ReplyWithLongLong(ctx, matches[0].value->ObjectLen());
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   for (auto& m : matches) {
-    if (!m.value->IsObject()) RedisModule_ReplyWithNull(ctx);
-    else RedisModule_ReplyWithLongLong(ctx, m.value->ObjectLen());
+    if (!m.value->IsObject()) ValkeyModule_ReplyWithNull(ctx);
+    else ValkeyModule_ReplyWithLongLong(ctx, m.value->ObjectLen());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.CLEAR ---
-static int CmdClear(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdClear(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY)
-    return RedisModule_ReplyWithLongLong(ctx, 0);
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
+    return ValkeyModule_ReplyWithLongLong(ctx, 0);
   auto* root = GetJsonValue(key);
-  if (!root) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   JsonPath path;
   if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
@@ -1976,7 +1976,7 @@ static int CmdClear(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
   PruneAndSortMatchesForMutation(matches);
   int cleared = 0;
   for (auto& m : matches) {
@@ -1997,26 +1997,26 @@ static int CmdClear(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   }
   if (cleared > 0) {
     NotifyJsonEvent(ctx, "json.clear", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return RedisModule_ReplyWithLongLong(ctx, cleared);
+  return ValkeyModule_ReplyWithLongLong(ctx, cleared);
 }
 
 // --- JSON.TOGGLE ---
-static int CmdToggle(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdToggle(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
-  if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY)
-    return RedisModule_ReplyWithError(ctx, "ERR key does not exist");
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
   auto* root = GetJsonValue(key);
-  if (!root) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
 
   JsonPath path;
   if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
@@ -2025,21 +2025,21 @@ static int CmdToggle(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
   if (path.is_legacy) {
     if (matches.empty() || !matches[0].value->IsBool())
-      return RedisModule_ReplyWithError(ctx, "ERR path does not exist or is not a boolean");
+      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not a boolean");
     bool old_val = matches[0].value->GetBool();
     auto* new_val = JsonValue::CreateBool(!old_val);
     if (matches[0].parent) {
       SetAtMatch(matches[0], new_val);
     } else if (!ReplaceRootKeepingTTL(key, new_val)) {
-      return RedisModule_ReplyWithError(ctx, "ERR failed to update root value");
+      return ValkeyModule_ReplyWithError(ctx, "ERR failed to update root value");
     }
     NotifyJsonEvent(ctx, "json.toggle", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
-    return RedisModule_ReplyWithSimpleString(ctx, !old_val ? "true" : "false");
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithSimpleString(ctx, !old_val ? "true" : "false");
   }
 
   // Pre-snapshot booleans before mutating to prevent UAF on duplicate union matches (e.g. $['a','a']).
@@ -2050,40 +2050,40 @@ static int CmdToggle(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     }
   }
 
-  RedisModule_ReplyWithArray(ctx, matches.size());
+  ValkeyModule_ReplyWithArray(ctx, matches.size());
   std::unordered_set<MatchLocKey, MatchLocHash> written_locs;
   bool changed = false;
   for (size_t i = 0; i < matches.size(); i++) {
-    if (target_vals[i] < 0) { RedisModule_ReplyWithNull(ctx); continue; }
+    if (target_vals[i] < 0) { ValkeyModule_ReplyWithNull(ctx); continue; }
     bool toggled = (target_vals[i] == 1);
     if (!written_locs.insert(MakeMatchLoc(matches[i])).second) {
-      RedisModule_ReplyWithLongLong(ctx, toggled ? 1 : 0);
+      ValkeyModule_ReplyWithLongLong(ctx, toggled ? 1 : 0);
       continue;
     }
     auto* new_val = JsonValue::CreateBool(toggled);
     if (matches[i].parent) {
       SetAtMatch(matches[i], new_val);
     } else if (!ReplaceRootKeepingTTL(key, new_val)) {
-      RedisModule_ReplyWithNull(ctx);
+      ValkeyModule_ReplyWithNull(ctx);
       continue;
     }
-    RedisModule_ReplyWithLongLong(ctx, toggled ? 1 : 0);
+    ValkeyModule_ReplyWithLongLong(ctx, toggled ? 1 : 0);
     changed = true;
   }
   if (changed) {
     NotifyJsonEvent(ctx, "json.toggle", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.MGET ---
-static int CmdMGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdMGet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[argc - 1], path)) return REDISMODULE_OK;
+  if (!ParsePathFromArg(ctx, argv[argc - 1], path)) return VALKEYMODULE_OK;
 
   int num_keys = argc - 2;
   EvalBudget budget;
@@ -2092,12 +2092,12 @@ static int CmdMGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   opts.byte_limit = static_cast<size_t>(JsonReplyLimit);
   std::vector<std::string> replies(num_keys);
   for (int i = 1; i <= num_keys; i++) {
-    auto* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, argv[i], REDISMODULE_READ));
-    if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_MODULE) continue;
+    auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[i], VALKEYMODULE_READ));
+    if (ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_MODULE) continue;
     auto* root = GetJsonValue(key);
     if (!root) continue;
     auto matches = EvaluatePath(path, root, budget);
-    if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+    if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
     if (matches.empty()) continue;
     auto& reply = replies[i - 1];
     if (path.is_legacy) {
@@ -2108,27 +2108,27 @@ static int CmdMGet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       for (const auto& m : matches) ptrs.push_back(m.value);
       reply = JsonSerializeArray(ptrs.data(), ptrs.size(), opts);
     }
-    if (reply.empty()) return RedisModule_ReplyWithError(ctx, kReplyLimit);
+    if (reply.empty()) return ValkeyModule_ReplyWithError(ctx, kReplyLimit);
     opts.byte_limit -= reply.size();
   }
-  RedisModule_ReplyWithArray(ctx, num_keys);
+  ValkeyModule_ReplyWithArray(ctx, num_keys);
   for (const auto& reply : replies) {
-    if (reply.empty()) RedisModule_ReplyWithNull(ctx);
-    else RedisModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
+    if (reply.empty()) ValkeyModule_ReplyWithNull(ctx);
+    else ValkeyModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
 // --- JSON.MSET ---
-static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 4 || (argc - 1) % 3 != 0) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdMSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 4 || (argc - 1) % 3 != 0) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   // Evaluate repeated keys in command order on private roots. Commit once
   // per key only after all paths resolve, without retaining read handles.
   using Value = std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)>;
   struct Document {
-    RedisModuleString* key;
+    ValkeyModuleString* key;
     Value root{nullptr, JsonValue::Destroy};
     bool replace_root = false;
   };
@@ -2138,21 +2138,21 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   std::vector<Document> docs;
   for (int i = 1; i < argc; i += 3) {
     JsonPath path;
-    if (!ParsePathFromArg(ctx, argv[i + 1], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[i + 1], path)) return VALKEYMODULE_OK;
     Value value(ParseJsonArg(ctx, argv[i + 2]), JsonValue::Destroy);
-    if (!value) return REDISMODULE_OK;
+    if (!value) return VALKEYMODULE_OK;
 
     auto [it, first] = index.emplace(ArgView(argv[i]), docs.size());
     if (first) {
       docs.push_back(Document{argv[i]});
-      auto* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, argv[i], REDISMODULE_READ));
-      const bool exists = RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_EMPTY;
+      auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[i], VALKEYMODULE_READ));
+      const bool exists = ValkeyModule_KeyType(key) != VALKEYMODULE_KEYTYPE_EMPTY;
       auto* existing = exists ? GetJsonValue(key) : nullptr;
       if (existing && !IsRootOnlyPath(path)) docs.back().root.reset(existing->Clone());
-      RedisModule_CloseKey(key);
-      if (exists && !existing) return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+      ValkeyModule_CloseKey(key);
+      if (exists && !existing) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
       if (existing && !IsRootOnlyPath(path) && !docs.back().root) {
-        return RedisModule_ReplyWithError(ctx, "ERR out of memory");
+        return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
       }
     }
     auto& doc = docs[it->second];
@@ -2161,22 +2161,22 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
       doc.replace_root = true;
       continue;
     }
-    if (!doc.root) return RedisModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
+    if (!doc.root) return ValkeyModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
     auto matches = EvaluatePath(path, doc.root.get(), budget);
-    if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+    if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
     if (matches.empty()) {
       bool exceeded = false;
       if (!TryCreateAtLeafKey(path, doc.root.get(), value.get(), budget, &exceeded)) {
-        if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
-        if (exceeded) return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+        if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
+        if (exceeded) return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
         switch (ClassifyUnmatchedSetPath(path)) {
           case UnmatchedSetOutcome::kErrWrongStaticPath:
-            return RedisModule_ReplyWithError(ctx, "ERR wrong static path");
+            return ValkeyModule_ReplyWithError(ctx, "ERR wrong static path");
           case UnmatchedSetOutcome::kErrArrayOutOfRange:
-            return RedisModule_ReplyWithError(ctx, "ERR array index out of range");
+            return ValkeyModule_ReplyWithError(ctx, "ERR array index out of range");
           case UnmatchedSetOutcome::kReturnNull:
             // Roll back all staged documents atomically without committing.
-            return RedisModule_ReplyWithNull(ctx);
+            return ValkeyModule_ReplyWithNull(ctx);
         }
       }
       value.release();
@@ -2186,37 +2186,37 @@ static int CmdMSet(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     const int value_depth = static_cast<int>(CalcDepth(value.get()));
     for (const auto& match : matches) {
       if (match.depth + value_depth > kMaxJsonDepth) {
-        return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+        return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
       }
     }
     for (size_t j = 0; j < matches.size(); ++j) {
       Value next(j + 1 == matches.size() ? value.release() : value->Clone(), JsonValue::Destroy);
-      if (!next) return RedisModule_ReplyWithError(ctx, "ERR out of memory");
+      if (!next) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
       if (!matches[j].parent) {
         doc.root = std::move(next);
         doc.replace_root = true;
       } else {
-        if (!SetAtMatch(matches[j], next.get())) return RedisModule_ReplyWithError(ctx, "ERR failed to set path");
+        if (!SetAtMatch(matches[j], next.get())) return ValkeyModule_ReplyWithError(ctx, "ERR failed to set path");
         next.release();
       }
     }
   }
 
   for (auto& doc : docs) {
-    auto* key = static_cast<RedisModuleKey*>(RedisModule_OpenKey(ctx, doc.key, REDISMODULE_WRITE));
+    auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, doc.key, VALKEYMODULE_WRITE));
     if (doc.replace_root) {
-      RedisModule_ModuleTypeSetValue(key, JsonModuleType, doc.root.release());
+      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, doc.root.release());
     } else {
       // Keep the original key's TTL for child updates.
       void* old = nullptr;
-      RedisModule_ModuleTypeReplaceValue(key, RedisModule_ModuleTypeGetType(key), doc.root.release(), &old);
+      ValkeyModule_ModuleTypeReplaceValue(key, ValkeyModule_ModuleTypeGetType(key), doc.root.release(), &old);
       JsonValue::Destroy(static_cast<JsonValue*>(old));
     }
-    RedisModule_CloseKey(key);
+    ValkeyModule_CloseKey(key);
   }
   for (const auto& doc : docs) NotifyJsonEvent(ctx, "json.set", doc.key);
-  RedisModule_ReplicateVerbatim(ctx);
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  ValkeyModule_ReplicateVerbatim(ctx);
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // --- JSON.MERGE (RFC 7396) ---
@@ -2330,7 +2330,7 @@ static bool SameTypedJsonValue(const JsonValue* a, const JsonValue* b, int depth
 }
 
 static bool MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*/,
-                       PathMatch& match, RedisModuleKey* key) {
+                       PathMatch& match, ValkeyModuleKey* key) {
   if (!patch->IsObject()) {
     if (SameTypedJsonValue(target, patch)) return false;
     auto* cloned = patch->Clone();
@@ -2338,7 +2338,7 @@ static bool MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*
     if (match.parent) {
       match.value = SetAtMatch(match, cloned);
     } else {
-      RedisModule_ModuleTypeSetValue(key, JsonModuleType, cloned);
+      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, cloned);
       match.value = cloned;
     }
     return true;
@@ -2351,7 +2351,7 @@ static bool MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*
       new_obj = SetAtMatch(match, new_obj);
       match.value = new_obj;
     } else {
-      RedisModule_ModuleTypeSetValue(key, JsonModuleType, new_obj);
+      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, new_obj);
       match.value = new_obj;
     }
     target = new_obj;
@@ -2390,42 +2390,42 @@ static bool MergePatch(JsonValue* target, JsonValue* patch, JsonValue* /*parent*
   return modified;
 }
 
-static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc != 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<RedisModuleKey*>(
-    RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE));
+  auto* key = static_cast<ValkeyModuleKey*>(
+    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
 
   JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
 
   auto* patch = ParseJsonArg(ctx, argv[3]);
-  if (!patch) return REDISMODULE_OK;
+  if (!patch) return VALKEYMODULE_OK;
 
-  int key_type = RedisModule_KeyType(key);
+  int key_type = ValkeyModule_KeyType(key);
 
-  if (key_type == REDISMODULE_KEYTYPE_EMPTY) {
+  if (key_type == VALKEYMODULE_KEYTYPE_EMPTY) {
     if (IsRootOnlyPath(path)) {
       StripNullKeys(patch);
-      RedisModule_ModuleTypeSetValue(key, JsonModuleType, patch);
+      ValkeyModule_ModuleTypeSetValue(key, JsonModuleType, patch);
       NotifyJsonEvent(ctx, "json.merge", argv[1]);
-      RedisModule_ReplicateVerbatim(ctx);
-      return RedisModule_ReplyWithSimpleString(ctx, "OK");
+      ValkeyModule_ReplicateVerbatim(ctx);
+      return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
     }
     JsonValue::Destroy(patch);
-    return RedisModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
+    return ValkeyModule_ReplyWithError(ctx, "ERR new objects must be created at the root");
   }
 
-  if (key_type != REDISMODULE_KEYTYPE_MODULE) {
+  if (key_type != VALKEYMODULE_KEYTYPE_MODULE) {
     JsonValue::Destroy(patch);
-    return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
   }
 
   auto* root = GetJsonValue(key);
   if (!root) {
     JsonValue::Destroy(patch);
-    return RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
   }
 
   EvalBudget budget;
@@ -2433,26 +2433,26 @@ static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   auto matches = EvaluatePath(path, root, budget);
   if (budget.exhausted) {
     JsonValue::Destroy(patch);
-    return RedisModule_ReplyWithError(ctx, kPathLimit);
+    return ValkeyModule_ReplyWithError(ctx, kPathLimit);
   }
   if (matches.empty()) {
     if (patch->IsNull()) {
       JsonValue::Destroy(patch);
-      return RedisModule_ReplyWithSimpleString(ctx, "OK");
+      return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
     }
     StripNullKeys(patch);
     bool depth_exceeded = false;
     if (TryCreateAtLeafKey(path, root, patch, budget, &depth_exceeded)) {
       NotifyJsonEvent(ctx, "json.merge", argv[1]);
-      RedisModule_ReplicateVerbatim(ctx);
-      return RedisModule_ReplyWithSimpleString(ctx, "OK");
+      ValkeyModule_ReplicateVerbatim(ctx);
+      return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
     }
     JsonValue::Destroy(patch);
-    if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+    if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
     if (depth_exceeded) {
-      return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+      return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
     }
-    return RedisModule_ReplyWithError(ctx, "ERR path does not exist");
+    return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist");
   }
 
   PruneAndSortMatchesForMerge(matches, patch->IsObject());
@@ -2460,7 +2460,7 @@ static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   for (const auto& m : matches) {
     if (m.depth + patch_depth > kMaxJsonDepth) {
       JsonValue::Destroy(patch);
-      return RedisModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+      return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
     }
   }
   bool changed = false;
@@ -2471,9 +2471,9 @@ static int CmdMerge(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   JsonValue::Destroy(patch);
   if (changed) {
     NotifyJsonEvent(ctx, "json.merge", argv[1]);
-    RedisModule_ReplicateVerbatim(ctx);
+    ValkeyModule_ReplicateVerbatim(ctx);
   }
-  return RedisModule_ReplyWithSimpleString(ctx, "OK");
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // --- JSON.DEBUG ---
@@ -2497,21 +2497,21 @@ static size_t CalcFields(const JsonValue* v, int depth = 0) {
   return 0;
 }
 
-static int CmdDebug(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdDebug(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto subcmd = ArgView(argv[1]);
 
   if (MatchArg(subcmd, "MEMORY") || MatchArg(subcmd, "DEPTH") || MatchArg(subcmd, "FIELDS")) {
-    if (argc < 3 || argc > 4) return RedisModule_WrongArity(ctx);
+    if (argc < 3 || argc > 4) return ValkeyModule_WrongArity(ctx);
 
     auto* root = OpenReadOnly(ctx, argv[2], nullptr);
-    if (!root) return REDISMODULE_OK;
+    if (!root) return VALKEYMODULE_OK;
 
     JsonPath path;
     if (argc == 4) {
-      if (!ParsePathFromArg(ctx, argv[3], path)) return REDISMODULE_OK;
+      if (!ParsePathFromArg(ctx, argv[3], path)) return VALKEYMODULE_OK;
     } else {
       path.segments.push_back({PathSegType::kRoot, {}, 0, {}, {}, {}});
       path.is_legacy = true;
@@ -2520,7 +2520,7 @@ static int CmdDebug(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     EvalBudget budget;
     budget.read_only = true;
     auto matches = EvaluatePath(path, root, budget);
-    if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+    if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
     bool is_mem = MatchArg(subcmd, "MEMORY");
     bool is_depth = MatchArg(subcmd, "DEPTH");
 
@@ -2531,40 +2531,40 @@ static int CmdDebug(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
     };
 
     if (path.is_legacy) {
-      if (matches.empty()) return RedisModule_ReplyWithLongLong(ctx, 0);
-      return RedisModule_ReplyWithLongLong(ctx, MetricOf(matches[0].value));
+      if (matches.empty()) return ValkeyModule_ReplyWithLongLong(ctx, 0);
+      return ValkeyModule_ReplyWithLongLong(ctx, MetricOf(matches[0].value));
     }
 
-    RedisModule_ReplyWithArray(ctx, matches.size());
+    ValkeyModule_ReplyWithArray(ctx, matches.size());
     for (auto& m : matches) {
-      RedisModule_ReplyWithLongLong(ctx, MetricOf(m.value));
+      ValkeyModule_ReplyWithLongLong(ctx, MetricOf(m.value));
     }
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   if (MatchArg(subcmd, "HELP")) {
-    RedisModule_ReplyWithArray(ctx, 4);
-    RedisModule_ReplyWithSimpleString(ctx, "JSON.DEBUG MEMORY <key> [path] - report memory usage");
-    RedisModule_ReplyWithSimpleString(ctx, "JSON.DEBUG DEPTH <key> [path] - report nesting depth");
-    RedisModule_ReplyWithSimpleString(ctx, "JSON.DEBUG FIELDS <key> [path] - report total field/element count");
-    RedisModule_ReplyWithSimpleString(ctx, "JSON.DEBUG HELP - show help");
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(ctx, 4);
+    ValkeyModule_ReplyWithSimpleString(ctx, "JSON.DEBUG MEMORY <key> [path] - report memory usage");
+    ValkeyModule_ReplyWithSimpleString(ctx, "JSON.DEBUG DEPTH <key> [path] - report nesting depth");
+    ValkeyModule_ReplyWithSimpleString(ctx, "JSON.DEBUG FIELDS <key> [path] - report total field/element count");
+    ValkeyModule_ReplyWithSimpleString(ctx, "JSON.DEBUG HELP - show help");
+    return VALKEYMODULE_OK;
   }
 
-  return RedisModule_ReplyWithError(ctx, "ERR unknown JSON.DEBUG subcommand");
+  return ValkeyModule_ReplyWithError(ctx, "ERR unknown JSON.DEBUG subcommand");
 }
 
 // --- JSON.RESP ---
-static int CmdResp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
-  if (argc < 2 || argc > 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+static int CmdResp(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc < 2 || argc > 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
-  if (!root) return REDISMODULE_OK;
+  if (!root) return VALKEYMODULE_OK;
 
   JsonPath path;
   if (argc == 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return REDISMODULE_OK;
+    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
   } else {
     path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
     path.is_legacy = true;
@@ -2573,23 +2573,23 @@ static int CmdResp(RedisModuleCtx* ctx, RedisModuleString** argv, int argc) {
   EvalBudget budget;
   budget.read_only = true;
   auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return RedisModule_ReplyWithError(ctx, kPathLimit);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
 
-  if (path.is_legacy && matches.empty()) return RedisModule_ReplyWithNull(ctx);
+  if (path.is_legacy && matches.empty()) return ValkeyModule_ReplyWithNull(ctx);
   return ReplyStructured(ctx, matches, path.is_legacy, false);
 }
 
 // --- Command Registration ---
-int RegisterJsonCommands(RedisModuleCtx* ctx) {
+int RegisterJsonCommands(ValkeyModuleCtx* ctx) {
   GeminiJsonReadPath* read_path = ReadLocalPath;
-  if (RedisModule_ExportSharedAPI(ctx, kGeminiJsonReadPath,
-                                   reinterpret_cast<void*>(read_path)) != REDISMODULE_OK) {
-    return REDISMODULE_ERR;
+  if (ValkeyModule_ExportSharedAPI(ctx, kGeminiJsonReadPath,
+                                   reinterpret_cast<void*>(read_path)) != VALKEYMODULE_OK) {
+    return VALKEYMODULE_ERR;
   }
 
   struct CmdEntry {
     const char* name;
-    RedisModuleCmdFunc handler;
+    ValkeyModuleCmdFunc handler;
     const char* flags;
     int firstkey;
     int lastkey;
@@ -2624,19 +2624,19 @@ int RegisterJsonCommands(RedisModuleCtx* ctx) {
   };
 
   for (auto& cmd : commands) {
-    if (RedisModule_CreateCommand(ctx, cmd.name, cmd.handler, cmd.flags,
+    if (ValkeyModule_CreateCommand(ctx, cmd.name, cmd.handler, cmd.flags,
                                   cmd.firstkey, cmd.lastkey, cmd.keystep) ==
-        REDISMODULE_ERR) {
-      return REDISMODULE_ERR;
+        VALKEYMODULE_ERR) {
+      return VALKEYMODULE_ERR;
     }
-    uint64_t flags = REDISMODULE_CMD_KEY_RO | REDISMODULE_CMD_KEY_ACCESS;
+    uint64_t flags = VALKEYMODULE_CMD_KEY_RO | VALKEYMODULE_CMD_KEY_ACCESS;
     if (std::strstr(cmd.flags, "write")) {
-      flags = REDISMODULE_CMD_KEY_RW |
-              (cmd.handler == CmdDel ? REDISMODULE_CMD_KEY_DELETE : REDISMODULE_CMD_KEY_UPDATE);
+      flags = VALKEYMODULE_CMD_KEY_RW |
+              (cmd.handler == CmdDel ? VALKEYMODULE_CMD_KEY_DELETE : VALKEYMODULE_CMD_KEY_UPDATE);
     }
-    if (gemini::SetRangeKeySpec(ctx, cmd.name, cmd.firstkey, cmd.lastkey, cmd.keystep, flags) != REDISMODULE_OK) {
-      return REDISMODULE_ERR;
+    if (gemini::SetRangeKeySpec(ctx, cmd.name, cmd.firstkey, cmd.lastkey, cmd.keystep, flags) != VALKEYMODULE_OK) {
+      return VALKEYMODULE_ERR;
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }

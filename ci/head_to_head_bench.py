@@ -1033,8 +1033,8 @@ def orchestrate(args: argparse.Namespace) -> None:
     if not docker_image_exists(gemini_img):
         raise SystemExit(
             f"Docker image '{gemini_img}' not found. Prepare dependencies once, then build offline.\n"
-            "docker build -f ci/Dockerfile.redis7-deps -t gemini-module:redis7-deps-v2 .\n"
-            f"docker build --network=none --pull=false -f Dockerfile.redis7 -t {gemini_img} ."
+            "docker build -f ci/Dockerfile.valkey9-deps -t gemini-module:valkey9-deps-v1 .\n"
+            f"docker build --network=none --pull=false -f Dockerfile.valkey9 -t {gemini_img} ."
         )
 
     so_dir = "/work/build_linux"
@@ -1080,11 +1080,11 @@ def orchestrate(args: argparse.Namespace) -> None:
 
     if args.only_timeseries:
         ts_rs_img = redis_stack_img or "redis/redis-stack-server:7.2.0-v18"
-        print("=== [TimeSeries 1/2] gemini-timeseries (Redis 7.2.11 + jemalloc) ===")
+        print("=== [TimeSeries 1/2] gemini-timeseries (Valkey 9.1 + jemalloc) ===")
         report["timeseries"]["gemini"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
-                f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                f"valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
                 f"--loadmodule {so_dir}/gemini_timeseries.so"
             ],
             ["--suite", "timeseries", "--target", "gemini"] + quick_flag,
@@ -1110,11 +1110,11 @@ def orchestrate(args: argparse.Namespace) -> None:
         return
 
     if args.only_bitmap:
-        print("=== [Bitmap] gemini-bitmap (RB.*) vs Redis Native Bitmap (Redis 7.2.11 + jemalloc) ===")
+        print("=== [Bitmap] gemini-bitmap (RB.*) vs Native Bitmap (Valkey 9.1 + jemalloc) ===")
         report["bitmap"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
-                f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                f"valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
                 f"--loadmodule {so_dir}/gemini_bitmap.so"
             ],
             ["--suite", "bitmap", "--target", "gemini"] + quick_flag,
@@ -1128,11 +1128,11 @@ def orchestrate(args: argparse.Namespace) -> None:
         return
 
     # --- Standalone benchmarks ---
-    print("=== [1/6] Standalone: gemini-module v1.5.0 (Redis 7.2.11 + jemalloc) ===")
+    print("=== [1/6] Standalone: gemini-module (Valkey 9.1 + jemalloc) ===")
     report["standalone"]["gemini"] = run_in_container_pair(
         repo_root, gemini_img, gemini_img,
         [
-            f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+            f"valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
             f"--loadmodule {so_dir}/gemini_bloom.so "
             f"--loadmodule {so_dir}/gemini_json.so "
             f"--loadmodule {so_dir}/gemini_search.so "
@@ -1142,11 +1142,11 @@ def orchestrate(args: argparse.Namespace) -> None:
         mount_repo=True,
     )
 
-    print("=== [1b/6] Bitmap: gemini-bitmap (RB.*) vs Redis Native Bitmap (Redis 7.2.11 + jemalloc) ===")
+    print("=== [1b/6] Bitmap: gemini-bitmap (RB.*) vs Native Bitmap (Valkey 9.1 + jemalloc) ===")
     report["bitmap"] = run_in_container_pair(
         repo_root, gemini_img, gemini_img,
         [
-            f"redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+            f"valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
             f"--loadmodule {so_dir}/gemini_bitmap.so"
         ],
         ["--suite", "bitmap", "--target", "gemini"] + quick_flag,
@@ -1154,11 +1154,11 @@ def orchestrate(args: argparse.Namespace) -> None:
     )
 
     if not args.only_gemini:
-        print("=== [2/5] Standalone: RedisBloom 2.6.25 (Redis 7.2.11 + jemalloc) ===")
+        print("=== [2/5] Standalone: RedisBloom 2.6.25 (Valkey 9.1 + jemalloc) ===")
         report["standalone"]["redisbloom"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
-                "redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                "valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
                 "--loadmodule /opt/redisbloom.so"
             ],
             ["--suite", "standalone", "--target", "redisbloom"] + quick_flag,
@@ -1197,7 +1197,7 @@ def orchestrate(args: argparse.Namespace) -> None:
     report["cluster"]["gemini_1n"] = run_in_container_pair(
         repo_root, gemini_img, gemini_img,
         [
-            f"redis-server --bind 127.0.0.1 --port 7001 --save '' --appendonly no --loglevel warning "
+            f"valkey-server --bind 127.0.0.1 --port 7001 --save '' --appendonly no --loglevel warning "
             f"--loadmodule {so_dir}/gemini_search.so"
         ],
         ["--suite", "cluster", "--target", "gemini", "--ports", "7001"] + quick_flag,
@@ -1207,13 +1207,13 @@ def orchestrate(args: argparse.Namespace) -> None:
         repo_root, gemini_img, gemini_img,
         [
             f"mkdir -p /tmp/n1 /tmp/n2 /tmp/n3 && "
-            f"redis-server --dir /tmp/n1 --bind 127.0.0.1 --port 7001 --save '' --appendonly no --loglevel warning "
+            f"valkey-server --dir /tmp/n1 --bind 127.0.0.1 --port 7001 --save '' --appendonly no --loglevel warning "
             f"--cluster-enabled yes --cluster-config-file n1.conf --cluster-node-timeout 5000 "
             f"--loadmodule {so_dir}/gemini_search.so --daemonize yes && "
-            f"redis-server --dir /tmp/n2 --bind 127.0.0.1 --port 7002 --save '' --appendonly no --loglevel warning "
+            f"valkey-server --dir /tmp/n2 --bind 127.0.0.1 --port 7002 --save '' --appendonly no --loglevel warning "
             f"--cluster-enabled yes --cluster-config-file n2.conf --cluster-node-timeout 5000 "
             f"--loadmodule {so_dir}/gemini_search.so --daemonize yes && "
-            f"redis-server --dir /tmp/n3 --bind 127.0.0.1 --port 7003 --save '' --appendonly no --loglevel warning "
+            f"valkey-server --dir /tmp/n3 --bind 127.0.0.1 --port 7003 --save '' --appendonly no --loglevel warning "
             f"--cluster-enabled yes --cluster-config-file n3.conf --cluster-node-timeout 5000 "
             f"--loadmodule {so_dir}/gemini_search.so"
         ],
@@ -1264,7 +1264,7 @@ def main() -> None:
     parser.add_argument("--target", default="gemini")
     parser.add_argument("--ports", default="7001")
     parser.add_argument("--quick", action="store_true", help="Shorter dataset/duration for quick smoke run")
-    parser.add_argument("--gemini-image", default="gemini-module:redis7")
+    parser.add_argument("--gemini-image", default="gemini-module:valkey9")
     parser.add_argument("--valkey-image", default="valkey/valkey-bundle:9.0")
     parser.add_argument("--redis-stack-image", default="")
     parser.add_argument("--only-gemini", action="store_true", help="Re-run only gemini-module and merge with existing baseline JSON")

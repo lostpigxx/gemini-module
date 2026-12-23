@@ -2,11 +2,11 @@
 
 ## 1. 概述
 
-`gemini-timeseries`（`gemini_timeseries.so`，模块名 `GeminiTimeSeries`）是面向 **Redis 7（7.2.11）** 与 **Valkey 9（9.0.x / 9.1.x）** 的 Clean-room C++20 高性能时序数据模块，提供全套 `TS.*` 命令（兼容 `redis-py` `r.ts()`）、Gorilla Delta-of-Delta/XOR 压缩块、`ChunkSummary` O(1) 聚合快路径、Compaction Rules 自动降采样、Per-DB 多标签倒排索引、私有二进制 RDB 持久化与分块 `TS.LOADCHUNK` AOF 重写。
+`gemini-timeseries`（`gemini_timeseries.so`，模块名 `GeminiTimeSeries`）是面向 **Valkey 9.1+（9.1.1+）** 的 Clean-room C++20 高性能时序数据模块，提供全套 `TS.*` 命令（兼容 `redis-py` `r.ts()`）、Gorilla Delta-of-Delta/XOR 压缩块、`ChunkSummary` O(1) 聚合快路径、Compaction Rules 自动降采样、Per-DB 多标签倒排索引、私有二进制 RDB 持久化与分块 `TS.LOADCHUNK` AOF 重写。
 
 ## 2. 源码结构与跨平台隔离
 
-| 文件 | 职责 | 是否包含 `redismodule.h` |
+| 文件 | 职责 | 是否包含 `valkeymodule.h` |
 |---|---|---|
 | `rm_alloc.h` | `RedisModule_Alloc` / 标准分配器测试桩统一封装 | 仅非测试构建 |
 | `ts_types.h` | 基础枚举与 POD（`Sample`、`ChunkSummary`、`AggType`、`DuplicatePolicy`、`ComputeBucketStart`/`End`） | 否 |
@@ -20,7 +20,7 @@
 | `ts_codec.h/.cc` | `TS.LOADCHUNK` 分块二进制编解码器 | 否 |
 | `ts_type.h/.cc` | `GmTSeries` RDB / AOF / `mem_usage2` / `copy2` / `unlink2` / `defrag` / `digest` 回调 | 是 |
 | `ts_commands.h/.cc` | 18 条 `TS.*` 命令、`*` 时间戳确定性复制、`KeySpecs` 与 ACL | 是 |
-| `redis_timeseries_module.cc` | `RedisModule_OnLoad` + `ValkeyModule_OnLoad` 双入口、`CONFIG`、`INFO`、事件订阅 | 是 |
+| `redis_timeseries_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG`、`INFO`、事件订阅 | 是 |
 
 ## 3. 核心设计要点
 

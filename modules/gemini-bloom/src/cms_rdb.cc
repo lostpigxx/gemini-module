@@ -42,20 +42,20 @@ static CmsSketch* ReadCmsSketch(RdbReader& r) {
 
   auto [buf, bufLen] = r.GetBlob();
   if (!r.Ok() || !buf) {
-    if (buf) RedisModule_Free(buf);
+    if (buf) ValkeyModule_Free(buf);
     return nullptr;
   }
   if (!ValidateCmsFields(rawWidth, rawDepth, static_cast<uint64_t>(bufLen))) {
-    RedisModule_Free(buf);
+    ValkeyModule_Free(buf);
     return nullptr;
   }
 
-  // Zero-copy adoption of RedisModule_LoadStringBuffer allocation.
+  // Zero-copy adoption of ValkeyModule_LoadStringBuffer allocation.
   auto maybeSketch = CmsSketch::FromLoadedBuffer(
     static_cast<uint32_t>(rawWidth), static_cast<uint32_t>(rawDepth),
     reinterpret_cast<uint32_t*>(buf), totalCount);
   if (!maybeSketch) {
-    RedisModule_Free(buf);
+    ValkeyModule_Free(buf);
     return nullptr;
   }
 
@@ -154,32 +154,32 @@ bool CmsApplyCounterSlice(CmsSketch& sketch, size_t byteOffset, const void* data
 
 // --- Module type callbacks ---
 
-RedisModuleType* CmsType = nullptr;
+ValkeyModuleType* CmsType = nullptr;
 
-void* RdbLoadCms(RedisModuleIO* rdb, int encver) {
+void* RdbLoadCms(ValkeyModuleIO* rdb, int encver) {
   if (encver != kCmsEncVerCurrent) return nullptr;
   RdbReader reader(rdb);
   return ReadCmsSketch(reader);
 }
 
-void RdbSaveCms(RedisModuleIO* rdb, void* value) {
+void RdbSaveCms(ValkeyModuleIO* rdb, void* value) {
   RdbWriter writer(rdb);
   WriteCmsSketch(*static_cast<CmsSketch*>(value), writer);
 }
 
-void AofRewriteCms(RedisModuleIO* aof, RedisModuleString* key, void* value) {
+void AofRewriteCms(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value) {
   auto* sketch = static_cast<CmsSketch*>(value);
 
   size_t chunkBytes = CmsComputeChunkSize(*sketch);
   if (chunkBytes <= kCmsAofChunkBytes) {
     auto* buf = static_cast<char*>(RMAlloc(chunkBytes));
     if (!buf) {
-      RedisModule_LogIOError(aof, "warning",
+      ValkeyModule_LogIOError(aof, "warning",
         "GeminiBloom: CMS AOF rewrite allocation failure, key omitted");
       return;
     }
     CmsSerializeChunk(*sketch, buf);
-    RedisModule_EmitAOF(aof, "CMS.LOADCHUNK", "sb", key, buf, chunkBytes);
+    ValkeyModule_EmitAOF(aof, "CMS.LOADCHUNK", "sb", key, buf, chunkBytes);
     RMFree(buf);
     return;
   }
@@ -188,13 +188,13 @@ void AofRewriteCms(RedisModuleIO* aof, RedisModuleString* key, void* value) {
   // a full copy and staying well under Redis proto-max-bulk-len (512 MiB).
   char hdrBuf[sizeof(CmsWireHeader)];
   size_t hdrLen = CmsSerializeHeaderOnly(*sketch, hdrBuf);
-  RedisModule_EmitAOF(aof, "CMS.LOADCHUNK", "slb", key, (long long)0, hdrBuf, hdrLen);
+  ValkeyModule_EmitAOF(aof, "CMS.LOADCHUNK", "slb", key, (long long)0, hdrBuf, hdrLen);
 
   const char* raw = reinterpret_cast<const char*>(sketch->GetCounterArray());
   uint64_t totalBytes = sketch->GetDataSize();
   for (uint64_t off = 0; off < totalBytes; off += kCmsAofChunkBytes) {
     size_t sliceLen = static_cast<size_t>(std::min<uint64_t>(kCmsAofChunkBytes, totalBytes - off));
-    RedisModule_EmitAOF(aof, "CMS.LOADCHUNK", "slb", key, static_cast<long long>(off + 1),
+    ValkeyModule_EmitAOF(aof, "CMS.LOADCHUNK", "slb", key, static_cast<long long>(off + 1),
                         raw + off, sliceLen);
   }
 }
@@ -212,25 +212,25 @@ size_t CmsMemUsage(const void* value) {
   return sizeof(CmsSketch) + sketch->GetDataSize();
 }
 
-size_t CmsMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
+size_t CmsMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size) {
   (void)ctx;
   (void)sample_size;
   return CmsMemUsage(value);
 }
 
-void DigestCms(RedisModuleDigest* digest, void* value) {
+void DigestCms(ValkeyModuleDigest* digest, void* value) {
   auto* sketch = static_cast<CmsSketch*>(value);
 
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Width()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Depth()));
-  RedisModule_DigestAddLongLong(digest, static_cast<long long>(sketch->TotalCount()));
-  RedisModule_DigestAddStringBuffer(digest,
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Width()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->Depth()));
+  ValkeyModule_DigestAddLongLong(digest, static_cast<long long>(sketch->TotalCount()));
+  ValkeyModule_DigestAddStringBuffer(digest,
     reinterpret_cast<const char*>(sketch->GetCounterArray()), sketch->GetDataSize());
 
-  RedisModule_DigestEndSequence(digest);
+  ValkeyModule_DigestEndSequence(digest);
 }
 
-void* CopyCms2(RedisModuleKeyOptCtx* ctx, const void* value) {
+void* CopyCms2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   (void)ctx;
   auto maybeCopy = static_cast<const CmsSketch*>(value)->Clone();
   if (!maybeCopy) return nullptr;
@@ -240,23 +240,23 @@ void* CopyCms2(RedisModuleKeyOptCtx* ctx, const void* value) {
   return sketch;
 }
 
-size_t FreeEffortCms2(RedisModuleKeyOptCtx* ctx, const void* value) {
+size_t FreeEffortCms2(ValkeyModuleKeyOptCtx* ctx, const void* value) {
   (void)ctx;
   (void)value;
   return 2;  // sketch object + counters buffer
 }
 
-int DefragCms(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value) {
+int DefragCms(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value) {
   (void)key;
   auto* sketch = static_cast<CmsSketch*>(*value);
 
-  if (auto* relocated = static_cast<CmsSketch*>(RedisModule_DefragAlloc(ctx, sketch))) {
+  if (auto* relocated = static_cast<CmsSketch*>(ValkeyModule_DefragAlloc(ctx, sketch))) {
     sketch = relocated;
     *value = sketch;
   }
 
   if (auto* relocatedCounters =
-        static_cast<uint32_t*>(RedisModule_DefragAlloc(ctx, sketch->GetCounterArray()))) {
+        static_cast<uint32_t*>(ValkeyModule_DefragAlloc(ctx, sketch->GetCounterArray()))) {
     sketch->AdoptCounterArray(relocatedCounters);
   }
 

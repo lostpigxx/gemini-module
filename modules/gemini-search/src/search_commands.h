@@ -1,16 +1,16 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _SEARCH_CMD_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _SEARCH_CMD_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _SEARCH_CMD_API_DEFINED
 #endif
 
@@ -110,7 +110,7 @@ struct IndexEntry {
   }
 };
 
-int RegisterSearchCommands(RedisModuleCtx* ctx);
+int RegisterSearchCommands(ValkeyModuleCtx* ctx);
 
 IndexEntry* GetIndexEntry(const std::string& name);
 std::shared_ptr<IndexEntry> GetIndexEntryShared(const std::string& name);

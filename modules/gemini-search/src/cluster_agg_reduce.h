@@ -157,7 +157,7 @@ struct ClusterAggPlanSplit {
   std::vector<std::pair<std::string, bool>> raw_sortby_keys;
 };
 
-// Pure C++ helpers (zero redismodule.h dependency)
+// Pure C++ helpers (zero valkeymodule.h dependency)
 bool TryParseAggDouble(const std::string& s, double& out);
 void ApplyAggLimit(std::vector<AggRow>& rows, long long offset, long long count);
 void ApplyAggSortby(std::vector<AggRow>& rows,

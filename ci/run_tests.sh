@@ -56,10 +56,17 @@ cmake_configure() {
   cmake "${args[@]}" "$@"
 }
 
-if command -v redis-server >/dev/null 2>&1; then
-  SERVER_VER=$(redis-server --version)
+SERVER_BIN="${VALKEY_SERVER_BIN:-${REDIS_SERVER_BIN:-valkey-server}}"
+if [[ "$SERVER_BIN" == */* ]]; then
+  export PATH="$(dirname "$SERVER_BIN"):$PATH"
+fi
+export VALKEY_SERVER_BIN="$SERVER_BIN"
+export REDIS_SERVER_BIN="$SERVER_BIN"
+export REDIS_SERVER="$SERVER_BIN"
+if command -v "$SERVER_BIN" >/dev/null 2>&1; then
+  SERVER_VER=$("$SERVER_BIN" --version)
 else
-  SERVER_VER="(no redis-server; gtest-only)"
+  SERVER_VER="(no valkey-server; gtest-only)"
 fi
 header "Server: $SERVER_VER (mode=$CI_MODE, nproc=$NPROC, max_jobs=$MAX_PARALLEL_JOBS, ninja=$HAS_NINJA, ccache=$HAS_CCACHE)"
 
@@ -161,7 +168,11 @@ fi
 if [[ $RUN_INTEGRATION == 1 || $RUN_SOAK == 1 ]]; then
   export PYTHONUNBUFFERED=1
   python3 -c 'import sys; sys.exit(0 if __debug__ else "Python assertions disabled")' || exit 1
-  if [[ -n ${EXPECTED_SERVER:-} && "$SERVER_VER" != "$EXPECTED_SERVER "* ]]; then
+  if ! [[ "$SERVER_VER" =~ ^Valkey\ server\ v=9\.([1-9][0-9]*)\.|^Valkey\ server\ v=([1-9][0-9]+)\. ]]; then
+    red "Valkey 9.1+ is required, got: $SERVER_VER"
+    exit 1
+  fi
+  if [[ -n ${EXPECTED_SERVER:-} && "$SERVER_VER" != "$EXPECTED_SERVER"* ]]; then
     red "Expected $EXPECTED_SERVER, got $SERVER_VER"
     exit 1
   fi
@@ -273,6 +284,8 @@ launch_job "Cluster: gemini-crdt 3-node Cluster + multi-site sync" \
   python3 ci/crdt_cluster_test.py "./$BUILD_DIR/gemini_crdt.so"
 launch_job "Cluster: gemini-crdt atomic slot migration (Valkey 9)" \
   python3 ci/crdt_atomic_slot_migration_test.py "./$BUILD_DIR/gemini_crdt.so"
+launch_job "Cluster: all 9 modules atomic slot migration (Valkey 9.1)" \
+  python3 ci/all_modules_atomic_slot_migration_test.py "./$BUILD_DIR"
 launch_job "Cluster: 3-node Cluster" \
   python3 ci/cluster_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so"
 launch_job "Chaos: 6-node 3-module combined chaos" \

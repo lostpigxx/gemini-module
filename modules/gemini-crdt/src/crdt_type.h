@@ -9,11 +9,11 @@
 #include <unordered_map>
 #include <vector>
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #endif
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #include "crdt_hlc.h"
@@ -30,7 +30,7 @@ inline constexpr long long kMaxTombstonesConfigLimit = 10000000;
 inline constexpr long long kDefaultWriterCompactThreshold = 256;
 inline constexpr long long kMaxWriterCompactThreshold = 65536;
 
-extern RedisModuleType* CrdtModuleType;
+extern ValkeyModuleType* CrdtModuleType;
 
 struct CrdtModuleConfig {
   std::string site_id;  // immutable after load; empty = not configured
@@ -283,17 +283,17 @@ CrdtObject* NewCrdtObject(CrdtType type);
 // Destroys a CrdtObject without recording remembered write_gen (use for error/discard paths).
 void DestroyCrdtObject(CrdtObject* obj);
 
-void* RdbLoadCrdt(RedisModuleIO* rdb, int encver);
-void RdbSaveCrdt(RedisModuleIO* rdb, void* value);
-void AuxSaveCrdt2(RedisModuleIO* rdb, int when);
-int AuxLoadCrdt(RedisModuleIO* rdb, int encver, int when);
-void AofRewriteCrdt(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void* RdbLoadCrdt(ValkeyModuleIO* rdb, int encver);
+void RdbSaveCrdt(ValkeyModuleIO* rdb, void* value);
+void AuxSaveCrdt2(ValkeyModuleIO* rdb, int when);
+int AuxLoadCrdt(ValkeyModuleIO* rdb, int encver, int when);
+void AofRewriteCrdt(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeCrdt(void* value);
-void UnlinkCrdt2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t CrdtMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
-void DigestCrdt(RedisModuleDigest* md, void* value);
-void* CopyCrdt2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortCrdt2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragCrdt(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+void UnlinkCrdt2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t CrdtMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestCrdt(ValkeyModuleDigest* md, void* value);
+void* CopyCrdt2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortCrdt2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragCrdt(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);
 
 }  // namespace gemini_crdt

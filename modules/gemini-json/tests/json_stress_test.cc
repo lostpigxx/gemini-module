@@ -2,12 +2,12 @@
 // Exercises extreme inputs, pathological JSONPath queries, byte-by-byte RDB
 // truncation/corruption, high-churn DOM mutations, and multi-MB documents.
 
-#define REDISMODULE_API
+#define VALKEYMODULE_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 #include "json_parse.h"
@@ -25,7 +25,7 @@ extern "C" {
 
 class JsonStressTestEnv : public ::testing::Environment {
 public:
-  void SetUp() override { InstallMockRedisModuleIO(); }
+  void SetUp() override { InstallMockValkeyModuleIO(); }
 };
 static auto* const gStressEnv [[maybe_unused]] =
     ::testing::AddGlobalTestEnvironment(new JsonStressTestEnv);

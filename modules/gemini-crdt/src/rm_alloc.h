@@ -23,32 +23,32 @@ inline void RMFree(void* p) { std::free(p); }
 
 #else
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _CRDT_ALLOC_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _CRDT_ALLOC_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _CRDT_ALLOC_API_DEFINED
 #endif
 
-inline void* RMAlloc(size_t n) { return RedisModule_Alloc(n == 0 ? 1 : n); }
+inline void* RMAlloc(size_t n) { return ValkeyModule_Alloc(n == 0 ? 1 : n); }
 inline void* RMCalloc(size_t count, size_t size) {
-  return RedisModule_Calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
+  return ValkeyModule_Calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
 }
-inline void* RMRealloc(void* p, size_t n) { return RedisModule_Realloc(p, n == 0 ? 1 : n); }
-inline void RMFree(void* p) { RedisModule_Free(p); }
+inline void* RMRealloc(void* p, size_t n) { return ValkeyModule_Realloc(p, n == 0 ? 1 : n); }
+inline void RMFree(void* p) { ValkeyModule_Free(p); }
 
 #endif
 
 namespace gemini_crdt {
 
-// Routes STL container memory through RedisModule_Alloc so that CRDT state is accounted in used_memory.
+// Routes STL container memory through ValkeyModule_Alloc so that CRDT state is accounted in used_memory.
 // On 64-bit macOS/Linux (system malloc & jemalloc), allocations >= 16 bytes are 16-byte aligned
 // (__STDCPP_DEFAULT_NEW_ALIGNMENT__), which covers __int128_t (FoldedCounter) even where max_align_t is 8.
 inline constexpr size_t kRmMaxAlign =

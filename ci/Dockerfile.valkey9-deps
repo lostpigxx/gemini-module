@@ -1,0 +1,29 @@
+# Prepare once on a connected builder, then transfer with docker save/load.
+ARG BASE_IMAGE=valkey/valkey:9.1.1
+FROM ${BASE_IMAGE}
+
+ARG APT_MIRROR=""
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN if [ -n "${APT_MIRROR}" ]; then \
+      sed -i "s|http://deb.debian.org|https://${APT_MIRROR}|g; s|https://deb.debian.org|https://${APT_MIRROR}|g" \
+        /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ccache \
+    cmake \
+    g++ \
+    libgtest-dev \
+    libssl-dev \
+    ninja-build \
+    openssl \
+    python3 \
+    python3-redis \
+    tcl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN if [ -d /usr/src/gtest ] && [ ! -f /usr/lib/libgtest.a ] && [ ! -f /usr/lib/aarch64-linux-gnu/libgtest.a ] && [ ! -f /usr/lib/x86_64-linux-gnu/libgtest.a ]; then \
+      cd /usr/src/gtest && cmake . && make -j$(nproc) && \
+      (cp lib/*.a /usr/lib/ 2>/dev/null || cp *.a /usr/lib/ 2>/dev/null || true); \
+    fi

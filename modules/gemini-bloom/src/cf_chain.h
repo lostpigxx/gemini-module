@@ -43,7 +43,7 @@ public:
   CuckooChain* Clone() const;
 
   // For defrag: adopt a relocated layers array. Caller owns the
-  // relocation (e.g. via RedisModule_DefragAlloc) and transfers ownership.
+  // relocation (e.g. via ValkeyModule_DefragAlloc) and transfers ownership.
   void AdoptLayersArray(CfFilterLayer* relocated) { layers_ = relocated; }
 
   std::span<CfFilterLayer> Layers() { return {layers_, numLayers_}; }

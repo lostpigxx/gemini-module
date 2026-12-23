@@ -6,6 +6,7 @@
 #include "query_parser.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <charconv>
 #include <cstdlib>
@@ -26,19 +27,19 @@ using gemini_search::ReduceOp;
 
 namespace {
 
-bool ParseAggLong(RedisModuleString* arg, long long& out) {
-  return RedisModule_StringToLongLong(arg, &out) == REDISMODULE_OK;
+bool ParseAggLong(ValkeyModuleString* arg, long long& out) {
+  return ValkeyModule_StringToLongLong(arg, &out) == VALKEYMODULE_OK;
 }
 
-bool ParseAggU64(RedisModuleString* arg, uint64_t& out) {
+bool ParseAggU64(ValkeyModuleString* arg, uint64_t& out) {
   auto s = ArgView(arg);
   if (s.empty()) return false;
   auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
   return ec == std::errc{} && end == s.data() + s.size();
 }
 
-bool ParseAggDouble(RedisModuleString* arg, double& out) {
-  return RedisModule_StringToDouble(arg, &out) == REDISMODULE_OK && std::isfinite(out);
+bool ParseAggDouble(ValkeyModuleString* arg, double& out) {
+  return ValkeyModule_StringToDouble(arg, &out) == VALKEYMODULE_OK && std::isfinite(out);
 }
 
 constexpr const char* kInternalDocIdKey = "\x01__doc_id";
@@ -456,39 +457,39 @@ gemini_search::RpcCursorResponse ExecuteLocalCursorOp(
   return resp;
 }
 
-void ReplyAggFieldValue(RedisModuleCtx* ctx, std::string_view value, bool is_list) {
+void ReplyAggFieldValue(ValkeyModuleCtx* ctx, std::string_view value, bool is_list) {
   if (!is_list) {
-    RedisModule_ReplyWithStringBuffer(ctx, value.data(), value.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, value.data(), value.size());
     return;
   }
   std::vector<std::string_view> elems;
   if (!gemini_search::DecodeAggList(value, elems)) {
-    RedisModule_ReplyWithError(ctx, "ERR invalid aggregate list");
+    ValkeyModule_ReplyWithError(ctx, "ERR invalid aggregate list");
     return;
   }
-  RedisModule_ReplyWithArray(ctx, static_cast<long>(elems.size()));
-  for (auto elem : elems) RedisModule_ReplyWithStringBuffer(ctx, elem.data(), elem.size());
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(elems.size()));
+  for (auto elem : elems) ValkeyModule_ReplyWithStringBuffer(ctx, elem.data(), elem.size());
 }
 
-void ReplyCursorBatch(RedisModuleCtx* ctx, uint64_t cursor_id,
+void ReplyCursorBatch(ValkeyModuleCtx* ctx, uint64_t cursor_id,
                              AggCursor& cursor) {
   size_t end = std::min(cursor.pos + cursor.batch_size, cursor.rows.size());
   size_t count = end - cursor.pos;
 
   // Reply: [[count, row0, ...], cursor_id]
-  RedisModule_ReplyWithArray(ctx, 2);
+  ValkeyModule_ReplyWithArray(ctx, 2);
 
-  RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(count));
-  RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(count));
+  ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(count));
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(count));
   for (size_t ri = cursor.pos; ri < end; ri++) {
     auto& row = cursor.rows[ri];
     std::vector<std::string> keys;
     keys.reserve(row.size());
     for (auto& [k, v] : row) keys.push_back(gemini_search::ToStdString(k));
     std::sort(keys.begin(), keys.end());
-    RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
+    ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
     for (auto& k : keys) {
-      RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
       auto fit = row.find(k);
       ReplyAggFieldValue(ctx, fit != row.end() ? gemini_search::ToStdString(fit->second) : "",
                          cursor.list_fields.count(k));
@@ -498,29 +499,29 @@ void ReplyCursorBatch(RedisModuleCtx* ctx, uint64_t cursor_id,
   cursor.pos = end;
   if (cursor.pos >= cursor.rows.size()) {
     GetCursors().erase(cursor_id);
-    RedisModule_ReplyWithLongLong(ctx, 0);
+    ValkeyModule_ReplyWithLongLong(ctx, 0);
   } else {
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(cursor_id));
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(cursor_id));
   }
 }
 
 // FT.CURSOR READ <index> <cursor_id> [COUNT <n>]
 // FT.CURSOR DEL <index> <cursor_id>
-int FtCursorCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtCursorCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                            int argc) {
-  if (argc < 4) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   auto sub = ArgView(argv[1]);
   bool is_read = MatchArg(sub, "READ");
   bool is_del = MatchArg(sub, "DEL");
   if (!is_read && !is_del) {
-    return RedisModule_ReplyWithError(ctx, "ERR unknown CURSOR subcommand, expected READ or DEL");
+    return ValkeyModule_ReplyWithError(ctx, "ERR unknown CURSOR subcommand, expected READ or DEL");
   }
 
   uint64_t cid = 0;
   if (!ParseAggU64(argv[3], cid)) {
-    return RedisModule_ReplyWithError(ctx, "ERR invalid cursor id");
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid cursor id");
   }
 
   gemini_search::RpcCursorRequest req;
@@ -530,7 +531,7 @@ int FtCursorCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (is_read && argc >= 6 && MatchArg(ArgView(argv[4]), "COUNT")) {
     long long cnt = 0;
     if (!ParseAggLong(argv[5], cnt) || cnt <= 0) {
-      return RedisModule_ReplyWithError(ctx, "ERR COUNT must be a positive integer");
+      return ValkeyModule_ReplyWithError(ctx, "ERR COUNT must be a positive integer");
     }
     req.has_count = true;
     req.count = static_cast<uint64_t>(cnt);
@@ -540,20 +541,20 @@ int FtCursorCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   auto local_resp = ExecuteLocalCursorOp(req);
   if (local_resp.ok) {
     if (is_del) {
-      return RedisModule_ReplyWithSimpleString(ctx, "OK");
+      return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
     }
-    RedisModule_ReplyWithArray(ctx, 2);
-    RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(local_resp.rows.size()));
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(local_resp.rows.size()));
+    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(local_resp.rows.size()));
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(local_resp.rows.size()));
     for (const auto& row : local_resp.rows) {
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
+      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
       for (const auto& [k, v] : row) {
-        RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+        ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
         ReplyAggFieldValue(ctx, v, local_resp.list_fields.count(k));
       }
     }
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(local_resp.next_cursor_id));
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(local_resp.next_cursor_id));
+    return VALKEYMODULE_OK;
   }
 
   // Phase 70: If not found locally in cluster mode, forward to Coordinator owner encoded in cursor_id
@@ -562,7 +563,7 @@ int FtCursorCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     return gemini_search::ExecuteClusterCursor(ctx, std::move(req));
   }
 
-  return RedisModule_ReplyWithError(ctx, local_resp.error_msg.c_str());
+  return ValkeyModule_ReplyWithError(ctx, local_resp.error_msg.c_str());
 }
 
 // =============================================================
@@ -581,16 +582,36 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
   gemini_search::RpcAggMapResponse resp;
   resp.mode = req.mode;
 
+  if (!req.assigned_slots.empty() &&
+      !gemini_search::ClusterManager::Instance().VerifyLocalOwnsSlotsWithRefresh(req.assigned_slots)) {
+    resp.ok = true;
+    resp.slot_moved = true;
+    return resp;
+  }
+
   auto entry_ptr = GetIndexEntryShared(req.index_name);
   if (!entry_ptr) {
     resp.ok = false;
     resp.error_msg = "ERR index not found";
     return resp;
   }
+  if (entry_ptr->spec.skip_initial_scan &&
+      IsIndexSkipSyncPendingForSlots(entry_ptr->spec.name, entry_ptr->spec.instance_id,
+                                     req.assigned_slots)) {
+    resp.ok = false;
+    resp.error_msg = "ERR SKIPINITIALSCAN index membership sync pending after slot migration";
+    return resp;
+  }
 
   const auto& entry = *entry_ptr;
   TouchIndex(entry);
   std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
+  if (!req.assigned_slots.empty() &&
+      !gemini_search::ClusterManager::Instance().FastLocalOwnsSlots(req.assigned_slots)) {
+    resp.ok = true;
+    resp.slot_moved = true;
+    return resp;
+  }
 
   std::unordered_map<std::string, std::string> params;
   params.reserve(req.params.size());
@@ -664,6 +685,19 @@ gemini_search::RpcAggMapResponse ExecuteLocalAggMap(
       resp.error_msg = std::move(eval_err);
       return resp;
     }
+  }
+
+  if (!req.assigned_slots.empty()) {
+    std::bitset<16384> allowed;
+    for (const auto& [lo, hi] : req.assigned_slots) {
+      uint16_t end = std::min<uint16_t>(hi, 16383);
+      for (uint16_t s = lo; s <= end; ++s) allowed.set(s);
+    }
+    result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
+                                    [&](const std::string& id) {
+                                      return !allowed.test(gemini_search::ComputeClusterHashSlot(id));
+                                    }),
+                     result_ids.end());
   }
 
   // Phase 78: Project only fields needed by map_stages + groupby_stage when mode == 1
@@ -785,7 +819,7 @@ struct ParsedAggOptions {
 // Single structured pass parser for FT.AGGREGATE options & pipeline stages.
 // Consumes option values properly so PARAMS/APPLY/FILTER/LOAD/SORTBY values are never
 // misparsed as top-level keywords (TIMEOUT, DIALECT, WITHCURSOR, COUNT, MAXIDLE).
-bool ParseAggPipelineAndOptions(RedisModuleString** argv, int start_arg, int argc,
+bool ParseAggPipelineAndOptions(ValkeyModuleString** argv, int start_arg, int argc,
                                 ParsedAggOptions& out, std::string& err_out) {
   PipelineStage* pending_groupby = nullptr;
   int arg_i = start_arg;
@@ -1164,7 +1198,7 @@ static std::vector<std::string> OrderAggRowKeys(
 
 struct AsyncAggContext {
   gemini_search::AggListFields list_fields;
-  RedisModuleBlockedClient* bc = nullptr;
+  ValkeyModuleBlockedClient* bc = nullptr;
   std::mutex mu;
   bool cancelled = false;
   std::string error;
@@ -1174,74 +1208,74 @@ struct AsyncAggContext {
 
 BlockedClientRegistry<AsyncAggContext> g_active_async_aggs;
 
-void AsyncAggDisconnectCb(RedisModuleCtx* /*ctx*/, RedisModuleBlockedClient* bc) {
+void AsyncAggDisconnectCb(ValkeyModuleCtx* /*ctx*/, ValkeyModuleBlockedClient* bc) {
   g_active_async_aggs.OnDisconnect(bc);
 }
 
-int AsyncAggReplyCb(RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) {
+int AsyncAggReplyCb(ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) {
   auto* holder = static_cast<std::shared_ptr<AsyncAggContext>*>(
-      RedisModule_GetBlockedClientPrivateData(c));
-  if (!holder || !(*holder)) return RedisModule_ReplyWithError(c, "ERR async aggregate internal error");
+      ValkeyModule_GetBlockedClientPrivateData(c));
+  if (!holder || !(*holder)) return ValkeyModule_ReplyWithError(c, "ERR async aggregate internal error");
   auto& r = **holder;
   std::lock_guard<std::mutex> lk(r.mu);
   if (!r.error.empty()) {
     if (r.error == "ERR query timeout" && IsOnTimeoutReturn()) {
-      RedisModule_ReplyWithArray(c, 1);
-      RedisModule_ReplyWithLongLong(c, 0);
-      return REDISMODULE_OK;
+      ValkeyModule_ReplyWithArray(c, 1);
+      ValkeyModule_ReplyWithLongLong(c, 0);
+      return VALKEYMODULE_OK;
     }
-    return RedisModule_ReplyWithError(c, r.error.c_str());
+    return ValkeyModule_ReplyWithError(c, r.error.c_str());
   }
   if (IsResp3Client(c)) {
-    RedisModule_ReplyWithMap(c, 3);
-    RedisModule_ReplyWithSimpleString(c, "total_results");
-    RedisModule_ReplyWithLongLong(c, static_cast<long long>(r.rows.size()));
-    RedisModule_ReplyWithSimpleString(c, "results");
-    RedisModule_ReplyWithArray(c, static_cast<long>(r.rows.size()));
+    ValkeyModule_ReplyWithMap(c, 3);
+    ValkeyModule_ReplyWithSimpleString(c, "total_results");
+    ValkeyModule_ReplyWithLongLong(c, static_cast<long long>(r.rows.size()));
+    ValkeyModule_ReplyWithSimpleString(c, "results");
+    ValkeyModule_ReplyWithArray(c, static_cast<long>(r.rows.size()));
     for (const auto& row : r.rows) {
       auto keys = OrderAggRowKeys(row, r.preferred_order);
-      RedisModule_ReplyWithMap(c, 1);
-      RedisModule_ReplyWithSimpleString(c, "extra_attributes");
-      RedisModule_ReplyWithMap(c, static_cast<long>(keys.size()));
+      ValkeyModule_ReplyWithMap(c, 1);
+      ValkeyModule_ReplyWithSimpleString(c, "extra_attributes");
+      ValkeyModule_ReplyWithMap(c, static_cast<long>(keys.size()));
       for (const auto& k : keys) {
-        RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
+        ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
         ReplyAggFieldValue(c, row.at(k), r.list_fields.count(k));
       }
     }
-    RedisModule_ReplyWithSimpleString(c, "warning");
-    RedisModule_ReplyWithArray(c, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithSimpleString(c, "warning");
+    ValkeyModule_ReplyWithArray(c, 0);
+    return VALKEYMODULE_OK;
   }
-  RedisModule_ReplyWithArray(c, 1 + static_cast<long>(r.rows.size()));
-  RedisModule_ReplyWithLongLong(c, static_cast<long long>(r.rows.size()));
+  ValkeyModule_ReplyWithArray(c, 1 + static_cast<long>(r.rows.size()));
+  ValkeyModule_ReplyWithLongLong(c, static_cast<long long>(r.rows.size()));
   for (const auto& row : r.rows) {
     auto keys = OrderAggRowKeys(row, r.preferred_order);
-    RedisModule_ReplyWithArray(c, static_cast<long>(keys.size()) * 2);
+    ValkeyModule_ReplyWithArray(c, static_cast<long>(keys.size()) * 2);
     for (const auto& k : keys) {
-      RedisModule_ReplyWithStringBuffer(c, k.data(), k.size());
+      ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
       ReplyAggFieldValue(c, row.at(k), r.list_fields.count(k));
     }
   }
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }
 
-int AsyncAggTimeoutCb(RedisModuleCtx* c, RedisModuleString** /*av*/, int /*ac*/) {
+int AsyncAggTimeoutCb(ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) {
   if (IsOnTimeoutReturn()) {
-    RedisModule_ReplyWithArray(c, 1);
-    RedisModule_ReplyWithLongLong(c, 0);
-    return REDISMODULE_OK;
+    ValkeyModule_ReplyWithArray(c, 1);
+    ValkeyModule_ReplyWithLongLong(c, 0);
+    return VALKEYMODULE_OK;
   }
-  return RedisModule_ReplyWithError(c, "ERR query timeout");
+  return ValkeyModule_ReplyWithError(c, "ERR query timeout");
 }
 
-void AsyncAggFreeCb(RedisModuleCtx* /*c*/, void* priv) {
+void AsyncAggFreeCb(ValkeyModuleCtx* /*c*/, void* priv) {
   delete static_cast<std::shared_ptr<AsyncAggContext>*>(priv);
 }
 
 }  // namespace
 
 bool ParseAggArgsForProfile(
-    RedisModuleString** argv, int start_arg, int argc,
+    ValkeyModuleString** argv, int start_arg, int argc,
     std::vector<gemini_search::PipelineStage>& stages_out,
     std::unordered_map<std::string, std::string>& params_out,
     int& dialect_inout, long long& timeout_ms_out, bool& verbatim, std::string& error_out) {
@@ -1258,15 +1292,15 @@ bool ParseAggArgsForProfile(
   return true;
 }
 
-int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
+int FtAggregateCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                               int argc) {
-  if (argc < 3) return RedisModule_WrongArity(ctx);
-  RedisModule_AutoMemory(ctx);
+  if (argc < 3) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
 
   std::string idx_str = ResolveAlias(std::string(ArgView(argv[1])));
   auto entry_ptr = GetIndexEntryShared(idx_str);
   if (!entry_ptr) {
-    return RedisModule_ReplyWithError(ctx, "ERR index not found");
+    return ValkeyModule_ReplyWithError(ctx, "ERR index not found");
   }
   auto& entry = *entry_ptr;
   TouchIndex(entry);
@@ -1276,7 +1310,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   parsed_opts.dialect = GetDefaultDialect();
   std::string opt_err;
   if (!ParseAggPipelineAndOptions(argv, 3, argc, parsed_opts, opt_err)) {
-    return RedisModule_ReplyWithError(ctx, opt_err.c_str());
+    return ValkeyModule_ReplyWithError(ctx, opt_err.c_str());
   }
 
   QueryOptions qopts;
@@ -1314,7 +1348,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   ParsedQuery parsed;
   std::string parse_error;
   if (!ParseQuery(std::string(ArgView(argv[2])), parsed, parse_error, qopts)) {
-    return RedisModule_ReplyWithError(ctx, parse_error.c_str());
+    return ValkeyModule_ReplyWithError(ctx, parse_error.c_str());
   }
   qopts.params = nullptr;
 
@@ -1325,7 +1359,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
   if (parsed.has_knn) {
     std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
     if (const auto* err = DecodeKnnQuery(entry.spec, parsed, params, qvec)) {
-      return RedisModule_ReplyWithError(ctx, err);
+      return ValkeyModule_ReplyWithError(ctx, err);
     }
   }
 
@@ -1379,12 +1413,12 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     actx->list_fields = std::move(list_fields);
     actx->preferred_order = BuildAggFieldOrder(stages);
     // Pass timeout=0 because worker enforces qopts.deadline_ms and unblocks via BlockedClientRegistry
-    RedisModuleBlockedClient* bc =
-        RedisModule_BlockClient(ctx, AsyncAggReplyCb, AsyncAggTimeoutCb, AsyncAggFreeCb, 0);
-    if (!bc) return RedisModule_ReplyWithError(ctx, "ERR failed to block client for async aggregate");
+    ValkeyModuleBlockedClient* bc =
+        ValkeyModule_BlockClient(ctx, AsyncAggReplyCb, AsyncAggTimeoutCb, AsyncAggFreeCb, 0);
+    if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for async aggregate");
     actx->bc = bc;
     g_active_async_aggs.Register(bc, actx);
-    RedisModule_SetDisconnectCallback(bc, AsyncAggDisconnectCb);
+    ValkeyModule_SetDisconnectCallback(bc, AsyncAggDisconnectCb);
 
     GetSearchExecutor().Submit(
         [actx, idx_str, entry_ptr, parsed = std::move(parsed), qvec = std::move(qvec),
@@ -1461,7 +1495,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
               async_agg_done:;
             }
           }
-          RedisModuleBlockedClient* to_unblock = nullptr;
+          ValkeyModuleBlockedClient* to_unblock = nullptr;
           {
             std::lock_guard<std::mutex> lk(actx->mu);
             if (!actx->cancelled) {
@@ -1476,7 +1510,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
           }
           g_active_async_aggs.Unblock(actx, to_unblock);
         });
-    return REDISMODULE_OK;
+    return VALKEYMODULE_OK;
   }
 
   // Synchronous query evaluation
@@ -1551,8 +1585,8 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
 
   // Reply
   if (with_cursor) {
-    if (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_OOM) {
-      return RedisModule_ReplyWithError(
+    if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_OOM) {
+      return ValkeyModule_ReplyWithError(
           ctx, "OOM command not allowed when used memory > 'maxmemory'.");
     }
     int64_t now_ms = NowMs();
@@ -1561,7 +1595,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
       std::shared_lock<std::shared_mutex> table_lk(GetIndicesMutex());
       auto owner = GetIndices().find(idx_str);
       if (owner == GetIndices().end() || owner->second != entry_ptr) {
-        return RedisModule_ReplyWithError(ctx, "ERR index changed during aggregation");
+        return ValkeyModule_ReplyWithError(ctx, "ERR index changed during aggregation");
       }
       std::lock_guard<std::mutex> clk(GetCursorsMutex());
       PurgeExpiredCursorsLocked(now_ms);
@@ -1570,7 +1604,7 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
         if (c.index_name == idx_str) idx_cursors++;
       }
       if (idx_cursors >= kMaxCursorsPerIndex) {
-        return RedisModule_ReplyWithError(ctx, "ERR too many active cursors");
+        return ValkeyModule_ReplyWithError(ctx, "ERR too many active cursors");
       }
       cid = NextCursorId();
       AggCursor cursor;
@@ -1596,69 +1630,69 @@ int FtAggregateCommand(RedisModuleCtx* ctx, RedisModuleString** argv,
     rreq.index_name = idx_str;
     rreq.cursor_id = cid;
     auto bresp = ExecuteLocalCursorOp(rreq);
-    RedisModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithArray(ctx, 2);
     if (IsResp3Client(ctx)) {
-      RedisModule_ReplyWithMap(ctx, 3);
-      RedisModule_ReplyWithSimpleString(ctx, "total_results");
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
-      RedisModule_ReplyWithSimpleString(ctx, "results");
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(bresp.rows.size()));
+      ValkeyModule_ReplyWithMap(ctx, 3);
+      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
+      ValkeyModule_ReplyWithSimpleString(ctx, "results");
+      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(bresp.rows.size()));
       for (const auto& row : bresp.rows) {
-        RedisModule_ReplyWithMap(ctx, 1);
-        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
-        RedisModule_ReplyWithMap(ctx, static_cast<long>(row.size()));
+        ValkeyModule_ReplyWithMap(ctx, 1);
+        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.size()));
         for (const auto& [k, v] : row) {
-          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
           ReplyAggFieldValue(ctx, v, bresp.list_fields.count(k));
         }
       }
-      RedisModule_ReplyWithSimpleString(ctx, "warning");
-      RedisModule_ReplyWithArray(ctx, 0);
+      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+      ValkeyModule_ReplyWithArray(ctx, 0);
     } else {
-      RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
+      ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(bresp.rows.size()));
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.rows.size()));
       for (const auto& row : bresp.rows) {
-        RedisModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
+        ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.size()) * 2);
         for (const auto& [k, v] : row) {
-          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
           ReplyAggFieldValue(ctx, v, bresp.list_fields.count(k));
         }
       }
     }
-    RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.next_cursor_id));
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(bresp.next_cursor_id));
   } else {
     auto preferred_order = BuildAggFieldOrder(stages);
     if (IsResp3Client(ctx)) {
-      RedisModule_ReplyWithMap(ctx, 3);
-      RedisModule_ReplyWithSimpleString(ctx, "total_results");
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
-      RedisModule_ReplyWithSimpleString(ctx, "results");
-      RedisModule_ReplyWithArray(ctx, static_cast<long>(rows.size()));
+      ValkeyModule_ReplyWithMap(ctx, 3);
+      ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
+      ValkeyModule_ReplyWithSimpleString(ctx, "results");
+      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(rows.size()));
       for (auto& row : rows) {
         auto keys = OrderAggRowKeys(row, preferred_order);
-        RedisModule_ReplyWithMap(ctx, 1);
-        RedisModule_ReplyWithSimpleString(ctx, "extra_attributes");
-        RedisModule_ReplyWithMap(ctx, static_cast<long>(keys.size()));
+        ValkeyModule_ReplyWithMap(ctx, 1);
+        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
+        ValkeyModule_ReplyWithMap(ctx, static_cast<long>(keys.size()));
         for (auto& k : keys) {
-          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
           ReplyAggFieldValue(ctx, row.at(k), list_fields.count(k));
         }
       }
-      RedisModule_ReplyWithSimpleString(ctx, "warning");
-      RedisModule_ReplyWithArray(ctx, 0);
+      ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+      ValkeyModule_ReplyWithArray(ctx, 0);
     } else {
-      RedisModule_ReplyWithArray(ctx, 1 + static_cast<long>(rows.size()));
-      RedisModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
+      ValkeyModule_ReplyWithArray(ctx, 1 + static_cast<long>(rows.size()));
+      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(rows.size()));
       for (auto& row : rows) {
         auto keys = OrderAggRowKeys(row, preferred_order);
-        RedisModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
+        ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2);
         for (auto& k : keys) {
-          RedisModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
           ReplyAggFieldValue(ctx, row.at(k), list_fields.count(k));
         }
       }
     }
   }
 
-  return REDISMODULE_OK;
+  return VALKEYMODULE_OK;
 }

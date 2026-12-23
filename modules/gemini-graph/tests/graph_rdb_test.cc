@@ -1,8 +1,7 @@
-#define REDISMODULE_EXPERIMENTAL_API
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
-#include "mock_redismodule_io.h"
+#include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 
@@ -13,7 +12,7 @@ using namespace gemini_graph;
 
 class GraphRdbTest : public ::testing::Test {
  protected:
-  void SetUp() override { InstallMockRedisModuleIO(); }
+  void SetUp() override { InstallMockValkeyModuleIO(); }
 };
 
 TEST_F(GraphRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {

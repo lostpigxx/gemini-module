@@ -61,7 +61,7 @@ class TextIndex {
     uint32_t len = 0;
   };
 
-  // Dense uint32_t doc ID table with slot reuse (allocated via RedisModule_Alloc)
+  // Dense uint32_t doc ID table with slot reuse (allocated via ValkeyModule_Alloc)
   gemini_search::RmVector<std::string> id_to_str_;
   gemini_search::RmVector<int> doc_lengths_;
   gemini_search::RmVector<uint8_t> alive_;

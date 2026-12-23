@@ -48,13 +48,13 @@ def main():
 
     duration = float(os.environ.get("SOAK_DURATION_SEC", "10"))
     server_bin = (
-        os.environ.get("REDIS_SERVER_BIN")
+        os.environ.get("VALKEY_SERVER_BIN")
+        or os.environ.get("REDIS_SERVER_BIN")
         or os.environ.get("REDIS_SERVER")
-        or shutil.which("redis-server")
         or shutil.which("valkey-server")
     )
     if not server_bin:
-        print("ERROR: neither redis-server nor valkey-server found in PATH", file=sys.stderr)
+        print("ERROR: valkey-server not found in PATH", file=sys.stderr)
         return 1
 
     port = find_free_port()

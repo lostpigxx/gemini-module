@@ -1,23 +1,23 @@
 #pragma once
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #define _CMS_RDB_API_DEFINED
 #endif
 
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #ifdef _CMS_RDB_API_DEFINED
-#undef REDISMODULE_API
+#undef VALKEYMODULE_API
 #undef _CMS_RDB_API_DEFINED
 #endif
 
 #include <cstddef>
 #include <cstdint>
 
-extern RedisModuleType* CmsType;
+extern ValkeyModuleType* CmsType;
 
 // RDB encoding version. This is a private wire format (command-level
 // compatibility only, per project decision — no byte-format compatibility
@@ -25,16 +25,16 @@ extern RedisModuleType* CmsType;
 constexpr int kCmsEncVerCurrent = 1;
 
 // Redis Module type callbacks
-void* RdbLoadCms(RedisModuleIO* rdb, int encver);
-void RdbSaveCms(RedisModuleIO* rdb, void* value);
-void AofRewriteCms(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void* RdbLoadCms(ValkeyModuleIO* rdb, int encver);
+void RdbSaveCms(ValkeyModuleIO* rdb, void* value);
+void AofRewriteCms(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeCms(void* value);
 size_t CmsMemUsage(const void* value);
-size_t CmsMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
-void DigestCms(RedisModuleDigest* digest, void* value);
-void* CopyCms2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortCms2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragCms(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+size_t CmsMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestCms(ValkeyModuleDigest* digest, void* value);
+void* CopyCms2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortCms2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragCms(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);
 
 // --- LOADCHUNK wire format (private, single-shot, AOF-only) ---
 // Not exposed via SCANDUMP — CMS has no public incremental-serialization

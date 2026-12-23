@@ -3,11 +3,11 @@
 #include <atomic>
 #include <cstdint>
 
-#ifndef REDISMODULE_API
-#define REDISMODULE_API extern
+#ifndef VALKEYMODULE_API
+#define VALKEYMODULE_API extern
 #endif
 extern "C" {
-#include "redismodule.h"
+#include "valkeymodule.h"
 }
 
 #include "rl_types.h"
@@ -17,7 +17,7 @@ namespace gemini_ratelimit {
 inline constexpr const char* kRateLimitTypeName = "GmRLimit-";
 inline constexpr int kRateLimitRdbEncVer = 1;
 
-extern RedisModuleType* RateLimitModuleType;
+extern ValkeyModuleType* RateLimitModuleType;
 
 struct RateLimitModuleConfig {
   std::atomic<uint32_t> max_rules_per_key{kDefaultMaxRulesPerKey};
@@ -41,16 +41,16 @@ struct RateLimitModuleMetrics {
 RateLimitModuleConfig& GetRateLimitConfig();
 RateLimitModuleMetrics& GetRateLimitMetrics();
 
-LimiterLimits SnapshotLimiterLimits(RedisModuleCtx* ctx);
+LimiterLimits SnapshotLimiterLimits(ValkeyModuleCtx* ctx);
 
-void* RdbLoadRateLimit(RedisModuleIO* rdb, int encver);
-void RdbSaveRateLimit(RedisModuleIO* rdb, void* value);
-void AofRewriteRateLimit(RedisModuleIO* aof, RedisModuleString* key, void* value);
+void* RdbLoadRateLimit(ValkeyModuleIO* rdb, int encver);
+void RdbSaveRateLimit(ValkeyModuleIO* rdb, void* value);
+void AofRewriteRateLimit(ValkeyModuleIO* aof, ValkeyModuleString* key, void* value);
 void FreeRateLimit(void* value);
-size_t RateLimitMemUsage2(RedisModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
-void DigestRateLimit(RedisModuleDigest* md, void* value);
-void* CopyRateLimit2(RedisModuleKeyOptCtx* ctx, const void* value);
-size_t FreeEffortRateLimit2(RedisModuleKeyOptCtx* ctx, const void* value);
-int DefragRateLimit(RedisModuleDefragCtx* ctx, RedisModuleString* key, void** value);
+size_t RateLimitMemUsage2(ValkeyModuleKeyOptCtx* ctx, const void* value, size_t sample_size);
+void DigestRateLimit(ValkeyModuleDigest* md, void* value);
+void* CopyRateLimit2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+size_t FreeEffortRateLimit2(ValkeyModuleKeyOptCtx* ctx, const void* value);
+int DefragRateLimit(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* key, void** value);
 
 }  // namespace gemini_ratelimit
