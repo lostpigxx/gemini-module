@@ -45,7 +45,7 @@ class OpJournal:
 
 
 class ShadowModel:
-    """Tracks expected state for gold/vol/evc keys across all 3 modules."""
+    """Tracks expected state for gold/vol/evc keys across the mixed workload."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()

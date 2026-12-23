@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Standalone launcher for the Gemini Full-Stack Soak Test (Master + Replica, 6 modules).
-# Intentionally NOT called by ci/run_tests.sh — trigger manually or from a nightly/release job.
+# Standalone launcher for the Gemini Full-Stack Soak Test (nine modules).
+# Intentionally NOT called by ci/run_tests.sh — run manually.
 #
 # Usage:
 #   ci/run_full_soak.sh [smoke|stress|mini|4g1h|full|marathon] [--profile default|crash-recovery|cluster-failover|asan-concurrency|extreme-hnsw|tx-script-edge|quantized-search|rdb-fuzz-restart] [extra args...]
@@ -46,12 +46,17 @@ if [ -z "$PYTHON_BIN" ]; then
   exit 2
 fi
 
-# Ensure all 6 modules are built
-if [ ! -f "$BUILD_DIR/gemini_json.so" ] || [ ! -f "$BUILD_DIR/gemini_bloom.so" ] || [ ! -f "$BUILD_DIR/gemini_search.so" ] || [ ! -f "$BUILD_DIR/gemini_bitmap.so" ] || [ ! -f "$BUILD_DIR/gemini_timeseries.so" ] || [ ! -f "$BUILD_DIR/gemini_graph.so" ]; then
-  NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
-  cmake -B "$BUILD_DIR" >/dev/null
-  cmake --build "$BUILD_DIR" --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph -j"$NPROC"
-fi
+# Read the same ordered module list as the topology and preflight checks.
+modules=$("$PYTHON_BIN" -c 'from ci.soak_full.config import MODULES; print(" ".join("gemini_" + m for m in MODULES))')
+read -r -a targets <<< "$modules"
+for target in "${targets[@]}"; do
+  if [ ! -f "$BUILD_DIR/$target.so" ]; then
+    NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
+    cmake -B "$BUILD_DIR" >/dev/null
+    cmake --build "$BUILD_DIR" --target "${targets[@]}" -j"$NPROC"
+    break
+  fi
+done
 
 exec "$PYTHON_BIN" -m ci.soak_full.orchestrator \
   --mode "$MODE" \

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Orchestrator for the Gemini Full-Stack Soak Test (Master + Replica, 6 modules).
+"""Orchestrator for the Gemini Full-Stack Soak Test (nine modules).
 
 Standalone entry point — intentionally NOT invoked by ci/run_tests.sh.
 Use ci/run_full_soak.sh or `python3 -m ci.soak_full.orchestrator --mode <smoke|mini|full|marathon>`.
@@ -32,6 +32,7 @@ from .workload.bitmap_wl import bootstrap_bitmap
 from .workload.timeseries_wl import bootstrap_timeseries
 from .workload.graph_wl import bootstrap_graph
 from .workload.noise_wl import bootstrap_noise
+from .workload.state_wl import bootstrap_state
 from .workload.runner import LatencyTracker, WorkerPool
 from .workload.search_wl import bootstrap_search
 
@@ -63,7 +64,7 @@ def parse_args(argv: Optional[List[str]] = None) -> SoakConfig:
         default=None,
         help=f"Comma-separated chaos phases (default: {','.join(ALL_CHAOS_PHASES)})",
     )
-    p.add_argument("--build-dir", type=str, default="build", help="Directory containing redis_*.so")
+    p.add_argument("--build-dir", type=str, default="build", help="Directory containing gemini_*.so")
     p.add_argument(
         "--sanitizer",
         choices=["auto", "none", "asan", "tsan"],
@@ -139,6 +140,12 @@ def _freeze_and_collect(
             pass
 
 
+def _dataset_bytes(memory):
+    # Valkey's unsigned dataset counter can wrap near zero after RESETSTAT
+    # when estimated overhead slightly exceeds allocated memory on an empty node.
+    return max(0, int(memory["used_memory"]) - int(memory["used_memory_overhead"]))
+
+
 def run_soak(cfg: SoakConfig) -> int:
     err = validate_config(cfg)
     if err:
@@ -186,6 +193,7 @@ def run_soak(cfg: SoakConfig) -> int:
                 bootstrap_bitmap(mc, cfg, shadow, rng)
                 bootstrap_timeseries(mc, cfg, shadow, rng)
                 bootstrap_graph(mc, cfg, shadow, rng)
+                bootstrap_state(mc, shadow)
                 bootstrap_noise(mc, cfg, shadow, rng)
             finally:
                 ddl_c.close()
@@ -200,6 +208,7 @@ def run_soak(cfg: SoakConfig) -> int:
                 bootstrap_bitmap(mc, cfg, shadow, rng)
                 bootstrap_timeseries(mc, cfg, shadow, rng)
                 bootstrap_graph(mc, cfg, shadow, rng)
+                bootstrap_state(mc, shadow)
                 bootstrap_noise(mc, cfg, shadow, rng)
             finally:
                 mc.close()
@@ -237,6 +246,7 @@ def run_soak(cfg: SoakConfig) -> int:
                     c_sf.close()
                 except Exception:
                     pass
+            cycles_before = latencies.cycle_counts()
             steady_end = min(deadline, time.time() + cfg.steady_sec)
             while time.time() < steady_end:
                 if pool.fatal_error is not None:
@@ -253,8 +263,12 @@ def run_soak(cfg: SoakConfig) -> int:
                             f"I14: Unexpected sync_full during steady phase on {pnode.name}: "
                             f"{sync_full_before[pnode.name]} -> {sf_after}"
                         )
-            phase_log.append((f"R{round_idx}:P1_steady", time.monotonic() - t_p1, f"ops={latencies.total_ops()}"))
-            print(f"[soak] R{round_idx}:P1_steady done (ops={latencies.total_ops()})", flush=True)
+            elapsed = time.monotonic() - t_p1
+            if elapsed >= 5:
+                latencies.require_progress(cycles_before)
+            progress = f"ops={latencies.total_ops()} cycles={latencies.cycle_counts()}"
+            phase_log.append((f"R{round_idx}:P1_steady", elapsed, progress))
+            print(f"[soak] R{round_idx}:P1_steady done ({progress})", flush=True)
 
             # Shuffled chaos phases
             order = list(cfg.phases)
@@ -301,22 +315,25 @@ def run_soak(cfg: SoakConfig) -> int:
                 break
 
         # ── P9: Final full checkpoint + cleanup memory reclamation check ───
+        pool.pause()
+        pool.stop()
         if pool.fatal_error is not None:
             who, exc = pool.fatal_error
             raise AssertionError(f"Fatal error in {who}: {exc}") from exc
 
         t_p9 = time.monotonic()
+        latencies.require_progress({})
         cp_final = verifier.run_checkpoint("P9_final_full", full_scan=True)
         checkpoints.append(cp_final)
         if not cp_final.passed:
             raise AssertionError(f"P9 final checkpoint failed: {cp_final.error}")
 
-        pool.stop()
         pool = None
 
         # Verify FLUSHALL reclaims memory cleanly and leaves 0 docs / 0 indices
         end_mb = 0.0
         end_dataset_mb = 0.0
+        raw_dataset_mb = 0.0
         for pnode in topo.primary_nodes():
             mc = pnode.connect(decode_responses=True, timeout=20.0)
             try:
@@ -324,7 +341,8 @@ def run_soak(cfg: SoakConfig) -> int:
             finally:
                 mc.close()
         topo.wait_lazyfree_drained(timeout_sec=30.0)
-        topo.wait_converged(timeout_sec=30.0)
+        if not topo.wait_converged(timeout_sec=30.0):
+            raise AssertionError("P9: Replicas did not converge after FLUSHALL")
         if isinstance(topo, ClusterTopology):
             # Cluster mode preserves schema definitions across FLUSHALL; verify 0 docs then DROPINDEX
             p0 = topo.primary_nodes()[0].connect(decode_responses=True, timeout=20.0)
@@ -336,16 +354,26 @@ def run_soak(cfg: SoakConfig) -> int:
                     p0.execute_command("FT.DROPINDEX", idx_name)
             finally:
                 p0.close()
-            topo.wait_converged(timeout_sec=30.0)
+            if not topo.wait_converged(timeout_sec=30.0):
+                raise AssertionError("P9: Replicas did not converge after DROPINDEX")
+        for node in topo.all_nodes():
+            with node.connect(decode_responses=True, timeout=20.0) as conn:
+                remaining = conn.dbsize()
+                if remaining:
+                    raise AssertionError(f"P9: {remaining} keys remained on {node.name} after FLUSHALL")
         for pnode in topo.primary_nodes():
             mc = pnode.connect(decode_responses=True, timeout=20.0)
             try:
                 rem_indices = mc.execute_command("FT._LIST")
                 if rem_indices:
                     raise AssertionError(f"P9: Indices remained on {pnode.name} after cleanup: {rem_indices}")
+                # Valkey counts per-command latency histograms as dataset memory.
+                # Release statistics only on the disposable nodes after the last checkpoint.
+                raw_dataset_mb += _dataset_bytes(mc.info("memory")) / (1024.0 * 1024.0)
+                mc.config_resetstat()
                 mem = mc.info("memory")
                 end_mb += int(mem.get("used_memory", 0)) / (1024.0 * 1024.0)
-                end_dataset_mb += int(mem.get("used_memory_dataset", 0)) / (1024.0 * 1024.0)
+                end_dataset_mb += _dataset_bytes(mem) / (1024.0 * 1024.0)
             finally:
                 mc.close()
 
@@ -368,13 +396,10 @@ def run_soak(cfg: SoakConfig) -> int:
             if bugs:
                 raise AssertionError(f"I16: Bug/Sanitizer markers in {node.name} log at P9: {bugs[:3]}")
 
-        phase_log.append(
-            ("P9_final", time.monotonic() - t_p9, f"post_flush_dataset_mb={end_dataset_mb:.2f}, total_mb={end_mb:.2f}")
-        )
-        print(
-            f"[soak] P9_final PASS (post-FLUSHALL dataset={end_dataset_mb:.2f}MB, total={end_mb:.2f}MB)",
-            flush=True,
-        )
+        cleanup = (f"keys=0, before_resetstat_mb={raw_dataset_mb:.2f}, "
+                   f"post_flush_dataset_mb={end_dataset_mb:.2f}, total_mb={end_mb:.2f}")
+        phase_log.append(("P9_final", time.monotonic() - t_p9, cleanup))
+        print(f"[soak] P9_final PASS ({cleanup})", flush=True)
 
     except BaseException as exc:
         passed = False

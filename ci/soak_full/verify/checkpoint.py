@@ -15,6 +15,7 @@ from ..cluster_topology import ClusterTopology, parse_kv_list
 from ..config import SoakConfig
 from ..shadow.model import ShadowModel, digest_obj, make_vec_bytes
 from ..topology import BaseTopology, MasterReplicaTopology
+from ..workload.state_wl import verify_controls
 from ..workload.runner import WorkerPool
 
 
@@ -93,6 +94,8 @@ class CheckpointVerifier:
             if not self.topo.wait_repl_synced(timeout_sec=30.0):
                 raise AssertionError("I14: Replica failed to converge during quiesced checkpoint")
             self.topo.wait_lazyfree_drained(timeout_sec=20.0)
+
+            checks["state_workloads"] = verify_controls(self.shadow, lambda key: (mc, rc))
 
             # I5: Master-Replica DEBUG DIGEST consistency
             m_dig = mc.execute_command("DEBUG", "DIGEST")
@@ -523,6 +526,13 @@ class CheckpointVerifier:
             paused_primaries.clear()
 
             rc_client = self.topo.connect_cluster(decode_responses=False, timeout=15.0)
+            pairs = {
+                shard.primary.port: (primary, replica)
+                for shard, primary, replica in zip(self.topo.shards, p_conns, r_conns)
+            }
+            checks["state_workloads"] = verify_controls(
+                self.shadow, lambda key: pairs[rc_client.get_node_from_key(key).port]
+            )
 
             # I3 / I4: Sampled JSON + HASH verification via RedisCluster
             json_recs = self.shadow.snapshot_by_module("json") + self.shadow.snapshot_by_module("json_idx")

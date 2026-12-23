@@ -109,7 +109,7 @@ including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF c
 | `ci/cluster_test.py` | Cluster Integration | 9-stage Valkey 9.1 Cluster suite: routing/`MOVED`/`CROSSSLOT`, 6-type `MIGRATE`, distributed `FT.SEARCH`/`FT.HYBRID`/DFS/`FT.AGGREGATE` (12 reducers + cross-node cursors), DDL broadcast/rollback/self-healing, 500-slot live `MIGRATE`, 6-node `SIGKILL` failover, and `CLUSTER_AUTH_TOKEN`. | `python3 ci/cluster_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/linux_combined_chaos_test.py` | Combined Chaos | 6-node (3M+3R) 3-module Cluster with `CLUSTER_AUTH_TOKEN` + `ASYNC_MIN_DOCS=1`, simultaneously injecting `BGSAVE`, live `MIGRATE`, and master `SIGKILL` failover under concurrent RESP3 traffic. | `python3 ci/linux_combined_chaos_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/*_soak_test.py` | Lightweight Soak | Per-module and Cluster soak scripts included in CI Stage 3 (see [Lightweight Soak](#1-lightweight-soak-included-in-ci)). | See table below |
-| `ci/run_full_soak.sh` + `ci/soak_full/` | Full-Stack Soak | Standalone 6-module (`json`/`bloom`/`search`/`bitmap`/`timeseries`/`graph`) soak framework with 6 scale modes and 8 targeted stress profiles (not run automatically by `run_tests.sh`). | `ci/run_full_soak.sh <mode> [--profile <name>]` |
+| `ci/run_full_soak.sh` + `ci/soak_full/` | Full-Stack Soak | Manual 9-module soak framework with 6 scale modes and 8 stress profiles. | `ci/run_full_soak.sh <mode> [--profile <name>]` |
 | `ci/bitmap_heavy_soak_test.py` | Heavy Bitmap Soak | Standalone 2 GB / 30-minute multi-workload soak for `gemini-bitmap` (RDB/AOF reload, `PSYNC`, `MIGRATE`, TTL/eviction). | `SOAK_DURATION_SEC=1800 TARGET_MEM_MB=2048 python3 ci/bitmap_heavy_soak_test.py ./build/gemini_bitmap.so` |
 | `ci/run_benchmarks.sh` | Microbenchmarks | Builds and runs `bloom_bench`, `json_bench`, `search_bench`, `bitmap_bench`, `ts_bench`, `graph_bench`, and `rl_bench`, with optional Markdown report output. | `bash ci/run_benchmarks.sh [--out bench_report.md]` |
 | `ci/search_cluster_bench.py` | Cluster Benchmark | Standalone vs 3-node Cluster benchmark (15k docs, 128d HNSW): throughput, coordination latency, and QTF bandwidth. | `python3 ci/search_cluster_bench.py ./build/gemini_search.so` |
@@ -163,7 +163,7 @@ python3 ci/search_cluster_bench.py ./build/gemini_search.so
 The repository provides two tiers of soak testing:
 
 1. **Lightweight Soak (`ci/*_soak_test.py`)**: Integrated into `ci/run_tests.sh` Stage 3 and executed automatically in Docker CI (30s–300s).
-2. **Full-Stack Soak (`ci/soak_full/`)**: Loads `gemini_json.so`, `gemini_bloom.so`, `gemini_search.so`, `gemini_bitmap.so`, `gemini_timeseries.so`, and `gemini_graph.so` together under sustained mixed workloads, fault injection, and sanitizer checks. Triggered manually or on a schedule. See [doc/soak/full-stack-soak-design.md](../doc/soak/full-stack-soak-design.md) for design details.
+2. **Full-Stack Soak (`ci/soak_full/`)**: Loads `gemini_json.so`, `gemini_bloom.so`, `gemini_search.so`, `gemini_bitmap.so`, `gemini_timeseries.so`, `gemini_graph.so`, `gemini_queue.so`, `gemini_ratelimit.so`, and `gemini_crdt.so` together under sustained mixed workloads, fault injection, and optional sanitizer checks. Run manually. GitHub Actions and `ci/run_tests.sh` only run the lightweight soaks. See [doc/soak/full-stack-soak-design.md](../doc/soak/full-stack-soak-design.md) for design details.
 
 ### 1. Lightweight Soak (Included in CI)
 
@@ -176,12 +176,25 @@ The repository provides two tiers of soak testing:
 | `ci/bitmap_soak_test.py` | Full `RB.*` command set, 32/64-bit containers, SIMD analytics, RDB/AOF & replica `PSYNC` parity | `BITMAP_SOAK_DURATION_SEC` / `SOAK_DURATION_SEC` (`30`), `RESP_PROTOCOL=2\|3` | `SOAK_DURATION_SEC=30 python3 ci/bitmap_soak_test.py ./build/gemini_bitmap.so` |
 | `ci/timeseries_soak_test.py` | `TS.*` Gorilla/uncompressed chunks, compaction rules, multi-label queries, RDB/AOF & `PSYNC` parity | `TS_SOAK_DURATION_SEC` / `SOAK_DURATION_SEC` (`30`) | `SOAK_DURATION_SEC=30 python3 ci/timeseries_soak_test.py ./build/gemini_timeseries.so` |
 | `ci/graph_soak_test.py` | `G.*` bi-temporal CRUD, `SUPERSEDE`, `SUBGRAPH`/`SHORTESTPATH`/`PPR`, RDB/AOF & `PSYNC` parity | `GRAPH_SOAK_DURATION_SEC` / `SOAK_DURATION_SEC` (`30`) | `SOAK_DURATION_SEC=30 python3 ci/graph_soak_test.py ./build/gemini_graph.so` |
-| `ci/ratelimit_soak_test.py` | Concurrent lease operations and AOF replay | `SOAK_DURATION_SEC` (15) | `python3 ci/ratelimit_soak_test.py ./build/gemini_ratelimit.so` |
+| `ci/ratelimit_soak_test.py` | Concurrent lease operations and AOF replay | `RL_SOAK_DURATION_SEC` (30 in runner) | `python3 ci/ratelimit_soak_test.py ./build/gemini_ratelimit.so` |
 | `ci/queue_soak_test.py` | Concurrent queue operations and persistence | `QUEUE_SOAK_DURATION_SEC` (30 in runner) | `python3 ci/queue_soak_test.py ./build/gemini_queue.so` |
+| `ci/crdt_soak_test.py` | Concurrent writes and convergence across three sites | `CRDT_SOAK_DURATION_SEC` (30 in runner) | `python3 ci/crdt_soak_test.py ./build/gemini_crdt.so` |
 
 ### 2. Full-Stack Soak (`ci/soak_full/`)
 
 Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (stress scenario). Requires a local `valkey-server` (9.1+) binary and the Python `redis` package.
+
+In every profile, Queue, RateLimit, and CRDT each receive 6% of the weighted workload selections. The remaining 82% preserves the profile's original ratios. Each writer rotates through a fixed number of keys. Seven additional control keys share a slot so the cluster profile migrates all seven together.
+
+| Module | Sustained operations and assertions |
+|---|---|
+| Queue | Enqueue dependent jobs, lease and renew the parent, acknowledge it, check that the child becomes ready, then exercise dead-letter replay. The test server disables the default one-hour completed-job TTL. Each queue retains at most one completed parent. |
+| RateLimit | Combine a token bucket and a concurrency rule. Check that a denied acquisition spends no tokens, renew a lease, settle actual cost once, refund a second lease, then check balances and free slots at a fixed logical time. |
+| CRDT | Exercise counters, sets, LWW registers, multi-value registers and maps. Rebuild the same key from a delta, deliver it twice and check exact values, including removed entries. Primaries and replicas share one logical site. For concurrent multi-site convergence run `SOAK_DURATION_SEC=3600 python3 ci/crdt_soak_test.py ./build/gemini_crdt.so` separately. |
+
+Checkpoints compare expected values with both the primary and its replica. During failover or allkeys eviction, separate pressure keys keep traffic flowing. Only confirmed allkeys evictions allow missing controls to be recreated. The report separates completed cycles, pressure operations and replica reads. A run fails if any of these three modules makes no progress during a steady interval of at least five seconds, or if a CRDT type never completes a cycle. The final cleanup checks every node for remaining keys and records dataset memory before and after releasing Valkey's per-command statistics.
+
+Run `python3 -m unittest ci.soak_full.test_state_workloads` after building the modules to check the harness, including replicated but incorrect values and a simulated 73-hour Queue retention interval.
 
 #### Scale Modes (`--mode`)
 
@@ -189,23 +202,23 @@ Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (str
 |---|---|---|---|---|---|
 | `smoke` | 128 MB | ~90s (1 round) | 4 + 2 | ~640 | Fast local end-to-end verification |
 | `stress` | 512 MB | 5min (3–5 rounds) | 10 + 4 | ~8.9k | Medium-pressure multi-round soak (activates I10 leak regression & compound chaos) |
-| `mini` | 1 GB | 1h | 8 + 2 | ~25.5k | PR gate / ASan validation |
+| `mini` | 1 GB | 1h | 8 + 2 | ~25.5k | Manual one-hour soak / ASan validation |
 | `4g1h` | 4 GB | 1h | 16 + 4 | ~101k | Fast 4 GB full-capacity check |
-| `full` | 4 GB | 24h | 16 + 4 | ~101k | Nightly soak (default) |
+| `full` | 4 GB | 24h | 16 + 4 | ~101k | Manual 24-hour soak (default) |
 | `marathon` | 4 GB | 72h | 16 + 4 | ~101k | Pre-release extended soak |
 
 #### Stress Profiles (`--profile`)
 
 | Profile | Topology | Focus Areas |
 |---|---|---|
-| `default` | 1 Primary + 1 Replica | Balanced 6-module R/W, expiration, all 8 eviction policies, RDB/AOF persistence, replication, failover, admin commands, and active defragmentation. |
+| `default` | 1 Primary + 1 Replica | Balanced 9-module R/W, expiration, all 8 eviction policies, RDB/AOF persistence, replication, failover, admin commands, and active defragmentation. |
 | `crash-recovery` | 1 Primary + 1 Replica | `WAIT 1` durability barriers, random `kill -9` primary AOF recovery, old-primary `kill -9` failover & resync, truncated AOF startup resilience. |
 | `cluster-failover` | 3 Primary + 3 Replica Cluster | Concurrent R/W + expiration/eviction with live slot `MIGRATE`, shard `kill -9` failover, transient shard outage (`CLUSTERDOWN` recovery), cross-shard `FT.SEARCH` / `FT.AGGREGATE` / `FT.HYBRID` / `FT.CURSOR`. |
 | `asan-concurrency` | 1 Primary + 1 Replica (ASan/UBSan/TSan) | Auto-detects sanitizer `.so` and injects runtime preload; stresses `CLIENT KILL` against in-flight `BlockClient`/`SearchExecutor`, `lazyfree` bio frees (`UNLINK`/`EXPIRE`/`FLUSHDB ASYNC` + `BGSAVE`), `FT.ALTER`/`FT.DROPINDEX DD` racing with async queries/cursors, and `activedefrag`/`MEMORY PURGE`. |
 | `extreme-hnsw` | 1 Primary + 1 Replica | High-churn HNSW insert/delete with `recall@10` & memory checks (`dim=128` outside `smoke`), 256 MB Bloom + 4 MB JSON big-key latency spikes, 128-level deep JSON nesting & numeric boundaries, Zipf hot-key traffic (Top-K / `volatile-lfu`), and high-frequency DDL concurrent with writes. |
 | `tx-script-edge` | 1 Primary + 1 Replica | Multi-DB isolation (DB 1 `FLUSHDB ASYNC`, `MOVE`/`RENAME`/`RESTORE ABSTTL`), `MULTI/EXEC` atomic batches across modules + `PEXPIRE 1` + `WATCH` aborts, Lua `EVAL` & Redis 7 `FUNCTION` (`FCALL`) replication, `MODULE UNLOAD` guard, and `COMMAND INFO` flags audit. |
 | `quantized-search` | 1 Primary + 1 Replica | `SQ8` & 1-bit `BQ` vectors + two-stage `RERANK SQ8` + `OVERSAMPLE` + `BGSAVE`/replica parity, Adaptive Filtered HNSW (low/mid/high selectivity) + `VECTOR_RANGE`, `GEOSHAPE` (`FLAT`/`SPHERICAL`), CJK custom dictionary + `ismissing()` + `FILTER` index, `FT.HYBRID` (`RRF`/`LINEAR`) + 5-reducer `FT.AGGREGATE`. |
-| `rdb-fuzz-restart` | 1 Primary + 1 Replica (ASan recommended) | Malformed/truncated `DUMP`/`RESTORE` fuzzing across all 6 module data types, multi-offset truncated `dump.rdb` cold-start resilience, and RDB integrity checks after a cold restart. |
+| `rdb-fuzz-restart` | 1 Primary + 1 Replica (ASan recommended) | Malformed/truncated `DUMP`/`RESTORE` fuzzing across all 6 module data types, multi-offset truncated `dump.rdb` cold-start resilience, and RDB integrity checks across all nine modules after a cold restart. |
 
 #### Examples
 
@@ -228,20 +241,21 @@ ci/run_full_soak.sh smoke --profile rdb-fuzz-restart
 
 # 2. ASan+UBSan / TSan soak runs (auto-injects DYLD_INSERT_LIBRARIES / LD_PRELOAD)
 cmake -B build_asan -DENABLE_ASAN=ON -DENABLE_UBSAN=ON \
-  && cmake --build build_asan --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph --parallel
+  && cmake --build build_asan --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_queue gemini_ratelimit gemini_crdt --parallel
 BUILD_DIR=build_asan ci/run_full_soak.sh mini --profile asan-concurrency --duration 180 --steady-sec 15 --phase-sec 18
 BUILD_DIR=build_asan ci/run_full_soak.sh smoke --profile rdb-fuzz-restart
 
 cmake -B build_tsan -DENABLE_TSAN=ON \
-  && cmake --build build_tsan --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph --parallel
+  && cmake --build build_tsan --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_queue gemini_ratelimit gemini_crdt --parallel
 BUILD_DIR=build_tsan ci/run_full_soak.sh smoke --profile asan-concurrency
 
 # 3. High-density 4 GB HNSW & big-key stress run
 ci/run_full_soak.sh 4g1h --profile extreme-hnsw --duration 300 --steady-sec 20 --phase-sec 30
 
-# 4. Extended / 24h runs
+# 4. Manual 1h, 24h and 72h runs
 ci/run_full_soak.sh mini --profile cluster-failover --seed 12345 --keep-on-fail
 ci/run_full_soak.sh full --maxmemory-mb 4096 --duration 86400
+ci/run_full_soak.sh marathon
 
 # 5. Direct Python entrypoint
 python3 -m ci.soak_full.orchestrator --mode smoke --profile extreme-hnsw --build-dir build

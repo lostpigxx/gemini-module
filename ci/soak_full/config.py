@@ -7,6 +7,22 @@ import os
 from typing import Dict, List, Optional
 
 
+# Keep JSON ahead of Search, which subscribes to JSON notifications.
+MODULES = ("json", "bloom", "search", "bitmap", "timeseries", "graph", "queue", "ratelimit", "crdt")
+DEFAULT_WEIGHTS = {
+    "json": 0.18, "search": 0.24, "bloom": 0.16, "bitmap": 0.10,
+    "timeseries": 0.14, "graph": 0.12, "noise": 0.06,
+}
+
+
+def mixed_weights(weights: Dict[str, float]) -> Dict[str, float]:
+    """Preserve each profile's ratios while reserving 6% for each additional workload."""
+    total = sum(weights.values())
+    result = {name: weight * 0.82 / total for name, weight in weights.items()}
+    result.update(queue=0.06, ratelimit=0.06, crdt=0.06)
+    return result
+
+
 ALL_CHAOS_PHASES = [
     "P2_expire",
     "P3_evict",
@@ -57,15 +73,7 @@ class SoakConfig:
     phase_sec: int = 600
     phases: List[str] = dataclasses.field(default_factory=lambda: list(ALL_CHAOS_PHASES))
     workload_weights: Dict[str, float] = dataclasses.field(
-        default_factory=lambda: {
-            "json": 0.18,
-            "search": 0.24,
-            "bloom": 0.16,
-            "bitmap": 0.10,
-            "timeseries": 0.14,
-            "graph": 0.12,
-            "noise": 0.06,
-        }
+        default_factory=lambda: mixed_weights(DEFAULT_WEIGHTS)
     )
     extra_redis_conf: List[str] = dataclasses.field(default_factory=list)
     min_recall_threshold: float = 0.65
@@ -103,28 +111,8 @@ class SoakConfig:
     )
 
     @property
-    def json_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "gemini_json.so"))
-
-    @property
-    def bloom_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "gemini_bloom.so"))
-
-    @property
-    def search_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "gemini_search.so"))
-
-    @property
-    def bitmap_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "gemini_bitmap.so"))
-
-    @property
-    def timeseries_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "gemini_timeseries.so"))
-
-    @property
-    def graph_so(self) -> str:
-        return os.path.abspath(os.path.join(self.build_dir, "gemini_graph.so"))
+    def module_paths(self) -> List[str]:
+        return [os.path.abspath(os.path.join(self.build_dir, f"gemini_{name}.so")) for name in MODULES]
 
 
 def preset_config(mode: str) -> SoakConfig:
@@ -194,7 +182,7 @@ def preset_config(mode: str) -> SoakConfig:
             ),
         )
     if mode == "mini":
-        # 1GB / 1h PR-gating or ASan run
+        # 1GB / 1h manual soak or ASan run
         return SoakConfig(
             mode="mini",
             duration_sec=3600,
@@ -244,16 +232,9 @@ def preset_config(mode: str) -> SoakConfig:
 
 
 def validate_config(cfg: SoakConfig) -> Optional[str]:
-    for label, path in [
-        ("gemini_json.so", cfg.json_so),
-        ("gemini_bloom.so", cfg.bloom_so),
-        ("gemini_search.so", cfg.search_so),
-        ("gemini_bitmap.so", cfg.bitmap_so),
-        ("gemini_timeseries.so", cfg.timeseries_so),
-        ("gemini_graph.so", cfg.graph_so),
-    ]:
+    for path in cfg.module_paths:
         if not os.path.isfile(path):
-            return f"Missing module binary {label} at {path}"
+            return f"Missing module binary at {path}"
     if cfg.maxmemory_mb < 32:
         return f"maxmemory_mb too small: {cfg.maxmemory_mb}"
     if cfg.workers < 1:

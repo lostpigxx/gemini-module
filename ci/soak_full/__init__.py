@@ -1,1 +1,1 @@
-"""Full-stack soak test suite for gemini-bloom, gemini-json, and gemini-search."""
+"""Manual full-stack soak test suite for all nine Gemini modules."""

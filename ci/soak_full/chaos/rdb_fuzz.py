@@ -6,7 +6,7 @@ Covers:
   - P_rdb_file_fuzz: Copy live dump.rdb (all 6 modules + Search AUX v6 + HNSW), truncate/corrupt at
     multiple offsets, boot isolated temp redis-server instances, assert graceful rejection (no SIGSEGV/ASan).
   - P_rdb_restart_ps9: Cold-start a second instance from the snapshot and verify
-    data integrity across Bloom, JSON, Search, Bitmap, TimeSeries and Graph.
+    data integrity across all nine modules.
 """
 
 from __future__ import annotations
@@ -23,8 +23,9 @@ from typing import List, Optional
 
 import redis
 
-from ..shadow.model import make_vec_bytes
+from ..shadow.model import ShadowModel, make_vec_bytes
 from ..topology import RedisNode, find_free_port
+from ..workload.state_wl import bootstrap_state, verify_control_set
 
 
 def _make_crc64_table() -> List[int]:
@@ -313,13 +314,14 @@ class RdbFuzzChaosMixin:
         dim = 16
         try:
             port = find_free_port()
-            # Phase A: Populate six modules and persist them with SHUTDOWN SAVE.
+            # Phase A: Populate all nine modules and persist them with SHUTDOWN SAVE.
             node_old = RedisNode(f"ps9_old_r{round_idx}", port, tmp_dir, self.cfg)
             node_old.write_conf(replicaof=None, appendonly=False)
             node_old.start(timeout_sec=30.0)
 
             c1 = node_old.connect(decode_responses=False, timeout=15.0)
             try:
+                bootstrap_state(c1, ShadowModel())
                 c1.execute_command("BF.RESERVE", "upg:bf", 0.01, 200, "EXPANSION", 2)
                 c1.execute_command("BF.MADD", "upg:bf", "u1", "u2", "u3")
                 c1.execute_command("CF.RESERVE", "upg:cf", 128)
@@ -367,6 +369,7 @@ class RdbFuzzChaosMixin:
 
             c2 = node_new.connect(decode_responses=False, timeout=15.0)
             try:
+                verify_control_set(c2)
                 if c2.execute_command("BF.EXISTS", "upg:bf", "u2") != 1:
                     raise AssertionError("PS9: BF item lost after RDB reload")
                 if c2.execute_command("CF.EXISTS", "upg:cf", "cu1") != 1:
@@ -411,7 +414,7 @@ class RdbFuzzChaosMixin:
             if bugs:
                 raise AssertionError(f"PS9: Bug/Sanitizer hit after restart: {bugs[:3]}")
 
-            return "Cold restart OK for all 6 modules and HNSW"
+            return "Cold restart OK for all 9 modules and HNSW"
         finally:
             if node_old is not None:
                 node_old.stop(save=False)
