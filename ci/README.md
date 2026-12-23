@@ -268,7 +268,7 @@ python3 -m ci.soak_full.orchestrator --mode smoke --profile extreme-hnsw --build
 #### Common Flags & Reports
 
 - **Flags**: `--seed <int>` (reproducible RNG), `--duration <sec>`, `--steady-sec <sec>`, `--phase-sec <sec>`, `--maxmemory-mb <mb>`, `--workers <n>`, `--replica-readers <n>`, `--phases <list>`, `--sanitizer <auto|none|asan|tsan>`, `--keep-on-fail` (preserve Redis workdir & logs on failure).
-- **Artifacts**: Written to `soak_reports/<mode>_<profile>_<timestamp>/` containing `report.md`, `metrics.csv`, and `metrics.sqlite` (plus `op_journal_tail.log`, `failure_info_snapshot.json`, and node log tails on failure).
+- Reports under `soak_reports/<mode>_<profile>_<timestamp>/` include `report.md`, `metrics.csv` and `metrics.sqlite`. Each node writes its full Valkey log, process output and any sanitizer reports directly to a separate directory under `node_logs/`. These files survive instance cleanup. Failures also save `op_journal_tail.log`, `failure_info_snapshot.json` and short node log tails. Look in the full logs for the start of a crash report and its stack trace.
 
 ### Large persistence regression tests
 

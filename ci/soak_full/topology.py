@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from typing import Dict, List, Optional, Tuple
 
 import redis
@@ -130,7 +131,14 @@ class RedisNode:
         self.cfg = cfg
         self.proc: Optional[subprocess.Popen] = None
         self.conf_path = os.path.join(workdir, f"{name}.conf")
-        self.log_path = os.path.join(workdir, f"{name}.log")
+        # Write directly into the artifact tree. A crash dump may still be
+        # streaming after the client has disconnected and collection starts.
+        self.log_dir = workdir
+        if cfg.report_dir:
+            root = os.path.abspath(os.path.join(cfg.report_dir, "node_logs"))
+            os.makedirs(root, exist_ok=True)
+            self.log_dir = tempfile.mkdtemp(prefix=f"{name}-", dir=root)
+        self.log_path = os.path.join(self.log_dir, f"{name}.log")
         self.is_jemalloc = False
 
     def write_conf(
@@ -149,7 +157,7 @@ class RedisNode:
             "bind 127.0.0.1",
             "protected-mode no",
             f"dir {self.workdir}",
-            f"logfile {self.log_path}",
+            f'logfile "{self.log_path}"',
             "loglevel notice",
             "dbfilename dump.rdb",
             f"maxmemory {self.cfg.maxmemory_mb}mb",
@@ -202,7 +210,7 @@ class RedisNode:
         if self.proc is not None and self.proc.poll() is None:
             return
         proc_env: Optional[Dict[str, str]] = None
-        san_env = _build_sanitizer_env(self.cfg, self.workdir)
+        san_env = _build_sanitizer_env(self.cfg, self.log_dir)
         if san_env or env:
             proc_env = os.environ.copy()
             proc_env.update(san_env)
@@ -212,8 +220,8 @@ class RedisNode:
         with open(self.log_path, "ab") as log:
             self.proc = subprocess.Popen(
                 [self.cfg.redis_server, self.conf_path],
-                stdout=subprocess.DEVNULL,
-                stderr=log,
+                stdout=log,
+                stderr=subprocess.STDOUT,
                 env=proc_env,
             )
         deadline = time.monotonic() + timeout_sec
@@ -297,17 +305,15 @@ class RedisNode:
             return ""
         try:
             with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
-                data = f.readlines()
-            return "".join(data[-lines:])
+                return "".join(deque(f, maxlen=lines))
         except OSError:
             return ""
 
     def check_log_for_bugs(self) -> list[str]:
         """Scan redis log for crash/bug markers."""
         hits: list[str] = []
-        if not os.path.isfile(self.log_path):
-            return hits
         markers = (
+            "VALKEY BUG REPORT",
             "REDIS BUG REPORT",
             "AddressSanitizer",
             "UndefinedBehaviorSanitizer",
@@ -328,7 +334,7 @@ class RedisNode:
             pass
         # Also scan sanitizer log files if present (ASan / UBSan / TSan)
         for pat in ("asan.log*", "ubsan.log*", "tsan.log*"):
-            for san_log in sorted(glob.glob(os.path.join(self.workdir, pat))):
+            for san_log in sorted(glob.glob(os.path.join(self.log_dir, pat))):
                 try:
                     with open(san_log, "r", encoding="utf-8", errors="replace") as f:
                         for idx, line in enumerate(f, 1):
