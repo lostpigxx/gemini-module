@@ -198,7 +198,9 @@ In every profile, Queue, RateLimit, and CRDT each receive 6% of the weighted wor
 
 Checkpoints compare expected values with both the primary and its replica. During failover or allkeys eviction, separate pressure keys keep traffic flowing. Only confirmed allkeys evictions allow missing controls to be recreated. The report separates completed cycles, pressure operations and replica reads. A run fails if any of these three modules makes no progress during a steady interval of at least five seconds, or if a CRDT type never completes a cycle. The final cleanup checks every node for remaining keys and records dataset memory before and after releasing Valkey's per-command statistics.
 
-Run `python3 -m unittest ci.soak_full.test_state_workloads` after building the modules to check the harness, including replicated but incorrect values and a simulated 73-hour Queue retention interval.
+During P5, Valkey can unblock a pending replica read when `REPLICAOF` demotes the temporary primary. The reader reconnects and records `replica.role_change_unblocked` only for the matching role-change error on a read that overlaps that command. The same error outside that window fails the run.
+
+Run `python3 -m unittest ci.soak_full.test_state_workloads ci.soak_full.test_diagnostics` after building the modules to check replicated values, a simulated 73-hour Queue retention interval, crash log retention and replica role changes.
 
 #### Scale Modes (`--mode`)
 
@@ -268,7 +270,7 @@ python3 -m ci.soak_full.orchestrator --mode smoke --profile extreme-hnsw --build
 #### Common Flags & Reports
 
 - **Flags**: `--seed <int>` (reproducible RNG), `--duration <sec>`, `--steady-sec <sec>`, `--phase-sec <sec>`, `--maxmemory-mb <mb>`, `--workers <n>`, `--replica-readers <n>`, `--phases <list>`, `--sanitizer <auto|none|asan|tsan>`, `--keep-on-fail` (preserve Redis workdir & logs on failure).
-- **Artifacts**: Written to `soak_reports/<mode>_<profile>_<timestamp>/` containing `report.md`, `metrics.csv`, and `metrics.sqlite` (plus `op_journal_tail.log`, `failure_info_snapshot.json`, and node log tails on failure).
+- Reports under `soak_reports/<mode>_<profile>_<timestamp>/` include `report.md`, `metrics.csv` and `metrics.sqlite`. Each node writes its full Valkey log, process output and any sanitizer reports directly to a separate directory under `node_logs/`. These files survive instance cleanup. Failures also save `op_journal_tail.log`, `failure_info_snapshot.json` and short node log tails. Look in the full logs for the start of a crash report and its stack trace.
 
 ### Large persistence regression tests
 
