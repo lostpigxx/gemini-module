@@ -50,7 +50,7 @@ flowchart LR
      - 移除 `linux-redis7-gtest`、`linux-redis7-integration`、`linux-redis7-soak`；
      - `linux-valkey9-gtest` 基础容器从 `valkey/valkey:9.0.5` 升级为 `valkey/valkey:9.1.1`；
      - `linux-valkey9-runtime` 收口为单一 `valkey/valkey:9.1.1`（移除 `9.0.5` 矩阵项），并接入 RedisBloom 4 组对拍测试；
-     - 保留 `linux-arm64-gtest`、`linux-bitmap-avx2`、`macos-arm64-gtest`；
+     - 保留 `linux-arm64-gtest` 和 `linux-bitmap-avx2`，CI 仅覆盖 Linux x86_64 和 ARM64。
      - 移除 `TSAN_CXX=/usr/bin/g++-13` 等仅针对 Ubuntu 22.04 GCC 11 的特判。
    - 删除跨引擎测试 `ci/cross_engine_migrate_test.py`；精简 `ci/run_all_envs.sh` 默认仅构建测试 `valkey9`。
 4. **统一测试脚手架的服务端查找逻辑**
@@ -152,8 +152,8 @@ flowchart LR
    - 更新 [doc/gemini-crdt/crdt-followups.md](gemini-crdt/crdt-followups.md) 标记 Valkey 9 在线槽迁移已完成；
    - 更新 `CHANGELOG.md`（不升级版本号，在 Unreleased 段落记录收口至 Valkey 9.1+ Only，并注明如需 Redis 7 支持请使用归档分支 `archive/redis7-valkey9`）。
 3. **最终验收**
-   - 全量本地离线容器 CI + GitHub Actions（Valkey 9.1.1 + GTest Normal/ASan/TSan/AVX2 + macOS arm64）全绿；
-   - 执行 `.github/workflows/release.yml` `workflow_dispatch` dry-run 确认三平台 9 模块打包链路正常。
+   - 本地离线容器 CI 与 GitHub Actions 全部通过，覆盖 Linux x86_64 的 Valkey 9.1.1 运行时、GTest Normal/ASan/UBSan/TSan/AVX2 和 Linux ARM64 的 Release GTest。
+   - 手动运行 `.github/workflows/release.yml`，确认 Linux x86_64 和 ARM64 两份发布包均含 9 个模块并通过 SHA256 校验。
 
 ---
 
