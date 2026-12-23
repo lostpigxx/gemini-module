@@ -2,7 +2,7 @@
 
 This directory contains the CI orchestration scripts, compatibility/migration tests, Cluster integration tests, benchmarks, and soak testing frameworks for `gemini-module`.
 
-GitHub Actions runs four Linux jobs. The x86_64 jobs cover GTest with sanitizers, AVX2 SIMD, and **Valkey 9.1.1** runtime tests including RedisBloom 2.6.25 comparisons. The ARM64 job builds all nine modules in Release mode and runs the full GTest suite. See [GitHub Actions](../doc/github_actions.md) for triggers, local commands, and release packages.
+GitHub Actions runs four Linux jobs. The x86_64 jobs cover GTest with sanitizers, AVX2 SIMD, and **Valkey 9.1.1** runtime tests including RedisBloom 2.6.25 comparisons. The ARM64 job builds all nine modules in Release mode, runs the full GTest suite, then loads those same binaries in a native Valkey 9.1.1 container. See [GitHub Actions](../doc/github_actions.md) for triggers, local commands, and release packages.
 
 ## Test runner limits and diagnostics
 
@@ -18,11 +18,19 @@ The runner prints complete failed-job logs and keeps the temporary log directory
 Copy the logs before removing a test container. UBSan findings fail instrumented builds.
 
 Use `CI_MODE=integration-and-soak SKIP_BUILD=1 bash ci/run_tests.sh` with prebuilt modules.
+For the ARM64 subset, run `CI_MODE=smoke SKIP_BUILD=1 bash ci/run_tests.sh` with Valkey, redis-py and Tcl installed.
+This runs the same nine-module RESP2/RESP3 SDK test and JSON RDB/AOF restart test as the full integration suite.
+The PR workflow sets `SKIP_SOAK_ON_FAILURE=1` to skip Soak only after integration failures have been reported.
+The default, main and Release runs collect both stages even on failure.
 Only runtime modes accept `SKIP_BUILD=1`. Empty CTest selections, disabled Python assertions, invalid job limits and
 missing OpenSSL for integration fail the run. Actions checks `EXPECTED_SERVER` (`Valkey server v=9.1.1 `) and sets `REQUIRE_REDISBLOOM=1`
 for Valkey 9.1 integration (comparing against reference RedisBloom 2.6.25). Linux runtime jobs run under `run_isolated.py` to catch leaked daemons.
 `runner_test.py` checks cleanup, port reservations, worker failures, restart negotiation, failover routing,
 node suspension and deadlines for replication and persistence.
+The nine-module migration test replays a copy of the replica's AOF without peers before rejoining.
+Both cutover directions require fresh Search and Aggregate replies for Hash and JSON on each primary
+during streaming and after cutover. Bloom RDB chains check the previous hop's generation on every load.
+The three-site CRDT soak requires writes from each of six workers and propagates exceptions to the runner.
 Cluster fixtures reserve a client port, its default bus, a separate test bus and the RPC port as a group.
 Locks cover cooperating scripts only. MEET specifies the test bus explicitly. The six-node chaos test
 assigns slots and replicas on verified connections and checks that all six nodes see the expected members.

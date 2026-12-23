@@ -17,6 +17,7 @@ Usage:
 Environment: REDIS_SERVER_BIN (server binary), GEMINI_TEST_PORT_BASE (sequential server ports).
 """
 
+from contextlib import closing
 import os
 import random
 import shutil
@@ -26,6 +27,9 @@ import sys
 import tempfile
 import threading
 import time
+
+from persistence import rewrite_aof
+from soak_resp import RespClient as AdminClient
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SYNCER = os.path.join(ROOT, "examples", "crdt_syncer", "crdt_syncer.py")
@@ -183,8 +187,8 @@ class Site:
     def pause(self):
         with self.lock:
             self.is_open = False
-            while self.inflight > 0:
-                self.cond.wait()
+            if not self.cond.wait_for(lambda: self.inflight == 0, timeout=30):
+                raise TimeoutError(f"{self.name} writers did not drain")
 
     def resume(self):
         with self.lock:
@@ -252,8 +256,9 @@ def key_type(i):
     return ("counter", "set", "lww", "mvreg", "map")[i % 5]
 
 
-def writer(site, seed, stop, expected, exp_lock, stats):
+def writer(site, seed, stop, expected, exp_lock):
     rnd = random.Random(seed)
+    writes = 0
     c = None
     c_of = None
     while not stop.is_set():
@@ -299,14 +304,39 @@ def writer(site, seed, stop, expected, exp_lock, stats):
                     except RespError as e:
                         if "not a counter" not in e.message:
                             raise
-            stats[site.name] = stats.get(site.name, 0) + 1
-        except (OSError, ConnectionError, RespError) as e:
-            # The gate is open: any error here is a failure.
-            stats.setdefault("errors", []).append("%s: %s" % (site.name, e))
-            c = None
+                        continue
+            writes += 1
         finally:
             site.exit()
         time.sleep(rnd.random() * 0.004)
+    if c is not None:
+        c.close()
+    return writes
+
+
+def run_writer(site, seed, stop, expected, exp_lock, results):
+    name = threading.current_thread().name
+    try:
+        writes = writer(site, seed, stop, expected, exp_lock)
+        if not stop.is_set():
+            raise AssertionError("writer exited before stop")
+        results[name] = writes
+    except BaseException as exc:
+        results[name] = exc
+        stop.set()
+
+
+def check_writers(threads, results):
+    deadline = time.monotonic() + 30
+    for thread in threads:
+        thread.join(timeout=max(0, deadline - time.monotonic()))
+        if thread.is_alive():
+            raise TimeoutError(f"{thread.name} did not stop")
+    for name, result in results.items():
+        if isinstance(result, BaseException):
+            raise AssertionError(f"{name} failed: {result}") from result
+    for thread in threads:
+        assert (results.get(thread.name) or 0) > 0, f"No successful writes from {thread.name}"
 
 
 def digests(server, keys):
@@ -355,24 +385,28 @@ def main():
         sites = [Site("dc1", p1, r1), Site("dc2", p2), Site("dc3", p3)]
         syncers.start(sites)
 
-        expected, exp_lock, stats = {}, threading.Lock(), {}
-        threads = [threading.Thread(target=writer, args=(s, 1000 * j + i, stop, expected, exp_lock, stats))
+        expected, exp_lock, results = {}, threading.Lock(), {}
+        threads = [threading.Thread(target=run_writer, name=f"{s.name}-{i}", daemon=True,
+                                    args=(s, 1000 * j + i, stop, expected, exp_lock, results))
                    for j, s in enumerate(sites) for i in range(2)]
         for t in threads:
             t.start()
 
         rnd = random.Random(7)
-        deadline = time.time() + DURATION
+        deadline = time.monotonic() + DURATION
         events = []
-        failed_over = False
-        while time.time() < deadline:
-            time.sleep(min(2.0 + rnd.random() * 2, max(0.1, deadline - time.time())))
-            if time.time() >= deadline:
+        # Exercise every fault before varying subsequent maintenance.
+        required = ("rewrite", "restart", "failover")
+        while time.monotonic() < deadline:
+            if stop.wait(min(2.0 + rnd.random() * 2, deadline - time.monotonic())):
                 break
-            action = rnd.choice(["rewrite", "restart", "failover"] if not failed_over else ["rewrite", "restart"])
+            if time.monotonic() >= deadline:
+                break
+            action = required[len(events)] if len(events) < len(required) else rnd.choice(["rewrite", "restart"])
             if action == "rewrite":
                 s = rnd.choice([p2, p3])
-                s.client().execute("BGREWRITEAOF")
+                with closing(AdminClient("127.0.0.1", s.port)) as admin:
+                    rewrite_aof(admin, 10)
                 events.append("BGREWRITEAOF %s" % s.name)
             elif action == "restart":
                 sites[1].pause()
@@ -396,14 +430,13 @@ def main():
                 site.primary, site.replica = new, old
                 syncers.start(sites)
                 site.resume()
-                failed_over = True
                 events.append("failover dc1 %s -> %s" % (old.name, new.name))
         stop.set()
-        for t in threads:
-            t.join()
+        check_writers(threads, results)
         print("chaos events: %s" % "; ".join(events))
-        print("writes per site: %s" % {k: v for k, v in stats.items() if k != "errors"})
-        assert not stats.get("errors"), stats.get("errors")
+        print("writes per worker: %s" % results)
+        if DURATION >= 30:
+            assert len(events) >= len(required), f"Missing required chaos events: {events}"
 
         keys = ["soak:%d" % i for i in range(NKEYS)]
         primaries = [s.primary for s in sites]

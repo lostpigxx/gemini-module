@@ -11,8 +11,11 @@ import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+import all_modules_atomic_slot_migration_test as asm
 import bitmap_soak_test as bitmap
+import bloom_migrate_test as migration
 import bloom_soak_test as bloom
+import crdt_soak_test as crdt
 import graph_soak_test as graph
 import json_soak_test as json_soak
 import linux_combined_chaos_test as chaos
@@ -34,6 +37,51 @@ from soak_server import SoakServer, startup_deadline
 
 
 class RunnerTest(unittest.TestCase):
+    def test_replica_replay_requires_incremental_aof_before_rejoin(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(asm, "start_node") as start:
+            (Path(tmp) / "appendonlydir").mkdir()
+            with self.assertRaisesRegex(AssertionError, "incremental AOF is empty"):
+                asm.verify_replica_aof(10000, tmp, [], [], ["k"], {"k": b"digest"})
+            start.assert_not_called()
+
+    def test_cutover_requires_fresh_queries_from_every_worker(self):
+        queries = asm.CutoverQueries([10000, 10001], 46)
+        # Old traffic, even from every worker, cannot satisfy a new phase.
+        for key in queries.counts:
+            queries.counts[key] = 100
+        with self.assertRaisesRegex(AssertionError, "missing query traffic"):
+            queries.require_traffic("streaming", timeout=0)
+        stuck = Mock()
+        stuck.is_alive.return_value = True
+        queries.threads = [stuck]
+        with self.assertRaisesRegex(AssertionError, "Stuck query worker"):
+            with queries:
+                pass
+
+    def test_crdt_checks_each_writer_and_propagates_exceptions(self):
+        for outcome, reason in ((0, "No successful writes"), (RuntimeError("injected"), "injected")):
+            stop, results = threading.Event(), {"dc1-0": 100}
+            thread = threading.Thread(target=crdt.run_writer, name="dc3-1",
+                                      args=(None, 0, stop, {}, threading.Lock(), results))
+            with self.subTest(outcome=outcome), patch.object(crdt, "writer") as writer:
+                if isinstance(outcome, Exception):
+                    writer.side_effect = outcome
+                else:
+                    stop.set()
+                    writer.return_value = outcome
+                thread.start()
+                with self.assertRaisesRegex(AssertionError, reason):
+                    crdt.check_writers([thread], results)
+
+    def test_bloom_chain_rejects_stale_or_missing_snapshot(self):
+        client = Mock()
+        for marker in (None, b"0"):
+            client.get.return_value = marker
+            with self.assertRaisesRegex(AssertionError, "expected snapshot 1"):
+                migration.check_snapshot(client, 2)
+        client.get.return_value = b"1"
+        migration.check_snapshot(client, 2)
+
     def test_graph_requires_nonempty_exact_keys_across_restart(self):
         client = Mock()
         for expected, keys in ((set(), []), ({"g"}, []), ({"g"}, ["g", "unexpected"])):

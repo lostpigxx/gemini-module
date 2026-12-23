@@ -8,7 +8,7 @@
 
 | Workflow 文件 | 名称 | 触发条件 | 并发策略 | 作用 |
 | --- | --- | --- | --- | --- |
-| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | Linux x86_64 和 ARM64 编译与单元测试，x86_64 另跑集成、兼容、集群、原子槽迁移、Chaos 和 Soak 测试 |
+| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | Linux x86_64 和 ARM64 编译、单元测试及运行时冒烟测试，x86_64 另跑完整集成、兼容、集群、原子槽迁移、Chaos 和 Soak 测试 |
 | `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`）或手动演练 | 默认并行 | 校验版本号，为两种 Linux 架构打包 9 个模块并生成 `SHA256SUMS.txt`，仅在推送标签时发布 GitHub Release |
 
 > Release 通过 `workflow_call` 对标签指向的提交重新执行完整 CI。CI 通过后才会构建发布包。只有 `publish-release` 可写入仓库内容，其他任务使用只读权限。外部 Action 均固定到提交 SHA。
@@ -21,8 +21,8 @@
 
 | Job ID | Runner / 容器 | `CI_MODE` / 目标 | 超时 | 覆盖内容 |
 | --- | --- | --- | --- | --- |
-| `linux-valkey9-gtest` | `valkey/valkey:9.1.1` (Debian 13 / GCC 14) | `CI_MODE=gtest` | 20 min | GCC 14 下全 9 模块 Normal / ASan+UBSan / TSan GTest |
-| `linux-arm64-gtest` | `ubuntu-22.04-arm` | Release + CTest | 15 min | 构建 9 个模块并运行全部 GTest |
+| `linux-valkey9-gtest` | `valkey/valkey:9.1.1` (Debian 13 / GCC 14) | `CI_MODE=gtest` | 20 min | 9 模块 Normal 和 ASan+UBSan GTest，TSan 运行 Search 的 `search_executor_test` 和 `cluster_rpc_test` |
+| `linux-arm64-gtest` | `ubuntu-22.04-arm` + `valkey/valkey:9.1.1` | Release + CTest + `CI_MODE=smoke` | 15 min | 构建 9 个模块并运行全部 GTest，随后只读挂载同一批模块，验证九模块加载、SDK 双协议和 JSON 的 RDB/AOF 重启恢复 |
 | `linux-bitmap-avx2` | `ubuntu-22.04` (x86_64) | `-mavx2` 编译 | 10 min | 通过 CTest 并行运行 Bitmap 与 TimeSeries 的 x86-64 AVX2 SIMD 路径 GTest |
 | `linux-valkey9-runtime` | `valkey/valkey:9.1.1` + RedisBloom 2.6.25 | `CI_MODE=integration-and-soak` | 20 min | Valkey 9.1.1 全 9 模块 Tcl/Python 集成、4 组 RedisBloom 兼容与 RDB 互迁对拍、Cluster、9 模块联合 `CLUSTER MIGRATESLOTS` 原子槽迁移、Chaos、Config&mTLS 与并行 Soak |
 
@@ -31,8 +31,10 @@
 ### 测试有效性与失败定位
 
 - Valkey 9.1.1 运行时容器使用镜像发行版的 `python3-redis`（RESP2 与 RESP3 双路径均覆盖）。
-- 运行时核验 `EXPECTED_SERVER="Valkey server v=9.1.1 "`，并要求 OpenSSL 与参考模块 `/opt/redisbloom.so`（`REQUIRE_REDISBLOOM=1`）。Python 断言关闭、CTest 选集为空、
-  非正并发数或超时均报错。`SKIP_BUILD=1` 只适用于 `integration`、`soak`、`integration-and-soak`。
+- 两种架构均核验 `EXPECTED_SERVER="Valkey server v=9.1.1 "`，x86_64 完整集成还要求 OpenSSL 与参考模块 `/opt/redisbloom.so`（`REQUIRE_REDISBLOOM=1`）。Python 断言关闭、CTest 选集为空、
+  非正并发数或超时均报错。`SKIP_BUILD=1` 只适用于 `smoke`、`integration`、`soak`、`integration-and-soak`。
+- 集成阶段优先启动九模块迁槽和三节点集群，Soak 交错安排 20 秒和 30 秒的任务。PR 设置 `SKIP_SOAK_ON_FAILURE=1`，集成失败时输出日志并跳过 Soak。main 和 Release 继续收集两阶段结果。
+- 迁槽时先隔离回放 B2 的本地 AOF，再让副本重新入群。正向和反向都检查两个主节点的四种查询。Bloom 每跳核对 RDB 代次，CRDT 逐个验证六个写线程的执行结果。
 - Linux 运行器按任务回收派生进程。失败时打印子任务日志并保留本机临时目录，托管 runner 销毁后只能查看已打印部分。
 - 集群脚本以客户端端口为一组加锁，同时探测默认总线、测试总线和 RPC 端口。锁只协调遵守同一协议的任务。
   建群和连接池重连时检查进程归属、加载状态，MEET 显式指定测试总线。原生 MIGRATE 经单次回环中继复用核验过的目标连接。
@@ -60,6 +62,9 @@ bash ci/run_ctest.sh build
 
 # 4. 在 Linux x86_64 上运行 Normal、ASan/UBSan 和 TSan GTest
 CI_MODE=gtest JOB_TIMEOUT_SEC=1200 bash ci/run_tests.sh
+
+# 5. 用步骤 3 的模块运行 ARM64 冒烟测试，需安装 Valkey 9.1.1、redis-py 和 Tcl
+CI_MODE=smoke SKIP_BUILD=1 EXPECTED_SERVER="Valkey server v=9.1.1 " bash ci/run_tests.sh
 ```
 
 ---

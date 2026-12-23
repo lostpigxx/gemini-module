@@ -28,6 +28,8 @@ import sys
 import tempfile
 import time
 
+from persistence import RedisPersistence, bgsave
+
 try:
     import redis
 except ImportError:
@@ -101,27 +103,34 @@ def start_redis(module_path, port, rdb_dir, dbfilename="migrate.rdb"):
 
 
 def stop_redis(proc):
-    if proc and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+    if proc is None:
+        return
+    if proc.poll() is not None:
+        raise RuntimeError(f"Server {proc.pid} exited unexpectedly: {proc.returncode}")
+    proc.terminate()
+    try:
+        code = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
+    if code:
+        raise RuntimeError(f"Server {proc.pid} exited with {code}")
 
 
-def wait_for_bgsave(r, timeout=30):
-    # LASTSAVE has second precision. A fast migration may save twice in one second.
-    r.bgsave()
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        info = r.info("persistence")
-        if not info["rdb_bgsave_in_progress"]:
-            if info["rdb_last_bgsave_status"] != "ok":
-                raise RuntimeError("BGSAVE failed")
-            return
-        time.sleep(0.05)
-    raise RuntimeError("BGSAVE did not complete within timeout")
+def save_snapshot(port, proto):
+    with redis.Redis(host="127.0.0.1", port=port, protocol=proto,
+                     decode_responses=True, socket_timeout=30) as admin:
+        bgsave(RedisPersistence(admin), 30)
+
+
+HOP_KEY = "__bloom_migration_hop__"
+
+
+def check_snapshot(r, hop):
+    # The Bloom corpus is identical at every hop. A stale RDB must not pass.
+    actual = r.get(HOP_KEY)
+    assert actual == str(hop - 1).encode(), f"Hop {hop} expected snapshot {hop - 1}, got {actual!r}"
 
 
 def to_info_dict(raw):
@@ -320,11 +329,9 @@ def run_direction(src_module, dst_module, src_name, dst_name,
         print(f"  Recorded {total_items} EXISTS results across "
               f"{len(src_results)} keys")
 
-        wait_for_bgsave(r_src)
+        save_snapshot(port_src, proto)
     finally:
         stop_redis(proc_src)
-
-    time.sleep(1)
 
     port_dst = find_free_port()
     proc_dst, log_dst = start_redis(dst_module, port_dst, rdb_dir)
@@ -370,14 +377,14 @@ def populate_and_snapshot(module_path, mod_name, corpus, rdb_dir, proto):
         results = snapshot_results(r, corpus)
         total = sum(len(e["exists"]) for e in results.values())
         print(f"  Recorded {total} EXISTS results across {len(results)} keys")
-        wait_for_bgsave(r)
+        assert r.set(HOP_KEY, 0)
+        save_snapshot(port, proto)
         return results
     finally:
         stop_redis(proc)
 
 
-def migrate_hop(module_path, mod_name, rdb_dir, corpus, proto,
-                do_bgsave=True):
+def migrate_hop(module_path, mod_name, rdb_dir, corpus, proto, hop, do_bgsave):
     port = find_free_port()
     proc, logfile = start_redis(module_path, port, rdb_dir)
     if not proc:
@@ -386,11 +393,12 @@ def migrate_hop(module_path, mod_name, rdb_dir, corpus, proto,
     try:
         r = redis.Redis(host="127.0.0.1", port=port,
                         decode_responses=False, protocol=proto)
-        r.ping()
+        check_snapshot(r, hop)
         print(f"  Snapshotting on {mod_name}...")
         results = snapshot_results(r, corpus)
         if do_bgsave:
-            wait_for_bgsave(r)
+            assert r.set(HOP_KEY, hop)
+            save_snapshot(port, proto)
         return results
     finally:
         stop_redis(proc)
@@ -420,7 +428,7 @@ def run_chain(chain, corpus, proto):
             print(f"  Hop {i}/{len(chain) - 1}: "
                   f"{prev_name} → {hop_name}...")
             hop_results = migrate_hop(hop_mod, hop_name, rdb_dir,
-                                      corpus, proto,
+                                      corpus, proto, hop=i,
                                       do_bgsave=not is_last)
             if hop_results is None:
                 print(f"  [FAIL] Chain: {chain_label}")
