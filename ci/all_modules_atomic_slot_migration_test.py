@@ -40,6 +40,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "ci"))
 from cluster_helpers import bus_port, cluster_ports  # noqa: E402
 from cluster_servers import node_client, start_node, stop_node  # noqa: E402
+from persistence import RedisPersistence, rewrite_aof  # noqa: E402
 
 MODULES = [
     "gemini_bloom.so",
@@ -84,7 +85,9 @@ def server_bin() -> str:
     return os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or "valkey-server"
 
 
-def build_node_cmd(port: int, node_dir: str, mod_paths: list[str], extra: list[str] | None = None) -> list[str]:
+def build_node_cmd(
+    port: int, node_dir: str, mod_paths: list[str], extra: list[str] | None = None, *, cluster: bool = True
+) -> list[str]:
     cmd = [
         server_bin(),
         "--bind", "127.0.0.1",
@@ -92,16 +95,19 @@ def build_node_cmd(port: int, node_dir: str, mod_paths: list[str], extra: list[s
         "--dir", node_dir,
         "--dbfilename", f"dump_{port}.rdb",
         "--save", "",
-        "--cluster-enabled", "yes",
-        "--cluster-config-file", f"nodes_{port}.conf",
-        "--cluster-node-timeout", "5000",
-        "--cluster-port", str(bus_port(port)),
         "--enable-debug-command", "yes",
         "--repl-diskless-sync-delay", "0",
         "--GeminiCRDT.site-id", "dc1",
         "--GeminiBitmap.aof-chunk-bytes", "4096",
         "--GeminiTimeSeries.aof-chunk-bytes", "4096",
     ]
+    if cluster:
+        cmd.extend([
+            "--cluster-enabled", "yes",
+            "--cluster-config-file", f"nodes_{port}.conf",
+            "--cluster-node-timeout", "5000",
+            "--cluster-port", str(bus_port(port)),
+        ])
     for mp in mod_paths:
         cmd.extend(["--loadmodule", mp])
     if extra:
@@ -235,58 +241,78 @@ def parse_resp_aof(node_dir: str) -> list[list[bytes]]:
     return cmds
 
 
-def run_cutover_query_stress(
-    ports: list[int],
-    stop_evt: threading.Event,
-    expected_total: int,
-    hash_index: str,
-    json_index: str,
-) -> dict:
-    """Hammer FT.SEARCH and FT.AGGREGATE on all primaries concurrently across slot cutover."""
-    lock = threading.Lock()
-    stats = {"queries": 0, "mismatches": [], "errors": []}
+class CutoverQueries:
+    """Require traffic from both endpoints in each phase of a held migration."""
 
-    def worker(port: int, mode: str) -> None:
-        cli = node_client(host="127.0.0.1", port=port, protocol=2)
+    def __init__(self, ports, expected_total):
+        self.expected_total = expected_total
+        self.counts = {(port, mode): 0 for port in ports
+                       for mode in ("search_hash", "search_json", "agg_hash", "agg_json")}
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.errors = []
+        self.threads = []
+
+    def worker(self, port, mode):
+        index, query = ("idx_asm_hash", "@tag:{asm}") if mode.endswith("hash") else ("idx_asm_json", "@cat:{asm}")
         try:
-            while not stop_evt.is_set():
-                try:
-                    if mode == "search_hash":
-                        val = int(cli.execute_command("FT.SEARCH", hash_index, "@tag:{asm}", "LIMIT", "0", "0")[0])
-                    elif mode == "search_json":
-                        val = int(cli.execute_command("FT.SEARCH", json_index, "@cat:{asm}", "LIMIT", "0", "0")[0])
-                    elif mode == "agg_hash":
-                        val = aggregate_count(cli, hash_index, "@tag:{asm}")
+            with node_client(host="127.0.0.1", port=port, protocol=2, socket_timeout=5) as cli:
+                while not self.stop.is_set():
+                    if mode.startswith("search"):
+                        val = int(cli.execute_command("FT.SEARCH", index, query, "LIMIT", "0", "0")[0])
                     else:
-                        val = aggregate_count(cli, json_index, "@cat:{asm}")
-                    with lock:
-                        stats["queries"] += 1
-                        if val != expected_total:
-                            stats["mismatches"].append((port, mode, val, expected_total))
-                except Exception as exc:
-                    with lock:
-                        stats["errors"].append((port, mode, repr(exc)))
-                time.sleep(0.002)
-        finally:
-            try:
-                cli.close()
-            except Exception:
-                pass
+                        val = aggregate_count(cli, index, query)
+                    assert val == self.expected_total, f"got {val}, expected {self.expected_total}"
+                    with self.lock:
+                        self.counts[port, mode] += 1
+                    self.stop.wait(0.002)
+        except BaseException as exc:
+            with self.lock:
+                self.errors.append((port, mode, repr(exc)))
+            self.stop.set()
 
-    threads = []
-    for p in ports:
-        for m in ("search_hash", "search_json", "agg_hash", "agg_json"):
-            t = threading.Thread(target=worker, args=(p, m), daemon=True)
-            t.start()
-            threads.append(t)
-    stats["_threads"] = threads
-    return stats
+    def start(self):
+        for key in self.counts:
+            thread = threading.Thread(target=self.worker, args=key, name=str(key), daemon=True)
+            thread.start()
+            self.threads.append(thread)
+
+    def require_traffic(self, phase, timeout=5):
+        # A request in flight at the boundary can supply the first reply only.
+        with self.lock:
+            before = self.counts.copy()
+        deadline = time.monotonic() + timeout
+        while True:
+            with self.lock:
+                assert not self.errors, f"{phase} query failures: {self.errors}"
+                missing = [key for key, count in self.counts.items() if count < before[key] + 2]
+            if not missing:
+                return
+            if self.stop.is_set() or time.monotonic() >= deadline:
+                raise AssertionError(f"{phase} missing query traffic: {missing}")
+            time.sleep(0.005)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop.set()
+        deadline = time.monotonic() + 10
+        for thread in self.threads:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+            assert not thread.is_alive(), f"Stuck query worker {thread.name}"
+        if exc_type is None:
+            assert not self.errors, f"Cutover query failures: {self.errors}"
+            assert sum(self.counts.values()) >= 50, f"Too few cutover queries: {self.counts}"
 
 
-def stop_cutover_query_stress(stats: dict, stop_evt: threading.Event) -> None:
-    stop_evt.set()
-    for t in stats["_threads"]:
-        t.join(timeout=10.0)
+def wait_for_snapshot(dst, slot, expected_keys):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if dst.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot) == expected_keys:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"Snapshot for slot {slot} did not arrive while source pause was prevented")
 
 
 def wait_migration_complete(src: redis.Redis, dst: redis.Redis, slot: int, dst_id: str, expected_keys: int, timeout: float = 60.0) -> None:
@@ -511,29 +537,26 @@ def debug_cluster_dict(client: redis.Redis) -> dict:
     return out
 
 
-def wait_bgrewriteaof(client: redis.Redis, timeout: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        pinfo = client.info("persistence")
-        if pinfo.get("aof_rewrite_in_progress", 0) == 0 and pinfo.get("aof_rewrite_scheduled", 0) == 0:
-            break
-        time.sleep(0.05)
-    while time.monotonic() < deadline:
+def verify_replica_aof(port, directory, mod_paths, aof_flags, keys, expected):
+    # Only copy the AOF. No nodes.conf, replication link or standalone RDB may supply missing data.
+    with tempfile.TemporaryDirectory(prefix="gemini_b2_replay_") as replay:
+        shutil.copytree(os.path.join(directory, "appendonlydir"), os.path.join(replay, "appendonlydir"))
+        assert parse_resp_aof(replay), "B2 incremental AOF is empty"
+        cmd = build_node_cmd(port, replay, mod_paths, aof_flags, cluster=False)
+        proc = start_node(cmd, port, replay)
         try:
-            client.execute_command("BGREWRITEAOF")
-            break
-        except redis.ResponseError as exc:
-            if "already in progress" in str(exc) or "already scheduled" in str(exc):
-                time.sleep(0.05)
-                continue
-            raise
-    while time.monotonic() < deadline:
-        pinfo = client.info("persistence")
-        if pinfo.get("aof_rewrite_in_progress", 0) == 0 and pinfo.get("aof_rewrite_scheduled", 0) == 0:
-            assert pinfo.get("aof_last_bgrewrite_status") == "ok", f"BGREWRITEAOF failed: {pinfo}"
-            return
-        time.sleep(0.05)
-    raise AssertionError("BGREWRITEAOF timed out")
+            with node_client(host="127.0.0.1", port=port, protocol=2) as client:
+                actual = record_digests(client, keys)
+                for key in keys:
+                    assert actual[key] == expected[key], f"B2 offline AOF digest mismatch for {key}"
+        finally:
+            stop_node(proc)
+
+
+def verify_rewrite(port, directory):
+    # Keep raw persistence replies on a dedicated decoded connection.
+    with node_client(host="127.0.0.1", port=port, protocol=2, decode_responses=True, socket_timeout=30) as admin:
+        rewrite_aof(RedisPersistence(admin), 30, rdb_dir=directory)
 
 
 def main() -> None:
@@ -620,19 +643,11 @@ def main() -> None:
         #          TimeSeries hidden on target B, live streaming writes, then hammer concurrent
         #          FT.SEARCH / FT.AGGREGATE across PREVENT-PAUSE 0 cutover!
         ca.execute_command("DEBUG", "SLOTMIGRATION", "PREVENT-PAUSE", "1")
-        stress_stop = threading.Event()
-        stress_stats = None
-        try:
+        with CutoverQueries([pa, pb], 46) as forward:
             reply = ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b_id)
             assert reply in (b"OK", "OK"), f"Unexpected MIGRATESLOTS reply: {reply}"
 
-            deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline:
-                if cb.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot) == len(keys):
-                    break
-                time.sleep(0.05)
-            else:
-                raise AssertionError("Snapshot keys did not arrive on B while source pause was prevented")
+            wait_for_snapshot(cb, slot, len(keys))
 
             # While B holds all importing keys BEFORE ownership cutover:
             # 1a. Zero Search/Aggregate double-counting on A and B
@@ -693,19 +708,14 @@ def main() -> None:
             digests_before = record_digests(ca, keys)
 
             # Start concurrent Search & Aggregate stress across A and B BEFORE releasing PREVENT-PAUSE!
-            stress_stats = run_cutover_query_stress([pa, pb], stress_stop, 46, "idx_asm_hash", "idx_asm_json")
-            time.sleep(0.1)
-        finally:
+            forward.start()
+            forward.require_traffic("A->B streaming")
             ca.execute_command("DEBUG", "SLOTMIGRATION", "PREVENT-PAUSE", "0")
-
-        wait_migration_complete(ca, cb, slot, b_id, len(keys))
-        time.sleep(0.3)
-        stop_cutover_query_stress(stress_stats, stress_stop)
-        assert stress_stats["queries"] >= 50, f"Too few cutover stress queries: {stress_stats['queries']}"
-        assert not stress_stats["mismatches"], f"Cutover over/under-count detected (A->B): {stress_stats['mismatches'][:10]}"
-        assert not stress_stats["errors"], f"Cutover query errors (A->B): {stress_stats['errors'][:10]}"
+            wait_migration_complete(ca, cb, slot, b_id, len(keys))
+            forward.require_traffic("A->B after cutover")
+            time.sleep(0.3)
         print(
-            f"PASS [1/13]: Streaming visibility + A->B cutover stress ({stress_stats['queries']} concurrent "
+            f"PASS [1/13]: Streaming visibility + A->B cutover stress ({sum(forward.counts.values())} concurrent "
             f"Search/Aggregate queries, 0 over/under-counts, 0 errors; TS hidden before cutover)"
         )
 
@@ -748,7 +758,7 @@ def main() -> None:
             f"(CRDT={crdt_total} exact chunks, RB={len(rb_chunks)} chunks, TS kinds={sorted(set(ts_kinds))})"
         )
 
-        # Stage 3: Verify replica B2 received identical digests AND survives pure-command AOF reload
+        # Stage 3: Verify replication, isolated AOF recovery, then catch-up after rejoining.
         wait_replica_synced(cb, cb2)
         cb2.execute_command("READONLY")
         digests_b2 = record_digests(cb2, keys)
@@ -760,6 +770,7 @@ def main() -> None:
         stop_node(proc_b2)
         procs.remove(proc_b2)
 
+        verify_replica_aof(pb2, dir_b2, mod_paths, aof_flags, keys, digests_before)
         proc_b2 = start_node(cmd_b2, pb2, dir_b2)
         procs.append(proc_b2)
         cb2 = node_client(host="127.0.0.1", port=pb2, protocol=2)
@@ -767,10 +778,10 @@ def main() -> None:
         wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
         wait_replica_synced(cb, cb2)
         cb2.execute_command("READONLY")
-        digests_b2_aof = record_digests(cb2, keys)
+        digests_b2_rejoined = record_digests(cb2, keys)
         for k in keys:
-            assert digests_b2_aof[k] == digests_before[k], f"Replica B2 AOF reload mismatch for {k}"
-        print("PASS [3/13]: Target replica B2 synced AND survived incremental AOF reload")
+            assert digests_b2_rejoined[k] == digests_before[k], f"Replica B2 rejoin mismatch for {k}"
+        print("PASS [3/13]: B2 replicated, recovered from offline AOF and rejoined")
 
         # Stage 4: Source A cleaned up slot keys & secondary indexes; B has exact Search/SKIPINITIALSCAN/TS/SUG
         deadline = time.monotonic() + 10.0
@@ -838,16 +849,18 @@ def main() -> None:
         assert wait_search_docs(cb, "idx_skip_json", "@cat:{skip}", 2) == 2
 
         # Round-trip migrate slot B -> A with concurrent Search/Aggregate stress!
-        rt_stop = threading.Event()
-        rt_stats = run_cutover_query_stress([pa, pb], rt_stop, 46, "idx_asm_hash", "idx_asm_json")
-        time.sleep(0.05)
-        reply_rt = cb.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id)
-        assert reply_rt in (b"OK", "OK"), f"Unexpected B->A MIGRATESLOTS reply: {reply_rt}"
-        wait_migration_complete(cb, ca, slot, a_id, len(keys))
-        time.sleep(0.3)
-        stop_cutover_query_stress(rt_stats, rt_stop)
-        assert not rt_stats["mismatches"], f"B->A cutover over/under-count detected: {rt_stats['mismatches'][:10]}"
-        assert not rt_stats["errors"], f"B->A cutover query errors: {rt_stats['errors'][:10]}"
+        with CutoverQueries([pa, pb], 46) as reverse:
+            reverse.start()
+            reverse.require_traffic("B->A before migration")
+            cb.execute_command("DEBUG", "SLOTMIGRATION", "PREVENT-PAUSE", "1")
+            reply_rt = cb.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id)
+            assert reply_rt in (b"OK", "OK"), f"Unexpected B->A MIGRATESLOTS reply: {reply_rt}"
+            wait_for_snapshot(ca, slot, len(keys))
+            reverse.require_traffic("B->A streaming")
+            cb.execute_command("DEBUG", "SLOTMIGRATION", "PREVENT-PAUSE", "0")
+            wait_migration_complete(cb, ca, slot, a_id, len(keys))
+            reverse.require_traffic("B->A after cutover")
+            time.sleep(0.3)
 
         # Verify FT.SUG* reflects B's mutations (NOT stale A pre-migration dict!)
         for cli in (ca, cb):
@@ -899,7 +912,7 @@ def main() -> None:
         keys.remove(k_skiph_four)
         keys.remove(k_skipj_four)
         print(
-            f"PASS [6/13]: B AOF reload + B->A round-trip ({rt_stats['queries']} queries, 0 mismatches), "
+            f"PASS [6/13]: B AOF reload + B->A round-trip ({sum(reverse.counts.values())} queries, 0 mismatches), "
             f"FT.SUG* non-stale & 3rd-migration A->B SKIPINITIALSCAN DD preserved [1,1,1,0]"
         )
 
@@ -1046,7 +1059,7 @@ def main() -> None:
         assert ovf_res[0] == "ovfnum" and abs(float(ovf_res[1]) - 1e308) / 1e308 < 1e-6, f"Corrupted score after rejected INCR: {ovf_res}"
 
         # Verify BGREWRITEAOF (RDB-preamble base file + incremental AOF) succeeds and survives cold restart with zero peers online!
-        wait_bgrewriteaof(ca)
+        verify_rewrite(pa, dir_a)
         for cli in (ca, cb, cb2):
             cli.close()
         clients.clear()
@@ -1445,7 +1458,7 @@ def main() -> None:
             )
             cb2.hset(k_p0b_h_four, mapping={"title": "r4b four h", "tag": "r4p0b"})
             cb2.execute_command("JSON.SET", k_p0b_j_four, "$", '{"title":"r4b four j","cat":"r4p0b"}')
-            wait_bgrewriteaof(cb2)
+            verify_rewrite(pb2, dir_b2)
             cb2.close()
             clients.remove(cb2)
             stop_node(proc_b2)
