@@ -70,7 +70,7 @@
 | `ci/config_tls_test.py` | **已验证通过**（Valkey 9.1.1 全 9 模块 `CONFIG REWRITE` + 3 节点 Cluster mTLS） |
 | 真实 `redis-py`（`ci/sdk_compat_test.py`） | **已验证通过**（`redis-py 6.1.0` on Valkey 9.1.1，全 9 模块 RESP2 & RESP3） |
 | 性能基准（`crdt_bench`） | **已实测并写入** [modules/gemini-crdt/README.md](../../modules/gemini-crdt/README.md)（`GMCD` v2：`COUNTER.INCRBY` 1.73M ops/s、`MERGE` 1.16M ops/s、`SET.ADD` 725k ops/s） |
-| GitHub Actions | 待提 PR 在 GitHub Actions 上跑完整 Valkey 9.1 CI 与三平台 Release 打包验证 |
+| GitHub Actions | 待提 PR 在 GitHub Actions 上跑完整 Valkey 9.1 CI，并验证 Linux x86_64 和 ARM64 的 Release 打包 |
 
 **剩余验收项。**
 

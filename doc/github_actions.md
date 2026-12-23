@@ -8,8 +8,8 @@
 
 | Workflow 文件 | 名称 | 触发条件 | 并发策略 | 作用 |
 | --- | --- | --- | --- | --- |
-| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | 9 模块多平台并行编译（Ninja + `ccache`）、单元测试（Normal/ASan/UBSan/TSan/AVX2）、集成/兼容/Cluster/原子槽迁移/Chaos/Soak 全量回归 |
-| `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`）或手动演练 | 默认并行 | 版本号校验、三平台 9 模块 Release 打包、生成 `SHA256SUMS.txt` 并仅推送标签时自动发布 GitHub Release |
+| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | Linux x86_64 和 ARM64 编译与单元测试，x86_64 另跑集成、兼容、集群、原子槽迁移、Chaos 和 Soak 测试 |
+| `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`）或手动演练 | 默认并行 | 校验版本号，为两种 Linux 架构打包 9 个模块并生成 `SHA256SUMS.txt`，仅在推送标签时发布 GitHub Release |
 
 > Release 通过 `workflow_call` 对标签指向的提交重新执行完整 CI。CI 通过后才会构建发布包。只有 `publish-release` 可写入仓库内容，其他任务使用只读权限。外部 Action 均固定到提交 SHA。
 
@@ -17,7 +17,7 @@
 
 ## 2. CI 流水线详解（`.github/workflows/ci.yml`）
 
-`CI` 共拆分为 **5 个并行 Job**，统一开启 Ninja + `ccache`（Linux GTest 任务限 2 GB，macOS 限 1 GB，其余各限 500 MB）以缩短端到端反馈时间：
+`CI` 在 Linux 上并行运行 **4 个任务**，均使用 Ninja 和 `ccache`。`linux-valkey9-gtest` 的缓存上限为 2 GB，其余任务各为 500 MB。
 
 | Job ID | Runner / 容器 | `CI_MODE` / 目标 | 超时 | 覆盖内容 |
 | --- | --- | --- | --- | --- |
@@ -25,14 +25,11 @@
 | `linux-arm64-gtest` | `ubuntu-22.04-arm` | Release + CTest | 15 min | 构建 9 个模块并运行全部 GTest |
 | `linux-bitmap-avx2` | `ubuntu-22.04` (x86_64) | `-mavx2` 编译 | 10 min | 通过 CTest 并行运行 Bitmap 与 TimeSeries 的 x86-64 AVX2 SIMD 路径 GTest |
 | `linux-valkey9-runtime` | `valkey/valkey:9.1.1` + RedisBloom 2.6.25 | `CI_MODE=integration-and-soak` | 20 min | Valkey 9.1.1 全 9 模块 Tcl/Python 集成、4 组 RedisBloom 兼容与 RDB 互迁对拍、Cluster、9 模块联合 `CLUSTER MIGRATESLOTS` 原子槽迁移、Chaos、Config&mTLS 与并行 Soak |
-| `macos-arm64-gtest` | `macos-15` (Apple Silicon) | Release + Normal GTest，ASan+UBSan GTest | 15 min | 同一台机器上独立构建 9 模块与两套测试。仅 sanitizer 步骤设置 `ASAN_OPTIONS=detect_container_overflow=0` |
 
 常规 Release 构建保留默认优化。CI 中的 ASan/UBSan 和 TSan 测试使用 `-O1 -DNDEBUG`，并保留调试信息与全部检测选项。`ci/run_ctest.sh` 根据 CPU 数和可用内存上限选择 1 至 4 个并行进程，每 2 GiB 内存分配一个进程，至少一个。
 
 ### 测试有效性与失败定位
 
-- macOS 两套测试共享一次节点申请，分别使用 `build` 和 `build_asan`。依赖安装成功且任务未取消时，
-  即使普通构建或测试失败，也会继续运行 sanitizer 并保留原失败状态。
 - Valkey 9.1.1 运行时容器使用镜像发行版的 `python3-redis`（RESP2 与 RESP3 双路径均覆盖）。
 - 运行时核验 `EXPECTED_SERVER="Valkey server v=9.1.1 "`，并要求 OpenSSL 与参考模块 `/opt/redisbloom.so`（`REQUIRE_REDISBLOOM=1`）。Python 断言关闭、CTest 选集为空、
   非正并发数或超时均报错。`SKIP_BUILD=1` 只适用于 `integration`、`soak`、`integration-and-soak`。
@@ -56,14 +53,13 @@ SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 # 2. 纯离线运行（前提已加载 gemini-module:valkey9-deps-v1）
 OFFLINE=1 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 
-# 3. 本地 macOS Release + Normal / ASan GTest
+# 3. 在 Linux 上构建 Release 模块并运行 GTest
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target all gemini_tests -j"$(sysctl -n hw.ncpu)"
+cmake --build build --target all gemini_tests -j"$(nproc)"
 bash ci/run_ctest.sh build
 
-cmake -B build_asan -G Ninja -DENABLE_ASAN=ON -DENABLE_UBSAN=ON -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG"
-cmake --build build_asan --target gemini_tests -j"$(sysctl -n hw.ncpu)"
-ASAN_OPTIONS=detect_container_overflow=0 bash ci/run_ctest.sh build_asan
+# 4. 在 Linux x86_64 上运行 Normal、ASan/UBSan 和 TSan GTest
+CI_MODE=gtest JOB_TIMEOUT_SEC=1200 bash ci/run_tests.sh
 ```
 
 ---
@@ -75,18 +71,17 @@ ASAN_OPTIONS=detect_container_overflow=0 bash ci/run_ctest.sh build_asan
   git tag -a v1.5.0 -m "Release v1.5.0: ..."
   git push origin v1.5.0
   ```
-- **手动演练** 在 Actions → Release → Run workflow 选择分支。流程使用 `v<项目版本>-dry-run` 打包，运行只读的 `dry-run` 任务下载并检查三个归档和 SHA256 校验和。演练不会创建标签或发布 Release。
+- **手动演练** 在 Actions → Release → Run workflow 选择分支。流程使用 `v<项目版本>-dry-run` 打包，运行只读的 `dry-run` 任务下载并检查两个归档和 SHA256 校验和。演练不会创建标签或发布 Release。
 - **preflight** 只校验一次版本号，去掉标签的 `v` 前缀与预发布后缀后须与 CMake 版本相同。校验失败会跳过全部 CI 和打包。
 - **ci** 复用同一提交的 `ci.yml`，失败或取消时跳过构建和发布。
-- **build-artifacts**（3 平台矩阵并行，`fail-fast: false`，macOS 静态链接 OpenSSL）：
+- **build-artifacts** 在 Linux x86_64 和 ARM64 上并行打包，设置 `fail-fast: false` 以便分别查看构建结果。
 
 | Runner | 产物名 | 打包内容 |
 | --- | --- | --- |
 | `ubuntu-22.04` | `gemini-module-<tag>-linux-x86_64.tar.gz` | `gemini_bloom.so`、`gemini_json.so`、`gemini_search.so`、`gemini_bitmap.so`、`gemini_timeseries.so`、`gemini_graph.so`、`gemini_ratelimit.so`、`gemini_queue.so`、`gemini_crdt.so`、`LICENSE`、`README.md`、`CHANGELOG.md` |
 | `ubuntu-22.04-arm` | `gemini-module-<tag>-linux-arm64.tar.gz` | 同上 |
-| `macos-15` | `gemini-module-<tag>-darwin-arm64.tar.gz` | 同上 |
 
-- **标签推送专用的 `publish-release`**：等待三平台全部构建成功后，核对三个归档可读并生成、校验 `SHA256SUMS.txt`，通过 `softprops/action-gh-release@v3.0.6` 自动创建/更新对应标签的 GitHub Release。
+- **标签推送专用的 `publish-release`** 等待两种架构全部构建成功后，检查两个归档是否可读，生成并校验 `SHA256SUMS.txt`，再通过 `softprops/action-gh-release@v3.0.6` 创建或更新对应标签的 GitHub Release。
 
 ---
 
@@ -102,9 +97,6 @@ ASAN_OPTIONS=detect_container_overflow=0 bash ci/run_ctest.sh build_asan
 
 ## 5. 已知平台特性与 CI 避坑记录
 
-1. **macOS Runner 版本**：GitHub 已下线 `macos-14`，统一使用 `macos-15`；Xcode 16.4 libc++ 尚未支持浮点 `std::from_chars`，`gemini-json` 通过模板 SFINAE 回退至 `std::strtod` 并以 `std::isfinite` 区分溢出与次正规数下溢。
-2. **macOS ASan + Homebrew GTest**：Homebrew 预编译的 `libgtest.a` 未带 ASan 插桩，需在 macOS ASan 步骤设置 `ASAN_OPTIONS=detect_container_overflow=0` 避免 `GTestIsInitialized()` 误报。
-3. **Ubuntu 22.04 GCC 11 TSan**：GCC 11 `libtsan` 未拦截 glibc 2.35 的 `pthread_cond_clockwait`，测试中对条件变量超时等待统一使用 `wait_until(system_clock::now() + ...)`（走 `pthread_cond_timedwait`）避免误报。
-4. **`redis-py` 8.x 协议默认值**：`pip install redis` 可能拉取默认启用 RESP3 的版本，依赖 RESP2 列表返回格式的测试脚本（如 `ci/search_cluster_soak_test.py`）需显式传入 `protocol=2`。
-5. **Valkey 9 配置校验**：Valkey 9 禁止空 `--dbfilename ""`，所有测试脚手架需指定非空文件名（配合 `--save ""` 禁用自动快照）。
-6. **费用说明**：公开仓库完全免费；若转为私有仓库，免费账号每月含 2,000 分钟额度，且 macOS runner 按 **10×** 计费（额度用尽自动停止，不会默认扣费）。
+1. **Ubuntu 22.04 GCC 11 TSan** 中的 `libtsan` 未拦截 glibc 2.35 的 `pthread_cond_clockwait`。测试中对条件变量超时等待统一使用 `wait_until(system_clock::now() + ...)`（走 `pthread_cond_timedwait`）避免误报。
+2. **`redis-py` 8.x 协议默认值** 可能为 RESP3。依赖 RESP2 列表返回格式的测试脚本（如 `ci/search_cluster_soak_test.py`）需显式传入 `protocol=2`。
+3. **Valkey 9 配置校验** 禁止空 `--dbfilename ""`，所有测试脚手架需指定非空文件名（配合 `--save ""` 禁用自动快照）。

@@ -49,27 +49,19 @@ jobs:
             artifact: linux-x86_64
           - os: ubuntu-22.04-arm
             artifact: linux-arm64
-          - os: macos-15
-            artifact: darwin-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Install OpenSSL dev headers (Linux)
-        if: runner.os == 'Linux'
+      - name: Install OpenSSL dev headers
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev
 
       - name: Build Release modules
         run: |
-          extra_flags=""
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            extra_flags="-DOPENSSL_USE_STATIC_LIBS=ON"
-          fi
-          cmake -B build -DCMAKE_BUILD_TYPE=Release ${extra_flags}
-          workers=$(nproc || sysctl -n hw.ncpu)
-          cmake --build build -j"$workers" --target gemini_bloom gemini_json gemini_search gemini_bitmap \
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)" --target gemini_bloom gemini_json gemini_search gemini_bitmap \
             gemini_timeseries gemini_graph gemini_ratelimit gemini_queue gemini_crdt
 
       - name: Package tarball
@@ -84,7 +76,7 @@ jobs:
             cp "build/gemini_${module}.so" "dist/${pkg}/"
           done
           cp LICENSE README.md CHANGELOG.md "dist/${pkg}/"
-          COPYFILE_DISABLE=1 tar -czf "dist/${pkg}.tar.gz" -C dist "${pkg}"
+          tar -czf "dist/${pkg}.tar.gz" -C dist "${pkg}"
           rm -rf "dist/${pkg}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -106,7 +98,7 @@ jobs:
         run: |
           cd dist
           set -- *.tar.gz
-          test "$#" -eq 3
+          test "$#" -eq 2
           for archive in "$@"; do tar -tzf "$archive"; done
           sha256sum "$@" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
@@ -128,7 +120,7 @@ jobs:
         run: |
           cd dist
           set -- *.tar.gz
-          test "$#" -eq 3
+          test "$#" -eq 2
           for archive in "$@"; do tar -tzf "$archive"; done
           sha256sum "$@" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt

@@ -10,7 +10,7 @@
 |---|---|---|
 | [roadmap.md](roadmap.md) | 贡献者 / 架构师 | 全项目演进路线图（`v1.0` → `v1.5` 已落地能力与后续规划） |
 | [valkey9-only-plan.md](valkey9-only-plan.md) | 核心开发者 / CI 维护者 | 全仓库收口至 Valkey 9.1+ Only 分阶段实施计划（Phase 0–4，含原子槽迁移与 9.1 API 接入） |
-| [github_actions.md](github_actions.md) | CI/CD / 发版维护者 | GitHub Actions 9 并行 CI Job 与三平台 7 模块 Release 流水线详解 |
+| [github_actions.md](github_actions.md) | CI/CD / 发版维护者 | GitHub Actions 的 4 个 Linux CI 任务，以及 x86_64 和 ARM64 的 9 模块发布流程 |
 | [cross_platform_linking.md](cross_platform_linking.md) | C++ 开发者 | macOS `ld64` 与 Linux `GNU ld` 符号链接差异及测试隔离规范 |
 | [benchmarks/head_to_head_report.md](benchmarks/head_to_head_report.md) | 选型 / 性能评估 | `gemini-module` vs Valkey Bundle 9.0.5 / RedisBloom / Redis Native 容器实测对比与 SVG 图表 |
 | [soak/full-stack-soak-design.md](soak/full-stack-soak-design.md) | QA / 稳定性测试 | 全栈多模块长稳压测框架设计（现已扩展至 6 模块，最新运行命令见 [ci/README.md](../ci/README.md)） |

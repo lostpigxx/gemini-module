@@ -2,7 +2,7 @@
 
 This directory contains the CI orchestration scripts, compatibility/migration tests, Cluster integration tests, benchmarks, and soak testing frameworks for `gemini-module`.
 
-GitHub Actions tests **Valkey 9.1.1** (including reference RedisBloom 2.6.25 comparisons directly on Valkey 9.1.1) plus Linux arm64, AVX2 SIMD, and macOS arm64 GTest builds. For GitHub Actions workflow rules, runners, triggers, and local script mappings, see **[doc/github_actions.md](../doc/github_actions.md)**.
+GitHub Actions runs four Linux jobs. The x86_64 jobs cover GTest with sanitizers, AVX2 SIMD, and **Valkey 9.1.1** runtime tests including RedisBloom 2.6.25 comparisons. The ARM64 job builds all nine modules in Release mode and runs the full GTest suite. See [GitHub Actions](../doc/github_actions.md) for triggers, local commands, and release packages.
 
 ## Test runner limits and diagnostics
 
@@ -10,12 +10,12 @@ GitHub Actions tests **Valkey 9.1.1** (including reference RedisBloom 2.6.25 com
 By default, each parallel job has a 720-second limit and a 10-second termination grace period.
 The Ubuntu x86-64 GTest workflow allows 1,200 seconds per parallel job, including configuration, compilation and CTest.
 Set `JOB_TIMEOUT_SEC` to a positive integer for longer builds or soak runs.
-The two Linux jobs that share ccache across normal, ASan/UBSan and TSan builds allow 2 GB each.
+The x86_64 GTest job shares a 2 GB ccache across normal, ASan/UBSan and TSan builds.
 Sanitizer test builds use `-O1 -DNDEBUG` in Release mode. Regular builds keep the default optimization level.
 Run `bash ci/run_ctest.sh build` to use the same CTest parallelism as CI. It uses up to four workers,
 bounded by CPU count and one worker per 2 GiB of memory (at least one worker).
 The runner prints complete failed-job logs and keeps the temporary log directory on failure.
-Copy the logs before removing a test container. UBSan findings fail instrumented builds on both Linux and macOS.
+Copy the logs before removing a test container. UBSan findings fail instrumented builds.
 
 Use `CI_MODE=integration-and-soak SKIP_BUILD=1 bash ci/run_tests.sh` with prebuilt modules.
 Only runtime modes accept `SKIP_BUILD=1`. Empty CTest selections, disabled Python assertions, invalid job limits and

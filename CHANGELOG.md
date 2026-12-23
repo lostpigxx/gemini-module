@@ -4,6 +4,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 ## [Unreleased]
 
+### CI and releases
+
+- GitHub Actions now tests and packages Linux x86_64 and ARM64 only. Future releases will no longer include a macOS ARM64 archive.
+
 ### Valkey 9.1+ Only Convergence
 
 - **Valkey 9.1+ Baseline**: Converged all nine modules, Docker builds, CI workflows, and test harnesses to **Valkey 9.1+** (`9.1.1+`). The prior Redis 7 + Valkey 9 dual-compatible state is preserved on archive branch `archive/redis7-valkey9`.
