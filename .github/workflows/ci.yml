@@ -58,7 +58,7 @@ jobs:
           bash ci/run_tests.sh
           ccache --show-stats
 
-  # ── Linux arm64: Release GTest ──────
+  # ── Linux arm64: Release GTest and native Valkey runtime ──────
   linux-arm64-gtest:
     name: Linux (Ubuntu 22.04 arm64, Release GTest)
     runs-on: ubuntu-22.04-arm
@@ -86,6 +86,19 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target all gemini_tests -j"$(nproc)"
           bash ci/run_ctest.sh build
+
+      - name: Load ARM64 Release modules and verify RESP2, RESP3 and persistence
+        run: |
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD/ci:/work/ci:ro" -v "$PWD/build:/work/build:ro" -w /work \
+            -e CI_MODE=smoke -e SKIP_BUILD=1 -e JOB_TIMEOUT_SEC=120 \
+            -e EXPECTED_SERVER="Valkey server v=9.1.1 " \
+            --entrypoint bash valkey/valkey:9.1.1 -ec '
+              test "$(uname -m)" = aarch64
+              apt-get update
+              apt-get install -y --no-install-recommends python3-redis tcl procps openssl libstdc++6 libzstd1 zlib1g
+              bash ci/run_tests.sh
+            '
 
   # ── Linux Ubuntu 22.04: Bitmap & TimeSeries AVX2 SIMD GTest ─────────
   linux-bitmap-avx2:

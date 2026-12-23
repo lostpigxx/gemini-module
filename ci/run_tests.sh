@@ -2,7 +2,7 @@
 set -uo pipefail
 
 BUILD_DIR="${BUILD_DIR:-build}"
-CI_MODE="${CI_MODE:-all}"  # all | gtest | integration | soak | integration-and-soak
+CI_MODE="${CI_MODE:-all}"  # all | gtest | smoke | integration | soak | integration-and-soak
 NPROC=$(command -v nproc >/dev/null 2>&1 && nproc || sysctl -n hw.ncpu)
 # Cap concurrent test jobs to avoid CPU/IO starvation and port races on 2-4 core CI VMs.
 MAX_PARALLEL_JOBS="${MAX_PARALLEL_JOBS:-$(( NPROC > 6 ? 6 : NPROC ))}"
@@ -150,22 +150,24 @@ wait_all_jobs() {
 }
 
 RUN_GTEST=0
+RUN_SMOKE=0
 RUN_INTEGRATION=0
 RUN_SOAK=0
 case "$CI_MODE" in
   all)                  RUN_GTEST=1; RUN_INTEGRATION=1; RUN_SOAK=1 ;;
   gtest)                RUN_GTEST=1 ;;
+  smoke)                RUN_SMOKE=1 ;;
   integration)          RUN_INTEGRATION=1 ;;
   soak)                 RUN_SOAK=1 ;;
   integration-and-soak) RUN_INTEGRATION=1; RUN_SOAK=1 ;;
-  *) red "FAIL: unknown CI_MODE='$CI_MODE' (expected all|gtest|integration|soak|integration-and-soak)"; exit 1 ;;
+  *) red "FAIL: unknown CI_MODE='$CI_MODE' (expected all|gtest|smoke|integration|soak|integration-and-soak)"; exit 1 ;;
 esac
 
 if [[ $RUN_GTEST == 1 && ${SKIP_BUILD:-0} == 1 ]]; then
   red "SKIP_BUILD=1 would omit GTest. Choose a runtime CI_MODE for prebuilt modules."
   exit 1
 fi
-if [[ $RUN_INTEGRATION == 1 || $RUN_SOAK == 1 ]]; then
+if [[ $RUN_SMOKE == 1 || $RUN_INTEGRATION == 1 || $RUN_SOAK == 1 ]]; then
   export PYTHONUNBUFFERED=1
   python3 -c 'import sys; sys.exit(0 if __debug__ else "Python assertions disabled")' || exit 1
   if ! [[ "$SERVER_VER" =~ ^Valkey\ server\ v=9\.([1-9][0-9]*)\.|^Valkey\ server\ v=([1-9][0-9]+)\. ]]; then
@@ -188,7 +190,7 @@ fi
 
 # ── Stage 1: Build .so modules & run Normal + ASan + TSan GTest ─────
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-  if [ "$RUN_INTEGRATION" -eq 1 ] || [ "$RUN_SOAK" -eq 1 ]; then
+  if [[ $RUN_SMOKE == 1 || $RUN_INTEGRATION == 1 || $RUN_SOAK == 1 ]]; then
     header "Stage 1: Build modules (-j$NPROC)"
     cmake_configure "$BUILD_DIR" >/dev/null && \
       cmake --build "$BUILD_DIR" --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit gemini_queue gemini_crdt -j"$NPROC" || \
@@ -220,6 +222,18 @@ else
   header "Stage 1: SKIP_BUILD=1 (using prebuilt modules in $BUILD_DIR)"
 fi
 
+# Exercise the same module load, RESP2/3 and persistence checks on both architectures.
+launch_smoke_tests() {
+  launch_job "Tcl: server lifecycle and AOF deadlines" tclsh ci/restart_test.tcl "./$BUILD_DIR/gemini_json.so"
+  launch_job "SDK Compat: redis-py (RESP2 & RESP3)" \
+    python3 ci/sdk_compat_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bitmap.so" "./$BUILD_DIR/gemini_timeseries.so" "./$BUILD_DIR/gemini_graph.so" "./$BUILD_DIR/gemini_ratelimit.so" "./$BUILD_DIR/gemini_queue.so" "./$BUILD_DIR/gemini_crdt.so"
+}
+
+if [ "$RUN_SMOKE" -eq 1 ]; then
+  header "Stage 2: Runtime smoke tests"
+  launch_smoke_tests
+fi
+
 # ── Stage 2: Launch Integration, Compat, Migrate, SDK, Cluster & Chaos in parallel ─
 if [ "$RUN_INTEGRATION" -eq 1 ]; then
 header "Stage 2: Parallel Integration, Compat, Migrate, SDK, Cluster & Chaos"
@@ -239,7 +253,7 @@ launch_job "Tcl: gemini-bloom (CMS)"     tclsh modules/gemini-bloom/tests/tcl/cm
 launch_job "Tcl: gemini-bloom (Top-K)"   tclsh modules/gemini-bloom/tests/tcl/topk_test.tcl "./$BUILD_DIR/gemini_bloom.so"
 launch_job "Tcl: gemini-bloom (T-Digest)" tclsh modules/gemini-bloom/tests/tcl/tdigest_test.tcl "./$BUILD_DIR/gemini_bloom.so"
 launch_job "Tcl: gemini-json"            tclsh modules/gemini-json/tests/tcl/json_test.tcl "./$BUILD_DIR/gemini_json.so"
-launch_job "Tcl: server lifecycle and AOF deadlines" tclsh ci/restart_test.tcl "./$BUILD_DIR/gemini_json.so"
+launch_smoke_tests
 launch_job "Soak server ownership and abnormal exit" python3 ci/soak_server_test.py "./$BUILD_DIR"
 launch_job "Tcl: gemini-bitmap"          tclsh modules/gemini-bitmap/tests/tcl/bitmap_test.tcl "./$BUILD_DIR/gemini_bitmap.so"
 launch_job "Tcl: gemini-timeseries"      tclsh modules/gemini-timeseries/tests/tcl/timeseries_test.tcl "./$BUILD_DIR/gemini_timeseries.so"
@@ -262,9 +276,7 @@ if [ -f /opt/redisbloom.so ]; then
   launch_job "Migrate: RDB round-trip (RESP2)"     env RESP_PROTOCOL=2 python3 ci/bloom_migrate_test.py "./$BUILD_DIR/gemini_bloom.so" /opt/redisbloom.so
 fi
 
-# SDK Compat, Eviction/OOM, HA/Multi-Module & 3-node Cluster
-launch_job "SDK Compat: redis-py (RESP2 & RESP3)" \
-  python3 ci/sdk_compat_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bitmap.so" "./$BUILD_DIR/gemini_timeseries.so" "./$BUILD_DIR/gemini_graph.so" "./$BUILD_DIR/gemini_ratelimit.so" "./$BUILD_DIR/gemini_queue.so" "./$BUILD_DIR/gemini_crdt.so"
+# Config & TLS, Eviction/OOM, HA/Multi-Module & 3-node Cluster
 launch_job "Config & TLS: native CONFIG REWRITE & Cluster mTLS" \
   python3 ci/config_tls_test.py "./$BUILD_DIR/gemini_bloom.so" "./$BUILD_DIR/gemini_json.so" "./$BUILD_DIR/gemini_search.so" "./$BUILD_DIR/gemini_bitmap.so" "./$BUILD_DIR/gemini_timeseries.so" "./$BUILD_DIR/gemini_graph.so" "./$BUILD_DIR/gemini_ratelimit.so" "./$BUILD_DIR/gemini_queue.so" "./$BUILD_DIR/gemini_crdt.so"
 launch_job "Search: maxmemory eviction & OOM" \
