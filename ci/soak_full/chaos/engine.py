@@ -415,7 +415,8 @@ class ChaosEngine(
                 rc.config_set("repl-diskless-load", "swapdb" if diskless == "yes" else "disabled")
                 rc.replicaof("NO", "ONE")
                 time.sleep(0.3)
-                rc.replicaof("127.0.0.1", self.topo.master.port)
+                with self.pool.replica_demotion():
+                    rc.replicaof("127.0.0.1", self.topo.master.port)
                 self.topo.wait_replica_online(timeout_sec=60.0)
                 self.topo.wait_no_fork_in_progress()
                 return f"partial_ok_delta={p_after - p_before}, full_sync(diskless={diskless}) OK"

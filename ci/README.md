@@ -198,7 +198,9 @@ In every profile, Queue, RateLimit, and CRDT each receive 6% of the weighted wor
 
 Checkpoints compare expected values with both the primary and its replica. During failover or allkeys eviction, separate pressure keys keep traffic flowing. Only confirmed allkeys evictions allow missing controls to be recreated. The report separates completed cycles, pressure operations and replica reads. A run fails if any of these three modules makes no progress during a steady interval of at least five seconds, or if a CRDT type never completes a cycle. The final cleanup checks every node for remaining keys and records dataset memory before and after releasing Valkey's per-command statistics.
 
-Run `python3 -m unittest ci.soak_full.test_state_workloads` after building the modules to check the harness, including replicated but incorrect values and a simulated 73-hour Queue retention interval.
+During P5, Valkey can unblock a pending replica read when `REPLICAOF` demotes the temporary primary. The reader reconnects and records `replica.role_change_unblocked` only for the matching role-change error on a read that overlaps that command. The same error outside that window fails the run.
+
+Run `python3 -m unittest ci.soak_full.test_state_workloads ci.soak_full.test_diagnostics` after building the modules to check replicated values, a simulated 73-hour Queue retention interval, crash log retention and replica role changes.
 
 #### Scale Modes (`--mode`)
 

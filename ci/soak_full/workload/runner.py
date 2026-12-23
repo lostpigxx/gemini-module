@@ -7,6 +7,7 @@ import json
 import random
 import threading
 import time
+from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 
 import redis
@@ -173,6 +174,25 @@ class WorkerPool:
         self.fatal_error: Optional[Tuple[str, BaseException]] = None
         self.allow_transient_disconnect: bool = False
         self.expect_memory_pressure = False
+        self._replica_role_epoch = 0
+
+    @contextmanager
+    def replica_demotion(self):
+        """Mark only the P5 REPLICAOF command that interrupts blocked reads."""
+        # The chaos thread is the only writer. An odd epoch means a change
+        # is in progress. A reply can arrive after REPLICAOF has returned.
+        self._replica_role_epoch += 1
+        try:
+            yield
+        finally:
+            self._replica_role_epoch += 1
+
+    def _interrupted_replica_read(self, exc: Exception, start_epoch: int) -> bool:
+        return (
+            isinstance(exc, redis.ResponseError)
+            and str(exc) == "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)"
+            and (start_epoch % 2 == 1 or start_epoch != self._replica_role_epoch)
+        )
 
     def start(self) -> None:
         for wid in range(self.cfg.workers):
@@ -360,6 +380,7 @@ class WorkerPool:
                     continue
                 self._in_flight += 1
 
+            start_epoch = self._replica_role_epoch
             try:
                 target_port = self.topo.replica.port
                 if conn is None or cur_port != target_port:
@@ -389,13 +410,17 @@ class WorkerPool:
                 break
             except Exception as exc:
                 # Replica may temporarily be loading/reconnecting during replication/failover chaos
-                if self._is_benign_error(exc) or isinstance(exc, (redis.ConnectionError, redis.TimeoutError)):
+                if self._interrupted_replica_read(exc, start_epoch):
+                    self.latencies.record_error("replica.role_change_unblocked")
+                elif self._is_benign_error(exc) or isinstance(exc, (redis.ConnectionError, redis.TimeoutError)):
                     self.latencies.record_error(f"replica.{type(exc).__name__}")
-                    conn = None
-                    time.sleep(0.15)
                 else:
                     self._record_fatal(f"replica-reader-{rid}", exc)
                     break
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                time.sleep(0.15)
             finally:
                 with self._pause_ack_lock:
                     self._in_flight -= 1
