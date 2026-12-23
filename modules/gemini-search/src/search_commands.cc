@@ -175,6 +175,9 @@ static void MaintenanceTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
 
   // Replica reads must not independently extend or expire an index.
   const int flags = ValkeyModule_GetContextFlags(ctx);
+  if ((flags & VALKEYMODULE_CTX_FLAGS_PRIMARY) && !(flags & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+    EnsureSkipSyncRetryTimerArmed(ctx);
+  }
   std::vector<std::string> expired;
   if ((flags & VALKEYMODULE_CTX_FLAGS_PRIMARY) && !(flags & VALKEYMODULE_CTX_FLAGS_LOADING) &&
       !gemini_search::HasDdlReservation() && CanExpireTemporaryIndexes()) {
@@ -277,6 +280,8 @@ int RegisterSearchCommands(ValkeyModuleCtx* ctx) {
       ValkeyModule_CreateCommand(ctx, "FT._SUGAPPLY", FtSugApplyCommand, "write deny-oom", 1, 1, 1) ==
           VALKEYMODULE_ERR ||
       ValkeyModule_CreateCommand(ctx, "FT._SKIPSYNC", FtSkipSyncCommand, "write", 0, 0, 0) ==
+          VALKEYMODULE_ERR ||
+      ValkeyModule_CreateCommand(ctx, "FT._SKIPSYNC_SET", FtSkipSyncSetCommand, "write", 0, 0, 0) ==
           VALKEYMODULE_ERR ||
       ValkeyModule_CreateCommand(ctx, "FT._SKIPPENDING", FtSkipPendingCommand, "write", 0, 0, 0) ==
           VALKEYMODULE_ERR ||

@@ -1224,15 +1224,17 @@ TEST(ClusterCodecTest, SlotOwnershipAndSkipMembersRoundTrip) {
   EXPECT_EQ(mresp_out.index_members[1].instance_id, 9u);
   EXPECT_EQ(mresp_out.index_members[1].doc_ids, mresp.index_members[1].doc_ids);
 
-  // 5. RpcSlotSkipMembersAck round-trip (including slot-scoped partial ACK)
+  // 5. RpcSlotSkipMembersAck round-trip (including slot-scoped partial ACK & sender_node_id)
   RpcSlotSkipMembersAckRequest areq_ack{"0123456789abcdef0123456789abcdef01234567",
-                                        {{13362, 13362}, {13363, 13363}}};
+                                        {{13362, 13362}, {13363, 13363}},
+                                        "fedcba9876543210fedcba9876543210fedcba98"};
   std::string ack_wire;
   EncodeSlotSkipMembersAckRequest(areq_ack, ack_wire);
   RpcSlotSkipMembersAckRequest ack_out;
   ASSERT_TRUE(DecodeSlotSkipMembersAckRequest(ack_wire, ack_out));
   EXPECT_EQ(ack_out.job_name, areq_ack.job_name);
   EXPECT_EQ(ack_out.slot_ranges, areq_ack.slot_ranges);
+  EXPECT_EQ(ack_out.sender_node_id, areq_ack.sender_node_id);
 
   RpcSlotSkipMembersAckResponse aresp_ack{true};
   std::string ack_resp_wire;

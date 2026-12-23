@@ -298,6 +298,9 @@ struct PersistedPendingSkipJob {
   std::vector<SkipMemberEntry> pre_collected_members;
   // Runtime-only pinned IndexEntry instances keyed by (name, instance_id).
   std::map<SkipIndexRef, std::weak_ptr<IndexEntry>> pinned_entries;
+  // True only when IMPORT_COMPLETED could not identify the source node at import time;
+  // distinguishes "unconfirmed empty upstreams" from "all remaining slots already resolved".
+  bool source_unknown = false;
   int attempts = 0;
 };
 
@@ -343,7 +346,9 @@ void PersistAndReplicateSchemaEpoch(ValkeyModuleCtx* ctx, uint64_t epoch);
 gemini_search::RpcSlotSkipMembersResponse CollectLocalSlotSkipMembers(
     const gemini_search::RpcSlotSkipMembersRequest& req);
 void HandleLocalSlotSkipMembersAck(ValkeyModuleCtx* ctx, const std::string& job_name,
-                                   const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges);
+                                   const std::vector<std::pair<uint16_t, uint16_t>>& slot_ranges,
+                                   const std::string& sender_node_id = {});
+void EnsureSkipSyncRetryTimerArmed(ValkeyModuleCtx* ctx);
 void PruneExpiredExportSkipSnapshots(int64_t now_ms);
 
 // Aggregation cursor & profile helpers (defined in search_agg_cmds.cc)
@@ -400,6 +405,7 @@ void ClearSuggestChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, 
 int FtSugLoadCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSugApplyCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSkipSyncCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
+int FtSkipSyncSetCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSkipPendingCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSkipSnapCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtIdxIdCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);

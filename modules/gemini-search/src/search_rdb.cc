@@ -259,6 +259,7 @@ void AuxSaveSearch(ValkeyModuleIO* rdb, int when) {
         ValkeyModule_SaveUnsigned(rdb, e.instance_id);
         ValkeyModule_SaveStringBuffer(rdb, e.doc_id.data(), e.doc_id.size());
       }
+      ValkeyModule_SaveUnsigned(rdb, job.source_unknown ? 1 : 0);
     }
 
     const auto& snaps = GetPersistedExportSkipSnapshots();
@@ -572,6 +573,9 @@ int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
       job.pre_collected_members.erase(
           std::unique(job.pre_collected_members.begin(), job.pre_collected_members.end()),
           job.pre_collected_members.end());
+      uint64_t src_unk = 0;
+      if (!SafeLoadUnsigned(rdb, src_unk) || src_unk > 1) return VALKEYMODULE_ERR;
+      job.source_unknown = (src_unk != 0);
       std::string jkey = job.job_name;
       loaded_pending_skip_jobs[std::move(jkey)] = std::move(job);
     }

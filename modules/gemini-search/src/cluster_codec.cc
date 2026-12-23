@@ -2178,13 +2178,14 @@ bool DecodeSlotSkipMembersResponse(std::string_view data, RpcSlotSkipMembersResp
 }
 
 void EncodeSlotSkipMembersAckRequest(const RpcSlotSkipMembersAckRequest& req, std::string& out) {
-  BinaryWriter w(64 + req.slot_ranges.size() * 4);
+  BinaryWriter w(64 + req.slot_ranges.size() * 4 + req.sender_node_id.size());
   w.WriteString(req.job_name);
   w.WriteVarUint(static_cast<uint64_t>(req.slot_ranges.size()));
   for (const auto& [lo, hi] : req.slot_ranges) {
     w.WriteU16(lo);
     w.WriteU16(hi);
   }
+  w.WriteString(req.sender_node_id);
   out = w.TakeBuffer();
 }
 
@@ -2200,6 +2201,7 @@ bool DecodeSlotSkipMembersAckRequest(std::string_view data, RpcSlotSkipMembersAc
     if (!r.ReadU16(lo) || !r.ReadU16(hi) || lo > hi || hi >= 16384) return false;
     out.slot_ranges.emplace_back(lo, hi);
   }
+  if (!r.ReadString(out.sender_node_id, kMaxNodeIdBytes)) return false;
   return r.AtEnd();
 }
 

@@ -666,6 +666,8 @@ struct RpcSlotSkipMembersAckRequest {
   std::string job_name;
   // Exact slot ranges being acknowledged; empty acknowledges all remaining slots of job_name.
   std::vector<std::pair<uint16_t, uint16_t>> slot_ranges;
+  // Originating node ID so the source can ignore stale ACKs from demoted primaries after failover.
+  std::string sender_node_id;
 };
 
 struct RpcSlotSkipMembersAckResponse {

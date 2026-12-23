@@ -164,11 +164,13 @@ def wait_search_docs(
 ) -> int:
     deadline = time.monotonic() + timeout
     last = -1
+    last_err = ""
     while time.monotonic() < deadline:
         try:
             res = client.execute_command("FT.SEARCH", index, query, "LIMIT", "0", "0")
         except redis.ResponseError as exc:
             if allow_pending and "membership sync pending" in str(exc):
+                last_err = str(exc)
                 time.sleep(0.05)
                 continue
             raise
@@ -176,7 +178,14 @@ def wait_search_docs(
         if last == expected:
             return last
         time.sleep(0.05)
-    raise AssertionError(f"FT.SEARCH {index} {query!r}: expected {expected}, got {last}")
+    diag = ""
+    try:
+        role = client.execute_command("ROLE")
+        dbg = debug_cluster_dict(client)
+        diag = f" (last_err={last_err!r}, role={role[0] if role else None}, schema_epoch={dbg.get('schema_epoch')})"
+    except Exception:
+        pass
+    raise AssertionError(f"FT.SEARCH {index} {query!r}: expected {expected}, got {last}{diag}")
 
 
 def aggregate_count(client: redis.Redis, index: str, query: str) -> int:
@@ -1821,7 +1830,187 @@ def main() -> None:
         assert [ca.exists(m2_h_old), ca.exists(m2_h_one)] == [1, 0], "13b slot2 HASH DD mismatch"
         assert [ca.exists(m1_j_old), ca.exists(m1_j_one)] == [1, 0], "13b slot1 JSON DD mismatch"
         assert [ca.exists(m2_j_old), ca.exists(m2_j_one)] == [1, 0], "13b slot2 JSON DD mismatch"
-        print("PASS [13/13]: Partial-split [13362,13363]->[13362] & multi-job merge [13362]+[13363]->[13362,13363] recovered exact IDs + DD [1,0]")
+
+        # 13c (Round 6 P0 — NO fault injection!): Whole-range import [13362,13363] A->B2,
+        # partial export [13363] B2->A, then incremental AOF restart of B2 (NO BGREWRITEAOF!).
+        # Verify BOTH empty-index case AND non-empty + post-import live write case!
+        # 13c-1: Empty indexes
+        p6_h1_old, p6_h2_old = f"multi6e:{TAG}:old", f"multi6e:{adj_tag}:old"
+        p6_j1_old, p6_j2_old = f"json6e:{TAG}:old", f"json6e:{adj_tag}:old"
+        ca.hset(p6_h1_old, mapping={"title": "p6e old h1", "tag": "r6e"})
+        ca.hset(p6_h2_old, mapping={"title": "p6e old h2", "tag": "r6e"})
+        ca.execute_command("JSON.SET", p6_j1_old, "$", '{"title":"p6e old j1","cat":"r6e"}')
+        ca.execute_command("JSON.SET", p6_j2_old, "$", '{"title":"p6e old j2","cat":"r6e"}')
+        ca.execute_command(
+            "FT.CREATE", "idx_r6e_h", "ON", "HASH", "PREFIX", "1", "multi6e:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r6e_j", "ON", "JSON", "PREFIX", "1", "json6e:", "SKIPINITIALSCAN",
+            "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+        )
+        assert search_ids(ca, "idx_r6e_h", "@tag:{r6e}") == set()
+        assert search_ids(ca, "idx_r6e_j", "@cat:{r6e}") == set()
+
+        assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(adj_slot), "NODE", b2_id) in (b"OK", "OK")
+        wait_range_migration(ca, cb2, slot, adj_slot, b2_id)
+        assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(adj_slot), str(adj_slot), "NODE", a_id) in (b"OK", "OK")
+        wait_range_migration(cb2, ca, adj_slot, adj_slot, a_id)
+        assert search_ids(cb2, "idx_r6e_h", "@tag:{r6e}") == set()
+        assert search_ids(cb2, "idx_r6e_j", "@cat:{r6e}") == set()
+
+        # Restart B2 from incremental AOF (NO BGREWRITEAOF!)
+        cb2.close()
+        clients.remove(cb2)
+        stop_node(proc_b2)
+        procs.remove(proc_b2)
+        proc_b2 = start_node(cmd_b2, pb2, dir_b2)
+        procs.append(proc_b2)
+        cb2 = node_client(host="127.0.0.1", port=pb2, protocol=2)
+        clients.append(cb2)
+        wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
+        for cli in (ca, cb2):
+            assert wait_search_docs(cli, "idx_r6e_h", "@tag:{r6e}", 0, timeout=10.0) == 0
+            assert wait_search_docs(cli, "idx_r6e_j", "@cat:{r6e}", 0, timeout=10.0) == 0
+            assert search_ids(cli, "idx_r6e_h", "@tag:{r6e}") == set()
+            assert search_ids(cli, "idx_r6e_j", "@cat:{r6e}") == set()
+        cb2.execute_command("FT.DROPINDEX", "idx_r6e_h", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_r6e_j", "DD")
+        assert [cb2.exists(p6_h1_old), ca.exists(p6_h2_old)] == [1, 1], "13c-1 empty HASH DD deleted old keys!"
+        assert [cb2.exists(p6_j1_old), ca.exists(p6_j2_old)] == [1, 1], "13c-1 empty JSON DD deleted old keys!"
+
+        # 13c-2: Non-empty indexes + post-import live write on B2 before partial export & incr-AOF restart
+        assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+        wait_range_migration(cb2, ca, slot, slot, a_id)
+        p6n_h1_old, p6n_h1_one, p6n_h1_post = f"multi6n:{TAG}:old", f"multi6n:{TAG}:one", f"multi6n:{TAG}:post"
+        p6n_h2_old, p6n_h2_one = f"multi6n:{adj_tag}:old", f"multi6n:{adj_tag}:one"
+        p6n_j1_old, p6n_j1_one, p6n_j1_post = f"json6n:{TAG}:old", f"json6n:{TAG}:one", f"json6n:{TAG}:post"
+        p6n_j2_old, p6n_j2_one = f"json6n:{adj_tag}:old", f"json6n:{adj_tag}:one"
+        ca.hset(p6n_h1_old, mapping={"title": "p6n old h1", "tag": "r6n"})
+        ca.hset(p6n_h2_old, mapping={"title": "p6n old h2", "tag": "r6n"})
+        ca.execute_command("JSON.SET", p6n_j1_old, "$", '{"title":"p6n old j1","cat":"r6n"}')
+        ca.execute_command("JSON.SET", p6n_j2_old, "$", '{"title":"p6n old j2","cat":"r6n"}')
+        ca.execute_command(
+            "FT.CREATE", "idx_r6n_h", "ON", "HASH", "PREFIX", "1", "multi6n:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r6n_j", "ON", "JSON", "PREFIX", "1", "json6n:", "SKIPINITIALSCAN",
+            "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+        )
+        ca.hset(p6n_h1_one, mapping={"title": "p6n one h1", "tag": "r6n"})
+        ca.hset(p6n_h2_one, mapping={"title": "p6n one h2", "tag": "r6n"})
+        ca.execute_command("JSON.SET", p6n_j1_one, "$", '{"title":"p6n one j1","cat":"r6n"}')
+        ca.execute_command("JSON.SET", p6n_j2_one, "$", '{"title":"p6n one j2","cat":"r6n"}')
+        assert search_ids(ca, "idx_r6n_h", "@tag:{r6n}") == {p6n_h1_one, p6n_h2_one}
+        assert search_ids(ca, "idx_r6n_j", "@cat:{r6n}") == {p6n_j1_one, p6n_j2_one}
+
+        assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(adj_slot), "NODE", b2_id) in (b"OK", "OK")
+        wait_range_migration(ca, cb2, slot, adj_slot, b2_id)
+        cb2.hset(p6n_h1_post, mapping={"title": "p6n post h1", "tag": "r6n"})
+        cb2.execute_command("JSON.SET", p6n_j1_post, "$", '{"title":"p6n post j1","cat":"r6n"}')
+        assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(adj_slot), str(adj_slot), "NODE", a_id) in (b"OK", "OK")
+        wait_range_migration(cb2, ca, adj_slot, adj_slot, a_id)
+
+        cb2.close()
+        clients.remove(cb2)
+        stop_node(proc_b2)
+        procs.remove(proc_b2)
+        proc_b2 = start_node(cmd_b2, pb2, dir_b2)
+        procs.append(proc_b2)
+        cb2 = node_client(host="127.0.0.1", port=pb2, protocol=2)
+        clients.append(cb2)
+        wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
+        for cli in (ca, cb2):
+            assert wait_search_docs(cli, "idx_r6n_h", "@tag:{r6n}", 3, timeout=10.0) == 3
+            assert wait_search_docs(cli, "idx_r6n_j", "@cat:{r6n}", 3, timeout=10.0) == 3
+            assert search_ids(cli, "idx_r6n_h", "@tag:{r6n}") == {p6n_h1_one, p6n_h1_post, p6n_h2_one}
+            assert search_ids(cli, "idx_r6n_j", "@cat:{r6n}") == {p6n_j1_one, p6n_j1_post, p6n_j2_one}
+        cb2.execute_command("FT.DROPINDEX", "idx_r6n_h", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_r6n_j", "DD")
+        assert [cb2.exists(p6n_h1_old), cb2.exists(p6n_h1_one), cb2.exists(p6n_h1_post)] == [1, 0, 0], "13c-2 B2 HASH DD mismatch"
+        assert [ca.exists(p6n_h2_old), ca.exists(p6n_h2_one)] == [1, 0], "13c-2 A HASH DD mismatch"
+        assert [cb2.exists(p6n_j1_old), cb2.exists(p6n_j1_one), cb2.exists(p6n_j1_post)] == [1, 0, 0], "13c-2 B2 JSON DD mismatch"
+        assert [ca.exists(p6n_j2_old), ca.exists(p6n_j2_one)] == [1, 0], "13c-2 A JSON DD mismatch"
+
+        # 13d (Round 6 P1): Synced slot (13362) + pending slot (13363) merged B2->A, then
+        # pending slot (13363) split back A->B2 -> remaining synced slot (13362) on A MUST
+        # immediately finalize (not stay pending with 0 upstreams!), and survive incr-AOF restart!
+        assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
+        wait_range_migration(cb2, ca, slot, slot, a_id)
+        p6d_h1_old, p6d_h1_one = f"multi6d:{TAG}:old", f"multi6d:{TAG}:one"
+        p6d_h2_old, p6d_h2_one = f"multi6d:{adj_tag}:old", f"multi6d:{adj_tag}:one"
+        p6d_j1_old, p6d_j1_one = f"json6d:{TAG}:old", f"json6d:{TAG}:one"
+        p6d_j2_old, p6d_j2_one = f"json6d:{adj_tag}:old", f"json6d:{adj_tag}:one"
+        ca.hset(p6d_h1_old, mapping={"title": "p6d old h1", "tag": "r6d"})
+        ca.hset(p6d_h2_old, mapping={"title": "p6d old h2", "tag": "r6d"})
+        ca.execute_command("JSON.SET", p6d_j1_old, "$", '{"title":"p6d old j1","cat":"r6d"}')
+        ca.execute_command("JSON.SET", p6d_j2_old, "$", '{"title":"p6d old j2","cat":"r6d"}')
+        ca.execute_command(
+            "FT.CREATE", "idx_r6d_h", "ON", "HASH", "PREFIX", "1", "multi6d:", "SKIPINITIALSCAN",
+            "SCHEMA", "title", "TEXT", "tag", "TAG",
+        )
+        ca.execute_command(
+            "FT.CREATE", "idx_r6d_j", "ON", "JSON", "PREFIX", "1", "json6d:", "SKIPINITIALSCAN",
+            "SCHEMA", "$.title", "AS", "title", "TEXT", "$.cat", "AS", "cat", "TAG",
+        )
+        ca.hset(p6d_h1_one, mapping={"title": "p6d one h1", "tag": "r6d"})
+        ca.hset(p6d_h2_one, mapping={"title": "p6d one h2", "tag": "r6d"})
+        ca.execute_command("JSON.SET", p6d_j1_one, "$", '{"title":"p6d one j1","cat":"r6d"}')
+        ca.execute_command("JSON.SET", p6d_j2_one, "$", '{"title":"p6d one j2","cat":"r6d"}')
+        assert search_ids(ca, "idx_r6d_h", "@tag:{r6d}") == {p6d_h1_one, p6d_h2_one}
+        assert search_ids(ca, "idx_r6d_j", "@cat:{r6d}") == {p6d_j1_one, p6d_j2_one}
+
+        # Step 1: Migrate 13362 cleanly A -> B2
+        assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", b2_id) in (b"OK", "OK")
+        wait_range_migration(ca, cb2, slot, slot, b2_id)
+        assert wait_search_docs(cb2, "idx_r6d_h", "@tag:{r6d}", 2) == 2
+        assert wait_search_docs(cb2, "idx_r6d_j", "@cat:{r6d}", 2) == 2
+
+        # Step 2: Enable FAIL_SKIP_SYNC=1 on A, migrate 13363 A -> B2 (pending), merge [13362,13363] B2 -> A,
+        #         then split ONLY 13363 back A -> B2!
+        ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "1")
+        try:
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(adj_slot), str(adj_slot), "NODE", b2_id) in (b"OK", "OK")
+            wait_range_migration(ca, cb2, adj_slot, adj_slot, b2_id)
+            assert_idx_pending(cb2, "idx_r6d_h", "@tag:{r6d}")
+            assert_idx_pending(cb2, "idx_r6d_j", "@cat:{r6d}")
+            assert cb2.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(adj_slot), "NODE", a_id) in (b"OK", "OK")
+            wait_range_migration(cb2, ca, slot, adj_slot, a_id)
+            assert_idx_pending(ca, "idx_r6d_h", "@tag:{r6d}")
+            assert ca.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(adj_slot), str(adj_slot), "NODE", b2_id) in (b"OK", "OK")
+            wait_range_migration(ca, cb2, adj_slot, adj_slot, b2_id)
+        finally:
+            ca.execute_command("FT._DEBUG", "CLUSTER", "FAIL_SKIP_SYNC", "0")
+
+        for cli in (ca, cb2):
+            assert wait_search_docs(cli, "idx_r6d_h", "@tag:{r6d}", 2, timeout=15.0, allow_pending=True) == 2
+            assert wait_search_docs(cli, "idx_r6d_j", "@cat:{r6d}", 2, timeout=15.0, allow_pending=True) == 2
+            assert search_ids(cli, "idx_r6d_h", "@tag:{r6d}") == {p6d_h1_one, p6d_h2_one}
+            assert search_ids(cli, "idx_r6d_j", "@cat:{r6d}") == {p6d_j1_one, p6d_j2_one}
+
+        # Also restart A from incremental AOF (NO BGREWRITEAOF!) to verify combined P0+P1 persistence!
+        ca.close()
+        clients.remove(ca)
+        stop_node(proc_a)
+        procs.remove(proc_a)
+        proc_a = start_node(cmd_a, pa, dir_a)
+        procs.append(proc_a)
+        ca = node_client(host="127.0.0.1", port=pa, protocol=2)
+        clients.append(ca)
+        wait_cluster_ready([ca, cb, cb2], expected_nodes=3)
+        for cli in (ca, cb2):
+            assert wait_search_docs(cli, "idx_r6d_h", "@tag:{r6d}", 2, timeout=10.0) == 2
+            assert wait_search_docs(cli, "idx_r6d_j", "@cat:{r6d}", 2, timeout=10.0) == 2
+            assert search_ids(cli, "idx_r6d_h", "@tag:{r6d}") == {p6d_h1_one, p6d_h2_one}
+            assert search_ids(cli, "idx_r6d_j", "@cat:{r6d}") == {p6d_j1_one, p6d_j2_one}
+        cb2.execute_command("FT.DROPINDEX", "idx_r6d_h", "DD")
+        ca.execute_command("FT.DROPINDEX", "idx_r6d_j", "DD")
+        assert [ca.exists(p6d_h1_old), ca.exists(p6d_h1_one)] == [1, 0], "13d A HASH DD mismatch"
+        assert [cb2.exists(p6d_h2_old), cb2.exists(p6d_h2_one)] == [1, 0], "13d B2 HASH DD mismatch"
+        assert [ca.exists(p6d_j1_old), ca.exists(p6d_j1_one)] == [1, 0], "13d A JSON DD mismatch"
+        assert [cb2.exists(p6d_j2_old), cb2.exists(p6d_j2_one)] == [1, 0], "13d B2 JSON DD mismatch"
+        print("PASS [13/13]: Partial-split, multi-job merge, fault-free split+incr-AOF restart (empty & non-empty+post) & synced+pending merge-split all passed + DD [1,0]")
 
         print("\nALL 9-MODULE VALKEY 9.1 ATOMIC SLOT MIGRATION TESTS PASSED!")
     finally:

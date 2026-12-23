@@ -955,6 +955,7 @@ TEST_F(SearchRdbTest, RoundTripIndexInstanceIdAndMultiUpstreamSkipSyncState) {
     pjob.target_indices = {{"skip_idx", 39}};
     pjob.deferred_keys = {"doc:{asm9}:one", "doc:{t21948}:one"};
     pjob.pre_collected_members = {{"skip_idx", 39, "doc:{asm9}:one"}};
+    pjob.source_unknown = true;
     GetPersistedPendingSkipJobs()["job_local"] = std::move(pjob);
 
     PersistedExportSkipSnapshot snap;
@@ -991,6 +992,7 @@ TEST_F(SearchRdbTest, RoundTripIndexInstanceIdAndMultiUpstreamSkipSyncState) {
   ASSERT_EQ(pjob.pre_collected_members.size(), 1u);
   EXPECT_EQ(pjob.pre_collected_members[0].instance_id, 39u);
   EXPECT_EQ(pjob.pre_collected_members[0].doc_id, "doc:{asm9}:one");
+  EXPECT_TRUE(pjob.source_unknown);
 
   ASSERT_EQ(GetPersistedExportSkipSnapshots().size(), 1u);
   const auto& snap = GetPersistedExportSkipSnapshots().at("job_export");

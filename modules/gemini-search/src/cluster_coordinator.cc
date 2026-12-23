@@ -1544,11 +1544,13 @@ void HandleSlotSkipMembersAckRequest(const RpcFrame& req_frame, const std::strin
   }
   GetSearchExecutor().Submit(
       [job_name = std::move(req.job_name), slot_ranges = std::move(req.slot_ranges),
+       sender_node_id = std::move(req.sender_node_id),
        send_resp = std::move(send_resp)]() mutable {
         auto& mgr = ClusterManager::Instance();
         DetachedCtxGuard guard(mgr);
         if (guard) {
-          HandleLocalSlotSkipMembersAck(guard.get(), job_name, slot_ranges);
+          mgr.RefreshTopology(guard.get());
+          HandleLocalSlotSkipMembersAck(guard.get(), job_name, slot_ranges, sender_node_id);
         }
         RpcSlotSkipMembersAckResponse resp{true};
         std::string out;
@@ -3026,7 +3028,7 @@ void SendSlotSkipMembersAckAsync(const std::string& target_node_id, const std::s
       peer->ip.empty()) {
     return;
   }
-  RpcSlotSkipMembersAckRequest req{job_name, slot_ranges};
+  RpcSlotSkipMembersAckRequest req{job_name, slot_ranges, mgr.MyNodeId()};
   std::string encoded;
   EncodeSlotSkipMembersAckRequest(req, encoded);
   mgr.RpcClient().SendAsync(peer->node_id, peer->ip, peer->rpc_port,
