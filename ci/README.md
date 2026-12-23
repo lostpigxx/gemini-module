@@ -163,7 +163,7 @@ python3 ci/search_cluster_bench.py ./build/gemini_search.so
 The repository provides two tiers of soak testing:
 
 1. **Lightweight Soak (`ci/*_soak_test.py`)**: Integrated into `ci/run_tests.sh` Stage 3 and executed automatically in Docker CI (30s–300s).
-2. **Full-Stack Soak (`ci/soak_full/`)**: Loads `gemini_json.so`, `gemini_bloom.so`, `gemini_search.so`, `gemini_bitmap.so`, `gemini_timeseries.so`, `gemini_graph.so`, `gemini_queue.so`, `gemini_ratelimit.so`, and `gemini_crdt.so` together under sustained mixed workloads, fault injection, and optional sanitizer checks. Run manually. GitHub Actions and `ci/run_tests.sh` only run the lightweight soaks. See [doc/soak/full-stack-soak-design.md](../doc/soak/full-stack-soak-design.md) for design details.
+2. **Full-Stack Soak (`ci/soak_full/`)** loads all nine modules together under sustained mixed workloads, fault injection, and optional sanitizer checks. Run it manually with `ci/run_full_soak.sh` or the [Soak workflow](../.github/workflows/soak.yml). Regular CI and Release keep the lightweight soaks. See [doc/soak/full-stack-soak-design.md](../doc/soak/full-stack-soak-design.md) for design details.
 
 ### 1. Lightweight Soak (Included in CI)
 
@@ -181,6 +181,10 @@ The repository provides two tiers of soak testing:
 | `ci/crdt_soak_test.py` | Concurrent writes and convergence across three sites | `CRDT_SOAK_DURATION_SEC` (30 in runner) | `python3 ci/crdt_soak_test.py ./build/gemini_crdt.so` |
 
 ### 2. Full-Stack Soak (`ci/soak_full/`)
+
+For a one-hour run, open **Actions → Soak → Run workflow**, select `main` and start the workflow. Two native Linux runners build the modules and run `mini --profile default` in parallel on x86_64 and ARM64 with Valkey 9.1.1. Each job has a 90-minute timeout and continues independently if its peer fails. Soak has no schedule, push, PR or Release trigger.
+
+Each job shows the report summary and uploads `soak-mini-linux-<arch>-attempt-<n>` for 14 days. The artifact includes `report.md`, `metrics.csv`, `metrics.sqlite`, `console.log` and any available failure diagnostics. The `disk.csv` file records free space in the workspace and `/tmp` every 30 seconds.
 
 Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (stress scenario). Requires a local `valkey-server` (9.1+) binary and the Python `redis` package.
 

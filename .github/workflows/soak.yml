@@ -1,0 +1,81 @@
+name: Soak
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mini:
+    name: Linux ${{ matrix.arch }} / mini (1 hour)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+            machine: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: valkey/valkey:9.1.1
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check native runner and install dependencies
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          valkey-server --version | grep -F 'Valkey server v=9.1.1 '
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev python3 python3-redis
+
+      - name: Build all nine modules and run the one-hour mini soak
+        shell: bash
+        timeout-minutes: 80
+        env:
+          CMAKE_GENERATOR: Ninja
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -eo pipefail
+          mkdir -p soak_reports
+          # Valkey writes snapshots and AOF files under /tmp and removes them on shutdown.
+          python3 -u - > soak_reports/disk.csv <<'PY' &
+          import shutil
+          import time
+          print("timestamp,tmp_free_bytes,workspace_free_bytes")
+          while True:
+              print(int(time.time()), shutil.disk_usage("/tmp").free, shutil.disk_usage(".").free, sep=",")
+              time.sleep(30)
+          PY
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+
+          bash ci/run_full_soak.sh mini --profile default --duration 3600 --report-dir soak_reports \
+            2>&1 | tee soak_reports/console.log
+          for file in report.md metrics.csv metrics.sqlite disk.csv; do
+            test -s "soak_reports/$file"
+          done
+
+      - name: Show soak summary
+        if: always()
+        run: |
+          if [ -s soak_reports/report.md ]; then
+            sed '/^## Phase Timeline/,$d' soak_reports/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload reports and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: soak-mini-linux-${{ matrix.arch }}-attempt-${{ github.run_attempt }}
+          path: soak_reports/
+          retention-days: 14
+          if-no-files-found: warn
