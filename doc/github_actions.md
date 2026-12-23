@@ -9,6 +9,7 @@
 | Workflow 文件 | 名称 | 触发条件 | 并发策略 | 作用 |
 | --- | --- | --- | --- | --- |
 | `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | Linux x86_64 和 ARM64 编译、单元测试及运行时冒烟测试，x86_64 另跑完整集成、兼容、集群、原子槽迁移、Chaos 和 Soak 测试 |
+| `.github/workflows/soak.yml` | **Soak** | 仅手动触发 | 两个架构并行，单边失败时另一边继续 | Linux x86_64 和 ARM64 分别运行九模块 `mini` 长测 1 小时 |
 | `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`）或手动演练 | 默认并行 | 校验版本号，为两种 Linux 架构打包 9 个模块并生成 `SHA256SUMS.txt`，仅在推送标签时发布 GitHub Release |
 
 > Release 通过 `workflow_call` 对标签指向的提交重新执行完整 CI。CI 通过后才会构建发布包。只有 `publish-release` 可写入仓库内容，其他任务使用只读权限。外部 Action 均固定到提交 SHA。
@@ -90,10 +91,17 @@ CI_MODE=smoke SKIP_BUILD=1 EXPECTED_SERVER="Valkey server v=9.1.1 " bash ci/run_
 
 ---
 
-## 4. 不在 Actions 自动运行范围的本地脚本
+## 4. 手动长测与本地脚本
 
-以下重负载或按需脚本需在本地手动触发，不纳入每次 push 的 Actions CI：
-- `ci/run_full_soak.sh`：全栈 6 模块长稳压测（6 档规模 / 8 种故障画像）。
+在 **Actions → Soak → Run workflow** 中选择 `main`，手动启动 [Soak 工作流](../.github/workflows/soak.yml)。它只接受 `workflow_dispatch`，没有定时任务，也不会在推送、PR 或 Release 时运行。
+
+- `ubuntu-22.04` 和 `ubuntu-22.04-arm` 各自在原生架构的 Valkey 9.1.1 容器中构建九个模块，执行 `ci/run_full_soak.sh mini --profile default --duration 3600`，主从各配置 1 GB 内存预算。
+- 每个任务的超时为 90 分钟，其中构建和长测步骤最多运行 80 分钟，预留时间安装依赖和上传报告。
+- 在每个任务的摘要查看结果。按架构和运行尝试次数区分的 `soak-mini-linux-<arch>-attempt-<n>` 产物保留 14 天，包含报告、CSV、SQLite 和控制台日志。`disk.csv` 每 30 秒记录一次工作区和 `/tmp` 的可用空间。失败时也会上传已生成的诊断文件。
+
+其他长测规模和专项测试可在本地按需运行。
+
+- `ci/run_full_soak.sh` 支持九模块混合负载、6 档规模和 8 种场景，详见[长测说明](../ci/README.md#2-full-stack-soak-cisoak_full)。
 - `ci/bitmap_heavy_soak_test.py`：2 GB / 30 分钟 `gemini-bitmap` 重载专项压测。
 - `ci/head_to_head_bench.py` & `ci/gen_bench_charts.py`：与 RedisBloom / Redis Native / Redis Stack 等 Redis 模块的容器对标基准与图表生成。
 - `ci/run_benchmarks.sh` & `ci/search_cluster_bench.py`：C++ 微基准与集群扩展性基准。
