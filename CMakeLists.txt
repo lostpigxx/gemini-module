@@ -31,6 +31,130 @@ if(ENABLE_TSAN)
   add_link_options(-fsanitize=thread)
 endif()
 
+option(ENABLE_STDLIB_HARDENING "Enable C++ standard library bounds/precondition hardening" OFF)
+if(ENABLE_STDLIB_HARDENING)
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles(
+    "#include <vector>
+     #ifndef __GLIBCXX__
+     #error not libstdc++
+     #endif
+     int main() { return 0; }"
+    GEMINI_USES_LIBSTDCXX
+  )
+  if(GEMINI_USES_LIBSTDCXX)
+    add_compile_definitions(_GLIBCXX_ASSERTIONS)
+    message(STATUS "Standard library hardening enabled: _GLIBCXX_ASSERTIONS (libstdc++)")
+  else()
+    check_cxx_source_compiles(
+      "#include <vector>
+       #ifndef _LIBCPP_VERSION
+       #error not libc++
+       #endif
+       int main() { return 0; }"
+      GEMINI_USES_LIBCXX
+    )
+    if(GEMINI_USES_LIBCXX)
+      check_cxx_source_compiles(
+        "#include <vector>
+         #ifndef _LIBCPP_HARDENING_MODE_FAST
+         #error unsupported
+         #endif
+         int main() { return 0; }"
+        GEMINI_LIBCXX_HAS_HARDENING_MODE
+      )
+      if(GEMINI_LIBCXX_HAS_HARDENING_MODE)
+        if(CMAKE_CONFIGURATION_TYPES)
+          set(_gemini_hardening_configs ${CMAKE_CONFIGURATION_TYPES})
+        elseif(CMAKE_BUILD_TYPE)
+          set(_gemini_hardening_configs "${CMAKE_BUILD_TYPE}")
+        else()
+          set(_gemini_hardening_configs "NOCONFIG")
+        endif()
+        set(_saved_try_compile_config "${CMAKE_TRY_COMPILE_CONFIGURATION}")
+        set(_saved_try_compile_platform_vars "${CMAKE_TRY_COMPILE_PLATFORM_VARIABLES}")
+        if(CMAKE_CONFIGURATION_TYPES)
+          list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CMAKE_CONFIGURATION_TYPES)
+          list(REMOVE_DUPLICATES CMAKE_TRY_COMPILE_PLATFORM_VARIABLES)
+        endif()
+        foreach(_cfg IN LISTS _gemini_hardening_configs)
+          if(_cfg STREQUAL "NOCONFIG")
+            set(_cfg_flags "${CMAKE_CXX_FLAGS}")
+            unset(CMAKE_TRY_COMPILE_CONFIGURATION)
+          else()
+            string(TOUPPER "${_cfg}" _cfg_upper)
+            set(_cfg_flags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_cfg_upper}}")
+            set(CMAKE_TRY_COMPILE_CONFIGURATION "${_cfg}")
+          endif()
+          string(MD5 _flags_hash "${CMAKE_CXX_COMPILER}|${CMAKE_CXX_COMPILER_VERSION}|${_cfg}|${_cfg_flags}")
+          set(_probe_var "GEMINI_LIBCXX_HARDENING_ACTIVE_${_flags_hash}")
+          check_cxx_source_compiles(
+            "#include <vector>
+             #if !defined(_LIBCPP_HARDENING_MODE) || !defined(_LIBCPP_HARDENING_MODE_NONE) || _LIBCPP_HARDENING_MODE == _LIBCPP_HARDENING_MODE_NONE
+             #error not already hardened
+             #endif
+             int main() { return 0; }"
+            ${_probe_var}
+          )
+          if(${_probe_var})
+            message(STATUS "Standard library hardening [${_cfg}] preserved: toolchain/flags already enable a libc++ hardening mode")
+          else()
+            set(_none_probe_var "GEMINI_LIBCXX_HARDENING_EXPLICIT_NONE_${_flags_hash}")
+            check_cxx_source_compiles(
+              "#ifndef _LIBCPP_HARDENING_MODE
+               #error not explicitly set
+               #endif
+               #include <vector>
+               #if !defined(_LIBCPP_HARDENING_MODE_NONE) || _LIBCPP_HARDENING_MODE != _LIBCPP_HARDENING_MODE_NONE
+               #error not explicit none
+               #endif
+               int main() { return 0; }"
+              ${_none_probe_var}
+            )
+            if(${_none_probe_var})
+              message(WARNING "Standard library hardening [${_cfg}] disabled by explicit _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE; not adding FAST despite ENABLE_STDLIB_HARDENING=ON")
+            else()
+              if(CMAKE_CONFIGURATION_TYPES)
+                add_compile_definitions($<$<CONFIG:${_cfg}>:_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST>)
+              else()
+                add_compile_definitions(_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST)
+              endif()
+              message(STATUS "Standard library hardening [${_cfg}] enabled: _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST (libc++)")
+            endif()
+          endif()
+        endforeach()
+        if(_saved_try_compile_config)
+          set(CMAKE_TRY_COMPILE_CONFIGURATION "${_saved_try_compile_config}")
+        else()
+          unset(CMAKE_TRY_COMPILE_CONFIGURATION)
+        endif()
+        if(_saved_try_compile_platform_vars)
+          set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES "${_saved_try_compile_platform_vars}")
+        else()
+          unset(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES)
+        endif()
+      else()
+        set(_saved_cmake_required_definitions "${CMAKE_REQUIRED_DEFINITIONS}")
+        set(CMAKE_REQUIRED_DEFINITIONS "-D_LIBCPP_ENABLE_ASSERTIONS=1")
+        check_cxx_source_compiles(
+          "#include <vector>
+           int main() { return 0; }"
+          GEMINI_LIBCXX_SUPPORTS_LEGACY_ASSERTIONS
+        )
+        set(CMAKE_REQUIRED_DEFINITIONS "${_saved_cmake_required_definitions}")
+        if(GEMINI_LIBCXX_SUPPORTS_LEGACY_ASSERTIONS)
+          add_compile_definitions(_LIBCPP_ENABLE_ASSERTIONS=1)
+          message(STATUS "Standard library hardening enabled: _LIBCPP_ENABLE_ASSERTIONS=1 (legacy libc++)")
+        else()
+          message(WARNING "ENABLE_STDLIB_HARDENING=ON: libc++ hardening mode is not supported by this toolchain")
+        endif()
+      endif()
+    else()
+      message(WARNING "ENABLE_STDLIB_HARDENING=ON: unrecognized C++ standard library; no hardening macro added")
+    endif()
+  endif()
+endif()
+
 set(GEMINI_MODULE_GIT_SHA "" CACHE STRING "Git commit SHA embedded into module INFO (auto-detected if empty)")
 if(NOT GEMINI_MODULE_GIT_SHA)
   find_package(Git QUIET)

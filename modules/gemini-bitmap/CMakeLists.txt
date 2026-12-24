@@ -18,6 +18,7 @@ gemini_add_module(
   TEST_LIB_NAME bitmap_test_lib
   CORE_SOURCES ${BITMAP_CORE_SOURCES}
   MODULE_SOURCES ${BITMAP_MODULE_SOURCES}
+  EXTRA_EXPORT_SYMBOLS ValkeyModule_OnUnload
   CORE_TESTS
     bitmap_container_test
     roaring_bitmap_test

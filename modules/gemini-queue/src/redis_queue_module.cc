@@ -5,6 +5,7 @@ extern "C" {
 #include <cstring>
 #include <string_view>
 
+#include "gemini_export.h"
 #include "gemini_version.h"
 #include "q_commands.h"
 #include "q_engine.h"
@@ -88,7 +89,7 @@ int OnKeyspaceEvent(ValkeyModuleCtx* ctx, int /*type*/, const char* event, Valke
 
 }  // namespace
 
-extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
+extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   if (ValkeyModule_Init(ctx, "GeminiQueue", GEMINI_MODULE_VERSION_NUM, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) {
     return VALKEYMODULE_ERR;
   }
@@ -262,7 +263,7 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
   return VALKEYMODULE_OK;
 }
 
-extern "C" int ValkeyModule_OnUnload(ValkeyModuleCtx*) {
+extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnUnload(ValkeyModuleCtx*) {
   if (g_info_query_ctx) ValkeyModule_FreeThreadSafeContext(g_info_query_ctx);
   g_info_query_ctx = nullptr;
   return VALKEYMODULE_OK;

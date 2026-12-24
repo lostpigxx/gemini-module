@@ -193,8 +193,9 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
   if [[ $RUN_SMOKE == 1 || $RUN_INTEGRATION == 1 || $RUN_SOAK == 1 ]]; then
     header "Stage 1: Build modules (-j$NPROC)"
     cmake_configure "$BUILD_DIR" >/dev/null && \
-      cmake --build "$BUILD_DIR" --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit gemini_queue gemini_crdt -j"$NPROC" || \
-      { red "FAIL: module build"; exit 1; }
+      cmake --build "$BUILD_DIR" --target gemini_bloom gemini_json gemini_search gemini_bitmap gemini_timeseries gemini_graph gemini_ratelimit gemini_queue gemini_crdt -j"$NPROC" && \
+      bash ci/check_so_exports.sh "$BUILD_DIR" || \
+      { red "FAIL: module build or symbol export check"; exit 1; }
   elif [ "$RUN_GTEST" -eq 1 ]; then
     header "Stage 1: Configure & run GTest (Normal + ASan + TSan)"
     cmake_configure "$BUILD_DIR" >/dev/null || { red "FAIL: cmake configure"; exit 1; }
@@ -208,8 +209,8 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
 
     export HAS_NINJA HAS_CCACHE
     export -f cmake_configure
-    launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit + queue + crdt (ASan+UBSan)" \
-      bash -c "cmake_configure '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' >/dev/null && cmake --build '${BUILD_DIR}_asan' --target gemini_tests -j$GTEST_JOBS && bash ci/run_ctest.sh '${BUILD_DIR}_asan'"
+    launch_job "GTest: bloom + json + search + bitmap + timeseries + graph + ratelimit + queue + crdt (ASan+UBSan+Hardening)" \
+      bash -c "cmake_configure '${BUILD_DIR}_asan' -DENABLE_ASAN=ON -DENABLE_UBSAN=ON -DENABLE_STDLIB_HARDENING=ON '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' >/dev/null && cmake --build '${BUILD_DIR}_asan' --target gemini_tests -j$GTEST_JOBS && bash ci/run_ctest.sh '${BUILD_DIR}_asan'"
     # Keep the compiler override local to the separate TSan build tree.
     tsan_env=(env)
     if [ -n "${TSAN_CXX:-}" ]; then
