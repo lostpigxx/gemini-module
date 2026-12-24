@@ -64,19 +64,48 @@ if(ENABLE_STDLIB_HARDENING)
         GEMINI_LIBCXX_HAS_HARDENING_MODE
       )
       if(GEMINI_LIBCXX_HAS_HARDENING_MODE)
-        check_cxx_source_compiles(
-          "#include <vector>
-           #if !defined(_LIBCPP_HARDENING_MODE) || !defined(_LIBCPP_HARDENING_MODE_NONE) || _LIBCPP_HARDENING_MODE == _LIBCPP_HARDENING_MODE_NONE
-           #error not already hardened
-           #endif
-           int main() { return 0; }"
-          GEMINI_LIBCXX_HARDENING_ALREADY_ENABLED
-        )
-        if(GEMINI_LIBCXX_HARDENING_ALREADY_ENABLED)
-          message(STATUS "Standard library hardening preserved: toolchain/flags already enable a libc++ hardening mode")
+        if(CMAKE_CONFIGURATION_TYPES)
+          set(_gemini_hardening_configs ${CMAKE_CONFIGURATION_TYPES})
+        elseif(CMAKE_BUILD_TYPE)
+          set(_gemini_hardening_configs "${CMAKE_BUILD_TYPE}")
         else()
-          add_compile_definitions(_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST)
-          message(STATUS "Standard library hardening enabled: _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST (libc++)")
+          set(_gemini_hardening_configs "NOCONFIG")
+        endif()
+        set(_saved_try_compile_config "${CMAKE_TRY_COMPILE_CONFIGURATION}")
+        foreach(_cfg IN LISTS _gemini_hardening_configs)
+          if(_cfg STREQUAL "NOCONFIG")
+            set(_cfg_flags "${CMAKE_CXX_FLAGS}")
+            unset(CMAKE_TRY_COMPILE_CONFIGURATION)
+          else()
+            string(TOUPPER "${_cfg}" _cfg_upper)
+            set(_cfg_flags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_cfg_upper}}")
+            set(CMAKE_TRY_COMPILE_CONFIGURATION "${_cfg}")
+          endif()
+          string(MD5 _flags_hash "${CMAKE_CXX_COMPILER}|${CMAKE_CXX_COMPILER_VERSION}|${_cfg}|${_cfg_flags}")
+          set(_probe_var "GEMINI_LIBCXX_HARDENING_ACTIVE_${_flags_hash}")
+          check_cxx_source_compiles(
+            "#include <vector>
+             #if !defined(_LIBCPP_HARDENING_MODE) || !defined(_LIBCPP_HARDENING_MODE_NONE) || _LIBCPP_HARDENING_MODE == _LIBCPP_HARDENING_MODE_NONE
+             #error not already hardened
+             #endif
+             int main() { return 0; }"
+            ${_probe_var}
+          )
+          if(${_probe_var})
+            message(STATUS "Standard library hardening [${_cfg}] preserved: toolchain/flags already enable a libc++ hardening mode")
+          else()
+            if(CMAKE_CONFIGURATION_TYPES)
+              add_compile_definitions($<$<CONFIG:${_cfg}>:_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST>)
+            else()
+              add_compile_definitions(_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST)
+            endif()
+            message(STATUS "Standard library hardening [${_cfg}] enabled: _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST (libc++)")
+          endif()
+        endforeach()
+        if(_saved_try_compile_config)
+          set(CMAKE_TRY_COMPILE_CONFIGURATION "${_saved_try_compile_config}")
+        else()
+          unset(CMAKE_TRY_COMPILE_CONFIGURATION)
         endif()
       else()
         set(_saved_cmake_required_definitions "${CMAKE_REQUIRED_DEFINITIONS}")
