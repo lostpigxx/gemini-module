@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "gemini_binary.h"
+
 namespace gemini_crdt {
 
 namespace {
@@ -10,23 +12,19 @@ namespace {
 constexpr char kMagic[4] = {'G', 'M', 'C', 'D'};
 constexpr uint32_t kNone32 = 0xFFFFFFFFu;
 
-void AppendU8(std::string* out, uint8_t v) { out->push_back(static_cast<char>(v)); }
+void AppendU8(std::string* out, uint8_t v) { gemini::BinWriter(out).WriteU8(v); }
 
-void AppendU64(std::string* out, uint64_t v) {
-  for (int i = 0; i < 8; ++i) out->push_back(static_cast<char>((v >> (i * 8)) & 0xFF));
-}
+void AppendU64(std::string* out, uint64_t v) { gemini::BinWriter(out).WriteU64(v); }
 
-void AppendStr(std::string* out, std::string_view s) {
-  AppendVarint(out, s.size());
-  if (!s.empty()) out->append(s.data(), s.size());
-}
+void AppendStr(std::string* out, std::string_view s) { gemini::BinWriter(out).WriteVarBytes(s); }
 
 void AppendHeader(std::string* out, EncKind kind, CrdtType type, uint8_t flags) {
-  out->append(kMagic, 4);
-  AppendU8(out, kCodecVersion);
-  AppendU8(out, static_cast<uint8_t>(kind));
-  AppendU8(out, static_cast<uint8_t>(type));
-  AppendU8(out, flags);
+  gemini::BinWriter w(out);
+  w.WriteRaw(kMagic, 4);
+  w.WriteU8(kCodecVersion);
+  w.WriteU8(static_cast<uint8_t>(kind));
+  w.WriteU8(static_cast<uint8_t>(type));
+  w.WriteU8(flags);
 }
 
 std::string_view View(const RmString& s) { return std::string_view(s.data(), s.size()); }
@@ -268,62 +266,6 @@ class Canon {
 // Decoding
 // ---------------------------------------------------------------------------
 
-struct Reader {
-  const uint8_t* p = nullptr;
-  size_t n = 0;
-  size_t pos = 0;
-
-  size_t Remaining() const { return n - pos; }
-
-  bool Byte(uint8_t* v) {
-    if (pos >= n) return false;
-    *v = p[pos++];
-    return true;
-  }
-
-  // Unsigned LEB128, at most 10 bytes, minimal form, no overflow past 64 bits.
-  bool Varint(uint64_t* v) {
-    uint64_t r = 0;
-    for (int i = 0; i < 10; ++i) {
-      if (pos >= n) return false;
-      uint8_t b = p[pos++];
-      if (i == 9 && b > 1) return false;
-      r |= static_cast<uint64_t>(b & 0x7F) << (7 * i);
-      if ((b & 0x80) == 0) {
-        if (i > 0 && b == 0) return false;
-        *v = r;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  bool U64(uint64_t* v) {
-    if (Remaining() < 8) return false;
-    uint64_t r = 0;
-    for (int i = 0; i < 8; ++i) r |= static_cast<uint64_t>(p[pos + i]) << (8 * i);
-    pos += 8;
-    *v = r;
-    return true;
-  }
-
-  // Reads a record count and rejects counts larger than the remaining bytes allow.
-  bool Count(uint64_t* v, size_t min_record) {
-    if (!Varint(v)) return false;
-    if (min_record > 0 && *v > Remaining() / min_record) return false;
-    return true;
-  }
-
-  bool Str(size_t max_len, std::string_view* out) {
-    uint64_t len = 0;
-    if (!Varint(&len)) return false;
-    if (len > max_len || len > Remaining()) return false;
-    *out = std::string_view(reinterpret_cast<const char*>(p + pos), static_cast<size_t>(len));
-    pos += static_cast<size_t>(len);
-    return true;
-  }
-};
-
 struct Refs {
   std::vector<bool> sites;
   std::vector<bool> writers;
@@ -344,38 +286,39 @@ struct Refs {
   }
 };
 
-CrdtErr ReadHeader(Reader* r, EncKind* kind, uint8_t* type, uint8_t* flags) {
+CrdtErr ReadHeader(gemini::BinReader* r, EncKind* kind, uint8_t* type, uint8_t* flags) {
   if (r->Remaining() < 8) return CrdtErr::kInvalidPayload;
-  if (std::memcmp(r->p, kMagic, 4) != 0) return CrdtErr::kInvalidPayload;
-  r->pos = 4;
+  if (!r->MatchMagic(kMagic, 4)) return CrdtErr::kInvalidPayload;
   uint8_t ver = 0, k = 0;
-  r->Byte(&ver);
+  r->ReadU8(&ver);
   if (ver != kCodecVersion) return CrdtErr::kUnsupportedVersion;
-  r->Byte(&k);
-  r->Byte(type);
-  r->Byte(flags);
+  r->ReadU8(&k);
+  r->ReadU8(type);
+  r->ReadU8(flags);
   if (k > 2) return CrdtErr::kInvalidPayload;
   *kind = static_cast<EncKind>(k);
   return CrdtErr::kOk;
 }
 
-bool ReadTables(Reader* r, WriterTable* t, Refs* refs) {
+bool ReadTables(gemini::BinReader* r, WriterTable* t, Refs* refs) {
   uint64_t ns = 0;
-  if (!r->Count(&ns, 2) || ns > kMaxSites) return false;
+  if (!r->ReadVarCount(&ns, 2) || ns > kMaxSites) return false;
   std::string_view prev;
   for (uint64_t i = 0; i < ns; ++i) {
     std::string_view name;
-    if (!r->Str(kMaxSiteNameLen, &name) || !IsValidSiteName(name)) return false;
+    if (!r->ReadVarBytes(&name, kMaxSiteNameLen) || !IsValidSiteName(name)) return false;
     if (i > 0 && !(prev < name)) return false;
     t->InternSite(name);
     prev = name;
   }
   uint64_t nw = 0;
-  if (!r->Count(&nw, 10) || nw > kMaxWriters) return false;
+  if (!r->ReadVarCount(&nw, 10) || nw > kMaxWriters) return false;
   uint64_t prev_site = 0, prev_gen = 0, prev_wid = 0;
   for (uint64_t i = 0; i < nw; ++i) {
     uint64_t site = 0, gen = 0, wid = 0;
-    if (!r->Varint(&site) || site >= ns || !r->Varint(&gen) || gen > kMaxGeneration || !r->U64(&wid)) return false;
+    if (!r->ReadVarint(&site) || site >= ns || !r->ReadVarint(&gen) || gen > kMaxGeneration || !r->ReadU64(&wid)) {
+      return false;
+    }
     if (i > 0) {
       bool asc = (prev_site < site) || (prev_site == site && prev_gen < gen) ||
                  (prev_site == site && prev_gen == gen && prev_wid < wid);
@@ -392,21 +335,21 @@ bool ReadTables(Reader* r, WriterTable* t, Refs* refs) {
   return true;
 }
 
-bool ReadCtx(Reader* r, Refs* refs, CausalContext* out) {
+bool ReadCtx(gemini::BinReader* r, Refs* refs, CausalContext* out) {
   uint64_t m = 0;
-  if (!r->Count(&m, 4)) return false;
+  if (!r->ReadVarCount(&m, 4)) return false;
   uint64_t prev_w = 0;
   for (uint64_t i = 0; i < m; ++i) {
     uint64_t w = 0, k = 0;
-    if (!r->Varint(&w) || w >= refs->writers.size()) return false;
+    if (!r->ReadVarint(&w) || w >= refs->writers.size()) return false;
     if (i > 0 && w <= prev_w) return false;
-    if (!r->Count(&k, 2) || k == 0) return false;
+    if (!r->ReadVarCount(&k, 2) || k == 0) return false;
     IntervalList list;
     list.reserve(std::min<size_t>(static_cast<size_t>(k), 1024));
     uint64_t prev_hi = 0;
     for (uint64_t j = 0; j < k; ++j) {
       uint64_t lo = 0, hi = 0;
-      if (!r->Varint(&lo) || !r->Varint(&hi)) return false;
+      if (!r->ReadVarint(&lo) || !r->ReadVarint(&hi)) return false;
       if (lo >= hi || hi > kMaxTimestamp) return false;
       if (j > 0 && lo <= prev_hi) return false;
       list.push_back(Interval{lo, hi});
@@ -419,19 +362,19 @@ bool ReadCtx(Reader* r, Refs* refs, CausalContext* out) {
   return true;
 }
 
-bool ReadDot(Reader* r, Refs* refs, Dot* out) {
+bool ReadDot(gemini::BinReader* r, Refs* refs, Dot* out) {
   uint64_t w = 0, t = 0;
-  if (!r->Varint(&w) || w >= refs->writers.size()) return false;
-  if (!r->Varint(&t) || t == 0 || t > kMaxTimestamp) return false;
+  if (!r->ReadVarint(&w) || w >= refs->writers.size()) return false;
+  if (!r->ReadVarint(&t) || t == 0 || t > kMaxTimestamp) return false;
   out->writer = static_cast<uint32_t>(w);
   out->t = t;
   refs->Writer(out->writer);
   return true;
 }
 
-bool ReadDots(Reader* r, Refs* refs, DotList* out) {
+bool ReadDots(gemini::BinReader* r, Refs* refs, DotList* out) {
   uint64_t k = 0;
-  if (!r->Count(&k, 2) || k == 0) return false;
+  if (!r->ReadVarCount(&k, 2) || k == 0) return false;
   out->reserve(std::min<size_t>(static_cast<size_t>(k), 1024));
   for (uint64_t i = 0; i < k; ++i) {
     Dot d;
@@ -442,13 +385,13 @@ bool ReadDots(Reader* r, Refs* refs, DotList* out) {
   return true;
 }
 
-bool ReadPeers(Reader* r, Refs* refs, PeerMap* out) {
+bool ReadPeers(gemini::BinReader* r, Refs* refs, PeerMap* out) {
   uint64_t m = 0;
-  if (!r->Count(&m, 3)) return false;
+  if (!r->ReadVarCount(&m, 3)) return false;
   uint64_t prev = 0;
   for (uint64_t i = 0; i < m; ++i) {
     uint64_t s = 0, wg = 0;
-    if (!r->Varint(&s) || s >= refs->sites.size() || !r->Varint(&wg) || wg > kMaxGeneration) return false;
+    if (!r->ReadVarint(&s) || s >= refs->sites.size() || !r->ReadVarint(&wg) || wg > kMaxGeneration) return false;
     if (i > 0 && s <= prev) return false;
     CausalContext c;
     if (!ReadCtx(r, refs, &c)) return false;
@@ -460,9 +403,9 @@ bool ReadPeers(Reader* r, Refs* refs, PeerMap* out) {
   return true;
 }
 
-bool ReadTombstones(Reader* r, Refs* refs, TombstoneMap* out) {
+bool ReadTombstones(gemini::BinReader* r, Refs* refs, TombstoneMap* out) {
   uint64_t m = 0;
-  if (!r->Count(&m, 5)) return false;
+  if (!r->ReadVarCount(&m, 5)) return false;
   Dot prev;
   for (uint64_t i = 0; i < m; ++i) {
     Dot rd;
@@ -476,15 +419,15 @@ bool ReadTombstones(Reader* r, Refs* refs, TombstoneMap* out) {
   return true;
 }
 
-bool ReadCounter(Reader* r, Refs* refs, CounterState* out) {
+bool ReadCounter(gemini::BinReader* r, Refs* refs, CounterState* out) {
   uint8_t flags = 0;
-  if (!r->Byte(&flags)) return false;
+  if (!r->ReadU8(&flags)) return false;
   if (flags != 0) {
     if ((flags & 0x01) == 0 || (flags & ~0x07) != 0) return false;
     out->folded.active = true;
     if (flags & 0x04) {
       if ((flags & 0x02) != 0) return false;
-      if (!r->Varint(&out->folded.reset_gen) || out->folded.reset_gen == 0 ||
+      if (!r->ReadVarint(&out->folded.reset_gen) || out->folded.reset_gen == 0 ||
           out->folded.reset_gen > kMaxGeneration) {
         return false;
       }
@@ -492,7 +435,7 @@ bool ReadCounter(Reader* r, Refs* refs, CounterState* out) {
       out->folded.value = 0;
     } else {
       uint64_t lo = 0, hi = 0;
-      if (!r->Varint(&lo) || !r->Varint(&hi)) return false;
+      if (!r->ReadVarint(&lo) || !r->ReadVarint(&hi)) return false;
       constexpr uint64_t kSignBit = uint64_t{1} << 63;
       const bool neg = (flags & 0x02) != 0;
       if (neg) {
@@ -508,28 +451,31 @@ bool ReadCounter(Reader* r, Refs* refs, CounterState* out) {
     }
   }
   uint64_t s = 0;
-  if (!r->Count(&s, 5)) return false;
+  if (!r->ReadVarCount(&s, 5)) return false;
   uint64_t prev = 0;
   for (uint64_t i = 0; i < s; ++i) {
     uint64_t w = 0;
     CounterSlot slot;
-    if (!r->Varint(&w) || w >= refs->writers.size()) return false;
+    if (!r->ReadVarint(&w) || w >= refs->writers.size()) return false;
     if (i > 0 && w <= prev) return false;
-    if (!r->Varint(&slot.p) || !r->Varint(&slot.n) || !r->Varint(&slot.k) || !r->Varint(&slot.t)) return false;
+    if (!r->ReadVarint(&slot.p) || !r->ReadVarint(&slot.n) || !r->ReadVarint(&slot.k) || !r->ReadVarint(&slot.t)) {
+      return false;
+    }
     if (slot.k == 0 || slot.t == 0 || slot.t > kMaxTimestamp) return false;
     out->slots.emplace(static_cast<uint32_t>(w), slot);
     refs->Writer(static_cast<uint32_t>(w));
     prev = w;
   }
   uint64_t b = 0;
-  if (!r->Count(&b, 7)) return false;
+  if (!r->ReadVarCount(&b, 7)) return false;
   prev = 0;
   for (uint64_t i = 0; i < b; ++i) {
     uint64_t w = 0;
     CounterBase base;
-    if (!r->Varint(&w) || w >= refs->writers.size()) return false;
+    if (!r->ReadVarint(&w) || w >= refs->writers.size()) return false;
     if (i > 0 && w <= prev) return false;
-    if (!r->Varint(&base.bp) || !r->Varint(&base.bn) || !r->Varint(&base.bk) || !r->Varint(&base.obs_t)) {
+    if (!r->ReadVarint(&base.bp) || !r->ReadVarint(&base.bn) || !r->ReadVarint(&base.bk) ||
+        !r->ReadVarint(&base.obs_t)) {
       return false;
     }
     if (base.obs_t == 0 || base.obs_t > kMaxTimestamp) return false;
@@ -541,31 +487,31 @@ bool ReadCounter(Reader* r, Refs* refs, CounterState* out) {
   return true;
 }
 
-bool ReadRegs(Reader* r, Refs* refs, RmVector<RegEntry>* out, size_t min_entries) {
+bool ReadRegs(gemini::BinReader* r, Refs* refs, RmVector<RegEntry>* out, size_t min_entries) {
   uint64_t m = 0;
-  if (!r->Count(&m, 3) || m < min_entries) return false;
+  if (!r->ReadVarCount(&m, 3) || m < min_entries) return false;
   out->reserve(std::min<size_t>(static_cast<size_t>(m), 1024));
   for (uint64_t i = 0; i < m; ++i) {
     RegEntry e;
     std::string_view v;
     if (!ReadDot(r, refs, &e.dot)) return false;
     if (!out->empty() && !(out->back().dot < e.dot)) return false;
-    if (!r->Str(kMaxValueLen, &v)) return false;
+    if (!r->ReadVarBytes(&v, kMaxValueLen)) return false;
     e.value.assign(v.data(), v.size());
     out->push_back(std::move(e));
   }
   return true;
 }
 
-bool ReadPayload(Reader* r, Refs* refs, CrdtState* st) {
+bool ReadPayload(gemini::BinReader* r, Refs* refs, CrdtState* st) {
   if (CounterState* c = st->Counter()) return ReadCounter(r, refs, c);
   if (SetState* s = st->Set()) {
     uint64_t m = 0;
-    if (!r->Count(&m, 4)) return false;
+    if (!r->ReadVarCount(&m, 4)) return false;
     std::string_view prev;
     for (uint64_t i = 0; i < m; ++i) {
       std::string_view member;
-      if (!r->Str(kMaxMemberLen, &member)) return false;
+      if (!r->ReadVarBytes(&member, kMaxMemberLen)) return false;
       if (i > 0 && !(prev < member)) return false;
       DotList dots;
       if (!ReadDots(r, refs, &dots)) return false;
@@ -580,11 +526,11 @@ bool ReadPayload(Reader* r, Refs* refs, CrdtState* st) {
   if (RegisterState* rs = st->Reg()) return ReadRegs(r, refs, &rs->entries, 0);
   if (MapState* m = st->Map()) {
     uint64_t f = 0;
-    if (!r->Count(&f, 5)) return false;
+    if (!r->ReadVarCount(&f, 5)) return false;
     std::string_view prev;
     for (uint64_t i = 0; i < f; ++i) {
       std::string_view field;
-      if (!r->Str(kMaxMemberLen, &field)) return false;
+      if (!r->ReadVarBytes(&field, kMaxMemberLen)) return false;
       if (i > 0 && !(prev < field)) return false;
       RmVector<RegEntry> regs;
       if (!ReadRegs(r, refs, &regs, 0)) return false;
@@ -727,13 +673,7 @@ struct Hash128 {
 
 }  // namespace
 
-void AppendVarint(std::string* out, uint64_t v) {
-  while (v >= 0x80) {
-    out->push_back(static_cast<char>((v & 0x7F) | 0x80));
-    v >>= 7;
-  }
-  out->push_back(static_cast<char>(v));
-}
+void AppendVarint(std::string* out, uint64_t v) { gemini::BinWriter(out).WriteVarint(v); }
 
 // ---------------------------------------------------------------------------
 // Encoding
@@ -804,7 +744,7 @@ void EncodeContext(const WriterTable& tables, const CausalContext& ctx, std::str
 
 CrdtErr DecodeState(std::string_view data, CrdtObject* out) {
   *out = CrdtObject();
-  Reader r{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0};
+  gemini::BinReader r(data);
   EncKind kind;
   uint8_t type = 0, flags = 0;
   CrdtErr e = ReadHeader(&r, &kind, &type, &flags);
@@ -814,15 +754,15 @@ CrdtErr DecodeState(std::string_view data, CrdtObject* out) {
   out->InitPayload(out->type);
   Refs refs;
   if (!ReadTables(&r, &out->tables, &refs)) return CrdtErr::kInvalidPayload;
-  if (!r.U64(&out->binding)) return CrdtErr::kInvalidPayload;
-  if (!r.Varint(&out->write_gen) || !r.Varint(&out->folded_gen)) return CrdtErr::kInvalidPayload;
+  if (!r.ReadU64(&out->binding)) return CrdtErr::kInvalidPayload;
+  if (!r.ReadVarint(&out->write_gen) || !r.ReadVarint(&out->folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ValidGenPair(out->write_gen, out->folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->ctx)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->gc_floor)) return CrdtErr::kInvalidPayload;
   if (!ReadPeers(&r, &refs, &out->peers)) return CrdtErr::kInvalidPayload;
   if (!ReadTombstones(&r, &refs, &out->tombstones)) return CrdtErr::kInvalidPayload;
   if (!ReadPayload(&r, &refs, out)) return CrdtErr::kInvalidPayload;
-  if (r.Remaining() != 0) return CrdtErr::kInvalidPayload;
+  if (!r.AtEnd()) return CrdtErr::kInvalidPayload;
   if (!refs.All()) return CrdtErr::kInvalidPayload;
   if (!CheckDomain(*out, out->ctx)) return CrdtErr::kInvalidPayload;
   if (!CheckStateRules(*out)) return CrdtErr::kInvalidPayload;
@@ -832,7 +772,7 @@ CrdtErr DecodeState(std::string_view data, CrdtObject* out) {
 
 CrdtErr DecodeDelta(std::string_view data, Delta* out) {
   *out = Delta();
-  Reader r{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0};
+  gemini::BinReader r(data);
   EncKind kind;
   uint8_t type = 0, flags = 0;
   CrdtErr e = ReadHeader(&r, &kind, &type, &flags);
@@ -845,10 +785,10 @@ CrdtErr DecodeDelta(std::string_view data, Delta* out) {
   Refs refs;
   if (!ReadTables(&r, &st.tables, &refs)) return CrdtErr::kInvalidPayload;
   uint64_t origin_plus_1 = 0;
-  if (!r.Varint(&origin_plus_1) || origin_plus_1 > refs.sites.size()) return CrdtErr::kInvalidPayload;
+  if (!r.ReadVarint(&origin_plus_1) || origin_plus_1 > refs.sites.size()) return CrdtErr::kInvalidPayload;
   out->origin = static_cast<int64_t>(origin_plus_1) - 1;
   if (out->origin >= 0) refs.sites[static_cast<size_t>(out->origin)] = true;
-  if (!r.Varint(&st.write_gen) || !r.Varint(&st.folded_gen)) return CrdtErr::kInvalidPayload;
+  if (!r.ReadVarint(&st.write_gen) || !r.ReadVarint(&st.folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ValidGenPair(st.write_gen, st.folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->base)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &st.ctx)) return CrdtErr::kInvalidPayload;
@@ -856,7 +796,7 @@ CrdtErr DecodeDelta(std::string_view data, Delta* out) {
   if (!ReadPeers(&r, &refs, &st.peers)) return CrdtErr::kInvalidPayload;
   if (!ReadTombstones(&r, &refs, &st.tombstones)) return CrdtErr::kInvalidPayload;
   if (!ReadPayload(&r, &refs, &st)) return CrdtErr::kInvalidPayload;
-  if (r.Remaining() != 0) return CrdtErr::kInvalidPayload;
+  if (!r.AtEnd()) return CrdtErr::kInvalidPayload;
   if (!refs.All()) return CrdtErr::kInvalidPayload;
   if (out->full && !out->base.Empty()) return CrdtErr::kInvalidPayload;
   if (out->full && !CheckStateRules(st)) return CrdtErr::kInvalidPayload;
@@ -890,7 +830,7 @@ CrdtErr DecodeDelta(std::string_view data, Delta* out) {
 
 CrdtErr DecodeContext(std::string_view data, ContextMsg* out) {
   *out = ContextMsg();
-  Reader r{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0};
+  gemini::BinReader r(data);
   EncKind kind;
   uint8_t type = 0, flags = 0;
   CrdtErr e = ReadHeader(&r, &kind, &type, &flags);
@@ -898,10 +838,10 @@ CrdtErr DecodeContext(std::string_view data, ContextMsg* out) {
   if (kind != EncKind::kContext || type != 0 || flags != 0) return CrdtErr::kInvalidPayload;
   Refs refs;
   if (!ReadTables(&r, &out->tables, &refs)) return CrdtErr::kInvalidPayload;
-  if (!r.Varint(&out->write_gen) || !r.Varint(&out->folded_gen)) return CrdtErr::kInvalidPayload;
+  if (!r.ReadVarint(&out->write_gen) || !r.ReadVarint(&out->folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ValidGenPair(out->write_gen, out->folded_gen)) return CrdtErr::kInvalidPayload;
   if (!ReadCtx(&r, &refs, &out->ctx)) return CrdtErr::kInvalidPayload;
-  if (r.Remaining() != 0) return CrdtErr::kInvalidPayload;
+  if (!r.AtEnd()) return CrdtErr::kInvalidPayload;
   if (!refs.All()) return CrdtErr::kInvalidPayload;
   return CrdtErr::kOk;
 }
@@ -956,16 +896,7 @@ uint64_t KeyBinding(int64_t db, std::string_view key) {
 }
 
 std::vector<std::string> SplitIntoChunks(std::string_view payload, size_t chunk_size) {
-  std::vector<std::string> chunks;
-  if (chunk_size == 0) chunk_size = kAofChunkSize;
-  if (payload.empty()) {
-    chunks.emplace_back();
-    return chunks;
-  }
-  for (size_t off = 0; off < payload.size(); off += chunk_size) {
-    chunks.emplace_back(payload.substr(off, chunk_size));
-  }
-  return chunks;
+  return gemini::SplitIntoChunks(payload, chunk_size ? chunk_size : kAofChunkSize);
 }
 
 }  // namespace gemini_crdt

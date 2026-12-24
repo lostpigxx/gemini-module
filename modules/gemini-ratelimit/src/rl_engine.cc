@@ -8,7 +8,8 @@
 #include <numeric>
 #include <unordered_set>
 
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
+#include "gemini_str.h"
 
 namespace gemini_ratelimit {
 
@@ -127,22 +128,12 @@ int64_t SaturatingAddI64(int64_t a, int64_t b) {
   return ClampI64(static_cast<__int128>(a) + static_cast<__int128>(b));
 }
 
-bool EqIgnoreCase(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (std::toupper(static_cast<unsigned char>(a[i])) != std::toupper(static_cast<unsigned char>(b[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
-
 bool IsReservedRuleName(std::string_view name) {
   static constexpr std::string_view kReserved[] = {
       "NOW", "LEASE", "TTL", "COST", "RULE", "ACTUAL", "ADJUST", "REFUND_ALL",
   };
   for (auto kw : kReserved) {
-    if (EqIgnoreCase(name, kw)) return true;
+    if (gemini::EqIgnoreCase(name, kw)) return true;
   }
   return false;
 }

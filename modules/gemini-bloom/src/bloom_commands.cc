@@ -3,7 +3,7 @@
 #include "bloom_rdb.h"
 #include "bloom_config.h"
 #include "sb_chain.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <climits>
 #include <cmath>

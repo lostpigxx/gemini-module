@@ -7,11 +7,11 @@ extern "C" {
 #include "valkeymodule.h"
 }
 
+#include "gemini_chunk_staging.h"
+
 namespace gemini_graph {
 
 int RegisterGraphCommands(ValkeyModuleCtx* ctx);
-void ClearGraphChunkStaging(int dbid);
-void ClearGraphChunkStagingForSlotRanges(const ValkeyModuleSlotRange* ranges, uint32_t count);
-void SwapGraphChunkStaging(int db1, int db2);
+gemini::ChunkStagingTable<>& GetGraphChunkStaging();
 
 }  // namespace gemini_graph

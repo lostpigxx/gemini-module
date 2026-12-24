@@ -5,7 +5,7 @@
 #include <vector>
 
 #include "crdt_types.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 namespace gemini_crdt {
 

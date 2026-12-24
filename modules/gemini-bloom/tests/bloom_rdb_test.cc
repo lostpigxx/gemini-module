@@ -13,7 +13,7 @@ extern "C" {
 #include "bloom_rdb.h"
 #include "sb_chain.h"
 #include "bloom_filter.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <cstring>
 #include <limits>

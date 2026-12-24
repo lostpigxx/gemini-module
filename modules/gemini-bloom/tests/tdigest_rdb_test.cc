@@ -12,7 +12,7 @@ extern "C" {
 #include <gtest/gtest.h>
 #include "tdigest_rdb.h"
 #include "tdigest_sketch.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <cmath>
 #include <cstring>

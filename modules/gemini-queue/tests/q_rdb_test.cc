@@ -11,7 +11,7 @@ extern "C" {
 #include "q_codec.h"
 #include "q_engine.h"
 #include "q_type.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 using namespace gemini_queue;
 

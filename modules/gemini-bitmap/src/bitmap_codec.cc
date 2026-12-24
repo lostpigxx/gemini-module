@@ -6,7 +6,8 @@
 #include <utility>
 
 #include "bitmap_ops.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
+#include "gemini_binary.h"
 
 namespace gemini_bitmap {
 
@@ -14,116 +15,44 @@ namespace {
 
 constexpr uint8_t kChunkFlagReset = 0x01;
 
-inline void PutU8(std::string* out, uint8_t v) {
-  out->push_back(static_cast<char>(v));
-}
-
-inline void PutU16(std::string* out, uint16_t v) {
-  char buf[2];
-  buf[0] = static_cast<char>(v & 0xFFU);
-  buf[1] = static_cast<char>((v >> 8) & 0xFFU);
-  out->append(buf, 2);
-}
-
-inline void PutU32(std::string* out, uint32_t v) {
-  char buf[4];
-  buf[0] = static_cast<char>(v & 0xFFU);
-  buf[1] = static_cast<char>((v >> 8) & 0xFFU);
-  buf[2] = static_cast<char>((v >> 16) & 0xFFU);
-  buf[3] = static_cast<char>((v >> 24) & 0xFFU);
-  out->append(buf, 4);
-}
-
-inline void PutU64(std::string* out, uint64_t v) {
-  PutU32(out, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
-  PutU32(out, static_cast<uint32_t>(v >> 32));
-}
-
-class Reader {
- public:
-  Reader(const char* data, size_t len) : data_(data), len_(len), pos_(0) {}
-
-  size_t Remaining() const { return len_ - pos_; }
-  bool AtEnd() const { return pos_ == len_; }
-
-  bool GetU8(uint8_t* v) {
-    if (Remaining() < 1) return false;
-    *v = static_cast<uint8_t>(data_[pos_++]);
-    return true;
-  }
-
-  bool GetU16(uint16_t* v) {
-    if (Remaining() < 2) return false;
-    uint16_t b0 = static_cast<uint8_t>(data_[pos_]);
-    uint16_t b1 = static_cast<uint8_t>(data_[pos_ + 1]);
-    pos_ += 2;
-    *v = static_cast<uint16_t>(b0 | (b1 << 8));
-    return true;
-  }
-
-  bool GetU32(uint32_t* v) {
-    if (Remaining() < 4) return false;
-    uint32_t b0 = static_cast<uint8_t>(data_[pos_]);
-    uint32_t b1 = static_cast<uint8_t>(data_[pos_ + 1]);
-    uint32_t b2 = static_cast<uint8_t>(data_[pos_ + 2]);
-    uint32_t b3 = static_cast<uint8_t>(data_[pos_ + 3]);
-    pos_ += 4;
-    *v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-    return true;
-  }
-
-  bool GetU64(uint64_t* v) {
-    uint32_t lo = 0;
-    uint32_t hi = 0;
-    if (!GetU32(&lo) || !GetU32(&hi)) return false;
-    *v = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-    return true;
-  }
-
- private:
-  const char* data_;
-  size_t len_;
-  size_t pos_;
-};
-
-void EncodeContainer(std::string* out, const Container& c) {
-  PutU8(out, static_cast<uint8_t>(c.type));
+void EncodeContainer(gemini::BinWriter* w, const Container& c) {
+  w->WriteU8(static_cast<uint8_t>(c.type));
   switch (c.type) {
     case ContainerType::kArray: {
       const auto* ac = c.AsArray();
-      PutU16(out, static_cast<uint16_t>(ac->size - 1));
-      for (uint16_t i = 0; i < ac->size; i++) PutU16(out, ac->data[i]);
+      w->WriteU16(static_cast<uint16_t>(ac->size - 1));
+      for (uint16_t i = 0; i < ac->size; i++) w->WriteU16(ac->data[i]);
       break;
     }
     case ContainerType::kBitset: {
       const auto* bc = c.AsBitset();
-      PutU16(out, static_cast<uint16_t>(bc->card - 1));
-      for (size_t i = 0; i < kBitsetWords; i++) PutU64(out, bc->words[i]);
+      w->WriteU16(static_cast<uint16_t>(bc->card - 1));
+      for (size_t i = 0; i < kBitsetWords; i++) w->WriteU64(bc->words[i]);
       break;
     }
     case ContainerType::kRun: {
       const auto* rc = c.AsRun();
-      PutU16(out, static_cast<uint16_t>(rc->n_runs - 1));
+      w->WriteU16(static_cast<uint16_t>(rc->n_runs - 1));
       for (uint16_t i = 0; i < rc->n_runs; i++) {
-        PutU16(out, rc->runs[i].start);
-        PutU16(out, rc->runs[i].length);
+        w->WriteU16(rc->runs[i].start);
+        w->WriteU16(rc->runs[i].length);
       }
       break;
     }
   }
 }
 
-bool DecodeContainer(Reader* r, Container* out) {
+bool DecodeContainer(gemini::BinReader* r, Container* out) {
   uint8_t tag = 0;
-  if (!r->GetU8(&tag)) return false;
+  if (!r->ReadU8(&tag)) return false;
   if (tag == static_cast<uint8_t>(ContainerType::kArray)) {
     uint16_t cnt_m1 = 0;
-    if (!r->GetU16(&cnt_m1)) return false;
+    if (!r->ReadU16(&cnt_m1)) return false;
     uint32_t count = static_cast<uint32_t>(cnt_m1) + 1;
     if (count > kArrayMaxSize || r->Remaining() < count * 2) return false;
     std::vector<uint16_t> vals(count);
     for (uint32_t i = 0; i < count; i++) {
-      if (!r->GetU16(&vals[i])) return false;
+      if (!r->ReadU16(&vals[i])) return false;
       if (i > 0 && vals[i] <= vals[i - 1]) return false;  // Must be strictly sorted
     }
     *out = Container::MakeArrayFromSorted(vals.data(), count);
@@ -131,11 +60,11 @@ bool DecodeContainer(Reader* r, Container* out) {
   }
   if (tag == static_cast<uint8_t>(ContainerType::kBitset)) {
     uint16_t card_m1 = 0;
-    if (!r->GetU16(&card_m1)) return false;
+    if (!r->ReadU16(&card_m1)) return false;
     if (r->Remaining() < kBitsetWords * 8) return false;
     uint64_t words[kBitsetWords];
     for (size_t i = 0; i < kBitsetWords; i++) {
-      if (!r->GetU64(&words[i])) return false;
+      if (!r->ReadU64(&words[i])) return false;
     }
     uint32_t actual_card = BitsetPopcnt(words);
     if (actual_card == 0 || actual_card != static_cast<uint32_t>(card_m1) + 1) return false;
@@ -145,13 +74,13 @@ bool DecodeContainer(Reader* r, Container* out) {
   }
   if (tag == static_cast<uint8_t>(ContainerType::kRun)) {
     uint16_t n_runs_m1 = 0;
-    if (!r->GetU16(&n_runs_m1)) return false;
+    if (!r->ReadU16(&n_runs_m1)) return false;
     uint32_t n_runs = static_cast<uint32_t>(n_runs_m1) + 1;
     if (n_runs > 32768 || r->Remaining() < n_runs * 4) return false;
     std::vector<Run16> runs(n_runs);
     uint32_t card = 0;
     for (uint32_t i = 0; i < n_runs; i++) {
-      if (!r->GetU16(&runs[i].start) || !r->GetU16(&runs[i].length)) return false;
+      if (!r->ReadU16(&runs[i].start) || !r->ReadU16(&runs[i].length)) return false;
       if (runs[i].End() > 65535) return false;
       if (i > 0 && runs[i].start <= runs[i - 1].End() + 1) return false;
       card += runs[i].Card();
@@ -163,12 +92,12 @@ bool DecodeContainer(Reader* r, Container* out) {
   return false;
 }
 
-void EncodeShard(std::string* out, uint32_t high32, const Roaring32& shard) {
-  PutU32(out, high32);
-  PutU32(out, shard.NumContainers());
+void EncodeShard(gemini::BinWriter* w, uint32_t high32, const Roaring32& shard) {
+  w->WriteU32(high32);
+  w->WriteU32(shard.NumContainers());
   for (uint32_t i = 0; i < shard.NumContainers(); i++) {
-    PutU16(out, shard.KeyAt(i));
-    EncodeContainer(out, shard.ContainerAt(i));
+    w->WriteU16(shard.KeyAt(i));
+    EncodeContainer(w, shard.ContainerAt(i));
   }
 }
 
@@ -188,34 +117,35 @@ size_t EstimateContainerEncodedBytes(const Container& c) {
 
 bool EncodeBitmapHeader(std::string* out, uint64_t num_shards) {
   if (!out || num_shards > kMaxBitmapShards) return false;
-  PutU32(out, kBitmapWireMagic);
+  gemini::BinWriter w(out);
+  w.WriteU32(kBitmapWireMagic);
   if (num_shards <= UINT32_MAX) {
-    PutU8(out, kBitmapWireVersion);
-    PutU32(out, static_cast<uint32_t>(num_shards));
+    w.WriteU8(kBitmapWireVersion);
+    w.WriteU32(static_cast<uint32_t>(num_shards));
   } else {
-    PutU8(out, kBitmapWireVersionV2);
-    PutU64(out, num_shards);
+    w.WriteU8(kBitmapWireVersionV2);
+    w.WriteU64(num_shards);
   }
   return true;
 }
 
 bool DecodeBitmapHeader(const char* data, size_t len, uint8_t* out_ver,
                         uint64_t* out_num_shards, size_t* out_header_bytes) {
-  Reader r(data, len);
+  gemini::BinReader r(data, len);
   uint32_t magic = 0;
   uint8_t ver = 0;
-  if (!r.GetU32(&magic) || magic != kBitmapWireMagic) return false;
-  if (!r.GetU8(&ver)) return false;
+  if (!r.ReadU32(&magic) || magic != kBitmapWireMagic) return false;
+  if (!r.ReadU8(&ver)) return false;
 
   uint64_t num_shards = 0;
   size_t header_bytes = 0;
   if (ver == kBitmapWireVersion) {
     uint32_t ns32 = 0;
-    if (!r.GetU32(&ns32)) return false;
+    if (!r.ReadU32(&ns32)) return false;
     num_shards = ns32;
     header_bytes = 9;
   } else if (ver == kBitmapWireVersionV2) {
-    if (!r.GetU64(&num_shards)) return false;
+    if (!r.ReadU64(&num_shards)) return false;
     if (num_shards > kMaxBitmapShards) return false;
     header_bytes = 13;
   } else {
@@ -232,11 +162,12 @@ std::string EncodeBitmap(const RoaringBitmap& bm) {
   std::string out;
   uint64_t num_shards = ComputeTotalShardCount(!bm.LowShard().Empty(), bm.HighShardCount());
   EncodeBitmapHeader(&out, num_shards);
+  gemini::BinWriter w(&out);
   if (!bm.LowShard().Empty()) {
-    EncodeShard(&out, 0, bm.LowShard());
+    EncodeShard(&w, 0, bm.LowShard());
   }
   for (uint32_t i = 0; i < bm.HighShardCount(); i++) {
-    EncodeShard(&out, bm.HighShardAt(i).high32, *bm.HighShardAt(i).shard);
+    EncodeShard(&w, bm.HighShardAt(i).high32, *bm.HighShardAt(i).shard);
   }
   return out;
 }
@@ -247,7 +178,7 @@ RoaringBitmap* DecodeBitmap(const char* data, size_t len) {
   size_t header_bytes = 0;
   if (!DecodeBitmapHeader(data, len, &ver, &num_shards, &header_bytes)) return nullptr;
 
-  Reader r(data + header_bytes, len - header_bytes);
+  gemini::BinReader r(data + header_bytes, len - header_bytes);
   // Minimum valid encoded shard: high32(4) + n_containers(4) + key16(2) +
   // tag(1) + cnt_m1(2) + 1*uint16(2) = 15 bytes.
   constexpr size_t kMinEncodedShardBytes = 15;
@@ -261,7 +192,7 @@ RoaringBitmap* DecodeBitmap(const char* data, size_t len) {
   for (uint64_t s = 0; s < num_shards; s++) {
     uint32_t high32 = 0;
     uint32_t n_containers = 0;
-    if (!r.GetU32(&high32) || !r.GetU32(&n_containers)) {
+    if (!r.ReadU32(&high32) || !r.ReadU32(&n_containers)) {
       DestroyBitmap(bm);
       return nullptr;
     }
@@ -279,7 +210,7 @@ RoaringBitmap* DecodeBitmap(const char* data, size_t len) {
     uint16_t prev_key = 0;
     for (uint32_t c = 0; c < n_containers; c++) {
       uint16_t key16 = 0;
-      if (!r.GetU16(&key16)) {
+      if (!r.ReadU16(&key16)) {
         DestroyBitmap(bm);
         return nullptr;
       }
@@ -315,11 +246,12 @@ void EncodeBitmapChunksStream(const RoaringBitmap& bm, size_t max_chunk_bytes,
   if (max_chunk_bytes < 16384) max_chunk_bytes = 16384;
 
   std::string cur;
+  gemini::BinWriter w(&cur);
   auto reset_chunk = [&](bool reset_flag) {
     cur.clear();
-    PutU32(&cur, kBitmapWireMagic);
-    PutU8(&cur, kBitmapWireVersion);
-    PutU8(&cur, reset_flag ? kChunkFlagReset : 0);
+    w.WriteU32(kBitmapWireMagic);
+    w.WriteU8(kBitmapWireVersion);
+    w.WriteU8(reset_flag ? kChunkFlagReset : 0);
   };
 
   reset_chunk(true);
@@ -336,9 +268,9 @@ void EncodeBitmapChunksStream(const RoaringBitmap& bm, size_t max_chunk_bytes,
         reset_chunk(false);
         has_records = false;
       }
-      PutU32(&cur, high32);
-      PutU16(&cur, shard.KeyAt(i));
-      EncodeContainer(&cur, c);
+      w.WriteU32(high32);
+      w.WriteU16(shard.KeyAt(i));
+      EncodeContainer(&w, c);
       has_records = true;
     }
   };
@@ -367,20 +299,20 @@ bool DecodeBitmapChunk(const char* data, size_t len, DecodedBitmapChunk* out) {
   out->reset = false;
   out->records.clear();
 
-  Reader r(data, len);
+  gemini::BinReader r(data, len);
   uint32_t magic = 0;
   uint8_t ver = 0;
   uint8_t flags = 0;
-  if (!r.GetU32(&magic) || magic != kBitmapWireMagic) return false;
-  if (!r.GetU8(&ver) || ver != kBitmapWireVersion) return false;
-  if (!r.GetU8(&flags)) return false;
+  if (!r.ReadU32(&magic) || magic != kBitmapWireMagic) return false;
+  if (!r.ReadU8(&ver) || ver != kBitmapWireVersion) return false;
+  if (!r.ReadU8(&flags)) return false;
   if ((flags & ~kChunkFlagReset) != 0) return false;
 
   std::vector<DecodedBitmapChunkRecord> records;
   while (!r.AtEnd()) {
     uint32_t high32 = 0;
     uint16_t key16 = 0;
-    if (!r.GetU32(&high32) || !r.GetU16(&key16)) return false;
+    if (!r.ReadU32(&high32) || !r.ReadU16(&key16)) return false;
     Container c;
     if (!DecodeContainer(&r, &c)) return false;
     records.push_back(DecodedBitmapChunkRecord{high32, key16, std::move(c)});

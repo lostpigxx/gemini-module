@@ -6,7 +6,7 @@
 
 #include "q_codec.h"
 #include "q_engine.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 namespace gemini_queue {
 

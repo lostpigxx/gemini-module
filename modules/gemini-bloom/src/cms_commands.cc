@@ -3,7 +3,7 @@
 #include "cms_rdb.h"
 #include "cms_sketch.h"
 #include "bloom_filter.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <climits>
 #include <cmath>

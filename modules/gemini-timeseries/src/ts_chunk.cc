@@ -6,7 +6,7 @@
 #include <limits>
 #include <new>
 
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 namespace gemini_ts {
 

@@ -5,7 +5,7 @@
 #include <cstring>
 #include <limits>
 
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 namespace gemini_ts {
 

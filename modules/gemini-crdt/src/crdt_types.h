@@ -4,7 +4,17 @@
 #include <cstdint>
 #include <string_view>
 
+#include "gemini_alloc.h"
+
 namespace gemini_crdt {
+
+using gemini::kRmMaxAlign;
+using gemini::RmAllocator;
+using gemini::RmMap;
+using gemini::RmSet;
+using gemini::RmSmallVec;
+using gemini::RmString;
+using gemini::RmVector;
 
 // Signed 128-bit integer used for counter sums (GCC/Clang extension).
 __extension__ typedef __int128 Int128;

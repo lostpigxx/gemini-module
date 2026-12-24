@@ -5,7 +5,7 @@
 
 #include "rl_codec.h"
 #include "rl_engine.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 namespace gemini_ratelimit {
 
@@ -63,7 +63,7 @@ void* RdbLoadRateLimit(ValkeyModuleIO* rdb, int encver) {
   }
   auto* lim = new (raw) QuotaLimiter();
   const LimiterLimits* client_limits = nullptr;
-#ifndef REDIS_RATELIMIT_TESTING
+#ifndef GEMINI_TESTING
   // RDB callbacks have no calling client. Replica RESTOREs arrive here
   // without REPLICATED, so use the server role when replaying a primary.
   const auto flags = ValkeyModule_GetContextFlags(nullptr);

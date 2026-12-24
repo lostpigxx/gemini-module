@@ -44,7 +44,7 @@ double BitmapJaccard(const RoaringBitmap& a, const RoaringBitmap& b);
 // Helper to free a RoaringBitmap* allocated via RMAlloc.
 void DestroyBitmap(RoaringBitmap* bm);
 
-#ifdef REDIS_BITMAP_TESTING
+#ifdef GEMINI_TESTING
 struct BitmapOpCardVisitStats {
   uint64_t lhs_shard_visits = 0;
   uint64_t lhs_container_visits = 0;

@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cstring>
 
+#include "gemini_binary.h"
+
 namespace gemini_ts {
 
 namespace {
 
-static constexpr uint8_t kCodecMagic[4] = {'G', 'M', 'T', 'S'};
+static constexpr char kCodecMagic[4] = {'G', 'M', 'T', 'S'};
 static constexpr uint8_t kCodecVersionV1 = 1;
 static constexpr uint8_t kCodecVersion = 2;
 static constexpr uint8_t kKindHeader = 0;
@@ -16,76 +18,45 @@ static constexpr uint8_t kKindMetaAppend = 2;
 static constexpr uint8_t kKindFragment = 3;
 static constexpr size_t kFragmentHeaderBytes = 6 + 4 + 4;  // prefix, total, offset
 
-void WriteU8(std::string* out, uint8_t v) { out->push_back(static_cast<char>(v)); }
-
-void WriteU32(std::string* out, uint32_t v) {
-  char buf[4];
-  std::memcpy(buf, &v, 4);
-  out->append(buf, 4);
+void WriteHeaderPrefix(gemini::BinWriter* w, uint8_t kind) {
+  w->WriteRaw(kCodecMagic, 4);
+  w->WriteU8(kCodecVersion);
+  w->WriteU8(kind);
 }
 
-void WriteU64(std::string* out, uint64_t v) {
-  char buf[8];
-  std::memcpy(buf, &v, 8);
-  out->append(buf, 8);
+void SerializeBucketAccumulator(gemini::BinWriter* w, const BucketAccumulator& b) {
+  w->WriteI64(b.bucket_start);
+  w->WriteI64(b.bucket_end);
+  w->WriteI64(b.first_ts);
+  w->WriteI64(b.last_ts);
+  w->WriteDouble(b.first_val);
+  w->WriteDouble(b.last_val);
+  w->WriteDouble(b.min_val);
+  w->WriteDouble(b.max_val);
+  w->WriteDouble(b.sum);
+  w->WriteDouble(b.mean);
+  w->WriteDouble(b.m2);
+  w->WriteDouble(b.m2_scale);
+  w->WriteDouble(b.twa_area);
+  w->WriteI64(b.twa_start_ts);
+  w->WriteI64(b.twa_end_ts);
+  w->WriteU64(b.count);
+  w->WriteU8(b.has_nan ? 1 : 0);
 }
 
-void WriteI64(std::string* out, int64_t v) {
-  char buf[8];
-  std::memcpy(buf, &v, 8);
-  out->append(buf, 8);
-}
-
-void WriteDouble(std::string* out, double v) {
-  char buf[8];
-  std::memcpy(buf, &v, 8);
-  out->append(buf, 8);
-}
-
-void WriteString(std::string* out, const std::string& s) {
-  WriteU32(out, static_cast<uint32_t>(s.size()));
-  out->append(s.data(), s.size());
-}
-
-void WriteHeaderPrefix(std::string* out, uint8_t kind) {
-  out->append(reinterpret_cast<const char*>(kCodecMagic), 4);
-  WriteU8(out, kCodecVersion);
-  WriteU8(out, kind);
-}
-
-void SerializeBucketAccumulator(std::string* out, const BucketAccumulator& b) {
-  WriteI64(out, b.bucket_start);
-  WriteI64(out, b.bucket_end);
-  WriteI64(out, b.first_ts);
-  WriteI64(out, b.last_ts);
-  WriteDouble(out, b.first_val);
-  WriteDouble(out, b.last_val);
-  WriteDouble(out, b.min_val);
-  WriteDouble(out, b.max_val);
-  WriteDouble(out, b.sum);
-  WriteDouble(out, b.mean);
-  WriteDouble(out, b.m2);
-  WriteDouble(out, b.m2_scale);
-  WriteDouble(out, b.twa_area);
-  WriteI64(out, b.twa_start_ts);
-  WriteI64(out, b.twa_end_ts);
-  WriteU64(out, b.count);
-  WriteU8(out, b.has_nan ? 1 : 0);
-}
-
-void SerializeRule(std::string* out, const CompactionRule& r) {
-  WriteString(out, r.dest_key);
-  WriteU8(out, static_cast<uint8_t>(r.agg_type));
-  WriteI64(out, r.bucket_duration);
-  WriteI64(out, r.align_ts);
-  WriteU8(out, r.has_open_bucket ? 1 : 0);
+void SerializeRule(gemini::BinWriter* w, const CompactionRule& r) {
+  w->WriteBytes(r.dest_key);
+  w->WriteU8(static_cast<uint8_t>(r.agg_type));
+  w->WriteI64(r.bucket_duration);
+  w->WriteI64(r.align_ts);
+  w->WriteU8(r.has_open_bucket ? 1 : 0);
   if (r.has_open_bucket) {
-    SerializeBucketAccumulator(out, r.open_bucket);
+    SerializeBucketAccumulator(w, r.open_bucket);
   }
-  WriteU8(out, r.has_prev_bucket_last ? 1 : 0);
+  w->WriteU8(r.has_prev_bucket_last ? 1 : 0);
   if (r.has_prev_bucket_last) {
-    WriteI64(out, r.prev_bucket_last.ts);
-    WriteDouble(out, r.prev_bucket_last.val);
+    w->WriteI64(r.prev_bucket_last.ts);
+    w->WriteDouble(r.prev_bucket_last.val);
   }
 }
 
@@ -106,91 +77,29 @@ size_t SerializedChunkBytes(const TsChunk* c) {
   return 1 + 4 + 4 + 4 + static_cast<size_t>(c->Count()) * sizeof(Sample);
 }
 
-void SerializeSingleChunk(std::string* out, const TsChunk* c) {
-  WriteU8(out, static_cast<uint8_t>(c->Encoding()));
-  WriteU32(out, c->MaxBytes());
-  WriteU32(out, c->Count());
+void SerializeSingleChunk(gemini::BinWriter* w, const TsChunk* c) {
+  w->WriteU8(static_cast<uint8_t>(c->Encoding()));
+  w->WriteU32(c->MaxBytes());
+  w->WriteU32(c->Count());
   if (c->Encoding() == ChunkEncoding::kCompressed) {
     const auto& gs = c->GorillaState();
-    WriteU32(out, gs.bit_pos);
+    w->WriteU32(gs.bit_pos);
     uint32_t used = gs.UsedBytes();
-    WriteU32(out, used);
+    w->WriteU32(used);
     if (used > 0) {
-      out->append(reinterpret_cast<const char*>(gs.data), used);
+      w->WriteRaw(gs.data, used);
     }
   } else {
     const Sample* raw = c->UncompressedData();
     uint32_t bytes = c->Count() * static_cast<uint32_t>(sizeof(Sample));
-    WriteU32(out, bytes);
+    w->WriteU32(bytes);
     if (bytes > 0) {
-      out->append(reinterpret_cast<const char*>(raw), bytes);
+      w->WriteRaw(raw, bytes);
     }
   }
 }
 
-class BufReader {
- public:
-  BufReader(const uint8_t* data, size_t len) : data_(data), len_(len) {}
-
-  bool ReadU8(uint8_t* out) {
-    if (pos_ + 1 > len_) return false;
-    *out = data_[pos_++];
-    return true;
-  }
-
-  bool ReadU32(uint32_t* out) {
-    if (pos_ + 4 > len_) return false;
-    std::memcpy(out, data_ + pos_, 4);
-    pos_ += 4;
-    return true;
-  }
-
-  bool ReadU64(uint64_t* out) {
-    if (pos_ + 8 > len_) return false;
-    std::memcpy(out, data_ + pos_, 8);
-    pos_ += 8;
-    return true;
-  }
-
-  bool ReadI64(int64_t* out) {
-    if (pos_ + 8 > len_) return false;
-    std::memcpy(out, data_ + pos_, 8);
-    pos_ += 8;
-    return true;
-  }
-
-  bool ReadDouble(double* out) {
-    if (pos_ + 8 > len_) return false;
-    std::memcpy(out, data_ + pos_, 8);
-    pos_ += 8;
-    return true;
-  }
-
-  bool ReadString(std::string* out) {
-    uint32_t n = 0;
-    if (!ReadU32(&n) || pos_ + n > len_) return false;
-    out->assign(reinterpret_cast<const char*>(data_ + pos_), n);
-    pos_ += n;
-    return true;
-  }
-
-  bool ReadBytes(size_t n, const uint8_t** out_ptr) {
-    if (pos_ + n > len_) return false;
-    *out_ptr = data_ + pos_;
-    pos_ += n;
-    return true;
-  }
-
-  size_t Remaining() const { return len_ - pos_; }
-  bool AtEnd() const { return pos_ == len_; }
-
- private:
-  const uint8_t* data_;
-  size_t len_;
-  size_t pos_ = 0;
-};
-
-bool DeserializeBucketAccumulator(BufReader* br, uint8_t ver, BucketAccumulator* b) {
+bool DeserializeBucketAccumulator(gemini::BinReader* br, uint8_t ver, BucketAccumulator* b) {
   uint8_t has_nan = 0;
   if (!br->ReadI64(&b->bucket_start) || !br->ReadI64(&b->bucket_end) || !br->ReadI64(&b->first_ts) ||
       !br->ReadI64(&b->last_ts) || !br->ReadDouble(&b->first_val) || !br->ReadDouble(&b->last_val) ||
@@ -215,9 +124,9 @@ bool DeserializeBucketAccumulator(BufReader* br, uint8_t ver, BucketAccumulator*
   return true;
 }
 
-bool DeserializeRule(BufReader* br, uint8_t ver, CompactionRule* r) {
+bool DeserializeRule(gemini::BinReader* br, uint8_t ver, CompactionRule* r) {
   uint8_t agg_u8 = 0, has_open = 0;
-  if (!br->ReadString(&r->dest_key) || !br->ReadU8(&agg_u8) || !br->ReadI64(&r->bucket_duration) ||
+  if (!br->ReadLengthPrefixed(&r->dest_key) || !br->ReadU8(&agg_u8) || !br->ReadI64(&r->bucket_duration) ||
       !br->ReadI64(&r->align_ts) || !br->ReadU8(&has_open)) {
     return false;
   }
@@ -240,7 +149,7 @@ bool DeserializeRule(BufReader* br, uint8_t ver, CompactionRule* r) {
   return true;
 }
 
-bool ApplyData(BufReader br, uint32_t n_chunks, TimeSeries* ts) {
+bool ApplyData(gemini::BinReader br, uint32_t n_chunks, TimeSeries* ts) {
   // Each chunk needs at least 1 (enc) + 4 (max) + 4 (cnt) + 4 (len) bytes.
   if (n_chunks > br.Remaining() / 13 || n_chunks > kMaxSeriesChunks - ts->ChunkCount()) return false;
   std::vector<TsChunk*> staged;
@@ -264,25 +173,26 @@ bool ApplyData(BufReader br, uint32_t n_chunks, TimeSeries* ts) {
     TsChunk* chunk = nullptr;
     if (enc_u8 == static_cast<uint8_t>(ChunkEncoding::kCompressed)) {
       uint32_t bit_pos = 0, byte_len = 0;
-      const uint8_t* ptr = nullptr;
+      std::string_view raw;
       if (!br.ReadU32(&bit_pos) || !br.ReadU32(&byte_len) || byte_len > kMaxChunkSizeBytes * 2 ||
           static_cast<uint64_t>(bit_pos) > static_cast<uint64_t>(byte_len) * 8ULL ||
-          !br.ReadBytes(byte_len, &ptr)) {
+          !br.ReadRaw(byte_len, &raw)) {
         cleanup();
         return false;
       }
-      chunk = TsChunk::RestoreCompressed(max_bytes, ptr, byte_len, bit_pos, count);
+      chunk = TsChunk::RestoreCompressed(max_bytes, reinterpret_cast<const uint8_t*>(raw.data()), byte_len, bit_pos,
+                                         count);
     } else if (enc_u8 == static_cast<uint8_t>(ChunkEncoding::kUncompressed)) {
       uint32_t byte_len = 0;
-      const uint8_t* ptr = nullptr;
+      std::string_view raw;
       if (!br.ReadU32(&byte_len) ||
           static_cast<uint64_t>(byte_len) != static_cast<uint64_t>(count) * sizeof(Sample) ||
-          byte_len > kMaxChunkSizeBytes * 2 || !br.ReadBytes(byte_len, &ptr)) {
+          byte_len > kMaxChunkSizeBytes * 2 || !br.ReadRaw(byte_len, &raw)) {
         cleanup();
         return false;
       }
       std::vector<Sample> tmp(count);
-      std::memcpy(tmp.data(), ptr, byte_len);
+      std::memcpy(tmp.data(), raw.data(), byte_len);
       chunk = TsChunk::RestoreUncompressed(max_bytes, tmp.data(), count);
     } else {
       cleanup();
@@ -319,18 +229,19 @@ void StreamTimeSeriesAofChunks(const TimeSeries& ts, size_t max_chunk_bytes, con
 
   std::string pkt;
   pkt.reserve(std::min<size_t>(max_chunk_bytes, 65536));
+  gemini::BinWriter w(&pkt);
 
   // Chunk 0: Metadata + SourceKey + as many Labels & Rules as fit within max_chunk_bytes.
-  WriteHeaderPrefix(&pkt, kKindHeader);
-  WriteU64(&pkt, ts.RetentionMs());
-  WriteU32(&pkt, ts.ChunkSizeBytes());
-  WriteU8(&pkt, static_cast<uint8_t>(ts.Encoding()));
-  WriteU8(&pkt, static_cast<uint8_t>(ts.GetDuplicatePolicy()));
-  WriteU64(&pkt, ts.IgnoreMaxTimeDiff());
-  WriteDouble(&pkt, ts.IgnoreMaxValDiff());
-  WriteU8(&pkt, ts.HasSourceKey() ? 1 : 0);
+  WriteHeaderPrefix(&w, kKindHeader);
+  w.WriteU64(ts.RetentionMs());
+  w.WriteU32(ts.ChunkSizeBytes());
+  w.WriteU8(static_cast<uint8_t>(ts.Encoding()));
+  w.WriteU8(static_cast<uint8_t>(ts.GetDuplicatePolicy()));
+  w.WriteU64(ts.IgnoreMaxTimeDiff());
+  w.WriteDouble(ts.IgnoreMaxValDiff());
+  w.WriteU8(ts.HasSourceKey() ? 1 : 0);
   if (ts.HasSourceKey()) {
-    WriteString(&pkt, ts.SourceKey());
+    w.WriteBytes(ts.SourceKey());
   }
 
   const auto& labels = ts.Labels();
@@ -361,22 +272,22 @@ void StreamTimeSeriesAofChunks(const TimeSeries& ts, size_t max_chunk_bytes, con
   }
 
   const bool hdr_has_more_meta = (label_idx < labels.size() || rule_idx < rules.size());
-  WriteU8(&pkt, hdr_has_more_meta ? 1 : 0);
-  WriteU32(&pkt, static_cast<uint32_t>(hdr_labels));
+  w.WriteU8(hdr_has_more_meta ? 1 : 0);
+  w.WriteU32(static_cast<uint32_t>(hdr_labels));
   for (size_t j = 0; j < hdr_labels; j++) {
-    WriteString(&pkt, labels[j].key);
-    WriteString(&pkt, labels[j].value);
+    w.WriteBytes(labels[j].key);
+    w.WriteBytes(labels[j].value);
   }
-  WriteU32(&pkt, static_cast<uint32_t>(hdr_rules));
+  w.WriteU32(static_cast<uint32_t>(hdr_rules));
   for (size_t j = 0; j < hdr_rules; j++) {
-    SerializeRule(&pkt, rules[j]);
+    SerializeRule(&w, rules[j]);
   }
   emit(pkt.data(), pkt.size());
 
   // Emit any remaining labels/rules via kKindMetaAppend packets bounded by max_chunk_bytes.
   while (label_idx < labels.size() || rule_idx < rules.size()) {
     pkt.clear();
-    WriteHeaderPrefix(&pkt, kKindMetaAppend);
+    WriteHeaderPrefix(&w, kKindMetaAppend);
     // Overhead: 6 (prefix) + 1 (has_more_meta) + 4 (n_labels) + 4 (n_rules) = 15
     size_t avail = max_chunk_bytes > 15 ? (max_chunk_bytes - 15) : 0;
     size_t batch_labels = 0;
@@ -405,15 +316,15 @@ void StreamTimeSeriesAofChunks(const TimeSeries& ts, size_t max_chunk_bytes, con
     }
 
     const bool more_meta = (li < labels.size() || ri < rules.size());
-    WriteU8(&pkt, more_meta ? 1 : 0);
-    WriteU32(&pkt, static_cast<uint32_t>(batch_labels));
+    w.WriteU8(more_meta ? 1 : 0);
+    w.WriteU32(static_cast<uint32_t>(batch_labels));
     for (size_t j = 0; j < batch_labels; j++) {
-      WriteString(&pkt, labels[label_idx + j].key);
-      WriteString(&pkt, labels[label_idx + j].value);
+      w.WriteBytes(labels[label_idx + j].key);
+      w.WriteBytes(labels[label_idx + j].value);
     }
-    WriteU32(&pkt, static_cast<uint32_t>(batch_rules));
+    w.WriteU32(static_cast<uint32_t>(batch_rules));
     for (size_t j = 0; j < batch_rules; j++) {
-      SerializeRule(&pkt, rules[rule_idx + j]);
+      SerializeRule(&w, rules[rule_idx + j]);
     }
     label_idx = li;
     rule_idx = ri;
@@ -426,21 +337,25 @@ void StreamTimeSeriesAofChunks(const TimeSeries& ts, size_t max_chunk_bytes, con
   uint32_t packed = 0;
   auto flush_data_pkt = [&]() {
     if (packed == 0) return;
-    // Patch packed count at byte offset 6 (right after 6-byte header prefix).
-    std::memcpy(&pkt[6], &packed, sizeof(packed));
+    // Patch packed count (little-endian u32) at byte offset 6 (right after 6-byte header prefix).
+    pkt[6] = static_cast<char>(packed & 0xFFU);
+    pkt[7] = static_cast<char>((packed >> 8) & 0xFFU);
+    pkt[8] = static_cast<char>((packed >> 16) & 0xFFU);
+    pkt[9] = static_cast<char>((packed >> 24) & 0xFFU);
     emit(pkt.data(), pkt.size());
     pkt.clear();
     packed = 0;
   };
   auto begin_data_pkt = [&]() {
     pkt.clear();
-    WriteHeaderPrefix(&pkt, kKindData);
-    WriteU32(&pkt, 0);  // placeholder for packed count
+    WriteHeaderPrefix(&w, kKindData);
+    w.WriteU32(0);  // placeholder for packed count
     packed = 0;
   };
 
   constexpr size_t kDataPktHeader = 10;  // 6 prefix + 4 count
   std::string serialized;
+  gemini::BinWriter sw(&serialized);
 
   for (size_t i = 0; i < ts.ChunkCount(); i++) {
     const TsChunk* c = ts.ChunkAt(i);
@@ -451,7 +366,7 @@ void StreamTimeSeriesAofChunks(const TimeSeries& ts, size_t max_chunk_bytes, con
         flush_data_pkt();
       }
       if (packed == 0) begin_data_pkt();
-      SerializeSingleChunk(&pkt, c);
+      SerializeSingleChunk(&w, c);
       packed++;
       continue;
     }
@@ -460,14 +375,14 @@ void StreamTimeSeriesAofChunks(const TimeSeries& ts, size_t max_chunk_bytes, con
     // changes floating-point reduction order and eviction after an AOF restart.
     flush_data_pkt();
     serialized.clear();
-    SerializeSingleChunk(&serialized, c);
+    SerializeSingleChunk(&sw, c);
     for (size_t pos = 0; pos < serialized.size();) {
       const size_t take = std::min(max_chunk_bytes - kFragmentHeaderBytes, serialized.size() - pos);
       pkt.clear();
-      WriteHeaderPrefix(&pkt, kKindFragment);
-      WriteU32(&pkt, static_cast<uint32_t>(serialized.size()));
-      WriteU32(&pkt, static_cast<uint32_t>(pos));
-      pkt.append(serialized, pos, take);
+      WriteHeaderPrefix(&w, kKindFragment);
+      w.WriteU32(static_cast<uint32_t>(serialized.size()));
+      w.WriteU32(static_cast<uint32_t>(pos));
+      w.WriteRaw(serialized.data() + pos, take);
       emit(pkt.data(), pkt.size());
       pos += take;
     }
@@ -486,9 +401,10 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
                              bool* out_meta_complete) {
   if (out_meta_complete) *out_meta_complete = true;
   if (!data || len < 6 || !ts_ptr) return false;
-  if (std::memcmp(data, kCodecMagic, 4) != 0) return false;
 
-  BufReader br(data + 4, len - 4);
+  gemini::BinReader br(data, len);
+  if (!br.MatchMagic(kCodecMagic, 4)) return false;
+
   uint8_t ver = 0, kind = 0;
   if (!br.ReadU8(&ver) || !br.ReadU8(&kind) || (ver != kCodecVersionV1 && ver != kCodecVersion)) return false;
 
@@ -507,12 +423,12 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
       uint8_t has_src = 0;
       if (!br.ReadU8(&has_src) || has_src > 1) return false;
       has_source_key = (has_src != 0);
-      if (has_source_key && !br.ReadString(&source_key)) return false;
+      if (has_source_key && !br.ReadLengthPrefixed(&source_key)) return false;
       uint8_t more = 0;
       if (!br.ReadU8(&more) || more > 1) return false;
       has_more_meta = (more != 0);
     } else {
-      if (!br.ReadString(&source_key)) return false;
+      if (!br.ReadLengthPrefixed(&source_key)) return false;
       has_source_key = !source_key.empty();
     }
     if (opts.chunk_size_bytes < kMinChunkSizeBytes || opts.chunk_size_bytes > kMaxChunkSizeBytes) return false;
@@ -525,7 +441,7 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
     if (!br.ReadU32(&n_labels) || n_labels > br.Remaining() / 8) return false;
     for (uint32_t i = 0; i < n_labels; i++) {
       Label l;
-      if (!br.ReadString(&l.key) || !br.ReadString(&l.value)) return false;
+      if (!br.ReadLengthPrefixed(&l.key) || !br.ReadLengthPrefixed(&l.value)) return false;
       opts.labels.push_back(std::move(l));
     }
 
@@ -559,7 +475,7 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
     std::vector<Label> extra_labels;
     for (uint32_t i = 0; i < n_labels; i++) {
       Label l;
-      if (!br.ReadString(&l.key) || !br.ReadString(&l.value)) return false;
+      if (!br.ReadLengthPrefixed(&l.key) || !br.ReadLengthPrefixed(&l.value)) return false;
       extra_labels.push_back(std::move(l));
     }
 
@@ -609,17 +525,17 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
         offset >= total || br.Remaining() == 0 || br.Remaining() > total - offset) return false;
     if (pending ? (pending->total != total || pending->bytes.size() != offset) : offset != 0) return false;
     const size_t count = br.Remaining();
-    const uint8_t* bytes = nullptr;
-    if (!br.ReadBytes(count, &bytes)) return false;
+    std::string_view raw;
+    if (!br.ReadRaw(count, &raw)) return false;
     if (!pending) {
-      if (count == total) return ApplyData(BufReader(bytes, count), 1, *ts_ptr);
+      if (count == total) return ApplyData(gemini::BinReader(raw), 1, *ts_ptr);
       pending = std::make_unique<TimeSeries::PendingChunk>();
       pending->total = total;
     }
-    pending->bytes.append(reinterpret_cast<const char*>(bytes), count);
+    pending->bytes.append(raw.data(), count);
     if (pending->bytes.size() < total) return true;
 
-    BufReader complete(reinterpret_cast<const uint8_t*>(pending->bytes.data()), total);
+    gemini::BinReader complete(pending->bytes.data(), total);
     if (!ApplyData(complete, 1, *ts_ptr)) {
       pending->bytes.resize(offset);
       return false;

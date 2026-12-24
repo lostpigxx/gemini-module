@@ -2,7 +2,7 @@
 #include "bloom_rdb.h"
 #include "cf_chain.h"
 #include "cuckoo_filter.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <cstring>
 

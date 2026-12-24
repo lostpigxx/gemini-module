@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 // Charge the actual allocation requests, including bucket rounding and
 // additional layers, only while a client command constructs a new value.

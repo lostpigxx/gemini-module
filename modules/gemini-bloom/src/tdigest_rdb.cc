@@ -2,7 +2,7 @@
 #include "bloom_rdb.h"
 #include "bloom_filter.h"
 #include "tdigest_sketch.h"
-#include "rm_alloc.h"
+#include "gemini_alloc.h"
 
 #include <algorithm>
 #include <cmath>

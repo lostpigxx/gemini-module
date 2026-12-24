@@ -6,10 +6,14 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "gemini_alloc.h"
 #include "graph_types.h"
-#include "rm_alloc.h"
 
 namespace gemini_graph {
+
+using gemini::RmAllocator;
+using gemini::RmString;
+using gemini::RmVector;
 
 enum class PropType : uint8_t {
   kNull = 0,

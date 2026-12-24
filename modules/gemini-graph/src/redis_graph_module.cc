@@ -8,36 +8,6 @@ extern "C" {
 
 using namespace gemini_graph;
 
-namespace {
-
-void OnFlushDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* data) {
-  if (subevent != VALKEYMODULE_SUBEVENT_FLUSHDB_START) return;
-  auto* fi = static_cast<ValkeyModuleFlushInfo*>(data);
-  ClearGraphChunkStaging(fi ? fi->dbnum : -1);
-}
-
-void OnSwapDbEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t /*subevent*/, void* data) {
-  auto* si = static_cast<ValkeyModuleSwapDbInfo*>(data);
-  if (si) {
-    SwapGraphChunkStaging(si->dbnum_first, si->dbnum_second);
-  }
-}
-
-void OnAtomicSlotMigrationEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/, uint64_t subevent, void* data) {
-  if (subevent != VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED &&
-      subevent != VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED) {
-    return;
-  }
-  const auto* info = static_cast<const ValkeyModuleAtomicSlotMigrationInfo*>(data);
-  if (info && info->version == 1 && info->slot_ranges && info->num_slot_ranges > 0) {
-    ClearGraphChunkStagingForSlotRanges(info->slot_ranges, info->num_slot_ranges);
-  } else {
-    ClearGraphChunkStagingForSlotRanges(nullptr, 0);
-  }
-}
-
-}  // namespace
-
 extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   if (ValkeyModule_Init(ctx, "GeminiGraph", GEMINI_MODULE_VERSION_NUM, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) {
     return VALKEYMODULE_ERR;
@@ -126,9 +96,7 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
     return VALKEYMODULE_ERR;
   }
 
-  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, OnFlushDbEvent);
-  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_SwapDB, OnSwapDbEvent);
-  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_AtomicSlotMigration, OnAtomicSlotMigrationEvent);
+  gemini::SubscribeChunkStagingEvents<GetGraphChunkStaging>(ctx);
 
   ValkeyModule_RegisterInfoFunc(ctx, [](ValkeyModuleInfoCtx* ictx, int /*for_crash_report*/) {
     const auto& m = GetGraphMetrics();
