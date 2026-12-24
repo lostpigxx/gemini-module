@@ -1,0 +1,28 @@
+# Code formatting rules matching CLAUDE.md conventions.
+Language: Cpp
+BasedOnStyle: Google
+Standard: c++20
+ColumnLimit: 120
+IndentWidth: 2
+TabWidth: 2
+UseTab: Never
+
+# Pointer and reference alignment attached to type: `int* ptr`, `const T& ref`.
+DerivePointerAlignment: false
+PointerAlignment: Left
+
+# Preserve existing include ordering (valkeymodule.h / VALKEYMODULE_API guards are order-sensitive).
+SortIncludes: Never
+IncludeBlocks: Preserve
+
+# Keep compact one-liners and C++20 style clean and readable.
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: true
+BreakBeforeBraces: Attach
+NamespaceIndentation: None
+AccessModifierOffset: -1
+ConstructorInitializerIndentWidth: 4
+ContinuationIndentWidth: 4
+PenaltyBreakBeforeFirstCallParameter: 1
+ReflowComments: false

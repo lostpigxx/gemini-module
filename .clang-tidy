@@ -1,0 +1,28 @@
+# High signal-to-noise bug detection for C++20 Valkey modules.
+# Focuses on real correctness hazards (use-after-move, narrowing/truncation,
+# lifetime/null dereference, implicit copies) without noisy style churn.
+Checks: >-
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  performance-for-range-copy,
+  performance-unnecessary-copy-initialization,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-branch-clone,
+  -bugprone-reserved-identifier,
+  -bugprone-unchecked-optional-access,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -clang-analyzer-deadcode.DeadStores
+
+HeaderFilterRegex: '(^|/)(include/[^/]+\.h|modules/.+\.h)$'
+WarningsAsErrors: ''
+
+CheckOptions:
+  - key: bugprone-narrowing-conversions.PedanticMode
+    value: 'false'
+  - key: bugprone-narrowing-conversions.WarnOnIntegerNarrowingConversion
+    value: 'true'
+  - key: bugprone-narrowing-conversions.WarnOnFloatingPointNarrowingConversion
+    value: 'false'
+  - key: bugprone-narrowing-conversions.WarnOnEquivalentBitWidth
+    value: 'false'

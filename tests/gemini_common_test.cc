@@ -10,6 +10,7 @@
 #include "gemini_alloc.h"
 #include "gemini_binary.h"
 #include "gemini_chunk_staging.h"
+#include "gemini_fuzz_env.h"
 #include "gemini_str.h"
 
 namespace {
@@ -435,6 +436,58 @@ TEST(GeminiChunkStagingTest, ConflictCancelsStageEvenWhenPrecheckWouldFail) {
   EXPECT_EQ(tbl.FeedWithPrecheck({0, 7, "g", 0, 2, "CCCC", 1003}, precheck).status,
             gemini::ChunkStageStatus::kPrecheckFailed);
   EXPECT_EQ(tbl.Size(), 0u);
+}
+
+// ---------------------------------------------------------------------------
+// gemini_fuzz_env.h
+// ---------------------------------------------------------------------------
+
+TEST(GeminiFuzzEnvTest, ParseStrictU64) {
+  uint64_t val = 0;
+  EXPECT_TRUE(gemini::ParseStrictU64("0", val));
+  EXPECT_EQ(val, 0u);
+  EXPECT_TRUE(gemini::ParseStrictU64("42", val));
+  EXPECT_EQ(val, 42u);
+  EXPECT_TRUE(gemini::ParseStrictU64("18446744073709551615", val));
+  EXPECT_EQ(val, std::numeric_limits<uint64_t>::max());
+
+  EXPECT_FALSE(gemini::ParseStrictU64("", val));
+  EXPECT_FALSE(gemini::ParseStrictU64("typo", val));
+  EXPECT_FALSE(gemini::ParseStrictU64("-1", val));
+  EXPECT_FALSE(gemini::ParseStrictU64("+1", val));
+  EXPECT_FALSE(gemini::ParseStrictU64(" 10", val));
+  EXPECT_FALSE(gemini::ParseStrictU64("10 ", val));
+  EXPECT_FALSE(gemini::ParseStrictU64("10abc", val));
+  EXPECT_FALSE(gemini::ParseStrictU64("18446744073709551616", val));
+  EXPECT_FALSE(gemini::ParseStrictU64("99999999999999999999999999", val));
+}
+
+TEST(GeminiFuzzEnvTest, ReadEnvU64Validation) {
+  constexpr const char* kVar = "GEMINI_COMMON_TEST_FUZZ_U64";
+  unsetenv(kVar);
+
+  uint64_t out = 0;
+  std::string err;
+  EXPECT_TRUE(gemini::ReadEnvU64(kVar, 777, out, err, 1));
+  EXPECT_EQ(out, 777u);
+
+  setenv(kVar, "250", 1);
+  EXPECT_TRUE(gemini::ReadEnvU64(kVar, 777, out, err, 1));
+  EXPECT_EQ(out, 250u);
+
+  for (const char* bad : {"", "typo", "-1", "12x", "18446744073709551616", "0"}) {
+    setenv(kVar, bad, 1);
+    err.clear();
+    EXPECT_FALSE(gemini::ReadEnvU64(kVar, 777, out, err, 1)) << "bad=" << bad;
+    EXPECT_NE(err.find(kVar), std::string::npos) << "err=" << err;
+  }
+
+  // Zero is allowed when min_value == 0 (e.g. fuzz seed).
+  setenv(kVar, "0", 1);
+  EXPECT_TRUE(gemini::ReadEnvU64(kVar, 777, out, err, 0));
+  EXPECT_EQ(out, 0u);
+
+  unsetenv(kVar);
 }
 
 }  // namespace
