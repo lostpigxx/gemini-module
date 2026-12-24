@@ -55,23 +55,44 @@ if(ENABLE_STDLIB_HARDENING)
       GEMINI_USES_LIBCXX
     )
     if(GEMINI_USES_LIBCXX)
-      set(_saved_cmake_required_definitions "${CMAKE_REQUIRED_DEFINITIONS}")
-      set(CMAKE_REQUIRED_DEFINITIONS "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST")
       check_cxx_source_compiles(
         "#include <vector>
-         #if !defined(_LIBCPP_HARDENING_MODE_FAST) || _LIBCPP_HARDENING_MODE != _LIBCPP_HARDENING_MODE_FAST
+         #ifndef _LIBCPP_HARDENING_MODE_FAST
          #error unsupported
          #endif
          int main() { return 0; }"
-        GEMINI_LIBCXX_SUPPORTS_HARDENING_MODE
+        GEMINI_LIBCXX_HAS_HARDENING_MODE
       )
-      set(CMAKE_REQUIRED_DEFINITIONS "${_saved_cmake_required_definitions}")
-      if(GEMINI_LIBCXX_SUPPORTS_HARDENING_MODE)
-        add_compile_definitions(_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST)
-        message(STATUS "Standard library hardening enabled: _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST (libc++)")
+      if(GEMINI_LIBCXX_HAS_HARDENING_MODE)
+        check_cxx_source_compiles(
+          "#include <vector>
+           #if !defined(_LIBCPP_HARDENING_MODE) || !defined(_LIBCPP_HARDENING_MODE_NONE) || _LIBCPP_HARDENING_MODE == _LIBCPP_HARDENING_MODE_NONE
+           #error not already hardened
+           #endif
+           int main() { return 0; }"
+          GEMINI_LIBCXX_HARDENING_ALREADY_ENABLED
+        )
+        if(GEMINI_LIBCXX_HARDENING_ALREADY_ENABLED)
+          message(STATUS "Standard library hardening preserved: toolchain/flags already enable a libc++ hardening mode")
+        else()
+          add_compile_definitions(_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST)
+          message(STATUS "Standard library hardening enabled: _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST (libc++)")
+        endif()
       else()
-        add_compile_definitions(_LIBCPP_ENABLE_ASSERTIONS=1)
-        message(STATUS "Standard library hardening enabled: _LIBCPP_ENABLE_ASSERTIONS=1 (legacy libc++)")
+        set(_saved_cmake_required_definitions "${CMAKE_REQUIRED_DEFINITIONS}")
+        set(CMAKE_REQUIRED_DEFINITIONS "-D_LIBCPP_ENABLE_ASSERTIONS=1")
+        check_cxx_source_compiles(
+          "#include <vector>
+           int main() { return 0; }"
+          GEMINI_LIBCXX_SUPPORTS_LEGACY_ASSERTIONS
+        )
+        set(CMAKE_REQUIRED_DEFINITIONS "${_saved_cmake_required_definitions}")
+        if(GEMINI_LIBCXX_SUPPORTS_LEGACY_ASSERTIONS)
+          add_compile_definitions(_LIBCPP_ENABLE_ASSERTIONS=1)
+          message(STATUS "Standard library hardening enabled: _LIBCPP_ENABLE_ASSERTIONS=1 (legacy libc++)")
+        else()
+          message(WARNING "ENABLE_STDLIB_HARDENING=ON: libc++ hardening mode is not supported by this toolchain")
+        endif()
       endif()
     else()
       message(WARNING "ENABLE_STDLIB_HARDENING=ON: unrecognized C++ standard library; no hardening macro added")

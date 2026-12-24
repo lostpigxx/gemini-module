@@ -85,6 +85,7 @@ jobs:
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target all gemini_tests -j"$(nproc)"
+          bash ci/check_so_exports.sh build
           bash ci/run_ctest.sh build
 
       - name: Load ARM64 Release modules and verify RESP2, RESP3 and persistence
