@@ -9,13 +9,13 @@ extern "C" {
 #include "valkeymodule.h"
 }
 
+#include "gemini_fuzz_env.h"
 #include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <random>
 #include <string>
 #include <string_view>
@@ -34,12 +34,6 @@ class JsonFuzzEnv : public ::testing::Environment {
   void SetUp() override { InstallMockValkeyModuleIO(); }
 };
 auto* const g_json_fuzz_env [[maybe_unused]] = ::testing::AddGlobalTestEnvironment(new JsonFuzzEnv);
-
-uint64_t EnvU64(const char* name, uint64_t def) {
-  const char* v = std::getenv(name);
-  if (!v || !*v) return def;
-  return std::strtoull(v, nullptr, 10);
-}
 
 std::string MutateBytes(std::mt19937_64& rng, const std::vector<std::string>& corpus,
                         const std::vector<std::string_view>& tokens, size_t max_len) {
@@ -110,8 +104,11 @@ std::string MutateBytes(std::mt19937_64& rng, const std::vector<std::string>& co
 }
 
 TEST(JsonFuzzTest, JsonParseAndSerializeRoundTrip) {
-  const uint64_t seed = EnvU64("JSON_FUZZ_SEED", 0x4A534F4E5F504152ULL);
-  const uint64_t iters = EnvU64("JSON_FUZZ_ITERS", 3000);
+  uint64_t seed = 0;
+  uint64_t iters = 0;
+  std::string env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("JSON_FUZZ_SEED", 0x4A534F4E5F504152ULL, seed, env_err)) << env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("JSON_FUZZ_ITERS", 3000, iters, env_err, 1)) << env_err;
   std::mt19937_64 rng(seed);
 
   const std::vector<std::string> corpus = {
@@ -138,8 +135,24 @@ TEST(JsonFuzzTest, JsonParseAndSerializeRoundTrip) {
       R"([[[[[[[[[[0]]]]]]]]]])",
   };
   const std::vector<std::string_view> tokens = {
-      "{", "}", "[", "]", ":", ",", "\"", "\\", "\\u0000", "\\uD800", "\\uDC00", "null", "true", "false", "-", "e+",
-      "99999999999999999999", "\x00",
+      "{",
+      "}",
+      "[",
+      "]",
+      ":",
+      ",",
+      "\"",
+      "\\",
+      "\\u0000",
+      "\\uD800",
+      "\\uDC00",
+      "null",
+      "true",
+      "false",
+      "-",
+      "e+",
+      "99999999999999999999",
+      "\x00",
   };
 
   for (uint64_t i = 0; i < iters; ++i) {
@@ -150,19 +163,24 @@ TEST(JsonFuzzTest, JsonParseAndSerializeRoundTrip) {
       continue;
     }
 
-    // Any accepted JSON value must serialize cleanly and re-parse without crashing.
+    // Any accepted JSON value must serialize cleanly and preserve value equality across re-parse.
     std::string serialized = JsonSerialize(pr.value);
     ASSERT_FALSE(serialized.empty()) << "seed=" << seed << " iter=" << i;
     ParseResult re = JsonParse(serialized);
-    ASSERT_NE(re.value, nullptr) << "re-parse failed for serialized=" << serialized;
+    ASSERT_NE(re.value, nullptr) << "re-parse failed seed=" << seed << " iter=" << i << " serialized=" << serialized;
+    EXPECT_TRUE(pr.value->DeepEqual(re.value))
+        << "round-trip mismatch seed=" << seed << " iter=" << i << " serialized=" << serialized;
     JsonValue::Destroy(re.value);
     JsonValue::Destroy(pr.value);
   }
 }
 
 TEST(JsonFuzzTest, JsonPathParseAndEvaluate) {
-  const uint64_t seed = EnvU64("JSON_FUZZ_SEED", 0x4A534F4E5F504154ULL);
-  const uint64_t iters = EnvU64("JSON_FUZZ_ITERS", 2500);
+  uint64_t seed = 0;
+  uint64_t iters = 0;
+  std::string env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("JSON_FUZZ_SEED", 0x4A534F4E5F504154ULL, seed, env_err)) << env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("JSON_FUZZ_ITERS", 2500, iters, env_err, 1)) << env_err;
   std::mt19937_64 rng(seed);
 
   ParseResult doc_res = JsonParse(R"({
@@ -199,8 +217,37 @@ TEST(JsonFuzzTest, JsonPathParseAndEvaluate) {
       ".store.book[0].price",
   };
   const std::vector<std::string_view> tokens = {
-      "$", "@", "..", ".*", "[*]", "[?(", ")]", "[", "]", ":", ",", "&&", "||", "!", "==", "!=", "<=", ">=", "=~",
-      "match(", "search(", "length(", "count(", "'", "\"", "\\", "(", ")", "-1", "0", "999999999999",
+      "$",
+      "@",
+      "..",
+      ".*",
+      "[*]",
+      "[?(",
+      ")]",
+      "[",
+      "]",
+      ":",
+      ",",
+      "&&",
+      "||",
+      "!",
+      "==",
+      "!=",
+      "<=",
+      ">=",
+      "=~",
+      "match(",
+      "search(",
+      "length(",
+      "count(",
+      "'",
+      "\"",
+      "\\",
+      "(",
+      ")",
+      "-1",
+      "0",
+      "999999999999",
   };
 
   for (uint64_t i = 0; i < iters; ++i) {
@@ -223,8 +270,11 @@ TEST(JsonFuzzTest, JsonPathParseAndEvaluate) {
 }
 
 TEST(JsonFuzzTest, RdbLoadRejectsOrSafelyLoadsCorruptStreams) {
-  const uint64_t seed = EnvU64("JSON_FUZZ_SEED", 0x4A534F4E5F524442ULL);
-  const uint64_t iters = EnvU64("JSON_FUZZ_ITERS", 1500);
+  uint64_t seed = 0;
+  uint64_t iters = 0;
+  std::string env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("JSON_FUZZ_SEED", 0x4A534F4E5F524442ULL, seed, env_err)) << env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("JSON_FUZZ_ITERS", 1500, iters, env_err, 1)) << env_err;
   std::mt19937_64 rng(seed);
 
   std::vector<std::string> rdb_corpus;

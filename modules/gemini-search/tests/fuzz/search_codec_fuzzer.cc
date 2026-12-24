@@ -5,8 +5,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "cluster_codec.h"
+
+namespace {
+
+template <typename T, bool (*DecodeFn)(std::string_view, T&)>
+void FuzzDecodePayload(std::string_view payload) {
+  T out;
+  (void)DecodeFn(payload, out);
+}
+
+}  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   using namespace gemini_search;
@@ -26,38 +37,102 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   std::string payload(reinterpret_cast<const char*>(data + 1), size - 1);
 
   switch (selector % 32) {
-    case 0: { RpcErrorPayload o; (void)DecodeErrorPayload(payload, o); break; }
-    case 1: { RpcPingPayload o; (void)DecodePingPayload(payload, o); break; }
-    case 2: { RpcPongPayload o; (void)DecodePongPayload(payload, o); break; }
-    case 3: { RpcDdlRequest o; (void)DecodeDdlRequest(payload, o); break; }
-    case 4: { RpcDdlResponse o; (void)DecodeDdlResponse(payload, o); break; }
-    case 5: { SchemaIndexSnapshot o; (void)DecodeSchemaIndexSnapshot(payload, o); break; }
-    case 6: { RpcSchemaSyncRequest o; (void)DecodeSchemaSyncRequest(payload, o); break; }
-    case 7: { RpcSchemaSyncResponse o; (void)DecodeSchemaSyncResponse(payload, o); break; }
-    case 8: { RpcSearchPhase1Request o; (void)DecodeSearchPhase1Request(payload, o); break; }
-    case 9: { RpcSearchPhase1Response o; (void)DecodeSearchPhase1Response(payload, o); break; }
-    case 10: { RpcFetchDocsRequest o; (void)DecodeFetchDocsRequest(payload, o); break; }
-    case 11: { RpcFetchDocsResponse o; (void)DecodeFetchDocsResponse(payload, o); break; }
-    case 12: { RpcDfsTermStatsRequest o; (void)DecodeDfsTermStatsRequest(payload, o); break; }
-    case 13: { RpcDfsTermStatsResponse o; (void)DecodeDfsTermStatsResponse(payload, o); break; }
-    case 14: { RpcHybridPhase1Request o; (void)DecodeHybridPhase1Request(payload, o); break; }
-    case 15: { RpcHybridPhase1Response o; (void)DecodeHybridPhase1Response(payload, o); break; }
-    case 16: { RpcInfoStatsRequest o; (void)DecodeInfoStatsRequest(payload, o); break; }
-    case 17: { RpcInfoStatsResponse o; (void)DecodeInfoStatsResponse(payload, o); break; }
-    case 18: { RpcTagValsRequest o; (void)DecodeTagValsRequest(payload, o); break; }
-    case 19: { RpcTagValsResponse o; (void)DecodeTagValsResponse(payload, o); break; }
-    case 20: { RpcSpellCheckRequest o; (void)DecodeSpellCheckRequest(payload, o); break; }
-    case 21: { RpcSpellCheckResponse o; (void)DecodeSpellCheckResponse(payload, o); break; }
-    case 22: { RpcSuggestRequest o; (void)DecodeSuggestRequest(payload, o); break; }
-    case 23: { RpcSuggestResponse o; (void)DecodeSuggestResponse(payload, o); break; }
-    case 24: { RpcAggMapRequest o; (void)DecodeAggMapRequest(payload, o); break; }
-    case 25: { RpcAggMapResponse o; (void)DecodeAggMapResponse(payload, o); break; }
-    case 26: { RpcCursorRequest o; (void)DecodeCursorRequest(payload, o); break; }
-    case 27: { RpcCursorResponse o; (void)DecodeCursorResponse(payload, o); break; }
-    case 28: { RpcSlotSkipMembersRequest o; (void)DecodeSlotSkipMembersRequest(payload, o); break; }
-    case 29: { RpcSlotSkipMembersResponse o; (void)DecodeSlotSkipMembersResponse(payload, o); break; }
-    case 30: { RpcSlotSkipMembersAckRequest o; (void)DecodeSlotSkipMembersAckRequest(payload, o); break; }
-    case 31: { RpcSlotSkipMembersAckResponse o; (void)DecodeSlotSkipMembersAckResponse(payload, o); break; }
+    case 0:
+      FuzzDecodePayload<RpcErrorPayload, DecodeErrorPayload>(payload);
+      break;
+    case 1:
+      FuzzDecodePayload<RpcPingPayload, DecodePingPayload>(payload);
+      break;
+    case 2:
+      FuzzDecodePayload<RpcPongPayload, DecodePongPayload>(payload);
+      break;
+    case 3:
+      FuzzDecodePayload<RpcDdlRequest, DecodeDdlRequest>(payload);
+      break;
+    case 4:
+      FuzzDecodePayload<RpcDdlResponse, DecodeDdlResponse>(payload);
+      break;
+    case 5:
+      FuzzDecodePayload<SchemaIndexSnapshot, DecodeSchemaIndexSnapshot>(payload);
+      break;
+    case 6:
+      FuzzDecodePayload<RpcSchemaSyncRequest, DecodeSchemaSyncRequest>(payload);
+      break;
+    case 7:
+      FuzzDecodePayload<RpcSchemaSyncResponse, DecodeSchemaSyncResponse>(payload);
+      break;
+    case 8:
+      FuzzDecodePayload<RpcSearchPhase1Request, DecodeSearchPhase1Request>(payload);
+      break;
+    case 9:
+      FuzzDecodePayload<RpcSearchPhase1Response, DecodeSearchPhase1Response>(payload);
+      break;
+    case 10:
+      FuzzDecodePayload<RpcFetchDocsRequest, DecodeFetchDocsRequest>(payload);
+      break;
+    case 11:
+      FuzzDecodePayload<RpcFetchDocsResponse, DecodeFetchDocsResponse>(payload);
+      break;
+    case 12:
+      FuzzDecodePayload<RpcDfsTermStatsRequest, DecodeDfsTermStatsRequest>(payload);
+      break;
+    case 13:
+      FuzzDecodePayload<RpcDfsTermStatsResponse, DecodeDfsTermStatsResponse>(payload);
+      break;
+    case 14:
+      FuzzDecodePayload<RpcHybridPhase1Request, DecodeHybridPhase1Request>(payload);
+      break;
+    case 15:
+      FuzzDecodePayload<RpcHybridPhase1Response, DecodeHybridPhase1Response>(payload);
+      break;
+    case 16:
+      FuzzDecodePayload<RpcInfoStatsRequest, DecodeInfoStatsRequest>(payload);
+      break;
+    case 17:
+      FuzzDecodePayload<RpcInfoStatsResponse, DecodeInfoStatsResponse>(payload);
+      break;
+    case 18:
+      FuzzDecodePayload<RpcTagValsRequest, DecodeTagValsRequest>(payload);
+      break;
+    case 19:
+      FuzzDecodePayload<RpcTagValsResponse, DecodeTagValsResponse>(payload);
+      break;
+    case 20:
+      FuzzDecodePayload<RpcSpellCheckRequest, DecodeSpellCheckRequest>(payload);
+      break;
+    case 21:
+      FuzzDecodePayload<RpcSpellCheckResponse, DecodeSpellCheckResponse>(payload);
+      break;
+    case 22:
+      FuzzDecodePayload<RpcSuggestRequest, DecodeSuggestRequest>(payload);
+      break;
+    case 23:
+      FuzzDecodePayload<RpcSuggestResponse, DecodeSuggestResponse>(payload);
+      break;
+    case 24:
+      FuzzDecodePayload<RpcAggMapRequest, DecodeAggMapRequest>(payload);
+      break;
+    case 25:
+      FuzzDecodePayload<RpcAggMapResponse, DecodeAggMapResponse>(payload);
+      break;
+    case 26:
+      FuzzDecodePayload<RpcCursorRequest, DecodeCursorRequest>(payload);
+      break;
+    case 27:
+      FuzzDecodePayload<RpcCursorResponse, DecodeCursorResponse>(payload);
+      break;
+    case 28:
+      FuzzDecodePayload<RpcSlotSkipMembersRequest, DecodeSlotSkipMembersRequest>(payload);
+      break;
+    case 29:
+      FuzzDecodePayload<RpcSlotSkipMembersResponse, DecodeSlotSkipMembersResponse>(payload);
+      break;
+    case 30:
+      FuzzDecodePayload<RpcSlotSkipMembersAckRequest, DecodeSlotSkipMembersAckRequest>(payload);
+      break;
+    case 31:
+      FuzzDecodePayload<RpcSlotSkipMembersAckResponse, DecodeSlotSkipMembersAckResponse>(payload);
+      break;
   }
   return 0;
 }

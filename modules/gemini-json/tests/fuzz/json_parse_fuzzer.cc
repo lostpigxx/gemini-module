@@ -22,6 +22,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
   ParseResult reparsed = JsonParse(serialized);
   if (!reparsed.value) std::abort();
+  if (!pr.value->DeepEqual(reparsed.value)) std::abort();
 
   JsonValue::Destroy(reparsed.value);
   JsonValue::Destroy(pr.value);

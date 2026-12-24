@@ -1,7 +1,7 @@
 // Mutation fuzzing for gemini-search:
 //   - Query parser (all dialects, field filters, KNN, VECTOR_RANGE, GEOSHAPE, PARAMS)
 //   - Expression parser & evaluator (APPLY / FILTER)
-//   - Cluster RPC frame + Bus Hello + all 28 RPC payload decoders
+//   - Cluster RPC frame + Bus Hello + all 32 RPC payload decoders
 //   - Search RDB AUX decoder (AuxLoadSearch)
 // Override defaults with SEARCH_FUZZ_SEED / SEARCH_FUZZ_ITERS.
 
@@ -10,13 +10,13 @@ extern "C" {
 #include "valkeymodule.h"
 }
 
+#include "gemini_fuzz_env.h"
 #include "mock_valkeymodule_io.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <random>
 #include <string>
 #include <string_view>
@@ -41,10 +41,10 @@ class SearchFuzzEnv : public ::testing::Environment {
 };
 auto* const g_search_fuzz_env [[maybe_unused]] = ::testing::AddGlobalTestEnvironment(new SearchFuzzEnv);
 
-uint64_t EnvU64(const char* name, uint64_t def) {
-  const char* v = std::getenv(name);
-  if (!v || !*v) return def;
-  return std::strtoull(v, nullptr, 10);
+template <typename T, bool (*DecodeFn)(std::string_view, T&)>
+void FuzzDecodePayload(std::string_view payload) {
+  T out;
+  (void)DecodeFn(payload, out);
 }
 
 std::string MutateBytes(std::mt19937_64& rng, const std::vector<std::string>& corpus,
@@ -106,9 +106,51 @@ std::string MutateBytes(std::mt19937_64& rng, const std::vector<std::string>& co
   return s;
 }
 
+TEST(SearchFuzzTest, QueryParserDialectParamsMatrix) {
+  const std::unordered_map<std::string, std::string> params = {
+      {"q", "hello"},
+      {"lo", "10"},
+      {"hi", "200"},
+      {"blob", std::string(16, '\x01')},
+  };
+
+  for (int dialect = 1; dialect <= 4; ++dialect) {
+    for (bool with_params : {false, true}) {
+      QueryOptions qopts;
+      qopts.dialect = dialect;
+      if (with_params) qopts.params = &params;
+
+      {
+        ParsedQuery parsed;
+        std::string err;
+        EXPECT_TRUE(ParseQuery("@title:hello @price:[10 200]", parsed, err, qopts))
+            << "dialect=" << dialect << " with_params=" << with_params << " err=" << err;
+      }
+      {
+        ParsedQuery parsed;
+        std::string err;
+        bool ok = ParseQuery("@price:[$lo $hi]", parsed, err, qopts);
+        EXPECT_EQ(ok, with_params) << "dialect=" << dialect << " with_params=" << with_params << " err=" << err;
+        if (!with_params) {
+          EXPECT_FALSE(err.empty());
+        }
+      }
+      {
+        ParsedQuery parsed;
+        std::string err;
+        EXPECT_TRUE(ParseQuery("(*)=>[KNN 10 @vec $blob]", parsed, err, qopts))
+            << "dialect=" << dialect << " with_params=" << with_params << " err=" << err;
+      }
+    }
+  }
+}
+
 TEST(SearchFuzzTest, QueryParserAcrossDialects) {
-  const uint64_t seed = EnvU64("SEARCH_FUZZ_SEED", 0x535243485F515259ULL);
-  const uint64_t iters = EnvU64("SEARCH_FUZZ_ITERS", 3000);
+  uint64_t seed = 0;
+  uint64_t iters = 0;
+  std::string env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("SEARCH_FUZZ_SEED", 0x535243485F515259ULL, seed, env_err)) << env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("SEARCH_FUZZ_ITERS", 3000, iters, env_err, 1)) << env_err;
   std::mt19937_64 rng(seed);
 
   const std::vector<std::string> corpus = {
@@ -129,9 +171,38 @@ TEST(SearchFuzzTest, QueryParserAcrossDialects) {
       "@title:$q @price:[$lo $hi]",
   };
   const std::vector<std::string_view> tokens = {
-      "@", ":", "|", "-", "~", "(", ")", "[", "]", "{", "}", "\"", "\\", "*", "%", "$", "=>", "KNN", "VECTOR_RANGE",
-      "WITHIN", "CONTAINS", "INTERSECTS", "DISJOINT", "EF_RUNTIME", "AS", "+inf", "-inf", "ismissing(", "isempty(",
-      "km", "mi", "\x00",
+      "@",
+      ":",
+      "|",
+      "-",
+      "~",
+      "(",
+      ")",
+      "[",
+      "]",
+      "{",
+      "}",
+      "\"",
+      "\\",
+      "*",
+      "%",
+      "$",
+      "=>",
+      "KNN",
+      "VECTOR_RANGE",
+      "WITHIN",
+      "CONTAINS",
+      "INTERSECTS",
+      "DISJOINT",
+      "EF_RUNTIME",
+      "AS",
+      "+inf",
+      "-inf",
+      "ismissing(",
+      "isempty(",
+      "km",
+      "mi",
+      "\x00",
   };
 
   const std::unordered_map<std::string, std::string> params = {
@@ -148,14 +219,17 @@ TEST(SearchFuzzTest, QueryParserAcrossDialects) {
     std::string err;
     QueryOptions qopts;
     qopts.dialect = 1 + static_cast<int>(i % 4);
-    if (i % 2 == 0) qopts.params = &params;
+    if ((i / 4) % 2 == 0) qopts.params = &params;
     (void)ParseQuery(q, parsed, err, qopts);
   }
 }
 
 TEST(SearchFuzzTest, ExprParserAndEvaluator) {
-  const uint64_t seed = EnvU64("SEARCH_FUZZ_SEED", 0x535243485F455850ULL);
-  const uint64_t iters = EnvU64("SEARCH_FUZZ_ITERS", 2500);
+  uint64_t seed = 0;
+  uint64_t iters = 0;
+  std::string env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("SEARCH_FUZZ_SEED", 0x535243485F455850ULL, seed, env_err)) << env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("SEARCH_FUZZ_ITERS", 2500, iters, env_err, 1)) << env_err;
   std::mt19937_64 rng(seed);
 
   const std::vector<std::string> corpus = {
@@ -176,8 +250,36 @@ TEST(SearchFuzzTest, ExprParserAndEvaluator) {
       "pow(@a, @b)",
   };
   const std::vector<std::string_view> tokens = {
-      "@a", "@b", "@s", "+", "-", "*", "/", "%", "==", "!=", "<=", ">=", "&&", "||", "!", "(", ")", ",", "\"", "0",
-      "-1", "1e308", "sqrt(", "log(", "substr(", "format(", "if(", "geodistance(", "exists(", "replace(",
+      "@a",
+      "@b",
+      "@s",
+      "+",
+      "-",
+      "*",
+      "/",
+      "%",
+      "==",
+      "!=",
+      "<=",
+      ">=",
+      "&&",
+      "||",
+      "!",
+      "(",
+      ")",
+      ",",
+      "\"",
+      "0",
+      "-1",
+      "1e308",
+      "sqrt(",
+      "log(",
+      "substr(",
+      "format(",
+      "if(",
+      "geodistance(",
+      "exists(",
+      "replace(",
   };
 
   const ExprRow row = {
@@ -206,8 +308,11 @@ TEST(SearchFuzzTest, ExprParserAndEvaluator) {
 }
 
 TEST(SearchFuzzTest, ClusterRpcDecoders) {
-  const uint64_t seed = EnvU64("SEARCH_FUZZ_SEED", 0x535243485F525043ULL);
-  const uint64_t iters = EnvU64("SEARCH_FUZZ_ITERS", 3500);
+  uint64_t seed = 0;
+  uint64_t iters = 0;
+  std::string env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("SEARCH_FUZZ_SEED", 0x535243485F525043ULL, seed, env_err)) << env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("SEARCH_FUZZ_ITERS", 3500, iters, env_err, 1)) << env_err;
   std::mt19937_64 rng(seed);
 
   // Build valid seed frames and payloads across multiple RPC message types.
@@ -269,49 +374,113 @@ TEST(SearchFuzzTest, ClusterRpcDecoders) {
 
     // 2. Dispatch mutated payloads across every RPC payload decoder
     std::string pbytes = MutateBytes(rng, payload_corpus, empty_tokens, 1024);
-    switch (i % 27) {
-      case 0: { RpcErrorPayload o; (void)DecodeErrorPayload(pbytes, o); break; }
-      case 1: { RpcPingPayload o; (void)DecodePingPayload(pbytes, o); break; }
-      case 2: { RpcPongPayload o; (void)DecodePongPayload(pbytes, o); break; }
-      case 3: { RpcDdlRequest o; (void)DecodeDdlRequest(pbytes, o); break; }
-      case 4: { RpcDdlResponse o; (void)DecodeDdlResponse(pbytes, o); break; }
-      case 5: { SchemaIndexSnapshot o; (void)DecodeSchemaIndexSnapshot(pbytes, o); break; }
-      case 6: { RpcSchemaSyncRequest o; (void)DecodeSchemaSyncRequest(pbytes, o); break; }
-      case 7: { RpcSchemaSyncResponse o; (void)DecodeSchemaSyncResponse(pbytes, o); break; }
-      case 8: { RpcSearchPhase1Request o; (void)DecodeSearchPhase1Request(pbytes, o); break; }
-      case 9: { RpcSearchPhase1Response o; (void)DecodeSearchPhase1Response(pbytes, o); break; }
-      case 10: { RpcFetchDocsRequest o; (void)DecodeFetchDocsRequest(pbytes, o); break; }
-      case 11: { RpcFetchDocsResponse o; (void)DecodeFetchDocsResponse(pbytes, o); break; }
-      case 12: { RpcDfsTermStatsRequest o; (void)DecodeDfsTermStatsRequest(pbytes, o); break; }
-      case 13: { RpcDfsTermStatsResponse o; (void)DecodeDfsTermStatsResponse(pbytes, o); break; }
-      case 14: { RpcHybridPhase1Request o; (void)DecodeHybridPhase1Request(pbytes, o); break; }
-      case 15: { RpcHybridPhase1Response o; (void)DecodeHybridPhase1Response(pbytes, o); break; }
-      case 16: { RpcInfoStatsRequest o; (void)DecodeInfoStatsRequest(pbytes, o); break; }
-      case 17: { RpcInfoStatsResponse o; (void)DecodeInfoStatsResponse(pbytes, o); break; }
-      case 18: { RpcTagValsRequest o; (void)DecodeTagValsRequest(pbytes, o); break; }
-      case 19: { RpcTagValsResponse o; (void)DecodeTagValsResponse(pbytes, o); break; }
-      case 20: { RpcSpellCheckRequest o; (void)DecodeSpellCheckRequest(pbytes, o); break; }
-      case 21: { RpcSpellCheckResponse o; (void)DecodeSpellCheckResponse(pbytes, o); break; }
-      case 22: { RpcSuggestRequest o; (void)DecodeSuggestRequest(pbytes, o); break; }
-      case 23: { RpcSuggestResponse o; (void)DecodeSuggestResponse(pbytes, o); break; }
-      case 24: { RpcAggMapRequest o; (void)DecodeAggMapRequest(pbytes, o); break; }
-      case 25: { RpcAggMapResponse o; (void)DecodeAggMapResponse(pbytes, o); break; }
-      case 26: {
-        RpcCursorRequest cr; (void)DecodeCursorRequest(pbytes, cr);
-        RpcCursorResponse cresp; (void)DecodeCursorResponse(pbytes, cresp);
-        RpcSlotSkipMembersRequest sr; (void)DecodeSlotSkipMembersRequest(pbytes, sr);
-        RpcSlotSkipMembersResponse sresp; (void)DecodeSlotSkipMembersResponse(pbytes, sresp);
-        RpcSlotSkipMembersAckRequest ar; (void)DecodeSlotSkipMembersAckRequest(pbytes, ar);
-        RpcSlotSkipMembersAckResponse aresp; (void)DecodeSlotSkipMembersAckResponse(pbytes, aresp);
+    switch (i % 32) {
+      case 0:
+        FuzzDecodePayload<RpcErrorPayload, DecodeErrorPayload>(pbytes);
         break;
-      }
+      case 1:
+        FuzzDecodePayload<RpcPingPayload, DecodePingPayload>(pbytes);
+        break;
+      case 2:
+        FuzzDecodePayload<RpcPongPayload, DecodePongPayload>(pbytes);
+        break;
+      case 3:
+        FuzzDecodePayload<RpcDdlRequest, DecodeDdlRequest>(pbytes);
+        break;
+      case 4:
+        FuzzDecodePayload<RpcDdlResponse, DecodeDdlResponse>(pbytes);
+        break;
+      case 5:
+        FuzzDecodePayload<SchemaIndexSnapshot, DecodeSchemaIndexSnapshot>(pbytes);
+        break;
+      case 6:
+        FuzzDecodePayload<RpcSchemaSyncRequest, DecodeSchemaSyncRequest>(pbytes);
+        break;
+      case 7:
+        FuzzDecodePayload<RpcSchemaSyncResponse, DecodeSchemaSyncResponse>(pbytes);
+        break;
+      case 8:
+        FuzzDecodePayload<RpcSearchPhase1Request, DecodeSearchPhase1Request>(pbytes);
+        break;
+      case 9:
+        FuzzDecodePayload<RpcSearchPhase1Response, DecodeSearchPhase1Response>(pbytes);
+        break;
+      case 10:
+        FuzzDecodePayload<RpcFetchDocsRequest, DecodeFetchDocsRequest>(pbytes);
+        break;
+      case 11:
+        FuzzDecodePayload<RpcFetchDocsResponse, DecodeFetchDocsResponse>(pbytes);
+        break;
+      case 12:
+        FuzzDecodePayload<RpcDfsTermStatsRequest, DecodeDfsTermStatsRequest>(pbytes);
+        break;
+      case 13:
+        FuzzDecodePayload<RpcDfsTermStatsResponse, DecodeDfsTermStatsResponse>(pbytes);
+        break;
+      case 14:
+        FuzzDecodePayload<RpcHybridPhase1Request, DecodeHybridPhase1Request>(pbytes);
+        break;
+      case 15:
+        FuzzDecodePayload<RpcHybridPhase1Response, DecodeHybridPhase1Response>(pbytes);
+        break;
+      case 16:
+        FuzzDecodePayload<RpcInfoStatsRequest, DecodeInfoStatsRequest>(pbytes);
+        break;
+      case 17:
+        FuzzDecodePayload<RpcInfoStatsResponse, DecodeInfoStatsResponse>(pbytes);
+        break;
+      case 18:
+        FuzzDecodePayload<RpcTagValsRequest, DecodeTagValsRequest>(pbytes);
+        break;
+      case 19:
+        FuzzDecodePayload<RpcTagValsResponse, DecodeTagValsResponse>(pbytes);
+        break;
+      case 20:
+        FuzzDecodePayload<RpcSpellCheckRequest, DecodeSpellCheckRequest>(pbytes);
+        break;
+      case 21:
+        FuzzDecodePayload<RpcSpellCheckResponse, DecodeSpellCheckResponse>(pbytes);
+        break;
+      case 22:
+        FuzzDecodePayload<RpcSuggestRequest, DecodeSuggestRequest>(pbytes);
+        break;
+      case 23:
+        FuzzDecodePayload<RpcSuggestResponse, DecodeSuggestResponse>(pbytes);
+        break;
+      case 24:
+        FuzzDecodePayload<RpcAggMapRequest, DecodeAggMapRequest>(pbytes);
+        break;
+      case 25:
+        FuzzDecodePayload<RpcAggMapResponse, DecodeAggMapResponse>(pbytes);
+        break;
+      case 26:
+        FuzzDecodePayload<RpcCursorRequest, DecodeCursorRequest>(pbytes);
+        break;
+      case 27:
+        FuzzDecodePayload<RpcCursorResponse, DecodeCursorResponse>(pbytes);
+        break;
+      case 28:
+        FuzzDecodePayload<RpcSlotSkipMembersRequest, DecodeSlotSkipMembersRequest>(pbytes);
+        break;
+      case 29:
+        FuzzDecodePayload<RpcSlotSkipMembersResponse, DecodeSlotSkipMembersResponse>(pbytes);
+        break;
+      case 30:
+        FuzzDecodePayload<RpcSlotSkipMembersAckRequest, DecodeSlotSkipMembersAckRequest>(pbytes);
+        break;
+      case 31:
+        FuzzDecodePayload<RpcSlotSkipMembersAckResponse, DecodeSlotSkipMembersAckResponse>(pbytes);
+        break;
     }
   }
 }
 
 TEST(SearchFuzzTest, AuxRdbLoadRejectsOrSafelyLoadsCorruptStreams) {
-  const uint64_t seed = EnvU64("SEARCH_FUZZ_SEED", 0x535243485F524442ULL);
-  const uint64_t iters = EnvU64("SEARCH_FUZZ_ITERS", 800);
+  uint64_t seed = 0;
+  uint64_t iters = 0;
+  std::string env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("SEARCH_FUZZ_SEED", 0x535243485F524442ULL, seed, env_err)) << env_err;
+  ASSERT_TRUE(gemini::ReadEnvU64("SEARCH_FUZZ_ITERS", 800, iters, env_err, 1)) << env_err;
   std::mt19937_64 rng(seed);
 
   // Build a real Search AUX RDB seed with Tag, Numeric, and Text fields.
