@@ -1599,14 +1599,6 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK requires a direct client connection");
   }
 
-  if (!replay && chunk_idx == 0 && total_chunks > 1) {
-    ValkeyModuleKey* key = nullptr;
-    bool replied_err = false;
-    OpenGraphForRead(ctx, argv[1], &key, &replied_err);
-    if (key) ValkeyModule_CloseKey(key);
-    if (replied_err) return VALKEYMODULE_OK;
-  }
-
   gemini::ChunkStageRequest req;
   req.db = ValkeyModule_GetSelectedDb(ctx);
   req.owner = owner;
@@ -1616,8 +1608,17 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   req.payload = payload;
   req.now_ms = ValkeyModule_Milliseconds();
 
-  auto res = GetGraphChunkStaging().Feed(req);
+  auto res = GetGraphChunkStaging().FeedWithPrecheck(req, [&]() -> bool {
+    if (replay) return true;
+    ValkeyModuleKey* key = nullptr;
+    bool replied_err = false;
+    OpenGraphForRead(ctx, argv[1], &key, &replied_err);
+    if (key) ValkeyModule_CloseKey(key);
+    return !replied_err;
+  });
   switch (res.status) {
+    case gemini::ChunkStageStatus::kPrecheckFailed:
+      return VALKEYMODULE_OK;
     case gemini::ChunkStageStatus::kOwnedByOther:
       return ValkeyModule_ReplyWithError(ctx, "ERR G.LOADCHUNK transfer owned by another client");
     case gemini::ChunkStageStatus::kDuplicateRetry:

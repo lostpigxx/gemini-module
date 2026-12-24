@@ -385,6 +385,13 @@ assert_err {redis_command $fd G.LOADCHUNK changes_type 1 2 $a2} "WRONGTYPE" "tar
 assert_err {redis_command $fd G.LOADCHUNK changes_type 0 2 $header$a1} "WRONGTYPE" "reject hash at start"
 assert_err {redis_command $fd G.LOADCHUNK changes_type 0 1 $header$a1$a2} "WRONGTYPE" "reject single chunk on hash"
 assert_eq [redis_command $fd HGET changes_type text] original "hash preserved"
+# A conflicting chunk 0 must still cancel the in-flight stage even if the key temporarily holds another type.
+redis_command $fd G.LOADCHUNK conflict_foreign 0 2 $header$a1
+redis_command $fd HSET conflict_foreign p temp
+assert_err {redis_command $fd G.LOADCHUNK conflict_foreign 0 2 $header$b1} "conflicting" "conflict cancels stage over temporary hash"
+redis_command $fd DEL conflict_foreign
+assert_err {redis_command $fd G.LOADCHUNK conflict_foreign 1 2 $b2} "out-of-order" "tail after conflict over temporary hash rejected"
+assert_eq [redis_command $fd EXISTS conflict_foreign] 0 "key remains absent after cancelled conflict"
 
 # Recover the current incremental command after the rewritten base.
 redis_command $fd G.EDGE.ADD chain a b R CREATED_AT 10 AUTOCREATE

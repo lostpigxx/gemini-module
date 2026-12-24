@@ -81,6 +81,7 @@ enum class ChunkStageStatus {
   kBudgetExceeded,
   kTooManyKeys,
   kCallbackFailed,
+  kPrecheckFailed,
 };
 
 template <typename Extra = std::monostate>
@@ -120,14 +121,23 @@ class ChunkStagingTable {
 
   // Feed one chunk into the staging table (buffered mode).
   ChunkStageResult<Extra> Feed(const ChunkStageRequest& req) {
-    return FeedImpl(req, [](Extra&, std::string_view) { return true; });
+    return FeedImpl(
+        req, [](Extra&, std::string_view) { return true; }, []() { return true; });
+  }
+
+  // Feed one chunk with a precheck callback invoked only when starting a fresh multi-chunk
+  // sequence (chunk_idx == 0 && total_chunks > 1), AFTER resolving ownership, retries, and conflicts.
+  template <typename BeforeStartFn>
+  ChunkStageResult<Extra> FeedWithPrecheck(const ChunkStageRequest& req, BeforeStartFn&& before_start) {
+    return FeedImpl(
+        req, [](Extra&, std::string_view) { return true; }, std::forward<BeforeStartFn>(before_start));
   }
 
   // Feed one chunk with a custom callback invoked when `req.buffer_payload == false`
   // (e.g., streaming decode during trusted replay). Returning false aborts and erases the entry.
   template <typename OnChunkFn>
   ChunkStageResult<Extra> Feed(const ChunkStageRequest& req, OnChunkFn&& on_chunk) {
-    return FeedImpl(req, std::forward<OnChunkFn>(on_chunk));
+    return FeedImpl(req, std::forward<OnChunkFn>(on_chunk), []() { return true; });
   }
 
   // Evicts entries whose age exceeds `opts_.ttl_ms`.
@@ -265,8 +275,8 @@ class ChunkStagingTable {
     return ChunkStageKey{db, opts_.client_scoped_keys ? owner : 0, RmString(key.data(), key.size())};
   }
 
-  template <typename OnChunkFn>
-  ChunkStageResult<Extra> FeedImpl(const ChunkStageRequest& req, OnChunkFn&& on_chunk) {
+  template <typename OnChunkFn, typename BeforeStartFn>
+  ChunkStageResult<Extra> FeedImpl(const ChunkStageRequest& req, OnChunkFn&& on_chunk, BeforeStartFn&& before_start) {
     ChunkStageResult<Extra> res;
     if (req.total_chunks < 1 || req.chunk_idx < 0 || req.chunk_idx >= req.total_chunks) {
       res.status = ChunkStageStatus::kOutOfOrder;
@@ -299,6 +309,25 @@ class ChunkStagingTable {
         res.status = ChunkStageStatus::kConflict;
         return res;
       }
+    }
+
+    // Validate continuation order before checking byte budgets so an out-of-order chunk
+    // cannot trigger budget eviction of a recoverable transfer when erase_on_out_of_order is false.
+    if (req.chunk_idx > 0) {
+      if (it == entries_.end() || it->second.owner != req.owner || it->second.total != req.total_chunks ||
+          it->second.next_idx != req.chunk_idx) {
+        if (opts_.erase_on_out_of_order && it != entries_.end() && it->second.owner == req.owner) {
+          EraseEntry(it);
+        }
+        res.status = ChunkStageStatus::kOutOfOrder;
+        return res;
+      }
+    }
+
+    // Precheck for fresh multi-chunk starts (after ownership/retry/conflict resolution).
+    if (req.chunk_idx == 0 && req.total_chunks > 1 && !before_start()) {
+      res.status = ChunkStageStatus::kPrecheckFailed;
+      return res;
     }
 
     // Interactive total byte budget enforcement.
@@ -368,16 +397,7 @@ class ChunkStagingTable {
       return res;
     }
 
-    // Continuation chunk (chunk_idx > 0).
-    if (it == entries_.end() || it->second.owner != req.owner || it->second.total != req.total_chunks ||
-        it->second.next_idx != req.chunk_idx) {
-      if (opts_.erase_on_out_of_order && it != entries_.end() && it->second.owner == req.owner) {
-        EraseEntry(it);
-      }
-      res.status = ChunkStageStatus::kOutOfOrder;
-      return res;
-    }
-
+    // Continuation chunk (chunk_idx > 0): order and ownership already validated above.
     auto& stage = it->second;
     if (req.buffer_payload) {
       stage.buffer.append(req.payload.data(), req.payload.size());

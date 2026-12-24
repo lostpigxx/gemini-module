@@ -373,4 +373,68 @@ TEST(GeminiChunkStagingTest, StreamingCallbackMode) {
   EXPECT_EQ(tbl.Size(), 0u);
 }
 
+TEST(GeminiChunkStagingTest, OutOfOrderContinuationPreservesRecoverableStageNearBudgetCap) {
+  gemini::ChunkStagingOptions opts;
+  opts.max_total_bytes = 10;
+  opts.ttl_ms = 60000;
+  opts.client_scoped_keys = false;
+  opts.allow_exact_chunk0_retry = true;
+  opts.erase_on_out_of_order = false;
+  gemini::ChunkStagingTable<> tbl(opts);
+
+  // Stage 8 bytes at index 0 of 2.
+  EXPECT_EQ(tbl.Feed({0, 42, "g", 0, 2, "12345678", 1000}).status, gemini::ChunkStageStatus::kIncomplete);
+  EXPECT_EQ(tbl.Size(), 1u);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 8u);
+
+  // An out-of-order continuation (index 1 of 3) whose 3 bytes would exceed the 10-byte cap
+  // must return kOutOfOrder and preserve the staged 8 bytes.
+  EXPECT_EQ(tbl.Feed({0, 42, "g", 1, 3, "xxx", 1001}).status, gemini::ChunkStageStatus::kOutOfOrder);
+  EXPECT_EQ(tbl.Size(), 1u);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 8u);
+
+  // The valid 2-byte tail (index 1 of 2) still completes and releases the budget.
+  auto done = tbl.Feed({0, 42, "g", 1, 2, "90", 1002});
+  EXPECT_EQ(done.status, gemini::ChunkStageStatus::kComplete);
+  EXPECT_EQ(done.completed.buffer, "1234567890");
+  EXPECT_EQ(tbl.Size(), 0u);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
+}
+
+TEST(GeminiChunkStagingTest, ConflictCancelsStageEvenWhenPrecheckWouldFail) {
+  gemini::ChunkStagingOptions opts;
+  opts.max_total_bytes = 1024;
+  opts.ttl_ms = 60000;
+  opts.client_scoped_keys = false;
+  opts.allow_exact_chunk0_retry = true;
+  opts.erase_on_out_of_order = false;
+  gemini::ChunkStagingTable<> tbl(opts);
+
+  bool key_is_foreign = false;
+  auto precheck = [&]() { return !key_is_foreign; };
+
+  // Start upload A while key is absent/valid.
+  EXPECT_EQ(tbl.FeedWithPrecheck({0, 7, "g", 0, 2, "AAAA", 1000}, precheck).status,
+            gemini::ChunkStageStatus::kIncomplete);
+  EXPECT_EQ(tbl.Size(), 1u);
+
+  // Key temporarily becomes a foreign type; conflicting chunk 0 of upload B must still cancel A.
+  key_is_foreign = true;
+  EXPECT_EQ(tbl.FeedWithPrecheck({0, 7, "g", 0, 2, "BBBB", 1001}, precheck).status,
+            gemini::ChunkStageStatus::kConflict);
+  EXPECT_EQ(tbl.Size(), 0u);
+  EXPECT_EQ(tbl.TotalInteractiveBytes(), 0u);
+
+  // Even after the foreign key is removed, upload B's tail cannot attach to A.
+  key_is_foreign = false;
+  EXPECT_EQ(tbl.FeedWithPrecheck({0, 7, "g", 1, 2, "tail", 1002}, precheck).status,
+            gemini::ChunkStageStatus::kOutOfOrder);
+
+  // A fresh multi-chunk start on a foreign key still fails precheck without staging.
+  key_is_foreign = true;
+  EXPECT_EQ(tbl.FeedWithPrecheck({0, 7, "g", 0, 2, "CCCC", 1003}, precheck).status,
+            gemini::ChunkStageStatus::kPrecheckFailed);
+  EXPECT_EQ(tbl.Size(), 0u);
+}
+
 }  // namespace

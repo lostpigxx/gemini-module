@@ -1192,6 +1192,7 @@ int CmdLoadChunk(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     case gemini::ChunkStageStatus::kOutOfOrder:
     case gemini::ChunkStageStatus::kOwnedByOther:
     case gemini::ChunkStageStatus::kConflict:
+    case gemini::ChunkStageStatus::kPrecheckFailed:
       return ValkeyModule_ReplyWithError(ctx, "ERR out-of-order RL.LOADCHUNK");
     case gemini::ChunkStageStatus::kIncomplete:
     case gemini::ChunkStageStatus::kDuplicateRetry:
