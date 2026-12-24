@@ -481,7 +481,7 @@ impl ValkeyClient {
     /// Scan all CRDT keys across every primary, invoking `on_batch` for each SCAN page.
     pub async fn scan_crdt_batches<F>(&self, count: usize, mut on_batch: F) -> Result<usize, RespError>
     where
-        F: FnMut(Vec<Vec<u8>>),
+        F: AsyncFnMut(Vec<Vec<u8>>),
     {
         if self.cluster {
             let _ = self.refresh_slots().await;
@@ -514,7 +514,7 @@ impl ValkeyClient {
                 let (next_cursor, keys) = parse_scan_reply(reply)?;
                 if !keys.is_empty() {
                     total += keys.len();
-                    on_batch(keys);
+                    on_batch(keys).await;
                 }
                 if next_cursor == b"0" {
                     break;
@@ -574,13 +574,13 @@ where
                 let _ = client.refresh_slots().await;
             }
             let primaries = client.primaries();
-            let mut handles = Vec::with_capacity(primaries.len());
+            let mut handles = tokio::task::JoinSet::new();
             for addr in primaries {
                 let c = client.clone();
                 let pat = pattern.clone();
                 let cb = on_key.clone();
                 let mut sd = shutdown.clone();
-                handles.push(tokio::spawn(async move {
+                handles.spawn(async move {
                     let mut conn = match c.open_pubsub_conn(&addr).await {
                         Ok(conn) => conn,
                         Err(e) => {
@@ -626,28 +626,14 @@ where
                             }
                         }
                     }
-                }));
+                });
             }
 
-            // Wait for any listener task to exit or shutdown signal, then refresh topology & reconnect.
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        for h in handles {
-                            h.abort();
-                        }
-                        return;
-                    }
-                }
-                _ = async {
-                    for h in &mut handles {
-                        let _ = h.await;
-                    }
-                } => {}
+                _ = shutdown.changed() => return,
+                _ = handles.join_next() => {}
             }
-            for h in handles {
-                h.abort();
-            }
+            handles.shutdown().await;
             tokio::select! {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {

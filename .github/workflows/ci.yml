@@ -196,7 +196,7 @@ jobs:
           bash ci/run_tests.sh
           ccache --show-stats
 
-  # ── Linux Valkey 9.1.1: Rust gemini-crdt-syncer Unit / E2E / Ops / Soak / NATS ──
+  # ── Linux Valkey 9.1.1: Rust gemini-crdt-syncer Unit / E2E / Ops / Soak / MQ ──
   linux-crdt-syncer:
     name: Linux (Valkey 9.1.1, Rust gemini-crdt-syncer)
     runs-on: ubuntu-22.04
@@ -207,6 +207,20 @@ jobs:
         image: nats:2-alpine
         ports:
           - 4222:4222
+      kafka:
+        image: apache/kafka-native:3.9.0
+        env:
+          KAFKA_NODE_ID: "1"
+          KAFKA_PROCESS_ROLES: "broker,controller"
+          KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+          KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_CONTROLLER_QUORUM_VOTERS: "1@localhost:9093"
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -246,13 +260,15 @@ jobs:
           cargo test --locked --features full
           cargo build --release --locked --features full
 
-      - name: Run Valkey 9.1.1 E2E, Phase 3 ops, 3-site soak, and NATS chaos tests
+      - name: Run Valkey 9.1.1 E2E, ops, failure regressions, 3-site soak, and NATS chaos tests
         run: |
           BIN="$PWD/tools/crdt-syncer/target/release/gemini-crdt-syncer"
           python3 tools/crdt-syncer/tests/e2e_test.py \
             --syncer "$BIN" --module ./build/gemini_crdt.so --bench-keys 0
           python3 tools/crdt-syncer/tests/ops_e2e_test.py \
             --syncer "$BIN" --module ./build/gemini_crdt.so --test-otel
+          python3 tools/crdt-syncer/tests/regression_test.py \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --nats nats:4222 --kafka kafka:9092
           CRDT_SYNCER_BIN="$BIN" SOAK_DURATION_SEC=15 \
             python3 ci/crdt_soak_test.py ./build/gemini_crdt.so
           python3 tools/crdt-syncer/tests/mq_soak_test.py \

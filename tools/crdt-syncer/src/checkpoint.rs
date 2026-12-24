@@ -51,6 +51,10 @@ fn encode_composite_key(peer: &str, key: &[u8]) -> Vec<u8> {
     out
 }
 
+fn display_peer(peer: &str) -> &str {
+    peer.split_once('\0').map_or(peer, |(site, _)| site)
+}
+
 fn decode_composite_key(raw: &[u8]) -> Option<(String, Vec<u8>)> {
     if raw.len() < 2 {
         return None;
@@ -321,11 +325,27 @@ impl CheckpointStore {
             return Ok(0);
         }
 
+        // New mutations mark their keys dirty independently while this snapshot
+        // is in flight. On rollback, union the keys back, never restore old values.
+        let result = self.write_batch(db, &keys, &offset_keys);
+        if result.is_err() {
+            self.dirty.lock().extend(keys);
+            self.dirty_offsets.lock().extend(offset_keys);
+        }
+        result
+    }
+
+    fn write_batch(
+        &self,
+        db: &Database,
+        keys: &[(String, Vec<u8>)],
+        offset_keys: &[String],
+    ) -> Result<usize> {
         let write_txn = db.begin_write()?;
         let mut written = 0usize;
         {
             let mut table = write_txn.open_table(STATE_TABLE)?;
-            for ck in &keys {
+            for ck in keys {
                 let raw_key = encode_composite_key(&ck.0, &ck.1);
                 if let Some(st) = self.states.get(ck) {
                     let raw_val = encode_persisted_state(st.value());
@@ -336,7 +356,7 @@ impl CheckpointStore {
                 written += 1;
             }
             let mut off_table = write_txn.open_table(MQ_OFFSETS_TABLE)?;
-            for ok in &offset_keys {
+            for ok in offset_keys {
                 if let Some(off) = self.mq_offsets.get(ok) {
                     off_table.insert(ok.as_str(), *off.value())?;
                     written += 1;
@@ -357,7 +377,7 @@ pub fn spawn_checkpoint_flusher(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     on_flush: Arc<dyn Fn(bool) + Send + Sync>,
     on_prune: Arc<dyn Fn(u64) + Send + Sync>,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(flush_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -394,21 +414,13 @@ pub fn spawn_checkpoint_flusher(
                     if *shutdown.borrow() {
                         if store.is_persistent() {
                             let s = store.clone();
-                            match tokio::task::spawn_blocking(move || s.flush()).await {
-                                Ok(Ok(n)) => {
-                                    if n > 0 {
-                                        on_flush(true);
-                                    }
-                                    info!(flushed = n, "final checkpoint flush completed");
-                                }
-                                Ok(Err(e)) => {
-                                    warn!(error = %e, "final checkpoint flush failed");
-                                    on_flush(false);
-                                }
-                                Err(_) => on_flush(false),
-                            }
+                            let result = tokio::task::spawn_blocking(move || s.flush())
+                                .await.context("checkpoint flush task failed").and_then(|r| r);
+                            on_flush(result.is_ok());
+                            let n = result.context("final checkpoint flush failed")?;
+                            info!(flushed = n, "final checkpoint flush completed");
                         }
-                        return;
+                        return Ok(());
                     }
                 }
             }
@@ -457,6 +469,7 @@ pub fn inspect_checkpoint_file(
         let Some((peer, key)) = decode_composite_key(k.value()) else {
             continue;
         };
+        let peer = display_peer(&peer).to_owned();
         if let Some(pf) = peer_filter {
             if peer != pf {
                 continue;
@@ -528,7 +541,7 @@ pub fn prune_checkpoint_file(
             let Some(st) = decode_persisted_state(v.value()) else {
                 continue;
             };
-            let peer_match = peer_filter.map(|pf| pf == peer).unwrap_or(true);
+            let peer_match = peer_filter.map(|pf| pf == display_peer(&peer)).unwrap_or(true);
             let age_match = cutoff_ms
                 .map(|c| st.pushed_at_ms == 0 || st.pushed_at_ms < c)
                 .unwrap_or(true);
@@ -619,6 +632,33 @@ mod tests {
 
         let (before, after) = compact_checkpoint_file(&path).unwrap();
         assert!(before > 0 && after > 0);
+    }
+
+    #[test]
+    fn failed_transaction_requeues_both_tables_and_retries_latest_state() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("retry.redb");
+        let store = CheckpointStore::open(&path, 100).unwrap();
+        let db = store.db.as_ref().unwrap();
+        let wrong: TableDefinition<&str, &str> = TableDefinition::new("mq_offsets_v1");
+        let tx = db.begin_write().unwrap();
+        tx.delete_table(MQ_OFFSETS_TABLE).unwrap();
+        drop(tx.open_table(wrong).unwrap());
+        tx.commit().unwrap();
+        store.update("b", b"key", KeyState { pushed_at_ms: 42, ..Default::default() }, true);
+        store.set_mq_offset("source", 11);
+        assert!(store.flush().is_err());
+        assert_eq!(store.dirty_len(), 2);
+        store.set_mq_offset("source", 12);
+
+        let tx = db.begin_write().unwrap();
+        tx.delete_table(wrong).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(store.flush().unwrap(), 2);
+        drop(store);
+        let reopened = CheckpointStore::open(&path, 100).unwrap();
+        assert_eq!(reopened.get("b", b"key").pushed_at_ms, 42);
+        assert_eq!(reopened.get_mq_offset("source"), Some(12));
     }
 
     #[test]

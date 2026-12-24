@@ -131,6 +131,26 @@ pub fn decode_mq_envelope(data: &[u8]) -> Result<MqEnvelope, String> {
     Err("unrecognized MQ message format (expected GMQE v1 or JSON)".into())
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ApplyError {
+    #[error("{0}")]
+    Transient(String),
+    #[error("{0}")]
+    Permanent(String),
+}
+
+fn permanent_merge_error(e: &crate::resp::RespError) -> bool {
+    match e {
+        crate::resp::RespError::Server { code, message } => {
+            code == "WRONGTYPE" || matches!(message.as_str(),
+                "ERR invalid CRDT payload" | "ERR unsupported CRDT encoding version"
+                | "ERR CRDT member or field too long" | "ERR CRDT value too long"
+                | "ERR CRDT counter overflow" | "ERR CRDT map field is not a counter")
+        }
+        _ => false,
+    }
+}
+
 /// Apply an incoming MQ envelope to local Valkey using pipelined `CRDT.MERGE`.
 ///
 /// Semantics (aligned with `doc/gemini-crdt/crdt-followups.md`):
@@ -146,14 +166,17 @@ pub async fn apply_mq_message(
     local: &ValkeyClient,
     metrics: &Metrics,
     raw: &[u8],
-) -> Result<(), String> {
+) -> Result<(), ApplyError> {
     metrics.add_wire_bytes(backend, "in", raw.len() as u64);
 
     let env = match decode_mq_envelope(raw) {
         Ok(e) => e,
         Err(msg) => {
-            warn!(backend, error = %msg, "dropping malformed MQ message");
             metrics.inc_mq(backend, "in", "decode_error", 1);
+            if backend == "kafka" {
+                return Err(ApplyError::Permanent(msg));
+            }
+            warn!(backend, error = %msg, "dropping malformed MQ message");
             return Ok(());
         }
     };
@@ -172,6 +195,9 @@ pub async fn apply_mq_message(
     let delta_bytes: u64 = env.items.iter().map(|i| i.delta.len() as u64).sum();
     metrics.add_delta_bytes(backend, "in", delta_bytes);
 
+    // A mixed envelope must finish its transient retries before quarantine.
+    // Replaying the original envelope is safe because MERGE is idempotent.
+    let mut permanent = None;
     let mut pending = env.items;
     for attempt in 0..8 {
         let cmds: Vec<(Vec<u8>, Vec<Vec<u8>>)> = pending
@@ -213,6 +239,9 @@ pub async fn apply_mq_message(
                         );
                         metrics.inc_mq(backend, "in", "key_binding", 1);
                     }
+                    _ if backend == "kafka" && permanent_merge_error(&e) => {
+                        permanent = Some(ApplyError::Permanent(e.to_string()));
+                    }
                     _ => {
                         last_err = Some(e.to_string());
                         retry_items.push(item);
@@ -222,12 +251,12 @@ pub async fn apply_mq_message(
         }
 
         if retry_items.is_empty() {
-            return Ok(());
+            return permanent.map_or(Ok(()), Err);
         }
 
         if attempt == 7 {
             metrics.inc_mq(backend, "in", "error", retry_items.len() as u64);
-            return Err(last_err.unwrap_or_else(|| "local Valkey unreachable".into()));
+            return Err(ApplyError::Transient(last_err.unwrap_or_else(|| "local Valkey unreachable".into())));
         }
 
         pending = retry_items;
@@ -241,6 +270,19 @@ pub async fn apply_mq_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarantine_only_deterministic_record_errors() {
+        use crate::resp::RespError;
+        let server = |code: &str, message: &str| RespError::Server {
+            code: code.into(), message: message.into(),
+        };
+        assert!(permanent_merge_error(&server("WRONGTYPE", "WRONGTYPE CRDT")));
+        assert!(permanent_merge_error(&server("ERR", "ERR invalid CRDT payload")));
+        assert!(!permanent_merge_error(&server("LOADING", "LOADING")));
+        assert!(!permanent_merge_error(&server("ERR", "ERR out of memory")));
+        assert!(!permanent_merge_error(&RespError::Timeout));
+    }
 
     #[test]
     fn gmqe_roundtrip_uncompressed_and_compressed() {

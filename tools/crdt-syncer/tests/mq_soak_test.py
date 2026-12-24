@@ -136,7 +136,13 @@ class ChaoticTcpProxy:
             cli.setblocking(False)
             srv.setblocking(False)
             while not self.stop_ev.is_set() and not self.blackhole.is_set():
-                r, _, _ = select.select([cli, srv], [], [], 0.1)
+                try:
+                    r, _, _ = select.select([cli, srv], [], [], 0.1)
+                except (OSError, ValueError):
+                    # inject_drop() and stop() close both sockets concurrently.
+                    if cli.fileno() < 0 or srv.fileno() < 0:
+                        return
+                    raise
                 for s in r:
                     other = srv if s is cli else cli
                     try:

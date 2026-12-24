@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
@@ -162,6 +162,17 @@ pub fn decode_batch_response(data: &[u8]) -> Result<Vec<MergeOutcome>, String> {
 // HTTP Client Transport
 // ---------------------------------------------------------------------------
 
+// Keep frames compatible with older receivers. Allow headroom for one
+// 16 MiB module value plus its metadata on the new receiver.
+const FRAME_TARGET: usize = 2 * 1024 * 1024;
+const BODY_LIMIT: usize = 32 * 1024 * 1024;
+
+enum BatchError {
+    Unsupported,
+    Oversize,
+    Other(String),
+}
+
 pub struct HttpTransport {
     peer_site: String,
     base_url: String,
@@ -245,8 +256,11 @@ impl HttpTransport {
     async fn send_batch_endpoint(
         &self,
         items: &[MergeBatchItem],
-    ) -> Result<Vec<MergeOutcome>, Option<String>> {
+    ) -> Result<Vec<MergeOutcome>, BatchError> {
         let raw = encode_batch_request(items);
+        if raw.len() > BODY_LIMIT {
+            return Err(BatchError::Oversize);
+        }
         let (body, is_zstd) = if self.compress && raw.len() >= 256 {
             match zstd::bulk::compress(&raw, 1) {
                 Ok(c) if c.len() < raw.len() => (c, true),
@@ -281,7 +295,7 @@ impl HttpTransport {
                     debug!(peer = %self.peer_site, error = %e, "retrying idempotent /v1/merge-batch after transport error");
                     continue;
                 }
-                Err(e) => return Err(Some(format!("HTTP batch error: {e}"))),
+                Err(e) => return Err(BatchError::Other(format!("HTTP batch error: {e}"))),
             }
         }
         let resp = resp.unwrap();
@@ -295,7 +309,10 @@ impl HttpTransport {
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {
             // Remote does not implement /v1/merge-batch (e.g., Python example receiver).
-            return Err(None);
+            return Err(BatchError::Unsupported);
+        }
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            return Err(BatchError::Oversize);
         }
         let resp_zstd = resp
             .headers()
@@ -307,10 +324,10 @@ impl HttpTransport {
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| Some(format!("HTTP batch read error: {e}")))?;
+            .map_err(|e| BatchError::Other(format!("HTTP batch read error: {e}")))?;
 
         if status != StatusCode::OK {
-            return Err(Some(format!(
+            return Err(BatchError::Other(format!(
                 "HTTP {} from batch endpoint: {}",
                 status.as_u16(),
                 String::from_utf8_lossy(&bytes)
@@ -319,14 +336,14 @@ impl HttpTransport {
 
         let decoded_bytes = if resp_zstd {
             zstd::stream::decode_all(&bytes[..])
-                .map_err(|e| Some(format!("zstd decompress response failed: {e}")))?
+                .map_err(|e| BatchError::Other(format!("zstd decompress response failed: {e}")))?
         } else {
             bytes.to_vec()
         };
 
-        let outcomes = decode_batch_response(&decoded_bytes).map_err(Some)?;
+        let outcomes = decode_batch_response(&decoded_bytes).map_err(BatchError::Other)?;
         if outcomes.len() != items.len() {
-            return Err(Some(format!(
+            return Err(BatchError::Other(format!(
                 "batch response count mismatch: expected {}, got {}",
                 items.len(),
                 outcomes.len()
@@ -341,23 +358,20 @@ impl Transport for HttpTransport {
         &'a self,
         items: &'a [MergeBatchItem],
     ) -> Pin<Box<dyn Future<Output = Vec<MergeOutcome>> + Send + 'a>> {
-        Box::pin(async move {
-            if items.is_empty() {
-                return Vec::new();
-            }
-
+        Box::pin(super::send_sized(items, FRAME_TARGET, move |items| async move {
             if self.batch_supported.load(Ordering::Relaxed) {
                 match self.send_batch_endpoint(items).await {
-                    Ok(outcomes) => return outcomes,
-                    Err(None) => {
+                    Ok(outcomes) => return Ok(outcomes),
+                    Err(BatchError::Oversize) => return Err(super::TooLarge("HTTP 413".into())),
+                    Err(BatchError::Unsupported) => {
                         debug!(
                             peer = %self.peer_site,
                             "remote does not support /v1/merge-batch; falling back to /v1/merge"
                         );
                         self.batch_supported.store(false, Ordering::Relaxed);
                     }
-                    Err(Some(msg)) => {
-                        return vec![MergeOutcome::TransientError(msg); items.len()];
+                    Err(BatchError::Other(msg)) => {
+                        return Ok(vec![MergeOutcome::TransientError(msg); items.len()]);
                     }
                 }
             }
@@ -367,8 +381,8 @@ impl Transport for HttpTransport {
             for item in items {
                 out.push(self.send_single(item).await);
             }
-            out
-        })
+            Ok(out)
+        }))
     }
 }
 
@@ -454,7 +468,7 @@ async fn handle_batch_merge(
         .unwrap_or(false);
 
     let raw = if is_zstd {
-        match zstd::stream::decode_all(&body[..]) {
+        match zstd::bulk::decompress(&body, BODY_LIMIT) {
             Ok(d) => d,
             Err(e) => {
                 st.metrics.inc_http("/v1/merge-batch", 400);
@@ -576,6 +590,7 @@ pub async fn start_http_receiver(
     let router = Router::new()
         .route("/v1/merge", post(handle_single_merge))
         .route("/v1/merge-batch", post(handle_batch_merge))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(ReceiverState { local, metrics });
 
     info!(addr = %bound, tls = use_tls, "HTTP/2 CRDT receiver listening");

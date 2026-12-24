@@ -65,6 +65,7 @@ pub struct MqMessageLabels {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct MqOffsetLabels {
+    pub source: String,
     pub backend: String,
     pub topic: String,
     pub partition: i32,
@@ -353,9 +354,10 @@ impl Metrics {
     }
 
     #[allow(dead_code)]
-    pub fn set_mq_offset(&self, backend: &str, topic: &str, partition: i32, offset: i64) {
+    pub fn set_mq_offset(&self, backend: &str, source: &str, topic: &str, partition: i32, offset: i64) {
         self.mq_consumer_offset
             .get_or_create(&MqOffsetLabels {
+                source: source.to_string(),
                 backend: backend.to_string(),
                 topic: topic.to_string(),
                 partition,

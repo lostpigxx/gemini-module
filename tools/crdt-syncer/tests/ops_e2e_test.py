@@ -319,7 +319,7 @@ def test_otlp_trace_export(syncer_bin, valkey_bin, mod_path, workdir):
             "--redis", dc1.url(),
             "--peer", f"dc2={dc2.url()}",
             "--once", "1",
-        ], check=True)
+        ], check=True, env={**os.environ, "RUST_LOG": "gemini_crdt_syncer=info,warn"})
 
         assert c2.execute("DBSIZE") == 20
         assert len(received) >= 1 and sum(sz for _, sz in received) > 0, f"no OTLP spans received: {received}"

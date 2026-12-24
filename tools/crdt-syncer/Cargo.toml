@@ -60,6 +60,7 @@ webpki-roots = "0.26"
 zstd = "0.13"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 proptest = "1"
 tempfile = "3"
 

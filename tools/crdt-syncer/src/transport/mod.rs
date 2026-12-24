@@ -41,3 +41,72 @@ pub trait Transport: Send + Sync {
         items: &'a [MergeBatchItem],
     ) -> Pin<Box<dyn Future<Output = Vec<MergeOutcome>> + Send + 'a>>;
 }
+
+/// Preserve result order across bounded frames. Only split on definite size
+/// rejections, never amplify a timeout or a broker outage into per-key retries.
+pub struct TooLarge(pub String);
+
+async fn send_sized<'a, F, Fut>(
+    items: &'a [MergeBatchItem],
+    limit: usize,
+    send: F,
+) -> Vec<MergeOutcome>
+where
+    F: Fn(&'a [MergeBatchItem]) -> Fut,
+    Fut: Future<Output = Result<Vec<MergeOutcome>, TooLarge>>,
+{
+    let mut results = Vec::with_capacity(items.len());
+    let mut pending = vec![items];
+    while let Some(batch) = pending.pop() {
+        if batch.is_empty() {
+            continue;
+        }
+        let size = 4 + batch.iter().map(|i| 8 + i.key.len() + i.delta.len()).sum::<usize>();
+        if size <= limit || batch.len() == 1 {
+            match send(batch).await {
+                Ok(out) => {
+                    results.extend(out);
+                    continue;
+                }
+                Err(TooLarge(reason)) if batch.len() == 1 => {
+                    results.push(MergeOutcome::TransientError(format!(
+                        "single delta exceeds transport limit ({size} bytes before compression): {reason}"
+                    )));
+                    continue;
+                }
+                Err(_) => {}
+            }
+        }
+        let (left, right) = batch.split_at(batch.len() / 2);
+        pending.push(right);
+        pending.push(left);
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn splits_at_byte_budget_and_on_rejection_preserving_order() {
+        let items: Vec<_> = (0..7).map(|i| MergeBatchItem {
+            key: vec![i], delta: vec![0; 10],
+        }).collect();
+        let out = send_sized(&items, 80, |batch| async move {
+            assert!(batch.len() <= 4);
+            if batch.len() > 1 || batch[0].key == [3] {
+                return Err(TooLarge("413".into()));
+            }
+            Ok(vec![MergeOutcome::Merged(Some(batch[0].key.clone()))])
+        }).await;
+        assert_eq!(out.len(), items.len());
+        for (i, item) in out.iter().enumerate() {
+            match item {
+                MergeOutcome::Merged(Some(key)) => assert_eq!(key, &items[i].key),
+                MergeOutcome::TransientError(reason) if i == 3 => assert!(reason.contains("413")),
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        }
+    }
+}

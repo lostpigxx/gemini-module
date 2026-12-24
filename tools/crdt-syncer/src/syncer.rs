@@ -1,7 +1,7 @@
 //! Per-peer concurrent CRDT sync engine with two-stage local pipelining,
 //! CRDTSTALE retry, CRDTKEY circuit-breaking, and exponential backoff with jitter.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,10 @@ pub struct PeerWorker {
     pub spec_url: String,
     pub transport: Arc<dyn Transport>,
     pub coalescer: KeyCoalescer,
-    pub inflight: Arc<AtomicUsize>,
+    checkpoint_peer: String,
+    broadcast: bool,
+    // Only finite runs retain failed keys, to report unresolved work on exit.
+    failures: Option<parking_lot::Mutex<std::collections::HashSet<Vec<u8>>>>,
     pub semaphore: Arc<Semaphore>,
     pub rate_limiter: PeerRateLimiter,
 }
@@ -96,13 +99,23 @@ impl PeerWorker {
                 }
             }
         };
-        metrics.set_peer_up(&p.site, true);
+        // Legacy direct/HTTP checkpoints are valid only for acknowledged peers.
+        // An old draining worker must never install a base for a broadcast.
+        let namespace = match &p.kind {
+            PeerKind::Nats(_) => Some("nats"),
+            PeerKind::Kafka(_) => Some("kafka"),
+            _ => None,
+        };
         Ok(Arc::new(Self {
             site: p.site.clone(),
             spec_url: p.raw_url.clone(),
             transport,
             coalescer: KeyCoalescer::new(cfg.queue_capacity),
-            inflight: Arc::new(AtomicUsize::new(0)),
+            checkpoint_peer: namespace.map_or_else(|| p.site.clone(), |kind| {
+                format!("{}\0{kind}", p.site)
+            }),
+            broadcast: namespace.is_some(),
+            failures: (cfg.once > 0).then(Default::default),
             semaphore: Arc::new(Semaphore::new(cfg.concurrency)),
             rate_limiter: PeerRateLimiter::new(cfg.max_keys_per_sec, cfg.max_bytes_per_sec),
         }))
@@ -115,8 +128,18 @@ impl PeerWorker {
             .collect()
     }
 
-    pub fn is_idle(&self) -> bool {
-        self.coalescer.is_empty() && self.inflight.load(Ordering::Acquire) == 0
+    fn record(&self, key: &[u8], success: bool) {
+        if let Some(failures) = &self.failures {
+            if success {
+                failures.lock().remove(key);
+            } else {
+                failures.lock().insert(key.to_vec());
+            }
+        }
+    }
+
+    pub fn failed_keys(&self) -> usize {
+        self.failures.as_ref().map_or(0, |keys| keys.lock().len())
     }
 }
 
@@ -156,8 +179,11 @@ pub async fn process_peer_batch(
     let mut active_keys = Vec::with_capacity(keys.len());
     let mut active_states = Vec::with_capacity(keys.len());
     for key in keys {
-        let st = checkpoints.get(&peer.site, &key);
-        if now_ms < st.retry_at_ms {
+        let mut st = checkpoints.get(&peer.checkpoint_peer, &key);
+        if peer.broadcast {
+            st.remote_ctx = None;
+        }
+        if peer.failures.is_none() && now_ms < st.retry_at_ms {
             continue;
         }
         active_keys.push(key);
@@ -184,20 +210,24 @@ pub async fn process_peer_batch(
             Ok(v) => match v.into_bytes() {
                 Some(b) => b,
                 None => {
+                    peer.record(&key, true);
                     metrics.inc_push(&peer.site, "missing");
                     continue;
                 }
             },
             Err(e) => match e.server_code() {
                 Some("CRDTKEY") => {
+                    peer.record(&key, false);
                     metrics.inc_push(&peer.site, "key_binding");
                     continue;
                 }
                 Some("WRONGTYPE") => {
+                    peer.record(&key, true);
                     continue;
                 }
                 _ => {
                     debug!(peer = %peer.site, error = %e, "local CRDT.CONTEXT failed");
+                    peer.record(&key, false);
                     metrics.inc_push(&peer.site, "local_error");
                     continue;
                 }
@@ -207,6 +237,7 @@ pub async fn process_peer_batch(
         let within_refresh = now_ms.saturating_sub(st.pushed_at_ms) < refresh_interval_ms;
         if st.blocked {
             if st.local_ctx.as_deref() == Some(local_ctx.as_slice()) && within_refresh {
+                peer.record(&key, false);
                 metrics.inc_push(&peer.site, "key_binding");
                 continue;
             }
@@ -214,6 +245,7 @@ pub async fn process_peer_batch(
         }
 
         if st.local_ctx.as_deref() == Some(local_ctx.as_slice()) && within_refresh {
+            peer.record(&key, true);
             metrics.inc_push(&peer.site, "unchanged");
             continue;
         }
@@ -225,7 +257,8 @@ pub async fn process_peer_batch(
                 {
                     if context_includes(&r_dec, &l_dec) {
                         st.local_ctx = Some(local_ctx);
-                        checkpoints.update(&peer.site, &key, st, true);
+                        checkpoints.update(&peer.checkpoint_peer, &key, st, true);
+                        peer.record(&key, true);
                         metrics.inc_push(&peer.site, "already_covered");
                         continue;
                     }
@@ -284,15 +317,18 @@ pub async fn process_peer_batch(
                         dispatch_pending.push(p);
                     }
                     None => {
+                        peer.record(&p.key, true);
                         metrics.inc_push(&peer.site, "missing");
                     }
                 },
                 Err(e) => match e.server_code() {
                     Some("CRDTKEY") => {
+                        peer.record(&p.key, false);
                         metrics.inc_push(&peer.site, "key_binding");
                     }
                     _ => {
                         debug!(peer = %peer.site, error = %e, "local CRDT.DELTA failed");
+                        peer.record(&p.key, false);
                         metrics.inc_push(&peer.site, "local_error");
                     }
                 },
@@ -336,16 +372,15 @@ pub async fn process_peer_batch(
             match outcome {
                 MergeOutcome::Merged(new_ctx) => {
                     any_success = true;
-                    if let Some(ctx) = new_ctx {
-                        p.state.remote_ctx = Some(ctx);
-                    }
+                    p.state.remote_ctx = new_ctx;
                     p.state.local_ctx = Some(p.local_ctx);
                     p.state.pushed_at_ms = finish_ms;
                     p.state.stale_count = 0;
                     p.state.failures = 0;
                     p.state.retry_at_ms = 0;
                     p.state.blocked = false;
-                    checkpoints.update(&peer.site, &p.key, p.state, true);
+                    checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, true);
+                    peer.record(&p.key, true);
                     metrics.inc_push(&peer.site, "pushed");
                 }
                 MergeOutcome::Stale(remote_ctx) => {
@@ -357,7 +392,8 @@ pub async fn process_peer_batch(
                         p.state.stale_count = p.state.stale_count.saturating_add(1);
                         p.state.remote_ctx = None;
                         apply_backoff(&mut p.state, finish_ms);
-                        checkpoints.update(&peer.site, &p.key, p.state, false);
+                        checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, false);
+                        peer.record(&p.key, false);
                         metrics.inc_push(&peer.site, "stale_deferred");
                         error!(
                             peer = %peer.site,
@@ -376,7 +412,8 @@ pub async fn process_peer_batch(
                     p.state.blocked = true;
                     p.state.local_ctx = Some(p.local_ctx);
                     p.state.pushed_at_ms = finish_ms;
-                    checkpoints.update(&peer.site, &p.key, p.state, true);
+                    checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, true);
+                    peer.record(&p.key, false);
                     metrics.inc_push(&peer.site, "key_binding");
                 }
                 MergeOutcome::TransientError(msg) => {
@@ -388,7 +425,8 @@ pub async fn process_peer_batch(
                         "push failed; backing off"
                     );
                     apply_backoff(&mut p.state, finish_ms);
-                    checkpoints.update(&peer.site, &p.key, p.state, false);
+                    checkpoints.update(&peer.checkpoint_peer, &p.key, p.state, false);
+                    peer.record(&p.key, false);
                     metrics.inc_push(&peer.site, "error");
                 }
             }
@@ -424,7 +462,7 @@ pub fn spawn_peer_dispatcher(
     refresh_interval_ms: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut inflight_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut tasks = tokio::task::JoinSet::new();
         while let Some(batch) = peer.coalescer.next_batch(batch_size, coalesce_window).await {
             metrics
                 .dirty_queue_depth
@@ -439,13 +477,12 @@ pub fn spawn_peer_dispatcher(
             };
 
             let count = batch.len();
-            peer.inflight.fetch_add(count, Ordering::AcqRel);
             metrics
                 .inflight_keys
                 .get_or_create(&PeerLabels {
                     peer: peer.site.clone(),
                 })
-                .set(peer.inflight.load(Ordering::Relaxed) as i64);
+                .set(peer.coalescer.inflight() as i64);
 
             let local_c = local.clone();
             let peer_c = peer.clone();
@@ -454,11 +491,11 @@ pub fn spawn_peer_dispatcher(
             let refresh_ms = refresh_interval_ms.load(Ordering::Relaxed);
             let span = info_span!("sync_batch", peer = %peer_c.site, keys = count);
 
-            let h = tokio::spawn(
+            tasks.spawn(
                 async move {
                     let _permit = permit;
                     process_peer_batch(&local_c, &peer_c, &cp_c, &m_c, batch, refresh_ms).await;
-                    let rem = peer_c.inflight.fetch_sub(count, Ordering::AcqRel) - count;
+                    let rem = peer_c.coalescer.complete(count);
                     m_c.inflight_keys
                         .get_or_create(&PeerLabels {
                             peer: peer_c.site.clone(),
@@ -468,25 +505,21 @@ pub fn spawn_peer_dispatcher(
                 .instrument(span),
             );
 
-            // Reap finished handles periodically so the vector stays tiny.
-            inflight_handles.retain(|j| !j.is_finished());
-            inflight_handles.push(h);
+            while let Some(result) = tasks.try_join_next() {
+                result.expect("batch task failed");
+            }
         }
 
-        for h in inflight_handles {
-            let _ = h.await;
+        while let Some(result) = tasks.join_next().await {
+            result.expect("batch task failed");
         }
         info!(peer = %peer.site, "peer worker drained cleanly");
     })
 }
 
 /// Wait until all peers have drained their queues and inflight batches (used by `--once` and shutdown).
-pub async fn wait_all_peers_idle(peers: &[Arc<PeerWorker>], timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if peers.iter().all(|p| p.is_idle()) {
-            return;
-        }
+pub async fn wait_all_peers_idle(peers: &[Arc<PeerWorker>]) {
+    while !peers.iter().all(|p| p.coalescer.is_idle()) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

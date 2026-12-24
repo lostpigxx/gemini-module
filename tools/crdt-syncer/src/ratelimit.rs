@@ -1,10 +1,12 @@
 //! Async token-bucket rate limiter for per-peer bandwidth (bytes/sec) and throughput (keys/sec).
 //!
-//! Supports lock-free fast-path bypass when disabled (`rate == 0`) and live rate updates via
+//! Supports bypass when disabled (`rate == 0`) and live rate updates via
 //! SIGHUP config hot-reload without interrupting inflight sync batches.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::time::Instant;
 
 use parking_lot::Mutex;
 
@@ -19,6 +21,8 @@ struct BucketState {
 #[derive(Clone)]
 pub struct TokenBucket {
     state: Arc<Mutex<BucketState>>,
+    turn: Arc<AsyncMutex<()>>,
+    changed: Arc<Notify>,
 }
 
 impl TokenBucket {
@@ -26,6 +30,8 @@ impl TokenBucket {
     pub fn new(rate_per_sec: u64) -> Self {
         let rate = rate_per_sec as f64;
         Self {
+            turn: Arc::new(AsyncMutex::new(())),
+            changed: Arc::new(Notify::new()),
             state: Arc::new(Mutex::new(BucketState {
                 rate_per_sec: rate,
                 capacity: rate,
@@ -41,11 +47,20 @@ impl TokenBucket {
         let now = Instant::now();
         Self::refill_locked(&mut g, now);
         let rate = rate_per_sec as f64;
+        if g.rate_per_sec == rate {
+            return;
+        }
+        if g.rate_per_sec == 0.0 {
+            g.tokens = rate;
+        }
+        g.last_refill = now;
         g.rate_per_sec = rate;
         g.capacity = rate;
         if g.tokens > g.capacity {
             g.tokens = g.capacity;
         }
+        drop(g);
+        self.changed.notify_waiters();
     }
 
     #[cfg(test)]
@@ -64,44 +79,45 @@ impl TokenBucket {
         }
     }
 
-    /// Acquire `amount` tokens, sleeping asynchronously if throttled.
-    ///
-    /// Returns the total wait duration spent throttled (`Duration::ZERO` when unthrottled or disabled).
-    /// A single request larger than `capacity` is allowed without deadlocking by clamping its
-    /// deduction so it pays back over subsequent refills.
+    /// Charge an entire batch, in capacity-sized installments. Serialize waiters
+    /// so competing batches cannot spend the same refill or starve a large batch.
     pub async fn acquire(&self, amount: u64) -> Duration {
-        if amount == 0 {
+        if amount == 0 || self.state.lock().rate_per_sec == 0.0 {
             return Duration::ZERO;
         }
-        let need = amount as f64;
-        let wait = {
-            let mut g = self.state.lock();
-            if g.rate_per_sec <= 0.0 {
-                return Duration::ZERO;
-            }
-            let now = Instant::now();
-            Self::refill_locked(&mut g, now);
-            if g.tokens >= need {
-                g.tokens -= need;
-                Duration::ZERO
-            } else {
-                // Allow borrowing against future tokens so oversized batches never deadlock,
-                // while still pacing the caller for the deficit.
-                let deficit = need - g.tokens;
-                g.tokens -= need;
-                // Cap debt to 5s worth of rate so a single huge delta doesn't stall forever.
-                let min_tokens = -g.rate_per_sec * 5.0;
-                if g.tokens < min_tokens {
-                    g.tokens = min_tokens;
-                }
-                Duration::from_secs_f64((deficit / g.rate_per_sec).min(5.0))
+        let started = Instant::now();
+        let mut waited = false;
+        let _turn = match self.turn.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                waited = true;
+                self.turn.lock().await
             }
         };
-
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
+        let mut remaining = amount as f64;
+        loop {
+            let changed = self.changed.notified();
+            let delay = {
+                let mut g = self.state.lock();
+                if g.rate_per_sec == 0.0 {
+                    break;
+                }
+                Self::refill_locked(&mut g, Instant::now());
+                let spent = remaining.min(g.tokens);
+                remaining -= spent;
+                g.tokens -= spent;
+                if remaining == 0.0 {
+                    break;
+                }
+                Duration::from_secs_f64(remaining.min(g.capacity) / g.rate_per_sec)
+            };
+            waited = true;
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = changed => {}
+            }
         }
-        wait
+        if waited { started.elapsed() } else { Duration::ZERO }
     }
 }
 
@@ -129,6 +145,22 @@ impl PeerRateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn large_concurrent_batches_pay_the_full_cost() {
+        let bucket = TokenBucket::new(2);
+        let start = Instant::now();
+        tokio::join!(bucket.acquire(16), bucket.acquire(8));
+        assert!(start.elapsed() >= Duration::from_secs(11));
+
+        let future = bucket.acquire(1_000_000);
+        let disable = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            bucket.set_rate(0);
+        };
+        let (elapsed, ()) = tokio::join!(future, disable);
+        assert!(elapsed < Duration::from_millis(100));
+    }
 
     #[tokio::test]
     async fn unlimited_bucket_does_not_wait() {

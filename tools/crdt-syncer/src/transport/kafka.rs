@@ -1,11 +1,11 @@
 //! Optional pure-Rust Kafka sender and receiver transport (`--features kafka`, backed by `rskafka`).
 //!
 //! URL format:
-//!   `kafka://host1:9092[,host2:9092][/topic][?partitions=1]`
+//!   `kafka://host1:9092[,host2:9092][/topic][?partitions=1&source=west]`
 //!   `kafka+tls://host1:9092[/topic][?...]`
 //!
 //! Consumer offsets are persisted in `CheckpointStore` (`redb` table `mq_offsets_v1`) under
-//! `kafka:<topic>:<partition>`, enabling at-least-once crash/restart resume.
+//! a source-scoped key. Unscoped legacy positions cannot safely identify a cluster.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rskafka::client::error::Error as RskafkaError;
+use rskafka::client::error::{Error as RskafkaError, ProtocolError};
 use rskafka::client::partition::{Compression, OffsetAt, PartitionClient, UnknownTopicHandling};
 use rskafka::client::{Client, ClientBuilder};
 use rskafka::record::Record;
@@ -27,7 +27,7 @@ use url::Url;
 use crate::checkpoint::CheckpointStore;
 use crate::metrics::{Metrics, PeerLabels};
 use crate::tls::{build_client_config, TlsFiles};
-use crate::transport::mq_wire::{apply_mq_message, encode_mq_envelope};
+use crate::transport::mq_wire::{apply_mq_message, encode_mq_envelope, ApplyError};
 use crate::transport::{MergeBatchItem, MergeOutcome, Transport};
 use crate::valkey::ValkeyClient;
 
@@ -36,6 +36,7 @@ const DEFAULT_TOPIC: &str = "crdt.delta";
 #[derive(Debug, Clone)]
 pub struct KafkaEndpoint {
     pub brokers: Vec<String>,
+    pub source: String,
     pub topic: String,
     pub tls: bool,
     pub default_partitions: i32,
@@ -99,12 +100,28 @@ impl KafkaEndpoint {
             .unwrap_or(1)
             .max(1);
 
+        // A stable ID can be supplied if seed addresses change. Sort and
+        // deduplicate the fallback so discovery order cannot change identity.
+        let source = if let Some(id) = query.get("source") {
+            anyhow::ensure!(!id.trim().is_empty(), "empty Kafka source ID");
+            format!("id:{id}")
+        } else {
+            let mut seeds = brokers.clone();
+            seeds.sort();
+            seeds.dedup();
+            format!("seeds:{}", seeds.join(","))
+        };
         Ok(Self {
+            source,
             brokers,
             topic,
             tls,
             default_partitions,
         })
+    }
+
+    fn offset_key(&self, partition: i32) -> String {
+        format!("kafka:v2:{}:{}:{}:{partition}", self.source.len(), self.source, self.topic)
     }
 }
 
@@ -225,17 +242,13 @@ impl Transport for KafkaTransport {
         &'a self,
         items: &'a [MergeBatchItem],
     ) -> Pin<Box<dyn Future<Output = Vec<MergeOutcome>> + Send + 'a>> {
-        Box::pin(async move {
-            if items.is_empty() {
-                return Vec::new();
-            }
-
+        Box::pin(super::send_sized(items, 1_000_000, move |items| async move {
             let pc = match self.get_partition_client().await {
                 Ok(c) => c,
                 Err(msg) => {
                     self.metrics
                         .inc_mq("kafka", "out", "error", items.len() as u64);
-                    return vec![MergeOutcome::TransientError(msg); items.len()];
+                    return Ok(vec![MergeOutcome::TransientError(msg); items.len()]);
                 }
             };
 
@@ -260,20 +273,24 @@ impl Transport for KafkaTransport {
                 })
                 .observe(started.elapsed().as_secs_f64());
 
-            match res {
+            Ok(match res {
                 Ok(_) => {
                     self.metrics
                         .inc_mq("kafka", "out", "published", items.len() as u64);
                     vec![MergeOutcome::Merged(None); items.len()]
                 }
+                Err(RskafkaError::ServerError {
+                    protocol_error: ProtocolError::MessageTooLarge | ProtocolError::RecordListTooLarge,
+                    ..
+                }) => return Err(super::TooLarge("Kafka record too large".into())),
                 Err(e) => {
                     self.reset_client().await;
                     self.metrics
                         .inc_mq("kafka", "out", "error", items.len() as u64);
                     vec![MergeOutcome::TransientError(e.to_string()); items.len()]
                 }
-            }
-        })
+            })
+        }))
     }
 }
 
@@ -290,7 +307,7 @@ pub async fn start_kafka_receiver(
     metrics: Arc<Metrics>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let ep = KafkaEndpoint::parse(raw_url)?;
+    let ep = Arc::new(KafkaEndpoint::parse(raw_url)?);
     info!(
         brokers = ?ep.brokers,
         topic = %ep.topic,
@@ -326,40 +343,21 @@ pub async fn start_kafka_receiver(
                 }
             };
 
-            let mut part_handles = Vec::with_capacity(nparts as usize);
+            let mut readers = tokio::task::JoinSet::new();
             for partition in 0..nparts {
                 let c = client.clone();
-                let topic = ep.topic.clone();
+                let endpoint = ep.clone();
                 let site = local_site.clone();
                 let valkey = local.clone();
                 let cp = checkpoints.clone();
                 let m = metrics.clone();
                 let sd = shutdown.clone();
-                part_handles.push(tokio::spawn(async move {
-                    run_partition_loop(c, topic, partition, site, valkey, cp, m, sd).await
-                }));
+                readers.spawn(async move {
+                    run_partition_loop(c, endpoint, partition, site, valkey, cp, m, sd).await
+                });
             }
 
-            // If any partition reader exits due to broker restart, abort siblings and reconnect.
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        for h in part_handles {
-                            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
-                        }
-                        return;
-                    }
-                }
-                _ = async {
-                    for h in &mut part_handles {
-                        let _ = h.await;
-                    }
-                } => {}
-            }
-            for h in part_handles {
-                h.abort();
-            }
-
+            supervise_readers(readers, &mut shutdown).await;
             if *shutdown.borrow() {
                 return;
             }
@@ -373,9 +371,61 @@ pub async fn start_kafka_receiver(
     Ok(handle)
 }
 
+// A single fetch failure invalidates the current topology. Cancel and join
+// all old readers before starting replacements with the latest checkpoints.
+async fn supervise_readers(
+    mut readers: tokio::task::JoinSet<()>,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    tokio::select! {
+        _ = shutdown.changed() => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while readers.join_next().await.is_some() {}
+            }).await;
+        }
+        result = readers.join_next() => {
+            if let Some(Err(e)) = result {
+                warn!(error = %e, "Kafka partition reader failed");
+            }
+        }
+    }
+    readers.shutdown().await;
+}
+
+/// Publish the original record for replay. Never commit the source offset
+/// until the broker has acknowledged the dead-letter record.
+async fn quarantine(
+    client: &Client,
+    ep: &KafkaEndpoint,
+    site: Option<&str>,
+    partition: i32,
+    offset: i64,
+    mut record: Record,
+    reason: &str,
+) -> Result<()> {
+    let topic = format!("{}.dlq", ep.topic);
+    ensure_topic(client, &topic, 1).await?;
+    let target = client.partition_client(&topic, 0, UnknownTopicHandling::Retry).await?;
+    record.timestamp = Utc::now();
+    for (name, value) in [
+        ("source", ep.source.clone()),
+        ("site", site.unwrap_or_default().to_owned()),
+        ("topic", ep.topic.clone()),
+        ("partition", partition.to_string()),
+        ("offset", offset.to_string()),
+        ("reason", reason.to_owned()),
+    ] {
+        record.headers.insert(format!("crdt-{name}"), value.into_bytes());
+    }
+    target.produce(vec![record], Compression::NoCompression).await?;
+    warn!(source = %ep.source, source_topic = %ep.topic, partition, offset, %topic, %reason,
+          "Kafka record quarantined for replay");
+    Ok(())
+}
+
 async fn run_partition_loop(
     client: Arc<Client>,
-    topic: String,
+    ep: Arc<KafkaEndpoint>,
     partition: i32,
     local_site: Option<String>,
     local: Arc<ValkeyClient>,
@@ -383,8 +433,9 @@ async fn run_partition_loop(
     metrics: Arc<Metrics>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let topic = ep.topic.as_str();
     let pc = match client
-        .partition_client(&topic, partition, UnknownTopicHandling::Retry)
+        .partition_client(topic, partition, UnknownTopicHandling::Retry)
         .await
     {
         Ok(pc) => pc,
@@ -394,7 +445,7 @@ async fn run_partition_loop(
         }
     };
 
-    let offset_key = format!("kafka:{topic}:{partition}");
+    let offset_key = ep.offset_key(partition);
     let mut next_offset: i64 = match checkpoints.get_mq_offset(&offset_key) {
         Some(saved) => {
             info!(topic = %topic, partition, offset = saved, "resuming Kafka consumer from redb checkpoint");
@@ -408,7 +459,7 @@ async fn run_partition_loop(
             }
         },
     };
-    metrics.set_mq_offset("kafka", &topic, partition, next_offset);
+    metrics.set_mq_offset("kafka", &ep.source, topic, partition, next_offset);
 
     info!(topic = %topic, partition, next_offset, "Kafka partition receiver consuming");
 
@@ -431,35 +482,36 @@ async fn run_partition_loop(
             Ok((records, _high_watermark)) => {
                 for rec_and_off in records {
                     let applied_offset = rec_and_off.offset + 1;
-                    if let Some(payload) = rec_and_off.record.value {
-                        if let Err(e) = apply_mq_message(
-                            "kafka",
-                            local_site.as_deref(),
-                            &local,
-                            &metrics,
-                            &payload,
-                        )
-                        .await
-                        {
-                            warn!(
-                                topic = %topic,
-                                partition,
-                                offset = rec_and_off.offset,
-                                error = %e,
-                                "local Valkey unavailable while applying Kafka record; retrying same offset"
-                            );
+                    if let Some(payload) = rec_and_off.record.value.as_deref() {
+                        let result = apply_mq_message(
+                            "kafka", local_site.as_deref(), &local, &metrics, payload,
+                        ).await;
+                        let handled = match result {
+                            Ok(()) => Ok(()),
+                            Err(ApplyError::Permanent(reason)) => {
+                                let result = quarantine(
+                                    &client, &ep, local_site.as_deref(), partition,
+                                    rec_and_off.offset, rec_and_off.record, &reason,
+                                ).await;
+                                let outcome = if result.is_ok() { "quarantined" } else { "quarantine_error" };
+                                metrics.inc_mq("kafka", "in", outcome, 1);
+                                result
+                            }
+                            Err(ApplyError::Transient(e)) => Err(anyhow::anyhow!(e)),
+                        };
+                        if let Err(e) = handled {
+                            warn!(%topic, partition, offset = rec_and_off.offset, error = %e,
+                                  "Kafka record not durably handled; retrying same offset");
                             tokio::time::sleep(Duration::from_millis(500)).await;
                             break;
                         }
                     }
                     next_offset = applied_offset;
                     checkpoints.set_mq_offset(&offset_key, next_offset as u64);
-                    metrics.set_mq_offset("kafka", &topic, partition, next_offset);
+                    metrics.set_mq_offset("kafka", &ep.source, topic, partition, next_offset);
                 }
             }
-            Err(RskafkaError::ServerError { protocol_error, .. })
-                if format!("{protocol_error:?}").contains("OffsetOutOfRange") =>
-            {
+            Err(RskafkaError::ServerError { protocol_error: ProtocolError::OffsetOutOfRange, .. }) => {
                 if let Ok(earliest) = pc.get_offset(OffsetAt::Earliest).await {
                     warn!(
                         topic = %topic,
@@ -470,7 +522,7 @@ async fn run_partition_loop(
                     );
                     next_offset = earliest;
                     checkpoints.set_mq_offset(&offset_key, next_offset as u64);
-                    metrics.set_mq_offset("kafka", &topic, partition, next_offset);
+                    metrics.set_mq_offset("kafka", &ep.source, topic, partition, next_offset);
                 } else {
                     return;
                 }
@@ -486,6 +538,36 @@ async fn run_partition_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offsets_are_scoped_to_source_and_ignore_ambiguous_legacy_keys() {
+        let key = |url| KafkaEndpoint::parse(url).unwrap().offset_key(0);
+        let a = key("kafka://a,b/events");
+        let b = key("kafka://c/events");
+        assert_eq!(a, key("kafka://b:9092,a,a/events"));
+        assert_ne!(a, b);
+        assert_eq!(key("kafka://a/events?source=east"), key("kafka://b/events?source=east"));
+        let cp = CheckpointStore::in_memory(10);
+        cp.set_mq_offset("kafka:events:0", 99);
+        assert_eq!(cp.get_mq_offset(&a), None);
+        cp.set_mq_offset(&a, 7);
+        assert_eq!(cp.get_mq_offset(&b), None);
+    }
+
+    #[tokio::test]
+    async fn second_partition_exit_triggers_reconnect_with_first_still_running() {
+        let (_guard, mut shutdown) = watch::channel(false);
+        let mut readers = tokio::task::JoinSet::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        readers.spawn(async move {
+            let _guard = tx;
+            std::future::pending::<()>().await;
+        });
+        readers.spawn(async {});
+        tokio::time::timeout(Duration::from_secs(1), supervise_readers(readers, &mut shutdown))
+            .await.unwrap();
+        assert!(rx.await.is_err(), "sibling was not cancelled before reconnect");
+    }
 
     #[test]
     fn parses_kafka_urls() {

@@ -3,7 +3,7 @@
 End-to-end verification and throughput benchmark for Rust `gemini-crdt-syncer`.
 
 Covers:
-  1. Standalone sync (Direct + HTTP/2 batch + zstd) across all 5 CRDT types & convergence
+  1. Standalone sync (Direct + HTTP/1.1 batch + zstd) across all 5 CRDT types & convergence
   2. redb checkpoint & restart resume (verifies zero full-delta fallback after restart)
   3. Prometheus /metrics, /healthz, and /readyz verification
   4. Rust <-> Python HTTP interoperability (/v1/merge-batch 404 fallback to /v1/merge)
@@ -140,7 +140,7 @@ def wait_http(url, timeout=10.0):
 
 
 def test_checkpoint_resume_and_metrics(syncer_bin, valkey_bin, mod_path, workdir):
-    print("\n--- Test 1: Checkpoint/Resume + HTTP/2 Batch + Prometheus /metrics ---")
+    print("\n--- Test 1: Checkpoint/Resume + HTTP/1.1 Batch + Prometheus /metrics ---")
     dc1 = ValkeyNode(valkey_bin, mod_path, workdir, "t1_dc1", ["--GeminiCRDT.site-id", "dc1"])
     dc2 = ValkeyNode(valkey_bin, mod_path, workdir, "t1_dc2", ["--GeminiCRDT.site-id", "dc2"])
     http_port = free_port()
@@ -265,7 +265,7 @@ def test_checkpoint_resume_and_metrics(syncer_bin, valkey_bin, mod_path, workdir
         )
         c1.close()
         c2.close()
-        print("PASS: Test 1 (checkpoint/resume, HTTP/2 batch + zstd, Prometheus /metrics)")
+        print("PASS: Test 1 (checkpoint/resume, HTTP/1.1 batch + zstd, Prometheus /metrics)")
     finally:
         if sync_proc and sync_proc.poll() is None:
             sync_proc.terminate()
@@ -317,6 +317,48 @@ def test_python_http_interop(syncer_bin, valkey_bin, mod_path, workdir):
         dc2.stop()
 
 
+def check_one_shard_reconnect(syncer_bin, shards, clients, target):
+    """Only one subscriber disconnects. Verify delivery before the next SCAN."""
+    def wait_for(predicate):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.05)
+        raise AssertionError("cluster subscription or event delivery timed out")
+
+    def subscribed():
+        return all(c.execute("PUBSUB", "NUMPAT") == 1 for c in clients)
+
+    proc = subprocess.Popen([
+        syncer_bin, "run", "--site", "dc1", "--redis", shards[0].url(), "--cluster",
+        "--peer", f"dc2={target.url()}", "--events", "--scan-interval", "120",
+    ])
+    dst = target.client()
+    try:
+        wait_for(subscribed)
+        shard = shards[1]
+        args = shard.proc.args
+        clients[1].close()
+        shard.stop()
+        shard.log = open(os.path.join(shard.dir, "valkey.log"), "ab")
+        shard.proc = subprocess.Popen(args, stdout=shard.log, stderr=subprocess.STDOUT)
+        shard._wait_ready()
+        clients[1] = shard.client()
+        wait_for(lambda: all(b"cluster_state:ok" in c.execute("CLUSTER", "INFO") for c in clients))
+        wait_for(subscribed)
+        key = next(f"event:{i}" for i in range(100)
+                   if 5461 <= clients[1].execute("CLUSTER", "KEYSLOT", f"event:{i}") <= 10922)
+        clients[1].execute("CRDT.COUNTER.INCRBY", key, 1)
+        wait_for(lambda: dst.execute("EXISTS", key))
+    finally:
+        dst.close()
+        proc.terminate()
+        proc.wait(timeout=15)
+    assert proc.returncode == 0
+    print("PASS: single-shard keyspace subscription recovery")
+
+
 def test_cluster_and_gc_floor(syncer_bin, valkey_bin, mod_path, workdir):
     print("\n--- Test 3: 3-Shard Cluster <-> Standalone + gc-floor ---")
     shards = [
@@ -350,6 +392,7 @@ def test_cluster_and_gc_floor(syncer_bin, valkey_bin, mod_path, workdir):
         else:
             raise RuntimeError("cluster did not reach ok state")
 
+        check_one_shard_reconnect(syncer_bin, shards, clients, dc2)
         dc1_conn = cs.Connection(shards[0].url(), cluster=True)
         c2 = dc2.client()
         c3 = dc3.client()
@@ -452,7 +495,7 @@ def bench_python_vs_rust(syncer_bin, valkey_bin, mod_path, workdir, nkeys):
     print(f"\n--- Benchmark: Syncing {nkeys} CRDT keys (Python vs Rust) ---")
     results = {}
     for label, mode in [("Python (Direct)", "py_direct"), ("Rust (Direct Pipeline)", "rs_direct"),
-                        ("Python (HTTP/1.1)", "py_http"), ("Rust (HTTP/2 Batch+zstd)", "rs_http")]:
+                        ("Python (HTTP/1.1)", "py_http"), ("Rust (HTTP/1.1 Batch+zstd)", "rs_http")]:
         dc1 = ValkeyNode(valkey_bin, mod_path, workdir, f"b_{mode}_1", ["--GeminiCRDT.site-id", "dc1"])
         dc2 = ValkeyNode(valkey_bin, mod_path, workdir, f"b_{mode}_2", ["--GeminiCRDT.site-id", "dc2"])
         rx_proc = None

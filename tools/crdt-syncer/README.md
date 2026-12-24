@@ -72,6 +72,14 @@ export CRDT_SYNCER_PASSWORD="strong-secret"
   --all
 ```
 
+### Scans and finite runs
+
+A full SCAN waits for per-peer queue capacity, including when a page exceeds `--queue-capacity`. Notifications may be coalesced or dropped under load. Scanning repairs those gaps.
+
+`run --once N` waits for each pass to drain and retries failed keys on later passes. The local connection and each pass have a separate `--once-timeout-secs` budget (default 60 seconds). Increase it for large scans or low rate limits. Unresolved pushes, scan errors, timeouts, interrupted passes and final checkpoint write errors produce a nonzero exit. For MQ, success covers publication. It does not confirm remote application.
+
+HTTP batches target 2 MiB before compression. The Rust receiver accepts up to 32 MiB for both the request body and the decoded frame. HTTP 413 and broker size rejections trigger smaller batches. A single oversized item fails independently and remains eligible for retry. For MQ deployments, configure the broker to accept the largest individual envelope.
+
 ## Message-Queue Transports (NATS & Kafka, `--features mq`)
 
 Both NATS (`--features nats`, Core NATS + JetStream) and pure-Rust Kafka (`--features kafka`, `rskafka`) are optional Cargo features. When disabled, direct RESP and HTTP/2 transports work with zero MQ dependencies.
@@ -79,13 +87,20 @@ Both NATS (`--features nats`, Core NATS + JetStream) and pure-Rust Kafka (`--fea
 ### Topic Layout & Wire Format
 
 - **Shared broadcast topic (recommended)**: all sites publish to and subscribe from one topic/subject (default `crdt.delta`, configurable via URL path or `?topic=`/`?subject=`). Receivers filter out self-originated messages (`origin == --site`) in O(1), apply `CRDT.MERGE` in pipelined batches, skip `CRDTSTALE` without retrying (closed by periodic anti-entropy or a direct/HTTP peer), and skip+count `CRDTKEY`.
+- **Broadcast checkpoints** are separate from direct and HTTP checkpoints. Publishers always generate deltas without a receiver-specific base context.
 - **Per-site topics**: also supported by passing distinct topic/subject paths per `--peer` (e.g. `dc2=kafka://broker:9092/crdt.delta.dc2`).
 - **Envelope (`GMQE` v1 binary + JSON interop)**:
   - Binary (`GMQE` v1): `b"GMQE"` (4B) + `version=1` (u8) + `flags` (u8, bit 0 = zstd) + `u16_le(origin_len)` + `origin` + `u64_le(sent_unix_ms)` + batch payload `[u32_le(count), (u32_le(klen), key, u32_le(dlen), delta)*]`.
   - JSON fallback (external producers): `{"site": "<origin>", "key": "<base64>", "delta": "<base64>"}`.
 - **Consumer Offset Resume**:
-  - **Kafka**: committed per `(topic, partition)` inside the `redb` checkpoint (`mq_offsets_v1` table) after `CRDT.MERGE` succeeds; restarts resume from the last applied offset.
+  - **Kafka**: stores the next offset per `(source, topic, partition)` in redb. Source defaults to the sorted, deduplicated bootstrap addresses. Use a unique, stable `?source=west` on each cluster's listener URL if addresses may change. On upgrade, legacy unscoped offsets cannot identify the cluster, so the first run replays from the earliest retained offset. Changing the source also triggers replay.
   - **NATS JetStream**: durable pull consumer (`?jetstream=true&stream=CRDT_DELTAS&durable=<site>`) with explicit `ack` after `CRDT.MERGE` succeeds.
+
+### Kafka conflict recovery
+
+Transient errors retry the same offset. For permanent errors such as `WRONGTYPE` or an invalid envelope, the receiver publishes the original record to `<topic>.dlq` on the source cluster with `crdt-source`, `crdt-site`, `crdt-topic`, `crdt-partition`, `crdt-offset` and `crdt-reason` headers. Only a broker acknowledgement allows the source partition to advance. A failed publication blocks that partition. Alert on the `quarantined` and `quarantine_error` outcomes of `crdt_syncer_mq_messages_total`.
+
+Pre-create the dead-letter topic with suitable replication, size and retention settings and grant the consumer write access. Automatic creation requires create permission and defaults to one partition and one replica. After resolving a conflict, replay the affected records to the intended site. For a dedicated topic you can start a receiver with `--mq-listen kafka://broker:9092/crdt.delta.dlq`. For shared topics, select the affected site's records by header first. Replay can repeat healthy entries in the same batch. CRDT merges are idempotent.
 
 ### Examples
 
@@ -141,7 +156,7 @@ tls_cert = "/etc/crdt-syncer/client.pem"
 tls_key = "/etc/crdt-syncer/client.key"
 ```
 
-CLI flags override values from the TOML file. Passwords are never accepted in URLs; set the environment variable configured by `--password-env` (default `CRDT_SYNCER_PASSWORD`).
+Explicit CLI values, including zero and default values, override TOML at startup and on reload. A CLI `--peer` list takes precedence over the entire file list. To manage peers through TOML, omit `--peer`. An absent `peers` field keeps the live list on reload, while `peers = []` removes all peers. Passwords are never accepted in URLs; set the environment variable configured by `--password-env` (default `CRDT_SYNCER_PASSWORD`).
 
 ## Production Operations
 
@@ -154,7 +169,7 @@ When started with `--config syncer.toml`, sending `SIGHUP` reloads `peers`, `max
 
 ### Per-Peer Rate Limiting
 
-Set `--max-bytes-per-sec` and/or `--max-keys-per-sec` (or in TOML, hot-reloadable via `SIGHUP`) to cap cross-DC WAN bandwidth and Valkey load per peer. Oversized single batches never deadlock; throttle delays are exported via `crdt_syncer_rate_limited_total` and `crdt_syncer_rate_limit_wait_seconds`.
+Set `--max-bytes-per-sec` and/or `--max-keys-per-sec` (or in TOML, hot-reloadable via `SIGHUP`) to cap cross-DC WAN bandwidth and Valkey load per peer. Concurrent batches share a one-second burst allowance. Larger batches wait for their full cost, even across rate changes. Throttle delays are exported via `crdt_syncer_rate_limited_total` and `crdt_syncer_rate_limit_wait_seconds`.
 
 ### Offline Checkpoint Maintenance (`checkpoint`)
 
@@ -189,7 +204,7 @@ ACL SETUSER crdt-syncer on >syncer-password -@all +@crdt-sync +scan +ping +psubs
 - `crdt_syncer_events_received_total{source}` (`keyspace`, `scan`)
 - `crdt_syncer_checkpoint_entries` / `crdt_syncer_checkpoint_flushes_total{result}` / `crdt_syncer_checkpoint_pruned_total`
 - `crdt_syncer_http_requests_total{endpoint, status}` / `crdt_syncer_last_scan_timestamp_seconds`
-- `crdt_syncer_mq_messages_total{backend, direction, outcome}` / `crdt_syncer_mq_consumer_offset{backend, topic, partition}`
+- `crdt_syncer_mq_messages_total{backend, direction, outcome}` / `crdt_syncer_mq_consumer_offset{backend, source, topic, partition}`
 - `crdt_syncer_config_reloads_total{result}` (`ok`, `error`)
 - `crdt_syncer_rate_limited_total{peer, kind}` / `crdt_syncer_rate_limit_wait_seconds{peer, kind}` (`keys`, `bytes`)
 
@@ -210,6 +225,11 @@ CRDT_SYNCER_BIN=./tools/crdt-syncer/target/release/gemini-crdt-syncer \
 python3 tools/crdt-syncer/tests/e2e_test.py \
   --syncer ./tools/crdt-syncer/target/release/gemini-crdt-syncer \
   --module ./build/gemini_crdt.so
+
+# Failure-path regressions (full build, omit broker flags to skip the associated tests)
+python3 tools/crdt-syncer/tests/regression_test.py \
+  --syncer ./tools/crdt-syncer/target/release/gemini-crdt-syncer \
+  --module ./build/gemini_crdt.so --nats 127.0.0.1:4222 --kafka 127.0.0.1:9092
 
 # 3-site MQ soak & chaos test (NATS Core, NATS JetStream, and Apache Kafka 3.9+)
 python3 tools/crdt-syncer/tests/mq_soak_test.py \
@@ -235,7 +255,7 @@ python3 tools/crdt-syncer/tests/ops_e2e_test.py \
 | Python `crdt_syncer.py` (Direct RESP) | 0.212 s | 14,154 keys/s | 1.0× |
 | **Rust `gemini-crdt-syncer` (Direct Pipeline)** | **0.023 s** | **131,481 keys/s** | **9.3×** |
 | Python `crdt_syncer.py` (HTTP/1.1) | 130.006 s | 23 keys/s | 1.0× |
-| **Rust `gemini-crdt-syncer` (HTTP/2 Batch + zstd)** | **0.048 s** | **62,762 keys/s** | **2,717×** |
+| **Rust `gemini-crdt-syncer` (HTTP/1.1 Batch + zstd)** | **0.048 s** | **62,762 keys/s** | **2,717×** |
 
 ## Roadmap
 

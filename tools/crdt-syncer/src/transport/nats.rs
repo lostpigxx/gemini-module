@@ -181,20 +181,19 @@ impl Transport for NatsTransport {
         &'a self,
         items: &'a [MergeBatchItem],
     ) -> Pin<Box<dyn Future<Output = Vec<MergeOutcome>> + Send + 'a>> {
-        Box::pin(async move {
-            if items.is_empty() {
-                return Vec::new();
-            }
-
+        Box::pin(super::send_sized(items, 1_000_000, move |items| async move {
             let client = match self.get_client().await {
                 Ok(c) => c,
                 Err(msg) => {
                     self.metrics.inc_mq("nats", "out", "error", items.len() as u64);
-                    return vec![MergeOutcome::TransientError(msg); items.len()];
+                    return Ok(vec![MergeOutcome::TransientError(msg); items.len()]);
                 }
             };
 
             let envelope = encode_mq_envelope(&self.origin_site, items, self.compress);
+            if envelope.len() > client.max_payload() {
+                return Err(super::TooLarge(format!("NATS max_payload={}", client.max_payload())));
+            }
             self.metrics
                 .add_wire_bytes(&self.peer_site, "out", envelope.len() as u64);
 
@@ -211,7 +210,7 @@ impl Transport for NatsTransport {
                         )
                         .await
                         {
-                            return vec![MergeOutcome::TransientError(e.to_string()); items.len()];
+                            return Ok(vec![MergeOutcome::TransientError(e.to_string()); items.len()]);
                         }
                         *ready = true;
                     }
@@ -240,7 +239,7 @@ impl Transport for NatsTransport {
                 })
                 .observe(started.elapsed().as_secs_f64());
 
-            match pub_res {
+            Ok(match pub_res {
                 Ok(()) => {
                     self.metrics
                         .inc_mq("nats", "out", "published", items.len() as u64);
@@ -253,8 +252,8 @@ impl Transport for NatsTransport {
                     }
                     vec![MergeOutcome::TransientError(msg); items.len()]
                 }
-            }
-        })
+            })
+        }))
     }
 }
 
@@ -421,6 +420,7 @@ async fn run_jetstream_loop(
                                 if let Ok(info) = msg.info() {
                                     metrics.set_mq_offset(
                                         "nats",
+                                        &ep.stream_name,
                                         &ep.subject,
                                         0,
                                         info.stream_sequence as i64,

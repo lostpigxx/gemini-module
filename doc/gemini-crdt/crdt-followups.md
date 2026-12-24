@@ -15,7 +15,8 @@
 **已落地改动。** 生产级 Rust 同步守护进程 [tools/crdt-syncer](../../tools/crdt-syncer/README.md)（`gemini-crdt-syncer`）以 Cargo 可选特性（`--features nats`、`--features kafka`、`--features mq`）实现了完整的 NATS（Core NATS + JetStream 持久化显式 Ack）与纯 Rust Kafka（`rskafka`）发送端与接收端：
 
 - **主题布局与封装**：支持所有站点共用广播主题（默认 `crdt.delta`，接收端按 `origin == --site` 跳过自身回显）及按站点分主题；采用紧凑二进制批量信封 `GMQE` v1（支持 zstd 压缩），同时兼容 JSON 单条格式 `{"site", "key", "delta"}`。
-- **接收端语义与续传**：接收端对消息执行流水线 `CRDT.MERGE`；遇到 `CRDTSTALE` 不重试（由周期性反熵或直连/HTTP 推送补齐）；遇到 `CRDTKEY` 记录告警并跳过计数；Kafka 消费 offset 持久化至 `redb` 检查点（`mq_offsets_v1` 表），进程重启自动断点续消费。
+- **接收端语义与续传**：接收端对消息执行流水线 `CRDT.MERGE`；遇到 `CRDTSTALE` 不重试（由周期性反熵或直连/HTTP 推送补齐）；遇到 `CRDTKEY` 记录告警并跳过计数；Kafka 按来源、主题和分区将下一消费位点持久化到 `redb`。可用 `?source=west` 固定集群标识，默认取排序去重后的引导地址。旧位点缺少来源标识，升级后首次启动会从最早保留的消息回放。
+- **Kafka 冲突恢复**。遇到 `WRONGTYPE` 等永久错误时，接收端把完整消息写入同集群的 `<topic>.dlq`，收到确认才推进原位点。临时错误或隔离写入失败会重试原位点。生产环境应提前配置隔离主题的副本、保留期和写权限。处理冲突后按站点选择消息回放，详见[恢复说明](../../tools/crdt-syncer/README.md#kafka-conflict-recovery)。
 - **可选依赖隔离**：默认构建不启用 MQ feature，零 MQ 依赖下直连 RESP 与 HTTP/2 传输及全部测试照常运行。
 
 **验收结果。** 已在 **Valkey 9.1.1** 上使用真实 `nats:2-alpine` 与 `apache/kafka-native:3.9.0` 通过三站点多活长稳与混沌测试（[tools/crdt-syncer/tests/mq_soak_test.py](../../tools/crdt-syncer/tests/mq_soak_test.py)），覆盖 NATS Core、NATS JetStream 与 Kafka，并发写入期间注入消息重复/乱序回放、TCP 断连丢包、Broker 热重启、AOF 重写与重启、`redb` 消费 offset 续传及主从切换，三站点 40 键 `state_digest` 全一致、8 个计数器精确相等、`dot_conflicts == 0`；默认无 MQ feature 构建与全套 E2E 回归全部通过。

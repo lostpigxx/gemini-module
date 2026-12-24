@@ -17,7 +17,7 @@ mod valkey;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::Parser;
@@ -178,17 +178,15 @@ fn apply_hot_reload(
     next_cfg.max_bytes_per_sec = snap.max_bytes_per_sec;
     next_cfg.max_keys_per_sec = snap.max_keys_per_sec;
 
-    let mut next_peers: Vec<Arc<PeerWorker>> = Vec::with_capacity(snap.peers.len());
+    let mut next_peers = match &snap.peers {
+        Some(peers) => Vec::with_capacity(peers.len()),
+        None => peers_lock.read().clone(),
+    };
     let mut newly_spawned: Vec<Arc<PeerWorker>> = Vec::new();
-    let mut desired_sites = std::collections::HashSet::with_capacity(snap.peers.len());
 
-    for p in &snap.peers {
-        desired_sites.insert(p.site.clone());
+    for p in snap.peers.as_deref().unwrap_or_default() {
         match existing.get(&p.site) {
             Some(old) if old.spec_url == p.raw_url => {
-                // Keep existing worker and update its rate limits live.
-                old.rate_limiter
-                    .update(snap.max_keys_per_sec, snap.max_bytes_per_sec);
                 next_peers.push(old.clone());
             }
             _ => match PeerWorker::build_one(p, &next_cfg, metrics) {
@@ -205,8 +203,20 @@ fn apply_hot_reload(
         }
     }
 
-    // Swap live peer list atomically.
-    *peers_lock.write() = next_peers;
+    let desired_sites: std::collections::HashSet<_> =
+        next_peers.iter().map(|peer| peer.site.clone()).collect();
+
+    // All fallible work must precede changes to shared workers or metrics.
+    {
+        let mut peers = peers_lock.write();
+        for peer in &next_peers {
+            peer.rate_limiter.update(snap.max_keys_per_sec, snap.max_bytes_per_sec);
+        }
+        for peer in &newly_spawned {
+            metrics.set_peer_up(&peer.site, true);
+        }
+        *peers = next_peers;
+    }
 
     // Retire removed or replaced peer workers cleanly in the background.
     let mut removed_count = 0usize;
@@ -224,7 +234,10 @@ fn apply_hot_reload(
             }
             if let Some(old_h) = worker_handles.remove(site) {
                 tokio::spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(10), old_h).await;
+                    let mut old_h = old_h;
+                    if tokio::time::timeout(Duration::from_secs(10), &mut old_h).await.is_err() {
+                        old_h.abort();
+                    }
                 });
             }
         }
@@ -326,12 +339,20 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
         }),
     );
 
-    let Some(local) =
-        connect_local_with_retry(&cfg.local, cfg.cluster, &cfg.tls, shutdown_rx.clone()).await?
-    else {
-        let _ = flusher_shutdown_tx.send(true);
-        let _ = flusher_handle.await;
-        return Ok(());
+    let deadline = Duration::from_secs(cfg.once_timeout_secs);
+    let local = if cfg.once > 0 {
+        tokio::time::timeout(deadline, ValkeyClient::connect(cfg.local.clone(), cfg.cluster, &cfg.tls))
+            .await.map_err(|_| anyhow::anyhow!("--once local connection timed out"))?
+            .map(Arc::new)?
+    } else {
+        let Some(client) =
+            connect_local_with_retry(&cfg.local, cfg.cluster, &cfg.tls, shutdown_rx.clone()).await?
+        else {
+            let _ = flusher_shutdown_tx.send(true);
+            flusher_handle.await??;
+            return Ok(());
+        };
+        client
     };
 
     let admin_handle = if let Some(ref addr) = cfg.metrics_listen {
@@ -393,6 +414,7 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
     let mut worker_handles: HashMap<String, tokio::task::JoinHandle<()>> =
         HashMap::with_capacity(initial_peers.len());
     for p in &initial_peers {
+        metrics.set_peer_up(&p.site, true);
         let h = spawn_peer_dispatcher(
             local.clone(),
             p.clone(),
@@ -444,107 +466,69 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
     // Main periodic SCAN + SIGHUP hot-reload loop.
     let scan_interval = Duration::from_secs_f64(cfg.scan_interval.max(0.01));
     let mut passes = 0u64;
-    let mut next_scan = Instant::now();
     let mut sd_loop = shutdown_rx.clone();
+    let mut delay = Duration::ZERO;
+    let mut failures = Vec::new();
 
     loop {
         if *sd_loop.borrow() {
             break;
         }
-        // Check for pending SIGHUP reload non-blockingly before scanning.
-        while reload_rx.try_recv().is_ok() {
-            if apply_hot_reload(
-                &cfg,
-                &local,
-                &peers_lock,
-                &mut worker_handles,
-                &checkpoints,
-                &metrics,
-                &ttl_secs,
-                &refresh_interval_ms,
-                coalesce_window,
-            ) {
-                // Immediately trigger a SCAN so newly added peers catch up right away.
-                next_scan = Instant::now();
+        let snapshot = peers_lock.read().clone();
+        let scan = async {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-        }
+            local.scan_crdt_batches(cfg.scan_count, async |batch| {
+                metrics.inc_event("scan", batch.len() as u64);
+                for p in &snapshot {
+                    p.coalescer.push_page(&batch).await;
+                    metrics.dirty_queue_depth
+                        .get_or_create(&PeerLabels { peer: p.site.clone() })
+                        .set(p.coalescer.len() as i64);
+                }
+            }).await?;
+            if cfg.once > 0 {
+                wait_all_peers_idle(&snapshot).await;
+            }
+            Ok::<(), crate::resp::RespError>(())
+        };
 
-        let now = Instant::now();
-        if now >= next_scan {
-            let scan_res = local
-                .scan_crdt_batches(cfg.scan_count, |batch| {
-                    metrics.inc_event("scan", batch.len() as u64);
-                    let snapshot = peers_lock.read().clone();
-                    for p in &snapshot {
-                        p.coalescer.push_batch(batch.clone());
-                        metrics
-                            .dirty_queue_depth
-                            .get_or_create(&PeerLabels {
-                                peer: p.site.clone(),
-                            })
-                            .set(p.coalescer.len() as i64);
-                    }
-                })
-                .await;
-
-            match scan_res {
-                Ok(_count) => {
+        // A reload or shutdown must also interrupt a scan blocked on capacity.
+        tokio::select! {
+            _ = sd_loop.changed() => break,
+            Some(()) = reload_rx.recv(), if cfg.once == 0 => {
+                apply_hot_reload(
+                    &cfg, &local, &peers_lock, &mut worker_handles, &checkpoints,
+                    &metrics, &ttl_secs, &refresh_interval_ms, coalesce_window,
+                );
+                delay = Duration::ZERO;
+            }
+            _ = tokio::time::sleep(deadline), if cfg.once > 0 => {
+                failures.push(format!("--once pass {} timed out after {deadline:?}", passes + 1));
+                break;
+            }
+            result = scan => match result {
+                Ok(()) => {
                     passes += 1;
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    metrics.last_scan_timestamp_seconds.set(ts);
-
-                    if cfg.once > 0 {
-                        let snapshot = peers_lock.read().clone();
-                        wait_all_peers_idle(&snapshot, Duration::from_secs(60)).await;
-                        if passes >= cfg.once {
-                            break;
-                        }
-                        next_scan = Instant::now();
-                    } else {
-                        next_scan = Instant::now() + scan_interval;
+                    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                    metrics.last_scan_timestamp_seconds.set(ts.as_secs() as i64);
+                    if cfg.once > 0 && passes >= cfg.once {
+                        break;
                     }
+                    if cfg.once == 0 {
+                        delay = scan_interval;
+                    }
+                }
+                Err(e) if cfg.once > 0 => {
+                    failures.push(format!("--once SCAN failed: {e}"));
+                    break;
                 }
                 Err(e) => {
                     warn!(error = %e, "local Valkey SCAN error; clearing pools and retrying");
                     local.clear_pools().await;
-                    next_scan = Instant::now();
-                    tokio::select! {
-                        _ = sd_loop.changed() => {
-                            if *sd_loop.borrow() {
-                                break;
-                            }
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                    }
+                    delay = Duration::from_millis(500);
                 }
-            }
-        } else {
-            let sleep_for = (next_scan - now).min(Duration::from_millis(200));
-            tokio::select! {
-                _ = sd_loop.changed() => {
-                    if *sd_loop.borrow() {
-                        break;
-                    }
-                }
-                Some(()) = reload_rx.recv() => {
-                    if apply_hot_reload(
-                        &cfg,
-                        &local,
-                        &peers_lock,
-                        &mut worker_handles,
-                        &checkpoints,
-                        &metrics,
-                        &ttl_secs,
-                        &refresh_interval_ms,
-                        coalesce_window,
-                    ) {
-                        next_scan = Instant::now();
-                    }
-                }
-                _ = tokio::time::sleep(sleep_for) => {}
             }
         }
     }
@@ -555,13 +539,34 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
     for p in &final_peers {
         p.coalescer.close();
     }
-    let handles: Vec<_> = worker_handles.into_values().collect();
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        for h in handles {
-            let _ = h.await;
+    let interrupted = cfg.once > 0 && passes < cfg.once;
+    if interrupted && failures.is_empty() {
+        failures.push("--once interrupted before completing all passes".into());
+    }
+    let drain_until = tokio::time::Instant::now() + Duration::from_secs(10);
+    for (site, mut handle) in worker_handles {
+        if interrupted {
+            handle.abort();
+            let _ = handle.await;
+        } else {
+            match tokio::time::timeout_at(drain_until, &mut handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => failures.push(format!("peer {site} worker failed: {e}")),
+                Err(_) => {
+                    handle.abort();
+                    let _ = handle.await;
+                    failures.push(format!("peer {site} drain timed out"));
+                }
+            }
         }
-    })
-    .await;
+    }
+    for p in final_peers {
+        let failed = p.failed_keys();
+        let pending = p.coalescer.len() + p.coalescer.inflight();
+        if failed > 0 || pending > 0 {
+            failures.push(format!("peer {}: {failed} failed keys, {pending} unfinished", p.site));
+        }
+    }
 
     let _ = shutdown_tx.send(true);
     if let Some(h) = event_handle {
@@ -579,8 +584,9 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
     let _ = reporter_handle.await;
     // Flush checkpoints ONLY after all peer workers have drained inflight batches.
     let _ = flusher_shutdown_tx.send(true);
-    let _ = flusher_handle.await;
+    flusher_handle.await??;
 
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join(", "));
     info!(site = %cfg.site, checkpoint_entries = checkpoints.len(), "gemini-crdt-syncer stopped");
     Ok(())
 }
@@ -668,7 +674,7 @@ async fn cmd_serve(args: &ServeArgs, password_env: &str, tls: &TlsFiles) -> Resu
         let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
     }
     let _ = flusher_shutdown_tx.send(true);
-    let _ = flusher_handle.await;
+    flusher_handle.await??;
     Ok(())
 }
 
@@ -775,10 +781,11 @@ async fn main() -> Result<()> {
         key_path: cli.tls_key.clone(),
     };
 
+    let password_env = cli.password_env.as_deref().unwrap_or("CRDT_SYNCER_PASSWORD");
     let res = match &cli.command {
         Command::Run(_) => unreachable!(),
-        Command::Serve(args) => cmd_serve(args, &cli.password_env, &tls).await,
-        Command::GcFloor(args) => run_gc_floor(args, &cli.password_env, &tls).await,
+        Command::Serve(args) => cmd_serve(args, password_env, &tls).await,
+        Command::GcFloor(args) => run_gc_floor(args, password_env, &tls).await,
         Command::Checkpoint(args) => cmd_checkpoint(args),
     };
     guard.shutdown();
