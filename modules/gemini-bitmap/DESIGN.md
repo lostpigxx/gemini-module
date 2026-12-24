@@ -8,7 +8,7 @@
 
 | 文件 | 职责 | 是否包含 `redismodule.h` |
 |---|---|---|
-| `rm_alloc.h` | `RedisModule_Alloc` / 标准分配器测试桩统一封装 | 仅非测试构建 |
+| `include/gemini_alloc.h` | `ValkeyModule_Alloc` / 标准分配器测试桩统一封装（`GEMINI_TESTING`） | 仅非测试构建 |
 | `bitmap_simd.h` | ARM64 NEON / x86-64 运行时 CPUID AVX2 / 标量融合位运算与 `POPCNT` | 否 |
 | `bitmap_container.h/.cc` | `ArrayContainer` / `BitsetContainer` / `RunContainer` 与 3×3 容器运算 | 否 |
 | `roaring32.h/.cc` | 32-bit 有序容器表（`uint16_t -> Container`）与原地维护 | 否 |
@@ -17,7 +17,7 @@
 | `bitmap_codec.h/.cc` | `RB.EXPORT`/`RB.IMPORT` 与 `RB.LOADCHUNK` 紧凑二进制编解码 | 否 |
 | `bitmap_type.h/.cc` | `GmBitmap-` RDB/AOF/`mem_usage2`/`copy2`/`defrag`/`digest` 回调 | 是 |
 | `bitmap_commands.h/.cc` | 29 条 `RB.*` 命令、无符号 64-bit 解析、DoS 防护与 `KeySpecs` | 是 |
-| `redis_bitmap_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`） | 是 |
+| `gemini_bitmap_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`） | 是 |
 
 ## 3. 核心设计要点
 

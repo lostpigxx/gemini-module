@@ -7,7 +7,7 @@ set(GRAPH_CORE_SOURCES
 )
 
 set(GRAPH_MODULE_SOURCES
-  src/redis_graph_module.cc
+  src/gemini_graph_module.cc
   src/graph_type.cc
   src/graph_commands.cc
 )

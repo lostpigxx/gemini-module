@@ -8,7 +8,7 @@
 
 | 文件 | 职责 | 是否包含 `valkeymodule.h` |
 | :--- | :--- | :---: |
-| `rm_alloc.h` | `RedisModule_Alloc` / `std::malloc` 测试桩、`RmAllocator<T>` 与透明 `RmStringMap` | 仅非测试构建 |
+| `include/gemini_alloc.h` | `ValkeyModule_Alloc` / `std::malloc` 测试桩（`GEMINI_TESTING`）、`RmAllocator<T>` 与透明 `RmStringMap` | 仅非测试构建 |
 | `q_types.h` | `JobState`、`BackoffType`、`OnDepFail`、`EnqueueOpts`、`JobSnapshot`、`TickResult`、`QErr` | 否 |
 | `q_engine.h/.cc` | `QueueEngine` 状态机、槽位池、五大自动压缩堆索引、DAG 依赖推进与失败级联、去重表 | 否 |
 | `q_codec.h/.cc` | `GMQU` v2 规范二进制编解码（兼容读取 v1）、64 KB 分块与表示无关 Canonical 128-bit Digest | 否 |
@@ -16,7 +16,7 @@
 | `q_schedule.h` | 按到期时间和终态数索引队列，有界选择待推进的键 | 否 |
 | `q_timer.h/.cc` | 全局活跃队列注册表（支持 `FlushDB`/`SwapDB`/`RdbLoad`）与主节点周期性推进定时器 | 是 |
 | `q_commands.h/.cc` | 15 条 `Q.*` 命令、`BlockClientOnKeys` 零轮询阻塞消费、确定性 `NOW` 复制、`KeySpecs` | 是 |
-| `redis_queue_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG` 与 `INFO GeminiQueue` | 是 |
+| `gemini_queue_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG` 与 `INFO GeminiQueue` | 是 |
 
 ## 3. 核心设计要点
 

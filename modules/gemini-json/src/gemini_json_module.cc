@@ -8,7 +8,7 @@ extern "C" {
 #include "json_type.h"
 #include "json_path.h"
 
-// Data type identifiers (exactly 9 chars each, per Redis Module API).
+// Data type identifiers (exactly 9 chars each, per Valkey Module API).
 //   Native:  independent operation, binary RDB format.
 //   Compat:  matches RedisJSON's type name for cross-module RDB migration.
 static constexpr const char* kTypeNameNative = "GmJsonDo-";
@@ -25,7 +25,7 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
     return VALKEYMODULE_ERR;
   }
 
-  // Register native Redis 7 / Valkey 9 module config (supports CONFIG GET & CONFIG REWRITE).
+  // Register native Valkey 9 module config (supports CONFIG GET & CONFIG REWRITE).
   JsonCompatMode = false;
   if (ValkeyModule_RegisterBoolConfig(
           ctx, "compat-mode", 0, VALKEYMODULE_CONFIG_IMMUTABLE,

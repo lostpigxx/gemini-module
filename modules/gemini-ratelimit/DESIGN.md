@@ -8,13 +8,13 @@
 
 | 文件 | 职责 | 是否包含 `valkeymodule.h` |
 | :--- | :--- | :--- |
-| `rm_alloc.h` | `RedisModule_Alloc` / `std::malloc` 测试桩及 `RmAllocator<T>` | 仅非测试构建 |
+| `include/gemini_alloc.h` | `ValkeyModule_Alloc` / `std::malloc` 测试桩及 `RmAllocator<T>`（`GEMINI_TESTING`） | 仅非测试构建 |
 | `rl_types.h` | `RuleType`、`RuleConfig`、`RuleState`、`LeaseRecord`、`AcquireResult`、`RlErr` | 否 |
 | `rl_engine.h/.cc` | `QuotaLimiter` 核心引擎：GCRA / TokenBucket / SlidingWindow / Concurrency、两阶段原子扣减与结算、租约堆压缩 | 否 |
 | `rl_codec.h/.cc` | `GMRL` v1 紧凑二进制编解码、64 KB 分块与表示无关 Canonical 128-bit Digest | 否 |
 | `rl_type.h/.cc` | `GmRLimit-` RDB / AOF / `mem_usage2` / `copy2` / `free_effort2` / `defrag` / `digest` 回调 | 是 |
 | `rl_commands.h/.cc` | 12 条 `RL.*` 命令、确定性 `NOW` 复制、`KeySpecs`，`RL.LOADCHUNK` 单独声明 `admin`，其余命令使用服务器按标志分配的分类 | 是 |
-| `redis_ratelimit_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG` 与 `INFO GeminiRateLimit` | 是 |
+| `gemini_ratelimit_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG` 与 `INFO GeminiRateLimit` | 是 |
 
 ## 3. 核心设计要点
 

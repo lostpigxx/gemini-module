@@ -4,7 +4,7 @@ set(QUEUE_CORE_SOURCES
 )
 
 set(QUEUE_MODULE_SOURCES
-  src/redis_queue_module.cc
+  src/gemini_queue_module.cc
   src/q_type.cc
   src/q_timer.cc
   src/q_commands.cc

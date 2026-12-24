@@ -22,7 +22,7 @@ import json, shlex, subprocess, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     entries = json.load(f)
 
-entry = next(e for e in entries if e["file"].endswith("redis_json_module.cc"))
+entry = next(e for e in entries if e["file"].endswith("gemini_json_module.cc"))
 args = shlex.split(entry["command"])
 compiler = args[0]
 flags = []

@@ -19,7 +19,7 @@ gemini-search 是一个基于 C++20 从零实现的 Redis 全文检索、向量�
 ```
 modules/gemini-search/
   src/
-    redis_search_module.cc   # 模块入口：ValkeyModule_OnLoad，注册 GmSearch- 与全部回调
+    gemini_search_module.cc  # 模块入口：ValkeyModule_OnLoad，注册 GmSearch- 与全部回调
     search_commands.h/.cc    # 公共入口 + RegisterSearchCommands + 1s 周期维护定时器
     search_internal.h        # 命令层内部共享声明（状态访问器、helper、命令函数）
     search_state.cc          # 全局状态（g_indices/g_aliases/g_cursors/词典/配置）与公共 helper

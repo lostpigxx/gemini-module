@@ -352,7 +352,7 @@ foreach cmd {CARD RANK SELECT INTERSECTS STAT ADD REM SET FLIP} {
 # UNLINK exercises FreeEffortBitmap2 + RoaringBitmap::FreeEffort()
 assert_eq "UNLINK bitmap key" [redis_command $fd UNLINK bm_lim] "1"
 
-# Module INFO section callback (redis_bitmap_module.cc)
+# Module INFO section callback (gemini_bitmap_module.cc)
 set mod_info [redis_command $fd INFO GeminiBitmap]
 assert_eq "INFO GeminiBitmap contains GmBitmap-" [expr {[string first "GmBitmap-" $mod_info] >= 0}] "1"
 assert_eq "INFO GeminiBitmap contains simd_backend" [expr {[string first "simd_backend:" $mod_info] >= 0}] "1"
