@@ -369,9 +369,9 @@ modules/gemini-bloom/
 ```
 
 **关键设计原则**：
-- Core 层（bloom_filter、sb_chain、murmur2）不依赖 `redismodule.h`，可独立编译和测试
+- Core 层（bloom_filter、sb_chain、murmur2）不依赖 `valkeymodule.h`，可独立编译和测试
 - 通过 `include/gemini_alloc.h` 的 `GEMINI_TESTING` 宏在测试环境中切换为标准 malloc，避免 GNU ld 链接问题
-- 序列化逻辑集中在 `bloom_rdb.cc`，使 Redis Module API 依赖不扩散到 core 层
+- 序列化逻辑集中在 `bloom_rdb.cc`，使 Valkey Module API 依赖不扩散到 core 层
 
 ### 4.3 核心类型
 
@@ -398,14 +398,14 @@ modules/gemini-bloom/
 ### 4.4 内存管理
 
 - 所有内存分配通过 `include/gemini_alloc.h` 的 `RMAlloc` / `RMCalloc` / `RMFree`
-- 生产环境映射到 `RedisModule_Alloc` / `RedisModule_Calloc` / `RedisModule_Free`
+- 生产环境映射到 `ValkeyModule_Alloc` / `ValkeyModule_Calloc` / `ValkeyModule_Free`
 - 测试环境（`GEMINI_TESTING` 宏）映射到标准 `malloc` / `calloc` / `free`
 - `ScalingBloomFilter` 本身通过 `RMAlloc(sizeof(...))` + placement new 创建，析构 + `RMFree` 释放
 - `BloomLayer` 的 bit array 通过 `RMCalloc` 分配（零初始化）
 
 ### 4.5 Module Type Callbacks
 
-`MBbloom--` 注册的 `RedisModuleTypeMethods`：
+`MBbloom--` 注册的 `ValkeyModuleTypeMethods`：
 
 | Callback | 实现 | 作用 |
 |---|---|---|
@@ -627,7 +627,7 @@ RDB 文件、LOADCHUNK payload 均视为非信任输入：
 
 **GTest 与 Valkey 解耦**：通过 `GEMINI_TESTING` 编译宏，`include/gemini_alloc.h` 将 `RMAlloc`/`RMFree` 映射为标准 `malloc`/`free`，使 core 层代码可以脱离 Valkey server 独立编译运行。这同时避免了 GNU ld 要求所有 `extern` 符号可解析的跨平台链接问题（详见 `doc/cross_platform_linking.md`）。
 
-**RDB Mock**：`bloom_rdb_test` 使用 `MockRdbStream`（`include/mock_redismodule_io.h`）模拟 Redis Module IO API。mock 将 `RedisModule_SaveUnsigned` / `RedisModule_LoadUnsigned` 等函数指针指向内存 buffer 实现，支持写入后 rewind 读回，完整覆盖序列化 round-trip 而无需启动 Redis。
+**RDB Mock**：`bloom_rdb_test` 使用 `MockRdbStream`（`include/mock_valkeymodule_io.h`）模拟 Valkey Module IO API。mock 将 `ValkeyModule_SaveUnsigned` / `ValkeyModule_LoadUnsigned` 等函数指针指向内存 buffer 实现，支持写入后 rewind 读回，完整覆盖序列化 round-trip 而无需启动 Valkey。
 
 **TCL 进程隔离**：每次运行 `bloom_test.tcl` 会在随机端口启动独立 redis-server 实例，加载编译好的 `gemini_bloom.so`，测试完成后自动 SHUTDOWN。测试之间不共享 Redis 实例状态（AOF 测试会重启 server）。TCL 客户端实现了完整的 RESP2 协议解析（含 `redis_read_reply_nothrow` 变体用于读取包含 per-element error 的数组）。
 

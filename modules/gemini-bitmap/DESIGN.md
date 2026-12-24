@@ -6,7 +6,7 @@
 
 ## 2. 源码结构与跨平台隔离
 
-| 文件 | 职责 | 是否包含 `redismodule.h` |
+| 文件 | 职责 | 是否包含 `valkeymodule.h` |
 |---|---|---|
 | `include/gemini_alloc.h` | `ValkeyModule_Alloc` / 标准分配器测试桩统一封装（`GEMINI_TESTING`） | 仅非测试构建 |
 | `bitmap_simd.h` | ARM64 NEON / x86-64 运行时 CPUID AVX2 / 标量融合位运算与 `POPCNT` | 否 |
