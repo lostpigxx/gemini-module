@@ -4,7 +4,7 @@ set(RATELIMIT_CORE_SOURCES
 )
 
 set(RATELIMIT_MODULE_SOURCES
-  src/redis_ratelimit_module.cc
+  src/gemini_ratelimit_module.cc
   src/rl_type.cc
   src/rl_commands.cc
 )

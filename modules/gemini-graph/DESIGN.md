@@ -8,7 +8,7 @@
 
 | 文件 | 职责 | 是否包含 `valkeymodule.h` |
 |---|---|---|
-| `rm_alloc.h` | `RedisModule_Alloc` / `std::malloc` 测试桩及 `RmAllocator<T>` | 仅非测试构建 |
+| `include/gemini_alloc.h` | `ValkeyModule_Alloc` / `std::malloc` 测试桩及 `RmAllocator<T>`（`GEMINI_TESTING`） | 仅非测试构建 |
 | `graph_types.h` | `NodeId`/`EdgeId`/`SymId`、`TemporalSpan`、`AdjEntry`（16B）、`TimeFilter`、`GraphErr` | 否 |
 | `graph_symbol.h/.cc` | 图内字符串驻留表 `SymbolTable` 与 24B SSO `PropValue` | 否 |
 | `graph_store.h/.cc` | `Graph` 存储引擎：`NodeStore`、`EdgeStore`、`ExtIdMap`、出入双邻接表、`LabelIndex`、CRUD 与 `SupersedeEdge` | 否 |
@@ -17,7 +17,7 @@
 | `graph_codec.h/.cc` | `GMGR` v1 紧凑二进制编解码器、64 KB 分块与表示无关 Canonical 128-bit Digest | 否 |
 | `graph_type.h/.cc` | `GmGraph--` RDB / AOF / `mem_usage2` / `copy2` / `free_effort2` / `digest` 回调。已注册的 `defrag` 直接返回，不移动图对象。 | 是 |
 | `graph_commands.h/.cc` | 18 条 `G.*` 命令、`*` 时间戳确定性复制、`KeySpecs` 与 ACL | 是 |
-| `redis_graph_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG` 与 `INFO GeminiGraph` | 是 |
+| `gemini_graph_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG` 与 `INFO GeminiGraph` | 是 |
 
 ## 3. 核心设计要点
 

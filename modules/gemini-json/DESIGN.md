@@ -33,8 +33,8 @@
 | `json_path.h / .cc` | JSONPath 解析器、LRU 路径缓存、预编译正则与 RFC 9535 Filter 求值引擎 |
 | `json_type.h / .cc` | Valkey 9.1 `ValkeyModuleType` 回调（RDB、AOF、`mem_usage2`、`copy2`、`free_effort2`、`defrag`、`digest`） |
 | `json_commands.h / .cc` | 全部 `JSON.*` 命令入口、参数校验、KeySpecs 与 keyspace 通知 |
-| `redis_json_module.cc` | `ValkeyModule_OnLoad`、`CLUSTER MIGRATESLOTS` 支持与 `COMPAT` 模式开关 |
-| `rm_alloc.h` | `ValkeyModule_Alloc` / 标准分配器测试桩统一封装 |
+| `gemini_json_module.cc` | `ValkeyModule_OnLoad`、`CLUSTER MIGRATESLOTS` 支持与 `COMPAT` 模式开关 |
+| `include/gemini_alloc.h` | `ValkeyModule_Alloc` / 标准分配器测试桩统一封装（`GEMINI_TESTING`） |
 
 ### 2.2 紧凑 DOM 内存布局（Phases 1–10）
 - **`JsonValue`（16 字节，直接命中 jemalloc 16B size class）**：

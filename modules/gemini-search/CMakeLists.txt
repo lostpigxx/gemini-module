@@ -24,7 +24,7 @@ set(SEARCH_CORE_SOURCES
 )
 
 set(SEARCH_MODULE_SOURCES
-  src/redis_search_module.cc
+  src/gemini_search_module.cc
   src/search_commands.cc
   src/search_index_cmds.cc
   src/search_query_cmds.cc

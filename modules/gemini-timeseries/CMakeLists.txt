@@ -9,7 +9,7 @@ set(TS_CORE_SOURCES
 )
 
 set(TS_MODULE_SOURCES
-  src/redis_timeseries_module.cc
+  src/gemini_timeseries_module.cc
   src/ts_type.cc
   src/ts_commands.cc
 )

@@ -6,7 +6,7 @@ set(JSON_CORE_SOURCES
 )
 
 set(JSON_MODULE_SOURCES
-  src/redis_json_module.cc
+  src/gemini_json_module.cc
   src/json_type.cc
   src/json_commands.cc
 )

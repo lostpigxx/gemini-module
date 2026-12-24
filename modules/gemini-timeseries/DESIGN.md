@@ -8,7 +8,7 @@
 
 | 文件 | 职责 | 是否包含 `valkeymodule.h` |
 |---|---|---|
-| `rm_alloc.h` | `RedisModule_Alloc` / 标准分配器测试桩统一封装 | 仅非测试构建 |
+| `include/gemini_alloc.h` | `ValkeyModule_Alloc` / 标准分配器测试桩统一封装（`GEMINI_TESTING`） | 仅非测试构建 |
 | `ts_types.h` | 基础枚举与 POD（`Sample`、`ChunkSummary`、`AggType`、`DuplicatePolicy`、`ComputeBucketStart`/`End`） | 否 |
 | `ts_gorilla.h/.cc` | 位流读写器、Delta-of-Delta 时间戳与 XOR IEEE-754 浮点编解码器 | 否 |
 | `ts_simd.h` | ARM64 NEON / x86-64 运行时 CPUID AVX2 / 标量无压缩块归约 | 否 |
@@ -20,7 +20,7 @@
 | `ts_codec.h/.cc` | `TS.LOADCHUNK` 分块二进制编解码器 | 否 |
 | `ts_type.h/.cc` | `GmTSeries` RDB / AOF / `mem_usage2` / `copy2` / `unlink2` / `defrag` / `digest` 回调 | 是 |
 | `ts_commands.h/.cc` | 18 条 `TS.*` 命令、`*` 时间戳确定性复制、`KeySpecs` 与 ACL | 是 |
-| `redis_timeseries_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG`、`INFO`、事件订阅 | 是 |
+| `gemini_timeseries_module.cc` | `ValkeyModule_OnLoad` 单入口（官方 `valkeymodule.h`）、`CONFIG`、`INFO`、事件订阅 | 是 |
 
 ## 3. 核心设计要点
 

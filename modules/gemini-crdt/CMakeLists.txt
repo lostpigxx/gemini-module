@@ -6,7 +6,7 @@ set(CRDT_CORE_SOURCES
 )
 
 set(CRDT_MODULE_SOURCES
-  src/redis_crdt_module.cc
+  src/gemini_crdt_module.cc
   src/crdt_type.cc
   src/crdt_commands.cc
 )

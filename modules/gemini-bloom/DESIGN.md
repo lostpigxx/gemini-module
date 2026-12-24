@@ -318,14 +318,14 @@ gemini-bloom 在反序列化路径上比 RedisBloom 做了更多校验：
 ```
 modules/gemini-bloom/
   src/
-    redis_bloom_module.cc   # 模块入口：RedisModule_OnLoad，注册全部 5 种 data type 与命令
+    gemini_bloom_module.cc  # 模块入口：ValkeyModule_OnLoad，注册全部 5 种 data type 与命令
     bloom_commands.cc/h     # BF.* 命令处理函数，Redis Module API 交互
     bloom_rdb.cc/h          # RDB/wire 序列化反序列化，Module type callbacks
     bloom_config.h          # BF 默认参数与运行时配置
     bloom_filter.cc/h       # 单层 BloomLayer：创建、insert、test、参数计算
     sb_chain.cc/h           # ScalingBloomFilter：多层管理、自动扩容
     murmur2.cc/h            # MurmurHash2 / MurmurHash64A
-    rm_alloc.h              # 内存分配抽象（RedisModule_Alloc 或 malloc）
+    (include/gemini_alloc.h) # 内存分配抽象（ValkeyModule_Alloc 或 malloc）
     # 以下为其他数据类型（不在本文档范围内），每种类型同样分为 core / rdb / commands 三层
     cuckoo_filter.cc/h  cf_chain.cc/h  cf_rdb.cc/h  cf_commands.cc/h  cf_config.h   # CF.*
     cms_sketch.cc/h     cms_rdb.cc/h   cms_commands.cc/h                                 # CMS.*
@@ -350,7 +350,7 @@ modules/gemini-bloom/
 ```
 ┌─────────────────────────────────────────────────────┐
 │  Redis Module API Layer                             │
-│  redis_bloom_module.cc  bloom_commands.cc            │
+│  gemini_bloom_module.cc  bloom_commands.cc           │
 │  bloom_config.h  cf_config.h                        │
 ├─────────────────────────────────────────────────────┤
 │  Serialization Layer                                │
@@ -364,14 +364,14 @@ modules/gemini-bloom/
 │  murmur2.cc  (Hash functions)                        │
 ├─────────────────────────────────────────────────────┤
 │  Memory Abstraction                                 │
-│  rm_alloc.h  (RMAlloc/RMFree)                        │
+│  include/gemini_alloc.h  (RMAlloc/RMFree)            │
 └─────────────────────────────────────────────────────┘
 ```
 
 **关键设计原则**：
-- Core 层（bloom_filter、sb_chain、murmur2）不依赖 `redismodule.h`，可独立编译和测试
-- 通过 `rm_alloc.h` 的 `REDIS_BLOOM_TESTING` 宏在测试环境中切换为标准 malloc，避免 GNU ld 链接问题
-- 序列化逻辑集中在 `bloom_rdb.cc`，使 Redis Module API 依赖不扩散到 core 层
+- Core 层（bloom_filter、sb_chain、murmur2）不依赖 `valkeymodule.h`，可独立编译和测试
+- 通过 `include/gemini_alloc.h` 的 `GEMINI_TESTING` 宏在测试环境中切换为标准 malloc，避免 GNU ld 链接问题
+- 序列化逻辑集中在 `bloom_rdb.cc`，使 Valkey Module API 依赖不扩散到 core 层
 
 ### 4.3 核心类型
 
@@ -397,15 +397,15 @@ modules/gemini-bloom/
 
 ### 4.4 内存管理
 
-- 所有内存分配通过 `rm_alloc.h` 的 `RMAlloc` / `RMCalloc` / `RMFree`
-- 生产环境映射到 `RedisModule_Alloc` / `RedisModule_Calloc` / `RedisModule_Free`
-- 测试环境（`REDIS_BLOOM_TESTING` 宏）映射到标准 `malloc` / `calloc` / `free`
+- 所有内存分配通过 `include/gemini_alloc.h` 的 `RMAlloc` / `RMCalloc` / `RMFree`
+- 生产环境映射到 `ValkeyModule_Alloc` / `ValkeyModule_Calloc` / `ValkeyModule_Free`
+- 测试环境（`GEMINI_TESTING` 宏）映射到标准 `malloc` / `calloc` / `free`
 - `ScalingBloomFilter` 本身通过 `RMAlloc(sizeof(...))` + placement new 创建，析构 + `RMFree` 释放
 - `BloomLayer` 的 bit array 通过 `RMCalloc` 分配（零初始化）
 
 ### 4.5 Module Type Callbacks
 
-`MBbloom--` 注册的 `RedisModuleTypeMethods`：
+`MBbloom--` 注册的 `ValkeyModuleTypeMethods`：
 
 | Callback | 实现 | 作用 |
 |---|---|---|
@@ -625,9 +625,9 @@ RDB 文件、LOADCHUNK payload 均视为非信任输入：
 
 ### 7.2 测试隔离策略
 
-**GTest 与 Redis 解耦**：通过 `REDIS_BLOOM_TESTING` 编译宏，`rm_alloc.h` 将 `RMAlloc`/`RMFree` 映射为标准 `malloc`/`free`，使 core 层代码可以脱离 Redis server 独立编译运行。这同时避免了 GNU ld 要求所有 `extern` 符号可解析的跨平台链接问题（详见 `doc/cross_platform_linking.md`）。
+**GTest 与 Valkey 解耦**：通过 `GEMINI_TESTING` 编译宏，`include/gemini_alloc.h` 将 `RMAlloc`/`RMFree` 映射为标准 `malloc`/`free`，使 core 层代码可以脱离 Valkey server 独立编译运行。这同时避免了 GNU ld 要求所有 `extern` 符号可解析的跨平台链接问题（详见 `doc/cross_platform_linking.md`）。
 
-**RDB Mock**：`bloom_rdb_test` 使用 `MockRdbStream`（`include/mock_redismodule_io.h`）模拟 Redis Module IO API。mock 将 `RedisModule_SaveUnsigned` / `RedisModule_LoadUnsigned` 等函数指针指向内存 buffer 实现，支持写入后 rewind 读回，完整覆盖序列化 round-trip 而无需启动 Redis。
+**RDB Mock**：`bloom_rdb_test` 使用 `MockRdbStream`（`include/mock_valkeymodule_io.h`）模拟 Valkey Module IO API。mock 将 `ValkeyModule_SaveUnsigned` / `ValkeyModule_LoadUnsigned` 等函数指针指向内存 buffer 实现，支持写入后 rewind 读回，完整覆盖序列化 round-trip 而无需启动 Valkey。
 
 **TCL 进程隔离**：每次运行 `bloom_test.tcl` 会在随机端口启动独立 redis-server 实例，加载编译好的 `gemini_bloom.so`，测试完成后自动 SHUTDOWN。测试之间不共享 Redis 实例状态（AOF 测试会重启 server）。TCL 客户端实现了完整的 RESP2 协议解析（含 `redis_read_reply_nothrow` 变体用于读取包含 per-element error 的数组）。
 
@@ -695,7 +695,7 @@ tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
 
 ### 8.1 原生模块配置
 
-`redis_bloom_module.cc` 注册 `GeminiBloom.*` 配置。启动时可使用 `--geminibloom.bf-initial-size 500` 等选项，也可在 `redis.conf` 中设置。模块拒绝位置参数。运行时通过 `CONFIG GET`、`CONFIG SET` 和 `CONFIG REWRITE` 管理默认值。各项范围见 [BF 和 CF 配置表](README.md#runtime-configuration-config-getset)。
+`gemini_bloom_module.cc` 注册 `GeminiBloom.*` 配置。启动时可使用 `--geminibloom.bf-initial-size 500` 等选项，也可在 `valkey.conf` 中设置。模块拒绝位置参数。运行时通过 `CONFIG GET`、`CONFIG SET` 和 `CONFIG REWRITE` 管理默认值。各项范围见 [BF 和 CF 配置表](README.md#runtime-configuration-config-getset)。
 
 ### 8.2 与 RedisBloom 配置差异
 

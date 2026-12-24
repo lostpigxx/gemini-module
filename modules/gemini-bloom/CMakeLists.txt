@@ -18,7 +18,7 @@ set(BLOOM_RDB_SOURCES
 )
 
 set(BLOOM_MODULE_SOURCES
-  src/redis_bloom_module.cc
+  src/gemini_bloom_module.cc
   src/bloom_commands.cc
   src/cf_commands.cc
   src/cms_commands.cc

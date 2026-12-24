@@ -7,7 +7,7 @@ set(BITMAP_CORE_SOURCES
 )
 
 set(BITMAP_MODULE_SOURCES
-  src/redis_bitmap_module.cc
+  src/gemini_bitmap_module.cc
   src/bitmap_type.cc
   src/bitmap_commands.cc
 )
