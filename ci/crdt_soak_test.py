@@ -33,6 +33,7 @@ from soak_resp import RespClient as AdminClient
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SYNCER = os.path.join(ROOT, "examples", "crdt_syncer", "crdt_syncer.py")
+SYNCER_BIN = os.environ.get("CRDT_SYNCER_BIN", "").strip()
 sys.path.insert(0, os.path.dirname(SYNCER))
 import crdt_syncer as cs  # noqa: E402
 
@@ -226,7 +227,8 @@ class Syncers:
         self.stop()
         urls = {s.name: s.primary.url() for s in sites}
         for s in sites:
-            cmd = [sys.executable, SYNCER, "--log-level", "WARNING", "run", "--site", s.name,
+            base_cmd = [SYNCER_BIN] if SYNCER_BIN else [sys.executable, SYNCER]
+            cmd = base_cmd + ["--log-level", "WARNING", "run", "--site", s.name,
                    "--redis", urls[s.name], "--scan-interval", "0.3", "--refresh-interval", "1", "--events"]
             for o in sites:
                 if o is s:

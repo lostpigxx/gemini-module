@@ -4,27 +4,21 @@
 
 | 编号 | 事项 | 类别 | 状态 |
 |---|---|---|---|
-| 1 | 同步器的 Kafka 与 NATS 传输 | 功能 | 待实现 |
+| 1 | 同步器的 Kafka 与 NATS 传输 | 功能 | 已完成 |
 | 2 | Valkey 9 在线槽迁移 | 功能 | 已完成 |
 | 3 | 写入者回收（`GMCD` v2 两阶段代际折叠） | 语义改动 | 已完成 |
 | 4 | 信任边界加固 | 安全 | 已完成 |
 | 5 | 尚未验证的部分 | 验证 | 进行中 |
 
-## 1. 同步器的 Kafka 与 NATS 传输
+## 1. 同步器的 Kafka 与 NATS 传输（已完成，`tools/crdt-syncer`）
 
-**现状。** 示例同步器 `examples/crdt_syncer/crdt_syncer.py` 实现了直连（`DirectTransport`）与 HTTP（`HttpTransport`）两种传输。消息队列只有接口 `BroadcastTransport`，其 `send()` 抛出 `NotImplementedError`；接口注释给出了两种主题布局：所有站点共用一个主题发布事件增量，或按站点分主题并以确认主题回传上下文。
+**已落地改动。** 生产级 Rust 同步守护进程 [tools/crdt-syncer](../../tools/crdt-syncer/README.md)（`gemini-crdt-syncer`）以 Cargo 可选特性（`--features nats`、`--features kafka`、`--features mq`）实现了完整的 NATS（Core NATS + JetStream 持久化显式 Ack）与纯 Rust Kafka（`rskafka`）发送端与接收端：
 
-**需要完成的工作。**
+- **主题布局与封装**：支持所有站点共用广播主题（默认 `crdt.delta`，接收端按 `origin == --site` 跳过自身回显）及按站点分主题；采用紧凑二进制批量信封 `GMQE` v1（支持 zstd 压缩），同时兼容 JSON 单条格式 `{"site", "key", "delta"}`。
+- **接收端语义与续传**：接收端对消息执行流水线 `CRDT.MERGE`；遇到 `CRDTSTALE` 不重试（由周期性反熵或直连/HTTP 推送补齐）；遇到 `CRDTKEY` 记录告警并跳过计数；Kafka 消费 offset 持久化至 `redb` 检查点（`mq_offsets_v1` 表），进程重启自动断点续消费。
+- **可选依赖隔离**：默认构建不启用 MQ feature，零 MQ 依赖下直连 RESP 与 HTTP/2 传输及全部测试照常运行。
 
-- 选定主题布局并实现 Kafka 与 NATS 的发送端和接收端。接收端对每条消息执行 `CRDT.MERGE`；遇到 `CRDTSTALE` 时不重试该消息，由周期性的带上下文推送补齐缺口；遇到 `CRDTKEY` 时跳过并计数，与现有传输一致。
-- 客户端库作为可选依赖，未安装时直连与 HTTP 传输照常可用。
-- 在同步器 README 中写明消息格式、主题命名与运行参数。
-
-**验收方法。**
-
-- 以 Kafka 和 NATS 分别运行三站点的长时间运行测试（与 `ci/crdt_soak_test.py` 相同的写入负载、重启与故障切换），结束后各站点每个键的 `CRDT.INFO` 摘要一致，计数器键的值与写入总和相等。
-- 在测试中注入消息重复、乱序、丢失与代理重启，结论不变。
-- 未安装客户端库时，现有同步器测试全部通过。
+**验收结果。** 已在 **Valkey 9.1.1** 上使用真实 `nats:2-alpine` 与 `apache/kafka-native:3.9.0` 通过三站点多活长稳与混沌测试（[tools/crdt-syncer/tests/mq_soak_test.py](../../tools/crdt-syncer/tests/mq_soak_test.py)），覆盖 NATS Core、NATS JetStream 与 Kafka，并发写入期间注入消息重复/乱序回放、TCP 断连丢包、Broker 热重启、AOF 重写与重启、`redb` 消费 offset 续传及主从切换，三站点 40 键 `state_digest` 全一致、8 个计数器精确相等、`dot_conflicts == 0`；默认无 MQ feature 构建与全套 E2E 回归全部通过。
 
 ## 2. Valkey 9 在线槽迁移（已完成）
 

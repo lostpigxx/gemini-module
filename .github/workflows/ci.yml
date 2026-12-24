@@ -195,3 +195,66 @@ jobs:
           ccache --zero-stats
           bash ci/run_tests.sh
           ccache --show-stats
+
+  # ── Linux Valkey 9.1.1: Rust gemini-crdt-syncer Unit / E2E / Ops / Soak / NATS ──
+  linux-crdt-syncer:
+    name: Linux (Valkey 9.1.1, Rust gemini-crdt-syncer)
+    runs-on: ubuntu-22.04
+    container:
+      image: valkey/valkey:9.1.1
+    services:
+      nats:
+        image: nats:2-alpine
+        ports:
+          - 4222:4222
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install build & test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config g++ libssl-dev openssl python3 curl ca-certificates
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            tools/crdt-syncer/target
+          key: cargo-crdt-syncer-${{ runner.os }}-${{ hashFiles('tools/crdt-syncer/Cargo.lock') }}
+          restore-keys: |
+            cargo-crdt-syncer-${{ runner.os }}-
+
+      - name: Build gemini_crdt.so
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target gemini_crdt -j"$(nproc)"
+
+      - name: Run Rust unit/property tests (default & full features) and build release binary
+        working-directory: tools/crdt-syncer
+        run: |
+          cargo check --locked
+          cargo test --locked
+          cargo test --locked --features full
+          cargo build --release --locked --features full
+
+      - name: Run Valkey 9.1.1 E2E, Phase 3 ops, 3-site soak, and NATS chaos tests
+        run: |
+          BIN="$PWD/tools/crdt-syncer/target/release/gemini-crdt-syncer"
+          python3 tools/crdt-syncer/tests/e2e_test.py \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --bench-keys 0
+          python3 tools/crdt-syncer/tests/ops_e2e_test.py \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --test-otel
+          CRDT_SYNCER_BIN="$BIN" SOAK_DURATION_SEC=15 \
+            python3 ci/crdt_soak_test.py ./build/gemini_crdt.so
+          python3 tools/crdt-syncer/tests/mq_soak_test.py \
+            --backend nats --broker-host nats --broker-port 4222 \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --duration 15

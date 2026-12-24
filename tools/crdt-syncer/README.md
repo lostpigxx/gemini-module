@@ -1,0 +1,245 @@
+# gemini-crdt-syncer
+
+Production-grade, single-binary cross-datacenter synchronization daemon for [`gemini-crdt`](../../modules/gemini-crdt/README.md) on **Valkey 9.1+**.
+
+It upgrades the zero-dependency Python reference implementation ([`examples/crdt_syncer/crdt_syncer.py`](../../examples/crdt_syncer/crdt_syncer.py)) with:
+
+- **High throughput**: per-peer concurrent async workers, two-stage local Valkey pipelining (`CRDT.CONTEXT` -> filter -> `CRDT.DELTA`), bounded hot-key coalescing, and HTTP/2 binary batching (`/v1/merge-batch`) with zstd compression.
+- **Crash/restart resume**: embedded [`redb`](https://github.com/cberner/redb) checkpoint store persisting `(peer, key) -> remote_ctx` and Kafka consumer offsets in batched ACID transactions so restarts resume incrementally without full-state resync storms.
+- **Transport security**: `rustls` TLS & mTLS support for both `rediss://` Valkey connections and `https://` HTTP/2 receiver/client links.
+- **Optional MQ transports**: pure-Rust NATS (Core + JetStream durable explicit-ack) and Kafka (`rskafka`) sender & receiver behind `--features nats,kafka,mq`.
+- **Production operations**: `SIGHUP` dynamic hot-reload (add/replace/remove peers, rate limits, TTL), per-peer bytes/sec & keys/sec token-bucket rate limiters, runtime checkpoint TTL + offline `checkpoint inspect | prune | compact` CLI, Prometheus `/metrics` + `/healthz` + `/readyz`, and optional OpenTelemetry OTLP/HTTP trace export (`--features otel`).
+- **Drop-in compatibility**: supports the same `run` / `serve` / `gc-floor` subcommands and automatically falls back from `/v1/merge-batch` to `/v1/merge?key=<b64>` when talking to the Python receiver.
+
+## Build
+
+```bash
+cd tools/crdt-syncer
+
+# Default build (Direct RESP + HTTP/2 batch + redb checkpoint + Prometheus; no MQ/OTel deps)
+cargo build --release
+
+# Optional features
+cargo build --release --features nats      # NATS Core + JetStream
+cargo build --release --features kafka     # pure-Rust Kafka (rskafka)
+cargo build --release --features mq        # nats + kafka
+cargo build --release --features otel      # OpenTelemetry OTLP/HTTP trace export
+cargo build --release --features full      # mq + otel
+
+# Output: ./target/release/gemini-crdt-syncer
+```
+
+### Container Build
+
+```bash
+docker build -t gemini-crdt-syncer:local tools/crdt-syncer
+# Minimal build without MQ/OTel features:
+docker build --build-arg CARGO_FEATURES="" -t gemini-crdt-syncer:minimal tools/crdt-syncer
+```
+
+## Quick Start
+
+```bash
+export CRDT_SYNCER_PASSWORD="strong-secret"
+
+# Site dc1: direct RESP to dc2, HTTP/2 batch + zstd to dc3, redb checkpoint + Prometheus metrics
+./target/release/gemini-crdt-syncer run \
+  --site dc1 \
+  --redis redis://syncer@127.0.0.1:6379 \
+  --peer dc2=redis://syncer@10.0.2.10:6379 \
+  --peer dc3=https://10.0.3.10:8443 \
+  --events \
+  --checkpoint-path /var/lib/crdt-syncer/dc1.redb \
+  --metrics-listen 0.0.0.0:9090
+
+# Site dc3: receive HTTPS/HTTP2 pushes and push local changes
+./target/release/gemini-crdt-syncer run \
+  --site dc3 \
+  --redis rediss://syncer@127.0.0.1:6379 \
+  --listen 0.0.0.0:8443 --listen-tls \
+  --tls-ca /etc/crdt-syncer/ca.pem \
+  --tls-cert /etc/crdt-syncer/server.pem \
+  --tls-key /etc/crdt-syncer/server.key \
+  --peer dc1=https://10.0.1.10:8443 \
+  --events \
+  --checkpoint-path /var/lib/crdt-syncer/dc3.redb \
+  --metrics-listen 0.0.0.0:9090
+
+# Decommissioned site cleanup: collect tombstones waiting for a retired site
+./target/release/gemini-crdt-syncer gc-floor \
+  --redis redis://dc1:6379 \
+  --redis redis://dc2:6379 \
+  --all
+```
+
+## Message-Queue Transports (NATS & Kafka, `--features mq`)
+
+Both NATS (`--features nats`, Core NATS + JetStream) and pure-Rust Kafka (`--features kafka`, `rskafka`) are optional Cargo features. When disabled, direct RESP and HTTP/2 transports work with zero MQ dependencies.
+
+### Topic Layout & Wire Format
+
+- **Shared broadcast topic (recommended)**: all sites publish to and subscribe from one topic/subject (default `crdt.delta`, configurable via URL path or `?topic=`/`?subject=`). Receivers filter out self-originated messages (`origin == --site`) in O(1), apply `CRDT.MERGE` in pipelined batches, skip `CRDTSTALE` without retrying (closed by periodic anti-entropy or a direct/HTTP peer), and skip+count `CRDTKEY`.
+- **Per-site topics**: also supported by passing distinct topic/subject paths per `--peer` (e.g. `dc2=kafka://broker:9092/crdt.delta.dc2`).
+- **Envelope (`GMQE` v1 binary + JSON interop)**:
+  - Binary (`GMQE` v1): `b"GMQE"` (4B) + `version=1` (u8) + `flags` (u8, bit 0 = zstd) + `u16_le(origin_len)` + `origin` + `u64_le(sent_unix_ms)` + batch payload `[u32_le(count), (u32_le(klen), key, u32_le(dlen), delta)*]`.
+  - JSON fallback (external producers): `{"site": "<origin>", "key": "<base64>", "delta": "<base64>"}`.
+- **Consumer Offset Resume**:
+  - **Kafka**: committed per `(topic, partition)` inside the `redb` checkpoint (`mq_offsets_v1` table) after `CRDT.MERGE` succeeds; restarts resume from the last applied offset.
+  - **NATS JetStream**: durable pull consumer (`?jetstream=true&stream=CRDT_DELTAS&durable=<site>`) with explicit `ack` after `CRDT.MERGE` succeeds.
+
+### Examples
+
+```bash
+# NATS Core (shared broadcast subject `crdt.delta`)
+./target/release/gemini-crdt-syncer run --site dc1 --redis redis://127.0.0.1:6379 \
+  --peer mq=nats://10.0.0.10:4222/crdt.delta \
+  --mq-listen nats://10.0.0.10:4222/crdt.delta --events
+
+# NATS JetStream (durable explicit-ack consumer)
+./target/release/gemini-crdt-syncer run --site dc1 --redis redis://127.0.0.1:6379 \
+  --peer mq="nats://10.0.0.10:4222/crdt.delta?jetstream=true&stream=CRDT_DELTAS" \
+  --mq-listen "nats://10.0.0.10:4222/crdt.delta?jetstream=true&stream=CRDT_DELTAS&durable=dc1" \
+  --events
+
+# Apache Kafka / Redpanda (with redb consumer offset resume)
+./target/release/gemini-crdt-syncer run --site dc1 --redis redis://127.0.0.1:6379 \
+  --peer mq=kafka://10.0.0.10:9092,10.0.0.11:9092/crdt.delta \
+  --mq-listen kafka://10.0.0.10:9092,10.0.0.11:9092/crdt.delta \
+  --checkpoint-path /var/lib/crdt-syncer/dc1.redb --events
+```
+
+## TOML Configuration (`--config syncer.toml`)
+
+```toml
+site = "dc1"
+redis = "rediss://syncer@127.0.0.1:6379"
+cluster = true
+peers = [
+  "dc2=rediss://syncer@10.0.2.10:6379",
+  "dc3=https://10.0.3.10:8443",
+]
+peer_cluster = true
+listen = "0.0.0.0:8443"
+listen_tls = true
+metrics_listen = "0.0.0.0:9090"
+checkpoint_path = "/var/lib/crdt-syncer/dc1.redb"
+checkpoint_max_entries = 1000000
+checkpoint_flush_ms = 500
+checkpoint_ttl_secs = 604800    # auto-prune entries older than 7 days (0 = disabled)
+max_bytes_per_sec = 52428800    # per-peer bandwidth cap: 50 MiB/s (0 = unlimited)
+max_keys_per_sec = 50000        # per-peer throughput cap: 50k keys/s (0 = unlimited)
+otlp_endpoint = "http://127.0.0.1:4318/v1/traces"  # optional; requires --features otel
+events = true
+scan_interval = 5.0
+refresh_interval = 60.0
+concurrency = 16
+batch_size = 128
+coalesce_ms = 50
+compress = true
+tls_ca = "/etc/crdt-syncer/ca.pem"
+tls_cert = "/etc/crdt-syncer/client.pem"
+tls_key = "/etc/crdt-syncer/client.key"
+```
+
+CLI flags override values from the TOML file. Passwords are never accepted in URLs; set the environment variable configured by `--password-env` (default `CRDT_SYNCER_PASSWORD`).
+
+## Production Operations
+
+### Dynamic Hot-Reload (`SIGHUP`)
+
+When started with `--config syncer.toml`, sending `SIGHUP` reloads `peers`, `max_bytes_per_sec`, `max_keys_per_sec`, `checkpoint_ttl_secs`, and `refresh_interval` without restarting the daemon:
+- **Added peers** immediately spawn a worker and trigger a catch-up `SCAN`;
+- **Removed peers** drain inflight batches cleanly and mark `crdt_syncer_peer_up{peer=...} 0`;
+- **Malformed configs** are rejected without affecting running workers (`crdt_syncer_config_reloads_total{result="error"}`).
+
+### Per-Peer Rate Limiting
+
+Set `--max-bytes-per-sec` and/or `--max-keys-per-sec` (or in TOML, hot-reloadable via `SIGHUP`) to cap cross-DC WAN bandwidth and Valkey load per peer. Oversized single batches never deadlock; throttle delays are exported via `crdt_syncer_rate_limited_total` and `crdt_syncer_rate_limit_wait_seconds`.
+
+### Offline Checkpoint Maintenance (`checkpoint`)
+
+```bash
+# Inspect entry counts, per-peer breakdown, MQ consumer offsets, and sample keys
+./target/release/gemini-crdt-syncer checkpoint inspect --path /var/lib/crdt-syncer/dc1.redb --limit 20
+
+# Prune stale entries older than 7 days or belonging to a decommissioned peer (--dry-run supported)
+./target/release/gemini-crdt-syncer checkpoint prune --path /var/lib/crdt-syncer/dc1.redb --older-than-secs 604800
+./target/release/gemini-crdt-syncer checkpoint prune --path /var/lib/crdt-syncer/dc1.redb --peer dc_retired
+
+# Reclaim unused pages in the redb file
+./target/release/gemini-crdt-syncer checkpoint compact --path /var/lib/crdt-syncer/dc1.redb
+```
+
+### OpenTelemetry Tracing (`--features otel`)
+
+Pass `--otlp-endpoint http://127.0.0.1:4318/v1/traces` (or `otlp_endpoint` in TOML) to export `sync_batch` spans over OTLP/HTTP protobuf with graceful flush on shutdown.
+
+## Valkey 9 ACL
+
+```text
+ACL SETUSER crdt-syncer on >syncer-password -@all +@crdt-sync +scan +ping +psubscribe +cluster|slots &__keyevent@0__:crdt.* ~*
+```
+
+## Prometheus Metrics (`/metrics`)
+
+- `crdt_syncer_pushes_total{peer, outcome}` (`pushed`, `unchanged`, `already_covered`, `stale`, `stale_deferred`, `key_binding`, `missing`, `error`, `local_error`)
+- `crdt_syncer_delta_bytes_total{peer, direction}` / `crdt_syncer_wire_bytes_total{peer, direction}`
+- `crdt_syncer_push_duration_seconds{peer}` / `crdt_syncer_merge_rtt_seconds{peer}` / `crdt_syncer_batch_size{peer}`
+- `crdt_syncer_inflight_keys{peer}` / `crdt_syncer_dirty_queue_depth{peer}` / `crdt_syncer_peer_up{peer}`
+- `crdt_syncer_events_received_total{source}` (`keyspace`, `scan`)
+- `crdt_syncer_checkpoint_entries` / `crdt_syncer_checkpoint_flushes_total{result}` / `crdt_syncer_checkpoint_pruned_total`
+- `crdt_syncer_http_requests_total{endpoint, status}` / `crdt_syncer_last_scan_timestamp_seconds`
+- `crdt_syncer_mq_messages_total{backend, direction, outcome}` / `crdt_syncer_mq_consumer_offset{backend, topic, partition}`
+- `crdt_syncer_config_reloads_total{result}` (`ok`, `error`)
+- `crdt_syncer_rate_limited_total{peer, kind}` / `crdt_syncer_rate_limit_wait_seconds{peer, kind}` (`keys`, `bytes`)
+
+Health endpoints: `GET /healthz` (process liveness) and `GET /readyz` (readiness + local Valkey `PING`).
+
+## Testing
+
+```bash
+# Unit & property tests (default & full feature matrix)
+cargo test
+cargo test --features full
+
+# Full multi-site soak test (Valkey 9.1.1 + gemini_crdt.so, direct + HTTP, AOF rewrite, restart, failover)
+CRDT_SYNCER_BIN=./tools/crdt-syncer/target/release/gemini-crdt-syncer \
+  SOAK_DURATION_SEC=30 python3 ci/crdt_soak_test.py ./build/gemini_crdt.so
+
+# End-to-end checkpoint/resume, Prometheus, Python interop, Cluster + gc-floor, and throughput benchmark
+python3 tools/crdt-syncer/tests/e2e_test.py \
+  --syncer ./tools/crdt-syncer/target/release/gemini-crdt-syncer \
+  --module ./build/gemini_crdt.so
+
+# 3-site MQ soak & chaos test (NATS Core, NATS JetStream, and Apache Kafka 3.9+)
+python3 tools/crdt-syncer/tests/mq_soak_test.py \
+  --backend nats --broker-host 127.0.0.1 --broker-port 4222 \
+  --syncer ./tools/crdt-syncer/target/release/gemini-crdt-syncer \
+  --module ./build/gemini_crdt.so --duration 20
+
+python3 tools/crdt-syncer/tests/mq_soak_test.py \
+  --backend kafka --broker-host 127.0.0.1 --broker-port 9092 \
+  --syncer ./tools/crdt-syncer/target/release/gemini-crdt-syncer \
+  --module ./build/gemini_crdt.so --duration 20
+
+# Phase 3 operational E2E test (SIGHUP hot-reload, rate limiting, checkpoint CLI, OTLP export)
+python3 tools/crdt-syncer/tests/ops_e2e_test.py \
+  --syncer ./tools/crdt-syncer/target/release/gemini-crdt-syncer \
+  --module ./build/gemini_crdt.so --test-otel
+```
+
+## Benchmark (Valkey 9.1.1, 3,000 CRDT OR-Map Keys, Apple Silicon Linux/arm64)
+
+| Implementation & Transport | Wall Time | Throughput | Speedup |
+| :--- | ---: | ---: | ---: |
+| Python `crdt_syncer.py` (Direct RESP) | 0.212 s | 14,154 keys/s | 1.0× |
+| **Rust `gemini-crdt-syncer` (Direct Pipeline)** | **0.023 s** | **131,481 keys/s** | **9.3×** |
+| Python `crdt_syncer.py` (HTTP/1.1) | 130.006 s | 23 keys/s | 1.0× |
+| **Rust `gemini-crdt-syncer` (HTTP/2 Batch + zstd)** | **0.048 s** | **62,762 keys/s** | **2,717×** |
+
+## Roadmap
+
+- **Phase 1 (Completed)**: Production core daemon — GMCD v2 codec, Standalone/Cluster Valkey pipelining, hot-key coalescing, per-peer async workers, Direct RESP + HTTP/2 batch/zstd transport (with `/v1/merge` fallback), `rustls` TLS/mTLS, `redb` checkpoint/resume, Prometheus `/metrics` + `/healthz` + `/readyz`, `gc-floor`, graceful shutdown, and Valkey 9.1.1 soak/E2E verification.
+- **Phase 2 (Completed)**: Message-queue transports (`--features nats,kafka,mq`) — `async-nats` (Core + JetStream durable explicit-ack) and pure-Rust Kafka (`rskafka`) sender & receiver, `GMQE` v1 zstd batch envelope + JSON fallback, `redb` Kafka consumer offset resume, MQ Prometheus metrics, and 3-site Valkey 9.1.1 soak/chaos verification (duplication, out-of-order replay, TCP drops, live broker restart, AOF restart, failover).
+- **Phase 3 (Completed)**: Operational hardening — `SIGHUP` dynamic peer/rate-limit/TTL hot-reload with safe rollback, per-peer bytes/sec & keys/sec token-bucket rate limiters, runtime checkpoint TTL pruning + offline `checkpoint inspect | prune | compact` CLI, and optional OpenTelemetry OTLP/HTTP trace export (`--features otel` / `--features full`).
+- **Phase 4 (CI & Container Done; Release Deferred)**: GitHub Actions `linux-crdt-syncer` regression job (`ubuntu-22.04` + `valkey/valkey:9.1.1` + `nats:2-alpine`) and minimal multi-stage `Dockerfile` are in place; Release tarball packaging will be wired into `.github/workflows/release.yml` when releases are planned.
