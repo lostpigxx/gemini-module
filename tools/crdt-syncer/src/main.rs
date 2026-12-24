@@ -8,6 +8,7 @@ mod gmcd;
 mod metrics;
 mod otel;
 mod ratelimit;
+mod readers;
 mod resp;
 mod syncer;
 mod tls;
@@ -276,6 +277,64 @@ fn apply_hot_reload(
     true
 }
 
+// A scan can block on a full queue. Give each peer its own cursor and at
+// most one pending page so a stalled destination cannot hold up any other
+// peer, including on subsequent pages or daemon passes. Dropping this future
+// aborts the owned scanners on reload, shutdown, or the finite-run deadline.
+async fn scan_peers(
+    local: &Arc<ValkeyClient>,
+    peers: &[Arc<PeerWorker>],
+    metrics: &Arc<Metrics>,
+    count: usize,
+    interval: Duration,
+    finite: bool,
+) -> Result<()> {
+    let mut scans = tokio::task::JoinSet::new();
+    for peer in peers {
+        let local = local.clone();
+        let peer = peer.clone();
+        let metrics = metrics.clone();
+        scans.spawn(async move {
+            let labels = PeerLabels { peer: peer.site.clone() };
+            let (peer, metrics, labels) = (&peer, &metrics, &labels);
+            loop {
+                let result = local.scan_crdt_batches(count, |batch| async move {
+                    metrics.inc_event("scan", batch.len() as u64);
+                    peer.coalescer.push_page(&batch).await;
+                    metrics.dirty_queue_depth.get_or_create(labels)
+                        .set(peer.coalescer.len() as i64);
+                }).await;
+                match result {
+                    Ok(_) => {
+                        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                        metrics.last_scan_timestamp_seconds.set(ts.as_secs() as i64);
+                        if finite {
+                            return Ok::<(), anyhow::Error>(());
+                        }
+                        tokio::time::sleep(interval).await;
+                    }
+                    Err(e) if finite => anyhow::bail!("peer {}: {e}", peer.site),
+                    Err(e) => {
+                        warn!(peer = %peer.site, error = %e, "SCAN failed; retrying");
+                        local.clear_pools().await;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+            }
+        });
+    }
+    while let Some(result) = scans.join_next().await {
+        result??;
+    }
+    if finite {
+        wait_all_peers_idle(peers).await;
+    } else {
+        // A receiver-only daemon can acquire peers on a later SIGHUP.
+        std::future::pending::<()>().await;
+    }
+    Ok(())
+}
+
 async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
     let metrics = Metrics::new();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -467,7 +526,6 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
     let scan_interval = Duration::from_secs_f64(cfg.scan_interval.max(0.01));
     let mut passes = 0u64;
     let mut sd_loop = shutdown_rx.clone();
-    let mut delay = Duration::ZERO;
     let mut failures = Vec::new();
 
     loop {
@@ -475,24 +533,9 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
             break;
         }
         let snapshot = peers_lock.read().clone();
-        let scan = async {
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            local.scan_crdt_batches(cfg.scan_count, async |batch| {
-                metrics.inc_event("scan", batch.len() as u64);
-                for p in &snapshot {
-                    p.coalescer.push_page(&batch).await;
-                    metrics.dirty_queue_depth
-                        .get_or_create(&PeerLabels { peer: p.site.clone() })
-                        .set(p.coalescer.len() as i64);
-                }
-            }).await?;
-            if cfg.once > 0 {
-                wait_all_peers_idle(&snapshot).await;
-            }
-            Ok::<(), crate::resp::RespError>(())
-        };
+        let scan = scan_peers(
+            &local, &snapshot, &metrics, cfg.scan_count, scan_interval, cfg.once > 0,
+        );
 
         // A reload or shutdown must also interrupt a scan blocked on capacity.
         tokio::select! {
@@ -502,7 +545,6 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
                     &cfg, &local, &peers_lock, &mut worker_handles, &checkpoints,
                     &metrics, &ttl_secs, &refresh_interval_ms, coalesce_window,
                 );
-                delay = Duration::ZERO;
             }
             _ = tokio::time::sleep(deadline), if cfg.once > 0 => {
                 failures.push(format!("--once pass {} timed out after {deadline:?}", passes + 1));
@@ -511,23 +553,13 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
             result = scan => match result {
                 Ok(()) => {
                     passes += 1;
-                    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-                    metrics.last_scan_timestamp_seconds.set(ts.as_secs() as i64);
-                    if cfg.once > 0 && passes >= cfg.once {
+                    if passes >= cfg.once {
                         break;
                     }
-                    if cfg.once == 0 {
-                        delay = scan_interval;
-                    }
-                }
-                Err(e) if cfg.once > 0 => {
-                    failures.push(format!("--once SCAN failed: {e}"));
-                    break;
                 }
                 Err(e) => {
-                    warn!(error = %e, "local Valkey SCAN error; clearing pools and retrying");
-                    local.clear_pools().await;
-                    delay = Duration::from_millis(500);
+                    failures.push(format!("SCAN failed: {e}"));
+                    break;
                 }
             }
         }

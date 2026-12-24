@@ -341,6 +341,22 @@ def check_one_shard_reconnect(syncer_bin, shards, clients, target):
         args = shard.proc.args
         clients[1].close()
         shard.stop()
+        # Keep the primary offline across a retry. The other subscriptions
+        # must deliver new writes before either recovery or the next SCAN.
+        time.sleep(1.2)
+        for index, low, high in [(0, 0, 5460), (2, 10923, 16383)]:
+            client = clients[index]
+            assert client.execute("PUBSUB", "NUMPAT") == 1
+            keys = []
+            for i in range(200):
+                key = f"healthy:{index}:{i}"
+                if low <= client.execute("CLUSTER", "KEYSLOT", key) <= high:
+                    client.execute("CRDT.COUNTER.INCRBY", key, 1)
+                    keys.append(key)
+                    if len(keys) == 6:
+                        break
+            assert len(keys) == 6
+            wait_for(lambda: all(dst.execute("EXISTS", key) for key in keys))
         shard.log = open(os.path.join(shard.dir, "valkey.log"), "ab")
         shard.proc = subprocess.Popen(args, stdout=shard.log, stderr=subprocess.STDOUT)
         shard._wait_ready()
@@ -356,7 +372,7 @@ def check_one_shard_reconnect(syncer_bin, shards, clients, target):
         proc.terminate()
         proc.wait(timeout=15)
     assert proc.returncode == 0
-    print("PASS: single-shard keyspace subscription recovery")
+    print("PASS: healthy-shard delivery during outage and single-shard resubscription")
 
 
 def test_cluster_and_gc_floor(syncer_bin, valkey_bin, mod_path, workdir):
@@ -367,7 +383,7 @@ def test_cluster_and_gc_floor(syncer_bin, valkey_bin, mod_path, workdir):
             [
                 "--cluster-enabled", "yes",
                 "--cluster-config-file", f"nodes_{i}.conf",
-                "--cluster-node-timeout", "2000",
+                "--cluster-node-timeout", "30000",
                 "--GeminiCRDT.site-id", "dc1",
             ],
             cluster=True,

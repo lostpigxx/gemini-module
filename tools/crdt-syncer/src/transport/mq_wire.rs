@@ -145,7 +145,9 @@ fn permanent_merge_error(e: &crate::resp::RespError) -> bool {
             code == "WRONGTYPE" || matches!(message.as_str(),
                 "ERR invalid CRDT payload" | "ERR unsupported CRDT encoding version"
                 | "ERR CRDT member or field too long" | "ERR CRDT value too long"
-                | "ERR CRDT counter overflow" | "ERR CRDT map field is not a counter")
+                | "ERR CRDT counter overflow" | "ERR CRDT map field is not a counter"
+                // A writer table at capacity needs intervention on this key.
+                | "ERR CRDT writer limit reached for this key")
         }
         _ => false,
     }
@@ -279,6 +281,7 @@ mod tests {
         };
         assert!(permanent_merge_error(&server("WRONGTYPE", "WRONGTYPE CRDT")));
         assert!(permanent_merge_error(&server("ERR", "ERR invalid CRDT payload")));
+        assert!(permanent_merge_error(&server("ERR", "ERR CRDT writer limit reached for this key")));
         assert!(!permanent_merge_error(&server("LOADING", "LOADING")));
         assert!(!permanent_merge_error(&server("ERR", "ERR out of memory")));
         assert!(!permanent_merge_error(&RespError::Timeout));

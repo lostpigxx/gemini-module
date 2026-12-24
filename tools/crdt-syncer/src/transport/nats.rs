@@ -91,9 +91,10 @@ impl NatsEndpoint {
 }
 
 async fn connect_nats(ep: &NatsEndpoint, tls_files: &TlsFiles) -> Result<async_nats::Client> {
-    let mut opts = ConnectOptions::new()
-        .retry_on_initial_connect()
-        .connection_timeout(Duration::from_secs(5));
+    // Wait for INFO before returning a publisher. With retry_on_initial_connect
+    // max_payload() initially reports a placeholder and Core flush cannot tell
+    // us a server rejected the first frame. The outer loops own initial retries.
+    let mut opts = ConnectOptions::new().connection_timeout(Duration::from_secs(5));
 
     if ep.tls {
         let tls_cfg = (*build_client_config(tls_files)?).clone();
@@ -181,7 +182,7 @@ impl Transport for NatsTransport {
         &'a self,
         items: &'a [MergeBatchItem],
     ) -> Pin<Box<dyn Future<Output = Vec<MergeOutcome>> + Send + 'a>> {
-        Box::pin(super::send_sized(items, 1_000_000, move |items| async move {
+        Box::pin(super::send_mq_sized(items, "nats", &self.metrics, move |items| async move {
             let client = match self.get_client().await {
                 Ok(c) => c,
                 Err(msg) => {
@@ -191,6 +192,10 @@ impl Transport for NatsTransport {
             };
 
             let envelope = encode_mq_envelope(&self.origin_site, items, self.compress);
+            if client.connection_state() != async_nats::connection::State::Connected {
+                self.metrics.inc_mq("nats", "out", "error", items.len() as u64);
+                return Ok(vec![MergeOutcome::TransientError("NATS reconnecting".into()); items.len()]);
+            }
             if envelope.len() > client.max_payload() {
                 return Err(super::TooLarge(format!("NATS max_payload={}", client.max_payload())));
             }

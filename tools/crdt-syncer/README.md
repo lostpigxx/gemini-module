@@ -74,11 +74,13 @@ export CRDT_SYNCER_PASSWORD="strong-secret"
 
 ### Scans and finite runs
 
-A full SCAN waits for per-peer queue capacity, including when a page exceeds `--queue-capacity`. Notifications may be coalesced or dropped under load. Scanning repairs those gaps.
+Each peer has its own SCAN cursor and waits only for its own bounded queue. A stalled peer holds at most one pending page and cannot block other peers' later scans. Plan for one traversal per peer per interval. Keyspace notifications can be coalesced or dropped under load. Each primary reconnects independently, and periodic scans repair missed notifications.
+
+Sender checkpoints are scoped by peer name, the exact destination URL and direct cluster mode. A changed URL (including a different topic, subject or query string) starts a fresh sync. Existing checkpoints without a destination fingerprint are ignored on the first run after upgrade. Allow for this one-time replay. Inspect and prune still group all routes under their configured peer name. Kafka consumer offsets are stored separately.
 
 `run --once N` waits for each pass to drain and retries failed keys on later passes. The local connection and each pass have a separate `--once-timeout-secs` budget (default 60 seconds). Increase it for large scans or low rate limits. Unresolved pushes, scan errors, timeouts, interrupted passes and final checkpoint write errors produce a nonzero exit. For MQ, success covers publication. It does not confirm remote application.
 
-HTTP batches target 2 MiB before compression. The Rust receiver accepts up to 32 MiB for both the request body and the decoded frame. HTTP 413 and broker size rejections trigger smaller batches. A single oversized item fails independently and remains eligible for retry. For MQ deployments, configure the broker to accept the largest individual envelope.
+HTTP batches target 2 MiB before compression. The Rust receiver accepts up to 32 MiB for both the request body and the decoded frame. HTTP 413 and broker size rejections trigger smaller batches. A single oversized item fails independently and remains eligible for retry. For MQ deployments, configure the broker to accept the largest individual envelope. Each outbound MQ frame has a 10-second timeout covering connection and publication. NATS publishers wait for server INFO before checking the payload limit. Core NATS confirms a local flush only. Use JetStream for broker acknowledgements.
 
 ## Message-Queue Transports (NATS & Kafka, `--features mq`)
 
@@ -93,12 +95,12 @@ Both NATS (`--features nats`, Core NATS + JetStream) and pure-Rust Kafka (`--fea
   - Binary (`GMQE` v1): `b"GMQE"` (4B) + `version=1` (u8) + `flags` (u8, bit 0 = zstd) + `u16_le(origin_len)` + `origin` + `u64_le(sent_unix_ms)` + batch payload `[u32_le(count), (u32_le(klen), key, u32_le(dlen), delta)*]`.
   - JSON fallback (external producers): `{"site": "<origin>", "key": "<base64>", "delta": "<base64>"}`.
 - **Consumer Offset Resume**:
-  - **Kafka**: stores the next offset per `(source, topic, partition)` in redb. Source defaults to the sorted, deduplicated bootstrap addresses. Use a unique, stable `?source=west` on each cluster's listener URL if addresses may change. On upgrade, legacy unscoped offsets cannot identify the cluster, so the first run replays from the earliest retained offset. Changing the source also triggers replay.
+  - **Kafka**: stores the next offset per `(source, topic, partition)` in redb. Source defaults to the sorted, deduplicated bootstrap addresses. Use a unique, stable `?source=west` on each cluster's listener URL if addresses may change. On upgrade, legacy unscoped offsets cannot identify the cluster, so the first run replays from the earliest retained offset. Changing the source also triggers replay. Active Kafka receivers refresh metadata every two seconds and add readers for new partitions. Discovery failures leave existing readers running.
   - **NATS JetStream**: durable pull consumer (`?jetstream=true&stream=CRDT_DELTAS&durable=<site>`) with explicit `ack` after `CRDT.MERGE` succeeds.
 
 ### Kafka conflict recovery
 
-Transient errors retry the same offset. For permanent errors such as `WRONGTYPE` or an invalid envelope, the receiver publishes the original record to `<topic>.dlq` on the source cluster with `crdt-source`, `crdt-site`, `crdt-topic`, `crdt-partition`, `crdt-offset` and `crdt-reason` headers. Only a broker acknowledgement allows the source partition to advance. A failed publication blocks that partition. Alert on the `quarantined` and `quarantine_error` outcomes of `crdt_syncer_mq_messages_total`.
+Transient errors retry the same offset. For record errors such as `WRONGTYPE`, a full CRDT writer table or an invalid envelope, the receiver publishes the original record to `<topic>.dlq` on the source cluster with `crdt-source`, `crdt-site`, `crdt-topic`, `crdt-partition`, `crdt-offset` and `crdt-reason` headers. Only a broker acknowledgement allows the source partition to advance. A failed publication blocks that partition. Alert on the `quarantined` and `quarantine_error` outcomes of `crdt_syncer_mq_messages_total`.
 
 Pre-create the dead-letter topic with suitable replication, size and retention settings and grant the consumer write access. Automatic creation requires create permission and defaults to one partition and one replica. After resolving a conflict, replay the affected records to the intended site. For a dedicated topic you can start a receiver with `--mq-listen kafka://broker:9092/crdt.delta.dlq`. For shared topics, select the affected site's records by header first. Replay can repeat healthy entries in the same batch. CRDT merges are idempotent.
 
@@ -228,6 +230,12 @@ python3 tools/crdt-syncer/tests/e2e_test.py \
 
 # Failure-path regressions (full build, omit broker flags to skip the associated tests)
 python3 tools/crdt-syncer/tests/regression_test.py \
+  --syncer ./tools/crdt-syncer/target/release/gemini-crdt-syncer \
+  --module ./build/gemini_crdt.so --nats 127.0.0.1:4222 --kafka 127.0.0.1:9092
+
+# Peer isolation, endpoint changes, frame limits, writer exhaustion and live partition growth.
+# Use disposable brokers. The Kafka test creates unique topics and expands one of them.
+python3 tools/crdt-syncer/tests/isolation_test.py \
   --syncer ./tools/crdt-syncer/target/release/gemini-crdt-syncer \
   --module ./build/gemini_crdt.so --nats 127.0.0.1:4222 --kafka 127.0.0.1:9092
 

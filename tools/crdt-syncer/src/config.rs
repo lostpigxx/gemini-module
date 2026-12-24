@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::tls::TlsFiles;
@@ -391,6 +392,22 @@ pub struct PeerConfig {
     pub kind: PeerKind,
 }
 
+// Keep the CLI peer name before the NUL for inspect/prune. The suffix is
+// fixed-width so arbitrary URLs (including query strings) never go into redb.
+const DESTINATION_TAG: &str = "\0v2:";
+const DESTINATION_SUFFIX_LEN: usize = DESTINATION_TAG.len() + 64;
+
+impl PeerConfig {
+    pub fn checkpoint_id(&self, peer_cluster: bool) -> String {
+        // Exact URL identity deliberately prefers a safe replay to skipping keys
+        // after a route change. A draining worker keeps its original namespace.
+        let mut digest = Sha256::new();
+        digest.update([u8::from(peer_cluster && matches!(self.kind, PeerKind::Direct(_)))]);
+        digest.update(self.raw_url.as_bytes());
+        format!("{}{DESTINATION_TAG}{:x}", self.site, digest.finalize())
+    }
+}
+
 pub fn parse_peer_spec(spec: &str, password_env: &str) -> Result<PeerConfig> {
     let (site, url) = spec
         .split_once('=')
@@ -398,7 +415,7 @@ pub fn parse_peer_spec(spec: &str, password_env: &str) -> Result<PeerConfig> {
     if site.is_empty() || url.is_empty() {
         bail!("--peer expects non-empty SITE=URL, got {spec:?}");
     }
-    if site.contains('\0') || site.len() > u16::MAX as usize - b"\0kafka".len() {
+    if site.contains('\0') || site.len() > u16::MAX as usize - DESTINATION_SUFFIX_LEN {
         bail!("peer name contains a NUL or is too long for the checkpoint key");
     }
     let kind = if url.starts_with("http://") || url.starts_with("https://") {
@@ -639,6 +656,28 @@ mod tests {
         assert_eq!(ep.port, 6380);
         assert_eq!(ep.user.as_deref(), Some("syncer"));
         assert_eq!(ep.db, 2);
+    }
+
+    #[test]
+    fn checkpoint_identity_tracks_the_destination_without_persisting_its_url() {
+        let id = |url: &str, cluster| {
+            parse_peer_spec(&format!("b={url}"), "").unwrap().checkpoint_id(cluster)
+        };
+        for (first, second) in [
+            ("redis://one/0", "redis://two/0"),
+            ("redis://one/0", "redis://one/1"),
+            ("https://one/a", "https://one/b"),
+            ("nats://one/a", "nats://one/b"),
+            ("kafka://one/t", "kafka://two/t"),
+            ("kafka://one/t?source=a", "kafka://one/t?source=b"),
+        ] {
+            let key = id(first, false);
+            assert_eq!(key, id(first, false));
+            assert_ne!(key, id(second, false));
+            assert!(key.starts_with("b\0v2:"));
+            assert!(!key.contains("one"));
+        }
+        assert_ne!(id("redis://one", false), id("redis://one", true));
     }
 
     #[test]

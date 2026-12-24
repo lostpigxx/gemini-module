@@ -7,7 +7,7 @@
 //! Consumer offsets are persisted in `CheckpointStore` (`redb` table `mq_offsets_v1`) under
 //! a source-scoped key. Unscoped legacy positions cannot safely identify a cluster.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +26,7 @@ use url::Url;
 
 use crate::checkpoint::CheckpointStore;
 use crate::metrics::{Metrics, PeerLabels};
+use crate::readers::Readers;
 use crate::tls::{build_client_config, TlsFiles};
 use crate::transport::mq_wire::{apply_mq_message, encode_mq_envelope, ApplyError};
 use crate::transport::{MergeBatchItem, MergeOutcome, Transport};
@@ -242,7 +243,7 @@ impl Transport for KafkaTransport {
         &'a self,
         items: &'a [MergeBatchItem],
     ) -> Pin<Box<dyn Future<Output = Vec<MergeOutcome>> + Send + 'a>> {
-        Box::pin(super::send_sized(items, 1_000_000, move |items| async move {
+        Box::pin(super::send_mq_sized(items, "kafka", &self.metrics, move |items| async move {
             let pc = match self.get_partition_client().await {
                 Ok(c) => c,
                 Err(msg) => {
@@ -305,7 +306,7 @@ pub async fn start_kafka_receiver(
     local: Arc<ValkeyClient>,
     checkpoints: Arc<CheckpointStore>,
     metrics: Arc<Metrics>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let ep = Arc::new(KafkaEndpoint::parse(raw_url)?);
     info!(
@@ -315,81 +316,62 @@ pub async fn start_kafka_receiver(
     );
 
     let handle = tokio::spawn(async move {
-        loop {
-            if *shutdown.borrow() {
-                return;
-            }
-            let client = match connect_kafka(&ep, &tls_files).await {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!(brokers = ?ep.brokers, error = %e, "Kafka receiver connect failed; retrying");
-                    tokio::select! {
-                        _ = shutdown.changed() => if *shutdown.borrow() { return; },
-                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        let mut readers = Readers::new();
+        let mut stop = shutdown.clone();
+        let mut client: Option<Arc<Client>> = None;
+        let mut initialized = false;
+        let supervise = async {
+            while !*shutdown.borrow() {
+                // list_topics fetches fresh metadata. Readers that never fail
+                // must still discover partitions added by a live expansion.
+                let discover = async {
+                    let c = match &client {
+                        Some(c) => c.clone(),
+                        None => connect_kafka(&ep, &tls_files).await?,
+                    };
+                    let partitions: BTreeSet<i32> = if initialized {
+                        // Never recreate a topic solely because a refresh did
+                        // not return its metadata.
+                        c.list_topics().await?.into_iter()
+                            .find(|t| t.name == ep.topic && !t.partitions.is_empty())
+                            .context("Kafka topic metadata unavailable")?
+                            .partitions
+                    } else {
+                        let count = ensure_topic(&c, &ep.topic, ep.default_partitions).await?;
+                        (0..count).collect()
+                    };
+                    Ok::<_, anyhow::Error>((c, partitions))
+                };
+                let result = tokio::time::timeout(Duration::from_secs(5), discover)
+                    .await.context("Kafka discovery timed out").and_then(|r| r);
+                match result {
+                    Ok((c, partitions)) => {
+                        initialized = true;
+                        readers.reconcile(partitions, |&partition| {
+                            run_partition_loop(
+                                c.clone(), ep.clone(), partition, local_site.clone(),
+                                local.clone(), checkpoints.clone(), metrics.clone(), shutdown.clone(),
+                            )
+                        });
+                        client = Some(c);
                     }
-                    continue;
-                }
-            };
-
-            let nparts = match ensure_topic(&client, &ep.topic, ep.default_partitions).await {
-                Ok(n) => n,
-                Err(e) => {
-                    warn!(topic = %ep.topic, error = %e, "Kafka topic setup failed; retrying");
-                    tokio::select! {
-                        _ = shutdown.changed() => if *shutdown.borrow() { return; },
-                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    Err(e) => {
+                        // Never cancel healthy readers on a metadata outage.
+                        warn!(topic = %ep.topic, error = %e, "Kafka discovery failed; retrying");
+                        client = None;
                     }
-                    continue;
                 }
-            };
-
-            let mut readers = tokio::task::JoinSet::new();
-            for partition in 0..nparts {
-                let c = client.clone();
-                let endpoint = ep.clone();
-                let site = local_site.clone();
-                let valkey = local.clone();
-                let cp = checkpoints.clone();
-                let m = metrics.clone();
-                let sd = shutdown.clone();
-                readers.spawn(async move {
-                    run_partition_loop(c, endpoint, partition, site, valkey, cp, m, sd).await
-                });
+                let delay = if client.is_some() { 2000 } else { 500 };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
             }
-
-            supervise_readers(readers, &mut shutdown).await;
-            if *shutdown.borrow() {
-                return;
-            }
-            tokio::select! {
-                _ = shutdown.changed() => if *shutdown.borrow() { return; },
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-            }
+        };
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = supervise => {}
         }
+        readers.drain().await;
     });
-
     Ok(handle)
-}
-
-// A single fetch failure invalidates the current topology. Cancel and join
-// all old readers before starting replacements with the latest checkpoints.
-async fn supervise_readers(
-    mut readers: tokio::task::JoinSet<()>,
-    shutdown: &mut watch::Receiver<bool>,
-) {
-    tokio::select! {
-        _ = shutdown.changed() => {
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                while readers.join_next().await.is_some() {}
-            }).await;
-        }
-        result = readers.join_next() => {
-            if let Some(Err(e)) = result {
-                warn!(error = %e, "Kafka partition reader failed");
-            }
-        }
-    }
-    readers.shutdown().await;
 }
 
 /// Publish the original record for replay. Never commit the source offset
@@ -552,21 +534,6 @@ mod tests {
         assert_eq!(cp.get_mq_offset(&a), None);
         cp.set_mq_offset(&a, 7);
         assert_eq!(cp.get_mq_offset(&b), None);
-    }
-
-    #[tokio::test]
-    async fn second_partition_exit_triggers_reconnect_with_first_still_running() {
-        let (_guard, mut shutdown) = watch::channel(false);
-        let mut readers = tokio::task::JoinSet::new();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        readers.spawn(async move {
-            let _guard = tx;
-            std::future::pending::<()>().await;
-        });
-        readers.spawn(async {});
-        tokio::time::timeout(Duration::from_secs(1), supervise_readers(readers, &mut shutdown))
-            .await.unwrap();
-        assert!(rx.await.is_err(), "sibling was not cancelled before reconnect");
     }
 
     #[test]

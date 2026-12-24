@@ -84,6 +84,36 @@ where
     results
 }
 
+/// Bound connect and publish attempts, including a broker client's internal
+/// retries. The timeout applies per frame so earlier successes survive a later
+/// timeout. Only definite size errors should cause subdivision.
+#[cfg(any(feature = "kafka", feature = "nats"))]
+async fn send_mq_sized<'a, F, Fut>(
+    items: &'a [MergeBatchItem],
+    backend: &'static str,
+    metrics: &crate::metrics::Metrics,
+    send: F,
+) -> Vec<MergeOutcome>
+where
+    F: Fn(&'a [MergeBatchItem]) -> Fut,
+    Fut: Future<Output = Result<Vec<MergeOutcome>, TooLarge>>,
+{
+    let deadline = std::time::Duration::from_secs(10);
+    send_sized(items, 1_000_000, |batch| {
+        let attempt = send(batch);
+        async move {
+            match tokio::time::timeout(deadline, attempt).await {
+                Ok(result) => result,
+                Err(_) => {
+                    metrics.inc_mq(backend, "out", "error", batch.len() as u64);
+                    let msg = format!("{backend} publish timed out after {deadline:?}");
+                    Ok(vec![MergeOutcome::TransientError(msg); batch.len()])
+                }
+            }
+        }
+    }).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

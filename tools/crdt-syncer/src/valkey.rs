@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use crate::config::RedisEndpoint;
+use crate::readers::Readers;
 use crate::resp::{RespConn, RespError, RespValue};
 use crate::tls::{build_client_config, TlsFiles};
 
@@ -479,9 +480,14 @@ impl ValkeyClient {
     }
 
     /// Scan all CRDT keys across every primary, invoking `on_batch` for each SCAN page.
-    pub async fn scan_crdt_batches<F>(&self, count: usize, mut on_batch: F) -> Result<usize, RespError>
+    pub async fn scan_crdt_batches<F, Fut>(
+        &self,
+        count: usize,
+        mut on_batch: F,
+    ) -> Result<usize, RespError>
     where
-        F: AsyncFnMut(Vec<Vec<u8>>),
+        F: FnMut(Vec<Vec<u8>>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
     {
         if self.cluster {
             let _ = self.refresh_slots().await;
@@ -525,13 +531,6 @@ impl ValkeyClient {
         }
         Ok(total)
     }
-
-    /// Open a dedicated no-timeout connection to a specific primary for `PSUBSCRIBE`.
-    pub async fn open_pubsub_conn(&self, addr: &NodeAddr) -> Result<RespConn, RespError> {
-        let mut conn = self.open_conn(addr, Some(DEFAULT_IO_TIMEOUT)).await?;
-        conn.set_io_timeout(None);
-        Ok(conn)
-    }
 }
 
 fn parse_scan_reply(reply: RespValue) -> Result<(Vec<u8>, Vec<Vec<u8>>), RespError> {
@@ -554,95 +553,84 @@ fn parse_scan_reply(reply: RespValue) -> Result<(Vec<u8>, Vec<Vec<u8>>), RespErr
     Ok((cursor, keys))
 }
 
+async fn listen_primary<F>(
+    client: Arc<ValkeyClient>,
+    addr: NodeAddr,
+    pattern: Vec<u8>,
+    on_key: Arc<F>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), RespError>
+where
+    F: Fn(Vec<u8>) + Send + Sync,
+{
+    // Keep the handshake bounded. A quiet subscribed socket can then wait
+    // indefinitely for the next event.
+    let mut conn = client.open_conn(&addr, Some(DEFAULT_IO_TIMEOUT)).await?;
+    conn.execute(&[b"PSUBSCRIBE".to_vec(), pattern]).await?;
+    conn.set_io_timeout(None);
+    debug!(node = %addr, "subscribed to CRDT keyspace events");
+    loop {
+        let reply = tokio::select! {
+            _ = shutdown.changed() => return Ok(()),
+            reply = conn.read_reply() => reply?,
+        };
+        if let RespValue::Array(Some(mut parts)) = reply {
+            if parts.len() == 4 && parts[0].as_bytes() == Some(b"pmessage") {
+                if parts[2].as_bytes().is_some_and(|ch| ch.ends_with(b":crdt.gc")) {
+                    continue;
+                }
+                if let Some(key) = parts.swap_remove(3).into_bytes() {
+                    on_key(key);
+                }
+            }
+        }
+    }
+}
+
 /// Spawn a background keyspace event listener across all primaries, invoking `on_key` for every
 /// CRDT mutation (excluding `crdt.gc`, which does not change causal context).
 pub fn spawn_keyspace_listener<F>(
     client: Arc<ValkeyClient>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
     on_key: Arc<F>,
 ) -> tokio::task::JoinHandle<()>
 where
     F: Fn(Vec<u8>) + Send + Sync + 'static,
 {
-    let pattern = format!("__keyevent@{}__:crdt.*", client.endpoint().db);
+    let pattern = format!("__keyevent@{}__:crdt.*", client.endpoint().db).into_bytes();
     tokio::spawn(async move {
-        loop {
-            if *shutdown.borrow() {
-                return;
-            }
-            if client.is_cluster() {
-                let _ = client.refresh_slots().await;
-            }
-            let primaries = client.primaries();
-            let mut handles = tokio::task::JoinSet::new();
-            for addr in primaries {
-                let c = client.clone();
-                let pat = pattern.clone();
-                let cb = on_key.clone();
-                let mut sd = shutdown.clone();
-                handles.spawn(async move {
-                    let mut conn = match c.open_pubsub_conn(&addr).await {
-                        Ok(conn) => conn,
-                        Err(e) => {
-                            debug!(node = %addr, error = %e, "keyspace PSUBSCRIBE connect failed");
-                            return;
-                        }
-                    };
-                    if let Err(e) = conn
-                        .execute(&[b"PSUBSCRIBE".to_vec(), pat.into_bytes()])
-                        .await
-                    {
-                        debug!(node = %addr, error = %e, "PSUBSCRIBE failed");
-                        return;
-                    }
-                    debug!(node = %addr, "subscribed to CRDT keyspace events");
-                    loop {
-                        tokio::select! {
-                            _ = sd.changed() => {
-                                if *sd.borrow() {
-                                    return;
-                                }
-                            }
-                            reply = conn.read_reply() => {
-                                match reply {
-                                    Ok(RespValue::Array(Some(mut parts))) if parts.len() == 4 => {
-                                        if parts[0].as_bytes() == Some(b"pmessage") {
-                                            if let Some(ch) = parts[2].as_bytes() {
-                                                if ch.ends_with(b":crdt.gc") {
-                                                    continue;
-                                                }
-                                            }
-                                            if let Some(key) = parts.swap_remove(3).into_bytes() {
-                                                cb(key);
-                                            }
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => {
-                                        warn!(node = %addr, error = %e, "keyspace event stream disconnected");
-                                        return;
-                                    }
-                                }
-                            }
+        let mut stop = shutdown.clone();
+        let mut readers = Readers::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut refresh_at = tokio::time::Instant::now() + Duration::from_secs(5);
+        // The initial connection and regular SCANs also refresh the slot map.
+        // A failed PSUBSCRIBE never tears down the other primaries.
+        let supervise = async {
+            while !*shutdown.borrow() {
+                tick.tick().await;
+                if client.is_cluster() && tokio::time::Instant::now() >= refresh_at {
+                    let _ = client.refresh_slots().await;
+                    refresh_at = tokio::time::Instant::now() + Duration::from_secs(5);
+                }
+                readers.reconcile(client.primaries(), |addr: &NodeAddr| {
+                    let addr = addr.clone();
+                    let reader = listen_primary(
+                        client.clone(), addr.clone(), pattern.clone(), on_key.clone(), shutdown.clone(),
+                    );
+                    async move {
+                        if let Err(e) = reader.await {
+                            warn!(node = %addr, error = %e, "keyspace listener disconnected; retrying");
                         }
                     }
                 });
             }
-
-            tokio::select! {
-                _ = shutdown.changed() => return,
-                _ = handles.join_next() => {}
-            }
-            handles.shutdown().await;
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        return;
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            }
+        };
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = supervise => {}
         }
+        readers.drain().await;
     })
 }
 

@@ -99,22 +99,13 @@ impl PeerWorker {
                 }
             }
         };
-        // Legacy direct/HTTP checkpoints are valid only for acknowledged peers.
-        // An old draining worker must never install a base for a broadcast.
-        let namespace = match &p.kind {
-            PeerKind::Nats(_) => Some("nats"),
-            PeerKind::Kafka(_) => Some("kafka"),
-            _ => None,
-        };
         Ok(Arc::new(Self {
             site: p.site.clone(),
             spec_url: p.raw_url.clone(),
             transport,
             coalescer: KeyCoalescer::new(cfg.queue_capacity),
-            checkpoint_peer: namespace.map_or_else(|| p.site.clone(), |kind| {
-                format!("{}\0{kind}", p.site)
-            }),
-            broadcast: namespace.is_some(),
+            checkpoint_peer: p.checkpoint_id(cfg.peer_cluster),
+            broadcast: matches!(p.kind, PeerKind::Nats(_) | PeerKind::Kafka(_)),
             failures: (cfg.once > 0).then(Default::default),
             semaphore: Arc::new(Semaphore::new(cfg.concurrency)),
             rate_limiter: PeerRateLimiter::new(cfg.max_keys_per_sec, cfg.max_bytes_per_sec),

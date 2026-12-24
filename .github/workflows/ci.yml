@@ -274,3 +274,9 @@ jobs:
           python3 tools/crdt-syncer/tests/mq_soak_test.py \
             --backend nats --broker-host nats --broker-port 4222 \
             --syncer "$BIN" --module ./build/gemini_crdt.so --duration 15
+
+      - name: Verify independent scans, route changes, broker limits and Kafka partition growth
+        run: |
+          python3 tools/crdt-syncer/tests/isolation_test.py \
+            --syncer "$PWD/tools/crdt-syncer/target/release/gemini-crdt-syncer" \
+            --module ./build/gemini_crdt.so --nats nats:4222 --kafka kafka:9092

@@ -29,10 +29,9 @@ pub async fn run_gc_floor(
     let keys: Vec<Vec<u8>> = if args.all {
         let mut unique = BTreeSet::new();
         clients[0]
-            .scan_crdt_batches(500, async |batch| {
-                for k in batch {
-                    unique.insert(k);
-                }
+            .scan_crdt_batches(500, |batch| {
+                unique.extend(batch);
+                std::future::ready(())
             })
             .await?;
         unique.into_iter().collect()

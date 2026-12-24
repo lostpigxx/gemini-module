@@ -185,6 +185,18 @@ def http_sizes(args):
     print("PASS: large HTTP frames, 413 bisection and per-key failures")
 
 
+def wait_nats_subscription(args, url, dst):
+    # Core has no replay. Use a separate source to avoid seeding the keys under test.
+    with sites(args) as ((probe, write), _, _):
+        write("CRDT.COUNTER.INCRBY", "probe", 1)
+
+        def subscribed():
+            once(args, probe, url)
+            return dst("EXISTS", "probe")
+
+        eventually(subscribed)
+
+
 def broadcast_after_direct(args):
     with sites(args) as ((a, src), (b, dst), root):
         cp = ["--checkpoint-path", str(root / "reuse.redb")]
@@ -195,15 +207,7 @@ def broadcast_after_direct(args):
         src("CRDT.COUNTER.INCRBY", "counter", 4)
         url = f"nats://{args.nats}/switch.{uuid.uuid4().hex}"
         with service([args.syncer, "serve", "--redis", b, "--mq-listen", url]):
-            # NATS Core has no replay. Establish subscription before the actual assertion.
-            with sites(args) as ((probe, write), _, _):
-                write("CRDT.COUNTER.INCRBY", "probe", 1)
-
-                def subscribed():
-                    once(args, probe, url)
-                    return dst("EXISTS", "probe")
-
-                eventually(subscribed)
+            wait_nats_subscription(args, url, dst)
             once(args, a, url, *cp)
             eventually(lambda: dst("CRDT.COUNTER.GET", "counter") == 7)
     print("PASS: direct checkpoint cannot supply a base for broadcast")
