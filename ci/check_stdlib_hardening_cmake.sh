@@ -127,3 +127,28 @@ if [ "$is_rel_ext" != "1" ]; then
   exit 1
 fi
 echo "PASS: libc++ Release-specific EXTENSIVE mode preserved with -Werror=macro-redefined"
+
+# Case 3: Ninja Multi-Config with additional configuration (MinSizeRel) preserves EXTENSIVE without macro redefinition.
+cmake -S "$ROOT_DIR" -B "$TMP_DIR/minrel" -G "Ninja Multi-Config" \
+  -DENABLE_STDLIB_HARDENING=ON \
+  '-DCMAKE_CONFIGURATION_TYPES=Debug;Release;RelWithDebInfo;MinSizeRel' \
+  '-DCMAKE_CXX_FLAGS_MINSIZEREL=-Os -DNDEBUG -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE -Werror=macro-redefined' >/dev/null
+cmake --build "$TMP_DIR/minrel" --config MinSizeRel --target gemini_json >/dev/null
+echo "PASS: Ninja Multi-Config MinSizeRel EXTENSIVE preserved with -Werror=macro-redefined"
+
+# Case 4: Explicit NONE override warns accurately and does not add conflicting FAST macro.
+none_log="$TMP_DIR/none_cfg.log"
+cmake -S "$ROOT_DIR" -B "$TMP_DIR/explicit-none" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+  -DENABLE_STDLIB_HARDENING=ON \
+  '-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE -Werror=macro-redefined' >"$none_log" 2>&1
+flat_log="$(tr '\n' ' ' <"$none_log" | tr -s ' ')"
+if printf '%s' "$flat_log" | grep -q "enabled: _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST" || \
+   ! printf '%s' "$flat_log" | grep -q "disabled by explicit _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE"; then
+  echo "FAIL: expected explicit NONE diagnostic without FAST fallback, got:" >&2
+  cat "$none_log" >&2
+  exit 1
+fi
+cmake --build "$TMP_DIR/explicit-none" --target gemini_json >/dev/null
+echo "PASS: explicit NONE override reported accurately without redefining macro"
