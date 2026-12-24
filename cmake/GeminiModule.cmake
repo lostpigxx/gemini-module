@@ -206,3 +206,49 @@ function(gemini_add_module)
     )
   endif()
 endfunction()
+
+# Register a Clang libFuzzer target when ENABLE_FUZZER=ON.
+# Compiles the harness and core parser sources directly with -fsanitize=fuzzer so
+# coverage instrumentation covers all parser/decoder branches without affecting .so
+# or GTest targets.
+function(gemini_add_fuzzer)
+  if(NOT ENABLE_FUZZER)
+    return()
+  endif()
+
+  set(one_value_args NAME)
+  set(multi_value_args SOURCES EXTRA_COMPILE_OPTIONS EXTRA_LINK_LIBRARIES EXTRA_INCLUDE_DIRS)
+  cmake_parse_arguments(ARG "" "${one_value_args}" "${multi_value_args}" ${ARGN})
+
+  if(NOT ARG_NAME)
+    message(FATAL_ERROR "gemini_add_fuzzer: NAME is required")
+  endif()
+  if(NOT ARG_SOURCES)
+    message(FATAL_ERROR "gemini_add_fuzzer(${ARG_NAME}): SOURCES is required")
+  endif()
+
+  add_executable(${ARG_NAME} EXCLUDE_FROM_ALL ${ARG_SOURCES})
+  target_include_directories(${ARG_NAME} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${ARG_EXTRA_INCLUDE_DIRS}
+  )
+  target_link_libraries(${ARG_NAME} PRIVATE
+    gemini_common_headers
+    ${ARG_EXTRA_LINK_LIBRARIES}
+  )
+  target_compile_definitions(${ARG_NAME} PRIVATE GEMINI_TESTING)
+  target_compile_options(${ARG_NAME} PRIVATE
+    -Wall -Wextra -Wpedantic
+    -fno-exceptions
+    -fno-omit-frame-pointer
+    -g
+    -fsanitize=fuzzer-no-link
+    ${ARG_EXTRA_COMPILE_OPTIONS}
+  )
+  target_link_options(${ARG_NAME} PRIVATE -fsanitize=fuzzer)
+
+  if(NOT TARGET gemini_fuzzers)
+    add_custom_target(gemini_fuzzers)
+  endif()
+  add_dependencies(gemini_fuzzers ${ARG_NAME})
+endfunction()

@@ -15,8 +15,12 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(ENABLE_ASAN "Build with AddressSanitizer" OFF)
 option(ENABLE_UBSAN "Build with UndefinedBehaviorSanitizer" OFF)
 option(ENABLE_TSAN "Build with ThreadSanitizer" OFF)
+option(ENABLE_FUZZER "Build Clang libFuzzer targets (requires Clang with libFuzzer runtime)" OFF)
 if(ENABLE_ASAN AND ENABLE_TSAN)
   message(FATAL_ERROR "ENABLE_ASAN and ENABLE_TSAN cannot be enabled simultaneously")
+endif()
+if(ENABLE_FUZZER AND ENABLE_TSAN)
+  message(FATAL_ERROR "ENABLE_FUZZER and ENABLE_TSAN cannot be enabled simultaneously")
 endif()
 if(ENABLE_ASAN)
   add_compile_options(-fsanitize=address -fno-omit-frame-pointer -g)
@@ -29,6 +33,37 @@ endif()
 if(ENABLE_TSAN)
   add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -g)
   add_link_options(-fsanitize=thread)
+endif()
+
+if(ENABLE_FUZZER)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR
+      "ENABLE_FUZZER=ON requires Clang (LLVM) with libFuzzer support; current compiler is ${CMAKE_CXX_COMPILER_ID}")
+  endif()
+  include(CheckCXXSourceCompiles)
+  set(_saved_fuzzer_req_flags "${CMAKE_REQUIRED_FLAGS}")
+  set(_saved_fuzzer_req_link_opts "${CMAKE_REQUIRED_LINK_OPTIONS}")
+  set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -fsanitize=fuzzer-no-link")
+  list(APPEND CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=fuzzer")
+  string(MD5 _fuzzer_probe_hash "${CMAKE_CXX_COMPILER}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_FLAGS}")
+  set(_fuzzer_probe_var "GEMINI_COMPILER_SUPPORTS_LIBFUZZER_${_fuzzer_probe_hash}")
+  check_cxx_source_compiles(
+    "#include <cstddef>
+     #include <cstdint>
+     extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+       (void)data;
+       (void)size;
+       return 0;
+     }"
+    ${_fuzzer_probe_var}
+  )
+  set(CMAKE_REQUIRED_FLAGS "${_saved_fuzzer_req_flags}")
+  set(CMAKE_REQUIRED_LINK_OPTIONS "${_saved_fuzzer_req_link_opts}")
+  if(NOT ${_fuzzer_probe_var})
+    message(FATAL_ERROR
+      "ENABLE_FUZZER=ON: Clang compiler (${CMAKE_CXX_COMPILER}) does not support -fsanitize=fuzzer or lacks the libFuzzer runtime library")
+  endif()
+  message(STATUS "Clang libFuzzer targets enabled (build with: cmake --build <dir> --target gemini_fuzzers)")
 endif()
 
 option(ENABLE_STDLIB_HARDENING "Enable C++ standard library bounds/precondition hardening" OFF)

@@ -110,6 +110,7 @@ gemini_add_module(
     cluster_rpc_test
     search_rdb_test
     search_asan_test
+    search_fuzz_test
   BENCH_TARGET search_bench
   BENCH_OPT_LEVEL -O3
   BENCH_SOURCES
@@ -123,4 +124,36 @@ gemini_add_module(
     src/numeric_index.cc
     src/vector_index.cc
     src/hnsw_index.cc
+)
+
+gemini_add_fuzzer(
+  NAME search_query_fuzzer
+  SOURCES
+    tests/fuzz/search_query_fuzzer.cc
+    src/index_spec.cc
+    src/document_store.cc
+    src/tag_index.cc
+    src/text_index.cc
+    src/query_parser.cc
+    src/numeric_index.cc
+    src/vector_index.cc
+    src/hnsw_index.cc
+    src/geo_index.cc
+    src/geoshape_index.cc
+    src/expr_engine.cc
+    src/suggest_dict.cc
+    src/stemmer.cc
+    src/phonetic.cc
+  EXTRA_COMPILE_OPTIONS -Wno-c++20-designator
+)
+
+gemini_add_fuzzer(
+  NAME search_codec_fuzzer
+  SOURCES
+    tests/fuzz/search_codec_fuzzer.cc
+    src/index_spec.cc
+    src/expr_engine.cc
+    src/cluster_agg_reduce.cc
+    src/cluster_codec.cc
+  EXTRA_COMPILE_OPTIONS -Wno-c++20-designator
 )

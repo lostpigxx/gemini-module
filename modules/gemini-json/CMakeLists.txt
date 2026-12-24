@@ -29,7 +29,24 @@ gemini_add_module(
     json_asan_test
     json_rdb_test
     json_stress_test
+    json_fuzz_test
   BENCH_TARGET json_bench
   BENCH_SOURCES tests/json_bench.cc ${JSON_CORE_SOURCES} src/json_type.cc
   BENCH_LINKS_VALKEY_API
+)
+
+gemini_add_fuzzer(
+  NAME json_parse_fuzzer
+  SOURCES
+    tests/fuzz/json_parse_fuzzer.cc
+    src/json_value.cc
+    src/json_parse.cc
+    src/json_serialize.cc
+)
+
+gemini_add_fuzzer(
+  NAME json_path_fuzzer
+  SOURCES
+    tests/fuzz/json_path_fuzzer.cc
+    ${JSON_CORE_SOURCES}
 )
