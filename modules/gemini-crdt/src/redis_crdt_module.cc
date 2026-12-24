@@ -11,6 +11,7 @@ extern "C" {
 #include "crdt_commands.h"
 #include "crdt_type.h"
 #include "crdt_types.h"
+#include "gemini_export.h"
 #include "gemini_version.h"
 
 using namespace gemini_crdt;
@@ -226,6 +227,6 @@ int InitCrdtModule(ValkeyModuleCtx* ctx) {
 
 }  // namespace
 
-extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
+extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   return InitCrdtModule(ctx);
 }

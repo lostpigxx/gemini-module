@@ -15,6 +15,7 @@ gemini_add_module(
   SHORT_NAME queue
   CORE_SOURCES ${QUEUE_CORE_SOURCES}
   MODULE_SOURCES ${QUEUE_MODULE_SOURCES}
+  EXTRA_EXPORT_SYMBOLS ValkeyModule_OnUnload
   CORE_TESTS
     q_engine_test
     q_codec_test

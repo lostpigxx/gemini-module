@@ -2,6 +2,7 @@ extern "C" {
 #include "valkeymodule.h"
 }
 
+#include "gemini_export.h"
 #include "gemini_version.h"
 
 #include <algorithm>
@@ -461,7 +462,7 @@ void gemini_ts::ReconcileReload(ValkeyModuleCtx* ctx, const std::string& name, c
   });
 }
 
-extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
+extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   if (ValkeyModule_Init(ctx, "GeminiTimeSeries", GEMINI_MODULE_VERSION_NUM, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) {
     return VALKEYMODULE_ERR;
   }

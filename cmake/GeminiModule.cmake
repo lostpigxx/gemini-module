@@ -28,6 +28,7 @@ function(gemini_add_module)
     EXTRA_TEST_COMPILE_OPTIONS
     EXTRA_BENCH_COMPILE_OPTIONS
     EXTRA_TEST_INCLUDE_DIRS
+    EXTRA_EXPORT_SYMBOLS
   )
   cmake_parse_arguments(ARG "${options}" "${one_value_args}" "${multi_value_args}" ${ARGN})
 
@@ -58,6 +59,8 @@ function(gemini_add_module)
   target_compile_options(${ARG_NAME} PRIVATE
     ${_base_warnings}
     -fno-exceptions
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
     ${ARG_EXTRA_MODULE_COMPILE_OPTIONS}
   )
   set_target_properties(${ARG_NAME} PROPERTIES
@@ -65,6 +68,30 @@ function(gemini_add_module)
     SUFFIX ".so"
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
   )
+
+  # Enforce a strict dynamic symbol export whitelist on every .so so loading all 9
+  # modules into one valkey-server cannot collide on internal C++ or ValkeyModule_* symbols.
+  set(_export_symbols ValkeyModule_OnLoad ${ARG_EXTRA_EXPORT_SYMBOLS})
+  if(APPLE)
+    set(_export_file "${CMAKE_CURRENT_BINARY_DIR}/${ARG_NAME}.exports")
+    set(_export_content "")
+    foreach(_sym IN LISTS _export_symbols)
+      string(APPEND _export_content "_${_sym}\n")
+    endforeach()
+    file(GENERATE OUTPUT "${_export_file}" CONTENT "${_export_content}")
+    target_link_options(${ARG_NAME} PRIVATE "-Wl,-exported_symbols_list,${_export_file}")
+    set_property(TARGET ${ARG_NAME} APPEND PROPERTY LINK_DEPENDS "${_export_file}")
+  elseif(UNIX)
+    set(_export_file "${CMAKE_CURRENT_BINARY_DIR}/${ARG_NAME}.map")
+    set(_export_content "{\n  global:\n")
+    foreach(_sym IN LISTS _export_symbols)
+      string(APPEND _export_content "    ${_sym};\n")
+    endforeach()
+    string(APPEND _export_content "  local:\n    *;\n};\n")
+    file(GENERATE OUTPUT "${_export_file}" CONTENT "${_export_content}")
+    target_link_options(${ARG_NAME} PRIVATE "-Wl,--version-script=${_export_file}")
+    set_property(TARGET ${ARG_NAME} APPEND PROPERTY LINK_DEPENDS "${_export_file}")
+  endif()
 
   # 2. Optional benchmark executable
   if(ARG_BENCH_TARGET)

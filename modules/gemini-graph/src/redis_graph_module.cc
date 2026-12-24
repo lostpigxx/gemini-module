@@ -2,13 +2,14 @@ extern "C" {
 #include "valkeymodule.h"
 }
 
+#include "gemini_export.h"
 #include "gemini_version.h"
 #include "graph_commands.h"
 #include "graph_type.h"
 
 using namespace gemini_graph;
 
-extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
+extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   if (ValkeyModule_Init(ctx, "GeminiGraph", GEMINI_MODULE_VERSION_NUM, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) {
     return VALKEYMODULE_ERR;
   }

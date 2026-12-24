@@ -31,6 +31,54 @@ if(ENABLE_TSAN)
   add_link_options(-fsanitize=thread)
 endif()
 
+option(ENABLE_STDLIB_HARDENING "Enable C++ standard library bounds/precondition hardening" OFF)
+if(ENABLE_STDLIB_HARDENING)
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles(
+    "#include <vector>
+     #ifndef __GLIBCXX__
+     #error not libstdc++
+     #endif
+     int main() { return 0; }"
+    GEMINI_USES_LIBSTDCXX
+  )
+  if(GEMINI_USES_LIBSTDCXX)
+    add_compile_definitions(_GLIBCXX_ASSERTIONS)
+    message(STATUS "Standard library hardening enabled: _GLIBCXX_ASSERTIONS (libstdc++)")
+  else()
+    check_cxx_source_compiles(
+      "#include <vector>
+       #ifndef _LIBCPP_VERSION
+       #error not libc++
+       #endif
+       int main() { return 0; }"
+      GEMINI_USES_LIBCXX
+    )
+    if(GEMINI_USES_LIBCXX)
+      set(_saved_cmake_required_definitions "${CMAKE_REQUIRED_DEFINITIONS}")
+      set(CMAKE_REQUIRED_DEFINITIONS "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST")
+      check_cxx_source_compiles(
+        "#include <vector>
+         #if !defined(_LIBCPP_HARDENING_MODE_FAST) || _LIBCPP_HARDENING_MODE != _LIBCPP_HARDENING_MODE_FAST
+         #error unsupported
+         #endif
+         int main() { return 0; }"
+        GEMINI_LIBCXX_SUPPORTS_HARDENING_MODE
+      )
+      set(CMAKE_REQUIRED_DEFINITIONS "${_saved_cmake_required_definitions}")
+      if(GEMINI_LIBCXX_SUPPORTS_HARDENING_MODE)
+        add_compile_definitions(_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST)
+        message(STATUS "Standard library hardening enabled: _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST (libc++)")
+      else()
+        add_compile_definitions(_LIBCPP_ENABLE_ASSERTIONS=1)
+        message(STATUS "Standard library hardening enabled: _LIBCPP_ENABLE_ASSERTIONS=1 (legacy libc++)")
+      endif()
+    else()
+      message(WARNING "ENABLE_STDLIB_HARDENING=ON: unrecognized C++ standard library; no hardening macro added")
+    endif()
+  endif()
+endif()
+
 set(GEMINI_MODULE_GIT_SHA "" CACHE STRING "Git commit SHA embedded into module INFO (auto-detected if empty)")
 if(NOT GEMINI_MODULE_GIT_SHA)
   find_package(Git QUIET)

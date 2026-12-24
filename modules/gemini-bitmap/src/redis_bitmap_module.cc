@@ -4,6 +4,7 @@ extern "C" {
 
 #include <string>
 
+#include "gemini_export.h"
 #include "gemini_version.h"
 #include "bitmap_commands.h"
 #include "bitmap_simd.h"
@@ -60,7 +61,7 @@ ServerPersistenceSnapshot QueryServerPersistence() {
 
 }  // namespace
 
-extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
+extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*argc*/) {
   if (ValkeyModule_Init(ctx, "GeminiBitmap", GEMINI_MODULE_VERSION_NUM, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) {
     return VALKEYMODULE_ERR;
   }
@@ -166,7 +167,7 @@ extern "C" int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx, ValkeyModuleString** /*
   return VALKEYMODULE_OK;
 }
 
-extern "C" int ValkeyModule_OnUnload(ValkeyModuleCtx* /*ctx*/) {
+extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnUnload(ValkeyModuleCtx* /*ctx*/) {
   if (g_info_query_ctx) {
     ValkeyModule_FreeThreadSafeContext(g_info_query_ctx);
     g_info_query_ctx = nullptr;
