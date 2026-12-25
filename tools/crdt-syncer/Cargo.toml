@@ -1,0 +1,71 @@
+[package]
+name = "gemini-crdt-syncer"
+version = "0.1.0"
+edition = "2021"
+description = "Production cross-datacenter sync daemon for gemini-crdt on Valkey 9.1+"
+license = "Apache-2.0"
+
+[[bin]]
+name = "gemini-crdt-syncer"
+path = "src/main.rs"
+
+[features]
+default = []
+nats = ["dep:async-nats", "dep:futures-util"]
+kafka = ["dep:rskafka", "dep:futures-util", "dep:chrono"]
+mq = ["nats", "kafka"]
+otel = [
+  "dep:opentelemetry",
+  "dep:opentelemetry_sdk",
+  "dep:opentelemetry-otlp",
+  "dep:tracing-opentelemetry",
+]
+full = ["mq", "otel"]
+
+[dependencies]
+anyhow = "1"
+async-nats = { version = "0.53", optional = true }
+axum = "0.7"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+clap = { version = "4", features = ["derive", "env"] }
+dashmap = "6"
+futures-util = { version = "0.3", optional = true }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
+opentelemetry = { version = "0.33", optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "tls-aws-lc", "tls-webpki-roots"], optional = true }
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"], optional = true }
+parking_lot = "0.12"
+prometheus-client = "0.22"
+rand = "0.8"
+redb = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-webpki-roots", "http2"] }
+rskafka = { version = "0.6", default-features = false, features = ["compression-zstd", "transport-tls"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tokio-rustls = "0.26"
+toml = "0.8"
+tower = { version = "0.4", features = ["util"] }
+tracing = "0.1"
+tracing-opentelemetry = { version = "0.34", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+url = "2"
+webpki-roots = "0.26"
+zstd = "0.13"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+proptest = "1"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

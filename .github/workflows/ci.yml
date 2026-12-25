@@ -195,3 +195,102 @@ jobs:
           ccache --zero-stats
           bash ci/run_tests.sh
           ccache --show-stats
+
+  # ── Linux Valkey 9.1.1: Rust gemini-crdt-syncer Unit / E2E / Ops / Soak / MQ ──
+  linux-crdt-syncer:
+    name: Linux (Valkey 9.1.1, Rust gemini-crdt-syncer)
+    runs-on: ubuntu-22.04
+    container:
+      image: valkey/valkey:9.1.1
+    services:
+      nats:
+        image: nats:2-alpine
+        ports:
+          - 4222:4222
+      kafka:
+        image: apache/kafka-native:3.9.0
+        env:
+          KAFKA_NODE_ID: "1"
+          KAFKA_PROCESS_ROLES: "broker,controller"
+          KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+          KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_CONTROLLER_QUORUM_VOTERS: "1@localhost:9093"
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install build & test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config g++ libssl-dev openssl python3 curl ca-certificates nats-server
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            tools/crdt-syncer/target
+          key: cargo-crdt-syncer-${{ runner.os }}-${{ hashFiles('tools/crdt-syncer/Cargo.lock') }}
+          restore-keys: |
+            cargo-crdt-syncer-${{ runner.os }}-
+
+      - name: Build gemini_crdt.so
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target gemini_crdt -j"$(nproc)"
+
+      - name: Run Rust unit/property tests (default & full features) and build release binary
+        working-directory: tools/crdt-syncer
+        run: |
+          cargo check --locked
+          cargo test --locked
+          cargo test --locked --features full
+          cargo build --release --locked --features full
+
+      - name: Run Valkey 9.1.1 E2E, ops, failure regressions, 3-site soak, and NATS chaos tests
+        run: |
+          BIN="$PWD/tools/crdt-syncer/target/release/gemini-crdt-syncer"
+          python3 tools/crdt-syncer/tests/e2e_test.py \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --bench-keys 0
+          python3 tools/crdt-syncer/tests/ops_e2e_test.py \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --test-otel
+          python3 tools/crdt-syncer/tests/regression_test.py \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --nats nats:4222 --kafka kafka:9092
+          CRDT_SYNCER_BIN="$BIN" SOAK_DURATION_SEC=15 \
+            python3 ci/crdt_soak_test.py ./build/gemini_crdt.so
+          python3 tools/crdt-syncer/tests/mq_soak_test.py \
+            --backend nats --broker-host nats --broker-port 4222 \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --duration 15
+          python3 tools/crdt-syncer/tests/mq_soak_test.py \
+            --backend kafka --broker-host kafka --broker-port 9092 \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --duration 15
+
+      - name: Verify independent scans, route changes, broker limits, JetStream DLQ/soak and Kafka partition growth
+        run: |
+          BIN="$PWD/tools/crdt-syncer/target/release/gemini-crdt-syncer"
+          nats-server -js -a 127.0.0.1 -p 4223 -sd /tmp/nats-js >/tmp/nats-js.log 2>&1 &
+          NATS_JS_PID=$!
+          trap 'kill "$NATS_JS_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            python3 -c 'import socket; s=socket.create_connection(("127.0.0.1", 4223), 1); s.close()' 2>/dev/null && break
+            sleep 0.25
+          done
+          python3 tools/crdt-syncer/tests/isolation_test.py \
+            --syncer "$BIN" \
+            --module ./build/gemini_crdt.so --nats 127.0.0.1:4223 --kafka kafka:9092 --nats-js
+          python3 tools/crdt-syncer/tests/mq_soak_test.py \
+            --backend nats --jetstream --broker-host 127.0.0.1 --broker-port 4223 \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --duration 15
