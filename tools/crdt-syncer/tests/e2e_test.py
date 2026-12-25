@@ -317,16 +317,17 @@ def test_python_http_interop(syncer_bin, valkey_bin, mod_path, workdir):
         dc2.stop()
 
 
+def wait_for(predicate, timeout=12):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.05)
+    raise AssertionError("cluster subscription or event delivery timed out")
+
+
 def check_one_shard_reconnect(syncer_bin, shards, clients, target):
     """Only one subscriber disconnects. Verify delivery before the next SCAN."""
-    def wait_for(predicate):
-        deadline = time.monotonic() + 12
-        while time.monotonic() < deadline:
-            if predicate():
-                return
-            time.sleep(0.05)
-        raise AssertionError("cluster subscription or event delivery timed out")
-
     def subscribed():
         return all(c.execute("PUBSUB", "NUMPAT") == 1 for c in clients)
 
@@ -552,11 +553,49 @@ def test_cluster_and_gc_floor(syncer_bin, valkey_bin, mod_path, workdir):
         assert bad_gc.returncode != 0, f"expected non-zero exit on gc-floor WRONGTYPE: {bad_gc.stdout} {bad_gc.stderr}"
         c2.execute("DEL", "plain_non_crdt")
 
+        # Verify DirectTransport (--peer-cluster) retains its learned slot map even when the
+        # configured seed shard goes down and a batch hits that dead shard.
+        c2.execute("FLUSHDB")
+        for i in range(3):
+            clients[i].execute("FLUSHDB")
+        ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
+        def pick_key(prefix, shard_idx):
+            lo, hi = ranges[shard_idx]
+            return next(f"{prefix}:{n}" for n in range(500)
+                        if lo <= clients[shard_idx].execute("CLUSTER", "KEYSLOT", f"{prefix}:{n}") <= hi)
+        warmup_key = pick_key("peer_warm", 1)
+        dead_seed_key = pick_key("peer_dead", 0)
+        healthy_s1_key = pick_key("peer_ok1", 1)
+        healthy_s2_key = pick_key("peer_ok2", 2)
+        c2.execute("CRDT.COUNTER.INCRBY", warmup_key, 1)
+        peer_proc = subprocess.Popen([
+            syncer_bin, "run", "--site", "dc2", "--redis", dc2.url(),
+            "--peer", f"dc1={shards[0].url()}", "--peer-cluster",
+            "--scan-interval", "0.2",
+        ])
+        try:
+            wait_for(lambda: clients[1].execute("CRDT.COUNTER.GET", warmup_key) == 1)
+            # Take down the configured seed shard (shards[0]).
+            clients[0].close()
+            shards[0].stop()
+            # Write a key for the dead seed (triggers fatal error in DirectTransport) alongside
+            # a key for shard 1; then write a second wave for shard 2 to prove DirectTransport
+            # retained its learned slot map across subsequent batches after the fatal batch.
+            c2.execute("CRDT.COUNTER.INCRBY", dead_seed_key, 9)
+            c2.execute("CRDT.COUNTER.INCRBY", healthy_s1_key, 4)
+            wait_for(lambda: clients[1].execute("CRDT.COUNTER.GET", healthy_s1_key) == 4, timeout=15)
+            c2.execute("CRDT.COUNTER.INCRBY", healthy_s2_key, 7)
+            wait_for(lambda: clients[2].execute("CRDT.COUNTER.GET", healthy_s2_key) == 7, timeout=15)
+        finally:
+            peer_proc.terminate()
+            peer_proc.wait(timeout=15)
+        assert peer_proc.returncode == 0
+
         dc1_conn.close()
-        for c in clients:
+        for c in clients[1:]:
             c.close()
         c2.close()
-        print("PASS: Test 3 (3-shard Cluster <-> Standalone + gc-floor)")
+        print("PASS: Test 3 (3-shard Cluster <-> Standalone + gc-floor + peer-cluster seed outage)")
     finally:
         for s in shards:
             s.stop()

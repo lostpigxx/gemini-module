@@ -126,7 +126,7 @@ fn nats_subject_matches(pattern: &str, subject: &str) -> bool {
         let Some(&st) = s_tokens.get(i) else {
             return false;
         };
-        if pt != "*" && pt != st {
+        if st == ">" || (pt != "*" && pt != st) {
             return false;
         }
     }
@@ -619,6 +619,8 @@ mod tests {
         assert!(nats_subject_matches("crdt.>", "crdt.delta"));
         assert!(nats_subject_matches("crdt.>", "crdt.delta.dc1"));
         assert!(nats_subject_matches("crdt.>", "crdt.*"));
+        assert!(!nats_subject_matches("crdt.*", "crdt.>"));
+        assert!(!nats_subject_matches("*", ">"));
         assert!(!nats_subject_matches("orders.>", "crdt.delta"));
         assert!(!nats_subject_matches("crdt.>", "crdt"));
         assert!(!nats_subject_matches("crdt.>.extra", "crdt.delta.extra"));

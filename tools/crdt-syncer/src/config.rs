@@ -346,6 +346,8 @@ impl RedisEndpoint {
             .host_str()
             .filter(|h| !h.is_empty())
             .unwrap_or("127.0.0.1")
+            .trim_start_matches('[')
+            .trim_end_matches(']')
             .to_string();
         let port = u.port().unwrap_or(6379);
         let user = if u.username().is_empty() {
@@ -656,6 +658,10 @@ mod tests {
         assert_eq!(ep.port, 6380);
         assert_eq!(ep.user.as_deref(), Some("syncer"));
         assert_eq!(ep.db, 2);
+
+        let ep6 = RedisEndpoint::parse("redis://[::1]:6381/0", "NON_EXISTENT_ENV_XYZ").unwrap();
+        assert_eq!(ep6.host, "::1");
+        assert_eq!(ep6.port, 6381);
     }
 
     #[test]

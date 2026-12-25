@@ -55,13 +55,6 @@ impl DirectTransport {
             Err(e) => Err(e.to_string()),
         }
     }
-
-    async fn reset_client(&self) {
-        let mut guard = self.client.lock().await;
-        if let Some(c) = guard.take() {
-            c.clear_pools().await;
-        }
-    }
 }
 
 impl Transport for DirectTransport {
@@ -132,9 +125,12 @@ impl Transport for DirectTransport {
                 }
             }
 
-            if had_fatal {
-                self.reset_client().await;
-            } else if !stale_indices.is_empty() {
+            if had_fatal && !self.cluster {
+                // Keep the learned Cluster slot map intact across single-shard outages;
+                // ValkeyClient already drops dead sockets and refreshes slots internally.
+                client.clear_pools().await;
+            }
+            if !stale_indices.is_empty() {
                 // Batch-fetch current remote CONTEXT for all CRDTSTALE keys in one extra RTT.
                 let ctx_cmds: Vec<(Vec<u8>, Vec<Vec<u8>>)> = stale_indices
                     .iter()
