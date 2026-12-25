@@ -96,6 +96,30 @@ TEST(QueueCodecTest, ActiveDeliveryRetainsOverrideAndAcceptsV1WithoutShorteningD
   EXPECT_EQ(deadline, 31000);
 }
 
+TEST(QueueCodecTest, DequeueWrapsMaxNextLeaseIdWithoutZeroLease) {
+  auto lim = TestLimits();
+  QueueEngine q;
+  ASSERT_EQ(q.Enqueue({}, 1000, lim).err, QErr::kOk);
+  std::string bytes;
+  EncodeQueue(q, &bytes);
+
+  // Header layout: magic(4) + ver(1) + paused(1) + rr(1) + next_job(8) + next_create(8) + next_ready(8) + next_lease(8)
+  constexpr size_t kNextLeaseOffset = 4 + 1 + 1 + 1 + 8 + 8 + 8;
+  uint64_t max_u64 = UINT64_MAX;
+  std::memcpy(bytes.data() + kNextLeaseOffset, &max_u64, sizeof(max_u64));
+
+  QueueEngine restored;
+  ASSERT_EQ(DecodeQueue(bytes, &restored), QErr::kOk);
+  auto deq = restored.Dequeue(1, "w", 0, 1010, lim);
+  ASSERT_EQ(deq.size(), 1u);
+  EXPECT_EQ(deq[0].lease_id, 1u);
+
+  std::string reencoded;
+  EncodeQueue(restored, &reencoded);
+  QueueEngine roundtrip;
+  EXPECT_EQ(DecodeQueue(reencoded, &roundtrip), QErr::kOk);
+}
+
 TEST(QueueCodecTest, RejectsCorruptAndUnsupportedStreams) {
   QueueEngine q;
   EXPECT_EQ(DecodeQueue("", &q), QErr::kCorruptStream);

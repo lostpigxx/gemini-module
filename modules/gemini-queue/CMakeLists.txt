@@ -24,3 +24,11 @@ gemini_add_module(
   RDB_TEST_SOURCES src/q_type.cc
   BENCH_TARGET q_bench
 )
+
+gemini_add_fuzzer(
+  NAME queue_codec_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/queue_codec_fuzzer
+  SOURCES
+    tests/fuzz/queue_codec_fuzzer.cc
+    ${QUEUE_CORE_SOURCES}
+)

@@ -216,8 +216,8 @@ function(gemini_add_fuzzer)
     return()
   endif()
 
-  set(one_value_args NAME)
-  set(multi_value_args SOURCES EXTRA_COMPILE_OPTIONS EXTRA_LINK_LIBRARIES EXTRA_INCLUDE_DIRS)
+  set(one_value_args NAME CORPUS_DIR)
+  set(multi_value_args SOURCES EXTRA_COMPILE_DEFINITIONS EXTRA_COMPILE_OPTIONS EXTRA_LINK_LIBRARIES EXTRA_INCLUDE_DIRS)
   cmake_parse_arguments(ARG "" "${one_value_args}" "${multi_value_args}" ${ARGN})
 
   if(NOT ARG_NAME)
@@ -236,7 +236,10 @@ function(gemini_add_fuzzer)
     gemini_common_headers
     ${ARG_EXTRA_LINK_LIBRARIES}
   )
-  target_compile_definitions(${ARG_NAME} PRIVATE GEMINI_TESTING)
+  target_compile_definitions(${ARG_NAME} PRIVATE
+    GEMINI_TESTING
+    ${ARG_EXTRA_COMPILE_DEFINITIONS}
+  )
   target_compile_options(${ARG_NAME} PRIVATE
     -Wall -Wextra -Wpedantic
     -fno-exceptions
@@ -251,4 +254,12 @@ function(gemini_add_fuzzer)
     add_custom_target(gemini_fuzzers)
   endif()
   add_dependencies(gemini_fuzzers ${ARG_NAME})
+
+  if(ARG_CORPUS_DIR)
+    set(_corpus_path "${CMAKE_CURRENT_SOURCE_DIR}/${ARG_CORPUS_DIR}")
+    add_test(
+      NAME ${ARG_NAME}_corpus
+      COMMAND $<TARGET_FILE:${ARG_NAME}> -runs=0 "${_corpus_path}"
+    )
+  endif()
 endfunction()

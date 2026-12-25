@@ -22,6 +22,7 @@ class CreationBudget {
     ValkeyModule_FreeServerInfo(ctx, info);
     if (errMax == VALKEYMODULE_OK && errUsed == VALKEYMODULE_OK && limit) {
       budget_.remaining = used >= limit ? 0 : limit - used;
+      budget_.limit = budget_.remaining;
     }
   }
 

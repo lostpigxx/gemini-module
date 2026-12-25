@@ -54,3 +54,15 @@ gemini_add_module(
     bloom_fuzz_test
   BENCH_TARGET bloom_bench
 )
+
+gemini_add_fuzzer(
+  NAME bloom_codec_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/bloom_codec_fuzzer
+  SOURCES
+    tests/fuzz/bloom_codec_fuzzer.cc
+    ${BLOOM_CORE_SOURCES}
+    ${BLOOM_RDB_SOURCES}
+  EXTRA_COMPILE_DEFINITIONS GEMINI_ALLOC_BUDGET
+  EXTRA_COMPILE_OPTIONS -Wno-c++20-designator
+  EXTRA_LINK_LIBRARIES valkey_module_api
+)

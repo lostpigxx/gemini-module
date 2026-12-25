@@ -38,3 +38,11 @@ gemini_add_module(
   RDB_TEST_SOURCES src/crdt_type.cc
   BENCH_TARGET crdt_bench
 )
+
+gemini_add_fuzzer(
+  NAME crdt_codec_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/crdt_codec_fuzzer
+  SOURCES
+    tests/fuzz/crdt_codec_fuzzer.cc
+    ${CRDT_CORE_SOURCES}
+)

@@ -28,3 +28,11 @@ gemini_add_module(
   RDB_TEST_SOURCES src/bitmap_type.cc
   BENCH_TARGET bitmap_bench
 )
+
+gemini_add_fuzzer(
+  NAME bitmap_codec_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/bitmap_codec_fuzzer
+  SOURCES
+    tests/fuzz/bitmap_codec_fuzzer.cc
+    ${BITMAP_CORE_SOURCES}
+)

@@ -41,6 +41,56 @@ TEST(GeminiAllocTest, RawAllocAndTracking) {
   EXPECT_EQ(RMMallocSize(nullptr, 16), 0u);
 }
 
+#ifdef GEMINI_ALLOC_BUDGET
+TEST(GeminiAllocTest, AllocationBudgetEnforcementAndReleaseCap) {
+  struct ScopedBudget {
+    AllocationBudget budget{128, false, 128};
+    AllocationBudget* prev = AllocationBudget::active;
+    ScopedBudget() { AllocationBudget::active = &budget; }
+    ~ScopedBudget() { AllocationBudget::active = prev; }
+  };
+
+  ScopedBudget guard;
+  void* p1 = RMAlloc(64);
+  EXPECT_NE(p1, nullptr);
+  EXPECT_EQ(guard.budget.remaining, 64u);
+  EXPECT_FALSE(guard.budget.rejected);
+
+  // Exceeding remaining budget fails and sets rejected.
+  void* p2 = RMAlloc(100);
+  EXPECT_EQ(p2, nullptr);
+  if (p2) RMFree(p2);
+  EXPECT_TRUE(guard.budget.rejected);
+  EXPECT_EQ(guard.budget.remaining, 64u);
+
+  // Overflow in RMCalloc fails and sets rejected.
+  guard.budget.rejected = false;
+  void* p3 = RMCalloc(SIZE_MAX, 2);
+  EXPECT_EQ(p3, nullptr);
+  if (p3) RMFree(p3);
+  EXPECT_TRUE(guard.budget.rejected);
+
+  // RMReallocSized charges new size and releases old size on success, rolling back on failure.
+  guard.budget.rejected = false;
+  void* grown = RMReallocSized(p1, 64, 48);
+  EXPECT_NE(grown, nullptr);
+  if (grown) p1 = grown;
+  EXPECT_EQ(guard.budget.remaining, 80u);
+  void* too_big = RMReallocSized(p1, 48, 200);
+  EXPECT_EQ(too_big, nullptr);
+  if (too_big) p1 = too_big;
+  EXPECT_TRUE(guard.budget.rejected);
+  EXPECT_EQ(guard.budget.remaining, 80u);
+
+  // Releasing more than spent caps at initial limit without becoming SIZE_MAX (unlimited).
+  if (p1) RMFreeSized(p1, 1024);
+  EXPECT_EQ(guard.budget.remaining, 128u);
+  void* p4 = RMAlloc(256);
+  EXPECT_EQ(p4, nullptr);
+  if (p4) RMFree(p4);
+}
+#endif
+
 TEST(GeminiAllocTest, ContainersAndTransparentStringMap) {
   gemini::RmVector<int> vec{1, 2, 3};
   vec.push_back(4);

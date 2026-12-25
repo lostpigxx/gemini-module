@@ -92,6 +92,7 @@ class QuotaLimiter {
   };
 
   int FindRuleIndex(std::string_view name) const;
+  uint64_t AllocateLeaseSeq();
   void RebuildExpiryHeap();
   bool RemoveReservations(std::string_view name);
   RlErr PrepareUpdate(Rule* rule, const RuleConfig& cfg, std::optional<int64_t> now_ms) const;

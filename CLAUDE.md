@@ -63,3 +63,14 @@ Dockerfile 必须支持纯离线构建（面向无外网的内网环境）。所
 ### 5. 目标服务端版本范围
 
 - **gemini-bloom / gemini-json / gemini-search / gemini-bitmap / gemini-timeseries / gemini-graph / gemini-ratelimit / gemini-queue / gemini-crdt**：原生面向 **Valkey 9.1+（9.1.1+）**（单入口 `ValkeyModule_OnLoad`，官方 `include/valkeymodule.h`，全 9 模块支持 `CLUSTER MIGRATESLOTS` 原子槽迁移、原生 ACL 分类、`ClusterKeySlotC` 与 Hash 字段级过期同步；Redis 7 双兼容历史快照保留于归档分支 `archive/redis7-valkey9`；Docker 离线 CI 覆盖 `Dockerfile.valkey9` + `ci/Dockerfile.valkey9-deps`，兼容性对拍继续以 RedisBloom 2.6.25 等 Redis 模块为对照）
+
+### 6. 项目阶段：初期迭代 / Unstable（暂不发布 Release）
+
+- 本仓库整体仍处于**初期快速迭代的 `unstable` 阶段**，**暂不计划发布任何正式 Release**（不要主动升级 `CMakeLists.txt` 版本号、打 `v*` tag、推动封版或将发版作为默认后续任务，除非用户明确提出）。
+- 变更记录统一追加到 `CHANGELOG.md` 的 `[Unreleased]` 段落，不切分新版本号。
+- **不背负历史版本兼容包袱**：在 `main` 上允许直接进行破坏性改动（命令语义、配置项、内部 RDB/AOF/AUX/RPC 二进制格式等），无需为历史提交或旧版快照保留多版本兼容/升级降级代码（仅保留外部对照所需的兼容边界，例如 `gemini-bloom` 与 RedisBloom 的 `MBbloom--` RDB 互通，以及对齐公开 Redis/Valkey 模块命令语义的部分）。
+
+### 7. 仅支持 Linux（不再构建或测试 macOS）
+
+- 本仓库已完全收敛至 **Linux（x86_64 / ARM64）**，不再维护 macOS 平台的构建、测试、打包或 CI 规则。
+- **禁止执行 macOS 本地构建与测试**：即使当前宿主机是 macOS，也不要在 macOS 宿主机上运行 `cmake` / `ctest` / `clang++` 构建或测试，也不要为 macOS 增加平台特判或兼容代码；所有构建、单测、静态分析、libFuzzer 与集成/Soak 验证统一在 Linux 容器（如 `valkey/valkey:9.1.1`、`gemini-module:valkey9` 或 Ubuntu 24.04 Linux 容器）中完成。

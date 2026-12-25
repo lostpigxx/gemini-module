@@ -205,6 +205,64 @@ TEST(RlCodecTest, RegressionRestoreStateInvariants) {
   LeaseRecord huge_id{RmString(kMaxLeaseIdLen + 1, 'a'), 100, 200, 1, {}};
   EXPECT_EQ(lim.RestoreState({r}, {huge_id}, 1), RlErr::kCorruptData);
 
+  // Concurrency active_slots must match leased concurrency reservations, and lease entries
+  // must reference existing rules with matching concurrency type and no duplicates.
+  Rule conc;
+  conc.config = RuleConfig{"conc", RuleType::kConcurrency, 4, 0, 0, 0, 0, 5000};
+  conc.state.active_slots = 2;
+  EXPECT_EQ(lim.RestoreState({conc}, {}, 1), RlErr::kCorruptData);
+
+  Rule non_conc_slots = r;
+  non_conc_slots.state.active_slots = 1;
+  EXPECT_EQ(lim.RestoreState({non_conc_slots}, {}, 1), RlErr::kCorruptData);
+
+  LeaseRecord ghost_rule{"l_ghost", 100, 200, 1, {{"missing", 1, true}}};
+  EXPECT_EQ(lim.RestoreState({conc}, {ghost_rule}, 1), RlErr::kCorruptData);
+
+  LeaseRecord wrong_flag{"l_flag", 100, 200, 1, {{"conc", 2, false}}};
+  EXPECT_EQ(lim.RestoreState({conc}, {wrong_flag}, 1), RlErr::kCorruptData);
+
+  LeaseRecord dup_entry{"l_dup", 100, 200, 1, {{"conc", 1, true}, {"conc", 1, true}}};
+  EXPECT_EQ(lim.RestoreState({conc}, {dup_entry}, 2), RlErr::kCorruptData);
+
+  // Lease seq must be non-zero, unique, and strictly below next_seq.
+  LeaseRecord zero_seq{"l_zero", 100, 200, 0, {{"conc", 2, true}}};
+  EXPECT_EQ(lim.RestoreState({conc}, {zero_seq}, 2), RlErr::kCorruptData);
+
+  LeaseRecord valid_conc{"l_ok", 100, 200, 1, {{"conc", 2, true}}};
+  EXPECT_EQ(lim.RestoreState({conc}, {valid_conc}, 1), RlErr::kCorruptData);
+  EXPECT_EQ(lim.RestoreState({conc}, {valid_conc}, 2), RlErr::kOk);
+
+  LeaseRecord dup_seq_a{"l_a", 100, 200, 1, {{"conc", 1, true}}};
+  LeaseRecord dup_seq_b{"l_b", 100, 200, 1, {{"conc", 1, true}}};
+  EXPECT_EQ(lim.RestoreState({conc}, {dup_seq_a, dup_seq_b}, 3), RlErr::kCorruptData);
+
+  // Initialized token bucket balance must stay within [-max_debt * kTokenScale, limit * kTokenScale].
+  Rule tb;
+  tb.config = RuleConfig{"tb", RuleType::kTokenBucket, 10, 1000, 0, 10, 5, 0};
+  tb.state.initialized = true;
+  tb.state.tokens_scaled = 10 * kTokenScale + 1;
+  EXPECT_EQ(lim.RestoreState({tb}, {}, 1), RlErr::kCorruptData);
+  tb.state.tokens_scaled = -5 * kTokenScale - 1;
+  EXPECT_EQ(lim.RestoreState({tb}, {}, 1), RlErr::kCorruptData);
+  tb.state.tokens_scaled = 10 * kTokenScale;
+  tb.state.refill_remainder = 1;
+  EXPECT_EQ(lim.RestoreState({tb}, {}, 1), RlErr::kCorruptData);
+  tb.state.refill_remainder = 0;
+  EXPECT_EQ(lim.RestoreState({tb}, {}, 1), RlErr::kOk);
+
+  // Restoring next_seq == UINT64_MAX must not wrap lease seq to 0 on subsequent Acquire/Renew.
+  ASSERT_EQ(lim.RestoreState({conc}, {valid_conc}, UINT64_MAX), RlErr::kOk);
+  int64_t new_exp = 0;
+  ASSERT_EQ(lim.Renew("l_ok", 5000, 150, &new_exp), RlErr::kOk);
+  AcquireResult acq;
+  ASSERT_EQ(lim.Acquire({{"conc", 1}}, "l_next", 5000, 150, false, {}, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+  std::string enc;
+  EncodeLimiter(lim, &enc);
+  QuotaLimiter roundtrip;
+  EXPECT_EQ(DecodeLimiter(enc, &roundtrip), RlErr::kOk);
+
   // SplitIntoChunks edge cases
   auto empty_chunks = SplitIntoChunks("", 1024);
   ASSERT_EQ(empty_chunks.size(), 1u);

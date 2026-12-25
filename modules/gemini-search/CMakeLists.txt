@@ -128,6 +128,7 @@ gemini_add_module(
 
 gemini_add_fuzzer(
   NAME search_query_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/search_query_fuzzer
   SOURCES
     tests/fuzz/search_query_fuzzer.cc
     src/index_spec.cc
@@ -149,6 +150,7 @@ gemini_add_fuzzer(
 
 gemini_add_fuzzer(
   NAME search_codec_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/search_codec_fuzzer
   SOURCES
     tests/fuzz/search_codec_fuzzer.cc
     src/index_spec.cc
