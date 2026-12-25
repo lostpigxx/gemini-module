@@ -98,11 +98,16 @@ Both NATS (`--features nats`, Core NATS + JetStream) and pure-Rust Kafka (`--fea
   - **Kafka**: stores the next offset per `(source, topic, partition)` in redb. Source defaults to the sorted, deduplicated bootstrap addresses. Use a unique, stable `?source=west` on each cluster's listener URL if addresses may change. On upgrade, legacy unscoped offsets cannot identify the cluster, so the first run replays from the earliest retained offset. Changing the source also triggers replay. Active Kafka receivers refresh metadata every two seconds and add readers for new partitions. Discovery failures leave existing readers running.
   - **NATS JetStream**: durable pull consumer (`?jetstream=true&stream=CRDT_DELTAS&durable=<site>`) with explicit `ack` after `CRDT.MERGE` succeeds.
 
-### Kafka conflict recovery
+### MQ conflict recovery (Kafka & NATS JetStream)
 
-Transient errors retry the same offset. For record errors such as `WRONGTYPE`, a full CRDT writer table or an invalid envelope, the receiver publishes the original record to `<topic>.dlq` on the source cluster with `crdt-source`, `crdt-site`, `crdt-topic`, `crdt-partition`, `crdt-offset` and `crdt-reason` headers. Only a broker acknowledgement allows the source partition to advance. A failed publication blocks that partition. Alert on the `quarantined` and `quarantine_error` outcomes of `crdt_syncer_mq_messages_total`.
+Transient errors retry the same offset / NAK the message. For deterministic record errors such as `WRONGTYPE`, a full CRDT writer table, an exhausted CRDT clock or an invalid envelope:
+- **Kafka**: publishes the original record to `<topic>.dlq` on the source cluster with `crdt-source`, `crdt-site`, `crdt-topic`, `crdt-partition`, `crdt-offset` and `crdt-reason` headers. Only a broker acknowledgement allows the source partition to advance; a failed publication blocks that partition.
+- **NATS JetStream**: publishes the original payload to `<subject>.dlq` in stream `<stream>_DLQ` with `crdt-site`, `crdt-subject` and `crdt-reason` headers, and only ACKs the source message after the DLQ publish is acknowledged. Core NATS (which has no durable replay) logs the error and increments `outcome="permanent_error"`.
+- **No recursive `.dlq.dlq`**: when replaying a `.dlq` topic or subject, permanent errors never re-quarantine to `.dlq.dlq`; instead they hold the Kafka offset / NAK the JetStream message and increment `outcome="quarantine_error"` until the conflict is resolved.
 
-Pre-create the dead-letter topic with suitable replication, size and retention settings and grant the consumer write access. Automatic creation requires create permission and defaults to one partition and one replica. After resolving a conflict, replay the affected records to the intended site. For a dedicated topic you can start a receiver with `--mq-listen kafka://broker:9092/crdt.delta.dlq`. For shared topics, select the affected site's records by header first. Replay can repeat healthy entries in the same batch. CRDT merges are idempotent.
+Alert on the `quarantined`, `quarantine_error` and `permanent_error` outcomes of `crdt_syncer_mq_messages_total`.
+
+Pre-create dead-letter topics/streams with suitable replication, size and retention settings and grant the consumer write access. Automatic creation requires create permission and defaults to one partition and one replica for Kafka. After resolving a conflict, replay the affected records to the intended site (e.g. `--mq-listen kafka://broker:9092/crdt.delta.dlq` or `--mq-listen "nats://broker:4222/crdt.delta.dlq?jetstream=true&stream=CRDT_DELTAS_DLQ&durable=replay"`). For shared topics/subjects, select the affected site's records by header first. Replay can repeat healthy entries in the same batch; CRDT merges are idempotent.
 
 ### Examples
 

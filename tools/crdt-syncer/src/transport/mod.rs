@@ -9,7 +9,28 @@ pub mod mq_wire;
 pub mod nats;
 
 use std::future::Future;
+use std::io::Read;
 use std::pin::Pin;
+
+/// Decompress a zstd stream while enforcing a hard upper bound on decompressed bytes.
+///
+/// Works for both bulk frames (with content size) and streaming frames (without content size),
+/// preventing memory exhaustion from zip-bomb payloads.
+pub(crate) fn decompress_zstd_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    let decoder = zstd::stream::read::Decoder::new(data)
+        .map_err(|e| format!("zstd decoder init failed: {e}"))?;
+    let mut limited = decoder.take((max_bytes as u64).saturating_add(1));
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| format!("zstd decompress failed: {e}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "decompressed zstd payload exceeds {max_bytes} byte limit"
+        ));
+    }
+    Ok(out)
+}
 
 /// One delta item to push to a remote site.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,5 +159,22 @@ mod tests {
                 other => panic!("unexpected outcome {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn bounded_zstd_rejects_oversized_and_accepts_streaming_frames() {
+        use std::io::Write;
+        // Streaming zstd frame (no content-size header) within limit succeeds.
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        enc.write_all(&vec![b'Z'; 4096]).unwrap();
+        let streaming = enc.finish().unwrap();
+        let dec = decompress_zstd_bounded(&streaming, 4096).unwrap();
+        assert_eq!(dec.len(), 4096);
+
+        // Highly compressible payload exceeding limit is rejected without unbounded growth.
+        let bomb = zstd::bulk::compress(&vec![0u8; 256 * 1024], 3).unwrap();
+        assert!(bomb.len() < 1024);
+        let err = decompress_zstd_bounded(&bomb, 4096).unwrap_err();
+        assert!(err.contains("exceeds 4096 byte limit"), "{err}");
     }
 }

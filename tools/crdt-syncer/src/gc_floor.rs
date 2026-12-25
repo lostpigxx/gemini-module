@@ -41,6 +41,7 @@ pub async fn run_gc_floor(
 
     let clients = Arc::new(clients);
     let total_collected = Arc::new(AtomicU64::new(0));
+    let failed_keys = Arc::new(AtomicU64::new(0));
     let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
     let mut handles = Vec::with_capacity(keys.len());
 
@@ -48,6 +49,7 @@ pub async fn run_gc_floor(
         let permit = sem.clone().acquire_owned().await?;
         let cs = clients.clone();
         let total = total_collected.clone();
+        let failed = failed_keys.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
             let mut decoded = Vec::with_capacity(cs.len());
@@ -63,6 +65,7 @@ pub async fn run_gc_floor(
                                     error = %e,
                                     "failed to decode GMCD v2 CONTEXT"
                                 );
+                                failed.fetch_add(1, Ordering::Relaxed);
                                 return;
                             }
                         },
@@ -75,6 +78,7 @@ pub async fn run_gc_floor(
                             error = %e,
                             "CRDT.CONTEXT failed"
                         );
+                        failed.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                 }
@@ -90,6 +94,7 @@ pub async fn run_gc_floor(
                 entries: floor_entries,
             });
 
+            let mut key_failed = false;
             for c in cs.iter() {
                 let cmd = vec![
                     b"CRDT.GC".to_vec(),
@@ -112,19 +117,32 @@ pub async fn run_gc_floor(
                             error = %e,
                             "CRDT.GC FLOOR failed"
                         );
+                        key_failed = true;
                     }
                 }
+            }
+            if key_failed {
+                failed.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }
 
     for h in handles {
-        let _ = h.await;
+        if let Err(e) = h.await {
+            warn!(error = %e, "gc-floor task failed");
+            failed_keys.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
+    let failed = failed_keys.load(Ordering::Relaxed);
     println!(
-        "collected {} tombstone(s) on {} key(s)",
+        "collected {} tombstone(s) on {} key(s) ({failed} failed)",
         total_collected.load(Ordering::Relaxed),
+        keys.len()
+    );
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} of {} key(s) failed during gc-floor",
         keys.len()
     );
     Ok(())

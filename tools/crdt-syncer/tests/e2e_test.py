@@ -330,21 +330,28 @@ def check_one_shard_reconnect(syncer_bin, shards, clients, target):
     def subscribed():
         return all(c.execute("PUBSUB", "NUMPAT") == 1 for c in clients)
 
+    ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
+    # Stop the lowest-port shard so BTreeSet iteration visits the offline primary first.
+    down_idx = min(range(3), key=lambda i: shards[i].port)
+    healthy = [i for i in range(3) if i != down_idx]
+    seed_idx = healthy[0]
+
     proc = subprocess.Popen([
-        syncer_bin, "run", "--site", "dc1", "--redis", shards[0].url(), "--cluster",
+        syncer_bin, "run", "--site", "dc1", "--redis", shards[seed_idx].url(), "--cluster",
         "--peer", f"dc2={target.url()}", "--events", "--scan-interval", "120",
     ])
     dst = target.client()
     try:
         wait_for(subscribed)
-        shard = shards[1]
+        shard = shards[down_idx]
         args = shard.proc.args
-        clients[1].close()
+        clients[down_idx].close()
         shard.stop()
         # Keep the primary offline across a retry. The other subscriptions
         # must deliver new writes before either recovery or the next SCAN.
         time.sleep(1.2)
-        for index, low, high in [(0, 0, 5460), (2, 10923, 16383)]:
+        for index in healthy:
+            low, high = ranges[index]
             client = clients[index]
             assert client.execute("PUBSUB", "NUMPAT") == 1
             keys = []
@@ -357,22 +364,61 @@ def check_one_shard_reconnect(syncer_bin, shards, clients, target):
                         break
             assert len(keys) == 6
             wait_for(lambda: all(dst.execute("EXISTS", key) for key in keys))
+
+        # Verify scan-only mode (--events disabled) continues past the offline
+        # first primary and still syncs keys from all remaining healthy shards.
+        proc.terminate()
+        proc.wait(timeout=15)
+        assert proc.returncode == 0
+        dst.execute("FLUSHDB")
+        scan_keys = []
+        for index in healthy:
+            low, high = ranges[index]
+            client = clients[index]
+            found = []
+            for i in range(200):
+                key = f"scan_healthy:{index}:{i}"
+                if low <= client.execute("CLUSTER", "KEYSLOT", key) <= high:
+                    client.execute("CRDT.COUNTER.INCRBY", key, 2)
+                    found.append(key)
+                    if len(found) == 4:
+                        break
+            assert len(found) == 4
+            scan_keys.extend(found)
+        scan_proc = subprocess.Popen([
+            syncer_bin, "run", "--site", "dc1", "--redis", shards[seed_idx].url(), "--cluster",
+            "--peer", f"dc2={target.url()}", "--scan-interval", "0.2",
+        ])
+        try:
+            wait_for(lambda: all(dst.execute("CRDT.COUNTER.GET", k) == 2 for k in scan_keys))
+        finally:
+            scan_proc.terminate()
+            scan_proc.wait(timeout=15)
+        assert scan_proc.returncode == 0
+
+        # Restart the offline shard and verify single-shard event resubscription.
+        proc = subprocess.Popen([
+            syncer_bin, "run", "--site", "dc1", "--redis", shards[seed_idx].url(), "--cluster",
+            "--peer", f"dc2={target.url()}", "--events", "--scan-interval", "120",
+        ])
         shard.log = open(os.path.join(shard.dir, "valkey.log"), "ab")
         shard.proc = subprocess.Popen(args, stdout=shard.log, stderr=subprocess.STDOUT)
         shard._wait_ready()
-        clients[1] = shard.client()
+        clients[down_idx] = shard.client()
         wait_for(lambda: all(b"cluster_state:ok" in c.execute("CLUSTER", "INFO") for c in clients))
         wait_for(subscribed)
+        lo, hi = ranges[down_idx]
         key = next(f"event:{i}" for i in range(100)
-                   if 5461 <= clients[1].execute("CLUSTER", "KEYSLOT", f"event:{i}") <= 10922)
-        clients[1].execute("CRDT.COUNTER.INCRBY", key, 1)
+                   if lo <= clients[down_idx].execute("CLUSTER", "KEYSLOT", f"event:{i}") <= hi)
+        clients[down_idx].execute("CRDT.COUNTER.INCRBY", key, 1)
         wait_for(lambda: dst.execute("EXISTS", key))
     finally:
         dst.close()
-        proc.terminate()
-        proc.wait(timeout=15)
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=15)
     assert proc.returncode == 0
-    print("PASS: healthy-shard delivery during outage and single-shard resubscription")
+    print("PASS: healthy-shard event + scan delivery during outage and single-shard resubscription")
 
 
 def test_cluster_and_gc_floor(syncer_bin, valkey_bin, mod_path, workdir):
@@ -494,6 +540,16 @@ def test_cluster_and_gc_floor(syncer_bin, valkey_bin, mod_path, workdir):
                 dc1_conn.execute(k, "CRDT.INFO", k)[1::2],
             ))
             assert inf1["tombstones"] == 0, f"expected 0 tombstones after gc-floor on {k}, got {inf1['tombstones']}"
+
+        # Verify gc-floor exits non-zero when a target key fails CRDT.CONTEXT (e.g. WRONGTYPE)
+        c2.execute("SET", "plain_non_crdt", "hello")
+        bad_gc = subprocess.run([
+            syncer_bin, "gc-floor",
+            "--redis", dc2.url(),
+            "--key", "plain_non_crdt",
+        ], capture_output=True, text=True)
+        assert bad_gc.returncode != 0, f"expected non-zero exit on gc-floor WRONGTYPE: {bad_gc.stdout} {bad_gc.stderr}"
+        c2.execute("DEL", "plain_non_crdt")
 
         dc1_conn.close()
         for c in clients:

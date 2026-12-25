@@ -210,17 +210,122 @@ def writer_limit(args):
     print("PASS: Kafka writer limit isolated, later key applied and original replayable")
 
 
+def daemon_shutdown_with_blackholed_peer(args):
+    with sites(args) as ((a, src), _, _), socket.socket() as stalled:
+        stalled.bind(("127.0.0.1", 0))
+        stalled.listen()
+        stuck = f"nats://127.0.0.1:{stalled.getsockname()[1]}/stalled"
+        for i in range(40):
+            src("CRDT.COUNTER.INCRBY", f"bh:{i}", 1)
+        proc = subprocess.Popen(sender(args, a, stuck, "--concurrency", "1", "--batch-size", "4",
+                                       "--queue-capacity", "16", "--scan-interval", "0.1"))
+        try:
+            stalled.settimeout(8)
+            conn, _ = stalled.accept()
+            try:
+                proc.terminate()
+                proc.wait(timeout=15)
+            finally:
+                conn.close()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        assert proc.returncode == 0, f"expected daemon SIGTERM exit 0, got {proc.returncode}"
+    print("PASS: daemon SIGTERM exits cleanly (0) even with blackholed peer")
+
+
+def nats_core_permanent_error(args):
+    with sites(args) as ((a, src), (b, dst), _):
+        subj = f"coreperm.{uuid.uuid4().hex}"
+        url = f"nats://{args.nats}/{subj}"
+        metrics = f"127.0.0.1:{free_port()}"
+        dst("SET", "conflict", "keep")
+        with service([args.syncer, "serve", "--redis", b, "--mq-listen", url,
+                      "--metrics-listen", metrics]):
+            wait_nats_subscription(args, url, dst)
+            src("CRDT.COUNTER.INCRBY", "conflict", 7)
+            once(args, a, url)
+            src("DEL", "conflict")
+            src("CRDT.COUNTER.INCRBY", "later", 5)
+            once(args, a, url)
+            eventually(lambda: dst("CRDT.COUNTER.GET", "later") == 5, 15)
+            assert dst("GET", "conflict") == b"keep"
+
+            def has_perm_metric():
+                _, body = http_get(f"http://{metrics}/metrics")
+                return any(
+                    line.startswith("crdt_syncer_mq_messages_total{")
+                    and 'backend="nats"' in line
+                    and 'direction="in"' in line
+                    and 'outcome="permanent_error"' in line
+                    and line.endswith(" 1")
+                    for line in body.splitlines()
+                )
+            eventually(has_perm_metric, 10)
+    print("PASS: NATS Core permanent error skipped with permanent_error metric")
+
+
+def nats_jetstream_quarantine(args):
+    with sites(args) as ((a, src), (b, dst), _):
+        uid = uuid.uuid4().hex[:12]
+        stream = f"JSQ_{uid}"
+        subj = f"jsq.{uid}"
+        url = f"nats://{args.nats}/{subj}?jetstream=true&stream={stream}&durable=d_{uid}"
+        dlq_url = f"nats://{args.nats}/{subj}.dlq?jetstream=true&stream={stream}_DLQ&durable=dlq_{uid}"
+        metrics = f"127.0.0.1:{free_port()}"
+        dst("SET", "conflict", "keep")
+        src("CRDT.COUNTER.INCRBY", "conflict", 7)
+        once(args, a, url)
+        src("DEL", "conflict")
+        src("CRDT.COUNTER.INCRBY", "later", 5)
+        once(args, a, url)
+        receiver = [args.syncer, "serve", "--redis", b, "--mq-listen"]
+        with service(receiver + [url, "--metrics-listen", metrics]):
+            eventually(lambda: dst("CRDT.COUNTER.GET", "later") == 5, 15)
+            assert dst("GET", "conflict") == b"keep"
+            _, body = http_get(f"http://{metrics}/metrics")
+            assert any(
+                line.startswith("crdt_syncer_mq_messages_total{")
+                and 'backend="nats"' in line and 'outcome="quarantined"' in line
+                for line in body.splitlines()
+            ), body
+
+        # Replaying .dlq while conflict still exists must leave unacked and not create .dlq.dlq.
+        metrics2 = f"127.0.0.1:{free_port()}"
+        with service(receiver + [dlq_url, "--metrics-listen", metrics2]):
+            def saw_dlq_err():
+                try:
+                    _, body = http_get(f"http://{metrics2}/metrics")
+                except Exception:
+                    return False
+                return ('backend="nats"' in body and 'outcome="quarantine_error"' in body
+                        and 'outcome="quarantined"' not in body)
+            eventually(saw_dlq_err, 15)
+
+        dst("DEL", "conflict")
+        with service(receiver + [dlq_url]):
+            eventually(lambda: dst("CRDT.COUNTER.GET", "conflict") == 7, 15)
+    print("PASS: NATS JetStream quarantine, no-.dlq.dlq guard and replay")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--syncer", required=True)
     parser.add_argument("--module", required=True)
     parser.add_argument("--nats", required=True, help="disposable NATS host:port")
     parser.add_argument("--kafka", required=True, help="disposable single Kafka broker host:port")
+    parser.add_argument("--nats-js", action="store_true",
+                        help="run NATS JetStream quarantine tests (requires nats-server -js)")
     options = parser.parse_args()
     independent_scans(options)
+    daemon_shutdown_with_blackholed_peer(options)
     destination_change(options, "direct")
     cold_nats_limit(options)
     destination_change(options, "nats")
+    nats_core_permanent_error(options)
+    if options.nats_js:
+        nats_jetstream_quarantine(options)
     destination_change(options, "kafka")
     live_partition_growth(options)
     writer_limit(options)

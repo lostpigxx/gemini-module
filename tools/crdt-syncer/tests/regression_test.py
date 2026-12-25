@@ -233,6 +233,18 @@ def kafka_quarantine(args):
                                            text=True)
 
         assert f"seeds:{args.kafka}:{topic}:0 = 2" in positions()
+        # Replaying .dlq before resolving the conflict must hold offset (no .dlq.dlq recursion).
+        metrics = f"127.0.0.1:{free_port()}"
+        with service(receiver + [url + ".dlq", "--metrics-listen", metrics]):
+            def saw_quarantine_err():
+                try:
+                    _, body = http_get(f"http://{metrics}/metrics")
+                except Exception:
+                    return False
+                return ('backend="kafka"' in body and 'outcome="quarantine_error"' in body
+                        and 'outcome="quarantined"' not in body)
+            eventually(saw_quarantine_err, 15)
+        assert f"seeds:{args.kafka}:{topic}.dlq:0 = 1" not in positions()
         dst("DEL", "conflict")
         with service(receiver + [url + ".dlq"]):
             eventually(lambda: dst("CRDT.COUNTER.GET", "conflict") == 7, 15)

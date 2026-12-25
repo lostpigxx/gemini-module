@@ -587,16 +587,29 @@ async fn cmd_run(cfg: ResolvedRunConfig) -> Result<()> {
                 Err(_) => {
                     handle.abort();
                     let _ = handle.await;
-                    failures.push(format!("peer {site} drain timed out"));
+                    if cfg.once > 0 {
+                        failures.push(format!("peer {site} drain timed out"));
+                    } else {
+                        warn!(peer = %site, "peer worker drain timed out on daemon shutdown; aborting");
+                    }
                 }
             }
         }
     }
-    for p in final_peers {
-        let failed = p.failed_keys();
-        let pending = p.coalescer.len() + p.coalescer.inflight();
-        if failed > 0 || pending > 0 {
-            failures.push(format!("peer {}: {failed} failed keys, {pending} unfinished", p.site));
+    if cfg.once > 0 {
+        for p in final_peers {
+            let failed = p.failed_keys();
+            let pending = p.coalescer.len() + p.coalescer.inflight();
+            if failed > 0 || pending > 0 {
+                failures.push(format!("peer {}: {failed} failed keys, {pending} unfinished", p.site));
+            }
+        }
+    } else {
+        for p in final_peers {
+            let pending = p.coalescer.len() + p.coalescer.inflight();
+            if pending > 0 {
+                warn!(peer = %p.site, pending, "daemon stopping with unsent keys (will resume on next start)");
+            }
         }
     }
 

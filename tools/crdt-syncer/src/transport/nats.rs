@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::metrics::{Metrics, PeerLabels};
 use crate::tls::{build_client_config, TlsFiles};
-use crate::transport::mq_wire::{apply_mq_message, encode_mq_envelope};
+use crate::transport::mq_wire::{apply_mq_message, encode_mq_envelope, ApplyError};
 use crate::transport::{MergeBatchItem, MergeOutcome, Transport};
 use crate::valkey::ValkeyClient;
 
@@ -113,6 +113,24 @@ async fn ensure_jetstream_stream(
     stream_name: &str,
     subject: &str,
 ) -> Result<jetstream::stream::Stream> {
+    if let Ok(stream) = js.get_stream(stream_name).await {
+        let mut cfg = stream.cached_info().config.clone();
+        let covered = cfg
+            .subjects
+            .iter()
+            .any(|s| s == subject || s.contains('*') || s.contains('>'));
+        if !covered {
+            cfg.subjects.push(subject.to_string());
+            js.update_stream(cfg).await.with_context(|| {
+                format!("failed to add subject '{subject}' to JetStream stream '{stream_name}'")
+            })?;
+            return js
+                .get_stream(stream_name)
+                .await
+                .with_context(|| format!("failed to reload JetStream stream '{stream_name}'"));
+        }
+        return Ok(stream);
+    }
     let stream = js
         .get_or_create_stream(jetstream::stream::Config {
             name: stream_name.to_string(),
@@ -215,6 +233,8 @@ impl Transport for NatsTransport {
                         )
                         .await
                         {
+                            self.metrics
+                                .inc_mq("nats", "out", "error", items.len() as u64);
                             return Ok(vec![MergeOutcome::TransientError(e.to_string()); items.len()]);
                         }
                         *ready = true;
@@ -363,8 +383,19 @@ async fn run_core_nats_loop(
             msg = sub.next() => {
                 match msg {
                     Some(m) => {
-                        if let Err(e) = apply_mq_message("nats", local_site, local, metrics, &m.payload).await {
-                            warn!(error = %e, "failed to apply NATS Core delta to local Valkey");
+                        match apply_mq_message("nats", local_site, local, metrics, &m.payload).await {
+                            Ok(()) => {}
+                            Err(ApplyError::Permanent(reason)) => {
+                                warn!(
+                                    subject = %ep.subject,
+                                    error = %reason,
+                                    "permanent CRDT error on NATS Core message; skipping"
+                                );
+                                metrics.inc_mq("nats", "in", "permanent_error", 1);
+                            }
+                            Err(ApplyError::Transient(e)) => {
+                                warn!(error = %e, "failed to apply NATS Core delta to local Valkey");
+                            }
                         }
                     }
                     None => anyhow::bail!("NATS subscription stream ended"),
@@ -372,6 +403,36 @@ async fn run_core_nats_loop(
             }
         }
     }
+}
+
+async fn quarantine_jetstream(
+    js: &jetstream::Context,
+    ep: &NatsEndpoint,
+    site: Option<&str>,
+    payload: bytes::Bytes,
+    reason: &str,
+) -> Result<()> {
+    let dlq_subject = format!("{}.dlq", ep.subject);
+    let dlq_stream = format!("{}_DLQ", ep.stream_name);
+    ensure_jetstream_stream(js, &dlq_stream, &dlq_subject).await?;
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("crdt-site", site.unwrap_or_default());
+    headers.insert("crdt-subject", ep.subject.as_str());
+    headers.insert("crdt-reason", reason);
+    let ack_fut = js
+        .publish_with_headers(dlq_subject.clone(), headers, payload)
+        .await
+        .with_context(|| format!("failed to publish JetStream DLQ message to '{dlq_subject}'"))?;
+    ack_fut
+        .await
+        .with_context(|| format!("JetStream DLQ publish ack failed for '{dlq_subject}'"))?;
+    warn!(
+        stream = %dlq_stream,
+        subject = %dlq_subject,
+        %reason,
+        "NATS JetStream message quarantined for replay"
+    );
+    Ok(())
 }
 
 async fn run_jetstream_loop(
@@ -435,7 +496,57 @@ async fn run_jetstream_loop(
                                     debug!(error = %e, "JetStream ack failed");
                                 }
                             }
-                            Err(e) => {
+                            Err(ApplyError::Permanent(reason)) => {
+                                if ep.subject.ends_with(".dlq") {
+                                    warn!(
+                                        subject = %ep.subject,
+                                        %reason,
+                                        "permanent error while replaying JetStream DLQ; leaving unacked"
+                                    );
+                                    metrics.inc_mq("nats", "in", "quarantine_error", 1);
+                                    let _ = msg
+                                        .ack_with(jetstream::AckKind::Nak(Some(Duration::from_secs(2))))
+                                        .await;
+                                } else {
+                                    match quarantine_jetstream(
+                                        &js,
+                                        ep,
+                                        local_site,
+                                        msg.payload.clone(),
+                                        &reason,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            metrics.inc_mq("nats", "in", "quarantined", 1);
+                                            if let Ok(info) = msg.info() {
+                                                metrics.set_mq_offset(
+                                                    "nats",
+                                                    &ep.stream_name,
+                                                    &ep.subject,
+                                                    0,
+                                                    info.stream_sequence as i64,
+                                                );
+                                            }
+                                            if let Err(e) = msg.ack().await {
+                                                debug!(error = %e, "JetStream ack after quarantine failed");
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                subject = %ep.subject,
+                                                error = %e,
+                                                "failed to quarantine JetStream message; retrying"
+                                            );
+                                            metrics.inc_mq("nats", "in", "quarantine_error", 1);
+                                            let _ = msg
+                                                .ack_with(jetstream::AckKind::Nak(Some(Duration::from_millis(500))))
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(ApplyError::Transient(e)) => {
                                 warn!(error = %e, "local Valkey unavailable; leaving JetStream message unacked");
                                 let _ = msg.ack_with(jetstream::AckKind::Nak(Some(Duration::from_millis(500)))).await;
                             }

@@ -471,13 +471,25 @@ async fn run_partition_loop(
                         let handled = match result {
                             Ok(()) => Ok(()),
                             Err(ApplyError::Permanent(reason)) => {
-                                let result = quarantine(
-                                    &client, &ep, local_site.as_deref(), partition,
-                                    rec_and_off.offset, rec_and_off.record, &reason,
-                                ).await;
-                                let outcome = if result.is_ok() { "quarantined" } else { "quarantine_error" };
-                                metrics.inc_mq("kafka", "in", outcome, 1);
-                                result
+                                if ep.topic.ends_with(".dlq") {
+                                    warn!(
+                                        %topic,
+                                        partition,
+                                        offset = rec_and_off.offset,
+                                        %reason,
+                                        "permanent error while replaying Kafka DLQ; holding offset"
+                                    );
+                                    metrics.inc_mq("kafka", "in", "quarantine_error", 1);
+                                    Err(anyhow::anyhow!("DLQ replay hit permanent error: {reason}"))
+                                } else {
+                                    let result = quarantine(
+                                        &client, &ep, local_site.as_deref(), partition,
+                                        rec_and_off.offset, rec_and_off.record, &reason,
+                                    ).await;
+                                    let outcome = if result.is_ok() { "quarantined" } else { "quarantine_error" };
+                                    metrics.inc_mq("kafka", "in", outcome, 1);
+                                    result
+                                }
                             }
                             Err(ApplyError::Transient(e)) => Err(anyhow::anyhow!(e)),
                         };

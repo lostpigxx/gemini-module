@@ -495,11 +495,19 @@ impl ValkeyClient {
         let primaries = self.primaries();
         let count_bytes = count.to_string().into_bytes();
         let mut total = 0usize;
+        let mut first_err: Option<RespError> = None;
 
         for addr in primaries {
-            let mut conn = self.checkout(&addr).await?;
+            let mut conn = match self.checkout(&addr).await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(node = %addr, error = %e, "SCAN checkout failed on primary; continuing remaining primaries");
+                    first_err.get_or_insert(e);
+                    continue;
+                }
+            };
             let mut cursor = b"0".to_vec();
-            loop {
+            let keep_conn = loop {
                 let cmd = vec![
                     b"SCAN".to_vec(),
                     cursor.clone(),
@@ -511,23 +519,34 @@ impl ValkeyClient {
                 let reply = match conn.execute(&cmd).await {
                     Ok(r) => r,
                     Err(e) => {
-                        if !e.is_connection_fatal() {
-                            self.checkin(&addr, conn).await;
-                        }
-                        return Err(e);
+                        let keep = !e.is_connection_fatal();
+                        warn!(node = %addr, error = %e, "SCAN failed on primary; continuing remaining primaries");
+                        first_err.get_or_insert(e);
+                        break keep;
                     }
                 };
-                let (next_cursor, keys) = parse_scan_reply(reply)?;
+                let (next_cursor, keys) = match parse_scan_reply(reply) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                        break true;
+                    }
+                };
                 if !keys.is_empty() {
                     total += keys.len();
                     on_batch(keys).await;
                 }
                 if next_cursor == b"0" {
-                    break;
+                    break true;
                 }
                 cursor = next_cursor;
+            };
+            if keep_conn {
+                self.checkin(&addr, conn).await;
             }
-            self.checkin(&addr, conn).await;
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         Ok(total)
     }

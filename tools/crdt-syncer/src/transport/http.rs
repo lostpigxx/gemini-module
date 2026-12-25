@@ -335,7 +335,7 @@ impl HttpTransport {
         }
 
         let decoded_bytes = if resp_zstd {
-            zstd::stream::decode_all(&bytes[..])
+            super::decompress_zstd_bounded(&bytes, BODY_LIMIT)
                 .map_err(|e| BatchError::Other(format!("zstd decompress response failed: {e}")))?
         } else {
             bytes.to_vec()
@@ -468,7 +468,7 @@ async fn handle_batch_merge(
         .unwrap_or(false);
 
     let raw = if is_zstd {
-        match zstd::bulk::decompress(&body, BODY_LIMIT) {
+        match super::decompress_zstd_bounded(&body, BODY_LIMIT) {
             Ok(d) => d,
             Err(e) => {
                 st.metrics.inc_http("/v1/merge-batch", 400);

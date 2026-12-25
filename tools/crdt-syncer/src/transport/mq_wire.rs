@@ -28,6 +28,7 @@ use crate::valkey::ValkeyClient;
 pub const GMQE_MAGIC: [u8; 4] = *b"GMQE";
 pub const GMQE_VERSION: u8 = 1;
 pub const FLAG_ZSTD: u8 = 1 << 0;
+const MQ_MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MqEnvelope {
@@ -101,7 +102,7 @@ pub fn decode_mq_envelope(data: &[u8]) -> Result<MqEnvelope, String> {
         let payload_slice = &data[ts_off + 8..];
 
         let decoded_payload = if (flags & FLAG_ZSTD) != 0 {
-            zstd::stream::decode_all(payload_slice)
+            super::decompress_zstd_bounded(payload_slice, MQ_MAX_DECOMPRESSED_BYTES)
                 .map_err(|e| format!("zstd decompress GMQE payload failed: {e}"))?
         } else {
             payload_slice.to_vec()
@@ -146,8 +147,9 @@ fn permanent_merge_error(e: &crate::resp::RespError) -> bool {
                 "ERR invalid CRDT payload" | "ERR unsupported CRDT encoding version"
                 | "ERR CRDT member or field too long" | "ERR CRDT value too long"
                 | "ERR CRDT counter overflow" | "ERR CRDT map field is not a counter"
-                // A writer table at capacity needs intervention on this key.
-                | "ERR CRDT writer limit reached for this key")
+                // A writer table at capacity or exhausted clock needs intervention on this key.
+                | "ERR CRDT writer limit reached for this key"
+                | "ERR CRDT clock exhausted")
         }
         _ => false,
     }
@@ -175,11 +177,7 @@ pub async fn apply_mq_message(
         Ok(e) => e,
         Err(msg) => {
             metrics.inc_mq(backend, "in", "decode_error", 1);
-            if backend == "kafka" {
-                return Err(ApplyError::Permanent(msg));
-            }
-            warn!(backend, error = %msg, "dropping malformed MQ message");
-            return Ok(());
+            return Err(ApplyError::Permanent(msg));
         }
     };
 
@@ -241,7 +239,7 @@ pub async fn apply_mq_message(
                         );
                         metrics.inc_mq(backend, "in", "key_binding", 1);
                     }
-                    _ if backend == "kafka" && permanent_merge_error(&e) => {
+                    _ if permanent_merge_error(&e) => {
                         permanent = Some(ApplyError::Permanent(e.to_string()));
                     }
                     _ => {
@@ -282,6 +280,7 @@ mod tests {
         assert!(permanent_merge_error(&server("WRONGTYPE", "WRONGTYPE CRDT")));
         assert!(permanent_merge_error(&server("ERR", "ERR invalid CRDT payload")));
         assert!(permanent_merge_error(&server("ERR", "ERR CRDT writer limit reached for this key")));
+        assert!(permanent_merge_error(&server("ERR", "ERR CRDT clock exhausted")));
         assert!(!permanent_merge_error(&server("LOADING", "LOADING")));
         assert!(!permanent_merge_error(&server("ERR", "ERR out of memory")));
         assert!(!permanent_merge_error(&RespError::Timeout));
