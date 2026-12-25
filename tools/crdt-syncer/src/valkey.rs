@@ -27,7 +27,11 @@ pub struct NodeAddr {
 
 impl std::fmt::Display for NodeAddr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.host, self.port)
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
     }
 }
 
@@ -281,12 +285,13 @@ impl ValkeyClient {
 
     fn parse_redirect(&self, msg: &str) -> Option<NodeAddr> {
         let target = msg.split_whitespace().nth(2)?;
-        let (host, port_str) = target.rsplit_once(':')?;
+        let (raw_host, port_str) = target.rsplit_once(':')?;
         let port = port_str.parse::<u16>().ok()?;
-        let host = if host.is_empty() {
+        let stripped = raw_host.trim_start_matches('[').trim_end_matches(']');
+        let host = if stripped.is_empty() {
             self.endpoint.host.clone()
         } else {
-            host.to_string()
+            stripped.to_string()
         };
         Some(NodeAddr { host, port })
     }
@@ -483,23 +488,65 @@ impl ValkeyClient {
             .collect()
     }
 
-    /// Ping all known primaries (or standalone server) for readiness probes.
-    pub async fn ping(&self) -> Result<(), RespError> {
-        let primaries = self.primaries();
-        for addr in primaries {
-            let mut conn = self.checkout(&addr).await?;
-            let res = conn.execute(&[b"PING".to_vec()]).await;
-            match res {
-                Ok(_) => self.checkin(&addr, conn).await,
+    async fn ping_node(&self, addr: &NodeAddr) -> Result<(), RespError> {
+        let first_err = match self.checkout(addr).await {
+            Ok(mut conn) => match conn.execute(&[b"PING".to_vec()]).await {
+                Ok(_) => {
+                    self.checkin(addr, conn).await;
+                    return Ok(());
+                }
                 Err(e) => {
                     if !e.is_connection_fatal() {
-                        self.checkin(&addr, conn).await;
+                        self.checkin(addr, conn).await;
+                        return Err(e);
                     }
-                    return Err(e);
+                    e
                 }
+            },
+            Err(e) => return Err(e),
+        };
+        // Retry once on a fresh connection when a pooled idle socket went stale.
+        let mut fresh = match self.open_conn(addr, Some(DEFAULT_IO_TIMEOUT)).await {
+            Ok(c) => c,
+            Err(_) => return Err(first_err),
+        };
+        match fresh.execute(&[b"PING".to_vec()]).await {
+            Ok(_) => {
+                if let Some(pool) = self.pools.get(addr).map(|e| e.value().clone()) {
+                    pool.clear().await;
+                }
+                self.checkin(addr, fresh).await;
+                Ok(())
+            }
+            Err(e) => {
+                if !e.is_connection_fatal() {
+                    self.checkin(addr, fresh).await;
+                }
+                Err(e)
             }
         }
+    }
+
+    async fn ping_all_primaries(&self) -> Result<(), RespError> {
+        for addr in self.primaries() {
+            self.ping_node(&addr).await?;
+        }
         Ok(())
+    }
+
+    /// Ping all known primaries (or standalone server) for readiness probes.
+    pub async fn ping(&self) -> Result<(), RespError> {
+        match self.ping_all_primaries().await {
+            Ok(()) => Ok(()),
+            Err(e) if self.cluster => {
+                if self.refresh_slots().await.is_ok() {
+                    self.ping_all_primaries().await
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Scan all CRDT keys across every primary, invoking `on_batch` for each SCAN page.
@@ -691,5 +738,13 @@ mod tests {
         assert_eq!(crc16(b"123456789"), 0x31C3);
         assert_eq!(key_slot(b"user:{42}:cart"), key_slot(b"order:{42}:sum"));
         assert_eq!(key_slot(b"{}:empty"), key_slot(b"{}:empty"));
+    }
+
+    #[test]
+    fn node_addr_formats_ipv6_with_brackets() {
+        let v4 = NodeAddr { host: "127.0.0.1".into(), port: 6379 };
+        let v6 = NodeAddr { host: "::1".into(), port: 6379 };
+        assert_eq!(v4.to_string(), "127.0.0.1:6379");
+        assert_eq!(v6.to_string(), "[::1]:6379");
     }
 }

@@ -256,6 +256,23 @@ def kafka_quarantine(args):
     print("PASS: Kafka quarantine, replay and independent subscription positions")
 
 
+def readyz_survives_stale_pool(args):
+    with sites(args) as ((a, src), _, _):
+        listen_port, health_port = free_port(), free_port()
+        url = f"http://127.0.0.1:{health_port}/readyz"
+        with service([args.syncer, "serve", "--redis", a,
+                      "--listen", f"127.0.0.1:{listen_port}",
+                      "--metrics-listen", f"127.0.0.1:{health_port}"]):
+            wait_http(url)
+            # Server closes all other normal client sockets (stale idle pool entries).
+            killed = src("CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes")
+            assert killed >= 1, killed
+            # Immediate /readyz must recover transparently on a fresh socket (HTTP 200, not 503).
+            status, body = http_get(url)
+            assert status == 200 and body.strip() == "ready", (status, body)
+    print("PASS: /readyz transparently recovers from stale pooled Valkey sockets")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--syncer", required=True)
@@ -264,6 +281,7 @@ if __name__ == "__main__":
     parser.add_argument("--kafka", help="Kafka host:port")
     options = parser.parse_args()
     scan_and_exit_codes(options)
+    readyz_survives_stale_pool(options)
     reload(options)
     http_sizes(options)
     if options.nats:

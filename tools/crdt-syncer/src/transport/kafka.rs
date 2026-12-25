@@ -64,7 +64,13 @@ impl KafkaEndpoint {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|h| {
-                if h.contains(':') {
+                if h.starts_with('[') {
+                    if h.ends_with(']') {
+                        format!("{h}:9092")
+                    } else {
+                        h.to_string()
+                    }
+                } else if h.contains(':') {
                     h.to_string()
                 } else {
                     format!("{h}:9092")
@@ -562,5 +568,11 @@ mod tests {
         assert!(ep2.tls);
         assert_eq!(ep2.brokers, vec!["broker.local:9093"]);
         assert_eq!(ep2.topic, "crdt.delta");
+
+        let ep6_default = KafkaEndpoint::parse("kafka://[::1]/crdt.delta").unwrap();
+        let ep6_explicit = KafkaEndpoint::parse("kafka://[::1]:9092/crdt.delta").unwrap();
+        assert_eq!(ep6_default.brokers, vec!["[::1]:9092"]);
+        assert_eq!(ep6_default.brokers, ep6_explicit.brokers);
+        assert_eq!(ep6_default.offset_key(0), ep6_explicit.offset_key(0));
     }
 }
