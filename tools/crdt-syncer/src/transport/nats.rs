@@ -108,29 +108,36 @@ async fn connect_nats(ep: &NatsEndpoint, tls_files: &TlsFiles) -> Result<async_n
     Ok(client)
 }
 
+/// Match a concrete subject or filter against a NATS stream subject pattern
+/// (`*` matches one token; trailing `>` matches one or more remaining tokens).
+fn nats_subject_matches(pattern: &str, subject: &str) -> bool {
+    if pattern.is_empty() || subject.is_empty() {
+        return false;
+    }
+    if pattern == subject {
+        return true;
+    }
+    let p_tokens: Vec<&str> = pattern.split('.').collect();
+    let s_tokens: Vec<&str> = subject.split('.').collect();
+    for (i, &pt) in p_tokens.iter().enumerate() {
+        if pt == ">" {
+            return i + 1 == p_tokens.len() && i < s_tokens.len();
+        }
+        let Some(&st) = s_tokens.get(i) else {
+            return false;
+        };
+        if pt != "*" && pt != st {
+            return false;
+        }
+    }
+    p_tokens.len() == s_tokens.len()
+}
+
 async fn ensure_jetstream_stream(
     js: &jetstream::Context,
     stream_name: &str,
     subject: &str,
 ) -> Result<jetstream::stream::Stream> {
-    if let Ok(stream) = js.get_stream(stream_name).await {
-        let mut cfg = stream.cached_info().config.clone();
-        let covered = cfg
-            .subjects
-            .iter()
-            .any(|s| s == subject || s.contains('*') || s.contains('>'));
-        if !covered {
-            cfg.subjects.push(subject.to_string());
-            js.update_stream(cfg).await.with_context(|| {
-                format!("failed to add subject '{subject}' to JetStream stream '{stream_name}'")
-            })?;
-            return js
-                .get_stream(stream_name)
-                .await
-                .with_context(|| format!("failed to reload JetStream stream '{stream_name}'"));
-        }
-        return Ok(stream);
-    }
     let stream = js
         .get_or_create_stream(jetstream::stream::Config {
             name: stream_name.to_string(),
@@ -140,6 +147,21 @@ async fn ensure_jetstream_stream(
         })
         .await
         .with_context(|| format!("failed to get or create JetStream stream '{stream_name}'"))?;
+    let mut cfg = stream.cached_info().config.clone();
+    let covered = cfg
+        .subjects
+        .iter()
+        .any(|p| nats_subject_matches(p, subject));
+    if !covered {
+        cfg.subjects.push(subject.to_string());
+        js.update_stream(cfg).await.with_context(|| {
+            format!("failed to add subject '{subject}' to JetStream stream '{stream_name}'")
+        })?;
+        return js
+            .get_stream(stream_name)
+            .await
+            .with_context(|| format!("failed to reload JetStream stream '{stream_name}'"));
+    }
     Ok(stream)
 }
 
@@ -278,6 +300,10 @@ impl Transport for NatsTransport {
                     vec![MergeOutcome::TransientError(msg); items.len()]
                 }
             })
+        }, move || async move {
+            if self.endpoint.jetstream {
+                *self.js_ready.lock().await = false;
+            }
         }))
     }
 }
@@ -408,16 +434,17 @@ async fn run_core_nats_loop(
 async fn quarantine_jetstream(
     js: &jetstream::Context,
     ep: &NatsEndpoint,
+    msg_subject: &str,
     site: Option<&str>,
     payload: bytes::Bytes,
     reason: &str,
 ) -> Result<()> {
-    let dlq_subject = format!("{}.dlq", ep.subject);
+    let dlq_subject = format!("{msg_subject}.dlq");
     let dlq_stream = format!("{}_DLQ", ep.stream_name);
     ensure_jetstream_stream(js, &dlq_stream, &dlq_subject).await?;
     let mut headers = async_nats::HeaderMap::new();
     headers.insert("crdt-site", site.unwrap_or_default());
-    headers.insert("crdt-subject", ep.subject.as_str());
+    headers.insert("crdt-subject", msg_subject);
     headers.insert("crdt-reason", reason);
     let ack_fut = js
         .publish_with_headers(dlq_subject.clone(), headers, payload)
@@ -497,9 +524,10 @@ async fn run_jetstream_loop(
                                 }
                             }
                             Err(ApplyError::Permanent(reason)) => {
-                                if ep.subject.ends_with(".dlq") {
+                                let msg_subject = msg.subject.as_str();
+                                if msg_subject.ends_with(".dlq") || ep.subject.ends_with(".dlq") {
                                     warn!(
-                                        subject = %ep.subject,
+                                        subject = %msg_subject,
                                         %reason,
                                         "permanent error while replaying JetStream DLQ; leaving unacked"
                                     );
@@ -511,6 +539,7 @@ async fn run_jetstream_loop(
                                     match quarantine_jetstream(
                                         &js,
                                         ep,
+                                        msg_subject,
                                         local_site,
                                         msg.payload.clone(),
                                         &reason,
@@ -534,7 +563,7 @@ async fn run_jetstream_loop(
                                         }
                                         Err(e) => {
                                             warn!(
-                                                subject = %ep.subject,
+                                                subject = %msg_subject,
                                                 error = %e,
                                                 "failed to quarantine JetStream message; retrying"
                                             );
@@ -578,5 +607,22 @@ mod tests {
         assert!(ep2.tls);
         assert_eq!(ep2.subject, "crdt.delta");
         assert!(!ep2.jetstream);
+    }
+
+    #[test]
+    fn nats_subject_wildcard_matching() {
+        assert!(nats_subject_matches("crdt.delta", "crdt.delta"));
+        assert!(!nats_subject_matches("crdt.delta", "crdt.other"));
+        assert!(nats_subject_matches("crdt.*", "crdt.delta"));
+        assert!(!nats_subject_matches("dc1.*", "crdt.delta"));
+        assert!(!nats_subject_matches("crdt.*", "crdt.delta.dc1"));
+        assert!(nats_subject_matches("crdt.>", "crdt.delta"));
+        assert!(nats_subject_matches("crdt.>", "crdt.delta.dc1"));
+        assert!(nats_subject_matches("crdt.>", "crdt.*"));
+        assert!(!nats_subject_matches("orders.>", "crdt.delta"));
+        assert!(!nats_subject_matches("crdt.>", "crdt"));
+        assert!(!nats_subject_matches("crdt.>.extra", "crdt.delta.extra"));
+        assert!(nats_subject_matches(">", "crdt.delta"));
+        assert!(!nats_subject_matches("", "crdt.delta"));
     }
 }

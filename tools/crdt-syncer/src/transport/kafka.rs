@@ -291,6 +291,8 @@ impl Transport for KafkaTransport {
                     vec![MergeOutcome::TransientError(e.to_string()); items.len()]
                 }
             })
+        }, move || async move {
+            self.reset_client().await;
         }))
     }
 }

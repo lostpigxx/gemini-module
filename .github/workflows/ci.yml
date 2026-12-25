@@ -228,7 +228,7 @@ jobs:
       - name: Install build & test dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config g++ libssl-dev openssl python3 curl ca-certificates
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config g++ libssl-dev openssl python3 curl ca-certificates nats-server
 
       - name: Install Rust stable toolchain
         run: |
@@ -274,9 +274,23 @@ jobs:
           python3 tools/crdt-syncer/tests/mq_soak_test.py \
             --backend nats --broker-host nats --broker-port 4222 \
             --syncer "$BIN" --module ./build/gemini_crdt.so --duration 15
+          python3 tools/crdt-syncer/tests/mq_soak_test.py \
+            --backend kafka --broker-host kafka --broker-port 9092 \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --duration 15
 
-      - name: Verify independent scans, route changes, broker limits and Kafka partition growth
+      - name: Verify independent scans, route changes, broker limits, JetStream DLQ/soak and Kafka partition growth
         run: |
+          BIN="$PWD/tools/crdt-syncer/target/release/gemini-crdt-syncer"
+          nats-server -js -a 127.0.0.1 -p 4223 -sd /tmp/nats-js >/tmp/nats-js.log 2>&1 &
+          NATS_JS_PID=$!
+          trap 'kill "$NATS_JS_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            python3 -c 'import socket; s=socket.create_connection(("127.0.0.1", 4223), 1); s.close()' 2>/dev/null && break
+            sleep 0.25
+          done
           python3 tools/crdt-syncer/tests/isolation_test.py \
-            --syncer "$PWD/tools/crdt-syncer/target/release/gemini-crdt-syncer" \
-            --module ./build/gemini_crdt.so --nats nats:4222 --kafka kafka:9092
+            --syncer "$BIN" \
+            --module ./build/gemini_crdt.so --nats 127.0.0.1:4223 --kafka kafka:9092 --nats-js
+          python3 tools/crdt-syncer/tests/mq_soak_test.py \
+            --backend nats --jetstream --broker-host 127.0.0.1 --broker-port 4223 \
+            --syncer "$BIN" --module ./build/gemini_crdt.so --duration 15

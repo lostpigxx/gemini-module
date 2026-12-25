@@ -222,7 +222,7 @@ impl HttpTransport {
                     resp = Some(r);
                     break;
                 }
-                Err(e) if attempt == 0 => {
+                Err(e) if attempt == 0 && !e.is_timeout() => {
                     debug!(peer = %self.peer_site, error = %e, "retrying idempotent /v1/merge after transport error");
                     continue;
                 }
@@ -291,7 +291,7 @@ impl HttpTransport {
                     resp = Some(r);
                     break;
                 }
-                Err(e) if attempt == 0 => {
+                Err(e) if attempt == 0 && !e.is_timeout() => {
                     debug!(peer = %self.peer_site, error = %e, "retrying idempotent /v1/merge-batch after transport error");
                     continue;
                 }

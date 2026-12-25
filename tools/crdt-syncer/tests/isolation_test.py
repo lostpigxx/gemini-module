@@ -306,7 +306,27 @@ def nats_jetstream_quarantine(args):
         dst("DEL", "conflict")
         with service(receiver + [dlq_url]):
             eventually(lambda: dst("CRDT.COUNTER.GET", "conflict") == 7, 15)
-    print("PASS: NATS JetStream quarantine, no-.dlq.dlq guard and replay")
+
+        # Wildcard JetStream subscription must quarantine to concrete msg.subject + ".dlq".
+        w_stream = f"JSW_{uid}"
+        w_pub = f"nats://{args.nats}/jsw.{uid}.dc1?jetstream=true&stream={w_stream}"
+        w_sub = f"nats://{args.nats}/jsw.{uid}.*?jetstream=true&stream={w_stream}&durable=w_{uid}"
+        w_dlq = f"nats://{args.nats}/jsw.{uid}.dc1.dlq?jetstream=true&stream={w_stream}_DLQ&durable=wdlq_{uid}"
+        dst("SET", "wconflict", "keep")
+        with service(receiver + [w_sub]):
+            # Wait briefly so stream is created with wildcard subject before publish.
+            time.sleep(0.3)
+            src("CRDT.COUNTER.INCRBY", "wconflict", 9)
+            once(args, a, w_pub)
+            src("DEL", "wconflict")
+            src("CRDT.COUNTER.INCRBY", "wlater", 11)
+            once(args, a, w_pub)
+            eventually(lambda: dst("CRDT.COUNTER.GET", "wlater") == 11, 15)
+            assert dst("GET", "wconflict") == b"keep"
+        dst("DEL", "wconflict")
+        with service(receiver + [w_dlq]):
+            eventually(lambda: dst("CRDT.COUNTER.GET", "wconflict") == 9, 15)
+    print("PASS: NATS JetStream quarantine (exact + wildcard), no-.dlq.dlq guard and replay")
 
 
 if __name__ == "__main__":

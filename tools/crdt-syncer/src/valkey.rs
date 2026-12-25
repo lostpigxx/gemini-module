@@ -222,6 +222,7 @@ impl ValkeyClient {
             _ => return Err(RespError::Protocol("unexpected CLUSTER SLOTS reply".into())),
         };
         let mut table = vec![None; 16384];
+        let mut assigned = false;
         for entry in entries {
             let parts = match entry {
                 RespValue::Array(Some(p)) if p.len() >= 3 => p,
@@ -246,7 +247,11 @@ impl ValkeyClient {
             let node = NodeAddr { host, port };
             for slot in table.iter_mut().take(hi + 1).skip(lo) {
                 *slot = Some(node.clone());
+                assigned = true;
             }
+        }
+        if !assigned {
+            return Err(RespError::Protocol("empty CLUSTER SLOTS reply".into()));
         }
         Ok(table)
     }
@@ -387,7 +392,9 @@ impl ValkeyClient {
 
         let mut results: Vec<Option<Result<RespValue, RespError>>> =
             (0..items.len()).map(|_| None).collect();
-        let mut retry_indices: Vec<usize> = Vec::new();
+        let mut redirect_retry: Vec<usize> = Vec::new();
+        let mut node_fail_retry: Vec<(usize, NodeAddr)> = Vec::new();
+        let mut failed_nodes: HashMap<NodeAddr, String> = HashMap::new();
         let mut need_slot_refresh = false;
 
         for (addr, indices) in by_node {
@@ -424,7 +431,7 @@ impl ValkeyClient {
                                     if code == "MOVED" {
                                         need_slot_refresh = true;
                                     }
-                                    retry_indices.push(idx);
+                                    redirect_retry.push(idx);
                                     continue;
                                 }
                             }
@@ -433,11 +440,14 @@ impl ValkeyClient {
                     }
                 }
                 Err(fatal) => {
+                    let msg = fatal.to_string();
                     if self.cluster {
                         need_slot_refresh = true;
-                        retry_indices.extend(indices);
+                        failed_nodes.insert(addr.clone(), msg);
+                        for idx in indices {
+                            node_fail_retry.push((idx, addr.clone()));
+                        }
                     } else {
-                        let msg = fatal.to_string();
                         for idx in indices {
                             results[idx] = Some(Err(RespError::Protocol(msg.clone())));
                         }
@@ -449,9 +459,22 @@ impl ValkeyClient {
         if need_slot_refresh {
             let _ = self.refresh_slots().await;
         }
-        for idx in retry_indices {
+        for idx in redirect_retry {
             let (ref key, ref cmd) = items[idx];
             results[idx] = Some(self.execute_keyed(key, cmd.clone()).await);
+        }
+        for (idx, failed_addr) in node_fail_retry {
+            let (ref key, ref cmd) = items[idx];
+            let current = self.route_for_key(key);
+            if current != failed_addr && !failed_nodes.contains_key(&current) {
+                results[idx] = Some(self.execute_keyed(key, cmd.clone()).await);
+            } else {
+                let msg = failed_nodes
+                    .get(&failed_addr)
+                    .cloned()
+                    .unwrap_or_else(|| "cluster primary unavailable".into());
+                results[idx] = Some(Err(RespError::Protocol(msg)));
+            }
         }
 
         results
@@ -616,7 +639,12 @@ pub fn spawn_keyspace_listener<F>(
 where
     F: Fn(Vec<u8>) + Send + Sync + 'static,
 {
-    let pattern = format!("__keyevent@{}__:crdt.*", client.endpoint().db).into_bytes();
+    let db = if client.is_cluster() {
+        0
+    } else {
+        client.endpoint().db
+    };
+    let pattern = format!("__keyevent@{db}__:crdt.*").into_bytes();
     tokio::spawn(async move {
         let mut stop = shutdown.clone();
         let mut readers = Readers::new();

@@ -102,7 +102,7 @@ Both NATS (`--features nats`, Core NATS + JetStream) and pure-Rust Kafka (`--fea
 
 Transient errors retry the same offset / NAK the message. For deterministic record errors such as `WRONGTYPE`, a full CRDT writer table, an exhausted CRDT clock or an invalid envelope:
 - **Kafka**: publishes the original record to `<topic>.dlq` on the source cluster with `crdt-source`, `crdt-site`, `crdt-topic`, `crdt-partition`, `crdt-offset` and `crdt-reason` headers. Only a broker acknowledgement allows the source partition to advance; a failed publication blocks that partition.
-- **NATS JetStream**: publishes the original payload to `<subject>.dlq` in stream `<stream>_DLQ` with `crdt-site`, `crdt-subject` and `crdt-reason` headers, and only ACKs the source message after the DLQ publish is acknowledged. Core NATS (which has no durable replay) logs the error and increments `outcome="permanent_error"`.
+- **NATS JetStream**: publishes the original payload to `<msg.subject>.dlq` in stream `<stream>_DLQ` with `crdt-site`, `crdt-subject` and `crdt-reason` headers, and only ACKs the source message after the DLQ publish is acknowledged. Core NATS (which has no durable replay) logs the error and increments `outcome="permanent_error"`. Note: avoid `>` wildcards on the source stream when relying on automatic `<subject>.dlq` quarantine, as `<subject>.dlq` would overlap the source stream's subjects.
 - **No recursive `.dlq.dlq`**: when replaying a `.dlq` topic or subject, permanent errors never re-quarantine to `.dlq.dlq`; instead they hold the Kafka offset / NAK the JetStream message and increment `outcome="quarantine_error"` until the conflict is resolved.
 
 Alert on the `quarantined`, `quarantine_error` and `permanent_error` outcomes of `crdt_syncer_mq_messages_total`.

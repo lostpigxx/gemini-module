@@ -294,7 +294,11 @@ impl CheckpointStore {
         let mut dirty = self.dirty.lock();
         let mut removed = 0usize;
         for ck in expired {
-            if self.states.remove(&ck).is_some() {
+            if self
+                .states
+                .remove_if(&ck, |_, v| v.pushed_at_ms > 0 && v.pushed_at_ms < cutoff)
+                .is_some()
+            {
                 removed += 1;
                 if self.db.is_some() {
                     dirty.insert(ck);

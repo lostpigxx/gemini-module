@@ -401,6 +401,7 @@ def check_one_shard_reconnect(syncer_bin, shards, clients, target):
             syncer_bin, "run", "--site", "dc1", "--redis", shards[seed_idx].url(), "--cluster",
             "--peer", f"dc2={target.url()}", "--events", "--scan-interval", "120",
         ])
+        wait_for(lambda: all(clients[i].execute("PUBSUB", "NUMPAT") == 1 for i in healthy))
         shard.log = open(os.path.join(shard.dir, "valkey.log"), "ab")
         shard.proc = subprocess.Popen(args, stdout=shard.log, stderr=subprocess.STDOUT)
         shard._wait_ready()
