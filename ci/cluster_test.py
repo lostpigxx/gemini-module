@@ -593,7 +593,7 @@ def test_search_cluster_phase67(
     nodes[0].execute_command("FT.DROPINDEX", "p67_ip", "DD")
     print("  PASS: local and remote VECTOR_RANGE preserve infinite IP distance")
 
-    # 6. Node1 SAVE + restart -> verify AUX v6 restores Schema, HNSW & local docs
+    # 6. Node1 SAVE + restart -> verify AUX v7 restores Schema, HNSW & local docs
     # Use the node being restarted. Rebuilding from all keys would
     # silently make :old eligible for DROPINDEX DD.
     skip_prefix = f"skip:{{{t1}}}:"
@@ -683,7 +683,7 @@ def test_search_cluster_phase67(
         assert knn[0] == 1 and knn[1] == f"p67h:{{{t1}}}:2".encode(), f"Unexpected KNN after restart: {knn}"
     finally:
         n1_raw.close()
-    print("  PASS: gemini-search Phase 67 node1 SAVE + restart AUX v6 + HNSW recovery")
+    print("  PASS: gemini-search Phase 67 node1 SAVE + restart AUX v7 + HNSW recovery")
 
     # 7. Dynamic 4th node join -> automatic kRpcSchemaSyncReq/Resp self-healing
     port4 = cluster_ports(1)[0]

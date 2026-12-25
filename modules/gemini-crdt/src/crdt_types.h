@@ -8,13 +8,16 @@
 
 namespace gemini_crdt {
 
+using gemini::DefragAllocFn;
 using gemini::kRmMaxAlign;
 using gemini::RmAllocator;
-using gemini::RmMap;
+template <typename K, typename V, typename Cmp = std::less<>>
+using RmMap = gemini::DefragBTreeMap<K, V, Cmp>;
 using gemini::RmSet;
 using gemini::RmSmallVec;
-using gemini::RmString;
-using gemini::RmVector;
+using RmString = gemini::DefragString;
+template <typename T>
+using RmVector = gemini::DefragVector<T>;
 
 // Signed 128-bit integer used for counter sums (GCC/Clang extension).
 __extension__ typedef __int128 Int128;

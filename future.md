@@ -1,6 +1,6 @@
 # Future Module Roadmap
 
-本文档记录 `gemini-module` 后续规划的三个新原生模块方向，均遵循项目统一规范：
+本文档记录 `gemini-module` 规划的三个新原生模块方向（目前均已落地完成，保留作为立项背景与协同关系参考），均遵循项目统一规范：
 
 - **技术栈**：C++20、Clean-room 实现、`-fno-exceptions`、单入口 `ValkeyModule_OnLoad`（官方 `valkeymodule.h`）
 - **目标版本**：Valkey 9.1+（`9.1.1+`）
@@ -36,11 +36,11 @@
 ## 2. `gemini-crdt` — 多活无冲突复制数据类型（CRDT）
 
 - **产物与命名**：`gemini_crdt.so` / 模块名 `GeminiCRDT` / 命令前缀 `CRDT.*`
-- **状态**：已实现并支持 Valkey 9 在线槽迁移（`CLUSTER MIGRATESLOTS`），见 [modules/gemini-crdt/README.md](modules/gemini-crdt/README.md)、[doc/gemini-crdt/crdt-design.md](doc/gemini-crdt/crdt-design.md) 与 [doc/gemini-crdt/crdt-followups.md](doc/gemini-crdt/crdt-followups.md)
+- **状态**：已完成并支持 Valkey 9.1 在线槽迁移（`CLUSTER MIGRATESLOTS`），并配套生产级 Rust 跨机房同步守护进程 [`tools/crdt-syncer`](tools/crdt-syncer/README.md)，见 [modules/gemini-crdt/README.md](modules/gemini-crdt/README.md)、[doc/gemini-crdt/crdt-design.md](doc/gemini-crdt/crdt-design.md) 与 [doc/gemini-crdt/crdt-writer-reclamation-rfc.md](doc/gemini-crdt/crdt-writer-reclamation-rfc.md)
 
 ### 背景与痛点
 - 开源 Redis / Valkey 仅支持单主异步复制，跨地域多活（Active-Active）双写时容易出现计数丢失或集合覆盖。
-- CRDT（Conflict-Free Replicated Data Types）是 Redis Enterprise CRDB 的核心商业卖点之一；将其以开源原生模块形态提供给 Redis 7 & Valkey 9 社区具有极高辨识度与技术壁垒。
+- CRDT（Conflict-Free Replicated Data Types）是 Redis Enterprise CRDB 的核心商业卖点之一；将其以开源原生模块形态提供给 Valkey 9 社区具有极高辨识度与技术壁垒。
 
 ### 核心能力规划
 - **核心 CRDT 数据结构**：
@@ -50,7 +50,7 @@
   - `OR-Map`：嵌套字段级无冲突 Map，不同机房修改同一实体不同字段互不覆盖。
 - **Delta-State 同步协议**：
   - 提供 `CRDT.DELTA`（按版本向量提取增量）与 `CRDT.MERGE`（幂等/交换/结合合并）。
-  - 无需修改 Redis 内核复制协议，配套轻量跨机房同步器示例（通过 Kafka / NATS / HTTP 传递 Delta）。
+  - 无需修改 Valkey 内核复制协议，配套生产级 Rust 跨机房同步守护进程 `tools/crdt-syncer`（Direct RESP / HTTP/2+zstd / NATS & Kafka MQ / `redb` Checkpoint）及零依赖 Python 参考实现 `examples/crdt_syncer`。
 
 ### 关键工程点
 - **Dotted Version Vector (DVV)** 与因果稳定点（Causal Stability）驱动的墓碑（Tombstone）GC，避免删除元数据无限膨胀。
@@ -87,4 +87,4 @@
 | :--- | :--- | :--- |
 | **P0（已完成）** | `gemini-ratelimit` | 与 `gemini-search`（RAG 检索）+ `gemini-graph`（Agent 记忆图谱）组成 AI 基础设施三件套 |
 | **P1（已完成）** | `gemini-queue` | 替代 BullMQ/Lua 重型脚本栈，覆盖通用异步队列与 Agent DAG 编排 |
-| **P2（待开发）** | `gemini-crdt` | 攻克开源多活无冲突复制空白，配套轻量 Delta Syncer 形成完整方案 |
+| **P2（已完成）** | `gemini-crdt` | 攻克开源多活无冲突复制空白，配套生产级 Rust `tools/crdt-syncer`（`gemini-crdt-syncer`）与 Python 参考实现形成完整方案 |

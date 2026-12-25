@@ -151,6 +151,14 @@ size_t PropValue::HeapBytes() const noexcept {
   return 0;
 }
 
+void PropValue::Defrag(DefragAllocFn fn, void* ctx) noexcept {
+  if (type_ == PropType::kString && is_heap_ && data_.heap_str.ptr && fn) {
+    if (void* np = fn(ctx, data_.heap_str.ptr)) {
+      data_.heap_str.ptr = static_cast<char*>(np);
+    }
+  }
+}
+
 bool PropValue::operator==(const PropValue& other) const noexcept {
   if (type_ != other.type_) return false;
   switch (type_) {
@@ -201,10 +209,16 @@ void SymbolTable::Clear() noexcept {
 
 size_t SymbolTable::MemoryUsage() const noexcept {
   size_t total = sizeof(*this);
-  total += id_to_str_.capacity() * sizeof(RmString);
-  total += str_to_id_.bucket_count() * sizeof(void*) + str_to_id_.size() * (sizeof(RmString) + sizeof(SymId) + 16);
+  total += id_to_str_.HeapBytes();
+  total += str_to_id_.HeapBytes();
   total += str_bytes_;
   return total;
+}
+
+void SymbolTable::Defrag(DefragAllocFn fn, void* ctx) noexcept {
+  if (!fn) return;
+  id_to_str_.Defrag(fn, ctx);
+  str_to_id_.Defrag(fn, ctx);
 }
 
 void SymbolTable::Reserve(uint32_t count) {

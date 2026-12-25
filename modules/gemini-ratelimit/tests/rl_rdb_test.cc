@@ -89,9 +89,17 @@ TEST_F(RateLimitRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {
   EXPECT_FALSE(d_null.ended);
   FreeRateLimit(nullptr);
 
-  // Defrag callback
+  // DefragRateLimit relocates QuotaLimiter and internal buffers while preserving canonical digest
   void* defrag_val = lim;
   EXPECT_EQ(DefragRateLimit(nullptr, nullptr, &defrag_val), 0);
+  EXPECT_NE(defrag_val, static_cast<void*>(lim));
+  lim = static_cast<QuotaLimiter*>(defrag_val);
+  MockDigest d_defrag;
+  DigestRateLimit(d_defrag.Handle(), lim);
+  EXPECT_EQ(d1.bytes, d_defrag.bytes);
+  EXPECT_EQ(DefragRateLimit(nullptr, nullptr, nullptr), 0);
+  void* null_val = nullptr;
+  EXPECT_EQ(DefragRateLimit(nullptr, nullptr, &null_val), 0);
 
   // AOF rewrite
   MockAofStream aof;
@@ -148,4 +156,41 @@ TEST_F(RateLimitRdbTest, AofRewriteMultiChunk) {
   EXPECT_EQ(decoded.ActiveLeaseCount(), 1500u);
 
   FreeRateLimit(lim);
+}
+
+TEST_F(RateLimitRdbTest, MemoryUsageStaysConsistentAcrossLeaseMutationsAndClone) {
+  QuotaLimiter lim;
+  const std::string r1_name = "rule_alpha_long_name_exceeding_sso";
+  const std::string r2_name = "rule_beta_long_name_exceeding_sso";
+  RuleConfig c1{RmString(r1_name), RuleType::kConcurrency, 100, 0, 0, 0, 0, 60000};
+  RuleConfig c2{RmString(r2_name), RuleType::kTokenBucket, 10000, 60000, 0, 10000, 0, 0};
+  ASSERT_EQ(lim.SetRule(c1, 16, 1000), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(c2, 16, 1000), RlErr::kOk);
+
+  const size_t base_mem = lim.MemoryUsage();
+  for (int i = 0; i < 32; ++i) {
+    AcquireResult res;
+    ASSERT_EQ(lim.Acquire({{r1_name, 1}, {r2_name, 10}},
+                          "lease_long_identifier_exceeding_sso_" + std::to_string(i), 60000, 1000, false,
+                          LimiterLimits{}, &res),
+              RlErr::kOk);
+    ASSERT_TRUE(res.allowed);
+  }
+  const size_t loaded_mem = lim.MemoryUsage();
+  EXPECT_GT(loaded_mem, base_mem);
+
+  // Deleting one rule shrinks each lease's entries vector; cloning and releasing must not underflow/drift.
+  ASSERT_EQ(lim.DeleteRule(r1_name), RlErr::kOk);
+  QuotaLimiter* clone = lim.Clone();
+  ASSERT_NE(clone, nullptr);
+  EXPECT_EQ(clone->MemoryUsage(), lim.MemoryUsage());
+
+  for (int i = 0; i < 32; ++i) {
+    SettleResult sres;
+    ASSERT_EQ(clone->Release("lease_long_identifier_exceeding_sso_" + std::to_string(i), false, 1500, &sres),
+              RlErr::kOk);
+  }
+  EXPECT_EQ(clone->ActiveLeaseCount(), 0u);
+  EXPECT_LT(clone->MemoryUsage(), loaded_mem);
+  FreeRateLimit(clone);
 }

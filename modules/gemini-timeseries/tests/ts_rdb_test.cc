@@ -368,53 +368,17 @@ TEST_F(TsRdbTest, ManyChunksAndCorruptHugeChunkCountHandledSafely) {
   EXPECT_EQ(RdbLoadTimeSeries(bad.IO(), kTsRdbEncVer), nullptr);
 }
 
-TEST_F(TsRdbTest, RdbV1BackwardCompatAndCorruptM2ScaleAndMetaAppendComplete) {
-  // 1. RDB v1 backward compatibility (twa_area integral -> mean conversion, empty source_key = no source)
+TEST_F(TsRdbTest, RejectsV1AndCorruptM2ScaleAndTracksMetaAppendComplete) {
+  // 1. Legacy RDB v1 and GMTS v1 chunks are rejected.
   MockRdbStream v1;
-  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // retention
-  ValkeyModule_SaveUnsigned(v1.IO(), 4096);    // chunk_size
-  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // compressed
-  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // block
-  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // ignore_time
-  ValkeyModule_SaveDouble(v1.IO(), 0.0);       // ignore_val
-  ValkeyModule_SaveStringBuffer(v1.IO(), "", 0);  // v1 empty source_key -> no source
-  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // n_labels
-  ValkeyModule_SaveUnsigned(v1.IO(), 1);       // n_rules
-  ValkeyModule_SaveStringBuffer(v1.IO(), "dst", 3);
-  ValkeyModule_SaveUnsigned(v1.IO(), static_cast<uint64_t>(AggType::kTwa));
-  ValkeyModule_SaveSigned(v1.IO(), 100);
-  ValkeyModule_SaveSigned(v1.IO(), 0);
-  ValkeyModule_SaveUnsigned(v1.IO(), 1);       // has_open_bucket
-  // BucketAccumulator v1 layout (no m2_scale, twa_area = integral = 15.0 * 10 = 150.0)
-  ValkeyModule_SaveSigned(v1.IO(), 0);         // bucket_start
-  ValkeyModule_SaveSigned(v1.IO(), 100);       // bucket_end
-  ValkeyModule_SaveSigned(v1.IO(), 10);        // first_ts
-  ValkeyModule_SaveSigned(v1.IO(), 20);        // last_ts
-  ValkeyModule_SaveDouble(v1.IO(), 10.0);      // first_val
-  ValkeyModule_SaveDouble(v1.IO(), 20.0);      // last_val
-  ValkeyModule_SaveDouble(v1.IO(), 10.0);      // min_val
-  ValkeyModule_SaveDouble(v1.IO(), 20.0);      // max_val
-  ValkeyModule_SaveDouble(v1.IO(), 30.0);      // sum
-  ValkeyModule_SaveDouble(v1.IO(), 15.0);      // mean
-  ValkeyModule_SaveDouble(v1.IO(), 50.0);      // m2
-  ValkeyModule_SaveDouble(v1.IO(), 150.0);     // v1 twa_area (integral over dt=10 -> mean 15.0)
-  ValkeyModule_SaveSigned(v1.IO(), 10);        // twa_start_ts
-  ValkeyModule_SaveSigned(v1.IO(), 20);        // twa_end_ts
-  ValkeyModule_SaveUnsigned(v1.IO(), 2);       // count
-  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // has_nan
-  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // has_prev_bucket_last
-  ValkeyModule_SaveUnsigned(v1.IO(), 0);       // n_chunks
+  ValkeyModule_SaveUnsigned(v1.IO(), 0);
   v1.Rewind();
+  EXPECT_EQ(RdbLoadTimeSeries(v1.IO(), 1), nullptr);
 
-  auto* loaded_v1 = static_cast<TimeSeries*>(RdbLoadTimeSeries(v1.IO(), kTsRdbEncVerV1));
-  ASSERT_NE(loaded_v1, nullptr);
-  EXPECT_FALSE(loaded_v1->HasSourceKey());
-  ASSERT_EQ(loaded_v1->Rules().size(), 1U);
-  Sample lat{};
-  ASSERT_TRUE(loaded_v1->Rules()[0].GetLatestSample(&lat));
-  EXPECT_DOUBLE_EQ(lat.val, 15.0);
-  EXPECT_DOUBLE_EQ(loaded_v1->Rules()[0].open_bucket.m2_scale, 1.0);
-  TimeSeries::Destroy(loaded_v1);
+  const uint8_t v1_chunk[6] = {'G', 'M', 'T', 'S', 1, 0};
+  TimeSeries* ts_v1 = nullptr;
+  EXPECT_FALSE(ApplyTimeSeriesAofChunk(v1_chunk, sizeof(v1_chunk), &ts_v1));
+  EXPECT_EQ(ts_v1, nullptr);
 
   // 2. Corrupt m2_scale values (0, -1, subnormal, NaN, Inf) must be rejected in RDB v2
   for (double bad_scale : {0.0, -1.0, std::numeric_limits<double>::denorm_min(),

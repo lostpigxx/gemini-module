@@ -29,6 +29,11 @@ namespace {
 
 bool HasIoError(ValkeyModuleIO* rdb) { return ValkeyModule_IsIOError && ValkeyModule_IsIOError(rdb) != 0; }
 
+void* DefragAllocCallback(void* ctx, void* ptr) {
+  if (!ValkeyModule_DefragAlloc || !ptr) return nullptr;
+  return ValkeyModule_DefragAlloc(static_cast<ValkeyModuleDefragCtx*>(ctx), ptr);
+}
+
 }  // namespace
 
 CrdtObject* NewCrdtObject(CrdtType type) {
@@ -185,7 +190,9 @@ void RememberDeletedObj(const CrdtObject* obj) {
   }
   if (obj->recovery.Active()) {
     if (obj->recovery.required_folded_gen > info.folded_gen) info.folded_gen = obj->recovery.required_folded_gen;
-    info.required_peers.insert(obj->recovery.required_peers.begin(), obj->recovery.required_peers.end());
+    for (const RmString& peer : obj->recovery.required_peers) {
+      info.required_peers.emplace(peer.data(), peer.size());
+    }
   }
   if (info.Empty()) return;
   GetCrdtProcessState().RememberGen(obj->binding, info);
@@ -234,6 +241,15 @@ size_t FreeEffortCrdt2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   return effort;
 }
 
-int DefragCrdt(ValkeyModuleDefragCtx* /*ctx*/, ValkeyModuleString* /*key*/, void** /*value*/) { return 0; }
+int DefragCrdt(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* /*key*/, void** value) {
+  if (!value || !*value || !ValkeyModule_DefragAlloc) return 0;
+  auto* obj = static_cast<CrdtObject*>(*value);
+  if (void* np = ValkeyModule_DefragAlloc(ctx, obj)) {
+    obj = static_cast<CrdtObject*>(np);
+    *value = obj;
+  }
+  obj->Defrag(&DefragAllocCallback, ctx);
+  return 0;
+}
 
 }  // namespace gemini_crdt

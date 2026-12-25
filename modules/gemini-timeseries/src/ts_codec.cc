@@ -10,7 +10,6 @@ namespace gemini_ts {
 namespace {
 
 static constexpr char kCodecMagic[4] = {'G', 'M', 'T', 'S'};
-static constexpr uint8_t kCodecVersionV1 = 1;
 static constexpr uint8_t kCodecVersion = 2;
 static constexpr uint8_t kKindHeader = 0;
 static constexpr uint8_t kKindData = 1;
@@ -99,32 +98,22 @@ void SerializeSingleChunk(gemini::BinWriter* w, const TsChunk* c) {
   }
 }
 
-bool DeserializeBucketAccumulator(gemini::BinReader* br, uint8_t ver, BucketAccumulator* b) {
+bool DeserializeBucketAccumulator(gemini::BinReader* br, BucketAccumulator* b) {
   uint8_t has_nan = 0;
   if (!br->ReadI64(&b->bucket_start) || !br->ReadI64(&b->bucket_end) || !br->ReadI64(&b->first_ts) ||
       !br->ReadI64(&b->last_ts) || !br->ReadDouble(&b->first_val) || !br->ReadDouble(&b->last_val) ||
       !br->ReadDouble(&b->min_val) || !br->ReadDouble(&b->max_val) || !br->ReadDouble(&b->sum) ||
-      !br->ReadDouble(&b->mean) || !br->ReadDouble(&b->m2)) {
+      !br->ReadDouble(&b->mean) || !br->ReadDouble(&b->m2) || !br->ReadDouble(&b->m2_scale) ||
+      !(b->m2_scale >= 1.0) || !std::isfinite(b->m2_scale) || !br->ReadDouble(&b->twa_area) ||
+      !br->ReadI64(&b->twa_start_ts) || !br->ReadI64(&b->twa_end_ts) || !br->ReadU64(&b->count) ||
+      !br->ReadU8(&has_nan)) {
     return false;
-  }
-  if (ver >= kCodecVersion) {
-    if (!br->ReadDouble(&b->m2_scale) || !(b->m2_scale >= 1.0) || !std::isfinite(b->m2_scale)) return false;
-  } else {
-    b->m2_scale = 1.0;
-  }
-  if (!br->ReadDouble(&b->twa_area) || !br->ReadI64(&b->twa_start_ts) || !br->ReadI64(&b->twa_end_ts) ||
-      !br->ReadU64(&b->count) || !br->ReadU8(&has_nan)) {
-    return false;
-  }
-  if (ver < kCodecVersion && b->twa_end_ts > b->twa_start_ts) {
-    double dt = static_cast<double>(static_cast<uint64_t>(b->twa_end_ts) - static_cast<uint64_t>(b->twa_start_ts));
-    b->twa_area = b->twa_area / dt;
   }
   b->has_nan = (has_nan != 0);
   return true;
 }
 
-bool DeserializeRule(gemini::BinReader* br, uint8_t ver, CompactionRule* r) {
+bool DeserializeRule(gemini::BinReader* br, CompactionRule* r) {
   uint8_t agg_u8 = 0, has_open = 0;
   if (!br->ReadLengthPrefixed(&r->dest_key) || !br->ReadU8(&agg_u8) || !br->ReadI64(&r->bucket_duration) ||
       !br->ReadI64(&r->align_ts) || !br->ReadU8(&has_open)) {
@@ -135,7 +124,7 @@ bool DeserializeRule(gemini::BinReader* br, uint8_t ver, CompactionRule* r) {
   }
   r->agg_type = static_cast<AggType>(agg_u8);
   r->has_open_bucket = (has_open != 0);
-  if (r->has_open_bucket && !DeserializeBucketAccumulator(br, ver, &r->open_bucket)) {
+  if (r->has_open_bucket && !DeserializeBucketAccumulator(br, &r->open_bucket)) {
     return false;
   }
   uint8_t has_prev = 0;
@@ -406,31 +395,21 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
   if (!br.MatchMagic(kCodecMagic, 4)) return false;
 
   uint8_t ver = 0, kind = 0;
-  if (!br.ReadU8(&ver) || !br.ReadU8(&kind) || (ver != kCodecVersionV1 && ver != kCodecVersion)) return false;
+  if (!br.ReadU8(&ver) || !br.ReadU8(&kind) || ver != kCodecVersion) return false;
 
   if (kind == kKindHeader) {
     TimeSeriesOptions opts;
-    uint8_t enc_u8 = 0, dup_u8 = 0;
-    bool has_source_key = false;
-    bool has_more_meta = false;
+    uint8_t enc_u8 = 0, dup_u8 = 0, has_src = 0, more = 0;
     std::string source_key;
     if (!br.ReadU64(&opts.retention_ms) || !br.ReadU32(&opts.chunk_size_bytes) ||
         !br.ReadU8(&enc_u8) || !br.ReadU8(&dup_u8) || !br.ReadU64(&opts.ignore_max_time_diff) ||
-        !br.ReadDouble(&opts.ignore_max_val_diff)) {
+        !br.ReadDouble(&opts.ignore_max_val_diff) || !br.ReadU8(&has_src) || has_src > 1) {
       return false;
     }
-    if (ver >= kCodecVersion) {
-      uint8_t has_src = 0;
-      if (!br.ReadU8(&has_src) || has_src > 1) return false;
-      has_source_key = (has_src != 0);
-      if (has_source_key && !br.ReadLengthPrefixed(&source_key)) return false;
-      uint8_t more = 0;
-      if (!br.ReadU8(&more) || more > 1) return false;
-      has_more_meta = (more != 0);
-    } else {
-      if (!br.ReadLengthPrefixed(&source_key)) return false;
-      has_source_key = !source_key.empty();
-    }
+    const bool has_source_key = (has_src != 0);
+    if (has_source_key && !br.ReadLengthPrefixed(&source_key)) return false;
+    if (!br.ReadU8(&more) || more > 1) return false;
+    const bool has_more_meta = (more != 0);
     if (opts.chunk_size_bytes < kMinChunkSizeBytes || opts.chunk_size_bytes > kMaxChunkSizeBytes) return false;
     if (enc_u8 > static_cast<uint8_t>(ChunkEncoding::kUncompressed)) return false;
     if (dup_u8 > static_cast<uint8_t>(DuplicatePolicy::kSum)) return false;
@@ -450,7 +429,7 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
     std::vector<CompactionRule> rules;
     for (uint32_t i = 0; i < n_rules; i++) {
       CompactionRule r;
-      if (!DeserializeRule(&br, ver, &r)) return false;
+      if (!DeserializeRule(&br, &r)) return false;
       rules.push_back(std::move(r));
     }
     if (!br.AtEnd()) return false;
@@ -467,7 +446,7 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
   }
 
   if (kind == kKindMetaAppend) {
-    if (ver < kCodecVersion || !*ts_ptr || (*ts_ptr)->pending_chunk_) return false;
+    if (!*ts_ptr || (*ts_ptr)->pending_chunk_) return false;
     uint8_t more = 0;
     if (!br.ReadU8(&more) || more > 1) return false;
     uint32_t n_labels = 0;
@@ -484,7 +463,7 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
     std::vector<CompactionRule> extra_rules;
     for (uint32_t i = 0; i < n_rules; i++) {
       CompactionRule r;
-      if (!DeserializeRule(&br, ver, &r)) return false;
+      if (!DeserializeRule(&br, &r)) return false;
       extra_rules.push_back(std::move(r));
     }
     if (!br.AtEnd()) return false;
@@ -519,7 +498,7 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
     uint32_t n_chunks = 0;
     return !pending && br.ReadU32(&n_chunks) && ApplyData(br, n_chunks, *ts_ptr);
   }
-  if (kind == kKindFragment && ver == kCodecVersion) {
+  if (kind == kKindFragment) {
     uint32_t total = 0, offset = 0;
     if (!br.ReadU32(&total) || !br.ReadU32(&offset) || total < 13 || total > kMaxChunkSizeBytes * 2 + 17 ||
         offset >= total || br.Remaining() == 0 || br.Remaining() > total - offset) return false;

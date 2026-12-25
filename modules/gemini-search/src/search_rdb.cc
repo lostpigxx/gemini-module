@@ -72,29 +72,7 @@ void AuxSaveSearch(ValkeyModuleIO* rdb, int when) {
     }
   }
 
-  // 2. Suggest dictionaries (sorted by dict name)
-  {
-    std::shared_lock<std::shared_mutex> lk(GetSuggestDictsMutex(), std::defer_lock);
-    if (!in_child) lk.lock();
-    const auto& suggest_dicts = GetSuggestDicts();
-    std::vector<std::string> sug_names;
-    sug_names.reserve(suggest_dicts.size());
-    for (const auto& [k, v] : suggest_dicts) sug_names.push_back(k);
-    std::sort(sug_names.begin(), sug_names.end());
-    ValkeyModule_SaveUnsigned(rdb, sug_names.size());
-    for (const auto& dname : sug_names) {
-      ValkeyModule_SaveStringBuffer(rdb, dname.c_str(), dname.size());
-      auto entries = suggest_dicts.at(dname).DumpAll();
-      ValkeyModule_SaveUnsigned(rdb, entries.size());
-      for (const auto& e : entries) {
-        ValkeyModule_SaveStringBuffer(rdb, e.str.c_str(), e.str.size());
-        ValkeyModule_SaveDouble(rdb, e.score);
-        ValkeyModule_SaveStringBuffer(rdb, e.payload.c_str(), e.payload.size());
-      }
-    }
-  }
-
-  // 3. Term dictionaries (sorted by dict name)
+  // 2. Term dictionaries (sorted by dict name)
   {
     std::shared_lock<std::shared_mutex> lk(GetTermDictsMutex(), std::defer_lock);
     if (!in_child) lk.lock();
@@ -310,31 +288,6 @@ int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
     std::string k, v;
     if (!SafeLoadString(rdb, k) || !SafeLoadString(rdb, v)) return VALKEYMODULE_ERR;
     loaded_aliases[std::move(k)] = std::move(v);
-  }
-
-  std::unordered_map<std::string, SuggestDict> loaded_suggest;
-  uint64_t sug_dict_count = 0;
-  if (!SafeLoadUnsigned(rdb, sug_dict_count) || sug_dict_count > kMaxRdbAuxEntries) {
-    return VALKEYMODULE_ERR;
-  }
-  for (uint64_t i = 0; i < sug_dict_count; i++) {
-    std::string dname;
-    uint64_t entry_count = 0;
-    if (!SafeLoadString(rdb, dname) || !SafeLoadUnsigned(rdb, entry_count) ||
-        entry_count > kMaxRdbAuxEntries) {
-      return VALKEYMODULE_ERR;
-    }
-    auto& dict = loaded_suggest[dname];
-    for (uint64_t j = 0; j < entry_count; j++) {
-      std::string s, payload;
-      double score = 0.0;
-      if (!SafeLoadString(rdb, s) || s.size() > SuggestDict::kMaxSuggestionBytes ||
-          !SafeLoadDouble(rdb, score) ||
-          !std::isfinite(score) || !SafeLoadString(rdb, payload)) {
-        return VALKEYMODULE_ERR;
-      }
-      dict.Add(s, score, false, payload);
-    }
   }
 
   std::unordered_map<std::string, TermDict> loaded_terms;
@@ -610,10 +563,6 @@ int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
     }
   }
 
-  {
-    std::unique_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
-    GetSuggestDicts() = std::move(loaded_suggest);
-  }
   {
     std::unique_lock<std::shared_mutex> lk(GetTermDictsMutex());
     GetTermDicts() = std::move(loaded_terms);

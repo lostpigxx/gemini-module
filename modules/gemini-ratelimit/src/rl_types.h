@@ -9,9 +9,13 @@
 
 namespace gemini_ratelimit {
 
+using gemini::DefragAllocFn;
+using gemini::DefragBTreeMap;
+using gemini::DefragHashMap;
 using gemini::RmAllocator;
-using gemini::RmString;
-using gemini::RmVector;
+using RmString = gemini::DefragString;
+template <typename T>
+using RmVector = gemini::DefragVector<T>;
 
 inline constexpr int64_t kTokenScale = 1000000LL;
 inline constexpr int64_t kMaxTokenBucketValue = 9000000000000LL;  // <= INT64_MAX / kTokenScale
@@ -111,6 +115,8 @@ struct RuleConfig {
   int64_t refill_rate = 0;
   int64_t max_debt = 0;
   int64_t default_ttl_ms = kDefaultLeaseTtlMs;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { name.Defrag(fn, ctx); }
 };
 
 // A period change can create a credit smaller than one native integer
@@ -146,6 +152,8 @@ struct RuleState {
 struct Rule {
   RuleConfig config;
   RuleState state;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { config.Defrag(fn, ctx); }
 };
 
 struct RuleCost {
@@ -157,6 +165,8 @@ struct LeaseRuleEntry {
   RmString rule_name;
   int64_t reserved_cost = 0;
   bool is_concurrency = false;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { rule_name.Defrag(fn, ctx); }
 };
 
 struct LeaseRecord {
@@ -165,6 +175,11 @@ struct LeaseRecord {
   int64_t expire_ms = 0;
   uint64_t seq = 0;
   RmVector<LeaseRuleEntry> entries;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    lease_id.Defrag(fn, ctx);
+    entries.Defrag(fn, ctx);
+  }
 };
 
 struct RuleEvalResult {
@@ -225,3 +240,8 @@ struct LimiterLimits {
 };
 
 }  // namespace gemini_ratelimit
+
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_ratelimit::RuleConfig);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_ratelimit::Rule);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_ratelimit::LeaseRuleEntry);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_ratelimit::LeaseRecord);

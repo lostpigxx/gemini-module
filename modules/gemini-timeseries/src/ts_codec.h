@@ -10,11 +10,11 @@
 
 namespace gemini_ts {
 
-// Binary chunk format for TS.LOADCHUNK (AOF rewrite):
-// Chunk 0 (header): magic "GMTS" (4B) + ver (1B, v1/v2) + kind=0 (1B) + metadata + source_key + initial labels/rules
-// Optional Chunk (meta append, v2): magic "GMTS" + ver=2 + kind=2 + extra labels + extra rules
-// Chunk 1..N (data): magic "GMTS" + ver + kind=1 + chunk_count (u32) + serialized TsChunks
-// Oversized physical chunk (v2): kind=3 + total bytes (u32) + offset (u32) + contiguous serialized bytes.
+// Binary chunk format for TS.LOADCHUNK (AOF rewrite, GMTS v2):
+// Chunk 0 (header): magic "GMTS" (4B) + ver=2 (1B) + kind=0 (1B) + metadata + source_key + initial labels/rules
+// Optional Chunk (meta append): magic "GMTS" + ver=2 + kind=2 + extra labels + extra rules
+// Chunk 1..N (data): magic "GMTS" + ver=2 + kind=1 + chunk_count (u32) + serialized TsChunks
+// Oversized physical chunk: kind=3 + total bytes (u32) + offset (u32) + contiguous serialized bytes.
 // Each emitted buffer is bounded by `max_chunk_bytes` (except if a single atomic metadata entry exceeds it).
 
 using AofChunkEmitFn = std::function<void(const char* data, size_t len)>;

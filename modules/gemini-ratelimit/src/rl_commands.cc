@@ -430,13 +430,11 @@ int CmdCreate(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 int CmdRuleSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 6) return ValkeyModule_WrongArity(ctx);
 
-  std::optional<int64_t> now_ms;
+  int64_t now_ms = 0;
   if (argc >= 8 && EqIgnoreCase(ArgView(argv[argc - 2]), "NOW")) {
-    int64_t timestamp = 0;
-    if (!ParseI64(argv[argc - 1], &timestamp)) return ValkeyModule_ReplyWithError(ctx, "ERR invalid NOW timestamp");
-    now_ms = timestamp;
+    if (!ParseI64(argv[argc - 1], &now_ms)) return ValkeyModule_ReplyWithError(ctx, "ERR invalid NOW timestamp");
     argc -= 2;
-  } else if (!IsReplay(ctx)) {
+  } else {
     now_ms = ValkeyModule_Milliseconds();
   }
 
@@ -491,12 +489,10 @@ int CmdRuleSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   std::vector<ValkeyModuleString*> owned;
   rep_args.push_back(argv[1]);
   AppendCanonicalRuleArgs(ctx, cfg, &rep_args, &owned);
-  if (now_ms) {
-    owned.push_back(ValkeyModule_CreateString(ctx, "NOW", 3));
-    rep_args.push_back(owned.back());
-    owned.push_back(ValkeyModule_CreateStringFromLongLong(ctx, *now_ms));
-    rep_args.push_back(owned.back());
-  }
+  owned.push_back(ValkeyModule_CreateString(ctx, "NOW", 3));
+  rep_args.push_back(owned.back());
+  owned.push_back(ValkeyModule_CreateStringFromLongLong(ctx, now_ms));
+  rep_args.push_back(owned.back());
   ValkeyModule_Replicate(ctx, "RL.RULE.SET", "v", rep_args.data(), rep_args.size());
   for (auto* s : owned) ValkeyModule_FreeString(ctx, s);
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
@@ -767,7 +763,7 @@ int CmdSettle(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   SettleResult res;
-  RlErr err = lim->Settle(lease_id, mode, items, now_ms, &res, IsReplay(ctx));
+  RlErr err = lim->Settle(lease_id, mode, items, now_ms, &res);
   ValkeyModule_CloseKey(key);
   if (err != RlErr::kOk) {
     return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(err));

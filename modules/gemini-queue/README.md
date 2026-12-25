@@ -57,9 +57,9 @@ Q.INFO jobs
 - `Q.DLQ.REPLAY` processes jobs in ID order as supplied or in DLQ order for `COUNT`. A job that died before execution through dependency failure waits for its unfinished parents again. Completed parents are satisfied. The job is skipped if any required parent remains failed or cancelled, is missing (even if previously completed and evicted), or has been replaced under the same ID. Retry parents first. A replay `DELAY` starts after the last dependency resolves. Jobs that already ran have satisfied their dependencies, including failures handled by `ON_DEP_FAIL IGNORE`.
 - Use `Q.DLQ.REPLAY jobs FORCE ID child` to run a job independently. In an ID list, `force` is a literal job ID. Repeat `ID <id>` for keyword-named jobs. Both replay modes skip a job when a different job holds a live lifecycle or TTL deduplication record. A job may reuse its own unexpired window. Replay restores lifecycle deduplication and leaves TTL windows unchanged.
 
-## Persistence and upgrades
+## Persistence
 
-Upgrade replicas before primaries. The module reads `GMQU` v1 and v2 snapshots and writes v2 to preserve the active delivery duration. For a v1 delivery with unknown duration, an implicit renewal uses the job's TTL and keeps the later deadline. Old command AOF streams preserve their original lease sequence, accepted results, and direct replay behavior. Older modules cannot read v2 or the new internal `LEASE_SEED` and `CHECK_DEPS` arguments. Keep a pre-upgrade backup for rollback.
+The module writes and loads `GMQU` v2 RDB snapshots and internal 64 KiB `Q.LOADCHUNK` AOF streams, preserving active delivery durations, lease sequences, deduplication windows, and DAG dependencies. Use the same module build across all primaries and replicas.
 
 ## Configuration (`CONFIG GET/SET/REWRITE`)
 

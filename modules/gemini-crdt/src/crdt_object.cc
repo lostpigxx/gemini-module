@@ -325,9 +325,7 @@ void RemapCounter(CounterState* c, const std::vector<uint32_t>& wmap) {
   c->bases = std::move(new_bases);
 }
 
-size_t StringMem(const RmString& s) { return s.capacity() + 1; }
-
-constexpr size_t kMapNodeOverhead = 48;
+size_t StringMem(const RmString& s) { return s.HeapBytes(); }
 
 }  // namespace
 
@@ -401,11 +399,22 @@ void WriterTable::Clear() {
 }
 
 size_t WriterTable::MemoryUsage() const {
-  size_t n = sizeof(*this);
-  for (const auto& s : sites_) n += sizeof(RmString) + StringMem(s) * 2 + kMapNodeOverhead;
-  n += writers_.capacity() * sizeof(WriterId);
-  n += writer_index_.size() * (kMapNodeOverhead + sizeof(WriterKey) + sizeof(uint32_t));
+  size_t n = sizeof(*this) + sites_.HeapBytes() + writers_.HeapBytes() + site_index_.HeapBytes() +
+             writer_index_.HeapBytes();
+  for (const auto& s : sites_) n += StringMem(s);
+  for (const auto& [k, v] : site_index_) {
+    (void)v;
+    n += StringMem(k);
+  }
   return n;
+}
+
+void WriterTable::Defrag(DefragAllocFn fn, void* ctx) noexcept {
+  if (!fn) return;
+  sites_.Defrag(fn, ctx);
+  writers_.Defrag(fn, ctx);
+  site_index_.Defrag(fn, ctx);
+  writer_index_.Defrag(fn, ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -483,7 +492,6 @@ void CrdtState::CopyFrom(const CrdtState& o) {
   peers = o.peers;
   tombstones = o.tombstones;
   payload = o.payload;
-  RebuildIndexes();
 }
 
 bool CrdtState::HasStoreDot(const Dot& d) const {
@@ -497,8 +505,9 @@ bool CrdtState::RemoveStoreDot(const Dot& d) {
   if (SetState* s = Set()) {
     auto bit = s->by_dot.find(d);
     if (bit == s->by_dot.end()) return false;
-    auto mit = s->members.find(View(*bit->second));
+    RmString member = std::move(bit->second);
     s->by_dot.erase(bit);
+    auto mit = s->members.find(View(member));
     if (mit != s->members.end()) {
       auto& dots = mit->second;
       auto it = std::lower_bound(dots.begin(), dots.end(), d);
@@ -516,8 +525,9 @@ bool CrdtState::RemoveStoreDot(const Dot& d) {
   if (MapState* m = Map()) {
     auto bit = m->by_dot.find(d);
     if (bit == m->by_dot.end()) return false;
-    auto fit = m->fields.find(View(*bit->second));
+    RmString field = std::move(bit->second);
     m->by_dot.erase(bit);
+    auto fit = m->fields.find(View(field));
     if (fit != m->fields.end()) {
       auto it = FindReg(&fit->second.regs, d);
       if (it != fit->second.regs.end()) fit->second.regs.erase(it);
@@ -535,7 +545,7 @@ void CrdtState::AddSetDot(std::string_view member, const Dot& d) {
     it = s->members.emplace(RmString(member.data(), member.size()), DotList()).first;
   }
   InsertSortedDot(&it->second, d);
-  s->by_dot[d] = &it->first;
+  s->by_dot[d] = RmString(member.data(), member.size());
 }
 
 void CrdtState::AddRegEntry(const Dot& d, std::string_view value) { InsertReg(&Reg()->entries, d, value); }
@@ -547,7 +557,7 @@ void CrdtState::AddMapRegEntry(std::string_view field, const Dot& d, std::string
     it = m->fields.emplace(RmString(field.data(), field.size()), FieldState()).first;
   }
   InsertReg(&it->second.regs, d, value);
-  m->by_dot[d] = &it->first;
+  m->by_dot[d] = RmString(field.data(), field.size());
 }
 
 void CrdtState::CollectStoreDots(std::vector<Dot>* out) const {
@@ -561,7 +571,7 @@ void CrdtState::CollectStoreDots(std::vector<Dot>* out) const {
 }
 
 void CrdtState::CollectStoreDotsInRange(uint32_t writer, uint64_t lo, uint64_t hi, std::vector<Dot>* out) const {
-  auto scan = [&](const RmMap<Dot, const RmString*>& idx) {
+  auto scan = [&](const RmMap<Dot, RmString>& idx) {
     for (auto it = idx.lower_bound(Dot{writer, lo + 1}); it != idx.end(); ++it) {
       if (it->first.writer != writer || it->first.t > hi) break;
       out->push_back(it->first);
@@ -582,12 +592,12 @@ void CrdtState::RebuildIndexes() {
   if (SetState* s = Set()) {
     s->by_dot.clear();
     for (const auto& [member, dots] : s->members) {
-      for (const Dot& d : dots) s->by_dot[d] = &member;
+      for (const Dot& d : dots) s->by_dot[d] = member;
     }
   } else if (MapState* m = Map()) {
     m->by_dot.clear();
     for (const auto& [field, fs] : m->fields) {
-      for (const auto& e : fs.regs) m->by_dot[e.dot] = &field;
+      for (const auto& e : fs.regs) m->by_dot[e.dot] = field;
     }
   }
 }
@@ -944,7 +954,7 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
         Dot lx = R(x);
         auto bit = xs->by_dot.find(lx);
         if (bit != xs->by_dot.end()) {
-          if (View(*bit->second) != View(member)) ++conflicts;
+          if (View(bit->second) != View(member)) ++conflicts;
           continue;
         }
         if (!admit(lx)) continue;
@@ -976,7 +986,7 @@ CrdtErr CrdtState::Merge(const Delta& d, MergeStats* stats, std::vector<uint32_t
         Dot lx = R(e.dot);
         auto bit = xm->by_dot.find(lx);
         if (bit != xm->by_dot.end()) {
-          if (View(*bit->second) != View(field)) {
+          if (View(bit->second) != View(field)) {
             ++conflicts;
           } else {
             auto fit = xm->fields.find(View(field));
@@ -1172,7 +1182,7 @@ CrdtErr CrdtState::ExtractDelta(const ContextMsg* cq, std::string_view origin_si
     for_range([&](uint32_t w, const Interval& iv) {
       for (auto it = s->by_dot.lower_bound(Dot{w, iv.lo + 1}); it != s->by_dot.end(); ++it) {
         if (it->first.writer != w || it->first.t > iv.hi) break;
-        os.AddSetDot(View(*it->second), D(it->first));
+        os.AddSetDot(View(it->second), D(it->first));
       }
     });
   } else if (const RegisterState* r = Reg()) {
@@ -1183,7 +1193,7 @@ CrdtErr CrdtState::ExtractDelta(const ContextMsg* cq, std::string_view origin_si
     for_range([&](uint32_t w, const Interval& iv) {
       for (auto it = m->by_dot.lower_bound(Dot{w, iv.lo + 1}); it != m->by_dot.end(); ++it) {
         if (it->first.writer != w || it->first.t > iv.hi) break;
-        auto fit = m->fields.find(View(*it->second));
+        auto fit = m->fields.find(View(it->second));
         if (fit == m->fields.end()) continue;
         auto rit = FindRegConst(fit->second.regs, it->first);
         if (rit == fit->second.regs.end()) continue;
@@ -1701,35 +1711,58 @@ uint64_t CrdtState::MaxTimestamp() const {
 }
 
 size_t CrdtState::MemoryUsage() const {
-  size_t n = sizeof(*this) + tables.MemoryUsage() + ctx.MemoryUsage() + gc_floor.MemoryUsage();
-  for (const auto& [s, p] : peers) n += kMapNodeOverhead + sizeof(p.write_gen) + p.ctx.MemoryUsage();
-  for (const auto& [r, dr] : tombstones) n += kMapNodeOverhead + sizeof(DotList) + dr.HeapBytes();
-  auto counter_mem = [](const CounterState& c) {
-    return c.slots.size() * (kMapNodeOverhead + sizeof(CounterSlot)) +
-           c.bases.size() * (kMapNodeOverhead + sizeof(CounterBase));
-  };
+  size_t n = sizeof(*this) + (tables.MemoryUsage() - sizeof(tables)) + (ctx.MemoryUsage() - sizeof(ctx)) +
+             (gc_floor.MemoryUsage() - sizeof(gc_floor)) + peers.HeapBytes() + tombstones.HeapBytes();
+  for (const auto& [s, p] : peers) n += p.ctx.MemoryUsage() - sizeof(p.ctx);
+  for (const auto& [r, dr] : tombstones) n += dr.HeapBytes();
+  auto counter_mem = [](const CounterState& c) { return c.slots.HeapBytes() + c.bases.HeapBytes(); };
   auto regs_mem = [](const RmVector<RegEntry>& regs) {
-    size_t m = regs.capacity() * sizeof(RegEntry);
+    size_t m = regs.HeapBytes();
     for (const auto& e : regs) m += StringMem(e.value);
     return m;
   };
   if (const CounterState* c = Counter()) {
     n += counter_mem(*c);
   } else if (const SetState* s = Set()) {
+    n += s->members.HeapBytes() + s->by_dot.HeapBytes();
     for (const auto& [member, dots] : s->members) {
-      n += kMapNodeOverhead + sizeof(RmString) + StringMem(member) + sizeof(DotList) + dots.HeapBytes();
+      n += StringMem(member) + dots.HeapBytes();
     }
-    n += s->by_dot.size() * (kMapNodeOverhead + sizeof(Dot) + sizeof(void*));
+    for (const auto& [d, m] : s->by_dot) {
+      (void)d;
+      n += StringMem(m);
+    }
   } else if (const RegisterState* r = Reg()) {
     n += regs_mem(r->entries);
   } else if (const MapState* m = Map()) {
+    n += m->fields.HeapBytes() + m->by_dot.HeapBytes();
     for (const auto& [field, fs] : m->fields) {
-      n += kMapNodeOverhead + sizeof(RmString) + StringMem(field) + sizeof(FieldState) + regs_mem(fs.regs) +
-           counter_mem(fs.counter);
+      n += StringMem(field) + regs_mem(fs.regs) + counter_mem(fs.counter);
     }
-    n += m->by_dot.size() * (kMapNodeOverhead + sizeof(Dot) + sizeof(void*));
+    for (const auto& [d, f] : m->by_dot) {
+      (void)d;
+      n += StringMem(f);
+    }
   }
   return n;
+}
+
+void CrdtState::Defrag(DefragAllocFn fn, void* ctx_ptr) noexcept {
+  if (!fn) return;
+  tables.Defrag(fn, ctx_ptr);
+  ctx.Defrag(fn, ctx_ptr);
+  gc_floor.Defrag(fn, ctx_ptr);
+  peers.Defrag(fn, ctx_ptr);
+  tombstones.Defrag(fn, ctx_ptr);
+  if (CounterState* c = Counter()) {
+    c->Defrag(fn, ctx_ptr);
+  } else if (SetState* s = Set()) {
+    s->Defrag(fn, ctx_ptr);
+  } else if (RegisterState* r = Reg()) {
+    r->Defrag(fn, ctx_ptr);
+  } else if (MapState* m = Map()) {
+    m->Defrag(fn, ctx_ptr);
+  }
 }
 
 bool CrdtState::CheckInvariants(std::string* why) const {
@@ -1783,7 +1816,7 @@ bool CrdtState::CheckInvariants(std::string* why) const {
       total += dots.size();
       for (const Dot& d : dots) {
         auto it = s->by_dot.find(d);
-        if (it == s->by_dot.end() || View(*it->second) != View(member)) return fail("set index mismatch");
+        if (it == s->by_dot.end() || View(it->second) != View(member)) return fail("set index mismatch");
       }
     }
     if (total != s->by_dot.size()) return fail("set index size mismatch");
@@ -1796,7 +1829,7 @@ bool CrdtState::CheckInvariants(std::string* why) const {
       total += fs.regs.size();
       for (const auto& e : fs.regs) {
         auto it = m->by_dot.find(e.dot);
-        if (it == m->by_dot.end() || View(*it->second) != View(field)) return fail("map index mismatch");
+        if (it == m->by_dot.end() || View(it->second) != View(field)) return fail("map index mismatch");
       }
     }
     if (total != m->by_dot.size()) return fail("map index size mismatch");

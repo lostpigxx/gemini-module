@@ -128,7 +128,7 @@ struct CrdtProcessState {
 
   void SetPendingRecovery(uint64_t binding, uint64_t wg, const RecoveryObligation& ob) {
     if (binding == 0 || !ob.Active()) return;
-    RememberGen(binding, DeletedGenInfo{wg, ob.required_folded_gen, ob.required_peers});
+    RememberGen(binding, DeletedGenInfo{wg, ob.required_folded_gen, ob.PeersToStdSet()});
   }
 
   // Called once a live key has recovered both folded_gen and all required peers.

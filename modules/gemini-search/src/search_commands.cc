@@ -21,13 +21,11 @@ namespace {
 //   2. IndexEntry::Mutex() (sorted by index name when locking multiple)
 //   3. GetAliasesMutex()
 //   4. GetTermDictsMutex()
-//   5. GetSuggestDictsMutex()
-//   6. GetConfigMutex()
-//   7. GetCursorsMutex()
+//   5. GetConfigMutex()
+//   6. GetCursorsMutex()
 // Worker threads (SearchExecutor / ClusterRpc) hold IndexEntry::Mutex() while reading
 // GetTermDictsMutex() and GetConfigMutex(), so SearchAtForkPrepare MUST acquire
-// IndexEntry::Mutex() BEFORE GetAliasesMutex() / GetTermDictsMutex() / GetSuggestDictsMutex() /
-// GetConfigMutex().
+// IndexEntry::Mutex() BEFORE GetAliasesMutex() / GetTermDictsMutex() / GetConfigMutex().
 std::vector<std::shared_ptr<IndexEntry>> g_fork_locked_entries;
 
 void SearchAtForkPrepare() {
@@ -49,7 +47,6 @@ void SearchAtForkPrepare() {
   }
   GetAliasesMutex().lock();
   GetTermDictsMutex().lock();
-  GetSuggestDictsMutex().lock();
   GetConfigMutex().lock();
   GetAsmSkipSyncMutex().lock();
 }
@@ -57,7 +54,6 @@ void SearchAtForkPrepare() {
 void SearchAtForkParent() {
   GetAsmSkipSyncMutex().unlock();
   GetConfigMutex().unlock();
-  GetSuggestDictsMutex().unlock();
   GetTermDictsMutex().unlock();
   GetAliasesMutex().unlock();
   for (auto it = g_fork_locked_entries.rbegin(); it != g_fork_locked_entries.rend(); ++it) {

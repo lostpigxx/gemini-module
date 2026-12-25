@@ -256,13 +256,18 @@ inline size_t RMMallocSize(const void* p, size_t fallback) {
 
 namespace gemini {
 
-// Routes STL container memory through ValkeyModule_Alloc so module state is accounted in used_memory.
-// On 64-bit macOS/Linux (system malloc & jemalloc), allocations >= 16 bytes are 16-byte aligned
+// On 64-bit Linux (system malloc & jemalloc), allocations >= 16 bytes are 16-byte aligned
 // (__STDCPP_DEFAULT_NEW_ALIGNMENT__), which covers __int128_t even where max_align_t is 8.
 inline constexpr size_t kRmMaxAlign =
     alignof(std::max_align_t) > size_t{__STDCPP_DEFAULT_NEW_ALIGNMENT__}
         ? alignof(std::max_align_t)
         : size_t{__STDCPP_DEFAULT_NEW_ALIGNMENT__};
+
+}  // namespace gemini
+
+#include "gemini_defrag_containers.h"
+
+namespace gemini {
 
 template <typename T>
 struct RmAllocator {
@@ -314,9 +319,11 @@ using RmString = std::basic_string<char, std::char_traits<char>, RmAllocator<cha
 struct RmStringHash {
   using is_transparent = void;
   size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+  size_t operator()(const char* s) const noexcept { return std::hash<std::string_view>{}(s ? s : ""); }
   size_t operator()(const RmString& s) const noexcept {
     return std::hash<std::string_view>{}(std::string_view(s.data(), s.size()));
   }
+  size_t operator()(const DefragString& s) const noexcept { return std::hash<std::string_view>{}(s.View()); }
   size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
 };
 
@@ -328,8 +335,14 @@ struct RmStringEq {
 template <typename V>
 using RmStringMap = RmUnorderedMap<RmString, V, RmStringHash, RmStringEq>;
 
-// Compact small-vector for trivially copyable elements. Stores up to `InlineCap`
-// elements inline without any heap allocation; spills to RMAlloc/RMFree when larger.
+template <typename V>
+using DefragStringMap = DefragHashMap<DefragString, V, RmStringHash, RmStringEq>;
+
+using DefragStringSet = DefragHashSet<DefragString, RmStringHash, RmStringEq>;
+
+// Compact small-vector for trivially copyable elements with zero self-pointers.
+// Stores up to `InlineCap` elements inline without any heap allocation; spills to
+// RMAlloc/RMFree when larger and supports in-place ValkeyModule_DefragAlloc relocation.
 template <typename T, size_t InlineCap = 1>
 class RmSmallVec {
   static_assert(std::is_trivially_copyable_v<T>, "RmSmallVec requires trivially copyable T");
@@ -341,84 +354,73 @@ class RmSmallVec {
   using iterator = T*;
   using const_iterator = const T*;
 
-  RmSmallVec() noexcept = default;
-  RmSmallVec(std::initializer_list<T> init) {
+  RmSmallVec() noexcept : size_(0), cap_(static_cast<uint32_t>(InlineCap)) {}
+  RmSmallVec(std::initializer_list<T> init) : RmSmallVec() {
     reserve(init.size());
     for (const T& v : init) push_back(v);
   }
-  RmSmallVec(const RmSmallVec& o) {
+  RmSmallVec(const RmSmallVec& o) : RmSmallVec() {
     reserve(o.size_);
-    if (o.size_ > 0) std::memcpy(data_, o.data_, o.size_ * sizeof(T));
+    if (o.size_ > 0) std::memcpy(data(), o.data(), o.size_ * sizeof(T));
     size_ = o.size_;
   }
-  RmSmallVec(RmSmallVec&& o) noexcept {
+  RmSmallVec(RmSmallVec&& o) noexcept : size_(o.size_), cap_(o.cap_) {
     if (o.IsInline()) {
       if (o.size_ > 0) std::memcpy(inline_, o.inline_, o.size_ * sizeof(T));
-      data_ = inline_;
-      size_ = o.size_;
-      cap_ = InlineCap;
     } else {
-      data_ = o.data_;
-      size_ = o.size_;
-      cap_ = o.cap_;
-      o.data_ = o.inline_;
-      o.cap_ = InlineCap;
+      heap_ptr_ = o.heap_ptr_;
+      o.cap_ = static_cast<uint32_t>(InlineCap);
     }
     o.size_ = 0;
   }
   ~RmSmallVec() noexcept {
-    if (!IsInline()) RMFree(data_);
+    if (!IsInline()) RMFree(heap_ptr_);
   }
 
   RmSmallVec& operator=(const RmSmallVec& o) {
     if (this == &o) return *this;
     if (o.size_ > cap_) {
-      if (!IsInline()) RMFree(data_);
-      data_ = inline_;
-      cap_ = InlineCap;
+      if (!IsInline()) RMFree(heap_ptr_);
+      cap_ = static_cast<uint32_t>(InlineCap);
       size_ = 0;
       reserve(o.size_);
     }
-    if (o.size_ > 0) std::memcpy(data_, o.data_, o.size_ * sizeof(T));
+    if (o.size_ > 0) std::memcpy(data(), o.data(), o.size_ * sizeof(T));
     size_ = o.size_;
     return *this;
   }
   RmSmallVec& operator=(RmSmallVec&& o) noexcept {
     if (this == &o) return *this;
-    if (!IsInline()) RMFree(data_);
+    if (!IsInline()) RMFree(heap_ptr_);
+    size_ = o.size_;
+    cap_ = o.cap_;
     if (o.IsInline()) {
       if (o.size_ > 0) std::memcpy(inline_, o.inline_, o.size_ * sizeof(T));
-      data_ = inline_;
-      size_ = o.size_;
-      cap_ = InlineCap;
     } else {
-      data_ = o.data_;
-      size_ = o.size_;
-      cap_ = o.cap_;
-      o.data_ = o.inline_;
-      o.cap_ = InlineCap;
+      heap_ptr_ = o.heap_ptr_;
+      o.cap_ = static_cast<uint32_t>(InlineCap);
     }
     o.size_ = 0;
     return *this;
   }
 
-  bool IsInline() const noexcept { return data_ == inline_; }
+  bool IsInline() const noexcept { return cap_ == InlineCap; }
   size_t size() const noexcept { return size_; }
   size_t capacity() const noexcept { return cap_; }
   bool empty() const noexcept { return size_ == 0; }
   size_t HeapBytes() const noexcept { return IsInline() ? 0 : static_cast<size_t>(cap_) * sizeof(T); }
 
-  T* data() noexcept { return data_; }
-  const T* data() const noexcept { return data_; }
-  iterator begin() noexcept { return data_; }
-  iterator end() noexcept { return data_ + size_; }
-  const_iterator begin() const noexcept { return data_; }
-  const_iterator end() const noexcept { return data_ + size_; }
+  T* data() noexcept { return IsInline() ? inline_ : heap_ptr_; }
+  const T* data() const noexcept { return IsInline() ? inline_ : heap_ptr_; }
+  iterator begin() noexcept { return data(); }
+  iterator end() noexcept { return data() + size_; }
+  const_iterator begin() const noexcept { return data(); }
+  const_iterator end() const noexcept { return data() + size_; }
 
-  T& operator[](size_t i) noexcept { return data_[i]; }
-  const T& operator[](size_t i) const noexcept { return data_[i]; }
-  T& back() noexcept { return data_[size_ - 1]; }
-  const T& back() const noexcept { return data_[size_ - 1]; }
+  T& operator[](size_t i) noexcept { return data()[i]; }
+  const T& operator[](size_t i) const noexcept { return data()[i]; }
+  T& back() noexcept { return data()[size_ - 1]; }
+  const T& back() const noexcept { return data()[size_ - 1]; }
 
   void clear() noexcept { size_ = 0; }
 
@@ -439,43 +441,54 @@ class RmSmallVec {
     }
     T* p = static_cast<T*>(RMAlloc(new_cap * sizeof(T)));
     if (!p) std::abort();
-    if (size_ > 0) std::memcpy(p, data_, size_ * sizeof(T));
-    if (!IsInline()) RMFree(data_);
-    data_ = p;
+    if (size_ > 0) std::memcpy(p, data(), size_ * sizeof(T));
+    if (!IsInline()) RMFree(heap_ptr_);
+    heap_ptr_ = p;
     cap_ = static_cast<uint32_t>(new_cap);
   }
 
   void push_back(const T& v) {
     T copy = v;
     if (size_ == cap_) reserve(static_cast<size_t>(cap_) + 1);
-    data_[size_++] = copy;
+    data()[size_++] = copy;
   }
 
   iterator insert(const_iterator pos, const T& v) {
     T copy = v;
-    size_t idx = static_cast<size_t>(pos - data_);
+    size_t idx = static_cast<size_t>(pos - data());
     if (size_ == cap_) reserve(static_cast<size_t>(cap_) + 1);
-    if (idx < size_) std::memmove(data_ + idx + 1, data_ + idx, (size_ - idx) * sizeof(T));
-    data_[idx] = copy;
+    T* buf = data();
+    if (idx < size_) std::memmove(buf + idx + 1, buf + idx, (size_ - idx) * sizeof(T));
+    buf[idx] = copy;
     ++size_;
-    return data_ + idx;
+    return buf + idx;
   }
 
   iterator erase(const_iterator pos) {
-    size_t idx = static_cast<size_t>(pos - data_);
-    if (idx + 1 < size_) std::memmove(data_ + idx, data_ + idx + 1, (size_ - idx - 1) * sizeof(T));
+    T* buf = data();
+    size_t idx = static_cast<size_t>(pos - buf);
+    if (idx + 1 < size_) std::memmove(buf + idx, buf + idx + 1, (size_ - idx - 1) * sizeof(T));
     --size_;
-    return data_ + idx;
+    return buf + idx;
   }
 
   iterator erase(const_iterator first, const_iterator last) {
-    size_t i0 = static_cast<size_t>(first - data_);
-    size_t i1 = static_cast<size_t>(last - data_);
+    T* buf = data();
+    size_t i0 = static_cast<size_t>(first - buf);
+    size_t i1 = static_cast<size_t>(last - buf);
     if (i1 > i0) {
-      if (i1 < size_) std::memmove(data_ + i0, data_ + i1, (size_ - i1) * sizeof(T));
+      if (i1 < size_) std::memmove(buf + i0, buf + i1, (size_ - i1) * sizeof(T));
       size_ -= static_cast<uint32_t>(i1 - i0);
     }
-    return data_ + i0;
+    return buf + i0;
+  }
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    if (!IsInline() && heap_ptr_ && fn) {
+      if (void* np = fn(ctx, heap_ptr_)) {
+        heap_ptr_ = static_cast<T*>(np);
+      }
+    }
   }
 
   bool operator==(const RmSmallVec& o) const noexcept {
@@ -484,10 +497,15 @@ class RmSmallVec {
   bool operator!=(const RmSmallVec& o) const noexcept { return !(*this == o); }
 
  private:
-  T* data_ = inline_;
-  uint32_t size_ = 0;
-  uint32_t cap_ = static_cast<uint32_t>(InlineCap);
-  T inline_[InlineCap];
+  uint32_t size_;
+  uint32_t cap_;
+  union {
+    T inline_[InlineCap];
+    T* heap_ptr_;
+  };
 };
+
+template <typename T, size_t InlineCap>
+struct IsTriviallyRelocatable<RmSmallVec<T, InlineCap>> : std::true_type {};
 
 }  // namespace gemini

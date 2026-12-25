@@ -5,7 +5,6 @@
 #include <limits>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 #include "gemini_alloc.h"
@@ -13,12 +12,17 @@
 
 namespace gemini_queue {
 
+using gemini::DefragAllocFn;
+using gemini::DefragShouldStopFn;
 using gemini::RmAllocator;
-using gemini::RmString;
+using RmString = gemini::DefragString;
 using gemini::RmStringEq;
 using gemini::RmStringHash;
-using gemini::RmStringMap;
-using gemini::RmVector;
+template <typename V>
+using RmStringMap = gemini::DefragStringMap<V>;
+using RmStringSet = gemini::DefragStringSet;
+template <typename T>
+using RmVector = gemini::DefragVector<T>;
 
 struct SlotRef {
   uint32_t slot_id = 0;
@@ -62,9 +66,21 @@ struct JobRecord {
   bool has_lifecycle_dedup = false;
 
   RmVector<RmString> deps;
-  std::unordered_set<RmString, RmStringHash, RmStringEq, RmAllocator<RmString>> unresolved_deps;
+  RmStringSet unresolved_deps;
   RmVector<SlotRef> dependents;
   uint32_t stale_dependents = 0;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    job_id.Defrag(fn, ctx);
+    payload.Defrag(fn, ctx);
+    result.Defrag(fn, ctx);
+    last_error.Defrag(fn, ctx);
+    worker_id.Defrag(fn, ctx);
+    dedup_key.Defrag(fn, ctx);
+    deps.Defrag(fn, ctx);
+    unresolved_deps.Defrag(fn, ctx);
+    dependents.Defrag(fn, ctx);
+  }
 };
 
 struct DedupRecord {
@@ -74,9 +90,31 @@ struct DedupRecord {
   int64_t expire_at_ms = 0;     // 0 => bound to job's non-terminal lifecycle
   JobState last_known_state = JobState::kCompleted;  // Preserved terminal state when original slot is freed
   RmString job_id;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { job_id.Defrag(fn, ctx); }
 };
 
-enum class ReplayPolicy { kRespectDeps, kForce, kLegacy };
+inline constexpr uint32_t kQueueNoSlot = std::numeric_limits<uint32_t>::max();
+
+struct QueueJobSlot {
+  bool occupied = false;
+  uint32_t gen = 1;
+  // DEAD jobs form a FIFO linked by slot index. Replay by ID removes a node in constant time.
+  uint32_t dlq_prev = kQueueNoSlot;
+  uint32_t dlq_next = kQueueNoSlot;
+  JobRecord job;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { job.Defrag(fn, ctx); }
+};
+
+struct DedupHeapEntry {
+  int64_t expire_at_ms = 0;
+  RmString key;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { key.Defrag(fn, ctx); }
+};
+
+enum class ReplayPolicy { kRespectDeps, kForce };
 
 struct StateCounts {
   uint32_t pending = 0;
@@ -146,6 +184,8 @@ class QueueEngine {
 
   size_t MemoryUsage() const;
   QueueEngine* Clone() const;
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept;
+  bool DefragStep(DefragAllocFn fn, DefragShouldStopFn should_stop, void* ctx, uint64_t* cursor) noexcept;
 
   // Codec / Persistence accessors
   uint64_t NextJobSeq() const { return next_job_seq_; }
@@ -196,15 +236,8 @@ class QueueEngine {
   size_t ParentDependentsVectorSize(std::string_view job_id) const;
 
  private:
-  static constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
-  struct JobSlot {
-    bool occupied = false;
-    uint32_t gen = 1;
-    // DEAD jobs form a FIFO linked by slot index. Replay by ID removes a node in constant time.
-    uint32_t dlq_prev = kNoSlot;
-    uint32_t dlq_next = kNoSlot;
-    JobRecord job;
-  };
+  static constexpr uint32_t kNoSlot = kQueueNoSlot;
+  using JobSlot = QueueJobSlot;
 
   struct ReadyEntry {
     int32_t priority = 0;
@@ -218,11 +251,6 @@ class QueueEngine {
     uint64_t order_seq = 0;  // Persisted stable tie-breaker (create_seq / lease_id), invariant across RDB/PSYNC
     uint32_t slot_id = 0;
     uint32_t gen = 0;
-  };
-
-  struct DedupHeapEntry {
-    int64_t expire_at_ms = 0;
-    RmString key;
   };
 
   struct ReadyCmp {
@@ -314,3 +342,9 @@ class QueueEngine {
 };
 
 }  // namespace gemini_queue
+
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::JobRecord);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::DedupRecord);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::QueueJobSlot);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::DedupHeapEntry);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::QueueEngine);

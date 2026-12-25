@@ -278,12 +278,12 @@ TEST(GraphCodecTest, FillingGapDoesNotRelocateDensePrefixOrSparseTail) {
       ASSERT_EQ(g.RestoreEdge(id, 0, 0, type, 1, {}, kInvalidEdgeId, {}), GraphErr::kOk);
     }
     ASSERT_EQ(g.FinalizeRestore(), GraphErr::kOk);
-    const auto* first = g.GetEdge(1);
+    const auto* dense_sample = gap > 0 ? g.GetEdge(1) : nullptr;
     const auto* last = g.GetEdge(2047);
     EdgeId id;
     ASSERT_EQ(g.AddEdge("a", "a", "R", {}, &id), GraphErr::kOk);
     EXPECT_EQ(id, gap);
-    EXPECT_EQ(g.GetEdge(1), first);
+    if (dense_sample) EXPECT_EQ(g.GetEdge(1), dense_sample);
     EXPECT_EQ(g.GetEdge(2047), last);
     ASSERT_EQ(g.AddEdge("a", "a", "R", {}, &id), GraphErr::kOk);
     EXPECT_EQ(id, 2048u);

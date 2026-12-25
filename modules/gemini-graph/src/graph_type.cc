@@ -24,6 +24,16 @@ namespace {
 
 bool HasIoError(ValkeyModuleIO* rdb) { return ValkeyModule_IsIOError && ValkeyModule_IsIOError(rdb) != 0; }
 
+void* DefragAllocCallback(void* ctx, void* ptr) {
+  if (!ValkeyModule_DefragAlloc || !ptr) return nullptr;
+  return ValkeyModule_DefragAlloc(static_cast<ValkeyModuleDefragCtx*>(ctx), ptr);
+}
+
+bool DefragShouldStopCallback(void* ctx) {
+  if (!ValkeyModule_DefragShouldStop || !ctx) return false;
+  return ValkeyModule_DefragShouldStop(static_cast<ValkeyModuleDefragCtx*>(ctx)) != 0;
+}
+
 }  // namespace
 
 void RdbSaveGraph(ValkeyModuleIO* rdb, void* value) {
@@ -109,8 +119,34 @@ size_t FreeEffortGraph2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   return static_cast<size_t>(g->NodeCount() + g->EdgeCount() + 1);
 }
 
-int DefragGraph(ValkeyModuleDefragCtx* /*ctx*/, ValkeyModuleString* /*key*/, void** /*value*/) {
-  // Graph owns STL hash tables with internal pointers; avoid raw DefragAlloc relocation.
+int DefragGraph(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* /*key*/, void** value) {
+  if (!value || !*value || !ValkeyModule_DefragAlloc) return 0;
+  auto* g = static_cast<Graph*>(*value);
+
+  uint64_t cursor = 0;
+  const bool can_yield = (ctx && ValkeyModule_DefragShouldStop && ValkeyModule_DefragCursorGet &&
+                          ValkeyModule_DefragCursorSet);
+  if (can_yield) {
+    unsigned long raw_cursor = 0;
+    if (ValkeyModule_DefragCursorGet(ctx, &raw_cursor) == VALKEYMODULE_OK) {
+      cursor = static_cast<uint64_t>(raw_cursor);
+    }
+  }
+
+  if (cursor == 0) {
+    if (void* np = ValkeyModule_DefragAlloc(ctx, g)) {
+      g = static_cast<Graph*>(np);
+      *value = g;
+    }
+  }
+
+  bool done = g->DefragStep(&DefragAllocCallback, can_yield ? &DefragShouldStopCallback : nullptr, ctx, &cursor);
+  if (!done) {
+    if (can_yield && ValkeyModule_DefragCursorSet(ctx, static_cast<unsigned long>(cursor)) == VALKEYMODULE_OK) {
+      return 1;
+    }
+    g->DefragStep(&DefragAllocCallback, nullptr, ctx, &cursor);
+  }
   return 0;
 }
 

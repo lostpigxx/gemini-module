@@ -21,7 +21,6 @@ static std::shared_mutex g_indices_mutex;
 static std::shared_mutex g_aliases_mutex;
 static std::shared_mutex g_config_mutex;
 static std::shared_mutex g_term_dicts_mutex;
-static std::shared_mutex g_suggest_dicts_mutex;
 static std::mutex g_cursors_mutex;
 static size_t ResolveSearchExecutorThreads() {
   if (const char* env = std::getenv("GEMINI_SEARCH_THREADS")) {
@@ -43,7 +42,6 @@ static std::unordered_map<uint64_t, AggCursor> g_cursors;
 static uint64_t g_next_cursor_id = 1;
 static uint64_t g_cursors_created = 0;
 static uint64_t g_cursors_expired = 0;
-static std::unordered_map<std::string, SuggestDict> g_suggest_dicts;
 static std::unordered_map<std::string, TermDict> g_term_dicts;
 static uint64_t g_next_index_generation = 1;
 static bool g_cluster_rdb_mode = false;
@@ -75,7 +73,6 @@ std::shared_mutex& GetIndicesMutex() { return g_indices_mutex; }
 std::shared_mutex& GetAliasesMutex() { return g_aliases_mutex; }
 std::shared_mutex& GetConfigMutex() { return g_config_mutex; }
 std::shared_mutex& GetTermDictsMutex() { return g_term_dicts_mutex; }
-std::shared_mutex& GetSuggestDictsMutex() { return g_suggest_dicts_mutex; }
 std::mutex& GetCursorsMutex() { return g_cursors_mutex; }
 SearchExecutor& GetSearchExecutor() { return g_executor; }
 std::unordered_map<uint64_t, AggCursor>& GetCursors() { return g_cursors; }
@@ -341,7 +338,6 @@ void EraseIndexEntry(const std::string& name) {
 }
 
 std::unordered_map<std::string, std::string>& GetAliases() { return g_aliases; }
-std::unordered_map<std::string, SuggestDict>& GetSuggestDicts() { return g_suggest_dicts; }
 std::unordered_map<std::string, TermDict>& GetTermDicts() { return g_term_dicts; }
 std::unordered_map<std::string, std::string>& GetConfig() { return g_config; }
 bool IsClusterRdbMode() { return g_cluster_rdb_mode; }
@@ -367,10 +363,6 @@ void ClearAllGlobalState() {
     g_next_cursor_id = 1;
     g_cursors_created = 0;
     g_cursors_expired = 0;
-  }
-  {
-    std::unique_lock<std::shared_mutex> lk(g_suggest_dicts_mutex);
-    g_suggest_dicts.clear();
   }
   {
     std::unique_lock<std::shared_mutex> lk(g_term_dicts_mutex);

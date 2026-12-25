@@ -72,9 +72,18 @@ TEST_F(GraphRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {
   EXPECT_FALSE(d_null.ended);
   FreeGraph(nullptr);
 
-  // DefragGraph callback (no-op returning 0)
+  // DefragGraph relocates top-level Graph and internal buffers while preserving canonical digest
   void* defrag_val = g;
   EXPECT_EQ(DefragGraph(nullptr, nullptr, &defrag_val), 0);
+  EXPECT_NE(defrag_val, static_cast<void*>(g));
+  g = static_cast<Graph*>(defrag_val);
+  MockDigest d_defrag;
+  DigestGraph(d_defrag.Handle(), g);
+  EXPECT_EQ(d1.bytes, d_defrag.bytes);
+  // Null-pointer safety on DefragGraph
+  EXPECT_EQ(DefragGraph(nullptr, nullptr, nullptr), 0);
+  void* null_val = nullptr;
+  EXPECT_EQ(DefragGraph(nullptr, nullptr, &null_val), 0);
 
   // AOF rewrite (single-chunk)
   MockAofStream aof_single;
@@ -133,5 +142,67 @@ TEST_F(GraphRdbTest, AofRewriteMultiChunk) {
   EXPECT_EQ(loaded->NodeCount(), 400u);
 
   FreeGraph(loaded);
+  FreeGraph(g);
+}
+
+TEST_F(GraphRdbTest, DefragStepIncrementalYieldAndMidMutation) {
+  auto* g = new (RMAlloc(sizeof(Graph))) Graph();
+  for (int i = 0; i < 600; ++i) {
+    NodeSetOptions opts;
+    opts.labels = {"YieldNode"};
+    opts.props = {{"bio", PropValue::String("node_payload_exceeding_sso_threshold_" + std::to_string(i))}};
+    ASSERT_EQ(g->SetNode("yield_node_long_ext_id_" + std::to_string(i), opts), GraphErr::kOk);
+  }
+  for (int i = 0; i < 599; ++i) {
+    EdgeAddOptions eopts;
+    eopts.weight = 1.0;
+    eopts.props = {{"note", PropValue::String("edge_payload_exceeding_sso_threshold_" + std::to_string(i))}};
+    EdgeId eid = 0;
+    ASSERT_EQ(g->AddEdge("yield_node_long_ext_id_" + std::to_string(i),
+                         "yield_node_long_ext_id_" + std::to_string(i + 1), "LINK", eopts, &eid),
+              GraphErr::kOk);
+  }
+
+  MockDigest d_before;
+  DigestGraph(d_before.Handle(), g);
+
+  auto reloc = [](void*, void* ptr) -> void* { return Mock_DefragAlloc(nullptr, ptr); };
+  auto always_stop = [](void* ctx) -> bool {
+    ++(*static_cast<int*>(ctx));
+    return true;
+  };
+
+  uint64_t cursor = 0;
+  int checks = 0;
+  int ticks = 0;
+  while (true) {
+    ++ticks;
+    if (g->DefragStep(reloc, always_stop, &checks, &cursor)) break;
+    ASSERT_LT(ticks, 1000);
+  }
+  EXPECT_EQ(cursor, 0u);
+  EXPECT_GE(ticks, 6);  // phase 0 + ext_to_id_ + nodes_ + edges_ multiple 256-item slices
+
+  MockDigest d_after;
+  DigestGraph(d_after.Handle(), g);
+  EXPECT_EQ(d_before.bytes, d_after.bytes);
+
+  // Second incremental pass mutating the graph between ticks must stay safe.
+  cursor = 0;
+  ticks = 0;
+  while (true) {
+    ++ticks;
+    bool done = g->DefragStep(reloc, always_stop, &checks, &cursor);
+    if (ticks == 2) {
+      for (int i = 0; i < 100; ++i) {
+        ASSERT_TRUE(g->DelNode("yield_node_long_ext_id_" + std::to_string(i)));
+      }
+    }
+    if (done) break;
+    ASSERT_LT(ticks, 1000);
+  }
+  EXPECT_EQ(cursor, 0u);
+  EXPECT_EQ(g->NodeCount(), 500u);
+
   FreeGraph(g);
 }

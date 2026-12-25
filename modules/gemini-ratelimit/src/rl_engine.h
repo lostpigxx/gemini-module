@@ -1,12 +1,9 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
-#include <optional>
 #include <queue>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "rl_types.h"
@@ -18,8 +15,20 @@ struct LeaseHash {
   size_t operator()(std::string_view id) const noexcept { return std::hash<std::string_view>{}(id); }
 };
 
-using LeaseMap = std::unordered_map<RmString, LeaseRecord, LeaseHash, std::equal_to<>,
-                                    RmAllocator<std::pair<const RmString, LeaseRecord>>>;
+using LeaseMap = DefragHashMap<RmString, LeaseRecord, LeaseHash, std::equal_to<>>;
+
+struct RateLimitExpiryEntry {
+  int64_t expire_ms = 0;
+  uint64_t seq = 0;
+  RmString lease_id;
+
+  bool operator>(const RateLimitExpiryEntry& other) const {
+    if (expire_ms != other.expire_ms) return expire_ms > other.expire_ms;
+    return seq > other.seq;
+  }
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { lease_id.Defrag(fn, ctx); }
+};
 
 class QuotaLimiter {
  public:
@@ -34,7 +43,7 @@ class QuotaLimiter {
   static RlErr ValidateRuleConfig(const RuleConfig& cfg);
 
   RlErr SetRule(const RuleConfig& cfg, uint32_t max_rules = kDefaultMaxRulesPerKey,
-                std::optional<int64_t> now_ms = 0, bool* changed = nullptr, uint64_t* evicted_out = nullptr);
+                int64_t now_ms = 0, bool* changed = nullptr, uint64_t* evicted_out = nullptr);
   RlErr DeleteRule(std::string_view name);
   RlErr Reset(std::string_view rule_name, int64_t now_ms, bool* changed = nullptr);
 
@@ -49,7 +58,7 @@ class QuotaLimiter {
 
   // Two-phase settlement: releases lease and adjusts rule quotas by ACTUAL or ADJUST.
   RlErr Settle(std::string_view lease_id, SettleMode mode, const std::vector<SettleItem>& items, int64_t now_ms,
-               SettleResult* out, bool replay = false);
+               SettleResult* out);
 
   // Release an active lease and optionally refund outstanding non-concurrency costs.
   RlErr Release(std::string_view lease_id, bool refund_all, int64_t now_ms, SettleResult* out);
@@ -78,24 +87,16 @@ class QuotaLimiter {
   RlErr RestoreState(std::vector<Rule> rules, std::vector<LeaseRecord> leases, uint64_t next_seq);
 
   QuotaLimiter* Clone() const;
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept;
 
  private:
-  struct ExpiryEntry {
-    int64_t expire_ms = 0;
-    uint64_t seq = 0;
-    RmString lease_id;
-
-    bool operator>(const ExpiryEntry& other) const {
-      if (expire_ms != other.expire_ms) return expire_ms > other.expire_ms;
-      return seq > other.seq;
-    }
-  };
+  using ExpiryEntry = RateLimitExpiryEntry;
 
   int FindRuleIndex(std::string_view name) const;
   uint64_t AllocateLeaseSeq();
   void RebuildExpiryHeap();
   bool RemoveReservations(std::string_view name);
-  RlErr PrepareUpdate(Rule* rule, const RuleConfig& cfg, std::optional<int64_t> now_ms) const;
+  RlErr PrepareUpdate(Rule* rule, const RuleConfig& cfg, int64_t now_ms) const;
   void IndexLease(const LeaseRecord& lease, int direction);
   void RebuildLeaseIndexes();
   void ReadConcurrency(Rule& rule, int64_t now_ms, int64_t cost, int64_t& ready, int64_t& latest) const;
@@ -109,10 +110,11 @@ class QuotaLimiter {
     size_t id_bytes = 0;
     void Push(ExpiryEntry entry);
     void Pop();
-    size_t Bytes() const { return c.capacity() * sizeof(ExpiryEntry) + id_bytes; }
+    size_t Bytes() const { return c.HeapBytes() + id_bytes; }
+    void Defrag(DefragAllocFn fn, void* ctx) noexcept { c.Defrag(fn, ctx); }
   };
-  using Expiries = std::map<int64_t, __int128, std::less<>, RmAllocator<std::pair<const int64_t, __int128>>>;
-  using SlotExpiries = std::map<RmString, Expiries, std::less<>, RmAllocator<std::pair<const RmString, Expiries>>>;
+  using Expiries = DefragBTreeMap<int64_t, __int128, std::less<>>;
+  using SlotExpiries = DefragBTreeMap<RmString, Expiries, std::less<>>;
   Expiries lease_expiries_;
   SlotExpiries slot_expiries_;
   size_t lease_bytes_ = 0;
@@ -123,3 +125,6 @@ class QuotaLimiter {
 };
 
 }  // namespace gemini_ratelimit
+
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_ratelimit::RateLimitExpiryEntry);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_ratelimit::QuotaLimiter);

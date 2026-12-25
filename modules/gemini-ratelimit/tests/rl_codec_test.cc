@@ -361,7 +361,7 @@ TEST(RlCodecTest, V1RecordBoundariesAndAtomicDecode) {
   EXPECT_EQ(incomplete.Feed("xx"), RlErr::kCorruptData);
 }
 
-TEST(RlCodecTest, SingleByteChunksAndLegacyOrphanRetirement) {
+TEST(RlCodecTest, SingleByteChunksAndRejectsEmptyEntryLease) {
   QuotaLimiter source;
   ASSERT_EQ(source.SetRule({"c", RuleType::kConcurrency, 1}), RlErr::kOk);
   AcquireResult acq;
@@ -373,9 +373,8 @@ TEST(RlCodecTest, SingleByteChunksAndLegacyOrphanRetirement) {
   QuotaLimiter decoded;
   ASSERT_EQ(decoder.Finish(&decoded), RlErr::kOk);
   EXPECT_EQ(decoded.ActiveLeaseCount(), 1u);
-  ASSERT_EQ(decoded.RestoreState({}, {LeaseRecord{"orphan", 0, 100, 1, {}}}, 2), RlErr::kOk);
-  EXPECT_EQ(decoded.ActiveLeaseCount(), 0u);
-  EXPECT_EQ(decoded.NextLeaseSeq(), 2u);
+  EXPECT_EQ(decoded.RestoreState({}, {LeaseRecord{"orphan", 0, 100, 1, {}}}, 2), RlErr::kCorruptData);
+  EXPECT_EQ(decoded.ActiveLeaseCount(), 1u);
 }
 
 TEST(RlCodecTest, PeriodCreditPersistsAndChangesCanonicalDigest) {
