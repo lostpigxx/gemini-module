@@ -37,6 +37,7 @@ gemini_add_module(
 
 gemini_add_fuzzer(
   NAME json_parse_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/json_parse_fuzzer
   SOURCES
     tests/fuzz/json_parse_fuzzer.cc
     src/json_value.cc
@@ -46,6 +47,7 @@ gemini_add_fuzzer(
 
 gemini_add_fuzzer(
   NAME json_path_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/json_path_fuzzer
   SOURCES
     tests/fuzz/json_path_fuzzer.cc
     ${JSON_CORE_SOURCES}

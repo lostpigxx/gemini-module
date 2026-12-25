@@ -694,7 +694,7 @@ RlErr QuotaLimiter::Acquire(const std::vector<RuleCost>& costs, std::string_view
     rec.lease_id = lease_id;
     rec.acquired_ms = now_ms;
     rec.expire_ms = now_ms + ttl;
-    rec.seq = next_lease_seq_++;
+    rec.seq = AllocateLeaseSeq();
     rec.entries.reserve(costs.size());
     for (size_t i = 0; i < costs.size(); ++i) {
       const Rule& r = rules_[static_cast<size_t>(indices[i])];
@@ -1022,7 +1022,7 @@ RlErr QuotaLimiter::Renew(std::string_view lease_id, int64_t new_ttl_ms, int64_t
   IndexLease(it->second, -1);
   it->second.expire_ms = now_ms + new_ttl_ms;
   IndexLease(it->second, 1);
-  it->second.seq = next_lease_seq_++;
+  it->second.seq = AllocateLeaseSeq();
   expiry_heap_.Push(ExpiryEntry{it->second.expire_ms, it->second.seq, it->second.lease_id});
   if (expiry_heap_.size() > std::max<size_t>(64, leases_.size() * 4)) {
     RebuildExpiryHeap();
@@ -1064,6 +1064,28 @@ void QuotaLimiter::Clear() {
   next_lease_seq_ = 1;
 }
 
+uint64_t QuotaLimiter::AllocateLeaseSeq() {
+  if (next_lease_seq_ == 0 || next_lease_seq_ == std::numeric_limits<uint64_t>::max()) {
+    std::vector<LeaseRecord*> live;
+    live.reserve(leases_.size());
+    for (auto& [id, rec] : leases_) {
+      (void)id;
+      live.push_back(&rec);
+    }
+    std::sort(live.begin(), live.end(), [](const LeaseRecord* a, const LeaseRecord* b) {
+      if (a->seq != b->seq) return a->seq < b->seq;
+      return a->lease_id < b->lease_id;
+    });
+    uint64_t seq = 1;
+    for (LeaseRecord* rec : live) {
+      rec->seq = seq++;
+    }
+    next_lease_seq_ = seq;
+    RebuildExpiryHeap();
+  }
+  return next_lease_seq_++;
+}
+
 void QuotaLimiter::RebuildExpiryHeap() {
   while (!expiry_heap_.empty()) expiry_heap_.Pop();
   for (const auto& [id, rec] : leases_) {
@@ -1072,11 +1094,12 @@ void QuotaLimiter::RebuildExpiryHeap() {
 }
 
 RlErr QuotaLimiter::RestoreState(std::vector<Rule> rules, std::vector<LeaseRecord> leases, uint64_t next_seq) {
-  std::unordered_set<std::string_view> seen_rules;
-  seen_rules.reserve(rules.size());
-  for (const auto& r : rules) {
+  std::unordered_map<std::string_view, size_t> rule_index;
+  rule_index.reserve(rules.size());
+  for (size_t i = 0; i < rules.size(); ++i) {
+    const auto& r = rules[i];
     if (ValidateRuleConfig(r.config) != RlErr::kOk) return RlErr::kCorruptData;
-    if (!seen_rules.insert(r.config.name).second) return RlErr::kCorruptData;
+    if (!rule_index.emplace(r.config.name, i).second) return RlErr::kCorruptData;
     const auto& credit = r.state.fractional_credit;
     if (credit != FractionalCredit{} &&
         (!r.state.initialized || (r.config.type != RuleType::kGcra && r.config.type != RuleType::kTokenBucket) ||
@@ -1087,15 +1110,52 @@ RlErr QuotaLimiter::RestoreState(std::vector<Rule> rules, std::vector<LeaseRecor
     if (r.state.active_slots < 0 || r.state.prev_count < 0 || r.state.curr_count < 0) {
       return RlErr::kCorruptData;
     }
+    if (r.config.type != RuleType::kConcurrency && r.state.active_slots != 0) {
+      return RlErr::kCorruptData;
+    }
+    if (r.config.type == RuleType::kTokenBucket && r.state.initialized) {
+      const __int128 cap = static_cast<__int128>(r.config.limit) * kTokenScale;
+      const __int128 floor = -static_cast<__int128>(r.config.max_debt) * kTokenScale;
+      const __int128 cur = static_cast<__int128>(r.state.tokens_scaled);
+      if (cur < floor || cur > cap) return RlErr::kCorruptData;
+      if (cur == cap && (r.state.refill_remainder != 0 || credit != FractionalCredit{})) {
+        return RlErr::kCorruptData;
+      }
+    }
   }
 
+  const uint64_t effective_next_seq = std::max<uint64_t>(1, next_seq);
+  std::vector<__int128> expected_active_slots(rules.size(), 0);
   std::unordered_set<std::string_view> seen_leases;
+  std::unordered_set<uint64_t> seen_seqs;
   seen_leases.reserve(leases.size());
+  seen_seqs.reserve(leases.size());
   for (const auto& rec : leases) {
     if (rec.lease_id.empty() || rec.lease_id.size() > kMaxLeaseIdLen) return RlErr::kCorruptData;
     if (!seen_leases.insert(rec.lease_id).second) return RlErr::kCorruptData;
+    if (rec.seq == 0 || rec.seq >= effective_next_seq || !seen_seqs.insert(rec.seq).second) {
+      return RlErr::kCorruptData;
+    }
+    std::unordered_set<std::string_view> seen_entry_rules;
+    seen_entry_rules.reserve(rec.entries.size());
     for (const auto& e : rec.entries) {
       if (e.reserved_cost < 0) return RlErr::kCorruptData;
+      if (!seen_entry_rules.insert(e.rule_name).second) return RlErr::kCorruptData;
+      auto it = rule_index.find(e.rule_name);
+      if (it == rule_index.end()) return RlErr::kCorruptData;
+      const Rule& target = rules[it->second];
+      const bool target_is_conc = (target.config.type == RuleType::kConcurrency);
+      if (e.is_concurrency != target_is_conc) return RlErr::kCorruptData;
+      if (e.is_concurrency) {
+        expected_active_slots[it->second] += static_cast<__int128>(e.reserved_cost);
+      }
+    }
+  }
+
+  for (size_t i = 0; i < rules.size(); ++i) {
+    if (rules[i].config.type == RuleType::kConcurrency &&
+        expected_active_slots[i] != static_cast<__int128>(rules[i].state.active_slots)) {
+      return RlErr::kCorruptData;
     }
   }
 

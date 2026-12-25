@@ -1,0 +1,1 @@
+$.store.book[?(@.price < 15 && @.category == 'reference')].author

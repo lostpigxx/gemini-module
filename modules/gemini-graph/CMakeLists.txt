@@ -26,3 +26,11 @@ gemini_add_module(
   RDB_TEST_SOURCES src/graph_type.cc
   BENCH_TARGET graph_bench
 )
+
+gemini_add_fuzzer(
+  NAME graph_codec_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/graph_codec_fuzzer
+  SOURCES
+    tests/fuzz/graph_codec_fuzzer.cc
+    ${GRAPH_CORE_SOURCES}
+)

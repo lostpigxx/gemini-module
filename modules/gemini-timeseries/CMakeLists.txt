@@ -30,3 +30,11 @@ gemini_add_module(
   RDB_TEST_SOURCES src/ts_type.cc
   BENCH_TARGET ts_bench
 )
+
+gemini_add_fuzzer(
+  NAME timeseries_codec_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/timeseries_codec_fuzzer
+  SOURCES
+    tests/fuzz/timeseries_codec_fuzzer.cc
+    ${TS_CORE_SOURCES}
+)

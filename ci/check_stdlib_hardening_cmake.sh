@@ -71,8 +71,13 @@ other
 CPP
 )"
 
+GEN_ARGS=()
+if command -v ninja >/dev/null 2>&1; then
+  GEN_ARGS=(-G Ninja)
+fi
+
 if [ "$STDLIB" = "libstdcxx" ]; then
-  cmake -S "$ROOT_DIR" -B "$TMP_DIR/stdcxx" -G Ninja \
+  cmake -S "$ROOT_DIR" -B "$TMP_DIR/stdcxx" "${GEN_ARGS[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     -DENABLE_STDLIB_HARDENING=ON >/dev/null
@@ -91,7 +96,7 @@ if [ "$STDLIB" != "libcxx" ]; then
 fi
 
 # Case 1: Same build dir transition: EXTENSIVE -> empty CMAKE_CXX_FLAGS must restore FAST.
-cmake -S "$ROOT_DIR" -B "$TMP_DIR/repro" -G Ninja \
+cmake -S "$ROOT_DIR" -B "$TMP_DIR/repro" "${GEN_ARGS[@]}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
   -DENABLE_STDLIB_HARDENING=ON \
@@ -114,7 +119,7 @@ fi
 echo "PASS: libc++ reconfigure transition (EXTENSIVE -> empty CMAKE_CXX_FLAGS) restored FAST"
 
 # Case 2: Config-specific Release EXTENSIVE with -Werror=macro-redefined must preserve EXTENSIVE.
-cmake -S "$ROOT_DIR" -B "$TMP_DIR/release-ext" -G Ninja \
+cmake -S "$ROOT_DIR" -B "$TMP_DIR/release-ext" "${GEN_ARGS[@]}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
   -DENABLE_STDLIB_HARDENING=ON \
@@ -138,7 +143,7 @@ echo "PASS: Ninja Multi-Config MinSizeRel EXTENSIVE preserved with -Werror=macro
 
 # Case 4: Explicit NONE override warns accurately and does not add conflicting FAST macro.
 none_log="$TMP_DIR/none_cfg.log"
-cmake -S "$ROOT_DIR" -B "$TMP_DIR/explicit-none" -G Ninja \
+cmake -S "$ROOT_DIR" -B "$TMP_DIR/explicit-none" "${GEN_ARGS[@]}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
   -DENABLE_STDLIB_HARDENING=ON \

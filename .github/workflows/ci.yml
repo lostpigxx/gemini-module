@@ -20,11 +20,11 @@ env:
   CCACHE_COMPRESS: "1"
 
 jobs:
-  # ── Linux Valkey 9.1.1 (GCC 14): C++ GTest (Normal + ASan + TSan) ───
+  # ── Linux Valkey 9.1.1 (GCC 14): C++ GTest (Normal + ASan + TSan + Hardening) ───
   linux-valkey9-gtest:
     env:
       CCACHE_MAXSIZE: 2G
-    name: Linux (Valkey 9.1.1 / GCC 14, GTest Normal + ASan + TSan)
+    name: Linux (Valkey 9.1.1 / GCC 14, GTest Normal + ASan + TSan + Hardening)
     runs-on: ubuntu-22.04
     container:
       image: valkey/valkey:9.1.1
@@ -35,7 +35,7 @@ jobs:
       - name: Install build & test dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake ninja-build ccache g++ libgtest-dev libssl-dev openssl
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build ccache g++ libgtest-dev libssl-dev openssl python3
           if [ -d /usr/src/gtest ] && [ ! -f /usr/lib/libgtest.a ] && [ ! -f /usr/lib/aarch64-linux-gnu/libgtest.a ] && [ ! -f /usr/lib/x86_64-linux-gnu/libgtest.a ]; then
             cd /usr/src/gtest && cmake . && make -j$(nproc)
             cp lib/*.a /usr/lib/ 2>/dev/null || cp *.a /usr/lib/ 2>/dev/null || true
@@ -83,7 +83,7 @@ jobs:
 
       - name: Build all nine modules and run CTest
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_STDLIB_HARDENING=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target all gemini_tests -j"$(nproc)"
           bash ci/check_so_exports.sh build
           bash ci/run_ctest.sh build
@@ -127,10 +127,52 @@ jobs:
       - name: Build & run bitmap & timeseries AVX2 SIMD GTests
         run: |
           ccache --zero-stats
-          cmake -B build_avx2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -B build_avx2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_STDLIB_HARDENING=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_FLAGS="-mavx2"
           cmake --build build_avx2 --target bitmap_test_binaries timeseries_test_binaries -j$(nproc)
           bash ci/run_ctest.sh build_avx2 -R '^(bitmap_|roaring_bitmap_|ts_)'
+          ccache --show-stats
+
+  # ── Linux Ubuntu 24.04 (Clang): .clang-format, incremental .clang-tidy & All-9 libFuzzer ──
+  linux-static-analysis-and-fuzz:
+    env:
+      CCACHE_MAXSIZE: 2G
+    name: Linux (Ubuntu 24.04 / Clang, Format + Tidy + All-9 libFuzzer)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Clang, static analysis & build dependencies
+        run: |
+          # Keep default Recommends so Ubuntu 24.04 installs the version-matched libclang-rt-*-dev
+          # required by -fsanitize=fuzzer and Clang UBSan __muloti4.
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang clang-format clang-tidy llvm cmake ninja-build ccache libgtest-dev libssl-dev
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-ubuntu24-clang-fuzz-${{ github.sha }}
+          restore-keys: |
+            ccache-ubuntu24-clang-fuzz-
+
+      - name: Run .clang-format and incremental .clang-tidy gate
+        env:
+          DIFF_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          bash ci/check_static_analysis.sh
+
+      - name: Build all 9 modules' libFuzzer targets and run corpus regression + smoke fuzzing
+        env:
+          FUZZ_TIME_SEC: "5"
+        run: |
+          ccache --zero-stats
+          bash ci/run_fuzzers.sh
           ccache --show-stats
 
   # ── Linux Valkey 9.1.1: Integration, RedisBloom Compat, Cluster, Chaos & Soak ──

@@ -19,6 +19,39 @@
 #include <utility>
 #include <vector>
 
+#ifdef GEMINI_ALLOC_BUDGET
+
+// Thread-local allocation budget for raw RMAlloc/RMCalloc/RMRealloc callers
+// (e.g. gemini-bloom creation & fuzzer paths). Note: RmAllocator::allocate and
+// RmSmallVec::reserve call std::abort() on allocation failure, so containers
+// backed by RmAllocator must not run under a tight AllocationBudget.
+struct AllocationBudget {
+  static inline thread_local AllocationBudget* active = nullptr;
+  size_t remaining = SIZE_MAX;
+  bool rejected = false;
+  size_t limit = SIZE_MAX;
+
+  static bool Charge(size_t bytes) {
+    if (!active) return true;
+    if (bytes > active->remaining) {
+      active->rejected = true;
+      return false;
+    }
+    if (active->remaining != SIZE_MAX) {
+      active->remaining -= bytes;
+    }
+    return true;
+  }
+
+  static void Release(size_t bytes) {
+    if (!active || active->remaining == SIZE_MAX) return;
+    const size_t cap = (active->limit < SIZE_MAX) ? active->limit : (SIZE_MAX - 1);
+    active->remaining = (bytes > cap - active->remaining) ? cap : active->remaining + bytes;
+  }
+};
+
+#endif  // GEMINI_ALLOC_BUDGET
+
 #ifdef GEMINI_TESTING
 
 #ifdef __APPLE__
@@ -34,26 +67,79 @@ inline std::atomic<uint64_t>& RMTestAllocCalls() {
 
 inline void* RMAlloc(size_t n) {
   RMTestAllocCalls().fetch_add(1, std::memory_order_relaxed);
-  return std::malloc(n == 0 ? 1 : n);
+  size_t req = (n == 0 ? 1 : n);
+#ifdef GEMINI_ALLOC_BUDGET
+  if (!AllocationBudget::Charge(req)) return nullptr;
+  void* p = std::malloc(req);
+  if (!p) AllocationBudget::Release(req);
+  return p;
+#else
+  return std::malloc(req);
+#endif
 }
 
 inline void* RMCalloc(size_t count, size_t size) {
   RMTestAllocCalls().fetch_add(1, std::memory_order_relaxed);
-  return std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
+  size_t c = (count == 0 ? 1 : count);
+  size_t s = (size == 0 ? 1 : size);
+#ifdef GEMINI_ALLOC_BUDGET
+  if (c > SIZE_MAX / s) {
+    if (AllocationBudget::active) AllocationBudget::active->rejected = true;
+    return nullptr;
+  }
+  size_t bytes = c * s;
+  if (!AllocationBudget::Charge(bytes)) return nullptr;
+  void* p = std::calloc(c, s);
+  if (!p) AllocationBudget::Release(bytes);
+  return p;
+#else
+  return std::calloc(c, s);
+#endif
 }
 
 inline void* RMRealloc(void* p, size_t n) {
   RMTestAllocCalls().fetch_add(1, std::memory_order_relaxed);
-  return std::realloc(p, n == 0 ? 1 : n);
+  size_t req = (n == 0 ? 1 : n);
+#ifdef GEMINI_ALLOC_BUDGET
+  if (!AllocationBudget::Charge(req)) return nullptr;
+  void* next = std::realloc(p, req);
+  if (!next) AllocationBudget::Release(req);
+  return next;
+#else
+  return std::realloc(p, req);
+#endif
 }
 
-inline void* RMReallocSized(void* p, size_t /*old_size*/, size_t new_size) {
+inline void* RMReallocSized(void* p, size_t old_size, size_t new_size) {
+#ifdef GEMINI_ALLOC_BUDGET
+  RMTestAllocCalls().fetch_add(1, std::memory_order_relaxed);
+  size_t req = (new_size == 0 ? 1 : new_size);
+  if (!AllocationBudget::Charge(req)) return nullptr;
+  void* next = std::realloc(p, req);
+  if (!next) {
+    AllocationBudget::Release(req);
+    return nullptr;
+  }
+  if (p) AllocationBudget::Release(old_size);
+  return next;
+#else
+  (void)old_size;
   return RMRealloc(p, new_size);
+#endif
 }
 
 inline void RMFree(void* p) { std::free(p); }
 
-inline void RMFreeSized(void* p, size_t /*n*/) { std::free(p); }
+inline void RMFreeSized(void* p, size_t n) {
+  if (p) {
+#ifdef GEMINI_ALLOC_BUDGET
+    AllocationBudget::Release(n);
+#else
+    (void)n;
+#endif
+    std::free(p);
+  }
+}
 
 inline size_t RMMallocSize(const void* p, size_t fallback) {
   if (!p) return 0;
@@ -86,30 +172,6 @@ extern "C" {
 
 #ifdef GEMINI_ALLOC_BUDGET
 
-struct AllocationBudget {
-  static inline thread_local AllocationBudget* active = nullptr;
-  size_t remaining = SIZE_MAX;
-  bool rejected = false;
-
-  static bool Charge(size_t bytes) {
-    if (!active) return true;
-    if (bytes > active->remaining) {
-      active->rejected = true;
-      return false;
-    }
-    if (active->remaining != SIZE_MAX) {
-      active->remaining -= bytes;
-    }
-    return true;
-  }
-
-  static void Release(size_t bytes) {
-    if (!active || active->remaining == SIZE_MAX) return;
-    active->remaining =
-        (bytes > SIZE_MAX - active->remaining) ? SIZE_MAX : active->remaining + bytes;
-  }
-};
-
 inline void* RMAlloc(size_t n) {
   size_t req = (n == 0 ? 1 : n);
   if (!AllocationBudget::Charge(req)) return nullptr;
@@ -121,7 +183,10 @@ inline void* RMAlloc(size_t n) {
 inline void* RMCalloc(size_t count, size_t size) {
   size_t c = (count == 0 ? 1 : count);
   size_t s = (size == 0 ? 1 : size);
-  if (c > SIZE_MAX / s) return nullptr;
+  if (c > SIZE_MAX / s) {
+    if (AllocationBudget::active) AllocationBudget::active->rejected = true;
+    return nullptr;
+  }
   size_t bytes = c * s;
   if (!AllocationBudget::Charge(bytes)) return nullptr;
   void* p = ValkeyModule_Calloc(c, s);

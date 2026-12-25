@@ -69,3 +69,8 @@ Dockerfile 必须支持纯离线构建（面向无外网的内网环境）。所
 - 本仓库整体仍处于**初期快速迭代的 `unstable` 阶段**，**暂不计划发布任何正式 Release**（不要主动升级 `CMakeLists.txt` 版本号、打 `v*` tag、推动封版或将发版作为默认后续任务，除非用户明确提出）。
 - 变更记录统一追加到 `CHANGELOG.md` 的 `[Unreleased]` 段落，不切分新版本号。
 - **不背负历史版本兼容包袱**：在 `main` 上允许直接进行破坏性改动（命令语义、配置项、内部 RDB/AOF/AUX/RPC 二进制格式等），无需为历史提交或旧版快照保留多版本兼容/升级降级代码（仅保留外部对照所需的兼容边界，例如 `gemini-bloom` 与 RedisBloom 的 `MBbloom--` RDB 互通，以及对齐公开 Redis/Valkey 模块命令语义的部分）。
+
+### 7. 仅支持 Linux（不再构建或测试 macOS）
+
+- 本仓库已完全收敛至 **Linux（x86_64 / ARM64）**，不再维护 macOS 平台的构建、测试、打包或 CI 规则。
+- **禁止执行 macOS 本地构建与测试**：即使当前宿主机是 macOS，也不要在 macOS 宿主机上运行 `cmake` / `ctest` / `clang++` 构建或测试，也不要为 macOS 增加平台特判或兼容代码；所有构建、单测、静态分析、libFuzzer 与集成/Soak 验证统一在 Linux 容器（如 `valkey/valkey:9.1.1`、`gemini-module:valkey9` 或 Ubuntu 24.04 Linux 容器）中完成。

@@ -22,3 +22,11 @@ gemini_add_module(
   RDB_TEST_SOURCES src/rl_type.cc
   BENCH_TARGET rl_bench
 )
+
+gemini_add_fuzzer(
+  NAME ratelimit_codec_fuzzer
+  CORPUS_DIR tests/fuzz/corpus/ratelimit_codec_fuzzer
+  SOURCES
+    tests/fuzz/ratelimit_codec_fuzzer.cc
+    ${RATELIMIT_CORE_SOURCES}
+)

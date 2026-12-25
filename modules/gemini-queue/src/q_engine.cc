@@ -881,7 +881,8 @@ std::vector<DequeuedJob> QueueEngine::Dequeue(uint32_t count, std::string_view w
     job.state = JobState::kActive;
     job.attempts++;
     if (next_lease_id_ == 0) next_lease_id_ = lease_seed;
-    job.lease_id = ++next_lease_id_;
+    if (++next_lease_id_ == 0) next_lease_id_ = 1;
+    job.lease_id = next_lease_id_;
     int64_t ttl = lease_ttl_override_ms > 0
                       ? lease_ttl_override_ms
                       : (job.lease_ttl_ms > 0 ? job.lease_ttl_ms : limits.default_lease_ttl_ms);
