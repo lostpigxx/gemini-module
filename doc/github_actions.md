@@ -72,6 +72,8 @@ CI_MODE=smoke SKIP_BUILD=1 EXPECTED_SERVER="Valkey server v=9.1.1 " bash ci/run_
 
 ## 3. Release 流水线详解（`.github/workflows/release.yml`）
 
+> **当前状态**：仓库目前处于**初期迭代的 `unstable` 阶段，暂不计划发布任何 Release**。本流水线仅作为预留基础设施保留（按需使用 `workflow_dispatch` 演练），待项目进入稳定阶段后再启用正式打标发版。
+
 - **触发方式**：确保根目录 `CMakeLists.txt` 的 `project(gemini_modules VERSION X.Y.Z ...)` 与 tag 一致后推送 `v*` 标签：
   ```bash
   git tag -a v1.5.0 -m "Release v1.5.0: ..."

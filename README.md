@@ -1,5 +1,7 @@
 # gemini-module
 
+> **Status: Early Iteration / Unstable (No Releases Planned Yet)** — The repository is under active early-stage iteration on `main`. Commands, configuration keys, and internal RDB/AOF/AUX/RPC binary formats may change incompatibly between commits without legacy upgrade shims. Always run the same commit build across all nodes in a replication or cluster deployment.
+>
 > **Target: Valkey 9.1+** (`9.1.1+`) · C++20 · [Changelog](CHANGELOG.md) · *(Need Redis 7 support? See archive branch `archive/redis7-valkey9`)*
 
 A collection of nine native **Valkey 9.1+** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`), a Native Delayed / Priority / DAG Task Queue (`gemini-queue`), and conflict-free replicated data types for multi-active deployments (`gemini-crdt`). Every `.so` uses the official Valkey 9.1 `valkeymodule.h` (`ValkeyModule_OnLoad`) and supports Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`).
