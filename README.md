@@ -193,6 +193,8 @@ redis-cli G.NEIGHBORS mem:u1 alice DIR OUT AT 1500
 
 ## Testing & CI
 
+See the [AI contribution guidelines](AGENTS.md) and [maintainability baseline](doc/maintainability.md) for the incremental C++ and Rust checks.
+
 ```bash
 # Unit tests (Google Test; pass -DGTest_DIR=... to cmake if GTest is in a non-standard path)
 cmake --build build --target gemini_tests --parallel
