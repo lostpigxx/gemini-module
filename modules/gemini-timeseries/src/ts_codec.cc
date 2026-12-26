@@ -103,10 +103,9 @@ bool DeserializeBucketAccumulator(gemini::BinReader* br, BucketAccumulator* b) {
   if (!br->ReadI64(&b->bucket_start) || !br->ReadI64(&b->bucket_end) || !br->ReadI64(&b->first_ts) ||
       !br->ReadI64(&b->last_ts) || !br->ReadDouble(&b->first_val) || !br->ReadDouble(&b->last_val) ||
       !br->ReadDouble(&b->min_val) || !br->ReadDouble(&b->max_val) || !br->ReadDouble(&b->sum) ||
-      !br->ReadDouble(&b->mean) || !br->ReadDouble(&b->m2) || !br->ReadDouble(&b->m2_scale) ||
-      !(b->m2_scale >= 1.0) || !std::isfinite(b->m2_scale) || !br->ReadDouble(&b->twa_area) ||
-      !br->ReadI64(&b->twa_start_ts) || !br->ReadI64(&b->twa_end_ts) || !br->ReadU64(&b->count) ||
-      !br->ReadU8(&has_nan)) {
+      !br->ReadDouble(&b->mean) || !br->ReadDouble(&b->m2) || !br->ReadDouble(&b->m2_scale) || !(b->m2_scale >= 1.0) ||
+      !std::isfinite(b->m2_scale) || !br->ReadDouble(&b->twa_area) || !br->ReadI64(&b->twa_start_ts) ||
+      !br->ReadI64(&b->twa_end_ts) || !br->ReadU64(&b->count) || !br->ReadU8(&has_nan)) {
     return false;
   }
   b->has_nan = (has_nan != 0);
@@ -401,9 +400,9 @@ bool ApplyTimeSeriesAofChunk(const uint8_t* data, size_t len, TimeSeries** ts_pt
     TimeSeriesOptions opts;
     uint8_t enc_u8 = 0, dup_u8 = 0, has_src = 0, more = 0;
     std::string source_key;
-    if (!br.ReadU64(&opts.retention_ms) || !br.ReadU32(&opts.chunk_size_bytes) ||
-        !br.ReadU8(&enc_u8) || !br.ReadU8(&dup_u8) || !br.ReadU64(&opts.ignore_max_time_diff) ||
-        !br.ReadDouble(&opts.ignore_max_val_diff) || !br.ReadU8(&has_src) || has_src > 1) {
+    if (!br.ReadU64(&opts.retention_ms) || !br.ReadU32(&opts.chunk_size_bytes) || !br.ReadU8(&enc_u8) ||
+        !br.ReadU8(&dup_u8) || !br.ReadU64(&opts.ignore_max_time_diff) || !br.ReadDouble(&opts.ignore_max_val_diff) ||
+        !br.ReadU8(&has_src) || has_src > 1) {
       return false;
     }
     const bool has_source_key = (has_src != 0);

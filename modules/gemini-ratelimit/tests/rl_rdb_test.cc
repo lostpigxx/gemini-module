@@ -170,9 +170,8 @@ TEST_F(RateLimitRdbTest, MemoryUsageStaysConsistentAcrossLeaseMutationsAndClone)
   const size_t base_mem = lim.MemoryUsage();
   for (int i = 0; i < 32; ++i) {
     AcquireResult res;
-    ASSERT_EQ(lim.Acquire({{r1_name, 1}, {r2_name, 10}},
-                          "lease_long_identifier_exceeding_sso_" + std::to_string(i), 60000, 1000, false,
-                          LimiterLimits{}, &res),
+    ASSERT_EQ(lim.Acquire({{r1_name, 1}, {r2_name, 10}}, "lease_long_identifier_exceeding_sso_" + std::to_string(i),
+                          60000, 1000, false, LimiterLimits{}, &res),
               RlErr::kOk);
     ASSERT_TRUE(res.allowed);
   }

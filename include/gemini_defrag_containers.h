@@ -38,11 +38,12 @@ struct IsTriviallyRelocatable<std::pair<A, B>>
     : std::bool_constant<IsTriviallyRelocatable<std::remove_cv_t<A>>::value &&
                          IsTriviallyRelocatable<std::remove_cv_t<B>>::value> {};
 
-#define GEMINI_TRIVIALLY_RELOCATABLE(Type) \
-  namespace gemini {                       \
-  template <>                              \
+#define GEMINI_TRIVIALLY_RELOCATABLE(Type)                 \
+  namespace gemini {                                       \
+  template <>                                              \
   struct IsTriviallyRelocatable<Type> : std::true_type {}; \
-  } static_assert(true)
+  }                                                        \
+  static_assert(true)
 
 template <typename T>
 concept HasDefragMethod = requires(T& obj, DefragAllocFn fn, void* ctx) {
@@ -102,9 +103,7 @@ class DefragString {
 
   explicit DefragString(const std::string& s) : DefragString() { assign(s.data(), s.size()); }
 
-  DefragString(size_t n, char ch) : DefragString() {
-    resize(n, ch);
-  }
+  DefragString(size_t n, char ch) : DefragString() { resize(n, ch); }
 
   DefragString(const DefragString& o) : DefragString() { assign(o.data(), o.size()); }
 
@@ -331,12 +330,8 @@ class DefragString {
   friend std::strong_ordering operator<=>(const DefragString& a, const DefragString& b) noexcept {
     return a.View() <=> b.View();
   }
-  friend std::strong_ordering operator<=>(const DefragString& a, std::string_view b) noexcept {
-    return a.View() <=> b;
-  }
-  friend std::strong_ordering operator<=>(std::string_view a, const DefragString& b) noexcept {
-    return a <=> b.View();
-  }
+  friend std::strong_ordering operator<=>(const DefragString& a, std::string_view b) noexcept { return a.View() <=> b; }
+  friend std::strong_ordering operator<=>(std::string_view a, const DefragString& b) noexcept { return a <=> b.View(); }
   friend std::strong_ordering operator<=>(const DefragString& a, const std::string& b) noexcept {
     return a.View() <=> std::string_view(b);
   }
@@ -631,8 +626,7 @@ class DefragVector {
   }
 
   void DefragBuffer(DefragAllocFn fn, void* ctx) noexcept {
-    static_assert(IsTriviallyRelocatable<T>::value,
-                  "DefragVector::Defrag requires trivially relocatable element type");
+    static_assert(IsTriviallyRelocatable<T>::value, "DefragVector::Defrag requires trivially relocatable element type");
     if (data_ && fn) {
       if (void* np = fn(ctx, data_)) {
         data_ = static_cast<T*>(np);
@@ -641,8 +635,7 @@ class DefragVector {
   }
 
   void Defrag(DefragAllocFn fn, void* ctx) noexcept {
-    static_assert(IsTriviallyRelocatable<T>::value,
-                  "DefragVector::Defrag requires trivially relocatable element type");
+    static_assert(IsTriviallyRelocatable<T>::value, "DefragVector::Defrag requires trivially relocatable element type");
     if (!fn) return;
     if constexpr (NeedsDefrag<T>::value) {
       for (size_t i = 0; i < size_; ++i) DefragIfSupported(data_[i], fn, ctx);
@@ -650,9 +643,7 @@ class DefragVector {
     DefragBuffer(fn, ctx);
   }
 
-  bool operator==(const DefragVector& o) const {
-    return size_ == o.size_ && std::equal(begin(), end(), o.begin());
-  }
+  bool operator==(const DefragVector& o) const { return size_ == o.size_ && std::equal(begin(), end(), o.begin()); }
   bool operator!=(const DefragVector& o) const { return !(*this == o); }
 
  private:
@@ -978,9 +969,8 @@ class DefragHashMap {
     return iterator(this, idx + 1);
   }
 
-  template <typename KeyLike,
-            typename = std::enable_if_t<!std::is_same_v<std::decay_t<KeyLike>, iterator> &&
-                                        !std::is_same_v<std::decay_t<KeyLike>, const_iterator>>>
+  template <typename KeyLike, typename = std::enable_if_t<!std::is_same_v<std::decay_t<KeyLike>, iterator> &&
+                                                          !std::is_same_v<std::decay_t<KeyLike>, const_iterator>>>
   size_t erase(const KeyLike& key) noexcept {
     auto it = find(key);
     if (it == end()) return 0;
@@ -1959,16 +1949,15 @@ class DefragBTreeMap {
   V& operator[](const K& key) { return try_emplace(key).first->second; }
   V& operator[](K&& key) { return try_emplace(std::move(key)).first->second; }
 
-  template <typename KeyLike,
-            typename = std::enable_if_t<!std::is_same_v<std::decay_t<KeyLike>, iterator> &&
-                                        !std::is_same_v<std::decay_t<KeyLike>, const_iterator>>>
+  template <typename KeyLike, typename = std::enable_if_t<!std::is_same_v<std::decay_t<KeyLike>, iterator> &&
+                                                          !std::is_same_v<std::decay_t<KeyLike>, const_iterator>>>
   size_t erase(const KeyLike& key) {
     if (!root_) return 0;
     // Materialize a local key copy if `key` might alias an entry stored inside a B-Tree node
     // that MergeChildren() can shift or free during top-down descent.
     bool erased = false;
     if constexpr (std::is_same_v<std::decay_t<KeyLike>, K>) {
-      K owned_key(key);
+      K owned_key(key);  // NOLINT(performance-unnecessary-copy-initialization)
       erased = EraseFromNode(root_, owned_key);
     } else if constexpr (std::is_same_v<K, DefragString> && std::is_convertible_v<const KeyLike&, std::string_view>) {
       DefragString owned_key{std::string_view(key)};
@@ -2262,9 +2251,7 @@ namespace std {
 
 template <>
 struct hash<gemini::DefragString> {
-  size_t operator()(const gemini::DefragString& s) const noexcept {
-    return std::hash<std::string_view>{}(s.View());
-  }
+  size_t operator()(const gemini::DefragString& s) const noexcept { return std::hash<std::string_view>{}(s.View()); }
 };
 
 }  // namespace std

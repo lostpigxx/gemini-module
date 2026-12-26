@@ -196,7 +196,9 @@ void AdvanceSlidingWindow(const RuleConfig& cfg, const RuleState& st, int64_t no
   }
 }
 
-size_t HeapBytes(const RmString& s) { return s.HeapBytes(); }
+size_t HeapBytes(const RmString& s) {
+  return s.HeapBytes();
+}
 
 }  // namespace
 
@@ -278,8 +280,8 @@ RlErr QuotaLimiter::PrepareUpdate(Rule* rule, const RuleConfig& cfg, int64_t now
   return RlErr::kOk;
 }
 
-RlErr QuotaLimiter::SetRule(const RuleConfig& cfg, uint32_t max_rules, int64_t now_ms,
-                            bool* changed, uint64_t* evicted_out) {
+RlErr QuotaLimiter::SetRule(const RuleConfig& cfg, uint32_t max_rules, int64_t now_ms, bool* changed,
+                            uint64_t* evicted_out) {
   if (evicted_out) *evicted_out = 0;
   if (changed) *changed = false;
   RlErr err = ValidateRuleConfig(cfg);
@@ -877,9 +879,8 @@ RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std
   reservations.reserve(items.size());
   for (size_t i = 0; i < items.size(); ++i) {
     const Rule& rule = rules_[static_cast<size_t>(item_indices[i])];
-    auto entry = std::find_if(entries.begin(), entries.end(), [&](const LeaseRuleEntry& e) {
-      return e.rule_name == rule.config.name;
-    });
+    auto entry = std::find_if(entries.begin(), entries.end(),
+                              [&](const LeaseRuleEntry& e) { return e.rule_name == rule.config.name; });
     // Every settled rule must have a surviving reservation on the lease, even if its cost is zero.
     if (entry == entries.end()) return RlErr::kUnreservedRule;
     const int64_t reserved = entry->reserved_cost;
@@ -887,8 +888,8 @@ RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std
     const auto delta = mode == SettleMode::kActual ? items[i].value - reserved : items[i].value;
     if (rule.config.type == RuleType::kGcra && delta > 0) {
       const GcraClock clock(rule, now_ms);
-      if (!FitsMicros(now_ms) ||
-          clock.base + delta * clock.interval > static_cast<__int128>(std::numeric_limits<int64_t>::max()) * clock.limit) {
+      if (!FitsMicros(now_ms) || clock.base + delta * clock.interval >
+                                     static_cast<__int128>(std::numeric_limits<int64_t>::max()) * clock.limit) {
         return RlErr::kInvalidArg;
       }
     }

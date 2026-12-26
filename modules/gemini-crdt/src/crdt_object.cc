@@ -325,7 +325,9 @@ void RemapCounter(CounterState* c, const std::vector<uint32_t>& wmap) {
   c->bases = std::move(new_bases);
 }
 
-size_t StringMem(const RmString& s) { return s.HeapBytes(); }
+size_t StringMem(const RmString& s) {
+  return s.HeapBytes();
+}
 
 }  // namespace
 
@@ -399,8 +401,8 @@ void WriterTable::Clear() {
 }
 
 size_t WriterTable::MemoryUsage() const {
-  size_t n = sizeof(*this) + sites_.HeapBytes() + writers_.HeapBytes() + site_index_.HeapBytes() +
-             writer_index_.HeapBytes();
+  size_t n =
+      sizeof(*this) + sites_.HeapBytes() + writers_.HeapBytes() + site_index_.HeapBytes() + writer_index_.HeapBytes();
   for (const auto& s : sites_) n += StringMem(s);
   for (const auto& [k, v] : site_index_) {
     (void)v;

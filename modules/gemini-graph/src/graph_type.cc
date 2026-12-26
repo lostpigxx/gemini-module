@@ -124,8 +124,8 @@ int DefragGraph(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* /*key*/, void** 
   auto* g = static_cast<Graph*>(*value);
 
   uint64_t cursor = 0;
-  const bool can_yield = (ctx && ValkeyModule_DefragShouldStop && ValkeyModule_DefragCursorGet &&
-                          ValkeyModule_DefragCursorSet);
+  const bool can_yield =
+      (ctx && ValkeyModule_DefragShouldStop && ValkeyModule_DefragCursorGet && ValkeyModule_DefragCursorSet);
   if (can_yield) {
     unsigned long raw_cursor = 0;
     if (ValkeyModule_DefragCursorGet(ctx, &raw_cursor) == VALKEYMODULE_OK) {

@@ -42,8 +42,8 @@ class QuotaLimiter {
 
   static RlErr ValidateRuleConfig(const RuleConfig& cfg);
 
-  RlErr SetRule(const RuleConfig& cfg, uint32_t max_rules = kDefaultMaxRulesPerKey,
-                int64_t now_ms = 0, bool* changed = nullptr, uint64_t* evicted_out = nullptr);
+  RlErr SetRule(const RuleConfig& cfg, uint32_t max_rules = kDefaultMaxRulesPerKey, int64_t now_ms = 0,
+                bool* changed = nullptr, uint64_t* evicted_out = nullptr);
   RlErr DeleteRule(std::string_view name);
   RlErr Reset(std::string_view rule_name, int64_t now_ms, bool* changed = nullptr);
 

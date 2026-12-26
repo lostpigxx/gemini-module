@@ -161,8 +161,7 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
   size_t remaining = r.Remaining();
   if (static_cast<size_t>(job_count) > remaining / kMinEncodedJobBytes) return QErr::kCorruptStream;
   if (static_cast<size_t>(dedup_count) > remaining / kMinEncodedDedupBytes) return QErr::kCorruptStream;
-  if (static_cast<size_t>(job_count) * kMinEncodedJobBytes +
-          static_cast<size_t>(dedup_count) * kMinEncodedDedupBytes >
+  if (static_cast<size_t>(job_count) * kMinEncodedJobBytes + static_cast<size_t>(dedup_count) * kMinEncodedDedupBytes >
       remaining) {
     return QErr::kCorruptStream;
   }
