@@ -691,6 +691,14 @@ void RemoveDocFromIndices(IndexEntry& entry,
   }
 }
 
+// A finite FLOAT64 input can overflow the stored FP32 representation. Reject
+// such PQ vectors before staging so every persisted warmup slot is loadable.
+static bool DecodeIndexVector(const std::string& blob, const VectorFieldParams& vp, std::vector<float>& vec) {
+  if (!DecodeVectorBlob(blob, vp.dim, vp.data_type, vec)) return false;
+  return vp.quantization != VectorQuantization::kPq ||
+         std::all_of(vec.begin(), vec.end(), [](float v) { return std::isfinite(v); });
+}
+
 static void AddVectorDocLocked(IndexEntry& entry, const std::string& fname, const VectorFieldParams& vp,
                                const std::string& doc_id, const float* data) {
   auto& vidx = entry.vector_indices.GetOrCreate(fname, vp);
@@ -736,8 +744,7 @@ void AddDocToIndicesInternal(
         continue;
       }
       std::vector<float> vec;
-      if (DecodeVectorBlob(fval, fspec->vector_params.dim,
-                           fspec->vector_params.data_type, vec)) {
+      if (DecodeIndexVector(fval, fspec->vector_params, vec)) {
         AddVectorDocLocked(entry, fname, fspec->vector_params, doc_id, vec.data());
       } else if (entry.stats) {
         entry.stats->vector_errors.fetch_add(1, std::memory_order_relaxed);
@@ -986,7 +993,7 @@ void MaybeDispatchPqTrainLocked(IndexEntry& entry, const std::string& field_name
   }
 
   auto snap = vidx.BeginAsyncPqTrain();
-  if (snap.doc_ids.empty()) return;
+  if (!snap.vectors) return;
 
   std::string idx_name = entry.spec.name;
   uint64_t gen = entry.generation;

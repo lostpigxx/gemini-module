@@ -58,33 +58,6 @@ std::vector<std::pair<std::string, size_t>> HnswIndex::CollectLiveDocSlots() con
   return out;
 }
 
-gemini_search::PqTrainSnapshot HnswIndex::BeginAsyncPqTrain() {
-  if (!IsPq()) return {};
-  return pq_storage_.BeginAsyncTrain(CollectLiveDocSlots());
-}
-
-bool HnswIndex::CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& outcome) {
-  if (!IsPq()) return false;
-  return pq_storage_.CommitAsyncTrain(outcome, CollectLiveDocSlots());
-}
-
-bool HnswIndex::TrainPqSync() {
-  if (!IsPq()) return false;
-  return pq_storage_.TrainSync(CollectLiveDocSlots());
-}
-
-std::string HnswIndex::SerializePqCodebook() const {
-  if (!IsPq() || !pq_storage_.IsTrained()) return {};
-  std::string out;
-  pq_storage_.SerializeCodebookIfTrained(out);
-  return out;
-}
-
-bool HnswIndex::InstallPqCodebook(const char* data, size_t len) {
-  if (!IsPq()) return false;
-  return pq_storage_.InstallCodebook(data, len);
-}
-
 int HnswIndex::RandomLevel(const std::string& doc_id) const {
   auto seed = static_cast<unsigned>(std::hash<std::string>{}(doc_id));
   std::mt19937 rng(seed);

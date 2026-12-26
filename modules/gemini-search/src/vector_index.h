@@ -126,16 +126,24 @@ class VectorIndexBase {
   virtual size_t MemoryBytes() const = 0;
   virtual void Clear() = 0;
 
-  // Product Quantization (PQ) lifecycle hooks (no-op for non-PQ indices).
-  virtual bool IsPq() const { return false; }
-  virtual gemini_search::PqState PqTrainingState() const { return gemini_search::PqState::kWarmup; }
-  virtual bool ReadyForPqTrain() const { return false; }
-  virtual void SetPqAutoTrainSync(bool /*sync*/) {}
-  virtual gemini_search::PqTrainSnapshot BeginAsyncPqTrain() { return {}; }
-  virtual bool CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& /*outcome*/) { return false; }
-  virtual bool TrainPqSync() { return false; }
-  virtual std::string SerializePqCodebook() const { return {}; }
-  virtual bool InstallPqCodebook(const char* /*data*/, size_t /*len*/) { return false; }
+  // Both algorithms share training and recovery. Only the mapping of
+  // document IDs to live slots differs between FLAT and HNSW.
+  virtual bool IsPq() const = 0;
+  gemini_search::PqState PqTrainingState() const { return pq_storage_.State(); }
+  bool ReadyForPqTrain() const { return IsPq() && pq_storage_.ReadyToTrain(Size()); }
+  void SetPqAutoTrainSync(bool sync) { pq_auto_train_sync_ = sync; }
+  gemini_search::PqTrainSnapshot BeginAsyncPqTrain();
+  bool CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& outcome);
+  bool TrainPqSync();
+  std::string SerializePqCodebook() const;
+  bool InstallPqCodebook(const char* data, size_t len);
+  std::span<const float> PqFrozenSamples() const { return pq_storage_.FrozenSamples(); }
+  bool RestorePqSamples(const char* data, size_t len) { return IsPq() && pq_storage_.RestoreFrozenSamples(data, len); }
+
+ protected:
+  virtual std::vector<std::pair<std::string, size_t>> CollectLiveDocSlots() const = 0;
+  bool pq_auto_train_sync_ = true;
+  gemini_search::PqVectorStorage pq_storage_;
 };
 
 class FlatVectorIndex : public VectorIndexBase {
@@ -144,7 +152,6 @@ class FlatVectorIndex : public VectorIndexBase {
   VectorQuantization quantization_;
   VectorRerankType rerank_;
   size_t bq_oversample_;
-  bool pq_auto_train_sync_ = true;
   gemini_search::RmVector<float> data_;
   gemini_search::RmVector<uint8_t> sq8_data_;
   gemini_search::RmVector<Sq8Meta> sq8_meta_;
@@ -154,7 +161,6 @@ class FlatVectorIndex : public VectorIndexBase {
   size_t rabitq_words_ = 0;
   gemini_search::RmVector<uint64_t> rabitq_data_;
   gemini_search::RmVector<RabitqMeta> rabitq_meta_;
-  gemini_search::PqVectorStorage pq_storage_;
   gemini_search::RmVector<std::string> ids_;
   gemini_search::RmUnorderedMap<std::string, size_t> id_to_idx_;
 
@@ -168,7 +174,7 @@ class FlatVectorIndex : public VectorIndexBase {
   void StoreRerankSlot(size_t idx, bool is_new, const float* data);
   void MoveRerankSlot(size_t dst, size_t src);
   void PopRerankSlot(size_t new_size);
-  std::vector<std::pair<std::string, size_t>> CollectLiveDocSlots() const;
+  std::vector<std::pair<std::string, size_t>> CollectLiveDocSlots() const override;
   std::vector<KnnResult> KnnQueryPq(const float* query, size_t k, size_t oversample,
                                     const std::vector<std::string>* candidates = nullptr) const;
   std::vector<KnnResult> KnnQueryCoarseRerank(const float* query, size_t k, size_t oversample) const;
@@ -198,14 +204,6 @@ class FlatVectorIndex : public VectorIndexBase {
   void Clear() override;
 
   bool IsPq() const override { return quantization_ == VectorQuantization::kPq; }
-  gemini_search::PqState PqTrainingState() const override { return pq_storage_.State(); }
-  bool ReadyForPqTrain() const override { return IsPq() && pq_storage_.ReadyToTrain(ids_.size()); }
-  void SetPqAutoTrainSync(bool sync) override { pq_auto_train_sync_ = sync; }
-  gemini_search::PqTrainSnapshot BeginAsyncPqTrain() override;
-  bool CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& outcome) override;
-  bool TrainPqSync() override;
-  std::string SerializePqCodebook() const override;
-  bool InstallPqCodebook(const char* data, size_t len) override;
 };
 
 class VectorFieldIndices {

@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -97,8 +99,8 @@ struct PqTrainSnapshot {
   PqParams params;
   uint64_t snapshot_seq = 0;
   uint64_t train_epoch = 0;
-  std::vector<std::string> doc_ids;  // sorted ascending by doc_id
-  std::vector<float> vectors;        // doc_ids.size() * dim
+  std::vector<std::string> doc_ids;                   // sorted ascending by doc_id
+  std::shared_ptr<const std::vector<float>> vectors;  // Frozen rows shared with AUX until commit.
 };
 
 struct PqTrainOutcome {
@@ -214,7 +216,8 @@ class PqVectorStorage {
 
   // Check if warmup has reached train_size and not yet training/trained.
   bool ReadyToTrain(size_t live_count) const {
-    return state_ == PqState::kWarmup && live_count >= params_.train_size && usable_samples_ >= params_.train_size;
+    return state_ == PqState::kWarmup &&
+           (frozen_ || (live_count >= params_.train_size && usable_samples_ >= params_.train_size));
   }
 
   // Export deterministic sorted-by-doc_id snapshot and transition kWarmup -> kTraining.
@@ -227,7 +230,15 @@ class PqVectorStorage {
   // Synchronous train directly from live staging vectors (used in standalone pure-core tests).
   bool TrainSync(const std::vector<std::pair<std::string, size_t>>& live_docs);
 
-  // Install an already-trained codebook (e.g. restored from RDB AUX for FlatVectorIndex).
+  // AUX saves only the immutable sample. Resumed jobs re-encode all current
+  // slots because document membership and writes may have changed since SAVE.
+  std::span<const float> FrozenSamples() const {
+    return frozen_ ? std::span<const float>(*frozen_) : std::span<const float>();
+  }
+  bool RestoreFrozenSamples(const char* data, size_t len);
+
+  // A replayed codebook supersedes pending training and encodes live FP32
+  // slots. Invalid input leaves the current storage and training job intact.
   bool InstallCodebook(const char* data, size_t len);
 
   size_t MemoryBytes() const;
@@ -244,6 +255,7 @@ class PqVectorStorage {
   PqState state_ = PqState::kWarmup;
   void SetSlotSequence(size_t slot, uint64_t seq);
   void RecordWrite(size_t slot);
+  std::shared_ptr<const std::vector<float>> frozen_;
   size_t usable_samples_ = 0;
   uint64_t write_seq_ = 0;
   uint64_t train_epoch_ = 0;

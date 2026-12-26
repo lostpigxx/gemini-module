@@ -1182,8 +1182,11 @@ PqTrainOutcome PqCodebook::RunBackgroundTrain(const PqTrainSnapshot& snap, size_
   out.snapshot_seq = snap.snapshot_seq;
   out.train_epoch = snap.train_epoch;
 
+  if (!snap.params.Valid() || !snap.vectors || snap.vectors->size() % snap.params.dim != 0) return out;
+  const size_t samples = snap.vectors->size() / snap.params.dim;
+  if (!snap.doc_ids.empty() && snap.doc_ids.size() != samples) return out;
   PqCodebook cb(snap.params);
-  if (!cb.TrainDeterministic(snap.vectors.data(), snap.doc_ids.size(), max_iters)) {
+  if (!cb.TrainDeterministic(snap.vectors->data(), samples, max_iters)) {
     return out;
   }
   cb.Serialize(out.serialized_codebook);
@@ -1194,7 +1197,7 @@ PqTrainOutcome PqCodebook::RunBackgroundTrain(const PqTrainSnapshot& snap, size_
   for (size_t i = 0; i < snap.doc_ids.size(); ++i) {
     PqPreEncodedEntry entry;
     entry.code.resize(cbytes);
-    cb.Encode(snap.vectors.data() + i * dim, entry.code.data(), &entry.cos_inv_norm);
+    cb.Encode(snap.vectors->data() + i * dim, entry.code.data(), &entry.cos_inv_norm);
     out.pre_encoded.emplace(snap.doc_ids[i], std::move(entry));
   }
   out.ok = true;
@@ -1212,6 +1215,7 @@ PqVectorStorage::PqVectorStorage(const PqParams& params) {
 void PqVectorStorage::Configure(const PqParams& params) {
   params_ = params;
   state_ = PqState::kWarmup;
+  frozen_.reset();
   usable_samples_ = 0;
   write_seq_ = 0;
   train_epoch_ = NextPqTrainEpoch();
@@ -1224,6 +1228,7 @@ void PqVectorStorage::Configure(const PqParams& params) {
 
 void PqVectorStorage::Clear() {
   state_ = PqState::kWarmup;
+  frozen_.reset();
   usable_samples_ = 0;
   write_seq_ = 0;
   train_epoch_ = NextPqTrainEpoch();
@@ -1236,16 +1241,13 @@ void PqVectorStorage::Clear() {
 
 void PqVectorStorage::ClearSlotsKeepCodebook() {
   usable_samples_ = 0;
-  write_seq_ = 0;
   if (IsTrained()) {
     RmVector<uint8_t>().swap(codes_);
     RmVector<uint16_t>().swap(cos_inv_norms_);
     return;
   }
-  if (state_ == PqState::kTraining) {
-    state_ = PqState::kWarmup;
-    train_epoch_ = NextPqTrainEpoch();
-  }
+  // An empty live set does not invalidate the frozen sample. Preserve the
+  // sequence so reinserting an ID cannot reuse its pre-deletion code.
   RmVector<float>().swap(staging_vectors_);
   RmVector<uint64_t>().swap(slot_write_seq_);
 }
@@ -1338,6 +1340,7 @@ void PqVectorStorage::BeginCompactedFrom(const PqVectorStorage& src, size_t new_
   params_ = src.params_;
   state_ = src.state_;
   usable_samples_ = 0;
+  frozen_ = src.frozen_;
   write_seq_ = src.write_seq_;
   train_epoch_ = src.train_epoch_;
   codebook_ = src.codebook_;
@@ -1412,6 +1415,10 @@ void PqVectorStorage::PrefetchSlot(size_t slot) const {
 
 PqTrainSnapshot PqVectorStorage::BeginAsyncTrain(const std::vector<std::pair<std::string, size_t>>& live_docs) {
   if (state_ != PqState::kWarmup) return {};
+  if (frozen_) {
+    state_ = PqState::kTraining;
+    return {params_, 0, train_epoch_, {}, frozen_};
+  }
   std::vector<std::pair<std::string, size_t>> sorted;
   sorted.reserve(live_docs.size());
   for (const auto& doc : live_docs) {
@@ -1426,11 +1433,13 @@ PqTrainSnapshot PqVectorStorage::BeginAsyncTrain(const std::vector<std::pair<std
   snap.snapshot_seq = write_seq_;
   snap.train_epoch = train_epoch_;
   snap.doc_ids.reserve(sorted.size());
-  snap.vectors.resize(sorted.size() * params_.dim);
+  auto samples = std::make_shared<std::vector<float>>(sorted.size() * params_.dim);
   for (size_t i = 0; i < sorted.size(); ++i) {
     snap.doc_ids.push_back(sorted[i].first);
-    std::memcpy(snap.vectors.data() + i * params_.dim, StagingVector(sorted[i].second), params_.dim * sizeof(float));
+    std::memcpy(samples->data() + i * params_.dim, StagingVector(sorted[i].second), params_.dim * sizeof(float));
   }
+  frozen_ = std::move(samples);
+  snap.vectors = frozen_;
   state_ = PqState::kTraining;
   return snap;
 }
@@ -1440,6 +1449,7 @@ bool PqVectorStorage::CommitAsyncTrain(const PqTrainOutcome& outcome,
   if (outcome.train_epoch != train_epoch_ || state_ != PqState::kTraining) {
     return false;
   }
+  frozen_.reset();
   if (!outcome.ok) {
     state_ = PqState::kWarmup;
     train_epoch_ = NextPqTrainEpoch();
@@ -1484,22 +1494,45 @@ bool PqVectorStorage::CommitAsyncTrain(const PqTrainOutcome& outcome,
 }
 
 bool PqVectorStorage::TrainSync(const std::vector<std::pair<std::string, size_t>>& live_docs) {
-  if (state_ != PqState::kWarmup || live_docs.size() < params_.NumCentroids()) return false;
   auto snap = BeginAsyncTrain(live_docs);
-  if (snap.doc_ids.empty()) return false;
+  if (!snap.vectors) return false;
   auto outcome = PqCodebook::RunBackgroundTrain(snap);
   return CommitAsyncTrain(outcome, live_docs);
 }
 
+bool PqVectorStorage::RestoreFrozenSamples(const char* data, size_t len) {
+  if (state_ != PqState::kWarmup || frozen_ || !params_.Valid() ||
+      len != params_.train_size * params_.dim * sizeof(float))
+    return false;
+  auto samples = std::make_shared<std::vector<float>>(len / sizeof(float));
+  std::memcpy(samples->data(), data, len);
+  if (!AllFinite(samples->data(), samples->size())) return false;
+  frozen_ = std::move(samples);
+  return true;
+}
+
 bool PqVectorStorage::InstallCodebook(const char* data, size_t len) {
+  if (IsTrained()) {
+    std::string current;
+    codebook_.Serialize(current);
+    return current.size() == len && std::memcmp(current.data(), data, len) == 0;
+  }
   PqCodebook cb(params_);
   size_t pos = 0;
   if (!cb.Deserialize(data, len, pos) || pos != len || !cb.IsTrained()) return false;
+  const size_t slots = slot_write_seq_.size();
+  RmVector<uint8_t> codes(slots * params_.CodeBytes());
+  RmVector<uint16_t> norms;
+  if (params_.metric == DistanceMetric::kCosine) norms.resize(slots);
+  for (size_t slot = 0; slot < slots; ++slot) {
+    cb.Encode(StagingVector(slot), codes.data() + slot * params_.CodeBytes(), norms.empty() ? nullptr : &norms[slot]);
+  }
   codebook_ = std::move(cb);
+  codes_.swap(codes);
+  cos_inv_norms_.swap(norms);
+  frozen_.reset();
   RmVector<float>().swap(staging_vectors_);
   RmVector<uint64_t>().swap(slot_write_seq_);
-  RmVector<uint8_t>().swap(codes_);
-  RmVector<uint16_t>().swap(cos_inv_norms_);
   state_ = PqState::kTrained;
   train_epoch_ = NextPqTrainEpoch();
   return true;
@@ -1509,7 +1542,7 @@ size_t PqVectorStorage::MemoryBytes() const {
   if (IsTrained()) {
     return codebook_.MemoryBytes() + codes_.capacity() * sizeof(uint8_t) + cos_inv_norms_.capacity() * sizeof(uint16_t);
   }
-  return codebook_.MemoryBytes() + staging_vectors_.capacity() * sizeof(float) +
+  return codebook_.MemoryBytes() + FrozenSamples().size_bytes() + staging_vectors_.capacity() * sizeof(float) +
          slot_write_seq_.capacity() * sizeof(uint64_t);
 }
 

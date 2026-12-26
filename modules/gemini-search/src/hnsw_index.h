@@ -39,14 +39,6 @@ class HnswIndex : public VectorIndexBase {
   void Clear() override;
 
   bool IsPq() const override { return quantization_ == VectorQuantization::kPq; }
-  gemini_search::PqState PqTrainingState() const override { return pq_storage_.State(); }
-  bool ReadyForPqTrain() const override { return IsPq() && pq_storage_.ReadyToTrain(live_count_); }
-  void SetPqAutoTrainSync(bool sync) override { pq_auto_train_sync_ = sync; }
-  gemini_search::PqTrainSnapshot BeginAsyncPqTrain() override;
-  bool CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& outcome) override;
-  bool TrainPqSync() override;
-  std::string SerializePqCodebook() const override;
-  bool InstallPqCodebook(const char* data, size_t len) override;
 
   size_t M() const;
   size_t EfConstruction() const;
@@ -70,7 +62,6 @@ class HnswIndex : public VectorIndexBase {
   VectorQuantization quantization_;
   VectorRerankType rerank_;
   size_t bq_oversample_;
-  bool pq_auto_train_sync_ = true;
   DistFn dist_fn_;
   size_t m_;
   size_t m_max0_;
@@ -94,7 +85,6 @@ class HnswIndex : public VectorIndexBase {
   size_t rabitq_words_ = 0;
   gemini_search::RmVector<uint64_t> rabitq_vectors_;
   gemini_search::RmVector<RabitqMeta> rabitq_meta_;
-  gemini_search::PqVectorStorage pq_storage_;
   gemini_search::RmVector<std::string> doc_ids_;
   gemini_search::RmVector<uint8_t> alive_;
   gemini_search::RmVector<int> max_layers_;
@@ -155,7 +145,7 @@ class HnswIndex : public VectorIndexBase {
       gemini_search::RmVector<Sq8Meta>& new_sq8_meta, gemini_search::RmVector<uint16_t>& new_fp16_vectors,
       gemini_search::RmVector<uint64_t>& new_bq_vectors, gemini_search::RmVector<uint64_t>& new_rabitq_vectors,
       gemini_search::RmVector<RabitqMeta>& new_rabitq_meta, gemini_search::PqVectorStorage& new_pq) const;
-  std::vector<std::pair<std::string, size_t>> CollectLiveDocSlots() const;
+  std::vector<std::pair<std::string, size_t>> CollectLiveDocSlots() const override;
   gemini_search::RmVector<uint32_t> PruneNeighborsForNode(uint32_t nb_id, const uint32_t* cands, size_t cand_count,
                                                           size_t max_neighbors, std::vector<float>& tmp_nb_vec) const;
   float DistanceTo(const float* query, const uint64_t* query_bq, const RabitqQuery* query_rq,

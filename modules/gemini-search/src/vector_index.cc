@@ -1119,29 +1119,29 @@ std::vector<std::pair<std::string, size_t>> FlatVectorIndex::CollectLiveDocSlots
   return out;
 }
 
-gemini_search::PqTrainSnapshot FlatVectorIndex::BeginAsyncPqTrain() {
+gemini_search::PqTrainSnapshot VectorIndexBase::BeginAsyncPqTrain() {
   if (!IsPq()) return {};
   return pq_storage_.BeginAsyncTrain(CollectLiveDocSlots());
 }
 
-bool FlatVectorIndex::CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& outcome) {
+bool VectorIndexBase::CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& outcome) {
   if (!IsPq()) return false;
   return pq_storage_.CommitAsyncTrain(outcome, CollectLiveDocSlots());
 }
 
-bool FlatVectorIndex::TrainPqSync() {
+bool VectorIndexBase::TrainPqSync() {
   if (!IsPq()) return false;
   return pq_storage_.TrainSync(CollectLiveDocSlots());
 }
 
-std::string FlatVectorIndex::SerializePqCodebook() const {
+std::string VectorIndexBase::SerializePqCodebook() const {
   if (!IsPq() || !pq_storage_.IsTrained()) return {};
   std::string out;
   pq_storage_.SerializeCodebookIfTrained(out);
   return out;
 }
 
-bool FlatVectorIndex::InstallPqCodebook(const char* data, size_t len) {
+bool VectorIndexBase::InstallPqCodebook(const char* data, size_t len) {
   if (!IsPq()) return false;
   return pq_storage_.InstallCodebook(data, len);
 }
