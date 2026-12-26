@@ -33,7 +33,7 @@ Q.INFO jobs
 | Command | Syntax | Description |
 | :--- | :--- | :--- |
 | **`Q.ENQUEUE`** | `Q.ENQUEUE key payload [ID id] [PRIORITY p] [DELAY ms] [MAX_ATTEMPTS n] [BACKOFF FIXED\|EXP base_ms [MAX max_ms]] [LEASE_TTL ms] [DEDUP_KEY dk [DEDUP_TTL ms]] [DEPENDS_ON count id1 ... [ON_DEP_FAIL FAIL\|IGNORE]] [KEEP_COMPLETED 0\|1] [NOW ms]` | Enqueue a job into `PENDING`, `DELAYED`, or `READY`. Returns `{id, state, duplicate}`. |
-| **`Q.DEQUEUE`** | `Q.DEQUEUE key [COUNT n] [WORKER w] [LEASE_TTL ms] [BLOCK ms] [NOW ms]` | Lease up to `n` jobs from the `READY` set by descending priority, then FIFO. Supports zero-polling `BLOCK <ms>` (`0` = indefinite). |
+| **`Q.DEQUEUE`** | `Q.DEQUEUE key [COUNT n] [WORKER w] [LEASE_TTL ms] [BLOCK ms] [NOW ms]` | Lease up to `n` jobs from the `READY` set by descending priority, then FIFO. Each item includes `id`, `payload`, `lease_id`, `attempts`, `max_attempts`, `priority`, `lease_expire_at_ms`. Supports zero-polling `BLOCK <ms>` (`0` = indefinite). |
 | **`Q.ACK`** | `Q.ACK key job_id [LEASE lease_id] [RESULT payload] [NOW ms]` | Complete an active job, optionally store `RESULT`, and unblock DAG dependents. |
 | **`Q.NACK`** | `Q.NACK key job_id [LEASE lease_id] [ERROR msg] [DELAY ms] [DEAD] [NOW ms]` | Retry with backoff or explicit `DELAY`, or move the job to the DLQ (`DEAD`) and cascade DAG failures. |
 | **`Q.RENEW`** | `Q.RENEW key job_id LEASE lease_id [TTL ms] [NOW ms]` | Renew the active delivery and return its new `lease_expire_at_ms`. Omit `TTL` to reuse the current delivery duration. |
@@ -52,10 +52,23 @@ Q.INFO jobs
 
 - `Q.DEQUEUE` advances up to 256 units of due work before selecting from `READY`. Increasing `COUNT` only increases the number selected. Delayed jobs advance by deadline and creation order. If 257 jobs become due together, the last one can remain delayed even if it has the highest priority. Use `Q.TICK` to advance a backlog before dequeueing.
 - Pass the delivery's `lease_id` to every `ACK`, `NACK`, and `RENEW`. A new queue starts its lease sequence at a random 52-bit offset on the first successful delivery. This reduces the chance of matching a stale lease after key recreation. `COPY` and snapshot restoration preserve the sequence. Omitting `LEASE` on `ACK` or `NACK` skips the owner check for compatibility.
-- At or after `lease_expire_at_ms`, active deliveries reject these operations with `ERR lease expired`, even before reclamation. Once reclaimed, the state or lease ID check may fail first. Omit `NOW` to use server time. An explicit `NOW` supplies the operation's timestamp, including for deadline checks.
+- At or after `lease_expire_at_ms`, active deliveries reject these operations with `QLEASEEXPIRED lease expired`, even before reclamation. Once reclaimed, the state (`QBADSTATE`) or lease ID (`QLEASEMISMATCH`) check may fail first. Omit `NOW` to use server time. An explicit `NOW` supplies the operation's timestamp, including for deadline checks.
 - A delivery uses the dequeue override or the job's configured TTL. An implicit renewal never shortens its deadline. An explicit `TTL` can shorten the lease and becomes the duration for subsequent heartbeats on this delivery. The next attempt starts from the job's original TTL unless overridden again.
 - `Q.DLQ.REPLAY` processes jobs in ID order as supplied or in DLQ order for `COUNT`. A job that died before execution through dependency failure waits for its unfinished parents again. Completed parents are satisfied. The job is skipped if any required parent remains failed or cancelled, is missing (even if previously completed and evicted), or has been replaced under the same ID. Retry parents first. A replay `DELAY` starts after the last dependency resolves. Jobs that already ran have satisfied their dependencies, including failures handled by `ON_DEP_FAIL IGNORE`.
 - Use `Q.DLQ.REPLAY jobs FORCE ID child` to run a job independently. In an ID list, `force` is a literal job ID. Repeat `ID <id>` for keyword-named jobs. Both replay modes skip a job when a different job holds a live lifecycle or TTL deduplication record. A job may reuse its own unexpired window. Replay restores lifecycle deduplication and leaves TTL windows unchanged.
+
+## Domain Error Prefixes
+
+Domain errors use typed uppercase prefixes so clients can match programmatically (syntax/arity errors remain `ERR ...` and type mismatches remain `WRONGTYPE`):
+
+- `QNOTFOUND` — job not found
+- `QEXISTS` — job id already exists
+- `QBADSTATE` — invalid job state for operation
+- `QLEASEMISMATCH` — lease id mismatch
+- `QLEASEEXPIRED` — lease expired
+- `QMAXJOBS` — max jobs per key reached
+- `QDEPNOTFOUND` — dependency job not found
+- `QDEPCYCLE` — dependency cycle detected
 
 ## Persistence
 

@@ -15,7 +15,7 @@ void VerifyInvariants(const QueueEngine& q) {
     switch (j.state) {
       case JobState::kPending:
         pending++;
-        EXPECT_GT(j.pending_deps, 0u);
+        EXPECT_GT(j.PendingDeps(), 0u);
         break;
       case JobState::kDelayed:
         delayed++;

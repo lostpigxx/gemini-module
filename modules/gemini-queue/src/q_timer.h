@@ -13,6 +13,7 @@ extern "C" {
 namespace gemini_queue {
 
 void TrackQueueKey(int db_id, std::string_view key, int64_t next_wake_ms, uint32_t terminals);
+void TrackQueueKey(int db_id, std::string_view key, int64_t next_wake_ms, uint32_t terminals, int64_t now_ms);
 void UntrackQueueKey(int db_id, std::string_view key);
 void ClearTrackedQueues(int db_id);
 void SwapTrackedQueues(int db1, int db2);

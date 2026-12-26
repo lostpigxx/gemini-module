@@ -5,6 +5,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gemini_queue {
@@ -16,6 +17,24 @@ struct TrackedQueueId {
   bool operator<(const TrackedQueueId& o) const { return db != o.db ? db < o.db : key < o.key; }
 };
 
+struct TrackedQueueKeyView {
+  int db = 0;
+  std::string_view key;
+};
+
+struct TrackedQueueIdLess {
+  using is_transparent = void;
+  bool operator()(const TrackedQueueId& a, const TrackedQueueId& b) const noexcept {
+    return a.db != b.db ? a.db < b.db : std::string_view(a.key) < std::string_view(b.key);
+  }
+  bool operator()(const TrackedQueueId& a, const TrackedQueueKeyView& b) const noexcept {
+    return a.db != b.db ? a.db < b.db : std::string_view(a.key) < b.key;
+  }
+  bool operator()(const TrackedQueueKeyView& a, const TrackedQueueId& b) const noexcept {
+    return a.db != b.db ? a.db < b.db : a.key < std::string_view(b.key);
+  }
+};
+
 // Keep a single owned copy of each key. Multimaps retain FIFO order among equal deadlines.
 // The second index lets a lower retention cap wake otherwise idle queues without scanning all keys.
 class QueueSchedule {
@@ -25,20 +44,23 @@ class QueueSchedule {
     Deadlines::iterator deadline;
     Terminals::iterator terminals;
   };
-  using Registry = std::map<TrackedQueueId, Entry>;
+  using Registry = std::map<TrackedQueueId, Entry, TrackedQueueIdLess>;
 
  public:
   QueueSchedule() = default;
   QueueSchedule(const QueueSchedule&) = delete;
   QueueSchedule& operator=(const QueueSchedule&) = delete;
 
-  void Track(TrackedQueueId key, int64_t wake_ms, uint32_t count, int64_t now_ms, uint32_t cap) {
+  void Track(int db, std::string_view key, int64_t wake_ms, uint32_t count, int64_t now_ms, uint32_t cap) {
     const bool timed = wake_ms != std::numeric_limits<int64_t>::max();
     if (!timed && count == 0) {
-      Erase(key);
+      if (!registry_.empty()) Erase(db, key);
       return;
     }
-    auto it = registry_.try_emplace(std::move(key), Entry{deadlines_.end(), terminals_.end()}).first;
+    auto it = registry_.find(TrackedQueueKeyView{db, key});
+    if (it == registry_.end()) {
+      it = registry_.emplace(TrackedQueueId{db, std::string(key)}, Entry{deadlines_.end(), terminals_.end()}).first;
+    }
     auto& entry = it->second;
     const bool over_cap = count > cap;
     int64_t due = over_cap ? now_ms : std::max(wake_ms, now_ms);
@@ -60,6 +82,10 @@ class QueueSchedule {
     if (count && !over_cap && entry.terminals == terminals_.end()) {
       entry.terminals = terminals_.emplace(count, &it->first);
     }
+  }
+
+  void Track(TrackedQueueId key, int64_t wake_ms, uint32_t count, int64_t now_ms, uint32_t cap) {
+    Track(key.db, key.key, wake_ms, count, now_ms, cap);
   }
 
   std::vector<TrackedQueueId> Due(int64_t now_ms, uint32_t budget, uint32_t cap) {
@@ -87,13 +113,15 @@ class QueueSchedule {
     if (visited == due.size() && visited > 1 && visited < budget) Rotate(due.front(), now_ms);
   }
 
-  void Erase(const TrackedQueueId& key) {
-    auto it = registry_.find(key);
+  void Erase(int db, std::string_view key) {
+    auto it = registry_.find(TrackedQueueKeyView{db, key});
     if (it == registry_.end()) return;
     if (it->second.deadline != deadlines_.end()) deadlines_.erase(it->second.deadline);
     if (it->second.terminals != terminals_.end()) terminals_.erase(it->second.terminals);
     registry_.erase(it);
   }
+
+  void Erase(const TrackedQueueId& key) { Erase(key.db, key.key); }
 
   void Clear(int db) {
     if (db < 0) {
@@ -102,8 +130,14 @@ class QueueSchedule {
       registry_.clear();
       return;
     }
-    auto it = registry_.lower_bound({db, {}});
-    while (it != registry_.end() && it->first.db == db) Erase((it++)->first);
+    auto it = registry_.lower_bound(TrackedQueueKeyView{db, {}});
+    while (it != registry_.end() && it->first.db == db) {
+      auto next = std::next(it);
+      if (it->second.deadline != deadlines_.end()) deadlines_.erase(it->second.deadline);
+      if (it->second.terminals != terminals_.end()) terminals_.erase(it->second.terminals);
+      registry_.erase(it);
+      it = next;
+    }
   }
 
   void Swap(int db1, int db2) {
@@ -111,7 +145,7 @@ class QueueSchedule {
     // Node handles preserve addresses used by both indexes once inserted again.
     std::vector<Registry::node_type> moved;
     for (int db : {db1, db2}) {
-      auto it = registry_.lower_bound({db, {}});
+      auto it = registry_.lower_bound(TrackedQueueKeyView{db, {}});
       while (it != registry_.end() && it->first.db == db) moved.push_back(registry_.extract(it++));
     }
     for (auto& node : moved) {

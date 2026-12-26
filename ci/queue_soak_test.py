@@ -181,7 +181,7 @@ def main():
                             with lock:
                                 ops_count["dags"] += 1
                         except RespError as exc:
-                            if str(exc) != "ERR dependency job not found":
+                            if str(exc) != "QDEPNOTFOUND dependency job not found":
                                 raise
             except Exception as e:
                 errors.append(f"producer-{tid}: {e}")
@@ -229,8 +229,8 @@ def main():
                                 pass
                         except RespError as exc:
                             # The foreground server shares this host's wall clock.
-                            stale = ("ERR job not found", "ERR invalid job state for operation",
-                                     "ERR lease id mismatch", "ERR lease expired")
+                            stale = ("QNOTFOUND job not found", "QBADSTATE invalid job state for operation",
+                                     "QLEASEMISMATCH lease id mismatch", "QLEASEEXPIRED lease expired")
                             if str(exc) not in stale or time.time_ns() // 1000000 < j["lease_expire_at_ms"]:
                                 raise
             except Exception as e:

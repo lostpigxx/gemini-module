@@ -21,6 +21,7 @@ proc redis_read_reply_typed {fd} {
     "-" { error $data }
     ":" { return [list ":" $data] }
     "," { return [list "," $data] }
+    "#" { return [list "#" $data] }
     "_" { return [list "_" "(nil)"] }
     "$" {
       set len $data
@@ -232,7 +233,7 @@ test_assert "Background timer auto-promotes DELAYED job and reclaims expired lea
   # Dequeue attempt 1 and let lease expire without ACK
   set d1 [redis_command $fd Q.DEQUEUE q_timer]
   assert_eq [llength $d1] 1 "dequeued attempt 1"
-  assert_eq [kv_get [lindex $d1 0] attempt] 1 "attempt 1"
+  assert_eq [kv_get [lindex $d1 0] attempts] 1 "attempts 1"
 
   # Wait for timer to reclaim expired lease -> READY
   set reclaimed 0
@@ -248,7 +249,7 @@ test_assert "Background timer auto-promotes DELAYED job and reclaims expired lea
 
   # Dequeue attempt 2 and let it expire -> DEAD (max_attempts=2)
   set d2 [redis_command $fd Q.DEQUEUE q_timer]
-  assert_eq [kv_get [lindex $d2 0] attempt] 2 "attempt 2"
+  assert_eq [kv_get [lindex $d2 0] attempts] 2 "attempts 2"
 
   set dead 0
   for {set i 0} {$i < 20} {incr i} {
@@ -290,7 +291,7 @@ test_assert "Q.NACK, Q.RENEW, Q.DLQ.LIST, Q.DLQ.REPLAY, Q.DLQ.PURGE" {
 
   assert_eq [redis_command $fd Q.DLQ.REPLAY q_dlq ID job1 NOW [expr {$t0 + 1000}]] 1 "replayed 1"
   set dq3 [redis_command $fd Q.DEQUEUE q_dlq NOW [expr {$t0 + 1000}]]
-  assert_eq [kv_get [lindex $dq3 0] attempt] 1 "attempts reset"
+  assert_eq [kv_get [lindex $dq3 0] attempts] 1 "attempts reset"
 
   redis_command $fd Q.NACK q_dlq job1 DEAD NOW [expr {$t0 + 1010}]
   assert_eq [redis_command $fd Q.DLQ.PURGE q_dlq] 1 "purged 1"
@@ -1157,7 +1158,7 @@ test_assert "Issue #108 WATCH ignores no-ops and expired leases, and observes re
   redis_command $fd WATCH q_watch
   foreach cmd {Q.ACK Q.NACK Q.RENEW} {
     assert_true {[catch {redis_command $other $cmd q_watch j LEASE $lid NOW [expr {$t + 200}]} msg] &&
-                 $msg eq "ERR lease expired"} "$cmd rejects deadline"
+                 $msg eq "QLEASEEXPIRED lease expired"} "$cmd rejects deadline"
   }
   assert_eq [watched_exec $fd] PONG "rejected leases"
   redis_command $fd WATCH q_watch
@@ -1178,7 +1179,7 @@ test_assert "Issue #108 expired queue cannot acknowledge replacement using an ol
   set new [kv_get [lindex [redis_command $fd Q.DEQUEUE q_epoch] 0] lease_id]
   assert_true {$old != $new && $new > 1 && $new <= 4503599627370496} "independent seed"
   foreach cmd {Q.ACK Q.NACK Q.RENEW} {
-    assert_true {[catch {redis_command $fd $cmd q_epoch same LEASE $old} msg] && $msg eq "ERR lease id mismatch"}
+    assert_true {[catch {redis_command $fd $cmd q_epoch same LEASE $old} msg] && $msg eq "QLEASEMISMATCH lease id mismatch"}
   }
   redis_command $fd Q.ACK q_epoch same LEASE $new
 }
@@ -1214,6 +1215,41 @@ test_assert "Issue #108 lowered retention cap drains dormant queues over bounded
     after 20
   }
   assert_true {$retry < 150} "both queues reached cap without new writes"
+}
+
+test_assert "RESP3 native booleans, attempts field alignment, and typed Q* error prefixes" {
+  # Verify typed Q* domain errors in RESP2
+  assert_true {[catch {redis_command $fd Q.ACK q_err_missing j1} msg] && [string match "QNOTFOUND*" $msg]} "QNOTFOUND"
+  redis_command $fd Q.ENQUEUE q_err "p" ID dup1
+  assert_true {[catch {redis_command $fd Q.ENQUEUE q_err "p" ID dup1} msg] && [string match "QEXISTS*" $msg]} "QEXISTS"
+  assert_true {[catch {redis_command $fd Q.ACK q_err dup1} msg] && [string match "QBADSTATE*" $msg]} "QBADSTATE"
+  assert_true {[catch {redis_command $fd Q.ENQUEUE q_err "p" ID c1 DEPENDS_ON 1 no_such_parent} msg] && [string match "QDEPNOTFOUND*" $msg]} "QDEPNOTFOUND"
+  assert_true {[catch {redis_command $fd Q.ENQUEUE q_err "p" ID cyc1 DEPENDS_ON 1 cyc1} msg] && [string match "QDEPCYCLE*" $msg]} "QDEPCYCLE"
+  redis_command $fd CONFIG SET GeminiQueue.max-jobs-per-key 1
+  assert_true {[catch {redis_command $fd Q.ENQUEUE q_err "p" ID over1} msg] && [string match "QMAXJOBS*" $msg]} "QMAXJOBS"
+  redis_command $fd CONFIG SET GeminiQueue.max-jobs-per-key 100000
+
+  # Verify RESP3 native booleans (#t / #f) on a HELLO 3 connection
+  set fd3 [redis_connect 127.0.0.1 $port]
+  redis_command $fd3 HELLO 3
+  set r3 [redis_command $fd3 Q.ENQUEUE q_r3 "payload" ID j_r3 DEDUP_KEY dk_r3]
+  assert_eq [kv_get $r3 duplicate] "f" "RESP3 duplicate=false (#f)"
+  set r3dup [redis_command $fd3 Q.ENQUEUE q_r3 "payload" ID j_r3_dup DEDUP_KEY dk_r3]
+  assert_eq [kv_get $r3dup duplicate] "t" "RESP3 duplicate=true (#t)"
+  set info3 [redis_command $fd3 Q.INFO q_r3]
+  assert_eq [kv_get $info3 paused] "f" "RESP3 paused=false (#f)"
+  redis_command $fd3 Q.PAUSE q_r3
+  set info3p [redis_command $fd3 Q.INFO q_r3]
+  assert_eq [kv_get $info3p paused] "t" "RESP3 paused=true (#t)"
+  redis_command $fd3 Q.RESUME q_r3
+  set dq3 [redis_command $fd3 Q.DEQUEUE q_r3 WORKER w3]
+  assert_eq [kv_get [lindex $dq3 0] attempts] 1 "Q.DEQUEUE returns attempts field"
+  set ack3 [redis_command $fd3 Q.ACK q_r3 j_r3 LEASE [kv_get [lindex $dq3 0] lease_id]]
+  assert_eq [kv_get $ack3 ok] "t" "RESP3 ack ok=true (#t)"
+  redis_command $fd3 Q.ENQUEUE q_r3 "p2" ID j_r3_cancel
+  set cancel3 [redis_command $fd3 Q.CANCEL q_r3 j_r3_cancel]
+  assert_eq [kv_get $cancel3 ok] "t" "RESP3 cancel ok=true (#t)"
+  close $fd3
 }
 
 close $fd

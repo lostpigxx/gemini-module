@@ -2,9 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <new>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "gemini_alloc.h"
@@ -24,55 +27,39 @@ using RmStringSet = gemini::DefragStringSet;
 template <typename T>
 using RmVector = gemini::DefragVector<T>;
 
+inline constexpr uint32_t kQueueNoSlot = std::numeric_limits<uint32_t>::max();
+
 struct SlotRef {
   uint32_t slot_id = 0;
   uint32_t gen = 0;
 };
 
-struct JobRecord {
-  RmString job_id;
-  RmString payload;
+// Cold optional fields allocated lazily via RMAlloc only when set (DAG, dedup,
+// worker_id, result, error, backoff, terminal timestamps, or DLQ metadata).
+// Standard queued FIFO/priority/delayed jobs keep extra == nullptr.
+struct JobExtra {
   RmString result;
   RmString last_error;
   RmString worker_id;
   RmString dedup_key;
 
-  JobState state = JobState::kPending;
-  int32_t priority = 0;
-  uint64_t create_seq = 0;
-  uint64_t ready_seq = 0;
-  uint64_t dlq_seq = 0;
-
-  int64_t created_at_ms = 0;
-  int64_t visible_at_ms = 0;
-  int64_t delay_ms = 0;
-  int64_t completed_at_ms = 0;
-  int64_t terminal_expire_at_ms = 0;
-
-  uint32_t attempts = 0;
-  uint32_t max_attempts = kDefaultMaxAttempts;
-  BackoffType backoff_type = BackoffType::kNone;
-  int64_t backoff_base_ms = 0;
-  int64_t backoff_max_ms = kDefaultBackoffMaxMs;
-
-  uint64_t lease_id = 0;
-  int64_t lease_ttl_ms = 0;
-  int64_t active_ttl_ms = 0;  // Per delivery, independent of the next attempt's default.
-  int64_t lease_expire_at_ms = 0;
-
-  uint32_t pending_deps = 0;
-  OnDepFail on_dep_fail = OnDepFail::kFail;
-  bool keep_completed = true;
-  bool has_lifecycle_dedup = false;
-
   RmVector<RmString> deps;
   RmStringSet unresolved_deps;
   RmVector<SlotRef> dependents;
+
+  int64_t backoff_base_ms = 0;
+  int64_t backoff_max_ms = kDefaultBackoffMaxMs;
+  int64_t completed_at_ms = 0;
+  int64_t terminal_expire_at_ms = 0;
+  uint64_t dlq_seq = 0;
+
+  uint32_t pending_deps = 0;
   uint32_t stale_dependents = 0;
+  // DEAD jobs form a FIFO linked by slot index. Replay by ID removes a node in constant time.
+  uint32_t dlq_prev = kQueueNoSlot;
+  uint32_t dlq_next = kQueueNoSlot;
 
   void Defrag(DefragAllocFn fn, void* ctx) noexcept {
-    job_id.Defrag(fn, ctx);
-    payload.Defrag(fn, ctx);
     result.Defrag(fn, ctx);
     last_error.Defrag(fn, ctx);
     worker_id.Defrag(fn, ctx);
@@ -80,6 +67,210 @@ struct JobRecord {
     deps.Defrag(fn, ctx);
     unresolved_deps.Defrag(fn, ctx);
     dependents.Defrag(fn, ctx);
+  }
+
+  size_t MemoryUsage() const noexcept {
+    size_t mem = sizeof(JobExtra);
+    mem += result.HeapBytes() + last_error.HeapBytes() + worker_id.HeapBytes() + dedup_key.HeapBytes();
+    mem += deps.HeapBytes();
+    for (const auto& d : deps) mem += d.HeapBytes();
+    mem += unresolved_deps.HeapBytes();
+    for (const auto& d : unresolved_deps) mem += d.HeapBytes();
+    mem += dependents.HeapBytes();
+    return mem;
+  }
+};
+
+struct JobRecord {
+  static constexpr uint8_t kFlagKeepCompleted = 1u << 0;
+  static constexpr uint8_t kFlagHasLifecycleDedup = 1u << 1;
+
+  RmString job_id;
+  RmString payload;
+  JobExtra* extra = nullptr;
+
+  uint64_t create_seq = 0;
+  uint64_t ready_seq = 0;
+  int64_t created_at_ms = 0;
+  int64_t visible_at_ms = 0;
+  int64_t delay_ms = 0;
+
+  uint64_t lease_id = 0;
+  int64_t lease_ttl_ms = 0;
+  int64_t active_ttl_ms = 0;  // Per delivery, independent of the next attempt's default.
+  int64_t lease_expire_at_ms = 0;
+
+  int32_t priority = 0;
+  uint32_t attempts = 0;
+  uint32_t max_attempts = kDefaultMaxAttempts;
+  JobState state = JobState::kPending;
+  BackoffType backoff_type = BackoffType::kNone;
+  OnDepFail on_dep_fail = OnDepFail::kFail;
+  uint8_t flags = kFlagKeepCompleted;
+
+  JobRecord() noexcept = default;
+  ~JobRecord() noexcept { FreeExtra(); }
+
+  JobRecord(const JobRecord&) = delete;
+  JobRecord& operator=(const JobRecord&) = delete;
+
+  JobRecord(JobRecord&& o) noexcept
+      : job_id(std::move(o.job_id)),
+        payload(std::move(o.payload)),
+        extra(o.extra),
+        create_seq(o.create_seq),
+        ready_seq(o.ready_seq),
+        created_at_ms(o.created_at_ms),
+        visible_at_ms(o.visible_at_ms),
+        delay_ms(o.delay_ms),
+        lease_id(o.lease_id),
+        lease_ttl_ms(o.lease_ttl_ms),
+        active_ttl_ms(o.active_ttl_ms),
+        lease_expire_at_ms(o.lease_expire_at_ms),
+        priority(o.priority),
+        attempts(o.attempts),
+        max_attempts(o.max_attempts),
+        state(o.state),
+        backoff_type(o.backoff_type),
+        on_dep_fail(o.on_dep_fail),
+        flags(o.flags) {
+    o.extra = nullptr;
+  }
+
+  JobRecord& operator=(JobRecord&& o) noexcept {
+    if (this != &o) {
+      FreeExtra();
+      job_id = std::move(o.job_id);
+      payload = std::move(o.payload);
+      extra = o.extra;
+      o.extra = nullptr;
+      create_seq = o.create_seq;
+      ready_seq = o.ready_seq;
+      created_at_ms = o.created_at_ms;
+      visible_at_ms = o.visible_at_ms;
+      delay_ms = o.delay_ms;
+      lease_id = o.lease_id;
+      lease_ttl_ms = o.lease_ttl_ms;
+      active_ttl_ms = o.active_ttl_ms;
+      lease_expire_at_ms = o.lease_expire_at_ms;
+      priority = o.priority;
+      attempts = o.attempts;
+      max_attempts = o.max_attempts;
+      state = o.state;
+      backoff_type = o.backoff_type;
+      on_dep_fail = o.on_dep_fail;
+      flags = o.flags;
+    }
+    return *this;
+  }
+
+  JobExtra* EnsureExtra() {
+    if (!extra) {
+      void* raw = RMAlloc(sizeof(JobExtra));
+      if (!raw) std::abort();
+      extra = ::new (raw) JobExtra();
+    }
+    return extra;
+  }
+
+  void FreeExtra() noexcept {
+    if (extra) {
+      extra->~JobExtra();
+      RMFree(extra);
+      extra = nullptr;
+    }
+  }
+
+  bool KeepCompleted() const noexcept { return (flags & kFlagKeepCompleted) != 0; }
+  void SetKeepCompleted(bool v) noexcept {
+    if (v) {
+      flags |= kFlagKeepCompleted;
+    } else {
+      flags &= static_cast<uint8_t>(~kFlagKeepCompleted);
+    }
+  }
+
+  bool HasLifecycleDedup() const noexcept { return (flags & kFlagHasLifecycleDedup) != 0; }
+  void SetHasLifecycleDedup(bool v) noexcept {
+    if (v) {
+      flags |= kFlagHasLifecycleDedup;
+    } else {
+      flags &= static_cast<uint8_t>(~kFlagHasLifecycleDedup);
+    }
+  }
+
+  std::string_view ResultView() const noexcept { return extra ? extra->result.View() : std::string_view{}; }
+  std::string_view LastErrorView() const noexcept { return extra ? extra->last_error.View() : std::string_view{}; }
+  std::string_view WorkerIdView() const noexcept { return extra ? extra->worker_id.View() : std::string_view{}; }
+  std::string_view DedupKeyView() const noexcept { return extra ? extra->dedup_key.View() : std::string_view{}; }
+  int64_t BackoffBaseMs() const noexcept { return extra ? extra->backoff_base_ms : 0; }
+  int64_t BackoffMaxMs() const noexcept { return extra ? extra->backoff_max_ms : kDefaultBackoffMaxMs; }
+  int64_t CompletedAtMs() const noexcept { return extra ? extra->completed_at_ms : 0; }
+  int64_t TerminalExpireAtMs() const noexcept { return extra ? extra->terminal_expire_at_ms : 0; }
+  uint64_t DlqSeq() const noexcept { return extra ? extra->dlq_seq : 0; }
+  uint32_t PendingDeps() const noexcept { return extra ? extra->pending_deps : 0; }
+  uint32_t StaleDependents() const noexcept { return extra ? extra->stale_dependents : 0; }
+
+  size_t HeapBytes() const noexcept {
+    return job_id.HeapBytes() + payload.HeapBytes() + (extra ? extra->MemoryUsage() : 0);
+  }
+
+  JobRecord CloneWithoutDependents() const {
+    JobRecord dst;
+    dst.job_id = job_id;
+    dst.payload = payload;
+    dst.create_seq = create_seq;
+    dst.ready_seq = ready_seq;
+    dst.created_at_ms = created_at_ms;
+    dst.visible_at_ms = visible_at_ms;
+    dst.delay_ms = delay_ms;
+    dst.lease_id = lease_id;
+    dst.lease_ttl_ms = lease_ttl_ms;
+    dst.active_ttl_ms = active_ttl_ms;
+    dst.lease_expire_at_ms = lease_expire_at_ms;
+    dst.priority = priority;
+    dst.attempts = attempts;
+    dst.max_attempts = max_attempts;
+    dst.state = state;
+    dst.backoff_type = backoff_type;
+    dst.on_dep_fail = on_dep_fail;
+    dst.flags = flags;
+    if (extra) {
+      const bool need_extra = !extra->result.empty() || !extra->last_error.empty() || !extra->worker_id.empty() ||
+                              !extra->dedup_key.empty() || !extra->deps.empty() || !extra->unresolved_deps.empty() ||
+                              extra->backoff_base_ms != 0 || extra->backoff_max_ms != kDefaultBackoffMaxMs ||
+                              extra->completed_at_ms != 0 || extra->terminal_expire_at_ms != 0 || extra->dlq_seq != 0 ||
+                              extra->pending_deps != 0;
+      if (need_extra) {
+        JobExtra* dex = dst.EnsureExtra();
+        dex->result = extra->result;
+        dex->last_error = extra->last_error;
+        dex->worker_id = extra->worker_id;
+        dex->dedup_key = extra->dedup_key;
+        dex->deps = extra->deps;
+        dex->unresolved_deps = extra->unresolved_deps;
+        dex->backoff_base_ms = extra->backoff_base_ms;
+        dex->backoff_max_ms = extra->backoff_max_ms;
+        dex->completed_at_ms = extra->completed_at_ms;
+        dex->terminal_expire_at_ms = extra->terminal_expire_at_ms;
+        dex->dlq_seq = extra->dlq_seq;
+        dex->pending_deps = extra->pending_deps;
+      }
+    }
+    return dst;
+  }
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    job_id.Defrag(fn, ctx);
+    payload.Defrag(fn, ctx);
+    if (extra) {
+      if (fn) {
+        if (void* np = fn(ctx, extra)) {
+          extra = static_cast<JobExtra*>(np);
+        }
+      }
+      extra->Defrag(fn, ctx);
+    }
   }
 };
 
@@ -94,17 +285,147 @@ struct DedupRecord {
   void Defrag(DefragAllocFn fn, void* ctx) noexcept { job_id.Defrag(fn, ctx); }
 };
 
-inline constexpr uint32_t kQueueNoSlot = std::numeric_limits<uint32_t>::max();
-
 struct QueueJobSlot {
-  bool occupied = false;
-  uint32_t gen = 1;
-  // DEAD jobs form a FIFO linked by slot index. Replay by ID removes a node in constant time.
-  uint32_t dlq_prev = kQueueNoSlot;
-  uint32_t dlq_next = kQueueNoSlot;
   JobRecord job;
+  uint32_t gen = 1;
+  bool occupied = false;
 
   void Defrag(DefragAllocFn fn, void* ctx) noexcept { job.Defrag(fn, ctx); }
+};
+
+static_assert(sizeof(JobRecord) == 144, "JobRecord must remain compact at 144 bytes");
+static_assert(sizeof(QueueJobSlot) == 152, "QueueJobSlot must remain compact at 152 bytes");
+
+// Compact H2-tagged open-addressing index mapping job_id -> slot_id (5 bytes/bucket,
+// zero job_id string duplication, zero internal self-pointers, defrag-native).
+class SlotIdIndex {
+ public:
+  static constexpr uint8_t kEmpty = 0x00;
+  static constexpr uint8_t kTombstone = 0x01;
+  static constexpr uint32_t kNotFound = kQueueNoSlot;
+
+  bool empty() const noexcept { return size_ == 0; }
+  size_t size() const noexcept { return size_; }
+  size_t HeapBytes() const noexcept { return ctrl_.HeapBytes() + slot_ids_.HeapBytes(); }
+
+  void Clear() noexcept {
+    ctrl_.clear();
+    slot_ids_.clear();
+    size_ = 0;
+    tombstones_ = 0;
+  }
+
+  void ShrinkAndClear() noexcept {
+    RmVector<uint8_t>{}.swap(ctrl_);
+    RmVector<uint32_t>{}.swap(slot_ids_);
+    size_ = 0;
+    tombstones_ = 0;
+  }
+
+  uint32_t Find(const RmVector<QueueJobSlot>& slots, std::string_view key) const noexcept {
+    const size_t cap = ctrl_.size();
+    if (cap == 0) return kNotFound;
+    const size_t h = RmStringHash{}(key);
+    const uint8_t tag = Tag(h);
+    const size_t mask = cap - 1;
+    size_t idx = h & mask;
+    for (size_t step = 0; step < cap; ++step) {
+      const uint8_t c = ctrl_[idx];
+      if (c == kEmpty) return kNotFound;
+      if (c == tag) {
+        const uint32_t sid = slot_ids_[idx];
+        if (slots[sid].job.job_id.View() == key) return sid;
+      }
+      idx = (idx + 1) & mask;
+    }
+    return kNotFound;
+  }
+
+  void Insert(const RmVector<QueueJobSlot>& slots, std::string_view key, uint32_t slot_id) {
+    const size_t cap = ctrl_.size();
+    if (cap == 0 || (size_ + tombstones_ + 1) * 10 >= cap * 7) {
+      size_t new_cap = cap == 0 ? 16 : cap;
+      if (cap != 0 && size_ * 10 >= cap * 5) new_cap = cap * 2;
+      Rehash(slots, new_cap);
+    }
+    const size_t h = RmStringHash{}(key);
+    const uint8_t tag = Tag(h);
+    const size_t mask = ctrl_.size() - 1;
+    size_t idx = h & mask;
+    size_t first_tomb = ctrl_.size();
+    for (;;) {
+      const uint8_t c = ctrl_[idx];
+      if (c == kEmpty) {
+        const size_t dst = (first_tomb < ctrl_.size()) ? first_tomb : idx;
+        if (first_tomb < ctrl_.size()) --tombstones_;
+        ctrl_[dst] = tag;
+        slot_ids_[dst] = slot_id;
+        ++size_;
+        return;
+      }
+      if (c == kTombstone) {
+        if (first_tomb == ctrl_.size()) first_tomb = idx;
+      } else if (c == tag && slots[slot_ids_[idx]].job.job_id.View() == key) {
+        slot_ids_[idx] = slot_id;
+        return;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+
+  bool Erase(const RmVector<QueueJobSlot>& slots, std::string_view key) noexcept {
+    const size_t cap = ctrl_.size();
+    if (cap == 0) return false;
+    const size_t h = RmStringHash{}(key);
+    const uint8_t tag = Tag(h);
+    const size_t mask = cap - 1;
+    size_t idx = h & mask;
+    for (size_t step = 0; step < cap; ++step) {
+      const uint8_t c = ctrl_[idx];
+      if (c == kEmpty) return false;
+      if (c == tag && slots[slot_ids_[idx]].job.job_id.View() == key) {
+        ctrl_[idx] = kTombstone;
+        --size_;
+        ++tombstones_;
+        return true;
+      }
+      idx = (idx + 1) & mask;
+    }
+    return false;
+  }
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    ctrl_.Defrag(fn, ctx);
+    slot_ids_.Defrag(fn, ctx);
+  }
+
+ private:
+  static uint8_t Tag(size_t h) noexcept {
+    return static_cast<uint8_t>(0x80u | (((h >> 7) ^ (h >> 23) ^ (h >> 39)) & 0x7Fu));
+  }
+
+  void Rehash(const RmVector<QueueJobSlot>& slots, size_t new_cap) {
+    RmVector<uint8_t> new_ctrl(new_cap, kEmpty);
+    RmVector<uint32_t> new_ids(new_cap, kNotFound);
+    const size_t mask = new_cap - 1;
+    for (size_t i = 0; i < ctrl_.size(); ++i) {
+      if ((ctrl_[i] & 0x80u) == 0) continue;
+      const uint32_t sid = slot_ids_[i];
+      const size_t h = RmStringHash{}(slots[sid].job.job_id.View());
+      size_t dst = h & mask;
+      while (new_ctrl[dst] != kEmpty) dst = (dst + 1) & mask;
+      new_ctrl[dst] = ctrl_[i];
+      new_ids[dst] = sid;
+    }
+    ctrl_.swap(new_ctrl);
+    slot_ids_.swap(new_ids);
+    tombstones_ = 0;
+  }
+
+  RmVector<uint8_t> ctrl_;
+  RmVector<uint32_t> slot_ids_;
+  size_t size_ = 0;
+  size_t tombstones_ = 0;
 };
 
 struct DedupHeapEntry {
@@ -145,6 +466,12 @@ class QueueEngine {
   std::vector<DequeuedJob> Dequeue(uint32_t count, std::string_view worker_id, int64_t lease_ttl_override_ms,
                                    int64_t now_ms, const QueueLimits& limits, TickResult* tick_out = nullptr,
                                    uint64_t lease_seed = 0);
+
+  // Zero-copy batch dequeue writing views valid until the next mutation of this QueueEngine.
+  // `out` must have space for at least `count` entries.
+  size_t DequeueViews(uint32_t count, std::string_view worker_id, int64_t lease_ttl_override_ms, int64_t now_ms,
+                      const QueueLimits& limits, DequeuedJobView* out, TickResult* tick_out = nullptr,
+                      uint64_t lease_seed = 0);
 
   AckResult Ack(std::string_view job_id, uint64_t lease_id, bool check_lease, std::string_view result_payload,
                 int64_t now_ms, const QueueLimits& limits);
@@ -278,6 +605,8 @@ class QueueEngine {
     return slot_id < slots_.size() && slots_[slot_id].occupied && slots_[slot_id].gen == gen;
   }
 
+  uint32_t FindSlot(std::string_view job_id) const noexcept { return id_index_.Find(slots_, job_id); }
+
   uint32_t AllocSlot();
   void FreeSlot(uint32_t slot_id);
   void MaybeShrinkSlots();
@@ -318,7 +647,7 @@ class QueueEngine {
 
   RmVector<JobSlot> slots_;
   RmVector<uint32_t> free_slots_;
-  RmStringMap<uint32_t> id_to_slot_;
+  SlotIdIndex id_index_;
   RmStringMap<DedupRecord> dedup_map_;
 
   RmVector<ReadyEntry> ready_heap_;
@@ -343,8 +672,10 @@ class QueueEngine {
 
 }  // namespace gemini_queue
 
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::JobExtra);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::JobRecord);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::DedupRecord);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::QueueJobSlot);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::SlotIdIndex);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::DedupHeapEntry);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_queue::QueueEngine);

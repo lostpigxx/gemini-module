@@ -51,6 +51,7 @@ enum class QErr : uint8_t {
   kCorruptStream = 8,
   kUnsupportedVersion = 9,
   kLeaseExpired = 10,
+  kDepCycle = 11,
 };
 
 inline const char* JobStateName(JobState s) {
@@ -102,19 +103,21 @@ inline const char* QErrMessage(QErr err) {
     case QErr::kInvalidArg:
       return "ERR invalid argument";
     case QErr::kJobNotFound:
-      return "ERR job not found";
+      return "QNOTFOUND job not found";
     case QErr::kJobExists:
-      return "ERR job id already exists";
+      return "QEXISTS job id already exists";
     case QErr::kInvalidState:
-      return "ERR invalid job state for operation";
+      return "QBADSTATE invalid job state for operation";
     case QErr::kLeaseMismatch:
-      return "ERR lease id mismatch";
+      return "QLEASEMISMATCH lease id mismatch";
     case QErr::kLeaseExpired:
-      return "ERR lease expired";
+      return "QLEASEEXPIRED lease expired";
     case QErr::kDepNotFound:
-      return "ERR dependency job not found";
+      return "QDEPNOTFOUND dependency job not found";
+    case QErr::kDepCycle:
+      return "QDEPCYCLE dependency cycle detected";
     case QErr::kMaxJobsExceeded:
-      return "ERR max jobs per key exceeded";
+      return "QMAXJOBS max jobs per key reached";
     case QErr::kCorruptStream:
       return "ERR corrupt queue stream";
     case QErr::kUnsupportedVersion:
@@ -176,7 +179,17 @@ struct DequeuedJob {
   std::string job_id;
   std::string payload;
   uint64_t lease_id = 0;
-  uint32_t attempt = 0;
+  uint32_t attempts = 0;
+  uint32_t max_attempts = 0;
+  int32_t priority = 0;
+  int64_t lease_expire_at_ms = 0;
+};
+
+struct DequeuedJobView {
+  std::string_view job_id;
+  std::string_view payload;
+  uint64_t lease_id = 0;
+  uint32_t attempts = 0;
   uint32_t max_attempts = 0;
   int32_t priority = 0;
   int64_t lease_expire_at_ms = 0;
