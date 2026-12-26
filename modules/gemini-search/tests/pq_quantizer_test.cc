@@ -344,7 +344,7 @@ TEST(PqCodebookTest, SerializeRoundTripAndTruncationFuzz) {
 
   // Corrupted magic and NaN centroid must fail cleanly
   std::string bad_magic = blob;
-  bad_magic[0] ^= 0xFF;
+  bad_magic[0] ^= 1;
   {
     PqCodebook bad(p);
     size_t bad_pos = 0;
