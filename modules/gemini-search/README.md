@@ -192,7 +192,9 @@ redis-cli FT.CREATE emb_rq_fp16 ON HASH PREFIX 1 doc: SCHEMA \
 
 `PQ_NBITS` defaults to 8. Set `PQ_M` to a positive divisor of `DIM`, or omit it for automatic selection. The code uses `ceil(PQ_M × PQ_NBITS / 8)` bytes per vector. At 768 dimensions the default splits are 96 subspaces for PQ4 and 48 for PQ8. Both use 48 bytes. COSINE adds two bytes per vector. Allow additional space for the shared codebook, document IDs, HNSW edges and any reranking data.
 
-`PQ_ROTATE ON` (default) applies an orthogonal rotation before encoding. `PQ_TRAIN_SIZE` defaults to 1,024 for PQ4 and 4,096 for PQ8. Its minimum is 16 for PQ4 or 256 for PQ8, and the maximum is 1,000,000. Each shard trains independently. Check the vector field's `pq_state` in `FT.INFO` on each shard. Queries use FP32 during `warmup` and `training`, then use the codebook in `trained`.
+`PQ_ROTATE ON` (default) applies an orthogonal rotation before encoding. `PQ_TRAIN_SIZE` defaults to 1,024 for PQ4 and 4,096 for PQ8. Its minimum is 16 for PQ4 or 256 for PQ8, and the maximum is 1,000,000. Only usable vectors count toward the threshold. For COSINE, zero vectors do not count. Search skips a PQ field if its values become non-finite when converted to FP32.
+
+Each shard's primary trains its own codebook. Check the vector field's `pq_state` in `FT.INFO` on each node. Queries use FP32 during `warmup` and `training`, then use the codebook in `trained`. Replicas stay in `warmup` until they receive the primary's codebook or take over training on promotion.
 
 For a second scoring pass, specify `RERANK FP16` or `RERANK SQ8`. `OVERSAMPLE` controls how many candidates KNN retains per requested neighbor and defaults to 4.
 
@@ -200,7 +202,8 @@ For a second scoring pass, specify `RERANK FP16` or `RERANK SQ8`. `OVERSAMPLE` c
 
 ### Recovery and replication
 
-- Standalone and cluster snapshots use Search AUX v8 (with `IndexSpec` v2 and persisted `FLAT PQ` codebooks). Index definitions, synonyms, dictionaries, aliases and configuration live outside the keyspace. Single-key `RESTORE` cannot import an index. HNSW graphs use format v3.
+- Standalone and cluster snapshots use Search AUX v8, `IndexSpec` v2 and HNSW graph format v3. Index definitions, synonyms, dictionaries, aliases and configuration live outside the keyspace. Single-key `RESTORE` cannot import an index.
+- Snapshots preserve the frozen PQ training sample or the trained codebook, including for cluster `SKIPINITIALSCAN` indexes. Keep `aof-use-rdb-preamble yes` for AOF rewrites. The primary also writes each newly committed codebook to the replication stream and incremental AOF.
 - Standalone snapshots store documents, payloads, pending JSON keys and an indicator for unfinished scans. Recovery retries pending JSON writes against the final keyspace, including for `SKIPINITIALSCAN` indexes. Cluster shards rebuild ordinary indexes from local keys. For `SKIPINITIALSCAN`, each shard saves the exact member IDs and refreshes only those keys.
 - During live slot migration the importing primary can receive a JSON key before it owns the slot. If routing rejects the indexer's `JSON.GET`, Search reads the local key from the notification through GeminiJSON's shared API. This keeps migrated documents searchable as soon as the slot changes hands. Deploy the matching JSON and Search modules together. Without the shared API, Search falls back to asynchronous retries. JSONPath and reply limits still apply.
 - `FT.DROPINDEX ... DD` propagates the actual key deletions and a separate index drop so replay is independent of scan progress. `FT.ADD ... PARTIAL` propagates the complete merged document and payload. Run `FT.ALTER` in DB 0.

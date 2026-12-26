@@ -28,7 +28,7 @@ modules/gemini-search/
     search_agg_cmds.cc       # FT.AGGREGATE / CURSOR / 聚合管道与游标生命周期
     search_aux_cmds.cc       # FT.SUG* / DICT* / SYN* / SPELLCHECK / CONFIG / _DEBUG
     search_keyspace.cc       # ON HASH / ON JSON 扫描、后台增量建索引 Timer、Keyspace 事件与 FLUSHDB/LOADING
-    search_rdb.h/.cc         # AUX v8 持久化与加载校验（含 HNSW v3 图块与 FLAT PQ 码本）
+    search_rdb.h/.cc         # AUX v8 持久化与加载校验（含 HNSW v3 图块、PQ 码本和训练样本）
     cluster_topology.h/.cc   # Redis Cluster 检测、Cluster Bus Hello 自动发现、slot_to_master/owns_slots、IP 白名单与 FT._DEBUG CLUSTER
     cluster_coordinator.h/.cc # 分布式 Coordinator 状态机（DDL 预备与提交、SchemaSync、FT.SEARCH/HYBRID/AGGREGATE/INFO/TAGVALS/SPELLCHECK/SUG/PROFILE/CURSOR）
     # ── 纯算法核心层（不 include valkeymodule.h，可独立编译运行 GTest）──
@@ -102,7 +102,9 @@ FLAT 的 PQ4 批量扫描只在误差范围足以排除候选时跳过浮点查�
 
 `GmSearch-` 注册 `aux_save2` 和 `aux_load`，在 `REDISMODULE_AUX_AFTER_RDB` 阶段读写全局状态。模块编码版本固定为 15，AUX 内容版本固定为 8。索引不占用 Redis 键，`rdb_load` 拒绝单键导入。
 
-全局状态包含别名、补全词典、术语词典、配置和 Schema Epoch。每个索引保存字段定义（`IndexSpec` v2，含 PQ 参数）、索引选项、同义词、适用的 HNSW 图块（v3，含 PQ 码本与码字/warmup 向量）以及已训练的 `FLAT PQ` 码本。加载时校验维度、边、码本有限值与节点上限。
+全局状态包含别名、补全词典、术语词典、配置和 Schema Epoch。每个索引保存字段定义（`IndexSpec` v2，含 PQ 参数）、索引选项、同义词和适用的 HNSW 图块（v3）。加载时校验维度、边、码本有限值与节点上限。
+
+PQ 字段达到有效样本阈值时冻结训练样本。COSINE 零向量不计入阈值。训练提交前保存的快照包含冻结的 FP32 样本，恢复后沿用这些样本训练，再为当前存活的文档编码。已提交的 HNSW 码本随图块保存。FLAT 和集群中只保存成员 ID 的 HNSW 索引单独保存码本。
 
 ### 4.2 文档恢复
 
@@ -117,6 +119,8 @@ FLAT 的 PQ4 批量扫描只在误差范围足以排除候选时跳过浮点查�
 ### 4.3 AOF 与复制
 
 保留 `aof-use-rdb-preamble yes`，让 AOF 重写包含 AUX。`FT.ADD ... PARTIAL` 传播合并后的完整文档和载荷。`FT.DROPINDEX ... DD` 分开传播实际删除的键与索引删除命令，确保恢复结果不依赖扫描进度。
+
+分片主节点在主线程提交训练结果后，通过内部命令 `FT._PQBOOK` 将码本写入增量 AOF 和复制流。回放时按原索引名、实例 ID 和字段定位，忽略已删除或已被替换的实例。副本等待主节点的码本。若升主或 AOF 回放结束时仍未收到码本，则用已冻结的样本继续训练。
 
 ---
 

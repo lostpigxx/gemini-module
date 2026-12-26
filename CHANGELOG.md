@@ -9,6 +9,7 @@ All notable changes to `gemini-module` are documented in this file.
 ### `gemini-search` Product Quantization (`QUANTIZATION PQ`, Phase 90)
 
 - Add `QUANTIZATION PQ` to FLAT and HNSW. Each shard trains its own codebook in the background. Use `PQ_NBITS 4|8`, `PQ_M`, `PQ_TRAIN_SIZE` and `PQ_ROTATE ON|OFF` to configure encoding. Inspect `pq_state` in `FT.INFO` to follow training.
+- Preserve frozen PQ training samples and trained codebooks across snapshots, including cluster `SKIPINITIALSCAN` recovery. Propagate committed codebooks to replicas and the incremental AOF.
 - Use PQ4 SIMD FastScan to prune FLAT candidates while retaining floating-point distances and stable document ID tie-breaking. Optional FP16 or SQ8 reranking applies to both KNN results and range thresholds.
 - Correct the inner product distance for FP16 reranking and fix rounding when a FLOAT16 mantissa carries into the exponent.
 
