@@ -2,7 +2,7 @@
 
 ## 1. 概述
 
-`gemini-queue`（`gemini_queue.so`，模块名 `GeminiQueue`，RDB 类型 `GmQueue--`）是面向 **Valkey 9.1+（9.1.1+）** 的 Clean-room C++20 原生延迟 / 优先级 / DAG 任务队列模块，以单 Key 紧凑状态机替代多 Key + 重型 Lua 脚本队列栈。
+`gemini-queue`（`gemini_queue.so`，模块名 `GeminiQueue`，RDB 类型 `GmQueue--`）是面向 **Valkey 9.1.5+** 的 Clean-room C++20 原生延迟 / 优先级 / DAG 任务队列模块，以单 Key 紧凑状态机替代多 Key + 重型 Lua 脚本队列栈。
 
 ## 2. 源码结构与跨平台隔离
 

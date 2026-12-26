@@ -2,9 +2,9 @@
 
 > **Status: Early Iteration / Unstable (No Releases Planned Yet)** — The repository is under active early-stage iteration on `main`. Commands, configuration keys, and internal RDB/AOF/AUX/RPC binary formats may change incompatibly between commits without legacy upgrade shims. Always run the same commit build across all nodes in a replication or cluster deployment.
 >
-> **Target: Valkey 9.1+** (use **9.1.2+** for [asynchronous Search pipelines](modules/gemini-search/README.md#async-search-pipelines), CI uses 9.1.5) · C++20 · [Changelog](CHANGELOG.md) · *(Need Redis 7 support? See archive branch `archive/redis7-valkey9`)*
+> **Target: Valkey 9.1.5** · [Upgrading asynchronous Search pipelines](modules/gemini-search/README.md#async-search-pipelines) · C++20 · [Changelog](CHANGELOG.md) · *(Need Redis 7 support? See archive branch `archive/redis7-valkey9`)*
 
-A collection of nine native **Valkey 9.1+** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`), a Native Delayed / Priority / DAG Task Queue (`gemini-queue`), and conflict-free replicated data types for multi-active deployments (`gemini-crdt`). Every `.so` uses the official Valkey 9.1 `valkeymodule.h` (`ValkeyModule_OnLoad`) and supports Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`).
+A collection of nine native **Valkey 9.1.5+** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`), a Native Delayed / Priority / DAG Task Queue (`gemini-queue`), and conflict-free replicated data types for multi-active deployments (`gemini-crdt`). Every `.so` uses the official Valkey 9.1 `valkeymodule.h` (`ValkeyModule_OnLoad`) and supports Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`).
 
 ## Modules
 
@@ -97,19 +97,19 @@ Delta-state CRDTs (`CRDT.*` command suite) in `gemini_crdt.so`. Every site accep
 
 ## Benchmarks
 
-All 9 modules are benchmarked on **Valkey 9.1.1** (`jemalloc-5.3.0`, Linux `127.0.0.1` loopback, Apple M5 Pro arm64) in the **[Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md)** and analyzed in **[Valkey 9.1.1 Hotspots & Multi-Module Agent Audit](doc/benchmarks/valkey91_hotspots_and_audit.md)**:
+All 9 modules are benchmarked on **Valkey 9.1.5** (`jemalloc-5.3.0`, Linux `127.0.0.1` loopback, Apple M5 Pro arm64) in the **[Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md)**. The [earlier hotspot and Agent audit](doc/benchmarks/valkey91_hotspots_and_audit.md) records the original before-and-after results.
 
-| Module | Compared Against | Measured on Valkey 9.1.1 (`6578f27`) | Section |
+| Module | Compared Against | Measured on Valkey 9.1.5 (`148d352`) | Section |
 |---|---|---|---|
-| **gemini-bloom** | Valkey Bloom 1.0.1 · RedisBloom 2.6.25 · Redis Stack 7.2.0 | `BF.ADD` and `BF.EXISTS` (hit) **114.1k / 114.4k QPS** | [Bloom](doc/benchmarks/head_to_head_report.md#1-gemini-bloom) |
-| **gemini-json** | Valkey JSON 1.0.2 · Redis Stack 7.2.0 | `JSON.SET` and path reads **95.3k / 111.9k QPS**, 100k-integer array **0.76 MB** | [JSON](doc/benchmarks/head_to_head_report.md#2-gemini-json) |
-| **gemini-search** | Valkey Search 1.0.3 · Redis Stack 7.2.0 | BM25 single term **24.9k QPS**, BM25 + TAG **14.0k QPS**, three-node filtered KNN **23.3k QPS** | [Search](doc/benchmarks/head_to_head_report.md#3-gemini-search) |
-| **gemini-bitmap** | Valkey 9.1.1 Native Bitmap (`BITCOUNT` / `BITOP`) | `RB.CARD` and `RB.OPCARD AND` **124.5k / 89.0k QPS** | [Bitmap](doc/benchmarks/head_to_head_report.md#4-gemini-bitmap) |
-| **gemini-timeseries** | RedisTimeSeries (Redis Stack 7.2.0) | `TS.ADD` **111.4k QPS**, `TS.RANGE` with average aggregation **1,790 QPS**, **7.01 B/sample** | [TimeSeries](doc/benchmarks/head_to_head_report.md#5-gemini-timeseries) |
-| **gemini-graph** | Lua Set-BFS Baseline (5k nodes, 25k bi-temporal edges) | `G.SUBGRAPH COMPACT` **7,065 QPS** vs **6,000** for Lua. All 1,200 seed triples matched on node IDs and directed endpoints | [Graph](doc/benchmarks/head_to_head_report.md#6-gemini-graph) |
-| **gemini-ratelimit** | Production EVALSHA Lua (GCRA + 3D Composite) | `RL.THROTTLE` **87.4k QPS**, 5k tenants **5.65 MB** | [RateLimit](doc/benchmarks/head_to_head_report.md#7-gemini-ratelimit) |
-| **gemini-queue** | BullMQ-Style Multi-Key EVALSHA Lua | Five-node DAG **38,412 jobs/s**, 30k-job backlog **9.28 MB** | [Queue](doc/benchmarks/head_to_head_report.md#8-gemini-queue) |
-| **gemini-crdt + syncer** | Valkey Native + Python `crdt_syncer.py` | Rust syncer **69,454 keys/s** over RESP and **57,022 keys/s** over HTTP/2 with zstd. No full deltas on checkpoint resume | [CRDT](doc/benchmarks/head_to_head_report.md#9-gemini-crdt--rust-crdt-syncer) |
+| **gemini-bloom** | Valkey Bloom 1.0.1 · RedisBloom 2.6.25 · Redis Stack 7.2.0 | `BF.ADD` and `BF.EXISTS` (hit) **92.4k / 93.1k QPS** | [Bloom](doc/benchmarks/head_to_head_report.md#1-gemini-bloom) |
+| **gemini-json** | Valkey JSON 1.0.2 · Redis Stack 7.2.0 | `JSON.SET` and path reads **81.4k / 71.5k QPS**, 100k-integer array **0.76 MB** | [JSON](doc/benchmarks/head_to_head_report.md#2-gemini-json) |
+| **gemini-search** | Valkey Search 1.0.3 · Redis Stack 7.2.0 | BM25 single term **22.3k QPS**, BM25 + TAG **13.0k QPS**, three-node filtered KNN **18.0k QPS** | [Search](doc/benchmarks/head_to_head_report.md#3-gemini-search) |
+| **gemini-bitmap** | Valkey 9.1.5 Native Bitmap (`BITCOUNT` / `BITOP`) | `RB.CARD` and `RB.OPCARD AND` **121.9k / 82.6k QPS** | [Bitmap](doc/benchmarks/head_to_head_report.md#4-gemini-bitmap) |
+| **gemini-timeseries** | RedisTimeSeries (Redis Stack 7.2.0) | `TS.ADD` **98.1k QPS**, `TS.RANGE` with average aggregation **1,711 QPS**, **7.01 B/sample** | [TimeSeries](doc/benchmarks/head_to_head_report.md#5-gemini-timeseries) |
+| **gemini-graph** | Lua Set-BFS Baseline (5k nodes, 25k bi-temporal edges) | `G.SUBGRAPH COMPACT` **5,778 QPS** vs **4,991** for Lua. All 1,200 seed triples matched on node IDs and directed endpoints | [Graph](doc/benchmarks/head_to_head_report.md#6-gemini-graph) |
+| **gemini-ratelimit** | Production EVALSHA Lua (GCRA + 3D Composite) | `RL.THROTTLE` **63.9k QPS**, 5k tenants **5.65 MB** | [RateLimit](doc/benchmarks/head_to_head_report.md#7-gemini-ratelimit) |
+| **gemini-queue** | BullMQ-Style Multi-Key EVALSHA Lua | Five-node DAG **32,134 jobs/s**, 30k-job backlog **9.28 MB** | [Queue](doc/benchmarks/head_to_head_report.md#8-gemini-queue) |
+| **gemini-crdt + syncer** | Valkey Native + Python `crdt_syncer.py` | Rust syncer **57,809 keys/s** over RESP and **61,266 keys/s** over HTTP/2 with zstd. No full deltas on checkpoint resume | [CRDT](doc/benchmarks/head_to_head_report.md#9-gemini-crdt--rust-crdt-syncer) |
 
 Reproduce all 9-module head-to-head benchmarks locally:
 ```bash
@@ -119,6 +119,8 @@ python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.
 ---
 
 ## Quick Start
+
+Use Valkey **9.1.5** for the server, integration tests, soak and performance runs. Rebuild both [Docker images](ci/README.md#docker-ci) if you have older cached builds. The module API header is vendored from [Valkey 9.1.5](https://github.com/valkey-io/valkey/blob/9.1.5/src/valkeymodule.h).
 
 ### Build
 
@@ -146,10 +148,10 @@ cmake --build build_tsan --parallel
 
 </details>
 
-### Load a source build into Valkey 9.1+
+### Load a source build into Valkey 9.1.5+
 
 ```bash
-# Valkey 9.1+ (load gemini_json.so before gemini_search.so when indexing JSON documents)
+# Valkey 9.1.5+ (load gemini_json.so before gemini_search.so when indexing JSON documents)
 valkey-server \
   --loadmodule ./build/gemini_bloom.so \
   --loadmodule ./build/gemini_json.so \
@@ -204,7 +206,7 @@ cmake --build build --target gemini_tests --parallel
 (cd build && ctest --output-on-failure)
 # For a single module, use its target, e.g. cmake --build build --target ratelimit_test
 
-# Integration tests (TCL; requires valkey-server 9.1+ in $PATH)
+# Integration tests (TCL; requires valkey-server 9.1.5 in $PATH)
 tclsh modules/gemini-bloom/tests/tcl/bloom_test.tcl ./build/gemini_bloom.so
 tclsh modules/gemini-json/tests/tcl/json_test.tcl ./build/gemini_json.so
 tclsh modules/gemini-search/tests/tcl/search_test.tcl ./build/gemini_search.so

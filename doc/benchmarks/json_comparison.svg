@@ -12,34 +12,34 @@
   <line x1="56" y1="356.0" x2="476" y2="356.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
   <text x="48" y="360.0" text-anchor="end" font-size="10.5" fill="#64748B">0.00</text>
   <line x1="56" y1="295.0" x2="476" y2="295.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="48" y="299.0" text-anchor="end" font-size="10.5" fill="#64748B">33.0k</text>
+  <text x="48" y="299.0" text-anchor="end" font-size="10.5" fill="#64748B">30.1k</text>
   <line x1="56" y1="234.0" x2="476" y2="234.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="48" y="238.0" text-anchor="end" font-size="10.5" fill="#64748B">66.0k</text>
+  <text x="48" y="238.0" text-anchor="end" font-size="10.5" fill="#64748B">60.2k</text>
   <line x1="56" y1="173.0" x2="476" y2="173.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="48" y="177.0" text-anchor="end" font-size="10.5" fill="#64748B">99.0k</text>
+  <text x="48" y="177.0" text-anchor="end" font-size="10.5" fill="#64748B">90.2k</text>
   <line x1="56" y1="112.0" x2="476" y2="112.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="48" y="116.0" text-anchor="end" font-size="10.5" fill="#64748B">132.1k</text>
+  <text x="48" y="116.0" text-anchor="end" font-size="10.5" fill="#64748B">120.3k</text>
   <text x="126.0" y="376" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">JSON.SET</text>
-  <rect x="80.0" y="179.9" width="28" height="176.1" rx="3.5" fill="#2563EB"/>
-  <text x="94.0" y="174.9" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">95.3k</text>
-  <rect x="112.0" y="173.4" width="28" height="182.6" rx="3.5" fill="#F59E0B"/>
-  <text x="126.0" y="168.4" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">98.8k</text>
-  <rect x="144.0" y="174.0" width="28" height="182.0" rx="3.5" fill="#DC2626"/>
-  <text x="158.0" y="169.0" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">98.5k</text>
+  <rect x="80.0" y="190.9" width="28" height="165.1" rx="3.5" fill="#2563EB"/>
+  <text x="94.0" y="185.9" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">81.4k</text>
+  <rect x="112.0" y="167.5" width="28" height="188.5" rx="3.5" fill="#F59E0B"/>
+  <text x="126.0" y="162.5" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">92.9k</text>
+  <rect x="144.0" y="172.9" width="28" height="183.1" rx="3.5" fill="#DC2626"/>
+  <text x="158.0" y="167.9" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">90.3k</text>
   <text x="266.0" y="376" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">JSON.GET $.path</text>
-  <rect x="220.0" y="149.2" width="28" height="206.8" rx="3.5" fill="#2563EB"/>
-  <text x="234.0" y="144.2" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">111.9k</text>
-  <rect x="252.0" y="160.4" width="28" height="195.6" rx="3.5" fill="#F59E0B"/>
-  <text x="266.0" y="155.4" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">105.9k</text>
-  <rect x="284.0" y="157.3" width="28" height="198.7" rx="3.5" fill="#DC2626"/>
-  <text x="298.0" y="152.3" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">107.5k</text>
+  <rect x="220.0" y="211.1" width="28" height="144.9" rx="3.5" fill="#2563EB"/>
+  <text x="234.0" y="206.1" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">71.5k</text>
+  <rect x="252.0" y="155.3" width="28" height="200.7" rx="3.5" fill="#F59E0B"/>
+  <text x="266.0" y="150.3" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">99.0k</text>
+  <rect x="284.0" y="149.2" width="28" height="206.8" rx="3.5" fill="#DC2626"/>
+  <text x="298.0" y="144.2" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">102.0k</text>
   <text x="406.0" y="376" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">JSONPath Filter</text>
-  <rect x="360.0" y="152.4" width="28" height="203.6" rx="3.5" fill="#2563EB"/>
-  <text x="374.0" y="147.4" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">110.2k</text>
-  <rect x="392.0" y="171.1" width="28" height="184.9" rx="3.5" fill="#F59E0B"/>
-  <text x="406.0" y="166.1" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">100.1k</text>
-  <rect x="424.0" y="175.7" width="28" height="180.3" rx="3.5" fill="#DC2626"/>
-  <text x="438.0" y="170.7" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">97.6k</text>
+  <rect x="360.0" y="218.6" width="28" height="137.4" rx="3.5" fill="#2563EB"/>
+  <text x="374.0" y="213.6" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">67.8k</text>
+  <rect x="392.0" y="162.4" width="28" height="193.6" rx="3.5" fill="#F59E0B"/>
+  <text x="406.0" y="157.4" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">95.5k</text>
+  <rect x="424.0" y="170.9" width="28" height="185.1" rx="3.5" fill="#DC2626"/>
+  <text x="438.0" y="165.9" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">91.3k</text>
   <line x1="56" y1="356" x2="476" y2="356" stroke="#94A3B8" stroke-width="1.2"/>
   <line x1="498" y1="98" x2="498" y2="380" stroke="#E2E8F0" stroke-width="1"/>
   <text x="681.0" y="102" text-anchor="middle" font-size="12" font-weight="700" fill="#1E293B">Memory Footprint MB (Lower Better)</text>

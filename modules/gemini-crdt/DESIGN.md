@@ -2,7 +2,7 @@
 
 ## 1. 概述
 
-`gemini-crdt`（`gemini_crdt.so`，模块名 `GeminiCRDT`，RDB 类型 `GmCRDT---`）是面向 **Valkey 9.1+（9.1.1+）** 的 C++20 无冲突复制数据类型模块，提供 PN-Counter、OR-Set、LWW-Register、MV-Register 与 OR-Map 五种类型，以及按因果上下文提取与合并增量的同步命令。各站点独立接受写入，由同步器在站点之间交换增量，合并满足交换律、结合律与幂等律。
+`gemini-crdt`（`gemini_crdt.so`，模块名 `GeminiCRDT`，RDB 类型 `GmCRDT---`）是面向 **Valkey 9.1.5+** 的 C++20 无冲突复制数据类型模块，提供 PN-Counter、OR-Set、LWW-Register、MV-Register 与 OR-Map 五种类型，以及按因果上下文提取与合并增量的同步命令。各站点独立接受写入，由同步器在站点之间交换增量，合并满足交换律、结合律与幂等律。
 
 完整设计见 [`doc/gemini-crdt/crdt-design.md`](../../doc/gemini-crdt/crdt-design.md)。本文只概述源码结构与实现要点。
 

@@ -6,6 +6,8 @@ GitHub Actions runs seven Linux jobs. The [maintainability gate](../doc/maintain
 
 ## Test runner limits and diagnostics
 
+Runtime tests, full-stack soak and head-to-head benchmarks verify the exact server version in [valkey_runtime.py](valkey_runtime.py). They reject stale images even if `EXPECTED_SERVER` is unset. GTest-only builds do not need a server. Run the full benchmark after upgrading, before using any `--only-*` flags. This keeps results from different Valkey versions out of the same report.
+
 `ci/run_tests.sh` uses GNU `timeout` (`gtimeout` from Homebrew coreutils on macOS).
 By default, each parallel job has a 720-second limit and a 10-second termination grace period.
 The Ubuntu x86-64 GTest workflow allows 1,200 seconds per parallel job, including configuration, compilation and CTest.
@@ -24,7 +26,7 @@ The PR workflow sets `SKIP_SOAK_ON_FAILURE=1` to skip Soak only after integratio
 The default, main and Release runs collect both stages even on failure.
 Only runtime modes accept `SKIP_BUILD=1`. Empty CTest selections, disabled Python assertions, invalid job limits and
 missing OpenSSL for integration fail the run. Actions checks `EXPECTED_SERVER` (`Valkey server v=9.1.5 `) and sets `REQUIRE_REDISBLOOM=1`
-for Valkey 9.1 integration (comparing against reference RedisBloom 2.6.25). Linux runtime jobs run under `run_isolated.py` to catch leaked daemons.
+for Valkey 9.1.5 integration (comparing against reference RedisBloom 2.6.25). Linux runtime jobs run under `run_isolated.py` to catch leaked daemons.
 `runner_test.py` checks cleanup, port reservations, worker failures, restart negotiation, failover routing,
 node suspension and deadlines for replication and persistence.
 The nine-module migration test replays a copy of the replica's AOF without peers before rejoining.
@@ -96,30 +98,32 @@ including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF c
 | `ci/bloom_migrate_test.py` | RDB Migration | 4-way RDB migration (`RedisBloom <-> gemini-bloom`, homogeneous, multi-hop chains) verifying `BF.EXISTS` parity. | `python3 ci/bloom_migrate_test.py ./build/gemini_bloom.so /opt/redisbloom.so` |
 | `ci/sdk_compat_test.py` | SDK E2E | End-to-end verification of all 9 modules (`bloom`/`json`/`search`/`bitmap`/`timeseries`/`graph`/`ratelimit`/`queue`/`crdt`) via `redis-py` with strict RESP2 & RESP3 Map assertions. | `python3 ci/sdk_compat_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so ./build/gemini_bitmap.so ./build/gemini_timeseries.so ./build/gemini_graph.so ./build/gemini_ratelimit.so ./build/gemini_queue.so ./build/gemini_crdt.so` |
 | `ci/config_tls_test.py` | Config & Cluster mTLS | Verifies native `CONFIG GET/SET/REWRITE` persistence across all 9 modules (`GeminiBloom.*`/`GeminiJSON.*`/`GeminiBitmap.*`/`GeminiSearch.*`/`GeminiTimeSeries.*`/`GeminiGraph.*`/`GeminiRateLimit.*`/`GeminiQueue.*`/`GeminiCRDT.*`) and 3-node Cluster RPC mTLS (`FT._DEBUG CLUSTER PING`, `FT.CREATE`, `FT.SEARCH`, `FT.AGGREGATE`). | `python3 ci/config_tls_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so ./build/gemini_bitmap.so ./build/gemini_timeseries.so ./build/gemini_graph.so ./build/gemini_ratelimit.so ./build/gemini_queue.so ./build/gemini_crdt.so` |
-| `ci/all_modules_atomic_slot_migration_test.py` | 9-Module Atomic Slot Migration | Loads all 9 modules simultaneously on a 3-node Valkey 9.1 cluster (2 primaries + 1 replica, AOF on target) and verifies `CLUSTER MIGRATESLOTS` digest parity, replica sync, secondary index cleanup, post-migration ops, AOF reload, and cancelled migration cleanup. | `python3 ci/all_modules_atomic_slot_migration_test.py ./build` |
+| `ci/all_modules_atomic_slot_migration_test.py` | 9-Module Atomic Slot Migration | Loads all 9 modules simultaneously on a 3-node Valkey 9.1.5 cluster (2 primaries + 1 replica, AOF on target) and verifies `CLUSTER MIGRATESLOTS` digest parity, replica sync, secondary index cleanup, post-migration ops, AOF reload, and cancelled migration cleanup. | `python3 ci/all_modules_atomic_slot_migration_test.py ./build` |
 | `ci/search_eviction_oom_test.py` | Eviction & OOM | Verifies `allkeys-lru`/`volatile-lru` zero-ghost-doc parity and `noeviction` OOM boundary under `maxmemory`. | `python3 ci/search_eviction_oom_test.py ./build/gemini_search.so` |
 | `ci/search_ha_multimodule_test.py` | HA & Multi-Module | Master→Replica `PSYNC`, `BGREWRITEAOF` replay, bidirectional `gemini_json.so` + `gemini_search.so` load-order & `BGSAVE` recovery. | `python3 ci/search_ha_multimodule_test.py ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/search_p0_regression_test.py` | Audit Regression | Regression suite for `fork()` AB-BA deadlock, `aof-use-rdb-preamble`, OOM accounting, `FT.CONFIG` security, `SWAPDB`, Top-K `PSYNC`, and forced asynchronous INKEYS pipelines over RESP2 and RESP3. | `python3 ci/search_p0_regression_test.py ./build/gemini_search.so ./build/gemini_bloom.so` |
-| `ci/json_cluster_test.py` | JSON Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`/`CROSSSLOT`, and live slot `MIGRATE` fidelity for `gemini-json`. | `python3 ci/json_cluster_test.py ./build/gemini_json.so` |
-| `ci/bitmap_cluster_test.py` | Bitmap Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`/`CROSSSLOT`, `RB.OP`/`RB.OPCARD` slot validation, and live `MIGRATE` for `gemini-bitmap`. | `python3 ci/bitmap_cluster_test.py ./build/gemini_bitmap.so` |
-| `ci/timeseries_cluster_test.py` | TimeSeries Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`/`CROSSSLOT`, Compaction Rules, and live `MIGRATE` for `gemini-timeseries`. | `python3 ci/timeseries_cluster_test.py ./build/gemini_timeseries.so` |
-| `ci/graph_cluster_test.py` | Graph Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`, and live `MIGRATE` preserving `EdgeId` and canonical digest for `gemini-graph`. | `python3 ci/graph_cluster_test.py ./build/gemini_graph.so` |
+| `ci/json_cluster_test.py` | JSON Cluster | 3-node Valkey 9.1.5 Cluster routing, `MOVED`/`CROSSSLOT`, and live slot `MIGRATE` fidelity for `gemini-json`. | `python3 ci/json_cluster_test.py ./build/gemini_json.so` |
+| `ci/bitmap_cluster_test.py` | Bitmap Cluster | 3-node Valkey 9.1.5 Cluster routing, `MOVED`/`CROSSSLOT`, `RB.OP`/`RB.OPCARD` slot validation, and live `MIGRATE` for `gemini-bitmap`. | `python3 ci/bitmap_cluster_test.py ./build/gemini_bitmap.so` |
+| `ci/timeseries_cluster_test.py` | TimeSeries Cluster | 3-node Valkey 9.1.5 Cluster routing, `MOVED`/`CROSSSLOT`, Compaction Rules, and live `MIGRATE` for `gemini-timeseries`. | `python3 ci/timeseries_cluster_test.py ./build/gemini_timeseries.so` |
+| `ci/graph_cluster_test.py` | Graph Cluster | 3-node Valkey 9.1.5 Cluster routing, `MOVED`, and live `MIGRATE` preserving `EdgeId` and canonical digest for `gemini-graph`. | `python3 ci/graph_cluster_test.py ./build/gemini_graph.so` |
 | `ci/ratelimit_cluster_test.py` | RateLimit Cluster | Slot migration and settlement of active leases | `python3 ci/ratelimit_cluster_test.py ./build/gemini_ratelimit.so` |
 | `ci/queue_cluster_test.py` | Queue Cluster | Routing, live slot migration and active lease state | `python3 ci/queue_cluster_test.py ./build/gemini_queue.so` |
-| `ci/cluster_test.py` | Cluster Integration | 9-stage Valkey 9.1 Cluster suite: routing/`MOVED`/`CROSSSLOT`, 6-type `MIGRATE`, distributed `FT.SEARCH`/`FT.HYBRID`/DFS/`FT.AGGREGATE` (12 reducers + cross-node cursors), DDL broadcast/rollback/self-healing, 500-slot live `MIGRATE`, 6-node `SIGKILL` failover, and `CLUSTER_AUTH_TOKEN`. | `python3 ci/cluster_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so` |
+| `ci/cluster_test.py` | Cluster Integration | 9-stage Valkey 9.1.5 Cluster suite: routing/`MOVED`/`CROSSSLOT`, 6-type `MIGRATE`, distributed `FT.SEARCH`/`FT.HYBRID`/DFS/`FT.AGGREGATE` (12 reducers + cross-node cursors), DDL broadcast/rollback/self-healing, 500-slot live `MIGRATE`, 6-node `SIGKILL` failover, and `CLUSTER_AUTH_TOKEN`. | `python3 ci/cluster_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/linux_combined_chaos_test.py` | Combined Chaos | 6-node (3M+3R) 3-module Cluster with `CLUSTER_AUTH_TOKEN` + `ASYNC_MIN_DOCS=1`, simultaneously injecting `BGSAVE`, live `MIGRATE`, and master `SIGKILL` failover under concurrent RESP3 traffic. | `python3 ci/linux_combined_chaos_test.py ./build/gemini_bloom.so ./build/gemini_json.so ./build/gemini_search.so` |
 | `ci/*_soak_test.py` | Lightweight Soak | Per-module and Cluster soak scripts included in CI Stage 3 (see [Lightweight Soak](#1-lightweight-soak-included-in-ci)). | See table below |
 | `ci/run_full_soak.sh` + `ci/soak_full/` | Full-Stack Soak | Manual 9-module soak framework with 6 scale modes and 8 stress profiles. | `ci/run_full_soak.sh <mode> [--profile <name>]` |
 | `ci/bitmap_heavy_soak_test.py` | Heavy Bitmap Soak | Standalone 2 GB / 30-minute multi-workload soak for `gemini-bitmap` (RDB/AOF reload, `PSYNC`, `MIGRATE`, TTL/eviction). | `SOAK_DURATION_SEC=1800 TARGET_MEM_MB=2048 python3 ci/bitmap_heavy_soak_test.py ./build/gemini_bitmap.so` |
 | `ci/run_benchmarks.sh` | Microbenchmarks | Builds and runs `bloom_bench`, `json_bench`, `search_bench`, `bitmap_bench`, `ts_bench`, `graph_bench`, and `rl_bench`, with optional Markdown report output. | `bash ci/run_benchmarks.sh [--out bench_report.md]` |
 | `ci/search_cluster_bench.py` | Cluster Benchmark | Standalone vs 3-node Cluster benchmark (15k docs, 128d HNSW): throughput, coordination latency, and QTF bandwidth. | `python3 ci/search_cluster_bench.py ./build/gemini_search.so` |
-| `ci/head_to_head_bench.py` + `ci/gen_bench_charts.py` | Head-to-Head Benchmark | Reproducible Docker container comparison (`gemini-module` vs `Valkey Bundle 9.0.5`, `RedisBloom 2.6.25`, and Redis Native Bitmaps, optional `Redis Stack`) with SVG chart & report generation. | `python3 ci/head_to_head_bench.py [--only-bitmap]` |
+| `ci/head_to_head_bench.py` + `ci/gen_bench_charts.py` | Head-to-Head Benchmark | Reproducible Docker container comparison (`gemini-module` vs `Valkey Bundle 9.0.5`, `RedisBloom 2.6.25`, and Valkey Native Bitmaps, optional `Redis Stack`) with SVG chart & report generation. | `python3 ci/head_to_head_bench.py [--only-bitmap]` |
 
 ---
 
 ## Docker CI
 
-A single offline-capable Valkey 9.1 CI image is provided:
+Use the [Valkey 9.1.5 API header](https://github.com/valkey-io/valkey/blob/9.1.5/src/valkeymodule.h) as the source for `include/third_party/valkeymodule.h`. Keep the vendored file byte-for-byte identical.
+
+A single offline-capable Valkey 9.1.5 CI image is provided:
 - [Dockerfile.valkey9](../Dockerfile.valkey9) builds from the preloaded [ci/Dockerfile.valkey9-deps](Dockerfile.valkey9-deps) image (`valkey/valkey:9.1.5`, Debian 13 / GCC 14), compiles reference `RedisBloom 2.6.25` from `deps/` offline, builds all 9 modules with Ninja, and runs the full `ci/run_tests.sh` suite with `EXPECTED_SERVER="Valkey server v=9.1.5 "` and `REQUIRE_REDISBLOOM=1`.
 
 ```bash
@@ -186,7 +190,7 @@ For a one-hour run, open **Actions → Soak → Run workflow**, select `main` an
 
 Each job shows the report summary and uploads `soak-mini-linux-<arch>-attempt-<n>` for 14 days. The artifact includes `report.md`, `metrics.csv`, `metrics.sqlite`, `console.log` and any available failure diagnostics. The `disk.csv` file records free space in the workspace and `/tmp` every 30 seconds.
 
-Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (stress scenario). Requires a local `valkey-server` (9.1+) binary and the Python `redis` package.
+Driven by two orthogonal axes — `--mode` (scale/duration) and `--profile` (stress scenario). Requires a local `valkey-server` (9.1.5) binary and the Python `redis` package.
 
 In every profile, Queue, RateLimit, and CRDT each receive 6% of the weighted workload selections. The remaining 82% preserves the profile's original ratios. Each writer rotates through a fixed number of keys. Seven additional control keys share a slot so the cluster profile migrates all seven together.
 

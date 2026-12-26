@@ -1,7 +1,7 @@
 # Valkey 9.1.1 Full 9-Module Benchmark Hotspots & Multi-Module Agent Audit (Before vs. After)
 
 > Date: `2026-12-26` · Target: `Valkey server v=9.1.1` (`jemalloc-5.3.0`, Linux `aarch64` container)<br>
-> Full benchmark report & SVGs: [head_to_head_report.md](head_to_head_report.md) · Raw JSON: [head_to_head_results.json](head_to_head_results.json)<br>
+> Historical [9.1.1 report](https://github.com/lostpigxx/gemini-module/blob/5395338e68edbb3b0d01ddbb94645ffede5e9636/doc/benchmarks/head_to_head_report.md) and [raw JSON](https://github.com/lostpigxx/gemini-module/blob/5395338e68edbb3b0d01ddbb94645ffede5e9636/doc/benchmarks/head_to_head_results.json) · [Current 9.1.5 measurements](head_to_head_report.md)<br>
 > Agent E2E protocol audit JSON: [agent_protocol_audit.json](agent_protocol_audit.json) (`161 checks, 0 findings`) · Demo: [`examples/agent_graphrag/`](../../examples/agent_graphrag/README.md)
 
 This report tracks the full closed-loop cycle of **using real Valkey 9.1.1 9-module benchmarks + a 4-module AI Agent E2E workflow (`ratelimit + queue + search + graph`, RESP2 & RESP3)** to expose design defects and performance hotspots — and verifying every fix with measured before/after numbers.
@@ -26,7 +26,7 @@ This report tracks the full closed-loop cycle of **using real Valkey 9.1.1 9-mod
 
 ### Post-review measurements at `6578f27`
 
-The [full report](head_to_head_report.md) and [raw results](head_to_head_results.json) cover all nine modules. Vector loading used the same 16-item pipeline on all servers. The Valkey Search 1.0.3 comparison enabled the coordinator on every cluster node. Both engines returned a known vector from every shard through each coordinator. All four single-node and cluster runs completed with zero request errors. The runner now rejects incomplete measurements.
+The [full report](https://github.com/lostpigxx/gemini-module/blob/5395338e68edbb3b0d01ddbb94645ffede5e9636/doc/benchmarks/head_to_head_report.md) and [raw results](https://github.com/lostpigxx/gemini-module/blob/5395338e68edbb3b0d01ddbb94645ffede5e9636/doc/benchmarks/head_to_head_results.json) cover all nine modules. Vector loading used the same 16-item pipeline on all servers. The Valkey Search 1.0.3 comparison enabled the coordinator on every cluster node. Both engines returned a known vector from every shard through each coordinator. All four single-node and cluster runs completed with zero request errors. The runner now rejects incomplete measurements.
 
 - Search refreshed ownership before scatter. Filtered KNN on three nodes processed **23,304.2 QPS** with **0.455 ms P99** and **0 errors**. The earlier 50 ms cache could omit documents immediately after migration. Its throughput is excluded from the comparison.
 - Graph used 5,000 nodes and 25,000 unique directed edges after 1,000 replacements. All 5,000 current adjacency sets matched. A two-hop traversal from three seeds can reach 93 nodes and 90 edges. A bound of 100 for each avoids order-dependent truncation. All 1,200 seed triples matched on nodes and directed endpoints in full, compact and Lua replies. COMPACT returned typed triples at **7,065.2 QPS** and Lua returned endpoint pairs at **5,999.6 QPS**. The previous comparison used stale edges and a 50-node limit and has been withdrawn.

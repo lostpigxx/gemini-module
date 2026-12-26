@@ -1,6 +1,6 @@
 # Multi-Module AI Agent Runtime & Bi-Temporal GraphRAG Demo
 
-An end-to-end, self-contained **Valkey 9.1+** AI Agent sample that runs **four native modules inside one Valkey process** — [`gemini-ratelimit`](../../modules/gemini-ratelimit/README.md) + [`gemini-queue`](../../modules/gemini-queue/README.md) + [`gemini-search`](../../modules/gemini-search/README.md) + [`gemini-graph`](../../modules/gemini-graph/README.md) — plus a built-in **RESP2 / RESP3 Protocol & Ergonomics Auditor** designed to surface real cross-module API friction and edge cases early.
+An end-to-end, self-contained **Valkey 9.1.5** AI Agent sample that runs **four native modules inside one Valkey process** — [`gemini-ratelimit`](../../modules/gemini-ratelimit/README.md) + [`gemini-queue`](../../modules/gemini-queue/README.md) + [`gemini-search`](../../modules/gemini-search/README.md) + [`gemini-graph`](../../modules/gemini-graph/README.md) — plus a built-in **RESP2 / RESP3 Protocol & Ergonomics Auditor** designed to surface real cross-module API friction and edge cases early.
 
 ## End-to-End Architecture
 
@@ -30,7 +30,9 @@ flowchart TD
 4. **RESP2 vs. RESP3 Protocol Auditor (`protocol_audit.py`)**:
    - Runs the entire workflow under both `protocol=2` and `protocol=3` and records every reply-shape discrepancy, RESP3 type mismatch (bool-as-int, double-as-str), error-code ambiguity, and cross-module naming mismatch.
 
-## Quick Start (Linux Container / Valkey 9.1.1)
+## Quick Start (Linux Container / Valkey 9.1.5)
+
+Rebuild the [Linux image](../../ci/README.md) with the 9.1.5 dependencies before running the demo.
 
 ```bash
 # Full 4-module Agent workflow under both RESP2 and RESP3

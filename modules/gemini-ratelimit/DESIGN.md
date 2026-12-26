@@ -2,7 +2,7 @@
 
 ## 1. 概述
 
-`gemini-ratelimit`（`gemini_ratelimit.so`，模块名 `GeminiRateLimit`，RDB 类型 `GmRLimit-`）是面向 **Valkey 9.1+（9.1.1+）** 的 Clean-room C++20 复合限流与配额引擎模块，聚焦 AI Gateway 多维原子限流（RPM + TPM + 并发槽位）与 LLM 两阶段结算场景。
+`gemini-ratelimit`（`gemini_ratelimit.so`，模块名 `GeminiRateLimit`，RDB 类型 `GmRLimit-`）是面向 **Valkey 9.1.5+** 的 Clean-room C++20 复合限流与配额引擎模块，聚焦 AI Gateway 多维原子限流（RPM + TPM + 并发槽位）与 LLM 两阶段结算场景。
 
 ## 2. 源码结构与跨平台隔离
 

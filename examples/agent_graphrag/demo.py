@@ -2,7 +2,7 @@
 """Bi-Temporal AI Agent Memory & GraphRAG Demo (gemini-search + gemini-graph).
 
 Demonstrates capabilities unique to running gemini-search and gemini-graph inside
-the same Valkey 9.1+ process:
+the same Valkey 9.1.5 process:
   1. Multi-hop GraphRAG: FT.HYBRID (BM25 + HNSW RRF) -> G.PPR (WEIGHTED_SEEDS) -> G.SUBGRAPH
      vs. Pure Vector RAG (*=>[KNN ...]), showing how graph diffusion recovers 2-hop
      dependencies and architectural decisions invisible to vector similarity alone.
@@ -17,7 +17,7 @@ Usage:
   # Auto-start a local valkey-server with ./build/gemini_{search,graph}.so:
   python3 examples/agent_graphrag/demo.py --auto-start
 
-  # Or connect to an already-running Valkey 9.1+ server with both modules loaded:
+  # Or connect to an already-running Valkey 9.1.5 server with both modules loaded:
   python3 examples/agent_graphrag/demo.py --host 127.0.0.1 --port 6379
 """
 

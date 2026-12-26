@@ -3,7 +3,7 @@
 ## 1. 概述
 
 ### 1.1 产品定位
-`gemini-json`（`gemini_json.so`）是面向 **Valkey 9.1+**（基线 Valkey 9.1.1）的 Clean-room C++20 JSON 数据类型模块，提供与 RedisJSON 命令集兼容的 JSONPath 读写、数组/对象/字符串/数值原地操作、RFC 7396 Merge Patch、RDB/AOF 持久化及与 `gemini-search`（`ON JSON`）联动的 keyspace 通知。
+`gemini-json`（`gemini_json.so`）是面向 **Valkey 9.1.5+**的 Clean-room C++20 JSON 数据类型模块，提供与 RedisJSON 命令集兼容的 JSONPath 读写、数组/对象/字符串/数值原地操作、RFC 7396 Merge Patch、RDB/AOF 持久化及与 `gemini-search`（`ON JSON`）联动的 keyspace 通知。
 
 ### 1.2 支持命令列表
 

@@ -1,6 +1,6 @@
 # gemini-crdt-syncer
 
-Production-grade, single-binary cross-datacenter synchronization daemon for [`gemini-crdt`](../../modules/gemini-crdt/README.md) on **Valkey 9.1+**.
+Production-grade, single-binary cross-datacenter synchronization daemon for [`gemini-crdt`](../../modules/gemini-crdt/README.md) on **Valkey 9.1.5+**.
 
 It upgrades the zero-dependency Python reference implementation ([`examples/crdt_syncer/crdt_syncer.py`](../../examples/crdt_syncer/crdt_syncer.py)) with:
 
@@ -224,7 +224,7 @@ Health endpoints: `GET /healthz` (process liveness) and `GET /readyz` (readiness
 cargo test
 cargo test --features full
 
-# Full multi-site soak test (Valkey 9.1.1 + gemini_crdt.so, direct + HTTP, AOF rewrite, restart, failover)
+# Full multi-site soak test (Valkey 9.1.5 + gemini_crdt.so, direct + HTTP, AOF rewrite, restart, failover)
 CRDT_SYNCER_BIN=./tools/crdt-syncer/target/release/gemini-crdt-syncer \
   SOAK_DURATION_SEC=30 python3 ci/crdt_soak_test.py ./build/gemini_crdt.so
 
@@ -261,18 +261,20 @@ python3 tools/crdt-syncer/tests/ops_e2e_test.py \
   --module ./build/gemini_crdt.so --test-otel
 ```
 
-## Benchmark (Valkey 9.1.1, 3,000 CRDT OR-Map Keys, Apple Silicon Linux/arm64)
+## Benchmark (Valkey 9.1.5, 3,000 CRDT OR-Map keys, Linux arm64)
+
+These measurements use the same [nine-module run](../../doc/benchmarks/head_to_head_report.md#9-gemini-crdt--rust-crdt-syncer) and [raw data](../../doc/benchmarks/head_to_head_results.json) as the main README. Each transport uses the corresponding Python implementation as its baseline.
 
 | Implementation & Transport | Wall Time | Throughput | Speedup |
 | :--- | ---: | ---: | ---: |
-| Python `crdt_syncer.py` (Direct RESP) | 0.212 s | 14,154 keys/s | 1.0× |
-| **Rust `gemini-crdt-syncer` (Direct Pipeline)** | **0.023 s** | **131,481 keys/s** | **9.3×** |
-| Python `crdt_syncer.py` (HTTP/1.1) | 130.006 s | 23 keys/s | 1.0× |
-| **Rust `gemini-crdt-syncer` (HTTP/1.1 Batch + zstd)** | **0.048 s** | **62,762 keys/s** | **2,717×** |
+| Python (Direct RESP) | 0.267 s | 11,237.5 keys/s | 1.00× |
+| Rust (Direct Pipeline) | 0.052 s | 57,808.6 keys/s | 5.14× |
+| Python (HTTP/1.1) | 128.060 s | 23.4 keys/s | 1.00× |
+| Rust (HTTP/2 Batch+zstd) | 0.049 s | 61,265.6 keys/s | 2,618.19× |
 
 ## Roadmap
 
 - **Phase 1 (Completed)**: Production core daemon — GMCD v2 codec, Standalone/Cluster Valkey pipelining, hot-key coalescing, per-peer async workers, Direct RESP + HTTP/2 batch/zstd transport (with `/v1/merge` fallback), `rustls` TLS/mTLS, `redb` checkpoint/resume, Prometheus `/metrics` + `/healthz` + `/readyz`, `gc-floor`, graceful shutdown, and Valkey 9.1.1 soak/E2E verification.
 - **Phase 2 (Completed)**: Message-queue transports (`--features nats,kafka,mq`) — `async-nats` (Core + JetStream durable explicit-ack) and pure-Rust Kafka (`rskafka`) sender & receiver, `GMQE` v1 zstd batch envelope + JSON fallback, `redb` Kafka consumer offset resume, MQ Prometheus metrics, and 3-site Valkey 9.1.1 soak/chaos verification (duplication, out-of-order replay, TCP drops, live broker restart, AOF restart, failover).
 - **Phase 3 (Completed)**: Operational hardening — `SIGHUP` dynamic peer/rate-limit/TTL hot-reload with safe rollback, per-peer bytes/sec & keys/sec token-bucket rate limiters, runtime checkpoint TTL pruning + offline `checkpoint inspect | prune | compact` CLI, and optional OpenTelemetry OTLP/HTTP trace export (`--features otel` / `--features full`).
-- **Phase 4 (CI & Container Done; Release Deferred)**: GitHub Actions `linux-crdt-syncer` regression job (`ubuntu-22.04` + `valkey/valkey:9.1.1` + `nats:2-alpine`) and minimal multi-stage `Dockerfile` are in place; Release tarball packaging will be wired into `.github/workflows/release.yml` when releases are planned.
+- **Phase 4 (CI & Container Done; Release Deferred)**: GitHub Actions `linux-crdt-syncer` regression job (`ubuntu-22.04` + `valkey/valkey:9.1.5` + `nats:2-alpine`) and minimal multi-stage `Dockerfile` are in place; Release tarball packaging will be wired into `.github/workflows/release.yml` when releases are planned.

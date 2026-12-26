@@ -1,5 +1,7 @@
 # gemini-crdt 后续事项
 
+> 当前主线以 [Valkey 9.1.5](../../modules/gemini-crdt/README.md) 为基线。下文中的旧版本仅用于说明当时的设计或验收环境。
+
 本文记录首版尚未实现或尚未验证的事项。每一项给出现状、需要完成的工作和验收方法。设计依据见 [crdt-design.md](crdt-design.md)，已知限制见该文 15 节。
 
 | 编号 | 事项 | 类别 | 状态 |

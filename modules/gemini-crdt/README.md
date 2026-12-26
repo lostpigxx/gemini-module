@@ -1,6 +1,6 @@
 # gemini-crdt
 
-> Native C++20 conflict-free replicated data types for multi-active deployments on **Valkey 9.1+** (`9.1.1+`)
+> Native C++20 conflict-free replicated data types for multi-active deployments on **Valkey 9.1.5+**
 > (`gemini_crdt.so`, module `GeminiCRDT`, RDB type `GmCRDT---`).
 
 `gemini-crdt` stores PN-Counters, OR-Sets, LWW-Registers, MV-Registers and OR-Maps as module keys. Every site
@@ -113,7 +113,7 @@ synchronization commands only to the syncer user.
   `CRDT.GC key FLOOR ctx`), so replicas apply exactly the same dots. Replicas reject local writes and external merges with `READONLY`.
 - **Cluster.** All commands are single-key with key specs. Both classic `MIGRATE` resharding and Valkey 9.1 atomic slot
   migration (`CLUSTER MIGRATESLOTS`) preserve state, `DEBUG DIGEST-VALUE`, replicas, and AOF; the next write on the
-  target allocates a new writer (`ci/crdt_atomic_slot_migration_test.py`, verified on Valkey 9.1.1).
+  target allocates a new writer (`ci/crdt_atomic_slot_migration_test.py`, verified on Valkey 9.1.5).
 
 ## Limits
 
