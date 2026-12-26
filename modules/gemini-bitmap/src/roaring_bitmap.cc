@@ -57,8 +57,7 @@ RoaringBitmap& RoaringBitmap::operator=(RoaringBitmap&& other) noexcept {
   return *this;
 }
 
-void RoaringBitmap::Clear() {
-  low_shard_.Clear();
+void RoaringBitmap::ClearHighShards() {
   for (uint32_t i = 0; i < high_size_; i++) {
     FreeRoaring32(high_shards_[i].shard);
   }
@@ -66,6 +65,11 @@ void RoaringBitmap::Clear() {
   high_shards_ = nullptr;
   high_size_ = 0;
   high_cap_ = 0;
+}
+
+void RoaringBitmap::Clear() {
+  low_shard_.Clear();
+  ClearHighShards();
   total_card_ = 0;
 }
 

@@ -26,13 +26,20 @@ void DestroyBitmap(RoaringBitmap* bm) {
   RMFree(bm);
 }
 
-RoaringBitmap* BitmapAnd(const RoaringBitmap& a, const RoaringBitmap& b) {
-  RoaringBitmap* out = AllocBitmap();
-  if (a.Empty() || b.Empty()) return out;
+void BitmapAndInto(RoaringBitmap* dst, const RoaringBitmap& a, const RoaringBitmap& b) {
+  if (!dst) return;
+  if (a.Empty() || b.Empty()) {
+    dst->Clear();
+    return;
+  }
 
   if (!a.LowShard().Empty() && !b.LowShard().Empty()) {
-    out->LowShard() = Roaring32And(a.LowShard(), b.LowShard());
+    dst->LowShard().AssignAnd(a.LowShard(), b.LowShard());
+  } else {
+    dst->LowShard().Clear();
   }
+
+  if (dst->HighShardCount() > 0) dst->ClearHighShards();
   uint32_t i = 0;
   uint32_t j = 0;
   while (i < a.HighShardCount() && j < b.HighShardCount()) {
@@ -44,12 +51,17 @@ RoaringBitmap* BitmapAnd(const RoaringBitmap& a, const RoaringBitmap& b) {
       j++;
     } else {
       Roaring32 s = Roaring32And(*a.HighShardAt(i).shard, *b.HighShardAt(j).shard);
-      if (!s.Empty()) out->AppendHighShard(ha, std::move(s));
+      if (!s.Empty()) dst->AppendHighShard(ha, std::move(s));
       i++;
       j++;
     }
   }
-  out->RecomputeCardinality();
+  dst->RecomputeCardinality();
+}
+
+RoaringBitmap* BitmapAnd(const RoaringBitmap& a, const RoaringBitmap& b) {
+  RoaringBitmap* out = AllocBitmap();
+  BitmapAndInto(out, a, b);
   return out;
 }
 

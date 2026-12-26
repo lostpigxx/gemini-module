@@ -35,8 +35,9 @@ struct ArrayContainer {
 
 struct BitsetContainer {
   uint64_t words[kBitsetWords];
-  uint32_t card;
 };
+static_assert(sizeof(BitsetContainer) == kBitsetWords * sizeof(uint64_t),
+              "BitsetContainer must stay exact 8 KiB for jemalloc size class parity");
 
 struct RunContainer {
   Run16* runs;
@@ -47,25 +48,31 @@ struct RunContainer {
 
 // Owning handle to a single 16-bit Roaring container.
 // Empty state is represented by ptr == nullptr.
+// `bitset_card` lives in the 4-byte alignment gap after `type` so BitsetContainer
+// remains an exact 8192-byte allocation while Container stays 16 bytes.
 struct Container {
   ContainerType type = ContainerType::kArray;
+  uint32_t bitset_card = 0;
   void* ptr = nullptr;
 
   Container() = default;
-  Container(ContainerType t, void* p) : type(t), ptr(p) {}
+  Container(ContainerType t, void* p, uint32_t bcard = 0) : type(t), bitset_card(bcard), ptr(p) {}
   ~Container() { Destroy(); }
 
   Container(const Container&) = delete;
   Container& operator=(const Container&) = delete;
 
-  Container(Container&& other) noexcept : type(other.type), ptr(other.ptr) {
+  Container(Container&& other) noexcept : type(other.type), bitset_card(other.bitset_card), ptr(other.ptr) {
+    other.bitset_card = 0;
     other.ptr = nullptr;
   }
   Container& operator=(Container&& other) noexcept {
     if (this != &other) {
       Destroy();
       type = other.type;
+      bitset_card = other.bitset_card;
       ptr = other.ptr;
+      other.bitset_card = 0;
       other.ptr = nullptr;
     }
     return *this;
@@ -74,6 +81,15 @@ struct Container {
   bool Empty() const { return ptr == nullptr; }
   void Destroy();
   Container Clone() const;
+
+  // Release an owned BitsetContainer* for caller-managed buffer recycling.
+  BitsetContainer* ReleaseBitset() {
+    if (type != ContainerType::kBitset || !ptr) return nullptr;
+    auto* bc = static_cast<BitsetContainer*>(ptr);
+    ptr = nullptr;
+    bitset_card = 0;
+    return bc;
+  }
 
   // Factory helpers
   static Container MakeSingle(uint16_t x);
@@ -123,12 +139,15 @@ struct Container {
   void ConvertToArray();
   void ConvertToRun();
 };
+static_assert(sizeof(Container) == 16, "Container must stay 16 bytes with inline bitset_card");
 
 // Binary container set operations (returning new Container, may be Empty()).
 Container ContainerAnd(const Container& a, const Container& b);
+Container ContainerAndReuse(const Container& a, const Container& b, BitsetContainer** reusable_bc);
 Container ContainerOr(const Container& a, const Container& b);
 Container ContainerXor(const Container& a, const Container& b);
 Container ContainerAndNot(const Container& a, const Container& b);
+void FreeRecycledBitset(BitsetContainer* bc);
 
 // Zero-materialization analytics.
 uint32_t ContainerAndCard(const Container& a, const Container& b);

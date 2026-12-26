@@ -332,6 +332,22 @@ assert_eq "OP XOR self deletes dst" [redis_command $fd EXISTS dst_del] "0"
 redis_command $fd RB.ADD dst_del 1 2 3
 assert_eq "OP DIFF self clears dst" [redis_command $fd RB.OP DIFF dst_del s1 s1] "0"
 assert_eq "OP DIFF self deletes dst" [redis_command $fd EXISTS dst_del] "0"
+# In-place RB.OP AND overwriting existing bitmap clears TTL, handles empty deletion, and preserves aliased dest==src
+redis_command $fd RB.SETRANGE dst_ip 0 10000
+redis_command $fd EXPIRE dst_ip 300
+assert_eq "dst_ip has TTL before overwrite" [expr {[redis_command $fd PTTL dst_ip] > 0}] "1"
+assert_eq "OP AND in-place overwrite" [redis_command $fd RB.OP AND dst_ip s1 s2] "51"
+assert_eq "OP AND in-place clears TTL" [redis_command $fd PTTL dst_ip] "-1"
+assert_eq "OP AND in-place cardinality" [redis_command $fd RB.CARD dst_ip] "51"
+redis_command $fd RB.ADD disj_src 999999
+assert_eq "OP AND in-place empty deletes dst" [redis_command $fd RB.OP AND dst_ip s1 disj_src] "0"
+assert_eq "OP AND in-place empty key absent" [redis_command $fd EXISTS dst_ip] "0"
+redis_command $fd RB.ADD alias_a 10 20 30 40
+redis_command $fd RB.ADD alias_b 20 40 60
+assert_eq "OP AND aliased dest==src" [redis_command $fd RB.OP AND alias_a alias_a alias_b] "2"
+assert_eq "OP AND aliased dest==src contains 20" [redis_command $fd RB.GET alias_a 20] "1"
+assert_eq "OP AND aliased dest==src drops 10" [redis_command $fd RB.GET alias_a 10] "0"
+redis_command $fd DEL disj_src alias_a alias_b
 assert_eq "OP single source AND" [redis_command $fd RB.OP AND dst_single s1] "100"
 assert_eq "OPCARD single source" [redis_command $fd RB.OPCARD OR s1] "100"
 set empty_payload "GMBM\x01\x00\x00\x00\x00"

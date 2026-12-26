@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### `gemini-bitmap` materialized `RB.OP AND` & dense memory optimization
+
+- Compacted `BitsetContainer` to an exact 8,192-byte (8 KiB) allocation by storing `bitset_card` in `Container`'s existing alignment padding (`sizeof(Container) == 16`), cutting 1M-bit dense bitmap memory by 20% (`160.37 KB` → `128.37 KB`, parity with native Valkey bitmaps).
+- Upgraded NEON and AVX2 bitset popcount/store kernels to block-accumulated reductions (cutting NEON horizontal reductions from 256 to 1 per container), eliminated redundant zero-fill/memcpy/run-scan work on dense `Bitset × Bitset` operations, and added non-aliased in-place destination reuse (`Roaring32::AssignAnd` / `BitmapAndInto`) in `RB.OP AND` (boosting dense 1M-bit `RB.OP AND` from `45.6k` to `81.5k` QPS on Valkey 9.1.5, 1.24× vs native `BITOP AND`).
+
 ### Search shard reads (Phase 89)
 
 - FT.SEARCH, FT.HYBRID and FT.AGGREGATE now share slot ownership and index readiness checks. Migration tests verify that all three report pending SKIPINITIALSCAN membership on local and remote shards and resume serving results after synchronization.

@@ -49,6 +49,7 @@ class RoaringBitmap {
   RoaringBitmap& operator=(RoaringBitmap&& other) noexcept;
 
   void Clear();
+  void ClearHighShards();
   RoaringBitmap* Clone() const;
 
   bool Empty() const { return total_card_ == 0; }
