@@ -6,7 +6,7 @@ gemini-search 是一个基于 C++20 从零实现的 Redis 全文检索、向量�
 
 ### 1.1 目标平台与定位
 
-- **目标服务端版本**：仅面向 **Valkey 9.1+**（基线 Valkey 9.1.5），支持 `CLUSTER MIGRATESLOTS` 原子槽迁移与 Hash 字段级过期（`HEXPIRE` / `HPEXPIRE` / `HSETEX`）。
+- **目标服务端版本**：仅面向 **Valkey 9.1.5+**，支持 `CLUSTER MIGRATESLOTS` 原子槽迁移与 Hash 字段级过期（`HEXPIRE` / `HPEXPIRE` / `HSETEX`）。
 - **Clean-room 原则**：严格仅基于公开命令文档（redis.io）和学术算法（BM25、Porter2、Double Metaphone、HNSW arXiv:1603.09320、RRF、Ray Casting、Chan 并行方差、HyperLogLog、T-Digest）独立设计与实现，禁止阅读或引用 RediSearch 源码（RSALv2/SSPL）。
 - **数据格式** 单机、主从和集群统一使用 RDB AUX v7。`GmSearch-` 的模块编码版本为 15，HNSW 图块版本为 2。
 

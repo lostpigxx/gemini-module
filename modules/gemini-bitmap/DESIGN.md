@@ -2,7 +2,7 @@
 
 ## 1. 概述
 
-`gemini-bitmap`（`gemini_bitmap.so`）是面向 **Valkey 9.1+（9.1.1+）** 的 Clean-room C++20 高性能压缩位图模块，提供全套 `RB.*` 命令、64-bit 自适应 Roaring 引擎、SIMD 融合集合分析、私有二进制 RDB 持久化与分块 AOF 重写。
+`gemini-bitmap`（`gemini_bitmap.so`）是面向 **Valkey 9.1.5+** 的 Clean-room C++20 高性能压缩位图模块，提供全套 `RB.*` 命令、64-bit 自适应 Roaring 引擎、SIMD 融合集合分析、私有二进制 RDB 持久化与分块 AOF 重写。
 
 ## 2. 源码结构与跨平台隔离
 

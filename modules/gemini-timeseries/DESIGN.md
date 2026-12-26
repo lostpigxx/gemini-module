@@ -2,7 +2,7 @@
 
 ## 1. 概述
 
-`gemini-timeseries`（`gemini_timeseries.so`，模块名 `GeminiTimeSeries`）是面向 **Valkey 9.1+（9.1.1+）** 的 Clean-room C++20 高性能时序数据模块，提供全套 `TS.*` 命令（兼容 `redis-py` `r.ts()`）、Gorilla Delta-of-Delta/XOR 压缩块、`ChunkSummary` O(1) 聚合快路径、Compaction Rules 自动降采样、Per-DB 多标签倒排索引、私有二进制 RDB 持久化与分块 `TS.LOADCHUNK` AOF 重写。
+`gemini-timeseries`（`gemini_timeseries.so`，模块名 `GeminiTimeSeries`）是面向 **Valkey 9.1.5+** 的 Clean-room C++20 高性能时序数据模块，提供全套 `TS.*` 命令（兼容 `redis-py` `r.ts()`）、Gorilla Delta-of-Delta/XOR 压缩块、`ChunkSummary` O(1) 聚合快路径、Compaction Rules 自动降采样、Per-DB 多标签倒排索引、私有二进制 RDB 持久化与分块 `TS.LOADCHUNK` AOF 重写。
 
 ## 2. 源码结构与跨平台隔离
 

@@ -2,7 +2,7 @@
 
 ## 1. 概述
 
-`gemini-graph`（`gemini_graph.so`，模块名 `GeminiGraph`，RDB 类型 `GmGraph--`）是面向 **Valkey 9.1+（9.1.1+）** 的 Clean-room C++20 内存属性图模块。它采用标准 Redis 原语路线（18 条 `G.*` 命令），与 `gemini-search` 保持 0% 代码重叠，专注 AI Agent 记忆与 GraphRAG 所需的拓扑存储、Bi-Temporal 时序演进、多跳子图提取与 Personalized PageRank 排序。
+`gemini-graph`（`gemini_graph.so`，模块名 `GeminiGraph`，RDB 类型 `GmGraph--`）是面向 **Valkey 9.1.5+** 的 Clean-room C++20 内存属性图模块。它采用标准 Redis 原语路线（18 条 `G.*` 命令），与 `gemini-search` 保持 0% 代码重叠，专注 AI Agent 记忆与 GraphRAG 所需的拓扑存储、Bi-Temporal 时序演进、多跳子图提取与 Personalized PageRank 排序。
 
 ## 2. 源码结构与跨平台隔离
 

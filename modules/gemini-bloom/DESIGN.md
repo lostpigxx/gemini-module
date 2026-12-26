@@ -2,7 +2,7 @@
 
 ## 1. 概述
 
-gemini-bloom 是一个 C++20 实现的 Redis Module，提供 Scalable Bloom Filter 数据结构。它实现了 RedisBloom 的 `BF.*` 命令接口，并通过复用 RedisBloom 的 RDB data type name `MBbloom--` 实现 RDB 级别的数据互通。
+gemini-bloom 是面向 Valkey 9.1.5+ 的 C++20 模块，提供 Scalable Bloom Filter 数据结构。它实现了 RedisBloom 的 `BF.*` 命令接口，并通过复用 RedisBloom 的 RDB data type name `MBbloom--` 实现 RDB 级别的数据互通。
 
 > [!NOTE]
 > 本文档只描述 **Bloom Filter（`BF.*`）**。同一个 `gemini_bloom.so` 中还注册了 Cuckoo Filter（`CF.*`，`MBcuckoo-`）、Count-Min Sketch（`CMS.*`，`MBcms----`）、Top-K（`TOPK.*`，`MBtopk---`）和 T-Digest（`TDIGEST.*`，`MBtdigest`）四种类型。它们与 RedisBloom **命令级兼容**，但使用 gemini 私有的 RDB 格式与 type name，**不支持**与 RedisBloom 之间的 RDB 迁移。它们的设计说明目前只有源码头文件注释，暂无独立设计文档。
@@ -32,7 +32,7 @@ gemini-bloom 是 Gemini 产品线的 Bloom Filter 组件，不是 RedisBloom 的
 | RDB-preamble AOF | 兼容 | Redis 6/7 默认模式，AOF 文件包含 RDB 数据，双向通过 |
 | BF.SCANDUMP / BF.LOADCHUNK | 不兼容 | gemini 使用私有 layer-index cursor 协议，与 RedisBloom 不互通（详见 §5.4） |
 | command-AOF rewrite | 不兼容 | 依赖私有 LOADCHUNK 协议（详见 §5.3） |
-| RESP3 | 支持 | 全部通过 `RedisModule_ReplyWith*` 回复，RESP2/RESP3 由 Redis 自动编码；CI 在 Redis 7 / Valkey 9 上以 RESP3 + RESP2 双协议运行 compat / soak / 迁移测试。完整 `BF.INFO` 在 RESP3 下返回 5 字段 map（与 RedisBloom 2.6.25 一致），单字段 `BF.INFO key <field>` 返回单元素 array |
+| RESP3 | 支持 | 全部通过 `ValkeyModule_ReplyWith*` 回复，RESP2/RESP3 由 Valkey 自动编码；CI 在 Valkey 9.1.5 上以 RESP3 + RESP2 双协议运行 compat / soak / 迁移测试。完整 `BF.INFO` 在 RESP3 下返回 5 字段 map（与 RedisBloom 2.6.25 一致），单字段 `BF.INFO key <field>` 返回单元素 array |
 | BF.DEBUG | 不支持 | RedisBloom 诊断命令，不在实现范围 |
 
 **支持的迁移方式（对客户承诺）：**

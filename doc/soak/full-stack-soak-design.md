@@ -1,6 +1,6 @@
 # Gemini Full-Stack Soak Test 设计文档
 
-> **当前实现**支持 Valkey 9.1+ 上的九模块混合负载，提供 6 档规模、8 种场景。可通过 `ci/run_full_soak.sh` 本地启动，或在 GitHub Actions 手动触发独立的 [Soak 工作流](../../.github/workflows/soak.yml)，在 Linux x86_64 和 ARM64 上并行执行 1 小时的 `mini`。命令和报告说明见 [ci/README.md](../../ci/README.md#2-full-stack-soak-cisoak_full)。
+> **当前实现**支持 Valkey 9.1.5 上的九模块混合负载，提供 6 档规模、8 种场景。可通过 `ci/run_full_soak.sh` 本地启动，或在 GitHub Actions 手动触发独立的 [Soak 工作流](../../.github/workflows/soak.yml)，在 Linux x86_64 和 ARM64 上并行执行 1 小时的 `mini`。命令和报告说明见 [ci/README.md](../../ci/README.md#2-full-stack-soak-cisoak_full)。
 >
 > 目标读者：soak 框架维护者、各 module 开发者
 

@@ -1,4 +1,4 @@
-"""Protocol & API Ergonomics Auditor for Multi-Module Valkey 9.1+ Workflows.
+"""Protocol & API Ergonomics Auditor for Multi-Module Valkey 9.1.5 Workflows.
 
 Runs alongside real business code under both RESP2 (protocol=2) and RESP3 (protocol=3)
 to surface reply-shape inconsistencies, type mismatches, error-code ambiguity, and

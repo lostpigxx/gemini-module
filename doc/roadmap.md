@@ -1,5 +1,7 @@
 # gemini-module Post-v1.0.0 演进规划（Roadmap）
 
+> 当前主线以 [Valkey 9.1.5](../README.md) 为基线。下文中的旧版本仅用于说明当时的设计或验收环境。
+
 > 基线版本：**`v1.0.0`**（2026-11-26）→ 最新正式版：**`v1.5.2`**（2026-12-10，Redis 7.2.11 & Valkey 9.0.5 / 9.1.1，C++20 Clean-room）  
 > 现有 6 个模块：`gemini-bloom`（BF/CF/CMS/Top-K/T-Digest）、`gemini-json`、`gemini-search`、`gemini-bitmap`（64-bit Roaring Bitmap）、`gemini-timeseries`（Time Series）、`gemini-graph`（Bi-Temporal Property Graph）
 

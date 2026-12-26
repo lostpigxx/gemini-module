@@ -1,7 +1,7 @@
 """Full Multi-Module AI Agent Workflow (ratelimit + queue + search + graph).
 
 Exercises a realistic multi-tenant SRE Incident Triage & Remediation Copilot inside a
-single Valkey 9.1+ instance:
+single Valkey 9.1.5 instance:
   1. gemini-ratelimit: Composite LLM Gateway quotas (RPM GCRA + TPM Token Bucket with
      MAX_DEBT + Concurrency Lease Pool), two-phase RL.ACQUIRE -> RL.SETTLE (refund &
      over-budget debt), RL.RENEW, RL.RELEASE REFUND_ALL, rejection backpressure feeding

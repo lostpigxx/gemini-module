@@ -1,33 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 390" width="840" height="390" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
   <rect x="0" y="0" width="840" height="390" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
   <text x="28" y="34" font-size="17" font-weight="700" fill="#0F172A">gemini-crdt Cross-DC Syncer: Rust gemini-crdt-syncer vs Python Reference</text>
-  <text x="28" y="54" font-size="12" fill="#64748B">Higher is better (keys/sec synced across 2 Valkey 9.1.1 sites over 127.0.0.1)</text>
+  <text x="28" y="54" font-size="12" fill="#64748B">Higher is better (keys/sec synced across 2 Valkey 9.1.5 sites over 127.0.0.1)</text>
   <rect x="28" y="64" width="12" height="12" rx="3" fill="#2563EB"/>
   <text x="46" y="74" font-size="12" font-weight="600" fill="#334155">Sync Throughput (keys/s)</text>
   <line x1="74" y1="328.0" x2="812" y2="328.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
   <text x="64" y="332.0" text-anchor="end" font-size="11" fill="#64748B">0.00</text>
   <line x1="74" y1="269.0" x2="812" y2="269.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="64" y="273.0" text-anchor="end" font-size="11" fill="#64748B">17.5k</text>
+  <text x="64" y="273.0" text-anchor="end" font-size="11" fill="#64748B">16.2k</text>
   <line x1="74" y1="210.0" x2="812" y2="210.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="64" y="214.0" text-anchor="end" font-size="11" fill="#64748B">35.0k</text>
+  <text x="64" y="214.0" text-anchor="end" font-size="11" fill="#64748B">32.5k</text>
   <line x1="74" y1="151.0" x2="812" y2="151.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="64" y="155.0" text-anchor="end" font-size="11" fill="#64748B">52.5k</text>
+  <text x="64" y="155.0" text-anchor="end" font-size="11" fill="#64748B">48.8k</text>
   <line x1="74" y1="92.0" x2="812" y2="92.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="64" y="96.0" text-anchor="end" font-size="11" fill="#64748B">70.0k</text>
+  <text x="64" y="96.0" text-anchor="end" font-size="11" fill="#64748B">65.0k</text>
   <text x="18" y="210.0" text-anchor="middle" font-size="11" font-weight="600" fill="#475569" transform="rotate(-90 18 210.0)">Keys / sec</text>
   <text x="166.2" y="350" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">Python Direct</text>
-  <rect x="147.2" y="266.4" width="38.0" height="61.6" rx="4" fill="#2563EB"/>
-  <text x="166.2" y="260.4" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">18.3k</text>
+  <rect x="147.2" y="287.2" width="38.0" height="40.8" rx="4" fill="#2563EB"/>
+  <text x="166.2" y="281.2" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">11.2k</text>
   <text x="350.8" y="350" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">Rust Direct</text>
   <text x="350.8" y="365" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">(Pipeline)</text>
-  <rect x="331.8" y="93.8" width="38.0" height="234.2" rx="4" fill="#2563EB"/>
-  <text x="350.8" y="87.8" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">69.5k</text>
+  <rect x="331.8" y="118.1" width="38.0" height="209.9" rx="4" fill="#2563EB"/>
+  <text x="350.8" y="112.1" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">57.8k</text>
   <text x="535.2" y="350" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">Python HTTP/1.1</text>
   <rect x="516.2" y="327.9" width="38.0" height="0.1" rx="4" fill="#2563EB"/>
-  <text x="535.2" y="321.9" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">22.5</text>
+  <text x="535.2" y="321.9" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">23.4</text>
   <text x="719.8" y="350" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">Rust HTTP/2</text>
   <text x="719.8" y="365" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">(Batch+zstd)</text>
-  <rect x="700.8" y="135.8" width="38.0" height="192.2" rx="4" fill="#2563EB"/>
-  <text x="719.8" y="129.8" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">57.0k</text>
+  <rect x="700.8" y="105.6" width="38.0" height="222.4" rx="4" fill="#2563EB"/>
+  <text x="719.8" y="99.6" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">61.3k</text>
   <line x1="74" y1="328" x2="812" y2="328" stroke="#94A3B8" stroke-width="1.2"/>
 </svg>

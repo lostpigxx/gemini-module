@@ -1,5 +1,7 @@
 # gemini-crdt 多活无冲突复制数据类型模块设计
 
+> 当前主线以 [Valkey 9.1.5](../../modules/gemini-crdt/README.md) 为基线。下文中的旧版本仅用于说明当时的设计或验收环境。
+
 > **文档状态**：设计提案 / 待审计（RFC），审计通过后进入实现  
 > **基线版本**：`main` @ `e4ebd36`（`v1.5.2` 之后，已含 `gemini-ratelimit`）  
 > **目标平台**：Redis 7（7.2.11）与 Valkey 9（9.0.x / 9.1.x），C++20，`-fno-exceptions`，单 `.so` 双入口（`RedisModule_OnLoad` + `ValkeyModule_OnLoad`）  

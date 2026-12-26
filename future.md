@@ -3,7 +3,7 @@
 本文档记录 `gemini-module` 规划的三个新原生模块方向（目前均已落地完成，保留作为立项背景与协同关系参考），均遵循项目统一规范：
 
 - **技术栈**：C++20、Clean-room 实现、`-fno-exceptions`、单入口 `ValkeyModule_OnLoad`（官方 `valkeymodule.h`）
-- **目标版本**：Valkey 9.1+（`9.1.1+`）
+- **目标版本**：Valkey 9.1.5+
 - **工程标准**：紧凑二进制 RDB、分块 AOF 重写、确定性 `PSYNC` 复制、`DEBUG DIGEST`、`KeySpecs` / ACL、`CONFIG`、`INFO`、跨平台 GNU ld 隔离、GTest + Tcl + Sanitizer + Benchmark
 
 ---
