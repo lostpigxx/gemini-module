@@ -14,11 +14,13 @@ Verifies:
      used_memory via RedisModule_Alloc, and FT.SYNUPDATE / FT.ALIASADD /
      FT.ALIASUPDATE / FT.AGGREGATE WITHCURSOR honor maxmemory noeviction OOM.
   4. Async INKEYS pipelines drain every queued reply, including a request split across reads.
+  5. Async FT.SEARCH and KNN replies preserve RESP2 and RESP3 field and score formats.
 """
 
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -136,6 +138,90 @@ def test_async_inkeys_pipeline(search_so: str, workdir: str) -> None:
             finally:
                 admin.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", saved)
         print("  PASS: FT.SEARCH INKEYS pipelines, 36 replies with 64 keys each (RESP2 and RESP3)")
+    finally:
+        stop_node(proc)
+
+
+def check_search_replies(client, admin, protocol, vector, payload, asynchronous):
+    def search(*args):
+        before = admin.info("GeminiSearch")["GeminiSearch_executor_submitted"]
+        try:
+            return client.execute_command("FT.SEARCH", "idx", *args)
+        finally:
+            delta = admin.info("GeminiSearch")["GeminiSearch_executor_submitted"] - before
+            assert delta == int(asynchronous), (protocol, args, "unexpected async submissions", delta)
+
+    def expect(args, resp2, rows):
+        expected = resp2 if protocol == 2 else {b"total_results": resp2[0], b"results": rows, b"warning": []}
+        actual = search(*args)
+        assert actual == expected, (protocol, args, actual, expected)
+
+    def knn(query):
+        return (f"({query})=>[KNN 2 @v $q AS dist]", "PARAMS", 2, "q", vector)
+
+    plain = ("*", "SORTBY", "rank", "ASC")
+    nearest = knn("*")
+    for args in (plain, nearest):
+        expect((*args, "LIMIT", 0, 0), [2], [])
+        expect((*args, "WITHPAYLOADS", "LIMIT", 0, 0), [2], [])
+    if not asynchronous:
+        return
+
+    for args in (plain, nearest):
+        expect((*args, "WITHPAYLOADS", "RETURN", 3, "title", "AS", "t"),
+               [2, b"d1", payload, [b"t", b"one"], b"d2", None, [b"t", b"two"]],
+               [{b"id": b"d1", b"payload": payload, b"extra_attributes": {b"t": b"one"}},
+                {b"id": b"d2", b"payload": None, b"extra_attributes": {b"t": b"two"}}])
+        expect((*args, "WITHPAYLOADS", "NOCONTENT", "LIMIT", 1, 1),
+               [2, b"d2", None], [{b"id": b"d2", b"payload": None}])
+
+    for query in (("@rank:[7 9]",), knn("@rank:[7 9]")):
+        expect(query, [0], [])
+    # A numeric predicate on a TEXT field fails during worker evaluation.
+    for query in (("@title:[1 2]",), knn("@title:[1 2]")):
+        try:
+            search(*query)
+        except redis.ResponseError as exc:
+            assert str(exc) == "field is not a NUMERIC field", (protocol, query, exc)
+        else:
+            raise AssertionError(f"Missing worker error for {query}")
+
+    expect((*plain, "WITHSORTKEYS", "WITHPAYLOADS", "NOCONTENT", "LIMIT", 0, 1),
+           [2, b"d1", b"1", payload], [{b"id": b"d1", b"sortkey": b"1", b"payload": payload}])
+    score = ("WITHSCORES", "SCORER", "DOCSCORE", "EXPLAINSCORE", "LIMIT", 0, 1)
+    expect((*plain, *score, "WITHSORTKEYS", "WITHPAYLOADS", "NOCONTENT"),
+           [2, b"d1", [b"1.000000", [b"DOCSCORE(score=1.000000)"]], payload],
+           [{b"id": b"d1", b"score": 1.0, b"payload": payload}])
+    # KNN projects its distance and explanation as fields on both protocols.
+    explanation = b"DOCSCORE(score=0.000000)"
+    expect((*nearest, *score, "RETURN", 1, "dist"),
+           [2, b"d1", [b"dist", b"0.000000", b"__score_explanation", explanation]],
+           [{b"id": b"d1", b"extra_attributes": {b"dist": b"0.000000", b"__score_explanation": explanation}}])
+
+
+def test_async_search_replies(search_so: str, workdir: str) -> None:
+    port = find_free_port()
+    proc = start_redis(port, search_so, os.path.join(workdir, "replies"), ["--save", ""])
+    try:
+        with node_client(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5) as admin:
+            vector = struct.pack("<2f", 0, 0)
+            payload = b"x\x00\xff"
+            admin.execute_command("FT.CREATE", "idx", "SCHEMA", "title", "TEXT", "rank", "NUMERIC",
+                                  "v", "VECTOR", "FLAT", "DIM", 2, "DISTANCE_METRIC", "L2")
+            admin.execute_command("FT.ADD", "idx", "d1", "PAYLOAD", payload, "FIELDS",
+                                  "title", "one", "rank", 1, "v", vector)
+            admin.execute_command("FT.ADD", "idx", "d2", "FIELDS",
+                                  "title", "two", "rank", 2, "v", struct.pack("<2f", 1, 0))
+            saved = admin.execute_command("FT.CONFIG", "GET", "ASYNC_MIN_DOCS")[0][1]
+            try:
+                for asynchronous in (False, True):
+                    admin.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", int(asynchronous))
+                    for protocol in (2, 3):
+                        with node_client(host="127.0.0.1", port=port, protocol=protocol, socket_timeout=5) as client:
+                            check_search_replies(client, admin, protocol, vector, payload, asynchronous)
+            finally:
+                admin.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", saved)
+        print("  PASS: async FT.SEARCH and KNN replies (RESP2 and RESP3)")
     finally:
         stop_node(proc)
 
@@ -496,6 +582,7 @@ def main() -> int:
     workdir = tempfile.mkdtemp(prefix="gemini_p0_reg_")
     try:
         test_async_inkeys_pipeline(search_so, workdir)
+        test_async_search_replies(search_so, workdir)
         test_p0_1_fork_deadlock(search_so, workdir)
         test_p0_2_aof_rewrite_preamble(search_so, workdir)
         test_p0_3_memory_tracking_and_oom(search_so, workdir)
