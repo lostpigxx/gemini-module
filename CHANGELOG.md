@@ -26,6 +26,8 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### CI and releases
 
+- CRDT MQ soak tests drain local writes before replica promotion and AOF restart. They fail on replication timeout or worker failure and still require exact counter sums at all three sites.
+
 - Added shared AI development guidelines and a maintainability check for C++ and Rust. CI warns about function length and duplicate blocks formed solely by deletions. It blocks regressions in complexity, new copies and private header dependencies relative to the target branch. Unambiguous parameter renames retain their baseline. Search integration tests now verify numeric filter boundaries on both synchronous and asynchronous paths.
 - GitHub Actions now tests and packages Linux x86_64 and ARM64 only. Future releases will no longer include a macOS ARM64 archive.
 - Enabled `ENABLE_STDLIB_HARDENING=ON` across all GTest CI jobs (Normal, ASan/UBSan, TSan, ARM64 Release, and AVX2) together with `ci/check_stdlib_hardening_cmake.sh`, added an incremental `.clang-format` + `.clang-tidy` CI gate (`ci/check_static_analysis.sh`), and expanded Clang `libFuzzer` targets plus committed seed corpora and corpus regression (`ci/run_fuzzers.sh`) from 2 modules to all 9 modules (11 fuzzer targets total).

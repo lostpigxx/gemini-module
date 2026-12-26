@@ -36,7 +36,55 @@ from soak_resp import RespError, renew_lease
 from soak_server import SoakServer, startup_deadline
 
 
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "tools/crdt-syncer/tests"), *sys.path]):
+    import mq_soak_test as mq
+
+
 class RunnerTest(unittest.TestCase):
+    def test_mq_replica_timeout_prevents_promotion(self):
+        primary, replica = Mock(), Mock()
+        primary.client.return_value.execute.return_value = b"master_repl_offset:42\r\n"
+        site = mq.Site("dc1", primary)
+        with patch.object(crdt.time, "time", side_effect=[0, 6]):
+            with self.assertRaisesRegex(RuntimeError, "did not catch up"):
+                mq.promote_replica(site, replica)
+        replica.client.assert_not_called()
+        self.assertIs(site.primary, primary)
+
+    def test_mq_promotion_keeps_old_primary_fenced_until_rerouted(self):
+        primary, replica = Mock(), Mock()
+        site = mq.Site("dc1", primary)
+
+        def require_paused(*args, **kwargs):
+            self.assertFalse(site.is_open)
+            self.assertIs(site.primary, primary)
+
+        replica.client.return_value.execute.side_effect = require_paused
+        with patch.object(mq, "wait_replica_caught_up", side_effect=require_paused) as wait:
+            mq.promote_replica(site, replica)
+        wait.assert_called_once_with(primary, replica, timeout=5.0)
+        replica.client.return_value.execute.assert_called_once_with("REPLICAOF", "NO", "ONE")
+        self.assertIs(site.primary, replica)
+        self.assertTrue(site.is_open)
+
+    def test_mq_counter_ack_is_counted_before_handoff(self):
+        site = crdt.Site("dc1", Mock(port=4321, generation=1))
+        stop, expected = threading.Event(), {}
+        client = Mock(port=4321)
+
+        def ack(*args):
+            stop.set()
+            self.assertEqual(site.inflight, 1)
+            self.assertEqual(args[0], "CRDT.COUNTER.INCRBY")
+
+        client.execute.side_effect = ack
+        with patch.object(mq, "RespClient", return_value=client), patch.object(mq.random, "Random") as rng:
+            rng.return_value.randrange.return_value = 15
+            rng.return_value.randint.return_value = 6
+            self.assertEqual(mq.writer_loop(site, 1, stop, expected, threading.Lock()), 1)
+        self.assertEqual(expected, {"k:15": 6})
+        self.assertEqual(site.inflight, 0)
+
     def test_replica_replay_requires_incremental_aof_before_rejoin(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(asm, "start_node") as start:
             (Path(tmp) / "appendonlydir").mkdir()
