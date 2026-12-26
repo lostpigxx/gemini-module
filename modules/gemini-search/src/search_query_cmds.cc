@@ -1071,28 +1071,67 @@ static bool ParseSearchOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, 
   return true;
 }
 
-// Apply numeric FILTERs in order to caller-owned non-KNN results. Entry and options
-// are borrowed. On error, discard results as earlier filters may have run.
-template <typename Options>
-static const char* ApplyNumericFilters(const IndexEntry& entry, const Options& opts, std::vector<std::string>& ids,
-                                       std::vector<ScoredResult>& scores) {
-  for (const auto& nf : opts.numeric_filters) {
-    const auto* field = entry.spec.FindField(nf.field);
-    if (!field || field->type != FieldType::kNumeric) return "ERR FILTER field is not a NUMERIC field";
-    const auto* index = entry.numeric_indices.Get(nf.field);
-    if (!index) {
-      scores.clear();
-      ids.clear();
-      break;
-    }
-    auto hits = index->RangeQuery(nf.min, nf.min_exclusive, nf.max, nf.max_exclusive);
-    std::unordered_set<std::string> allowed(hits.begin(), hits.end());
-    if (opts.withscores) {
+// Non-owning view of one query's results. Filtering preserves order and scores.
+struct SearchMatches {
+  std::vector<std::string>& ids;
+  std::vector<ScoredResult>& scores;
+  bool withscores;
+
+  void KeepOnly(const std::unordered_set<std::string>& allowed) {
+    if (withscores) {
       std::erase_if(scores, [&](const ScoredResult& hit) { return !allowed.contains(hit.doc_id); });
     } else {
       std::erase_if(ids, [&](const std::string& id) { return !allowed.contains(id); });
     }
   }
+
+  void Clear() {
+    scores.clear();
+    ids.clear();
+  }
+};
+
+template <typename Options>
+static const char* ApplyNumericFilters(const IndexEntry& entry, const Options& opts, SearchMatches& matches) {
+  for (const auto& nf : opts.numeric_filters) {
+    const auto* field = entry.spec.FindField(nf.field);
+    if (!field || field->type != FieldType::kNumeric) return "ERR FILTER field is not a NUMERIC field";
+    const auto* index = entry.numeric_indices.Get(nf.field);
+    if (!index) {
+      matches.Clear();
+      break;
+    }
+    auto hits = index->RangeQuery(nf.min, nf.min_exclusive, nf.max, nf.max_exclusive);
+    matches.KeepOnly(std::unordered_set<std::string>(hits.begin(), hits.end()));
+  }
+  return nullptr;
+}
+
+// Apply ordinary query options before sorting, pagination or slot filtering.
+// Discard partially filtered results on error. KNN filters candidates separately.
+template <typename Options>
+static const char* ApplySearchFilters(const IndexEntry& entry, const Options& opts, std::vector<std::string>& ids,
+                                      std::vector<ScoredResult>& scores) {
+  SearchMatches matches{ids, scores, opts.withscores};
+  if (opts.has_inkeys) {
+    matches.KeepOnly(std::unordered_set<std::string>(opts.inkeys.begin(), opts.inkeys.end()));
+  }
+  if (const char* error = ApplyNumericFilters(entry, opts, matches)) return error;
+  if (!opts.has_geofilter) return nullptr;
+
+  const auto* field = entry.spec.FindField(opts.geofilter_field);
+  if (!field || field->type != FieldType::kGeo) return "ERR GEOFILTER field is not a GEO field";
+  const auto* index = entry.geo_indices.Get(opts.geofilter_field);
+  if (!index) {
+    matches.Clear();
+    return nullptr;
+  }
+  const double meters = opts.geofilter_radius * GeoUnitToMeters(static_cast<GeoUnit>(opts.geofilter_unit));
+  auto hits = index->RadiusQuery(opts.geofilter_lon, opts.geofilter_lat, meters);
+  std::unordered_set<std::string> allowed;
+  allowed.reserve(hits.size());
+  for (const auto& hit : hits) allowed.insert(hit.doc_id);
+  matches.KeepOnly(allowed);
   return nullptr;
 }
 
@@ -1892,59 +1931,9 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                 if (sctx->error.empty() && qopts.deadline_ms > 0 && NowMs() >= qopts.deadline_ms) {
                   sctx->error = "ERR query timeout";
                 }
-                if (sctx->error.empty() && opts.has_inkeys) {
-                  std::unordered_set<std::string> allowed(opts.inkeys.begin(),
-                                                          opts.inkeys.end());
-                  if (opts.withscores) {
-                    scored_results.erase(
-                        std::remove_if(scored_results.begin(), scored_results.end(),
-                                       [&](const ScoredResult& r) {
-                                         return allowed.find(r.doc_id) == allowed.end();
-                                       }),
-                        scored_results.end());
-                  } else {
-                    result_ids.erase(
-                        std::remove_if(result_ids.begin(), result_ids.end(),
-                                       [&](const std::string& id) {
-                                         return allowed.find(id) == allowed.end();
-                                       }),
-                        result_ids.end());
-                  }
-                }
                 if (sctx->error.empty()) {
-                  if (const char* error = ApplyNumericFilters(e, opts, result_ids, scored_results)) {
+                  if (const char* error = ApplySearchFilters(e, opts, result_ids, scored_results)) {
                     sctx->error = error;
-                  }
-                }
-                if (sctx->error.empty() && opts.has_geofilter) {
-                  const auto* gf_fspec = e.spec.FindField(opts.geofilter_field);
-                  if (!gf_fspec || gf_fspec->type != FieldType::kGeo) {
-                    sctx->error = "ERR GEOFILTER field is not a GEO field";
-                  } else if (const auto* gidx = e.geo_indices.Get(opts.geofilter_field)) {
-                    double radius_m =
-                        opts.geofilter_radius * GeoUnitToMeters(opts.geofilter_unit);
-                    auto geo_hits = gidx->RadiusQuery(opts.geofilter_lon,
-                                                      opts.geofilter_lat, radius_m);
-                    std::unordered_set<std::string> geo_set;
-                    for (const auto& gr : geo_hits) geo_set.insert(gr.doc_id);
-                    if (opts.withscores) {
-                      scored_results.erase(
-                          std::remove_if(scored_results.begin(), scored_results.end(),
-                                         [&](const ScoredResult& r) {
-                                           return geo_set.find(r.doc_id) == geo_set.end();
-                                         }),
-                          scored_results.end());
-                    } else {
-                      result_ids.erase(
-                          std::remove_if(result_ids.begin(), result_ids.end(),
-                                         [&](const std::string& id) {
-                                           return geo_set.find(id) == geo_set.end();
-                                         }),
-                          result_ids.end());
-                    }
-                  } else {
-                    scored_results.clear();
-                    result_ids.clear();
                   }
                 }
 
@@ -2158,62 +2147,8 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
     return ValkeyModule_ReplyWithError(ctx, "ERR query timeout");
   }
 
-  // INKEYS filter
-  if (opts.has_inkeys) {
-    std::unordered_set<std::string> allowed(opts.inkeys.begin(), opts.inkeys.end());
-    if (opts.withscores) {
-      scored_results.erase(
-          std::remove_if(scored_results.begin(), scored_results.end(),
-                         [&](const ScoredResult& r) {
-                           return allowed.find(r.doc_id) == allowed.end();
-                         }),
-          scored_results.end());
-    } else {
-      result_ids.erase(
-          std::remove_if(result_ids.begin(), result_ids.end(),
-                         [&](const std::string& id) {
-                           return allowed.find(id) == allowed.end();
-                         }),
-          result_ids.end());
-    }
-  }
-
-  // FILTER numeric options
-  if (const char* error = ApplyNumericFilters(entry, opts, result_ids, scored_results)) {
+  if (const char* error = ApplySearchFilters(entry, opts, result_ids, scored_results)) {
     return ValkeyModule_ReplyWithError(ctx, error);
-  }
-
-  // GEOFILTER (legacy option)
-  if (opts.has_geofilter) {
-    const auto* gf_fspec = entry.spec.FindField(opts.geofilter_field);
-    if (!gf_fspec || gf_fspec->type != FieldType::kGeo) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR GEOFILTER field is not a GEO field");
-    }
-    const auto* gidx = entry.geo_indices.Get(opts.geofilter_field);
-    if (gidx) {
-      double radius_m = opts.geofilter_radius * GeoUnitToMeters(opts.geofilter_unit);
-      auto geo_hits = gidx->RadiusQuery(opts.geofilter_lon, opts.geofilter_lat, radius_m);
-      std::unordered_set<std::string> geo_set;
-      for (auto& gr : geo_hits) geo_set.insert(gr.doc_id);
-      if (opts.withscores) {
-        scored_results.erase(
-            std::remove_if(scored_results.begin(), scored_results.end(),
-                           [&](const ScoredResult& r) {
-                             return geo_set.find(r.doc_id) == geo_set.end();
-                           }),
-            scored_results.end());
-      } else {
-        result_ids.erase(
-            std::remove_if(result_ids.begin(), result_ids.end(),
-                           [&](const std::string& id) {
-                             return geo_set.find(id) == geo_set.end();
-                           }),
-            result_ids.end());
-      }
-    } else {
-      scored_results.clear();
-      result_ids.clear();
-    }
   }
 
   auto ReplyFields = [&](const Document* doc, const std::string& id) {
@@ -2562,61 +2497,10 @@ static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
     return resp;
   }
 
-  // INKEYS filter
-  if (req.has_inkeys) {
-    std::unordered_set<std::string> allowed(req.inkeys.begin(), req.inkeys.end());
-    if (req.withscores) {
-      scored_results.erase(std::remove_if(scored_results.begin(), scored_results.end(),
-                                          [&](const ScoredResult& r) {
-                                            return allowed.find(r.doc_id) == allowed.end();
-                                          }),
-                           scored_results.end());
-    } else {
-      result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
-                                      [&](const std::string& id) {
-                                        return allowed.find(id) == allowed.end();
-                                      }),
-                       result_ids.end());
-    }
-  }
-
-  // FILTER numeric options
-  if (const char* error = ApplyNumericFilters(entry, req, result_ids, scored_results)) {
+  if (const char* error = ApplySearchFilters(entry, req, result_ids, scored_results)) {
     resp.ok = false;
     resp.error_msg = error;
     return resp;
-  }
-
-  // GEOFILTER option
-  if (req.has_geofilter) {
-    const auto* gf_fspec = entry.spec.FindField(req.geofilter_field);
-    if (!gf_fspec || gf_fspec->type != FieldType::kGeo) {
-      resp.ok = false;
-      resp.error_msg = "ERR GEOFILTER field is not a GEO field";
-      return resp;
-    }
-    if (const auto* gidx = entry.geo_indices.Get(req.geofilter_field)) {
-      double radius_m = req.geofilter_radius * GeoUnitToMeters(static_cast<GeoUnit>(req.geofilter_unit));
-      auto geo_hits = gidx->RadiusQuery(req.geofilter_lon, req.geofilter_lat, radius_m);
-      std::unordered_set<std::string> geo_set;
-      for (const auto& gr : geo_hits) geo_set.insert(gr.doc_id);
-      if (req.withscores) {
-        scored_results.erase(std::remove_if(scored_results.begin(), scored_results.end(),
-                                            [&](const ScoredResult& r) {
-                                              return geo_set.find(r.doc_id) == geo_set.end();
-                                            }),
-                             scored_results.end());
-      } else {
-        result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
-                                        [&](const std::string& id) {
-                                          return geo_set.find(id) == geo_set.end();
-                                        }),
-                         result_ids.end());
-      }
-    } else {
-      scored_results.clear();
-      result_ids.clear();
-    }
   }
 
   if (req.withscores) {

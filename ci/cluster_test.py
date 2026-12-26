@@ -993,6 +993,15 @@ def test_search_cluster_phase68_golden_parity(
         ], 2)
         q_idx += 1
 
+        for scored in (False, True):
+            assert_exact_parity(f"key_price_geo_intersection_{scored}", [
+                "FT.SEARCH", "p68_hash", "*", "NOCONTENT", *(["WITHSCORES"] if scored else []),
+                "INKEYS", "5", "p68h:0000", "p68h:0001", "p68h:0002", "p68h:0003", "p68h:1999",
+                "FILTER", "price", "(0", "999", "GEOFILTER", "loc", "-122.5", "37.5", "2", "km",
+                "SORTBY", "sku", "ASC",
+            ], 1)
+            q_idx += 1
+
         # (25-32) Vector KNN (FLAT, HNSW FP32, SQ8, BQ+Rerank, 768d HNSW, Filtered HNSW, KNN LIMIT 0 0, VECTOR_RANGE)
         qv42 = saved_v128[42]
         qv777 = saved_v128[777]
