@@ -585,3 +585,30 @@ TEST(PqVectorStorageTest, GlobalTrainEpochIsolationFailedResetAndExtremeInputs) 
 }
 
 }  // namespace
+
+TEST(PqVectorStorageTest, TrainableSampleCountSurvivesDeletesCompactionAndZeroOverwrites) {
+  PqParams params{2, 1, 4, 16, DistanceMetric::kCosine, false};
+  PqVectorStorage storage(params);
+  float zero[] = {0, 0};
+  std::vector<std::pair<std::string, size_t>> live;
+  for (size_t i = 0; i < 17; ++i) {
+    float v[] = {1, static_cast<float>(i)};
+    storage.WriteSlot(i, i == 0 ? zero : v);
+    live.emplace_back(std::to_string(i), i);
+  }
+  ASSERT_TRUE(storage.ReadyToTrain(live.size()));
+  storage.CopySlot(1, 16);
+  storage.ResizeSlots(16);
+  live.pop_back();
+  EXPECT_FALSE(storage.ReadyToTrain(live.size()));
+  float value[] = {1, 1};
+  storage.WriteSlot(16, value);
+  live.emplace_back("late", 16);
+  ASSERT_TRUE(storage.ReadyToTrain(live.size()));
+  auto snapshot = storage.BeginAsyncTrain(live);
+  EXPECT_EQ(snapshot.doc_ids.front(), "1");
+  EXPECT_EQ(snapshot.doc_ids.back(), "late");
+  storage.WriteSlot(1, zero);
+  ASSERT_TRUE(storage.CommitAsyncTrain(PqCodebook::RunBackgroundTrain(snapshot), live));
+  EXPECT_EQ(storage.CosInvNormAt(1), 0u);
+}

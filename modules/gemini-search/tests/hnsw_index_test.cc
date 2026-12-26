@@ -1189,3 +1189,25 @@ TEST(HnswIndexTest, PqRangeUsesSameRerankDistanceAsKnn) {
     }
   }
 }
+
+TEST(HnswIndexTest, PqNeedsUsableCosineSamplesAndRetriesOnOverwrite) {
+  FlatVectorIndex flat(2, DistanceMetric::kCosine, VectorQuantization::kPq, VectorRerankType::kNone, 4, 1, 4, 16,
+                       false);
+  HnswIndex hnsw(2, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq, VectorRerankType::kNone, 4, 1, 4, 16,
+                 false);
+  for (VectorIndexBase* index : std::vector<VectorIndexBase*>{&flat, &hnsw}) {
+    float zero[] = {0, 0};
+    for (int i = 0; i < 16; ++i) index->Add(std::to_string(i), zero);
+    EXPECT_EQ(index->PqTrainingState(), gemini_search::PqState::kWarmup);
+    for (int i = 0; i < 16; ++i) {
+      float v[] = {1, static_cast<float>(i)};
+      index->Add(std::to_string(i), v);
+      if (i == 14) EXPECT_EQ(index->PqTrainingState(), gemini_search::PqState::kWarmup);
+    }
+    ASSERT_EQ(index->PqTrainingState(), gemini_search::PqState::kTrained);
+    float q[] = {1, 0};
+    auto result = index->KnnQueryFiltered(q, 1, {"0"});
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_NEAR(result[0].score, 0, 0.001);
+  }
+}

@@ -188,6 +188,8 @@ class PqVectorStorage {
 
   void EnsureSlot(size_t slot);
   void ResizeSlots(size_t new_count);
+  // Dropped HNSW nodes keep their storage until reuse or compaction.
+  void ForgetSlot(size_t slot);
   void WriteSlot(size_t slot, const float* data, const uint8_t* precomputed_code = nullptr,
                  uint16_t precomputed_cos_inv = 0);
   void CopySlot(size_t dst_slot, size_t src_slot);
@@ -211,7 +213,9 @@ class PqVectorStorage {
   void PrefetchSlot(size_t slot) const;
 
   // Check if warmup has reached train_size and not yet training/trained.
-  bool ReadyToTrain(size_t live_count) const { return state_ == PqState::kWarmup && live_count >= params_.train_size; }
+  bool ReadyToTrain(size_t live_count) const {
+    return state_ == PqState::kWarmup && live_count >= params_.train_size && usable_samples_ >= params_.train_size;
+  }
 
   // Export deterministic sorted-by-doc_id snapshot and transition kWarmup -> kTraining.
   PqTrainSnapshot BeginAsyncTrain(const std::vector<std::pair<std::string, size_t>>& live_docs);
@@ -238,6 +242,9 @@ class PqVectorStorage {
  private:
   PqParams params_;
   PqState state_ = PqState::kWarmup;
+  void SetSlotSequence(size_t slot, uint64_t seq);
+  void RecordWrite(size_t slot);
+  size_t usable_samples_ = 0;
   uint64_t write_seq_ = 0;
   uint64_t train_epoch_ = 0;
   PqCodebook codebook_;

@@ -660,6 +660,7 @@ bool HnswIndex::Remove(const std::string& doc_id) {
     upper_slot_[nid] = kInvalidNode;
   }
 
+  if (IsPq()) pq_storage_.ForgetSlot(nid);
   alive_[nid] = 0;
   std::string().swap(doc_ids_[nid]);
   free_slots_.push_back(nid);

@@ -1183,12 +1183,12 @@ void FlatVectorIndex::Add(const std::string& doc_id, const float* data) {
   auto it = id_to_idx_.find(doc_id);
   if (it != id_to_idx_.end()) {
     WriteSlotPayload(it->second, /*is_new=*/false, data);
-    return;
+  } else {
+    size_t idx = ids_.size();
+    id_to_idx_[doc_id] = idx;
+    ids_.push_back(doc_id);
+    WriteSlotPayload(idx, /*is_new=*/true, data);
   }
-  size_t idx = ids_.size();
-  id_to_idx_[doc_id] = idx;
-  ids_.push_back(doc_id);
-  WriteSlotPayload(idx, /*is_new=*/true, data);
   if (pq_auto_train_sync_ && ReadyForPqTrain()) {
     TrainPqSync();
   }
