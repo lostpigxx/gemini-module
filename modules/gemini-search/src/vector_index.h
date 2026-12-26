@@ -1,6 +1,7 @@
 #pragma once
 
 #include "index_spec.h"
+#include "pq_quantizer.h"
 #include "search_alloc.h"
 
 #include <cstddef>
@@ -122,7 +123,28 @@ class VectorIndexBase {
   virtual size_t Size() const = 0;
   virtual size_t Dim() const = 0;
   virtual DistanceMetric Metric() const = 0;
+  virtual size_t MemoryBytes() const = 0;
   virtual void Clear() = 0;
+
+  // Both algorithms share training and recovery. Only the mapping of
+  // document IDs to live slots differs between FLAT and HNSW.
+  virtual bool IsPq() const = 0;
+  gemini_search::PqState PqTrainingState() const { return pq_storage_.State(); }
+  bool ReadyForPqTrain() const { return IsPq() && pq_storage_.ReadyToTrain(Size()); }
+  void SetPqAutoTrainSync(bool sync) { pq_auto_train_sync_ = sync; }
+  gemini_search::PqTrainSnapshot BeginAsyncPqTrain();
+  bool CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& outcome);
+  void DeferPqTraining(uint64_t epoch) { pq_storage_.DeferTraining(epoch); }
+  bool TrainPqSync();
+  std::string SerializePqCodebook() const;
+  bool InstallPqCodebook(const char* data, size_t len);
+  std::span<const float> PqFrozenSamples() const { return pq_storage_.FrozenSamples(); }
+  bool RestorePqSamples(const char* data, size_t len) { return IsPq() && pq_storage_.RestoreFrozenSamples(data, len); }
+
+ protected:
+  virtual std::vector<std::pair<std::string, size_t>> CollectLiveDocSlots() const = 0;
+  bool pq_auto_train_sync_ = true;
+  gemini_search::PqVectorStorage pq_storage_;
 };
 
 class FlatVectorIndex : public VectorIndexBase {
@@ -145,12 +167,24 @@ class FlatVectorIndex : public VectorIndexBase {
 
   float DistanceAt(const float* query, size_t idx, DistFn dist_fn) const;
   float RerankDistanceAt(const float* query, size_t idx) const;
+  bool SupportsRerank() const;
+  bool ShouldRerankNow() const;
+  void WriteSlotPayload(size_t idx, bool is_new, const float* data);
+  void MoveSlotPayload(size_t dst, size_t src);
+  void PopSlotPayload(size_t new_size);
+  void StoreRerankSlot(size_t idx, bool is_new, const float* data);
+  void MoveRerankSlot(size_t dst, size_t src);
+  void PopRerankSlot(size_t new_size);
+  std::vector<std::pair<std::string, size_t>> CollectLiveDocSlots() const override;
+  std::vector<KnnResult> KnnQueryPq(const float* query, size_t k, size_t oversample,
+                                    const std::vector<std::string>* candidates = nullptr) const;
+  std::vector<KnnResult> KnnQueryCoarseRerank(const float* query, size_t k, size_t oversample) const;
+  std::vector<KnnResult> RangeQueryPq(const float* query, float radius) const;
 
  public:
-  FlatVectorIndex(size_t dim, DistanceMetric metric,
-                  VectorQuantization quantization = VectorQuantization::kNone,
-                  VectorRerankType rerank = VectorRerankType::kNone,
-                  size_t bq_oversample = 4);
+  FlatVectorIndex(size_t dim, DistanceMetric metric, VectorQuantization quantization = VectorQuantization::kNone,
+                  VectorRerankType rerank = VectorRerankType::kNone, size_t bq_oversample = 4, size_t pq_m = 0,
+                  size_t pq_nbits = 8, size_t pq_train_size = 0, bool pq_rotate = true);
   void Add(const std::string& doc_id, const float* data) override;
   bool Contains(const std::string& doc_id) const override { return id_to_idx_.count(doc_id) != 0; }
   bool Remove(const std::string& doc_id) override;
@@ -167,7 +201,10 @@ class FlatVectorIndex : public VectorIndexBase {
   size_t Size() const override;
   size_t Dim() const override;
   DistanceMetric Metric() const override;
+  size_t MemoryBytes() const override;
   void Clear() override;
+
+  bool IsPq() const override { return quantization_ == VectorQuantization::kPq; }
 };
 
 class VectorFieldIndices {

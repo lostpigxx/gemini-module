@@ -978,3 +978,236 @@ TEST(HnswIndexTest, FlatLayer0GraphMemoryEfficiencyAndLifecycle) {
   exact.Clear();
   EXPECT_EQ(exact.GraphMemoryBytes(), 0u);
 }
+
+TEST(HnswIndexTest, Pq4AndPq8LifecycleCompactFilteredAndGraphV3RoundTrip) {
+  constexpr size_t DIM = 128;
+  constexpr size_t TRAIN_N = 256;
+  constexpr size_t TOTAL_N = 520;
+
+  // Test both PQ8 (M=8, nbits=8 -> 8 bytes = 64x) and PQ4 (M=16, nbits=4 -> 8 bytes = 64x)
+  for (size_t nbits : {size_t{4}, size_t{8}}) {
+    const size_t pq_m = (nbits == 4) ? 16 : 8;
+    HnswIndex hnsw(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq, VectorRerankType::kSq8, 4, pq_m,
+                   nbits, TRAIN_N, true);
+
+    std::mt19937 rng(9100 + static_cast<uint32_t>(nbits));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> buf(DIM), target(DIM);
+    std::vector<std::string> odd_ids;
+
+    // Warmup phase: first TRAIN_N - 1 inserts stay kWarmup
+    for (size_t i = 0; i < TOTAL_N; ++i) {
+      for (size_t d = 0; d < DIM; ++d) {
+        buf[d] = std::sin(static_cast<float>((i % 64) + 1) * 0.37f + static_cast<float>(d) * 0.13f) + 0.05f * nd(rng);
+      }
+      if (i == 311) target = buf;
+      std::string id = "pq" + std::to_string(i);
+      if (i % 2 == 1) odd_ids.push_back(id);
+      hnsw.Add(id, buf.data());
+      if (i == TRAIN_N - 2) {
+        EXPECT_EQ(hnsw.PqTrainingState(), gemini_search::PqState::kWarmup);
+        // Verify Graph v3 round-trip while still in warmup
+        std::string wblob = hnsw.SerializeGraph();
+        HnswIndex w_reloaded(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq, VectorRerankType::kSq8, 4,
+                             pq_m, nbits, TRAIN_N, true);
+        ASSERT_TRUE(w_reloaded.DeserializeGraph(wblob.data(), wblob.size()));
+        EXPECT_EQ(w_reloaded.Size(), hnsw.Size());
+        EXPECT_EQ(w_reloaded.PqTrainingState(), gemini_search::PqState::kWarmup);
+      }
+    }
+
+    EXPECT_EQ(hnsw.PqTrainingState(), gemini_search::PqState::kTrained);
+    EXPECT_EQ(hnsw.Size(), TOTAL_N);
+
+    // Unfiltered KNN after post-training inserts (exercises LUT reuse & SelectNeighbors SDC)
+    auto res = hnsw.KnnQueryEf(target.data(), 5, 48, 4);
+    ASSERT_EQ(res.size(), 5u);
+    EXPECT_EQ(res[0].doc_id, "pq311");
+
+    // Filtered KNN
+    auto fres = hnsw.KnnQueryFiltered(target.data(), 5, odd_ids, 48, 4);
+    ASSERT_EQ(fres.size(), 5u);
+    EXPECT_EQ(fres[0].doc_id, "pq311");
+
+    // Delete 50% of nodes (alternating even IDs) to trigger online Compact() on trained PQ storage
+    for (size_t i = 0; i < TOTAL_N; i += 2) {
+      ASSERT_TRUE(hnsw.Remove("pq" + std::to_string(i)));
+    }
+    EXPECT_EQ(hnsw.Size(), TOTAL_N / 2);
+    EXPECT_EQ(hnsw.TombstoneCount(), 0u);  // Proves online Compact() ran and reclaimed slots
+    EXPECT_EQ(hnsw.PqTrainingState(), gemini_search::PqState::kTrained);
+    auto after_compact = hnsw.KnnQueryEf(target.data(), 5, 48, 4);
+    ASSERT_EQ(after_compact.size(), 5u);
+    EXPECT_EQ(after_compact[0].doc_id, "pq311");
+    auto filt_after = hnsw.KnnQueryFiltered(target.data(), 2, {"pq311", "pq313", "pq517"}, 48, 4);
+    ASSERT_EQ(filt_after.size(), 2u);
+    EXPECT_EQ(filt_after[0].doc_id, "pq311");
+
+    // Graph v3 serialize/deserialize round-trip on trained PQ HNSW must be bit-exact
+    std::string blob = hnsw.SerializeGraph();
+    HnswIndex reloaded(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq, VectorRerankType::kSq8, 4, pq_m,
+                       nbits, TRAIN_N, true);
+    ASSERT_TRUE(reloaded.DeserializeGraph(blob.data(), blob.size()));
+    EXPECT_EQ(reloaded.Size(), hnsw.Size());
+    EXPECT_EQ(reloaded.PqTrainingState(), gemini_search::PqState::kTrained);
+    auto r_res = reloaded.KnnQueryEf(target.data(), 5, 48, 4);
+    ASSERT_EQ(r_res.size(), after_compact.size());
+    for (size_t i = 0; i < r_res.size(); ++i) {
+      EXPECT_EQ(r_res[i].doc_id, after_compact[i].doc_id);
+      EXPECT_FLOAT_EQ(r_res[i].score, after_compact[i].score);
+    }
+
+    // Mismatched PQ params must fail deserialization cleanly
+    HnswIndex wrong_rot(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq, VectorRerankType::kSq8, 4, pq_m,
+                        nbits, TRAIN_N, false);
+    EXPECT_FALSE(wrong_rot.DeserializeGraph(blob.data(), blob.size()));
+  }
+}
+
+TEST(HnswIndexTest, PqGraphV3EdgeCasesCodebookPreservationAndTrainingCompact) {
+  constexpr size_t DIM = 32;
+  constexpr size_t TRAIN_N = 32;
+
+  // 1. Sole-doc overwrite / deleting down to 0 docs preserves trained PQ codebook
+  //    AND 0-node trained Graph v3 round-trips cleanly.
+  HnswIndex hnsw(DIM, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq, VectorRerankType::kNone, 4, 8, 4,
+                 TRAIN_N, true);
+  std::vector<std::vector<float>> vecs(TRAIN_N + 4, std::vector<float>(DIM));
+  for (size_t i = 0; i < TRAIN_N + 4; ++i) {
+    uint64_t s = 0x517cc1b727220a95ULL * (i + 1);
+    for (size_t d = 0; d < DIM; ++d) {
+      s ^= s >> 12;
+      s ^= s << 25;
+      s ^= s >> 27;
+      uint64_t r = s * 0x2545F4914F6CDD1DULL;
+      vecs[i][d] = (static_cast<float>(r >> 40) / 16777216.0f) * 2.0f - 1.0f;
+    }
+  }
+  for (size_t i = 0; i < TRAIN_N; ++i) {
+    hnsw.Add("k" + std::to_string(i), vecs[i].data());
+  }
+  ASSERT_EQ(hnsw.PqTrainingState(), gemini_search::PqState::kTrained);
+  // Delete all docs down to 0
+  for (size_t i = 0; i < TRAIN_N; ++i) {
+    ASSERT_TRUE(hnsw.Remove("k" + std::to_string(i)));
+  }
+  EXPECT_EQ(hnsw.Size(), 0u);
+  EXPECT_EQ(hnsw.PqTrainingState(), gemini_search::PqState::kTrained);
+  hnsw.Compact();
+  EXPECT_EQ(hnsw.PqTrainingState(), gemini_search::PqState::kTrained);
+
+  // Serialize/Deserialize 0-node trained PQ graph
+  std::string empty_trained_blob = hnsw.SerializeGraph();
+  HnswIndex restored_empty(DIM, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq, VectorRerankType::kNone, 4, 8,
+                           4, TRAIN_N, true);
+  ASSERT_TRUE(restored_empty.DeserializeGraph(empty_trained_blob.data(), empty_trained_blob.size()));
+  EXPECT_EQ(restored_empty.Size(), 0u);
+  EXPECT_EQ(restored_empty.PqTrainingState(), gemini_search::PqState::kTrained);
+
+  // Adding a single doc and overwriting it keeps trained codebook
+  restored_empty.Add("solo", vecs[0].data());
+  restored_empty.Add("solo", vecs[1].data());
+  EXPECT_EQ(restored_empty.Size(), 1u);
+  EXPECT_EQ(restored_empty.PqTrainingState(), gemini_search::PqState::kTrained);
+
+  // 2. Malicious FP16 cos_inv_norm in Graph v3 (NaN / +Inf / negative) must be rejected
+  std::string solo_blob = restored_empty.SerializeGraph();
+  // In a 1-node PQ4 Cosine graph with M=8 (code_bytes=4), node 0 has 0 neighbors, so the
+  // last 4 bytes are deg=0 (uint32_t) and the 2 bytes right before it are cos_inv_norm!
+  ASSERT_GT(solo_blob.size(), 6u);
+  for (uint16_t bad_inv : {uint16_t{0x7C00}, uint16_t{0x7E00}, uint16_t{0xBC00}}) {
+    std::string bad_blob = solo_blob;
+    std::memcpy(&bad_blob[bad_blob.size() - 6], &bad_inv, sizeof(bad_inv));
+    HnswIndex bad_target(DIM, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq, VectorRerankType::kNone, 4, 8, 4,
+                         TRAIN_N, true);
+    EXPECT_FALSE(bad_target.DeserializeGraph(bad_blob.data(), bad_blob.size())) << "bad_inv=0x" << std::hex << bad_inv;
+  }
+
+  // 3. Remove + Compact during kTraining followed by CommitAsyncPqTrain
+  HnswIndex compact_idx(DIM, DistanceMetric::kL2, 8, 40, VectorQuantization::kPq, VectorRerankType::kNone, 4, 8, 4, 300,
+                        true);
+  for (size_t i = 0; i < 290; ++i) {
+    std::vector<float> v(DIM);
+    uint64_t s = 0x9e3779b97f4a7c15ULL * (i + 1);
+    for (size_t d = 0; d < DIM; ++d) {
+      s ^= s >> 12;
+      s ^= s << 25;
+      s ^= s >> 27;
+      v[d] = static_cast<float>((s * 0x2545F4914F6CDD1DULL) >> 40) / 8388608.0f - 1.0f;
+    }
+    compact_idx.Add("c" + std::to_string(i), v.data());
+  }
+  auto snap = compact_idx.BeginAsyncPqTrain();
+  ASSERT_EQ(compact_idx.PqTrainingState(), gemini_search::PqState::kTraining);
+  // Remove 150 docs (>= 50% of 290 >= 256) to trigger online Compact() during kTraining
+  for (size_t i = 0; i < 150; ++i) {
+    ASSERT_TRUE(compact_idx.Remove("c" + std::to_string(i)));
+  }
+  EXPECT_LE(compact_idx.TombstoneCount(), 10u);  // Proves Compact() ran at 50% threshold
+  EXPECT_LE(compact_idx.CapacitySlots(), 150u);
+  auto outcome = gemini_search::PqCodebook::RunBackgroundTrain(snap, 8);
+  ASSERT_TRUE(outcome.ok);
+  ASSERT_TRUE(compact_idx.CommitAsyncPqTrain(outcome));
+  EXPECT_EQ(compact_idx.PqTrainingState(), gemini_search::PqState::kTrained);
+  EXPECT_EQ(compact_idx.Size(), 140u);
+
+  // 4. PQ + RERANK FP16 + IP score continuity (warmup vs trained)
+  HnswIndex ip_idx(DIM, DistanceMetric::kIP, 8, 40, VectorQuantization::kPq, VectorRerankType::kFp16, 4, 8, 4, TRAIN_N,
+                   true);
+  for (size_t i = 0; i < TRAIN_N - 1; ++i) {
+    ip_idx.Add("ip" + std::to_string(i), vecs[i].data());
+  }
+  float expected_ip = -DotProduct(vecs[3].data(), vecs[3].data(), DIM);
+  auto ip_warm = ip_idx.KnnQueryEf(vecs[3].data(), 1, 32, 4);
+  ASSERT_EQ(ip_warm.size(), 1u);
+  EXPECT_NEAR(ip_warm[0].score, expected_ip, 2e-2f);
+  ip_idx.Add("ip" + std::to_string(TRAIN_N - 1), vecs[TRAIN_N - 1].data());
+  ASSERT_EQ(ip_idx.PqTrainingState(), gemini_search::PqState::kTrained);
+  auto ip_trained = ip_idx.KnnQueryEf(vecs[3].data(), 1, 32, 4);
+  ASSERT_EQ(ip_trained.size(), 1u);
+  EXPECT_NEAR(ip_trained[0].score, expected_ip, 5e-2f);
+}
+
+TEST(HnswIndexTest, PqRangeUsesSameRerankDistanceAsKnn) {
+  for (auto rerank : {VectorRerankType::kFp16, VectorRerankType::kSq8}) {
+    FlatVectorIndex flat(1, DistanceMetric::kL2, VectorQuantization::kPq, rerank, 4, 1, 4, 16, false);
+    HnswIndex hnsw(1, DistanceMetric::kL2, 8, 40, VectorQuantization::kPq, rerank, 4, 1, 4, 16, false);
+    for (VectorIndexBase* index : std::vector<VectorIndexBase*>{&flat, &hnsw}) {
+      for (int i = 0; i < 16; ++i) {
+        float value = i;
+        index->Add(std::to_string(i), &value);
+      }
+      float query = 50;
+      index->Add("new", &query);
+      const auto knn = index->KnnQuery(&query, 1);
+      ASSERT_EQ(knn.size(), 1u);
+      ASSERT_EQ(knn[0].doc_id, "new");
+      const auto range = index->RangeQuery(&query, knn[0].score);
+      ASSERT_EQ(range.size(), 1u);
+      EXPECT_EQ(range[0].doc_id, knn[0].doc_id);
+      EXPECT_EQ(range[0].score, knn[0].score);
+    }
+  }
+}
+
+TEST(HnswIndexTest, PqNeedsUsableCosineSamplesAndRetriesOnOverwrite) {
+  FlatVectorIndex flat(2, DistanceMetric::kCosine, VectorQuantization::kPq, VectorRerankType::kNone, 4, 1, 4, 16,
+                       false);
+  HnswIndex hnsw(2, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq, VectorRerankType::kNone, 4, 1, 4, 16,
+                 false);
+  for (VectorIndexBase* index : std::vector<VectorIndexBase*>{&flat, &hnsw}) {
+    float zero[] = {0, 0};
+    for (int i = 0; i < 16; ++i) index->Add(std::to_string(i), zero);
+    EXPECT_EQ(index->PqTrainingState(), gemini_search::PqState::kWarmup);
+    for (int i = 0; i < 16; ++i) {
+      float v[] = {1, static_cast<float>(i)};
+      index->Add(std::to_string(i), v);
+      if (i == 14) EXPECT_EQ(index->PqTrainingState(), gemini_search::PqState::kWarmup);
+    }
+    ASSERT_EQ(index->PqTrainingState(), gemini_search::PqState::kTrained);
+    float q[] = {1, 0};
+    auto result = index->KnnQueryFiltered(q, 1, {"0"});
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_NEAR(result[0].score, 0, 0.001);
+  }
+}

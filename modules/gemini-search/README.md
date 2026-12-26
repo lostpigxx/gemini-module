@@ -14,7 +14,7 @@ The [pipeline regression](../../ci/search_p0_regression_test.py) sends 36 search
   - `TEXT`: BM25 + WAND Top-K pruning, TFIDF / DISMAX / DOCSCORE scoring, English/French/German/Spanish stemming, UTF-8 CJK bigram + custom dictionary FMM segmentation, Double Metaphone phonetic matching.
   - `TAG`: configurable `SEPARATOR` and `CASESENSITIVE`.
   - `NUMERIC`: range queries and pre-parsed `SORTABLE` columns.
-  - `VECTOR`: `FLAT` and thread-safe `HNSW` (flattened contiguous Layer 0 adjacency list + direct RDB graph persistence), ARM NEON / AVX2 SIMD kernels, `FLOAT32`/`FLOAT64`/`FLOAT16`/`BFLOAT16`, optional `QUANTIZATION SQ8` / 1-bit `BQ` / zero-training 1-bit **`RABITQ`** (3-round FWHT orthogonal rotation + 4-bit asymmetric query bit-plane SIMD) with optional two-stage `RERANK` (`FP16`/`SQ8`) + `OVERSAMPLE`, and selectivity-aware Adaptive Filtered HNSW.
+  - `VECTOR`: `FLAT` and thread-safe `HNSW` (flattened contiguous Layer 0 adjacency list + direct RDB graph persistence), ARM NEON / AVX2 SIMD kernels, `FLOAT32`/`FLOAT64`/`FLOAT16`/`BFLOAT16`, optional `QUANTIZATION PQ` (4 or 8 bits per subspace) / `SQ8` / 1-bit `BQ` / zero-training 1-bit **`RABITQ`** (3-round FWHT orthogonal rotation + 4-bit asymmetric query bit-plane SIMD) with optional two-stage `RERANK` (`FP16`/`SQ8`) + `OVERSAMPLE`, and selectivity-aware Adaptive Filtered HNSW.
   - `GEO` (0.5° spatial grid) and `GEOSHAPE` (`FLAT`/`SPHERICAL`).
 - **Query Engine**: `DIALECT 1/2`, boolean expressions, prefix/suffix/infix/fuzzy/optional terms, synonyms, exact phrase with `SLOP`/`INORDER`, `ismissing(@f)` / `isempty(@f)`, numeric ranges, `GEOFILTER`, KNN (`EF_RUNTIME`, `OVERSAMPLE`, `AS`), `VECTOR_RANGE`, **`FT.HYBRID`** (BM25 + Vector `RRF`/`LINEAR` fusion), `HIGHLIGHT` / `SUMMARIZE`, `SORTBY`, `RETURN AS`, `WITHPAYLOADS`, `WITHSORTKEYS`, `EXPLAINSCORE`.
 - **Concurrency & Replication**: per-index `shared_mutex` with non-blocking async query offload (`ValkeyModule_BlockClient`), timer-driven background incremental indexing on `FT.CREATE`, and full Master-Replica `PSYNC` replication.
@@ -169,8 +169,14 @@ If deletions disconnect the HNSW graph and an unfiltered search finds fewer than
 | `SQ8` | 4× (776 B/vec) | — | Drop-in 4× memory savings with minimal recall loss |
 | `BQ` | 32× (96 B/vec) | `FP16` / `SQ8` | Ultra-fast Hamming scan on isotropic embeddings |
 | `RABITQ` | 22.6× (136 B/vec) | `FP16` / `SQ8` | High-dimensional / skewed LLM embeddings; zero-training, deterministic PSYNC/RDB, +0.19–0.26 Recall@10 over `BQ` |
+| `PQ` | 64× (48 B of codes at the default 768D split) | `FP16` / `SQ8` | Large collections with enough samples to train a codebook |
 
 ```bash
+# PQ4 with 96 subspaces, 8 dimensions per subspace
+valkey-cli FT.CREATE emb_pq ON HASH PREFIX 1 doc: SCHEMA \
+  vec VECTOR FLAT TYPE FLOAT32 DIM 768 DISTANCE_METRIC COSINE \
+  QUANTIZATION PQ PQ_NBITS 4 PQ_M 96 PQ_TRAIN_SIZE 1024
+
 # Pure 1-bit RaBitQ (~0.30 GB per 1M x 768D vectors including flattened HNSW Layer 0 graph)
 redis-cli FT.CREATE emb_rq ON HASH PREFIX 1 doc: SCHEMA \
   vec VECTOR HNSW TYPE FLOAT32 DIM 768 DISTANCE_METRIC COSINE \
@@ -182,11 +188,22 @@ redis-cli FT.CREATE emb_rq_fp16 ON HASH PREFIX 1 doc: SCHEMA \
   M 16 EF_CONSTRUCTION 200 QUANTIZATION RABITQ RERANK FP16 OVERSAMPLE 16
 ```
 
+#### Product quantization on FLAT and HNSW
+
+`PQ_NBITS` defaults to 8. Set `PQ_M` to a positive divisor of `DIM`, or omit it for automatic selection. The code uses `ceil(PQ_M × PQ_NBITS / 8)` bytes per vector. At 768 dimensions the default splits are 96 subspaces for PQ4 and 48 for PQ8. Both use 48 bytes. COSINE adds two bytes per vector. Allow additional space for the shared codebook, document IDs, HNSW edges and any reranking data.
+
+`PQ_ROTATE ON` (default) applies an orthogonal rotation before encoding. `PQ_TRAIN_SIZE` defaults to 1,024 for PQ4 and 4,096 for PQ8. Its minimum is 16 for PQ4 or 256 for PQ8, and the maximum is 1,000,000. Only usable vectors count toward the threshold. For COSINE, zero vectors do not count. Search skips a PQ field if its values become non-finite when converted to FP32.
+
+Each shard's primary trains its own codebook. Check the vector field's `pq_state` in `FT.INFO` on each node. Queries use FP32 during `warmup` and `training`, then use the codebook in `trained`. Replicas stay in `warmup` until they receive the primary's codebook or take over training on promotion.
+
+For a second scoring pass, specify `RERANK FP16` or `RERANK SQ8`. `OVERSAMPLE` controls how many candidates KNN retains per requested neighbor and defaults to 4.
+
 ## Operational Notes
 
 ### Recovery and replication
 
-- Standalone and cluster snapshots use Search AUX v7. Index definitions, synonyms, dictionaries, aliases and configuration live outside the keyspace. Single-key `RESTORE` cannot import an index. HNSW graphs use format v2.
+- Standalone and cluster snapshots use Search AUX v8, `IndexSpec` v2 and HNSW graph format v3. Index definitions, synonyms, dictionaries, aliases and configuration live outside the keyspace. Single-key `RESTORE` cannot import an index.
+- Snapshots preserve the frozen PQ training sample or the trained codebook, including for cluster `SKIPINITIALSCAN` indexes. Keep `aof-use-rdb-preamble yes` for AOF rewrites. The primary also writes each newly committed codebook to the replication stream and incremental AOF.
 - Standalone snapshots store documents, payloads, pending JSON keys and an indicator for unfinished scans. Recovery retries pending JSON writes against the final keyspace, including for `SKIPINITIALSCAN` indexes. Cluster shards rebuild ordinary indexes from local keys. For `SKIPINITIALSCAN`, each shard saves the exact member IDs and refreshes only those keys.
 - During live slot migration the importing primary can receive a JSON key before it owns the slot. If routing rejects the indexer's `JSON.GET`, Search reads the local key from the notification through GeminiJSON's shared API. This keeps migrated documents searchable as soon as the slot changes hands. Deploy the matching JSON and Search modules together. Without the shared API, Search falls back to asynchronous retries. JSONPath and reply limits still apply.
 - `FT.DROPINDEX ... DD` propagates the actual key deletions and a separate index drop so replay is independent of scan progress. `FT.ADD ... PARTIAL` propagates the complete merged document and payload. Run `FT.ALTER` in DB 0.

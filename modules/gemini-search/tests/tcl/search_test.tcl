@@ -5858,6 +5858,305 @@ test_assert "Valkey 9.1 Hash field expiration (HPEXPIRE and HSETEX) updates ON H
   r FT.DROPINDEX hfield_exp_idx DD
 }
 
+# ============================================================
+# Phase 90: Product Quantization (PQ4 / PQ8 + Orthogonal Rotation)
+# ============================================================
+
+puts "\n=== Phase 90: Product Quantization (PQ4 / PQ8) ==="
+
+test_assert "Phase 90: PQ parameter validation, async training, sync/async parity, RERANK, HYBRID, RDB" {
+  # 1. Parameter validation
+  set e1 [catch {r FT.CREATE p84_bad1 SCHEMA v VECTOR FLAT DIM 64 DISTANCE_METRIC L2 QUANTIZATION PQ PQ_M 7}]
+  set e2 [catch {r FT.CREATE p84_bad2 SCHEMA v VECTOR FLAT DIM 64 DISTANCE_METRIC L2 QUANTIZATION PQ PQ_NBITS 6}]
+  set e3 [catch {r FT.CREATE p84_bad3 SCHEMA v VECTOR FLAT DIM 64 DISTANCE_METRIC L2 QUANTIZATION PQ PQ_NBITS 8 PQ_TRAIN_SIZE 100}]
+  set e4 [catch {r FT.CREATE p84_bad4 SCHEMA v VECTOR FLAT DIM 64 DISTANCE_METRIC L2 QUANTIZATION PQ PQ_ROTATE MAYBE}]
+  set e5 [catch {r FT.CREATE p84_bad5 SCHEMA v VECTOR FLAT DIM 64 DISTANCE_METRIC L2 QUANTIZATION SQ8 PQ_M 8}]
+  if {!$e1 || !$e2 || !$e3 || !$e4 || !$e5} {
+    error "Expected validation errors for bad PQ params: e1=$e1 e2=$e2 e3=$e3 e4=$e4 e5=$e5"
+  }
+
+  # 2. Create FLAT PQ4 (64x FastScan) and HNSW PQ8 (64x + RERANK FP16) and HNSW PQ4 (PQ_ROTATE OFF)
+  r FT.CREATE p84_flat_pq4 ON HASH PREFIX 1 p84f: SCHEMA \
+    tag TAG \
+    body TEXT \
+    vec VECTOR FLAT TYPE FLOAT32 DIM 64 DISTANCE_METRIC COSINE QUANTIZATION PQ PQ_M 8 PQ_NBITS 4 PQ_TRAIN_SIZE 32 PQ_ROTATE ON
+  r FT.CREATE p84_hnsw_pq8 ON HASH PREFIX 1 p84h: SCHEMA \
+    tag TAG \
+    body TEXT \
+    vec VECTOR HNSW TYPE FLOAT32 DIM 64 DISTANCE_METRIC COSINE M 12 EF_CONSTRUCTION 64 QUANTIZATION PQ PQ_M 4 PQ_NBITS 8 PQ_TRAIN_SIZE 256 PQ_ROTATE ON RERANK FP16 OVERSAMPLE 4
+  r FT.CREATE p84_hnsw_pq4_nr ON HASH PREFIX 1 p84n: SCHEMA \
+    vec VECTOR HNSW TYPE FLOAT32 DIM 64 DISTANCE_METRIC L2 M 12 EF_CONSTRUCTION 64 QUANTIZATION PQ PQ_M 8 PQ_NBITS 4 PQ_TRAIN_SIZE 32 PQ_ROTATE OFF
+
+  # Verify FT.INFO reports PQ metadata in warmup state
+  set info_f [join [r FT.INFO p84_flat_pq4] " "]
+  if {![string match "*quantization PQ*" $info_f] || ![string match "*pq_nbits 4*" $info_f] ||
+      ![string match "*pq_m 8*" $info_f] || ![string match "*pq_rotate ON*" $info_f] ||
+      ![string match "*pq_state warmup*" $info_f]} {
+    error "Unexpected warmup FT.INFO for p84_flat_pq4: $info_f"
+  }
+
+  # 3. Insert 300 distinct deterministic vectors (triggers async training on all 3 indices)
+  set target_blob ""
+  for {set i 0} {$i < 300} {incr i} {
+    set vals {}
+    set st [expr {($i + 1) * 1103515245 + 12345}]
+    for {set d 0} {$d < 64} {incr d} {
+      set st [expr {($st * 1103515245 + 12345) & 0x7fffffff}]
+      lappend vals [expr {(double($st) / 1073741824.0) - 1.0}]
+    }
+    set blob [binary format f* $vals]
+    if {$i == 137} { set target_blob $blob }
+    set tg [expr {$i % 2 == 0 ? "even" : "odd"}]
+    set txt [expr {$i == 137 ? "quantum vector engine" : "generic document $i"}]
+    if {$i < 64} {
+      r HSET "p84f:$i" tag $tg body $txt vec $blob
+      r HSET "p84n:$i" vec $blob
+    }
+    r HSET "p84h:$i" tag $tg body $txt vec $blob
+  }
+  # Also ensure p84f:137 and p84n:137 exist (post-training insert path!)
+  r HSET "p84f:137" tag odd body "quantum vector engine" vec $target_blob
+  r HSET "p84n:137" vec $target_blob
+
+  # Wait for async background PQ training to commit on all 3 indices
+  set all_trained 0
+  for {set attempt 0} {$attempt < 150} {incr attempt} {
+    after 40
+    set inf1 [join [r FT.INFO p84_flat_pq4] " "]
+    set inf2 [join [r FT.INFO p84_hnsw_pq8] " "]
+    set inf3 [join [r FT.INFO p84_hnsw_pq4_nr] " "]
+    if {[string match "*pq_state trained*" $inf1] &&
+        [string match "*pq_state trained*" $inf2] &&
+        [string match "*pq_state trained*" $inf3]} {
+      set all_trained 1
+      break
+    }
+  }
+  if {!$all_trained} {
+    error "Async PQ training did not complete in time: f=[r FT.INFO p84_flat_pq4] h=[r FT.INFO p84_hnsw_pq8]"
+  }
+
+  # 4. Sync vs Async query parity across FT.SEARCH (unfiltered, filtered), FT.HYBRID, FT.AGGREGATE
+  set old_async [lindex [lindex [r FT.CONFIG GET ASYNC_MIN_DOCS] 0] 1]
+  r FT.CONFIG SET ASYNC_MIN_DOCS 1000000
+  set f_sync [r FT.SEARCH p84_flat_pq4 "*=>\[KNN 5 @vec \$q AS dist\]" PARAMS 2 q $target_blob RETURN 1 dist]
+  set h_sync [r FT.SEARCH p84_hnsw_pq8 "*=>\[KNN 5 @vec \$q EF_RUNTIME 48 AS dist\]" PARAMS 2 q $target_blob RETURN 1 dist]
+  set hf_sync [r FT.SEARCH p84_hnsw_pq8 "@tag:{odd}=>\[KNN 5 @vec \$q EF_RUNTIME 48 AS dist\]" PARAMS 2 q $target_blob RETURN 1 dist]
+  set hyb_sync [r FT.HYBRID p84_hnsw_pq8 SEARCH "quantum" VSIM @vec \$q KNN 5 EF_RUNTIME 48 PARAMS 2 q $target_blob NOCONTENT]
+  set agg_sync [r FT.AGGREGATE p84_hnsw_pq8 "*=>\[KNN 5 @vec \$q EF_RUNTIME 48 AS dist\]" PARAMS 2 q $target_blob LOAD 1 @tag]
+  set nr_sync [r FT.SEARCH p84_hnsw_pq4_nr "*=>\[KNN 3 @vec \$q EF_RUNTIME 32\]" PARAMS 2 q $target_blob NOCONTENT]
+
+  r FT.CONFIG SET ASYNC_MIN_DOCS 0
+  set f_async [r FT.SEARCH p84_flat_pq4 "*=>\[KNN 5 @vec \$q AS dist\]" PARAMS 2 q $target_blob RETURN 1 dist]
+  set h_async [r FT.SEARCH p84_hnsw_pq8 "*=>\[KNN 5 @vec \$q EF_RUNTIME 48 AS dist\]" PARAMS 2 q $target_blob RETURN 1 dist]
+  set hf_async [r FT.SEARCH p84_hnsw_pq8 "@tag:{odd}=>\[KNN 5 @vec \$q EF_RUNTIME 48 AS dist\]" PARAMS 2 q $target_blob RETURN 1 dist]
+  set hyb_async [r FT.HYBRID p84_hnsw_pq8 SEARCH "quantum" VSIM @vec \$q KNN 5 EF_RUNTIME 48 PARAMS 2 q $target_blob NOCONTENT]
+  set agg_async [r FT.AGGREGATE p84_hnsw_pq8 "*=>\[KNN 5 @vec \$q EF_RUNTIME 48 AS dist\]" PARAMS 2 q $target_blob LOAD 1 @tag]
+  r FT.CONFIG SET ASYNC_MIN_DOCS $old_async
+
+  if {$f_sync ne $f_async} { error "FLAT PQ4 sync vs async mismatch: $f_sync vs $f_async" }
+  if {$h_sync ne $h_async} { error "HNSW PQ8 sync vs async mismatch: $h_sync vs $h_async" }
+  if {$hf_sync ne $hf_async} { error "Filtered HNSW PQ8 sync vs async mismatch: $hf_sync vs $hf_async" }
+  if {$hyb_sync ne $hyb_async} { error "FT.HYBRID PQ8 sync vs async mismatch: $hyb_sync vs $hyb_async" }
+  if {$agg_sync ne $agg_async} { error "FT.AGGREGATE PQ8 sync vs async mismatch: $agg_sync vs $agg_async" }
+
+  if {[lindex $f_sync 1] ne "p84f:137"} { error "Expected p84f:137 top-1 in FLAT PQ4, got: $f_sync" }
+  if {[lindex $h_sync 1] ne "p84h:137"} { error "Expected p84h:137 top-1 in HNSW PQ8+FP16, got: $h_sync" }
+  if {[lindex $hf_sync 1] ne "p84h:137"} { error "Expected p84h:137 top-1 in filtered HNSW PQ8, got: $hf_sync" }
+  if {[lindex $nr_sync 1] ne "p84n:137"} { error "Expected p84n:137 top-1 in HNSW PQ4 L2 norot, got: $nr_sync" }
+
+  # 5. RDB SAVE + restart preserves trained PQ codebooks & exact query results
+  RestartFromRdb SAVE
+
+  set inf1_after [join [r FT.INFO p84_flat_pq4] " "]
+  set inf2_after [join [r FT.INFO p84_hnsw_pq8] " "]
+  if {![string match "*pq_state trained*" $inf1_after] ||
+      ![string match "*pq_state trained*" $inf2_after]} {
+    error "Expected trained state immediately after RDB reload: f=$inf1_after h=$inf2_after"
+  }
+
+  set f_after [r FT.SEARCH p84_flat_pq4 "*=>\[KNN 5 @vec \$q AS dist\]" PARAMS 2 q $target_blob RETURN 1 dist]
+  set h_after [r FT.SEARCH p84_hnsw_pq8 "*=>\[KNN 5 @vec \$q EF_RUNTIME 48 AS dist\]" PARAMS 2 q $target_blob RETURN 1 dist]
+  if {$f_after ne $f_sync} { error "FLAT PQ4 changed after RDB reload: $f_after vs $f_sync" }
+  if {$h_after ne $h_sync} { error "HNSW PQ8 changed after RDB reload: $h_after vs $h_sync" }
+
+  r FT.DROPINDEX p84_flat_pq4 DD
+  r FT.DROPINDEX p84_hnsw_pq8 DD
+  r FT.DROPINDEX p84_hnsw_pq4_nr DD
+}
+
+test_assert "Phase 90: VECTOR attr-count guard, out-of-order PQ opts, IP+FP16 continuity, ScanExistingKeys" {
+  # 1. Explicit attr count miscount or unknown attr inside attr_count must fail
+  set em1 [catch {r FT.CREATE p84_mis1 SCHEMA v VECTOR FLAT 5 TYPE FLOAT32 DIM 32 DISTANCE_METRIC L2}]
+  set em2 [catch {r FT.CREATE p84_mis2 SCHEMA v VECTOR FLAT 6 TYPE FLOAT32 DIM 32 BOGUS 1}]
+  if {!$em1 || !$em2} {
+    error "Expected VECTOR attr count validation errors: em1=$em1 em2=$em2"
+  }
+
+  # 2. Out-of-order PQ options (PQ_TRAIN_SIZE before PQ_NBITS, PQ_M before DIM) + IP + RERANK FP16
+  r FT.CREATE p84_ip ON HASH PREFIX 1 p84ip: SCHEMA \
+    vec VECTOR FLAT 14 PQ_TRAIN_SIZE 32 PQ_NBITS 4 PQ_M 8 DIM 32 DISTANCE_METRIC IP QUANTIZATION PQ RERANK FP16
+
+  set target_ip_blob ""
+  for {set i 0} {$i < 31} {incr i} {
+    set vals {}
+    set st [expr {($i + 7) * 1103515245 + 12345}]
+    for {set d 0} {$d < 32} {incr d} {
+      set st [expr {($st * 1103515245 + 12345) & 0x7fffffff}]
+      lappend vals [expr {(double($st) / 1073741824.0) - 1.0}]
+    }
+    set blob [binary format f* $vals]
+    if {$i == 5} { set target_ip_blob $blob }
+    r HSET "p84ip:$i" vec $blob
+  }
+  set warm_ip [r FT.SEARCH p84_ip "*=>\[KNN 1 @vec \$q AS dist\]" PARAMS 2 q $target_ip_blob RETURN 1 dist]
+  set warm_score [lindex [lindex $warm_ip 2] 1]
+
+  # Insert 32nd doc to trigger async PQ training
+  r HSET "p84ip:31" vec $target_ip_blob
+  set ip_trained 0
+  for {set attempt 0} {$attempt < 100} {incr attempt} {
+    after 40
+    if {[string match "*pq_state trained*" [join [r FT.INFO p84_ip] " "]]} {
+      set ip_trained 1
+      break
+    }
+  }
+  if {!$ip_trained} { error "p84_ip did not finish training" }
+  set post_ip [r FT.SEARCH p84_ip "*=>\[KNN 1 @vec \$q AS dist\]" PARAMS 2 q $target_ip_blob RETURN 1 dist]
+  set post_score [lindex [lindex $post_ip 2] 1]
+  if {abs($warm_score - $post_score) > 0.05} {
+    error "IP+FP16 score jumped across warmup->trained: warm=$warm_score post=$post_score"
+  }
+
+  # 3. ScanExistingKeys over pre-existing keys (> PQ_TRAIN_SIZE) triggers deterministic async training
+  for {set i 0} {$i < 48} {incr i} {
+    set vals {}
+    set st [expr {($i + 99) * 1103515245 + 12345}]
+    for {set d 0} {$d < 32} {incr d} {
+      set st [expr {($st * 1103515245 + 12345) & 0x7fffffff}]
+      lappend vals [expr {(double($st) / 1073741824.0) - 1.0}]
+    }
+    r HSET "p84scan:$i" vec [binary format f* $vals]
+  }
+  r FT.CREATE p84_scan ON HASH PREFIX 1 p84scan: SCHEMA \
+    vec VECTOR FLAT TYPE FLOAT32 DIM 32 DISTANCE_METRIC COSINE QUANTIZATION PQ PQ_M 8 PQ_NBITS 4 PQ_TRAIN_SIZE 32
+  set scan_trained 0
+  for {set attempt 0} {$attempt < 100} {incr attempt} {
+    after 40
+    if {[string match "*pq_state trained*" [join [r FT.INFO p84_scan] " "]]} {
+      set scan_trained 1
+      break
+    }
+  }
+  if {!$scan_trained} { error "p84_scan did not finish training after ScanExistingKeys" }
+
+  # 4. Background incremental scan (BgScanTimerCallback) suppresses PQ train until scan finishes
+  set old_bg_min [lindex [lindex [r FT.CONFIG GET BG_INDEX_MIN_KEYS] 0] 1]
+  set err_bg [catch {
+    r FT.CONFIG SET BG_INDEX_MIN_KEYS 10
+    r FT.CREATE p84_bgscan ON HASH PREFIX 1 p84scan: SCHEMA \
+      vec VECTOR FLAT TYPE FLOAT32 DIM 32 DISTANCE_METRIC COSINE QUANTIZATION PQ PQ_M 8 PQ_NBITS 4 PQ_TRAIN_SIZE 32
+    set bg_trained 0
+    for {set attempt 0} {$attempt < 150} {incr attempt} {
+      after 40
+      set bg_inf [join [r FT.INFO p84_bgscan] " "]
+      if {[string match "*pq_state trained*" $bg_inf]} {
+        set bg_trained 1
+        break
+      }
+    }
+    if {!$bg_trained} { error "p84_bgscan did not finish training after background scan" }
+  } bg_err_msg]
+  r FT.CONFIG SET BG_INDEX_MIN_KEYS $old_bg_min
+  catch { r FT.DROPINDEX p84_bgscan }
+  if {$err_bg} { error $bg_err_msg }
+
+  r FT.DROPINDEX p84_ip DD
+  r FT.DROPINDEX p84_scan DD
+}
+
+proc CheckPqSnapshotScore {fd idx} {
+  set deadline [expr {[clock milliseconds] + 6000}]
+  while {![string match "*pq_state trained*" [redis_command $fd FT.INFO $idx]]} {
+    if {[clock milliseconds] >= $deadline} { error "$idx did not finish PQ training" }
+    after 20
+  }
+  set res [redis_command $fd FT.SEARCH $idx {*=>[KNN 1 @v $q AS d]} PARAMS 2 q [binary format f 0] RETURN 1 d]
+  if {[lindex $res 1] ne "pqtail:z:0" || [lindex $res 2 1] != 0.0} {
+    error "$idx did not retain the first training batch, got $res"
+  }
+}
+
+proc CheckPqAofCommit {base idx} {
+  set dir [file dirname $base]
+  set manifest [open [file join $dir appendonly.aof.manifest] r]
+  set contents [read $manifest]
+  close $manifest
+  if {![regexp -line {^file ([^ ]+\.incr\.aof) seq [0-9]+ type i} $contents -> name]} {
+    error "Missing incremental AOF: $contents"
+  }
+  set fd [open [file join $dir $name] rb]
+  set failed [catch {CountAofChunks $fd FT._PQBOOK $idx 5} count opts]
+  close $fd
+  if {$failed} { return -options $opts $count }
+  if {$count != 1} { error "Expected one committed codebook for $idx in $dir, got $count" }
+}
+
+test_error "Phase 90: clients cannot install a PQ codebook" {
+  r FT._PQBOOK arbitrary 1 v arbitrary
+} "*internal PQ replication command*"
+
+test_assert "Phase 90: primary and replica AOF preserve the first PQ training batch" {
+  set indexes {pq_tail_FLAT pq_tail_HNSW}
+  foreach algo {FLAT HNSW} {
+    r FT.CREATE pq_tail_$algo ON HASH PREFIX 1 pqtail: SCHEMA v VECTOR $algo DIM 1 DISTANCE_METRIC L2 \
+      QUANTIZATION PQ PQ_M 1 PQ_NBITS 4 PQ_TRAIN_SIZE 16 PQ_ROTATE OFF
+  }
+  set rep_port [find_free_port]
+  set rep_dir [file join $test_dir pq_replica]
+  file mkdir $rep_dir
+  r CONFIG SET repl-diskless-sync-delay 0
+  set rep_fd [StartTestServer pq_replica $module_path $rep_port $rep_dir --replicaof 127.0.0.1 $port]
+  set deadline [expr {[clock milliseconds] + 10000}]
+  while {![string match "*master_link_status:up*" [redis_command $rep_fd INFO replication]]} {
+    if {[clock milliseconds] >= $deadline} { error "PQ replica full sync timeout" }
+    after 50
+  }
+  foreach fd [list $redis_fd $rep_fd] {
+    redis_command $fd CONFIG SET appendonly yes
+    WaitForAof $fd 5000
+    RewriteAof $fd 5000
+  }
+  set bases [list [ActiveAofBase $test_dir] [ActiveAofBase $rep_dir]]
+  foreach batch {z a} {
+    for {set i 0} {$i < 16} {incr i} {
+      set value [expr {$batch eq "z" ? $i : 100 + $i}]
+      r HSET pqtail:${batch}:$i v [binary format f $value]
+    }
+    if {[r WAIT 1 5000] != 1} { error "Replica did not receive PQ writes" }
+    foreach idx $indexes {
+      CheckPqSnapshotScore $redis_fd $idx
+      CheckPqSnapshotScore $rep_fd $idx
+    }
+  }
+  ShutdownTestServer NOSAVE $rep_port
+  ShutdownTestServer NOSAVE
+  foreach dir [list $test_dir $rep_dir] base $bases {
+    if {[ActiveAofBase $dir] ne $base} { error "AOF rewritten during PQ test" }
+    foreach idx $indexes { CheckPqAofCommit $base $idx }
+  }
+  set redis_fd [start_redis $module_path $port --appendonly yes]
+  set rep_fd [StartTestServer pq_replica $module_path $rep_port $rep_dir --appendonly yes]
+  foreach idx $indexes {
+    CheckPqSnapshotScore $redis_fd $idx
+    CheckPqSnapshotScore $rep_fd $idx
+  }
+  ShutdownTestServer NOSAVE $rep_port
+  r CONFIG SET appendonly no
+  foreach idx $indexes { r FT.DROPINDEX $idx DD }
+}
+
 # Cleanup & Summary
 # ============================================================
 

@@ -252,6 +252,35 @@ int main() {
     BenchUs("HnswIndex BQ+FP16 OS4 (2kx768)", 500, [&]() {
       sink += hnsw_bq_fp16.KnnQueryEf(q.data(), 10, 40, 4).size();
     });
+
+    // Product Quantization (PQ8 64x & PQ4 64x FastScan) benchmarks at 768D
+    FlatVectorIndex pq8(dim, DistanceMetric::kCosine, VectorQuantization::kPq, VectorRerankType::kNone, 4, 48, 8, 1024,
+                        true);
+    FlatVectorIndex pq4(dim, DistanceMetric::kCosine, VectorQuantization::kPq, VectorRerankType::kNone, 4, 96, 4, 1024,
+                        true);
+    for (size_t i = 0; i < 5000; i++) {
+      for (size_t d = 0; d < dim; d++) vec[d] = dist(rng);
+      std::string id = "pq" + std::to_string(i);
+      pq8.Add(id, vec.data());
+      pq4.Add(id, vec.data());
+    }
+    BenchUs("FlatVector PQ8 64x KNN-10 (5kx768)", 200, [&]() { sink += pq8.KnnQuery(q.data(), 10).size(); });
+    BenchUs("FlatVector PQ4 64x FastScan (5kx768)", 500, [&]() { sink += pq4.KnnQuery(q.data(), 10).size(); });
+
+    HnswIndex hnsw_pq8(dim, DistanceMetric::kCosine, 16, 100, VectorQuantization::kPq, VectorRerankType::kNone, 4, 48,
+                       8, 1024, true);
+    HnswIndex hnsw_pq4(dim, DistanceMetric::kCosine, 16, 100, VectorQuantization::kPq, VectorRerankType::kNone, 4, 96,
+                       4, 1024, true);
+    for (size_t i = 0; i < 2000; i++) {
+      for (size_t d = 0; d < dim; d++) vec[d] = dist(rng);
+      std::string id = "hpq" + std::to_string(i);
+      hnsw_pq8.Add(id, vec.data());
+      hnsw_pq4.Add(id, vec.data());
+    }
+    BenchUs("HnswIndex PQ8 64x KNN-10 (2kx768)", 500, [&]() { sink += hnsw_pq8.KnnQueryEf(q.data(), 10, 40).size(); });
+    BenchUs("HnswIndex PQ4 64x KNN-10 (2kx768)", 500, [&]() { sink += hnsw_pq4.KnnQueryEf(q.data(), 10, 40).size(); });
+    std::printf("  [Mem 5kx768] FP32=%zu KB, PQ8(64x)=%zu KB, PQ4(64x)=%zu KB\n", fp32.MemoryBytes() / 1024,
+                pq8.MemoryBytes() / 1024, pq4.MemoryBytes() / 1024);
   }
 
   // 7. TextIndex WAND Top-10 vs Full BM25 Search (20k docs)

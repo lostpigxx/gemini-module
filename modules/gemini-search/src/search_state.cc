@@ -48,6 +48,25 @@ static bool g_cluster_rdb_mode = false;
 static bool g_in_forked_child = false;
 static uint64_t g_persisted_schema_epoch = 0;
 static std::vector<std::string> g_pending_cluster_recoveries;
+
+namespace {
+
+struct CompletedPqTrainJob {
+  std::string index_name;
+  uint64_t generation = 0;
+  std::string field_name;
+  gemini_search::PqTrainOutcome outcome;
+};
+
+std::atomic<bool> g_pq_async_enabled{false};
+std::atomic<PqLoadMode> g_pq_load_mode{PqLoadMode::kIdle};
+std::atomic<bool> g_pq_replica{false};
+std::atomic<int> g_pq_suppress_depth{0};
+std::atomic<size_t> g_pq_in_flight{0};
+std::mutex g_pq_completed_mutex;
+std::vector<CompletedPqTrainJob> g_pq_completed_jobs;
+
+}  // namespace
 static std::unordered_map<std::string, std::string> g_config = {
     {"DEFAULT_DIALECT", "2"},
     {"DEFAULT_SCORER", "BM25"},
@@ -327,13 +346,16 @@ IndexEntry* GetIndexEntry(const std::string& name) {
   return it->second.get();
 }
 
-std::shared_ptr<IndexEntry> GetIndexEntryShared(const std::string& name) {
-  auto resolved = ResolveAlias(name);
+static std::shared_ptr<IndexEntry> FindNamedIndex(const std::string& name) {
   std::shared_lock<std::shared_mutex> lk(g_indices_mutex, std::defer_lock);
   if (!g_in_forked_child) lk.lock();
-  auto it = g_indices.find(resolved);
+  auto it = g_indices.find(name);
   if (it == g_indices.end()) return nullptr;
   return it->second;
+}
+
+std::shared_ptr<IndexEntry> GetIndexEntryShared(const std::string& name) {
+  return FindNamedIndex(ResolveAlias(name));
 }
 
 bool CreateIndexEntry(const std::string& name, IndexEntry entry) {
@@ -383,6 +405,13 @@ void ClearAllGlobalState() {
   g_cluster_rdb_mode = false;
   g_persisted_schema_epoch = 0;
   g_pending_cluster_recoveries.clear();
+  {
+    std::lock_guard<std::mutex> lk(g_pq_completed_mutex);
+    g_pq_completed_jobs.clear();
+  }
+  SetPqLoadMode(PqLoadMode::kIdle);
+  SetPqReplica(false);
+  g_pq_suppress_depth.store(0, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lk(GetAsmSkipSyncMutex());
     GetPersistedPendingSkipJobs().clear();
@@ -479,6 +508,20 @@ void AppendFieldSpecArgs(const FieldSpec& f, std::vector<std::string>& out) {
     if (f.vector_params.quantization != VectorQuantization::kNone) {
       out.push_back("QUANTIZATION");
       out.push_back(VectorQuantizationName(f.vector_params.quantization));
+    }
+    if (f.vector_params.quantization == VectorQuantization::kPq) {
+      if (f.vector_params.pq_m > 0) {
+        out.push_back("PQ_M");
+        out.push_back(std::to_string(f.vector_params.pq_m));
+      }
+      out.push_back("PQ_NBITS");
+      out.push_back(std::to_string(f.vector_params.pq_nbits));
+      if (f.vector_params.pq_train_size > 0) {
+        out.push_back("PQ_TRAIN_SIZE");
+        out.push_back(std::to_string(f.vector_params.pq_train_size));
+      }
+      out.push_back("PQ_ROTATE");
+      out.push_back(f.vector_params.pq_rotate ? "ON" : "OFF");
     }
     if (f.vector_params.rerank != VectorRerankType::kNone) {
       out.push_back("RERANK");
@@ -649,6 +692,24 @@ void RemoveDocFromIndices(IndexEntry& entry,
   }
 }
 
+// A finite FLOAT64 input can overflow the stored FP32 representation. Reject
+// such PQ vectors before staging so every persisted warmup slot is loadable.
+static bool DecodeIndexVector(const std::string& blob, const VectorFieldParams& vp, std::vector<float>& vec) {
+  if (!DecodeVectorBlob(blob, vp.dim, vp.data_type, vec)) return false;
+  return vp.quantization != VectorQuantization::kPq ||
+         std::all_of(vec.begin(), vec.end(), [](float v) { return std::isfinite(v); });
+}
+
+static void AddVectorDocLocked(IndexEntry& entry, const std::string& fname, const VectorFieldParams& vp,
+                               const std::string& doc_id, const float* data) {
+  auto& vidx = entry.vector_indices.GetOrCreate(fname, vp);
+  if (vidx.IsPq()) vidx.SetPqAutoTrainSync(false);
+  vidx.Add(doc_id, data);
+  if (vidx.ReadyForPqTrain()) {
+    MaybeDispatchPqTrainLocked(entry, fname, vidx);
+  }
+}
+
 void AddDocToIndicesInternal(
     IndexEntry& entry, const std::string& doc_id,
     const std::unordered_map<std::string, std::string>& fields,
@@ -684,10 +745,8 @@ void AddDocToIndicesInternal(
         continue;
       }
       std::vector<float> vec;
-      if (DecodeVectorBlob(fval, fspec->vector_params.dim,
-                           fspec->vector_params.data_type, vec)) {
-        auto& vidx = entry.vector_indices.GetOrCreate(fname, fspec->vector_params);
-        vidx.Add(doc_id, vec.data());
+      if (DecodeIndexVector(fval, fspec->vector_params, vec)) {
+        AddVectorDocLocked(entry, fname, fspec->vector_params, doc_id, vec.data());
       } else if (entry.stats) {
         entry.stats->vector_errors.fetch_add(1, std::memory_order_relaxed);
       }
@@ -903,3 +962,109 @@ void RecomputeAsmSkipSyncIncompleteSlotsLocked() {
   }
 }
 
+void SetPqAsyncTrainingEnabled(bool enabled) {
+  g_pq_async_enabled.store(enabled, std::memory_order_release);
+}
+
+void SetPqLoadMode(PqLoadMode mode) {
+  g_pq_load_mode.store(mode, std::memory_order_release);
+}
+
+void SetPqReplica(bool replica) {
+  g_pq_replica.store(replica, std::memory_order_release);
+}
+
+void PushPqLoadingSuppress() {
+  g_pq_suppress_depth.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void PopPqLoadingSuppress() {
+  int prev = g_pq_suppress_depth.fetch_sub(1, std::memory_order_acq_rel);
+  if (prev <= 0) g_pq_suppress_depth.store(0, std::memory_order_release);
+}
+
+bool HasPendingPqTrainWork() {
+  if (g_pq_in_flight.load(std::memory_order_acquire) > 0) return true;
+  std::lock_guard<std::mutex> lk(g_pq_completed_mutex);
+  return !g_pq_completed_jobs.empty();
+}
+
+void MaybeDispatchPqTrainLocked(IndexEntry& entry, const std::string& field_name, VectorIndexBase& vidx) {
+  if (!vidx.ReadyForPqTrain()) return;
+  const auto mode = g_pq_load_mode.load(std::memory_order_acquire);
+  if (entry.bg_indexing || mode == PqLoadMode::kRestore || g_pq_suppress_depth.load(std::memory_order_acquire)) return;
+  // Preserve the first eligible batch across an interrupted AOF tail or a
+  // promotion before the primary commits. Its book, when received, wins.
+  if (mode == PqLoadMode::kReplayAof || g_pq_replica.load(std::memory_order_acquire)) {
+    if (vidx.PqFrozenSamples().empty()) {
+      auto snap = vidx.BeginAsyncPqTrain();
+      vidx.DeferPqTraining(snap.train_epoch);
+    }
+    return;
+  }
+  if (!g_pq_async_enabled.load(std::memory_order_acquire)) {
+    vidx.TrainPqSync();
+    return;
+  }
+
+  auto snap = vidx.BeginAsyncPqTrain();
+  if (!snap.vectors) return;
+
+  std::string idx_name = entry.spec.name;
+  uint64_t gen = entry.generation;
+  std::string fname = field_name;
+  g_pq_in_flight.fetch_add(1, std::memory_order_acq_rel);
+  GetSearchExecutor().Submit(
+      [idx_name = std::move(idx_name), gen, fname = std::move(fname), snap = std::move(snap)]() mutable {
+        auto outcome = gemini_search::PqCodebook::RunBackgroundTrain(snap);
+        {
+          std::lock_guard<std::mutex> lk(g_pq_completed_mutex);
+          g_pq_completed_jobs.push_back(
+              CompletedPqTrainJob{std::move(idx_name), gen, std::move(fname), std::move(outcome)});
+        }
+        g_pq_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+      });
+}
+
+void DrainCompletedPqTrainJobs(ValkeyModuleCtx* ctx) {
+  std::vector<CompletedPqTrainJob> ready;
+  {
+    std::lock_guard<std::mutex> lk(g_pq_completed_mutex);
+    if (g_pq_completed_jobs.empty()) return;
+    ready.swap(g_pq_completed_jobs);
+  }
+  for (const auto& job : ready) {
+    auto entry = FindNamedIndex(job.index_name);
+    if (!entry || entry->generation != job.generation) continue;
+    std::unique_lock<std::shared_mutex> idx_lk(entry->Mutex());
+    auto* vidx = entry->vector_indices.GetMutable(job.field_name);
+    if (!vidx) continue;
+    if (g_pq_replica.load(std::memory_order_acquire)) {
+      vidx->DeferPqTraining(job.outcome.train_epoch);
+      continue;
+    }
+    if (!vidx->CommitAsyncPqTrain(job.outcome)) continue;
+    const auto instance_id = std::to_string(entry->spec.instance_id);
+    idx_lk.unlock();
+    // Only the main-thread commit publishes a book. A fork before this
+    // callback captures the frozen sample, one after it captures the book.
+    const auto& book = job.outcome.serialized_codebook;
+    ValkeyModule_Replicate(ctx, "FT._PQBOOK", "bcbb", job.index_name.data(), job.index_name.size(), instance_id.c_str(),
+                           job.field_name.data(), job.field_name.size(), book.data(), book.size());
+  }
+}
+
+// Replay targets the original index, never an alias or a replacement. Stale
+// records are harmless. Malformed data for the current instance is an error.
+bool ReplayPqBook(const std::string& name, uint64_t instance_id, const std::string& field_name, std::string_view book) {
+  auto entry = FindNamedIndex(name);
+  if (!entry) return true;
+  std::unique_lock lock(entry->Mutex());
+  if (entry->spec.instance_id != instance_id) return true;
+  const auto* field = entry->spec.FindField(field_name);
+  if (!field || field->type != FieldType::kVector || field->vector_params.quantization != VectorQuantization::kPq) {
+    return false;
+  }
+  auto& index = entry->vector_indices.GetOrCreate(field->name, field->vector_params);
+  return index.InstallPqCodebook(book.data(), book.size());
+}

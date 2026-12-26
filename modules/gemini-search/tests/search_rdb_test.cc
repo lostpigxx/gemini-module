@@ -294,7 +294,7 @@ TEST_F(SearchRdbTest, AuxRejectsUnsupportedVersionsWithoutReplacingState) {
   GetAliases()["keep"] = "idx";
   stream.Rewind();
   ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer - 1, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR);
-  for (uint64_t version : {0, 1, 2, 3, 4, 5, 6, 8, 999}) {
+  for (uint64_t version : {0, 1, 2, 3, 4, 5, 6, 7, 9, 999}) {
     MockRdbStream bad;
     ValkeyModule_SaveUnsigned(bad.IO(), version);
     bad.buf.insert(bad.buf.end(), stream.buf.begin() + bad.buf.size(), stream.buf.end());
@@ -1017,4 +1017,239 @@ TEST_F(SearchRdbTest, SlotRangeSetAlgebra) {
   EXPECT_FALSE(SlotInRanges(13364, {{13362, 13363}}));
   EXPECT_TRUE(SlotRangesOverlap({{13362, 13363}}, {{13363, 13365}}));
   EXPECT_FALSE(SlotRangesOverlap({{13362, 13362}}, {{13363, 13363}}));
+}
+
+TEST_F(SearchRdbTest, RoundTripVectorPqFlatAndHnsw) {
+  IndexSpec spec;
+  spec.name = "pqidx";
+  VectorFieldParams vp_flat;
+  vp_flat.algorithm = VectorAlgorithm::kFlat;
+  vp_flat.dim = 64;
+  vp_flat.metric = DistanceMetric::kCosine;
+  vp_flat.quantization = VectorQuantization::kPq;
+  vp_flat.pq_m = 8;
+  vp_flat.pq_nbits = 4;
+  vp_flat.pq_train_size = 32;
+  vp_flat.pq_rotate = true;
+
+  VectorFieldParams vp_hnsw = vp_flat;
+  vp_hnsw.algorithm = VectorAlgorithm::kHnsw;
+  vp_hnsw.m = 12;
+  vp_hnsw.ef_construction = 64;
+  vp_hnsw.rerank = VectorRerankType::kFp16;
+  vp_hnsw.bq_oversample = 4;
+
+  spec.fields = {
+      {"vf", FieldType::kVector, vp_flat},
+      {"vh", FieldType::kVector, vp_hnsw},
+  };
+
+  std::vector<std::pair<std::string, std::unordered_map<std::string, std::string>>> docs;
+  std::vector<float> target(64);
+  for (size_t i = 0; i < 48; ++i) {
+    std::vector<float> v(64);
+    uint64_t s = 0x9e3779b97f4a7c15ULL * (i + 1);
+    for (size_t d = 0; d < 64; ++d) {
+      s ^= s >> 12;
+      s ^= s << 25;
+      s ^= s >> 27;
+      uint64_t r = s * 0x2545F4914F6CDD1DULL;
+      v[d] = (static_cast<float>(r >> 40) / 16777216.0f) * 2.0f - 1.0f;
+    }
+    if (i == 19) target = v;
+    std::string blob(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(float));
+    docs.push_back({"doc:" + std::to_string(i), {{"vf", blob}, {"vh", blob}}});
+  }
+
+  ASSERT_TRUE(CreateTestIndex("pqidx", spec, docs));
+  auto* before = GetIndexEntry("pqidx");
+  ASSERT_NE(before, nullptr);
+  const auto* vf_before = before->vector_indices.Get("vf");
+  const auto* vh_before = before->vector_indices.Get("vh");
+  ASSERT_NE(vf_before, nullptr);
+  ASSERT_NE(vh_before, nullptr);
+  ASSERT_EQ(vf_before->PqTrainingState(), gemini_search::PqState::kTrained);
+  ASSERT_EQ(vh_before->PqTrainingState(), gemini_search::PqState::kTrained);
+
+  auto flat_res_before = vf_before->KnnQuery(target.data(), 5);
+  auto hnsw_res_before = vh_before->KnnQueryEf(target.data(), 5, 32, 4);
+  ASSERT_EQ(flat_res_before[0].doc_id, "doc:19");
+  ASSERT_EQ(hnsw_res_before[0].doc_id, "doc:19");
+  std::string cb_before = vf_before->SerializePqCodebook();
+
+  RoundTripAux();
+
+  auto* after = GetIndexEntry("pqidx");
+  ASSERT_NE(after, nullptr);
+  const auto* vf_after = after->vector_indices.Get("vf");
+  const auto* vh_after = after->vector_indices.Get("vh");
+  ASSERT_NE(vf_after, nullptr);
+  ASSERT_NE(vh_after, nullptr);
+  EXPECT_EQ(vf_after->PqTrainingState(), gemini_search::PqState::kTrained);
+  EXPECT_EQ(vh_after->PqTrainingState(), gemini_search::PqState::kTrained);
+  EXPECT_EQ(vf_after->SerializePqCodebook(), cb_before);
+
+  auto flat_res_after = vf_after->KnnQuery(target.data(), 5);
+  auto hnsw_res_after = vh_after->KnnQueryEf(target.data(), 5, 32, 4);
+  ASSERT_EQ(flat_res_after.size(), flat_res_before.size());
+  ASSERT_EQ(hnsw_res_after.size(), hnsw_res_before.size());
+  for (size_t i = 0; i < flat_res_before.size(); ++i) {
+    EXPECT_EQ(flat_res_after[i].doc_id, flat_res_before[i].doc_id);
+    EXPECT_FLOAT_EQ(flat_res_after[i].score, flat_res_before[i].score);
+    EXPECT_EQ(hnsw_res_after[i].doc_id, hnsw_res_before[i].doc_id);
+    EXPECT_FLOAT_EQ(hnsw_res_after[i].score, hnsw_res_before[i].score);
+  }
+}
+
+namespace {
+
+IndexSpec PqSnapshotSpec(VectorAlgorithm algorithm) {
+  IndexSpec spec;
+  spec.name = "pq";
+  VectorFieldParams vp;
+  vp.algorithm = algorithm;
+  vp.dim = 1;
+  vp.metric = DistanceMetric::kL2;
+  vp.quantization = VectorQuantization::kPq;
+  vp.pq_m = 1;
+  vp.pq_nbits = 4;
+  vp.pq_train_size = 16;
+  vp.pq_rotate = false;
+  spec.fields = {{"v", FieldType::kVector, vp}};
+  return spec;
+}
+
+void AddPqTestDoc(IndexEntry& entry, const std::string& id, float v) {
+  std::unordered_map<std::string, std::string> fields = {
+      {"v", std::string(reinterpret_cast<const char*>(&v), sizeof(v))}};
+  entry.doc_store.Add(id, fields);
+  AddDocToIndicesInternal(entry, id, fields);
+}
+
+}  // namespace
+
+TEST_F(SearchRdbTest, PqRdbTrainingRetainsOriginalSampleAndUsesCurrentDocuments) {
+  for (auto algorithm : {VectorAlgorithm::kFlat, VectorAlgorithm::kHnsw}) {
+    ClearAllGlobalState();
+    ASSERT_TRUE(CreateTestIndex("pq", PqSnapshotSpec(algorithm), {}));
+    auto* entry = GetIndexEntry("pq");
+    {
+      ScopedPqLoadingSuppress suppress;
+      for (int i = 0; i < 16; ++i) AddPqTestDoc(*entry, "z:" + std::to_string(i), i);
+    }
+    auto* index = entry->vector_indices.GetMutable("v");
+    auto frozen = index->BeginAsyncPqTrain();
+    ASSERT_EQ(index->PqTrainingState(), gemini_search::PqState::kTraining);
+    for (int i = 0; i < 16; ++i) AddPqTestDoc(*entry, "a:" + std::to_string(i), 100 + i);
+    auto expected = gemini_search::PqCodebook::RunBackgroundTrain(frozen);
+    ASSERT_TRUE(expected.ok);
+    RoundTripAux();
+    auto* restored = GetIndexEntry("pq")->vector_indices.GetMutable("v");
+    ASSERT_NE(restored, nullptr);
+    ASSERT_TRUE(restored->TrainPqSync());
+    EXPECT_EQ(restored->SerializePqCodebook(), expected.serialized_codebook);
+    EXPECT_EQ(restored->Size(), 32u);
+    float q = 0;
+    auto hits = restored->KnnQueryFiltered(&q, 2, {"z:0", "a:0"});
+    ASSERT_EQ(hits.size(), 2u);
+    EXPECT_EQ(hits[0].doc_id, "z:0");
+    EXPECT_FLOAT_EQ(hits[0].score, 0);
+    EXPECT_FLOAT_EQ(hits[1].score, 225);
+  }
+}
+
+TEST_F(SearchRdbTest, ClusterPqSkipRestoresCodebookSeparatelyFromMembers) {
+  for (auto algorithm : {VectorAlgorithm::kFlat, VectorAlgorithm::kHnsw}) {
+    ClearAllGlobalState();
+    SetClusterRdbMode(true);
+    auto spec = PqSnapshotSpec(algorithm);
+    spec.skip_initial_scan = true;
+    spec.prefixes = {"z:"};
+    ASSERT_TRUE(CreateTestIndex("pq", spec, {}));
+    auto* entry = GetIndexEntry("pq");
+    for (int i = 0; i < 16; ++i) AddPqTestDoc(*entry, "z:" + std::to_string(i), i);
+    const auto codebook = entry->vector_indices.Get("v")->SerializePqCodebook();
+    ASSERT_FALSE(codebook.empty());
+    RoundTripAux();
+    auto* loaded = GetIndexEntry("pq");
+    EXPECT_EQ(loaded->pending_members.size(), 16u);
+    auto* index = loaded->vector_indices.Get("v");
+    ASSERT_NE(index, nullptr);
+    EXPECT_EQ(index->Size(), 0u);
+    EXPECT_EQ(index->SerializePqCodebook(), codebook);
+    AddPqTestDoc(*loaded, "z:0", 50);
+    float q = 0;
+    auto hits = index->KnnQuery(&q, 1);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_FLOAT_EQ(hits[0].score, 225);
+  }
+}
+
+TEST_F(SearchRdbTest, PqRejectsNonFiniteAfterDecodeWithoutDroppingOtherFields) {
+  auto spec = PqSnapshotSpec(VectorAlgorithm::kHnsw);
+  spec.fields[0].vector_params.data_type = VectorDataType::kFloat64;
+  spec.fields.push_back({"tag", FieldType::kTag, {}});
+  const auto blob = [](double x) { return std::string(reinterpret_cast<const char*>(&x), sizeof(x)); };
+  ASSERT_TRUE(CreateTestIndex("pq", spec,
+                              {{"d:valid", {{"v", blob(3)}, {"tag", "all"}}},
+                               {"d:overflow", {{"v", blob(1e100)}, {"tag", "all"}}},
+                               {"d:nan", {{"v", blob(std::numeric_limits<double>::quiet_NaN())}, {"tag", "all"}}}}));
+  auto* entry = GetIndexEntry("pq");
+  EXPECT_EQ(entry->stats->vector_errors.load(), 2u);
+  ASSERT_EQ(entry->vector_indices.Get("v")->Size(), 1u);
+  RoundTripAux();
+  auto* restored = GetIndexEntry("pq");
+  EXPECT_TRUE(restored->vector_indices.Get("v")->Contains("d:valid"));
+  EXPECT_EQ(restored->tag_indices.Get("tag")->Lookup("all").size(), 3u);
+}
+
+TEST_F(SearchRdbTest, PqAofReplayRetainsFirstSampleBeforeTheCommitRecord) {
+  ASSERT_TRUE(CreateTestIndex("pq", PqSnapshotSpec(VectorAlgorithm::kFlat), {}));
+  auto* entry = GetIndexEntry("pq");
+  SetPqLoadMode(PqLoadMode::kReplayAof);
+  for (int i = 0; i < 16; ++i) AddPqTestDoc(*entry, "z:" + std::to_string(i), i);
+  for (int i = 0; i < 16; ++i) AddPqTestDoc(*entry, "a:" + std::to_string(i), 100 + i);
+  SetPqLoadMode(PqLoadMode::kIdle);
+  auto* index = entry->vector_indices.GetMutable("v");
+  ASSERT_EQ(index->PqTrainingState(), gemini_search::PqState::kWarmup);
+  ASSERT_TRUE(index->TrainPqSync());
+  float q = 0;
+  auto hits = index->KnnQuery(&q, 1);
+  ASSERT_EQ(hits.size(), 1u);
+  EXPECT_EQ(hits[0].doc_id, "z:0");
+  EXPECT_FLOAT_EQ(hits[0].score, 0);
+}
+
+TEST_F(SearchRdbTest, PqReplayChecksInstanceAndSupersedesPendingWorkWithCurrentSlots) {
+  for (auto algorithm : {VectorAlgorithm::kFlat, VectorAlgorithm::kHnsw}) {
+    ClearAllGlobalState();
+    auto spec = PqSnapshotSpec(algorithm);
+    spec.instance_id = 42;
+    ASSERT_TRUE(CreateTestIndex("pq", spec, {}));
+    auto* entry = GetIndexEntry("pq");
+    {
+      ScopedPqLoadingSuppress suppress;
+      for (int i = 0; i < 16; ++i) AddPqTestDoc(*entry, "z:" + std::to_string(i), i);
+    }
+    auto* index = entry->vector_indices.GetMutable("v");
+    const auto expected = gemini_search::PqCodebook::RunBackgroundTrain(index->BeginAsyncPqTrain());
+    ASSERT_TRUE(expected.ok);
+    const auto& book = expected.serialized_codebook;
+    AddPqTestDoc(*entry, "a", 100);
+    GetAliases()["old"] = "pq";
+    EXPECT_TRUE(ReplayPqBook("old", 42, "v", book));
+    EXPECT_TRUE(ReplayPqBook("pq", 41, "v", book));
+    EXPECT_FALSE(ReplayPqBook("pq", 42, "unknown", book));
+    EXPECT_FALSE(ReplayPqBook("pq", 42, "v", book.substr(1)));
+    ASSERT_EQ(index->PqTrainingState(), gemini_search::PqState::kTraining);
+    ASSERT_TRUE(ReplayPqBook("pq", 42, "v", book));
+    EXPECT_TRUE(ReplayPqBook("pq", 42, "v", book));
+    EXPECT_FALSE(index->CommitAsyncPqTrain(expected));
+    EXPECT_TRUE(index->PqFrozenSamples().empty());
+    float q = 0;
+    auto hits = index->KnnQueryFiltered(&q, 2, {"a", "z:0"});
+    ASSERT_EQ(hits.size(), 2u);
+    EXPECT_FLOAT_EQ(hits[0].score, 0);
+    EXPECT_FLOAT_EQ(hits[1].score, 225);
+  }
 }

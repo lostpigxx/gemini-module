@@ -603,7 +603,7 @@ bool DecodeDdlResponse(std::string_view data, RpcDdlResponse& out) {
 }
 
 void WriteIndexSpec(BinaryWriter& w, const IndexSpec& spec) {
-  w.WriteU8(1);  // IndexSpec binary format version 1
+  w.WriteU8(2);  // IndexSpec binary format version 2 (with PQ parameters)
   w.WriteString(spec.name);
   w.WriteStringVec(spec.prefixes);
   w.WriteU8(static_cast<uint8_t>(spec.source_type));
@@ -621,6 +621,10 @@ void WriteIndexSpec(BinaryWriter& w, const IndexSpec& spec) {
       w.WriteU8(static_cast<uint8_t>(f.vector_params.quantization));
       w.WriteU8(static_cast<uint8_t>(f.vector_params.rerank));
       w.WriteVarUint(static_cast<uint64_t>(f.vector_params.bq_oversample));
+      w.WriteVarUint(static_cast<uint64_t>(f.vector_params.pq_m));
+      w.WriteU8(static_cast<uint8_t>(f.vector_params.pq_nbits));
+      w.WriteVarUint(static_cast<uint64_t>(f.vector_params.pq_train_size));
+      w.WriteBool(f.vector_params.pq_rotate);
     }
     w.WriteString(f.json_path);
     w.WriteBool(f.sortable);
@@ -650,10 +654,73 @@ void WriteIndexSpec(BinaryWriter& w, const IndexSpec& spec) {
   w.WriteVarUint(spec.instance_id);
 }
 
+bool IsValidVectorRerank(VectorQuantization quant, VectorRerankType rerank) {
+  if (rerank == VectorRerankType::kNone) return true;
+  return quant == VectorQuantization::kBq || quant == VectorQuantization::kRabitq || quant == VectorQuantization::kPq;
+}
+
+bool ReadPqFieldParams(BinaryReader& r, uint64_t dim, VectorQuantization quant, VectorFieldParams& vp) {
+  uint64_t pq_m = 0, pq_ts = 0;
+  uint8_t pq_nbits = 0;
+  bool pq_rotate = true;
+  if (!r.ReadVarUint(pq_m) || pq_m > dim) return false;
+  if (!r.ReadU8(pq_nbits) || (pq_nbits != 4 && pq_nbits != 8)) return false;
+  if (!r.ReadVarUint(pq_ts) || pq_ts > 1000000) return false;
+  if (!r.ReadBool(pq_rotate)) return false;
+  if (quant != VectorQuantization::kPq) {
+    if (pq_m != 0 || pq_nbits != 8 || pq_ts != 0 || !pq_rotate) return false;
+  } else {
+    const size_t eff_m = ResolvePqM(static_cast<size_t>(dim), pq_nbits, static_cast<size_t>(pq_m));
+    if (eff_m == 0 || eff_m > dim || (dim % eff_m) != 0) return false;
+    const size_t eff_ts = ResolvePqTrainSize(pq_nbits, static_cast<size_t>(pq_ts));
+    if (eff_ts < (size_t{1} << pq_nbits)) return false;
+  }
+  vp.pq_m = static_cast<size_t>(pq_m);
+  vp.pq_nbits = static_cast<size_t>(pq_nbits);
+  vp.pq_train_size = static_cast<size_t>(pq_ts);
+  vp.pq_rotate = pq_rotate;
+  return true;
+}
+
+bool ReadVectorFieldParams(BinaryReader& r, VectorFieldParams& vp) {
+  uint8_t raw_algo = 0, raw_metric = 0, raw_dtype = 0, raw_quant = 0, raw_rerank = 0;
+  uint64_t dim = 0, m = 0, ef = 0, os = 0;
+  if (!r.ReadU8(raw_algo) || raw_algo > static_cast<uint8_t>(VectorAlgorithm::kHnsw)) return false;
+  if (!r.ReadVarUint(dim) || dim == 0 || dim > kMaxSpecVectorDim) return false;
+  if (!r.ReadU8(raw_metric) || raw_metric > static_cast<uint8_t>(DistanceMetric::kIP)) return false;
+  if (!r.ReadVarUint(m) || m == 0 || m > 1024) return false;
+  if (!r.ReadVarUint(ef) || ef == 0 || ef > 100000) return false;
+  if (!r.ReadU8(raw_dtype) || raw_dtype > static_cast<uint8_t>(VectorDataType::kBFloat16)) {
+    return false;
+  }
+  if (!r.ReadU8(raw_quant) || raw_quant > static_cast<uint8_t>(VectorQuantization::kPq)) {
+    return false;
+  }
+  if (!r.ReadU8(raw_rerank) || raw_rerank > static_cast<uint8_t>(VectorRerankType::kSq8)) {
+    return false;
+  }
+  if (!r.ReadVarUint(os) || os == 0 || os > 1024) return false;
+  const auto quant = static_cast<VectorQuantization>(raw_quant);
+  const auto rerank = static_cast<VectorRerankType>(raw_rerank);
+  if (!IsValidVectorRerank(quant, rerank)) return false;
+  if (!ReadPqFieldParams(r, dim, quant, vp)) return false;
+
+  vp.algorithm = static_cast<VectorAlgorithm>(raw_algo);
+  vp.dim = static_cast<size_t>(dim);
+  vp.metric = static_cast<DistanceMetric>(raw_metric);
+  vp.m = static_cast<size_t>(m);
+  vp.ef_construction = static_cast<size_t>(ef);
+  vp.data_type = static_cast<VectorDataType>(raw_dtype);
+  vp.quantization = quant;
+  vp.rerank = rerank;
+  vp.bq_oversample = static_cast<size_t>(os);
+  return true;
+}
+
 bool ReadIndexSpec(BinaryReader& r, IndexSpec& out) {
   out = IndexSpec{};
   uint8_t ver = 0;
-  if (!r.ReadU8(ver) || ver != 1) return false;
+  if (!r.ReadU8(ver) || ver != 2) return false;
   if (!r.ReadString(out.name, kMaxErrorMsgBytes) || out.name.empty()) return false;
   if (!r.ReadStringVec(out.prefixes, kMaxSpecPrefixes, kMaxErrorMsgBytes)) return false;
 
@@ -673,38 +740,8 @@ bool ReadIndexSpec(BinaryReader& r, IndexSpec& out) {
     if (!r.ReadU8(raw_type) || raw_type > static_cast<uint8_t>(FieldType::kGeoShape)) return false;
     f.type = static_cast<FieldType>(raw_type);
 
-    if (f.type == FieldType::kVector) {
-      uint8_t raw_algo = 0, raw_metric = 0, raw_dtype = 0, raw_quant = 0, raw_rerank = 0;
-      uint64_t dim = 0, m = 0, ef = 0, os = 0;
-      if (!r.ReadU8(raw_algo) || raw_algo > static_cast<uint8_t>(VectorAlgorithm::kHnsw)) {
-        return false;
-      }
-      if (!r.ReadVarUint(dim) || dim == 0 || dim > kMaxSpecVectorDim) return false;
-      if (!r.ReadU8(raw_metric) || raw_metric > static_cast<uint8_t>(DistanceMetric::kIP)) {
-        return false;
-      }
-      if (!r.ReadVarUint(m) || m == 0 || m > 1024) return false;
-      if (!r.ReadVarUint(ef) || ef == 0 || ef > 100000) return false;
-      if (!r.ReadU8(raw_dtype) || raw_dtype > static_cast<uint8_t>(VectorDataType::kBFloat16)) {
-        return false;
-      }
-      if (!r.ReadU8(raw_quant) ||
-          raw_quant > static_cast<uint8_t>(VectorQuantization::kRabitq)) {
-        return false;
-      }
-      if (!r.ReadU8(raw_rerank) || raw_rerank > static_cast<uint8_t>(VectorRerankType::kSq8)) {
-        return false;
-      }
-      if (!r.ReadVarUint(os) || os == 0 || os > 1024) return false;
-      f.vector_params.algorithm = static_cast<VectorAlgorithm>(raw_algo);
-      f.vector_params.dim = static_cast<size_t>(dim);
-      f.vector_params.metric = static_cast<DistanceMetric>(raw_metric);
-      f.vector_params.m = static_cast<size_t>(m);
-      f.vector_params.ef_construction = static_cast<size_t>(ef);
-      f.vector_params.data_type = static_cast<VectorDataType>(raw_dtype);
-      f.vector_params.quantization = static_cast<VectorQuantization>(raw_quant);
-      f.vector_params.rerank = static_cast<VectorRerankType>(raw_rerank);
-      f.vector_params.bq_oversample = static_cast<size_t>(os);
+    if (f.type == FieldType::kVector && !ReadVectorFieldParams(r, f.vector_params)) {
+      return false;
     }
 
     uint8_t sep = 0, coord = 0;

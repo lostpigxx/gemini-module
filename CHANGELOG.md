@@ -6,6 +6,13 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### `gemini-search` Product Quantization (`QUANTIZATION PQ`, Phase 90)
+
+- Add `QUANTIZATION PQ` to FLAT and HNSW. Each shard trains its own codebook in the background. Use `PQ_NBITS 4|8`, `PQ_M`, `PQ_TRAIN_SIZE` and `PQ_ROTATE ON|OFF` to configure encoding. Inspect `pq_state` in `FT.INFO` to follow training.
+- Preserve frozen PQ training samples and trained codebooks across snapshots, including cluster `SKIPINITIALSCAN` recovery. Propagate committed codebooks to replicas and the incremental AOF.
+- Use PQ4 SIMD FastScan to prune FLAT candidates while retaining floating-point distances and stable document ID tie-breaking. Optional FP16 or SQ8 reranking applies to both KNN results and range thresholds.
+- Correct the inner product distance for FP16 reranking and fix rounding when a FLOAT16 mantissa carries into the exponent.
+
 ### Search shard reads (Phase 89)
 
 - FT.SEARCH, FT.HYBRID and FT.AGGREGATE now share slot ownership and index readiness checks. Migration tests verify that all three report pending SKIPINITIALSCAN membership on local and remote shards and resume serving results after synchronization.
@@ -78,7 +85,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### Breaking changes for fresh deployments
 
-- Search requires AUX v7 (legacy AUX `SuggestDict` storage and lazy migration removed; `FT.SUG*` uses `GmSugDict` DB keys exclusively), HNSW graph v2 and cluster RPC v2. Historical index keys, older snapshots and the `aof-partial-merge` setting are unsupported. Use the same build on every node.
+- Search requires AUX v8 (legacy AUX `SuggestDict` storage and lazy migration removed; `FT.SUG*` uses `GmSugDict` DB keys exclusively; adds trained `FLAT PQ` codebook persistence), HNSW graph v3 (with PQ codebook/codes), `IndexSpec` v2 and cluster RPC v2. Historical index keys, older snapshots and the `aof-partial-merge` setting are unsupported. Use the same build on every node.
 - TimeSeries requires RDB v2 and `GMTS` v2 chunks (legacy v1 RDB/chunk read fallbacks removed).
 - Queue requires `GMQU` v2 snapshots, always enforces active lease deadlines on `ACK`/`NACK`/`RENEW`, and checks dependencies on `Q.DLQ.REPLAY` unless `FORCE` is given (legacy `GMQU` v1, `CHECK_DEPS`, and `ReplayPolicy::kLegacy` compatibility paths removed).
 - RateLimit always stamps `NOW` on `RL.RULE.SET` updates (removing legacy timestamp-less GCRA replay scaling), always requires a surviving reservation on `RL.SETTLE` (removing the legacy unreserved-rule replay shim), and rejects empty-entry orphaned leases during snapshot decode.
