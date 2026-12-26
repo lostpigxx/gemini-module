@@ -55,6 +55,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### CI and releases
 
+- AI contributors now use a separate Git worktree and branch for each task by default.
 - CRDT MQ soak tests drain local writes before replica promotion and AOF restart. They fail on replication timeout or worker failure and still require exact counter sums at all three sites.
 
 - Added shared AI development guidelines and a maintainability check for C++ and Rust. CI warns about function length and duplicate blocks formed solely by deletions. It blocks regressions in complexity, new copies and private header dependencies relative to the target branch. Unambiguous parameter renames retain their baseline. Search integration tests now verify numeric filter boundaries on both synchronous and asynchronous paths.
