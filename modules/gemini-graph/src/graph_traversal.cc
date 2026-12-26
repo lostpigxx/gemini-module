@@ -10,22 +10,30 @@ namespace gemini_graph {
 
 namespace {
 
-// Lightweight open-addressed uint32_t set (sentinel = UINT32_MAX).
-// Eliminates per-node heap allocations during bounded BFS subgraph extraction.
+// Lightweight open-addressed uint32_t set (sentinel = UINT32_MAX) with a stack-inline
+// 256-slot buffer that eliminates heap allocations for bounded BFS subgraph queries.
 class FlatIdSet {
  public:
   explicit FlatIdSet(size_t expected) {
     size_t cap = 64;
     size_t target = std::min<size_t>(expected, 4096) * 2;
     while (cap < target) cap <<= 1;
-    slots_.assign(cap, kEmpty);
-    mask_ = cap - 1;
+    if (cap <= kInlineCap) {
+      std::fill(inline_slots_, inline_slots_ + cap, kEmpty);
+      data_ = inline_slots_;
+      cap_ = cap;
+    } else {
+      heap_slots_.assign(cap, kEmpty);
+      data_ = heap_slots_.data();
+      cap_ = cap;
+    }
+    mask_ = cap_ - 1;
   }
 
   bool Contains(uint32_t id) const noexcept {
     size_t idx = Hash(id) & mask_;
     while (true) {
-      uint32_t cur = slots_[idx];
+      uint32_t cur = data_[idx];
       if (cur == id) return true;
       if (cur == kEmpty) return false;
       idx = (idx + 1) & mask_;
@@ -34,13 +42,13 @@ class FlatIdSet {
 
   // Returns true if inserted (was not already present).
   bool Insert(uint32_t id) {
-    if ((size_ + 1) * 2 > slots_.size()) Rehash(slots_.size() * 2);
+    if ((size_ + 1) * 2 > cap_) Rehash(cap_ * 2);
     size_t idx = Hash(id) & mask_;
     while (true) {
-      uint32_t cur = slots_[idx];
+      uint32_t cur = data_[idx];
       if (cur == id) return false;
       if (cur == kEmpty) {
-        slots_[idx] = id;
+        data_[idx] = id;
         ++size_;
         return true;
       }
@@ -50,6 +58,7 @@ class FlatIdSet {
 
  private:
   static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
+  static constexpr size_t kInlineCap = 256;
 
   static uint32_t Hash(uint32_t x) noexcept {
     x = ((x >> 16) ^ x) * 0x45d9f3bu;
@@ -60,17 +69,23 @@ class FlatIdSet {
   void Rehash(size_t new_cap) {
     std::vector<uint32_t> next(new_cap, kEmpty);
     size_t new_mask = new_cap - 1;
-    for (uint32_t v : slots_) {
+    for (size_t i = 0; i < cap_; ++i) {
+      uint32_t v = data_[i];
       if (v == kEmpty) continue;
       size_t idx = Hash(v) & new_mask;
       while (next[idx] != kEmpty) idx = (idx + 1) & new_mask;
       next[idx] = v;
     }
-    slots_.swap(next);
+    heap_slots_.swap(next);
+    data_ = heap_slots_.data();
+    cap_ = new_cap;
     mask_ = new_mask;
   }
 
-  std::vector<uint32_t> slots_;
+  uint32_t inline_slots_[kInlineCap];
+  std::vector<uint32_t> heap_slots_;
+  uint32_t* data_ = nullptr;
+  size_t cap_ = 0;
   size_t mask_ = 0;
   size_t size_ = 0;
 };
@@ -127,8 +142,8 @@ SubgraphResult ExtractSubgraph(const Graph& g, const SubgraphQuery& q) {
   SubgraphResult res;
   if (q.seeds.empty()) return res;
 
-  FlatIdSet visited_nodes(std::min<uint32_t>(q.max_nodes, 256));
-  FlatIdSet visited_edges(std::min<uint32_t>(q.max_edges, 512));
+  FlatIdSet visited_nodes(std::min<uint32_t>(q.max_nodes, 128));
+  FlatIdSet visited_edges(std::min<uint32_t>(q.max_edges, 128));
   res.nodes.reserve(std::min<uint32_t>(q.max_nodes, 64));
   res.edges.reserve(std::min<uint32_t>(q.max_edges, 128));
 

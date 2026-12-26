@@ -269,7 +269,7 @@ void ReplyEdgeMap(ValkeyModuleCtx* ctx, const Graph& g, EdgeId eid, const EdgeRe
 
   if (with_props) {
     ValkeyModule_ReplyWithSimpleString(ctx, "props");
-    ReplyPropsMap(ctx, g, er.props);
+    ReplyPropsMap(ctx, g, er.props.View());
   }
 }
 
@@ -1085,7 +1085,7 @@ int CmdNeighbors(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     ValkeyModule_ReplyWithDouble(ctx, er->weight);
     if (with_props) {
       ValkeyModule_ReplyWithSimpleString(ctx, "edge_props");
-      ReplyPropsMap(ctx, *g, er->props);
+      ReplyPropsMap(ctx, *g, er->props.View());
     }
   }
   ValkeyModule_CloseKey(key);

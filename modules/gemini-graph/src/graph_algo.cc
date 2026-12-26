@@ -192,6 +192,144 @@ struct Transitions {
   }
 };
 
+std::vector<SymId> CanonicalTypeFilter(const std::vector<SymId>& in) {
+  std::vector<SymId> out = in;
+  if (out.size() > 1) {
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+  }
+  return out;
+}
+
+// Normalizes positive finite seed weights with scaling so subnormal and DBL_MAX weights are safe.
+// Deduplicates repeated seed node IDs by summing their scaled weights.
+bool NormalizeSeeds(const Graph& g, const PprQuery& q, size_t n, RmVector<std::pair<NodeId, double>>* seeds_out) {
+  double max_seed = 0.0;
+  for (const auto& [nid, w] : q.seeds) {
+    if (g.GetNodeById(nid) && std::isfinite(w)) max_seed = std::max(max_seed, w);
+  }
+  if (max_seed <= 0.0) return false;
+
+  double seed_w_sum = 0.0;
+  for (const auto& [nid, w] : q.seeds) {
+    if (nid >= n || !g.GetNodeById(nid) || !std::isfinite(w) || w <= 0.0) continue;
+    const double scaled = w / max_seed;
+    seed_w_sum += scaled;
+    bool merged = false;
+    for (auto& [sid, sw] : *seeds_out) {
+      if (sid == nid) {
+        sw += scaled;
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) seeds_out->emplace_back(nid, scaled);
+  }
+  if (seed_w_sum <= 0.0) return false;
+  for (auto& [id, weight] : *seeds_out) {
+    weight /= seed_w_sum;
+  }
+  return true;
+}
+
+// Executes one full-dense Pull power iteration + fused L1 diff computation using a transposed CSR.
+double ExecutePullStep(const PprPullCsr& csr, const PprQuery& q, const RmVector<std::pair<NodeId, double>>& seeds,
+                       const uint8_t* is_seed, const double* src, double* dst, double* sc) {
+  const size_t n = csr.num_nodes;
+  const double alpha = q.alpha;
+  double dangling = 0.0;
+
+  if (csr.unit) {
+    const double* inv_deg = csr.inv_out_deg.data();
+    for (size_t u = 0; u < n; ++u) {
+      const double prob = src[u];
+      const double factor = inv_deg[u];
+      if (prob < q.prune_eps || factor == 0.0) {
+        dangling += prob;
+        sc[u] = 0.0;
+      } else {
+        sc[u] = (alpha * prob) * factor;
+      }
+    }
+  } else {
+    const uint8_t* has_out = csr.has_out.data();
+    for (size_t u = 0; u < n; ++u) {
+      const double prob = src[u];
+      if (prob < q.prune_eps || !has_out[u]) {
+        dangling += prob;
+        sc[u] = 0.0;
+      } else {
+        sc[u] = alpha * prob;
+      }
+    }
+  }
+
+  const uint32_t* offsets = csr.pull_offsets.data();
+  const NodeId* psrc = csr.pull_src.data();
+  double diff = 0.0;
+  if (csr.unit) {
+    for (size_t v = 0; v < n; ++v) {
+      double acc = 0.0;
+      const uint32_t end = offsets[v + 1];
+      for (uint32_t e = offsets[v]; e < end; ++e) acc += sc[psrc[e]];
+      dst[v] = acc;
+      if (!is_seed[v]) diff += std::abs(acc - src[v]);
+    }
+  } else {
+    const double* pw = csr.pull_w.data();
+    for (size_t v = 0; v < n; ++v) {
+      double acc = 0.0;
+      const uint32_t end = offsets[v + 1];
+      for (uint32_t e = offsets[v]; e < end; ++e) acc += sc[psrc[e]] * pw[e];
+      dst[v] = acc;
+      if (!is_seed[v]) diff += std::abs(acc - src[v]);
+    }
+  }
+
+  const double teleport = (1.0 - alpha) + alpha * dangling;
+  for (const auto& [sid, weight] : seeds) {
+    dst[sid] += teleport * weight;
+    diff += std::abs(dst[sid] - src[sid]);
+  }
+  return diff;
+}
+
+std::vector<PprResultItem> RunCachedPullPpr(const Graph& g, const PprQuery& q, const PprPullCsr& csr) {
+  const size_t n = csr.num_nodes;
+  RmVector<std::pair<NodeId, double>> seeds;
+  if (!NormalizeSeeds(g, q, n, &seeds)) return {};
+
+  RmVector<double> scores[2];
+  scores[0].resize(n, 0.0);
+  scores[1].resize(n, 0.0);
+  RmVector<double> scaled_src;
+  scaled_src.resize(n, 0.0);
+  RmVector<uint8_t> is_seed;
+  is_seed.resize(n, 0);
+
+  unsigned current = 0;
+  for (const auto& [sid, weight] : seeds) {
+    is_seed[sid] = 1;
+    if (weight > 0.0) scores[current][sid] = weight;
+  }
+
+  for (uint32_t step = 0; step < q.iterations; ++step) {
+    const double diff = ExecutePullStep(csr, q, seeds, is_seed.data(), scores[current].data(),
+                                        scores[1 - current].data(), scaled_src.data());
+    current = 1 - current;
+    if (diff < kConvergeL1Eps) break;
+  }
+
+  const auto& final_scores = scores[current];
+  std::vector<PprResultItem> out;
+  out.reserve(std::min<size_t>(n, static_cast<size_t>(q.top_k) * 4 + 64));
+  for (size_t i = 0; i < n; ++i) {
+    if (final_scores[i] <= 0.0 || (q.exclude_seeds && is_seed[i])) continue;
+    out.push_back({static_cast<NodeId>(i), final_scores[i]});
+  }
+  return out;
+}
+
 class PprWalk {
   const Graph& g;
   const PprQuery& q;
@@ -200,44 +338,22 @@ class PprWalk {
   Transitions edges;
   unsigned current = 0;
   bool full_dense = false;
+  const PprPullCsr* pull_csr = nullptr;
   RmVector<std::pair<NodeId, double>> seeds;
   RmVector<uint32_t> active;
   RmVector<uint32_t> next_active;
+  RmVector<double> scaled_src;
+  RmVector<uint8_t> is_seed;
 
   uint32_t Slot(NodeId nid) { return st.is_dense ? nid : st.FindOrInsertSlot(nid); }
 
   bool Initialize() {
-    // Scale by maximum positive seed weight so sums stay in [1, count] even for subnormal / DBL_MAX weights.
-    double max_seed = 0.0;
-    for (const auto& [nid, w] : q.seeds) {
-      if (g.GetNodeById(nid) && std::isfinite(w)) max_seed = std::max(max_seed, w);
-    }
-    if (max_seed <= 0.0) return false;
-    double seed_w_sum = 0.0;
-    for (const auto& [nid, w] : q.seeds) {
-      if (nid >= n || !g.GetNodeById(nid) || !std::isfinite(w) || w <= 0.0) continue;
-      const double scaled = w / max_seed;
-      seed_w_sum += scaled;
-
-      const auto slot = Slot(nid);
-      auto& meta = st.is_dense ? st.cache_meta[slot] : st.slot_cache_meta[slot];
-      if ((meta & kPprBitSeed) == 0) {
-        meta |= kPprBitSeed;
-        seeds.emplace_back(nid, scaled);
-      } else {
-        for (auto& [sid, sw] : seeds) {
-          if (sid == nid) {
-            sw += scaled;
-            break;
-          }
-        }
-      }
-    }
-    if (seed_w_sum <= 0) return false;
-    for (auto& [id, weight] : seeds) {
-      weight /= seed_w_sum;
-      if (weight <= 0) continue;
+    if (!NormalizeSeeds(g, q, n, &seeds)) return false;
+    for (const auto& [id, weight] : seeds) {
       const auto slot = Slot(id);
+      auto& meta = st.is_dense ? st.cache_meta[slot] : st.slot_cache_meta[slot];
+      meta |= kPprBitSeed;
+      if (weight <= 0) continue;
       (st.is_dense ? st.scores[current] : st.slot_scores[current])[slot] = weight;
       active.push_back(slot);
     }
@@ -303,6 +419,86 @@ class PprWalk {
     for (const auto& [id, weight] : seeds) add(id, teleport * weight);
   }
 
+  void BuildAndCachePullCsr() {
+    // Populate any uncached nodes using the exact same Transitions::Populate filter/weight rules.
+    for (size_t u = 0; u < n; ++u) {
+      if (!(st.cache_meta[u] & kPprBitCached)) {
+        st.cache_off[u] = static_cast<uint32_t>(edges.destinations.size());
+        uint32_t len = edges.Populate(static_cast<NodeId>(u));
+        st.cache_meta[u] |= kPprBitCached | (len & kPprLenMask);
+      }
+    }
+
+    void* raw = RMAlloc(sizeof(PprPullCsr));
+    if (!raw) std::abort();
+    auto* csr = new (raw) PprPullCsr();
+    csr->dir = q.dir;
+    csr->time_filter = q.time_filter;
+    auto sorted_types = CanonicalTypeFilter(q.type_filter);
+    csr->type_filter.reserve(sorted_types.size());
+    for (SymId sid : sorted_types) csr->type_filter.push_back(sid);
+    csr->unit = edges.unit;
+    csr->num_nodes = n;
+    csr->pull_offsets.resize(n + 1, 0u);
+    if (edges.unit) {
+      csr->inv_out_deg.resize(n, 0.0);
+    } else {
+      csr->has_out.resize(n, 0);
+    }
+
+    for (size_t u = 0; u < n; ++u) {
+      const uint32_t len = st.cache_meta[u] & kPprLenMask;
+      if (!len) continue;
+      if (edges.unit) {
+        csr->inv_out_deg[u] = 1.0 / static_cast<double>(len);
+      } else {
+        csr->has_out[u] = 1;
+      }
+      const NodeId* ids = edges.destinations.data() + st.cache_off[u];
+      for (uint32_t k = 0; k < len; ++k) csr->pull_offsets[ids[k] + 1]++;
+    }
+
+    for (size_t v = 0; v < n; ++v) csr->pull_offsets[v + 1] += csr->pull_offsets[v];
+    const uint32_t total_edges = csr->pull_offsets[n];
+    csr->pull_src.resize(total_edges);
+    if (!edges.unit) csr->pull_w.resize(total_edges);
+
+    RmVector<uint32_t> write_pos;
+    write_pos.resize(n);
+    for (size_t v = 0; v < n; ++v) write_pos[v] = csr->pull_offsets[v];
+
+    for (size_t u = 0; u < n; ++u) {
+      const uint32_t len = st.cache_meta[u] & kPprLenMask;
+      if (!len) continue;
+      const uint32_t off = st.cache_off[u];
+      const NodeId* ids = edges.destinations.data() + off;
+      if (edges.unit) {
+        for (uint32_t k = 0; k < len; ++k) {
+          csr->pull_src[write_pos[ids[k]]++] = static_cast<NodeId>(u);
+        }
+      } else {
+        const double* ws = edges.weights.data() + off;
+        for (uint32_t k = 0; k < len; ++k) {
+          const uint32_t pos = write_pos[ids[k]]++;
+          csr->pull_src[pos] = static_cast<NodeId>(u);
+          csr->pull_w[pos] = ws[k];
+        }
+      }
+    }
+
+    scaled_src.resize(n, 0.0);
+    is_seed.resize(n, 0);
+    for (const auto& [sid, weight] : seeds) {
+      (void)weight;
+      is_seed[sid] = 1;
+    }
+    // Free forward CSR vectors now that transposed pull CSR is cached on Graph.
+    RmVector<NodeId>().swap(edges.destinations);
+    RmVector<double>().swap(edges.weights);
+    g.InstallPprCache(csr);
+    pull_csr = csr;
+  }
+
   double Advance() {
     auto& prev = st.is_dense ? st.scores[current] : st.slot_scores[current];
     current = 1 - current;
@@ -327,7 +523,7 @@ class PprWalk {
     return diff;
   }
 
-  void AdjustStorage() {
+  void AdjustStorage(uint32_t remaining_steps) {
     if (full_dense) return;
     if (!st.is_dense && n <= kPromoteDenseMaxNodes && st.slot_node.size() * 16 >= n) {
       st.PromoteToDense(n, current, active);
@@ -336,6 +532,9 @@ class PprWalk {
     if (st.is_dense && n >= kFullDenseMinNodes && active.size() * 4 >= n) {
       full_dense = true;
       edges.Reserve(524288);
+      if (remaining_steps >= 2) {
+        BuildAndCachePullCsr();
+      }
     }
   }
 
@@ -345,14 +544,22 @@ class PprWalk {
   std::vector<PprResultItem> Run() {
     if (!Initialize()) return {};
     for (uint32_t step = 0; step < q.iterations; ++step) {
-      if (full_dense)
-        Scatter<false, true>();
-      else if (st.is_dense)
-        Scatter<false, false>();
-      else
-        Scatter<true, false>();
-      if (Advance() < kConvergeL1Eps || step + 1 == q.iterations) break;
-      AdjustStorage();
+      double diff = 0.0;
+      if (pull_csr) {
+        diff = ExecutePullStep(*pull_csr, q, seeds, is_seed.data(), st.scores[current].data(),
+                               st.scores[1 - current].data(), scaled_src.data());
+        current = 1 - current;
+      } else {
+        if (full_dense)
+          Scatter<false, true>();
+        else if (st.is_dense)
+          Scatter<false, false>();
+        else
+          Scatter<true, false>();
+        diff = Advance();
+      }
+      if (diff < kConvergeL1Eps || step + 1 == q.iterations) break;
+      AdjustStorage(q.iterations - step - 1);
     }
 
     const auto& scores = st.is_dense ? st.scores[current] : st.slot_scores[current];
@@ -376,7 +583,17 @@ std::vector<PprResultItem> ComputePPR(const Graph& g, const PprQuery& q) {
   if (n == 0 || q.seeds.empty() || q.top_k == 0 || q.iterations == 0) return out;
   if (q.alpha <= 0.0 || q.alpha >= 1.0) return out;
 
-  out = PprWalk(g, q).Run();
+  const PprPullCsr* cached = g.GetPprCache();
+  if (cached) {
+    auto sorted_types = CanonicalTypeFilter(q.type_filter);
+    if (cached->Matches(q.dir, q.time_filter, sorted_types, g.AllUnitWeight(), n)) {
+      out = RunCachedPullPpr(g, q, *cached);
+    } else {
+      out = PprWalk(g, q).Run();
+    }
+  } else {
+    out = PprWalk(g, q).Run();
+  }
 
   auto cmp = [&](const PprResultItem& a, const PprResultItem& b) {
     if (a.score != b.score) return a.score > b.score;

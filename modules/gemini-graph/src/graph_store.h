@@ -31,6 +31,91 @@ struct NodeRecord {
   }
 };
 
+class LazyPropVec {
+ public:
+  LazyPropVec() = default;
+  ~LazyPropVec() noexcept { Reset(); }
+
+  LazyPropVec(const LazyPropVec& other) {
+    if (other.ptr_ && !other.ptr_->empty()) {
+      *Ensure() = *other.ptr_;
+    }
+  }
+  LazyPropVec& operator=(const LazyPropVec& other) {
+    if (this == &other) return *this;
+    if (!other.ptr_ || other.ptr_->empty()) {
+      Reset();
+    } else {
+      *Ensure() = *other.ptr_;
+    }
+    return *this;
+  }
+  LazyPropVec(LazyPropVec&& other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+  LazyPropVec& operator=(LazyPropVec&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      ptr_ = std::exchange(other.ptr_, nullptr);
+    }
+    return *this;
+  }
+
+  bool empty() const noexcept { return !ptr_ || ptr_->empty(); }
+  size_t size() const noexcept { return ptr_ ? ptr_->size() : 0; }
+  const PropEntry* begin() const noexcept { return ptr_ ? ptr_->data() : nullptr; }
+  const PropEntry* end() const noexcept { return ptr_ ? ptr_->data() + ptr_->size() : nullptr; }
+
+  const RmVector<PropEntry>& View() const noexcept {
+    static const RmVector<PropEntry> kEmpty;
+    return ptr_ ? *ptr_ : kEmpty;
+  }
+
+  RmVector<PropEntry>* Ensure() {
+    if (!ptr_) {
+      void* raw = RMAlloc(sizeof(RmVector<PropEntry>));
+      if (!raw) std::abort();
+      ptr_ = new (raw) RmVector<PropEntry>();
+    }
+    return ptr_;
+  }
+
+  void Assign(RmVector<PropEntry>&& v) {
+    if (v.empty()) {
+      Reset();
+    } else {
+      *Ensure() = std::move(v);
+    }
+  }
+
+  void Reset() noexcept {
+    if (ptr_) {
+      ptr_->~RmVector<PropEntry>();
+      RMFree(ptr_);
+      ptr_ = nullptr;
+    }
+  }
+
+  void CompactIfEmpty() noexcept {
+    if (ptr_ && ptr_->empty()) Reset();
+  }
+
+  size_t HeapBytes() const noexcept {
+    if (!ptr_) return 0;
+    size_t bytes = sizeof(RmVector<PropEntry>) + ptr_->HeapBytes();
+    for (const auto& p : *ptr_) bytes += p.value.HeapBytes();
+    return bytes;
+  }
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    if (!ptr_) return;
+    ptr_->Defrag(fn, ctx);
+    void* moved = fn(ctx, ptr_);
+    if (moved) ptr_ = static_cast<RmVector<PropEntry>*>(moved);
+  }
+
+ private:
+  RmVector<PropEntry>* ptr_ = nullptr;
+};
+
 struct EdgeRecord {
   bool alive = false;
   NodeId src = kInvalidNodeId;
@@ -40,10 +125,11 @@ struct EdgeRecord {
   TemporalSpan temporal;
   EdgeId superseded_by = kInvalidEdgeId;
   EdgeId superseded_from = kInvalidEdgeId;
-  RmVector<PropEntry> props;    // Sorted by key SymId
+  LazyPropVec props;  // Sorted by key SymId; lazily allocated only when non-empty.
 
   void Defrag(DefragAllocFn fn, void* ctx) noexcept { props.Defrag(fn, ctx); }
 };
+static_assert(sizeof(EdgeRecord) == 64, "EdgeRecord must fit in a single 64-byte cache line");
 
 struct NodeSetOptions {
   std::vector<std::string_view> labels;
@@ -68,16 +154,55 @@ struct EdgeUpdateOptions {
   bool replace_props = false;
 };
 
+struct PprPullCsr {
+  Direction dir = Direction::kOut;
+  TimeFilter time_filter = TimeFilter::Current();
+  RmVector<SymId> type_filter;  // Sorted, deduplicated
+  bool unit = false;
+  size_t num_nodes = 0;
+  RmVector<uint32_t> pull_offsets;  // size = num_nodes + 1
+  RmVector<NodeId> pull_src;
+  RmVector<double> pull_w;          // populated when !unit
+  RmVector<double> inv_out_deg;     // populated when unit: 1.0 / out_deg (or 0.0 if dangling)
+  RmVector<uint8_t> has_out;        // populated when !unit: 1 if node has outgoing transition
+
+  bool Matches(Direction d, const TimeFilter& tf, const std::vector<SymId>& sorted_types, bool is_unit,
+               size_t n) const noexcept {
+    if (dir != d || unit != is_unit || num_nodes != n) return false;
+    if (time_filter.mode != tf.mode) return false;
+    if (tf.mode == TimeFilterMode::kAt && time_filter.ts_ms != tf.ts_ms) return false;
+    if (type_filter.size() != sorted_types.size()) return false;
+    for (size_t i = 0; i < sorted_types.size(); ++i) {
+      if (type_filter[i] != sorted_types[i]) return false;
+    }
+    return true;
+  }
+
+  size_t MemoryUsage() const noexcept {
+    return sizeof(PprPullCsr) + type_filter.HeapBytes() + pull_offsets.HeapBytes() + pull_src.HeapBytes() +
+           pull_w.HeapBytes() + inv_out_deg.HeapBytes() + has_out.HeapBytes();
+  }
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    type_filter.Defrag(fn, ctx);
+    pull_offsets.Defrag(fn, ctx);
+    pull_src.Defrag(fn, ctx);
+    pull_w.Defrag(fn, ctx);
+    inv_out_deg.Defrag(fn, ctx);
+    has_out.Defrag(fn, ctx);
+  }
+};
+
 class Graph {
  public:
   Graph() = default;
-  ~Graph() = default;
+  ~Graph() noexcept { InvalidatePprCache(); }
 
   // Non-copyable by accident; use Clone() for explicit deep copy.
   Graph(const Graph&) = delete;
   Graph& operator=(const Graph&) = delete;
-  Graph(Graph&&) noexcept = default;
-  Graph& operator=(Graph&&) noexcept = default;
+  Graph(Graph&& other) noexcept;
+  Graph& operator=(Graph&& other) noexcept;
 
   // Node CRUD
   GraphErr SetNode(std::string_view ext_id, const NodeSetOptions& opts, bool* created_out = nullptr,
@@ -170,6 +295,9 @@ class Graph {
   uint64_t NodeCount() const noexcept { return node_count_; }
   uint64_t EdgeCount() const noexcept { return edge_count_; }
   bool AllUnitWeight() const noexcept { return non_unit_weight_edges_ == 0; }
+  const PprPullCsr* GetPprCache() const noexcept { return ppr_cache_; }
+  void InstallPprCache(PprPullCsr* csr) const noexcept;
+  void InvalidatePprCache() const noexcept;
   GraphStats GetStats() const noexcept;
   size_t MemoryUsage() const noexcept;
   RmVector<SymId> LiveSymbolMap(uint32_t& live_count) const;
@@ -187,6 +315,8 @@ class Graph {
   void RemoveLabelFromIndex(SymId label, NodeId id);
   bool MergeProps(RmVector<PropEntry>* target, const std::vector<std::pair<std::string_view, PropValue>>& incoming,
                   bool replace_all);
+  bool MergeLazyProps(LazyPropVec* target, const std::vector<std::pair<std::string_view, PropValue>>& incoming,
+                      bool replace_all);
   void MarkAdjDeleted(RmVector<AdjEntry>* adj, uint32_t* dead_count, EdgeId edge_id);
   void UpdateAdjExpiredFlag(RmVector<AdjEntry>* adj, EdgeId edge_id, bool expired);
   void MaybeCompactAdj(RmVector<AdjEntry>* adj, uint32_t* dead_count);
@@ -216,10 +346,12 @@ class Graph {
   uint64_t active_edge_count_ = 0;
   uint64_t expired_edge_count_ = 0;
   uint64_t non_unit_weight_edges_ = 0;
+  mutable PprPullCsr* ppr_cache_ = nullptr;
 };
 
 }  // namespace gemini_graph
 
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_graph::LazyPropVec);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_graph::NodeRecord);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_graph::EdgeRecord);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_graph::Graph);

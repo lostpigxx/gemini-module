@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <memory>
 
 #include "graph_algo.h"
 #include "graph_store.h"
@@ -417,4 +418,177 @@ TEST(GraphAlgoTest, WeightedPprDenseMatchesSparseAndConvergesAccurately) {
     EXPECT_EQ(sparse_res[i].node_id, dense_res[i].node_id);
     EXPECT_DOUBLE_EQ(sparse_res[i].score, dense_res[i].score);
   }
+}
+
+TEST(GraphAlgoTest, HybridPullPprMatchesSparsePushOnUnitAndWeightedGraphs) {
+  auto verify_graph = [](bool weighted) {
+    Graph g;
+    constexpr int kNodes = 160;
+    for (int i = 0; i < kNodes; ++i) {
+      ASSERT_EQ(g.SetNode("v" + std::to_string(i), {}), GraphErr::kOk);
+    }
+    EdgeAddOptions o;
+    for (int i = 0; i < kNodes; ++i) {
+      if (i == 159) continue;  // Leave one dangling node.
+      for (int step = 1; step <= 4; ++step) {
+        int dst = (i * 7 + step * 13) % kNodes;
+        o.weight = weighted ? (0.5 + static_cast<double>((i + step) % 5) * 0.4) : 1.0;
+        ASSERT_EQ(g.AddEdge("v" + std::to_string(i), "v" + std::to_string(dst), "REL", o), GraphErr::kOk);
+      }
+    }
+    for (Direction dir : {Direction::kOut, Direction::kIn, Direction::kBoth}) {
+      PprQuery q;
+      q.seeds = {{g.FindNodeId("v0"), 0.6}, {g.FindNodeId("v5"), 0.3}, {g.FindNodeId("v11"), 0.1}};
+      q.dir = dir;
+      q.alpha = 0.85;
+      q.iterations = 20;
+      q.top_k = 20;
+      q.exclude_seeds = (dir == Direction::kBoth);
+
+      // Triggers full-dense Pull CSR path (kNodes >= 64, active >= n/4) and populates cache.
+      auto pull_res = ComputePPR(g, q);
+      ASSERT_FALSE(pull_res.empty());
+      ASSERT_NE(g.GetPprCache(), nullptr);
+
+      // Second query hits the cached Pull CSR with different alpha/seeds parity check.
+      auto cached_res = ComputePPR(g, q);
+      ASSERT_EQ(cached_res.size(), pull_res.size());
+      for (size_t i = 0; i < pull_res.size(); ++i) {
+        EXPECT_EQ(cached_res[i].node_id, pull_res[i].node_id);
+        EXPECT_NEAR(cached_res[i].score, pull_res[i].score, 1e-13);
+      }
+
+      // Clone and add 20,000 isolated nodes so the query stays strictly in Sparse Push mode
+      // (slot_node.size() <= 160 < (20160 / 16)), providing an exact reference baseline.
+      std::unique_ptr<Graph, void (*)(Graph*)> ref(g.Clone(), [](Graph* p) {
+        p->~Graph();
+        RMFree(p);
+      });
+      EXPECT_EQ(ref->GetPprCache(), nullptr);
+      for (int i = 0; i < 20000; ++i) {
+        ASSERT_EQ(ref->SetNode("pad_" + std::to_string(i), {}), GraphErr::kOk);
+      }
+      PprQuery ref_q = q;
+      ref_q.seeds = {
+          {ref->FindNodeId("v0"), 0.6}, {ref->FindNodeId("v5"), 0.3}, {ref->FindNodeId("v11"), 0.1}};
+      auto push_res = ComputePPR(*ref, ref_q);
+      ASSERT_EQ(pull_res.size(), push_res.size());
+      for (size_t i = 0; i < pull_res.size(); ++i) {
+        EXPECT_EQ(g.GetNodeById(pull_res[i].node_id)->ext_id, ref->GetNodeById(push_res[i].node_id)->ext_id);
+        EXPECT_NEAR(pull_res[i].score, push_res[i].score, 1e-13);
+      }
+    }
+  };
+  verify_graph(false);
+  verify_graph(true);
+}
+
+TEST(GraphAlgoTest, PprPullCsrCacheInvalidatesOnMutations) {
+  Graph g;
+  for (int i = 0; i < 100; ++i) ASSERT_EQ(g.SetNode("n" + std::to_string(i), {}), GraphErr::kOk);
+  EdgeAddOptions o;
+  EdgeId sample_edge = kInvalidEdgeId;
+  for (int i = 0; i < 100; ++i) {
+    for (int step = 1; step <= 4; ++step) {
+      EdgeId eid = kInvalidEdgeId;
+      ASSERT_EQ(g.AddEdge("n" + std::to_string(i), "n" + std::to_string((i + step * 7) % 100), "E", o, &eid),
+                GraphErr::kOk);
+      if (i == 0 && step == 1) sample_edge = eid;
+    }
+  }
+  PprQuery q;
+  q.seeds = {{g.FindNodeId("n0"), 1.0}};
+  q.iterations = 15;
+  q.top_k = 10;
+
+  auto r1 = ComputePPR(g, q);
+  ASSERT_NE(g.GetPprCache(), nullptr);
+  size_t mem_with_cache = g.MemoryUsage();
+
+  // Weight update invalidates cache and changes PPR scores.
+  EdgeUpdateOptions up;
+  up.weight = 100.0;
+  ASSERT_EQ(g.SetEdge(sample_edge, up), GraphErr::kOk);
+  EXPECT_EQ(g.GetPprCache(), nullptr);
+  EXPECT_LT(g.MemoryUsage(), mem_with_cache);
+
+  auto r2 = ComputePPR(g, q);
+  ASSERT_NE(g.GetPprCache(), nullptr);
+  EXPECT_GT(r2[0].score, 0.0);
+  // Target of heavily weighted edge (n7) should now outrank its unweighted score.
+  auto score_of = [&](const std::vector<PprResultItem>& rows, const char* name) {
+    NodeId id = g.FindNodeId(name);
+    for (const auto& r : rows) {
+      if (r.node_id == id) return r.score;
+    }
+    return 0.0;
+  };
+  EXPECT_GT(score_of(r2, "n7"), score_of(r1, "n7"));
+
+  // Edge deletion invalidates cache.
+  ASSERT_TRUE(g.DelEdge(sample_edge));
+  EXPECT_EQ(g.GetPprCache(), nullptr);
+
+  // Re-warm then test new node creation invalidation.
+  (void)ComputePPR(g, q);
+  ASSERT_NE(g.GetPprCache(), nullptr);
+  ASSERT_EQ(g.SetNode("n_extra", {}), GraphErr::kOk);
+  EXPECT_EQ(g.GetPprCache(), nullptr);
+
+  // Re-warm then test node deletion invalidation.
+  (void)ComputePPR(g, q);
+  ASSERT_NE(g.GetPprCache(), nullptr);
+  ASSERT_TRUE(g.DelNode("n_extra"));
+  EXPECT_EQ(g.GetPprCache(), nullptr);
+}
+
+TEST(GraphTraversalTest, SubgraphFlatIdSetRehashBeyondInlineCap) {
+  Graph g;
+  EdgeAddOptions o;
+  o.autocreate = true;
+  // Exceed FlatIdSet's 256-slot inline buffer (>128 nodes and edges) to exercise heap promotion.
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_EQ(g.AddEdge("hub", "leaf_" + std::to_string(i), "E", o), GraphErr::kOk);
+  }
+  SubgraphQuery q;
+  q.seeds = {g.FindNodeId("hub")};
+  q.max_depth = 1;
+  q.max_nodes = 300;
+  q.max_edges = 300;
+  auto res = ExtractSubgraph(g, q);
+  EXPECT_FALSE(res.truncated);
+  EXPECT_EQ(res.nodes.size(), 201u);
+  EXPECT_EQ(res.edges.size(), 200u);
+}
+
+TEST(GraphStoreTest, EdgeRecordLazyPropsLifecycleAndSize) {
+  static_assert(sizeof(EdgeRecord) == 64);
+  Graph g;
+  EdgeAddOptions o;
+  o.autocreate = true;
+  EdgeId e_empty = kInvalidEdgeId;
+  ASSERT_EQ(g.AddEdge("a", "b", "R", o, &e_empty), GraphErr::kOk);
+  ASSERT_NE(g.GetEdge(e_empty), nullptr);
+  EXPECT_TRUE(g.GetEdge(e_empty)->props.empty());
+  EXPECT_EQ(g.GetEdge(e_empty)->props.HeapBytes(), 0u);
+
+  EdgeUpdateOptions up;
+  up.props = {{"tag", PropValue::String("long_property_value_exceeding_sso_limit")}};
+  bool mod = false;
+  ASSERT_EQ(g.SetEdge(e_empty, up, &mod), GraphErr::kOk);
+  EXPECT_TRUE(mod);
+  EXPECT_EQ(g.GetEdge(e_empty)->props.size(), 1u);
+  EXPECT_GT(g.GetEdge(e_empty)->props.HeapBytes(), 0u);
+
+  // Replace with empty props releases the lazy allocation cleanly.
+  EdgeUpdateOptions clr;
+  clr.replace_props = true;
+  ASSERT_EQ(g.SetEdge(e_empty, clr, &mod), GraphErr::kOk);
+  EXPECT_TRUE(mod);
+  EXPECT_TRUE(g.GetEdge(e_empty)->props.empty());
+  EXPECT_EQ(g.GetEdge(e_empty)->props.HeapBytes(), 0u);
+
+  // Repeating replace_props on already-empty props reports no modification.
+  ASSERT_EQ(g.SetEdge(e_empty, clr, &mod), GraphErr::kOk);
+  EXPECT_FALSE(mod);
 }
