@@ -6076,6 +6076,87 @@ test_assert "Phase 90: VECTOR attr-count guard, out-of-order PQ opts, IP+FP16 co
   r FT.DROPINDEX p84_scan DD
 }
 
+proc CheckPqSnapshotScore {fd idx} {
+  set deadline [expr {[clock milliseconds] + 6000}]
+  while {![string match "*pq_state trained*" [redis_command $fd FT.INFO $idx]]} {
+    if {[clock milliseconds] >= $deadline} { error "$idx did not finish PQ training" }
+    after 20
+  }
+  set res [redis_command $fd FT.SEARCH $idx {*=>[KNN 1 @v $q AS d]} PARAMS 2 q [binary format f 0] RETURN 1 d]
+  if {[lindex $res 1] ne "pqtail:z:0" || [lindex $res 2 1] != 0.0} {
+    error "$idx did not retain the first training batch, got $res"
+  }
+}
+
+proc CheckPqAofCommit {base idx} {
+  set dir [file dirname $base]
+  set manifest [open [file join $dir appendonly.aof.manifest] r]
+  set contents [read $manifest]
+  close $manifest
+  if {![regexp -line {^file ([^ ]+\.incr\.aof) seq [0-9]+ type i} $contents -> name]} {
+    error "Missing incremental AOF: $contents"
+  }
+  set fd [open [file join $dir $name] rb]
+  set failed [catch {CountAofChunks $fd FT._PQBOOK $idx 5} count opts]
+  close $fd
+  if {$failed} { return -options $opts $count }
+  if {$count != 1} { error "Expected one committed codebook for $idx in $dir, got $count" }
+}
+
+test_error "Phase 90: clients cannot install a PQ codebook" {
+  r FT._PQBOOK arbitrary 1 v arbitrary
+} "*internal PQ replication command*"
+
+test_assert "Phase 90: primary and replica AOF preserve the first PQ training batch" {
+  set indexes {pq_tail_FLAT pq_tail_HNSW}
+  foreach algo {FLAT HNSW} {
+    r FT.CREATE pq_tail_$algo ON HASH PREFIX 1 pqtail: SCHEMA v VECTOR $algo DIM 1 DISTANCE_METRIC L2 \
+      QUANTIZATION PQ PQ_M 1 PQ_NBITS 4 PQ_TRAIN_SIZE 16 PQ_ROTATE OFF
+  }
+  set rep_port [find_free_port]
+  set rep_dir [file join $test_dir pq_replica]
+  file mkdir $rep_dir
+  r CONFIG SET repl-diskless-sync-delay 0
+  set rep_fd [StartTestServer pq_replica $module_path $rep_port $rep_dir --replicaof 127.0.0.1 $port]
+  set deadline [expr {[clock milliseconds] + 10000}]
+  while {![string match "*master_link_status:up*" [redis_command $rep_fd INFO replication]]} {
+    if {[clock milliseconds] >= $deadline} { error "PQ replica full sync timeout" }
+    after 50
+  }
+  foreach fd [list $redis_fd $rep_fd] {
+    redis_command $fd CONFIG SET appendonly yes
+    WaitForAof $fd 5000
+    RewriteAof $fd 5000
+  }
+  set bases [list [ActiveAofBase $test_dir] [ActiveAofBase $rep_dir]]
+  foreach batch {z a} {
+    for {set i 0} {$i < 16} {incr i} {
+      set value [expr {$batch eq "z" ? $i : 100 + $i}]
+      r HSET pqtail:${batch}:$i v [binary format f $value]
+    }
+    if {[r WAIT 1 5000] != 1} { error "Replica did not receive PQ writes" }
+    foreach idx $indexes {
+      CheckPqSnapshotScore $redis_fd $idx
+      CheckPqSnapshotScore $rep_fd $idx
+    }
+  }
+  ShutdownTestServer NOSAVE $rep_port
+  ShutdownTestServer NOSAVE
+  foreach dir [list $test_dir $rep_dir] base $bases {
+    if {[ActiveAofBase $dir] ne $base} { error "AOF rewritten during PQ test" }
+    foreach idx $indexes { CheckPqAofCommit $base $idx }
+  }
+  set redis_fd [start_redis $module_path $port --appendonly yes]
+  set rep_fd [StartTestServer pq_replica $module_path $rep_port $rep_dir --appendonly yes]
+  foreach idx $indexes {
+    CheckPqSnapshotScore $redis_fd $idx
+    CheckPqSnapshotScore $rep_fd $idx
+  }
+  ShutdownTestServer NOSAVE $rep_port
+  r CONFIG SET appendonly no
+  foreach idx $indexes { r FT.DROPINDEX $idx DD }
+}
+
 # Cleanup & Summary
 # ============================================================
 

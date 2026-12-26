@@ -187,7 +187,9 @@ void AppendFieldSpecArgs(const FieldSpec& f, std::vector<std::string>& out);
 std::vector<std::string> BuildFtCreateArgs(const IndexSpec& spec);
 // Async PQ training lifecycle (SearchExecutor worker -> main-thread commit timer)
 void SetPqAsyncTrainingEnabled(bool enabled);
-void SetPqLoadingSuppress(bool loading);
+enum class PqLoadMode { kIdle, kRestore, kReplayAof };
+void SetPqLoadMode(PqLoadMode mode);
+void SetPqReplica(bool replica);
 void PushPqLoadingSuppress();
 void PopPqLoadingSuppress();
 struct ScopedPqLoadingSuppress {
@@ -198,7 +200,8 @@ struct ScopedPqLoadingSuppress {
 };
 void MaybeDispatchPqTrainLocked(IndexEntry& entry, const std::string& field_name, VectorIndexBase& vidx);
 bool HasPendingPqTrainWork();
-void DrainCompletedPqTrainJobs();
+void DrainCompletedPqTrainJobs(ValkeyModuleCtx* ctx);
+bool ReplayPqBook(const std::string& name, uint64_t instance_id, const std::string& field_name, std::string_view book);
 void ArmPqTrainCommitTimerIfNeeded(ValkeyModuleCtx* ctx);
 void TriggerPendingPqTrainsForIndex(ValkeyModuleCtx* ctx, IndexEntry& entry);
 void TriggerPendingPqTrainsAfterLoading(ValkeyModuleCtx* ctx);
@@ -524,6 +527,7 @@ int FtSkipSyncCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc)
 int FtSkipSyncSetCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSkipPendingCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtSkipSnapCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
+int FtPqBookCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtIdxIdCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 int FtEpochCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc);
 gemini_search::RpcAggMapResponse ExecuteLocalAggMap(

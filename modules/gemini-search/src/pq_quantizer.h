@@ -227,6 +227,10 @@ class PqVectorStorage {
   // Releases FP32 staging memory on success.
   bool CommitAsyncTrain(const PqTrainOutcome& outcome, const std::vector<std::pair<std::string, size_t>>& live_docs);
 
+  // Keep the immutable sample for later dispatch while following a primary
+  // or replaying an AOF segment. Stale completions cannot cancel a newer job.
+  void DeferTraining(uint64_t epoch);
+
   // Synchronous train directly from live staging vectors (used in standalone pure-core tests).
   bool TrainSync(const std::vector<std::pair<std::string, size_t>>& live_docs);
 

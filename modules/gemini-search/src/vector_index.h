@@ -134,6 +134,7 @@ class VectorIndexBase {
   void SetPqAutoTrainSync(bool sync) { pq_auto_train_sync_ = sync; }
   gemini_search::PqTrainSnapshot BeginAsyncPqTrain();
   bool CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& outcome);
+  void DeferPqTraining(uint64_t epoch) { pq_storage_.DeferTraining(epoch); }
   bool TrainPqSync();
   std::string SerializePqCodebook() const;
   bool InstallPqCodebook(const char* data, size_t len);

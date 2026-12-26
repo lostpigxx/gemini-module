@@ -167,7 +167,7 @@ static bool g_pq_commit_timer_armed = false;
 
 static void PqTrainCommitTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
   g_pq_commit_timer_armed = false;
-  DrainCompletedPqTrainJobs();
+  DrainCompletedPqTrainJobs(ctx);
   if (HasPendingPqTrainWork()) {
     g_pq_commit_timer_armed = true;
     ValkeyModule_CreateTimer(ctx, 20, PqTrainCommitTimerCallback, nullptr);
@@ -216,7 +216,7 @@ static void MaintenanceTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
   int64_t now_ms = NowMs();
 
   // 0. Drain any completed async PQ training jobs as a safety net
-  DrainCompletedPqTrainJobs();
+  DrainCompletedPqTrainJobs(ctx);
   ArmPqTrainCommitTimerIfNeeded(ctx);
 
   // 1. Purge idle aggregation cursors & expired ASM export skip snapshots
@@ -300,6 +300,7 @@ int RegisterSearchCommands(ValkeyModuleCtx* ctx) {
       {"FT.CONFIG", FtConfigCommand, "admin"},
       {"FT.PROFILE", FtProfileCommand, "readonly"},
       {"FT._DEBUG", FtDebugCommand, "readonly admin"},
+      {"FT._PQBOOK", FtPqBookCommand, "write"},
   };
 
   for (auto& cmd : commands) {
@@ -392,6 +393,7 @@ int RegisterSearchCommands(ValkeyModuleCtx* ctx) {
     pthread_atfork(SearchAtForkPrepare, SearchAtForkParent, SearchAtForkChild);
   });
 
+  SetPqReplica(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_REPLICA);
   SetPqAsyncTrainingEnabled(true);
   ValkeyModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
 

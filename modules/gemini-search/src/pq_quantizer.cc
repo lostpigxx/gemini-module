@@ -1493,6 +1493,12 @@ bool PqVectorStorage::CommitAsyncTrain(const PqTrainOutcome& outcome,
   return true;
 }
 
+void PqVectorStorage::DeferTraining(uint64_t epoch) {
+  if (state_ != PqState::kTraining || epoch != train_epoch_) return;
+  state_ = PqState::kWarmup;
+  train_epoch_ = NextPqTrainEpoch();
+}
+
 bool PqVectorStorage::TrainSync(const std::vector<std::pair<std::string, size_t>>& live_docs) {
   auto snap = BeginAsyncTrain(live_docs);
   if (!snap.vectors) return false;

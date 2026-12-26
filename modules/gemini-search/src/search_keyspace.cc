@@ -1845,19 +1845,20 @@ void OnLoadingEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
   if (subevent == VALKEYMODULE_SUBEVENT_LOADING_RDB_START ||
       subevent == VALKEYMODULE_SUBEVENT_LOADING_REPL_START) {
     g_is_loading = true;
-    SetPqLoadingSuppress(true);
+    SetPqLoadMode(PqLoadMode::kRestore);
     if (ctx) StopAllBackgroundIndexing(ctx);
   } else if (subevent == VALKEYMODULE_SUBEVENT_LOADING_AOF_START) {
     // Allow keyspace notifications during incremental AOF replay so mutations
     // after base.rdb are applied to search indices; JSON writes are deferred
     // until LOADING_ENDED because JSON.GET is rejected while server.loading=1.
     g_is_aof_loading = true;
-    SetPqLoadingSuppress(true);
+    SetPqLoadMode(PqLoadMode::kReplayAof);
     g_aof_dirty_json_keys.clear();
     if (ctx) StopAllBackgroundIndexing(ctx);
   } else if (subevent == VALKEYMODULE_SUBEVENT_LOADING_ENDED) {
     g_is_loading = false;
     g_is_aof_loading = false;
+    SetPqLoadMode(PqLoadMode::kRestore);
     PendingJsonWrites dirty_json;
     dirty_json.swap(g_aof_dirty_json_keys);
     auto& mgr = gemini_search::ClusterManager::Instance();
@@ -2020,12 +2021,12 @@ void OnLoadingEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
         }
       }
     }
-    SetPqLoadingSuppress(false);
+    SetPqLoadMode(PqLoadMode::kIdle);
     TriggerPendingPqTrainsAfterLoading(ctx);
   } else if (subevent == VALKEYMODULE_SUBEVENT_LOADING_FAILED) {
     g_is_loading = false;
     g_is_aof_loading = false;
-    SetPqLoadingSuppress(false);
+    SetPqLoadMode(PqLoadMode::kIdle);
     g_aof_dirty_json_keys.clear();
     GetPendingClusterRecoveries().clear();
     for (auto& owner : g_pending_json_cluster_recoveries) {
@@ -2040,8 +2041,10 @@ void OnLoadingEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
 
 void OnReplicationRoleChanged(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
                               uint64_t subevent, void* /*data*/) {
-  if (subevent != VALKEYMODULE_EVENT_REPLROLECHANGED_NOW_PRIMARY) return;
-  if (!ctx) return;
+  const bool primary = subevent == VALKEYMODULE_EVENT_REPLROLECHANGED_NOW_PRIMARY;
+  SetPqReplica(!primary);
+  if (!primary || !ctx) return;
+  TriggerPendingPqTrainsAfterLoading(ctx);
   // Replicas do not observe reads on the old primary. Give a promoted
   // primary a full idle period, including in standalone replication.
   {
@@ -2989,6 +2992,26 @@ static bool ParseUpstreamsArgs(ValkeyModuleString** argv, int argc, int& pos,
   }
   out = MergeUpstreams(out);
   return true;
+}
+
+// FT._PQBOOK <index> <instance_id> <field> <serialized codebook>
+// The process-local generation is checked at commit. The persisted instance
+// ID protects replay across DROP/CREATE and a different process lifetime.
+int FtPqBookCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  if (argc != 5) return ValkeyModule_WrongArity(ctx);
+  const int flags = ValkeyModule_GetContextFlags(ctx);
+  if (!(flags & (VALKEYMODULE_CTX_FLAGS_LOADING | VALKEYMODULE_CTX_FLAGS_REPLICATED))) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR internal PQ replication command");
+  }
+  uint64_t id = 0;
+  if (!ParseUint64Arg(argv[2], id)) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid FT._PQBOOK instance_id");
+  }
+  if (!ReplayPqBook(ArgStr(argv[1]), id, ArgStr(argv[3]), ArgView(argv[4]))) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid FT._PQBOOK field or codebook");
+  }
+  if (!(flags & VALKEYMODULE_CTX_FLAGS_LOADING)) ValkeyModule_ReplicateVerbatim(ctx);
+  return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 // Internal command persisting/replicating cluster-consistent index instance_id.
