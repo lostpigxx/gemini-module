@@ -174,11 +174,8 @@ static bool TrySingleTermLimitFastPath(const QueryNode& root, const IndexEntry& 
                                        const QueryOptions& qopts,
                                        std::vector<std::string>& out_ids,
                                        size_t& total_hits_out) {
-  if (root.type != QueryNode::Type::kTextMatch || root.is_phrase ||
-      root.text_terms.size() != 1 || opts.withscores || opts.has_sortby ||
-      opts.has_inkeys || !opts.numeric_filters.empty() || opts.has_geofilter ||
-      entry.doc_store.HasExpiringDocs() || !opts.has_limit ||
-      opts.limit_offset < 0 || opts.limit_count < 0) {
+  if (root.type != QueryNode::Type::kTextMatch || root.is_phrase || root.text_terms.size() != 1 || opts.withscores ||
+      entry.doc_store.HasExpiringDocs()) {
     return false;
   }
   const FieldSpec* fspec = nullptr;

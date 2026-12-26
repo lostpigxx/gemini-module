@@ -314,14 +314,14 @@ struct TextCandidates {
     std::vector<uint8_t> dup_mask;
     for (size_t fi = 0; fi < seed_fields.size(); fi++) {
       refs.clear();
-      bool use_stem = qopts.stem && !seed_fields[fi].fspec->nostem && IsSupportedStemLanguage(qopts.language);
+      bool use_stem = Stem(*seed_fields[fi].fspec);
       seed_fields[fi].idx->CollectDocRefsForTerm(seed_term, use_stem, qopts.language, qopts.min_stem_len, refs);
       if (refs.empty()) continue;
 
       if (fi > 0) {
         dup_mask.assign(refs.size(), 0);
         for (size_t prev = 0; prev < fi; prev++) {
-          bool prev_stem = qopts.stem && !seed_fields[prev].fspec->nostem && IsSupportedStemLanguage(qopts.language);
+          bool prev_stem = Stem(*seed_fields[prev].fspec);
           seed_fields[prev].idx->MarkCandidatesMatchingTerm(refs, seed_term, prev_stem, qopts.language,
                                                             qopts.min_stem_len, dup_mask);
         }

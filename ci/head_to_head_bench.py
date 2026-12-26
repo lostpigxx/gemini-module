@@ -46,6 +46,9 @@ from typing import Any
 # Deterministic dataset generators (shared across all targets via fixed seed)
 # ---------------------------------------------------------------------------
 
+# Avoid stalling Valkey Bundle during bulk indexing of 128-D vectors.
+# Use the same small pipeline on every target, including cluster loads.
+VECTOR_BATCH = 16
 CATEGORIES = ["tech", "science", "finance", "health", "sports", "gaming", "music", "travel"]
 VOCAB = [
     "redis", "search", "vector", "hybrid", "cluster", "memory", "latency", "throughput",
@@ -197,6 +200,16 @@ def extract_search_doc_ids(res: Any) -> list[str]:
 # Worker mode (runs INSIDE Linux container over 127.0.0.1 loopback)
 # ---------------------------------------------------------------------------
 
+def server_metadata(r, target: str) -> dict[str, str]:
+    server = r.info("server")
+    # Valkey also advertises a Redis compatibility version.
+    return {
+        "target": target,
+        "server_version": server.get("valkey_version") or server.get("redis_version", "unknown"),
+        "mem_allocator": r.info("memory").get("mem_allocator", "unknown"),
+    }
+
+
 def run_worker(args: argparse.Namespace) -> None:
     import redis
     from redis.cluster import RedisCluster
@@ -214,14 +227,8 @@ def run_worker(args: argparse.Namespace) -> None:
             except Exception:
                 time.sleep(0.05)
 
-        srv_info = r.info("server")
-        mods = r.execute_command("MODULE", "LIST")
-        result: dict[str, Any] = {
-            "target": target,
-            "server_version": srv_info.get("redis_version") or srv_info.get("valkey_version", "unknown"),
-            "mem_allocator": srv_info.get("mem_allocator", "unknown"),
-            "modules": str(mods),
-        }
+        result: dict[str, Any] = server_metadata(r, target)
+        result["modules"] = str(r.execute_command("MODULE", "LIST"))
 
         # ---- 1. Bloom Filter ----
         if target in ("gemini", "valkey", "redisbloom", "redis_stack"):
@@ -369,7 +376,7 @@ def run_worker(args: argparse.Namespace) -> None:
                         "price": str(100 + (i % 900)),
                         "vec": blob,
                     })
-                    if i % 100 == 99:
+                    if (i + 1) % VECTOR_BATCH == 0:
                         pipe.execute()
                 pipe.execute()
                 # Wait briefly for any async background indexing (Valkey Search indexes inline/background)
@@ -844,12 +851,7 @@ def run_worker(args: argparse.Namespace) -> None:
             except Exception:
                 time.sleep(0.05)
 
-        srv_info = r.info("server")
-        meta = {
-            "target": target,
-            "server_version": srv_info.get("valkey_version") or srv_info.get("redis_version", "unknown"),
-            "mem_allocator": srv_info.get("mem_allocator", "unknown"),
-        }
+        meta = server_metadata(r, target)
         if suite == "ratelimit":
             out = {**meta, **run_ratelimit_suite(r, measure_ops, get_mem_mb, quick)}
         elif suite == "queue":
@@ -937,7 +939,7 @@ def run_worker(args: argparse.Namespace) -> None:
                     m["title"] = f"{w1} {w2} doc{i}"
                     m["body"] = " ".join(rng.choices(VOCAB, k=12))
                 pipe.hset(f"c:{i}", mapping=m)
-                if i % 300 == 299:
+                if (i + 1) % VECTOR_BATCH == 0:
                     pipe.execute()
             pipe.execute()
         else:
@@ -953,7 +955,7 @@ def run_worker(args: argparse.Namespace) -> None:
                     m["title"] = f"{w1} {w2} doc{i}"
                     m["body"] = " ".join(rng.choices(VOCAB, k=12))
                 pipe.hset(f"c:{i}", mapping=m)
-                if i % 300 == 299:
+                if (i + 1) % VECTOR_BATCH == 0:
                     pipe.execute()
             pipe.execute()
 

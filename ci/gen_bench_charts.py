@@ -669,7 +669,7 @@ def generate_all(json_path: Path) -> None:
         svg_grouped_bars(
             out_dir / "graph_comparison.svg",
             f"gemini-graph on Valkey 9.1.1 ({gr.get('n_nodes', 5000):,} nodes, {gr.get('n_edges', 25000):,} edges)",
-            "Higher is better (QPS) · G.SUBGRAPH (depth=2, max 50 nodes / 100 edges) vs Lua Set-BFS",
+            f"Higher is better (QPS) · G.SUBGRAPH (depth=2, max {gr.get('subgraph_bound', 50)} nodes / 100 edges) vs Lua Set-BFS",
             ["G.NEIGHBORS\n(CURRENT)", "G.NEIGHBORS\n(AT ts)", "SUBGRAPH d=2\n(Full / Compact)", "SHORTESTPATH\n(BFS)", "G.PPR\n(Weighted)"],
             [
                 ("gemini-graph (Valkey 9.1.1)", COLORS["gemini"], [
@@ -1059,9 +1059,14 @@ def generate_all(json_path: Path) -> None:
             "![Graph Comparison](graph_comparison.svg)",
             "",
             f"Dataset: {gr.get('n_nodes', 0):,} nodes, {gr.get('n_edges', 0):,} bi-temporal edges ({gr.get('superseded_edges', 0):,} superseded at T2).",
-            "Both runs use the same current directed graph. After supersession the benchmark verifies every "
-            "outgoing neighbor set against Lua before timing BFS. The bounds and seeds match. Traversal order "
-            "can differ at the node limit, and COMPACT returns typed triples while Lua returns endpoint pairs.",
+            (
+                f"All {gr['verified_adjacency_sets']:,} outgoing neighbor sets matched after supersession. "
+                f"Full, COMPACT and Lua returned identical node IDs and directed endpoint pairs for all "
+                f"{gr['verified_traversals']:,} seed triples before timing. The returned metadata differs. "
+                "COMPACT includes edge types and Lua returns endpoint pairs."
+                if gr.get("verified_traversals") and gr.get("verified_adjacency_sets") == gr["n_nodes"]
+                else "This historical dataset lacks traversal verification. Rerun the Graph suite before comparing throughput."
+            ),
             "",
             "| Operation | **`gemini-graph` (Valkey 9.1.1)** QPS (P50 / P99) | **Lua Set-BFS Baseline** QPS (P99) | Speedup |",
             "|---|---:|---:|---:|",
@@ -1085,13 +1090,13 @@ def generate_all(json_path: Path) -> None:
         ls = gr["subgraph_d2"]["lua"]
         sp = gs["qps"] / ls["qps"] if ls["qps"] > 0 else 0.0
         md.append(
-            f"| `G.SUBGRAPH` Full (3 seeds, d=2, max 50n/100e) | **{gs['qps']:,.1f}** ({gs['p50_ms']:.3f} / {gs['p99_ms']:.3f} ms) "
+            f"| `G.SUBGRAPH` Full (3 seeds, d=2, max {gr.get('subgraph_bound', 50)}n/100e) | **{gs['qps']:,.1f}** ({gs['p50_ms']:.3f} / {gs['p99_ms']:.3f} ms) "
             f"| {ls['qps']:,.1f} ({ls['p99_ms']:.3f} ms) | **{sp:.2f}×** |"
         )
         if gc:
             spc = gc["qps"] / ls["qps"] if ls["qps"] > 0 else 0.0
             md.append(
-                f"| `G.SUBGRAPH COMPACT` (3 seeds, d=2, max 50n/100e) | **{gc['qps']:,.1f}** ({gc['p50_ms']:.3f} / {gc['p99_ms']:.3f} ms) "
+                f"| `G.SUBGRAPH COMPACT` (3 seeds, d=2, max {gr.get('subgraph_bound', 50)}n/100e) | **{gc['qps']:,.1f}** ({gc['p50_ms']:.3f} / {gc['p99_ms']:.3f} ms) "
                 f"| {ls['qps']:,.1f} ({ls['p99_ms']:.3f} ms) | **{spc:.2f}×** |"
             )
         gm = gr.get("memory", {})

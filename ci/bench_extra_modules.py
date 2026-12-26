@@ -1056,6 +1056,47 @@ def run_graph_suite(r, measure_ops, get_mem_mb, quick: bool) -> dict[str, Any]:
             raise ValueError(f"Unexpected current out-degree or parallel edges for n{i}")
         current.append(targets)
 
+    # Both implementations stay loaded, so the same queries can be checked
+    # against each other before collecting any traversal timings.
+    sha_sub = r.script_load(LUA_GRAPH_SUBGRAPH_D2)
+    base_lua_mem = get_mem_mb(r)
+    pipe = r.pipeline(transaction=False)
+    for i, targets in enumerate(current):
+        pipe.sadd(f"ng:adj:n{i}", *sorted(targets))
+    pipe.execute()
+    for i in range(n_nodes):
+        pipe.smembers(f"ng:adj:n{i}")
+    for i, targets in enumerate(pipe.execute()):
+        if targets != current[i]:
+            raise ValueError(f"Graph and Lua have different neighbors for n{i}")
+    lua_graph_mem_mb = round(get_mem_mb(r)["used_mb"] - base_lua_mem["used_mb"], 3)
+
+    # With 3 seeds, fanout 5 and depth 2, a traversal visits at most 93 nodes
+    # and 90 edges. Avoid order-dependent truncation of unordered Lua sets.
+    seeds = [(f"n{i}", f"n{(i + 7) % n_nodes}", f"n{(i + 19) % n_nodes}") for i in range(n_ops)]
+    bound = 100
+
+    def subgraph(i: int, *options: str):
+        return r.execute_command(
+            "G.SUBGRAPH", "kg:b", "SEEDS", 3, *seeds[i], "DEPTH", 2, "DIR", "OUT",
+            "MAX_NODES", bound, "MAX_EDGES", bound, *options,
+        )
+
+    def lua_subgraph(i: int):
+        return r.evalsha(sha_sub, 0, "ng:adj:", bound, bound, *seeds[i])
+
+    for i in range(n_ops):
+        nodes, edges = lua_subgraph(i)
+        expected = sorted(nodes), sorted(tuple(edge) for edge in edges)
+        compact = _parse_kv(subgraph(i, "COMPACT"))
+        full = _parse_kv(subgraph(i))
+        pairs = sorted((src, dst) for src, dst, _ in compact["edges"])
+        expanded = sorted((edge["src"], edge["dst"]) for edge in map(_parse_kv, full["edges"]))
+        if compact["truncated"] or full["truncated"]:
+            raise ValueError(f"Unexpected subgraph truncation for {seeds[i]}")
+        if (sorted(compact["nodes"]), pairs) != expected or (sorted(full["nodes"]), expanded) != expected:
+            raise ValueError(f"Graph and Lua have different two-hop results for {seeds[i]}")
+
     # 4. Query benchmarks: G.NEIGHBORS, G.SUBGRAPH, G.SHORTESTPATH, G.PPR
     nbr_cur = measure_ops(
         lambda i: r.execute_command("G.NEIGHBORS", "kg:b", f"n{i % n_nodes}", "DIR", "OUT"),
@@ -1067,24 +1108,9 @@ def run_graph_suite(r, measure_ops, get_mem_mb, quick: bool) -> dict[str, Any]:
         n_ops,
         warmup=30,
     )
-    sub_d2 = measure_ops(
-        lambda i: r.execute_command(
-            "G.SUBGRAPH", "kg:b", "SEEDS", "3",
-            f"n{i % n_nodes}", f"n{(i + 7) % n_nodes}", f"n{(i + 19) % n_nodes}",
-            "DEPTH", "2", "DIR", "OUT", "MAX_NODES", "50", "MAX_EDGES", "100",
-        ),
-        n_ops,
-        warmup=30,
-    )
-    sub_d2_compact = measure_ops(
-        lambda i: r.execute_command(
-            "G.SUBGRAPH", "kg:b", "SEEDS", "3",
-            f"n{i % n_nodes}", f"n{(i + 7) % n_nodes}", f"n{(i + 19) % n_nodes}",
-            "DEPTH", "2", "DIR", "OUT", "MAX_NODES", "50", "MAX_EDGES", "100", "COMPACT",
-        ),
-        n_ops,
-        warmup=30,
-    )
+    sub_d2 = measure_ops(subgraph, n_ops, warmup=30)
+    sub_d2_compact = measure_ops(lambda i: subgraph(i, "COMPACT"), n_ops, warmup=30)
+    lua_sub_d2 = measure_ops(lua_subgraph, n_ops, warmup=30)
     sp_bfs = measure_ops(
         lambda i: r.execute_command(
             "G.SHORTESTPATH", "kg:b", f"n{i % n_nodes}", f"n{(i * 31 + 5) % n_nodes}", "DIR", "OUT", "MAX_DEPTH", "4",
@@ -1119,35 +1145,13 @@ def run_graph_suite(r, measure_ops, get_mem_mb, quick: bool) -> dict[str, Any]:
         warmup=20,
     )
 
-    # 5. Native Set + Lua 2-hop Subgraph baseline (same topology, without temporal/properties)
-    r.execute_command("FLUSHALL", "SYNC")
-    sha_sub = r.script_load(LUA_GRAPH_SUBGRAPH_D2)
-    base_lua_mem = get_mem_mb(r)
-    pipe = r.pipeline(transaction=False)
-    for i, targets in enumerate(current):
-        pipe.sadd(f"ng:adj:n{i}", *sorted(targets))
-    pipe.execute()
-    for i in range(n_nodes):
-        pipe.smembers(f"ng:adj:n{i}")
-    for i, targets in enumerate(pipe.execute()):
-        if targets != current[i]:
-            raise ValueError(f"Graph and Lua have different neighbors for n{i}")
-    lua_graph_mem_mb = round(get_mem_mb(r)["used_mb"] - base_lua_mem["used_mb"], 3)
-
-    lua_sub_d2 = measure_ops(
-        lambda i: r.evalsha(
-            sha_sub, 0, "ng:adj:", "50", "100",
-            f"n{i % n_nodes}", f"n{(i + 7) % n_nodes}", f"n{(i + 19) % n_nodes}",
-        ),
-        n_ops,
-        warmup=30,
-    )
-
     return {
         "n_nodes": n_nodes,
         "n_edges": n_edges,
         "superseded_edges": n_sup,
         "verified_adjacency_sets": len(current),
+        "verified_traversals": n_ops,
+        "subgraph_bound": bound,
         "node_set": node_set,
         "edge_add": edge_add,
         "edge_supersede": edge_supersede,

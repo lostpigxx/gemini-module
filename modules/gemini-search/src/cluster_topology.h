@@ -49,7 +49,6 @@ struct ShardNodeInfo {
 
 struct ClusterTopology {
   uint64_t version = 0;
-  int64_t refreshed_ms = 0;
   std::string my_node_id;
   int my_redis_port = 0;
   int my_rpc_port = 0;

@@ -769,7 +769,6 @@ void ClusterManager::RefreshTopology(ValkeyModuleCtx* ctx) {
 
   uint64_t new_ver = topology_version_.fetch_add(1, std::memory_order_acq_rel) + 1;
   topo->version = new_ver;
-  topo->refreshed_ms = ClusterNowMs();
   size_t effective_masters =
       (topo->has_slot_map && slot_owning_masters > 0) ? slot_owning_masters : topo->masters.size();
   master_count_.store(effective_masters, std::memory_order_release);
