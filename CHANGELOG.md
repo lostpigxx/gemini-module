@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Search shard reads (Phase 89)
+
+- FT.SEARCH, FT.HYBRID and FT.AGGREGATE now share slot ownership and index readiness checks. Migration tests verify that all three report pending SKIPINITIALSCAN membership on local and remote shards and resume serving results after synchronization.
+
 ### Async FT.SEARCH replies (Phase 88)
 
 - Share RESP2 and RESP3 reply encoding for asynchronous KNN and regular searches. Keep a shared count-only fast path for synchronous and asynchronous queries. Verify counts, errors, binary and missing payloads, projected fields, scores and sort keys with actual executor submissions.

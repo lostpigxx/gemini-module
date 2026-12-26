@@ -3,6 +3,7 @@
 #include "cluster_merger.h"
 #include "cluster_topology.h"
 #include "search_internal.h"
+#include "search_shard_read.h"
 #include "hybrid_fusion.h"
 #include "query_parser.h"
 #include "stemmer.h"
@@ -2542,36 +2543,9 @@ gemini_search::RpcSearchPhase1Response ExecuteLocalSearchPhase1(
     const gemini_search::RpcSearchPhase1Request& req) {
   gemini_search::RpcSearchPhase1Response resp;
 
-  if (!req.assigned_slots.empty() &&
-      !gemini_search::ClusterManager::Instance().VerifyLocalOwnsSlotsWithRefresh(req.assigned_slots)) {
-    resp.ok = true;
-    resp.slot_moved = true;
-    return resp;
-  }
-
-  auto entry_ptr = GetIndexEntryShared(req.index_name);
-  if (!entry_ptr) {
-    resp.ok = false;
-    resp.error_msg = "ERR index not found";
-    return resp;
-  }
-  if (entry_ptr->spec.skip_initial_scan &&
-      IsIndexSkipSyncPendingForSlots(entry_ptr->spec.name, entry_ptr->spec.instance_id,
-                                     req.assigned_slots)) {
-    resp.ok = false;
-    resp.error_msg = "ERR SKIPINITIALSCAN index membership sync pending after slot migration";
-    return resp;
-  }
-
-  const auto& entry = *entry_ptr;
-  TouchIndex(entry);
-  std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-  if (!req.assigned_slots.empty() &&
-      !gemini_search::ClusterManager::Instance().FastLocalOwnsSlots(req.assigned_slots)) {
-    resp.ok = true;
-    resp.slot_moved = true;
-    return resp;
-  }
+  const ShardIndexRead read(req, resp);
+  if (!read) return resp;
+  const auto& entry = *read;
 
   std::unordered_map<std::string, std::string> params;
   params.reserve(req.params.size());
@@ -2776,36 +2750,9 @@ gemini_search::RpcHybridPhase1Response ExecuteLocalHybridPhase1(
     const gemini_search::RpcHybridPhase1Request& req) {
   gemini_search::RpcHybridPhase1Response resp;
 
-  if (!req.assigned_slots.empty() &&
-      !gemini_search::ClusterManager::Instance().VerifyLocalOwnsSlotsWithRefresh(req.assigned_slots)) {
-    resp.ok = true;
-    resp.slot_moved = true;
-    return resp;
-  }
-
-  auto entry_ptr = GetIndexEntryShared(req.index_name);
-  if (!entry_ptr) {
-    resp.ok = false;
-    resp.error_msg = "ERR index not found";
-    return resp;
-  }
-  if (entry_ptr->spec.skip_initial_scan &&
-      IsIndexSkipSyncPendingForSlots(entry_ptr->spec.name, entry_ptr->spec.instance_id,
-                                     req.assigned_slots)) {
-    resp.ok = false;
-    resp.error_msg = "ERR SKIPINITIALSCAN index membership sync pending after slot migration";
-    return resp;
-  }
-
-  const auto& entry = *entry_ptr;
-  TouchIndex(entry);
-  std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-  if (!req.assigned_slots.empty() &&
-      !gemini_search::ClusterManager::Instance().FastLocalOwnsSlots(req.assigned_slots)) {
-    resp.ok = true;
-    resp.slot_moved = true;
-    return resp;
-  }
+  const ShardIndexRead read(req, resp);
+  if (!read) return resp;
+  const auto& entry = *read;
 
   std::unordered_map<std::string, std::string> params;
   params.reserve(req.params.size());
