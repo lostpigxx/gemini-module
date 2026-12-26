@@ -1989,7 +1989,7 @@ def test_search_cluster_phase71(
 
 def test_search_cluster_pq(rc: redis.RedisCluster, nodes: list[redis.Redis]) -> None:
     """Verify PQ (PQ4/PQ8 + PQ_ROTATE) DDL 2PC, per-shard async training, and scatter-gather KNN."""
-    print("\n--- Search Cluster PQ (Phase 89): DDL 2PC, Async Training & Scatter-Gather KNN ---")
+    print("\n--- Search Cluster PQ (Phase 90): DDL 2PC, Async Training & Scatter-Gather KNN ---")
     import struct
 
     dim = 64

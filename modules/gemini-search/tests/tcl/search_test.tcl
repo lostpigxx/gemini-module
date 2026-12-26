@@ -5859,12 +5859,12 @@ test_assert "Valkey 9.1 Hash field expiration (HPEXPIRE and HSETEX) updates ON H
 }
 
 # ============================================================
-# Phase 89: Product Quantization (PQ4 / PQ8 + Orthogonal Rotation)
+# Phase 90: Product Quantization (PQ4 / PQ8 + Orthogonal Rotation)
 # ============================================================
 
-puts "\n=== Phase 89: Product Quantization (PQ4 / PQ8) ==="
+puts "\n=== Phase 90: Product Quantization (PQ4 / PQ8) ==="
 
-test_assert "Phase 89: PQ parameter validation, async training, sync/async parity, RERANK, HYBRID, RDB" {
+test_assert "Phase 90: PQ parameter validation, async training, sync/async parity, RERANK, HYBRID, RDB" {
   # 1. Parameter validation
   set e1 [catch {r FT.CREATE p84_bad1 SCHEMA v VECTOR FLAT DIM 64 DISTANCE_METRIC L2 QUANTIZATION PQ PQ_M 7}]
   set e2 [catch {r FT.CREATE p84_bad2 SCHEMA v VECTOR FLAT DIM 64 DISTANCE_METRIC L2 QUANTIZATION PQ PQ_NBITS 6}]
@@ -5985,7 +5985,7 @@ test_assert "Phase 89: PQ parameter validation, async training, sync/async parit
   r FT.DROPINDEX p84_hnsw_pq4_nr DD
 }
 
-test_assert "Phase 89: VECTOR attr-count guard, out-of-order PQ opts, IP+FP16 continuity, ScanExistingKeys" {
+test_assert "Phase 90: VECTOR attr-count guard, out-of-order PQ opts, IP+FP16 continuity, ScanExistingKeys" {
   # 1. Explicit attr count miscount or unknown attr inside attr_count must fail
   set em1 [catch {r FT.CREATE p84_mis1 SCHEMA v VECTOR FLAT 5 TYPE FLOAT32 DIM 32 DISTANCE_METRIC L2}]
   set em2 [catch {r FT.CREATE p84_mis2 SCHEMA v VECTOR FLAT 6 TYPE FLOAT32 DIM 32 BOGUS 1}]

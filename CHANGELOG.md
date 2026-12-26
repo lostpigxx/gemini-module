@@ -6,7 +6,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
-### `gemini-search` Product Quantization (`QUANTIZATION PQ`, Phase 89)
+### `gemini-search` Product Quantization (`QUANTIZATION PQ`, Phase 90)
 
 - **64×–128× High-Dimensional Vector Compression (`PQ4` & `PQ8`)**: Implemented clean-room Product Quantization in a standalone zero-Valkey-dependency module (`pq_quantizer.h/.cc`) supporting both `PQ_NBITS 8` ($K=256$) and `PQ_NBITS 4` ($K=16$) across `L2`, `COSINE` (with 2-byte FP16 `inv_hat_norm` reconstruction-norm correction and exact zero-vector semantics), and `IP`, plus full `RERANK NONE|FP16|SQ8` and `OVERSAMPLE` integration on both `FLAT` and `HNSW`.
 - **Zero-Padding Orthogonal Variance Balancing (`PQ_ROTATE ON|OFF`, default `ON`)**: Added a deterministic 3-round permuted dyadic-block FWHT transform strictly isometric for every dimension $D \ge 1$ with zero dimension padding, eliminating Matryoshka/anisotropic subspace variance skew while keeping exact 64× (768d → 48 B, 1536d → 96 B) and 128× (768d → 24 B) code sizes.
@@ -15,6 +15,10 @@ All notable changes to `gemini-module` are documented in this file.
   - `HnswIndex::Add` reuses the single query ADC LUT build to simultaneously encode the inserted vector (halving write cost), and `SelectNeighbors` uses on-the-fly $O(D)$ symmetric centroid distance with zero permanent SDC table memory.
 - **Non-Blocking Deterministic Async Training Lifecycle**: Automatic Snapshot-at-N background training on `SearchExecutor` (sorted by `doc_id` with fixed-seed k-means++ for Master/Replica bit-exact codebook parity), 20ms main-thread commit timer, `write_seq` overwrite-race protection and global monotonic `train_epoch_` / `IndexEntry::generation` guards, and zero-rebuild reuse of warmup FP32 HNSW graph topology.
 - **Persistence, Cluster & Observability**: Upgraded `HnswIndex` graph serialization to v3 (persisting PQ params, codebook, and codes or warmup FP32 vectors), `IndexSpec` binary codec to v2, and Search AUX to v8 (also persisting trained `FLAT PQ` codebooks for zero-retrain RDB reload); exposed `pq_m`/`pq_nbits`/`pq_train_size`/`pq_rotate`/`pq_state` and accurate `MemoryBytes()` in `FT.INFO`, verified end-to-end across sync/async `FT.SEARCH`/`FT.HYBRID`/`FT.AGGREGATE`, RDB reload, ASan+UBSan, and 3-node Cluster 2PC DDL & scatter-gather KNN.
+
+### Search shard reads (Phase 89)
+
+- FT.SEARCH, FT.HYBRID and FT.AGGREGATE now share slot ownership and index readiness checks. Migration tests verify that all three report pending SKIPINITIALSCAN membership on local and remote shards and resume serving results after synchronization.
 
 ### Async FT.SEARCH replies (Phase 88)
 
@@ -65,6 +69,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### CI and releases
 
+- AI contributors now use a separate Git worktree and branch for each task by default.
 - CRDT MQ soak tests drain local writes before replica promotion and AOF restart. They fail on replication timeout or worker failure and still require exact counter sums at all three sites.
 
 - Added shared AI development guidelines and a maintainability check for C++ and Rust. CI warns about function length and duplicate blocks formed solely by deletions. It blocks regressions in complexity, new copies and private header dependencies relative to the target branch. Unambiguous parameter renames retain their baseline. Search integration tests now verify numeric filter boundaries on both synchronous and asynchronous paths.
