@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Compare production code with a Git tree. See doc/maintainability.md."""
+import argparse
+import io
+import os
+import posixpath
+import re
+import statistics
+import subprocess
+import sys
+import zipfile
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from itertools import combinations
+from pathlib import Path
+
+import lizard
+
+LIMITS = {"nloc": 150, "cyclomatic_complexity": 25}
+BLOCK_LINES = 15
+MIN_TOKENS = 60
+SOURCES = re.compile(r"(?:(?:modules|tools)/[^/]+/src/|include/(?!third_party/)).+\.(?:cc|cpp|cxx|h|hpp|rs)$")
+INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)[">]')
+
+
+def component(path):
+    root, name, *_ = path.split("/")
+    return "include" if root == "include" else name
+
+
+def code_lines(path, text):
+    """Retain tokens (including literals) and source coordinates, ignoring layout and comments."""
+    reader = lizard.get_reader_for(path)
+    number = 1
+    line = []
+    for token in reader.generate_tokens(text):
+        if not token.isspace() and reader.get_comment_from_token(token) is None:
+            line.append(token)
+        if "\n" in token:
+            if line:
+                yield number, tuple(line)
+                line = []
+            number += token.count("\n")
+    if line:
+        yield number, tuple(line)
+
+
+@dataclass
+class Scan:
+    functions: dict = field(default_factory=dict)
+    blocks: dict = field(default_factory=lambda: defaultdict(list))
+    imports: dict = field(default_factory=dict)
+
+    def add(self, path, text):
+        if "GENERATED CODE" in text or "#lizard forgive" in text:
+            raise ValueError(f"{path}: remove Lizard suppression markers")
+        info = lizard.analyze_file.analyze_source_code(path, text)
+        occurrences = Counter()
+        for fn in info.function_list:
+            occurrences[fn.long_name] += 1
+            self.functions[path, fn.long_name, occurrences[fn.long_name]] = fn
+
+        lines = list(code_lines(path, text))
+        for i in range(len(lines) - BLOCK_LINES + 1):
+            block = tuple(tokens for _, tokens in lines[i:i + BLOCK_LINES])
+            if sum(map(len, block)) < MIN_TOKENS:
+                continue
+            locations = self.blocks[block]
+            start = lines[i][0]
+            if not locations or locations[-1][0] != path or locations[-1][2] < start:
+                locations.append((path, start, lines[i + BLOCK_LINES - 1][0]))
+
+        for number, tokens in lines:
+            match = INCLUDE.match(tokens[0])
+            if not match:
+                continue
+            header = match[1]
+            if header.startswith("."):
+                header = posixpath.join(posixpath.dirname(path), header)
+            target = posixpath.normpath(header)
+            if target.startswith("modules/") and component(target) != component(path):
+                self.imports[path, target] = number
+
+
+def scan(files):
+    result = Scan()
+    for path, source in sorted(files.items()):
+        result.add(path, source.decode("utf-8"))
+    if not result.functions:
+        raise ValueError("no production functions found, check the source selection")
+    return result
+
+
+def exact_moves(base, current):
+    # Match each deletion only once. A second copy gets no inherited allowance.
+    removed = defaultdict(list)
+    for path in sorted(base.keys() - current.keys()):
+        removed[base[path]].append(path)
+    return {p: removed[current[p]].pop() for p in sorted(current.keys() - base.keys()) if removed.get(current[p])}
+
+
+def regressions(before, after, changed, moves):
+    for (path, signature, index), fn in after.functions.items():
+        old = before.functions.get((moves.get(path, path), signature, index))
+        for metric, limit in LIMITS.items():
+            previous = getattr(old, metric, 0)
+            value = getattr(fn, metric)
+            if value > max(limit, previous):
+                yield (fn.filename, fn.start_line,
+                       f"{fn.name} {metric} {previous if old else 'new'} -> {value} (limit {limit})")
+
+    for (path, target), line in after.imports.items():
+        if (path, target) not in before.imports:
+            yield path, line, f"new dependency on private module header {target}"
+
+    # Compare each block independently. Removing an unrelated clone cannot pay for a new one.
+    last = {}
+    for block, locations in after.blocks.items():
+        if len(locations) <= max(1, len(before.blocks.get(block, ()))):
+            continue
+        path, start, end = next(loc for loc in locations if loc[0] in changed)
+        if start > last.get(path, -1) + 1:
+            other = next(loc for loc in locations if loc[:2] != (path, start))
+            yield path, start, f"duplicate block also at {other[0]}:{other[1]} ({len(locations)} copies)"
+        last[path] = end
+
+
+def summary(result):
+    rows = defaultdict(Counter)
+    for fn in result.functions.values():
+        row = rows[component(fn.filename)]
+        row["functions"] += 1
+        for metric, limit in LIMITS.items():
+            row[metric] += getattr(fn, metric) > limit
+    yield f"| Component | Functions | NLOC > {LIMITS['nloc']} | CCN > {LIMITS['cyclomatic_complexity']} |"
+    yield "| --- | ---: | ---: | ---: |"
+    for name, row in sorted(rows.items()) + [("Total", sum(rows.values(), Counter()))]:
+        yield f"| {name} | {row['functions']} | {row['nloc']} | {row['cyclomatic_complexity']} |"
+    yield ""
+    duplicate_count = sum(len(locations) > 1 for locations in result.blocks.values())
+    yield f"Repeated {BLOCK_LINES}-line windows: {duplicate_count}. Cross-module includes: {len(result.imports)}."
+    yield ""
+    yield "### Highest complexity (advisory)"
+    for fn in sorted(result.functions.values(), key=lambda f: -f.cyclomatic_complexity)[:5]:
+        yield f"- `{fn.filename}:{fn.start_line}` {fn.name} (CCN {fn.cyclomatic_complexity}, NLOC {fn.nloc})"
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def tree(revision):
+    roots = git("ls-tree", "--name-only", revision, "--", "modules", "include", "tools").decode().splitlines()
+    if not roots:
+        raise ValueError(f"{revision}: missing production source directories")
+    with zipfile.ZipFile(io.BytesIO(git("archive", "--format=zip", revision, *roots))) as archive:
+        return {name: archive.read(name) for name in archive.namelist() if SOURCES.fullmatch(name)}
+
+
+def worktree():
+    names = git("ls-files", "-co", "--exclude-standard", "-z", "--", "modules", "include", "tools")
+    sources = {}
+    for name in names.decode().split("\0"):
+        if not SOURCES.fullmatch(name):
+            continue
+        path = Path(name)
+        if path.is_symlink():
+            raise ValueError(f"expected regular source file: {name}")
+        if path.is_file():
+            sources[name] = path.read_bytes()
+    return sources
+
+
+def history(revision):
+    raw = git("log", "--no-merges", "--no-renames", "--format=%x00%s", "--name-only",
+              revision, "--", "modules/*/src/*", "tools/*/src/*", "include").decode()
+    commits = []
+    for entry in raw.split("\0"):
+        if not entry:
+            continue
+        subject, *paths = entry.splitlines()
+        files = sorted({p for p in paths if SOURCES.fullmatch(p)})
+        if files:
+            commits.append((subject.lower().startswith("fix"), files))
+        if len(commits) == 200:
+            break
+    return commits
+
+
+def hotspots(commits, changed):
+    yield "### Change history (advisory)"
+    for label, group in (("Latest", commits[:100]), ("Previous", commits[100:])):
+        if group:
+            single = sum(len({component(p) for p in paths}) == 1 for _, paths in group)
+            size = statistics.median(len(paths) for _, paths in group)
+            yield f"- {label} {len(group)} commits: {single} in one component, median {size:g} files."
+    touches, fixes, pairs = Counter(), Counter(), Counter()
+    for fix, paths in commits[:100]:
+        touches.update(paths)
+        if fix:
+            fixes.update(paths)
+        pairs.update(combinations(paths, 2))
+    for path in sorted(changed, key=lambda p: (-touches[p], p))[:10]:
+        yield f"- Changed: `{path}` ({touches[path]} prior touches, {fixes[path]} fix subjects)."
+    for (a, b), count in pairs.most_common(3):
+        yield f"- Changed together {count} times: `{a}` and `{b}`."
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--base", help="compare the current checkout with this commit")
+    mode.add_argument("--snapshot", help="report a single commit without comparing")
+    args = parser.parse_args()
+    os.chdir(Path(__file__).resolve().parents[1])
+    ref = args.base if args.base is not None else args.snapshot
+    if not ref:
+        parser.error("a valid Git revision is required")
+    revision = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+    base = tree(revision)
+    before = scan(base)
+    if args.snapshot:
+        print("\n".join(summary(before)))
+        return 0
+
+    current = worktree()
+    changed = {p for p in base.keys() | current.keys() if base.get(p) != current.get(p)}
+    after = scan(current) if changed else before
+    failures = list(regressions(before, after, changed, exact_moves(base, current)))
+    report = [f"## Maintainability vs `{revision[:12]}`", "",
+              f"{len(changed)} production files changed, {len(failures)} regressions.", "",
+              *summary(after), "", *hotspots(history(revision), changed)]
+    for path, line, reason in failures:
+        print(f"{path}:{line}: {reason}", file=sys.stderr)
+    if failures:
+        report.extend(["", "### Regressions", ""])
+        report.extend(f"- `{p}:{n}` {reason}" for p, n, reason in failures[:30])
+    print("\n".join(report))
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"Maintainability scan failed: {exc}")

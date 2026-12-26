@@ -20,6 +20,34 @@ env:
   CCACHE_COMPRESS: "1"
 
 jobs:
+  maintainability:
+    name: Maintainability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned metrics tool and test the gate
+        run: |
+          python3 -m pip install --only-binary=:all: --require-hashes \
+            --target "$RUNNER_TEMP/metrics" -r ci/maintainability-requirements.txt
+          PYTHONPATH="$RUNNER_TEMP/metrics" python3 ci/maintainability_test.py
+
+      - name: Compare production sources with the target branch
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -eo pipefail
+          export PYTHONPATH="$RUNNER_TEMP/metrics"
+          if [[ "$GITHUB_REF" == refs/tags/* || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python3 ci/maintainability.py --snapshot HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            python3 ci/maintainability.py --base "$BASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
   # ── Linux Valkey 9.1.1 (GCC 14): C++ GTest (Normal + ASan + TSan + Hardening) ───
   linux-valkey9-gtest:
     env:
