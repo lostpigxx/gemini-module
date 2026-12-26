@@ -41,7 +41,7 @@ modules/gemini-search/
     stemmer.h/.cc            # 多语言词干提取（英/法/德/西）
     phonetic.h/.cc           # Double Metaphone 音似编码
     vector_index.h/.cc       # VECTOR FLAT 暴力 KNN（L2/COSINE/IP、NEON/AVX2 SIMD、FP16/BF16/SQ8/BQ/RaBitQ/PQ4 FastScan & PQ8）
-    pq_quantizer.h/.cc       # Product Quantization（PQ4/PQ8 64×–128× 压缩、零填充 3 轮二进块 FWHT、确定性 k-means++、16×16 转置 FastScan SIMD）
+    pq_quantizer.h/.cc       # Product Quantization（PQ4/PQ8 码字、无需补齐维度的 3 轮分块 FWHT、确定性 k-means++、16×16 转置 FastScan SIMD）
     hnsw_index.h/.cc         # VECTOR HNSW（扁平化 Layer 0、图块 v3 直接 RDB 序列化、BQ/RaBitQ/PQ 两阶段重排、自适应 Filtered HNSW）
     hybrid_fusion.h/.cc      # FT.HYBRID 多路融合（RRF / LINEAR）
     search_executor.h/.cc    # 异步查询线程池（配合 RedisModule_BlockClient 非阻塞卸载及远端分片只读执行）
@@ -87,6 +87,12 @@ modules/gemini-search/
 - **评分与返回增强（Phase 34）**：支持 `SCORER`（`BM25`/`TFIDF`/`TFIDF.DOCNORM`/`DISMAX`/`DOCSCORE`）+ 字段 `WEIGHT` 权重、`EXPLAINSCORE`、`RETURN n field AS alias`、`WITHSORTKEYS`。
 - **多语言词干与通配符（Phase 35）**：支持英文/法文/德文/西班牙文词干（`LANGUAGE english|french|german|spanish`），以及后缀（`*suffix`）、中缀（`*infix*`）通配检索与 `WITHSUFFIXTRIE`。
 - **RESP2 / RESP3**：全部命令使用 `ValkeyModule_ReplyWith*` 回复，Valkey 9.1 自动完成 RESP2/RESP3 编码。
+
+### 3.1 PQ 向量评分
+
+`ResolvePqM` 和 `ResolvePqTrainSize` 统一解析默认参数。每个分片在本地训练码本，`FT.INFO` 的 `pq_state` 只反映被查询节点的状态。预热和训练期间使用 FP32，码本生效后按子空间编码。每条向量的码字大小为 `ceil(PQ_M × PQ_NBITS / 8)` 字节，余弦距离另存 2 字节的重构向量范数倒数。码本、图、文档 ID 和可选的精排副本另计。
+
+FLAT 的 PQ4 批量扫描只在误差范围足以排除候选时跳过浮点查表。候选截断和结果排序均按距离升序，同分按文档 ID 升序。指定 `RERANK` 时，KNN 对保留的候选精排，`VECTOR_RANGE` 按精排距离判断半径边界。HNSW 仍使用近似图搜索选择 KNN 候选。
 
 ---
 
@@ -189,7 +195,7 @@ modules/gemini-search/
 | **v1.0 (P59–P61)** | RDB `encver 13`（BQ/`DICT`/`LANGUAGE_FIELD` 闭环）、`mem_usage2`、RDB 逐字节模糊测试、HNSW 零分配 `GreedySearchLayer` + BQ 预量化 + WAND 接入 `FT.SEARCH`、`ON JSON` 多值数组通配索引 |
 | **v1.1 (P62–P65)** | **P62**：HNSW 图结构直接 RDB 序列化（`encver 14`，2k×768d 加载提速 ~550×）；**P63**：BQ 两阶段检索（`RERANK FP16/SQ8` + `OVERSAMPLE`，`encver 15`）；**P64**：`FT.CREATE` 后台增量异步建索引及 `redis-py` SDK 兼容闭环；**P65**：按过滤选择度自适应切换的 Filtered HNSW |
 | **v2.0 (P66–P72)** | **Redis Cluster 分布式 Scatter-Gather 全栈闭环**：**P66** 拓扑自动发现与二进制 RPC；**P67** 两阶段 DDL 广播/回滚、`aux_save2` v2 与自动 SchemaSync；**P68** `FT.SEARCH` Query-Then-Fetch + $M$-way 归并；**P69** `FT.HYBRID` 全局融合、2-Phase BM25 DFS 与辅助命令集群化；**P70** `FT.AGGREGATE` 全 12 Reducer Map-Reduce 与跨节点 `FT.CURSOR`；**P71** 在线 `MIGRATE` 一致性、6 节点主从 Failover、`ON_TIMEOUT FAIL/RETURN` 与 `CLUSTER_AUTH_TOKEN`/白名单/限流加固；**P72** 集群 Soak、1N vs 3N 性能基线与文档收口 |
-| **v2.1 (P82–P90)** | **千万级高维向量压缩与扁平化 HNSW**：**P82** `QUANTIZATION RABITQ`（零训练 1-bit + FWHT）；**P83** HNSW Layer 0 扁平化连续邻接表；**P90** **Product Quantization (`QUANTIZATION PQ`)**：一次性落地 `PQ_NBITS 4|8`（64×–128× 压缩）、默认开启的零填充 3 轮二进块置换 FWHT 方差均衡（`PQ_ROTATE ON|OFF`）、`FLAT` 16×16 寄存器转置 NEON `vqtbl1q_u8`/AVX2 `pshufb` FastScan SIMD、`HNSW` 写入 LUT 复用与按需 SDC、纯自动 Snapshot-at-N 无阻塞异步训练（`write_seq` 写覆盖竞态防护 + 主从 bit-exact 确定性）、HNSW v3 / AUX v8 / `IndexSpec` v2 持久化与 Cluster 闭环（注：Cluster 模式下 `FT.INFO` 的 `pq_state` 反映当前 Coordinator 分片的本地训练状态） |
+| **v2.1 (P82–P90)** | **P82** 引入免训练的 `QUANTIZATION RABITQ`，**P83** 将 HNSW 第 0 层邻接表改为连续存储，**P90** 为 FLAT 和 HNSW 增加 `QUANTIZATION PQ`、异步训练和码本持久化。 |
 
 ### 9.2 单机 `search_bench` 实测基线（Apple Silicon ARM64 NEON）
 
@@ -198,8 +204,8 @@ modules/gemini-search/
 | `FlatVector FP32 Cosine KNN-10 (5k × 768d)` | `550.96 us/op` | NEON SIMD FP32 基线 |
 | `FlatVector SQ8 Cosine KNN-10 (5k × 768d)` | `615.97 us/op` | 4× 内存压缩，NEON 动态反量化 |
 | `FlatVector BQ Hamming KNN-10 (5k × 768d)` | **`19.57 us/op`** | **32× 内存压缩，较 FP32 提速 ~28×** |
-| `FlatVector PQ8 64x / PQ4 64x FastScan (5k × 768d, Linux ARM64)` | **`63.55 / 27.36 us/op`** | **64× 压缩（PQ4 FastScan 较 FP32 提速 21.5×、快于 1-bit BQ 42.07 us/op）；5k 内存 24.6 MB → 1.2 MB (PQ8) / 463 KB (PQ4)** |
-| `HnswIndex PQ8 64x / PQ4 64x (2k × 768d, Linux ARM64)` | **`29.12 / 36.35 us/op`** | **64× 压缩 + 单 Cache Line 码字遍历（可选 `RERANK FP16/SQ8`）** |
+| `FlatVector PQ8 / PQ4 FastScan (5k × 768d, Linux ARM64)` | `70.99 / 34.91 us/op` | COSINE KNN-10，PQ4 先排除无法入围的候选，再用浮点查表评分。同次运行 FP32 为 593.80 us/op。 |
+| `HnswIndex PQ8 / PQ4 (2k × 768d, Linux ARM64)` | `30.38 / 36.61 us/op` | COSINE KNN-10，`EF_RUNTIME 40`。两组 PQ 基准均使用 1024 个训练样本、48 字节码字，关闭精排。 |
 | `FlatVector L2 KNN-10 (5k × 128d)` | `40.15 us/op` | NEON SIMD FP32 |
 | `HnswIndex L2 KNN-10 (2k × 128d)` | **`10.79 us/op`** | 线程安全零分配遍历 |
 | `HnswIndex Filtered 50% (2k × 128d)` | **`24.90 us/op`** | Phase 65 自适应 Filtered HNSW |

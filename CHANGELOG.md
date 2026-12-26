@@ -8,13 +8,9 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### `gemini-search` Product Quantization (`QUANTIZATION PQ`, Phase 90)
 
-- **64×–128× High-Dimensional Vector Compression (`PQ4` & `PQ8`)**: Implemented clean-room Product Quantization in a standalone zero-Valkey-dependency module (`pq_quantizer.h/.cc`) supporting both `PQ_NBITS 8` ($K=256$) and `PQ_NBITS 4` ($K=16$) across `L2`, `COSINE` (with 2-byte FP16 `inv_hat_norm` reconstruction-norm correction and exact zero-vector semantics), and `IP`, plus full `RERANK NONE|FP16|SQ8` and `OVERSAMPLE` integration on both `FLAT` and `HNSW`.
-- **Zero-Padding Orthogonal Variance Balancing (`PQ_ROTATE ON|OFF`, default `ON`)**: Added a deterministic 3-round permuted dyadic-block FWHT transform strictly isometric for every dimension $D \ge 1$ with zero dimension padding, eliminating Matryoshka/anisotropic subspace variance skew while keeping exact 64× (768d → 48 B, 1536d → 96 B) and 128× (768d → 24 B) code sizes.
-- **SIMD Acceleration & HNSW Write/Prune Optimizations**:
-  - Added ARM64 NEON & x86-64 runtime-dispatched AVX2/FMA 4-centroid LUT builders and row-major 16×16 register-transposed `PQ4` FastScan (`vqtbl1q_u8` / `_mm256_shuffle_epi8`) with bit-exact tail parity (`AdcDistanceQuantizedSingle`). On Linux ARM64 5k×768d Cosine, `FlatVector PQ4 64x FastScan` runs in **`27.36 us/op`** (21.5× faster than FP32 `589.49 us/op` and 1.54× faster than 1-bit BQ `42.07 us/op`, memory `24.6 MB → 463 KB`).
-  - `HnswIndex::Add` reuses the single query ADC LUT build to simultaneously encode the inserted vector (halving write cost), and `SelectNeighbors` uses on-the-fly $O(D)$ symmetric centroid distance with zero permanent SDC table memory.
-- **Non-Blocking Deterministic Async Training Lifecycle**: Automatic Snapshot-at-N background training on `SearchExecutor` (sorted by `doc_id` with fixed-seed k-means++ for Master/Replica bit-exact codebook parity), 20ms main-thread commit timer, `write_seq` overwrite-race protection and global monotonic `train_epoch_` / `IndexEntry::generation` guards, and zero-rebuild reuse of warmup FP32 HNSW graph topology.
-- **Persistence, Cluster & Observability**: Upgraded `HnswIndex` graph serialization to v3 (persisting PQ params, codebook, and codes or warmup FP32 vectors), `IndexSpec` binary codec to v2, and Search AUX to v8 (also persisting trained `FLAT PQ` codebooks for zero-retrain RDB reload); exposed `pq_m`/`pq_nbits`/`pq_train_size`/`pq_rotate`/`pq_state` and accurate `MemoryBytes()` in `FT.INFO`, verified end-to-end across sync/async `FT.SEARCH`/`FT.HYBRID`/`FT.AGGREGATE`, RDB reload, ASan+UBSan, and 3-node Cluster 2PC DDL & scatter-gather KNN.
+- Add `QUANTIZATION PQ` to FLAT and HNSW. Each shard trains its own codebook in the background. Use `PQ_NBITS 4|8`, `PQ_M`, `PQ_TRAIN_SIZE` and `PQ_ROTATE ON|OFF` to configure encoding. Inspect `pq_state` in `FT.INFO` to follow training.
+- Use PQ4 SIMD FastScan to prune FLAT candidates while retaining floating-point distances and stable document ID tie-breaking. Optional FP16 or SQ8 reranking applies to both KNN results and range thresholds.
+- Correct the inner product distance for FP16 reranking and fix rounding when a FLOAT16 mantissa carries into the exponent.
 
 ### Search shard reads (Phase 89)
 
