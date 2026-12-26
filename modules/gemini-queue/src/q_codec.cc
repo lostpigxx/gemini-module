@@ -70,55 +70,63 @@ void EncodeQueue(const QueueEngine& q, std::string* out) {
   w.WriteU32(static_cast<uint32_t>(dedups.size()));
 
   for (const JobRecord* j : jobs) {
-    w.WriteBytes(std::string_view(j->job_id.data(), j->job_id.size()));
-    w.WriteBytes(std::string_view(j->payload.data(), j->payload.size()));
-    w.WriteBytes(std::string_view(j->result.data(), j->result.size()));
-    w.WriteBytes(std::string_view(j->last_error.data(), j->last_error.size()));
-    w.WriteBytes(std::string_view(j->worker_id.data(), j->worker_id.size()));
-    w.WriteBytes(std::string_view(j->dedup_key.data(), j->dedup_key.size()));
+    w.WriteBytes(j->job_id.View());
+    w.WriteBytes(j->payload.View());
+    w.WriteBytes(j->ResultView());
+    w.WriteBytes(j->LastErrorView());
+    w.WriteBytes(j->WorkerIdView());
+    w.WriteBytes(j->DedupKeyView());
 
     w.WriteU8(static_cast<uint8_t>(j->state));
     w.WriteI32(j->priority);
     w.WriteU64(j->create_seq);
     w.WriteU64(j->ready_seq);
-    w.WriteU64(j->dlq_seq);
+    w.WriteU64(j->DlqSeq());
     w.WriteI64(j->created_at_ms);
     w.WriteI64(j->visible_at_ms);
     w.WriteI64(j->delay_ms);
-    w.WriteI64(j->completed_at_ms);
-    w.WriteI64(j->terminal_expire_at_ms);
+    w.WriteI64(j->CompletedAtMs());
+    w.WriteI64(j->TerminalExpireAtMs());
 
     w.WriteU32(j->attempts);
     w.WriteU32(j->max_attempts);
     w.WriteU8(static_cast<uint8_t>(j->backoff_type));
-    w.WriteI64(j->backoff_base_ms);
-    w.WriteI64(j->backoff_max_ms);
+    w.WriteI64(j->BackoffBaseMs());
+    w.WriteI64(j->BackoffMaxMs());
 
     w.WriteU64(j->lease_id);
     w.WriteI64(j->lease_ttl_ms);
     w.WriteI64(j->active_ttl_ms);
     w.WriteI64(j->lease_expire_at_ms);
 
-    w.WriteU32(j->pending_deps);
+    w.WriteU32(j->PendingDeps());
     w.WriteU8(static_cast<uint8_t>(j->on_dep_fail));
-    w.WriteU8(j->keep_completed ? 1 : 0);
-    w.WriteU8(j->has_lifecycle_dedup ? 1 : 0);
+    w.WriteU8(j->KeepCompleted() ? 1 : 0);
+    w.WriteU8(j->HasLifecycleDedup() ? 1 : 0);
 
     // Preserve exact user-specified DEPENDS_ON order across RDB/AOF/COPY/PSYNC so Q.GET deps is invariant
-    w.WriteU32(static_cast<uint32_t>(j->deps.size()));
-    for (const auto& d : j->deps) {
-      w.WriteBytes(std::string_view(d.data(), d.size()));
+    if (j->extra && !j->extra->deps.empty()) {
+      w.WriteU32(static_cast<uint32_t>(j->extra->deps.size()));
+      for (const auto& d : j->extra->deps) {
+        w.WriteBytes(d.View());
+      }
+    } else {
+      w.WriteU32(0);
     }
 
-    std::vector<std::string_view> sorted_unresolved;
-    sorted_unresolved.reserve(j->unresolved_deps.size());
-    for (const auto& d : j->unresolved_deps) {
-      sorted_unresolved.emplace_back(d.data(), d.size());
-    }
-    std::sort(sorted_unresolved.begin(), sorted_unresolved.end());
-    w.WriteU32(static_cast<uint32_t>(sorted_unresolved.size()));
-    for (std::string_view d : sorted_unresolved) {
-      w.WriteBytes(d);
+    if (j->extra && !j->extra->unresolved_deps.empty()) {
+      std::vector<std::string_view> sorted_unresolved;
+      sorted_unresolved.reserve(j->extra->unresolved_deps.size());
+      for (const auto& d : j->extra->unresolved_deps) {
+        sorted_unresolved.emplace_back(d.data(), d.size());
+      }
+      std::sort(sorted_unresolved.begin(), sorted_unresolved.end());
+      w.WriteU32(static_cast<uint32_t>(sorted_unresolved.size()));
+      for (std::string_view d : sorted_unresolved) {
+        w.WriteBytes(d);
+      }
+    } else {
+      w.WriteU32(0);
     }
   }
 
@@ -130,6 +138,111 @@ void EncodeQueue(const QueueEngine& q, std::string* out) {
     w.WriteBytes(std::string_view(kv.second->job_id.data(), kv.second->job_id.size()));
   }
 }
+
+namespace {
+
+// The wire format interleaves inline job fields with sparse metadata. Borrow
+// the strings until we know whether this job needs a JobExtra allocation.
+struct DecodedMetadata {
+  std::string_view result_sv, last_error_sv, worker_id_sv, dedup_key_sv;
+  uint64_t dlq_seq = 0;
+  int64_t completed_at_ms = 0, terminal_expire_at_ms = 0;
+  int64_t backoff_base_ms = 0, backoff_max_ms = kDefaultBackoffMaxMs;
+  uint32_t pending_deps = 0;
+
+  bool Empty() const {
+    return result_sv.empty() && last_error_sv.empty() && worker_id_sv.empty() && dedup_key_sv.empty() && dlq_seq == 0 &&
+           completed_at_ms == 0 && terminal_expire_at_ms == 0 && backoff_base_ms == 0 &&
+           backoff_max_ms == kDefaultBackoffMaxMs && pending_deps == 0;
+  }
+
+  void Apply(JobRecord& j) const {
+    if (Empty()) return;
+    JobExtra* ex = j.EnsureExtra();
+    if (!result_sv.empty()) ex->result.assign(result_sv);
+    if (!last_error_sv.empty()) ex->last_error.assign(last_error_sv);
+    if (!worker_id_sv.empty()) ex->worker_id.assign(worker_id_sv);
+    if (!dedup_key_sv.empty()) ex->dedup_key.assign(dedup_key_sv);
+    ex->dlq_seq = dlq_seq;
+    ex->completed_at_ms = completed_at_ms;
+    ex->terminal_expire_at_ms = terminal_expire_at_ms;
+    ex->backoff_base_ms = backoff_base_ms;
+    ex->backoff_max_ms = backoff_max_ms;
+    ex->pending_deps = pending_deps;
+  }
+};
+
+bool ReadDependencies(gemini::BinReader& r, JobRecord& j) {
+  uint32_t dep_cnt = 0;
+  if (!r.ReadU32(&dep_cnt)) return false;
+  if (static_cast<size_t>(dep_cnt) > r.Remaining() / 4) return false;
+  if (dep_cnt > 0) {
+    JobExtra* ex = j.EnsureExtra();
+    ex->deps.reserve(dep_cnt);
+    for (uint32_t d = 0; d < dep_cnt; ++d) {
+      RmString dep_id;
+      if (!r.ReadLengthPrefixed(&dep_id)) return false;
+      ex->deps.push_back(std::move(dep_id));
+    }
+  }
+
+  uint32_t unres_cnt = 0;
+  if (!r.ReadU32(&unres_cnt)) return false;
+  if (static_cast<size_t>(unres_cnt) > r.Remaining() / 4) return false;
+  if (unres_cnt > 0) {
+    JobExtra* ex = j.EnsureExtra();
+    ex->unresolved_deps.reserve(unres_cnt);
+    for (uint32_t d = 0; d < unres_cnt; ++d) {
+      RmString dep_id;
+      if (!r.ReadLengthPrefixed(&dep_id)) return false;
+      if (!ex->unresolved_deps.insert(std::move(dep_id)).second) return false;
+    }
+  }
+  return true;
+}
+
+bool ReadJobIdentity(gemini::BinReader& r, JobRecord& j, DecodedMetadata& meta) {
+  return r.ReadLengthPrefixed(&j.job_id) && r.ReadLengthPrefixed(&j.payload) && r.ReadBytes(&meta.result_sv) &&
+         r.ReadBytes(&meta.last_error_sv) && r.ReadBytes(&meta.worker_id_sv) && r.ReadBytes(&meta.dedup_key_sv);
+}
+
+bool ReadJobTiming(gemini::BinReader& r, JobRecord& j, DecodedMetadata& meta) {
+  return r.ReadU64(&meta.dlq_seq) && r.ReadI64(&j.created_at_ms) && r.ReadI64(&j.visible_at_ms) &&
+         r.ReadI64(&j.delay_ms) && r.ReadI64(&meta.completed_at_ms) && r.ReadI64(&meta.terminal_expire_at_ms);
+}
+
+bool ReadRetryPolicy(gemini::BinReader& r, JobRecord& j, DecodedMetadata& meta) {
+  uint8_t bt = 0;
+  if (!r.ReadU32(&j.attempts) || !r.ReadU32(&j.max_attempts) || j.max_attempts == 0 || !r.ReadU8(&bt) ||
+      bt > static_cast<uint8_t>(BackoffType::kExp) || !r.ReadI64(&meta.backoff_base_ms) ||
+      !r.ReadI64(&meta.backoff_max_ms) || meta.backoff_base_ms < 0 || meta.backoff_max_ms < 0)
+    return false;
+  j.backoff_type = static_cast<BackoffType>(bt);
+  return true;
+}
+
+bool ReadJob(gemini::BinReader& r, JobRecord& j) {
+  DecodedMetadata meta;
+  uint8_t st_u8 = 0, odf_u8 = 0, kc_u8 = 0, ld_u8 = 0;
+  if (!ReadJobIdentity(r, j, meta) || !r.ReadU8(&st_u8) || !r.ReadI32(&j.priority) || !r.ReadU64(&j.create_seq) ||
+      !r.ReadU64(&j.ready_seq) || !ReadJobTiming(r, j, meta) || !ReadRetryPolicy(r, j, meta) ||
+      !r.ReadU64(&j.lease_id) || !r.ReadI64(&j.lease_ttl_ms) || !r.ReadI64(&j.active_ttl_ms) || j.active_ttl_ms < 0 ||
+      !r.ReadI64(&j.lease_expire_at_ms) || !r.ReadU32(&meta.pending_deps) || !r.ReadU8(&odf_u8) || !r.ReadU8(&kc_u8) ||
+      !r.ReadU8(&ld_u8)) {
+    return false;
+  }
+  if (st_u8 > static_cast<uint8_t>(JobState::kCancelled) || odf_u8 > static_cast<uint8_t>(OnDepFail::kIgnore)) {
+    return false;
+  }
+  j.state = static_cast<JobState>(st_u8);
+  j.on_dep_fail = static_cast<OnDepFail>(odf_u8);
+  j.SetKeepCompleted(kc_u8 != 0);
+  j.SetHasLifecycleDedup(ld_u8 != 0);
+  meta.Apply(j);
+  return ReadDependencies(r, j);
+}
+
+}  // namespace
 
 QErr DecodeQueue(std::string_view data, QueueEngine* out) {
   if (!out || data.size() < 6) return QErr::kCorruptStream;
@@ -171,49 +284,7 @@ QErr DecodeQueue(std::string_view data, QueueEngine* out) {
 
   for (uint32_t i = 0; i < job_count; ++i) {
     JobRecord j;
-    uint8_t st_u8 = 0, bt_u8 = 0, odf_u8 = 0, kc_u8 = 0, ld_u8 = 0;
-    if (!r.ReadLengthPrefixed(&j.job_id) || !r.ReadLengthPrefixed(&j.payload) || !r.ReadLengthPrefixed(&j.result) ||
-        !r.ReadLengthPrefixed(&j.last_error) || !r.ReadLengthPrefixed(&j.worker_id) ||
-        !r.ReadLengthPrefixed(&j.dedup_key) || !r.ReadU8(&st_u8) || !r.ReadI32(&j.priority) ||
-        !r.ReadU64(&j.create_seq) || !r.ReadU64(&j.ready_seq) || !r.ReadU64(&j.dlq_seq) ||
-        !r.ReadI64(&j.created_at_ms) || !r.ReadI64(&j.visible_at_ms) || !r.ReadI64(&j.delay_ms) ||
-        !r.ReadI64(&j.completed_at_ms) || !r.ReadI64(&j.terminal_expire_at_ms) || !r.ReadU32(&j.attempts) ||
-        !r.ReadU32(&j.max_attempts) || !r.ReadU8(&bt_u8) || !r.ReadI64(&j.backoff_base_ms) ||
-        !r.ReadI64(&j.backoff_max_ms) || !r.ReadU64(&j.lease_id) || !r.ReadI64(&j.lease_ttl_ms) ||
-        !r.ReadI64(&j.active_ttl_ms) || j.active_ttl_ms < 0 || !r.ReadI64(&j.lease_expire_at_ms) ||
-        !r.ReadU32(&j.pending_deps) || !r.ReadU8(&odf_u8) || !r.ReadU8(&kc_u8) || !r.ReadU8(&ld_u8)) {
-      return QErr::kCorruptStream;
-    }
-    if (st_u8 > static_cast<uint8_t>(JobState::kCancelled) || bt_u8 > static_cast<uint8_t>(BackoffType::kExp) ||
-        odf_u8 > static_cast<uint8_t>(OnDepFail::kIgnore) || j.max_attempts == 0) {
-      return QErr::kCorruptStream;
-    }
-    j.state = static_cast<JobState>(st_u8);
-    j.backoff_type = static_cast<BackoffType>(bt_u8);
-    j.on_dep_fail = static_cast<OnDepFail>(odf_u8);
-    j.keep_completed = (kc_u8 != 0);
-    j.has_lifecycle_dedup = (ld_u8 != 0);
-
-    uint32_t dep_cnt = 0;
-    if (!r.ReadU32(&dep_cnt)) return QErr::kCorruptStream;
-    if (static_cast<size_t>(dep_cnt) > r.Remaining() / 4) return QErr::kCorruptStream;
-    j.deps.reserve(dep_cnt);
-    for (uint32_t d = 0; d < dep_cnt; ++d) {
-      RmString dep_id;
-      if (!r.ReadLengthPrefixed(&dep_id)) return QErr::kCorruptStream;
-      j.deps.push_back(std::move(dep_id));
-    }
-
-    uint32_t unres_cnt = 0;
-    if (!r.ReadU32(&unres_cnt)) return QErr::kCorruptStream;
-    if (static_cast<size_t>(unres_cnt) > r.Remaining() / 4) return QErr::kCorruptStream;
-    j.unresolved_deps.reserve(unres_cnt);
-    for (uint32_t d = 0; d < unres_cnt; ++d) {
-      RmString dep_id;
-      if (!r.ReadLengthPrefixed(&dep_id)) return QErr::kCorruptStream;
-      if (!j.unresolved_deps.insert(std::move(dep_id)).second) return QErr::kCorruptStream;
-    }
-
+    if (!ReadJob(r, j)) return QErr::kCorruptStream;
     QErr err = out->LoadDecodedJob(std::move(j));
     if (err != QErr::kOk) return err;
   }

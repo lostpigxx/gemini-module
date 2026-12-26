@@ -362,8 +362,9 @@ struct IsTriviallyRelocatable<DefragString> : std::true_type {};
 // DefragVector<T> — Contiguous RMAlloc-backed vector with zero self-pointers.
 // ---------------------------------------------------------------------------
 
-template <typename T>
+template <typename T, size_t InitialCapacity = 4>
 class DefragVector {
+  static_assert(InitialCapacity > 0 && InitialCapacity <= std::numeric_limits<size_t>::max() / sizeof(T));
   static_assert(alignof(T) <= kRmMaxAlign, "DefragVector does not support over-aligned types");
 
  public:
@@ -489,6 +490,11 @@ class DefragVector {
   void reserve(size_t n) {
     if (n <= cap_) return;
     Reallocate(GrowCap(n));
+  }
+
+  // A caller with a known final length can avoid geometric over-allocation.
+  void reserve_exact(size_t n) {
+    if (n > cap_) ReallocateExact(GrowCap(n));
   }
 
   void shrink_to_fit() {
@@ -663,7 +669,7 @@ class DefragVector {
     constexpr size_t kMaxElems = std::numeric_limits<size_t>::max() / sizeof(T);
     size_t new_cap = cap_;
     if (new_cap == 0) {
-      new_cap = std::max<size_t>(min_cap, 4);
+      new_cap = std::max(min_cap, InitialCapacity);
     } else if (min_cap < cap_) {
       new_cap = min_cap;
     } else {
@@ -671,6 +677,10 @@ class DefragVector {
         new_cap = (new_cap > kMaxElems / 2) ? kMaxElems : new_cap * 2;
       }
     }
+    ReallocateExact(new_cap);
+  }
+
+  void ReallocateExact(size_t new_cap) {
     T* nb = static_cast<T*>(RMAlloc(new_cap * sizeof(T)));
     if (!nb) std::abort();
     if constexpr (std::is_trivially_copyable_v<T>) {
@@ -691,11 +701,11 @@ class DefragVector {
   size_t cap_ = 0;
 };
 
-template <typename T>
-struct IsTriviallyRelocatable<DefragVector<T>> : std::true_type {};
+template <typename T, size_t N>
+struct IsTriviallyRelocatable<DefragVector<T, N>> : std::true_type {};
 
-template <typename T, typename Pred>
-inline size_t EraseIf(DefragVector<T>& vec, Pred pred) {
+template <typename T, size_t N, typename Pred>
+inline size_t EraseIf(DefragVector<T, N>& vec, Pred pred) {
   auto it = std::remove_if(vec.begin(), vec.end(), pred);
   size_t removed = static_cast<size_t>(vec.end() - it);
   vec.erase(it, vec.end());

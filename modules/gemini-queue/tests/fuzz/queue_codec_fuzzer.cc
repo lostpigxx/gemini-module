@@ -29,7 +29,7 @@ void VerifyQueueInvariants(const QueueEngine& q) {
     switch (j.state) {
       case JobState::kPending:
         ++pending;
-        if (j.pending_deps == 0) std::abort();
+        if (j.PendingDeps() == 0) std::abort();
         break;
       case JobState::kDelayed:
         ++delayed;

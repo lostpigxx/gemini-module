@@ -66,9 +66,9 @@ G.NODE.SET people user1 PROPS 1 age 30 STRING_PROPS 2 zip 007 phone +86138000000
 | `G.EDGE.EXPIRE key edge_id [AT ts \| *]` | `write` | Set the end of the interval and remove the edge from CURRENT immediately. |
 | `G.EDGE.SUPERSEDE key old_edge_id src dst type [AT ts \| *] [CREATED_AT ts \| *] [WEIGHT w] [PROPS n k v...] [STRING_PROPS n k v...] [AUTOCREATE]` | `write deny-oom` | Requires an open-ended edge with no successor. Repeated calls on the same old edge fail. AT sets valid time and CREATED_AT defaults to execution time. |
 | `G.NEIGHBORS key node [DIR OUT \| IN \| BOTH] [TYPES n t...] [AT ts \| CURRENT \| ALL] [LIMIT n] [WITH_PROPS]` | `readonly` | Filtered 1-hop neighborhood query. |
-| `G.SUBGRAPH key SEEDS n s... [DEPTH d] [DIR ...] [TYPES ...] [LABELS ...] [AT ...] [MAX_NODES n] [MAX_EDGES n] [WITH_PROPS]` | `readonly` | Bounded multi-seed $k$-hop BFS subgraph extraction. |
+| `G.SUBGRAPH key SEEDS n s... [DEPTH d] [DIR ...] [TYPES ...] [LABELS ...] [AT ...] [MAX_NODES n] [MAX_EDGES n] [WITH_PROPS] [COMPACT]` | `readonly` | Bounded multi-seed $k$-hop BFS subgraph extraction (`COMPACT` returns `[src, dst, type]` edge triples). |
 | `G.SHORTESTPATH key src dst [DIR ...] [TYPES ...] [AT ...] [MAX_DEPTH d] [WEIGHTED]` | `readonly` | Unweighted BFS or weighted Dijkstra shortest path. |
-| `G.PPR key SEEDS n s [w]... [WEIGHTED_SEEDS] [ALPHA a] [ITER i] [TOPK k] [DIR ...] [TYPES ...] [AT ...] [EXCLUDE_SEEDS]` | `readonly` | Active-frontier Personalized PageRank (3.3× unit-weight fast path). |
+| `G.PPR key SEEDS n s [w]... [WEIGHTED_SEEDS] [ALPHA a] [ITER i] [TOPK k] [DIR ...] [TYPES ...] [AT ...] [EXCLUDE_SEEDS]` | `readonly` | Active-frontier Personalized PageRank returning `[{"node": id, "score": s}, ...]` maps (cached transitions + early convergence). |
 | `G.DEGREE key node [DIR ...] [TYPES ...] [AT ...]` | `readonly` | Filtered node degree. |
 | `G.INFO key` | `readonly` | Graph statistics (nodes, active/expired edges, memory, dead adjacency ratio). |
 | `G.LOADCHUNK key seq total payload` | `write deny-oom` | Internal chunked binary restore command emitted by AOF rewrite. |
@@ -86,16 +86,28 @@ the workload. The configured depth cap still applies.
   may be missed. Restart after an upgrade, graph replacement or node ID rebuild.
 - `G.SUBGRAPH` counts each valid seed once toward `MAX_NODES`. A budget of zero
   returns empty lists and reports truncation if any seed exists. Every returned
-  edge has both endpoints in the node list.
-- `G.PPR` accepts one `SEEDS` block. Weighted seeds require one positive finite
-  weight per ID. The parser respects counted lists, including literal keyword
-  names. If numeric IDs and type names allow both interpretations, put
-  `WEIGHTED_SEEDS` before `SEEDS` for weighted input, or put `TYPES` before
-  `SEEDS` for equal weights. Normalization scales seed and edge weights by
-  their respective maxima to keep probabilities finite.
+  edge has both endpoints in the node list. Passing `COMPACT` emits lightweight
+  3-element `[src, dst, type]` arrays for `edges` instead of full temporal maps.
+- `G.PPR` returns an array of maps `[{"node": ext_id, "score": double}, ...]`
+  (aligned with `G.NEIGHBORS`). It accepts one `SEEDS` block. Weighted seeds
+  require one positive finite weight per ID. The parser respects counted lists,
+  including literal keyword names. If numeric IDs and type names allow both
+  interpretations, put `WEIGHTED_SEEDS` before `SEEDS` for weighted input, or
+  put `TYPES` before `SEEDS` for equal weights. Normalization scales seed and
+  edge weights by their respective maxima to keep probabilities finite. Power
+  iteration stops early once the L1 score change drops below `1e-6`.
 - `G.SHORTESTPATH WEIGHTED` still considers finite routes if another route
-  overflows. An unreachable destination returns `found=0`. A selected path
-  whose total weight exceeds the double range returns an error in either mode.
+  overflows. An unreachable destination returns `found=false` (`0` in RESP2).
+  A selected path whose total weight exceeds the double range returns a
+  `GOVERFLOW` error in either mode.
+- **RESP3 Native Types & Typed Error Prefixes**: Under RESP3 (`HELLO 3`),
+  `found` (`G.SHORTESTPATH`) and `truncated` (`G.SUBGRAPH`) reply as native
+  Booleans (`#t`/`#f`), and numeric doubles (`weight`, `total_weight`, `score`,
+  `dead_adj_ratio`) reply as native Doubles (`,...`); RESP2 auto-downgrades to
+  integers (`1`/`0`) and bulk strings. Domain errors carry typed prefixes:
+  `GNODENOTFOUND`, `GNODEEXISTS`, `GEDGENOTFOUND`, `GSUPERSEDED`, `GDEPTHLIMIT`,
+  and `GOVERFLOW` (syntax/arity errors remain `ERR`, type mismatches remain
+  `WRONGTYPE`).
 
 ## Writes, recovery and monitoring
 

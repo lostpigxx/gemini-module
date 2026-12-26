@@ -36,7 +36,7 @@ TEST(QueueEngineTest, BasicEnqueueDequeueAckAndResult) {
   ASSERT_EQ(jobs.size(), 1u);
   EXPECT_EQ(jobs[0].job_id, "j1");
   EXPECT_EQ(jobs[0].payload, "hello");
-  EXPECT_EQ(jobs[0].attempt, 1u);
+  EXPECT_EQ(jobs[0].attempts, 1u);
   EXPECT_EQ(jobs[0].lease_expire_at_ms, 6010);
 
   // Wrong lease rejected
@@ -186,7 +186,7 @@ TEST(QueueEngineTest, LeaseExpiryExpBackoffAndDlq) {
   // Attempt 1: expires at 2000 -> exp backoff = 200ms -> visible at 2200
   auto j1 = q.Dequeue(1, "w1", 0, 1000, lim);
   ASSERT_EQ(j1.size(), 1u);
-  EXPECT_EQ(j1[0].attempt, 1u);
+  EXPECT_EQ(j1[0].attempts, 1u);
   EXPECT_EQ(j1[0].lease_expire_at_ms, 2000);
 
   auto t1 = q.Tick(2000, 100, lim);
@@ -199,7 +199,7 @@ TEST(QueueEngineTest, LeaseExpiryExpBackoffAndDlq) {
   // Attempt 2 at 2200: NACK -> exp backoff = 200 * 2 = 400ms -> visible at 2600
   auto j2 = q.Dequeue(1, "w2", 0, 2200, lim);
   ASSERT_EQ(j2.size(), 1u);
-  EXPECT_EQ(j2[0].attempt, 2u);
+  EXPECT_EQ(j2[0].attempts, 2u);
   auto nr = q.Nack("retry1", j2[0].lease_id, true, "transient err", -1, false, 2250, lim);
   ASSERT_EQ(nr.err, QErr::kOk);
   EXPECT_EQ(nr.new_state, JobState::kDelayed);
@@ -208,7 +208,7 @@ TEST(QueueEngineTest, LeaseExpiryExpBackoffAndDlq) {
   // Attempt 3 at 2650: lease expires at 3650 -> max_attempts reached -> DEAD
   auto j3 = q.Dequeue(1, "w3", 0, 2650, lim);
   ASSERT_EQ(j3.size(), 1u);
-  EXPECT_EQ(j3[0].attempt, 3u);
+  EXPECT_EQ(j3[0].attempts, 3u);
   auto t3 = q.Tick(3650, 100, lim);
   EXPECT_EQ(t3.leases_dead_lettered, 1u);
 
@@ -226,7 +226,7 @@ TEST(QueueEngineTest, LeaseExpiryExpBackoffAndDlq) {
   EXPECT_TRUE(ready);
   auto j4 = q.Dequeue(1, "w4", 0, 4000, lim);
   ASSERT_EQ(j4.size(), 1u);
-  EXPECT_EQ(j4[0].attempt, 1u);
+  EXPECT_EQ(j4[0].attempts, 1u);
 }
 
 TEST(QueueEngineTest, RenewExtendsLease) {
@@ -1607,6 +1607,41 @@ TEST(QueueEngineTest, FreeSlotReleasesDynamicBuffersAcrossAllReleasePathsAndReus
     EXPECT_TRUE(rd.is_duplicate);
     EXPECT_EQ(rd.state, JobState::kDead);
   }
+}
+
+TEST(QueueEngineTest, ColdSplitJobExtraLazyAllocationAndTypedErrors) {
+  QueueEngine q;
+  QueueLimits lim = DefaultLimits();
+
+  // Standard READY and DELAYED jobs must NOT allocate JobExtra.
+  EnqueueOpts ready_o;
+  ready_o.job_id = "r1";
+  ready_o.payload = "simple_payload";
+  ASSERT_EQ(q.Enqueue(ready_o, 1000, lim).err, QErr::kOk);
+
+  EnqueueOpts delayed_o;
+  delayed_o.job_id = "d1";
+  delayed_o.payload = "delayed_payload";
+  delayed_o.delay_ms = 5000;
+  ASSERT_EQ(q.Enqueue(delayed_o, 1000, lim).err, QErr::kOk);
+
+  q.ForEachOccupiedJob([](const JobRecord& j) { EXPECT_EQ(j.extra, nullptr); });
+
+  // Self-dependency returns QErr::kDepCycle.
+  EnqueueOpts self_dep;
+  self_dep.job_id = "cyc";
+  self_dep.depends_on = {"cyc"};
+  EXPECT_EQ(q.Enqueue(self_dep, 1000, lim).err, QErr::kDepCycle);
+
+  // Verify typed error prefixes.
+  EXPECT_STREQ(QErrMessage(QErr::kJobNotFound), "QNOTFOUND job not found");
+  EXPECT_STREQ(QErrMessage(QErr::kJobExists), "QEXISTS job id already exists");
+  EXPECT_STREQ(QErrMessage(QErr::kInvalidState), "QBADSTATE invalid job state for operation");
+  EXPECT_STREQ(QErrMessage(QErr::kLeaseMismatch), "QLEASEMISMATCH lease id mismatch");
+  EXPECT_STREQ(QErrMessage(QErr::kLeaseExpired), "QLEASEEXPIRED lease expired");
+  EXPECT_STREQ(QErrMessage(QErr::kMaxJobsExceeded), "QMAXJOBS max jobs per key reached");
+  EXPECT_STREQ(QErrMessage(QErr::kDepNotFound), "QDEPNOTFOUND dependency job not found");
+  EXPECT_STREQ(QErrMessage(QErr::kDepCycle), "QDEPCYCLE dependency cycle detected");
 }
 
 }  // namespace

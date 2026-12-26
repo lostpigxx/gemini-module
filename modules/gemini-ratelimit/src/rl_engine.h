@@ -33,14 +33,16 @@ struct RateLimitExpiryEntry {
 class QuotaLimiter {
  public:
   QuotaLimiter() = default;
-  ~QuotaLimiter() = default;
+  ~QuotaLimiter();
 
-  QuotaLimiter(const QuotaLimiter&) = default;
-  QuotaLimiter& operator=(const QuotaLimiter&) = default;
-  QuotaLimiter(QuotaLimiter&&) noexcept = default;
-  QuotaLimiter& operator=(QuotaLimiter&&) noexcept = default;
+  QuotaLimiter(const QuotaLimiter& other);
+  QuotaLimiter& operator=(const QuotaLimiter& other);
+  QuotaLimiter(QuotaLimiter&& other) noexcept;
+  QuotaLimiter& operator=(QuotaLimiter&& other) noexcept;
 
   static RlErr ValidateRuleConfig(const RuleConfig& cfg);
+
+  void ReserveRules(size_t n) { rules_.reserve_exact(n); }
 
   RlErr SetRule(const RuleConfig& cfg, uint32_t max_rules = kDefaultMaxRulesPerKey, int64_t now_ms = 0,
                 bool* changed = nullptr, uint64_t* evicted_out = nullptr);
@@ -49,6 +51,8 @@ class QuotaLimiter {
 
   // Two-phase atomic acquire across one or more rules.
   // If dry_run is true (RL.PEEK), evaluates without mutating state.
+  RlErr Acquire(const RuleCostView* costs, size_t num_costs, std::string_view lease_id, int64_t lease_ttl_ms,
+                int64_t now_ms, bool dry_run, const LimiterLimits& limits, AcquireResult* out);
   RlErr Acquire(const std::vector<RuleCost>& costs, std::string_view lease_id, int64_t lease_ttl_ms, int64_t now_ms,
                 bool dry_run, const LimiterLimits& limits, AcquireResult* out);
 
@@ -57,6 +61,8 @@ class QuotaLimiter {
                  uint32_t max_rules = kDefaultMaxRulesPerKey, bool* changed = nullptr, uint64_t* evicted_out = nullptr);
 
   // Two-phase settlement: releases lease and adjusts rule quotas by ACTUAL or ADJUST.
+  RlErr Settle(std::string_view lease_id, SettleMode mode, const SettleItemView* items, size_t num_items,
+               int64_t now_ms, SettleResult* out);
   RlErr Settle(std::string_view lease_id, SettleMode mode, const std::vector<SettleItem>& items, int64_t now_ms,
                SettleResult* out);
 
@@ -74,11 +80,23 @@ class QuotaLimiter {
   std::vector<RuleInfo> Inspect(int64_t now_ms) const;
 
   // Accessors for codec / testing / module callbacks.
-  const RmVector<Rule>& Rules() const { return rules_; }
-  const LeaseMap& Leases() const { return leases_; }
+  const CompactVec<Rule>& Rules() const { return rules_; }
+  const LeaseRecord* FindLease(std::string_view lease_id) const;
+  template <typename Fn>
+  void ForEachLease(Fn&& fn) const {
+    if (!indexed_) {
+      for (const auto& rec : small_leases_) fn(rec);
+    } else {
+      for (const auto& [id, rec] : indexed_->leases) {
+        (void)id;
+        fn(rec);
+      }
+    }
+  }
+  bool IsIndexedLeases() const { return indexed_ != nullptr; }
   uint64_t NextLeaseSeq() const { return next_lease_seq_; }
   size_t RuleCount() const { return rules_.size(); }
-  size_t ActiveLeaseCount() const { return leases_.size(); }
+  size_t ActiveLeaseCount() const { return indexed_ ? indexed_->leases.size() : small_leases_.size(); }
   size_t ActiveLeaseCountAt(int64_t now_ms) const;
   size_t MemoryUsage() const;
 
@@ -91,20 +109,7 @@ class QuotaLimiter {
 
  private:
   using ExpiryEntry = RateLimitExpiryEntry;
-
-  int FindRuleIndex(std::string_view name) const;
-  uint64_t AllocateLeaseSeq();
-  void RebuildExpiryHeap();
-  bool RemoveReservations(std::string_view name);
-  RlErr PrepareUpdate(Rule* rule, const RuleConfig& cfg, int64_t now_ms) const;
-  void IndexLease(const LeaseRecord& lease, int direction);
-  void RebuildLeaseIndexes();
-  void ReadConcurrency(Rule& rule, int64_t now_ms, int64_t cost, int64_t& ready, int64_t& latest) const;
-
-  static RlErr EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, int64_t ready_conc_exp,
-                           int64_t latest_conc_exp, RuleEvalResult* eval_out, RuleState* next_state);
-  static int64_t ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t acquired_ms,
-                                 int64_t reserved, int64_t* remaining_out);
+  __extension__ using Int128 = __int128;
 
   struct ExpiryHeap : std::priority_queue<ExpiryEntry, RmVector<ExpiryEntry>, std::greater<ExpiryEntry>> {
     size_t id_bytes = 0;
@@ -113,14 +118,60 @@ class QuotaLimiter {
     size_t Bytes() const { return c.HeapBytes() + id_bytes; }
     void Defrag(DefragAllocFn fn, void* ctx) noexcept { c.Defrag(fn, ctx); }
   };
-  using Expiries = DefragBTreeMap<int64_t, __int128, std::less<>>;
+
+  using Expiries = DefragBTreeMap<int64_t, Int128, std::less<>>;
   using SlotExpiries = DefragBTreeMap<RmString, Expiries, std::less<>>;
-  Expiries lease_expiries_;
-  SlotExpiries slot_expiries_;
-  size_t lease_bytes_ = 0;
-  RmVector<Rule> rules_;
-  LeaseMap leases_;
-  ExpiryHeap expiry_heap_;
+
+  struct IndexedLeases {
+    LeaseMap leases;
+    Expiries lease_expiries;
+    SlotExpiries slot_expiries;
+    ExpiryHeap expiry_heap;
+    size_t lease_bytes = 0;
+
+    void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+      lease_expiries.Defrag(fn, ctx);
+      slot_expiries.Defrag(fn, ctx);
+      leases.Defrag(fn, ctx);
+      expiry_heap.Defrag(fn, ctx);
+    }
+  };
+
+  struct LeasePosition {
+    int small_idx = -1;
+    LeaseMap::iterator map_it;
+  };
+  const LeaseRecord* LookupActiveLease(std::string_view lease_id, int64_t now_ms, LeasePosition& pos,
+                                       SettleResult* out);
+  LeaseRecord TakeLease(LeasePosition pos, int64_t now_ms, SettleResult* out);
+  void InsertLease(LeaseRecord&& rec);
+  RlErr CheckAcquire(const RuleCostView* costs, size_t num_costs, std::string_view lease_id, int64_t lease_ttl_ms,
+                     int64_t now_ms, bool dry_run, const LimiterLimits& limits, int* indices, int64_t& ttl) const;
+  RlErr EvaluateCosts(const RuleCostView* costs, size_t num_costs, const int* indices, int64_t now_ms,
+                      RuleState* next_states, AcquireResult* out) const;
+  int FindRuleIndex(std::string_view name) const;
+  int FindSmallLeaseIndex(std::string_view lease_id) const;
+  bool HasActiveReservation(std::string_view rule_name, int64_t now_ms) const;
+  uint64_t AllocateLeaseSeq();
+  void DestroyIndexed() noexcept;
+  void PromoteToIndexed();
+  void DemoteIfEmpty() noexcept;
+  void RebuildExpiryHeap();
+  bool RemoveReservations(std::string_view name);
+  RlErr PrepareUpdate(Rule* rule, const RuleConfig& cfg, int64_t now_ms) const;
+  void IndexLease(const LeaseRecord& lease, int direction);
+  void RebuildLeaseIndexes();
+  int64_t ReadConcurrency(const Rule& rule, int64_t now_ms, int64_t cost, int64_t& ready, int64_t& latest) const;
+
+  static RlErr EvaluateRule(const Rule& rule, int64_t cost, int64_t now_ms, int64_t active_slots,
+                            int64_t ready_conc_exp, int64_t latest_conc_exp, RuleEvalResult* eval_out,
+                            RuleState* next_state);
+  static int64_t ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms, int64_t acquired_ms, int64_t reserved,
+                                 int64_t* remaining_out, int64_t* debt_out = nullptr);
+
+  CompactVec<Rule> rules_;
+  CompactVec<LeaseRecord> small_leases_;
+  IndexedLeases* indexed_ = nullptr;
   uint64_t next_lease_seq_ = 1;
 };
 

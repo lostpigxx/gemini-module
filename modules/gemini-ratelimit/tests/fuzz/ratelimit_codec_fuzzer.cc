@@ -21,14 +21,13 @@ void VerifyLimiterInvariants(const QuotaLimiter& lim) {
   for (const auto& rule : lim.Rules()) {
     if (rule.config.type != RuleType::kConcurrency) continue;
     int64_t expected_slots = 0;
-    for (const auto& [id, rec] : lim.Leases()) {
-      (void)id;
+    lim.ForEachLease([&](const LeaseRecord& rec) {
       for (const auto& e : rec.entries) {
         if (e.is_concurrency && e.rule_name == rule.config.name) {
           expected_slots += e.reserved_cost;
         }
       }
-    }
+    });
     if (rule.state.active_slots != expected_slots || rule.state.active_slots < 0) {
       std::abort();
     }

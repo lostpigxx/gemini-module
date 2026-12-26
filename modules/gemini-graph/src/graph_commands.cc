@@ -3,7 +3,6 @@
 
 #include <charconv>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -140,15 +139,15 @@ int ReplyGraphErr(ValkeyModuleCtx* ctx, GraphErr err) {
     case GraphErr::kOk:
       return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
     case GraphErr::kNodeNotFound:
-      return ValkeyModule_ReplyWithError(ctx, "ERR node not found");
+      return ValkeyModule_ReplyWithError(ctx, "GNODENOTFOUND node not found");
     case GraphErr::kNodeAlreadyExists:
-      return ValkeyModule_ReplyWithError(ctx, "ERR node already exists");
+      return ValkeyModule_ReplyWithError(ctx, "GNODEEXISTS node already exists");
     case GraphErr::kEdgeNotFound:
-      return ValkeyModule_ReplyWithError(ctx, "ERR edge not found");
+      return ValkeyModule_ReplyWithError(ctx, "GEDGENOTFOUND edge not found");
     case GraphErr::kInvalidArgument:
       return ValkeyModule_ReplyWithError(ctx, "ERR invalid argument");
     case GraphErr::kEdgeNotCurrent:
-      return ValkeyModule_ReplyWithError(ctx, "ERR edge is not current or already superseded");
+      return ValkeyModule_ReplyWithError(ctx, "GSUPERSEDED edge is not current or already superseded");
     case GraphErr::kInvalidTemporalWindow:
       return ValkeyModule_ReplyWithError(ctx, "ERR invalid temporal window (empty or overlapping interval)");
     case GraphErr::kInvalidWeight:
@@ -157,12 +156,6 @@ int ReplyGraphErr(ValkeyModuleCtx* ctx, GraphErr err) {
       return ValkeyModule_ReplyWithError(ctx, "ERR corrupt graph payload");
   }
   return ValkeyModule_ReplyWithError(ctx, "ERR unknown graph error");
-}
-
-void ReplyDoubleString(ValkeyModuleCtx* ctx, double d) {
-  char buf[64];
-  int n = std::snprintf(buf, sizeof(buf), "%.17g", d);
-  ValkeyModule_ReplyWithStringBuffer(ctx, buf, static_cast<size_t>(n));
 }
 
 void ReplyPropValue(ValkeyModuleCtx* ctx, const PropValue& v) {
@@ -256,7 +249,7 @@ void ReplyEdgeMap(ValkeyModuleCtx* ctx, const Graph& g, EdgeId eid, const EdgeRe
   ValkeyModule_ReplyWithStringBuffer(ctx, tsv.data(), tsv.size());
 
   ValkeyModule_ReplyWithSimpleString(ctx, "weight");
-  ReplyDoubleString(ctx, er.weight);
+  ValkeyModule_ReplyWithDouble(ctx, er.weight);
 
   ValkeyModule_ReplyWithSimpleString(ctx, "valid_from");
   ValkeyModule_ReplyWithLongLong(ctx, er.temporal.valid_from_ms);
@@ -278,6 +271,24 @@ void ReplyEdgeMap(ValkeyModuleCtx* ctx, const Graph& g, EdgeId eid, const EdgeRe
     ValkeyModule_ReplyWithSimpleString(ctx, "props");
     ReplyPropsMap(ctx, g, er.props);
   }
+}
+
+void ReplyCompactEdge(ValkeyModuleCtx* ctx, const Graph& g, const EdgeRecord& er) {
+  ValkeyModule_ReplyWithArray(ctx, 3);
+  const NodeRecord* src = g.GetNodeById(er.src);
+  if (src) {
+    ValkeyModule_ReplyWithStringBuffer(ctx, src->ext_id.data(), src->ext_id.size());
+  } else {
+    ValkeyModule_ReplyWithNull(ctx);
+  }
+  const NodeRecord* dst = g.GetNodeById(er.dst);
+  if (dst) {
+    ValkeyModule_ReplyWithStringBuffer(ctx, dst->ext_id.data(), dst->ext_id.size());
+  } else {
+    ValkeyModule_ReplyWithNull(ctx);
+  }
+  auto tsv = g.Symbols().Resolve(er.type_id);
+  ValkeyModule_ReplyWithStringBuffer(ctx, tsv.data(), tsv.size());
 }
 
 Graph* OpenGraphForRead(ValkeyModuleCtx* ctx, ValkeyModuleString* key_name, ValkeyModuleKey** key_out,
@@ -433,7 +444,7 @@ int CmdNodeSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (replied_err) return VALKEYMODULE_OK;
   if (!g) {
     if (key) ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, "ERR node not found");
+    return ValkeyModule_ReplyWithError(ctx, "GNODENOTFOUND node not found");
   }
 
   bool created = false;
@@ -665,7 +676,7 @@ int CmdEdgeAdd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (replied_err) return VALKEYMODULE_OK;
   if (!g) {
     if (key) ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, "ERR node not found");
+    return ValkeyModule_ReplyWithError(ctx, "GNODENOTFOUND node not found");
   }
 
   EdgeId eid = kInvalidEdgeId;
@@ -794,7 +805,7 @@ int CmdEdgeSet(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (replied_err) return VALKEYMODULE_OK;
   if (!g) {
     if (key) ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, "ERR edge not found");
+    return ValkeyModule_ReplyWithError(ctx, "GEDGENOTFOUND edge not found");
   }
 
   bool modified = false;
@@ -973,7 +984,7 @@ int CmdEdgeSupersede(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) 
   if (replied_err) return VALKEYMODULE_OK;
   if (!g) {
     if (key) ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, "ERR edge not found");
+    return ValkeyModule_ReplyWithError(ctx, "GEDGENOTFOUND edge not found");
   }
 
   EdgeId new_eid = kInvalidEdgeId;
@@ -1071,7 +1082,7 @@ int CmdNeighbors(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     ValkeyModule_ReplyWithSimpleString(ctx, "dir");
     ValkeyModule_ReplyWithSimpleString(ctx, item.is_outgoing ? "OUT" : "IN");
     ValkeyModule_ReplyWithSimpleString(ctx, "weight");
-    ReplyDoubleString(ctx, er->weight);
+    ValkeyModule_ReplyWithDouble(ctx, er->weight);
     if (with_props) {
       ValkeyModule_ReplyWithSimpleString(ctx, "edge_props");
       ReplyPropsMap(ctx, *g, er->props);
@@ -1081,9 +1092,38 @@ int CmdNeighbors(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return VALKEYMODULE_OK;
 }
 
+void ReplySubgraph(ValkeyModuleCtx* ctx, const Graph& graph, const SubgraphResult& res, bool with_props, bool compact) {
+  ValkeyModule_ReplyWithMap(ctx, 3);
+  ValkeyModule_ReplyWithSimpleString(ctx, "nodes");
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.nodes.size()));
+  for (NodeId nid : res.nodes) {
+    const NodeRecord* nr = graph.GetNodeById(nid);
+    if (with_props) {
+      ReplyNodeMap(ctx, graph, nid, *nr, true);
+    } else {
+      ValkeyModule_ReplyWithStringBuffer(ctx, nr->ext_id.data(), nr->ext_id.size());
+    }
+  }
+
+  ValkeyModule_ReplyWithSimpleString(ctx, "edges");
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.edges.size()));
+  if (compact) {
+    for (EdgeId eid : res.edges) {
+      ReplyCompactEdge(ctx, graph, *graph.GetEdge(eid));
+    }
+  } else {
+    for (EdgeId eid : res.edges) {
+      ReplyEdgeMap(ctx, graph, eid, *graph.GetEdge(eid), with_props);
+    }
+  }
+
+  ValkeyModule_ReplyWithSimpleString(ctx, "truncated");
+  ValkeyModule_ReplyWithBool(ctx, res.truncated ? 1 : 0);
+}
+
 // ---------------------------------------------------------------------------
 // 13. G.SUBGRAPH key SEEDS n s1 ... [DEPTH k] [DIR ...] [TYPES n ...] [LABELS n ...]
-//     [AT ...] [MAX_NODES m] [MAX_EDGES e] [WITH_PROPS]
+//     [AT ...] [MAX_NODES m] [MAX_EDGES e] [WITH_PROPS] [COMPACT]
 // ---------------------------------------------------------------------------
 int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 4) return ValkeyModule_WrongArity(ctx);
@@ -1098,6 +1138,7 @@ int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   uint32_t max_nodes = GetGraphConfig().default_max_nodes.load(std::memory_order_relaxed);
   uint32_t max_edges = GetGraphConfig().default_max_edges.load(std::memory_order_relaxed);
   bool with_props = false;
+  bool compact = false;
 
   int i = 2;
   while (i < argc) {
@@ -1153,6 +1194,9 @@ int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     } else if (EqIgnoreCase(tok, "WITH_PROPS")) {
       with_props = true;
       ++i;
+    } else if (EqIgnoreCase(tok, "COMPACT")) {
+      compact = true;
+      ++i;
     } else {
       return ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
     }
@@ -1161,7 +1205,7 @@ int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   uint32_t depth_cap = GetGraphConfig().max_depth.load(std::memory_order_relaxed);
   if (depth > depth_cap) {
     if (depth_explicit) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR DEPTH exceeds configured GeminiGraph.max-depth");
+      return ValkeyModule_ReplyWithError(ctx, "GDEPTHLIMIT DEPTH exceeds configured GeminiGraph.max-depth");
     }
     depth = depth_cap;
   }
@@ -1182,7 +1226,7 @@ int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     ValkeyModule_ReplyWithSimpleString(ctx, "edges");
     ValkeyModule_ReplyWithArray(ctx, 0);
     ValkeyModule_ReplyWithSimpleString(ctx, "truncated");
-    ValkeyModule_ReplyWithLongLong(ctx, 0);
+    ValkeyModule_ReplyWithBool(ctx, 0);
     return VALKEYMODULE_OK;
   }
 
@@ -1209,26 +1253,7 @@ int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
   GetGraphMetrics().subgraph_queries.fetch_add(1, std::memory_order_relaxed);
 
-  ValkeyModule_ReplyWithMap(ctx, 3);
-  ValkeyModule_ReplyWithSimpleString(ctx, "nodes");
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.nodes.size()));
-  for (NodeId nid : res.nodes) {
-    const NodeRecord* nr = g->GetNodeById(nid);
-    if (with_props) {
-      ReplyNodeMap(ctx, *g, nid, *nr, true);
-    } else {
-      ValkeyModule_ReplyWithStringBuffer(ctx, nr->ext_id.data(), nr->ext_id.size());
-    }
-  }
-
-  ValkeyModule_ReplyWithSimpleString(ctx, "edges");
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.edges.size()));
-  for (EdgeId eid : res.edges) {
-    ReplyEdgeMap(ctx, *g, eid, *g->GetEdge(eid), with_props);
-  }
-
-  ValkeyModule_ReplyWithSimpleString(ctx, "truncated");
-  ValkeyModule_ReplyWithLongLong(ctx, res.truncated ? 1 : 0);
+  ReplySubgraph(ctx, *g, res, with_props, compact);
 
   ValkeyModule_CloseKey(key);
   return VALKEYMODULE_OK;
@@ -1285,7 +1310,7 @@ int CmdShortestPath(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   if (q.max_depth > sp_depth_cap) {
     if (max_depth_explicit) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR MAX_DEPTH exceeds configured GeminiGraph.max-depth");
+      return ValkeyModule_ReplyWithError(ctx, "GDEPTHLIMIT MAX_DEPTH exceeds configured GeminiGraph.max-depth");
     }
     q.max_depth = sp_depth_cap;
   }
@@ -1308,16 +1333,16 @@ int CmdShortestPath(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   GetGraphMetrics().shortest_path_queries.fetch_add(1, std::memory_order_relaxed);
   if (res.weight_overflow) {
     ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, "ERR shortest path total weight overflow");
+    return ValkeyModule_ReplyWithError(ctx, "GOVERFLOW shortest path total weight overflow");
   }
 
   ValkeyModule_ReplyWithMap(ctx, 5);
   ValkeyModule_ReplyWithSimpleString(ctx, "found");
-  ValkeyModule_ReplyWithLongLong(ctx, res.found ? 1 : 0);
+  ValkeyModule_ReplyWithBool(ctx, res.found ? 1 : 0);
   ValkeyModule_ReplyWithSimpleString(ctx, "length");
   ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(res.length));
   ValkeyModule_ReplyWithSimpleString(ctx, "total_weight");
-  ReplyDoubleString(ctx, res.total_weight);
+  ValkeyModule_ReplyWithDouble(ctx, res.total_weight);
   ValkeyModule_ReplyWithSimpleString(ctx, "nodes");
   ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.nodes.size()));
   for (NodeId nid : res.nodes) {
@@ -1468,9 +1493,11 @@ int CmdPpr(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.size()));
   for (const auto& item : res) {
     const NodeRecord* nr = g->GetNodeById(item.node_id);
-    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithMap(ctx, 2);
+    ValkeyModule_ReplyWithSimpleString(ctx, "node");
     ValkeyModule_ReplyWithStringBuffer(ctx, nr->ext_id.data(), nr->ext_id.size());
-    ReplyDoubleString(ctx, item.score);
+    ValkeyModule_ReplyWithSimpleString(ctx, "score");
+    ValkeyModule_ReplyWithDouble(ctx, item.score);
   }
   ValkeyModule_CloseKey(key);
   return VALKEYMODULE_OK;
@@ -1567,7 +1594,7 @@ int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   ValkeyModule_ReplyWithSimpleString(ctx, "memory_bytes");
   ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(st.memory_bytes));
   ValkeyModule_ReplyWithSimpleString(ctx, "dead_adj_ratio");
-  ReplyDoubleString(ctx, st.dead_adj_ratio);
+  ValkeyModule_ReplyWithDouble(ctx, st.dead_adj_ratio);
 
   ValkeyModule_CloseKey(key);
   return VALKEYMODULE_OK;

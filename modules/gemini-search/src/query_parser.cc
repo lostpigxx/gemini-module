@@ -103,6 +103,245 @@ static std::vector<std::string> LookupProximityMatches(
 // Query evaluation
 // =============================================================
 
+namespace {
+using AndNodes = std::vector<const QueryNode*>;
+
+bool SimpleTerm(const QueryNode& node) {
+  if (node.type != QueryNode::Type::kTextMatch || node.is_phrase || node.text_terms.size() != 1) return false;
+  if (node.text_term_mods.empty()) return true;
+  const auto& m = node.text_term_mods.front();
+  return !m.is_prefix && !m.is_suffix && !m.is_infix && m.fuzzy_dist == 0 && !m.is_optional;
+}
+
+struct AndPlan {
+  const QueryNode* tag = nullptr;
+  AndNodes numbers;
+  AndNodes terms;
+
+  bool Collect(const QueryNode& node) {
+    if (node.type == QueryNode::Type::kAnd && node.children.size() == 2)
+      return Collect(node.children[0]) && Collect(node.children[1]);
+    if (node.type == QueryNode::Type::kTagMatch && !tag)
+      tag = &node;
+    else if (node.type == QueryNode::Type::kNumericRange)
+      numbers.push_back(&node);
+    else if (SimpleTerm(node) && terms.size() < 64)
+      terms.push_back(&node);
+    else
+      return false;
+    return true;
+  }
+
+  bool Eligible(bool require_tag) const {
+    return tag ? !terms.empty() : !require_tag && numbers.empty() && terms.size() >= 2;
+  }
+};
+
+// Resolve each TAG hit once. Numeric predicates narrow this same stream for
+// scored, ordinary and paged conjunctions without copying document keys.
+std::vector<DocCandRef> TagCandidates(const QueryNode& tag, const AndNodes& numbers, const IndexSpec& spec,
+                                      const TagFieldIndices& tags, const NumericFieldIndices& numeric,
+                                      std::string& error_msg) {
+  const auto* tf = spec.FindField(tag.field_name);
+  if (!tf) {
+    error_msg = "ERR query field not in schema";
+    return {};
+  }
+  if (tf->type != FieldType::kTag) {
+    error_msg = "ERR field is not a TAG field";
+    return {};
+  }
+  for (const QueryNode* nf_node : numbers) {
+    const auto* nf = spec.FindField(nf_node->field_name);
+    if (!nf) {
+      error_msg = "ERR query field not in schema";
+      return {};
+    }
+    if (nf->type != FieldType::kNumeric) {
+      error_msg = "ERR field is not a NUMERIC field";
+      return {};
+    }
+  }
+  const auto* tidx = tags.Get(tag.field_name);
+  if (!tidx) return {};
+  std::vector<DocCandRef> cand_refs;
+  cand_refs.reserve(tidx->EstimateCountOr(tag.tag_values, tf->case_sensitive));
+  tidx->ForEachDocOrWithId(tag.tag_values, tf->case_sensitive,
+                           [&](uint32_t did, const std::string& doc_id) { cand_refs.push_back({&doc_id, did}); });
+  if (cand_refs.empty()) return {};
+
+  for (const QueryNode* nf_node : numbers) {
+    const auto* nidx = numeric.Get(nf_node->field_name);
+    if (!nidx) return {};
+    size_t w = 0;
+    for (size_t i = 0; i < cand_refs.size(); i++) {
+      if (nidx->MatchesDoc(*cand_refs[i].doc_id, nf_node->range_min, nf_node->min_exclusive, nf_node->range_max,
+                           nf_node->max_exclusive)) {
+        if (w != i) cand_refs[w] = cand_refs[i];
+        w++;
+      }
+    }
+    cand_refs.resize(w);
+    if (cand_refs.empty()) return {};
+  }
+
+  return cand_refs;
+}
+
+struct TextCandidates {
+  const IndexSpec& spec;
+  const TextFieldIndices& text_indices;
+  const QueryOptions& qopts;
+  std::unordered_set<std::string> infield_set{qopts.infields.begin(), qopts.infields.end()};
+
+  template <class Fn>
+  void ForFields(const std::string& field, Fn visit) const {
+    if (!field.empty()) {
+      auto* f = spec.FindField(field);
+      const auto* idx = text_indices.Get(field);
+      if (f && idx) visit(*f, *idx);
+      return;
+    }
+    for (const auto& f : spec.fields) {
+      if (f.type != FieldType::kText || (!infield_set.empty() && !infield_set.contains(f.name))) continue;
+      if (const auto* idx = text_indices.Get(f.name)) visit(f, *idx);
+    }
+  }
+
+  bool CanMatch(const AndNodes& terms, const SynonymMap* synonyms) const {
+    for (const auto* term : terms) {
+      if (synonyms && qopts.stem && !synonyms->Expand(term->text_terms[0]).empty()) return false;
+      if (!term->field_name.empty()) {
+        auto* f = spec.FindField(term->field_name);
+        if (!f || f->type != FieldType::kText || !f->phonetic.empty()) return false;
+      } else {
+        for (const auto& f : spec.fields)
+          if (f.type == FieldType::kText && !f.phonetic.empty() &&
+              (infield_set.empty() || infield_set.contains(f.name)))
+            return false;
+      }
+    }
+    return true;
+  }
+
+  bool Stem(const FieldSpec& f) const { return qopts.stem && !f.nostem && IsSupportedStemLanguage(qopts.language); }
+
+  void Append(const std::vector<DocCandRef>& cand_refs, const AndNodes& text_conjuncts, size_t offset, size_t count,
+              std::vector<std::string>& out_ids, size_t& running_hits) const {
+    if (cand_refs.empty()) return;
+    const size_t nt = text_conjuncts.size();
+    const uint64_t all_mask = (nt == 64) ? ~0ULL : ((1ULL << nt) - 1ULL);
+    std::vector<uint64_t> hit_mask(cand_refs.size(), 0ULL);
+
+    if (std::all_of(text_conjuncts.begin(), text_conjuncts.end(),
+                    [](const QueryNode* term) { return term->field_name.empty(); })) {
+      std::vector<std::string> batch_terms;
+      batch_terms.reserve(nt);
+      for (const QueryNode* st : text_conjuncts) batch_terms.push_back(st->text_terms[0]);
+
+      ForFields({}, [&](const FieldSpec& f, const TextIndex& idx) {
+        idx.MarkCandidatesMatchingMultiTerms(cand_refs, batch_terms, Stem(f), qopts.language, qopts.min_stem_len,
+                                             all_mask, hit_mask);
+      });
+    } else {
+      std::vector<uint8_t> matched;
+      for (size_t ti = 0; ti < nt; ti++) {
+        const QueryNode* st = text_conjuncts[ti];
+        const std::string& term = st->text_terms[0];
+        matched.assign(cand_refs.size(), 0);
+
+        ForFields(st->field_name, [&](const FieldSpec& f, const TextIndex& idx) {
+          idx.MarkCandidatesMatchingTerm(cand_refs, term, Stem(f), qopts.language, qopts.min_stem_len, matched);
+        });
+        uint64_t bit = 1ULL << ti;
+        for (size_t i = 0; i < cand_refs.size(); i++) {
+          if (matched[i]) hit_mask[i] |= bit;
+        }
+      }
+    }
+
+    for (size_t i = 0; i < cand_refs.size(); i++) {
+      if (hit_mask[i] == all_mask) {
+        if (running_hits >= offset && out_ids.size() < count) {
+          out_ids.push_back(*cand_refs[i].doc_id);
+        }
+        running_hits++;
+      }
+    }
+  }
+
+  uint64_t DocumentFrequency(const QueryNode& node) const {
+    uint64_t freq = 0;
+    ForFields(node.field_name,
+              [&](const FieldSpec&, const TextIndex& idx) { freq += idx.TermDocFreq(node.text_terms[0]); });
+    return freq;
+  }
+
+  void PageText(AndNodes& simple_texts, size_t offset, size_t count, std::vector<std::string>& out_ids,
+                size_t& total_hits_out) const {
+    // Pure multi-term TEXT AND: pick smallest-DF term to drive disjoint per-field DocCandRef streams.
+    size_t best_i = 0;
+    uint64_t best_df = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < simple_texts.size(); i++) {
+      const QueryNode* st = simple_texts[i];
+      auto df = DocumentFrequency(*st);
+      if (df < best_df) {
+        best_df = df;
+        best_i = i;
+      }
+    }
+    if (best_i != 0) std::swap(simple_texts[0], simple_texts[best_i]);
+
+    const QueryNode* seed_node = simple_texts[0];
+    const std::string& seed_term = seed_node->text_terms[0];
+    std::vector<const QueryNode*> rem_texts(simple_texts.begin() + 1, simple_texts.end());
+
+    struct SeedField {
+      const FieldSpec* fspec;
+      const TextIndex* idx;
+      uint64_t df;
+    };
+    std::vector<SeedField> seed_fields;
+
+    ForFields(seed_node->field_name, [&](const FieldSpec& f, const TextIndex& idx) {
+      seed_fields.push_back({&f, &idx, idx.TermDocFreq(seed_term)});
+    });
+    // Order largest DF first so deduplication checks smaller secondary fields against larger ones.
+    std::sort(seed_fields.begin(), seed_fields.end(),
+              [](const SeedField& a, const SeedField& b) { return a.df > b.df; });
+
+    std::vector<DocCandRef> refs;
+    std::vector<uint8_t> dup_mask;
+    for (size_t fi = 0; fi < seed_fields.size(); fi++) {
+      refs.clear();
+      bool use_stem = Stem(*seed_fields[fi].fspec);
+      seed_fields[fi].idx->CollectDocRefsForTerm(seed_term, use_stem, qopts.language, qopts.min_stem_len, refs);
+      if (refs.empty()) continue;
+
+      if (fi > 0) {
+        dup_mask.assign(refs.size(), 0);
+        for (size_t prev = 0; prev < fi; prev++) {
+          bool prev_stem = Stem(*seed_fields[prev].fspec);
+          seed_fields[prev].idx->MarkCandidatesMatchingTerm(refs, seed_term, prev_stem, qopts.language,
+                                                            qopts.min_stem_len, dup_mask);
+        }
+        size_t w = 0;
+        for (size_t i = 0; i < refs.size(); i++) {
+          if (!dup_mask[i]) {
+            if (w != i) refs[w] = refs[i];
+            w++;
+          }
+        }
+        refs.resize(w);
+        if (refs.empty()) continue;
+      }
+
+      Append(refs, rem_texts, offset, count, out_ids, total_hits_out);
+    }
+  }
+};
+}  // namespace
+
 static std::vector<std::string> EvaluateQueryImpl(
     const QueryNode& node, const IndexSpec& spec,
     const DocumentStore& doc_store, const TagFieldIndices& tag_indices,
@@ -467,37 +706,25 @@ static std::vector<std::string> EvaluateQueryImpl(
             return true;
           };
 
-          // Fast seed: single TAG filter without other non-text filters — collect unsorted
-          // in insertion order (avoiding sorting all TAG docs before text pruning, and
-          // keeping doc IDs monotonic for TextIndex galloping cursors).
-          if (filter_nodes.size() == 1 && other_nodes.empty() &&
-              filter_nodes[0]->type == QueryNode::Type::kTagMatch) {
-            const QueryNode* tn = filter_nodes[0];
-            const auto* tf = spec.FindField(tn->field_name);
-            if (!tf) {
-              error_msg = "ERR query field not in schema";
-              return {};
-            }
-            if (tf->type != FieldType::kTag) {
-              error_msg = "ERR field is not a TAG field";
-              return {};
-            }
-            const auto* tidx = tag_indices.Get(tn->field_name);
-            if (!tidx) return {};
-            tidx->ForEachDocOr(tn->tag_values, tf->case_sensitive,
-                               [&](const std::string& doc_id) { cands.push_back(doc_id); });
+          // Fast seed: single TAG filter without other non-text filters — collect zero-copy
+          // DocCandRef in ascending tag_did order, avoiding copying all TAG strings before
+          // text pruning and enabling O(1) hint_did + monotonic cursor lookup in TextIndex.
+          if (filter_nodes.size() == 1 && other_nodes.empty() && filter_nodes[0]->type == QueryNode::Type::kTagMatch &&
+              simple_texts.size() <= 64) {
+            auto refs = TagCandidates(*filter_nodes.front(), {}, spec, tag_indices, numeric_indices, error_msg);
+            std::vector<std::string> out;
+            size_t hits = 0;
+            TextCandidates{spec, text_indices, qopts}.Append(refs, simple_texts, 0, refs.size(), out, hits);
+            std::sort(out.begin(), out.end());
+            return out;
+          }
+          for (const QueryNode* cn : filter_nodes) {
+            if (!intersect_eval(cn)) return {};
             if (cands.empty()) return {};
-            have_cands = true;
-            cands_unsorted = true;
-          } else {
-            for (const QueryNode* cn : filter_nodes) {
-              if (!intersect_eval(cn)) return {};
-              if (cands.empty()) return {};
-            }
-            for (const QueryNode* cn : other_nodes) {
-              if (!intersect_eval(cn)) return {};
-              if (cands.empty()) return {};
-            }
+          }
+          for (const QueryNode* cn : other_nodes) {
+            if (!intersect_eval(cn)) return {};
+            if (cands.empty()) return {};
           }
 
           std::unordered_set<std::string> infield_set(qopts.infields.begin(), qopts.infields.end());
@@ -797,6 +1024,40 @@ std::vector<std::string> EvaluateQuery(
   return res;
 }
 
+bool IsFastSyncAndQuery(const QueryNode& root, bool require_tag_filter) {
+  AndPlan plan;
+  return root.type == QueryNode::Type::kAnd && plan.Collect(root) && plan.Eligible(require_tag_filter);
+}
+bool TryEvaluateFastAndLimit(const QueryNode& node, const IndexSpec& spec, const DocumentStore& doc_store,
+                             const TagFieldIndices& tag_indices, const NumericFieldIndices& numeric_indices,
+                             const TextFieldIndices& text_indices, const QueryOptions& qopts,
+                             const SynonymMap* synonyms, size_t offset, size_t count, std::vector<std::string>& out_ids,
+                             size_t& total_hits_out, std::string& error_msg) {
+  if (node.type != QueryNode::Type::kAnd || qopts.has_slop || qopts.inorder || doc_store.HasExpiringDocs()) {
+    return false;
+  }
+  if (qopts.deadline_ms > 0 && QueryMonotonicMs() > qopts.deadline_ms) {
+    error_msg = "ERR query timeout";
+    return true;
+  }
+
+  AndPlan plan;
+  if (!plan.Collect(node) || !plan.Eligible(false)) return false;
+  TextCandidates matcher{spec, text_indices, qopts};
+  if (!matcher.CanMatch(plan.terms, synonyms)) return false;
+  out_ids.clear();
+  out_ids.reserve(std::min<size_t>(count, 1024));
+  total_hits_out = 0;
+
+  if (plan.tag) {
+    auto refs = TagCandidates(*plan.tag, plan.numbers, spec, tag_indices, numeric_indices, error_msg);
+    matcher.Append(refs, plan.terms, offset, count, out_ids, total_hits_out);
+  } else {
+    matcher.PageText(plan.terms, offset, count, out_ids, total_hits_out);
+  }
+  return true;
+}
+
 // =============================================================
 // Score-aware query evaluation (for WITHSCORES)
 // =============================================================
@@ -841,6 +1102,44 @@ static std::vector<ScoredResult> ScoredDifference(
   std::vector<ScoredResult> out;
   for (auto& r : a) {
     if (b_set.find(r.doc_id) == b_set.end()) out.push_back(r);
+  }
+  return out;
+}
+
+static std::vector<ScoredResult> ScoreTagConjunction(const TextCandidates& matcher, const AndNodes& simple_texts,
+                                                     const std::vector<DocCandRef>& cand_refs, size_t filter_count) {
+  const auto& qopts = matcher.qopts;
+  const bool is_dismax = (qopts.scorer == ScorerType::kDismax);
+  auto lookup_gstats = [&qopts](const std::string& fname) -> const GlobalBm25Stats* {
+    if (!qopts.global_bm25_stats) return nullptr;
+    auto git = qopts.global_bm25_stats->find(fname);
+    return (git != qopts.global_bm25_stats->end()) ? &git->second : nullptr;
+  };
+  const size_t nt = simple_texts.size();
+  const uint64_t all_mask = (nt == 64) ? ~0ULL : ((1ULL << nt) - 1ULL);
+  std::vector<std::string> batch_terms;
+  batch_terms.reserve(nt);
+  for (const QueryNode* tn : simple_texts) batch_terms.push_back(tn->text_terms[0]);
+
+  std::vector<uint64_t> hit_mask(cand_refs.size(), 0ULL);
+  std::vector<double> total_scores(cand_refs.size(), static_cast<double>(filter_count));
+  std::vector<double> term_dismax;
+  if (is_dismax) term_dismax.assign(cand_refs.size() * nt, 0.0);
+
+  matcher.ForFields({}, [&](const FieldSpec& f, const TextIndex& idx) {
+    idx.ScoreCandidatesForMultiTerms(cand_refs, batch_terms, matcher.Stem(f), qopts.language, qopts.min_stem_len,
+                                     f.weight, is_dismax, lookup_gstats(f.name), hit_mask, total_scores,
+                                     is_dismax ? &term_dismax : nullptr);
+  });
+  std::vector<ScoredResult> out;
+  for (size_t i = 0; i < cand_refs.size(); i++) {
+    if (hit_mask[i] == all_mask) {
+      double sc = total_scores[i];
+      if (is_dismax) {
+        for (size_t ti = 0; ti < nt; ti++) sc += term_dismax[i * nt + ti];
+      }
+      out.push_back({*cand_refs[i].doc_id, sc});
+    }
   }
   return out;
 }
@@ -1112,17 +1411,9 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
         std::vector<const QueryNode*> filter_nodes;
         bool ok_for_fast = true;
         for (const QueryNode* cn : flat) {
-          if (cn->type == QueryNode::Type::kTextMatch && !cn->is_phrase &&
-              cn->text_terms.size() == 1) {
-            TextTermModifier mod = cn->text_term_mods.empty() ? TextTermModifier{}
-                                                              : cn->text_term_mods[0];
-            if (!mod.is_prefix && !mod.is_suffix && !mod.is_infix &&
-                mod.fuzzy_dist == 0 && !mod.is_optional) {
-              simple_texts.push_back(cn);
-              continue;
-            }
-            ok_for_fast = false;
-            break;
+          if (SimpleTerm(*cn)) {
+            simple_texts.push_back(cn);
+            continue;
           }
           if (cn->type == QueryNode::Type::kTagMatch ||
               cn->type == QueryNode::Type::kNumericRange ||
@@ -1172,6 +1463,24 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
               }
             }
 
+            const bool is_dismax = (qopts.scorer == ScorerType::kDismax);
+            auto lookup_gstats = [&qopts](const std::string& fname) -> const GlobalBm25Stats* {
+              if (!qopts.global_bm25_stats) return nullptr;
+              auto git = qopts.global_bm25_stats->find(fname);
+              return (git != qopts.global_bm25_stats->end()) ? &git->second : nullptr;
+            };
+
+            if (simple_texts.size() <= 64 && non_num_filters.size() == 1 &&
+                non_num_filters.front()->type == QueryNode::Type::kTagMatch &&
+                std::all_of(simple_texts.begin(), simple_texts.end(),
+                            [](const QueryNode* term) { return term->field_name.empty(); })) {
+              auto refs =
+                  TagCandidates(*non_num_filters.front(), num_filters, spec, tag_indices, numeric_indices, error_msg);
+              if (refs.empty()) return {};
+              return ScoreTagConjunction(TextCandidates{spec, text_indices, qopts}, simple_texts, refs,
+                                         filter_nodes.size());
+            }
+
             std::vector<std::string> cands;
             bool have_cands = false;
             for (const QueryNode* fn : non_num_filters) {
@@ -1217,7 +1526,6 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
               }
             }
 
-            const bool is_dismax = (qopts.scorer == ScorerType::kDismax);
             std::vector<double> total_scores;
             size_t text_start_idx = 0;
 
@@ -1241,12 +1549,6 @@ static std::vector<ScoredResult> EvaluateQueryScoredImpl(
             }
             std::vector<double> term_scores;
             std::vector<uint8_t> matched;
-
-            auto lookup_gstats = [&qopts](const std::string& fname) -> const GlobalBm25Stats* {
-              if (!qopts.global_bm25_stats) return nullptr;
-              auto git = qopts.global_bm25_stats->find(fname);
-              return (git != qopts.global_bm25_stats->end()) ? &git->second : nullptr;
-            };
 
             for (size_t ti = text_start_idx; ti < simple_texts.size(); ti++) {
               const QueryNode* tn = simple_texts[ti];

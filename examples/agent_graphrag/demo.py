@@ -152,17 +152,17 @@ def parse_knn_results(raw: Any) -> list[str]:
 
 
 def parse_ppr_results(raw: Any) -> list[tuple[str, float]]:
-    """Parse G.PPR reply [[node_id, score], ...] or [node_id, score, ...]."""
+    """Parse G.PPR reply [{node, score}, ...] (RESP3 dicts or RESP2 flat KV lists)."""
     if not isinstance(raw, list):
         return []
     out: list[tuple[str, float]] = []
-    if raw and isinstance(raw[0], list):
-        for pair in raw:
-            if len(pair) >= 2:
-                out.append((to_str(pair[0]), float(to_str(pair[1]))))
-    else:
-        for i in range(0, len(raw) - 1, 2):
-            out.append((to_str(raw[i]), float(to_str(raw[i + 1]))))
+    for item in raw:
+        if isinstance(item, (dict, list)):
+            kv = parse_kv_pairs(item)
+            if "node" in kv and "score" in kv:
+                out.append((to_str(kv["node"]), float(to_str(kv["score"]))))
+            elif isinstance(item, list) and len(item) >= 2:
+                out.append((to_str(item[0]), float(to_str(item[1]))))
     return out
 
 
@@ -172,37 +172,38 @@ def find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def start_local_redis(repo_root: Path, so_dir: Path | None = None) -> tuple[subprocess.Popen[bytes], int, tempfile.TemporaryDirectory[str]]:
+def start_local_redis(
+    repo_root: Path, so_dir: Path | None = None, load_all_agent_modules: bool = True
+) -> tuple[subprocess.Popen[bytes], int, tempfile.TemporaryDirectory[str]]:
     if so_dir is None:
         so_dir = repo_root / "build"
         if not (so_dir / "gemini_search.so").exists() and (repo_root / "build_linux" / "gemini_search.so").exists():
             so_dir = repo_root / "build_linux"
-    search_so = so_dir / "gemini_search.so"
-    graph_so = so_dir / "gemini_graph.so"
-    for p in (search_so, graph_so):
+    mod_names = ["gemini_search.so", "gemini_graph.so"]
+    if load_all_agent_modules:
+        mod_names = ["gemini_ratelimit.so", "gemini_queue.so"] + mod_names
+    mod_paths = [so_dir / name for name in mod_names]
+    for p in mod_paths:
         if not p.exists():
             raise SystemExit(
                 f"Module not found: {p}\n"
-                "Build first with: cmake -B build && cmake --build build --target gemini_search gemini_graph -j"
+                "Build in Linux container first (e.g. gemini-module:valkey9)."
             )
     port = find_free_port()
-    tmpdir = tempfile.TemporaryDirectory(prefix="gemini_graphrag_")
+    tmpdir = tempfile.TemporaryDirectory(prefix="gemini_agent_")
     server_bin = os.environ.get("VALKEY_SERVER_BIN") or os.environ.get("REDIS_SERVER_BIN") or "valkey-server"
-    proc = subprocess.Popen(
-        [
-            server_bin,
-            "--bind", "127.0.0.1",
-            "--port", str(port),
-            "--dir", tmpdir.name,
-            "--save", "",
-            "--appendonly", "no",
-            "--loglevel", "warning",
-            "--loadmodule", str(search_so),
-            "--loadmodule", str(graph_so),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    cmd = [
+        server_bin,
+        "--bind", "127.0.0.1",
+        "--port", str(port),
+        "--dir", tmpdir.name,
+        "--save", "",
+        "--appendonly", "no",
+        "--loglevel", "warning",
+    ]
+    for p in mod_paths:
+        cmd.extend(["--loadmodule", str(p)])
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     r = redis.Redis(host="127.0.0.1", port=port)
     for _ in range(100):
         try:
@@ -211,7 +212,7 @@ def start_local_redis(repo_root: Path, so_dir: Path | None = None) -> tuple[subp
         except Exception:
             time.sleep(0.05)
     proc.terminate()
-    raise SystemExit("Failed to start local valkey-server with gemini_search + gemini_graph")
+    raise SystemExit("Failed to start local valkey-server with agent modules")
 
 
 def seed_agent_memory(r: redis.Redis) -> dict[str, int]:
@@ -556,33 +557,78 @@ def run_demo(r: redis.Redis) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Bi-Temporal AI Agent GraphRAG Demo")
+    parser = argparse.ArgumentParser(description="Multi-Module AI Agent & Bi-Temporal GraphRAG Demo")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=6379)
     parser.add_argument(
+        "--mode",
+        choices=["full", "graphrag"],
+        default="full",
+        help="'full' runs ratelimit+queue+search+graph workflow + protocol auditor; 'graphrag' runs legacy search+graph demo",
+    )
+    parser.add_argument(
+        "--protocol",
+        choices=["2", "3", "both"],
+        default="both",
+        help="RESP protocol version(s) to exercise in --mode full (default: both)",
+    )
+    parser.add_argument(
+        "--audit-json",
+        type=Path,
+        default=None,
+        help="Optional path to write structured protocol/API audit JSON report",
+    )
+    parser.add_argument(
         "--auto-start",
         action="store_true",
-        help="Start a temporary local redis-server loading gemini_{search,graph}.so",
+        help="Start a temporary local valkey-server loading required gemini_*.so modules",
     )
     parser.add_argument(
         "--so-dir",
         type=Path,
         default=None,
-        help="Directory containing gemini_search.so and gemini_graph.so (default: ./build)",
+        help="Directory containing gemini_*.so modules (default: ./build or /src/build)",
     )
     args = parser.parse_args()
+
+    # Allow importing sibling modules when invoked from repo root
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
 
     proc = None
     tmpdir = None
     try:
+        host = args.host
+        port = args.port
         if args.auto_start:
             repo_root = Path(__file__).resolve().parents[2]
-            proc, port, tmpdir = start_local_redis(repo_root, args.so_dir)
-            r = redis.Redis(host="127.0.0.1", port=port, decode_responses=False)
-        else:
-            r = redis.Redis(host=args.host, port=args.port, decode_responses=False)
+            proc, port, tmpdir = start_local_redis(
+                repo_root, args.so_dir, load_all_agent_modules=(args.mode == "full")
+            )
+            host = "127.0.0.1"
+
+        if args.mode == "graphrag":
+            r = redis.Redis(host=host, port=port, decode_responses=False)
             r.ping()
-        run_demo(r)
+            run_demo(r)
+            return
+
+        from agent_workflow import run_full_agent_workflow
+        from protocol_audit import ProtocolAuditor
+
+        auditor = ProtocolAuditor()
+        protocols = [2, 3] if args.protocol == "both" else [int(args.protocol)]
+        summaries = []
+        for proto in protocols:
+            summaries.append(run_full_agent_workflow(host, port, proto, auditor, verbose=True))
+
+        auditor.print_report()
+        if args.audit_json is not None:
+            args.audit_json.parent.mkdir(parents=True, exist_ok=True)
+            args.audit_json.write_text(auditor.to_json() + "\n", encoding="utf-8")
+            print(f"\nSaved protocol audit JSON to {args.audit_json}")
+        print("\nALL MULTI-MODULE AGENT WORKFLOW ASSERTIONS PASSED.")
     finally:
         if proc is not None:
             proc.terminate()

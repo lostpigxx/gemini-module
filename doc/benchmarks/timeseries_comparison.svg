@@ -16,30 +16,30 @@
   <line x1="56" y1="126.8" x2="526" y2="126.8" stroke="#E2E8F0" stroke-dasharray="3,3"/>
   <text x="48" y="130.8" text-anchor="end" font-size="10.5" fill="#64748B">100k</text>
   <text x="103.0" y="368" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">TS.ADD</text>
-  <rect x="75.0" y="139.9" width="26" height="208.1" rx="3.5" fill="#2563EB"/>
-  <text x="88.0" y="134.9" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">66.3k</text>
-  <rect x="105.0" y="138.6" width="26" height="209.4" rx="3.5" fill="#DC2626"/>
-  <text x="118.0" y="133.6" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">69.1k</text>
+  <rect x="75.0" y="123.3" width="26" height="224.7" rx="3.5" fill="#2563EB"/>
+  <text x="88.0" y="118.3" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">111.4k</text>
+  <rect x="105.0" y="122.7" width="26" height="225.3" rx="3.5" fill="#DC2626"/>
+  <text x="118.0" y="117.7" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">113.4k</text>
   <text x="197.0" y="368" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">TS.GET</text>
-  <rect x="169.0" y="136.8" width="26" height="211.2" rx="3.5" fill="#2563EB"/>
-  <text x="182.0" y="131.8" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">73.0k</text>
-  <rect x="199.0" y="137.2" width="26" height="210.8" rx="3.5" fill="#DC2626"/>
-  <text x="212.0" y="132.2" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">72.1k</text>
+  <rect x="169.0" y="122.4" width="26" height="225.6" rx="3.5" fill="#2563EB"/>
+  <text x="182.0" y="117.4" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">114.4k</text>
+  <rect x="199.0" y="120.6" width="26" height="227.4" rx="3.5" fill="#DC2626"/>
+  <text x="212.0" y="115.6" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">121.3k</text>
   <text x="291.0" y="368" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">TS.RANGE 1k</text>
-  <rect x="263.0" y="278.6" width="26" height="69.4" rx="3.5" fill="#2563EB"/>
-  <text x="276.0" y="273.6" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">874</text>
-  <rect x="293.0" y="278.5" width="26" height="69.5" rx="3.5" fill="#DC2626"/>
-  <text x="306.0" y="273.5" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">876</text>
+  <rect x="263.0" y="264.7" width="26" height="83.3" rx="3.5" fill="#2563EB"/>
+  <text x="276.0" y="259.7" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">1.35k</text>
+  <rect x="293.0" y="259.0" width="26" height="89.0" rx="3.5" fill="#DC2626"/>
+  <text x="306.0" y="254.0" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">1.61k</text>
   <text x="385.0" y="368" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">TS.AGG 100k</text>
-  <rect x="357.0" y="258.8" width="26" height="89.2" rx="3.5" fill="#2563EB"/>
-  <text x="370.0" y="253.8" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">1.62k</text>
-  <rect x="387.0" y="267.5" width="26" height="80.5" rx="3.5" fill="#DC2626"/>
-  <text x="400.0" y="262.5" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">1.23k</text>
+  <rect x="357.0" y="255.6" width="26" height="92.4" rx="3.5" fill="#2563EB"/>
+  <text x="370.0" y="250.6" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">1.79k</text>
+  <rect x="387.0" y="265.3" width="26" height="82.7" rx="3.5" fill="#DC2626"/>
+  <text x="400.0" y="260.3" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">1.32k</text>
   <text x="479.0" y="368" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">TS.MRANGE</text>
-  <rect x="451.0" y="278.1" width="26" height="69.9" rx="3.5" fill="#2563EB"/>
-  <text x="464.0" y="273.1" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">886</text>
-  <rect x="481.0" y="279.3" width="26" height="68.7" rx="3.5" fill="#DC2626"/>
-  <text x="494.0" y="274.3" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">855</text>
+  <rect x="451.0" y="269.6" width="26" height="78.4" rx="3.5" fill="#2563EB"/>
+  <text x="464.0" y="264.6" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">1.16k</text>
+  <rect x="481.0" y="265.7" width="26" height="82.3" rx="3.5" fill="#DC2626"/>
+  <text x="494.0" y="260.7" text-anchor="middle" font-size="9" font-weight="600" fill="#0F172A">1.31k</text>
   <line x1="56" y1="348" x2="526" y2="348" stroke="#94A3B8" stroke-width="1.2"/>
   <line x1="546" y1="98" x2="546" y2="378" stroke="#E2E8F0" stroke-width="1"/>
   <text x="702.0" y="102" text-anchor="middle" font-size="12" font-weight="700" fill="#1E293B">Compression (Bytes/Sample, Lower)</text>
@@ -53,12 +53,12 @@
   <text x="584" y="175.0" text-anchor="end" font-size="10.5" fill="#64748B">7.3B</text>
   <line x1="592" y1="112.0" x2="812" y2="112.0" stroke="#E2E8F0" stroke-dasharray="3,3"/>
   <text x="584" y="116.0" text-anchor="end" font-size="10.5" fill="#64748B">9.7B</text>
-  <rect x="623.0" y="177.9" width="48" height="170.1" rx="4" fill="#2563EB"/>
-  <text x="647.0" y="171.9" text-anchor="middle" font-size="11" font-weight="700" fill="#0F172A">7.00 B</text>
+  <rect x="623.0" y="177.6" width="48" height="170.4" rx="4" fill="#2563EB"/>
+  <text x="647.0" y="171.6" text-anchor="middle" font-size="11" font-weight="700" fill="#0F172A">7.01 B</text>
   <text x="647.0" y="368" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">gemini-ts</text>
   <rect x="733.0" y="166.5" width="48" height="181.5" rx="4" fill="#DC2626"/>
   <text x="757.0" y="160.5" text-anchor="middle" font-size="11" font-weight="700" fill="#0F172A">7.47 B</text>
   <text x="757.0" y="368" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">RedisTS</text>
   <line x1="592" y1="348" x2="812" y2="348" stroke="#94A3B8" stroke-width="1.2"/>
-  <text x="28" y="406" font-size="11" fill="#475569">TS.MADD (50/call): gemini 552.5k samples/s vs RedisTS 550.6k samples/s · 50-series (50k samples) mem Δ: 0.44 MB vs 0.48 MB.</text>
+  <text x="28" y="406" font-size="11" fill="#475569">TS.MADD (50/call): gemini 710.2k samples/s vs RedisTS 722.8k samples/s · 50-series (50k samples) mem Δ: 0.45 MB vs 0.47 MB.</text>
 </svg>

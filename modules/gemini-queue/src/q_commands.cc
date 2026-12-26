@@ -108,6 +108,11 @@ void ReplyKVU64(ValkeyModuleCtx* ctx, const char* k, uint64_t v) {
   ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(v));
 }
 
+void ReplyKVBool(ValkeyModuleCtx* ctx, const char* k, bool v) {
+  ValkeyModule_ReplyWithSimpleString(ctx, k);
+  ValkeyModule_ReplyWithBool(ctx, v ? 1 : 0);
+}
+
 void ReplyJobSnapshot(ValkeyModuleCtx* ctx, const JobSnapshot& j) {
   ValkeyModule_ReplyWithMap(ctx, 24);
   ReplyKVStr(ctx, "id", j.job_id);
@@ -146,22 +151,30 @@ void ReplyJobSnapshot(ValkeyModuleCtx* ctx, const JobSnapshot& j) {
   }
 }
 
-void ReplyDequeuedJobs(ValkeyModuleCtx* ctx, const std::vector<DequeuedJob>& jobs) {
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(jobs.size()));
-  for (const auto& j : jobs) {
+void ReplyDequeuedJobs(ValkeyModuleCtx* ctx, const DequeuedJobView* jobs, size_t count) {
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(count));
+  for (size_t i = 0; i < count; ++i) {
+    const auto& j = jobs[i];
     ValkeyModule_ReplyWithMap(ctx, 7);
     ReplyKVStr(ctx, "id", j.job_id);
     ReplyKVStr(ctx, "payload", j.payload);
     ReplyKVU64(ctx, "lease_id", j.lease_id);
-    ReplyKVU64(ctx, "attempt", j.attempt);
+    ReplyKVU64(ctx, "attempts", j.attempts);
     ReplyKVU64(ctx, "max_attempts", j.max_attempts);
     ReplyKVI64(ctx, "priority", j.priority);
     ReplyKVI64(ctx, "lease_expire_at_ms", j.lease_expire_at_ms);
   }
 }
 
-void SyncTracker(ValkeyModuleCtx* ctx, ValkeyModuleString* key_str, const QueueEngine& q) {
-  TrackQueueKey(ValkeyModule_GetSelectedDb(ctx), ArgView(key_str), q.NextWakeMs(), q.Counts().TotalTerminal());
+// An explicit NOW is logical time. Scheduling must always use wall time.
+void SyncTracker(ValkeyModuleCtx* ctx, ValkeyModuleString* key_str, const QueueEngine& q, bool has_explicit_now = false,
+                 int64_t real_now_ms = -1) {
+  if (!has_explicit_now && real_now_ms >= 0) {
+    TrackQueueKey(ValkeyModule_GetSelectedDb(ctx), ArgView(key_str), q.NextWakeMs(), q.Counts().TotalTerminal(),
+                  real_now_ms);
+  } else {
+    TrackQueueKey(ValkeyModule_GetSelectedDb(ctx), ArgView(key_str), q.NextWakeMs(), q.Counts().TotalTerminal());
+  }
 }
 
 void RecordTickMetrics(const TickResult& tr) {
@@ -195,18 +208,56 @@ uint64_t LeaseSeed(ValkeyModuleCtx* ctx, const QueueEngine& q, uint64_t replay_s
 }
 
 void ReplicateDequeue(ValkeyModuleCtx* ctx, ValkeyModuleString* key_str, uint32_t count, std::string_view worker,
-                      int64_t lease_ttl_override, uint32_t max_completed, int64_t now_ms, uint64_t lease_seed) {
+                      ValkeyModuleString* worker_arg, int64_t lease_ttl_override, uint32_t max_completed,
+                      int64_t now_ms, uint64_t lease_seed) {
+  ValkeyModule_SignalModifiedKey(ctx, key_str);
+  if (lease_seed == 0) {
+    if (lease_ttl_override == 0) {
+      if (worker.empty()) {
+        ValkeyModule_Replicate(ctx, "Q.DEQUEUE", "sclclcl", key_str, "COUNT", static_cast<long long>(count),
+                               "MAX_COMPLETED", static_cast<long long>(max_completed), "NOW",
+                               static_cast<long long>(now_ms));
+      } else if (worker_arg != nullptr) {
+        ValkeyModule_Replicate(ctx, "Q.DEQUEUE", "sclcsclcl", key_str, "COUNT", static_cast<long long>(count), "WORKER",
+                               worker_arg, "MAX_COMPLETED", static_cast<long long>(max_completed), "NOW",
+                               static_cast<long long>(now_ms));
+      } else {
+        ValkeyModule_Replicate(ctx, "Q.DEQUEUE", "sclcbclcl", key_str, "COUNT", static_cast<long long>(count), "WORKER",
+                               worker.data(), worker.size(), "MAX_COMPLETED", static_cast<long long>(max_completed),
+                               "NOW", static_cast<long long>(now_ms));
+      }
+      return;
+    }
+    if (worker.empty()) {
+      ValkeyModule_Replicate(ctx, "Q.DEQUEUE", "sclclclcl", key_str, "COUNT", static_cast<long long>(count),
+                             "LEASE_TTL", static_cast<long long>(lease_ttl_override), "MAX_COMPLETED",
+                             static_cast<long long>(max_completed), "NOW", static_cast<long long>(now_ms));
+    } else if (worker_arg != nullptr) {
+      ValkeyModule_Replicate(ctx, "Q.DEQUEUE", "sclcsclclcl", key_str, "COUNT", static_cast<long long>(count), "WORKER",
+                             worker_arg, "LEASE_TTL", static_cast<long long>(lease_ttl_override), "MAX_COMPLETED",
+                             static_cast<long long>(max_completed), "NOW", static_cast<long long>(now_ms));
+    } else {
+      ValkeyModule_Replicate(ctx, "Q.DEQUEUE", "sclcbclclcl", key_str, "COUNT", static_cast<long long>(count), "WORKER",
+                             worker.data(), worker.size(), "LEASE_TTL", static_cast<long long>(lease_ttl_override),
+                             "MAX_COMPLETED", static_cast<long long>(max_completed), "NOW",
+                             static_cast<long long>(now_ms));
+    }
+    return;
+  }
+
   ScopedRepArgs rep(ctx);
   rep.AddRef(key_str);
   rep.AddCStr("COUNT");
   rep.AddI64(count);
-  if (lease_seed != 0) {
-    rep.AddCStr("LEASE_SEED");
-    rep.AddI64(static_cast<int64_t>(lease_seed));
-  }
+  rep.AddCStr("LEASE_SEED");
+  rep.AddI64(static_cast<int64_t>(lease_seed));
   if (!worker.empty()) {
     rep.AddCStr("WORKER");
-    rep.AddStr(worker);
+    if (worker_arg != nullptr) {
+      rep.AddRef(worker_arg);
+    } else {
+      rep.AddStr(worker);
+    }
   }
   if (lease_ttl_override > 0) {
     rep.AddCStr("LEASE_TTL");
@@ -216,7 +267,6 @@ void ReplicateDequeue(ValkeyModuleCtx* ctx, ValkeyModuleString* key_str, uint32_
   rep.AddI64(max_completed);
   rep.AddCStr("NOW");
   rep.AddI64(now_ms);
-  ValkeyModule_SignalModifiedKey(ctx, key_str);
   ValkeyModule_Replicate(ctx, "Q.DEQUEUE", "v", rep.args.data(), rep.args.size());
 }
 
@@ -257,6 +307,19 @@ QueueEngine* OpenExistingQueue(ValkeyModuleCtx* ctx, ValkeyModuleString* key_str
   }
   return static_cast<QueueEngine*>(ValkeyModule_ModuleTypeGetValue(key));
 }
+
+class DequeueBuffer {
+ public:
+  explicit DequeueBuffer(size_t count) {
+    if (count > kInlineCount) overflow_.resize(count);
+  }
+  DequeuedJobView* Data() { return overflow_.empty() ? inline_ : overflow_.data(); }
+
+ private:
+  static constexpr size_t kInlineCount = 64;
+  DequeuedJobView inline_[kInlineCount];
+  std::vector<DequeuedJobView> overflow_;
+};
 
 // ── Blocking Q.DEQUEUE callbacks ──────────────────────────────────────────
 
@@ -307,14 +370,19 @@ int DequeueReplyCb(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*ar
   }
   TickResult tr;
   uint64_t seed = LeaseSeed(ctx, *q);
-  auto jobs = q->Dequeue(req->count, req->worker, req->lease_ttl_override, now_ms, limits, &tr, seed);
+  DequeueBuffer views(req->count);
+  auto* view_buf = views.Data();
+  size_t got = q->DequeueViews(req->count, req->worker, req->lease_ttl_override, now_ms, limits, view_buf, &tr, seed);
   bool has_more_ready = !q->IsPaused() && q->ReadyCount() > 0;
-  SyncTracker(ctx, key_str, *q);
+  SyncTracker(ctx, key_str, *q, req->has_now, now_ms);
+  if (got > 0) {
+    ReplyDequeuedJobs(ctx, view_buf, got);
+  }
   ValkeyModule_CloseKey(key);
 
   RecordTickMetrics(tr);
 
-  if (jobs.empty()) {
+  if (got == 0) {
     if (TickMutated(tr)) {
       ValkeyModule_SignalModifiedKey(ctx, key_str);
       ValkeyModule_Replicate(ctx, "Q.TICK", "sclclcl", key_str, "NOW", static_cast<long long>(now_ms), "LIMIT",
@@ -324,13 +392,13 @@ int DequeueReplyCb(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, int /*ar
     return VALKEYMODULE_ERR;  // another consumer won the job; remain blocked
   }
 
-  ReplicateDequeue(ctx, key_str, req->count, req->worker, req->lease_ttl_override, limits.max_completed, now_ms, seed);
+  ReplicateDequeue(ctx, key_str, req->count, req->worker, nullptr, req->lease_ttl_override, limits.max_completed,
+                   now_ms, seed);
   if (tr.AnyBecameReady() && has_more_ready) {
     ValkeyModule_SignalKeyAsReady(ctx, key_str);
   }
-  GetQueueMetrics().dequeued.fetch_add(jobs.size(), std::memory_order_relaxed);
+  GetQueueMetrics().dequeued.fetch_add(got, std::memory_order_relaxed);
   GetQueueMetrics().blocked_waiters_served.fetch_add(1, std::memory_order_relaxed);
-  ReplyDequeuedJobs(ctx, jobs);
   return VALKEYMODULE_OK;
 }
 
@@ -502,7 +570,7 @@ int CmdEnqueue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   EnqueueResult res = q->Enqueue(opts, now_ms, limits, force_evict_terminals);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
-    SyncTracker(ctx, argv[1], *q);
+    SyncTracker(ctx, argv[1], *q, has_now, now_ms);
   } else if (created) {
     ValkeyModule_DeleteKey(key);
   }
@@ -594,16 +662,24 @@ int CmdEnqueue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   ValkeyModule_ReplyWithMap(ctx, 3);
   ReplyKVStr(ctx, "id", res.job_id);
   ReplyKVStr(ctx, "state", JobStateName(res.state));
-  ReplyKVI64(ctx, "duplicate", res.is_duplicate ? 1 : 0);
+  ReplyKVBool(ctx, "duplicate", res.is_duplicate);
   return VALKEYMODULE_OK;
 }
 
 // Q.DEQUEUE key [COUNT n] [WORKER w] [LEASE_TTL ms] [BLOCK ms] [NOW ms]
+bool ParseMaxCompleted(ValkeyModuleString** argv, int argc, int pos, uint32_t* out) {
+  int64_t value = 0;
+  if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &value) || value < 0 || value > 10000000) return false;
+  *out = static_cast<uint32_t>(value);
+  return true;
+}
+
 int CmdDequeue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 2) return ValkeyModule_WrongArity(ctx);
 
   uint32_t count = 1;
-  std::string worker;
+  std::string_view worker;
+  ValkeyModuleString* worker_arg = nullptr;
   uint64_t seed = 0;
   int64_t lease_ttl_override = 0;
   bool has_block = false;
@@ -630,7 +706,8 @@ int CmdDequeue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       pos += 2;
     } else if (EqIgnoreCase(kw, "WORKER")) {
       if (pos + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR missing WORKER value");
-      worker = std::string(ArgView(argv[pos + 1]));
+      worker_arg = argv[pos + 1];
+      worker = ArgView(worker_arg);
       pos += 2;
     } else if (EqIgnoreCase(kw, "LEASE_TTL")) {
       int64_t v = 0;
@@ -648,12 +725,10 @@ int CmdDequeue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       block_ms = v;
       pos += 2;
     } else if (EqIgnoreCase(kw, "MAX_COMPLETED")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 10000000) {
+      if (!ParseMaxCompleted(argv, argc, pos, &max_completed_override)) {
         return ValkeyModule_ReplyWithError(ctx, "ERR invalid MAX_COMPLETED");
       }
       has_max_completed = true;
-      max_completed_override = static_cast<uint32_t>(v);
       pos += 2;
     } else if (EqIgnoreCase(kw, "NOW")) {
       if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &explicit_now)) {
@@ -675,7 +750,9 @@ int CmdDequeue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
   }
 
-  std::vector<DequeuedJob> jobs;
+  DequeueBuffer views(count);
+  auto* view_buf = views.Data();
+  size_t got = 0;
   TickResult tr;
   bool has_more_ready = false;
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
@@ -684,21 +761,23 @@ int CmdDequeue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
   if (q) {
     seed = LeaseSeed(ctx, *q, seed);
-    jobs = q->Dequeue(count, worker, lease_ttl_override, now_ms, limits, &tr, seed);
+    got = q->DequeueViews(count, worker, lease_ttl_override, now_ms, limits, view_buf, &tr, seed);
     has_more_ready = !q->IsPaused() && q->ReadyCount() > 0;
-    SyncTracker(ctx, argv[1], *q);
+    SyncTracker(ctx, argv[1], *q, has_now, now_ms);
+    if (got > 0) {
+      ReplyDequeuedJobs(ctx, view_buf, got);
+    }
   }
   ValkeyModule_CloseKey(key);
 
   RecordTickMetrics(tr);
 
-  if (!jobs.empty()) {
-    ReplicateDequeue(ctx, argv[1], count, worker, lease_ttl_override, limits.max_completed, now_ms, seed);
+  if (got > 0) {
+    ReplicateDequeue(ctx, argv[1], count, worker, worker_arg, lease_ttl_override, limits.max_completed, now_ms, seed);
     if (tr.AnyBecameReady() && has_more_ready) {
       ValkeyModule_SignalKeyAsReady(ctx, argv[1]);
     }
-    GetQueueMetrics().dequeued.fetch_add(jobs.size(), std::memory_order_relaxed);
-    ReplyDequeuedJobs(ctx, jobs);
+    GetQueueMetrics().dequeued.fetch_add(got, std::memory_order_relaxed);
     return VALKEYMODULE_OK;
   }
 
@@ -717,8 +796,8 @@ int CmdDequeue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     if ((flags & VALKEYMODULE_CTX_FLAGS_DENY_BLOCKING) == 0) {
       void* raw = RMAlloc(sizeof(BlockedDequeueReq));
       if (!raw) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
-      auto* req = new (raw) BlockedDequeueReq{
-          count, std::move(worker), lease_ttl_override, has_now, explicit_now, has_max_completed, max_completed_override};
+      auto* req = new (raw) BlockedDequeueReq{count,        std::string(worker), lease_ttl_override,    has_now,
+                                              explicit_now, has_max_completed,   max_completed_override};
       ValkeyModule_BlockClientOnKeys(ctx, DequeueReplyCb, DequeueTimeoutCb, DequeueFreeCb,
                                     static_cast<long long>(block_ms), &argv[1], 1, req);
       return VALKEYMODULE_OK;
@@ -727,6 +806,41 @@ int CmdDequeue(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   return ValkeyModule_ReplyWithArray(ctx, 0);
 }
+
+// On failure the key is closed and the caller's error reply is complete.
+QueueEngine* OpenJobQueue(ValkeyModuleCtx* ctx, ValkeyModuleString* name, ValkeyModuleKey** key) {
+  bool wrong_type = false;
+  QueueEngine* q = OpenExistingQueue(ctx, name, VALKEYMODULE_READ | VALKEYMODULE_WRITE, key, &wrong_type);
+  if (!q) {
+    ValkeyModule_CloseKey(*key);
+    ValkeyModule_ReplyWithError(ctx, wrong_type ? VALKEYMODULE_ERRORMSG_WRONGTYPE : QErrMessage(QErr::kJobNotFound));
+  }
+  return q;
+}
+
+struct CompletionOptions {
+  bool has_completed_ttl = false;
+  int64_t completed_ttl_override = 0;
+  bool has_max_completed = false;
+  uint32_t max_completed_override = 0;
+
+  const char* Parse(std::string_view kw, ValkeyModuleString** argv, int argc, int pos) {
+    if (EqIgnoreCase(kw, "COMPLETED_TTL")) {
+      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &completed_ttl_override) || completed_ttl_override < 0) {
+        return "ERR invalid COMPLETED_TTL";
+      }
+      has_completed_ttl = true;
+    } else {
+      if (!ParseMaxCompleted(argv, argc, pos, &max_completed_override)) return "ERR invalid MAX_COMPLETED";
+      has_max_completed = true;
+    }
+    return nullptr;
+  }
+  void Apply(QueueLimits& limits) const {
+    if (has_completed_ttl) limits.completed_ttl_ms = completed_ttl_override;
+    if (has_max_completed) limits.max_completed = max_completed_override;
+  }
+};
 
 // Q.ACK key job_id [LEASE lease_id] [RESULT payload] [NOW ms]
 int CmdAck(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
@@ -737,10 +851,7 @@ int CmdAck(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   uint64_t lease_id = 0;
   std::string_view result_payload;
   bool has_result = false;
-  bool has_completed_ttl = false;
-  int64_t completed_ttl_override = 0;
-  bool has_max_completed = false;
-  uint32_t max_completed_override = 0;
+  CompletionOptions completion;
   bool has_now = false;
   int64_t explicit_now = 0;
 
@@ -758,21 +869,8 @@ int CmdAck(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       result_payload = ArgView(argv[pos + 1]);
       has_result = true;
       pos += 2;
-    } else if (EqIgnoreCase(kw, "COMPLETED_TTL")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid COMPLETED_TTL");
-      }
-      has_completed_ttl = true;
-      completed_ttl_override = v;
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "MAX_COMPLETED")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 10000000) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid MAX_COMPLETED");
-      }
-      has_max_completed = true;
-      max_completed_override = static_cast<uint32_t>(v);
+    } else if (EqIgnoreCase(kw, "COMPLETED_TTL") || EqIgnoreCase(kw, "MAX_COMPLETED")) {
+      if (const char* error = completion.Parse(kw, argv, argc, pos)) return ValkeyModule_ReplyWithError(ctx, error);
       pos += 2;
     } else if (EqIgnoreCase(kw, "NOW")) {
       if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &explicit_now)) {
@@ -787,24 +885,15 @@ int CmdAck(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   int64_t now_ms = ResolveNow(has_now, explicit_now);
   ValkeyModuleKey* key = nullptr;
-  bool wrong_type = false;
-  QueueEngine* q = OpenExistingQueue(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &key, &wrong_type);
-  if (wrong_type) {
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-  }
-  if (!q) {
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, QErrMessage(QErr::kJobNotFound));
-  }
+  QueueEngine* q = OpenJobQueue(ctx, argv[1], &key);
+  if (!q) return VALKEYMODULE_OK;
 
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
-  if (has_completed_ttl) limits.completed_ttl_ms = completed_ttl_override;
-  if (has_max_completed) limits.max_completed = max_completed_override;
+  completion.Apply(limits);
   AckResult res = q->Ack(job_id, lease_id, check_lease, result_payload, now_ms, limits);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
-    SyncTracker(ctx, argv[1], *q);
+    SyncTracker(ctx, argv[1], *q, has_now, now_ms);
   }
   ValkeyModule_CloseKey(key);
 
@@ -843,7 +932,7 @@ int CmdAck(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   ValkeyModule_ReplyWithMap(ctx, 3);
-  ReplyKVI64(ctx, "ok", 1);
+  ReplyKVBool(ctx, "ok", true);
   ReplyKVU64(ctx, "unblocked_ready", res.unblocked_ready);
   ReplyKVU64(ctx, "unblocked_delayed", res.unblocked_delayed);
   return VALKEYMODULE_OK;
@@ -900,22 +989,14 @@ int CmdNack(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   int64_t now_ms = ResolveNow(has_now, explicit_now);
   ValkeyModuleKey* key = nullptr;
-  bool wrong_type = false;
-  QueueEngine* q = OpenExistingQueue(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &key, &wrong_type);
-  if (wrong_type) {
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-  }
-  if (!q) {
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, QErrMessage(QErr::kJobNotFound));
-  }
+  QueueEngine* q = OpenJobQueue(ctx, argv[1], &key);
+  if (!q) return VALKEYMODULE_OK;
 
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
   NackResult res = q->Nack(job_id, lease_id, check_lease, err_msg, delay_override, force_dead, now_ms, limits);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
-    SyncTracker(ctx, argv[1], *q);
+    SyncTracker(ctx, argv[1], *q, has_now, now_ms);
   }
   ValkeyModule_CloseKey(key);
 
@@ -1010,16 +1091,8 @@ int CmdRenew(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   int64_t now_ms = ResolveNow(has_now, explicit_now);
   ValkeyModuleKey* key = nullptr;
-  bool wrong_type = false;
-  QueueEngine* q = OpenExistingQueue(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &key, &wrong_type);
-  if (wrong_type) {
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-  }
-  if (!q) {
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, QErrMessage(QErr::kJobNotFound));
-  }
+  QueueEngine* q = OpenJobQueue(ctx, argv[1], &key);
+  if (!q) return VALKEYMODULE_OK;
 
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
   int64_t new_exp = 0;
@@ -1027,7 +1100,7 @@ int CmdRenew(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   bool changed = false;
   QErr err = q->Renew(job_id, lease_id, ttl_override, now_ms, limits, &new_exp, &effective_ttl, &changed);
   if (err == QErr::kOk) {
-    SyncTracker(ctx, argv[1], *q);
+    SyncTracker(ctx, argv[1], *q, has_now, now_ms);
   }
   ValkeyModule_CloseKey(key);
 
@@ -1058,10 +1131,7 @@ int CmdCancel(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   std::string_view job_id = ArgView(argv[2]);
   bool force = false;
-  bool has_completed_ttl = false;
-  int64_t completed_ttl_override = 0;
-  bool has_max_completed = false;
-  uint32_t max_completed_override = 0;
+  CompletionOptions completion;
   bool has_now = false;
   int64_t explicit_now = 0;
 
@@ -1071,21 +1141,8 @@ int CmdCancel(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     if (EqIgnoreCase(kw, "FORCE")) {
       force = true;
       pos += 1;
-    } else if (EqIgnoreCase(kw, "COMPLETED_TTL")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid COMPLETED_TTL");
-      }
-      has_completed_ttl = true;
-      completed_ttl_override = v;
-      pos += 2;
-    } else if (EqIgnoreCase(kw, "MAX_COMPLETED")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 10000000) {
-        return ValkeyModule_ReplyWithError(ctx, "ERR invalid MAX_COMPLETED");
-      }
-      has_max_completed = true;
-      max_completed_override = static_cast<uint32_t>(v);
+    } else if (EqIgnoreCase(kw, "COMPLETED_TTL") || EqIgnoreCase(kw, "MAX_COMPLETED")) {
+      if (const char* error = completion.Parse(kw, argv, argc, pos)) return ValkeyModule_ReplyWithError(ctx, error);
       pos += 2;
     } else if (EqIgnoreCase(kw, "NOW")) {
       if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &explicit_now)) {
@@ -1100,24 +1157,15 @@ int CmdCancel(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   int64_t now_ms = ResolveNow(has_now, explicit_now);
   ValkeyModuleKey* key = nullptr;
-  bool wrong_type = false;
-  QueueEngine* q = OpenExistingQueue(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE, &key, &wrong_type);
-  if (wrong_type) {
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-  }
-  if (!q) {
-    ValkeyModule_CloseKey(key);
-    return ValkeyModule_ReplyWithError(ctx, QErrMessage(QErr::kJobNotFound));
-  }
+  QueueEngine* q = OpenJobQueue(ctx, argv[1], &key);
+  if (!q) return VALKEYMODULE_OK;
 
   QueueLimits limits = SnapshotEffectiveLimits(ctx);
-  if (has_completed_ttl) limits.completed_ttl_ms = completed_ttl_override;
-  if (has_max_completed) limits.max_completed = max_completed_override;
+  completion.Apply(limits);
   CancelResult res = q->Cancel(job_id, force, now_ms, limits);
   bool paused = q->IsPaused();
   if (res.err == QErr::kOk) {
-    SyncTracker(ctx, argv[1], *q);
+    SyncTracker(ctx, argv[1], *q, has_now, now_ms);
   }
   ValkeyModule_CloseKey(key);
 
@@ -1154,7 +1202,7 @@ int CmdCancel(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   ValkeyModule_ReplyWithMap(ctx, 3);
-  ReplyKVI64(ctx, "ok", 1);
+  ReplyKVBool(ctx, "ok", true);
   ReplyKVU64(ctx, "cascaded_dead", res.cascaded_dead);
   ReplyKVU64(ctx, "unblocked_ready", res.unblocked_ready);
   return VALKEYMODULE_OK;
@@ -1213,7 +1261,7 @@ int CmdInfo(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   ReplyKVU64(ctx, "dead", info.dead);
   ReplyKVU64(ctx, "cancelled", info.cancelled);
   ReplyKVU64(ctx, "dedup_entries", info.dedup_entries);
-  ReplyKVI64(ctx, "paused", info.paused ? 1 : 0);
+  ReplyKVBool(ctx, "paused", info.paused);
   ReplyKVI64(ctx, "next_wake_ms", info.next_wake_ms);
   ReplyKVU64(ctx, "enqueued", info.stats.enqueued);
   ReplyKVU64(ctx, "dedup_hits", info.stats.dedup_hits);
@@ -1527,12 +1575,10 @@ int CmdTick(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       limit = static_cast<uint32_t>(v);
       pos += 2;
     } else if (EqIgnoreCase(kw, "MAX_COMPLETED")) {
-      int64_t v = 0;
-      if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &v) || v < 0 || v > 10000000) {
+      if (!ParseMaxCompleted(argv, argc, pos, &max_completed_override)) {
         return ValkeyModule_ReplyWithError(ctx, "ERR invalid MAX_COMPLETED");
       }
       has_max_completed = true;
-      max_completed_override = static_cast<uint32_t>(v);
       pos += 2;
     } else {
       return ValkeyModule_ReplyWithError(ctx, "ERR syntax error in Q.TICK");

@@ -167,10 +167,15 @@ assert_eq [llength [kv_get $cur_sub nodes]] 3 "1-RTT GraphRAG current subgraph h
 set hist_sub [redis_command $fd EVAL $lua_script 2 idx:mem mem:graph "@summary:Alice" 2 1500]
 assert_eq [llength [kv_get $hist_sub nodes]] 2 "1-RTT GraphRAG historical subgraph at t=1500 has 2 nodes"
 
+# Compact subgraph for lightweight LLM GraphRAG prompt assembly
+set compact_sub [redis_command $fd G.SUBGRAPH mem:graph SEEDS 1 alice DEPTH 2 DIR OUT COMPACT]
+assert_eq [llength [kv_get $compact_sub nodes]] 3 "COMPACT GraphRAG subgraph has 3 nodes"
+assert_eq [lindex [kv_get $compact_sub edges] 0] {alice proj_new LEADS} "COMPACT edge triple matches"
+
 # PPR reranking from discovered seed
 set ppr [redis_command $fd G.PPR mem:graph SEEDS 1 alice 1.0 WEIGHTED_SEEDS ITER 20 TOPK 5 EXCLUDE_SEEDS]
 assert_eq [llength $ppr] 2 "PPR returns proj_new and risk_1"
-assert_eq [lindex [lindex $ppr 0] 0] "proj_new" "PPR top-1 is proj_new"
+assert_eq [kv_get [lindex $ppr 0] node] "proj_new" "PPR top-1 is proj_new"
 
 # A direct graph upload cannot silently take ownership of an indexed hash.
 set empty_graph [binary format iiiiii 0x52474D47 1 0 0 0 0]

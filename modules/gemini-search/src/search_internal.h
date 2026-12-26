@@ -1,10 +1,12 @@
 #pragma once
 
 #include "cluster_codec.h"
+#include "hybrid_fusion.h"
 #include "search_commands.h"
 #include "search_executor.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -14,6 +16,34 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+
+// Document attributes stay strings in both protocols. Use a round-trip
+// representation so the attribute and the numeric score agree for small RRFs.
+inline std::string HybridScoreString(double score) {
+  char buf[64];
+  const auto result = std::to_chars(buf, buf + sizeof(buf), score, std::chars_format::general);
+  return std::string(buf, result.ptr);
+}
+
+// RESP3 puts scores in the result map. RESP2 carries a score next to the id
+// only for NOCONTENT, otherwise the existing document fields carry it.
+template <class Options>
+inline long HybridRowWidth(const Options& opts) {
+  return 1 + (opts.withscores && opts.nocontent) + opts.withpayloads + !opts.nocontent;
+}
+
+template <class Options>
+inline void ReplyHybridHit(ValkeyModuleCtx* ctx, const Options& opts, std::string_view id, double score, bool resp3) {
+  if (resp3) {
+    ValkeyModule_ReplyWithMap(ctx, 1 + opts.withscores + opts.withpayloads + !opts.nocontent);
+    ValkeyModule_ReplyWithSimpleString(ctx, "id");
+  }
+  ValkeyModule_ReplyWithStringBuffer(ctx, id.data(), id.size());
+  if (opts.withscores && (resp3 || opts.nocontent)) {
+    if (resp3) ValkeyModule_ReplyWithSimpleString(ctx, "score");
+    ValkeyModule_ReplyWithDouble(ctx, score);
+  }
+}
 
 void ReplyAggFieldValue(ValkeyModuleCtx* ctx, std::string_view value, bool is_list);
 
@@ -172,7 +202,77 @@ inline void ReplyWithMapOrArray(ValkeyModuleCtx* ctx, long num_pairs) {
     ValkeyModule_ReplyWithArray(ctx, num_pairs * 2);
   }
 }
+
+inline std::string ExplainHybridScore(const HybridConfig& cfg, const HybridHit& h) {
+  if (cfg.method == FusionMethod::kRrf) {
+    return "RRF(k=" + std::to_string(cfg.rrf_k) + ",text_rank=" + std::to_string(h.text_rank) +
+           ",vec_rank=" + std::to_string(h.vector_rank) + ")";
+  }
+  return "LINEAR(alpha=" + std::to_string(cfg.alpha) + ",text_score=" + std::to_string(h.text_score) +
+         ",vec_dist=" + std::to_string(h.vector_distance) + ")";
+}
+
+struct FetchedHybridRow {
+  HybridHit hit;
+  bool has_payload = false;
+  std::string payload;
+  std::vector<std::pair<std::string, std::string>> fields;
+};
+
+// Both background workers and shard fetches own their reply data after the
+// index lock is released. The synchronous reader can still stream stored fields.
+template <class Options, class Row>
+inline int ReplyFetchedHybrid(ValkeyModuleCtx* ctx, const Options& opts, const HybridConfig& cfg, long long total,
+                              const std::vector<Row>& rows) {
+  const bool resp3 = IsResp3Client(ctx);
+  const long count = static_cast<long>(rows.size());
+  if (resp3) {
+    ValkeyModule_ReplyWithMap(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+    ValkeyModule_ReplyWithLongLong(ctx, total);
+    ValkeyModule_ReplyWithSimpleString(ctx, "results");
+    ValkeyModule_ReplyWithArray(ctx, count);
+  } else {
+    ValkeyModule_ReplyWithArray(ctx, 1 + count * HybridRowWidth(opts));
+    ValkeyModule_ReplyWithLongLong(ctx, total);
+  }
+  for (const auto& row : rows) {
+    const auto& hit = row.hit;
+    ReplyHybridHit(ctx, opts, hit.doc_id, hit.score, resp3);
+    if (opts.withpayloads) {
+      if (resp3) ValkeyModule_ReplyWithSimpleString(ctx, "payload");
+      if (row.has_payload) {
+        ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+      } else {
+        ValkeyModule_ReplyWithNull(ctx);
+      }
+    }
+    if (opts.nocontent) continue;
+    if (resp3) ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
+    const long extra = opts.withscores ? (opts.explainscore ? 2 : 1) : 0;
+    ReplyWithMapOrArray(ctx, static_cast<long>(row.fields.size()) + extra);
+    if (opts.withscores) {
+      ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
+      ValkeyModule_ReplyWithCString(ctx, HybridScoreString(hit.score).c_str());
+      if (opts.explainscore) {
+        ValkeyModule_ReplyWithCString(ctx, "__score_explanation");
+        ValkeyModule_ReplyWithCString(ctx, ExplainHybridScore(cfg, hit).c_str());
+      }
+    }
+    for (const auto& [k, v] : row.fields) {
+      ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
+      ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
+    }
+  }
+  if (resp3) {
+    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+    ValkeyModule_ReplyWithArray(ctx, 0);
+  }
+  return VALKEYMODULE_OK;
+}
+
 void TouchIndex(const IndexEntry& entry);
+void SyncCachedConfigLocked();
 int GetDefaultDialect();
 std::string GetDefaultScorerName();
 size_t GetMaxExpansions();

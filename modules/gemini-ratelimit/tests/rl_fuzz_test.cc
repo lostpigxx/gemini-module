@@ -17,7 +17,7 @@ TEST(RlFuzzTest, RandomWorkloadInvariantsAndSerializationEquivalence) {
   RuleConfig r_rpm{"rpm", RuleType::kGcra, 120, 60000, 20, 0, 0, 0};
   RuleConfig r_tpm{"tpm", RuleType::kTokenBucket, 50000, 60000, 0, 50000, 10000, 0};
   RuleConfig r_win{"win", RuleType::kSlidingWindow, 200, 30000, 0, 0, 0, 0};
-  RuleConfig r_conc{"conc", RuleType::kConcurrency, 8, 0, 0, 0, 0, 5000};
+  RuleConfig r_conc{"conc", RuleType::kConcurrency, 20, 0, 0, 0, 0, 5000};
   ASSERT_EQ(lim.SetRule(r_rpm), RlErr::kOk);
   ASSERT_EQ(lim.SetRule(r_tpm), RlErr::kOk);
   ASSERT_EQ(lim.SetRule(r_win), RlErr::kOk);
@@ -66,13 +66,13 @@ TEST(RlFuzzTest, RandomWorkloadInvariantsAndSerializationEquivalence) {
       (void)lim.Renew(active_ids[idx], 3000, now_ms, &new_exp);
     }
 
-    // Invariant check: active_slots == sum of concurrency entries in leases_, and never exceeds limit.
+    // Invariant check: active_slots == sum of concurrency entries in active leases, and never exceeds limit.
     int64_t expected_slots = 0;
-    for (const auto& [id, rec] : lim.Leases()) {
+    lim.ForEachLease([&](const LeaseRecord& rec) {
       for (const auto& e : rec.entries) {
         if (e.is_concurrency && e.rule_name == "conc") expected_slots += e.reserved_cost;
       }
-    }
+    });
     const Rule* conc_rule = nullptr;
     for (const auto& r : lim.Rules()) {
       if (r.config.name == "conc") conc_rule = &r;

@@ -67,10 +67,10 @@ void EncodeRecords(const QuotaLimiter& limiter, std::string* out, const ChunkSin
   if (emit) {
     uint64_t size = kHeaderBytes;
     for (const auto& rule : limiter.Rules()) size += kRuleBytes + rule.config.name.size();
-    for (const auto& [id, rec] : limiter.Leases()) {
-      size += kLeaseBytes + id.size();
+    limiter.ForEachLease([&](const LeaseRecord& rec) {
+      size += kLeaseBytes + rec.lease_id.size();
       for (const auto& entry : rec.entries) size += kEntryBytes + entry.rule_name.size();
-    }
+    });
     total = (size + kDefaultAofChunkSize - 1) / kDefaultAofChunkSize;
   }
   auto flush = [&] {
@@ -118,8 +118,8 @@ void EncodeRecords(const QuotaLimiter& limiter, std::string* out, const ChunkSin
 
   // Leases (sorted by lease_id for deterministic output)
   std::vector<const LeaseRecord*> sorted_leases;
-  sorted_leases.reserve(limiter.Leases().size());
-  for (const auto& [id, rec] : limiter.Leases()) sorted_leases.push_back(&rec);
+  sorted_leases.reserve(limiter.ActiveLeaseCount());
+  limiter.ForEachLease([&](const LeaseRecord& rec) { sorted_leases.push_back(&rec); });
   std::sort(sorted_leases.begin(), sorted_leases.end(),
             [](const LeaseRecord* a, const LeaseRecord* b) { return a->lease_id < b->lease_id; });
 
@@ -175,7 +175,7 @@ bool ReadLease(gemini::BinReader& rd, LeaseRecord& rec, uint32_t num_rules) {
       !rd.ReadI64(&rec.expire_ms) || !rd.ReadU64(&rec.seq) || !rd.ReadU32(&entries) || entries > num_rules) {
     return false;
   }
-  rec.entries.reserve(entries);
+  rec.entries.reserve_exact(entries);
   for (uint32_t j = 0; j < entries; ++j) {
     LeaseRuleEntry e;
     uint8_t conc = 0;
@@ -306,8 +306,8 @@ void ComputeCanonicalDigest(const QuotaLimiter& limiter, uint8_t out_digest[16])
   }
 
   std::vector<const LeaseRecord*> sorted_leases;
-  sorted_leases.reserve(limiter.Leases().size());
-  for (const auto& [id, rec] : limiter.Leases()) sorted_leases.push_back(&rec);
+  sorted_leases.reserve(limiter.ActiveLeaseCount());
+  limiter.ForEachLease([&](const LeaseRecord& rec) { sorted_leases.push_back(&rec); });
   std::sort(sorted_leases.begin(), sorted_leases.end(),
             [](const LeaseRecord* a, const LeaseRecord* b) { return a->lease_id < b->lease_id; });
 

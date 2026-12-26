@@ -1215,6 +1215,49 @@ def test_search_cluster_phase69(
             ),
         ]
 
+        # The same non-zero sub-micro scores must survive both wire formats.
+        tiny = ["FT.HYBRID", "p69_hyb", "SEARCH", "redis", "VSIM", "@emb", "$qv", "KNN", "12",
+                "COMBINE", "RRF", "CONSTANT", "10000000", "PARAMS", "2", "qv", qv,
+                "WITHSCORES", "NOCONTENT", "LIMIT", "0", "5", "DIALECT", "2"]
+
+        def check_hybrid_precision(resp2, resp3):
+            flat = resp2.execute_command(*tiny)
+            rows = resp3.execute_command(*tiny)[b"results"]
+            assert len(rows) == 5 and len(flat) == 1 + 2 * len(rows)
+            for pos, row in enumerate(rows):
+                assert flat[2 * pos + 1] == row[b"id"], (flat, rows)
+                score = row[b"score"]
+                assert isinstance(score, float) and 0 < score < 1e-6
+                assert float(flat[2 * pos + 2]) == score, (flat, rows)
+
+            count_only = tiny.copy()
+            count_only[count_only.index("LIMIT") + 2] = "0"
+            assert resp2.execute_command(*count_only) == [flat[0]]
+            counted = resp3.execute_command(*count_only)
+            assert counted[b"total_results"] == flat[0] and counted[b"results"] == []
+
+            with_fields = [arg for arg in tiny if arg != "NOCONTENT"]
+            pairs = resp2.execute_command(*with_fields)
+            hits = resp3.execute_command(*with_fields)[b"results"]
+            assert len(hits) == len(rows) and len(pairs) == len(flat)
+            for pos, hit in enumerate(hits):
+                assert hit[b"id"] == pairs[2 * pos + 1] == rows[pos][b"id"]
+                fields = pairs[2 * pos + 2]
+                attrs = dict(zip(fields[::2], fields[1::2]))
+                assert float(attrs[b"__hybrid_score"]) == hit[b"score"] == rows[pos][b"score"]
+                assert float(hit[b"extra_attributes"][b"__hybrid_score"]) == hit[b"score"]
+
+        threshold = sa.execute_command("FT.CONFIG", "GET", "ASYNC_MIN_DOCS")[0][1]
+        with node_client(protocol=3, host="127.0.0.1", port=sa_port, decode_responses=False) as sa3:
+            try:
+                for minimum in (0, 1):
+                    sa.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", minimum)
+                    check_hybrid_precision(sa_raw, sa3)
+            finally:
+                sa.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", threshold)
+        with node_client(protocol=3, host="127.0.0.1", port=ports[0], decode_responses=False) as peer3:
+            check_hybrid_precision(nodes_raw[0], peer3)
+
         for label, cmd, nidx in hybrid_queries:
             exp_raw = sa_raw.execute_command(*cmd)
             got_raw = nodes_raw[nidx].execute_command(*cmd)

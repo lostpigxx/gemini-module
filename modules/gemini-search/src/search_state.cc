@@ -68,6 +68,22 @@ static std::unordered_map<std::string, std::string> g_config = {
     {"CLUSTER_AGG_MAX_GROUPS", "100000"},
 };
 
+// Lock-free atomic mirrors of hot config keys (updated under g_config_mutex via SyncCachedConfigLocked).
+static std::atomic<int> g_cfg_default_dialect{2};
+static std::atomic<int> g_cfg_default_scorer{0};  // 0=BM25, 1=TFIDF, 2=TFIDF.DOCNORM, 3=DISMAX, 4=DOCSCORE
+static std::atomic<long long> g_cfg_timeout_ms{500};
+static std::atomic<size_t> g_cfg_max_expansions{200};
+static std::atomic<size_t> g_cfg_min_stem_len{3};
+static std::atomic<size_t> g_cfg_max_search_results{1000000};
+static std::atomic<size_t> g_cfg_async_min_docs{5000};
+static std::atomic<bool> g_cfg_on_timeout_return{false};
+static std::atomic<bool> g_cfg_cluster_enabled{true};
+static std::atomic<int> g_cfg_cluster_rpc_port_offset{20000};
+static std::atomic<uint64_t> g_cfg_cluster_query_timeout_ms{5000};
+static std::atomic<size_t> g_cfg_cluster_max_scatter_limit{10000};
+static std::atomic<bool> g_cfg_cluster_bm25_dfs{false};
+static std::atomic<size_t> g_cfg_cluster_agg_max_groups{100000};
+
 std::unordered_map<std::string, std::shared_ptr<IndexEntry>>& GetIndices() { return g_indices; }
 std::shared_mutex& GetIndicesMutex() { return g_indices_mutex; }
 std::shared_mutex& GetAliasesMutex() { return g_aliases_mutex; }
@@ -100,63 +116,101 @@ static bool ReadConfigValue(const char* key, std::string& out) {
   return true;
 }
 
-int GetDefaultDialect() {
-  std::string val;
-  if (ReadConfigValue("DEFAULT_DIALECT", val)) {
+void SyncCachedConfigLocked() {
+  auto parse_ll = [&](const char* key, long long def_val, long long min_val) -> long long {
+    auto it = g_config.find(key);
+    if (it == g_config.end()) return def_val;
     char* ep = nullptr;
-    long v = std::strtol(val.c_str(), &ep, 10);
-    if (*ep == '\0' && v >= 1) return static_cast<int>(v);
+    long long v = std::strtoll(it->second.c_str(), &ep, 10);
+    return (ep != it->second.c_str() && *ep == '\0' && v >= min_val) ? v : def_val;
+  };
+  g_cfg_default_dialect.store(static_cast<int>(parse_ll("DEFAULT_DIALECT", 2, 1)), std::memory_order_relaxed);
+  {
+    int sc = 0;
+    auto it = g_config.find("DEFAULT_SCORER");
+    if (it != g_config.end()) {
+      std::string val = it->second;
+      for (char& c : val) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      if (val == "TFIDF")
+        sc = 1;
+      else if (val == "TFIDF.DOCNORM")
+        sc = 2;
+      else if (val == "DISMAX")
+        sc = 3;
+      else if (val == "DOCSCORE")
+        sc = 4;
+    }
+    g_cfg_default_scorer.store(sc, std::memory_order_relaxed);
   }
-  return 2;
+  g_cfg_timeout_ms.store(parse_ll("TIMEOUT", 500, 0), std::memory_order_relaxed);
+  g_cfg_max_expansions.store(static_cast<size_t>(parse_ll("MAXEXPANSIONS", 200, 1)), std::memory_order_relaxed);
+  g_cfg_min_stem_len.store(static_cast<size_t>(parse_ll("MINSTEMLEN", 3, 1)), std::memory_order_relaxed);
+  g_cfg_max_search_results.store(static_cast<size_t>(parse_ll("MAXSEARCHRESULTS", 1000000, 0)),
+                                 std::memory_order_relaxed);
+  g_cfg_async_min_docs.store(static_cast<size_t>(parse_ll("ASYNC_MIN_DOCS", 5000, 0)), std::memory_order_relaxed);
+  {
+    auto it = g_config.find("ON_TIMEOUT");
+    g_cfg_on_timeout_return.store(it != g_config.end() && MatchArg(it->second, "RETURN"), std::memory_order_relaxed);
+  }
+  {
+    auto it = g_config.find("CLUSTER_ENABLED");
+    bool ce = true;
+    if (it != g_config.end()) {
+      ce = it->second != "0" && !MatchArg(it->second, "FALSE") && !MatchArg(it->second, "NO");
+    }
+    g_cfg_cluster_enabled.store(ce, std::memory_order_relaxed);
+  }
+  {
+    long long off = parse_ll("CLUSTER_RPC_PORT_OFFSET", 20000, 0);
+    g_cfg_cluster_rpc_port_offset.store((off <= 50000) ? static_cast<int>(off) : 20000, std::memory_order_relaxed);
+  }
+  g_cfg_cluster_query_timeout_ms.store(static_cast<uint64_t>(parse_ll("CLUSTER_QUERY_TIMEOUT_MS", 5000, 1)),
+                                       std::memory_order_relaxed);
+  g_cfg_cluster_max_scatter_limit.store(static_cast<size_t>(parse_ll("CLUSTER_MAX_SCATTER_LIMIT", 10000, 1)),
+                                        std::memory_order_relaxed);
+  {
+    auto it = g_config.find("CLUSTER_BM25_DFS");
+    bool dfs =
+        (it != g_config.end()) && (it->second == "1" || MatchArg(it->second, "TRUE") || MatchArg(it->second, "YES"));
+    g_cfg_cluster_bm25_dfs.store(dfs, std::memory_order_relaxed);
+  }
+  g_cfg_cluster_agg_max_groups.store(static_cast<size_t>(parse_ll("CLUSTER_AGG_MAX_GROUPS", 100000, 1)),
+                                     std::memory_order_relaxed);
+}
+
+int GetDefaultDialect() {
+  return g_cfg_default_dialect.load(std::memory_order_relaxed);
 }
 
 std::string GetDefaultScorerName() {
-  std::string val;
-  if (ReadConfigValue("DEFAULT_SCORER", val) && !val.empty()) {
-    for (char& c : val) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    return val;
+  switch (g_cfg_default_scorer.load(std::memory_order_relaxed)) {
+    case 1:
+      return "TFIDF";
+    case 2:
+      return "TFIDF.DOCNORM";
+    case 3:
+      return "DISMAX";
+    case 4:
+      return "DOCSCORE";
+    default:
+      return "BM25";
   }
-  return "BM25";
 }
 
 size_t GetMaxExpansions() {
-  std::string val;
-  if (ReadConfigValue("MAXEXPANSIONS", val)) {
-    char* ep = nullptr;
-    long v = std::strtol(val.c_str(), &ep, 10);
-    if (*ep == '\0' && v > 0) return static_cast<size_t>(v);
-  }
-  return 200;
+  return g_cfg_max_expansions.load(std::memory_order_relaxed);
 }
 
 size_t GetMinStemLen() {
-  std::string val;
-  if (ReadConfigValue("MINSTEMLEN", val)) {
-    char* ep = nullptr;
-    long v = std::strtol(val.c_str(), &ep, 10);
-    if (*ep == '\0' && v >= 1) return static_cast<size_t>(v);
-  }
-  return 3;
+  return g_cfg_min_stem_len.load(std::memory_order_relaxed);
 }
 
 size_t GetMaxSearchResults() {
-  std::string val;
-  if (ReadConfigValue("MAXSEARCHRESULTS", val)) {
-    char* ep = nullptr;
-    long long v = std::strtoll(val.c_str(), &ep, 10);
-    if (*ep == '\0' && v >= 0) return static_cast<size_t>(v);
-  }
-  return 1000000;
+  return g_cfg_max_search_results.load(std::memory_order_relaxed);
 }
 
 size_t GetAsyncMinDocs() {
-  std::string val;
-  if (ReadConfigValue("ASYNC_MIN_DOCS", val)) {
-    char* ep = nullptr;
-    long long v = std::strtoll(val.c_str(), &ep, 10);
-    if (*ep == '\0' && v >= 0) return static_cast<size_t>(v);
-  }
-  return 0;
+  return g_cfg_async_min_docs.load(std::memory_order_relaxed);
 }
 
 size_t GetBgIndexMinKeys() {
@@ -190,82 +244,40 @@ uint64_t GetBgIndexTickMs() {
 }
 
 bool GetClusterEnabledConfig() {
-  std::string val;
-  if (ReadConfigValue("CLUSTER_ENABLED", val)) {
-    return val != "0" && !MatchArg(val, "FALSE") && !MatchArg(val, "NO");
-  }
-  return true;
+  return g_cfg_cluster_enabled.load(std::memory_order_relaxed);
 }
 
 int GetClusterRpcPortOffset() {
-  std::string val;
-  if (ReadConfigValue("CLUSTER_RPC_PORT_OFFSET", val)) {
-    char* ep = nullptr;
-    long v = std::strtol(val.c_str(), &ep, 10);
-    if (*ep == '\0' && v >= 0 && v <= 50000) return static_cast<int>(v);
-  }
-  return 20000;
+  return g_cfg_cluster_rpc_port_offset.load(std::memory_order_relaxed);
 }
 
 long long GetQueryTimeoutMs(bool scatter) {
   if (scatter) {
     return static_cast<long long>(GetClusterQueryTimeoutMs());
   }
-  std::string val;
-  if (ReadConfigValue("TIMEOUT", val)) {
-    char* end = nullptr;
-    long long ms = std::strtoll(val.c_str(), &end, 10);
-    if (end != val.c_str() && *end == '\0' && ms >= 0) return ms;
-  }
-  return 500;
+  return g_cfg_timeout_ms.load(std::memory_order_relaxed);
 }
 
 uint64_t GetClusterQueryTimeoutMs() {
-  std::string val;
-  if (ReadConfigValue("CLUSTER_QUERY_TIMEOUT_MS", val)) {
-    char* ep = nullptr;
-    long long v = std::strtoll(val.c_str(), &ep, 10);
-    if (*ep == '\0' && v > 0) return static_cast<uint64_t>(v);
-  }
-  return 5000;
+  return g_cfg_cluster_query_timeout_ms.load(std::memory_order_relaxed);
 }
 
 size_t GetClusterMaxScatterLimit() {
-  std::string val;
-  if (ReadConfigValue("CLUSTER_MAX_SCATTER_LIMIT", val)) {
-    char* ep = nullptr;
-    long long v = std::strtoll(val.c_str(), &ep, 10);
-    if (*ep == '\0' && v > 0) return static_cast<size_t>(v);
-  }
-  return 10000;
+  return g_cfg_cluster_max_scatter_limit.load(std::memory_order_relaxed);
 }
 
 bool GetClusterBm25Dfs() {
-  std::string val;
-  if (ReadConfigValue("CLUSTER_BM25_DFS", val)) {
-    return val == "1" || MatchArg(val, "TRUE") || MatchArg(val, "YES");
-  }
-  return false;
+  return g_cfg_cluster_bm25_dfs.load(std::memory_order_relaxed);
 }
 
 size_t GetClusterAggMaxGroups() {
-  std::string val;
-  if (ReadConfigValue("CLUSTER_AGG_MAX_GROUPS", val)) {
-    char* ep = nullptr;
-    long long v = std::strtoll(val.c_str(), &ep, 10);
-    if (*ep == '\0' && v > 0) return static_cast<size_t>(v);
-  }
-  return 100000;
+  return g_cfg_cluster_agg_max_groups.load(std::memory_order_relaxed);
 }
 
 uint64_t NextIndexGeneration() { return g_next_index_generation++; }
 
 bool IsOnTimeoutReturn() {
-  std::string val;
-  if (ReadConfigValue("ON_TIMEOUT", val)) {
-    return MatchArg(val, "RETURN");
-  }
-  return false;
+  return g_cfg_on_timeout_return.load(std::memory_order_relaxed);
 }
 
 int ReplyQueryError(ValkeyModuleCtx* ctx, const char* error) {
@@ -398,6 +410,7 @@ void ClearAllGlobalState() {
         {"CLUSTER_BM25_DFS", "0"},
         {"CLUSTER_AGG_MAX_GROUPS", "100000"},
     };
+    SyncCachedConfigLocked();
   }
 }
 

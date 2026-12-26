@@ -535,3 +535,131 @@ TEST(QueryParserTest, IsMissingAndIsEmptyParseAndEvaluate) {
   auto r_bad = EvaluateQuery(pq_bad.root, spec, ds, tags, nums, texts, geos, err);
   EXPECT_FALSE(err.empty());
 }
+
+TEST(QueryParserTest, FastAndLimitAndScoredTagTextParity) {
+  IndexSpec spec;
+  spec.name = "fast_and";
+  FieldSpec f_title;
+  f_title.name = "title";
+  f_title.type = FieldType::kText;
+  f_title.weight = 2.0;
+  FieldSpec f_body;
+  f_body.name = "body";
+  f_body.type = FieldType::kText;
+  FieldSpec f_cat;
+  f_cat.name = "cat";
+  f_cat.type = FieldType::kTag;
+  FieldSpec f_price;
+  f_price.name = "price";
+  f_price.type = FieldType::kNumeric;
+  spec.fields = {f_title, f_body, f_cat, f_price};
+
+  DocumentStore ds;
+  TagFieldIndices tags;
+  NumericFieldIndices nums;
+  TextFieldIndices texts;
+  GeoFieldIndices geos;
+
+  // Insert 600 docs spanning multiple 256-entry PostingList pages, then remove/re-add
+  // to exercise non-aligned internal doc_ids between TagIndex and TextIndex.
+  for (int i = 0; i < 600; i++) {
+    std::string id = "d:" + std::to_string(i);
+    std::string title = (i % 3 == 0) ? "redis search" : "other topic";
+    std::string body = (i % 2 == 0) ? "distributed compression engine" : "plain content";
+    std::string cat = (i % 4 == 0) ? "tech" : "news";
+    double price = static_cast<double>(i);
+    ds.Add(id, {{"title", title}, {"body", body}, {"cat", cat}, {"price", std::to_string(i)}});
+    tags.GetOrCreate("cat").Add(cat, id);
+    nums.GetOrCreate("price").Add(price, id);
+    if (i != 5) texts.GetOrCreate("title").Add(id, title);  // offset title IDs vs tag IDs
+    texts.GetOrCreate("body").Add(id, body);
+  }
+  // Churn a few docs so free_ids_ slot reuse is also exercised.
+  for (int i : {12, 24, 300}) {
+    std::string id = "d:" + std::to_string(i);
+    tags.GetOrCreate("cat").Remove("tech", id);
+    texts.GetOrCreate("title").Remove(id);
+    texts.GetOrCreate("body").Remove(id);
+    nums.GetOrCreate("price").Remove(static_cast<double>(i), id);
+    ds.Remove(id);
+  }
+
+  QueryOptions qopts;
+  std::string err;
+
+  // 1. Multi-term unscoped TEXT + TAG: verify TryEvaluateFastAndLimit matches EvaluateQuery exactly.
+  {
+    ParsedQuery pq;
+    ASSERT_TRUE(ParseQuery("redis compression @cat:{tech}", pq, err, qopts)) << err;
+    EXPECT_TRUE(IsFastSyncAndQuery(pq.root, true));
+    auto full = EvaluateQuery(pq.root, spec, ds, tags, nums, texts, geos, err, qopts);
+    ASSERT_TRUE(err.empty());
+    ASSERT_GT(full.size(), 20u);
+
+    std::vector<std::string> fast_all;
+    size_t fast_total = 0;
+    ASSERT_TRUE(TryEvaluateFastAndLimit(pq.root, spec, ds, tags, nums, texts, qopts, nullptr, 0, 1000, fast_all,
+                                        fast_total, err));
+    ASSERT_TRUE(err.empty());
+    EXPECT_EQ(fast_total, full.size());
+    std::sort(fast_all.begin(), fast_all.end());
+    EXPECT_EQ(fast_all, full);
+
+    std::vector<std::string> page;
+    size_t page_total = 0;
+    ASSERT_TRUE(
+        TryEvaluateFastAndLimit(pq.root, spec, ds, tags, nums, texts, qopts, nullptr, 5, 10, page, page_total, err));
+    EXPECT_EQ(page_total, full.size());
+    EXPECT_EQ(page.size(), 10u);
+
+    // Scored BM25 & DISMAX parity: same doc set and positive scores.
+    auto scored_bm25 = EvaluateQueryScored(pq.root, spec, ds, tags, nums, texts, geos, err, qopts);
+    ASSERT_TRUE(err.empty());
+    EXPECT_EQ(scored_bm25.size(), full.size());
+    std::vector<std::string> scored_ids;
+    for (const auto& sr : scored_bm25) {
+      EXPECT_GT(sr.score, 1.0);
+      scored_ids.push_back(sr.doc_id);
+    }
+    std::sort(scored_ids.begin(), scored_ids.end());
+    EXPECT_EQ(scored_ids, full);
+
+    QueryOptions dismax_opts = qopts;
+    dismax_opts.scorer = ScorerType::kDismax;
+    auto scored_dismax = EvaluateQueryScored(pq.root, spec, ds, tags, nums, texts, geos, err, dismax_opts);
+    ASSERT_TRUE(err.empty());
+    EXPECT_EQ(scored_dismax.size(), full.size());
+  }
+
+  // 2. TAG + NUMERIC + TEXT conjunction.
+  {
+    ParsedQuery pq;
+    ASSERT_TRUE(ParseQuery("redis engine @cat:{tech} @price:[100 400]", pq, err, qopts)) << err;
+    auto full = EvaluateQuery(pq.root, spec, ds, tags, nums, texts, geos, err, qopts);
+    ASSERT_TRUE(err.empty());
+    std::vector<std::string> fast_all;
+    size_t fast_total = 0;
+    ASSERT_TRUE(TryEvaluateFastAndLimit(pq.root, spec, ds, tags, nums, texts, qopts, nullptr, 0, 1000, fast_all,
+                                        fast_total, err));
+    EXPECT_EQ(fast_total, full.size());
+    std::sort(fast_all.begin(), fast_all.end());
+    EXPECT_EQ(fast_all, full);
+  }
+
+  // 3. Pure multi-term TEXT AND across multiple TEXT fields.
+  {
+    ParsedQuery pq;
+    ASSERT_TRUE(ParseQuery("redis compression", pq, err, qopts)) << err;
+    EXPECT_TRUE(IsFastSyncAndQuery(pq.root, false));
+    EXPECT_FALSE(IsFastSyncAndQuery(pq.root, true));
+    auto full = EvaluateQuery(pq.root, spec, ds, tags, nums, texts, geos, err, qopts);
+    ASSERT_TRUE(err.empty());
+    std::vector<std::string> fast_all;
+    size_t fast_total = 0;
+    ASSERT_TRUE(TryEvaluateFastAndLimit(pq.root, spec, ds, tags, nums, texts, qopts, nullptr, 0, 1000, fast_all,
+                                        fast_total, err));
+    EXPECT_EQ(fast_total, full.size());
+    std::sort(fast_all.begin(), fast_all.end());
+    EXPECT_EQ(fast_all, full);
+  }
+}

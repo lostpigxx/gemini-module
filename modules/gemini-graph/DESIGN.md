@@ -55,7 +55,8 @@
   - 子图遍历仅将已输出的种子记入访问集合。带权最短路径将溢出候选排在所有有限候选之后。
     选中路径的累计权重不能表示时返回错误。
   - 新边按插入顺序追加，重载、全量同步和 `COPY` 按边 ID 重建邻接表。ID 复用后，截断结果与等长路径的选择可能改变。
-  - 个性化 PageRank（`G.PPR`）：仅维护稀疏活跃前沿（active frontier），无权边走 3.3× 单位权重快路径，迭代次数受 `GeminiGraph.ppr-max-iters` 上限保护。
+  - 个性化 PageRank（`G.PPR`）：维护稀疏活跃前沿（`n <= 16384` 直接走 SoA 密集数组，大图先走扁平开放寻址表、前沿扩张时自动晋升为密集数组），按节点惰性缓存过滤并归一化后的转移边（消除逐迭代 `EdgeStore` 查找与重复除法），并在 L1 变化量 `< 1e-6` 时提前收敛；迭代次数受 `GeminiGraph.ppr-max-iters` 上限保护。
+  - `G.SUBGRAPH` 支持可选 `COMPACT` 标志，以轻量 3 元数组 `[src, dst, type]` 替代 9/10 字段时间边 Map；`G.PPR` 返回 `[{"node": ..., "score": ...}, ...]` Map 列表，与 `G.NEIGHBORS` 保持一致。RESP3 原生返回 Bool（`found`/`truncated`）与 Double（`weight`/`total_weight`/`score`/`dead_adj_ratio`），领域错误采用统一大写前缀（`GNODENOTFOUND`/`GNODEEXISTS`/`GEDGENOTFOUND`/`GSUPERSEDED`/`GDEPTHLIMIT`/`GOVERFLOW`）。
   - `G.PPR` 分别验证等权和带权的完整语法，歧义时要求前置 `TYPES` 或 `WEIGHTED_SEEDS`。
     种子权重和同一节点的邻边权重分别按最大值缩放后归一化。
   - 写命令关闭隐式变更通知，数据实际改变时显式触发 `WATCH`。内存估算包括节点记录和外部 ID 索引的堆缓冲。

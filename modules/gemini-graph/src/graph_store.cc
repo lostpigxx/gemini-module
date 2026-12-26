@@ -11,13 +11,6 @@ namespace {
 
 bool IsValidWeight(double w) noexcept { return std::isfinite(w) && w >= 0.0; }
 
-bool ContainsSym(const std::vector<SymId>& filter, SymId id) noexcept {
-  for (SymId s : filter) {
-    if (s == id) return true;
-  }
-  return false;
-}
-
 }  // namespace
 
 void Graph::AddLabelToIndex(SymId label, NodeId id) {
@@ -147,11 +140,6 @@ GraphErr Graph::SetNode(std::string_view ext_id, const NodeSetOptions& opts, boo
 const NodeRecord* Graph::GetNode(std::string_view ext_id) const noexcept {
   NodeId id = FindNodeId(ext_id);
   if (id == kInvalidNodeId) return nullptr;
-  return &nodes_[id];
-}
-
-const NodeRecord* Graph::GetNodeById(NodeId id) const noexcept {
-  if (id >= nodes_.size() || !nodes_[id].alive) return nullptr;
   return &nodes_[id];
 }
 
@@ -402,8 +390,7 @@ GraphErr Graph::AddEdge(std::string_view src_ext, std::string_view dst_ext, std:
   return GraphErr::kOk;
 }
 
-const EdgeRecord* Graph::GetEdge(EdgeId id) const noexcept {
-  if (id < edges_.size()) return edges_[id].alive ? &edges_[id] : nullptr;
+const EdgeRecord* Graph::GetSparseEdge(EdgeId id) const noexcept {
   auto it = sparse_edges_.find(id);
   return it != sparse_edges_.end() && it->second.alive ? &it->second : nullptr;
 }
@@ -541,23 +528,6 @@ GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::
 
   if (new_edge_id_out) *new_edge_id_out = new_id;
   return GraphErr::kOk;
-}
-
-bool Graph::EdgeMatchesFilter(const AdjEntry& entry, const std::vector<SymId>& type_filter,
-                              const TimeFilter& tf) const noexcept {
-  if (entry.IsDeleted()) return false;
-  if (!type_filter.empty() && !ContainsSym(type_filter, entry.type_id)) return false;
-
-  switch (tf.mode) {
-    case TimeFilterMode::kCurrent:
-      // Fast path: inline expired bit avoids touching EdgeStore altogether.
-      return !entry.IsExpired();
-    case TimeFilterMode::kAll:
-      return true;
-    case TimeFilterMode::kAt:
-      return GetEdge(entry.edge_id)->temporal.IsActiveAt(tf.ts_ms);
-  }
-  return false;
 }
 
 uint64_t Graph::Degree(NodeId id, Direction dir, const std::vector<SymId>& type_filter,

@@ -5,14 +5,79 @@
 #include <limits>
 #include <queue>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace gemini_graph {
 
 namespace {
 
+// Lightweight open-addressed uint32_t set (sentinel = UINT32_MAX).
+// Eliminates per-node heap allocations during bounded BFS subgraph extraction.
+class FlatIdSet {
+ public:
+  explicit FlatIdSet(size_t expected) {
+    size_t cap = 64;
+    size_t target = std::min<size_t>(expected, 4096) * 2;
+    while (cap < target) cap <<= 1;
+    slots_.assign(cap, kEmpty);
+    mask_ = cap - 1;
+  }
+
+  bool Contains(uint32_t id) const noexcept {
+    size_t idx = Hash(id) & mask_;
+    while (true) {
+      uint32_t cur = slots_[idx];
+      if (cur == id) return true;
+      if (cur == kEmpty) return false;
+      idx = (idx + 1) & mask_;
+    }
+  }
+
+  // Returns true if inserted (was not already present).
+  bool Insert(uint32_t id) {
+    if ((size_ + 1) * 2 > slots_.size()) Rehash(slots_.size() * 2);
+    size_t idx = Hash(id) & mask_;
+    while (true) {
+      uint32_t cur = slots_[idx];
+      if (cur == id) return false;
+      if (cur == kEmpty) {
+        slots_[idx] = id;
+        ++size_;
+        return true;
+      }
+      idx = (idx + 1) & mask_;
+    }
+  }
+
+ private:
+  static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
+
+  static uint32_t Hash(uint32_t x) noexcept {
+    x = ((x >> 16) ^ x) * 0x45d9f3bu;
+    x = ((x >> 16) ^ x) * 0x45d9f3bu;
+    return (x >> 16) ^ x;
+  }
+
+  void Rehash(size_t new_cap) {
+    std::vector<uint32_t> next(new_cap, kEmpty);
+    size_t new_mask = new_cap - 1;
+    for (uint32_t v : slots_) {
+      if (v == kEmpty) continue;
+      size_t idx = Hash(v) & new_mask;
+      while (next[idx] != kEmpty) idx = (idx + 1) & new_mask;
+      next[idx] = v;
+    }
+    slots_.swap(next);
+    mask_ = new_mask;
+  }
+
+  std::vector<uint32_t> slots_;
+  size_t mask_ = 0;
+  size_t size_ = 0;
+};
+
 bool NodeMatchesLabels(const NodeRecord& nr, const std::vector<SymId>& label_filter) noexcept {
   if (label_filter.empty()) return true;
+  if (nr.labels.empty()) return false;
   for (SymId want : label_filter) {
     if (std::binary_search(nr.labels.begin(), nr.labels.end(), want)) {
       return true;
@@ -62,28 +127,29 @@ SubgraphResult ExtractSubgraph(const Graph& g, const SubgraphQuery& q) {
   SubgraphResult res;
   if (q.seeds.empty()) return res;
 
-  std::unordered_set<NodeId> visited_nodes;
-  std::unordered_set<EdgeId> visited_edges;
-  visited_nodes.reserve(std::min<uint32_t>(q.max_nodes, 256));
-  visited_edges.reserve(std::min<uint32_t>(q.max_edges, 512));
+  FlatIdSet visited_nodes(std::min<uint32_t>(q.max_nodes, 256));
+  FlatIdSet visited_edges(std::min<uint32_t>(q.max_edges, 512));
+  res.nodes.reserve(std::min<uint32_t>(q.max_nodes, 64));
+  res.edges.reserve(std::min<uint32_t>(q.max_edges, 128));
 
-  std::queue<std::pair<NodeId, uint32_t>> bfs;
+  std::vector<std::pair<NodeId, uint32_t>> bfs;
+  bfs.reserve(std::min<uint32_t>(q.max_nodes, 64));
   for (NodeId seed : q.seeds) {
     const NodeRecord* nr = g.GetNodeById(seed);
     if (!nr) continue;
-    if (visited_nodes.contains(seed)) continue;
+    if (visited_nodes.Contains(seed)) continue;
     if (res.nodes.size() >= q.max_nodes) {
       res.truncated = true;
       break;
     }
-    visited_nodes.insert(seed);
+    visited_nodes.Insert(seed);
     res.nodes.push_back(seed);
-    bfs.push({seed, 0});
+    bfs.emplace_back(seed, 0u);
   }
 
-  while (!bfs.empty()) {
-    auto [u, depth] = bfs.front();
-    bfs.pop();
+  size_t head = 0;
+  while (head < bfs.size()) {
+    auto [u, depth] = bfs[head++];
     if (depth >= q.max_depth) continue;
 
     ForEachFilteredEdge(g, u, q.dir, q.type_filter, q.time_filter, [&](const AdjEntry& e, bool /*is_out*/) -> bool {
@@ -91,8 +157,8 @@ SubgraphResult ExtractSubgraph(const Graph& g, const SubgraphQuery& q) {
       if (!v_rec) return true;
       if (!NodeMatchesLabels(*v_rec, q.label_filter)) return true;
 
-      bool node_already = (visited_nodes.find(e.neighbor) != visited_nodes.end());
-      bool edge_already = (visited_edges.find(e.edge_id) != visited_edges.end());
+      bool node_already = visited_nodes.Contains(e.neighbor);
+      bool edge_already = visited_edges.Contains(e.edge_id);
 
       // Check MAX_EDGES before adding a new node so edge truncation never leaves orphan nodes.
       if (!edge_already && res.edges.size() >= q.max_edges) {
@@ -106,15 +172,15 @@ SubgraphResult ExtractSubgraph(const Graph& g, const SubgraphQuery& q) {
           // Continue scanning remaining edges of u that may connect to already-visited nodes.
           return true;
         }
-        visited_nodes.insert(e.neighbor);
+        visited_nodes.Insert(e.neighbor);
         res.nodes.push_back(e.neighbor);
         if (depth + 1 < q.max_depth) {
-          bfs.push({e.neighbor, depth + 1});
+          bfs.emplace_back(e.neighbor, depth + 1);
         }
       }
 
       if (!edge_already) {
-        visited_edges.insert(e.edge_id);
+        visited_edges.Insert(e.edge_id);
         res.edges.push_back(e.edge_id);
       }
       return true;

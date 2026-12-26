@@ -11,6 +11,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from xml.sax.saxutils import escape
 from typing import Any
 
 
@@ -42,8 +43,8 @@ def svg_header(w: int, h: int, title: str, subtitle: str) -> list[str]:
     return [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, Helvetica, Arial, sans-serif">',
         f'  <rect x="0" y="0" width="{w}" height="{h}" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>',
-        f'  <text x="28" y="34" font-size="17" font-weight="700" fill="#0F172A">{title}</text>',
-        f'  <text x="28" y="54" font-size="12" fill="#64748B">{subtitle}</text>',
+        f'  <text x="28" y="34" font-size="17" font-weight="700" fill="#0F172A">{escape(title)}</text>',
+        f'  <text x="28" y="54" font-size="12" fill="#64748B">{escape(subtitle)}</text>',
     ]
 
 
@@ -75,7 +76,7 @@ def svg_grouped_bars(
     ly = 74
     for label, color, _ in series:
         lines.append(f'  <rect x="{lx}" y="{ly - 10}" width="12" height="12" rx="3" fill="{color}"/>')
-        lines.append(f'  <text x="{lx + 18}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{label}</text>')
+        lines.append(f'  <text x="{lx + 18}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{escape(label)}</text>')
         lx += 26 + len(label) * 7.2
 
     # Grid & Y axis
@@ -86,7 +87,7 @@ def svg_grouped_bars(
         lines.append(f'  <line x1="{ml}" y1="{py:.1f}" x2="{w - mr}" y2="{py:.1f}" stroke="#E2E8F0" stroke-dasharray="3,3"/>')
         lines.append(f'  <text x="{ml - 10}" y="{py + 4:.1f}" text-anchor="end" font-size="11" fill="#64748B">{fmt_num(yv)}</text>')
 
-    lines.append(f'  <text x="18" y="{mt + ch / 2:.1f}" text-anchor="middle" font-size="11" font-weight="600" fill="#475569" transform="rotate(-90 18 {mt + ch / 2:.1f})">{y_label}</text>')
+    lines.append(f'  <text x="18" y="{mt + ch / 2:.1f}" text-anchor="middle" font-size="11" font-weight="600" fill="#475569" transform="rotate(-90 18 {mt + ch / 2:.1f})">{escape(y_label)}</text>')
 
     # Bars
     n_cat = len(categories)
@@ -99,7 +100,9 @@ def svg_grouped_bars(
     for ci, cat in enumerate(categories):
         gx = ml + ci * group_w + (group_w - total_bars_w) / 2
         cx = ml + ci * group_w + group_w / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{h - mb + 22}" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">{cat}</text>')
+        for row, caption in enumerate(cat.splitlines()):
+            y = h - mb + 22 + row * 15
+            lines.append(f'  <text x="{cx:.1f}" y="{y}" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">{escape(caption)}</text>')
         for si, (_, color, vals) in enumerate(series):
             val = vals[ci]
             bx = gx + si * (bar_w + bar_pad)
@@ -108,7 +111,7 @@ def svg_grouped_bars(
             if val > 0:
                 lines.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="4" fill="{color}"/>')
                 lbl = f"{fmt_num(val)}{unit}"
-                lines.append(f'  <text x="{bx + bar_w / 2:.1f}" y="{by - 6:.1f}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">{lbl}</text>')
+                lines.append(f'  <text x="{bx + bar_w / 2:.1f}" y="{by - 6:.1f}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">{escape(lbl)}</text>')
             else:
                 lines.append(f'  <text x="{bx + bar_w / 2:.1f}" y="{mt + ch - 4:.1f}" text-anchor="middle" font-size="10" fill="#94A3B8">N/A</text>')
 
@@ -150,7 +153,7 @@ def svg_qps_recall_curve(
     for label, color, _ in curves:
         lines.append(f'  <line x1="{lx}" y1="{ly - 4}" x2="{lx + 18}" y2="{ly - 4}" stroke="{color}" stroke-width="3"/>')
         lines.append(f'  <circle cx="{lx + 9}" cy="{ly - 4}" r="3.5" fill="{color}"/>')
-        lines.append(f'  <text x="{lx + 24}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{label}</text>')
+        lines.append(f'  <text x="{lx + 24}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{escape(label)}</text>')
         lx += 34 + len(label) * 7.0
 
     # Grid
@@ -210,7 +213,7 @@ def svg_bitmap_comparison(out_path: Path, bm: dict[str, Any]) -> None:
     lx, ly = 28, 74
     for label, color in [("gemini-bitmap (RB.*)", c_rb), ("Redis Native Bitmap (SETBIT / BITOP)", c_nat)]:
         lines.append(f'  <rect x="{lx}" y="{ly - 10}" width="12" height="12" rx="3" fill="{color}"/>')
-        lines.append(f'  <text x="{lx + 18}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{label}</text>')
+        lines.append(f'  <text x="{lx + 18}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{escape(label)}</text>')
         lx += 34 + len(label) * 7.0
 
     # ── Left Panel: Throughput QPS ──
@@ -245,7 +248,7 @@ def svg_bitmap_comparison(out_path: Path, bm: dict[str, Any]) -> None:
     for i, (lbl, _) in enumerate(q_cats):
         gx = l_x0 + i * gw + (gw - tot_bw) / 2
         cx = l_x0 + i * gw + gw / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="11" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="11" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
         for si, (val, col) in enumerate([(q_rb[i], c_rb), (q_nat[i], c_nat)]):
             bx = gx + si * (bw + bpad)
             bh = (val / y_max_q) * ch if val > 0 else 0
@@ -287,7 +290,7 @@ def svg_bitmap_comparison(out_path: Path, bm: dict[str, Any]) -> None:
     for i, (lbl, _) in enumerate(m_cats):
         gx = r_x0 + i * mgw + (mgw - mtot) / 2
         cx = r_x0 + i * mgw + mgw / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
         for si, (val, col) in enumerate([(m_rb[i], c_rb), (m_nat[i], c_nat)]):
             bx = gx + si * (mbw + mpad)
             by = log_y(val)
@@ -368,7 +371,7 @@ def svg_timeseries_comparison(out_path: Path, ts_data: dict[str, Any]) -> None:
     for i, (lbl, _) in enumerate(ops):
         gx = l_x0 + i * gw + (gw - tot) / 2
         cx = l_x0 + i * gw + gw / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
         series_bars = [(g_vals[i], c_gem), (r_vals[i], c_rs)] if rs else [(g_vals[i], c_gem)]
         for si, (val, col) in enumerate(series_bars):
             bx = gx + si * (bw + pad)
@@ -408,7 +411,7 @@ def svg_timeseries_comparison(out_path: Path, ts_data: dict[str, Any]) -> None:
         by = mt + ch - bh
         lines.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bbw}" height="{bh:.1f}" rx="4" fill="{col}"/>')
         lines.append(f'  <text x="{cx:.1f}" y="{by - 6:.1f}" text-anchor="middle" font-size="11" font-weight="700" fill="#0F172A">{val:.2f} B</text>')
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
     lines.append(f'  <line x1="{r_x0}" y1="{mt + ch}" x2="{r_x0 + r_w}" y2="{mt + ch}" stroke="#94A3B8" stroke-width="1.2"/>')
 
     g_madd = gem.get("ts_madd_50", {}).get("samples_per_sec", 0.0)
@@ -447,7 +450,7 @@ def svg_json_comparison(out_path: Path, gem: dict, val: dict, rs: dict) -> None:
     lx = 28
     for name, col, _ in engines:
         lines.append(f'  <rect x="{lx}" y="68" width="12" height="12" rx="3" fill="{col}"/>')
-        lines.append(f'  <text x="{lx + 18}" y="78" font-size="12" font-weight="600" fill="#0F172A">{name}</text>')
+        lines.append(f'  <text x="{lx + 18}" y="78" font-size="12" font-weight="600" fill="#0F172A">{escape(name)}</text>')
         lx += max(120, len(name) * 7.8 + 36)
 
     mt, mb = 112, 54
@@ -474,7 +477,7 @@ def svg_json_comparison(out_path: Path, gem: dict, val: dict, rs: dict) -> None:
     for i, (lbl, k) in enumerate(q_ops):
         gx = l_x0 + i * gw + (gw - tot) / 2
         cx = l_x0 + i * gw + gw / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
         for si, (_, col, eng) in enumerate(engines):
             val_q = eng.get(k, {}).get("qps", 0.0)
             bx = gx + si * (bw + pad)
@@ -507,7 +510,7 @@ def svg_json_comparison(out_path: Path, gem: dict, val: dict, rs: dict) -> None:
     for i, (lbl, k) in enumerate(m_ops):
         gx = r_x0 + i * mgw + (mgw - mtot) / 2
         cx = r_x0 + i * mgw + mgw / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
         for si, (_, col, eng) in enumerate(engines):
             val_m = eng.get(k, 0.0)
             bx = gx + si * (mbw + mpad)
@@ -663,25 +666,125 @@ def generate_all(json_path: Path) -> None:
     if ts and ts.get("gemini"):
         svg_timeseries_comparison(out_dir / "timeseries_comparison.svg", ts)
 
+    # 4d. Graph Chart (G.* operations & Subgraph vs Lua Set-BFS)
+    gr = data.get("graph", {})
+    if gr and gr.get("subgraph_d2"):
+        svg_grouped_bars(
+            out_dir / "graph_comparison.svg",
+            f"gemini-graph on Valkey 9.1.1 ({gr.get('n_nodes', 5000):,} nodes, {gr.get('n_edges', 25000):,} edges)",
+            f"Higher is better (QPS) · G.SUBGRAPH (depth=2, max {gr.get('subgraph_bound', 50)} nodes / 100 edges) vs Lua Set-BFS",
+            ["G.NEIGHBORS\n(CURRENT)", "G.NEIGHBORS\n(AT ts)", "SUBGRAPH d=2\n(Full / Compact)", "SHORTESTPATH\n(BFS)", "G.PPR\n(Weighted)"],
+            [
+                ("gemini-graph (Valkey 9.1.1)", COLORS["gemini"], [
+                    gr.get("neighbors_current", {}).get("qps", 0.0),
+                    gr.get("neighbors_at_ts", {}).get("qps", 0.0),
+                    gr.get("subgraph_d2", {}).get("gemini_compact", gr.get("subgraph_d2", {}).get("gemini", {})).get("qps", 0.0),
+                    gr.get("shortestpath_bfs", {}).get("qps", 0.0),
+                    gr.get("ppr_weighted", {}).get("qps", 0.0),
+                ]),
+                ("Lua Set-BFS Baseline", COLORS["valkey"], [
+                    0.0,
+                    0.0,
+                    gr.get("subgraph_d2", {}).get("lua", {}).get("qps", 0.0),
+                    0.0,
+                    0.0,
+                ]),
+            ],
+            "QPS",
+        )
+
+    # 4e. RateLimit vs Lua Chart
+    rl = data.get("ratelimit", {})
+    if rl and rl.get("gcra_throttle"):
+        svg_grouped_bars(
+            out_dir / "ratelimit_comparison.svg",
+            "gemini-ratelimit (RL.*) vs Production EVALSHA Lua (Valkey 9.1.1)",
+            "Higher is better (QPS) · Single-key C++20 composite quota vs Lua GCRA & 3D RPM+TPM+Concurrency",
+            ["GCRA Throttle", "3D Acquire+Settle", "RL.PEEK"],
+            [
+                ("gemini-ratelimit (RL.*)", COLORS["gemini"], [
+                    rl["gcra_throttle"]["gemini"]["qps"],
+                    rl["composite_acquire_settle"]["gemini"]["qps"],
+                    rl["rl_peek"]["qps"],
+                ]),
+                ("EVALSHA Lua Baseline", COLORS["valkey"], [
+                    rl["gcra_throttle"]["lua"]["qps"],
+                    rl["composite_acquire_settle"]["lua"]["qps"],
+                    0.0,
+                ]),
+            ],
+            "QPS",
+        )
+
+    # 4f. Queue vs BullMQ-Style Lua Chart
+    qu = data.get("queue", {})
+    if qu and qu.get("lifecycle_1"):
+        svg_grouped_bars(
+            out_dir / "queue_comparison.svg",
+            "gemini-queue (Q.*) vs BullMQ-Style Multi-Key Lua (Valkey 9.1.1)",
+            "Higher is better (Ops/s or Jobs/s) · Single-key C++20 state machine vs multi-key Hash/ZSet Lua",
+            ["1-Job Cycle\n(Enq+Deq+Ack)", "Batch Dequeue\n(COUNT 16, jobs/s)", "5-Node DAG\n(jobs/s)"],
+            [
+                ("gemini-queue (Q.*)", COLORS["gemini"], [
+                    qu["lifecycle_1"]["gemini"]["qps"],
+                    qu["batch_dequeue_16"]["gemini"].get("jobs_per_sec", 0.0),
+                    qu["dag_5node"]["gemini"].get("jobs_per_sec", 0.0),
+                ]),
+                ("BullMQ-Style Lua", COLORS["valkey"], [
+                    qu["lifecycle_1"]["lua"]["qps"],
+                    qu["batch_dequeue_16"]["lua"].get("jobs_per_sec", 0.0),
+                    qu["dag_5node"]["lua"].get("jobs_per_sec", 0.0),
+                ]),
+            ],
+            "Throughput (ops/s or jobs/s)",
+        )
+
+    # 4g. CRDT & Rust crdt-syncer Chart
+    cr = data.get("crdt", {})
+    if cr and cr.get("syncer"):
+        sy = cr["syncer"]
+        sync_cats = []
+        sync_vals = []
+        for k, lbl in [
+            ("py_direct", "Python Direct"),
+            ("rs_direct", "Rust Direct\n(Pipeline)"),
+            ("py_http", "Python HTTP/1.1"),
+            ("rs_http", "Rust HTTP/2\n(Batch+zstd)"),
+        ]:
+            if k in sy:
+                sync_cats.append(lbl)
+                sync_vals.append(sy[k]["keys_per_sec"])
+        if sync_cats:
+            svg_grouped_bars(
+                out_dir / "crdt_syncer_comparison.svg",
+                "gemini-crdt Cross-DC Syncer: Rust gemini-crdt-syncer vs Python Reference",
+                "Higher is better (keys/sec synced across 2 Valkey 9.1.1 sites over 127.0.0.1)",
+                sync_cats,
+                [("Sync Throughput (keys/s)", COLORS["gemini"], sync_vals)],
+                "Keys / sec",
+            )
+
     # 5. Full Per-Module Markdown Report
+    git_sha = env.get("git_sha", "HEAD")
+    vk_ver = env.get("valkey_server", "Valkey 9.1.1")
     md: list[str] = [
-        "# Head-to-Head Benchmark Report (`gemini-module v1.5.0`)",
+        f"# Head-to-Head Benchmark Report (`gemini-module` on Valkey 9.1.1 · `{git_sha}`)",
         "",
-        f"> Generated: `{data.get('timestamp', '')}`  ",
-        f"> Environment: `{env.get('host_cpu', '')}` · Container kernel `{env.get('container_kernel', '')}` · `jemalloc-5.3.0` · Linux `127.0.0.1` loopback (`--network container`)  ",
+        f"> Generated: `{data.get('timestamp', '')}`<br>",
+        f"> Server: `{vk_ver}`<br>",
+        f"> Environment: `{env.get('host_cpu', '')}` · Container kernel `{env.get('container_kernel', '')}` · `jemalloc-5.3.0` · Linux `127.0.0.1` loopback (`--network container`)<br>",
         f"> Raw data: [head_to_head_results.json](head_to_head_results.json) · Reproducible script: [ci/head_to_head_bench.py](../../ci/head_to_head_bench.py)",
         "",
-        "**Modules**: [1. `gemini-bloom`](#1-gemini-bloom) · [2. `gemini-json`](#2-gemini-json) · [3. `gemini-search`](#3-gemini-search) · [4. `gemini-bitmap`](#4-gemini-bitmap) · [5. `gemini-timeseries`](#5-gemini-timeseries) · [6. `gemini-graph`](#6-gemini-graph)",
+        "**All 9 Modules**: [1. `gemini-bloom`](#1-gemini-bloom) · [2. `gemini-json`](#2-gemini-json) · [3. `gemini-search`](#3-gemini-search) · [4. `gemini-bitmap`](#4-gemini-bitmap) · [5. `gemini-timeseries`](#5-gemini-timeseries) · [6. `gemini-graph`](#6-gemini-graph) · [7. `gemini-ratelimit`](#7-gemini-ratelimit) · [8. `gemini-queue`](#8-gemini-queue) · [9. `gemini-crdt` & `crdt-syncer`](#9-gemini-crdt--rust-crdt-syncer) · [Hotspots](#10-measured-performance-hotspots--watchlist)",
         "",
         "## Reproduce",
         "",
         "```bash",
-        "# Full suite (gemini-module vs Valkey Bundle 9.0.5 vs RedisBloom 2.6.25 vs Redis Stack 7.2.0)",
+        "# Full 9-module Valkey 9.1.1 suite",
         "python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.2.0-v18",
         "",
         "# Single-module incremental runs",
-        "python3 ci/head_to_head_bench.py --only-bitmap",
-        "python3 ci/head_to_head_bench.py --only-timeseries",
+        "python3 ci/head_to_head_bench.py --only-ratelimit --only-queue --only-crdt --only-graph",
         "```",
         "",
         "---",
@@ -697,7 +800,7 @@ def generate_all(json_path: Path) -> None:
     ]
 
     for label, d in [
-        ("**gemini-bloom v1.5.0**", gem),
+        ("**gemini-bloom (Valkey 9.1.1)**", gem),
         ("Valkey Bloom 1.0.1", val),
         ("RedisBloom 2.6.25", rb),
         ("Redis Stack", rs),
@@ -725,7 +828,7 @@ def generate_all(json_path: Path) -> None:
         "|---|---:|---:|---:|---:|---:|",
     ]
     for label, d in [
-        ("**gemini-json v1.5.0**", gem),
+        ("**gemini-json (Valkey 9.1.1)**", gem),
         ("Valkey JSON 1.0.2", val),
         ("Redis Stack", rs),
     ]:
@@ -785,7 +888,7 @@ def generate_all(json_path: Path) -> None:
         "| Engine | Index Throughput | `used_memory` Δ | BM25 Single QPS (P99) | BM25 + TAG QPS (P99) | `FT.AGGREGATE` QPS (P99) | `FT.HYBRID` RRF QPS (P99) |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for label, d in [("**gemini-search v1.5.0**", gem), ("Redis Stack", rs)]:
+    for label, d in [("**gemini-search (Valkey 9.1.1)**", gem), ("Redis Stack", rs)]:
         ft = d.get("fulltext")
         if ft:
             hy = ft.get("hybrid_rrf")
@@ -819,7 +922,7 @@ def generate_all(json_path: Path) -> None:
                 q1, q3 = g1[wkey]["qps"], g3[wkey]["qps"]
                 scale = f"{q3 / q1:.2f}×" if q1 > 0 else "—"
                 md.append(
-                    f"| **gemini-search v1.5.0** | {wname} "
+                    f"| **gemini-search (Valkey 9.1.1)** | {wname} "
                     f"| {q1:,.1f} ({g1[wkey]['p99_ms']:.2f} ms) "
                     f"| {q3:,.1f} ({g3[wkey]['p99_ms']:.2f} ms) | **{scale}** |"
                 )
@@ -848,9 +951,9 @@ def generate_all(json_path: Path) -> None:
             "",
             "![Bitmap Comparison](bitmap_comparison.svg)",
             "",
-            "### Throughput on 1M-bit Dense Sets (Same Redis 7.2.11 + `jemalloc` Container)",
+            "### Throughput on 1M-bit Dense Sets (Same Valkey 9.1.1 + `jemalloc` Container)",
             "",
-            "| Operation | **`gemini-bitmap` (`RB.*`)** QPS (P99) | **Redis Native** QPS (P99) | Speedup |",
+            "| Operation | **`gemini-bitmap` (`RB.*`)** QPS (P99) | **Valkey Native** QPS (P99) | Speedup |",
             "|---|---:|---:|---:|",
         ]
         for label, key in [
@@ -904,7 +1007,7 @@ def generate_all(json_path: Path) -> None:
             "",
             "### Throughput & Latency (Gorilla Compressed, 100k-sample series + 50 labeled series)",
             "",
-            "| Operation | **`gemini-timeseries v1.5.0`** QPS (P99) | **RedisTimeSeries (Redis Stack 7.2.0)** QPS (P99) | Speedup |",
+            "| Operation | **`gemini-timeseries` (Valkey 9.1.1)** QPS (P99) | **RedisTimeSeries (Redis Stack 7.2.0)** QPS (P99) | Speedup |",
             "|---|---:|---:|---:|",
         ]
         for label, key in [
@@ -933,7 +1036,7 @@ def generate_all(json_path: Path) -> None:
             "",
             "### Compression & Memory Footprint",
             "",
-            "| Metric | **`gemini-timeseries v1.5.0`** | **RedisTimeSeries** | Diff |",
+            "| Metric | **`gemini-timeseries` (Valkey 9.1.1)** | **RedisTimeSeries** | Diff |",
             "|---|---:|---:|---:|",
             f"| 100k-sample series (`MEMORY USAGE`) | **{tg.get('memory_100k_kb', 0.0):.1f} KB** | "
             + (f"{tr.get('memory_100k_kb', 0.0):.1f} KB | " if tr else "— | ")
@@ -946,17 +1049,294 @@ def generate_all(json_path: Path) -> None:
             + (f"{(tg['memory_50series_mb'] - tr['memory_50series_mb']) / tr['memory_50series_mb'] * 100:+.1f}% |" if tr and tr.get("memory_50series_mb") else "— |"),
         ]
 
+    # --- 6. gemini-graph ---
     md += [
         "",
         "---",
         "",
-        "## 6. `gemini-graph`",
+        "## 6. `gemini-graph` (vs Lua Set-BFS)",
         "",
-        "`gemini-graph` is a clean-room Bi-Temporal Property Graph module tailored for AI Agent memory and GraphRAG (`G.NODE.*`, `G.EDGE.EXPIRE`/`SUPERSEDE`, `G.SUBGRAPH`, `G.SHORTESTPATH`, `G.PPR`).",
-        "",
-        "- **Built-in C++ microbenchmark**: run `cmake --build build --target graph_bench && ./build/modules/gemini-graph/graph_bench` (covers node/edge ingestion, temporal adjacency traversal, shortest path, and 3.3× unit-weight PPR fast path).",
-        "- **Combined Search + Graph E2E**: `modules/gemini-graph/tests/tcl/graph_agent_e2e_test.tcl` (`gemini-search` `FT.HYBRID` → `gemini-graph` `G.PPR WEIGHTED_SEEDS`).",
     ]
+    if gr and gr.get("subgraph_d2"):
+        md += [
+            "![Graph Comparison](graph_comparison.svg)",
+            "",
+            f"Dataset: {gr.get('n_nodes', 0):,} nodes, {gr.get('n_edges', 0):,} bi-temporal edges ({gr.get('superseded_edges', 0):,} superseded at T2).",
+            (
+                f"All {gr['verified_adjacency_sets']:,} outgoing neighbor sets matched after supersession. "
+                f"Full, COMPACT and Lua returned identical node IDs and directed endpoint pairs for all "
+                f"{gr['verified_traversals']:,} seed triples before timing. The returned metadata differs. "
+                "COMPACT includes edge types and Lua returns endpoint pairs."
+                if gr.get("verified_traversals") and gr.get("verified_adjacency_sets") == gr["n_nodes"]
+                else "This historical dataset lacks traversal verification. Rerun the Graph suite before comparing throughput."
+            ),
+            "",
+            "| Operation | **`gemini-graph` (Valkey 9.1.1)** QPS (P50 / P99) | **Lua Set-BFS Baseline** QPS (P99) | Speedup |",
+            "|---|---:|---:|---:|",
+        ]
+        for lbl, key in [
+            ("`G.NODE.SET`", "node_set"),
+            ("`G.EDGE.ADD`", "edge_add"),
+            ("`G.EDGE.SUPERSEDE`", "edge_supersede"),
+            ("`G.NEIGHBORS` (`CURRENT`)", "neighbors_current"),
+            ("`G.NEIGHBORS` (`AT <ts>`)", "neighbors_at_ts"),
+            ("`G.SHORTESTPATH` (BFS)", "shortestpath_bfs"),
+            ("`G.SHORTESTPATH` (`WEIGHTED`)", "shortestpath_weighted"),
+            ("`G.PPR` (Unit, 3 seeds, 20 iters)", "ppr_unit"),
+            ("`G.PPR` (`WEIGHTED_SEEDS`, 3 seeds)", "ppr_weighted"),
+        ]:
+            m = gr.get(key)
+            if m:
+                md.append(f"| {lbl} | **{m['qps']:,.1f}** ({m['p50_ms']:.3f} / {m['p99_ms']:.3f} ms) | — | — |")
+        gs = gr["subgraph_d2"]["gemini"]
+        gc = gr["subgraph_d2"].get("gemini_compact")
+        ls = gr["subgraph_d2"]["lua"]
+        sp = gs["qps"] / ls["qps"] if ls["qps"] > 0 else 0.0
+        md.append(
+            f"| `G.SUBGRAPH` Full (3 seeds, d=2, max {gr.get('subgraph_bound', 50)}n/100e) | **{gs['qps']:,.1f}** ({gs['p50_ms']:.3f} / {gs['p99_ms']:.3f} ms) "
+            f"| {ls['qps']:,.1f} ({ls['p99_ms']:.3f} ms) | **{sp:.2f}×** |"
+        )
+        if gc:
+            spc = gc["qps"] / ls["qps"] if ls["qps"] > 0 else 0.0
+            md.append(
+                f"| `G.SUBGRAPH COMPACT` (3 seeds, d=2, max {gr.get('subgraph_bound', 50)}n/100e) | **{gc['qps']:,.1f}** ({gc['p50_ms']:.3f} / {gc['p99_ms']:.3f} ms) "
+                f"| {ls['qps']:,.1f} ({ls['p99_ms']:.3f} ms) | **{spc:.2f}×** |"
+            )
+        gm = gr.get("memory", {})
+        if gm:
+            md.append(
+                f"\n- **Memory (`MEMORY USAGE` vs native Sets)**: `gemini-graph` single key = **{gm.get('gemini_graph_mb', 0):.3f} MB** "
+                f"(includes bi-temporal intervals, dual IN/OUT adjacency & properties) vs Lua adjacency Sets = **{gm.get('lua_sets_mb', 0):.3f} MB**."
+            )
+    else:
+        md.append("_Not run in this snapshot._")
+
+    # --- 7. gemini-ratelimit ---
+    md += [
+        "",
+        "---",
+        "",
+        "## 7. `gemini-ratelimit` (vs Production EVALSHA Lua)",
+        "",
+    ]
+    if rl and rl.get("gcra_throttle"):
+        md += [
+            "![RateLimit Comparison](ratelimit_comparison.svg)",
+            "",
+            "| Workload | **`gemini-ratelimit` (`RL.*`)** QPS (P50 / P99) | **EVALSHA Lua Baseline** QPS (P99) | Speedup |",
+            "|---|---:|---:|---:|",
+        ]
+        for lbl, key in [
+            ("Single-Rule GCRA (`RL.THROTTLE` vs Lua GCRA)", "gcra_throttle"),
+            ("3D AI Gateway (`RL.ACQUIRE` + `RL.SETTLE` vs 3-key Lua)", "composite_acquire_settle"),
+        ]:
+            gm = rl[key]["gemini"]
+            lm = rl[key]["lua"]
+            sp = gm["qps"] / lm["qps"] if lm["qps"] > 0 else 0.0
+            md.append(
+                f"| {lbl} | **{gm['qps']:,.1f}** ({gm['p50_ms']:.3f} / {gm['p99_ms']:.3f} ms) "
+                f"| {lm['qps']:,.1f} ({lm['p99_ms']:.3f} ms) | **{sp:.2f}×** |"
+            )
+        pk = rl.get("rl_peek")
+        if pk:
+            md.append(f"| Read-only Simulation (`RL.PEEK`) | **{pk['qps']:,.1f}** ({pk['p50_ms']:.3f} / {pk['p99_ms']:.3f} ms) | — | — |")
+
+        mt = rl.get("memory_tenants", {})
+        if mt:
+            sav = mt["lua_mb"] / mt["gemini_mb"] if mt.get("gemini_mb", 0) > 0 else 0.0
+            md.append(
+                f"\n- **Multi-Tenant Memory ({mt.get('n_tenants', 0):,} tenants × 3 rules + 2 leases)**: "
+                f"`gemini-ratelimit` = **{mt['gemini_mb']:.3f} MB** vs 3-key Lua = **{mt['lua_mb']:.3f} MB** (**{sav:.2f}× smaller**)."
+            )
+
+        ls_rows = rl.get("lease_scaling", [])
+        if ls_rows:
+            md += [
+                "",
+                "### Active Concurrency Lease Scaling Probe (Single Key)",
+                "",
+                "| Active Leases | `RL.ACQUIRE` Allow QPS (P99) | `RL.ACQUIRE` Reject-Conc QPS (P99) | `RL.INFO` QPS (P99) | `MEMORY USAGE` |",
+                "|---:|---:|---:|---:|---:|",
+            ]
+            for row in ls_rows:
+                aa, ar, ri = row["acquire_allow"], row["acquire_reject_conc"], row["rl_info"]
+                md.append(
+                    f"| {row['active_leases']:,} | {aa['qps']:,.1f} ({aa['p99_ms']:.3f} ms) "
+                    f"| {ar['qps']:,.1f} ({ar['p99_ms']:.3f} ms) "
+                    f"| {ri['qps']:,.1f} ({ri['p99_ms']:.3f} ms) | {row['memory_kb']:.1f} KB |"
+                )
+
+    # --- 8. gemini-queue ---
+    md += [
+        "",
+        "---",
+        "",
+        "## 8. `gemini-queue` (vs BullMQ-Style Multi-Key Lua)",
+        "",
+    ]
+    if qu and qu.get("lifecycle_1"):
+        md += [
+            "![Queue Comparison](queue_comparison.svg)",
+            "",
+            "| Workload | **`gemini-queue` (`Q.*`)** Throughput (P50 / P99) | **BullMQ-Style Lua** Throughput (P99) | Speedup |",
+            "|---|---:|---:|---:|",
+        ]
+        gl, ll = qu["lifecycle_1"]["gemini"], qu["lifecycle_1"]["lua"]
+        md.append(
+            f"| 1-Job Lifecycle (`ENQUEUE`→`DEQUEUE`→`ACK`) | **{gl['qps']:,.1f} cycles/s** ({gl['p50_ms']:.3f} / {gl['p99_ms']:.3f} ms) "
+            f"| {ll['qps']:,.1f} cycles/s ({ll['p99_ms']:.3f} ms) | **{gl['qps']/ll['qps']:.2f}×** |"
+        )
+        gb, lb = qu["batch_dequeue_16"]["gemini"], qu["batch_dequeue_16"]["lua"]
+        md.append(
+            f"| Batch Dequeue (`COUNT 16`) | **{gb['jobs_per_sec']:,.0f} jobs/s** ({gb['p50_ms']:.3f} / {gb['p99_ms']:.3f} ms) "
+            f"| {lb['jobs_per_sec']:,.0f} jobs/s ({lb['p99_ms']:.3f} ms) | **{gb['jobs_per_sec']/lb['jobs_per_sec']:.2f}×** |"
+        )
+        gd, ld = qu["dag_5node"]["gemini"], qu["dag_5node"]["lua"]
+        md.append(
+            f"| 5-Node AI Agent DAG (`plan→[t1,t2,t3]→sum`) | **{gd['jobs_per_sec']:,.0f} jobs/s** ({gd['qps']:,.1f} DAGs/s, P99 {gd['p99_ms']:.3f} ms) "
+            f"| {ld['jobs_per_sec']:,.0f} jobs/s ({ld['qps']:,.1f} DAGs/s, P99 {ld['p99_ms']:.3f} ms) | **{gd['qps']/ld['qps']:.2f}×** |"
+        )
+        db = qu.get("delayed_burst")
+        if db:
+            md.append(
+                f"\n- **Delayed Burst Promotion (`Q.TICK LIMIT 256`)**: promoted **{db['jobs_promoted']:,}** simultaneous jobs in "
+                f"**{db['elapsed_s']:.4f} s** (**{db['promoted_per_sec']:,.0f} jobs/s**, tick P50={db['tick_p50_ms']:.3f} ms, P99={db['tick_p99_ms']:.3f} ms)."
+            )
+        ds = qu.get("depth_scaling", [])
+        if ds:
+            md += [
+                "",
+                "### Backlog Depth Scaling & Memory Footprint",
+                "",
+                "| Depth | `Q.ENQUEUE` QPS (P99) | `Q.DEQUEUE` QPS (P99) | `Q.INFO` QPS (P99) | `gemini-queue` Mem | BullMQ-Style Lua Mem |",
+                "|---:|---:|---:|---:|---:|---:|",
+            ]
+            for row in ds:
+                e, d, inf = row["q_enqueue"], row["q_dequeue"], row["q_info"]
+                md.append(
+                    f"| {row['depth']:,} | {e['qps']:,.1f} ({e['p99_ms']:.3f} ms) "
+                    f"| {d['qps']:,.1f} ({d['p99_ms']:.3f} ms) "
+                    f"| {inf['qps']:,.1f} ({inf['p99_ms']:.3f} ms) "
+                    f"| **{row['gemini_mem_mb']:.3f} MB** | {row['lua_mem_mb']:.3f} MB |"
+                )
+
+    # --- 9. gemini-crdt & Rust crdt-syncer ---
+    md += [
+        "",
+        "---",
+        "",
+        "## 9. `gemini-crdt` & Rust `crdt-syncer`",
+        "",
+    ]
+    if cr and cr.get("single_node"):
+        sn = cr["single_node"]
+        md += [
+            "### Single-Node CRDT Ops vs Valkey Native & Delta Protocol",
+            "",
+            "| Operation | **`gemini-crdt` (`CRDT.*`)** QPS (P50 / P99) | **Valkey Native** QPS (P99) | Overhead / Ratio |",
+            "|---|---:|---:|---:|",
+        ]
+        for lbl, key in [
+            ("Counter (`CRDT.COUNTER.INCRBY` vs `INCRBY`)", "counter_incr"),
+            ("Set Add (`CRDT.SET.ADD` vs `SADD`)", "set_add"),
+            ("Map Set (`CRDT.MAP.SET` vs `HSET`)", "map_set"),
+        ]:
+            cm, nm = sn[key]["crdt"], sn[key]["native"]
+            ratio = cm["qps"] / nm["qps"] if nm["qps"] > 0 else 0.0
+            md.append(
+                f"| {lbl} | **{cm['qps']:,.1f}** ({cm['p50_ms']:.3f} / {cm['p99_ms']:.3f} ms) "
+                f"| {nm['qps']:,.1f} ({nm['p99_ms']:.3f} ms) | {ratio:.2f}× |"
+            )
+        d100 = sn["delta_100"]
+        mf = sn["merge_fresh_1"]
+        md.append(f"| `CRDT.DELTA` (100 missing events, {d100['delta_bytes']} B) | **{d100['qps']:,.1f}** ({d100['p50_ms']:.3f} / {d100['p99_ms']:.3f} ms) | — | — |")
+        md.append(f"| `CRDT.MERGE` (fresh 1-event delta) | **{mf['qps']:,.1f}** ({mf['p50_ms']:.3f} / {mf['p99_ms']:.3f} ms) | — | — |")
+
+        tg = cr.get("tombstone_gc")
+        if tg:
+            md += [
+                "",
+                f"### Tombstone Accumulation & `CRDT.GC` Impact ({tg['tombstones']:,} tombstones / {tg['total_added']:,} added)",
+                "",
+                f"- `CRDT.GC FLOOR` took **{tg['gc_ms']:.3f} ms**: `MEMORY USAGE` **{tg['mem_before_kb']:.1f} KB → {tg['mem_after_kb']:.1f} KB** "
+                f"(-{(1 - tg['mem_after_kb']/max(tg['mem_before_kb'], 0.01))*100:.1f}%), "
+                f"`CRDT.DELTA` payload **{tg['delta_bytes_before']:,} B → {tg['delta_bytes_after']:,} B**, "
+                f"`CRDT.DELTA` QPS **{tg['delta_before']['qps']:,.1f} → {tg['delta_after']['qps']:,.1f}** "
+                f"(P99 {tg['delta_before']['p99_ms']:.3f} → {tg['delta_after']['p99_ms']:.3f} ms).",
+            ]
+
+        sy = cr.get("syncer", {})
+        if sy:
+            md += [
+                "",
+                "### Cross-DC Sync Throughput: Rust `gemini-crdt-syncer` vs Python Reference",
+                "",
+                "![CRDT Syncer Comparison](crdt_syncer_comparison.svg)",
+                "",
+                "| Syncer & Transport | Keys Synced | Elapsed | Throughput | Speedup vs Python |",
+                "|---|---:|---:|---:|---:|",
+            ]
+            py_dir_rate = sy.get("py_direct", {}).get("keys_per_sec", 0.0)
+            py_http_rate = sy.get("py_http", {}).get("keys_per_sec", 0.0)
+            for k in ("py_direct", "rs_direct", "py_http", "rs_http"):
+                if k in sy:
+                    e = sy[k]
+                    base = py_http_rate if k.endswith("_http") else py_dir_rate
+                    sp = f"**{e['keys_per_sec'] / base:.2f}×**" if (k.startswith("rs_") and base > 0) else "1.00× (baseline)"
+                    md.append(f"| {e['label']} | {e['keys']:,} | {e['elapsed_s']:.3f} s | **{e['keys_per_sec']:,.1f} keys/s** | {sp} |")
+            ck = sy.get("rs_checkpoint_resume")
+            if ck:
+                md.append(
+                    f"\n- **Rust `redb` Checkpoint Incremental Resume** ({ck['total_keys']:,} total keys, {ck['mutated_keys']} mutated): "
+                    f"cold sync **{ck['cold_sync_s']:.3f} s** → incremental restart resume **{ck['incremental_resume_s']:.3f} s**, "
+                    f"`full_deltas_served` on resume = **{ck['full_deltas_on_resume']}**."
+                )
+
+    # --- 10. Automatic Hotspot Watchlist ---
+    md += [
+        "",
+        "---",
+        "",
+        "## 10. Measured Performance Hotspots & Watchlist",
+        "",
+    ]
+    hotspots: list[str] = []
+    if rl and rl.get("lease_scaling") and len(rl["lease_scaling"]) >= 2:
+        first, last = rl["lease_scaling"][0], rl["lease_scaling"][-1]
+        rej_ratio = last["acquire_reject_conc"]["p99_ms"] / max(first["acquire_reject_conc"]["p99_ms"], 0.001)
+        info_ratio = last["rl_info"]["p99_ms"] / max(first["rl_info"]["p99_ms"], 0.001)
+        hotspots.append(
+            f"- **`gemini-ratelimit` lease scaling ({first['active_leases']} → {last['active_leases']} active leases)**: "
+            f"`RL.ACQUIRE` reject-conc P99 `{first['acquire_reject_conc']['p99_ms']:.3f} ms → {last['acquire_reject_conc']['p99_ms']:.3f} ms` ({rej_ratio:.2f}×), "
+            f"`RL.INFO` P99 `{first['rl_info']['p99_ms']:.3f} ms → {last['rl_info']['p99_ms']:.3f} ms` ({info_ratio:.2f}×)."
+        )
+    if qu and qu.get("depth_scaling") and len(qu["depth_scaling"]) >= 2:
+        first, last = qu["depth_scaling"][0], qu["depth_scaling"][-1]
+        enq_r = last["q_enqueue"]["p99_ms"] / max(first["q_enqueue"]["p99_ms"], 0.001)
+        deq_r = last["q_dequeue"]["p99_ms"] / max(first["q_dequeue"]["p99_ms"], 0.001)
+        hotspots.append(
+            f"- **`gemini-queue` backlog depth ({first['depth']:,} → {last['depth']:,} jobs)**: "
+            f"`Q.ENQUEUE` P99 `{first['q_enqueue']['p99_ms']:.3f} → {last['q_enqueue']['p99_ms']:.3f} ms` ({enq_r:.2f}×), "
+            f"`Q.DEQUEUE` P99 `{first['q_dequeue']['p99_ms']:.3f} → {last['q_dequeue']['p99_ms']:.3f} ms` ({deq_r:.2f}×); "
+            f"memory at {last['depth']:,}: `{last['gemini_mem_mb']:.3f} MB` vs Lua `{last['lua_mem_mb']:.3f} MB`."
+        )
+    if cr and cr.get("tombstone_gc"):
+        tg = cr["tombstone_gc"]
+        hotspots.append(
+            f"- **`gemini-crdt` tombstone amplification ({tg['tombstones']:,} tombstones)**: "
+            f"before `CRDT.GC`, `CRDT.DELTA` P99 is `{tg['delta_before']['p99_ms']:.3f} ms` ({tg['delta_bytes_before']:,} B) "
+            f"vs `{tg['delta_after']['p99_ms']:.3f} ms` ({tg['delta_bytes_after']:,} B) after GC."
+        )
+    if gr and gr.get("ppr_weighted"):
+        hotspots.append(
+            f"- **`gemini-graph` traversal latency**: `G.PPR` weighted P99 `{gr['ppr_weighted']['p99_ms']:.3f} ms` "
+            f"vs unit-weight `{gr['ppr_unit']['p99_ms']:.3f} ms`; `G.SUBGRAPH d=2` P99 `{gr['subgraph_d2']['gemini']['p99_ms']:.3f} ms` "
+            f"vs Lua Set-BFS `{gr['subgraph_d2']['lua']['p99_ms']:.3f} ms`."
+        )
+    if hotspots:
+        md.extend(hotspots)
+    else:
+        md.append("_Run full suite to populate hotspot analysis._")
 
     (out_dir / "head_to_head_report.md").write_text("\n".join(md) + "\n")
     print(f"Generated SVG charts and report in {out_dir}")

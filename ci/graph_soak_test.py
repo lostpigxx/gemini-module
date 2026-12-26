@@ -142,11 +142,21 @@ def main():
                     elif r < 84:
                         c.cmd("G.NEIGHBORS", k, u, "DIR", "BOTH", "LIMIT", "20")
                     elif r < 89:
-                        c.cmd("G.SUBGRAPH", k, "SEEDS", "1", u, "DEPTH", "2", "DIR", "BOTH", "MAX_NODES", "30")
+                        if r < 87:
+                            c.cmd("G.SUBGRAPH", k, "SEEDS", "1", u, "DEPTH", "2", "DIR", "BOTH", "MAX_NODES", "30")
+                        else:
+                            sub_c = kv_to_dict(c.cmd(
+                                "G.SUBGRAPH", k, "SEEDS", "1", u, "DEPTH", "2", "DIR", "BOTH",
+                                "MAX_NODES", "30", "COMPACT",
+                            ))
+                            assert all(len(e) == 3 for e in sub_c["edges"]), sub_c
                     elif r < 93:
                         c.cmd("G.SHORTESTPATH", k, u, v, "WEIGHTED", "MAX_DEPTH", "6")
                     elif r < 97:
-                        c.cmd("G.PPR", k, "SEEDS", "1", u, "1.0", "WEIGHTED_SEEDS", "ITER", "10", "TOPK", "5")
+                        ppr_res = c.cmd("G.PPR", k, "SEEDS", "1", u, "1.0", "WEIGHTED_SEEDS", "ITER", "10", "TOPK", "5")
+                        for item in ppr_res:
+                            m = kv_to_dict(item)
+                            assert "node" in m and "score" in m, m
                     elif r < 99:
                         c.cmd("G.NODE.DEL", k, u)
                         for eid, endpoints in list(edges.items()):

@@ -480,7 +480,7 @@ def test_graph_sdk(r: redis.Redis, r_raw: redis.Redis, protocol: int) -> None:
     assert int(sp["found"]) == 1 and int(sp["length"]) == 2 and float(sp["total_weight"]) == 3.0
 
     ppr = r.execute_command("G.PPR", k, "SEEDS", 1, "alice", "1.0", "WEIGHTED_SEEDS", "ITER", 20, "TOPK", 5, "EXCLUDE_SEEDS")
-    assert len(ppr) == 3 and ppr[0][0] == "proj_b"
+    assert len(ppr) == 3 and _as_map(ppr[0], protocol)["node"] == "proj_b"
 
     ginfo = _as_map(r.execute_command("G.INFO", k), protocol)
     assert int(ginfo["active_edge_count"]) == 4 and int(ginfo["expired_edge_count"]) == 1

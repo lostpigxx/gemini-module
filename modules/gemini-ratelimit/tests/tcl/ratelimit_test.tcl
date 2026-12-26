@@ -20,6 +20,7 @@ proc redis_read_reply_typed {fd} {
     "+" { return [list "+" $data] }
     "-" { error $data }
     ":" { return [list ":" $data] }
+    "#" { return [list "#" $data] }
     "," { return [list "," $data] }
     "_" { return [list "_" "(nil)"] }
     "$" {
@@ -219,20 +220,21 @@ if {[catch {
   set before [redis_command $fd DEBUG DIGEST-VALUE rl:guard]
   set watch [redis_connect 127.0.0.1 $port]
   redis_command $watch WATCH rl:guard
-  foreach call {
-    {RL.RESET rl:guard RULE {} NOW 0}
-    {RL.RESET rl:guard RULE b RULE c}
-    {RL.RESET rl:guard NOW 1 NOW 2}
-    {RL.RESET rl:guard RULE missing}
-    {RL.ACQUIRE rl:guard LEASE {} TTL 10 NOW 0 COST b 1}
-    {RL.ACQUIRE rl:guard LEASE x LEASE y NOW 0 COST b 1}
-    {RL.SETTLE rl:guard x NOW 0 ACTUAL}
-    {RL.SETTLE rl:guard x ADJUST NOW 0}
-    {RL.RENEW rl:guard missing TTL 10 NOW 0}
-    {RL.RENEW rl:guard x TTL 9223372036854775807 NOW 1}
-    {RL.RULE.SET rl:guard b TOKEN_BUCKET CAPACITY 10 REFILL 3 PERIOD 1000 NOW 0}
+  foreach {call pattern} {
+    {RL.RESET rl:guard RULE {} NOW 0} "*ERR*"
+    {RL.RESET rl:guard RULE b RULE c} "*ERR*"
+    {RL.RESET rl:guard NOW 1 NOW 2} "*ERR*"
+    {RL.RESET rl:guard RULE missing} "RLRULENOTFOUND*"
+    {RL.ACQUIRE rl:guard LEASE {} TTL 10 NOW 0 COST b 1} "*ERR*"
+    {RL.ACQUIRE rl:guard LEASE x LEASE y NOW 0 COST b 1} "*ERR*"
+    {RL.ACQUIRE rl:guard LEASE x TTL 10 NOW 0 COST b 1} "RLDUPLEASE*"
+    {RL.SETTLE rl:guard x NOW 0 ACTUAL} "*ERR*"
+    {RL.SETTLE rl:guard x ADJUST NOW 0} "*ERR*"
+    {RL.RENEW rl:guard missing TTL 10 NOW 0} "*ERR*"
+    {RL.RENEW rl:guard x TTL 9223372036854775807 NOW 1} "RLOVERFLOW*"
+    {RL.RULE.SET rl:guard b TOKEN_BUCKET CAPACITY 10 REFILL 3 PERIOD 1000 NOW 0} "RLCONFLICT*"
   } {
-    assert_err {redis_command $fd {*}$call} "*ERR*" "reject $call"
+    assert_err {redis_command $fd {*}$call} $pattern "reject $call"
     assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:guard] $before "atomic failure of $call"
   }
   set rejected [redis_command $fd RL.ACQUIRE rl:guard LEASE y NOW 0 COST c 1 b 2]
@@ -273,7 +275,7 @@ if {[catch {
   set info [redis_command $fd RL.INFO rl:guard NOW 10]
   assert_eq [dict get $info rules b remaining] 10 "full reset restores balance"
   assert_eq [dict get $info active_leases] 0 "full reset removes leases"
-  assert_err {redis_command $fd RL.THROTTLE rl:huge 1 1000000000000 10000 COST 10000 NOW 0} "*invalid*" \
+  assert_err {redis_command $fd RL.THROTTLE rl:huge 1 1000000000000 10000 COST 10000 NOW 0} "RLOVERFLOW*" \
     "unrepresentable GCRA charge rejected"
   assert_eq [redis_command $fd EXISTS rl:huge] 0 "failed GCRA charge creates no key"
   assert_err {redis_command $fd RL.LOADCHUNK rl:chunk 0 4097 part} "*invalid*" "interactive chunk limit"
@@ -333,6 +335,8 @@ if {[catch {
   # 5. RL.SETTLE ADJUST with overage into debt
   set st2 [redis_command $fd RL.SETTLE rl:acme req2 NOW 10000 ADJUST tpm 6000]
   assert_eq [kv_get $st2 settled] 1 "RL.SETTLE ADJUST req2 succeeds"
+  set adj2 [kv_get [kv_get $st2 adjustments] tpm]
+  assert_eq [kv_get $adj2 debt] 1500 "RL.SETTLE directly reports TPM debt as 1500"
   set info [redis_command $fd RL.INFO rl:acme NOW 10000]
   assert_eq [kv_get $info active_leases] 0 "All leases released"
   assert_eq [kv_get [kv_get [kv_get $info rules] tpm] debt] 1500 "TPM debt recorded as 1500"
@@ -472,7 +476,7 @@ if {[catch {
   redis_command $fd RL.CREATE rl:cap RULE conc CONCURRENCY LIMIT 5 DEFAULT_TTL 10000
   redis_command $fd RL.ACQUIRE rl:cap LEASE c1 TTL 10000 NOW 1000 COST conc 1
   redis_command $fd RL.ACQUIRE rl:cap LEASE c2 TTL 10000 NOW 1000 COST conc 1
-  assert_err {redis_command $fd RL.ACQUIRE rl:cap LEASE c3 TTL 10000 NOW 1000 COST conc 1} "*max active leases*" \
+  assert_err {redis_command $fd RL.ACQUIRE rl:cap LEASE c3 TTL 10000 NOW 1000 COST conc 1} "RLMAXLEASES*" \
     "CONFIG max-leases-per-key enforced"
   redis_command $fd CONFIG SET GeminiRateLimit.max-leases-per-key 4096
 
@@ -538,10 +542,22 @@ if {[catch {
   }
   set big_digest_before [redis_command $fd DEBUG DIGEST-VALUE rl:big]
 
-  # 11. RESP3 verification
+  # 11. RESP3 verification (native booleans for allowed/settled)
   redis_command $fd HELLO 3
   set r3_resp [redis_command $fd RL.INFO rl:acme NOW 31000]
   assert_eq [kv_get $r3_resp rule_count] 4 "RESP3 RL.INFO works"
+  redis_command $fd RL.CREATE rl:r3 RULE c CONCURRENCY LIMIT 1 DEFAULT_TTL 10000
+  set r3_acq [redis_command $fd RL.ACQUIRE rl:r3 LEASE b1 TTL 10000 NOW 1000 COST c 1]
+  assert_eq [kv_get $r3_acq allowed] "t" "RESP3 RL.ACQUIRE returns native boolean true (#t)"
+  set r3_rej [redis_command $fd RL.ACQUIRE rl:r3 LEASE b2 TTL 10000 NOW 1000 COST c 1]
+  assert_eq [kv_get $r3_rej allowed] "f" "RESP3 RL.ACQUIRE returns native boolean false (#f)"
+  set r3_peek [redis_command $fd RL.PEEK rl:r3 NOW 1000 COST c 1]
+  assert_eq [kv_get $r3_peek allowed] "f" "RESP3 RL.PEEK returns native boolean false (#f)"
+  set r3_set [redis_command $fd RL.SETTLE rl:r3 b1 NOW 1000]
+  assert_eq [kv_get $r3_set settled] "t" "RESP3 RL.SETTLE returns native boolean true (#t)"
+  set r3_dup [redis_command $fd RL.SETTLE rl:r3 b1 NOW 1000]
+  assert_eq [kv_get $r3_dup settled] "f" "RESP3 RL.SETTLE missing returns native boolean false (#f)"
+  redis_command $fd DEL rl:r3
 
   # 12. RDB persistence (BGSAVE + restart)
   set period_digest [create_period_credit $fd rl:period]
@@ -589,7 +605,7 @@ if {[catch {
   set pid [start_server $server_bin $mod_path $port $tmpdir {--appendonly yes --aof-use-rdb-preamble no}]
   set fd [redis_connect 127.0.0.1 $port]
   assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:quota] $quota_digest "AOF replay preserves above-default rule count"
-  assert_err {redis_command $fd RL.CREATE rl:local {*}$rules} "*max rules*" "Local clients still use the startup limit"
+  assert_err {redis_command $fd RL.CREATE rl:local {*}$rules} "RLMAXRULES*" "Local clients still use the startup limit"
   assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:carry] $carry_digest "AOF preserves carry and lease"
   redis_command $fd COPY rl:carry rl:probe
   assert_err {redis_command $fd RL.RULE.SET rl:probe w SLIDING_WINDOW LIMIT 10 PERIOD 1500 NOW 1500} \

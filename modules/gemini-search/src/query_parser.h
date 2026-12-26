@@ -154,6 +154,20 @@ struct ScoredResult {
   double score;
 };
 
+// Fast path for non-scored, non-sorted AND queries with LIMIT:
+// evaluates selective TAG/NUMERIC filters + simple TEXT conjuncts using zero-copy
+// DocCandRef + monotonic PostingList cursors, returning exact total_hits and
+// materializing only the [offset, offset + count) slice without sorting all hits.
+bool TryEvaluateFastAndLimit(const QueryNode& node, const IndexSpec& spec, const DocumentStore& doc_store,
+                             const TagFieldIndices& tag_indices, const NumericFieldIndices& numeric_indices,
+                             const TextFieldIndices& text_indices, const QueryOptions& qopts,
+                             const SynonymMap* synonyms, size_t offset, size_t count, std::vector<std::string>& out_ids,
+                             size_t& total_hits_out, std::string& error_msg);
+
+// Returns true when `root` is a fast conjunction of selective TAG/NUMERIC filters
+// and simple TEXT terms (or pure simple TEXT terms) eligible for synchronous execution.
+bool IsFastSyncAndQuery(const QueryNode& root, bool require_tag_filter);
+
 std::vector<ScoredResult> EvaluateQueryScored(
     const QueryNode& node, const IndexSpec& spec,
     const DocumentStore& doc_store, const TagFieldIndices& tag_indices,

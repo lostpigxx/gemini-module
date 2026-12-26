@@ -1039,13 +1039,75 @@ void DispatchSearchPhase2(const std::shared_ptr<ClusterSearchContext>& sctx,
 
 void DispatchSearchPhase1(const std::shared_ptr<ClusterSearchContext>& sctx);
 bool CollectHealthyMasterShards(ValkeyModuleCtx* ctx, bool on_timeout_return,
-                                std::vector<SearchShardEndpoint>& out_shards,
-                                std::string& err_out);
+                                std::vector<SearchShardEndpoint>& out_shards, std::string& err_out);
+
+void FinishSearchMerge(const std::shared_ptr<ClusterSearchContext>& sctx) {
+  std::vector<ShardPhase1Slice> slices;
+  MergeSortMode sort_mode = MergeSortMode::kDocIdAsc;
+  {
+    std::lock_guard<std::mutex> lk(sctx->mu);
+    if (sctx->finished || sctx->cancelled) return;
+    slices = std::move(sctx->slices);
+    sort_mode = sctx->sort_mode;
+  }
+
+  // sctx->plan is immutable once Phase 1 has completed.
+  const auto& plan_ref = sctx->plan;
+  size_t knn_cap = plan_ref.is_knn ? plan_ref.knn_k : 0;
+  MergedSearchResult merged = MergeSearchShards(slices, sort_mode, plan_ref.limit_offset, plan_ref.limit_count,
+                                                plan_ref.has_limit, GetMaxSearchResults(), knn_cap);
+
+  bool start_phase2 = false;
+  std::unordered_map<uint32_t, std::vector<size_t>> fetch_plan;
+  ValkeyModuleBlockedClient* unblock_bc = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(sctx->mu);
+    if (sctx->finished || sctx->cancelled) return;
+    if (plan_ref.phase1_req.count_only) {
+      sctx->count_only = true;
+      sctx->global_total = merged.global_total;
+      sctx->finished = true;
+      unblock_bc = sctx->bc;
+      sctx->bc = nullptr;
+    } else {
+      sctx->global_total = merged.global_total;
+      sctx->final_rows.reserve(merged.winners.size());
+      for (auto& w : merged.winners) {
+        ClusterSearchFinalRow row;
+        row.doc_id = std::move(w.doc_id);
+        row.score = w.score;
+        row.sort_str = std::move(w.sort_str);
+        row.has_yield_dist = w.has_yield_dist;
+        row.yield_dist = w.yield_dist;
+        sctx->final_rows.push_back(std::move(row));
+      }
+
+      bool skip_fetch = sctx->final_rows.empty() || (plan_ref.nocontent && !plan_ref.withpayloads);
+      if (skip_fetch || merged.winners_by_shard.empty()) {
+        sctx->finished = true;
+        unblock_bc = sctx->bc;
+        sctx->bc = nullptr;
+      } else {
+        fetch_plan = std::move(merged.winners_by_shard);
+        sctx->phase2_pending = fetch_plan.size();
+        start_phase2 = true;
+      }
+    }
+  }
+  if (unblock_bc) {
+    UnblockSearchClient(sctx, unblock_bc);
+    return;
+  }
+  if (start_phase2) {
+    DispatchSearchPhase2(sctx, std::move(fetch_plan));
+  }
+}
 
 void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32_t shard_idx,
                        const std::string& node_id, bool ok, bool is_transient,
                        const std::string& err, RpcSearchPhase1Response&& resp) {
   bool offload_merge = false;
+  bool inline_merge = false;
   bool retry_moved = false;
   int retry_attempt = 0;
   ValkeyModuleBlockedClient* to_unblock = nullptr;
@@ -1116,7 +1178,13 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
           offload_merge = true;
         }
       } else {
-        offload_merge = true;
+        size_t total_items = 0;
+        for (const auto& sl : sctx->slices) total_items += sl.items.size();
+        if (total_items <= 256) {
+          inline_merge = true;
+        } else {
+          offload_merge = true;
+        }
       }
     }
   }
@@ -1170,72 +1238,13 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
     });
     return;
   }
-  if (!offload_merge) return;
+  if (!inline_merge && !offload_merge) return;
 
-  // Offload MergeSearchShards to SearchExecutor so ClusterRpcClient::IoLoop never blocks on CPU
-  GetSearchExecutor().Submit([sctx]() {
-    std::vector<ShardPhase1Slice> slices;
-    MergeSortMode sort_mode = MergeSortMode::kDocIdAsc;
-    ClusterSearchPlan plan_copy;
-    {
-      std::lock_guard<std::mutex> lk(sctx->mu);
-      if (sctx->finished || sctx->cancelled) return;
-      slices = std::move(sctx->slices);
-      sort_mode = sctx->sort_mode;
-      plan_copy = sctx->plan;
-    }
-
-    size_t knn_cap = plan_copy.is_knn ? plan_copy.knn_k : 0;
-    MergedSearchResult merged = MergeSearchShards(
-        slices, sort_mode, plan_copy.limit_offset, plan_copy.limit_count, plan_copy.has_limit,
-        GetMaxSearchResults(), knn_cap);
-
-    bool start_phase2 = false;
-    std::unordered_map<uint32_t, std::vector<size_t>> fetch_plan;
-    ValkeyModuleBlockedClient* unblock_bc = nullptr;
-    {
-      std::lock_guard<std::mutex> lk(sctx->mu);
-      if (sctx->finished || sctx->cancelled) return;
-      if (plan_copy.phase1_req.count_only) {
-        sctx->count_only = true;
-        sctx->global_total = merged.global_total;
-        sctx->finished = true;
-        unblock_bc = sctx->bc;
-        sctx->bc = nullptr;
-      } else {
-        sctx->global_total = merged.global_total;
-        sctx->final_rows.reserve(merged.winners.size());
-        for (auto& w : merged.winners) {
-          ClusterSearchFinalRow row;
-          row.doc_id = std::move(w.doc_id);
-          row.score = w.score;
-          row.sort_str = std::move(w.sort_str);
-          row.has_yield_dist = w.has_yield_dist;
-          row.yield_dist = w.yield_dist;
-          sctx->final_rows.push_back(std::move(row));
-        }
-
-        bool skip_fetch = sctx->final_rows.empty() ||
-                          (plan_copy.nocontent && !plan_copy.withpayloads);
-        if (skip_fetch || merged.winners_by_shard.empty()) {
-          sctx->finished = true;
-          unblock_bc = sctx->bc;
-          sctx->bc = nullptr;
-        } else {
-          fetch_plan = std::move(merged.winners_by_shard);
-          sctx->phase2_pending = fetch_plan.size();
-          start_phase2 = true;
-        }
-      }
-    }
-    if (unblock_bc) {
-      UnblockSearchClient(sctx, unblock_bc);
-      return;
-    }
-    if (start_phase2) {
-      DispatchSearchPhase2(sctx, std::move(fetch_plan));
-    }
-  });
+  if (inline_merge) {
+    FinishSearchMerge(sctx);
+  } else {
+    GetSearchExecutor().Submit([sctx] { FinishSearchMerge(sctx); });
+  }
 }
 
 void DispatchSearchPhase1(const std::shared_ptr<ClusterSearchContext>& sctx) {
@@ -1356,15 +1365,17 @@ int GenericTimeoutCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, 
 }
 
 bool CollectHealthyMasterShards(ValkeyModuleCtx* ctx, bool on_timeout_return,
-                                std::vector<SearchShardEndpoint>& out_shards,
-                                std::string& err_out) {
+                                std::vector<SearchShardEndpoint>& out_shards, std::string& err_out) {
   auto& mgr = ClusterManager::Instance();
+  // A third-party coordinator gets no notification of a SETSLOT on the two peers.
+  // Read the current owner before assigning slots, including on cutover retries.
   mgr.RefreshTopology(ctx);
   auto topo = mgr.GetTopology();
   out_shards.clear();
   if (!topo) return true;
   bool skipped_unavailable = false;
   uint32_t sidx = 0;
+  out_shards.reserve(topo->masters.size());
   for (size_t mi = 0; mi < topo->masters.size(); ++mi) {
     const auto& m = topo->masters[mi];
     // Skip masters that own 0 slots (e.g., dead old master after Replica failover or empty node)
@@ -1387,8 +1398,8 @@ bool CollectHealthyMasterShards(ValkeyModuleCtx* ctx, bool on_timeout_return,
       skipped_unavailable = true;
       continue;
     }
-    auto assigned = topo->SlotRangesForMaster(static_cast<int16_t>(mi));
-    out_shards.push_back({sidx++, m.node_id, m.ip, m.rpc_port, m.is_myself, std::move(assigned)});
+    const auto& assigned = topo->SlotRangesForMaster(static_cast<int16_t>(mi));
+    out_shards.push_back({sidx++, m.node_id, m.ip, m.rpc_port, m.is_myself, assigned});
     if (out_shards.size() >= kMaxClusterFanout) break;
   }
   if (skipped_unavailable) {
@@ -1599,12 +1610,8 @@ void HandleSuggestRequest(const RpcFrame& req_frame, const std::string& /*peer_i
 
 // ── Phase 69: FT.HYBRID Coordinator State Machine ──
 
-struct ClusterHybridFinalRow {
-  HybridHit hit;
+struct ClusterHybridFinalRow : FetchedHybridRow {
   bool fetched = false;
-  bool has_payload = false;
-  std::string payload;
-  std::vector<std::pair<std::string, std::string>> fields;
 };
 
 struct ClusterHybridContext {
@@ -1627,7 +1634,6 @@ struct ClusterHybridContext {
   int slot_moved_retries = 0;
   std::vector<ShardHybridSlice> slices;
 
-  bool count_only = false;
   uint64_t total_fused = 0;
   std::vector<ClusterHybridFinalRow> final_rows;
 };
@@ -1649,108 +1655,8 @@ int ClusterHybridReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv
   if (!hctx.error_msg.empty()) {
     return ValkeyModule_ReplyWithError(ctx, hctx.error_msg.c_str());
   }
-  if (hctx.count_only) {
-    ValkeyModule_ReplyWithArray(ctx, 1);
-    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(hctx.total_fused));
-    return VALKEYMODULE_OK;
-  }
-
-  const auto& plan = hctx.plan;
-  long returned = static_cast<long>(hctx.final_rows.size());
-  long long total_hits = static_cast<long long>(
-      std::max<uint64_t>(hctx.total_fused, hctx.final_rows.size()));
-  if (IsResp3Client(ctx)) {
-    ValkeyModule_ReplyWithMap(ctx, 3);
-    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-    ValkeyModule_ReplyWithLongLong(ctx, total_hits);
-    ValkeyModule_ReplyWithSimpleString(ctx, "results");
-    ValkeyModule_ReplyWithArray(ctx, returned);
-    for (const auto& row : hctx.final_rows) {
-      const auto& h = row.hit;
-      long doc_pairs = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-      ValkeyModule_ReplyWithMap(ctx, doc_pairs);
-      ValkeyModule_ReplyWithSimpleString(ctx, "id");
-      ValkeyModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
-      if (plan.withpayloads) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "payload");
-        if (row.has_payload) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
-        } else {
-          ValkeyModule_ReplyWithNull(ctx);
-        }
-      }
-      if (!plan.nocontent) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
-        long extra_pairs = plan.withscores ? (plan.explainscore ? 2 : 1) : 0;
-        ValkeyModule_ReplyWithMap(ctx, static_cast<long>(row.fields.size()) + extra_pairs);
-        if (plan.withscores) {
-          std::string score_str = std::to_string(h.score);
-          ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
-          ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
-          if (plan.explainscore) {
-            std::string expl =
-                (plan.hcfg.method == FusionMethod::kRrf)
-                    ? ("RRF(k=" + std::to_string(plan.hcfg.rrf_k) +
-                       ",text_rank=" + std::to_string(h.text_rank) +
-                       ",vec_rank=" + std::to_string(h.vector_rank) + ")")
-                    : ("LINEAR(alpha=" + std::to_string(plan.hcfg.alpha) +
-                       ",text_score=" + std::to_string(h.text_score) +
-                       ",vec_dist=" + std::to_string(h.vector_distance) + ")");
-            ValkeyModule_ReplyWithCString(ctx, "__score_explanation");
-            ValkeyModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
-          }
-        }
-        for (const auto& [k, v] : row.fields) {
-          ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-          ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
-        }
-      }
-    }
-    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-    ValkeyModule_ReplyWithArray(ctx, 0);
-    return VALKEYMODULE_OK;
-  }
-  long mult = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
-  ValkeyModule_ReplyWithArray(ctx, 1 + returned * mult);
-  ValkeyModule_ReplyWithLongLong(ctx, total_hits);
-
-  for (const auto& row : hctx.final_rows) {
-    const auto& h = row.hit;
-    ValkeyModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
-    if (plan.withpayloads) {
-      if (row.has_payload) {
-        ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
-      } else {
-        ValkeyModule_ReplyWithNull(ctx);
-      }
-    }
-    if (!plan.nocontent) {
-      long extra = plan.withscores ? (plan.explainscore ? 4 : 2) : 0;
-      ValkeyModule_ReplyWithArray(ctx, static_cast<long>(row.fields.size()) * 2 + extra);
-      if (plan.withscores) {
-        std::string score_str = std::to_string(h.score);
-        ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
-        ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
-        if (plan.explainscore) {
-          std::string expl =
-              (plan.hcfg.method == FusionMethod::kRrf)
-                  ? ("RRF(k=" + std::to_string(plan.hcfg.rrf_k) +
-                     ",text_rank=" + std::to_string(h.text_rank) +
-                     ",vec_rank=" + std::to_string(h.vector_rank) + ")")
-                  : ("LINEAR(alpha=" + std::to_string(plan.hcfg.alpha) +
-                     ",text_score=" + std::to_string(h.text_score) +
-                     ",vec_dist=" + std::to_string(h.vector_distance) + ")");
-          ValkeyModule_ReplyWithCString(ctx, "__score_explanation");
-          ValkeyModule_ReplyWithStringBuffer(ctx, expl.data(), expl.size());
-        }
-      }
-      for (const auto& [k, v] : row.fields) {
-        ValkeyModule_ReplyWithStringBuffer(ctx, k.data(), k.size());
-        ValkeyModule_ReplyWithStringBuffer(ctx, v.data(), v.size());
-      }
-    }
-  }
-  return VALKEYMODULE_OK;
+  const auto total = static_cast<long long>(std::max<uint64_t>(hctx.total_fused, hctx.final_rows.size()));
+  return ReplyFetchedHybrid(ctx, hctx.plan, hctx.plan.hcfg, total, hctx.final_rows);
 }
 
 void OnHybridPhase2FetchDone(const std::shared_ptr<ClusterHybridContext>& hctx,
@@ -1997,7 +1903,6 @@ void OnHybridPhase1ShardDone(const std::shared_ptr<ClusterHybridContext>& hctx, 
       if (hctx->finished || hctx->cancelled) return;
       hctx->total_fused = merged.total_fused;
       if (plan_copy.count_only) {
-        hctx->count_only = true;
         hctx->finished = true;
         unblock_bc = hctx->bc;
         hctx->bc = nullptr;
