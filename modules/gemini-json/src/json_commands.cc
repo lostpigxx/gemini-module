@@ -181,129 +181,63 @@ static MatchLocKey MakeMatchLoc(const PathMatch& m) {
                      m.has_object_key ? m.object_key : std::string()};
 }
 
-// Deduplicate matches by document location, prune descendants of already-matched
-// containers (which prevents Use-After-Free when mutating/deleting overlapping
-// recursive paths such as $..*, without unboxing typed numeric arrays), and sort
-// with a valid strict weak ordering so that array mutations within the same parent
-// proceed from highest index to lowest.
-static void PruneAndSortMatchesForMutation(std::vector<PathMatch>& matches) {
-  if (matches.size() <= 1) return;
+enum class MatchPolicy { kReplace, kPatchObject };
 
-  // Step 1: Collect matched containers and all their descendant containers.
-  // Any match whose parent is in `pruned_parents` is a strict descendant of a
-  // matched container. Typed arrays hold only scalars and are never unboxed.
+// A match is shadowed if its parent belongs to a subtree that will be replaced,
+// cleared or deleted. All pointers here are borrowed from the unmodified document.
+static std::unordered_set<const JsonValue*> CollectPrunedParents(const std::vector<PathMatch>& matches,
+                                                                 MatchPolicy policy) {
   std::unordered_set<const JsonValue*> pruned_parents;
   std::vector<const JsonValue*> stack;
-  for (const auto& m : matches) {
-    const JsonValue* v = m.value;
-    if (v && (v->IsArray() || v->IsObject()) && pruned_parents.insert(v).second) {
-      stack.push_back(v);
+  auto enqueue = [&](const JsonValue* value) {
+    if (value && (value->IsArray() || value->IsObject()) && pruned_parents.insert(value).second) {
+      stack.push_back(value);
     }
-  }
-  const bool any_container = !pruned_parents.empty();
+  };
 
+  // MERGE patches matched objects in place. Matched arrays are still replaced
+  // wholesale, including any objects below them.
+  for (const auto& m : matches) {
+    if (policy == MatchPolicy::kPatchObject && m.value && m.value->IsObject()) continue;
+    enqueue(m.value);
+  }
   while (!stack.empty()) {
     const JsonValue* cur = stack.back();
     stack.pop_back();
     if (cur->IsArray()) {
-      if (cur->IsTypedArray()) continue;
-      for (uint32_t i = 0; i < cur->ArrayLen(); i++) {
-        const JsonValue* c = cur->ArrayGet(i);
-        if (c && (c->IsArray() || c->IsObject()) && pruned_parents.insert(c).second) {
-          stack.push_back(c);
-        }
+      if (cur->IsTypedArray()) continue;  // Only scalars. Avoid unboxing them.
+      for (uint32_t i = 0; i < cur->ArrayLen(); ++i) {
+        enqueue(cur->ArrayGet(i));
       }
-    } else if (cur->IsObject()) {
-      for (uint32_t i = 0; i < cur->ObjectLen(); i++) {
-        const JsonValue* c = cur->ObjectValueAt(i);
-        if (c && (c->IsArray() || c->IsObject()) && pruned_parents.insert(c).second) {
-          stack.push_back(c);
-        }
+    } else {
+      for (uint32_t i = 0; i < cur->ObjectLen(); ++i) {
+        enqueue(cur->ObjectValueAt(i));
       }
     }
   }
-
-  // Step 2: Filter out descendants and duplicate document locations.
-  std::unordered_set<MatchLocKey, MatchLocHash> seen;
-  seen.reserve(matches.size());
-  std::vector<PathMatch> filtered;
-  filtered.reserve(matches.size());
-  for (auto& m : matches) {
-    if (!m.value) continue;
-    if (any_container && m.parent && pruned_parents.count(m.parent)) continue;
-    MatchLocKey loc{m.parent, m.has_object_key, m.array_index,
-                    m.has_object_key ? m.object_key : std::string()};
-    if (!seen.insert(std::move(loc)).second) continue;
-    filtered.push_back(std::move(m));
-  }
-  matches.swap(filtered);
-
-  // Step 3: Strict weak ordering: process deepest nodes first so unpacking an
-  // ancestor CompactObj / InlineArray never invalidates deeper PathMatch pointers,
-  // then group by parent pointer, then descending array_index / object_key.
-  std::sort(matches.begin(), matches.end(), [](const PathMatch& a, const PathMatch& b) {
-    if (a.depth != b.depth) return a.depth > b.depth;
-    if (a.parent != b.parent) return a.parent < b.parent;
-    if (a.parent && a.parent->IsArray()) return a.array_index > b.array_index;
-    if (a.has_object_key != b.has_object_key) return a.has_object_key < b.has_object_key;
-    return a.object_key < b.object_key;
-  });
+  return pruned_parents;
 }
 
-// Same as PruneAndSortMatchesForMutation, except when `patch_is_object` is true
-// matched objects are patched in place rather than replaced wholesale, so only
-// descendants of matched non-object containers (arrays) are pruned while nested
-// matched objects are preserved and processed deepest-first.
-static void PruneAndSortMatchesForMerge(std::vector<PathMatch>& matches, bool patch_is_object) {
-  if (!patch_is_object) {
-    PruneAndSortMatchesForMutation(matches);
-    return;
-  }
+// Filter the write list in place by document location. Read results keep their multiplicity.
+static void PruneAndSortMatchesForMutation(std::vector<PathMatch>& matches,
+                                           MatchPolicy policy = MatchPolicy::kReplace) {
   if (matches.size() <= 1) return;
 
-  std::unordered_set<const JsonValue*> pruned_parents;
-  std::vector<const JsonValue*> stack;
-  for (const auto& m : matches) {
-    const JsonValue* v = m.value;
-    if (v && v->IsArray() && pruned_parents.insert(v).second) {
-      stack.push_back(v);
-    }
-  }
-  const bool any_replaced_container = !pruned_parents.empty();
-
-  while (!stack.empty()) {
-    const JsonValue* cur = stack.back();
-    stack.pop_back();
-    if (cur->IsArray()) {
-      if (cur->IsTypedArray()) continue;
-      for (uint32_t i = 0; i < cur->ArrayLen(); i++) {
-        const JsonValue* c = cur->ArrayGet(i);
-        if (c && (c->IsArray() || c->IsObject()) && pruned_parents.insert(c).second) {
-          stack.push_back(c);
-        }
-      }
-    } else if (cur->IsObject()) {
-      for (uint32_t i = 0; i < cur->ObjectLen(); i++) {
-        const JsonValue* c = cur->ObjectValueAt(i);
-        if (c && (c->IsArray() || c->IsObject()) && pruned_parents.insert(c).second) {
-          stack.push_back(c);
-        }
-      }
-    }
-  }
-
+  const auto pruned_parents = CollectPrunedParents(matches, policy);
   std::unordered_set<MatchLocKey, MatchLocHash> seen;
   seen.reserve(matches.size());
   std::vector<PathMatch> filtered;
   filtered.reserve(matches.size());
   for (auto& m : matches) {
     if (!m.value) continue;
-    if (any_replaced_container && m.parent && pruned_parents.count(m.parent)) continue;
+    if (!pruned_parents.empty() && m.parent && pruned_parents.count(m.parent)) continue;
     if (!seen.insert(MakeMatchLoc(m)).second) continue;
     filtered.push_back(std::move(m));
   }
   matches.swap(filtered);
 
+  // Unpacking a CompactObj or InlineArray can invalidate its descendants.
+  // Process deeper matches first, then siblings in descending array index order.
   std::sort(matches.begin(), matches.end(), [](const PathMatch& a, const PathMatch& b) {
     if (a.depth != b.depth) return a.depth > b.depth;
     if (a.parent != b.parent) return a.parent < b.parent;
@@ -2455,7 +2389,7 @@ static int CmdMerge(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist");
   }
 
-  PruneAndSortMatchesForMerge(matches, patch->IsObject());
+  PruneAndSortMatchesForMutation(matches, patch->IsObject() ? MatchPolicy::kPatchObject : MatchPolicy::kReplace);
   int patch_depth = static_cast<int>(CalcDepth(patch));
   for (const auto& m : matches) {
     if (m.depth + patch_depth > kMaxJsonDepth) {

@@ -2295,6 +2295,48 @@ test_assert "Round 3 Compat: JSON.DEL/FORGET emptying root array/object deletes 
   if {$err_caught} { error $err_msg }
 }
 
+test_assert "Recursive reads repeat matches while writes prune descendants and deduplicate locations" {
+  set doc {{"a":{"a":{"x":{"x":1}}}}}
+  set path {$..a..x}
+  r JSON.SET prune $ $doc
+  set got [r JSON.GET prune $path]
+  if {$got ne {[{"x":1},1,{"x":1},1]}} { error "Unexpected recursive matches: $got" }
+
+  set cleared [r JSON.CLEAR prune $path]
+  if {$cleared != 1 || [r JSON.GET prune] ne {{"a":{"a":{"x":{}}}}}} {
+    error "Expected one cleared object, got $cleared with [r JSON.GET prune]"
+  }
+  foreach cmd {JSON.SET JSON.MSET JSON.MERGE} {
+    r JSON.SET prune $ $doc
+    r $cmd prune $path {[2]}
+    set got [r JSON.GET prune]
+    if {$got ne {{"a":{"a":{"x":[2]}}}}} { error "$cmd replacement mismatch: $got" }
+  }
+  r JSON.SET prune $ $doc
+  set deleted [r JSON.DEL prune $path]
+  if {$deleted != 1 || [r JSON.DEL prune $path] != 0 || [r JSON.GET prune] ne {{"a":{"a":{}}}}} {
+    error "Unexpected recursive deletion count $deleted or remaining document: [r JSON.GET prune]"
+  }
+  r DEL prune
+}
+
+test_assert "JSON.MERGE checks depth only for surviving object patch targets" {
+  # A depth-127 patch fits at the first x, but not at the nested x.
+  set leaf "[string repeat {[} 126]1[string repeat {]} 126]"
+  set patch [format {{"new":%s}} $leaf]
+  r JSON.SET prune $ {{"x":[{"x":1}]}}
+  r JSON.MERGE prune {$..x} $patch
+  if {[r JSON.GET prune .x] ne $patch} { error "Expected the patch to replace the whole array" }
+
+  set doc {{"x":{"child":{"x":1}}}}
+  r JSON.SET prune $ $doc
+  if {![catch {r JSON.MERGE prune {$..x} $patch} err] || ![string match "ERR *depth*" $err]} {
+    error "Expected a depth error for the retained nested target, got $err"
+  }
+  if {[r JSON.GET prune] ne $doc} { error "Depth rejection changed the document" }
+  r DEL prune
+}
+
 # Cleanup & Summary
 # ============================================================
 
