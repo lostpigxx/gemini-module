@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### JSON recursive mutations (Phase 87)
+
+- Share location deduplication, descendant pruning and deepest-first ordering across JSON.SET, JSON.MSET, JSON.DEL, JSON.FORGET, JSON.CLEAR and JSON.MERGE. Object merge patches retain nested targets unless a matched array replaces their subtree. Recursive reads still return repeated matches.
+
 ### Valkey 9.1.5 across all nine modules (Phase 86)
 
 - Adopt the official Valkey 9.1.5 module header and use 9.1.5 for local runtime tests, full-stack soak, examples and benchmarks. Rebuild the offline dependency image and the module image before using cached builds.
