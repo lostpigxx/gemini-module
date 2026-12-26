@@ -8,7 +8,7 @@
 
 | Workflow 文件 | 名称 | 触发条件 | 并发策略 | 作用 |
 | --- | --- | --- | --- | --- |
-| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | Linux x86_64 和 ARM64 编译、单元测试及运行时冒烟测试，x86_64 另跑完整集成、兼容、集群、原子槽迁移、Chaos 和 Soak 测试 |
+| `.github/workflows/ci.yml` | **CI** | `push` 到 `main`、`pull_request` 到 `main`、Release 调用 | 同一分支重复推送自动取消旧任务（`cancel-in-progress: true`） | 增量可维护性检查、Clang 静态分析、模糊测试、Rust 同步服务验证、Linux x86_64 和 ARM64 编译及运行时测试，x86_64 另跑完整集成、兼容、集群、原子槽迁移、Chaos 和 Soak 测试 |
 | `.github/workflows/soak.yml` | **Soak** | 仅手动触发 | 两个架构并行，单边失败时另一边继续 | Linux x86_64 和 ARM64 分别运行九模块 `mini` 长测 1 小时 |
 | `.github/workflows/release.yml` | **Release** | `push` 任意 `v*` 标签（如 `v1.5.0`）或手动演练 | 默认并行 | 校验版本号，为两种 Linux 架构打包 9 个模块并生成 `SHA256SUMS.txt`，仅在推送标签时发布 GitHub Release |
 
@@ -18,10 +18,13 @@
 
 ## 2. CI 流水线详解（`.github/workflows/ci.yml`）
 
-`CI` 在 Linux 上并行运行 **4 个任务**，均使用 Ninja 和 `ccache`。`linux-valkey9-gtest` 的缓存上限为 2 GB，其余任务各为 500 MB。
+`CI` 在 Linux 上并行运行 **7 个任务**。可维护性检查单独报告，详细阈值和复现步骤见[增量可维护性检查](maintainability.md)。
 
 | Job ID | Runner / 容器 | `CI_MODE` / 目标 | 超时 | 覆盖内容 |
 | --- | --- | --- | --- | --- |
+| `maintainability` | Ubuntu 24.04 | Python / Lizard | 5 min | 逐函数增量检查、重复代码、私有头文件边界和 Git 热点摘要 |
+| `linux-static-analysis-and-fuzz` | Ubuntu 24.04 | Clang | 20 min | 增量 clang-format、clang-tidy、九模块 libFuzzer |
+| `linux-crdt-syncer` | `valkey/valkey:9.1.1` | Rust | 20 min | 单元测试、E2E、隔离、运维、MQ 与 Soak |
 | `linux-valkey9-gtest` | `valkey/valkey:9.1.1` (Debian 13 / GCC 14) | `CI_MODE=gtest` | 20 min | 9 模块 Normal 和 ASan+UBSan GTest，TSan 运行 Search 的 `search_executor_test` 和 `cluster_rpc_test` |
 | `linux-arm64-gtest` | `ubuntu-22.04-arm` + `valkey/valkey:9.1.1` | Release + CTest + `CI_MODE=smoke` | 15 min | 构建 9 个模块并运行全部 GTest，随后只读挂载同一批模块，验证九模块加载、SDK 双协议和 JSON 的 RDB/AOF 重启恢复 |
 | `linux-bitmap-avx2` | `ubuntu-22.04` (x86_64) | `-mavx2` 编译 | 10 min | 通过 CTest 并行运行 Bitmap 与 TimeSeries 的 x86-64 AVX2 SIMD 路径 GTest |

@@ -2,7 +2,7 @@
 
 This directory contains the CI orchestration scripts, compatibility/migration tests, Cluster integration tests, benchmarks, and soak testing frameworks for `gemini-module`.
 
-GitHub Actions runs four Linux jobs. The x86_64 jobs cover GTest with sanitizers, AVX2 SIMD, and **Valkey 9.1.1** runtime tests including RedisBloom 2.6.25 comparisons. The ARM64 job builds all nine modules in Release mode, runs the full GTest suite, then loads those same binaries in a native Valkey 9.1.1 container. See [GitHub Actions](../doc/github_actions.md) for triggers, local commands, and release packages.
+GitHub Actions runs seven Linux jobs. The [maintainability gate](../doc/maintainability.md) compares C++ and Rust with the PR base. Separate jobs run Clang checks and fuzzers, and test the Rust CRDT syncer. The x86_64 jobs cover GTest with sanitizers, AVX2 SIMD, and **Valkey 9.1.1** runtime tests including RedisBloom 2.6.25 comparisons. The ARM64 job builds all nine modules in Release mode, runs the full GTest suite, then loads those same binaries in a native Valkey 9.1.1 container. See [GitHub Actions](../doc/github_actions.md) for triggers, local commands, and release packages.
 
 ## Test runner limits and diagnostics
 

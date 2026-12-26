@@ -3181,11 +3181,28 @@ test_assert "FT.SEARCH FILTER numeric option filters with inclusive/exclusive bo
   r FT.ADD p33flt d1 FIELDS cat a price 10
   r FT.ADD p33flt d2 FIELDS cat a price 50
   r FT.ADD p33flt d3 FIELDS cat a price 100
-  set r1 [r FT.SEARCH p33flt "*" FILTER price 10 100]
-  if {[lindex $r1 0] != 3} { error "Expected 3 for [10, 100], got $r1" }
-  set r2 [r FT.SEARCH p33flt "*" FILTER price "(10" "(100"]
-  if {[lindex $r2 0] != 1} { error "Expected 1 for (10, 100), got $r2" }
+  set saved [lindex [r FT.CONFIG GET ASYNC_MIN_DOCS] 0 1]
+  set failed [catch {
+    foreach threshold {0 1} {
+      r FT.CONFIG SET ASYNC_MIN_DOCS $threshold
+      foreach {lo hi expected} {
+        10   100  {d1 d2 d3}
+        (10  100  {d2 d3}
+        10   (100 {d1 d2}
+        (10  (100 {d2}
+      } {
+        set hits [r FT.SEARCH p33flt "*" FILTER price $lo $hi]
+        set ids {}
+        foreach {id fields} [lrange $hits 1 end] { lappend ids $id }
+        if {[lindex $hits 0] != [llength $expected] || [lsort $ids] ne $expected} {
+          error "ASYNC_MIN_DOCS=$threshold FILTER price $lo $hi expected $expected, got $hits"
+        }
+      }
+    }
+  } msg]
+  r FT.CONFIG SET ASYNC_MIN_DOCS $saved
   r FT.DROPINDEX p33flt
+  if {$failed} { error $msg }
 }
 
 # ============================================================
