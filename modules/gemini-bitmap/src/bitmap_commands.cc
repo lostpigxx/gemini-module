@@ -947,6 +947,88 @@ int CmdJaccard(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
 // RB.OP <AND|OR|XOR|DIFF|ANDNOT|SYMDIFF|ANDOR|NOT> dest k1 [k2 ...]
 // For NOT: RB.OP NOT dest k1 [MIN start] [MAX end]
+bool ParseNotOpArgs(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc,
+                    std::vector<const RoaringBitmap*>* inputs, uint64_t* not_start, uint64_t* not_end) {
+  const RoaringBitmap* src = nullptr;
+  if (!OpenBitmapRead(ctx, argv[3], &src)) return false;
+  inputs->push_back(src);
+  bool has_not_max = false;
+  for (int i = 4; i < argc; i++) {
+    auto opt = StrView(argv[i]);
+    if (i + 1 >= argc) {
+      ValkeyModule_ReplyWithError(ctx, "ERR syntax error in NOT options");
+      return false;
+    }
+    if (MatchCI(opt, "MIN")) {
+      if (!ParseU64(argv[++i], not_start)) {
+        ValkeyModule_ReplyWithError(ctx, "ERR MIN must be an unsigned 64-bit integer");
+        return false;
+      }
+    } else if (MatchCI(opt, "MAX")) {
+      if (!ParseU64(argv[++i], not_end)) {
+        ValkeyModule_ReplyWithError(ctx, "ERR MAX must be an unsigned 64-bit integer");
+        return false;
+      }
+      has_not_max = true;
+    } else {
+      ValkeyModule_ReplyWithError(ctx, "ERR syntax error in NOT options");
+      return false;
+    }
+  }
+  if (!has_not_max) {
+    if (!src || !src->Max(not_end)) {
+      *not_start = 1;
+      *not_end = 0;
+    }
+  }
+  if (*not_start <= *not_end && (*not_end - *not_start) >= kMaxRangeSpan) {
+    ValkeyModule_ReplyWithError(ctx, "ERR NOT range span exceeds safety limit");
+    return false;
+  }
+  return true;
+}
+
+// Fast path for non-aliased 2-way RB.OP AND overwriting an existing GeminiBitmap destination key
+// in place, reusing its container table and 8 KiB BitsetContainer buffers without dict churn.
+bool TryInPlaceAndOp(ValkeyModuleCtx* ctx, ValkeyModuleString* dest_name, BitmapOpType op,
+                     const std::vector<const RoaringBitmap*>& inputs, bool auto_optimize, uint64_t* out_card) {
+  if (op != BitmapOpType::kAnd || inputs.size() != 2 || auto_optimize) return false;
+  const RoaringBitmap* a = inputs[0];
+  const RoaringBitmap* b = inputs[1];
+  if (!a || !b || a->Empty() || b->Empty()) return false;
+  auto* dest_key = static_cast<ValkeyModuleKey*>(
+      ValkeyModule_OpenKey(ctx, dest_name, VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  const int ktype = ValkeyModule_KeyType(dest_key);
+  if (ktype != VALKEYMODULE_KEYTYPE_MODULE || ValkeyModule_ModuleTypeGetType(dest_key) != BitmapModuleType) {
+    ValkeyModule_CloseKey(dest_key);
+    return false;
+  }
+  auto* dest_bm = static_cast<RoaringBitmap*>(ValkeyModule_ModuleTypeGetValue(dest_key));
+  if (dest_bm == a || dest_bm == b) {
+    ValkeyModule_CloseKey(dest_key);
+    return false;
+  }
+
+  BitmapAndInto(dest_bm, *a, *b);
+  const uint64_t card = dest_bm->Cardinality();
+  if (card == 0) {
+    ValkeyModule_DeleteKey(dest_key);
+    ValkeyModule_CloseKey(dest_key);
+    NotifyKeyDel(ctx, dest_name);
+    SignalModified(ctx, dest_name);
+  } else {
+    if (ValkeyModule_GetExpire(dest_key) != VALKEYMODULE_NO_EXPIRE) {
+      ValkeyModule_SetExpire(dest_key, VALKEYMODULE_NO_EXPIRE);
+    }
+    ValkeyModule_CloseKey(dest_key);
+    SignalModified(ctx, dest_name);
+  }
+  ValkeyModule_ReplicateVerbatim(ctx);
+  GetBitmapMetrics().ops_executed.fetch_add(1, std::memory_order_relaxed);
+  *out_card = card;
+  return true;
+}
+
 int CmdOp(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (ValkeyModule_IsKeysPositionRequest(ctx)) {
     if (argc >= 4) {
@@ -972,41 +1054,10 @@ int CmdOp(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   uint64_t not_start = 0;
   uint64_t not_end = 0;
-  bool has_not_max = false;
   std::vector<const RoaringBitmap*> inputs;
 
   if (op == BitmapOpType::kNot) {
-    const RoaringBitmap* src = nullptr;
-    if (!OpenBitmapRead(ctx, argv[3], &src)) return VALKEYMODULE_OK;
-    inputs.push_back(src);
-    for (int i = 4; i < argc; i++) {
-      auto opt = StrView(argv[i]);
-      if (i + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR syntax error in NOT options");
-      if (MatchCI(opt, "MIN")) {
-        if (!ParseU64(argv[++i], &not_start)) {
-          return ValkeyModule_ReplyWithError(ctx, "ERR MIN must be an unsigned 64-bit integer");
-        }
-      } else if (MatchCI(opt, "MAX")) {
-        if (!ParseU64(argv[++i], &not_end)) {
-          return ValkeyModule_ReplyWithError(ctx, "ERR MAX must be an unsigned 64-bit integer");
-        }
-        has_not_max = true;
-      } else {
-        return ValkeyModule_ReplyWithError(ctx, "ERR syntax error in NOT options");
-      }
-    }
-    if (!has_not_max) {
-      if (src && src->Max(&not_end)) {
-        // default [0, max_bit] (or [not_start, max_bit] if MIN was given)
-      } else {
-        // Empty source with no explicit MAX -> empty result
-        not_start = 1;
-        not_end = 0;
-      }
-    }
-    if (not_start <= not_end && (not_end - not_start) >= kMaxRangeSpan) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR NOT range span exceeds safety limit");
-    }
+    if (!ParseNotOpArgs(ctx, argv, argc, &inputs, &not_start, &not_end)) return VALKEYMODULE_OK;
   } else {
     inputs.reserve(static_cast<size_t>(argc - 3));
     for (int i = 3; i < argc; i++) {
@@ -1016,9 +1067,16 @@ int CmdOp(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     }
   }
 
+  const bool auto_optimize = GetBitmapConfig().auto_optimize_on_op.load(std::memory_order_relaxed);
+  uint64_t card = 0;
+  if (TryInPlaceAndOp(ctx, argv[2], op, inputs, auto_optimize, &card)) {
+    ReplyU64(ctx, card);
+    return VALKEYMODULE_OK;
+  }
+
   RoaringBitmap* res = BitmapMultiOp(op, inputs, not_start, not_end);
-  uint64_t card = res->Cardinality();
-  if (card > 0 && GetBitmapConfig().auto_optimize_on_op.load(std::memory_order_relaxed)) {
+  card = res->Cardinality();
+  if (card > 0 && auto_optimize) {
     res->Optimize();
   }
 

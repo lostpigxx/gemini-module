@@ -64,6 +64,10 @@ class Roaring32 {
 
   // Direct append for bulk construction (caller guarantees strictly increasing keys & non-empty c).
   void AppendContainer(uint16_t key, Container&& c);
+  void Reserve(uint32_t cap);
+  // In-place intersection `this = a & b` reusing existing key/container arrays and BitsetContainer
+  // buffers when `this` does not alias `a` or `b`.
+  void AssignAnd(const Roaring32& a, const Roaring32& b);
 
   // Sorted unique offsets belonging to this shard.
   void FlipSorted(const uint64_t* begin, const uint64_t* end);

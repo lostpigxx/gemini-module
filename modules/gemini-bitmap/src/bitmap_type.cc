@@ -43,7 +43,7 @@ void SaveContainerRdb(ValkeyModuleIO* rdb, const Container& c) {
     }
     case ContainerType::kBitset: {
       const auto* bc = c.AsBitset();
-      ValkeyModule_SaveUnsigned(rdb, bc->card);
+      ValkeyModule_SaveUnsigned(rdb, c.Cardinality());
       ValkeyModule_SaveStringBuffer(rdb, reinterpret_cast<const char*>(bc->words), sizeof(bc->words));
       break;
     }

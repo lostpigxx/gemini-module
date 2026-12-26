@@ -19,6 +19,8 @@ enum class BitmapOpType : uint8_t {
 
 // Binary operations returning newly RMAlloc'd RoaringBitmap*.
 RoaringBitmap* BitmapAnd(const RoaringBitmap& a, const RoaringBitmap& b);
+// In-place non-aliased intersection `dst = a & b` reusing existing container buffers.
+void BitmapAndInto(RoaringBitmap* dst, const RoaringBitmap& a, const RoaringBitmap& b);
 RoaringBitmap* BitmapOr(const RoaringBitmap& a, const RoaringBitmap& b);
 RoaringBitmap* BitmapXor(const RoaringBitmap& a, const RoaringBitmap& b);
 RoaringBitmap* BitmapAndNot(const RoaringBitmap& a, const RoaringBitmap& b);

@@ -287,3 +287,51 @@ TEST(BitmapOpsTest, SparseAndOrAndDiffJumpAndStopWhenRhsExhausted) {
     EXPECT_LE(v2.lhs_shard_key_reads, 16U);
   }
 }
+
+TEST(BitmapOpsTest, BitmapAndIntoReusesBitsetBuffersAndHandlesTransitions) {
+  static_assert(sizeof(BitsetContainer) == 8192);
+  static_assert(sizeof(Container) == 16);
+
+  RoaringBitmap a;
+  RoaringBitmap b;
+  // Dense 256K-bit bitmaps across 4 bitset containers (every 2nd / 3rd bit).
+  for (uint64_t x = 0; x < 262144; x += 2) a.Add(x);
+  for (uint64_t x = 0; x < 262144; x += 3) b.Add(x);
+  // Also add 64-bit high shards to test high-shard transition cleanup.
+  a.Add((7ULL << 32) + 42);
+  b.Add((7ULL << 32) + 42);
+  a.Add((9ULL << 32) + 100);
+
+  RoaringBitmap dst;
+  BitmapAndInto(&dst, a, b);
+  RoaringBitmap* expected = BitmapAnd(a, b);
+  EXPECT_EQ(dst.Cardinality(), expected->Cardinality());
+  EXPECT_TRUE(dst.Contains((7ULL << 32) + 42));
+  EXPECT_FALSE(dst.Contains((9ULL << 32) + 100));
+  DestroyBitmap(expected);
+
+  // Second dense intersection on 32-bit-only inputs should reuse all 4 bitset buffers with zero allocs.
+  RoaringBitmap a32;
+  RoaringBitmap b32;
+  for (uint64_t x = 0; x < 262144; x += 2) a32.Add(x);
+  for (uint64_t x = 0; x < 262144; x += 3) b32.Add(x);
+  BitmapAndInto(&dst, a32, b32);
+  uint64_t alloc_before = RMTestAllocCalls().load(std::memory_order_relaxed);
+  BitmapAndInto(&dst, a32, b32);
+  uint64_t alloc_after = RMTestAllocCalls().load(std::memory_order_relaxed);
+  EXPECT_EQ(alloc_after - alloc_before, 0U);
+  EXPECT_EQ(dst.Cardinality(), BitmapAndCard(a32, b32));
+
+  // Transition to sparse array result (<= 4096 bits) and then to completely empty.
+  RoaringBitmap sparse;
+  for (uint64_t x = 0; x < 1000; x += 6) sparse.Add(x);
+  BitmapAndInto(&dst, a32, sparse);
+  EXPECT_EQ(dst.Cardinality(), sparse.Cardinality());
+
+  RoaringBitmap disjoint;
+  disjoint.Add(1);
+  disjoint.Add(5);
+  BitmapAndInto(&dst, a32, disjoint);
+  EXPECT_TRUE(dst.Empty());
+  EXPECT_EQ(dst.Cardinality(), 0U);
+}
