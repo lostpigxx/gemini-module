@@ -201,7 +201,7 @@ def wait_replica_caught_up(primary, replica, timeout=15.0):
     """Waits until `replica` has applied at least `primary`'s current master_repl_offset."""
     pc = primary.client()
     try:
-        target = int(_parse_info(pc.execute("INFO", "replication")).get("master_repl_offset", "0"))
+        target = int(_parse_info(pc.execute("INFO", "replication"))["master_repl_offset"])
     finally:
         pc.close()
     deadline = time.time() + timeout
@@ -316,10 +316,10 @@ def writer(site, seed, stop, expected, exp_lock):
     return writes
 
 
-def run_writer(site, seed, stop, expected, exp_lock, results):
+def run_writer(site, seed, stop, expected, exp_lock, results, worker=None):
     name = threading.current_thread().name
     try:
-        writes = writer(site, seed, stop, expected, exp_lock)
+        writes = (worker or writer)(site, seed, stop, expected, exp_lock)
         if not stop.is_set():
             raise AssertionError("writer exited before stop")
         results[name] = writes

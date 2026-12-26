@@ -20,6 +20,7 @@ Usage:
 """
 
 import argparse
+from contextlib import closing
 import os
 import random
 import select
@@ -36,6 +37,7 @@ sys.path.insert(0, os.path.join(ROOT, "ci"))
 sys.path.insert(0, os.path.join(ROOT, "examples", "crdt_syncer"))
 
 import crdt_syncer as cs  # noqa: E402
+from crdt_soak_test import Site, check_writers, run_writer, wait_replica_caught_up  # noqa: E402
 from persistence import rewrite_aof  # noqa: E402
 from soak_resp import RespClient as AdminClient  # noqa: E402
 
@@ -261,6 +263,7 @@ class ValkeyServer:
         os.makedirs(self.dir, exist_ok=True)
         self.args = args
         self.proc = None
+        self.generation = 0
         self.log = open(os.path.join(self.dir, "server.log"), "ab")
 
     def start(self):
@@ -269,6 +272,7 @@ class ValkeyServer:
             "--save", "", "--enable-debug-command", "yes", "--notify-keyspace-events", "Ed",
             "--loadmodule", self.mod,
         ] + self.args
+        self.generation += 1
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -305,13 +309,6 @@ class ValkeyServer:
         self.log.close()
 
 
-class Site:
-    def __init__(self, name, primary):
-        self.name = name
-        self.primary = primary
-        self.lock = threading.Lock()
-
-
 def key_type(i):
     return ("counter", "set", "lww", "mvreg", "map")[i % 5]
 
@@ -320,14 +317,15 @@ def writer_loop(site, seed, stop_ev, expected, exp_lock):
     rnd = random.Random(seed)
     c = None
     count = 0
-    while not stop_ev.is_set():
-        with site.lock:
-            port = site.primary.port
+    connected = None
+    while site.try_enter(stop_ev):
         try:
-            if c is None or c.port != port:
+            current = (site.primary, site.primary.generation)
+            if current != connected:
                 if c is not None:
                     c.close()
-                c = RespClient("127.0.0.1", port, timeout=5)
+                c = RespClient("127.0.0.1", site.primary.port, timeout=5)
+                connected = current
             i = rnd.randrange(NKEYS)
             k = f"k:{i}"
             t = key_type(i)
@@ -352,38 +350,31 @@ def writer_loop(site, seed, stop_ev, expected, exp_lock):
                 if r < 0.4:
                     c.execute("CRDT.MAP.SET", k, f, f"{site.name}:{count}")
                 elif r < 0.75:
-                    c.execute("CRDT.MAP.INCRBY", k, f, rnd.randint(1, 5))
+                    try:
+                        c.execute("CRDT.MAP.INCRBY", k, f, rnd.randint(1, 5))
+                    except RespError as exc:
+                        if "map field is not a counter" not in exc.message:
+                            raise
+                        continue
                 else:
                     c.execute("CRDT.MAP.DEL", k, f)
             count += 1
-        except (OSError, ConnectionError, RespError):
-            if c is not None:
-                c.close()
-                c = None
-            time.sleep(0.05)
+        finally:
+            site.exit()
     if c is not None:
         c.close()
     return count
 
 
-def wait_replica_caught_up(primary, replica, timeout=15.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            pc = primary.client()
-            rc = replica.client()
-            pi = parse_info(pc.execute("INFO", "replication"))
-            ri = parse_info(rc.execute("INFO", "replication"))
-            pc.close()
-            rc.close()
-            if ri.get("master_link_status") == "up":
-                poff = int(pi.get("master_repl_offset", "0"))
-                roff = int(ri.get("slave_repl_offset", "0"))
-                if roff >= poff and poff > 0:
-                    return
-        except Exception:
-            pass
-        time.sleep(0.1)
+def promote_replica(site, replica):
+    # Drain acknowledged writes before sampling the replication offset. On
+    # failure the test aborts with the gate closed, never routing to a stale node.
+    site.pause()
+    wait_replica_caught_up(site.primary, replica, timeout=5.0)
+    with closing(replica.client()) as client:
+        client.execute("REPLICAOF", "NO", "ONE")
+    site.primary = replica
+    site.resume()
 
 
 def main():
@@ -426,6 +417,8 @@ def main():
         syncer_procs = {}
         proxy = ChaoticTcpProxy(args.broker_host, args.broker_port)
         dupe_chaos = None
+        stop_ev = threading.Event()
+        writers = []
 
         try:
             for s in all_servers:
@@ -480,16 +473,13 @@ def main():
             if args.backend == "nats" and not args.jetstream:
                 dupe_chaos = NatsDupeReorderChaos(args.broker_host, args.broker_port, topic)
 
-            stop_ev = threading.Event()
             expected = {}
             exp_lock = threading.Lock()
             counts = {}
 
-            def run_w(s, idx):
-                counts[f"{s.name}-{idx}"] = writer_loop(s, hash((s.name, idx)) & 0xFFFF, stop_ev, expected, exp_lock)
-
             writers = [
-                threading.Thread(target=run_w, args=(s, j), daemon=True)
+                threading.Thread(target=run_writer, name=f"{s.name}-{j}", daemon=True,
+                                 args=(s, hash((s.name, j)) & 0xFFFF, stop_ev, expected, exp_lock, counts, writer_loop))
                 for s in sites for j in range(2)
             ]
             for w in writers:
@@ -503,7 +493,7 @@ def main():
             did_syncer_restart = False
             did_broker_restart = False
 
-            while time.time() - t_start < args.duration:
+            while not stop_ev.is_set() and time.time() - t_start < args.duration:
                 elapsed = time.time() - t_start
                 # 1. Inject TCP drop / message loss (NATS) or duplicate/out-of-order burst (Kafka)
                 if not did_proxy_drop and elapsed > args.duration * 0.15:
@@ -529,8 +519,10 @@ def main():
                     ac = AdminClient("127.0.0.1", dc2.port)
                     rewrite_aof(ac, 30.0)
                     ac.close()
+                    sites[1].pause()
                     dc2.stop()
                     dc2.start()
+                    sites[1].resume()
                     chaos_log.append("BGREWRITEAOF+restart dc2")
 
                 # 3. Restart dc3 syncer to test redb checkpoint / MQ offset resume
@@ -568,12 +560,7 @@ def main():
                 # 5. Failover dc1a -> dc1b
                 if not did_failover and elapsed > args.duration * 0.75:
                     did_failover = True
-                    wait_replica_caught_up(dc1a, dc1b, timeout=5.0)
-                    c_b = dc1b.client()
-                    c_b.execute("REPLICAOF", "NO", "ONE")
-                    c_b.close()
-                    with sites[0].lock:
-                        sites[0].primary = dc1b
+                    promote_replica(sites[0], dc1b)
                     dc1a.stop()
                     dc1a.start()
                     c_a = dc1a.client()
@@ -586,8 +573,7 @@ def main():
 
             # Stop writers & duplicate chaos, let all sites converge!
             stop_ev.set()
-            for w in writers:
-                w.join(timeout=10)
+            check_writers(writers, counts)
             if dupe_chaos:
                 dupe_chaos.stop()
                 chaos_log.append(f"nats-dupes-reordered={dupe_chaos.replayed}")
@@ -665,6 +651,10 @@ def main():
                   f"{NKEYS} keys, {len(expected)} counters exact, dot_conflicts=0)")
             return 0
         finally:
+            stop_ev.set()
+            for w in writers:
+                if w.is_alive():
+                    w.join(timeout=10)
             if dupe_chaos:
                 dupe_chaos.stop()
             proxy.stop()
