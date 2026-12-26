@@ -4,7 +4,9 @@
 #include "bloom_config.h"
 #include "sb_chain.h"
 #include "gemini_alloc.h"
+#include "membership_commands.h"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -134,13 +136,8 @@ static void NotifyBloomEvent(ValkeyModuleCtx* ctx, const char* event, ValkeyModu
   ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_MODULE, event, key);
 }
 
-static bool RejectIfLoading(ValkeyModuleCtx* ctx, const ScalingBloomFilter* filter) {
-  if (filter->IsLoading()) {
-    ValkeyModule_ReplyWithError(ctx, "ERR filter is being loaded");
-    return true;
-  }
-  return false;
-}
+using gemini_bloom::MembershipReply;
+using gemini_bloom::RejectIfLoading;
 
 // --- BF.RESERVE ---
 static int CmdReserve(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
@@ -486,68 +483,25 @@ static int CmdInsert(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) 
   return VALKEYMODULE_OK;
 }
 
-// --- BF.EXISTS ---
-static int CmdExists(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc != 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithLongLong(ctx, 0);
-  }
-
-  auto* filter = GetFilter(key);
-  if (!filter) return ValkeyModule_ReplyWithLongLong(ctx, 0);
-  if (RejectIfLoading(ctx, filter)) return VALKEYMODULE_OK;
-
-  size_t len;
-  const char* item = ValkeyModule_StringPtrLen(argv[2], &len);
-  return ValkeyModule_ReplyWithLongLong(ctx, filter->Contains(AsBytes(item, len)) ? 1 : 0);
-}
-
-// --- BF.MEXISTS ---
-static int CmdMexists(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  int count = argc - 2;
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    ValkeyModule_ReplyWithArray(ctx, count);
-    for (int i = 0; i < count; i++) ValkeyModule_ReplyWithLongLong(ctx, 0);
-    return VALKEYMODULE_OK;
-  }
-
-  auto* filter = GetFilter(key);
-  if (!filter) {
-    ValkeyModule_ReplyWithArray(ctx, count);
-    for (int i = 0; i < count; i++) ValkeyModule_ReplyWithLongLong(ctx, 0);
-    return VALKEYMODULE_OK;
-  }
-  if (RejectIfLoading(ctx, filter)) return VALKEYMODULE_OK;
-
-  ValkeyModule_ReplyWithArray(ctx, count);
+// Preserve Bloom's eight-item prefetch path, including the final short batch.
+static void ReplyBatch(ValkeyModuleCtx* ctx, const ScalingBloomFilter& filter, ValkeyModuleString** items, int count) {
   constexpr int kChunk = 8;
   std::span<const std::byte> spans[kChunk];
   uint8_t exists[kChunk];
   for (int base = 0; base < count; base += kChunk) {
-    int n = (count - base < kChunk) ? (count - base) : kChunk;
-    for (int j = 0; j < n; j++) {
-      size_t len;
-      const char* item = ValkeyModule_StringPtrLen(argv[base + j + 2], &len);
-      spans[j] = AsBytes(item, len);
-    }
-    filter->ContainsBatch({spans, static_cast<size_t>(n)}, {exists, static_cast<size_t>(n)});
-    for (int j = 0; j < n; j++) {
-      ValkeyModule_ReplyWithLongLong(ctx, exists[j]);
-    }
+    const int n = std::min(count - base, kChunk);
+    for (int j = 0; j < n; ++j) spans[j] = gemini_bloom::ItemBytes(items[base + j]);
+    filter.ContainsBatch({spans, static_cast<size_t>(n)}, {exists, static_cast<size_t>(n)});
+    for (int j = 0; j < n; ++j) ValkeyModule_ReplyWithLongLong(ctx, exists[j]);
   }
-  return VALKEYMODULE_OK;
+}
+
+static int CmdExists(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  return gemini_bloom::ReplyMembership(ctx, argv, argc, MembershipReply::kSingle, GetFilter, ReplyBatch);
+}
+
+static int CmdMexists(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  return gemini_bloom::ReplyMembership(ctx, argv, argc, MembershipReply::kArray, GetFilter, ReplyBatch);
 }
 
 // --- BF.INFO ---
