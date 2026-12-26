@@ -6,6 +6,12 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### `gemini-timeseries` raw `TS.RANGE` decode & reply optimization
+
+- Replaced bit-by-bit `GorillaDecodeStream` DoD/value branching with `std::countl_one` peek/consume helpers (`GorillaDecodeFirstDelta`, `GorillaDecodeDoD`, `GorillaDecodeValue`) in `ts_gorilla.h`.
+- Added chunk-summary pre-sizing (`out->reserve(est)`) and an interior-chunk fast path in `ExecuteRangeQuery`, eliminating geometric vector reallocations during raw `TS.RANGE`/`TS.REVRANGE`/`TS.MRANGE` scans.
+- Switched RESP2 sample replies (`ReplyWithSampleValue`) to `std::to_chars` + Simple Strings (matching RedisTimeSeries wire format while preserving RESP3 native doubles and `nan`/`inf`/`-inf`/`-0` edge cases), cutting 1k-sample wire payload ~13% and improving raw `TS.RANGE` throughput (`1,288 → ~1,390 QPS`, wall latency `776 → 716 us`).
+
 ### Bloom sketch reads
 
 - Share read-only key checks and INFO reply framing across CMS, Top-K and T-Digest. Return one

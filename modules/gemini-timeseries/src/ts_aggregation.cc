@@ -934,6 +934,126 @@ bool CheckGroupExpansionBudget(const TimeSeries& ts, const RangeQueryOptions& op
   return true;
 }
 
+namespace {
+
+void ReserveRawRangeOutput(const TimeSeries& ts, size_t start_idx, int64_t eff_from, const RangeQueryOptions& opts,
+                           bool has_latest, std::vector<Sample>* out, std::vector<uint8_t>* out_is_missing) {
+  size_t est = has_latest ? 1 : 0;
+  for (size_t i = start_idx; i < ts.ChunkCount(); i++) {
+    const TsChunk* c = ts.ChunkAt(i);
+    if (c->FirstTs() > opts.to_ts) break;
+    if (c->LastTs() >= eff_from) est += c->Count();
+  }
+  if (opts.has_count_limit && est > opts.count_limit) est = static_cast<size_t>(opts.count_limit);
+  if (est == 0) return;
+  out->reserve(est);
+  if (out_is_missing) out_is_missing->reserve(est);
+}
+
+template <typename EmitFn>
+bool ScanUncompressedRawChunk(const TsChunk* c, int64_t eff_from, int64_t to_ts, const Sample* latest_sample,
+                              bool* latest_consumed, EmitFn&& emit_raw) {
+  const Sample* raw = c->UncompressedData();
+  const size_t n = c->Count();
+  auto it = std::lower_bound(raw, raw + n, eff_from, [](const Sample& s, int64_t t) { return s.ts < t; });
+  for (; it != raw + n && it->ts <= to_ts; ++it) {
+    if (!*latest_consumed && it->ts > latest_sample->ts) {
+      *latest_consumed = true;
+      if (!emit_raw(latest_sample->ts, latest_sample->val)) return false;
+    }
+    double val = it->val;
+    if (!*latest_consumed && it->ts == latest_sample->ts) {
+      val = latest_sample->val;
+      *latest_consumed = true;
+    }
+    if (!emit_raw(it->ts, val)) return false;
+  }
+  return true;
+}
+
+template <typename EmitFn>
+bool ScanCompressedRawChunk(const TsChunk* c, int64_t eff_from, int64_t to_ts, const Sample* latest_sample,
+                            bool* latest_consumed, EmitFn&& emit_raw) {
+  bool hit_limit = false;
+  c->ForEachSample([&](int64_t s_ts, double val) -> bool {
+    if (s_ts < eff_from) return true;
+    if (s_ts > to_ts) return false;
+    if (!*latest_consumed && s_ts > latest_sample->ts) {
+      *latest_consumed = true;
+      if (!emit_raw(latest_sample->ts, latest_sample->val)) {
+        hit_limit = true;
+        return false;
+      }
+    }
+    if (!*latest_consumed && s_ts == latest_sample->ts) {
+      val = latest_sample->val;
+      *latest_consumed = true;
+    }
+    if (!emit_raw(s_ts, val)) {
+      hit_limit = true;
+      return false;
+    }
+    return true;
+  });
+  return !hit_limit;
+}
+
+bool CanFastScanInteriorCompressed(const TsChunk* c, int64_t eff_from, const RangeQueryOptions& opts,
+                                   bool has_filters, bool latest_consumed) {
+  return !has_filters && latest_consumed && !opts.has_count_limit && c->FirstTs() >= eff_from &&
+         c->LastTs() <= opts.to_ts;
+}
+
+void ExecuteRawRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, int64_t eff_from,
+                          const Sample* latest_sample, std::vector<Sample>* out,
+                          std::vector<uint8_t>* out_is_missing) {
+  const bool has_latest =
+      opts.latest && latest_sample && latest_sample->ts >= eff_from && latest_sample->ts <= opts.to_ts;
+  bool latest_consumed = !has_latest;
+  const size_t start_idx = ts.FindFirstChunkCovering(eff_from);
+  ReserveRawRangeOutput(ts, start_idx, eff_from, opts, has_latest, out, out_is_missing);
+
+  const bool has_filters = opts.has_filter_by_ts || opts.has_filter_by_value;
+  auto emit_raw = [&](int64_t s_ts, double val) -> bool {
+    if (!has_filters || (PassesTsFilter(s_ts, opts) && PassesValueFilter(val, opts))) {
+      out->push_back(Sample{s_ts, val});
+      if (out_is_missing) out_is_missing->push_back(0);
+      if (opts.has_count_limit && out->size() >= opts.count_limit) return false;
+    }
+    return true;
+  };
+
+  if (opts.reverse) {
+    VisitReverse(ts, opts, eff_from, latest_sample, emit_raw);
+    return;
+  }
+
+  for (size_t i = start_idx; i < ts.ChunkCount(); i++) {
+    const TsChunk* c = ts.ChunkAt(i);
+    if (c->FirstTs() > opts.to_ts) break;
+    if (c->LastTs() < eff_from) continue;
+
+    if (!latest_consumed && latest_sample->ts < c->FirstTs()) {
+      latest_consumed = true;
+      if (!emit_raw(latest_sample->ts, latest_sample->val)) return;
+    }
+
+    if (c->UncompressedData()) {
+      if (!ScanUncompressedRawChunk(c, eff_from, opts.to_ts, latest_sample, &latest_consumed, emit_raw)) return;
+    } else if (CanFastScanInteriorCompressed(c, eff_from, opts, has_filters, latest_consumed)) {
+      c->ForEachSample([&](int64_t s_ts, double val) {
+        out->push_back(Sample{s_ts, val});
+        if (out_is_missing) out_is_missing->push_back(0);
+      });
+    } else if (!ScanCompressedRawChunk(c, eff_from, opts.to_ts, latest_sample, &latest_consumed, emit_raw)) {
+      return;
+    }
+  }
+  if (!latest_consumed) emit_raw(latest_sample->ts, latest_sample->val);
+}
+
+}  // namespace
+
 void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, const Sample* latest_sample,
                        std::vector<Sample>* out, std::vector<uint8_t>* out_is_missing) {
   out->clear();
@@ -948,79 +1068,8 @@ void ExecuteRangeQuery(const TimeSeries& ts, const RangeQueryOptions& opts, cons
   }
   if (eff_from > opts.to_ts) return;
 
-  // Fast path: non-aggregated raw range scan with unified LATEST overwrite semantics.
   if (opts.agg_type == AggType::kNone || opts.bucket_duration <= 0) {
-    const bool has_latest =
-        opts.latest && latest_sample && latest_sample->ts >= eff_from && latest_sample->ts <= opts.to_ts;
-    bool latest_consumed = !has_latest;
-
-    auto emit_raw = [&](int64_t s_ts, double val) -> bool {
-      if (PassesTsFilter(s_ts, opts) && PassesValueFilter(val, opts)) {
-        out->push_back(Sample{s_ts, val});
-        if (out_is_missing) out_is_missing->push_back(0);
-        if (opts.has_count_limit && out->size() >= opts.count_limit) return false;
-      }
-      return true;
-    };
-
-    if (opts.reverse) {
-      VisitReverse(ts, opts, eff_from, latest_sample, emit_raw);
-      return;
-    }
-
-    size_t start_idx = ts.FindFirstChunkCovering(eff_from);
-    for (size_t i = start_idx; i < ts.ChunkCount(); i++) {
-      const TsChunk* c = ts.ChunkAt(i);
-      if (c->FirstTs() > opts.to_ts) break;
-      if (c->LastTs() < eff_from) continue;
-
-      if (!latest_consumed && latest_sample->ts < c->FirstTs()) {
-        latest_consumed = true;
-        if (!emit_raw(latest_sample->ts, latest_sample->val)) return;
-      }
-
-      const Sample* raw = c->UncompressedData();
-      if (raw) {
-        size_t n = c->Count();
-        auto it = std::lower_bound(raw, raw + n, eff_from, [](const Sample& s, int64_t t) { return s.ts < t; });
-        for (; it != raw + n && it->ts <= opts.to_ts; ++it) {
-          if (!latest_consumed && it->ts > latest_sample->ts) {
-            latest_consumed = true;
-            if (!emit_raw(latest_sample->ts, latest_sample->val)) return;
-          }
-          double val = it->val;
-          if (!latest_consumed && it->ts == latest_sample->ts) {
-            val = latest_sample->val;
-            latest_consumed = true;
-          }
-          if (!emit_raw(it->ts, val)) return;
-        }
-      } else {
-        bool hit_limit = false;
-        c->ForEachSample([&](int64_t s_ts, double val) -> bool {
-          if (s_ts < eff_from) return true;
-          if (s_ts > opts.to_ts) return false;
-          if (!latest_consumed && s_ts > latest_sample->ts) {
-            latest_consumed = true;
-            if (!emit_raw(latest_sample->ts, latest_sample->val)) {
-              hit_limit = true;
-              return false;
-            }
-          }
-          if (!latest_consumed && s_ts == latest_sample->ts) {
-            val = latest_sample->val;
-            latest_consumed = true;
-          }
-          if (!emit_raw(s_ts, val)) {
-            hit_limit = true;
-            return false;
-          }
-          return true;
-        });
-        if (hit_limit) return;
-      }
-    }
-    if (!latest_consumed) emit_raw(latest_sample->ts, latest_sample->val);
+    ExecuteRawRangeQuery(ts, opts, eff_from, latest_sample, out, out_is_missing);
     return;
   }
 
