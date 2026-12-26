@@ -462,6 +462,33 @@ test_error "BF.ADD wrong arity" {
 
 puts "\n=== BF.EXISTS ==="
 
+test_assert "BF and CF membership preserve scalar and array replies through partial imports" {
+  set binary "a\x00b"
+  foreach prefix {BF CF} {
+    set src "membership:$prefix"
+    set dst "$src:loading"
+    r DEL $src $dst
+    r $prefix.ADD $src $binary
+    r $prefix.ADD $src known
+    set values [list $binary missing known {} known other $binary known $binary]
+    set expected {}
+    foreach v $values { lappend expected [r $prefix.EXISTS $src $v] }
+    if {[lindex $expected 0] != 1 || [lindex $expected 2] != 1 ||
+        [r $prefix.MEXISTS $src {*}$values] ne $expected ||
+        [r $prefix.MEXISTS $dst {*}$values] ne [lrepeat 9 0]} {
+      error "$prefix MEXISTS disagrees with single-key membership"
+    }
+    lassign [r $prefix.SCANDUMP $src 0] cursor header
+    r $prefix.LOADCHUNK $dst $cursor $header
+    foreach cmd {EXISTS MEXISTS} {
+      if {![catch {r $prefix.$cmd $dst known} err] || $err ne "ERR filter is being loaded"} {
+        error "$prefix.$cmd exposed a partial import: $err"
+      }
+    }
+    r DEL $src $dst
+  }
+}
+
 test "BF.EXISTS finds existing item" {
   r BF.EXISTS add_basic hello
 } {1}

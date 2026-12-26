@@ -6,6 +6,7 @@
 #include "cuckoo_filter.h"
 #include "bloom_filter.h"
 #include "gemini_alloc.h"
+#include "membership_commands.h"
 
 #include <climits>
 #include <cstring>
@@ -111,13 +112,8 @@ static bool MatchArg(std::string_view arg, std::string_view target) {
   return strncasecmp(arg.data(), target.data(), arg.size()) == 0;
 }
 
-static bool RejectIfLoading(ValkeyModuleCtx* ctx, const CuckooChain* filter) {
-  if (filter->IsLoading()) {
-    ValkeyModule_ReplyWithError(ctx, "ERR filter is being loaded");
-    return true;
-  }
-  return false;
-}
+using gemini_bloom::MembershipReply;
+using gemini_bloom::RejectIfLoading;
 
 // --- CF.RESERVE ---
 static int CmdReserve(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
@@ -418,58 +414,18 @@ static int CmdInsertnx(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc
   return InsertCommon(ctx, argv, argc, true);
 }
 
-// --- CF.EXISTS ---
-static int CmdExists(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc != 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    return ValkeyModule_ReplyWithLongLong(ctx, 0);
+static void ReplyBatch(ValkeyModuleCtx* ctx, const CuckooChain& filter, ValkeyModuleString** items, int count) {
+  for (int i = 0; i < count; ++i) {
+    ValkeyModule_ReplyWithLongLong(ctx, filter.Contains(gemini_bloom::ItemBytes(items[i])) ? 1 : 0);
   }
-
-  auto* filter = GetFilter(key);
-  if (!filter) return ValkeyModule_ReplyWithLongLong(ctx, 0);
-  if (RejectIfLoading(ctx, filter)) return VALKEYMODULE_OK;
-
-  size_t len;
-  const char* item = ValkeyModule_StringPtrLen(argv[2], &len);
-  return ValkeyModule_ReplyWithLongLong(ctx, filter->Contains(AsBytes(item, len)) ? 1 : 0);
 }
 
-// --- CF.MEXISTS ---
+static int CmdExists(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  return gemini_bloom::ReplyMembership(ctx, argv, argc, MembershipReply::kSingle, GetFilter, ReplyBatch);
+}
+
 static int CmdMexists(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 3) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ));
-
-  int count = argc - 2;
-
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
-    ValkeyModule_ReplyWithArray(ctx, count);
-    for (int i = 0; i < count; i++) ValkeyModule_ReplyWithLongLong(ctx, 0);
-    return VALKEYMODULE_OK;
-  }
-
-  auto* filter = GetFilter(key);
-  if (!filter) {
-    ValkeyModule_ReplyWithArray(ctx, count);
-    for (int i = 0; i < count; i++) ValkeyModule_ReplyWithLongLong(ctx, 0);
-    return VALKEYMODULE_OK;
-  }
-  if (RejectIfLoading(ctx, filter)) return VALKEYMODULE_OK;
-
-  ValkeyModule_ReplyWithArray(ctx, count);
-  for (int i = 0; i < count; i++) {
-    size_t len;
-    const char* item = ValkeyModule_StringPtrLen(argv[i + 2], &len);
-    ValkeyModule_ReplyWithLongLong(ctx, filter->Contains(AsBytes(item, len)) ? 1 : 0);
-  }
-  return VALKEYMODULE_OK;
+  return gemini_bloom::ReplyMembership(ctx, argv, argc, MembershipReply::kArray, GetFilter, ReplyBatch);
 }
 
 // --- CF.DEL ---
