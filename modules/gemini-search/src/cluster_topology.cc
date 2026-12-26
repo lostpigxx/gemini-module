@@ -526,6 +526,51 @@ void ClusterManager::OnBusHello(ValkeyModuleCtx* ctx, const char* sender_id,
   }
 }
 
+void ClusterTopology::BuildMasterSlotRanges() {
+  master_slot_ranges.assign(masters.size(), {});
+  int16_t cur_m = -1;
+  int range_start = -1;
+  for (int s = 0; s < 16384; ++s) {
+    int16_t m = slot_to_master[static_cast<size_t>(s)];
+    if (m != cur_m) {
+      if (cur_m >= 0 && range_start >= 0) {
+        master_slot_ranges[static_cast<size_t>(cur_m)].emplace_back(static_cast<uint16_t>(range_start),
+                                                                    static_cast<uint16_t>(s - 1));
+      }
+      cur_m = m;
+      range_start = (m >= 0) ? s : -1;
+    }
+  }
+  if (cur_m >= 0 && range_start >= 0) {
+    master_slot_ranges[static_cast<size_t>(cur_m)].emplace_back(static_cast<uint16_t>(range_start),
+                                                                static_cast<uint16_t>(16383));
+  }
+}
+
+void ClusterManager::PublishLocalSlots(const ClusterTopology& topo) {
+  int16_t my_master_idx = -1;
+  for (size_t mi = 0; mi < topo.masters.size(); ++mi) {
+    if (topo.masters[mi].is_myself) {
+      my_master_idx = static_cast<int16_t>(mi);
+      break;
+    }
+  }
+  uint64_t bits[256] = {};
+  if (my_master_idx >= 0) {
+    for (const auto& [lo, hi] : topo.master_slot_ranges[static_cast<size_t>(my_master_idx)]) {
+      for (int s = lo; s <= hi; ++s) {
+        if (!IsAsmSlotImportingByIndex(s)) {
+          bits[s >> 6] |= (1ULL << (s & 63));
+        }
+      }
+    }
+  }
+  for (size_t w = 0; w < 256; ++w) {
+    local_owned_slots_bits_[w].store(bits[w], std::memory_order_release);
+  }
+  local_owned_slots_ready_.store(true, std::memory_order_release);
+}
+
 void ClusterManager::RefreshTopology(ValkeyModuleCtx* ctx) {
   if (!IsClusterMode() || !ValkeyModule_GetClusterNodesList || !ValkeyModule_GetClusterNodeInfo) {
     return;
@@ -681,46 +726,8 @@ void ClusterManager::RefreshTopology(ValkeyModuleCtx* ctx) {
 
   // Mirror owns_slots into topo->nodes, build peer IP whitelist, and collect unhealthy peers
   if (topo->has_slot_map) {
-    topo->master_slot_ranges.resize(topo->masters.size());
-    int16_t cur_m = -1;
-    int range_start = -1;
-    for (int s = 0; s < 16384; ++s) {
-      int16_t m = topo->slot_to_master[static_cast<size_t>(s)];
-      if (m != cur_m) {
-        if (cur_m >= 0 && range_start >= 0) {
-          topo->master_slot_ranges[static_cast<size_t>(cur_m)].emplace_back(static_cast<uint16_t>(range_start),
-                                                                            static_cast<uint16_t>(s - 1));
-        }
-        cur_m = m;
-        range_start = (m >= 0) ? s : -1;
-      }
-    }
-    if (cur_m >= 0 && range_start >= 0) {
-      topo->master_slot_ranges[static_cast<size_t>(cur_m)].emplace_back(static_cast<uint16_t>(range_start),
-                                                                        static_cast<uint16_t>(16383));
-    }
-
-    int16_t my_master_idx = -1;
-    for (size_t mi = 0; mi < topo->masters.size(); ++mi) {
-      if (topo->masters[mi].is_myself) {
-        my_master_idx = static_cast<int16_t>(mi);
-        break;
-      }
-    }
-    uint64_t bits[256] = {};
-    if (my_master_idx >= 0) {
-      for (const auto& [lo, hi] : topo->master_slot_ranges[static_cast<size_t>(my_master_idx)]) {
-        for (int s = lo; s <= hi; ++s) {
-          if (!IsAsmSlotImportingByIndex(s)) {
-            bits[s >> 6] |= (1ULL << (s & 63));
-          }
-        }
-      }
-    }
-    for (size_t w = 0; w < 256; ++w) {
-      local_owned_slots_bits_[w].store(bits[w], std::memory_order_release);
-    }
-    local_owned_slots_ready_.store(true, std::memory_order_release);
+    topo->BuildMasterSlotRanges();
+    PublishLocalSlots(*topo);
   }
   std::unordered_set<std::string> slot_owner_ids;
   size_t slot_owning_masters = 0;

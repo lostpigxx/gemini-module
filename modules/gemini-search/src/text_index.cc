@@ -812,13 +812,8 @@ bool TextIndex::HasStemExpansion(const std::string& term,
   return sit != stem_map_.end() && !sit->second.empty();
 }
 
-void TextIndex::MarkCandidatesMatchingTerm(const std::vector<std::string>& cands,
-                                           const std::string& term,
-                                           bool use_stem,
-                                           const std::string& language,
-                                           size_t min_stem_len,
-                                           std::vector<uint8_t>& matched) const {
-  if (cands.empty() || live_docs_ == 0 || matched.size() != cands.size()) return;
+std::vector<TextIndex::TermCursor> TextIndex::MatchingCursors(const std::string& term, bool use_stem,
+                                                              const std::string& language, size_t min_stem_len) const {
   std::vector<gemini_search::PostingList<Posting>::Cursor> cursors;
   if (use_stem) {
     auto expanded = ExpandStemTerms(term, language, min_stem_len);
@@ -833,6 +828,63 @@ void TextIndex::MarkCandidatesMatchingTerm(const std::vector<std::string>& cands
       cursors.emplace_back(p);
     }
   }
+  return cursors;
+}
+
+double TextIndex::LengthFactor(const GlobalBm25Stats* stats) const {
+  const double avg = stats && stats->total_docs && stats->avg_doc_len > 0 ? stats->avg_doc_len : avg_doc_len_;
+  return avg > 0 ? 0.75 / avg : 0;
+}
+
+std::vector<TextIndex::ScoredCursor> TextIndex::ScoringCursors(const std::string& term, bool use_stem,
+                                                               const std::string& language, size_t min_stem_len,
+                                                               const GlobalBm25Stats* global_stats) const {
+  const double N = global_stats && global_stats->total_docs && global_stats->avg_doc_len > 0
+                       ? static_cast<double>(global_stats->total_docs)
+                       : static_cast<double>(live_docs_);
+  std::vector<ScoredCursor> lists;
+  auto add_term_list = [&](const std::string& t) {
+    const auto* p = FindPostings(t);
+    if (!p || p->empty()) return;
+    double df = static_cast<double>(p->size());
+    if (global_stats) {
+      auto gdit = global_stats->term_df.find(t);
+      if (gdit != global_stats->term_df.end() && gdit->second > 0) {
+        df = static_cast<double>(gdit->second);
+      }
+    }
+    double idf = std::log((N - df + 0.5) / (df + 0.5) + 1.0);
+    lists.push_back({gemini_search::PostingList<Posting>::Cursor(p), idf});
+  };
+
+  if (use_stem) {
+    auto expanded = ExpandStemTerms(term, language, min_stem_len);
+    lists.reserve(expanded.size());
+    for (const auto& et : expanded) add_term_list(et);
+  } else {
+    add_term_list(term);
+  }
+  return lists;
+}
+
+bool TextIndex::ScoreTerm(std::vector<ScoredCursor>& lists, uint32_t did, double dl_factor, double& score) const {
+  constexpr double k1 = 1.2;
+  bool hit = false;
+  for (auto& tl : lists) {
+    if (const Posting* p = tl.cursor.Find(did)) {
+      double tf = static_cast<double>(PostingTf(*p));
+      score += tl.idf * ((tf * (k1 + 1.0)) / (tf + dl_factor));
+      hit = true;
+    }
+  }
+  return hit;
+}
+
+void TextIndex::MarkCandidatesMatchingTerm(const std::vector<std::string>& cands, const std::string& term,
+                                           bool use_stem, const std::string& language, size_t min_stem_len,
+                                           std::vector<uint8_t>& matched) const {
+  if (cands.empty() || live_docs_ == 0 || matched.size() != cands.size()) return;
+  auto cursors = MatchingCursors(term, use_stem, language, min_stem_len);
   if (cursors.empty()) return;
 
   for (size_t i = 0; i < cands.size(); i++) {
@@ -853,20 +905,7 @@ void TextIndex::MarkCandidatesMatchingTerm(const std::vector<DocCandRef>& cands,
                                            const std::string& language, size_t min_stem_len,
                                            std::vector<uint8_t>& matched) const {
   if (cands.empty() || live_docs_ == 0 || matched.size() != cands.size()) return;
-  std::vector<gemini_search::PostingList<Posting>::Cursor> cursors;
-  if (use_stem) {
-    auto expanded = ExpandStemTerms(term, language, min_stem_len);
-    cursors.reserve(expanded.size());
-    for (const auto& et : expanded) {
-      if (const auto* p = FindPostings(et); p && !p->empty()) {
-        cursors.emplace_back(p);
-      }
-    }
-  } else {
-    if (const auto* p = FindPostings(term); p && !p->empty()) {
-      cursors.emplace_back(p);
-    }
-  }
+  auto cursors = MatchingCursors(term, use_stem, language, min_stem_len);
   if (cursors.empty()) return;
 
   int64_t delta = 0;
@@ -896,26 +935,9 @@ void TextIndex::MarkCandidatesMatchingMultiTerms(
     return;
   }
   const size_t n_terms = terms.size();
-  std::vector<std::vector<gemini_search::PostingList<Posting>::Cursor>> term_cursors(n_terms);
-  bool any_list = false;
-  for (size_t ti = 0; ti < n_terms; ti++) {
-    if (use_stem) {
-      auto expanded = ExpandStemTerms(terms[ti], language, min_stem_len);
-      term_cursors[ti].reserve(expanded.size());
-      for (const auto& et : expanded) {
-        if (const auto* p = FindPostings(et); p && !p->empty()) {
-          term_cursors[ti].emplace_back(p);
-          any_list = true;
-        }
-      }
-    } else {
-      if (const auto* p = FindPostings(terms[ti]); p && !p->empty()) {
-        term_cursors[ti].emplace_back(p);
-        any_list = true;
-      }
-    }
-  }
-  if (!any_list) return;
+  std::vector<std::vector<TermCursor>> term_cursors;
+  term_cursors.reserve(n_terms);
+  for (const auto& term : terms) term_cursors.push_back(MatchingCursors(term, use_stem, language, min_stem_len));
 
   for (size_t i = 0; i < cands.size(); i++) {
     uint64_t m = hit_mask[i];
@@ -945,26 +967,9 @@ void TextIndex::MarkCandidatesMatchingMultiTerms(const std::vector<DocCandRef>& 
     return;
   }
   const size_t n_terms = terms.size();
-  std::vector<std::vector<gemini_search::PostingList<Posting>::Cursor>> term_cursors(n_terms);
-  bool any_list = false;
-  for (size_t ti = 0; ti < n_terms; ti++) {
-    if (use_stem) {
-      auto expanded = ExpandStemTerms(terms[ti], language, min_stem_len);
-      term_cursors[ti].reserve(expanded.size());
-      for (const auto& et : expanded) {
-        if (const auto* p = FindPostings(et); p && !p->empty()) {
-          term_cursors[ti].emplace_back(p);
-          any_list = true;
-        }
-      }
-    } else {
-      if (const auto* p = FindPostings(terms[ti]); p && !p->empty()) {
-        term_cursors[ti].emplace_back(p);
-        any_list = true;
-      }
-    }
-  }
-  if (!any_list) return;
+  std::vector<std::vector<TermCursor>> term_cursors;
+  term_cursors.reserve(n_terms);
+  for (const auto& term : terms) term_cursors.push_back(MatchingCursors(term, use_stem, language, min_stem_len));
 
   int64_t delta = 0;
   for (size_t i = 0; i < cands.size(); i++) {
@@ -1001,43 +1006,8 @@ void TextIndex::ScoreCandidatesForTerm(const std::vector<std::string>& cands,
     return;
   }
 
-  double N = static_cast<double>(live_docs_);
-  double avgdl = avg_doc_len_;
-  if (global_stats && global_stats->total_docs > 0 && global_stats->avg_doc_len > 0.0) {
-    N = static_cast<double>(global_stats->total_docs);
-    avgdl = global_stats->avg_doc_len;
-  }
-  constexpr double k1 = 1.2;
-  constexpr double b = 0.75;
-  const double inv_avgdl = (avgdl > 0.0) ? (b / avgdl) : 0.0;
-
-  struct TermCursor {
-    gemini_search::PostingList<Posting>::Cursor cursor;
-    double idf;
-  };
-  std::vector<TermCursor> lists;
-
-  auto add_term_list = [&](const std::string& t) {
-    const auto* p = FindPostings(t);
-    if (!p || p->empty()) return;
-    double df = static_cast<double>(p->size());
-    if (global_stats) {
-      auto gdit = global_stats->term_df.find(t);
-      if (gdit != global_stats->term_df.end() && gdit->second > 0) {
-        df = static_cast<double>(gdit->second);
-      }
-    }
-    double idf = std::log((N - df + 0.5) / (df + 0.5) + 1.0);
-    lists.push_back({gemini_search::PostingList<Posting>::Cursor(p), idf});
-  };
-
-  if (use_stem) {
-    auto expanded = ExpandStemTerms(term, language, min_stem_len);
-    lists.reserve(expanded.size());
-    for (const auto& et : expanded) add_term_list(et);
-  } else {
-    add_term_list(term);
-  }
+  auto lists = ScoringCursors(term, use_stem, language, min_stem_len, global_stats);
+  const auto inv_avgdl = LengthFactor(global_stats);
   if (lists.empty()) return;
 
   for (size_t i = 0; i < cands.size(); i++) {
@@ -1045,16 +1015,7 @@ void TextIndex::ScoreCandidatesForTerm(const std::vector<std::string>& cands,
     if (dit == str_to_id_.end()) continue;
     uint32_t did = dit->second;
     double doc_s = 0.0;
-    bool hit = false;
-    double dl_factor = k1 * (1.0 - b + static_cast<double>(doc_lengths_[did]) * inv_avgdl);
-    for (auto& tl : lists) {
-      if (const Posting* p = tl.cursor.Find(did)) {
-        double tf = static_cast<double>(PostingTf(*p));
-        doc_s += tl.idf * ((tf * (k1 + 1.0)) / (tf + dl_factor));
-        hit = true;
-      }
-    }
-    if (hit) {
+    if (ScoreTerm(lists, did, 1.2 * (0.25 + static_cast<double>(doc_lengths_[did]) * inv_avgdl), doc_s)) {
       matched[i] = 1;
       double ws = doc_s * weight;
       if (is_dismax) {
@@ -1081,68 +1042,23 @@ void TextIndex::ScoreCandidatesForMultiTerms(const std::vector<DocCandRef>& cand
     return;
   }
 
-  double N = static_cast<double>(live_docs_);
-  double avgdl = avg_doc_len_;
-  if (global_stats && global_stats->total_docs > 0 && global_stats->avg_doc_len > 0.0) {
-    N = static_cast<double>(global_stats->total_docs);
-    avgdl = global_stats->avg_doc_len;
-  }
-  constexpr double k1 = 1.2;
-  constexpr double b = 0.75;
-  const double inv_avgdl = (avgdl > 0.0) ? (b / avgdl) : 0.0;
-
-  struct TermCursor {
-    gemini_search::PostingList<Posting>::Cursor cursor;
-    double idf;
-  };
-  std::vector<std::vector<TermCursor>> term_lists(n_terms);
-  bool any_list = false;
-
-  auto add_term_list = [&](size_t ti, const std::string& t) {
-    const auto* p = FindPostings(t);
-    if (!p || p->empty()) return;
-    double df = static_cast<double>(p->size());
-    if (global_stats) {
-      auto gdit = global_stats->term_df.find(t);
-      if (gdit != global_stats->term_df.end() && gdit->second > 0) {
-        df = static_cast<double>(gdit->second);
-      }
-    }
-    double idf = std::log((N - df + 0.5) / (df + 0.5) + 1.0);
-    term_lists[ti].push_back({gemini_search::PostingList<Posting>::Cursor(p), idf});
-    any_list = true;
-  };
-
-  for (size_t ti = 0; ti < n_terms; ti++) {
-    if (use_stem) {
-      auto expanded = ExpandStemTerms(terms[ti], language, min_stem_len);
-      term_lists[ti].reserve(expanded.size());
-      for (const auto& et : expanded) add_term_list(ti, et);
-    } else {
-      add_term_list(ti, terms[ti]);
-    }
-  }
-  if (!any_list) return;
+  const auto inv_avgdl = LengthFactor(global_stats);
+  std::vector<std::vector<ScoredCursor>> term_lists;
+  term_lists.reserve(n_terms);
+  for (const auto& term : terms)
+    term_lists.push_back(ScoringCursors(term, use_stem, language, min_stem_len, global_stats));
 
   int64_t delta = 0;
   for (size_t i = 0; i < cands.size(); i++) {
     uint32_t did = 0;
     if (!ResolveDocId(*cands[i].doc_id, cands[i].hint_did, delta, did)) continue;
-    double dl_factor = k1 * (1.0 - b + static_cast<double>(doc_lengths_[did]) * inv_avgdl);
+    double dl_factor = 1.2 * (0.25 + static_cast<double>(doc_lengths_[did]) * inv_avgdl);
     uint64_t m = hit_mask[i];
     double field_sum = 0.0;
     for (size_t ti = 0; ti < n_terms; ti++) {
       if (term_lists[ti].empty()) continue;
       double doc_s = 0.0;
-      bool hit = false;
-      for (auto& tl : term_lists[ti]) {
-        if (const Posting* p = tl.cursor.Find(did)) {
-          double tf = static_cast<double>(PostingTf(*p));
-          doc_s += tl.idf * ((tf * (k1 + 1.0)) / (tf + dl_factor));
-          hit = true;
-        }
-      }
-      if (hit) {
+      if (ScoreTerm(term_lists[ti], did, dl_factor, doc_s)) {
         m |= (1ULL << ti);
         double ws = doc_s * weight;
         if (is_dismax) {

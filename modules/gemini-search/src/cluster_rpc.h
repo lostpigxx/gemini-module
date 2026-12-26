@@ -161,6 +161,7 @@ class ClusterRpcServer {
     bool closing = false;
   };
 
+  void FlushReadyConnections();
   void IoLoop();
   void AcceptPending();
   bool AdvanceTlsHandshake(Connection& conn);

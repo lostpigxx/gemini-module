@@ -631,7 +631,13 @@ class QueueEngine {
   void RemoveUnresolvedDep(JobRecord& child, const RmString& parent_id);
 
   void ClearLifecycleDedup(uint32_t slot_id);
-  bool HasActiveDedupConflict(std::string_view dedup_key, int64_t now_ms) const;
+  bool IsDedupActive(const DedupRecord& record, int64_t now_ms) const;
+  bool CollectReplayParents(const JobRecord& job, std::vector<uint32_t>& parents) const;
+  RmVector<SlotRef> TakeOrderedDependents(JobExtra& parent);
+  void ResolveDependency(uint32_t slot_id, const RmString& parent_id, int64_t now_ms, uint32_t* unblocked_ready,
+                         uint32_t* unblocked_delayed);
+  QErr CheckLease(uint32_t slot_id, uint64_t lease_id, bool check_lease, int64_t now_ms) const;
+  uint32_t ExpireDueLease(int64_t now_ms, TickResult& res);
   bool TryReplayDeadSlot(uint32_t slot_id, int64_t delay_ms, int64_t now_ms, bool* became_ready,
                          ReplayPolicy policy);
   bool HasEnoughEvictableTerminals(int64_t now_ms, const QueueLimits& limits, uint32_t needed) const;

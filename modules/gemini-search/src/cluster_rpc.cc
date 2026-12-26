@@ -1239,6 +1239,17 @@ bool ClusterRpcServer::HandleWrite(Connection& conn) {
   return true;
 }
 
+void ClusterRpcServer::FlushReadyConnections() {
+  // Flush ready outbound responses immediately to avoid waiting for an extra poll() cycle.
+  for (auto& [id, conn] : conns_) {
+    if (!conn.closing && !conn.write_queue.empty() && (!conn.ssl || conn.tls_handshake_done)) {
+      if (!HandleWrite(conn)) {
+        conn.closing = true;
+      }
+    }
+  }
+}
+
 void ClusterRpcServer::IoLoop() {
   std::vector<pollfd> pfds;
   std::vector<uint64_t> conn_ids;
@@ -1248,14 +1259,7 @@ void ClusterRpcServer::IoLoop() {
       RevalidateConnections();
     }
     FlushPendingResponses();
-    // Flush ready outbound responses immediately to avoid waiting for an extra poll() cycle.
-    for (auto& [id, conn] : conns_) {
-      if (!conn.closing && !conn.write_queue.empty() && (!conn.ssl || conn.tls_handshake_done)) {
-        if (!HandleWrite(conn)) {
-          conn.closing = true;
-        }
-      }
-    }
+    FlushReadyConnections();
     // Reap any connections marked closing (e.g., outbound write queue cap exceeded)
     bool reaped = false;
     for (auto it = conns_.begin(); it != conns_.end();) {

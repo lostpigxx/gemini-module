@@ -1074,6 +1074,54 @@ static bool ParseSearchOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, 
   return true;
 }
 
+static bool CanSliceSearch(const SearchOptions& opts) {
+  return !opts.has_sortby && !opts.has_inkeys && opts.numeric_filters.empty() && !opts.has_geofilter &&
+         opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0;
+}
+
+static bool ShouldOffloadSearch(const QueryNode& root, const IndexEntry& entry, const SearchOptions& opts) {
+  size_t threshold = GetAsyncMinDocs();
+  if (!threshold) return false;
+  if (threshold > 1 && CanSliceSearch(opts) && !opts.has_highlight && !opts.has_summarize) {
+    if (!opts.withscores && root.type == QueryNode::Type::kTextMatch && !root.is_phrase && root.text_terms.size() == 1)
+      return false;
+    if (IsFastSyncAndQuery(root, opts.withscores)) return false;
+  }
+  std::shared_lock<std::shared_mutex> lock(entry.Mutex());
+  return entry.doc_store.Size() >= threshold;
+}
+
+static bool TrySearchSlice(const QueryNode& root, const IndexEntry& e, const SearchOptions& opts,
+                           const QueryOptions& qopts, std::vector<std::string>& ids, size_t& total,
+                           std::string& error) {
+  if (!CanSliceSearch(opts)) return false;
+  if (TrySingleTermLimitFastPath(root, e, opts, qopts, ids, total)) return true;
+  return TryEvaluateFastAndLimit(root, e.spec, e.doc_store, e.tag_indices, e.numeric_indices, e.text_indices, qopts,
+                                 &e.synonyms, static_cast<size_t>(opts.limit_offset),
+                                 static_cast<size_t>(opts.limit_count), ids, total, error);
+}
+
+static void SortScorePage(std::vector<ScoredResult>& scored_results, const SearchOptions& opts) {
+  auto score_cmp = [](const ScoredResult& a, const ScoredResult& b) {
+    if (a.score != b.score) return a.score > b.score;
+    return a.doc_id < b.doc_id;
+  };
+  size_t need = scored_results.size();
+  if (opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0) {
+    uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
+    uint64_t cnt_u = static_cast<uint64_t>(opts.limit_count);
+    if (cnt_u <= std::numeric_limits<uint64_t>::max() - off_u && off_u + cnt_u < static_cast<uint64_t>(need)) {
+      need = static_cast<size_t>(off_u + cnt_u);
+    }
+  }
+  if (need < scored_results.size()) {
+    std::partial_sort(scored_results.begin(), scored_results.begin() + static_cast<ptrdiff_t>(need),
+                      scored_results.end(), score_cmp);
+  } else {
+    std::sort(scored_results.begin(), scored_results.end(), score_cmp);
+  }
+}
+
 int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                            int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
@@ -1608,18 +1656,7 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
 
   // Phase 57: Non-blocking async offload for non-KNN FT.SEARCH (race-free BlockedClientRegistry)
   {
-    size_t async_min = GetAsyncMinDocs();
-    bool is_fast_sync = (async_min > 1 && !opts.has_sortby && !opts.has_inkeys && opts.numeric_filters.empty() &&
-                         !opts.has_geofilter && opts.has_limit && !opts.has_highlight && !opts.has_summarize &&
-                         ((!opts.withscores && parsed.root.type == QueryNode::Type::kTextMatch &&
-                           !parsed.root.is_phrase && parsed.root.text_terms.size() == 1) ||
-                          IsFastSyncAndQuery(parsed.root, /*require_tag_filter=*/opts.withscores)));
-    size_t doc_count = 0;
-    if (async_min > 0 && !is_fast_sync) {
-      std::shared_lock<std::shared_mutex> idx_lk(entry.Mutex());
-      doc_count = entry.doc_store.Size();
-    }
-    if (async_min > 0 && !is_fast_sync && doc_count >= async_min) {
+    if (ShouldOffloadSearch(parsed.root, entry, opts)) {
       struct AsyncSearchRow {
         std::string doc_id;
         double score = 0;
@@ -1816,15 +1853,8 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                         &e.vector_indices, &e.synonyms);
                   }
                 } else {
-                  used_slice_fast = TrySingleTermLimitFastPath(
-                      parsed.root, e, opts, qopts, result_ids, slice_fast_total);
-                  if (!used_slice_fast && !opts.has_sortby && !opts.has_inkeys && opts.numeric_filters.empty() &&
-                      !opts.has_geofilter && opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0) {
-                    used_slice_fast = TryEvaluateFastAndLimit(
-                        parsed.root, e.spec, e.doc_store, e.tag_indices, e.numeric_indices, e.text_indices, qopts,
-                        &e.synonyms, static_cast<size_t>(opts.limit_offset), static_cast<size_t>(opts.limit_count),
-                        result_ids, slice_fast_total, sctx->error);
-                  }
+                  used_slice_fast =
+                      TrySearchSlice(parsed.root, e, opts, qopts, result_ids, slice_fast_total, sctx->error);
                   if (!used_slice_fast) {
                     used_sort_fast = TryMatchAllSortByFastPath(
                         parsed.root, e, opts, result_ids, sort_fast_total);
@@ -2009,25 +2039,7 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                                   });
                       }
                     } else {
-                      auto score_cmp = [](const ScoredResult& a, const ScoredResult& b) {
-                        if (a.score != b.score) return a.score > b.score;
-                        return a.doc_id < b.doc_id;
-                      };
-                      size_t need = scored_results.size();
-                      if (opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0) {
-                        uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
-                        uint64_t cnt_u = static_cast<uint64_t>(opts.limit_count);
-                        if (cnt_u <= std::numeric_limits<uint64_t>::max() - off_u &&
-                            off_u + cnt_u < static_cast<uint64_t>(need)) {
-                          need = static_cast<size_t>(off_u + cnt_u);
-                        }
-                      }
-                      if (need < scored_results.size()) {
-                        std::partial_sort(scored_results.begin(), scored_results.begin() + static_cast<ptrdiff_t>(need),
-                                          scored_results.end(), score_cmp);
-                      } else {
-                        std::sort(scored_results.begin(), scored_results.end(), score_cmp);
-                      }
+                      SortScorePage(scored_results, opts);
                     }
                     if (sctx->error.empty()) {
                       if (opts.has_limit) {
@@ -2121,15 +2133,7 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
       return ValkeyModule_ReplyWithError(ctx, eval_error.c_str());
     }
   } else {
-    used_slice_fast = TrySingleTermLimitFastPath(
-        parsed.root, entry, opts, qopts, result_ids, slice_fast_total);
-    if (!used_slice_fast && !opts.has_sortby && !opts.has_inkeys && opts.numeric_filters.empty() &&
-        !opts.has_geofilter && opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0) {
-      used_slice_fast =
-          TryEvaluateFastAndLimit(parsed.root, entry.spec, entry.doc_store, entry.tag_indices, entry.numeric_indices,
-                                  entry.text_indices, qopts, &entry.synonyms, static_cast<size_t>(opts.limit_offset),
-                                  static_cast<size_t>(opts.limit_count), result_ids, slice_fast_total, eval_error);
-    }
+    used_slice_fast = TrySearchSlice(parsed.root, entry, opts, qopts, result_ids, slice_fast_total, eval_error);
     if (!used_slice_fast) {
       used_sort_fast = TryMatchAllSortByFastPath(
           parsed.root, entry, opts, result_ids, sort_fast_total);
@@ -2287,24 +2291,7 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                   return a.doc_id < b.doc_id;
                 });
     } else {
-      auto score_cmp = [](const ScoredResult& a, const ScoredResult& b) {
-        if (a.score != b.score) return a.score > b.score;
-        return a.doc_id < b.doc_id;
-      };
-      size_t need = scored_results.size();
-      if (opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0) {
-        uint64_t off_u = static_cast<uint64_t>(opts.limit_offset);
-        uint64_t cnt_u = static_cast<uint64_t>(opts.limit_count);
-        if (cnt_u <= std::numeric_limits<uint64_t>::max() - off_u && off_u + cnt_u < static_cast<uint64_t>(need)) {
-          need = static_cast<size_t>(off_u + cnt_u);
-        }
-      }
-      if (need < scored_results.size()) {
-        std::partial_sort(scored_results.begin(), scored_results.begin() + static_cast<ptrdiff_t>(need),
-                          scored_results.end(), score_cmp);
-      } else {
-        std::sort(scored_results.begin(), scored_results.end(), score_cmp);
-      }
+      SortScorePage(scored_results, opts);
     }
 
     long long total_hits = used_wand
@@ -2506,6 +2493,18 @@ static std::bitset<16384> BuildAssignedSlotMask(
   return mask;
 }
 
+template <class T, class DocId>
+static void FilterAssignedSlots(std::vector<T>& rows, const std::vector<std::pair<uint16_t, uint16_t>>& slots,
+                                DocId id) {
+  if (slots.empty() || rows.empty()) return;
+  if (rows.size() <= 256 || slots.size() <= 8) {
+    std::erase_if(rows, [&](const T& r) { return !SlotInRanges(gemini_search::ComputeClusterHashSlot(id(r)), slots); });
+    return;
+  }
+  const auto allowed = BuildAssignedSlotMask(slots);
+  std::erase_if(rows, [&](const T& r) { return !allowed.test(gemini_search::ComputeClusterHashSlot(id(r))); });
+}
+
 static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
     const gemini_search::RpcSearchPhase1Request& req, const IndexEntry& entry, QueryOptions qopts,
     ParsedQuery& parsed, std::unordered_map<std::string, std::string>& params) {
@@ -2530,23 +2529,7 @@ static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
       return resp;
     }
 
-    if (!req.assigned_slots.empty() && !knn_res.empty()) {
-      if (knn_res.size() <= 256 || req.assigned_slots.size() <= 8) {
-        knn_res.erase(std::remove_if(knn_res.begin(), knn_res.end(),
-                                     [&](const KnnResult& r) {
-                                       return !SlotInRanges(gemini_search::ComputeClusterHashSlot(r.doc_id),
-                                                            req.assigned_slots);
-                                     }),
-                      knn_res.end());
-      } else {
-        auto allowed = BuildAssignedSlotMask(req.assigned_slots);
-        knn_res.erase(std::remove_if(knn_res.begin(), knn_res.end(),
-                                     [&](const KnnResult& r) {
-                                       return !allowed.test(gemini_search::ComputeClusterHashSlot(r.doc_id));
-                                     }),
-                      knn_res.end());
-      }
-    }
+    FilterAssignedSlots(knn_res, req.assigned_slots, [](const KnnResult& r) -> std::string_view { return r.doc_id; });
 
     std::sort(knn_res.begin(), knn_res.end(), [](const KnnResult& a, const KnnResult& b) {
       if (a.score != b.score) return a.score < b.score;
@@ -2688,42 +2671,11 @@ static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
     }
   }
 
-  if (!req.assigned_slots.empty()) {
-    size_t n_res = req.withscores ? scored_results.size() : result_ids.size();
-    if (n_res > 0) {
-      if (n_res <= 256 || req.assigned_slots.size() <= 8) {
-        if (req.withscores) {
-          scored_results.erase(std::remove_if(scored_results.begin(), scored_results.end(),
-                                              [&](const ScoredResult& r) {
-                                                return !SlotInRanges(gemini_search::ComputeClusterHashSlot(r.doc_id),
-                                                                     req.assigned_slots);
-                                              }),
-                               scored_results.end());
-        } else {
-          result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
-                                          [&](const std::string& id) {
-                                            return !SlotInRanges(gemini_search::ComputeClusterHashSlot(id),
-                                                                 req.assigned_slots);
-                                          }),
-                           result_ids.end());
-        }
-      } else {
-        auto allowed = BuildAssignedSlotMask(req.assigned_slots);
-        if (req.withscores) {
-          scored_results.erase(std::remove_if(scored_results.begin(), scored_results.end(),
-                                              [&](const ScoredResult& r) {
-                                                return !allowed.test(gemini_search::ComputeClusterHashSlot(r.doc_id));
-                                              }),
-                               scored_results.end());
-        } else {
-          result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
-                                          [&](const std::string& id) {
-                                            return !allowed.test(gemini_search::ComputeClusterHashSlot(id));
-                                          }),
-                           result_ids.end());
-        }
-      }
-    }
+  if (req.withscores) {
+    FilterAssignedSlots(scored_results, req.assigned_slots,
+                        [](const ScoredResult& r) -> std::string_view { return r.doc_id; });
+  } else {
+    FilterAssignedSlots(result_ids, req.assigned_slots, [](const std::string& id) -> std::string_view { return id; });
   }
 
   resp.ok = true;
@@ -4190,24 +4142,15 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   // Phase 53: Non-blocking async offload for FT.HYBRID (race-free BlockedClientRegistry)
   size_t async_min = GetAsyncMinDocs();
   if (async_min > 0 && doc_count >= async_min) {
-    struct AsyncHybridRow {
-      std::string doc_id;
-      double score = 0.0;
-      std::string score_str;
-      std::string explanation;
-      bool has_payload = false;
-      std::string payload;
-      std::vector<std::pair<std::string, std::string>> fields;
-    };
     struct AsyncHybridContext {
       std::mutex mu;
       ValkeyModuleBlockedClient* bc = nullptr;
       bool cancelled = false;
       std::string error;
-      bool count_only = false;
+      HybridConfig config;
       long long total_count = 0;
       SearchOptions opts;
-      std::vector<AsyncHybridRow> rows;
+      std::vector<FetchedHybridRow> rows;
     };
     static BlockedClientRegistry<AsyncHybridContext> s_hybrid_reg;
 
@@ -4236,101 +4179,7 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
         }
         return ValkeyModule_ReplyWithError(c, r.error.c_str());
       }
-      if (r.count_only) {
-        if (IsResp3Client(c)) {
-          ValkeyModule_ReplyWithMap(c, 3);
-          ValkeyModule_ReplyWithSimpleString(c, "total_results");
-          ValkeyModule_ReplyWithLongLong(c, r.total_count);
-          ValkeyModule_ReplyWithSimpleString(c, "results");
-          ValkeyModule_ReplyWithArray(c, 0);
-          ValkeyModule_ReplyWithSimpleString(c, "warning");
-          ValkeyModule_ReplyWithArray(c, 0);
-        } else {
-          ValkeyModule_ReplyWithArray(c, 1);
-          ValkeyModule_ReplyWithLongLong(c, r.total_count);
-        }
-        return VALKEYMODULE_OK;
-      }
-      long returned = static_cast<long>(r.rows.size());
-      if (IsResp3Client(c)) {
-        ValkeyModule_ReplyWithMap(c, 3);
-        ValkeyModule_ReplyWithSimpleString(c, "total_results");
-        ValkeyModule_ReplyWithLongLong(c, r.total_count);
-        ValkeyModule_ReplyWithSimpleString(c, "results");
-        ValkeyModule_ReplyWithArray(c, returned);
-        for (const auto& row : r.rows) {
-          long doc_pairs = 1 + (r.opts.withscores ? 1 : 0) + (r.opts.withpayloads ? 1 : 0) + (r.opts.nocontent ? 0 : 1);
-          ValkeyModule_ReplyWithMap(c, doc_pairs);
-          ValkeyModule_ReplyWithSimpleString(c, "id");
-          ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
-          if (r.opts.withscores) {
-            ValkeyModule_ReplyWithSimpleString(c, "score");
-            ValkeyModule_ReplyWithDouble(c, row.score);
-          }
-          if (r.opts.withpayloads) {
-            ValkeyModule_ReplyWithSimpleString(c, "payload");
-            if (row.has_payload) {
-              ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
-            } else {
-              ValkeyModule_ReplyWithNull(c);
-            }
-          }
-          if (!r.opts.nocontent) {
-            long extra = r.opts.withscores ? (r.opts.explainscore ? 2 : 1) : 0;
-            ValkeyModule_ReplyWithSimpleString(c, "extra_attributes");
-            ValkeyModule_ReplyWithMap(c, static_cast<long>(row.fields.size()) + extra);
-            if (r.opts.withscores) {
-              ValkeyModule_ReplyWithCString(c, "__hybrid_score");
-              ValkeyModule_ReplyWithCString(c, row.score_str.c_str());
-              if (r.opts.explainscore) {
-                ValkeyModule_ReplyWithCString(c, "__score_explanation");
-                ValkeyModule_ReplyWithCString(c, row.explanation.c_str());
-              }
-            }
-            for (const auto& [k, v] : row.fields) {
-              ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
-              ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
-            }
-          }
-        }
-        ValkeyModule_ReplyWithSimpleString(c, "warning");
-        ValkeyModule_ReplyWithArray(c, 0);
-        return VALKEYMODULE_OK;
-      }
-      bool emit_resp2_inline_score = r.opts.withscores && r.opts.nocontent;
-      long mult = 1 + (emit_resp2_inline_score ? 1 : 0) + (r.opts.withpayloads ? 1 : 0) + (r.opts.nocontent ? 0 : 1);
-      ValkeyModule_ReplyWithArray(c, 1 + returned * mult);
-      ValkeyModule_ReplyWithLongLong(c, r.total_count);
-      for (const auto& row : r.rows) {
-        ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
-        if (emit_resp2_inline_score) {
-          ValkeyModule_ReplyWithStringBuffer(c, row.score_str.data(), row.score_str.size());
-        }
-        if (r.opts.withpayloads) {
-          if (row.has_payload) {
-            ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
-          } else {
-            ValkeyModule_ReplyWithNull(c);
-          }
-        }
-        if (!r.opts.nocontent) {
-          long extra = r.opts.withscores ? (r.opts.explainscore ? 4 : 2) : 0;
-          ValkeyModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2 + extra);
-          if (r.opts.withscores) {
-            ValkeyModule_ReplyWithCString(c, "__hybrid_score");
-            ValkeyModule_ReplyWithCString(c, row.score_str.c_str());
-            if (r.opts.explainscore) {
-              ValkeyModule_ReplyWithCString(c, "__score_explanation");
-              ValkeyModule_ReplyWithCString(c, row.explanation.c_str());
-            }
-          }
-          for (const auto& [k, v] : row.fields) {
-            ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
-            ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
-          }
-        }
-      }
-      return VALKEYMODULE_OK;
+      return ReplyFetchedHybrid(c, r.opts, r.config, r.total_count, r.rows);
     };
     auto TimeoutCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
       if (IsOnTimeoutReturn()) {
@@ -4363,6 +4212,7 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     auto hctx = std::make_shared<AsyncHybridContext>();
     hctx->bc = bc;
     hctx->opts = opts;
+    hctx->config = hcfg;
     s_hybrid_reg.Register(bc, hctx);
     ValkeyModule_SetDisconnectCallback(bc, DiscCb);
 
@@ -4441,31 +4291,15 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
                 size_t total_fused = 0;
                 auto fused = FuseHybridResults(text_hits, vec_hits, hcfg, fuse_top_k, &total_fused);
                 hctx->total_count = static_cast<long long>(total_fused);
-                if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
-                  hctx->count_only = true;
-                } else {
+                if (!opts.has_limit || opts.limit_offset != 0 || opts.limit_count != 0) {
                   if (opts.has_limit) {
                     SliceByLimit(fused, opts.limit_offset, opts.limit_count);
                   }
                   hctx->rows.reserve(fused.size());
-                  for (const auto& h : fused) {
-                    AsyncHybridRow row;
-                    row.doc_id = h.doc_id;
-                    if (opts.withscores) {
-                      row.score = h.score;
-                      row.score_str = std::to_string(h.score);
-                      if (opts.explainscore) {
-                        row.explanation =
-                            (hcfg.method == FusionMethod::kRrf)
-                                ? ("RRF(k=" + std::to_string(hcfg.rrf_k) +
-                                   ",text_rank=" + std::to_string(h.text_rank) +
-                                   ",vec_rank=" + std::to_string(h.vector_rank) + ")")
-                                : ("LINEAR(alpha=" + std::to_string(hcfg.alpha) +
-                                   ",text_score=" + std::to_string(h.text_score) +
-                                   ",vec_dist=" + std::to_string(h.vector_distance) + ")");
-                      }
-                    }
-                    const auto* doc = e.doc_store.Get(h.doc_id);
+                  for (auto& h : fused) {
+                    FetchedHybridRow row;
+                    row.hit = std::move(h);
+                    const auto* doc = e.doc_store.Get(row.hit.doc_id);
                     if (doc) {
                       row.has_payload = doc->has_payload;
                       if (opts.withpayloads && doc->has_payload) row.payload = doc->payload;
@@ -4587,14 +4421,7 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     ValkeyModule_ReplyWithSimpleString(ctx, "results");
     ValkeyModule_ReplyWithArray(ctx, returned);
     for (const auto& h : fused) {
-      long doc_pairs = 1 + (opts.withscores ? 1 : 0) + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
-      ValkeyModule_ReplyWithMap(ctx, doc_pairs);
-      ValkeyModule_ReplyWithSimpleString(ctx, "id");
-      ValkeyModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
-      if (opts.withscores) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "score");
-        ValkeyModule_ReplyWithDouble(ctx, h.score);
-      }
+      ReplyHybridHit(ctx, opts, h.doc_id, h.score, true);
       const auto* doc = entry.doc_store.Get(h.doc_id);
       if (opts.withpayloads) {
         ValkeyModule_ReplyWithSimpleString(ctx, "payload");
@@ -4607,7 +4434,7 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       if (!opts.nocontent) {
         ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
         if (opts.withscores && opts.explainscore) {
-          std::string score_str = std::to_string(h.score);
+          std::string score_str = HybridScoreString(h.score);
           std::vector<std::string> keys;
           if (opts.has_return) {
             keys = opts.return_fields;
@@ -4616,14 +4443,7 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
             for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
             std::sort(keys.begin(), keys.end());
           }
-          std::string expl =
-              (hcfg.method == FusionMethod::kRrf)
-                  ? ("RRF(k=" + std::to_string(hcfg.rrf_k) +
-                     ",text_rank=" + std::to_string(h.text_rank) +
-                     ",vec_rank=" + std::to_string(h.vector_rank) + ")")
-                  : ("LINEAR(alpha=" + std::to_string(hcfg.alpha) +
-                     ",text_score=" + std::to_string(h.text_score) +
-                     ",vec_dist=" + std::to_string(h.vector_distance) + ")");
+          std::string expl = ExplainHybridScore(hcfg, h);
           ValkeyModule_ReplyWithMap(ctx, static_cast<long>(keys.size()) + 2);
           ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
           ValkeyModule_ReplyWithCString(ctx, score_str.c_str());
@@ -4646,7 +4466,7 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
             }
           }
         } else if (opts.withscores) {
-          std::string score_str = std::to_string(h.score);
+          std::string score_str = HybridScoreString(h.score);
           ReplyWithDocFields(ctx, doc, opts, &score_str, empty_terms, "__hybrid_score",
                              /*is_hybrid=*/true);
         } else {
@@ -4658,17 +4478,11 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     ValkeyModule_ReplyWithArray(ctx, 0);
     return VALKEYMODULE_OK;
   }
-  bool emit_resp2_inline_score = opts.withscores && opts.nocontent;
-  long multiplier = 1 + (emit_resp2_inline_score ? 1 : 0) + (opts.withpayloads ? 1 : 0) + (opts.nocontent ? 0 : 1);
-  ValkeyModule_ReplyWithArray(ctx, 1 + returned * multiplier);
+  ValkeyModule_ReplyWithArray(ctx, 1 + returned * HybridRowWidth(opts));
   ValkeyModule_ReplyWithLongLong(ctx, total_hits);
 
   for (const auto& h : fused) {
-    ValkeyModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
-    if (emit_resp2_inline_score) {
-      std::string score_str = std::to_string(h.score);
-      ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
-    }
+    ReplyHybridHit(ctx, opts, h.doc_id, h.score, false);
     const auto* doc = entry.doc_store.Get(h.doc_id);
     if (opts.withpayloads) {
       if (doc && doc->has_payload) {
@@ -4679,7 +4493,7 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     }
     if (!opts.nocontent) {
       if (opts.withscores) {
-        std::string score_str = std::to_string(h.score);
+        std::string score_str = HybridScoreString(h.score);
         if (opts.explainscore) {
           SearchOptions tmp_opts = opts;
           tmp_opts.explainscore = false;
@@ -4692,14 +4506,7 @@ int FtHybridCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
             for (const auto& [k, v] : doc->fields) keys.push_back(gemini_search::ToStdString(k));
             std::sort(keys.begin(), keys.end());
           }
-          std::string expl =
-              (hcfg.method == FusionMethod::kRrf)
-                  ? ("RRF(k=" + std::to_string(hcfg.rrf_k) +
-                     ",text_rank=" + std::to_string(h.text_rank) +
-                     ",vec_rank=" + std::to_string(h.vector_rank) + ")")
-                  : ("LINEAR(alpha=" + std::to_string(hcfg.alpha) +
-                     ",text_score=" + std::to_string(h.text_score) +
-                     ",vec_dist=" + std::to_string(h.vector_distance) + ")");
+          std::string expl = ExplainHybridScore(hcfg, h);
           ValkeyModule_ReplyWithArray(ctx, static_cast<long>(keys.size()) * 2 + 4);
           ValkeyModule_ReplyWithCString(ctx, "__hybrid_score");
           ValkeyModule_ReplyWithCString(ctx, score_str.c_str());

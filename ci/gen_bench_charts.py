@@ -767,9 +767,9 @@ def generate_all(json_path: Path) -> None:
     md: list[str] = [
         f"# Head-to-Head Benchmark Report (`gemini-module` on Valkey 9.1.1 · `{git_sha}`)",
         "",
-        f"> Generated: `{data.get('timestamp', '')}`  ",
-        f"> Server: `{vk_ver}`  ",
-        f"> Environment: `{env.get('host_cpu', '')}` · Container kernel `{env.get('container_kernel', '')}` · `jemalloc-5.3.0` · Linux `127.0.0.1` loopback (`--network container`)  ",
+        f"> Generated: `{data.get('timestamp', '')}`<br>",
+        f"> Server: `{vk_ver}`<br>",
+        f"> Environment: `{env.get('host_cpu', '')}` · Container kernel `{env.get('container_kernel', '')}` · `jemalloc-5.3.0` · Linux `127.0.0.1` loopback (`--network container`)<br>",
         f"> Raw data: [head_to_head_results.json](head_to_head_results.json) · Reproducible script: [ci/head_to_head_bench.py](../../ci/head_to_head_bench.py)",
         "",
         "**All 9 Modules**: [1. `gemini-bloom`](#1-gemini-bloom) · [2. `gemini-json`](#2-gemini-json) · [3. `gemini-search`](#3-gemini-search) · [4. `gemini-bitmap`](#4-gemini-bitmap) · [5. `gemini-timeseries`](#5-gemini-timeseries) · [6. `gemini-graph`](#6-gemini-graph) · [7. `gemini-ratelimit`](#7-gemini-ratelimit) · [8. `gemini-queue`](#8-gemini-queue) · [9. `gemini-crdt` & `crdt-syncer`](#9-gemini-crdt--rust-crdt-syncer) · [Hotspots](#10-measured-performance-hotspots--watchlist)",
@@ -1059,6 +1059,9 @@ def generate_all(json_path: Path) -> None:
             "![Graph Comparison](graph_comparison.svg)",
             "",
             f"Dataset: {gr.get('n_nodes', 0):,} nodes, {gr.get('n_edges', 0):,} bi-temporal edges ({gr.get('superseded_edges', 0):,} superseded at T2).",
+            "Both runs use the same current directed graph. After supersession the benchmark verifies every "
+            "outgoing neighbor set against Lua before timing BFS. The bounds and seeds match. Traversal order "
+            "can differ at the node limit, and COMPACT returns typed triples while Lua returns endpoint pairs.",
             "",
             "| Operation | **`gemini-graph` (Valkey 9.1.1)** QPS (P50 / P99) | **Lua Set-BFS Baseline** QPS (P99) | Speedup |",
             "|---|---:|---:|---:|",

@@ -961,7 +961,6 @@ def run_crdt_suite(
 
 def run_graph_suite(r, measure_ops, get_mem_mb, quick: bool) -> dict[str, Any]:
     r.flushall()
-    sha_sub = r.script_load(LUA_GRAPH_SUBGRAPH_D2)
 
     n_nodes = 2000 if quick else 5000
     n_edges = 10000 if quick else 25000
@@ -993,12 +992,20 @@ def run_graph_suite(r, measure_ops, get_mem_mb, quick: bool) -> dict[str, Any]:
     rng = random.Random(42)
     edge_pairs: list[tuple[str, str, str, float]] = []
     edge_types = ["DEPENDS_ON", "OWNS", "GOVERNS", "CALLS", "DEPLOYED_IN"]
+    # Both sides must represent the same directed simple graph. Reserve the
+    # replacement endpoints too, so SUPERSEDE cannot introduce parallel edges.
+    n_sup = min(400 if quick else 1000, n_edges // 5)
+    replacements = [f"n{(i * 13 + 7) % n_nodes}" for i in range(n_sup)]
+    used = [{i} for i in range(n_nodes)]
+    for i, dst in enumerate(replacements):
+        used[i].add(int(dst[1:]))
     for i in range(n_edges):
         u = f"n{i % n_nodes}"
         # 25% point to top-100 hub nodes for realistic GraphRAG skew
         v_idx = rng.randrange(0, 100) if rng.random() < 0.25 else rng.randrange(0, n_nodes)
-        if v_idx == (i % n_nodes):
+        while v_idx in used[i % n_nodes]:
             v_idx = (v_idx + 1) % n_nodes
+        used[i % n_nodes].add(v_idx)
         v = f"n{v_idx}"
         etype = edge_types[i % len(edge_types)]
         w = round(0.5 + (i % 10) * 0.2, 2)
@@ -1025,18 +1032,29 @@ def run_graph_suite(r, measure_ops, get_mem_mb, quick: bool) -> dict[str, Any]:
     if rem_res:
         edge_ids.extend(int(x) for x in rem_res)
 
-    # 3. Measure G.EDGE.SUPERSEDE (supersede 10% of edges at T2 to create realistic bi-temporal history)
-    n_sup = min(400 if quick else 1000, len(edge_ids) // 5)
+    # 3. Preserve historical edges and change the current topology at T2.
     edge_supersede = measure_ops(
         lambda i: r.execute_command(
             "G.EDGE.SUPERSEDE", "kg:b", str(edge_ids[i]),
-            edge_pairs[i][0], f"n{(i * 13 + 7) % n_nodes}", edge_pairs[i][2], "AT", str(T2),
+            edge_pairs[i][0], replacements[i], edge_pairs[i][2], "AT", str(T2),
         ),
         n_sup,
         warmup=0,
     )
 
     graph_mem_mb = round(int(r.execute_command("MEMORY", "USAGE", "kg:b")) / (1024 * 1024), 3)
+
+    # Read back CURRENT outside the timed section. Do not accidentally benchmark
+    # a pre-SUPERSEDE topology, a partial load, or a lossy Set projection.
+    pipe = r.pipeline(transaction=False)
+    for i in range(n_nodes):
+        pipe.execute_command("G.NEIGHBORS", "kg:b", f"n{i}", "DIR", "OUT")
+    current = []
+    for i, rows in enumerate(pipe.execute()):
+        targets = {_parse_kv(row)["node"] for row in rows}
+        if len(targets) != len(rows) or len(rows) != n_edges // n_nodes:
+            raise ValueError(f"Unexpected current out-degree or parallel edges for n{i}")
+        current.append(targets)
 
     # 4. Query benchmarks: G.NEIGHBORS, G.SUBGRAPH, G.SHORTESTPATH, G.PPR
     nbr_cur = measure_ops(
@@ -1106,11 +1124,14 @@ def run_graph_suite(r, measure_ops, get_mem_mb, quick: bool) -> dict[str, Any]:
     sha_sub = r.script_load(LUA_GRAPH_SUBGRAPH_D2)
     base_lua_mem = get_mem_mb(r)
     pipe = r.pipeline(transaction=False)
-    for i, (u, v, _, _) in enumerate(edge_pairs):
-        pipe.sadd(f"ng:adj:{u}", v)
-        if i % 500 == 499:
-            pipe.execute()
+    for i, targets in enumerate(current):
+        pipe.sadd(f"ng:adj:n{i}", *sorted(targets))
     pipe.execute()
+    for i in range(n_nodes):
+        pipe.smembers(f"ng:adj:n{i}")
+    for i, targets in enumerate(pipe.execute()):
+        if targets != current[i]:
+            raise ValueError(f"Graph and Lua have different neighbors for n{i}")
     lua_graph_mem_mb = round(get_mem_mb(r)["used_mb"] - base_lua_mem["used_mb"], 3)
 
     lua_sub_d2 = measure_ops(
@@ -1126,6 +1147,7 @@ def run_graph_suite(r, measure_ops, get_mem_mb, quick: bool) -> dict[str, Any]:
         "n_nodes": n_nodes,
         "n_edges": n_edges,
         "superseded_edges": n_sup,
+        "verified_adjacency_sets": len(current),
         "node_set": node_set,
         "edge_add": edge_add,
         "edge_supersede": edge_supersede,

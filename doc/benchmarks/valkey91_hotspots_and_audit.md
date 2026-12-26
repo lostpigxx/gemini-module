@@ -1,7 +1,7 @@
 # Valkey 9.1.1 Full 9-Module Benchmark Hotspots & Multi-Module Agent Audit (Before vs. After)
 
-> Date: `2026-12-26` · Target: `Valkey server v=9.1.1` (`jemalloc-5.3.0`, Linux `aarch64` container)  
-> Full benchmark report & SVGs: [head_to_head_report.md](head_to_head_report.md) · Raw JSON: [head_to_head_results.json](head_to_head_results.json)  
+> Date: `2026-12-26` · Target: `Valkey server v=9.1.1` (`jemalloc-5.3.0`, Linux `aarch64` container)<br>
+> Full benchmark report & SVGs: [head_to_head_report.md](head_to_head_report.md) · Raw JSON: [head_to_head_results.json](head_to_head_results.json)<br>
 > Agent E2E protocol audit JSON: [agent_protocol_audit.json](agent_protocol_audit.json) (`161 checks, 0 findings`) · Demo: [`examples/agent_graphrag/`](../../examples/agent_graphrag/README.md)
 
 This report tracks the full closed-loop cycle of **using real Valkey 9.1.1 9-module benchmarks + a 4-module AI Agent E2E workflow (`ratelimit + queue + search + graph`, RESP2 & RESP3)** to expose design defects and performance hotspots — and verifying every fix with measured before/after numbers.
@@ -24,6 +24,8 @@ This report tracks the full closed-loop cycle of **using real Valkey 9.1.1 9-mod
 
 ## 2. Performance & Memory Hotspots: Before vs. After (Valkey 9.1.1)
 
+These measurements describe the original optimization runs. The [current report](head_to_head_report.md) contains the post-review measurements. The original Lua comparison used stale edges and was withdrawn. The reviewed implementation refreshes slot ownership on each query, so results with cached topology are excluded.
+
 | Module | Metric / Workload | Before | After | Improvement |
 |---|---|---:|---:|---:|
 | **`gemini-ratelimit`** | 5,000 Tenants Memory (3 rules + 2 leases) | `18.660 MB` | **`5.652 MB`** | **-69.7% (3.30× smaller)** |
@@ -35,17 +37,15 @@ This report tracks the full closed-loop cycle of **using real Valkey 9.1.1 9-mod
 | **`gemini-graph`** | `G.PPR` Unit (5k nodes, 25k non-unit edges, 20 iters) | `384 QPS` (`2.82 ms` P99) | **`2,248 QPS` (`0.50 ms` P99)** | **5.85× faster** |
 | **`gemini-graph`** | `G.PPR` `WEIGHTED_SEEDS` (5k/25k, 20 iters) | `385 QPS` (`2.83 ms` P99) | **`2,065 QPS` (`0.78 ms` P99)** | **5.37× faster** |
 | **`gemini-graph`** | `graph_bench` 50k nodes / 250k edges PPR | `106.63 ms/q` | **`9.13 ms/q`** | **11.7× faster** |
-| **`gemini-graph`** | `G.SUBGRAPH d=2` vs Lua Set-BFS (`8,930 QPS`) | `4,255 QPS` (`0.47×`) | **`11,504 QPS` (`COMPACT`, `1.29×`)** | **2.70× faster (beats Lua)** |
 | **`gemini-search`** | `BM25 Single` (`@title:<w>`, 10k docs) | `10,889 QPS` (`0.20 ms` P99) | **`23,822 QPS` (`0.09 ms` P99)** | **2.19× (2.96× vs Redis Stack)** |
 | **`gemini-search`** | `BM25 + TAG` (`<w1> <w2> @cat`, 10k docs) | `2,989 QPS` (`0.42 ms` P99) | **`13,094 QPS` (`0.11 ms` P99)** | **4.38× (2.56× vs Redis Stack)** |
-| **`gemini-search`** | 3-Node Cluster Filtered HNSW (`ef=64`, 6 workers) | `18,237 QPS` (`0.53×` scale) | **`22,852 QPS` (`0.69×` scale)** | **+25.3% (10.1× vs Valkey)** |
 | **`gemini-crdt`** | Rust `gemini-crdt-syncer` vs Python (3k keys) | Direct `13.5k` / HTTP `23.5` k/s | **Direct `66.1k` / HTTP2+zstd `69.7k` k/s** | **4.90× / 2,965×** |
 
 ### Key Implementation Techniques Behind the Gains
 - **`gemini-ratelimit`**: Small-lease inline mode (`kSmallLeaseCap = 12`) with lazy `IndexedLeases*` allocation & drain-to-0 demotion, `CompactVec<T>` exact-growth storage, `InlineVec<T, N>` stack buffers, and zero-alloc `ValkeyModule_Replicate` fast paths.
 - **`gemini-queue`**: Cold-split `JobExtra*` for optional/DAG fields (`extra == nullptr` for standard queued jobs), compact 5 B/bucket H2-tagged `SlotIdIndex`, and zero-copy stack-buffered `DequeueViews` + direct replication.
 - **`gemini-graph`**: Dense/adaptive-sparse SoA PPR with lazy per-node CSR transition cache and L1 early convergence (`1e-6`), flat open-addressed BFS in `ExtractSubgraph`, and `G.SUBGRAPH ... COMPACT` `[src, dst, type]` triple mode.
-- **`gemini-search`**: Monotonic `PostingList::Cursor` (`AdvanceTo` galloping), zero-copy `TagIndex` → `TextIndex` `DocCandRef` driving, deduplicated `ExpandStemTerms`, `TryEvaluateFastAndLimit` with `std::partial_sort`, lock-free atomic config cache, 50 ms cluster topology cache with 256-word atomic slot bitmask, single-CRC RPC decode, and immediate pre-`poll()` socket flush.
+- **`gemini-search`**: Monotonic `PostingList::Cursor` (`AdvanceTo` galloping), zero-copy `TagIndex` → `TextIndex` `DocCandRef` driving, deduplicated `ExpandStemTerms`, `TryEvaluateFastAndLimit` with `std::partial_sort`, lock-free atomic config cache, per-query topology refresh with a 256-word atomic slot bitmask, single-CRC RPC decode, and immediate pre-`poll()` socket flush.
 
 ---
 

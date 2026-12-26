@@ -589,6 +589,81 @@ int CmdReset(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
+// Borrow rule names and the key from argv. Own only the normalized
+// arguments synthesized for deterministic replay of larger requests.
+class ReplicationArgs {
+ public:
+  explicit ReplicationArgs(ValkeyModuleCtx* ctx) : ctx_(ctx) {}
+  ~ReplicationArgs() {
+    for (auto* value : owned_) ValkeyModule_FreeString(ctx_, value);
+  }
+  ReplicationArgs(const ReplicationArgs&) = delete;
+  ReplicationArgs& operator=(const ReplicationArgs&) = delete;
+
+  void Borrow(ValkeyModuleString* arg) { args_.push_back(arg); }
+  void Add(std::string_view text) { Own(ValkeyModule_CreateString(ctx_, text.data(), text.size())); }
+  void Add(int64_t n) { Own(ValkeyModule_CreateStringFromLongLong(ctx_, static_cast<long long>(n))); }
+  void Send(const char* command) { ValkeyModule_Replicate(ctx_, command, "v", args_.data(), args_.size()); }
+
+ private:
+  void Own(ValkeyModuleString* arg) {
+    owned_.push_back(arg);
+    args_.push_back(arg);
+  }
+  ValkeyModuleCtx* ctx_;
+  InlineVec<ValkeyModuleString*, 32> args_;
+  InlineVec<ValkeyModuleString*, 24> owned_;
+};
+
+void ReplicateAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString* key, ValkeyModuleString* lease_id_arg,
+                      int64_t effective_ttl_ms, int64_t now_ms, const InlineVec<RuleCostView, 8>& costs,
+                      const InlineVec<ValkeyModuleString*, 8>& rule_args) {
+  const size_t n = costs.size();
+  if (lease_id_arg && n == 1) {
+    ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "scsclclcsl", key, "LEASE", lease_id_arg, "TTL",
+                           static_cast<long long>(effective_ttl_ms), "NOW", static_cast<long long>(now_ms), "COST",
+                           rule_args[0], static_cast<long long>(costs[0].cost));
+  } else if (lease_id_arg && n == 2) {
+    ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "scsclclcslsl", key, "LEASE", lease_id_arg, "TTL",
+                           static_cast<long long>(effective_ttl_ms), "NOW", static_cast<long long>(now_ms), "COST",
+                           rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
+                           static_cast<long long>(costs[1].cost));
+  } else if (lease_id_arg && n == 3) {
+    ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "scsclclcslslsl", key, "LEASE", lease_id_arg, "TTL",
+                           static_cast<long long>(effective_ttl_ms), "NOW", static_cast<long long>(now_ms), "COST",
+                           rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
+                           static_cast<long long>(costs[1].cost), rule_args[2], static_cast<long long>(costs[2].cost));
+  } else if (!lease_id_arg && n == 1) {
+    ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "sclcsl", key, "NOW", static_cast<long long>(now_ms), "COST",
+                           rule_args[0], static_cast<long long>(costs[0].cost));
+  } else if (!lease_id_arg && n == 2) {
+    ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "sclcslsl", key, "NOW", static_cast<long long>(now_ms), "COST",
+                           rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
+                           static_cast<long long>(costs[1].cost));
+  } else if (!lease_id_arg && n == 3) {
+    ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "sclcslslsl", key, "NOW", static_cast<long long>(now_ms), "COST",
+                           rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
+                           static_cast<long long>(costs[1].cost), rule_args[2], static_cast<long long>(costs[2].cost));
+  } else {
+    ReplicationArgs rep(ctx);
+    rep.Borrow(key);
+    if (lease_id_arg) {
+      rep.Add("LEASE");
+      rep.Borrow(lease_id_arg);
+      rep.Add("TTL");
+      rep.Add(effective_ttl_ms);
+    }
+    rep.Add("NOW");
+    rep.Add(now_ms);
+    rep.Add("COST");
+    for (size_t i = 0; i < n; ++i) {
+      rep.Borrow(rule_args[i]);
+      rep.Add(costs[i].cost);
+    }
+    rep.Send("RL.ACQUIRE");
+  }
+}
+
 // RL.ACQUIRE key [LEASE <id> [TTL <ms>]] [NOW <ms>] COST <rule1> <n1> [<rule2> <n2> ...]
 int CmdAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 5) return ValkeyModule_WrongArity(ctx);
@@ -681,66 +756,46 @@ int CmdAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     ValkeyModule_SignalModifiedKey(ctx, argv[1]);
     // Deterministically replicate with explicit resolved TTL and NOW <now_ms>.
     const int64_t effective_ttl_ms = !lease_id.empty() ? std::max<int64_t>(1, res.lease_ttl_ms) : 0;
-    const size_t n = costs.size();
-    if (!lease_id.empty() && n == 1) {
-      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "scsclclcsl", argv[1], "LEASE", lease_id_arg, "TTL",
-                             static_cast<long long>(effective_ttl_ms), "NOW", static_cast<long long>(now_ms), "COST",
-                             rule_args[0], static_cast<long long>(costs[0].cost));
-    } else if (!lease_id.empty() && n == 2) {
-      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "scsclclcslsl", argv[1], "LEASE", lease_id_arg, "TTL",
-                             static_cast<long long>(effective_ttl_ms), "NOW", static_cast<long long>(now_ms), "COST",
-                             rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
-                             static_cast<long long>(costs[1].cost));
-    } else if (!lease_id.empty() && n == 3) {
-      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "scsclclcslslsl", argv[1], "LEASE", lease_id_arg, "TTL",
-                             static_cast<long long>(effective_ttl_ms), "NOW", static_cast<long long>(now_ms), "COST",
-                             rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
-                             static_cast<long long>(costs[1].cost), rule_args[2],
-                             static_cast<long long>(costs[2].cost));
-    } else if (lease_id.empty() && n == 1) {
-      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "sclcsl", argv[1], "NOW", static_cast<long long>(now_ms), "COST",
-                             rule_args[0], static_cast<long long>(costs[0].cost));
-    } else if (lease_id.empty() && n == 2) {
-      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "sclcslsl", argv[1], "NOW", static_cast<long long>(now_ms), "COST",
-                             rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
-                             static_cast<long long>(costs[1].cost));
-    } else if (lease_id.empty() && n == 3) {
-      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "sclcslslsl", argv[1], "NOW", static_cast<long long>(now_ms), "COST",
-                             rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
-                             static_cast<long long>(costs[1].cost), rule_args[2],
-                             static_cast<long long>(costs[2].cost));
-    } else {
-      InlineVec<ValkeyModuleString*, 32> rep_args;
-      InlineVec<ValkeyModuleString*, 24> owned;
-      auto push_owned = [&](ValkeyModuleString* s) {
-        rep_args.push_back(s);
-        owned.push_back(s);
-      };
-      rep_args.push_back(argv[1]);
-      if (!lease_id.empty()) {
-        push_owned(ValkeyModule_CreateString(ctx, "LEASE", 5));
-        rep_args.push_back(lease_id_arg);
-        if (effective_ttl_ms > 0) {
-          push_owned(ValkeyModule_CreateString(ctx, "TTL", 3));
-          push_owned(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(effective_ttl_ms)));
-        }
-      }
-      push_owned(ValkeyModule_CreateString(ctx, "NOW", 3));
-      push_owned(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(now_ms)));
-      push_owned(ValkeyModule_CreateString(ctx, "COST", 4));
-      for (size_t i = 0; i < n; ++i) {
-        rep_args.push_back(rule_args[i]);
-        push_owned(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(costs[i].cost)));
-      }
-      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "v", rep_args.data(), rep_args.size());
-      for (auto* s : owned) ValkeyModule_FreeString(ctx, s);
-    }
+    ReplicateAcquire(ctx, argv[1], lease_id_arg, effective_ttl_ms, now_ms, costs, rule_args);
   } else {
     metrics.rejected.fetch_add(1, std::memory_order_relaxed);
   }
 
   ReplyAcquireResult(ctx, res);
   return VALKEYMODULE_OK;
+}
+
+void ReplicateSettle(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, SettleMode mode, int64_t now_ms,
+                     const InlineVec<SettleItemView, 8>& items, const InlineVec<ValkeyModuleString*, 8>& rule_args) {
+  const char* mode_kw = (mode == SettleMode::kActual) ? "ACTUAL" : "ADJUST";
+  const size_t n = items.size();
+  if (n == 0) {
+    ValkeyModule_Replicate(ctx, "RL.SETTLE", "sscl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms));
+  } else if (n == 1) {
+    ValkeyModule_Replicate(ctx, "RL.SETTLE", "ssclcsl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms),
+                           mode_kw, rule_args[0], static_cast<long long>(items[0].value));
+  } else if (n == 2) {
+    ValkeyModule_Replicate(ctx, "RL.SETTLE", "ssclcslsl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms),
+                           mode_kw, rule_args[0], static_cast<long long>(items[0].value), rule_args[1],
+                           static_cast<long long>(items[1].value));
+  } else if (n == 3) {
+    ValkeyModule_Replicate(ctx, "RL.SETTLE", "ssclcslslsl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms),
+                           mode_kw, rule_args[0], static_cast<long long>(items[0].value), rule_args[1],
+                           static_cast<long long>(items[1].value), rule_args[2],
+                           static_cast<long long>(items[2].value));
+  } else {
+    ReplicationArgs rep(ctx);
+    rep.Borrow(argv[1]);
+    rep.Borrow(argv[2]);
+    rep.Add("NOW");
+    rep.Add(now_ms);
+    rep.Add(mode_kw);
+    for (size_t i = 0; i < n; ++i) {
+      rep.Borrow(rule_args[i]);
+      rep.Add(items[i].value);
+    }
+    rep.Send("RL.SETTLE");
+  }
 }
 
 // RL.SETTLE key <lease_id> [NOW <ms>] [ACTUAL <rule1> <n1> ... | ADJUST <rule1> <delta1> ...]
@@ -817,41 +872,7 @@ int CmdSettle(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   if (res.settled || res.expired_leases_evicted > 0) {
     ValkeyModule_SignalModifiedKey(ctx, argv[1]);
-    const char* mode_kw = (mode == SettleMode::kActual) ? "ACTUAL" : "ADJUST";
-    const size_t n = items.size();
-    if (n == 0) {
-      ValkeyModule_Replicate(ctx, "RL.SETTLE", "sscl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms));
-    } else if (n == 1) {
-      ValkeyModule_Replicate(ctx, "RL.SETTLE", "ssclcsl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms),
-                             mode_kw, rule_args[0], static_cast<long long>(items[0].value));
-    } else if (n == 2) {
-      ValkeyModule_Replicate(ctx, "RL.SETTLE", "ssclcslsl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms),
-                             mode_kw, rule_args[0], static_cast<long long>(items[0].value), rule_args[1],
-                             static_cast<long long>(items[1].value));
-    } else if (n == 3) {
-      ValkeyModule_Replicate(ctx, "RL.SETTLE", "ssclcslslsl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms),
-                             mode_kw, rule_args[0], static_cast<long long>(items[0].value), rule_args[1],
-                             static_cast<long long>(items[1].value), rule_args[2],
-                             static_cast<long long>(items[2].value));
-    } else {
-      InlineVec<ValkeyModuleString*, 32> rep_args;
-      InlineVec<ValkeyModuleString*, 24> owned;
-      auto push_owned = [&](ValkeyModuleString* s) {
-        rep_args.push_back(s);
-        owned.push_back(s);
-      };
-      rep_args.push_back(argv[1]);
-      rep_args.push_back(argv[2]);
-      push_owned(ValkeyModule_CreateString(ctx, "NOW", 3));
-      push_owned(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(now_ms)));
-      push_owned(ValkeyModule_CreateString(ctx, mode_kw, 6));
-      for (size_t i = 0; i < n; ++i) {
-        rep_args.push_back(rule_args[i]);
-        push_owned(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(items[i].value)));
-      }
-      ValkeyModule_Replicate(ctx, "RL.SETTLE", "v", rep_args.data(), rep_args.size());
-      for (auto* s : owned) ValkeyModule_FreeString(ctx, s);
-    }
+    ReplicateSettle(ctx, argv, mode, now_ms, items, rule_args);
   }
 
   ReplySettleResult(ctx, res);

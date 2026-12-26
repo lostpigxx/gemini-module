@@ -57,6 +57,7 @@ struct ClusterTopology {
   std::vector<ShardNodeInfo> nodes;    // All known cluster nodes sorted by node_id
   std::vector<ShardNodeInfo> masters;  // All master nodes sorted by node_id
   std::array<int16_t, 16384> slot_to_master{};
+  void BuildMasterSlotRanges();
   std::vector<std::vector<std::pair<uint16_t, uint16_t>>> master_slot_ranges;
 
   ClusterTopology() { slot_to_master.fill(-1); }
@@ -165,6 +166,7 @@ class ClusterManager {
   const RpcTlsConfig& GetTlsConfig() const { return tls_config_; }
 
  private:
+  void PublishLocalSlots(const ClusterTopology& topo);
   ClusterManager() = default;
   ~ClusterManager() { Shutdown(); }
 

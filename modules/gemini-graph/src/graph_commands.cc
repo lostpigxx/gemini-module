@@ -1092,6 +1092,35 @@ int CmdNeighbors(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return VALKEYMODULE_OK;
 }
 
+void ReplySubgraph(ValkeyModuleCtx* ctx, const Graph& graph, const SubgraphResult& res, bool with_props, bool compact) {
+  ValkeyModule_ReplyWithMap(ctx, 3);
+  ValkeyModule_ReplyWithSimpleString(ctx, "nodes");
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.nodes.size()));
+  for (NodeId nid : res.nodes) {
+    const NodeRecord* nr = graph.GetNodeById(nid);
+    if (with_props) {
+      ReplyNodeMap(ctx, graph, nid, *nr, true);
+    } else {
+      ValkeyModule_ReplyWithStringBuffer(ctx, nr->ext_id.data(), nr->ext_id.size());
+    }
+  }
+
+  ValkeyModule_ReplyWithSimpleString(ctx, "edges");
+  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.edges.size()));
+  if (compact) {
+    for (EdgeId eid : res.edges) {
+      ReplyCompactEdge(ctx, graph, *graph.GetEdge(eid));
+    }
+  } else {
+    for (EdgeId eid : res.edges) {
+      ReplyEdgeMap(ctx, graph, eid, *graph.GetEdge(eid), with_props);
+    }
+  }
+
+  ValkeyModule_ReplyWithSimpleString(ctx, "truncated");
+  ValkeyModule_ReplyWithBool(ctx, res.truncated ? 1 : 0);
+}
+
 // ---------------------------------------------------------------------------
 // 13. G.SUBGRAPH key SEEDS n s1 ... [DEPTH k] [DIR ...] [TYPES n ...] [LABELS n ...]
 //     [AT ...] [MAX_NODES m] [MAX_EDGES e] [WITH_PROPS] [COMPACT]
@@ -1224,32 +1253,7 @@ int CmdSubgraph(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
   GetGraphMetrics().subgraph_queries.fetch_add(1, std::memory_order_relaxed);
 
-  ValkeyModule_ReplyWithMap(ctx, 3);
-  ValkeyModule_ReplyWithSimpleString(ctx, "nodes");
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.nodes.size()));
-  for (NodeId nid : res.nodes) {
-    const NodeRecord* nr = g->GetNodeById(nid);
-    if (with_props) {
-      ReplyNodeMap(ctx, *g, nid, *nr, true);
-    } else {
-      ValkeyModule_ReplyWithStringBuffer(ctx, nr->ext_id.data(), nr->ext_id.size());
-    }
-  }
-
-  ValkeyModule_ReplyWithSimpleString(ctx, "edges");
-  ValkeyModule_ReplyWithArray(ctx, static_cast<long>(res.edges.size()));
-  if (compact) {
-    for (EdgeId eid : res.edges) {
-      ReplyCompactEdge(ctx, *g, *g->GetEdge(eid));
-    }
-  } else {
-    for (EdgeId eid : res.edges) {
-      ReplyEdgeMap(ctx, *g, eid, *g->GetEdge(eid), with_props);
-    }
-  }
-
-  ValkeyModule_ReplyWithSimpleString(ctx, "truncated");
-  ValkeyModule_ReplyWithBool(ctx, res.truncated ? 1 : 0);
+  ReplySubgraph(ctx, *g, res, with_props, compact);
 
   ValkeyModule_CloseKey(key);
   return VALKEYMODULE_OK;

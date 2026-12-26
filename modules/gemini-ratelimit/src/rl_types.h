@@ -27,272 +27,10 @@ using RmString = gemini::DefragString;
 template <typename T>
 using RmVector = gemini::DefragVector<T>;
 
-// RMAlloc-backed defrag-native vector that starts at exact capacity (1, 2, 4, ...)
-// instead of DefragVector's minimum of 4, minimizing per-tenant footprint for small
-// rule and inline lease counts.
+// Small tenants start with one rule or lease. Keep allocation, relocation
+// and defragmentation identical to the other RM-backed vectors.
 template <typename T>
-class CompactVec {
- public:
-  using value_type = T;
-  using size_type = size_t;
-  using iterator = T*;
-  using const_iterator = const T*;
-
-  CompactVec() noexcept = default;
-
-  CompactVec(std::initializer_list<T> init) {
-    if (init.size() > 0) {
-      ReallocateExact(init.size());
-      for (const T& v : init) {
-        ::new (static_cast<void*>(data_ + size_)) T(v);
-        ++size_;
-      }
-    }
-  }
-
-  template <typename InputIt, typename = std::enable_if_t<!std::is_integral_v<InputIt>>>
-  CompactVec(InputIt first, InputIt last) {
-    assign(first, last);
-  }
-
-  CompactVec(const CompactVec& o) {
-    if (o.size_ > 0) {
-      ReallocateExact(o.size_);
-      for (size_t i = 0; i < o.size_; ++i) {
-        ::new (static_cast<void*>(data_ + i)) T(o.data_[i]);
-      }
-      size_ = o.size_;
-    }
-  }
-
-  CompactVec(CompactVec&& o) noexcept : data_(o.data_), size_(o.size_), cap_(o.cap_) {
-    o.data_ = nullptr;
-    o.size_ = 0;
-    o.cap_ = 0;
-  }
-
-  ~CompactVec() noexcept {
-    DestroyElements();
-    if (data_) RMFree(data_);
-  }
-
-  CompactVec& operator=(const CompactVec& o) {
-    if (this == &o) return *this;
-    clear();
-    if (o.size_ > cap_) ReallocateExact(o.size_);
-    for (size_t i = 0; i < o.size_; ++i) {
-      ::new (static_cast<void*>(data_ + i)) T(o.data_[i]);
-    }
-    size_ = o.size_;
-    return *this;
-  }
-
-  CompactVec& operator=(CompactVec&& o) noexcept {
-    if (this != &o) {
-      DestroyElements();
-      if (data_) RMFree(data_);
-      data_ = o.data_;
-      size_ = o.size_;
-      cap_ = o.cap_;
-      o.data_ = nullptr;
-      o.size_ = 0;
-      o.cap_ = 0;
-    }
-    return *this;
-  }
-
-  size_t size() const noexcept { return size_; }
-  size_t capacity() const noexcept { return cap_; }
-  bool empty() const noexcept { return size_ == 0; }
-  size_t HeapBytes() const noexcept { return cap_ * sizeof(T); }
-
-  T* data() noexcept { return data_; }
-  const T* data() const noexcept { return data_; }
-  iterator begin() noexcept { return data_; }
-  iterator end() noexcept { return data_ + size_; }
-  const_iterator begin() const noexcept { return data_; }
-  const_iterator end() const noexcept { return data_ + size_; }
-  const_iterator cbegin() const noexcept { return data_; }
-  const_iterator cend() const noexcept { return data_ + size_; }
-
-  T& operator[](size_t i) noexcept { return data_[i]; }
-  const T& operator[](size_t i) const noexcept { return data_[i]; }
-  T& front() noexcept { return data_[0]; }
-  const T& front() const noexcept { return data_[0]; }
-  T& back() noexcept { return data_[size_ - 1]; }
-  const T& back() const noexcept { return data_[size_ - 1]; }
-
-  void clear() noexcept {
-    DestroyElements();
-    size_ = 0;
-  }
-
-  void reserve(size_t n) {
-    if (n <= cap_) return;
-    ReallocateGrow(n);
-  }
-
-  void reserve_exact(size_t n) {
-    if (n <= cap_) return;
-    ReallocateExact(n);
-  }
-
-  void shrink_to_fit() {
-    if (size_ == cap_) return;
-    if (size_ == 0) {
-      if (data_) {
-        RMFree(data_);
-        data_ = nullptr;
-        cap_ = 0;
-      }
-      return;
-    }
-    ReallocateExact(size_);
-  }
-
-  void push_back(const T& v) {
-    if (size_ == cap_) {
-      T copy = v;
-      ReallocateGrow(size_ + 1);
-      ::new (static_cast<void*>(data_ + size_)) T(std::move(copy));
-      ++size_;
-      return;
-    }
-    ::new (static_cast<void*>(data_ + size_)) T(v);
-    ++size_;
-  }
-
-  void push_back(T&& v) {
-    if (size_ == cap_) {
-      T copy = std::move(v);
-      ReallocateGrow(size_ + 1);
-      ::new (static_cast<void*>(data_ + size_)) T(std::move(copy));
-      ++size_;
-      return;
-    }
-    ::new (static_cast<void*>(data_ + size_)) T(std::move(v));
-    ++size_;
-  }
-
-  template <typename... Args>
-  T& emplace_back(Args&&... args) {
-    if (size_ == cap_) {
-      T val(std::forward<Args>(args)...);
-      ReallocateGrow(size_ + 1);
-      ::new (static_cast<void*>(data_ + size_)) T(std::move(val));
-      return data_[size_++];
-    }
-    ::new (static_cast<void*>(data_ + size_)) T(std::forward<Args>(args)...);
-    return data_[size_++];
-  }
-
-  void pop_back() noexcept {
-    --size_;
-    data_[size_].~T();
-  }
-
-  iterator erase(const_iterator pos) { return erase(pos, pos + 1); }
-
-  iterator erase(const_iterator first, const_iterator last) {
-    const size_t i0 = static_cast<size_t>(first - data_);
-    const size_t i1 = static_cast<size_t>(last - data_);
-    if (i1 > i0) {
-      const size_t count = i1 - i0;
-      for (size_t i = i0; i + count < size_; ++i) {
-        data_[i] = std::move(data_[i + count]);
-      }
-      for (size_t i = size_ - count; i < size_; ++i) {
-        data_[i].~T();
-      }
-      size_ -= count;
-    }
-    return data_ + i0;
-  }
-
-  template <typename InputIt, typename = std::enable_if_t<!std::is_integral_v<InputIt>>>
-  void assign(InputIt first, InputIt last) {
-    clear();
-    if constexpr (std::is_base_of_v<std::random_access_iterator_tag,
-                                    typename std::iterator_traits<InputIt>::iterator_category>) {
-      const auto n = static_cast<size_t>(last - first);
-      if (n > cap_) ReallocateExact(n);
-    }
-    for (; first != last; ++first) push_back(*first);
-  }
-
-  void swap(CompactVec& o) noexcept {
-    std::swap(data_, o.data_);
-    std::swap(size_, o.size_);
-    std::swap(cap_, o.cap_);
-  }
-
-  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
-    static_assert(gemini::IsTriviallyRelocatable<T>::value, "CompactVec::Defrag requires trivially relocatable T");
-    if (!fn) return;
-    if constexpr (gemini::NeedsDefrag<T>::value) {
-      for (size_t i = 0; i < size_; ++i) gemini::DefragIfSupported(data_[i], fn, ctx);
-    }
-    if (data_) {
-      if (void* np = fn(ctx, data_)) {
-        data_ = static_cast<T*>(np);
-      }
-    }
-  }
-
-  bool operator==(const CompactVec& o) const { return size_ == o.size_ && std::equal(begin(), end(), o.begin()); }
-  bool operator!=(const CompactVec& o) const { return !(*this == o); }
-
- private:
-  void DestroyElements() noexcept {
-    if constexpr (!std::is_trivially_destructible_v<T>) {
-      for (size_t i = 0; i < size_; ++i) data_[i].~T();
-    }
-  }
-
-  void ReallocateGrow(size_t min_cap) {
-    constexpr size_t kMaxElems = std::numeric_limits<size_t>::max() / sizeof(T);
-    if (min_cap > kMaxElems) std::abort();
-    size_t new_cap = cap_;
-    if (new_cap == 0) {
-      new_cap = min_cap;
-    } else {
-      while (new_cap < min_cap) {
-        new_cap = (new_cap > kMaxElems / 2) ? kMaxElems : new_cap * 2;
-      }
-    }
-    ReallocateExact(new_cap);
-  }
-
-  void ReallocateExact(size_t new_cap) {
-    constexpr size_t kMaxElems = std::numeric_limits<size_t>::max() / sizeof(T);
-    if (new_cap > kMaxElems) std::abort();
-    T* nb = static_cast<T*>(RMAlloc(new_cap * sizeof(T)));
-    if (!nb) std::abort();
-    if constexpr (std::is_trivially_copyable_v<T>) {
-      if (size_ > 0) std::memcpy(nb, data_, size_ * sizeof(T));
-    } else {
-      for (size_t i = 0; i < size_; ++i) {
-        ::new (static_cast<void*>(nb + i)) T(std::move(data_[i]));
-        data_[i].~T();
-      }
-    }
-    if (data_) RMFree(data_);
-    data_ = nb;
-    cap_ = new_cap;
-  }
-
-  T* data_ = nullptr;
-  size_t size_ = 0;
-  size_t cap_ = 0;
-};
-
-template <typename T, typename Pred>
-inline size_t EraseIf(CompactVec<T>& vec, Pred pred) {
-  auto it = std::remove_if(vec.begin(), vec.end(), pred);
-  size_t removed = static_cast<size_t>(vec.end() - it);
-  vec.erase(it, vec.end());
-  return removed;
-}
+using CompactVec = gemini::DefragVector<T, 1>;
 
 // Stack-buffered small vector for ephemeral hot-path structs (supports non-trivial T).
 // Zero heap allocations while size <= N; spills to malloc/free if size > N.
@@ -313,26 +51,7 @@ class InlineVec {
     size_ = o.size_;
   }
 
-  InlineVec(InlineVec&& o) noexcept {
-    if (o.heap_) {
-      heap_ = o.heap_;
-      size_ = o.size_;
-      cap_ = o.cap_;
-      o.heap_ = nullptr;
-      o.size_ = 0;
-      o.cap_ = N;
-    } else {
-      T* dst = InlineData();
-      T* src = o.InlineData();
-      for (size_t i = 0; i < o.size_; ++i) {
-        ::new (RawVoid(dst + i)) T(std::move(src[i]));
-        src[i].~T();
-      }
-      size_ = o.size_;
-      o.size_ = 0;
-    }
-  }
-
+  InlineVec(InlineVec&& o) noexcept { MoveFrom(o); }
   ~InlineVec() noexcept {
     clear();
     if (heap_) std::free(RawVoid(heap_));
@@ -357,23 +76,7 @@ class InlineVec {
       heap_ = nullptr;
       cap_ = N;
     }
-    if (o.heap_) {
-      heap_ = o.heap_;
-      size_ = o.size_;
-      cap_ = o.cap_;
-      o.heap_ = nullptr;
-      o.size_ = 0;
-      o.cap_ = N;
-    } else {
-      T* dst = InlineData();
-      T* src = o.InlineData();
-      for (size_t i = 0; i < o.size_; ++i) {
-        ::new (RawVoid(dst + i)) T(std::move(src[i]));
-        src[i].~T();
-      }
-      size_ = o.size_;
-      o.size_ = 0;
-    }
+    MoveFrom(o);
     return *this;
   }
 
@@ -458,6 +161,27 @@ class InlineVec {
   }
 
  private:
+  // Destination must be empty and own no heap allocation.
+  void MoveFrom(InlineVec& o) noexcept {
+    if (o.heap_) {
+      heap_ = o.heap_;
+      size_ = o.size_;
+      cap_ = o.cap_;
+      o.heap_ = nullptr;
+      o.size_ = 0;
+      o.cap_ = N;
+    } else {
+      T* dst = InlineData();
+      T* src = o.InlineData();
+      for (size_t i = 0; i < o.size_; ++i) {
+        ::new (RawVoid(dst + i)) T(std::move(src[i]));
+        src[i].~T();
+      }
+      size_ = o.size_;
+      o.size_ = 0;
+    }
+  }
+
   static void* RawVoid(T* p) noexcept { return reinterpret_cast<void*>(p); }
   T* InlineData() noexcept { return std::launder(reinterpret_cast<T*>(inline_buf_)); }
   const T* InlineData() const noexcept { return std::launder(reinterpret_cast<const T*>(inline_buf_)); }
@@ -745,11 +469,6 @@ struct LimiterLimits {
 };
 
 }  // namespace gemini_ratelimit
-
-namespace gemini {
-template <typename T>
-struct IsTriviallyRelocatable<::gemini_ratelimit::CompactVec<T>> : std::true_type {};
-}  // namespace gemini
 
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_ratelimit::RuleConfig);
 GEMINI_TRIVIALLY_RELOCATABLE(::gemini_ratelimit::Rule);

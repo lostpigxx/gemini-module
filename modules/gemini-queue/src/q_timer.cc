@@ -202,15 +202,22 @@ bool IsQueueSlotImporting(std::string_view key) {
          g_importing_slots[static_cast<size_t>(slot)] > 0;
 }
 
-void MarkQueueSlotsImporting(const ValkeyModuleSlotRange* ranges, uint32_t count) {
-  if (!ranges) return;
+template <typename Visit>
+static void ForEachQueueSlot(const ValkeyModuleSlotRange* ranges, uint32_t count, Visit visit) {
   for (uint32_t i = 0; i < count; ++i) {
     int lo = std::max(0, ranges[i].start);
     int hi = std::min(static_cast<int>(g_importing_slots.size()) - 1, ranges[i].end);
     for (int s = lo; s <= hi; ++s) {
-      if (g_importing_slots[static_cast<size_t>(s)]++ == 0) ++g_importing_slot_count;
+      visit(s);
     }
   }
+}
+
+void MarkQueueSlotsImporting(const ValkeyModuleSlotRange* ranges, uint32_t count) {
+  if (!ranges) return;
+  ForEachQueueSlot(ranges, count, [](int s) {
+    if (g_importing_slots[static_cast<size_t>(s)]++ == 0) ++g_importing_slot_count;
+  });
 }
 
 void UnmarkQueueSlotsImporting(ValkeyModuleCtx* ctx, const ValkeyModuleSlotRange* ranges, uint32_t count,
@@ -235,20 +242,12 @@ void UnmarkQueueSlotsImporting(ValkeyModuleCtx* ctx, const ValkeyModuleSlotRange
     }
     g_deferred_import_queues.clear();
   } else {
-    for (uint32_t i = 0; i < count; ++i) {
-      int lo = std::max(0, ranges[i].start);
-      int hi = std::min(static_cast<int>(g_importing_slots.size()) - 1, ranges[i].end);
-      for (int s = lo; s <= hi; ++s) {
-        auto& ref = g_importing_slots[static_cast<size_t>(s)];
-        if (ref > 0) {
-          --ref;
-          if (ref == 0) {
-            if (g_importing_slot_count > 0) --g_importing_slot_count;
-            drain_slot(s);
-          }
-        }
-      }
-    }
+    ForEachQueueSlot(ranges, count, [&](int s) {
+      auto& ref = g_importing_slots[static_cast<size_t>(s)];
+      if (ref == 0 || --ref != 0) return;
+      if (g_importing_slot_count > 0) --g_importing_slot_count;
+      drain_slot(s);
+    });
   }
 
   if (completed && ctx && !to_track.empty()) {

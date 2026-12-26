@@ -140,6 +140,17 @@ class TextIndex {
   void CompactExtraPosPool();
   void CompactDocTerms();
 
+  using TermCursor = gemini_search::PostingList<Posting>::Cursor;
+  struct ScoredCursor {
+    TermCursor cursor;
+    double idf;
+  };
+  std::vector<TermCursor> MatchingCursors(const std::string& term, bool use_stem, const std::string& language,
+                                          size_t min_stem_len) const;
+  std::vector<ScoredCursor> ScoringCursors(const std::string& term, bool use_stem, const std::string& language,
+                                           size_t min_stem_len, const GlobalBm25Stats* stats) const;
+  double LengthFactor(const GlobalBm25Stats* stats) const;
+  bool ScoreTerm(std::vector<ScoredCursor>& lists, uint32_t did, double dl_factor, double& score) const;
   const gemini_search::PostingList<Posting>* FindPostings(const std::string& term) const {
     auto it = term_str_to_id_.find(term);
     if (it == term_str_to_id_.end()) return nullptr;

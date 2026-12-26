@@ -137,6 +137,18 @@ class QuotaLimiter {
     }
   };
 
+  struct LeasePosition {
+    int small_idx = -1;
+    LeaseMap::iterator map_it;
+  };
+  const LeaseRecord* LookupActiveLease(std::string_view lease_id, int64_t now_ms, LeasePosition& pos,
+                                       SettleResult* out);
+  LeaseRecord TakeLease(LeasePosition pos, int64_t now_ms, SettleResult* out);
+  void InsertLease(LeaseRecord&& rec);
+  RlErr CheckAcquire(const RuleCostView* costs, size_t num_costs, std::string_view lease_id, int64_t lease_ttl_ms,
+                     int64_t now_ms, bool dry_run, const LimiterLimits& limits, int* indices, int64_t& ttl) const;
+  RlErr EvaluateCosts(const RuleCostView* costs, size_t num_costs, const int* indices, int64_t now_ms,
+                      RuleState* next_states, AcquireResult* out) const;
   int FindRuleIndex(std::string_view name) const;
   int FindSmallLeaseIndex(std::string_view lease_id) const;
   bool HasActiveReservation(std::string_view rule_name, int64_t now_ms) const;
