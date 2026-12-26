@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Graph PPR, subgraph, and edge storage optimization
+
+- `gemini-graph`: Added a Hybrid Sparse-Push to Transposed Dense-Pull transition with a mutation-invalidated `PprPullCsr` cache and fused L1 convergence tracking in `ComputePPR`, upgraded `ExtractSubgraph`'s `FlatIdSet` to a 256-slot stack-inline hash set, and shrank `EdgeRecord` from 80 B to a single 64 B cache line via lazy `LazyPropVec` edge property allocation (with active defrag support).
+
 ### Search shard reads (Phase 89)
 
 - FT.SEARCH, FT.HYBRID and FT.AGGREGATE now share slot ownership and index readiness checks. Migration tests verify that all three report pending SKIPINITIALSCAN membership on local and remote shards and resume serving results after synchronization.

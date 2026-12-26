@@ -13,6 +13,61 @@ bool IsValidWeight(double w) noexcept { return std::isfinite(w) && w >= 0.0; }
 
 }  // namespace
 
+Graph::Graph(Graph&& other) noexcept
+    : symbols_(std::move(other.symbols_)),
+      ext_to_id_(std::move(other.ext_to_id_)),
+      nodes_(std::move(other.nodes_)),
+      free_nodes_(std::move(other.free_nodes_)),
+      edges_(std::move(other.edges_)),
+      sparse_edges_(std::move(other.sparse_edges_)),
+      free_edges_(std::move(other.free_edges_)),
+      free_ranges_(std::move(other.free_ranges_)),
+      label_index_(std::move(other.label_index_)),
+      edge_type_counts_(std::move(other.edge_type_counts_)),
+      node_count_(other.node_count_),
+      edge_count_(other.edge_count_),
+      active_edge_count_(other.active_edge_count_),
+      expired_edge_count_(other.expired_edge_count_),
+      non_unit_weight_edges_(other.non_unit_weight_edges_),
+      ppr_cache_(std::exchange(other.ppr_cache_, nullptr)) {}
+
+Graph& Graph::operator=(Graph&& other) noexcept {
+  if (this != &other) {
+    InvalidatePprCache();
+    symbols_ = std::move(other.symbols_);
+    ext_to_id_ = std::move(other.ext_to_id_);
+    nodes_ = std::move(other.nodes_);
+    free_nodes_ = std::move(other.free_nodes_);
+    edges_ = std::move(other.edges_);
+    sparse_edges_ = std::move(other.sparse_edges_);
+    free_edges_ = std::move(other.free_edges_);
+    free_ranges_ = std::move(other.free_ranges_);
+    label_index_ = std::move(other.label_index_);
+    edge_type_counts_ = std::move(other.edge_type_counts_);
+    node_count_ = other.node_count_;
+    edge_count_ = other.edge_count_;
+    active_edge_count_ = other.active_edge_count_;
+    expired_edge_count_ = other.expired_edge_count_;
+    non_unit_weight_edges_ = other.non_unit_weight_edges_;
+    ppr_cache_ = std::exchange(other.ppr_cache_, nullptr);
+  }
+  return *this;
+}
+
+void Graph::InstallPprCache(PprPullCsr* csr) const noexcept {
+  if (ppr_cache_ == csr) return;
+  InvalidatePprCache();
+  ppr_cache_ = csr;
+}
+
+void Graph::InvalidatePprCache() const noexcept {
+  if (ppr_cache_) {
+    ppr_cache_->~PprPullCsr();
+    RMFree(ppr_cache_);
+    ppr_cache_ = nullptr;
+  }
+}
+
 void Graph::AddLabelToIndex(SymId label, NodeId id) {
   auto& vec = label_index_[label];
   auto it = std::lower_bound(vec.begin(), vec.end(), id);
@@ -73,6 +128,18 @@ bool Graph::MergeProps(RmVector<PropEntry>* target,
   return changed;
 }
 
+bool Graph::MergeLazyProps(LazyPropVec* target,
+                           const std::vector<std::pair<std::string_view, PropValue>>& incoming, bool replace_all) {
+  if (incoming.empty()) {
+    if (!replace_all || target->empty()) return false;
+    target->Reset();
+    return true;
+  }
+  bool changed = MergeProps(target->Ensure(), incoming, replace_all);
+  target->CompactIfEmpty();
+  return changed;
+}
+
 NodeId Graph::EnsureNode(std::string_view ext_id) {
   auto it = ext_to_id_.find(ext_id);
   if (it != ext_to_id_.end()) {
@@ -92,6 +159,7 @@ NodeId Graph::EnsureNode(std::string_view ext_id) {
   nr.ext_id.assign(ext_id.data(), ext_id.size());
   ext_to_id_.emplace(nr.ext_id, id);
   ++node_count_;
+  InvalidatePprCache();
   return id;
 }
 
@@ -268,7 +336,7 @@ bool Graph::DelNode(std::string_view ext_id) {
       DecrementEdgeTypeCount(er.type_id);
       UnlinkSupersededLinks(e.edge_id);
       er.alive = false;
-      RmVector<PropEntry>().swap(er.props);
+      er.props.Reset();
       PushFreeEdge(e.edge_id);
       --edge_count_;
     }
@@ -281,6 +349,7 @@ bool Graph::DelNode(std::string_view ext_id) {
   std::swap(nr, empty);
   free_nodes_.push_back(id);
   --node_count_;
+  InvalidatePprCache();
   return true;
 }
 
@@ -370,7 +439,7 @@ GraphErr Graph::AddEdge(std::string_view src_ext, std::string_view dst_ext, std:
   er.temporal = opts.temporal;
   er.superseded_by = kInvalidEdgeId;
   if (!opts.props.empty()) {
-    MergeProps(&er.props, opts.props, false);
+    MergeLazyProps(&er.props, opts.props, false);
   }
 
   uint32_t flags = er.temporal.IsCurrent() ? 0u : kAdjFlagExpired;
@@ -385,6 +454,7 @@ GraphErr Graph::AddEdge(std::string_view src_ext, std::string_view dst_ext, std:
   }
   if (er.weight != 1.0) ++non_unit_weight_edges_;
   ++edge_type_counts_[type_id];
+  InvalidatePprCache();
 
   if (edge_id_out) *edge_id_out = eid;
   return GraphErr::kOk;
@@ -444,8 +514,9 @@ GraphErr Graph::SetEdge(EdgeId id, const EdgeUpdateOptions& opts, bool* modified
     er.weight = *opts.weight;
     if (er.weight != 1.0) ++non_unit_weight_edges_;
   }
+  InvalidatePprCache();
   if (!opts.props.empty() || opts.replace_props) {
-    changed |= MergeProps(&er.props, opts.props, opts.replace_props);
+    changed |= MergeLazyProps(&er.props, opts.props, opts.replace_props);
   }
   if (modified_out) *modified_out = changed;
   return GraphErr::kOk;
@@ -468,9 +539,10 @@ bool Graph::DelEdge(EdgeId id) {
   UnlinkSupersededLinks(id);
 
   er.alive = false;
-  RmVector<PropEntry>().swap(er.props);
+  er.props.Reset();
   PushFreeEdge(id);
   --edge_count_;
+  InvalidatePprCache();
   return true;
 }
 
@@ -525,6 +597,7 @@ GraphErr Graph::SupersedeEdge(EdgeId old_id, std::string_view new_src_ext, std::
   ++expired_edge_count_;
   UpdateAdjExpiredFlag(&nodes_[old_er.src].out_edges, old_id, true);
   UpdateAdjExpiredFlag(&nodes_[old_er.dst].in_edges, old_id, true);
+  InvalidatePprCache();
 
   if (new_edge_id_out) *new_edge_id_out = new_id;
   return GraphErr::kOk;
@@ -564,6 +637,7 @@ void Graph::Clear() noexcept {
   active_edge_count_ = 0;
   expired_edge_count_ = 0;
   non_unit_weight_edges_ = 0;
+  InvalidatePprCache();
 }
 
 void Graph::RestoreBegin(uint32_t num_symbols, uint32_t num_nodes) {
@@ -617,7 +691,7 @@ GraphErr Graph::RestoreEdge(EdgeId edge_id, NodeId src, NodeId dst, SymId type_i
   er.weight = weight;
   er.temporal = temporal;
   er.superseded_by = superseded_by;
-  er.props = std::move(props);
+  er.props.Assign(std::move(props));
 
   uint32_t flags = er.temporal.IsCurrent() ? 0u : kAdjFlagExpired;
   nodes_[src].out_edges.push_back(AdjEntry{dst, edge_id, type_id, flags});
@@ -684,7 +758,6 @@ size_t Graph::MemoryUsage() const noexcept {
   total += sparse_edges_.HeapBytes();
   ForEachEdge([&](EdgeId, const EdgeRecord& er) {
     total += er.props.HeapBytes();
-    for (const auto& p : er.props) total += p.value.HeapBytes();
   });
   total += label_index_.HeapBytes();
   for (const auto& [k, v] : label_index_) {
@@ -692,6 +765,7 @@ size_t Graph::MemoryUsage() const noexcept {
     total += v.HeapBytes();
   }
   total += edge_type_counts_.HeapBytes();
+  if (ppr_cache_) total += ppr_cache_->MemoryUsage();
   return total;
 }
 
@@ -713,6 +787,11 @@ bool Graph::DefragStep(DefragAllocFn fn, DefragShouldStopFn should_stop, void* c
     label_index_.Defrag(fn, ctx);
     edge_type_counts_.Defrag(fn, ctx);
     sparse_edges_.Defrag(fn, ctx);
+    if (ppr_cache_) {
+      ppr_cache_->Defrag(fn, ctx);
+      void* moved = fn(ctx, ppr_cache_);
+      if (moved) ppr_cache_ = static_cast<PprPullCsr*>(moved);
+    }
     phase = 1;
     idx = 0;
     if (should_stop && should_stop(ctx)) {
@@ -837,7 +916,7 @@ Graph* Graph::Clone() const {
   }
   ForEachEdge([&](EdgeId i, const EdgeRecord& er) {
     copy->RestoreEdge(i, node_remap[er.src], node_remap[er.dst], map[er.type_id], er.weight, er.temporal,
-                      er.superseded_by, remap_props(er.props));
+                      er.superseded_by, remap_props(er.props.View()));
   });
   copy->FinalizeRestore();
   return copy;

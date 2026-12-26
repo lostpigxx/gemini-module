@@ -194,7 +194,7 @@ void EncodeGraph(const Graph& g, std::string* out) {
       sup = kInvalidEdgeId;
     }
     w.WriteU32(sup);
-    AppendProps(&w, er.props, symbols);
+    AppendProps(&w, er.props.View(), symbols);
   });
 }
 
