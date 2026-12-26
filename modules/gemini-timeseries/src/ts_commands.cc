@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -244,10 +245,41 @@ bool IsResp3(ValkeyModuleCtx* ctx) {
   return (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_RESP3) != 0;
 }
 
-void ReplyWithSample(ValkeyModuleCtx* ctx, const Sample& s) {
+void ReplyWithSampleValue(ValkeyModuleCtx* ctx, double val, bool is_resp3) {
+  if (is_resp3) {
+    ValkeyModule_ReplyWithDouble(ctx, val);
+    return;
+  }
+  if (std::isnan(val)) {
+    ValkeyModule_ReplyWithSimpleString(ctx, "nan");
+    return;
+  }
+  if (std::isinf(val)) {
+    ValkeyModule_ReplyWithSimpleString(ctx, std::signbit(val) ? "-inf" : "inf");
+    return;
+  }
+  if (val == 0.0) {
+    ValkeyModule_ReplyWithSimpleString(ctx, std::signbit(val) ? "-0" : "0");
+    return;
+  }
+  char buf[32];
+  auto res = std::to_chars(buf, buf + sizeof(buf) - 1, val);
+  if (res.ec == std::errc{}) {
+    *res.ptr = '\0';
+    ValkeyModule_ReplyWithSimpleString(ctx, buf);
+  } else {
+    ValkeyModule_ReplyWithDouble(ctx, val);
+  }
+}
+
+void ReplyWithSample(ValkeyModuleCtx* ctx, const Sample& s, bool is_resp3) {
   ValkeyModule_ReplyWithArray(ctx, 2);
   ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(s.ts));
-  ValkeyModule_ReplyWithDouble(ctx, s.val);
+  ReplyWithSampleValue(ctx, s.val, is_resp3);
+}
+
+void ReplyWithSample(ValkeyModuleCtx* ctx, const Sample& s) {
+  ReplyWithSample(ctx, s, IsResp3(ctx));
 }
 
 void ReplyWithLabels(ValkeyModuleCtx* ctx, const std::vector<Label>& labels, bool with_labels,
@@ -1235,13 +1267,13 @@ void ReplyMrangeEntry(ValkeyModuleCtx* ctx, const std::string& key, const std::v
       ValkeyModule_ReplyWithMap(ctx, 0);
     }
     ValkeyModule_ReplyWithArray(ctx, static_cast<long>(samples.size()));
-    for (const auto& s : samples) ReplyWithSample(ctx, s);
+    for (const auto& s : samples) ReplyWithSample(ctx, s, true);
   } else {
     ValkeyModule_ReplyWithArray(ctx, 3);
     ValkeyModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
     ReplyWithLabels(ctx, labels, with_labels, selected_labels, false);
     ValkeyModule_ReplyWithArray(ctx, static_cast<long>(samples.size()));
-    for (const auto& s : samples) ReplyWithSample(ctx, s);
+    for (const auto& s : samples) ReplyWithSample(ctx, s, false);
   }
 }
 
@@ -1263,7 +1295,7 @@ void ReplyMrangeGroupEntryResp3(ValkeyModuleCtx* ctx, const std::string& gkey, c
     ValkeyModule_ReplyWithStringBuffer(ctx, src.data(), src.size());
   }
   ValkeyModule_ReplyWithArray(ctx, static_cast<long>(samples.size()));
-  for (const auto& s : samples) ReplyWithSample(ctx, s);
+  for (const auto& s : samples) ReplyWithSample(ctx, s, true);
 }
 
 // ============================================================================
@@ -1293,14 +1325,15 @@ int TsRangeCommonCmd(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc, 
     latest_ptr = &latest_comp;
   }
 
+  const bool is_resp3 = IsResp3(ctx);
+  GetTsMetrics().ranges_executed.fetch_add(1, std::memory_order_relaxed);
   std::vector<Sample> samples;
   ExecuteRangeQuery(*ts, opts, latest_ptr, &samples);
   ValkeyModule_CloseKey(key);
 
-  GetTsMetrics().ranges_executed.fetch_add(1, std::memory_order_relaxed);
   ValkeyModule_ReplyWithArray(ctx, static_cast<long>(samples.size()));
   for (const auto& s : samples) {
-    ReplyWithSample(ctx, s);
+    ReplyWithSample(ctx, s, is_resp3);
   }
   return VALKEYMODULE_OK;
 }
