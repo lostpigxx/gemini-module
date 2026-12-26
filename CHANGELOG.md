@@ -8,7 +8,7 @@ All notable changes to `gemini-module` are documented in this file.
 
 ### CI and releases
 
-- Added shared AI development guidelines and a maintainability check for C++ and Rust. CI compares function size, complexity, repeated blocks and private header dependencies against the target branch. Search integration tests now verify numeric filter boundaries on both synchronous and asynchronous paths.
+- Added shared AI development guidelines and a maintainability check for C++ and Rust. CI warns about function length and blocks regressions in complexity, duplicate code and private header dependencies relative to the target branch. Search integration tests now verify numeric filter boundaries on both synchronous and asynchronous paths.
 - GitHub Actions now tests and packages Linux x86_64 and ARM64 only. Future releases will no longer include a macOS ARM64 archive.
 - Enabled `ENABLE_STDLIB_HARDENING=ON` across all GTest CI jobs (Normal, ASan/UBSan, TSan, ARM64 Release, and AVX2) together with `ci/check_stdlib_hardening_cmake.sh`, added an incremental `.clang-format` + `.clang-tidy` CI gate (`ci/check_static_analysis.sh`), and expanded Clang `libFuzzer` targets plus committed seed corpora and corpus regression (`ci/run_fuzzers.sh`) from 2 modules to all 9 modules (11 fuzzer targets total).
 - Fixed a `gemini-ratelimit` `QuotaLimiter::RestoreState` invariant gap discovered by `ratelimit_codec_fuzzer`, rejecting snapshots/chunks whose concurrency `active_slots` disagree with leased reservations, whose lease entries reference missing/mismatched/duplicate rules, whose lease `seq` is zero/duplicate/`>= next_seq`, or whose initialized token-bucket balance is out of bounds.

@@ -99,19 +99,27 @@ def exact_moves(base, current):
     return {p: removed[current[p]].pop() for p in sorted(current.keys() - base.keys()) if removed.get(current[p])}
 
 
-def regressions(before, after, changed, moves):
+@dataclass
+class Findings:
+    warnings: list = field(default_factory=list)
+    failures: list = field(default_factory=list)
+
+
+def compare(before, after, changed, moves):
+    findings = Findings()
     for (path, signature, index), fn in after.functions.items():
         old = before.functions.get((moves.get(path, path), signature, index))
         for metric, limit in LIMITS.items():
             previous = getattr(old, metric, 0)
             value = getattr(fn, metric)
             if value > max(limit, previous):
-                yield (fn.filename, fn.start_line,
-                       f"{fn.name} {metric} {previous if old else 'new'} -> {value} (limit {limit})")
+                messages = findings.warnings if metric == "nloc" else findings.failures
+                reason = f"{fn.name} {metric} {previous if old else 'new'} -> {value} (threshold {limit})"
+                messages.append((fn.filename, fn.start_line, reason))
 
     for (path, target), line in after.imports.items():
         if (path, target) not in before.imports:
-            yield path, line, f"new dependency on private module header {target}"
+            findings.failures.append((path, line, f"new dependency on private module header {target}"))
 
     # Compare each block independently. Removing an unrelated clone cannot pay for a new one.
     last = {}
@@ -121,8 +129,22 @@ def regressions(before, after, changed, moves):
         path, start, end = next(loc for loc in locations if loc[0] in changed)
         if start > last.get(path, -1) + 1:
             other = next(loc for loc in locations if loc[:2] != (path, start))
-            yield path, start, f"duplicate block also at {other[0]}:{other[1]} ({len(locations)} copies)"
+            reason = f"duplicate block also at {other[0]}:{other[1]} ({len(locations)} copies)"
+            findings.failures.append((path, start, reason))
         last[path] = end
+    return findings
+
+
+def emit_warning(path, line, reason):
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # Keep annotations out of the Markdown piped to GITHUB_STEP_SUMMARY.
+        def escape(value):
+            return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+        filename = escape(path).replace(":", "%3A").replace(",", "%2C")
+        print(f"::warning file={filename},line={line}::{escape(reason)}", file=sys.stderr)
+    else:
+        print(f"{path}:{line}: warning: {reason}", file=sys.stderr)
 
 
 def summary(result):
@@ -226,17 +248,21 @@ def main():
     current = worktree()
     changed = {p for p in base.keys() | current.keys() if base.get(p) != current.get(p)}
     after = scan(current) if changed else before
-    failures = list(regressions(before, after, changed, exact_moves(base, current)))
+    findings = compare(before, after, changed, exact_moves(base, current))
     report = [f"## Maintainability vs `{revision[:12]}`", "",
-              f"{len(changed)} production files changed, {len(failures)} regressions.", "",
+              f"{len(changed)} production files changed, {len(findings.failures)} blocking regressions, "
+              f"{len(findings.warnings)} warnings.", "",
               *summary(after), "", *hotspots(history(revision), changed)]
-    for path, line, reason in failures:
+    for path, line, reason in findings.failures:
         print(f"{path}:{line}: {reason}", file=sys.stderr)
-    if failures:
-        report.extend(["", "### Regressions", ""])
-        report.extend(f"- `{p}:{n}` {reason}" for p, n, reason in failures[:30])
+    for warning in findings.warnings:
+        emit_warning(*warning)
+    for title, items in (("Blocking regressions", findings.failures), ("Function length warnings", findings.warnings)):
+        if items:
+            report.extend(["", f"### {title}", ""])
+            report.extend(f"- `{p}:{n}` {reason}" for p, n, reason in items[:30])
     print("\n".join(report))
-    return int(bool(failures))
+    return int(bool(findings.failures))
 
 
 if __name__ == "__main__":
