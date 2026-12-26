@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -664,4 +665,82 @@ TEST(FlatVectorIndexTest, PqFp16RerankIpScoreContinuityAndRemoveDuringTraining) 
   EXPECT_NEAR(Float16ToFloat32(Float32ToFloat16(0.99999f)), 1.0f, 1e-4f);
   EXPECT_NEAR(Float16ToFloat32(Float32ToFloat16(-0.49999f)), -0.5f, 1e-4f);
   EXPECT_TRUE(std::isinf(Float16ToFloat32(Float32ToFloat16(65535.0f))));
+}
+
+TEST(FlatVectorIndexTest, Pq4MatchesFilteredAndRangeScores) {
+  FlatVectorIndex idx(2, DistanceMetric::kL2, VectorQuantization::kPq, VectorRerankType::kNone, 4, 2, 4, 16, false);
+  std::vector<std::string> ids;
+  const auto add = [&](float x, float y) {
+    ids.push_back("d:" + std::to_string(ids.size()));
+    float v[] = {x, y};
+    idx.Add(ids.back(), v);
+  };
+  add(0, 46);
+  add(44, 44);
+  add(100, 0);
+  for (int i = 101; i <= 112; ++i) add(i, i);
+  add(1000, 1000);
+  ASSERT_EQ(idx.PqTrainingState(), gemini_search::PqState::kTrained);
+  float q[] = {0, 0};
+  auto filtered = idx.KnnQueryFiltered(q, 2, ids);
+  ASSERT_EQ(filtered.size(), 2u);
+  EXPECT_FLOAT_EQ(filtered[0].score, 2116);
+  EXPECT_FLOAT_EQ(filtered[1].score, 3872);
+  for (size_t k : {1, 2}) {
+    auto hits = idx.KnnQuery(q, k);
+    ASSERT_EQ(hits.size(), k);
+    for (size_t i = 0; i < k; ++i) {
+      EXPECT_EQ(hits[i].doc_id, filtered[i].doc_id);
+      EXPECT_FLOAT_EQ(hits[i].score, filtered[i].score);
+    }
+  }
+  EXPECT_TRUE(idx.RangeQuery(q, 2115).empty());
+  auto range = idx.RangeQuery(q, 2116);
+  ASSERT_EQ(range.size(), 1u);
+  EXPECT_EQ(range[0].doc_id, filtered[0].doc_id);
+  EXPECT_FLOAT_EQ(range[0].score, filtered[0].score);
+}
+
+TEST(FlatVectorIndexTest, PqBreaksTiesByIdBeforeCandidateCutoff) {
+  for (auto rerank : {VectorRerankType::kNone, VectorRerankType::kFp16, VectorRerankType::kSq8}) {
+    FlatVectorIndex idx(1, DistanceMetric::kL2, VectorQuantization::kPq, rerank, 1, 1, 4, 16, false);
+    float q[] = {0};
+    for (int i = 15; i >= 0; --i) {
+      float val = i == 14 ? 0 : static_cast<float>(i);
+      idx.Add("d:" + std::to_string(i), &val);
+    }
+    for (const auto& hits : {idx.KnnQuery(q, 1), idx.KnnQueryFiltered(q, 1, {"d:14", "d:0"})}) {
+      ASSERT_EQ(hits.size(), 1u);
+      EXPECT_EQ(hits.front().doc_id, "d:0");
+    }
+  }
+}
+
+TEST(FlatVectorIndexTest, Pq4FastScanPruningMatchesFloatAdcIncludingTailAndRerank) {
+  constexpr size_t dim = 32;
+  std::mt19937 rng(31);
+  std::normal_distribution<float> random;
+  std::vector<float> v(dim);
+  for (auto metric : {DistanceMetric::kL2, DistanceMetric::kIP, DistanceMetric::kCosine}) {
+    for (auto rerank : {VectorRerankType::kNone, VectorRerankType::kFp16}) {
+      FlatVectorIndex idx(dim, metric, VectorQuantization::kPq, rerank, 2, 8, 4, 32, true);
+      std::vector<std::string> ids;
+      for (size_t i = 0; i < 131; ++i) {
+        for (float& x : v) x = i == 0 ? 0 : random(rng);
+        ids.push_back(std::to_string(i));
+        idx.Add(ids.back(), v.data());
+      }
+      for (int q = 0; q < 16; ++q) {
+        for (float& x : v) x = q == 0 ? 0 : random(rng);
+        auto brute = idx.KnnQueryFiltered(v.data(), 10, ids);
+        auto fast = idx.KnnQuery(v.data(), 10);
+        ASSERT_EQ(fast.size(), 10u);
+        ASSERT_EQ(brute.size(), fast.size());
+        for (size_t i = 0; i < fast.size(); ++i) {
+          EXPECT_EQ(fast[i].doc_id, brute[i].doc_id);
+          EXPECT_EQ(fast[i].score, brute[i].score);
+        }
+      }
+    }
+  }
 }

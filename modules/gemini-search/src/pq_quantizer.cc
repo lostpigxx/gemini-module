@@ -804,6 +804,8 @@ void PqCodebook::BuildPq4QuantizedLut(PqQueryLut& out) const {
   std::vector<float> row_mins(m_cnt, 0.0f);
   float max_span = 0.0f;
   float total_bias = 0.0f;
+  double magnitude = 0.0;
+  out.qlut_error = std::numeric_limits<float>::infinity();
   for (size_t m = 0; m < m_cnt; ++m) {
     const float* row = out.lut.data() + m * 16;
     if (!std::isfinite(row[0])) {
@@ -823,6 +825,7 @@ void PqCodebook::BuildPq4QuantizedLut(PqQueryLut& out) const {
       if (row[k] < mn) mn = row[k];
       if (row[k] > mx) mx = row[k];
     }
+    magnitude += std::max(std::abs(mn), std::abs(mx));
     row_mins[m] = mn;
     total_bias += mn;
     const float span = mx - mn;
@@ -841,6 +844,13 @@ void PqCodebook::BuildPq4QuantizedLut(PqQueryLut& out) const {
     return;
   }
   out.qlut_scale = max_span / 255.0f;
+  // Each rounded byte loses at most half a step. Include a conservative
+  // margin for the rounded scale and the two differently ordered float sums.
+  // If this overflows, the scan simply evaluates all candidates using ADC.
+  const double rounding = 4.0 * std::numeric_limits<float>::epsilon() * (m_cnt + 4) * magnitude;
+  if (magnitude < std::numeric_limits<float>::max() / 4) {
+    out.qlut_error = static_cast<float>(0.501 * m_cnt * out.qlut_scale + rounding);
+  }
   const float inv_scale = 255.0f / max_span;
   for (size_t m = 0; m < m_cnt; ++m) {
     const float* row = out.lut.data() + m * 16;

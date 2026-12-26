@@ -1167,3 +1167,25 @@ TEST(HnswIndexTest, PqGraphV3EdgeCasesCodebookPreservationAndTrainingCompact) {
   ASSERT_EQ(ip_trained.size(), 1u);
   EXPECT_NEAR(ip_trained[0].score, expected_ip, 5e-2f);
 }
+
+TEST(HnswIndexTest, PqRangeUsesSameRerankDistanceAsKnn) {
+  for (auto rerank : {VectorRerankType::kFp16, VectorRerankType::kSq8}) {
+    FlatVectorIndex flat(1, DistanceMetric::kL2, VectorQuantization::kPq, rerank, 4, 1, 4, 16, false);
+    HnswIndex hnsw(1, DistanceMetric::kL2, 8, 40, VectorQuantization::kPq, rerank, 4, 1, 4, 16, false);
+    for (VectorIndexBase* index : std::vector<VectorIndexBase*>{&flat, &hnsw}) {
+      for (int i = 0; i < 16; ++i) {
+        float value = i;
+        index->Add(std::to_string(i), &value);
+      }
+      float query = 50;
+      index->Add("new", &query);
+      const auto knn = index->KnnQuery(&query, 1);
+      ASSERT_EQ(knn.size(), 1u);
+      ASSERT_EQ(knn[0].doc_id, "new");
+      const auto range = index->RangeQuery(&query, knn[0].score);
+      ASSERT_EQ(range.size(), 1u);
+      EXPECT_EQ(range[0].doc_id, knn[0].doc_id);
+      EXPECT_EQ(range[0].score, knn[0].score);
+    }
+  }
+}

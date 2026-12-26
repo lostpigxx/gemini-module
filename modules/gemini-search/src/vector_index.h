@@ -169,10 +169,9 @@ class FlatVectorIndex : public VectorIndexBase {
   void MoveRerankSlot(size_t dst, size_t src);
   void PopRerankSlot(size_t new_size);
   std::vector<std::pair<std::string, size_t>> CollectLiveDocSlots() const;
-  std::vector<KnnResult> KnnQueryPq(const float* query, size_t k, size_t oversample) const;
+  std::vector<KnnResult> KnnQueryPq(const float* query, size_t k, size_t oversample,
+                                    const std::vector<std::string>* candidates = nullptr) const;
   std::vector<KnnResult> KnnQueryCoarseRerank(const float* query, size_t k, size_t oversample) const;
-  std::vector<KnnResult> KnnQueryFilteredPq(const float* query, size_t k,
-                                            const std::vector<std::string>& candidates) const;
   std::vector<KnnResult> RangeQueryPq(const float* query, float radius) const;
 
  public:

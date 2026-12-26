@@ -974,7 +974,8 @@ std::vector<KnnResult> HnswIndex::RangeQuery(const float* query,
   }
   gemini_search::PqQueryLut qpq_buf;
   const gemini_search::PqQueryLut* qpq = nullptr;
-  if (quantization_ == VectorQuantization::kPq && pq_storage_.IsTrained()) {
+  const bool rerank_pq = IsPq() && ShouldRerankNow();
+  if (IsPq() && !rerank_pq && pq_storage_.IsTrained()) {
     pq_storage_.Codebook().BuildQueryLut(query, qpq_buf);
     qpq = &qpq_buf;
   }
@@ -982,7 +983,7 @@ std::vector<KnnResult> HnswIndex::RangeQuery(const float* query,
   std::vector<KnnResult> results;
   for (uint32_t i = 0; i < alive_.size(); i++) {
     if (!alive_[i]) continue;
-    float score = DistanceTo(query, qbq.ptr, qrq, qpq, i);
+    float score = rerank_pq ? RerankDistanceTo(query, i) : DistanceTo(query, qbq.ptr, qrq, qpq, i);
     if (score <= radius) {
       results.push_back({doc_ids_[i], score});
     }

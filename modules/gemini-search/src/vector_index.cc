@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -1209,101 +1210,109 @@ bool FlatVectorIndex::Remove(const std::string& doc_id) {
   return true;
 }
 
-std::vector<KnnResult> FlatVectorIndex::KnnQueryPq(const float* query, size_t k, size_t oversample) const {
+namespace {
+
+// FastScan can reject a candidate only when its entire score interval lies
+// beyond the current cutoff. The cutoff itself always comes from float ADC.
+bool PqOutsideCutoff(const gemini_search::PqQueryLut& lut, float approx, uint16_t inv_norm, float cutoff) {
+  float error = lut.qlut_error;
+  if (lut.metric == DistanceMetric::kCosine) {
+    error *= Float16ToFloat32(inv_norm);
+    error += 4 * std::numeric_limits<float>::epsilon() * (1 + std::abs(approx));
+  }
+  return std::isfinite(approx) && approx > cutoff + error;
+}
+
+// Visit every unfiltered slot that could enter the heap. On timeout the
+// caller discards the partial results. Warmup, PQ8 and the tail use float ADC.
+template <typename Cutoff, typename Consider>
+bool ScanPqSlots(const gemini_search::PqVectorStorage& storage, const float* query,
+                 const gemini_search::PqQueryLut& lut, Cutoff cutoff, Consider consider) {
+  const size_t total = storage.SlotCount();
+  size_t i = 0;
+  if (lut.nbits == 4 && !lut.qlut.empty()) {
+    float d16[16];
+    for (; i + 16 <= total; i += 16) {
+      if ((i & 1023) == 0 && gemini_search::IsQueryTimedOut()) return false;
+      storage.DistanceBatch16(query, &lut, i, d16);
+      for (size_t v = 0; v < 16; ++v) {
+        if (!PqOutsideCutoff(lut, d16[v], storage.CosInvNormAt(i + v), cutoff())) consider(i + v);
+      }
+    }
+  }
+  for (; i < total; ++i) {
+    if ((i & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return false;
+    consider(i);
+  }
+  return true;
+}
+
+}  // namespace
+
+std::vector<KnnResult> FlatVectorIndex::KnnQueryPq(const float* query, size_t k, size_t oversample,
+                                                   const std::vector<std::string>* candidates) const {
   const size_t total = ids_.size();
   if (total == 0 || k == 0) return {};
 
   gemini_search::PqQueryLut lut;
-  const gemini_search::PqQueryLut* lut_ptr = nullptr;
-  if (pq_storage_.IsTrained()) {
-    pq_storage_.Codebook().BuildQueryLut(query, lut);
-    lut_ptr = &lut;
-  }
-
-  std::vector<std::pair<float, size_t>> scored;
-  scored.reserve(total);
-  size_t idx = 0;
-  const bool use_pq4_fastscan = (lut_ptr && pq_storage_.Params().nbits == 4);
-  if (use_pq4_fastscan) {
-    float d16[16];
-    for (; idx + 16 <= total; idx += 16) {
-      if ((idx & 1023) == 0 && gemini_search::IsQueryTimedOut()) return {};
-      pq_storage_.DistanceBatch16(query, lut_ptr, idx, d16);
-      for (size_t v = 0; v < 16; ++v) scored.emplace_back(d16[v], idx + v);
+  const bool trained = pq_storage_.IsTrained();
+  if (trained) pq_storage_.Codebook().BuildQueryLut(query, lut);
+  const bool rerank = ShouldRerankNow();
+  const size_t os = rerank ? std::max<size_t>(1, oversample ? oversample : bq_oversample_) : 1;
+  const size_t limit = k > total / os ? total : k * os;
+  using Hit = std::pair<float, size_t>;
+  std::vector<Hit> best;
+  best.reserve(std::min(limit, candidates ? candidates->size() : total));
+  const auto better = [&](const Hit& a, const Hit& b) {
+    if (a.first != b.first) return a.first < b.first;
+    return ids_[a.second] < ids_[b.second];
+  };
+  const auto consider = [&](size_t slot) {
+    Hit hit{pq_storage_.DistanceToSlot(query, trained ? &lut : nullptr, slot), slot};
+    if (best.size() == limit) {
+      if (!better(hit, best.front())) return;
+      std::pop_heap(best.begin(), best.end(), better);
+      best.pop_back();
     }
-  }
-  for (; idx < total; ++idx) {
-    if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
-    float d = use_pq4_fastscan ? pq_storage_.Codebook().AdcDistanceQuantizedSingle(*lut_ptr, pq_storage_.CodeAt(idx),
-                                                                                   pq_storage_.CosInvNormAt(idx))
-                               : pq_storage_.DistanceToSlot(query, lut_ptr, idx);
-    scored.emplace_back(d, idx);
-  }
+    best.push_back(hit);
+    std::push_heap(best.begin(), best.end(), better);
+  };
 
-  if (ShouldRerankNow()) {
-    const size_t os = (oversample > 0) ? oversample : bq_oversample_;
-    const size_t cand_k = std::min(total, std::max(k, k * os));
-    std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(cand_k), scored.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-    std::vector<KnnResult> reranked;
-    reranked.reserve(cand_k);
-    for (size_t i = 0; i < cand_k; ++i) {
-      size_t slot = scored[i].second;
-      reranked.push_back({ids_[slot], RerankDistanceAt(query, slot)});
+  if (candidates) {
+    for (size_t i = 0; i < candidates->size(); ++i) {
+      if ((i & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
+      auto it = id_to_idx_.find((*candidates)[i]);
+      if (it != id_to_idx_.end()) consider(it->second);
     }
-    const size_t n = std::min(k, reranked.size());
-    std::partial_sort(reranked.begin(), reranked.begin() + static_cast<ptrdiff_t>(n), reranked.end(),
-                      [](const KnnResult& a, const KnnResult& b) { return a.score < b.score; });
-    reranked.resize(n);
-    return reranked;
+  } else {
+    auto cutoff = [&]() { return best.size() < limit ? std::numeric_limits<float>::infinity() : best.front().first; };
+    if (!ScanPqSlots(pq_storage_, query, lut, cutoff, consider)) return {};
   }
-
-  const size_t n = std::min(k, scored.size());
-  std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(n), scored.end(),
-                    [](const auto& a, const auto& b) { return a.first < b.first; });
+  if (rerank) {
+    for (auto& [score, slot] : best) score = RerankDistanceAt(query, slot);
+  }
+  const size_t n = std::min(k, best.size());
+  std::partial_sort(best.begin(), best.begin() + static_cast<ptrdiff_t>(n), best.end(), better);
   std::vector<KnnResult> results;
   results.reserve(n);
-  for (size_t i = 0; i < n; ++i) {
-    results.push_back({ids_[scored[i].second], scored[i].first});
+  for (size_t pos = 0; pos < n; ++pos) {
+    results.push_back({ids_[best[pos].second], best[pos].first});
   }
-  return results;
-}
-
-std::vector<KnnResult> FlatVectorIndex::KnnQueryFilteredPq(const float* query, size_t k,
-                                                           const std::vector<std::string>& candidates) const {
-  gemini_search::PqQueryLut lut;
-  const gemini_search::PqQueryLut* lut_ptr = nullptr;
-  const bool rerank_now = ShouldRerankNow();
-  if (!rerank_now && pq_storage_.IsTrained()) {
-    pq_storage_.Codebook().BuildQueryLut(query, lut);
-    lut_ptr = &lut;
-  }
-  std::vector<KnnResult> results;
-  results.reserve(candidates.size());
-  for (const auto& doc_id : candidates) {
-    auto it = id_to_idx_.find(doc_id);
-    if (it == id_to_idx_.end()) continue;
-    float d = rerank_now ? RerankDistanceAt(query, it->second) : pq_storage_.DistanceToSlot(query, lut_ptr, it->second);
-    results.push_back({doc_id, d});
-  }
-  const size_t n = std::min(k, results.size());
-  std::partial_sort(results.begin(), results.begin() + static_cast<ptrdiff_t>(n), results.end(),
-                    [](const KnnResult& a, const KnnResult& b) { return a.score < b.score; });
-  results.resize(n);
   return results;
 }
 
 std::vector<KnnResult> FlatVectorIndex::RangeQueryPq(const float* query, float radius) const {
   gemini_search::PqQueryLut lut;
   const gemini_search::PqQueryLut* lut_ptr = nullptr;
-  if (pq_storage_.IsTrained()) {
+  const bool rerank = ShouldRerankNow();
+  if (!rerank && pq_storage_.IsTrained()) {
     pq_storage_.Codebook().BuildQueryLut(query, lut);
     lut_ptr = &lut;
   }
   const size_t total = ids_.size();
   std::vector<KnnResult> results;
   for (size_t idx = 0; idx < total; ++idx) {
-    float score = pq_storage_.DistanceToSlot(query, lut_ptr, idx);
+    float score = rerank ? RerankDistanceAt(query, idx) : pq_storage_.DistanceToSlot(query, lut_ptr, idx);
     if (score <= radius) results.push_back({ids_[idx], score});
   }
   std::sort(results.begin(), results.end(), [](const KnnResult& a, const KnnResult& b) {
@@ -1410,12 +1419,11 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryEf(const float* query, size_t k,
   return results;
 }
 
-std::vector<KnnResult> FlatVectorIndex::KnnQueryFiltered(
-    const float* query, size_t k,
-    const std::vector<std::string>& candidates,
-    size_t /*ef_runtime*/, size_t /*oversample*/) const {
+std::vector<KnnResult> FlatVectorIndex::KnnQueryFiltered(const float* query, size_t k,
+                                                         const std::vector<std::string>& candidates,
+                                                         size_t /*ef_runtime*/, size_t oversample) const {
   if (quantization_ == VectorQuantization::kPq) {
-    return KnnQueryFilteredPq(query, k, candidates);
+    return KnnQueryPq(query, k, oversample, &candidates);
   }
   DistFn dist_fn = GetDistanceFunction(metric_);
   std::vector<KnnResult> results;

@@ -84,6 +84,8 @@ struct PqQueryLut {
   std::vector<uint8_t> qlut;
   float qlut_bias = 0.0f;
   float qlut_scale = 0.0f;
+  // Upper bound on the error in the unnormalized FastScan sum vs float ADC.
+  float qlut_error = 0.0f;
 };
 
 struct PqPreEncodedEntry {
