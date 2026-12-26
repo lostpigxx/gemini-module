@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Async FT.SEARCH replies (Phase 88)
+
+- Share RESP2 and RESP3 reply encoding for asynchronous KNN and regular searches. Keep a shared count-only fast path for synchronous and asynchronous queries. Verify counts, errors, binary and missing payloads, projected fields, scores and sort keys with actual executor submissions.
+
 ### JSON recursive mutations (Phase 87)
 
 - Share location deduplication, descendant pruning and deepest-first ordering across JSON.SET, JSON.MSET, JSON.DEL, JSON.FORGET, JSON.CLEAR and JSON.MERGE. Object merge patches retain nested targets unless a matched array replaces their subtree. Recursive reads still return repeated matches.

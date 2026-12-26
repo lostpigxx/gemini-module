@@ -1183,6 +1183,131 @@ static void SortScorePage(std::vector<ScoredResult>& scored_results, const Searc
   }
 }
 
+// LIMIT 0 0 has no rows to encode, even when score or payload flags are set.
+static int ReplySearchCount(ValkeyModuleCtx* ctx, long long total) {
+  if (IsResp3Client(ctx)) {
+    ValkeyModule_ReplyWithMap(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+    ValkeyModule_ReplyWithLongLong(ctx, total);
+    ValkeyModule_ReplyWithSimpleString(ctx, "results");
+    ValkeyModule_ReplyWithArray(ctx, 0);
+    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+    ValkeyModule_ReplyWithArray(ctx, 0);
+  } else {
+    ValkeyModule_ReplyWithArray(ctx, 1);
+    ValkeyModule_ReplyWithLongLong(ctx, total);
+  }
+  return VALKEYMODULE_OK;
+}
+
+// A worker reports "timeout", while the blocked-client callback uses "timed out".
+// ON_TIMEOUT RETURN sends the same one-element array on both protocols.
+static int ReplyAsyncSearchTimeout(ValkeyModuleCtx* ctx, const char* error) {
+  if (!IsOnTimeoutReturn()) return ValkeyModule_ReplyWithError(ctx, error);
+  ValkeyModule_ReplyWithArray(ctx, 1);
+  ValkeyModule_ReplyWithLongLong(ctx, 0);
+  return VALKEYMODULE_OK;
+}
+
+static int AsyncSearchTimeoutCb(ValkeyModuleCtx* ctx, ValkeyModuleString**, int) {
+  return ReplyAsyncSearchTimeout(ctx, "ERR query timed out");
+}
+
+static void ReplyAsyncScore(ValkeyModuleCtx* ctx, const SearchOptions& opts, double score, bool resp3) {
+  if (resp3) {
+    ValkeyModule_ReplyWithSimpleString(ctx, "score");
+    ValkeyModule_ReplyWithDouble(ctx, score);
+    return;
+  }
+  const auto value = std::to_string(score);
+  if (opts.explainscore) ValkeyModule_ReplyWithArray(ctx, 2);
+  ValkeyModule_ReplyWithCString(ctx, value.c_str());
+  if (opts.explainscore) {
+    const std::string explanation = opts.scorer_name + "(score=" + value + ")";
+    ValkeyModule_ReplyWithArray(ctx, 1);
+    ValkeyModule_ReplyWithCString(ctx, explanation.c_str());
+  }
+}
+
+template <class Row>
+static void ReplyAsyncFields(ValkeyModuleCtx* ctx, const SearchOptions& opts, const Row& row, bool resp3) {
+  if (opts.withpayloads) {
+    if (resp3) ValkeyModule_ReplyWithSimpleString(ctx, "payload");
+    if (row.has_payload) {
+      ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
+    } else {
+      ValkeyModule_ReplyWithNull(ctx);
+    }
+  }
+  if (opts.nocontent) return;
+  const long fields = static_cast<long>(row.fields.size());
+  if (resp3) {
+    ValkeyModule_ReplyWithSimpleString(ctx, "extra_attributes");
+    ValkeyModule_ReplyWithMap(ctx, fields);
+  } else {
+    ValkeyModule_ReplyWithArray(ctx, fields * 2);
+  }
+  for (const auto& [key, value] : row.fields) {
+    ValkeyModule_ReplyWithStringBuffer(ctx, key.data(), key.size());
+    ValkeyModule_ReplyWithStringBuffer(ctx, value.data(), value.size());
+  }
+}
+
+enum class AsyncSearchKind { kKnn, kRegular };
+
+// The callback borrows completed rows from its blocked-client holder. KNN
+// already projects the distance and its explanation into the document fields.
+template <AsyncSearchKind Kind, class Result>
+static int ReplyAsyncSearch(ValkeyModuleCtx* ctx, const Result& result) {
+  if (!result.error.empty()) {
+    if (result.error.find("timeout") != std::string::npos) {
+      return ReplyAsyncSearchTimeout(ctx, result.error.c_str());
+    }
+    return ValkeyModule_ReplyWithError(ctx, result.error.c_str());
+  }
+
+  if (result.count_only) return ReplySearchCount(ctx, result.total_count);
+
+  const auto& opts = result.opts;
+  const bool resp3 = IsResp3Client(ctx);
+  const bool scores = Kind == AsyncSearchKind::kRegular && opts.withscores;
+  const bool sortkeys = Kind == AsyncSearchKind::kRegular && !scores && opts.withsortkeys && opts.has_sortby;
+  const long width = 1 + scores + sortkeys + opts.withpayloads + !opts.nocontent;
+  const auto& rows = result.rows;
+  const long returned = static_cast<long>(rows.size());
+  if (resp3) {
+    ValkeyModule_ReplyWithMap(ctx, 3);
+    ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
+    ValkeyModule_ReplyWithLongLong(ctx, result.total_count);
+    ValkeyModule_ReplyWithSimpleString(ctx, "results");
+    ValkeyModule_ReplyWithArray(ctx, returned);
+  } else {
+    ValkeyModule_ReplyWithArray(ctx, 1 + returned * width);
+    ValkeyModule_ReplyWithLongLong(ctx, result.total_count);
+  }
+
+  for (const auto& row : rows) {
+    if (resp3) {
+      ValkeyModule_ReplyWithMap(ctx, width);
+      ValkeyModule_ReplyWithSimpleString(ctx, "id");
+    }
+    ValkeyModule_ReplyWithStringBuffer(ctx, row.doc_id.data(), row.doc_id.size());
+    if constexpr (Kind == AsyncSearchKind::kRegular) {
+      if (scores) ReplyAsyncScore(ctx, opts, row.score, resp3);
+      if (sortkeys) {
+        if (resp3) ValkeyModule_ReplyWithSimpleString(ctx, "sortkey");
+        ValkeyModule_ReplyWithStringBuffer(ctx, row.sort_key.data(), row.sort_key.size());
+      }
+    }
+    ReplyAsyncFields(ctx, opts, row, resp3);
+  }
+  if (resp3) {
+    ValkeyModule_ReplyWithSimpleString(ctx, "warning");
+    ValkeyModule_ReplyWithArray(ctx, 0);
+  }
+  return VALKEYMODULE_OK;
+}
+
 int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                            int argc) {
   if (argc < 3) return ValkeyModule_WrongArity(ctx);
@@ -1439,92 +1564,7 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
         if (!holder || !(*holder)) {
           return ValkeyModule_ReplyWithError(c, "ERR async query internal error");
         }
-        auto& r = *(*holder);
-        if (!r.error.empty()) {
-          if (IsOnTimeoutReturn() && r.error.find("timeout") != std::string::npos) {
-            ValkeyModule_ReplyWithArray(c, 1);
-            ValkeyModule_ReplyWithLongLong(c, 0);
-            return VALKEYMODULE_OK;
-          }
-          return ValkeyModule_ReplyWithError(c, r.error.c_str());
-        }
-        if (r.count_only) {
-          if (IsResp3Client(c)) {
-            ValkeyModule_ReplyWithMap(c, 3);
-            ValkeyModule_ReplyWithSimpleString(c, "total_results");
-            ValkeyModule_ReplyWithLongLong(c, r.total_count);
-            ValkeyModule_ReplyWithSimpleString(c, "results");
-            ValkeyModule_ReplyWithArray(c, 0);
-            ValkeyModule_ReplyWithSimpleString(c, "warning");
-            ValkeyModule_ReplyWithArray(c, 0);
-          } else {
-            ValkeyModule_ReplyWithArray(c, 1);
-            ValkeyModule_ReplyWithLongLong(c, r.total_count);
-          }
-          return VALKEYMODULE_OK;
-        }
-        long returned = static_cast<long>(r.rows.size());
-        if (IsResp3Client(c)) {
-          ValkeyModule_ReplyWithMap(c, 3);
-          ValkeyModule_ReplyWithSimpleString(c, "total_results");
-          ValkeyModule_ReplyWithLongLong(c, r.total_count);
-          ValkeyModule_ReplyWithSimpleString(c, "results");
-          ValkeyModule_ReplyWithArray(c, returned);
-          for (const auto& row : r.rows) {
-            long doc_pairs = 1 + (r.opts.withpayloads ? 1 : 0) + (r.opts.nocontent ? 0 : 1);
-            ValkeyModule_ReplyWithMap(c, doc_pairs);
-            ValkeyModule_ReplyWithSimpleString(c, "id");
-            ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
-            if (r.opts.withpayloads) {
-              ValkeyModule_ReplyWithSimpleString(c, "payload");
-              if (row.has_payload) {
-                ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
-              } else {
-                ValkeyModule_ReplyWithNull(c);
-              }
-            }
-            if (!r.opts.nocontent) {
-              ValkeyModule_ReplyWithSimpleString(c, "extra_attributes");
-              ValkeyModule_ReplyWithMap(c, static_cast<long>(row.fields.size()));
-              for (const auto& [k, v] : row.fields) {
-                ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
-                ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
-              }
-            }
-          }
-          ValkeyModule_ReplyWithSimpleString(c, "warning");
-          ValkeyModule_ReplyWithArray(c, 0);
-          return VALKEYMODULE_OK;
-        }
-        long mult = 1 + (r.opts.withpayloads ? 1 : 0) + (r.opts.nocontent ? 0 : 1);
-        ValkeyModule_ReplyWithArray(c, 1 + returned * mult);
-        ValkeyModule_ReplyWithLongLong(c, r.total_count);
-        for (const auto& row : r.rows) {
-          ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
-          if (r.opts.withpayloads) {
-            if (row.has_payload) {
-              ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
-            } else {
-              ValkeyModule_ReplyWithNull(c);
-            }
-          }
-          if (!r.opts.nocontent) {
-            ValkeyModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2);
-            for (const auto& [k, v] : row.fields) {
-              ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
-              ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
-            }
-          }
-        }
-        return VALKEYMODULE_OK;
-      };
-      auto TimeoutCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
-        if (IsOnTimeoutReturn()) {
-          ValkeyModule_ReplyWithArray(c, 1);
-          ValkeyModule_ReplyWithLongLong(c, 0);
-          return VALKEYMODULE_OK;
-        }
-        return ValkeyModule_ReplyWithError(c, "ERR query timed out");
+        return ReplyAsyncSearch<AsyncSearchKind::kKnn>(c, **holder);
       };
       auto FreeCb = [](ValkeyModuleCtx* /*c*/, void* priv) {
         delete static_cast<std::shared_ptr<AsyncKnnContext>*>(priv);
@@ -1533,10 +1573,9 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
         s_knn_reg.OnDisconnect(bc);
       };
 
-      // Pass timeout=0 so Redis does not race TimeoutCb/free against worker UnblockClient;
+      // Pass timeout=0 so Redis does not race the timeout callback/free against worker UnblockClient;
       // worker enforces opts.timeout_ms / qopts.deadline_ms.
-      ValkeyModuleBlockedClient* bc =
-          ValkeyModule_BlockClient(ctx, ReplyCb, TimeoutCb, FreeCb, 0);
+      ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(ctx, ReplyCb, AsyncSearchTimeoutCb, FreeCb, 0);
       if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for async KNN");
       auto kctx = std::make_shared<AsyncKnnContext>();
       kctx->bc = bc;
@@ -1640,19 +1679,7 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
     // Apply LIMIT to KNN results
     long long knn_total_before_limit = static_cast<long long>(knn_results.size());
     if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
-      if (IsResp3Client(ctx)) {
-        ValkeyModule_ReplyWithMap(ctx, 3);
-        ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-        ValkeyModule_ReplyWithLongLong(ctx, knn_total_before_limit);
-        ValkeyModule_ReplyWithSimpleString(ctx, "results");
-        ValkeyModule_ReplyWithArray(ctx, 0);
-        ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-        ValkeyModule_ReplyWithArray(ctx, 0);
-      } else {
-        ValkeyModule_ReplyWithArray(ctx, 1);
-        ValkeyModule_ReplyWithLongLong(ctx, knn_total_before_limit);
-      }
-      return VALKEYMODULE_OK;
+      return ReplySearchCount(ctx, knn_total_before_limit);
     }
     if (opts.has_limit) {
       SliceByLimit(knn_results, opts.limit_offset, opts.limit_count);
@@ -1745,119 +1772,7 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
         if (!holder || !(*holder)) {
           return ValkeyModule_ReplyWithError(c, "ERR async search internal error");
         }
-        auto& r = *(*holder);
-        if (!r.error.empty()) {
-          if (IsOnTimeoutReturn() && r.error.find("timeout") != std::string::npos) {
-            ValkeyModule_ReplyWithArray(c, 1);
-            ValkeyModule_ReplyWithLongLong(c, 0);
-            return VALKEYMODULE_OK;
-          }
-          return ValkeyModule_ReplyWithError(c, r.error.c_str());
-        }
-        if (r.count_only) {
-          if (IsResp3Client(c)) {
-            ValkeyModule_ReplyWithMap(c, 3);
-            ValkeyModule_ReplyWithSimpleString(c, "total_results");
-            ValkeyModule_ReplyWithLongLong(c, r.total_count);
-            ValkeyModule_ReplyWithSimpleString(c, "results");
-            ValkeyModule_ReplyWithArray(c, 0);
-            ValkeyModule_ReplyWithSimpleString(c, "warning");
-            ValkeyModule_ReplyWithArray(c, 0);
-          } else {
-            ValkeyModule_ReplyWithArray(c, 1);
-            ValkeyModule_ReplyWithLongLong(c, r.total_count);
-          }
-          return VALKEYMODULE_OK;
-        }
-        long returned = static_cast<long>(r.rows.size());
-        if (IsResp3Client(c)) {
-          bool emit_sk = !r.opts.withscores && r.opts.withsortkeys && r.opts.has_sortby;
-          ValkeyModule_ReplyWithMap(c, 3);
-          ValkeyModule_ReplyWithSimpleString(c, "total_results");
-          ValkeyModule_ReplyWithLongLong(c, r.total_count);
-          ValkeyModule_ReplyWithSimpleString(c, "results");
-          ValkeyModule_ReplyWithArray(c, returned);
-          for (const auto& row : r.rows) {
-            long doc_pairs = 1 + (r.opts.withscores ? 1 : 0) + (emit_sk ? 1 : 0) +
-                             (r.opts.withpayloads ? 1 : 0) + (r.opts.nocontent ? 0 : 1);
-            ValkeyModule_ReplyWithMap(c, doc_pairs);
-            ValkeyModule_ReplyWithSimpleString(c, "id");
-            ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
-            if (r.opts.withscores) {
-              ValkeyModule_ReplyWithSimpleString(c, "score");
-              ValkeyModule_ReplyWithDouble(c, row.score);
-            }
-            if (emit_sk) {
-              ValkeyModule_ReplyWithSimpleString(c, "sortkey");
-              ValkeyModule_ReplyWithStringBuffer(c, row.sort_key.data(), row.sort_key.size());
-            }
-            if (r.opts.withpayloads) {
-              ValkeyModule_ReplyWithSimpleString(c, "payload");
-              if (row.has_payload) {
-                ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
-              } else {
-                ValkeyModule_ReplyWithNull(c);
-              }
-            }
-            if (!r.opts.nocontent) {
-              ValkeyModule_ReplyWithSimpleString(c, "extra_attributes");
-              ValkeyModule_ReplyWithMap(c, static_cast<long>(row.fields.size()));
-              for (const auto& [k, v] : row.fields) {
-                ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
-                ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
-              }
-            }
-          }
-          ValkeyModule_ReplyWithSimpleString(c, "warning");
-          ValkeyModule_ReplyWithArray(c, 0);
-          return VALKEYMODULE_OK;
-        }
-        long mult = 1 + (r.opts.withscores ? 1 : 0) + (r.opts.withpayloads ? 1 : 0) +
-                    ((!r.opts.withscores && r.opts.withsortkeys && r.opts.has_sortby) ? 1 : 0) +
-                    (r.opts.nocontent ? 0 : 1);
-        ValkeyModule_ReplyWithArray(c, 1 + returned * mult);
-        ValkeyModule_ReplyWithLongLong(c, r.total_count);
-        for (const auto& row : r.rows) {
-          ValkeyModule_ReplyWithStringBuffer(c, row.doc_id.data(), row.doc_id.size());
-          if (r.opts.withscores) {
-            auto score_str = std::to_string(row.score);
-            if (r.opts.explainscore) {
-              ValkeyModule_ReplyWithArray(c, 2);
-              ValkeyModule_ReplyWithCString(c, score_str.c_str());
-              std::string expl = r.opts.scorer_name + "(score=" + score_str + ")";
-              ValkeyModule_ReplyWithArray(c, 1);
-              ValkeyModule_ReplyWithCString(c, expl.c_str());
-            } else {
-              ValkeyModule_ReplyWithCString(c, score_str.c_str());
-            }
-          }
-          if (!r.opts.withscores && r.opts.withsortkeys && r.opts.has_sortby) {
-            ValkeyModule_ReplyWithStringBuffer(c, row.sort_key.data(), row.sort_key.size());
-          }
-          if (r.opts.withpayloads) {
-            if (row.has_payload) {
-              ValkeyModule_ReplyWithStringBuffer(c, row.payload.data(), row.payload.size());
-            } else {
-              ValkeyModule_ReplyWithNull(c);
-            }
-          }
-          if (!r.opts.nocontent) {
-            ValkeyModule_ReplyWithArray(c, static_cast<long>(row.fields.size()) * 2);
-            for (const auto& [k, v] : row.fields) {
-              ValkeyModule_ReplyWithStringBuffer(c, k.data(), k.size());
-              ValkeyModule_ReplyWithStringBuffer(c, v.data(), v.size());
-            }
-          }
-        }
-        return VALKEYMODULE_OK;
-      };
-      auto TimeoutCb = [](ValkeyModuleCtx* c, ValkeyModuleString** /*av*/, int /*ac*/) -> int {
-        if (IsOnTimeoutReturn()) {
-          ValkeyModule_ReplyWithArray(c, 1);
-          ValkeyModule_ReplyWithLongLong(c, 0);
-          return VALKEYMODULE_OK;
-        }
-        return ValkeyModule_ReplyWithError(c, "ERR query timed out");
+        return ReplyAsyncSearch<AsyncSearchKind::kRegular>(c, **holder);
       };
       auto FreeCb = [](ValkeyModuleCtx* /*c*/, void* priv) {
         delete static_cast<std::shared_ptr<AsyncSearchContext>*>(priv);
@@ -1866,8 +1781,7 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
         s_search_reg.OnDisconnect(bc);
       };
 
-      ValkeyModuleBlockedClient* bc =
-          ValkeyModule_BlockClient(ctx, ReplyCb, TimeoutCb, FreeCb, 0);
+      ValkeyModuleBlockedClient* bc = ValkeyModule_BlockClient(ctx, ReplyCb, AsyncSearchTimeoutCb, FreeCb, 0);
       if (!bc) return ValkeyModule_ReplyWithError(ctx, "ERR failed to block client for async search");
       auto sctx = std::make_shared<AsyncSearchContext>();
       sctx->bc = bc;
@@ -2277,19 +2191,7 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
     // Fast-path LIMIT 0 0: total count only without sorting or field loading
     if (opts.has_limit && opts.limit_offset == 0 && opts.limit_count == 0) {
       long long cnt0 = used_slice_fast ? slice_fast_total : (used_sort_fast ? sort_fast_total : result_ids.size());
-      if (IsResp3Client(ctx)) {
-        ValkeyModule_ReplyWithMap(ctx, 3);
-        ValkeyModule_ReplyWithSimpleString(ctx, "total_results");
-        ValkeyModule_ReplyWithLongLong(ctx, cnt0);
-        ValkeyModule_ReplyWithSimpleString(ctx, "results");
-        ValkeyModule_ReplyWithArray(ctx, 0);
-        ValkeyModule_ReplyWithSimpleString(ctx, "warning");
-        ValkeyModule_ReplyWithArray(ctx, 0);
-      } else {
-        ValkeyModule_ReplyWithArray(ctx, 1);
-        ValkeyModule_ReplyWithLongLong(ctx, cnt0);
-      }
-      return VALKEYMODULE_OK;
+      return ReplySearchCount(ctx, cnt0);
     }
     long long total_hits = used_slice_fast
                                ? static_cast<long long>(slice_fast_total)
