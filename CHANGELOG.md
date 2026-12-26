@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Search query filters (Phase 83)
+
+- Ordinary FT.SEARCH numeric FILTER options now use one implementation for synchronous, asynchronous and shard execution. KNN candidate selection stays separate.
+
 ### Valkey 9.1.1 Benchmarks, Multi-Module Agent E2E & Hotspots (Phase 82)
 
 - **All-9-Module Valkey 9.1.1 Head-to-Head Benchmark Suite**: Upgraded `ci/head_to_head_bench.py` (+ `ci/bench_extra_modules.py`, `ci/gen_bench_charts.py`) to Valkey 9.1.1 across all 9 modules, adding `ratelimit` vs EVALSHA Lua, `queue` vs BullMQ-style multi-key Lua, `crdt` + Rust `gemini-crdt-syncer` vs Python syncer (Direct RESP / HTTP/2+zstd / `redb` resume), and `graph` vs Lua Set-BFS. Published updated SVG charts, raw JSON, and before/after hotspot audit in `doc/benchmarks/head_to_head_report.md` and `doc/benchmarks/valkey91_hotspots_and_audit.md`.
