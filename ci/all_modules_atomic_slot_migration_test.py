@@ -920,12 +920,13 @@ def main() -> None:
         cb.execute_command(
             "FT.CREATE", "idx_skip_long", "ON", "HASH", "PREFIX", "1", f"{TAG}:skipl:", "SKIPINITIALSCAN",
             "SCHEMA", "title", "TEXT", "tag", "TAG",
+            "vec", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "COSINE",
         )
         k_long_short = f"{TAG}:skipl:short"
         k_long_4097 = f"{TAG}:skipl:" + ("x" * (4097 - len(f"{TAG}:skipl:")))
         k_long_8192 = f"{TAG}:skipl:" + ("y" * (8192 - len(f"{TAG}:skipl:")))
         assert len(k_long_4097) == 4097 and len(k_long_8192) == 8192
-        cb.hset(k_long_short, mapping={"title": "short doc", "tag": "onlyshort"})
+        cb.hset(k_long_short, mapping={"title": "short doc", "tag": "onlyshort", "vec": meta["vec"]})
         cb.hset(k_long_4097, mapping={"title": "4097 byte key", "tag": "longk"})
         cb.hset(k_long_8192, mapping={"title": "8192 byte key", "tag": "longk"})
         keys.extend([k_long_short, k_long_4097, k_long_8192])
@@ -951,6 +952,10 @@ def main() -> None:
             full = cli.execute_command("FT.SEARCH", "idx_skip_long", "@tag:{longk}", "LIMIT", "0", "10")
             assert int(full[0]) == 2 and {full[1].decode(), full[3].decode()} == {k_long_4097, k_long_8192}
 
+        hybrid = (
+            "FT.HYBRID", "idx_skip_long", "SEARCH", "@tag:{onlyshort}", "VSIM", "@vec", "$v", "KNN", "1",
+            "PARAMS", "2", "v", meta["vec"], "NOCONTENT",
+        )
         # Fault-inject sync failure on source A, migrate A -> B:
         # B must NOT silently return 0 for idx_skip_long — must report not-ready error, AND
         # FT.DROPINDEX ... DD must be rejected on BOTH A and B during pending sync!
@@ -960,16 +965,21 @@ def main() -> None:
             wait_migration_complete(ca, cb, slot, b_id, len(keys))
             # Normal index still serves cleanly while SKIPINITIALSCAN sync is pending
             assert wait_search_docs(cb, "idx_asm_hash", "@tag:{asm}", 46) == 46
-            # SKIPINITIALSCAN queries MUST return explicit not-ready error (NEVER 0!)
-            for qfn in (
-                lambda: cb.execute_command("FT.SEARCH", "idx_skip_long", "*", "LIMIT", "0", "0"),
-                lambda: cb.execute_command("FT.AGGREGATE", "idx_skip_long", "*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt"),
-            ):
-                try:
-                    res_bad = qfn()
-                    raise AssertionError(f"Expected not-ready error while skip sync pending, got {res_bad!r}")
-                except redis.ResponseError as exc:
-                    assert "membership sync pending" in str(exc), f"Unexpected error text: {exc}"
+            # Query the pending shard both locally (B) and via RPC (A). No path may return partial results.
+            for label, cli in (("B", cb), ("A", ca)):
+                for command in (
+                    ("FT.SEARCH", "idx_skip_long", "*", "LIMIT", "0", "0"),
+                    ("FT.AGGREGATE", "idx_skip_long", "*", "GROUPBY", "0", "REDUCE", "COUNT", "0", "AS", "cnt"),
+                    hybrid,
+                    # Profile RPCs have no assigned ranges. They must still check pending membership.
+                    ("FT.PROFILE", "idx_skip_long", "SEARCH", "QUERY", "*"),
+                    ("FT.PROFILE", "idx_skip_long", "AGGREGATE", "QUERY", "*"),
+                ):
+                    try:
+                        result = cli.execute_command(*command)
+                        raise AssertionError(f"{command[0]} on {label} returned {result!r} during pending sync")
+                    except redis.ResponseError as exc:
+                        assert "membership sync pending" in str(exc), f"{command[0]} on {label}: {exc}"
             # FT.DROPINDEX ... DD MUST be rejected in 2PC PREPARE from BOTH A and B while pending!
             for label_dd, cli_dd in (("A", ca), ("B", cb)):
                 try:
@@ -984,6 +994,10 @@ def main() -> None:
         # Once fault clears, background 100ms retry timer recovers exact 3 members (including 4,097 B & 8,192 B!)
         assert wait_search_docs(cb, "idx_skip_long", "*", 3, timeout=10.0, allow_pending=True) == 3
         assert wait_search_docs(cb, "idx_skip_long", "@tag:{onlyshort}", 1, timeout=5.0) == 1
+        for cli in (cb, ca):
+            assert cli.execute_command("FT.SEARCH", "idx_skip_long", "*", "LIMIT", "0", "0") == [3]
+            assert cli.execute_command(*hybrid) == [1, k_long_short.encode()]
+            assert aggregate_count(cli, "idx_skip_long", "*") == 3
         # Migrate back B -> A so A owns slot for Stages 8 & 9
         assert cb.execute_command("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", a_id) in (b"OK", "OK")
         wait_migration_complete(cb, ca, slot, a_id, len(keys))
