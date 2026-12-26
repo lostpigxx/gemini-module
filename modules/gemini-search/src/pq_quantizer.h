@@ -71,7 +71,6 @@ class PqRotator {
   size_t dim_ = 0;
   RmVector<uint32_t> perms_;  // kRounds * dim_
   RmVector<uint64_t> signs_;  // kRounds * ((dim_ + 63) / 64)
-  RmVector<size_t> blocks_;   // dyadic power-of-2 block lengths summing to dim_
 };
 
 struct PqQueryLut {

@@ -88,7 +88,7 @@ double MeasurePqRecallAtK(const PqCodebook& cb, const std::vector<float>& data, 
 
 TEST(PqRotatorTest, ExactOrthogonalityAllDims) {
   // Test power-of-2, common embedding dims (384, 768, 1536), and odd/prime dims
-  const std::vector<size_t> dims = {1, 7, 16, 64, 100, 128, 300, 384, 768, 1536};
+  const std::vector<size_t> dims = {1, 7, 16, 64, 100, 128, 300, 384, 768, 1536, 4095, 4096, 4097};
   std::mt19937 rng(42);
   std::normal_distribution<float> dist(0.0f, 1.0f);
 
@@ -101,6 +101,9 @@ TEST(PqRotatorTest, ExactOrthogonalityAllDims) {
     }
     rot.Transform(a.data(), ra.data());
     rot.Transform(b.data(), rb.data());
+    auto in_place = a;
+    rot.Transform(in_place.data(), in_place.data());
+    EXPECT_EQ(in_place, ra) << "dim=" << dim;
 
     float l2_orig = L2Distance(a.data(), b.data(), dim);
     float l2_rot = L2Distance(ra.data(), rb.data(), dim);
@@ -357,6 +360,28 @@ TEST(PqCodebookTest, SerializeRoundTripAndTruncationFuzz) {
     PqCodebook bad(p);
     size_t bad_pos = 0;
     EXPECT_FALSE(bad.Deserialize(nan_blob.data(), nan_blob.size(), bad_pos));
+  }
+}
+
+TEST(PqVectorStorageTest, ReplayRotatedCodebookReencodesStagedVectors) {
+  for (size_t dim : {1, 7, 4097}) {
+    PqParams params{dim, 1, 4, 16, DistanceMetric::kL2, true};
+    auto samples = GenerateClusteredVectors(params.train_size, dim, 4, 729);
+    PqCodebook trained(params);
+    ASSERT_TRUE(trained.TrainDeterministic(samples.data(), params.train_size));
+    std::string blob;
+    trained.Serialize(blob);
+    PqVectorStorage restored(params);
+    restored.WriteSlot(0, samples.data());
+    ASSERT_TRUE(restored.InstallCodebook(blob.data(), blob.size()));
+    uint8_t code = 0;
+    trained.Encode(samples.data(), &code, nullptr);
+    EXPECT_EQ(*restored.CodeAt(0), code);
+
+    params.dim = 0;
+    restored.Configure(params);
+    EXPECT_FALSE(restored.InstallCodebook(blob.data(), blob.size()));
+    EXPECT_FALSE(restored.IsTrained());
   }
 }
 

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -583,17 +584,7 @@ void PqRotator::Init(size_t dim, uint64_t seed) {
   dim_ = dim;
   perms_.clear();
   signs_.clear();
-  blocks_.clear();
   if (dim == 0) return;
-
-  // Binary decomposition of dim into power-of-2 blocks (largest first)
-  size_t rem = dim;
-  while (rem > 0) {
-    size_t b = 1;
-    while ((b << 1) <= rem) b <<= 1;
-    blocks_.push_back(b);
-    rem -= b;
-  }
 
   const size_t sign_words = (dim + 63) / 64;
   perms_.resize(kRounds * dim);
@@ -639,10 +630,12 @@ void PqRotator::Transform(const float* src, float* dst) const {
       if ((s[i >> 6] >> (i & 63)) & 1ULL) v = -v;
       cur_out[i] = v;
     }
-    size_t offset = 0;
-    for (size_t b : blocks_) {
-      FwhtNormalizedInPlace(cur_out + offset, b);
-      offset += b;
+    // Split only the freshly permuted coordinates into power-of-two
+    // blocks, largest first. No padding or cached block lengths are needed.
+    for (size_t offset = 0; offset < dim_;) {
+      const size_t block = std::bit_floor(dim_ - offset);
+      FwhtNormalizedInPlace(cur_out + offset, block);
+      offset += block;
     }
     cur_in = cur_out;
   }
@@ -652,8 +645,7 @@ void PqRotator::Transform(const float* src, float* dst) const {
 }
 
 size_t PqRotator::MemoryBytes() const {
-  return perms_.capacity() * sizeof(uint32_t) + signs_.capacity() * sizeof(uint64_t) +
-         blocks_.capacity() * sizeof(size_t);
+  return perms_.capacity() * sizeof(uint32_t) + signs_.capacity() * sizeof(uint64_t);
 }
 
 // ============================================================================
@@ -669,9 +661,7 @@ void PqCodebook::Configure(const PqParams& params) {
   trained_ = false;
   centroids_.clear();
   centroid_norm_sq_.clear();
-  if (params_.rotate && params_.dim > 0) {
-    rotator_.Init(params_.dim);
-  }
+  rotator_.Init(params_.rotate ? params_.dim : 0);
 }
 
 void PqCodebook::Reset() {
@@ -682,7 +672,8 @@ void PqCodebook::Reset() {
 
 void PqCodebook::PreprocessVector(const float* src, float* dst, bool& out_is_zero) const {
   const size_t dim = params_.dim;
-  out_is_zero = false;
+  out_is_zero = dim == 0;
+  if (out_is_zero) return;
   if (params_.metric == DistanceMetric::kCosine) {
     double nsq = 0.0;
     for (size_t i = 0; i < dim; ++i) {
