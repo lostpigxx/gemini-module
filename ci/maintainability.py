@@ -11,6 +11,8 @@ import sys
 import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+from functools import cache
 from itertools import combinations
 from pathlib import Path
 
@@ -45,11 +47,36 @@ def code_lines(path, text):
         yield number, tuple(line)
 
 
+def signature_without_names(fn):
+    """Ignore simple parameter names, preserving Lizard's type and default tokens."""
+    args = fn.long_name.removeprefix(fn.name)
+    if fn.filename.endswith(".rs"):
+        return fn.name + re.sub(r"\b\w+ (?=: )", "_ ", args)
+    if not args.startswith("( ") or not args.endswith(")") or "(" in args[1:]:
+        return fn.long_name
+
+    def normalize(param):
+        decl, sep, default = param.partition(" = ")
+        kind, _, name = decl.rpartition(" ")
+        if not kind or not name.isidentifier() or kind.endswith("::"):
+            return param
+        # An unnamed parameter like 'const Reader' or 'unsigned long' has no binding.
+        if all(word in {"const", "volatile", "struct", "class", "enum", "typename"} for word in kind.split()):
+            return param
+        if name in {"const", "volatile", "char", "short", "int", "long", "double", "float"}:
+            return param
+        return kind + " _" + sep + default
+
+    return fn.name + "( " + " , ".join(map(normalize, args[2:-1].split(" , "))) + ")"
+
+
 @dataclass
 class Scan:
     functions: dict = field(default_factory=dict)
+    unique_signatures: dict = field(default_factory=dict)
     blocks: dict = field(default_factory=lambda: defaultdict(list))
     imports: dict = field(default_factory=dict)
+    lines: dict = field(default_factory=dict)
 
     def add(self, path, text):
         if "GENERATED CODE" in text or "#lizard forgive" in text:
@@ -59,8 +86,11 @@ class Scan:
         for fn in info.function_list:
             occurrences[fn.long_name] += 1
             self.functions[path, fn.long_name, occurrences[fn.long_name]] = fn
+            key = (path, signature_without_names(fn))
+            self.unique_signatures[key] = None if key in self.unique_signatures else fn
 
         lines = list(code_lines(path, text))
+        self.lines[path] = lines
         for i in range(len(lines) - BLOCK_LINES + 1):
             block = tuple(tokens for _, tokens in lines[i:i + BLOCK_LINES])
             if sum(map(len, block)) < MIN_TOKENS:
@@ -108,7 +138,13 @@ class Findings:
 def compare(before, after, changed, moves):
     findings = Findings()
     for (path, signature, index), fn in after.functions.items():
-        old = before.functions.get((moves.get(path, path), signature, index))
+        previous_path = moves.get(path, path)
+        old = before.functions.get((previous_path, signature, index))
+        if old is None:
+            # A rename can inherit a baseline only when both sides are unambiguous.
+            key = signature_without_names(fn)
+            if after.unique_signatures[path, key] is fn:
+                old = before.unique_signatures.get((previous_path, key))
         for metric, limit in LIMITS.items():
             previous = getattr(old, metric, 0)
             value = getattr(fn, metric)
@@ -121,18 +157,35 @@ def compare(before, after, changed, moves):
         if (path, target) not in before.imports:
             findings.failures.append((path, line, f"new dependency on private module header {target}"))
 
+    check_duplicates(before, after, changed, moves, findings)
+    return findings
+
+
+def check_duplicates(before, after, changed, moves, findings):
+    @cache
+    def additions(path):
+        old = before.lines.get(moves.get(path, path), ())
+        new = after.lines[path]
+        diff = SequenceMatcher(None, [t for _, t in old], [t for _, t in new], autojunk=False)
+        return {new[i][0] for tag, _, _, lo, hi in diff.get_opcodes() if tag != "equal" for i in range(lo, hi)}
+
     # Compare each block independently. Removing an unrelated clone cannot pay for a new one.
     last = {}
     for block, locations in after.blocks.items():
         if len(locations) <= max(1, len(before.blocks.get(block, ()))):
             continue
-        path, start, end = next(loc for loc in locations if loc[0] in changed)
-        if start > last.get(path, -1) + 1:
+        touched = [loc for loc in locations if loc[0] in changed]
+        added = next(((p, a, b) for p, a, b in touched if not additions(p).isdisjoint(range(a, b + 1))), None)
+        path, start, end = added or touched[0]
+        key = (path, bool(added))
+        if start > last.get(key, -1) + 1:
             other = next(loc for loc in locations if loc[:2] != (path, start))
             reason = f"duplicate block also at {other[0]}:{other[1]} ({len(locations)} copies)"
-            findings.failures.append((path, start, reason))
-        last[path] = end
-    return findings
+            if added:
+                findings.failures.append((path, start, reason))
+            else:
+                findings.warnings.append((path, start, reason + " joined by deletion"))
+        last[key] = end
 
 
 def emit_warning(path, line, reason):
@@ -257,7 +310,7 @@ def main():
         print(f"{path}:{line}: {reason}", file=sys.stderr)
     for warning in findings.warnings:
         emit_warning(*warning)
-    for title, items in (("Blocking regressions", findings.failures), ("Function length warnings", findings.warnings)):
+    for title, items in (("Blocking regressions", findings.failures), ("Warnings", findings.warnings)):
         if items:
             report.extend(["", f"### {title}", ""])
             report.extend(f"- `{p}:{n}` {reason}" for p, n, reason in items[:30])
