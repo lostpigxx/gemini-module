@@ -11,6 +11,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from xml.sax.saxutils import escape
 from typing import Any
 
 
@@ -42,8 +43,8 @@ def svg_header(w: int, h: int, title: str, subtitle: str) -> list[str]:
     return [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, Helvetica, Arial, sans-serif">',
         f'  <rect x="0" y="0" width="{w}" height="{h}" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>',
-        f'  <text x="28" y="34" font-size="17" font-weight="700" fill="#0F172A">{title}</text>',
-        f'  <text x="28" y="54" font-size="12" fill="#64748B">{subtitle}</text>',
+        f'  <text x="28" y="34" font-size="17" font-weight="700" fill="#0F172A">{escape(title)}</text>',
+        f'  <text x="28" y="54" font-size="12" fill="#64748B">{escape(subtitle)}</text>',
     ]
 
 
@@ -75,7 +76,7 @@ def svg_grouped_bars(
     ly = 74
     for label, color, _ in series:
         lines.append(f'  <rect x="{lx}" y="{ly - 10}" width="12" height="12" rx="3" fill="{color}"/>')
-        lines.append(f'  <text x="{lx + 18}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{label}</text>')
+        lines.append(f'  <text x="{lx + 18}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{escape(label)}</text>')
         lx += 26 + len(label) * 7.2
 
     # Grid & Y axis
@@ -86,7 +87,7 @@ def svg_grouped_bars(
         lines.append(f'  <line x1="{ml}" y1="{py:.1f}" x2="{w - mr}" y2="{py:.1f}" stroke="#E2E8F0" stroke-dasharray="3,3"/>')
         lines.append(f'  <text x="{ml - 10}" y="{py + 4:.1f}" text-anchor="end" font-size="11" fill="#64748B">{fmt_num(yv)}</text>')
 
-    lines.append(f'  <text x="18" y="{mt + ch / 2:.1f}" text-anchor="middle" font-size="11" font-weight="600" fill="#475569" transform="rotate(-90 18 {mt + ch / 2:.1f})">{y_label}</text>')
+    lines.append(f'  <text x="18" y="{mt + ch / 2:.1f}" text-anchor="middle" font-size="11" font-weight="600" fill="#475569" transform="rotate(-90 18 {mt + ch / 2:.1f})">{escape(y_label)}</text>')
 
     # Bars
     n_cat = len(categories)
@@ -99,7 +100,9 @@ def svg_grouped_bars(
     for ci, cat in enumerate(categories):
         gx = ml + ci * group_w + (group_w - total_bars_w) / 2
         cx = ml + ci * group_w + group_w / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{h - mb + 22}" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">{cat}</text>')
+        for row, caption in enumerate(cat.splitlines()):
+            y = h - mb + 22 + row * 15
+            lines.append(f'  <text x="{cx:.1f}" y="{y}" text-anchor="middle" font-size="12" font-weight="600" fill="#1E293B">{escape(caption)}</text>')
         for si, (_, color, vals) in enumerate(series):
             val = vals[ci]
             bx = gx + si * (bar_w + bar_pad)
@@ -108,7 +111,7 @@ def svg_grouped_bars(
             if val > 0:
                 lines.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="4" fill="{color}"/>')
                 lbl = f"{fmt_num(val)}{unit}"
-                lines.append(f'  <text x="{bx + bar_w / 2:.1f}" y="{by - 6:.1f}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">{lbl}</text>')
+                lines.append(f'  <text x="{bx + bar_w / 2:.1f}" y="{by - 6:.1f}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0F172A">{escape(lbl)}</text>')
             else:
                 lines.append(f'  <text x="{bx + bar_w / 2:.1f}" y="{mt + ch - 4:.1f}" text-anchor="middle" font-size="10" fill="#94A3B8">N/A</text>')
 
@@ -150,7 +153,7 @@ def svg_qps_recall_curve(
     for label, color, _ in curves:
         lines.append(f'  <line x1="{lx}" y1="{ly - 4}" x2="{lx + 18}" y2="{ly - 4}" stroke="{color}" stroke-width="3"/>')
         lines.append(f'  <circle cx="{lx + 9}" cy="{ly - 4}" r="3.5" fill="{color}"/>')
-        lines.append(f'  <text x="{lx + 24}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{label}</text>')
+        lines.append(f'  <text x="{lx + 24}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{escape(label)}</text>')
         lx += 34 + len(label) * 7.0
 
     # Grid
@@ -210,7 +213,7 @@ def svg_bitmap_comparison(out_path: Path, bm: dict[str, Any]) -> None:
     lx, ly = 28, 74
     for label, color in [("gemini-bitmap (RB.*)", c_rb), ("Redis Native Bitmap (SETBIT / BITOP)", c_nat)]:
         lines.append(f'  <rect x="{lx}" y="{ly - 10}" width="12" height="12" rx="3" fill="{color}"/>')
-        lines.append(f'  <text x="{lx + 18}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{label}</text>')
+        lines.append(f'  <text x="{lx + 18}" y="{ly}" font-size="12" font-weight="600" fill="#334155">{escape(label)}</text>')
         lx += 34 + len(label) * 7.0
 
     # ── Left Panel: Throughput QPS ──
@@ -245,7 +248,7 @@ def svg_bitmap_comparison(out_path: Path, bm: dict[str, Any]) -> None:
     for i, (lbl, _) in enumerate(q_cats):
         gx = l_x0 + i * gw + (gw - tot_bw) / 2
         cx = l_x0 + i * gw + gw / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="11" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="11" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
         for si, (val, col) in enumerate([(q_rb[i], c_rb), (q_nat[i], c_nat)]):
             bx = gx + si * (bw + bpad)
             bh = (val / y_max_q) * ch if val > 0 else 0
@@ -287,7 +290,7 @@ def svg_bitmap_comparison(out_path: Path, bm: dict[str, Any]) -> None:
     for i, (lbl, _) in enumerate(m_cats):
         gx = r_x0 + i * mgw + (mgw - mtot) / 2
         cx = r_x0 + i * mgw + mgw / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
         for si, (val, col) in enumerate([(m_rb[i], c_rb), (m_nat[i], c_nat)]):
             bx = gx + si * (mbw + mpad)
             by = log_y(val)
@@ -368,7 +371,7 @@ def svg_timeseries_comparison(out_path: Path, ts_data: dict[str, Any]) -> None:
     for i, (lbl, _) in enumerate(ops):
         gx = l_x0 + i * gw + (gw - tot) / 2
         cx = l_x0 + i * gw + gw / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
         series_bars = [(g_vals[i], c_gem), (r_vals[i], c_rs)] if rs else [(g_vals[i], c_gem)]
         for si, (val, col) in enumerate(series_bars):
             bx = gx + si * (bw + pad)
@@ -408,7 +411,7 @@ def svg_timeseries_comparison(out_path: Path, ts_data: dict[str, Any]) -> None:
         by = mt + ch - bh
         lines.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bbw}" height="{bh:.1f}" rx="4" fill="{col}"/>')
         lines.append(f'  <text x="{cx:.1f}" y="{by - 6:.1f}" text-anchor="middle" font-size="11" font-weight="700" fill="#0F172A">{val:.2f} B</text>')
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
     lines.append(f'  <line x1="{r_x0}" y1="{mt + ch}" x2="{r_x0 + r_w}" y2="{mt + ch}" stroke="#94A3B8" stroke-width="1.2"/>')
 
     g_madd = gem.get("ts_madd_50", {}).get("samples_per_sec", 0.0)
@@ -447,7 +450,7 @@ def svg_json_comparison(out_path: Path, gem: dict, val: dict, rs: dict) -> None:
     lx = 28
     for name, col, _ in engines:
         lines.append(f'  <rect x="{lx}" y="68" width="12" height="12" rx="3" fill="{col}"/>')
-        lines.append(f'  <text x="{lx + 18}" y="78" font-size="12" font-weight="600" fill="#0F172A">{name}</text>')
+        lines.append(f'  <text x="{lx + 18}" y="78" font-size="12" font-weight="600" fill="#0F172A">{escape(name)}</text>')
         lx += max(120, len(name) * 7.8 + 36)
 
     mt, mb = 112, 54
@@ -474,7 +477,7 @@ def svg_json_comparison(out_path: Path, gem: dict, val: dict, rs: dict) -> None:
     for i, (lbl, k) in enumerate(q_ops):
         gx = l_x0 + i * gw + (gw - tot) / 2
         cx = l_x0 + i * gw + gw / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
         for si, (_, col, eng) in enumerate(engines):
             val_q = eng.get(k, {}).get("qps", 0.0)
             bx = gx + si * (bw + pad)
@@ -507,7 +510,7 @@ def svg_json_comparison(out_path: Path, gem: dict, val: dict, rs: dict) -> None:
     for i, (lbl, k) in enumerate(m_ops):
         gx = r_x0 + i * mgw + (mgw - mtot) / 2
         cx = r_x0 + i * mgw + mgw / 2
-        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{lbl}</text>')
+        lines.append(f'  <text x="{cx:.1f}" y="{mt + ch + 20}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1E293B">{escape(lbl)}</text>')
         for si, (_, col, eng) in enumerate(engines):
             val_m = eng.get(k, 0.0)
             bx = gx + si * (mbw + mpad)

@@ -24,7 +24,16 @@ This report tracks the full closed-loop cycle of **using real Valkey 9.1.1 9-mod
 
 ## 2. Performance & Memory Hotspots: Before vs. After (Valkey 9.1.1)
 
-These measurements describe the original optimization runs. The [current report](head_to_head_report.md) contains the post-review measurements. The original Lua comparison used stale edges and was withdrawn. The reviewed implementation refreshes slot ownership on each query, so results with cached topology are excluded.
+### Post-review measurements at `6578f27`
+
+The [full report](head_to_head_report.md) and [raw results](head_to_head_results.json) cover all nine modules. Vector loading used the same 16-item pipeline on all servers. The Valkey Search 1.0.3 comparison enabled the coordinator on every cluster node. Both engines returned a known vector from every shard through each coordinator. All four single-node and cluster runs completed with zero request errors. The runner now rejects incomplete measurements.
+
+- Search refreshed ownership before scatter. Filtered KNN on three nodes processed **23,304.2 QPS** with **0.455 ms P99** and **0 errors**. The earlier 50 ms cache could omit documents immediately after migration. Its throughput is excluded from the comparison.
+- Graph used 5,000 nodes and 25,000 unique directed edges after 1,000 replacements. All 5,000 current adjacency sets matched. A two-hop traversal from three seeds can reach 93 nodes and 90 edges. A bound of 100 for each avoids order-dependent truncation. All 1,200 seed triples matched on nodes and directed endpoints in full, compact and Lua replies. COMPACT returned typed triples at **7,065.2 QPS** and Lua returned endpoint pairs at **5,999.6 QPS**. The previous comparison used stale edges and a 50-node limit and has been withdrawn.
+
+### Original optimization measurements
+
+These earlier measurements describe individual optimizations and use their original datasets. The graph topology and vector loading method changed during review.
 
 | Module | Metric / Workload | Before | After | Improvement |
 |---|---|---:|---:|---:|
@@ -49,7 +58,7 @@ These measurements describe the original optimization runs. The [current report]
 
 ---
 
-## 3. Verification Summary (All Run in Linux Valkey 9.1.1 Containers)
+## 3. Original verification summary (Linux Valkey 9.1.1 containers)
 
 - **Multi-Module AI Agent E2E (`examples/agent_graphrag/demo.py`)**: `--mode full --protocol both` **161/161 checks, 0 findings** + `--mode graphrag` PASS.
 - **Cross-Module SDK Compatibility (`ci/sdk_compat_test.py`)**: All 9 modules PASS under both **RESP2** and **RESP3**.

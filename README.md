@@ -99,17 +99,17 @@ Delta-state CRDTs (`CRDT.*` command suite) in `gemini_crdt.so`. Every site accep
 
 All 9 modules are benchmarked on **Valkey 9.1.1** (`jemalloc-5.3.0`, Linux `127.0.0.1` loopback, Apple M5 Pro arm64) in the **[Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md)** and analyzed in **[Valkey 9.1.1 Hotspots & Multi-Module Agent Audit](doc/benchmarks/valkey91_hotspots_and_audit.md)**:
 
-| Module | Compared Against | Key Highlights (Valkey 9.1.1) | Section |
+| Module | Compared Against | Measured on Valkey 9.1.1 (`6578f27`) | Section |
 |---|---|---|---|
-| **gemini-bloom** | Valkey Bloom 1.0.1 · RedisBloom 2.6.25 · Redis Stack 7.2.0 | `BF.ADD` / `BF.EXISTS` **92.7k / 102.7k QPS** (P99 0.024–0.037 ms) + 5 probabilistic structures | [Bloom](doc/benchmarks/head_to_head_report.md#1-gemini-bloom) |
-| **gemini-json** | Valkey JSON 1.0.2 · Redis Stack 7.2.0 | `JSON.SET` / `$.path` / Filter **84.8k / 99.1k / 98.9k QPS**; 10k docs **5.04 MB**; 100k-int array **0.76 MB** | [JSON](doc/benchmarks/head_to_head_report.md#2-gemini-json) |
-| **gemini-search** | Valkey Search 1.0.3 · Redis Stack 7.2.0 | `BM25 Single` **23.8k QPS (2.96×)**, `BM25 + TAG` **13.1k QPS (2.56× vs Redis Stack)**, `FT.AGGREGATE` **5.06k QPS (4.0×)**, `RaBitQ+FP16` Recall@10 **0.9512**; 3-Node Cluster **3.82× / 10.1×** vs Valkey | [Search](doc/benchmarks/head_to_head_report.md#3-gemini-search) |
-| **gemini-bitmap** | Valkey 9.1.1 Native Bitmap (`BITCOUNT` / `BITOP`) | `RB.CARD` **122.0k QPS (1.17×)**, `RB.OPCARD AND` **83.6k QPS (1.68×)**; **147×–198× smaller** sparse/range memory + native 64-bit | [Bitmap](doc/benchmarks/head_to_head_report.md#4-gemini-bitmap) |
-| **gemini-timeseries** | RedisTimeSeries (Redis Stack 7.2.0) | `TS.ADD` **102.9k QPS (1.49×)**, `TS.RANGE AGGREGATION avg` **1.74k QPS (1.41×)**, `TS.MRANGE` **1.32×**, 100k memory **7.01 B/sample (-6.1%)** | [TimeSeries](doc/benchmarks/head_to_head_report.md#5-gemini-timeseries) |
-| **gemini-graph** | Lua Set-BFS Baseline (5k nodes, 25k bi-temporal edges) | `G.NODE.SET` / `G.EDGE.ADD` / `G.EDGE.SUPERSEDE` **79.5k–88.2k QPS**; `G.SUBGRAPH COMPACT` **11.5k QPS (1.29× vs Lua)**; `G.PPR` **2,248 QPS (P99 0.50 ms, 5.85× speedup)** | [Graph](doc/benchmarks/head_to_head_report.md#6-gemini-graph) |
-| **gemini-ratelimit** | Production EVALSHA Lua (GCRA + 3D Composite) | `RL.THROTTLE` **66.9k QPS (1.16× vs Lua)**; small-lease inline mode cuts 5k-tenant memory **-69.7%** (`5.65 MB`); flat **100 → 3,500** active leases (`0.024 ms` P99) | [RateLimit](doc/benchmarks/head_to_head_report.md#7-gemini-ratelimit) |
-| **gemini-queue** | BullMQ-Style Multi-Key EVALSHA Lua | 1-Job lifecycle **1.09×**, 5-Node AI Agent DAG **35.8k jobs/s (1.24×)**, `Q.TICK` delayed burst **10.2M jobs/s**, cold-split `JobExtra` cuts 30k-job memory **-50.6%** (`9.28 MB`) | [Queue](doc/benchmarks/head_to_head_report.md#8-gemini-queue) |
-| **gemini-crdt + syncer** | Valkey Native + Python `crdt_syncer.py` | Single-node `CRDT.*` **60.8k–78.0k QPS**; Rust `gemini-crdt-syncer` **66.1k keys/s Direct (4.90×)** & **69.7k keys/s HTTP/2+zstd (2,965×)**, `redb` resume `full_deltas=0` | [CRDT](doc/benchmarks/head_to_head_report.md#9-gemini-crdt--rust-crdt-syncer) |
+| **gemini-bloom** | Valkey Bloom 1.0.1 · RedisBloom 2.6.25 · Redis Stack 7.2.0 | `BF.ADD` and `BF.EXISTS` (hit) **114.1k / 114.4k QPS** | [Bloom](doc/benchmarks/head_to_head_report.md#1-gemini-bloom) |
+| **gemini-json** | Valkey JSON 1.0.2 · Redis Stack 7.2.0 | `JSON.SET` and path reads **95.3k / 111.9k QPS**, 100k-integer array **0.76 MB** | [JSON](doc/benchmarks/head_to_head_report.md#2-gemini-json) |
+| **gemini-search** | Valkey Search 1.0.3 · Redis Stack 7.2.0 | BM25 single term **24.9k QPS**, BM25 + TAG **14.0k QPS**, three-node filtered KNN **23.3k QPS** | [Search](doc/benchmarks/head_to_head_report.md#3-gemini-search) |
+| **gemini-bitmap** | Valkey 9.1.1 Native Bitmap (`BITCOUNT` / `BITOP`) | `RB.CARD` and `RB.OPCARD AND` **124.5k / 89.0k QPS** | [Bitmap](doc/benchmarks/head_to_head_report.md#4-gemini-bitmap) |
+| **gemini-timeseries** | RedisTimeSeries (Redis Stack 7.2.0) | `TS.ADD` **111.4k QPS**, `TS.RANGE` with average aggregation **1,790 QPS**, **7.01 B/sample** | [TimeSeries](doc/benchmarks/head_to_head_report.md#5-gemini-timeseries) |
+| **gemini-graph** | Lua Set-BFS Baseline (5k nodes, 25k bi-temporal edges) | `G.SUBGRAPH COMPACT` **7,065 QPS** vs **6,000** for Lua. All 1,200 seed triples matched on node IDs and directed endpoints | [Graph](doc/benchmarks/head_to_head_report.md#6-gemini-graph) |
+| **gemini-ratelimit** | Production EVALSHA Lua (GCRA + 3D Composite) | `RL.THROTTLE` **87.4k QPS**, 5k tenants **5.65 MB** | [RateLimit](doc/benchmarks/head_to_head_report.md#7-gemini-ratelimit) |
+| **gemini-queue** | BullMQ-Style Multi-Key EVALSHA Lua | Five-node DAG **38,412 jobs/s**, 30k-job backlog **9.28 MB** | [Queue](doc/benchmarks/head_to_head_report.md#8-gemini-queue) |
+| **gemini-crdt + syncer** | Valkey Native + Python `crdt_syncer.py` | Rust syncer **69,454 keys/s** over RESP and **57,022 keys/s** over HTTP/2 with zstd. No full deltas on checkpoint resume | [CRDT](doc/benchmarks/head_to_head_report.md#9-gemini-crdt--rust-crdt-syncer) |
 
 Reproduce all 9-module head-to-head benchmarks locally:
 ```bash
