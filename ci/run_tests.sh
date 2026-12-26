@@ -170,10 +170,7 @@ fi
 if [[ $RUN_SMOKE == 1 || $RUN_INTEGRATION == 1 || $RUN_SOAK == 1 ]]; then
   export PYTHONUNBUFFERED=1
   python3 -c 'import sys; sys.exit(0 if __debug__ else "Python assertions disabled")' || exit 1
-  if ! [[ "$SERVER_VER" =~ ^Valkey\ server\ v=9\.([1-9][0-9]*)\.|^Valkey\ server\ v=([1-9][0-9]+)\. ]]; then
-    red "Valkey 9.1+ is required, got: $SERVER_VER"
-    exit 1
-  fi
+  python3 ci/valkey_runtime.py "$SERVER_VER" || exit 1
   if [[ -n ${EXPECTED_SERVER:-} && "$SERVER_VER" != "$EXPECTED_SERVER"* ]]; then
     red "Expected $EXPECTED_SERVER, got $SERVER_VER"
     exit 1

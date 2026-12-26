@@ -12,11 +12,13 @@ import datetime
 import json
 import os
 import random
+import subprocess
 import sys
 import time
 import traceback
 from typing import List, Optional, Tuple
 
+from ..valkey_runtime import require_runtime
 from .chaos.engine import ChaosEngine
 from .cluster_topology import ClusterTopology
 from .config import ALL_CHAOS_PHASES, SoakConfig, preset_config, validate_config
@@ -150,6 +152,13 @@ def run_soak(cfg: SoakConfig) -> int:
     err = validate_config(cfg)
     if err:
         print(f"ERROR: {err}", file=sys.stderr)
+        return 2
+
+    try:
+        banner = subprocess.check_output([cfg.redis_server, "--version"], text=True, timeout=10)
+        require_runtime(banner.strip())
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
         return 2
 
     os.makedirs(cfg.report_dir, exist_ok=True)

@@ -1165,6 +1165,15 @@ typedef enum ValkeyModuleScriptingEngineDebuggerEnableRet {
     VMSE_DEBUG_ENABLE_FAIL,   /* The scripting engine failed to enable the debugging mode. */
 } ValkeyModuleScriptingEngineDebuggerEnableRet;
 
+/* Execute a debugger command.
+ *
+ * - `argv`: the command arguments.
+ *
+ * - `argc`: the number of command arguments.
+ *
+ * - `context`: the `context` field of the command descriptor, or the scripting
+ *   engine runtime context if that field is NULL.
+ */
 typedef int (*ValkeyModuleScriptingEngineDebuggerCommandHandlerFunc)(
     ValkeyModuleString **argv,
     size_t argc,
@@ -1192,7 +1201,7 @@ typedef struct ValkeyModuleScriptingEngineDebuggerCommand {
     const char *desc;                                              /* The description of the command that is shown in the help message. */
     int invisible;                                                 /* Whether this command should be hidden in the help message. */
     ValkeyModuleScriptingEngineDebuggerCommandHandlerFunc handler; /* The function pointer that implements this command. */
-    void *context;                                                 /* The pointer to a context structure that is passed when invoking the command handler. */
+    void *context;                                                 /* The pointer to a context structure that is passed when invoking the command handler. When NULL, the engine context is passed instead. */
 } ValkeyModuleScriptingEngineDebuggerCommandV1;
 
 #define ValkeyModuleScriptingEngineDebuggerCommand ValkeyModuleScriptingEngineDebuggerCommandV1
@@ -1221,8 +1230,11 @@ typedef struct ValkeyModuleScriptingEngineDebuggerCommand {
         .handler = HANDLER,                                                                                                      \
         .context = CTX}
 
-/* The callback function called when `SCRIPT DEBUG (YES|SYNC)` command is called
- * to enable the remote debugger when executing a compiled function.
+/* The callback function called when `SCRIPT DEBUG (YES|SYNC)` command is called,
+ * and again at the start of each debugging session, to enable the remote
+ * debugger when executing a compiled function. It can be called more than once
+ * without a call to the `debugger_disable` callback in between, so it must be
+ * safe to call again.
  *
  * - `module_ctx`: the module runtime context.
  *
@@ -2158,7 +2170,7 @@ VALKEYMODULE_API size_t (*ValkeyModule_MallocUsableSize)(void *ptr) VALKEYMODULE
 VALKEYMODULE_API size_t (*ValkeyModule_MallocSizeString)(ValkeyModuleString *str) VALKEYMODULE_ATTR;
 VALKEYMODULE_API size_t (*ValkeyModule_MallocSizeDict)(ValkeyModuleDict *dict) VALKEYMODULE_ATTR;
 VALKEYMODULE_API ValkeyModuleUser *(*ValkeyModule_CreateModuleUser)(const char *name)VALKEYMODULE_ATTR;
-VALKEYMODULE_API void (*ValkeyModule_FreeModuleUser)(ValkeyModuleUser *user) VALKEYMODULE_ATTR;
+VALKEYMODULE_API int (*ValkeyModule_FreeModuleUser)(ValkeyModuleUser *user) VALKEYMODULE_ATTR;
 VALKEYMODULE_API void (*ValkeyModule_SetContextUser)(ValkeyModuleCtx *ctx,
                                                      const ValkeyModuleUser *user) VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_SetModuleUserACL)(ValkeyModuleUser *user, const char *acl) VALKEYMODULE_ATTR;
@@ -2183,14 +2195,14 @@ VALKEYMODULE_API int (*ValkeyModule_ACLCheckPermissions)(ValkeyModuleUser *user,
                                                          int argc,
                                                          int dbid,
                                                          ValkeyModuleACLLogEntryReason *denial_reason) VALKEYMODULE_ATTR;
-VALKEYMODULE_API void (*ValkeyModule_ACLAddLogEntry)(ValkeyModuleCtx *ctx,
-                                                     ValkeyModuleUser *user,
-                                                     ValkeyModuleString *object,
-                                                     ValkeyModuleACLLogEntryReason reason) VALKEYMODULE_ATTR;
-VALKEYMODULE_API void (*ValkeyModule_ACLAddLogEntryByUserName)(ValkeyModuleCtx *ctx,
-                                                               ValkeyModuleString *user,
-                                                               ValkeyModuleString *object,
-                                                               ValkeyModuleACLLogEntryReason reason) VALKEYMODULE_ATTR;
+VALKEYMODULE_API int (*ValkeyModule_ACLAddLogEntry)(ValkeyModuleCtx *ctx,
+                                                    ValkeyModuleUser *user,
+                                                    ValkeyModuleString *object,
+                                                    ValkeyModuleACLLogEntryReason reason) VALKEYMODULE_ATTR;
+VALKEYMODULE_API int (*ValkeyModule_ACLAddLogEntryByUserName)(ValkeyModuleCtx *ctx,
+                                                              ValkeyModuleString *user,
+                                                              ValkeyModuleString *object,
+                                                              ValkeyModuleACLLogEntryReason reason) VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_AuthenticateClientWithACLUser)(ValkeyModuleCtx *ctx,
                                                                    const char *name,
                                                                    size_t len,

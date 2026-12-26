@@ -14,7 +14,7 @@ use crate::tls::TlsFiles;
 #[command(
     name = "gemini-crdt-syncer",
     version,
-    about = "Production cross-datacenter sync daemon for gemini-crdt on Valkey 9.1+"
+    about = "Production cross-datacenter sync daemon for gemini-crdt on Valkey 9.1.5+"
 )]
 pub struct Cli {
     /// Log level: TRACE, DEBUG, INFO, WARN/WARNING, ERROR

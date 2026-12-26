@@ -1,6 +1,6 @@
-"""Extra Head-to-Head Benchmark Suites for Valkey 9.1.1 (Modules 6-9).
+"""Extra Head-to-Head Benchmark Suites for Valkey 9.1.5 (Modules 6-9).
 
-Covers the four modules added to complete full 9-module Valkey 9.1.1 benchmarking:
+Covers the four modules added to complete full 9-module Valkey 9.1.5 benchmarking:
   - ratelimit : gemini-ratelimit (RL.*) vs production EVALSHA Lua (GCRA + Composite 3D)
   - queue     : gemini-queue (Q.*) vs BullMQ-style multi-key EVALSHA Lua (FIFO/Priority/DAG/Delayed)
   - crdt      : gemini-crdt (CRDT.*) vs Native Valkey + Tombstone GC + Rust vs Python crdt-syncer
@@ -22,7 +22,7 @@ from typing import Any
 
 
 # ---------------------------------------------------------------------------
-# Lua Baselines (fair EVALSHA equivalents running on the exact same Valkey 9.1.1)
+# Lua Baselines (fair EVALSHA equivalents running on the exact same Valkey 9.1.5)
 # ---------------------------------------------------------------------------
 
 # 1a. Single-rule GCRA Lua (equivalent to RL.THROTTLE)

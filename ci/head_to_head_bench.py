@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Reproducible Head-to-Head Benchmark Suite for gemini-module (All 9 Modules, Valkey 9.1).
+"""Reproducible Head-to-Head Benchmark Suite for gemini-module (All 9 Modules, Valkey 9.1.5).
 
-Compares in identical Linux Docker containers (Valkey 9.1 + jemalloc-5.3.0, pure
+Compares in identical Linux Docker containers (Valkey 9.1.5 + jemalloc-5.3.0, pure
 127.0.0.1 loopback via `--network container:<target>`):
-  - gemini-module (HEAD on Valkey 9.1 + all 9 gemini_*.so modules + Rust crdt-syncer)
+  - gemini-module (HEAD on Valkey 9.1.5 + all 9 gemini_*.so modules + Rust crdt-syncer)
   - Valkey Bundle 9.0.5  (valkey/valkey-bundle:9.0: valkey-bloom, valkey-json, valkey-search)
   - RedisBloom 2.6.25    (bundled in gemini-module:valkey9 at /opt/redisbloom.so)
   - Redis Stack          (optional: pass --redis-stack-image redis/redis-stack-server:7.2.0-v18)
-  - In-container Valkey 9.1 Native / EVALSHA Lua baselines (bitmap, ratelimit, queue, crdt, graph)
+  - In-container Valkey 9.1.5 Native / EVALSHA Lua baselines (bitmap, ratelimit, queue, crdt, graph)
 
 Benchmarks (All 9 Modules):
   1. Bloom Filter (gemini-bloom): BF.ADD / BF.EXISTS + memory
@@ -40,6 +40,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from valkey_runtime import require_runtime
 
 
 # ---------------------------------------------------------------------------
@@ -1109,6 +1111,15 @@ def run_in_container_pair(
         subprocess.run(["docker", "rm", "-f", cid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def load_previous_results(path: Path) -> dict[str, Any]:
+    previous = json.loads(path.read_text())
+    try:
+        require_runtime(previous.get("environment", {}).get("valkey_server", ""))
+    except ValueError as error:
+        raise ValueError(f"Run a full benchmark before merging partial results. {error}") from error
+    return previous
+
+
 def orchestrate(args: argparse.Namespace) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     gemini_img = args.gemini_image
@@ -1148,6 +1159,7 @@ def orchestrate(args: argparse.Namespace) -> None:
         ["docker", "run", "--rm", "--entrypoint", "valkey-server", gemini_img, "--version"], text=True
     ).strip()
 
+    require_runtime(valkey_ver)
     out_dir = repo_root / "doc" / "benchmarks"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_json = out_dir / "head_to_head_results.json"
@@ -1159,7 +1171,7 @@ def orchestrate(args: argparse.Namespace) -> None:
     partial = any(selective_flags)
     existing: dict[str, Any] = {}
     if partial and out_json.exists():
-        existing = json.loads(out_json.read_text())
+        existing = load_previous_results(out_json)
 
     report: dict[str, Any] = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
@@ -1188,7 +1200,7 @@ def orchestrate(args: argparse.Namespace) -> None:
 
     def run_timeseries() -> None:
         ts_rs_img = redis_stack_img or "redis/redis-stack-server:7.2.0-v18"
-        print("=== [TimeSeries 1/2] gemini-timeseries (Valkey 9.1 + jemalloc) ===")
+        print("=== [TimeSeries 1/2] gemini-timeseries (Valkey 9.1.5 + jemalloc) ===")
         report["timeseries"]["gemini"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
@@ -1214,7 +1226,7 @@ def orchestrate(args: argparse.Namespace) -> None:
             print(f"[skip] Redis Stack image '{ts_rs_img}' not found locally")
 
     def run_bitmap() -> None:
-        print("=== [Bitmap] gemini-bitmap (RB.*) vs Valkey 9.1 Native Bitmap ===")
+        print("=== [Bitmap] gemini-bitmap (RB.*) vs Valkey 9.1.5 Native Bitmap ===")
         report["bitmap"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
@@ -1227,7 +1239,7 @@ def orchestrate(args: argparse.Namespace) -> None:
         checkpoint_save()
 
     def run_graph() -> None:
-        print("=== [Graph] gemini-graph (G.*) vs Lua Set-BFS (Valkey 9.1 + jemalloc) ===")
+        print("=== [Graph] gemini-graph (G.*) vs Lua Set-BFS (Valkey 9.1.5 + jemalloc) ===")
         report["graph"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
@@ -1240,7 +1252,7 @@ def orchestrate(args: argparse.Namespace) -> None:
         checkpoint_save()
 
     def run_ratelimit() -> None:
-        print("=== [RateLimit] gemini-ratelimit (RL.*) vs EVALSHA Lua (Valkey 9.1 + jemalloc) ===")
+        print("=== [RateLimit] gemini-ratelimit (RL.*) vs EVALSHA Lua (Valkey 9.1.5 + jemalloc) ===")
         report["ratelimit"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
@@ -1253,7 +1265,7 @@ def orchestrate(args: argparse.Namespace) -> None:
         checkpoint_save()
 
     def run_queue() -> None:
-        print("=== [Queue] gemini-queue (Q.*) vs BullMQ-style Multi-Key Lua (Valkey 9.1 + jemalloc) ===")
+        print("=== [Queue] gemini-queue (Q.*) vs BullMQ-style Multi-Key Lua (Valkey 9.1.5 + jemalloc) ===")
         report["queue"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
@@ -1271,7 +1283,7 @@ def orchestrate(args: argparse.Namespace) -> None:
             default_linux_bin = repo_root / "tools" / "crdt-syncer" / "target" / "linux" / "release" / "gemini-crdt-syncer"
             if default_linux_bin.exists():
                 syncer_in_container = "/work/tools/crdt-syncer/target/linux/release/gemini-crdt-syncer"
-        print("=== [CRDT + Syncer] gemini-crdt (CRDT.*) + Rust crdt-syncer (Valkey 9.1 + jemalloc) ===")
+        print("=== [CRDT + Syncer] gemini-crdt (CRDT.*) + Rust crdt-syncer (Valkey 9.1.5 + jemalloc) ===")
         report["crdt"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
@@ -1314,7 +1326,7 @@ def orchestrate(args: argparse.Namespace) -> None:
         return
 
     # --- Full 9-Module Suite ---
-    print("=== [1/9] Standalone: gemini-module (bloom/json/search/bitmap on Valkey 9.1 + jemalloc) ===")
+    print("=== [1/9] Standalone: gemini-module (bloom/json/search/bitmap on Valkey 9.1.5 + jemalloc) ===")
     report["standalone"]["gemini"] = run_in_container_pair(
         repo_root, gemini_img, gemini_img,
         [
@@ -1336,7 +1348,7 @@ def orchestrate(args: argparse.Namespace) -> None:
     run_crdt()
 
     if not args.only_gemini:
-        print("=== [2/5] Standalone: RedisBloom 2.6.25 (Valkey 9.1 + jemalloc) ===")
+        print("=== [2/5] Standalone: RedisBloom 2.6.25 (Valkey 9.1.5 + jemalloc) ===")
         report["standalone"]["redisbloom"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
@@ -1441,7 +1453,7 @@ def orchestrate(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Reproducible Head-to-Head Benchmark for gemini-module (Valkey 9.1, All 9 Modules)")
+    parser = argparse.ArgumentParser(description="Reproducible Head-to-Head Benchmark for gemini-module (Valkey 9.1.5, All 9 Modules)")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--suite",

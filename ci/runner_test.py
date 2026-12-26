@@ -34,6 +34,7 @@ from persistence import RedisPersistence, bgsave, rewrite_aof, wait_persistence
 from search_checks import check_groups, check_hits
 from soak_resp import RespError, renew_lease
 from soak_server import SoakServer, startup_deadline
+from valkey_runtime import require_runtime
 
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "tools/crdt-syncer/tests"), *sys.path]):
@@ -41,6 +42,27 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "tools
 
 
 class RunnerTest(unittest.TestCase):
+    def test_valkey_runtime_pin(self):
+        current = "Valkey server v=9.1.5 sha=00000000:0 malloc=jemalloc-5.3.0"
+        require_runtime(current)
+        for token in ("9.1.1", "9.1.4", "9.1.50", "9.1.5-rc1", "9.2.0"):
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, "9.1.5"):
+                require_runtime(current.replace("9.1.5", token))
+        with self.assertRaises(ValueError):
+            require_runtime(current.replace("Valkey", "Redis"))
+
+    def test_partial_bench_rejects_old_or_unknown_runtime(self):
+        from head_to_head_bench import load_previous_results
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.json"
+            for previous in ("{}", '{"environment":{"valkey_server":"Valkey server v=9.1.1 sha=old"}}'):
+                path.write_text(previous)
+                with self.assertRaisesRegex(ValueError, "full benchmark"):
+                    load_previous_results(path)
+                self.assertEqual(path.read_text(), previous)
+            path.write_text('{"environment":{"valkey_server":"Valkey server v=9.1.5 sha=ok"},"graph":{"n":1}}')
+            self.assertEqual(load_previous_results(path)["graph"], {"n": 1})
+
     def test_mq_replica_timeout_prevents_promotion(self):
         primary, replica = Mock(), Mock()
         primary.client.return_value.execute.return_value = b"master_repl_offset:42\r\n"
