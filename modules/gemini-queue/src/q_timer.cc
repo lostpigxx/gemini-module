@@ -244,7 +244,9 @@ void UnmarkQueueSlotsImporting(ValkeyModuleCtx* ctx, const ValkeyModuleSlotRange
   } else {
     ForEachQueueSlot(ranges, count, [&](int s) {
       auto& ref = g_importing_slots[static_cast<size_t>(s)];
-      if (ref == 0 || --ref != 0) return;
+      if (ref == 0) return;
+      --ref;
+      if (ref != 0) return;
       if (g_importing_slot_count > 0) --g_importing_slot_count;
       drain_slot(s);
     });

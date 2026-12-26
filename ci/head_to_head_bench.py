@@ -49,6 +49,7 @@ from typing import Any
 # Avoid stalling Valkey Bundle during bulk indexing of 128-D vectors.
 # Use the same small pipeline on every target, including cluster loads.
 VECTOR_BATCH = 16
+CLUSTER_SLOTS = ((0, 5460), (5461, 10922), (10923, 16383))
 CATEGORIES = ["tech", "science", "finance", "health", "sports", "gaming", "music", "travel"]
 VOCAB = [
     "redis", "search", "vector", "hybrid", "cluster", "memory", "latency", "throughput",
@@ -120,7 +121,7 @@ def measure_concurrent(worker_fn, threads: int, duration_s: float) -> dict[str, 
     stop_at = time.perf_counter() + duration_s
     counts = [0] * threads
     lats: list[list[float]] = [[] for _ in range(threads)]
-    errors = [0] * threads
+    failures: list[Exception | None] = [None] * threads
 
     def run(tid: int):
         c = 0
@@ -132,8 +133,9 @@ def measure_concurrent(worker_fn, threads: int, duration_s: float) -> dict[str, 
                 worker_fn(tid, i)
                 local_lats.append((time.perf_counter() - s) * 1000.0)
                 c += 1
-            except Exception:
-                errors[tid] += 1
+            except Exception as exc:
+                failures[tid] = exc
+                break
             i += 1
         counts[tid] = c
 
@@ -144,13 +146,18 @@ def measure_concurrent(worker_fn, threads: int, duration_s: float) -> dict[str, 
     for t in ts:
         t.join()
     elapsed = time.perf_counter() - t0
+    for tid, failure in enumerate(failures):
+        if failure is not None:
+            raise RuntimeError(f"Cluster worker {tid} failed, refusing to report partial throughput") from failure
+        if counts[tid] == 0:
+            raise RuntimeError(f"Cluster worker {tid} completed no queries")
     total = sum(counts)
     all_lats = [x for sub in lats for x in sub]
     all_lats.sort()
     return {
         "threads": threads,
         "ops": total,
-        "errors": sum(errors),
+        "errors": sum(failure is not None for failure in failures),
         "elapsed_s": round(elapsed, 3),
         "qps": round(total / elapsed, 1) if elapsed > 0 else 0.0,
         "p50_ms": pct(all_lats, 0.50),
@@ -199,6 +206,30 @@ def extract_search_doc_ids(res: Any) -> list[str]:
 # ---------------------------------------------------------------------------
 # Worker mode (runs INSIDE Linux container over 127.0.0.1 loopback)
 # ---------------------------------------------------------------------------
+
+def verify_cluster_recall(clients, corpus) -> None:
+    """Check each coordinator can return a known vector from each slot range."""
+    from redis.crc import key_slot
+
+    probes = {}
+    for i, (_, blob) in enumerate(corpus):
+        key = f"c:{i}"
+        slot = key_slot(key.encode())
+        shard = next(n for n, (lo, hi) in enumerate(CLUSTER_SLOTS) if lo <= slot <= hi)
+        probes.setdefault(shard, (key, blob))
+        if len(probes) == len(clients):
+            break
+    if len(probes) != len(clients):
+        raise RuntimeError("Missing vector probe for a cluster shard")
+    for node, client in enumerate(clients):
+        for shard, (key, blob) in probes.items():
+            reply = client.execute_command(
+                "FT.SEARCH", "cidx", "*=>[KNN 10 @vec $v EF_RUNTIME 64]",
+                "PARAMS", "2", "v", blob, "NOCONTENT", "DIALECT", "2",
+            )
+            if key not in extract_search_doc_ids(reply):
+                raise RuntimeError(f"Coordinator {node} missed {key} on shard {shard}")
+
 
 def server_metadata(r, target: str) -> dict[str, str]:
     server = r.info("server")
@@ -894,7 +925,7 @@ def run_worker(args: argparse.Namespace) -> None:
             # Create 3-master cluster if slots not yet assigned
             cinfo = clients[0].execute_command("CLUSTER", "INFO").decode()
             if "cluster_state:ok" not in cinfo:
-                for c, (lo, hi) in zip(clients, [(0, 5460), (5461, 10922), (10923, 16383)]):
+                for c, (lo, hi) in zip(clients, CLUSTER_SLOTS):
                     c.execute_command("CLUSTER", "ADDSLOTS", *range(lo, hi + 1))
                 for p in ports[1:]:
                     clients[0].execute_command("CLUSTER", "MEET", "127.0.0.1", p)
@@ -960,6 +991,9 @@ def run_worker(args: argparse.Namespace) -> None:
             pipe.execute()
 
         time.sleep(1.0)
+
+        if is_cluster:
+            verify_cluster_recall(clients, corpus)
 
         # Thread-local connections distributed round-robin across cluster nodes
         thread_conns = [
@@ -1382,16 +1416,17 @@ def orchestrate(args: argparse.Namespace) -> None:
         report["cluster"]["valkey_3n"] = run_in_container_pair(
             repo_root, gemini_img, valkey_img,
             [
+                # Valkey Search 1.0.3 requires the module flag in a config file.
+                "echo 'loadmodule /usr/lib/valkey/libsearch.so --use-coordinator' > /tmp/search.conf && "
                 "mkdir -p /tmp/n1 /tmp/n2 /tmp/n3 && "
-                "valkey-server --dir /tmp/n1 --bind 127.0.0.1 --port 7001 --save '' --appendonly no --loglevel warning "
+                "valkey-server /tmp/search.conf --dir /tmp/n1 --bind 127.0.0.1 --port 7001 --save '' --appendonly no --loglevel warning "
                 "--cluster-enabled yes --cluster-config-file n1.conf --cluster-node-timeout 5000 "
-                "--loadmodule /usr/lib/valkey/libsearch.so --daemonize yes && "
-                "valkey-server --dir /tmp/n2 --bind 127.0.0.1 --port 7002 --save '' --appendonly no --loglevel warning "
+                "--daemonize yes && "
+                "valkey-server /tmp/search.conf --dir /tmp/n2 --bind 127.0.0.1 --port 7002 --save '' --appendonly no --loglevel warning "
                 "--cluster-enabled yes --cluster-config-file n2.conf --cluster-node-timeout 5000 "
-                "--loadmodule /usr/lib/valkey/libsearch.so --daemonize yes && "
-                "valkey-server --dir /tmp/n3 --bind 127.0.0.1 --port 7003 --save '' --appendonly no --loglevel warning "
-                "--cluster-enabled yes --cluster-config-file n3.conf --cluster-node-timeout 5000 "
-                "--loadmodule /usr/lib/valkey/libsearch.so"
+                "--daemonize yes && "
+                "valkey-server /tmp/search.conf --dir /tmp/n3 --bind 127.0.0.1 --port 7003 --save '' --appendonly no --loglevel warning "
+                "--cluster-enabled yes --cluster-config-file n3.conf --cluster-node-timeout 5000"
             ],
             ["--suite", "cluster", "--target", "valkey", "--ports", "7001,7002,7003"] + quick_flag,
         )
