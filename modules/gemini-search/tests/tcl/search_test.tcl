@@ -3223,6 +3223,32 @@ test_assert "FT.SEARCH FILTER numeric option filters with inclusive/exclusive bo
   if {$failed} { error "ASYNC_MIN_DOCS=$threshold $msg" }
 }
 
+test_assert "FT.SEARCH intersects INKEYS, FILTER and GEOFILTER before pagination" {
+  r FT.CREATE optflt SCHEMA price NUMERIC loc GEO
+  r FT.ADD optflt f1 FIELDS price 10 loc 0,0
+  r FT.ADD optflt f2 FIELDS price 20 loc 0.01,0
+  r FT.ADD optflt f3 FIELDS price 30 loc 2,0
+  r FT.ADD optflt f4 FIELDS price 40 loc 0.02,0
+  set saved [lindex [r FT.CONFIG GET ASYNC_MIN_DOCS] 0 1]
+  set failed [catch {
+    foreach threshold {0 1} {
+      r FT.CONFIG SET ASYNC_MIN_DOCS $threshold
+      assert_filter_hits optflt {INKEYS 0} {}
+      assert_filter_hits optflt {INKEYS 4 f3 missing f1 f3} {f1 f3}
+      assert_filter_hits optflt {GEOFILTER loc 0 0 1500 m} {f1 f2}
+      assert_filter_hits optflt {INKEYS 1 f3 GEOFILTER loc 0 0 3 km} {}
+      assert_filter_hits optflt {INKEYS 3 f1 f2 f3 FILTER price (10 50 GEOFILTER loc 0 0 3 km LIMIT 0 1} {f2}
+      if {![catch {r FT.SEARCH optflt "*" INKEYS 0 GEOFILTER price 0 0 3 km} err] ||
+          ![string match "*GEOFILTER field is not a GEO field*" $err]} {
+        error "Expected invalid GEO field even for an empty result, got $err"
+      }
+    }
+  } msg]
+  r FT.CONFIG SET ASYNC_MIN_DOCS $saved
+  r FT.DROPINDEX optflt
+  if {$failed} { error "ASYNC_MIN_DOCS=$threshold $msg" }
+}
+
 # ============================================================
 # Phase 34: Scoring & Result Enhancements
 # ============================================================
