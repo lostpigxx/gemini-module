@@ -154,12 +154,17 @@ def main():
 
         post_sub = kv_to_dict(clients[1].cmd("G.SUBGRAPH", k0, "SEEDS", 1, "alice", "DEPTH", 2, "DIR", "OUT"))
         assert len(post_sub["nodes"]) == 4
+        post_sub_compact = kv_to_dict(
+            clients[1].cmd("G.SUBGRAPH", k0, "SEEDS", 1, "alice", "DEPTH", 2, "DIR", "OUT", "COMPACT")
+        )
+        assert len(post_sub_compact["nodes"]) == 4
+        assert post_sub_compact["edges"][0] == ["alice", "proj_b", "WORKS_ON"]
         hist_nbrs = clients[1].cmd("G.NEIGHBORS", k0, "alice", "DIR", "OUT", "AT", 1500)
         assert len(hist_nbrs) == 1 and kv_to_dict(hist_nbrs[0])["node"] == "proj_a"
         sp = kv_to_dict(clients[1].cmd("G.SHORTESTPATH", k0, "proj_b", "db_pg", "WEIGHTED"))
         assert sp["found"] == 1 and sp["length"] == 2 and sp["total_weight"] == "3"
         ppr = clients[1].cmd("G.PPR", k0, "SEEDS", 1, "alice", "1.0", "WEIGHTED_SEEDS", "ITER", 20, "TOPK", 5, "EXCLUDE_SEEDS")
-        assert len(ppr) == 3 and ppr[0][0] == "proj_b"
+        assert len(ppr) == 3 and kv_to_dict(ppr[0])["node"] == "proj_b" and float(kv_to_dict(ppr[0])["score"]) > 0.0
 
         moved_after = False
         try:

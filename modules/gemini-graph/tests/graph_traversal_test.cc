@@ -373,3 +373,48 @@ TEST(GraphTraversalTest, PathOverflowOnlyFailsWhenNoFinitePathCanWin) {
   q.max_depth = 1;
   EXPECT_FALSE(FindShortestPath(g, q).weight_overflow);
 }
+
+TEST(GraphAlgoTest, WeightedPprDenseMatchesSparseAndConvergesAccurately) {
+  Graph g;
+  EdgeAddOptions add;
+  add.autocreate = true;
+  // Build a non-unit weighted cyclic graph with expired edges mixed in.
+  add.weight = 1.5;
+  ASSERT_EQ(g.AddEdge("n0", "n1", "R", add), GraphErr::kOk);
+  add.weight = 3.0;
+  ASSERT_EQ(g.AddEdge("n0", "n2", "R", add), GraphErr::kOk);
+  add.weight = 0.75;
+  ASSERT_EQ(g.AddEdge("n1", "n2", "R", add), GraphErr::kOk);
+  add.weight = 2.25;
+  ASSERT_EQ(g.AddEdge("n2", "n0", "R", add), GraphErr::kOk);
+  add.weight = 0.5;
+  ASSERT_EQ(g.AddEdge("n2", "n3", "R", add), GraphErr::kOk);
+  // Expired edge should be ignored in CURRENT mode.
+  add.weight = 100.0;
+  add.temporal.valid_from_ms = 100;
+  add.temporal.valid_to_ms = 200;
+  ASSERT_EQ(g.AddEdge("n0", "n3", "R", add), GraphErr::kOk);
+
+  PprQuery q;
+  q.seeds = {{g.FindNodeId("n0"), 0.7}, {g.FindNodeId("n1"), 0.3}};
+  q.alpha = 0.85;
+  q.iterations = 50;
+  q.top_k = 10;
+
+  auto dense_res = ComputePPR(g, q);
+  ASSERT_EQ(dense_res.size(), 4u);
+  double sum = 0.0;
+  for (const auto& item : dense_res) sum += item.score;
+  EXPECT_NEAR(sum, 1.0, 1e-6);
+
+  // Add >16384 isolated nodes to force sparse mode without promotion and verify exact parity.
+  for (int i = 0; i < 20000; ++i) {
+    ASSERT_EQ(g.SetNode("iso_" + std::to_string(i), {}), GraphErr::kOk);
+  }
+  auto sparse_res = ComputePPR(g, q);
+  ASSERT_EQ(sparse_res.size(), dense_res.size());
+  for (size_t i = 0; i < dense_res.size(); ++i) {
+    EXPECT_EQ(sparse_res[i].node_id, dense_res[i].node_id);
+    EXPECT_DOUBLE_EQ(sparse_res[i].score, dense_res[i].score);
+  }
+}

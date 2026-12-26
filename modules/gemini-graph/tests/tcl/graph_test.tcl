@@ -21,6 +21,7 @@ proc redis_read_reply_typed {fd} {
     "-" { error $data }
     ":" { return [list ":" $data] }
     "," { return [list "," $data] }
+    "#" { return [list "#" $data] }
     "_" { return [list "_" "(nil)"] }
     "$" {
       set len $data
@@ -58,6 +59,67 @@ proc write_command {fd args} {
   }
   puts -nonewline $fd $cmd
   flush $fd
+}
+
+proc redis_command_typed {fd args} {
+  write_command $fd {*}$args
+  return [redis_read_reply_typed $fd]
+}
+
+proc redis_read_reply_tree {fd} {
+  gets $fd line
+  set type [string index $line 0]
+  set data [string trimright [string range $line 1 end] "\r"]
+
+  switch $type {
+    "+" { return [list "+" $data] }
+    "-" { error $data }
+    ":" { return [list ":" $data] }
+    "," { return [list "," $data] }
+    "#" { return [list "#" $data] }
+    "_" { return [list "_" "(nil)"] }
+    "$" {
+      set len $data
+      if {$len == -1} { return [list "$" "(nil)"] }
+      set payload [read $fd [expr {$len + 2}]]
+      return [list "$" [string range $payload 0 end-2]]
+    }
+    "*" {
+      set count $data
+      if {$count == -1} { return [list "*" "(nil)"] }
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [redis_read_reply_tree $fd]
+      }
+      return [list "*" $result]
+    }
+    "%" {
+      set count [expr {$data * 2}]
+      set result {}
+      for {set i 0} {$i < $count} {incr i} {
+        lappend result [redis_read_reply_tree $fd]
+      }
+      return [list "%" $result]
+    }
+    default {
+      error "Unknown reply type: $type ($line)"
+    }
+  }
+}
+
+proc redis_command_tree {fd args} {
+  write_command $fd {*}$args
+  return [redis_read_reply_tree $fd]
+}
+
+proc tree_kv_get {map_node key} {
+  set items [lindex $map_node 1]
+  for {set i 0} {$i < [llength $items]} {incr i 2} {
+    if {[lindex [lindex $items $i] 1] eq $key} {
+      return [lindex $items [expr {$i + 1}]]
+    }
+  }
+  return {}
 }
 
 proc redis_command {fd args} {
@@ -186,8 +248,8 @@ redis_command $fd DEL exact recovered
 assert_eq [redis_command $fd G.NODE.SET g1 alice LABELS 2 Person Engineer PROPS 2 name Alice age 30] 1 "create alice"
 assert_eq [redis_command $fd G.NODE.EXISTS g1 alice] 1 "alice exists"
 assert_eq [redis_command $fd G.NODE.SET g1 alice LABELS 1 Lead PROPS 1 age 31] 0 "upsert alice"
-assert_err {redis_command $fd G.NODE.SET g1 alice NX} "already exists" "NX fails on existing"
-assert_err {redis_command $fd G.NODE.SET g1 nobody XX} "not found" "XX fails on missing"
+assert_err {redis_command $fd G.NODE.SET g1 alice NX} "GNODEEXISTS" "NX fails on existing with typed prefix"
+assert_err {redis_command $fd G.NODE.SET g1 nobody XX} "GNODENOTFOUND" "XX fails on missing with typed prefix"
 
 set ninfo [redis_command $fd G.NODE.GET g1 alice]
 assert_eq [kv_get $ninfo id] "alice" "node id"
@@ -207,7 +269,7 @@ assert_eq $e1 1 "superseded edge id 1"
 
 set replacement [redis_command $fd G.EDGE.GET g1 $e1]
 assert_true [expr {[kv_get $replacement created_at] > 2000}] "creation time independent from AT"
-assert_err {redis_command $fd G.EDGE.SUPERSEDE g1 $e0 alice proj_c WORKS_ON AT 3000 AUTOCREATE} "not current" "reject repeated supersede"
+assert_err {redis_command $fd G.EDGE.SUPERSEDE g1 $e0 alice proj_c WORKS_ON AT 3000 AUTOCREATE} "GSUPERSEDED" "reject repeated supersede with typed prefix"
 set old_e [redis_command $fd G.EDGE.GET g1 $e0]
 assert_eq [kv_get $old_e valid_to] 2000 "old edge expired at 2000"
 assert_eq [kv_get $old_e superseded_by] $e1 "old edge superseded_by new"
@@ -285,6 +347,17 @@ set sub [redis_command $fd G.SUBGRAPH g1 SEEDS 1 alice DEPTH 2 DIR OUT]
 assert_eq [llength [kv_get $sub nodes]] 4 "2-hop current subgraph has 4 nodes"
 assert_eq [kv_get $sub truncated] 0 "not truncated"
 
+# G.SUBGRAPH COMPACT returns [src, dst, type] 3-element arrays for edges
+set sub_compact [redis_command $fd G.SUBGRAPH g1 SEEDS 1 alice DEPTH 2 DIR OUT COMPACT]
+assert_eq [llength [kv_get $sub_compact nodes]] 4 "COMPACT subgraph has 4 nodes"
+set compact_edges [kv_get $sub_compact edges]
+assert_eq [llength $compact_edges] [llength [kv_get $sub edges]] "COMPACT subgraph edge count matches"
+foreach ce $compact_edges {
+  assert_eq [llength $ce] 3 "COMPACT edge is 3-element (src dst type) array"
+}
+assert_eq [lindex $compact_edges 0] {alice proj_b WORKS_ON} "COMPACT first edge is alice->proj_b WORKS_ON"
+assert_eq [kv_get $sub_compact truncated] 0 "COMPACT not truncated"
+
 foreach cap {0 1} {
   set sub [redis_command $fd G.SUBGRAPH g1 SEEDS 3 alice alice proj_b DIR BOTH MAX_NODES $cap WITH_PROPS]
   assert_eq [llength [kv_get $sub nodes]] $cap "seed cap $cap"
@@ -293,7 +366,7 @@ foreach cap {0 1} {
 }
 redis_command $fd G.EDGE.ADD heavy a b R WEIGHT 1e308 AUTOCREATE
 redis_command $fd G.EDGE.ADD heavy b c R WEIGHT 1e308 AUTOCREATE
-assert_err {redis_command $fd G.SHORTESTPATH heavy a c WEIGHTED} "overflow" "unrepresentable shortest path"
+assert_err {redis_command $fd G.SHORTESTPATH heavy a c WEIGHTED} "GOVERFLOW" "unrepresentable shortest path with typed prefix"
 redis_command $fd DEL heavy
 assert_true [expr {[string first "persistence_counter_scope:process_local_key_callbacks" \
     [redis_command $fd INFO GeminiGraph]] >= 0}] "INFO states persistence scope"
@@ -309,7 +382,42 @@ assert_eq [kv_get $sp_w total_weight] "3" "weighted total_weight 3"
 
 set ppr [redis_command $fd G.PPR g1 SEEDS 1 alice 1.0 WEIGHTED_SEEDS ITER 20 TOPK 5 EXCLUDE_SEEDS]
 assert_eq [llength $ppr] 3 "PPR returns 3 reachable nodes"
-assert_eq [lindex [lindex $ppr 0] 0] "proj_b" "PPR top-1 is proj_b"
+assert_eq [kv_get [lindex $ppr 0] node] "proj_b" "PPR top-1 is proj_b"
+assert_true [expr {[kv_get [lindex $ppr 0] score] > 0.0}] "PPR top-1 score > 0"
+
+# 3b. RESP3 Native Types (Bool, Double, Map) verification on a dedicated RESP3 connection
+set fd3 [redis_connect 127.0.0.1 $port]
+redis_command $fd3 HELLO 3
+set sp3 [redis_command_tree $fd3 G.SHORTESTPATH g1 proj_b db_pg WEIGHTED]
+assert_eq [lindex $sp3 0] "%" "RESP3 G.SHORTESTPATH is Map"
+assert_eq [tree_kv_get $sp3 found] [list "#" "t"] "RESP3 G.SHORTESTPATH found is Bool true"
+assert_eq [lindex [tree_kv_get $sp3 total_weight] 0] "," "RESP3 G.SHORTESTPATH total_weight is Double"
+assert_true [expr {[lindex [tree_kv_get $sp3 total_weight] 1] == 3.0}] "RESP3 total_weight value == 3.0"
+set sp3_miss [redis_command_tree $fd3 G.SHORTESTPATH g1 db_pg alice]
+assert_eq [tree_kv_get $sp3_miss found] [list "#" "f"] "RESP3 G.SHORTESTPATH miss found is Bool false"
+
+set sub3 [redis_command_tree $fd3 G.SUBGRAPH g1 SEEDS 1 alice DEPTH 2 DIR OUT]
+assert_eq [tree_kv_get $sub3 truncated] [list "#" "f"] "RESP3 G.SUBGRAPH truncated is Bool false"
+set sub3_edges [lindex [tree_kv_get $sub3 edges] 1]
+assert_eq [lindex [tree_kv_get [lindex $sub3_edges 0] weight] 0] "," "RESP3 G.SUBGRAPH edge weight is Double"
+set sub3_trunc [redis_command_tree $fd3 G.SUBGRAPH g1 SEEDS 1 alice DEPTH 2 DIR OUT MAX_NODES 1]
+assert_eq [tree_kv_get $sub3_trunc truncated] [list "#" "t"] "RESP3 G.SUBGRAPH truncated is Bool true"
+set sub3_empty [redis_command_tree $fd3 G.SUBGRAPH no_such_graph SEEDS 1 alice]
+assert_eq [tree_kv_get $sub3_empty truncated] [list "#" "f"] "RESP3 G.SUBGRAPH missing key truncated is Bool false"
+
+set nbr3 [redis_command_tree $fd3 G.NEIGHBORS g1 alice DIR OUT]
+assert_eq [lindex [lindex [lindex $nbr3 1] 0] 0] "%" "RESP3 G.NEIGHBORS item is Map"
+assert_eq [lindex [tree_kv_get [lindex [lindex $nbr3 1] 0] weight] 0] "," "RESP3 G.NEIGHBORS weight is Double"
+
+set edge3 [redis_command_tree $fd3 G.EDGE.GET g1 $e1]
+assert_eq [lindex [tree_kv_get $edge3 weight] 0] "," "RESP3 G.EDGE.GET weight is Double"
+
+set ppr3 [redis_command_tree $fd3 G.PPR g1 SEEDS 1 alice 1.0 WEIGHTED_SEEDS ITER 20 TOPK 5 EXCLUDE_SEEDS]
+set ppr3_first [lindex [lindex $ppr3 1] 0]
+assert_eq [lindex $ppr3_first 0] "%" "RESP3 G.PPR item is Map"
+assert_eq [lindex [tree_kv_get $ppr3_first node] 1] "proj_b" "RESP3 G.PPR top-1 node is proj_b"
+assert_eq [lindex [tree_kv_get $ppr3_first score] 0] "," "RESP3 G.PPR score is Double"
+close $fd3
 
 # 4. G.INFO, MEMORY USAGE, COPY, DEBUG DIGEST, INFO GeminiGraph
 set ginfo [redis_command $fd G.INFO g1]
@@ -464,8 +572,8 @@ assert_eq [redis_command $fd EXISTS evil_key] 0 "no key created on corrupt G.LOA
 
 # Empty label rejected; max-depth cap error; PPR node named weighted_seeds not misparsed
 assert_err {redis_command $fd G.NODE.SET g1 bad_lbl_node LABELS 1 ""} "invalid argument" "empty label rejected"
-assert_err {redis_command $fd G.SUBGRAPH g1 SEEDS 1 alice DEPTH 99} "max-depth" "DEPTH exceeding max-depth rejected"
-assert_err {redis_command $fd G.SHORTESTPATH g1 alice db_pg MAX_DEPTH 99} "max-depth" "MAX_DEPTH exceeding max-depth rejected"
+assert_err {redis_command $fd G.SUBGRAPH g1 SEEDS 1 alice DEPTH 99} "GDEPTHLIMIT" "DEPTH exceeding max-depth rejected with typed prefix"
+assert_err {redis_command $fd G.SHORTESTPATH g1 alice db_pg MAX_DEPTH 99} "GDEPTHLIMIT" "MAX_DEPTH exceeding max-depth rejected with typed prefix"
 
 assert_eq [redis_command $fd G.NODE.SET ppr_kw weighted_seeds LABELS 1 Entity] 1 "create node named weighted_seeds"
 redis_command $fd G.EDGE.ADD ppr_kw weighted_seeds target_n WEIGHTED_SEEDS AUTOCREATE
@@ -661,8 +769,8 @@ assert_err {redis_command $fd G.EDGE.SET cov_g $ce1 WEIGHT -1} "invalid weight" 
 assert_err {redis_command $fd G.EDGE.SET cov_g $ce1 PROPS 3 k1} "invalid PROPS" "G.EDGE.SET invalid PROPS"
 assert_err {redis_command $fd G.EDGE.SET cov_g $ce1 BOGUS} "syntax error" "G.EDGE.SET syntax error"
 assert_err {redis_command $fd G.EDGE.SET cov_g bad_id WEIGHT 1} "invalid edge_id" "G.EDGE.SET bad id"
-assert_err {redis_command $fd G.EDGE.SET cov_g 9999 WEIGHT 1} "not found" "G.EDGE.SET missing edge"
-assert_err {redis_command $fd G.EDGE.SET no_such_key 0 WEIGHT 1} "not found" "G.EDGE.SET missing key"
+assert_err {redis_command $fd G.EDGE.SET cov_g 9999 WEIGHT 1} "GEDGENOTFOUND" "G.EDGE.SET missing edge with typed prefix"
+assert_err {redis_command $fd G.EDGE.SET no_such_key 0 WEIGHT 1} "GEDGENOTFOUND" "G.EDGE.SET missing key with typed prefix"
 assert_err {redis_command $fd G.EDGE.SET str_key 0 WEIGHT 1} "WRONGTYPE" "G.EDGE.SET WRONGTYPE"
 assert_err {redis_command $fd G.EDGE.SET cov_g} "wrong number of arguments" "G.EDGE.SET wrong arity"
 
@@ -742,7 +850,7 @@ assert_err {redis_command $fd G.EDGE.GET str_key 0} "WRONGTYPE" "G.EDGE.GET WRON
 assert_eq [redis_command $fd G.EDGE.DEL no_such_key 0] 0 "G.EDGE.DEL missing key"
 assert_err {redis_command $fd G.EDGE.DEL cov_g bad_id} "invalid edge_id" "G.EDGE.DEL bad id"
 assert_err {redis_command $fd G.EDGE.DEL str_key 0} "WRONGTYPE" "G.EDGE.DEL WRONGTYPE"
-assert_err {redis_command $fd G.EDGE.ADD cov_g ghost1 ghost2 T} "not found" "G.EDGE.ADD missing nodes without AUTOCREATE"
+assert_err {redis_command $fd G.EDGE.ADD cov_g ghost1 ghost2 T} "GNODENOTFOUND" "G.EDGE.ADD missing nodes without AUTOCREATE with typed prefix"
 assert_err {redis_command $fd G.EDGE.ADD cov_g n1 n2 T VALID_FROM 500 VALID_TO 100} "invalid temporal" "G.EDGE.ADD bad window"
 assert_err {redis_command $fd G.EDGE.ADD cov_g n1 n2 T BOGUS} "syntax error" "G.EDGE.ADD syntax error"
 assert_eq [redis_command $fd G.EDGE.EXPIRE no_such_key 0] 0 "G.EDGE.EXPIRE missing key"
@@ -750,7 +858,7 @@ assert_err {redis_command $fd G.EDGE.EXPIRE cov_g bad_id} "invalid edge_id" "G.E
 assert_err {redis_command $fd G.EDGE.EXPIRE cov_g $ce1 AT bad} "invalid AT" "G.EDGE.EXPIRE bad AT"
 assert_err {redis_command $fd G.EDGE.EXPIRE cov_g $ce1 BOGUS 123} "syntax error" "G.EDGE.EXPIRE syntax error"
 assert_err {redis_command $fd G.EDGE.EXPIRE cov_g $ce1 BOGUS} "wrong number of arguments" "G.EDGE.EXPIRE wrong arity"
-assert_err {redis_command $fd G.EDGE.SUPERSEDE no_such_key 0 n1 n2 T} "not found" "G.EDGE.SUPERSEDE missing key"
+assert_err {redis_command $fd G.EDGE.SUPERSEDE no_such_key 0 n1 n2 T} "GEDGENOTFOUND" "G.EDGE.SUPERSEDE missing key with typed prefix"
 assert_err {redis_command $fd G.EDGE.SUPERSEDE cov_g bad_id n1 n2 T} "invalid old_edge_id" "G.EDGE.SUPERSEDE bad id"
 assert_err {redis_command $fd G.EDGE.SUPERSEDE cov_g $ce1 n1 n2 T WEIGHT -1} "invalid weight" "G.EDGE.SUPERSEDE bad weight"
 assert_err {redis_command $fd G.EDGE.SUPERSEDE cov_g $ce1 n1 n2 T BOGUS} "syntax error" "G.EDGE.SUPERSEDE syntax error"

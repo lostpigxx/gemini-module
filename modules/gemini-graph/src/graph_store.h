@@ -83,7 +83,10 @@ class Graph {
   GraphErr SetNode(std::string_view ext_id, const NodeSetOptions& opts, bool* created_out = nullptr,
                    bool* modified_out = nullptr);
   const NodeRecord* GetNode(std::string_view ext_id) const noexcept;
-  const NodeRecord* GetNodeById(NodeId id) const noexcept;
+  const NodeRecord* GetNodeById(NodeId id) const noexcept {
+    if (id >= nodes_.size() || !nodes_[id].alive) return nullptr;
+    return &nodes_[id];
+  }
   NodeId FindNodeId(std::string_view ext_id) const noexcept;
   bool NodeExists(std::string_view ext_id) const noexcept;
   bool DelNode(std::string_view ext_id);
@@ -95,7 +98,10 @@ class Graph {
   // Edge CRUD & Bi-temporal operations
   GraphErr AddEdge(std::string_view src_ext, std::string_view dst_ext, std::string_view type,
                    const EdgeAddOptions& opts, EdgeId* edge_id_out = nullptr);
-  const EdgeRecord* GetEdge(EdgeId id) const noexcept;
+  const EdgeRecord* GetEdge(EdgeId id) const noexcept {
+    if (id < edges_.size()) return edges_[id].alive ? &edges_[id] : nullptr;
+    return GetSparseEdge(id);
+  }
   GraphErr SetEdge(EdgeId id, const EdgeUpdateOptions& opts, bool* modified_out = nullptr, bool replay = false);
   bool DelEdge(EdgeId id);
   GraphErr ExpireEdge(EdgeId id, int64_t at_ts_ms, bool* modified_out = nullptr, bool replay = false);
@@ -108,7 +114,30 @@ class Graph {
 
   // Fast temporal check for an adjacency entry (avoids EdgeStore lookup on current-only queries).
   bool EdgeMatchesFilter(const AdjEntry& entry, const std::vector<SymId>& type_filter,
-                         const TimeFilter& tf) const noexcept;
+                         const TimeFilter& tf) const noexcept {
+    if (entry.IsDeleted()) return false;
+    if (!type_filter.empty()) {
+      bool matched = false;
+      for (SymId s : type_filter) {
+        if (s == entry.type_id) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+    switch (tf.mode) {
+      case TimeFilterMode::kCurrent:
+        return !entry.IsExpired();
+      case TimeFilterMode::kAll:
+        return true;
+      case TimeFilterMode::kAt: {
+        const EdgeRecord* er = GetEdge(entry.edge_id);
+        return er && er->temporal.IsActiveAt(tf.ts_ms);
+      }
+    }
+    return false;
+  }
 
   // Symbol table access
   SymbolTable& Symbols() noexcept { return symbols_; }
@@ -165,6 +194,7 @@ class Graph {
   void UnlinkSupersededLinks(EdgeId eid) noexcept;
   void PushFreeEdge(EdgeId eid);
   EdgeId PopFreeEdge();
+  const EdgeRecord* GetSparseEdge(EdgeId id) const noexcept;
 
   SymbolTable symbols_;
   ExtIdMap ext_to_id_;
