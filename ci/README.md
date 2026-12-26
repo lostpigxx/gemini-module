@@ -2,7 +2,7 @@
 
 This directory contains the CI orchestration scripts, compatibility/migration tests, Cluster integration tests, benchmarks, and soak testing frameworks for `gemini-module`.
 
-GitHub Actions runs seven Linux jobs. The [maintainability gate](../doc/maintainability.md) compares C++ and Rust with the PR base. Separate jobs run Clang checks and fuzzers, and test the Rust CRDT syncer. The x86_64 jobs cover GTest with sanitizers, AVX2 SIMD, and **Valkey 9.1.1** runtime tests including RedisBloom 2.6.25 comparisons. The ARM64 job builds all nine modules in Release mode, runs the full GTest suite, then loads those same binaries in a native Valkey 9.1.1 container. See [GitHub Actions](../doc/github_actions.md) for triggers, local commands, and release packages.
+GitHub Actions runs seven Linux jobs. The [maintainability gate](../doc/maintainability.md) compares C++ and Rust with the PR base. Separate jobs run Clang checks and fuzzers, and test the Rust CRDT syncer. The x86_64 jobs cover GTest with sanitizers, AVX2 SIMD, and **Valkey 9.1.5** runtime tests including RedisBloom 2.6.25 comparisons. The ARM64 job builds all nine modules in Release mode, runs the full GTest suite, then loads those same binaries in a native Valkey 9.1.5 container. See [GitHub Actions](../doc/github_actions.md) for triggers, local commands, and release packages.
 
 ## Test runner limits and diagnostics
 
@@ -23,7 +23,7 @@ This runs the same nine-module RESP2/RESP3 SDK test and JSON RDB/AOF restart tes
 The PR workflow sets `SKIP_SOAK_ON_FAILURE=1` to skip Soak only after integration failures have been reported.
 The default, main and Release runs collect both stages even on failure.
 Only runtime modes accept `SKIP_BUILD=1`. Empty CTest selections, disabled Python assertions, invalid job limits and
-missing OpenSSL for integration fail the run. Actions checks `EXPECTED_SERVER` (`Valkey server v=9.1.1 `) and sets `REQUIRE_REDISBLOOM=1`
+missing OpenSSL for integration fail the run. Actions checks `EXPECTED_SERVER` (`Valkey server v=9.1.5 `) and sets `REQUIRE_REDISBLOOM=1`
 for Valkey 9.1 integration (comparing against reference RedisBloom 2.6.25). Linux runtime jobs run under `run_isolated.py` to catch leaked daemons.
 `runner_test.py` checks cleanup, port reservations, worker failures, restart negotiation, failover routing,
 node suspension and deadlines for replication and persistence.
@@ -99,7 +99,7 @@ including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF c
 | `ci/all_modules_atomic_slot_migration_test.py` | 9-Module Atomic Slot Migration | Loads all 9 modules simultaneously on a 3-node Valkey 9.1 cluster (2 primaries + 1 replica, AOF on target) and verifies `CLUSTER MIGRATESLOTS` digest parity, replica sync, secondary index cleanup, post-migration ops, AOF reload, and cancelled migration cleanup. | `python3 ci/all_modules_atomic_slot_migration_test.py ./build` |
 | `ci/search_eviction_oom_test.py` | Eviction & OOM | Verifies `allkeys-lru`/`volatile-lru` zero-ghost-doc parity and `noeviction` OOM boundary under `maxmemory`. | `python3 ci/search_eviction_oom_test.py ./build/gemini_search.so` |
 | `ci/search_ha_multimodule_test.py` | HA & Multi-Module | Master→Replica `PSYNC`, `BGREWRITEAOF` replay, bidirectional `gemini_json.so` + `gemini_search.so` load-order & `BGSAVE` recovery. | `python3 ci/search_ha_multimodule_test.py ./build/gemini_json.so ./build/gemini_search.so` |
-| `ci/search_p0_regression_test.py` | Audit Regression | Regression suite for `fork()` AB-BA deadlock, `aof-use-rdb-preamble`, OOM accounting, `FT.CONFIG` security, `SWAPDB`, and Top-K `PSYNC`. | `python3 ci/search_p0_regression_test.py ./build/gemini_search.so ./build/gemini_bloom.so` |
+| `ci/search_p0_regression_test.py` | Audit Regression | Regression suite for `fork()` AB-BA deadlock, `aof-use-rdb-preamble`, OOM accounting, `FT.CONFIG` security, `SWAPDB`, Top-K `PSYNC`, and forced asynchronous INKEYS pipelines over RESP2 and RESP3. | `python3 ci/search_p0_regression_test.py ./build/gemini_search.so ./build/gemini_bloom.so` |
 | `ci/json_cluster_test.py` | JSON Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`/`CROSSSLOT`, and live slot `MIGRATE` fidelity for `gemini-json`. | `python3 ci/json_cluster_test.py ./build/gemini_json.so` |
 | `ci/bitmap_cluster_test.py` | Bitmap Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`/`CROSSSLOT`, `RB.OP`/`RB.OPCARD` slot validation, and live `MIGRATE` for `gemini-bitmap`. | `python3 ci/bitmap_cluster_test.py ./build/gemini_bitmap.so` |
 | `ci/timeseries_cluster_test.py` | TimeSeries Cluster | 3-node Valkey 9.1 Cluster routing, `MOVED`/`CROSSSLOT`, Compaction Rules, and live `MIGRATE` for `gemini-timeseries`. | `python3 ci/timeseries_cluster_test.py ./build/gemini_timeseries.so` |
@@ -120,12 +120,12 @@ including fragmented INFO and HELLO, invalid RESP lengths and stale RDB or AOF c
 ## Docker CI
 
 A single offline-capable Valkey 9.1 CI image is provided:
-- [Dockerfile.valkey9](../Dockerfile.valkey9) builds from the preloaded [ci/Dockerfile.valkey9-deps](Dockerfile.valkey9-deps) image (`valkey/valkey:9.1.1`, Debian 13 / GCC 14), compiles reference `RedisBloom 2.6.25` from `deps/` offline, builds all 9 modules with Ninja, and runs the full `ci/run_tests.sh` suite with `EXPECTED_SERVER="Valkey server v=9.1."` and `REQUIRE_REDISBLOOM=1`.
+- [Dockerfile.valkey9](../Dockerfile.valkey9) builds from the preloaded [ci/Dockerfile.valkey9-deps](Dockerfile.valkey9-deps) image (`valkey/valkey:9.1.5`, Debian 13 / GCC 14), compiles reference `RedisBloom 2.6.25` from `deps/` offline, builds all 9 modules with Ninja, and runs the full `ci/run_tests.sh` suite with `EXPECTED_SERVER="Valkey server v=9.1.5 "` and `REQUIRE_REDISBLOOM=1`.
 
 ```bash
 # On a connected builder for the target architecture (optional APT_MIRROR for faster Debian downloads)
-docker build -f ci/Dockerfile.valkey9-deps -t gemini-module:valkey9-deps-v1 .
-docker save -o valkey9-deps.tar gemini-module:valkey9-deps-v1
+docker build -f ci/Dockerfile.valkey9-deps -t gemini-module:valkey9-deps-9.1.5 .
+docker save -o valkey9-deps.tar gemini-module:valkey9-deps-9.1.5
 
 # Transfer the archive separately from the checkout. On the offline host:
 docker load -i valkey9-deps.tar
@@ -141,7 +141,7 @@ docker run --rm \
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 ```
 
-For strict offline runs use `OFFLINE=1 bash ci/run_all_envs.sh` (fails early if `VALKEY9_DEPS_IMAGE` is missing). Set `VALKEY9_BASE_IMAGE` to override the base tag (e.g. `valkey/valkey:9.1`).
+For strict offline runs use `OFFLINE=1 bash ci/run_all_envs.sh` (fails early if `VALKEY9_DEPS_IMAGE` is missing). For a local mirror, set `VALKEY9_BASE_IMAGE` to its exact 9.1.5 image. Rebuild the dependency image before going offline. The previous v1 image contains a server that can stall pipelined blocking commands.
 
 ---
 
@@ -182,7 +182,7 @@ The repository provides two tiers of soak testing:
 
 ### 2. Full-Stack Soak (`ci/soak_full/`)
 
-For a one-hour run, open **Actions → Soak → Run workflow**, select `main` and start the workflow. Two native Linux runners build the modules and run `mini --profile default` in parallel on x86_64 and ARM64 with Valkey 9.1.1. Each job has a 90-minute timeout and continues independently if its peer fails. Soak has no schedule, push, PR or Release trigger.
+For a one-hour run, open **Actions → Soak → Run workflow**, select `main` and start the workflow. Two native Linux runners build the modules and run `mini --profile default` in parallel on x86_64 and ARM64 with Valkey 9.1.5. Each job has a 90-minute timeout and continues independently if its peer fails. Soak has no schedule, push, PR or Release trigger.
 
 Each job shows the report summary and uploads `soak-mini-linux-<arch>-attempt-<n>` for 14 days. The artifact includes `report.md`, `metrics.csv`, `metrics.sqlite`, `console.log` and any available failure diagnostics. The `disk.csv` file records free space in the workspace and `/tmp` every 30 seconds.
 

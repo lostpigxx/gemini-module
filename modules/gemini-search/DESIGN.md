@@ -6,7 +6,7 @@ gemini-search 是一个基于 C++20 从零实现的 Redis 全文检索、向量�
 
 ### 1.1 目标平台与定位
 
-- **目标服务端版本**：仅面向 **Valkey 9.1+**（基线 Valkey 9.1.1），支持 `CLUSTER MIGRATESLOTS` 原子槽迁移与 Hash 字段级过期（`HEXPIRE` / `HPEXPIRE` / `HSETEX`）。
+- **目标服务端版本**：仅面向 **Valkey 9.1+**（基线 Valkey 9.1.5），支持 `CLUSTER MIGRATESLOTS` 原子槽迁移与 Hash 字段级过期（`HEXPIRE` / `HPEXPIRE` / `HSETEX`）。
 - **Clean-room 原则**：严格仅基于公开命令文档（redis.io）和学术算法（BM25、Porter2、Double Metaphone、HNSW arXiv:1603.09320、RRF、Ray Casting、Chan 并行方差、HyperLogLog、T-Digest）独立设计与实现，禁止阅读或引用 RediSearch 源码（RSALv2/SSPL）。
 - **数据格式** 单机、主从和集群统一使用 RDB AUX v7。`GmSearch-` 的模块编码版本为 15，HNSW 图块版本为 2。
 
@@ -162,7 +162,7 @@ modules/gemini-search/
 - **Python 长稳测试**：
   - 单机 `ci/search_soak_test.py`（RESP2 + RESP3，60s ~500k ops，内存增量 `+0.20 MB`）；
   - 集群 `ci/search_cluster_soak_test.py`（3 节点混合 `HSET`/`JSON.SET`/`DEL`/`FT.SEARCH`/`FT.HYBRID`/`FT.AGGREGATE`/跨节点 `FT.CURSOR`/在线 `MIGRATE`，20s 实测 ~60k ops，零重复、零拒帧、内存增量 `+0.12 MB`）。
-- **Docker CI**：在 `Dockerfile.valkey9`（Valkey 9.1.1）中通过 `ci/run_tests.sh` 并行运行全 9 模块集成、兼容、Cluster、原子槽迁移、Chaos 与 Soak 回归。
+- **Docker CI**：在 `Dockerfile.valkey9`（Valkey 9.1.5）中通过 `ci/run_tests.sh` 并行运行全 9 模块集成、兼容、Cluster、原子槽迁移、Chaos 与 Soak 回归。
 
 ---
 

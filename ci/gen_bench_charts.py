@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -530,6 +531,9 @@ def generate_all(json_path: Path) -> None:
     st = data.get("standalone", {})
     cl = data.get("cluster", {})
     env = data.get("environment", {})
+    vk_ver = env.get("valkey_server", "Valkey")
+    version = re.search(r"\bv=(\d+\.\d+\.\d+)", vk_ver)
+    vk_label = f"Valkey {version[1]}" if version else "Valkey"
 
     gem = st.get("gemini", {})
     val = st.get("valkey", {})
@@ -671,11 +675,11 @@ def generate_all(json_path: Path) -> None:
     if gr and gr.get("subgraph_d2"):
         svg_grouped_bars(
             out_dir / "graph_comparison.svg",
-            f"gemini-graph on Valkey 9.1.1 ({gr.get('n_nodes', 5000):,} nodes, {gr.get('n_edges', 25000):,} edges)",
+            f"gemini-graph on {vk_label} ({gr.get('n_nodes', 5000):,} nodes, {gr.get('n_edges', 25000):,} edges)",
             f"Higher is better (QPS) · G.SUBGRAPH (depth=2, max {gr.get('subgraph_bound', 50)} nodes / 100 edges) vs Lua Set-BFS",
             ["G.NEIGHBORS\n(CURRENT)", "G.NEIGHBORS\n(AT ts)", "SUBGRAPH d=2\n(Full / Compact)", "SHORTESTPATH\n(BFS)", "G.PPR\n(Weighted)"],
             [
-                ("gemini-graph (Valkey 9.1.1)", COLORS["gemini"], [
+                (f"gemini-graph ({vk_label})", COLORS["gemini"], [
                     gr.get("neighbors_current", {}).get("qps", 0.0),
                     gr.get("neighbors_at_ts", {}).get("qps", 0.0),
                     gr.get("subgraph_d2", {}).get("gemini_compact", gr.get("subgraph_d2", {}).get("gemini", {})).get("qps", 0.0),
@@ -698,7 +702,7 @@ def generate_all(json_path: Path) -> None:
     if rl and rl.get("gcra_throttle"):
         svg_grouped_bars(
             out_dir / "ratelimit_comparison.svg",
-            "gemini-ratelimit (RL.*) vs Production EVALSHA Lua (Valkey 9.1.1)",
+            f"gemini-ratelimit (RL.*) vs Production EVALSHA Lua ({vk_label})",
             "Higher is better (QPS) · Single-key C++20 composite quota vs Lua GCRA & 3D RPM+TPM+Concurrency",
             ["GCRA Throttle", "3D Acquire+Settle", "RL.PEEK"],
             [
@@ -721,7 +725,7 @@ def generate_all(json_path: Path) -> None:
     if qu and qu.get("lifecycle_1"):
         svg_grouped_bars(
             out_dir / "queue_comparison.svg",
-            "gemini-queue (Q.*) vs BullMQ-Style Multi-Key Lua (Valkey 9.1.1)",
+            f"gemini-queue (Q.*) vs BullMQ-Style Multi-Key Lua ({vk_label})",
             "Higher is better (Ops/s or Jobs/s) · Single-key C++20 state machine vs multi-key Hash/ZSet Lua",
             ["1-Job Cycle\n(Enq+Deq+Ack)", "Batch Dequeue\n(COUNT 16, jobs/s)", "5-Node DAG\n(jobs/s)"],
             [
@@ -758,7 +762,7 @@ def generate_all(json_path: Path) -> None:
             svg_grouped_bars(
                 out_dir / "crdt_syncer_comparison.svg",
                 "gemini-crdt Cross-DC Syncer: Rust gemini-crdt-syncer vs Python Reference",
-                "Higher is better (keys/sec synced across 2 Valkey 9.1.1 sites over 127.0.0.1)",
+                f"Higher is better (keys/sec synced across 2 {vk_label} sites over 127.0.0.1)",
                 sync_cats,
                 [("Sync Throughput (keys/s)", COLORS["gemini"], sync_vals)],
                 "Keys / sec",
@@ -766,9 +770,8 @@ def generate_all(json_path: Path) -> None:
 
     # 5. Full Per-Module Markdown Report
     git_sha = env.get("git_sha", "HEAD")
-    vk_ver = env.get("valkey_server", "Valkey 9.1.1")
     md: list[str] = [
-        f"# Head-to-Head Benchmark Report (`gemini-module` on Valkey 9.1.1 · `{git_sha}`)",
+        f"# Head-to-Head Benchmark Report (`gemini-module` on {vk_label} · `{git_sha}`)",
         "",
         f"> Generated: `{data.get('timestamp', '')}`<br>",
         f"> Server: `{vk_ver}`<br>",
@@ -780,7 +783,7 @@ def generate_all(json_path: Path) -> None:
         "## Reproduce",
         "",
         "```bash",
-        "# Full 9-module Valkey 9.1.1 suite",
+        f"# Full 9-module {vk_label} suite",
         "python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.2.0-v18",
         "",
         "# Single-module incremental runs",
@@ -800,7 +803,7 @@ def generate_all(json_path: Path) -> None:
     ]
 
     for label, d in [
-        ("**gemini-bloom (Valkey 9.1.1)**", gem),
+        (f"**gemini-bloom ({vk_label})**", gem),
         ("Valkey Bloom 1.0.1", val),
         ("RedisBloom 2.6.25", rb),
         ("Redis Stack", rs),
@@ -828,7 +831,7 @@ def generate_all(json_path: Path) -> None:
         "|---|---:|---:|---:|---:|---:|",
     ]
     for label, d in [
-        ("**gemini-json (Valkey 9.1.1)**", gem),
+        (f"**gemini-json ({vk_label})**", gem),
         ("Valkey JSON 1.0.2", val),
         ("Redis Stack", rs),
     ]:
@@ -888,7 +891,7 @@ def generate_all(json_path: Path) -> None:
         "| Engine | Index Throughput | `used_memory` Δ | BM25 Single QPS (P99) | BM25 + TAG QPS (P99) | `FT.AGGREGATE` QPS (P99) | `FT.HYBRID` RRF QPS (P99) |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for label, d in [("**gemini-search (Valkey 9.1.1)**", gem), ("Redis Stack", rs)]:
+    for label, d in [(f"**gemini-search ({vk_label})**", gem), ("Redis Stack", rs)]:
         ft = d.get("fulltext")
         if ft:
             hy = ft.get("hybrid_rrf")
@@ -922,7 +925,7 @@ def generate_all(json_path: Path) -> None:
                 q1, q3 = g1[wkey]["qps"], g3[wkey]["qps"]
                 scale = f"{q3 / q1:.2f}×" if q1 > 0 else "—"
                 md.append(
-                    f"| **gemini-search (Valkey 9.1.1)** | {wname} "
+                    f"| **gemini-search ({vk_label})** | {wname} "
                     f"| {q1:,.1f} ({g1[wkey]['p99_ms']:.2f} ms) "
                     f"| {q3:,.1f} ({g3[wkey]['p99_ms']:.2f} ms) | **{scale}** |"
                 )
@@ -951,7 +954,7 @@ def generate_all(json_path: Path) -> None:
             "",
             "![Bitmap Comparison](bitmap_comparison.svg)",
             "",
-            "### Throughput on 1M-bit Dense Sets (Same Valkey 9.1.1 + `jemalloc` Container)",
+            f"### Throughput on 1M-bit Dense Sets (Same {vk_label} + `jemalloc` Container)",
             "",
             "| Operation | **`gemini-bitmap` (`RB.*`)** QPS (P99) | **Valkey Native** QPS (P99) | Speedup |",
             "|---|---:|---:|---:|",
@@ -1007,7 +1010,7 @@ def generate_all(json_path: Path) -> None:
             "",
             "### Throughput & Latency (Gorilla Compressed, 100k-sample series + 50 labeled series)",
             "",
-            "| Operation | **`gemini-timeseries` (Valkey 9.1.1)** QPS (P99) | **RedisTimeSeries (Redis Stack 7.2.0)** QPS (P99) | Speedup |",
+            f"| Operation | **`gemini-timeseries` ({vk_label})** QPS (P99) | **RedisTimeSeries (Redis Stack 7.2.0)** QPS (P99) | Speedup |",
             "|---|---:|---:|---:|",
         ]
         for label, key in [
@@ -1036,7 +1039,7 @@ def generate_all(json_path: Path) -> None:
             "",
             "### Compression & Memory Footprint",
             "",
-            "| Metric | **`gemini-timeseries` (Valkey 9.1.1)** | **RedisTimeSeries** | Diff |",
+            f"| Metric | **`gemini-timeseries` ({vk_label})** | **RedisTimeSeries** | Diff |",
             "|---|---:|---:|---:|",
             f"| 100k-sample series (`MEMORY USAGE`) | **{tg.get('memory_100k_kb', 0.0):.1f} KB** | "
             + (f"{tr.get('memory_100k_kb', 0.0):.1f} KB | " if tr else "— | ")
@@ -1071,7 +1074,7 @@ def generate_all(json_path: Path) -> None:
                 else "This historical dataset lacks traversal verification. Rerun the Graph suite before comparing throughput."
             ),
             "",
-            "| Operation | **`gemini-graph` (Valkey 9.1.1)** QPS (P50 / P99) | **Lua Set-BFS Baseline** QPS (P99) | Speedup |",
+            f"| Operation | **`gemini-graph` ({vk_label})** QPS (P50 / P99) | **Lua Set-BFS Baseline** QPS (P99) | Speedup |",
             "|---|---:|---:|---:|",
         ]
         for lbl, key in [

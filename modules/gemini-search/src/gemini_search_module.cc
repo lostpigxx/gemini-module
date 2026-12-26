@@ -244,6 +244,12 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
     return VALKEYMODULE_ERR;
   }
 
+  const int server_version = ValkeyModule_GetServerVersion();
+  if (server_version == 0x00090100 || server_version == 0x00090101) {
+    ValkeyModule_Log(ctx, "warning",
+                     "Valkey 9.1.0 and 9.1.1 may stall pipelined async searches. Upgrade Valkey to 9.1.2 or later.");
+  }
+
   gemini_search::SetSearchAllocator(ValkeyModule_Alloc, ValkeyModule_Free);
 
   ValkeyModule_SetModuleOptions(

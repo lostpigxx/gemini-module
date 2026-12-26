@@ -1,6 +1,12 @@
 # gemini-search (`gemini_search.so`)
 
-Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `GeminiSearch`) for **Valkey 9.1+** (`9.1.1+`), indexing Redis Hash (`ON HASH`) and JSON (`ON JSON`) documents in standalone and Redis Cluster deployments.
+Clean-room full-text, vector, and hybrid search engine (`gemini_search.so`, `GeminiSearch`) for **Valkey 9.1+** (9.1.2+ for asynchronous pipelines), indexing Redis Hash (`ON HASH`) and JSON (`ON JSON`) documents in standalone and Redis Cluster deployments.
+
+## Async Search pipelines
+
+Use Valkey **9.1.2 or later** on each server handling asynchronous requests. CI and the offline build use 9.1.5. Upgrade the server even if you already replaced `gemini_search.so`. On 9.1.0 and 9.1.1 a pipelined request split across reads can remain queued after an earlier blocking command completes. The [server fix](https://github.com/valkey-io/valkey/blob/9.1.2/src/networking.c#L4248-L4269) resumes parsing buffered input.
+
+The [pipeline regression](../../ci/search_p0_regression_test.py) sends 36 searches with 64 keys each, verifies the IDs and order of every reply and checks executor submissions. It also splits a request across reads under a controlled block, for both RESP2 and RESP3.
 
 ## Capabilities
 
