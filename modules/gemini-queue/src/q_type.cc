@@ -18,6 +18,16 @@ OnQueueLoadedHook g_on_queue_loaded_hook = nullptr;
 
 bool HasIoError(ValkeyModuleIO* rdb) { return ValkeyModule_IsIOError && ValkeyModule_IsIOError(rdb) != 0; }
 
+void* DefragAllocCallback(void* ctx, void* ptr) {
+  if (!ValkeyModule_DefragAlloc || !ptr) return nullptr;
+  return ValkeyModule_DefragAlloc(static_cast<ValkeyModuleDefragCtx*>(ctx), ptr);
+}
+
+bool DefragShouldStopCallback(void* ctx) {
+  if (!ValkeyModule_DefragShouldStop || !ctx) return false;
+  return ValkeyModule_DefragShouldStop(static_cast<ValkeyModuleDefragCtx*>(ctx)) != 0;
+}
+
 }  // namespace
 
 QueueModuleConfig& GetQueueConfig() {
@@ -147,6 +157,35 @@ size_t FreeEffortQueue2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   return q->TotalJobs() + 1;
 }
 
-int DefragQueue(ValkeyModuleDefragCtx* /*ctx*/, ValkeyModuleString* /*key*/, void** /*value*/) { return 0; }
+int DefragQueue(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* /*key*/, void** value) {
+  if (!value || !*value || !ValkeyModule_DefragAlloc) return 0;
+  auto* q = static_cast<QueueEngine*>(*value);
+
+  uint64_t cursor = 0;
+  const bool can_yield =
+      (ctx && ValkeyModule_DefragShouldStop && ValkeyModule_DefragCursorGet && ValkeyModule_DefragCursorSet);
+  if (can_yield) {
+    unsigned long raw_cursor = 0;
+    if (ValkeyModule_DefragCursorGet(ctx, &raw_cursor) == VALKEYMODULE_OK) {
+      cursor = static_cast<uint64_t>(raw_cursor);
+    }
+  }
+
+  if (cursor == 0) {
+    if (void* np = ValkeyModule_DefragAlloc(ctx, q)) {
+      q = static_cast<QueueEngine*>(np);
+      *value = q;
+    }
+  }
+
+  bool done = q->DefragStep(&DefragAllocCallback, can_yield ? &DefragShouldStopCallback : nullptr, ctx, &cursor);
+  if (!done) {
+    if (can_yield && ValkeyModule_DefragCursorSet(ctx, static_cast<unsigned long>(cursor)) == VALKEYMODULE_OK) {
+      return 1;
+    }
+    q->DefragStep(&DefragAllocCallback, nullptr, ctx, &cursor);
+  }
+  return 0;
+}
 
 }  // namespace gemini_queue

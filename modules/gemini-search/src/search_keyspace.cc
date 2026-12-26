@@ -1691,10 +1691,6 @@ void OnFlushDbEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent /*eid*/,
       GetAliases().clear();
     }
     {
-      std::unique_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
-      GetSuggestDicts().clear();
-    }
-    {
       std::unique_lock<std::shared_mutex> lk(GetTermDictsMutex());
       GetTermDicts().clear();
     }

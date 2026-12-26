@@ -3,7 +3,7 @@
 Covers:
   - P_rdb_restore_fuzz: Mutate/truncate DUMP payloads for all 6 modules' data types
     (BF/CF/CMS/TOPK/TDigest/JSON/Bitmap/TimeSeries/Graph) and fuzz RESTORE; asserts zero crashes & zero sanitizer hits.
-  - P_rdb_file_fuzz: Copy live dump.rdb (all 6 modules + Search AUX v6 + HNSW), truncate/corrupt at
+  - P_rdb_file_fuzz: Copy live dump.rdb (all 6 modules + Search AUX v7 + HNSW), truncate/corrupt at
     multiple offsets, boot isolated temp redis-server instances, assert graceful rejection (no SIGSEGV/ASan).
   - P_rdb_restart_ps9: Cold-start a second instance from the snapshot and verify
     data integrity across all nine modules.

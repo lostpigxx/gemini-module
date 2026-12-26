@@ -292,10 +292,7 @@ extern "C" GEMINI_MODULE_EXPORT int ValkeyModule_OnLoad(ValkeyModuleCtx* ctx,
         std::shared_lock<std::shared_mutex> lk(GetAliasesMutex());
         n_alias = GetAliases().size();
       }
-      {
-        std::shared_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
-        n_sug = GetSuggestDicts().size() + GetLiveSuggestDictCount();
-      }
+      n_sug = GetLiveSuggestDictCount();
       {
         std::shared_lock<std::shared_mutex> lk(GetTermDictsMutex());
         n_dict = GetTermDicts().size();

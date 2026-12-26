@@ -4163,7 +4163,7 @@ test_assert "FT.SEARCH async non-KNN (BM25 WITHSCORES, SORTBY, HIGHLIGHT, SUMMAR
 }
 
 # ============================================================
-# Phases 59-61: BQ AUX v6, WAND Top-K, ON JSON Arrays
+# Phases 59-61: BQ AUX v7, WAND Top-K, ON JSON Arrays
 # ============================================================
 puts "\n=== Phases 59-61: BQ RDB, WAND Top-K, ON JSON Arrays ==="
 
@@ -4240,10 +4240,10 @@ if {[file exists $json_so_p61]} {
 }
 
 # ============================================================
-# Phase 62: HNSW Direct RDB Persistence (AUX v6) + Restart
+# Phase 62: HNSW Direct RDB Persistence (AUX v7) + Restart
 # ============================================================
 
-puts "\n=== Phase 62: HNSW Direct RDB Persistence (AUX v6) ==="
+puts "\n=== Phase 62: HNSW Direct RDB Persistence (AUX v7) ==="
 
 test_assert "Phase 62: HNSW FP32/SQ8/BQ direct RDB save/load preserves KNN across restart" {
   set p62_port [find_free_port]

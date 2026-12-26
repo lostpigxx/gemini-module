@@ -551,7 +551,7 @@ ci/soak_full/
 | 已落地 | `extreme-hnsw` | 1主1备 | 256MB Bloom + 4MB JSON（`UNLINK`/过期/RDB/AOF 延迟毛刺）、128 层深嵌套与数值边界、Zipf 热点流量（TopK/LFU 保留率）、高频 DDL（`FT.CREATE` initial scan 并发写删 + `FT.ALTER` + `FT.DROPINDEX DD`）、HNSW 高频删插下的内存占比与 recall@10 退化检验 | 已落地 |
 | 已落地 | `tx-script-edge` | 1主1备 | DB 1 `FLUSHDB ASYNC` 隔离、`MOVE`/`RENAME`/`RESTORE ABSTTL` 跨 DB 索引联动、`MULTI/EXEC` 三模块原子批处理 + E8 `PEXPIRE 1` + `WATCH` 冲突回滚、Lua `EVAL` & Redis 7 `FUNCTION`（`FCALL`）effects 复制一致性、`MODULE UNLOAD` 拒绝保护与 `COMMAND INFO` flags 审计（§11 Q6） | 已落地 |
 | 已落地 | `quantized-search` | 1主1备 | `SQ8` & 1-bit `BQ` + 两阶段 `RERANK SQ8` + `OVERSAMPLE` + `BGSAVE`/备库一致性、Adaptive Filtered HNSW（低/中/高选择率）+ `VECTOR_RANGE`、`GEOSHAPE`（`FLAT`/`SPHERICAL WITHIN`）+ CJK 自定义词典 + `ismissing()` + `FILTER` 表达式索引、`FT.HYBRID`（`RRF`/`LINEAR`）+ 5-Reducer `FT.AGGREGATE` | 已落地 |
-| 已落地 | `rdb-fuzz-restart` | 1主1备（推荐 ASan） | 全 6 种模块数据类型 `DUMP`/`RESTORE` 畸形与截断 Fuzz、真实 `dump.rdb`（含 Search AUX v6 & HNSW）多切点截断冷启容错、当前构建的 RDB 冷启动恢复校验（PS9） | 已落地 |
+| 已落地 | `rdb-fuzz-restart` | 1主1备（推荐 ASan） | 全 6 种模块数据类型 `DUMP`/`RESTORE` 畸形与截断 Fuzz、真实 `dump.rdb`（含 Search AUX v7 & HNSW）多切点截断冷启容错、当前构建的 RDB 冷启动恢复校验（PS9） | 已落地 |
 
 后续待办（已记录在案）：
 - **HNSW 长期删插退化深挖**：30–60min `extreme-hnsw` 长跑验证高频删插下 `recall@10` 收敛性与 tombstone 压缩/重建需求

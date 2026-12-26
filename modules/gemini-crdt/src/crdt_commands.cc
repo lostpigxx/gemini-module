@@ -205,9 +205,9 @@ bool SyncAndCheckRecovery(CrdtObject* obj, std::string_view site, bool persist =
   if (!obj->recovery.Active()) return false;
   bool satisfied = obj->folded_gen >= obj->recovery.required_folded_gen;
   if (satisfied) {
-    for (const std::string& p : obj->recovery.required_peers) {
-      if (!site.empty() && p == site) continue;
-      int64_t ps_idx = obj->tables.FindSite(p);
+    for (const RmString& p : obj->recovery.required_peers) {
+      if (!site.empty() && p.View() == site) continue;
+      int64_t ps_idx = obj->tables.FindSite(p.View());
       if (ps_idx < 0 || obj->peers.find(static_cast<uint32_t>(ps_idx)) == obj->peers.end()) {
         satisfied = false;
         break;

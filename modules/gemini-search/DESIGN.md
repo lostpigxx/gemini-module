@@ -8,7 +8,7 @@ gemini-search 是一个基于 C++20 从零实现的 Redis 全文检索、向量�
 
 - **目标服务端版本**：仅面向 **Valkey 9.1+**（基线 Valkey 9.1.1），支持 `CLUSTER MIGRATESLOTS` 原子槽迁移与 Hash 字段级过期（`HEXPIRE` / `HPEXPIRE` / `HSETEX`）。
 - **Clean-room 原则**：严格仅基于公开命令文档（redis.io）和学术算法（BM25、Porter2、Double Metaphone、HNSW arXiv:1603.09320、RRF、Ray Casting、Chan 并行方差、HyperLogLog、T-Digest）独立设计与实现，禁止阅读或引用 RediSearch 源码（RSALv2/SSPL）。
-- **数据格式** 单机、主从和集群统一使用 RDB AUX v6。`GmSearch-` 的模块编码版本为 15，HNSW 图块版本为 2。
+- **数据格式** 单机、主从和集群统一使用 RDB AUX v7。`GmSearch-` 的模块编码版本为 15，HNSW 图块版本为 2。
 
 ---
 
@@ -28,7 +28,7 @@ modules/gemini-search/
     search_agg_cmds.cc       # FT.AGGREGATE / CURSOR / 聚合管道与游标生命周期
     search_aux_cmds.cc       # FT.SUG* / DICT* / SYN* / SPELLCHECK / CONFIG / _DEBUG
     search_keyspace.cc       # ON HASH / ON JSON 扫描、后台增量建索引 Timer、Keyspace 事件与 FLUSHDB/LOADING
-    search_rdb.h/.cc         # AUX v6 持久化与加载校验
+    search_rdb.h/.cc         # AUX v7 持久化与加载校验
     cluster_topology.h/.cc   # Redis Cluster 检测、Cluster Bus Hello 自动发现、slot_to_master/owns_slots、IP 白名单与 FT._DEBUG CLUSTER
     cluster_coordinator.h/.cc # 分布式 Coordinator 状态机（DDL 预备与提交、SchemaSync、FT.SEARCH/HYBRID/AGGREGATE/INFO/TAGVALS/SPELLCHECK/SUG/PROFILE/CURSOR）
     # ── 纯算法核心层（不 include valkeymodule.h，可独立编译运行 GTest）──

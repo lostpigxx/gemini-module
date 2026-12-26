@@ -72,7 +72,7 @@ TEST(QueueCodecTest, RoundTripPreservesDagLeasesDedupAndDigest) {
   EXPECT_EQ(snap_b.visible_at_ms, 1270);
 }
 
-TEST(QueueCodecTest, ActiveDeliveryRetainsOverrideAndAcceptsV1WithoutShorteningDeadline) {
+TEST(QueueCodecTest, ActiveDeliveryRetainsOverrideAndRejectsV1Stream) {
   auto lim = TestLimits();
   QueueEngine q;
   ASSERT_EQ(q.Enqueue({}, 1000, lim).err, QErr::kOk);
@@ -87,13 +87,11 @@ TEST(QueueCodecTest, ActiveDeliveryRetainsOverrideAndAcceptsV1WithoutShorteningD
   EXPECT_EQ(restored.Renew("j1", 778, 0, 1100, lim, &deadline), QErr::kOk);
   EXPECT_EQ(deadline, 31100);
 
-  // A single job with no deps/dedup has a 23-byte tail after the v2 active_ttl_ms field.
+  // GMQU v1 streams are no longer supported.
   bytes[4] = 1;
   bytes.erase(bytes.size() - 23 - 8, 8);
   QueueEngine legacy;
-  ASSERT_EQ(DecodeQueue(bytes, &legacy), QErr::kOk);
-  EXPECT_EQ(legacy.Renew("j1", 778, 0, 1100, lim, &deadline), QErr::kOk);
-  EXPECT_EQ(deadline, 31000);
+  EXPECT_EQ(DecodeQueue(bytes, &legacy), QErr::kUnsupportedVersion);
 }
 
 TEST(QueueCodecTest, DequeueWrapsMaxNextLeaseIdWithoutZeroLease) {

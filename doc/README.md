@@ -29,7 +29,14 @@
 | `gemini-timeseries` (`gemini_timeseries.so`) | [README](../modules/gemini-timeseries/README.md) | [DESIGN](../modules/gemini-timeseries/DESIGN.md) |
 | `gemini-graph` (`gemini_graph.so`) | [README](../modules/gemini-graph/README.md) | [DESIGN](../modules/gemini-graph/DESIGN.md) |
 | `gemini-ratelimit` (`gemini_ratelimit.so`) | [README](../modules/gemini-ratelimit/README.md) | [DESIGN](../modules/gemini-ratelimit/DESIGN.md) |
+| `gemini-queue` (`gemini_queue.so`) | [README](../modules/gemini-queue/README.md) | [DESIGN](../modules/gemini-queue/DESIGN.md) |
 | `gemini-crdt` (`gemini_crdt.so`) | [README](../modules/gemini-crdt/README.md) | [DESIGN](../modules/gemini-crdt/DESIGN.md) · [设计 RFC](gemini-crdt/crdt-design.md) |
+
+### 配套工具文档
+
+| 工具 | 文档 | 说明 |
+|---|---|---|
+| `gemini-crdt-syncer` (`tools/crdt-syncer`) | [README](../tools/crdt-syncer/README.md) | 生产级 Rust 跨机房 CRDT 增量同步守护进程（Direct RESP / HTTP/2+zstd / NATS & Kafka MQ / `redb` 断点续传 / TLS/mTLS / `SIGHUP` 热重载 / Prometheus & OTel） |
 
 ---
 

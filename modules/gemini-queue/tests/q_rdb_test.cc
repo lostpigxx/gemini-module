@@ -96,7 +96,80 @@ TEST_F(QueueRdbTest, RdbSaveLoadCopyDigestAndMemUsage) {
   ComputeCanonicalDigest(decoded_aof, db);
   EXPECT_EQ(std::memcmp(da, db, 16), 0);
 
+  // DefragQueue relocates QueueEngine and all internal heap buffers while preserving state & digest.
+  MockDigest d_before;
+  DigestQueue(d_before.Handle(), q);
+  void* defrag_val = q;
+  EXPECT_EQ(DefragQueue(nullptr, nullptr, &defrag_val), 0);
+  EXPECT_NE(defrag_val, static_cast<void*>(q));
+  q = static_cast<QueueEngine*>(defrag_val);
+  MockDigest d_after;
+  DigestQueue(d_after.Handle(), q);
+  EXPECT_EQ(d_before.bytes, d_after.bytes);
+  // Mutations after defrag remain healthy.
+  ASSERT_EQ(q->Ack("p1", dq[0].lease_id, true, "done_after_defrag", 1200, lim).err, QErr::kOk);
+  EXPECT_EQ(q->Counts().active, 0u);
+  EXPECT_EQ(DefragQueue(nullptr, nullptr, nullptr), 0);
+  void* null_val = nullptr;
+  EXPECT_EQ(DefragQueue(nullptr, nullptr, &null_val), 0);
+
   FreeQueue(copied_raw);
   FreeQueue(loaded);
+  FreeQueue(q);
+}
+
+TEST_F(QueueRdbTest, DefragStepIncrementalYieldAndMidMutation) {
+  auto* q = new (RMAlloc(sizeof(QueueEngine))) QueueEngine();
+  QueueLimits lim;
+  for (int i = 0; i < 600; ++i) {
+    EnqueueOpts o;
+    o.job_id = "yield_job_long_identifier_" + std::to_string(i);
+    o.dedup_key = "yield_dedup_long_identifier_" + std::to_string(i);
+    o.dedup_ttl_ms = 60000;
+    o.payload = "job_payload_exceeding_sso_threshold_" + std::to_string(i);
+    ASSERT_EQ(q->Enqueue(o, 1000 + i, lim).err, QErr::kOk);
+  }
+
+  MockDigest d_before;
+  DigestQueue(d_before.Handle(), q);
+
+  auto reloc = [](void*, void* ptr) -> void* { return Mock_DefragAlloc(nullptr, ptr); };
+  auto always_stop = [](void* ctx) -> bool {
+    ++(*static_cast<int*>(ctx));
+    return true;
+  };
+
+  uint64_t cursor = 0;
+  int checks = 0;
+  int ticks = 0;
+  while (true) {
+    ++ticks;
+    if (q->DefragStep(reloc, always_stop, &checks, &cursor)) break;
+    ASSERT_LT(ticks, 1000);
+  }
+  EXPECT_EQ(cursor, 0u);
+  EXPECT_GE(ticks, 6);  // phase 0 + id_to_slot_ + dedup_map_ + slots_ multiple 256-item slices
+
+  MockDigest d_after;
+  DigestQueue(d_after.Handle(), q);
+  EXPECT_EQ(d_before.bytes, d_after.bytes);
+
+  // Second incremental pass cancelling jobs between ticks must remain safe.
+  cursor = 0;
+  ticks = 0;
+  while (true) {
+    ++ticks;
+    bool done = q->DefragStep(reloc, always_stop, &checks, &cursor);
+    if (ticks == 2) {
+      for (int i = 0; i < 100; ++i) {
+        ASSERT_EQ(q->Cancel("yield_job_long_identifier_" + std::to_string(i), true, 2000, lim).err, QErr::kOk);
+      }
+    }
+    if (done) break;
+    ASSERT_LT(ticks, 1000);
+  }
+  EXPECT_EQ(cursor, 0u);
+  EXPECT_EQ(q->Counts().ready, 500u);
+
   FreeQueue(q);
 }

@@ -393,7 +393,7 @@ test "LOADCHUNK reconciles replacement rules before unrelated DB events" {
   foreach key {load:s load:d load:o} { redis_command $fd TS.CREATE $key }
   redis_command $fd TS.CREATERULE load:s load:d AGGREGATION sum 1000
   set old [redis_command $fd DUMP load:s]
-  set header [binary format a4ccwiccwdii GMTS 1 0 0 4096 0 0 0 0.0 0 0]
+  set header [binary format a4ccwiccwdcci GMTS 2 0 0 4096 0 0 0 0.0 0 0 0]
   set rule [binary format iia6cwwcc 1 6 load:d 1 1000 0 0 0]
   redis_command $fd TS.LOADCHUNK load:s $header$rule
   redis_command $fd SET load:event x

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <unordered_set>
 
 namespace gemini_graph {
@@ -694,39 +695,110 @@ GraphErr Graph::FinalizeRestore() noexcept {
 size_t Graph::MemoryUsage() const noexcept {
   size_t total = sizeof(*this);
   total += symbols_.MemoryUsage() - sizeof(symbols_);
-  auto heap_bytes = [](const RmString& s) {
-    return s.capacity() > RmString{}.capacity() ? s.capacity() + 1 : 0;
-  };
-  for (const auto& entry : ext_to_id_) total += heap_bytes(entry.first);
-  total += ext_to_id_.bucket_count() * sizeof(void*) +
-           ext_to_id_.size() * (sizeof(RmString) + sizeof(NodeId) + 16);
-  total += nodes_.capacity() * sizeof(NodeRecord);
-  total += free_nodes_.capacity() * sizeof(NodeId);
+  for (const auto& entry : ext_to_id_) total += entry.first.HeapBytes();
+  total += ext_to_id_.HeapBytes();
+  total += nodes_.HeapBytes();
+  total += free_nodes_.HeapBytes();
   for (const auto& nr : nodes_) {
     if (!nr.alive) continue;
-    total += heap_bytes(nr.ext_id);
-    total += nr.labels.capacity() * sizeof(SymId);
-    total += nr.props.capacity() * sizeof(PropEntry);
+    total += nr.ext_id.HeapBytes();
+    total += nr.labels.HeapBytes();
+    total += nr.props.HeapBytes();
     for (const auto& p : nr.props) total += p.value.HeapBytes();
-    total += nr.out_edges.capacity() * sizeof(AdjEntry);
-    total += nr.in_edges.capacity() * sizeof(AdjEntry);
+    total += nr.out_edges.HeapBytes();
+    total += nr.in_edges.HeapBytes();
   }
-  total += edges_.capacity() * sizeof(EdgeRecord);
-  total += free_edges_.capacity() * sizeof(EdgeId);
-  total += free_ranges_.capacity() * sizeof(std::pair<EdgeId, EdgeId>);
-  total += sparse_edges_.size() * (sizeof(EdgeRecord) + sizeof(EdgeId) + 4 * sizeof(void*));
+  total += edges_.HeapBytes();
+  total += free_edges_.HeapBytes();
+  total += free_ranges_.HeapBytes();
+  total += sparse_edges_.HeapBytes();
   ForEachEdge([&](EdgeId, const EdgeRecord& er) {
-    total += er.props.capacity() * sizeof(PropEntry);
+    total += er.props.HeapBytes();
     for (const auto& p : er.props) total += p.value.HeapBytes();
   });
-  total += label_index_.bucket_count() * sizeof(void*);
+  total += label_index_.HeapBytes();
   for (const auto& [k, v] : label_index_) {
     (void)k;
-    total += sizeof(SymId) + sizeof(RmVector<NodeId>) + v.capacity() * sizeof(NodeId) + 16;
+    total += v.HeapBytes();
   }
-  total += edge_type_counts_.bucket_count() * sizeof(void*) +
-           edge_type_counts_.size() * (sizeof(SymId) + sizeof(uint64_t) + 16);
+  total += edge_type_counts_.HeapBytes();
   return total;
+}
+
+bool Graph::DefragStep(DefragAllocFn fn, DefragShouldStopFn should_stop, void* ctx, uint64_t* cursor) noexcept {
+  if (!fn) return true;
+  constexpr uint64_t kPhaseShift = 56;
+  constexpr uint64_t kIndexMask = (1ULL << kPhaseShift) - 1;
+  constexpr size_t kCheckInterval = 256;
+
+  uint64_t cur = cursor ? *cursor : 0;
+  uint64_t phase = cur >> kPhaseShift;
+  size_t idx = static_cast<size_t>(cur & kIndexMask);
+
+  if (phase == 0) {
+    symbols_.Defrag(fn, ctx);
+    free_nodes_.Defrag(fn, ctx);
+    free_edges_.Defrag(fn, ctx);
+    free_ranges_.Defrag(fn, ctx);
+    label_index_.Defrag(fn, ctx);
+    edge_type_counts_.Defrag(fn, ctx);
+    sparse_edges_.Defrag(fn, ctx);
+    phase = 1;
+    idx = 0;
+    if (should_stop && should_stop(ctx)) {
+      if (cursor) *cursor = (phase << kPhaseShift) | static_cast<uint64_t>(idx);
+      return false;
+    }
+  }
+
+  if (phase == 1) {
+    if (!ext_to_id_.DefragStep(fn, should_stop, ctx, &idx, kCheckInterval)) {
+      if (cursor) *cursor = (phase << kPhaseShift) | static_cast<uint64_t>(idx);
+      return false;
+    }
+    phase = 2;
+    idx = 0;
+  }
+
+  if (phase == 2) {
+    size_t work = 0;
+    for (; idx < nodes_.size(); ++idx) {
+      nodes_[idx].Defrag(fn, ctx);
+      if (++work >= kCheckInterval) {
+        work = 0;
+        if (should_stop && should_stop(ctx)) {
+          if (cursor) *cursor = (phase << kPhaseShift) | static_cast<uint64_t>(idx + 1);
+          return false;
+        }
+      }
+    }
+    nodes_.DefragBuffer(fn, ctx);
+    phase = 3;
+    idx = 0;
+  }
+
+  if (phase == 3) {
+    size_t work = 0;
+    for (; idx < edges_.size(); ++idx) {
+      edges_[idx].Defrag(fn, ctx);
+      if (++work >= kCheckInterval) {
+        work = 0;
+        if (should_stop && should_stop(ctx)) {
+          if (cursor) *cursor = (phase << kPhaseShift) | static_cast<uint64_t>(idx + 1);
+          return false;
+        }
+      }
+    }
+    edges_.DefragBuffer(fn, ctx);
+  }
+
+  if (cursor) *cursor = 0;
+  return true;
+}
+
+void Graph::Defrag(DefragAllocFn fn, void* ctx) noexcept {
+  uint64_t cursor = 0;
+  DefragStep(fn, nullptr, ctx, &cursor);
 }
 
 GraphStats Graph::GetStats() const noexcept {

@@ -86,8 +86,8 @@ TEST(QueueEngineTest, LeaseSeedDeadlineAndDeliverySpecificRenewal) {
   ASSERT_EQ(second.size(), 1u);
   EXPECT_EQ(second.front().lease_id, 1236u);
   EXPECT_EQ(second.front().lease_expire_at_ms, 700);
-  lim.enforce_lease_deadline = false;  // Restore the original decision from old command AOF.
-  EXPECT_EQ(q.Ack("j1", 1236, true, "", 701, lim).err, QErr::kOk);
+  EXPECT_EQ(q.Ack("j1", 1236, true, "", 701, lim).err, QErr::kLeaseExpired);
+  EXPECT_EQ(q.Ack("j1", 1236, true, "", 699, lim).err, QErr::kOk);
 }
 
 TEST(QueueEngineTest, PriorityAppliesToReadySetAfterBoundedPromotion) {
@@ -701,21 +701,19 @@ TEST(QueueEngineTest, ReplayCascadeRestoresLiveParentsAndIgnoresStaleReverseEdge
 
 TEST(QueueEngineTest, ReplayRejectsMissingOrReusedParentsUnlessForced) {
   auto lim = DefaultLimits();
-  for (auto policy : {ReplayPolicy::kForce, ReplayPolicy::kLegacy}) {
-    QueueEngine q;
-    EnqueueOpts parent, child;
-    parent.job_id = "P";
-    parent.keep_completed = false;
-    child.depends_on = {"P"};
-    child.job_id = "C";
-    ASSERT_EQ(q.Enqueue(parent, 1000, lim).err, QErr::kOk);
-    ASSERT_EQ(q.Enqueue(child, 1000, lim).err, QErr::kOk);
-    ASSERT_EQ(q.Cancel("P", false, 1001, lim).err, QErr::kOk);
-    EXPECT_EQ(q.DlqReplayCount(1, 0, 1002, nullptr), 0u);
-    ASSERT_EQ(q.Enqueue(parent, 1003, lim).err, QErr::kOk);
-    EXPECT_EQ(q.DlqReplayByIds({"C"}, 0, 1004, nullptr), 0u);
-    EXPECT_EQ(q.DlqReplayByIds({"C"}, 0, 1005, nullptr, policy), 1u);
-  }
+  QueueEngine q;
+  EnqueueOpts parent, child;
+  parent.job_id = "P";
+  parent.keep_completed = false;
+  child.depends_on = {"P"};
+  child.job_id = "C";
+  ASSERT_EQ(q.Enqueue(parent, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Enqueue(child, 1000, lim).err, QErr::kOk);
+  ASSERT_EQ(q.Cancel("P", false, 1001, lim).err, QErr::kOk);
+  EXPECT_EQ(q.DlqReplayCount(1, 0, 1002, nullptr), 0u);
+  ASSERT_EQ(q.Enqueue(parent, 1003, lim).err, QErr::kOk);
+  EXPECT_EQ(q.DlqReplayByIds({"C"}, 0, 1004, nullptr), 0u);
+  EXPECT_EQ(q.DlqReplayByIds({"C"}, 0, 1005, nullptr, ReplayPolicy::kForce), 1u);
 }
 
 TEST(QueueEngineTest, ReplayTtlDedupAllowsSelfAndBlocksNewerOwners) {
@@ -739,7 +737,6 @@ TEST(QueueEngineTest, ReplayTtlDedupAllowsSelfAndBlocksNewerOwners) {
     EXPECT_EQ(q.DlqReplayByIds({"old"}, 0, 1101, nullptr), 0u);
     EXPECT_EQ(q.DlqReplayCount(1, 0, 1101, nullptr), 0u);
     EXPECT_EQ(q.DlqReplayByIds({"old"}, 0, 1101, nullptr, ReplayPolicy::kForce), 0u);
-    EXPECT_EQ(q.DlqReplayByIds({"old"}, 0, 1101, nullptr, ReplayPolicy::kLegacy), 1u);
   }
 }
 

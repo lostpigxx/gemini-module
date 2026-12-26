@@ -197,10 +197,7 @@ void AdvanceSlidingWindow(const RuleConfig& cfg, const RuleState& st, int64_t no
 }
 
 size_t HeapBytes(const RmString& s) {
-  // Short strings point inside their containing object on both libc++ and libstdc++.
-  const auto ptr = reinterpret_cast<uintptr_t>(s.data());
-  const auto obj = reinterpret_cast<uintptr_t>(&s);
-  return ptr >= obj && ptr - obj < sizeof(s) ? 0 : s.capacity() + 1;
+  return s.HeapBytes();
 }
 
 }  // namespace
@@ -239,7 +236,7 @@ int QuotaLimiter::FindRuleIndex(std::string_view name) const {
   return -1;
 }
 
-RlErr QuotaLimiter::PrepareUpdate(Rule* rule, const RuleConfig& cfg, std::optional<int64_t> now_ms) const {
+RlErr QuotaLimiter::PrepareUpdate(Rule* rule, const RuleConfig& cfg, int64_t now_ms) const {
   const auto& old = rule->config;
   auto& state = rule->state;
   if (old.type != cfg.type) {
@@ -249,25 +246,25 @@ RlErr QuotaLimiter::PrepareUpdate(Rule* rule, const RuleConfig& cfg, std::option
     const bool new_rate = (cfg.type == RuleType::kTokenBucket &&
                            (cfg.refill_rate != old.refill_rate || cfg.period_ms != old.period_ms)) ||
                           (cfg.type == RuleType::kGcra && (cfg.limit != old.limit || cfg.period_ms != old.period_ms));
-    if (now_ms && (new_rate || new_window)) {
+    if (new_rate || new_window) {
       for (const auto& [id, lease] : leases_) {
-        if (lease.expire_ms <= *now_ms) continue;
+        if (lease.expire_ms <= now_ms) continue;
         for (const auto& entry : lease.entries) {
           if (entry.rule_name == cfg.name && entry.reserved_cost > 0) return RlErr::kActiveReservation;
         }
       }
       if (new_window) {
         int64_t start, prev, curr;
-        AdvanceSlidingWindow(old, state, *now_ms, &start, &prev, &curr);
+        AdvanceSlidingWindow(old, state, now_ms, &start, &prev, &curr);
         if (prev || curr) return RlErr::kActiveReservation;
         state = {};
       } else if (cfg.type == RuleType::kGcra) {
-        auto err = RepriceGcra(rule, cfg, *now_ms);
+        auto err = RepriceGcra(rule, cfg, now_ms);
         if (err != RlErr::kOk) return err;
       }
     }
     if (cfg.type == RuleType::kTokenBucket) {
-      if (now_ms) RefillTokenBucket(old, &state, *now_ms);
+      RefillTokenBucket(old, &state, now_ms);
       const auto cap = cfg.limit * kTokenScale;
       const auto floor = -cfg.max_debt * kTokenScale;
       if (state.tokens_scaled >= cap || state.tokens_scaled < floor) {
@@ -277,17 +274,14 @@ RlErr QuotaLimiter::PrepareUpdate(Rule* rule, const RuleConfig& cfg, std::option
         return RlErr::kInvalidArg;
       }
       state.tokens_scaled = std::clamp(state.tokens_scaled, floor, cap);
-    } else if (!now_ms && cfg.type == RuleType::kGcra) {
-      // Older command AOFs had no update timestamp. Replay their original TAT scaling.
-      state.tat_credit = static_cast<int64_t>(static_cast<__int128>(state.tat_credit) * cfg.limit / old.limit);
     }
   }
   rule->config = cfg;
   return RlErr::kOk;
 }
 
-RlErr QuotaLimiter::SetRule(const RuleConfig& cfg, uint32_t max_rules, std::optional<int64_t> now_ms,
-                            bool* changed, uint64_t* evicted_out) {
+RlErr QuotaLimiter::SetRule(const RuleConfig& cfg, uint32_t max_rules, int64_t now_ms, bool* changed,
+                            uint64_t* evicted_out) {
   if (evicted_out) *evicted_out = 0;
   if (changed) *changed = false;
   RlErr err = ValidateRuleConfig(cfg);
@@ -300,12 +294,10 @@ RlErr QuotaLimiter::SetRule(const RuleConfig& cfg, uint32_t max_rules, std::opti
     Rule updated = existing;
     err = PrepareUpdate(&updated, cfg, now_ms);
     if (err != RlErr::kOk) return err;
-    if (now_ms) {
-      const auto evicted = EvictExpiredLeases(*now_ms);
-      if (evicted_out) *evicted_out = evicted;
-      if (existing.config.type == RuleType::kConcurrency && cfg.type == RuleType::kConcurrency) {
-        updated.state.active_slots = existing.state.active_slots;
-      }
+    const auto evicted = EvictExpiredLeases(now_ms);
+    if (evicted_out) *evicted_out = evicted;
+    if (existing.config.type == RuleType::kConcurrency && cfg.type == RuleType::kConcurrency) {
+      updated.state.active_slots = existing.state.active_slots;
     }
     if (existing.config.type != cfg.type) RemoveReservations(cfg.name);
     existing = std::move(updated);
@@ -321,7 +313,15 @@ bool QuotaLimiter::RemoveReservations(std::string_view name) {
   bool removed = false;
   for (auto it = leases_.begin(); it != leases_.end();) {
     auto& entries = it->second.entries;
-    if (std::erase_if(entries, [name](const LeaseRuleEntry& e) { return e.rule_name == name; })) removed = true;
+    if (gemini::EraseIf(entries, [name](const LeaseRuleEntry& e) { return e.rule_name == name; })) {
+      removed = true;
+      if (!entries.empty() && entries.size() < entries.capacity()) {
+        RmVector<LeaseRuleEntry> tight;
+        tight.reserve(entries.size());
+        for (auto& e : entries) tight.push_back(std::move(e));
+        entries.swap(tight);
+      }
+    }
     if (entries.empty()) it = leases_.erase(it);
     else ++it;
   }
@@ -407,8 +407,7 @@ void QuotaLimiter::IndexLease(const LeaseRecord& rec, int direction) {
     if (it->second == 0) index.erase(it);
   };
   update(lease_expiries_, 1);
-  size_t bytes = sizeof(LeaseMap::value_type) + sizeof(void*) + 2 * HeapBytes(rec.lease_id);
-  bytes += rec.entries.size() * sizeof(LeaseRuleEntry);
+  size_t bytes = 2 * HeapBytes(rec.lease_id) + rec.entries.HeapBytes();
   for (const auto& entry : rec.entries) {
     bytes += HeapBytes(entry.rule_name);
     if (!entry.is_concurrency || !entry.reserved_cost) continue;
@@ -850,7 +849,7 @@ int64_t QuotaLimiter::ApplyQuotaDelta(Rule* rule, int64_t delta, int64_t now_ms,
 }
 
 RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std::vector<SettleItem>& items,
-                           int64_t now_ms, SettleResult* out, bool replay) {
+                           int64_t now_ms, SettleResult* out) {
   if (!out || lease_id.empty()) return RlErr::kInvalidArg;
   *out = SettleResult{};
 
@@ -880,19 +879,17 @@ RlErr QuotaLimiter::Settle(std::string_view lease_id, SettleMode mode, const std
   reservations.reserve(items.size());
   for (size_t i = 0; i < items.size(); ++i) {
     const Rule& rule = rules_[static_cast<size_t>(item_indices[i])];
-    auto entry = std::find_if(entries.begin(), entries.end(), [&](const LeaseRuleEntry& e) {
-      return e.rule_name == rule.config.name;
-    });
-    // Pre-upgrade incremental AOFs could charge an unreserved rule.
-    // New primary writes must have a surviving reservation, even if it is zero.
-    if (entry == entries.end() && !replay) return RlErr::kUnreservedRule;
-    const int64_t reserved = entry == entries.end() ? 0 : entry->reserved_cost;
+    auto entry = std::find_if(entries.begin(), entries.end(),
+                              [&](const LeaseRuleEntry& e) { return e.rule_name == rule.config.name; });
+    // Every settled rule must have a surviving reservation on the lease, even if its cost is zero.
+    if (entry == entries.end()) return RlErr::kUnreservedRule;
+    const int64_t reserved = entry->reserved_cost;
     reservations.push_back(reserved);
     const auto delta = mode == SettleMode::kActual ? items[i].value - reserved : items[i].value;
     if (rule.config.type == RuleType::kGcra && delta > 0) {
       const GcraClock clock(rule, now_ms);
-      if (!FitsMicros(now_ms) ||
-          clock.base + delta * clock.interval > static_cast<__int128>(std::numeric_limits<int64_t>::max()) * clock.limit) {
+      if (!FitsMicros(now_ms) || clock.base + delta * clock.interval >
+                                     static_cast<__int128>(std::numeric_limits<int64_t>::max()) * clock.limit) {
         return RlErr::kInvalidArg;
       }
     }
@@ -1131,7 +1128,9 @@ RlErr QuotaLimiter::RestoreState(std::vector<Rule> rules, std::vector<LeaseRecor
   seen_leases.reserve(leases.size());
   seen_seqs.reserve(leases.size());
   for (const auto& rec : leases) {
-    if (rec.lease_id.empty() || rec.lease_id.size() > kMaxLeaseIdLen) return RlErr::kCorruptData;
+    if (rec.lease_id.empty() || rec.lease_id.size() > kMaxLeaseIdLen || rec.entries.empty()) {
+      return RlErr::kCorruptData;
+    }
     if (!seen_leases.insert(rec.lease_id).second) return RlErr::kCorruptData;
     if (rec.seq == 0 || rec.seq >= effective_next_seq || !seen_seqs.insert(rec.seq).second) {
       return RlErr::kCorruptData;
@@ -1162,7 +1161,6 @@ RlErr QuotaLimiter::RestoreState(std::vector<Rule> rules, std::vector<LeaseRecor
   Clear();
   rules_.assign(std::make_move_iterator(rules.begin()), std::make_move_iterator(rules.end()));
   for (auto& rec : leases) {
-    if (rec.entries.empty()) continue;  // Retire orphaned leases from older snapshots.
     RmString id = rec.lease_id;
     leases_.emplace(std::move(id), std::move(rec));
   }
@@ -1174,16 +1172,16 @@ RlErr QuotaLimiter::RestoreState(std::vector<Rule> rules, std::vector<LeaseRecor
 
 size_t QuotaLimiter::MemoryUsage() const {
   size_t bytes = sizeof(QuotaLimiter);
-  bytes += rules_.capacity() * sizeof(Rule);
+  bytes += rules_.HeapBytes();
   for (const auto& r : rules_) {
     bytes += HeapBytes(r.config.name);
   }
-  bytes += leases_.bucket_count() * sizeof(void*);
+  bytes += leases_.HeapBytes();
   bytes += lease_bytes_ + expiry_heap_.Bytes();
-  constexpr size_t node = sizeof(Expiries::value_type) + 4 * sizeof(void*);
-  bytes += lease_expiries_.size() * node;
+  bytes += lease_expiries_.HeapBytes();
+  bytes += slot_expiries_.HeapBytes();
   for (const auto& [name, deadlines] : slot_expiries_) {
-    bytes += sizeof(SlotExpiries::value_type) + 4 * sizeof(void*) + HeapBytes(name) + deadlines.size() * node;
+    bytes += HeapBytes(name) + deadlines.HeapBytes();
   }
   return bytes;
 }
@@ -1192,6 +1190,15 @@ QuotaLimiter* QuotaLimiter::Clone() const {
   void* raw = RMAlloc(sizeof(QuotaLimiter));
   if (!raw) return nullptr;
   return new (raw) QuotaLimiter(*this);
+}
+
+void QuotaLimiter::Defrag(DefragAllocFn fn, void* ctx) noexcept {
+  if (!fn) return;
+  lease_expiries_.Defrag(fn, ctx);
+  slot_expiries_.Defrag(fn, ctx);
+  rules_.Defrag(fn, ctx);
+  leases_.Defrag(fn, ctx);
+  expiry_heap_.Defrag(fn, ctx);
 }
 
 }  // namespace gemini_ratelimit

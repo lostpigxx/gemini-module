@@ -45,6 +45,7 @@ class WriterTable {
 
   void Clear();
   size_t MemoryUsage() const;
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept;
 
  private:
   struct WriterKey {
@@ -70,6 +71,8 @@ class WriterTable {
 struct RegEntry {
   Dot dot;
   RmString value;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { value.Defrag(fn, ctx); }
 };
 
 // Accumulated increments of one writer: positive sum, negative sum, event count, latest event.
@@ -122,17 +125,28 @@ struct CounterState {
   uint64_t LiveEvents() const;
   // True when the slot of `writer` has a contribution not yet covered by a reset.
   bool SlotLive(uint32_t writer, const CounterSlot& s) const;
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    slots.Defrag(fn, ctx);
+    bases.Defrag(fn, ctx);
+  }
 };
 
 using DotList = RmSmallVec<Dot, 1>;
 
 struct SetState {
   RmMap<RmString, DotList, std::less<>> members;  // member -> live dots (sorted by local Dot)
-  RmMap<Dot, const RmString*> by_dot;             // dot -> member key (points into `members`)
+  RmMap<Dot, RmString> by_dot;                    // dot -> member name (value-owned for safe defrag)
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    members.Defrag(fn, ctx);
+    by_dot.Defrag(fn, ctx);
+  }
 };
 
 struct RegisterState {
   RmVector<RegEntry> entries;  // sorted by local Dot
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { entries.Defrag(fn, ctx); }
 };
 
 struct FieldState {
@@ -140,11 +154,20 @@ struct FieldState {
   CounterState counter;
 
   bool Empty() const { return regs.empty() && counter.Empty(); }
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    regs.Defrag(fn, ctx);
+    counter.Defrag(fn, ctx);
+  }
 };
 
 struct MapState {
   RmMap<RmString, FieldState, std::less<>> fields;
-  RmMap<Dot, const RmString*> by_dot;  // register entries only
+  RmMap<Dot, RmString> by_dot;  // register entries only (value-owned for safe defrag)
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    fields.Defrag(fn, ctx);
+    by_dot.Defrag(fn, ctx);
+  }
 };
 
 using Payload = std::variant<std::monostate, CounterState, SetState, RegisterState, MapState>;
@@ -154,6 +177,7 @@ struct PeerEntry {
   uint64_t write_gen = 0;
 
   bool Empty() const { return ctx.Empty() && write_gen == 0; }
+  void Defrag(DefragAllocFn fn, void* ctx_ptr) noexcept { ctx.Defrag(fn, ctx_ptr); }
 };
 
 using TombstoneMap = RmMap<Dot, DotList>;    // r -> D_r (D_r sorted by local Dot)
@@ -191,7 +215,7 @@ struct CrdtState {
 
   // Resets the payload to an empty structure of `type`.
   void InitPayload(CrdtType t);
-  // Deep copy with rebuilt dot indexes (the by_dot maps hold pointers into map keys).
+  // Deep copy of state and payload (including value-owned dot indexes).
   void CopyFrom(const CrdtState& o);
 
   CounterState* Counter() { return std::get_if<CounterState>(&payload); }
@@ -274,6 +298,7 @@ struct CrdtState {
   size_t EntriesCount() const;
   size_t MemoryUsage() const;
   uint64_t MaxTimestamp() const;
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept;
 
   // Validates internal invariants I1/I2 and index consistency (tests and fuzzing).
   bool CheckInvariants(std::string* why) const;
@@ -330,7 +355,7 @@ struct OwnWriter {
 // Never encoded on the wire, replicated, or included in StateDigest.
 struct RecoveryObligation {
   uint64_t required_folded_gen = 0;
-  std::set<std::string> required_peers;
+  RmVector<RmString> required_peers;  // sorted, deduplicated site names
 
   bool Active() const { return !required_peers.empty(); }
   void Clear() {
@@ -339,8 +364,19 @@ struct RecoveryObligation {
   }
   void MergeFrom(uint64_t fg, const std::set<std::string>& peers) {
     if (fg > required_folded_gen) required_folded_gen = fg;
-    required_peers.insert(peers.begin(), peers.end());
+    for (const std::string& p : peers) {
+      auto it = std::lower_bound(required_peers.begin(), required_peers.end(), std::string_view(p));
+      if (it == required_peers.end() || *it != p) {
+        required_peers.insert(it, RmString(p.data(), p.size()));
+      }
+    }
   }
+  std::set<std::string> PeersToStdSet() const {
+    std::set<std::string> out;
+    for (const RmString& p : required_peers) out.emplace(p.data(), p.size());
+    return out;
+  }
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { required_peers.Defrag(fn, ctx); }
 };
 
 class CrdtObject : public CrdtState {
@@ -379,7 +415,16 @@ class CrdtObject : public CrdtState {
                   LocalResult* res);
   CrdtErr Clear(const LocalEnv& env, Delta* delta, LocalResult* res);
 
-  size_t MemoryUsage() const { return CrdtState::MemoryUsage() + sizeof(binding) + sizeof(own); }
+  size_t MemoryUsage() const {
+    size_t n = CrdtState::MemoryUsage() + sizeof(binding) + sizeof(own) + sizeof(recovery) +
+               recovery.required_peers.HeapBytes();
+    for (const RmString& p : recovery.required_peers) n += p.HeapBytes();
+    return n;
+  }
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    CrdtState::Defrag(fn, ctx);
+    recovery.Defrag(fn, ctx);
+  }
 };
 
 // Formats a signed 128-bit integer in decimal.
@@ -390,3 +435,15 @@ inline bool FitsInt64(Int128 v) {
 }
 
 }  // namespace gemini_crdt
+
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::WriterTable);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::RegEntry);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::CounterState);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::SetState);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::RegisterState);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::FieldState);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::MapState);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::PeerEntry);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::RecoveryObligation);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::CrdtState);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::CrdtObject);

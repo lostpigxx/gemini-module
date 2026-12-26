@@ -57,6 +57,7 @@ class CausalContext {
   CausalContext Remapped(const std::vector<uint32_t>& map) const;
 
   size_t MemoryUsage() const;
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { m_.Defrag(fn, ctx); }
 
   bool operator==(const CausalContext& o) const { return m_ == o.m_; }
   bool operator!=(const CausalContext& o) const { return !(*this == o); }
@@ -73,3 +74,5 @@ class CausalContext {
 };
 
 }  // namespace gemini_crdt
+
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_crdt::CausalContext);

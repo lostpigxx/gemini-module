@@ -38,6 +38,11 @@ namespace {
 
 bool HasIoError(ValkeyModuleIO* rdb) { return ValkeyModule_IsIOError && ValkeyModule_IsIOError(rdb) != 0; }
 
+void* DefragAllocCallback(void* ctx, void* ptr) {
+  if (!ValkeyModule_DefragAlloc || !ptr) return nullptr;
+  return ValkeyModule_DefragAlloc(static_cast<ValkeyModuleDefragCtx*>(ctx), ptr);
+}
+
 }  // namespace
 
 void RdbSaveRateLimit(ValkeyModuleIO* rdb, void* value) {
@@ -127,7 +132,14 @@ size_t FreeEffortRateLimit2(ValkeyModuleKeyOptCtx* /*ctx*/, const void* value) {
   return lim->RuleCount() + lim->ActiveLeaseCount() + 1;
 }
 
-int DefragRateLimit(ValkeyModuleDefragCtx* /*ctx*/, ValkeyModuleString* /*key*/, void** /*value*/) {
+int DefragRateLimit(ValkeyModuleDefragCtx* ctx, ValkeyModuleString* /*key*/, void** value) {
+  if (!value || !*value || !ValkeyModule_DefragAlloc) return 0;
+  auto* lim = static_cast<QuotaLimiter*>(*value);
+  if (void* np = ValkeyModule_DefragAlloc(ctx, lim)) {
+    lim = static_cast<QuotaLimiter*>(np);
+    *value = lim;
+  }
+  lim->Defrag(&DefragAllocCallback, ctx);
   return 0;
 }
 

@@ -242,9 +242,6 @@ TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
   GetAliases()["prod_alias"] = "idx_prod";
   GetAliases()["dev_alias"] = "idx_dev";
 
-  GetSuggestDicts()["ac"].Add("redis", 10.5, false, "payload1");
-  GetSuggestDicts()["ac"].Add("redpanda", 3.0, false, "");
-
   GetTermDicts()["custom_dict"].Add({"alpha", "beta", "gamma"});
 
   GetConfig()["DEFAULT_DIALECT"] = "1";
@@ -257,7 +254,6 @@ TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
 
   ClearAllGlobalState();
   EXPECT_TRUE(GetAliases().empty());
-  EXPECT_TRUE(GetSuggestDicts().empty());
   EXPECT_TRUE(GetTermDicts().empty());
   EXPECT_EQ(GetConfig()["DEFAULT_DIALECT"], "2");
 
@@ -267,14 +263,6 @@ TEST_F(SearchRdbTest, AuxRoundTripGlobalState) {
   EXPECT_EQ(GetAliases().size(), 2u);
   EXPECT_EQ(GetAliases()["prod_alias"], "idx_prod");
   EXPECT_EQ(GetAliases()["dev_alias"], "idx_dev");
-
-  ASSERT_EQ(GetSuggestDicts().count("ac"), 1u);
-  EXPECT_EQ(GetSuggestDicts()["ac"].Len(), 2u);
-  auto sugs = GetSuggestDicts()["ac"].Get("red", false, 5);
-  ASSERT_EQ(sugs.size(), 2u);
-  EXPECT_EQ(sugs[0].str, "redis");
-  EXPECT_DOUBLE_EQ(sugs[0].score, 10.5);
-  EXPECT_EQ(sugs[0].payload, "payload1");
 
   ASSERT_EQ(GetTermDicts().count("custom_dict"), 1u);
   EXPECT_TRUE(GetTermDicts()["custom_dict"].Contains("beta"));
@@ -306,7 +294,7 @@ TEST_F(SearchRdbTest, AuxRejectsUnsupportedVersionsWithoutReplacingState) {
   GetAliases()["keep"] = "idx";
   stream.Rewind();
   ASSERT_EQ(AuxLoadSearch(stream.IO(), kSearchEncVer - 1, VALKEYMODULE_AUX_AFTER_RDB), VALKEYMODULE_ERR);
-  for (uint64_t version : {0, 1, 2, 3, 4, 5, 7, 999}) {
+  for (uint64_t version : {0, 1, 2, 3, 4, 5, 6, 8, 999}) {
     MockRdbStream bad;
     ValkeyModule_SaveUnsigned(bad.IO(), version);
     bad.buf.insert(bad.buf.end(), stream.buf.begin() + bad.buf.size(), stream.buf.end());

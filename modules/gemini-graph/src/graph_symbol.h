@@ -4,16 +4,20 @@
 #include <cstring>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 
 #include "gemini_alloc.h"
 #include "graph_types.h"
 
 namespace gemini_graph {
 
+using gemini::DefragAllocFn;
+using gemini::DefragBTreeMap;
+using gemini::DefragHashMap;
+using gemini::DefragShouldStopFn;
 using gemini::RmAllocator;
-using gemini::RmString;
-using gemini::RmVector;
+using RmString = gemini::DefragString;
+template <typename T>
+using RmVector = gemini::DefragVector<T>;
 
 enum class PropType : uint8_t {
   kNull = 0,
@@ -50,6 +54,7 @@ class PropValue {
 
   std::string ToDisplayString() const;
   size_t HeapBytes() const noexcept;
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept;
 
   bool operator==(const PropValue& other) const noexcept;
   bool operator!=(const PropValue& other) const noexcept { return !(*this == other); }
@@ -78,12 +83,14 @@ static_assert(sizeof(PropValue) == 24, "PropValue must stay compact at 24 bytes"
 struct PropEntry {
   SymId key = kInvalidSymId;
   PropValue value;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { value.Defrag(fn, ctx); }
 };
 
 struct SvHash {
   using is_transparent = void;
   size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
-  size_t operator()(const RmString& s) const noexcept { return std::hash<std::string_view>{}(s); }
+  size_t operator()(const RmString& s) const noexcept { return std::hash<std::string_view>{}(s.View()); }
 };
 
 struct SvEq {
@@ -101,12 +108,13 @@ class SymbolTable {
   uint32_t Size() const noexcept { return static_cast<uint32_t>(id_to_str_.size()); }
   void Clear() noexcept;
   size_t MemoryUsage() const noexcept;
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept;
 
   // Bulk load helper for RDB/codec restore.
   void Reserve(uint32_t count);
 
  private:
-  using StrMap = std::unordered_map<RmString, SymId, SvHash, SvEq, RmAllocator<std::pair<const RmString, SymId>>>;
+  using StrMap = DefragHashMap<RmString, SymId, SvHash, SvEq>;
 
   RmVector<RmString> id_to_str_;
   StrMap str_to_id_;
@@ -114,3 +122,7 @@ class SymbolTable {
 };
 
 }  // namespace gemini_graph
+
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_graph::PropValue);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_graph::PropEntry);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_graph::SymbolTable);

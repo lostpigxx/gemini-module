@@ -18,7 +18,7 @@ A collection of nine native **Valkey 9.1+** modules built from scratch in C++20:
 | **gemini-graph** | `gemini_graph.so` | Clean-room Bi-Temporal Property Graph (`G.*`) with Subgraph, ShortestPath & PPR for AI Agents | [Commands](modules/gemini-graph/README.md) · [Design](modules/gemini-graph/DESIGN.md) |
 | **gemini-ratelimit** | `gemini_ratelimit.so` | AI Gateway Composite Rate Limiter & Quota Engine (`RL.*`) with GCRA, Token Bucket (Debt), Sliding Window & Concurrency Leases | [Commands](modules/gemini-ratelimit/README.md) · [Design](modules/gemini-ratelimit/DESIGN.md) |
 | **gemini-queue** | `gemini_queue.so` | Native Delayed, Priority & DAG Task Queue (`Q.*`) with Visibility Leases, Exp Backoff, Dedup, DLQ & Zero-Polling Blocking Dequeue | [Commands](modules/gemini-queue/README.md) · [Design](modules/gemini-queue/DESIGN.md) |
-| **gemini-crdt** | `gemini_crdt.so` | Conflict-free replicated data types (`CRDT.*`): PN-Counter, OR-Set, LWW/MV-Register, OR-Map with delta synchronization and an example cross-site syncer | [Commands](modules/gemini-crdt/README.md) · [Design](doc/gemini-crdt/crdt-design.md) |
+| **gemini-crdt** | `gemini_crdt.so` | Conflict-free replicated data types (`CRDT.*`): PN-Counter, OR-Set, LWW/MV-Register, OR-Map with delta synchronization and cross-site syncer (`tools/crdt-syncer`) | [Commands](modules/gemini-crdt/README.md) · [Design](doc/gemini-crdt/crdt-design.md) · [Syncer](tools/crdt-syncer/README.md) |
 
 ### gemini-bloom — Probabilistic Data Structures
 
@@ -83,7 +83,7 @@ Clean-room C++20 native task queue engine (`Q.*` command suite) in `gemini_queue
 
 - **Single-key state machine** maintains five auto-compacting heaps. Priority applies to ready jobs after bounded promotion. Consumers can block on `Q.DEQUEUE` and use the returned lease ID to acknowledge or renew a delivery before expiry.
 - **DAG orchestration** uses a hash set of unresolved dependencies and propagates `ON_DEP_FAIL` policies iteratively. Dead-letter replay restores unfinished dependencies by default and checks current deduplication ownership.
-- **Persistence and operations** include `GmQueue--` RDB snapshots (`GMQU` v2 with v1 reads), internal chunked AOF rewrite, deterministic replication, Cluster migration, `CONFIG`, and `INFO GeminiQueue`. [Upgrade replicas first](modules/gemini-queue/README.md#persistence-and-upgrades).
+- **Persistence and operations** include `GmQueue--` RDB snapshots (`GMQU` v2), internal chunked AOF rewrite (`Q.LOADCHUNK`), deterministic replication, Valkey 9 atomic slot migration, active defrag (`DefragQueue`), `CONFIG`, and `INFO GeminiQueue`.
 
 ### gemini-crdt — Multi-Active Conflict-Free Replicated Data Types
 
@@ -91,7 +91,7 @@ Delta-state CRDTs (`CRDT.*` command suite) in `gemini_crdt.so`. Every site accep
 
 - **Five Types**: PN-Counter (values beyond `int64` as RESP3 big numbers), add-wins OR-Set, LWW-Register on a hybrid logical clock, MV-Register, and OR-Map with register and counter fields; `CRDT.CLEAR` for observed removes of a whole key.
 - **Delta Synchronization**: `CRDT.CONTEXT` / `CRDT.DELTA` / `CRDT.MERGE` with per-writer dots, `CRDTSTALE` protection against deltas computed for a deleted and re-created key, key-name binding (`CRDTKEY` after `RENAME` / `COPY` / `RESTORE` under another name), causal-stability tombstone collection, and an operator floor for decommissioned sites (`CRDT.GC key FLOOR ctx`).
-- **Persistence & Operations**: `GmCRDT---` RDB, 64 KiB chunked AOF rewrite (`CRDT.LOADCHUNK`), deterministic replication of event deltas, Valkey 9.1 atomic slot migration (`CLUSTER MIGRATESLOTS`), `DEBUG DIGEST`, `KeySpecs`, `@crdt` / `@crdt-sync` ACL categories, native `CONFIG` (`GeminiCRDT.*`), `INFO GeminiCRDT`, and a standard-library Python syncer (`examples/crdt_syncer`) with direct and HTTP transports and cluster routing.
+- **Persistence & Operations**: `GmCRDT---` RDB, 64 KiB chunked AOF rewrite (`CRDT.LOADCHUNK`), deterministic replication of event deltas, Valkey 9.1 atomic slot migration (`CLUSTER MIGRATESLOTS`), active defrag (`DefragCrdt`), `DEBUG DIGEST`, `KeySpecs`, `@crdt` / `@crdt-sync` ACL categories, native `CONFIG` (`GeminiCRDT.*`), `INFO GeminiCRDT`, a production Rust cross-site syncer daemon ([`tools/crdt-syncer`](tools/crdt-syncer/README.md), supporting pipelined RESP, HTTP/2 + zstd batching, optional NATS/Kafka MQ transports, `redb` checkpoints, TLS/mTLS, `SIGHUP` hot-reload, Prometheus `/metrics`, and OTLP tracing), and a standard-library Python reference syncer (`examples/crdt_syncer`).
 
 ---
 
@@ -232,15 +232,19 @@ gemini-module/
 ├── ci/                    # CI runner, compat/Cluster/ASM tests, benchmarks & soak frameworks
 ├── deps/                  # Vendored RedisBloom tarball for offline Docker compat builds
 ├── doc/                   # Roadmaps, RFCs, optimization & soak design docs
-├── include/               # Shared headers (valkeymodule.h, test mocks, KeySpecs/ACL helpers)
-└── modules/
-    ├── gemini-bitmap/     # 64-bit Adaptive Roaring Bitmap (RB.*)
-    ├── gemini-bloom/      # Bloom / CF / CMS / Top-K / T-Digest
-    ├── gemini-graph/      # Bi-Temporal Property Graph (G.*) for AI Agents & GraphRAG
-    ├── gemini-json/       # JSON data type & JSONPath
-    ├── gemini-ratelimit/  # Composite quotas and concurrency leases (RL.*)
-    ├── gemini-search/     # Full-text, Vector & Hybrid search
-    └── gemini-timeseries/ # Time Series (TS.*) with Gorilla & Compaction Rules
+├── include/               # Shared headers (valkeymodule.h, defrag-native containers, test mocks, KeySpecs/ACL helpers)
+├── modules/
+│   ├── gemini-bitmap/     # 64-bit Adaptive Roaring Bitmap (RB.*)
+│   ├── gemini-bloom/      # Bloom / CF / CMS / Top-K / T-Digest
+│   ├── gemini-crdt/       # Multi-Active CRDTs (CRDT.*) with Delta Sync & Writer Reclamation
+│   ├── gemini-graph/      # Bi-Temporal Property Graph (G.*) for AI Agents & GraphRAG
+│   ├── gemini-json/       # JSON data type & JSONPath
+│   ├── gemini-queue/      # Native Delayed, Priority & DAG Task Queue (Q.*)
+│   ├── gemini-ratelimit/  # Composite quotas and concurrency leases (RL.*)
+│   ├── gemini-search/     # Full-text, Vector & Hybrid search
+│   └── gemini-timeseries/ # Time Series (TS.*) with Gorilla & Compaction Rules
+└── tools/
+    └── crdt-syncer/       # Production Rust cross-DC CRDT sync daemon (gemini-crdt-syncer)
 ```
 
 ---
@@ -248,8 +252,9 @@ gemini-module/
 ## Documentation
 
 - **Documentation Index**: [doc/README.md](doc/README.md) (categorized guide to active design/ops docs vs. historical plans & audits)
-- **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md) · [gemini-bitmap](modules/gemini-bitmap/README.md) · [gemini-timeseries](modules/gemini-timeseries/README.md) · [gemini-graph](modules/gemini-graph/README.md) · [gemini-ratelimit](modules/gemini-ratelimit/README.md)
-- **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md) · [gemini-bitmap](modules/gemini-bitmap/DESIGN.md) · [gemini-timeseries](modules/gemini-timeseries/DESIGN.md) · [gemini-graph](modules/gemini-graph/DESIGN.md) · [gemini-ratelimit](modules/gemini-ratelimit/DESIGN.md)
+- **Module Command Guides**: [gemini-bloom](modules/gemini-bloom/README.md) · [gemini-json](modules/gemini-json/README.md) · [gemini-search](modules/gemini-search/README.md) · [gemini-bitmap](modules/gemini-bitmap/README.md) · [gemini-timeseries](modules/gemini-timeseries/README.md) · [gemini-graph](modules/gemini-graph/README.md) · [gemini-ratelimit](modules/gemini-ratelimit/README.md) · [gemini-queue](modules/gemini-queue/README.md) · [gemini-crdt](modules/gemini-crdt/README.md)
+- **Module Design Docs**: [gemini-bloom](modules/gemini-bloom/DESIGN.md) · [gemini-json](modules/gemini-json/DESIGN.md) · [gemini-search](modules/gemini-search/DESIGN.md) · [gemini-bitmap](modules/gemini-bitmap/DESIGN.md) · [gemini-timeseries](modules/gemini-timeseries/DESIGN.md) · [gemini-graph](modules/gemini-graph/DESIGN.md) · [gemini-ratelimit](modules/gemini-ratelimit/DESIGN.md) · [gemini-queue](modules/gemini-queue/DESIGN.md) · [gemini-crdt](modules/gemini-crdt/DESIGN.md)
+- **Companion Tools**: [gemini-crdt-syncer (Rust Cross-DC CRDT Sync Daemon)](tools/crdt-syncer/README.md)
 - **Testing, Benchmarks & Soak Guide**: [ci/README.md](ci/README.md) · [GitHub Actions CI/CD](doc/github_actions.md) · [Head-to-Head Benchmark Report](doc/benchmarks/head_to_head_report.md) · [Full-Stack Soak Design](doc/soak/full-stack-soak-design.md)
 - **End-to-End Examples**: [Bi-Temporal AI Agent Memory & GraphRAG Demo (`gemini-search` + `gemini-graph`)](examples/agent_graphrag/README.md)
 - **Architecture & Roadmaps**: [Project Roadmap](doc/roadmap.md) · [Cluster Scatter-Gather RFC](doc/gemini-search/cluster-scatter-gather-design.md) · [Production Readiness Audit (Resolved)](doc/PRODUCTION_READINESS_AUDIT.md)

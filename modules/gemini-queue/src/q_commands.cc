@@ -59,7 +59,6 @@ QueueLimits SnapshotEffectiveLimits(ValkeyModuleCtx* ctx) {
   QueueLimits lim = SnapshotQueueLimits();
   if (IsReplaying(ctx)) {
     lim.enforce_max_jobs = false;
-    lim.enforce_lease_deadline = false;  // Older primaries accepted late results until TICK ran.
   }
   return lim;
 }
@@ -1342,8 +1341,8 @@ int CmdDlqList(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 int CmdDlqReplay(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 2) return ValkeyModule_WrongArity(ctx);
 
-  // Old AOF entries had no policy marker. FORCE must precede an ID list so "ID a force" still names two jobs.
-  ReplayPolicy policy = IsReplaying(ctx) ? ReplayPolicy::kLegacy : ReplayPolicy::kRespectDeps;
+  // FORCE must precede an ID list so "ID a force" still names two jobs.
+  ReplayPolicy policy = ReplayPolicy::kRespectDeps;
   std::vector<std::string> ids;
   bool by_ids = false;
   bool has_count = false;
@@ -1357,9 +1356,6 @@ int CmdDlqReplay(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     std::string_view kw = ArgView(argv[pos]);
     if (EqIgnoreCase(kw, "FORCE")) {
       policy = ReplayPolicy::kForce;
-      ++pos;
-    } else if (EqIgnoreCase(kw, "CHECK_DEPS") && IsReplaying(ctx)) {
-      policy = ReplayPolicy::kRespectDeps;
       ++pos;
     } else if (EqIgnoreCase(kw, "ID")) {
       if (pos + 1 >= argc) return ValkeyModule_ReplyWithError(ctx, "ERR missing ID value");
@@ -1432,7 +1428,6 @@ int CmdDlqReplay(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     GetQueueMetrics().replayed.fetch_add(replayed, std::memory_order_relaxed);
     ScopedRepArgs rep(ctx);
     rep.AddRef(argv[1]);
-    if (policy == ReplayPolicy::kRespectDeps) rep.AddCStr("CHECK_DEPS");
     if (policy == ReplayPolicy::kForce) rep.AddCStr("FORCE");
     if (by_ids) {
       // Emit explicit "ID <id>" per job so replicated commands remain unambiguous even for keyword-named IDs

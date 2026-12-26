@@ -76,7 +76,7 @@ void SaveBucketAccumulator(ValkeyModuleIO* rdb, const BucketAccumulator& b) {
   ValkeyModule_SaveUnsigned(rdb, b.has_nan ? 1 : 0);
 }
 
-bool LoadBucketAccumulator(ValkeyModuleIO* rdb, int encver, BucketAccumulator* b) {
+bool LoadBucketAccumulator(ValkeyModuleIO* rdb, BucketAccumulator* b) {
   b->bucket_start = ValkeyModule_LoadSigned(rdb);
   b->bucket_end = ValkeyModule_LoadSigned(rdb);
   b->first_ts = ValkeyModule_LoadSigned(rdb);
@@ -88,23 +88,14 @@ bool LoadBucketAccumulator(ValkeyModuleIO* rdb, int encver, BucketAccumulator* b
   b->sum = ValkeyModule_LoadDouble(rdb);
   b->mean = ValkeyModule_LoadDouble(rdb);
   b->m2 = ValkeyModule_LoadDouble(rdb);
-  if (encver >= kTsRdbEncVer) {
-    b->m2_scale = ValkeyModule_LoadDouble(rdb);
-    if (HasIoError(rdb) || !(b->m2_scale >= 1.0) || !std::isfinite(b->m2_scale)) return false;
-  } else {
-    b->m2_scale = 1.0;
-  }
+  b->m2_scale = ValkeyModule_LoadDouble(rdb);
+  if (HasIoError(rdb) || !(b->m2_scale >= 1.0) || !std::isfinite(b->m2_scale)) return false;
   b->twa_area = ValkeyModule_LoadDouble(rdb);
   b->twa_start_ts = ValkeyModule_LoadSigned(rdb);
   b->twa_end_ts = ValkeyModule_LoadSigned(rdb);
   b->count = ValkeyModule_LoadUnsigned(rdb);
   b->has_nan = (ValkeyModule_LoadUnsigned(rdb) != 0);
-  if (HasIoError(rdb)) return false;
-  if (encver < kTsRdbEncVer && b->twa_end_ts > b->twa_start_ts) {
-    double dt = static_cast<double>(static_cast<uint64_t>(b->twa_end_ts) - static_cast<uint64_t>(b->twa_start_ts));
-    b->twa_area = b->twa_area / dt;
-  }
-  return true;
+  return !HasIoError(rdb);
 }
 
 #ifndef GEMINI_TESTING
@@ -179,7 +170,7 @@ void RdbSaveTimeSeries(ValkeyModuleIO* rdb, void* value) {
 }
 
 void* RdbLoadTimeSeries(ValkeyModuleIO* rdb, int encver) {
-  if (encver != kTsRdbEncVer && encver != kTsRdbEncVerV1) {
+  if (encver != kTsRdbEncVer) {
 #ifndef GEMINI_TESTING
     if (ValkeyModule_LogIOError) {
       ValkeyModule_LogIOError(rdb, "warning", "Unsupported GeminiTimeSeries RDB version %d", encver);
@@ -197,17 +188,11 @@ void* RdbLoadTimeSeries(ValkeyModuleIO* rdb, int encver) {
   opts.ignore_max_val_diff = ValkeyModule_LoadDouble(rdb);
   if (HasIoError(rdb)) return nullptr;
 
-  bool has_source_key = false;
+  uint64_t has_src = ValkeyModule_LoadUnsigned(rdb);
+  if (HasIoError(rdb) || has_src > 1) return nullptr;
+  const bool has_source_key = (has_src != 0);
   std::string source_key;
-  if (encver >= kTsRdbEncVer) {
-    uint64_t has_src = ValkeyModule_LoadUnsigned(rdb);
-    if (HasIoError(rdb) || has_src > 1) return nullptr;
-    has_source_key = (has_src != 0);
-    if (has_source_key && !LoadStdString(rdb, &source_key)) return nullptr;
-  } else {
-    if (!LoadStdString(rdb, &source_key)) return nullptr;
-    has_source_key = !source_key.empty();
-  }
+  if (has_source_key && !LoadStdString(rdb, &source_key)) return nullptr;
 
   if (chunk_sz < kMinChunkSizeBytes || chunk_sz > kMaxChunkSizeBytes ||
       enc_u > static_cast<uint64_t>(ChunkEncoding::kUncompressed) ||
@@ -245,7 +230,7 @@ void* RdbLoadTimeSeries(ValkeyModuleIO* rdb, int encver) {
     }
     r.agg_type = static_cast<AggType>(agg_u);
     r.has_open_bucket = (has_open != 0);
-    if (r.has_open_bucket && !LoadBucketAccumulator(rdb, encver, &r.open_bucket)) {
+    if (r.has_open_bucket && !LoadBucketAccumulator(rdb, &r.open_bucket)) {
       return nullptr;
     }
     uint64_t has_prev = ValkeyModule_LoadUnsigned(rdb);

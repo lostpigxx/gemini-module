@@ -253,23 +253,6 @@ void DigestSuggestDict(ValkeyModuleDigest* md, void* value) {
   ValkeyModule_DigestEndSequence(md);
 }
 
-// Migrate any legacy AUX-stored SuggestDict entry lazily into a real DB key on first access.
-void MaybeAdoptLegacyAuxSuggestDict(ValkeyModuleCtx* ctx, const std::string& dict_name,
-                                    ValkeyModuleKey* key, SuggestDict*& dict_out) {
-  if (dict_out || !ctx || !key || !g_sug_dict_type) return;
-  std::unique_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
-  auto it = GetSuggestDicts().find(dict_name);
-  if (it == GetSuggestDicts().end()) return;
-  auto* migrated = new SuggestDict();
-  for (const auto& e : it->second.DumpAll()) {
-    migrated->Add(e.str, e.score, false, e.payload);
-  }
-  GetSuggestDicts().erase(it);
-  g_live_sug_dicts.fetch_add(1, std::memory_order_relaxed);
-  ValkeyModule_ModuleTypeSetValue(key, g_sug_dict_type, migrated);
-  dict_out = migrated;
-}
-
 void ReplicateSugApplyAdd(ValkeyModuleCtx* ctx, const std::string& dict_name,
                           const std::string& str, double score, bool incr,
                           const std::string& payload) {
@@ -624,8 +607,6 @@ bool ApplyLocalSuggestCommand(ValkeyModuleCtx* ctx,
         return false;
       }
       dict = static_cast<SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
-    } else {
-      MaybeAdoptLegacyAuxSuggestDict(ctx, args[0], key, dict);
     }
     if (dict) {
       bool is_new = true;
@@ -677,8 +658,6 @@ bool ApplyLocalSuggestCommand(ValkeyModuleCtx* ctx,
         return false;
       }
       dict = static_cast<SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
-    } else {
-      MaybeAdoptLegacyAuxSuggestDict(ctx, args[0], key, dict);
     }
     bool removed = false;
     if (dict) {
@@ -716,10 +695,6 @@ bool ApplyLocalSuggestCommand(ValkeyModuleCtx* ctx,
         }
         auto* dict = static_cast<const SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
         if (dict) len = dict->Len();
-      } else {
-        std::shared_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
-        auto it = GetSuggestDicts().find(args[0]);
-        if (it != GetSuggestDicts().end()) len = it->second.Len();
       }
       ValkeyModule_CloseKey(key);
     }
@@ -761,16 +736,6 @@ bool ApplyLocalSuggestCommand(ValkeyModuleCtx* ctx,
         auto* dict = static_cast<const SuggestDict*>(ValkeyModule_ModuleTypeGetValue(key));
         if (dict) {
           auto results = dict->Get(args[1], fuzzy, max_results);
-          resp.entries.reserve(results.size());
-          for (auto& e : results) {
-            resp.entries.push_back({std::move(e.str), e.score, std::move(e.payload)});
-          }
-        }
-      } else {
-        std::shared_lock<std::shared_mutex> lk(GetSuggestDictsMutex());
-        auto it = GetSuggestDicts().find(args[0]);
-        if (it != GetSuggestDicts().end()) {
-          auto results = it->second.Get(args[1], fuzzy, max_results);
           resp.entries.reserve(results.size());
           for (auto& e : results) {
             resp.entries.push_back({std::move(e.str), e.score, std::move(e.payload)});

@@ -104,23 +104,15 @@ Allow for this cost on large keys. Rejected requests, failed writes and
 quota operations with no state change preserve `WATCH`. Removing expired leases
 counts as a change even if a requested lease is missing.
 
-## Upgrading existing data
+## Persistence and deployment notes
 
-RDB and rewritten AOF values retain the GMRL v1 layout. The two unused window
-counter fields in GCRA and token bucket records now hold fractional credit from
-period changes. Legacy zeroes mean no extra credit. Existing token refill
-remainders are preserved. Legacy leases with no entries are retired
-during restore. The replay path accepts older `RL.RULE.SET` commands without
-timestamps and older settlements charging a previously unreserved rule.
-
-Before upgrading, back up the data and use the previous module to save an RDB
-or complete an AOF rewrite with writes paused. Old incremental command histories
-can depend on superseded behavior, including empty leases, cross-type imports,
-rounding, out-of-range timestamps and rate changes through `RL.THROTTLE`.
-Replaying such commands under the new rules can change their effects. Verify
-key digests and active lease counts after loading. Upgrade replicas before
-sending new `RL.RULE.SET ... NOW` writes. Older modules cannot apply the new
-syntax or account for fractional credit across period changes.
+RDB and rewritten AOF values use the `GMRL` v1 binary format. GCRA and token
+bucket records store fractional credit from period changes alongside token
+refill remainders. Snapshot decode strictly rejects malformed records, including
+orphaned empty-entry leases. `RL.RULE.SET` always replicates explicit `NOW`
+timestamps, and `RL.SETTLE` always requires a surviving reservation on the lease
+for every adjusted rule. Use the same module build across primaries and
+replicas.
 
 ## Example: AI Gateway LLM Request Lifecycle
 

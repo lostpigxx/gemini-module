@@ -60,7 +60,6 @@ std::shared_mutex& GetIndicesMutex();
 std::shared_mutex& GetAliasesMutex();
 std::shared_mutex& GetConfigMutex();
 std::shared_mutex& GetTermDictsMutex();
-std::shared_mutex& GetSuggestDictsMutex();
 std::mutex& GetCursorsMutex();
 
 // Thread-blocked handles require exactly one UnblockClient even after a

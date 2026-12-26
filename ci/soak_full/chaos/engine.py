@@ -375,7 +375,7 @@ class ChaosEngine(
                 try:
                     self.topo.wait_no_fork_in_progress()
                     mc.execute_command("DEBUG", "RELOAD")
-                    # Verify search index survived DEBUG RELOAD via AUX v6
+                    # Verify search index survived DEBUG RELOAD via AUX v7
                     if not mc.execute_command("FT.INFO", "idx_h"):
                         raise AssertionError("PS3 idx_h missing after DEBUG RELOAD")
                     rc = self.topo.replica.connect(decode_responses=True, timeout=15.0)

@@ -12,7 +12,6 @@ namespace gemini_ts {
 
 static constexpr const char* kTsTypeName = "GmTSeries";  // Exact 9 chars for ValkeyModule_CreateDataType
 static constexpr int kTsRdbEncVer = 2;
-static constexpr int kTsRdbEncVerV1 = 1;
 
 static constexpr uint64_t kDefaultRetentionMs = 0;
 static constexpr uint32_t kDefaultChunkSizeBytes = 4096;

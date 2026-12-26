@@ -123,7 +123,6 @@ void AddDocToIndicesInternal(
     const std::unordered_set<std::string>* snapshot_dict = nullptr);
 
 std::unordered_map<std::string, std::string>& GetAliases();
-std::unordered_map<std::string, SuggestDict>& GetSuggestDicts();
 std::unordered_map<std::string, TermDict>& GetTermDicts();
 std::unordered_map<std::string, std::string>& GetConfig();
 bool IsClusterRdbMode();

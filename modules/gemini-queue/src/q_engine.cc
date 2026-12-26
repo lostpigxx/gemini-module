@@ -64,7 +64,7 @@ void QueueEngine::FreeSlot(uint32_t slot_id) {
   slot.occupied = false;
   slot.gen++;
   if (slot.gen == 0) slot.gen = 1;
-  // Destroy and reconstruct JobRecord in-place so libstdc++ releases dynamic string/vector heap buffers immediately.
+  // Destroy and reconstruct JobRecord in-place so dynamic string/vector heap buffers are released immediately.
   std::destroy_at(&slot.job);
   std::construct_at(&slot.job);
   free_slots_.push_back(slot_id);
@@ -73,7 +73,7 @@ void QueueEngine::FreeSlot(uint32_t slot_id) {
 
 void QueueEngine::MaybeShrinkSlots() {
   if (counts_.TotalLive() == 0 && dedup_map_.empty() && slots_.capacity() > kSlotShrinkCapacityThreshold) {
-    // libstdc++ can ignore shrink_to_fit() with -fno-exceptions. RmAllocator is stateless.
+    // Swap with empty containers to release backing buffers immediately.
     decltype(slots_){}.swap(slots_);
     decltype(free_slots_){}.swap(free_slots_);
     ready_heap_.clear();
@@ -361,8 +361,7 @@ bool QueueEngine::TryReplayDeadSlot(uint32_t slot_id, int64_t delay_ms, int64_t 
   // An unexpired window owned by this job remains valid. Never displace a newer owner.
   auto owner = dedup_map_.find(job.dedup_key);
   bool owns_window = owner != dedup_map_.end() && owner->second.job_create_seq == job.create_seq;
-  if (owner != dedup_map_.end() && !owns_window && (job.has_lifecycle_dedup || policy != ReplayPolicy::kLegacy) &&
-      HasActiveDedupConflict(job.dedup_key, now_ms)) {
+  if (owner != dedup_map_.end() && !owns_window && HasActiveDedupConflict(job.dedup_key, now_ms)) {
     return false;
   }
 
@@ -926,7 +925,7 @@ AckResult QueueEngine::Ack(std::string_view job_id, uint64_t lease_id, bool chec
     res.err = QErr::kLeaseMismatch;
     return res;
   }
-  if (limits.enforce_lease_deadline && now_ms >= job.lease_expire_at_ms) {
+  if (now_ms >= job.lease_expire_at_ms) {
     res.err = QErr::kLeaseExpired;
     return res;
   }
@@ -979,7 +978,7 @@ NackResult QueueEngine::Nack(std::string_view job_id, uint64_t lease_id, bool ch
     res.err = QErr::kLeaseMismatch;
     return res;
   }
-  if (limits.enforce_lease_deadline && now_ms >= job.lease_expire_at_ms) {
+  if (now_ms >= job.lease_expire_at_ms) {
     res.err = QErr::kLeaseExpired;
     return res;
   }
@@ -1040,10 +1039,9 @@ QErr QueueEngine::Renew(std::string_view job_id, uint64_t lease_id, int64_t ttl_
   JobRecord& job = slots_[slot_id].job;
   if (job.state != JobState::kActive) return QErr::kInvalidState;
   if (job.lease_id != lease_id) return QErr::kLeaseMismatch;
-  if (limits.enforce_lease_deadline && now_ms >= job.lease_expire_at_ms) return QErr::kLeaseExpired;
+  if (now_ms >= job.lease_expire_at_ms) return QErr::kLeaseExpired;
 
-  // v1 snapshots did not retain the per-delivery TTL. An implicit heartbeat
-  // must never shorten the current deadline, even with a backwards clock.
+  // An implicit heartbeat reuses the delivery TTL and never shortens the current deadline.
   int64_t ttl = ttl_override_ms > 0 ? ttl_override_ms : job.active_ttl_ms;
   if (ttl == 0) ttl = job.lease_ttl_ms > 0 ? job.lease_ttl_ms : limits.default_lease_ttl_ms;
   int64_t deadline = SaturatingAddI64(now_ms, ttl);
@@ -1483,19 +1481,15 @@ bool QueueEngine::GetJob(std::string_view job_id, JobSnapshot* out) const {
 }
 
 size_t QueueEngine::FreeSlotRetainedHeapBytes() const {
-  const size_t sso_cap = RmString{}.capacity();
-  auto heap_bytes = [&](const RmString& s) -> size_t {
-    return s.capacity() > sso_cap ? (s.capacity() + 1) : 0;
-  };
   size_t retained = 0;
   for (const auto& slot : slots_) {
     if (slot.occupied) continue;
     const auto& j = slot.job;
-    retained += heap_bytes(j.job_id) + heap_bytes(j.payload) + heap_bytes(j.result) + heap_bytes(j.last_error) +
-                heap_bytes(j.worker_id) + heap_bytes(j.dedup_key);
-    retained += j.deps.capacity() * sizeof(RmString);
-    if (j.unresolved_deps.bucket_count() > 1) retained += j.unresolved_deps.bucket_count() * sizeof(void*);
-    retained += j.dependents.capacity() * sizeof(SlotRef);
+    retained += j.job_id.HeapBytes() + j.payload.HeapBytes() + j.result.HeapBytes() + j.last_error.HeapBytes() +
+                j.worker_id.HeapBytes() + j.dedup_key.HeapBytes();
+    retained += j.deps.HeapBytes();
+    retained += j.unresolved_deps.HeapBytes();
+    retained += j.dependents.HeapBytes();
   }
   return retained;
 }
@@ -1648,44 +1642,104 @@ uint32_t QueueEngine::DlqPurge(uint32_t count, bool purge_all, std::vector<std::
 }
 
 size_t QueueEngine::MemoryUsage() const {
-  // Compare against default-constructed SSO capacity so we count only heap-allocated buffers
-  // without double-counting inline SSO storage already included in sizeof(RmString).
-  const size_t sso_cap = RmString{}.capacity();
-  auto heap_bytes = [&](const RmString& s) -> size_t {
-    return s.capacity() > sso_cap ? (s.capacity() + 1) : 0;
-  };
   size_t mem = sizeof(QueueEngine);
-  mem += slots_.capacity() * sizeof(JobSlot);
-  mem += free_slots_.capacity() * sizeof(uint32_t);
-  mem += ready_heap_.capacity() * sizeof(ReadyEntry);
-  mem += delay_heap_.capacity() * sizeof(TimeEntry);
-  mem += lease_heap_.capacity() * sizeof(TimeEntry);
-  mem += terminal_heap_.capacity() * sizeof(TimeEntry);
-  mem += dedup_heap_.capacity() * sizeof(DedupHeapEntry);
+  mem += slots_.HeapBytes();
+  mem += free_slots_.HeapBytes();
+  mem += ready_heap_.HeapBytes();
+  mem += delay_heap_.HeapBytes();
+  mem += lease_heap_.HeapBytes();
+  mem += terminal_heap_.HeapBytes();
+  mem += dedup_heap_.HeapBytes();
   for (const auto& entry : dedup_heap_) {
-    mem += heap_bytes(entry.key);
+    mem += entry.key.HeapBytes();
   }
-  mem += id_to_slot_.bucket_count() * sizeof(void*) + id_to_slot_.size() * (sizeof(RmString) + sizeof(uint32_t) + 24);
+  mem += id_to_slot_.HeapBytes();
   for (const auto& kv : id_to_slot_) {
-    mem += heap_bytes(kv.first);
+    mem += kv.first.HeapBytes();
   }
-  mem += dedup_map_.bucket_count() * sizeof(void*) + dedup_map_.size() * (sizeof(RmString) + sizeof(DedupRecord) + 24);
+  mem += dedup_map_.HeapBytes();
   for (const auto& kv : dedup_map_) {
-    mem += heap_bytes(kv.first) + heap_bytes(kv.second.job_id);
+    mem += kv.first.HeapBytes() + kv.second.job_id.HeapBytes();
   }
   for (const auto& slot : slots_) {
     if (!slot.occupied) continue;
     const auto& j = slot.job;
-    mem += heap_bytes(j.job_id) + heap_bytes(j.payload) + heap_bytes(j.result) + heap_bytes(j.last_error) +
-           heap_bytes(j.worker_id) + heap_bytes(j.dedup_key);
-    mem += j.deps.capacity() * sizeof(RmString);
-    for (const auto& d : j.deps) mem += heap_bytes(d);
-    if (j.unresolved_deps.bucket_count() > 1) mem += j.unresolved_deps.bucket_count() * sizeof(void*);
-    mem += j.unresolved_deps.size() * (sizeof(RmString) + 2 * sizeof(void*));
-    for (const auto& d : j.unresolved_deps) mem += heap_bytes(d);
-    mem += j.dependents.capacity() * sizeof(SlotRef);
+    mem += j.job_id.HeapBytes() + j.payload.HeapBytes() + j.result.HeapBytes() + j.last_error.HeapBytes() +
+           j.worker_id.HeapBytes() + j.dedup_key.HeapBytes();
+    mem += j.deps.HeapBytes();
+    for (const auto& d : j.deps) mem += d.HeapBytes();
+    mem += j.unresolved_deps.HeapBytes();
+    for (const auto& d : j.unresolved_deps) mem += d.HeapBytes();
+    mem += j.dependents.HeapBytes();
   }
   return mem;
+}
+
+bool QueueEngine::DefragStep(DefragAllocFn fn, DefragShouldStopFn should_stop, void* ctx, uint64_t* cursor) noexcept {
+  if (!fn) return true;
+  constexpr uint64_t kPhaseShift = 56;
+  constexpr uint64_t kIndexMask = (1ULL << kPhaseShift) - 1;
+  constexpr size_t kCheckInterval = 256;
+
+  uint64_t cur = cursor ? *cursor : 0;
+  uint64_t phase = cur >> kPhaseShift;
+  size_t idx = static_cast<size_t>(cur & kIndexMask);
+
+  if (phase == 0) {
+    free_slots_.Defrag(fn, ctx);
+    ready_heap_.Defrag(fn, ctx);
+    delay_heap_.Defrag(fn, ctx);
+    lease_heap_.Defrag(fn, ctx);
+    terminal_heap_.Defrag(fn, ctx);
+    dedup_heap_.Defrag(fn, ctx);
+    phase = 1;
+    idx = 0;
+    if (should_stop && should_stop(ctx)) {
+      if (cursor) *cursor = (phase << kPhaseShift) | static_cast<uint64_t>(idx);
+      return false;
+    }
+  }
+
+  if (phase == 1) {
+    if (!id_to_slot_.DefragStep(fn, should_stop, ctx, &idx, kCheckInterval)) {
+      if (cursor) *cursor = (phase << kPhaseShift) | static_cast<uint64_t>(idx);
+      return false;
+    }
+    phase = 2;
+    idx = 0;
+  }
+
+  if (phase == 2) {
+    if (!dedup_map_.DefragStep(fn, should_stop, ctx, &idx, kCheckInterval)) {
+      if (cursor) *cursor = (phase << kPhaseShift) | static_cast<uint64_t>(idx);
+      return false;
+    }
+    phase = 3;
+    idx = 0;
+  }
+
+  if (phase == 3) {
+    size_t work = 0;
+    for (; idx < slots_.size(); ++idx) {
+      slots_[idx].Defrag(fn, ctx);
+      if (++work >= kCheckInterval) {
+        work = 0;
+        if (should_stop && should_stop(ctx)) {
+          if (cursor) *cursor = (phase << kPhaseShift) | static_cast<uint64_t>(idx + 1);
+          return false;
+        }
+      }
+    }
+    slots_.DefragBuffer(fn, ctx);
+  }
+
+  if (cursor) *cursor = 0;
+  return true;
+}
+
+void QueueEngine::Defrag(DefragAllocFn fn, void* ctx) noexcept {
+  uint64_t cursor = 0;
+  DefragStep(fn, nullptr, ctx, &cursor);
 }
 
 QueueEngine* QueueEngine::Clone() const {

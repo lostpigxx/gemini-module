@@ -3,8 +3,12 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
+#include <random>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gemini_alloc.h"
@@ -14,6 +18,24 @@
 #include "gemini_str.h"
 
 namespace {
+
+struct CountingRelocator {
+  size_t calls = 0;
+  size_t relocated = 0;
+
+  static void* Fn(void* ctx, void* ptr) {
+    auto* self = static_cast<CountingRelocator*>(ctx);
+    ++self->calls;
+    if (!ptr) return nullptr;
+    size_t sz = RMMallocSize(ptr, 1);
+    void* np = RMAlloc(sz);
+    if (!np) return nullptr;
+    std::memcpy(np, ptr, sz);
+    RMFree(ptr);
+    ++self->relocated;
+    return np;
+  }
+};
 
 // ---------------------------------------------------------------------------
 // gemini_alloc.h
@@ -538,6 +560,349 @@ TEST(GeminiFuzzEnvTest, ReadEnvU64Validation) {
   EXPECT_EQ(out, 0u);
 
   unsetenv(kVar);
+}
+
+// ---------------------------------------------------------------------------
+// gemini_defrag_containers.h
+// ---------------------------------------------------------------------------
+
+TEST(GeminiDefragContainersTest, DefragStringSsoHeapAliasingAndRelocation) {
+  gemini::DefragString s;
+  EXPECT_TRUE(s.empty());
+  EXPECT_FALSE(s.IsHeap());
+  EXPECT_EQ(s.HeapBytes(), 0u);
+  EXPECT_STREQ(s.c_str(), "");
+
+  // Inline SSO up to 15 bytes.
+  s = "0123456789abcde";
+  EXPECT_EQ(s.size(), 15u);
+  EXPECT_FALSE(s.IsHeap());
+  EXPECT_EQ(s, "0123456789abcde");
+
+  // Spill to heap on 16th byte.
+  s.push_back('f');
+  EXPECT_TRUE(s.IsHeap());
+  EXPECT_GT(s.HeapBytes(), 0u);
+  EXPECT_EQ(s, "0123456789abcdef");
+
+  // Self-aliasing assign and append.
+  s.assign(s.data() + 2, 10);
+  EXPECT_EQ(s, "23456789ab");
+  s.append(s.View());
+  EXPECT_EQ(s, "23456789ab23456789ab");
+  EXPECT_TRUE(s.IsHeap());
+
+  const char* old_ptr = s.data();
+  CountingRelocator rel;
+  s.Defrag(&CountingRelocator::Fn, &rel);
+  EXPECT_EQ(rel.relocated, 1u);
+  EXPECT_NE(s.data(), old_ptr);
+  EXPECT_EQ(s, "23456789ab23456789ab");
+
+  // shrink_to_fit back to inline SSO.
+  s = "short";
+  s.shrink_to_fit();
+  EXPECT_FALSE(s.IsHeap());
+  EXPECT_EQ(s.HeapBytes(), 0u);
+  EXPECT_EQ(s, "short");
+}
+
+TEST(GeminiDefragContainersTest, DefragVectorAndSmallVecRelocation) {
+  gemini::DefragVector<gemini::DefragString> vec;
+  for (int i = 0; i < 64; ++i) {
+    vec.emplace_back("long_payload_string_value_" + std::to_string(i));
+  }
+  vec.push_back(vec[0]);  // Self-referential push_back across potential reallocation
+  EXPECT_EQ(vec.back(), vec[0]);
+
+  const void* old_buf = vec.data();
+  CountingRelocator rel;
+  vec.Defrag(&CountingRelocator::Fn, &rel);
+  EXPECT_GE(rel.relocated, 66u);  // 65 heap strings + 1 vector buffer
+  EXPECT_NE(vec.data(), old_buf);
+  for (int i = 0; i < 64; ++i) {
+    EXPECT_EQ(vec[static_cast<size_t>(i)], "long_payload_string_value_" + std::to_string(i));
+  }
+  EXPECT_EQ(vec[64], vec[0]);
+
+  // RmSmallVec inline -> heap -> Defrag -> copy/move.
+  gemini::RmSmallVec<uint64_t, 2> sv;
+  sv.push_back(1);
+  sv.push_back(2);
+  EXPECT_TRUE(sv.IsInline());
+  sv.push_back(3);
+  sv.push_back(4);
+  EXPECT_FALSE(sv.IsInline());
+  const void* old_sv = sv.data();
+  rel = {};
+  sv.Defrag(&CountingRelocator::Fn, &rel);
+  EXPECT_EQ(rel.relocated, 1u);
+  EXPECT_NE(sv.data(), old_sv);
+  EXPECT_EQ(sv.size(), 4u);
+  EXPECT_EQ(sv[0], 1u);
+  EXPECT_EQ(sv[3], 4u);
+}
+
+TEST(GeminiDefragContainersTest, DefragHashMapAndSetDifferentialAndRelocation) {
+  gemini::DefragStringMap<gemini::DefragString> hm;
+  std::unordered_map<std::string, std::string> ref;
+  std::mt19937_64 rng(0xC0FFEE1234ULL);
+
+  for (int step = 0; step < 3000; ++step) {
+    int op = static_cast<int>(rng() % 10);
+    std::string k = "key_long_prefix_" + std::to_string(rng() % 200);
+    if (op < 5) {
+      std::string v = "val_long_payload_" + std::to_string(step);
+      auto [it, ins] = hm.try_emplace(gemini::DefragString(k), gemini::DefragString(v));
+      auto [rit, rins] = ref.try_emplace(k, v);
+      EXPECT_EQ(ins, rins);
+      if (!ins) {
+        it->second = v;
+        rit->second = v;
+      }
+    } else if (op < 8) {
+      EXPECT_EQ(hm.erase(std::string_view(k)), ref.erase(k));
+    } else if (op == 8) {
+      // Test iterator-safe erase during traversal.
+      for (auto it = hm.begin(); it != hm.end();) {
+        if (it->first.size() > 0 && (it->first.back() - '0') % 3 == 0) {
+          ref.erase(std::string(it->first.View()));
+          it = hm.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    } else {
+      CountingRelocator rel;
+      hm.Defrag(&CountingRelocator::Fn, &rel);
+      if (!hm.empty()) {
+        EXPECT_GT(rel.relocated, 0u);
+      }
+    }
+    ASSERT_EQ(hm.size(), ref.size());
+  }
+
+  for (const auto& [k, v] : ref) {
+    auto it = hm.find(std::string_view(k));
+    ASSERT_NE(it, hm.end());
+    EXPECT_EQ(it->second, v);
+  }
+
+  // DefragHashSet differential + defrag.
+  gemini::DefragStringSet hs;
+  std::unordered_set<std::string> sref;
+  for (int i = 0; i < 500; ++i) {
+    std::string k = "dep_identifier_long_" + std::to_string(rng() % 120);
+    if (rng() % 3 != 0) {
+      EXPECT_EQ(hs.insert(gemini::DefragString(k)).second, sref.insert(k).second);
+    } else {
+      EXPECT_EQ(hs.erase(std::string_view(k)), sref.erase(k));
+    }
+  }
+  CountingRelocator rel;
+  hs.Defrag(&CountingRelocator::Fn, &rel);
+  EXPECT_GT(rel.relocated, 0u);
+  EXPECT_EQ(hs.size(), sref.size());
+  for (const auto& k : sref) EXPECT_TRUE(hs.contains(std::string_view(k)));
+}
+
+TEST(GeminiDefragContainersTest, DefragBTreeMapDifferentialAndRelocation) {
+  gemini::DefragBTreeMap<gemini::DefragString, gemini::DefragString> bt;
+  std::map<std::string, std::string> ref;
+  std::mt19937_64 rng(0xBEEF5678ULL);
+
+  auto verify_all = [&]() {
+    ASSERT_EQ(bt.size(), ref.size());
+    auto bit = bt.begin();
+    auto rit = ref.begin();
+    for (; rit != ref.end(); ++bit, ++rit) {
+      ASSERT_NE(bit, bt.end());
+      EXPECT_EQ(bit->first, rit->first);
+      EXPECT_EQ(bit->second, rit->second);
+    }
+    EXPECT_EQ(bit, bt.end());
+
+    // Verify reverse iteration matches.
+    auto rbit = bt.rbegin();
+    auto rrit = ref.rbegin();
+    for (; rrit != ref.rend(); ++rbit, ++rrit) {
+      ASSERT_NE(rbit, bt.rend());
+      EXPECT_EQ(rbit->first, rrit->first);
+      EXPECT_EQ(rbit->second, rrit->second);
+    }
+    EXPECT_EQ(rbit, bt.rend());
+  };
+
+  for (int step = 0; step < 4000; ++step) {
+    int op = static_cast<int>(rng() % 20);
+    int id = static_cast<int>(rng() % 300);
+    char kbuf[32];
+    std::snprintf(kbuf, sizeof(kbuf), "btree_key_%06d_long", id);
+    std::string k(kbuf);
+
+    if (op < 10) {
+      std::string v = "btree_value_payload_" + std::to_string(step);
+      auto [it, ins] = bt.try_emplace(gemini::DefragString(k), gemini::DefragString(v));
+      auto [rit, rins] = ref.try_emplace(k, v);
+      EXPECT_EQ(ins, rins);
+      if (!ins) {
+        it->second = v;
+        rit->second = v;
+      }
+    } else if (op < 16) {
+      EXPECT_EQ(bt.erase(std::string_view(k)), ref.erase(k));
+    } else if (op == 16) {
+      // lower_bound / upper_bound parity.
+      auto lb = bt.lower_bound(std::string_view(k));
+      auto rlb = ref.lower_bound(k);
+      EXPECT_EQ(lb == bt.end(), rlb == ref.end());
+      if (lb != bt.end()) {
+        EXPECT_EQ(lb->first, rlb->first);
+      }
+      auto ub = bt.upper_bound(std::string_view(k));
+      auto rub = ref.upper_bound(k);
+      EXPECT_EQ(ub == bt.end(), rub == ref.end());
+      if (ub != bt.end()) {
+        EXPECT_EQ(ub->first, rub->first);
+      }
+    } else if (op == 17) {
+      // Iterator erase during traversal.
+      for (auto it = bt.begin(); it != bt.end();) {
+        if ((it->first[15] - '0') % 5 == 0) {
+          ref.erase(std::string(it->first.View()));
+          it = bt.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    } else if (op == 18) {
+      // Relocate every B-Tree node and every string heap buffer!
+      CountingRelocator rel;
+      bt.Defrag(&CountingRelocator::Fn, &rel);
+      if (!bt.empty()) {
+        EXPECT_GT(rel.relocated, 0u);
+      }
+    } else {
+      verify_all();
+    }
+  }
+  verify_all();
+
+  // Copy and move after defrag.
+  gemini::DefragBTreeMap<gemini::DefragString, gemini::DefragString> copy(bt);
+  EXPECT_EQ(copy, bt);
+  bt.clear();
+  EXPECT_TRUE(bt.empty());
+  EXPECT_EQ(copy.size(), ref.size());
+}
+
+TEST(GeminiDefragContainersTest, DefragVectorNestedPairRelocatesInnerStrings) {
+  gemini::DefragVector<std::pair<gemini::DefragString, gemini::DefragString>> vec;
+  for (int i = 0; i < 16; ++i) {
+    vec.emplace_back(gemini::DefragString("nested_pair_key_exceeding_sso_" + std::to_string(i)),
+                     gemini::DefragString("nested_pair_val_exceeding_sso_" + std::to_string(i)));
+  }
+  CountingRelocator rel;
+  vec.Defrag(&CountingRelocator::Fn, &rel);
+  // 1 outer buffer + 16 keys + 16 values = 33 allocations relocated.
+  EXPECT_EQ(rel.relocated, 33u);
+  for (int i = 0; i < 16; ++i) {
+    EXPECT_EQ(vec[i].first, "nested_pair_key_exceeding_sso_" + std::to_string(i));
+    EXPECT_EQ(vec[i].second, "nested_pair_val_exceeding_sso_" + std::to_string(i));
+  }
+}
+
+TEST(GeminiDefragContainersTest, DefragHashReserveAliasingAndIntegralKeys) {
+  // Exact 75% load boundary: reserve(6) and reserve(12) must not rehash when inserting 6 / 12 entries.
+  for (size_t target : {size_t{6}, size_t{12}, size_t{24}, size_t{48}}) {
+    gemini::DefragHashMap<int, int> m;
+    m.reserve(target);
+    const size_t initial_cap = m.bucket_count();
+    for (size_t i = 0; i < target; ++i) {
+      EXPECT_TRUE(m.emplace(static_cast<int>(i), static_cast<int>(i * 3)).second);
+    }
+    EXPECT_EQ(m.bucket_count(), initial_cap);
+  }
+
+  // Self-aliasing value reference across rehash in DefragHashMap::try_emplace.
+  gemini::DefragHashMap<gemini::DefragString, gemini::DefragString> hm;
+  hm.emplace(gemini::DefragString("seed_key_long_enough_for_heap"),
+             gemini::DefragString("seed_val_long_enough_for_heap"));
+  for (int i = 0; i < 64; ++i) {
+    auto seed_it = hm.find("seed_key_long_enough_for_heap");
+    ASSERT_NE(seed_it, hm.end());
+    // Re-inserting existing aliased key across full load must be a safe no-op.
+    auto [dup_it, dup_ins] = hm.try_emplace(seed_it->first, seed_it->second);
+    EXPECT_FALSE(dup_ins);
+    EXPECT_EQ(dup_it->second, "seed_val_long_enough_for_heap");
+    // Inserting new key with aliased value reference across growth must not UAF.
+    auto [ins_it, ins] =
+        hm.try_emplace(gemini::DefragString("derived_key_long_enough_" + std::to_string(i)), seed_it->second);
+    EXPECT_TRUE(ins);
+    EXPECT_EQ(ins_it->second, "seed_val_long_enough_for_heap");
+  }
+
+  // Self-aliasing key reference across rehash in DefragHashSet::insert.
+  gemini::DefragHashSet<gemini::DefragString> hs;
+  hs.insert(gemini::DefragString("set_seed_key_long_enough_for_heap"));
+  for (int i = 0; i < 64; ++i) {
+    auto it = hs.find("set_seed_key_long_enough_for_heap");
+    ASSERT_NE(it, hs.end());
+    EXPECT_FALSE(hs.insert(*it).second);
+    EXPECT_TRUE(hs.insert(gemini::DefragString("set_item_long_enough_" + std::to_string(i))).second);
+  }
+
+  // Integral keys (with Fibonacci hash mixing) preserve lookup and defragment cleanly.
+  gemini::DefragHashMap<uint64_t, uint64_t> int_map;
+  for (uint64_t k = 0; k < 500; ++k) {
+    EXPECT_TRUE(int_map.emplace(k, k * 17 + 1).second);
+  }
+  CountingRelocator rel;
+  int_map.Defrag(&CountingRelocator::Fn, &rel);
+  EXPECT_EQ(rel.relocated, 2u);  // ctrl_ + entries_
+  for (uint64_t k = 0; k < 500; ++k) {
+    auto it = int_map.find(k);
+    ASSERT_NE(it, int_map.end());
+    EXPECT_EQ(it->second, k * 17 + 1);
+  }
+}
+
+TEST(GeminiDefragContainersTest, DefragBTreeMapSelfAliasingEraseAcrossMerges) {
+  gemini::DefragBTreeMap<gemini::DefragString, gemini::DefragString> bt;
+  for (int i = 0; i < 200; ++i) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "aliasing_btree_key_heap_%06d", i);
+    bt.try_emplace(gemini::DefragString(buf), gemini::DefragString("val_" + std::to_string(i)));
+  }
+  // Repeatedly erase using references/views pointing directly into node storage while merges occur.
+  bool use_view = false;
+  while (!bt.empty()) {
+    auto it = bt.begin();
+    if (bt.size() > 3) {
+      ++it;
+      ++it;
+    }
+    if (use_view) {
+      EXPECT_EQ(bt.erase(it->first.View()), 1u);
+    } else {
+      EXPECT_EQ(bt.erase(it->first), 1u);
+    }
+    use_view = !use_view;
+  }
+  EXPECT_TRUE(bt.empty());
+}
+
+TEST(GeminiDefragContainersTest, DefragStringNullptrComparisonConsistency) {
+  const char* null_cstr = nullptr;
+  gemini::DefragString empty;
+  gemini::DefragString non_empty("hello");
+  EXPECT_FALSE(empty == null_cstr);
+  EXPECT_FALSE(null_cstr == empty);
+  EXPECT_FALSE(non_empty == null_cstr);
+  EXPECT_EQ(empty <=> null_cstr, std::strong_ordering::greater);
+  EXPECT_EQ(non_empty <=> null_cstr, std::strong_ordering::greater);
+  EXPECT_EQ(null_cstr <=> empty, std::strong_ordering::less);
+  EXPECT_EQ(null_cstr <=> non_empty, std::strong_ordering::less);
 }
 
 }  // namespace

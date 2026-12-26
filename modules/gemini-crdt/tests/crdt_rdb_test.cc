@@ -175,6 +175,40 @@ TEST_F(CrdtRdbTest, MemUsageAndFreeEffort) {
   EXPECT_EQ(FreeEffortCrdt2(nullptr, big), expected_effort(big));
   EXPECT_EQ(CrdtMemUsage2(nullptr, nullptr, 0), 0u);
   EXPECT_EQ(DefragCrdt(nullptr, nullptr, nullptr), 0);
+  void* null_val = nullptr;
+  EXPECT_EQ(DefragCrdt(nullptr, nullptr, &null_val), 0);
+
+  // DefragCrdt relocates all 5 CRDT types and preserves canonical digest & invariants.
+  for (CrdtObject* v : SampleValues()) {
+    MockDigest before;
+    DigestCrdt(before.Handle(), v);
+    void* ptr = v;
+    EXPECT_EQ(DefragCrdt(nullptr, nullptr, &ptr), 0);
+    EXPECT_NE(ptr, static_cast<void*>(v));
+    v = static_cast<CrdtObject*>(ptr);
+    std::string why;
+    EXPECT_TRUE(v->CheckInvariants(&why)) << why;
+    MockDigest after;
+    DigestCrdt(after.Handle(), v);
+    EXPECT_EQ(before.bytes, after.bytes);
+    FreeCrdt(v);
+  }
+
+  // Large set with 1000 members survives full relocation via DefragCrdt.
+  {
+    MockDigest before;
+    DigestCrdt(before.Handle(), big);
+    void* ptr = big;
+    EXPECT_EQ(DefragCrdt(nullptr, nullptr, &ptr), 0);
+    EXPECT_NE(ptr, static_cast<void*>(big));
+    big = static_cast<CrdtObject*>(ptr);
+    EXPECT_EQ(big->SetCard(), 1001u);
+    std::string why;
+    EXPECT_TRUE(big->CheckInvariants(&why)) << why;
+    MockDigest after;
+    DigestCrdt(after.Handle(), big);
+    EXPECT_EQ(before.bytes, after.bytes);
+  }
   FreeCrdt(small);
   FreeCrdt(big);
 }

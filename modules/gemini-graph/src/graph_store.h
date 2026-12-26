@@ -1,10 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
 #include <optional>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -23,6 +21,14 @@ struct NodeRecord {
   RmVector<AdjEntry> in_edges;
   uint32_t out_dead = 0;
   uint32_t in_dead = 0;
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept {
+    ext_id.Defrag(fn, ctx);
+    labels.Defrag(fn, ctx);
+    props.Defrag(fn, ctx);
+    out_edges.Defrag(fn, ctx);
+    in_edges.Defrag(fn, ctx);
+  }
 };
 
 struct EdgeRecord {
@@ -35,6 +41,8 @@ struct EdgeRecord {
   EdgeId superseded_by = kInvalidEdgeId;
   EdgeId superseded_from = kInvalidEdgeId;
   RmVector<PropEntry> props;    // Sorted by key SymId
+
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept { props.Defrag(fn, ctx); }
 };
 
 struct NodeSetOptions {
@@ -137,13 +145,13 @@ class Graph {
   size_t MemoryUsage() const noexcept;
   RmVector<SymId> LiveSymbolMap(uint32_t& live_count) const;
   Graph* Clone() const;
+  void Defrag(DefragAllocFn fn, void* ctx) noexcept;
+  bool DefragStep(DefragAllocFn fn, DefragShouldStopFn should_stop, void* ctx, uint64_t* cursor) noexcept;
 
  private:
-  using ExtIdMap = std::unordered_map<RmString, NodeId, SvHash, SvEq, RmAllocator<std::pair<const RmString, NodeId>>>;
-  using LabelMap = std::unordered_map<SymId, RmVector<NodeId>, std::hash<SymId>, std::equal_to<SymId>,
-                                      RmAllocator<std::pair<const SymId, RmVector<NodeId>>>>;
-  using EdgeTypeCountMap = std::unordered_map<SymId, uint64_t, std::hash<SymId>, std::equal_to<SymId>,
-                                              RmAllocator<std::pair<const SymId, uint64_t>>>;
+  using ExtIdMap = DefragHashMap<RmString, NodeId, SvHash, SvEq>;
+  using LabelMap = DefragHashMap<SymId, RmVector<NodeId>>;
+  using EdgeTypeCountMap = DefragHashMap<SymId, uint64_t>;
 
   NodeId EnsureNode(std::string_view ext_id);
   void AddLabelToIndex(SymId label, NodeId id);
@@ -166,7 +174,7 @@ class Graph {
     return id < edges_.size() ? edges_[id] : sparse_edges_.at(id);
   }
   RmVector<EdgeRecord> edges_;
-  std::map<EdgeId, EdgeRecord, std::less<EdgeId>, RmAllocator<std::pair<const EdgeId, EdgeRecord>>> sparse_edges_;
+  DefragBTreeMap<EdgeId, EdgeRecord, std::less<>> sparse_edges_;
   RmVector<EdgeId> free_edges_;
   // Half-open ID ranges missing on restore, smallest range last.
   RmVector<std::pair<EdgeId, EdgeId>> free_ranges_;
@@ -181,3 +189,7 @@ class Graph {
 };
 
 }  // namespace gemini_graph
+
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_graph::NodeRecord);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_graph::EdgeRecord);
+GEMINI_TRIVIALLY_RELOCATABLE(::gemini_graph::Graph);

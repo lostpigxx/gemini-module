@@ -858,7 +858,7 @@ TEST(RlEngineTest, UnrepresentableTimeRejectsBeforeAnyMutation) {
   EXPECT_EQ(lim.Throttle(1, 1, 1, 1, max / 1000, &throttle), RlErr::kInvalidArg);
 }
 
-TEST(RlEngineTest, OnlyLegacyReplayMayChargeAnUnreservedRule) {
+TEST(RlEngineTest, SettleRejectsUnreservedRuleWithoutMutatingState) {
   QuotaLimiter lim;
   ASSERT_EQ(lim.SetRule(MakeConcurrency("c", 1)), RlErr::kOk);
   ASSERT_EQ(lim.SetRule(MakeTokenBucket("t", 20, 1, 1000)), RlErr::kOk);
@@ -866,11 +866,9 @@ TEST(RlEngineTest, OnlyLegacyReplayMayChargeAnUnreservedRule) {
   ASSERT_EQ(lim.Acquire({{"c", 1}}, "y", 60000, 1000, false, {}, &acq), RlErr::kOk);
   SettleResult result;
   EXPECT_EQ(lim.Settle("y", SettleMode::kActual, {{"t", 12}}, 1000, &result), RlErr::kUnreservedRule);
+  EXPECT_EQ(lim.Settle("y", SettleMode::kAdjust, {{"t", 12}}, 1000, &result), RlErr::kUnreservedRule);
   EXPECT_EQ(lim.ActiveLeaseCount(), 1u);
-  ASSERT_EQ(lim.Settle("y", SettleMode::kActual, {{"t", 12}}, 1000, &result, true), RlErr::kOk);
-  EXPECT_TRUE(result.settled);
-  EXPECT_EQ(lim.ActiveLeaseCount(), 0u);
-  EXPECT_EQ(lim.Inspect(1000)[1].remaining, 8);
+  EXPECT_EQ(lim.Inspect(1000)[1].remaining, 20);
 }
 
 TEST(RlEngineTest, RoundTripPeriodsAdmitExactlyAtTheRecoveryBoundary) {
