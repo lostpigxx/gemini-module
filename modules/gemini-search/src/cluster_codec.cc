@@ -404,12 +404,9 @@ FrameDecodeStatus DecodeRpcHeader(const uint8_t* data, size_t len, RpcFrameHeade
   return FrameDecodeStatus::kOk;
 }
 
-FrameDecodeStatus DecodeRpcFrame(const uint8_t* data, size_t len, RpcFrame& out, size_t& consumed) {
+FrameDecodeStatus DecodeRpcFramePayload(const uint8_t* data, size_t len, const RpcFrameHeader& hdr, RpcFrame& out,
+                                        size_t& consumed) {
   consumed = 0;
-  RpcFrameHeader hdr;
-  FrameDecodeStatus st = DecodeRpcHeader(data, len, hdr);
-  if (st != FrameDecodeStatus::kOk) return st;
-
   size_t total_bytes = kRpcHeaderBytes + static_cast<size_t>(hdr.payload_len);
   if (len < total_bytes) return FrameDecodeStatus::kIncomplete;
 
@@ -423,6 +420,14 @@ FrameDecodeStatus DecodeRpcFrame(const uint8_t* data, size_t len, RpcFrame& out,
   out.payload.assign(reinterpret_cast<const char*>(payload_ptr), hdr.payload_len);
   consumed = total_bytes;
   return FrameDecodeStatus::kOk;
+}
+
+FrameDecodeStatus DecodeRpcFrame(const uint8_t* data, size_t len, RpcFrame& out, size_t& consumed) {
+  consumed = 0;
+  RpcFrameHeader hdr;
+  FrameDecodeStatus st = DecodeRpcHeader(data, len, hdr);
+  if (st != FrameDecodeStatus::kOk) return st;
+  return DecodeRpcFramePayload(data, len, hdr, out, consumed);
 }
 
 void EncodeErrorPayload(const RpcErrorPayload& err, std::string& out) {

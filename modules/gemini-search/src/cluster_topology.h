@@ -49,6 +49,7 @@ struct ShardNodeInfo {
 
 struct ClusterTopology {
   uint64_t version = 0;
+  int64_t refreshed_ms = 0;
   std::string my_node_id;
   int my_redis_port = 0;
   int my_rpc_port = 0;
@@ -56,6 +57,7 @@ struct ClusterTopology {
   std::vector<ShardNodeInfo> nodes;    // All known cluster nodes sorted by node_id
   std::vector<ShardNodeInfo> masters;  // All master nodes sorted by node_id
   std::array<int16_t, 16384> slot_to_master{};
+  std::vector<std::vector<std::pair<uint16_t, uint16_t>>> master_slot_ranges;
 
   ClusterTopology() { slot_to_master.fill(-1); }
 
@@ -66,24 +68,12 @@ struct ClusterTopology {
     return &masters[static_cast<size_t>(idx)];
   }
 
-  std::vector<std::pair<uint16_t, uint16_t>> SlotRangesForMaster(int16_t master_idx) const {
-    std::vector<std::pair<uint16_t, uint16_t>> ranges;
-    if (!has_slot_map || master_idx < 0 || static_cast<size_t>(master_idx) >= masters.size()) {
-      return ranges;
+  const std::vector<std::pair<uint16_t, uint16_t>>& SlotRangesForMaster(int16_t master_idx) const {
+    static const std::vector<std::pair<uint16_t, uint16_t>> kEmpty;
+    if (!has_slot_map || master_idx < 0 || static_cast<size_t>(master_idx) >= master_slot_ranges.size()) {
+      return kEmpty;
     }
-    int start = -1;
-    for (int s = 0; s < 16384; ++s) {
-      if (slot_to_master[static_cast<size_t>(s)] == master_idx) {
-        if (start < 0) start = s;
-      } else if (start >= 0) {
-        ranges.emplace_back(static_cast<uint16_t>(start), static_cast<uint16_t>(s - 1));
-        start = -1;
-      }
-    }
-    if (start >= 0) {
-      ranges.emplace_back(static_cast<uint16_t>(start), static_cast<uint16_t>(16383));
-    }
-    return ranges;
+    return master_slot_ranges[static_cast<size_t>(master_idx)];
   }
 };
 
@@ -204,7 +194,7 @@ class ClusterManager {
   std::atomic<uint64_t> topology_version_{0};
   std::atomic<uint64_t> partial_results_total_{0};
   std::atomic<bool> local_owned_slots_ready_{false};
-  std::array<std::atomic<uint8_t>, 16384> local_owned_slots_{};
+  std::array<std::atomic<uint64_t>, 256> local_owned_slots_bits_{};
 
   std::mutex detached_ctx_mu_;
   ValkeyModuleCtx* detached_ctx_ = nullptr;
@@ -226,6 +216,7 @@ class ClusterManager {
   mutable std::mutex topo_mu_;
   std::shared_ptr<const ClusterTopology> topology_;
   std::unordered_map<std::string, PeerHelloInfo> peer_hellos_;
+  std::unordered_set<std::string> last_known_node_ids_;
 
   mutable std::mutex handlers_mu_;
   std::unordered_map<uint16_t, ClusterRpcServer::RequestHandler> rpc_handlers_;

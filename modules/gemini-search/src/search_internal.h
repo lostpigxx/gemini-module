@@ -173,6 +173,7 @@ inline void ReplyWithMapOrArray(ValkeyModuleCtx* ctx, long num_pairs) {
   }
 }
 void TouchIndex(const IndexEntry& entry);
+void SyncCachedConfigLocked();
 int GetDefaultDialect();
 std::string GetDefaultScorerName();
 size_t GetMaxExpansions();

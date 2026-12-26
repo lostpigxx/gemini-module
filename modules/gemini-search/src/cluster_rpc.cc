@@ -1042,7 +1042,7 @@ bool ClusterRpcServer::HandleRead(Connection& conn) {
 
         RpcFrame frame;
         size_t consumed = 0;
-        FrameDecodeStatus st = DecodeRpcFrame(ptr, avail, frame, consumed);
+        FrameDecodeStatus st = DecodeRpcFramePayload(ptr, avail, hdr, frame, consumed);
         if (st == FrameDecodeStatus::kIncomplete) break;
         if (st != FrameDecodeStatus::kOk) {
           rejected_frames_.fetch_add(1, std::memory_order_relaxed);
@@ -1248,6 +1248,14 @@ void ClusterRpcServer::IoLoop() {
       RevalidateConnections();
     }
     FlushPendingResponses();
+    // Flush ready outbound responses immediately to avoid waiting for an extra poll() cycle.
+    for (auto& [id, conn] : conns_) {
+      if (!conn.closing && !conn.write_queue.empty() && (!conn.ssl || conn.tls_handshake_done)) {
+        if (!HandleWrite(conn)) {
+          conn.closing = true;
+        }
+      }
+    }
     // Reap any connections marked closing (e.g., outbound write queue cap exceeded)
     bool reaped = false;
     for (auto it = conns_.begin(); it != conns_.end();) {
@@ -1936,7 +1944,7 @@ void ClusterRpcClient::HandlePeerRead(PeerConn& peer,
 
         RpcFrame frame;
         size_t consumed = 0;
-        FrameDecodeStatus st = DecodeRpcFrame(ptr, avail, frame, consumed);
+        FrameDecodeStatus st = DecodeRpcFramePayload(ptr, avail, hdr, frame, consumed);
         if (st == FrameDecodeStatus::kIncomplete) break;
         if (st != FrameDecodeStatus::kOk) {
           FailPeer(peer, RpcStatus::kProtocolError, "corrupt RPC response frame", completions);
@@ -2149,6 +2157,8 @@ void ClusterRpcClient::ProcessCommands(std::vector<CompletedCallback>& completio
 
     if (peer.state == ConnState::kDisconnected) {
       StartConnect(peer, completions);
+    } else if (peer.state == ConnState::kConnected && !peer.write_queue.empty()) {
+      HandlePeerWrite(peer, completions);
     }
   }
 

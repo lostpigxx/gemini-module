@@ -18,6 +18,13 @@ struct TextSearchResult {
   double score;
 };
 
+// Zero-copy candidate reference pairing a pointer to an index-owned doc_id string
+// with a monotonic hint ID from the driving index (e.g., TagIndex or another TextIndex).
+struct DocCandRef {
+  const std::string* doc_id = nullptr;
+  uint32_t hint_did = 0;
+};
+
 // Optional cluster-wide BM25 statistics for 2-Phase DFS exact scoring (Phase 69).
 struct GlobalBm25Stats {
   uint64_t total_docs = 0;
@@ -138,6 +145,21 @@ class TextIndex {
     if (it == term_str_to_id_.end()) return nullptr;
     return &postings_[it->second];
   }
+  inline bool ResolveDocId(const std::string& doc_id, uint32_t hint_did, int64_t& delta, uint32_t& out_did) const {
+    int64_t guess = static_cast<int64_t>(hint_did) + delta;
+    if (guess >= 0 && static_cast<size_t>(guess) < id_to_str_.size()) {
+      uint32_t g = static_cast<uint32_t>(guess);
+      if (alive_[g] && id_to_str_[g] == doc_id) {
+        out_did = g;
+        return true;
+      }
+    }
+    auto dit = str_to_id_.find(doc_id);
+    if (dit == str_to_id_.end()) return false;
+    out_did = dit->second;
+    delta = static_cast<int64_t>(out_did) - static_cast<int64_t>(hint_did);
+    return true;
+  }
   int PostingTf(const Posting& p) const {
     if (!p.HasPositions()) return static_cast<int>(p.meta & Posting::kPayloadMask);
     if (p.HasInlinePos()) return p.InlineTf();
@@ -189,10 +211,13 @@ class TextIndex {
                                   const std::string& language,
                                   size_t min_stem_len,
                                   std::vector<uint8_t>& matched) const;
+  void MarkCandidatesMatchingTerm(const std::vector<DocCandRef>& cands, const std::string& term, bool use_stem,
+                                  const std::string& language, size_t min_stem_len,
+                                  std::vector<uint8_t>& matched) const;
 
-  // Batched multi-term candidate filter: looks up each candidate doc_id once in str_to_id_
+  // Batched multi-term candidate filter: looks up each candidate doc_id once
   // and sets bit `ti` in `hit_mask[i]` for every term `terms[ti]` present in this field.
-  // Uses monotonic galloping cursors to exploit insertion-ordered candidate streams.
+  // Uses monotonic galloping cursors + hint_did O(1) resolution.
   void MarkCandidatesMatchingMultiTerms(const std::vector<std::string>& cands,
                                         const std::vector<std::string>& terms,
                                         bool use_stem,
@@ -200,6 +225,9 @@ class TextIndex {
                                         size_t min_stem_len,
                                         uint64_t all_mask,
                                         std::vector<uint64_t>& hit_mask) const;
+  void MarkCandidatesMatchingMultiTerms(const std::vector<DocCandRef>& cands, const std::vector<std::string>& terms,
+                                        bool use_stem, const std::string& language, size_t min_stem_len,
+                                        uint64_t all_mask, std::vector<uint64_t>& hit_mask) const;
 
   // Candidate-filtered BM25 scoring: updates scores[i] and sets matched[i] = 1 for matching cands[i].
   void ScoreCandidatesForTerm(const std::vector<std::string>& cands,
@@ -212,6 +240,20 @@ class TextIndex {
                               const GlobalBm25Stats* global_stats,
                               std::vector<double>& scores,
                               std::vector<uint8_t>& matched) const;
+
+  // Batched multi-term BM25/DISMAX scoring over zero-copy candidate references.
+  // When `is_dismax` is false, accumulates term BM25 scores directly into `scores[i]` (size = cands.size()).
+  // When `is_dismax` is true, stores per-term max in `term_dismax[i * terms.size() + ti]`.
+  void ScoreCandidatesForMultiTerms(const std::vector<DocCandRef>& cands, const std::vector<std::string>& terms,
+                                    bool use_stem, const std::string& language, size_t min_stem_len, double weight,
+                                    bool is_dismax, const GlobalBm25Stats* global_stats,
+                                    std::vector<uint64_t>& hit_mask, std::vector<double>& scores,
+                                    std::vector<double>* term_dismax = nullptr) const;
+
+  // Collects unique DocCandRef entries matching `term` (with optional stem expansion)
+  // in ascending internal doc_id order without copying doc_id strings.
+  void CollectDocRefsForTerm(const std::string& term, bool use_stem, const std::string& language, size_t min_stem_len,
+                             std::vector<DocCandRef>& out) const;
   bool HasStemExpansion(const std::string& term,
                         const std::string& language = "english") const;
   std::vector<std::string> PrefixLookup(const std::string& prefix,

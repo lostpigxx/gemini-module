@@ -3557,7 +3557,9 @@ test_assert "FT.HYBRID RRF boosts doc matching both text and vector" {
   # KNN 2 returns {d3, d2}, text returns {d1, d2} -> d2 is in BOTH branches and ranks #1
   set res [r FT.HYBRID p42hyb SEARCH "redis" VSIM @vec {$qv} KNN 2 COMBINE RRF PARAMS 2 qv $v_close WITHSCORES NOCONTENT]
   if {[lindex $res 0] != 3} { error "Expected 3 fused docs, got $res" }
+  if {[llength $res] != 7} { error "Expected total + 3*(doc_id, score) for WITHSCORES NOCONTENT, got $res" }
   if {[lindex $res 1] ne "d2"} { error "Expected d2 ranked #1 by RRF overlap, got $res" }
+  if {[expr {double([lindex $res 2]) <= 0.0}]} { error "Expected positive RRF score for d2, got $res" }
 
   # LIMIT 0 0 returns total count only
   set base [list FT.HYBRID p42hyb SEARCH redis VSIM @vec {$qv} KNN 3 PARAMS 2 qv $v_close]

@@ -1425,6 +1425,7 @@ int FtConfigCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
     {
       std::unique_lock<std::shared_mutex> lk(GetConfigMutex());
       GetConfig()[param] = std::move(val);
+      SyncCachedConfigLocked();
     }
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
   }

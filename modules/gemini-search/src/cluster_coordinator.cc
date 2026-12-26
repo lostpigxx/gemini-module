@@ -1039,13 +1039,14 @@ void DispatchSearchPhase2(const std::shared_ptr<ClusterSearchContext>& sctx,
 
 void DispatchSearchPhase1(const std::shared_ptr<ClusterSearchContext>& sctx);
 bool CollectHealthyMasterShards(ValkeyModuleCtx* ctx, bool on_timeout_return,
-                                std::vector<SearchShardEndpoint>& out_shards,
-                                std::string& err_out);
+                                std::vector<SearchShardEndpoint>& out_shards, std::string& err_out,
+                                bool force_refresh = false);
 
 void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32_t shard_idx,
                        const std::string& node_id, bool ok, bool is_transient,
                        const std::string& err, RpcSearchPhase1Response&& resp) {
   bool offload_merge = false;
+  bool inline_merge = false;
   bool retry_moved = false;
   int retry_attempt = 0;
   ValkeyModuleBlockedClient* to_unblock = nullptr;
@@ -1116,7 +1117,13 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
           offload_merge = true;
         }
       } else {
-        offload_merge = true;
+        size_t total_items = 0;
+        for (const auto& sl : sctx->slices) total_items += sl.items.size();
+        if (total_items <= 256) {
+          inline_merge = true;
+        } else {
+          offload_merge = true;
+        }
       }
     }
   }
@@ -1137,7 +1144,8 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
       {
         DetachedCtxGuard guard(mgr);
         if (guard) {
-          collected = CollectHealthyMasterShards(guard.get(), sctx->on_timeout_return, new_shards, rerr);
+          collected = CollectHealthyMasterShards(guard.get(), sctx->on_timeout_return, new_shards, rerr,
+                                                 /*force_refresh=*/true);
         } else {
           rerr = "ERR detached context unavailable during slot cutover retry";
         }
@@ -1170,25 +1178,23 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
     });
     return;
   }
-  if (!offload_merge) return;
+  if (!inline_merge && !offload_merge) return;
 
-  // Offload MergeSearchShards to SearchExecutor so ClusterRpcClient::IoLoop never blocks on CPU
-  GetSearchExecutor().Submit([sctx]() {
+  auto finish_merge = [sctx]() {
     std::vector<ShardPhase1Slice> slices;
     MergeSortMode sort_mode = MergeSortMode::kDocIdAsc;
-    ClusterSearchPlan plan_copy;
     {
       std::lock_guard<std::mutex> lk(sctx->mu);
       if (sctx->finished || sctx->cancelled) return;
       slices = std::move(sctx->slices);
       sort_mode = sctx->sort_mode;
-      plan_copy = sctx->plan;
     }
 
-    size_t knn_cap = plan_copy.is_knn ? plan_copy.knn_k : 0;
-    MergedSearchResult merged = MergeSearchShards(
-        slices, sort_mode, plan_copy.limit_offset, plan_copy.limit_count, plan_copy.has_limit,
-        GetMaxSearchResults(), knn_cap);
+    // sctx->plan is immutable once Phase 1 has completed.
+    const auto& plan_ref = sctx->plan;
+    size_t knn_cap = plan_ref.is_knn ? plan_ref.knn_k : 0;
+    MergedSearchResult merged = MergeSearchShards(slices, sort_mode, plan_ref.limit_offset, plan_ref.limit_count,
+                                                  plan_ref.has_limit, GetMaxSearchResults(), knn_cap);
 
     bool start_phase2 = false;
     std::unordered_map<uint32_t, std::vector<size_t>> fetch_plan;
@@ -1196,7 +1202,7 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
     {
       std::lock_guard<std::mutex> lk(sctx->mu);
       if (sctx->finished || sctx->cancelled) return;
-      if (plan_copy.phase1_req.count_only) {
+      if (plan_ref.phase1_req.count_only) {
         sctx->count_only = true;
         sctx->global_total = merged.global_total;
         sctx->finished = true;
@@ -1215,8 +1221,7 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
           sctx->final_rows.push_back(std::move(row));
         }
 
-        bool skip_fetch = sctx->final_rows.empty() ||
-                          (plan_copy.nocontent && !plan_copy.withpayloads);
+        bool skip_fetch = sctx->final_rows.empty() || (plan_ref.nocontent && !plan_ref.withpayloads);
         if (skip_fetch || merged.winners_by_shard.empty()) {
           sctx->finished = true;
           unblock_bc = sctx->bc;
@@ -1235,7 +1240,14 @@ void OnPhase1ShardDone(const std::shared_ptr<ClusterSearchContext>& sctx, uint32
     if (start_phase2) {
       DispatchSearchPhase2(sctx, std::move(fetch_plan));
     }
-  });
+  };
+
+  if (inline_merge) {
+    finish_merge();
+    return;
+  }
+  // Offload large MergeSearchShards to SearchExecutor so ClusterRpcClient::IoLoop never blocks on CPU
+  GetSearchExecutor().Submit(std::move(finish_merge));
 }
 
 void DispatchSearchPhase1(const std::shared_ptr<ClusterSearchContext>& sctx) {
@@ -1356,15 +1368,31 @@ int GenericTimeoutCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv*/, 
 }
 
 bool CollectHealthyMasterShards(ValkeyModuleCtx* ctx, bool on_timeout_return,
-                                std::vector<SearchShardEndpoint>& out_shards,
-                                std::string& err_out) {
+                                std::vector<SearchShardEndpoint>& out_shards, std::string& err_out,
+                                bool force_refresh) {
+  constexpr int64_t kTopoCacheTtlMs = 50;
   auto& mgr = ClusterManager::Instance();
-  mgr.RefreshTopology(ctx);
   auto topo = mgr.GetTopology();
+  bool need_refresh = force_refresh || !topo || !topo->has_slot_map || topo->masters.empty() ||
+                      (ClusterNowMs() - topo->refreshed_ms >= kTopoCacheTtlMs);
+  if (!need_refresh) {
+    for (const auto& m : topo->masters) {
+      if (m.owns_slots &&
+          (!m.is_healthy || (!m.is_myself && (!m.rpc_port_discovered || m.rpc_port <= 0 || m.ip.empty())))) {
+        need_refresh = true;
+        break;
+      }
+    }
+  }
+  if (need_refresh) {
+    mgr.RefreshTopology(ctx);
+    topo = mgr.GetTopology();
+  }
   out_shards.clear();
   if (!topo) return true;
   bool skipped_unavailable = false;
   uint32_t sidx = 0;
+  out_shards.reserve(topo->masters.size());
   for (size_t mi = 0; mi < topo->masters.size(); ++mi) {
     const auto& m = topo->masters[mi];
     // Skip masters that own 0 slots (e.g., dead old master after Replica failover or empty node)
@@ -1387,8 +1415,8 @@ bool CollectHealthyMasterShards(ValkeyModuleCtx* ctx, bool on_timeout_return,
       skipped_unavailable = true;
       continue;
     }
-    auto assigned = topo->SlotRangesForMaster(static_cast<int16_t>(mi));
-    out_shards.push_back({sidx++, m.node_id, m.ip, m.rpc_port, m.is_myself, std::move(assigned)});
+    const auto& assigned = topo->SlotRangesForMaster(static_cast<int16_t>(mi));
+    out_shards.push_back({sidx++, m.node_id, m.ip, m.rpc_port, m.is_myself, assigned});
     if (out_shards.size() >= kMaxClusterFanout) break;
   }
   if (skipped_unavailable) {
@@ -1667,10 +1695,14 @@ int ClusterHybridReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv
     ValkeyModule_ReplyWithArray(ctx, returned);
     for (const auto& row : hctx.final_rows) {
       const auto& h = row.hit;
-      long doc_pairs = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
+      long doc_pairs = 1 + (plan.withscores ? 1 : 0) + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
       ValkeyModule_ReplyWithMap(ctx, doc_pairs);
       ValkeyModule_ReplyWithSimpleString(ctx, "id");
       ValkeyModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
+      if (plan.withscores) {
+        ValkeyModule_ReplyWithSimpleString(ctx, "score");
+        ValkeyModule_ReplyWithDouble(ctx, h.score);
+      }
       if (plan.withpayloads) {
         ValkeyModule_ReplyWithSimpleString(ctx, "payload");
         if (row.has_payload) {
@@ -1710,13 +1742,18 @@ int ClusterHybridReplyCallback(ValkeyModuleCtx* ctx, ValkeyModuleString** /*argv
     ValkeyModule_ReplyWithArray(ctx, 0);
     return VALKEYMODULE_OK;
   }
-  long mult = 1 + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
+  bool emit_resp2_inline_score = plan.withscores && plan.nocontent;
+  long mult = 1 + (emit_resp2_inline_score ? 1 : 0) + (plan.withpayloads ? 1 : 0) + (plan.nocontent ? 0 : 1);
   ValkeyModule_ReplyWithArray(ctx, 1 + returned * mult);
   ValkeyModule_ReplyWithLongLong(ctx, total_hits);
 
   for (const auto& row : hctx.final_rows) {
     const auto& h = row.hit;
     ValkeyModule_ReplyWithStringBuffer(ctx, h.doc_id.data(), h.doc_id.size());
+    if (emit_resp2_inline_score) {
+      std::string score_str = std::to_string(h.score);
+      ValkeyModule_ReplyWithStringBuffer(ctx, score_str.data(), score_str.size());
+    }
     if (plan.withpayloads) {
       if (row.has_payload) {
         ValkeyModule_ReplyWithStringBuffer(ctx, row.payload.data(), row.payload.size());
@@ -1941,7 +1978,8 @@ void OnHybridPhase1ShardDone(const std::shared_ptr<ClusterHybridContext>& hctx, 
       {
         DetachedCtxGuard guard(mgr);
         if (guard) {
-          collected = CollectHealthyMasterShards(guard.get(), hctx->on_timeout_return, new_shards, rerr);
+          collected = CollectHealthyMasterShards(guard.get(), hctx->on_timeout_return, new_shards, rerr,
+                                                 /*force_refresh=*/true);
         } else {
           rerr = "ERR detached context unavailable during slot cutover retry";
         }
@@ -4014,7 +4052,8 @@ void OnAggShardDone(const std::shared_ptr<ClusterAggContext>& c, uint32_t sidx,
       {
         DetachedCtxGuard guard(mgr);
         if (guard) {
-          collected = CollectHealthyMasterShards(guard.get(), c->on_timeout_return, new_shards, rerr);
+          collected =
+              CollectHealthyMasterShards(guard.get(), c->on_timeout_return, new_shards, rerr, /*force_refresh=*/true);
         } else {
           rerr = "ERR detached context unavailable during slot cutover retry";
         }

@@ -186,6 +186,8 @@ class BinaryReader {
 bool EncodeRpcFrame(RpcOpCode opcode, uint16_t flags, uint64_t request_id,
                     std::string_view payload, std::string& out);
 FrameDecodeStatus DecodeRpcHeader(const uint8_t* data, size_t len, RpcFrameHeader& out);
+FrameDecodeStatus DecodeRpcFramePayload(const uint8_t* data, size_t len, const RpcFrameHeader& hdr, RpcFrame& out,
+                                        size_t& consumed);
 FrameDecodeStatus DecodeRpcFrame(const uint8_t* data, size_t len, RpcFrame& out, size_t& consumed);
 
 // Standard error payload (used when kRpcFlagError is set)

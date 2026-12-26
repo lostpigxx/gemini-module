@@ -29,6 +29,7 @@ int SetSearchNumericCfg(const char*, long long val, void* privdata, ValkeyModule
   const char* key = static_cast<const char*>(privdata);
   std::unique_lock<std::shared_mutex> lk(GetConfigMutex());
   GetConfig()[key] = std::to_string(val);
+  SyncCachedConfigLocked();
   return VALKEYMODULE_OK;
 }
 
@@ -44,6 +45,7 @@ int SetSearchBoolCfg(const char*, int val, void* privdata, ValkeyModuleString**)
   {
     std::unique_lock<std::shared_mutex> lk(GetConfigMutex());
     GetConfig()[key] = val ? "1" : "0";
+    SyncCachedConfigLocked();
   }
   if (std::strcmp(key, "CLUSTER_ENABLED") == 0) {
     gemini_search::ClusterManager::Instance().SetClusterEnabled(val != 0);
@@ -104,6 +106,7 @@ int RegisterSearchModuleConfigs(ValkeyModuleCtx* ctx) {
             if (val < 0 || val >= 5) return VALKEYMODULE_ERR;
             std::unique_lock<std::shared_mutex> lk(GetConfigMutex());
             GetConfig()["DEFAULT_SCORER"] = kScorerNames[val];
+            SyncCachedConfigLocked();
             return VALKEYMODULE_OK;
           },
           nullptr, nullptr) != VALKEYMODULE_OK) {
@@ -122,6 +125,7 @@ int RegisterSearchModuleConfigs(ValkeyModuleCtx* ctx) {
           [](const char*, int val, void*, ValkeyModuleString**) -> int {
             std::unique_lock<std::shared_mutex> lk(GetConfigMutex());
             GetConfig()["ON_TIMEOUT"] = (val == 1) ? "RETURN" : "FAIL";
+            SyncCachedConfigLocked();
             return VALKEYMODULE_OK;
           },
           nullptr, nullptr) != VALKEYMODULE_OK) {

@@ -37,20 +37,32 @@ class TagIndex {
       const std::vector<std::string>& values,
       bool case_sensitive = true) const;
 
-  // Zero-copy iteration over unique doc_ids matching any of `values`.
+  // Estimates total posting count across `values` (for pre-reserving candidate buffers).
+  size_t EstimateCountOr(const std::vector<std::string>& values, bool case_sensitive) const {
+    size_t total = 0;
+    for (const auto& v : values) {
+      std::string key = NormalizeTag(v, case_sensitive);
+      auto it = postings_.find(key);
+      if (it != postings_.end()) total += it->second.size();
+    }
+    return total;
+  }
+
+  // Zero-copy iteration over unique (tag_did, doc_id) pairs matching any of `values`
+  // in strictly ascending tag_did order.
   template <typename Fn>
-  void ForEachDocOr(const std::vector<std::string>& values,
-                    bool case_sensitive, Fn&& fn) const {
+  void ForEachDocOrWithId(const std::vector<std::string>& values, bool case_sensitive, Fn&& fn) const {
     if (values.size() == 1) {
       std::string key = NormalizeTag(values[0], case_sensitive);
       auto it = postings_.find(key);
       if (it == postings_.end()) return;
       for (uint32_t did : it->second) {
-        fn(id_to_str_[did]);
+        fn(did, id_to_str_[did]);
       }
       return;
     }
     std::vector<uint32_t> merged;
+    merged.reserve(EstimateCountOr(values, case_sensitive));
     for (const auto& v : values) {
       std::string key = NormalizeTag(v, case_sensitive);
       auto it = postings_.find(key);
@@ -63,8 +75,14 @@ class TagIndex {
     std::sort(merged.begin(), merged.end());
     merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
     for (uint32_t did : merged) {
-      fn(id_to_str_[did]);
+      fn(did, id_to_str_[did]);
     }
+  }
+
+  // Zero-copy iteration over unique doc_ids matching any of `values`.
+  template <typename Fn>
+  void ForEachDocOr(const std::vector<std::string>& values, bool case_sensitive, Fn&& fn) const {
+    ForEachDocOrWithId(values, case_sensitive, [&](uint32_t /*did*/, const std::string& doc_id) { fn(doc_id); });
   }
   std::vector<std::string> AllTags() const;
   size_t NumTags() const;

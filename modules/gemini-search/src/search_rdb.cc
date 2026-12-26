@@ -572,6 +572,7 @@ int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
     for (auto& [k, v] : loaded_cfg) {
       GetConfig()[k] = std::move(v);
     }
+    SyncCachedConfigLocked();
   }
 
   SetPersistedSchemaEpoch(loaded_schema_epoch);

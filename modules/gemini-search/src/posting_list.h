@@ -130,6 +130,78 @@ class PostingList {
       ++*this;
       return prev;
     }
+
+    // Advances this iterator forward to the first entry with Id >= id.
+    // Caller must ensure current_ != nullptr and Id(*current_) < id.
+    void AdvanceTo(const PostingList& list, uint32_t id) {
+      if (limit_ && Id(*(limit_ - 1)) >= id) {
+        size_t step = 1;
+        const T* lo = current_;
+        const T* hi = lo + 1;
+        while (hi < limit_ && Id(*hi) < id) {
+          lo = hi;
+          step <<= 1;
+          hi = (static_cast<size_t>(limit_ - lo) > step) ? (lo + step) : limit_;
+        }
+        current_ = std::lower_bound(lo, hi, id, [](const T& v, uint32_t key) { return Id(v) < key; });
+        return;
+      }
+      if (pages_) {
+        const uint32_t target_page = id >> 8;
+        auto next_page = std::next(page_);
+        if (next_page != pages_->end() && next_page->first == target_page) {
+          page_ = next_page;
+          const auto& vals = page_->second;
+          auto pos = Find(vals, id);
+          if (pos != vals.end()) {
+            current_ = vals.data() + (pos - vals.begin());
+            limit_ = vals.data() + vals.size();
+            return;
+          }
+          if (++page_ != pages_->end()) {
+            current_ = page_->second.data();
+            limit_ = current_ + page_->second.size();
+          } else {
+            current_ = nullptr;
+            limit_ = nullptr;
+          }
+          return;
+        }
+      }
+      *this = list.LowerBound(id);
+    }
+  };
+
+  // Stateful cursor for fast membership/payload lookups over candidate ID streams.
+  // Exploits monotonic IDs via in-page galloping (zero tree lookup) and automatically
+  // falls back to LowerBound() if the stream is non-monotonic.
+  class Cursor {
+    const PostingList* list_ = nullptr;
+    const_iterator it_{};
+    uint32_t last_query_ = 0;
+    bool initialized_ = false;
+
+   public:
+    explicit Cursor(const PostingList* list = nullptr) : list_(list) {}
+
+    const T* Find(uint32_t id) {
+      if (!list_) return nullptr;
+      if (!initialized_) {
+        it_ = list_->LowerBound(id);
+        initialized_ = true;
+        last_query_ = id;
+      } else if (id < last_query_) {
+        it_ = list_->LowerBound(id);
+        last_query_ = id;
+      } else {
+        last_query_ = id;
+        if (!it_.current_) return nullptr;
+        if (Id(*it_.current_) < id) {
+          it_.AdvanceTo(*list_, id);
+        }
+      }
+      return (it_.current_ && Id(*it_.current_) == id) ? it_.current_ : nullptr;
+    }
   };
 
   const_iterator begin() const { return AtOffset(0); }
