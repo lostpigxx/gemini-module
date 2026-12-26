@@ -185,6 +185,24 @@ std::vector<KnnResult> RunKnnQuery(
 // Reconstructs FT.CREATE / FT.ALTER field arguments from IndexSpec/FieldSpec (for SchemaSync & AOF).
 void AppendFieldSpecArgs(const FieldSpec& f, std::vector<std::string>& out);
 std::vector<std::string> BuildFtCreateArgs(const IndexSpec& spec);
+// Async PQ training lifecycle (SearchExecutor worker -> main-thread commit timer)
+void SetPqAsyncTrainingEnabled(bool enabled);
+void SetPqLoadingSuppress(bool loading);
+void PushPqLoadingSuppress();
+void PopPqLoadingSuppress();
+struct ScopedPqLoadingSuppress {
+  ScopedPqLoadingSuppress() { PushPqLoadingSuppress(); }
+  ~ScopedPqLoadingSuppress() { PopPqLoadingSuppress(); }
+  ScopedPqLoadingSuppress(const ScopedPqLoadingSuppress&) = delete;
+  ScopedPqLoadingSuppress& operator=(const ScopedPqLoadingSuppress&) = delete;
+};
+void MaybeDispatchPqTrainLocked(IndexEntry& entry, const std::string& field_name,
+                                VectorIndexBase& vidx);
+bool HasPendingPqTrainWork();
+void DrainCompletedPqTrainJobs();
+void ArmPqTrainCommitTimerIfNeeded(ValkeyModuleCtx* ctx);
+void TriggerPendingPqTrainsForIndex(ValkeyModuleCtx* ctx, IndexEntry& entry);
+void TriggerPendingPqTrainsAfterLoading(ValkeyModuleCtx* ctx);
 SearchExecutor& GetSearchExecutor();
 std::unordered_map<uint64_t, AggCursor>& GetCursors();
 uint64_t NextCursorId();

@@ -1987,6 +1987,75 @@ def test_search_cluster_phase71(
         stop_nodes(ha_procs)
 
 
+def test_search_cluster_pq(rc: redis.RedisCluster, nodes: list[redis.Redis]) -> None:
+    """Verify PQ (PQ4/PQ8 + PQ_ROTATE) DDL 2PC, per-shard async training, and scatter-gather KNN."""
+    print("\n--- Search Cluster PQ (Phase 89): DDL 2PC, Async Training & Scatter-Gather KNN ---")
+    import struct
+
+    dim = 64
+    idx = "c_pq_idx"
+    nodes[0].execute_command(
+        "FT.CREATE", idx, "ON", "HASH", "PREFIX", "1", "cpq:",
+        "SCHEMA",
+        "tag", "TAG",
+        "vec", "VECTOR", "HNSW", "24",
+        "TYPE", "FLOAT32", "DIM", str(dim), "DISTANCE_METRIC", "COSINE",
+        "M", "12", "EF_CONSTRUCTION", "64",
+        "QUANTIZATION", "PQ", "PQ_M", "8", "PQ_NBITS", "4",
+        "PQ_TRAIN_SIZE", "32", "PQ_ROTATE", "ON",
+        "RERANK", "FP16", "OVERSAMPLE", "4",
+    )
+
+    def _pq_field_map(node: redis.Redis) -> dict:
+        raw = node.execute_command("FT.INFO", idx)
+        info_map = {raw[i]: raw[i + 1] for i in range(0, len(raw), 2)}
+        for f in info_map["fields"]:
+            if f[0] == "vec":
+                return {f[j]: f[j + 1] for j in range(2, len(f), 2)}
+        raise AssertionError(f"vec field missing in FT.INFO: {info_map}")
+
+    # All 3 nodes must receive PQ schema via 2PC DDL
+    for n_idx, node in enumerate(nodes):
+        fmap = _pq_field_map(node)
+        assert fmap.get("quantization") == "PQ" and fmap.get("pq_nbits") == 4 and fmap.get("pq_m") == 8, (
+            f"Node {n_idx} missing PQ schema in FT.INFO: {fmap}"
+        )
+
+    # Insert 180 distinct deterministic vectors across all 3 shards (~60/shard >= PQ_TRAIN_SIZE=32)
+    import random
+    rng = random.Random(8401)
+    target_blob = b""
+    for i in range(180):
+        vals = [rng.gauss(0.0, 1.0) for _ in range(dim)]
+        blob = struct.pack(f"<{dim}f", *vals)
+        if i == 77:
+            target_blob = blob
+        rc.hset(f"cpq:{i}", mapping={"tag": "odd" if i % 2 else "even", "vec": blob})
+
+    # Wait for all 3 shards to finish async PQ training
+    deadline = time.time() + 10.0
+    trained_shards = 0
+    while time.time() < deadline:
+        trained_shards = sum(1 for node in nodes if _pq_field_map(node).get("pq_state") == "trained")
+        if trained_shards == len(nodes):
+            break
+        time.sleep(0.05)
+    assert trained_shards == len(nodes), f"Expected all {len(nodes)} shards trained, got {trained_shards}"
+
+    # Scatter-gather KNN from each coordinator node must find cpq:77 as top-1
+    for n_idx, node in enumerate(nodes):
+        res = node.execute_command(
+            "FT.SEARCH", idx, "*=>[KNN 5 @vec $q EF_RUNTIME 48]",
+            "PARAMS", "2", "q", target_blob, "NOCONTENT",
+        )
+        assert res[0] == 5 and res[1] == "cpq:77", (
+            f"Node {n_idx} scatter-gather PQ KNN failed: {res}"
+        )
+
+    nodes[0].execute_command("FT.DROPINDEX", idx, "DD")
+    print("  [PASS] Search Cluster PQ (3-shard 2PC DDL, per-shard async PQ4+FP16 training, scatter-gather KNN)")
+
+
 def main() -> int:
     bloom_so = sys.argv[1] if len(sys.argv) > 1 else "./build/gemini_bloom.so"
     json_so = sys.argv[2] if len(sys.argv) > 2 else "./build/gemini_json.so"
@@ -2022,6 +2091,7 @@ def main() -> int:
             test_search_cluster_phase69(rc, nodes, ports, modules, workdir)
             test_search_cluster_phase70(rc, nodes, ports, modules, workdir)
             test_search_cluster_phase71(rc, nodes, ports, modules, search_so, workdir)
+            test_search_cluster_pq(rc, nodes)
     finally:
         try:
             stop_nodes()

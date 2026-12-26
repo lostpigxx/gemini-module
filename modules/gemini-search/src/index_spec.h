@@ -47,7 +47,7 @@ inline size_t VectorElementSize(VectorDataType t) {
   return sizeof(float);
 }
 
-enum class VectorQuantization { kNone, kSq8, kBq, kRabitq };
+enum class VectorQuantization { kNone, kSq8, kBq, kRabitq, kPq };
 
 inline const char* VectorQuantizationName(VectorQuantization q) {
   switch (q) {
@@ -55,8 +55,37 @@ inline const char* VectorQuantizationName(VectorQuantization q) {
     case VectorQuantization::kSq8: return "SQ8";
     case VectorQuantization::kBq: return "BQ";
     case VectorQuantization::kRabitq: return "RABITQ";
+    case VectorQuantization::kPq: return "PQ";
   }
   return "NONE";
+}
+
+inline size_t ResolvePqM(size_t dim, size_t nbits, size_t requested_m) {
+  if (dim == 0) return 0;
+  if (requested_m > 0) return requested_m;
+  const size_t preferred_subdims[3] = {
+      (nbits == 4) ? size_t{8} : size_t{16},
+      (nbits == 4) ? size_t{16} : size_t{8},
+      size_t{4},
+  };
+  for (size_t sd : preferred_subdims) {
+    if (dim >= sd && (dim % sd) == 0) return dim / sd;
+  }
+  const size_t max_m = (nbits == 4) ? size_t{128} : size_t{64};
+  size_t best = 1;
+  size_t limit = dim < max_m ? dim : max_m;
+  for (size_t m = limit; m >= 1; --m) {
+    if ((dim % m) == 0) {
+      best = m;
+      break;
+    }
+  }
+  return best;
+}
+
+inline size_t ResolvePqTrainSize(size_t nbits, size_t requested_train_size) {
+  if (requested_train_size > 0) return requested_train_size;
+  return (nbits == 4) ? size_t{1024} : size_t{4096};
 }
 
 enum class VectorRerankType { kNone, kFp16, kSq8 };
@@ -103,6 +132,10 @@ struct VectorFieldParams {
   VectorQuantization quantization = VectorQuantization::kNone;
   VectorRerankType rerank = VectorRerankType::kNone;
   size_t bq_oversample = 4;
+  size_t pq_m = 0;
+  size_t pq_nbits = 8;
+  size_t pq_train_size = 0;
+  bool pq_rotate = true;
 };
 
 struct FieldSpec {

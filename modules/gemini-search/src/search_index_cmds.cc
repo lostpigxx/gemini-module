@@ -17,6 +17,314 @@
 #include <utility>
 #include <vector>
 
+namespace {
+
+bool ParsePositiveIntArg(const std::string& arg, long max_val, size_t& out) {
+  char* endptr = nullptr;
+  long v = std::strtol(arg.c_str(), &endptr, 10);
+  if (endptr == arg.c_str() || *endptr != '\0' || v <= 0 || v > max_val) return false;
+  out = static_cast<size_t>(v);
+  return true;
+}
+
+bool ParsePqOption(const std::vector<std::string>& args, size_t& i, size_t argc,
+                   VectorFieldParams& vp, bool& saw_pq_opt, bool& handled,
+                   std::string& err_out) {
+  handled = false;
+  std::string_view param = args[i];
+  if (MatchArg(param, "PQ_M")) {
+    handled = true;
+    saw_pq_opt = true;
+    if (i + 1 >= argc) { err_out = "ERR PQ_M requires a value"; return false; }
+    if (!ParsePositiveIntArg(args[i + 1], 65536, vp.pq_m)) {
+      err_out = "ERR PQ_M must be a positive integer (<= 65536)";
+      return false;
+    }
+    i += 2;
+    return true;
+  }
+  if (MatchArg(param, "PQ_NBITS")) {
+    handled = true;
+    saw_pq_opt = true;
+    if (i + 1 >= argc) { err_out = "ERR PQ_NBITS requires a value"; return false; }
+    size_t nb = 0;
+    if (!ParsePositiveIntArg(args[i + 1], 8, nb) || (nb != 4 && nb != 8)) {
+      err_out = "ERR PQ_NBITS must be 4 or 8";
+      return false;
+    }
+    vp.pq_nbits = nb;
+    i += 2;
+    return true;
+  }
+  if (MatchArg(param, "PQ_TRAIN_SIZE")) {
+    handled = true;
+    saw_pq_opt = true;
+    if (i + 1 >= argc) { err_out = "ERR PQ_TRAIN_SIZE requires a value"; return false; }
+    if (!ParsePositiveIntArg(args[i + 1], 1000000, vp.pq_train_size)) {
+      err_out = "ERR PQ_TRAIN_SIZE must be a positive integer (<= 1000000)";
+      return false;
+    }
+    i += 2;
+    return true;
+  }
+  if (MatchArg(param, "PQ_ROTATE")) {
+    handled = true;
+    saw_pq_opt = true;
+    if (i + 1 >= argc) { err_out = "ERR PQ_ROTATE requires a value"; return false; }
+    std::string_view v = args[i + 1];
+    if (MatchArg(v, "ON") || MatchArg(v, "TRUE") || v == "1") {
+      vp.pq_rotate = true;
+    } else if (MatchArg(v, "OFF") || MatchArg(v, "FALSE") || v == "0") {
+      vp.pq_rotate = false;
+    } else {
+      err_out = "ERR PQ_ROTATE must be ON or OFF";
+      return false;
+    }
+    i += 2;
+    return true;
+  }
+  return true;
+}
+
+bool ValidateVectorFieldParams(const VectorFieldParams& vp, bool has_dim, bool has_metric,
+                               bool saw_pq_opt, std::string& err_out) {
+  if (!has_dim) { err_out = "ERR VECTOR field requires DIM parameter"; return false; }
+  if (!has_metric) { err_out = "ERR VECTOR field requires DISTANCE_METRIC parameter"; return false; }
+  if (vp.rerank != VectorRerankType::kNone &&
+      vp.quantization != VectorQuantization::kBq &&
+      vp.quantization != VectorQuantization::kRabitq &&
+      vp.quantization != VectorQuantization::kPq) {
+    err_out = "ERR RERANK requires QUANTIZATION BQ, RABITQ, or PQ";
+    return false;
+  }
+  if (saw_pq_opt && vp.quantization != VectorQuantization::kPq) {
+    err_out = "ERR PQ_* parameters require QUANTIZATION PQ";
+    return false;
+  }
+  if (vp.quantization == VectorQuantization::kPq) {
+    const size_t eff_m = ResolvePqM(vp.dim, vp.pq_nbits, vp.pq_m);
+    if (eff_m == 0 || eff_m > vp.dim || (vp.dim % eff_m) != 0) {
+      err_out = "ERR DIM must be divisible by PQ_M";
+      return false;
+    }
+    const size_t min_train = size_t{1} << vp.pq_nbits;
+    const size_t eff_ts = ResolvePqTrainSize(vp.pq_nbits, vp.pq_train_size);
+    if (eff_ts < min_train) {
+      err_out = "ERR PQ_TRAIN_SIZE must be >= 2^PQ_NBITS";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ParseVectorQuantizationArg(std::string_view qstr, VectorQuantization& out,
+                                std::string& err_out) {
+  if (MatchArg(qstr, "NONE")) { out = VectorQuantization::kNone; return true; }
+  if (MatchArg(qstr, "SQ8")) { out = VectorQuantization::kSq8; return true; }
+  if (MatchArg(qstr, "BQ")) { out = VectorQuantization::kBq; return true; }
+  if (MatchArg(qstr, "RABITQ")) { out = VectorQuantization::kRabitq; return true; }
+  if (MatchArg(qstr, "PQ")) { out = VectorQuantization::kPq; return true; }
+  err_out = "ERR unknown QUANTIZATION, expected NONE, SQ8, BQ, RABITQ, or PQ";
+  return false;
+}
+
+bool ParseVectorDataTypeArg(std::string_view dtype_str, VectorDataType& out,
+                            std::string& err_out) {
+  if (MatchArg(dtype_str, "FLOAT32")) { out = VectorDataType::kFloat32; return true; }
+  if (MatchArg(dtype_str, "FLOAT64")) { out = VectorDataType::kFloat64; return true; }
+  if (MatchArg(dtype_str, "FLOAT16")) { out = VectorDataType::kFloat16; return true; }
+  if (MatchArg(dtype_str, "BFLOAT16")) { out = VectorDataType::kBFloat16; return true; }
+  err_out = "ERR unknown VECTOR TYPE, expected FLOAT32, FLOAT64, FLOAT16, or BFLOAT16";
+  return false;
+}
+
+bool ParseVectorRerankArg(std::string_view rstr, VectorRerankType& out,
+                          std::string& err_out) {
+  if (MatchArg(rstr, "NONE")) { out = VectorRerankType::kNone; return true; }
+  if (MatchArg(rstr, "FP16")) { out = VectorRerankType::kFp16; return true; }
+  if (MatchArg(rstr, "SQ8")) { out = VectorRerankType::kSq8; return true; }
+  err_out = "ERR unknown RERANK, expected NONE, FP16, or SQ8";
+  return false;
+}
+
+bool ParseVectorMetricArg(std::string_view mstr, DistanceMetric& out,
+                          std::string& err_out) {
+  if (MatchArg(mstr, "L2")) { out = DistanceMetric::kL2; return true; }
+  if (MatchArg(mstr, "COSINE")) { out = DistanceMetric::kCosine; return true; }
+  if (MatchArg(mstr, "IP")) { out = DistanceMetric::kIP; return true; }
+  err_out = "ERR unknown DISTANCE_METRIC, expected L2, COSINE, or IP";
+  return false;
+}
+
+bool ParseSingleVectorParam(const std::vector<std::string>& args, size_t& i, size_t argc,
+                            VectorFieldParams& vp, bool& has_dim, bool& has_metric,
+                            bool& handled, std::string& err_out) {
+  handled = true;
+  std::string_view param = args[i];
+  if (MatchArg(param, "TYPE")) {
+    if (i + 1 >= argc) { err_out = "ERR TYPE requires a value"; return false; }
+    if (!ParseVectorDataTypeArg(args[i + 1], vp.data_type, err_out)) return false;
+    i += 2;
+    return true;
+  }
+  if (MatchArg(param, "QUANTIZATION")) {
+    if (i + 1 >= argc) { err_out = "ERR QUANTIZATION requires a value"; return false; }
+    if (!ParseVectorQuantizationArg(args[i + 1], vp.quantization, err_out)) return false;
+    i += 2;
+    return true;
+  }
+  if (MatchArg(param, "RERANK")) {
+    if (i + 1 >= argc) { err_out = "ERR RERANK requires a value"; return false; }
+    if (!ParseVectorRerankArg(args[i + 1], vp.rerank, err_out)) return false;
+    i += 2;
+    return true;
+  }
+  if (MatchArg(param, "OVERSAMPLE")) {
+    if (i + 1 >= argc) { err_out = "ERR OVERSAMPLE requires a value"; return false; }
+    if (!ParsePositiveIntArg(args[i + 1], 1024, vp.bq_oversample)) {
+      err_out = "ERR OVERSAMPLE must be a positive integer (<= 1024)";
+      return false;
+    }
+    i += 2;
+    return true;
+  }
+  if (MatchArg(param, "DIM")) {
+    if (i + 1 >= argc) { err_out = "ERR DIM requires a value"; return false; }
+    if (!ParsePositiveIntArg(args[i + 1], 65536, vp.dim)) {
+      err_out = "ERR DIM must be a positive integer (<= 65536)";
+      return false;
+    }
+    has_dim = true;
+    i += 2;
+    return true;
+  }
+  if (MatchArg(param, "DISTANCE_METRIC")) {
+    if (i + 1 >= argc) { err_out = "ERR DISTANCE_METRIC requires a value"; return false; }
+    if (!ParseVectorMetricArg(args[i + 1], vp.metric, err_out)) return false;
+    has_metric = true;
+    i += 2;
+    return true;
+  }
+  if (MatchArg(param, "M")) {
+    if (i + 1 >= argc) { err_out = "ERR M requires a value"; return false; }
+    if (!ParsePositiveIntArg(args[i + 1], 1024, vp.m)) {
+      err_out = "ERR M must be a positive integer (<= 1024)";
+      return false;
+    }
+    i += 2;
+    return true;
+  }
+  if (MatchArg(param, "EF_CONSTRUCTION")) {
+    if (i + 1 >= argc) { err_out = "ERR EF_CONSTRUCTION requires a value"; return false; }
+    if (!ParsePositiveIntArg(args[i + 1], 100000, vp.ef_construction)) {
+      err_out = "ERR EF_CONSTRUCTION must be a positive integer (<= 100000)";
+      return false;
+    }
+    i += 2;
+    return true;
+  }
+  handled = false;
+  return true;
+}
+
+bool ParseVectorFieldSpec(const std::vector<std::string>& args, size_t& i, size_t argc,
+                          VectorFieldParams& vp, std::string& err_out) {
+  if (i >= argc) { err_out = "ERR VECTOR field requires algorithm (FLAT)"; return false; }
+  std::string_view algo_str = args[i++];
+  if (MatchArg(algo_str, "FLAT")) {
+    vp.algorithm = VectorAlgorithm::kFlat;
+  } else if (MatchArg(algo_str, "HNSW")) {
+    vp.algorithm = VectorAlgorithm::kHnsw;
+  } else {
+    err_out = "ERR unknown VECTOR algorithm, expected FLAT or HNSW";
+    return false;
+  }
+
+  size_t param_end = argc;
+  bool has_attr_count = false;
+  if (i < argc && !args[i].empty() &&
+      std::isdigit(static_cast<unsigned char>(args[i][0]))) {
+    char* ep = nullptr;
+    long attr_cnt = std::strtol(args[i].c_str(), &ep, 10);
+    if (*ep == '\0' && attr_cnt >= 0) {
+      i++;
+      if (static_cast<size_t>(attr_cnt) > argc - i) {
+        err_out = "ERR VECTOR attribute count exceeds arguments";
+        return false;
+      }
+      param_end = i + static_cast<size_t>(attr_cnt);
+      has_attr_count = true;
+    }
+  }
+
+  bool has_dim = false, has_metric = false, saw_pq_opt = false;
+  while (i < param_end) {
+    bool handled = false;
+    if (!ParsePqOption(args, i, param_end, vp, saw_pq_opt, handled, err_out)) return false;
+    if (handled) continue;
+    if (!ParseSingleVectorParam(args, i, param_end, vp, has_dim, has_metric, handled, err_out)) {
+      return false;
+    }
+    if (!handled) break;
+  }
+  if (has_attr_count && i != param_end) {
+    err_out = "ERR unexpected VECTOR attribute";
+    return false;
+  }
+  return ValidateVectorFieldParams(vp, has_dim, has_metric, saw_pq_opt, err_out);
+}
+
+void ReplyVectorFieldInfo(ValkeyModuleCtx* ctx, const IndexEntry& entry, const FieldSpec& f) {
+  const auto& vp = f.vector_params;
+  long vec_info_len = (vp.algorithm == VectorAlgorithm::kHnsw) ? 12 : 8;
+  if (vp.quantization != VectorQuantization::kNone) vec_info_len += 2;
+  if (vp.quantization == VectorQuantization::kPq) vec_info_len += 10;
+  if (vp.rerank != VectorRerankType::kNone) vec_info_len += 4;
+  ValkeyModule_ReplyWithArray(ctx, vec_info_len);
+  ValkeyModule_ReplyWithCString(ctx, f.name.c_str());
+  ValkeyModule_ReplyWithSimpleString(ctx, "VECTOR");
+  ValkeyModule_ReplyWithSimpleString(ctx, "algorithm");
+  ValkeyModule_ReplyWithSimpleString(ctx, VectorAlgorithmName(vp.algorithm));
+  ValkeyModule_ReplyWithSimpleString(ctx, "dim");
+  ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(vp.dim));
+  ValkeyModule_ReplyWithSimpleString(ctx, "distance_metric");
+  ValkeyModule_ReplyWithSimpleString(ctx, DistanceMetricName(vp.metric));
+  if (vp.algorithm == VectorAlgorithm::kHnsw) {
+    ValkeyModule_ReplyWithSimpleString(ctx, "m");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(vp.m));
+    ValkeyModule_ReplyWithSimpleString(ctx, "ef_construction");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(vp.ef_construction));
+  }
+  if (vp.quantization != VectorQuantization::kNone) {
+    ValkeyModule_ReplyWithSimpleString(ctx, "quantization");
+    ValkeyModule_ReplyWithSimpleString(ctx, VectorQuantizationName(vp.quantization));
+  }
+  if (vp.quantization == VectorQuantization::kPq) {
+    const auto* vidx = entry.vector_indices.Get(f.name);
+    const auto pq_state = vidx ? vidx->PqTrainingState() : gemini_search::PqState::kWarmup;
+    ValkeyModule_ReplyWithSimpleString(ctx, "pq_m");
+    ValkeyModule_ReplyWithLongLong(
+        ctx, static_cast<long long>(ResolvePqM(vp.dim, vp.pq_nbits, vp.pq_m)));
+    ValkeyModule_ReplyWithSimpleString(ctx, "pq_nbits");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(vp.pq_nbits));
+    ValkeyModule_ReplyWithSimpleString(ctx, "pq_train_size");
+    ValkeyModule_ReplyWithLongLong(
+        ctx, static_cast<long long>(ResolvePqTrainSize(vp.pq_nbits, vp.pq_train_size)));
+    ValkeyModule_ReplyWithSimpleString(ctx, "pq_rotate");
+    ValkeyModule_ReplyWithSimpleString(ctx, vp.pq_rotate ? "ON" : "OFF");
+    ValkeyModule_ReplyWithSimpleString(ctx, "pq_state");
+    ValkeyModule_ReplyWithSimpleString(ctx, gemini_search::PqStateName(pq_state));
+  }
+  if (vp.rerank != VectorRerankType::kNone) {
+    ValkeyModule_ReplyWithSimpleString(ctx, "rerank");
+    ValkeyModule_ReplyWithSimpleString(ctx, VectorRerankTypeName(vp.rerank));
+    ValkeyModule_ReplyWithSimpleString(ctx, "oversample");
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(vp.bq_oversample));
+  }
+}
+
+}  // namespace
+
 bool ParseCreateSpec(const std::vector<std::string>& args, IndexSpec& out_spec,
                      std::string& err_out) {
   if (args.size() < 4) {
@@ -215,162 +523,7 @@ bool ParseCreateSpec(const std::vector<std::string>& args, IndexSpec& out_spec,
       fspec.type = FieldType::kNumeric;
     } else if (MatchArg(ftype_str, "VECTOR")) {
       fspec.type = FieldType::kVector;
-
-      if (i >= argc) {
-        err_out = "ERR VECTOR field requires algorithm (FLAT)";
-        return false;
-      }
-      std::string_view algo_str = args[i];
-      i++;
-      if (MatchArg(algo_str, "FLAT")) {
-        fspec.vector_params.algorithm = VectorAlgorithm::kFlat;
-      } else if (MatchArg(algo_str, "HNSW")) {
-        fspec.vector_params.algorithm = VectorAlgorithm::kHnsw;
-      } else {
-        err_out = "ERR unknown VECTOR algorithm, expected FLAT or HNSW";
-        return false;
-      }
-
-      size_t param_end = argc;
-      if (i < argc) {
-        std::string_view maybe_cnt = args[i];
-        if (!maybe_cnt.empty() &&
-            std::isdigit(static_cast<unsigned char>(maybe_cnt[0]))) {
-          char* ep = nullptr;
-          long attr_cnt = std::strtol(args[i].c_str(), &ep, 10);
-          if (*ep == '\0' && attr_cnt >= 0) {
-            i++;
-            if (i + static_cast<size_t>(attr_cnt) > argc) {
-              err_out = "ERR VECTOR attribute count exceeds arguments";
-              return false;
-            }
-            param_end = i + static_cast<size_t>(attr_cnt);
-          }
-        }
-      }
-
-      bool has_dim = false, has_metric = false;
-      while (i < param_end) {
-        std::string_view param = args[i];
-        if (MatchArg(param, "TYPE")) {
-          if (i + 1 >= argc) { err_out = "ERR TYPE requires a value"; return false; }
-          std::string_view dtype_str = args[i + 1];
-          if (MatchArg(dtype_str, "FLOAT32")) {
-            fspec.vector_params.data_type = VectorDataType::kFloat32;
-          } else if (MatchArg(dtype_str, "FLOAT64")) {
-            fspec.vector_params.data_type = VectorDataType::kFloat64;
-          } else if (MatchArg(dtype_str, "FLOAT16")) {
-            fspec.vector_params.data_type = VectorDataType::kFloat16;
-          } else if (MatchArg(dtype_str, "BFLOAT16")) {
-            fspec.vector_params.data_type = VectorDataType::kBFloat16;
-          } else {
-            err_out = "ERR unknown VECTOR TYPE, expected FLOAT32, FLOAT64, FLOAT16, or BFLOAT16";
-            return false;
-          }
-          i += 2;
-        } else if (MatchArg(param, "QUANTIZATION")) {
-          if (i + 1 >= argc) { err_out = "ERR QUANTIZATION requires a value"; return false; }
-          std::string_view qstr = args[i + 1];
-          if (MatchArg(qstr, "NONE")) {
-            fspec.vector_params.quantization = VectorQuantization::kNone;
-          } else if (MatchArg(qstr, "SQ8")) {
-            fspec.vector_params.quantization = VectorQuantization::kSq8;
-          } else if (MatchArg(qstr, "BQ")) {
-            fspec.vector_params.quantization = VectorQuantization::kBq;
-          } else if (MatchArg(qstr, "RABITQ")) {
-            fspec.vector_params.quantization = VectorQuantization::kRabitq;
-          } else {
-            err_out = "ERR unknown QUANTIZATION, expected NONE, SQ8, BQ, or RABITQ";
-            return false;
-          }
-          i += 2;
-        } else if (MatchArg(param, "RERANK")) {
-          if (i + 1 >= argc) { err_out = "ERR RERANK requires a value"; return false; }
-          std::string_view rstr = args[i + 1];
-          if (MatchArg(rstr, "NONE")) {
-            fspec.vector_params.rerank = VectorRerankType::kNone;
-          } else if (MatchArg(rstr, "FP16")) {
-            fspec.vector_params.rerank = VectorRerankType::kFp16;
-          } else if (MatchArg(rstr, "SQ8")) {
-            fspec.vector_params.rerank = VectorRerankType::kSq8;
-          } else {
-            err_out = "ERR unknown RERANK, expected NONE, FP16, or SQ8";
-            return false;
-          }
-          i += 2;
-        } else if (MatchArg(param, "OVERSAMPLE")) {
-          if (i + 1 >= argc) { err_out = "ERR OVERSAMPLE requires a value"; return false; }
-          char* endptr = nullptr;
-          long os_val = std::strtol(args[i + 1].c_str(), &endptr, 10);
-          if (*endptr != '\0' || os_val <= 0 || os_val > 1024) {
-            err_out = "ERR OVERSAMPLE must be a positive integer (<= 1024)";
-            return false;
-          }
-          fspec.vector_params.bq_oversample = static_cast<size_t>(os_val);
-          i += 2;
-        } else if (MatchArg(param, "DIM")) {
-          if (i + 1 >= argc) { err_out = "ERR DIM requires a value"; return false; }
-          char* endptr = nullptr;
-          long dim_val = std::strtol(args[i + 1].c_str(), &endptr, 10);
-          if (*endptr != '\0' || dim_val <= 0 || dim_val > 65536) {
-            err_out = "ERR DIM must be a positive integer (<= 65536)";
-            return false;
-          }
-          fspec.vector_params.dim = static_cast<size_t>(dim_val);
-          has_dim = true;
-          i += 2;
-        } else if (MatchArg(param, "DISTANCE_METRIC")) {
-          if (i + 1 >= argc) { err_out = "ERR DISTANCE_METRIC requires a value"; return false; }
-          std::string_view metric_str = args[i + 1];
-          if (MatchArg(metric_str, "L2")) {
-            fspec.vector_params.metric = DistanceMetric::kL2;
-          } else if (MatchArg(metric_str, "COSINE")) {
-            fspec.vector_params.metric = DistanceMetric::kCosine;
-          } else if (MatchArg(metric_str, "IP")) {
-            fspec.vector_params.metric = DistanceMetric::kIP;
-          } else {
-            err_out = "ERR unknown DISTANCE_METRIC, expected L2, COSINE, or IP";
-            return false;
-          }
-          has_metric = true;
-          i += 2;
-        } else if (MatchArg(param, "M")) {
-          if (i + 1 >= argc) { err_out = "ERR M requires a value"; return false; }
-          char* endptr = nullptr;
-          long m_val = std::strtol(args[i + 1].c_str(), &endptr, 10);
-          if (*endptr != '\0' || m_val <= 0 || m_val > 1024) {
-            err_out = "ERR M must be a positive integer (<= 1024)";
-            return false;
-          }
-          fspec.vector_params.m = static_cast<size_t>(m_val);
-          i += 2;
-        } else if (MatchArg(param, "EF_CONSTRUCTION")) {
-          if (i + 1 >= argc) { err_out = "ERR EF_CONSTRUCTION requires a value"; return false; }
-          char* endptr = nullptr;
-          long ef_val = std::strtol(args[i + 1].c_str(), &endptr, 10);
-          if (*endptr != '\0' || ef_val <= 0 || ef_val > 100000) {
-            err_out = "ERR EF_CONSTRUCTION must be a positive integer (<= 100000)";
-            return false;
-          }
-          fspec.vector_params.ef_construction = static_cast<size_t>(ef_val);
-          i += 2;
-        } else {
-          break;
-        }
-      }
-
-      if (!has_dim) {
-        err_out = "ERR VECTOR field requires DIM parameter";
-        return false;
-      }
-      if (!has_metric) {
-        err_out = "ERR VECTOR field requires DISTANCE_METRIC parameter";
-        return false;
-      }
-      if (fspec.vector_params.rerank != VectorRerankType::kNone &&
-          fspec.vector_params.quantization != VectorQuantization::kBq &&
-          fspec.vector_params.quantization != VectorQuantization::kRabitq) {
-        err_out = "ERR RERANK requires QUANTIZATION BQ or RABITQ";
+      if (!ParseVectorFieldSpec(args, i, argc, fspec.vector_params, err_out)) {
         return false;
       }
     } else if (MatchArg(ftype_str, "TEXT")) {
@@ -756,37 +909,7 @@ void ReplyWithIndexInfo(
   ValkeyModule_ReplyWithArray(ctx, static_cast<long>(entry.spec.fields.size()));
   for (auto& f : entry.spec.fields) {
     if (f.type == FieldType::kVector) {
-      long vec_info_len = (f.vector_params.algorithm == VectorAlgorithm::kHnsw) ? 12 : 8;
-      if (f.vector_params.quantization != VectorQuantization::kNone) vec_info_len += 2;
-      if (f.vector_params.rerank != VectorRerankType::kNone) vec_info_len += 4;
-      ValkeyModule_ReplyWithArray(ctx, vec_info_len);
-      ValkeyModule_ReplyWithCString(ctx, f.name.c_str());
-      ValkeyModule_ReplyWithSimpleString(ctx, "VECTOR");
-      ValkeyModule_ReplyWithSimpleString(ctx, "algorithm");
-      ValkeyModule_ReplyWithSimpleString(ctx, VectorAlgorithmName(f.vector_params.algorithm));
-      ValkeyModule_ReplyWithSimpleString(ctx, "dim");
-      ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(f.vector_params.dim));
-      ValkeyModule_ReplyWithSimpleString(ctx, "distance_metric");
-      ValkeyModule_ReplyWithSimpleString(ctx, DistanceMetricName(f.vector_params.metric));
-      if (f.vector_params.algorithm == VectorAlgorithm::kHnsw) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "m");
-        ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(f.vector_params.m));
-        ValkeyModule_ReplyWithSimpleString(ctx, "ef_construction");
-        ValkeyModule_ReplyWithLongLong(ctx,
-                                      static_cast<long long>(f.vector_params.ef_construction));
-      }
-      if (f.vector_params.quantization != VectorQuantization::kNone) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "quantization");
-        ValkeyModule_ReplyWithSimpleString(
-            ctx, VectorQuantizationName(f.vector_params.quantization));
-      }
-      if (f.vector_params.rerank != VectorRerankType::kNone) {
-        ValkeyModule_ReplyWithSimpleString(ctx, "rerank");
-        ValkeyModule_ReplyWithSimpleString(ctx, VectorRerankTypeName(f.vector_params.rerank));
-        ValkeyModule_ReplyWithSimpleString(ctx, "oversample");
-        ValkeyModule_ReplyWithLongLong(ctx,
-                                      static_cast<long long>(f.vector_params.bq_oversample));
-      }
+      ReplyVectorFieldInfo(ctx, entry, f);
     } else {
       long attr_count = 2;
       if (f.nostem) attr_count++;
@@ -1009,23 +1132,7 @@ gemini_search::RpcInfoStatsResponse ExecuteLocalInfoStats(
       }
     } else if (f.type == FieldType::kVector) {
       if (const auto* vidx = entry.vector_indices.Get(f.name)) {
-        if (f.vector_params.quantization == VectorQuantization::kBq ||
-            f.vector_params.quantization == VectorQuantization::kRabitq) {
-          size_t per_vec =
-              (f.vector_params.quantization == VectorQuantization::kRabitq)
-                  ? (RabitqWords(vidx->Dim()) * sizeof(uint64_t) + sizeof(RabitqMeta))
-                  : (BqWords(vidx->Dim()) * sizeof(uint64_t));
-          if (f.vector_params.rerank == VectorRerankType::kFp16) {
-            per_vec += vidx->Dim() * sizeof(uint16_t);
-          } else if (f.vector_params.rerank == VectorRerankType::kSq8) {
-            per_vec += vidx->Dim() * sizeof(uint8_t) + 2 * sizeof(float);
-          }
-          vector_bytes += static_cast<uint64_t>(vidx->Size() * per_vec);
-        } else {
-          size_t elem_b =
-              (f.vector_params.quantization == VectorQuantization::kSq8) ? 1 : sizeof(float);
-          vector_bytes += static_cast<uint64_t>(vidx->Size() * vidx->Dim() * elem_b);
-        }
+        vector_bytes += static_cast<uint64_t>(vidx->MemoryBytes());
       }
     }
   }
@@ -1258,6 +1365,7 @@ int FtAddCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
     entry.doc_store.Add(doc_id_str, doc_fields, payload, has_payload);
     AddDocToIndices(entry, doc_id_str, doc_fields);
   }
+  ArmPqTrainCommitTimerIfNeeded(ctx);
 
   if (partial && !is_replay) {
     // Propagate the complete document so replay requires no merge.

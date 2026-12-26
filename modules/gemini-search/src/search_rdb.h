@@ -17,7 +17,7 @@ extern "C" {
 #include <cstdint>
 
 constexpr int kSearchEncVer = 15;
-constexpr uint64_t kSearchAuxEncVer = 7;
+constexpr uint64_t kSearchAuxEncVer = 8;
 
 void AuxSaveSearch(ValkeyModuleIO* rdb, int when);
 int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when);

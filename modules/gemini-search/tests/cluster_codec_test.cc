@@ -1313,3 +1313,66 @@ TEST(ClusterCodecTest, SlotOwnershipAndSkipMembersRoundTrip) {
   EXPECT_EQ(frame_out.header.opcode, RpcOpCode::kRpcSlotSkipMembers);
   EXPECT_EQ(frame_out.payload, mreq_wire);
 }
+
+TEST(ClusterCodecTest, IndexSpecV2PqRoundTripAndValidation) {
+  SchemaIndexSnapshot snap;
+  snap.spec.name = "pq_cluster_idx";
+  snap.spec.prefixes = {"pq:"};
+  snap.spec.source_type = IndexSourceType::kHash;
+  FieldSpec f;
+  f.name = "vec";
+  f.type = FieldType::kVector;
+  f.vector_params.algorithm = VectorAlgorithm::kHnsw;
+  f.vector_params.dim = 768;
+  f.vector_params.metric = DistanceMetric::kCosine;
+  f.vector_params.m = 16;
+  f.vector_params.ef_construction = 200;
+  f.vector_params.quantization = VectorQuantization::kPq;
+  f.vector_params.rerank = VectorRerankType::kSq8;
+  f.vector_params.bq_oversample = 6;
+  f.vector_params.pq_m = 96;
+  f.vector_params.pq_nbits = 4;
+  f.vector_params.pq_train_size = 2048;
+  f.vector_params.pq_rotate = false;
+  snap.spec.fields.push_back(f);
+
+  std::string wire;
+  EncodeSchemaIndexSnapshot(snap, wire);
+  SchemaIndexSnapshot out;
+  ASSERT_TRUE(DecodeSchemaIndexSnapshot(wire, out));
+  ASSERT_EQ(out.spec.fields.size(), 1u);
+  const auto& vp = out.spec.fields[0].vector_params;
+  EXPECT_EQ(vp.quantization, VectorQuantization::kPq);
+  EXPECT_EQ(vp.rerank, VectorRerankType::kSq8);
+  EXPECT_EQ(vp.bq_oversample, 6u);
+  EXPECT_EQ(vp.pq_m, 96u);
+  EXPECT_EQ(vp.pq_nbits, 4u);
+  EXPECT_EQ(vp.pq_train_size, 2048u);
+  EXPECT_FALSE(vp.pq_rotate);
+
+  // Invalid PQ nbits (e.g. 6) or non-dividing pq_m must be rejected on decode
+  snap.spec.fields[0].vector_params.pq_nbits = 6;
+  EncodeSchemaIndexSnapshot(snap, wire);
+  EXPECT_FALSE(DecodeSchemaIndexSnapshot(wire, out));
+
+  snap.spec.fields[0].vector_params.pq_nbits = 8;
+  snap.spec.fields[0].vector_params.pq_m = 7;  // 768 % 7 != 0
+  EncodeSchemaIndexSnapshot(snap, wire);
+  EXPECT_FALSE(DecodeSchemaIndexSnapshot(wire, out));
+
+  // Invalid rerank on NONE/SQ8 quantization must be rejected
+  snap.spec.fields[0].vector_params.quantization = VectorQuantization::kSq8;
+  snap.spec.fields[0].vector_params.rerank = VectorRerankType::kFp16;
+  snap.spec.fields[0].vector_params.pq_m = 0;
+  snap.spec.fields[0].vector_params.pq_nbits = 8;
+  snap.spec.fields[0].vector_params.pq_train_size = 0;
+  snap.spec.fields[0].vector_params.pq_rotate = true;
+  EncodeSchemaIndexSnapshot(snap, wire);
+  EXPECT_FALSE(DecodeSchemaIndexSnapshot(wire, out));
+
+  // Non-default PQ fields on non-PQ quantization must be rejected
+  snap.spec.fields[0].vector_params.rerank = VectorRerankType::kNone;
+  snap.spec.fields[0].vector_params.pq_m = 16;
+  EncodeSchemaIndexSnapshot(snap, wire);
+  EXPECT_FALSE(DecodeSchemaIndexSnapshot(wire, out));
+}

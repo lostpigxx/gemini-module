@@ -186,7 +186,7 @@ redis-cli FT.CREATE emb_rq_fp16 ON HASH PREFIX 1 doc: SCHEMA \
 
 ### Recovery and replication
 
-- Standalone and cluster snapshots use Search AUX v7. Index definitions, synonyms, dictionaries, aliases and configuration live outside the keyspace. Single-key `RESTORE` cannot import an index. HNSW graphs use format v2.
+- Standalone and cluster snapshots use Search AUX v8 (with `IndexSpec` v2 and persisted `FLAT PQ` codebooks). Index definitions, synonyms, dictionaries, aliases and configuration live outside the keyspace. Single-key `RESTORE` cannot import an index. HNSW graphs use format v3.
 - Standalone snapshots store documents, payloads, pending JSON keys and an indicator for unfinished scans. Recovery retries pending JSON writes against the final keyspace, including for `SKIPINITIALSCAN` indexes. Cluster shards rebuild ordinary indexes from local keys. For `SKIPINITIALSCAN`, each shard saves the exact member IDs and refreshes only those keys.
 - During live slot migration the importing primary can receive a JSON key before it owns the slot. If routing rejects the indexer's `JSON.GET`, Search reads the local key from the notification through GeminiJSON's shared API. This keeps migrated documents searchable as soon as the slot changes hands. Deploy the matching JSON and Search modules together. Without the shared API, Search falls back to asynchronous retries. JSONPath and reply limits still apply.
 - `FT.DROPINDEX ... DD` propagates the actual key deletions and a separate index drop so replay is independent of scan progress. `FT.ADD ... PARTIAL` propagates the complete merged document and payload. Run `FT.ALTER` in DB 0.

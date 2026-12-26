@@ -6,6 +6,7 @@ set(SEARCH_CORE_SOURCES
   src/query_parser.cc
   src/numeric_index.cc
   src/vector_index.cc
+  src/pq_quantizer.cc
   src/hnsw_index.cc
   src/geo_index.cc
   src/geoshape_index.cc
@@ -49,7 +50,7 @@ if(GEMINI_SEARCH_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|
     if(COMPILER_SUPPORTS_POPCNT)
       list(APPEND GEMINI_SEARCH_AVX2_FLAGS "-mpopcnt")
     endif()
-    set_source_files_properties(src/vector_index.cc PROPERTIES
+    set_source_files_properties(src/vector_index.cc src/pq_quantizer.cc PROPERTIES
       COMPILE_OPTIONS "${GEMINI_SEARCH_AVX2_FLAGS}"
     )
   endif()
@@ -95,6 +96,7 @@ gemini_add_module(
     text_index_test
     numeric_index_test
     vector_index_test
+    pq_quantizer_test
     hnsw_index_test
     geo_index_test
     phonetic_test
@@ -123,6 +125,7 @@ gemini_add_module(
     src/tag_index.cc
     src/numeric_index.cc
     src/vector_index.cc
+    src/pq_quantizer.cc
     src/hnsw_index.cc
 )
 
@@ -138,6 +141,7 @@ gemini_add_fuzzer(
     src/query_parser.cc
     src/numeric_index.cc
     src/vector_index.cc
+    src/pq_quantizer.cc
     src/hnsw_index.cc
     src/geo_index.cc
     src/geoshape_index.cc

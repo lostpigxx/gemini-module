@@ -8,7 +8,7 @@ gemini-search 是一个基于 C++20 从零实现的 Redis 全文检索、向量�
 
 - **目标服务端版本**：仅面向 **Valkey 9.1.5+**，支持 `CLUSTER MIGRATESLOTS` 原子槽迁移与 Hash 字段级过期（`HEXPIRE` / `HPEXPIRE` / `HSETEX`）。
 - **Clean-room 原则**：严格仅基于公开命令文档（redis.io）和学术算法（BM25、Porter2、Double Metaphone、HNSW arXiv:1603.09320、RRF、Ray Casting、Chan 并行方差、HyperLogLog、T-Digest）独立设计与实现，禁止阅读或引用 RediSearch 源码（RSALv2/SSPL）。
-- **数据格式** 单机、主从和集群统一使用 RDB AUX v7。`GmSearch-` 的模块编码版本为 15，HNSW 图块版本为 2。
+- **数据格式** 单机、主从和集群统一使用 RDB AUX v8。`GmSearch-` 的模块编码版本为 15，HNSW 图块版本为 3，`IndexSpec` 二进制版本为 2。
 
 ---
 
@@ -28,7 +28,7 @@ modules/gemini-search/
     search_agg_cmds.cc       # FT.AGGREGATE / CURSOR / 聚合管道与游标生命周期
     search_aux_cmds.cc       # FT.SUG* / DICT* / SYN* / SPELLCHECK / CONFIG / _DEBUG
     search_keyspace.cc       # ON HASH / ON JSON 扫描、后台增量建索引 Timer、Keyspace 事件与 FLUSHDB/LOADING
-    search_rdb.h/.cc         # AUX v7 持久化与加载校验
+    search_rdb.h/.cc         # AUX v8 持久化与加载校验（含 HNSW v3 图块与 FLAT PQ 码本）
     cluster_topology.h/.cc   # Redis Cluster 检测、Cluster Bus Hello 自动发现、slot_to_master/owns_slots、IP 白名单与 FT._DEBUG CLUSTER
     cluster_coordinator.h/.cc # 分布式 Coordinator 状态机（DDL 预备与提交、SchemaSync、FT.SEARCH/HYBRID/AGGREGATE/INFO/TAGVALS/SPELLCHECK/SUG/PROFILE/CURSOR）
     # ── 纯算法核心层（不 include valkeymodule.h，可独立编译运行 GTest）──
@@ -40,8 +40,9 @@ modules/gemini-search/
     text_index.h/.cc         # TEXT 倒排索引（位置信息、BM25 + WAND Top-K、外部全局 DFS IDF 注入、前缀/模糊/短语/词干/音似/CJK FMM）
     stemmer.h/.cc            # 多语言词干提取（英/法/德/西）
     phonetic.h/.cc           # Double Metaphone 音似编码
-    vector_index.h/.cc       # VECTOR FLAT 暴力 KNN（L2/COSINE/IP、NEON/AVX2 SIMD、FP16/BF16/SQ8/BQ）
-    hnsw_index.h/.cc         # VECTOR HNSW（直接 RDB 序列化、BQ 两阶段重排、自适应 Filtered HNSW）
+    vector_index.h/.cc       # VECTOR FLAT 暴力 KNN（L2/COSINE/IP、NEON/AVX2 SIMD、FP16/BF16/SQ8/BQ/RaBitQ/PQ4 FastScan & PQ8）
+    pq_quantizer.h/.cc       # Product Quantization（PQ4/PQ8 64×–128× 压缩、零填充 3 轮二进块 FWHT、确定性 k-means++、16×16 转置 FastScan SIMD）
+    hnsw_index.h/.cc         # VECTOR HNSW（扁平化 Layer 0、图块 v3 直接 RDB 序列化、BQ/RaBitQ/PQ 两阶段重排、自适应 Filtered HNSW）
     hybrid_fusion.h/.cc      # FT.HYBRID 多路融合（RRF / LINEAR）
     search_executor.h/.cc    # 异步查询线程池（配合 RedisModule_BlockClient 非阻塞卸载及远端分片只读执行）
     geo_index.h/.cc          # GEO 经纬度索引（0.5° 空间网格 + Haversine 半径检索）
@@ -93,9 +94,9 @@ modules/gemini-search/
 
 ### 4.1 全局索引
 
-`GmSearch-` 注册 `aux_save2` 和 `aux_load`，在 `REDISMODULE_AUX_AFTER_RDB` 阶段读写全局状态。模块编码版本固定为 15，AUX 内容版本固定为 6。索引不占用 Redis 键，`rdb_load` 拒绝单键导入。
+`GmSearch-` 注册 `aux_save2` 和 `aux_load`，在 `REDISMODULE_AUX_AFTER_RDB` 阶段读写全局状态。模块编码版本固定为 15，AUX 内容版本固定为 8。索引不占用 Redis 键，`rdb_load` 拒绝单键导入。
 
-全局状态包含别名、补全词典、术语词典、配置和 Schema Epoch。每个索引保存字段定义、索引选项、同义词以及适用的 HNSW 图块。图块 v2 保存分层邻接表、向量及精排配置，加载时校验维度、边和节点上限。
+全局状态包含别名、补全词典、术语词典、配置和 Schema Epoch。每个索引保存字段定义（`IndexSpec` v2，含 PQ 参数）、索引选项、同义词、适用的 HNSW 图块（v3，含 PQ 码本与码字/warmup 向量）以及已训练的 `FLAT PQ` 码本。加载时校验维度、边、码本有限值与节点上限。
 
 ### 4.2 文档恢复
 
@@ -188,6 +189,7 @@ modules/gemini-search/
 | **v1.0 (P59–P61)** | RDB `encver 13`（BQ/`DICT`/`LANGUAGE_FIELD` 闭环）、`mem_usage2`、RDB 逐字节模糊测试、HNSW 零分配 `GreedySearchLayer` + BQ 预量化 + WAND 接入 `FT.SEARCH`、`ON JSON` 多值数组通配索引 |
 | **v1.1 (P62–P65)** | **P62**：HNSW 图结构直接 RDB 序列化（`encver 14`，2k×768d 加载提速 ~550×）；**P63**：BQ 两阶段检索（`RERANK FP16/SQ8` + `OVERSAMPLE`，`encver 15`）；**P64**：`FT.CREATE` 后台增量异步建索引及 `redis-py` SDK 兼容闭环；**P65**：按过滤选择度自适应切换的 Filtered HNSW |
 | **v2.0 (P66–P72)** | **Redis Cluster 分布式 Scatter-Gather 全栈闭环**：**P66** 拓扑自动发现与二进制 RPC；**P67** 两阶段 DDL 广播/回滚、`aux_save2` v2 与自动 SchemaSync；**P68** `FT.SEARCH` Query-Then-Fetch + $M$-way 归并；**P69** `FT.HYBRID` 全局融合、2-Phase BM25 DFS 与辅助命令集群化；**P70** `FT.AGGREGATE` 全 12 Reducer Map-Reduce 与跨节点 `FT.CURSOR`；**P71** 在线 `MIGRATE` 一致性、6 节点主从 Failover、`ON_TIMEOUT FAIL/RETURN` 与 `CLUSTER_AUTH_TOKEN`/白名单/限流加固；**P72** 集群 Soak、1N vs 3N 性能基线与文档收口 |
+| **v2.1 (P82–P89)** | **千万级高维向量压缩与扁平化 HNSW**：**P82** `QUANTIZATION RABITQ`（零训练 1-bit + FWHT）；**P83** HNSW Layer 0 扁平化连续邻接表；**P89** **Product Quantization (`QUANTIZATION PQ`)**：一次性落地 `PQ_NBITS 4|8`（64×–128× 压缩）、默认开启的零填充 3 轮二进块置换 FWHT 方差均衡（`PQ_ROTATE ON|OFF`）、`FLAT` 16×16 寄存器转置 NEON `vqtbl1q_u8`/AVX2 `pshufb` FastScan SIMD、`HNSW` 写入 LUT 复用与按需 SDC、纯自动 Snapshot-at-N 无阻塞异步训练（`write_seq` 写覆盖竞态防护 + 主从 bit-exact 确定性）、HNSW v3 / AUX v8 / `IndexSpec` v2 持久化与 Cluster 闭环（注：Cluster 模式下 `FT.INFO` 的 `pq_state` 反映当前 Coordinator 分片的本地训练状态） |
 
 ### 9.2 单机 `search_bench` 实测基线（Apple Silicon ARM64 NEON）
 
@@ -196,6 +198,8 @@ modules/gemini-search/
 | `FlatVector FP32 Cosine KNN-10 (5k × 768d)` | `550.96 us/op` | NEON SIMD FP32 基线 |
 | `FlatVector SQ8 Cosine KNN-10 (5k × 768d)` | `615.97 us/op` | 4× 内存压缩，NEON 动态反量化 |
 | `FlatVector BQ Hamming KNN-10 (5k × 768d)` | **`19.57 us/op`** | **32× 内存压缩，较 FP32 提速 ~28×** |
+| `FlatVector PQ8 64x / PQ4 64x FastScan (5k × 768d, Linux ARM64)` | **`63.55 / 27.36 us/op`** | **64× 压缩（PQ4 FastScan 较 FP32 提速 21.5×、快于 1-bit BQ 42.07 us/op）；5k 内存 24.6 MB → 1.2 MB (PQ8) / 463 KB (PQ4)** |
+| `HnswIndex PQ8 64x / PQ4 64x (2k × 768d, Linux ARM64)` | **`29.12 / 36.35 us/op`** | **64× 压缩 + 单 Cache Line 码字遍历（可选 `RERANK FP16/SQ8`）** |
 | `FlatVector L2 KNN-10 (5k × 128d)` | `40.15 us/op` | NEON SIMD FP32 |
 | `HnswIndex L2 KNN-10 (2k × 128d)` | **`10.79 us/op`** | 线程安全零分配遍历 |
 | `HnswIndex Filtered 50% (2k × 128d)` | **`24.90 us/op`** | Phase 65 自适应 Filtered HNSW |
@@ -224,5 +228,5 @@ modules/gemini-search/
 
 详见全仓规划 [doc/roadmap.md](../../doc/roadmap.md)：
 
-1. **Product Quantization (PQ，乘积量化)**：面向千万级高维向量（768d/1536d）提供 64× 压缩（子空间 k-means 码本 + ADC 查表距离），并按需评估 mmap / 磁盘混合存储。
+1. **磁盘 / mmap 混合向量存储**：按需评估基于 PQ 64× 压缩之上的冷热分层或 mmap 外部向量存储。
 2. **多语言分词与音似增强**：统计/HMM 中文分词、更多语种词干与非英文音似编码。

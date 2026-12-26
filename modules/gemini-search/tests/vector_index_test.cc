@@ -514,3 +514,150 @@ TEST(FlatVectorIndexTest, RabitqKnnFilteredRangeRemoveAndRerank) {
   ASSERT_EQ(after.size(), 1u);
   EXPECT_EQ(after[0].doc_id, "d3");
 }
+
+TEST(FlatVectorIndexTest, Pq4AndPq8LifecycleRerankFilteredRangeAndMemoryDrop) {
+  constexpr size_t DIM = 768;
+  constexpr size_t TRAIN_N = 64;
+  constexpr size_t TOTAL_N = 96;
+
+  // PQ4 (M=96, nbits=4 -> 48 bytes = 64x compression)
+  FlatVectorIndex pq4(DIM, DistanceMetric::kCosine, VectorQuantization::kPq,
+                      VectorRerankType::kNone, 4, 96, 4, TRAIN_N, true);
+  FlatVectorIndex pq4_rr(DIM, DistanceMetric::kCosine, VectorQuantization::kPq,
+                         VectorRerankType::kFp16, 4, 96, 4, TRAIN_N, true);
+  FlatVectorIndex fp32(DIM, DistanceMetric::kCosine, VectorQuantization::kNone);
+
+  std::vector<float> buf(DIM);
+  std::vector<float> target_vec(DIM);
+  for (size_t i = 0; i < TOTAL_N; ++i) {
+    uint64_t s = 0x9e3779b97f4a7c15ULL * (i + 1);
+    for (size_t d = 0; d < DIM; ++d) {
+      s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+      uint64_t r = s * 0x2545F4914F6CDD1DULL;
+      buf[d] = (static_cast<float>(r >> 40) / 16777216.0f) * 2.0f - 1.0f;
+    }
+    if (i == 17) target_vec = buf;
+    std::string id = "p" + std::to_string(i);
+    pq4.Add(id, buf.data());
+    pq4_rr.Add(id, buf.data());
+    fp32.Add(id, buf.data());
+    if (i == TRAIN_N - 2) {
+      EXPECT_EQ(pq4.PqTrainingState(), gemini_search::PqState::kWarmup);
+      // Warmup must be exact FP32
+      auto w_res = pq4.KnnQuery(buf.data(), 1);
+      ASSERT_EQ(w_res.size(), 1u);
+      EXPECT_EQ(w_res[0].doc_id, id);
+      EXPECT_NEAR(w_res[0].score, 0.0f, 1e-5f);
+    }
+  }
+
+  EXPECT_EQ(pq4.PqTrainingState(), gemini_search::PqState::kTrained);
+  EXPECT_EQ(pq4_rr.PqTrainingState(), gemini_search::PqState::kTrained);
+
+  // Trained PQ4 top-1 on exact target vector (exercises 16x16 Batch16 SIMD FastScan)
+  auto res4 = pq4.KnnQuery(target_vec.data(), 5);
+  ASSERT_EQ(res4.size(), 5u);
+  EXPECT_EQ(res4[0].doc_id, "p17");
+
+  auto res4_rr = pq4_rr.KnnQueryEf(target_vec.data(), 5, 0, 4);
+  ASSERT_EQ(res4_rr.size(), 5u);
+  EXPECT_EQ(res4_rr[0].doc_id, "p17");
+  EXPECT_NEAR(res4_rr[0].score, 0.0f, 1e-3f);
+
+  // Filtered & Range query
+  auto filt = pq4.KnnQueryFiltered(target_vec.data(), 3, {"p0", "p17", "p50", "p80"});
+  ASSERT_EQ(filt.size(), 3u);
+  EXPECT_EQ(filt[0].doc_id, "p17");
+
+  auto rng = pq4.RangeQuery(target_vec.data(), 0.25f);
+  ASSERT_FALSE(rng.empty());
+  EXPECT_EQ(rng[0].doc_id, "p17");
+
+  // Remove works cleanly after training
+  EXPECT_TRUE(pq4.Remove("p17"));
+  EXPECT_FALSE(pq4.Contains("p17"));
+  EXPECT_EQ(pq4.Size(), TOTAL_N - 1);
+
+  // Memory compression check: PQ4 at 1000x768d should be >10x smaller than FP32 (including codebook)
+  FlatVectorIndex fp32_big(DIM, DistanceMetric::kL2, VectorQuantization::kNone);
+  FlatVectorIndex pq4_big(DIM, DistanceMetric::kL2, VectorQuantization::kPq,
+                          VectorRerankType::kNone, 4, 96, 4, 64, true);
+  for (size_t i = 0; i < 1000; ++i) {
+    for (size_t d = 0; d < DIM; ++d) {
+      buf[d] = std::cos(static_cast<float>(i + 1) * 0.23f + static_cast<float>(d) * 0.11f);
+    }
+    fp32_big.Add("b" + std::to_string(i), buf.data());
+    pq4_big.Add("b" + std::to_string(i), buf.data());
+  }
+  EXPECT_EQ(pq4_big.PqTrainingState(), gemini_search::PqState::kTrained);
+  EXPECT_LT(pq4_big.MemoryBytes() * 15u, fp32_big.MemoryBytes())
+      << "pq4_bytes=" << pq4_big.MemoryBytes() << " fp32_bytes=" << fp32_big.MemoryBytes();
+}
+
+TEST(FlatVectorIndexTest, PqFp16RerankIpScoreContinuityAndRemoveDuringTraining) {
+  constexpr size_t DIM = 32;
+  constexpr size_t TRAIN_N = 32;
+  FlatVectorIndex idx(DIM, DistanceMetric::kIP, VectorQuantization::kPq,
+                      VectorRerankType::kFp16, 4, 8, 4, TRAIN_N, true);
+
+  std::vector<std::vector<float>> vecs(TRAIN_N + 4, std::vector<float>(DIM));
+  for (size_t i = 0; i < TRAIN_N + 4; ++i) {
+    uint64_t s = 0x123456789abcdefULL * (i + 1);
+    for (size_t d = 0; d < DIM; ++d) {
+      s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+      uint64_t r = s * 0x2545F4914F6CDD1DULL;
+      vecs[i][d] = (static_cast<float>(r >> 40) / 16777216.0f) * 2.0f - 1.0f;
+    }
+  }
+
+  for (size_t i = 0; i < TRAIN_N - 1; ++i) {
+    idx.Add("d" + std::to_string(i), vecs[i].data());
+  }
+  ASSERT_EQ(idx.PqTrainingState(), gemini_search::PqState::kWarmup);
+  // Warmup score for IP with FP16 rerank must match -dot(q, v)
+  auto warmup_res = idx.KnnQuery(vecs[5].data(), 1);
+  ASSERT_EQ(warmup_res.size(), 1u);
+  EXPECT_EQ(warmup_res[0].doc_id, "d5");
+  float expected_ip = -DotProduct(vecs[5].data(), vecs[5].data(), DIM);
+  EXPECT_NEAR(warmup_res[0].score, expected_ip, 2e-2f);
+
+  // Trigger training via explicit async snapshot + concurrent Remove (swap-with-last!) + Add
+  idx.Add("d" + std::to_string(TRAIN_N - 1), vecs[TRAIN_N - 1].data());
+  // Auto-train runs synchronously inside FlatVectorIndex::Add when using direct C++ API;
+  // check IP FP16 score continuity right after training (must NOT jump by +1.0f!).
+  ASSERT_EQ(idx.PqTrainingState(), gemini_search::PqState::kTrained);
+  auto trained_res = idx.KnnQuery(vecs[5].data(), 1);
+  ASSERT_EQ(trained_res.size(), 1u);
+  EXPECT_EQ(trained_res[0].doc_id, "d5");
+  EXPECT_NEAR(trained_res[0].score, expected_ip, 5e-2f);
+
+  // Now explicitly test Remove (swap-with-last) during kTraining followed by CommitAsyncPqTrain
+  FlatVectorIndex async_idx(DIM, DistanceMetric::kL2, VectorQuantization::kPq,
+                            VectorRerankType::kNone, 4, 8, 4, TRAIN_N, true);
+  for (size_t i = 0; i < TRAIN_N - 1; ++i) {
+    async_idx.Add("a" + std::to_string(i), vecs[i].data());
+  }
+  // Manually start async train before auto-train fires
+  auto snap = async_idx.BeginAsyncPqTrain();
+  ASSERT_EQ(async_idx.PqTrainingState(), gemini_search::PqState::kTraining);
+  // Remove slot 0 (swaps last doc into slot 0) and add a new doc while kTraining
+  ASSERT_TRUE(async_idx.Remove("a0"));
+  async_idx.Add("a_new", vecs[TRAIN_N].data());
+  auto outcome = gemini_search::PqCodebook::RunBackgroundTrain(snap, 8);
+  ASSERT_TRUE(outcome.ok);
+  ASSERT_TRUE(async_idx.CommitAsyncPqTrain(outcome));
+  EXPECT_EQ(async_idx.PqTrainingState(), gemini_search::PqState::kTrained);
+  // Both the swapped-into-slot-0 doc and a_new must be searchable as top-1
+  auto swapped = async_idx.KnnQuery(vecs[TRAIN_N - 2].data(), 1);
+  ASSERT_EQ(swapped.size(), 1u);
+  EXPECT_EQ(swapped[0].doc_id, "a" + std::to_string(TRAIN_N - 2));
+  auto added = async_idx.KnnQuery(vecs[TRAIN_N].data(), 1);
+  ASSERT_EQ(added.size(), 1u);
+  EXPECT_EQ(added[0].doc_id, "a_new");
+
+  // Regression: Float32ToFloat16 mantissa carry into odd exponent (0.49999f -> 0.5f, not 0.25f)
+  EXPECT_NEAR(Float16ToFloat32(Float32ToFloat16(0.49999f)), 0.5f, 1e-4f);
+  EXPECT_NEAR(Float16ToFloat32(Float32ToFloat16(0.99999f)), 1.0f, 1e-4f);
+  EXPECT_NEAR(Float16ToFloat32(Float32ToFloat16(-0.49999f)), -0.5f, 1e-4f);
+  EXPECT_TRUE(std::isinf(Float16ToFloat32(Float32ToFloat16(65535.0f))));
+}

@@ -79,6 +79,42 @@ bool IsTransientAppError(const std::string& err_msg) {
   return ContainsTimeoutPhrase(err_msg);
 }
 
+std::shared_ptr<IndexEntry> BuildIndexEntryFromSnapshot(
+    SchemaIndexSnapshot& snap,
+    std::vector<std::pair<std::string, std::vector<std::string>>>& ddl_to_replicate) {
+  auto entry = std::make_shared<IndexEntry>();
+  entry->generation = NextIndexGeneration();
+  entry->spec = std::move(snap.spec);
+  if (entry->spec.instance_id == 0) entry->spec.instance_id = NextIndexGeneration();
+  entry->RefreshQuerySchema();
+  for (const auto& [gid, terms] : snap.synonyms) {
+    entry->synonyms.Update(gid, terms);
+  }
+  TouchIndex(*entry);
+  ddl_to_replicate.emplace_back("FT.CREATE", BuildFtCreateArgs(entry->spec));
+  ddl_to_replicate.emplace_back(
+      "FT._IDXID", std::vector<std::string>{entry->spec.name,
+                                            std::to_string(entry->spec.instance_id)});
+  for (const auto& [gid, terms] : snap.synonyms) {
+    std::vector<std::string> sargs;
+    sargs.reserve(2 + terms.size());
+    sargs.push_back(entry->spec.name);
+    sargs.push_back(gid);
+    sargs.insert(sargs.end(), terms.begin(), terms.end());
+    ddl_to_replicate.emplace_back("FT.SYNUPDATE", std::move(sargs));
+  }
+  return entry;
+}
+
+bool VectorFieldParamsEqual(const VectorFieldParams& va, const VectorFieldParams& vb) {
+  return va.algorithm == vb.algorithm && va.dim == vb.dim && va.metric == vb.metric &&
+         va.m == vb.m && va.ef_construction == vb.ef_construction && va.data_type == vb.data_type &&
+         va.quantization == vb.quantization && va.rerank == vb.rerank &&
+         va.bq_oversample == vb.bq_oversample && va.pq_m == vb.pq_m &&
+         va.pq_nbits == vb.pq_nbits && va.pq_train_size == vb.pq_train_size &&
+         va.pq_rotate == vb.pq_rotate;
+}
+
 bool FieldSpecsEqual(const FieldSpec& a, const FieldSpec& b) {
   if (a.name != b.name || a.type != b.type || a.nostem != b.nostem ||
       a.json_path != b.json_path || a.sortable != b.sortable || a.noindex != b.noindex ||
@@ -88,14 +124,7 @@ bool FieldSpecsEqual(const FieldSpec& a, const FieldSpec& b) {
     return false;
   }
   if (a.type == FieldType::kVector) {
-    const auto& va = a.vector_params;
-    const auto& vb = b.vector_params;
-    if (va.algorithm != vb.algorithm || va.dim != vb.dim || va.metric != vb.metric ||
-        va.m != vb.m || va.ef_construction != vb.ef_construction || va.data_type != vb.data_type ||
-        va.quantization != vb.quantization || va.rerank != vb.rerank ||
-        va.bq_oversample != vb.bq_oversample) {
-      return false;
-    }
+    return VectorFieldParamsEqual(a.vector_params, b.vector_params);
   }
   return true;
 }
@@ -452,26 +481,7 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp, const std::string& sour
       for (auto& snap : resp.indices) {
         auto it = GetIndices().find(snap.spec.name);
         if (it == GetIndices().end()) {
-          auto entry = std::make_shared<IndexEntry>();
-          entry->spec = std::move(snap.spec);
-          if (entry->spec.instance_id == 0) entry->spec.instance_id = NextIndexGeneration();
-          entry->RefreshQuerySchema();
-          for (const auto& [gid, terms] : snap.synonyms) {
-            entry->synonyms.Update(gid, terms);
-          }
-          TouchIndex(*entry);
-          ddl_to_replicate.emplace_back("FT.CREATE", BuildFtCreateArgs(entry->spec));
-          ddl_to_replicate.emplace_back(
-              "FT._IDXID", std::vector<std::string>{entry->spec.name,
-                                                    std::to_string(entry->spec.instance_id)});
-          for (const auto& [gid, terms] : snap.synonyms) {
-            std::vector<std::string> sargs;
-            sargs.reserve(2 + terms.size());
-            sargs.push_back(entry->spec.name);
-            sargs.push_back(gid);
-            sargs.insert(sargs.end(), terms.begin(), terms.end());
-            ddl_to_replicate.emplace_back("FT.SYNUPDATE", std::move(sargs));
-          }
+          auto entry = BuildIndexEntryFromSnapshot(snap, ddl_to_replicate);
           GetIndices().emplace(entry->spec.name, entry);
           if (entry->spec.HasPrefixes() && !entry->spec.skip_initial_scan) {
             to_scan.push_back(entry);
@@ -490,26 +500,7 @@ void ApplySchemaSyncSnapshot(RpcSchemaSyncResponse resp, const std::string& sour
             }
             StopBackgroundIndexing(tctx, snap.spec.name);
             ddl_to_replicate.emplace_back("FT.DROPINDEX", std::vector<std::string>{snap.spec.name});
-            auto entry = std::make_shared<IndexEntry>();
-            entry->spec = std::move(snap.spec);
-            if (entry->spec.instance_id == 0) entry->spec.instance_id = NextIndexGeneration();
-            entry->RefreshQuerySchema();
-            for (const auto& [gid, terms] : snap.synonyms) {
-              entry->synonyms.Update(gid, terms);
-            }
-            TouchIndex(*entry);
-            ddl_to_replicate.emplace_back("FT.CREATE", BuildFtCreateArgs(entry->spec));
-            ddl_to_replicate.emplace_back(
-                "FT._IDXID", std::vector<std::string>{entry->spec.name,
-                                                      std::to_string(entry->spec.instance_id)});
-            for (const auto& [gid, terms] : snap.synonyms) {
-              std::vector<std::string> sargs;
-              sargs.reserve(2 + terms.size());
-              sargs.push_back(entry->spec.name);
-              sargs.push_back(gid);
-              sargs.insert(sargs.end(), terms.begin(), terms.end());
-              ddl_to_replicate.emplace_back("FT.SYNUPDATE", std::move(sargs));
-            }
+            auto entry = BuildIndexEntryFromSnapshot(snap, ddl_to_replicate);
             RemoveIndexCursors(it->first);
             it->second = entry;
             if (entry->spec.HasPrefixes() && !entry->spec.skip_initial_scan) {

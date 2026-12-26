@@ -46,6 +46,70 @@ bool SafeLoadString(ValkeyModuleIO* rdb, std::string& out) {
   return true;
 }
 
+void SavePqFlatCodebooks(ValkeyModuleIO* rdb, const IndexEntry& entry) {
+  std::vector<std::pair<std::string, std::string>> codebooks;
+  for (const auto& f : entry.spec.fields) {
+    if (f.type == FieldType::kVector &&
+        f.vector_params.algorithm == VectorAlgorithm::kFlat &&
+        f.vector_params.quantization == VectorQuantization::kPq) {
+      if (const auto* vidx = entry.vector_indices.Get(f.name)) {
+        std::string cb = vidx->SerializePqCodebook();
+        if (!cb.empty()) codebooks.emplace_back(f.name, std::move(cb));
+      }
+    }
+  }
+  ValkeyModule_SaveUnsigned(rdb, codebooks.size());
+  for (const auto& [fname, cblob] : codebooks) {
+    ValkeyModule_SaveStringBuffer(rdb, fname.c_str(), fname.size());
+    ValkeyModule_SaveStringBuffer(rdb, cblob.data(), cblob.size());
+  }
+}
+
+bool LoadPqFlatCodebooks(ValkeyModuleIO* rdb, IndexEntry& entry) {
+  uint64_t pq_flat_count = 0;
+  if (!SafeLoadUnsigned(rdb, pq_flat_count) || pq_flat_count > kMaxRdbFields) {
+    return false;
+  }
+  std::unordered_set<std::string> seen;
+  for (uint64_t p = 0; p < pq_flat_count; p++) {
+    std::string fname, cblob;
+    if (!SafeLoadString(rdb, fname) || !SafeLoadString(rdb, cblob)) return false;
+    if (!seen.insert(fname).second) return false;
+    const auto* fspec = entry.spec.FindField(fname);
+    if (!fspec || fspec->type != FieldType::kVector ||
+        fspec->vector_params.algorithm != VectorAlgorithm::kFlat ||
+        fspec->vector_params.quantization != VectorQuantization::kPq) {
+      return false;
+    }
+    auto& vidx = entry.vector_indices.GetOrCreate(fname, fspec->vector_params);
+    if (!vidx.InstallPqCodebook(cblob.data(), cblob.size())) return false;
+  }
+  return true;
+}
+
+bool LoadHnswFields(ValkeyModuleIO* rdb, IndexEntry& entry,
+                    std::unordered_set<std::string>& skip_vector_fields,
+                    uint64_t& out_hnsw_count) {
+  out_hnsw_count = 0;
+  if (!SafeLoadUnsigned(rdb, out_hnsw_count) || out_hnsw_count > kMaxRdbFields) {
+    return false;
+  }
+  for (uint64_t h = 0; h < out_hnsw_count; h++) {
+    std::string fname, gblob;
+    if (!SafeLoadString(rdb, fname) || !SafeLoadString(rdb, gblob)) return false;
+    if (!skip_vector_fields.insert(fname).second) return false;
+    const auto* fspec = entry.spec.FindField(fname);
+    if (!fspec || fspec->type != FieldType::kVector ||
+        fspec->vector_params.algorithm != VectorAlgorithm::kHnsw) {
+      return false;
+    }
+    auto& vidx = entry.vector_indices.GetOrCreate(fname, fspec->vector_params);
+    auto* hnsw = dynamic_cast<HnswIndex*>(&vidx);
+    if (!hnsw || !hnsw->DeserializeGraph(gblob.data(), gblob.size())) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 void AuxSaveSearch(ValkeyModuleIO* rdb, int when) {
@@ -154,6 +218,7 @@ void AuxSaveSearch(ValkeyModuleIO* rdb, int when) {
       std::string blob = hnsw->SerializeGraph();
       ValkeyModule_SaveStringBuffer(rdb, blob.data(), blob.size());
     }
+    SavePqFlatCodebooks(rdb, entry);
 
     // 0 = ordinary cluster scan, 1 = inline documents, 2 = member IDs only.
     if (cluster_mode && !entry.spec.skip_initial_scan) {
@@ -272,6 +337,7 @@ void AuxSaveSearch(ValkeyModuleIO* rdb, int when) {
 
 int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
   if (when != VALKEYMODULE_AUX_AFTER_RDB) return VALKEYMODULE_OK;
+  ScopedPqLoadingSuppress pq_suppress;
 
   uint64_t aux_ver = 0;
   if (encver != kSearchEncVer || !SafeLoadUnsigned(rdb, aux_ver) || aux_ver != kSearchAuxEncVer) {
@@ -351,6 +417,7 @@ int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
     }
 
     auto entry = std::make_shared<IndexEntry>();
+    entry->generation = NextIndexGeneration();
     entry->spec = std::move(snap.spec);
     entry->RefreshQuerySchema();
     entry->SetLastAccessMs(NowMs());
@@ -360,25 +427,9 @@ int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
 
     std::unordered_set<std::string> skip_vector_fields;
     uint64_t hnsw_count = 0;
-    if (!SafeLoadUnsigned(rdb, hnsw_count) || hnsw_count > kMaxRdbFields) {
+    if (!LoadHnswFields(rdb, *entry, skip_vector_fields, hnsw_count) ||
+        !LoadPqFlatCodebooks(rdb, *entry)) {
       return VALKEYMODULE_ERR;
-    }
-    for (uint64_t h = 0; h < hnsw_count; h++) {
-      std::string fname, gblob;
-      if (!SafeLoadString(rdb, fname) || !SafeLoadString(rdb, gblob)) {
-        return VALKEYMODULE_ERR;
-      }
-      const auto* fspec = entry->spec.FindField(fname);
-      if (!fspec || fspec->type != FieldType::kVector ||
-          fspec->vector_params.algorithm != VectorAlgorithm::kHnsw) {
-        return VALKEYMODULE_ERR;
-      }
-      auto& vidx = entry->vector_indices.GetOrCreate(fname, fspec->vector_params);
-      auto* hnsw = dynamic_cast<HnswIndex*>(&vidx);
-      if (!hnsw || !hnsw->DeserializeGraph(gblob.data(), gblob.size())) {
-        return VALKEYMODULE_ERR;
-      }
-      skip_vector_fields.insert(fname);
     }
 
     uint64_t doc_mode = 0;

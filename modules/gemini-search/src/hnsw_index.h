@@ -15,7 +15,9 @@ class HnswIndex : public VectorIndexBase {
             size_t m = 16, size_t ef_construction = 200,
             VectorQuantization quantization = VectorQuantization::kNone,
             VectorRerankType rerank = VectorRerankType::kNone,
-            size_t bq_oversample = 4);
+            size_t bq_oversample = 4,
+            size_t pq_m = 0, size_t pq_nbits = 8,
+            size_t pq_train_size = 0, bool pq_rotate = true);
 
   void Add(const std::string& doc_id, const float* data) override;
   bool Remove(const std::string& doc_id) override;
@@ -36,7 +38,20 @@ class HnswIndex : public VectorIndexBase {
   void Compact();
   size_t Dim() const override;
   DistanceMetric Metric() const override;
+  size_t MemoryBytes() const override;
   void Clear() override;
+
+  bool IsPq() const override { return quantization_ == VectorQuantization::kPq; }
+  gemini_search::PqState PqTrainingState() const override { return pq_storage_.State(); }
+  bool ReadyForPqTrain() const override {
+    return IsPq() && pq_storage_.ReadyToTrain(live_count_);
+  }
+  void SetPqAutoTrainSync(bool sync) override { pq_auto_train_sync_ = sync; }
+  gemini_search::PqTrainSnapshot BeginAsyncPqTrain() override;
+  bool CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& outcome) override;
+  bool TrainPqSync() override;
+  std::string SerializePqCodebook() const override;
+  bool InstallPqCodebook(const char* data, size_t len) override;
 
   size_t M() const;
   size_t EfConstruction() const;
@@ -60,6 +75,7 @@ class HnswIndex : public VectorIndexBase {
   VectorQuantization quantization_;
   VectorRerankType rerank_;
   size_t bq_oversample_;
+  bool pq_auto_train_sync_ = true;
   DistFn dist_fn_;
   size_t m_;
   size_t m_max0_;
@@ -83,6 +99,7 @@ class HnswIndex : public VectorIndexBase {
   size_t rabitq_words_ = 0;
   gemini_search::RmVector<uint64_t> rabitq_vectors_;
   gemini_search::RmVector<RabitqMeta> rabitq_meta_;
+  gemini_search::PqVectorStorage pq_storage_;
   gemini_search::RmVector<std::string> doc_ids_;
   gemini_search::RmVector<uint8_t> alive_;
   gemini_search::RmVector<int> max_layers_;
@@ -123,10 +140,44 @@ class HnswIndex : public VectorIndexBase {
 
   int RandomLevel(const std::string& doc_id) const;
   float ComputeInvNorm(const float* v) const;
+  bool ShouldRerankNow() const;
+  void StoreRerankSlot(uint32_t nid, bool is_new, const float* data);
+  void StoreNodePayload(uint32_t nid, bool is_new, const float* data,
+                        const uint8_t* pq_code, uint16_t pq_cos_inv);
+  void ResetNodesKeepCodebook();
+  void CopyNodePayload(uint32_t ni, size_t old_i,
+                       gemini_search::RmVector<float>& new_vectors,
+                       gemini_search::RmVector<float>& new_inv_norms,
+                       gemini_search::RmVector<uint8_t>& new_sq8_vectors,
+                       gemini_search::RmVector<Sq8Meta>& new_sq8_meta,
+                       gemini_search::RmVector<uint16_t>& new_fp16_vectors,
+                       gemini_search::RmVector<uint64_t>& new_bq_vectors,
+                       gemini_search::RmVector<uint64_t>& new_rabitq_vectors,
+                       gemini_search::RmVector<RabitqMeta>& new_rabitq_meta,
+                       gemini_search::PqVectorStorage& new_pq) const;
+  size_t SerializedNodeVectorBytes() const;
+  void SerializeNodeVector(uint32_t old_id, std::string& out) const;
+  bool DeserializeNodeVector(uint32_t nid, const char* data, size_t len, size_t& pos,
+                             gemini_search::RmVector<float>& new_vectors,
+                             gemini_search::RmVector<float>& new_inv_norms,
+                             gemini_search::RmVector<uint8_t>& new_sq8_vectors,
+                             gemini_search::RmVector<Sq8Meta>& new_sq8_meta,
+                             gemini_search::RmVector<uint16_t>& new_fp16_vectors,
+                             gemini_search::RmVector<uint64_t>& new_bq_vectors,
+                             gemini_search::RmVector<uint64_t>& new_rabitq_vectors,
+                             gemini_search::RmVector<RabitqMeta>& new_rabitq_meta,
+                             gemini_search::PqVectorStorage& new_pq) const;
+  std::vector<std::pair<std::string, size_t>> CollectLiveDocSlots() const;
+  gemini_search::RmVector<uint32_t> PruneNeighborsForNode(
+      uint32_t nb_id, const uint32_t* cands, size_t cand_count,
+      size_t max_neighbors, std::vector<float>& tmp_nb_vec) const;
   float DistanceTo(const float* query, const uint64_t* query_bq,
-                   const RabitqQuery* query_rq, uint32_t node_id) const;
+                   const RabitqQuery* query_rq,
+                   const gemini_search::PqQueryLut* query_pq,
+                   uint32_t node_id) const;
   float DistanceToFast(const float* query, float query_inv_norm,
                        const uint64_t* query_bq, const RabitqQuery* query_rq,
+                       const gemini_search::PqQueryLut* query_pq,
                        uint32_t node_id) const;
   void PrefetchNodeVector(uint32_t node_id) const;
   float RerankDistanceTo(const float* query, uint32_t node_id) const;
@@ -137,14 +188,17 @@ class HnswIndex : public VectorIndexBase {
   uint32_t GreedySearchLayer(const float* query, float query_inv_norm,
                              const uint64_t* query_bq,
                              const RabitqQuery* query_rq,
+                             const gemini_search::PqQueryLut* query_pq,
                              uint32_t entry, int layer) const;
   std::vector<std::pair<float, uint32_t>> SearchLayer(
       const float* query, float query_inv_norm, const uint64_t* query_bq,
       const RabitqQuery* query_rq,
+      const gemini_search::PqQueryLut* query_pq,
       uint32_t entry, size_t ef, int layer) const;
   gemini_search::RmVector<uint32_t> SelectNeighbors(
       const float* query, const uint64_t* query_bq,
       const RabitqMeta* ref_rq_meta,
+      uint32_t ref_pq_node,
       const uint32_t* candidates, size_t cand_count,
       size_t max_neighbors) const;
 };

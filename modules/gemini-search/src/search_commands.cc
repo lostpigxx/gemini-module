@@ -141,6 +141,7 @@ void OnConfigChangeEvent(ValkeyModuleCtx* ctx, ValkeyModuleEvent eid,
 
 void OnSearchShutdownEvent(ValkeyModuleCtx* /*ctx*/, ValkeyModuleEvent /*eid*/,
                            uint64_t /*subevent*/, void* /*data*/) {
+  SetPqAsyncTrainingEnabled(false);
   GetSearchExecutor().Shutdown();
 }
 
@@ -162,8 +163,61 @@ static bool CanExpireTemporaryIndexes() {
   return owner && owner->is_myself;
 }
 
+static bool g_pq_commit_timer_armed = false;
+
+static void PqTrainCommitTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
+  g_pq_commit_timer_armed = false;
+  DrainCompletedPqTrainJobs();
+  if (HasPendingPqTrainWork()) {
+    g_pq_commit_timer_armed = true;
+    ValkeyModule_CreateTimer(ctx, 20, PqTrainCommitTimerCallback, nullptr);
+  }
+}
+
+void ArmPqTrainCommitTimerIfNeeded(ValkeyModuleCtx* ctx) {
+  if (!ctx || g_pq_commit_timer_armed || !HasPendingPqTrainWork()) return;
+  g_pq_commit_timer_armed = true;
+  ValkeyModule_CreateTimer(ctx, 20, PqTrainCommitTimerCallback, nullptr);
+}
+
+void TriggerPendingPqTrainsForIndex(ValkeyModuleCtx* ctx, IndexEntry& entry) {
+  {
+    std::unique_lock<std::shared_mutex> idx_lk(entry.Mutex());
+    for (const auto& f : entry.spec.fields) {
+      if (f.type != FieldType::kVector || f.vector_params.quantization != VectorQuantization::kPq) {
+        continue;
+      }
+      if (auto* vidx = entry.vector_indices.GetMutable(f.name)) {
+        if (vidx->ReadyForPqTrain()) {
+          MaybeDispatchPqTrainLocked(entry, f.name, *vidx);
+        }
+      }
+    }
+  }
+  ArmPqTrainCommitTimerIfNeeded(ctx);
+}
+
+void TriggerPendingPqTrainsAfterLoading(ValkeyModuleCtx* ctx) {
+  if (!ctx) return;
+  std::vector<std::shared_ptr<IndexEntry>> entries;
+  {
+    std::shared_lock<std::shared_mutex> tbl_lk(GetIndicesMutex());
+    entries.reserve(GetIndices().size());
+    for (const auto& [name, ptr] : GetIndices()) {
+      if (ptr) entries.push_back(ptr);
+    }
+  }
+  for (const auto& entry : entries) {
+    TriggerPendingPqTrainsForIndex(ctx, *entry);
+  }
+}
+
 static void MaintenanceTimerCallback(ValkeyModuleCtx* ctx, void* /*data*/) {
   int64_t now_ms = NowMs();
+
+  // 0. Drain any completed async PQ training jobs as a safety net
+  DrainCompletedPqTrainJobs();
+  ArmPqTrainCommitTimerIfNeeded(ctx);
 
   // 1. Purge idle aggregation cursors & expired ASM export skip snapshots
   PurgeExpiredCursors(now_ms);
@@ -338,6 +392,7 @@ int RegisterSearchCommands(ValkeyModuleCtx* ctx) {
     pthread_atfork(SearchAtForkPrepare, SearchAtForkParent, SearchAtForkChild);
   });
 
+  SetPqAsyncTrainingEnabled(true);
   ValkeyModule_CreateTimer(ctx, 1000, MaintenanceTimerCallback, nullptr);
 
   return VALKEYMODULE_OK;
