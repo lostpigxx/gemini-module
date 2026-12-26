@@ -521,10 +521,10 @@ TEST(FlatVectorIndexTest, Pq4AndPq8LifecycleRerankFilteredRangeAndMemoryDrop) {
   constexpr size_t TOTAL_N = 96;
 
   // PQ4 (M=96, nbits=4 -> 48 bytes = 64x compression)
-  FlatVectorIndex pq4(DIM, DistanceMetric::kCosine, VectorQuantization::kPq,
-                      VectorRerankType::kNone, 4, 96, 4, TRAIN_N, true);
-  FlatVectorIndex pq4_rr(DIM, DistanceMetric::kCosine, VectorQuantization::kPq,
-                         VectorRerankType::kFp16, 4, 96, 4, TRAIN_N, true);
+  FlatVectorIndex pq4(DIM, DistanceMetric::kCosine, VectorQuantization::kPq, VectorRerankType::kNone, 4, 96, 4, TRAIN_N,
+                      true);
+  FlatVectorIndex pq4_rr(DIM, DistanceMetric::kCosine, VectorQuantization::kPq, VectorRerankType::kFp16, 4, 96, 4,
+                         TRAIN_N, true);
   FlatVectorIndex fp32(DIM, DistanceMetric::kCosine, VectorQuantization::kNone);
 
   std::vector<float> buf(DIM);
@@ -532,7 +532,9 @@ TEST(FlatVectorIndexTest, Pq4AndPq8LifecycleRerankFilteredRangeAndMemoryDrop) {
   for (size_t i = 0; i < TOTAL_N; ++i) {
     uint64_t s = 0x9e3779b97f4a7c15ULL * (i + 1);
     for (size_t d = 0; d < DIM; ++d) {
-      s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+      s ^= s >> 12;
+      s ^= s << 25;
+      s ^= s >> 27;
       uint64_t r = s * 0x2545F4914F6CDD1DULL;
       buf[d] = (static_cast<float>(r >> 40) / 16777216.0f) * 2.0f - 1.0f;
     }
@@ -580,8 +582,8 @@ TEST(FlatVectorIndexTest, Pq4AndPq8LifecycleRerankFilteredRangeAndMemoryDrop) {
 
   // Memory compression check: PQ4 at 1000x768d should be >10x smaller than FP32 (including codebook)
   FlatVectorIndex fp32_big(DIM, DistanceMetric::kL2, VectorQuantization::kNone);
-  FlatVectorIndex pq4_big(DIM, DistanceMetric::kL2, VectorQuantization::kPq,
-                          VectorRerankType::kNone, 4, 96, 4, 64, true);
+  FlatVectorIndex pq4_big(DIM, DistanceMetric::kL2, VectorQuantization::kPq, VectorRerankType::kNone, 4, 96, 4, 64,
+                          true);
   for (size_t i = 0; i < 1000; ++i) {
     for (size_t d = 0; d < DIM; ++d) {
       buf[d] = std::cos(static_cast<float>(i + 1) * 0.23f + static_cast<float>(d) * 0.11f);
@@ -597,14 +599,16 @@ TEST(FlatVectorIndexTest, Pq4AndPq8LifecycleRerankFilteredRangeAndMemoryDrop) {
 TEST(FlatVectorIndexTest, PqFp16RerankIpScoreContinuityAndRemoveDuringTraining) {
   constexpr size_t DIM = 32;
   constexpr size_t TRAIN_N = 32;
-  FlatVectorIndex idx(DIM, DistanceMetric::kIP, VectorQuantization::kPq,
-                      VectorRerankType::kFp16, 4, 8, 4, TRAIN_N, true);
+  FlatVectorIndex idx(DIM, DistanceMetric::kIP, VectorQuantization::kPq, VectorRerankType::kFp16, 4, 8, 4, TRAIN_N,
+                      true);
 
   std::vector<std::vector<float>> vecs(TRAIN_N + 4, std::vector<float>(DIM));
   for (size_t i = 0; i < TRAIN_N + 4; ++i) {
     uint64_t s = 0x123456789abcdefULL * (i + 1);
     for (size_t d = 0; d < DIM; ++d) {
-      s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+      s ^= s >> 12;
+      s ^= s << 25;
+      s ^= s >> 27;
       uint64_t r = s * 0x2545F4914F6CDD1DULL;
       vecs[i][d] = (static_cast<float>(r >> 40) / 16777216.0f) * 2.0f - 1.0f;
     }
@@ -632,8 +636,8 @@ TEST(FlatVectorIndexTest, PqFp16RerankIpScoreContinuityAndRemoveDuringTraining) 
   EXPECT_NEAR(trained_res[0].score, expected_ip, 5e-2f);
 
   // Now explicitly test Remove (swap-with-last) during kTraining followed by CommitAsyncPqTrain
-  FlatVectorIndex async_idx(DIM, DistanceMetric::kL2, VectorQuantization::kPq,
-                            VectorRerankType::kNone, 4, 8, 4, TRAIN_N, true);
+  FlatVectorIndex async_idx(DIM, DistanceMetric::kL2, VectorQuantization::kPq, VectorRerankType::kNone, 4, 8, 4,
+                            TRAIN_N, true);
   for (size_t i = 0; i < TRAIN_N - 1; ++i) {
     async_idx.Add("a" + std::to_string(i), vecs[i].data());
   }

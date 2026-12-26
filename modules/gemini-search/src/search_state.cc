@@ -66,8 +66,7 @@ std::mutex g_pq_completed_mutex;
 std::vector<CompletedPqTrainJob> g_pq_completed_jobs;
 
 inline bool IsPqTrainingSuppressed() {
-  return g_pq_loading_event.load(std::memory_order_acquire) ||
-         g_pq_suppress_depth.load(std::memory_order_acquire) > 0;
+  return g_pq_loading_event.load(std::memory_order_acquire) || g_pq_suppress_depth.load(std::memory_order_acquire) > 0;
 }
 
 }  // namespace
@@ -692,8 +691,7 @@ void RemoveDocFromIndices(IndexEntry& entry,
   }
 }
 
-static void AddVectorDocLocked(IndexEntry& entry, const std::string& fname,
-                               const VectorFieldParams& vp,
+static void AddVectorDocLocked(IndexEntry& entry, const std::string& fname, const VectorFieldParams& vp,
                                const std::string& doc_id, const float* data) {
   auto& vidx = entry.vector_indices.GetOrCreate(fname, vp);
   if (vidx.IsPq()) vidx.SetPqAutoTrainSync(false);
@@ -979,8 +977,7 @@ bool HasPendingPqTrainWork() {
   return !g_pq_completed_jobs.empty();
 }
 
-void MaybeDispatchPqTrainLocked(IndexEntry& entry, const std::string& field_name,
-                                VectorIndexBase& vidx) {
+void MaybeDispatchPqTrainLocked(IndexEntry& entry, const std::string& field_name, VectorIndexBase& vidx) {
   if (!vidx.ReadyForPqTrain()) return;
   if (entry.bg_indexing || IsPqTrainingSuppressed()) return;
   if (!g_pq_async_enabled.load(std::memory_order_acquire)) {
@@ -996,14 +993,12 @@ void MaybeDispatchPqTrainLocked(IndexEntry& entry, const std::string& field_name
   std::string fname = field_name;
   g_pq_in_flight.fetch_add(1, std::memory_order_acq_rel);
   GetSearchExecutor().Submit(
-      [idx_name = std::move(idx_name), gen, fname = std::move(fname),
-       snap = std::move(snap)]() mutable {
+      [idx_name = std::move(idx_name), gen, fname = std::move(fname), snap = std::move(snap)]() mutable {
         auto outcome = gemini_search::PqCodebook::RunBackgroundTrain(snap);
         {
           std::lock_guard<std::mutex> lk(g_pq_completed_mutex);
           g_pq_completed_jobs.push_back(
-              CompletedPqTrainJob{std::move(idx_name), gen, std::move(fname),
-                                  std::move(outcome)});
+              CompletedPqTrainJob{std::move(idx_name), gen, std::move(fname), std::move(outcome)});
         }
         g_pq_in_flight.fetch_sub(1, std::memory_order_acq_rel);
       });
@@ -1030,4 +1025,3 @@ void DrainCompletedPqTrainJobs() {
     }
   }
 }
-

@@ -49,8 +49,7 @@ bool SafeLoadString(ValkeyModuleIO* rdb, std::string& out) {
 void SavePqFlatCodebooks(ValkeyModuleIO* rdb, const IndexEntry& entry) {
   std::vector<std::pair<std::string, std::string>> codebooks;
   for (const auto& f : entry.spec.fields) {
-    if (f.type == FieldType::kVector &&
-        f.vector_params.algorithm == VectorAlgorithm::kFlat &&
+    if (f.type == FieldType::kVector && f.vector_params.algorithm == VectorAlgorithm::kFlat &&
         f.vector_params.quantization == VectorQuantization::kPq) {
       if (const auto* vidx = entry.vector_indices.Get(f.name)) {
         std::string cb = vidx->SerializePqCodebook();
@@ -76,8 +75,7 @@ bool LoadPqFlatCodebooks(ValkeyModuleIO* rdb, IndexEntry& entry) {
     if (!SafeLoadString(rdb, fname) || !SafeLoadString(rdb, cblob)) return false;
     if (!seen.insert(fname).second) return false;
     const auto* fspec = entry.spec.FindField(fname);
-    if (!fspec || fspec->type != FieldType::kVector ||
-        fspec->vector_params.algorithm != VectorAlgorithm::kFlat ||
+    if (!fspec || fspec->type != FieldType::kVector || fspec->vector_params.algorithm != VectorAlgorithm::kFlat ||
         fspec->vector_params.quantization != VectorQuantization::kPq) {
       return false;
     }
@@ -87,8 +85,7 @@ bool LoadPqFlatCodebooks(ValkeyModuleIO* rdb, IndexEntry& entry) {
   return true;
 }
 
-bool LoadHnswFields(ValkeyModuleIO* rdb, IndexEntry& entry,
-                    std::unordered_set<std::string>& skip_vector_fields,
+bool LoadHnswFields(ValkeyModuleIO* rdb, IndexEntry& entry, std::unordered_set<std::string>& skip_vector_fields,
                     uint64_t& out_hnsw_count) {
   out_hnsw_count = 0;
   if (!SafeLoadUnsigned(rdb, out_hnsw_count) || out_hnsw_count > kMaxRdbFields) {
@@ -99,8 +96,7 @@ bool LoadHnswFields(ValkeyModuleIO* rdb, IndexEntry& entry,
     if (!SafeLoadString(rdb, fname) || !SafeLoadString(rdb, gblob)) return false;
     if (!skip_vector_fields.insert(fname).second) return false;
     const auto* fspec = entry.spec.FindField(fname);
-    if (!fspec || fspec->type != FieldType::kVector ||
-        fspec->vector_params.algorithm != VectorAlgorithm::kHnsw) {
+    if (!fspec || fspec->type != FieldType::kVector || fspec->vector_params.algorithm != VectorAlgorithm::kHnsw) {
       return false;
     }
     auto& vidx = entry.vector_indices.GetOrCreate(fname, fspec->vector_params);
@@ -427,8 +423,7 @@ int AuxLoadSearch(ValkeyModuleIO* rdb, int encver, int when) {
 
     std::unordered_set<std::string> skip_vector_fields;
     uint64_t hnsw_count = 0;
-    if (!LoadHnswFields(rdb, *entry, skip_vector_fields, hnsw_count) ||
-        !LoadPqFlatCodebooks(rdb, *entry)) {
+    if (!LoadHnswFields(rdb, *entry, skip_vector_fields, hnsw_count) || !LoadPqFlatCodebooks(rdb, *entry)) {
       return VALKEYMODULE_ERR;
     }
 

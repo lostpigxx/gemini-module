@@ -23,9 +23,12 @@ enum class PqState : uint8_t {
 
 inline const char* PqStateName(PqState s) {
   switch (s) {
-    case PqState::kWarmup: return "warmup";
-    case PqState::kTraining: return "training";
-    case PqState::kTrained: return "trained";
+    case PqState::kWarmup:
+      return "warmup";
+    case PqState::kTraining:
+      return "training";
+    case PqState::kTrained:
+      return "trained";
   }
   return "warmup";
 }
@@ -123,42 +126,37 @@ class PqCodebook {
 
   // Build query ADC LUT; when optional_encode_out != nullptr, simultaneously encodes
   // `query` into its PQ code in the same pass (used by HnswIndex::Add to halve write cost).
-  void BuildQueryLut(const float* query, PqQueryLut& out,
-                     uint8_t* optional_encode_out = nullptr,
+  void BuildQueryLut(const float* query, PqQueryLut& out, uint8_t* optional_encode_out = nullptr,
                      uint16_t* optional_cos_inv_norm_out = nullptr) const;
 
   // Single-vector ADC distance (L1-resident float LUT for PQ4 & PQ8).
-  float AdcDistance(const PqQueryLut& lut, const uint8_t* code,
-                    uint16_t cos_inv_norm) const;
+  float AdcDistance(const PqQueryLut& lut, const uint8_t* code, uint16_t cos_inv_norm) const;
 
   // Batch-16 ADC distance over 16 contiguous row-major vectors.
   // For PQ4 uses 16x16 register transpose + NEON vqtbl1q_u8 / AVX2 pshufb FastScan.
-  void AdcDistanceBatch16(const PqQueryLut& lut, const uint8_t* codes_base,
-                          const uint16_t* cos_inv_norms, float* out_dists) const;
+  void AdcDistanceBatch16(const PqQueryLut& lut, const uint8_t* codes_base, const uint16_t* cos_inv_norms,
+                          float* out_dists) const;
 
   // Tail companion to AdcDistanceBatch16 so PQ4 flat scan scores are bit-exact
   // regardless of vector slot position (body vs <16 tail).
-  float AdcDistanceQuantizedSingle(const PqQueryLut& lut, const uint8_t* code,
-                                   uint16_t cos_inv_norm) const;
+  float AdcDistanceQuantizedSingle(const PqQueryLut& lut, const uint8_t* code, uint16_t cos_inv_norm) const;
 
   // On-the-fly symmetric distance between two PQ codes (for HNSW SelectNeighbors pruning).
-  float SymmetricDistance(const uint8_t* code_a, uint16_t inv_a,
-                          const uint8_t* code_b, uint16_t inv_b) const;
+  float SymmetricDistance(const uint8_t* code_a, uint16_t inv_a, const uint8_t* code_b, uint16_t inv_b) const;
 
   size_t MemoryBytes() const;
 
   void Serialize(std::string& out) const;
   bool Deserialize(const char* data, size_t len, size_t& pos);
 
-  static PqTrainOutcome RunBackgroundTrain(const PqTrainSnapshot& snap,
-                                           size_t max_iters = 20);
+  static PqTrainOutcome RunBackgroundTrain(const PqTrainSnapshot& snap, size_t max_iters = 20);
 
  private:
   PqParams params_;
   bool trained_ = false;
   PqRotator rotator_;
-  RmVector<float> centroids_;        // [M * K * d_s]
-  RmVector<float> centroid_norm_sq_; // [M * K]
+  RmVector<float> centroids_;         // [M * K * d_s]
+  RmVector<float> centroid_norm_sq_;  // [M * K]
 
   void PreprocessVector(const float* src, float* dst, bool& out_is_zero) const;
   void BuildPq4QuantizedLut(PqQueryLut& out) const;
@@ -188,8 +186,7 @@ class PqVectorStorage {
 
   void EnsureSlot(size_t slot);
   void ResizeSlots(size_t new_count);
-  void WriteSlot(size_t slot, const float* data,
-                 const uint8_t* precomputed_code = nullptr,
+  void WriteSlot(size_t slot, const float* data, const uint8_t* precomputed_code = nullptr,
                  uint16_t precomputed_cos_inv = 0);
   void CopySlot(size_t dst_slot, size_t src_slot);
   void BeginCompactedFrom(const PqVectorStorage& src, size_t new_count);
@@ -197,39 +194,29 @@ class PqVectorStorage {
   void Clear();
   void ClearSlotsKeepCodebook();
 
-  const float* StagingVector(size_t slot) const {
-    return staging_vectors_.data() + slot * params_.dim;
-  }
-  const uint8_t* CodeAt(size_t slot) const {
-    return codes_.data() + slot * params_.CodeBytes();
-  }
+  const float* StagingVector(size_t slot) const { return staging_vectors_.data() + slot * params_.dim; }
+  const uint8_t* CodeAt(size_t slot) const { return codes_.data() + slot * params_.CodeBytes(); }
   uint16_t CosInvNormAt(size_t slot) const {
-    return (params_.metric == DistanceMetric::kCosine && slot < cos_inv_norms_.size())
-               ? cos_inv_norms_[slot]
-               : 0;
+    return (params_.metric == DistanceMetric::kCosine && slot < cos_inv_norms_.size()) ? cos_inv_norms_[slot] : 0;
   }
   const uint16_t* CosInvNormsData() const {
     return (params_.metric == DistanceMetric::kCosine) ? cos_inv_norms_.data() : nullptr;
   }
 
   float DistanceToSlot(const float* query, const PqQueryLut* lut, size_t slot) const;
-  void DistanceBatch16(const float* query, const PqQueryLut* lut,
-                       size_t start_slot, float* out_dists) const;
+  void DistanceBatch16(const float* query, const PqQueryLut* lut, size_t start_slot, float* out_dists) const;
   float SymmetricDistanceSlots(size_t slot_a, size_t slot_b) const;
   void PrefetchSlot(size_t slot) const;
 
   // Check if warmup has reached train_size and not yet training/trained.
-  bool ReadyToTrain(size_t live_count) const {
-    return state_ == PqState::kWarmup && live_count >= params_.train_size;
-  }
+  bool ReadyToTrain(size_t live_count) const { return state_ == PqState::kWarmup && live_count >= params_.train_size; }
 
   // Export deterministic sorted-by-doc_id snapshot and transition kWarmup -> kTraining.
   PqTrainSnapshot BeginAsyncTrain(const std::vector<std::pair<std::string, size_t>>& live_docs);
 
   // Install trained codebook + pre-encoded codes (re-encoding any slot with write_seq > snapshot_seq).
   // Releases FP32 staging memory on success.
-  bool CommitAsyncTrain(const PqTrainOutcome& outcome,
-                        const std::vector<std::pair<std::string, size_t>>& live_docs);
+  bool CommitAsyncTrain(const PqTrainOutcome& outcome, const std::vector<std::pair<std::string, size_t>>& live_docs);
 
   // Synchronous train directly from live staging vectors (used in standalone pure-core tests).
   bool TrainSync(const std::vector<std::pair<std::string, size_t>>& live_docs);
@@ -252,10 +239,10 @@ class PqVectorStorage {
   uint64_t write_seq_ = 0;
   uint64_t train_epoch_ = 0;
   PqCodebook codebook_;
-  RmVector<float> staging_vectors_;     // active during kWarmup & kTraining
-  RmVector<uint64_t> slot_write_seq_;   // active during kWarmup & kTraining
-  RmVector<uint8_t> codes_;             // active during kTrained
-  RmVector<uint16_t> cos_inv_norms_;    // active during kTrained when metric == kCosine
+  RmVector<float> staging_vectors_;    // active during kWarmup & kTraining
+  RmVector<uint64_t> slot_write_seq_;  // active during kWarmup & kTraining
+  RmVector<uint8_t> codes_;            // active during kTrained
+  RmVector<uint16_t> cos_inv_norms_;   // active during kTrained when metric == kCosine
 };
 
 }  // namespace gemini_search

@@ -6,16 +6,13 @@
 #include <queue>
 #include <random>
 
-HnswIndex::HnswIndex(size_t dim, DistanceMetric metric, size_t m,
-                     size_t ef_construction, VectorQuantization quantization,
-                     VectorRerankType rerank, size_t bq_oversample,
-                     size_t pq_m, size_t pq_nbits,
-                     size_t pq_train_size, bool pq_rotate)
+HnswIndex::HnswIndex(size_t dim, DistanceMetric metric, size_t m, size_t ef_construction,
+                     VectorQuantization quantization, VectorRerankType rerank, size_t bq_oversample, size_t pq_m,
+                     size_t pq_nbits, size_t pq_train_size, bool pq_rotate)
     : dim_(dim),
       metric_(metric),
       quantization_(quantization),
-      rerank_((quantization == VectorQuantization::kBq ||
-               quantization == VectorQuantization::kRabitq ||
+      rerank_((quantization == VectorQuantization::kBq || quantization == VectorQuantization::kRabitq ||
                quantization == VectorQuantization::kPq)
                   ? rerank
                   : VectorRerankType::kNone),
@@ -43,8 +40,7 @@ HnswIndex::HnswIndex(size_t dim, DistanceMetric metric, size_t m,
 
 bool HnswIndex::ShouldRerankNow() const {
   if (rerank_ == VectorRerankType::kNone) return false;
-  if (quantization_ == VectorQuantization::kBq ||
-      quantization_ == VectorQuantization::kRabitq) {
+  if (quantization_ == VectorQuantization::kBq || quantization_ == VectorQuantization::kRabitq) {
     return true;
   }
   if (quantization_ == VectorQuantization::kPq) {
@@ -169,9 +165,8 @@ void HnswIndex::PrefetchNodeVector(uint32_t node_id) const {
   }
 }
 
-float HnswIndex::DistanceToFast(const float* query, float query_inv_norm,
-                                const uint64_t* query_bq, const RabitqQuery* query_rq,
-                                const gemini_search::PqQueryLut* query_pq,
+float HnswIndex::DistanceToFast(const float* query, float query_inv_norm, const uint64_t* query_bq,
+                                const RabitqQuery* query_rq, const gemini_search::PqQueryLut* query_pq,
                                 uint32_t node_id) const {
   if (quantization_ == VectorQuantization::kNone) {
     const float* v = vectors_.data() + static_cast<size_t>(node_id) * dim_;
@@ -214,10 +209,8 @@ float HnswIndex::DistanceToFast(const float* query, float query_inv_norm,
       buf.ptr, bq_vectors_.data() + static_cast<size_t>(node_id) * bq_words_, dim_);
 }
 
-float HnswIndex::DistanceTo(const float* query, const uint64_t* query_bq,
-                            const RabitqQuery* query_rq,
-                            const gemini_search::PqQueryLut* query_pq,
-                            uint32_t node_id) const {
+float HnswIndex::DistanceTo(const float* query, const uint64_t* query_bq, const RabitqQuery* query_rq,
+                            const gemini_search::PqQueryLut* query_pq, uint32_t node_id) const {
   if (node_id >= alive_.size() || !alive_[node_id]) {
     return std::numeric_limits<float>::max();
   }
@@ -227,15 +220,12 @@ float HnswIndex::DistanceTo(const float* query, const uint64_t* query_bq,
   return DistanceToFast(query, 0.0f, query_bq, query_rq, query_pq, node_id);
 }
 
-uint32_t HnswIndex::GreedySearchLayer(const float* query, float query_inv_norm,
-                                      const uint64_t* query_bq,
-                                      const RabitqQuery* query_rq,
-                                      const gemini_search::PqQueryLut* query_pq,
+uint32_t HnswIndex::GreedySearchLayer(const float* query, float query_inv_norm, const uint64_t* query_bq,
+                                      const RabitqQuery* query_rq, const gemini_search::PqQueryLut* query_pq,
                                       uint32_t entry, int layer) const {
   uint32_t cur = entry;
-  float cur_dist = alive_[cur]
-                       ? DistanceToFast(query, query_inv_norm, query_bq, query_rq, query_pq, cur)
-                       : std::numeric_limits<float>::max();
+  float cur_dist = alive_[cur] ? DistanceToFast(query, query_inv_norm, query_bq, query_rq, query_pq, cur)
+                               : std::numeric_limits<float>::max();
   while (true) {
     bool improved = false;
     const uint32_t* nb_data = nullptr;
@@ -266,10 +256,10 @@ uint32_t HnswIndex::GreedySearchLayer(const float* query, float query_inv_norm,
   return cur;
 }
 
-std::vector<std::pair<float, uint32_t>> HnswIndex::SearchLayer(
-    const float* query, float query_inv_norm, const uint64_t* query_bq,
-    const RabitqQuery* query_rq, const gemini_search::PqQueryLut* query_pq,
-    uint32_t entry, size_t ef, int layer) const {
+std::vector<std::pair<float, uint32_t>> HnswIndex::SearchLayer(const float* query, float query_inv_norm,
+                                                               const uint64_t* query_bq, const RabitqQuery* query_rq,
+                                                               const gemini_search::PqQueryLut* query_pq,
+                                                               uint32_t entry, size_t ef, int layer) const {
   using Pair = std::pair<float, uint32_t>;
   auto cmp_min = [](const Pair& a, const Pair& b) { return a.first > b.first; };
   auto cmp_max = [](const Pair& a, const Pair& b) { return a.first < b.first; };
@@ -298,10 +288,8 @@ std::vector<std::pair<float, uint32_t>> HnswIndex::SearchLayer(
   candidates.clear();
   result.clear();
 
-  float entry_dist =
-      alive_[entry]
-          ? DistanceToFast(query, query_inv_norm, query_bq, query_rq, query_pq, entry)
-          : std::numeric_limits<float>::max();
+  float entry_dist = alive_[entry] ? DistanceToFast(query, query_inv_norm, query_bq, query_rq, query_pq, entry)
+                                   : std::numeric_limits<float>::max();
   candidates.push_back({entry_dist, entry});
   result.push_back({entry_dist, entry});
   tb.epoch[entry] = epoch;
@@ -369,12 +357,10 @@ std::vector<std::pair<float, uint32_t>> HnswIndex::SearchLayer(
   return out;
 }
 
-gemini_search::RmVector<uint32_t> HnswIndex::SelectNeighbors(
-    const float* query, const uint64_t* query_bq,
-    const RabitqMeta* ref_rq_meta,
-    uint32_t ref_pq_node,
-    const uint32_t* candidates, size_t cand_count,
-    size_t max_neighbors) const {
+gemini_search::RmVector<uint32_t> HnswIndex::SelectNeighbors(const float* query, const uint64_t* query_bq,
+                                                             const RabitqMeta* ref_rq_meta, uint32_t ref_pq_node,
+                                                             const uint32_t* candidates, size_t cand_count,
+                                                             size_t max_neighbors) const {
   std::vector<std::pair<float, uint32_t>> scored;
   scored.reserve(cand_count);
   for (size_t idx = 0; idx < cand_count; ++idx) {
@@ -422,20 +408,18 @@ void HnswIndex::StoreRerankSlot(uint32_t nid, bool is_new, const float* data) {
       sq8_vectors_.resize(static_cast<size_t>(nid + 1) * dim_);
       sq8_meta_.emplace_back();
     }
-    QuantizeSq8(data, dim_, sq8_vectors_.data() + static_cast<size_t>(nid) * dim_,
-                sq8_meta_[nid]);
+    QuantizeSq8(data, dim_, sq8_vectors_.data() + static_cast<size_t>(nid) * dim_, sq8_meta_[nid]);
   }
 }
 
-void HnswIndex::StoreNodePayload(uint32_t nid, bool is_new, const float* data,
-                                 const uint8_t* pq_code, uint16_t pq_cos_inv) {
+void HnswIndex::StoreNodePayload(uint32_t nid, bool is_new, const float* data, const uint8_t* pq_code,
+                                 uint16_t pq_cos_inv) {
   if (quantization_ == VectorQuantization::kSq8) {
     if (is_new) {
       sq8_vectors_.resize(static_cast<size_t>(nid + 1) * dim_);
       sq8_meta_.emplace_back();
     }
-    QuantizeSq8(data, dim_, sq8_vectors_.data() + static_cast<size_t>(nid) * dim_,
-                sq8_meta_[nid]);
+    QuantizeSq8(data, dim_, sq8_vectors_.data() + static_cast<size_t>(nid) * dim_, sq8_meta_[nid]);
   } else if (quantization_ == VectorQuantization::kBq) {
     if (is_new) bq_vectors_.resize(static_cast<size_t>(nid + 1) * bq_words_);
     QuantizeBq(data, dim_, bq_vectors_.data() + static_cast<size_t>(nid) * bq_words_);
@@ -445,9 +429,7 @@ void HnswIndex::StoreNodePayload(uint32_t nid, bool is_new, const float* data,
       rabitq_vectors_.resize(static_cast<size_t>(nid + 1) * rabitq_words_);
       rabitq_meta_.emplace_back();
     }
-    QuantizeRabitq(data, dim_,
-                   rabitq_vectors_.data() + static_cast<size_t>(nid) * rabitq_words_,
-                   rabitq_meta_[nid]);
+    QuantizeRabitq(data, dim_, rabitq_vectors_.data() + static_cast<size_t>(nid) * rabitq_words_, rabitq_meta_[nid]);
     StoreRerankSlot(nid, is_new, data);
   } else if (quantization_ == VectorQuantization::kPq) {
     pq_storage_.WriteSlot(nid, data, pq_code, pq_cos_inv);
@@ -457,16 +439,15 @@ void HnswIndex::StoreNodePayload(uint32_t nid, bool is_new, const float* data,
       vectors_.insert(vectors_.end(), data, data + dim_);
       if (metric_ == DistanceMetric::kCosine) inv_norms_.push_back(ComputeInvNorm(data));
     } else {
-      std::memcpy(vectors_.data() + static_cast<size_t>(nid) * dim_, data,
-                  dim_ * sizeof(float));
+      std::memcpy(vectors_.data() + static_cast<size_t>(nid) * dim_, data, dim_ * sizeof(float));
       if (metric_ == DistanceMetric::kCosine) inv_norms_[nid] = ComputeInvNorm(data);
     }
   }
 }
 
-gemini_search::RmVector<uint32_t> HnswIndex::PruneNeighborsForNode(
-    uint32_t nb_id, const uint32_t* cands, size_t cand_count,
-    size_t max_neighbors, std::vector<float>& tmp_nb_vec) const {
+gemini_search::RmVector<uint32_t> HnswIndex::PruneNeighborsForNode(uint32_t nb_id, const uint32_t* cands,
+                                                                   size_t cand_count, size_t max_neighbors,
+                                                                   std::vector<float>& tmp_nb_vec) const {
   if (quantization_ == VectorQuantization::kPq) {
     return SelectNeighbors(nullptr, nullptr, nullptr, nb_id, cands, cand_count, max_neighbors);
   }
@@ -475,8 +456,7 @@ gemini_search::RmVector<uint32_t> HnswIndex::PruneNeighborsForNode(
   const RabitqMeta* nb_rq_meta = nullptr;
   if (quantization_ == VectorQuantization::kSq8) {
     tmp_nb_vec.resize(dim_);
-    DequantizeSq8(sq8_vectors_.data() + static_cast<size_t>(nb_id) * dim_,
-                  sq8_meta_[nb_id], dim_, tmp_nb_vec.data());
+    DequantizeSq8(sq8_vectors_.data() + static_cast<size_t>(nb_id) * dim_, sq8_meta_[nb_id], dim_, tmp_nb_vec.data());
     nb_vec_ptr = tmp_nb_vec.data();
   } else if (quantization_ == VectorQuantization::kBq) {
     nb_bq_ptr = bq_vectors_.data() + static_cast<size_t>(nb_id) * bq_words_;
@@ -486,8 +466,7 @@ gemini_search::RmVector<uint32_t> HnswIndex::PruneNeighborsForNode(
   } else {
     nb_vec_ptr = vectors_.data() + static_cast<size_t>(nb_id) * dim_;
   }
-  return SelectNeighbors(nb_vec_ptr, nb_bq_ptr, nb_rq_meta, kInvalidNode,
-                         cands, cand_count, max_neighbors);
+  return SelectNeighbors(nb_vec_ptr, nb_bq_ptr, nb_rq_meta, kInvalidNode, cands, cand_count, max_neighbors);
 }
 
 void HnswIndex::Add(const std::string& doc_id, const float* data) {
@@ -537,8 +516,7 @@ void HnswIndex::Add(const std::string& doc_id, const float* data) {
   } else {
     upper_slot_[nid] = kInvalidNode;
   }
-  StoreNodePayload(nid, is_new, data,
-                   pq_code_buf.empty() ? nullptr : pq_code_buf.data(), pq_cos_inv);
+  StoreNodePayload(nid, is_new, data, pq_code_buf.empty() ? nullptr : pq_code_buf.data(), pq_cos_inv);
 
   id_to_node_[doc_id] = nid;
   live_count_++;
@@ -573,8 +551,7 @@ void HnswIndex::Add(const std::string& doc_id, const float* data) {
   std::vector<float> tmp_nb_vec;
   std::vector<uint32_t> tmp_l0_cands;
   for (int lc = std::min(level, max_level_); lc >= 0; lc--) {
-    auto candidates = SearchLayer(data, data_inv_norm, data_bq, data_rq, data_pq, cur_entry,
-                                  ef_construction_, lc);
+    auto candidates = SearchLayer(data, data_inv_norm, data_bq, data_rq, data_pq, cur_entry, ef_construction_, lc);
     size_t max_conn = (lc == 0) ? m_max0_ : m_;
 
     gemini_search::RmVector<uint32_t> chosen;
@@ -605,8 +582,7 @@ void HnswIndex::Add(const std::string& doc_id, const float* data) {
           tmp_l0_cands.resize(static_cast<size_t>(cnt) + 1);
           std::memcpy(tmp_l0_cands.data(), nb_dst, static_cast<size_t>(cnt) * sizeof(uint32_t));
           tmp_l0_cands[cnt] = nid;
-          auto pruned = PruneNeighborsForNode(
-              nb_id, tmp_l0_cands.data(), tmp_l0_cands.size(), m_max0_, tmp_nb_vec);
+          auto pruned = PruneNeighborsForNode(nb_id, tmp_l0_cands.data(), tmp_l0_cands.size(), m_max0_, tmp_nb_vec);
           if (!pruned.empty()) {
             std::memcpy(nb_dst, pruned.data(), pruned.size() * sizeof(uint32_t));
           }
@@ -625,8 +601,7 @@ void HnswIndex::Add(const std::string& doc_id, const float* data) {
         nb_list.push_back(nid);
 
         if (nb_list.size() > max_conn) {
-          nb_list = PruneNeighborsForNode(
-              nb_id, nb_list.data(), nb_list.size(), max_conn, tmp_nb_vec);
+          nb_list = PruneNeighborsForNode(nb_id, nb_list.data(), nb_list.size(), max_conn, tmp_nb_vec);
         }
       }
     }
@@ -719,45 +694,39 @@ bool HnswIndex::Remove(const std::string& doc_id) {
 }
 
 void HnswIndex::CopyNodePayload(
-    uint32_t ni, size_t old_i,
-    gemini_search::RmVector<float>& new_vectors,
-    gemini_search::RmVector<float>& new_inv_norms,
-    gemini_search::RmVector<uint8_t>& new_sq8_vectors,
-    gemini_search::RmVector<Sq8Meta>& new_sq8_meta,
-    gemini_search::RmVector<uint16_t>& new_fp16_vectors,
-    gemini_search::RmVector<uint64_t>& new_bq_vectors,
-    gemini_search::RmVector<uint64_t>& new_rabitq_vectors,
-    gemini_search::RmVector<RabitqMeta>& new_rabitq_meta,
-    gemini_search::PqVectorStorage& new_pq) const {
+    uint32_t ni, size_t old_i, gemini_search::RmVector<float>& new_vectors,
+    gemini_search::RmVector<float>& new_inv_norms, gemini_search::RmVector<uint8_t>& new_sq8_vectors,
+    gemini_search::RmVector<Sq8Meta>& new_sq8_meta, gemini_search::RmVector<uint16_t>& new_fp16_vectors,
+    gemini_search::RmVector<uint64_t>& new_bq_vectors, gemini_search::RmVector<uint64_t>& new_rabitq_vectors,
+    gemini_search::RmVector<RabitqMeta>& new_rabitq_meta, gemini_search::PqVectorStorage& new_pq) const {
   if (quantization_ == VectorQuantization::kNone) {
-    std::memcpy(new_vectors.data() + static_cast<size_t>(ni) * dim_,
-                vectors_.data() + old_i * dim_, dim_ * sizeof(float));
+    std::memcpy(new_vectors.data() + static_cast<size_t>(ni) * dim_, vectors_.data() + old_i * dim_,
+                dim_ * sizeof(float));
     if (metric_ == DistanceMetric::kCosine) new_inv_norms[ni] = inv_norms_[old_i];
     return;
   }
   if (quantization_ == VectorQuantization::kSq8) {
-    std::memcpy(new_sq8_vectors.data() + static_cast<size_t>(ni) * dim_,
-                sq8_vectors_.data() + old_i * dim_, dim_ * sizeof(uint8_t));
+    std::memcpy(new_sq8_vectors.data() + static_cast<size_t>(ni) * dim_, sq8_vectors_.data() + old_i * dim_,
+                dim_ * sizeof(uint8_t));
     new_sq8_meta[ni] = sq8_meta_[old_i];
     return;
   }
   if (quantization_ == VectorQuantization::kBq) {
-    std::memcpy(new_bq_vectors.data() + static_cast<size_t>(ni) * bq_words_,
-                bq_vectors_.data() + old_i * bq_words_, bq_words_ * sizeof(uint64_t));
+    std::memcpy(new_bq_vectors.data() + static_cast<size_t>(ni) * bq_words_, bq_vectors_.data() + old_i * bq_words_,
+                bq_words_ * sizeof(uint64_t));
   } else if (quantization_ == VectorQuantization::kRabitq) {
     std::memcpy(new_rabitq_vectors.data() + static_cast<size_t>(ni) * rabitq_words_,
-                rabitq_vectors_.data() + old_i * rabitq_words_,
-                rabitq_words_ * sizeof(uint64_t));
+                rabitq_vectors_.data() + old_i * rabitq_words_, rabitq_words_ * sizeof(uint64_t));
     new_rabitq_meta[ni] = rabitq_meta_[old_i];
   } else if (quantization_ == VectorQuantization::kPq) {
     new_pq.CopySlotFrom(pq_storage_, ni, old_i);
   }
   if (rerank_ == VectorRerankType::kFp16) {
-    std::memcpy(new_fp16_vectors.data() + static_cast<size_t>(ni) * dim_,
-                fp16_vectors_.data() + old_i * dim_, dim_ * sizeof(uint16_t));
+    std::memcpy(new_fp16_vectors.data() + static_cast<size_t>(ni) * dim_, fp16_vectors_.data() + old_i * dim_,
+                dim_ * sizeof(uint16_t));
   } else if (rerank_ == VectorRerankType::kSq8) {
-    std::memcpy(new_sq8_vectors.data() + static_cast<size_t>(ni) * dim_,
-                sq8_vectors_.data() + old_i * dim_, dim_ * sizeof(uint8_t));
+    std::memcpy(new_sq8_vectors.data() + static_cast<size_t>(ni) * dim_, sq8_vectors_.data() + old_i * dim_,
+                dim_ * sizeof(uint8_t));
     new_sq8_meta[ni] = sq8_meta_[old_i];
   }
 }
@@ -827,9 +796,8 @@ void HnswIndex::Compact() {
     uint32_t ni = old_to_new[old_i];
     if (ni == kInvalidNode) continue;
 
-    CopyNodePayload(ni, old_i, new_vectors, new_inv_norms, new_sq8_vectors, new_sq8_meta,
-                    new_fp16_vectors, new_bq_vectors, new_rabitq_vectors, new_rabitq_meta,
-                    new_pq);
+    CopyNodePayload(ni, old_i, new_vectors, new_inv_norms, new_sq8_vectors, new_sq8_meta, new_fp16_vectors,
+                    new_bq_vectors, new_rabitq_vectors, new_rabitq_meta, new_pq);
 
     new_doc_ids[ni] = std::move(doc_ids_[old_i]);
     new_id_to_node.emplace(new_doc_ids[ni], ni);
@@ -1058,8 +1026,7 @@ std::vector<KnnResult> HnswIndex::ScanKnn(
     if (allowed && i + 2 < slots) PrefetchNodeVector((*allowed)[i + 2]);
     uint32_t nid = allowed ? (*allowed)[i] : static_cast<uint32_t>(i);
     if (!alive_[nid]) continue;
-    float d = do_rerank ? RerankDistanceTo(query, nid)
-                        : DistanceToFast(query, q_inv_norm, qbq.ptr, qrq, qpq, nid);
+    float d = do_rerank ? RerankDistanceTo(query, nid) : DistanceToFast(query, q_inv_norm, qbq.ptr, qrq, qpq, nid);
     if (topk.size() < k) {
       topk.push_back({d, nid});
       if (topk.size() == k) {
@@ -1230,9 +1197,7 @@ std::vector<KnnResult> HnswIndex::KnnQueryFiltered(
   const uint32_t visit_epoch = fb.NextVisitedEpoch(alive_.size());
   uint32_t* vis_data = fb.visited_epoch.data();
   float entry_dist =
-      alive_[cur]
-          ? DistanceToFast(query, q_inv_norm, qbq.ptr, qrq, qpq, cur)
-          : std::numeric_limits<float>::max();
+      alive_[cur] ? DistanceToFast(query, q_inv_norm, qbq.ptr, qrq, qpq, cur) : std::numeric_limits<float>::max();
   frontier.push_back({entry_dist, cur});
   vis_data[cur] = visit_epoch;
   if (fb.IsAllowed(cur)) {
@@ -1350,15 +1315,10 @@ size_t HnswIndex::GraphMemoryBytes() const {
 }
 
 size_t HnswIndex::MemoryBytes() const {
-  size_t bytes = GraphMemoryBytes() +
-                 vectors_.capacity() * sizeof(float) +
-                 inv_norms_.capacity() * sizeof(float) +
-                 sq8_vectors_.capacity() * sizeof(uint8_t) +
-                 sq8_meta_.capacity() * sizeof(Sq8Meta) +
-                 fp16_vectors_.capacity() * sizeof(uint16_t) +
-                 bq_vectors_.capacity() * sizeof(uint64_t) +
-                 rabitq_vectors_.capacity() * sizeof(uint64_t) +
-                 rabitq_meta_.capacity() * sizeof(RabitqMeta);
+  size_t bytes = GraphMemoryBytes() + vectors_.capacity() * sizeof(float) + inv_norms_.capacity() * sizeof(float) +
+                 sq8_vectors_.capacity() * sizeof(uint8_t) + sq8_meta_.capacity() * sizeof(Sq8Meta) +
+                 fp16_vectors_.capacity() * sizeof(uint16_t) + bq_vectors_.capacity() * sizeof(uint64_t) +
+                 rabitq_vectors_.capacity() * sizeof(uint64_t) + rabitq_meta_.capacity() * sizeof(RabitqMeta);
   if (quantization_ == VectorQuantization::kPq) {
     bytes += pq_storage_.MemoryBytes();
   }
@@ -1424,8 +1384,7 @@ bool ReadBytes(const char* data, size_t len, size_t& pos, void* dst, size_t n) {
   return true;
 }
 
-bool ReadSq8Payload(const char* data, size_t len, size_t& pos, size_t dim,
-                    uint8_t* dst, Sq8Meta& meta) {
+bool ReadSq8Payload(const char* data, size_t len, size_t& pos, size_t dim, uint8_t* dst, Sq8Meta& meta) {
   float mv = 0.0f, sc = 0.0f;
   if (!ReadPod(data, len, pos, mv) || !ReadPod(data, len, pos, sc)) return false;
   if (!std::isfinite(mv) || !std::isfinite(sc) || sc < 0.0f) return false;
@@ -1433,36 +1392,28 @@ bool ReadSq8Payload(const char* data, size_t len, size_t& pos, size_t dim,
   return ReadBytes(data, len, pos, dst, dim * sizeof(uint8_t));
 }
 
-bool ReadRerankPayload(VectorRerankType rerank, uint32_t nid, size_t dim,
-                       const char* data, size_t len, size_t& pos,
-                       gemini_search::RmVector<uint16_t>& new_fp16,
-                       gemini_search::RmVector<uint8_t>& new_sq8,
+bool ReadRerankPayload(VectorRerankType rerank, uint32_t nid, size_t dim, const char* data, size_t len, size_t& pos,
+                       gemini_search::RmVector<uint16_t>& new_fp16, gemini_search::RmVector<uint8_t>& new_sq8,
                        gemini_search::RmVector<Sq8Meta>& new_sq8_meta) {
   if (rerank == VectorRerankType::kFp16) {
-    return ReadBytes(data, len, pos, new_fp16.data() + static_cast<size_t>(nid) * dim,
-                     dim * sizeof(uint16_t));
+    return ReadBytes(data, len, pos, new_fp16.data() + static_cast<size_t>(nid) * dim, dim * sizeof(uint16_t));
   }
   if (rerank == VectorRerankType::kSq8) {
-    return ReadSq8Payload(data, len, pos, dim,
-                          new_sq8.data() + static_cast<size_t>(nid) * dim,
-                          new_sq8_meta[nid]);
+    return ReadSq8Payload(data, len, pos, dim, new_sq8.data() + static_cast<size_t>(nid) * dim, new_sq8_meta[nid]);
   }
   return true;
 }
 
-bool ReadPqGraphHeader(const char* data, size_t len, size_t& pos,
-                       const gemini_search::PqParams& exp,
+bool ReadPqGraphHeader(const char* data, size_t len, size_t& pos, const gemini_search::PqParams& exp,
                        gemini_search::PqVectorStorage& out_pq) {
   uint32_t pq_m = 0, pq_ts = 0;
   uint8_t pq_nbits = 0, pq_rot = 0, pq_tr = 0;
-  if (!ReadPod(data, len, pos, pq_m) || !ReadPod(data, len, pos, pq_nbits) ||
-      !ReadPod(data, len, pos, pq_ts) || !ReadPod(data, len, pos, pq_rot) ||
-      !ReadPod(data, len, pos, pq_tr)) {
+  if (!ReadPod(data, len, pos, pq_m) || !ReadPod(data, len, pos, pq_nbits) || !ReadPod(data, len, pos, pq_ts) ||
+      !ReadPod(data, len, pos, pq_rot) || !ReadPod(data, len, pos, pq_tr)) {
     return false;
   }
-  if (pq_m != exp.m || pq_nbits != exp.nbits || pq_ts != exp.train_size ||
-      (pq_rot != 0 && pq_rot != 1) || ((pq_rot != 0) != exp.rotate) ||
-      (pq_tr != 0 && pq_tr != 1)) {
+  if (pq_m != exp.m || pq_nbits != exp.nbits || pq_ts != exp.train_size || (pq_rot != 0 && pq_rot != 1) ||
+      ((pq_rot != 0) != exp.rotate) || (pq_tr != 0 && pq_tr != 1)) {
     return false;
   }
   out_pq.Configure(exp);
@@ -1529,19 +1480,13 @@ void HnswIndex::SerializeNodeVector(uint32_t old_id, std::string& out) const {
 }
 
 bool HnswIndex::DeserializeNodeVector(
-    uint32_t nid, const char* data, size_t len, size_t& pos,
-    gemini_search::RmVector<float>& new_vectors,
-    gemini_search::RmVector<float>& new_inv_norms,
-    gemini_search::RmVector<uint8_t>& new_sq8_vectors,
-    gemini_search::RmVector<Sq8Meta>& new_sq8_meta,
-    gemini_search::RmVector<uint16_t>& new_fp16_vectors,
-    gemini_search::RmVector<uint64_t>& new_bq_vectors,
-    gemini_search::RmVector<uint64_t>& new_rabitq_vectors,
-    gemini_search::RmVector<RabitqMeta>& new_rabitq_meta,
-    gemini_search::PqVectorStorage& new_pq) const {
+    uint32_t nid, const char* data, size_t len, size_t& pos, gemini_search::RmVector<float>& new_vectors,
+    gemini_search::RmVector<float>& new_inv_norms, gemini_search::RmVector<uint8_t>& new_sq8_vectors,
+    gemini_search::RmVector<Sq8Meta>& new_sq8_meta, gemini_search::RmVector<uint16_t>& new_fp16_vectors,
+    gemini_search::RmVector<uint64_t>& new_bq_vectors, gemini_search::RmVector<uint64_t>& new_rabitq_vectors,
+    gemini_search::RmVector<RabitqMeta>& new_rabitq_meta, gemini_search::PqVectorStorage& new_pq) const {
   if (quantization_ == VectorQuantization::kSq8) {
-    return ReadSq8Payload(data, len, pos, dim_,
-                          new_sq8_vectors.data() + static_cast<size_t>(nid) * dim_,
+    return ReadSq8Payload(data, len, pos, dim_, new_sq8_vectors.data() + static_cast<size_t>(nid) * dim_,
                           new_sq8_meta[nid]);
   }
   if (quantization_ == VectorQuantization::kNone) {
@@ -1554,8 +1499,7 @@ bool HnswIndex::DeserializeNodeVector(
     return true;
   }
   if (quantization_ == VectorQuantization::kBq) {
-    if (!ReadBytes(data, len, pos,
-                   new_bq_vectors.data() + static_cast<size_t>(nid) * bq_words_,
+    if (!ReadBytes(data, len, pos, new_bq_vectors.data() + static_cast<size_t>(nid) * bq_words_,
                    bq_words_ * sizeof(uint64_t))) {
       return false;
     }
@@ -1566,16 +1510,14 @@ bool HnswIndex::DeserializeNodeVector(
       return false;
     }
     new_rabitq_meta[nid] = RabitqMeta{norm, inv_l1};
-    if (!ReadBytes(data, len, pos,
-                   new_rabitq_vectors.data() + static_cast<size_t>(nid) * rabitq_words_,
+    if (!ReadBytes(data, len, pos, new_rabitq_vectors.data() + static_cast<size_t>(nid) * rabitq_words_,
                    rabitq_words_ * sizeof(uint64_t))) {
       return false;
     }
   } else if (quantization_ == VectorQuantization::kPq) {
     if (!new_pq.DeserializeSlot(nid, data, len, pos)) return false;
   }
-  return ReadRerankPayload(rerank_, nid, dim_, data, len, pos,
-                           new_fp16_vectors, new_sq8_vectors, new_sq8_meta);
+  return ReadRerankPayload(rerank_, nid, dim_, data, len, pos, new_fp16_vectors, new_sq8_vectors, new_sq8_meta);
 }
 
 std::string HnswIndex::SerializeGraph() const {
@@ -1723,8 +1665,7 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
   if (!ReadPod(data, len, pos, max_level)) return false;
 
   gemini_search::PqVectorStorage new_pq;
-  if (quantization_ == VectorQuantization::kPq &&
-      !ReadPqGraphHeader(data, len, pos, pq_storage_.Params(), new_pq)) {
+  if (quantization_ == VectorQuantization::kPq && !ReadPqGraphHeader(data, len, pos, pq_storage_.Params(), new_pq)) {
     return false;
   }
 
@@ -1745,13 +1686,12 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
     return false;
   }
 
-  size_t vec_bytes_per_node =
-      (quantization_ == VectorQuantization::kPq)
-          ? (new_pq.SerializedSlotBytes() +
-             (rerank_ == VectorRerankType::kFp16 ? dim_ * sizeof(uint16_t)
-              : rerank_ == VectorRerankType::kSq8 ? (sizeof(float) * 2 + dim_ * sizeof(uint8_t))
-                                                  : 0))
-          : SerializedNodeVectorBytes();
+  size_t vec_bytes_per_node = (quantization_ == VectorQuantization::kPq)
+                                  ? (new_pq.SerializedSlotBytes() +
+                                     (rerank_ == VectorRerankType::kFp16  ? dim_ * sizeof(uint16_t)
+                                      : rerank_ == VectorRerankType::kSq8 ? (sizeof(float) * 2 + dim_ * sizeof(uint8_t))
+                                                                          : 0))
+                                  : SerializedNodeVectorBytes();
   size_t min_node_bytes = 12 + vec_bytes_per_node;
   if (num_nodes > (len - pos) / min_node_bytes) return false;
 
@@ -1813,10 +1753,8 @@ bool HnswIndex::DeserializeGraph(const char* data, size_t len) {
     }
     new_max_layers[nid] = layer_cap;
 
-    if (!DeserializeNodeVector(nid, data, len, pos, new_vectors, new_inv_norms,
-                               new_sq8_vectors, new_sq8_meta, new_fp16_vectors,
-                               new_bq_vectors, new_rabitq_vectors, new_rabitq_meta,
-                               new_pq)) {
+    if (!DeserializeNodeVector(nid, data, len, pos, new_vectors, new_inv_norms, new_sq8_vectors, new_sq8_meta,
+                               new_fp16_vectors, new_bq_vectors, new_rabitq_vectors, new_rabitq_meta, new_pq)) {
       return false;
     }
 

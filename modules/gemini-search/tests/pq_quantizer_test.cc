@@ -19,8 +19,8 @@ namespace {
 using namespace gemini_search;
 
 // Generate clustered high-dimensional embeddings (realistic manifold for PQ recall tests)
-std::vector<float> GenerateClusteredVectors(size_t n, size_t dim, size_t num_clusters,
-                                            uint32_t seed, bool anisotropic = false) {
+std::vector<float> GenerateClusteredVectors(size_t n, size_t dim, size_t num_clusters, uint32_t seed,
+                                            bool anisotropic = false) {
   std::mt19937 rng(seed);
   std::normal_distribution<float> center_dist(0.0f, 1.0f);
   std::normal_distribution<float> noise_dist(0.0f, 0.18f);
@@ -45,9 +45,8 @@ std::vector<float> GenerateClusteredVectors(size_t n, size_t dim, size_t num_clu
   return out;
 }
 
-double MeasurePqRecallAtK(const PqCodebook& cb, const std::vector<float>& data,
-                          size_t n, size_t dim, DistanceMetric metric,
-                          size_t k, size_t num_queries) {
+double MeasurePqRecallAtK(const PqCodebook& cb, const std::vector<float>& data, size_t n, size_t dim,
+                          DistanceMetric metric, size_t k, size_t num_queries) {
   const size_t cbytes = cb.Params().CodeBytes();
   std::vector<uint8_t> codes(n * cbytes);
   std::vector<uint16_t> inv_norms(n, 0);
@@ -167,8 +166,7 @@ TEST(PqCodebookTest, DeterministicAcrossShuffledOrder) {
     std::string b1, b2;
     s1.Codebook().Serialize(b1);
     s2.Codebook().Serialize(b2);
-    EXPECT_EQ(b1, b2) << "Codebooks must be bit-exact regardless of insertion order (nbits="
-                      << nbits << ")";
+    EXPECT_EQ(b1, b2) << "Codebooks must be bit-exact regardless of insertion order (nbits=" << nbits << ")";
   }
 }
 
@@ -221,11 +219,9 @@ TEST(PqCodebookTest, Pq4Batch16MatchesSingleAdcAllLanesAndMetrics) {
       for (size_t base = 0; base + 16 <= n; base += 16) {
         float batch_out[16];
         cb.AdcDistanceBatch16(lut, codes.data() + base * cbytes,
-                              metric == DistanceMetric::kCosine ? (inv_norms.data() + base) : nullptr,
-                              batch_out);
+                              metric == DistanceMetric::kCosine ? (inv_norms.data() + base) : nullptr, batch_out);
         for (size_t v = 0; v < 16; ++v) {
-          float single = cb.AdcDistance(lut, codes.data() + (base + v) * cbytes,
-                                        inv_norms[base + v]);
+          float single = cb.AdcDistance(lut, codes.data() + (base + v) * cbytes, inv_norms[base + v]);
           float cos_mult = (metric == DistanceMetric::kCosine && inv_norms[base + v] != 0)
                                ? Float16ToFloat32(inv_norms[base + v])
                                : 1.0f;
@@ -260,8 +256,7 @@ TEST(PqCodebookTest, RecallQualityPq8AndPq4AndAnisotropicRotation) {
   double r8_norot = MeasurePqRecallAtK(cb8_norot, vecs, n, dim, DistanceMetric::kL2, 10, 30);
 
   EXPECT_GT(r8_rot, 0.85) << "PQ8 64x L2 rot recall=" << r8_rot << " norot=" << r8_norot;
-  EXPECT_GT(r8_rot, r8_norot) << "Rotation should improve anisotropic recall: rot=" << r8_rot
-                              << " norot=" << r8_norot;
+  EXPECT_GT(r8_rot, r8_norot) << "Rotation should improve anisotropic recall: rot=" << r8_rot << " norot=" << r8_norot;
 
   // PQ4 (M=96, nbits=4 -> 48 bytes = 64x compression) on Cosine
   PqParams p4_cos{dim, 96, 4, n, DistanceMetric::kCosine, true};
@@ -416,11 +411,8 @@ TEST(PqQuantizerTest, Batch16MatchesQuantizedSingleAcrossEdgeDimsAndM) {
     DistanceMetric metric;
   };
   const std::vector<Case> cases = {
-      {1, 1, DistanceMetric::kL2},
-      {32, 8, DistanceMetric::kCosine},
-      {62, 31, DistanceMetric::kIP},
-      {74, 37, DistanceMetric::kL2},
-      {3072, 96, DistanceMetric::kCosine},
+      {1, 1, DistanceMetric::kL2},   {32, 8, DistanceMetric::kCosine},    {62, 31, DistanceMetric::kIP},
+      {74, 37, DistanceMetric::kL2}, {3072, 96, DistanceMetric::kCosine},
   };
   for (const auto& tc : cases) {
     const size_t n = 32;
@@ -440,12 +432,10 @@ TEST(PqQuantizerTest, Batch16MatchesQuantizedSingleAcrossEdgeDimsAndM) {
     PqQueryLut lut;
     cb.BuildQueryLut(vecs.data() + 17 * tc.dim, lut);
     float batch[16];
-    cb.AdcDistanceBatch16(lut, codes.data(),
-                          tc.metric == DistanceMetric::kCosine ? invs.data() : nullptr, batch);
+    cb.AdcDistanceBatch16(lut, codes.data(), tc.metric == DistanceMetric::kCosine ? invs.data() : nullptr, batch);
     for (size_t i = 0; i < 16; ++i) {
-      float single = cb.AdcDistanceQuantizedSingle(
-          lut, codes.data() + i * cbytes,
-          tc.metric == DistanceMetric::kCosine ? invs[i] : 0);
+      float single = cb.AdcDistanceQuantizedSingle(lut, codes.data() + i * cbytes,
+                                                   tc.metric == DistanceMetric::kCosine ? invs[i] : 0);
       EXPECT_FLOAT_EQ(batch[i], single) << "dim=" << tc.dim << " m=" << tc.m << " i=" << i;
     }
   }
@@ -489,9 +479,7 @@ TEST(PqQuantizerTest, NonFiniteVectorsAndTruncatedHugeCodebookAreSafe) {
   // must fail bounds check BEFORE allocating memory.
   PqParams huge_p{65536, 1024, 8, 256, DistanceMetric::kL2, false};
   std::string fake_hdr;
-  auto append_u32 = [&](uint32_t v) {
-    fake_hdr.append(reinterpret_cast<const char*>(&v), sizeof(v));
-  };
+  auto append_u32 = [&](uint32_t v) { fake_hdr.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
   append_u32(0x42435150u);  // "PQCB"
   append_u32(1u);
   append_u32(65536u);

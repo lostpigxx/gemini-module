@@ -1384,7 +1384,8 @@ void ScanExistingKeys(ValkeyModuleCtx* ctx, IndexEntry& entry) {
     ScopedPqLoadingSuppress pq_suppress;
     auto* cursor = ValkeyModule_ScanCursorCreate();
     ScanPrivdata pd{ctx, &entry, 0, false};
-    while (ValkeyModule_Scan(ctx, cursor, ScanCallback, &pd)) {}
+    while (ValkeyModule_Scan(ctx, cursor, ScanCallback, &pd)) {
+    }
     ValkeyModule_ScanCursorDestroy(cursor);
     std::unique_lock lock(entry.Mutex());
     entry.bg_indexing = false;
@@ -1398,7 +1399,8 @@ void ScanExistingKeysPreservingHnsw(ValkeyModuleCtx* ctx, IndexEntry& entry) {
     ScopedPqLoadingSuppress pq_suppress;
     auto* cursor = ValkeyModule_ScanCursorCreate();
     ScanPrivdata pd{ctx, &entry, 0, true};
-    while (ValkeyModule_Scan(ctx, cursor, ScanCallback, &pd)) {}
+    while (ValkeyModule_Scan(ctx, cursor, ScanCallback, &pd)) {
+    }
     ValkeyModule_ScanCursorDestroy(cursor);
     std::unique_lock lock(entry.Mutex());
     entry.bg_indexing = false;

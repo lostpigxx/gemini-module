@@ -196,8 +196,7 @@ struct ScopedPqLoadingSuppress {
   ScopedPqLoadingSuppress(const ScopedPqLoadingSuppress&) = delete;
   ScopedPqLoadingSuppress& operator=(const ScopedPqLoadingSuppress&) = delete;
 };
-void MaybeDispatchPqTrainLocked(IndexEntry& entry, const std::string& field_name,
-                                VectorIndexBase& vidx);
+void MaybeDispatchPqTrainLocked(IndexEntry& entry, const std::string& field_name, VectorIndexBase& vidx);
 bool HasPendingPqTrainWork();
 void DrainCompletedPqTrainJobs();
 void ArmPqTrainCommitTimerIfNeeded(ValkeyModuleCtx* ctx);

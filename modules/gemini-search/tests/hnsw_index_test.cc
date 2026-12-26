@@ -987,8 +987,8 @@ TEST(HnswIndexTest, Pq4AndPq8LifecycleCompactFilteredAndGraphV3RoundTrip) {
   // Test both PQ8 (M=8, nbits=8 -> 8 bytes = 64x) and PQ4 (M=16, nbits=4 -> 8 bytes = 64x)
   for (size_t nbits : {size_t{4}, size_t{8}}) {
     const size_t pq_m = (nbits == 4) ? 16 : 8;
-    HnswIndex hnsw(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq,
-                   VectorRerankType::kSq8, 4, pq_m, nbits, TRAIN_N, true);
+    HnswIndex hnsw(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq, VectorRerankType::kSq8, 4, pq_m,
+                   nbits, TRAIN_N, true);
 
     std::mt19937 rng(9100 + static_cast<uint32_t>(nbits));
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -998,8 +998,7 @@ TEST(HnswIndexTest, Pq4AndPq8LifecycleCompactFilteredAndGraphV3RoundTrip) {
     // Warmup phase: first TRAIN_N - 1 inserts stay kWarmup
     for (size_t i = 0; i < TOTAL_N; ++i) {
       for (size_t d = 0; d < DIM; ++d) {
-        buf[d] = std::sin(static_cast<float>((i % 64) + 1) * 0.37f + static_cast<float>(d) * 0.13f) +
-                 0.05f * nd(rng);
+        buf[d] = std::sin(static_cast<float>((i % 64) + 1) * 0.37f + static_cast<float>(d) * 0.13f) + 0.05f * nd(rng);
       }
       if (i == 311) target = buf;
       std::string id = "pq" + std::to_string(i);
@@ -1009,8 +1008,8 @@ TEST(HnswIndexTest, Pq4AndPq8LifecycleCompactFilteredAndGraphV3RoundTrip) {
         EXPECT_EQ(hnsw.PqTrainingState(), gemini_search::PqState::kWarmup);
         // Verify Graph v3 round-trip while still in warmup
         std::string wblob = hnsw.SerializeGraph();
-        HnswIndex w_reloaded(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq,
-                             VectorRerankType::kSq8, 4, pq_m, nbits, TRAIN_N, true);
+        HnswIndex w_reloaded(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq, VectorRerankType::kSq8, 4,
+                             pq_m, nbits, TRAIN_N, true);
         ASSERT_TRUE(w_reloaded.DeserializeGraph(wblob.data(), wblob.size()));
         EXPECT_EQ(w_reloaded.Size(), hnsw.Size());
         EXPECT_EQ(w_reloaded.PqTrainingState(), gemini_search::PqState::kWarmup);
@@ -1046,8 +1045,8 @@ TEST(HnswIndexTest, Pq4AndPq8LifecycleCompactFilteredAndGraphV3RoundTrip) {
 
     // Graph v3 serialize/deserialize round-trip on trained PQ HNSW must be bit-exact
     std::string blob = hnsw.SerializeGraph();
-    HnswIndex reloaded(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq,
-                       VectorRerankType::kSq8, 4, pq_m, nbits, TRAIN_N, true);
+    HnswIndex reloaded(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq, VectorRerankType::kSq8, 4, pq_m,
+                       nbits, TRAIN_N, true);
     ASSERT_TRUE(reloaded.DeserializeGraph(blob.data(), blob.size()));
     EXPECT_EQ(reloaded.Size(), hnsw.Size());
     EXPECT_EQ(reloaded.PqTrainingState(), gemini_search::PqState::kTrained);
@@ -1059,8 +1058,8 @@ TEST(HnswIndexTest, Pq4AndPq8LifecycleCompactFilteredAndGraphV3RoundTrip) {
     }
 
     // Mismatched PQ params must fail deserialization cleanly
-    HnswIndex wrong_rot(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq,
-                        VectorRerankType::kSq8, 4, pq_m, nbits, TRAIN_N, false);
+    HnswIndex wrong_rot(DIM, DistanceMetric::kCosine, 12, 80, VectorQuantization::kPq, VectorRerankType::kSq8, 4, pq_m,
+                        nbits, TRAIN_N, false);
     EXPECT_FALSE(wrong_rot.DeserializeGraph(blob.data(), blob.size()));
   }
 }
@@ -1071,13 +1070,15 @@ TEST(HnswIndexTest, PqGraphV3EdgeCasesCodebookPreservationAndTrainingCompact) {
 
   // 1. Sole-doc overwrite / deleting down to 0 docs preserves trained PQ codebook
   //    AND 0-node trained Graph v3 round-trips cleanly.
-  HnswIndex hnsw(DIM, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq,
-                 VectorRerankType::kNone, 4, 8, 4, TRAIN_N, true);
+  HnswIndex hnsw(DIM, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq, VectorRerankType::kNone, 4, 8, 4,
+                 TRAIN_N, true);
   std::vector<std::vector<float>> vecs(TRAIN_N + 4, std::vector<float>(DIM));
   for (size_t i = 0; i < TRAIN_N + 4; ++i) {
     uint64_t s = 0x517cc1b727220a95ULL * (i + 1);
     for (size_t d = 0; d < DIM; ++d) {
-      s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+      s ^= s >> 12;
+      s ^= s << 25;
+      s ^= s >> 27;
       uint64_t r = s * 0x2545F4914F6CDD1DULL;
       vecs[i][d] = (static_cast<float>(r >> 40) / 16777216.0f) * 2.0f - 1.0f;
     }
@@ -1097,8 +1098,8 @@ TEST(HnswIndexTest, PqGraphV3EdgeCasesCodebookPreservationAndTrainingCompact) {
 
   // Serialize/Deserialize 0-node trained PQ graph
   std::string empty_trained_blob = hnsw.SerializeGraph();
-  HnswIndex restored_empty(DIM, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq,
-                           VectorRerankType::kNone, 4, 8, 4, TRAIN_N, true);
+  HnswIndex restored_empty(DIM, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq, VectorRerankType::kNone, 4, 8,
+                           4, TRAIN_N, true);
   ASSERT_TRUE(restored_empty.DeserializeGraph(empty_trained_blob.data(), empty_trained_blob.size()));
   EXPECT_EQ(restored_empty.Size(), 0u);
   EXPECT_EQ(restored_empty.PqTrainingState(), gemini_search::PqState::kTrained);
@@ -1117,20 +1118,21 @@ TEST(HnswIndexTest, PqGraphV3EdgeCasesCodebookPreservationAndTrainingCompact) {
   for (uint16_t bad_inv : {uint16_t{0x7C00}, uint16_t{0x7E00}, uint16_t{0xBC00}}) {
     std::string bad_blob = solo_blob;
     std::memcpy(&bad_blob[bad_blob.size() - 6], &bad_inv, sizeof(bad_inv));
-    HnswIndex bad_target(DIM, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq,
-                         VectorRerankType::kNone, 4, 8, 4, TRAIN_N, true);
-    EXPECT_FALSE(bad_target.DeserializeGraph(bad_blob.data(), bad_blob.size()))
-        << "bad_inv=0x" << std::hex << bad_inv;
+    HnswIndex bad_target(DIM, DistanceMetric::kCosine, 8, 40, VectorQuantization::kPq, VectorRerankType::kNone, 4, 8, 4,
+                         TRAIN_N, true);
+    EXPECT_FALSE(bad_target.DeserializeGraph(bad_blob.data(), bad_blob.size())) << "bad_inv=0x" << std::hex << bad_inv;
   }
 
   // 3. Remove + Compact during kTraining followed by CommitAsyncPqTrain
-  HnswIndex compact_idx(DIM, DistanceMetric::kL2, 8, 40, VectorQuantization::kPq,
-                        VectorRerankType::kNone, 4, 8, 4, 300, true);
+  HnswIndex compact_idx(DIM, DistanceMetric::kL2, 8, 40, VectorQuantization::kPq, VectorRerankType::kNone, 4, 8, 4, 300,
+                        true);
   for (size_t i = 0; i < 290; ++i) {
     std::vector<float> v(DIM);
     uint64_t s = 0x9e3779b97f4a7c15ULL * (i + 1);
     for (size_t d = 0; d < DIM; ++d) {
-      s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+      s ^= s >> 12;
+      s ^= s << 25;
+      s ^= s >> 27;
       v[d] = static_cast<float>((s * 0x2545F4914F6CDD1DULL) >> 40) / 8388608.0f - 1.0f;
     }
     compact_idx.Add("c" + std::to_string(i), v.data());
@@ -1150,8 +1152,8 @@ TEST(HnswIndexTest, PqGraphV3EdgeCasesCodebookPreservationAndTrainingCompact) {
   EXPECT_EQ(compact_idx.Size(), 140u);
 
   // 4. PQ + RERANK FP16 + IP score continuity (warmup vs trained)
-  HnswIndex ip_idx(DIM, DistanceMetric::kIP, 8, 40, VectorQuantization::kPq,
-                   VectorRerankType::kFp16, 4, 8, 4, TRAIN_N, true);
+  HnswIndex ip_idx(DIM, DistanceMetric::kIP, 8, 40, VectorQuantization::kPq, VectorRerankType::kFp16, 4, 8, 4, TRAIN_N,
+                   true);
   for (size_t i = 0; i < TRAIN_N - 1; ++i) {
     ip_idx.Add("ip" + std::to_string(i), vecs[i].data());
   }

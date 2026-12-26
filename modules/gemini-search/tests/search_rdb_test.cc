@@ -1050,7 +1050,9 @@ TEST_F(SearchRdbTest, RoundTripVectorPqFlatAndHnsw) {
     std::vector<float> v(64);
     uint64_t s = 0x9e3779b97f4a7c15ULL * (i + 1);
     for (size_t d = 0; d < 64; ++d) {
-      s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+      s ^= s >> 12;
+      s ^= s << 25;
+      s ^= s >> 27;
       uint64_t r = s * 0x2545F4914F6CDD1DULL;
       v[d] = (static_cast<float>(r >> 40) / 16777216.0f) * 2.0f - 1.0f;
     }

@@ -656,13 +656,10 @@ void WriteIndexSpec(BinaryWriter& w, const IndexSpec& spec) {
 
 bool IsValidVectorRerank(VectorQuantization quant, VectorRerankType rerank) {
   if (rerank == VectorRerankType::kNone) return true;
-  return quant == VectorQuantization::kBq ||
-         quant == VectorQuantization::kRabitq ||
-         quant == VectorQuantization::kPq;
+  return quant == VectorQuantization::kBq || quant == VectorQuantization::kRabitq || quant == VectorQuantization::kPq;
 }
 
-bool ReadPqFieldParams(BinaryReader& r, uint64_t dim, VectorQuantization quant,
-                       VectorFieldParams& vp) {
+bool ReadPqFieldParams(BinaryReader& r, uint64_t dim, VectorQuantization quant, VectorFieldParams& vp) {
   uint64_t pq_m = 0, pq_ts = 0;
   uint8_t pq_nbits = 0;
   bool pq_rotate = true;

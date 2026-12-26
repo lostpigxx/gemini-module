@@ -27,15 +27,17 @@ bool ParsePositiveIntArg(const std::string& arg, long max_val, size_t& out) {
   return true;
 }
 
-bool ParsePqOption(const std::vector<std::string>& args, size_t& i, size_t argc,
-                   VectorFieldParams& vp, bool& saw_pq_opt, bool& handled,
-                   std::string& err_out) {
+bool ParsePqOption(const std::vector<std::string>& args, size_t& i, size_t argc, VectorFieldParams& vp,
+                   bool& saw_pq_opt, bool& handled, std::string& err_out) {
   handled = false;
   std::string_view param = args[i];
   if (MatchArg(param, "PQ_M")) {
     handled = true;
     saw_pq_opt = true;
-    if (i + 1 >= argc) { err_out = "ERR PQ_M requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR PQ_M requires a value";
+      return false;
+    }
     if (!ParsePositiveIntArg(args[i + 1], 65536, vp.pq_m)) {
       err_out = "ERR PQ_M must be a positive integer (<= 65536)";
       return false;
@@ -46,7 +48,10 @@ bool ParsePqOption(const std::vector<std::string>& args, size_t& i, size_t argc,
   if (MatchArg(param, "PQ_NBITS")) {
     handled = true;
     saw_pq_opt = true;
-    if (i + 1 >= argc) { err_out = "ERR PQ_NBITS requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR PQ_NBITS requires a value";
+      return false;
+    }
     size_t nb = 0;
     if (!ParsePositiveIntArg(args[i + 1], 8, nb) || (nb != 4 && nb != 8)) {
       err_out = "ERR PQ_NBITS must be 4 or 8";
@@ -59,7 +64,10 @@ bool ParsePqOption(const std::vector<std::string>& args, size_t& i, size_t argc,
   if (MatchArg(param, "PQ_TRAIN_SIZE")) {
     handled = true;
     saw_pq_opt = true;
-    if (i + 1 >= argc) { err_out = "ERR PQ_TRAIN_SIZE requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR PQ_TRAIN_SIZE requires a value";
+      return false;
+    }
     if (!ParsePositiveIntArg(args[i + 1], 1000000, vp.pq_train_size)) {
       err_out = "ERR PQ_TRAIN_SIZE must be a positive integer (<= 1000000)";
       return false;
@@ -70,7 +78,10 @@ bool ParsePqOption(const std::vector<std::string>& args, size_t& i, size_t argc,
   if (MatchArg(param, "PQ_ROTATE")) {
     handled = true;
     saw_pq_opt = true;
-    if (i + 1 >= argc) { err_out = "ERR PQ_ROTATE requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR PQ_ROTATE requires a value";
+      return false;
+    }
     std::string_view v = args[i + 1];
     if (MatchArg(v, "ON") || MatchArg(v, "TRUE") || v == "1") {
       vp.pq_rotate = true;
@@ -86,14 +97,18 @@ bool ParsePqOption(const std::vector<std::string>& args, size_t& i, size_t argc,
   return true;
 }
 
-bool ValidateVectorFieldParams(const VectorFieldParams& vp, bool has_dim, bool has_metric,
-                               bool saw_pq_opt, std::string& err_out) {
-  if (!has_dim) { err_out = "ERR VECTOR field requires DIM parameter"; return false; }
-  if (!has_metric) { err_out = "ERR VECTOR field requires DISTANCE_METRIC parameter"; return false; }
-  if (vp.rerank != VectorRerankType::kNone &&
-      vp.quantization != VectorQuantization::kBq &&
-      vp.quantization != VectorQuantization::kRabitq &&
-      vp.quantization != VectorQuantization::kPq) {
+bool ValidateVectorFieldParams(const VectorFieldParams& vp, bool has_dim, bool has_metric, bool saw_pq_opt,
+                               std::string& err_out) {
+  if (!has_dim) {
+    err_out = "ERR VECTOR field requires DIM parameter";
+    return false;
+  }
+  if (!has_metric) {
+    err_out = "ERR VECTOR field requires DISTANCE_METRIC parameter";
+    return false;
+  }
+  if (vp.rerank != VectorRerankType::kNone && vp.quantization != VectorQuantization::kBq &&
+      vp.quantization != VectorQuantization::kRabitq && vp.quantization != VectorQuantization::kPq) {
     err_out = "ERR RERANK requires QUANTIZATION BQ, RABITQ, or PQ";
     return false;
   }
@@ -117,70 +132,122 @@ bool ValidateVectorFieldParams(const VectorFieldParams& vp, bool has_dim, bool h
   return true;
 }
 
-bool ParseVectorQuantizationArg(std::string_view qstr, VectorQuantization& out,
-                                std::string& err_out) {
-  if (MatchArg(qstr, "NONE")) { out = VectorQuantization::kNone; return true; }
-  if (MatchArg(qstr, "SQ8")) { out = VectorQuantization::kSq8; return true; }
-  if (MatchArg(qstr, "BQ")) { out = VectorQuantization::kBq; return true; }
-  if (MatchArg(qstr, "RABITQ")) { out = VectorQuantization::kRabitq; return true; }
-  if (MatchArg(qstr, "PQ")) { out = VectorQuantization::kPq; return true; }
+bool ParseVectorQuantizationArg(std::string_view qstr, VectorQuantization& out, std::string& err_out) {
+  if (MatchArg(qstr, "NONE")) {
+    out = VectorQuantization::kNone;
+    return true;
+  }
+  if (MatchArg(qstr, "SQ8")) {
+    out = VectorQuantization::kSq8;
+    return true;
+  }
+  if (MatchArg(qstr, "BQ")) {
+    out = VectorQuantization::kBq;
+    return true;
+  }
+  if (MatchArg(qstr, "RABITQ")) {
+    out = VectorQuantization::kRabitq;
+    return true;
+  }
+  if (MatchArg(qstr, "PQ")) {
+    out = VectorQuantization::kPq;
+    return true;
+  }
   err_out = "ERR unknown QUANTIZATION, expected NONE, SQ8, BQ, RABITQ, or PQ";
   return false;
 }
 
-bool ParseVectorDataTypeArg(std::string_view dtype_str, VectorDataType& out,
-                            std::string& err_out) {
-  if (MatchArg(dtype_str, "FLOAT32")) { out = VectorDataType::kFloat32; return true; }
-  if (MatchArg(dtype_str, "FLOAT64")) { out = VectorDataType::kFloat64; return true; }
-  if (MatchArg(dtype_str, "FLOAT16")) { out = VectorDataType::kFloat16; return true; }
-  if (MatchArg(dtype_str, "BFLOAT16")) { out = VectorDataType::kBFloat16; return true; }
+bool ParseVectorDataTypeArg(std::string_view dtype_str, VectorDataType& out, std::string& err_out) {
+  if (MatchArg(dtype_str, "FLOAT32")) {
+    out = VectorDataType::kFloat32;
+    return true;
+  }
+  if (MatchArg(dtype_str, "FLOAT64")) {
+    out = VectorDataType::kFloat64;
+    return true;
+  }
+  if (MatchArg(dtype_str, "FLOAT16")) {
+    out = VectorDataType::kFloat16;
+    return true;
+  }
+  if (MatchArg(dtype_str, "BFLOAT16")) {
+    out = VectorDataType::kBFloat16;
+    return true;
+  }
   err_out = "ERR unknown VECTOR TYPE, expected FLOAT32, FLOAT64, FLOAT16, or BFLOAT16";
   return false;
 }
 
-bool ParseVectorRerankArg(std::string_view rstr, VectorRerankType& out,
-                          std::string& err_out) {
-  if (MatchArg(rstr, "NONE")) { out = VectorRerankType::kNone; return true; }
-  if (MatchArg(rstr, "FP16")) { out = VectorRerankType::kFp16; return true; }
-  if (MatchArg(rstr, "SQ8")) { out = VectorRerankType::kSq8; return true; }
+bool ParseVectorRerankArg(std::string_view rstr, VectorRerankType& out, std::string& err_out) {
+  if (MatchArg(rstr, "NONE")) {
+    out = VectorRerankType::kNone;
+    return true;
+  }
+  if (MatchArg(rstr, "FP16")) {
+    out = VectorRerankType::kFp16;
+    return true;
+  }
+  if (MatchArg(rstr, "SQ8")) {
+    out = VectorRerankType::kSq8;
+    return true;
+  }
   err_out = "ERR unknown RERANK, expected NONE, FP16, or SQ8";
   return false;
 }
 
-bool ParseVectorMetricArg(std::string_view mstr, DistanceMetric& out,
-                          std::string& err_out) {
-  if (MatchArg(mstr, "L2")) { out = DistanceMetric::kL2; return true; }
-  if (MatchArg(mstr, "COSINE")) { out = DistanceMetric::kCosine; return true; }
-  if (MatchArg(mstr, "IP")) { out = DistanceMetric::kIP; return true; }
+bool ParseVectorMetricArg(std::string_view mstr, DistanceMetric& out, std::string& err_out) {
+  if (MatchArg(mstr, "L2")) {
+    out = DistanceMetric::kL2;
+    return true;
+  }
+  if (MatchArg(mstr, "COSINE")) {
+    out = DistanceMetric::kCosine;
+    return true;
+  }
+  if (MatchArg(mstr, "IP")) {
+    out = DistanceMetric::kIP;
+    return true;
+  }
   err_out = "ERR unknown DISTANCE_METRIC, expected L2, COSINE, or IP";
   return false;
 }
 
-bool ParseSingleVectorParam(const std::vector<std::string>& args, size_t& i, size_t argc,
-                            VectorFieldParams& vp, bool& has_dim, bool& has_metric,
-                            bool& handled, std::string& err_out) {
+bool ParseSingleVectorParam(const std::vector<std::string>& args, size_t& i, size_t argc, VectorFieldParams& vp,
+                            bool& has_dim, bool& has_metric, bool& handled, std::string& err_out) {
   handled = true;
   std::string_view param = args[i];
   if (MatchArg(param, "TYPE")) {
-    if (i + 1 >= argc) { err_out = "ERR TYPE requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR TYPE requires a value";
+      return false;
+    }
     if (!ParseVectorDataTypeArg(args[i + 1], vp.data_type, err_out)) return false;
     i += 2;
     return true;
   }
   if (MatchArg(param, "QUANTIZATION")) {
-    if (i + 1 >= argc) { err_out = "ERR QUANTIZATION requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR QUANTIZATION requires a value";
+      return false;
+    }
     if (!ParseVectorQuantizationArg(args[i + 1], vp.quantization, err_out)) return false;
     i += 2;
     return true;
   }
   if (MatchArg(param, "RERANK")) {
-    if (i + 1 >= argc) { err_out = "ERR RERANK requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR RERANK requires a value";
+      return false;
+    }
     if (!ParseVectorRerankArg(args[i + 1], vp.rerank, err_out)) return false;
     i += 2;
     return true;
   }
   if (MatchArg(param, "OVERSAMPLE")) {
-    if (i + 1 >= argc) { err_out = "ERR OVERSAMPLE requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR OVERSAMPLE requires a value";
+      return false;
+    }
     if (!ParsePositiveIntArg(args[i + 1], 1024, vp.bq_oversample)) {
       err_out = "ERR OVERSAMPLE must be a positive integer (<= 1024)";
       return false;
@@ -189,7 +256,10 @@ bool ParseSingleVectorParam(const std::vector<std::string>& args, size_t& i, siz
     return true;
   }
   if (MatchArg(param, "DIM")) {
-    if (i + 1 >= argc) { err_out = "ERR DIM requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR DIM requires a value";
+      return false;
+    }
     if (!ParsePositiveIntArg(args[i + 1], 65536, vp.dim)) {
       err_out = "ERR DIM must be a positive integer (<= 65536)";
       return false;
@@ -199,14 +269,20 @@ bool ParseSingleVectorParam(const std::vector<std::string>& args, size_t& i, siz
     return true;
   }
   if (MatchArg(param, "DISTANCE_METRIC")) {
-    if (i + 1 >= argc) { err_out = "ERR DISTANCE_METRIC requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR DISTANCE_METRIC requires a value";
+      return false;
+    }
     if (!ParseVectorMetricArg(args[i + 1], vp.metric, err_out)) return false;
     has_metric = true;
     i += 2;
     return true;
   }
   if (MatchArg(param, "M")) {
-    if (i + 1 >= argc) { err_out = "ERR M requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR M requires a value";
+      return false;
+    }
     if (!ParsePositiveIntArg(args[i + 1], 1024, vp.m)) {
       err_out = "ERR M must be a positive integer (<= 1024)";
       return false;
@@ -215,7 +291,10 @@ bool ParseSingleVectorParam(const std::vector<std::string>& args, size_t& i, siz
     return true;
   }
   if (MatchArg(param, "EF_CONSTRUCTION")) {
-    if (i + 1 >= argc) { err_out = "ERR EF_CONSTRUCTION requires a value"; return false; }
+    if (i + 1 >= argc) {
+      err_out = "ERR EF_CONSTRUCTION requires a value";
+      return false;
+    }
     if (!ParsePositiveIntArg(args[i + 1], 100000, vp.ef_construction)) {
       err_out = "ERR EF_CONSTRUCTION must be a positive integer (<= 100000)";
       return false;
@@ -227,9 +306,12 @@ bool ParseSingleVectorParam(const std::vector<std::string>& args, size_t& i, siz
   return true;
 }
 
-bool ParseVectorFieldSpec(const std::vector<std::string>& args, size_t& i, size_t argc,
-                          VectorFieldParams& vp, std::string& err_out) {
-  if (i >= argc) { err_out = "ERR VECTOR field requires algorithm (FLAT)"; return false; }
+bool ParseVectorFieldSpec(const std::vector<std::string>& args, size_t& i, size_t argc, VectorFieldParams& vp,
+                          std::string& err_out) {
+  if (i >= argc) {
+    err_out = "ERR VECTOR field requires algorithm (FLAT)";
+    return false;
+  }
   std::string_view algo_str = args[i++];
   if (MatchArg(algo_str, "FLAT")) {
     vp.algorithm = VectorAlgorithm::kFlat;
@@ -242,8 +324,7 @@ bool ParseVectorFieldSpec(const std::vector<std::string>& args, size_t& i, size_
 
   size_t param_end = argc;
   bool has_attr_count = false;
-  if (i < argc && !args[i].empty() &&
-      std::isdigit(static_cast<unsigned char>(args[i][0]))) {
+  if (i < argc && !args[i].empty() && std::isdigit(static_cast<unsigned char>(args[i][0]))) {
     char* ep = nullptr;
     long attr_cnt = std::strtol(args[i].c_str(), &ep, 10);
     if (*ep == '\0' && attr_cnt >= 0) {
@@ -303,13 +384,11 @@ void ReplyVectorFieldInfo(ValkeyModuleCtx* ctx, const IndexEntry& entry, const F
     const auto* vidx = entry.vector_indices.Get(f.name);
     const auto pq_state = vidx ? vidx->PqTrainingState() : gemini_search::PqState::kWarmup;
     ValkeyModule_ReplyWithSimpleString(ctx, "pq_m");
-    ValkeyModule_ReplyWithLongLong(
-        ctx, static_cast<long long>(ResolvePqM(vp.dim, vp.pq_nbits, vp.pq_m)));
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(ResolvePqM(vp.dim, vp.pq_nbits, vp.pq_m)));
     ValkeyModule_ReplyWithSimpleString(ctx, "pq_nbits");
     ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(vp.pq_nbits));
     ValkeyModule_ReplyWithSimpleString(ctx, "pq_train_size");
-    ValkeyModule_ReplyWithLongLong(
-        ctx, static_cast<long long>(ResolvePqTrainSize(vp.pq_nbits, vp.pq_train_size)));
+    ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(ResolvePqTrainSize(vp.pq_nbits, vp.pq_train_size)));
     ValkeyModule_ReplyWithSimpleString(ctx, "pq_rotate");
     ValkeyModule_ReplyWithSimpleString(ctx, vp.pq_rotate ? "ON" : "OFF");
     ValkeyModule_ReplyWithSimpleString(ctx, "pq_state");

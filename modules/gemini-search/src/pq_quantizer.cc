@@ -126,9 +126,8 @@ __attribute__((target("avx2,fma"))) inline float PqReduceSum8(__m256 vec) {
   return _mm_cvtss_f32(_mm_add_ss(sum64, hi32));
 }
 
-__attribute__((target("avx2,fma"))) void SubL2FourAvx2(
-    const float* q, const float* c0, const float* c1, const float* c2, const float* c3,
-    size_t d_s, float* out4) {
+__attribute__((target("avx2,fma"))) void SubL2FourAvx2(const float* q, const float* c0, const float* c1,
+                                                       const float* c2, const float* c3, size_t d_s, float* out4) {
   __m256 a0 = _mm256_setzero_ps();
   __m256 a1 = _mm256_setzero_ps();
   __m256 a2 = _mm256_setzero_ps();
@@ -160,9 +159,8 @@ __attribute__((target("avx2,fma"))) void SubL2FourAvx2(
   out4[3] = s3;
 }
 
-__attribute__((target("avx2,fma"))) void SubDotFourAvx2(
-    const float* q, const float* c0, const float* c1, const float* c2, const float* c3,
-    size_t d_s, float* out4) {
+__attribute__((target("avx2,fma"))) void SubDotFourAvx2(const float* q, const float* c0, const float* c1,
+                                                        const float* c2, const float* c3, size_t d_s, float* out4) {
   __m256 a0 = _mm256_setzero_ps();
   __m256 a1 = _mm256_setzero_ps();
   __m256 a2 = _mm256_setzero_ps();
@@ -200,9 +198,8 @@ __attribute__((target("avx2,fma"))) void Transpose16x16BytesAvx2(__m128i r[16]) 
   }
 }
 
-__attribute__((target("avx2,fma"))) void AdcPq4Batch16Avx2(
-    const uint8_t* qlut, size_t m, size_t code_bytes,
-    const uint8_t* codes_base, uint32_t totals[16]) {
+__attribute__((target("avx2,fma"))) void AdcPq4Batch16Avx2(const uint8_t* qlut, size_t m, size_t code_bytes,
+                                                           const uint8_t* codes_base, uint32_t totals[16]) {
   std::memset(totals, 0, 16 * sizeof(uint32_t));
   const __m128i mask_0f = _mm_set1_epi8(0x0F);
   const __m128i zero128 = _mm_setzero_si128();
@@ -212,8 +209,7 @@ __attribute__((target("avx2,fma"))) void AdcPq4Batch16Avx2(
   for (; b_off + 16 <= code_bytes; b_off += 16) {
     __m128i block[16];
     for (size_t v = 0; v < 16; ++v) {
-      block[v] = _mm_loadu_si128(
-          reinterpret_cast<const __m128i*>(codes_base + v * code_bytes + b_off));
+      block[v] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes_base + v * code_bytes + b_off));
     }
     Transpose16x16BytesAvx2(block);
     __m128i acc_lo = zero128;
@@ -223,8 +219,7 @@ __attribute__((target("avx2,fma"))) void AdcPq4Batch16Avx2(
       __m128i hi_idx = _mm_and_si128(_mm_srli_epi16(block[c], 4), mask_0f);
       __m256i idx256 = _mm256_inserti128_si256(_mm256_castsi128_si256(lo_idx), hi_idx, 1);
       const size_t m0 = 2 * (b_off + c);
-      __m256i lut256 = _mm256_loadu_si256(
-          reinterpret_cast<const __m256i*>(qlut + m0 * 16));
+      __m256i lut256 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qlut + m0 * 16));
       __m256i res256 = _mm256_shuffle_epi8(lut256, idx256);
       __m128i v0 = _mm256_castsi256_si128(res256);
       __m128i v1 = _mm256_extracti128_si256(res256, 1);
@@ -268,8 +263,8 @@ inline void Transpose16x16BytesNeon(uint8x16_t r[16]) {
   }
 }
 
-void AdcPq4Batch16Neon(const uint8_t* qlut, size_t m, size_t code_bytes,
-                       const uint8_t* codes_base, uint32_t totals[16]) {
+void AdcPq4Batch16Neon(const uint8_t* qlut, size_t m, size_t code_bytes, const uint8_t* codes_base,
+                       uint32_t totals[16]) {
   uint32x4_t tot0 = vdupq_n_u32(0);
   uint32x4_t tot1 = vdupq_n_u32(0);
   uint32x4_t tot2 = vdupq_n_u32(0);
@@ -319,8 +314,8 @@ void AdcPq4Batch16Neon(const uint8_t* qlut, size_t m, size_t code_bytes,
 }
 #endif
 
-void SubL2Four(const float* q, const float* c0, const float* c1,
-               const float* c2, const float* c3, size_t d_s, float* out4) {
+void SubL2Four(const float* q, const float* c0, const float* c1, const float* c2, const float* c3, size_t d_s,
+               float* out4) {
 #if defined(GEMINI_PQ_SIMD_NEON)
   float32x4_t a0 = vdupq_n_f32(0.0f);
   float32x4_t a1 = vdupq_n_f32(0.0f);
@@ -386,8 +381,8 @@ void SubL2Four(const float* q, const float* c0, const float* c1,
 #endif
 }
 
-void SubDotFour(const float* q, const float* c0, const float* c1,
-                const float* c2, const float* c3, size_t d_s, float* out4) {
+void SubDotFour(const float* q, const float* c0, const float* c1, const float* c2, const float* c3, size_t d_s,
+                float* out4) {
 #if defined(GEMINI_PQ_SIMD_NEON)
   float32x4_t a0 = vdupq_n_f32(0.0f);
   float32x4_t a1 = vdupq_n_f32(0.0f);
@@ -447,8 +442,8 @@ void SubDotFour(const float* q, const float* c0, const float* c1,
 }
 
 // Deterministic k-means++ centroid initialization for a single subspace.
-void InitSubspaceCentroidsKMeansPP(const float* sub_samples, size_t n, size_t d_s,
-                                   size_t k_cnt, uint64_t& rng, float* centroids) {
+void InitSubspaceCentroidsKMeansPP(const float* sub_samples, size_t n, size_t d_s, size_t k_cnt, uint64_t& rng,
+                                   float* centroids) {
   std::vector<float> min_dist_sq(n, std::numeric_limits<float>::max());
   const size_t first = static_cast<size_t>(SplitMix64(rng) % n);
   std::memcpy(centroids, sub_samples + first * d_s, d_s * sizeof(float));
@@ -479,15 +474,14 @@ void InitSubspaceCentroidsKMeansPP(const float* sub_samples, size_t n, size_t d_
   }
 }
 
-size_t FindNearestCentroid(const float* sub_vec, const float* centroids,
-                           size_t k_cnt, size_t d_s) {
+size_t FindNearestCentroid(const float* sub_vec, const float* centroids, size_t k_cnt, size_t d_s) {
   size_t best_k = 0;
   float best_d = std::numeric_limits<float>::max();
   size_t k = 0;
   for (; k + 3 < k_cnt; k += 4) {
     float d4[4];
-    SubL2Four(sub_vec, centroids + k * d_s, centroids + (k + 1) * d_s,
-              centroids + (k + 2) * d_s, centroids + (k + 3) * d_s, d_s, d4);
+    SubL2Four(sub_vec, centroids + k * d_s, centroids + (k + 1) * d_s, centroids + (k + 2) * d_s,
+              centroids + (k + 3) * d_s, d_s, d4);
     for (size_t j = 0; j < 4; ++j) {
       if (d4[j] < best_d) {
         best_d = d4[j];
@@ -505,9 +499,8 @@ size_t FindNearestCentroid(const float* sub_vec, const float* centroids,
   return best_k;
 }
 
-void HandleEmptyCluster(size_t empty_k, size_t k_cnt, size_t d_s,
-                        const std::vector<size_t>& counts,
-                        float* centroids, uint64_t& rng) {
+void HandleEmptyCluster(size_t empty_k, size_t k_cnt, size_t d_s, const std::vector<size_t>& counts, float* centroids,
+                        uint64_t& rng) {
   size_t donor = 0;
   size_t max_cnt = 0;
   for (size_t j = 0; j < k_cnt; ++j) {
@@ -525,8 +518,7 @@ void HandleEmptyCluster(size_t empty_k, size_t k_cnt, size_t d_s,
   centroids[donor * d_s + dim_pick] -= eps;
 }
 
-void TrainSingleSubspace(const float* sub_samples, size_t n, size_t d_s,
-                         size_t k_cnt, size_t max_iters, uint64_t rng,
+void TrainSingleSubspace(const float* sub_samples, size_t n, size_t d_s, size_t k_cnt, size_t max_iters, uint64_t rng,
                          float* centroids, float* centroid_norm_sq) {
   InitSubspaceCentroidsKMeansPP(sub_samples, n, d_s, k_cnt, rng, centroids);
 
@@ -581,7 +573,9 @@ void TrainSingleSubspace(const float* sub_samples, size_t n, size_t d_s,
 // PqRotator (3-round permuted dyadic-block FWHT, zero padding)
 // ============================================================================
 
-PqRotator::PqRotator(size_t dim, uint64_t seed) { Init(dim, seed); }
+PqRotator::PqRotator(size_t dim, uint64_t seed) {
+  Init(dim, seed);
+}
 
 void PqRotator::Init(size_t dim, uint64_t seed) {
   dim_ = dim;
@@ -604,8 +598,7 @@ void PqRotator::Init(size_t dim, uint64_t seed) {
   signs_.resize(kRounds * sign_words);
 
   for (size_t r = 0; r < kRounds; ++r) {
-    uint64_t state = seed ^ ((r + 1ULL) * 0x9e3779b97f4a7c15ULL) ^
-                     (static_cast<uint64_t>(dim) * 0xbf58476d1ce4e5b9ULL);
+    uint64_t state = seed ^ ((r + 1ULL) * 0x9e3779b97f4a7c15ULL) ^ (static_cast<uint64_t>(dim) * 0xbf58476d1ce4e5b9ULL);
     uint32_t* p = perms_.data() + r * dim;
     for (size_t i = 0; i < dim; ++i) p[i] = static_cast<uint32_t>(i);
     for (size_t i = dim; i > 1; --i) {
@@ -657,8 +650,7 @@ void PqRotator::Transform(const float* src, float* dst) const {
 }
 
 size_t PqRotator::MemoryBytes() const {
-  return perms_.capacity() * sizeof(uint32_t) +
-         signs_.capacity() * sizeof(uint64_t) +
+  return perms_.capacity() * sizeof(uint32_t) + signs_.capacity() * sizeof(uint64_t) +
          blocks_.capacity() * sizeof(size_t);
 }
 
@@ -666,7 +658,9 @@ size_t PqRotator::MemoryBytes() const {
 // PqCodebook
 // ============================================================================
 
-PqCodebook::PqCodebook(const PqParams& params) { Configure(params); }
+PqCodebook::PqCodebook(const PqParams& params) {
+  Configure(params);
+}
 
 void PqCodebook::Configure(const PqParams& params) {
   params_ = params;
@@ -748,19 +742,16 @@ bool PqCodebook::TrainDeterministic(const float* samples, size_t n, size_t max_i
   }
 
   std::vector<float> sub_buf(valid_n * d_s);
-  const uint64_t base_seed =
-      0x50514B4D45414E53ULL ^ (static_cast<uint64_t>(dim) << 32) ^
-      (static_cast<uint64_t>(m_cnt) << 16) ^ (static_cast<uint64_t>(params_.nbits) << 4) ^
-      (params_.rotate ? 1ULL : 0ULL);
+  const uint64_t base_seed = 0x50514B4D45414E53ULL ^ (static_cast<uint64_t>(dim) << 32) ^
+                             (static_cast<uint64_t>(m_cnt) << 16) ^ (static_cast<uint64_t>(params_.nbits) << 4) ^
+                             (params_.rotate ? 1ULL : 0ULL);
 
   for (size_t m = 0; m < m_cnt; ++m) {
     for (size_t i = 0; i < valid_n; ++i) {
-      std::memcpy(sub_buf.data() + i * d_s, proc.data() + i * dim + m * d_s,
-                  d_s * sizeof(float));
+      std::memcpy(sub_buf.data() + i * d_s, proc.data() + i * dim + m * d_s, d_s * sizeof(float));
     }
     uint64_t sub_seed = base_seed ^ ((m + 1ULL) * 0x9e3779b97f4a7c15ULL);
-    TrainSingleSubspace(sub_buf.data(), valid_n, d_s, k_cnt, max_iters, sub_seed,
-                        centroids_.data() + m * k_cnt * d_s,
+    TrainSingleSubspace(sub_buf.data(), valid_n, d_s, k_cnt, max_iters, sub_seed, centroids_.data() + m * k_cnt * d_s,
                         centroid_norm_sq_.data() + m * k_cnt);
   }
 
@@ -768,8 +759,7 @@ bool PqCodebook::TrainDeterministic(const float* samples, size_t n, size_t max_i
   return true;
 }
 
-void PqCodebook::Encode(const float* vec, uint8_t* out_code,
-                        uint16_t* out_cos_inv_norm) const {
+void PqCodebook::Encode(const float* vec, uint8_t* out_code, uint16_t* out_cos_inv_norm) const {
   const size_t dim = params_.dim;
   const size_t m_cnt = params_.m;
   const size_t d_s = params_.SubDim();
@@ -802,9 +792,7 @@ void PqCodebook::Encode(const float* vec, uint8_t* out_code,
   }
 
   if (out_cos_inv_norm) {
-    *out_cos_inv_norm = (params_.metric == DistanceMetric::kCosine)
-                            ? EncodeCosInvNorm(recon_norm_sq)
-                            : 0;
+    *out_cos_inv_norm = (params_.metric == DistanceMetric::kCosine) ? EncodeCosInvNorm(recon_norm_sq) : 0;
   }
 }
 
@@ -869,28 +857,30 @@ void PqCodebook::BuildPq4QuantizedLut(PqQueryLut& out) const {
 
 namespace {
 
-size_t FillSubspaceLutRow(const float* qsub, const float* cbase, const float* cnorm,
-                          size_t k_cnt, size_t d_s, DistanceMetric metric,
-                          bool need_best, float* row) {
+size_t FillSubspaceLutRow(const float* qsub, const float* cbase, const float* cnorm, size_t k_cnt, size_t d_s,
+                          DistanceMetric metric, bool need_best, float* row) {
   size_t best_k = 0;
   float best_err = std::numeric_limits<float>::max();
   size_t k = 0;
   if (metric == DistanceMetric::kL2) {
     for (; k + 3 < k_cnt; k += 4) {
-      SubL2Four(qsub, cbase + k * d_s, cbase + (k + 1) * d_s,
-                cbase + (k + 2) * d_s, cbase + (k + 3) * d_s, d_s, row + k);
+      SubL2Four(qsub, cbase + k * d_s, cbase + (k + 1) * d_s, cbase + (k + 2) * d_s, cbase + (k + 3) * d_s, d_s,
+                row + k);
     }
     for (; k < k_cnt; ++k) row[k] = L2Distance(qsub, cbase + k * d_s, d_s);
     if (need_best) {
       for (size_t i = 0; i < k_cnt; ++i) {
-        if (row[i] < best_err) { best_err = row[i]; best_k = i; }
+        if (row[i] < best_err) {
+          best_err = row[i];
+          best_k = i;
+        }
       }
     }
     return best_k;
   }
   for (; k + 3 < k_cnt; k += 4) {
-    SubDotFour(qsub, cbase + k * d_s, cbase + (k + 1) * d_s,
-               cbase + (k + 2) * d_s, cbase + (k + 3) * d_s, d_s, row + k);
+    SubDotFour(qsub, cbase + k * d_s, cbase + (k + 1) * d_s, cbase + (k + 2) * d_s, cbase + (k + 3) * d_s, d_s,
+               row + k);
   }
   for (; k < k_cnt; ++k) row[k] = DotProduct(qsub, cbase + k * d_s, d_s);
   if (need_best) {
@@ -911,8 +901,7 @@ size_t FillSubspaceLutRow(const float* qsub, const float* cbase, const float* cn
   return best_k;
 }
 
-bool ReadCodebookHeader(const char* data, size_t len, size_t& pos,
-                        const PqParams& expected, uint8_t& out_trained) {
+bool ReadCodebookHeader(const char* data, size_t len, size_t& pos, const PqParams& expected, uint8_t& out_trained) {
   uint32_t magic = 0, ver = 0, dim = 0, m_cnt = 0;
   uint8_t nbits = 0, metric = 0, rot = 0;
   if (!ReadPod(data, len, pos, magic) || magic != kPqCodebookMagic) return false;
@@ -923,8 +912,7 @@ bool ReadCodebookHeader(const char* data, size_t len, size_t& pos,
   if (!ReadPod(data, len, pos, metric) || metric != static_cast<uint8_t>(expected.metric)) {
     return false;
   }
-  if (!ReadPod(data, len, pos, rot) || (rot != 0 && rot != 1) ||
-      (rot != 0) != expected.rotate) {
+  if (!ReadPod(data, len, pos, rot) || (rot != 0 && rot != 1) || (rot != 0) != expected.rotate) {
     return false;
   }
   return ReadPod(data, len, pos, out_trained) && (out_trained == 0 || out_trained == 1);
@@ -932,8 +920,7 @@ bool ReadCodebookHeader(const char* data, size_t len, size_t& pos,
 
 }  // namespace
 
-void PqCodebook::BuildQueryLut(const float* query, PqQueryLut& out,
-                               uint8_t* optional_encode_out,
+void PqCodebook::BuildQueryLut(const float* query, PqQueryLut& out, uint8_t* optional_encode_out,
                                uint16_t* optional_cos_inv_norm_out) const {
   const size_t dim = params_.dim;
   const size_t m_cnt = params_.m;
@@ -967,10 +954,8 @@ void PqCodebook::BuildQueryLut(const float* query, PqQueryLut& out,
   float recon_norm_sq = 0.0f;
   for (size_t m = 0; m < m_cnt; ++m) {
     const float* cnorm = centroid_norm_sq_.data() + m * k_cnt;
-    size_t best_k = FillSubspaceLutRow(
-        proc + m * d_s, centroids_.data() + m * k_cnt * d_s, cnorm,
-        k_cnt, d_s, params_.metric, optional_encode_out != nullptr,
-        out.lut.data() + m * k_cnt);
+    size_t best_k = FillSubspaceLutRow(proc + m * d_s, centroids_.data() + m * k_cnt * d_s, cnorm, k_cnt, d_s,
+                                       params_.metric, optional_encode_out != nullptr, out.lut.data() + m * k_cnt);
     if (optional_encode_out) {
       SetPqCode(optional_encode_out, m, static_cast<uint8_t>(best_k), params_.nbits);
       if (params_.metric == DistanceMetric::kCosine) recon_norm_sq += cnorm[best_k];
@@ -978,16 +963,13 @@ void PqCodebook::BuildQueryLut(const float* query, PqQueryLut& out,
   }
 
   if (optional_cos_inv_norm_out) {
-    *optional_cos_inv_norm_out = (params_.metric == DistanceMetric::kCosine)
-                                     ? EncodeCosInvNorm(recon_norm_sq)
-                                     : 0;
+    *optional_cos_inv_norm_out = (params_.metric == DistanceMetric::kCosine) ? EncodeCosInvNorm(recon_norm_sq) : 0;
   }
 
   if (params_.nbits == 4) BuildPq4QuantizedLut(out);
 }
 
-float PqCodebook::AdcDistance(const PqQueryLut& lut, const uint8_t* code,
-                              uint16_t cos_inv_norm) const {
+float PqCodebook::AdcDistance(const PqQueryLut& lut, const uint8_t* code, uint16_t cos_inv_norm) const {
   if (lut.metric == DistanceMetric::kCosine && (lut.query_is_zero || cos_inv_norm == 0)) {
     return 1.0f;
   }
@@ -1037,8 +1019,8 @@ float PqCodebook::AdcDistance(const PqQueryLut& lut, const uint8_t* code,
   return sum;
 }
 
-void PqCodebook::AdcDistanceBatch16(const PqQueryLut& lut, const uint8_t* codes_base,
-                                    const uint16_t* cos_inv_norms, float* out_dists) const {
+void PqCodebook::AdcDistanceBatch16(const PqQueryLut& lut, const uint8_t* codes_base, const uint16_t* cos_inv_norms,
+                                    float* out_dists) const {
   const size_t code_bytes = params_.CodeBytes();
   if (lut.nbits == 4 && !lut.qlut.empty()) {
     uint32_t totals[16];
@@ -1049,15 +1031,14 @@ void PqCodebook::AdcDistanceBatch16(const PqQueryLut& lut, const uint8_t* codes_
       AdcPq4Batch16Avx2(lut.qlut.data(), lut.m, code_bytes, codes_base, totals);
     } else {
       for (size_t v = 0; v < 16; ++v) {
-        out_dists[v] = AdcDistanceQuantizedSingle(
-            lut, codes_base + v * code_bytes, cos_inv_norms ? cos_inv_norms[v] : 0);
+        out_dists[v] =
+            AdcDistanceQuantizedSingle(lut, codes_base + v * code_bytes, cos_inv_norms ? cos_inv_norms[v] : 0);
       }
       return;
     }
 #else
     for (size_t v = 0; v < 16; ++v) {
-      out_dists[v] = AdcDistanceQuantizedSingle(
-          lut, codes_base + v * code_bytes, cos_inv_norms ? cos_inv_norms[v] : 0);
+      out_dists[v] = AdcDistanceQuantizedSingle(lut, codes_base + v * code_bytes, cos_inv_norms ? cos_inv_norms[v] : 0);
     }
     return;
 #endif
@@ -1078,13 +1059,11 @@ void PqCodebook::AdcDistanceBatch16(const PqQueryLut& lut, const uint8_t* codes_
   }
 
   for (size_t v = 0; v < 16; ++v) {
-    out_dists[v] = AdcDistance(
-        lut, codes_base + v * code_bytes, cos_inv_norms ? cos_inv_norms[v] : 0);
+    out_dists[v] = AdcDistance(lut, codes_base + v * code_bytes, cos_inv_norms ? cos_inv_norms[v] : 0);
   }
 }
 
-float PqCodebook::AdcDistanceQuantizedSingle(const PqQueryLut& lut, const uint8_t* code,
-                                             uint16_t cos_inv_norm) const {
+float PqCodebook::AdcDistanceQuantizedSingle(const PqQueryLut& lut, const uint8_t* code, uint16_t cos_inv_norm) const {
   if (lut.nbits != 4 || lut.qlut.empty()) {
     return AdcDistance(lut, code, cos_inv_norm);
   }
@@ -1107,8 +1086,8 @@ float PqCodebook::AdcDistanceQuantizedSingle(const PqQueryLut& lut, const uint8_
   return raw;
 }
 
-float PqCodebook::SymmetricDistance(const uint8_t* code_a, uint16_t inv_a,
-                                    const uint8_t* code_b, uint16_t inv_b) const {
+float PqCodebook::SymmetricDistance(const uint8_t* code_a, uint16_t inv_a, const uint8_t* code_b,
+                                    uint16_t inv_b) const {
   if (params_.metric == DistanceMetric::kCosine && (inv_a == 0 || inv_b == 0)) {
     return 1.0f;
   }
@@ -1133,9 +1112,7 @@ float PqCodebook::SymmetricDistance(const uint8_t* code_a, uint16_t inv_a,
 }
 
 size_t PqCodebook::MemoryBytes() const {
-  return centroids_.capacity() * sizeof(float) +
-         centroid_norm_sq_.capacity() * sizeof(float) +
-         rotator_.MemoryBytes();
+  return centroids_.capacity() * sizeof(float) + centroid_norm_sq_.capacity() * sizeof(float) + rotator_.MemoryBytes();
 }
 
 void PqCodebook::Serialize(std::string& out) const {
@@ -1148,8 +1125,7 @@ void PqCodebook::Serialize(std::string& out) const {
   AppendPod<uint8_t>(out, static_cast<uint8_t>(params_.rotate ? 1 : 0));
   AppendPod<uint8_t>(out, static_cast<uint8_t>(trained_ ? 1 : 0));
   if (trained_ && !centroids_.empty()) {
-    out.append(reinterpret_cast<const char*>(centroids_.data()),
-               centroids_.size() * sizeof(float));
+    out.append(reinterpret_cast<const char*>(centroids_.data()), centroids_.size() * sizeof(float));
   }
 }
 
@@ -1220,7 +1196,9 @@ PqTrainOutcome PqCodebook::RunBackgroundTrain(const PqTrainSnapshot& snap, size_
 // PqVectorStorage
 // ============================================================================
 
-PqVectorStorage::PqVectorStorage(const PqParams& params) { Configure(params); }
+PqVectorStorage::PqVectorStorage(const PqParams& params) {
+  Configure(params);
+}
 
 void PqVectorStorage::Configure(const PqParams& params) {
   params_ = params;
@@ -1286,16 +1264,13 @@ void PqVectorStorage::ResizeSlots(size_t new_count) {
   }
 }
 
-void PqVectorStorage::WriteSlot(size_t slot, const float* data,
-                                const uint8_t* precomputed_code,
+void PqVectorStorage::WriteSlot(size_t slot, const float* data, const uint8_t* precomputed_code,
                                 uint16_t precomputed_cos_inv) {
   EnsureSlot(slot);
   if (IsTrained()) {
     const size_t cbytes = params_.CodeBytes();
     uint8_t* dst = codes_.data() + slot * cbytes;
-    uint16_t* inv_ptr = (params_.metric == DistanceMetric::kCosine)
-                            ? (cos_inv_norms_.data() + slot)
-                            : nullptr;
+    uint16_t* inv_ptr = (params_.metric == DistanceMetric::kCosine) ? (cos_inv_norms_.data() + slot) : nullptr;
     if (precomputed_code) {
       std::memcpy(dst, precomputed_code, cbytes);
       if (inv_ptr) *inv_ptr = precomputed_cos_inv;
@@ -1304,8 +1279,7 @@ void PqVectorStorage::WriteSlot(size_t slot, const float* data,
     }
     return;
   }
-  std::memcpy(staging_vectors_.data() + slot * params_.dim, data,
-              params_.dim * sizeof(float));
+  std::memcpy(staging_vectors_.data() + slot * params_.dim, data, params_.dim * sizeof(float));
   slot_write_seq_[slot] = ++write_seq_;
 }
 
@@ -1318,8 +1292,7 @@ void PqVectorStorage::CopySlot(size_t dst_slot, size_t src_slot) {
       cos_inv_norms_[dst_slot] = cos_inv_norms_[src_slot];
     }
   } else {
-    std::memcpy(staging_vectors_.data() + dst_slot * params_.dim,
-                staging_vectors_.data() + src_slot * params_.dim,
+    std::memcpy(staging_vectors_.data() + dst_slot * params_.dim, staging_vectors_.data() + src_slot * params_.dim,
                 params_.dim * sizeof(float));
     slot_write_seq_[dst_slot] = slot_write_seq_[src_slot];
   }
@@ -1346,15 +1319,13 @@ void PqVectorStorage::CopySlotFrom(const PqVectorStorage& src, size_t dst_slot, 
       cos_inv_norms_[dst_slot] = src.cos_inv_norms_[src_slot];
     }
   } else {
-    std::memcpy(staging_vectors_.data() + dst_slot * params_.dim,
-                src.staging_vectors_.data() + src_slot * params_.dim,
+    std::memcpy(staging_vectors_.data() + dst_slot * params_.dim, src.staging_vectors_.data() + src_slot * params_.dim,
                 params_.dim * sizeof(float));
     slot_write_seq_[dst_slot] = src.slot_write_seq_[src_slot];
   }
 }
 
-float PqVectorStorage::DistanceToSlot(const float* query, const PqQueryLut* lut,
-                                      size_t slot) const {
+float PqVectorStorage::DistanceToSlot(const float* query, const PqQueryLut* lut, size_t slot) const {
   if (!IsTrained()) {
     DistFn fn = GetDistanceFunction(params_.metric);
     return fn(query, StagingVector(slot), params_.dim);
@@ -1367,8 +1338,8 @@ float PqVectorStorage::DistanceToSlot(const float* query, const PqQueryLut* lut,
   return codebook_.AdcDistance(tmp, CodeAt(slot), CosInvNormAt(slot));
 }
 
-void PqVectorStorage::DistanceBatch16(const float* query, const PqQueryLut* lut,
-                                      size_t start_slot, float* out_dists) const {
+void PqVectorStorage::DistanceBatch16(const float* query, const PqQueryLut* lut, size_t start_slot,
+                                      float* out_dists) const {
   if (!IsTrained()) {
     DistFn fn = GetDistanceFunction(params_.metric);
     for (size_t v = 0; v < 16; ++v) {
@@ -1376,9 +1347,8 @@ void PqVectorStorage::DistanceBatch16(const float* query, const PqQueryLut* lut,
     }
     return;
   }
-  const uint16_t* inv_ptr = (params_.metric == DistanceMetric::kCosine)
-                                ? (cos_inv_norms_.data() + start_slot)
-                                : nullptr;
+  const uint16_t* inv_ptr =
+      (params_.metric == DistanceMetric::kCosine) ? (cos_inv_norms_.data() + start_slot) : nullptr;
   codebook_.AdcDistanceBatch16(*lut, CodeAt(start_slot), inv_ptr, out_dists);
 }
 
@@ -1387,8 +1357,7 @@ float PqVectorStorage::SymmetricDistanceSlots(size_t slot_a, size_t slot_b) cons
     DistFn fn = GetDistanceFunction(params_.metric);
     return fn(StagingVector(slot_a), StagingVector(slot_b), params_.dim);
   }
-  return codebook_.SymmetricDistance(CodeAt(slot_a), CosInvNormAt(slot_a),
-                                     CodeAt(slot_b), CosInvNormAt(slot_b));
+  return codebook_.SymmetricDistance(CodeAt(slot_a), CosInvNormAt(slot_a), CodeAt(slot_b), CosInvNormAt(slot_b));
 }
 
 void PqVectorStorage::PrefetchSlot(size_t slot) const {
@@ -1404,11 +1373,9 @@ void PqVectorStorage::PrefetchSlot(size_t slot) const {
   }
 }
 
-PqTrainSnapshot PqVectorStorage::BeginAsyncTrain(
-    const std::vector<std::pair<std::string, size_t>>& live_docs) {
+PqTrainSnapshot PqVectorStorage::BeginAsyncTrain(const std::vector<std::pair<std::string, size_t>>& live_docs) {
   std::vector<std::pair<std::string, size_t>> sorted = live_docs;
-  std::sort(sorted.begin(), sorted.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
   if (sorted.size() > params_.train_size) sorted.resize(params_.train_size);
 
   PqTrainSnapshot snap;
@@ -1419,16 +1386,14 @@ PqTrainSnapshot PqVectorStorage::BeginAsyncTrain(
   snap.vectors.resize(sorted.size() * params_.dim);
   for (size_t i = 0; i < sorted.size(); ++i) {
     snap.doc_ids.push_back(sorted[i].first);
-    std::memcpy(snap.vectors.data() + i * params_.dim, StagingVector(sorted[i].second),
-                params_.dim * sizeof(float));
+    std::memcpy(snap.vectors.data() + i * params_.dim, StagingVector(sorted[i].second), params_.dim * sizeof(float));
   }
   state_ = PqState::kTraining;
   return snap;
 }
 
-bool PqVectorStorage::CommitAsyncTrain(
-    const PqTrainOutcome& outcome,
-    const std::vector<std::pair<std::string, size_t>>& live_docs) {
+bool PqVectorStorage::CommitAsyncTrain(const PqTrainOutcome& outcome,
+                                       const std::vector<std::pair<std::string, size_t>>& live_docs) {
   if (outcome.train_epoch != train_epoch_ || state_ != PqState::kTraining) {
     return false;
   }
@@ -1439,8 +1404,7 @@ bool PqVectorStorage::CommitAsyncTrain(
   }
   PqCodebook cb(params_);
   size_t pos = 0;
-  if (!cb.Deserialize(outcome.serialized_codebook.data(),
-                      outcome.serialized_codebook.size(), pos) ||
+  if (!cb.Deserialize(outcome.serialized_codebook.data(), outcome.serialized_codebook.size(), pos) ||
       pos != outcome.serialized_codebook.size() || !cb.IsTrained()) {
     state_ = PqState::kWarmup;
     train_epoch_ = NextPqTrainEpoch();
@@ -1456,9 +1420,7 @@ bool PqVectorStorage::CommitAsyncTrain(
   for (const auto& [doc_id, slot] : live_docs) {
     if (slot >= total_slots) continue;
     uint8_t* dst = new_codes.data() + slot * cbytes;
-    uint16_t* inv_ptr = (params_.metric == DistanceMetric::kCosine)
-                            ? (new_cos_inv.data() + slot)
-                            : nullptr;
+    uint16_t* inv_ptr = (params_.metric == DistanceMetric::kCosine) ? (new_cos_inv.data() + slot) : nullptr;
     const bool untouched = (slot_write_seq_[slot] <= outcome.snapshot_seq);
     auto it = untouched ? outcome.pre_encoded.find(doc_id) : outcome.pre_encoded.end();
     if (it != outcome.pre_encoded.end() && it->second.code.size() == cbytes) {
@@ -1501,12 +1463,9 @@ bool PqVectorStorage::InstallCodebook(const char* data, size_t len) {
 
 size_t PqVectorStorage::MemoryBytes() const {
   if (IsTrained()) {
-    return codebook_.MemoryBytes() +
-           codes_.capacity() * sizeof(uint8_t) +
-           cos_inv_norms_.capacity() * sizeof(uint16_t);
+    return codebook_.MemoryBytes() + codes_.capacity() * sizeof(uint8_t) + cos_inv_norms_.capacity() * sizeof(uint16_t);
   }
-  return codebook_.MemoryBytes() +
-         staging_vectors_.capacity() * sizeof(float) +
+  return codebook_.MemoryBytes() + staging_vectors_.capacity() * sizeof(float) +
          slot_write_seq_.capacity() * sizeof(uint64_t);
 }
 
@@ -1514,8 +1473,7 @@ void PqVectorStorage::SerializeCodebookIfTrained(std::string& out) const {
   if (IsTrained()) codebook_.Serialize(out);
 }
 
-bool PqVectorStorage::DeserializeCodebookIfTrained(const char* data, size_t len,
-                                                   size_t& pos, bool trained) {
+bool PqVectorStorage::DeserializeCodebookIfTrained(const char* data, size_t len, size_t& pos, bool trained) {
   if (!trained) {
     Clear();
     return true;
@@ -1529,8 +1487,7 @@ bool PqVectorStorage::DeserializeCodebookIfTrained(const char* data, size_t len,
 
 size_t PqVectorStorage::SerializedSlotBytes() const {
   if (IsTrained()) {
-    return params_.CodeBytes() +
-           (params_.metric == DistanceMetric::kCosine ? sizeof(uint16_t) : 0);
+    return params_.CodeBytes() + (params_.metric == DistanceMetric::kCosine ? sizeof(uint16_t) : 0);
   }
   return params_.dim * sizeof(float);
 }
@@ -1542,8 +1499,7 @@ void PqVectorStorage::SerializeSlot(size_t slot, std::string& out) const {
       AppendPod<uint16_t>(out, CosInvNormAt(slot));
     }
   } else {
-    out.append(reinterpret_cast<const char*>(StagingVector(slot)),
-               params_.dim * sizeof(float));
+    out.append(reinterpret_cast<const char*>(StagingVector(slot)), params_.dim * sizeof(float));
   }
 }
 

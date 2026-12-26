@@ -55,7 +55,8 @@ inline const char* VectorQuantizationName(VectorQuantization q) {
     case VectorQuantization::kSq8: return "SQ8";
     case VectorQuantization::kBq: return "BQ";
     case VectorQuantization::kRabitq: return "RABITQ";
-    case VectorQuantization::kPq: return "PQ";
+    case VectorQuantization::kPq:
+      return "PQ";
   }
   return "NONE";
 }

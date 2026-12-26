@@ -128,15 +128,11 @@ class VectorIndexBase {
 
   // Product Quantization (PQ) lifecycle hooks (no-op for non-PQ indices).
   virtual bool IsPq() const { return false; }
-  virtual gemini_search::PqState PqTrainingState() const {
-    return gemini_search::PqState::kWarmup;
-  }
+  virtual gemini_search::PqState PqTrainingState() const { return gemini_search::PqState::kWarmup; }
   virtual bool ReadyForPqTrain() const { return false; }
   virtual void SetPqAutoTrainSync(bool /*sync*/) {}
   virtual gemini_search::PqTrainSnapshot BeginAsyncPqTrain() { return {}; }
-  virtual bool CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& /*outcome*/) {
-    return false;
-  }
+  virtual bool CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& /*outcome*/) { return false; }
   virtual bool TrainPqSync() { return false; }
   virtual std::string SerializePqCodebook() const { return {}; }
   virtual bool InstallPqCodebook(const char* /*data*/, size_t /*len*/) { return false; }
@@ -174,19 +170,15 @@ class FlatVectorIndex : public VectorIndexBase {
   void PopRerankSlot(size_t new_size);
   std::vector<std::pair<std::string, size_t>> CollectLiveDocSlots() const;
   std::vector<KnnResult> KnnQueryPq(const float* query, size_t k, size_t oversample) const;
-  std::vector<KnnResult> KnnQueryCoarseRerank(const float* query, size_t k,
-                                              size_t oversample) const;
+  std::vector<KnnResult> KnnQueryCoarseRerank(const float* query, size_t k, size_t oversample) const;
   std::vector<KnnResult> KnnQueryFilteredPq(const float* query, size_t k,
                                             const std::vector<std::string>& candidates) const;
   std::vector<KnnResult> RangeQueryPq(const float* query, float radius) const;
 
  public:
-  FlatVectorIndex(size_t dim, DistanceMetric metric,
-                  VectorQuantization quantization = VectorQuantization::kNone,
-                  VectorRerankType rerank = VectorRerankType::kNone,
-                  size_t bq_oversample = 4,
-                  size_t pq_m = 0, size_t pq_nbits = 8,
-                  size_t pq_train_size = 0, bool pq_rotate = true);
+  FlatVectorIndex(size_t dim, DistanceMetric metric, VectorQuantization quantization = VectorQuantization::kNone,
+                  VectorRerankType rerank = VectorRerankType::kNone, size_t bq_oversample = 4, size_t pq_m = 0,
+                  size_t pq_nbits = 8, size_t pq_train_size = 0, bool pq_rotate = true);
   void Add(const std::string& doc_id, const float* data) override;
   bool Contains(const std::string& doc_id) const override { return id_to_idx_.count(doc_id) != 0; }
   bool Remove(const std::string& doc_id) override;
@@ -208,9 +200,7 @@ class FlatVectorIndex : public VectorIndexBase {
 
   bool IsPq() const override { return quantization_ == VectorQuantization::kPq; }
   gemini_search::PqState PqTrainingState() const override { return pq_storage_.State(); }
-  bool ReadyForPqTrain() const override {
-    return IsPq() && pq_storage_.ReadyToTrain(ids_.size());
-  }
+  bool ReadyForPqTrain() const override { return IsPq() && pq_storage_.ReadyToTrain(ids_.size()); }
   void SetPqAutoTrainSync(bool sync) override { pq_auto_train_sync_ = sync; }
   gemini_search::PqTrainSnapshot BeginAsyncPqTrain() override;
   bool CommitAsyncPqTrain(const gemini_search::PqTrainOutcome& outcome) override;

@@ -80,8 +80,7 @@ bool IsTransientAppError(const std::string& err_msg) {
 }
 
 std::shared_ptr<IndexEntry> BuildIndexEntryFromSnapshot(
-    SchemaIndexSnapshot& snap,
-    std::vector<std::pair<std::string, std::vector<std::string>>>& ddl_to_replicate) {
+    SchemaIndexSnapshot& snap, std::vector<std::pair<std::string, std::vector<std::string>>>& ddl_to_replicate) {
   auto entry = std::make_shared<IndexEntry>();
   entry->generation = NextIndexGeneration();
   entry->spec = std::move(snap.spec);
@@ -92,9 +91,8 @@ std::shared_ptr<IndexEntry> BuildIndexEntryFromSnapshot(
   }
   TouchIndex(*entry);
   ddl_to_replicate.emplace_back("FT.CREATE", BuildFtCreateArgs(entry->spec));
-  ddl_to_replicate.emplace_back(
-      "FT._IDXID", std::vector<std::string>{entry->spec.name,
-                                            std::to_string(entry->spec.instance_id)});
+  ddl_to_replicate.emplace_back("FT._IDXID",
+                                std::vector<std::string>{entry->spec.name, std::to_string(entry->spec.instance_id)});
   for (const auto& [gid, terms] : snap.synonyms) {
     std::vector<std::string> sargs;
     sargs.reserve(2 + terms.size());
@@ -107,11 +105,10 @@ std::shared_ptr<IndexEntry> BuildIndexEntryFromSnapshot(
 }
 
 bool VectorFieldParamsEqual(const VectorFieldParams& va, const VectorFieldParams& vb) {
-  return va.algorithm == vb.algorithm && va.dim == vb.dim && va.metric == vb.metric &&
-         va.m == vb.m && va.ef_construction == vb.ef_construction && va.data_type == vb.data_type &&
-         va.quantization == vb.quantization && va.rerank == vb.rerank &&
-         va.bq_oversample == vb.bq_oversample && va.pq_m == vb.pq_m &&
-         va.pq_nbits == vb.pq_nbits && va.pq_train_size == vb.pq_train_size &&
+  return va.algorithm == vb.algorithm && va.dim == vb.dim && va.metric == vb.metric && va.m == vb.m &&
+         va.ef_construction == vb.ef_construction && va.data_type == vb.data_type &&
+         va.quantization == vb.quantization && va.rerank == vb.rerank && va.bq_oversample == vb.bq_oversample &&
+         va.pq_m == vb.pq_m && va.pq_nbits == vb.pq_nbits && va.pq_train_size == vb.pq_train_size &&
          va.pq_rotate == vb.pq_rotate;
 }
 

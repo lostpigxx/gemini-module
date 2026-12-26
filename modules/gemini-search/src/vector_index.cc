@@ -972,17 +972,13 @@ float Fp16Distance(const float* query, const uint16_t* fp16_vec,
 #endif
 }
 
-FlatVectorIndex::FlatVectorIndex(size_t dim, DistanceMetric metric,
-                                 VectorQuantization quantization,
-                                 VectorRerankType rerank,
-                                 size_t bq_oversample,
-                                 size_t pq_m, size_t pq_nbits,
+FlatVectorIndex::FlatVectorIndex(size_t dim, DistanceMetric metric, VectorQuantization quantization,
+                                 VectorRerankType rerank, size_t bq_oversample, size_t pq_m, size_t pq_nbits,
                                  size_t pq_train_size, bool pq_rotate)
     : dim_(dim),
       metric_(metric),
       quantization_(quantization),
-      rerank_((quantization == VectorQuantization::kBq ||
-               quantization == VectorQuantization::kRabitq ||
+      rerank_((quantization == VectorQuantization::kBq || quantization == VectorQuantization::kRabitq ||
                quantization == VectorQuantization::kPq)
                   ? rerank
                   : VectorRerankType::kNone),
@@ -1002,8 +998,7 @@ FlatVectorIndex::FlatVectorIndex(size_t dim, DistanceMetric metric,
 }
 
 bool FlatVectorIndex::SupportsRerank() const {
-  return quantization_ == VectorQuantization::kBq ||
-         quantization_ == VectorQuantization::kRabitq ||
+  return quantization_ == VectorQuantization::kBq || quantization_ == VectorQuantization::kRabitq ||
          quantization_ == VectorQuantization::kPq;
 }
 
@@ -1029,8 +1024,7 @@ void FlatVectorIndex::StoreRerankSlot(size_t idx, bool is_new, const float* data
 
 void FlatVectorIndex::MoveRerankSlot(size_t dst, size_t src) {
   if (rerank_ == VectorRerankType::kFp16) {
-    std::memcpy(fp16_data_.data() + dst * dim_, fp16_data_.data() + src * dim_,
-                dim_ * sizeof(uint16_t));
+    std::memcpy(fp16_data_.data() + dst * dim_, fp16_data_.data() + src * dim_, dim_ * sizeof(uint16_t));
   } else if (rerank_ == VectorRerankType::kSq8) {
     std::memcpy(sq8_data_.data() + dst * dim_, sq8_data_.data() + src * dim_, dim_);
     sq8_meta_[dst] = sq8_meta_[src];
@@ -1081,12 +1075,10 @@ void FlatVectorIndex::MoveSlotPayload(size_t dst, size_t src) {
     std::memcpy(sq8_data_.data() + dst * dim_, sq8_data_.data() + src * dim_, dim_);
     sq8_meta_[dst] = sq8_meta_[src];
   } else if (quantization_ == VectorQuantization::kBq) {
-    std::memcpy(bq_data_.data() + dst * bq_words_, bq_data_.data() + src * bq_words_,
-                bq_words_ * sizeof(uint64_t));
+    std::memcpy(bq_data_.data() + dst * bq_words_, bq_data_.data() + src * bq_words_, bq_words_ * sizeof(uint64_t));
     MoveRerankSlot(dst, src);
   } else if (quantization_ == VectorQuantization::kRabitq) {
-    std::memcpy(rabitq_data_.data() + dst * rabitq_words_,
-                rabitq_data_.data() + src * rabitq_words_,
+    std::memcpy(rabitq_data_.data() + dst * rabitq_words_, rabitq_data_.data() + src * rabitq_words_,
                 rabitq_words_ * sizeof(uint64_t));
     rabitq_meta_[dst] = rabitq_meta_[src];
     MoveRerankSlot(dst, src);
@@ -1217,8 +1209,7 @@ bool FlatVectorIndex::Remove(const std::string& doc_id) {
   return true;
 }
 
-std::vector<KnnResult> FlatVectorIndex::KnnQueryPq(const float* query, size_t k,
-                                                   size_t oversample) const {
+std::vector<KnnResult> FlatVectorIndex::KnnQueryPq(const float* query, size_t k, size_t oversample) const {
   const size_t total = ids_.size();
   if (total == 0 || k == 0) return {};
 
@@ -1243,18 +1234,16 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryPq(const float* query, size_t k,
   }
   for (; idx < total; ++idx) {
     if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
-    float d = use_pq4_fastscan
-                  ? pq_storage_.Codebook().AdcDistanceQuantizedSingle(
-                        *lut_ptr, pq_storage_.CodeAt(idx), pq_storage_.CosInvNormAt(idx))
-                  : pq_storage_.DistanceToSlot(query, lut_ptr, idx);
+    float d = use_pq4_fastscan ? pq_storage_.Codebook().AdcDistanceQuantizedSingle(*lut_ptr, pq_storage_.CodeAt(idx),
+                                                                                   pq_storage_.CosInvNormAt(idx))
+                               : pq_storage_.DistanceToSlot(query, lut_ptr, idx);
     scored.emplace_back(d, idx);
   }
 
   if (ShouldRerankNow()) {
     const size_t os = (oversample > 0) ? oversample : bq_oversample_;
     const size_t cand_k = std::min(total, std::max(k, k * os));
-    std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(cand_k),
-                      scored.end(),
+    std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(cand_k), scored.end(),
                       [](const auto& a, const auto& b) { return a.first < b.first; });
     std::vector<KnnResult> reranked;
     reranked.reserve(cand_k);
@@ -1263,16 +1252,14 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryPq(const float* query, size_t k,
       reranked.push_back({ids_[slot], RerankDistanceAt(query, slot)});
     }
     const size_t n = std::min(k, reranked.size());
-    std::partial_sort(reranked.begin(), reranked.begin() + static_cast<ptrdiff_t>(n),
-                      reranked.end(),
+    std::partial_sort(reranked.begin(), reranked.begin() + static_cast<ptrdiff_t>(n), reranked.end(),
                       [](const KnnResult& a, const KnnResult& b) { return a.score < b.score; });
     reranked.resize(n);
     return reranked;
   }
 
   const size_t n = std::min(k, scored.size());
-  std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(n),
-                    scored.end(),
+  std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(n), scored.end(),
                     [](const auto& a, const auto& b) { return a.first < b.first; });
   std::vector<KnnResult> results;
   results.reserve(n);
@@ -1282,8 +1269,8 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryPq(const float* query, size_t k,
   return results;
 }
 
-std::vector<KnnResult> FlatVectorIndex::KnnQueryFilteredPq(
-    const float* query, size_t k, const std::vector<std::string>& candidates) const {
+std::vector<KnnResult> FlatVectorIndex::KnnQueryFilteredPq(const float* query, size_t k,
+                                                           const std::vector<std::string>& candidates) const {
   gemini_search::PqQueryLut lut;
   const gemini_search::PqQueryLut* lut_ptr = nullptr;
   const bool rerank_now = ShouldRerankNow();
@@ -1296,13 +1283,11 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryFilteredPq(
   for (const auto& doc_id : candidates) {
     auto it = id_to_idx_.find(doc_id);
     if (it == id_to_idx_.end()) continue;
-    float d = rerank_now ? RerankDistanceAt(query, it->second)
-                         : pq_storage_.DistanceToSlot(query, lut_ptr, it->second);
+    float d = rerank_now ? RerankDistanceAt(query, it->second) : pq_storage_.DistanceToSlot(query, lut_ptr, it->second);
     results.push_back({doc_id, d});
   }
   const size_t n = std::min(k, results.size());
-  std::partial_sort(results.begin(), results.begin() + static_cast<ptrdiff_t>(n),
-                    results.end(),
+  std::partial_sort(results.begin(), results.begin() + static_cast<ptrdiff_t>(n), results.end(),
                     [](const KnnResult& a, const KnnResult& b) { return a.score < b.score; });
   results.resize(n);
   return results;
@@ -1321,11 +1306,10 @@ std::vector<KnnResult> FlatVectorIndex::RangeQueryPq(const float* query, float r
     float score = pq_storage_.DistanceToSlot(query, lut_ptr, idx);
     if (score <= radius) results.push_back({ids_[idx], score});
   }
-  std::sort(results.begin(), results.end(),
-            [](const KnnResult& a, const KnnResult& b) {
-              if (a.score != b.score) return a.score < b.score;
-              return a.doc_id < b.doc_id;
-            });
+  std::sort(results.begin(), results.end(), [](const KnnResult& a, const KnnResult& b) {
+    if (a.score != b.score) return a.score < b.score;
+    return a.doc_id < b.doc_id;
+  });
   return results;
 }
 
@@ -1334,8 +1318,7 @@ std::vector<KnnResult> FlatVectorIndex::KnnQuery(const float* query,
   return KnnQueryEf(query, k, 0, 0);
 }
 
-std::vector<KnnResult> FlatVectorIndex::KnnQueryCoarseRerank(
-    const float* query, size_t k, size_t oversample) const {
+std::vector<KnnResult> FlatVectorIndex::KnnQueryCoarseRerank(const float* query, size_t k, size_t oversample) const {
   const size_t total = ids_.size();
   std::vector<std::pair<float, size_t>> coarse;
   coarse.reserve(total);
@@ -1344,26 +1327,20 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryCoarseRerank(
     PrepareRabitqQuery(query, dim_, rq);
     for (size_t idx = 0; idx < total; idx++) {
       if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
-      coarse.emplace_back(
-          RabitqDistance(rq, rabitq_data_.data() + idx * rabitq_words_,
-                         rabitq_meta_[idx], metric_),
-          idx);
+      coarse.emplace_back(RabitqDistance(rq, rabitq_data_.data() + idx * rabitq_words_, rabitq_meta_[idx], metric_),
+                          idx);
     }
   } else {
     std::vector<uint64_t> qbq(bq_words_);
     QuantizeBq(query, dim_, qbq.data());
     for (size_t idx = 0; idx < total; idx++) {
       if ((idx & 1023) == 1023 && gemini_search::IsQueryTimedOut()) return {};
-      coarse.emplace_back(
-          BqHammingDistance(qbq.data(), bq_data_.data() + idx * bq_words_, dim_),
-          idx);
+      coarse.emplace_back(BqHammingDistance(qbq.data(), bq_data_.data() + idx * bq_words_, dim_), idx);
     }
   }
   size_t os = (oversample > 0) ? oversample : bq_oversample_;
   size_t cand_k = std::min(total, std::max(k, k * os));
-  std::partial_sort(coarse.begin(),
-                    coarse.begin() + static_cast<ptrdiff_t>(cand_k),
-                    coarse.end(),
+  std::partial_sort(coarse.begin(), coarse.begin() + static_cast<ptrdiff_t>(cand_k), coarse.end(),
                     [](const auto& a, const auto& b) { return a.first < b.first; });
 
   std::vector<KnnResult> reranked;
@@ -1373,12 +1350,8 @@ std::vector<KnnResult> FlatVectorIndex::KnnQueryCoarseRerank(
     reranked.push_back({ids_[idx], RerankDistanceAt(query, idx)});
   }
   size_t n = std::min(k, reranked.size());
-  std::partial_sort(reranked.begin(),
-                    reranked.begin() + static_cast<ptrdiff_t>(n),
-                    reranked.end(),
-                    [](const KnnResult& a, const KnnResult& b) {
-                      return a.score < b.score;
-                    });
+  std::partial_sort(reranked.begin(), reranked.begin() + static_cast<ptrdiff_t>(n), reranked.end(),
+                    [](const KnnResult& a, const KnnResult& b) { return a.score < b.score; });
   reranked.resize(n);
   return reranked;
 }
@@ -1537,12 +1510,9 @@ size_t FlatVectorIndex::Size() const { return ids_.size(); }
 size_t FlatVectorIndex::Dim() const { return dim_; }
 DistanceMetric FlatVectorIndex::Metric() const { return metric_; }
 size_t FlatVectorIndex::MemoryBytes() const {
-  size_t bytes = data_.capacity() * sizeof(float) +
-                 sq8_data_.capacity() * sizeof(uint8_t) +
-                 sq8_meta_.capacity() * sizeof(Sq8Meta) +
-                 fp16_data_.capacity() * sizeof(uint16_t) +
-                 bq_data_.capacity() * sizeof(uint64_t) +
-                 rabitq_data_.capacity() * sizeof(uint64_t) +
+  size_t bytes = data_.capacity() * sizeof(float) + sq8_data_.capacity() * sizeof(uint8_t) +
+                 sq8_meta_.capacity() * sizeof(Sq8Meta) + fp16_data_.capacity() * sizeof(uint16_t) +
+                 bq_data_.capacity() * sizeof(uint64_t) + rabitq_data_.capacity() * sizeof(uint64_t) +
                  rabitq_meta_.capacity() * sizeof(RabitqMeta);
   if (quantization_ == VectorQuantization::kPq) {
     bytes += pq_storage_.MemoryBytes();
@@ -1617,18 +1587,13 @@ VectorIndexBase& VectorFieldIndices::GetOrCreate(
 
   std::unique_ptr<VectorIndexBase> idx;
   if (params.algorithm == VectorAlgorithm::kHnsw) {
-    idx = std::make_unique<HnswIndex>(params.dim, params.metric,
-                                      params.m, params.ef_construction,
-                                      params.quantization,
-                                      params.rerank, params.bq_oversample,
-                                      params.pq_m, params.pq_nbits,
+    idx = std::make_unique<HnswIndex>(params.dim, params.metric, params.m, params.ef_construction, params.quantization,
+                                      params.rerank, params.bq_oversample, params.pq_m, params.pq_nbits,
                                       params.pq_train_size, params.pq_rotate);
   } else {
-    idx = std::make_unique<FlatVectorIndex>(params.dim, params.metric,
-                                            params.quantization,
-                                            params.rerank, params.bq_oversample,
-                                            params.pq_m, params.pq_nbits,
-                                            params.pq_train_size, params.pq_rotate);
+    idx = std::make_unique<FlatVectorIndex>(params.dim, params.metric, params.quantization, params.rerank,
+                                            params.bq_oversample, params.pq_m, params.pq_nbits, params.pq_train_size,
+                                            params.pq_rotate);
   }
   auto [new_it, inserted] = field_indices_.emplace(field_name, std::move(idx));
   return *new_it->second;
