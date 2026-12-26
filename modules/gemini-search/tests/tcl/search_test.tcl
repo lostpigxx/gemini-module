@@ -3176,6 +3176,23 @@ test_assert "FT.DROPINDEX DD deletes underlying indexed keys" {
   }
 }
 
+# Compare document IDs for default field replies and scored, content-free replies.
+proc assert_filter_hits {index options expected} {
+  foreach mode {{} {WITHSCORES NOCONTENT}} {
+    set hits [r FT.SEARCH $index "*" {*}$options {*}$mode]
+    set ids {}
+    foreach {id value} [lrange $hits 1 end] {
+      if {[llength $mode] && ![string is double -strict $value]} {
+        error "$options $mode invalid score for $id: $value"
+      }
+      lappend ids $id
+    }
+    if {[lindex $hits 0] != [llength $expected] || [lsort $ids] ne $expected} {
+      error "$options $mode expected $expected, got $hits"
+    }
+  }
+}
+
 test_assert "FT.SEARCH FILTER numeric option filters with inclusive/exclusive bounds" {
   r FT.CREATE p33flt SCHEMA cat TAG price NUMERIC
   r FT.ADD p33flt d1 FIELDS cat a price 10
@@ -3191,18 +3208,19 @@ test_assert "FT.SEARCH FILTER numeric option filters with inclusive/exclusive bo
         10   (100 {d1 d2}
         (10  (100 {d2}
       } {
-        set hits [r FT.SEARCH p33flt "*" FILTER price $lo $hi]
-        set ids {}
-        foreach {id fields} [lrange $hits 1 end] { lappend ids $id }
-        if {[lindex $hits 0] != [llength $expected] || [lsort $ids] ne $expected} {
-          error "ASYNC_MIN_DOCS=$threshold FILTER price $lo $hi expected $expected, got $hits"
-        }
+        assert_filter_hits p33flt [list FILTER price $lo $hi] $expected
+      }
+      assert_filter_hits p33flt {FILTER price 11 49} {}
+      assert_filter_hits p33flt {FILTER price 10 50 FILTER price 50 100} {d2}
+      if {![catch {r FT.SEARCH p33flt "*" FILTER cat 0 1} err] ||
+          ![string match "*FILTER field is not a NUMERIC field*" $err]} {
+        error "Expected non-numeric FILTER error, got $err"
       }
     }
   } msg]
   r FT.CONFIG SET ASYNC_MIN_DOCS $saved
   r FT.DROPINDEX p33flt
-  if {$failed} { error $msg }
+  if {$failed} { error "ASYNC_MIN_DOCS=$threshold $msg" }
 }
 
 # ============================================================

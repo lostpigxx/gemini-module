@@ -1071,6 +1071,31 @@ static bool ParseSearchOptions(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, 
   return true;
 }
 
+// Apply numeric FILTERs in order to caller-owned non-KNN results. Entry and options
+// are borrowed. On error, discard results as earlier filters may have run.
+template <typename Options>
+static const char* ApplyNumericFilters(const IndexEntry& entry, const Options& opts, std::vector<std::string>& ids,
+                                       std::vector<ScoredResult>& scores) {
+  for (const auto& nf : opts.numeric_filters) {
+    const auto* field = entry.spec.FindField(nf.field);
+    if (!field || field->type != FieldType::kNumeric) return "ERR FILTER field is not a NUMERIC field";
+    const auto* index = entry.numeric_indices.Get(nf.field);
+    if (!index) {
+      scores.clear();
+      ids.clear();
+      break;
+    }
+    auto hits = index->RangeQuery(nf.min, nf.min_exclusive, nf.max, nf.max_exclusive);
+    std::unordered_set<std::string> allowed(hits.begin(), hits.end());
+    if (opts.withscores) {
+      std::erase_if(scores, [&](const ScoredResult& hit) { return !allowed.contains(hit.doc_id); });
+    } else {
+      std::erase_if(ids, [&](const std::string& id) { return !allowed.contains(id); });
+    }
+  }
+  return nullptr;
+}
+
 static bool CanSliceSearch(const SearchOptions& opts) {
   return !opts.has_sortby && !opts.has_inkeys && opts.numeric_filters.empty() && !opts.has_geofilter &&
          opts.has_limit && opts.limit_offset >= 0 && opts.limit_count >= 0;
@@ -1887,36 +1912,8 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
                   }
                 }
                 if (sctx->error.empty()) {
-                  for (const auto& nf : opts.numeric_filters) {
-                    const auto* nf_spec = e.spec.FindField(nf.field);
-                    if (!nf_spec || nf_spec->type != FieldType::kNumeric) {
-                      sctx->error = "ERR FILTER field is not a NUMERIC field";
-                      break;
-                    }
-                    const auto* nidx = e.numeric_indices.Get(nf.field);
-                    if (!nidx) {
-                      scored_results.clear();
-                      result_ids.clear();
-                      break;
-                    }
-                    auto hits = nidx->RangeQuery(nf.min, nf.min_exclusive, nf.max,
-                                                 nf.max_exclusive);
-                    std::unordered_set<std::string> hit_set(hits.begin(), hits.end());
-                    if (opts.withscores) {
-                      scored_results.erase(
-                          std::remove_if(scored_results.begin(), scored_results.end(),
-                                         [&](const ScoredResult& r) {
-                                           return hit_set.find(r.doc_id) == hit_set.end();
-                                         }),
-                          scored_results.end());
-                    } else {
-                      result_ids.erase(
-                          std::remove_if(result_ids.begin(), result_ids.end(),
-                                         [&](const std::string& id) {
-                                           return hit_set.find(id) == hit_set.end();
-                                         }),
-                          result_ids.end());
-                    }
+                  if (const char* error = ApplyNumericFilters(e, opts, result_ids, scored_results)) {
+                    sctx->error = error;
                   }
                 }
                 if (sctx->error.empty() && opts.has_geofilter) {
@@ -2182,30 +2179,8 @@ int FtSearchCommand(ValkeyModuleCtx* ctx, ValkeyModuleString** argv,
   }
 
   // FILTER numeric options
-  for (const auto& nf : opts.numeric_filters) {
-    const auto* nf_spec = entry.spec.FindField(nf.field);
-    if (!nf_spec || nf_spec->type != FieldType::kNumeric) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR FILTER field is not a NUMERIC field");
-    }
-    const auto* nidx = entry.numeric_indices.Get(nf.field);
-    if (!nidx) {
-      scored_results.clear();
-      result_ids.clear();
-      break;
-    }
-    auto hits = nidx->RangeQuery(nf.min, nf.min_exclusive, nf.max, nf.max_exclusive);
-    std::unordered_set<std::string> hit_set(hits.begin(), hits.end());
-    if (opts.withscores) {
-      scored_results.erase(
-          std::remove_if(scored_results.begin(), scored_results.end(),
-                         [&](const ScoredResult& r) { return hit_set.find(r.doc_id) == hit_set.end(); }),
-          scored_results.end());
-    } else {
-      result_ids.erase(
-          std::remove_if(result_ids.begin(), result_ids.end(),
-                         [&](const std::string& id) { return hit_set.find(id) == hit_set.end(); }),
-          result_ids.end());
-    }
+  if (const char* error = ApplyNumericFilters(entry, opts, result_ids, scored_results)) {
+    return ValkeyModule_ReplyWithError(ctx, error);
   }
 
   // GEOFILTER (legacy option)
@@ -2606,34 +2581,10 @@ static gemini_search::RpcSearchPhase1Response ExecuteParsedSearchPhase1(
   }
 
   // FILTER numeric options
-  for (const auto& nf : req.numeric_filters) {
-    const auto* nf_spec = entry.spec.FindField(nf.field);
-    if (!nf_spec || nf_spec->type != FieldType::kNumeric) {
-      resp.ok = false;
-      resp.error_msg = "ERR FILTER field is not a NUMERIC field";
-      return resp;
-    }
-    const auto* nidx = entry.numeric_indices.Get(nf.field);
-    if (!nidx) {
-      scored_results.clear();
-      result_ids.clear();
-      break;
-    }
-    auto hits = nidx->RangeQuery(nf.min, nf.min_exclusive, nf.max, nf.max_exclusive);
-    std::unordered_set<std::string> hit_set(hits.begin(), hits.end());
-    if (req.withscores) {
-      scored_results.erase(std::remove_if(scored_results.begin(), scored_results.end(),
-                                          [&](const ScoredResult& r) {
-                                            return hit_set.find(r.doc_id) == hit_set.end();
-                                          }),
-                           scored_results.end());
-    } else {
-      result_ids.erase(std::remove_if(result_ids.begin(), result_ids.end(),
-                                      [&](const std::string& id) {
-                                        return hit_set.find(id) == hit_set.end();
-                                      }),
-                       result_ids.end());
-    }
+  if (const char* error = ApplyNumericFilters(entry, req, result_ids, scored_results)) {
+    resp.ok = false;
+    resp.error_msg = error;
+    return resp;
   }
 
   // GEOFILTER option

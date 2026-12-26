@@ -986,6 +986,13 @@ def test_search_cluster_phase68_golden_parity(
         assert_exact_parity("json_return_alias", ["FT.SEARCH", "p68_json", "*", "SORTBY", "price", "DESC", "RETURN", "4", "title", "AS", "heading", "price", "LIMIT", "10", "10"], 1)
         q_idx += 4
 
+        assert_exact_parity("scored_numeric_intersection", [
+            "FT.SEARCH", "p68_hash", "*", "WITHSCORES", "NOCONTENT",
+            "FILTER", "price", "(100", "500", "FILTER", "price", "200", "(400",
+            "SORTBY", "sku", "ASC", "LIMIT", "0", "20",
+        ], 2)
+        q_idx += 1
+
         # (25-32) Vector KNN (FLAT, HNSW FP32, SQ8, BQ+Rerank, 768d HNSW, Filtered HNSW, KNN LIMIT 0 0, VECTOR_RANGE)
         qv42 = saved_v128[42]
         qv777 = saved_v128[777]
