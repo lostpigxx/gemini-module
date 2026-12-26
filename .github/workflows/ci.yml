@@ -48,14 +48,14 @@ jobs:
             python3 ci/maintainability.py --base "$BASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
-  # ── Linux Valkey 9.1.1 (GCC 14): C++ GTest (Normal + ASan + TSan + Hardening) ───
+  # ── Linux Valkey 9.1.5 (GCC 14): C++ GTest (Normal + ASan + TSan + Hardening) ───
   linux-valkey9-gtest:
     env:
       CCACHE_MAXSIZE: 2G
-    name: Linux (Valkey 9.1.1 / GCC 14, GTest Normal + ASan + TSan + Hardening)
+    name: Linux (Valkey 9.1.5 / GCC 14, GTest Normal + ASan + TSan + Hardening)
     runs-on: ubuntu-22.04
     container:
-      image: valkey/valkey:9.1.1
+      image: valkey/valkey:9.1.5
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -121,8 +121,8 @@ jobs:
           docker run --rm --platform linux/arm64 \
             -v "$PWD/ci:/work/ci:ro" -v "$PWD/build:/work/build:ro" -w /work \
             -e CI_MODE=smoke -e SKIP_BUILD=1 -e JOB_TIMEOUT_SEC=120 \
-            -e EXPECTED_SERVER="Valkey server v=9.1.1 " \
-            --entrypoint bash valkey/valkey:9.1.1 -ec '
+            -e EXPECTED_SERVER="Valkey server v=9.1.5 " \
+            --entrypoint bash valkey/valkey:9.1.5 -ec '
               test "$(uname -m)" = aarch64
               apt-get update
               apt-get install -y --no-install-recommends python3-redis tcl procps openssl libstdc++6 libzstd1 zlib1g
@@ -203,12 +203,12 @@ jobs:
           bash ci/run_fuzzers.sh
           ccache --show-stats
 
-  # ── Linux Valkey 9.1.1: Integration, RedisBloom Compat, Cluster, Chaos & Soak ──
+  # ── Linux Valkey 9.1.5: Integration, RedisBloom Compat, Cluster, Chaos & Soak ──
   linux-valkey9-runtime:
-    name: Linux (Valkey 9.1.1, Integration / Compat / Cluster / Chaos / Soak)
+    name: Linux (Valkey 9.1.5, Integration / Compat / Cluster / Chaos / Soak)
     runs-on: ubuntu-22.04
     container:
-      image: valkey/valkey:9.1.1
+      image: valkey/valkey:9.1.5
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -244,15 +244,15 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-valkey-9.1.1-modules-${{ github.sha }}
+          key: ccache-valkey-9.1.5-modules-${{ github.sha }}
           restore-keys: |
-            ccache-valkey-9.1.1-modules-
+            ccache-valkey-9.1.5-modules-
 
-      - name: Run Integration, RedisBloom Compat, Cluster, Chaos & Soak on Valkey 9.1.1
+      - name: Run Integration, RedisBloom Compat, Cluster, Chaos & Soak on Valkey 9.1.5
         env:
           CI_MODE: integration-and-soak
           SKIP_SOAK_ON_FAILURE: ${{ github.event_name == 'pull_request' && '1' || '0' }}
-          EXPECTED_SERVER: "Valkey server v=9.1.1 "
+          EXPECTED_SERVER: "Valkey server v=9.1.5 "
           REQUIRE_REDISBLOOM: "1"
           SOAK_DURATION_SEC: "30"
           JSON_SOAK_DURATION_SEC: "30"
@@ -266,12 +266,12 @@ jobs:
           bash ci/run_tests.sh
           ccache --show-stats
 
-  # ── Linux Valkey 9.1.1: Rust gemini-crdt-syncer Unit / E2E / Ops / Soak / MQ ──
+  # ── Linux Valkey 9.1.5: Rust gemini-crdt-syncer Unit / E2E / Ops / Soak / MQ ──
   linux-crdt-syncer:
-    name: Linux (Valkey 9.1.1, Rust gemini-crdt-syncer)
+    name: Linux (Valkey 9.1.5, Rust gemini-crdt-syncer)
     runs-on: ubuntu-22.04
     container:
-      image: valkey/valkey:9.1.1
+      image: valkey/valkey:9.1.5
     services:
       nats:
         image: nats:2-alpine
@@ -330,7 +330,7 @@ jobs:
           cargo test --locked --features full
           cargo build --release --locked --features full
 
-      - name: Run Valkey 9.1.1 E2E, ops, failure regressions, 3-site soak, and NATS chaos tests
+      - name: Run Valkey 9.1.5 E2E, ops, failure regressions, 3-site soak, and NATS chaos tests
         run: |
           BIN="$PWD/tools/crdt-syncer/target/release/gemini-crdt-syncer"
           python3 tools/crdt-syncer/tests/e2e_test.py \

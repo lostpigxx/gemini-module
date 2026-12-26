@@ -13,6 +13,7 @@ Verifies:
      SynonymMap, GeoIndex, GeoShapeIndex, AggCursor) are tracked in Redis
      used_memory via RedisModule_Alloc, and FT.SYNUPDATE / FT.ALIASADD /
      FT.ALIASUPDATE / FT.AGGREGATE WITHCURSOR honor maxmemory noeviction OOM.
+  4. Async INKEYS pipelines drain every queued reply, including a request split across reads.
 """
 
 import os
@@ -26,7 +27,7 @@ import time
 
 import redis
 
-from cluster_servers import node_client, start_node, stop_node, stop_nodes
+from cluster_servers import node_client, start_node, stop_node, stop_nodes, verify_connection
 from persistence import RedisPersistence, bgsave, rewrite_aof, wait_persistence
 
 
@@ -49,6 +50,94 @@ def start_redis(port: int, search_so: str, workdir: str, extra_args=None) -> sub
     if extra_args:
         cmd.extend(extra_args)
     return start_node(cmd, port, workdir)
+
+
+def wait_for_blocked_input(admin, client_id, pending_bytes):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        for client in admin.client_list():
+            if int(client["id"]) == client_id and "b" in client["flags"] and int(client["qbuf"]) >= pending_bytes:
+                return
+        time.sleep(0.005)
+    raise AssertionError(f"client {client_id} did not buffer {pending_bytes} bytes while blocked")
+
+
+def send_split_pipeline(conn, admin, queries):
+    # Stop the parser at a known boundary. The first read queues a partial
+    # search. Its remaining bytes must be buffered before the client resumes.
+    conn.send_command("CLIENT", "ID")
+    client_id = conn.read_response()
+    payload = b"".join(conn.pack_commands(queries))
+    # Split the middle command inside its final bulk argument.
+    split = len(b"".join(conn.pack_commands(queries[:len(queries) // 2]))) - 3
+    gate = b"".join(conn.pack_command("BLPOP", "resume", 10))
+    conn.send_packed_command([gate + payload[:split]])
+    wait_for_blocked_input(admin, client_id, 0)
+    conn.send_packed_command([payload[split:]])
+    wait_for_blocked_input(admin, client_id, len(payload) - split)
+    admin.lpush("resume", "ok")
+    released = conn.read_response()
+    assert released == ["resume", "ok"], released
+
+
+def check_inkeys_batch(conn, admin, queries, expected, *, asynchronous, split=False):
+    admin.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", int(asynchronous))
+    submitted = admin.info("GeminiSearch")["GeminiSearch_executor_submitted"]
+    if split:
+        send_split_pipeline(conn, admin, queries)
+    else:
+        conn.send_packed_command(conn.pack_commands(queries))
+
+    # Never write a PING or retry while draining. Extra input can mask a stall.
+    for i, ids in enumerate(expected):
+        try:
+            reply = conn.read_response()
+        except redis.TimeoutError as exc:
+            raise AssertionError(f"INKEYS stalled after {i}/{len(queries)} replies, split={split}") from exc
+        if isinstance(reply, dict):
+            reply = [reply["total_results"], *(row["id"] for row in reply["results"])]
+        assert reply == [64, *ids], (i, reply)
+    delta = admin.info("GeminiSearch")["GeminiSearch_executor_submitted"] - submitted
+    assert delta == (len(queries) if asynchronous else 0), f"unexpected async submissions: {delta}"
+
+
+def run_inkeys_protocol(port, protocol, admin, queries, expected):
+    conn = redis.Connection(host="127.0.0.1", port=port, protocol=protocol,
+                            decode_responses=True, socket_timeout=5)
+    try:
+        conn.connect()
+        verify_connection(conn)
+        check_inkeys_batch(conn, admin, queries, expected, asynchronous=False)
+        check_inkeys_batch(conn, admin, queries, expected, asynchronous=True)
+        check_inkeys_batch(conn, admin, queries, expected, asynchronous=True, split=True)
+    finally:
+        conn.disconnect()
+
+
+def test_async_inkeys_pipeline(search_so: str, workdir: str) -> None:
+    port = find_free_port()
+    proc = start_redis(port, search_so, os.path.join(workdir, "inkeys"), ["--save", ""])
+    try:
+        with node_client(host="127.0.0.1", port=port, decode_responses=True, socket_timeout=5) as admin:
+            admin.execute_command("FT.CREATE", "idx", "SCHEMA", "kind", "TAG")
+            with admin.pipeline(transaction=False) as pipe:
+                for i in range(2000):
+                    pipe.execute_command("FT.ADD", "idx", f"d{i}", "FIELDS", "kind", "x")
+                pipe.execute()
+            # Vary the first ID so a repeated or out-of-order response fails.
+            keys = [[f"d{560 + i + k}" for k in range(64)] for i in range(36)]
+            queries = [("FT.SEARCH", "idx", "*", "INKEYS", 64, *ids, "NOCONTENT", "LIMIT", 0, 10)
+                       for ids in keys]
+            expected = [ids[:10] for ids in keys]
+            saved = admin.execute_command("FT.CONFIG", "GET", "ASYNC_MIN_DOCS")[0][1]
+            try:
+                for protocol in (2, 3):
+                    run_inkeys_protocol(port, protocol, admin, queries, expected)
+            finally:
+                admin.execute_command("FT.CONFIG", "SET", "ASYNC_MIN_DOCS", saved)
+        print("  PASS: FT.SEARCH INKEYS pipelines, 36 replies with 64 keys each (RESP2 and RESP3)")
+    finally:
+        stop_node(proc)
 
 
 def async_during_save(client):
@@ -406,6 +495,7 @@ def main() -> int:
     bloom_so = os.path.abspath(sys.argv[2]) if len(sys.argv) >= 3 else None
     workdir = tempfile.mkdtemp(prefix="gemini_p0_reg_")
     try:
+        test_async_inkeys_pipeline(search_so, workdir)
         test_p0_1_fork_deadlock(search_so, workdir)
         test_p0_2_aof_rewrite_preamble(search_so, workdir)
         test_p0_3_memory_tracking_and_oom(search_so, workdir)

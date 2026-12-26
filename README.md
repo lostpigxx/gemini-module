@@ -2,7 +2,7 @@
 
 > **Status: Early Iteration / Unstable (No Releases Planned Yet)** — The repository is under active early-stage iteration on `main`. Commands, configuration keys, and internal RDB/AOF/AUX/RPC binary formats may change incompatibly between commits without legacy upgrade shims. Always run the same commit build across all nodes in a replication or cluster deployment.
 >
-> **Target: Valkey 9.1+** (`9.1.1+`) · C++20 · [Changelog](CHANGELOG.md) · *(Need Redis 7 support? See archive branch `archive/redis7-valkey9`)*
+> **Target: Valkey 9.1+** (use **9.1.2+** for [asynchronous Search pipelines](modules/gemini-search/README.md#async-search-pipelines), CI uses 9.1.5) · C++20 · [Changelog](CHANGELOG.md) · *(Need Redis 7 support? See archive branch `archive/redis7-valkey9`)*
 
 A collection of nine native **Valkey 9.1+** modules built from scratch in C++20: probabilistic data structures (`gemini-bloom`), a SIMD-accelerated JSON engine (`gemini-json`), a clean-room full-text, vector, and hybrid search engine with native Cluster support (`gemini-search`), a 64-bit Adaptive Roaring Bitmap engine (`gemini-bitmap`), a Gorilla-compressed Time Series engine (`gemini-timeseries`), a Bi-Temporal Property Graph engine for AI Agents & GraphRAG (`gemini-graph`), an AI Gateway Composite Rate Limiter & Quota Engine (`gemini-ratelimit`), a Native Delayed / Priority / DAG Task Queue (`gemini-queue`), and conflict-free replicated data types for multi-active deployments (`gemini-crdt`). Every `.so` uses the official Valkey 9.1 `valkeymodule.h` (`ValkeyModule_OnLoad`) and supports Valkey 9 atomic slot migration (`CLUSTER MIGRATESLOTS`).
 
@@ -216,8 +216,8 @@ tclsh modules/gemini-ratelimit/tests/tcl/ratelimit_repl_test.tcl ./build/gemini_
 tclsh modules/gemini-queue/tests/tcl/queue_test.tcl ./build/gemini_queue.so
 tclsh modules/gemini-crdt/tests/tcl/crdt_test.tcl ./build/gemini_crdt.so
 
-# Full Docker CI (Valkey 9.1.1: Normal + ASan + TSan, GTest, TCL, RedisBloom compat, Cluster, ASM, chaos, soak)
-# For offline builds, preload gemini-module:valkey9-deps-v1 as described in ci/README.md.
+# Full Docker CI (Valkey 9.1.5: Normal + ASan + TSan, GTest, TCL, RedisBloom compat, Cluster, ASM, chaos, soak)
+# For offline builds, preload gemini-module:valkey9-deps-9.1.5 as described in ci/README.md.
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 
 # Manual full-stack smoke test with all 9 modules
@@ -233,7 +233,7 @@ For the full CI script inventory, RedisBloom compatibility & migration tests, Cl
 ```text
 gemini-module/
 ├── CMakeLists.txt         # Umbrella CMake build
-├── Dockerfile.valkey9     # Valkey 9.1.1 offline CI image (uses preloaded valkey9-deps)
+├── Dockerfile.valkey9     # Valkey 9.1.5 offline CI image (uses preloaded valkey9-deps)
 ├── ci/                    # CI runner, compat/Cluster/ASM tests, benchmarks & soak frameworks
 ├── deps/                  # Vendored RedisBloom tarball for offline Docker compat builds
 ├── doc/                   # Roadmaps, RFCs, optimization & soak design docs

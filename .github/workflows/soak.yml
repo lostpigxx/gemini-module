@@ -21,7 +21,7 @@ jobs:
             machine: aarch64
     runs-on: ${{ matrix.runner }}
     container:
-      image: valkey/valkey:9.1.1
+      image: valkey/valkey:9.1.5
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -33,7 +33,7 @@ jobs:
           EXPECTED_MACHINE: ${{ matrix.machine }}
         run: |
           test "$(uname -m)" = "$EXPECTED_MACHINE"
-          valkey-server --version | grep -F 'Valkey server v=9.1.1 '
+          valkey-server --version | grep -F 'Valkey server v=9.1.5 '
           apt-get update
           apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev python3 python3-redis
 

@@ -24,18 +24,18 @@
 | --- | --- | --- | --- | --- |
 | `maintainability` | Ubuntu 24.04 | Python / Lizard | 5 min | 逐函数增量检查、重复代码、私有头文件边界和 Git 热点摘要 |
 | `linux-static-analysis-and-fuzz` | Ubuntu 24.04 | Clang | 20 min | 增量 clang-format、clang-tidy、九模块 libFuzzer |
-| `linux-crdt-syncer` | `valkey/valkey:9.1.1` | Rust | 20 min | 单元测试、E2E、隔离、运维、MQ 与 Soak |
-| `linux-valkey9-gtest` | `valkey/valkey:9.1.1` (Debian 13 / GCC 14) | `CI_MODE=gtest` | 20 min | 9 模块 Normal 和 ASan+UBSan GTest，TSan 运行 Search 的 `search_executor_test` 和 `cluster_rpc_test` |
-| `linux-arm64-gtest` | `ubuntu-22.04-arm` + `valkey/valkey:9.1.1` | Release + CTest + `CI_MODE=smoke` | 15 min | 构建 9 个模块并运行全部 GTest，随后只读挂载同一批模块，验证九模块加载、SDK 双协议和 JSON 的 RDB/AOF 重启恢复 |
+| `linux-crdt-syncer` | `valkey/valkey:9.1.5` | Rust | 20 min | 单元测试、E2E、隔离、运维、MQ 与 Soak |
+| `linux-valkey9-gtest` | `valkey/valkey:9.1.5` (Debian 13 / GCC 14) | `CI_MODE=gtest` | 20 min | 9 模块 Normal 和 ASan+UBSan GTest，TSan 运行 Search 的 `search_executor_test` 和 `cluster_rpc_test` |
+| `linux-arm64-gtest` | `ubuntu-22.04-arm` + `valkey/valkey:9.1.5` | Release + CTest + `CI_MODE=smoke` | 15 min | 构建 9 个模块并运行全部 GTest，随后只读挂载同一批模块，验证九模块加载、SDK 双协议和 JSON 的 RDB/AOF 重启恢复 |
 | `linux-bitmap-avx2` | `ubuntu-22.04` (x86_64) | `-mavx2` 编译 | 10 min | 通过 CTest 并行运行 Bitmap 与 TimeSeries 的 x86-64 AVX2 SIMD 路径 GTest |
-| `linux-valkey9-runtime` | `valkey/valkey:9.1.1` + RedisBloom 2.6.25 | `CI_MODE=integration-and-soak` | 20 min | Valkey 9.1.1 全 9 模块 Tcl/Python 集成、4 组 RedisBloom 兼容与 RDB 互迁对拍、Cluster、9 模块联合 `CLUSTER MIGRATESLOTS` 原子槽迁移、Chaos、Config&mTLS 与并行 Soak |
+| `linux-valkey9-runtime` | `valkey/valkey:9.1.5` + RedisBloom 2.6.25 | `CI_MODE=integration-and-soak` | 20 min | Valkey 9.1.5 全 9 模块 Tcl/Python 集成、4 组 RedisBloom 兼容与 RDB 互迁对拍、Cluster、9 模块联合 `CLUSTER MIGRATESLOTS` 原子槽迁移、Chaos、Config&mTLS 与并行 Soak |
 
 常规 Release 构建保留默认优化。CI 中的 ASan/UBSan 和 TSan 测试使用 `-O1 -DNDEBUG`，并保留调试信息与全部检测选项。`ci/run_ctest.sh` 根据 CPU 数和可用内存上限选择 1 至 4 个并行进程，每 2 GiB 内存分配一个进程，至少一个。
 
 ### 测试有效性与失败定位
 
-- Valkey 9.1.1 运行时容器使用镜像发行版的 `python3-redis`（RESP2 与 RESP3 双路径均覆盖）。
-- 两种架构均核验 `EXPECTED_SERVER="Valkey server v=9.1.1 "`，x86_64 完整集成还要求 OpenSSL 与参考模块 `/opt/redisbloom.so`（`REQUIRE_REDISBLOOM=1`）。Python 断言关闭、CTest 选集为空、
+- Valkey 9.1.5 运行时容器使用镜像发行版的 `python3-redis`（RESP2 与 RESP3 双路径均覆盖）。
+- 两种架构均核验 `EXPECTED_SERVER="Valkey server v=9.1.5 "`，x86_64 完整集成还要求 OpenSSL 与参考模块 `/opt/redisbloom.so`（`REQUIRE_REDISBLOOM=1`）。Python 断言关闭、CTest 选集为空、
   非正并发数或超时均报错。`SKIP_BUILD=1` 只适用于 `smoke`、`integration`、`soak`、`integration-and-soak`。
 - 集成阶段优先启动九模块迁槽和三节点集群，Soak 交错安排 20 秒和 30 秒的任务。PR 设置 `SKIP_SOAK_ON_FAILURE=1`，集成失败时输出日志并跳过 Soak。main 和 Release 继续收集两阶段结果。
 - 迁槽时先隔离回放 B2 的本地 AOF，再让副本重新入群。正向和反向都检查两个主节点的四种查询。Bloom 每跳核对 RDB 代次，CRDT 逐个验证六个写线程的执行结果。
@@ -56,7 +56,7 @@
 # 1. 全量 Valkey 9.1 离线 Docker CI（自动准备 valkey9-deps 并运行 Dockerfile.valkey9）
 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 
-# 2. 纯离线运行（前提已加载 gemini-module:valkey9-deps-v1）
+# 2. 纯离线运行（前提已加载 gemini-module:valkey9-deps-9.1.5）
 OFFLINE=1 SOAK_DURATION_SEC=30 bash ci/run_all_envs.sh
 
 # 3. 在 Linux 上构建 Release 模块并运行 GTest
@@ -67,8 +67,8 @@ bash ci/run_ctest.sh build
 # 4. 在 Linux x86_64 上运行 Normal、ASan/UBSan 和 TSan GTest
 CI_MODE=gtest JOB_TIMEOUT_SEC=1200 bash ci/run_tests.sh
 
-# 5. 用步骤 3 的模块运行 ARM64 冒烟测试，需安装 Valkey 9.1.1、redis-py 和 Tcl
-CI_MODE=smoke SKIP_BUILD=1 EXPECTED_SERVER="Valkey server v=9.1.1 " bash ci/run_tests.sh
+# 5. 用步骤 3 的模块运行 ARM64 冒烟测试，需安装 Valkey 9.1.5、redis-py 和 Tcl
+CI_MODE=smoke SKIP_BUILD=1 EXPECTED_SERVER="Valkey server v=9.1.5 " bash ci/run_tests.sh
 ```
 
 ---
@@ -100,7 +100,7 @@ CI_MODE=smoke SKIP_BUILD=1 EXPECTED_SERVER="Valkey server v=9.1.1 " bash ci/run_
 
 在 **Actions → Soak → Run workflow** 中选择 `main`，手动启动 [Soak 工作流](../.github/workflows/soak.yml)。它只接受 `workflow_dispatch`，没有定时任务，也不会在推送、PR 或 Release 时运行。
 
-- `ubuntu-22.04` 和 `ubuntu-22.04-arm` 各自在原生架构的 Valkey 9.1.1 容器中构建九个模块，执行 `ci/run_full_soak.sh mini --profile default --duration 3600`，主从各配置 1 GB 内存预算。
+- `ubuntu-22.04` 和 `ubuntu-22.04-arm` 各自在原生架构的 Valkey 9.1.5 容器中构建九个模块，执行 `ci/run_full_soak.sh mini --profile default --duration 3600`，主从各配置 1 GB 内存预算。
 - 每个任务的超时为 90 分钟，其中构建和长测步骤最多运行 80 分钟，预留时间安装依赖和上传报告。
 - 在每个任务的摘要查看结果。按架构和运行尝试次数区分的 `soak-mini-linux-<arch>-attempt-<n>` 产物保留 14 天，包含报告、CSV、SQLite 和控制台日志。`disk.csv` 每 30 秒记录一次工作区和 `/tmp` 的可用空间。失败时也会上传已生成的诊断文件。
 

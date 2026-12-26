@@ -1,6 +1,9 @@
 # Preload this image before disconnecting. See ci/README.md.
-ARG VALKEY9_DEPS_IMAGE=gemini-module:valkey9-deps-v1
+ARG VALKEY9_DEPS_IMAGE=gemini-module:valkey9-deps-9.1.5
 FROM ${VALKEY9_DEPS_IMAGE}
+
+ENV EXPECTED_SERVER="Valkey server v=9.1.5 "
+RUN valkey-server --version | grep -F "$EXPECTED_SERVER"
 
 COPY deps/ /opt/deps/
 
@@ -13,7 +16,6 @@ RUN cd /opt/deps && tar xzf redisbloom-2.6.25.tar.gz \
     && cp bin/*/redisbloom.so /opt/redisbloom.so \
     && cd / && rm -rf /opt/deps/redisbloom-2.6.25
 
-ENV EXPECTED_SERVER="Valkey server v=9.1.1 "
 ENV REQUIRE_REDISBLOOM="1"
 
 WORKDIR /src

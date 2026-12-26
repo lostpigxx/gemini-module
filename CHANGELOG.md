@@ -6,6 +6,10 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Async Search pipelines (Phase 85)
+
+- Pin CI and offline builds to Valkey 9.1.5. Servers running 9.1.0 or 9.1.1 need a server upgrade to 9.1.2 or later to drain partial requests after unblocking. Search warns on affected servers. Regression tests cover long and fragmented FT.SEARCH INKEYS pipelines with actual executor submissions on RESP2 and RESP3.
+
 ### Search result filtering (Phase 84)
 
 - INKEYS and GEOFILTER now use the same ordered intersection for ordinary FT.SEARCH requests on the main thread, worker threads and shards. Scored results retain their scores and ordering.

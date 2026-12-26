@@ -1,5 +1,5 @@
 # Prepare once on a connected builder, then transfer with docker save/load.
-ARG BASE_IMAGE=valkey/valkey:9.1.1
+ARG BASE_IMAGE=valkey/valkey:9.1.5
 FROM ${BASE_IMAGE}
 
 ARG APT_MIRROR=""
