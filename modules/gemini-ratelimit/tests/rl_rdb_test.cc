@@ -178,11 +178,23 @@ TEST_F(RateLimitRdbTest, MemoryUsageStaysConsistentAcrossLeaseMutationsAndClone)
   const size_t loaded_mem = lim.MemoryUsage();
   EXPECT_GT(loaded_mem, base_mem);
 
-  // Deleting one rule shrinks each lease's entries vector; cloning and releasing must not underflow/drift.
+  // Deleting one rule shrinks each lease's entries vector; cloning, defragging, and releasing must not drift.
   ASSERT_EQ(lim.DeleteRule(r1_name), RlErr::kOk);
+  EXPECT_TRUE(lim.IsIndexedLeases());
   QuotaLimiter* clone = lim.Clone();
   ASSERT_NE(clone, nullptr);
+  EXPECT_TRUE(clone->IsIndexedLeases());
   EXPECT_EQ(clone->MemoryUsage(), lim.MemoryUsage());
+
+  // Defrag in indexed mode relocates IndexedLeases and preserves canonical digest.
+  MockDigest d_before, d_after;
+  DigestRateLimit(d_before.Handle(), clone);
+  void* defrag_ptr = clone;
+  EXPECT_EQ(DefragRateLimit(nullptr, nullptr, &defrag_ptr), 0);
+  EXPECT_NE(defrag_ptr, static_cast<void*>(clone));
+  clone = static_cast<QuotaLimiter*>(defrag_ptr);
+  DigestRateLimit(d_after.Handle(), clone);
+  EXPECT_EQ(d_before.bytes, d_after.bytes);
 
   for (int i = 0; i < 32; ++i) {
     SettleResult sres;
@@ -190,6 +202,7 @@ TEST_F(RateLimitRdbTest, MemoryUsageStaysConsistentAcrossLeaseMutationsAndClone)
               RlErr::kOk);
   }
   EXPECT_EQ(clone->ActiveLeaseCount(), 0u);
+  EXPECT_FALSE(clone->IsIndexedLeases());
   EXPECT_LT(clone->MemoryUsage(), loaded_mem);
   FreeRateLimit(clone);
 }

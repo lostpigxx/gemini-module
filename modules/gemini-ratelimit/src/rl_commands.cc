@@ -69,6 +69,11 @@ void ReplyKVI64(ValkeyModuleCtx* ctx, const char* k, int64_t v) {
   ValkeyModule_ReplyWithLongLong(ctx, static_cast<long long>(v));
 }
 
+void ReplyKVBool(ValkeyModuleCtx* ctx, const char* k, bool v) {
+  ValkeyModule_ReplyWithSimpleString(ctx, k);
+  ValkeyModule_ReplyWithBool(ctx, v ? 1 : 0);
+}
+
 // Parse a rule definition starting at argv[pos]:
 // <name> <type> <params...>
 // Advances *pos past the consumed tokens.
@@ -251,7 +256,7 @@ QuotaLimiter* OpenExistingLimiter(ValkeyModuleCtx* ctx, ValkeyModuleString* key_
 
 void ReplyAcquireResult(ValkeyModuleCtx* ctx, const AcquireResult& res) {
   ValkeyModule_ReplyWithMap(ctx, 6);
-  ReplyKVI64(ctx, "allowed", res.allowed ? 1 : 0);
+  ReplyKVBool(ctx, "allowed", res.allowed);
   ReplyKVStr(ctx, "blocking_rule", res.blocking_rule);
   ReplyKVI64(ctx, "retry_after_ms", res.retry_after_ms);
   ReplyKVI64(ctx, "reset_after_ms", res.reset_after_ms);
@@ -270,15 +275,16 @@ void ReplyAcquireResult(ValkeyModuleCtx* ctx, const AcquireResult& res) {
 
 void ReplySettleResult(ValkeyModuleCtx* ctx, const SettleResult& res) {
   ValkeyModule_ReplyWithMap(ctx, 3);
-  ReplyKVI64(ctx, "settled", res.settled ? 1 : 0);
+  ReplyKVBool(ctx, "settled", res.settled);
   ReplyKVStr(ctx, "status", res.status);
   ValkeyModule_ReplyWithSimpleString(ctx, "adjustments");
   ValkeyModule_ReplyWithMap(ctx, static_cast<long>(res.adjustments.size()));
   for (const auto& adj : res.adjustments) {
     ValkeyModule_ReplyWithStringBuffer(ctx, adj.rule_name.data(), adj.rule_name.size());
-    ValkeyModule_ReplyWithMap(ctx, 2);
+    ValkeyModule_ReplyWithMap(ctx, 3);
     ReplyKVI64(ctx, "delta", adj.delta);
     ReplyKVI64(ctx, "remaining", adj.remaining);
+    ReplyKVI64(ctx, "debt", adj.debt);
   }
 }
 
@@ -389,6 +395,7 @@ int CmdCreate(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
     return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
   }
   auto* lim = new (raw) QuotaLimiter();
+  lim->ReserveRules(parsed_rules.size());
   for (const auto& cfg : parsed_rules) {
     RlErr err = lim->SetRule(cfg, limits.max_rules);
     if (err != RlErr::kOk) {
@@ -587,9 +594,11 @@ int CmdAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 5) return ValkeyModule_WrongArity(ctx);
 
   std::string_view lease_id;
+  ValkeyModuleString* lease_id_arg = nullptr;
   int64_t lease_ttl_ms = 0;
   int64_t now_ms = ValkeyModule_Milliseconds();
-  std::vector<RuleCost> costs;
+  InlineVec<RuleCostView, 8> costs;
+  InlineVec<ValkeyModuleString*, 8> rule_args;
 
   int pos = 2;
   bool seen_cost = false;
@@ -599,7 +608,8 @@ int CmdAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       if (!lease_id.empty() || pos + 1 >= argc || ArgView(argv[pos + 1]).empty()) {
         return ValkeyModule_ReplyWithError(ctx, "ERR invalid or duplicate LEASE id");
       }
-      lease_id = ArgView(argv[pos + 1]);
+      lease_id_arg = argv[pos + 1];
+      lease_id = ArgView(lease_id_arg);
       pos += 2;
       if (pos < argc && EqIgnoreCase(ArgView(argv[pos]), "TTL")) {
         if (pos + 1 >= argc || !ParseI64(argv[pos + 1], &lease_ttl_ms) || lease_ttl_ms <= 0) {
@@ -623,7 +633,8 @@ int CmdAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
         if (!ParseI64(argv[pos + 1], &c) || c < 0) {
           return ValkeyModule_ReplyWithError(ctx, "ERR invalid COST value");
         }
-        costs.push_back(RuleCost{std::string(maybe_kw), c});
+        costs.emplace_back(RuleCostView{maybe_kw, c});
+        rule_args.push_back(argv[pos]);
         pos += 2;
       }
     } else {
@@ -648,14 +659,8 @@ int CmdAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   AcquireResult res;
-  RlErr err = lim->Acquire(costs, lease_id, lease_ttl_ms, now_ms, false, SnapshotLimiterLimits(ctx), &res);
-  int64_t effective_ttl_ms = lease_ttl_ms;
-  if (err == RlErr::kOk && res.allowed && !lease_id.empty()) {
-    auto lit = lim->Leases().find(lease_id);
-    if (lit != lim->Leases().end()) {
-      effective_ttl_ms = std::max<int64_t>(1, lit->second.expire_ms - now_ms);
-    }
-  }
+  RlErr err =
+      lim->Acquire(costs.data(), costs.size(), lease_id, lease_ttl_ms, now_ms, false, SnapshotLimiterLimits(ctx), &res);
   ValkeyModule_CloseKey(key);
   if (err != RlErr::kOk) {
     return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(err));
@@ -674,28 +679,61 @@ int CmdAcquire(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
       return VALKEYMODULE_OK;
     }
     ValkeyModule_SignalModifiedKey(ctx, argv[1]);
-    // Deterministically replicate with explicit resolved TTL and NOW <now_ms>
-    std::vector<ValkeyModuleString*> rep_args;
-    rep_args.reserve(8 + costs.size() * 2);
-    rep_args.push_back(argv[1]);
-    if (!lease_id.empty()) {
-      rep_args.push_back(ValkeyModule_CreateString(ctx, "LEASE", 5));
-      rep_args.push_back(ValkeyModule_CreateString(ctx, lease_id.data(), lease_id.size()));
-      if (effective_ttl_ms > 0) {
-        rep_args.push_back(ValkeyModule_CreateString(ctx, "TTL", 3));
-        rep_args.push_back(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(effective_ttl_ms)));
+    // Deterministically replicate with explicit resolved TTL and NOW <now_ms>.
+    const int64_t effective_ttl_ms = !lease_id.empty() ? std::max<int64_t>(1, res.lease_ttl_ms) : 0;
+    const size_t n = costs.size();
+    if (!lease_id.empty() && n == 1) {
+      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "scsclclcsl", argv[1], "LEASE", lease_id_arg, "TTL",
+                             static_cast<long long>(effective_ttl_ms), "NOW", static_cast<long long>(now_ms), "COST",
+                             rule_args[0], static_cast<long long>(costs[0].cost));
+    } else if (!lease_id.empty() && n == 2) {
+      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "scsclclcslsl", argv[1], "LEASE", lease_id_arg, "TTL",
+                             static_cast<long long>(effective_ttl_ms), "NOW", static_cast<long long>(now_ms), "COST",
+                             rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
+                             static_cast<long long>(costs[1].cost));
+    } else if (!lease_id.empty() && n == 3) {
+      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "scsclclcslslsl", argv[1], "LEASE", lease_id_arg, "TTL",
+                             static_cast<long long>(effective_ttl_ms), "NOW", static_cast<long long>(now_ms), "COST",
+                             rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
+                             static_cast<long long>(costs[1].cost), rule_args[2],
+                             static_cast<long long>(costs[2].cost));
+    } else if (lease_id.empty() && n == 1) {
+      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "sclcsl", argv[1], "NOW", static_cast<long long>(now_ms), "COST",
+                             rule_args[0], static_cast<long long>(costs[0].cost));
+    } else if (lease_id.empty() && n == 2) {
+      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "sclcslsl", argv[1], "NOW", static_cast<long long>(now_ms), "COST",
+                             rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
+                             static_cast<long long>(costs[1].cost));
+    } else if (lease_id.empty() && n == 3) {
+      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "sclcslslsl", argv[1], "NOW", static_cast<long long>(now_ms), "COST",
+                             rule_args[0], static_cast<long long>(costs[0].cost), rule_args[1],
+                             static_cast<long long>(costs[1].cost), rule_args[2],
+                             static_cast<long long>(costs[2].cost));
+    } else {
+      InlineVec<ValkeyModuleString*, 32> rep_args;
+      InlineVec<ValkeyModuleString*, 24> owned;
+      auto push_owned = [&](ValkeyModuleString* s) {
+        rep_args.push_back(s);
+        owned.push_back(s);
+      };
+      rep_args.push_back(argv[1]);
+      if (!lease_id.empty()) {
+        push_owned(ValkeyModule_CreateString(ctx, "LEASE", 5));
+        rep_args.push_back(lease_id_arg);
+        if (effective_ttl_ms > 0) {
+          push_owned(ValkeyModule_CreateString(ctx, "TTL", 3));
+          push_owned(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(effective_ttl_ms)));
+        }
       }
-    }
-    rep_args.push_back(ValkeyModule_CreateString(ctx, "NOW", 3));
-    rep_args.push_back(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(now_ms)));
-    rep_args.push_back(ValkeyModule_CreateString(ctx, "COST", 4));
-    for (const auto& c : costs) {
-      rep_args.push_back(ValkeyModule_CreateString(ctx, c.rule_name.data(), c.rule_name.size()));
-      rep_args.push_back(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(c.cost)));
-    }
-    ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "v", rep_args.data(), rep_args.size());
-    for (size_t i = 1; i < rep_args.size(); ++i) {
-      ValkeyModule_FreeString(ctx, rep_args[i]);
+      push_owned(ValkeyModule_CreateString(ctx, "NOW", 3));
+      push_owned(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(now_ms)));
+      push_owned(ValkeyModule_CreateString(ctx, "COST", 4));
+      for (size_t i = 0; i < n; ++i) {
+        rep_args.push_back(rule_args[i]);
+        push_owned(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(costs[i].cost)));
+      }
+      ValkeyModule_Replicate(ctx, "RL.ACQUIRE", "v", rep_args.data(), rep_args.size());
+      for (auto* s : owned) ValkeyModule_FreeString(ctx, s);
     }
   } else {
     metrics.rejected.fetch_add(1, std::memory_order_relaxed);
@@ -713,7 +751,8 @@ int CmdSettle(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   int64_t now_ms = ValkeyModule_Milliseconds();
   SettleMode mode = SettleMode::kActual;
   bool has_mode = false;
-  std::vector<SettleItem> items;
+  InlineVec<SettleItemView, 8> items;
+  InlineVec<ValkeyModuleString*, 8> rule_args;
 
   int pos = 3;
   while (pos < argc) {
@@ -741,7 +780,8 @@ int CmdSettle(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
         if (mode == SettleMode::kActual && v < 0) {
           return ValkeyModule_ReplyWithError(ctx, "ERR ACTUAL value must be >= 0");
         }
-        items.push_back(SettleItem{std::string(maybe_kw), v});
+        items.emplace_back(SettleItemView{maybe_kw, v});
+        rule_args.push_back(argv[pos]);
         pos += 2;
       }
       if (items.empty()) return ValkeyModule_ReplyWithError(ctx, "ERR expected <rule> <value> pairs");
@@ -763,7 +803,7 @@ int CmdSettle(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   SettleResult res;
-  RlErr err = lim->Settle(lease_id, mode, items, now_ms, &res);
+  RlErr err = lim->Settle(lease_id, mode, items.data(), items.size(), now_ms, &res);
   ValkeyModule_CloseKey(key);
   if (err != RlErr::kOk) {
     return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(err));
@@ -777,23 +817,40 @@ int CmdSettle(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   if (res.settled || res.expired_leases_evicted > 0) {
     ValkeyModule_SignalModifiedKey(ctx, argv[1]);
-    std::vector<ValkeyModuleString*> rep_args;
-    rep_args.reserve(5 + items.size() * 2);
-    rep_args.push_back(argv[1]);
-    rep_args.push_back(argv[2]);
-    rep_args.push_back(ValkeyModule_CreateString(ctx, "NOW", 3));
-    rep_args.push_back(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(now_ms)));
-    if (!items.empty()) {
-      const char* mode_kw = (mode == SettleMode::kActual) ? "ACTUAL" : "ADJUST";
-      rep_args.push_back(ValkeyModule_CreateString(ctx, mode_kw, 6));
-      for (const auto& it : items) {
-        rep_args.push_back(ValkeyModule_CreateString(ctx, it.rule_name.data(), it.rule_name.size()));
-        rep_args.push_back(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(it.value)));
+    const char* mode_kw = (mode == SettleMode::kActual) ? "ACTUAL" : "ADJUST";
+    const size_t n = items.size();
+    if (n == 0) {
+      ValkeyModule_Replicate(ctx, "RL.SETTLE", "sscl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms));
+    } else if (n == 1) {
+      ValkeyModule_Replicate(ctx, "RL.SETTLE", "ssclcsl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms),
+                             mode_kw, rule_args[0], static_cast<long long>(items[0].value));
+    } else if (n == 2) {
+      ValkeyModule_Replicate(ctx, "RL.SETTLE", "ssclcslsl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms),
+                             mode_kw, rule_args[0], static_cast<long long>(items[0].value), rule_args[1],
+                             static_cast<long long>(items[1].value));
+    } else if (n == 3) {
+      ValkeyModule_Replicate(ctx, "RL.SETTLE", "ssclcslslsl", argv[1], argv[2], "NOW", static_cast<long long>(now_ms),
+                             mode_kw, rule_args[0], static_cast<long long>(items[0].value), rule_args[1],
+                             static_cast<long long>(items[1].value), rule_args[2],
+                             static_cast<long long>(items[2].value));
+    } else {
+      InlineVec<ValkeyModuleString*, 32> rep_args;
+      InlineVec<ValkeyModuleString*, 24> owned;
+      auto push_owned = [&](ValkeyModuleString* s) {
+        rep_args.push_back(s);
+        owned.push_back(s);
+      };
+      rep_args.push_back(argv[1]);
+      rep_args.push_back(argv[2]);
+      push_owned(ValkeyModule_CreateString(ctx, "NOW", 3));
+      push_owned(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(now_ms)));
+      push_owned(ValkeyModule_CreateString(ctx, mode_kw, 6));
+      for (size_t i = 0; i < n; ++i) {
+        rep_args.push_back(rule_args[i]);
+        push_owned(ValkeyModule_CreateStringFromLongLong(ctx, static_cast<long long>(items[i].value)));
       }
-    }
-    ValkeyModule_Replicate(ctx, "RL.SETTLE", "v", rep_args.data(), rep_args.size());
-    for (size_t i = 2; i < rep_args.size(); ++i) {
-      ValkeyModule_FreeString(ctx, rep_args[i]);
+      ValkeyModule_Replicate(ctx, "RL.SETTLE", "v", rep_args.data(), rep_args.size());
+      for (auto* s : owned) ValkeyModule_FreeString(ctx, s);
     }
   }
 
@@ -1027,7 +1084,7 @@ int CmdPeek(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 2) return ValkeyModule_WrongArity(ctx);
 
   int64_t now_ms = ValkeyModule_Milliseconds();
-  std::vector<RuleCost> costs;
+  InlineVec<RuleCostView, 8> costs;
   int pos = 2;
   while (pos < argc) {
     std::string_view kw = ArgView(argv[pos]);
@@ -1046,7 +1103,7 @@ int CmdPeek(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
         if (!ParseI64(argv[pos + 1], &c) || c < 0) {
           return ValkeyModule_ReplyWithError(ctx, "ERR invalid COST value");
         }
-        costs.push_back(RuleCost{std::string(maybe_kw), c});
+        costs.emplace_back(RuleCostView{maybe_kw, c});
         pos += 2;
       }
     } else {
@@ -1068,7 +1125,7 @@ int CmdPeek(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
 
   if (costs.empty()) {
     for (const auto& r : lim->Rules()) {
-      costs.push_back(RuleCost{std::string(r.config.name), 0});
+      costs.emplace_back(RuleCostView{r.config.name, 0});
     }
   }
   if (costs.empty()) {
@@ -1079,7 +1136,7 @@ int CmdPeek(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   }
 
   AcquireResult res;
-  RlErr err = lim->Acquire(costs, "", 0, now_ms, true, SnapshotLimiterLimits(ctx), &res);
+  RlErr err = lim->Acquire(costs.data(), costs.size(), "", 0, now_ms, true, SnapshotLimiterLimits(ctx), &res);
   ValkeyModule_CloseKey(key);
   if (err != RlErr::kOk) {
     return ValkeyModule_ReplyWithError(ctx, RlErrToMessage(err));

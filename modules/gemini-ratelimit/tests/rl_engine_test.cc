@@ -147,6 +147,7 @@ TEST(RlEngineTest, TokenBucketRefillAndDebtSettlement) {
   EXPECT_TRUE(settle.settled);
   EXPECT_EQ(settle.adjustments[0].delta, 3000);
   EXPECT_EQ(settle.adjustments[0].remaining, 0);
+  EXPECT_EQ(settle.adjustments[0].debt, 3000);
 
   auto info = lim.Inspect(1000);
   ASSERT_EQ(info.size(), 1u);
@@ -824,25 +825,26 @@ TEST(RlEngineTest, UnrepresentableTimeRejectsBeforeAnyMutation) {
   constexpr int64_t period = 1000000000000LL;
   QuotaLimiter lim;
   RuleEvalResult throttle;
-  EXPECT_EQ(lim.Throttle(1, period, 10000, 10000, 0, &throttle), RlErr::kInvalidArg);
+  EXPECT_EQ(lim.Throttle(1, period, 10000, 10000, 0, &throttle), RlErr::kOverflow);
   EXPECT_EQ(lim.RuleCount(), 0u);
   ASSERT_EQ(lim.SetRule(MakeGcra("g", 1, period, 10000)), RlErr::kOk);
   ASSERT_EQ(lim.SetRule(MakeConcurrency("c", 2)), RlErr::kOk);
   ASSERT_EQ(lim.SetRule(MakeTokenBucket("b", 10, 1, 1000)), RlErr::kOk);
   AcquireResult acq;
-  EXPECT_EQ(lim.Acquire({{"b", 8}, {"g", 10000}}, "", 0, 0, false, {}, &acq), RlErr::kInvalidArg);
+  EXPECT_EQ(lim.Acquire({{"b", 8}, {"g", 10000}}, "", 0, 0, false, {}, &acq), RlErr::kOverflow);
   ASSERT_EQ(lim.Acquire({{"c", 1}, {"g", 0}, {"b", 0}}, "valid", 100, 0, false, {}, &acq), RlErr::kOk);
   SettleResult settle;
-  EXPECT_EQ(lim.Settle("valid", SettleMode::kAdjust, {{"b", 8}, {"g", 10000}}, 0, &settle), RlErr::kInvalidArg);
+  EXPECT_EQ(lim.Settle("valid", SettleMode::kAdjust, {{"b", 8}, {"g", 10000}}, 0, &settle), RlErr::kOverflow);
   EXPECT_EQ(lim.Inspect(0)[1].active_slots, 1);
   EXPECT_EQ(lim.Inspect(0)[2].remaining, 10);
   for (auto now : {max - 999, max}) {
-    EXPECT_EQ(lim.Acquire({{"b", 8}, {"c", 1}}, "bad", 1000, now, false, {}, &acq), RlErr::kInvalidArg);
+    EXPECT_EQ(lim.Acquire({{"b", 8}, {"c", 1}}, "bad", 1000, now, false, {}, &acq), RlErr::kOverflow);
   }
   EXPECT_EQ(lim.ActiveLeaseCount(), 1u);
   int64_t until;
-  EXPECT_EQ(lim.Renew("valid", max, 1, &until), RlErr::kInvalidArg);
-  EXPECT_EQ(lim.Leases().at("valid").expire_ms, 100);
+  EXPECT_EQ(lim.Renew("valid", max, 1, &until), RlErr::kOverflow);
+  ASSERT_NE(lim.FindLease("valid"), nullptr);
+  EXPECT_EQ(lim.FindLease("valid")->expire_ms, 100);
   EXPECT_EQ(lim.Renew("valid", max - 1, 1, &until), RlErr::kOk);
   EXPECT_EQ(until, max);
   ASSERT_EQ(lim.Acquire({{"b", 10}, {"c", 1}}, "last", 1000, max - 1000, false, {}, &acq), RlErr::kOk);
@@ -855,7 +857,7 @@ TEST(RlEngineTest, UnrepresentableTimeRejectsBeforeAnyMutation) {
   EXPECT_EQ(throttle.remaining, 0);
   ASSERT_EQ(lim.Throttle(1, 1, 1, 1, max / 1000 - 1, &throttle), RlErr::kOk);
   EXPECT_FALSE(throttle.allowed);
-  EXPECT_EQ(lim.Throttle(1, 1, 1, 1, max / 1000, &throttle), RlErr::kInvalidArg);
+  EXPECT_EQ(lim.Throttle(1, 1, 1, 1, max / 1000, &throttle), RlErr::kOverflow);
 }
 
 TEST(RlEngineTest, SettleRejectsUnreservedRuleWithoutMutatingState) {
@@ -1002,10 +1004,10 @@ TEST(RlEngineTest, UnrepresentablePeriodChangeLeavesPriorStateAndLeasesUntouched
   ASSERT_EQ(lim.Acquire({{"c", 1}}, "expire", 1, 1, false, {}, &acq), RlErr::kOk);
   const auto before = lim.Rules();
   // After 1 ms at each rate, changing to 1 ms requires a denominator a*b.
-  EXPECT_EQ(lim.SetRule(MakeGcra("default", 1, 1, 2), 3, 2), RlErr::kInvalidArg);
-  EXPECT_EQ(lim.SetRule(MakeTokenBucket("b", 2, 1, 1), 3, 2), RlErr::kInvalidArg);
+  EXPECT_EQ(lim.SetRule(MakeGcra("default", 1, 1, 2), 3, 2), RlErr::kOverflow);
+  EXPECT_EQ(lim.SetRule(MakeTokenBucket("b", 2, 1, 1), 3, 2), RlErr::kOverflow);
   RuleEvalResult result;
-  EXPECT_EQ(lim.Throttle(1, 1, 2, 0, 2, &result), RlErr::kInvalidArg);
+  EXPECT_EQ(lim.Throttle(1, 1, 2, 0, 2, &result), RlErr::kOverflow);
   EXPECT_EQ(lim.ActiveLeaseCount(), 1u);
   for (size_t i = 0; i < before.size(); ++i) {
     EXPECT_EQ(lim.Rules()[i].config, before[i].config);
@@ -1037,4 +1039,94 @@ TEST(RlEngineTest, NearMaximumPeriodsCancelBeforeNarrowing) {
     EXPECT_EQ(lim.Inspect(period - 1)[0].remaining, 0);
     EXPECT_EQ(lim.Inspect(period)[0].remaining, 1);
   }
+}
+
+TEST(RlEngineTest, SmallLeaseModePromotionDemotionAndMemoryBudget) {
+  // 1-rule small tenant with 1-2 active leases stays well under 500 bytes.
+  {
+    QuotaLimiter tiny;
+    ASSERT_EQ(tiny.SetRule(MakeConcurrency("conc", 5, 30000)), RlErr::kOk);
+    AcquireResult acq;
+    ASSERT_EQ(tiny.Acquire({{"conc", 1}}, "a", 30000, 1000, false, {}, &acq), RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+    EXPECT_FALSE(tiny.IsIndexedLeases());
+    EXPECT_LT(tiny.MemoryUsage(), 500u);
+    ASSERT_EQ(tiny.Acquire({{"conc", 1}}, "b", 30000, 1000, false, {}, &acq), RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+    EXPECT_FALSE(tiny.IsIndexedLeases());
+    EXPECT_LT(tiny.MemoryUsage(), 500u);
+  }
+
+  // 3-rule AI Gateway tenant with 1-2 active leases stays < 1024 bytes, promotes on > kSmallLeaseCap,
+  // and demotes back to compact inline mode when drained to 0.
+  QuotaLimiter lim;
+  lim.ReserveRules(3);
+  ASSERT_EQ(lim.SetRule(MakeGcra("rpm", 600, 60000, 100)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeTokenBucket("tpm", 100000, 100000, 60000, 10000)), RlErr::kOk);
+  ASSERT_EQ(lim.SetRule(MakeConcurrency("conc", 20, 30000)), RlErr::kOk);
+
+  const size_t idle_mem = lim.MemoryUsage();
+  EXPECT_LT(idle_mem, 700u);
+
+  AcquireResult acq;
+  LimiterLimits limits;
+  const std::vector<RuleCost> costs = {{"rpm", 1}, {"tpm", 500}, {"conc", 1}};
+
+  // Fill up to kSmallLeaseCap: remains in compact small-lease mode.
+  for (size_t i = 0; i < kSmallLeaseCap; ++i) {
+    ASSERT_EQ(
+        lim.Acquire(costs, "L" + std::to_string(i), 10000 + static_cast<int64_t>(i) * 1000, 1000, false, limits, &acq),
+        RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+    EXPECT_FALSE(lim.IsIndexedLeases());
+    if (i < 2) {
+      EXPECT_LT(lim.MemoryUsage(), 1024u);
+    }
+  }
+  EXPECT_EQ(lim.ActiveLeaseCount(), kSmallLeaseCap);
+  EXPECT_EQ(lim.ActiveLeaseCountAt(1000), kSmallLeaseCap);
+  EXPECT_EQ(lim.Inspect(1000)[2].active_slots, static_cast<int64_t>(kSmallLeaseCap));
+
+  // Renew & duplicate check in small-lease mode.
+  EXPECT_EQ(lim.Acquire(costs, "L0", 10000, 1000, false, limits, &acq), RlErr::kDuplicateLease);
+  int64_t new_exp = 0;
+  ASSERT_EQ(lim.Renew("L0", 25000, 2000, &new_exp), RlErr::kOk);
+  EXPECT_EQ(new_exp, 27000);
+  EXPECT_FALSE(lim.IsIndexedLeases());
+
+  // Next lease crosses kSmallLeaseCap -> promotes to indexed mode seamlessly.
+  ASSERT_EQ(lim.Acquire(costs, "L_promote", 20000, 2000, false, limits, &acq), RlErr::kOk);
+  ASSERT_TRUE(acq.allowed);
+  EXPECT_TRUE(lim.IsIndexedLeases());
+  EXPECT_EQ(lim.ActiveLeaseCount(), kSmallLeaseCap + 1);
+  EXPECT_EQ(lim.Inspect(2000)[2].active_slots, static_cast<int64_t>(kSmallLeaseCap + 1));
+  const size_t indexed_mem = lim.MemoryUsage();
+  EXPECT_GT(indexed_mem, idle_mem);
+
+  // Settle and release all leases back to 0 -> demotes out of indexed mode and frees all index slabs.
+  SettleResult sres;
+  ASSERT_EQ(lim.Settle("L_promote", SettleMode::kActual, {{"tpm", 200}}, 2000, &sres), RlErr::kOk);
+  EXPECT_TRUE(sres.settled);
+  EXPECT_TRUE(lim.IsIndexedLeases());
+
+  for (size_t i = 0; i < kSmallLeaseCap; ++i) {
+    ASSERT_EQ(lim.Release("L" + std::to_string(i), false, 2000, &sres), RlErr::kOk);
+    EXPECT_TRUE(sres.settled);
+  }
+  EXPECT_EQ(lim.ActiveLeaseCount(), 0u);
+  EXPECT_FALSE(lim.IsIndexedLeases());
+  EXPECT_EQ(lim.Inspect(2000)[2].active_slots, 0);
+  EXPECT_EQ(lim.MemoryUsage(), idle_mem);
+
+  // Also verify drain-to-0 via EvictExpiredLeases demotes cleanly.
+  for (size_t i = 0; i <= kSmallLeaseCap; ++i) {
+    ASSERT_EQ(lim.Acquire({{"conc", 1}}, "E" + std::to_string(i), 5000, 3000, false, limits, &acq), RlErr::kOk);
+    ASSERT_TRUE(acq.allowed);
+  }
+  EXPECT_TRUE(lim.IsIndexedLeases());
+  EXPECT_EQ(lim.EvictExpiredLeases(9000), kSmallLeaseCap + 1);
+  EXPECT_EQ(lim.ActiveLeaseCount(), 0u);
+  EXPECT_FALSE(lim.IsIndexedLeases());
+  EXPECT_EQ(lim.Inspect(9000)[2].active_slots, 0);
+  EXPECT_EQ(lim.MemoryUsage(), idle_mem);
 }

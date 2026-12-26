@@ -82,6 +82,18 @@ the possible retry and message delivery interval. After an ambiguous timeout,
 reconcile the original request before acquiring again. A missing lease
 alone does not prove whether a charge was applied.
 
+- `RL.ACQUIRE`, `RL.PEEK`, `RL.SETTLE`, and `RL.RELEASE` return native RESP3 booleans (`true`/`false`) for `allowed` and `settled` under `HELLO 3`, downgrading automatically to integer `1`/`0` under RESP2.
+
+### Typed Domain Errors
+
+Domain errors use machine-parseable uppercase prefixes (syntax/arity errors remain `ERR ...` and type mismatches remain `WRONGTYPE ...`):
+- `RLDUPLEASE` — lease ID is already active on the key
+- `RLRULENOTFOUND` — referenced rule does not exist on the key
+- `RLMAXRULES` — configured `max-rules-per-key` limit reached
+- `RLMAXLEASES` — configured `max-leases-per-key` limit reached
+- `RLCONFLICT` — rule update blocked by outstanding reservations or active window counts
+- `RLOVERFLOW` — timestamp, TAT, or fractional-period credit arithmetic overflow
+
 ### Inspection & Internal
 - `RL.PEEK key [NOW <ms>] [COST <rule1> <n1> ...]` — Read-only simulation. Returns predicted balances on success and actual balances on rejection.
 - `RL.INFO key [NOW <ms>]` — Inspect rule configs, remaining quotas, active slots, debt, and memory usage.
