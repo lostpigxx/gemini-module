@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-"""Reproducible Head-to-Head Benchmark Suite for gemini-module.
+"""Reproducible Head-to-Head Benchmark Suite for gemini-module (All 9 Modules, Valkey 9.1.1).
 
-Compares in identical Linux Docker containers (jemalloc-5.3.0, pure 127.0.0.1 loopback
-via `--network container:<target>`):
-  - gemini-module v1.5.0 (Redis 7.2.11 + build_linux/gemini_{bloom,json,search,bitmap}.so)
+Compares in identical Linux Docker containers (Valkey 9.1.1 + jemalloc-5.3.0, pure
+127.0.0.1 loopback via `--network container:<target>`):
+  - gemini-module (HEAD on Valkey 9.1.1 + all 9 gemini_*.so modules + Rust crdt-syncer)
   - Valkey Bundle 9.0.5  (valkey/valkey-bundle:9.0: valkey-bloom, valkey-json, valkey-search)
-  - RedisBloom 2.6.25    (bundled in gemini-module:redis7 at /opt/redisbloom.so)
+  - RedisBloom 2.6.25    (bundled in gemini-module:valkey9 at /opt/redisbloom.so)
   - Redis Stack          (optional: pass --redis-stack-image redis/redis-stack-server:7.2.0-v18)
+  - In-container Valkey 9.1.1 Native / EVALSHA Lua baselines (bitmap, ratelimit, queue, crdt, graph)
 
-Benchmarks:
-  1. Bloom Filter: BF.ADD / BF.EXISTS (50k items, cap=100k, err=0.01) + memory
-  2. JSON: JSON.SET / JSON.GET / JSONPath Filter (10k docs) + 10k-int Typed Array memory
-  3. Vector Search (10k x 128D COSINE HNSW): QPS @ Recall@10 (EF sweep 16/32/64/128),
-     Filtered HNSW KNN, plus gemini-search SQ8 & BQ+Rerank memory/speed
-  4. Full-Text BM25, FT.HYBRID & FT.AGGREGATE (10k docs; gemini-search & Redis Stack)
-  5. 3-Node Cluster Scaling (1-node vs 3-node, 6 concurrent workers)
+Benchmarks (All 9 Modules):
+  1. Bloom Filter (gemini-bloom): BF.ADD / BF.EXISTS + memory
+  2. JSON (gemini-json): JSON.SET / JSON.GET / JSONPath Filter + 100k-int Typed Array memory
+  3. Search (gemini-search): Vector HNSW (FP32/SQ8/BQ/RaBitQ), BM25, FT.HYBRID, FT.AGGREGATE, 3-Node Cluster
+  4. Bitmap (gemini-bitmap): RB.* vs Valkey Native Bitmap (SETBIT/BITCOUNT/BITOP)
+  5. TimeSeries (gemini-timeseries): TS.* vs RedisTimeSeries
+  6. Graph (gemini-graph): Bi-temporal KG ops + G.SUBGRAPH vs Lua Set-BFS + G.PPR
+  7. RateLimit (gemini-ratelimit): RL.* vs GCRA & Composite 3D EVALSHA Lua + Active Lease Scaling
+  8. Queue (gemini-queue): Q.* vs BullMQ-style Multi-Key Lua (FIFO/Priority/DAG/Delayed/Depth Scaling)
+  9. CRDT (gemini-crdt + Rust crdt-syncer): CRDT.* vs Native + Tombstone GC + Rust vs Python Cross-DC Sync
 
 Usage:
-  python3 ci/head_to_head_bench.py
   python3 ci/head_to_head_bench.py --redis-stack-image redis/redis-stack-server:7.2.0-v18
+  python3 ci/head_to_head_bench.py --only-ratelimit --only-queue --only-crdt --only-graph
 """
 
 from __future__ import annotations
@@ -202,7 +206,7 @@ def run_worker(args: argparse.Namespace) -> None:
     quick = args.quick
 
     if suite == "standalone":
-        r = redis.Redis(host="127.0.0.1", port=6379, decode_responses=False, socket_timeout=60.0)
+        r = redis.Redis(host="127.0.0.1", port=6379, decode_responses=False, socket_timeout=180.0)
         for _ in range(100):
             try:
                 if r.ping():
@@ -820,6 +824,51 @@ def run_worker(args: argparse.Namespace) -> None:
         print("BENCH_JSON:" + json.dumps(ts_result))
         return
 
+    # ---- 4d-4g. Extra Modules (ratelimit, queue, crdt + crdt-syncer, graph) ----
+    if suite in ("ratelimit", "queue", "crdt", "graph"):
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        from bench_extra_modules import (
+            run_crdt_suite,
+            run_graph_suite,
+            run_queue_suite,
+            run_ratelimit_suite,
+        )
+
+        r = redis.Redis(host="127.0.0.1", port=6379, decode_responses=False, socket_timeout=120.0)
+        for _ in range(100):
+            try:
+                if r.ping():
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        srv_info = r.info("server")
+        meta = {
+            "target": target,
+            "server_version": srv_info.get("valkey_version") or srv_info.get("redis_version", "unknown"),
+            "mem_allocator": srv_info.get("mem_allocator", "unknown"),
+        }
+        if suite == "ratelimit":
+            out = {**meta, **run_ratelimit_suite(r, measure_ops, get_mem_mb, quick)}
+        elif suite == "queue":
+            out = {**meta, **run_queue_suite(r, measure_ops, get_mem_mb, quick)}
+        elif suite == "crdt":
+            out = {
+                **meta,
+                **run_crdt_suite(
+                    r, measure_ops, get_mem_mb, quick,
+                    so_path=args.crdt_so,
+                    syncer_bin=args.crdt_syncer_bin,
+                    py_syncer=args.py_syncer,
+                ),
+            }
+        else:
+            out = {**meta, **run_graph_suite(r, measure_ops, get_mem_mb, quick)}
+        print("BENCH_JSON:" + json.dumps(out))
+        return
+
     # ---- 5. 3-Node Cluster Scaling (1-node vs 3-node, 6 concurrent workers) ----
     if suite == "cluster":
         ports = [int(p) for p in args.ports.split(",")]
@@ -1052,12 +1101,26 @@ def orchestrate(args: argparse.Namespace) -> None:
     linux_uname = subprocess.check_output(
         ["docker", "run", "--rm", "--entrypoint", "uname", gemini_img, "-srm"], text=True
     ).strip()
+    git_sha = "unknown"
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=repo_root, text=True
+        ).strip()
+    except Exception:
+        pass
+    valkey_ver = subprocess.check_output(
+        ["docker", "run", "--rm", "--entrypoint", "valkey-server", gemini_img, "--version"], text=True
+    ).strip()
 
     out_dir = repo_root / "doc" / "benchmarks"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_json = out_dir / "head_to_head_results.json"
 
-    partial = args.only_gemini or args.only_bitmap or args.only_timeseries
+    selective_flags = [
+        args.only_gemini, args.only_bitmap, args.only_timeseries,
+        args.only_ratelimit, args.only_queue, args.only_crdt, args.only_graph,
+    ]
+    partial = any(selective_flags)
     existing: dict[str, Any] = {}
     if partial and out_json.exists():
         existing = json.loads(out_json.read_text())
@@ -1068,19 +1131,28 @@ def orchestrate(args: argparse.Namespace) -> None:
             "host_cpu": cpu_brand,
             "host_os": f"{platform.system()} {platform.release()} ({platform.machine()})",
             "container_kernel": linux_uname,
+            "valkey_server": valkey_ver,
+            "git_sha": git_sha,
             "quick_mode": args.quick,
         },
         "standalone": dict(existing.get("standalone", {})) if partial else {},
         "cluster": dict(existing.get("cluster", {})) if partial else {},
         "bitmap": dict(existing.get("bitmap", {})) if partial else {},
         "timeseries": dict(existing.get("timeseries", {})) if partial else {},
+        "graph": dict(existing.get("graph", {})) if partial else {},
+        "ratelimit": dict(existing.get("ratelimit", {})) if partial else {},
+        "queue": dict(existing.get("queue", {})) if partial else {},
+        "crdt": dict(existing.get("crdt", {})) if partial else {},
     }
 
     quick_flag = ["--quick"] if args.quick else []
 
-    if args.only_timeseries:
+    def checkpoint_save() -> None:
+        out_json.write_text(json.dumps(report, indent=2) + "\n")
+
+    def run_timeseries() -> None:
         ts_rs_img = redis_stack_img or "redis/redis-stack-server:7.2.0-v18"
-        print("=== [TimeSeries 1/2] gemini-timeseries (Valkey 9.1 + jemalloc) ===")
+        print("=== [TimeSeries 1/2] gemini-timeseries (Valkey 9.1.1 + jemalloc) ===")
         report["timeseries"]["gemini"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
@@ -1090,7 +1162,8 @@ def orchestrate(args: argparse.Namespace) -> None:
             ["--suite", "timeseries", "--target", "gemini"] + quick_flag,
             mount_repo=True,
         )
-        if docker_image_exists(ts_rs_img):
+        checkpoint_save()
+        if not args.only_gemini and docker_image_exists(ts_rs_img):
             print(f"=== [TimeSeries 2/2] RedisTimeSeries ({ts_rs_img}) ===")
             report["timeseries"]["redis_stack"] = run_in_container_pair(
                 repo_root, gemini_img, ts_rs_img,
@@ -1100,17 +1173,12 @@ def orchestrate(args: argparse.Namespace) -> None:
                 ],
                 ["--suite", "timeseries", "--target", "redis_stack"] + quick_flag,
             )
-        else:
+            checkpoint_save()
+        elif not args.only_gemini:
             print(f"[skip] Redis Stack image '{ts_rs_img}' not found locally")
-        out_json.write_text(json.dumps(report, indent=2) + "\n")
-        print(f"\nSaved raw results to {out_json}")
-        gen_script = repo_root / "ci" / "gen_bench_charts.py"
-        if gen_script.exists():
-            subprocess.check_call([sys.executable, str(gen_script), str(out_json)])
-        return
 
-    if args.only_bitmap:
-        print("=== [Bitmap] gemini-bitmap (RB.*) vs Native Bitmap (Valkey 9.1 + jemalloc) ===")
+    def run_bitmap() -> None:
+        print("=== [Bitmap] gemini-bitmap (RB.*) vs Valkey 9.1.1 Native Bitmap ===")
         report["bitmap"] = run_in_container_pair(
             repo_root, gemini_img, gemini_img,
             [
@@ -1120,6 +1188,88 @@ def orchestrate(args: argparse.Namespace) -> None:
             ["--suite", "bitmap", "--target", "gemini"] + quick_flag,
             mount_repo=True,
         )
+        checkpoint_save()
+
+    def run_graph() -> None:
+        print("=== [Graph] gemini-graph (G.*) vs Lua Set-BFS (Valkey 9.1.1 + jemalloc) ===")
+        report["graph"] = run_in_container_pair(
+            repo_root, gemini_img, gemini_img,
+            [
+                f"valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                f"--loadmodule {so_dir}/gemini_graph.so"
+            ],
+            ["--suite", "graph", "--target", "gemini"] + quick_flag,
+            mount_repo=True,
+        )
+        checkpoint_save()
+
+    def run_ratelimit() -> None:
+        print("=== [RateLimit] gemini-ratelimit (RL.*) vs EVALSHA Lua (Valkey 9.1.1 + jemalloc) ===")
+        report["ratelimit"] = run_in_container_pair(
+            repo_root, gemini_img, gemini_img,
+            [
+                f"valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                f"--loadmodule {so_dir}/gemini_ratelimit.so"
+            ],
+            ["--suite", "ratelimit", "--target", "gemini"] + quick_flag,
+            mount_repo=True,
+        )
+        checkpoint_save()
+
+    def run_queue() -> None:
+        print("=== [Queue] gemini-queue (Q.*) vs BullMQ-style Multi-Key Lua (Valkey 9.1.1 + jemalloc) ===")
+        report["queue"] = run_in_container_pair(
+            repo_root, gemini_img, gemini_img,
+            [
+                f"valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                f"--loadmodule {so_dir}/gemini_queue.so"
+            ],
+            ["--suite", "queue", "--target", "gemini"] + quick_flag,
+            mount_repo=True,
+        )
+        checkpoint_save()
+
+    def run_crdt() -> None:
+        syncer_in_container = args.crdt_syncer_bin
+        if not syncer_in_container:
+            default_linux_bin = repo_root / "tools" / "crdt-syncer" / "target" / "linux" / "release" / "gemini-crdt-syncer"
+            if default_linux_bin.exists():
+                syncer_in_container = "/work/tools/crdt-syncer/target/linux/release/gemini-crdt-syncer"
+        print("=== [CRDT + Syncer] gemini-crdt (CRDT.*) + Rust crdt-syncer (Valkey 9.1.1 + jemalloc) ===")
+        report["crdt"] = run_in_container_pair(
+            repo_root, gemini_img, gemini_img,
+            [
+                f"valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
+                f"--loadmodule {so_dir}/gemini_crdt.so --GeminiCRDT.site-id dc1"
+            ],
+            [
+                "--suite", "crdt", "--target", "gemini",
+                "--crdt-so", f"{so_dir}/gemini_crdt.so",
+                "--crdt-syncer-bin", syncer_in_container or "",
+                "--py-syncer", "/work/examples/crdt_syncer/crdt_syncer.py",
+            ] + quick_flag,
+            mount_repo=True,
+        )
+        checkpoint_save()
+
+    # Incremental single/multi-module selection mode
+    only_extra = any([
+        args.only_bitmap, args.only_timeseries, args.only_graph,
+        args.only_ratelimit, args.only_queue, args.only_crdt,
+    ])
+    if only_extra and not args.only_gemini:
+        if args.only_bitmap:
+            run_bitmap()
+        if args.only_timeseries:
+            run_timeseries()
+        if args.only_graph:
+            run_graph()
+        if args.only_ratelimit:
+            run_ratelimit()
+        if args.only_queue:
+            run_queue()
+        if args.only_crdt:
+            run_crdt()
         out_json.write_text(json.dumps(report, indent=2) + "\n")
         print(f"\nSaved raw results to {out_json}")
         gen_script = repo_root / "ci" / "gen_bench_charts.py"
@@ -1127,8 +1277,8 @@ def orchestrate(args: argparse.Namespace) -> None:
             subprocess.check_call([sys.executable, str(gen_script), str(out_json)])
         return
 
-    # --- Standalone benchmarks ---
-    print("=== [1/6] Standalone: gemini-module (Valkey 9.1 + jemalloc) ===")
+    # --- Full 9-Module Suite ---
+    print("=== [1/9] Standalone: gemini-module (bloom/json/search/bitmap on Valkey 9.1.1 + jemalloc) ===")
     report["standalone"]["gemini"] = run_in_container_pair(
         repo_root, gemini_img, gemini_img,
         [
@@ -1142,16 +1292,12 @@ def orchestrate(args: argparse.Namespace) -> None:
         mount_repo=True,
     )
 
-    print("=== [1b/6] Bitmap: gemini-bitmap (RB.*) vs Native Bitmap (Valkey 9.1 + jemalloc) ===")
-    report["bitmap"] = run_in_container_pair(
-        repo_root, gemini_img, gemini_img,
-        [
-            f"valkey-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no --loglevel warning "
-            f"--loadmodule {so_dir}/gemini_bitmap.so"
-        ],
-        ["--suite", "bitmap", "--target", "gemini"] + quick_flag,
-        mount_repo=True,
-    )
+    run_bitmap()
+    run_timeseries()
+    run_graph()
+    run_ratelimit()
+    run_queue()
+    run_crdt()
 
     if not args.only_gemini:
         print("=== [2/5] Standalone: RedisBloom 2.6.25 (Valkey 9.1 + jemalloc) ===")
@@ -1258,18 +1404,29 @@ def orchestrate(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Reproducible Head-to-Head Benchmark for gemini-module")
+    parser = argparse.ArgumentParser(description="Reproducible Head-to-Head Benchmark for gemini-module (Valkey 9.1.1, All 9 Modules)")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--suite", choices=["standalone", "cluster", "bitmap", "timeseries"], default="standalone")
+    parser.add_argument(
+        "--suite",
+        choices=["standalone", "cluster", "bitmap", "timeseries", "graph", "ratelimit", "queue", "crdt"],
+        default="standalone",
+    )
     parser.add_argument("--target", default="gemini")
     parser.add_argument("--ports", default="7001")
+    parser.add_argument("--crdt-so", default="/src/build/gemini_crdt.so", help=argparse.SUPPRESS)
+    parser.add_argument("--crdt-syncer-bin", default="", help="Path inside container to Linux gemini-crdt-syncer binary")
+    parser.add_argument("--py-syncer", default="/work/examples/crdt_syncer/crdt_syncer.py", help=argparse.SUPPRESS)
     parser.add_argument("--quick", action="store_true", help="Shorter dataset/duration for quick smoke run")
     parser.add_argument("--gemini-image", default="gemini-module:valkey9")
     parser.add_argument("--valkey-image", default="valkey/valkey-bundle:9.0")
     parser.add_argument("--redis-stack-image", default="")
-    parser.add_argument("--only-gemini", action="store_true", help="Re-run only gemini-module and merge with existing baseline JSON")
-    parser.add_argument("--only-bitmap", action="store_true", help="Re-run only gemini-bitmap vs native Redis bitmap and merge with existing JSON")
+    parser.add_argument("--only-gemini", action="store_true", help="Re-run only gemini-module targets and merge with existing baseline JSON")
+    parser.add_argument("--only-bitmap", action="store_true", help="Re-run only gemini-bitmap vs native Valkey bitmap and merge with existing JSON")
     parser.add_argument("--only-timeseries", action="store_true", help="Re-run only gemini-timeseries vs RedisTimeSeries and merge with existing JSON")
+    parser.add_argument("--only-graph", action="store_true", help="Re-run only gemini-graph vs Lua Set-BFS and merge with existing JSON")
+    parser.add_argument("--only-ratelimit", action="store_true", help="Re-run only gemini-ratelimit vs Lua and merge with existing JSON")
+    parser.add_argument("--only-queue", action="store_true", help="Re-run only gemini-queue vs BullMQ-style Lua and merge with existing JSON")
+    parser.add_argument("--only-crdt", action="store_true", help="Re-run only gemini-crdt + crdt-syncer and merge with existing JSON")
     args = parser.parse_args()
 
     if args.worker:

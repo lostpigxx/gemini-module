@@ -6,6 +6,22 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### Valkey 9.1.1 Benchmarks, Multi-Module Agent E2E & Hotspots (Phase 82)
+
+- **All-9-Module Valkey 9.1.1 Head-to-Head Benchmark Suite**: Upgraded `ci/head_to_head_bench.py` (+ `ci/bench_extra_modules.py`, `ci/gen_bench_charts.py`) to Valkey 9.1.1 across all 9 modules, adding `ratelimit` vs EVALSHA Lua, `queue` vs BullMQ-style multi-key Lua, `crdt` + Rust `gemini-crdt-syncer` vs Python syncer (Direct RESP / HTTP/2+zstd / `redb` resume), and `graph` vs Lua Set-BFS. Published updated SVG charts, raw JSON, and before/after hotspot audit in `doc/benchmarks/head_to_head_report.md` and `doc/benchmarks/valkey91_hotspots_and_audit.md`.
+- **Multi-Module AI Agent Workflow & RESP2/RESP3 Auditor**: Extended `examples/agent_graphrag/` (`demo.py`, `agent_workflow.py`, `protocol_audit.py`) to exercise `gemini-ratelimit` + `gemini-queue` + `gemini-search` + `gemini-graph` end-to-end under both RESP2 and RESP3 (161 checks, 0 findings).
+- **RESP3 & Cross-Module API Convergence (Breaking)**:
+  - `gemini-search`: Fixed `FT.HYBRID WITHSCORES NOCONTENT` silently dropping scores across sync, async, and cluster paths; RESP3 now always emits top-level `score` as a native RESP3 `double` (matching `FT.SEARCH`).
+  - `gemini-ratelimit`: Added `debt` to `RL.SETTLE`/`RL.RELEASE` adjustment maps; switched `allowed`/`settled` to `ValkeyModule_ReplyWithBool`; standardized typed domain error prefixes (`RLDUPLEASE`, `RLRULENOTFOUND`, `RLMAXRULES`, `RLMAXLEASES`, `RLCONFLICT`, `RLOVERFLOW`).
+  - `gemini-queue`: Switched `duplicate`/`ok`/`paused` to `ValkeyModule_ReplyWithBool`; aligned `Q.DEQUEUE` item field `attempt` → `attempts` (matching `Q.GET`); standardized typed domain error prefixes (`QNOTFOUND`, `QEXISTS`, `QBADSTATE`, `QLEASEMISMATCH`, `QLEASEEXPIRED`, `QMAXJOBS`, `QDEPNOTFOUND`, `QDEPCYCLE`).
+  - `gemini-graph`: Switched `found`/`truncated` to `ValkeyModule_ReplyWithBool` and floating-point fields (`weight`, `total_weight`, `score`, `dead_adj_ratio`) to `ValkeyModule_ReplyWithDouble`; aligned `G.PPR` replies to `[{node, score}]` maps (matching `G.NEIGHBORS`); standardized typed domain error prefixes (`GSUPERSEDED`, `GNODENOTFOUND`, `GNODEEXISTS`, `GEDGENOTFOUND`, `GDEPTHLIMIT`, `GOVERFLOW`); added `G.SUBGRAPH ... COMPACT` `[src, dst, type]` triple mode.
+- **Performance & Memory Hotspot Fixes**:
+  - `gemini-ratelimit`: Small-lease inline mode (`kSmallLeaseCap = 12`) with lazy `IndexedLeases*` promotion/drain-to-0 demotion, `CompactVec<T>`, stack-buffered `InlineVec<T, N>`, and zero-alloc replication — cutting 5k-tenant memory **-69.7%** (`18.66 → 5.65 MB`) and boosting `rl_bench` 3D `ACQUIRE+SETTLE` **2.86×**.
+  - `gemini-queue`: Cold-split optional/DAG fields into lazy `JobExtra*` (`sizeof(JobRecord)` `384 B → 144 B`), compact 5 B/bucket H2-tagged `SlotIdIndex`, and zero-copy stack-buffered `DequeueViews` — cutting 30k-job memory **-50.6%** (`18.78 → 9.28 MB`) and boosting `q_bench` fill **3.43×** / batch-32 dequeue **1.92×** / 16k DAG ACK **3.85×**.
+  - `gemini-graph`: Dense/adaptive-sparse SoA PPR with lazy per-node CSR transition cache + L1 early convergence (`G.PPR` **5.85×** faster on 5k/25k non-unit graphs, **11.7×** on 50k/250k `graph_bench`) and `G.SUBGRAPH COMPACT` (**1.29×** vs Lua Set-BFS).
+  - `gemini-search` (Phase 82): Added monotonic `PostingList::Cursor`, zero-copy `TagIndex` → `TextIndex` `DocCandRef` driving, deduplicated `ExpandStemTerms`, `TryEvaluateFastAndLimit` with `std::partial_sort`, lock-free atomic config cache, 50 ms cluster topology cache with 256-word atomic slot bitmask, single-CRC RPC decode, and immediate pre-`poll()` flush — lifting `BM25 Single` **2.19×** (`23.8k QPS`), `BM25 + TAG` **4.38×** (`13.1k QPS`, **2.56×** vs Redis Stack), and 3-Node Cluster Filtered KNN **+25.3%** (`22.9k QPS`).
+  - Excluded `tools/crdt-syncer/target/` in `.dockerignore` (reducing `Dockerfile.valkey9` build context from `5.23 GB` to `< 3 MB`).
+
 ### CI and releases
 
 - GitHub Actions now tests and packages Linux x86_64 and ARM64 only. Future releases will no longer include a macOS ARM64 archive.
