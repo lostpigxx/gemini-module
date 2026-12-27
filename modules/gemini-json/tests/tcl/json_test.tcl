@@ -678,6 +678,61 @@ test_assert "JSON.MSET rejects an uncreatable path atomically and preserves chil
   if {[r PTTL atomic_path] <= 0 || [r JSON.GET atomic_path .b] != 4} { error "missing TTL or value" }
 }
 
+test_assert "JSON.MSET interleaves staged roots and child edits without exposing a failed write" {
+  set first "mset\x00a"
+  set second "mset\x00b"
+  set doc {{"rows":[{"v":1},{"v":2}]}}
+  foreach key [list $first $second] {
+    r JSON.SET $key $ $doc
+    r PEXPIRE $key 60000
+  }
+  set expires [list [r PEXPIRETIME $first] [r PEXPIRETIME $second]]
+  set edits [list $first {$.rows[1,0,1].v} {[1,2]} $second .rows null \
+                  $second $ {{"child":[{},{}]}} $first {$.rows[1].v[0]} 3.5 \
+                  $second {$.child[*].n} 4]
+  set watch [redis_connect 127.0.0.1 $port]
+  redis_command $watch WATCH $first $second
+  r SET mset_wrong text
+  foreach {path json} [list {$..} bad $ bad $ 1] {
+    if {![catch {r JSON.SET mset_wrong $path $json} expected] ||
+        ![catch {r JSON.MSET {*}$edits mset_wrong $path $json} actual] || $actual ne $expected} {
+      error "error precedence mismatch for $path $json"
+    }
+  }
+  redis_command $watch MULTI
+  redis_command $watch PING
+  set result [redis_command $watch EXEC]
+  close $watch
+  if {$result ne "PONG" || [r JSON.GET $first] ne $doc || [r JSON.GET $second] ne $doc ||
+      [list [r PEXPIRETIME $first] [r PEXPIRETIME $second]] ne $expires} {
+    error "failed MSET changed a watched key or its expiry"
+  }
+  if {[r JSON.MSET {*}$edits] ne "OK" ||
+      [r JSON.GET $first] ne {{"rows":[{"v":[1,2]},{"v":[3.5,2]}]}} ||
+      [r JSON.GET $second] ne {{"child":[{"n":4},{"n":4}]}}} {
+    error "repeated key did not see the previous private document"
+  }
+  if {[r PEXPIRETIME $first] ne [lindex $expires 0] || [r PTTL $second] != -1} {
+    error "only the document whose root was replaced should lose its TTL"
+  }
+  r DEL $first $second mset_wrong
+}
+
+test_assert "JSON.MSET shares one path budget across documents before pruning repeated matches" {
+  set member [join [lrepeat 501 0] ,]
+  set path [format {$[%s][%s]} $member $member]
+  r JSON.SET mset_left $ {[[0]]}
+  r JSON.SET mset_right $ {[[0]]}
+  # Each path yields 251001 matches of one slot. Together they exceed the 500000 match limit.
+  if {[r JSON.MSET mset_left $path 1] ne "OK" ||
+      ![catch {r JSON.MSET mset_left $path 2 mset_right $path 3} err] ||
+      $err ne "ERR JSONPath evaluation limit exceeded" ||
+      [r JSON.GET mset_left] ne {[[1]]} || [r JSON.GET mset_right] ne {[[0]]}} {
+    error "per-command match budget or rollback failed"
+  }
+  r DEL mset_left mset_right
+}
+
 test_assert "JSON.SET and JSON.MSET agree on missing leaves and MSET rolls back earlier writes" {
   set doc {{"rows":[{},{}]}}
   set deep "[string repeat {[} 126]1[string repeat {]} 126]"

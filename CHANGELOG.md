@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### JSON multi-key writes
+
+- Share child path evaluation and depth checks between `JSON.SET` and `JSON.MSET`.
+  Repeated keys see earlier edits in the same batch. Only a successful batch publishes changes and notifies observers.
+
 ### Search English stemming (Phase 101)
 
 - Share ordered suffix rules for English indexing and query expansion. Preserve existing stems and
