@@ -1584,13 +1584,16 @@ static bool NumbersEqual(double a, double b) {
   return a == b;
 }
 
-bool JsonValue::IntEqualsDouble(int64_t i, double d) {
-  if (!std::isfinite(d)) return false;
-  if (std::trunc(d) != d) return false;
+std::optional<int64_t> JsonValue::ExactInt64(double d) {
+  if (!std::isfinite(d) || std::trunc(d) != d) return std::nullopt;
   constexpr double kMinInt64D = -9223372036854775808.0;
   constexpr double kMaxInt64ExclusiveD = 9223372036854775808.0;
-  if (d < kMinInt64D || d >= kMaxInt64ExclusiveD) return false;
-  return static_cast<int64_t>(d) == i;
+  if (d < kMinInt64D || d >= kMaxInt64ExclusiveD) return std::nullopt;
+  return static_cast<int64_t>(d);
+}
+
+bool JsonValue::IntEqualsDouble(int64_t i, double d) {
+  return ExactInt64(d) == i;
 }
 
 bool JsonValue::UintEqualsDouble(uint64_t u, double d) {

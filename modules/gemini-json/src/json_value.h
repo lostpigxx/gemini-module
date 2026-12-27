@@ -221,6 +221,7 @@ public:
   size_t MemoryUsage() const;
 
   bool DeepEqual(const JsonValue* other, EvalBudget* budget = nullptr) const;
+  static std::optional<int64_t> ExactInt64(double d);
   static bool IntEqualsDouble(int64_t i, double d);
   static bool UintEqualsDouble(uint64_t u, double d);
 

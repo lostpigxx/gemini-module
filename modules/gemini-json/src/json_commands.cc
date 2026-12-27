@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <string_view>
@@ -737,363 +738,300 @@ static int CmdType(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   return VALKEYMODULE_OK;
 }
 
-// --- JSON.ARRAPPEND ---
-static int CmdArrAppend(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 4) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
+// --- JSON array commands ---
 
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
+using OwnedJsonValue = std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)>;
+
+// The path is borrowed from the parser cache until Resolve. Parsing the
+// remaining command arguments never requests another path. Keyspace callbacks
+// may evict it, so only the legacy flag survives into the edit and reply steps.
+static JsonValue* OpenArrayWrite(ValkeyModuleCtx* ctx, ValkeyModuleString* name, ValkeyModuleString* path_arg,
+                                 const JsonPath*& path) {
+  auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, name, VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
+    return nullptr;
+  }
   auto* root = GetJsonValue(key);
-  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-
-  std::vector<JsonValue*> values;
-  for (int i = 3; i < argc; i++) {
-    auto* v = ParseJsonArg(ctx, argv[i]);
-    if (!v) {
-      for (auto* prev : values) JsonValue::Destroy(prev);
-      return VALKEYMODULE_OK;
-    }
-    values.push_back(v);
+  if (!root) {
+    ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+    return nullptr;
   }
+  if (path_arg) {
+    path = ParsePathFromArgCached(ctx, path_arg);
+    if (!path) return nullptr;
+  } else {
+    static const JsonPath root_path{{PathSegment{}}, true};
+    path = &root_path;
+  }
+  return root;
+}
 
+// The budget owns temporary scalar views into typed arrays. Keep it alive until
+// the last match has been consumed, without unboxing arrays just to check types.
+struct ArrayWriteTargets {
   EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) {
-    for (auto* v : values) JsonValue::Destroy(v);
-    return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-  }
-  int max_val_depth = 0;
-  for (auto* v : values) {
-    max_val_depth = std::max(max_val_depth, static_cast<int>(CalcDepth(v)));
-  }
+  std::vector<PathMatch> matches;
+  bool legacy = false;
 
-  if (path.is_legacy) {
-    if (matches.empty() || !matches[0].value->IsArray()) {
-      for (auto* v : values) JsonValue::Destroy(v);
-      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
+  bool Resolve(ValkeyModuleCtx* ctx, JsonValue* root, const JsonPath& path) {
+    legacy = path.is_legacy;
+    budget.read_only = true;
+    matches = EvaluatePath(path, root, budget);
+    if (budget.exhausted) {
+      ValkeyModule_ReplyWithError(ctx, kPathLimit);
+      return false;
     }
-    if (matches[0].depth + 1 + max_val_depth > kMaxJsonDepth) {
-      for (auto* v : values) JsonValue::Destroy(v);
-      return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
+    if (!legacy) return true;
+    if (matches.empty() || !matches.front().value->IsArray()) {
+      ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
+      return false;
     }
-    auto* arr = matches[0].value;
-    for (auto* v : values) arr->ArrayAppend(v);
-    NotifyJsonEvent(ctx, "json.arrappend", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
-    return ValkeyModule_ReplyWithLongLong(ctx, arr->ArrayLen());
+    matches.resize(1);
+    return true;
   }
+};
 
-  for (const auto& m : matches) {
-    if (m.value->IsArray() && m.depth + 1 + max_val_depth > kMaxJsonDepth) {
-      for (auto* v : values) JsonValue::Destroy(v);
-      return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
-    }
+static void PublishArrayChange(ValkeyModuleCtx* ctx, const char* event, ValkeyModuleString* key) {
+  NotifyJsonEvent(ctx, event, key);
+  ValkeyModule_ReplicateVerbatim(ctx);
+}
+
+static void ReplyArrayResult(ValkeyModuleCtx* ctx, uint32_t length) {
+  ValkeyModule_ReplyWithLongLong(ctx, length);
+}
+
+static void ReplyArrayResult(ValkeyModuleCtx* ctx, const std::optional<std::string>& popped) {
+  if (popped)
+    ValkeyModule_ReplyWithStringBuffer(ctx, popped->data(), popped->size());
+  else
+    ValkeyModule_ReplyWithNull(ctx);
+}
+
+// JSONPath edits retain nested arrays: an outer pop or trim can consume the
+// already-edited child. Run the deepest targets first and never read a match
+// again after its parent may have moved it. Each location owns one result.
+// The edit fills its reply slot and reports whether to publish the command.
+template <typename Result, typename Edit>
+static bool EditMatchedArrays(ValkeyModuleCtx* ctx, const std::vector<PathMatch>& matches, Edit edit) {
+  std::vector<size_t> order;
+  order.reserve(matches.size());
+  for (size_t i = 0; i < matches.size(); ++i) {
+    if (matches[i].value->IsArray()) order.push_back(i);
   }
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return matches[a].depth > matches[b].depth; });
 
-  // Mutate deepest arrays first so unpacking an outer InlineArray never invalidates
-  // inner match pointers, while buffering replies to preserve original match order.
-  std::vector<size_t> order(matches.size());
-  for (size_t i = 0; i < matches.size(); i++) order[i] = i;
-  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-    return matches[a].depth > matches[b].depth;
-  });
-
-  std::vector<int64_t> reply_lens(matches.size(), -1);
-  std::unordered_map<MatchLocKey, int64_t, MatchLocHash> done_locs;
+  // Pointers to map elements survive rehash. Repeated POP targets share the
+  // same serialized value, and non-array slots have no result.
+  std::unordered_map<MatchLocKey, Result, MatchLocHash> results;
+  std::vector<const Result*> replies(matches.size(), nullptr);
   bool changed = false;
-  for (size_t p = 0; p < order.size(); p++) {
-    size_t idx = order[p];
-    auto& m = matches[idx];
-    if (!m.value->IsArray()) continue;
-    MatchLocKey loc = MakeMatchLoc(m);
-    if (auto it = done_locs.find(loc); it != done_locs.end()) {
-      reply_lens[idx] = it->second;
-      continue;
-    }
-    for (auto* v : values) m.value->ArrayAppend(v->Clone());
-    int64_t new_len = static_cast<int64_t>(m.value->ArrayLen());
-    done_locs.emplace(std::move(loc), new_len);
-    reply_lens[idx] = new_len;
-    changed = true;
+  for (size_t i : order) {
+    const auto& match = matches[i];
+    auto [it, first] = results.try_emplace(MakeMatchLoc(match));
+    if (first && edit(match.value, it->second)) changed = true;
+    replies[i] = &it->second;
   }
-  for (auto* v : values) JsonValue::Destroy(v);
+  ValkeyModule_ReplyWithArray(ctx, replies.size());
+  for (const auto* reply : replies) {
+    if (reply)
+      ReplyArrayResult(ctx, *reply);
+    else
+      ValkeyModule_ReplyWithNull(ctx);
+  }
+  return changed;
+}
 
-  ValkeyModule_ReplyWithArray(ctx, matches.size());
-  for (size_t i = 0; i < matches.size(); i++) {
-    if (reply_lens[i] < 0) ValkeyModule_ReplyWithNull(ctx);
-    else ValkeyModule_ReplyWithLongLong(ctx, reply_lens[i]);
+// APPEND, INSERT and TRIM report the resulting length. A legacy path returns
+// a scalar, while JSONPath keeps the original number and order of matches.
+template <typename Edit>
+static int EditArrayLengths(ValkeyModuleCtx* ctx, ValkeyModuleString* key, const char* event,
+                            const ArrayWriteTargets& targets, Edit edit) {
+  auto edit_and_measure = [&](JsonValue* array, uint32_t& length) {
+    const bool changed = edit(array);
+    length = array->ArrayLen();
+    return changed;
+  };
+  if (targets.legacy) {
+    uint32_t length;
+    const bool changed = edit_and_measure(targets.matches.front().value, length);
+    if (changed) PublishArrayChange(ctx, event, key);
+    return ValkeyModule_ReplyWithLongLong(ctx, length);
   }
-  if (changed) {
-    NotifyJsonEvent(ctx, "json.arrappend", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
-  }
+  const bool changed = EditMatchedArrays<uint32_t>(ctx, targets.matches, edit_and_measure);
+  if (changed) PublishArrayChange(ctx, event, key);
   return VALKEYMODULE_OK;
 }
 
+// Negative indices count from the end. Clamping and boundary errors depend on
+// the command, so keep the full signed value until the caller checks it.
+static int64_t RelativeArrayIndex(int64_t index, int64_t len) {
+  return index < 0 ? index + len : index;
+}
+
+static const char* ValidateArrayGrowth(const std::vector<PathMatch>& matches, int value_depth,
+                                       std::optional<int64_t> insert_at) {
+  for (const auto& match : matches) {
+    if (!match.value->IsArray()) continue;
+    if (match.depth + 1 + value_depth > kMaxJsonDepth) return "ERR maximum nesting depth exceeded";
+    if (insert_at) {
+      const int64_t len = match.value->ArrayLen();
+      const auto pos = RelativeArrayIndex(*insert_at, len);
+      if (pos < 0 || pos > len) return "ERR index out of range";
+    }
+  }
+  return nullptr;
+}
+
+// A legacy write transfers each parsed node to its only target. JSONPath keeps
+// the originals for cloning. ArrayAppend/ArrayInsert take ownership on success.
+static void AddArrayValues(JsonValue* array, std::vector<OwnedJsonValue>& values, bool legacy,
+                           std::optional<int64_t> insert_at) {
+  uint32_t pos = insert_at ? static_cast<uint32_t>(RelativeArrayIndex(*insert_at, array->ArrayLen())) : 0;
+  for (auto& value : values) {
+    OwnedJsonValue child(legacy ? value.release() : value->Clone(), JsonValue::Destroy);
+    if (!child) break;
+    const bool added = insert_at ? array->ArrayInsert(pos++, child.get()) : array->ArrayAppend(child.get());
+    if (added) child.release();
+  }
+}
+
+enum class ArrayGrowth { kAppend, kInsert };
+
+static int GrowArrays(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc, ArrayGrowth operation) {
+  const bool insert = operation == ArrayGrowth::kInsert;
+  const int first_value = insert ? 4 : 3;
+  if (argc <= first_value) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
+
+  const JsonPath* path = nullptr;
+  auto* root = OpenArrayWrite(ctx, argv[1], argv[2], path);
+  if (!root) return VALKEYMODULE_OK;
+  std::optional<int64_t> insert_at;
+  if (insert) {
+    long long index;
+    if (ValkeyModule_StringToLongLong(argv[3], &index) != VALKEYMODULE_OK) {
+      return ValkeyModule_ReplyWithError(ctx, "ERR invalid index");
+    }
+    insert_at = index;
+  }
+
+  std::vector<OwnedJsonValue> values;
+  int max_depth = 0;
+  for (int i = first_value; i < argc; ++i) {
+    values.emplace_back(ParseJsonArg(ctx, argv[i]), JsonValue::Destroy);
+    if (!values.back()) return VALKEYMODULE_OK;
+    max_depth = std::max(max_depth, static_cast<int>(CalcDepth(values.back().get())));
+  }
+  ArrayWriteTargets targets;
+  if (!targets.Resolve(ctx, root, *path)) return VALKEYMODULE_OK;
+  // Validate every array before touching any of them, including mixed-depth matches.
+  if (const char* error = ValidateArrayGrowth(targets.matches, max_depth, insert_at)) {
+    return ValkeyModule_ReplyWithError(ctx, error);
+  }
+  const char* event = insert ? "json.arrinsert" : "json.arrappend";
+  return EditArrayLengths(ctx, argv[1], event, targets, [&](JsonValue* array) {
+    AddArrayValues(array, values, targets.legacy, insert_at);
+    return true;  // APPEND and INSERT publish once they reach any validated array.
+  });
+}
+
+static int CmdArrAppend(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  return GrowArrays(ctx, argv, argc, ArrayGrowth::kAppend);
+}
+
+static int CmdArrInsert(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
+  return GrowArrays(ctx, argv, argc, ArrayGrowth::kInsert);
+}
+
 // --- JSON.ARRINDEX ---
+
+// The bounds are already a nonempty half-open range. Resolve the needle once
+// before scanning, so compact integer arrays require neither boxing nor casts.
+static int64_t FindInIntArray(const int64_t* data, int64_t start, int64_t stop, const JsonValue& needle) {
+  if (!needle.IsNumber() || needle.IsUnsigned()) return -1;
+  std::optional<int64_t> target;
+  if (needle.IsInteger())
+    target = needle.GetInteger();
+  else
+    target = JsonValue::ExactInt64(needle.GetNumber());
+  if (!target) return -1;
+
+  const auto* found = std::find(data + start, data + stop, *target);
+  return found == data + stop ? -1 : found - data;
+}
+
+static int64_t FindInDoubleArray(const double* data, int64_t start, int64_t stop, const JsonValue& needle) {
+  if (!needle.IsNumber()) return -1;
+  if (!needle.IsInteger()) {
+    const auto* found = std::find(data + start, data + stop, needle.GetNumber());
+    return found == data + stop ? -1 : found - data;
+  }
+  // Converting the integer to double would round distinct values above 2^53.
+  if (needle.IsUnsigned()) {
+    const auto target = needle.GetUnsigned();
+    for (int64_t i = start; i < stop; ++i) {
+      if (JsonValue::UintEqualsDouble(target, data[i])) return i;
+    }
+  } else {
+    const auto target = needle.GetInteger();
+    for (int64_t i = start; i < stop; ++i) {
+      if (JsonValue::IntEqualsDouble(target, data[i])) return i;
+    }
+  }
+  return -1;
+}
+
+static int64_t FindArrayIndex(const JsonValue& array, const JsonValue& needle, int64_t start_arg, int64_t stop_arg) {
+  const int64_t len = array.ArrayLen();
+  if (len == 0) return -1;
+  // RedisJSON v8.12.0 clamps start to an element even when start >= len.
+  // The exclusive stop defaults to len for both an omitted stop and zero.
+  const auto start = std::clamp<int64_t>(RelativeArrayIndex(start_arg, len), 0, len - 1);
+  const auto stop = stop_arg == 0 ? len : std::clamp<int64_t>(RelativeArrayIndex(stop_arg, len), 0, len);
+  if (start >= stop) return -1;
+  if (array.IsIntArray()) return FindInIntArray(array.IntArrayData(), start, stop, needle);
+  if (array.IsDoubleArray()) return FindInDoubleArray(array.DoubleArrayData(), start, stop, needle);
+  for (int64_t i = start; i < stop; ++i) {
+    if (array.ArrayGet(static_cast<uint32_t>(i))->DeepEqual(&needle)) return i;
+  }
+  return -1;
+}
+
 static int CmdArrIndex(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 4 || argc > 6) return ValkeyModule_WrongArity(ctx);
   ValkeyModule_AutoMemory(ctx);
 
   auto* root = OpenReadOnly(ctx, argv[1], nullptr);
   if (!root) return VALKEYMODULE_OK;
+  const auto* path = ParsePathFromArgCached(ctx, argv[2]);
+  if (!path) return VALKEYMODULE_OK;
+  OwnedJsonValue needle(ParseJsonArg(ctx, argv[3]), JsonValue::Destroy);
+  if (!needle) return VALKEYMODULE_OK;
 
-  JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-
-  auto* search_val = ParseJsonArg(ctx, argv[3]);
-  if (!search_val) return VALKEYMODULE_OK;
-
-  long long start_arg = 0, stop_arg = 0;
-  bool stop_set = false;
-  if (argc >= 5) {
-    if (ValkeyModule_StringToLongLong(argv[4], &start_arg) != VALKEYMODULE_OK) {
-      JsonValue::Destroy(search_val);
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid start index");
-    }
+  long long start = 0, stop = 0;
+  if (argc >= 5 && ValkeyModule_StringToLongLong(argv[4], &start) != VALKEYMODULE_OK) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid start index");
   }
-  if (argc >= 6) {
-    if (ValkeyModule_StringToLongLong(argv[5], &stop_arg) != VALKEYMODULE_OK) {
-      JsonValue::Destroy(search_val);
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid stop index");
-    }
-    stop_set = true;
+  if (argc >= 6 && ValkeyModule_StringToLongLong(argv[5], &stop) != VALKEYMODULE_OK) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid stop index");
   }
 
   EvalBudget budget;
   budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) {
-    JsonValue::Destroy(search_val);
-    return ValkeyModule_ReplyWithError(ctx, kPathLimit);
+  auto matches = EvaluatePath(*path, root, budget);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
+  if (path->is_legacy) {
+    if (matches.empty()) return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist");
+    if (!matches.front().value->IsArray()) return ValkeyModule_ReplyWithError(ctx, "ERR path is not an array");
+    return ValkeyModule_ReplyWithLongLong(ctx, FindArrayIndex(*matches.front().value, *needle, start, stop));
   }
-
-  auto FindIndex = [&](JsonValue* arr_val) -> long long {
-    int64_t len = static_cast<int64_t>(arr_val->ArrayLen());
-    if (len == 0) return -1;
-    // RedisJSON v8.12.0: clamp start to [0, len - 1] on non-empty arrays;
-    // stop == 0 (omitted or explicit) means end of array (len).
-    int64_t s = start_arg < 0 ? start_arg + len : start_arg;
-    if (s < 0) s = 0;
-    if (s >= len) s = len - 1;
-    int64_t e = (!stop_set || stop_arg == 0) ? len : (stop_arg < 0 ? stop_arg + len : stop_arg);
-    if (e < 0) e = 0;
-    if (e > len) e = len;
-    if (arr_val->IsIntArray()) {
-      if (search_val->Type() != JsonType::kInteger && search_val->Type() != JsonType::kNumber) {
-        return -1;
-      }
-      const int64_t* data = arr_val->IntArrayData();
-      if (search_val->Type() == JsonType::kInteger) {
-        if (search_val->IsUnsigned()) return -1;
-        int64_t target = search_val->GetInteger();
-        for (int64_t i = s; i < e; i++) {
-          if (data[i] == target) return static_cast<long long>(i);
-        }
-      } else {
-        double target = search_val->GetNumber();
-        if (!std::isfinite(target) || std::trunc(target) != target ||
-            target < -9223372036854775808.0 || target >= 9223372036854775808.0) {
-          return -1;
-        }
-        int64_t itarget = static_cast<int64_t>(target);
-        for (int64_t i = s; i < e; i++) {
-          if (data[i] == itarget) return static_cast<long long>(i);
-        }
-      }
-      return -1;
-    }
-    if (arr_val->IsDoubleArray()) {
-      if (search_val->Type() != JsonType::kInteger && search_val->Type() != JsonType::kNumber) {
-        return -1;
-      }
-      const double* data = arr_val->DoubleArrayData();
-      if (search_val->Type() == JsonType::kInteger) {
-        if (search_val->IsUnsigned()) {
-          uint64_t target = search_val->GetUnsigned();
-          for (int64_t i = s; i < e; i++) {
-            if (JsonValue::UintEqualsDouble(target, data[i])) return static_cast<long long>(i);
-          }
-        } else {
-          int64_t target = search_val->GetInteger();
-          for (int64_t i = s; i < e; i++) {
-            if (JsonValue::IntEqualsDouble(target, data[i])) return static_cast<long long>(i);
-          }
-        }
-        return -1;
-      }
-      double target = search_val->GetNumber();
-      for (int64_t i = s; i < e; i++) {
-        if (data[i] == target) return static_cast<long long>(i);
-      }
-      return -1;
-    }
-    for (int64_t i = s; i < e; i++) {
-      if (i >= 0 && i < len &&
-          arr_val->ArrayGet(static_cast<uint32_t>(i))->DeepEqual(search_val)) {
-        return static_cast<long long>(i);
-      }
-    }
-    return -1;
-  };
-
-  if (path.is_legacy) {
-    if (matches.empty()) {
-      JsonValue::Destroy(search_val);
-      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist");
-    }
-    if (!matches[0].value->IsArray()) {
-      JsonValue::Destroy(search_val);
-      return ValkeyModule_ReplyWithError(ctx, "ERR path is not an array");
-    }
-    long long idx = FindIndex(matches[0].value);
-    JsonValue::Destroy(search_val);
-    return ValkeyModule_ReplyWithLongLong(ctx, idx);
-  }
-
   ValkeyModule_ReplyWithArray(ctx, matches.size());
-  for (auto& m : matches) {
-    if (!m.value->IsArray()) {
+  for (const auto& match : matches) {
+    if (!match.value->IsArray())
       ValkeyModule_ReplyWithNull(ctx);
-      continue;
-    }
-    ValkeyModule_ReplyWithLongLong(ctx, FindIndex(m.value));
-  }
-  JsonValue::Destroy(search_val);
-  return VALKEYMODULE_OK;
-}
-
-// --- JSON.ARRINSERT ---
-static int CmdArrInsert(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc < 5) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  auto* root = GetJsonValue(key);
-  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-
-  long long index_arg;
-  if (ValkeyModule_StringToLongLong(argv[3], &index_arg) != VALKEYMODULE_OK)
-    return ValkeyModule_ReplyWithError(ctx, "ERR invalid index");
-
-  std::vector<JsonValue*> values;
-  for (int i = 4; i < argc; i++) {
-    auto* v = ParseJsonArg(ctx, argv[i]);
-    if (!v) {
-      for (auto* prev : values) JsonValue::Destroy(prev);
-      return VALKEYMODULE_OK;
-    }
-    values.push_back(v);
-  }
-
-  EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) {
-    for (auto* v : values) JsonValue::Destroy(v);
-    return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-  }
-  int max_val_depth = 0;
-  for (auto* v : values) {
-    max_val_depth = std::max(max_val_depth, static_cast<int>(CalcDepth(v)));
-  }
-
-  if (path.is_legacy) {
-    if (matches.empty() || !matches[0].value->IsArray()) {
-      for (auto* v : values) JsonValue::Destroy(v);
-      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
-    }
-    if (matches[0].depth + 1 + max_val_depth > kMaxJsonDepth) {
-      for (auto* v : values) JsonValue::Destroy(v);
-      return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
-    }
-    auto* arr = matches[0].value;
-    int64_t len = static_cast<int64_t>(arr->ArrayLen());
-    int64_t idx = index_arg < 0 ? index_arg + len : index_arg;
-    if (idx < 0 || idx > len) {
-      for (auto* v : values) JsonValue::Destroy(v);
-      return ValkeyModule_ReplyWithError(ctx, "ERR index out of range");
-    }
-    for (size_t i = 0; i < values.size(); i++) {
-      arr->ArrayInsert(static_cast<uint32_t>(idx + static_cast<int64_t>(i)), values[i]);
-    }
-    NotifyJsonEvent(ctx, "json.arrinsert", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
-    return ValkeyModule_ReplyWithLongLong(ctx, arr->ArrayLen());
-  }
-
-  // Pre-validate depth and insertion index for ALL matched arrays before
-  // mutating any target (all-or-nothing atomicity).
-  for (const auto& m : matches) {
-    if (!m.value->IsArray()) continue;
-    if (m.depth + 1 + max_val_depth > kMaxJsonDepth) {
-      for (auto* v : values) JsonValue::Destroy(v);
-      return ValkeyModule_ReplyWithError(ctx, "ERR maximum nesting depth exceeded");
-    }
-    int64_t len = static_cast<int64_t>(m.value->ArrayLen());
-    int64_t idx = index_arg < 0 ? index_arg + len : index_arg;
-    if (idx < 0 || idx > len) {
-      for (auto* v : values) JsonValue::Destroy(v);
-      return ValkeyModule_ReplyWithError(ctx, "ERR index out of range");
-    }
-  }
-
-  // Mutate deepest arrays first so unpacking an outer InlineArray never invalidates
-  // inner match pointers, while buffering replies to preserve original match order.
-  std::vector<size_t> order(matches.size());
-  for (size_t i = 0; i < matches.size(); i++) order[i] = i;
-  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-    return matches[a].depth > matches[b].depth;
-  });
-
-  std::vector<int64_t> reply_lens(matches.size(), -1);
-  std::unordered_map<MatchLocKey, int64_t, MatchLocHash> done_locs;
-
-  bool changed = false;
-  for (size_t pos : order) {
-    auto& m = matches[pos];
-    if (!m.value->IsArray()) continue;
-    MatchLocKey loc = MakeMatchLoc(m);
-    if (auto it = done_locs.find(loc); it != done_locs.end()) {
-      reply_lens[pos] = it->second;
-      continue;
-    }
-    auto* arr = m.value;
-    int64_t len = static_cast<int64_t>(arr->ArrayLen());
-    int64_t idx = index_arg < 0 ? index_arg + len : index_arg;
-    for (size_t i = 0; i < values.size(); i++) {
-      auto* cloned = values[i]->Clone();
-      if (!cloned) break;
-      arr->ArrayInsert(static_cast<uint32_t>(idx + static_cast<int64_t>(i)), cloned);
-    }
-    int64_t new_len = static_cast<int64_t>(arr->ArrayLen());
-    done_locs.emplace(std::move(loc), new_len);
-    reply_lens[pos] = new_len;
-    changed = true;
-  }
-  for (auto* v : values) JsonValue::Destroy(v);
-
-  ValkeyModule_ReplyWithArray(ctx, matches.size());
-  for (int64_t rlen : reply_lens) {
-    if (rlen < 0) ValkeyModule_ReplyWithNull(ctx);
-    else ValkeyModule_ReplyWithLongLong(ctx, rlen);
-  }
-  if (changed) {
-    NotifyJsonEvent(ctx, "json.arrinsert", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
+    else
+      ValkeyModule_ReplyWithLongLong(ctx, FindArrayIndex(*match.value, *needle, start, stop));
   }
   return VALKEYMODULE_OK;
 }
@@ -1134,193 +1072,79 @@ static int CmdArrLen(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) 
 }
 
 // --- JSON.ARRPOP ---
+static JsonValue* PopArrayElement(JsonValue* array, int64_t index) {
+  const int64_t len = array->ArrayLen();
+  if (len == 0) return nullptr;
+  const auto pos = std::clamp<int64_t>(RelativeArrayIndex(index, len), 0, len - 1);
+  return array->ArrayPop(static_cast<int32_t>(pos));
+}
+
 static int CmdArrPop(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc < 2 || argc > 4) return ValkeyModule_WrongArity(ctx);
   ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  auto* root = GetJsonValue(key);
-  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  JsonPath path;
-  if (argc >= 3) {
-    if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-  } else {
-    path.segments.push_back({PathSegType::kRoot, {}, 0, {}});
-    path.is_legacy = true;
+  const JsonPath* path = nullptr;
+  auto* root = OpenArrayWrite(ctx, argv[1], argc >= 3 ? argv[2] : nullptr, path);
+  if (!root) return VALKEYMODULE_OK;
+  long long index = -1;
+  if (argc == 4 && ValkeyModule_StringToLongLong(argv[3], &index) != VALKEYMODULE_OK) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR invalid index");
   }
 
-  long long pop_index_arg = -1;
-  if (argc == 4) {
-    if (ValkeyModule_StringToLongLong(argv[3], &pop_index_arg) != VALKEYMODULE_OK)
-      return ValkeyModule_ReplyWithError(ctx, "ERR invalid index");
-  }
-
-  auto PopResolved = [&](JsonValue* arr) -> JsonValue* {
-    int64_t len = static_cast<int64_t>(arr->ArrayLen());
-    if (len == 0) return nullptr;
-    int64_t idx = pop_index_arg < 0 ? pop_index_arg + len : pop_index_arg;
-    if (idx < 0) idx = 0;
-    if (idx >= len) idx = len - 1;
-    return arr->ArrayPop(static_cast<int32_t>(idx));
-  };
-
-  EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-
-  if (path.is_legacy) {
-    if (matches.empty() || !matches[0].value->IsArray())
-      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
-    auto* arr = matches[0].value;
-    if (arr->ArrayLen() == 0) return ValkeyModule_ReplyWithNull(ctx);
-    auto* popped = PopResolved(arr);
+  ArrayWriteTargets targets;
+  if (!targets.Resolve(ctx, root, *path)) return VALKEYMODULE_OK;
+  if (targets.legacy) {
+    OwnedJsonValue popped(PopArrayElement(targets.matches.front().value, index), JsonValue::Destroy);
     if (!popped) return ValkeyModule_ReplyWithNull(ctx);
-    ReplyWithJsonValue(ctx, popped);
-    JsonValue::Destroy(popped);
-    NotifyJsonEvent(ctx, "json.arrpop", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
+    ReplyWithJsonValue(ctx, popped.get());
+    PublishArrayChange(ctx, "json.arrpop", argv[1]);
     return VALKEYMODULE_OK;
   }
-
-  // Process deepest arrays first to avoid UAF if an outer array pops an inner matched array.
-  std::vector<size_t> order(matches.size());
-  for (size_t i = 0; i < matches.size(); i++) order[i] = i;
-  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-    return matches[a].depth > matches[b].depth;
-  });
-
-  std::vector<std::string> replies(matches.size());
-  std::vector<bool> has_reply(matches.size(), false);
-  std::unordered_map<MatchLocKey, std::pair<bool, std::string>, MatchLocHash> done_locs;
-  bool changed = false;
-  for (size_t idx : order) {
-    auto& m = matches[idx];
-    if (!m.value->IsArray()) continue;
-    MatchLocKey loc = MakeMatchLoc(m);
-    if (auto it = done_locs.find(loc); it != done_locs.end()) {
-      has_reply[idx] = it->second.first;
-      replies[idx] = it->second.second;
-      continue;
-    }
-    if (m.value->ArrayLen() == 0) {
-      done_locs.emplace(std::move(loc), std::make_pair(false, std::string()));
-      continue;
-    }
-    auto* popped = PopResolved(m.value);
-    if (!popped) {
-      done_locs.emplace(std::move(loc), std::make_pair(false, std::string()));
-      continue;
-    }
-    replies[idx] = JsonSerialize(popped);
-    has_reply[idx] = true;
-    done_locs.emplace(std::move(loc), std::make_pair(true, replies[idx]));
-    JsonValue::Destroy(popped);
-    changed = true;
-  }
-
-  ValkeyModule_ReplyWithArray(ctx, matches.size());
-  for (size_t i = 0; i < matches.size(); i++) {
-    if (!has_reply[i]) ValkeyModule_ReplyWithNull(ctx);
-    else ValkeyModule_ReplyWithStringBuffer(ctx, replies[i].data(), replies[i].size());
-  }
-  if (changed) {
-    NotifyJsonEvent(ctx, "json.arrpop", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
+  auto pop = [index](JsonValue* array, std::optional<std::string>& reply) {
+    OwnedJsonValue popped(PopArrayElement(array, index), JsonValue::Destroy);
+    if (!popped) return false;
+    reply = JsonSerialize(popped.get());
+    return true;
+  };
+  if (EditMatchedArrays<std::optional<std::string>>(ctx, targets.matches, pop)) {
+    PublishArrayChange(ctx, "json.arrpop", argv[1]);
   }
   return VALKEYMODULE_OK;
 }
 
 // --- JSON.ARRTRIM ---
+static bool TrimArray(JsonValue* array, int64_t start_arg, int64_t stop_arg) {
+  const int64_t len = array->ArrayLen();
+  if (len == 0) return false;
+  // TRIM has an inclusive stop. An entirely out-of-range slice empties the array.
+  const auto start = std::max<int64_t>(RelativeArrayIndex(start_arg, len), 0);
+  const auto stop = std::min(RelativeArrayIndex(stop_arg, len), len - 1);
+  if (start > stop) {
+    array->Clear();
+    return true;
+  }
+  if (start == 0 && stop == len - 1) return false;
+  array->ArrayTrim(static_cast<uint32_t>(start), static_cast<uint32_t>(stop));
+  return true;
+}
+
 static int CmdArrTrim(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
   if (argc != 5) return ValkeyModule_WrongArity(ctx);
   ValkeyModule_AutoMemory(ctx);
 
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  auto* root = GetJsonValue(key);
-  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-
-  long long start_arg, stop_arg;
-  if (ValkeyModule_StringToLongLong(argv[3], &start_arg) != VALKEYMODULE_OK ||
-      ValkeyModule_StringToLongLong(argv[4], &stop_arg) != VALKEYMODULE_OK)
+  const JsonPath* path = nullptr;
+  auto* root = OpenArrayWrite(ctx, argv[1], argv[2], path);
+  if (!root) return VALKEYMODULE_OK;
+  long long start, stop;
+  if (ValkeyModule_StringToLongLong(argv[3], &start) != VALKEYMODULE_OK ||
+      ValkeyModule_StringToLongLong(argv[4], &stop) != VALKEYMODULE_OK) {
     return ValkeyModule_ReplyWithError(ctx, "ERR invalid index");
-
-  EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-
-  auto TrimResolved = [&](JsonValue* arr) -> bool {
-    int64_t len = static_cast<int64_t>(arr->ArrayLen());
-    if (len == 0) return false;
-    int64_t s = start_arg < 0 ? start_arg + len : start_arg;
-    int64_t e = stop_arg < 0 ? stop_arg + len : stop_arg;
-    if (s < 0) s = 0;
-    if (e < 0 || s >= len || s > e) {
-      arr->Clear();
-      return true;
-    }
-    if (e >= len) e = len - 1;
-    if (s == 0 && e == len - 1) return false;
-    arr->ArrayTrim(static_cast<uint32_t>(s), static_cast<uint32_t>(e));
-    return true;
-  };
-
-  if (path.is_legacy) {
-    if (matches.empty() || !matches[0].value->IsArray())
-      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not an array");
-    auto* arr = matches[0].value;
-    if (TrimResolved(arr)) {
-      NotifyJsonEvent(ctx, "json.arrtrim", argv[1]);
-      ValkeyModule_ReplicateVerbatim(ctx);
-    }
-    return ValkeyModule_ReplyWithLongLong(ctx, arr->ArrayLen());
   }
 
-  // Process deepest arrays first to avoid UAF if an outer trim destroys inner matched arrays.
-  std::vector<size_t> order(matches.size());
-  for (size_t i = 0; i < matches.size(); i++) order[i] = i;
-  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-    return matches[a].depth > matches[b].depth;
-  });
-
-  std::vector<long long> new_lens(matches.size(), -1);
-  std::unordered_map<MatchLocKey, long long, MatchLocHash> done_locs;
-  bool changed = false;
-  for (size_t idx : order) {
-    auto& m = matches[idx];
-    if (!m.value->IsArray()) continue;
-    MatchLocKey loc = MakeMatchLoc(m);
-    if (auto it = done_locs.find(loc); it != done_locs.end()) {
-      new_lens[idx] = it->second;
-      continue;
-    }
-    if (TrimResolved(m.value)) changed = true;
-    long long nlen = static_cast<long long>(m.value->ArrayLen());
-    done_locs.emplace(std::move(loc), nlen);
-    new_lens[idx] = nlen;
-  }
-
-  ValkeyModule_ReplyWithArray(ctx, matches.size());
-  for (size_t i = 0; i < matches.size(); i++) {
-    if (new_lens[i] < 0) ValkeyModule_ReplyWithNull(ctx);
-    else ValkeyModule_ReplyWithLongLong(ctx, new_lens[i]);
-  }
-  if (changed) {
-    NotifyJsonEvent(ctx, "json.arrtrim", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
-  }
-  return VALKEYMODULE_OK;
+  ArrayWriteTargets targets;
+  if (!targets.Resolve(ctx, root, *path)) return VALKEYMODULE_OK;
+  return EditArrayLengths(ctx, argv[1], "json.arrtrim", targets,
+                          [&](JsonValue* array) { return TrimArray(array, start, stop); });
 }
 
 // --- JSON.STRAPPEND ---
