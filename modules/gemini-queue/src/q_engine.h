@@ -637,7 +637,16 @@ class QueueEngine {
   void ResolveDependency(uint32_t slot_id, const RmString& parent_id, int64_t now_ms, uint32_t* unblocked_ready,
                          uint32_t* unblocked_delayed);
   QErr CheckLease(uint32_t slot_id, uint64_t lease_id, bool check_lease, int64_t now_ms) const;
+  // Discard stale entries. A returned pointer is valid only until the heap changes.
+  const TimeEntry* PeekDelay(int64_t through_ms) const;
+  const TimeEntry* PeekLease(int64_t through_ms) const;
+  const TimeEntry* PeekTerminal() const;
+  const DedupHeapEntry* PeekDedup() const;
+  bool HasDueTerminal(int64_t now_ms, const QueueLimits& limits) const;
   uint32_t ExpireDueLease(int64_t now_ms, TickResult& res);
+  void RunTickTransitions(int64_t now_ms, uint32_t budget, TickResult& res);
+  uint32_t RunTickCleanup(int64_t now_ms, uint32_t budget, const QueueLimits& limits, bool reserve_transitions,
+                          TickResult& res);
   bool TryReplayDeadSlot(uint32_t slot_id, int64_t delay_ms, int64_t now_ms, bool* became_ready,
                          ReplayPolicy policy);
   bool HasEnoughEvictableTerminals(int64_t now_ms, const QueueLimits& limits, uint32_t needed) const;
