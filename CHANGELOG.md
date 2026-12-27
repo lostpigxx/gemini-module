@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### RateLimit rule writes
+
+- Share key lookup, allocation and cleanup between RL.RULE.SET and RL.THROTTLE. Install a new limiter
+  only after a successful, admitted write. Preserve existing keys, expirations and WATCH on rejection.
+
 ### JSON read-only paths
 
 - Share optional path evaluation for JSON.TYPE, JSON.ARRLEN, JSON.STRLEN, JSON.OBJLEN, JSON.OBJKEYS and JSON.RESP.
