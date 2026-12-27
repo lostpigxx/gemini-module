@@ -171,6 +171,9 @@ public:
     return gen_.payload.arr ? gen_.payload.arr->Doubles() : nullptr;
   }
   bool EnsureBoxedArray() const;
+  // Return an owned boxed copy of a typed numeric array, or nullptr if the
+  // source is not typed or allocation fails. The source is never modified.
+  JsonValue* CloneBoxedNumbers() const;
 
   uint32_t ArrayLen() const { return gen_.payload.arr ? gen_.payload.arr->len : 0; }
   uint32_t ArrayCap() const { return gen_.payload.arr ? gen_.payload.arr->cap : 0; }
@@ -237,6 +240,7 @@ private:
   static void FreeLeaf(JsonValue* v);
   static void DestroyOwnedPayload(JsonValue* v);
 
+  bool BoxArrayInto(JsonValue* destination) const;
   bool ArrayGrow();
   void ArrayShrinkIfNeeded();
 

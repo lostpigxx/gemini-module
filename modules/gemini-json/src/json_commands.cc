@@ -12,12 +12,14 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 // --- Helpers ---
@@ -1271,8 +1273,11 @@ static int CmdStrLen(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) 
 __extension__ using JsonInt128 = __int128;
 __extension__ using JsonUint128 = unsigned __int128;
 
-static JsonValue* AddJsonNumbers(const JsonValue* lhs, const JsonValue* rhs, bool& overflow) {
-  overflow = false;
+static JsonValue* FiniteJsonNumber(double value) {
+  return std::isfinite(value) ? JsonValue::CreateNumber(value) : nullptr;
+}
+
+static JsonValue* AddJsonNumbers(const JsonValue* lhs, const JsonValue* rhs) {
   if (lhs->IsInteger() && rhs->IsInteger()) {
     JsonInt128 a = lhs->IsUnsigned() ? static_cast<JsonInt128>(lhs->GetUnsigned())
                                      : static_cast<JsonInt128>(lhs->GetInteger());
@@ -1285,17 +1290,12 @@ static JsonValue* AddJsonNumbers(const JsonValue* lhs, const JsonValue* rhs, boo
     if (sum > static_cast<JsonInt128>(INT64_MAX) && sum <= static_cast<JsonInt128>(UINT64_MAX)) {
       return JsonValue::CreateUnsigned(static_cast<uint64_t>(sum));
     }
-    double res = static_cast<double>(sum);
-    if (!std::isfinite(res)) { overflow = true; return nullptr; }
-    return JsonValue::CreateNumber(res);
+    return FiniteJsonNumber(static_cast<double>(sum));
   }
-  double res = lhs->GetNumber() + rhs->GetNumber();
-  if (!std::isfinite(res)) { overflow = true; return nullptr; }
-  return JsonValue::CreateNumber(res);
+  return FiniteJsonNumber(lhs->GetNumber() + rhs->GetNumber());
 }
 
-static JsonValue* MultJsonNumbers(const JsonValue* lhs, const JsonValue* rhs, bool& overflow) {
-  overflow = false;
+static JsonValue* MultJsonNumbers(const JsonValue* lhs, const JsonValue* rhs) {
   if (lhs->IsInteger() && rhs->IsInteger()) {
     auto SplitSignMag = [](const JsonValue* v, bool& neg) -> uint64_t {
       if (v->IsUnsigned()) {
@@ -1320,9 +1320,7 @@ static JsonValue* MultJsonNumbers(const JsonValue* lhs, const JsonValue* rhs, bo
       if (uprod <= UINT64_MAX) {
         return JsonValue::CreateUnsigned(static_cast<uint64_t>(uprod));
       }
-      double res = static_cast<double>(uprod);
-      if (!std::isfinite(res)) { overflow = true; return nullptr; }
-      return JsonValue::CreateNumber(res);
+      return FiniteJsonNumber(static_cast<double>(uprod));
     }
     if (uprod <= static_cast<uint64_t>(INT64_MAX)) {
       return JsonValue::CreateInteger(-static_cast<int64_t>(uprod));
@@ -1330,196 +1328,167 @@ static JsonValue* MultJsonNumbers(const JsonValue* lhs, const JsonValue* rhs, bo
     if (uprod == static_cast<uint64_t>(INT64_MAX) + 1ULL) {
       return JsonValue::CreateInteger(INT64_MIN);
     }
-    double res = -static_cast<double>(uprod);
-    if (!std::isfinite(res)) { overflow = true; return nullptr; }
-    return JsonValue::CreateNumber(res);
+    return FiniteJsonNumber(-static_cast<double>(uprod));
   }
-  double res = lhs->GetNumber() * rhs->GetNumber();
-  if (!std::isfinite(res)) { overflow = true; return nullptr; }
-  return JsonValue::CreateNumber(res);
+  return FiniteJsonNumber(lhs->GetNumber() * rhs->GetNumber());
 }
 
-// --- JSON.NUMINCRBY ---
+// --- JSON.NUMINCRBY and JSON.NUMMULTBY ---
+using NumberOperation = JsonValue* (*)(const JsonValue*, const JsonValue*);
+
+// Each slot owns a computed number, or holds nullptr for a non-numeric match.
+// Keep the original order until serialization, including duplicate locations.
+class NumericUpdates {
+ public:
+  explicit NumericUpdates(std::vector<PathMatch>& matches) : matches_(matches), values_(matches.size(), nullptr) {}
+  NumericUpdates(const NumericUpdates&) = delete;
+  NumericUpdates& operator=(const NumericUpdates&) = delete;
+  ~NumericUpdates() {
+    for (auto* value : values_) {
+      if (value) JsonValue::Destroy(value);
+    }
+  }
+
+  // Read all targets before the first mutation. Overflow anywhere leaves the
+  // original document, including compact numeric arrays, untouched.
+  bool Compute(const JsonValue* operand, NumberOperation operation) {
+    for (size_t i = 0; i < matches_.size(); ++i) {
+      const auto* value = matches_[i].value;
+      if (!value->IsNumber()) continue;
+      values_[i] = operation(value, operand);
+      if (!values_[i]) return false;
+    }
+    return true;
+  }
+
+  std::string Serialize(bool legacy) const {
+    return legacy ? JsonSerialize(values_.front()) : JsonSerializeArray(values_.data(), values_.size());
+  }
+
+  // The reply is already serialized, so we can group writes by location.
+  // Typed array reads use temporary scalars, not stable element addresses.
+  // Group array elements by index and object fields by their actual slot.
+  bool PrepareTargets() {
+    if (matches_.size() == 1) return !values_.front() || ResolveSlot(matches_.front());
+    std::vector<size_t> order;
+    order.reserve(matches_.size());
+    for (size_t i = 0; i < matches_.size(); ++i) {
+      if (values_[i]) order.push_back(i);
+    }
+    auto before = [&](size_t i, size_t j) {
+      const auto& a = matches_[i];
+      const auto& b = matches_[j];
+      if (a.parent != b.parent) return std::less<JsonValue*>{}(a.parent, b.parent);
+      if (a.parent && a.parent->IsArray()) return a.array_index < b.array_index;
+      return std::less<JsonValue*>{}(a.value, b.value);
+    };
+    // Wildcard scans over a single array are already in index order.
+    if (!std::is_sorted(order.begin(), order.end(), before)) std::sort(order.begin(), order.end(), before);
+
+    JsonValue* previous = nullptr;
+    for (size_t i : order) {
+      if (!ResolveSlot(matches_[i])) return false;
+      auto* slot = matches_[i].value;
+      if (slot == previous) JsonValue::Destroy(std::exchange(values_[i], nullptr));
+      previous = slot;
+    }
+    return true;
+  }
+
+  // Numeric leaves own no child storage. Their slots and all replacement arrays
+  // are ready, so committing child updates needs no allocation. A numeric root
+  // is always the only target and its replacement consumes the new node.
+  bool Commit(ValkeyModuleKey* key, bool& changed) {
+    for (size_t i = 0; i < matches_.size(); ++i) {
+      if (!values_[i]) continue;
+      auto& match = matches_[i];
+      if (match.parent) {
+        *match.value = *values_[i];
+      } else if (!ReplaceRootKeepingTTL(key, std::exchange(values_[i], nullptr))) {
+        return false;
+      }
+      changed = true;
+    }
+    for (auto& [parent, copy] : boxed_) std::swap(*parent, *copy);
+    return true;
+  }
+
+ private:
+  // Adjacent matches share one staged copy per typed array. No document
+  // storage is replaced unless every allocation succeeds.
+  bool ResolveSlot(PathMatch& match) {
+    auto* parent = match.parent;
+    if (!parent || !parent->IsTypedArray()) return true;
+    if (boxed_.empty() || boxed_.back().first != parent) {
+      OwnedJsonValue copy(parent->CloneBoxedNumbers(), JsonValue::Destroy);
+      if (!copy) return false;
+      // Most matches can belong to a single array. Bound the initial reservation
+      // while avoiding repeated growth for a few distinct parents.
+      if (boxed_.empty()) boxed_.reserve(std::min<size_t>(matches_.size(), 8));
+      boxed_.emplace_back(parent, std::move(copy));
+    }
+    match.value = boxed_.back().second->ArrayGet(static_cast<uint32_t>(match.array_index));
+    return true;
+  }
+
+  std::vector<PathMatch>& matches_;
+  std::vector<JsonValue*> values_;
+  std::vector<std::pair<JsonValue*, OwnedJsonValue>> boxed_;
+};
+
+static int UpdateNumbers(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc, NumberOperation operation,
+                         const char* event) {
+  if (argc != 4) return ValkeyModule_WrongArity(ctx);
+  ValkeyModule_AutoMemory(ctx);
+
+  auto* key = static_cast<ValkeyModuleKey*>(ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
+  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
+  }
+  auto* root = GetJsonValue(key);
+  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+
+  const auto* path = ParsePathFromArgCached(ctx, argv[2]);
+  if (!path) return VALKEYMODULE_OK;
+  OwnedJsonValue operand(ParseJsonArg(ctx, argv[3]), JsonValue::Destroy);
+  if (!operand) return VALKEYMODULE_OK;
+  if (!operand->IsNumber()) return ValkeyModule_ReplyWithError(ctx, "ERR value must be a number");
+
+  EvalBudget budget;
+  budget.read_only = true;
+  auto matches = EvaluatePath(*path, root, budget);
+  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
+  const bool legacy = path->is_legacy;
+  if (legacy) {
+    if (matches.empty() || !matches.front().value->IsNumber()) {
+      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not a number");
+    }
+    matches.resize(1);
+  }
+
+  NumericUpdates updates(matches);
+  if (!updates.Compute(operand.get(), operation)) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR result is not a finite number");
+  }
+  const auto reply = updates.Serialize(legacy);
+  if (!updates.PrepareTargets()) return ValkeyModule_ReplyWithError(ctx, "ERR out of memory");
+  bool changed = false;
+  if (!updates.Commit(key, changed)) {
+    return ValkeyModule_ReplyWithError(ctx, "ERR failed to update root value");
+  }
+  if (changed) {
+    NotifyJsonEvent(ctx, event, argv[1]);
+    ValkeyModule_ReplicateVerbatim(ctx);
+  }
+  return ValkeyModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
+}
+
 static int CmdNumIncrBy(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc != 4) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  auto* root = GetJsonValue(key);
-  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-
-  std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)> incr_val(
-      ParseJsonArg(ctx, argv[3]), JsonValue::Destroy);
-  if (!incr_val) return VALKEYMODULE_OK;
-  if (!incr_val->IsNumber()) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR value must be a number");
-  }
-
-  EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-
-  auto IncrementValue = [&](JsonValue* v, bool& overflow) -> JsonValue* {
-    return AddJsonNumbers(v, incr_val.get(), overflow);
-  };
-
-  if (path.is_legacy) {
-    if (matches.empty() || !matches[0].value->IsNumber())
-      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not a number");
-
-    bool overflow = false;
-    auto* new_val = IncrementValue(matches[0].value, overflow);
-    if (overflow || !new_val)
-      return ValkeyModule_ReplyWithError(ctx, "ERR result is not a finite number");
-    auto result = JsonSerialize(new_val);
-    if (matches[0].parent) {
-      SetAtMatch(matches[0], new_val);
-    } else if (!ReplaceRootKeepingTTL(key, new_val)) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR failed to update root value");
-    }
-
-    NotifyJsonEvent(ctx, "json.numincrby", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
-    return ValkeyModule_ReplyWithStringBuffer(ctx, result.data(), result.size());
-  }
-
-  // Pre-check overflow before mutating any match in JSONPath mode
-  std::vector<JsonValue*> computed(matches.size(), nullptr);
-  for (size_t i = 0; i < matches.size(); i++) {
-    auto* v = matches[i].value;
-    if (!v->IsNumber()) continue;
-    bool overflow = false;
-    computed[i] = IncrementValue(v, overflow);
-    if (overflow || !computed[i]) {
-      for (auto* c : computed) JsonValue::Destroy(c);
-      return ValkeyModule_ReplyWithError(ctx, "ERR result is not a finite number");
-    }
-  }
-
-  std::string reply = "[";
-  std::unordered_set<MatchLocKey, MatchLocHash> written_locs;
-  bool changed = false;
-  for (size_t i = 0; i < matches.size(); i++) {
-    if (i > 0) reply += ",";
-    if (!computed[i]) {
-      reply += "null";
-      continue;
-    }
-    reply += JsonSerialize(computed[i]);
-    if (!written_locs.insert(MakeMatchLoc(matches[i])).second) {
-      JsonValue::Destroy(computed[i]);
-      continue;
-    }
-    if (matches[i].parent) {
-      SetAtMatch(matches[i], computed[i]);
-    } else if (!ReplaceRootKeepingTTL(key, computed[i])) {
-      for (size_t j = i + 1; j < computed.size(); j++) JsonValue::Destroy(computed[j]);
-      return ValkeyModule_ReplyWithError(ctx, "ERR failed to update root value");
-    }
-    changed = true;
-  }
-  reply += "]";
-  if (changed) {
-    NotifyJsonEvent(ctx, "json.numincrby", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
-  }
-  return ValkeyModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
+  return UpdateNumbers(ctx, argv, argc, AddJsonNumbers, "json.numincrby");
 }
 
-// --- JSON.NUMMULTBY ---
 static int CmdNumMultBy(ValkeyModuleCtx* ctx, ValkeyModuleString** argv, int argc) {
-  if (argc != 4) return ValkeyModule_WrongArity(ctx);
-  ValkeyModule_AutoMemory(ctx);
-
-  auto* key = static_cast<ValkeyModuleKey*>(
-    ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE));
-  if (ValkeyModule_KeyType(key) == VALKEYMODULE_KEYTYPE_EMPTY)
-    return ValkeyModule_ReplyWithError(ctx, "ERR key does not exist");
-  auto* root = GetJsonValue(key);
-  if (!root) return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
-
-  JsonPath path;
-  if (!ParsePathFromArg(ctx, argv[2], path)) return VALKEYMODULE_OK;
-
-  std::unique_ptr<JsonValue, decltype(&JsonValue::Destroy)> mult_val(
-      ParseJsonArg(ctx, argv[3]), JsonValue::Destroy);
-  if (!mult_val) return VALKEYMODULE_OK;
-  if (!mult_val->IsNumber()) {
-    return ValkeyModule_ReplyWithError(ctx, "ERR value must be a number");
-  }
-
-  EvalBudget budget;
-  budget.read_only = true;
-  auto matches = EvaluatePath(path, root, budget);
-  if (budget.exhausted) return ValkeyModule_ReplyWithError(ctx, kPathLimit);
-
-  auto MultiplyValue = [&](JsonValue* v, bool& overflow) -> JsonValue* {
-    return MultJsonNumbers(v, mult_val.get(), overflow);
-  };
-
-  if (path.is_legacy) {
-    if (matches.empty() || !matches[0].value->IsNumber())
-      return ValkeyModule_ReplyWithError(ctx, "ERR path does not exist or is not a number");
-
-    bool overflow = false;
-    auto* new_val = MultiplyValue(matches[0].value, overflow);
-    if (overflow || !new_val)
-      return ValkeyModule_ReplyWithError(ctx, "ERR result is not a finite number");
-    auto reply = JsonSerialize(new_val);
-    if (matches[0].parent) {
-      SetAtMatch(matches[0], new_val);
-    } else if (!ReplaceRootKeepingTTL(key, new_val)) {
-      return ValkeyModule_ReplyWithError(ctx, "ERR failed to update root value");
-    }
-    NotifyJsonEvent(ctx, "json.nummultby", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
-    return ValkeyModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
-  }
-
-  std::vector<JsonValue*> computed(matches.size(), nullptr);
-  for (size_t i = 0; i < matches.size(); i++) {
-    auto* v = matches[i].value;
-    if (!v->IsNumber()) continue;
-    bool overflow = false;
-    computed[i] = MultiplyValue(v, overflow);
-    if (overflow || !computed[i]) {
-      for (auto* c : computed) JsonValue::Destroy(c);
-      return ValkeyModule_ReplyWithError(ctx, "ERR result is not a finite number");
-    }
-  }
-
-  std::string reply = "[";
-  std::unordered_set<MatchLocKey, MatchLocHash> written_locs;
-  bool changed = false;
-  for (size_t i = 0; i < matches.size(); i++) {
-    if (i > 0) reply += ",";
-    if (!computed[i]) { reply += "null"; continue; }
-    reply += JsonSerialize(computed[i]);
-    if (!written_locs.insert(MakeMatchLoc(matches[i])).second) {
-      JsonValue::Destroy(computed[i]);
-      continue;
-    }
-    if (matches[i].parent) {
-      SetAtMatch(matches[i], computed[i]);
-    } else if (!ReplaceRootKeepingTTL(key, computed[i])) {
-      for (size_t j = i + 1; j < computed.size(); j++) JsonValue::Destroy(computed[j]);
-      return ValkeyModule_ReplyWithError(ctx, "ERR failed to update root value");
-    }
-    changed = true;
-  }
-  reply += "]";
-  if (changed) {
-    NotifyJsonEvent(ctx, "json.nummultby", argv[1]);
-    ValkeyModule_ReplicateVerbatim(ctx);
-  }
-  return ValkeyModule_ReplyWithStringBuffer(ctx, reply.data(), reply.size());
+  return UpdateNumbers(ctx, argv, argc, MultJsonNumbers, "json.nummultby");
 }
 
 // Run the same traversal twice so oversized replies fail before the first

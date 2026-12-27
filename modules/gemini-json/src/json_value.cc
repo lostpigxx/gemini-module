@@ -581,11 +581,25 @@ void JsonValue::ArrayShrinkIfNeeded() {
 
 bool JsonValue::EnsureBoxedArray() const {
   if (!IsTypedArray() && !IsInlineArray()) return true;
-  auto* self = const_cast<JsonValue*>(this);
-  ArrayHeader* arr = self->gen_.payload.arr;
+  return BoxArrayInto(const_cast<JsonValue*>(this));
+}
+
+JsonValue* JsonValue::CloneBoxedNumbers() const {
+  if (!IsTypedArray()) return nullptr;
+  auto* copy = CreateArray();
+  if (!copy) return nullptr;
+  if (BoxArrayInto(copy)) return copy;
+  Destroy(copy);
+  return nullptr;
+}
+
+// Inline arrays transfer child ownership in place. Typed arrays contain only
+// scalars and may instead populate a new empty destination for a staged edit.
+bool JsonValue::BoxArrayInto(JsonValue* destination) const {
+  ArrayHeader* arr = gen_.payload.arr;
   uint32_t n = arr ? arr->len : 0;
   if (n == 0) {
-    self->gen_.tag = MakeTag(JsonType::kArray);
+    destination->gen_.tag = MakeTag(JsonType::kArray);
     return true;
   }
 
@@ -631,9 +645,9 @@ bool JsonValue::EnsureBoxedArray() const {
     }
   }
 
-  RMFree(arr);
-  self->gen_.payload.arr = boxed_arr;
-  self->gen_.tag = MakeTag(JsonType::kArray);
+  if (destination == this) RMFree(arr);
+  destination->gen_.payload.arr = boxed_arr;
+  destination->gen_.tag = MakeTag(JsonType::kArray);
   return true;
 }
 
