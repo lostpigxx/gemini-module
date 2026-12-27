@@ -97,6 +97,69 @@ proc check_period_credit {fd key digest source} {
   redis_command $fd DEL rl:period_probe
 }
 
+# Read the actual binary snapshots written by this build, including embedded NULs.
+proc limiter_payload {dir key} {
+  set path [ActiveAofBase $dir]
+  set base [open $path rb]
+  set payload ""
+  while {[tell $base] < [file size $path]} {
+    set cmd [lindex [redis_read_reply_typed $base] 1]
+    if {[lindex $cmd 0] eq "RL.LOADCHUNK" && [lindex $cmd 1] eq $key} {
+      append payload [lindex $cmd 4]
+    }
+  }
+  close $base
+  return $payload
+}
+
+proc check_chunk_import {fd port payload digest} {
+  set metric GeminiRateLimit_loadchunks_executed
+  set before [InfoField [redis_command $fd INFO GeminiRateLimit] $metric]
+  set key rl:import
+  redis_command $fd RL.CREATE $key TTL 60000 RULE g GCRA LIMIT 2 PERIOD 1000
+  set original [redis_command $fd DEBUG DIGEST-VALUE $key]
+  set expires [redis_command $fd PEXPIRETIME $key]
+  set watch [redis_connect 127.0.0.1 $port]
+  redis_command $watch WATCH $key
+
+  # Decode and policy checks precede destination type checks.
+  redis_command $fd SET rl:other text
+  assert_err {redis_command $fd RL.LOADCHUNK rl:other 0 1 bad} "*corrupt*" "malformed before WRONGTYPE"
+  assert_err {redis_command $fd RL.LOADCHUNK rl:other 0 1 $payload} "WRONGTYPE*" "valid import rejects other types"
+  assert_eq [redis_command $fd GET rl:other] text "wrong type preserved"
+
+  set config GeminiRateLimit.max-leases-per-key
+  set saved [lindex [redis_command $fd CONFIG GET $config] 1]
+  redis_command $fd CONFIG SET $config 1
+  assert_err {redis_command $fd RL.LOADCHUNK $key 0 1 $payload} "RLMAXLEASES*" "direct import obeys client policy"
+  redis_command $fd CONFIG SET $config $saved
+
+  # Malformed indices fail before staging. A rejected final decode consumes the stage.
+  set head [string range $payload 0 2]
+  set tail [string range $payload 3 end]
+  assert_eq [redis_command $fd RL.LOADCHUNK $key 0 2 $head] OK "partial header accepted"
+  assert_err {redis_command $fd RL.LOADCHUNK $key 2 2 $tail} "*invalid*index*" "invalid index leaves stage intact"
+  assert_err {redis_command $fd RL.LOADCHUNK $key 1 2 "$tail!"} "*corrupt*" "trailing byte rejects complete import"
+  assert_err {redis_command $fd RL.LOADCHUNK $key 1 2 $tail} "*out-of-order*" "failed stage was released"
+  assert_eq [redis_command $fd RL.LOADCHUNK $key 0 2 $head] OK "retry from start"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE $key] $original "failed and partial imports preserve old state"
+  assert_eq [redis_command $fd PEXPIRETIME $key] $expires "old expiry survives until installation"
+  redis_command $watch MULTI
+  redis_command $watch PING
+  assert_eq [redis_command $watch EXEC] PONG "partial or failed loads do not signal a write"
+
+  redis_command $watch WATCH $key
+  assert_eq [redis_command $fd RL.LOADCHUNK $key 1 2 $tail] OK "complete import accepts a client chunk over 64 KiB"
+  redis_command $watch MULTI
+  redis_command $watch PING
+  assert_eq [redis_command $watch EXEC] "(nil)" "installation signals a write"
+  close $watch
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE $key] $digest "replacement preserves large limiter"
+  assert_eq [redis_command $fd PTTL $key] -1 "replacement removes prior expiry"
+  set after [InfoField [redis_command $fd INFO GeminiRateLimit] $metric]
+  assert_eq [expr {$after - $before}] 7 "count accepted chunks even on decode or type errors"
+}
+
 proc find_free_port {} {
   set s [socket -server {} 0]
   set port [lindex [fconfigure $s -sockname] 2]
@@ -742,6 +805,7 @@ if {[catch {
   redis_command $fd CONFIG SET appendonly yes
   WaitForAof $fd 5000
   assert_aof_chunks $tmpdir RL.LOADCHUNK rl:big 2
+  check_chunk_import $fd $port [limiter_payload $tmpdir rl:big] $big_digest_before
   # Exercise both auto-creating writes above the startup rule limit during replay.
   redis_command $fd CONFIG SET GeminiRateLimit.max-rules-per-key 32
   set rules {}
@@ -775,6 +839,8 @@ if {[catch {
   check_period_credit $fd rl:period_incr $incremental_digest "incremental AOF"
   set digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:acme]
   assert_eq $digest_after_aof $digest_before "AOF rewrite & replay preserves exact canonical DEBUG DIGEST"
+  assert_eq [redis_command $fd DEBUG DIGEST-VALUE rl:import] $big_digest_before "AOF replays the re-chunked import"
+  assert_eq [redis_command $fd GET rl:other] text "AOF preserves wrong-type destination"
   set big_digest_after_aof [redis_command $fd DEBUG DIGEST-VALUE rl:big]
   assert_eq $big_digest_after_aof $big_digest_before "Multi-chunk AOF rewrite & replay preserves >64KB active-lease key"
 

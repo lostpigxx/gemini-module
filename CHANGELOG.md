@@ -6,6 +6,11 @@ All notable changes to `gemini-module` are documented in this file.
 
 > **Project status**: `gemini-module` is currently in an **early-iteration unstable** stage with no releases planned yet. Breaking changes to commands, configs, and internal RDB/AOF/AUX/RPC formats land directly on `main` without maintaining backward compatibility with historical snapshots.
 
+### RateLimit chunk imports
+
+- Separate `RL.LOADCHUNK` request validation, staging, installation and replication.
+  Count accepted chunks even if final validation fails. Only successful imports replace the key and propagate.
+
 ### Search field expressions (Phase 100)
 
 - Use the same parser for quoted phrases, grouped queries and expanded words with or without a field name.
