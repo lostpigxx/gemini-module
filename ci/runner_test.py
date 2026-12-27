@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import all_modules_atomic_slot_migration_test as asm
 import bitmap_soak_test as bitmap
@@ -377,19 +377,55 @@ class RunnerTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "Expected rdb_saves=6"):
             wait_persistence(client, "rdb", 1, expected_saves=second)
 
+    def test_renew_uses_server_time_across_client_clock_boundaries(self):
+        # The queue failure in CI had a client window of 1798369464680 ms.
+        server_ms = 1_798_369_464_681
+        for cmd, ttl in (("Q.RENEW", 120), ("RL.RENEW", 2000)):
+            for client_ms in (server_ms - 1, server_ms + 1):
+                client = Mock()
+                client.cmd.side_effect = lambda name, *_: (
+                    ["1798369464", "681999"] if name == "TIME" else server_ms + ttl
+                )
+                with self.subTest(command=cmd, client_ms=client_ms), \
+                        patch("time.time_ns", return_value=client_ms * 1_000_000):
+                    self.assertEqual(renew_lease(client, cmd, "key", ttl_ms=ttl), server_ms + ttl)
+                    self.assertEqual(client.cmd.call_args_list, [
+                        call("TIME"), call(cmd, "key", "TTL", str(ttl)), call("TIME"),
+                    ])
+
     def test_renew_requires_absolute_expiry_in_command_window(self):
         for cmd, ttl in (("Q.RENEW", 120), ("RL.RENEW", 2000)):
-            for value in (1, True, ttl, ttl + 999, ttl + 1000, ttl + 1001, ttl + 1002):
+            for value in (1, True, ttl, ttl + 999, ttl + 1000, ttl + 1001, ttl + 1002, float(ttl + 1000)):
                 client = Mock()
-                client.cmd.return_value = value
-                with self.subTest(command=cmd, value=value), \
-                        patch("soak_resp.time.time_ns", side_effect=[1_000_000_000, 1_001_000_000]):
-                    if value in (ttl + 1000, ttl + 1001):
+                client.cmd.side_effect = [["1", "999"], value, ["1", "1000"]]
+                with self.subTest(command=cmd, value=value):
+                    if type(value) is int and value in (ttl + 1000, ttl + 1001):
                         self.assertEqual(renew_lease(client, cmd, "key", ttl_ms=ttl), value)
                     else:
                         with self.assertRaisesRegex(AssertionError, "expiry"):
                             renew_lease(client, cmd, "key", ttl_ms=ttl)
-                client.cmd.assert_called_once_with(cmd, "key", "TTL", str(ttl))
+
+    def test_renew_rejects_one_ms_error_even_with_client_skew(self):
+        for cmd, ttl in (("Q.RENEW", 120), ("RL.RENEW", 2000)):
+            for error in (-1, 1):
+                client = Mock()
+                client.cmd.side_effect = [["2", "0"], 2000 + ttl + error, ["2", "999"]]
+                with self.subTest(command=cmd, error=error), \
+                        patch("time.time_ns", return_value=(2000 + error) * 1_000_000):
+                    with self.assertRaisesRegex(AssertionError, "expiry"):
+                        renew_lease(client, cmd, "key", ttl_ms=ttl)
+
+    def test_renew_rejects_invalid_clock_samples(self):
+        for sample in (None, ["1"], ["1", "1000000"], ["+1", "0"], ["1", "0_0"], [1, True]):
+            client = Mock()
+            client.cmd.return_value = sample
+            with self.subTest(sample=sample), self.assertRaisesRegex(AssertionError, "TIME"):
+                renew_lease(client, "Q.RENEW", "key", ttl_ms=120)
+            client.cmd.assert_called_once_with("TIME")
+        client = Mock()
+        client.cmd.side_effect = [["2", "0"], 2120, ["1", "999999"]]
+        with self.assertRaisesRegex(AssertionError, "expiry"):
+            renew_lease(client, "Q.RENEW", "key", ttl_ms=120)
 
     def test_dag_and_settlement_require_effective_success(self):
         child = ["id", "child", "duplicate", 0, "state", "PENDING"]

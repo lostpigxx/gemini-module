@@ -50,8 +50,9 @@ a successful child status. JSON, Search, Bitmap and TimeSeries check the BGSAVE 
 of `rdb_saves` and a successful child before the next save. Search HA and P0 regressions also require
 a new active RDB base in the AOF manifest. The multi-module test starts a save between each batch of
 writes and verifies the 540 expected IDs per type before and after restarting in reverse module order.
-Queue and RateLimit check renewal timestamps
-against the request interval plus TTL. DAG enqueue, settlement and release need valid replies and actual successes.
+Queue and RateLimit read Valkey `TIME` on the same connection before and after each renewal. The absolute
+expiry must fall between those two millisecond timestamps plus the requested TTL, inclusive. The commands
+still use the server's implicit clock. DAG enqueue, settlement and release need valid replies and actual successes.
 Bloom BF checks that the active base changes for both preambles on isolated instances. CMS, Top-K and T-Digest
 check LOADCHUNK records in the active base and verify data twice, after DEBUG LOADAOF and on a new PID.
 CMS and Top-K also exceed the 32 MiB chunk boundary and check the sequence of byte offsets.
